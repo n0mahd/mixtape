@@ -426,15 +426,6 @@ pub fn first_run_setup_path(home: &Path) -> Result<(String, String), String> {
     Ok((origin, path))
 }
 
-/// Runs `mxtp hub setup` and returns the full link to open, never its output.
-///
-/// # Errors
-/// The hub isn't installed or configured, or printed no link for its own address.
-pub fn first_run_link(home: &Path) -> Result<String, String> {
-    let (origin, path) = first_run_setup_path(home)?;
-    Ok(format!("{origin}{path}"))
-}
-
 /// Starts the hub in the background on Linux (preferring `mixtape-hub.service` via systemd,
 /// falling back to a detached reaped `mxtp hub` child when systemd user services aren't up),
 /// optionally configures `tailscale serve`, and waits briefly for `127.0.0.1:7443`.

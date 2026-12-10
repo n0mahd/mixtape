@@ -104,12 +104,6 @@ impl Warm {
         self.taken
     }
 
-    /// Whether anything is remembered.
-    #[must_use]
-    pub fn enabled(&self) -> bool {
-        self.enabled
-    }
-
     /// How many copies are remembered as checked.
     #[must_use]
     pub fn copies_remembered(&self) -> usize {
@@ -234,6 +228,7 @@ impl Warm {
     }
 
     /// How many outside folders' digests are remembered.
+    #[cfg(test)]
     #[must_use]
     pub fn outside_remembered(&self) -> usize {
         self.outside.len()

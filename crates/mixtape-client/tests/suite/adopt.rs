@@ -5,14 +5,9 @@ use std::fs;
 
 use crate::common::{Key, World, exists, link, write};
 use mixtape_client::keep::Keeper;
-use mixtape_client::{apply, desired, plan};
+use mixtape_client::{apply, plan};
 
 const ALPHA: &str = "---\nname: alpha\n---\n";
-
-fn plan_now(w: &World) -> plan::Plan {
-    let d = desired::read(Some(&w.copy("knowledge")), Some(&w.copy("public-skills")));
-    plan::plan(w.home(), &d, std::slice::from_ref(&w.paths.sources))
-}
 
 #[test]
 fn an_exact_copy_becomes_the_link_and_edited_copies_stay() {
@@ -66,7 +61,7 @@ fn a_copy_changed_after_planning_is_left_alone() {
     fs::remove_file(h.join(".claude/skills/alpha")).unwrap();
     write(&h.join(".claude/skills/alpha/SKILL.md"), ALPHA);
 
-    let plan = plan_now(&w);
+    let plan = w.plan_now();
     assert!(
         plan.actions
             .iter()

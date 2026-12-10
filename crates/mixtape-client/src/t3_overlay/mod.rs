@@ -120,11 +120,6 @@ impl OverlayState {
     pub fn port(&self) -> u16 {
         self.port.load(Ordering::Relaxed)
     }
-
-    /// Updates the recorded bound port (used when binding `127.0.0.1:0` in tests).
-    pub fn set_port(&self, port: u16) {
-        self.port.store(port, Ordering::Relaxed);
-    }
 }
 
 /// Constructs the full axum router for the T3 Code Mixtape overlay.

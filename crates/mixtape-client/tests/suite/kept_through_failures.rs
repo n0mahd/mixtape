@@ -6,113 +6,21 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-use crate::common::{Key, World, git, signed};
+use crate::common::{self, Key, World, arm_git_step, git, kept_holding, said, signed, writable};
 use mixtape_client::pass::{self, Fetched};
-
-fn kept_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            let p = e.path();
-            let m = fs::symlink_metadata(&p).unwrap();
-            if m.is_dir() {
-                stack.push(p);
-            } else if m.is_file()
-                && m.len() == needle.len() as u64
-                && fs::read(&p).is_ok_and(|b| b == needle)
-            {
-                out.push(p);
-            }
-        }
-    }
-    out
-}
-
-fn writable(path: &Path) {
-    let mode = fs::metadata(path).unwrap().permissions().mode();
-    fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200)).unwrap();
-}
-
-fn said(pass: &pass::Pass) -> String {
-    [&pass.lines, &pass.problems, &pass.summary]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn bump(w: &mut World, n: u64) {
-    w.change_knowledge(&[(
-        "skills/alpha/SKILL.md",
-        Some(&format!("---\nname: alpha\n---\nv{n}\n")),
-    )]);
-}
 
 // ------------------------------------------------------------ one exact git step
 
-/// Runs the ignored test `name` of this binary again in a child process whose `git` runs
-/// `$MIXTAPE_STEP_DIR/hook` once, before the first git command naming one of the words in
-/// `$MIXTAPE_STEP_DIR/on`, after the child writes `$MIXTAPE_STEP_DIR/arm`.
 fn at_git_step(name: &str) {
-    let dir = tempfile::tempdir().unwrap();
-    let real = Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .unwrap();
-    let real = String::from_utf8(real.stdout).unwrap();
-    let bin = dir.path().join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    let wrapper = format!(
-        "#!/bin/sh\nd=\"$MIXTAPE_STEP_DIR\"\nif [ -e \"$d/arm\" ]; then\n  for a in \"$@\"; do\n    \
-         if grep -qxF -- \"$a\" \"$d/on\"; then rm -f \"$d/arm\"; sh \"$d/hook\" >&2; break; fi\n  \
-         done\nfi\nexec {} \"$@\"\n",
-        real.trim()
-    );
-    fs::write(bin.join("git"), wrapper).unwrap();
-    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let exact = format!("suite::kept_through_failures::{name}");
-    let out = Command::new(std::env::current_exe().unwrap())
-        .args([
-            exact.as_str(),
-            "--exact",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("PATH", path)
-        .env("MIXTAPE_STEP_DIR", dir.path())
-        .output()
-        .unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out.status.success() && text.contains("1 passed"), "{text}");
-    assert!(
-        !dir.path().join("arm").exists(),
-        "the step never came: {text}"
-    );
+    common::at_git_step("kept_through_failures", name);
 }
 
-/// In the child: the step to act at, and what to do there, armed for the next git command.
 fn arm(on: &[&str], hook: &str) -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os("MIXTAPE_STEP_DIR")?);
-    fs::write(dir.join("on"), on.join("\n") + "\n").unwrap();
-    fs::write(dir.join("hook"), hook).unwrap();
-    fs::write(dir.join("arm"), "").unwrap();
-    Some(dir)
+    arm_git_step(on, hook, false)
 }
 
 /// M1: a save made through a link while the fresh tree is checked out stays.
@@ -127,7 +35,7 @@ fn in_child_a_save_during_the_checkout() {
     let key = Key::new(1, "Laptop");
     let mut w = World::new(&key);
     w.apply(1, &key);
-    bump(&mut w, 2);
+    w.bump(2);
     let target = w.home().join(".claude/skills/gamma/agent-notes.md");
     // Right after the new tree's files are written, before anything else git runs.
     let hook = format!("printf 'SAVED MID-UPDATE\\n' > '{}'", target.display());
@@ -156,7 +64,7 @@ fn in_child_a_failure_after_the_checkout() {
     let key = Key::new(1, "Laptop");
     let mut w = World::new(&key);
     w.apply(1, &key);
-    bump(&mut w, 2);
+    w.bump(2);
     // Recording the checked-out commit fails: its ref is locked at that moment.
     let lock = w.copy("knowledge/.git/refs/mixtape/applied.lock");
     let hook = format!(
@@ -206,7 +114,7 @@ fn in_child_a_late_save_into_the_old_tree() {
     if arm(&["checkout"], &hook).is_none() {
         return;
     }
-    bump(&mut w, 2);
+    w.bump(2);
     w.run(&signed(&w.manifest(2, &[&key]), &key), false);
     assert_eq!(kept_holding(&w.paths.replaced, b"FIRST\n").len(), 1);
     assert_eq!(
@@ -229,7 +137,7 @@ fn an_edit_git_was_told_to_ignore_is_kept() {
     git(&link, &["update-index", "--assume-unchanged", "SKILL.md"]);
     writable(&skill);
     fs::write(&skill, "ASSUMED EDIT\n").unwrap();
-    bump(&mut w, 2);
+    w.bump(2);
     let pass = w.apply(2, &key);
     assert_eq!(
         kept_holding(&w.paths.replaced, b"ASSUMED EDIT\n").len(),
@@ -255,7 +163,7 @@ fn an_edit_to_a_skip_worktree_file_is_kept_and_the_skill_comes_back() {
     writable(&skill);
     fs::write(&skill, "SKIPPED EDIT\n").unwrap();
     for n in 2..4 {
-        bump(&mut w, n);
+        w.bump(n);
         w.apply(n, &key);
     }
     assert_eq!(kept_holding(&w.paths.replaced, b"SKIPPED EDIT\n").len(), 1);
@@ -281,7 +189,7 @@ fn a_stale_lock_on_a_ref_is_cleared() {
         .unwrap()
         .set_modified(long_ago)
         .unwrap();
-    bump(&mut w, 2);
+    w.bump(2);
     let pass = w.apply(2, &key);
     assert_eq!(pass.report.kept, [], "{}", said(&pass));
     assert_eq!(
@@ -332,7 +240,7 @@ fn a_commit_in_a_copy_an_older_mxtp_made_is_kept() {
     writable(&skill);
     fs::write(&skill, "OLD-VERSION COMMIT\n").unwrap();
     git(&link, &["commit", "-qam", "mine"]);
-    bump(&mut w, 2);
+    w.bump(2);
     let pass = w.run(&signed(&w.manifest(2, &[&key]), &key), false);
     assert_eq!(
         kept_holding(&w.paths.replaced, b"OLD-VERSION COMMIT\n").len(),

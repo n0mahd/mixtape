@@ -34,6 +34,193 @@ async fn spawn_router(router: Router) -> (u16, tokio::task::JoinHandle<()>) {
     (port, handle)
 }
 
+fn no_redirect_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+fn hdr(resp: &reqwest::Response, name: impl reqwest::header::AsHeaderName) -> &str {
+    resp.headers().get(name).unwrap().to_str().unwrap()
+}
+
+fn has_hdr(resp: &reqwest::Response, name: impl reqwest::header::AsHeaderName) -> bool {
+    resp.headers().get(name).is_some()
+}
+
+async fn spawn_mock_gateway() -> (u16, Arc<MockGatewayCalls>, tokio::task::JoinHandle<()>) {
+    let gw_log = Arc::new(MockGatewayCalls::default());
+    let gw_router = Router::new()
+        .route("/gateway/mixtape", post(mock_gateway_handler))
+        .with_state(Arc::clone(&gw_log));
+    let (gw_port, handle) = spawn_router(gw_router).await;
+    (gw_port, gw_log, handle)
+}
+
+struct OverlayHarness {
+    _tmp: Option<tempfile::TempDir>,
+    paths: Paths,
+    state: Arc<OverlayState>,
+    port: u16,
+    token: String,
+    gw_log: Option<Arc<MockGatewayCalls>>,
+    client: reqwest::Client,
+    _handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl OverlayHarness {
+    async fn spawn_inner(
+        tmp: Option<tempfile::TempDir>,
+        paths: Paths,
+        upstream: impl FnOnce(u16) -> UpstreamOrigin,
+        configure: impl FnOnce(&mut OverlayState),
+        gw_log: Option<Arc<MockGatewayCalls>>,
+        mut handles: Vec<tokio::task::JoinHandle<()>>,
+    ) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
+        let token = identity.api_token().to_owned();
+        let mut state =
+            OverlayState::with_parts(paths.clone(), identity, upstream(port), port).unwrap();
+        state.disable_local_sync = true;
+        configure(&mut state);
+        let state = Arc::new(state);
+        let router = app(Arc::clone(&state));
+        handles.push(tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        }));
+        Self {
+            _tmp: tmp,
+            paths,
+            state,
+            port,
+            token,
+            gw_log,
+            client: no_redirect_client(),
+            _handles: handles,
+        }
+    }
+
+    async fn spawn_on_paths(
+        paths: Paths,
+        upstream: impl FnOnce(u16) -> UpstreamOrigin,
+        configure: impl FnOnce(&mut OverlayState),
+    ) -> Self {
+        Self::spawn_inner(None, paths, upstream, configure, None, Vec::new()).await
+    }
+
+    async fn spawn(
+        setup: impl FnOnce(&std::path::Path, &Paths),
+        upstream: impl FnOnce(&std::path::Path, u16) -> UpstreamOrigin,
+        configure: impl FnOnce(&mut OverlayState),
+    ) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let paths = Paths::new(&root);
+        setup(&root, &paths);
+        Self::spawn_inner(
+            Some(tmp),
+            paths,
+            |p| upstream(&root, p),
+            configure,
+            None,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn spawn_with_gateway(
+        setup: impl FnOnce(&std::path::Path, &Paths),
+        upstream: impl FnOnce(&std::path::Path, u16) -> UpstreamOrigin,
+        configure: impl FnOnce(&mut OverlayState),
+    ) -> Self {
+        let (gw_port, gw_log, gw_handle) = spawn_mock_gateway().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let paths = Paths::new(&root);
+        setup(&root, &paths);
+        Self::spawn_inner(
+            Some(tmp),
+            paths,
+            |p| upstream(&root, p),
+            |s| {
+                s.gateway_override = Some((
+                    format!("http://127.0.0.1:{gw_port}"),
+                    Zeroizing::new("atg_test_gateway_token".to_owned()),
+                ));
+                configure(s);
+            },
+            Some(gw_log),
+            vec![gw_handle],
+        )
+        .await
+    }
+
+    async fn spawn_api() -> Self {
+        Self::spawn_with_gateway(
+            |_, _| {},
+            |_, p| UpstreamOrigin::fixed("http://127.0.0.1:1", p),
+            |s| s.startup_retry_budget = Duration::ZERO,
+        )
+        .await
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    fn api_url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}/__mixtape__/api{path}", self.port)
+    }
+
+    fn authed(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, self.api_url(path))
+            .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+    }
+
+    async fn get_json(&self, path: &str) -> Value {
+        self.authed(reqwest::Method::GET, path)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    async fn post_json(&self, path: &str, body: &Value) -> reqwest::Response {
+        self.authed(reqwest::Method::POST, path)
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn post_json_value(&self, path: &str, body: &Value) -> Value {
+        self.post_json(path, body).await.json().await.unwrap()
+    }
+
+    async fn put_json(&self, path: &str, body: &Value) -> reqwest::Response {
+        self.authed(reqwest::Method::PUT, path)
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn delete_api(&self, path: &str) -> reqwest::Response {
+        self.authed(reqwest::Method::DELETE, path)
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
 #[derive(Default)]
 struct MockGatewayCalls {
     calls: Mutex<Vec<(String, Value)>>,
@@ -349,48 +536,39 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
         );
     let (upstream_port, _up_handle) = spawn_router(upstream_router).await;
 
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = Paths::new(tmp.path());
-    let runtime_file = tmp.path().join(".t3/userdata/server-runtime.json");
-    std::fs::create_dir_all(runtime_file.parent().unwrap()).unwrap();
-    std::fs::write(
-        &runtime_file,
-        format!(r#"{{"origin":"http://127.0.0.1:{upstream_port}"}}"#),
+    let h = OverlayHarness::spawn(
+        |root, _| {
+            let runtime_file = root.join(".t3/userdata/server-runtime.json");
+            std::fs::create_dir_all(runtime_file.parent().unwrap()).unwrap();
+            std::fs::write(
+                &runtime_file,
+                format!(r#"{{"origin":"http://127.0.0.1:{upstream_port}"}}"#),
+            )
+            .unwrap();
+        },
+        |root, port| {
+            UpstreamOrigin::from_runtime_path(root.join(".t3/userdata/server-runtime.json"), port)
+        },
+        |s| {
+            s.heartbeat = Duration::from_millis(60);
+            s.startup_retry_budget = Duration::ZERO;
+        },
     )
-    .unwrap();
-
-    // 2. Bind overlay server on loopback.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port = listener.local_addr().unwrap().port();
-    let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
-    let expected_pk = identity.public_key_b64url().to_owned();
-    let expected_fp = identity.fingerprint().to_owned();
-    let expected_instance = identity.instance().to_owned();
-
-    let mut state = OverlayState::with_parts(
-        paths.clone(),
-        identity,
-        UpstreamOrigin::from_runtime_path(runtime_file.clone(), overlay_port),
-        overlay_port,
-    )
-    .unwrap();
-    state.heartbeat = Duration::from_millis(60);
-    state.disable_local_sync = true;
-    state.startup_retry_budget = Duration::ZERO;
-    let state = Arc::new(state);
-    let overlay_router = app(Arc::clone(&state));
-    let _overlay_handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, overlay_router).await;
-    });
+    .await;
+    let runtime_file = h.paths.home.join(".t3/userdata/server-runtime.json");
+    let overlay_port = h.port;
+    let expected_pk = h.state.identity.public_key_b64url().to_owned();
+    let expected_fp = h.state.identity.fingerprint().to_owned();
+    let expected_instance = h.state.identity.instance().to_owned();
 
     // 3. Keypair persistence & 0600 permissions check.
-    let mode = std::fs::metadata(&paths.t3_overlay_key)
+    let mode = std::fs::metadata(&h.paths.t3_overlay_key)
         .unwrap()
         .permissions()
         .mode()
         & 0o777;
     assert_eq!(mode, 0o600);
-    let reloaded = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
+    let reloaded = OverlayIdentity::load_or_create(&h.paths.t3_overlay_key).unwrap();
     assert_eq!(reloaded.public_key_b64url(), expected_pk);
     assert_eq!(reloaded.fingerprint(), expected_fp);
 
@@ -451,39 +629,18 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
     assert!(verify_proof(&got_pk, &hs_payload, &got_hs_proof));
 
     // 5. Proxied GET / injects overlay script & carries valid ML-DSA-44 proof.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
     let html_challenge = "fedcba9876543210fedcba9876543210";
-    let resp = client
-        .get(format!("http://127.0.0.1:{overlay_port}/"))
+    let resp = h
+        .client
+        .get(h.url("/"))
         .header(DESKTOP_FRONTEND_HEADER, html_challenge)
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let resp_inst = resp
-        .headers()
-        .get(DESKTOP_FRONTEND_HEADER)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let resp_ct = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let resp_sig = resp
-        .headers()
-        .get(DESKTOP_FRONTEND_PROOF)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
+    let resp_inst = hdr(&resp, DESKTOP_FRONTEND_HEADER).to_owned();
+    let resp_ct = hdr(&resp, header::CONTENT_TYPE).to_owned();
+    let resp_sig = hdr(&resp, DESKTOP_FRONTEND_PROOF).to_owned();
     let html_bytes = resp.bytes().await.unwrap();
     let html_str = std::str::from_utf8(&html_bytes).unwrap();
     assert!(
@@ -557,32 +714,19 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
 
     // 7. Signed /__mixtape__/overlay.js embeds ephemeral token and exact loopback API base.
     let js_challenge = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let js_resp = client
-        .get(format!(
-            "http://127.0.0.1:{overlay_port}{OVERLAY_SCRIPT_PATH}"
-        ))
+    let js_resp = h
+        .client
+        .get(h.url(OVERLAY_SCRIPT_PATH))
         .header(DESKTOP_FRONTEND_HEADER, js_challenge)
         .send()
         .await
         .unwrap();
     assert_eq!(js_resp.status(), StatusCode::OK);
-    let js_ct = js_resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let js_sig = js_resp
-        .headers()
-        .get(DESKTOP_FRONTEND_PROOF)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
+    let js_ct = hdr(&js_resp, header::CONTENT_TYPE).to_owned();
+    let js_sig = hdr(&js_resp, DESKTOP_FRONTEND_PROOF).to_owned();
     let js_bytes = js_resp.bytes().await.unwrap();
     let js_text = std::str::from_utf8(&js_bytes).unwrap();
-    assert!(js_text.contains(state.identity.api_token()));
+    assert!(js_text.contains(h.state.identity.api_token()));
     assert!(js_text.contains(&format!("http://127.0.0.1:{overlay_port}/__mixtape__/api")));
     assert!(!js_text.contains("__MIXTAPE_API_TOKEN__"));
     assert!(js_text.contains("-webkit-app-region: no-drag"));
@@ -627,48 +771,22 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
     // 7b. Signed /__mixtape__/fonts/alfa-slab-one.woff2 serves font/woff2 with ML-DSA-44 proof
     //     and blocks requests lacking challenge + same-origin.
     let font_challenge = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let font_resp = client
-        .get(format!(
-            "http://127.0.0.1:{overlay_port}{OVERLAY_FONT_PATH}"
-        ))
+    let font_resp = h
+        .client
+        .get(h.url(OVERLAY_FONT_PATH))
         .header(DESKTOP_FRONTEND_HEADER, font_challenge)
         .send()
         .await
         .unwrap();
     assert_eq!(font_resp.status(), StatusCode::OK);
-    let font_ct = font_resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
+    let font_ct = hdr(&font_resp, header::CONTENT_TYPE).to_owned();
     assert_eq!(font_ct, "font/woff2");
+    assert_eq!(hdr(&font_resp, header::X_CONTENT_TYPE_OPTIONS), "nosniff");
     assert_eq!(
-        font_resp
-            .headers()
-            .get(header::X_CONTENT_TYPE_OPTIONS)
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        "nosniff"
-    );
-    assert_eq!(
-        font_resp
-            .headers()
-            .get("cross-origin-resource-policy")
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&font_resp, "cross-origin-resource-policy"),
         "same-origin"
     );
-    let font_sig = font_resp
-        .headers()
-        .get(DESKTOP_FRONTEND_PROOF)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
+    let font_sig = hdr(&font_resp, DESKTOP_FRONTEND_PROOF).to_owned();
     let font_bytes = font_resp.bytes().await.unwrap();
     assert!(
         font_bytes.starts_with(b"wOF2"),
@@ -688,59 +806,52 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
         &font_sig
     ));
 
-    let font_same_origin = client
-        .get(format!(
-            "http://127.0.0.1:{overlay_port}{OVERLAY_FONT_PATH}"
-        ))
+    let font_same_origin = h
+        .client
+        .get(h.url(OVERLAY_FONT_PATH))
         .header("sec-fetch-site", "same-origin")
         .send()
         .await
         .unwrap();
     assert_eq!(font_same_origin.status(), StatusCode::OK);
-    assert_eq!(
-        font_same_origin
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        "font/woff2"
-    );
+    assert_eq!(hdr(&font_same_origin, header::CONTENT_TYPE), "font/woff2");
     assert!(font_same_origin.bytes().await.unwrap().starts_with(b"wOF2"));
 
-    let font_bare = client
-        .get(format!(
-            "http://127.0.0.1:{overlay_port}{OVERLAY_FONT_PATH}"
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(font_bare.status(), StatusCode::FORBIDDEN);
-
-    let font_cross_site = client
-        .get(format!(
-            "http://127.0.0.1:{overlay_port}{OVERLAY_FONT_PATH}"
-        ))
-        .header("sec-fetch-site", "cross-site")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(font_cross_site.status(), StatusCode::FORBIDDEN);
-
-    let font_bad_host = client
-        .get(format!(
-            "http://127.0.0.1:{overlay_port}{OVERLAY_FONT_PATH}"
-        ))
-        .header(header::HOST, "evil.example:47391")
-        .header(DESKTOP_FRONTEND_HEADER, font_challenge)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(font_bad_host.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        h.client
+            .get(h.url(OVERLAY_FONT_PATH))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.client
+            .get(h.url(OVERLAY_FONT_PATH))
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.client
+            .get(h.url(OVERLAY_FONT_PATH))
+            .header(header::HOST, "evil.example:47391")
+            .header(DESKTOP_FRONTEND_HEADER, font_challenge)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
 
     // 8. Static assets pass through signed without HTML injection.
-    let asset = client
-        .get(format!("http://127.0.0.1:{overlay_port}/assets/app.js"))
+    let asset = h
+        .client
+        .get(h.url("/assets/app.js"))
         .header(DESKTOP_FRONTEND_HEADER, js_challenge)
         .send()
         .await
@@ -754,11 +865,7 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
         (reqwest::Method::PUT, "/assets/app.js"),
         (reqwest::Method::DELETE, OVERLAY_SCRIPT_PATH),
     ] {
-        let r = client
-            .request(method, format!("http://127.0.0.1:{overlay_port}{path}"))
-            .send()
-            .await
-            .unwrap();
+        let r = h.client.request(method, h.url(path)).send().await.unwrap();
         assert!(
             matches!(
                 r.status(),
@@ -769,11 +876,7 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
         );
     }
     for dev_path in ["/api/threads", "/oauth/callback", "/ws", "/mcp/foo"] {
-        let r = client
-            .get(format!("http://127.0.0.1:{overlay_port}{dev_path}"))
-            .send()
-            .await
-            .unwrap();
+        let r = h.client.get(h.url(dev_path)).send().await.unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "{dev_path}");
     }
 
@@ -796,9 +899,10 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
     )
     .unwrap();
     // Force cache check via reload / mtime change.
-    let _ = state.upstream.reload();
-    let v2_html = client
-        .get(format!("http://127.0.0.1:{overlay_port}/"))
+    let _ = h.state.upstream.reload();
+    let v2_html = h
+        .client
+        .get(h.url("/"))
         .send()
         .await
         .unwrap()
@@ -812,47 +916,15 @@ async fn signed_proxy_injects_overlay_streams_heartbeat_and_verifies_ml_dsa_44()
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn api_enforces_host_origin_bearer_and_bridges_to_gateway_mcp() {
-    let gw_log = Arc::new(MockGatewayCalls::default());
-    let gw_router = Router::new()
-        .route("/gateway/mixtape", post(mock_gateway_handler))
-        .with_state(Arc::clone(&gw_log));
-    let (gw_port, _gw_handle) = spawn_router(gw_router).await;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = Paths::new(tmp.path());
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port = listener.local_addr().unwrap().port();
-    let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
-    let token = identity.api_token().to_owned();
-
-    let mut state = OverlayState::with_parts(
-        paths,
-        identity,
-        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port),
-        overlay_port,
-    )
-    .unwrap();
-    state.gateway_override = Some((
-        format!("http://127.0.0.1:{gw_port}"),
-        Zeroizing::new("atg_test_gateway_token".to_owned()),
-    ));
-    state.disable_local_sync = true;
-    state.startup_retry_budget = Duration::ZERO;
-    let state = Arc::new(state);
-    let overlay_router = app(state);
-    let _handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, overlay_router).await;
-    });
-
-    let client = reqwest::Client::new();
-    let api_url = |p: &str| format!("http://127.0.0.1:{overlay_port}/__mixtape__/api{p}");
+    let h = OverlayHarness::spawn_api().await;
+    let bearer = format!("Bearer {}", h.token);
 
     // 1. Production Electron `stripDesktopOriginHeaders` path:
     //    `Origin` and `Sec-Fetch-*` stripped on validated loopback `Host`.
     // 1a. Stripped-origin OPTIONS preflight with Access-Control-Request-Method -> 204 + ACAO: t3code://app.
-    let stripped_preflight = client
-        .request(reqwest::Method::OPTIONS, api_url("/status"))
+    let stripped_preflight = h
+        .client
+        .request(reqwest::Method::OPTIONS, h.api_url("/status"))
         .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
         .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
         .send()
@@ -860,36 +932,22 @@ async fn api_enforces_host_origin_bearer_and_bridges_to_gateway_mcp() {
         .unwrap();
     assert_eq!(stripped_preflight.status(), StatusCode::NO_CONTENT);
     assert_eq!(
-        stripped_preflight
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&stripped_preflight, header::ACCESS_CONTROL_ALLOW_ORIGIN),
         T3_DESKTOP_ORIGIN
     );
     assert_eq!(
-        stripped_preflight
-            .headers()
-            .get(header::ACCESS_CONTROL_MAX_AGE)
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&stripped_preflight, header::ACCESS_CONTROL_MAX_AGE),
         "600"
     );
     assert_eq!(
-        stripped_preflight
-            .headers()
-            .get(header::VARY)
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&stripped_preflight, header::VARY),
         "Origin, Access-Control-Request-Private-Network"
     );
 
     // 1b. Stripped-origin OPTIONS with PNA header echoes Access-Control-Allow-Private-Network: true.
-    let stripped_pna = client
-        .request(reqwest::Method::OPTIONS, api_url("/status"))
+    let stripped_pna = h
+        .client
+        .request(reqwest::Method::OPTIONS, h.api_url("/status"))
         .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
         .header("access-control-request-private-network", "true")
         .send()
@@ -897,123 +955,95 @@ async fn api_enforces_host_origin_bearer_and_bridges_to_gateway_mcp() {
         .unwrap();
     assert_eq!(stripped_pna.status(), StatusCode::NO_CONTENT);
     assert_eq!(
-        stripped_pna
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&stripped_pna, header::ACCESS_CONTROL_ALLOW_ORIGIN),
         T3_DESKTOP_ORIGIN
     );
     assert_eq!(
-        stripped_pna
-            .headers()
-            .get("access-control-allow-private-network")
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&stripped_pna, "access-control-allow-private-network"),
         "true"
     );
 
     // 1c. Stripped-origin OPTIONS WITHOUT Access-Control-Request-Method -> 403, no CORS headers.
-    let bare_options = client
-        .request(reqwest::Method::OPTIONS, api_url("/status"))
+    let bare_options = h
+        .client
+        .request(reqwest::Method::OPTIONS, h.api_url("/status"))
         .send()
         .await
         .unwrap();
     assert_eq!(bare_options.status(), StatusCode::FORBIDDEN);
-    assert!(
-        bare_options
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .is_none()
-    );
+    assert!(!has_hdr(&bare_options, header::ACCESS_CONTROL_ALLOW_ORIGIN));
 
     // 1d. Stripped-origin GET WITH valid Bearer -> 200 + ACAO: t3code://app.
-    let stripped_get_ok = client
-        .get(api_url("/status"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+    let stripped_get_ok = h
+        .client
+        .get(h.api_url("/status"))
+        .header(header::AUTHORIZATION, &bearer)
         .send()
         .await
         .unwrap();
     assert_eq!(stripped_get_ok.status(), StatusCode::OK);
     assert_eq!(
-        stripped_get_ok
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&stripped_get_ok, header::ACCESS_CONTROL_ALLOW_ORIGIN),
         T3_DESKTOP_ORIGIN
     );
 
     // 1e. Stripped-origin GET WITHOUT Bearer -> 401 + ACAO: t3code://app.
-    let stripped_get_no_auth = client.get(api_url("/status")).send().await.unwrap();
+    let stripped_get_no_auth = h.client.get(h.api_url("/status")).send().await.unwrap();
     assert_eq!(stripped_get_no_auth.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
-        stripped_get_no_auth
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&stripped_get_no_auth, header::ACCESS_CONTROL_ALLOW_ORIGIN),
         T3_DESKTOP_ORIGIN
     );
 
     // 2. Wrong Origin -> 403, no CORS header (both GET and OPTIONS).
-    let bad_origin = client
-        .get(api_url("/status"))
+    let bad_origin = h
+        .client
+        .get(h.api_url("/status"))
         .header(header::ORIGIN, "https://evil.example")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::AUTHORIZATION, &bearer)
         .send()
         .await
         .unwrap();
     assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
-    assert!(
-        bad_origin
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .is_none()
-    );
+    assert!(!has_hdr(&bad_origin, header::ACCESS_CONTROL_ALLOW_ORIGIN));
 
-    let bad_origin_options = client
-        .request(reqwest::Method::OPTIONS, api_url("/status"))
+    let bad_origin_options = h
+        .client
+        .request(reqwest::Method::OPTIONS, h.api_url("/status"))
         .header(header::ORIGIN, "https://evil.example")
         .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
         .send()
         .await
         .unwrap();
     assert_eq!(bad_origin_options.status(), StatusCode::FORBIDDEN);
-    assert!(
-        bad_origin_options
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .is_none()
-    );
+    assert!(!has_hdr(
+        &bad_origin_options,
+        header::ACCESS_CONTROL_ALLOW_ORIGIN
+    ));
 
     // 3. Wrong Host -> 403.
-    let bad_host = client
-        .get(api_url("/status"))
+    let bad_host = h
+        .authed(reqwest::Method::GET, "/status")
         .header(header::HOST, "evil.example:47391")
-        .header(header::ORIGIN, "t3code://app")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .send()
         .await
         .unwrap();
     assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
 
     // 4. Missing or wrong Bearer token -> 401.
-    let no_token = client
-        .get(api_url("/status"))
-        .header(header::ORIGIN, "t3code://app")
+    let no_token = h
+        .client
+        .get(h.api_url("/status"))
+        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
         .send()
         .await
         .unwrap();
     assert_eq!(no_token.status(), StatusCode::UNAUTHORIZED);
 
-    let wrong_token = client
-        .get(api_url("/status"))
-        .header(header::ORIGIN, "t3code://app")
+    let wrong_token = h
+        .client
+        .get(h.api_url("/status"))
+        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
         .header(header::AUTHORIZATION, "Bearer wrong-token")
         .send()
         .await
@@ -1021,138 +1051,93 @@ async fn api_enforces_host_origin_bearer_and_bridges_to_gateway_mcp() {
     assert_eq!(wrong_token.status(), StatusCode::UNAUTHORIZED);
 
     // 5. OPTIONS preflight returns exact validated Origin (never `*`), Vary, and PNA when requested.
-    let preflight = client
-        .request(reqwest::Method::OPTIONS, api_url("/skills"))
+    let preflight = h
+        .client
+        .request(reqwest::Method::OPTIONS, h.api_url("/skills"))
         .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
         .send()
         .await
         .unwrap();
     assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
     assert_eq!(
-        preflight
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&preflight, header::ACCESS_CONTROL_ALLOW_ORIGIN),
         T3_DESKTOP_ORIGIN
     );
-    assert!(
-        preflight
-            .headers()
-            .get("access-control-allow-private-network")
-            .is_none()
-    );
+    assert!(!has_hdr(&preflight, "access-control-allow-private-network"));
     assert_eq!(
-        preflight
-            .headers()
-            .get(header::VARY)
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&preflight, header::VARY),
         "Origin, Access-Control-Request-Private-Network"
     );
-    let allowed_hdrs = preflight
-        .headers()
-        .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
-        .unwrap()
-        .to_str()
-        .unwrap();
+    let allowed_hdrs = hdr(&preflight, header::ACCESS_CONTROL_ALLOW_HEADERS);
     assert!(allowed_hdrs.contains("Authorization"));
     assert!(allowed_hdrs.contains("Content-Type"));
 
     // 5b. Chromium/Electron Private Network Access preflight on t3code://app and t3code-dev://app.
     for allowed in [T3_DESKTOP_ORIGIN, T3_DESKTOP_DEV_ORIGIN] {
-        let pna = client
-            .request(reqwest::Method::OPTIONS, api_url("/status"))
+        let pna = h
+            .client
+            .request(reqwest::Method::OPTIONS, h.api_url("/status"))
             .header(header::ORIGIN, allowed)
             .header("access-control-request-private-network", "true")
             .send()
             .await
             .unwrap();
         assert_eq!(pna.status(), StatusCode::NO_CONTENT, "{allowed}");
+        assert_eq!(hdr(&pna, header::ACCESS_CONTROL_ALLOW_ORIGIN), allowed);
+        assert_eq!(hdr(&pna, "access-control-allow-private-network"), "true");
         assert_eq!(
-            pna.headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            allowed
-        );
-        assert_eq!(
-            pna.headers()
-                .get("access-control-allow-private-network")
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "true"
-        );
-        assert_eq!(
-            pna.headers().get(header::VARY).unwrap().to_str().unwrap(),
+            hdr(&pna, header::VARY),
             "Origin, Access-Control-Request-Private-Network"
         );
     }
 
     // 5c. Disallowed Origin with PNA header is still strictly rejected (403) with no CORS/PNA headers.
-    let evil_pna = client
-        .request(reqwest::Method::OPTIONS, api_url("/status"))
+    let evil_pna = h
+        .client
+        .request(reqwest::Method::OPTIONS, h.api_url("/status"))
         .header(header::ORIGIN, "https://evil.example")
         .header("access-control-request-private-network", "true")
         .send()
         .await
         .unwrap();
     assert_eq!(evil_pna.status(), StatusCode::FORBIDDEN);
-    assert!(
-        evil_pna
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .is_none()
-    );
-    assert!(
-        evil_pna
-            .headers()
-            .get("access-control-allow-private-network")
-            .is_none()
-    );
+    assert!(!has_hdr(&evil_pna, header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    assert!(!has_hdr(&evil_pna, "access-control-allow-private-network"));
 
     // 5d. t3code-dev://app is accepted for authenticated API calls.
-    let dev_status = client
-        .get(api_url("/status"))
+    let dev_status = h
+        .client
+        .get(h.api_url("/status"))
         .header(header::ORIGIN, T3_DESKTOP_DEV_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::AUTHORIZATION, &bearer)
         .send()
         .await
         .unwrap();
     assert_eq!(dev_status.status(), StatusCode::OK);
     assert_eq!(
-        dev_status
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&dev_status, header::ACCESS_CONTROL_ALLOW_ORIGIN),
         T3_DESKTOP_DEV_ORIGIN
     );
 
     // 5e. Same-origin non-OPTIONS requests without Origin succeed when Sec-Fetch-Site: same-origin
     //     and Bearer token both pass (with no ACAO header), and still require Bearer auth.
-    let same_origin_ok = client
-        .get(api_url("/status"))
+    let same_origin_ok = h
+        .client
+        .get(h.api_url("/status"))
         .header("sec-fetch-site", "same-origin")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::AUTHORIZATION, &bearer)
         .send()
         .await
         .unwrap();
     assert_eq!(same_origin_ok.status(), StatusCode::OK);
-    assert!(
-        same_origin_ok
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .is_none()
-    );
+    assert!(!has_hdr(
+        &same_origin_ok,
+        header::ACCESS_CONTROL_ALLOW_ORIGIN
+    ));
 
-    let same_origin_no_token = client
-        .get(api_url("/status"))
+    let same_origin_no_token = h
+        .client
+        .get(h.api_url("/status"))
         .header("sec-fetch-site", "same-origin")
         .send()
         .await
@@ -1160,57 +1145,47 @@ async fn api_enforces_host_origin_bearer_and_bridges_to_gateway_mcp() {
     assert_eq!(same_origin_no_token.status(), StatusCode::UNAUTHORIZED);
 
     for sfs in ["cross-site", "same-site", "none"] {
-        let disallowed_sfs = client
-            .get(api_url("/status"))
+        let disallowed_sfs = h
+            .client
+            .get(h.api_url("/status"))
             .header("sec-fetch-site", sfs)
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::AUTHORIZATION, &bearer)
             .send()
             .await
             .unwrap();
         assert_eq!(disallowed_sfs.status(), StatusCode::FORBIDDEN, "{sfs}");
-        assert!(
-            disallowed_sfs
-                .headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .is_none()
-        );
+        assert!(!has_hdr(
+            &disallowed_sfs,
+            header::ACCESS_CONTROL_ALLOW_ORIGIN
+        ));
     }
 
-    let options_no_origin = client
-        .request(reqwest::Method::OPTIONS, api_url("/status"))
+    let options_no_origin = h
+        .client
+        .request(reqwest::Method::OPTIONS, h.api_url("/status"))
         .header("sec-fetch-site", "same-origin")
         .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
         .send()
         .await
         .unwrap();
     assert_eq!(options_no_origin.status(), StatusCode::FORBIDDEN);
-    assert!(
-        options_no_origin
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .is_none()
-    );
+    assert!(!has_hdr(
+        &options_no_origin,
+        header::ACCESS_CONTROL_ALLOW_ORIGIN
+    ));
 
     // 6. Valid Origin: t3code://app + Bearer token -> full CRUD & read-only checks.
-    let status: Value = client
-        .get(api_url("/status"))
-        .header(header::ORIGIN, "t3code://app")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let status = h.get_json("/status").await;
     assert_eq!(status["state"], "synced");
     assert_eq!(status["release"], 12);
     assert_eq!(status["review_count"], 0);
 
     // Skills list, read, upsert (valid + secret refusal), delete.
-    let skills: Value = client
-        .get(api_url("/skills"))
-        .header(header::ORIGIN, format!("http://127.0.0.1:{overlay_port}"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+    let skills: Value = h
+        .client
+        .get(h.api_url("/skills"))
+        .header(header::ORIGIN, format!("http://127.0.0.1:{}", h.port))
+        .header(header::AUTHORIZATION, &bearer)
         .send()
         .await
         .unwrap()
@@ -1219,122 +1194,77 @@ async fn api_enforces_host_origin_bearer_and_bridges_to_gateway_mcp() {
         .unwrap();
     assert_eq!(skills["count"], 1);
 
-    let skill: Value = client
-        .get(api_url("/skills/private/deploy"))
-        .header(header::ORIGIN, "t3code://app")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let skill = h.get_json("/skills/private/deploy").await;
     assert_eq!(skill["name"], "deploy");
 
-    let upsert_ok = client
-        .put(api_url("/skills/private/deploy"))
-        .header(header::ORIGIN, "t3code://app")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "content": "# Updated skill\n" }))
-        .send()
+    assert_eq!(
+        h.put_json(
+            "/skills/private/deploy",
+            &json!({ "content": "# Updated skill\n" })
+        )
         .await
-        .unwrap();
-    assert_eq!(upsert_ok.status(), StatusCode::OK);
+        .status(),
+        StatusCode::OK
+    );
 
     // Secret refusal surfaces cleanly as 422.
-    let upsert_secret = client
-        .put(api_url("/skills/private/deploy"))
-        .header(header::ORIGIN, "t3code://app")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "content": "key = sk-secret-token" }))
-        .send()
+    assert_eq!(
+        h.put_json(
+            "/skills/private/deploy",
+            &json!({ "content": "key = sk-secret-token" })
+        )
         .await
-        .unwrap();
-    assert_eq!(upsert_secret.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
 
-    let del_ok = client
-        .delete(api_url("/skills/private/deploy"))
-        .header(header::ORIGIN, "t3code://app")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(del_ok.status(), StatusCode::OK);
+    assert_eq!(
+        h.delete_api("/skills/private/deploy").await.status(),
+        StatusCode::OK
+    );
 
     // Memory list, read, upsert.
-    let mem: Value = client
-        .get(api_url("/memory"))
-        .header(header::ORIGIN, "t3code://app")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let mem = h.get_json("/memory").await;
     assert_eq!(mem["count"], 1);
-    let mem_put = client
-        .put(api_url("/memory/memory/notes.md"))
-        .header(header::ORIGIN, "t3code://app")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "content": "# Updated note\n" }))
-        .send()
+    assert_eq!(
+        h.put_json(
+            "/memory/memory/notes.md",
+            &json!({ "content": "# Updated note\n" })
+        )
         .await
-        .unwrap();
-    assert_eq!(mem_put.status(), StatusCode::OK);
+        .status(),
+        StatusCode::OK
+    );
 
     // Instructions list, read, upsert.
-    let inst_put = client
-        .put(api_url("/instructions/global/AGENTS.md"))
-        .header(header::ORIGIN, "t3code://app")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "content": "# Updated rules\n" }))
-        .send()
+    assert_eq!(
+        h.put_json(
+            "/instructions/global/AGENTS.md",
+            &json!({ "content": "# Updated rules\n" })
+        )
         .await
-        .unwrap();
-    assert_eq!(inst_put.status(), StatusCode::OK);
+        .status(),
+        StatusCode::OK
+    );
 
     // Hooks & MCP are read-only and include Hub deep-links.
-    let hooks: Value = client
-        .get(api_url("/hooks"))
-        .header(header::ORIGIN, "t3code://app")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let hooks = h.get_json("/hooks").await;
     assert_eq!(hooks["count"], 1);
     assert!(hooks["hub_url"].as_str().unwrap().ends_with("/hooks"));
 
-    let hooks_put = client
-        .put(api_url("/hooks/global/guard"))
-        .header(header::ORIGIN, "t3code://app")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "content": "nope" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(hooks_put.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        h.put_json("/hooks/global/guard", &json!({ "content": "nope" }))
+            .await
+            .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
 
-    let mcp: Value = client
-        .get(api_url("/mcp"))
-        .header(header::ORIGIN, "t3code://app")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let mcp = h.get_json("/mcp").await;
     assert!(mcp["hub_url"].as_str().unwrap().ends_with("/mcp"));
 
     // Sync trigger endpoint works cleanly.
-    let sync_res: Value = client
-        .post(api_url("/sync"))
-        .header(header::ORIGIN, "t3code://app")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+    let sync_res: Value = h
+        .authed(reqwest::Method::POST, "/sync")
         .send()
         .await
         .unwrap()
@@ -1446,146 +1376,96 @@ async fn rev30_security_hardening_overlay_js_paths_streaming_encoding_spa_and_ap
             }
         });
     let (upstream_port, _up_handle) = spawn_router(upstream_router).await;
-
-    let gw_log = Arc::new(MockGatewayCalls::default());
-    let gw_router = Router::new()
-        .route("/gateway/mixtape", post(mock_gateway_handler))
-        .with_state(Arc::clone(&gw_log));
-    let (gw_port, _gw_handle) = spawn_router(gw_router).await;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = Paths::new(tmp.path());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port = listener.local_addr().unwrap().port();
-    let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
-    let token = identity.api_token().to_owned();
-
-    let mut state = OverlayState::with_parts(
-        paths,
-        identity,
-        UpstreamOrigin::fixed(&format!("http://127.0.0.1:{upstream_port}"), overlay_port),
-        overlay_port,
+    let h = OverlayHarness::spawn_with_gateway(
+        |_, _| {},
+        |_, port| UpstreamOrigin::fixed(&format!("http://127.0.0.1:{upstream_port}"), port),
+        |s| {
+            s.max_bytes = 2048;
+            s.startup_retry_budget = Duration::ZERO;
+        },
     )
-    .unwrap();
-    state.max_bytes = 2048;
-    state.gateway_override = Some((
-        format!("http://127.0.0.1:{gw_port}"),
-        Zeroizing::new("atg_test_gateway_token".to_owned()),
-    ));
-    state.disable_local_sync = true;
-    state.startup_retry_budget = Duration::ZERO;
-    let state = Arc::new(state);
-    let overlay_router = app(Arc::clone(&state));
-    let _overlay_handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, overlay_router).await;
-    });
-
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
+    .await;
 
     // 1. overlay.js rejects bad Host and cross-origin/missing-header requests without leaking token.
-    let bad_host_js = client
-        .get(format!(
-            "http://127.0.0.1:{overlay_port}{OVERLAY_SCRIPT_PATH}"
-        ))
+    let bad_host_js = h
+        .client
+        .get(h.url(OVERLAY_SCRIPT_PATH))
         .header(header::HOST, "evil.example:47391")
         .header(DESKTOP_FRONTEND_HEADER, "0123456789abcdef0123456789abcdef")
         .send()
         .await
         .unwrap();
     assert_eq!(bad_host_js.status(), StatusCode::FORBIDDEN);
-    assert!(!bad_host_js.text().await.unwrap().contains(&token));
+    assert!(!bad_host_js.text().await.unwrap().contains(&h.token));
 
-    let cross_site_js = client
-        .get(format!(
-            "http://127.0.0.1:{overlay_port}{OVERLAY_SCRIPT_PATH}"
-        ))
+    let cross_site_js = h
+        .client
+        .get(h.url(OVERLAY_SCRIPT_PATH))
         .header("sec-fetch-site", "cross-site")
         .send()
         .await
         .unwrap();
     assert_eq!(cross_site_js.status(), StatusCode::FORBIDDEN);
     assert_eq!(
-        cross_site_js
-            .headers()
-            .get("cross-origin-resource-policy")
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&cross_site_js, "cross-origin-resource-policy"),
         "same-origin"
     );
     assert_eq!(
-        cross_site_js
-            .headers()
-            .get(header::X_CONTENT_TYPE_OPTIONS)
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&cross_site_js, header::X_CONTENT_TYPE_OPTIONS),
         "nosniff"
     );
-    assert!(!cross_site_js.text().await.unwrap().contains(&token));
+    assert!(!cross_site_js.text().await.unwrap().contains(&h.token));
 
-    let bare_js = client
-        .get(format!(
-            "http://127.0.0.1:{overlay_port}{OVERLAY_SCRIPT_PATH}"
-        ))
+    let bare_js = h
+        .client
+        .get(h.url(OVERLAY_SCRIPT_PATH))
         .send()
         .await
         .unwrap();
     assert_eq!(bare_js.status(), StatusCode::FORBIDDEN);
-    assert!(!bare_js.text().await.unwrap().contains(&token));
+    assert!(!bare_js.text().await.unwrap().contains(&h.token));
 
     // Same-origin fetch succeeds with CORP + nosniff.
-    let same_origin_js = client
-        .get(format!(
-            "http://127.0.0.1:{overlay_port}{OVERLAY_SCRIPT_PATH}"
-        ))
+    let same_origin_js = h
+        .client
+        .get(h.url(OVERLAY_SCRIPT_PATH))
         .header("sec-fetch-site", "same-origin")
         .send()
         .await
         .unwrap();
     assert_eq!(same_origin_js.status(), StatusCode::OK);
     assert_eq!(
-        same_origin_js
-            .headers()
-            .get("cross-origin-resource-policy")
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&same_origin_js, "cross-origin-resource-policy"),
         "same-origin"
     );
     assert_eq!(
-        same_origin_js
-            .headers()
-            .get(header::X_CONTENT_TYPE_OPTIONS)
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        hdr(&same_origin_js, header::X_CONTENT_TYPE_OPTIONS),
         "nosniff"
     );
-    assert!(same_origin_js.text().await.unwrap().contains(&token));
+    assert!(same_origin_js.text().await.unwrap().contains(&h.token));
 
     // Bad Host is also rejected on / and /@t3code/desktop-frontend.
-    let bad_host_root = client
-        .get(format!("http://127.0.0.1:{overlay_port}/threads/123"))
-        .header(header::HOST, "evil.example:47391")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad_host_root.status(), StatusCode::FORBIDDEN);
-
-    let bad_host_watch = client
-        .get(format!(
-            "http://127.0.0.1:{overlay_port}{DESKTOP_FRONTEND_WATCH_PATH}"
-        ))
-        .header(header::HOST, "evil.example:47391")
-        .header(DESKTOP_FRONTEND_HEADER, "0123456789abcdef0123456789abcdef")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad_host_watch.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        h.client
+            .get(h.url("/threads/123"))
+            .header(header::HOST, "evil.example:47391")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.client
+            .get(h.url(DESKTOP_FRONTEND_WATCH_PATH))
+            .header(header::HOST, "evil.example:47391")
+            .header(DESKTOP_FRONTEND_HEADER, "0123456789abcdef0123456789abcdef")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
 
     // 2. Path-normalization bypass attempts (sent raw over TCP so reqwest doesn't pre-normalize).
     for raw_target in [
@@ -1595,11 +1475,12 @@ async fn rev30_security_hardening_overlay_js_paths_streaming_encoding_spa_and_ap
         "/%2e%2e/api/threads",
         "/foo\\bar",
     ] {
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", overlay_port))
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", h.port))
             .await
             .unwrap();
         let req = format!(
-            "GET {raw_target} HTTP/1.1\r\nHost: 127.0.0.1:{overlay_port}\r\nConnection: close\r\n\r\n"
+            "GET {raw_target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            h.port
         );
         s.write_all(req.as_bytes()).await.unwrap();
         let mut resp = Vec::new();
@@ -1622,102 +1503,75 @@ async fn rev30_security_hardening_overlay_js_paths_streaming_encoding_spa_and_ap
 
     // 3. Oversized responses (Content-Length and chunked stream) fail closed with 502.
     for path in ["/too-big-cl", "/too-big-stream"] {
-        let r = client
-            .get(format!("http://127.0.0.1:{overlay_port}{path}"))
-            .send()
-            .await
-            .unwrap();
+        let r = h.client.get(h.url(path)).send().await.unwrap();
         assert_eq!(r.status(), StatusCode::BAD_GATEWAY, "{path}");
     }
 
     // 4. Non-identity Content-Encoding from upstream fails closed with 502.
-    let gz = client
-        .get(format!("http://127.0.0.1:{overlay_port}/gzipped"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(gz.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        h.client
+            .get(h.url("/gzipped"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_GATEWAY
+    );
 
     // 5. Deep SPA HTML route receives injected overlay script; fragment without </body> is untouched.
-    let spa = client
-        .get(format!("http://127.0.0.1:{overlay_port}/threads/123"))
-        .send()
-        .await
-        .unwrap();
+    let spa = h.client.get(h.url("/threads/123")).send().await.unwrap();
     assert_eq!(spa.status(), StatusCode::OK);
     let spa_html = spa.text().await.unwrap();
     assert!(spa_html.contains("Thread 123"));
     assert!(spa_html.contains(OVERLAY_SCRIPT_PATH));
 
-    let frag = client
-        .get(format!("http://127.0.0.1:{overlay_port}/fragment"))
-        .send()
-        .await
-        .unwrap();
+    let frag = h.client.get(h.url("/fragment")).send().await.unwrap();
     assert_eq!(frag.status(), StatusCode::OK);
     assert!(!frag.text().await.unwrap().contains(OVERLAY_SCRIPT_PATH));
 
     // 6. Local API path-parameter validation rejects traversal/control/backslash with 400 before gateway.
     for bad_api in [
-        "/__mixtape__/api/skills/private/deploy?file=../secret",
-        "/__mixtape__/api/skills/private/bad%5Cname",
-        "/__mixtape__/api/memory/notes%2F..%2Fsecret",
-        "/__mixtape__/api/instructions/global/AGENTS%5Cmd",
+        "/skills/private/deploy?file=../secret",
+        "/skills/private/bad%5Cname",
+        "/memory/notes%2F..%2Fsecret",
+        "/instructions/global/AGENTS%5Cmd",
     ] {
-        let r = client
-            .get(format!("http://127.0.0.1:{overlay_port}{bad_api}"))
-            .header(header::ORIGIN, "t3code://app")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        let r = h
+            .authed(reqwest::Method::GET, bad_api)
             .send()
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad_api}");
     }
     assert!(
-        gw_log.calls.lock().unwrap().is_empty(),
+        h.gw_log.as_ref().unwrap().calls.lock().unwrap().is_empty(),
         "invalid API params must be rejected locally before hitting gateway"
     );
 }
 
 #[tokio::test]
 async fn proxy_startup_retry_waits_for_delayed_upstream() {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-
     // 1. Temporarily closed port that binds ~150ms later succeeds with 200 OK instead of 502.
     let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let delayed_port = probe.local_addr().unwrap().port();
     drop(probe);
 
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = Paths::new(tmp.path());
-    let runtime_file = tmp.path().join(".t3/userdata/server-runtime.json");
-    std::fs::create_dir_all(runtime_file.parent().unwrap()).unwrap();
-    std::fs::write(
-        &runtime_file,
-        format!(r#"{{"origin":"http://127.0.0.1:{delayed_port}"}}"#),
+    let h = OverlayHarness::spawn(
+        |root, _| {
+            let runtime_file = root.join(".t3/userdata/server-runtime.json");
+            std::fs::create_dir_all(runtime_file.parent().unwrap()).unwrap();
+            std::fs::write(
+                &runtime_file,
+                format!(r#"{{"origin":"http://127.0.0.1:{delayed_port}"}}"#),
+            )
+            .unwrap();
+        },
+        |root, port| {
+            UpstreamOrigin::from_runtime_path(root.join(".t3/userdata/server-runtime.json"), port)
+        },
+        |s| s.startup_retry_budget = Duration::from_secs(2),
     )
-    .unwrap();
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port = listener.local_addr().unwrap().port();
-    let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
-    let mut state = OverlayState::with_parts(
-        paths,
-        identity,
-        UpstreamOrigin::from_runtime_path(runtime_file, overlay_port),
-        overlay_port,
-    )
-    .unwrap();
-    state.startup_retry_budget = Duration::from_secs(2);
-    state.disable_local_sync = true;
-    let overlay_router = app(Arc::new(state));
-    let _overlay_handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, overlay_router).await;
-    });
+    .await;
 
     // Bind the upstream listener after ~150ms (simulating T3 Code's backend starting up).
     let delayed_task = tokio::spawn(async move {
@@ -1737,11 +1591,7 @@ async fn proxy_startup_retry_waits_for_delayed_upstream() {
         let _ = axum::serve(up_listener, up_router).await;
     });
 
-    let resp = client
-        .get(format!("http://127.0.0.1:{overlay_port}/"))
-        .send()
-        .await
-        .unwrap();
+    let resp = h.client.get(h.url("/")).send().await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.text().await.unwrap();
     assert!(body.contains("DELAYED-T3-READY"), "{body}");
@@ -1751,32 +1601,16 @@ async fn proxy_startup_retry_waits_for_delayed_upstream() {
 
 #[tokio::test]
 async fn proxy_startup_retry_handles_late_runtime_json_and_zero_budget() {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-
     // 1. Missing server-runtime.json that appears ~150ms later succeeds with 200 OK.
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = Paths::new(tmp.path());
-    let runtime_file = tmp.path().join(".t3/userdata/server-runtime.json");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port = listener.local_addr().unwrap().port();
-    let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
-    let mut state = OverlayState::with_parts(
-        paths,
-        identity,
-        UpstreamOrigin::from_runtime_path(runtime_file.clone(), overlay_port),
-        overlay_port,
+    let h = OverlayHarness::spawn(
+        |_, _| {},
+        |root, port| {
+            UpstreamOrigin::from_runtime_path(root.join(".t3/userdata/server-runtime.json"), port)
+        },
+        |s| s.startup_retry_budget = Duration::from_secs(2),
     )
-    .unwrap();
-    state.startup_retry_budget = Duration::from_secs(2);
-    state.disable_local_sync = true;
-    let overlay_router = app(Arc::new(state));
-    let _overlay_handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, overlay_router).await;
-    });
+    .await;
+    let runtime_file = h.paths.home.join(".t3/userdata/server-runtime.json");
 
     let delayed_file_task = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1799,81 +1633,40 @@ async fn proxy_startup_retry_handles_late_runtime_json_and_zero_budget() {
         std::future::pending::<()>().await;
     });
 
-    let resp = client
-        .get(format!("http://127.0.0.1:{overlay_port}/"))
-        .send()
-        .await
-        .unwrap();
+    let resp = h.client.get(h.url("/")).send().await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(resp.text().await.unwrap().contains("LATE-RUNTIME-JSON"));
     delayed_file_task.abort();
 
     // 2. Zero retry budget returns 502 immediately on dead upstream.
-    let tmp2 = tempfile::tempdir().unwrap();
-    let paths2 = Paths::new(tmp2.path());
-    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port2 = listener2.local_addr().unwrap().port();
-    let identity2 = OverlayIdentity::load_or_create(&paths2.t3_overlay_key).unwrap();
-    let mut state2 = OverlayState::with_parts(
-        paths2,
-        identity2,
-        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port2),
-        overlay_port2,
+    let h2 = OverlayHarness::spawn(
+        |_, _| {},
+        |_, port| UpstreamOrigin::fixed("http://127.0.0.1:1", port),
+        |s| s.startup_retry_budget = Duration::ZERO,
     )
-    .unwrap();
-    state2.startup_retry_budget = Duration::ZERO;
-    state2.disable_local_sync = true;
-    let overlay_router2 = app(Arc::new(state2));
-    let _overlay_handle2 = tokio::spawn(async move {
-        let _ = axum::serve(listener2, overlay_router2).await;
-    });
-
-    let dead = client
-        .get(format!("http://127.0.0.1:{overlay_port2}/"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(dead.status(), StatusCode::BAD_GATEWAY);
+    .await;
+    assert_eq!(
+        h2.client.get(h2.url("/")).send().await.unwrap().status(),
+        StatusCode::BAD_GATEWAY
+    );
 }
 
 #[tokio::test]
 async fn proxy_startup_retry_aborts_promptly_on_shutdown() {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = Paths::new(tmp.path());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port = listener.local_addr().unwrap().port();
-    let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
-    let mut state = OverlayState::with_parts(
-        paths,
-        identity,
-        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port),
-        overlay_port,
+    let h = OverlayHarness::spawn(
+        |_, _| {},
+        |_, port| UpstreamOrigin::fixed("http://127.0.0.1:1", port),
+        |s| s.startup_retry_budget = Duration::from_secs(10),
     )
-    .unwrap();
-    state.startup_retry_budget = Duration::from_secs(10);
-    state.disable_local_sync = true;
-    let state = Arc::new(state);
-    let shutdown_tx = state.shutdown_tx.clone();
-    let overlay_router = app(state);
-    let _overlay_handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, overlay_router).await;
-    });
+    .await;
+    let shutdown_tx = h.state.shutdown_tx.clone();
 
     let started = tokio::time::Instant::now();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(60)).await;
         let _ = shutdown_tx.send(());
     });
-    let resp = client
-        .get(format!("http://127.0.0.1:{overlay_port}/"))
-        .send()
-        .await
-        .unwrap();
+    let resp = h.client.get(h.url("/")).send().await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -1883,40 +1676,8 @@ async fn proxy_startup_retry_aborts_promptly_on_shutdown() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn power_up_skills_github_import_agents_and_placement_validation_and_bridging() {
-    let gw_log = Arc::new(MockGatewayCalls::default());
-    let gw_router = Router::new()
-        .route("/gateway/mixtape", post(mock_gateway_handler))
-        .with_state(Arc::clone(&gw_log));
-    let (gw_port, _gw_handle) = spawn_router(gw_router).await;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = Paths::new(tmp.path());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port = listener.local_addr().unwrap().port();
-    let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
-    let token = identity.api_token().to_owned();
-
-    let mut state = OverlayState::with_parts(
-        paths,
-        identity,
-        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port),
-        overlay_port,
-    )
-    .unwrap();
-    state.gateway_override = Some((
-        format!("http://127.0.0.1:{gw_port}"),
-        Zeroizing::new("atg_test_gateway_token".to_owned()),
-    ));
-    state.disable_local_sync = true;
-    let overlay_router = app(Arc::new(state));
-    let _handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, overlay_router).await;
-    });
-
-    let client = reqwest::Client::new();
-    let api_url = |p: &str| format!("http://127.0.0.1:{overlay_port}/__mixtape__/api{p}");
+    let h = OverlayHarness::spawn_api().await;
 
     // 1. GitHub import rejects non-GitHub URLs, traversal, and unknown fields before hitting gateway.
     for bad in [
@@ -1926,14 +1687,7 @@ async fn power_up_skills_github_import_agents_and_placement_validation_and_bridg
         json!({ "repo": "owner/repo", "names": ["../bad"] }),
         json!({ "repo": "owner/repo", "extra": "nope" }),
     ] {
-        let r = client
-            .post(api_url("/skills/import-github"))
-            .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .json(&bad)
-            .send()
-            .await
-            .unwrap();
+        let r = h.post_json("/skills/import-github", &bad).await;
         assert!(
             matches!(
                 r.status(),
@@ -1943,92 +1697,77 @@ async fn power_up_skills_github_import_agents_and_placement_validation_and_bridg
             r.status()
         );
     }
-    assert!(gw_log.calls.lock().unwrap().is_empty());
+    assert!(h.gw_log.as_ref().unwrap().calls.lock().unwrap().is_empty());
 
     // Valid GitHub import bridges cleanly to add_skill_from_github.
-    let gh_ok = client
-        .post(api_url("/skills/import-github"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({
-            "repo": "owner/skills-repo",
-            "git_ref": "main",
-            "target": "private",
-            "names": ["alpha", "beta"]
-        }))
-        .send()
-        .await
-        .unwrap();
+    let gh_ok = h
+        .post_json(
+            "/skills/import-github",
+            &json!({
+                "repo": "owner/skills-repo",
+                "git_ref": "main",
+                "target": "private",
+                "names": ["alpha", "beta"]
+            }),
+        )
+        .await;
     assert_eq!(gh_ok.status(), StatusCode::OK);
     let gh_json: Value = gh_ok.json().await.unwrap();
     assert_eq!(gh_json["ok"], true);
     assert_eq!(gh_json["repo"], "owner/skills-repo");
 
     // 2. /skills/{scope}/{name}/agents rejects unknown/host agents and bridges valid toggles.
-    let bad_agent = client
-        .post(api_url("/skills/private/deploy/agents"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "on": false, "agent": "t3" }))
-        .send()
+    assert_eq!(
+        h.post_json(
+            "/skills/private/deploy/agents",
+            &json!({ "on": false, "agent": "t3" })
+        )
         .await
-        .unwrap();
-    assert_eq!(bad_agent.status(), StatusCode::BAD_REQUEST);
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
 
-    let toggle_all = client
-        .post(api_url("/skills/private/deploy/agents"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "on": false }))
-        .send()
-        .await
-        .unwrap();
+    let toggle_all = h
+        .post_json("/skills/private/deploy/agents", &json!({ "on": false }))
+        .await;
     assert_eq!(toggle_all.status(), StatusCode::OK);
     let toggle_all_json: Value = toggle_all.json().await.unwrap();
     assert_eq!(toggle_all_json["on"], false);
     assert!(toggle_all_json["agent"].is_null());
 
-    let toggle_one = client
-        .post(api_url("/skills/private/deploy/agents"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "on": true, "agent": "codex" }))
-        .send()
-        .await
-        .unwrap();
+    let toggle_one = h
+        .post_json(
+            "/skills/private/deploy/agents",
+            &json!({ "on": true, "agent": "codex" }),
+        )
+        .await;
     assert_eq!(toggle_one.status(), StatusCode::OK);
     let toggle_one_json: Value = toggle_one.json().await.unwrap();
     assert_eq!(toggle_one_json["agent"], "codex");
 
     // 3. /skills/{scope}/{name}/placement validates inputs and handles both set and null clear.
-    let empty_place = client
-        .post(api_url("/skills/private/deploy/placement"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({}))
-        .send()
+    assert_eq!(
+        h.post_json("/skills/private/deploy/placement", &json!({}))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        h.post_json(
+            "/skills/private/deploy/placement",
+            &json!({ "only_projects": ["../escape"] })
+        )
         .await
-        .unwrap();
-    assert_eq!(empty_place.status(), StatusCode::BAD_REQUEST);
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
 
-    let bad_proj = client
-        .post(api_url("/skills/private/deploy/placement"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "only_projects": ["../escape"] }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad_proj.status(), StatusCode::BAD_REQUEST);
-
-    let set_projects = client
-        .post(api_url("/skills/private/deploy/placement"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "only_projects": ["mixtape", "docs"] }))
-        .send()
-        .await
-        .unwrap();
+    let set_projects = h
+        .post_json(
+            "/skills/private/deploy/placement",
+            &json!({ "only_projects": ["mixtape", "docs"] }),
+        )
+        .await;
     assert_eq!(set_projects.status(), StatusCode::OK);
     let set_projects_json: Value = set_projects.json().await.unwrap();
     assert_eq!(
@@ -2036,101 +1775,56 @@ async fn power_up_skills_github_import_agents_and_placement_validation_and_bridg
         json!(["mixtape", "docs"])
     );
 
-    let clear_projects = client
-        .post(api_url("/skills/private/deploy/placement"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "only_projects": null }))
-        .send()
+    assert_eq!(
+        h.post_json(
+            "/skills/private/deploy/placement",
+            &json!({ "only_projects": null })
+        )
         .await
-        .unwrap();
-    assert_eq!(clear_projects.status(), StatusCode::OK);
-    let calls = gw_log.calls.lock().unwrap();
+        .status(),
+        StatusCode::OK
+    );
+    let calls = h.gw_log.as_ref().unwrap().calls.lock().unwrap();
     let last_call = calls.last().unwrap();
     assert_eq!(last_call.0, "set_skill_placement");
     assert_eq!(last_call.1.get("only_projects"), Some(&Value::Null));
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn power_up_review_merges_hub_items_and_local_problems_and_brings_in() {
-    let gw_log = Arc::new(MockGatewayCalls::default());
-    let gw_router = Router::new()
-        .route("/gateway/mixtape", post(mock_gateway_handler))
-        .with_state(Arc::clone(&gw_log));
-    let (gw_port, _gw_handle) = spawn_router(gw_router).await;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = Paths::new(tmp.path());
-    // Seed a real pinned-machine notice alongside benign requires-skips in last-update.json.
-    LastUpdate {
-        number: 12,
-        at: 1_700_000_000,
-        summary: vec![],
-        lines: vec![],
-        problems: vec![
-            "MCP server optional-tool isn't set up on this machine: a path it requires is missing"
-                .to_owned(),
-            "skill apple-release skipped here: requires xcodebuild (not installed)".to_owned(),
-            "MCP server cua-driver is pinned to this machine, but a path it requires is missing"
-                .to_owned(),
-        ],
-    }
-    .save(&paths.last_update)
-    .unwrap();
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port = listener.local_addr().unwrap().port();
-    let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
-    let token = identity.api_token().to_owned();
-
-    let mut state = OverlayState::with_parts(
-        paths,
-        identity,
-        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port),
-        overlay_port,
+    let h = OverlayHarness::spawn_with_gateway(
+        |_, paths| {
+            // Seed a real pinned-machine notice alongside benign requires-skips in last-update.json.
+            LastUpdate {
+                number: 12,
+                at: 1_700_000_000,
+                summary: vec![],
+                lines: vec![],
+                problems: vec![
+                    "MCP server optional-tool isn't set up on this machine: a path it requires is missing"
+                        .to_owned(),
+                    "skill apple-release skipped here: requires xcodebuild (not installed)".to_owned(),
+                    "MCP server cua-driver is pinned to this machine, but a path it requires is missing"
+                        .to_owned(),
+                ],
+            }
+            .save(&paths.last_update)
+            .unwrap();
+        },
+        |_, p| UpstreamOrigin::fixed("http://127.0.0.1:1", p),
+        |_| {},
     )
-    .unwrap();
-    state.gateway_override = Some((
-        format!("http://127.0.0.1:{gw_port}"),
-        Zeroizing::new("atg_test_gateway_token".to_owned()),
-    ));
-    state.disable_local_sync = true;
-    let overlay_router = app(Arc::new(state));
-    let _handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, overlay_router).await;
-    });
-
-    let client = reqwest::Client::new();
-    let api_url = |p: &str| format!("http://127.0.0.1:{overlay_port}/__mixtape__/api{p}");
+    .await;
 
     // /status reports honest review_count >= local problems and state == needs_attention.
-    let status: Value = client
-        .get(api_url("/status"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let status = h.get_json("/status").await;
     assert_eq!(status["state"], "needs_attention");
     assert_eq!(status["review_count"], 1);
     assert_eq!(status["problems"].as_array().unwrap().len(), 1);
     assert_ne!(status["agents"].as_array().unwrap().len(), 0);
 
     // /review merges hub's 2 items + 1 local machine notice -> 3 items total, 1 bring_in.
-    let review: Value = client
-        .get(api_url("/review"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let review = h.get_json("/review").await;
     assert_eq!(review["count"], 3);
     assert_eq!(review["can_bring_in"], 1);
     let items = review["items"].as_array().unwrap();
@@ -2149,29 +1843,17 @@ async fn power_up_review_merges_hub_items_and_local_problems_and_brings_in() {
         json!({ "ids": ["../bad"] }),
         json!({ "ids": ["no-colon-id"] }),
     ] {
-        let r = client
-            .post(api_url("/review/bring-in"))
-            .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .json(&bad)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(
+            h.post_json("/review/bring-in", &bad).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
     }
 
     // Valid 1-click bring-in bridges cleanly to `bring_in`.
-    let brought: Value = client
-        .post(api_url("/review/bring-in"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "ids": ["skill:handcrafted"] }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let brought = h
+        .post_json_value("/review/bring-in", &json!({ "ids": ["skill:handcrafted"] }))
+        .await;
     assert_eq!(brought["brought_in"], json!(["skill:handcrafted"]));
 }
 
@@ -2180,37 +1862,29 @@ async fn power_up_review_merges_hub_items_and_local_problems_and_brings_in() {
 async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop_socket() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths::new(tmp.path());
+    let spawn_open_hub = |desktop_cfg: DesktopOpenConfig| {
+        let p = paths.clone();
+        OverlayHarness::spawn_on_paths(
+            p,
+            |port| UpstreamOrigin::fixed("http://127.0.0.1:1", port),
+            |s| {
+                s.gateway_override = Some((
+                    "https://hub.example.test".to_owned(),
+                    Zeroizing::new("atg_test_gateway_token".to_owned()),
+                ));
+                s.desktop_open_override = Some(desktop_cfg);
+            },
+        )
+    };
 
     // 1. Web fallback when no desktop socket or binary exists.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port = listener.local_addr().unwrap().port();
-    let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
-    let token = identity.api_token().to_owned();
-
-    let mut state = OverlayState::with_parts(
-        paths.clone(),
-        identity,
-        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port),
-        overlay_port,
-    )
-    .unwrap();
-    state.gateway_override = Some((
-        "https://hub.example.test".to_owned(),
-        Zeroizing::new("atg_test_gateway_token".to_owned()),
-    ));
-    state.desktop_open_override = Some(DesktopOpenConfig {
+    let h = spawn_open_hub(DesktopOpenConfig {
         socket_candidates: vec![tmp.path().join("missing.sock")],
         binary_candidates: vec![tmp.path().join("missing-bin")],
         #[cfg(not(target_os = "macos"))]
         search_path: false,
-    });
-    let overlay_router = app(Arc::new(state));
-    let _handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, overlay_router).await;
-    });
-
-    let client = reqwest::Client::new();
-    let api_url = |p: &str| format!("http://127.0.0.1:{overlay_port}/__mixtape__/api{p}");
+    })
+    .await;
 
     // Path traversal, protocol-relative, absolute URL, backslash, whitespace, `#`,
     // control chars, and encoded sequences -> 400.
@@ -2233,29 +1907,19 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
         "/skills/%252e",
         "skills",
     ] {
-        let r = client
-            .post(api_url("/open-hub"))
-            .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .json(&json!({ "path": bad_path }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad_path}");
+        assert_eq!(
+            h.post_json("/open-hub", &json!({ "path": bad_path }))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "{bad_path}"
+        );
     }
 
     // Valid relative path falls back to web URL when desktop isn't present.
-    let web_res: Value = client
-        .post(api_url("/open-hub"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "path": "/skills" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let web_res = h
+        .post_json_value("/open-hub", &json!({ "path": "/skills" }))
+        .await;
     assert_eq!(web_res["opened"], "web");
     assert_eq!(web_res["url"], "https://hub.example.test/skills");
 
@@ -2274,43 +1938,16 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
     let symlink_sock = safe_dir.join("link.sock");
     std::os::unix::fs::symlink(&real_sock, &symlink_sock).unwrap();
 
-    let listener_unsafe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port_unsafe = listener_unsafe.local_addr().unwrap().port();
-    let identity_unsafe = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
-    let token_unsafe = identity_unsafe.api_token().to_owned();
-    let mut state_unsafe = OverlayState::with_parts(
-        paths.clone(),
-        identity_unsafe,
-        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port_unsafe),
-        overlay_port_unsafe,
-    )
-    .unwrap();
-    state_unsafe.gateway_override = Some((
-        "https://hub.example.test".to_owned(),
-        Zeroizing::new("atg_test_gateway_token".to_owned()),
-    ));
-    state_unsafe.desktop_open_override = Some(DesktopOpenConfig {
+    let h_unsafe = spawn_open_hub(DesktopOpenConfig {
         socket_candidates: vec![unsafe_sock, symlink_sock],
         binary_candidates: vec![],
         #[cfg(not(target_os = "macos"))]
         search_path: false,
-    });
-    let _handle_unsafe = tokio::spawn(async move {
-        let _ = axum::serve(listener_unsafe, app(Arc::new(state_unsafe))).await;
-    });
-    let refused_res: Value = client
-        .post(format!(
-            "http://127.0.0.1:{overlay_port_unsafe}/__mixtape__/api/open-hub"
-        ))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token_unsafe}"))
-        .json(&json!({ "path": "/skills" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    })
+    .await;
+    let refused_res = h_unsafe
+        .post_json_value("/open-hub", &json!({ "path": "/skills" }))
+        .await;
     assert_eq!(refused_res["opened"], "web");
 
     // 3. prefer_browser_if_cold skips cold Desktop launch so path-critical URLs are never dropped,
@@ -2318,44 +1955,20 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
     let fake_bin = safe_dir.join("mixtape-desktop");
     std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let listener_cold = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port_cold = listener_cold.local_addr().unwrap().port();
-    let identity_cold = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
-    let token_cold = identity_cold.api_token().to_owned();
-    let mut state_cold = OverlayState::with_parts(
-        paths.clone(),
-        identity_cold,
-        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port_cold),
-        overlay_port_cold,
-    )
-    .unwrap();
-    state_cold.gateway_override = Some((
-        "https://hub.example.test".to_owned(),
-        Zeroizing::new("atg_test_gateway_token".to_owned()),
-    ));
-    state_cold.desktop_open_override = Some(DesktopOpenConfig {
+    let h_cold = spawn_open_hub(DesktopOpenConfig {
         socket_candidates: vec![],
         binary_candidates: vec![fake_bin],
         #[cfg(not(target_os = "macos"))]
         search_path: false,
-    });
-    let _handle_cold = tokio::spawn(async move {
-        let _ = axum::serve(listener_cold, app(Arc::new(state_cold))).await;
-    });
+    })
+    .await;
 
-    let cold_browser: Value = client
-        .post(format!(
-            "http://127.0.0.1:{overlay_port_cold}/__mixtape__/api/open-hub"
-        ))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token_cold}"))
-        .json(&json!({ "path": "/mcp/connect/tok_123", "prefer_browser_if_cold": true }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let cold_browser = h_cold
+        .post_json_value(
+            "/open-hub",
+            &json!({ "path": "/mcp/connect/tok_123", "prefer_browser_if_cold": true }),
+        )
+        .await;
     assert_eq!(cold_browser["opened"], "web");
     assert_eq!(
         cold_browser["url"],
@@ -2364,19 +1977,9 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
 
     #[cfg(not(target_os = "macos"))]
     {
-        let cold_launch: Value = client
-            .post(format!(
-                "http://127.0.0.1:{overlay_port_cold}/__mixtape__/api/open-hub"
-            ))
-            .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-            .header(header::AUTHORIZATION, format!("Bearer {token_cold}"))
-            .json(&json!({ "path": "/skills" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let cold_launch = h_cold
+            .post_json_value("/open-hub", &json!({ "path": "/skills" }))
+            .await;
         assert_eq!(cold_launch["opened"], "desktop");
         assert_eq!(cold_launch["method"], "launch");
         assert_eq!(cold_launch["url"], "https://hub.example.test/skills");
@@ -2393,65 +1996,30 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
         buf
     });
 
-    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port2 = listener2.local_addr().unwrap().port();
-    let identity2 = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
-    let token2 = identity2.api_token().to_owned();
-    let mut state2 = OverlayState::with_parts(
-        paths,
-        identity2,
-        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port2),
-        overlay_port2,
-    )
-    .unwrap();
-    state2.gateway_override = Some((
-        "https://hub.example.test".to_owned(),
-        Zeroizing::new("atg_test_gateway_token".to_owned()),
-    ));
-    state2.desktop_open_override = Some(DesktopOpenConfig {
+    let h2 = spawn_open_hub(DesktopOpenConfig {
         socket_candidates: vec![sock_path],
         binary_candidates: vec![],
         #[cfg(not(target_os = "macos"))]
         search_path: false,
-    });
-    let overlay_router2 = app(Arc::new(state2));
-    let _handle2 = tokio::spawn(async move {
-        let _ = axum::serve(listener2, overlay_router2).await;
-    });
+    })
+    .await;
 
     // Query-string path is not sent over the control socket; falls back to web.
-    let query_res: Value = client
-        .post(format!(
-            "http://127.0.0.1:{overlay_port2}/__mixtape__/api/open-hub"
-        ))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token2}"))
-        .json(&json!({ "path": "/skills?outside=1" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let query_res = h2
+        .post_json_value("/open-hub", &json!({ "path": "/skills?outside=1" }))
+        .await;
     assert_eq!(query_res["opened"], "web");
     assert_eq!(
         query_res["url"],
         "https://hub.example.test/skills?outside=1"
     );
 
-    let focus_res: Value = client
-        .post(format!(
-            "http://127.0.0.1:{overlay_port2}/__mixtape__/api/open-hub"
-        ))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token2}"))
-        .json(&json!({ "path": "/mcp/connect/tok_123", "prefer_browser_if_cold": true }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let focus_res = h2
+        .post_json_value(
+            "/open-hub",
+            &json!({ "path": "/mcp/connect/tok_123", "prefer_browser_if_cold": true }),
+        )
+        .await;
     assert_eq!(focus_res["opened"], "desktop");
     assert_eq!(focus_res["method"], "focus");
     assert_eq!(
@@ -2467,67 +2035,17 @@ async fn power_up_open_hub_validates_paths_falls_back_to_web_and_focuses_desktop
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn power_up_artifacts_subagents_and_mcp_secret_link() {
     // 1. Enabled hub mock (Artifacts + Subagents + MCP secret link).
-    let gw_log = Arc::new(MockGatewayCalls::default());
-    let gw_router = Router::new()
-        .route("/gateway/mixtape", post(mock_gateway_handler))
-        .with_state(Arc::clone(&gw_log));
-    let (gw_port, _gw_handle) = spawn_router(gw_router).await;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = Paths::new(tmp.path());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port = listener.local_addr().unwrap().port();
-    let identity = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
-    let token = identity.api_token().to_owned();
-
-    let mut state = OverlayState::with_parts(
-        paths.clone(),
-        identity,
-        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port),
-        overlay_port,
-    )
-    .unwrap();
-    state.gateway_override = Some((
-        format!("http://127.0.0.1:{gw_port}"),
-        Zeroizing::new("atg_test_gateway_token".to_owned()),
-    ));
-    state.disable_local_sync = true;
-    let overlay_router = app(Arc::new(state));
-    let _handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, overlay_router).await;
-    });
-
-    let client = reqwest::Client::new();
-    let api_url = |p: &str| format!("http://127.0.0.1:{overlay_port}/__mixtape__/api{p}");
+    let h = OverlayHarness::spawn_api().await;
 
     // Artifacts list, read (with comments), promote (valid + validation rejection).
-    let arts: Value = client
-        .get(api_url("/artifacts"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let arts = h.get_json("/artifacts").await;
     assert_eq!(arts["enabled"], true);
     assert_eq!(arts["count"], 1);
     assert!(arts["hub_url"].as_str().unwrap().ends_with("/artifacts"));
 
-    let art_detail: Value = client
-        .get(api_url("/artifacts/q3-report"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let art_detail = h.get_json("/artifacts/q3-report").await;
     assert_eq!(art_detail["unresolved_comments"], 1);
     assert_eq!(art_detail["comments"].as_array().unwrap().len(), 1);
     assert!(
@@ -2537,73 +2055,40 @@ async fn power_up_artifacts_subagents_and_mcp_secret_link() {
             .ends_with("/artifacts/q3-report")
     );
 
-    let bad_promote = client
-        .post(api_url("/artifacts/q3-report/promote"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "version": 0 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad_promote.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        h.post_json("/artifacts/q3-report/promote", &json!({ "version": 0 }))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
 
-    let ok_promote: Value = client
-        .post(api_url("/artifacts/q3-report/promote"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "version": 2 }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let ok_promote = h
+        .post_json_value("/artifacts/q3-report/promote", &json!({ "version": 2 }))
+        .await;
     assert_eq!(ok_promote["artifact"]["live"], 2);
 
     // Subagents list, read, upsert, delete.
-    let subs: Value = client
-        .get(api_url("/subagents"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let subs = h.get_json("/subagents").await;
     assert_eq!(subs["enabled"], true);
     assert_eq!(subs["count"], 1);
 
-    let sub_read: Value = client
-        .get(api_url("/subagents/code-reviewer"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let sub_read = h.get_json("/subagents/code-reviewer").await;
     assert_eq!(sub_read["name"], "code-reviewer");
 
-    let sub_put = client
-        .put(api_url("/subagents/code-reviewer"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "content": "---\nname: code-reviewer\ndescription: Updated\n---\nBody\n" }))
-        .send()
+    assert_eq!(
+        h.put_json(
+            "/subagents/code-reviewer",
+            &json!({ "content": "---\nname: code-reviewer\ndescription: Updated\n---\nBody\n" }),
+        )
         .await
-        .unwrap();
-    assert_eq!(sub_put.status(), StatusCode::OK);
+        .status(),
+        StatusCode::OK
+    );
 
-    let sub_del = client
-        .delete(api_url("/subagents/code-reviewer"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(sub_del.status(), StatusCode::OK);
+    assert_eq!(
+        h.delete_api("/subagents/code-reviewer").await.status(),
+        StatusCode::OK
+    );
 
     // MCP secret-link validation + valid key_name / oauth_server bridging.
     for bad in [
@@ -2612,28 +2097,19 @@ async fn power_up_artifacts_subagents_and_mcp_secret_link() {
         json!({ "key_name": "BAD KEY!" }),
         json!({ "oauth_server": "../escape" }),
     ] {
-        let r = client
-            .post(api_url("/mcp/secret-link"))
-            .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .json(&bad)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(
+            h.post_json("/mcp/secret-link", &bad).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
     }
 
-    let link_res: Value = client
-        .post(api_url("/mcp/secret-link"))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .json(&json!({ "key_name": "search_api_key", "note": "From overlay" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let link_res = h
+        .post_json_value(
+            "/mcp/secret-link",
+            &json!({ "key_name": "search_api_key", "note": "From overlay" }),
+        )
+        .await;
     assert_eq!(link_res["link_id"], "tok_123");
 
     // 2. Disabled hub mock: Artifacts & Subagents cleanly answer `{ enabled: false, ... }`.
@@ -2658,53 +2134,23 @@ async fn power_up_artifacts_subagents_and_mcp_secret_link() {
         }),
     );
     let (off_port, _off_handle) = spawn_router(off_router).await;
-    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let overlay_port2 = listener2.local_addr().unwrap().port();
-    let identity2 = OverlayIdentity::load_or_create(&paths.t3_overlay_key).unwrap();
-    let token2 = identity2.api_token().to_owned();
-    let mut state2 = OverlayState::with_parts(
-        paths,
-        identity2,
-        UpstreamOrigin::fixed("http://127.0.0.1:1", overlay_port2),
-        overlay_port2,
+    let h2 = OverlayHarness::spawn_on_paths(
+        h.paths.clone(),
+        |port| UpstreamOrigin::fixed("http://127.0.0.1:1", port),
+        |s| {
+            s.gateway_override = Some((
+                format!("http://127.0.0.1:{off_port}"),
+                Zeroizing::new("atg_test_gateway_token".to_owned()),
+            ));
+        },
     )
-    .unwrap();
-    state2.gateway_override = Some((
-        format!("http://127.0.0.1:{off_port}"),
-        Zeroizing::new("atg_test_gateway_token".to_owned()),
-    ));
-    let overlay_router2 = app(Arc::new(state2));
-    let _handle2 = tokio::spawn(async move {
-        let _ = axum::serve(listener2, overlay_router2).await;
-    });
+    .await;
 
-    let arts_off: Value = client
-        .get(format!(
-            "http://127.0.0.1:{overlay_port2}/__mixtape__/api/artifacts"
-        ))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token2}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let arts_off = h2.get_json("/artifacts").await;
     assert_eq!(arts_off["enabled"], false);
     assert_eq!(arts_off["artifacts"], json!([]));
 
-    let subs_off: Value = client
-        .get(format!(
-            "http://127.0.0.1:{overlay_port2}/__mixtape__/api/subagents"
-        ))
-        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
-        .header(header::AUTHORIZATION, format!("Bearer {token2}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let subs_off = h2.get_json("/subagents").await;
     assert_eq!(subs_off["enabled"], false);
     assert_eq!(subs_off["subagents"], json!([]));
 }

@@ -6,28 +6,20 @@
 //! applying strictly routine updates.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
-use ed25519_dalek::{Signer as _, SigningKey};
+use ed25519_dalek::SigningKey;
 use mixtape_client::pass::{self, Fetched};
 use mixtape_client::sources::NoHub;
 use mixtape_core::kernel::{Slug, TreeHash};
 use mixtape_core::release::{
-    CommitId, DelegatedSignature, Delegation, DelegationScope, FORMAT, MAX_DELEGATION_TTL,
-    Manifest, ProjectRef, SignedDelegation, SignedRelease, SourceId,
+    CommitId, DelegationScope, MAX_DELEGATION_TTL, Manifest, ProjectRef, SignedRelease, SourceId,
 };
-use mixtape_verify::encode;
-use sha2::{Digest as _, Sha256};
 
-use crate::common::{HUB, Key, World, git, signed, snapshot};
+use crate::common::{Key, World, commit_file_mode, git, sign_delegated_scoped, signed, snapshot};
 
 fn commit_file(dir: &Path, rel: &str, content: &str) {
-    let path = dir.join(rel);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, content).unwrap();
-    git(dir, &["add", rel]);
-    git(dir, &["commit", "-q", "-m", &format!("update {rel}")]);
+    commit_file_mode(dir, rel, content, None);
 }
 
 /// Commits `rel` directly into the git index with exact casing so mixed-case and
@@ -77,45 +69,18 @@ fn sign_delegated(
     issued_at: u64,
     expires_at: u64,
 ) -> SignedRelease {
-    let del = Delegation {
-        format: FORMAT,
-        hub: HUB.to_owned(),
-        delegate_public_key: encode(delegate.verifying_key().as_bytes()),
-        delegate_alg: None,
+    sign_delegated_scoped(
+        manifest,
+        owner,
+        delegate,
         issued_at,
-        expires_at: Some(expires_at),
-        scope: DelegationScope::RoutineOnly,
-    };
-    let del_bytes = serde_json::to_vec(&del).unwrap();
-    let del_sig = owner.sign(&mixtape_verify::delegation_challenge(&del_bytes));
-    let manifest_bytes = serde_json::to_vec(manifest).unwrap();
-    let manifest_digest: [u8; 32] = Sha256::digest(&manifest_bytes).into();
-    let ed_sig = delegate.sign(&manifest_digest);
-    SignedRelease::delegated(
-        manifest.number,
-        encode(&manifest_bytes),
-        DelegatedSignature {
-            delegation: SignedDelegation {
-                bytes: del_bytes,
-                signature: del_sig,
-            },
-            signature: encode(&ed_sig.to_bytes()),
-        },
+        Some(expires_at),
+        DelegationScope::RoutineOnly,
     )
 }
 
 fn run_at(w: &mut World, release: &SignedRelease, now: u64) -> pass::Pass {
-    let p = pass::run(
-        &w.paths,
-        &w.config,
-        &w.state,
-        Fetched::Release(Box::new(release.clone())),
-        &NoHub,
-        false,
-        now,
-    );
-    w.state = p.state.clone();
-    p
+    w.run_at(release, now)
 }
 
 fn refresh_knowledge_source(w: &mut World) {
@@ -203,12 +168,7 @@ fn assert_delegated_refused(
 }
 
 fn commit_mode(dir: &Path, rel: &str, content: &str, mode: u32) {
-    let path = dir.join(rel);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, content).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-    git(dir, &["add", rel]);
-    git(dir, &["commit", "-q", "-m", &format!("add {rel}")]);
+    commit_file_mode(dir, rel, content, Some(mode));
 }
 
 #[test]
@@ -1424,30 +1384,13 @@ fn an_unsynchronized_clock_refuses_delegated_updates_but_not_owner_signed_ones()
         created: NOW + 180,
         ..w.manifest(4, &[&owner])
     };
-    let del = Delegation {
-        format: FORMAT,
-        hub: HUB.to_owned(),
-        delegate_public_key: encode(del_key.verifying_key().as_bytes()),
-        delegate_alg: None,
-        issued_at: NOW,
-        expires_at: None,
-        scope: DelegationScope::RoutineOnly,
-    };
-    let del_bytes = serde_json::to_vec(&del).unwrap();
-    let del_sig = owner.sign(&mixtape_verify::delegation_challenge(&del_bytes));
-    let manifest_bytes = serde_json::to_vec(&m4).unwrap();
-    let manifest_digest: [u8; 32] = Sha256::digest(&manifest_bytes).into();
-    let ed_sig = del_key.sign(&manifest_digest);
-    let never_expiring = SignedRelease::delegated(
-        m4.number,
-        encode(&manifest_bytes),
-        DelegatedSignature {
-            delegation: SignedDelegation {
-                bytes: del_bytes,
-                signature: del_sig,
-            },
-            signature: encode(&ed_sig.to_bytes()),
-        },
+    let never_expiring = sign_delegated_scoped(
+        &m4,
+        &owner,
+        &del_key,
+        NOW,
+        None,
+        DelegationScope::RoutineOnly,
     );
     let p = run_on(
         &mut w,

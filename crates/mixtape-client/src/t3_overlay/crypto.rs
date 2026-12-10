@@ -307,10 +307,7 @@ pub fn encode_spki_der(raw_verifying_key: &[u8]) -> Vec<u8> {
 }
 
 /// Decodes a DER `SubjectPublicKeyInfo` (base64url) back into an `MlDsa44` verifying key.
-///
-/// # Errors
-/// If the input isn't valid base64url or doesn't carry the exact ML-DSA-44 SPKI prefix and length.
-pub fn decode_spki_b64url(public_key_b64url: &str) -> Result<Box<VerifyingKey<MlDsa44>>, String> {
+fn decode_spki_b64url(public_key_b64url: &str) -> Result<Box<VerifyingKey<MlDsa44>>, String> {
     let der = URL_SAFE_NO_PAD
         .decode(public_key_b64url)
         .map_err(|_| "invalid base64url public key".to_owned())?;

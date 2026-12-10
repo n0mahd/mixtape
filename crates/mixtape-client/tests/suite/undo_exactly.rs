@@ -10,130 +10,15 @@
 use crate::common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::common::{Key, World, git, signed, source_at};
-use mixtape_client::pass::{self, Fetched};
+use crate::common::{
+    Key, World, arm_git_step as arm, git, kept_holding, said, signed, source_at, writable,
+};
 
-fn kept_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            let p = e.path();
-            let m = fs::symlink_metadata(&p).unwrap();
-            if m.is_dir() {
-                stack.push(p);
-            } else if m.is_file()
-                && m.len() == needle.len() as u64
-                && fs::read(&p).is_ok_and(|b| b == needle)
-            {
-                out.push(p);
-            }
-        }
-    }
-    out
-}
-
-fn writable(path: &Path) {
-    let mode = fs::metadata(path).unwrap().permissions().mode();
-    fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200)).unwrap();
-}
-
-fn said(pass: &pass::Pass) -> String {
-    [&pass.lines, &pass.problems, &pass.summary]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn bump(w: &mut World, n: u64) {
-    w.change_knowledge(&[(
-        "skills/alpha/SKILL.md",
-        Some(&format!("---\nname: alpha\n---\nv{n}\n")),
-    )]);
-}
-
-fn offline(w: &World) -> pass::Pass {
-    pass::run(
-        &w.paths,
-        &w.config,
-        &w.state,
-        Fetched::Unreachable("offline".into()),
-        &mixtape_client::sources::NoHub,
-        false,
-        1,
-    )
-}
-
-// ------------------------------------------------------------ one exact git step
-
-/// Runs the ignored test `name` again in a child process whose `git` is a wrapper: once
-/// `$MIXTAPE_STEP_DIR/arm` exists, the first git command naming a word listed in
-/// `$MIXTAPE_STEP_DIR/on` runs `$MIXTAPE_STEP_DIR/hook` before it (or after it, when
-/// `$MIXTAPE_STEP_DIR/after` exists). A hook may arm the next one.
 fn at_git_step(name: &str) {
-    let dir = tempfile::tempdir().unwrap();
-    let real = Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .unwrap();
-    let real = String::from_utf8(real.stdout).unwrap();
-    let real = real.trim();
-    let bin = dir.path().join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    let wrapper = format!(
-        "#!/bin/sh\nd=\"$MIXTAPE_STEP_DIR\"\nif [ -e \"$d/arm\" ]; then\n  for a in \"$@\"; do\n    \
-         if grep -qxF -- \"$a\" \"$d/on\"; then\n      rm -f \"$d/arm\"\n      \
-         if [ -e \"$d/after\" ]; then rm -f \"$d/after\"; {real} \"$@\"; s=$?; sh \"$d/hook\" >&2; exit $s; fi\n      \
-         sh \"$d/hook\" >&2; break\n    fi\n  done\nfi\nexec {real} \"$@\"\n"
-    );
-    fs::write(bin.join("git"), wrapper).unwrap();
-    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let exact = format!("suite::undo_exactly::{name}");
-    let out = Command::new(std::env::current_exe().unwrap())
-        .args([
-            exact.as_str(),
-            "--exact",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("PATH", path)
-        .env("MIXTAPE_STEP_DIR", dir.path())
-        .output()
-        .unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out.status.success() && text.contains("1 passed"), "{text}");
-    assert!(
-        !dir.path().join("arm").exists(),
-        "the step never came: {text}"
-    );
-}
-
-/// In the child: the step to act at and the hook, armed. None outside the child.
-fn arm(on: &[&str], hook: &str, after: bool) -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os("MIXTAPE_STEP_DIR")?);
-    fs::write(dir.join("on"), on.join("\n") + "\n").unwrap();
-    fs::write(dir.join("hook"), hook).unwrap();
-    if after {
-        fs::write(dir.join("after"), "").unwrap();
-    }
-    fs::write(dir.join("arm"), "").unwrap();
-    Some(dir)
+    common::at_git_step("undo_exactly", name);
 }
 
 /// A hook that copies Mixtape's copies as they are at that moment to `snapshot`.
@@ -175,14 +60,14 @@ fn in_child_an_interrupted_checkout_is_undone_into_the_tree_it_replaced() {
     let other = w.paths.sources.join(".knowledge.mixtape-0-0");
     fs::create_dir_all(other.join("skills")).unwrap();
     fs::write(other.join("skills/WRONG.md"), "from another tree\n").unwrap();
-    bump(&mut w, 2);
+    w.bump(2);
     let snapshot = w.root.join("snapshot");
     if arm(&["checkout"], &snapshot_hook(&w, &snapshot), false).is_none() {
         return;
     }
     w.apply(2, &key);
     as_if_killed_there(&w, &snapshot);
-    let pass = offline(&w);
+    let pass = w.offline();
     assert!(
         !w.copy("knowledge/skills/WRONG.md").exists(),
         "{}",
@@ -213,14 +98,14 @@ fn in_child_an_interrupted_checkout_puts_the_recorded_commit_back_too() {
     let key = Key::new(1, "Laptop");
     let mut w = World::new(&key);
     w.apply(1, &key);
-    bump(&mut w, 2);
+    w.bump(2);
     let snapshot = w.root.join("snapshot");
     if arm(&["update-ref"], &snapshot_hook(&w, &snapshot), true).is_none() {
         return;
     }
     w.apply(2, &key);
     as_if_killed_there(&w, &snapshot);
-    let undone = offline(&w);
+    let undone = w.offline();
     let pass = w.apply(2, &key);
     assert_eq!(pass.report.kept, [], "{}\n{}", said(&undone), said(&pass));
     assert_eq!(
@@ -242,7 +127,7 @@ fn in_child_a_save_while_a_failed_checkouts_new_tree_is_compared() {
     let key = Key::new(1, "Laptop");
     let mut w = World::new(&key);
     w.apply(1, &key);
-    bump(&mut w, 2);
+    w.bump(2);
     let target = w.home().join(".claude/skills/gamma/late.md");
     let lock = w.copy("knowledge/.git/refs/mixtape/applied.lock");
     let Some(dir) = std::env::var_os("MIXTAPE_STEP_DIR").map(PathBuf::from) else {
@@ -287,7 +172,7 @@ fn in_child_a_new_tree_whose_saves_couldnt_be_kept() {
     let key = Key::new(1, "Laptop");
     let mut w = World::new(&key);
     w.apply(1, &key);
-    bump(&mut w, 2);
+    w.bump(2);
     let link = w.home().join(".claude/skills/gamma/alias");
     let lock = w.copy("knowledge/.git/refs/mixtape/applied.lock");
     // A link saved into the new tree (a kept copy can't carry one), and recording fails.

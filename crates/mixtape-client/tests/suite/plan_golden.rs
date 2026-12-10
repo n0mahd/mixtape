@@ -10,20 +10,7 @@ use std::path::{Path, PathBuf};
 use mixtape_client::desired;
 use mixtape_client::plan::{self, Action, Plan};
 
-use crate::common;
-
-/// Writes a file; `*.sh` files are made executable, as hook scripts are committed.
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-    if path.extension().is_some_and(|e| e == "sh") {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-}
-
-const HOOK: &str =
-    "description = \"Guard\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash\"\nrun = \"run.sh\"\n";
+use crate::common::{self, HOOK, write};
 
 /// A home with every harness, a store, an adopted folder and the entries Mixtape must
 /// create, keep, repoint, remove or refuse.

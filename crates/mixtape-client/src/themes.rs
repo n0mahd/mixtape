@@ -98,6 +98,7 @@ pub const HERDR_LOOK_FILES: [(&str, &str); 10] = [
 ];
 
 /// Every token key expected in `herdr-app 0.1.21`'s `colors` map.
+#[cfg(test)]
 pub const HERDR_COLOR_KEYS: [&str; 21] = [
     "canvas",
     "chrome",

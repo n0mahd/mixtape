@@ -8,44 +8,10 @@ use std::ffi::OsStr;
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{PermissionsExt as _, symlink};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::symlink;
 
-use crate::common::{Key, World, git, signed};
+use crate::common::{Key, World, git, kept_holding, said, signed, writable};
 use mixtape_client::pass::{self, Fetched};
-
-/// Every kept copy under `dir` holding exactly `needle`.
-fn kept_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            let p = e.path();
-            let m = fs::symlink_metadata(&p).unwrap();
-            if m.is_dir() {
-                stack.push(p);
-            } else if m.is_file() && fs::read(&p).is_ok_and(|b| b == needle) {
-                out.push(p);
-            }
-        }
-    }
-    out
-}
-
-/// Gives a path (through a link too) its owner's write bit, as an older mxtp left it.
-fn writable(path: &Path) {
-    let mode = fs::metadata(path).unwrap().permissions().mode();
-    fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200)).unwrap();
-}
-
-fn said(pass: &pass::Pass) -> String {
-    [&pass.lines, &pass.problems, &pass.summary]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 /// N1: a commit made in the copy, and a file staged there and then deleted.
 #[test]

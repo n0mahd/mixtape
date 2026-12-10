@@ -9,12 +9,16 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
 use mixtape_client::config::{Config, Paths, State};
 use mixtape_client::pass::{self, Fetched, Pass};
+use mixtape_client::sources::{Hub, NoHub};
+use mixtape_client::{desired, plan};
 use mixtape_core::kernel::Slug;
 use mixtape_core::kernel::TreeHash;
 use mixtape_core::release::{
-    CommitId, FORMAT, Manifest, OwnerKey, ProjectRef, Signature, SignedRelease, Source, SourceId,
+    CommitId, DelegatedSignature, Delegation, DelegationScope, FORMAT, Manifest, OwnerKey,
+    ProjectRef, Signature, SignedDelegation, SignedRelease, Source, SourceId,
 };
 use mixtape_verify::encode;
 use p256::ecdsa::SigningKey;
@@ -133,6 +137,8 @@ pub struct World {
     pub _tmp: tempfile::TempDir,
     /// The temp folder everything lives in (canonical).
     pub root: PathBuf,
+    /// Where pinned trees come from before the remotes; none unless a test sets one.
+    pub hub: Box<dyn Hub>,
     pub paths: Paths,
     pub config: Config,
     pub state: State,
@@ -180,6 +186,7 @@ impl World {
         World {
             _tmp: tmp,
             root,
+            hub: Box::new(NoHub),
             paths: Paths::new(&home),
             config: Config {
                 hub: HUB.into(),
@@ -282,17 +289,56 @@ impl World {
 
     /// Runs a pass and keeps the resulting state, as `mxtp run` does.
     pub fn run(&mut self, release: &SignedRelease, dry_run: bool) -> Pass {
+        self.run_at_mode(release, dry_run, 1)
+    }
+
+    /// Runs a pass at timestamp `now` and keeps the resulting state.
+    pub fn run_at(&mut self, release: &SignedRelease, now: u64) -> Pass {
+        self.run_at_mode(release, false, now)
+    }
+
+    fn run_at_mode(&mut self, release: &SignedRelease, dry_run: bool, now: u64) -> Pass {
         let pass = pass::run(
             &self.paths,
             &self.config,
             &self.state,
             Fetched::Release(Box::new(release.clone())),
-            &mixtape_client::sources::NoHub,
+            &*self.hub,
             dry_run,
-            1,
+            now,
         );
         self.state = pass.state.clone();
         pass
+    }
+
+    /// Runs an offline pass (`Fetched::Unreachable`) without changing `self.state`.
+    pub fn offline(&self) -> Pass {
+        pass::run(
+            &self.paths,
+            &self.config,
+            &self.state,
+            Fetched::Unreachable("offline".into()),
+            &NoHub,
+            false,
+            1,
+        )
+    }
+
+    /// The plan for the world's local copies as they stand.
+    pub fn plan_now(&self) -> plan::Plan {
+        let d = desired::read(
+            Some(&self.copy("knowledge")),
+            Some(&self.copy("public-skills")),
+        );
+        plan::plan(self.home(), &d, std::slice::from_ref(&self.paths.sources))
+    }
+
+    /// Commits a routine knowledge bump on `skills/alpha/SKILL.md` (`v{n}`) and repins it.
+    pub fn bump(&mut self, n: u64) {
+        self.change_knowledge(&[(
+            "skills/alpha/SKILL.md",
+            Some(&format!("---\nname: alpha\n---\nv{n}\n")),
+        )]);
     }
 
     /// Signs and runs release `number` as it stands, and checks it applied.
@@ -389,4 +435,182 @@ pub fn exists(path: &Path) -> bool {
 /// `git status --porcelain` in `dir`: empty when the owner's checkout looks untouched.
 pub fn status(dir: &Path) -> String {
     git(dir, &["status", "--porcelain", "--untracked-files=all"])
+}
+
+/// Every kept copy under `dir` holding exactly `needle`.
+pub fn kept_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            let m = fs::symlink_metadata(&p).unwrap();
+            if m.is_dir() {
+                stack.push(p);
+            } else if m.is_file()
+                && m.len() == needle.len() as u64
+                && fs::read(&p).is_ok_and(|b| b == needle)
+            {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Gives a path (through a link too) its owner's write bit, as an older mxtp left it.
+pub fn writable(path: &Path) {
+    let mode = fs::metadata(path).unwrap().permissions().mode();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200)).unwrap();
+}
+
+/// All output lines, problems and summary from a pass joined for assertion messages.
+pub fn said(pass: &Pass) -> String {
+    [&pass.lines, &pass.problems, &pass.summary]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Runs the ignored test `suite::<module>::<name>` in a child process whose `git` wrapper
+/// runs `$MIXTAPE_STEP_DIR/hook` once when a git command names a word in `$MIXTAPE_STEP_DIR/on`
+/// (before it, or after it when `$MIXTAPE_STEP_DIR/after` exists).
+pub fn at_git_step(module: &str, name: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap();
+    let real = real.trim();
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let wrapper = format!(
+        "#!/bin/sh\nd=\"$MIXTAPE_STEP_DIR\"\nif [ -e \"$d/arm\" ]; then\n  for a in \"$@\"; do\n    \
+         if grep -qxF -- \"$a\" \"$d/on\"; then\n      rm -f \"$d/arm\"\n      \
+         if [ -e \"$d/after\" ]; then rm -f \"$d/after\"; {real} \"$@\"; s=$?; sh \"$d/hook\" >&2; exit $s; fi\n      \
+         sh \"$d/hook\" >&2; break\n    fi\n  done\nfi\nexec {real} \"$@\"\n"
+    );
+    fs::write(bin.join("git"), wrapper).unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let exact = format!("suite::{module}::{name}");
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            exact.as_str(),
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("PATH", path)
+        .env("MIXTAPE_STEP_DIR", dir.path())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    assert!(
+        !dir.path().join("arm").exists(),
+        "the step never came: {text}"
+    );
+}
+
+/// In a child started by [`at_git_step`]: arms `hook` for the next git command matching `on`.
+pub fn arm_git_step(on: &[&str], hook: &str, after: bool) -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("MIXTAPE_STEP_DIR")?);
+    fs::write(dir.join("on"), on.join("\n") + "\n").unwrap();
+    fs::write(dir.join("hook"), hook).unwrap();
+    if after {
+        fs::write(dir.join("after"), "").unwrap();
+    }
+    fs::write(dir.join("arm"), "").unwrap();
+    Some(dir)
+}
+
+/// Signs `manifest` with `delegate` under an owner-signed delegation of `scope`.
+pub fn sign_delegated_scoped(
+    manifest: &Manifest,
+    owner: &Key,
+    delegate: &EdSigningKey,
+    issued_at: u64,
+    expires_at: Option<u64>,
+    scope: DelegationScope,
+) -> SignedRelease {
+    let del = Delegation {
+        format: FORMAT,
+        hub: HUB.to_owned(),
+        delegate_public_key: encode(delegate.verifying_key().as_bytes()),
+        delegate_alg: None,
+        issued_at,
+        expires_at,
+        scope,
+    };
+    let del_bytes = serde_json::to_vec(&del).unwrap();
+    let del_sig = owner.sign(&mixtape_verify::delegation_challenge(&del_bytes));
+    let bytes = serde_json::to_vec(manifest).unwrap();
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    SignedRelease::delegated(
+        manifest.number,
+        encode(&bytes),
+        DelegatedSignature {
+            delegation: SignedDelegation {
+                bytes: del_bytes,
+                signature: del_sig,
+            },
+            signature: encode(&delegate.sign(&digest).to_bytes()),
+        },
+    )
+}
+
+/// Writes `rel` inside `dir` (with optional Unix mode) and commits it.
+pub fn commit_file_mode(dir: &Path, rel: &str, content: &str, mode: Option<u32>) {
+    let path = dir.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, content).unwrap();
+    if let Some(m) = mode {
+        fs::set_permissions(&path, fs::Permissions::from_mode(m)).unwrap();
+    }
+    git(dir, &["add", rel]);
+    git(dir, &["commit", "-q", "-m", &format!("update {rel}")]);
+}
+
+/// Runs `sql` (and dot-commands, one per line) in the `sqlite3` CLI on `db`, or `None`
+/// when the CLI isn't installed.
+pub fn sqlite(db: &Path, sql: &str) -> Option<()> {
+    use std::io::Write as _;
+    let script: String = sql.lines().flat_map(|l| [l.trim(), "\n"]).collect();
+    let child = Command::new("sqlite3")
+        .arg("-bail")
+        .arg(db)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn();
+    let out = match child.and_then(|mut c| {
+        c.stdin.take().unwrap().write_all(script.as_bytes())?;
+        c.wait_with_output()
+    }) {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("note: sqlite3 isn't installed; this test is skipped");
+            return None;
+        }
+        Err(e) => panic!("sqlite3: {e}"),
+    };
+    assert!(
+        out.status.success(),
+        "sqlite3 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(())
 }

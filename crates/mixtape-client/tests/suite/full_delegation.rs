@@ -7,22 +7,16 @@
 //! and Pause sync's revocation epoch ends it. Routine-only delegations keep their strict
 //! scope (`tests/delegation.rs`).
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
-use ed25519_dalek::{Signer as _, SigningKey};
-use mixtape_client::pass::{self, Fetched};
-use mixtape_client::sources::NoHub;
+use ed25519_dalek::SigningKey;
+use mixtape_client::pass;
 use mixtape_core::kernel::{Slug, TreeHash};
 use mixtape_core::release::{
-    ClientBuild, CommitId, DelegatedSignature, Delegation, DelegationScope, FORMAT, Manifest,
-    ProjectRef, SignedDelegation, SignedRelease, SourceId,
+    ClientBuild, CommitId, DelegationScope, Manifest, ProjectRef, SignedRelease, SourceId,
 };
-use mixtape_verify::encode;
-use sha2::{Digest as _, Sha256};
 
-use crate::common::{HOOK, HUB, Key, World, git, signed};
+use crate::common::{HOOK, Key, World, commit_file_mode, git, sign_delegated_scoped, signed};
 
 const NOW: u64 = 1_700_000_000;
 
@@ -35,30 +29,7 @@ fn sign_scoped(
     issued_at: u64,
     scope: DelegationScope,
 ) -> SignedRelease {
-    let del = Delegation {
-        format: FORMAT,
-        hub: HUB.to_owned(),
-        delegate_public_key: encode(delegate.verifying_key().as_bytes()),
-        delegate_alg: None,
-        issued_at,
-        expires_at: None,
-        scope,
-    };
-    let del_bytes = serde_json::to_vec(&del).unwrap();
-    let del_sig = owner.sign(&mixtape_verify::delegation_challenge(&del_bytes));
-    let bytes = serde_json::to_vec(manifest).unwrap();
-    let digest: [u8; 32] = Sha256::digest(&bytes).into();
-    SignedRelease::delegated(
-        manifest.number,
-        encode(&bytes),
-        DelegatedSignature {
-            delegation: SignedDelegation {
-                bytes: del_bytes,
-                signature: del_sig,
-            },
-            signature: encode(&delegate.sign(&digest).to_bytes()),
-        },
-    )
+    sign_delegated_scoped(manifest, owner, delegate, issued_at, None, scope)
 }
 
 fn full(manifest: &Manifest, owner: &Key, delegate: &SigningKey) -> SignedRelease {
@@ -66,26 +37,11 @@ fn full(manifest: &Manifest, owner: &Key, delegate: &SigningKey) -> SignedReleas
 }
 
 fn run_at(w: &mut World, release: &SignedRelease, now: u64) -> pass::Pass {
-    let p = pass::run(
-        &w.paths,
-        &w.config,
-        &w.state,
-        Fetched::Release(Box::new(release.clone())),
-        &NoHub,
-        false,
-        now,
-    );
-    w.state = p.state.clone();
-    p
+    w.run_at(release, now)
 }
 
 fn commit(dir: &Path, rel: &str, content: &str, mode: u32) {
-    let path = dir.join(rel);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, content).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-    git(dir, &["add", rel]);
-    git(dir, &["commit", "-q", "-m", &format!("update {rel}")]);
+    commit_file_mode(dir, rel, content, Some(mode));
 }
 
 fn repin_knowledge(w: &mut World) {

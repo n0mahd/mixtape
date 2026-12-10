@@ -196,11 +196,6 @@ impl Engine {
         }
     }
 
-    /// Keys given outright for a browser (tests; a key derived elsewhere).
-    pub fn set_keys(&mut self, browser: Browser, keys: chromium::Keys) {
-        self.keys.insert(browser, keys);
-    }
-
     fn keys_for(&mut self, browser: Browser) -> &mut chromium::Keys {
         let os = self.os;
         self.keys

@@ -4,9 +4,7 @@
 //! 24 the SHA-256 of the host in front of the value. Then a whole `Cookies` store, as the
 //! `sqlite3` CLI writes it, read through `chromium::read`.
 
-use std::path::Path;
-use std::process::Command;
-
+use crate::common::sqlite;
 use mixtape_client::cookies::chromium::{self, Keys, Kind, decrypt, derive, plaintext};
 use mixtape_client::cookies::discover::Os;
 use mixtape_core::cookies::SameSite;
@@ -101,23 +99,6 @@ fn version_24_values_start_with_their_hosts_digest() {
     // Before version 24 the digest is part of the value.
     let (_, plain) = plaintext(&mut keys, &v10(V24), ".example.com", 23);
     assert_eq!(plain.unwrap().len(), 32 + b"v24-value-not-real".len());
-}
-
-fn sqlite(db: &Path, sql: &str) -> Option<()> {
-    let out = match Command::new("sqlite3").arg(db).arg(sql).output() {
-        Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("note: sqlite3 isn't installed; this test is skipped");
-            return None;
-        }
-        Err(e) => panic!("sqlite3: {e}"),
-    };
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Some(())
 }
 
 #[test]

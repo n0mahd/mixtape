@@ -7,228 +7,35 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::common::{HUB, Key, git, write};
+use crate::common::{
+    HOOK, HUB, Key, World, check_in, git, harness_files, link, repo, signed, snapshot,
+    source_at as source, write,
+};
 use mixtape_client::config::{Config, Paths, State};
 use mixtape_client::pass::{self, Fetched, Pass};
 use mixtape_client::sources::{Hub, NoHub};
 use mixtape_core::kernel::{HarnessKind, TreeHash};
-use mixtape_core::release::{CommitId, FORMAT, Manifest, SignedRelease, Source, SourceId};
-use mixtape_verify::encode;
-use sha2::{Digest as _, Sha256};
+use mixtape_core::release::{SignedRelease, SourceId};
 
-/// A repo made of `files`, committed; returns it as a release source.
-fn repo(dir: &Path, id: SourceId, files: &[(&str, &str)]) -> Source {
-    fs::create_dir_all(dir).unwrap();
-    git(dir, &["init", "--quiet"]);
-    for (path, text) in files {
-        write(&dir.join(path), text);
-        // Hook scripts are committed executable, as they must be to run.
-        if Path::new(path).extension().is_some_and(|e| e == "sh") {
-            fs::set_permissions(dir.join(path), fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "--quiet", "-m", "store"]);
-    source(dir, id)
-}
+const RUN_AGENTS: &[(&str, &str)] = &[
+    (
+        "agents/reviewer.md",
+        "---\nname: reviewer\ndescription: Reviews code.\n---\nReview.\n",
+    ),
+    (
+        "agents/planner.md",
+        "---\nname: planner\ndescription: Plans work.\n---\nPlan.\n",
+    ),
+];
 
-/// `dir`'s HEAD as a release source.
-fn source(dir: &Path, id: SourceId) -> Source {
-    Source {
-        id,
-        remote: Some(dir.to_string_lossy().into_owned()),
-        commit: CommitId::new(git(dir, &["rev-parse", "HEAD"])).unwrap(),
-        tree: TreeHash::new(git(dir, &["rev-parse", "HEAD^{tree}"])).unwrap(),
-    }
-}
-
-struct World {
-    _tmp: tempfile::TempDir,
-    /// Where pinned trees come from before the remotes; none unless a test sets one.
-    hub: Box<dyn Hub>,
-    paths: Paths,
-    config: Config,
-    state: State,
-    sources: Vec<Source>,
-    adopt: PathBuf,
-}
-
-const HOOK: &str =
-    "description = \"Guard\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash\"\nrun = \"run.sh\"\n";
-
-impl Drop for World {
-    /// Mixtape's copies are sealed read-only; give their folders the write bit back so the
-    /// temp folder can be removed.
-    fn drop(&mut self) {
-        let mut dirs = vec![self.paths.home.clone()];
-        while let Some(d) = dirs.pop() {
-            let Ok(m) = fs::symlink_metadata(&d) else {
-                continue;
-            };
-            if m.is_dir() {
-                let mode = m.permissions().mode() | 0o700;
-                let _ = fs::set_permissions(&d, fs::Permissions::from_mode(mode));
-                dirs.extend(
-                    fs::read_dir(&d)
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                        .map(|e| e.path()),
-                );
-            }
-        }
-    }
-}
-
-impl World {
-    fn new(key: &Key) -> Self {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let home = root.join("home");
-        for marker in [".claude", ".codex"] {
-            fs::create_dir_all(home.join(marker)).unwrap();
-        }
-        let knowledge = repo(
-            &root.join("remotes/knowledge"),
-            SourceId::Knowledge,
-            &[
-                ("AGENTS.md", "# Global\n"),
-                ("skills/alpha/SKILL.md", "---\nname: alpha\n---\n"),
-                ("skills/gamma/SKILL.md", "---\nname: gamma\n---\n"),
-                ("hooks/guard/hook.toml", HOOK),
-                ("hooks/guard/run.sh", "#!/bin/sh\nexit 0\n"),
-                (
-                    "agents/reviewer.md",
-                    "---\nname: reviewer\ndescription: Reviews code.\n---\nReview.\n",
-                ),
-                (
-                    "agents/planner.md",
-                    "---\nname: planner\ndescription: Plans work.\n---\nPlan.\n",
-                ),
-            ],
-        );
-        let public = repo(
-            &root.join("remotes/public"),
-            SourceId::PublicSkills,
-            &[
-                ("beta/SKILL.md", "---\nname: beta\n---\n"),
-                ("alpha/SKILL.md", "---\nname: alpha\n---\n"),
-            ],
-        );
-        let adopt = root.join("old-skills");
-        fs::create_dir_all(adopt.join("alpha")).unwrap();
-        World {
-            _tmp: tmp,
-            hub: Box::new(NoHub),
-            paths: Paths::new(&home),
-            config: Config {
-                hub: HUB.into(),
-                client_id: "c1".into(),
-                token: "t".into(),
-                machine: "box".into(),
-                adopt: vec![adopt.to_string_lossy().into_owned()],
-                project_roots: mixtape_client::config::default_project_roots(),
-                memory_store: None,
-                cookies: mixtape_client::config::CookiesConfig::default(),
-                artifacts: mixtape_client::config::ArtifactsConfig::default(),
-            },
-            state: State {
-                owner_keys: vec![key.owner()],
-                ..State::default()
-            },
-            sources: vec![knowledge, public],
-            adopt,
-        }
-    }
-
-    fn home(&self) -> &Path {
-        &self.paths.home
-    }
-
-    fn copy(&self, rel: &str) -> PathBuf {
-        self.paths.sources.join(rel)
-    }
-
-    fn manifest(&self, number: u64, keys: &[&Key]) -> Manifest {
-        Manifest {
-            format: FORMAT,
-            number,
-            created: 0,
-            hub: HUB.into(),
-            sources: self.sources.clone(),
-            owner_keys: keys.iter().map(|k| k.owner()).collect(),
-            projects: Vec::new(),
-            delegations_not_before: None,
-            client_builds: std::collections::BTreeMap::new(),
-        }
-    }
-
-    /// Runs a pass and keeps the resulting state, as `mxtp run` does.
-    fn run(&mut self, release: &SignedRelease, dry_run: bool) -> Pass {
-        let pass = pass::run(
-            &self.paths,
-            &self.config,
-            &self.state,
-            Fetched::Release(Box::new(release.clone())),
-            &*self.hub,
-            dry_run,
-            1,
-        );
-        self.state = pass.state.clone();
-        pass
-    }
-}
-
-fn signed(manifest: &Manifest, by: &Key) -> SignedRelease {
-    let bytes = serde_json::to_vec(manifest).unwrap();
-    SignedRelease::owner(
-        manifest.number,
-        encode(&bytes),
-        by.sign(&Sha256::digest(&bytes)),
-    )
-}
-
-/// Every entry under `dir`, without following links: link targets, file bytes and modes.
-fn snapshot(dir: &Path) -> BTreeMap<PathBuf, String> {
-    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, String>) {
-        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            let m = fs::symlink_metadata(&p).unwrap();
-            let v = if m.file_type().is_symlink() {
-                format!("link {}", fs::read_link(&p).unwrap().display())
-            } else if m.is_dir() {
-                walk(&p, out);
-                "dir".to_owned()
-            } else {
-                format!(
-                    "file {:o} {}",
-                    m.permissions().mode(),
-                    String::from_utf8_lossy(&fs::read(&p).unwrap())
-                )
-            };
-            out.insert(p, v);
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(dir, &mut out);
-    out
-}
-
-/// The home, minus Mixtape's own cache of local copies (and the folders holding it).
-fn harness_files(w: &World) -> BTreeMap<PathBuf, String> {
-    let mut s = snapshot(w.home());
-    s.retain(|p, _| !p.starts_with(&w.paths.sources) && !w.paths.sources.starts_with(p));
-    s
-}
-
-fn link(path: &Path) -> PathBuf {
-    fs::read_link(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+fn world(key: &Key) -> World {
+    World::with(key, RUN_AGENTS)
 }
 
 #[test]
 fn full_run_installs_everything_and_a_second_run_changes_nothing() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     write(&w.home().join(".claude/CLAUDE.md"), "# Mine\n");
     let release = signed(&w.manifest(1, &[&key]), &key);
 
@@ -303,7 +110,7 @@ fn full_run_installs_everything_and_a_second_run_changes_nothing() {
 #[test]
 fn own_folders_and_foreign_links_stay_and_adopted_links_move() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let h = w.home().to_path_buf();
     write(&h.join(".claude/skills/alpha/SKILL.md"), "mine\n");
     fs::create_dir_all(h.join(".agents/skills")).unwrap();
@@ -356,7 +163,7 @@ fn own_folders_and_foreign_links_stay_and_adopted_links_move() {
 #[test]
 fn the_summary_says_what_was_linked_for_which_agents() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     write(&w.home().join(".claude/CLAUDE.md"), "# Mine\n");
     let release = signed(&w.manifest(1, &[&key]), &key);
 
@@ -397,7 +204,7 @@ fn the_summary_says_what_was_linked_for_which_agents() {
 #[test]
 fn the_summary_says_when_no_agent_is_set_up() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     for marker in [".claude", ".codex"] {
         fs::remove_dir_all(w.home().join(marker)).unwrap();
     }
@@ -414,7 +221,7 @@ fn the_summary_says_when_no_agent_is_set_up() {
 /// Applies release 2 cleanly, then checks that `bad` is refused and changes nothing.
 fn assert_refused(make_bad: impl FnOnce(&World, &Key) -> SignedRelease, why: &str) {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let pass = w.run(&signed(&w.manifest(2, &[&key]), &key), false);
     assert!(!pass.failed, "{:?}", pass.problems);
     // A change the bad release would undo, were it applied.
@@ -493,7 +300,7 @@ fn a_tree_mismatch_is_refused() {
 #[test]
 fn a_run_with_nothing_new_leaves_the_copies_alone_but_restores_a_drifted_one() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let release = signed(&w.manifest(1, &[&key]), &key);
     assert!(!w.run(&release, false).failed);
 
@@ -533,7 +340,7 @@ fn a_run_with_nothing_new_leaves_the_copies_alone_but_restores_a_drifted_one() {
 fn new_keys_are_trusted_only_once_their_release_applied() {
     let old = Key::new(1, "Old");
     let new = Key::new(2, "New");
-    let mut w = World::new(&old);
+    let mut w = world(&old);
 
     // Release 1 rotates to the new key but can't apply: its tree doesn't match.
     let mut m = w.manifest(1, &[&new]);
@@ -565,7 +372,7 @@ fn new_keys_are_trusted_only_once_their_release_applied() {
 #[test]
 fn a_dry_run_changes_nothing() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let first = signed(&w.manifest(1, &[&key]), &key);
 
     let before = harness_files(&w);
@@ -598,7 +405,7 @@ fn a_dry_run_changes_nothing() {
 #[test]
 fn an_unreachable_hub_changes_nothing() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     assert!(!w.run(&signed(&w.manifest(1, &[&key]), &key), false).failed);
     let before = snapshot(w.home());
     let pass = pass::run(
@@ -636,7 +443,7 @@ fn an_unreachable_hub_changes_nothing() {
 #[test]
 fn config_and_state_are_private() {
     let key = Key::new(1, "Laptop");
-    let w = World::new(&key);
+    let w = world(&key);
     w.config.save(&w.paths.config).unwrap();
     w.state.save(&w.paths.state).unwrap();
     for f in [&w.paths.config, &w.paths.state] {
@@ -686,7 +493,7 @@ fn grok_build_gets_the_global_instructions_and_nothing_twice() {
     // Grok Build reads ~/.agents/skills, ~/.claude/skills and Claude's hooks itself, so with
     // Claude Code set up it only needs its own AGENTS.md link (decisions 0022, 0026).
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let h = w.home().to_path_buf();
     let mine = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine.sh"}]}]}}"#;
     write(&h.join(".grok/hooks/mine.json"), mine);
@@ -728,7 +535,7 @@ fn grok_build_gets_the_global_instructions_and_nothing_twice() {
 #[test]
 fn grok_build_without_claude_gets_mixtape_hooks_in_its_own_file() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let h = w.home().to_path_buf();
     fs::remove_dir_all(h.join(".claude")).unwrap();
     let mine = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine.sh"}]}]}}"#;
@@ -777,7 +584,7 @@ fn recommit_knowledge(w: &mut World) {
 #[test]
 fn subagents_are_linked_for_claude_and_pruned_when_removed() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let h = w.home().to_path_buf();
     let first = signed(&w.manifest(1, &[&key]), &key);
     let pass = w.run(&first, false);
@@ -839,7 +646,7 @@ fn subagents_are_linked_for_claude_and_pruned_when_removed() {
 #[test]
 fn a_dry_run_shows_subagent_links() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     assert!(!w.run(&signed(&w.manifest(1, &[&key]), &key), false).failed);
     fs::remove_file(w.home().join(".claude/agents/reviewer.md")).unwrap();
     let before = snapshot(w.home());
@@ -859,7 +666,7 @@ fn an_own_subagent_file_identical_to_mixtapes_becomes_its_link() {
     // Brought into Mixtape from this machine: the file now holds exactly what Mixtape holds,
     // so the link takes its place, with nothing to keep. One that differs stays.
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let h = w.home().to_path_buf();
     write(
         &h.join(".claude/agents/reviewer.md"),
@@ -914,7 +721,7 @@ fn an_own_subagent_file_identical_to_mixtapes_becomes_its_link() {
 #[test]
 fn own_subagent_files_stay_and_adopted_links_move() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let h = w.home().to_path_buf();
     write(&h.join(".claude/agents/reviewer.md"), "mine\n");
     write(&w.adopt.join("agents/planner.md"), "old\n");
@@ -952,7 +759,7 @@ fn own_subagent_files_stay_and_adopted_links_move() {
 #[test]
 fn without_claude_code_only_codex_gets_subagents() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let h = w.home().to_path_buf();
     fs::remove_dir_all(h.join(".claude")).unwrap();
     let pass = w.run(&signed(&w.manifest(1, &[&key]), &key), false);
@@ -1006,7 +813,7 @@ fn only_plain_top_level_markdown_files_are_subagents() {
 #[test]
 fn an_agent_reading_two_folders_counts_each_skill_once() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     fs::create_dir_all(w.home().join(".config/opencode")).unwrap();
     let pass = w.run(&signed(&w.manifest(1, &[&key]), &key), false);
     assert!(!pass.failed, "{:?}", pass.problems);
@@ -1025,7 +832,7 @@ fn an_agent_reading_two_folders_counts_each_skill_once() {
 #[test]
 fn an_unpaired_login_is_told_how_to_pair() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     assert!(!w.run(&signed(&w.manifest(1, &[&key]), &key), false).failed);
     let before = snapshot(w.home());
     let pass = pass::run(
@@ -1069,7 +876,7 @@ fn an_unpaired_login_is_told_how_to_pair() {
 #[test]
 fn a_hook_whose_script_isnt_executable_is_reported_not_installed() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let store = PathBuf::from(w.sources[0].remote.as_ref().unwrap());
     let script = store.join("hooks/guard/run.sh");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
@@ -1099,7 +906,7 @@ fn a_hook_whose_script_isnt_executable_is_reported_not_installed() {
 #[test]
 fn a_hook_with_a_linked_script_is_reported_not_installed() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let store = PathBuf::from(w.sources[0].remote.as_ref().unwrap());
     // The script points at a file elsewhere in the repo, whose changes wouldn't show as
     // changes to this hook.
@@ -1178,7 +985,7 @@ const CLAUDE_JSON: &str =
 /// Every agent harness Mixtape writes MCP servers for is set up, and the knowledge repo
 /// holds `mcp` as its `mcp.toml`.
 fn mcp_world(key: &Key, mcp: &str) -> World {
-    let mut w = World::new(key);
+    let mut w = world(key);
     let h = w.home().to_path_buf();
     for marker in [".config/opencode", ".pi/agent", ".gemini/config"] {
         fs::create_dir_all(h.join(marker)).unwrap();
@@ -1456,7 +1263,7 @@ fn a_broken_mcp_toml_changes_nothing_and_a_broken_server_keeps_its_entries() {
 #[test]
 fn absent_harnesses_get_no_mcp_files_and_hand_made_entries_stay() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let h = w.home().to_path_buf();
     let mine = "[mcp_servers.cua]\ncommand = \"my-cua\"\n";
     write(&h.join(".codex/config.toml"), mine);
@@ -1572,7 +1379,7 @@ fn a_server_holding_a_key_is_refused_and_the_key_is_never_repeated() {
 #[test]
 fn a_linked_mcp_toml_is_refused() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let remote = PathBuf::from(w.sources[0].remote.as_ref().unwrap());
     write(&remote.join("real-mcp.toml"), MCP);
     symlink("real-mcp.toml", remote.join("mcp.toml")).unwrap();
@@ -1591,7 +1398,7 @@ fn a_linked_mcp_toml_is_refused() {
 #[test]
 fn a_server_running_files_from_a_repo_is_refused() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let remote = PathBuf::from(w.sources[0].remote.as_ref().unwrap());
     write(&remote.join("mcp/real/server.sh"), "#!/bin/sh\n");
     let copy = w.copy("knowledge");
@@ -1893,22 +1700,13 @@ fn a_skill_holding_files_an_agent_starts_by_itself_is_not_installed() {
     }
 }
 
-/// Makes `dir` a git checkout at a commit holding everything in it, as mxtp's copies are.
-fn check_in(dir: &Path) {
-    git(dir, &["init", "--quiet"]);
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "--quiet", "--allow-empty", "-m", "copy"]);
-}
-
 /// A knowledge copy as mxtp keeps it: a git checkout of `files`.
 fn committed_copy(dir: &Path, files: &[(&str, &str)]) {
     fs::create_dir_all(dir).unwrap();
-    git(dir, &["init", "--quiet"]);
     for (path, text) in files {
         write(&dir.join(path), text);
     }
-    git(dir, &["add", "-A"]);
-    git(dir, &["commit", "--quiet", "-m", "copy"]);
+    check_in(dir);
 }
 
 #[test]
@@ -2233,7 +2031,7 @@ fn asked(n: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
 #[test]
 fn a_machine_without_a_remote_applies_an_update_from_the_hub() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     // A script and a link in the store, as git records them (100755 and 120000).
     let store = PathBuf::from(w.sources[0].remote.as_ref().unwrap());
     symlink("alpha/SKILL.md", store.join("skills/alias.md")).unwrap();
@@ -2290,7 +2088,7 @@ fn a_machine_without_a_remote_applies_an_update_from_the_hub() {
 #[test]
 fn an_idle_run_downloads_nothing_and_writes_nothing_and_keeps_edits_before_reset() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let (hub, asked_n) = without_remotes(&mut w);
     w.hub = Box::new(hub);
     let release = signed(&w.manifest(1, &[&key]), &key);
@@ -2340,7 +2138,7 @@ fn an_idle_run_downloads_nothing_and_writes_nothing_and_keeps_edits_before_reset
 #[test]
 fn a_tree_the_hub_changed_is_refused() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let (mut hub, _) = without_remotes(&mut w);
     // Another tree of the same repo: what the owner had before, or anything else.
     let store = &hub.repos["knowledge"];
@@ -2383,7 +2181,7 @@ fn a_tree_the_hub_changed_is_refused() {
 #[test]
 fn a_hub_tree_with_an_escaping_symlink_is_refused() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let store = PathBuf::from(w.sources[0].remote.as_ref().unwrap());
     symlink("/etc/passwd", store.join("skills/escape.md")).unwrap();
     git(&store, &["add", "-A"]);
@@ -2411,7 +2209,7 @@ fn a_hub_tree_with_an_escaping_symlink_is_refused() {
 #[test]
 fn the_remote_is_the_fallback_when_the_hub_fails() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let mut hub = PackHub::of(&w);
     hub.down = true;
     let asked_n = hub.asked.clone();
@@ -2431,7 +2229,7 @@ fn the_remote_is_the_fallback_when_the_hub_fails() {
     );
 
     // Without a remote to fall back on, a hub that fails refuses the update.
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let (mut hub, _) = without_remotes(&mut w);
     hub.down = true;
     w.hub = Box::new(hub);
@@ -2451,7 +2249,7 @@ fn the_remote_is_the_fallback_when_the_hub_fails() {
 #[test]
 fn paired_machine_with_gateway_token_auto_wires_builtin_mixtape_mcp() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let h = w.home().to_path_buf();
     for marker in [".config/opencode", ".pi/agent", ".gemini/config"] {
         fs::create_dir_all(h.join(marker)).unwrap();
@@ -2508,7 +2306,7 @@ fn gemini_cli_gets_its_instructions_and_hooks_and_keeps_the_owners_comments() {
     // Gemini CLI reads ~/.agents/skills, which Codex's links fill, and `GEMINI.md`, not
     // `AGENTS.md`. Its settings file allows comments, so Mixtape edits it in place.
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let h = w.home().to_path_buf();
     fs::create_dir_all(h.join(".gemini/tmp")).unwrap();
     let mine = "{\n  // mine\n  \"general\": {\"vimMode\": true}\n}\n";
@@ -2556,7 +2354,7 @@ fn gemini_cli_gets_its_instructions_and_hooks_and_keeps_the_owners_comments() {
 #[test]
 fn copilot_cli_gets_mixtape_hooks_in_its_own_file_beside_the_owners() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let h = w.home().to_path_buf();
     let mine = r#"{"version":1,"hooks":{"sessionStart":[{"type":"command","bash":"mine.sh"}]}}"#;
     write(&h.join(".copilot/hooks/mine.json"), mine);
@@ -2597,7 +2395,7 @@ fn cursor_and_kiro_get_skills_and_kiro_its_steering_file() {
     // Cursor reads Claude Code's folder, so Claude's links reach it; it has no home
     // instruction file and Mixtape writes no Cursor hooks. Kiro reads only its own folder.
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let h = w.home().to_path_buf();
     fs::create_dir_all(h.join(".cursor")).unwrap();
     fs::create_dir_all(h.join(".kiro")).unwrap();
@@ -2630,7 +2428,7 @@ fn cursor_and_kiro_get_skills_and_kiro_its_steering_file() {
 #[test]
 fn gemini_cli_hooks_and_skill_switches_share_one_in_place_write() {
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let k = PathBuf::from(w.sources[0].remote.as_deref().unwrap());
     write(
         &k.join("mixtape/placements.toml"),
@@ -2679,7 +2477,7 @@ fn gemini_cli_hooks_and_skill_switches_share_one_in_place_write() {
 fn pi_reads_codexs_folder_so_it_gets_no_second_link() {
     // Checked on Pi 1.7.0: it loads ~/.agents/skills as well as its own folder.
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let h = w.home().to_path_buf();
     fs::create_dir_all(h.join(".pi/agent")).unwrap();
     let release = signed(&w.manifest(1, &[&key]), &key);
@@ -2697,7 +2495,7 @@ fn pi_cleans_up_adopted_skill_links_when_skill_is_placed_in_agents_dir() {
     use std::os::unix::fs::symlink;
 
     let key = Key::new(1, "Laptop");
-    let mut w = World::new(&key);
+    let mut w = world(&key);
     let h = w.home().to_path_buf();
     let old_store = h.join("old-store/skills");
     fs::create_dir_all(old_store.join("alpha")).unwrap();
