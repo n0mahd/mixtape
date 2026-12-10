@@ -97,8 +97,20 @@ mxtp t3-overlay                  # listens on http://127.0.0.1:47391 (override w
 
 Then open **View → Use Custom Frontend…** in T3 Code, paste `http://127.0.0.1:47391`, compare the printed **ML-DSA-44** fingerprint, and choose **Trust and Use**. The proxy discovers T3 Code's live stock UI origin from `~/.t3/userdata/server-runtime.json`, mounts an isolated closed Shadow-DOM pill and drawer for Skills, Instructions, Memory, Hooks, and MCP servers, and can also auto-start inside `mxtp daemon` when `[t3] overlay = true` is set in `~/.config/mixtape/client.toml`.
 
-> [!NOTE]
-> **Herdr Desktop** uses its own native theme and plugin system rather than T3 Code's Electron custom-frontend protocol, so `mxtp t3-overlay` applies to T3 Code only.
+## Herdr Desktop Mixtape overlay (`mxtp herdr-overlay`)
+
+Herdr Desktop runs native GPUI mods rather than an Electron custom frontend. Enable the standalone **Mixtape** mod in one click from **This machine** in **Mixtape Desktop** (when Herdr Desktop is detected) or from the terminal:
+
+```sh
+mxtp herdr-overlay enable     # install mods/mixtape-overlay/ and start the shared local overlay service
+mxtp herdr-overlay status     # check Herdr detection, mod, session file, service, and Mixtape Look panel (--json supported)
+mxtp herdr-overlay disable    # remove mods/mixtape-overlay/ and stop the shared service if T3 overlay is off
+```
+
+`mxtp herdr-overlay enable` installs `~/.config/herdr-app/mods/mixtape-overlay/` (`mod.json`, `main.js`, shared `overlay-core.js`, `mark.svg`) without touching `~/.config/herdr-app/keys.json` (preserving future Herdr default shortcuts) or `~/.t3/userdata/desktop-settings.json`. It reuses the same local loopback overlay service (`mxtp-t3-overlay.service` on Linux, `dev.mxtp.t3-overlay.plist` on macOS) via the private `0600` `~/.local/state/mixtape-client/run/overlay-session.json` file; disabling either T3 Code overlay or Herdr Desktop overlay keeps the shared service running while the other remains enabled.
+
+- **Every Herdr layout**: open Mixtape from Herdr's Command Palette (**Mixtape**) or run `herdr-app do mod.open --name mixtape-overlay`.
+- **Mixtape Look**: when Mixtape's Tactile Studio Look (`mxtp themes apply herdr-desktop`) is also installed, Mixtape appears directly as the third right-drawer tab (**Files | Changes | Mixtape**).
 
 ## Agent-specific notes
 

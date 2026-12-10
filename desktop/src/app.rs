@@ -275,10 +275,14 @@ impl Shared {
                 can_install,
             })
         };
+        let herdr_overlay = mxtp
+            .as_ref()
+            .and_then(|bin| status::query_herdr_overlay(bin));
         if let Some(ref bin) = mxtp
             && let Some(machine) = status::query_mxtp(bin)
         {
-            return Status::from_machine(machine, true, syncing, services, linux_passkey_helper);
+            return Status::from_machine(machine, true, syncing, services, linux_passkey_helper)
+                .with_herdr_overlay(herdr_overlay);
         }
         let snap = self.pairing_snapshot();
         let version = mxtp.as_ref().and_then(|m| {
@@ -293,6 +297,7 @@ impl Shared {
             services,
             linux_passkey_helper,
         )
+        .with_herdr_overlay(herdr_overlay)
     }
 
     /// Runs mxtp with the token blanked out of what it prints.
@@ -683,6 +688,38 @@ async fn set_t3_overlay(
         &["t3-overlay", "disable"]
     };
     let out = blocking(move || friendly_t3_overlay_output(s.run_mxtp(args, PAIR_LIMIT))).await?;
+    changed(&app);
+    Ok(out)
+}
+
+fn friendly_herdr_overlay_output(out: RunOutput) -> RunOutput {
+    if !out.ok
+        && (out.text.contains("unknown: mxtp herdr-overlay")
+            || out.text.contains("isn't an mxtp command")
+            || out.text.contains("usage:\n  mxtp pair"))
+    {
+        return RunOutput::failed(
+            "This machine's mxtp is too old for 1-click Herdr Desktop overlay setup. Send a signed update from the hub's Settings → Updates, then try again.",
+        );
+    }
+    out
+}
+
+#[tauri::command]
+async fn set_herdr_overlay(
+    app: AppHandle,
+    webview: Webview,
+    shared: State<'_, Handles>,
+    enabled: bool,
+) -> Result<RunOutput, String> {
+    hub_window::verify_this_machine_ipc(&webview).map_err(|e| e.to_string())?;
+    let s = Arc::clone(&shared);
+    let args: &[&str] = if enabled {
+        &["herdr-overlay", "enable"]
+    } else {
+        &["herdr-overlay", "disable"]
+    };
+    let out = blocking(move || friendly_herdr_overlay_output(s.run_mxtp(args, PAIR_LIMIT))).await?;
     changed(&app);
     Ok(out)
 }
@@ -2203,6 +2240,7 @@ pub fn run() {
             sync_cookies_now,
             launch_cookie_browser,
             set_t3_overlay,
+            set_herdr_overlay,
             apply_app_theme,
             remove_app_theme,
             connect_local_hub,
@@ -2266,9 +2304,9 @@ mod tests {
 
     use super::{
         DARK_GROUND, DEFAULT_POST_PAIR_WAIT, LIGHT_GROUND, PostPairWaitConfig, StartupPlan,
-        app_context, friendly_themes_output, plan_startup_state, resolve_ground_color,
-        room_logical_size_from_bounds, should_reset_hub, validate_app_theme_app,
-        validate_app_theme_mode, wait_for_post_pair_settlement,
+        app_context, friendly_herdr_overlay_output, friendly_themes_output, plan_startup_state,
+        resolve_ground_color, room_logical_size_from_bounds, should_reset_hub,
+        validate_app_theme_app, validate_app_theme_mode, wait_for_post_pair_settlement,
     };
     use crate::process::RunOutput;
     use crate::setup::LocalHubInfo;
@@ -2350,6 +2388,16 @@ mod tests {
         assert!(old.text.contains("Settings → Updates"), "{}", old.text);
         let other = friendly_themes_output(RunOutput::failed("permission denied"));
         assert_eq!(other.text, "permission denied");
+
+        let old_herdr = friendly_herdr_overlay_output(RunOutput::failed("usage:\n  mxtp pair"));
+        assert!(!old_herdr.ok);
+        assert!(
+            old_herdr.text.contains("Settings → Updates"),
+            "{}",
+            old_herdr.text
+        );
+        let other_herdr = friendly_herdr_overlay_output(RunOutput::failed("pair first"));
+        assert_eq!(other_herdr.text, "pair first");
     }
 
     #[test]

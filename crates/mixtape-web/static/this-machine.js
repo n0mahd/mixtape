@@ -9,6 +9,8 @@
   var refreshing = false;
   var refreshQueued = false;
   var cookieBusy = false;
+  var herdrBusy = false;
+  var herdrJustEnabled = false;
   var t3Busy = false;
   var t3JustEnabled = false;
   var linuxBusy = false;
@@ -338,6 +340,43 @@
     });
   }
 
+  function isHerdrOverlayOn(o) {
+    return !!(o && o.enabled && o.mod_installed);
+  }
+
+  function renderHerdrOverlay(s) {
+    var o = s && s.herdr_overlay;
+    var detected = !!(o && o.herdr_detected);
+    show($("herdr-overlay"), detected);
+    if (!detected) return;
+
+    var on = isHerdrOverlayOn(o);
+    if (!on) herdrJustEnabled = false;
+
+    setBadge($("tm-herdr-pill"), on ? "On" : "Off", on ? "badge-ok" : "tm-badge-muted");
+    text($("tm-herdr-row-title"), on ? "Herdr Desktop overlay is active" : "Add Mixtape to Herdr Desktop");
+    text($("tm-herdr-desc"), on
+      ? "Mixtape is available inside Herdr Desktop on this machine."
+      : "Herdr Desktop is installed — add Mixtape as a native panel and Command Palette overlay in one click.");
+
+    show($("tm-herdr-facts"), on);
+    if (on) {
+      setServiceText($("tm-herdr-service"), (o.service === "active" || o.listening) ? "active" : "inactive", "Running");
+      text($("tm-herdr-access"), o.look_integrated ? "Command Palette · Mixtape panel" : "Command Palette");
+    }
+    show($("tm-herdr-hint"), on && herdrJustEnabled);
+
+    var btn = $("tm-herdr-toggle");
+    var unpaired = s.paired === false;
+    show($("tm-herdr-pair-hint"), unpaired);
+    if (btn) {
+      btn.className = on ? "button-plain" : "button-ink";
+      btn.disabled = unpaired || !s.mxtp_found || herdrBusy;
+      btn.title = unpaired ? "Connect this machine first" : "";
+      if (!herdrBusy) text(btn, on ? "Turn off" : "Add Mixtape to Herdr Desktop");
+    }
+  }
+
   function isT3OverlayOn(o) {
     return !!(o && o.enabled && (o.service === "active" || o.listening || o.desktop_configured));
   }
@@ -474,7 +513,10 @@
     // 3. App themes
     renderAppThemes(s);
 
-    // 4. T3 Code overlay
+    // 4. Herdr Desktop overlay
+    renderHerdrOverlay(s);
+
+    // 5. T3 Code overlay
     renderT3Overlay(s);
 
     // 5. Linux passkey helper
@@ -678,6 +720,35 @@
           setFeedback($("tm-cookies-feedback"), errorText(e), true);
         }).then(function () {
           cookieBusy = false;
+          return refresh();
+        });
+      });
+    }
+
+    var herdrBtn = $("tm-herdr-toggle");
+    if (herdrBtn) {
+      herdrBtn.addEventListener("click", function () {
+        if (herdrBusy || !status || status.paired === false || !status.herdr_overlay) return;
+        if (typeof desktop.setHerdrOverlay !== "function") {
+          showToast("Update Mixtape Desktop or run `mxtp herdr-overlay enable` in a terminal.");
+          return;
+        }
+        var targetOn = !isHerdrOverlayOn(status.herdr_overlay);
+        herdrBusy = true;
+        text(herdrBtn, targetOn ? "Adding to Herdr Desktop…" : "Turning off…");
+        herdrBtn.disabled = true;
+        desktop.setHerdrOverlay(targetOn).then(function (r) {
+          if (r && r.ok) {
+            herdrJustEnabled = targetOn;
+            show($("tm-herdr-output-wrap"), false);
+          } else {
+            setOutput("tm-herdr-output-wrap", "tm-herdr-output-summary", "tm-herdr-output", targetOn ? "Couldn't add to Herdr Desktop" : "Couldn't turn off", r);
+            $("tm-herdr-output-wrap").open = true;
+          }
+        }, function (e) {
+          showToast(errorText(e));
+        }).then(function () {
+          herdrBusy = false;
           return refresh();
         });
       });

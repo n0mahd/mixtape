@@ -462,7 +462,7 @@ fn find_herdr_binary(env: &ThemeEnv) -> Option<PathBuf> {
     fsx::find_in_dirs("herdr-app", &env.path_dirs)
 }
 
-fn is_herdr_detected(env: &ThemeEnv) -> bool {
+pub(crate) fn is_herdr_detected(env: &ThemeEnv) -> bool {
     env.herdr_app_home.exists()
         || env.home.join(".local/share/herdr-app").exists()
         || find_herdr_binary(env).is_some()
@@ -473,7 +473,7 @@ fn is_t3_detected(env: &ThemeEnv) -> bool {
     env.t3_userdata().exists() || env.t3_home.exists()
 }
 
-fn is_regular_non_symlink_file(anchor: &Path, path: &Path) -> bool {
+pub(crate) fn is_regular_non_symlink_file(anchor: &Path, path: &Path) -> bool {
     reject_symlinks_along(anchor, path, false).is_ok_and(|exists| exists)
 }
 
@@ -487,6 +487,103 @@ fn read_settings_object_ro(anchor: &Path, path: &Path) -> Option<Map<String, Val
         .flatten()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|v| v.as_object().cloned())
+}
+
+/// Renders `layouts/mixtape.json`, optionally omitting the `"mixtape"` (`mods/mixtape-overlay`)
+/// child from `panel-body` when `mods/mixtape-overlay/` is not installed so `herdr-app check`
+/// never sees a dangling mod reference.
+#[must_use]
+pub fn render_herdr_layout_json(include_mixtape_panel: bool) -> String {
+    if include_mixtape_panel {
+        return HERDR_LAYOUT_JSON.to_owned();
+    }
+    let Ok(mut root) = serde_json::from_str::<Value>(HERDR_LAYOUT_JSON) else {
+        return HERDR_LAYOUT_JSON.to_owned();
+    };
+    strip_panel_child(&mut root, "panel-body", "mixtape");
+    let mut rendered =
+        serde_json::to_string_pretty(&root).unwrap_or_else(|_| HERDR_LAYOUT_JSON.to_owned());
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    rendered
+}
+
+fn strip_panel_child(node: &mut Value, stack_id: &str, child_id: &str) {
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    let is_target = obj.get("id").and_then(Value::as_str) == Some(stack_id);
+    if let Some(Value::Array(children)) = obj.get_mut("children") {
+        if is_target {
+            children.retain(|c| c.get("id").and_then(Value::as_str) != Some(child_id));
+            return;
+        }
+        for child in children {
+            strip_panel_child(child, stack_id, child_id);
+        }
+    }
+}
+
+fn layout_has_panel_child(node: &Value, stack_id: &str, child_id: &str) -> bool {
+    let Some(obj) = node.as_object() else {
+        return false;
+    };
+    let is_target = obj.get("id").and_then(Value::as_str) == Some(stack_id);
+    let Some(Value::Array(children)) = obj.get("children") else {
+        return false;
+    };
+    if is_target {
+        return children
+            .iter()
+            .any(|c| c.get("id").and_then(Value::as_str) == Some(child_id));
+    }
+    children
+        .iter()
+        .any(|c| layout_has_panel_child(c, stack_id, child_id))
+}
+
+/// Read-only symlink-safe check for whether Mixtape Look's installed `layouts/mixtape.json`
+/// includes the docked `"mixtape"` panel child.
+#[must_use]
+pub(crate) fn herdr_look_has_mixtape_panel(env: &ThemeEnv) -> bool {
+    let anchor = safety_anchor(&env.home, &env.herdr_app_home);
+    let layout_path = env
+        .herdr_app_home
+        .join("layouts")
+        .join(format!("{HERDR_LAYOUT_NAME}.json"));
+    read_settings_object_ro(anchor, &layout_path)
+        .is_some_and(|obj| layout_has_panel_child(&Value::Object(obj), "panel-body", "mixtape"))
+}
+
+/// Updates an already-installed Mixtape Look `layouts/mixtape.json` to include or remove the
+/// docked `"mixtape"` (`mods/mixtape-overlay`) right-panel child. Never creates Mixtape Look
+/// if the user has not installed it.
+///
+/// # Errors
+/// If any target path component is a symlink or non-regular file, or writing fails.
+pub(crate) fn sync_herdr_look_mixtape_panel(
+    env: &ThemeEnv,
+    include_mixtape_panel: bool,
+) -> Result<bool, String> {
+    let anchor = safety_anchor(&env.home, &env.herdr_app_home);
+    let layout_path = env
+        .herdr_app_home
+        .join("layouts")
+        .join(format!("{HERDR_LAYOUT_NAME}.json"));
+    if !reject_symlinks_along(anchor, &layout_path, false)? {
+        return Ok(false);
+    }
+    let next = render_herdr_layout_json(include_mixtape_panel);
+    if let Ok(cur) = fs::read(&layout_path)
+        && cur == next.as_bytes()
+    {
+        return Ok(false);
+    }
+    let _ = reject_symlinks_along(anchor, &layout_path, false)?;
+    fsx::write_atomic(&layout_path, next.as_bytes(), Some(0o644))
+        .map_err(|e| format!("couldn't write {}: {e}", layout_path.display()))?;
+    Ok(true)
 }
 
 fn herdr_install_entries(env: &ThemeEnv) -> Vec<(PathBuf, &'static str)> {
@@ -668,10 +765,19 @@ fn apply_herdr(env: &ThemeEnv, opts: ApplyOptions) -> Result<ApplyOutcome, Strin
         fs::create_dir_all(dir).map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
     }
 
+    let layout_dest = layouts_dir.join(format!("{HERDR_LAYOUT_NAME}.json"));
+    let include_mixtape_panel = crate::herdr_overlay::is_mod_installed(env);
+    let rendered_layout = render_herdr_layout_json(include_mixtape_panel);
+
     let mut files_written = Vec::with_capacity(entries.len());
     for (dest, content) in entries {
         let _ = reject_symlinks_along(anchor, &dest, false)?;
-        fsx::write_atomic(&dest, content.as_bytes(), Some(0o644))
+        let bytes = if dest == layout_dest {
+            rendered_layout.as_bytes()
+        } else {
+            content.as_bytes()
+        };
+        fsx::write_atomic(&dest, bytes, Some(0o644))
             .map_err(|e| format!("couldn't write {}: {e}", dest.display()))?;
         files_written.push(dest);
     }
@@ -1853,6 +1959,20 @@ mod tests {
         assert!(
             !HERDR_MOD_MARK_SVG.contains("<clipPath"),
             "mark.svg must not use <clipPath> (unsupported in GPUI SVG renderer)"
+        );
+    }
+
+    #[test]
+    fn herdr_tabs_renders_multicolor_mixtape_mark_via_image() {
+        assert!(
+            HERDR_MOD_TABS_JS.contains(
+                "panelSegment(\"mixtape\", \"Mixtape\", \"mods/mixtape/mark.svg\", true)"
+            ),
+            "tabs.js must render the multi-color Mixtape panel icon via image()"
+        );
+        assert!(
+            HERDR_MOD_TABS_JS.contains("image(iconPath).w(14).h(14).flex_none()"),
+            "tabs.js panelSegment must use image() for multi-color icons"
         );
     }
 

@@ -11,6 +11,7 @@ mod copies;
 mod delegation;
 mod dream;
 mod full_delegation;
+mod herdr_overlay;
 mod hooks_here;
 mod installable;
 mod instructions;

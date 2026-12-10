@@ -15,7 +15,7 @@ use mixtape_client::config::Paths;
 use mixtape_client::themes::{
     ApplyOptions, HERDR_DARK_JSON, HERDR_DARK_SLUG, HERDR_LAYOUT_JSON, HERDR_LIGHT_JSON,
     HERDR_LIGHT_SLUG, HERDR_LOOK_FILES, ThemeApp, ThemeEnv, ThemeMode, ThemesStatus, apply_app,
-    collect_status, remove_app, run_cli,
+    collect_status, remove_app, render_herdr_layout_json, run_cli,
 };
 use serde_json::Value;
 
@@ -66,14 +66,23 @@ fn herdr_live_socket_switches_layout_before_applying_themes_and_before_removing(
         fs::read_to_string(env.herdr_app_home.join("themes/mixtape-dark.json")).unwrap(),
         HERDR_DARK_JSON
     );
+    // Without mods/mixtape-overlay installed, layouts/mixtape.json omits the mixtape panel
+    // child so Herdr never sees a dangling mod reference; when installed it matches verbatim.
+    assert_eq!(render_herdr_layout_json(true), HERDR_LAYOUT_JSON);
+    let expected_layout = render_herdr_layout_json(false);
     assert_eq!(
         fs::read_to_string(env.herdr_app_home.join("layouts/mixtape.json")).unwrap(),
-        HERDR_LAYOUT_JSON
+        expected_layout
     );
     for (rel, expected) in HERDR_LOOK_FILES {
+        let want = if rel == "layouts/mixtape.json" {
+            expected_layout.as_str()
+        } else {
+            expected
+        };
         assert_eq!(
             fs::read_to_string(env.herdr_app_home.join(rel)).unwrap(),
-            expected,
+            want,
             "Look file {rel} content mismatch"
         );
     }

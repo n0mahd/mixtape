@@ -525,6 +525,7 @@ fn scoped_tauri_capabilities_and_hub_origin_gate_are_strictly_isolated() {
             "allow-sync-cookies-now",
             "allow-launch-cookie-browser",
             "allow-set-t3-overlay",
+            "allow-set-herdr-overlay",
             "allow-apply-app-theme",
             "allow-remove-app-theme",
             "allow-connect-local-hub"

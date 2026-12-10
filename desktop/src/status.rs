@@ -79,6 +79,22 @@ pub struct LinuxPasskeyHelperStatus {
     pub can_install: bool,
 }
 
+/// Read-only status snapshot returned by `mxtp herdr-overlay status --json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct HerdrOverlayStatus {
+    pub herdr_detected: bool,
+    pub enabled: bool,
+    pub mod_installed: bool,
+    pub service: OverlayServiceStatus,
+    pub service_installed: bool,
+    pub listening: bool,
+    pub session_present: bool,
+    pub port: u16,
+    pub url: String,
+    pub look_integrated: bool,
+}
+
 /// Lightweight status summary for the tray icon and menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraySummary {
@@ -122,6 +138,8 @@ pub struct Status {
     pub machine: MachineStatus,
     pub mxtp_found: bool,
     pub services: Services,
+    /// Present when `mxtp herdr-overlay status --json` succeeds on this machine.
+    pub herdr_overlay: Option<HerdrOverlayStatus>,
     /// Present only on Linux when the Polkit Fingerprint passkey helper is installed or
     /// staged and ready for 1-click GUI installation.
     pub linux_passkey_helper: Option<LinuxPasskeyHelperStatus>,
@@ -130,7 +148,7 @@ pub struct Status {
 impl Status {
     /// Builds the full Desktop status from a [`MachineStatus`] (from `mxtp status --json`
     /// or pre-install fallback) plus Desktop-only fields (`mxtp_found`, `syncing`,
-    /// `services`, `linux_passkey_helper`).
+    /// `services`, `herdr_overlay`, `linux_passkey_helper`).
     #[must_use]
     pub fn from_machine(
         mut machine: MachineStatus,
@@ -163,8 +181,16 @@ impl Status {
             machine,
             mxtp_found,
             services,
+            herdr_overlay: None,
             linux_passkey_helper,
         }
+    }
+
+    /// Attaches optional read-only Herdr Desktop overlay status from `mxtp herdr-overlay status --json`.
+    #[must_use]
+    pub fn with_herdr_overlay(mut self, herdr_overlay: Option<HerdrOverlayStatus>) -> Self {
+        self.herdr_overlay = herdr_overlay;
+        self
     }
 }
 
@@ -174,6 +200,15 @@ impl Status {
 pub fn query_mxtp(mxtp: &Path) -> Option<MachineStatus> {
     let raw = crate::process::run_stdout(mxtp, &["status", "--json"], QUERY_TIMEOUT)?;
     serde_json::from_str::<MachineStatus>(raw.trim()).ok()
+}
+
+/// Runs `mxtp herdr-overlay status --json` read-only with bounded stdout capture and timeout.
+/// Returns `None` gracefully when `mxtp` predates `mxtp herdr-overlay`.
+#[must_use]
+pub fn query_herdr_overlay(mxtp: &Path) -> Option<HerdrOverlayStatus> {
+    let raw =
+        crate::process::run_stdout(mxtp, &["herdr-overlay", "status", "--json"], QUERY_TIMEOUT)?;
+    serde_json::from_str::<HerdrOverlayStatus>(raw.trim()).ok()
 }
 
 /// Lightweight read of `client.toml` alone, used for token redaction, instant hub URL
@@ -356,6 +391,7 @@ project_roots = ["~/Projects"]
                 "allow-sync-cookies-now",
                 "allow-launch-cookie-browser",
                 "allow-set-t3-overlay",
+                "allow-set-herdr-overlay",
                 "allow-apply-app-theme",
                 "allow-remove-app-theme",
                 "allow-connect-local-hub",
@@ -525,6 +561,7 @@ project_roots = ["~/Projects"]
             "services",
             "cookies",
             "t3_overlay",
+            "herdr_overlay",
             "app_themes",
             "linux_passkey_helper",
             "read_error",
