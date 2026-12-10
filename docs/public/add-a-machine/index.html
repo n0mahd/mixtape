@@ -106,8 +106,11 @@
 <ol><li><strong>Mac or Linux desktop:</strong> install <strong>Mixtape Desktop</strong> from <a href="https://mxtp.dev/download/" target="_blank" rel="noopener">mxtp.dev/download</a>, then paste the <strong>Hub address</strong> and <strong>Pairing code</strong> shown on the page (or click <strong>Open in Mixtape Desktop</strong> to launch the <code>mixtape://pair?...</code> deep link directly).</li><li><strong>iPhone or iPad:</strong> scan the <strong>Pair an iPhone</strong> QR code shown alongside the desktop steps with your iPhone's Camera or the Mixtape iOS app.</li></ol>
 <p>Codes work once and expire after 15 minutes (letter case and dashes do not matter).</p>
 <h3 id="2-terminal-or-headless-server">2. Terminal or headless server<a class="heading-anchor" href="#2-terminal-or-headless-server" aria-label="Link to 2. Terminal or headless server">#</a></h3>
-<p>Open <strong>Terminal or headless server</strong> inside the <strong>Add a machine</strong> card and run the command on the target machine:</p>
+<p>Open <strong>Terminal or headless server</strong> inside the <strong>Add a machine</strong> card and run the one-step pairing command on the target machine:</p>
 <div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D</code></pre></div>
+<p>Or install the <code>mxtp</code> binary first from anywhere with the universal installer, then pair it with your one-time code:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">curl -fsSL https://mxtp.dev/install.sh | sh
+mxtp pair https://hub.example.ts.net:7443 K7QF-9XMR2D</code></pre></div>
 <h3 id="3-over-ssh-from-another-computer">3. Over SSH from another computer<a class="heading-anchor" href="#3-over-ssh-from-another-computer" aria-label="Link to 3. Over SSH from another computer">#</a></h3>
 <p>Open <strong>Other ways</strong> beneath the <strong>Add a machine</strong> card to copy the SSH command:</p>
 <div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">ssh you@laptop 'curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D'</code></pre></div>

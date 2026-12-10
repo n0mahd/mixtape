@@ -28,10 +28,17 @@ Codes work once and expire after 15 minutes (letter case and dashes do not matte
 
 ### 2. Terminal or headless server
 
-Open **Terminal or headless server** inside the **Add a machine** card and run the command on the target machine:
+Open **Terminal or headless server** inside the **Add a machine** card and run the one-step pairing command on the target machine:
 
 ```sh
 curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D
+```
+
+Or install the `mxtp` binary first from anywhere with the universal installer, then pair it with your one-time code:
+
+```sh
+curl -fsSL https://mxtp.dev/install.sh | sh
+mxtp pair https://hub.example.ts.net:7443 K7QF-9XMR2D
 ```
 
 ### 3. Over SSH from another computer

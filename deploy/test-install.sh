@@ -15,7 +15,7 @@ failures=0
 
 # Host tools the script may use; everything else is a stub or missing.
 host_tools=(bash sh env dirname id cat sed awk grep head tail mkdir touch rm ln install
-  cp chmod mktemp sleep git ls sha256sum tar gzip)
+  cp mv chmod mktemp sleep git ls sha256sum tar gzip)
 
 stub() { # name body
   rm -f "$bin/$1"
@@ -48,7 +48,9 @@ world() {
   printf '[user]\n\tname = Test\n\temail = test@example.com\n' >"$home/.gitconfig"
   local t
   for t in "${host_tools[@]}"; do ln -s "$(command -v "$t")" "$bin/$t"; done
-  stub uname '[[ "$1" == -s && -n "${STUB_OS:-}" ]] && { echo "$STUB_OS"; exit; }; exec '"$(command -v uname)"' "$@"'
+  stub uname '[[ "$1" == -s && -n "${STUB_OS:-}" ]] && { echo "$STUB_OS"; exit; }
+[[ "$1" == -m && -n "${STUB_ARCH:-}" ]] && { echo "$STUB_ARCH"; exit; }
+exec '"$(command -v uname)"' "$@"'
   # Stand-in curl: simulates GitHub's /releases/latest redirect and serves files from
   # STUB_RELEASE_DIR by basename.
   stub curl 'echo "curl $*" >>"$STUB_LOG"
@@ -512,6 +514,167 @@ check "exits non-zero" failed
 check "refuses non-https URL" says "must start with https://"
 check "did not curl" bash -c "! grep -q '^curl' '$log'"
 
+# --- Universal one-line installer (site/public/install.sh) ---------------------------
+
+run_site_install() { # [--sh shell_cmd] env_args...
+  local sh_bin="sh"
+  if [[ "${1:-}" == --sh ]]; then
+    sh_bin="$2"
+    shift 2
+  fi
+  status=0
+  out="$(env -i HOME="$home" PATH="$bin" USER=tester STUB_LOG="$log" "$@" \
+    $sh_bin "$repo/site/public/install.sh" </dev/null 2>&1)" || status=$?
+}
+
+case_name=site-install-syntax
+out="$(sh -n "$repo/site/public/install.sh" 2>&1)" && status=0 || status=$?
+check "passes sh -n syntax check" test "$status" -eq 0
+
+case_name=site-install-linux-x86_64
+world "$case_name" cargo
+rel="$w/release"
+make_release "$rel"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "succeeds on Linux x86_64" test "$status" -eq 0
+check "resolves latest release once" test "$(grep -c '/releases/latest' "$log")" -eq 1
+check "downloads mxtp-linux-x86_64" grep -q '/releases/download/v0.2.0/mxtp-linux-x86_64' "$log"
+check "all curl calls enforce https/tls1.2" all_curl_https
+check "installs executable mxtp binary" test -x "$home/.local/bin/mxtp"
+check "installed binary matches target" grep -q '# prebuilt mxtp-linux-x86_64' "$home/.local/bin/mxtp"
+check "leaves no temp files in install dir" bash -c "test -z \"\$(ls -A '$home/.local/bin' | grep -v '^mxtp\$')\""
+check "prints PATH note when install dir not in PATH" says "is not on your PATH"
+check "prints Linux hub init next step" says "mxtp hub init"
+check "prints Linux pair next step" says "mxtp pair <hub-url> <code>"
+
+case_name=site-install-linux-amd64-alias
+world "$case_name" cargo
+rel="$w/release"
+make_release "$rel"
+run_site_install STUB_OS=Linux STUB_ARCH=amd64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "maps amd64 to x86_64" test "$status" -eq 0
+check "installed binary is linux x86_64" grep -q '# prebuilt mxtp-linux-x86_64' "$home/.local/bin/mxtp"
+
+case_name=site-install-linux-aarch64
+world "$case_name" cargo
+rel="$w/release"
+make_release "$rel"
+run_site_install STUB_OS=Linux STUB_ARCH=aarch64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "succeeds on Linux aarch64" test "$status" -eq 0
+check "installed binary is linux aarch64" grep -q '# prebuilt mxtp-linux-aarch64' "$home/.local/bin/mxtp"
+
+case_name=site-install-macos-arm64
+world "$case_name" cargo
+rel="$w/release"
+make_release "$rel"
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "maps Darwin/arm64 to macos-aarch64" test "$status" -eq 0
+check "installed binary is macos aarch64" grep -q '# prebuilt mxtp-macos-aarch64' "$home/.local/bin/mxtp"
+check "prints macOS pair next step" says "mxtp pair <hub-url> <code>"
+check "does not tell macOS users to run hub init" not says "mxtp hub init"
+
+case_name=site-install-macos-x86_64
+world "$case_name" cargo
+rel="$w/release"
+make_release "$rel"
+run_site_install STUB_OS=Darwin STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "maps Darwin/x86_64 to macos-x86_64" test "$status" -eq 0
+check "installed binary is macos x86_64" grep -q '# prebuilt mxtp-macos-x86_64' "$home/.local/bin/mxtp"
+
+case_name=site-install-custom-dir-on-path
+world "$case_name" cargo
+rel="$w/release"
+make_release "$rel"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 MIXTAPE_INSTALL_DIR="$bin/"
+check "succeeds with custom MIXTAPE_INSTALL_DIR" test "$status" -eq 0
+check "installs to custom dir" test -x "$bin/mxtp"
+check "omits PATH note when install dir is already on PATH" not says "is not on your PATH"
+
+case_name=site-install-custom-https-url
+world "$case_name" cargo
+rel="$w/release"
+make_release "$rel"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" MIXTAPE_RELEASE_URL="https://mirror.example/rel/"
+check "succeeds with custom https MIXTAPE_RELEASE_URL" test "$status" -eq 0
+check "skips /releases/latest redirect" bash -c "! grep -q '/releases/latest' '$log'"
+check "fetches from custom https base" grep -q 'https://mirror.example/rel/SHA256SUMS' "$log"
+check "all curl calls enforce https/tls1.2" all_curl_https
+check "installs binary" grep -q '# prebuilt mxtp-linux-x86_64' "$home/.local/bin/mxtp"
+
+case_name=site-install-non-https-url
+world "$case_name" cargo
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 MIXTAPE_RELEASE_URL="http://example.com/rel"
+check "exits non-zero" failed
+check "refuses non-https URL" says "must start with https://"
+check "did not curl" bash -c "! grep -q '^curl' '$log'"
+check "nothing installed" test ! -e "$home/.local/bin/mxtp"
+
+case_name=site-install-bad-checksum
+world "$case_name" cargo
+rel="$w/release"
+make_release "$rel"
+printf 'tampered\n' >>"$rel/mxtp-linux-x86_64"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel"
+check "exits non-zero on checksum mismatch" failed
+check "reports checksum mismatch" says "Checksum mismatch"
+check "refuses install" test ! -e "$home/.local/bin/mxtp"
+
+case_name=site-install-missing-checksum-entry
+world "$case_name" cargo
+rel="$w/release"
+make_release "$rel"
+grep -v 'mxtp-linux-x86_64' "$rel/SHA256SUMS" >"$rel/SHA256SUMS.new"
+mv "$rel/SHA256SUMS.new" "$rel/SHA256SUMS"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel"
+check "exits non-zero on missing SHA256SUMS entry" failed
+check "reports missing entry" says "SHA256SUMS has no entry for mxtp-linux-x86_64"
+check "refuses install" test ! -e "$home/.local/bin/mxtp"
+
+case_name=site-install-malformed-checksum
+world "$case_name" cargo
+rel="$w/release"
+make_release "$rel"
+printf 'not-a-valid-sha256  mxtp-linux-x86_64\n' >"$rel/SHA256SUMS"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel"
+check "exits non-zero on malformed checksum" failed
+check "reports missing valid entry" says "SHA256SUMS has no entry for mxtp-linux-x86_64"
+check "refuses install" test ! -e "$home/.local/bin/mxtp"
+
+case_name=site-install-windows-unsupported
+world "$case_name" cargo
+run_site_install STUB_OS=MINGW64_NT-10.0 STUB_ARCH=x86_64
+check "exits non-zero on native Windows" failed
+check "points Windows users to WSL 2" says "WSL 2"
+check "did not curl" bash -c "! grep -q '^curl' '$log'"
+
+case_name=site-install-unsupported-arch
+world "$case_name" cargo
+run_site_install STUB_OS=Linux STUB_ARCH=armv7l
+check "exits non-zero on unsupported arch" failed
+check "reports unsupported architecture" says "Unsupported CPU architecture: armv7l"
+check "did not curl" bash -c "! grep -q '^curl' '$log'"
+
+case_name=site-install-shasum-fallback
+world "$case_name" cargo sha256sum
+stub shasum '[[ "$1" == -a && "$2" == 256 && "$3" == -c ]] || exit 2; exec '"$(command -v sha256sum)"' -c "$4"'
+rel="$w/release"
+make_release "$rel"
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "succeeds with shasum fallback when sha256sum is absent" test "$status" -eq 0
+check "installed binary via shasum" grep -q '# prebuilt mxtp-macos-aarch64' "$home/.local/bin/mxtp"
+
+case_name=site-install-atomic-replace
+world "$case_name" cargo
+mkdir -p "$home/.local/bin"
+printf '#!/bin/sh\necho old\n' >"$home/.local/bin/mxtp"
+chmod 755 "$home/.local/bin/mxtp"
+rel="$w/release"
+make_release "$rel"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+check "replaces existing mxtp atomically" test "$status" -eq 0
+check "new binary content in place" grep -q '# prebuilt mxtp-linux-x86_64' "$home/.local/bin/mxtp"
+check "no leftover temp files" bash -c "test -z \"\$(ls -A '$home/.local/bin' | grep -v '^mxtp\$')\""
+
 # --- Alternate awk / POSIX sh interpreters (when installed on this machine) ----------
 
 tested_interpreters=("awk=$(command -v awk)" "sh=$(command -v sh)")
@@ -543,6 +706,15 @@ if dash_path="$(command -v dash 2>/dev/null)"; then
   run_get --sh "$dash_path" STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0
   check "get.sh succeeds under dash" test "$status" -eq 0
   check "hub installed under dash" test -x "$home/.local/bin/mxtp"
+
+  case_name=dash-site-install
+  world "$case_name" cargo
+  ln -sf "$dash_path" "$bin/sh"
+  rel="$w/release"
+  make_release "$rel"
+  run_site_install --sh "$dash_path" STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
+  check "site/public/install.sh succeeds under dash" test "$status" -eq 0
+  check "mxtp installed under dash" test -x "$home/.local/bin/mxtp"
 fi
 
 if busybox_path="$(command -v busybox 2>/dev/null)"; then

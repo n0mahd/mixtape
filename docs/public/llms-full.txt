@@ -55,16 +55,37 @@ Mixtape takes about five minutes to set up. You install the hub once on a Linux 
 - **Browser:** any current browser that supports WebAuthn passkeys (Touch ID, Face ID, security key, or password manager).
 - **Optional:** `bubblewrap` (`bwrap`) on the hub machine if you want to run sandboxed `hub` MCP servers, and a private git remote (such as GitHub) as an off-machine backup for your knowledge repo.
 
-## 1. Install the hub
+## 1. Install `mxtp` and start your hub
 
-On your Linux hub machine, pick its Tailscale hostname and a port (for example `https://hub.example.ts.net:7443`) and run:
+One single `mxtp` binary works on macOS and Linux — and on Linux, the same binary runs both your private hub (`mxtp hub init`) and the client (`mxtp pair`).
+
+### Option A: Universal one-line installer (macOS & Linux)
+
+Install `mxtp` on any Mac or Linux machine (auto-detects OS and CPU, verifies `SHA256SUMS`, installs `~/.local/bin/mxtp`):
+
+```sh
+curl -fsSL https://mxtp.dev/install.sh | sh
+```
+
+Then on your Linux hub machine, initialize and start a standalone passkey hub (behind a reverse proxy, Cloudflare Tunnel, `mxtp relay`, or `--local` for local testing):
+
+```sh
+mxtp hub init --public-url https://hub.example.com
+mxtp hub
+```
+
+See [Standalone passkey mode](/install-hub/#standalone-passkey-mode-without-tailscale) for tunnel and systemd options.
+
+### Option B: Guided Tailscale hub service (Linux)
+
+If you want the installer to also create the systemd user service, configure `tailscale serve`, and download all four client builds into `dist/` in one step, pick your hub's Tailscale hostname and port (for example `https://hub.example.ts.net:7443`) and run:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/mixtape/main/deploy/get.sh \
   | sh -s -- https://hub.example.ts.net:7443
 ```
 
-The installer:
+The guided Tailscale installer:
 
 1. Downloads the latest GitHub release of `mxtp` for all four targets (`mxtp-linux-x86_64`, `mxtp-linux-aarch64`, `mxtp-macos-x86_64`, `mxtp-macos-aarch64`), verifies each against `SHA256SUMS`, and installs `~/.local/bin/mxtp`.
 2. Creates a starter knowledge repo at `~/Knowledge` if one does not exist.
@@ -169,7 +190,19 @@ Any of these paths can be absent. If `~/Knowledge` does not exist, the install s
 
 ## Installing from a prebuilt release
 
-Run on the hub machine with its Tailscale address and chosen port:
+### Universal `mxtp` installer (standalone passkey or manual systemd)
+
+To install the single `mxtp` binary on Linux (auto-detects `x86_64` / `aarch64`, verifies `SHA256SUMS`, and atomically installs `~/.local/bin/mxtp`):
+
+```sh
+curl -fsSL https://mxtp.dev/install.sh | sh
+```
+
+From there, run `mxtp hub init` to configure standalone passkey mode (see [Standalone passkey mode](#standalone-passkey-mode-without-tailscale) below) or pair the machine as a client with `mxtp pair <hub-url> <code>`.
+
+### Guided Tailscale + systemd hub bootstrap
+
+To install `mxtp`, stage all four platform builds in `dist/`, enable the systemd user service, and expose it over `tailscale serve` in one step, run on the hub machine with its Tailscale address and chosen port:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/mixtape/main/deploy/get.sh \
@@ -465,10 +498,17 @@ Codes work once and expire after 15 minutes (letter case and dashes do not matte
 
 ### 2. Terminal or headless server
 
-Open **Terminal or headless server** inside the **Add a machine** card and run the command on the target machine:
+Open **Terminal or headless server** inside the **Add a machine** card and run the one-step pairing command on the target machine:
 
 ```sh
 curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D
+```
+
+Or install the `mxtp` binary first from anywhere with the universal installer, then pair it with your one-time code:
+
+```sh
+curl -fsSL https://mxtp.dev/install.sh | sh
+mxtp pair https://hub.example.ts.net:7443 K7QF-9XMR2D
 ```
 
 ### 3. Over SSH from another computer
@@ -2151,7 +2191,8 @@ Run on a public Linux host behind TLS termination (Caddy, nginx, or Cloudflare) 
 | `MIXTAPE_HUB_BWRAP` | `mxtp hub` | Override path to root-owned `bwrap` binary (default `/usr/bin/bwrap` or `/bin/bwrap`). |
 | `MIXTAPE_CLOUDFLARED` | `mxtp hub` | Override path to the `cloudflared` binary when `[tunnel] provider = "cloudflare"` is enabled. |
 | `MIXTAPE_SKIP_CLOCK_SYNC_CHECK` | `mxtp` | Skip Linux `timedatectl` clock-sync verification before accepting delegated updates (for machines whose clock sync is not reported to systemd). |
-| `MIXTAPE_RELEASE_URL` | `deploy/get.sh` | Override the HTTPS base URL used to download release artifacts. |
+| `MIXTAPE_RELEASE_URL` | `mxtp.dev/install.sh`, `deploy/get.sh` | Override the HTTPS base URL used to download release artifacts. |
+| `MIXTAPE_INSTALL_DIR` | `mxtp.dev/install.sh` | Override the installation directory for the `mxtp` binary (default `~/.local/bin`). |
 
 ---
 
@@ -2368,7 +2409,7 @@ Mixtape scans skills, instructions, memory, hooks, and incoming proposals for pr
 
 ## Release provenance
 
-Prebuilt GitHub releases include `SHA256SUMS` (checked by `deploy/get.sh` and `deploy/install.sh`) and GitHub build-provenance attestations on tagged releases. You can verify any release artifact manually with:
+Prebuilt GitHub releases include `SHA256SUMS` (checked by `https://mxtp.dev/install.sh`, `deploy/get.sh`, and `deploy/install.sh`) and GitHub build-provenance attestations on tagged releases. You can verify any release artifact manually with:
 
 ```sh
 gh attestation verify <file> \

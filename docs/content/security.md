@@ -107,7 +107,7 @@ Mixtape scans skills, instructions, memory, hooks, and incoming proposals for pr
 
 ## Release provenance
 
-Prebuilt GitHub releases include `SHA256SUMS` (checked by `deploy/get.sh` and `deploy/install.sh`) and GitHub build-provenance attestations on tagged releases. You can verify any release artifact manually with:
+Prebuilt GitHub releases include `SHA256SUMS` (checked by `https://mxtp.dev/install.sh`, `deploy/get.sh`, and `deploy/install.sh`) and GitHub build-provenance attestations on tagged releases. You can verify any release artifact manually with:
 
 ```sh
 gh attestation verify <file> \
