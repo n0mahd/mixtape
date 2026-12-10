@@ -149,7 +149,7 @@ fn own_folders_and_foreign_links_stay_and_adopted_links_move() {
     assert_eq!(
         pass.summary,
         vec![
-            "Applied update 1 for Claude Code and Codex: linked 4 skills, 2 subagents and the global instructions, and updated Mixtape's hooks.".to_owned(),
+            "Applied update 1 for Claude Code and Codex: linked 5 skills, 2 subagents and the global instructions, and updated Mixtape's hooks.".to_owned(),
             format!(
                 "Replaced by links to Mixtape's copies: ~/.agents/skills/alpha (was a link to {}). Nothing else of yours was deleted; ~/.claude/CLAUDE.md gained one import line.",
                 w.adopt.join("alpha").display()
@@ -172,7 +172,7 @@ fn the_summary_says_what_was_linked_for_which_agents() {
     assert_eq!(
         pass.summary,
         vec![
-            "Applied update 1 for Claude Code and Codex: linked 4 skills, 2 subagents and the global instructions, and updated Mixtape's hooks.",
+            "Applied update 1 for Claude Code and Codex: linked 5 skills, 2 subagents and the global instructions, and updated Mixtape's hooks.",
             "Nothing of yours was deleted or replaced; ~/.claude/CLAUDE.md gained one import line.",
         ]
     );

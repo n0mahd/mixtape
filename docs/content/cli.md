@@ -198,7 +198,8 @@ Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_H
 | `mxtp hub [serve]` | Start the hub server (`auth = "tailscale"` Unix socket or `auth = "passkey"` TCP/socket, plus any configured outbound `[tunnel]`). |
 | `mxtp hub init (--public-url <url> \| --local) [options]` | Zero-TOML standalone setup: creates a starter `~/Knowledge` git repo if missing, validates and writes `hub.toml` (`0600`), and optionally configures a Cloudflare or Relay tunnel (`--bind`, `--knowledge`, `--config`, `--state-dir`, `--force`, `--tunnel-cloudflare-token-file`, `--tunnel-cloudflare-token-env`, `--relay-url`, `--relay-subdomain`, `--relay-token-file`). |
 | `mxtp hub setup` | Print a one-time setup link and QR code (valid 15 minutes) to add a passkey or recover from lockout. |
-| `mxtp hub pair-code` | Print a one-time install command to pair a machine. |
+| `mxtp hub pair-local [--config <path>] [--force]` | Pair this machine with its own running local hub over HTTP (requires at least one enrolled passkey; idempotent unless `--force` is passed). |
+| `mxtp hub pair-code` | Print a one-time pairing code and command for another machine (works even when `dist/` has no builds; shows `curl …/install \| sh` when builds are present, or `mxtp pair` otherwise). |
 | `mxtp hub token <name>` | Create a revocable CLI token for remote terminal management. |
 | `mxtp hub keystore list` | List stored MCP secret names (never values). |
 | `mxtp hub keystore set <name>` | Store or replace a secret from stdin or a hidden prompt. |

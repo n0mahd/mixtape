@@ -10,7 +10,7 @@
       <span class="ledger-sum">{{ m.summary }}</span>
       {% if !m.hub && page.signed_in %}
       <div class="ledger-actions">
-        {% if m.clients.is_empty() && builds %}
+        {% if m.clients.is_empty() %}
         <form method="post" action="/machines/pair" class="inline-form">
           <input type="hidden" name="csrf" value="{{ page.csrf }}">
           <button class="button-ink button-sm" type="submit" aria-label="Pair {{ m.name }}">Pair</button>
@@ -28,7 +28,7 @@
           </form>
         </details>
       </div>
-      {% else if !m.hub && m.clients.is_empty() && builds && page.can_sign_in %}
+      {% else if !m.hub && m.clients.is_empty() && page.can_sign_in %}
       <div class="ledger-actions">
         <a class="button-plain button-sm" href="/signin?next=/machines" aria-label="Sign in to pair {{ m.name }}">Pair</a>
       </div>

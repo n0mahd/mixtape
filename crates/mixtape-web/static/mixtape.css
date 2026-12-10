@@ -468,6 +468,7 @@ h2 {
 .row-name.plain { font-weight: 400; white-space: normal; }
 .row-name.mono-name { font-family: var(--mono); font-weight: 400; font-size: 12.5px; }
 .row-desc { font-size: 12.5px; color: var(--muted); line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.builtin-desc { font-size: 12.5px; color: var(--muted); line-height: 1.4; white-space: normal; overflow-wrap: anywhere; }
 .row-desc.warn { color: var(--problem); }
 .row-name.wrap, .row-desc.wrap { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
 details[open] > summary .row-desc { white-space: normal; }
@@ -1854,6 +1855,9 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 .tm-focus-bar[hidden],
 #tm-back-cookies[hidden],
 #tm-fallback[hidden],
+#tm-unpaired-banner[hidden],
+#tm-unpaired-feedback[hidden],
+.tm-pair-hint[hidden],
 #tm-attention[hidden],
 #app-themes[hidden],
 #t3-overlay[hidden],

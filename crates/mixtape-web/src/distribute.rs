@@ -1482,24 +1482,21 @@ pub(crate) async fn releases_moved() -> Redirect {
 
 // ---------------------------------------------------------------- pairing (owner side)
 
-/// Issues a one-time pairing code and shows the command to run on the machine.
+/// Issues a one-time pairing code and shows the pairing card on `/machines`.
 pub(crate) async fn pair_code(
     State(s): State<AppState>,
     headers: HeaderMap,
     Owner { w, .. }: Owner<Form<CsrfForm>>,
 ) -> Result<Response, AppError> {
-    if !crate::has_builds(&s) {
-        // No command that would only fail: the page says how to add a build.
-        return crate::machines_page(&s, &headers, crate::MachinesView::default()).await;
-    }
     let code = issue_pairing_code(&w)?;
     let pair_deep_link = crate::qr::pair_uri(w.origin(), &code);
     let pair_qr_svg = crate::qr::svg(&pair_deep_link);
+    let pair_command = crate::has_builds(&s).then(|| install_command(w.origin(), &code));
     crate::machines_page(
         &s,
         &headers,
         crate::MachinesView {
-            pair_command: Some(install_command(w.origin(), &code)),
+            pair_command,
             pair_code: Some(code),
             pair_hub_url: Some(w.origin().to_owned()),
             pair_deep_link: Some(pair_deep_link),
@@ -1622,12 +1619,13 @@ pub(crate) async fn api_admin_pair_code(
     cli: crate::admin_api::Cli,
 ) -> Result<Response, AppError> {
     let w = cli.w.as_ref();
-    if !crate::has_builds(&s) {
-        return Err(AppError::Bad(crate::install::NO_BUILDS.into()));
-    }
     let code = issue_pairing_code(w)?;
     let origin = w.origin().to_owned();
-    let command = install_command(&origin, &code);
+    let command = if crate::has_builds(&s) {
+        install_command(&origin, &code)
+    } else {
+        format!("mxtp pair {origin} {code}")
+    };
     Ok(Json(PairCodeResponse {
         origin,
         code,
@@ -2656,10 +2654,11 @@ pub(crate) mod tests {
         assert!(run < enable, "{script}");
     }
 
-    /// Without builds the hub offers no command that would only fail with a bare 400: the
-    /// page says how to get one, pairing issues no code, and the script says why.
+    /// With empty `dist/`, `/machines`, `POST /machines/pair`, and `POST /api/admin/pair-code`
+    /// still issue pairing codes (for Mixtape Desktop, iPhone QR, and `mxtp pair`), while
+    /// scoping the missing-builds note to the `curl <hub>/install | sh` path and `/install`.
     #[tokio::test]
-    async fn with_no_builds_nothing_offers_an_install() {
+    async fn with_no_builds_pairing_codes_still_issue_while_install_script_refuses() {
         let hub = SendHub::new();
         let cli_token = mint_cli_token(&hub, "laptop");
         hub.writer().machines.add("workstation").unwrap();
@@ -2670,32 +2669,48 @@ pub(crate) mod tests {
         let (status, page) = call(&hub.app, hub.get("/machines")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
-            page.contains("No client updates built on this hub yet."),
-            "{page}"
+            page.contains("action=\"/machines/pair\""),
+            "Add a machine must stay enabled when dist/ is empty: {page}"
         );
-        assert!(page.contains("install-hub/#providing-mxtp-builds-to-hand-out"));
-        for absent in [
-            "action=\"/machines/pair\"",
-            "action=\"/machines/pair/ssh\"",
-            "action=\"/machines/add\"",
-            "Other ways",
-            "/install | sh",
-        ] {
+        for absent in ["Other ways", "/install | sh"] {
             assert!(!page.contains(absent), "{absent}");
         }
 
         let body = format!("csrf={}", hub.csrf);
         let (status, page) = call(&hub.app, post_form(&hub, "/machines/pair", body)).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(!page.contains("/install | sh"), "no code issued");
-        assert!(page.contains("No client updates built on this hub yet."));
+        assert!(
+            page.contains("data-pair-code"),
+            "pairing code should be shown even with empty dist/: {page}"
+        );
+        assert!(page.contains("Mixtape Desktop"), "{page}");
+        assert!(page.contains("mxtp pair "), "{page}");
+        assert!(
+            page.contains("install-hub/#providing-mxtp-builds-to-hand-out"),
+            "missing builds note should appear inside the terminal drawer: {page}"
+        );
+        assert!(
+            !page.contains("curl -fsSL"),
+            "curl | sh one-liner must not be offered when dist/ is empty"
+        );
+        assert!(
+            !page.contains("Other ways"),
+            "SSH curl | sh drawer stays hidden when dist/ is empty"
+        );
 
         let req = admin_req(Request::post("/api/admin/pair-code"), &cli_token)
             .body(Body::empty())
             .unwrap();
         let (status, body) = call(&hub.app, req).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(body.contains("No mxtp builds on this hub yet"), "{body}");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let issued: mixtape_core::distribution::PairCodeResponse =
+            serde_json::from_str(&body).unwrap();
+        assert_ne!(issued.code, "");
+        assert!(
+            issued.command.starts_with("mxtp pair "),
+            "expected mxtp pair fallback command, got: {}",
+            issued.command
+        );
 
         let (status, script) = call(&hub.app, hub.get("/install")).await;
         assert_eq!(

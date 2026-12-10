@@ -229,18 +229,20 @@ fn write_file_with_mtime(path: &Path, content: &[u8], unix_secs: u64) {
 // ---------------------------------------------------------------- 1. Built-in `dream` skill
 
 #[test]
-fn builtin_dream_skill_installs_removes_yields_to_owner_and_passes_scanner() {
+fn builtin_dream_skill_ships_by_default_yields_to_owner_toggles_via_placements_and_passes_scanner()
+{
     let flags = mixtape_core::scan::scan(
         builtin_dream::SKILL_MD,
         mixtape_core::scan::Format::Markdown,
     );
     assert!(flags.is_empty(), "scanner flags: {flags:?}");
 
+    // Fresh repo with NO mixtape/dream.toml: built-in dream skill ships alongside mixtape,
+    // while automatic scheduled dreaming stays disabled.
     let key = Key::new(1, "Laptop");
-    let mut w = World::with(&key, &[("mixtape/dream.toml", "enabled = true\n")]);
+    let mut w = World::new(&key);
     let h = w.home().to_path_buf();
 
-    // Enabled: links built-in dream skill read-only (0444).
     let pass = w.apply(1, &key);
     assert!(!pass.failed, "{:?}", pass.problems);
     let folder = builtin_dream::skill_folder(&w.paths.builtin_skills);
@@ -256,6 +258,10 @@ fn builtin_dream_skill_installs_removes_yields_to_owner_and_passes_scanner() {
     for dir in [".claude/skills", ".agents/skills"] {
         assert_eq!(link(&h.join(dir).join(NAME)), folder, "{dir}");
     }
+    assert!(
+        !builtin_dream::enabled(Some(&w.copy("knowledge"))),
+        "scheduled dreaming must remain disabled without dream.toml"
+    );
 
     // Idle pass writes nothing.
     let before = snapshot(&h);
@@ -263,24 +269,34 @@ fn builtin_dream_skill_installs_removes_yields_to_owner_and_passes_scanner() {
     assert!(idle.lines.is_empty(), "{:?}", idle.lines);
     assert_eq!(snapshot(&h), before, "idle pass must write nothing");
 
-    // Disabled: removes both harness links and builtin_skills/dream cleanly.
+    // Disabled dream.toml keeps scheduled dreaming off while keeping the built-in dream skill.
     w.change_knowledge(&[("mixtape/dream.toml", Some("enabled = false\n"))]);
     let off = w.apply(2, &key);
     assert!(!off.failed, "{:?}", off.problems);
-    assert!(!exists(&folder), "builtin_skills/dream should be removed");
+    assert!(exists(&folder), "builtin_skills/dream stays available");
+    assert!(!builtin_dream::enabled(Some(&w.copy("knowledge"))));
+
+    // placements.toml still toggles `dream` per agent.
+    w.change_knowledge(&[(
+        "mixtape/placements.toml",
+        Some("[global.dream]\noff = [\"claude-code\", \"codex\"]\n"),
+    )]);
+    let toggled = w.apply(3, &key);
+    assert!(!toggled.failed, "{:?}", toggled.problems);
     for dir in [".claude/skills", ".agents/skills"] {
         assert!(!exists(&h.join(dir).join(NAME)), "{dir}");
     }
 
     // Owner's own skills/dream always wins even when Dreaming is enabled.
     w.change_knowledge(&[
+        ("mixtape/placements.toml", None),
         ("mixtape/dream.toml", Some("enabled = true\n")),
         (
             "skills/dream/SKILL.md",
             Some("---\nname: dream\ndescription: Custom owner dream.\n---\nCustom.\n"),
         ),
     ]);
-    let own = w.apply(3, &key);
+    let own = w.apply(4, &key);
     assert!(!own.failed, "{:?}", own.problems);
     assert!(!exists(&folder), "built-in dream must not be materialized");
     assert_eq!(

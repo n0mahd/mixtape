@@ -282,11 +282,7 @@ pub(crate) fn expand(home: &Path, p: &str) -> PathBuf {
 }
 
 fn hostname() -> String {
-    std::fs::read_to_string("/etc/hostname")
-        .map(|s| s.trim().to_owned())
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "hub".to_owned())
+    mixtape_fs::machine_hostname()
 }
 
 pub(crate) fn fail(msg: impl std::fmt::Display) -> ! {
@@ -373,13 +369,126 @@ fn default_state_dir(
 const USAGE: &str = "usage: mxtp hub [serve]                    serve the hub (Tailscale or standalone passkey mode)
        mxtp hub init [options]             initialize hub.toml and starter ~/Knowledge (zero-TOML setup)
        mxtp hub setup                      print a one-time link (and QR code) to add a passkey
-       mxtp hub pair-code                  print a one-time command that installs and pairs mxtp
+       mxtp hub pair-local [--config <path>] [--force]
+                                           pair this machine with its own running local hub over HTTP
+       mxtp hub pair-code                  print a one-time pairing code and command for another machine
        mxtp hub token <name>               create a CLI token for managing machines remotely
        mxtp relay [options]                run the self-hostable reverse-tunnel relay server
 
 Auth modes in hub.toml:
   auth = \"tailscale\"  (default) Unix socket behind `tailscale serve` with `allowed_logins`
   auth = \"passkey\"    Standalone TCP/socket listener with fail-closed passkey auth (no Tailscale)";
+
+/// Metadata loaded from `hub.toml` and `<state_dir>` for `mxtp hub pair-local`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalPairContext {
+    pub origin: String,
+    pub hub_name: String,
+    pub state_dir: PathBuf,
+    pub has_owner_keys: bool,
+}
+
+/// Upper bound on `hub.toml` read by [`load_local_pair_context`].
+const MAX_LOCAL_CONFIG_BYTES: u64 = 256 * 1024;
+/// Upper bound on JSON state files (`passkeys.json`, `clients.json`, `gateway-tokens.json`)
+/// read by local-pairing helpers.
+const MAX_LOCAL_STATE_JSON_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Loads `hub.toml` (from `config_override`, `MIXTAPE_HUB_CONFIG`, or `~/.config/mixtape/hub.toml`)
+/// and inspects `<state_dir>/passkeys.json` read-only for `mxtp hub pair-local`.
+///
+/// Refuses symlinks (on parent directory or file), non-regular files, and oversized files.
+///
+/// # Errors
+/// If the config or passkeys file cannot be safely read or parsed, or `public_url` is unset
+/// or invalid.
+pub fn load_local_pair_context(
+    home: &Path,
+    config_override: Option<&Path>,
+) -> Result<LocalPairContext, String> {
+    let path = config_override.map_or_else(|| config_path(home), Path::to_path_buf);
+    let raw = mixtape_fs::safe_path::read_bounded_regular(&path, MAX_LOCAL_CONFIG_BYTES)
+        .map_err(|e| format!("can't read {}: {e}", path.display()))?;
+    let text =
+        String::from_utf8(raw).map_err(|e| format!("{} isn't valid UTF-8: {e}", path.display()))?;
+    let config: Config =
+        toml::from_str(&text).map_err(|e| format!("{} isn't valid: {e}", path.display()))?;
+    let raw_url = config.public_url.as_deref().ok_or_else(|| {
+        "public_url isn't set in hub.toml, so machines can't pair with this hub".to_owned()
+    })?;
+    let parsed = mixtape_signer::Url::parse(raw_url)
+        .map_err(|e| format!("public_url isn't a valid address: {e}"))?;
+    let origin = parsed.origin().ascii_serialization();
+    let hub_name = config.hub_name.clone().unwrap_or_else(hostname);
+    let state = state_dir(home, &config);
+    let passkeys_path = state.join("passkeys.json");
+    let has_owner_keys = match mixtape_fs::safe_path::read_bounded_regular(
+        &passkeys_path,
+        MAX_LOCAL_STATE_JSON_BYTES,
+    ) {
+        Ok(bytes) => mixtape_signer::store_has_keys(&bytes)
+            .map_err(|e| format!("{} isn't valid: {e}", passkeys_path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("can't read {}: {e}", passkeys_path.display())),
+    };
+    Ok(LocalPairContext {
+        origin,
+        hub_name,
+        state_dir: state,
+        has_owner_keys,
+    })
+}
+
+/// Read-only check of whether `client_id` is still an active (non-revoked) paired client in
+/// `<state_dir>/clients.json` AND has an active (non-revoked) gateway token in
+/// `<state_dir>/gateway-tokens.json`. Never writes to either file, and fails closed on
+/// missing files, symlinks, non-regular files, oversized files, or corrupt JSON.
+#[must_use]
+pub fn client_is_active(state_dir: &Path, client_id: &str) -> bool {
+    let clients_path = state_dir.join("clients.json");
+    let Ok(clients_bytes) =
+        mixtape_fs::safe_path::read_bounded_regular(&clients_path, MAX_LOCAL_STATE_JSON_BYTES)
+    else {
+        return false;
+    };
+    let Ok(clients) = serde_json::from_slice::<Vec<mixtape_web::clients::Client>>(&clients_bytes)
+    else {
+        return false;
+    };
+    if !clients.iter().any(|c| c.id == client_id) {
+        return false;
+    }
+    let gw_path = state_dir.join("gateway-tokens.json");
+    let Ok(gw_bytes) =
+        mixtape_fs::safe_path::read_bounded_regular(&gw_path, MAX_LOCAL_STATE_JSON_BYTES)
+    else {
+        return false;
+    };
+    let Ok(records) = serde_json::from_slice::<Vec<mixtape_gateway::tokens::Record>>(&gw_bytes)
+    else {
+        return false;
+    };
+    let mut found_active = false;
+    for rec in &records {
+        if rec.client == client_id {
+            if !rec.active() {
+                return false;
+            }
+            found_active = true;
+        }
+    }
+    found_active
+}
+
+/// Issues a single-use pairing code in `<state_dir>/pairing-codes.json` without requiring
+/// `dist/` client builds, for `mxtp hub pair-local`.
+///
+/// # Errors
+/// If `pairing-codes.json` cannot be written.
+pub fn issue_local_pairing_code(state_dir: &Path) -> Result<String, String> {
+    mixtape_signer::setup::issue_pairing(state_dir, mixtape_web::install::PAIRING_TTL)
+        .map_err(|e| format!("can't write the pairing code: {e}"))
+}
 
 /// The hub's public origin from `public_url`.
 fn public_origin(config: &Config) -> String {
@@ -392,16 +501,14 @@ fn public_origin(config: &Config) -> String {
         .ascii_serialization()
 }
 
-/// The hub's origin and a fresh pairing code, for `pair-code`.
-fn pairing(home: &Path, config: &Config) -> (String, String) {
+/// The hub's origin, a fresh pairing code, and whether `dist/` holds client builds.
+fn pairing(home: &Path, config: &Config) -> (String, String, bool) {
     let origin = public_origin(config);
     let state = state_dir(home, config);
-    if !mixtape_web::install::has_builds(&state) {
-        fail(mixtape_web::install::NO_BUILDS);
-    }
+    let has_builds = mixtape_web::install::has_builds(&state);
     let code = mixtape_signer::setup::issue_pairing(&state, mixtape_web::install::PAIRING_TTL)
         .unwrap_or_else(|e| fail(format!("can't write the pairing code: {e}")));
-    (origin, code)
+    (origin, code, has_builds)
 }
 
 /// `mixtape-hub token <name>`: creates a revocable CLI token for another workstation.
@@ -415,13 +522,20 @@ fn create_token(home: &Path, config: &Config, name: &str) {
     );
 }
 
-/// `mixtape-hub pair-code`: the command to run on a machine, for copying by hand.
+/// `mixtape-hub pair-code`: a one-time pairing code and command, for copying by hand.
 fn pair_code(home: &Path, config: &Config) {
-    let (origin, code) = pairing(home, config);
-    let cmd = mixtape_web::install::install_command(&origin, &code);
-    println!(
-        "On the machine, as the account Mixtape should manage (works once, for 15 minutes):\n\n  {cmd}\n\nOr from another computer:\n\n  ssh you@machine '{cmd}'\n\nOr, from a computer where mxtp has a CLI token (`mixtape-hub token <name>`):\n\n  mxtp machines add you@machine"
-    );
+    let (origin, code, has_builds) = pairing(home, config);
+    if has_builds {
+        let cmd = mixtape_web::install::install_command(&origin, &code);
+        println!(
+            "On the machine, as the account Mixtape should manage (works once, for 15 minutes):\n\n  {cmd}\n\nOr from another computer:\n\n  ssh you@machine '{cmd}'\n\nOr, from a computer where mxtp has a CLI token (`mixtape-hub token <name>`):\n\n  mxtp machines add you@machine"
+        );
+    } else {
+        println!(
+            "Pairing code (works once, for 15 minutes):\n\n  Hub:  {origin}\n  Code: {code}\n\nPaste these into Mixtape Desktop, or run on a machine where mxtp is already installed:\n\n  mxtp pair {origin} {code}\n\nNote: {} (Only needed for `curl {origin}/install | sh`.)",
+            mixtape_web::install::NO_BUILDS
+        );
+    }
 }
 
 /// `mixtape-hub setup`: a one-time link to add a passkey, for first setup or lost passkeys.
@@ -1297,5 +1411,157 @@ mod tests {
             "listener port should be closed after stop"
         );
         drop(blocker);
+    }
+
+    fn write_sample_client(state_dir: &Path, client_id: &str) {
+        let clients = serde_json::json!([{
+            "id": client_id,
+            "machine": "workstation",
+            "user": "owner",
+            "token_hash": "0".repeat(64),
+            "paired": 1000,
+            "last_seen": null,
+            "report": null
+        }]);
+        std::fs::write(
+            state_dir.join("clients.json"),
+            serde_json::to_vec(&clients).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_sample_gateway_token(state_dir: &Path, client_id: &str, revoked: Option<u64>) {
+        let token_hash = if revoked.is_some() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::String("a".repeat(64))
+        };
+        let records = serde_json::json!([{
+            "client": client_id,
+            "machine": "workstation",
+            "user": "owner",
+            "token_hash": token_hash,
+            "issued": 1000,
+            "last_used": null,
+            "revoked": revoked
+        }]);
+        std::fs::write(
+            state_dir.join("gateway-tokens.json"),
+            serde_json::to_vec(&records).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn load_local_pair_context_refuses_symlinks_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let state = home.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let real_cfg = home.join("real-hub.toml");
+        std::fs::write(
+            &real_cfg,
+            format!(
+                "auth = \"passkey\"\nknowledge = \"~/Knowledge\"\npublic_url = \"http://localhost:7443\"\nstate_dir = \"{}\"\n",
+                state.display()
+            ),
+        )
+        .unwrap();
+
+        // Symlink hub.toml must be refused.
+        let link_cfg = home.join("link-hub.toml");
+        symlink(&real_cfg, &link_cfg).unwrap();
+        let err = load_local_pair_context(home, Some(&link_cfg)).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+
+        // Regular hub.toml with missing passkeys.json succeeds with has_owner_keys = false.
+        let ctx = load_local_pair_context(home, Some(&real_cfg)).unwrap();
+        assert!(!ctx.has_owner_keys);
+        assert_eq!(ctx.origin, "http://localhost:7443");
+
+        // Symlink passkeys.json must be refused.
+        let real_pk = home.join("other-passkeys.json");
+        std::fs::write(&real_pk, "{}").unwrap();
+        symlink(&real_pk, state.join("passkeys.json")).unwrap();
+        let err = load_local_pair_context(home, Some(&real_cfg)).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+
+        // Symlink state_dir must also be refused.
+        std::fs::remove_file(state.join("passkeys.json")).unwrap();
+        let link_state = home.join("link-state");
+        symlink(&state, &link_state).unwrap();
+        let cfg_link_state = home.join("link-state-hub.toml");
+        std::fs::write(
+            &cfg_link_state,
+            format!(
+                "auth = \"passkey\"\nknowledge = \"~/Knowledge\"\npublic_url = \"http://localhost:7443\"\nstate_dir = \"{}\"\n",
+                link_state.display()
+            ),
+        )
+        .unwrap();
+        let err = load_local_pair_context(home, Some(&cfg_link_state)).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn client_is_active_fails_closed_on_symlinks_corrupt_revoked_and_missing_gateway_tokens() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        // Valid active client + active gateway token -> true.
+        write_sample_client(&state, "c1");
+        write_sample_gateway_token(&state, "c1", None);
+        assert!(client_is_active(&state, "c1"));
+
+        // Unpaired / revoked client (not present in clients.json) -> false.
+        assert!(!client_is_active(&state, "c-revoked"));
+
+        // Missing gateway-tokens.json -> false (fail closed).
+        std::fs::remove_file(state.join("gateway-tokens.json")).unwrap();
+        assert!(!client_is_active(&state, "c1"));
+
+        // Corrupt gateway-tokens.json -> false.
+        std::fs::write(state.join("gateway-tokens.json"), b"{not valid json").unwrap();
+        assert!(!client_is_active(&state, "c1"));
+
+        // Missing matching record in gateway-tokens.json -> false.
+        write_sample_gateway_token(&state, "other-client", None);
+        assert!(!client_is_active(&state, "c1"));
+
+        // Revoked record in gateway-tokens.json -> false.
+        write_sample_gateway_token(&state, "c1", Some(2000));
+        assert!(!client_is_active(&state, "c1"));
+
+        // Symlink gateway-tokens.json -> false.
+        let real_gw = tmp.path().join("real-gw.json");
+        std::fs::remove_file(state.join("gateway-tokens.json")).unwrap();
+        write_sample_gateway_token(tmp.path(), "c1", None);
+        std::fs::rename(tmp.path().join("gateway-tokens.json"), &real_gw).unwrap();
+        symlink(&real_gw, state.join("gateway-tokens.json")).unwrap();
+        assert!(!client_is_active(&state, "c1"));
+
+        // Restore valid gateway-tokens.json, then replace clients.json with a symlink -> false.
+        std::fs::remove_file(state.join("gateway-tokens.json")).unwrap();
+        write_sample_gateway_token(&state, "c1", None);
+        assert!(client_is_active(&state, "c1"));
+
+        let real_clients = tmp.path().join("real-clients.json");
+        std::fs::rename(state.join("clients.json"), &real_clients).unwrap();
+        symlink(&real_clients, state.join("clients.json")).unwrap();
+        assert!(!client_is_active(&state, "c1"));
+
+        // Symlink state_dir itself -> false.
+        std::fs::remove_file(state.join("clients.json")).unwrap();
+        std::fs::rename(&real_clients, state.join("clients.json")).unwrap();
+        assert!(client_is_active(&state, "c1"));
+        let link_state = tmp.path().join("link-state");
+        symlink(&state, &link_state).unwrap();
+        assert!(!client_is_active(&link_state, "c1"));
     }
 }

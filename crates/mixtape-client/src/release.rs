@@ -1,5 +1,6 @@
 //! Deciding whether a release from the hub may be applied.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mixtape_core::release::{ReleaseRejected, SignedRelease};
@@ -18,31 +19,61 @@ pub struct Checked {
 }
 
 /// The hub's origin (`scheme://host[:port]`) and its passkey relying-party id (the
-/// host).
+/// host, lowercase and without IPv6 brackets).
+///
+/// Accepts `https://...` for any valid host and `http://` strictly for loopback
+/// (`localhost`, `127.0.0.1`, `[::1]`) so local hubs work cleanly while non-localhost
+/// plaintext HTTP stays rejected.
 ///
 /// # Errors
-/// Unless `hub` is an `https://` or `http://` URL with a host.
+/// Unless `hub` is a strict `https://` URL (or loopback `http://` URL) with a valid host
+/// and no credentials, whitespace, control characters, backslashes, or empty port.
 pub fn origin_and_rp(hub: &str) -> Result<(String, String), String> {
     let bad = || format!("{hub:?} isn't a hub address like https://mixtape.example.ts.net");
-    let (scheme, rest) = hub.split_once("://").ok_or_else(bad)?;
-    let scheme = scheme.to_ascii_lowercase();
+    if hub.is_empty()
+        || hub
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err(bad());
+    }
+    let Some((_, rest)) = hub.split_once("://") else {
+        return Err(bad());
+    };
+    let raw_authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if raw_authority.is_empty() || raw_authority.contains('@') || raw_authority.ends_with(':') {
+        return Err(bad());
+    }
+
+    let url = reqwest::Url::parse(hub).map_err(|_| bad())?;
+    let scheme = url.scheme();
     if scheme != "https" && scheme != "http" {
         return Err(bad());
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
+    if !url.username().is_empty() || url.password().is_some() || !url.origin().is_tuple() {
         return Err(bad());
     }
-    let authority = authority.to_ascii_lowercase();
-    let host = if let Some(v6) = authority.strip_prefix('[') {
-        v6.split(']').next().unwrap_or_default().to_owned()
+
+    let raw_host = url.host_str().filter(|h| !h.is_empty()).ok_or_else(bad)?;
+    let (rp_id, is_strict_loopback) = if raw_host.starts_with('[') && raw_host.ends_with(']') {
+        let inner = &raw_host[1..raw_host.len() - 1];
+        let ip: Ipv6Addr = inner.parse().map_err(|_| bad())?;
+        (ip.to_string(), ip == Ipv6Addr::LOCALHOST)
+    } else if let Ok(ip) = raw_host.parse::<Ipv4Addr>() {
+        (ip.to_string(), ip == Ipv4Addr::LOCALHOST)
     } else {
-        authority.split(':').next().unwrap_or_default().to_owned()
+        let domain = raw_host.to_ascii_lowercase();
+        let is_localhost = domain.eq_ignore_ascii_case("localhost");
+        (domain, is_localhost)
     };
-    if host.is_empty() {
-        return Err(bad());
+
+    if scheme == "http" && !is_strict_loopback {
+        return Err(format!(
+            "{hub:?} uses plaintext http:// for a non-localhost host; use https:// (or http://localhost:<port> for a local hub)"
+        ));
     }
-    Ok((format!("{scheme}://{authority}"), host))
+
+    Ok((url.origin().ascii_serialization(), rp_id))
 }
 
 /// The wall clock in Unix seconds (0 before 1970).
@@ -182,11 +213,67 @@ mod tests {
             )
         );
         assert_eq!(
+            origin_and_rp("https://hub.example.com").unwrap(),
+            (
+                "https://hub.example.com".to_owned(),
+                "hub.example.com".to_owned()
+            )
+        );
+        assert_eq!(
             origin_and_rp("https://h.example:8443").unwrap(),
             ("https://h.example:8443".to_owned(), "h.example".to_owned())
         );
-        for bad in ["mixtape.example", "ftp://x", "https://", "https://u@h"] {
-            assert!(origin_and_rp(bad).is_err(), "{bad}");
+        assert_eq!(
+            origin_and_rp("http://localhost:7443").unwrap(),
+            ("http://localhost:7443".to_owned(), "localhost".to_owned())
+        );
+        assert_eq!(
+            origin_and_rp("http://localhost:7443/").unwrap(),
+            ("http://localhost:7443".to_owned(), "localhost".to_owned())
+        );
+        assert_eq!(
+            origin_and_rp("http://127.0.0.1:7443").unwrap(),
+            ("http://127.0.0.1:7443".to_owned(), "127.0.0.1".to_owned())
+        );
+        assert_eq!(
+            origin_and_rp("http://[::1]:7443").unwrap(),
+            ("http://[::1]:7443".to_owned(), "::1".to_owned())
+        );
+        for bad in [
+            "",
+            "mixtape.example",
+            "ftp://x",
+            "https://",
+            "https://u@h",
+            "https://user:pass@hub.example.com",
+            "https://@hub.example.com",
+            "https://hub.example.com:",
+            "http://example.com",
+            "http://hub.example.ts.net:7443",
+            "http://[::1].evil.com",
+            "http://[::1",
+            "http://[::1]evil",
+            "http://[::1]:evil",
+            "http://[::1]:",
+            "http://localhost:80.evil.com",
+            "http://localhost:notaport",
+            "http://localhost:",
+            "http://localhost:/path",
+            r"http://localhost:80\evil.com",
+            "http://127.0.0.1:80.evil.com",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://evil@localhost",
+            "http://@localhost",
+            "http://0.0.0.0",
+            "http://127.0.0.2",
+            "http://127.0.0.2:7443",
+            "http://localhost:7443 ",
+            " http://localhost:7443",
+            "http://localhost:7443\n",
+            "http:localhost:7443",
+        ] {
+            assert!(origin_and_rp(bad).is_err(), "expected Err for {bad:?}");
         }
     }
 }
