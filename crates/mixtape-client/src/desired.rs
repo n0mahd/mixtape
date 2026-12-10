@@ -241,18 +241,15 @@ fn has_requirement(req: &str, home: &Path, path_env: Option<&std::ffi::OsStr>) -
         let expanded = mixtape_core::catalog::mcp::expand_home(req, &home_str);
         return crate::fsx::missing_here(Path::new(&expanded), crate::fsx::Need::Exists).is_none();
     }
-    let mut dirs: Vec<PathBuf> = path_env.map_or_default(|p| std::env::split_paths(p).collect());
-    for extra in [
-        home.join(".local/bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ] {
-        if !dirs.contains(&extra) {
-            dirs.push(extra);
-        }
-    }
-    dirs.into_iter()
-        .any(|dir| crate::fsx::missing_here(&dir.join(req), crate::fsx::Need::Runnable).is_none())
+    let dirs = crate::fsx::path_dirs_with_extras(
+        path_env,
+        [
+            home.join(".local/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ],
+    );
+    crate::fsx::find_in_dirs(req, &dirs).is_some()
 }
 
 /// Folders under `dir` (in the repo or checkout at `repo`) that hold a `SKILL.md`, by
@@ -369,17 +366,6 @@ fn defs_in(
     out
 }
 
-#[cfg(unix)]
-fn is_executable(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt as _;
-    meta.permissions().mode() & 0o111 != 0
-}
-
-#[cfg(not(unix))]
-fn is_executable(_: &fs::Metadata) -> bool {
-    true
-}
-
 fn hook(dir: &Path, name: &str, committed: &Committed) -> Result<Option<HookSpec>, String> {
     let slug = Slug::new(name).map_err(|e| e.to_string())?;
     let file = dir.join("hook.toml");
@@ -444,7 +430,7 @@ fn hook(dir: &Path, name: &str, committed: &Committed) -> Result<Option<HookSpec
             (needs, own) = wrapper_needs(&bytes);
         }
     }
-    if !is_executable(&meta) {
+    if !crate::fsx::is_executable_meta(&meta) {
         return Err(format!(
             "its script {run} isn't executable (mark it with chmod +x and commit)"
         ));

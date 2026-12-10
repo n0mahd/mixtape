@@ -16,7 +16,10 @@ use mixtape_core::artifacts::{BlobId, CONFIG_FILES, VersionManifest};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::{Args, Io, USAGE, need, print_json, seg, text};
+use super::{
+    Args, Io, USAGE, arr, done, get_render, is_true, list_get, need, pct_encode, print_json, seg,
+    str_list, text,
+};
 
 /// A folder or file entry that never goes up.
 const SKIPPED: &[&str] = &[".git", ".DS_Store", "__MACOSX"];
@@ -54,7 +57,7 @@ pub(super) fn run(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
                 &format!("/api/admin/artifacts/{slug}/shares/{id}/revoke"),
                 None,
             )?;
-            said(io, a, &v, &format!("Revoked share link {id} of {slug}."))
+            done(io, a, &v, &format!("Revoked share link {id} of {slug}."))
         }
         "visibility" => {
             let slug = slug(a)?;
@@ -67,19 +70,19 @@ pub(super) fn run(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
                 &format!("/api/admin/artifacts/{slug}/visibility"),
                 Some(&json!({ "visibility": to })),
             )?;
-            said(io, a, &v, &format!("{slug} is now {to}."))
+            done(io, a, &v, &format!("{slug} is now {to}."))
         }
         "domains" => domains(io, a),
         "delete" | "restore" => {
             let verb = a.word(0).unwrap_or("");
             let slug = slug(a)?;
             let v = io.call("POST", &format!("/api/admin/artifacts/{slug}/{verb}"), None)?;
-            let done = if verb == "delete" {
+            let label = if verb == "delete" {
                 "Deleted"
             } else {
                 "Restored"
             };
-            said(io, a, &v, &format!("{done} {slug}."))
+            done(io, a, &v, &format!("{label} {slug}."))
         }
         other => Err(format!(
             "unknown command: mxtp artifacts {other}\nusage:\n{USAGE}"
@@ -105,28 +108,17 @@ pub(super) fn switch(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         "/api/admin/settings/artifacts",
         Some(&json!({ "enabled": on })),
     )?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    let m = text(&v, "message");
-    io.say(if m.is_empty() {
+    let msg = text(&v, "message");
+    let line = if msg.is_empty() {
         if on {
             "Artifacts is on."
         } else {
             "Artifacts is off."
         }
     } else {
-        m
-    });
-    Ok(ExitCode::SUCCESS)
-}
-
-fn said(io: &mut dyn Io, a: &Args, v: &Value, line: &str) -> Result<ExitCode, String> {
-    if a.json() {
-        return print_json(io, v);
-    }
-    io.say(line);
-    Ok(ExitCode::SUCCESS)
+        msg
+    };
+    done(io, a, &v, line)
 }
 
 fn slug(a: &Args) -> Result<String, String> {
@@ -178,9 +170,9 @@ fn publish(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         .map(str::to_ascii_lowercase);
     let published = if meta.is_file() && ext.as_deref() == Some("zip") {
         let bytes = read_capped(&src, MAX_DOWNLOAD)?;
-        let mut q = format!("?message={}&target={target}", enc(message));
+        let mut q = format!("?message={}&target={target}", pct_encode(message));
         if let Some(t) = a.value("--title") {
-            let _ = write!(q, "&title={}", enc(t));
+            let _ = write!(q, "&title={}", pct_encode(t));
         }
         let out = io.bytes(
             "POST",
@@ -216,10 +208,8 @@ fn publish(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
             "Preview: {hub}/artifacts/{slug} (promote it to make it live)"
         ));
     }
-    for w in published["warnings"].as_array().into_iter().flatten() {
-        if let Some(w) = w.as_str() {
-            io.note(&format!("note: {w}"));
-        }
+    for w in str_list(&published, "warnings") {
+        io.note(&format!("note: {w}"));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -276,8 +266,7 @@ fn upload(
         })),
     )?;
     let draft = seg(text(&started, "draft"), "draft")?;
-    for id in started["missing"].as_array().into_iter().flatten() {
-        let id = id.as_str().unwrap_or_default();
+    for id in str_list(&started, "missing") {
         let f = by_id
             .get(id)
             .ok_or_else(|| format!("the hub asked for a blob it wasn't sent: {id}"))?;
@@ -288,10 +277,8 @@ fn upload(
             1 << 20,
         )?;
     }
-    for w in started["warnings"].as_array().into_iter().flatten() {
-        if let Some(w) = w.as_str() {
-            io.note(&format!("note: {w}"));
-        }
+    for w in str_list(&started, "warnings") {
+        io.note(&format!("note: {w}"));
     }
     io.call(
         "POST",
@@ -380,19 +367,6 @@ fn read_capped(p: &Path, limit: u64) -> Result<Vec<u8>, String> {
     std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-/// A query value, percent-encoded.
-fn enc(raw: &str) -> String {
-    let mut out = String::new();
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
 fn size(n: u64) -> String {
     #[allow(clippy::cast_precision_loss)]
     let f = n as f64;
@@ -408,77 +382,72 @@ fn size(n: u64) -> String {
 // ---------------------------------------------------------------- reads
 
 fn list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
-    let v = io.call("GET", "/api/artifacts/index", None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    let rows = v["artifacts"].as_array().cloned().unwrap_or_default();
-    if rows.is_empty() {
-        io.say("No artifacts yet. Publish one: mxtp artifacts publish <folder> --slug <name>");
-    }
-    for r in rows {
-        let slot = |k: &str| {
-            r[k].as_u64()
-                .map_or_else(|| "-".to_owned(), |n| format!("v{n}"))
-        };
-        io.say(&format!(
-            "{}  {}  live {}  preview {}  {}",
-            text(&r, "slug"),
-            text(&r, "visibility"),
-            slot("live"),
-            slot("preview"),
-            text(&r, "title")
-        ));
-    }
-    Ok(ExitCode::SUCCESS)
+    list_get(
+        io,
+        a,
+        "/api/artifacts/index",
+        "artifacts",
+        Some("No artifacts yet. Publish one: mxtp artifacts publish <folder> --slug <name>"),
+        |r| {
+            let slot = |k: &str| {
+                r[k].as_u64()
+                    .map_or_else(|| "-".to_owned(), |n| format!("v{n}"))
+            };
+            format!(
+                "{}  {}  live {}  preview {}  {}",
+                text(r, "slug"),
+                text(r, "visibility"),
+                slot("live"),
+                slot("preview"),
+                text(r, "title")
+            )
+        },
+    )
 }
 
 fn show(io: &mut dyn Io, a: &Args, versions_only: bool) -> Result<ExitCode, String> {
     let slug = slug(a)?;
-    let v = io.call("GET", &format!("/api/artifacts/{slug}"), None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    let art = &v["artifact"];
-    if !versions_only {
-        let hub = io.hub();
-        let slot = |k: &str| {
-            art[k]
-                .as_u64()
-                .map_or_else(|| "none".to_owned(), |n| format!("v{n}"))
-        };
-        io.say(&format!("{slug}: {}", text(art, "title")));
-        io.say(&format!(
-            "Who sees it: {}; share links: {}",
-            text(art, "visibility"),
-            v["shares"].as_u64().unwrap_or(0)
-        ));
-        io.say(&format!(
-            "Live: {}  Preview: {}",
-            slot("live"),
-            slot("preview")
-        ));
-        io.say(&format!("Page: {hub}/artifacts/{slug}"));
-    }
-    for r in v["versions"].as_array().into_iter().flatten() {
-        let by = match &r["by"] {
-            Value::String(s) => s.clone(),
-            Value::Object(o) => o
-                .get("agent")
-                .and_then(|m| m.get("machine"))
-                .and_then(Value::as_str)
-                .map_or_else(|| "agent".to_owned(), |m| format!("agent on {m}")),
-            _ => String::new(),
-        };
-        io.say(&format!(
-            "v{}  {} files  {}  by {by}  {}",
-            r["version"].as_u64().unwrap_or(0),
-            r["files"].as_u64().unwrap_or(0),
-            size(r["total_bytes"].as_u64().unwrap_or(0)),
-            text(r, "message")
-        ));
-    }
-    Ok(ExitCode::SUCCESS)
+    get_render(io, a, &format!("/api/artifacts/{slug}"), |io, v| {
+        let art = &v["artifact"];
+        if !versions_only {
+            let hub = io.hub();
+            let slot = |k: &str| {
+                art[k]
+                    .as_u64()
+                    .map_or_else(|| "none".to_owned(), |n| format!("v{n}"))
+            };
+            io.say(&format!("{slug}: {}", text(art, "title")));
+            io.say(&format!(
+                "Who sees it: {}; share links: {}",
+                text(art, "visibility"),
+                v["shares"].as_u64().unwrap_or(0)
+            ));
+            io.say(&format!(
+                "Live: {}  Preview: {}",
+                slot("live"),
+                slot("preview")
+            ));
+            io.say(&format!("Page: {hub}/artifacts/{slug}"));
+        }
+        for r in arr(v, "versions") {
+            let by = match &r["by"] {
+                Value::String(s) => s.clone(),
+                Value::Object(o) => o
+                    .get("agent")
+                    .and_then(|m| m.get("machine"))
+                    .and_then(Value::as_str)
+                    .map_or_else(|| "agent".to_owned(), |m| format!("agent on {m}")),
+                _ => String::new(),
+            };
+            io.say(&format!(
+                "v{}  {} files  {}  by {by}  {}",
+                r["version"].as_u64().unwrap_or(0),
+                r["files"].as_u64().unwrap_or(0),
+                size(r["total_bytes"].as_u64().unwrap_or(0)),
+                text(r, "message")
+            ));
+        }
+    })
 }
 
 fn promote(io: &mut dyn Io, a: &Args, slug: &str, v: u32) -> Result<ExitCode, String> {
@@ -488,7 +457,7 @@ fn promote(io: &mut dyn Io, a: &Args, slug: &str, v: u32) -> Result<ExitCode, St
         Some(&json!({ "version": v })),
     )?;
     let hub = io.hub();
-    said(
+    done(
         io,
         a,
         &out,
@@ -610,34 +579,32 @@ fn comments(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     } else {
         format!("?{}", q.join("&"))
     };
-    let v = io.call("GET", &format!("/api/artifacts/{slug}/comments{q}"), None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    let list = v["comments"].as_array().cloned().unwrap_or_default();
-    if list.is_empty() {
-        io.say("No comments.");
-    }
-    for c in list {
-        let at = c["path"]
-            .as_str()
-            .map_or_else(String::new, |p| format!(" on {p}"));
-        let re = c["reply_to"]
-            .as_str()
-            .map_or_else(String::new, |r| format!(" (reply to {r})"));
-        let done = if c["resolved"].as_bool() == Some(true) {
-            " [resolved]"
-        } else {
-            ""
-        };
-        io.say(&format!(
-            "{}  v{}{at}{re}{done}: {}",
-            text(&c, "id"),
-            c["version"].as_u64().unwrap_or(0),
-            text(&c, "body")
-        ));
-    }
-    Ok(ExitCode::SUCCESS)
+    list_get(
+        io,
+        a,
+        &format!("/api/artifacts/{slug}/comments{q}"),
+        "comments",
+        Some("No comments."),
+        |c| {
+            let at = c["path"]
+                .as_str()
+                .map_or_else(String::new, |p| format!(" on {p}"));
+            let re = c["reply_to"]
+                .as_str()
+                .map_or_else(String::new, |r| format!(" (reply to {r})"));
+            let resolved = if is_true(c, "resolved") {
+                " [resolved]"
+            } else {
+                ""
+            };
+            format!(
+                "{}  v{}{at}{re}{resolved}: {}",
+                text(c, "id"),
+                c["version"].as_u64().unwrap_or(0),
+                text(c, "body")
+            )
+        },
+    )
 }
 
 fn reply(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
@@ -664,7 +631,7 @@ fn reply(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
             Some(&json!({ "resolve": id, "resolved": true })),
         )?;
     }
-    said(io, a, &last, &format!("Answered {id} on {slug}."))
+    done(io, a, &last, &format!("Answered {id} on {slug}."))
 }
 
 // ---------------------------------------------------------------- the owner's
@@ -687,60 +654,51 @@ fn share(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
             "password": password,
         })),
     )?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    io.say(&format!(
-        "Share link {}: {}",
-        text(&v["share"], "id"),
-        text(&v, "url")
-    ));
-    Ok(ExitCode::SUCCESS)
+    done(
+        io,
+        a,
+        &v,
+        &format!(
+            "Share link {}: {}",
+            text(&v["share"], "id"),
+            text(&v, "url")
+        ),
+    )
 }
 
 fn shares(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     let slug = slug(a)?;
-    let v = io.call("GET", &format!("/api/admin/artifacts/{slug}/shares"), None)?;
-    if a.json() {
-        return print_json(io, &v);
-    }
-    let list = v["shares"].as_array().cloned().unwrap_or_default();
-    if list.is_empty() {
-        io.say("No share links.");
-    }
-    for s in list {
-        let state = if s["live"].as_bool() == Some(true) {
-            "live"
-        } else if s["revoked"].as_bool() == Some(true) {
-            "revoked"
-        } else {
-            "expired"
-        };
-        io.say(&format!(
-            "{}  {state}  {}",
-            text(&s, "id"),
-            text(&s, "label")
-        ));
-    }
-    Ok(ExitCode::SUCCESS)
+    list_get(
+        io,
+        a,
+        &format!("/api/admin/artifacts/{slug}/shares"),
+        "shares",
+        Some("No share links."),
+        |s| {
+            let state = if is_true(s, "live") {
+                "live"
+            } else if is_true(s, "revoked") {
+                "revoked"
+            } else {
+                "expired"
+            };
+            format!("{}  {state}  {}", text(s, "id"), text(s, "label"))
+        },
+    )
 }
 
 fn domains(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     a.only(&["--target"])?;
     let verb = a.word(1).unwrap_or("list");
     if verb == "list" {
-        let v = io.call("GET", "/api/admin/artifacts/domains", None)?;
-        if a.json() {
-            return print_json(io, &v);
-        }
-        let list = v["domains"].as_array().cloned().unwrap_or_default();
-        if list.is_empty() {
-            io.say("No domains.");
-        }
-        for d in list {
-            io.say(&format!("{}  {}", text(&d, "name"), d["status"]));
-        }
-        return Ok(ExitCode::SUCCESS);
+        return list_get(
+            io,
+            a,
+            "/api/admin/artifacts/domains",
+            "domains",
+            Some("No domains."),
+            |d| format!("{}  {}", text(d, "name"), d["status"]),
+        );
     }
     let name = a
         .word(2)
@@ -762,7 +720,7 @@ fn domains(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     match verb {
         "add" | "check" => {
             io.say(&format!("{name}: {}", v["status"]));
-            for r in v["records"].as_array().into_iter().flatten() {
+            for r in arr(&v, "records") {
                 io.say(&format!(
                     "  {} {} {}",
                     text(r, "type"),
@@ -813,7 +771,7 @@ mod tests {
             std::fs::write(&p, "x").unwrap();
             assert_eq!(single(&p, Some(ext)).unwrap().path, want);
         }
-        assert_eq!(enc("a b&c/é"), "a%20b%26c%2F%C3%A9");
+        assert_eq!(pct_encode("a b&c/é"), "a%20b%26c%2F%C3%A9");
         assert_eq!(number("v3").unwrap(), 3);
         assert!(number("0").is_err());
     }

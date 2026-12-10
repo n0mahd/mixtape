@@ -48,9 +48,11 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::config::{Config, State as ClientState};
-use crate::{daemon, gateway, last, mcp_proxy};
+use crate::{daemon, fsx, gateway, last, mcp_proxy};
 
 use super::{DesktopOpenConfig, OverlayState};
+
+const MCP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Exact Origin sent by T3 Code's Electron custom protocol (`t3code://app`).
 pub const T3_DESKTOP_ORIGIN: &str = "t3code://app";
@@ -277,6 +279,120 @@ fn apply_cors(headers: &mut HeaderMap, origin: Option<&str>) {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+}
+
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        json_error(self.0, self.1)
+    }
+}
+
+impl From<GatewayError> for ApiError {
+    fn from(err: GatewayError) -> Self {
+        match err {
+            GatewayError::Unconfigured(m) => Self(StatusCode::SERVICE_UNAVAILABLE, m),
+            GatewayError::Unreachable(m) => Self(StatusCode::BAD_GATEWAY, m),
+            GatewayError::Tool { status, message } => Self(status, message),
+        }
+    }
+}
+
+fn bad_request(message: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, message.into())
+}
+
+fn check_seg(val: &str, label: &str) -> Result<(), ApiError> {
+    validate_segment(val, label).map_err(bad_request)
+}
+
+fn check_seg_pair(scope: &str, name: &str, name_label: &str) -> Result<(), ApiError> {
+    check_seg(scope, "scope")?;
+    check_seg(name, name_label)
+}
+
+fn check_rel_path(val: &str, label: &str) -> Result<String, ApiError> {
+    validate_rel_path(val, label).map_err(bad_request)
+}
+
+fn trimmed_opt(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn scope_args(scope: Option<String>) -> Value {
+    match scope {
+        Some(s) if !s.trim().is_empty() => json!({ "scope": s }),
+        _ => json!({}),
+    }
+}
+
+fn attach_hub_url(state: &OverlayState, val: &mut Value, suffix: &str) {
+    if let Some(hub) = resolve_hub_origin(state)
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert(
+            "hub_url".to_owned(),
+            Value::String(format!("{hub}{suffix}")),
+        );
+    }
+}
+
+async fn bridge_mcp_timeout(
+    state: &OverlayState,
+    tool: &str,
+    args: Value,
+    timeout: Duration,
+) -> Response {
+    match call_mcp_tool(state, tool, args, timeout).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn bridge_mcp(state: &OverlayState, tool: &str, args: Value) -> Response {
+    bridge_mcp_timeout(state, tool, args, MCP_TIMEOUT).await
+}
+
+async fn bridge_mcp_with_hub(
+    state: &OverlayState,
+    tool: &str,
+    args: Value,
+    hub_suffix: &str,
+) -> Response {
+    match call_mcp_tool(state, tool, args, MCP_TIMEOUT).await {
+        Ok(mut v) => {
+            attach_hub_url(state, &mut v, hub_suffix);
+            Json(v).into_response()
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn bridge_feature_list(
+    state: &OverlayState,
+    tool: &str,
+    hub_suffix: &str,
+    list_key: &str,
+    disabled_phrases: [&str; 2],
+) -> Response {
+    match call_mcp_tool(state, tool, json!({}), MCP_TIMEOUT).await {
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("enabled".to_owned(), Value::Bool(true));
+            }
+            attach_hub_url(state, &mut v, hub_suffix);
+            Json(v).into_response()
+        }
+        Err(ref e)
+            if disabled_phrases
+                .iter()
+                .any(|p| is_feature_disabled_err(e, p)) =>
+        {
+            Json(json!({ "enabled": false, list_key: [] })).into_response()
+        }
+        Err(e) => e.into_response(),
+    }
 }
 
 fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -709,32 +825,24 @@ fn validate_review_id(raw: &str) -> Result<String, String> {
 async fn review_bring_in(
     State(state): State<Arc<OverlayState>>,
     Json(body): Json<BringInBody>,
-) -> Response {
+) -> Result<Response, ApiError> {
     if !body.all && body.ids.is_empty() {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "Pass at least one item id, or set all: true.",
-        );
+        return Err(bad_request("Pass at least one item id, or set all: true."));
     }
     if body.ids.len() > 200 {
-        return json_error(StatusCode::BAD_REQUEST, "At most 200 ids at once.");
+        return Err(bad_request("At most 200 ids at once."));
     }
     let args = if body.all {
         json!({ "all": true })
     } else {
-        let mut cleaned = Vec::with_capacity(body.ids.len());
-        for raw in &body.ids {
-            match validate_review_id(raw) {
-                Ok(id) => cleaned.push(id),
-                Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
-            }
-        }
+        let cleaned: Vec<String> = body
+            .ids
+            .iter()
+            .map(|raw| validate_review_id(raw).map_err(bad_request))
+            .collect::<Result<_, _>>()?;
         json!({ "ids": cleaned })
     };
-    match call_mcp_tool(&state, "bring_in", args, Duration::from_secs(30)).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+    Ok(bridge_mcp_timeout(&state, "bring_in", args, Duration::from_secs(30)).await)
 }
 
 #[derive(Deserialize, Default)]
@@ -747,37 +855,20 @@ async fn list_skills(
     State(state): State<Arc<OverlayState>>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
-    let args = match q.scope {
-        Some(s) if !s.trim().is_empty() => json!({ "scope": s }),
-        _ => json!({}),
-    };
-    match call_mcp_tool(&state, "list_skills", args, Duration::from_secs(20)).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+    bridge_mcp(&state, "list_skills", scope_args(q.scope)).await
 }
 
 async fn read_skill(
     State(state): State<Arc<OverlayState>>,
     AxumPath((scope, name)): AxumPath<(String, String)>,
     Query(q): Query<ScopeQuery>,
-) -> Response {
-    if let Err(msg) =
-        validate_segment(&scope, "scope").and_then(|()| validate_segment(&name, "skill name"))
-    {
-        return json_error(StatusCode::BAD_REQUEST, msg);
-    }
+) -> Result<Response, ApiError> {
+    check_seg_pair(&scope, &name, "skill name")?;
     let mut args = json!({ "scope": scope, "name": name });
     if let Some(file) = q.file.filter(|f| !f.trim().is_empty()) {
-        match validate_rel_path(&file, "file path") {
-            Ok(clean) => args["file"] = Value::String(clean),
-            Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
-        }
+        args["file"] = Value::String(check_rel_path(&file, "file path")?);
     }
-    match call_mcp_tool(&state, "read_skill", args, Duration::from_secs(20)).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+    Ok(bridge_mcp(&state, "read_skill", args).await)
 }
 
 #[derive(Deserialize)]
@@ -791,40 +882,26 @@ async fn upsert_skill(
     State(state): State<Arc<OverlayState>>,
     AxumPath((scope, name)): AxumPath<(String, String)>,
     Json(body): Json<UpsertSkillBody>,
-) -> Response {
-    if let Err(msg) =
-        validate_segment(&scope, "scope").and_then(|()| validate_segment(&name, "skill name"))
-    {
-        return json_error(StatusCode::BAD_REQUEST, msg);
-    }
-    let mut args = json!({
-        "scope": scope,
-        "name": name,
-        "content": body.content,
-    });
+) -> Result<Response, ApiError> {
+    check_seg_pair(&scope, &name, "skill name")?;
+    let mut args = json!({ "scope": scope, "name": name, "content": body.content });
     if let Some(files) = body.files {
         args["files"] = Value::Array(files);
     }
-    match call_mcp_tool(&state, "upsert_skill", args, Duration::from_secs(20)).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+    Ok(bridge_mcp(&state, "upsert_skill", args).await)
 }
 
 async fn delete_skill(
     State(state): State<Arc<OverlayState>>,
     AxumPath((scope, name)): AxumPath<(String, String)>,
-) -> Response {
-    if let Err(msg) =
-        validate_segment(&scope, "scope").and_then(|()| validate_segment(&name, "skill name"))
-    {
-        return json_error(StatusCode::BAD_REQUEST, msg);
-    }
-    let args = json!({ "scope": scope, "name": name });
-    match call_mcp_tool(&state, "delete_skill", args, Duration::from_secs(20)).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+) -> Result<Response, ApiError> {
+    check_seg_pair(&scope, &name, "skill name")?;
+    Ok(bridge_mcp(
+        &state,
+        "delete_skill",
+        json!({ "scope": scope, "name": name }),
+    )
+    .await)
 }
 
 #[derive(Deserialize)]
@@ -837,6 +914,14 @@ struct ImportGithubBody {
     names: Option<Vec<String>>,
     #[serde(default)]
     target: Option<String>,
+}
+
+fn valid_slash_parts(raw: &str) -> bool {
+    let parts: Vec<&str> = raw.split('/').collect();
+    parts.len() >= 2
+        && !parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == "..")
 }
 
 fn validate_github_repo(raw: &str) -> Result<String, String> {
@@ -859,27 +944,13 @@ fn validate_github_repo(raw: &str) -> Result<String, String> {
                     .to_owned(),
             );
         };
-        let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
-        if parts.len() < 2
-            || parts
-                .iter()
-                .any(|p| p.is_empty() || *p == "." || *p == "..")
-        {
+        if !valid_slash_parts(rest.trim_end_matches('/')) {
             return Err(
                 "Enter a GitHub repository URL like https://github.com/owner/repo.".to_owned(),
             );
         }
-    } else {
-        let parts: Vec<&str> = trimmed.split('/').collect();
-        if parts.len() < 2
-            || parts
-                .iter()
-                .any(|p| p.is_empty() || *p == "." || *p == "..")
-        {
-            return Err(
-                "Enter a repository as owner/repo or a https://github.com/ URL.".to_owned(),
-            );
-        }
+    } else if !valid_slash_parts(trimmed) {
+        return Err("Enter a repository as owner/repo or a https://github.com/ URL.".to_owned());
     }
     Ok(trimmed.to_owned())
 }
@@ -900,41 +971,22 @@ fn validate_git_ref(raw: &str) -> Result<String, String> {
 async fn import_skill_from_github(
     State(state): State<Arc<OverlayState>>,
     Json(body): Json<ImportGithubBody>,
-) -> Response {
-    let repo = match validate_github_repo(&body.repo) {
-        Ok(r) => r,
-        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
-    };
+) -> Result<Response, ApiError> {
+    let repo = validate_github_repo(&body.repo).map_err(bad_request)?;
     let mut map = serde_json::Map::new();
     map.insert("repo".to_owned(), Value::String(repo));
 
-    if let Some(git_ref) = body
-        .git_ref
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match validate_git_ref(git_ref) {
-            Ok(clean) => {
-                map.insert("git_ref".to_owned(), Value::String(clean));
-            }
-            Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
-        }
+    if let Some(git_ref) = trimmed_opt(body.git_ref.as_deref()) {
+        let clean = validate_git_ref(git_ref).map_err(bad_request)?;
+        map.insert("git_ref".to_owned(), Value::String(clean));
     }
-    if let Some(target) = body
-        .target
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Err(msg) = validate_segment(target, "target scope") {
-            return json_error(StatusCode::BAD_REQUEST, msg);
-        }
+    if let Some(target) = trimmed_opt(body.target.as_deref()) {
+        check_seg(target, "target scope")?;
         map.insert("target".to_owned(), Value::String(target.to_owned()));
     }
     if let Some(names) = body.names {
         if names.len() > 100 {
-            return json_error(StatusCode::BAD_REQUEST, "At most 100 skill names at once.");
+            return Err(bad_request("At most 100 skill names at once."));
         }
         let mut cleaned = Vec::with_capacity(names.len());
         for n in names {
@@ -942,9 +994,7 @@ async fn import_skill_from_github(
             if trimmed.is_empty() {
                 continue;
             }
-            if let Err(msg) = validate_segment(trimmed, "skill name") {
-                return json_error(StatusCode::BAD_REQUEST, msg);
-            }
+            check_seg(trimmed, "skill name")?;
             cleaned.push(Value::String(trimmed.to_owned()));
         }
         if !cleaned.is_empty() {
@@ -952,17 +1002,13 @@ async fn import_skill_from_github(
         }
     }
 
-    match call_mcp_tool(
+    Ok(bridge_mcp_timeout(
         &state,
         "add_skill_from_github",
         Value::Object(map),
         Duration::from_secs(45),
     )
-    .await
-    {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+    .await)
 }
 
 fn validate_agent_id(raw: &str) -> Result<String, String> {
@@ -985,32 +1031,15 @@ async fn set_skill_agents(
     State(state): State<Arc<OverlayState>>,
     AxumPath((scope, name)): AxumPath<(String, String)>,
     Json(body): Json<SkillAgentsBody>,
-) -> Response {
-    if let Err(msg) =
-        validate_segment(&scope, "scope").and_then(|()| validate_segment(&name, "skill name"))
+) -> Result<Response, ApiError> {
+    check_seg_pair(&scope, &name, "skill name")?;
+    let mut args = json!({ "scope": scope, "name": name, "on": body.on });
+    if let Some(agent_raw) =
+        trimmed_opt(body.agent.as_deref()).filter(|a| !a.eq_ignore_ascii_case("all"))
     {
-        return json_error(StatusCode::BAD_REQUEST, msg);
+        args["agent"] = Value::String(validate_agent_id(agent_raw).map_err(bad_request)?);
     }
-    let mut args = json!({
-        "scope": scope,
-        "name": name,
-        "on": body.on,
-    });
-    if let Some(agent_raw) = body
-        .agent
-        .as_deref()
-        .map(str::trim)
-        .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("all"))
-    {
-        match validate_agent_id(agent_raw) {
-            Ok(id) => args["agent"] = Value::String(id),
-            Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
-        }
-    }
-    match call_mcp_tool(&state, "set_skill_agents", args, Duration::from_secs(20)).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+    Ok(bridge_mcp(&state, "set_skill_agents", args).await)
 }
 
 #[derive(Default)]
@@ -1046,17 +1075,10 @@ async fn set_skill_placement(
     State(state): State<Arc<OverlayState>>,
     AxumPath((scope, name)): AxumPath<(String, String)>,
     Json(body): Json<SkillPlacementBody>,
-) -> Response {
-    if let Err(msg) =
-        validate_segment(&scope, "scope").and_then(|()| validate_segment(&name, "skill name"))
-    {
-        return json_error(StatusCode::BAD_REQUEST, msg);
-    }
+) -> Result<Response, ApiError> {
+    check_seg_pair(&scope, &name, "skill name")?;
     if body.agents_off.is_none() && matches!(body.only_projects, OnlyProjectsField::Omitted) {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "Specify agents_off, only_projects, or both.",
-        );
+        return Err(bad_request("Specify agents_off, only_projects, or both."));
     }
     let mut map = serde_json::Map::new();
     map.insert("scope".to_owned(), Value::String(scope));
@@ -1064,15 +1086,16 @@ async fn set_skill_placement(
 
     if let Some(off) = body.agents_off {
         if off.len() > 64 {
-            return json_error(StatusCode::BAD_REQUEST, "Too many agents in agents_off.");
+            return Err(bad_request("Too many agents in agents_off."));
         }
-        let mut cleaned = Vec::with_capacity(off.len());
-        for raw in off {
-            match validate_agent_id(&raw) {
-                Ok(id) => cleaned.push(Value::String(id)),
-                Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
-            }
-        }
+        let cleaned: Vec<Value> = off
+            .iter()
+            .map(|raw| {
+                validate_agent_id(raw)
+                    .map(Value::String)
+                    .map_err(bad_request)
+            })
+            .collect::<Result<_, _>>()?;
         map.insert("agents_off".to_owned(), Value::Array(cleaned));
     }
 
@@ -1083,34 +1106,19 @@ async fn set_skill_placement(
         }
         OnlyProjectsField::Set(projects) => {
             if projects.len() > 200 {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "Too many projects in only_projects.",
-                );
+                return Err(bad_request("Too many projects in only_projects."));
             }
             let mut cleaned = Vec::with_capacity(projects.len());
             for raw in projects {
                 let trimmed = raw.trim();
-                if let Err(msg) = validate_segment(trimmed, "project name") {
-                    return json_error(StatusCode::BAD_REQUEST, msg);
-                }
+                check_seg(trimmed, "project name")?;
                 cleaned.push(Value::String(trimmed.to_owned()));
             }
             map.insert("only_projects".to_owned(), Value::Array(cleaned));
         }
     }
 
-    match call_mcp_tool(
-        &state,
-        "set_skill_placement",
-        Value::Object(map),
-        Duration::from_secs(20),
-    )
-    .await
-    {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+    Ok(bridge_mcp(&state, "set_skill_placement", Value::Object(map)).await)
 }
 
 #[derive(Deserialize, Default)]
@@ -1125,41 +1133,20 @@ async fn list_memory(
     Query(q): Query<MemoryQuery>,
 ) -> Response {
     let mut map = serde_json::Map::new();
-    if let Some(k) = q.kind.filter(|s| !s.trim().is_empty()) {
-        map.insert("kind".to_owned(), Value::String(k));
+    for (key, val) in [("kind", q.kind), ("host", q.host), ("query", q.query)] {
+        if let Some(s) = val.filter(|s| !s.trim().is_empty()) {
+            map.insert(key.to_owned(), Value::String(s));
+        }
     }
-    if let Some(h) = q.host.filter(|s| !s.trim().is_empty()) {
-        map.insert("host".to_owned(), Value::String(h));
-    }
-    if let Some(s) = q.query.filter(|s| !s.trim().is_empty()) {
-        map.insert("query".to_owned(), Value::String(s));
-    }
-    match call_mcp_tool(
-        &state,
-        "list_memory",
-        Value::Object(map),
-        Duration::from_secs(20),
-    )
-    .await
-    {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+    bridge_mcp(&state, "list_memory", Value::Object(map)).await
 }
 
 async fn read_memory(
     State(state): State<Arc<OverlayState>>,
     AxumPath(name): AxumPath<String>,
-) -> Response {
-    let name = match validate_rel_path(&name, "memory note name") {
-        Ok(clean) => clean,
-        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
-    };
-    let args = json!({ "name": name });
-    match call_mcp_tool(&state, "read_memory", args, Duration::from_secs(20)).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+) -> Result<Response, ApiError> {
+    let name = check_rel_path(&name, "memory note name")?;
+    Ok(bridge_mcp(&state, "read_memory", json!({ "name": name })).await)
 }
 
 #[derive(Deserialize)]
@@ -1171,128 +1158,73 @@ async fn upsert_memory(
     State(state): State<Arc<OverlayState>>,
     AxumPath(name): AxumPath<String>,
     Json(body): Json<ContentBody>,
-) -> Response {
-    let name = match validate_rel_path(&name, "memory note name") {
-        Ok(clean) => clean,
-        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
-    };
-    let args = json!({ "name": name, "content": body.content });
-    match call_mcp_tool(&state, "upsert_memory", args, Duration::from_secs(20)).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+) -> Result<Response, ApiError> {
+    let name = check_rel_path(&name, "memory note name")?;
+    Ok(bridge_mcp(
+        &state,
+        "upsert_memory",
+        json!({ "name": name, "content": body.content }),
+    )
+    .await)
 }
 
 async fn list_instructions(
     State(state): State<Arc<OverlayState>>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
-    let args = match q.scope {
-        Some(s) if !s.trim().is_empty() => json!({ "scope": s }),
-        _ => json!({}),
-    };
-    match call_mcp_tool(&state, "list_instructions", args, Duration::from_secs(20)).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+    bridge_mcp(&state, "list_instructions", scope_args(q.scope)).await
 }
 
 async fn read_instruction(
     State(state): State<Arc<OverlayState>>,
     AxumPath((scope, file)): AxumPath<(String, String)>,
-) -> Response {
-    if let Err(msg) =
-        validate_segment(&scope, "scope").and_then(|()| validate_segment(&file, "instruction file"))
-    {
-        return json_error(StatusCode::BAD_REQUEST, msg);
-    }
-    let args = json!({ "scope": scope, "file": file });
-    match call_mcp_tool(&state, "read_instruction", args, Duration::from_secs(20)).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+) -> Result<Response, ApiError> {
+    check_seg_pair(&scope, &file, "instruction file")?;
+    Ok(bridge_mcp(
+        &state,
+        "read_instruction",
+        json!({ "scope": scope, "file": file }),
+    )
+    .await)
 }
 
 async fn upsert_instruction(
     State(state): State<Arc<OverlayState>>,
     AxumPath((scope, file)): AxumPath<(String, String)>,
     Json(body): Json<ContentBody>,
-) -> Response {
-    if let Err(msg) =
-        validate_segment(&scope, "scope").and_then(|()| validate_segment(&file, "instruction file"))
-    {
-        return json_error(StatusCode::BAD_REQUEST, msg);
-    }
-    let args = json!({ "scope": scope, "file": file, "content": body.content });
-    match call_mcp_tool(&state, "upsert_instruction", args, Duration::from_secs(20)).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+) -> Result<Response, ApiError> {
+    check_seg_pair(&scope, &file, "instruction file")?;
+    Ok(bridge_mcp(
+        &state,
+        "upsert_instruction",
+        json!({ "scope": scope, "file": file, "content": body.content }),
+    )
+    .await)
 }
 
 async fn list_hooks(
     State(state): State<Arc<OverlayState>>,
     Query(q): Query<ScopeQuery>,
 ) -> Response {
-    let args = match q.scope {
-        Some(s) if !s.trim().is_empty() => json!({ "scope": s }),
-        _ => json!({}),
-    };
-    match call_mcp_tool(&state, "list_hooks", args, Duration::from_secs(20)).await {
-        Ok(mut v) => {
-            if let Some(hub) = resolve_hub_origin(&state)
-                && let Some(obj) = v.as_object_mut()
-            {
-                obj.insert("hub_url".to_owned(), Value::String(format!("{hub}/hooks")));
-            }
-            Json(v).into_response()
-        }
-        Err(e) => e.into_response(),
-    }
+    bridge_mcp_with_hub(&state, "list_hooks", scope_args(q.scope), "/hooks").await
 }
 
 async fn read_hook(
     State(state): State<Arc<OverlayState>>,
     AxumPath((scope, name)): AxumPath<(String, String)>,
-) -> Response {
-    if let Err(msg) =
-        validate_segment(&scope, "scope").and_then(|()| validate_segment(&name, "hook name"))
-    {
-        return json_error(StatusCode::BAD_REQUEST, msg);
-    }
-    let args = json!({ "scope": scope, "name": name });
-    match call_mcp_tool(&state, "read_hook", args, Duration::from_secs(20)).await {
-        Ok(mut v) => {
-            if let Some(hub) = resolve_hub_origin(&state)
-                && let Some(obj) = v.as_object_mut()
-            {
-                obj.insert("hub_url".to_owned(), Value::String(format!("{hub}/hooks")));
-            }
-            Json(v).into_response()
-        }
-        Err(e) => e.into_response(),
-    }
+) -> Result<Response, ApiError> {
+    check_seg_pair(&scope, &name, "hook name")?;
+    Ok(bridge_mcp_with_hub(
+        &state,
+        "read_hook",
+        json!({ "scope": scope, "name": name }),
+        "/hooks",
+    )
+    .await)
 }
 
 async fn list_mcp(State(state): State<Arc<OverlayState>>) -> Response {
-    match call_mcp_tool(
-        &state,
-        "list_mcp_servers",
-        json!({}),
-        Duration::from_secs(20),
-    )
-    .await
-    {
-        Ok(mut v) => {
-            if let Some(hub) = resolve_hub_origin(&state)
-                && let Some(obj) = v.as_object_mut()
-            {
-                obj.insert("hub_url".to_owned(), Value::String(format!("{hub}/mcp")));
-            }
-            Json(v).into_response()
-        }
-        Err(e) => e.into_response(),
-    }
+    bridge_mcp_with_hub(&state, "list_mcp_servers", json!({}), "/mcp").await
 }
 
 #[derive(Deserialize)]
@@ -1309,66 +1241,35 @@ struct SecretLinkBody {
 async fn request_mcp_secret_link(
     State(state): State<Arc<OverlayState>>,
     Json(body): Json<SecretLinkBody>,
-) -> Response {
-    let key_name = body
-        .key_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let oauth_server = body
-        .oauth_server
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
+) -> Result<Response, ApiError> {
     let mut args = serde_json::Map::new();
-    match (key_name, oauth_server) {
+    match (
+        trimmed_opt(body.key_name.as_deref()),
+        trimmed_opt(body.oauth_server.as_deref()),
+    ) {
         (Some(k), None) => {
             if !mixtape_core::catalog::mcp_gateway::valid_key_name(k) {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
+                return Err(bad_request(
                     "Invalid key_name (lowercase letters, digits, '.', '-', '_').",
-                );
+                ));
             }
             args.insert("key_name".to_owned(), Value::String(k.to_owned()));
         }
         (None, Some(sv)) => {
-            if let Err(msg) = validate_segment(sv, "oauth_server") {
-                return json_error(StatusCode::BAD_REQUEST, msg);
-            }
+            check_seg(sv, "oauth_server")?;
             args.insert("oauth_server".to_owned(), Value::String(sv.to_owned()));
         }
-        _ => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "Pass exactly one of key_name or oauth_server.",
-            );
-        }
+        _ => return Err(bad_request("Pass exactly one of key_name or oauth_server.")),
     }
 
-    if let Some(note) = body
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(note) = trimmed_opt(body.note.as_deref()) {
         if note.len() > 256 || note.chars().any(char::is_control) {
-            return json_error(StatusCode::BAD_REQUEST, "Invalid note.");
+            return Err(bad_request("Invalid note."));
         }
         args.insert("note".to_owned(), Value::String(note.to_owned()));
     }
 
-    match call_mcp_tool(
-        &state,
-        "request_secret_link",
-        Value::Object(args),
-        Duration::from_secs(20),
-    )
-    .await
-    {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+    Ok(bridge_mcp(&state, "request_secret_link", Value::Object(args)).await)
 }
 
 fn is_feature_disabled_err(err: &GatewayError, feature_phrase: &str) -> bool {
@@ -1384,27 +1285,14 @@ fn is_feature_disabled_err(err: &GatewayError, feature_phrase: &str) -> bool {
 }
 
 async fn list_artifacts(State(state): State<Arc<OverlayState>>) -> Response {
-    match call_mcp_tool(&state, "list_artifacts", json!({}), Duration::from_secs(20)).await {
-        Ok(mut v) => {
-            if let Some(obj) = v.as_object_mut() {
-                obj.insert("enabled".to_owned(), Value::Bool(true));
-                if let Some(hub) = resolve_hub_origin(&state) {
-                    obj.insert(
-                        "hub_url".to_owned(),
-                        Value::String(format!("{hub}/artifacts")),
-                    );
-                }
-            }
-            Json(v).into_response()
-        }
-        Err(ref e)
-            if is_feature_disabled_err(e, "artifacts is off")
-                || is_feature_disabled_err(e, "artifacts off") =>
-        {
-            Json(json!({ "enabled": false, "artifacts": [] })).into_response()
-        }
-        Err(e) => e.into_response(),
-    }
+    bridge_feature_list(
+        &state,
+        "list_artifacts",
+        "/artifacts",
+        "artifacts",
+        ["artifacts is off", "artifacts off"],
+    )
+    .await
 }
 
 #[derive(Deserialize, Default)]
@@ -1416,27 +1304,21 @@ async fn read_artifact(
     State(state): State<Arc<OverlayState>>,
     AxumPath(slug): AxumPath<String>,
     Query(q): Query<ArtifactReadQuery>,
-) -> Response {
-    if let Err(msg) = validate_segment(&slug, "artifact slug") {
-        return json_error(StatusCode::BAD_REQUEST, msg);
-    }
+) -> Result<Response, ApiError> {
+    check_seg(&slug, "artifact slug")?;
     let mut args = json!({ "slug": slug });
     if let Some(v) = q.version {
         if v == 0 {
-            return json_error(StatusCode::BAD_REQUEST, "Version must be >= 1.");
+            return Err(bad_request("Version must be >= 1."));
         }
         args["version"] = json!(v);
     }
-    let mut detail =
-        match call_mcp_tool(&state, "read_artifact", args, Duration::from_secs(20)).await {
-            Ok(v) => v,
-            Err(e) => return e.into_response(),
-        };
+    let mut detail = call_mcp_tool(&state, "read_artifact", args, MCP_TIMEOUT).await?;
     let comments_val = call_mcp_tool(
         &state,
         "list_artifact_comments",
         json!({ "slug": slug }),
-        Duration::from_secs(20),
+        MCP_TIMEOUT,
     )
     .await
     .ok();
@@ -1453,14 +1335,9 @@ async fn read_artifact(
     if let Some(obj) = detail.as_object_mut() {
         obj.insert("comments".to_owned(), Value::Array(comments));
         obj.insert("unresolved_comments".to_owned(), json!(unresolved));
-        if let Some(hub) = resolve_hub_origin(&state) {
-            obj.insert(
-                "hub_url".to_owned(),
-                Value::String(format!("{hub}/artifacts/{slug}")),
-            );
-        }
     }
-    Json(detail).into_response()
+    attach_hub_url(&state, &mut detail, &format!("/artifacts/{slug}"));
+    Ok(Json(detail).into_response())
 }
 
 #[derive(Deserialize)]
@@ -1473,106 +1350,60 @@ async fn promote_artifact(
     State(state): State<Arc<OverlayState>>,
     AxumPath(slug): AxumPath<String>,
     Json(body): Json<PromoteArtifactBody>,
-) -> Response {
-    if let Err(msg) = validate_segment(&slug, "artifact slug") {
-        return json_error(StatusCode::BAD_REQUEST, msg);
-    }
-    let Ok(version) = u32::try_from(body.version) else {
-        return json_error(StatusCode::BAD_REQUEST, "Invalid artifact version.");
-    };
+) -> Result<Response, ApiError> {
+    check_seg(&slug, "artifact slug")?;
+    let version =
+        u32::try_from(body.version).map_err(|_| bad_request("Invalid artifact version."))?;
     if version == 0 {
-        return json_error(StatusCode::BAD_REQUEST, "Version must be >= 1.");
+        return Err(bad_request("Version must be >= 1."));
     }
-    let args = json!({ "slug": slug, "version": version });
-    match call_mcp_tool(&state, "promote_artifact", args, Duration::from_secs(20)).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+    Ok(bridge_mcp(
+        &state,
+        "promote_artifact",
+        json!({ "slug": slug, "version": version }),
+    )
+    .await)
 }
 
 async fn list_subagents(State(state): State<Arc<OverlayState>>) -> Response {
-    match call_mcp_tool(&state, "list_subagents", json!({}), Duration::from_secs(20)).await {
-        Ok(mut v) => {
-            if let Some(obj) = v.as_object_mut() {
-                obj.insert("enabled".to_owned(), Value::Bool(true));
-                if let Some(hub) = resolve_hub_origin(&state) {
-                    obj.insert(
-                        "hub_url".to_owned(),
-                        Value::String(format!("{hub}/subagents")),
-                    );
-                }
-            }
-            Json(v).into_response()
-        }
-        Err(ref e)
-            if is_feature_disabled_err(e, "subagents is off")
-                || is_feature_disabled_err(e, "subagents off") =>
-        {
-            Json(json!({ "enabled": false, "subagents": [] })).into_response()
-        }
-        Err(e) => e.into_response(),
-    }
+    bridge_feature_list(
+        &state,
+        "list_subagents",
+        "/subagents",
+        "subagents",
+        ["subagents is off", "subagents off"],
+    )
+    .await
 }
 
 async fn read_subagent(
     State(state): State<Arc<OverlayState>>,
     AxumPath(name): AxumPath<String>,
-) -> Response {
-    if let Err(msg) = validate_segment(&name, "subagent name") {
-        return json_error(StatusCode::BAD_REQUEST, msg);
-    }
-    match call_mcp_tool(
-        &state,
-        "read_subagent",
-        json!({ "name": name }),
-        Duration::from_secs(20),
-    )
-    .await
-    {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+) -> Result<Response, ApiError> {
+    check_seg(&name, "subagent name")?;
+    Ok(bridge_mcp(&state, "read_subagent", json!({ "name": name })).await)
 }
 
 async fn upsert_subagent(
     State(state): State<Arc<OverlayState>>,
     AxumPath(name): AxumPath<String>,
     Json(body): Json<ContentBody>,
-) -> Response {
-    if let Err(msg) = validate_segment(&name, "subagent name") {
-        return json_error(StatusCode::BAD_REQUEST, msg);
-    }
-    match call_mcp_tool(
+) -> Result<Response, ApiError> {
+    check_seg(&name, "subagent name")?;
+    Ok(bridge_mcp(
         &state,
         "upsert_subagent",
         json!({ "name": name, "content": body.content }),
-        Duration::from_secs(20),
     )
-    .await
-    {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+    .await)
 }
 
 async fn delete_subagent(
     State(state): State<Arc<OverlayState>>,
     AxumPath(name): AxumPath<String>,
-) -> Response {
-    if let Err(msg) = validate_segment(&name, "subagent name") {
-        return json_error(StatusCode::BAD_REQUEST, msg);
-    }
-    match call_mcp_tool(
-        &state,
-        "delete_subagent",
-        json!({ "name": name }),
-        Duration::from_secs(20),
-    )
-    .await
-    {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => e.into_response(),
-    }
+) -> Result<Response, ApiError> {
+    check_seg(&name, "subagent name")?;
+    Ok(bridge_mcp(&state, "delete_subagent", json!({ "name": name })).await)
 }
 
 async fn trigger_sync(State(state): State<Arc<OverlayState>>) -> Response {
@@ -1751,17 +1582,6 @@ fn spawn_reaped(mut cmd: Command) -> bool {
     true
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file())
-}
-
 fn default_desktop_open_config(home: &Path) -> DesktopOpenConfig {
     let mut socket_candidates = Vec::new();
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
@@ -1807,22 +1627,17 @@ fn default_desktop_open_config(home: &Path) -> DesktopOpenConfig {
 
 #[cfg(not(target_os = "macos"))]
 fn find_desktop_binary(cfg: &DesktopOpenConfig) -> Option<PathBuf> {
-    for candidate in &cfg.binary_candidates {
-        if is_executable_file(candidate) {
-            return Some(candidate.clone());
-        }
-    }
-    if cfg.search_path
-        && let Some(path_var) = std::env::var_os("PATH")
-    {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("mixtape-desktop");
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    cfg.binary_candidates
+        .iter()
+        .find(|cand| fsx::is_executable(cand))
+        .cloned()
+        .or_else(|| {
+            cfg.search_path
+                .then(|| {
+                    fsx::find_in_path_env("mixtape-desktop", std::env::var_os("PATH").as_deref())
+                })
+                .flatten()
+        })
 }
 
 fn try_open_desktop(

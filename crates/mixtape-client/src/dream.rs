@@ -592,23 +592,7 @@ pub fn build_command_for_home(
 }
 
 /// Finds an executable named `bin` on `path_var`, skipping empty `PATH` segments.
-#[must_use]
-pub fn find_in_path_env(bin: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
-    let path_var = path_var?;
-    for dir in std::env::split_paths(path_var) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join(bin);
-        if let Ok(meta) = fs::metadata(&candidate)
-            && meta.is_file()
-            && (meta.permissions().mode() & 0o111 != 0)
-        {
-            return Some(candidate);
-        }
-    }
-    None
-}
+pub use crate::fsx::find_in_path_env;
 
 /// Whether `agent`'s allowlisted executable is installed on the current `PATH`.
 #[must_use]

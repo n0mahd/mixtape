@@ -9,7 +9,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -476,13 +475,7 @@ pub fn collect_status(env: &ThemeEnv) -> ThemesStatus {
 }
 
 fn find_herdr_binary(env: &ThemeEnv) -> Option<PathBuf> {
-    for dir in &env.path_dirs {
-        let cand = dir.join("herdr-app");
-        if fsx::missing_here(&cand, fsx::Need::Runnable).is_none() {
-            return Some(cand);
-        }
-    }
-    None
+    fsx::find_in_dirs("herdr-app", &env.path_dirs)
 }
 
 fn is_herdr_detected(env: &ThemeEnv) -> bool {
@@ -505,38 +498,31 @@ fn read_settings_object_ro(anchor: &Path, path: &Path) -> Option<Map<String, Val
         return None;
     }
     let meta = fs::symlink_metadata(path).ok()?;
-    if meta.len() > MAX_SETTINGS_BYTES {
-        return None;
-    }
-    let bytes = fs::read(path).ok()?;
-    serde_json::from_slice::<Value>(&bytes)
-        .ok()
+    (meta.len() <= MAX_SETTINGS_BYTES)
+        .then(|| fs::read(path).ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|v| v.as_object().cloned())
+}
+
+fn herdr_install_entries(env: &ThemeEnv) -> Vec<(PathBuf, &'static str)> {
+    let themes_dir = env.herdr_app_home.join("themes");
+    HERDR_THEMES
+        .iter()
+        .map(|(slug, content)| (themes_dir.join(format!("{slug}.json")), *content))
+        .chain(
+            HERDR_LOOK_FILES
+                .iter()
+                .map(|(rel, content)| (env.herdr_app_home.join(rel), *content)),
+        )
+        .collect()
 }
 
 fn herdr_status(env: &ThemeEnv) -> AppThemeStatus {
     let anchor = safety_anchor(&env.home, &env.herdr_app_home);
-    let themes_dir = env.herdr_app_home.join("themes");
-    let mod_dir = env.herdr_app_home.join("mods").join(HERDR_LAYOUT_NAME);
-    let required_files = [
-        themes_dir.join(format!("{HERDR_LIGHT_SLUG}.json")),
-        themes_dir.join(format!("{HERDR_DARK_SLUG}.json")),
-        env.herdr_app_home
-            .join("layouts")
-            .join(format!("{HERDR_LAYOUT_NAME}.json")),
-        mod_dir.join("mod.json"),
-        mod_dir.join("main.js"),
-        mod_dir.join("kit.js"),
-        mod_dir.join("sidebar.js"),
-        mod_dir.join("side.js"),
-        mod_dir.join("tabs.js"),
-        mod_dir.join("pane.js"),
-        mod_dir.join("mark.svg"),
-        mod_dir.join("preview.svg"),
-    ];
-    let installed = required_files
+    let installed = herdr_install_entries(env)
         .iter()
-        .all(|path| is_regular_non_symlink_file(anchor, path));
+        .all(|(path, _)| is_regular_non_symlink_file(anchor, path));
 
     let shared_path = env.herdr_app_home.join("shared.json");
     let layout_ok = match reject_symlinks_along(anchor, &shared_path, false) {
@@ -558,11 +544,11 @@ fn herdr_status(env: &ThemeEnv) -> AppThemeStatus {
                 if t.get("light").and_then(Value::as_str) == Some(HERDR_LIGHT_SLUG)
                     && t.get("dark").and_then(Value::as_str) == Some(HERDR_DARK_SLUG) =>
             {
-                let appearance = settings
+                let mode = match settings
                     .as_ref()
                     .and_then(|m| m.get("appearance"))
-                    .and_then(Value::as_str);
-                let mode = match appearance {
+                    .and_then(Value::as_str)
+                {
                     Some("light") => "light",
                     Some("dark") => "dark",
                     _ => "auto",
@@ -676,18 +662,14 @@ fn apply_herdr(env: &ThemeEnv, opts: ApplyOptions) -> Result<ApplyOutcome, Strin
     let mod_mixtape_dir = mods_dir.join(HERDR_LAYOUT_NAME);
     let settings_path = env.herdr_app_home.join("settings.json");
     let shared_path = env.herdr_app_home.join("shared.json");
+    let entries = herdr_install_entries(env);
 
     // Pre-flight all paths & existing JSON files before creating or writing anything.
     for dir in [&themes_dir, &layouts_dir, &mods_dir, &mod_mixtape_dir] {
         let _ = reject_symlinks_along(anchor, dir, true)?;
     }
-    for (slug, _) in HERDR_THEMES {
-        let dest = themes_dir.join(format!("{slug}.json"));
-        let _ = reject_symlinks_along(anchor, &dest, false)?;
-    }
-    for (rel, _) in HERDR_LOOK_FILES {
-        let dest = env.herdr_app_home.join(rel);
-        let _ = reject_symlinks_along(anchor, &dest, false)?;
+    for (dest, _) in &entries {
+        let _ = reject_symlinks_along(anchor, dest, false)?;
     }
     let existing = if opts.install_only {
         None
@@ -702,16 +684,8 @@ fn apply_herdr(env: &ThemeEnv, opts: ApplyOptions) -> Result<ApplyOutcome, Strin
         fs::create_dir_all(dir).map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
     }
 
-    let mut files_written = Vec::new();
-    for (slug, content) in HERDR_THEMES {
-        let dest = themes_dir.join(format!("{slug}.json"));
-        let _ = reject_symlinks_along(anchor, &dest, false)?;
-        fsx::write_atomic(&dest, content.as_bytes(), Some(0o644))
-            .map_err(|e| format!("couldn't write {}: {e}", dest.display()))?;
-        files_written.push(dest);
-    }
-    for (rel, content) in HERDR_LOOK_FILES {
-        let dest = env.herdr_app_home.join(rel);
+    let mut files_written = Vec::with_capacity(entries.len());
+    for (dest, content) in entries {
         let _ = reject_symlinks_along(anchor, &dest, false)?;
         fsx::write_atomic(&dest, content.as_bytes(), Some(0o644))
             .map_err(|e| format!("couldn't write {}: {e}", dest.display()))?;
@@ -723,32 +697,20 @@ fn apply_herdr(env: &ThemeEnv, opts: ApplyOptions) -> Result<ApplyOutcome, Strin
     if let Some((mut loaded_settings, mut loaded_shared)) = existing {
         loaded_settings.map.insert(
             "theme".to_owned(),
-            json!({
-                "light": HERDR_LIGHT_SLUG,
-                "dark": HERDR_DARK_SLUG,
-            }),
+            json!({ "light": HERDR_LIGHT_SLUG, "dark": HERDR_DARK_SLUG }),
         );
         match opts.mode {
             ThemeMode::Auto => {
                 loaded_settings.map.remove("appearance");
             }
-            ThemeMode::Light => {
-                loaded_settings
-                    .map
-                    .insert("appearance".to_owned(), Value::String("light".to_owned()));
-            }
-            ThemeMode::Dark => {
-                loaded_settings
-                    .map
-                    .insert("appearance".to_owned(), Value::String("dark".to_owned()));
+            ThemeMode::Light | ThemeMode::Dark => {
+                loaded_settings.map.insert(
+                    "appearance".to_owned(),
+                    Value::String(opts.mode.as_str().to_owned()),
+                );
             }
         }
-        settings_updated = write_settings_if_changed(
-            anchor,
-            &settings_path,
-            &loaded_settings.map,
-            loaded_settings.original.as_deref(),
-        )?;
+        settings_updated = loaded_settings.save_if_changed(anchor, &settings_path)?;
 
         // Order matters when Herdr is live: switch to the `mixtape` layout FIRST, then apply
         // Mixtape themes so `app.theme` never pollutes `layouts/.state/main.json`.
@@ -758,13 +720,7 @@ fn apply_herdr(env: &ThemeEnv, opts: ApplyOptions) -> Result<ApplyOutcome, Strin
                 "layout".to_owned(),
                 Value::String(HERDR_LAYOUT_NAME.to_owned()),
             );
-            let shared_updated = write_settings_if_changed(
-                anchor,
-                &shared_path,
-                &loaded_shared.map,
-                loaded_shared.original.as_deref(),
-            )?;
-            settings_updated = settings_updated || shared_updated;
+            settings_updated |= loaded_shared.save_if_changed(anchor, &shared_path)?;
         }
     }
 
@@ -884,32 +840,23 @@ fn switch_herdr_away_before_remove(
         "layout".to_owned(),
         Value::String(HERDR_DEFAULT_LAYOUT_NAME.to_owned()),
     );
-    write_settings_if_changed(anchor, shared_path, &shared.map, shared.original.as_deref())
+    shared.save_if_changed(anchor, shared_path)
 }
 
-fn herdr_managed_files(env: &ThemeEnv) -> [PathBuf; 15] {
-    let themes_dir = env.herdr_app_home.join("themes");
-    let layouts_dir = env.herdr_app_home.join("layouts");
-    let layouts_state_dir = layouts_dir.join(".state");
+fn herdr_managed_files(env: &ThemeEnv) -> Vec<PathBuf> {
+    let layouts_state_dir = env.herdr_app_home.join("layouts/.state");
     let mod_mixtape_dir = env.herdr_app_home.join("mods").join(HERDR_LAYOUT_NAME);
-    [
-        layouts_dir.join(format!("{HERDR_LAYOUT_NAME}.json")),
+    let mut files: Vec<PathBuf> = herdr_install_entries(env)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    files.extend([
         layouts_state_dir.join(format!("{HERDR_LAYOUT_NAME}.json")),
-        mod_mixtape_dir.join("mod.json"),
-        mod_mixtape_dir.join("main.js"),
-        mod_mixtape_dir.join("kit.js"),
-        mod_mixtape_dir.join("sidebar.js"),
-        mod_mixtape_dir.join("side.js"),
-        mod_mixtape_dir.join("tabs.js"),
-        mod_mixtape_dir.join("pane.js"),
-        mod_mixtape_dir.join("mark.svg"),
-        mod_mixtape_dir.join("preview.svg"),
         // Herdr 0.1.21 auto-generates these editor-typing files inside loaded mod folders.
         mod_mixtape_dir.join("gpui-kit.d.ts"),
         mod_mixtape_dir.join("jsconfig.json"),
-        themes_dir.join(format!("{HERDR_LIGHT_SLUG}.json")),
-        themes_dir.join(format!("{HERDR_DARK_SLUG}.json")),
-    ]
+    ]);
+    files
 }
 
 fn remove_herdr(env: &ThemeEnv) -> Result<RemoveOutcome, String> {
@@ -921,6 +868,8 @@ fn remove_herdr(env: &ThemeEnv) -> Result<RemoveOutcome, String> {
     let mod_mixtape_dir = mods_dir.join(HERDR_LAYOUT_NAME);
     let settings_path = env.herdr_app_home.join("settings.json");
     let shared_path = env.herdr_app_home.join("shared.json");
+    let main_state_path = layouts_state_dir.join(format!("{HERDR_DEFAULT_LAYOUT_NAME}.json"));
+    let layout_file = layouts_dir.join(format!("{HERDR_LAYOUT_NAME}.json"));
     let managed_files = herdr_managed_files(env);
 
     // Pre-flight all managed directories, files, shared.json, and settings.json before
@@ -935,62 +884,36 @@ fn remove_herdr(env: &ThemeEnv) -> Result<RemoveOutcome, String> {
         let _ = reject_symlinks_along(anchor, dir, true)?;
     }
     let mut layout_existed = false;
-    for (idx, path) in managed_files.iter().enumerate() {
+    for path in &managed_files {
         let exists = reject_symlinks_along(anchor, path, false)?;
-        if idx == 0 {
+        if path == &layout_file {
             layout_existed = exists;
         }
     }
-    let loaded_shared = if reject_symlinks_along(anchor, &shared_path, false)? {
-        Some(read_settings_for_edit(anchor, &shared_path)?)
-    } else {
-        None
-    };
-    let loaded_settings = if reject_symlinks_along(anchor, &settings_path, false)? {
-        Some(read_settings_for_edit(anchor, &settings_path)?)
-    } else {
-        None
-    };
-    let main_state_path = layouts_state_dir.join(format!("{HERDR_DEFAULT_LAYOUT_NAME}.json"));
-    let loaded_main_state = if reject_symlinks_along(anchor, &main_state_path, false)? {
-        Some(read_settings_for_edit(anchor, &main_state_path)?)
-    } else {
-        None
-    };
+    let loaded_shared = read_existing_settings(anchor, &shared_path)?;
+    let loaded_settings = read_existing_settings(anchor, &settings_path)?;
+    let loaded_main_state = read_existing_settings(anchor, &main_state_path)?;
 
     // Step 1: Clear Mixtape theme & layout entries from settings.json (and any legacy
     // Mixtape theme pick saved in `layouts/.state/main.json`) BEFORE switching to `main`
     // and deleting theme files so a live Herdr instance never reloads a missing theme.
     let mut settings_updated = false;
-    if let Some(mut loaded) = loaded_settings {
-        let theme_changed = clear_herdr_mixtape_theme(&mut loaded.map);
-        let layout_changed = clear_herdr_mixtape_layout(&mut loaded.map);
-        if theme_changed || layout_changed {
-            let changed = write_settings_if_changed(
-                anchor,
-                &settings_path,
-                &loaded.map,
-                loaded.original.as_deref(),
-            )?;
-            settings_updated = settings_updated || changed;
-        }
+    if let Some(mut loaded) = loaded_settings
+        && (clear_herdr_mixtape_theme(&mut loaded.map)
+            | clear_herdr_mixtape_layout(&mut loaded.map))
+    {
+        settings_updated |= loaded.save_if_changed(anchor, &settings_path)?;
     }
     if let Some(mut main_state) = loaded_main_state
         && clear_herdr_mixtape_theme(&mut main_state.map)
     {
-        settings_updated |= write_settings_if_changed(
-            anchor,
-            &main_state_path,
-            &main_state.map,
-            main_state.original.as_deref(),
-        )?;
+        settings_updated |= main_state.save_if_changed(anchor, &main_state_path)?;
     }
 
     // Step 2: Switch away from `mixtape` layout BEFORE deleting `layouts/mixtape.json` or
     // `mods/mixtape/` so a live Herdr instance never reloads a missing layout.
-    let switched =
+    settings_updated |=
         switch_herdr_away_before_remove(env, anchor, &shared_path, loaded_shared, layout_existed)?;
-    settings_updated = settings_updated || switched;
 
     // Step 3: Symlink-safely remove all managed files and the empty `mods/mixtape` folder.
     let mut files_removed = Vec::new();
@@ -1064,17 +987,83 @@ fn clear_herdr_mixtape_theme(map: &mut Map<String, Value>) -> bool {
     }
 }
 
-fn is_legacy_managed_symlink(
-    themes_dir: &Path,
+/// Classification of an entry in a T3 managed directory (`themes/` or `keybindings.json`).
+/// Shared between `themes.rs` (`mxtp themes`) and `plan::t3` (passive `mxtp run`).
+pub(crate) enum ManagedEntry {
+    Missing,
+    Regular(u64),
+    ManagedSymlink(PathBuf),
+    ForeignSymlink(PathBuf),
+    NonRegular,
+}
+
+/// Inspects `dest` without following symlinks, resolving any symlink relative to `base_dir`
+/// and classifying whether it points inside Mixtape-managed roots.
+pub(crate) fn inspect_managed_entry(
+    base_dir: &Path,
     dest: &Path,
-    managed_roots: &[PathBuf],
-) -> Result<bool, String> {
-    let target = fs::read_link(dest)
-        .map_err(|e| format!("couldn't inspect symlink {}: {e}", dest.display()))?;
-    let resolved = normalize(&themes_dir.join(target));
-    Ok(managed_roots
+    is_managed: &impl Fn(&Path) -> bool,
+) -> io::Result<ManagedEntry> {
+    match fs::symlink_metadata(dest) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ManagedEntry::Missing),
+        Err(e) => Err(e),
+        Ok(m) if m.file_type().is_symlink() => {
+            let resolved = normalize(&base_dir.join(fs::read_link(dest)?));
+            if is_managed(&resolved) {
+                Ok(ManagedEntry::ManagedSymlink(resolved))
+            } else {
+                Ok(ManagedEntry::ForeignSymlink(resolved))
+            }
+        }
+        Ok(m) if m.is_file() => Ok(ManagedEntry::Regular(m.len())),
+        Ok(_) => Ok(ManagedEntry::NonRegular),
+    }
+}
+
+/// Whether a regular T3 theme file `bytes` named `filename` is safe for Mixtape to prune
+/// (either matches our ownership ledger `record` or a known legacy split theme digest).
+pub(crate) fn is_removable_t3_theme(
+    bytes: &[u8],
+    filename: &str,
+    record: &BTreeMap<String, String>,
+) -> bool {
+    let tracked = record.get(filename).map(String::as_str);
+    let legacy = builtin_t3::legacy_split_sha_for_filename(filename);
+    if tracked.is_none() && legacy.is_none() {
+        return false;
+    }
+    let sha = sha256_hex(bytes);
+    tracked == Some(sha.as_str()) || legacy == Some(sha.as_str())
+}
+
+/// Lists stale legacy split T3 theme staging files (`mixtape-light.json`, `mixtape-dark.json`)
+/// under `~/.local/share/mixtape/builtin-t3-themes/`, refusing any symlink along the path.
+pub(crate) fn stale_legacy_t3_staging_files(
+    home: &Path,
+    max_bytes: u64,
+) -> Vec<(PathBuf, Vec<u8>)> {
+    let staging_dir = Paths::new(home).builtin_t3_themes;
+    if !reject_symlinks_along(home, &staging_dir, true).unwrap_or(false) {
+        return Vec::new();
+    }
+    builtin_t3::LEGACY_SPLIT_THEMES
         .iter()
-        .any(|r| resolved.starts_with(normalize(r))))
+        .filter_map(|(slug, _)| {
+            let stale = staging_dir.join(format!("{slug}.json"));
+            let m = fs::symlink_metadata(&stale).ok()?;
+            (!m.file_type().is_symlink() && m.is_file() && m.len() <= max_bytes)
+                .then(|| fs::read(&stale).ok().map(|b| (stale, b)))
+                .flatten()
+        })
+        .collect()
+}
+
+fn is_managed_root(managed_roots: &[PathBuf]) -> impl Fn(&Path) -> bool + '_ {
+    move |resolved: &Path| {
+        managed_roots
+            .iter()
+            .any(|r| resolved.starts_with(normalize(r)))
+    }
 }
 
 /// Backs up an existing user-customized T3 theme file into `<state_dir>/replaced/<YYYY-MM-DD>/...`
@@ -1100,21 +1089,19 @@ fn backup_custom_t3_theme(
     }
     let existing_bytes =
         fs::read(dest).map_err(|e| format!("couldn't read {}: {e}", dest.display()))?;
-    if existing_bytes == new_bytes {
-        return Ok(());
-    }
-    let existing_sha = sha256_hex(&existing_bytes);
-    if record.get(filename).is_some_and(|s| s == &existing_sha) {
+    if existing_bytes == new_bytes
+        || record
+            .get(filename)
+            .is_some_and(|s| s == &sha256_hex(&existing_bytes))
+    {
         return Ok(());
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let keeper = Keeper::new(&paths.replaced, &paths.home, now);
-    let executable = meta.permissions().mode() & 0o111 != 0;
-    keeper
-        .file(dest, &existing_bytes, executable)
+    Keeper::new(&paths.replaced, &paths.home, now)
+        .file(dest, &existing_bytes, fsx::is_executable_meta(&meta))
         .map_err(|e| {
             format!(
                 "couldn't back up existing {} before replacing it: {e}",
@@ -1125,7 +1112,7 @@ fn backup_custom_t3_theme(
 }
 
 /// Removes legacy split T3 themes (`mixtape-light.json`, `mixtape-dark.json`) in `themes_dir`
-/// ONLY if they are Mixtape-managed symlinks OR regular files whose SHA-256 matches
+/// ONLY if they are Mixtape-managed symlinks OR regular files matching
 /// [`builtin_t3::LEGACY_SPLIT_THEMES`] OR their ledger entry in `record` — never deleting a
 /// user-customized file. Also cleans up those slugs from `record` and removes stale legacy
 /// files under `~/.local/share/mixtape/builtin-t3-themes/`.
@@ -1135,51 +1122,29 @@ fn cleanup_legacy_t3_split_themes(
     record: &mut BTreeMap<String, String>,
     files_removed: &mut Vec<PathBuf>,
 ) -> Result<bool, String> {
+    let is_managed = is_managed_root(&env.managed_roots);
     let mut record_changed = false;
-    for (slug, legacy_sha) in builtin_t3::LEGACY_SPLIT_THEMES {
+    for (slug, _) in builtin_t3::LEGACY_SPLIT_THEMES {
         let filename = format!("{slug}.json");
         let dest = themes_dir.join(&filename);
-        match fs::symlink_metadata(&dest) {
-            Ok(m) if m.file_type().is_symlink() => {
-                if is_legacy_managed_symlink(themes_dir, &dest, &env.managed_roots).unwrap_or(false)
-                {
-                    fs::remove_file(&dest)
-                        .map_err(|e| format!("couldn't remove {}: {e}", dest.display()))?;
-                    files_removed.push(dest);
-                }
+        let should_remove = match inspect_managed_entry(themes_dir, &dest, &is_managed) {
+            Ok(ManagedEntry::ManagedSymlink(_)) => true,
+            Ok(ManagedEntry::Regular(len)) if len <= MAX_SETTINGS_BYTES => {
+                fs::read(&dest).is_ok_and(|bytes| is_removable_t3_theme(&bytes, &filename, record))
             }
-            Ok(m) if m.is_file() && m.len() <= MAX_SETTINGS_BYTES => {
-                if let Ok(bytes) = fs::read(&dest) {
-                    let sha = sha256_hex(&bytes);
-                    let matches_ledger = record.get(&filename).is_some_and(|s| s == &sha);
-                    if sha == *legacy_sha || matches_ledger {
-                        fs::remove_file(&dest)
-                            .map_err(|e| format!("couldn't remove {}: {e}", dest.display()))?;
-                        files_removed.push(dest);
-                    }
-                }
-            }
-            Ok(_) | Err(_) => {}
+            _ => false,
+        };
+        if should_remove {
+            fs::remove_file(&dest)
+                .map_err(|e| format!("couldn't remove {}: {e}", dest.display()))?;
+            files_removed.push(dest);
         }
-        if record.remove(&filename).is_some() {
-            record_changed = true;
-        }
+        record_changed |= record.remove(&filename).is_some();
     }
 
-    // Remove stale legacy staging files under ~/.local/share/mixtape/builtin-t3-themes/.
-    let staging_dir = Paths::new(&env.home).builtin_t3_themes;
-    if reject_symlinks_along(&env.home, &staging_dir, true).unwrap_or(false) {
-        for (slug, _) in builtin_t3::LEGACY_SPLIT_THEMES {
-            let stale = staging_dir.join(format!("{slug}.json"));
-            if let Ok(m) = fs::symlink_metadata(&stale)
-                && !m.file_type().is_symlink()
-                && m.is_file()
-            {
-                let _ = fs::remove_file(&stale);
-            }
-        }
+    for (stale, _) in stale_legacy_t3_staging_files(&env.home, MAX_SETTINGS_BYTES) {
+        let _ = fs::remove_file(&stale);
     }
-
     Ok(record_changed)
 }
 
@@ -1187,13 +1152,13 @@ fn cleanup_legacy_t3_split_themes(
 /// `mxtp themes apply t3` succeeds. Leaves all other problems and missing/symlinked/oversized
 /// files (including symlinked ancestor directories) intact.
 fn clear_stale_t3_theme_problems(home: &Path, last_update_path: &Path) {
-    if reject_symlinks_along(home, last_update_path, false).is_err() {
+    if !is_regular_non_symlink_file(home, last_update_path) {
         return;
     }
     let Ok(meta) = fs::symlink_metadata(last_update_path) else {
         return;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SETTINGS_BYTES {
+    if meta.len() > MAX_SETTINGS_BYTES {
         return;
     }
     let Some(mut last) = LastUpdate::load(last_update_path) else {
@@ -1201,13 +1166,45 @@ fn clear_stale_t3_theme_problems(home: &Path, last_update_path: &Path) {
     };
     let before = last.problems.len();
     last.problems.retain(|line| {
-        let is_builtin_t3 = line.contains(".t3/userdata/themes/mixtape.json")
+        !(line.contains(".t3/userdata/themes/mixtape.json")
             || line.contains(".t3/userdata/themes/mixtape-light.json")
-            || line.contains(".t3/userdata/themes/mixtape-dark.json");
-        !is_builtin_t3
+            || line.contains(".t3/userdata/themes/mixtape-dark.json"))
     });
     if last.problems.len() != before {
         let _ = last.save(last_update_path);
+    }
+}
+
+fn load_t3_record(env: &ThemeEnv) -> (bool, BTreeMap<String, String>) {
+    let is_default_t3 = env.t3_home == env.home.join(".t3");
+    let record = if is_default_t3 {
+        read_themes_record(&env.home).1
+    } else {
+        BTreeMap::new()
+    };
+    (is_default_t3, record)
+}
+
+fn check_t3_theme_dest(
+    themes_dir: &Path,
+    dest: &Path,
+    managed_roots: &[PathBuf],
+    verb: &str,
+) -> Result<bool, String> {
+    let is_managed = is_managed_root(managed_roots);
+    match inspect_managed_entry(themes_dir, dest, &is_managed)
+        .map_err(|e| format!("couldn't inspect {}: {e}", dest.display()))?
+    {
+        ManagedEntry::Missing => Ok(false),
+        ManagedEntry::Regular(_) | ManagedEntry::ManagedSymlink(_) => Ok(true),
+        ManagedEntry::ForeignSymlink(_) => Err(format!(
+            "{} is a symlink outside Mixtape; refusing to {verb} it",
+            dest.display()
+        )),
+        ManagedEntry::NonRegular => Err(format!(
+            "{} is not a regular file; refusing to {verb} it",
+            dest.display()
+        )),
     }
 }
 
@@ -1217,33 +1214,26 @@ fn apply_t3(env: &ThemeEnv, opts: ApplyOptions) -> Result<ApplyOutcome, String> 
     let themes_dir = userdata.join("themes");
     let settings_path = userdata.join("settings.json");
     let paths = Paths::new(&env.home);
-    let is_default_t3 = env.t3_home == env.home.join(".t3");
+    let (is_default_t3, mut record) = load_t3_record(env);
 
     // Pre-flight all paths & existing settings.json before creating or writing anything.
     let _ = reject_symlinks_along(anchor, &themes_dir, true)?;
     for (slug, _) in builtin_t3::THEMES {
         let dest = themes_dir.join(format!("{slug}.json"));
-        validate_t3_theme_dest(&themes_dir, &dest, &env.managed_roots)?;
+        let _ = check_t3_theme_dest(&themes_dir, &dest, &env.managed_roots, "modify")?;
     }
-    let existing_settings = if opts.install_only {
-        None
-    } else {
-        Some(read_settings_for_edit(anchor, &settings_path)?)
-    };
+    let existing_settings = (!opts.install_only)
+        .then(|| read_settings_for_edit(anchor, &settings_path))
+        .transpose()?;
 
     fs::create_dir_all(&themes_dir)
         .map_err(|e| format!("couldn't create {}: {e}", themes_dir.display()))?;
 
-    let mut record = if is_default_t3 {
-        read_themes_record(&env.home).1
-    } else {
-        BTreeMap::new()
-    };
     let mut files_written = Vec::new();
     for (slug, content) in builtin_t3::THEMES {
         let filename = format!("{slug}.json");
         let dest = themes_dir.join(&filename);
-        validate_t3_theme_dest(&themes_dir, &dest, &env.managed_roots)?;
+        let _ = check_t3_theme_dest(&themes_dir, &dest, &env.managed_roots, "modify")?;
         backup_custom_t3_theme(&paths, &dest, &filename, content.as_bytes(), &record)?;
         fsx::write_atomic(&dest, content.as_bytes(), Some(0o644))
             .map_err(|e| format!("couldn't write {}: {e}", dest.display()))?;
@@ -1266,26 +1256,15 @@ fn apply_t3(env: &ThemeEnv, opts: ApplyOptions) -> Result<ApplyOutcome, String> 
             ThemeMode::Dark => "dark",
         };
         let stamp = fresh_timestamp(&loaded.map);
-        loaded.map.insert(
-            "defaultTheme".to_owned(),
-            Value::String(builtin_t3::DUAL_SLUG.to_owned()),
-        );
-        loaded.map.insert(
-            "defaultAppearance".to_owned(),
-            Value::String(appearance.to_owned()),
-        );
-        loaded
-            .map
-            .insert("defaultThemeSetAt".to_owned(), Value::String(stamp.clone()));
-        loaded
-            .map
-            .insert("defaultAppearanceSetAt".to_owned(), Value::String(stamp));
-        settings_updated = write_settings_if_changed(
-            anchor,
-            &settings_path,
-            &loaded.map,
-            loaded.original.as_deref(),
-        )?;
+        for (k, v) in [
+            ("defaultTheme", builtin_t3::DUAL_SLUG),
+            ("defaultAppearance", appearance),
+            ("defaultThemeSetAt", stamp.as_str()),
+            ("defaultAppearanceSetAt", stamp.as_str()),
+        ] {
+            loaded.map.insert(k.to_owned(), Value::String(v.to_owned()));
+        }
+        settings_updated = loaded.save_if_changed(anchor, &settings_path)?;
     }
 
     Ok(ApplyOutcome {
@@ -1298,109 +1277,51 @@ fn apply_t3(env: &ThemeEnv, opts: ApplyOptions) -> Result<ApplyOutcome, String> 
     })
 }
 
-fn validate_t3_theme_dest(
-    themes_dir: &Path,
-    dest: &Path,
-    managed_roots: &[PathBuf],
-) -> Result<(), String> {
-    match fs::symlink_metadata(dest) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("couldn't inspect {}: {e}", dest.display())),
-        Ok(m) if m.file_type().is_symlink() => {
-            if is_legacy_managed_symlink(themes_dir, dest, managed_roots)? {
-                Ok(())
-            } else {
-                Err(format!(
-                    "{} is a symlink outside Mixtape; refusing to modify it",
-                    dest.display()
-                ))
-            }
-        }
-        Ok(m) if m.is_file() => Ok(()),
-        Ok(_) => Err(format!(
-            "{} is not a regular file; refusing to modify it",
-            dest.display()
-        )),
-    }
-}
-
 fn remove_t3(env: &ThemeEnv) -> Result<RemoveOutcome, String> {
     let anchor = safety_anchor(&env.home, &env.t3_home);
     let userdata = env.t3_userdata();
     let themes_dir = userdata.join("themes");
     let settings_path = userdata.join("settings.json");
-    let is_default_t3 = env.t3_home == env.home.join(".t3");
+    let (is_default_t3, mut record) = load_t3_record(env);
 
     let _ = reject_symlinks_along(anchor, &themes_dir, true)?;
 
-    let mut record: BTreeMap<String, String> = if is_default_t3 {
-        read_themes_record(&env.home).1
-    } else {
-        BTreeMap::new()
-    };
     let mut record_changed = false;
     let mut files_removed = Vec::new();
 
     for (slug, _) in builtin_t3::THEMES {
         let filename = format!("{slug}.json");
         let dest = themes_dir.join(&filename);
-        match fs::symlink_metadata(&dest) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("couldn't inspect {}: {e}", dest.display())),
-            Ok(m) if m.file_type().is_symlink() => {
-                if is_legacy_managed_symlink(&themes_dir, &dest, &env.managed_roots)? {
-                    fs::remove_file(&dest)
-                        .map_err(|e| format!("couldn't remove {}: {e}", dest.display()))?;
-                    files_removed.push(dest);
-                } else {
-                    return Err(format!(
-                        "{} is a symlink outside Mixtape; refusing to remove it",
-                        dest.display()
-                    ));
-                }
-            }
-            Ok(m) if m.is_file() => {
-                fs::remove_file(&dest)
-                    .map_err(|e| format!("couldn't remove {}: {e}", dest.display()))?;
-                files_removed.push(dest);
-            }
-            Ok(_) => {
-                return Err(format!(
-                    "{} is not a regular file; refusing to remove it",
-                    dest.display()
-                ));
-            }
+        if check_t3_theme_dest(&themes_dir, &dest, &env.managed_roots, "remove")? {
+            fs::remove_file(&dest)
+                .map_err(|e| format!("couldn't remove {}: {e}", dest.display()))?;
+            files_removed.push(dest);
         }
-        if record.remove(&filename).is_some() {
-            record_changed = true;
-        }
+        record_changed |= record.remove(&filename).is_some();
     }
-    if cleanup_legacy_t3_split_themes(env, &themes_dir, &mut record, &mut files_removed)? {
-        record_changed = true;
-    }
+    record_changed |=
+        cleanup_legacy_t3_split_themes(env, &themes_dir, &mut record, &mut files_removed)?;
     if record_changed && is_default_t3 {
         let _ = write_themes_record(&env.home, &record);
     }
 
     let mut settings_updated = false;
-    if reject_symlinks_along(anchor, &settings_path, false)? {
-        let mut loaded = read_settings_for_edit(anchor, &settings_path)?;
+    if let Some(mut loaded) = read_existing_settings(anchor, &settings_path)? {
         let is_mixtape = loaded
             .map
             .get("defaultTheme")
             .and_then(Value::as_str)
             .is_some_and(|s| s == builtin_t3::DUAL_SLUG || builtin_t3::is_legacy_split_slug(s));
         if is_mixtape {
-            loaded.map.remove("defaultTheme");
-            loaded.map.remove("defaultAppearance");
-            loaded.map.remove("defaultThemeSetAt");
-            loaded.map.remove("defaultAppearanceSetAt");
-            settings_updated = write_settings_if_changed(
-                anchor,
-                &settings_path,
-                &loaded.map,
-                loaded.original.as_deref(),
-            )?;
+            for k in [
+                "defaultTheme",
+                "defaultAppearance",
+                "defaultThemeSetAt",
+                "defaultAppearanceSetAt",
+            ] {
+                loaded.map.remove(k);
+            }
+            settings_updated = loaded.save_if_changed(anchor, &settings_path)?;
         }
     }
 
@@ -1417,7 +1338,7 @@ fn remove_t3(env: &ThemeEnv) -> Result<RemoveOutcome, String> {
 /// Uses `home` when `app_root` is inside `home`, otherwise `app_root` itself (so macOS
 /// system symlinks like `/var -> /private/var` above custom external dirs never false-fail,
 /// while `app_root` and every component inside it are still checked strictly).
-fn safety_anchor<'a>(home: &'a Path, app_root: &'a Path) -> &'a Path {
+pub(crate) fn safety_anchor<'a>(home: &'a Path, app_root: &'a Path) -> &'a Path {
     if app_root.strip_prefix(home).is_ok() {
         home
     } else {
@@ -1425,11 +1346,34 @@ fn safety_anchor<'a>(home: &'a Path, app_root: &'a Path) -> &'a Path {
     }
 }
 
-/// Checks `anchor` (if `anchor != target` and `anchor` is an app root, checks `anchor` too)
-/// and every existing component from `anchor` down to `target` with `symlink_metadata`.
-/// Returns `Ok(true)` if `target` exists with the expected kind, `Ok(false)` if `target`
-/// does not exist yet, or `Err` on any symlink or wrong file type.
-fn reject_symlinks_along(anchor: &Path, target: &Path, expect_dir: bool) -> Result<bool, String> {
+fn check_entry_kind(path: &Path, want_dir: bool) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("couldn't inspect {}: {e}", path.display())),
+        Ok(m) if m.file_type().is_symlink() => Err(format!(
+            "{} is a symlink; refusing to modify it",
+            path.display()
+        )),
+        Ok(m) if want_dir && !m.is_dir() => Err(format!(
+            "{} is not a directory; refusing to modify it",
+            path.display()
+        )),
+        Ok(m) if !want_dir && !m.is_file() => Err(format!(
+            "{} is not a regular file; refusing to modify it",
+            path.display()
+        )),
+        Ok(_) => Ok(true),
+    }
+}
+
+/// Checks `anchor` and every existing component from `anchor` down to `target` with
+/// `symlink_metadata`. Returns `Ok(true)` if `target` exists with the expected kind,
+/// `Ok(false)` if `target` does not exist yet, or `Err` on any symlink or wrong file type.
+pub(crate) fn reject_symlinks_along(
+    anchor: &Path,
+    target: &Path,
+    expect_dir: bool,
+) -> Result<bool, String> {
     let rel = target.strip_prefix(anchor).map_err(|_| {
         format!(
             "internal path error: {} is outside {}",
@@ -1438,60 +1382,14 @@ fn reject_symlinks_along(anchor: &Path, target: &Path, expect_dir: bool) -> Resu
         )
     })?;
     let mut cur = anchor.to_path_buf();
-    // Always verify `anchor` itself isn't a symlink if `anchor` is not a root/home prefix
-    // (checking symlink_metadata on `cur` is safe even on TempDir because TempDir itself
-    // is a real directory).
-    match fs::symlink_metadata(&cur) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(format!(
-                "{} is a symlink; refusing to modify it",
-                cur.display()
-            ));
-        }
-        Ok(m) if !m.is_dir() => {
-            return Err(format!(
-                "{} is not a directory; refusing to modify it",
-                cur.display()
-            ));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if rel.as_os_str().is_empty() {
-                return Ok(false);
-            }
-            return Ok(false);
-        }
-        Err(e) => return Err(format!("couldn't inspect {}: {e}", cur.display())),
+    if !check_entry_kind(&cur, true)? {
+        return Ok(false);
     }
-
     let comps: Vec<_> = rel.components().collect();
     for (idx, comp) in comps.iter().enumerate() {
         cur.push(comp);
-        let is_last = idx + 1 == comps.len();
-        match fs::symlink_metadata(&cur) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("couldn't inspect {}: {e}", cur.display())),
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(format!(
-                    "{} is a symlink; refusing to modify it",
-                    cur.display()
-                ));
-            }
-            Ok(m) => {
-                if !is_last || expect_dir {
-                    if !m.is_dir() {
-                        return Err(format!(
-                            "{} is not a directory; refusing to modify it",
-                            cur.display()
-                        ));
-                    }
-                } else if !m.is_file() {
-                    return Err(format!(
-                        "{} is not a regular file; refusing to modify it",
-                        cur.display()
-                    ));
-                }
-            }
+        if !check_entry_kind(&cur, idx + 1 < comps.len() || expect_dir)? {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -1502,9 +1400,35 @@ struct LoadedSettings {
     original: Option<Vec<u8>>,
 }
 
+impl LoadedSettings {
+    fn save_if_changed(&self, anchor: &Path, settings_path: &Path) -> Result<bool, String> {
+        let mut rendered = serde_json::to_vec_pretty(&Value::Object(self.map.clone()))
+            .map_err(|e| e.to_string())?;
+        rendered.push(b'\n');
+        if self.original.as_deref() == Some(rendered.as_slice()) {
+            return Ok(false);
+        }
+        if let Some(parent) = settings_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("couldn't create {}: {e}", parent.display()))?;
+        }
+        let _ = reject_symlinks_along(anchor, settings_path, false)?;
+        fsx::write_atomic(settings_path, &rendered, None)
+            .map_err(|e| format!("couldn't write {}: {e}", settings_path.display()))?;
+        Ok(true)
+    }
+}
+
+fn read_existing_settings(anchor: &Path, path: &Path) -> Result<Option<LoadedSettings>, String> {
+    if reject_symlinks_along(anchor, path, false)? {
+        read_settings_for_edit(anchor, path).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 fn read_settings_for_edit(anchor: &Path, settings_path: &Path) -> Result<LoadedSettings, String> {
-    let existed = reject_symlinks_along(anchor, settings_path, false)?;
-    if !existed {
+    if !reject_symlinks_along(anchor, settings_path, false)? {
         return Ok(LoadedSettings {
             map: Map::new(),
             original: None,
@@ -1532,28 +1456,6 @@ fn read_settings_for_edit(anchor: &Path, settings_path: &Path) -> Result<LoadedS
         map,
         original: Some(bytes),
     })
-}
-
-fn write_settings_if_changed(
-    anchor: &Path,
-    settings_path: &Path,
-    map: &Map<String, Value>,
-    original: Option<&[u8]>,
-) -> Result<bool, String> {
-    let mut rendered =
-        serde_json::to_vec_pretty(&Value::Object(map.clone())).map_err(|e| e.to_string())?;
-    rendered.push(b'\n');
-    if original == Some(rendered.as_slice()) {
-        return Ok(false);
-    }
-    if let Some(parent) = settings_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("couldn't create {}: {e}", parent.display()))?;
-    }
-    let _ = reject_symlinks_along(anchor, settings_path, false)?;
-    fsx::write_atomic(settings_path, &rendered, None)
-        .map_err(|e| format!("couldn't write {}: {e}", settings_path.display()))?;
-    Ok(true)
 }
 
 /// Formats `dur` (since Unix epoch) as RFC-3339 / ISO-8601 UTC with milliseconds:
@@ -1600,6 +1502,8 @@ fn fresh_timestamp(map: &Map<String, Value>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     fn is_strict_rrggbb(s: &str) -> bool {
@@ -2446,66 +2350,53 @@ mod tests {
         let home = tmp.path();
         let env = ThemeEnv::isolated(home);
         let outside = home.join("outside.json");
-        fs::write(&outside, "{}\n").unwrap();
-
-        // Herdr symlinked settings.json is refused.
-        fs::create_dir_all(&env.herdr_app_home).unwrap();
-        symlink(&outside, env.herdr_app_home.join("settings.json")).unwrap();
-        let err = apply_app(&env, ThemeApp::HerdrDesktop, ApplyOptions::default()).unwrap_err();
-        assert!(err.contains("symlink"), "{err}");
-
-        // Herdr symlinked themes/ dir is refused.
         let outside_dir = home.join("outside-dir");
+        fs::write(&outside, "{}\n").unwrap();
         fs::create_dir_all(&outside_dir).unwrap();
-        fs::remove_file(env.herdr_app_home.join("settings.json")).unwrap();
-        symlink(&outside_dir, env.herdr_app_home.join("themes")).unwrap();
-        let err = apply_app(&env, ThemeApp::HerdrDesktop, ApplyOptions::default()).unwrap_err();
-        assert!(err.contains("symlink"), "{err}");
-        fs::remove_file(env.herdr_app_home.join("themes")).unwrap();
+        fs::create_dir_all(&env.herdr_app_home).unwrap();
 
-        // Herdr symlinked layouts/, mods/, mods/mixtape/, shared.json, and layouts/.state/ are refused.
-        for link_rel in ["layouts", "mods"] {
-            let link = env.herdr_app_home.join(link_rel);
-            symlink(&outside_dir, &link).unwrap();
-            let err = apply_app(&env, ThemeApp::HerdrDesktop, ApplyOptions::default()).unwrap_err();
-            assert!(err.contains("symlink"), "{link_rel} apply: {err}");
-            let err = remove_app(&env, ThemeApp::HerdrDesktop).unwrap_err();
-            assert!(err.contains("symlink"), "{link_rel} remove: {err}");
-            fs::remove_file(&link).unwrap();
+        let assert_symlink_refused =
+            |link: &Path, target: &Path, app: ThemeApp, check_rem: bool| {
+                if let Some(parent) = link.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                symlink(target, link).unwrap();
+                let err = apply_app(&env, app, ApplyOptions::default()).unwrap_err();
+                assert!(err.contains("symlink"), "{} apply: {err}", link.display());
+                if check_rem {
+                    let err = remove_app(&env, app).unwrap_err();
+                    assert!(err.contains("symlink"), "{} remove: {err}", link.display());
+                }
+                fs::remove_file(link).unwrap();
+            };
+
+        for (rel, target, check_rem) in [
+            ("settings.json", &outside, false),
+            ("themes", &outside_dir, false),
+            ("layouts", &outside_dir, true),
+            ("mods", &outside_dir, true),
+            ("mods/mixtape", &outside_dir, true),
+            ("shared.json", &outside, true),
+        ] {
+            assert_symlink_refused(
+                &env.herdr_app_home.join(rel),
+                target,
+                ThemeApp::HerdrDesktop,
+                check_rem,
+            );
         }
-        fs::create_dir_all(env.herdr_app_home.join("mods")).unwrap();
-        symlink(&outside_dir, env.herdr_app_home.join("mods/mixtape")).unwrap();
-        let err = apply_app(&env, ThemeApp::HerdrDesktop, ApplyOptions::default()).unwrap_err();
-        assert!(err.contains("symlink"), "mods/mixtape apply: {err}");
-        let err = remove_app(&env, ThemeApp::HerdrDesktop).unwrap_err();
-        assert!(err.contains("symlink"), "mods/mixtape remove: {err}");
-        fs::remove_file(env.herdr_app_home.join("mods/mixtape")).unwrap();
-
-        symlink(&outside, env.herdr_app_home.join("shared.json")).unwrap();
-        let err = apply_app(&env, ThemeApp::HerdrDesktop, ApplyOptions::default()).unwrap_err();
-        assert!(err.contains("symlink"), "shared.json apply: {err}");
-        let err = remove_app(&env, ThemeApp::HerdrDesktop).unwrap_err();
-        assert!(err.contains("symlink"), "shared.json remove: {err}");
-        fs::remove_file(env.herdr_app_home.join("shared.json")).unwrap();
-
         fs::create_dir_all(env.herdr_app_home.join("layouts")).unwrap();
-        symlink(&outside_dir, env.herdr_app_home.join("layouts/.state")).unwrap();
+        let state_link = env.herdr_app_home.join("layouts/.state");
+        symlink(&outside_dir, &state_link).unwrap();
         let err = remove_app(&env, ThemeApp::HerdrDesktop).unwrap_err();
         assert!(err.contains("symlink"), "layouts/.state remove: {err}");
-        fs::remove_file(env.herdr_app_home.join("layouts/.state")).unwrap();
+        fs::remove_file(&state_link).unwrap();
 
-        // T3 symlinked settings.json is refused.
         let userdata = env.t3_userdata();
         fs::create_dir_all(userdata.join("themes")).unwrap();
-        symlink(&outside, userdata.join("settings.json")).unwrap();
-        let err = apply_app(&env, ThemeApp::T3, ApplyOptions::default()).unwrap_err();
-        assert!(err.contains("symlink"), "{err}");
-
-        // T3 foreign symlink inside themes/ is refused.
-        fs::remove_file(userdata.join("settings.json")).unwrap();
-        symlink(&outside, userdata.join("themes/mixtape.json")).unwrap();
-        let err = apply_app(&env, ThemeApp::T3, ApplyOptions::default()).unwrap_err();
-        assert!(err.contains("symlink"), "{err}");
+        for rel in ["settings.json", "themes/mixtape.json"] {
+            assert_symlink_refused(&userdata.join(rel), &outside, ThemeApp::T3, false);
+        }
     }
 
     #[test]
