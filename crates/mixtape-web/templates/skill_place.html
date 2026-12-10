@@ -37,32 +37,44 @@
     {% endfor %}
   </ul>
   {% endif %}
-  <details class="use-in">
-    <summary class="button-plain">Use in…</summary>
-    <form method="post" action="{{ p.action }}/use" class="use-form"{% if p.send %} data-send-on-save{% endif %} data-optimistic data-refresh="place-{{ p.dom }} foot-{{ p.dom }}"{% if p.use_mode == "project" %} data-follow{% endif %}>
+  <div class="place-actions">
+    <details class="use-in">
+      <summary class="button-plain">Use in…</summary>
+      <form method="post" action="{{ p.action }}/use" class="use-form"{% if p.send %} data-send-on-save{% endif %} data-optimistic data-refresh="place-{{ p.dom }} foot-{{ p.dom }}"{% if p.use_mode == "project" %} data-follow{% endif %}>
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <input type="hidden" name="back" value="{{ p.back }}">
+        <input type="hidden" name="scope" value="{{ p.scope }}">
+        <fieldset{% if !p.can_change() %} disabled{% endif %}>
+          <legend>Use {{ p.name }}</legend>
+          {% if let Some(c) = p.current %}
+          <label class="use-choice"><input type="radio" name="use" value="project" data-follow{% if p.use_mode == "project" %} checked{% endif %}> This project only <span class="mono muted">{{ c }}</span></label>
+          <input type="hidden" name="project" value="{{ c }}">
+          {% else if !p.projects.is_empty() %}
+          <span class="use-choice"><label><input type="radio" name="use" value="project" data-follow> One project only</label>
+            <label class="sr" for="use-project-{{ p.dom }}">Which project</label>
+            <select id="use-project-{{ p.dom }}" name="project">{% for c in p.projects %}<option value="{{ c.name }}">{{ c.name }}</option>{% endfor %}</select></span>
+          {% endif %}
+          <label class="use-choice"><input type="radio" name="use" value="global"{% if p.use_mode == "global" %} checked{% endif %}> Globally</label>
+          {% if !p.projects.is_empty() %}
+          <label class="use-choice"><input type="radio" name="use" value="only"{% if p.use_mode == "only" %} checked{% endif %}> Only these projects</label>
+          <ul class="use-projects">
+            {% for c in p.projects %}<li><label><input type="checkbox" name="projects" value="{{ c.name }}"{% if c.checked %} checked{% endif %}> {{ c.name }}</label></li>{% endfor %}
+          </ul>
+          {% endif %}
+        </fieldset>
+        <button class="button-ink" type="submit"{% if !p.can_change() %} disabled{% endif %}>Apply</button>
+      </form>
+    </details>
+    {% if p.use_mode == "project" && p.can_change() %}
+    <form method="post" action="/skills/bulk" class="place-move">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
-      <input type="hidden" name="back" value="{{ p.back }}">
-      <input type="hidden" name="scope" value="{{ p.scope }}">
-      <fieldset{% if !p.can_change() %} disabled{% endif %}>
-        <legend>Use {{ p.name }}</legend>
-        {% if let Some(c) = p.current %}
-        <label class="use-choice"><input type="radio" name="use" value="project" data-follow{% if p.use_mode == "project" %} checked{% endif %}> This project only <span class="mono muted">{{ c }}</span></label>
-        <input type="hidden" name="project" value="{{ c }}">
-        {% else if !p.projects.is_empty() %}
-        <span class="use-choice"><label><input type="radio" name="use" value="project" data-follow> One project only</label>
-          <label class="sr" for="use-project-{{ p.dom }}">Which project</label>
-          <select id="use-project-{{ p.dom }}" name="project">{% for c in p.projects %}<option value="{{ c.name }}">{{ c.name }}</option>{% endfor %}</select></span>
-        {% endif %}
-        <label class="use-choice"><input type="radio" name="use" value="global"{% if p.use_mode == "global" %} checked{% endif %}> Globally</label>
-        {% if !p.projects.is_empty() %}
-        <label class="use-choice"><input type="radio" name="use" value="only"{% if p.use_mode == "only" %} checked{% endif %}> Only these projects</label>
-        <ul class="use-projects">
-          {% for c in p.projects %}<li><label><input type="checkbox" name="projects" value="{{ c.name }}"{% if c.checked %} checked{% endif %}> {{ c.name }}</label></li>{% endfor %}
-        </ul>
-        {% endif %}
-      </fieldset>
-      <button class="button-ink" type="submit"{% if !p.can_change() %} disabled{% endif %}>Apply</button>
+      <input type="hidden" name="back" value="{{ p.move_back }}">
+      <input type="hidden" name="action" value="move">
+      <input type="hidden" name="to" value="private">
+      <input type="hidden" name="s" value="{{ p.key }}">
+      <button class="button-plain" type="submit">Move to Global</button>
     </form>
-  </details>
+    {% endif %}
+  </div>
   {% if p.can_sign_in() %}<p class="place-none"><a href="{{ p.signin }}">Sign in</a> to change who gets it.</p>{% endif %}
 </div>

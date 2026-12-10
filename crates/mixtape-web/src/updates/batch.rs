@@ -697,7 +697,7 @@ impl Updates {
         let now = now.to_owned();
         let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let mut lock_file =
-                lock::read_or_fresh(&path, LockKind::Global).map_err(|e| e.to_string())?;
+                lock::read_global_lock_for_write(&path).map_err(|e| e.to_string())?;
             if !lock_file.writable() {
                 return Err(format!(
                     "global lock version {} is newer than supported",

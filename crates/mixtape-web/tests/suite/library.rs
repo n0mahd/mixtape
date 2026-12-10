@@ -1568,3 +1568,305 @@ async fn home_agent_cleanup_tip_renders_only_when_signed_in_with_review_items() 
         "clean Home must omit the agent cleanup callout and script: {clean_body}"
     );
 }
+
+#[tokio::test]
+async fn project_group_and_drawer_offer_move_to_global_and_global_never_does() {
+    let hub = hub();
+
+    let proj_page = get(&hub, "/skills?scope=shop").await;
+    assert_eq!(proj_page.status, StatusCode::OK);
+    assert!(
+        proj_page
+            .body
+            .contains(r#"aria-label="Move every skill from acme/shop-tools to Global""#)
+    );
+    assert!(
+        !proj_page
+            .body
+            .contains(r#"aria-label="Move every skill from acme/tools to Global""#)
+    );
+
+    let all_page = get(&hub, "/skills?scope=all").await;
+    assert_eq!(all_page.status, StatusCode::OK);
+    assert!(
+        all_page
+            .body
+            .contains(r#"aria-label="Move every skill from acme/shop-tools to Global""#)
+    );
+    assert!(
+        !all_page
+            .body
+            .contains(r#"aria-label="Move every skill from acme/tools to Global""#)
+    );
+
+    let global_page = get(&hub, "/skills?scope=global").await;
+    assert_eq!(global_page.status, StatusCode::OK);
+    assert!(!global_page.body.contains("Move to Global"));
+
+    let signed_out = send(
+        &hub,
+        Request::get("/skills?scope=shop")
+            .header("tailscale-user-login", LOGIN)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(signed_out.status, StatusCode::OK);
+    assert!(!signed_out.body.contains("Move to Global"));
+
+    let proj_drawer = get(&hub, "/skills/shop/stock/drawer?scope=shop").await;
+    assert_eq!(proj_drawer.status, StatusCode::OK);
+    assert!(proj_drawer.body.contains(r#"class="place-actions""#));
+    assert!(proj_drawer.body.contains("Move to Global"));
+    assert!(proj_drawer.body.contains(r#"name="s" value="shop/stock""#));
+    assert!(
+        proj_drawer
+            .body
+            .contains(r#"name="back" value="/skills?scope=shop""#)
+    );
+
+    let global_drawer = get(&hub, "/skills/private/pdf/drawer?scope=global").await;
+    assert_eq!(global_drawer.status, StatusCode::OK);
+    assert!(!global_drawer.body.contains("Move to Global"));
+}
+
+#[tokio::test]
+async fn detail_page_move_to_global_returns_to_global_and_never_404s() {
+    let hub = hub();
+    let detail = get(&hub, "/skills/shop/stock").await;
+    assert_eq!(detail.status, StatusCode::OK);
+    assert!(detail.body.contains("Move to Global"));
+    assert!(detail.body.contains(r#"name="s" value="shop/stock""#));
+    assert!(
+        detail
+            .body
+            .contains(r#"name="back" value="/skills?scope=global""#)
+    );
+
+    let ask = post(
+        &hub,
+        "/skills/bulk",
+        &[
+            ("action", "move"),
+            ("to", "private"),
+            ("s", "shop/stock"),
+            ("back", "/skills?scope=global"),
+        ],
+    )
+    .await;
+    assert_eq!(ask.status, StatusCode::SEE_OTHER);
+    assert!(ask.location.starts_with("/skills/confirm?"));
+    let confirm = get(&hub, &ask.location).await;
+    assert_eq!(confirm.status, StatusCode::OK);
+    assert!(confirm.body.contains("Move 1 skill to Global?"));
+
+    let done = post(
+        &hub,
+        "/skills/bulk",
+        &[
+            ("action", "move"),
+            ("to", "private"),
+            ("s", "shop/stock"),
+            ("back", "/skills?scope=global"),
+            ("confirmed", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(
+        done.location.starts_with("/skills?scope=global"),
+        "{}",
+        done.location
+    );
+    let landed = get(&hub, &done.location).await;
+    assert_eq!(landed.status, StatusCode::OK);
+    assert!(landed.body.contains("stock"));
+}
+
+fn hub_with_outside_global_lock() -> Hub {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().to_path_buf();
+    let knowledge = home.join("Knowledge");
+    repo(
+        &knowledge,
+        &[
+            ("AGENTS.md", "# Rules\n"),
+            (
+                "skills/keep/SKILL.md",
+                "---\nname: keep\ndescription: Keeps things\n---\nBody\n",
+            ),
+        ],
+    );
+    let shop = home.join("Projects/shop");
+    let shop_lock = r#"{
+  "version": 1,
+  "skills": {
+    "orders": {
+      "source": "acme/shop-tools",
+      "sourceType": "github",
+      "skillPath": "skills/orders/SKILL.md",
+      "computedHash": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    "stock": {
+      "source": "acme/shop-tools",
+      "sourceType": "github",
+      "skillPath": "skills/stock/SKILL.md",
+      "computedHash": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  }
+}
+"#;
+    repo(
+        &shop,
+        &[
+            ("AGENTS.md", "# Shop\n"),
+            (
+                ".agents/skills/stock/SKILL.md",
+                "---\nname: stock\ndescription: Count stock\n---\nBody\n",
+            ),
+            (
+                ".agents/skills/orders/SKILL.md",
+                "---\nname: orders\ndescription: Track orders\n---\nBody\n",
+            ),
+            ("skills-lock.json", shop_lock),
+        ],
+    );
+    let outside_lock = home.join(".agents/.skill-lock.json");
+    write(
+        &outside_lock,
+        "{\n  \"version\": 3,\n  \"skills\": {\n    \"keep\": {\n      \"source\": \"acme/existing\",\n      \"sourceType\": \"github\",\n      \"sourceUrl\": \"https://github.com/acme/existing.git\",\n      \"skillFolderHash\": \"\"\n    }\n  },\n  \"dismissed\": {}\n}",
+    );
+    let sources = Sources {
+        home: home.clone(),
+        knowledge: knowledge.clone(),
+        public_skills: None,
+        projects: vec![Project {
+            name: Slug::new("shop").unwrap(),
+            root: shop.clone(),
+        }],
+    };
+    let writer = Writer::open(
+        ORIGIN,
+        &home.join("state"),
+        std::time::Duration::from_mins(30),
+    )
+    .unwrap();
+    let cookie = writer.auth.sign_in("test-key", None);
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::COOKIE,
+        format!("{COOKIE}={cookie}").parse().unwrap(),
+    );
+    let csrf = writer.auth.session(&h).unwrap().csrf;
+    let app = serve::hub(
+        AppState::new(sources, "test-hub", Vec::new(), Some(writer))
+            .with_github_stand_in("http://127.0.0.1:9", outside_lock.clone()),
+        LOGIN,
+    );
+    Hub {
+        _tmp: tmp,
+        home,
+        knowledge,
+        shop,
+        global_lock: outside_lock,
+        app,
+        cookie,
+        csrf,
+    }
+}
+
+#[tokio::test]
+async fn moving_project_group_to_global_carries_outside_global_lock_atomically() {
+    let hub = hub_with_outside_global_lock();
+    let outside_lock = hub.global_lock.clone();
+
+    let confirm = get(
+        &hub,
+        "/skills/confirm?action=move&s=shop%2Fstock&s=shop%2Forders&to=private&back=%2Fskills%3Fscope%3Dshop",
+    )
+    .await;
+    assert_eq!(confirm.status, StatusCode::OK);
+    assert!(confirm.body.contains("Move 2 skills to Global?"));
+    assert!(
+        confirm
+            .body
+            .contains("The skills CLI&#39;s record of stock (from acme/shop-tools):")
+            && confirm
+                .body
+                .contains("The skills CLI&#39;s record of orders (from acme/shop-tools):"),
+        "{}",
+        confirm.body
+    );
+    assert!(!confirm.body.contains("Mixtape changes neither lock"));
+
+    // Failed git commit leaves outside global lock untouched.
+    fs::write(hub.shop.join(".agents/skills/stock/SKILL.md"), "dirty\n").unwrap();
+    let before_lock = fs::read_to_string(&outside_lock).unwrap();
+    let failed = post(
+        &hub,
+        "/skills/bulk",
+        &[
+            ("action", "move"),
+            ("to", "private"),
+            ("s", "shop/stock"),
+            ("s", "shop/orders"),
+            ("back", "/skills?scope=shop"),
+            ("confirmed", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(failed.status, StatusCode::CONFLICT);
+    assert_eq!(fs::read_to_string(&outside_lock).unwrap(), before_lock);
+    git(
+        &hub.shop,
+        &["checkout", "--", ".agents/skills/stock/SKILL.md"],
+    );
+
+    let (k0, s0) = (commits(&hub.knowledge), commits(&hub.shop));
+    let done = post(
+        &hub,
+        "/skills/bulk",
+        &[
+            ("action", "move"),
+            ("to", "private"),
+            ("s", "shop/stock"),
+            ("s", "shop/orders"),
+            ("back", "/skills?scope=shop"),
+            ("confirmed", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert_eq!(commits(&hub.knowledge), k0 + 1);
+    assert_eq!(commits(&hub.shop), s0 + 1);
+    assert!(hub.knowledge.join("skills/stock/SKILL.md").exists());
+    assert!(hub.knowledge.join("skills/orders/SKILL.md").exists());
+    assert!(!hub.shop.join(".agents/skills/stock").exists());
+    assert!(!hub.shop.join(".agents/skills/orders").exists());
+    assert_eq!(git(&hub.knowledge, &["status", "--porcelain"]), "");
+    assert_eq!(git(&hub.shop, &["status", "--porcelain"]), "");
+
+    let project_lock = fs::read_to_string(hub.shop.join("skills-lock.json")).unwrap();
+    assert!(!project_lock.contains("\"stock\""), "{project_lock}");
+    assert!(!project_lock.contains("\"orders\""), "{project_lock}");
+
+    let global_lock_after = fs::read_to_string(&outside_lock).unwrap();
+    assert!(
+        global_lock_after.contains("\"keep\""),
+        "{global_lock_after}"
+    );
+    assert!(
+        global_lock_after.contains("\"stock\"")
+            && global_lock_after.contains("\"orders\"")
+            && global_lock_after.contains("https://github.com/acme/shop-tools.git"),
+        "{global_lock_after}"
+    );
+
+    let global_view = get(&hub, "/skills?scope=global").await;
+    assert_eq!(global_view.status, StatusCode::OK);
+    assert!(
+        global_view.body.contains("From acme/shop-tools"),
+        "moved skills must immediately group under From acme/shop-tools in Global"
+    );
+    assert!(global_view.body.contains("From acme/existing"));
+}

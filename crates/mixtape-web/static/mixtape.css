@@ -1018,6 +1018,9 @@ fieldset.choice-row > legend { float: left; padding: 0; margin-right: 12px; }
 .toggle-why { margin: 0; padding-left: 10px; border-left: 2px solid var(--accent); font-size: 12.5px; color: var(--ink-soft); }
 .toggle-why.warn { border-left-color: var(--problem); color: var(--problem); }
 
+.place-actions { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; }
+.place-move { margin: 0; }
+.place-move .button-plain { min-height: 30px; padding: 5px 12px; }
 .use-in { align-self: flex-start; max-width: 100%; }
 .use-in > summary { list-style: none; min-height: 30px; padding: 5px 12px; }
 .use-in > summary::-webkit-details-marker { display: none; }
@@ -1355,7 +1358,9 @@ form.row.static { margin: 0; }
   .row-switch { top: 2px; height: 32px; }
   .toggle-item .toggle { width: 100%; }
   .toggle-item .switch-track { margin-left: auto; }
-  .use-in { align-self: stretch; }
+  .place-actions { align-self: stretch; }
+  .use-in[open] { flex: 1 1 100%; }
+  .group-head .switches { margin-left: 0; }
   .hook-body { margin-left: 14px; }
   .hook-check .row.static { flex-wrap: wrap; row-gap: 2px; }
   .hook-check .row-meta { order: 3; flex-basis: 100%; white-space: normal; }

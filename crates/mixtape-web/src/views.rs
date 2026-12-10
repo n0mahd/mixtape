@@ -1025,6 +1025,12 @@ impl SkillSection {
     pub fn in_mixtape(&self) -> bool {
         self.id != "outside"
     }
+
+    /// Whether this section lists a project's own skills (not Global or Outside Mixtape).
+    #[must_use]
+    pub fn is_project(&self) -> bool {
+        self.in_mixtape() && self.id != "global"
+    }
 }
 
 #[derive(Debug)]

@@ -67,6 +67,7 @@ By default, every Global skill is available to every installed agent. Exceptions
 
 - **Turn a skill off for specific agents:** Mixtape chooses the smallest set of skill folders that reaches only the wanted agents, and writes per-agent off switches (in Claude Code's `settings.json`, Codex's `config.toml`, OpenCode's `opencode.jsonc`, Pi's `settings.json`, Gemini CLI's `settings.json`, or Copilot CLI's `settings.json`) when a shared folder overlaps.
 - **Limit a Global skill to specific projects:** restrict a Global skill to named projects (`only_projects`); `mxtp` links it into those checkouts under your `project_roots` and records the link in `.git/info/exclude` so `git status` stays clean.
+- **Move project skills to Global:** open a project skill's drawer (or detail page) and click **Move to Global**, or click **Move to Global** on a project's `From owner/repo` group header to move the entire GitHub group at once after a confirmation preview. Mixtape moves the skill folders into your knowledge repo, removes them from the project repo, and carries their GitHub tracking records from `<project>/skills-lock.json` into your global `.skill-lock.json`.
 
 ```sh
 # Turn off a skill for one agent
