@@ -311,12 +311,135 @@ fn is_regular_file_no_symlinks(root: &Path, rel: &[&str]) -> bool {
     false
 }
 
+const MAX_THEME_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Checks `anchor` and every existing path component down to `target` with `symlink_metadata`.
+/// Returns `Ok(true)` if `target` exists as a regular non-symlink file, `Ok(false)` if any
+/// component does not exist yet (with no symlinks above it), or `Err(())` on any symlink or
+/// wrong file type.
+fn check_regular_file_along(anchor: &Path, target: &Path) -> Result<bool, ()> {
+    let rel = target.strip_prefix(anchor).map_err(|_| ())?;
+    match std::fs::symlink_metadata(anchor) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Err(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(()),
+    }
+    let mut cur = anchor.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        let is_last = idx + 1 == comps.len();
+        match std::fs::symlink_metadata(&cur) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(()),
+            Ok(m) if m.file_type().is_symlink() => return Err(()),
+            Ok(m) => {
+                if is_last {
+                    if !m.is_file() {
+                        return Err(());
+                    }
+                } else if !m.is_dir() {
+                    return Err(());
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn read_json_object_ro(
+    anchor: &Path,
+    path: &Path,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    if check_regular_file_along(anchor, path) != Ok(true) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.len() > MAX_THEME_SETTINGS_BYTES {
+        return None;
+    }
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.as_object().cloned())
+}
+
+fn read_herdr_fallback_status(home: &Path, herdr_base: &Path, detected: bool) -> AppThemeStatus {
+    let anchor = if herdr_base.strip_prefix(home).is_ok() {
+        home
+    } else {
+        herdr_base
+    };
+    let required = [
+        herdr_base.join("themes/mixtape-light.json"),
+        herdr_base.join("themes/mixtape-dark.json"),
+        herdr_base.join("layouts/mixtape.json"),
+        herdr_base.join("mods/mixtape/mod.json"),
+        herdr_base.join("mods/mixtape/main.js"),
+    ];
+    let installed = required
+        .iter()
+        .all(|p| check_regular_file_along(anchor, p) == Ok(true));
+
+    let shared_path = herdr_base.join("shared.json");
+    let layout_ok = match check_regular_file_along(anchor, &shared_path) {
+        Ok(false) => true,
+        Ok(true) => {
+            read_json_object_ro(anchor, &shared_path).is_some_and(|m| match m.get("layout") {
+                None => true,
+                Some(serde_json::Value::String(s)) => s == "mixtape",
+                Some(_) => false,
+            })
+        }
+        Err(()) => false,
+    };
+
+    let settings = read_json_object_ro(anchor, &herdr_base.join("settings.json"));
+    let (active, mode) = if installed && layout_ok {
+        match settings.as_ref().and_then(|m| m.get("theme")) {
+            Some(serde_json::Value::Object(t))
+                if t.get("light").and_then(serde_json::Value::as_str) == Some("mixtape-light")
+                    && t.get("dark").and_then(serde_json::Value::as_str)
+                        == Some("mixtape-dark") =>
+            {
+                let appearance = settings
+                    .as_ref()
+                    .and_then(|m| m.get("appearance"))
+                    .and_then(serde_json::Value::as_str);
+                let mode = match appearance {
+                    Some("light") => "light",
+                    Some("dark") => "dark",
+                    _ => "auto",
+                };
+                (true, Some(mode.to_owned()))
+            }
+            Some(serde_json::Value::String(s)) if s == "mixtape-light" => {
+                (true, Some("light".to_owned()))
+            }
+            Some(serde_json::Value::String(s)) if s == "mixtape-dark" => {
+                (true, Some("dark".to_owned()))
+            }
+            _ => (false, None),
+        }
+    } else {
+        (false, None)
+    };
+
+    AppThemeStatus {
+        detected,
+        installed,
+        active,
+        mode,
+    }
+}
+
 fn read_t3_fallback_status(t3_base: &Path, detected: bool) -> AppThemeStatus {
-    const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
     let installed = is_regular_file_no_symlinks(t3_base, &["userdata", "themes", "mixtape.json"]);
     let settings_path = t3_base.join("userdata/settings.json");
     let settings = if is_regular_file_no_symlinks(t3_base, &["userdata", "settings.json"])
-        && std::fs::symlink_metadata(&settings_path).is_ok_and(|m| m.len() <= MAX_SETTINGS_BYTES)
+        && std::fs::symlink_metadata(&settings_path)
+            .is_ok_and(|m| m.len() <= MAX_THEME_SETTINGS_BYTES)
     {
         std::fs::read(&settings_path)
             .ok()
@@ -382,7 +505,13 @@ impl AppThemesStatus {
     /// `mxtp themes status --json`. Never creates directories or writes files.
     #[must_use]
     pub fn fallback_detect(home: &Path) -> Self {
-        let herdr_home = std::env::var_os("HERDR_APP_HOME");
+        let herdr_home = std::env::var_os("HERDR_APP_HOME")
+            .filter(|v| !v.is_empty() && Path::new(v).is_absolute())
+            .or_else(|| {
+                std::env::var_os("XDG_CONFIG_HOME")
+                    .filter(|v| !v.is_empty() && Path::new(v).is_absolute())
+                    .map(|xdg| PathBuf::from(xdg).join("herdr-app").into_os_string())
+            });
         let t3_home = std::env::var_os("T3CODE_HOME");
         let herdr_on_path = crate::process::find_on_path("herdr-app").is_some();
         let mac_bundles = [
@@ -406,6 +535,9 @@ impl AppThemesStatus {
         herdr_on_path: bool,
         mac_app_bundles: &[PathBuf],
     ) -> Self {
+        let herdr_base = herdr_app_home
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| home.join(".config/herdr-app"), PathBuf::from);
         let herdr_detected = herdr_on_path
             || env_dir_exists(herdr_app_home, None)
             || path_exists_readonly(&home.join(".config/herdr-app"))
@@ -419,12 +551,7 @@ impl AppThemesStatus {
             || path_exists_readonly(&home.join(".t3/userdata"))
             || path_exists_readonly(&home.join(".t3"));
         Self {
-            herdr_desktop: AppThemeStatus {
-                detected: herdr_detected,
-                installed: false,
-                active: false,
-                mode: None,
-            },
+            herdr_desktop: read_herdr_fallback_status(home, &herdr_base, herdr_detected),
             t3: read_t3_fallback_status(&t3_base, t3_detected),
         }
     }
@@ -1283,5 +1410,66 @@ project_roots = ["~/Projects"]
         assert!(!symlinked.t3.installed);
         assert!(!symlinked.t3.active);
         assert!(symlinked.t3.mode.is_none());
+    }
+
+    #[test]
+    fn herdr_fallback_status_tracks_full_look_shared_layout_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let herdr = home.join(".config/herdr-app");
+        write(&herdr.join("themes/mixtape-light.json"), "{}\n");
+        write(&herdr.join("themes/mixtape-dark.json"), "{}\n");
+        write(
+            &herdr.join("settings.json"),
+            r#"{"theme":{"light":"mixtape-light","dark":"mixtape-dark"},"appearance":"dark"}"#,
+        );
+
+        // v1 flat themes alone (missing layouts/mixtape.json and mods/mixtape/*) are NOT installed.
+        let v1 = AppThemesStatus::fallback_detect_with(home, None, None, false, &[]).herdr_desktop;
+        assert!(v1.detected);
+        assert!(!v1.installed);
+        assert!(!v1.active);
+        assert!(v1.mode.is_none());
+
+        // Complete Mixtape Look + shared.json layout = "mixtape" => installed & active ("dark").
+        write(&herdr.join("layouts/mixtape.json"), "{}\n");
+        write(&herdr.join("mods/mixtape/mod.json"), "{}\n");
+        write(&herdr.join("mods/mixtape/main.js"), "//\n");
+        write(&herdr.join("shared.json"), r#"{"layout":"mixtape"}"#);
+        let full =
+            AppThemesStatus::fallback_detect_with(home, None, None, false, &[]).herdr_desktop;
+        assert!(full.detected);
+        assert!(full.installed);
+        assert!(full.active);
+        assert_eq!(full.mode.as_deref(), Some("dark"));
+
+        // Explicit non-Mixtape layout in shared.json must honestly report active = false.
+        write(&herdr.join("shared.json"), r#"{"layout":"main"}"#);
+        let other_layout =
+            AppThemesStatus::fallback_detect_with(home, None, None, false, &[]).herdr_desktop;
+        assert!(other_layout.installed);
+        assert!(!other_layout.active);
+        assert!(other_layout.mode.is_none());
+
+        // Symlinked shared.json fails closed (active = false).
+        let outside = home.join("outside.json");
+        std::fs::write(&outside, r#"{"layout":"mixtape"}"#).unwrap();
+        std::fs::remove_file(herdr.join("shared.json")).unwrap();
+        std::os::unix::fs::symlink(&outside, herdr.join("shared.json")).unwrap();
+        let symlink_shared =
+            AppThemesStatus::fallback_detect_with(home, None, None, false, &[]).herdr_desktop;
+        assert!(symlink_shared.installed);
+        assert!(!symlink_shared.active);
+        assert!(symlink_shared.mode.is_none());
+
+        // Symlinked layouts/mixtape.json fails closed (installed = false, active = false).
+        std::fs::remove_file(herdr.join("shared.json")).unwrap();
+        std::fs::remove_file(herdr.join("layouts/mixtape.json")).unwrap();
+        std::os::unix::fs::symlink(&outside, herdr.join("layouts/mixtape.json")).unwrap();
+        let symlink_layout =
+            AppThemesStatus::fallback_detect_with(home, None, None, false, &[]).herdr_desktop;
+        assert!(!symlink_layout.installed);
+        assert!(!symlink_layout.active);
+        assert!(symlink_layout.mode.is_none());
     }
 }

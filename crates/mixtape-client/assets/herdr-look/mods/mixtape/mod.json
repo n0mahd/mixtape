@@ -1,0 +1,7 @@
+{
+  "id": "mixtape",
+  "name": "Mixtape",
+  "version": "0.1.0",
+  "entry": "main.js",
+  "place": "none"
+}

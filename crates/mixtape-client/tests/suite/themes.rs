@@ -13,23 +13,25 @@ use crate::common::{Key, World, snapshot};
 use mixtape_client::builtin_t3;
 use mixtape_client::config::Paths;
 use mixtape_client::themes::{
-    ApplyOptions, HERDR_DARK_JSON, HERDR_DARK_SLUG, HERDR_LIGHT_JSON, HERDR_LIGHT_SLUG, ThemeApp,
+    ApplyOptions, HERDR_DARK_JSON, HERDR_DARK_SLUG, HERDR_LAYOUT_JSON, HERDR_LIGHT_JSON,
+    HERDR_LIGHT_SLUG, HERDR_MOD_MAIN_JS, HERDR_MOD_MANIFEST_JSON, HERDR_MOD_PREVIEW_SVG, ThemeApp,
     ThemeEnv, ThemeMode, ThemesStatus, apply_app, collect_status, remove_app, run_cli,
 };
 use serde_json::Value;
 
 #[test]
-fn herdr_live_socket_invokes_herdr_app_for_both_light_and_dark_themes() {
+fn herdr_live_socket_switches_layout_before_applying_themes_and_before_removing() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let mut env = ThemeEnv::isolated(home);
 
-    // Fake `herdr-app` binary that records its invocations to a log file.
+    // Fake `herdr-app` binary that records its invocations and verifies layout files still exist
+    // whenever `layout.switch` runs.
     let bin_dir = home.join(".local/bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let log_file = home.join("herdr-calls.log");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+        "#!/bin/sh\nif [ \"$1\" = \"do\" ] && [ \"$2\" = \"layout.switch\" ]; then\n  test -f \"$HERDR_APP_HOME/layouts/mixtape.json\" || exit 42\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
         log_file.display()
     );
     let bin_path = bin_dir.join("herdr-app");
@@ -42,6 +44,7 @@ fn herdr_live_socket_invokes_herdr_app_for_both_light_and_dark_themes() {
     fs::write(env.herdr_app_home.join("herdr-app.sock"), "").unwrap();
 
     let out = apply_app(&env, ThemeApp::HerdrDesktop, ApplyOptions::default()).unwrap();
+    assert_eq!(out.files_written.len(), 6);
     assert!(out.settings_updated);
     assert!(out.live_notified);
 
@@ -50,6 +53,7 @@ fn herdr_live_socket_invokes_herdr_app_for_both_light_and_dark_themes() {
     assert_eq!(
         lines,
         vec![
+            "do layout.switch --name mixtape",
             "do app.theme --name mixtape-light",
             "do app.theme --name mixtape-dark",
         ]
@@ -62,6 +66,41 @@ fn herdr_live_socket_invokes_herdr_app_for_both_light_and_dark_themes() {
         fs::read_to_string(env.herdr_app_home.join("themes/mixtape-dark.json")).unwrap(),
         HERDR_DARK_JSON
     );
+    assert_eq!(
+        fs::read_to_string(env.herdr_app_home.join("layouts/mixtape.json")).unwrap(),
+        HERDR_LAYOUT_JSON
+    );
+    assert_eq!(
+        fs::read_to_string(env.herdr_app_home.join("mods/mixtape/mod.json")).unwrap(),
+        HERDR_MOD_MANIFEST_JSON
+    );
+    assert_eq!(
+        fs::read_to_string(env.herdr_app_home.join("mods/mixtape/main.js")).unwrap(),
+        HERDR_MOD_MAIN_JS
+    );
+    assert_eq!(
+        fs::read_to_string(env.herdr_app_home.join("mods/mixtape/preview.svg")).unwrap(),
+        HERDR_MOD_PREVIEW_SVG
+    );
+    assert!(
+        !env.herdr_app_home.join("themes/mixtape.json").exists(),
+        "must NEVER create themes/mixtape.json alongside layouts/mixtape.json"
+    );
+
+    // Live remove switches back to `main` BEFORE deleting layouts/mixtape.json (enforced by fake script).
+    let state_file = env.herdr_app_home.join("layouts/.state/mixtape.json");
+    fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+    fs::write(&state_file, "{}\n").unwrap();
+    let rem = remove_app(&env, ThemeApp::HerdrDesktop).unwrap();
+    assert_eq!(rem.files_removed.len(), 7);
+    let logged_after = fs::read_to_string(&log_file).unwrap();
+    assert_eq!(
+        logged_after.lines().last(),
+        Some("do layout.switch --name main")
+    );
+    assert!(!env.herdr_app_home.join("layouts/mixtape.json").exists());
+    assert!(!state_file.exists());
+    assert!(!env.herdr_app_home.join("mods/mixtape").exists());
 }
 
 #[test]
