@@ -9,7 +9,7 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 root="$(mktemp -d)"
-trap 'rm -rf "$root"' EXIT
+trap 'rc=$?; rm -rf "$root"; exit "$rc"' EXIT
 real_git="$(command -v git)"
 failures=0
 
@@ -185,7 +185,7 @@ refuses() { # case, phrase, world args, -- env args
   local leave=()
   while (($#)) && [[ "$1" != -- ]]; do leave+=("$1") && shift; done
   (($#)) && shift
-  world "$case_name" "${leave[@]}"
+  world "$case_name" ${leave[@]+"${leave[@]}"}
   run "$@"
   check "exits non-zero" failed
   check "says: $phrase" says "$phrase"
@@ -323,8 +323,8 @@ run_install() { # extra_env... -- extra_install_args...
   status=0
   out="$(env -i HOME="$home" PATH="$bin" USER=tester STUB_LOG="$log" \
     XDG_STATE_HOME="$w/state" XDG_RUNTIME_DIR="$w/run" XDG_CONFIG_HOME="$home/.config" \
-    GIT_CONFIG_NOSYSTEM=1 CARGO_TARGET_DIR="$w/target" "${env_args[@]}" \
-    bash "$repo/deploy/install.sh" "${install_args[@]}" https://hub.example.ts.net:7443 </dev/null 2>&1)" || status=$?
+    GIT_CONFIG_NOSYSTEM=1 CARGO_TARGET_DIR="$w/target" ${env_args[@]+"${env_args[@]}"} \
+    bash "$repo/deploy/install.sh" ${install_args[@]+"${install_args[@]}"} https://hub.example.ts.net:7443 </dev/null 2>&1)" || status=$?
 }
 
 run_get() { # [shell_cmd] env_args...

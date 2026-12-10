@@ -48,7 +48,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::config::{Config, State as ClientState};
-use crate::{daemon, fsx, gateway, last, mcp_proxy};
+use crate::{daemon, gateway, last, mcp_proxy};
 
 use super::{DesktopOpenConfig, OverlayState};
 
@@ -1629,12 +1629,15 @@ fn default_desktop_open_config(home: &Path) -> DesktopOpenConfig {
 fn find_desktop_binary(cfg: &DesktopOpenConfig) -> Option<PathBuf> {
     cfg.binary_candidates
         .iter()
-        .find(|cand| fsx::is_executable(cand))
+        .find(|cand| crate::fsx::is_executable(cand))
         .cloned()
         .or_else(|| {
             cfg.search_path
                 .then(|| {
-                    fsx::find_in_path_env("mixtape-desktop", std::env::var_os("PATH").as_deref())
+                    crate::fsx::find_in_path_env(
+                        "mixtape-desktop",
+                        std::env::var_os("PATH").as_deref(),
+                    )
                 })
                 .flatten()
         })
