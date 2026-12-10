@@ -12,59 +12,49 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value};
 
 use super::{McpEntry, McpRender, shape, stdio_object};
-use crate::{Change, FormatError};
+use crate::FormatError;
+use crate::json::{finish_keep_empty, parse_object, recorded_names, set_recorded_names};
 
 /// Mixtape's own key: the names of the servers Mixtape wrote.
 const RECORD: &str = "mixtape:mcpServers";
 const KEY: &str = "mcpServers";
 
-fn parse(current: Option<&[u8]>) -> Result<Map<String, Value>, FormatError> {
-    match current {
-        Some(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
-            match serde_json::from_slice(bytes)? {
-                Value::Object(map) => Ok(map),
-                _ => Err(shape("the top level", "an object")),
-            }
-        }
-        _ => Ok(Map::new()),
-    }
-}
-
-fn recorded(doc: &Map<String, Value>) -> Result<BTreeSet<String>, FormatError> {
-    match doc.get(RECORD) {
-        None => Ok(BTreeSet::new()),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|v| v.as_str().map(str::to_owned))
-            .collect::<Option<_>>()
-            .ok_or_else(|| shape(RECORD, "a list of server names")),
-        Some(_) => Err(shape(RECORD, "a list of server names")),
-    }
-}
-
-pub(super) fn render(
+/// Shared strict-JSON `mcpServers` reconciler used by Pi/Antigravity (recorded under
+/// `mixtape:mcpServers`) and T3 Code (zero foreign keys, tracked via `Known` fingerprints).
+pub(super) fn reconcile_servers(
     current: Option<&[u8]>,
-    servers: &[McpEntry],
+    servers: &[&McpEntry],
     leave: &BTreeSet<String>,
+    record_key: Option<&str>,
+    is_ours: impl Fn(&str, &Value, &BTreeSet<String>) -> bool,
+    adopt_existing: impl Fn(&str, &Value, &McpEntry) -> bool,
+    to_value: impl Fn(&McpEntry) -> Value,
 ) -> Result<McpRender, FormatError> {
-    let original = parse(current)?;
+    let original = parse_object(current)?;
     let mut doc = original.clone();
     let mut entries = match doc.get(KEY) {
         None => Map::new(),
         Some(Value::Object(m)) => m.clone(),
         Some(_) => return Err(shape(KEY, "an object")),
     };
-    let ours: BTreeSet<String> = recorded(&doc)?
-        .into_iter()
-        .filter(|n| entries.contains_key(n))
+    let recorded = match record_key {
+        Some(rec) => recorded_names(&doc, rec, "a list of server names")?,
+        None => BTreeSet::new(),
+    };
+    let ours: BTreeSet<String> = entries
+        .iter()
+        .filter(|(k, v)| is_ours(k, v, &recorded))
+        .map(|(k, _)| k.clone())
         .collect();
     let had_ours = !ours.is_empty();
 
     let mut kept = BTreeSet::new();
     for name in &ours {
         if let Some(s) = servers.iter().find(|s| s.name.as_str() == name) {
-            // Inserting over an existing key keeps its place.
-            entries.insert(name.clone(), stdio_object(s, false));
+            let want = to_value(s);
+            if entries.get(name) != Some(&want) {
+                entries.insert(name.clone(), want);
+            }
             kept.insert(name.clone());
         } else if leave.contains(name) {
             kept.insert(name.clone());
@@ -78,10 +68,18 @@ pub(super) fn render(
         if ours.contains(name) {
             continue;
         }
-        if entries.contains_key(name) {
-            hand_made.push(name.to_owned());
+        if let Some(existing) = entries.get(name) {
+            if adopt_existing(name, existing, s) {
+                let want = to_value(s);
+                if existing != &want {
+                    entries.insert(name.to_owned(), want);
+                }
+                kept.insert(name.to_owned());
+            } else {
+                hand_made.push(name.to_owned());
+            }
         } else {
-            entries.insert(name.to_owned(), stdio_object(s, false));
+            entries.insert(name.to_owned(), to_value(s));
             kept.insert(name.to_owned());
         }
     }
@@ -91,31 +89,54 @@ pub(super) fn render(
     } else {
         doc.shift_remove(KEY);
     }
-    if kept.is_empty() {
-        doc.shift_remove(RECORD);
-    } else {
-        let list = kept.into_iter().map(Value::String).collect();
-        doc.insert(RECORD.into(), Value::Array(list));
+    if let Some(rec) = record_key {
+        set_recorded_names(&mut doc, rec, &kept);
     }
 
-    let change = if doc == original {
-        Change::Unchanged
-    } else {
-        let mut bytes = serde_json::to_vec_pretty(&doc)?;
-        bytes.push(b'\n');
-        Change::Write(bytes)
-    };
+    let change = finish_keep_empty(&original, &doc)?;
     Ok(McpRender { change, hand_made })
 }
 
-pub(super) fn managed(bytes: &[u8]) -> Vec<String> {
-    let Ok(doc) = parse(Some(bytes)) else {
+/// Lists the Mixtape-managed server names in a strict-JSON `mcpServers` file.
+pub(super) fn managed_servers(
+    bytes: &[u8],
+    record_key: Option<&str>,
+    is_ours: impl Fn(&str, &Value, &BTreeSet<String>) -> bool,
+) -> Vec<String> {
+    let Ok(doc) = parse_object(Some(bytes)) else {
         return Vec::new();
     };
-    let entries = doc.get(KEY).and_then(Value::as_object);
-    recorded(&doc)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|n| entries.is_some_and(|e| e.contains_key(n)))
+    let Some(entries) = doc.get(KEY).and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let recorded = match record_key {
+        Some(rec) => recorded_names(&doc, rec, "a list of server names").unwrap_or_default(),
+        None => BTreeSet::new(),
+    };
+    entries
+        .iter()
+        .filter(|(k, v)| is_ours(k, v, &recorded))
+        .map(|(k, _)| k.clone())
         .collect()
+}
+
+pub(super) fn render(
+    current: Option<&[u8]>,
+    servers: &[McpEntry],
+    leave: &BTreeSet<String>,
+) -> Result<McpRender, FormatError> {
+    let desired: Vec<&McpEntry> = servers.iter().collect();
+    reconcile_servers(
+        current,
+        &desired,
+        leave,
+        Some(RECORD),
+        |name, _, rec| rec.contains(name),
+        |_, _, _| false,
+        |s| stdio_object(s, false),
+    )
+}
+
+pub(super) fn managed(bytes: &[u8]) -> Vec<String> {
+    managed_servers(bytes, Some(RECORD), |name, _, rec| rec.contains(name))
 }

@@ -365,29 +365,14 @@ impl BlobId {
     /// # Errors
     /// Not 64 hex digits.
     pub fn parse(s: &str) -> Result<Self, NameError> {
-        let b = s.as_bytes();
-        if b.len() != 64 {
-            return Err(bad("A content hash is 64 hex digits."));
-        }
-        let mut out = [0u8; 32];
-        for (i, pair) in b.chunks(2).enumerate() {
-            let hex = |c: u8| (c as char).to_digit(16);
-            let (Some(hi), Some(lo)) = (hex(pair[0]), hex(pair[1])) else {
-                return Err(bad("A content hash is 64 hex digits."));
-            };
-            out[i] = u8::try_from(hi * 16 + lo).unwrap_or(0);
-        }
-        Ok(Self(out))
+        crate::hex::hex_decode_32(s)
+            .map(Self)
+            .ok_or_else(|| bad("A content hash is 64 hex digits."))
     }
 
     #[must_use]
     pub fn hex(&self) -> String {
-        use fmt::Write as _;
-        let mut s = String::with_capacity(64);
-        for b in self.0 {
-            let _ = write!(s, "{b:02x}");
-        }
-        s
+        crate::hex::hex_encode(&self.0)
     }
 }
 
@@ -835,29 +820,16 @@ macro_rules! hex_array {
             use serde::{Deserialize, Deserializer, Serializer};
 
             pub fn serialize<S: Serializer>(v: &[u8; $n], s: S) -> Result<S::Ok, S::Error> {
-                use std::fmt::Write as _;
-                let mut out = String::with_capacity($n * 2);
-                for b in v {
-                    let _ = write!(out, "{b:02x}");
-                }
-                s.serialize_str(&out)
+                s.serialize_str(&crate::hex::hex_encode(v))
             }
 
             pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; $n], D::Error> {
                 let s = String::deserialize(d)?;
-                let b = s.as_bytes();
-                if b.len() != $n * 2 {
+                if s.len() != $n * 2 {
                     return Err(serde::de::Error::custom("wrong length"));
                 }
-                let mut out = [0u8; $n];
-                for (i, pair) in b.chunks(2).enumerate() {
-                    let hex = |c: u8| (c as char).to_digit(16);
-                    match (hex(pair[0]), hex(pair[1])) {
-                        (Some(hi), Some(lo)) => out[i] = u8::try_from(hi * 16 + lo).unwrap_or(0),
-                        _ => return Err(serde::de::Error::custom("not hex")),
-                    }
-                }
-                Ok(out)
+                crate::hex::hex_decode_array::<$n>(&s)
+                    .ok_or_else(|| serde::de::Error::custom("not hex"))
             }
         }
     };

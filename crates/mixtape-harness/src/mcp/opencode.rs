@@ -11,8 +11,12 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value as Json};
 
-use super::{McpEntry, McpRender, shape};
-use crate::jsonc::{self, Member, NewMember, Object, indent_unit};
+use super::McpEntry;
+use super::McpRender;
+use crate::jsonc::{
+    self, Member, NewMember, Object, append_at_object_path, child_object, load_or_skeleton,
+    mixtape_note, prune_empty_path, quoted, root_object,
+};
 use crate::switches::OPENCODE_SKELETON;
 use crate::{Change, FormatError};
 
@@ -21,10 +25,6 @@ const SKELETON: &str = "// Mixtape made this file for the OpenCode settings it m
 and deletes it once nothing else is in it.\n{\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n";
 
 const KEY: &str = "mcp";
-
-fn note(name: &str) -> String {
-    format!("// mixtape:{name}")
-}
 
 /// The member's text Mixtape writes for `s`: one line.
 fn body(s: &McpEntry) -> String {
@@ -35,7 +35,7 @@ fn body(s: &McpEntry) -> String {
             "headers": { "Authorization": format!("Bearer {{file:{}}}", g.token_file) },
             "enabled": true,
         });
-        return format!("{}: {o}", Json::from(s.name.as_str()));
+        return format!("{}: {o}", quoted(s.name.as_str()));
     }
     let mut o = Map::new();
     o.insert("type".into(), "local".into());
@@ -53,31 +53,15 @@ fn body(s: &McpEntry) -> String {
         o.insert("environment".into(), Json::Object(env));
     }
     o.insert("enabled".into(), true.into());
-    format!("{}: {}", Json::from(s.name.as_str()), Json::Object(o))
+    format!("{}: {}", quoted(s.name.as_str()), Json::Object(o))
 }
 
 fn is_ours(text: &str, m: &Member) -> bool {
-    m.value.as_object().is_some() && m.note(text) == Some(note(&m.key).as_str())
+    m.value.as_object().is_some() && m.note(text) == Some(mixtape_note(&m.key).as_str())
 }
 
-/// The root object and, if present, `mcp` with its member index.
-type Located<'v> = (&'v Object, Option<(usize, &'v Object)>);
-
-fn locate(root: &jsonc::Value) -> Result<Located<'_>, FormatError> {
-    let root = root
-        .as_object()
-        .ok_or_else(|| shape("the top level", "an object"))?;
-    let mcp = root
-        .position(KEY)
-        .map(|i| {
-            root.members[i]
-                .value
-                .as_object()
-                .map(|o| (i, o))
-                .ok_or_else(|| shape(KEY, "an object"))
-        })
-        .transpose()?;
-    Ok((root, mcp))
+fn mcp_of(parsed: &jsonc::Value) -> Result<Option<(usize, &Object)>, FormatError> {
+    child_object(root_object(parsed)?, KEY, KEY)
 }
 
 /// Removes the first Mixtape entry that shouldn't stay as it is. False when there is none.
@@ -87,8 +71,7 @@ fn remove_one(
     leave: &BTreeSet<String>,
 ) -> Result<bool, FormatError> {
     let parsed = jsonc::parse(text)?;
-    let (_, mcp) = locate(&parsed)?;
-    let Some((_, mcp)) = mcp else {
+    let Some((_, mcp)) = mcp_of(&parsed)? else {
         return Ok(false);
     };
     let mut seen = BTreeSet::new();
@@ -116,67 +99,32 @@ pub(super) fn render(
     servers: &[McpEntry],
     leave: &BTreeSet<String>,
 ) -> Result<McpRender, FormatError> {
-    let original = match current {
-        Some(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
-            std::str::from_utf8(bytes)?.to_owned()
-        }
-        _ => SKELETON.to_owned(),
-    };
+    let original = load_or_skeleton(current, SKELETON)?;
     let mut text = original.clone();
     let mut removed = false;
     while remove_one(&mut text, servers, leave)? {
         removed = true;
     }
     if removed {
-        let parsed = jsonc::parse(&text)?;
-        if let (root, Some((i, mcp))) = locate(&parsed)?
-            && mcp.is_bare(&text)
-        {
-            text = jsonc::remove_member(&text, root, i);
-        }
+        prune_empty_path(&mut text, &[KEY])?;
     }
 
     let parsed = jsonc::parse(&text)?;
-    let (root, mcp) = locate(&parsed)?;
+    let mcp = mcp_of(&parsed)?;
     let mut hand_made = Vec::new();
     let mut missing = Vec::new();
     for s in servers {
         match mcp.and_then(|(_, o)| o.get(s.name.as_str())) {
             Some(m) if is_ours(&text, m) => {}
             Some(_) => hand_made.push(s.name.as_str().to_owned()),
-            None => missing.push(s),
+            None => missing.push(NewMember {
+                body: body(s),
+                note: Some(mixtape_note(s.name.as_str())),
+            }),
         }
     }
     if !missing.is_empty() {
-        text = if let Some((_, o)) = mcp {
-            let items: Vec<NewMember> = missing
-                .iter()
-                .map(|s| NewMember {
-                    body: body(s),
-                    note: Some(note(s.name.as_str())),
-                })
-                .collect();
-            jsonc::append_members(&text, o, &items)
-        } else {
-            let unit = indent_unit(&text);
-            let lines: Vec<String> = missing
-                .iter()
-                .enumerate()
-                .map(|(k, s)| {
-                    let comma = if k + 1 < missing.len() { "," } else { "" };
-                    format!("{unit}{}{comma} {}", body(s), note(s.name.as_str()))
-                })
-                .collect();
-            let member = format!("\"{KEY}\": {{\n{}\n}}", lines.join("\n"));
-            jsonc::append_members(
-                &text,
-                root,
-                &[NewMember {
-                    body: member,
-                    note: None,
-                }],
-            )
-        };
+        text = append_at_object_path(&text, &[KEY], &missing)?;
     }
 
     let change = if text == original {
@@ -190,13 +138,13 @@ pub(super) fn render(
 }
 
 fn names(bytes: &[u8], only_ours: bool) -> Vec<String> {
-    let Some(text) = std::str::from_utf8(bytes).ok() else {
+    let Ok(text) = std::str::from_utf8(bytes) else {
         return Vec::new();
     };
     let Ok(parsed) = jsonc::parse(text) else {
         return Vec::new();
     };
-    let Ok((_, Some((_, mcp)))) = locate(&parsed) else {
+    let Ok(Some((_, mcp))) = mcp_of(&parsed) else {
         return Vec::new();
     };
     mcp.members

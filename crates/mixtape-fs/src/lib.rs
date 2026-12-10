@@ -24,6 +24,7 @@ mod paths;
 pub mod project_links;
 pub mod read_cache;
 pub mod review;
+pub mod safe_path;
 pub mod skill_files;
 pub mod skill_folder;
 pub mod subagents;
@@ -33,3 +34,10 @@ pub(crate) mod test_util;
 pub use catalog::{load_catalog, load_catalog_with, parse_skill_frontmatter};
 pub use harness::{scan_harnesses, scan_projects};
 pub use paths::{Project, Sources, discover_projects};
+
+/// Computes the lowercase 64-character hexadecimal SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    mixtape_core::hex::hex_encode(&Sha256::digest(bytes))
+}

@@ -52,7 +52,7 @@ use std::path::PathBuf;
 use mixtape_core::kernel::{HarnessKind, Slug};
 use serde_json::{Map, Value};
 
-use crate::change::shape;
+use crate::json::{recorded_names, set_recorded_names};
 use crate::placement::Reach;
 use crate::{Change, FormatError};
 
@@ -203,25 +203,12 @@ pub fn render_switches(
 
 /// The names Mixtape recorded under `key` (its own top-level list in a JSON file).
 fn recorded(doc: &Map<String, Value>, key: &str) -> Result<BTreeSet<String>, FormatError> {
-    match doc.get(key) {
-        None => Ok(BTreeSet::new()),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|v| v.as_str().map(str::to_owned))
-            .collect::<Option<_>>()
-            .ok_or_else(|| shape(key, "a list of skill names")),
-        Some(_) => Err(shape(key, "a list of skill names")),
-    }
+    recorded_names(doc, key, "a list of skill names")
 }
 
 /// Stores Mixtape's list under `key`, or drops the key when the list is empty.
 fn record(doc: &mut Map<String, Value>, key: &str, names: &BTreeSet<String>) {
-    if names.is_empty() {
-        doc.shift_remove(key);
-    } else {
-        let list = names.iter().cloned().map(Value::String).collect();
-        doc.insert(key.to_owned(), Value::Array(list));
-    }
+    set_recorded_names(doc, key, names);
 }
 
 #[cfg(test)]

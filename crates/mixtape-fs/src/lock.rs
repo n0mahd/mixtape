@@ -202,19 +202,15 @@ impl Record {
             LockKind::Global => self
                 .skill_folder_hash
                 .as_ref()
-                .filter(|h| is_hex(h, 40))
+                .filter(|h| mixtape_core::hex::is_hex(h, 40))
                 .map(|h| Baseline::Tree(h.clone())),
             LockKind::Project => self
                 .computed_hash
                 .as_ref()
-                .filter(|h| is_hex(h, 64))
+                .filter(|h| mixtape_core::hex::is_hex(h, 64))
                 .map(|h| Baseline::Content(h.clone())),
         }
     }
-}
-
-fn is_hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A GitHub account name: letters, digits and hyphens (and the underscore of managed
@@ -862,16 +858,6 @@ pub fn is_ignored_path(path: &str) -> bool {
     SKIPPED_FILES.contains(&name) || parts.iter().any(|p| SKIPPED_DIRS.contains(p))
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-            use std::fmt::Write as _;
-            let _ = write!(s, "{b:02x}");
-            s
-        })
-}
-
 fn object_sha(kind: &str, body: &[u8]) -> [u8; 20] {
     let mut h = sha1::Sha1::new();
     h.update(format!("{kind} {}\0", body.len()).as_bytes());
@@ -882,7 +868,7 @@ fn object_sha(kind: &str, body: &[u8]) -> [u8; 20] {
 /// What git names these bytes as a file (its blob SHA).
 #[must_use]
 pub fn git_blob_sha(bytes: &[u8]) -> String {
-    hex(&object_sha("blob", bytes))
+    mixtape_core::hex::hex_encode(&object_sha("blob", bytes))
 }
 
 /// One entry of a folder by its git blob SHA.
@@ -947,7 +933,7 @@ pub fn git_tree_sha(items: &[TreeItem]) -> String {
         }
         node.insert(name, Node::Item(item));
     }
-    hex(&object_sha("tree", &encode(&root)))
+    mixtape_core::hex::hex_encode(&object_sha("tree", &encode(&root)))
 }
 
 /// Whether [`computed_hash`] leaves this path out: it is under a `.git` or
@@ -972,7 +958,7 @@ pub fn computed_hash(files: &[(&str, &[u8])]) -> String {
         sha2::Digest::update(&mut h, p.as_bytes());
         sha2::Digest::update(&mut h, bytes);
     }
-    hex(&sha2::Digest::finalize(h))
+    mixtape_core::hex::hex_encode(&sha2::Digest::finalize(h))
 }
 
 /// ICU's root collation for ASCII, as `localeCompare` without a locale applies it:

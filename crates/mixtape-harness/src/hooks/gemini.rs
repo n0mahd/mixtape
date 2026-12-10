@@ -14,9 +14,12 @@ use std::collections::BTreeSet;
 use mixtape_core::catalog::HookEvent;
 use serde_json::{Map, Value};
 
-use super::{ManagedHook, command_for, managed_name};
+use super::{ManagedHook, command_for, handler_name, handler_with_timeout, matcher_group};
 use crate::change::{Change, FormatError, shape};
-use crate::jsonc::{self, Member, NewMember, Object, indent_unit};
+use crate::jsonc::{
+    self, Member, NewMember, Object, child_object, finish_blank_or_bare, indent_unit,
+    load_or_empty, pretty, prune_empty_path, quoted, root_object,
+};
 
 /// Gemini CLI's name for a Mixtape event, as its `hooks migrate --from-claude` maps
 /// Claude Code's.
@@ -71,43 +74,13 @@ pub fn gemini_matcher(matcher: &str) -> String {
 }
 
 fn group(hook: &ManagedHook) -> Value {
-    let mut h = Map::new();
-    h.insert("type".into(), "command".into());
-    h.insert("command".into(), command_for(hook).into());
-    if let Some(t) = hook.timeout {
-        h.insert("timeout".into(), (u64::from(t) * 1000).into());
-    }
-    let mut g = Map::new();
-    if let Some(m) = &hook.matcher {
-        g.insert("matcher".into(), gemini_matcher(m).into());
-    }
-    g.insert("hooks".into(), Value::Array(vec![Value::Object(h)]));
-    Value::Object(g)
-}
-
-fn handler_name(h: &Value) -> Option<&str> {
-    h.get("command")
-        .and_then(Value::as_str)
-        .and_then(managed_name)
-}
-
-fn root_of(parsed: &jsonc::Value) -> Result<&Object, FormatError> {
-    parsed
-        .as_object()
-        .ok_or_else(|| shape("the top level", "an object"))
+    let h = handler_with_timeout(command_for(hook), hook.timeout.map(|t| u64::from(t) * 1000));
+    matcher_group(hook.matcher.as_deref().map(gemini_matcher), h)
 }
 
 /// `hooks`, checked for shape: its index in the root and the object.
 fn hooks_of(root: &Object) -> Result<Option<(usize, &Object)>, FormatError> {
-    root.position("hooks")
-        .map(|i| {
-            root.members[i]
-                .value
-                .as_object()
-                .map(|o| (i, o))
-                .ok_or_else(|| shape("hooks", "an object"))
-        })
-        .transpose()
+    child_object(root, "hooks", "hooks")
 }
 
 fn event_list(m: &Member) -> Result<&Object, FormatError> {
@@ -178,8 +151,12 @@ fn next_edit(
 
 fn apply(text: &str, edit: &Edit) -> Result<String, FormatError> {
     let parsed = jsonc::parse(text)?;
-    let root = root_of(&parsed)?;
-    let (h, hooks) = hooks_of(root)?.expect("an edit implies hooks");
+    let root = root_object(&parsed)?;
+    let (_, hooks) = hooks_of(root)?.expect("an edit implies hooks");
+    let event_key = match *edit {
+        Edit::Group { event, .. } => Some(hooks.members[event].key.clone()),
+        Edit::Handler { .. } => None,
+    };
     let mut out = match *edit {
         Edit::Group { event, item } => {
             let list = event_list(&hooks.members[event])?;
@@ -203,43 +180,16 @@ fn apply(text: &str, edit: &Edit) -> Result<String, FormatError> {
         }
     };
     // An event list, then `hooks`, that Mixtape's removal left empty goes.
-    if let Edit::Group { event, .. } = *edit {
-        let parsed = jsonc::parse(&out)?;
-        let root = root_of(&parsed)?;
-        if let Some((_, hooks)) = hooks_of(root)? {
-            let list = event_list(&hooks.members[event])?;
-            if list.is_bare(&out) {
-                out = jsonc::remove_member(&out, hooks, event);
-                let parsed = jsonc::parse(&out)?;
-                let root = root_of(&parsed)?;
-                if let Some((_, hooks)) = hooks_of(root)?
-                    && hooks.is_bare(&out)
-                {
-                    out = jsonc::remove_member(&out, root, h);
-                }
-            }
-        }
+    if let Some(ev) = event_key {
+        prune_empty_path(&mut out, &["hooks", &ev])?;
     }
     Ok(out)
 }
 
-/// `value` as JSON lines indented from column 0 by `unit`.
-fn pretty(value: &Value, unit: &str) -> String {
-    let two = serde_json::to_string_pretty(value).expect("a JSON value serialises");
-    two.lines()
-        .map(|l| {
-            let body = l.trim_start_matches(' ');
-            format!("{}{body}", unit.repeat((l.len() - body.len()) / 2))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn add(text: &str, event: &str, group: &Value) -> Result<String, FormatError> {
     let parsed = jsonc::parse(text)?;
-    let root = root_of(&parsed)?;
+    let root = root_object(&parsed)?;
     let unit = indent_unit(text);
-    let quoted = |s: &str| Value::from(s).to_string();
     let Some((_, hooks)) = hooks_of(root)? else {
         let mut events = Map::new();
         events.insert(event.to_owned(), Value::Array(vec![group.clone()]));
@@ -287,18 +237,7 @@ pub fn gemini_settings(
     current: Option<&[u8]>,
     desired: &[ManagedHook],
 ) -> Result<Change, FormatError> {
-    let original = match current {
-        Some(bytes) => std::str::from_utf8(bytes)
-            .map_err(|_| shape("the file", "UTF-8 text"))?
-            .to_owned(),
-        None => String::new(),
-    };
-    let blank = original.trim().is_empty();
-    let mut text = if blank {
-        "{}\n".to_owned()
-    } else {
-        original.clone()
-    };
+    let (original, mut text, blank) = load_or_empty(current)?;
     let wanted: Vec<(&'static str, Value)> = desired
         .iter()
         .filter_map(|h| Some((gemini_event(h.event)?, group(h))))
@@ -307,7 +246,7 @@ pub fn gemini_settings(
     let mut kept = BTreeSet::new();
     loop {
         let parsed = jsonc::parse(&text)?;
-        let root = root_of(&parsed)?;
+        let root = root_object(&parsed)?;
         let Some((_, hooks)) = hooks_of(root)? else {
             kept.clear();
             break;
@@ -323,15 +262,7 @@ pub fn gemini_settings(
         }
     }
 
-    let parsed = jsonc::parse(&text)?;
-    let bare = root_of(&parsed)?.is_bare(&text);
-    if (blank && bare) || text == original {
-        return Ok(Change::Unchanged);
-    }
-    if bare {
-        return Ok(Change::Remove);
-    }
-    Ok(Change::Write(text.into_bytes()))
+    finish_blank_or_bare(&original, text, blank)
 }
 
 #[cfg(test)]

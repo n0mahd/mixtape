@@ -24,8 +24,10 @@ use tokio::sync::{mpsc, watch};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::tunnel_ws::{
-    BODY_CHUNK_SIZE, ConnectError, ReqHead, ResHead, TunnelFrame, WsEvent, connect_websocket,
-    filter_request_headers, filter_response_headers, is_valid_subdomain, validate_tunnel_token,
+    BODY_CHUNK_SIZE, ConnectError, ReqHead, ResHead, TunnelFrame, WRITER_SHUTDOWN_GRACE,
+    WS_OUTBOX_CAP, WsEvent, WsOutbound, close_and_shutdown_writer, connect_websocket,
+    filter_request_headers, filter_response_headers, is_valid_subdomain, send_frame, send_rst,
+    spawn_ws_writer, try_send_rst, validate_tunnel_token,
 };
 
 /// Maximum token file size accepted (8 KiB).
@@ -34,8 +36,6 @@ const MAX_TOKEN_FILE_BYTES: u64 = 8 * 1024;
 const MAX_CONCURRENT_STREAMS: usize = 128;
 /// Maximum forwarded request body size accepted over the tunnel (64 MiB).
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
-/// Outbound frame queue depth for WebSocket writes.
-const WS_OUTBOX_CAP: usize = 256;
 /// Per-stream request body chunk buffer depth.
 const STREAM_BODY_CAP: usize = 16;
 /// Maximum time to wait for the local hub to send response headers.
@@ -436,7 +436,7 @@ pub async fn run_relay_once(
     local_addr: SocketAddr,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), ConnectError> {
-    let (mut ws_rx, mut ws_tx) = connect_websocket(relay_url, subdomain, token).await?;
+    let (mut ws_rx, ws_tx) = connect_websocket(relay_url, subdomain, token).await?;
     tracing::info!(
         "connected to relay {} as subdomain {subdomain:?}",
         relay_url
@@ -449,22 +449,7 @@ pub async fn run_relay_once(
         .build()
         .map_err(|e| ConnectError::Transport(format!("local proxy client error: {e}")))?;
 
-    let (out_tx, mut out_rx) = mpsc::channel::<WsOutbound>(WS_OUTBOX_CAP);
-    let writer_task = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            let res = match msg {
-                WsOutbound::Binary(bytes) => ws_tx.write_binary(&bytes).await,
-                WsOutbound::Pong(payload) => ws_tx.write_pong(&payload).await,
-                WsOutbound::Close => {
-                    let _ = ws_tx.write_close().await;
-                    break;
-                }
-            };
-            if res.is_err() {
-                break;
-            }
-        }
-    });
+    let (out_tx, writer_task) = spawn_ws_writer(ws_tx, WS_OUTBOX_CAP);
 
     let local_addr = normalize_local_addr(local_addr);
     let base_local = Arc::new(format!("http://{local_addr}"));
@@ -514,32 +499,8 @@ pub async fn run_relay_once(
     for (_, stream) in active.drain() {
         stream.task.abort();
     }
-    close_and_shutdown_writer(out_tx, writer_task, Duration::from_secs(2), send_close).await;
+    close_and_shutdown_writer(out_tx, writer_task, WRITER_SHUTDOWN_GRACE, send_close).await;
     disconnect_reason
-}
-
-/// Best-effort close frame via `try_send` (so a full outbox never hangs shutdown) and
-/// bounded graceful writer drain, aborting the writer task if the TCP socket is stalled.
-async fn close_and_shutdown_writer(
-    out_tx: mpsc::Sender<WsOutbound>,
-    mut writer_task: tokio::task::JoinHandle<()>,
-    grace: Duration,
-    send_close: bool,
-) {
-    if send_close {
-        let _ = out_tx.try_send(WsOutbound::Close);
-    }
-    drop(out_tx);
-    if tokio::time::timeout(grace, &mut writer_task).await.is_err() {
-        writer_task.abort();
-        let _ = writer_task.await;
-    }
-}
-
-enum WsOutbound {
-    Binary(Vec<u8>),
-    Pong(Vec<u8>),
-    Close,
 }
 
 struct ActiveStream {
@@ -558,23 +519,6 @@ impl<T> futures_util::Stream for ReceiverStream<T> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         self.0.poll_recv(cx)
-    }
-}
-
-async fn send_frame(out_tx: &mpsc::Sender<WsOutbound>, frame: &TunnelFrame) {
-    if let Ok(encoded) = frame.encode() {
-        let _ = out_tx.send(WsOutbound::Binary(encoded)).await;
-    }
-}
-
-fn try_send_rst(out_tx: &mpsc::Sender<WsOutbound>, id: u32, reason: &str) {
-    if let Ok(encoded) = (TunnelFrame::Rst {
-        id,
-        reason: reason.to_owned(),
-    })
-    .encode()
-    {
-        let _ = out_tx.try_send(WsOutbound::Binary(encoded));
     }
 }
 
@@ -652,17 +596,6 @@ fn handle_incoming_frame(
         }
         TunnelFrame::ResHead { .. } | TunnelFrame::ResBody { .. } | TunnelFrame::ResEnd { .. } => {}
     }
-}
-
-async fn send_rst(out_tx: &mpsc::Sender<WsOutbound>, id: u32, reason: impl Into<String>) {
-    send_frame(
-        out_tx,
-        &TunnelFrame::Rst {
-            id,
-            reason: reason.into(),
-        },
-    )
-    .await;
 }
 
 async fn stream_response_body(id: u32, resp: reqwest::Response, out_tx: &mpsc::Sender<WsOutbound>) {

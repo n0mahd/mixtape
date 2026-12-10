@@ -9,7 +9,8 @@
 //!
 //! Bounded: one pass over the text, nesting capped at [`MAX_DEPTH`].
 
-use crate::FormatError;
+use crate::change::shape;
+use crate::{Change, FormatError};
 
 /// Deeper nesting than this is refused, so a hostile file can't exhaust the stack.
 const MAX_DEPTH: usize = 128;
@@ -679,6 +680,221 @@ pub(crate) fn append_members(text: &str, object: &Object, items: &[NewMember]) -
     out.push_str(&block);
     out.push_str(&text[insert_at..]);
     out
+}
+
+/// A JSON-quoted string literal.
+pub(crate) fn quoted(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
+}
+
+/// Mixtape's inline JSONC comment marker for `name`.
+pub(crate) fn mixtape_note(name: &str) -> String {
+    format!("// mixtape:{name}")
+}
+
+/// The root object of a parsed JSONC document, or a shape error.
+pub(crate) fn root_object(parsed: &Value) -> Result<&Object, FormatError> {
+    parsed
+        .as_object()
+        .ok_or_else(|| shape("the top level", "an object"))
+}
+
+/// Looks up `key` inside `obj` as an object, returning its member index and value.
+pub(crate) fn child_object<'v>(
+    obj: &'v Object,
+    key: &str,
+    at: &str,
+) -> Result<Option<(usize, &'v Object)>, FormatError> {
+    obj.position(key)
+        .map(|i| {
+            obj.members[i]
+                .value
+                .as_object()
+                .map(|c| (i, c))
+                .ok_or_else(|| shape(at, "an object"))
+        })
+        .transpose()
+}
+
+/// Walks a path of nested object keys from `root`, returning each `(member_index, object)`
+/// that exists along `path`, checking that every present segment is an object.
+pub(crate) fn walk_objects<'v>(
+    root: &'v Object,
+    path: &[&str],
+) -> Result<Vec<(usize, &'v Object)>, FormatError> {
+    let mut chain = Vec::with_capacity(path.len());
+    let mut at = root;
+    for (depth, key) in path.iter().enumerate() {
+        let shown = path[..=depth].join(".");
+        let Some((i, obj)) = child_object(at, key, &shown)? else {
+            break;
+        };
+        chain.push((i, obj));
+        at = obj;
+    }
+    Ok(chain)
+}
+
+/// Loads `current` as UTF-8 text, substituting `skeleton` when missing or whitespace-only.
+pub(crate) fn load_or_skeleton(
+    current: Option<&[u8]>,
+    skeleton: &str,
+) -> Result<String, FormatError> {
+    match current {
+        Some(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
+            Ok(std::str::from_utf8(bytes)?.to_owned())
+        }
+        _ => Ok(skeleton.to_owned()),
+    }
+}
+
+/// Loads `current` as UTF-8 text (returning `(original, working_text, was_blank)`),
+/// substituting `"{}\n"` as working text when missing or whitespace-only.
+pub(crate) fn load_or_empty(current: Option<&[u8]>) -> Result<(String, String, bool), FormatError> {
+    let original = match current {
+        Some(bytes) => std::str::from_utf8(bytes)
+            .map_err(|_| shape("the file", "UTF-8 text"))?
+            .to_owned(),
+        None => String::new(),
+    };
+    let blank = original.trim().is_empty();
+    let text = if blank {
+        "{}\n".to_owned()
+    } else {
+        original.clone()
+    };
+    Ok((original, text, blank))
+}
+
+/// Finishes a JSONC edit loaded via [`load_or_empty`]: unchanged if nothing changed (or a
+/// blank file stayed bare), remove if a non-blank file became bare, else write.
+pub(crate) fn finish_blank_or_bare(
+    original: &str,
+    text: String,
+    blank: bool,
+) -> Result<Change, FormatError> {
+    let parsed = parse(&text)?;
+    let bare = root_object(&parsed)?.is_bare(&text);
+    if (blank && bare) || text == original {
+        return Ok(Change::Unchanged);
+    }
+    if bare {
+        return Ok(Change::Remove);
+    }
+    Ok(Change::Write(text.into_bytes()))
+}
+
+/// `value` rendered as pretty JSON lines indented from column 0 by `unit`.
+pub(crate) fn pretty(value: &serde_json::Value, unit: &str) -> String {
+    let two = serde_json::to_string_pretty(value).expect("a JSON value serialises");
+    two.lines()
+        .map(|l| {
+            let body = l.trim_start_matches(' ');
+            format!("{}{body}", unit.repeat((l.len() - body.len()) / 2))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Removes containers along `path` (innermost first) while each is bare (empty with only
+/// whitespace inside its braces/brackets). Works for object chains whose leaf is an object
+/// or array.
+pub(crate) fn prune_empty_path(text: &mut String, path: &[&str]) -> Result<(), FormatError> {
+    for depth in (0..path.len()).rev() {
+        let parsed = parse(text)?;
+        let root = root_object(&parsed)?;
+        let mut at = root;
+        let mut found = None;
+        for (k, key) in path.iter().take(depth + 1).enumerate() {
+            let Some(i) = at.position(key) else {
+                found = None;
+                break;
+            };
+            let val = &at.members[i].value;
+            if k == depth {
+                let container = val.as_object().or_else(|| val.as_array());
+                found = container.map(|c| (at, i, c));
+            } else if let Some(obj) = val.as_object() {
+                at = obj;
+            } else {
+                found = None;
+                break;
+            }
+        }
+        match found {
+            Some((holder, index, container)) if container.is_bare(text) => {
+                *text = remove_member(text, holder, index);
+            }
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
+/// Formats `items` as indented JSONC object/array lines (with commas between items and each
+/// item's optional trailing `//` note), then wraps them in nested `"key": { ... }` objects
+/// for any missing segments of `path`, and appends into the deepest existing object along
+/// `path`.
+pub(crate) fn append_at_object_path(
+    text: &str,
+    path: &[&str],
+    items: &[NewMember],
+) -> Result<String, FormatError> {
+    let parsed = parse(text)?;
+    let root = root_object(&parsed)?;
+    let chain = walk_objects(root, path)?;
+    if chain.len() == path.len() {
+        let target = chain.last().map_or(root, |(_, o)| o);
+        return Ok(append_members(text, target, items));
+    }
+    let holder = chain.last().map_or(root, |(_, o)| o);
+    let unit = indent_unit(text);
+    let missing = &path[chain.len()..];
+    let inner_indent = unit.repeat(missing.len());
+    let mut lines = Vec::with_capacity(items.len());
+    for (k, item) in items.iter().enumerate() {
+        let comma = if k + 1 < items.len() { "," } else { "" };
+        let mut entry = item
+            .body
+            .lines()
+            .map(|l| format!("{inner_indent}{l}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        entry.push_str(comma);
+        if let Some(note) = &item.note {
+            entry.push(' ');
+            entry.push_str(note);
+        }
+        lines.push(entry);
+    }
+    let mut block = lines.join("\n");
+    for (depth, key) in missing.iter().enumerate().rev() {
+        let indent = unit.repeat(depth);
+        block = format!("{indent}{}: {{\n{block}\n{indent}}}", quoted(key));
+    }
+    Ok(append_members(
+        text,
+        holder,
+        &[NewMember {
+            body: block,
+            note: None,
+        }],
+    ))
+}
+
+/// Renders `leaf` wrapped inside nested objects for `path[..path.len()-1]` around an array
+/// at `path[path.len()-1]` holding one pre-formatted item `leaf_item`.
+pub(crate) fn nested_array_member(path: &[&str], leaf_item: &str, unit: &str) -> String {
+    let (key, rest) = path.split_first().expect("a path");
+    if rest.is_empty() {
+        return format!("{}: [\n{unit}{leaf_item}\n]", quoted(key));
+    }
+    let inner = nested_array_member(rest, leaf_item, unit)
+        .lines()
+        .map(|l| format!("{unit}{l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{}: {{\n{inner}\n}}", quoted(key))
 }
 
 #[cfg(test)]

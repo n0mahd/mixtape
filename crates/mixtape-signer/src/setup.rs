@@ -10,8 +10,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use mixtape_fs::atomic::{private_dir, write_private};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::Uuid;
 
 use crate::SignerError;
@@ -49,13 +49,7 @@ struct Link {
 }
 
 fn hash(token: &str) -> String {
-    Sha256::digest(token.as_bytes())
-        .iter()
-        .fold(String::with_capacity(64), |mut out, b| {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{b:02x}");
-            out
-        })
+    mixtape_fs::sha256_hex(token.as_bytes())
 }
 
 /// Constant-time comparison of two equal-length secret/hash strings (no short-circuit).
@@ -85,7 +79,7 @@ fn lock(state_dir: &Path, file: &str) -> Result<Locked, SignerError> {
     let guard = IN_PROCESS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    crate::private_dir(state_dir).map_err(err)?;
+    private_dir(state_dir).map_err(err)?;
     let f = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -114,8 +108,7 @@ fn load(state_dir: &Path, file: &str) -> CodeFile {
 
 fn store(state_dir: &Path, file: &str, links: &CodeFile) -> Result<(), SignerError> {
     let bytes = serde_json::to_vec_pretty(links).map_err(|e| SignerError::Store(e.to_string()))?;
-    crate::write_private(&path(state_dir, file), &bytes)
-        .map_err(|e| SignerError::Store(e.to_string()))
+    write_private(&path(state_dir, file), &bytes).map_err(|e| SignerError::Store(e.to_string()))
 }
 
 /// Issues a token valid for `ttl`. Older expired links are dropped.
@@ -138,7 +131,7 @@ pub fn issue(state_dir: &Path, ttl: Duration) -> Result<String, SignerError> {
 }
 
 fn plausible(token: &str) -> bool {
-    token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
+    mixtape_core::hex::is_ascii_hex(token, 64)
 }
 
 /// Whether a token is live, without using it up.

@@ -27,22 +27,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
-use super::{Known, McpEntry, McpRender, fingerprint, shape};
-use crate::{Change, FormatError};
-
-const KEY: &str = "mcpServers";
-
-fn parse(current: Option<&[u8]>) -> Result<Map<String, Value>, FormatError> {
-    match current {
-        Some(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
-            match serde_json::from_slice(bytes)? {
-                Value::Object(map) => Ok(map),
-                _ => Err(shape("the top level", "an object")),
-            }
-        }
-        _ => Ok(Map::new()),
-    }
-}
+use super::json::{managed_servers, reconcile_servers};
+use super::{Known, McpEntry, McpRender, fingerprint};
+use crate::FormatError;
 
 /// Renders one stdio [`McpEntry`] in T3 Code's `{ enabled, transport }` shape.
 fn t3_object(s: &McpEntry) -> Value {
@@ -169,80 +156,22 @@ pub(super) fn render(
     leave: &BTreeSet<String>,
     known: &Known,
 ) -> Result<McpRender, FormatError> {
-    let original = parse(current)?;
-    let mut doc = original.clone();
-    let mut entries = match doc.get(KEY) {
-        None => Map::new(),
-        Some(Value::Object(m)) => m.clone(),
-        Some(_) => return Err(shape(KEY, "an object")),
-    };
     let desired: Vec<&McpEntry> = servers.iter().filter(|s| s.gateway.is_none()).collect();
-    let ours: BTreeSet<String> = entries
-        .iter()
-        .filter(|(k, v)| matches_known(k, v, known))
-        .map(|(k, _)| k.clone())
-        .collect();
-    let had_ours = !ours.is_empty();
-
-    for name in &ours {
-        if let Some(s) = desired.iter().find(|s| s.name.as_str() == name) {
-            let want = t3_object(s);
-            if entries.get(name) != Some(&want) {
-                entries.insert(name.clone(), want);
-            }
-        } else if !leave.contains(name) {
-            entries.shift_remove(name);
-        }
-    }
-
-    let mut hand_made = Vec::new();
-    for s in &desired {
-        let name = s.name.as_str();
-        if ours.contains(name) {
-            continue;
-        }
-        if let Some(existing) = entries.get(name) {
-            // An already-configured entry semantically identical to what Mixtape wants
-            // (for example, an existing `mxtp mcp-proxy mixtape` entry) is adopted cleanly.
-            if fingerprint_of(name, existing).as_deref() == Some(fingerprint(s).as_str()) {
-                let want = t3_object(s);
-                if existing != &want {
-                    entries.insert(name.to_owned(), want);
-                }
-            } else {
-                hand_made.push(name.to_owned());
-            }
-        } else {
-            entries.insert(name.to_owned(), t3_object(s));
-        }
-    }
-
-    if !entries.is_empty() || (doc.contains_key(KEY) && !had_ours) {
-        doc.insert(KEY.into(), Value::Object(entries));
-    } else {
-        doc.shift_remove(KEY);
-    }
-
-    let change = if doc == original {
-        Change::Unchanged
-    } else {
-        let mut bytes = serde_json::to_vec_pretty(&doc)?;
-        bytes.push(b'\n');
-        Change::Write(bytes)
-    };
-    Ok(McpRender { change, hand_made })
+    reconcile_servers(
+        current,
+        &desired,
+        leave,
+        None,
+        |name, val, _| matches_known(name, val, known),
+        // An already-configured entry semantically identical to what Mixtape wants
+        // (for example, an existing `mxtp mcp-proxy mixtape` entry) is adopted cleanly.
+        |name, existing, s| {
+            fingerprint_of(name, existing).as_deref() == Some(fingerprint(s).as_str())
+        },
+        t3_object,
+    )
 }
 
 pub(super) fn managed(bytes: &[u8], known: &Known) -> Vec<String> {
-    let Ok(doc) = parse(Some(bytes)) else {
-        return Vec::new();
-    };
-    let Some(entries) = doc.get(KEY).and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    entries
-        .iter()
-        .filter(|(k, v)| matches_known(k, v, known))
-        .map(|(k, _)| k.clone())
-        .collect()
+    managed_servers(bytes, None, |name, val, _| matches_known(name, val, known))
 }

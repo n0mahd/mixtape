@@ -1229,11 +1229,7 @@ fn fingerprint(parts: &[&str]) -> String {
         h.update((p.len() as u64).to_le_bytes());
         h.update(p.as_bytes());
     }
-    h.finalize()[..6].iter().fold(String::new(), |mut s, b| {
-        use std::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
-        s
-    })
+    mixtape_core::hex::hex_encode(&h.finalize()[..6])
 }
 
 /// Whether a hand-made hook in a harness's config has already been brought into Mixtape

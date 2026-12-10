@@ -4,11 +4,12 @@
 //! a [`Secret`], under names that are 32 lowercase hex characters (a hash the caller makes,
 //! so a file name never says what is inside). `keystore export` leaves vaults out.
 
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
+use mixtape_fs::atomic::{private_dir, write_private};
+
 use crate::Secret;
-use crate::store::{Keystore, KeystoreError, encrypt, read_private, write_private};
+use crate::store::{Keystore, KeystoreError, encrypt, read_private};
 
 const SUFFIX: &str = ".age";
 /// age's header and stream overhead on top of the plaintext, generously.
@@ -24,10 +25,7 @@ pub struct Vault {
 
 /// A vault entry's name: 32 lowercase hex characters, nothing else (no dots, no slashes).
 fn valid(name: &str) -> bool {
-    name.len() == 32
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    mixtape_core::hex::is_hex(name, 32)
 }
 
 /// Lists sorted valid vault entry names (32 lowercase hex characters, regular files only,
@@ -59,11 +57,7 @@ impl Keystore {
     /// # Errors
     /// If the folder can't be made or closed to others.
     pub fn vault(&self, dir: &Path, max: usize) -> Result<Vault, KeystoreError> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        private_dir(dir)?;
         Ok(Vault {
             keystore: self.clone(),
             dir: dir.to_path_buf(),

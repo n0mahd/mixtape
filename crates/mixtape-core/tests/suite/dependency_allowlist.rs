@@ -25,6 +25,7 @@ const CORE_ALLOWED: &[&str] = &[
     "thiserror",
     "thiserror-impl",
     "unicode-ident",
+    "zeroize",
 ];
 
 /// Pure harness config formats (`serde_json`, `serde_yaml_ng`, `toml_edit`, `mixtape-core`).
@@ -56,6 +57,7 @@ const HARNESS_ALLOWED: &[&str] = &[
     "unicode-ident",
     "unsafe-libyaml",
     "winnow",
+    "zeroize",
     "zmij",
 ];
 
@@ -201,5 +203,14 @@ fn client_never_pulls_in_hub_only_crates() {
     assert!(
         forbidden.is_empty(),
         "mixtape-client pulled in forbidden hub-only crates: {forbidden:?}"
+    );
+}
+
+#[test]
+fn fs_does_not_depend_on_keystore() {
+    let deps = shipped_deps("mixtape-fs");
+    assert!(
+        !deps.contains("mixtape-keystore"),
+        "mixtape-fs must not depend on mixtape-keystore (Secret<T> lives in mixtape-core)"
     );
 }

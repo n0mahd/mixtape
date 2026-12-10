@@ -1,6 +1,8 @@
 //! Strict JSON object files, as the hook, instruction and switch formats edit them:
 //! parse the whole object, edit it, and render it the way the harnesses write it.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Value};
 
 use crate::change::{Change, FormatError, shape};
@@ -15,6 +17,44 @@ pub(crate) fn parse_object(current: Option<&[u8]>) -> Result<Map<String, Value>,
             }
         }
         _ => Ok(Map::new()),
+    }
+}
+
+/// Renders `value` as two-space pretty JSON with a trailing newline.
+pub(crate) fn encode_pretty(value: &Value) -> Result<Vec<u8>, FormatError> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Reads Mixtape's recorded list of managed names under top-level `key`.
+pub(crate) fn recorded_names(
+    doc: &Map<String, Value>,
+    key: &str,
+    expected: &'static str,
+) -> Result<BTreeSet<String>, FormatError> {
+    match doc.get(key) {
+        None => Ok(BTreeSet::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect::<Option<_>>()
+            .ok_or_else(|| shape(key, expected)),
+        Some(_) => Err(shape(key, expected)),
+    }
+}
+
+/// Writes Mixtape's recorded list under `key`, or removes `key` when `names` is empty.
+pub(crate) fn set_recorded_names(
+    doc: &mut Map<String, Value>,
+    key: &str,
+    names: &BTreeSet<String>,
+) {
+    if names.is_empty() {
+        doc.shift_remove(key);
+    } else {
+        let list = names.iter().cloned().map(Value::String).collect();
+        doc.insert(key.to_owned(), Value::Array(list));
     }
 }
 
@@ -47,6 +87,20 @@ pub(crate) fn finish(
     }
     if edited.is_empty() {
         return Ok(Change::Remove);
+    }
+    let mut bytes = serde_json::to_vec_pretty(edited)?;
+    bytes.push(b'\n');
+    Ok(Change::Write(bytes))
+}
+
+/// Like [`finish`], except an empty object is written as `{}\n` rather than removed
+/// (for config files the harness expects to exist even when empty).
+pub(crate) fn finish_keep_empty(
+    original: &Map<String, Value>,
+    edited: &Map<String, Value>,
+) -> Result<Change, FormatError> {
+    if edited == original {
+        return Ok(Change::Unchanged);
     }
     let mut bytes = serde_json::to_vec_pretty(edited)?;
     bytes.push(b'\n');

@@ -11,7 +11,7 @@ use zeroize::Zeroize;
 /// It can be made and read:
 ///
 /// ```
-/// use mixtape_keystore::Secret;
+/// use mixtape_core::Secret;
 /// let key = Secret::new(String::from("test-key-not-real-0001"));
 /// assert_eq!(key.expose().len(), 22);
 /// ```
@@ -19,7 +19,7 @@ use zeroize::Zeroize;
 /// It can't be formatted for debugging:
 ///
 /// ```compile_fail
-/// use mixtape_keystore::Secret;
+/// use mixtape_core::Secret;
 /// let key = Secret::new(String::from("test-key-not-real-0001"));
 /// let _ = format!("{key:?}");
 /// ```
@@ -27,7 +27,7 @@ use zeroize::Zeroize;
 /// or for display:
 ///
 /// ```compile_fail
-/// use mixtape_keystore::Secret;
+/// use mixtape_core::Secret;
 /// let key = Secret::new(String::from("test-key-not-real-0001"));
 /// let _ = format!("{key}");
 /// ```
@@ -35,13 +35,18 @@ use zeroize::Zeroize;
 /// or cloned:
 ///
 /// ```compile_fail
-/// use mixtape_keystore::Secret;
+/// use mixtape_core::Secret;
 /// let key = Secret::new(String::from("test-key-not-real-0001"));
 /// let _copy = key.clone();
 /// ```
 ///
-/// and it doesn't implement `serde::Serialize` (this crate doesn't depend on serde at
-/// all; `crates/mixtape-keystore/tests/secret.rs` checks the trait list).
+/// or serialised:
+///
+/// ```compile_fail
+/// use mixtape_core::Secret;
+/// let key = Secret::new(String::from("test-key-not-real-0001"));
+/// let _ = serde_json::to_string(&key);
+/// ```
 #[allow(
     missing_debug_implementations,
     reason = "a Secret must never be printed, not even redacted by a derive"
@@ -65,5 +70,40 @@ impl<T: Zeroize> Secret<T> {
 impl<T: Zeroize> Drop for Secret<T> {
     fn drop(&mut self) {
         self.0.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::marker::PhantomData;
+
+    use super::Secret;
+
+    macro_rules! implements {
+        ($ty:ty: $tr:path) => {{
+            #[allow(dead_code)]
+            trait Fallback {
+                const IMPLS: bool = false;
+            }
+            struct Probe<T: ?Sized>(PhantomData<T>);
+            impl<T: ?Sized> Fallback for Probe<T> {}
+            #[allow(dead_code)]
+            impl<T: ?Sized + $tr> Probe<T> {
+                const IMPLS: bool = true;
+            }
+            <Probe<$ty>>::IMPLS
+        }};
+    }
+
+    #[test]
+    fn secret_does_not_implement_leaky_or_serde_traits() {
+        assert!(implements!(String: serde::Serialize));
+        assert!(!implements!(Secret<String>: std::fmt::Debug));
+        assert!(!implements!(Secret<String>: std::fmt::Display));
+        assert!(!implements!(Secret<String>: Clone));
+        assert!(!implements!(Secret<String>: Copy));
+        assert!(!implements!(Secret<String>: Default));
+        assert!(!implements!(Secret<String>: PartialEq));
+        assert!(!implements!(Secret<String>: serde::Serialize));
     }
 }

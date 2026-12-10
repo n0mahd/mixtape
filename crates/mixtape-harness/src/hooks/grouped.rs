@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use mixtape_core::catalog::HookEvent;
 use serde_json::{Map, Value};
 
-use super::{ManagedHook, command_for, handler, managed_name};
+use super::{ManagedHook, command_for, handler, handler_name, matcher_group};
 use crate::change::{Change, FormatError, shape};
 use crate::json::{finish, parse_object};
 
@@ -132,21 +132,7 @@ impl Wanted<'_> {
 }
 
 fn group(hook: &ManagedHook) -> Value {
-    let mut g = Map::new();
-    if let Some(m) = &hook.matcher {
-        g.insert("matcher".into(), m.clone().into());
-    }
-    g.insert(
-        "hooks".into(),
-        Value::Array(vec![handler(hook, command_for(hook))]),
-    );
-    Value::Object(g)
-}
-
-fn handler_name(h: &Value) -> Option<&str> {
-    h.get("command")
-        .and_then(Value::as_str)
-        .and_then(managed_name)
+    matcher_group(hook.matcher.clone(), handler(hook, command_for(hook)))
 }
 
 /// The Mixtape hook a group belongs to, when it holds exactly one handler and that

@@ -2,10 +2,11 @@
 //! bundle (behind the crate's `store` feature, which pulls in `age`, ML-KEM and scrypt).
 
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use age::secrecy::{ExposeSecret as _, SecretString};
+use mixtape_fs::atomic::{private_dir, write_private};
 use zeroize::Zeroizing;
 
 use crate::Secret;
@@ -207,46 +208,6 @@ fn valid_value(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_VALUE && !value.contains(['\n', '\r', '\0'])
 }
 
-/// Tells one writer's temp file from another's within this process.
-static TEMP_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Writes `bytes` to `path` (mode 0600) through a fresh temp file beside it and a rename,
-/// as `mixtape_fs::atomic` does (this crate sits below it): the temp is new
-/// (`create_new`, so never through a link or into another writer's temp), synced, renamed
-/// over `path`, and the folder is synced so the rename survives a power cut. A failed
-/// write removes its temp file.
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("keystore");
-    let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".{name}.mixtape-{}-{n}", std::process::id()));
-    let result = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        // Best effort: the key is written either way, so a folder that can't be synced
-        // doesn't turn a done write into an error.
-        if let Some(dir) = path.parent()
-            && let Ok(d) = std::fs::File::open(dir)
-        {
-            let _ = d.sync_all();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
 /// Reads a whole file, at most `cap` bytes of it, into memory that is zeroed when dropped,
 /// without reallocating (which would leave a copy behind).
 pub(crate) fn read_private(path: &Path, cap: usize) -> std::io::Result<Zeroizing<Vec<u8>>> {
@@ -375,11 +336,7 @@ impl Keystore {
     /// If the folder or the identity can't be closed to others.
     pub fn open(state_dir: &Path) -> Result<Self, KeystoreError> {
         let dir = state_dir.join("keystore");
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        private_dir(&dir)?;
         for private_file in [IDENTITY, LOCK] {
             let p = dir.join(private_file);
             if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {

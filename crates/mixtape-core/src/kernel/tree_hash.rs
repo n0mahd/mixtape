@@ -21,10 +21,7 @@ impl TreeHash {
     /// Returns [`InvalidTreeHash`] unless the value is 40 or 64 lowercase hex digits.
     pub fn new(value: impl Into<String>) -> Result<Self, InvalidTreeHash> {
         let value = value.into();
-        let hex = value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if hex && matches!(value.len(), 40 | 64) {
+        if crate::hex::is_hex(&value, 40) || crate::hex::is_hex(&value, 64) {
             Ok(Self(value))
         } else {
             Err(InvalidTreeHash(value))

@@ -7,7 +7,6 @@
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
-use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::tunnel::read_token_file;
@@ -361,10 +360,7 @@ pub fn run_init(home: &Path, args: &[String]) -> Result<InitReport, String> {
     };
 
     if let Some(parent) = config_path.parent() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
+        mixtape_fs::atomic::private_dir(parent)
             .map_err(|e| format!("can't create {}: {e}", parent.display()))?;
     }
     mixtape_fs::atomic::write_private(&config_path, toml_text.as_bytes())

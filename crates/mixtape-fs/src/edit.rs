@@ -48,14 +48,7 @@ impl From<io::Error> for EditError {
 #[must_use]
 pub fn content_hash(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
-    digest
-        .iter()
-        .take(16)
-        .fold(String::with_capacity(32), |mut out, b| {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{b:02x}");
-            out
-        })
+    mixtape_core::hex::hex_encode(&digest[..16])
 }
 
 /// Finds the repo and file for an edit target, if it exists.
