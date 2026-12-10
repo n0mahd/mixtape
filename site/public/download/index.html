@@ -290,7 +290,7 @@ h1 {
 
 /* universal one-line installer sheet */
 .quick-install {
-  margin-top: 26px; border-radius: 10px; border: 1px solid var(--hair-strong);
+  margin-top: 18px; border-radius: 10px; border: 1px solid var(--hair-strong);
   background: var(--surface); box-shadow: var(--sheet-shadow); overflow: hidden;
 }
 .qi-bar {
@@ -660,22 +660,7 @@ td a:hover { color: var(--accent-deep); text-decoration: underline; text-underli
     <div class="hero-intro">
       <p class="eyebrow">download · one package</p>
       <h1 id="dl-h1">One package for Mac &amp; Linux.</h1>
-      <p class="hero-sub">Paste one line in a terminal anywhere, or grab the direct binary for your OS and CPU. On Linux, the same <code>mxtp</code> binary runs your private hub (<code>mxtp hub init</code>) or syncs as a client (<code>mxtp pair</code>).</p>
-    </div>
-
-    <div class="quick-install" id="universal-install" aria-label="Universal terminal installer">
-      <div class="qi-bar">
-        <span class="qi-title"><span class="qi-led" aria-hidden="true"></span>Quick install &middot; macOS &amp; Linux</span>
-        <span class="qi-meta">SHA-256 verified &middot; <a href="/install.sh">inspect install.sh</a></span>
-      </div>
-      <div class="qi-body">
-        <div class="cmd-box cmd-hero">
-          <span class="cmd-prompt" aria-hidden="true">$</span>
-          <pre><code>curl -fsSL https://mxtp.dev/install.sh | sh</code></pre>
-          <button class="copy-btn" type="button" id="hero-copy-btn" data-copy="curl -fsSL https://mxtp.dev/install.sh | sh" aria-label="Copy universal install command"><svg aria-hidden="true"><use href="#ic-copy"/></svg><span>Copy</span></button>
-        </div>
-        <p class="qi-caption">Auto-detects macOS &amp; Linux (Apple Silicon / ARM64 &amp; Intel / x86_64), verifies <code>SHA256SUMS</code>, and installs <code>mxtp</code> into <code>~/.local/bin/mxtp</code>.</p>
-      </div>
+      <p class="hero-sub">Grab the direct binary for your OS and CPU, or paste one line in a terminal anywhere. On Linux, the same <code>mxtp</code> binary runs your private hub (<code>mxtp hub init</code>) or syncs as a client (<code>mxtp pair</code>).</p>
     </div>
 
     <div class="switcher-row">
@@ -700,7 +685,7 @@ td a:hover { color: var(--accent-deep); text-decoration: underline; text-underli
         </div>
       </div>
       <div class="spot-body">
-        <p class="spot-lead" id="spot-lead">Prefer a direct download? Grab the prebuilt <code>mxtp</code> binary for macOS or Linux below. On Linux, the same file runs both your private hub (<code>mxtp hub init</code>) and local agent sync (<code>mxtp pair</code>).</p>
+        <p class="spot-lead" id="spot-lead">Grab the prebuilt <code>mxtp</code> binary for macOS or Linux below. On Linux, the same file runs both your private hub (<code>mxtp hub init</code>) and local agent sync (<code>mxtp pair</code>).</p>
         <div class="spot-actions" id="spot-actions">
           <a class="btn btn-primary" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-macos-aarch64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Download for Mac (Apple Silicon)</a>
           <a class="btn btn-cap" href="https://github.com/n0mahd/mixtape/releases/latest/download/mxtp-linux-x86_64"><svg aria-hidden="true"><use href="#ic-dl"/></svg>Download for Linux (x86_64)</a>
@@ -711,6 +696,21 @@ td a:hover { color: var(--accent-deep); text-decoration: underline; text-underli
           <span><svg aria-hidden="true"><use href="#ic-check"/></svg>Passkey-signed updates</span>
           <span><svg aria-hidden="true"><use href="#ic-check"/></svg>Keeps working offline</span>
         </div>
+      </div>
+    </div>
+
+    <div class="quick-install" id="universal-install" role="region" aria-label="Universal terminal installer">
+      <div class="qi-bar">
+        <span class="qi-title"><span class="qi-led" aria-hidden="true"></span>Quick install &middot; macOS &amp; Linux</span>
+        <span class="qi-meta">SHA-256 verified &middot; <a href="/install.sh">inspect install.sh</a></span>
+      </div>
+      <div class="qi-body">
+        <div class="cmd-box cmd-hero">
+          <span class="cmd-prompt" aria-hidden="true">$</span>
+          <pre><code>curl -fsSL https://mxtp.dev/install.sh | sh</code></pre>
+          <button class="copy-btn" type="button" id="hero-copy-btn" data-copy="curl -fsSL https://mxtp.dev/install.sh | sh" aria-label="Copy universal install command"><svg aria-hidden="true"><use href="#ic-copy"/></svg><span>Copy</span></button>
+        </div>
+        <p class="qi-caption">Auto-detects macOS &amp; Linux (Apple Silicon / ARM64 &amp; Intel / x86_64), verifies <code>SHA256SUMS</code>, and installs <code>mxtp</code> into <code>~/.local/bin/mxtp</code>.</p>
       </div>
     </div>
 
@@ -1106,14 +1106,6 @@ cd mixtape &amp;&amp; bash deploy/install.sh --build https://&lt;your-hub&gt;.&l
   var actionsEl = document.getElementById("spot-actions");
   var noteEl = document.getElementById("spot-note");
 
-  function openDevSection(id) {
-    var el = document.getElementById(id);
-    if (el && el.tagName === "DETAILS") {
-      el.open = true;
-      el.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
-    }
-  }
-
   function render(osKey) {
     var archForOs = osKey === detectedOs ? detectedArch : "";
     var p = makeProfiles(archForOs)[osKey] || makeProfiles("")["linux"];
@@ -1137,7 +1129,6 @@ cd mixtape &amp;&amp; bash deploy/install.sh --build https://&lt;your-hub&gt;.&l
       var a = document.createElement("a");
       a.className = "btn " + (item.primary ? "btn-primary" : "btn-cap");
       a.href = item.href;
-      if (item.openDev) a.setAttribute("data-open-dev", item.openDev);
       a.innerHTML = item.icon;
       a.appendChild(document.createTextNode(item.label));
       actionsEl.appendChild(a);
@@ -1223,13 +1214,6 @@ cd mixtape &amp;&amp; bash deploy/install.sh --build https://&lt;your-hub&gt;.&l
   }
 
   document.addEventListener("click", function (event) {
-    var devLink = event.target.closest("[data-open-dev]");
-    if (devLink) {
-      event.preventDefault();
-      openDevSection(devLink.getAttribute("data-open-dev"));
-      return;
-    }
-
     var btn = event.target.closest("[data-copy]");
     if (!btn) return;
     var text = btn.getAttribute("data-copy");
