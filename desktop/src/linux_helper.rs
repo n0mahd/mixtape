@@ -13,19 +13,15 @@ use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use p256::ecdsa::signature::Signer as _;
-use p256::ecdsa::{Signature, SigningKey};
-use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::passkey::{
-    AssertionResponse, COSE_ALG_ES256, CreateOptions, CreateResponse, GetOptions, GetResponse,
-    PasskeyError, b64url_decode, b64url_encode, build_assertion_payload, build_create_response,
-    cose_key_from_signing_key, ensure_not_symlink, generate_p256_signing_key, now_unix,
-    open_private_file_read_checked, random_credential_id, validate_challenge,
-    validate_origin_and_rp, write_private_atomic,
+    CreateOptions, CreateResponse, GetOptions, GetResponse, PasskeyError, b64url_decode,
+    b64url_encode, build_assertion_payload, build_create_response, build_get_response,
+    ensure_not_symlink, generate_es256_key, now_unix, open_private_file_read_checked,
+    sign_with_pkcs8, validate_create_options, validate_get_options,
 };
 
 /// Installed path of the privileged Linux helper binary (`root:root 0755`).
@@ -289,6 +285,43 @@ pub fn encode_helper_request(req: &HelperRequest) -> Result<Vec<u8>, PasskeyErro
     Ok(payload)
 }
 
+#[cfg(unix)]
+fn verify_helper_dir_meta(
+    meta: &fs::Metadata,
+    path: &Path,
+    label: &str,
+    (owner_user, owner_group): (u32, u32),
+    exact_0700: bool,
+) -> Result<(), PasskeyError> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(PasskeyError::Store(format!(
+            "refusing non-directory or symlink {label}: {}",
+            path.display()
+        )));
+    }
+    if meta.uid() != owner_user || meta.gid() != owner_group {
+        return Err(PasskeyError::Store(format!(
+            "refusing {label} with unexpected owner {}:{} (expected {owner_user}:{owner_group})",
+            meta.uid(),
+            meta.gid()
+        )));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if exact_0700 && mode != 0o700 {
+        return Err(PasskeyError::Store(format!(
+            "refusing {label} with mode {mode:04o} (expected 0700)"
+        )));
+    }
+    if !exact_0700 && mode & 0o077 != 0 {
+        return Err(PasskeyError::Store(format!(
+            "refusing {label} with overly permissive mode {mode:04o}"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates the pre-existing `vault_root` directory and prepares `<vault_root>/<uid>`
 /// without ever calling recursive directory creation on `vault_root`:
 ///
@@ -306,14 +339,13 @@ pub fn validate_and_prepare_helper_vault(
     uid: u32,
     expected_owner: (u32, u32),
 ) -> Result<PathBuf, PasskeyError> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
     if uid == 0 {
         return Err(PasskeyError::Store(
             "Refusing to prepare helper vault for UID 0.".to_owned(),
         ));
     }
-    let (owner_user, owner_group) = expected_owner;
 
     // 1. vault_root must ALREADY exist with exact mode 0700 and expected owner (never mkdir -p).
     let root_meta = fs::symlink_metadata(vault_root).map_err(|e| {
@@ -322,49 +354,19 @@ pub fn validate_and_prepare_helper_vault(
             vault_root.display()
         ))
     })?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err(PasskeyError::Store(format!(
-            "refusing non-directory or symlink helper vault root: {}",
-            vault_root.display()
-        )));
-    }
-    if root_meta.uid() != owner_user || root_meta.gid() != owner_group {
-        return Err(PasskeyError::Store(format!(
-            "refusing helper vault root with unexpected owner {}:{} (expected {owner_user}:{owner_group})",
-            root_meta.uid(),
-            root_meta.gid()
-        )));
-    }
-    let root_mode = root_meta.permissions().mode() & 0o777;
-    if root_mode != 0o700 {
-        return Err(PasskeyError::Store(format!(
-            "refusing helper vault root with mode {root_mode:04o} (expected 0700)"
-        )));
-    }
+    verify_helper_dir_meta(
+        &root_meta,
+        vault_root,
+        "helper vault root",
+        expected_owner,
+        true,
+    )?;
 
     // 2. <vault_root>/<uid>: verify if present, or create ONLY this single directory (non-recursive).
     let user_dir = vault_root.join(uid.to_string());
     match fs::symlink_metadata(&user_dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(PasskeyError::Store(format!(
-                    "refusing non-directory or symlink helper user dir: {}",
-                    user_dir.display()
-                )));
-            }
-            if meta.uid() != owner_user || meta.gid() != owner_group {
-                return Err(PasskeyError::Store(format!(
-                    "refusing helper user dir with unexpected owner {}:{} (expected {owner_user}:{owner_group})",
-                    meta.uid(),
-                    meta.gid()
-                )));
-            }
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                return Err(PasskeyError::Store(format!(
-                    "refusing helper user dir with overly permissive mode {mode:04o}"
-                )));
-            }
+            verify_helper_dir_meta(&meta, &user_dir, "helper user dir", expected_owner, false)?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             fs::DirBuilder::new()
@@ -376,15 +378,7 @@ pub fn validate_and_prepare_helper_vault(
             let meta = fs::symlink_metadata(&user_dir).map_err(|err| {
                 PasskeyError::Store(format!("couldn't verify created helper user dir: {err}"))
             })?;
-            if meta.file_type().is_symlink()
-                || !meta.is_dir()
-                || meta.uid() != owner_user
-                || meta.gid() != owner_group
-            {
-                return Err(PasskeyError::Store(
-                    "created helper user dir failed ownership verification".to_owned(),
-                ));
-            }
+            verify_helper_dir_meta(&meta, &user_dir, "helper user dir", expected_owner, false)?;
             fs::set_permissions(&user_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
                 PasskeyError::Store(format!("couldn't chmod helper user dir: {err}"))
             })?;
@@ -605,30 +599,12 @@ fn handle_helper_create(
     origin: &str,
     options: &CreateOptions,
 ) -> Result<HelperResponse, PasskeyError> {
-    let (canonical_origin, rp_id) = validate_origin_and_rp(origin, options.rp.id.as_deref())?;
-    let challenge_bytes = validate_challenge(&options.challenge)?;
-    let challenge_b64 = b64url_encode(&challenge_bytes);
-
-    let allows_es256 = options
-        .pub_key_cred_params
-        .iter()
-        .any(|p| p.kind == "public-key" && p.alg == COSE_ALG_ES256);
-    if !allows_es256 {
-        return Err(PasskeyError::NotSupported(
-            "Only ES256 (alg -7) passkeys are supported.".to_owned(),
-        ));
-    }
-
-    let excluded: Vec<Vec<u8>> = options
-        .exclude_credentials
-        .iter()
-        .map(|c| b64url_decode(&c.id, "excludeCredentials.id"))
-        .collect::<Result<_, _>>()?;
-    if !excluded.is_empty()
+    let req = validate_create_options(origin, options)?;
+    if !req.excluded.is_empty()
         && vault.credentials.iter().any(|c| {
-            c.rp_id == rp_id
+            c.rp_id == req.rp_id
                 && b64url_decode(&c.credential_id, "credential_id")
-                    .is_ok_and(|id| excluded.contains(&id))
+                    .is_ok_and(|id| req.excluded.contains(&id))
         })
     {
         return Err(PasskeyError::InvalidState(
@@ -636,30 +612,20 @@ fn handle_helper_create(
         ));
     }
 
-    let signing_key = generate_p256_signing_key()?;
-    let pkcs8_doc = signing_key
-        .to_pkcs8_der()
-        .map_err(|e| PasskeyError::Store(format!("failed to encode P-256 key: {e}")))?;
-    let pkcs8_b64 = Zeroizing::new(b64url_encode(pkcs8_doc.as_bytes()));
-    drop(pkcs8_doc);
-
-    let cred_id = random_credential_id()?;
-    let cred_id_b64 = b64url_encode(&cred_id);
-    let cose_key = cose_key_from_signing_key(&signing_key)?;
-    drop(signing_key);
-
+    let generated = generate_es256_key()?;
+    let pkcs8_b64 = Zeroizing::new(b64url_encode(&generated.pkcs8_der));
     let response = build_create_response(
-        &canonical_origin,
-        &rp_id,
-        &challenge_b64,
-        &cred_id,
-        &cose_key,
+        &req.origin,
+        &req.rp_id,
+        &req.challenge_b64,
+        &generated.cred_id,
+        &generated.cose_key,
     )?;
 
     let mut next = vault.clone();
     next.credentials.push(HelperCredential {
-        rp_id,
-        credential_id: cred_id_b64,
+        rp_id: req.rp_id,
+        credential_id: generated.cred_id_b64,
         pkcs8_der: HelperSecretPkcs8 {
             der_b64: pkcs8_b64.to_string(),
         },
@@ -679,23 +645,15 @@ fn handle_helper_get(
     origin: &str,
     options: &GetOptions,
 ) -> Result<HelperResponse, PasskeyError> {
-    let (canonical_origin, rp_id) = validate_origin_and_rp(origin, options.rp_id.as_deref())?;
-    let challenge_bytes = validate_challenge(&options.challenge)?;
-    let challenge_b64 = b64url_encode(&challenge_bytes);
+    let req = validate_get_options(origin, options)?;
 
-    let allowed: Vec<Vec<u8>> = options
-        .allow_credentials
-        .iter()
-        .map(|c| b64url_decode(&c.id, "allowCredentials.id"))
-        .collect::<Result<_, _>>()?;
-
-    let idx = if allowed.is_empty() {
-        vault.credentials.iter().rposition(|c| c.rp_id == rp_id)
+    let idx = if req.allowed.is_empty() {
+        vault.credentials.iter().rposition(|c| c.rp_id == req.rp_id)
     } else {
         vault.credentials.iter().position(|c| {
-            c.rp_id == rp_id
+            c.rp_id == req.rp_id
                 && b64url_decode(&c.credential_id, "credential_id")
-                    .is_ok_and(|stored| allowed.contains(&stored))
+                    .is_ok_and(|stored| req.allowed.contains(&stored))
         })
     }
     .ok_or(PasskeyError::NoLocalCredential)?;
@@ -709,14 +667,8 @@ fn handle_helper_get(
         &vault.credentials[idx].pkcs8_der.der_b64,
         "pkcs8_der",
     )?);
-    let signing_key = SigningKey::from_pkcs8_der(&pkcs8_bytes)
-        .map_err(|e| PasskeyError::Store(format!("corrupt stored P-256 key: {e}")))?;
-    drop(pkcs8_bytes);
-
-    let parts = build_assertion_payload(&canonical_origin, &rp_id, &challenge_b64, next_count)?;
-    let sig: Signature = signing_key.sign(&parts.signed_payload);
-    let der_sig = sig.to_der();
-    drop(signing_key);
+    let parts = build_assertion_payload(&req.origin, &req.rp_id, &req.challenge_b64, next_count)?;
+    let der_sig = sign_with_pkcs8(pkcs8_bytes, &parts.signed_payload)?;
 
     let target_cred_id = vault.credentials[idx].credential_id.clone();
     let mut next = vault.clone();
@@ -725,38 +677,16 @@ fn handle_helper_get(
     *vault = next;
 
     Ok(HelperResponse::Assertion {
-        credential: GetResponse {
-            id: target_cred_id.clone(),
-            raw_id: target_cred_id,
-            kind: "public-key".to_owned(),
-            response: AssertionResponse {
-                authenticator_data: b64url_encode(&parts.auth_data),
-                client_data_json: b64url_encode(&parts.client_data_json),
-                signature: b64url_encode(der_sig.as_bytes()),
-                user_handle: None,
-            },
-        },
+        credential: build_get_response(&target_cred_id, &parts, &der_sig),
     })
 }
 
 fn save_helper_vault(path: &Path, vault: &HelperVaultFile) -> Result<(), PasskeyError> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| PasskeyError::Store("helper vault path has no parent".to_owned()))?;
-    ensure_not_symlink(dir, "helper vault dir")?;
-    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-        return Err(PasskeyError::Store(format!(
-            "helper vault dir does not exist: {}",
-            dir.display()
-        )));
-    }
-    ensure_not_symlink(path, "helper vault file")?;
     let bytes = Zeroizing::new(
         serde_json::to_vec_pretty(vault)
             .map_err(|e| PasskeyError::Store(format!("couldn't serialize helper vault: {e}")))?,
     );
-    write_private_atomic(path, &bytes)
-        .map_err(|e| PasskeyError::Store(format!("couldn't write helper vault: {e}")))
+    crate::fs_util::write_atomic_file(path, &bytes, 0o600, None).map_err(PasskeyError::Store)
 }
 
 /// Checks whether the root-owned Linux Polkit passkey helper, its dedicated policy, and
@@ -999,128 +929,6 @@ pub fn can_install_linux_helper() -> bool {
     }
 }
 
-/// Reaps a timed-out child process (such as setuid-root `pkexec`) without blocking the
-/// caller thread if `child.kill()` fails with `EPERM`.
-#[cfg(target_os = "linux")]
-fn reap_timed_out_child(
-    mut child: std::process::Child,
-    in_handle: Option<std::thread::JoinHandle<()>>,
-    out_handle: std::thread::JoinHandle<Vec<u8>>,
-    err_handle: std::thread::JoinHandle<Vec<u8>>,
-    guard: Option<InstallGuard>,
-) {
-    if child.kill().is_ok() {
-        let _ = child.wait();
-        if let Some(h) = in_handle {
-            let _ = h.join();
-        }
-        let _ = out_handle.join();
-        let _ = err_handle.join();
-        drop(guard);
-    } else {
-        // Setuid-root `pkexec` cannot be signalled by an unprivileged caller (`EPERM`).
-        // Detach a lightweight reaper so the caller gets an immediate timeout error
-        // while keeping `guard` (when present) held until the lingering prompt exits.
-        let _ = std::thread::Builder::new()
-            .name("pkexec-reaper".to_owned())
-            .spawn(move || {
-                let _guard = guard;
-                let _ = child.wait();
-                if let Some(h) = in_handle {
-                    let _ = h.join();
-                }
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-            });
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn run_pkexec_install_child(
-    pkexec: &Path,
-    mode: &str,
-    helper_bin: &Path,
-    expected_bin_sha: &str,
-    expected_policy_sha: &str,
-    guard: InstallGuard,
-) -> Result<std::process::ExitStatus, PasskeyError> {
-    use std::io::{Read as _, Write as _};
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
-    const MAX_OUT: u64 = 64 * 1024;
-
-    let mut child = Command::new(pkexec)
-        .arg("/bin/sh")
-        .arg("-c")
-        .arg(INSTALL_HELPER_SH)
-        .arg("_")
-        .arg(mode)
-        .arg(helper_bin)
-        .arg(expected_bin_sha)
-        .arg(expected_policy_sha)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| PasskeyError::NotAllowed(format!("Couldn't start Polkit prompt: {e}")))?;
-
-    // Stream the compile-time embedded Polkit policy over stdin on a background thread so
-    // the timeout/wait loop runs immediately even while Polkit waits for user confirmation.
-    let mut stdin_pipe = child.stdin.take();
-    let in_handle = std::thread::spawn(move || {
-        if let Some(ref mut pipe) = stdin_pipe {
-            let _ = pipe.write_all(EMBEDDED_POLKIT_POLICY.as_bytes());
-            let _ = pipe.flush();
-        }
-        drop(stdin_pipe);
-    });
-
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stdout {
-            let _ = pipe.take(MAX_OUT).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stderr {
-            let _ = pipe.take(MAX_OUT).read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if started.elapsed() > INSTALL_TIMEOUT => {
-                reap_timed_out_child(child, Some(in_handle), out_handle, err_handle, Some(guard));
-                return Err(PasskeyError::NotAllowed(
-                    "Fingerprint setup timed out.".to_owned(),
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => {
-                reap_timed_out_child(child, Some(in_handle), out_handle, err_handle, Some(guard));
-                return Err(PasskeyError::NotAllowed(
-                    "Couldn't enable Fingerprint unlock.".to_owned(),
-                ));
-            }
-        }
-    };
-
-    let _ = in_handle.join();
-    let _ = out_handle.join();
-    let _ = err_handle.join();
-    drop(guard);
-    Ok(status)
-}
-
 /// Installs the Linux Polkit passkey helper via the native desktop `pkexec` prompt using a
 /// hardcoded literal atomic shell recipe (never executing a user-writable `.sh` file as
 /// root, never loading the Polkit policy from disk, and accepting only root-owned or
@@ -1161,16 +969,35 @@ pub fn install_helper_via_pkexec() -> Result<(), PasskeyError> {
     };
     let expected_policy_sha = embedded_policy_sha256_hex();
 
-    let status = run_pkexec_install_child(
-        &pkexec,
-        mode,
-        helper_bin,
-        expected_bin_sha,
-        &expected_policy_sha,
-        guard,
-    )?;
-    if !status.success() {
-        return match status.code() {
+    let mut cmd = std::process::Command::new(&pkexec);
+    cmd.arg("/bin/sh")
+        .arg("-c")
+        .arg(INSTALL_HELPER_SH)
+        .arg("_")
+        .arg(mode)
+        .arg(helper_bin)
+        .arg(expected_bin_sha)
+        .arg(&expected_policy_sha);
+    let out = crate::process::run_piped_with_reaper(
+        &mut cmd,
+        Some(Zeroizing::new(EMBEDDED_POLKIT_POLICY.as_bytes().to_vec())),
+        64 * 1024,
+        std::time::Duration::from_secs(120),
+        Some(guard),
+    )
+    .map_err(|e| match e {
+        crate::process::PipedError::Spawn(err) => {
+            PasskeyError::NotAllowed(format!("Couldn't start Polkit prompt: {err}"))
+        }
+        crate::process::PipedError::TimedOut { .. } => {
+            PasskeyError::NotAllowed("Fingerprint setup timed out.".to_owned())
+        }
+        crate::process::PipedError::Wait { .. } => {
+            PasskeyError::NotAllowed("Couldn't enable Fingerprint unlock.".to_owned())
+        }
+    })?;
+    if !out.status.success() {
+        return match out.status.code() {
             Some(126 | 127) => Err(PasskeyError::NotAllowed(
                 "Fingerprint setup was cancelled.".to_owned(),
             )),
@@ -1248,13 +1075,6 @@ pub(crate) fn invoke_get(origin: &str, options: &GetOptions) -> Result<GetRespon
 
 #[cfg(target_os = "linux")]
 fn invoke_pkexec(req: &HelperRequest) -> Result<HelperResponse, PasskeyError> {
-    use std::io::{Read as _, Write as _};
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    const HELPER_TIMEOUT: Duration = Duration::from_secs(60);
-    const MAX_OUT: u64 = 128 * 1024;
-
     // Validate request size BEFORE spawning pkexec so oversized payloads never pop Polkit UI.
     let payload = encode_helper_request(req)?;
 
@@ -1267,73 +1087,31 @@ fn invoke_pkexec(req: &HelperRequest) -> Result<HelperResponse, PasskeyError> {
         PasskeyError::NotAllowed("pkexec is not available on this system.".to_owned())
     })?;
 
-    let mut child = Command::new(&pkexec)
-        .arg(HELPER_BIN_PATH)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| PasskeyError::NotAllowed(format!("Couldn't start pkexec: {e}")))?;
-
-    // Write stdin on a background thread and drop immediately so we always enter the
-    // 60s timeout/kill/reap loop regardless of pipe buffer size or Polkit dialog pause.
-    let mut stdin_pipe = child.stdin.take();
-    let in_handle = std::thread::spawn(move || {
-        if let Some(ref mut pipe) = stdin_pipe {
-            let _ = pipe.write_all(&payload);
-            let _ = pipe.flush();
+    let mut cmd = std::process::Command::new(&pkexec);
+    cmd.arg(HELPER_BIN_PATH);
+    let out = crate::process::run_piped_with_reaper::<()>(
+        &mut cmd,
+        Some(Zeroizing::new(payload)),
+        128 * 1024,
+        std::time::Duration::from_secs(60),
+        None,
+    )
+    .map_err(|e| match e {
+        crate::process::PipedError::Spawn(err) => {
+            PasskeyError::NotAllowed(format!("Couldn't start pkexec: {err}"))
         }
-        drop(stdin_pipe);
-    });
-
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stdout {
-            let _ = pipe.take(MAX_OUT).read_to_end(&mut buf);
+        crate::process::PipedError::TimedOut { .. } | crate::process::PipedError::Wait { .. } => {
+            PasskeyError::NotAllowed("Passkey verification timed out.".to_owned())
         }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stderr {
-            let _ = pipe.take(MAX_OUT).read_to_end(&mut buf);
-        }
-        buf
-    });
+    })?;
 
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if started.elapsed() > HELPER_TIMEOUT => {
-                reap_timed_out_child(child, Some(in_handle), out_handle, err_handle, None);
-                return Err(PasskeyError::NotAllowed(
-                    "Passkey verification timed out.".to_owned(),
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => {
-                reap_timed_out_child(child, Some(in_handle), out_handle, err_handle, None);
-                return Err(PasskeyError::NotAllowed(
-                    "Passkey verification timed out.".to_owned(),
-                ));
-            }
-        }
-    };
-
-    let _ = in_handle.join();
-    let out_bytes = out_handle.join().unwrap_or_default();
-    let _err_bytes = err_handle.join().unwrap_or_default();
-
-    if !status.success() {
+    if !out.status.success() {
         return Err(PasskeyError::NotAllowed(
             "Passkey verification was cancelled or denied.".to_owned(),
         ));
     }
 
-    serde_json::from_slice::<HelperResponse>(&out_bytes)
+    serde_json::from_slice::<HelperResponse>(&out.stdout)
         .map_err(|e| PasskeyError::Store(format!("invalid helper response: {e}")))
 }
 

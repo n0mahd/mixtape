@@ -17,18 +17,19 @@
 //!   `sync_all`, and `rename`.
 
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{ErrorKind, Read as _, Write as _};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use tauri::Url;
 
+use crate::fs_util;
 use crate::process::{self, RunOutput};
 
 /// Hard cap on downloaded `mxtp` binary size (80 MiB).
@@ -242,140 +243,109 @@ fn curl_args_for(url: &Url, timeout: Duration) -> Vec<String> {
     args
 }
 
-fn wait_with_deadline(
-    child: &mut std::process::Child,
-    limit: Duration,
-) -> Option<std::process::ExitStatus> {
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) if started.elapsed() > limit => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => return None,
-        }
-    }
+enum CurlStreamErr {
+    Io(String),
+    Overflow,
+    TimedOut,
+    Failed(String),
 }
 
-/// Downloads a small UTF-8 text resource with strict URL and byte-size bounds.
-fn download_text(raw_url: &str, max_bytes: u64, timeout: Duration) -> Result<String, String> {
-    let url = validate_download_url(raw_url)?;
-    let curl = curl_path()?;
-    let args = curl_args_for(&url, timeout);
+/// Streams a validated `curl` download through `on_chunk`, enforcing `max_bytes` and
+/// `timeout` and always reaping the child process.
+fn run_curl_stream<F>(
+    url: &Url,
+    max_bytes: u64,
+    timeout: Duration,
+    mut on_chunk: F,
+) -> Result<u64, CurlStreamErr>
+where
+    F: FnMut(&[u8]) -> Result<(), String>,
+{
+    let curl = curl_path().map_err(CurlStreamErr::Failed)?;
+    let args = curl_args_for(url, timeout);
     let mut child = Command::new(&curl)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Couldn't start curl: {e}"))?;
+        .map_err(|e| CurlStreamErr::Failed(format!("Couldn't start curl: {e}")))?;
 
     let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut s) = stderr {
-            let _ = s.take(8192).read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).trim().to_owned()
-    });
+    let err_thread = process::spawn_bounded_reader(child.stderr.take(), 8192);
 
-    let mut bytes = Vec::new();
+    let mut total: u64 = 0;
     let mut overflow = false;
+    let mut io_err: Option<String> = None;
     if let Some(ref mut out) = stdout {
         let mut chunk = [0_u8; 8192];
         loop {
             match out.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if (bytes.len() as u64).saturating_add(n as u64) > max_bytes {
+                    total = total.saturating_add(n as u64);
+                    if total > max_bytes {
                         overflow = true;
                         let _ = child.kill();
                         break;
                     }
-                    bytes.extend_from_slice(&chunk[..n]);
+                    if let Err(msg) = on_chunk(&chunk[..n]) {
+                        io_err = Some(msg);
+                        let _ = child.kill();
+                        break;
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => break,
+                Err(e) => {
+                    io_err = Some(format!("Download interrupted: {e}"));
+                    let _ = child.kill();
+                    break;
+                }
             }
         }
     }
-    let status = wait_with_deadline(&mut child, timeout);
-    let err_msg = err_thread.join().unwrap_or_default();
-    if overflow {
-        return Err(format!(
-            "Response from {} exceeded {max_bytes} bytes.",
-            url.origin().ascii_serialization()
-        ));
+    let status = process::wait_with_deadline(&mut child, timeout, Duration::from_millis(25));
+    let err_bytes = err_thread.join().unwrap_or_default();
+    let err_msg = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+
+    if let Some(msg) = io_err {
+        Err(CurlStreamErr::Io(msg))
+    } else if overflow {
+        Err(CurlStreamErr::Overflow)
+    } else if status.is_none() {
+        Err(CurlStreamErr::TimedOut)
+    } else if !status.is_some_and(|s| s.success()) {
+        Err(CurlStreamErr::Failed(err_msg))
+    } else {
+        Ok(total)
     }
-    match status {
-        Some(s) if s.success() => {
+}
+
+/// Downloads a small UTF-8 text resource with strict URL and byte-size bounds.
+fn download_text(raw_url: &str, max_bytes: u64, timeout: Duration) -> Result<String, String> {
+    let url = validate_download_url(raw_url)?;
+    let mut bytes = Vec::new();
+    match run_curl_stream(&url, max_bytes, timeout, |chunk| {
+        bytes.extend_from_slice(chunk);
+        Ok(())
+    }) {
+        Ok(_) => {
             String::from_utf8(bytes).map_err(|_| "Downloaded text was not valid UTF-8.".to_owned())
         }
-        Some(_) => Err(if err_msg.is_empty() {
+        Err(CurlStreamErr::Overflow) => Err(format!(
+            "Response from {} exceeded {max_bytes} bytes.",
+            url.origin().ascii_serialization()
+        )),
+        Err(CurlStreamErr::TimedOut) => Err(format!(
+            "Download timed out after {} seconds.",
+            timeout.as_secs()
+        )),
+        Err(CurlStreamErr::Io(msg)) => Err(msg),
+        Err(CurlStreamErr::Failed(err_msg)) => Err(if err_msg.is_empty() {
             format!("Couldn't download from {url}.")
         } else {
             process::clean(&err_msg, &[])
         }),
-        None => Err(format!(
-            "Download timed out after {} seconds.",
-            timeout.as_secs()
-        )),
-    }
-}
-
-struct StreamOutcome {
-    total: u64,
-    digest: String,
-    overflow: bool,
-    io_err: Option<String>,
-}
-
-fn stream_into_file(
-    out: &mut impl std::io::Read,
-    file: &mut File,
-    child: &mut std::process::Child,
-    max_bytes: u64,
-) -> StreamOutcome {
-    let mut hasher = Sha256::new();
-    let mut total: u64 = 0;
-    let mut overflow = false;
-    let mut io_err: Option<String> = None;
-    let mut chunk = [0_u8; 8192];
-    loop {
-        match out.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                total = total.saturating_add(n as u64);
-                if total > max_bytes {
-                    overflow = true;
-                    let _ = child.kill();
-                    break;
-                }
-                hasher.update(&chunk[..n]);
-                if let Err(e) = file.write_all(&chunk[..n]) {
-                    io_err = Some(format!("Couldn't write downloaded binary: {e}"));
-                    let _ = child.kill();
-                    break;
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => {
-                io_err = Some(format!("Download interrupted: {e}"));
-                let _ = child.kill();
-                break;
-            }
-        }
-    }
-    StreamOutcome {
-        total,
-        digest: hex_digest(&hasher.finalize()),
-        overflow,
-        io_err,
     }
 }
 
@@ -388,88 +358,42 @@ fn download_binary_to_file(
     timeout: Duration,
 ) -> Result<(u64, String), String> {
     let url = validate_download_url(raw_url)?;
-    let curl = curl_path()?;
-    let args = curl_args_for(&url, timeout);
+    let mut file = fs_util::open_new_temp(tmp_path, 0o600)
+        .map_err(|e| format!("Couldn't create temporary file {}: {e}", tmp_path.display()))?;
+    let mut hasher = Sha256::new();
 
-    let mut file = open_new_private_temp(tmp_path)?;
-    let mut child = match Command::new(&curl)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            drop(file);
-            let _ = fs::remove_file(tmp_path);
-            return Err(format!("Couldn't start curl: {e}"));
-        }
-    };
-
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut s) = stderr {
-            let _ = s.take(8192).read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).trim().to_owned()
+    let streamed = run_curl_stream(&url, max_bytes, timeout, |chunk| {
+        hasher.update(chunk);
+        file.write_all(chunk)
+            .map_err(|e| format!("Couldn't write downloaded binary: {e}"))
     });
-
-    let streamed = stdout.as_mut().map_or_else(
-        || StreamOutcome {
-            total: 0,
-            digest: String::new(),
-            overflow: false,
-            io_err: None,
-        },
-        |out| stream_into_file(out, &mut file, &mut child, max_bytes),
-    );
-    let status = wait_with_deadline(&mut child, timeout);
-    let err_msg = err_thread.join().unwrap_or_default();
-
-    let fail_msg = if let Some(err) = streamed.io_err {
-        Some(err)
-    } else if streamed.overflow {
-        Some(format!(
+    let result = match streamed {
+        Ok(0) => Err("The downloaded mxtp binary was empty.".to_owned()),
+        Ok(total) => file
+            .sync_all()
+            .map(|()| (total, hex_digest(&hasher.finalize())))
+            .map_err(|e| format!("Couldn't sync downloaded binary to disk: {e}")),
+        Err(CurlStreamErr::Io(msg)) => Err(msg),
+        Err(CurlStreamErr::Overflow) => Err(format!(
             "The downloaded mxtp binary exceeded the {} MiB safety limit.",
             max_bytes / (1024 * 1024)
-        ))
-    } else if status.is_none() {
-        Some(format!(
+        )),
+        Err(CurlStreamErr::TimedOut) => Err(format!(
             "Downloading mxtp timed out after {} seconds.",
             timeout.as_secs()
-        ))
-    } else if !status.is_some_and(|s| s.success()) {
-        Some(if err_msg.is_empty() {
+        )),
+        Err(CurlStreamErr::Failed(err_msg)) => Err(if err_msg.is_empty() {
             format!("Couldn't download mxtp from {url}.")
         } else {
             format!("Couldn't download mxtp: {}", process::clean(&err_msg, &[]))
-        })
-    } else if streamed.total == 0 {
-        Some("The downloaded mxtp binary was empty.".to_owned())
-    } else if let Err(e) = file.sync_all() {
-        Some(format!("Couldn't sync downloaded binary to disk: {e}"))
-    } else {
-        None
+        }),
     };
 
     drop(file);
-    if let Some(msg) = fail_msg {
+    if result.is_err() {
         let _ = fs::remove_file(tmp_path);
-        return Err(msg);
     }
-    Ok((streamed.total, streamed.digest))
-}
-
-fn open_new_private_temp(path: &Path) -> Result<File, String> {
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    opts.open(path)
-        .map_err(|e| format!("Couldn't create temporary file {}: {e}", path.display()))
+    result
 }
 
 /// Lexically normalizes `.` and `..` components without following symlinks on disk.
@@ -488,37 +412,6 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn ensure_real_dir(path: &Path, mode: u32) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(format!(
-                    "Refusing to install through non-directory or symlink {}.",
-                    path.display()
-                ));
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            builder.mode(mode);
-            #[cfg(not(unix))]
-            let _ = mode;
-            builder
-                .create(path)
-                .map_err(|err| format!("Couldn't create {}: {err}", path.display()))?;
-            let meta = fs::symlink_metadata(path)
-                .map_err(|err| format!("Couldn't verify {}: {err}", path.display()))?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(format!("Refusing symlinked directory {}.", path.display()));
-            }
-            Ok(())
-        }
-        Err(e) => Err(format!("Couldn't inspect {}: {e}", path.display())),
-    }
-}
-
 /// Ensures `~/.local` and `~/.local/bin` are real directories (never symlinks) and verifies
 /// `~/.local/bin/mxtp` is safe to atomically replace.
 ///
@@ -531,8 +424,8 @@ pub fn prepare_install_destination(home: &Path) -> Result<PathBuf, String> {
     }
     let local = home.join(".local");
     let bin_dir = local.join("bin");
-    ensure_real_dir(&local, 0o755)?;
-    ensure_real_dir(&bin_dir, 0o755)?;
+    fs_util::ensure_real_dir(&local, 0o755)?;
+    fs_util::ensure_real_dir(&bin_dir, 0o755)?;
 
     let dest = bin_dir.join("mxtp");
     match fs::symlink_metadata(&dest) {
@@ -568,13 +461,6 @@ pub fn prepare_install_destination(home: &Path) -> Result<PathBuf, String> {
         Err(e) => return Err(format!("Couldn't inspect {}: {e}", dest.display())),
     }
     Ok(dest)
-}
-
-fn random_tmp_path(bin_dir: &Path) -> PathBuf {
-    let mut rnd = [0_u8; 8];
-    let _ = getrandom::fill(&mut rnd);
-    let suffix = u64::from_ne_bytes(rnd);
-    bin_dir.join(format!(".mxtp.tmp-{}-{suffix:016x}", std::process::id()))
 }
 
 /// Downloads `mxtp` for the current platform from `hub_origin`, verifies SHA-256 when
@@ -762,7 +648,7 @@ fn install_verified_binary(
     let bin_dir = dest
         .parent()
         .ok_or_else(|| "Invalid install destination.".to_owned())?;
-    let tmp = random_tmp_path(bin_dir);
+    let tmp = fs_util::random_tmp_path(bin_dir, "mxtp");
 
     let (bytes, actual_sha) = download_binary_to_file(binary_url, &tmp, max_bytes, BINARY_TIMEOUT)?;
     if !actual_sha.eq_ignore_ascii_case(expected_sha) {
@@ -806,47 +692,7 @@ pub(crate) fn is_safe_sandbox_path_line(line: &str) -> bool {
 
 #[cfg(unix)]
 fn write_unit_file(path: &Path, content: &str) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "Invalid service file path.".to_owned())?;
-    fs::create_dir_all(parent).map_err(|e| format!("Couldn't create {}: {e}", parent.display()))?;
-    let parent_meta = fs::symlink_metadata(parent)
-        .map_err(|e| format!("Couldn't inspect {}: {e}", parent.display()))?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-        return Err(format!(
-            "Refusing to write service file into symlink or non-directory {}.",
-            parent.display()
-        ));
-    }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || meta.is_dir())
-    {
-        return Err(format!(
-            "Refusing to overwrite symlink or directory {}.",
-            path.display()
-        ));
-    }
-    let tmp = random_tmp_path(parent);
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o644)
-        .open(&tmp)
-        .map_err(|e| format!("Couldn't create {}: {e}", tmp.display()))?;
-    if let Err(e) = file
-        .write_all(content.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Couldn't write {}: {e}", path.display()));
-    }
-    drop(file);
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Couldn't install {}: {e}", path.display()));
-    }
-    Ok(())
+    fs_util::write_atomic_file(path, content.as_bytes(), 0o644, Some((0o755, false)))
 }
 
 /// Enables Mixtape's background sync services (`mxtp.timer` + `mxtp-wake.service` on Linux,
@@ -1229,65 +1075,13 @@ pub fn write_macos_hub_plist(
     let library = home.join("Library");
     let agents = library.join("LaunchAgents");
     let logs = library.join("Logs");
-    ensure_real_dir(&library, 0o755)?;
-    ensure_real_dir(&agents, 0o755)?;
-    ensure_real_dir(&logs, 0o755)?;
-
-    let log_path = logs.join("mixtape-hub.log");
-    match fs::symlink_metadata(&log_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(format!(
-                    "Refusing to use symlink or non-regular file for hub log {}.",
-                    log_path.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("Couldn't inspect {}: {e}", log_path.display())),
-    }
+    fs_util::ensure_real_dir(&library, 0o755)?;
+    fs_util::ensure_real_dir(&agents, 0o755)?;
+    fs_util::ensure_real_dir(&logs, 0o755)?;
+    fs_util::ensure_regular_or_absent(&logs.join("mixtape-hub.log"), "hub log")?;
 
     let plist_path = macos_hub_plist_path(home);
-    match fs::symlink_metadata(&plist_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(format!(
-                    "Refusing to overwrite symlink or non-regular file {}.",
-                    plist_path.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("Couldn't inspect {}: {e}", plist_path.display())),
-    }
-    let tmp = random_tmp_path(&agents);
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| format!("Couldn't create {}: {e}", tmp.display()))?;
-    if let Err(e) = file
-        .write_all(plist.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Couldn't write {}: {e}", plist_path.display()));
-    }
-    if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "Couldn't secure permissions on {}: {e}",
-            plist_path.display()
-        ));
-    }
-    drop(file);
-    if let Err(e) = fs::rename(&tmp, &plist_path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Couldn't install {}: {e}", plist_path.display()));
-    }
+    fs_util::write_atomic_file(&plist_path, plist.as_bytes(), 0o600, None)?;
     Ok(plist_path)
 }
 

@@ -4,12 +4,14 @@
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 /// The most of a command's output the window is given.
 const MAX_OUTPUT: usize = 64 * 1024;
@@ -35,38 +37,177 @@ impl RunOutput {
     }
 }
 
-/// Runs `program args` and waits at most `limit`, killing it after that.
-#[must_use]
-pub fn run(program: &Path, args: &[&str], limit: Duration, secrets: &[&str]) -> RunOutput {
-    let child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let mut child = match child {
-        Ok(c) => c,
-        Err(e) => return RunOutput::failed(format!("Couldn't start {}: {e}", program.display())),
-    };
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let out = std::thread::spawn(move || drain(stdout.as_mut()));
-    let err = std::thread::spawn(move || drain(stderr.as_mut()));
+/// Raw output collected from a bounded piped subprocess run.
+pub(crate) struct PipedOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Failure modes of [`run_piped_with_reaper`].
+pub(crate) enum PipedError {
+    Spawn(std::io::Error),
+    TimedOut { stdout: Vec<u8>, stderr: Vec<u8> },
+    Wait { stdout: Vec<u8>, stderr: Vec<u8> },
+}
+
+/// Drains at most `max_bytes` from an optional pipe on a background thread.
+pub(crate) fn spawn_bounded_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    max_bytes: u64,
+) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = pipe {
+            let _ = p.take(max_bytes).read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+/// Waits for `child` up to `limit`, killing and reaping it if the deadline expires.
+pub(crate) fn wait_with_deadline(
+    child: &mut Child,
+    limit: Duration,
+    poll: Duration,
+) -> Option<ExitStatus> {
     let started = Instant::now();
-    let status = loop {
+    loop {
         match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
+            Ok(Some(status)) => return Some(status),
             Ok(None) if started.elapsed() > limit => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                return None;
+            }
+            Ok(None) => std::thread::sleep(poll),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Reaps a timed-out child process (such as setuid-root `pkexec`) without blocking the
+/// caller thread if `child.kill()` fails with `EPERM`.
+fn reap_timed_out_child<G: Send + 'static>(
+    mut child: Child,
+    in_handle: Option<JoinHandle<()>>,
+    out_handle: JoinHandle<Vec<u8>>,
+    err_handle: JoinHandle<Vec<u8>>,
+    guard: Option<G>,
+) -> (Vec<u8>, Vec<u8>) {
+    if child.kill().is_ok() {
+        let _ = child.wait();
+        if let Some(h) = in_handle {
+            let _ = h.join();
+        }
+        let stdout = out_handle.join().unwrap_or_default();
+        let stderr = err_handle.join().unwrap_or_default();
+        drop(guard);
+        (stdout, stderr)
+    } else {
+        // Setuid-root `pkexec` cannot be signalled by an unprivileged caller (`EPERM`).
+        // Detach a lightweight reaper so the caller gets an immediate timeout error
+        // while keeping `guard` (when present) held until the lingering prompt exits.
+        let _ = std::thread::Builder::new()
+            .name("pkexec-reaper".to_owned())
+            .spawn(move || {
+                let _guard = guard;
+                let _ = child.wait();
+                if let Some(h) = in_handle {
+                    let _ = h.join();
+                }
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+            });
+        (Vec::new(), Vec::new())
+    }
+}
+
+/// Spawns `cmd` with optional `Zeroizing` stdin, bounded stdout/stderr readers, a wall-clock
+/// timeout, and an `EPERM`-safe reaper that holds `guard` until any unkillable child exits.
+pub(crate) fn run_piped_with_reaper<G: Send + 'static>(
+    cmd: &mut Command,
+    stdin_bytes: Option<Zeroizing<Vec<u8>>>,
+    max_out: u64,
+    limit: Duration,
+    guard: Option<G>,
+) -> Result<PipedOutput, PipedError> {
+    let mut child = cmd
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(PipedError::Spawn)?;
+
+    // Write stdin on a background thread and drop immediately so the timeout/wait loop runs
+    // regardless of pipe buffer size or an interactive Polkit dialog pause.
+    let in_handle = stdin_bytes.map(|payload| {
+        let mut stdin_pipe = child.stdin.take();
+        std::thread::spawn(move || {
+            if let Some(ref mut pipe) = stdin_pipe {
+                let _ = pipe.write_all(&payload);
+                let _ = pipe.flush();
+            }
+            drop(stdin_pipe);
+            drop(payload);
+        })
+    });
+
+    let out_handle = spawn_bounded_reader(child.stdout.take(), max_out);
+    let err_handle = spawn_bounded_reader(child.stderr.take(), max_out);
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if started.elapsed() > limit => {
+                let (stdout, stderr) =
+                    reap_timed_out_child(child, in_handle, out_handle, err_handle, guard);
+                return Err(PipedError::TimedOut { stdout, stderr });
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => break None,
+            Err(_) => {
+                let (stdout, stderr) =
+                    reap_timed_out_child(child, in_handle, out_handle, err_handle, guard);
+                return Err(PipedError::Wait { stdout, stderr });
+            }
         }
     };
-    let mut text = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
+
+    if let Some(h) = in_handle {
+        let _ = h.join();
+    }
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    drop(guard);
+    Ok(PipedOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Runs `program args` and waits at most `limit`, killing it after that.
+#[must_use]
+pub fn run(program: &Path, args: &[&str], limit: Duration, secrets: &[&str]) -> RunOutput {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let (status, stdout, stderr) =
+        match run_piped_with_reaper::<()>(&mut cmd, None, (4 * MAX_OUTPUT) as u64, limit, None) {
+            Ok(out) => (Some(out.status), out.stdout, out.stderr),
+            Err(PipedError::Spawn(e)) => {
+                return RunOutput::failed(format!("Couldn't start {}: {e}", program.display()));
+            }
+            Err(PipedError::TimedOut { stdout, stderr } | PipedError::Wait { stdout, stderr }) => {
+                (None, stdout, stderr)
+            }
+        };
+    let mut text = String::from_utf8_lossy(&stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr);
     if !stderr.is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -81,14 +222,6 @@ pub fn run(program: &Path, args: &[&str], limit: Duration, secrets: &[&str]) -> 
         code: status.and_then(|s| s.code()),
         text: clean(&text, secrets),
     }
-}
-
-fn drain(pipe: Option<&mut impl Read>) -> String {
-    let mut bytes = Vec::new();
-    if let Some(p) = pipe {
-        let _ = p.take(4 * MAX_OUTPUT as u64).read_to_end(&mut bytes);
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// A tool's trimmed stdout when it exits 0 within five seconds (`systemctl`, `id`, …).

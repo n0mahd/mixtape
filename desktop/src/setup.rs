@@ -5,10 +5,7 @@
 //! (the `"main"` webview never sees the one-time setup token).
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
@@ -351,67 +348,8 @@ pub fn build_hub_init_plan(
 /// # Errors
 /// Returns an error if the config directory or token path is unsafe or cannot be written.
 pub fn write_private_token_file(path: &Path, token: &str) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "Invalid token file path.".to_owned())?;
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder
-        .create(parent)
-        .map_err(|e| format!("Couldn't create {}: {e}", parent.display()))?;
-    let parent_meta = fs::symlink_metadata(parent)
-        .map_err(|e| format!("Couldn't inspect {}: {e}", parent.display()))?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-        return Err(format!(
-            "Refusing to write token inside symlink or non-directory {}.",
-            parent.display()
-        ));
-    }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || meta.is_dir())
-    {
-        return Err(format!(
-            "Refusing to overwrite symlink or directory {}.",
-            path.display()
-        ));
-    }
-    let mut rnd = [0_u8; 8];
-    let _ = getrandom::fill(&mut rnd);
-    let tmp = parent.join(format!(
-        ".cf-token.tmp-{}-{:016x}",
-        std::process::id(),
-        u64::from_ne_bytes(rnd)
-    ));
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("Couldn't create token file: {e}"))?;
-    if let Err(e) = file
-        .write_all(token.trim().as_bytes())
-        .and_then(|()| file.write_all(b"\n"))
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Couldn't write tunnel token: {e}"));
-    }
-    #[cfg(unix)]
-    if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Couldn't secure tunnel token permissions: {e}"));
-    }
-    drop(file);
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Couldn't save tunnel token: {e}"));
-    }
-    Ok(())
+    let content = Zeroizing::new(format!("{}\n", token.trim()));
+    crate::fs_util::write_atomic_file(path, content.as_bytes(), 0o600, Some((0o700, false)))
 }
 
 /// The one-time passkey link `mxtp hub setup` prints, when it is on the hub's own
@@ -691,7 +629,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hub_init_request_redacts_token_and_token_file_enforces_0600_and_no_symlink() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let req = HubInitRequest {
             mode: HubReachMode::Cloudflare,
@@ -772,7 +710,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn find_tailscale_prefers_trusted_paths_and_refuses_unsafe_path_entries() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let root = tempfile::tempdir().unwrap();
         let trusted_dir = root.path().join("trusted");
