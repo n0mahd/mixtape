@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +20,8 @@ use serde_json::{Map, Value, json};
 use crate::builtin_t3;
 use crate::config::{Config, Paths};
 use crate::fsx;
+use crate::keep::Keeper;
+use crate::last::LastUpdate;
 use crate::plan::{normalize, read_themes_record, sha256_hex, write_themes_record};
 
 /// Built-in Herdr Desktop light theme slug (`mixtape-light.json`).
@@ -511,7 +514,7 @@ fn t3_status(env: &ThemeEnv) -> AppThemeStatus {
         .and_then(Value::as_str);
 
     let (active, mode) = match default_theme {
-        Some(builtin_t3::DUAL_SLUG) => {
+        Some(builtin_t3::DUAL_SLUG) if installed => {
             let mode = match default_appearance {
                 Some("light") => "light",
                 Some("dark") => "dark",
@@ -519,8 +522,20 @@ fn t3_status(env: &ThemeEnv) -> AppThemeStatus {
             };
             (true, Some(mode.to_owned()))
         }
-        Some(builtin_t3::LIGHT_SLUG) => (true, Some("light".to_owned())),
-        Some(builtin_t3::DARK_SLUG) => (true, Some("dark".to_owned())),
+        Some(slug)
+            if builtin_t3::is_legacy_split_slug(slug)
+                && is_regular_non_symlink_file(
+                    anchor,
+                    &themes_dir.join(format!("{slug}.json")),
+                ) =>
+        {
+            let mode = if slug == "mixtape-light" {
+                "light"
+            } else {
+                "dark"
+            };
+            (true, Some(mode.to_owned()))
+        }
         _ => (false, None),
     };
 
@@ -772,11 +787,147 @@ fn is_legacy_managed_symlink(
         .any(|r| resolved.starts_with(normalize(r))))
 }
 
+/// Backs up an existing user-customized T3 theme file into `<state_dir>/replaced/<YYYY-MM-DD>/...`
+/// atomically (mode `0600`, non-clobbering numeric suffix) before explicit replacement.
+fn backup_custom_t3_theme(
+    paths: &Paths,
+    dest: &Path,
+    filename: &str,
+    new_bytes: &[u8],
+    record: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let Ok(meta) = fs::symlink_metadata(dest) else {
+        return Ok(());
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.len() > MAX_SETTINGS_BYTES {
+        return Err(format!(
+            "{} is larger than 4 MiB; refusing to overwrite it without a backup",
+            dest.display()
+        ));
+    }
+    let existing_bytes =
+        fs::read(dest).map_err(|e| format!("couldn't read {}: {e}", dest.display()))?;
+    if existing_bytes == new_bytes {
+        return Ok(());
+    }
+    let existing_sha = sha256_hex(&existing_bytes);
+    if record.get(filename).is_some_and(|s| s == &existing_sha) {
+        return Ok(());
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let keeper = Keeper::new(&paths.replaced, &paths.home, now);
+    let executable = meta.permissions().mode() & 0o111 != 0;
+    keeper
+        .file(dest, &existing_bytes, executable)
+        .map_err(|e| {
+            format!(
+                "couldn't back up existing {} before replacing it: {e}",
+                dest.display()
+            )
+        })?;
+    Ok(())
+}
+
+/// Removes legacy split T3 themes (`mixtape-light.json`, `mixtape-dark.json`) in `themes_dir`
+/// ONLY if they are Mixtape-managed symlinks OR regular files whose SHA-256 matches
+/// [`builtin_t3::LEGACY_SPLIT_THEMES`] OR their ledger entry in `record` — never deleting a
+/// user-customized file. Also cleans up those slugs from `record` and removes stale legacy
+/// files under `~/.local/share/mixtape/builtin-t3-themes/`.
+fn cleanup_legacy_t3_split_themes(
+    env: &ThemeEnv,
+    themes_dir: &Path,
+    record: &mut BTreeMap<String, String>,
+    files_removed: &mut Vec<PathBuf>,
+) -> Result<bool, String> {
+    let mut record_changed = false;
+    for (slug, legacy_sha) in builtin_t3::LEGACY_SPLIT_THEMES {
+        let filename = format!("{slug}.json");
+        let dest = themes_dir.join(&filename);
+        match fs::symlink_metadata(&dest) {
+            Ok(m) if m.file_type().is_symlink() => {
+                if is_legacy_managed_symlink(themes_dir, &dest, &env.managed_roots).unwrap_or(false)
+                {
+                    fs::remove_file(&dest)
+                        .map_err(|e| format!("couldn't remove {}: {e}", dest.display()))?;
+                    files_removed.push(dest);
+                }
+            }
+            Ok(m) if m.is_file() && m.len() <= MAX_SETTINGS_BYTES => {
+                if let Ok(bytes) = fs::read(&dest) {
+                    let sha = sha256_hex(&bytes);
+                    let matches_ledger = record.get(&filename).is_some_and(|s| s == &sha);
+                    if sha == *legacy_sha || matches_ledger {
+                        fs::remove_file(&dest)
+                            .map_err(|e| format!("couldn't remove {}: {e}", dest.display()))?;
+                        files_removed.push(dest);
+                    }
+                }
+            }
+            Ok(_) | Err(_) => {}
+        }
+        if record.remove(&filename).is_some() {
+            record_changed = true;
+        }
+    }
+
+    // Remove stale legacy staging files under ~/.local/share/mixtape/builtin-t3-themes/.
+    let staging_dir = Paths::new(&env.home).builtin_t3_themes;
+    if reject_symlinks_along(&env.home, &staging_dir, true).unwrap_or(false) {
+        for (slug, _) in builtin_t3::LEGACY_SPLIT_THEMES {
+            let stale = staging_dir.join(format!("{slug}.json"));
+            if let Ok(m) = fs::symlink_metadata(&stale)
+                && !m.file_type().is_symlink()
+                && m.is_file()
+            {
+                let _ = fs::remove_file(&stale);
+            }
+        }
+    }
+
+    Ok(record_changed)
+}
+
+/// Clears stale built-in T3 theme conflict lines from `last-update.json` after an explicit
+/// `mxtp themes apply t3` succeeds. Leaves all other problems and missing/symlinked/oversized
+/// files (including symlinked ancestor directories) intact.
+fn clear_stale_t3_theme_problems(home: &Path, last_update_path: &Path) {
+    if reject_symlinks_along(home, last_update_path, false).is_err() {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(last_update_path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SETTINGS_BYTES {
+        return;
+    }
+    let Some(mut last) = LastUpdate::load(last_update_path) else {
+        return;
+    };
+    let before = last.problems.len();
+    last.problems.retain(|line| {
+        let is_builtin_t3 = line.contains(".t3/userdata/themes/mixtape.json")
+            || line.contains(".t3/userdata/themes/mixtape-light.json")
+            || line.contains(".t3/userdata/themes/mixtape-dark.json");
+        !is_builtin_t3
+    });
+    if last.problems.len() != before {
+        let _ = last.save(last_update_path);
+    }
+}
+
 fn apply_t3(env: &ThemeEnv, opts: ApplyOptions) -> Result<ApplyOutcome, String> {
     let anchor = safety_anchor(&env.home, &env.t3_home);
     let userdata = env.t3_userdata();
     let themes_dir = userdata.join("themes");
     let settings_path = userdata.join("settings.json");
+    let paths = Paths::new(&env.home);
+    let is_default_t3 = env.t3_home == env.home.join(".t3");
 
     // Pre-flight all paths & existing settings.json before creating or writing anything.
     let _ = reject_symlinks_along(anchor, &themes_dir, true)?;
@@ -793,33 +944,41 @@ fn apply_t3(env: &ThemeEnv, opts: ApplyOptions) -> Result<ApplyOutcome, String> 
     fs::create_dir_all(&themes_dir)
         .map_err(|e| format!("couldn't create {}: {e}", themes_dir.display()))?;
 
-    let (_, mut record) = read_themes_record(&env.home);
+    let mut record = if is_default_t3 {
+        read_themes_record(&env.home).1
+    } else {
+        BTreeMap::new()
+    };
     let mut files_written = Vec::new();
     for (slug, content) in builtin_t3::THEMES {
         let filename = format!("{slug}.json");
         let dest = themes_dir.join(&filename);
         validate_t3_theme_dest(&themes_dir, &dest, &env.managed_roots)?;
+        backup_custom_t3_theme(&paths, &dest, &filename, content.as_bytes(), &record)?;
         fsx::write_atomic(&dest, content.as_bytes(), Some(0o644))
             .map_err(|e| format!("couldn't write {}: {e}", dest.display()))?;
         record.insert(filename, sha256_hex(content.as_bytes()));
         files_written.push(dest);
     }
-    if env.t3_home == env.home.join(".t3") {
+    let mut legacy_removed = Vec::new();
+    cleanup_legacy_t3_split_themes(env, &themes_dir, &mut record, &mut legacy_removed)?;
+    if is_default_t3 {
         // Keep mxtp's passive-sync ownership record aligned when operating on ~/.t3.
         let _ = write_themes_record(&env.home, &record);
+        clear_stale_t3_theme_problems(&env.home, &paths.last_update);
     }
 
     let mut settings_updated = false;
     if let Some(mut loaded) = existing_settings {
-        let (theme_slug, appearance) = match opts.mode {
-            ThemeMode::Auto => (builtin_t3::DUAL_SLUG, "system"),
-            ThemeMode::Light => (builtin_t3::LIGHT_SLUG, "light"),
-            ThemeMode::Dark => (builtin_t3::DARK_SLUG, "dark"),
+        let appearance = match opts.mode {
+            ThemeMode::Auto => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
         };
         let stamp = fresh_timestamp(&loaded.map);
         loaded.map.insert(
             "defaultTheme".to_owned(),
-            Value::String(theme_slug.to_owned()),
+            Value::String(builtin_t3::DUAL_SLUG.to_owned()),
         );
         loaded.map.insert(
             "defaultAppearance".to_owned(),
@@ -880,10 +1039,15 @@ fn remove_t3(env: &ThemeEnv) -> Result<RemoveOutcome, String> {
     let userdata = env.t3_userdata();
     let themes_dir = userdata.join("themes");
     let settings_path = userdata.join("settings.json");
+    let is_default_t3 = env.t3_home == env.home.join(".t3");
 
     let _ = reject_symlinks_along(anchor, &themes_dir, true)?;
 
-    let (_, mut record): (_, BTreeMap<String, String>) = read_themes_record(&env.home);
+    let mut record: BTreeMap<String, String> = if is_default_t3 {
+        read_themes_record(&env.home).1
+    } else {
+        BTreeMap::new()
+    };
     let mut record_changed = false;
     let mut files_removed = Vec::new();
 
@@ -921,7 +1085,10 @@ fn remove_t3(env: &ThemeEnv) -> Result<RemoveOutcome, String> {
             record_changed = true;
         }
     }
-    if record_changed && env.t3_home == env.home.join(".t3") {
+    if cleanup_legacy_t3_split_themes(env, &themes_dir, &mut record, &mut files_removed)? {
+        record_changed = true;
+    }
+    if record_changed && is_default_t3 {
         let _ = write_themes_record(&env.home, &record);
     }
 
@@ -932,12 +1099,7 @@ fn remove_t3(env: &ThemeEnv) -> Result<RemoveOutcome, String> {
             .map
             .get("defaultTheme")
             .and_then(Value::as_str)
-            .is_some_and(|s| {
-                matches!(
-                    s,
-                    builtin_t3::DUAL_SLUG | builtin_t3::LIGHT_SLUG | builtin_t3::DARK_SLUG
-                )
-            });
+            .is_some_and(|s| s == builtin_t3::DUAL_SLUG || builtin_t3::is_legacy_split_slug(s));
         if is_mixtape {
             loaded.map.remove("defaultTheme");
             loaded.map.remove("defaultAppearance");
@@ -1439,7 +1601,7 @@ mod tests {
     }
 
     #[test]
-    fn t3_apply_modes_timestamps_legacy_symlink_replacement_and_remove() {
+    fn t3_apply_modes_timestamps_legacy_cleanup_and_remove() {
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1447,7 +1609,7 @@ mod tests {
         let env = ThemeEnv::isolated(home);
         assert!(!collect_status(&env).t3.detected && !env.t3_home.exists());
 
-        // Seed ~/.t3/userdata with a legacy Mixtape symlink + existing settings.json.
+        // Seed ~/.t3/userdata with legacy split Mixtape symlink + staging file + settings.json.
         let userdata = env.t3_userdata();
         let themes_dir = userdata.join("themes");
         fs::create_dir_all(&themes_dir).unwrap();
@@ -1455,6 +1617,9 @@ mod tests {
         fs::create_dir_all(legacy_src.parent().unwrap()).unwrap();
         fs::write(&legacy_src, "{}").unwrap();
         symlink(&legacy_src, themes_dir.join("mixtape-dark.json")).unwrap();
+        // Also seed a user-customized mixtape-light.json — must NEVER be deleted!
+        let user_custom_light = "{\"name\":\"My Custom Light\"}\n";
+        fs::write(themes_dir.join("mixtape-light.json"), user_custom_light).unwrap();
 
         let settings = userdata.join("settings.json");
         fs::write(
@@ -1463,16 +1628,18 @@ mod tests {
         )
         .unwrap();
 
-        // Symlink does NOT count as installed (O_NOFOLLOW rejects symlinks).
+        // Symlink / missing mixtape.json does NOT count as installed.
         let s_pre = collect_status(&env).t3;
         assert!(s_pre.detected && !s_pre.installed);
 
-        // Apply auto, light, and dark modes; verify regular files, preserved keys, and fresh timestamps.
+        // Apply auto, light, and dark modes: ONLY mixtape.json is written, `defaultTheme` is
+        // always `"mixtape"`, `defaultAppearance` switches system/light/dark, legacy symlink
+        // and staging file are removed, and user-customized mixtape-light.json is untouched.
         let mut prev_ts = String::new();
-        for (mode, want_theme, want_appearance) in [
-            (ThemeMode::Auto, "mixtape", "system"),
-            (ThemeMode::Light, "mixtape-light", "light"),
-            (ThemeMode::Dark, "mixtape-dark", "dark"),
+        for (mode, want_appearance) in [
+            (ThemeMode::Auto, "system"),
+            (ThemeMode::Light, "light"),
+            (ThemeMode::Dark, "dark"),
         ] {
             let out = apply_app(
                 &env,
@@ -1483,10 +1650,11 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(out.files_written.len(), 3);
+            assert_eq!(out.files_written.len(), 1);
+            assert_eq!(out.files_written[0], themes_dir.join("mixtape.json"));
             assert!(out.settings_updated);
             let v = read_json(&settings);
-            assert_eq!(v["defaultTheme"], want_theme);
+            assert_eq!(v["defaultTheme"], "mixtape");
             assert_eq!(v["defaultAppearance"], want_appearance);
             assert_eq!(v["mcpServers"]["demo"]["enabled"], true);
             assert_eq!(v["favorites"][0], "/tmp/a");
@@ -1498,23 +1666,48 @@ mod tests {
             let st = collect_status(&env).t3;
             assert!(st.installed && st.active && st.mode.as_deref() == Some(mode.as_str()));
         }
-        for (slug, _) in builtin_t3::THEMES {
-            let m = fs::symlink_metadata(themes_dir.join(format!("{slug}.json"))).unwrap();
-            assert!(m.is_file() && !m.file_type().is_symlink());
-        }
+        let m = fs::symlink_metadata(themes_dir.join("mixtape.json")).unwrap();
+        assert!(m.is_file() && !m.file_type().is_symlink());
+        assert!(
+            fs::symlink_metadata(themes_dir.join("mixtape-dark.json")).is_err(),
+            "legacy managed symlink mixtape-dark.json must be removed"
+        );
+        assert!(
+            !legacy_src.exists(),
+            "stale legacy staging file mixtape-dark.json must be removed"
+        );
+        assert_eq!(
+            fs::read_to_string(themes_dir.join("mixtape-light.json")).unwrap(),
+            user_custom_light,
+            "user-customized mixtape-light.json must never be deleted"
+        );
 
-        // Remove deletes only Mixtape themes and clears Mixtape keys while preserving mcpServers.
+        // Remove deletes mixtape.json and clears Mixtape keys while preserving mcpServers
+        // and user-customized files.
         let custom = themes_dir.join("hand-made.json");
         fs::write(&custom, "{}\n").unwrap();
         let rem = remove_app(&env, ThemeApp::T3).unwrap();
-        assert_eq!(rem.files_removed.len(), 3);
+        assert_eq!(rem.files_removed, vec![themes_dir.join("mixtape.json")]);
         assert!(rem.settings_updated && custom.is_file());
+        assert_eq!(
+            fs::read_to_string(themes_dir.join("mixtape-light.json")).unwrap(),
+            user_custom_light
+        );
         let v4 = read_json(&settings);
         assert!(v4.get("defaultTheme").is_none() && v4.get("defaultAppearance").is_none());
         assert!(
             v4.get("defaultThemeSetAt").is_none() && v4.get("defaultAppearanceSetAt").is_none()
         );
         assert_eq!(v4["mcpServers"]["demo"]["enabled"], true);
+
+        // Legacy defaultTheme ("mixtape-dark") in settings.json is also cleared by remove.
+        fs::write(
+            &settings,
+            "{\n  \"defaultTheme\": \"mixtape-dark\",\n  \"defaultAppearance\": \"dark\"\n}\n",
+        )
+        .unwrap();
+        assert!(remove_app(&env, ThemeApp::T3).unwrap().settings_updated);
+        assert!(read_json(&settings).get("defaultTheme").is_none());
 
         // Non-Mixtape theme in settings.json stays untouched by remove.
         fs::write(
@@ -1524,6 +1717,68 @@ mod tests {
         .unwrap();
         assert!(!remove_app(&env, ThemeApp::T3).unwrap().settings_updated);
         assert_eq!(read_json(&settings)["defaultTheme"], "catppuccin");
+    }
+
+    #[test]
+    fn t3_apply_backs_up_custom_mixtape_json_without_clobbering_and_clears_stale_problem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let env = ThemeEnv::isolated(home);
+        let paths = Paths::new(home);
+        let themes_dir = env.t3_userdata().join("themes");
+        fs::create_dir_all(&themes_dir).unwrap();
+
+        // Seed a user-customized mixtape.json (not tracked in t3-themes.json) and a stale
+        // Attention warning in last-update.json alongside an unrelated problem.
+        let custom_v1 = b"{\"name\":\"My Custom Mixtape v1\"}\n";
+        fs::write(themes_dir.join("mixtape.json"), custom_v1).unwrap();
+        LastUpdate {
+            number: 12,
+            at: 1_764_900_000,
+            summary: vec!["Applied update 12.".into()],
+            lines: vec![],
+            problems: vec![
+                "~/.t3/userdata/themes/mixtape.json is your own file, so Mixtape didn't overwrite it; remove it or run `mxtp themes apply t3` to replace it".into(),
+                "can't write ~/.codex/config.toml: permission denied".into(),
+            ],
+        }
+        .save(&paths.last_update)
+        .unwrap();
+
+        apply_app(&env, ThemeApp::T3, ApplyOptions::default()).unwrap();
+
+        // Built-in theme is installed and backup of custom_v1 exists under replaced/<date>/...
+        assert_eq!(
+            fs::read(themes_dir.join("mixtape.json")).unwrap(),
+            builtin_t3::DUAL_JSON.as_bytes()
+        );
+        let day_dir = fs::read_dir(&paths.replaced)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let backup1 = day_dir.join(".t3/userdata/themes/mixtape.json");
+        assert_eq!(fs::read(&backup1).unwrap(), custom_v1);
+        assert_eq!(
+            fs::symlink_metadata(&backup1).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Stale mixtape.json problem is cleared while unrelated problem stays intact.
+        let loaded = LastUpdate::load(&paths.last_update).unwrap();
+        assert_eq!(
+            loaded.problems,
+            vec!["can't write ~/.codex/config.toml: permission denied"]
+        );
+
+        // A second custom edit replaced on the same day gets a `.1` suffix (never clobbers backup1).
+        let custom_v2 = b"{\"name\":\"My Custom Mixtape v2\"}\n";
+        fs::write(themes_dir.join("mixtape.json"), custom_v2).unwrap();
+        apply_app(&env, ThemeApp::T3, ApplyOptions::default()).unwrap();
+        let backup2 = day_dir.join(".t3/userdata/themes/mixtape.json.1");
+        assert_eq!(fs::read(&backup1).unwrap(), custom_v1);
+        assert_eq!(fs::read(&backup2).unwrap(), custom_v2);
     }
 
     #[test]
@@ -1562,5 +1817,38 @@ mod tests {
         symlink(&outside, userdata.join("themes/mixtape.json")).unwrap();
         let err = apply_app(&env, ThemeApp::T3, ApplyOptions::default()).unwrap_err();
         assert!(err.contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn t3_status_not_active_when_theme_missing_or_symlinked() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let env = ThemeEnv::isolated(home);
+        let userdata = env.t3_userdata();
+        let themes_dir = userdata.join("themes");
+        fs::create_dir_all(&themes_dir).unwrap();
+        fs::write(
+            userdata.join("settings.json"),
+            "{\n  \"defaultTheme\": \"mixtape\",\n  \"defaultAppearance\": \"dark\"\n}\n",
+        )
+        .unwrap();
+
+        let missing = collect_status(&env).t3;
+        assert!(missing.detected);
+        assert!(!missing.installed);
+        assert!(!missing.active);
+        assert!(missing.mode.is_none());
+
+        let target = home.join("other-theme.json");
+        fs::write(&target, builtin_t3::DUAL_JSON).unwrap();
+        symlink(&target, themes_dir.join("mixtape.json")).unwrap();
+
+        let symlinked = collect_status(&env).t3;
+        assert!(symlinked.detected);
+        assert!(!symlinked.installed);
+        assert!(!symlinked.active);
+        assert!(symlinked.mode.is_none());
     }
 }

@@ -1268,7 +1268,9 @@ impl Tally {
             }
             Action::WriteFile { path, .. } | Action::RemoveFile { path, .. }
                 if *path == home.join(plan::T3_THEMES_RECORD) => {}
-            Action::RemoveFile { path, .. } if folders.of(path) == Some(Linked::T3Theme) => {}
+            Action::RemoveFile { path, .. }
+                if folders.of(path) == Some(Linked::T3Theme)
+                    || path.starts_with(home.join(".local/share/mixtape/builtin-t3-themes")) => {}
             Action::WriteFile { why, .. } if why.contains("MCP") => self.mcp = true,
             Action::WriteFile { .. } | Action::RemoveFile { .. } => {
                 self.hooks = true;

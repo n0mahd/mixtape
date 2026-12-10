@@ -152,6 +152,7 @@ fn plan_t3_themes(
         (&old_record, &mut next_record),
         is_managed,
     );
+    prune_stale_builtin_staging(plan, home);
     plan_themes_record(plan, home, old_record_bytes, &old_record, &next_record);
 }
 
@@ -166,6 +167,8 @@ fn plan_wanted_theme(
     let dest = themes_dir.join(filename);
     let shown = display(home, &dest);
     let wanted_sha = sha256_hex(wanted_bytes);
+    let is_builtin = filename == format!("{}.json", crate::builtin_t3::DUAL_SLUG)
+        && wanted_bytes == crate::builtin_t3::DUAL_JSON.as_bytes();
     match fs::symlink_metadata(&dest) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             plan.ensure_dir(themes_dir);
@@ -203,9 +206,11 @@ fn plan_wanted_theme(
         },
         Ok(m) if m.is_file() => {
             if m.len() > MAX_FILE {
-                plan.conflicts.push(format!(
-                    "{shown} is your own file, so Mixtape didn't overwrite it"
-                ));
+                if !is_builtin {
+                    plan.conflicts.push(format!(
+                        "{shown} is your own file, so Mixtape didn't overwrite it"
+                    ));
+                }
                 return;
             }
             let current_bytes = match fs::read(&dest) {
@@ -231,7 +236,7 @@ fn plan_wanted_theme(
                         detail: String::new(),
                     });
                     next_record.insert(filename.to_owned(), wanted_sha);
-                } else {
+                } else if !is_builtin {
                     plan.conflicts.push(format!(
                         "{shown} is your own file, so Mixtape didn't overwrite it; remove it or run `mxtp themes apply t3` to replace it"
                     ));
@@ -278,15 +283,20 @@ fn prune_removed_themes(
                 }
             }
             Ok(m) if m.is_file() && m.len() <= MAX_FILE => {
-                if let Some(tracked_sha) = old_record.get(&name) {
-                    if let Ok(current_bytes) = fs::read(&path)
-                        && sha256_hex(&current_bytes) == *tracked_sha
-                    {
-                        plan.actions.push(Action::RemoveFile {
-                            path,
-                            was: current_bytes,
-                            keep: false,
-                        });
+                let tracked_sha = old_record.get(&name).map(String::as_str);
+                let legacy_sha = crate::builtin_t3::legacy_split_sha_for_filename(&name);
+                if tracked_sha.is_some() || legacy_sha.is_some() {
+                    if let Ok(current_bytes) = fs::read(&path) {
+                        let current_sha = sha256_hex(&current_bytes);
+                        if tracked_sha.is_some_and(|s| s == current_sha)
+                            || legacy_sha.is_some_and(|s| s == current_sha)
+                        {
+                            plan.actions.push(Action::RemoveFile {
+                                path,
+                                was: current_bytes,
+                                keep: false,
+                            });
+                        }
                     }
                     next_record.remove(&name);
                 }
@@ -294,8 +304,42 @@ fn prune_removed_themes(
             _ => {}
         }
     }
-    next_record
-        .retain(|name, _| wanted_names.contains(name.as_str()) || themes_dir.join(name).exists());
+    next_record.retain(|name, _| {
+        wanted_names.contains(name.as_str())
+            || (crate::builtin_t3::legacy_split_sha_for_filename(name).is_none()
+                && themes_dir.join(name).exists())
+    });
+}
+
+/// Removes stale legacy `mixtape-light.json` and `mixtape-dark.json` staging files under
+/// `~/.local/share/mixtape/builtin-t3-themes/` left behind by older builds.
+fn prune_stale_builtin_staging(plan: &mut Plan, home: &Path) {
+    let mut cur = home.to_path_buf();
+    for segment in [".local", "share", "mixtape", "builtin-t3-themes"] {
+        cur.push(segment);
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return;
+        }
+    }
+    let staging_dir = cur;
+    for (slug, _) in crate::builtin_t3::LEGACY_SPLIT_THEMES {
+        let stale = staging_dir.join(format!("{slug}.json"));
+        if let Ok(m) = fs::symlink_metadata(&stale)
+            && !m.file_type().is_symlink()
+            && m.is_file()
+            && m.len() <= MAX_FILE
+            && let Ok(bytes) = fs::read(&stale)
+        {
+            plan.actions.push(Action::RemoveFile {
+                path: stale,
+                was: bytes,
+                keep: false,
+            });
+        }
+    }
 }
 
 fn plan_themes_record(

@@ -43,8 +43,8 @@ pub struct Paths {
     /// `~/.local/share/mixtape/builtin-skills`: skills mxtp carries itself, such as the
     /// `mixtape` skill that tells agents how to use Mixtape ([`crate::builtin`]).
     pub builtin_skills: PathBuf,
-    /// `~/.local/share/mixtape/builtin-t3-themes`: built-in Mixtape Light and Mixtape Dark
-    /// themes for T3 Code ([`crate::builtin_t3`]).
+    /// `~/.local/share/mixtape/builtin-t3-themes`: legacy staging folder from older builds
+    /// that symlinked built-in T3 Code themes ([`crate::builtin_t3`]).
     pub builtin_t3_themes: PathBuf,
     /// `~/.local/state/mixtape-client/replaced`: copies of what mxtp replaced or removed
     /// when what took its place doesn't hold the same bytes, by UTC date ([`crate::keep`]).

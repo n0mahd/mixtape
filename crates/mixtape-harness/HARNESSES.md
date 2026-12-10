@@ -168,10 +168,12 @@ Notes behind the table:
   also read for such names, since OpenCode merges it with the `.jsonc`.
 - `~/` and `$HOME/` at the start of a command, an argument, an env value or a `requires`
   path become the login's home when mxtp writes the entry; nothing else is expanded.
-- T3 Code user themes and keybindings (zero-fork): when `~/.t3` exists, mxtp links
-  the built-in `Mixtape Light` and `Mixtape Dark` themes (`~/.local/share/mixtape/builtin-t3-themes/`)
-  plus any valid `<knowledge>/t3/themes/<slug>.json` files into `.t3/userdata/themes/`
-  (owner themes override built-ins of the same slug). When `<knowledge>/t3/keybindings.json`
+- T3 Code user themes and keybindings (zero-fork): when `~/.t3` exists, mxtp installs
+  the built-in dual-mode `Mixtape` theme (`mixtape.json`, dark default with flat `variants.light`
+  and Tactile Studio CSS) as a regular file plus any valid `<knowledge>/t3/themes/<slug>.json`
+  files into `.t3/userdata/themes/` (owner themes override built-ins of the same slug;
+  unmodified legacy `mixtape-light.json` / `mixtape-dark.json` files are cleaned up automatically).
+  When `<knowledge>/t3/keybindings.json`
   exists and is a valid JSON array of objects, mxtp links it into
   `.t3/userdata/keybindings.json` without clobbering a divergent local file; when absent,
   any local `keybindings.json` is never touched. Machine-local T3 state

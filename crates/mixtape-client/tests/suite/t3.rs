@@ -1,19 +1,32 @@
 //! End-to-end integration tests for zero-fork T3 Code sync:
-//! - Built-in Mixtape Light & Mixtape Dark themes (`~/.t3/userdata/themes/`)
+//! - Built-in single dual-mode Mixtape theme (`~/.t3/userdata/themes/mixtape.json`)
+//! - Legacy split theme cleanup (`mixtape-light.json`, `mixtape-dark.json`) without touching
+//!   user-customized files
+//! - Passive sync adoption of identical `mixtape.json`, zero-warning preservation of custom
+//!   `mixtape.json`, and smooth upgrade of tracked older built-ins
 //! - Optional store-backed `t3/themes/*.json` (including overriding built-ins) and
 //!   `t3/keybindings.json` (never touching local keybindings when absent)
 //! - T3 Code `mcpServers` in `~/.t3/userdata/settings.json` (`{ enabled, transport }`,
 //!   zero foreign keys, preserving unrelated settings, fingerprint-based ownership)
 //! - Machines without `~/.t3` receive zero `.t3` files/folders.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 
 use crate::common::{Key, World, exists, link, snapshot, write};
 use mixtape_client::builtin_t3;
-use mixtape_client::plan::T3_RECORD;
+use mixtape_client::plan::{
+    T3_RECORD, T3_THEMES_RECORD, read_themes_record, sha256_hex, write_themes_record,
+};
 use mixtape_core::kernel::HarnessKind;
 use serde_json::Value;
+
+/// Exact legacy PR #69 `mixtape-light.json` (SHA-256 `b3a5e1c5...`) for cleanup tests.
+const LEGACY_PR69_LIGHT: &str = "{\n  \"name\": \"Mixtape Light\",\n  \"appearance\": \"light\",\n  \"canvas\": \"#F5F2EB\",\n  \"accent\": \"#1A6F82\",\n  \"colors\": {\n    \"chrome\": \"#FAF7F0\",\n    \"toolbar\": \"#FAF7F0\",\n    \"toolbarForeground\": \"#17171A\",\n    \"toolbarBorder\": \"#E4E0D7\",\n    \"text\": \"#17171A\",\n    \"border\": \"#E4E0D7\",\n    \"focus\": \"#1A6F82\",\n    \"sidebar\": \"#E8E6E0\",\n    \"sidebarForeground\": \"#17171A\",\n    \"sidebarBorder\": \"#CFCAC0\",\n    \"sidebarRowHover\": \"#DFDDD6\",\n    \"sidebarRowActive\": \"#D6D3CB\",\n    \"sidebarRowSelected\": \"#D1CEC5\",\n    \"error\": \"#BA2A20\",\n    \"warning\": \"#8A5A00\",\n    \"codeBackground\": \"#17171A\",\n    \"codeForeground\": \"#EDEAE4\",\n    \"terminalBackground\": \"#17171A\",\n    \"terminalForeground\": \"#EDEAE4\",\n    \"terminalCursor\": \"#3EC6E0\",\n    \"terminalSelection\": \"#1E4D5A\",\n    \"terminalScrollbar\": \"#4A4752\",\n    \"terminalScrollbarHover\": \"#7A7685\"\n  }\n}\n";
+
+/// Exact legacy PR #69 `mixtape-dark.json` (SHA-256 `8aca4f7d...`) for cleanup tests.
+const LEGACY_PR69_DARK: &str = "{\n  \"name\": \"Mixtape Dark\",\n  \"appearance\": \"dark\",\n  \"canvas\": \"#0D0C10\",\n  \"accent\": \"#3EC6E0\",\n  \"colors\": {\n    \"chrome\": \"#18171D\",\n    \"toolbar\": \"#18171D\",\n    \"toolbarForeground\": \"#EDEAE4\",\n    \"toolbarBorder\": \"#2B2930\",\n    \"text\": \"#EDEAE4\",\n    \"border\": \"#2B2930\",\n    \"focus\": \"#3EC6E0\",\n    \"sidebar\": \"#131217\",\n    \"sidebarForeground\": \"#D6D2DC\",\n    \"sidebarBorder\": \"#2B2930\",\n    \"sidebarRowHover\": \"#1E1D24\",\n    \"sidebarRowActive\": \"#26242E\",\n    \"sidebarRowSelected\": \"#2B2934\",\n    \"error\": \"#FF6B60\",\n    \"warning\": \"#FFB800\",\n    \"codeBackground\": \"#0A0A0C\",\n    \"codeForeground\": \"#EDEAE4\",\n    \"terminalBackground\": \"#0A0A0C\",\n    \"terminalForeground\": \"#EDEAE4\",\n    \"terminalCursor\": \"#3EC6E0\",\n    \"terminalSelection\": \"#1B4956\",\n    \"terminalScrollbar\": \"#3C3943\",\n    \"terminalScrollbarHover\": \"#6E6A78\"\n  }\n}\n";
 
 const CUSTOM_THEME: &str = r##"{
   "name": "Custom Studio",
@@ -103,15 +116,23 @@ fn t3_builtin_themes_custom_themes_overrides_and_malformed_handling() {
     let h = w.home().to_path_buf();
     fs::create_dir_all(h.join(".t3")).unwrap();
 
-    // First pass installs all three built-in themes as regular files and is idle on second pass.
+    // First pass installs ONLY the single dual-mode `mixtape.json` (zero split light/dark files)
+    // as a regular file and is idle on second pass.
     let pass = w.apply(1, &key);
     assert_clean(&pass.problems);
     let themes_dir = h.join(".t3/userdata/themes");
-    for (slug, expected) in builtin_t3::THEMES {
-        let dest = themes_dir.join(format!("{slug}.json"));
-        assert_regular_file(&dest);
-        assert_eq!(fs::read_to_string(&dest).unwrap(), expected);
-    }
+    assert_eq!(builtin_t3::THEMES.len(), 1);
+    let dest = themes_dir.join("mixtape.json");
+    assert_regular_file(&dest);
+    assert_eq!(fs::read_to_string(&dest).unwrap(), builtin_t3::DUAL_JSON);
+    assert!(
+        !exists(&themes_dir.join("mixtape-light.json")),
+        "must not install separate mixtape-light.json"
+    );
+    assert!(
+        !exists(&themes_dir.join("mixtape-dark.json")),
+        "must not install separate mixtape-dark.json"
+    );
     assert!(
         !exists(&w.paths.builtin_t3_themes),
         "regular-file install needs no staging directory under builtin-t3-themes"
@@ -125,10 +146,10 @@ fn t3_builtin_themes_custom_themes_overrides_and_malformed_handling() {
     // User's own hand-made theme stays untouched.
     write(&themes_dir.join("my-local.json"), CUSTOM_THEME);
 
-    // Knowledge adds custom theme, overrides mixtape-dark, and includes a malformed theme.
+    // Knowledge adds custom theme, overrides mixtape, and includes malformed themes.
     w.change_knowledge(&[
         ("t3/themes/custom.json", Some(CUSTOM_THEME)),
-        ("t3/themes/mixtape-dark.json", Some(OVERRIDE_DARK)),
+        ("t3/themes/mixtape.json", Some(OVERRIDE_DARK)),
         ("t3/themes/broken.json", Some("{not valid json")),
         ("t3/themes/Bad_Name.json", Some(CUSTOM_THEME)),
     ]);
@@ -138,23 +159,14 @@ fn t3_builtin_themes_custom_themes_overrides_and_malformed_handling() {
         fs::read_to_string(themes_dir.join("custom.json")).unwrap(),
         CUSTOM_THEME
     );
-    assert_regular_file(&themes_dir.join("mixtape-dark.json"));
-    assert_eq!(
-        fs::read_to_string(themes_dir.join("mixtape-dark.json")).unwrap(),
-        OVERRIDE_DARK,
-        "owner's knowledge override wins over built-in"
-    );
-    assert_regular_file(&themes_dir.join("mixtape-light.json"));
-    assert_eq!(
-        fs::read_to_string(themes_dir.join("mixtape-light.json")).unwrap(),
-        builtin_t3::LIGHT_JSON,
-        "non-overridden built-in stays in place"
-    );
     assert_regular_file(&themes_dir.join("mixtape.json"));
     assert_eq!(
         fs::read_to_string(themes_dir.join("mixtape.json")).unwrap(),
-        builtin_t3::DUAL_JSON
+        OVERRIDE_DARK,
+        "owner's knowledge override wins over built-in"
     );
+    assert!(!exists(&themes_dir.join("mixtape-light.json")));
+    assert!(!exists(&themes_dir.join("mixtape-dark.json")));
     assert!(!exists(&themes_dir.join("broken.json")));
     assert!(!exists(&themes_dir.join("Bad_Name.json")));
     assert_regular_file(&themes_dir.join("my-local.json"));
@@ -417,12 +429,12 @@ fn t3_only_machine_summary_counts_themes_keybindings_and_file_to_link() {
     }
     fs::create_dir_all(h.join(".t3")).unwrap();
 
-    // T3-only pass writing regular theme files (no MCP) must report 4 T3 Code themes
-    // (mixtape, mixtape-light, mixtape-dark, custom), never "everything was already in place".
+    // T3-only pass writing regular theme files (no MCP) must report 2 T3 Code themes
+    // (mixtape, custom), never "everything was already in place".
     let pass1 = w.apply(1, &key);
     assert_clean(&pass1.problems);
     assert_eq!(
-        pass1.summary[0], "Applied update 1 for T3 Code: linked 4 T3 Code themes.",
+        pass1.summary[0], "Applied update 1 for T3 Code: linked 2 T3 Code themes.",
         "{:?}",
         pass1.summary
     );
@@ -460,9 +472,9 @@ fn t3_only_machine_summary_counts_themes_keybindings_and_file_to_link() {
         "{full_summary}"
     );
 
-    // Replacing a built-in theme with an owner override on a T3-only machine also reports
+    // Replacing the built-in theme with an owner override on a T3-only machine also reports
     // the updated theme rather than "everything was already in place" or "hooks".
-    w.change_knowledge(&[("t3/themes/mixtape-dark.json", Some(OVERRIDE_DARK))]);
+    w.change_knowledge(&[("t3/themes/mixtape.json", Some(OVERRIDE_DARK))]);
     let pass3 = w.apply(3, &key);
     assert_clean(&pass3.problems);
     assert_eq!(
@@ -503,12 +515,18 @@ fn plan_t3_normalizes_relative_symlink_targets_for_ownership_checks() {
     )
     .unwrap();
 
-    // Legacy relative symlink into Mixtape's store or builtin-t3-themes is replaced
-    // atomically with a regular file (fixing T3 Code's O_NOFOLLOW rejection).
-    let legacy_builtin = themes_dir.join("mixtape-light.json");
+    // Legacy relative symlink for retired split built-in theme is removed automatically,
+    // while a legacy relative symlink for `mixtape.json` is replaced atomically with a regular file.
+    let legacy_dual = themes_dir.join("mixtape.json");
+    symlink(
+        "../../../.local/share/mixtape/builtin-t3-themes/mixtape.json",
+        &legacy_dual,
+    )
+    .unwrap();
+    let legacy_split = themes_dir.join("mixtape-light.json");
     symlink(
         "../../../.local/share/mixtape/builtin-t3-themes/mixtape-light.json",
-        &legacy_builtin,
+        &legacy_split,
     )
     .unwrap();
     let stale_legacy = themes_dir.join("retired-theme.json");
@@ -523,10 +541,14 @@ fn plan_t3_normalizes_relative_symlink_targets_for_ownership_checks() {
     assert_eq!(link(&kb), w.copy("knowledge/t3/keybindings.json"));
     assert_regular_file(&custom_theme);
     assert_eq!(fs::read_to_string(&custom_theme).unwrap(), CUSTOM_THEME);
-    assert_regular_file(&legacy_builtin);
+    assert_regular_file(&legacy_dual);
     assert_eq!(
-        fs::read_to_string(&legacy_builtin).unwrap(),
-        builtin_t3::LIGHT_JSON
+        fs::read_to_string(&legacy_dual).unwrap(),
+        builtin_t3::DUAL_JSON
+    );
+    assert!(
+        !exists(&legacy_split),
+        "legacy mixtape-light.json managed symlink must be removed"
     );
     assert!(
         !exists(&stale_legacy),
@@ -706,4 +728,112 @@ fn t3_mcp_env_self_heals_legacy_key_adopts_two_key_and_protects_sensitive() {
         pass3.problems
     );
     assert_eq!(fs::read_to_string(&settings).unwrap(), customized);
+}
+
+#[test]
+fn t3_passive_sync_cleans_legacy_split_files_preserves_custom_and_upgrades_tracked_builtin() {
+    let key = Key::new(8, "Laptop");
+    let mut w = World::new(&key);
+    let h = w.home().to_path_buf();
+    let themes_dir = h.join(".t3/userdata/themes");
+    let staging_dir = h.join(".local/share/mixtape/builtin-t3-themes");
+    fs::create_dir_all(&themes_dir).unwrap();
+
+    // Verify exact legacy hashes match LEGACY_SPLIT_THEMES.
+    assert_eq!(
+        sha256_hex(LEGACY_PR69_LIGHT.as_bytes()),
+        "b3a5e1c5f5da09242e24b677405b889ebfc572dc53ccd5b3fa2a93197bc8f737"
+    );
+    assert_eq!(
+        sha256_hex(LEGACY_PR69_DARK.as_bytes()),
+        "8aca4f7df663bf6df8c88b320d82f33a98ea3ad59ee4a3f61552ab6bb4789fd9"
+    );
+
+    // Case 1: Pre-existing identical mixtape.json + exact-hash legacy split files (NO t3-themes.json)
+    // + stale staging files under ~/.local/share/mixtape/builtin-t3-themes/.
+    write(&themes_dir.join("mixtape.json"), builtin_t3::DUAL_JSON);
+    write(&themes_dir.join("mixtape-light.json"), LEGACY_PR69_LIGHT);
+    write(&themes_dir.join("mixtape-dark.json"), LEGACY_PR69_DARK);
+    write(&staging_dir.join("mixtape-light.json"), LEGACY_PR69_LIGHT);
+    write(&staging_dir.join("mixtape-dark.json"), LEGACY_PR69_DARK);
+    assert!(!exists(&h.join(T3_THEMES_RECORD)));
+
+    let pass1 = w.apply(1, &key);
+    assert_clean(&pass1.problems);
+    assert_regular_file(&themes_dir.join("mixtape.json"));
+    assert_eq!(
+        fs::read_to_string(themes_dir.join("mixtape.json")).unwrap(),
+        builtin_t3::DUAL_JSON
+    );
+    assert!(
+        !exists(&themes_dir.join("mixtape-light.json")),
+        "unmodified legacy mixtape-light.json must be removed even without t3-themes.json"
+    );
+    assert!(
+        !exists(&themes_dir.join("mixtape-dark.json")),
+        "unmodified legacy mixtape-dark.json must be removed even without t3-themes.json"
+    );
+    assert!(!exists(&staging_dir.join("mixtape-light.json")));
+    assert!(!exists(&staging_dir.join("mixtape-dark.json")));
+    let (_, rec1) = read_themes_record(&h);
+    assert_eq!(rec1.len(), 1);
+    assert_eq!(
+        rec1["mixtape.json"],
+        "9d80bf586b77958b25d47f2696b2faabfe6aea1cc625875b426db6c6896c2dbb"
+    );
+
+    // Case 2: Customized mixtape.json (not matching ledger) + customized mixtape-light.json ->
+    // BOTH are left completely untouched by passive sync with ZERO Attention problems!
+    let custom_dual = "{\"name\":\"Mixtape (My Tweaks)\",\"appearance\":\"dark\",\"canvas\":\"#0D0C10\",\"accent\":\"#FF8A1F\",\"colors\":{\"text\":\"#EDEAE4\"}}\n";
+    let custom_light = "{\"name\":\"My Custom Light\",\"appearance\":\"light\",\"canvas\":\"#F5F2EB\",\"accent\":\"#1A6F82\",\"colors\":{\"text\":\"#17171A\"}}\n";
+    write(&themes_dir.join("mixtape.json"), custom_dual);
+    write(&themes_dir.join("mixtape-light.json"), custom_light);
+    // Seed a ledger entry for mixtape-light.json with the old hash to verify it's cleaned up
+    // from t3-themes.json without deleting the user's customized file.
+    write_themes_record(
+        &h,
+        &BTreeMap::from([(
+            "mixtape-light.json".to_owned(),
+            "b3a5e1c5f5da09242e24b677405b889ebfc572dc53ccd5b3fa2a93197bc8f737".to_owned(),
+        )]),
+    )
+    .unwrap();
+
+    let pass2 = w.apply(1, &key);
+    assert_clean(&pass2.problems);
+    assert_eq!(
+        fs::read_to_string(themes_dir.join("mixtape.json")).unwrap(),
+        custom_dual,
+        "passive sync must never overwrite a user-customized mixtape.json"
+    );
+    assert_eq!(
+        fs::read_to_string(themes_dir.join("mixtape-light.json")).unwrap(),
+        custom_light,
+        "passive sync must never delete a user-customized mixtape-light.json"
+    );
+    let (_, rec2) = read_themes_record(&h);
+    assert!(
+        !rec2.contains_key("mixtape-light.json"),
+        "retired mixtape-light.json slug must be cleaned from t3-themes.json"
+    );
+
+    // Case 3: Older PR #69 placeholder mixtape.json tracked in t3-themes.json upgrades smoothly
+    // to the new dual-mode built-in (`9d80bf58...`).
+    let old_pr69_placeholder = "{\"name\":\"Mixtape\",\"appearance\":\"dark\",\"canvas\":\"#0D0C10\",\"accent\":\"#3EC6E0\",\"colors\":{\"text\":\"#EDEAE4\"}}\n";
+    let old_sha = sha256_hex(old_pr69_placeholder.as_bytes());
+    write(&themes_dir.join("mixtape.json"), old_pr69_placeholder);
+    write_themes_record(&h, &BTreeMap::from([("mixtape.json".to_owned(), old_sha)])).unwrap();
+
+    let pass3 = w.apply(1, &key);
+    assert_clean(&pass3.problems);
+    assert_eq!(
+        fs::read_to_string(themes_dir.join("mixtape.json")).unwrap(),
+        builtin_t3::DUAL_JSON,
+        "tracked older built-in mixtape.json must upgrade smoothly"
+    );
+    let (_, rec3) = read_themes_record(&h);
+    assert_eq!(
+        rec3["mixtape.json"],
+        "9d80bf586b77958b25d47f2696b2faabfe6aea1cc625875b426db6c6896c2dbb"
+    );
 }
