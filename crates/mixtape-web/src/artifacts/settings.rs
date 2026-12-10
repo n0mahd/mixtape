@@ -7,7 +7,6 @@
 //! `hub.toml` does not explicitly set `artifact_bind` or `artifact_public_url`.
 
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::ArtifactConfig;
 use crate::AppState;
 use crate::change::{self, Actor, ChangeError, Outcome, RepoChange};
+use crate::json_store::JsonFile;
 
 const PUBLIC_SETTINGS_FILE: &str = "public.json";
 const MAX_PUBLIC_SETTINGS_BYTES: u64 = 64 * 1024;
@@ -254,6 +254,12 @@ pub(crate) fn validate_ui_public_url(
     Ok(Some(normalized))
 }
 
+fn public_settings_file(state_dir: &Path) -> JsonFile {
+    JsonFile::new(public_settings_path(state_dir))
+        .max_bytes(MAX_PUBLIC_SETTINGS_BYTES)
+        .private_dir()
+}
+
 /// Loads persisted UI public-listener settings from `<state_dir>/artifacts/public.json`.
 ///
 /// Refuses symlinks, non-regular files, and oversized files; invalid fields are dropped
@@ -263,58 +269,15 @@ pub(crate) fn load_public_settings(
     hub_host: Option<&str>,
     domains: &[Domain],
 ) -> PersistedPublicConfig {
-    let dir = state_dir.join("artifacts");
-    match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
-            tracing::warn!(
-                "ignoring {}: artifacts folder is a symlink or not a directory",
-                dir.display()
-            );
-            return PersistedPublicConfig::default();
-        }
-        Ok(_) => {}
-        Err(_) => return PersistedPublicConfig::default(),
-    }
-    let path = public_settings_path(state_dir);
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return PersistedPublicConfig::default();
-        }
-        Err(e) => {
-            tracing::warn!("cannot stat {}: {e}", path.display());
-            return PersistedPublicConfig::default();
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        tracing::warn!(
-            "ignoring {}: must be a regular file, not a symlink",
-            path.display()
-        );
-        return PersistedPublicConfig::default();
-    }
-    if meta.len() > MAX_PUBLIC_SETTINGS_BYTES {
-        tracing::warn!("ignoring {}: file is unexpectedly large", path.display());
-        return PersistedPublicConfig::default();
-    }
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::warn!("cannot read {}: {e}", path.display());
-            return PersistedPublicConfig::default();
-        }
-    };
-    let raw: PersistedPublicConfig = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!("cannot parse {}: {e}", path.display());
-            return PersistedPublicConfig::default();
-        }
-    };
+    let file = public_settings_file(state_dir);
+    let raw: PersistedPublicConfig = file.load_or_default();
     let bind = raw.bind.and_then(|b| match validate_ui_bind(&b) {
         Ok(addr) => Some(addr.to_string()),
         Err(e) => {
-            tracing::warn!("ignoring saved artifact bind in {}: {e}", path.display());
+            tracing::warn!(
+                "ignoring saved artifact bind in {}: {e}",
+                file.path().display()
+            );
             None
         }
     });
@@ -325,7 +288,7 @@ pub(crate) fn load_public_settings(
                 Err(e) => {
                     tracing::warn!(
                         "ignoring saved artifact public_url in {}: {e}",
-                        path.display()
+                        file.path().display()
                     );
                     None
                 }
@@ -339,38 +302,8 @@ pub(crate) fn save_public_settings(
     state_dir: &Path,
     cfg: &PersistedPublicConfig,
 ) -> Result<(), String> {
-    let dir = state_dir.join("artifacts");
-    match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
-            return Err("The artifacts state folder is not a real directory.".to_owned());
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)
-                .map_err(|e| format!("Could not create the artifacts state folder: {e}"))?;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("Could not secure the artifacts state folder: {e}"))?;
-        }
-        Err(e) => return Err(format!("Could not check the artifacts state folder: {e}")),
-    }
-    let path = public_settings_path(state_dir);
-    match std::fs::symlink_metadata(&path) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
-            return Err(
-                "public.json is a symlink or not a regular file; refusing to overwrite it."
-                    .to_owned(),
-            );
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("Could not check public.json: {e}")),
-    }
-    let bytes = serde_json::to_vec_pretty(cfg)
-        .map_err(|e| format!("Could not encode public listener settings: {e}"))?;
-    mixtape_fs::atomic::write_atomic(&path, &bytes, Some(0o600))
+    public_settings_file(state_dir)
+        .save(cfg)
         .map_err(|e| format!("Could not save public listener settings: {e}"))
 }
 
@@ -672,6 +605,7 @@ mod tests {
 
     #[test]
     fn public_json_saves_mode_0600_and_refuses_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().unwrap();
         let cfg = PersistedPublicConfig {
             bind: Some("127.0.0.1:8787".into()),

@@ -16,8 +16,8 @@ use mixtape_core::untrusted::{Markdown, Untrusted};
 use serde::{Deserialize, Serialize};
 
 use crate::change::{self, ChangeError, Owner, Parsed, respond};
-use crate::edit::{wants_json, writer};
-use crate::import::plural;
+use crate::edit::wants_json;
+use crate::views::plural;
 use crate::views::{Page, Snapshot};
 use crate::{AppError, AppState, markdown, skill_ops, skills_place};
 
@@ -309,15 +309,11 @@ async fn refused_page(s: &AppState, headers: &HeaderMap, msg: &str, back: &str) 
 /// GET /skills/confirm: what a change will do, before it does it.
 pub(crate) async fn confirm(
     State(s): State<AppState>,
+    _signed_in: change::SignedIn,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Result<Response, AppError> {
-    let owner = writer(&s)?;
     let query = query.unwrap_or_default();
-    if owner.auth.session(&headers).is_none() {
-        let next = format!("/skills/confirm?{query}");
-        return Ok(Redirect::to(&format!("/signin?next={}", pct(&next))).into_response());
-    }
     let bulk = <Bulk as change::FormText>::parse(&query);
     let back = safe_back(&bulk.back);
     let asked = check(&s, &bulk).map_err(AppError::Bad)?;
@@ -484,13 +480,10 @@ fn new_page(
 /// GET /skills/new: name, one-line description, and this project or Global.
 pub(crate) async fn new_form(
     State(s): State<AppState>,
+    _signed_in: change::SignedIn,
     headers: HeaderMap,
     Query(q): Query<NewQuery>,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if w.auth.session(&headers).is_none() {
-        return Ok(Redirect::to("/signin?next=/skills/new").into_response());
-    }
     let snap = s.snapshot().await?;
     let project = crate::views::resolve_scope(&snap, &q.scope)
         .project()

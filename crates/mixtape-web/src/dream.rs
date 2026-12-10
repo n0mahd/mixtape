@@ -3,7 +3,6 @@
 //! and serves `/memory/dream`, `/api/dream/report`, and `/api/dream/status`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -19,6 +18,7 @@ use serde::Deserialize;
 
 use crate::change::{self, Actor, ChangeError, Outcome, Owner, RepoChange, csrf_field};
 use crate::edit::{forbidden, wants_json, writer};
+use crate::json_store::{JsonFile, JsonStore};
 use crate::{AppError, AppState};
 
 /// Sensitive-action confirmation id for enabling or changing Dreaming policy.
@@ -36,30 +36,19 @@ const RUNS_FILE: &str = "dream-runs.json";
 /// Bounded persistent store for recent dream runs (`<state_dir>/dream-runs.json`, mode `0600`).
 #[derive(Debug)]
 pub struct DreamRuns {
-    path: PathBuf,
-    runs: Mutex<Vec<DreamRunReport>>,
+    store: JsonStore<Vec<DreamRunReport>>,
 }
 
 impl DreamRuns {
     /// Opens the store from `state_dir`, defaulting to an empty list when absent or unreadable.
     #[must_use]
     pub fn open(state_dir: &Path) -> Self {
-        let path = state_dir.join(RUNS_FILE);
-        let mut runs: Vec<DreamRunReport> = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let file = JsonFile::new(state_dir.join(RUNS_FILE));
+        let mut runs: Vec<DreamRunReport> = file.load_or_default();
         runs.truncate(MAX_RUNS);
         Self {
-            path,
-            runs: Mutex::new(runs),
+            store: JsonStore::with_value(file, runs),
         }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<DreamRunReport>> {
-        self.runs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Validates, bounds timestamp, secret-masks, and records a run report, keeping at
@@ -82,33 +71,31 @@ impl DreamRuns {
             return Err("Run timestamp is too far in the future.".to_owned());
         }
         report.summary = sanitize_summary(&report.summary);
-        let mut runs = self.lock();
-        let mut candidate = runs.clone();
-        candidate.insert(0, report);
-        candidate.sort_by_key(|a| std::cmp::Reverse(a.at));
-        candidate.truncate(MAX_RUNS);
-        let bytes = serde_json::to_vec_pretty(&candidate).map_err(|e| e.to_string())?;
-        mixtape_fs::atomic::write_private(&self.path, &bytes).map_err(|e| e.to_string())?;
-        *runs = candidate;
-        Ok(())
+        self.store.update(|candidate| {
+            candidate.insert(0, report);
+            candidate.sort_by_key(|a| std::cmp::Reverse(a.at));
+            candidate.truncate(MAX_RUNS);
+            Ok(((), true))
+        })
     }
 
     /// All stored recent runs, newest first.
     #[must_use]
     pub fn list(&self) -> Vec<DreamRunReport> {
-        self.lock().clone()
+        self.store.get()
     }
 
     /// Most recent recorded run, if any.
     #[must_use]
     pub fn last_run(&self) -> Option<DreamRunReport> {
-        self.lock().first().cloned()
+        self.store.lock().first().cloned()
     }
 
     /// Timestamp of the most recent successful Deep run, if any.
     #[must_use]
     pub fn last_deep_at(&self) -> Option<u64> {
-        self.lock()
+        self.store
+            .lock()
             .iter()
             .find(|r| r.ok && r.mode == DreamMode::Deep)
             .map(|r| r.at)
@@ -203,11 +190,7 @@ fn parse_bool_field(raw: &str) -> Option<bool> {
 fn unverified_response(headers: &HeaderMap) -> Response {
     const MSG: &str = "Confirm with your passkey to turn on or change Dreaming.";
     if wants_json(headers) {
-        (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": MSG })),
-        )
-            .into_response()
+        change::json_error(StatusCode::FORBIDDEN, MSG)
     } else {
         forbidden("Confirm with your passkey to turn on or change Dreaming.\n")
     }
@@ -296,10 +279,9 @@ fn parse_enabled_config(
 pub(crate) async fn save(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Owner {
-        w, body: Form(f), ..
-    }: Owner<Form<DreamForm>>,
+    owner: Owner<Form<DreamForm>>,
 ) -> Result<Response, AppError> {
+    let f = &owner.body.0;
     let Some(want_enabled) = parse_bool_field(&f.enabled) else {
         return Ok(change::form_error(
             &headers,
@@ -309,16 +291,15 @@ pub(crate) async fn save(
 
     let current = read_config(&s.sources.knowledge);
     let next = if want_enabled {
-        let Some(session_key) = w.auth.session_key(&headers) else {
-            return Ok(forbidden("Sign in again to change Dreaming.\n"));
-        };
-        let verified = w.auth.is_verified(&session_key)
-            || w.auth.use_grant(&f.grant, &session_key, CONFIRM_DREAM);
+        let verified = owner
+            .session_key(&headers)
+            .is_some_and(|k| owner.w.auth.is_verified(&k))
+            || owner.use_grant(&headers, &f.grant, CONFIRM_DREAM);
         if !verified {
             return Ok(unverified_response(&headers));
         }
-        let paired = w.clients.list();
-        match parse_enabled_config(&f, &current, &paired) {
+        let paired = owner.w.clients.list();
+        match parse_enabled_config(f, &current, &paired) {
             Ok(cfg) => cfg,
             Err(msg) => return Ok(change::form_error(&headers, AppError::Bad(msg))),
         }

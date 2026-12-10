@@ -344,7 +344,7 @@ pub(crate) async fn recheck(
         return Err(crate::AppError::NotFound);
     };
     d.status = check(resolver, &d).await;
-    d.checked_at = Some(super::now());
+    d.checked_at = Some(crate::clients::now());
     Ok(super::blocking(move || {
         st.upsert_domain(&by, d.clone())?;
         Ok(d)

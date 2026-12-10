@@ -12,13 +12,13 @@ use std::sync::Arc;
 use askama::Template;
 use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::Response;
 use mixtape_core::cookies::{Browser, CookieMeta, KeyringIssue, Mode, Role, Status};
 use serde::Deserialize;
 
 use super::{CookieHub, Index, entry_name, store};
-use crate::change::{Done, Owner, csrf_field, form_error};
-use crate::edit::{Writer, forbidden, wants_json};
+use crate::change::{Owner, csrf_form, form_error, render_html, respond_local};
+use crate::edit::{Writer, forbidden};
 use crate::views::{Choice, Page};
 use crate::{AppError, AppState};
 
@@ -135,20 +135,11 @@ impl MachineRow {
     }
 }
 
-/// Whether `ua` carries a `MixtapeDesktop/<major>` token with major version `>= 2`.
-fn is_desktop_v2(ua: &str) -> bool {
-    ua.split_ascii_whitespace().any(|tok| {
-        tok.strip_prefix("MixtapeDesktop/")
-            .and_then(|v| v.parse::<u32>().ok())
-            .is_some_and(|v| v >= 2)
-    })
-}
-
 /// Extracts the paired desktop machine's client id from a `MixtapeDesktop/2+` `User-Agent`
 /// carrying `MixtapeClient/<id>`, strictly validating `^[A-Za-z0-9_-]{1,32}$`.
 pub(crate) fn desktop_client_id(headers: &HeaderMap) -> Option<String> {
     let ua = headers.get(axum::http::header::USER_AGENT)?.to_str().ok()?;
-    if !is_desktop_v2(ua) {
+    if !crate::is_desktop_v2_ua(ua) {
         return None;
     }
     ua.split_ascii_whitespace().find_map(|tok| {
@@ -795,7 +786,7 @@ pub(crate) async fn page(
     let frame = s.frame().await?;
     let mut page = s.page_frame(&headers, "/cookies", "Cookies", &frame);
     let Some(hub) = s.cookies.as_ref().filter(|_| w.settings().cookies) else {
-        return Ok(Html(OffPage { page }.render()?).into_response());
+        return render_html(OffPage { page });
     };
     let idx = hub.read().await;
     let local_client = desktop_client_id(&headers);
@@ -823,7 +814,7 @@ pub(crate) async fn page(
         .iter()
         .find(|c| c.checked)
         .map_or_else(|| "all".to_owned(), |c| c.value.clone());
-    Ok(Html(CookiesPage { page, v, show }.render()?).into_response())
+    render_html(CookiesPage { page, v, show })
 }
 
 /// `GET /cookies/d/{domain}/drawer`: one domain's cookies, metadata only.
@@ -905,7 +896,7 @@ pub(crate) async fn drawer(
         rows,
         seen_line,
     };
-    Ok(Html(DrawerPage { page, d }.render()?).into_response())
+    render_html(DrawerPage { page, d })
 }
 
 // ---------------------------------------------------------------- forms
@@ -921,12 +912,7 @@ fn next_of(next: &str) -> String {
 }
 
 async fn done(s: &AppState, headers: &HeaderMap, next: &str) -> Response {
-    if wants_json(headers) {
-        let mut out = Done::saved(next.to_owned());
-        out.fragments = crate::fragments::render(s, headers).await;
-        return axum::Json(out).into_response();
-    }
-    Redirect::to(next).into_response()
+    respond_local(s, headers, next).await
 }
 
 fn hub_of(s: &AppState) -> Result<&Arc<CookieHub>, AppError> {
@@ -947,66 +933,59 @@ fn failed(headers: &HeaderMap, e: &store::StoreError) -> Response {
     form_error(headers, AppError::Bad(e.message().to_owned()))
 }
 
-#[derive(Deserialize)]
-pub(crate) struct ToggleForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    on: String,
-    #[serde(default)]
-    grant: String,
-    #[serde(default)]
-    next: String,
+csrf_form! {
+    pub(crate) struct ToggleForm {
+        #[serde(default)]
+        on: String,
+        #[serde(default)]
+        grant: String,
+        #[serde(default)]
+        next: String,
+    }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct DomainForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    domain: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    path: String,
-    #[serde(default)]
-    next: String,
+csrf_form! {
+    pub(crate) struct DomainForm {
+        #[serde(default)]
+        domain: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        next: String,
+    }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct RevokeAllForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    grant: String,
+csrf_form! {
+    pub(crate) struct RevokeAllForm {
+        #[serde(default)]
+        grant: String,
+    }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct ModeForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    mode: String,
-    /// A fresh tap's grant, needed to widen an allowlist to a blocklist.
-    #[serde(default)]
-    grant: String,
+csrf_form! {
+    pub(crate) struct ModeForm {
+        #[serde(default)]
+        mode: String,
+        /// A fresh tap's grant, needed to widen an allowlist to a blocklist.
+        #[serde(default)]
+        grant: String,
+    }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct RoleForm {
-    #[serde(default)]
-    csrf: String,
-    /// The segmented key pressed, if one was.
-    #[serde(default)]
-    role: String,
-    /// The role shown when the browser picker changed instead.
-    #[serde(default)]
-    current: String,
-    #[serde(default)]
-    browser: String,
+csrf_form! {
+    pub(crate) struct RoleForm {
+        /// The segmented key pressed, if one was.
+        #[serde(default)]
+        role: String,
+        /// The role shown when the browser picker changed instead.
+        #[serde(default)]
+        current: String,
+        #[serde(default)]
+        browser: String,
+    }
 }
-
-csrf_field!(ToggleForm, DomainForm, RevokeAllForm, ModeForm, RoleForm);
 
 /// `POST /settings/cookies`: `on=1` with a fresh tap's grant turns cookie sync on;
 /// `on=0` turns it off at once (vault emptied, machines told to remove what they
@@ -1014,28 +993,23 @@ csrf_field!(ToggleForm, DomainForm, RevokeAllForm, ModeForm, RoleForm);
 pub(crate) async fn toggle(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Owner {
-        w, body: Form(f), ..
-    }: Owner<Form<ToggleForm>>,
+    owner: Owner<Form<ToggleForm>>,
 ) -> Result<Response, AppError> {
     let hub = Arc::clone(hub_of(&s)?);
+    let f = &owner.body.0;
     let next = if f.next.is_empty() {
         "/settings#browser-signins".to_owned()
     } else {
         next_of(&f.next)
     };
     let turn_on = f.on == "1";
-    if turn_on {
-        let Some(session) = w.auth.session_key(&headers) else {
-            return Ok(forbidden("Sign in again to turn on cookie sync.\n"));
-        };
-        if !w.auth.use_grant(&f.grant, &session, CONFIRM_COOKIES_ON) {
-            return Ok(form_error(
-                &headers,
-                AppError::Bad("Confirm with your passkey to turn on cookie sync.".to_owned()),
-            ));
-        }
+    if turn_on && !owner.use_grant(&headers, &f.grant, CONFIRM_COOKIES_ON) {
+        return Ok(form_error(
+            &headers,
+            AppError::Bad("Confirm with your passkey to turn on cookie sync.".to_owned()),
+        ));
     }
+    let w = &owner.w;
     let mut settings = w.settings();
     if settings.cookies == turn_on {
         return Ok(done(&s, &headers, &next).await);
@@ -1132,18 +1106,10 @@ pub(crate) async fn revoke(
 pub(crate) async fn revoke_all(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Owner {
-        w, body: Form(f), ..
-    }: Owner<Form<RevokeAllForm>>,
+    owner: Owner<Form<RevokeAllForm>>,
 ) -> Result<Response, AppError> {
     let hub = Arc::clone(hub_of(&s)?);
-    let Some(session) = w.auth.session_key(&headers) else {
-        return Ok(forbidden("Sign in again to revoke every cookie.\n"));
-    };
-    if !w
-        .auth
-        .use_grant(&f.grant, &session, CONFIRM_COOKIES_REVOKE_ALL)
-    {
+    if !owner.use_grant(&headers, &owner.body.0.grant, CONFIRM_COOKIES_REVOKE_ALL) {
         return Ok(form_error(
             &headers,
             AppError::Bad("Confirm with your passkey to revoke every cookie.".to_owned()),
@@ -1163,14 +1129,13 @@ pub(crate) async fn revoke_all(
 pub(crate) async fn policy(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Owner {
-        w, body: Form(f), ..
-    }: Owner<Form<ModeForm>>,
+    owner: Owner<Form<ModeForm>>,
 ) -> Result<Response, AppError> {
     let hub = Arc::clone(hub_of(&s)?);
-    if let Err(e) = need_on(&w) {
+    if let Err(e) = need_on(&owner.w) {
         return Ok(form_error(&headers, e));
     }
+    let f = &owner.body.0;
     let mode = match f.mode.as_str() {
         "allowlist" => Mode::Allowlist,
         "blocklist" => Mode::Blocklist,
@@ -1182,13 +1147,7 @@ pub(crate) async fn policy(
         }
     };
     if mode == Mode::Blocklist && hub.read().await.policy.mode != Mode::Blocklist {
-        let Some(session) = w.auth.session_key(&headers) else {
-            return Ok(forbidden("Sign in again to sync every site.\n"));
-        };
-        if !w
-            .auth
-            .use_grant(&f.grant, &session, CONFIRM_COOKIES_BLOCKLIST)
-        {
+        if !owner.use_grant(&headers, &f.grant, CONFIRM_COOKIES_BLOCKLIST) {
             return Ok(forbidden(
                 "Confirm with your passkey to sync all sites except blocked ones.\n",
             ));

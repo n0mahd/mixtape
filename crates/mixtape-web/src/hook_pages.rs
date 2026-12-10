@@ -10,13 +10,14 @@
 use askama::Template;
 use axum::extract::{Form, Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use mixtape_core::catalog::HookEvent;
 use mixtape_core::kernel::{HarnessKind, Scope, Slug};
 use mixtape_fs::hook_files::{self, Fields};
-use serde::Deserialize;
 
-use crate::change::{ChangeError, CsrfField, Owner, commit_change, respond};
+use crate::change::{
+    ChangeError, Owner, SignedIn, commit_change, csrf_form, render_html_status, respond,
+};
 use crate::edit::wants_json;
 use crate::hook_ops::{self, HookInput};
 use crate::mcp::{AgentChoice, agent, field};
@@ -267,37 +268,22 @@ async fn show(
         format!("hooks/{}", f.name)
     };
     let send_on_save = s.writer.is_some();
-    Ok((
+    render_html_status(
         status,
-        Html(
-            HookFormPage {
-                page,
-                f,
-                send_on_save,
-            }
-            .render()?,
-        ),
+        HookFormPage {
+            page,
+            f,
+            send_on_save,
+        },
     )
-        .into_response())
-}
-
-/// Signed-out visitors go to sign in first, then come back.
-fn signed_out(s: &AppState, headers: &HeaderMap, here: &str) -> Result<Option<Response>, AppError> {
-    let w = crate::edit::writer(s)?;
-    Ok(w.auth
-        .session(headers)
-        .is_none()
-        .then(|| Redirect::to(&format!("/signin?next={here}")).into_response()))
 }
 
 /// GET /hooks/new
 pub(crate) async fn new_form(
     State(s): State<AppState>,
+    _signed_in: SignedIn,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    if let Some(r) = signed_out(&s, &headers, "/hooks/new")? {
-        return Ok(r);
-    }
     show(&s, &headers, blank("", true), StatusCode::OK).await
 }
 
@@ -308,8 +294,12 @@ pub(crate) async fn edit_form(
     Path((scope, name)): Path<(String, String)>,
 ) -> Result<Response, AppError> {
     let name = global(&scope, &name)?;
-    if let Some(r) = signed_out(&s, &headers, &format!("/hooks/global/{name}/edit"))? {
-        return Ok(r);
+    let w = crate::edit::writer(&s)?;
+    if w.auth.session(&headers).is_none() {
+        return Ok(Redirect::to(&crate::auth::signin_href(&format!(
+            "/hooks/global/{name}/edit"
+        )))
+        .into_response());
     }
     let loaded = hook_files::read(&s.sources.knowledge, &name).map_err(AppError::Bad)?;
     let m = &loaded.manifest;
@@ -447,17 +437,11 @@ pub(crate) async fn save(
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct ToggleHookForm {
-    csrf: String,
-    on: String,
-    #[serde(default)]
-    back: String,
-}
-
-impl CsrfField for ToggleHookForm {
-    fn csrf_field(&self) -> &str {
-        &self.csrf
+csrf_form! {
+    pub(crate) struct ToggleHookForm {
+        on: String,
+        #[serde(default)]
+        back: String,
     }
 }
 

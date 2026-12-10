@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::auth::safe_next;
-use crate::change::{Owner, csrf_field};
+use crate::change::{Owner, csrf_form};
+use crate::json_store::JsonFile;
 use crate::{AppError, AppState};
 
 /// File name under `<state_dir>` holding SHA-256-pinned scanner flag dismissals.
@@ -623,7 +624,7 @@ pub(crate) fn active_dismissals(
 /// (`<state_dir>/flag-acks.json`, mode `0600`).
 #[derive(Debug)]
 pub struct FlagAcks {
-    path: PathBuf,
+    file: JsonFile,
     entries: Mutex<BTreeMap<String, AckEntry>>,
 }
 
@@ -632,10 +633,12 @@ impl FlagAcks {
     /// fail closed to an empty map without crashing.
     #[must_use]
     pub fn open(state_dir: &Path) -> Self {
-        let path = state_dir.join(ACKS_FILE);
-        let entries = load_entries(state_dir, &path);
+        let file = JsonFile::new(state_dir.join(ACKS_FILE))
+            .max_bytes(MAX_ACKS_FILE_BYTES)
+            .cap_writes();
+        let entries = load_entries(&file);
         Self {
-            path,
+            file,
             entries: Mutex::new(entries),
         }
     }
@@ -674,7 +677,7 @@ impl FlagAcks {
         }
         let mut candidate = guard.clone();
         candidate.insert(key, AckEntry { sha256, at });
-        save_entries(&self.path, &candidate)?;
+        save_entries(&self.file, &candidate)?;
         *guard = candidate;
         Ok(())
     }
@@ -691,68 +694,20 @@ impl FlagAcks {
         }
         let mut candidate = guard.clone();
         candidate.remove(key);
-        save_entries(&self.path, &candidate)?;
+        save_entries(&self.file, &candidate)?;
         *guard = candidate;
         Ok(true)
     }
 }
 
-fn load_entries(state_dir: &Path, path: &Path) -> BTreeMap<String, AckEntry> {
-    match fs::symlink_metadata(state_dir) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
-            tracing::warn!(
-                "ignoring {}: state directory is a symlink or not a directory",
-                path.display()
-            );
-            return BTreeMap::new();
-        }
-        Ok(_) => {}
-        Err(_) => return BTreeMap::new(),
-    }
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
-        Err(e) => {
-            tracing::warn!("cannot stat {}: {e}", path.display());
-            return BTreeMap::new();
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        tracing::warn!(
-            "ignoring {}: must be a regular file, not a symlink",
-            path.display()
-        );
+fn load_entries(file: &JsonFile) -> BTreeMap<String, AckEntry> {
+    let Some(parsed) = file.load_optional::<AckFile>() else {
         return BTreeMap::new();
-    }
-    if meta.len() > MAX_ACKS_FILE_BYTES {
-        tracing::warn!("ignoring {}: file is unexpectedly large", path.display());
-        return BTreeMap::new();
-    }
-    let mut bytes = Vec::new();
-    let read =
-        fs::File::open(path).and_then(|f| f.take(MAX_ACKS_FILE_BYTES + 1).read_to_end(&mut bytes));
-    match read {
-        Ok(n) if n as u64 > MAX_ACKS_FILE_BYTES => {
-            tracing::warn!("ignoring {}: file exceeded size limit", path.display());
-            return BTreeMap::new();
-        }
-        Ok(_) => {}
-        Err(e) => {
-            tracing::warn!("cannot read {}: {e}", path.display());
-            return BTreeMap::new();
-        }
-    }
-    let parsed: AckFile = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!("cannot parse {}: {e}", path.display());
-            return BTreeMap::new();
-        }
     };
     if parsed.version != SCHEMA_VERSION || parsed.entries.len() > MAX_ACKS {
         tracing::warn!(
             "ignoring {}: unsupported schema version or entry count",
-            path.display()
+            file.path().display()
         );
         return BTreeMap::new();
     }
@@ -760,7 +715,7 @@ fn load_entries(state_dir: &Path, path: &Path) -> BTreeMap<String, AckEntry> {
         if AckTarget::parse(k).is_none() || !is_valid_sha256(&v.sha256) {
             tracing::warn!(
                 "ignoring {}: invalid key or digest entry; failing closed",
-                path.display()
+                file.path().display()
             );
             return BTreeMap::new();
         }
@@ -768,37 +723,12 @@ fn load_entries(state_dir: &Path, path: &Path) -> BTreeMap<String, AckEntry> {
     parsed.entries
 }
 
-fn save_entries(path: &Path, entries: &BTreeMap<String, AckEntry>) -> Result<(), String> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| "Invalid flag-acks state path.".to_owned())?;
-    match fs::symlink_metadata(dir) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
-            return Err("State folder is a symlink or not a directory.".to_owned());
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("Could not check state folder: {e}")),
-    }
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
-            return Err("flag-acks.json is a symlink or not a regular file.".to_owned());
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("Could not check flag-acks.json: {e}")),
-    }
-    let file = AckFile {
+fn save_entries(file: &JsonFile, entries: &BTreeMap<String, AckEntry>) -> Result<(), String> {
+    let payload = AckFile {
         version: SCHEMA_VERSION,
         entries: entries.clone(),
     };
-    let bytes = serde_json::to_vec_pretty(&file)
-        .map_err(|e| format!("Could not encode scanner dismissals: {e}"))?;
-    if bytes.len() as u64 > MAX_ACKS_FILE_BYTES {
-        return Err("Dismissal store exceeds maximum file size.".to_owned());
-    }
-    mixtape_fs::atomic::write_private(path, &bytes)
-        .map_err(|e| format!("Could not save scanner dismissals: {e}"))
+    file.save(&payload)
 }
 
 // ---------------------------------------------------------------- operations (no axum types)
@@ -831,15 +761,13 @@ pub(crate) fn restore_item(acks: &FlagAcks, raw_key: &str) -> Result<AckTarget, 
 
 // ---------------------------------------------------------------- HTTP handlers (owner-only)
 
-#[derive(Deserialize)]
-pub(crate) struct FlagAckForm {
-    csrf: String,
-    key: String,
-    #[serde(default)]
-    back: String,
+csrf_form! {
+    pub(crate) struct FlagAckForm {
+        key: String,
+        #[serde(default)]
+        back: String,
+    }
 }
-
-csrf_field!(FlagAckForm);
 
 fn redirect_target(back: &str, target: &AckTarget) -> String {
     let trimmed = back.trim();

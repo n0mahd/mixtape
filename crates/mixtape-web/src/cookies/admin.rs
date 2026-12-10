@@ -21,7 +21,7 @@ use crate::AppState;
 use crate::admin_api::Cli;
 
 fn error(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
+    crate::change::json_error(status, message)
 }
 
 fn hub_of(s: &AppState) -> Result<Arc<CookieHub>, Box<Response>> {

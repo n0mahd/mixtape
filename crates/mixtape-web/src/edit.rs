@@ -47,8 +47,7 @@ pub struct Writer {
     pub auth: Auth,
     /// The hub's own origin, such as `https://hub.example.ts.net:7443`.
     pub origin: String,
-    settings_path: PathBuf,
-    settings: Mutex<Settings>,
+    settings: crate::json_store::JsonStore<Settings>,
     /// One save (or push before sending) at a time: git can't take two at once.
     pub(crate) git: Mutex<()>,
     /// Passkeys, setup links and settings.
@@ -132,18 +131,15 @@ impl Writer {
             );
         }
         let signer = Signer::open(&url, state_dir).map_err(|e| e.to_string())?;
-        let settings_path = state_dir.join("settings.json");
-        let settings = std::fs::read(&settings_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let settings = crate::json_store::JsonStore::open(crate::json_store::JsonFile::new(
+            state_dir.join("settings.json"),
+        ));
         let wake = crate::events::Wake::new();
         Ok(Self {
             signer,
             auth: Auth::open(state_dir),
             origin: url.origin().ascii_serialization(),
-            settings_path,
-            settings: Mutex::new(settings),
+            settings,
             git: Mutex::new(()),
             state_dir: state_dir.to_path_buf(),
             started: std::time::Instant::now(),
@@ -203,19 +199,11 @@ impl Writer {
     }
 
     pub(crate) fn settings(&self) -> Settings {
-        self.settings
-            .lock()
-            .map_or_else(|_| Settings::default(), |s| s.clone())
+        self.settings.get()
     }
 
     pub(crate) fn save_settings(&self, new: Settings) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(&new).map_err(|e| e.to_string())?;
-        mixtape_fs::atomic::write_private(&self.settings_path, &bytes)
-            .map_err(|e| e.to_string())?;
-        if let Ok(mut s) = self.settings.lock() {
-            *s = new;
-        }
-        Ok(())
+        self.settings.write(new)
     }
 
     /// A fresh signed-in session for the crate's HTTP tests, as `(cookie header, CSRF
@@ -954,13 +942,7 @@ fn sign_in_with_sync(
         .ok_or_else(|| Box::new(forbidden("That passkey didn't check out.\n")))
 }
 
-#[derive(Deserialize)]
-pub struct CsrfForm {
-    #[serde(default)]
-    csrf: String,
-}
-
-crate::change::csrf_field!(CsrfForm);
+pub(crate) use crate::change::CsrfOnly as CsrfForm;
 
 pub(crate) async fn signout(
     State(s): State<AppState>,
@@ -1313,33 +1295,36 @@ async fn render_settings(
     Ok(res)
 }
 
-#[derive(Deserialize)]
-pub struct TokenForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    name: String,
-    /// A fresh tap from an enrolled passkey.
-    #[serde(default)]
-    grant: String,
+crate::change::csrf_form! {
+    pub struct TokenForm {
+        #[serde(default)]
+        name: String,
+        /// A fresh tap from an enrolled passkey.
+        #[serde(default)]
+        grant: String,
+    }
 }
 
 pub(crate) async fn create_token(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Owner {
-        w, body: Form(f), ..
-    }: Owner<Form<TokenForm>>,
+    owner: Owner<Form<TokenForm>>,
 ) -> Result<Response, AppError> {
-    let Some(session) = w.auth.session_key(&headers) else {
+    let f = &owner.body.0;
+    let Some(session) = owner.session_key(&headers) else {
         return Ok(forbidden("Sign in again to create a CLI token.\n"));
     };
     if f.name.trim().is_empty() {
         return Ok(Redirect::to("/settings?flash=token_name#cli-tokens").into_response());
     }
-    if !w.auth.use_grant(&f.grant, &session, CONFIRM_CREATE_TOKEN) {
+    if !owner
+        .w
+        .auth
+        .use_grant(&f.grant, &session, CONFIRM_CREATE_TOKEN)
+    {
         return Ok(Redirect::to("/settings?flash=unconfirmed#cli-tokens").into_response());
     }
+    let w = &owner.w;
     let flash = match w.tokens.create(&f.name) {
         Ok((record, raw)) => {
             s.ui_events.bump();
@@ -1374,12 +1359,11 @@ pub(crate) async fn remove_token(
     Ok(Redirect::to("/settings?flash=token_removed#cli-tokens").into_response())
 }
 
-#[derive(Deserialize)]
-pub struct SettingsForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    push_after_save: Option<String>,
+crate::change::csrf_form! {
+    pub struct SettingsForm {
+        #[serde(default)]
+        push_after_save: Option<String>,
+    }
 }
 
 pub(crate) async fn settings_save(
@@ -1408,17 +1392,14 @@ pub(crate) fn settings_saved(headers: &HeaderMap, next: &str) -> Response {
     Redirect::to(next).into_response()
 }
 
-#[derive(Deserialize)]
-pub struct PasskeyWindowForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    window: String,
-    #[serde(default)]
-    grant: String,
+crate::change::csrf_form! {
+    pub struct PasskeyWindowForm {
+        #[serde(default)]
+        window: String,
+        #[serde(default)]
+        grant: String,
+    }
 }
-
-crate::change::csrf_field!(PasskeyWindowForm);
 
 /// `POST /settings/passkey-window`: updates the sensitive-action passkey verification window.
 ///
@@ -1428,15 +1409,15 @@ crate::change::csrf_field!(PasskeyWindowForm);
 pub(crate) async fn save_passkey_window(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Owner {
-        w, body: Form(f), ..
-    }: Owner<Form<PasskeyWindowForm>>,
+    owner: Owner<Form<PasskeyWindowForm>>,
 ) -> Result<Response, AppError> {
-    let Some(session) = w.auth.session_key(&headers) else {
+    let Some(session_key) = owner.session_key(&headers) else {
         return Ok(forbidden(
             "Sign in again to change the verification window.\n",
         ));
     };
+    let w = &owner.w;
+    let f = &owner.body.0;
     let Ok(secs) = f.window.trim().parse::<u64>() else {
         return Ok(crate::change::form_error(
             &headers,
@@ -1445,7 +1426,7 @@ pub(crate) async fn save_passkey_window(
     };
     match w
         .auth
-        .update_verify_ttl(secs, &session, &f.grant, CONFIRM_PASSKEY_WINDOW)
+        .update_verify_ttl(secs, &session_key, &f.grant, CONFIRM_PASSKEY_WINDOW)
     {
         Ok(()) => {}
         Err(auth::WindowUpdateError::Invalid) => {
@@ -1482,13 +1463,12 @@ pub(crate) async fn lock_passkey_verification(
     Ok(settings_saved(&headers, "/settings?flash=locked#passkeys"))
 }
 
-#[derive(Deserialize)]
-pub struct RemoveKeyForm {
-    #[serde(default)]
-    csrf: String,
-    /// A fresh tap from an enrolled passkey.
-    #[serde(default)]
-    grant: String,
+crate::change::csrf_form! {
+    pub struct RemoveKeyForm {
+        /// A fresh tap from an enrolled passkey.
+        #[serde(default)]
+        grant: String,
+    }
 }
 
 /// Removes a passkey after a fresh tap, and ends every session it opened.
@@ -1496,19 +1476,12 @@ pub(crate) async fn remove_key(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Owner {
-        w, body: Form(f), ..
-    }: Owner<Form<RemoveKeyForm>>,
+    owner: Owner<Form<RemoveKeyForm>>,
 ) -> Result<Response, AppError> {
-    let Some(session) = w.auth.session_key(&headers) else {
-        return Ok(forbidden("Sign in again to remove a passkey.\n"));
-    };
-    if !w
-        .auth
-        .use_grant(&f.grant, &session, &confirm_remove_key(&id))
-    {
+    if !owner.use_grant(&headers, &owner.body.0.grant, &confirm_remove_key(&id)) {
         return Ok(Redirect::to("/settings?flash=unconfirmed_key").into_response());
     }
+    let w = &owner.w;
     let flash = match w.signer.remove(&id) {
         Ok(()) => {
             let ended = w.auth.end_sessions_of(&id);
@@ -1905,12 +1878,11 @@ pub fn hours_minutes(minutes: u64) -> String {
     }
 }
 
-#[derive(Deserialize)]
-pub struct PreviewForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    text: String,
+crate::change::csrf_form! {
+    pub struct PreviewForm {
+        #[serde(default)]
+        text: String,
+    }
 }
 
 /// `POST /preview/markdown`: renders markdown from an open editor as sanitised HTML.
@@ -1932,8 +1904,6 @@ pub(crate) async fn preview_markdown(
     res.extensions_mut().insert(crate::compress::NoCompress);
     Ok(res)
 }
-
-crate::change::csrf_field!(SettingsForm, TokenForm, RemoveKeyForm, PreviewForm);
 
 #[cfg(test)]
 mod tests {

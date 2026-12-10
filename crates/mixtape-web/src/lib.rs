@@ -36,6 +36,7 @@ mod icons;
 mod import;
 pub mod install;
 mod instructions_manage;
+mod json_store;
 mod library;
 mod library_pages;
 mod markdown;
@@ -56,6 +57,7 @@ mod passkey_only_tests;
 mod skill_files;
 mod skill_ops;
 mod skills_place;
+mod sse;
 mod subagent_ops;
 mod subagent_pages;
 #[cfg(test)]
@@ -1973,16 +1975,12 @@ async fn machines_list(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let (page, machines, _) = machines_data(&s, &headers).await?;
-    Ok(Html(
-        MachinesList {
-            page,
-            machines,
-            confirm_forget: String::new(),
-            builds: has_builds(&s),
-        }
-        .render()?,
-    )
-    .into_response())
+    change::render_html(MachinesList {
+        page,
+        machines,
+        confirm_forget: String::new(),
+        builds: has_builds(&s),
+    })
 }
 
 /// The page frame and the machines, for the Machines page and its polled list.
@@ -2014,10 +2012,7 @@ async fn machines_data(
         .iter()
         .filter(|m| m.hub || m.clients.iter().any(|c| c.reporting))
         .count();
-    let count = match machines.len() {
-        1 => "1 machine".to_owned(),
-        n => format!("{n} machines"),
-    };
+    let count = views::plural(machines.len(), "machine", "machines");
     page.totals = format!("{count} · {reporting} reporting");
     Ok((page, machines, t3_tip))
 }
@@ -2029,17 +2024,19 @@ struct DesktopThisMachinePage {
     in_desktop_app: bool,
 }
 
-fn is_desktop_v2(headers: &HeaderMap) -> bool {
+pub(crate) fn is_desktop_v2_ua(ua: &str) -> bool {
+    ua.split_ascii_whitespace().any(|tok| {
+        tok.strip_prefix("MixtapeDesktop/")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v >= 2)
+    })
+}
+
+pub(crate) fn is_desktop_v2(headers: &HeaderMap) -> bool {
     headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ua| {
-            ua.split_ascii_whitespace().any(|tok| {
-                tok.strip_prefix("MixtapeDesktop/")
-                    .and_then(|v| v.parse::<u32>().ok())
-                    .is_some_and(|v| v >= 2)
-            })
-        })
+        .is_some_and(is_desktop_v2_ua)
 }
 
 /// Native "This machine" page for `MixtapeDesktop/2+` (populated via the path-scoped
@@ -2052,14 +2049,10 @@ async fn desktop_this_machine(
     let frame = s.frame().await?;
     let in_desktop_app = is_desktop_v2(&headers);
     let page = s.page_frame(&headers, "/_desktop/this-machine", "This machine", &frame);
-    Ok(Html(
-        DesktopThisMachinePage {
-            page,
-            in_desktop_app,
-        }
-        .render()?,
-    )
-    .into_response())
+    change::render_html(DesktopThisMachinePage {
+        page,
+        in_desktop_app,
+    })
 }
 
 /// The Machines page; `view` carries any one-time pairing command or machine awaiting
@@ -2072,20 +2065,16 @@ pub(crate) async fn machines_page(
     let (mut page, machines, t3_tip) = machines_data(s, headers).await?;
     view.flash.clone_into(&mut page.flash);
     let confirm_forget = view.confirm_forget.unwrap_or_default();
-    Ok(Html(
-        MachinesPage {
-            page,
-            machines,
-            pair_command: view.pair_command,
-            pair_code: view.pair_code,
-            pair_hub_url: view.pair_hub_url,
-            pair_deep_link: view.pair_deep_link,
-            pair_qr_svg: view.pair_qr_svg,
-            t3_tip,
-            confirm_forget,
-            builds: has_builds(s),
-        }
-        .render()?,
-    )
-    .into_response())
+    change::render_html(MachinesPage {
+        page,
+        machines,
+        pair_command: view.pair_command,
+        pair_code: view.pair_code,
+        pair_hub_url: view.pair_hub_url,
+        pair_deep_link: view.pair_deep_link,
+        pair_qr_svg: view.pair_qr_svg,
+        t3_tip,
+        confirm_forget,
+        builds: has_builds(s),
+    })
 }

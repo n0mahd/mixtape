@@ -959,19 +959,6 @@ struct UpdatePage {
     send_on_save: bool,
 }
 
-/// Reading these pages fetches from GitHub, so they need a passkey session: its cookie is
-/// `SameSite=Strict`, so another site can't make the hub spend the request limit.
-fn require_session(s: &AppState, headers: &HeaderMap, next: &str) -> Option<Response> {
-    let Some(writer) = s.writer.as_ref() else {
-        return Some(AppError::NotFound.into_response());
-    };
-    writer
-        .auth
-        .session(headers)
-        .is_none()
-        .then(|| Redirect::to(&crate::auth::signin_href(next)).into_response())
-}
-
 async fn locate(s: &AppState) -> Result<Vec<Locked>, AppError> {
     let snap = s.snapshot().await?;
     let sources = Arc::clone(&s.sources);
@@ -1013,12 +1000,10 @@ pub(crate) struct UpdatesQuery {
 /// `GET /skills/updates`: each locked skill and where it stands since the last check.
 pub(crate) async fn list(
     State(s): State<AppState>,
+    _signed_in: change::SignedIn,
     headers: HeaderMap,
     Query(q): Query<UpdatesQuery>,
 ) -> Result<Response, AppError> {
-    if let Some(r) = require_session(&s, &headers, "/skills/updates") {
-        return Ok(r);
-    }
     let locked = locate(&s).await?;
     let jobs = locked
         .iter()
@@ -1075,33 +1060,23 @@ pub(crate) async fn list(
             .cloned()
             .unwrap_or_else(|| "Checked.".to_owned());
     }
-    Ok(Html(
-        UpdatesPage {
-            page,
-            rows,
-            checked: last
-                .as_ref()
-                .map_or_else(String::new, |c| github::clock(c.at)),
-            left_out: unchecked(&locked, last.as_deref()),
-            updatable,
-            auto_update_all,
-            send_on_save: s.writer.is_some(),
-        }
-        .render()?,
-    )
-    .into_response())
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct CheckForm {
-    #[serde(default)]
-    csrf: String,
+    change::render_html(UpdatesPage {
+        page,
+        rows,
+        checked: last
+            .as_ref()
+            .map_or_else(String::new, |c| github::clock(c.at)),
+        left_out: unchecked(&locked, last.as_deref()),
+        updatable,
+        auto_update_all,
+        send_on_save: s.writer.is_some(),
+    })
 }
 
 /// `POST /skills/updates/check`: lists each source repository once.
 pub(crate) async fn check(
     State(s): State<AppState>,
-    Owner { .. }: Owner<Form<CheckForm>>,
+    Owner { .. }: Owner<Form<change::CsrfOnly>>,
 ) -> Result<Response, AppError> {
     run_check(&s).await?;
     Ok(Redirect::to("/skills/updates?checked=1").into_response())
@@ -1266,14 +1241,11 @@ fn views(files: &[Prep]) -> Vec<FileView> {
 /// `GET /skills/{home}/{name}/update`: the preview.
 pub(crate) async fn preview(
     State(s): State<AppState>,
+    _signed_in: change::SignedIn,
     headers: HeaderMap,
     UrlPath((home, name)): UrlPath<(String, String)>,
     Query(q): Query<crate::ListQuery>,
 ) -> Result<Response, AppError> {
-    let here = format!("/skills/{home}/{name}/update");
-    if let Some(r) = require_session(&s, &headers, &here) {
-        return Ok(r);
-    }
     let l = find(&s, &home, &name).await?;
     let snap = s.snapshot().await?;
     let mut page = s.page(
@@ -1297,7 +1269,7 @@ pub(crate) async fn preview(
     let send_on_save = sends && s.writer.is_some();
     let mut view = UpdatePage {
         page,
-        action: here,
+        action: format!("/skills/{home}/{name}/update"),
         source: l.src.slug(),
         state: Standing::NotChecked.words(),
         lock_note: lock_note(&l),
@@ -1328,7 +1300,7 @@ pub(crate) async fn preview(
             }
         }
     }
-    Ok(Html(view.render()?).into_response())
+    change::render_html(view)
 }
 
 fn refuse(headers: &HeaderMap, msg: &str) -> Response {
@@ -1337,9 +1309,7 @@ fn refuse(headers: &HeaderMap, msg: &str) -> Response {
 
 /// ISO 8601 in UTC with milliseconds, as the CLI writes `updatedAt`.
 fn iso_now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let secs = crate::clients::now();
     format!(
         "{}T{:02}:{:02}:{:02}.000Z",
         crate::edit::day(secs),
@@ -1638,12 +1608,10 @@ struct UpdatesAllPage {
 /// `GET /skills/updates/all`: batch preview of all updatable skills.
 pub(crate) async fn batch_preview_page(
     State(s): State<AppState>,
+    _signed_in: change::SignedIn,
     headers: HeaderMap,
     Query(q): Query<crate::ListQuery>,
 ) -> Result<Response, AppError> {
-    if let Some(r) = require_session(&s, &headers, "/skills/updates/all") {
-        return Ok(r);
-    }
     let preview = batch::build_batch_preview(&s).await?;
     let snap = s.snapshot().await?;
     let mut page = s.page(
@@ -1913,12 +1881,10 @@ fn target_choices(s: &AppState) -> Vec<(String, String)> {
 /// `GET /skills/add-github`: renders the Add from GitHub form. Never fetches GitHub on GET.
 pub(crate) async fn add_github_form(
     State(s): State<AppState>,
+    _signed_in: change::SignedIn,
     headers: HeaderMap,
     Query(q): Query<crate::ListQuery>,
 ) -> Result<Response, AppError> {
-    if let Some(r) = require_session(&s, &headers, "/skills/add-github") {
-        return Ok(r);
-    }
     let snap = s.snapshot().await?;
     let mut page = s.page(
         &headers,
@@ -2185,8 +2151,6 @@ pub(crate) async fn add_github_install(
 }
 
 change::csrf_field!(AutoUpdateForm, DiscoverForm);
-
-change::csrf_field!(CheckForm);
 
 #[cfg(test)]
 mod tests {

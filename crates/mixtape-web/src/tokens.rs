@@ -3,12 +3,14 @@
 //! Each token is kept on disk only as a SHA-256 hash (mode 0600), separated from paired
 //! client tokens so an ordinary `mxtp` sync login cannot add or remove other machines.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 use axum::http::{HeaderMap, header};
 use mixtape_fs::read_cache::{PathKey, ReadCache};
 use serde::{Deserialize, Serialize};
+
+use crate::json_store::JsonFile;
 
 /// Seconds between writes of a token's last use.
 const LAST_USED_EVERY: u64 = 60;
@@ -49,7 +51,7 @@ struct Held {
 /// token revoked anywhere stops working at the very next request.
 #[derive(Debug)]
 pub struct CliTokens {
-    path: PathBuf,
+    file: JsonFile,
     held: Mutex<Held>,
 }
 
@@ -66,7 +68,7 @@ impl CliTokens {
     #[must_use]
     pub fn open(state_dir: &Path) -> Self {
         let tokens = Self {
-            path: state_dir.join("cli-tokens.json"),
+            file: JsonFile::new(state_dir.join("cli-tokens.json")),
             held: Mutex::new(Held::default()),
         };
         drop(tokens.lock());
@@ -79,7 +81,7 @@ impl CliTokens {
             .held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = PathKey::read(&self.path);
+        let key = PathKey::read(self.file.path());
         let unchanged = matches!(
             (&held.read, &key),
             (Some((was, seen)), Some(now)) if was == now && now.settled_at(*seen)
@@ -94,9 +96,7 @@ impl CliTokens {
     /// as it was.
     fn reload(&self, held: &mut Held, key: Option<PathKey>) {
         let seen = ReadCache::now();
-        if let Ok(bytes) = std::fs::read(&self.path)
-            && let Ok(disk) = serde_json::from_slice(&bytes)
-        {
+        if let Some(disk) = self.file.load_optional::<Vec<CliToken>>() {
             held.list = disk;
         }
         held.read = key.map(|k| (k, seen));
@@ -110,11 +110,11 @@ impl CliTokens {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _across = self.lock_file()?;
-        self.reload(&mut held, PathKey::read(&self.path));
+        self.reload(&mut held, PathKey::read(self.file.path()));
         let (answer, save) = change(&mut held.list);
         if save {
-            self.save(&held.list)?;
-            held.read = PathKey::read(&self.path).map(|k| (k, ReadCache::now()));
+            self.file.save(&held.list)?;
+            held.read = PathKey::read(self.file.path()).map(|k| (k, ReadCache::now()));
         }
         Ok(answer)
     }
@@ -122,7 +122,7 @@ impl CliTokens {
     /// An exclusive lock on `cli-tokens.lock`, released when dropped.
     fn lock_file(&self) -> Result<std::fs::File, String> {
         use std::os::unix::fs::OpenOptionsExt as _;
-        if let Some(dir) = self.path.parent() {
+        if let Some(dir) = self.file.path().parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let f = std::fs::OpenOptions::new()
@@ -131,15 +131,10 @@ impl CliTokens {
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(self.path.with_extension("lock"))
+            .open(self.file.path().with_extension("lock"))
             .map_err(|e| e.to_string())?;
         f.lock().map_err(|e| e.to_string())?;
         Ok(f)
-    }
-
-    fn save(&self, list: &[CliToken]) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(list).map_err(|e| e.to_string())?;
-        mixtape_fs::atomic::write_private(&self.path, &bytes).map_err(|e| e.to_string())
     }
 
     /// Creates a new revocable CLI token and returns the stored metadata plus the raw

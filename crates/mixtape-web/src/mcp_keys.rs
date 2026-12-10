@@ -56,21 +56,11 @@ fn back(flash: &str) -> Response {
 pub(crate) async fn set(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Owner {
-        w,
-        body: Form(mut form),
-        ..
-    }: Owner<Form<Vec<(String, String)>>>,
+    mut owner: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
-    let value = take_value(&mut form);
-    let Some(session) = w.auth.session_key(&headers) else {
-        return Ok(crate::edit::forbidden("Sign in again to set a secret.\n"));
-    };
-    let name = field(&form, "name").trim().to_owned();
-    if !w
-        .auth
-        .use_grant(field(&form, "grant"), &session, CONFIRM_SET_KEY)
-    {
+    let value = take_value(&mut owner.body.0);
+    let name = field(&owner.body.0, "name").trim().to_owned();
+    if !owner.use_grant(&headers, field(&owner.body.0, "grant"), CONFIRM_SET_KEY) {
         return Ok(back("unconfirmed"));
     }
     let Some(gw) = &s.gateway else {
@@ -108,21 +98,13 @@ pub(crate) async fn remove(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Owner {
-        w,
-        body: Form(form),
-        ..
-    }: Owner<Form<Vec<(String, String)>>>,
+    owner: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
-    let Some(session) = w.auth.session_key(&headers) else {
-        return Ok(crate::edit::forbidden(
-            "Sign in again to remove a secret.\n",
-        ));
-    };
-    if !w
-        .auth
-        .use_grant(field(&form, "grant"), &session, &confirm_drop_key(&name))
-    {
+    if !owner.use_grant(
+        &headers,
+        field(&owner.body.0, "grant"),
+        &confirm_drop_key(&name),
+    ) {
         return Ok(back("unconfirmed"));
     }
     let Some(gw) = &s.gateway else {

@@ -38,8 +38,9 @@ use serde_json::json;
 use crate::AppState;
 use crate::admin_api::{self, Cli};
 use crate::artifacts::pages::{json_error, only_on};
-use crate::artifacts::{self, active, blocking, domains, now, serve, settings, share};
+use crate::artifacts::{self, active, blocking, domains, serve, settings, share};
 use crate::change::Actor;
+use crate::clients::now;
 use crate::compress::NoCompress;
 
 /// A file's upload: its size limit and a little for the request around it.
@@ -101,7 +102,7 @@ pub(crate) fn routes(state: &AppState) -> Router<AppState> {
 pub(crate) struct Immutable;
 
 fn error(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
+    crate::change::json_error(status, message)
 }
 
 /// Who a request is from: the owner's CLI token, or a paired machine's client token.

@@ -21,7 +21,7 @@ use axum::{Form, Json};
 use mixtape_core::release::{SignedRelease, SourceId};
 use mixtape_gateway::Gateway;
 use mixtape_verify::VerifiedRelease;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::AppState;
 use crate::edit::Writer;
@@ -358,13 +358,12 @@ pub(crate) async fn api_token(State(s): State<AppState>, headers: HeaderMap) -> 
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct RevokeForm {
-    #[serde(default)]
-    csrf: String,
-    /// A fresh tap from an enrolled passkey.
-    #[serde(default)]
-    grant: String,
+crate::change::csrf_form! {
+    pub(crate) struct RevokeForm {
+        /// A fresh tap from an enrolled passkey.
+        #[serde(default)]
+        grant: String,
+    }
 }
 
 /// Revokes a client's gateway token after a fresh passkey tap (decision 0038's pattern).
@@ -372,16 +371,9 @@ pub(crate) async fn revoke(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    crate::change::Owner {
-        w, body: Form(f), ..
-    }: crate::change::Owner<Form<RevokeForm>>,
+    owner: crate::change::Owner<Form<RevokeForm>>,
 ) -> Result<Response, crate::AppError> {
-    let Some(session) = w.auth.session_key(&headers) else {
-        return Ok(crate::edit::forbidden(
-            "Sign in again to revoke a gateway token.\n",
-        ));
-    };
-    if !w.auth.use_grant(&f.grant, &session, &confirm_revoke(&id)) {
+    if !owner.use_grant(&headers, &owner.body.0.grant, &confirm_revoke(&id)) {
         return Ok(Redirect::to("/machines?flash=unconfirmed").into_response());
     }
     let Some(gw) = &s.gateway else {
@@ -480,8 +472,6 @@ pub(crate) fn log_summary(s: &AppState, n: usize) -> GatewaySummary {
         latest_allowed: latest.allowed,
     }
 }
-
-crate::change::csrf_field!(RevokeForm);
 
 #[cfg(test)]
 mod tests {

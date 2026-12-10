@@ -20,7 +20,6 @@ use mixtape_core::proposal::{self, Kind, State as Stage};
 use mixtape_core::scan::{self, Format};
 use mixtape_core::untrusted::{Markdown, Untrusted};
 use mixtape_fs::library::{Tree, TreeFile};
-use serde::Deserialize;
 
 use crate::AppState;
 use crate::auth::safe_next;
@@ -407,12 +406,12 @@ pub(crate) fn returning(s: &AppState) -> Vec<String> {
 
 // ---------------------------------------------------------------- Bring in, Decline
 
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct DecideForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    back: String,
+change::csrf_form! {
+    #[derive(Debug, Default)]
+    pub(crate) struct DecideForm {
+        #[serde(default)]
+        back: String,
+    }
 }
 
 const GONE: &str = "That proposal isn't waiting any more. Reload the page.";
@@ -621,8 +620,6 @@ pub(crate) async fn decline(
         Err(e) => e.into_response(&headers),
     }
 }
-
-change::csrf_field!(DecideForm);
 
 #[cfg(test)]
 mod tests {

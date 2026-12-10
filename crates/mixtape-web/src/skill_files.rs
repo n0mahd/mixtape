@@ -21,11 +21,11 @@ use mixtape_fs::skill_files::{self as files, FileError, SKILL_MD};
 use serde::Deserialize;
 
 use crate::change::{self, Apply, ChangeError, Owner, RepoChange};
-use crate::edit::{EditForm, note_for, wants_json, writer};
+use crate::edit::{EditForm, note_for, wants_json};
 use crate::library::pct;
 use crate::library_pages::{is_script, parse_home, pct_path};
 use crate::views::Page;
-use crate::{AppError, AppState, auth};
+use crate::{AppError, AppState};
 
 /// A skill named in a URL, found in the store.
 struct At {
@@ -105,19 +105,6 @@ fn say(e: &FileError) -> String {
     format!("{e}.")
 }
 
-/// Signed out: the sign-in page, back here after.
-fn needs_session(
-    s: &AppState,
-    headers: &HeaderMap,
-    here: &str,
-) -> Result<Option<Response>, AppError> {
-    let w = writer(s)?;
-    Ok(w.auth
-        .session(headers)
-        .is_none()
-        .then(|| Redirect::to(&auth::signin_href(here)).into_response()))
-}
-
 /// The line that says where the change commits, plus what the owner should know.
 fn notes(s: &AppState, at: &At, rel: &str) -> (String, bool, Vec<String>) {
     let settings = s.writer.as_ref().map_or_default(|w| w.settings());
@@ -192,18 +179,10 @@ async fn render_editor(
 /// GET /skills/{home}/{name}/edit/{*path}: the editor for one text file of a skill.
 pub(crate) async fn edit_page(
     State(s): State<AppState>,
+    _signed_in: change::SignedIn,
     headers: HeaderMap,
     Path((home, name, rel)): Path<(String, String, String)>,
 ) -> Result<Response, AppError> {
-    let here = format!(
-        "/skills/{}/{}/edit/{}",
-        pct(&home),
-        pct(&name),
-        pct_path(&rel)
-    );
-    if let Some(r) = needs_session(&s, &headers, &here)? {
-        return Ok(r);
-    }
     if rel == SKILL_MD {
         return Ok(
             Redirect::to(&format!("/skills/{}/{}/edit", pct(&home), pct(&name))).into_response(),
@@ -465,11 +444,7 @@ async fn show(
     home: &str,
     name: &str,
     asked: Asked,
-    here: &str,
 ) -> Result<Response, AppError> {
-    if let Some(r) = needs_session(s, headers, here)? {
-        return Ok(r);
-    }
     let at = find(s, home, name).await?;
     match asked.op {
         Op::Add => {
@@ -497,59 +472,49 @@ async fn show(
 /// GET /skills/{home}/{name}/add: the path and text of a new file.
 pub(crate) async fn add_page(
     State(s): State<AppState>,
+    _signed_in: change::SignedIn,
     headers: HeaderMap,
     Path((home, name)): Path<(String, String)>,
 ) -> Result<Response, AppError> {
-    let here = format!("/skills/{}/{}/add", pct(&home), pct(&name));
     let asked = Asked {
         op: Op::Add,
         path: String::new(),
         to: String::new(),
         text: String::new(),
     };
-    show(&s, &headers, &home, &name, asked, &here).await
+    show(&s, &headers, &home, &name, asked).await
 }
 
 /// GET /skills/{home}/{name}/rename/{*path}: the new path for a file.
 pub(crate) async fn rename_page(
     State(s): State<AppState>,
+    _signed_in: change::SignedIn,
     headers: HeaderMap,
     Path((home, name, rel)): Path<(String, String, String)>,
 ) -> Result<Response, AppError> {
-    let here = format!(
-        "/skills/{}/{}/rename/{}",
-        pct(&home),
-        pct(&name),
-        pct_path(&rel)
-    );
     let asked = Asked {
         op: Op::Rename,
         to: rel.clone(),
         path: rel,
         text: String::new(),
     };
-    show(&s, &headers, &home, &name, asked, &here).await
+    show(&s, &headers, &home, &name, asked).await
 }
 
 /// GET /skills/{home}/{name}/delete/{*path}: what deleting the file does, before it does.
 pub(crate) async fn delete_page(
     State(s): State<AppState>,
+    _signed_in: change::SignedIn,
     headers: HeaderMap,
     Path((home, name, rel)): Path<(String, String, String)>,
 ) -> Result<Response, AppError> {
-    let here = format!(
-        "/skills/{}/{}/delete/{}",
-        pct(&home),
-        pct(&name),
-        pct_path(&rel)
-    );
     let asked = Asked {
         op: Op::Delete,
         path: rel,
         to: String::new(),
         text: String::new(),
     };
-    show(&s, &headers, &home, &name, asked, &here).await
+    show(&s, &headers, &home, &name, asked).await
 }
 
 /// POST /skills/{home}/{name}/files: add, rename or delete one file. Without
