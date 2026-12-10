@@ -1,13 +1,8 @@
-//! Content scanner flags ([`Risk`], [`RiskLine`]) and active flagged-item summaries.
+//! Content scanner flags ([`Risk`], [`RiskLine`]).
 
 use std::collections::BTreeSet;
 
-use mixtape_core::kernel::Scope;
 use mixtape_core::scan::Flag;
-
-use super::Snapshot;
-use super::memory::memory_href;
-use super::overview::FlaggedItem;
 
 /// What the content scanner found in one item, as its row and page show it.
 #[derive(Debug, Clone, Default)]
@@ -103,68 +98,4 @@ impl Risk {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
-}
-
-/// Every actively flagged (non-dismissed) item in the store, for Home's To review and
-/// `list_review_items`.
-pub(super) fn flagged_items(snap: &Snapshot) -> Vec<FlaggedItem> {
-    let c = &snap.catalog;
-    let dismissed = &snap.dismissed_flags;
-    let item = |what: &'static str, name: String, flags: &[Flag], key: String, href: String| {
-        (!flags.is_empty() && !dismissed.contains(&key)).then(|| FlaggedItem {
-            what,
-            name,
-            summary: Risk::of(flags).summary,
-            href,
-        })
-    };
-    let skills = c.skills.iter().filter_map(|s| {
-        item(
-            "Skill",
-            s.name.to_string(),
-            &s.flags,
-            crate::flag_acks::skill_key(&s.home, &s.name),
-            format!("/skills/{}/{}", s.home.key(), s.name),
-        )
-    });
-    let instructions = c.instructions.iter().filter_map(|f| {
-        let (key, name) = match &f.scope {
-            Scope::Global => ("global".to_owned(), format!("Global {}", f.file_name)),
-            Scope::Project(p) => (p.to_string(), format!("{p} · {}", f.file_name)),
-        };
-        item(
-            "Instructions",
-            name,
-            &f.flags,
-            crate::flag_acks::instruction_key(&f.scope, &f.file_name),
-            format!("/instructions/{key}/{}", f.file_name),
-        )
-    });
-    let memory = c.memory.iter().filter_map(|m| {
-        item(
-            "Memory note",
-            m.name.clone(),
-            &m.flags,
-            crate::flag_acks::memory_key(m),
-            memory_href(m),
-        )
-    });
-    let hooks = c.hooks.iter().filter_map(|h| {
-        let sk = match &h.scope {
-            Scope::Global => "global".to_owned(),
-            Scope::Project(p) => p.to_string(),
-        };
-        item(
-            "Hook",
-            h.name.to_string(),
-            &h.flags,
-            crate::flag_acks::hook_key(&h.scope, &h.name),
-            format!("/hooks?open={sk}/{}#hook-{sk}-{}", h.name, h.name),
-        )
-    });
-    skills
-        .chain(instructions)
-        .chain(memory)
-        .chain(hooks)
-        .collect()
 }

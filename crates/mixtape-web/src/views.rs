@@ -20,6 +20,8 @@ use mixtape_core::kernel::HarnessKind;
 
 use crate::icons;
 
+/// Hides values that look like credentials in a hook's command (in `mixtape-core`, so the
+/// scripts Bring in carries are held to the same check).
 pub use mixtape_core::catalog::secret::mask_secrets;
 
 pub use hooks::{FoundHookRow, Hooks, MixtapeHookRow, hooks};
