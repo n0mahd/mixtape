@@ -802,7 +802,7 @@ async fn commit_knowledge(
         writes,
         message: format!(
             "Bring {} into Mixtape",
-            import::plural(
+            crate::views::plural(
                 ids.len(),
                 "item from this machine",
                 "items from this machine"

@@ -11,7 +11,7 @@
 //! [`Status`] the machine asks about stays, for a while. A machine's token reaches only
 //! its own proposals.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 use axum::Json;
@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::clients::Client;
+use crate::json_store::JsonFile;
 
 /// The file in the hub's state folder.
 pub(crate) const FILE: &str = "proposals.json";
@@ -89,7 +90,7 @@ pub(crate) enum Refusal {
 #[derive(Debug)]
 pub struct Proposals {
     /// None on a hub without a state folder, which then keeps none.
-    path: Option<PathBuf>,
+    file: Option<JsonFile>,
     list: Mutex<Vec<Stored>>,
 }
 
@@ -135,10 +136,10 @@ impl Proposals {
     /// Opens `<state>/proposals.json`; a missing, damaged or oversized file is an empty list.
     #[must_use]
     pub fn open(state_dir: &Path) -> Self {
-        let path = state_dir.join(FILE);
+        let file = JsonFile::new(state_dir.join(FILE)).max_bytes(MAX_FILE);
         Self {
-            list: Mutex::new(read(&path)),
-            path: Some(path),
+            list: Mutex::new(file.load_or_default()),
+            file: Some(file),
         }
     }
 
@@ -151,16 +152,13 @@ impl Proposals {
     /// Writes `list` after dropping what is no longer kept; the file goes once it holds none.
     fn save(&self, list: &mut Vec<Stored>, now: u64) -> Result<(), String> {
         prune(list, now);
-        let Some(path) = &self.path else {
+        let Some(file) = &self.file else {
             return Ok(());
         };
         if list.is_empty() {
-            return match std::fs::remove_file(path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-                _ => Ok(()),
-            };
+            return file.remove();
         }
-        crate::delegation::write_private_json(path, &*list)
+        file.save(&*list)
     }
 
     /// Keeps a proposal `client` sent. The same key from the same client again is the one
@@ -302,16 +300,6 @@ impl Proposals {
             Err(e) => tracing::warn!("couldn't drop unpaired machines' proposals: {e}"),
         }
     }
-}
-
-fn read(path: &Path) -> Vec<Stored> {
-    use std::io::Read as _;
-    let mut bytes = Vec::new();
-    let read = std::fs::File::open(path).and_then(|f| f.take(MAX_FILE + 1).read_to_end(&mut bytes));
-    if read.is_err() || bytes.len() as u64 > MAX_FILE {
-        return Vec::new();
-    }
-    serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
 /// Keeps every waiting proposal and, of the decided ones, the newest [`KEEP_DECIDED`]

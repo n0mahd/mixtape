@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use askama::Template as _;
 use axum::Json;
 use axum::extract::{Form, Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -1492,14 +1491,13 @@ pub(crate) fn sent_others(s: &AppState) -> Option<crate::views::OthersView> {
     crate::views::OthersView::of(others)
 }
 
-#[derive(Deserialize)]
-pub(crate) struct ReviewForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    next: String,
-    #[serde(default)]
-    back: String,
+crate::change::csrf_form! {
+    pub(crate) struct ReviewForm {
+        #[serde(default)]
+        next: String,
+        #[serde(default)]
+        back: String,
+    }
 }
 
 /// Send without the page's script: builds the update and opens its check page, which
@@ -1585,8 +1583,7 @@ pub(crate) async fn review_page(
         n += 1;
     }
     page.flagged_num = SECTION_NUMS[n];
-    let html = page.render()?;
-    Ok(axum::response::Html(html).into_response())
+    crate::change::render_html(page)
 }
 
 /// The newest update waiting for the owner's tap, as Local Mixtape reads it with a
@@ -1630,16 +1627,12 @@ pub(crate) async fn api_pending(
 /// a button that builds the update and always opens its check page.
 pub(crate) async fn check_page(
     State(s): State<AppState>,
+    _signed_in: crate::change::SignedIn,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let w = writer(&s)?;
-    if w.session_id(&headers).is_none() {
-        return Ok(Redirect::to("/signin?next=/send/check").into_response());
-    }
     let frame = s.frame().await?;
     let page = s.page_frame(&headers, "/settings", "Check on a machine", &frame);
-    let html = crate::SendCheckPage { page }.render()?;
-    Ok(axum::response::Html(html).into_response())
+    crate::change::render_html(crate::SendCheckPage { page })
 }
 
 /// The old Releases page lives in Settings now.
@@ -1649,19 +1642,11 @@ pub(crate) async fn releases_moved() -> Redirect {
 
 // ---------------------------------------------------------------- pairing (owner side)
 
-#[derive(Deserialize)]
-pub(crate) struct PairForm {
-    #[serde(default)]
-    csrf: String,
-}
-
 /// Issues a one-time pairing code and shows the command to run on the machine.
 pub(crate) async fn pair_code(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Owner {
-        w, body: Form(_), ..
-    }: Owner<Form<PairForm>>,
+    Owner { w, .. }: Owner<Form<CsrfForm>>,
 ) -> Result<Response, AppError> {
     if !crate::has_builds(&s) {
         // No command that would only fail: the page says how to add a build.
@@ -1690,14 +1675,13 @@ fn issue_pairing_code(w: &Writer) -> Result<String, AppError> {
         .map_err(|e| AppError::Bad(e.to_string()))
 }
 
-#[derive(Deserialize)]
-pub(crate) struct MachineNameForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    confirm: String,
+crate::change::csrf_form! {
+    pub(crate) struct MachineNameForm {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        confirm: String,
+    }
 }
 
 /// Removes a tracked machine and unpairs any clients on it.
@@ -5897,4 +5881,3 @@ pub(crate) mod tests {
         );
     }
 }
-crate::change::csrf_field!(ReviewForm, PairForm, MachineNameForm);

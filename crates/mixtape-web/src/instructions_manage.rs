@@ -970,16 +970,17 @@ fn set_claude(knowledge: &Path, choice: ClaudeAgentsMd) -> Result<(), String> {
     })
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct ChangeForm {
-    csrf: String,
-    #[serde(default)]
-    base: String,
-    #[serde(default)]
-    text: String,
-    /// Also turn Claude's AGENTS.md option to "alongside".
-    #[serde(default)]
-    claude: Option<String>,
+crate::change::csrf_form! {
+    #[derive(Debug)]
+    pub(crate) struct ChangeForm {
+        #[serde(default)]
+        base: String,
+        #[serde(default)]
+        text: String,
+        /// Also turn Claude's AGENTS.md option to "alongside".
+        #[serde(default)]
+        claude: Option<String>,
+    }
 }
 
 async fn planned(s: &AppState, op: Op, text: String) -> Result<Planned, AppError> {
@@ -1040,15 +1041,11 @@ pub(crate) async fn confirm(
     };
     page.totals = String::new();
     let send_on_save = c.sends && s.writer.is_some();
-    Ok(Html(
-        ConfirmPage {
-            page,
-            c,
-            send_on_save,
-        }
-        .render()?,
-    )
-    .into_response())
+    change::render_html(ConfirmPage {
+        page,
+        c,
+        send_on_save,
+    })
 }
 
 fn title_of(op: &Op) -> String {
@@ -1144,10 +1141,11 @@ pub(crate) async fn run(
     change::respond(&s, &headers, &outcome, &next).await
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct ClaudeForm {
-    csrf: String,
-    value: String,
+crate::change::csrf_form! {
+    #[derive(Debug)]
+    pub(crate) struct ClaudeForm {
+        value: String,
+    }
 }
 
 /// Sets Claude Code's AGENTS.md option for every machine (`mixtape/placements.toml`).
@@ -1237,8 +1235,6 @@ pub fn home_words(access: &Access, agent: &AgentHome) -> String {
         Access::None(_) => format!("no {} yet; mxtp links it", agent.shown),
     }
 }
-
-crate::change::csrf_field!(ChangeForm, ClaudeForm);
 
 #[cfg(test)]
 mod tests {

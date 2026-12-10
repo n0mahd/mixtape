@@ -17,8 +17,8 @@ use mixtape_fs::outside::{HookOwner, NoteState};
 
 use crate::AppState;
 use crate::delegation::{SyncState, SyncView};
-use crate::import::plural;
 use crate::views::Snapshot;
+use crate::views::plural;
 
 /// What Get started is worked out from.
 #[derive(Debug, Default)]

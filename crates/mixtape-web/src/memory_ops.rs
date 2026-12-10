@@ -16,7 +16,7 @@ use mixtape_fs::Sources;
 use serde::{Deserialize, Serialize};
 
 use crate::change::{self, Apply, ChangeError, Owner, Parsed, RepoChange};
-use crate::edit::{wants_json, writer};
+use crate::edit::wants_json;
 use crate::library::pct;
 use crate::views::Page;
 use crate::{AppError, AppState};
@@ -284,14 +284,6 @@ pub(crate) fn safe_back(back: &str) -> String {
     }
 }
 
-fn plural(n: usize) -> String {
-    if n == 1 {
-        "1 note".to_owned()
-    } else {
-        format!("{n} notes")
-    }
-}
-
 // ---------------------------------------------------------------- handlers
 
 #[derive(Debug, Default, Deserialize)]
@@ -513,35 +505,27 @@ async fn refused_page(s: &AppState, headers: &HeaderMap, msg: &str, back: &str) 
 /// `GET /memory/confirm`: lists the memory files about to be deleted before committing.
 pub(crate) async fn confirm(
     State(s): State<AppState>,
+    _signed_in: change::SignedIn,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Result<Response, AppError> {
-    let owner = writer(&s)?;
     let query = query.unwrap_or_default();
-    if owner.auth.session(&headers).is_none() {
-        let next = format!("/memory/confirm?{query}");
-        return Ok(Redirect::to(&format!("/signin?next={}", pct(&next))).into_response());
-    }
     let bulk = <Bulk as change::FormText>::parse(&query);
     let back = safe_back(&bulk.back);
     let snap = s.snapshot().await?;
     let targets = resolve_targets(&snap.catalog, &bulk.files).map_err(AppError::Bad)?;
-    let count = plural(targets.len());
+    let count = crate::views::plural(targets.len(), "note", "notes");
     let question = format!("Delete {count}?");
     let button = format!("Delete {count}");
     let mut page = s.page(&headers, "/memory", question, &snap, &Scope::Global, false);
     page.back_href = Some(back.clone());
-    Ok(Html(
-        MemoryConfirmPage {
-            page,
-            targets,
-            error: String::new(),
-            button,
-            back,
-        }
-        .render()?,
-    )
-    .into_response())
+    change::render_html(MemoryConfirmPage {
+        page,
+        targets,
+        error: String::new(),
+        button,
+        back,
+    })
 }
 
 change::csrf_field!(DeleteOneForm, DuplicateOneForm, Bulk);

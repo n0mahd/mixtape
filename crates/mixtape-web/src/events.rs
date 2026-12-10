@@ -15,19 +15,16 @@
 //! so a client stuck in a reconnect loop can't use up the hub's file descriptors. When the
 //! hub stops, every stream ends, so its graceful shutdown isn't held open.
 
-use std::collections::HashMap;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast::error::RecvError;
 
+use crate::sse::{self, StreamAction};
 use crate::{AppError, AppState};
 
 /// How often an idle stream carries a comment line.
@@ -52,15 +49,7 @@ pub enum WakeEvent {
 /// The hub's wake-up channel and the streams open on it. Cloning shares it.
 #[derive(Clone, Debug)]
 pub struct Wake {
-    inner: Arc<Inner>,
-}
-
-#[derive(Debug)]
-struct Inner {
-    tx: broadcast::Sender<WakeEvent>,
-    /// Open streams per client id.
-    open: Mutex<HashMap<String, usize>>,
-    stopping: AtomicBool,
+    hub: Arc<sse::Hub<WakeEvent>>,
 }
 
 impl Default for Wake {
@@ -73,92 +62,38 @@ impl Wake {
     #[must_use]
     pub fn new() -> Self {
         // A slow stream that falls this far behind reads the newest number again instead.
-        let (tx, _) = broadcast::channel(16);
         Self {
-            inner: Arc::new(Inner {
-                tx,
-                open: Mutex::new(HashMap::new()),
-                stopping: AtomicBool::new(false),
-            }),
+            hub: Arc::new(sse::Hub::new(16, MAX_OPEN, MAX_PER_CLIENT)),
         }
     }
 
     /// Update `number` was stored.
     pub(crate) fn release(&self, number: u64) {
-        let _ = self.inner.tx.send(WakeEvent::Release(number));
+        self.hub.send(WakeEvent::Release(number));
     }
 
     /// Client `id` no longer holds a token.
     pub(crate) fn unpaired(&self, id: &str) {
-        let _ = self.inner.tx.send(WakeEvent::Unpaired(id.to_owned()));
+        self.hub.send(WakeEvent::Unpaired(id.to_owned()));
     }
 
     /// Ends every stream, and refuses new ones: the hub is stopping.
     pub fn stop(&self) {
-        self.inner.stopping.store(true, Ordering::SeqCst);
-        let _ = self.inner.tx.send(WakeEvent::Stopping);
-    }
-
-    fn subscribe(&self) -> broadcast::Receiver<WakeEvent> {
-        self.inner.tx.subscribe()
-    }
-
-    fn counts(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
-        self.inner
-            .open
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// A place for one more stream from `client`, or None when it or the hub holds the
-    /// most allowed.
-    fn take_slot(&self, client: &str) -> Option<Slot> {
-        let mut open = self.counts();
-        let total: usize = open.values().sum();
-        let mine = open.get(client).copied().unwrap_or(0);
-        if total >= MAX_OPEN || mine >= MAX_PER_CLIENT {
-            return None;
-        }
-        open.insert(client.to_owned(), mine + 1);
-        Some(Slot {
-            wake: self.clone(),
-            client: client.to_owned(),
-        })
+        self.hub.stop(WakeEvent::Stopping);
     }
 
     /// Streams open now, for tests.
     #[cfg(test)]
     fn open_streams(&self) -> usize {
-        self.counts().values().sum()
-    }
-}
-
-/// One open stream's place, given back when the stream ends.
-#[derive(Debug)]
-struct Slot {
-    wake: Wake,
-    client: String,
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let mut open = self.wake.counts();
-        if let Some(n) = open.get_mut(&self.client) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                open.remove(&self.client);
-            }
-        }
+        self.hub.open_streams()
     }
 }
 
 /// The one message a machine ever receives. Built from an integer, so it can carry
 /// nothing else.
 fn release_frame(number: u64) -> Bytes {
-    Bytes::from(format!("event: release\ndata: {{\"latest\":{number}}}\n\n"))
+    sse::frame("release", &format!("{{\"latest\":{number}}}"))
 }
-
-const KEEPALIVE_FRAME: &[u8] = b": keepalive\n\n";
 
 /// `GET /api/events`, with the machine's `Authorization: Bearer` token.
 pub(crate) async fn api_events(
@@ -173,106 +108,52 @@ pub(crate) async fn api_events(
     let _ = w
         .clients
         .record(&client.id, None, &crate::clients::Build::of(&headers));
-    if w.wake.inner.stopping.load(Ordering::SeqCst) {
+    if w.wake.hub.is_stopping() {
         return Ok((StatusCode::SERVICE_UNAVAILABLE, "The hub is stopping.\n").into_response());
     }
-    let Some(slot) = w.wake.take_slot(&client.id) else {
-        let mut res = (
+    let Some(slot) = w.wake.hub.take_slot(&client.id) else {
+        return Ok(sse::retry_after(
             StatusCode::TOO_MANY_REQUESTS,
+            "60",
             "Too many open event streams for this machine.\n",
-        )
-            .into_response();
-        res.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
-        return Ok(res);
+        ));
     };
     // Listening before reading the newest number, so an update stored in between is
     // still heard.
-    let events = w.wake.subscribe();
-    let latest = w.releases.latest().map(|r| r.number);
-    let (tx, rx) = mpsc::channel(4);
-    tokio::spawn(feed(Arc::clone(&w), client.id, slot, events, latest, tx));
-    let mut res = Body::new(EventBody { rx }).into_response();
-    let h = res.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/event-stream"),
-    );
-    // Proxies that buffer by default pass each line on at once.
-    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
-    Ok(res)
-}
-
-/// Feeds one stream until the machine goes away, is unpaired or the hub stops.
-async fn feed(
-    w: Arc<crate::Writer>,
-    client: String,
-    slot: Slot,
-    mut events: broadcast::Receiver<WakeEvent>,
-    latest: Option<u64>,
-    tx: mpsc::Sender<Bytes>,
-) {
-    let _slot = slot;
-    if let Some(n) = latest
-        && tx.send(release_frame(n)).await.is_err()
-    {
-        return;
+    let events = w.wake.hub.subscribe();
+    if w.wake.hub.is_stopping() {
+        return Ok((StatusCode::SERVICE_UNAVAILABLE, "The hub is stopping.\n").into_response());
     }
-    let start = tokio::time::Instant::now() + KEEPALIVE;
-    let mut tick = tokio::time::interval_at(start, KEEPALIVE);
-    loop {
-        let frame = tokio::select! {
-            () = tx.closed() => return,
-            event = events.recv() => match event {
-                Ok(WakeEvent::Release(n)) => release_frame(n),
-                Ok(WakeEvent::Unpaired(id)) if id == client => return,
-                Ok(WakeEvent::Unpaired(_)) => continue,
-                Ok(WakeEvent::Stopping) | Err(broadcast::error::RecvError::Closed) => return,
-                // Fell behind: the newest number says all the missed ones did.
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    match w.releases.latest() {
-                        Some(r) => release_frame(r.number),
-                        None => continue,
-                    }
-                }
+    let initial = w.releases.latest().map(|r| release_frame(r.number));
+    let client_id = client.id;
+    let w_events = Arc::clone(&w);
+    let client_ev = client_id.clone();
+    Ok(sse::spawn_stream(
+        slot,
+        initial,
+        events,
+        KEEPALIVE,
+        move |event| match event {
+            Ok(WakeEvent::Release(n)) => StreamAction::Send(release_frame(n)),
+            Ok(WakeEvent::Unpaired(id)) if id == client_ev => StreamAction::Close,
+            Ok(WakeEvent::Unpaired(_)) => StreamAction::Skip,
+            Ok(WakeEvent::Stopping) | Err(RecvError::Closed) => StreamAction::Close,
+            // Fell behind: the newest number says all the missed ones did.
+            Err(RecvError::Lagged(_)) => match w_events.releases.latest() {
+                Some(r) => StreamAction::Send(release_frame(r.number)),
+                None => StreamAction::Skip,
             },
-            _ = tick.tick() => {
-                // A token removed some way that sent no event still ends the stream.
-                if !w.clients.knows(&client) {
-                    return;
-                }
-                Bytes::from_static(KEEPALIVE_FRAME)
-            }
-        };
-        if tx.send(frame).await.is_err() {
-            return;
-        }
-    }
-}
-
-/// The stream's body: whatever [`feed`] sends, as it sends it.
-struct EventBody {
-    rx: mpsc::Receiver<Bytes>,
-}
-
-impl http_body::Body for EventBody {
-    type Data = Bytes;
-    type Error = std::convert::Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
-        self.rx
-            .poll_recv(cx)
-            .map(|chunk| chunk.map(|b| Ok(http_body::Frame::data(b))))
-    }
+        },
+        // A token removed some way that sent no event still ends the stream.
+        move || w.clients.knows(&client_id),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::Request;
+    use axum::body::Body;
+    use axum::http::{Request, header};
     use tower::ServiceExt as _;
 
     use crate::test_repo::{

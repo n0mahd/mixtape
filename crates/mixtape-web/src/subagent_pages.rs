@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use askama::Template;
 use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{Html, IntoResponse, Response};
 use mixtape_core::catalog::Keep;
 use mixtape_core::kernel::{Scope, Slug};
 use mixtape_core::untrusted::{Markdown, Untrusted};
@@ -22,7 +22,10 @@ use mixtape_fs::library;
 use mixtape_fs::subagents::{self, OutsideAgent, State as Standing};
 use serde::Deserialize;
 
-use crate::change::{ChangeError, Outcome, Owner, commit_change, respond};
+use crate::change::{
+    ChangeError, Outcome, Owner, SignedIn, commit_change, csrf_form, render_html,
+    render_html_status, respond,
+};
 use crate::edit::wants_json;
 use crate::import::{Compare, FileLine, TextPair};
 use crate::mcp::field;
@@ -78,17 +81,14 @@ pub(crate) fn enabled(s: &AppState) -> bool {
     s.writer.as_ref().is_some_and(|w| w.settings().subagents)
 }
 
-#[derive(Deserialize)]
-pub(crate) struct SwitchForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    mode: String,
-    #[serde(default)]
-    next: String,
+csrf_form! {
+    pub(crate) struct SwitchForm {
+        #[serde(default)]
+        mode: String,
+        #[serde(default)]
+        next: String,
+    }
 }
-
-crate::change::csrf_field!(SwitchForm);
 
 /// POST /settings/subagents: turns the Subagents section on or off.
 pub(crate) async fn settings_save(
@@ -220,7 +220,7 @@ pub(crate) async fn list(
         let frame = s.frame().await?;
         let mut page = s.page_frame(&headers, LIST, "Subagents", &frame);
         q.apply(&mut page, &s);
-        return Ok(Html(OffPage { page }.render()?).into_response());
+        return render_html(OffPage { page });
     }
     let snap = s.snapshot().await?;
     let v = list_view(&s);
@@ -231,7 +231,7 @@ pub(crate) async fn list(
         v.outside.len()
     );
     q.apply(&mut page, &s);
-    Ok(Html(ListPage { page, v }.render()?).into_response())
+    render_html(ListPage { page, v })
 }
 
 // ---------------------------------------------------------------- one definition
@@ -337,38 +337,24 @@ async fn new_page(
     } else {
         StatusCode::CONFLICT
     };
-    Ok((
+    render_html_status(
         status,
-        Html(
-            NewPage {
-                page,
-                name: name.to_owned(),
-                description: description.to_owned(),
-                error,
-                max: skill_ops::MAX_DESCRIPTION,
-            }
-            .render()?,
-        ),
+        NewPage {
+            page,
+            name: name.to_owned(),
+            description: description.to_owned(),
+            error,
+            max: skill_ops::MAX_DESCRIPTION,
+        },
     )
-        .into_response())
-}
-
-fn signed_out(s: &AppState, headers: &HeaderMap, here: &str) -> Result<Option<Response>, AppError> {
-    let w = crate::edit::writer(s)?;
-    Ok(w.auth
-        .session(headers)
-        .is_none()
-        .then(|| Redirect::to(&format!("/signin?next={here}")).into_response()))
 }
 
 /// GET /subagents/new
 pub(crate) async fn new_form(
     State(s): State<AppState>,
+    _signed_in: SignedIn,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    if let Some(r) = signed_out(&s, &headers, "/subagents/new")? {
-        return Ok(r);
-    }
     new_page(&s, &headers, "", "", String::new()).await
 }
 
@@ -479,13 +465,11 @@ async fn edit_page(
 /// GET /subagents/{name}/edit
 pub(crate) async fn edit_form(
     State(s): State<AppState>,
+    _signed_in: SignedIn,
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<Response, AppError> {
     let name = slug(&name)?;
-    if let Some(r) = signed_out(&s, &headers, &format!("/subagents/{name}/edit"))? {
-        return Ok(r);
-    }
     let text = subagents::read(&s.sources.knowledge, &name)
         .map_err(|why| AppError::Bad(format!("agents/{name}.md: {why}.")))?;
     let base = mixtape_fs::edit::content_hash(&text);

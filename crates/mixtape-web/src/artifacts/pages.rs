@@ -21,12 +21,13 @@ use mixtape_core::artifacts::{
     Artifact, BlobId, Domain, DomainName, DomainStatus, DomainTarget, Publisher, SiteRef, SiteSlug,
     Target, VersionNo, Visibility, limits,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::gate::{self, FramesSelf, Surface};
 use super::serve::{self, Site};
-use super::{active, blocking, domains, now, settings, share};
-use crate::change::{self, Actor, Owner, csrf_field};
+use super::{active, blocking, domains, settings, share};
+use crate::change::{self, Actor, CsrfOnly, Owner, csrf_form, render_html};
+use crate::clients::now;
 use crate::compress::NoCompress;
 use crate::edit::{day, when};
 use crate::views::{NavItem, Page, Tile};
@@ -139,11 +140,6 @@ fn done(headers: &HeaderMap, next: &str) -> Response {
     see_other(next)
 }
 
-#[derive(Serialize)]
-struct ErrorJson {
-    error: String,
-}
-
 /// A store refusal for the page script, with a status that says what kind.
 #[allow(clippy::needless_pass_by_value)] // the refusal is spent here
 pub(crate) fn json_error(e: StoreError) -> Response {
@@ -156,22 +152,13 @@ pub(crate) fn json_error(e: StoreError) -> Response {
         StoreError::Invalid(_) => StatusCode::BAD_REQUEST,
         StoreError::Io(m) => {
             tracing::error!("artifact store: {m}");
-            return (
+            return change::json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorJson {
-                    error: "Something went wrong. Nothing was published.".into(),
-                }),
-            )
-                .into_response();
+                "Something went wrong. Nothing was published.",
+            );
         }
     };
-    (
-        status,
-        Json(ErrorJson {
-            error: e.to_string(),
-        }),
-    )
-        .into_response()
+    change::json_error(status, &e.to_string())
 }
 
 fn form_error(headers: &HeaderMap, e: StoreError) -> Response {
@@ -318,7 +305,7 @@ async fn list(
 ) -> Result<Response, AppError> {
     let Some(st) = active(&s) else {
         let page = frame(&s, &headers, "Artifacts").await?;
-        return Ok(Html(OffPage { page }.render()?).into_response());
+        return render_html(OffPage { page });
     };
     let st2 = Arc::clone(&st);
     let (all, counts, domains_count) = blocking(move || {
@@ -785,68 +772,48 @@ fn href_seg(s: &str) -> String {
 
 // ---------------------------------------------------------------- changes to one artifact
 
-#[derive(Deserialize)]
-pub(crate) struct CsrfOnly {
-    #[serde(default)]
-    csrf: String,
+csrf_form! {
+    pub(crate) struct PromoteForm {
+        version: u32,
+    }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct PromoteForm {
-    #[serde(default)]
-    csrf: String,
-    version: u32,
+csrf_form! {
+    pub(crate) struct VisibilityForm {
+        #[serde(default)]
+        visibility: String,
+    }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct VisibilityForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    visibility: String,
+csrf_form! {
+    pub(crate) struct ShareForm {
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        version: String,
+        #[serde(default)]
+        expires: String,
+        #[serde(default)]
+        password: String,
+    }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct ShareForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    label: String,
-    #[serde(default)]
-    version: String,
-    #[serde(default)]
-    expires: String,
-    #[serde(default)]
-    password: String,
+csrf_form! {
+    pub(crate) struct CommentForm {
+        version: u32,
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        body: String,
+    }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct CommentForm {
-    #[serde(default)]
-    csrf: String,
-    version: u32,
-    #[serde(default)]
-    path: String,
-    #[serde(default)]
-    body: String,
+csrf_form! {
+    pub(crate) struct ResolveForm {
+        #[serde(default)]
+        resolved: String,
+    }
 }
-
-#[derive(Deserialize)]
-pub(crate) struct ResolveForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    resolved: String,
-}
-
-csrf_field!(
-    CsrfOnly,
-    PromoteForm,
-    VisibilityForm,
-    ShareForm,
-    CommentForm,
-    ResolveForm
-);
 
 async fn promote(
     State(s): State<AppState>,
@@ -1487,19 +1454,16 @@ async fn domains_page(
     .into_response())
 }
 
-#[derive(Deserialize)]
-pub(crate) struct DomainForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    target: String,
-    #[serde(default)]
-    next: String,
+csrf_form! {
+    pub(crate) struct DomainForm {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        target: String,
+        #[serde(default)]
+        next: String,
+    }
 }
-
-csrf_field!(DomainForm);
 
 fn target_of(raw: &str) -> Result<DomainTarget, AppError> {
     domains::target_of(raw).map_err(AppError::Bad)
@@ -1646,29 +1610,25 @@ pub(crate) async fn settings_view(s: &AppState) -> Option<SettingsView> {
     })
 }
 
-#[derive(Deserialize)]
-pub(crate) struct SwitchForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    mode: String,
+csrf_form! {
+    pub(crate) struct SwitchForm {
+        #[serde(default)]
+        mode: String,
+    }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct PublicSettingsForm {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    action: String,
-    #[serde(default)]
-    bind: String,
-    #[serde(default)]
-    public_url: String,
-    #[serde(default)]
-    next: String,
+csrf_form! {
+    pub(crate) struct PublicSettingsForm {
+        #[serde(default)]
+        action: String,
+        #[serde(default)]
+        bind: String,
+        #[serde(default)]
+        public_url: String,
+        #[serde(default)]
+        next: String,
+    }
 }
-
-csrf_field!(SwitchForm, PublicSettingsForm);
 
 fn append_flash(base: &str, flash: &str) -> String {
     let (path, frag) = match base.split_once('#') {

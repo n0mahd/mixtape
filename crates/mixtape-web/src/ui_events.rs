@@ -10,15 +10,13 @@
 //! and [`UiEvents::stop`] ends every open stream immediately on graceful shutdown.
 
 use std::io::Read;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use mixtape_core::artifacts::port::{ArtifactStore, GcReport, StoreError};
 use mixtape_core::artifacts::wire::{
@@ -28,8 +26,9 @@ use mixtape_core::artifacts::{
     Artifact, BlobId, Comment, Domain, DomainTarget, Publisher, ShareLink, SiteSlug,
     VersionManifest, VersionNo, Visibility,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast::error::RecvError;
 
+use crate::sse::{self, StreamAction};
 use crate::{AppError, AppState};
 
 /// Internal request header set by `require_login` only on safe `GET` HTML pages (stripped
@@ -107,9 +106,7 @@ pub struct UiEvents {
 #[derive(Debug)]
 struct Inner {
     generation: AtomicU64,
-    tx: broadcast::Sender<UiEvent>,
-    open: AtomicUsize,
-    stopping: AtomicBool,
+    hub: sse::Hub<UiEvent>,
 }
 
 impl Default for UiEvents {
@@ -121,13 +118,10 @@ impl Default for UiEvents {
 impl UiEvents {
     #[must_use]
     pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(32);
         Self {
             inner: Arc::new(Inner {
                 generation: AtomicU64::new(0),
-                tx,
-                open: AtomicUsize::new(0),
-                stopping: AtomicBool::new(false),
+                hub: sse::Hub::new(32, MAX_UI_STREAMS, MAX_UI_STREAMS),
             }),
         }
     }
@@ -142,64 +136,24 @@ impl UiEvents {
     /// Strictly in-memory: one atomic increment and a copy-value broadcast send.
     pub fn bump(&self) {
         let next = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.inner.tx.send(UiEvent::State(next));
+        self.inner.hub.send(UiEvent::State(next));
     }
 
     /// Ends every open UI stream and refuses new ones: the hub is stopping.
     pub fn stop(&self) {
-        self.inner.stopping.store(true, Ordering::SeqCst);
-        let _ = self.inner.tx.send(UiEvent::Stopping);
-    }
-
-    fn subscribe(&self) -> broadcast::Receiver<UiEvent> {
-        self.inner.tx.subscribe()
-    }
-
-    fn take_slot(&self) -> Option<Slot> {
-        let mut cur = self.inner.open.load(Ordering::SeqCst);
-        loop {
-            if cur >= MAX_UI_STREAMS {
-                return None;
-            }
-            match self.inner.open.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => {
-                    return Some(Slot {
-                        events: self.clone(),
-                    });
-                }
-                Err(actual) => cur = actual,
-            }
-        }
+        self.inner.hub.stop(UiEvent::Stopping);
     }
 
     #[cfg(test)]
     pub(crate) fn open_streams(&self) -> usize {
-        self.inner.open.load(Ordering::SeqCst)
-    }
-}
-
-#[derive(Debug)]
-struct Slot {
-    events: UiEvents,
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.events.inner.open.fetch_sub(1, Ordering::SeqCst);
+        self.inner.hub.open_streams()
     }
 }
 
 /// The only data frame emitted on `/ui/events`: a single integer generation counter.
 fn state_frame(generation: u64) -> Bytes {
-    Bytes::from(format!("event: state\ndata: {{\"gen\":{generation}}}\n\n"))
+    sse::frame("state", &format!("{{\"gen\":{generation}}}"))
 }
-
-const KEEPALIVE_FRAME: &[u8] = b": keepalive\n\n";
 
 /// `GET /ui/events` (and `HEAD /ui/events` for lightweight auth probes): owner-only SSE
 /// stream emitting `event: state` with `data: {"gen":N}`.
@@ -215,7 +169,7 @@ pub(crate) async fn ui_events(
     if s.passkey_only && session_key.is_none() {
         return Ok((StatusCode::UNAUTHORIZED, "Sign in with a passkey first.\n").into_response());
     }
-    if s.ui_events.inner.stopping.load(Ordering::SeqCst) {
+    if s.ui_events.inner.hub.is_stopping() {
         return Ok((StatusCode::SERVICE_UNAVAILABLE, "The hub is stopping.\n").into_response());
     }
     // Lightweight auth probe used by the client after a fatal EventSource error to
@@ -226,24 +180,20 @@ pub(crate) async fn ui_events(
         res.extensions_mut().insert(crate::compress::NoCompress);
         return Ok(res);
     }
-    let Some(slot) = s.ui_events.take_slot() else {
-        let mut res = (
+    let Some(slot) = s.ui_events.inner.hub.take_slot("ui") else {
+        return Ok(sse::retry_after(
             StatusCode::SERVICE_UNAVAILABLE,
+            "30",
             "Too many open UI event streams.\n",
-        )
-            .into_response();
-        res.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
-        return Ok(res);
+        ));
     };
     // Subscribe BEFORE reading the current generation so a bump in between is never missed,
     // and re-check `stopping` after subscribing so a concurrent `stop()` never strands a stream.
-    let rx_events = s.ui_events.subscribe();
-    if s.ui_events.inner.stopping.load(Ordering::SeqCst) {
+    let rx_events = s.ui_events.inner.hub.subscribe();
+    if s.ui_events.inner.hub.is_stopping() {
         return Ok((StatusCode::SERVICE_UNAVAILABLE, "The hub is stopping.\n").into_response());
     }
     let initial = s.ui_events.current();
-    let (tx, rx) = mpsc::channel(4);
     let session_guard = if s.passkey_only {
         s.writer
             .as_ref()
@@ -252,91 +202,36 @@ pub(crate) async fn ui_events(
     } else {
         None
     };
-    tokio::spawn(feed(
-        s.ui_events.clone(),
-        slot,
-        rx_events,
-        initial,
-        session_guard,
-        tx,
-    ));
-    let mut res = Body::new(EventBody { rx }).into_response();
-    let h = res.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/event-stream"),
-    );
-    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
-    res.extensions_mut().insert(crate::compress::NoCompress);
-    Ok(res)
-}
-
-async fn feed(
-    ui: UiEvents,
-    slot: Slot,
-    mut events: broadcast::Receiver<UiEvent>,
-    initial: u64,
-    session_guard: Option<(Arc<crate::Writer>, String)>,
-    tx: mpsc::Sender<Bytes>,
-) {
-    let _slot = slot;
+    let ui = s.ui_events.clone();
     let mut last_sent = initial;
-    if tx.send(state_frame(initial)).await.is_err() {
-        return;
-    }
-    let start = tokio::time::Instant::now() + KEEPALIVE;
-    let mut tick = tokio::time::interval_at(start, KEEPALIVE);
-    loop {
-        let frame = tokio::select! {
-            () = tx.closed() => return,
-            event = events.recv() => match event {
-                Ok(UiEvent::State(n)) if n > last_sent => {
-                    last_sent = n;
-                    state_frame(n)
-                }
-                Ok(UiEvent::State(_)) => continue,
-                Ok(UiEvent::Stopping) | Err(broadcast::error::RecvError::Closed) => return,
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let cur = ui.current();
-                    if cur > last_sent {
-                        last_sent = cur;
-                        state_frame(cur)
-                    } else {
-                        continue;
-                    }
-                }
-            },
-            _ = tick.tick() => {
-                if let Some((w, key)) = &session_guard
-                    && !w.auth.has_session_key(key)
-                {
-                    return;
-                }
-                Bytes::from_static(KEEPALIVE_FRAME)
+    Ok(sse::spawn_stream(
+        slot,
+        Some(state_frame(initial)),
+        rx_events,
+        KEEPALIVE,
+        move |event| match event {
+            Ok(UiEvent::State(n)) if n > last_sent => {
+                last_sent = n;
+                StreamAction::Send(state_frame(n))
             }
-        };
-        if tx.send(frame).await.is_err() {
-            return;
-        }
-    }
-}
-
-struct EventBody {
-    rx: mpsc::Receiver<Bytes>,
-}
-
-impl http_body::Body for EventBody {
-    type Data = Bytes;
-    type Error = std::convert::Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
-        self.rx
-            .poll_recv(cx)
-            .map(|chunk| chunk.map(|b| Ok(http_body::Frame::data(b))))
-    }
+            Ok(UiEvent::State(_)) => StreamAction::Skip,
+            Ok(UiEvent::Stopping) | Err(RecvError::Closed) => StreamAction::Close,
+            Err(RecvError::Lagged(_)) => {
+                let cur = ui.current();
+                if cur > last_sent {
+                    last_sent = cur;
+                    StreamAction::Send(state_frame(cur))
+                } else {
+                    StreamAction::Skip
+                }
+            }
+        },
+        move || {
+            session_guard
+                .as_ref()
+                .is_none_or(|(w, key)| w.auth.has_session_key(key))
+        },
+    ))
 }
 
 /// Thin [`ArtifactStore`] decorator that bumps [`UiEvents`] whenever any mutating
@@ -549,7 +444,8 @@ impl ArtifactStore for NotifyingArtifactStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::Request;
+    use axum::body::Body;
+    use axum::http::{Request, header};
     use tower::ServiceExt as _;
 
     use crate::test_repo::{

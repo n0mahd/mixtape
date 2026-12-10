@@ -143,7 +143,7 @@ impl FromRequestParts<AppState> for Cli {
 type Refused = Box<Response>;
 
 fn error(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
+    crate::change::json_error(status, message)
 }
 
 pub(crate) fn change_error(e: ChangeError) -> Response {
@@ -831,7 +831,7 @@ async fn hook_put(
         return error(StatusCode::BAD_REQUEST, "Send the hook as a JSON object.");
     };
     obj.insert("name".to_owned(), json!(name));
-    let result = write::upsert_hook(&s, Actor::Cli(&auth), body).await;
+    let result = crate::hook_ops::upsert_hook(&s, Actor::Cli(&auth), body).await;
     written(&s, &w, result).await
 }
 
@@ -880,7 +880,7 @@ async fn hook_delete(
             "Couldn't read the store.",
         );
     };
-    match import::plan_delete_hook(&s.sources, &snap.catalog, &scope, &name) {
+    match crate::hook_ops::plan_delete_hook(&s.sources, &snap.catalog, &scope, &name) {
         Ok(plan) => commit_plans(&s, &w, &auth, vec![plan]).await,
         Err(m) => error(StatusCode::NOT_FOUND, &m),
     }

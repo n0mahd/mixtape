@@ -30,7 +30,7 @@ pub(crate) mod store;
 pub(crate) mod wire;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use mixtape_core::cookies::{
@@ -156,7 +156,7 @@ pub(crate) fn host_of(origin: &str) -> Option<String> {
 pub(crate) struct CookieHub {
     inner: tokio::sync::Mutex<Index>,
     vault: Vault,
-    path: PathBuf,
+    file: crate::json_store::JsonFile,
     hard_block_hosts: Vec<String>,
     ui_events: Option<crate::ui_events::UiEvents>,
 }
@@ -175,24 +175,26 @@ impl CookieHub {
         // The vault made `dir` too; close it to others as well.
         std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .map_err(|e| e.to_string())?;
-        let path = dir.join("index.json");
-        let mut index = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| "the cookie index couldn't be read".to_owned())?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Index::default(),
+        let file = crate::json_store::JsonFile::new(dir.join("index.json"))
+            .compact()
+            .private_dir();
+        let mut index = match file.load_strict::<Index>() {
+            Ok(Some(idx)) => idx,
+            Ok(None) => Index::default(),
+            Err(crate::json_store::LoadError::Json(_)) => {
+                return Err("the cookie index couldn't be read".to_owned());
+            }
             Err(e) => return Err(e.to_string()),
         };
         let hard_block_hosts: Vec<String> = host_of(origin).into_iter().collect();
         let hard_refs: Vec<&str> = hard_block_hosts.iter().map(String::as_str).collect();
-        if store::prune_seen_for_policy(&mut index, &hard_refs)
-            && let Ok(bytes) = serde_json::to_vec(&index)
-        {
-            let _ = mixtape_fs::atomic::write_private(&path, &bytes);
+        if store::prune_seen_for_policy(&mut index, &hard_refs) {
+            let _ = file.save(&index);
         }
         Ok(Self {
             inner: tokio::sync::Mutex::new(index),
             vault,
-            path,
+            file,
             hard_block_hosts,
             ui_events: None,
         })
@@ -272,10 +274,8 @@ impl CookieHub {
             };
             let (out, persist, notify) = op(&mut next, &cx)?;
             if persist {
-                let bytes = serde_json::to_vec(&next)
-                    .map_err(|_| store::StoreError::Failed("the cookie index couldn't be saved"))?;
-                mixtape_fs::atomic::write_private(&hub.path, &bytes).map_err(|e| {
-                    tracing::warn!("cookie index not saved: {}", e.kind());
+                hub.file.save(&next).map_err(|e| {
+                    tracing::warn!("cookie index not saved: {e}");
                     store::StoreError::Failed("the cookie index couldn't be saved")
                 })?;
             }

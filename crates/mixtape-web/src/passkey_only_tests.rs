@@ -740,7 +740,7 @@ async fn unauthenticated_artifact_preview_fails_closed_without_valid_hmac_grant(
     let grant = crate::artifacts::share::make_preview_grant(
         &grant_key,
         "secret-report",
-        crate::artifacts::now(),
+        crate::clients::now(),
     );
     let res = app
         .oneshot(

@@ -26,7 +26,7 @@ use mixtape_fs::outside::{self, NoteState, Origin, OutsideHook, OutsideSkill};
 use serde::Deserialize;
 
 use crate::change::{self, Apply, ChangeError, Outcome, Owner, RepoChange};
-use crate::views::{self, AgentMark, Page, Snapshot};
+use crate::views::{self, AgentMark, Page, Snapshot, plural};
 use crate::{AppError, AppState};
 
 const GONE: &str =
@@ -947,14 +947,6 @@ pub(crate) fn plan_bring_skills(
     Ok(Some((knowledge(s, writes, message), skipped)))
 }
 
-pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
-    if n == 1 {
-        format!("1 {one}")
-    } else {
-        format!("{n} {many}")
-    }
-}
-
 fn memory_next(snap: &Snapshot, scope: &str) -> String {
     match views::resolve_scope(snap, scope) {
         Scope::Global => "/memory".to_owned(),
@@ -1288,64 +1280,6 @@ pub(crate) fn plan_bring_hooks(
     Ok(Some(knowledge(s, writes, message)))
 }
 
-/// Plans removing one hook's folder from its store repo (knowledge for global, the
-/// project repo for a project hook). Only a hook `catalog` lists is deleted. Pure of axum
-/// and `AppState`.
-pub(crate) fn plan_delete_hook(
-    sources: &mixtape_fs::Sources,
-    catalog: &mixtape_core::catalog::Catalog,
-    scope: &str,
-    name: &str,
-) -> Result<Plan, String> {
-    let slug = Slug::new(name).map_err(|_| "That isn't a hook Mixtape knows.".to_owned())?;
-    // A project named `global` would share the Global hooks' address.
-    if scope == "global" && sources.projects.iter().any(|p| p.name.as_str() == scope) {
-        return Err(
-            "A project is named global, so Mixtape can't tell which hook this is; delete it by hand."
-                .to_owned(),
-        );
-    }
-    let (kind, root, rel, message) = if scope == "global" {
-        (
-            RepoKind::Knowledge,
-            sources.knowledge.clone(),
-            format!("hooks/{slug}"),
-            format!("Delete hook {slug} in Mixtape"),
-        )
-    } else {
-        let project = sources
-            .projects
-            .iter()
-            .find(|p| p.name.as_str() == scope)
-            .ok_or_else(|| "That isn't a project Mixtape knows.".to_owned())?;
-        (
-            RepoKind::Project(project.name.clone()),
-            project.root.clone(),
-            format!(".agents/hooks/{slug}"),
-            format!("Delete hook {slug} from {} in Mixtape", project.name),
-        )
-    };
-    let listed = catalog.hooks.iter().any(|h| {
-        h.name == slug
-            && match &h.scope {
-                Scope::Global => kind == RepoKind::Knowledge,
-                Scope::Project(p) => kind == RepoKind::Project(p.clone()),
-            }
-    });
-    let dir = root.join(&rel);
-    let ok = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
-    if !listed || !ok {
-        return Err("That hook isn't in Mixtape any more.".to_owned());
-    }
-    // Under the change's lock, `Delete` refuses a folder holding files git ignores.
-    Ok(Plan {
-        kind,
-        root,
-        writes: vec![Write::Delete { rel }],
-        message,
-    })
-}
-
 /// Deletes one hook from Mixtape (`POST /hooks/{scope}/{name}/delete`).
 pub(crate) async fn delete_hook(
     State(s): State<AppState>,
@@ -1357,7 +1291,7 @@ pub(crate) async fn delete_hook(
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
     };
-    let plan = match plan_delete_hook(&s.sources, &snap.catalog, &scope, &name) {
+    let plan = match crate::hook_ops::plan_delete_hook(&s.sources, &snap.catalog, &scope, &name) {
         Ok(p) => p,
         Err(m) => return refuse(&headers, m),
     };
@@ -1661,38 +1595,6 @@ mod tests {
     }
 
     use super::*;
-
-    /// With a project named `global`, `/hooks/global/<name>/delete` could mean either
-    /// repo's hook, so it deletes neither.
-    #[test]
-    fn a_project_named_global_never_picks_a_hook_by_guess() {
-        let tmp = tempfile::tempdir().unwrap();
-        let knowledge = tmp.path().join("Knowledge");
-        let project = tmp.path().join("global");
-        for root in [&knowledge, &project] {
-            std::fs::create_dir_all(root).unwrap();
-        }
-        std::fs::create_dir_all(knowledge.join("hooks/lint")).unwrap();
-        std::fs::create_dir_all(project.join(".agents/hooks/lint")).unwrap();
-        let sources = mixtape_fs::Sources {
-            home: tmp.path().to_path_buf(),
-            knowledge,
-            public_skills: None,
-            projects: vec![mixtape_fs::Project {
-                name: Slug::new("global").unwrap(),
-                root: project,
-            }],
-        };
-        let Err(refused) = plan_delete_hook(
-            &sources,
-            &mixtape_core::catalog::Catalog::default(),
-            "global",
-            "lint",
-        ) else {
-            panic!("a hook was picked");
-        };
-        assert!(refused.contains("named global"), "{refused}");
-    }
 
     #[test]
     fn done_codes_read_as_sentences() {

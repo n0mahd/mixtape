@@ -8,7 +8,7 @@
 use askama::Template;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form, Json};
 use mixtape_core::catalog::mcp_gateway::GatewayKind;
 use mixtape_gateway::approval::{ApprovalState, PendingApproval};
@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::admin_api::Cli;
-use crate::change::Owner;
+use crate::change::{Owner, csrf_form, render_html};
 use crate::views::Page;
 use crate::{AppError, AppState};
 
@@ -66,14 +66,11 @@ impl ApproveView {
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct DecideForm {
-    #[serde(default)]
-    csrf: String,
-    decision: String,
+csrf_form! {
+    pub(crate) struct DecideForm {
+        decision: String,
+    }
 }
-
-crate::change::csrf_field!(DecideForm);
 
 /// `GET /mcp/approve/{id}`
 pub(crate) async fn approve_page(
@@ -92,14 +89,12 @@ pub(crate) async fn approve_page(
     } else {
         String::new()
     };
-    let html = ApprovePage {
+    render_html(ApprovePage {
         page,
         req,
         flash: String::new(),
         error,
-    }
-    .render()?;
-    Ok(Html(html).into_response())
+    })
 }
 
 /// `POST /mcp/approve/{id}`
@@ -153,14 +148,12 @@ pub(crate) async fn approve_decide(
             why.to_owned(),
         ),
     };
-    let html = ApprovePage {
+    render_html(ApprovePage {
         page,
         req,
         flash,
         error,
-    }
-    .render()?;
-    Ok(Html(html).into_response())
+    })
 }
 
 // ---------------------------------------------------------------- Tools Explorer & Try Tool
@@ -279,7 +272,7 @@ async fn render_tools_page(
     };
     let frame = s.frame().await?;
     let page = s.page_frame(headers, "/mcp", format!("{name} tools"), &frame);
-    let html = ToolsPage {
+    render_html(ToolsPage {
         page,
         server: name.to_owned(),
         kind,
@@ -294,9 +287,7 @@ async fn render_tools_page(
         try_input,
         try_output,
         try_error,
-    }
-    .render()?;
-    Ok(Html(html).into_response())
+    })
 }
 
 /// `GET /mcp/{name}/tools`
@@ -317,15 +308,12 @@ pub(crate) async fn tools_page(
     .await
 }
 
-#[derive(Deserialize)]
-pub(crate) struct CsrfOnly {
-    #[serde(default)]
-    csrf: String,
-    #[serde(default)]
-    back: String,
+csrf_form! {
+    pub(crate) struct CsrfOnly {
+        #[serde(default)]
+        back: String,
+    }
 }
-
-crate::change::csrf_field!(CsrfOnly);
 
 /// `POST /mcp/{name}/probe`
 pub(crate) async fn probe_server(
@@ -344,16 +332,13 @@ pub(crate) async fn probe_server(
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct TryToolForm {
-    #[serde(default)]
-    csrf: String,
-    tool: String,
-    #[serde(default)]
-    arguments: String,
+csrf_form! {
+    pub(crate) struct TryToolForm {
+        tool: String,
+        #[serde(default)]
+        arguments: String,
+    }
 }
-
-crate::change::csrf_field!(TryToolForm);
 
 /// `POST /mcp/{name}/try`
 pub(crate) async fn try_tool(
@@ -556,7 +541,7 @@ pub(crate) async fn connect_page(
     let frame = s.frame().await?;
     let page = s.page_frame(&headers, "/mcp", "Connect credential", &frame);
     let Some(link) = gw.oauth.get_connect_link(&id) else {
-        let html = ConnectPage {
+        return render_html(ConnectPage {
             page,
             link_id: id,
             requested_by: String::new(),
@@ -566,15 +551,13 @@ pub(crate) async fn connect_page(
             used: true,
             flash: String::new(),
             error: "That connection link wasn't found or has expired.".to_owned(),
-        }
-        .render()?;
-        return Ok(Html(html).into_response());
+        });
     };
     let (secret_name, oauth_server) = match link.kind {
         ConnectKind::Secret { key_name } => (key_name, String::new()),
         ConnectKind::OAuth { server } => (String::new(), server),
     };
-    let html = ConnectPage {
+    render_html(ConnectPage {
         page,
         link_id: link.id,
         requested_by: link.requested_by,
@@ -584,19 +567,14 @@ pub(crate) async fn connect_page(
         used: link.used,
         flash: String::new(),
         error: String::new(),
+    })
+}
+
+csrf_form! {
+    pub(crate) struct ConnectSecretForm {
+        value: String,
     }
-    .render()?;
-    Ok(Html(html).into_response())
 }
-
-#[derive(Deserialize)]
-pub(crate) struct ConnectSecretForm {
-    #[serde(default)]
-    csrf: String,
-    value: String,
-}
-
-crate::change::csrf_field!(ConnectSecretForm);
 
 /// `POST /mcp/connect/{id}` — saves a secret via a one-time agent browser connection link.
 pub(crate) async fn connect_save(
@@ -636,7 +614,7 @@ pub(crate) async fn connect_save(
 
     let frame = s.frame().await?;
     let page = s.page_frame(&headers, "/mcp", "Connect credential", &frame);
-    let html = ConnectPage {
+    render_html(ConnectPage {
         page,
         link_id: id,
         requested_by: link.requested_by,
@@ -647,9 +625,7 @@ pub(crate) async fn connect_save(
         flash: "Saved to the hub keystore. You can close this tab and go back to your agent."
             .to_owned(),
         error: String::new(),
-    }
-    .render()?;
-    Ok(Html(html).into_response())
+    })
 }
 
 // ---------------------------------------------------------------- Filterable Activity Log
@@ -773,7 +749,7 @@ pub(crate) async fn activity_page(
 
     let frame = s.frame().await?;
     let page = s.page_frame(&headers, "/mcp", "MCP Activity", &frame);
-    let html = ActivityPage {
+    render_html(ActivityPage {
         page,
         q: q.q,
         server: q.server,
@@ -783,9 +759,7 @@ pub(crate) async fn activity_page(
         machines,
         rows,
         pending_count: gw.approvals.list_pending().len(),
-    }
-    .render()?;
-    Ok(Html(html).into_response())
+    })
 }
 
 /// `GET /api/admin/mcp/activity` — CLI & agent-friendly JSON activity query.

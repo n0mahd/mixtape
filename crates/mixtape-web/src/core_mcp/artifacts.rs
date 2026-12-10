@@ -27,7 +27,8 @@ use serde_json::{Value, json};
 
 use super::ToolOutcome;
 use crate::AppState;
-use crate::artifacts::{Runtime, active, blocking, now};
+use crate::artifacts::{Runtime, active, blocking};
+use crate::clients::now;
 
 /// The most of one file `read_artifact_file` answers.
 const MAX_READ_BYTES: u64 = 1 << 20;

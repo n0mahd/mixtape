@@ -5,7 +5,7 @@
 //! token per session, and a request whose Origin is the hub's own.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -133,7 +133,7 @@ enum StoredSessions {
 
 /// Sessions are kept under the SHA-256 of their cookie token, so the file on disk can't
 /// be replayed as a cookie.
-fn stored_key(id: &str) -> String {
+pub(crate) fn stored_key(id: &str) -> String {
     Sha256::digest(id.as_bytes())
         .iter()
         .fold(String::with_capacity(64), |mut out, b| {
@@ -281,7 +281,7 @@ pub struct Auth {
     pub handoffs: crate::app_signin::Handoffs,
     /// Desktop app sensitive-action confirmations waiting for a browser passkey tap.
     pub confirm_handoffs: crate::app_signin::ConfirmHandoffs,
-    path: Option<PathBuf>,
+    file: Option<crate::json_store::JsonFile>,
 }
 
 impl std::fmt::Debug for Auth {
@@ -308,19 +308,16 @@ impl Auth {
             limits: RateLimits::default(),
             handoffs: crate::app_signin::Handoffs::default(),
             confirm_handoffs: crate::app_signin::ConfirmHandoffs::default(),
-            path: None,
+            file: None,
         }
     }
 
     /// Sessions saved in `state_dir/sessions.json`, loading any still live.
     #[must_use]
     pub fn open(state_dir: &Path) -> Self {
-        let path = state_dir.join("sessions.json");
+        let file = crate::json_store::JsonFile::new(state_dir.join("sessions.json")).compact();
         let now = crate::clients::now();
-        let mut store = match std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<StoredSessions>(&b).ok())
-        {
+        let mut store = match file.load_optional::<StoredSessions>() {
             Some(StoredSessions::V2(v2)) => SessionStore {
                 sessions: v2.sessions,
                 verify_ttl_secs: if is_allowed_verify_ttl(v2.verify_ttl_secs) {
@@ -365,16 +362,13 @@ impl Auth {
             limits: RateLimits::default(),
             handoffs: crate::app_signin::Handoffs::default(),
             confirm_handoffs: crate::app_signin::ConfirmHandoffs::default(),
-            path: Some(path),
+            file: Some(file),
         }
     }
 
     fn save(&self, store: &SessionStore) {
-        let Some(path) = &self.path else { return };
-        let result = serde_json::to_vec(store)
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| mixtape_fs::atomic::write_private(path, &bytes));
-        if let Err(e) = result {
+        let Some(file) = &self.file else { return };
+        if let Err(e) = file.save(store) {
             tracing::warn!("couldn't save sessions: {e}");
         }
     }
@@ -497,23 +491,30 @@ impl Auth {
         ended
     }
 
-    /// The session behind this request's cookie, if it's live.
+    /// The key and session behind this request's cookie, if it's live.
     #[must_use]
-    pub fn session(&self, headers: &HeaderMap) -> Option<Session> {
+    pub fn session_with_key(&self, headers: &HeaderMap) -> Option<(String, Session)> {
         let id = cookie(headers)?;
+        let key = stored_key(&id);
         let store = self.store.lock().ok()?;
         store
             .sessions
-            .get(&stored_key(&id))
+            .get(&key)
             .filter(|s| s.expires > crate::clients::now())
             .cloned()
+            .map(|s| (key, s))
+    }
+
+    /// The session behind this request's cookie, if it's live.
+    #[must_use]
+    pub fn session(&self, headers: &HeaderMap) -> Option<Session> {
+        self.session_with_key(headers).map(|(_, s)| s)
     }
 
     /// The key of the live session behind this request, which flows and grants are bound to.
     #[must_use]
     pub fn session_key(&self, headers: &HeaderMap) -> Option<String> {
-        self.session(headers)?;
-        cookie(headers).map(|id| stored_key(&id))
+        self.session_with_key(headers).map(|(k, _)| k)
     }
 
     /// Whether a previously resolved session key is still live and unexpired.

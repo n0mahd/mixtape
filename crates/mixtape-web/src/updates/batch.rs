@@ -605,18 +605,12 @@ const MAX_REVIEW_FILE: u64 = 1024 * 1024;
 pub(crate) fn load_review_items(
     path: Option<&std::path::Path>,
 ) -> BTreeMap<(String, String), AutoReviewItem> {
-    use std::io::Read as _;
     let Some(path) = path else {
         return BTreeMap::new();
     };
-    let mut bytes = Vec::new();
-    let read =
-        std::fs::File::open(path).and_then(|f| f.take(MAX_REVIEW_FILE + 1).read_to_end(&mut bytes));
-    if read.is_err() || bytes.len() as u64 > MAX_REVIEW_FILE {
-        return BTreeMap::new();
-    }
-    serde_json::from_slice::<Vec<AutoReviewItem>>(&bytes)
-        .unwrap_or_default()
+    crate::json_store::JsonFile::new(path.to_path_buf())
+        .max_bytes(MAX_REVIEW_FILE)
+        .load_or_default::<Vec<AutoReviewItem>>()
         .into_iter()
         .map(|i| ((i.home_key.clone(), i.name.clone()), i))
         .collect()
@@ -746,13 +740,11 @@ impl Updates {
         };
         let items: Vec<AutoReviewItem> = review.values().cloned().collect();
         let res = tokio::task::spawn_blocking(move || {
+            let file = crate::json_store::JsonFile::new(path).max_bytes(MAX_REVIEW_FILE);
             if items.is_empty() {
-                match std::fs::remove_file(&path) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-                    _ => Ok(()),
-                }
+                file.remove()
             } else {
-                crate::delegation::write_private_json(&path, &items)
+                file.save(&items)
             }
         })
         .await;

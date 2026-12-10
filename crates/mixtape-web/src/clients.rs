@@ -1,12 +1,13 @@
 //! Paired machines: each client (mxtp, one per machine and OS account) has its own
 //! token, kept here only as a hash, and its last report.
 
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use axum::http::{HeaderMap, header};
 use mixtape_core::distribution::{PROTOCOL_HEADER, PROTOCOL_VERSION, Report};
 use serde::{Deserialize, Serialize};
+
+use crate::json_store::JsonFile;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Client {
@@ -131,7 +132,7 @@ fn free_name(list: &[Client], machine: &str, user: &str) -> String {
 
 #[derive(Debug)]
 pub struct Clients {
-    path: PathBuf,
+    file: JsonFile,
     list: Mutex<Vec<Client>>,
     /// Told each client whose token stops working, so its wake stream ends.
     wake: Option<crate::events::Wake>,
@@ -156,16 +157,13 @@ fn clean(text: &str, max: usize) -> String {
 impl Clients {
     #[must_use]
     pub fn open(state_dir: &std::path::Path) -> Self {
-        let path = state_dir.join("clients.json");
-        let mut list: Vec<Client> = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let file = JsonFile::new(state_dir.join("clients.json"));
+        let mut list: Vec<Client> = file.load_or_default();
         for c in &mut list {
             c.saved_seen = c.last_seen;
         }
         Self {
-            path,
+            file,
             list: Mutex::new(list),
             wake: None,
         }
@@ -196,8 +194,7 @@ impl Clients {
     }
 
     fn save(&self, list: &mut [Client]) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(&*list).map_err(|e| e.to_string())?;
-        mixtape_fs::atomic::write_private(&self.path, &bytes).map_err(|e| e.to_string())?;
+        self.file.save(&*list)?;
         for c in list {
             c.saved_seen = c.last_seen;
         }
@@ -427,18 +424,15 @@ struct MachinesState {
 /// `<state_dir>/machines.json` and seeded once from `hub.toml`'s `machines` list.
 #[derive(Debug)]
 pub struct Machines {
-    path: PathBuf,
+    file: JsonFile,
     state: Mutex<MachinesState>,
 }
 
 impl Machines {
     #[must_use]
     pub fn open(state_dir: &std::path::Path) -> Self {
-        let path = state_dir.join("machines.json");
-        let loaded: Option<Vec<String>> = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
-        let state = match loaded {
+        let file = JsonFile::new(state_dir.join("machines.json"));
+        let state = match file.load_optional::<Vec<String>>() {
             Some(names) => MachinesState {
                 persisted: true,
                 names,
@@ -449,7 +443,7 @@ impl Machines {
             },
         };
         Self {
-            path,
+            file,
             state: Mutex::new(state),
         }
     }
@@ -461,8 +455,7 @@ impl Machines {
     }
 
     fn save(&self, names: &[String]) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(names).map_err(|e| e.to_string())?;
-        mixtape_fs::atomic::write_private(&self.path, &bytes).map_err(|e| e.to_string())
+        self.file.save(names)
     }
 
     /// Seeds the list from `hub.toml` if `machines.json` has not been created yet.

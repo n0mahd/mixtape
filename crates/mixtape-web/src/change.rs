@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Form, FromRequest, Request};
+use axum::extract::{Form, FromRequest, FromRequestParts, Request};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use mixtape_core::catalog::edit::RepoKind;
 use mixtape_core::catalog::{PLACEMENTS_FILE, Placements};
 use serde::Serialize;
@@ -53,6 +53,25 @@ struct ErrorJson<'a> {
     error: &'a str,
 }
 
+/// Builds a JSON `{ "error": message }` response with `status`.
+#[must_use]
+pub(crate) fn json_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(ErrorJson { error: message })).into_response()
+}
+
+/// Renders an Askama template as an `Html` HTTP `Response`.
+pub(crate) fn render_html<T: askama::Template>(tpl: T) -> Result<Response, AppError> {
+    Ok(Html(tpl.render()?).into_response())
+}
+
+/// Renders an Askama template as an `Html` HTTP `Response` with an explicit status code.
+pub(crate) fn render_html_status<T: askama::Template>(
+    status: StatusCode,
+    tpl: T,
+) -> Result<Response, AppError> {
+    Ok((status, Html(tpl.render()?)).into_response())
+}
+
 impl ChangeError {
     /// The response for a refused change. The page script gets JSON `{error}` (and shows
     /// it in place, without posting again); a plain form post gets text.
@@ -66,7 +85,7 @@ impl ChangeError {
             Self::Refused(m) => (StatusCode::CONFLICT, m.as_str()),
         };
         if wants_json(headers) {
-            return (status, Json(ErrorJson { error: msg })).into_response();
+            return json_error(status, msg);
         }
         match self {
             Self::Forbidden => forbidden("Your session ended. Sign in again; nothing changed.\n"),
@@ -144,6 +163,38 @@ macro_rules! csrf_field {
 }
 pub(crate) use csrf_field;
 
+/// Defines a `#[derive(Deserialize)]` form struct carrying `csrf: String` (defaulted)
+/// plus any extra fields, and implements [`CsrfField`] for it.
+macro_rules! csrf_form {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident {
+            $(
+                $(#[$fmeta:meta])*
+                $fvis:vis $field:ident : $ty:ty
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(serde::Deserialize)]
+        $vis struct $name {
+            #[serde(default)]
+            pub(crate) csrf: String,
+            $(
+                $(#[$fmeta])*
+                $fvis $field: $ty,
+            )*
+        }
+        $crate::change::csrf_field!($name);
+    };
+}
+pub(crate) use csrf_form;
+
+csrf_form! {
+    /// Reusable form carrying only the CSRF token.
+    pub(crate) struct CsrfOnly {}
+}
+
 /// A form body read by its own parser ([`FormText`]), for forms `Form` can't read (one
 /// with repeated names).
 pub(crate) struct Parsed<T>(pub T);
@@ -170,6 +221,31 @@ impl<T: CsrfField> Csrf for Parsed<T> {
     }
 }
 
+/// A signed-in owner's page request: requires a writable hub (`404` otherwise) and a live
+/// passkey session (else redirects to `/signin?next=<uri>`).
+pub(crate) struct SignedIn {
+    pub w: Arc<Writer>,
+}
+
+impl FromRequestParts<AppState> for SignedIn {
+    type Rejection = Response;
+
+    fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        s: &AppState,
+    ) -> impl Future<Output = Result<Self, Response>> + Send {
+        let res = match s.writer.clone() {
+            None => Err(AppError::NotFound.into_response()),
+            Some(w) if w.auth.session(&parts.headers).is_none() => {
+                let here = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
+                Err(Redirect::to(&crate::auth::signin_href(here)).into_response())
+            }
+            Some(w) => Ok(Self { w }),
+        };
+        std::future::ready(res)
+    }
+}
+
 /// A request from the owner: the hub can write, and the request carries a live passkey
 /// session and its CSRF token from this origin. A handler that changes something takes
 /// its body through this extractor, so it can't run, read the store or check the form for
@@ -180,6 +256,35 @@ pub(crate) struct Owner<E> {
     /// The session's id for flows bound to it (its CSRF secret, as `auth` keeps it).
     pub session: String,
     pub body: E,
+}
+
+impl<E> Owner<E> {
+    /// The hashed session key for this owner's live session (used for grants & verification).
+    pub(crate) fn session_key(&self, headers: &HeaderMap) -> Option<String> {
+        self.w.auth.session_key(headers)
+    }
+
+    /// Consumes a single-use passkey confirmation grant bound to this session and `action`.
+    pub(crate) fn use_grant(&self, headers: &HeaderMap, grant: &str, action: &str) -> bool {
+        self.session_key(headers)
+            .is_some_and(|key| self.w.auth.use_grant(grant, &key, action))
+    }
+
+    /// Requires a single-use passkey confirmation grant for `action`, else returns `AppError::Bad`.
+    pub(crate) fn require_grant(
+        &self,
+        headers: &HeaderMap,
+        grant: &str,
+        action: &str,
+    ) -> Result<(), AppError> {
+        if self.use_grant(headers, grant, action) {
+            Ok(())
+        } else {
+            Err(AppError::Bad(
+                "That needs a fresh passkey tap. Try again.".into(),
+            ))
+        }
+    }
 }
 
 impl<E> FromRequest<AppState> for Owner<E>
@@ -196,10 +301,11 @@ where
         let body = E::from_request(req, s)
             .await
             .map_err(IntoResponse::into_response)?;
-        let session = w
-            .authorised(&headers, &body.csrf(&headers))
-            .then(|| w.session_id(&headers))
-            .flatten();
+        let session = crate::auth::same_origin(&headers, &w.origin)
+            .then(|| w.auth.session(&headers))
+            .flatten()
+            .filter(|sess| crate::auth::csrf_matches(&sess.csrf, &body.csrf(&headers)))
+            .map(|sess| sess.csrf);
         let Some(session) = session else {
             tracing::warn!(
                 "change refused: origin {:?}, signed in {}",
@@ -231,7 +337,7 @@ pub(crate) fn form_error(headers: &HeaderMap, e: AppError) -> Response {
             "Something went wrong. Nothing changed.",
         ),
     };
-    (status, Json(ErrorJson { error: msg })).into_response()
+    json_error(status, msg)
 }
 
 /// Who makes a change, and how the hub knows it is them. Every write goes through

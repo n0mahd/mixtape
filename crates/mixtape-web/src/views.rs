@@ -845,7 +845,7 @@ fn notices(
         notices.extend(notes_notice(hub, found.notes, projects));
         if found.hooks > 0 {
             notices.push(Notice {
-                text: crate::import::plural(found.hooks, "outside hook", "outside hooks"),
+                text: plural(found.hooks, "outside hook", "outside hooks"),
                 href: "/hooks#outside".to_owned(),
                 action: "Review",
                 category: NoticeCategory::Incoming,

@@ -17,7 +17,6 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
@@ -216,12 +215,6 @@ impl Runtime {
     }
 }
 
-pub(crate) fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 /// The store, when the hub has one and Artifacts is on.
 pub(crate) fn active(s: &AppState) -> Option<Arc<dyn ArtifactStore>> {
     if settings::enabled(s) {
@@ -382,7 +375,7 @@ pub(crate) fn spawn_upkeep(store: Arc<dyn ArtifactStore>) -> tokio::task::JoinHa
             tick.tick().await;
             let s = Arc::clone(&store);
             let done = blocking(move || {
-                let purged = s.purge_expired(now())?;
+                let purged = s.purge_expired(crate::clients::now())?;
                 let gc = s.gc()?;
                 Ok((purged, gc))
             })

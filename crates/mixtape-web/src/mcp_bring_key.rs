@@ -16,7 +16,7 @@ use askama::Template;
 use axum::Form;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use mixtape_core::kernel::{HarnessKind, Scope};
 use mixtape_fs::bring_key::{self, Plan};
 use serde::Deserialize;
@@ -132,24 +132,20 @@ pub(crate) async fn review(
     "MCP server".clone_into(&mut page.totals);
     let copy_at = copy_path(&s, rel).map_or_else(String::new, |p| s.sources.display(&p));
     let entry = format!("[servers.{}]\n{}", q.name, plan.entry);
-    Ok(Html(
-        BringKeyPage {
-            page,
-            agent: kind.id().to_owned(),
-            agent_name: kind.display_name(),
-            file: q.file.clone(),
-            name: q.name.clone(),
-            kind: plan.kind,
-            key_field: plan.key_field,
-            entry,
-            copy_at,
-            after: after_words(kind, &q.name),
-            hash: plan.file_hash,
-            base: current(&s).1,
-        }
-        .render()?,
-    )
-    .into_response())
+    crate::change::render_html(BringKeyPage {
+        page,
+        agent: kind.id().to_owned(),
+        agent_name: kind.display_name(),
+        file: q.file.clone(),
+        name: q.name.clone(),
+        kind: plan.kind,
+        key_field: plan.key_field,
+        entry,
+        copy_at,
+        after: after_words(kind, &q.name),
+        hash: plan.file_hash,
+        base: current(&s).1,
+    })
 }
 
 /// Writes `bytes` to `path` (0600) in new folders (0700); never over an existing file.
@@ -202,25 +198,17 @@ fn rewrite(path: &std::path::Path, was: &[u8], bytes: &[u8]) -> Result<(), Strin
 pub(crate) async fn confirm(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Owner {
-        body: Form(form), ..
-    }: Owner<Form<Vec<(String, String)>>>,
+    owner: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
     let refuse = |msg: &str| ChangeError::Refused(msg.to_owned()).into_response(&headers);
-    let w = crate::edit::writer(&s)?;
-    let Some(session) = w.auth.session_key(&headers) else {
-        return Ok(crate::edit::forbidden("Sign in again first.\n"));
-    };
-    if !w
-        .auth
-        .use_grant(field(&form, "grant"), &session, CONFIRM_BRING_IN_KEY)
-    {
+    let form = &owner.body.0;
+    if !owner.use_grant(&headers, field(form, "grant"), CONFIRM_BRING_IN_KEY) {
         return Ok(refuse("Confirm with your passkey to move the key."));
     }
     let (agent, file, name) = (
-        field(&form, "agent"),
-        field(&form, "file"),
-        field(&form, "name"),
+        field(form, "agent"),
+        field(form, "file"),
+        field(form, "name"),
     );
     let Some((kind, rel)) = located(agent, file) else {
         return Ok(refuse(
@@ -236,7 +224,7 @@ pub(crate) async fn confirm(
         ));
     };
     let plan = match bring_key::plan(kind, rel, &was, name) {
-        Ok(p) if p.file_hash == field(&form, "hash") => p,
+        Ok(p) if p.file_hash == field(form, "hash") => p,
         Ok(_) => {
             return Ok(refuse(
                 "The agent's file changed since you opened this page, so nothing was moved. Reload and try again.",
@@ -278,9 +266,9 @@ pub(crate) async fn confirm(
         &s,
         crate::change::Actor::Owner {
             headers: &headers,
-            csrf: field(&form, "csrf"),
+            csrf: field(form, "csrf"),
         },
-        field(&form, "base"),
+        field(form, "base"),
         format!("Bring the MCP server {name} into Mixtape, its key in the hub's keystore"),
         Box::new(move |text| {
             mixtape_fs::mcp::add_gateway_server(text, &target, entry).map_err(|e| e.0)

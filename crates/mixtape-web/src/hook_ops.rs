@@ -11,13 +11,23 @@
 
 use std::path::{Path, PathBuf};
 
+use mixtape_core::catalog::HookEvent;
 use mixtape_core::catalog::edit::RepoKind;
-use mixtape_core::kernel::Slug;
+use mixtape_core::catalog::hook_command::{OWN_FOLDER, plain_file_name};
+use mixtape_core::catalog::secret::{looks_secret, secret_line};
+use mixtape_core::kernel::{HarnessKind, Scope, Slug};
 use mixtape_fs::hook_files::{self, Fields, MANIFEST};
 use mixtape_fs::library::{self, Tree, TreeFile};
+use serde::Deserialize;
+use serde_json::Value;
 
-use crate::change::{Apply, RepoChange};
-use mixtape_core::catalog::secret::secret_line;
+use crate::AppState;
+use crate::change::{self, Actor, Apply, RepoChange};
+use crate::core_mcp::write::{WriteResult, change_refusal, done, refuse};
+use crate::import::{Plan, Write};
+
+/// The wrapper a CLI-written hook's manifest runs; it execs the carried script.
+const RUN_SH: &str = "run.sh";
 
 /// What the owner typed: the manifest's fields and the script's text.
 #[derive(Clone, Debug)]
@@ -177,6 +187,51 @@ pub(crate) fn plan_edit(
     ))
 }
 
+struct HookLocation {
+    slug: Slug,
+    kind: RepoKind,
+    root: PathBuf,
+    hooks_dir: &'static str,
+    project_name: Option<Slug>,
+}
+
+fn resolve_hook_location(
+    sources: &mixtape_fs::Sources,
+    scope: &str,
+    name: &str,
+    manual_action: &str,
+) -> Result<HookLocation, String> {
+    let slug = Slug::new(name).map_err(|_| "That isn't a hook Mixtape knows.".to_owned())?;
+    // A project named `global` would share the Global hooks' address.
+    if scope == "global" && sources.projects.iter().any(|p| p.name.as_str() == scope) {
+        return Err(format!(
+            "A project is named global, so Mixtape can't tell which hook this is; {manual_action} it by hand."
+        ));
+    }
+    if scope == "global" {
+        Ok(HookLocation {
+            slug,
+            kind: RepoKind::Knowledge,
+            root: sources.knowledge.clone(),
+            hooks_dir: hook_files::DIR,
+            project_name: None,
+        })
+    } else {
+        let project = sources
+            .projects
+            .iter()
+            .find(|p| p.name.as_str() == scope)
+            .ok_or_else(|| "That isn't a project Mixtape knows.".to_owned())?;
+        Ok(HookLocation {
+            slug,
+            kind: RepoKind::Project(project.name.clone()),
+            root: project.root.clone(),
+            hooks_dir: hook_files::PROJECT_DIR,
+            project_name: Some(project.name.clone()),
+        })
+    }
+}
+
 /// Pauses or enables hook `name` in `scope` (`"global"` or a registered project slug) by
 /// updating only `enabled` in its `hook.toml` and leaving its script untouched.
 ///
@@ -189,35 +244,13 @@ pub(crate) fn plan_set_enabled(
     name: &str,
     enabled: bool,
 ) -> Result<(Vec<RepoChange>, Apply), String> {
-    let slug = Slug::new(name).map_err(|_| "That isn't a hook Mixtape knows.".to_owned())?;
-    if scope == "global" && sources.projects.iter().any(|p| p.name.as_str() == scope) {
-        return Err(
-            "A project is named global, so Mixtape can't tell which hook this is; edit it by hand."
-                .to_owned(),
-        );
-    }
+    let loc = resolve_hook_location(sources, scope, name, "edit")?;
     let verb = if enabled { "Enable" } else { "Pause" };
-    let (kind, root, hooks_dir, message) = if scope == "global" {
-        (
-            RepoKind::Knowledge,
-            sources.knowledge.clone(),
-            hook_files::DIR,
-            format!("{verb} hook {slug} in Mixtape"),
-        )
-    } else {
-        let project = sources
-            .projects
-            .iter()
-            .find(|p| p.name.as_str() == scope)
-            .ok_or_else(|| "That isn't a project Mixtape knows.".to_owned())?;
-        (
-            RepoKind::Project(project.name.clone()),
-            project.root.clone(),
-            hook_files::PROJECT_DIR,
-            format!("{verb} hook {slug} in {} in Mixtape", project.name),
-        )
+    let message = match &loc.project_name {
+        None => format!("{verb} hook {} in Mixtape", loc.slug),
+        Some(project) => format!("{verb} hook {} in {project} in Mixtape", loc.slug),
     };
-    let loaded = hook_files::read_in(&root, hooks_dir, &slug)?;
+    let loaded = hook_files::read_in(&loc.root, loc.hooks_dir, &loc.slug)?;
     let fields = Fields {
         enabled,
         ..Fields::of(&loaded.manifest)
@@ -225,14 +258,20 @@ pub(crate) fn plan_set_enabled(
     let manifest = hook_files::manifest_text(&fields)?;
     secret_check(&manifest, "")?;
 
-    let rel_dir = hook_files::folder_rel_in(hooks_dir, &slug);
+    let rel_dir = hook_files::folder_rel_in(loc.hooks_dir, &loc.slug);
     let manifest_rel = format!("{rel_dir}/{MANIFEST}");
     let repos = vec![RepoChange {
-        kind,
-        root: root.clone(),
+        kind: loc.kind,
+        root: loc.root.clone(),
         paths: vec![PathBuf::from(&manifest_rel)],
         message,
     }];
+    let HookLocation {
+        slug,
+        root,
+        hooks_dir,
+        ..
+    } = loc;
     let apply: Apply = Box::new(move || {
         let now = hook_files::read_in(&root, hooks_dir, &slug)?;
         if now.manifest.enabled == enabled {
@@ -247,6 +286,286 @@ pub(crate) fn plan_set_enabled(
         library::write_file(&root, &manifest_rel, manifest.as_bytes()).map_err(|e| format!("{e}."))
     });
     Ok((repos, apply))
+}
+
+/// Plans removing one hook's folder from its store repo (knowledge for global, the
+/// project repo for a project hook). Only a hook `catalog` lists is deleted. Pure of axum
+/// and `AppState`.
+pub(crate) fn plan_delete_hook(
+    sources: &mixtape_fs::Sources,
+    catalog: &mixtape_core::catalog::Catalog,
+    scope: &str,
+    name: &str,
+) -> Result<Plan, String> {
+    let loc = resolve_hook_location(sources, scope, name, "delete")?;
+    let rel = hook_files::folder_rel_in(loc.hooks_dir, &loc.slug);
+    let message = match &loc.project_name {
+        None => format!("Delete hook {} in Mixtape", loc.slug),
+        Some(project) => format!("Delete hook {} from {project} in Mixtape", loc.slug),
+    };
+    let listed = catalog.hooks.iter().any(|h| {
+        h.name == loc.slug
+            && match &h.scope {
+                Scope::Global => loc.kind == RepoKind::Knowledge,
+                Scope::Project(p) => loc.kind == RepoKind::Project(p.clone()),
+            }
+    });
+    let ok = std::fs::symlink_metadata(loc.root.join(&rel)).is_ok_and(|m| m.is_dir());
+    if !listed || !ok {
+        return Err("That hook isn't in Mixtape any more.".to_owned());
+    }
+    // Under the change's lock, `Delete` refuses a folder holding files git ignores.
+    Ok(Plan {
+        kind: loc.kind,
+        root: loc.root,
+        writes: vec![Write::Delete { rel }],
+        message,
+    })
+}
+
+// ---------------------------------------------------------------- CLI upsert_hook
+
+#[derive(Deserialize)]
+struct UpsertHookArgs {
+    name: String,
+    event: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    matcher: Option<String>,
+    #[serde(default)]
+    timeout: Option<u32>,
+    #[serde(default)]
+    harnesses: Option<Vec<String>>,
+    #[serde(default)]
+    machines: Option<Vec<String>>,
+    script_filename: String,
+    script_content: String,
+}
+
+struct PreparedHook {
+    slug: Slug,
+    manifest_toml: String,
+    run_sh: String,
+    script_filename: String,
+    script_content: String,
+}
+
+/// Harness ids as given. Which of them Mixtape writes hooks for is
+/// [`hook_files::manifest_text`]'s rule, the same as the hub's editor.
+fn parse_hook_harnesses(
+    harnesses: Option<Vec<String>>,
+) -> Result<Option<Vec<HarnessKind>>, (&'static str, String)> {
+    let Some(list) = harnesses else {
+        return Ok(None);
+    };
+    if list.is_empty() {
+        return Err((
+            "invalid input",
+            "`harnesses` must not be empty; omit it to apply to all harnesses.".to_owned(),
+        ));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for raw in list {
+        let kind = raw.trim().parse::<HarnessKind>().map_err(|_| {
+            (
+                "invalid input",
+                format!("Unknown harness {raw:?} in harnesses."),
+            )
+        })?;
+        if !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    Ok(Some(out))
+}
+
+fn parse_hook_machines(
+    machines: Option<Vec<String>>,
+) -> Result<Option<Vec<String>>, (&'static str, String)> {
+    let Some(list) = machines else {
+        return Ok(None);
+    };
+    if list.is_empty() {
+        return Err((
+            "invalid input",
+            "`machines` must not be empty; omit it to run on every machine.".to_owned(),
+        ));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for raw in list {
+        let m = raw.trim();
+        if m.is_empty() || m.len() > 128 || m.chars().any(char::is_control) {
+            return Err((
+                "invalid input",
+                format!("Invalid machine name {raw:?} in machines."),
+            ));
+        }
+        if looks_secret(m) {
+            return Err((
+                "secret detected",
+                "machines contains a value that looks like a secret; secrets never go in git."
+                    .to_owned(),
+            ));
+        }
+        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(m)) {
+            out.push(m.to_owned());
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Validates and builds `hook.toml`, `run.sh`, and the carried script (pure of axum /
+/// `AppState`). The manifest and the carried script are checked by [`checked`], exactly
+/// as the hub's editor checks them.
+fn prepare_hook(args: UpsertHookArgs) -> Result<PreparedHook, (&'static str, String)> {
+    let slug = Slug::new(args.name.trim()).map_err(|_| {
+        (
+            "invalid input",
+            "Hook name must be lowercase a-z, 0-9 and single hyphens.".to_owned(),
+        )
+    })?;
+    let event = args
+        .event
+        .trim()
+        .parse::<HookEvent>()
+        .map_err(|m| ("invalid input", m))?;
+    let description = args
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| format!("Hook {slug}"), str::to_owned);
+    if looks_secret(&description) {
+        return Err((
+            "secret detected",
+            "Description looks like a secret; secrets never go in git.".to_owned(),
+        ));
+    }
+    let matcher = args
+        .matcher
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
+    if matcher.as_deref().is_some_and(looks_secret) {
+        return Err((
+            "secret detected",
+            "Matcher looks like a secret; secrets never go in git.".to_owned(),
+        ));
+    }
+    let harnesses = parse_hook_harnesses(args.harnesses)?;
+    let machines = parse_hook_machines(args.machines)?;
+    let script_filename = args.script_filename.trim().to_owned();
+    if !plain_file_name(&script_filename)
+        || script_filename.eq_ignore_ascii_case(MANIFEST)
+        || script_filename.eq_ignore_ascii_case(RUN_SH)
+    {
+        return Err((
+            "invalid input",
+            "`script_filename` must be a plain file name (letters, digits, '.', '_', '-') and not hook.toml or run.sh."
+                .to_owned(),
+        ));
+    }
+    let script = mixtape_core::catalog::edit::prepare(&args.script_content, false)
+        .map_err(|e| ("invalid input", format!("Invalid script_content: {e}.")))?;
+    let input = HookInput {
+        fields: Fields {
+            description,
+            event,
+            matcher,
+            run: RUN_SH.to_owned(),
+            timeout: args.timeout,
+            harnesses,
+            replaces: None,
+            machines,
+            enabled: true,
+        },
+        script,
+    };
+    let (manifest_toml, script_content) = checked(&input).map_err(|r| {
+        let reason = if r.secret {
+            "secret detected"
+        } else {
+            "invalid input"
+        };
+        (reason, r.message)
+    })?;
+    // Uses Mixtape's OWN_FOLDER wrapper form so mxtp recognises the carried script
+    // inside the hook's folder on every machine without flagging a relative path.
+    let run_sh = format!("#!/bin/sh\nexec {OWN_FOLDER}{script_filename}\"\n");
+
+    Ok(PreparedHook {
+        slug,
+        manifest_toml,
+        run_sh,
+        script_filename,
+        script_content,
+    })
+}
+
+/// Writes a Global hook for the owner's CLI (`mxtp hooks`). The built-in MCP server
+/// doesn't offer it (decision 0109): a hook is a script every paired machine runs.
+pub(crate) async fn upsert_hook(s: &AppState, actor: Actor<'_>, args: Value) -> WriteResult {
+    let args: UpsertHookArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => return refuse("invalid arguments", format!("Invalid arguments: {e}")),
+    };
+    let hook = match prepare_hook(args) {
+        Ok(h) => h,
+        Err((reason, msg)) => return refuse(reason, msg),
+    };
+
+    let root = s.sources.knowledge.clone();
+    let rel = format!("hooks/{}", hook.slug);
+    let existed = root.join(&rel).exists();
+    let files = vec![
+        format!("{rel}/hook.toml"),
+        format!("{rel}/run.sh"),
+        format!("{rel}/{}", hook.script_filename),
+    ];
+    let message = if existed {
+        format!("Update hook {} via MCP", hook.slug)
+    } else {
+        format!("Add hook {} via MCP", hook.slug)
+    };
+    let repos = vec![RepoChange {
+        kind: RepoKind::Knowledge,
+        root: root.clone(),
+        paths: vec![PathBuf::from(&rel)],
+        message,
+    }];
+    let tree = Tree {
+        files: vec![
+            TreeFile {
+                rel: PathBuf::from(MANIFEST),
+                bytes: hook.manifest_toml.into_bytes(),
+                executable: false,
+            },
+            TreeFile {
+                rel: PathBuf::from(RUN_SH),
+                bytes: hook.run_sh.into_bytes(),
+                executable: true,
+            },
+            TreeFile {
+                rel: PathBuf::from(&hook.script_filename),
+                bytes: hook.script_content.into_bytes(),
+                executable: true,
+            },
+        ],
+        skipped: Vec::new(),
+    };
+    let apply: Apply = Box::new(move || {
+        if std::fs::symlink_metadata(root.join(&rel)).is_ok() {
+            library::remove_tree(&root, &rel).map_err(|e| format!("{e}."))?;
+        }
+        library::write_tree(&root, &rel, &tree).map_err(|e| format!("{e}."))?;
+        Ok(())
+    });
+    match change::commit_as(s, actor, repos, apply).await {
+        Ok(outcome) => done(outcome, "knowledge", &files),
+        Err(e) => Err(change_refusal(e)),
+    }
 }
 
 #[cfg(test)]
@@ -579,5 +898,166 @@ mod tests {
             .manifest
             .enabled
         );
+    }
+
+    /// With a project named `global`, `/hooks/global/<name>/delete` could mean either
+    /// repo's hook, so it deletes neither.
+    #[test]
+    fn a_project_named_global_never_picks_a_hook_by_guess() {
+        let tmp = tempfile::tempdir().unwrap();
+        let knowledge = tmp.path().join("Knowledge");
+        let project = tmp.path().join("global");
+        for root in [&knowledge, &project] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        std::fs::create_dir_all(knowledge.join("hooks/lint")).unwrap();
+        std::fs::create_dir_all(project.join(".agents/hooks/lint")).unwrap();
+        let sources = mixtape_fs::Sources {
+            home: tmp.path().to_path_buf(),
+            knowledge,
+            public_skills: None,
+            projects: vec![mixtape_fs::Project {
+                name: Slug::new("global").unwrap(),
+                root: project,
+            }],
+        };
+        let Err(refused) = plan_delete_hook(
+            &sources,
+            &mixtape_core::catalog::Catalog::default(),
+            "global",
+            "lint",
+        ) else {
+            panic!("a hook was picked");
+        };
+        assert!(refused.contains("named global"), "{refused}");
+    }
+
+    fn upsert_args(extra: &Value) -> UpsertHookArgs {
+        let mut base = serde_json::json!({
+            "name": "guard",
+            "event": "pre-tool-use",
+            "matcher": "Bash",
+            "script_filename": "check.sh",
+            "script_content": "#!/bin/sh\nexit 0\n",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            base[k] = v.clone();
+        }
+        serde_json::from_value(base).unwrap()
+    }
+
+    fn web_refusal(fields: Fields, script: &str) -> String {
+        checked(&HookInput {
+            fields,
+            script: script.to_owned(),
+        })
+        .unwrap_err()
+        .message
+    }
+
+    fn hook_fields(
+        event: HookEvent,
+        matcher: Option<&str>,
+        harnesses: Option<Vec<HarnessKind>>,
+    ) -> Fields {
+        Fields {
+            description: "Hook guard".to_owned(),
+            event,
+            matcher: matcher.map(str::to_owned),
+            run: RUN_SH.to_owned(),
+            timeout: None,
+            harnesses,
+            replaces: None,
+            machines: None,
+            enabled: true,
+        }
+    }
+
+    fn cli_refusal(extra: &Value) -> (&'static str, String) {
+        match prepare_hook(upsert_args(extra)) {
+            Ok(_) => panic!("must be refused"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn a_clean_hook_is_prepared_with_the_editors_manifest() {
+        let hook = prepare_hook(upsert_args(
+            &serde_json::json!({ "harnesses": ["claude-code"] }),
+        ))
+        .unwrap();
+        let expected = hook_files::manifest_text(&hook_fields(
+            HookEvent::PreToolUse,
+            Some("Bash"),
+            Some(vec![HarnessKind::ClaudeCode]),
+        ))
+        .unwrap();
+        assert_eq!(hook.manifest_toml, expected);
+    }
+
+    #[test]
+    fn a_matcher_on_an_event_without_a_tool_is_refused_as_the_editor_refuses_it() {
+        let (reason, message) = cli_refusal(&serde_json::json!({ "event": "stop" }));
+        assert_eq!(reason, "invalid input");
+        assert_eq!(
+            message,
+            web_refusal(
+                hook_fields(HookEvent::Stop, Some("Bash"), None),
+                "#!/bin/sh\nexit 0\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_harness_mixtape_writes_no_hooks_for_is_refused_as_the_editor_refuses_it() {
+        // T3 is a host and OpenCode has no hook config: neither is in `hook_harnesses()`.
+        for (id, kind) in [
+            ("t3", HarnessKind::T3),
+            ("open-code", HarnessKind::OpenCode),
+        ] {
+            assert!(!hook_files::hook_harnesses().contains(&kind));
+            let (reason, message) = cli_refusal(&serde_json::json!({ "harnesses": [id] }));
+            assert_eq!(reason, "invalid input");
+            assert_eq!(
+                message,
+                web_refusal(
+                    hook_fields(HookEvent::PreToolUse, Some("Bash"), Some(vec![kind])),
+                    "#!/bin/sh\nexit 0\n"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_script_the_editor_would_refuse_is_refused_the_same_way() {
+        let big = format!("#!/bin/sh\n{}\n", "x".repeat(70 * 1024));
+        for script in ["echo no shebang\n", big.as_str()] {
+            let (reason, message) = cli_refusal(&serde_json::json!({ "script_content": script }));
+            assert_eq!(reason, "invalid input");
+            assert_eq!(
+                message,
+                web_refusal(
+                    hook_fields(HookEvent::PreToolUse, Some("Bash"), None),
+                    script
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_in_the_script_is_refused_as_a_secret_without_repeating_it() {
+        let secret = "ghp_000000000000000000000000000000000000";
+        let script = format!("#!/bin/sh\nTOKEN={secret}\n");
+        let (reason, message) = cli_refusal(&serde_json::json!({ "script_content": script }));
+        assert_eq!(reason, "secret detected");
+        assert!(message.contains("Line 2"), "{message}");
+        assert!(!message.contains(secret));
+    }
+
+    #[test]
+    fn an_unknown_event_names_the_ones_there_are() {
+        let (reason, message) = cli_refusal(&serde_json::json!({ "event": "Stop" }));
+        assert_eq!(reason, "invalid input");
+        assert!(message.contains("pre-tool-use"), "{message}");
     }
 }
