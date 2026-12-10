@@ -17,6 +17,8 @@ use crate::library;
 
 /// The hooks folder in the knowledge repo.
 pub const DIR: &str = "hooks";
+/// The hooks folder in a project repo.
+pub const PROJECT_DIR: &str = ".agents/hooks";
 /// The manifest's file name in a hook's folder.
 pub const MANIFEST: &str = "hook.toml";
 /// The biggest manifest or script the editor reads or saves.
@@ -51,6 +53,8 @@ pub struct Fields {
     pub replaces: Option<String>,
     /// Carried from the hook's manifest, never typed: see `HookManifest::machines`.
     pub machines: Option<Vec<String>>,
+    /// Whether machines install and run this hook. Omitted from `hook.toml` when `true`.
+    pub enabled: bool,
 }
 
 impl Fields {
@@ -66,6 +70,7 @@ impl Fields {
             harnesses: m.harnesses.clone(),
             replaces: m.replaces.clone(),
             machines: m.machines.clone(),
+            enabled: m.enabled,
         }
     }
 }
@@ -172,6 +177,9 @@ pub fn manifest_text(fields: &Fields) -> Result<String, String> {
         let names: Vec<String> = m.iter().map(|n| q(n)).collect();
         let _ = writeln!(text, "machines = [{}]", names.join(", "));
     }
+    if !fields.enabled {
+        let _ = writeln!(text, "enabled = false");
+    }
     let back: HookManifest = toml::from_str(&text).map_err(|e| e.message().to_owned())?;
     let expected = Fields {
         description: description.to_owned(),
@@ -212,7 +220,13 @@ pub fn check_script(text: &str) -> Result<(), String> {
 /// A hook's folder inside the knowledge repo.
 #[must_use]
 pub fn folder_rel(name: &Slug) -> String {
-    format!("{DIR}/{name}")
+    folder_rel_in(DIR, name)
+}
+
+/// A hook's folder inside `hooks_dir` (`"hooks"` for Global, `".agents/hooks"` for a project).
+#[must_use]
+pub fn folder_rel_in(hooks_dir: &str, name: &Slug) -> String {
+    format!("{hooks_dir}/{name}")
 }
 
 /// A Global hook as the editor loads it.
@@ -262,27 +276,44 @@ fn read_small(path: &Path) -> Result<Option<(String, bool)>, String> {
 /// # Errors
 /// Missing, a link, unreadable, or a manifest that isn't valid.
 pub fn read(knowledge: &Path, name: &Slug) -> Result<Loaded, String> {
-    let hooks = knowledge.join(DIR);
-    let folder = hooks.join(name.as_str());
-    if !library::is_real_dir(&hooks) || !library::is_real_dir(&folder) {
+    read_in(knowledge, DIR, name)
+}
+
+/// Loads hook `name` from `root/<hooks_dir>/<name>`. Refuses a hook when any parent
+/// component of `hooks_dir`, the hook's own folder, or any file inside it is a symlink.
+///
+/// # Errors
+/// Missing, a link, unreadable, or a manifest that isn't valid.
+pub fn read_in(root: &Path, hooks_dir: &str, name: &Slug) -> Result<Loaded, String> {
+    let mut cur = root.to_path_buf();
+    for part in Path::new(hooks_dir).components() {
+        cur.push(part);
+        if !library::is_real_dir(&cur) {
+            return Err(format!(
+                "{hooks_dir}/{name} isn't a folder in Mixtape (or it is a link, which machines skip)."
+            ));
+        }
+    }
+    let folder = cur.join(name.as_str());
+    if !library::is_real_dir(&folder) {
         return Err(format!(
-            "hooks/{name} isn't a folder in Mixtape (or it is a link, which machines skip)."
+            "{hooks_dir}/{name} isn't a folder in Mixtape (or it is a link, which machines skip)."
         ));
     }
     if let Some(link) = library::links_in(&folder)?.first() {
         return Err(format!(
-            "hooks/{name}/{} is a link, so machines skip this hook. Replace the link with the file itself first.",
+            "{hooks_dir}/{name}/{} is a link, so machines skip this hook. Replace the link with the file itself first.",
             link.display()
         ));
     }
     let (manifest_text, _) = read_small(&folder.join(MANIFEST))
-        .map_err(|e| format!("hooks/{name}/{MANIFEST} {e}."))?
-        .ok_or_else(|| format!("hooks/{name} has no {MANIFEST}."))?;
+        .map_err(|e| format!("{hooks_dir}/{name}/{MANIFEST} {e}."))?
+        .ok_or_else(|| format!("{hooks_dir}/{name} has no {MANIFEST}."))?;
     let manifest: HookManifest = toml::from_str(&manifest_text)
-        .map_err(|e| format!("hooks/{name}/{MANIFEST} isn't valid: {}", e.message()))?;
+        .map_err(|e| format!("{hooks_dir}/{name}/{MANIFEST} isn't valid: {}", e.message()))?;
     check_run(&manifest.run)?;
     let script = read_small(&folder.join(&manifest.run))
-        .map_err(|e| format!("hooks/{name}/{} {e}.", manifest.run))?;
+        .map_err(|e| format!("{hooks_dir}/{name}/{} {e}.", manifest.run))?;
     let (script, executable, missing) = match script {
         Some((t, x)) => (t, x, false),
         None => (String::new(), false, true),
@@ -311,7 +342,48 @@ mod tests {
             harnesses: Some(vec![HarnessKind::ClaudeCode]),
             replaces: None,
             machines: None,
+            enabled: true,
         }
+    }
+
+    #[test]
+    fn disabled_hook_writes_enabled_false_and_active_omits_it() {
+        let active = manifest_text(&fields()).unwrap();
+        assert!(!active.contains("enabled"));
+        let back: HookManifest = toml::from_str(&active).unwrap();
+        assert!(back.enabled);
+
+        let paused = Fields {
+            enabled: false,
+            ..fields()
+        };
+        let paused_text = manifest_text(&paused).unwrap();
+        assert!(paused_text.ends_with("enabled = false\n"), "{paused_text}");
+        let back: HookManifest = toml::from_str(&paused_text).unwrap();
+        assert!(!back.enabled);
+    }
+
+    #[test]
+    fn read_in_supports_project_hooks_and_refuses_ancestor_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let dir = proj.join(".agents/hooks/lint");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST),
+            "description = \"Lint\"\nevent = \"stop\"\nrun = \"run.sh\"\nenabled = false\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        let name = Slug::new("lint").unwrap();
+        let loaded = read_in(&proj, PROJECT_DIR, &name).unwrap();
+        assert!(!loaded.manifest.enabled);
+
+        // Symlinked `.agents` ancestor must be refused.
+        let evil = tmp.path().join("evil");
+        std::fs::create_dir_all(&evil).unwrap();
+        std::os::unix::fs::symlink(proj.join(".agents"), evil.join(".agents")).unwrap();
+        assert!(read_in(&evil, PROJECT_DIR, &name).is_err());
     }
 
     #[test]

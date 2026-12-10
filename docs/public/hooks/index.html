@@ -111,15 +111,18 @@ description = &quot;Refuse git push --force&quot;
 matcher = &quot;Bash&quot;
 timeout = 10
 harnesses = [&quot;claude-code&quot;, &quot;codex&quot;, &quot;gemini-cli&quot;]  # optional; omit for all supporting harnesses
-machines = [&quot;laptop&quot;, &quot;desktop&quot;]                    # optional; restrict to named machines</code></pre></div>
+machines = [&quot;laptop&quot;, &quot;desktop&quot;]                    # optional; restrict to named machines
+enabled = false                                     # optional; defaults to true when omitted (pauses hook without deleting it)</code></pre></div>
 <h3 id="supported-events">Supported events<a class="heading-anchor" href="#supported-events" aria-label="Link to Supported events">#</a></h3>
 <div class="table-wrap"><table><thead><tr><th>Mixtape event</th><th>Tool matcher allowed?</th><th>Claude Code / Codex / Muse / Grok Build / Copilot CLI</th><th>Antigravity</th><th>Gemini CLI</th></tr></thead><tbody><tr><td><code>session-start</code></td><td>No</td><td><code>SessionStart</code></td><td><code>session-start</code></td><td><code>SessionStart</code></td></tr><tr><td><code>user-prompt</code></td><td>No</td><td><code>UserPromptSubmit</code></td><td><em>(skipped)</em></td><td><code>BeforeAgent</code></td></tr><tr><td><code>pre-tool-use</code></td><td>Yes</td><td><code>PreToolUse</code></td><td><code>pre-tool-use</code></td><td><code>BeforeTool</code></td></tr><tr><td><code>post-tool-use</code></td><td>Yes</td><td><code>PostToolUse</code></td><td><code>post-tool-use</code></td><td><code>AfterTool</code></td></tr><tr><td><code>stop</code></td><td>No</td><td><code>Stop</code></td><td><code>stop</code></td><td><code>AfterAgent</code></td></tr></tbody></table></div>
 <p>OpenCode, Pi, and Amp use TypeScript/JavaScript plugins rather than JSON hook entries, and Cursor and Kiro hooks are not yet written by Mixtape. See <a href="/harnesses/#hook-formats">Supported Agents &amp; File Paths</a> for details and tool-name mapping notes.</p>
 <aside class="callout callout-important" role="note"><p class="callout-title">important</p><p>Different harnesses use different tool names and JSON payloads (for example, Antigravity uses <code>run_command</code> instead of <code>Bash</code> and camelCase protojson payloads). Use <code>harnesses = [...]</code> in <code>hook.toml</code> to scope a hook to the harnesses its script understands.</p></aside>
-<h2 id="editing-hooks">Editing hooks<a class="heading-anchor" href="#editing-hooks" aria-label="Link to Editing hooks">#</a></h2>
-<ul><li><strong>In the hub UI:</strong> open <strong>Hooks</strong> to create, edit, import, or delete Global hooks. Every save validates the manifest, checks the carried script for secrets, ensures the script has a shebang (<code>#!</code>) and stays under 64 KiB, sets executable permissions (<code>0755</code>), and commits in one git commit.</li><li><strong>Through the built-in MCP server:</strong> agents can call <code>list_hooks</code>, <code>read_hook</code>, and <code>upsert_hook</code>. The MCP server runs the exact same validation checks as the hub editor.</li><li><strong>From the CLI:</strong></li></ul>
+<h2 id="editing-and-pausing-hooks">Editing and pausing hooks<a class="heading-anchor" href="#editing-and-pausing-hooks" aria-label="Link to Editing and pausing hooks">#</a></h2>
+<ul><li><strong>In the hub UI:</strong> open <strong>Hooks</strong> to create, edit, import, pause/enable, or delete hooks. Every hook row has an <strong>On / Off</strong> toggle switch to pause a hook without deleting it: pausing sets <code>enabled = false</code> in <code>hook.toml</code> (omitted when enabled), shows a <strong>Paused</strong> badge on the row, and causes <code>mxtp</code> to remove the hook from each harness's config while leaving the hook folder and script intact in git. Every save validates the manifest, checks the carried script for secrets, ensures the script has a shebang (<code>#!</code>) and stays under 64 KiB, sets executable permissions (<code>0755</code>), and commits in one git commit.</li><li><strong>Through the built-in MCP server:</strong> agents can call <code>list_hooks</code> and <code>read_hook</code> (both include <code>enabled</code>).</li><li><strong>From the CLI:</strong></li></ul>
 <div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp hooks list --json
 mxtp hooks show block-force-push
+mxtp hooks disable block-force-push [--project P]
+mxtp hooks enable block-force-push [--project P]
 mxtp hooks import --all
 mxtp hooks remove block-force-push</code></pre></div>
 <ul><li><strong>Project hooks:</strong> edit <code>.agents/hooks/&lt;name&gt;/</code> directly inside the project repository and commit to <code>main</code>.</li></ul>
@@ -140,7 +143,7 @@ mxtp hooks remove block-force-push</code></pre></div>
 
   <aside class="toc" aria-label="On this page">
           <p class="toc-title">On this page</p>
-          <ul class="toc-list"><li><a class="toc-link depth-2" href="#hook-layout">Hook layout</a></li><li><a class="toc-link depth-3" href="#hooktoml-format">hook.toml format</a></li><li><a class="toc-link depth-3" href="#supported-events">Supported events</a></li><li><a class="toc-link depth-2" href="#editing-hooks">Editing hooks</a></li><li><a class="toc-link depth-2" href="#carried-scripts-and-safety-checks">Carried scripts and safety checks</a></li></ul>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#hook-layout">Hook layout</a></li><li><a class="toc-link depth-3" href="#hooktoml-format">hook.toml format</a></li><li><a class="toc-link depth-3" href="#supported-events">Supported events</a></li><li><a class="toc-link depth-2" href="#editing-and-pausing-hooks">Editing and pausing hooks</a></li><li><a class="toc-link depth-2" href="#carried-scripts-and-safety-checks">Carried scripts and safety checks</a></li></ul>
         </aside>
 </div>
 

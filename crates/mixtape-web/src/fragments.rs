@@ -80,6 +80,7 @@ pub(crate) async fn render(s: &AppState, headers: &HeaderMap) -> Option<BTreeMap
         .route("/skills", get(crate::skills))
         .route("/skills/updates", get(crate::updates::list))
         .route("/skills/{home}/{name}", get(crate::skill_detail))
+        .route("/hooks", get(crate::hooks))
         .route("/cookies", get(crate::cookies::pages::page))
         .route("/browser-signins", get(crate::cookies::pages::page))
         .with_state(s.clone());

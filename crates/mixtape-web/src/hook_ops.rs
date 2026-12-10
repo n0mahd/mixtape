@@ -177,6 +177,78 @@ pub(crate) fn plan_edit(
     ))
 }
 
+/// Pauses or enables hook `name` in `scope` (`"global"` or a registered project slug) by
+/// updating only `enabled` in its `hook.toml` and leaving its script untouched.
+///
+/// Refuses symlinks (in the hooks folder, hook folder, or inside it), invalid manifests,
+/// and unknown scopes. When the hook is already in the requested state, `apply` writes
+/// nothing so [`mixtape_fs::change::run_with`] returns `Outcome::Unchanged`.
+pub(crate) fn plan_set_enabled(
+    sources: &mixtape_fs::Sources,
+    scope: &str,
+    name: &str,
+    enabled: bool,
+) -> Result<(Vec<RepoChange>, Apply), String> {
+    let slug = Slug::new(name).map_err(|_| "That isn't a hook Mixtape knows.".to_owned())?;
+    if scope == "global" && sources.projects.iter().any(|p| p.name.as_str() == scope) {
+        return Err(
+            "A project is named global, so Mixtape can't tell which hook this is; edit it by hand."
+                .to_owned(),
+        );
+    }
+    let verb = if enabled { "Enable" } else { "Pause" };
+    let (kind, root, hooks_dir, message) = if scope == "global" {
+        (
+            RepoKind::Knowledge,
+            sources.knowledge.clone(),
+            hook_files::DIR,
+            format!("{verb} hook {slug} in Mixtape"),
+        )
+    } else {
+        let project = sources
+            .projects
+            .iter()
+            .find(|p| p.name.as_str() == scope)
+            .ok_or_else(|| "That isn't a project Mixtape knows.".to_owned())?;
+        (
+            RepoKind::Project(project.name.clone()),
+            project.root.clone(),
+            hook_files::PROJECT_DIR,
+            format!("{verb} hook {slug} in {} in Mixtape", project.name),
+        )
+    };
+    let loaded = hook_files::read_in(&root, hooks_dir, &slug)?;
+    let fields = Fields {
+        enabled,
+        ..Fields::of(&loaded.manifest)
+    };
+    let manifest = hook_files::manifest_text(&fields)?;
+    secret_check(&manifest, "")?;
+
+    let rel_dir = hook_files::folder_rel_in(hooks_dir, &slug);
+    let manifest_rel = format!("{rel_dir}/{MANIFEST}");
+    let repos = vec![RepoChange {
+        kind,
+        root: root.clone(),
+        paths: vec![PathBuf::from(&manifest_rel)],
+        message,
+    }];
+    let apply: Apply = Box::new(move || {
+        let now = hook_files::read_in(&root, hooks_dir, &slug)?;
+        if now.manifest.enabled == enabled {
+            return Ok(());
+        }
+        let fields = Fields {
+            enabled,
+            ..Fields::of(&now.manifest)
+        };
+        let manifest = hook_files::manifest_text(&fields)?;
+        secret_check(&manifest, "")?;
+        library::write_file(&root, &manifest_rel, manifest.as_bytes()).map_err(|e| format!("{e}."))
+    });
+    Ok((repos, apply))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -200,6 +272,7 @@ mod tests {
                 harnesses: Some(vec![HarnessKind::ClaudeCode]),
                 replaces: None,
                 machines: None,
+                enabled: true,
             },
             script: script.to_owned(),
         }
@@ -393,5 +466,124 @@ mod tests {
         std::os::unix::fs::symlink("/etc/hostname", k.join("hooks/guard/helper.sh")).unwrap();
         let linked = plan_edit(k, &guard(), &stop, &base).err().unwrap();
         assert!(linked.contains("helper.sh is a link"), "{linked}");
+    }
+
+    #[test]
+    fn pause_and_enable_preserve_manifest_and_script_and_show_in_review() {
+        let r = repo(&[
+            (
+                "hooks/guard/hook.toml",
+                "description = \"Keep worktrees out\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash\"\nrun = \"check.sh\"\ntimeout = 10\nharnesses = [\"claude-code\"]\nreplaces = \"python3 x.py\"\nmachines = [\"laptop\"]\n",
+            ),
+            ("hooks/guard/check.sh", "#!/bin/sh\necho keep\n"),
+        ]);
+        let k = r.path();
+        let sources = mixtape_fs::Sources {
+            home: k.to_path_buf(),
+            knowledge: k.to_path_buf(),
+            public_skills: None,
+            projects: Vec::new(),
+        };
+        let u1 = update_at(k, 1);
+
+        // Pausing writes enabled = false, leaves script untouched, and commits cleanly.
+        let paused = commit(plan_set_enabled(&sources, "global", "guard", false)).unwrap();
+        assert!(matches!(paused, Outcome::Committed { .. }), "{paused:?}");
+        assert!(git(k, &["log", "-1", "--format=%s"]).starts_with("Pause hook guard in Mixtape"));
+        let toml = fs::read_to_string(k.join("hooks/guard/hook.toml")).unwrap();
+        assert!(toml.contains("enabled = false\n"), "{toml}");
+        let loaded = hook_files::read(k, &guard()).unwrap();
+        assert!(!loaded.manifest.enabled);
+        assert_eq!(loaded.manifest.description, "Keep worktrees out");
+        assert_eq!(loaded.manifest.matcher.as_deref(), Some("Bash"));
+        assert_eq!(loaded.manifest.run, "check.sh");
+        assert_eq!(loaded.manifest.timeout, Some(10));
+        assert_eq!(
+            loaded.manifest.harnesses,
+            Some(vec![HarnessKind::ClaudeCode])
+        );
+        assert_eq!(loaded.manifest.replaces.as_deref(), Some("python3 x.py"));
+        assert_eq!(loaded.manifest.machines, Some(vec!["laptop".to_owned()]));
+        assert_eq!(loaded.script, "#!/bin/sh\necho keep\n");
+
+        // Pausing again is Unchanged (no extra commit).
+        let again = commit(plan_set_enabled(&sources, "global", "guard", false)).unwrap();
+        assert_eq!(again, Outcome::Unchanged);
+
+        // Pausing shows in review.
+        let u2 = update_at(k, 2);
+        let rev_pause = crate::review::review(&sources, Some(&u1), &u2);
+        assert!(rev_pause.needs_look());
+        assert_eq!(rev_pause.hooks.len(), 1);
+        assert!(
+            rev_pause.hooks[0]
+                .diff
+                .iter()
+                .any(|l| l.text.contains("+enabled = false")),
+            "{:?}",
+            rev_pause.hooks[0].diff
+        );
+
+        // Re-enabling removes `enabled = false`, shows in review (never bypasses review!).
+        let enabled = commit(plan_set_enabled(&sources, "global", "guard", true)).unwrap();
+        assert!(matches!(enabled, Outcome::Committed { .. }), "{enabled:?}");
+        assert!(git(k, &["log", "-1", "--format=%s"]).starts_with("Enable hook guard in Mixtape"));
+        let toml = fs::read_to_string(k.join("hooks/guard/hook.toml")).unwrap();
+        assert!(!toml.contains("enabled"), "{toml}");
+        assert!(hook_files::read(k, &guard()).unwrap().manifest.enabled);
+
+        let u3 = update_at(k, 3);
+        let rev_enable = crate::review::review(&sources, Some(&u2), &u3);
+        assert!(rev_enable.needs_look());
+        assert_eq!(rev_enable.hooks.len(), 1);
+        assert!(
+            rev_enable.hooks[0]
+                .diff
+                .iter()
+                .any(|l| l.text.contains("-enabled = false")),
+            "{:?}",
+            rev_enable.hooks[0].diff
+        );
+
+        // Enabling again is Unchanged.
+        let again = commit(plan_set_enabled(&sources, "global", "guard", true)).unwrap();
+        assert_eq!(again, Outcome::Unchanged);
+    }
+
+    #[test]
+    fn pause_and_enable_work_for_project_hooks() {
+        let k = repo(&[]);
+        let p = repo(&[
+            (
+                ".agents/hooks/lint/hook.toml",
+                "description = \"Lint\"\nevent = \"stop\"\nrun = \"run.sh\"\n",
+            ),
+            (".agents/hooks/lint/run.sh", "#!/bin/sh\nexit 0\n"),
+        ]);
+        let sources = mixtape_fs::Sources {
+            home: k.path().to_path_buf(),
+            knowledge: k.path().to_path_buf(),
+            public_skills: None,
+            projects: vec![mixtape_fs::Project {
+                name: Slug::new("shop").unwrap(),
+                root: p.path().to_path_buf(),
+            }],
+        };
+        let paused = commit(plan_set_enabled(&sources, "shop", "lint", false)).unwrap();
+        assert!(matches!(paused, Outcome::Committed { .. }), "{paused:?}");
+        assert!(
+            git(p.path(), &["log", "-1", "--format=%s"])
+                .starts_with("Pause hook lint in shop in Mixtape")
+        );
+        assert!(
+            !hook_files::read_in(
+                p.path(),
+                hook_files::PROJECT_DIR,
+                &Slug::new("lint").unwrap()
+            )
+            .unwrap()
+            .manifest
+            .enabled
+        );
     }
 }

@@ -710,6 +710,7 @@ fn prepare_hook(args: UpsertHookArgs) -> Result<PreparedHook, (&'static str, Str
             harnesses,
             replaces: None,
             machines,
+            enabled: true,
         },
         script,
     };
@@ -1221,6 +1222,7 @@ mod tests {
             harnesses,
             replaces: None,
             machines: None,
+            enabled: true,
         }
     }
 

@@ -54,6 +54,7 @@ pub const USAGE: &str = "\
   mxtp memory list [--json] | show <name> [--json] | set <name> --file <path|->
   mxtp memory import [name | --all] | remove <name>
   mxtp hooks list [--json] | show <name> [--project P] [--json]
+  mxtp hooks enable <name> [--project P] | disable <name> [--project P]
   mxtp hooks remove <name> [--project P] | import [name | --all]
   mxtp mcp list [--json] | remove <name>
   mxtp mcp activity [--q Q] [--server S] [--machine M] [--verdict V] [--json]
@@ -250,6 +251,8 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
         }
         ("hooks", "list" | "") => hooks_list(io, &a),
         ("hooks", "show") => hooks_show(io, &a),
+        ("hooks", "enable") => hooks_set_enabled(io, &a, true),
+        ("hooks", "disable") => hooks_set_enabled(io, &a, false),
         ("hooks", "remove") => {
             a.only(&["--project"])?;
             let name = seg(need(&a, 1, "hook")?, "hook")?;
@@ -862,15 +865,34 @@ fn hooks_list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         .into_iter()
         .flatten()
     {
+        let paused = if h.get("enabled").and_then(Value::as_bool) == Some(false) {
+            "  (paused)"
+        } else {
+            ""
+        };
         io.say(&format!(
-            "{}  ({})  {}  {}",
+            "{}  ({}){}  {}  {}",
             text(h, "name"),
             text(h, "scope"),
+            paused,
             text(h, "event"),
             text(h, "description")
         ));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn hooks_set_enabled(io: &mut dyn Io, a: &Args, enabled: bool) -> Result<ExitCode, String> {
+    a.only(&["--project"])?;
+    let name = seg(need(a, 1, "hook")?, "hook")?;
+    let scope = seg(a.value("--project").unwrap_or("global"), "project")?;
+    change(
+        io,
+        a,
+        "POST",
+        &format!("/api/admin/hooks/{scope}/{name}/enabled"),
+        Some(&json!({ "enabled": enabled })),
+    )
 }
 
 fn hooks_show(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
@@ -1347,6 +1369,22 @@ mod tests {
                 None,
             ),
             (
+                "hooks",
+                vec!["disable", "guard"],
+                vec![],
+                "POST",
+                "/api/admin/hooks/global/guard/enabled",
+                Some(json!({ "enabled": false })),
+            ),
+            (
+                "hooks",
+                vec!["enable", "lint", "--project", "shop"],
+                vec![],
+                "POST",
+                "/api/admin/hooks/shop/lint/enabled",
+                Some(json!({ "enabled": true })),
+            ),
+            (
                 "mcp",
                 vec!["remove", "search"],
                 vec![],
@@ -1501,5 +1539,23 @@ mod tests {
             "revoke-all needs the passkey, not the CLI token"
         );
         assert!(f.said[0].contains("/cookies#revoke-all"), "{:?}", f.said);
+    }
+
+    #[test]
+    fn hooks_list_marks_paused_hooks() {
+        let listed = json!({
+            "hooks": [
+                { "name": "active", "scope": "global", "event": "stop", "description": "Active hook", "enabled": true },
+                { "name": "guard", "scope": "global", "event": "pre-tool-use", "description": "Block rm", "enabled": false }
+            ]
+        });
+        let f = calls("hooks", &["list"], vec![listed]);
+        assert_eq!(
+            f.said,
+            [
+                "active  (global)  stop  Active hook",
+                "guard  (global)  (paused)  pre-tool-use  Block rm",
+            ]
+        );
     }
 }
