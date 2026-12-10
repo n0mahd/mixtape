@@ -53,6 +53,21 @@
     <a class="link-cap" href="/cookies">Back to Cookies</a>
   </div>
 
+  <section class="section" id="tm-unpaired-banner" aria-labelledby="tm-unpaired-head" hidden>
+    <div class="section-head">
+      <h2 id="tm-unpaired-head">Connect this machine</h2>
+      <span class="badge badge-warn">Not connected</span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name">This machine isn't connected to its Mixtape hub yet.</span>
+        <span class="row-desc">Connect it to sync skills, instructions, memory, hooks, browser sign-ins, and T3 Code.</span>
+      </span>
+      <button type="button" class="button-ink" id="tm-connect-local">Connect this machine</button>
+    </div>
+    <p class="marginalia" id="tm-unpaired-feedback" role="status" hidden></p>
+  </section>
+
   <section class="section" id="tm-attention" aria-labelledby="tm-attention-head" hidden>
     <div class="section-head">
       <h2 id="tm-attention-head">Attention</h2>
@@ -76,6 +91,7 @@
         <span class="toggle-state" id="tm-cookie-state">Off</span>
       </button>
     </div>
+    <p class="marginalia tm-pair-hint" id="tm-cookies-pair-hint" hidden>Connect this machine first.</p>
     <p class="marginalia" id="tm-cookies-feedback" role="status" hidden></p>
     <div class="setting-row tm-actions-row">
       <button type="button" class="button-ink" id="tm-cookies-launch">Open synced browser</button>
@@ -133,6 +149,7 @@
         <dt>Fingerprint</dt><dd class="mono" id="tm-t3-fingerprint">—</dd>
       </dl>
     </div>
+    <p class="marginalia tm-pair-hint" id="tm-t3-pair-hint" hidden>Connect this machine first.</p>
     <p class="marginalia" id="tm-t3-hint" role="status" hidden>Reload T3 Code to see the Mixtape pill.</p>
     <details class="row" id="tm-t3-output-wrap" hidden>
       <summary>
@@ -175,6 +192,7 @@
         <dt>mxtp</dt><dd class="mono" id="tm-sync-version">—</dd>
       </dl>
     </div>
+    <p class="marginalia tm-pair-hint" id="tm-sync-pair-hint" hidden>Connect this machine first.</p>
     <div class="setting-row tm-actions-row">
       <button type="button" class="button-ink" id="tm-sync-now">Sync now</button>
       <button type="button" class="button-plain" id="tm-cli-status">CLI status</button>

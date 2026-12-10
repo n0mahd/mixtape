@@ -7,10 +7,7 @@
   <p class="marginalia">Sign in with your passkey to add or remove machines. <a class="link-cap" href="/signin?next=/machines">Sign in</a></p>
   {% endif %}
   {% if page.signed_in %}
-  {% if !builds %}
-  <p class="marginalia warn-note" role="status">No client updates built on this hub yet. Add builds for your machines — see <a href="https://docs.mxtp.dev/install-hub/#providing-mxtp-builds-to-hand-out" target="_blank" rel="noopener">the hub install guide</a>.</p>
-  {% else %}
-  {% if let Some(cmd) = pair_command %}
+  {% if let Some(code) = pair_code %}
   <section class="section pair-card">
     <div class="section-head"><span class="num" aria-hidden="true">§</span><h2>Add a machine</h2><a class="icon-button head-action" href="/machines" title="Close" aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></a></div>
     <div class="pair-primary">
@@ -33,7 +30,6 @@
                 </div>
               </div>
               {% endif %}
-              {% if let Some(code) = pair_code %}
               <div class="pair-field">
                 <span class="pair-label">Pairing code</span>
                 <div class="pair-value-row">
@@ -41,7 +37,6 @@
                   <button class="button-plain button-sm" type="button" data-copy="{{ code }}">Copy</button>
                 </div>
               </div>
-              {% endif %}
             </div>
             {% if let Some(link) = pair_deep_link %}
             <div class="pair-deeplink">
@@ -69,11 +64,22 @@
         <span class="chev" aria-hidden="true"></span>
       </summary>
       <div class="drawer">
+        {% if let Some(cmd) = pair_command %}
         <p class="editor-note">Run on the machine in a terminal, as the account to manage:</p>
         <div class="code-row">
           <pre class="ink-block wrap">{{ cmd }}</pre>
           <button class="button-plain button-sm copy-btn" type="button" data-copy="{{ cmd }}">Copy</button>
         </div>
+        {% else %}
+        {% if let Some(hub_url) = pair_hub_url %}
+        <p class="editor-note">Run on a machine where <code class="mono">mxtp</code> is already installed:</p>
+        <div class="code-row">
+          <pre class="ink-block wrap">mxtp pair {{ hub_url }} {{ code }}</pre>
+          <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp pair {{ hub_url }} {{ code }}">Copy</button>
+        </div>
+        {% endif %}
+        <p class="marginalia warn-note" role="status">No <code class="mono">mxtp</code> builds in this hub's <code class="mono">dist/</code> folder yet, so the <code class="mono">curl …/install | sh</code> one-liner isn't available. Install <code class="mono">mxtp</code> from <a href="https://mxtp.dev/download/" target="_blank" rel="noopener">mxtp.dev/download</a> or add builds — see <a href="https://docs.mxtp.dev/install-hub/#providing-mxtp-builds-to-hand-out" target="_blank" rel="noopener">the hub install guide</a>.</p>
+        {% endif %}
       </div>
     </details>
     <p class="editor-note">Single-use, valid for 15 minutes. Appears below once it finishes.</p>
@@ -106,7 +112,6 @@
       </div>
     </div>
   </details>
-  {% endif %}
   {% endif %}
   {% endif %}
   {% if page.signed_in %}

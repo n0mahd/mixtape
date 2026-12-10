@@ -60,16 +60,16 @@ Open **Memory** on the hub and turn on **Dreaming** (requires a verified passkey
   - **Daily** — every 24 hours.
   - **Weekly** — every 7 days.
   - **Every N sessions** — triggers by local session count (`1`–`500`), counting both top-level and subagent transcripts across Claude Code, Codex, Pi, Antigravity CLI, and Antigravity / T3 using file timestamps only (never reading transcript contents).
-  - **Manual only** — installs the built-in `dream` skill without automatic background runs.
+  - **Manual only** — disables automatic background runs while keeping the `dream` policy saved for manual `mxtp dream run` passes.
 - **Light vs. Deep passes:** Routine runs execute a **Light** pass (last 7–14 days of agent transcripts, pending proposals, and outside notes). Every 30 days by default (`deep_interval_days`, configurable `1`–`365`), Mixtape automatically recommends a **Deep** pass that audits the full store across global (`memory/*.md`), host (`memory/hosts/<host>/*.md`), and project (`memory/projects/<project>/*.md`) tiers.
 - **Machine & agent assignment:** Pick one paired machine and one allowlisted headless CLI agent (`claude-code`, `codex`, `opencode`, `antigravity`, `gemini`, or `pi`). After a normal `mxtp` sync pass succeeds on that machine, `mxtp` checks whether a pass is due and spawns a detached background pass protected by an exclusive lock (`dream.lock`) and a 60-minute failure backoff (`dream-last-attempt`). Summaries are secret-masked and posted to `POST /api/dream/report`. Headless runs fail closed (preserving backoff without advancing the last-dream timestamp) if an agent exits `0` without producing a summary or hits a headless permission denial.
 - **Antigravity headless permissions:** When running `antigravity` (`agy`), `mxtp` passes a session-only `--settings` JSON allowlist granting only the read-only `mixtape` MCP tools plus `upsert_memory` and `bring_in` (never `mcp(mixtape/*)` or skill/instruction/secret write tools), preserving any existing `permissions` rules from `~/.gemini/antigravity-cli/settings.json` without modifying it on disk.
 
 ### Built-in `dream` skill (and overriding it)
 
-While Dreaming is enabled, `mxtp` materializes a generalized read-only `dream` skill at `~/.local/share/mixtape/builtin-skills/dream/SKILL.md` (`0444`) and links it into your harnesses so any agent can run a consolidation pass on demand. When Dreaming is turned off, `mxtp` removes the built-in skill cleanly.
+Every paired machine automatically receives the read-only built-in `dream` skill at `~/.local/share/mixtape/builtin-skills/dream/SKILL.md` (`0444`) alongside the built-in `mixtape` skill, so any agent can run a memory consolidation pass on demand even before automatic background dreaming is turned on in **Memory → Dreaming**.
 
-If you keep your own `skills/dream/SKILL.md` in your knowledge repo, **your skill always wins** and the built-in copy is not installed.
+If you keep your own `skills/dream/SKILL.md` in your knowledge repo, **your skill always wins** and the built-in copy is not installed; you can also toggle `dream` per agent in `mixtape/placements.toml`. Automatic background dreaming still stays off until you explicitly enable it in **Memory → Dreaming** (`mixtape/dream.toml`).
 
 ### Running Dreaming from the CLI
 

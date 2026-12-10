@@ -1490,8 +1490,6 @@ struct MachinesPage {
     t3_tip: Option<views::T3OverlayTip>,
     /// The machine whose inline forget confirmation is open (empty when none).
     confirm_forget: String,
-    /// The hub has mxtp builds to hand out; without them there is no install command.
-    builds: bool,
 }
 
 /// The machine ledgers alone, polled by the Machines page.
@@ -1501,7 +1499,6 @@ struct MachinesList {
     page: Page,
     machines: Vec<views::Machine>,
     confirm_forget: String,
-    builds: bool,
 }
 
 /// Extra state rendered on `/machines` after a form post.
@@ -1759,7 +1756,11 @@ async fn skills(
         .map_or_else(Vec::new, |w| w.clients.list());
     views::annotate_skill_skips(&mut v, &clients, &s.hub);
     let mut page = s.page_scoped(&headers, "/skills", "Skills", &snap, &scope, true);
-    page.totals = views::plural(v.total, "skill", "skills");
+    page.totals = if v.total == 0 && !v.builtins.is_empty() {
+        views::plural(v.builtins.len(), "built-in skill", "built-in skills")
+    } else {
+        views::plural(v.total, "skill", "skills")
+    };
     q.apply(&mut page, &s);
     let outside = import::skills_outside(&snap, &scope, &q.q);
     let place_scope = scope.as_scope();
@@ -2026,7 +2027,6 @@ async fn machines_list(
         page,
         machines,
         confirm_forget: String::new(),
-        builds: has_builds(&s),
     })
 }
 
@@ -2122,7 +2122,6 @@ pub(crate) async fn machines_page(
         pair_qr_svg: view.pair_qr_svg,
         t3_tip,
         confirm_forget,
-        builds: has_builds(s),
     })
 }
 

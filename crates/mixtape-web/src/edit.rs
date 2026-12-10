@@ -873,7 +873,7 @@ pub(crate) async fn signin_finish(
             pending,
             bind,
             next,
-        }) => match sign_in_with_sync(&s, w, &pending, &bind, &req.credential) {
+        }) => match sign_in_with_sync(&s, w, &pending, &bind, &req.credential).await {
             Ok(key) => (key, next),
             Err(refused) => return Ok(*refused),
         },
@@ -899,10 +899,14 @@ pub(crate) async fn signin_finish(
 /// The sign-in tap that also signs the background sync delegation: checks the assertion
 /// with `mixtape-verify` exactly as a machine checks a delegation (one of the owner's keys,
 /// this hub's origin and relying party, user present and verified, over the delegation's
-/// fresh single-use challenge), then turns background sync on and sends what waits, in the
-/// background. A delegation that checked out but couldn't be saved doesn't stop the
-/// sign-in: Home then offers the check again.
-fn sign_in_with_sync(
+/// fresh single-use challenge), then turns background sync on and sends what waits.
+///
+/// For a brand-new hub with no update stored yet (`w.releases.latest().is_none()`), Update #1
+/// is awaited inline before returning so an immediate `mxtp run` never races into
+/// `Fetched::Nothing`; subsequent auto-releases run in the background as before.
+/// A delegation that checked out but couldn't be saved doesn't stop the sign-in: Home then
+/// offers the check again.
+async fn sign_in_with_sync(
     s: &AppState,
     w: &Arc<Writer>,
     pending: &str,
@@ -923,10 +927,14 @@ fn sign_in_with_sync(
     {
         Ok(crate::delegation::Activated::On { .. }) => {
             s.ui_events.bump();
-            let state = s.clone();
-            tokio::spawn(async move {
-                crate::distribute::try_auto_release(&state).await;
-            });
+            if w.releases.latest().is_none() {
+                crate::distribute::try_auto_release(s).await;
+            } else {
+                let state = s.clone();
+                tokio::spawn(async move {
+                    crate::distribute::try_auto_release(&state).await;
+                });
+            }
         }
         Ok(crate::delegation::Activated::StillPaused) => {}
         Err(crate::delegation::Finish::Expired) => {

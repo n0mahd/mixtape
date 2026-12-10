@@ -13,6 +13,7 @@
   var t3JustEnabled = false;
   var linuxBusy = false;
   var syncBusy = false;
+  var connectBusy = false;
   var themeBusy = {};
 
   function $(id) { return document.getElementById(id); }
@@ -365,9 +366,12 @@
     show($("tm-t3-hint"), on && t3JustEnabled);
 
     var btn = $("tm-t3-toggle");
+    var unpaired = s.paired === false;
+    show($("tm-t3-pair-hint"), unpaired);
     if (btn) {
       btn.className = on ? "button-plain" : "button-ink";
-      btn.disabled = !s.mxtp_found || t3Busy;
+      btn.disabled = unpaired || !s.mxtp_found || t3Busy;
+      btn.title = unpaired ? "Connect this machine first" : "";
       if (!t3Busy) text(btn, on ? "Turn off" : "Add Mixtape to T3 Code");
     }
   }
@@ -407,6 +411,15 @@
       show(pill, true);
     }
 
+    var unpaired = s.paired === false;
+    show($("tm-unpaired-banner"), unpaired);
+    var connectBtn = $("tm-connect-local");
+    if (connectBtn) {
+      connectBtn.disabled = connectBusy;
+      if (!connectBusy) text(connectBtn, "Connect this machine");
+    }
+    if (!unpaired) setFeedback($("tm-unpaired-feedback"), null, false);
+
     // 1. Attention
     var problems = Array.isArray(s.problems) ? s.problems : [];
     var probList = $("tm-problems");
@@ -437,20 +450,24 @@
     // 2. Browser sign-ins
     var c = s.cookies || { source: false };
     setBadge($("tm-cookies-pill"), c.source ? "Sharing" : "Off", c.source ? "badge-ok" : "tm-badge-muted");
+    show($("tm-cookies-pair-hint"), unpaired);
     var toggle = $("tm-cookie-toggle");
     if (toggle) {
       toggle.setAttribute("aria-checked", c.source ? "true" : "false");
-      toggle.disabled = !s.mxtp_found || cookieBusy;
+      toggle.disabled = unpaired || !s.mxtp_found || cookieBusy;
+      toggle.title = unpaired ? "Connect this machine first" : "";
     }
     if (!cookieBusy) text($("tm-cookie-state"), c.source ? "Sharing" : "Off");
     var launchBtn = $("tm-cookies-launch");
     var syncCookiesBtn = $("tm-cookies-sync");
     if (launchBtn) {
-      launchBtn.disabled = !s.mxtp_found || cookieBusy;
+      launchBtn.disabled = unpaired || !s.mxtp_found || cookieBusy;
+      launchBtn.title = unpaired ? "Connect this machine first" : "";
       if (!cookieBusy) text(launchBtn, "Open synced browser");
     }
     if (syncCookiesBtn) {
-      syncCookiesBtn.disabled = !s.mxtp_found || cookieBusy;
+      syncCookiesBtn.disabled = unpaired || !s.mxtp_found || cookieBusy;
+      syncCookiesBtn.title = unpaired ? "Connect this machine first" : "";
       if (!cookieBusy) text(syncCookiesBtn, "Sync sign-ins");
     }
 
@@ -476,13 +493,18 @@
     text($("tm-sync-version"), s.mxtp_version ? s.mxtp_version.replace(/^mxtp\s+/, "") : (s.mxtp_found ? "—" : "Not installed"));
 
     var isSyncing = syncBusy || s.led === "syncing";
+    show($("tm-sync-pair-hint"), unpaired);
     var syncBtn = $("tm-sync-now");
     if (syncBtn) {
-      syncBtn.disabled = isSyncing || !s.mxtp_found;
+      syncBtn.disabled = unpaired || isSyncing || !s.mxtp_found;
+      syncBtn.title = unpaired ? "Connect this machine first" : "";
       text(syncBtn, isSyncing ? "Syncing…" : "Sync now");
     }
     var cliBtn = $("tm-cli-status");
-    if (cliBtn) cliBtn.disabled = !s.mxtp_found;
+    if (cliBtn) {
+      cliBtn.disabled = unpaired || !s.mxtp_found;
+      cliBtn.title = unpaired ? "Connect this machine first" : "";
+    }
 
     // 7. Detected agents
     var agents = Array.isArray(s.agents) ? s.agents : [];
@@ -532,10 +554,55 @@
   }
 
   function wireActions() {
+    var connectBtn = $("tm-connect-local");
+    if (connectBtn) {
+      connectBtn.addEventListener("click", function () {
+        if (connectBusy) return;
+        var invokeConnect = null;
+        if (desktop && typeof desktop.invoke === "function") {
+          invokeConnect = function () { return desktop.invoke("connect_local_hub"); };
+        } else if (desktop && typeof desktop.connectLocalHub === "function") {
+          invokeConnect = function () { return desktop.connectLocalHub(); };
+        }
+        if (!invokeConnect) {
+          setFeedback(
+            $("tm-unpaired-feedback"),
+            "Update Mixtape Desktop or run `mxtp hub pair-local` in a terminal to connect this machine.",
+            true
+          );
+          return;
+        }
+        connectBusy = true;
+        connectBtn.disabled = true;
+        text(connectBtn, "Connecting…");
+        setFeedback($("tm-unpaired-feedback"), null, false);
+        Promise.resolve().then(invokeConnect).then(function (r) {
+          if (r && r.ok === false) {
+            setFeedback(
+              $("tm-unpaired-feedback"),
+              (r.text && String(r.text).trim()) || "Couldn't connect this machine yet.",
+              true
+            );
+          } else {
+            setFeedback(
+              $("tm-unpaired-feedback"),
+              (r && r.text && String(r.text).trim()) || "Connected this machine to your Mixtape hub.",
+              false
+            );
+          }
+        }, function (e) {
+          setFeedback($("tm-unpaired-feedback"), errorText(e), true);
+        }).then(function () {
+          connectBusy = false;
+          return refresh();
+        });
+      });
+    }
+
     var cookieToggle = $("tm-cookie-toggle");
     if (cookieToggle) {
       cookieToggle.addEventListener("click", function () {
-        if (cookieBusy || !status) return;
+        if (cookieBusy || !status || status.paired === false) return;
         var targetOn = !(status.cookies && status.cookies.source);
         cookieBusy = true;
         text($("tm-cookie-state"), targetOn ? "Enabling…" : "Turning off…");
@@ -568,7 +635,7 @@
     var launchBtn = $("tm-cookies-launch");
     if (launchBtn) {
       launchBtn.addEventListener("click", function () {
-        if (cookieBusy) return;
+        if (cookieBusy || (status && status.paired === false)) return;
         cookieBusy = true;
         text(launchBtn, "Opening…");
         setFeedback($("tm-cookies-feedback"), null, false);
@@ -594,7 +661,7 @@
     var syncCookiesBtn = $("tm-cookies-sync");
     if (syncCookiesBtn) {
       syncCookiesBtn.addEventListener("click", function () {
-        if (cookieBusy) return;
+        if (cookieBusy || (status && status.paired === false)) return;
         cookieBusy = true;
         text(syncCookiesBtn, "Syncing…");
         setFeedback($("tm-cookies-feedback"), null, false);
@@ -619,7 +686,7 @@
     var t3Btn = $("tm-t3-toggle");
     if (t3Btn) {
       t3Btn.addEventListener("click", function () {
-        if (t3Busy || !status || !status.t3_overlay) return;
+        if (t3Busy || !status || status.paired === false || !status.t3_overlay) return;
         var targetOn = !isT3OverlayOn(status.t3_overlay);
         t3Busy = true;
         text(t3Btn, targetOn ? "Adding to T3 Code…" : "Turning off…");
@@ -664,7 +731,7 @@
     var syncBtn = $("tm-sync-now");
     if (syncBtn) {
       syncBtn.addEventListener("click", function () {
-        if (syncBusy) return;
+        if (syncBusy || (status && status.paired === false)) return;
         syncBusy = true;
         syncBtn.disabled = true;
         text(syncBtn, "Syncing…");
@@ -683,6 +750,7 @@
     var cliBtn = $("tm-cli-status");
     if (cliBtn) {
       cliBtn.addEventListener("click", function () {
+        if (status && status.paired === false) return;
         cliBtn.disabled = true;
         text($("tm-cli-output"), "Asking the hub…");
         show($("tm-cli-output-wrap"), true);
@@ -692,7 +760,7 @@
         }, function (e) {
           showToast(errorText(e));
         }).then(function () {
-          cliBtn.disabled = !(status && status.mxtp_found);
+          cliBtn.disabled = !(status && status.mxtp_found && status.paired !== false);
         });
       });
     }

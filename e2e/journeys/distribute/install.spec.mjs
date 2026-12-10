@@ -1,5 +1,6 @@
 // The one-line install (`curl <hub>/install | sh -s -- <code>`):
-// 1. With no builds on the hub (decision 0041), /install, Machines and pair-code all refuse.
+// 1. With no builds in dist/, /install refuses cleanly, while Machines and pair-code still issue
+//    pairing codes for Mixtape Desktop, iPhone QR, and `mxtp pair`.
 // 2. With only another architecture's build, the script refuses cleanly without spending the code.
 // 3. A tampered binary download fails SHA-256 verification and leaves the machine/code untouched.
 // 4. With the genuine debug build, the script verifies checksums, installs, pairs, runs the
@@ -38,7 +39,7 @@ function expectNothingInstalled(m) {
   }
 }
 
-test("with no build, /install, Add a machine and pair-code all say how to add one", async ({ owner, world }) => {
+test("with no build, /install refuses while Add a machine and pair-code still issue pairing codes", async ({ owner, world }) => {
   const res = await fetch(`${world.url}/install`);
   expect(res.status).toBe(200);
   const script = await res.text();
@@ -51,13 +52,23 @@ test("with no build, /install, Add a machine and pair-code all say how to add on
   }
   expect(ran?.status, "the script exits 1").toBe(1);
   expect(`${ran?.stdout}${ran?.stderr}`).toContain(NO_BUILDS);
-  expect(() => hubCli(world, "pair-code")).toThrow(/No mxtp builds on this hub yet/);
+
+  const cliOut = hubCli(world, "pair-code");
+  expect(cliOut).toContain("mxtp pair ");
+  expect(cliOut).toContain(NO_BUILDS);
 
   await owner.goto("/machines");
-  await expect(owner.getByText("No client updates built on this hub yet.")).toBeVisible();
-  await expect(owner.getByRole("button", { name: "Add a machine" })).toHaveCount(0);
-  await expect(owner.locator("pre.ink-block")).toHaveCount(0);
-  await shot(owner, "no build: no pairing code");
+  const addBtn = owner.getByRole("button", { name: "Add a machine" });
+  await expect(addBtn).toBeVisible();
+  await addBtn.click();
+  await expect(owner.locator("[data-pair-code]")).toBeVisible();
+  await expect(owner.locator("[data-pair-hub]")).toHaveText(world.url);
+  await expect(owner.locator("details.other-ways")).toHaveCount(0);
+  const terminal = owner.locator("details.pair-terminal");
+  await terminal.locator("summary").click();
+  await expect(terminal.locator("pre.ink-block")).toContainText(`mxtp pair ${world.url} `);
+  await expect(terminal).toContainText("dist/");
+  await shot(owner, "no build: pairing code works, curl install scoped");
 });
 
 test("other-arch-only hub refuses without spending the code; tampered download is refused by SHA-256", async ({ owner, world }) => {

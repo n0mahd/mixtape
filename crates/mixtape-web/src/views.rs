@@ -1034,9 +1034,28 @@ impl SkillSection {
     }
 }
 
+/// A built-in skill shipped automatically by `mxtp` unless overridden in `~/Knowledge/skills/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltinSkillRow {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+const BUILTIN_SKILLS: [BuiltinSkillRow; 2] = [
+    BuiltinSkillRow {
+        name: "mixtape",
+        description: "Manage skills, instructions, memory, hooks, and MCP servers on your Mixtape hub.",
+    },
+    BuiltinSkillRow {
+        name: "dream",
+        description: "Consolidate memories and harvest corrections across agent sessions.",
+    },
+];
+
 #[derive(Debug)]
 pub struct SkillsList {
     pub sections: Vec<SkillSection>,
+    pub builtins: Vec<BuiltinSkillRow>,
     pub total: usize,
     pub q: String,
     /// Only rows that need attention are shown.
@@ -1278,6 +1297,21 @@ fn project_section(
     }
 }
 
+fn builtin_skills(snap: &Snapshot, q: &str) -> Vec<BuiltinSkillRow> {
+    BUILTIN_SKILLS
+        .iter()
+        .filter(|b| {
+            !snap
+                .catalog
+                .skills
+                .iter()
+                .any(|s| s.home.scope() == Scope::Global && s.name.as_str() == b.name)
+        })
+        .filter(|b| matches(q, &[b.name, b.description]))
+        .cloned()
+        .collect()
+}
+
 #[must_use]
 pub fn skills(snap: &Snapshot, scope: &ViewScope, q: &str) -> SkillsList {
     let present = present_agents(snap);
@@ -1359,8 +1393,10 @@ pub fn skills(snap: &Snapshot, scope: &ViewScope, q: &str) -> SkillsList {
     for s in &mut sections {
         s.rows.retain(|r| matches(q, &[&r.name, &r.description]));
     }
+    let builtins = builtin_skills(snap, q);
     SkillsList {
         sections,
+        builtins,
         total,
         q: q.to_owned(),
         attention: false,
@@ -1390,6 +1426,9 @@ pub fn skills_library(
     let mut list = skills(snap, scope, q);
     list.attention_count = crate::library::decorate(snap, &mut list.sections, attention);
     list.attention = attention;
+    if attention {
+        list.builtins.clear();
+    }
     list.select = select;
     let mut agents = vec![Choice {
         value: String::new(),
@@ -4538,6 +4577,7 @@ mod tests {
                 notice: None,
                 groups: Vec::new(),
             }],
+            builtins: Vec::new(),
             total: 1,
             q: String::new(),
             attention: true,
@@ -5234,5 +5274,73 @@ mod tests {
                 .unwrap();
         }
         assert!(super::t3_overlay_tip(&store.list()).is_none());
+    }
+
+    #[test]
+    fn builtin_skills_show_on_fresh_hub_and_yield_to_owner_overrides() {
+        let mut catalog = mixtape_core::catalog::Catalog::default();
+        let make_snap = |cat: &mixtape_core::catalog::Catalog| crate::Snapshot {
+            catalog: std::sync::Arc::new(cat.clone()),
+            harnesses: Vec::new(),
+            projects: Vec::new(),
+            library: crate::library::Index::default(),
+            outside: mixtape_fs::outside::Outside::default(),
+            delivered: true,
+            dismissed_flags: BTreeSet::new(),
+        };
+        let snap = make_snap(&catalog);
+        let list = super::skills_library(&snap, &super::ViewScope::Global, "", false, false);
+        let names: Vec<&str> = list.builtins.iter().map(|b| b.name).collect();
+        assert_eq!(names, vec!["mixtape", "dream"]);
+
+        // Search filters built-in skills by name and description.
+        let filtered = super::skills_library(
+            &snap,
+            &super::ViewScope::Global,
+            "consolidate",
+            false,
+            false,
+        );
+        assert_eq!(
+            filtered.builtins.iter().map(|b| b.name).collect::<Vec<_>>(),
+            vec!["dream"]
+        );
+
+        // Needs-attention filter hides built-in skills.
+        let attn = super::skills_library(&snap, &super::ViewScope::Global, "", true, false);
+        assert_eq!(attn.builtins, Vec::<super::BuiltinSkillRow>::new());
+
+        // Overriding `dream` in Global skills hides the built-in `dream` row while keeping `mixtape`.
+        catalog.skills.push(mixtape_core::catalog::Skill {
+            name: mixtape_core::kernel::Slug::new("dream").unwrap(),
+            home: mixtape_core::catalog::SkillHome::Private,
+            description: "Custom dream".to_owned(),
+            declared_name: None,
+            path: "skills/dream/SKILL.md".to_owned(),
+            files: Vec::new(),
+            executables: Vec::new(),
+            requires: Vec::new(),
+            skipped: None,
+            body: mixtape_core::untrusted::Untrusted::new(mixtape_core::untrusted::Markdown(
+                String::new(),
+            )),
+            flags: Vec::new(),
+        });
+        let overridden_snap = make_snap(&catalog);
+        let overridden = super::skills_library(
+            &overridden_snap,
+            &super::ViewScope::Global,
+            "",
+            false,
+            false,
+        );
+        assert_eq!(
+            overridden
+                .builtins
+                .iter()
+                .map(|b| b.name)
+                .collect::<Vec<_>>(),
+            vec!["mixtape"]
+        );
     }
 }

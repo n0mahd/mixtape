@@ -13,7 +13,7 @@ Every machine and user account whose agents Mixtape should manage runs `mxtp` â€
 - **OS & CPU:** Linux (`x86_64` or `aarch64`) with systemd user services, or macOS (Apple silicon or Intel).
 - **Tailscale:** on your tailnet and signed in as a login in the hub's `allowed_logins` (tagged Tailscale devices have no user login and receive `403`).
 - **`git`** installed. Machines fetch pinned file trees directly from the hub, so they do not need git credentials for your knowledge repo unless you share memory via git directly.
-- **Matching build on the hub:** `<state_dir>/dist/mxtp-<os>-<cpu>` present on the hub (done automatically by `deploy/get.sh`).
+- **Matching build on the hub (optional, only for `curl <hub>/install | sh`):** `<state_dir>/dist/mxtp-<os>-<cpu>` is only needed for the hub's one-line shell installer (populated automatically by `deploy/get.sh`). Pairing via **Mixtape Desktop**, **iPhone QR**, `mxtp pair`, or `mxtp hub pair-local` works out of the box even with an empty `dist/` folder.
 
 ## Ways to pair a machine
 
@@ -26,22 +26,32 @@ Sign in to the hub, open **Machines**, and press **Add a machine**:
 
 Codes work once and expire after 15 minutes (letter case and dashes do not matter).
 
-### 2. Terminal or headless server
+### 2. Pairing the hub's own machine locally (`mxtp hub pair-local`)
 
-Open **Terminal or headless server** inside the **Add a machine** card and run the one-step pairing command on the target machine:
+If you run agents on the same Mac or Linux machine that hosts your local hub, enroll your first passkey and then pair that machine over HTTP against the running hub with one idempotent command:
+
+```sh
+mxtp hub pair-local
+```
+
+This issues a single-use pairing code and completes normal HTTP pairing (`/api/pair` and `/api/gateway/token`) without touching `dist/` builds. Pass `--config <path>` for a custom `hub.toml` or `--force` to replace an existing pairing.
+
+### 3. Terminal or headless server
+
+Open **Terminal or headless server** inside the **Add a machine** card and run the one-step pairing command on the target machine (when `dist/` holds builds):
 
 ```sh
 curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D
 ```
 
-Or install the `mxtp` binary first from anywhere with the universal installer, then pair it with your one-time code:
+Or install the `mxtp` binary first from anywhere with the universal installer, then pair it with your one-time code (works even when the hub has no builds in `dist/`):
 
 ```sh
 curl -fsSL https://mxtp.dev/install.sh | sh
 mxtp pair https://hub.example.ts.net:7443 K7QF-9XMR2D
 ```
 
-### 3. Over SSH from another computer
+### 4. Over SSH from another computer
 
 Open **Other ways** beneath the **Add a machine** card to copy the SSH command:
 
@@ -51,7 +61,7 @@ ssh you@laptop 'curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7
 
 Keep the single quotes so the pipeline executes on the remote machine.
 
-### 4. One-command remote install with `mxtp machines add`
+### 5. One-command remote install with `mxtp machines add`
 
 On a workstation where you have saved a CLI token (`mxtp login <hub-url>`), run:
 

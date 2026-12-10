@@ -282,11 +282,7 @@ pub(crate) fn expand(home: &Path, p: &str) -> PathBuf {
 }
 
 fn hostname() -> String {
-    std::fs::read_to_string("/etc/hostname")
-        .map(|s| s.trim().to_owned())
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "hub".to_owned())
+    mixtape_fs::machine_hostname()
 }
 
 pub(crate) fn fail(msg: impl std::fmt::Display) -> ! {
@@ -373,13 +369,96 @@ fn default_state_dir(
 const USAGE: &str = "usage: mxtp hub [serve]                    serve the hub (Tailscale or standalone passkey mode)
        mxtp hub init [options]             initialize hub.toml and starter ~/Knowledge (zero-TOML setup)
        mxtp hub setup                      print a one-time link (and QR code) to add a passkey
-       mxtp hub pair-code                  print a one-time command that installs and pairs mxtp
+       mxtp hub pair-local [--config <path>] [--force]
+                                           pair this machine with its own running local hub over HTTP
+       mxtp hub pair-code                  print a one-time pairing code and command for another machine
        mxtp hub token <name>               create a CLI token for managing machines remotely
        mxtp relay [options]                run the self-hostable reverse-tunnel relay server
 
 Auth modes in hub.toml:
   auth = \"tailscale\"  (default) Unix socket behind `tailscale serve` with `allowed_logins`
   auth = \"passkey\"    Standalone TCP/socket listener with fail-closed passkey auth (no Tailscale)";
+
+/// Metadata loaded from `hub.toml` and `<state_dir>` for `mxtp hub pair-local`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalPairContext {
+    pub origin: String,
+    pub hub_name: String,
+    pub state_dir: PathBuf,
+    pub has_owner_keys: bool,
+}
+
+/// Loads `hub.toml` (from `config_override`, `MIXTAPE_HUB_CONFIG`, or `~/.config/mixtape/hub.toml`)
+/// and inspects `<state_dir>/passkeys.json` read-only for `mxtp hub pair-local`.
+///
+/// # Errors
+/// If the config cannot be read or parsed, or `public_url` is unset or invalid.
+pub fn load_local_pair_context(
+    home: &Path,
+    config_override: Option<&Path>,
+) -> Result<LocalPairContext, String> {
+    let path = config_override.map_or_else(|| config_path(home), Path::to_path_buf);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("can't read {}: {e}", path.display()))?;
+    let config: Config =
+        toml::from_str(&text).map_err(|e| format!("{} isn't valid: {e}", path.display()))?;
+    let raw_url = config.public_url.as_deref().ok_or_else(|| {
+        "public_url isn't set in hub.toml, so machines can't pair with this hub".to_owned()
+    })?;
+    let parsed = mixtape_signer::Url::parse(raw_url)
+        .map_err(|e| format!("public_url isn't a valid address: {e}"))?;
+    let origin = parsed.origin().ascii_serialization();
+    let hub_name = config.hub_name.clone().unwrap_or_else(hostname);
+    let state = state_dir(home, &config);
+    let passkeys_path = state.join("passkeys.json");
+    let has_owner_keys = if passkeys_path.is_file() {
+        mixtape_signer::Signer::open(&parsed, &state).is_ok_and(|s| s.has_keys())
+    } else {
+        false
+    };
+    Ok(LocalPairContext {
+        origin,
+        hub_name,
+        state_dir: state,
+        has_owner_keys,
+    })
+}
+
+/// Read-only check of whether `client_id` is still an active (non-revoked) paired client in
+/// `<state_dir>/clients.json` (and not revoked in `<state_dir>/gateway-tokens.json`).
+/// Never writes to either file.
+#[must_use]
+pub fn client_is_active(state_dir: &Path, client_id: &str) -> bool {
+    let Ok(clients_bytes) = std::fs::read(state_dir.join("clients.json")) else {
+        return false;
+    };
+    let Ok(clients) = serde_json::from_slice::<Vec<mixtape_web::clients::Client>>(&clients_bytes)
+    else {
+        return false;
+    };
+    if !clients.iter().any(|c| c.id == client_id) {
+        return false;
+    }
+    let gw_path = state_dir.join("gateway-tokens.json");
+    if let Ok(gw_bytes) = std::fs::read(&gw_path)
+        && let Ok(records) =
+            serde_json::from_slice::<Vec<mixtape_gateway::tokens::Record>>(&gw_bytes)
+        && let Some(rec) = records.iter().find(|r| r.client == client_id)
+    {
+        return rec.active();
+    }
+    true
+}
+
+/// Issues a single-use pairing code in `<state_dir>/pairing.json` without requiring
+/// `dist/` client builds, for `mxtp hub pair-local`.
+///
+/// # Errors
+/// If `pairing.json` cannot be written.
+pub fn issue_local_pairing_code(state_dir: &Path) -> Result<String, String> {
+    mixtape_signer::setup::issue_pairing(state_dir, mixtape_web::install::PAIRING_TTL)
+        .map_err(|e| format!("can't write the pairing code: {e}"))
+}
 
 /// The hub's public origin from `public_url`.
 fn public_origin(config: &Config) -> String {
@@ -392,16 +471,14 @@ fn public_origin(config: &Config) -> String {
         .ascii_serialization()
 }
 
-/// The hub's origin and a fresh pairing code, for `pair-code`.
-fn pairing(home: &Path, config: &Config) -> (String, String) {
+/// The hub's origin, a fresh pairing code, and whether `dist/` holds client builds.
+fn pairing(home: &Path, config: &Config) -> (String, String, bool) {
     let origin = public_origin(config);
     let state = state_dir(home, config);
-    if !mixtape_web::install::has_builds(&state) {
-        fail(mixtape_web::install::NO_BUILDS);
-    }
+    let has_builds = mixtape_web::install::has_builds(&state);
     let code = mixtape_signer::setup::issue_pairing(&state, mixtape_web::install::PAIRING_TTL)
         .unwrap_or_else(|e| fail(format!("can't write the pairing code: {e}")));
-    (origin, code)
+    (origin, code, has_builds)
 }
 
 /// `mixtape-hub token <name>`: creates a revocable CLI token for another workstation.
@@ -415,13 +492,20 @@ fn create_token(home: &Path, config: &Config, name: &str) {
     );
 }
 
-/// `mixtape-hub pair-code`: the command to run on a machine, for copying by hand.
+/// `mixtape-hub pair-code`: a one-time pairing code and command, for copying by hand.
 fn pair_code(home: &Path, config: &Config) {
-    let (origin, code) = pairing(home, config);
-    let cmd = mixtape_web::install::install_command(&origin, &code);
-    println!(
-        "On the machine, as the account Mixtape should manage (works once, for 15 minutes):\n\n  {cmd}\n\nOr from another computer:\n\n  ssh you@machine '{cmd}'\n\nOr, from a computer where mxtp has a CLI token (`mixtape-hub token <name>`):\n\n  mxtp machines add you@machine"
-    );
+    let (origin, code, has_builds) = pairing(home, config);
+    if has_builds {
+        let cmd = mixtape_web::install::install_command(&origin, &code);
+        println!(
+            "On the machine, as the account Mixtape should manage (works once, for 15 minutes):\n\n  {cmd}\n\nOr from another computer:\n\n  ssh you@machine '{cmd}'\n\nOr, from a computer where mxtp has a CLI token (`mixtape-hub token <name>`):\n\n  mxtp machines add you@machine"
+        );
+    } else {
+        println!(
+            "Pairing code (works once, for 15 minutes):\n\n  Hub:  {origin}\n  Code: {code}\n\nPaste these into Mixtape Desktop, or run on a machine where mxtp is already installed:\n\n  mxtp pair {origin} {code}\n\nNote: {} (Only needed for `curl {origin}/install | sh`.)",
+            mixtape_web::install::NO_BUILDS
+        );
+    }
 }
 
 /// `mixtape-hub setup`: a one-time link to add a passkey, for first setup or lost passkeys.

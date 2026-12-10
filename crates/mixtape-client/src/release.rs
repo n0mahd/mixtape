@@ -20,8 +20,12 @@ pub struct Checked {
 /// The hub's origin (`scheme://host[:port]`) and its passkey relying-party id (the
 /// host).
 ///
+/// Accepts `https://...` for any host and `http://` only for loopback (`localhost`,
+/// `127.0.0.1`, `[::1]`) so local hubs work cleanly while non-localhost plaintext HTTP
+/// stays rejected.
+///
 /// # Errors
-/// Unless `hub` is an `https://` or `http://` URL with a host.
+/// Unless `hub` is an `https://` URL (or loopback `http://` URL) with a host.
 pub fn origin_and_rp(hub: &str) -> Result<(String, String), String> {
     let bad = || format!("{hub:?} isn't a hub address like https://mixtape.example.ts.net");
     let (scheme, rest) = hub.split_once("://").ok_or_else(bad)?;
@@ -41,6 +45,11 @@ pub fn origin_and_rp(hub: &str) -> Result<(String, String), String> {
     };
     if host.is_empty() {
         return Err(bad());
+    }
+    if scheme == "http" && !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        return Err(format!(
+            "{hub:?} uses plaintext http:// for a non-localhost host; use https:// (or http://localhost:<port> for a local hub)"
+        ));
     }
     Ok((format!("{scheme}://{authority}"), host))
 }
@@ -185,7 +194,26 @@ mod tests {
             origin_and_rp("https://h.example:8443").unwrap(),
             ("https://h.example:8443".to_owned(), "h.example".to_owned())
         );
-        for bad in ["mixtape.example", "ftp://x", "https://", "https://u@h"] {
+        assert_eq!(
+            origin_and_rp("http://localhost:7443/").unwrap(),
+            ("http://localhost:7443".to_owned(), "localhost".to_owned())
+        );
+        assert_eq!(
+            origin_and_rp("http://127.0.0.1:7443").unwrap(),
+            ("http://127.0.0.1:7443".to_owned(), "127.0.0.1".to_owned())
+        );
+        assert_eq!(
+            origin_and_rp("http://[::1]:7443").unwrap(),
+            ("http://[::1]:7443".to_owned(), "::1".to_owned())
+        );
+        for bad in [
+            "mixtape.example",
+            "ftp://x",
+            "https://",
+            "https://u@h",
+            "http://example.com",
+            "http://hub.example.ts.net:7443",
+        ] {
             assert!(origin_and_rp(bad).is_err(), "{bad}");
         }
     }

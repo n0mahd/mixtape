@@ -486,7 +486,7 @@ Every machine and user account whose agents Mixtape should manage runs `mxtp` �
 - **OS & CPU:** Linux (`x86_64` or `aarch64`) with systemd user services, or macOS (Apple silicon or Intel).
 - **Tailscale:** on your tailnet and signed in as a login in the hub's `allowed_logins` (tagged Tailscale devices have no user login and receive `403`).
 - **`git`** installed. Machines fetch pinned file trees directly from the hub, so they do not need git credentials for your knowledge repo unless you share memory via git directly.
-- **Matching build on the hub:** `<state_dir>/dist/mxtp-<os>-<cpu>` present on the hub (done automatically by `deploy/get.sh`).
+- **Matching build on the hub (optional, only for `curl <hub>/install | sh`):** `<state_dir>/dist/mxtp-<os>-<cpu>` is only needed for the hub's one-line shell installer (populated automatically by `deploy/get.sh`). Pairing via **Mixtape Desktop**, **iPhone QR**, `mxtp pair`, or `mxtp hub pair-local` works out of the box even with an empty `dist/` folder.
 
 ## Ways to pair a machine
 
@@ -499,22 +499,32 @@ Sign in to the hub, open **Machines**, and press **Add a machine**:
 
 Codes work once and expire after 15 minutes (letter case and dashes do not matter).
 
-### 2. Terminal or headless server
+### 2. Pairing the hub's own machine locally (`mxtp hub pair-local`)
 
-Open **Terminal or headless server** inside the **Add a machine** card and run the one-step pairing command on the target machine:
+If you run agents on the same Mac or Linux machine that hosts your local hub, enroll your first passkey and then pair that machine over HTTP against the running hub with one idempotent command:
+
+```sh
+mxtp hub pair-local
+```
+
+This issues a single-use pairing code and completes normal HTTP pairing (`/api/pair` and `/api/gateway/token`) without touching `dist/` builds. Pass `--config <path>` for a custom `hub.toml` or `--force` to replace an existing pairing.
+
+### 3. Terminal or headless server
+
+Open **Terminal or headless server** inside the **Add a machine** card and run the one-step pairing command on the target machine (when `dist/` holds builds):
 
 ```sh
 curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7QF-9XMR2D
 ```
 
-Or install the `mxtp` binary first from anywhere with the universal installer, then pair it with your one-time code:
+Or install the `mxtp` binary first from anywhere with the universal installer, then pair it with your one-time code (works even when the hub has no builds in `dist/`):
 
 ```sh
 curl -fsSL https://mxtp.dev/install.sh | sh
 mxtp pair https://hub.example.ts.net:7443 K7QF-9XMR2D
 ```
 
-### 3. Over SSH from another computer
+### 4. Over SSH from another computer
 
 Open **Other ways** beneath the **Add a machine** card to copy the SSH command:
 
@@ -524,7 +534,7 @@ ssh you@laptop 'curl -fsSL https://hub.example.ts.net:7443/install | sh -s -- K7
 
 Keep the single quotes so the pipeline executes on the remote machine.
 
-### 4. One-command remote install with `mxtp machines add`
+### 5. One-command remote install with `mxtp machines add`
 
 On a workstation where you have saved a CLI token (`mxtp login <hub-url>`), run:
 
@@ -761,9 +771,14 @@ Mixtape also stores cross-agent subagents and slash commands once in Claude Code
 
 `mxtp` links them directly for harnesses that read Claude Code's format (Claude Code, Grok Build, and Pi for commands) and renders native files into `~/.local/share/mixtape/sources/rendered/` for others (such as Codex `.toml` subagents and OpenCode `.md` subagents). See [Supported Agents & File Paths](/harnesses/#slash-commands-and-subagents) for exact details.
 
-## The built-in `mixtape` skill
+## Built-in `mixtape` and `dream` skills
 
-Every paired machine automatically receives a read-only built-in `mixtape` skill (stored in `~/.local/share/mixtape/builtin-skills/mixtape/SKILL.md` unless you define your own skill named `mixtape`). It teaches every agent on that machine to edit skills, instructions, memory, hooks, and MCP servers through the hub rather than modifying local read-only copies.
+Every paired machine automatically receives two read-only built-in skills under `~/.local/share/mixtape/builtin-skills/` (also listed in the **Built into Mixtape** section on **Skills**):
+
+- **`mixtape`** — teaches agents to edit skills, instructions, memory, hooks, and MCP servers through the hub rather than modifying local read-only copies.
+- **`dream`** — consolidates memories and harvests corrections across agent sessions on demand (automatic scheduled dreaming remains opt-in under **Memory → Dreaming**).
+
+If you define your own Global skill named `mixtape` or `dream` in `~/Knowledge/skills/`, your skill always overrides the built-in copy; `mixtape/placements.toml` also toggles either skill per agent.
 
 ---
 
@@ -902,16 +917,16 @@ Open **Memory** on the hub and turn on **Dreaming** (requires a verified passkey
   - **Daily** — every 24 hours.
   - **Weekly** — every 7 days.
   - **Every N sessions** — triggers by local session count (`1`–`500`), counting both top-level and subagent transcripts across Claude Code, Codex, Pi, Antigravity CLI, and Antigravity / T3 using file timestamps only (never reading transcript contents).
-  - **Manual only** — installs the built-in `dream` skill without automatic background runs.
+  - **Manual only** — disables automatic background runs while keeping the `dream` policy saved for manual `mxtp dream run` passes.
 - **Light vs. Deep passes:** Routine runs execute a **Light** pass (last 7–14 days of agent transcripts, pending proposals, and outside notes). Every 30 days by default (`deep_interval_days`, configurable `1`–`365`), Mixtape automatically recommends a **Deep** pass that audits the full store across global (`memory/*.md`), host (`memory/hosts/<host>/*.md`), and project (`memory/projects/<project>/*.md`) tiers.
 - **Machine & agent assignment:** Pick one paired machine and one allowlisted headless CLI agent (`claude-code`, `codex`, `opencode`, `antigravity`, `gemini`, or `pi`). After a normal `mxtp` sync pass succeeds on that machine, `mxtp` checks whether a pass is due and spawns a detached background pass protected by an exclusive lock (`dream.lock`) and a 60-minute failure backoff (`dream-last-attempt`). Summaries are secret-masked and posted to `POST /api/dream/report`. Headless runs fail closed (preserving backoff without advancing the last-dream timestamp) if an agent exits `0` without producing a summary or hits a headless permission denial.
 - **Antigravity headless permissions:** When running `antigravity` (`agy`), `mxtp` passes a session-only `--settings` JSON allowlist granting only the read-only `mixtape` MCP tools plus `upsert_memory` and `bring_in` (never `mcp(mixtape/*)` or skill/instruction/secret write tools), preserving any existing `permissions` rules from `~/.gemini/antigravity-cli/settings.json` without modifying it on disk.
 
 ### Built-in `dream` skill (and overriding it)
 
-While Dreaming is enabled, `mxtp` materializes a generalized read-only `dream` skill at `~/.local/share/mixtape/builtin-skills/dream/SKILL.md` (`0444`) and links it into your harnesses so any agent can run a consolidation pass on demand. When Dreaming is turned off, `mxtp` removes the built-in skill cleanly.
+Every paired machine automatically receives the read-only built-in `dream` skill at `~/.local/share/mixtape/builtin-skills/dream/SKILL.md` (`0444`) alongside the built-in `mixtape` skill, so any agent can run a memory consolidation pass on demand even before automatic background dreaming is turned on in **Memory → Dreaming**.
 
-If you keep your own `skills/dream/SKILL.md` in your knowledge repo, **your skill always wins** and the built-in copy is not installed.
+If you keep your own `skills/dream/SKILL.md` in your knowledge repo, **your skill always wins** and the built-in copy is not installed; you can also toggle `dream` per agent in `mixtape/placements.toml`. Automatic background dreaming still stays off until you explicitly enable it in **Memory → Dreaming** (`mixtape/dream.toml`).
 
 ### Running Dreaming from the CLI
 
@@ -2205,7 +2220,8 @@ Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_H
 | `mxtp hub [serve]` | Start the hub server (`auth = "tailscale"` Unix socket or `auth = "passkey"` TCP/socket, plus any configured outbound `[tunnel]`). |
 | `mxtp hub init (--public-url <url> \| --local) [options]` | Zero-TOML standalone setup: creates a starter `~/Knowledge` git repo if missing, validates and writes `hub.toml` (`0600`), and optionally configures a Cloudflare or Relay tunnel (`--bind`, `--knowledge`, `--config`, `--state-dir`, `--force`, `--tunnel-cloudflare-token-file`, `--tunnel-cloudflare-token-env`, `--relay-url`, `--relay-subdomain`, `--relay-token-file`). |
 | `mxtp hub setup` | Print a one-time setup link and QR code (valid 15 minutes) to add a passkey or recover from lockout. |
-| `mxtp hub pair-code` | Print a one-time install command to pair a machine. |
+| `mxtp hub pair-local [--config <path>] [--force]` | Pair this machine with its own running local hub over HTTP (requires at least one enrolled passkey; idempotent unless `--force` is passed). |
+| `mxtp hub pair-code` | Print a one-time pairing code and command for another machine (works even when `dist/` has no builds; shows `curl …/install \| sh` when builds are present, or `mxtp pair` otherwise). |
 | `mxtp hub token <name>` | Create a revocable CLI token for remote terminal management. |
 | `mxtp hub keystore list` | List stored MCP secret names (never values). |
 | `mxtp hub keystore set <name>` | Store or replace a secret from stdin or a hidden prompt. |

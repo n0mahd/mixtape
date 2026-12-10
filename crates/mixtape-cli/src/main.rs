@@ -1,7 +1,7 @@
 //! `mxtp`: the single Mixtape binary.
 //!
 //! Runs client commands on every supported OS (`mxtp status`, `mxtp skills`, `mxtp ui`, …)
-//! and hub/relay commands on Linux and macOS (`mxtp hub [serve|init|setup|pair-code|token|keystore]`,
+//! and hub/relay commands on Linux and macOS (`mxtp hub [serve|init|setup|pair-local|pair-code|token|keystore]`,
 //! `mxtp relay`).
 
 use std::process::ExitCode;
@@ -22,7 +22,119 @@ fn dispatch(args: Vec<String>) -> Route {
 }
 
 #[cfg(unix)]
+const PAIR_LOCAL_USAGE: &str = "usage: mxtp hub pair-local [--config <path>] [--force]
+
+Pair this machine with its own running Mixtape hub over HTTP.
+Requires at least one enrolled owner passkey on the hub.
+Re-running is idempotent unless --force is passed.";
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum PairLocalArgs {
+    Help,
+    Run {
+        config: Option<std::path::PathBuf>,
+        force: bool,
+    },
+}
+
+#[cfg(unix)]
+fn parse_pair_local_args(args: &[String]) -> Result<PairLocalArgs, String> {
+    let mut config = None;
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" | "help" => return Ok(PairLocalArgs::Help),
+            "--force" => force = true,
+            "--config" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(format!("--config requires a path\n\n{PAIR_LOCAL_USAGE}"));
+                };
+                config = Some(std::path::PathBuf::from(val));
+                i += 1;
+            }
+            arg if arg.starts_with("--config=") => {
+                let val = arg.trim_start_matches("--config=");
+                if val.is_empty() {
+                    return Err(format!("--config requires a path\n\n{PAIR_LOCAL_USAGE}"));
+                }
+                config = Some(std::path::PathBuf::from(val));
+            }
+            other => {
+                return Err(format!("unknown argument {other:?}\n\n{PAIR_LOCAL_USAGE}"));
+            }
+        }
+        i += 1;
+    }
+    Ok(PairLocalArgs::Run { config, force })
+}
+
+#[cfg(unix)]
+fn run_pair_local(args: &[String]) -> ExitCode {
+    let parsed = match parse_pair_local_args(args) {
+        Ok(PairLocalArgs::Help) => {
+            println!("{PAIR_LOCAL_USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(PairLocalArgs::Run { config, force }) => (config, force),
+        Err(e) => {
+            eprintln!("mxtp hub pair-local: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (config_override, force) = parsed;
+    let Some(home) = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|h| h.is_absolute())
+    else {
+        eprintln!("mxtp hub pair-local: HOME isn't set to an absolute path");
+        return ExitCode::FAILURE;
+    };
+    let ctx = match mixtape_hub::load_local_pair_context(&home, config_override.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("mxtp hub pair-local: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !ctx.has_owner_keys {
+        eprintln!("Enroll your first passkey on the hub before pairing this machine.");
+        return ExitCode::FAILURE;
+    }
+    let normalized_origin = mixtape_client::release::origin_and_rp(&ctx.origin)
+        .map_or_else(|_| ctx.origin.clone(), |(o, _)| o);
+    if !force
+        && let Some(existing) = mixtape_client::entry::existing_pairing(&home)
+        && existing.origin == normalized_origin
+        && existing.has_state
+        && existing.has_gateway_token
+        && mixtape_hub::client_is_active(&ctx.state_dir, &existing.client_id)
+    {
+        println!("Already paired to {} as {}.", ctx.origin, existing.machine);
+        return ExitCode::SUCCESS;
+    }
+    let code = match mixtape_hub::issue_local_pairing_code(&ctx.state_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("mxtp hub pair-local: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match mixtape_client::entry::pair_to_local_hub(&home, &ctx.origin, &code, &ctx.hub_name) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("mxtp hub pair-local: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(unix)]
 fn run_hub(args: &[String]) -> ExitCode {
+    if args.first().map(String::as_str) == Some("pair-local") {
+        return run_pair_local(&args[1..]);
+    }
     mixtape_hub::run(args);
     ExitCode::SUCCESS
 }

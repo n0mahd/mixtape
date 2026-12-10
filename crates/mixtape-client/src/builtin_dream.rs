@@ -1,14 +1,12 @@
-//! Built-in `dream` skill carried by `mxtp` while Memory Dreaming is enabled in the
-//! signed update (`mixtape/dream.toml`).
+//! Built-in `dream` skill carried by `mxtp` alongside the built-in `mixtape` skill.
 //!
-//! When `enabled = true` in a valid `mixtape/dream.toml`, `mxtp` materializes
-//! `~/.local/share/mixtape/builtin-skills/dream/SKILL.md` (mode `0444`, rewritten only when
-//! bytes differ so idle passes write nothing) and registers it in `desired.skills` unless
-//! the owner already has their own `skills/dream` in Knowledge (owner's skill always wins).
+//! `mxtp` materializes `~/.local/share/mixtape/builtin-skills/dream/SKILL.md` (mode `0444`,
+//! rewritten only when bytes differ so idle passes write nothing) and registers it in
+//! `desired.skills` on every run unless the owner already has their own `skills/dream` in
+//! Knowledge (owner's skill always wins; `placements.toml` still toggles `dream` per agent).
 //!
-//! When `enabled = false`, invalid, or absent, the built-in `dream` skill is not added to
-//! `desired.skills` and any previously materialized `~/.local/share/mixtape/builtin-skills/dream`
-//! folder is removed cleanly on a real pass.
+//! Automatic background dreaming (`crate::dream`) independently checks `mixtape/dream.toml`
+//! (`enabled = true`, passkey-gated) via [`config`] and [`enabled`].
 
 use std::fs;
 use std::io;
@@ -70,29 +68,20 @@ fn remove_folder(folder: &Path) -> io::Result<()> {
     }
 }
 
-/// Adds the built-in `dream` skill to `desired` while Memory Dreaming is enabled in
-/// `knowledge`, unless the owner already has their own `skills/dream`.
+/// Adds the built-in `dream` skill to `desired` unless the owner already has their own
+/// `skills/dream`.
 ///
-/// With `write = true`, materializes `builtin_skills/dream/SKILL.md` (mode `0444`) when
-/// enabled and removes it cleanly when disabled or shadowed by the owner's own skill.
+/// With `write = true`, materializes `builtin_skills/dream/SKILL.md` (mode `0444`) and
+/// removes it cleanly when shadowed by the owner's own skill.
 /// With `write = false` (dry run or preview), nothing is written or deleted.
 pub fn add(
     paths: &Paths,
-    knowledge: Option<&Path>,
+    _knowledge: Option<&Path>,
     desired: &mut Desired,
     write: bool,
     problems: &mut Vec<String>,
 ) {
     let folder = skill_folder(&paths.builtin_skills);
-    if !enabled(knowledge) {
-        if write && let Err(e) = remove_folder(&folder) {
-            problems.push(format!(
-                "couldn't remove the built-in {NAME} skill in {}: {e}",
-                folder.display()
-            ));
-        }
-        return;
-    }
     if desired.skills.contains_key(NAME) {
         if write && let Err(e) = remove_folder(&folder) {
             problems.push(format!(
@@ -154,37 +143,24 @@ mod tests {
     }
 
     #[test]
-    fn enabled_installs_disabled_removes_and_owner_skill_wins() {
+    fn always_ships_dream_skill_owner_skill_wins_and_scheduled_gate_remains() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path());
         let knowledge = tmp.path().join("k");
         let mut problems = Vec::new();
+        let folder = skill_folder(&paths.builtin_skills);
 
-        // Missing dream.toml -> disabled, writes nothing.
-        let mut d = Desired::default();
-        add(&paths, Some(&knowledge), &mut d, true, &mut problems);
-        assert!(d.skills.is_empty());
-        assert!(!paths.builtin_skills.exists());
-
-        // Disabled dream.toml -> adds nothing, writes nothing.
-        write_dream_toml(&knowledge, "enabled = false\n");
-        let mut d = Desired::default();
-        add(&paths, Some(&knowledge), &mut d, true, &mut problems);
-        assert!(d.skills.is_empty());
-        assert!(!paths.builtin_skills.exists());
-
-        // Enabled + dry run -> plans skill, writes nothing.
-        write_dream_toml(&knowledge, "enabled = true\n");
+        // Dry run without dream.toml -> plans skill, writes nothing.
         let mut dry = Desired::default();
         add(&paths, Some(&knowledge), &mut dry, false, &mut problems);
-        assert_eq!(dry.skills[NAME], skill_folder(&paths.builtin_skills));
+        assert_eq!(dry.skills[NAME], folder);
         assert!(!paths.builtin_skills.exists(), "dry run writes nothing");
 
-        // Enabled + real write -> creates read-only 0444 SKILL.md.
+        // Missing dream.toml -> scheduled dreaming is disabled, but built-in dream skill ships.
+        assert!(!enabled(Some(&knowledge)));
         let mut d = Desired::default();
         add(&paths, Some(&knowledge), &mut d, true, &mut problems);
         assert!(problems.is_empty(), "{problems:?}");
-        let folder = skill_folder(&paths.builtin_skills);
         assert_eq!(d.skills[NAME], folder);
         let file = folder.join("SKILL.md");
         let meta = fs::metadata(&file).unwrap();
@@ -197,24 +173,26 @@ mod tests {
         add(&paths, Some(&knowledge), &mut d2, true, &mut problems);
         assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
 
-        // Disabled -> removes builtin_skills/dream cleanly.
+        // Disabled dream.toml -> scheduled dreaming stays off, built-in dream skill still ships.
         write_dream_toml(&knowledge, "enabled = false\n");
+        assert!(!enabled(Some(&knowledge)));
         let mut d3 = Desired::default();
         add(&paths, Some(&knowledge), &mut d3, true, &mut problems);
         assert!(problems.is_empty(), "{problems:?}");
-        assert!(d3.skills.is_empty());
-        assert!(!folder.exists(), "built-in dream folder removed when off");
+        assert_eq!(d3.skills[NAME], folder);
+        assert!(folder.exists());
 
-        // Owner's own skills/dream always wins.
+        // Owner's own skills/dream always wins and cleans up any materialized built-in copy.
         write_dream_toml(&knowledge, "enabled = true\n");
+        assert!(enabled(Some(&knowledge)));
         let mut own = Desired::default();
         own.skills.insert(NAME.to_owned(), tmp.path().join("mine"));
         add(&paths, Some(&knowledge), &mut own, true, &mut problems);
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(own.skills[NAME], tmp.path().join("mine"));
-        assert!(!folder.exists(), "owner skill suppresses built-in write");
+        assert!(!folder.exists(), "owner skill removes built-in copy");
 
-        // Invalid dream.toml is treated as off.
+        // Invalid dream.toml is still treated as disabled for automatic dreaming.
         assert!(!enabled(None));
         write_dream_toml(&knowledge, "enabled = true\nsession_threshold = 0\n");
         assert!(!enabled(Some(&knowledge)));

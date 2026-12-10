@@ -93,7 +93,7 @@ fn every_agent_gets_commands_and_subagents_in_its_own_format() {
         assert!(pass.problems.contains(&want), "{want}: {:?}", pass.problems);
     }
     assert!(
-        pass.summary[0].contains("linked 4 skills, 1 command, 2 subagents"),
+        pass.summary[0].contains("linked 5 skills, 1 command, 2 subagents"),
         "{:?}",
         pass.summary
     );

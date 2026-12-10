@@ -70,7 +70,8 @@ usage:
   mxtp machines add <you@host>                    install and pair mxtp over SSH from here
   mxtp machines track <name>                      add an unpaired machine name to the hub
   mxtp machines remove <name-or-id>               remove a machine or unpair a client id
-  mxtp hub [serve|setup|pair-code|token|keystore] run hub commands on a Linux hub machine
+  mxtp hub [serve|init|setup|pair-local|pair-code|token|keystore]
+                                                  run hub commands on a Linux or macOS hub machine
 
 The hub, from the terminal (with the CLI token `login` saved; add --json for the hub's answer):
 ";
@@ -216,24 +217,9 @@ fn home() -> Result<PathBuf, String> {
         .ok_or_else(|| "HOME isn't set to an absolute path".to_owned())
 }
 
-/// This machine's short name. Linux keeps it in a file; macOS has neither file, so ask
-/// `hostname -s` and lowercase it (`MacBook-Air` is `macbook-air` on the tailnet).
-fn hostname() -> String {
-    ["/proc/sys/kernel/hostname", "/etc/hostname"]
-        .iter()
-        .find_map(|f| std::fs::read_to_string(f).ok())
-        .or_else(|| {
-            std::process::Command::new("hostname")
-                .arg("-s")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|s| s.to_lowercase())
-        })
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned())
+/// This machine's short name, normalized identically to `mixtape-hub` on macOS and Linux.
+fn default_machine_name() -> String {
+    mixtape_fs::machine_hostname()
 }
 
 /// Whether the clock's synchronization is never asked about.
@@ -253,6 +239,54 @@ fn clock() -> Clock {
         clock::cached
     };
     clock
+}
+
+/// Existing local client pairing metadata, inspected read-only by `mxtp hub pair-local`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExistingPairing {
+    pub origin: String,
+    pub client_id: String,
+    pub machine: String,
+    pub has_state: bool,
+    pub has_gateway_token: bool,
+}
+
+/// Inspects this login's existing `client.toml`, `state.json`, and gateway token files
+/// read-only. Returns `None` if `client.toml` is missing, unreadable, or has an invalid hub URL.
+#[must_use]
+pub fn existing_pairing(home: &std::path::Path) -> Option<ExistingPairing> {
+    let paths = Paths::new(home);
+    let config = Config::load(&paths.config).ok()?;
+    let (origin, _) = release::origin_and_rp(&config.hub).ok()?;
+    Some(ExistingPairing {
+        origin,
+        client_id: config.client_id,
+        machine: config.machine,
+        has_state: paths.state.is_file(),
+        has_gateway_token: crate::gateway::present(&paths.home),
+    })
+}
+
+/// Pairs this login over HTTP against the running local hub at `origin` using the one-time
+/// `code` and explicit `machine` name.
+///
+/// # Errors
+/// If the hub is unreachable, rejects the pairing code, has no owner passkey yet, or local
+/// config/state cannot be written.
+pub fn pair_to_local_hub(
+    home: &std::path::Path,
+    origin: &str,
+    code: &str,
+    machine: &str,
+) -> Result<ExitCode, String> {
+    pair(
+        &Paths::new(home),
+        origin,
+        code,
+        Some(machine),
+        Vec::new(),
+        None,
+    )
 }
 
 fn pair_cmd(paths: &Paths, hub: &str, code: &str, rest: &[&str]) -> Result<ExitCode, String> {
@@ -290,7 +324,7 @@ fn pair(
     let request = PairRequest {
         code: code.to_owned(),
         hub: origin.clone(),
-        machine: machine.map_or_else(hostname, str::to_owned),
+        machine: machine.map_or_else(default_machine_name, str::to_owned),
         user: std::env::var("USER").unwrap_or_else(|_| "unknown".to_owned()),
         replaces: earlier
             .as_ref()

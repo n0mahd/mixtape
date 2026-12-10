@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 
 use crate::common::{Key, World, exists, link, snapshot};
-use mixtape_client::builtin;
+use mixtape_client::{builtin, builtin_dream};
 
 #[test]
 fn a_paired_machine_gets_the_mixtape_skill_and_an_idle_pass_writes_nothing() {
@@ -25,7 +25,16 @@ fn a_paired_machine_gets_the_mixtape_skill_and_an_idle_pass_writes_nothing() {
     );
     for dir in [".claude/skills", ".agents/skills"] {
         assert_eq!(link(&h.join(dir).join("mixtape")), folder, "{dir}");
+        assert_eq!(
+            link(&h.join(dir).join("dream")),
+            builtin_dream::skill_folder(&w.paths.builtin_skills),
+            "{dir}"
+        );
     }
+    assert!(
+        !builtin_dream::enabled(Some(&w.copy("knowledge"))),
+        "scheduled dreaming remains off on a fresh repo without mixtape/dream.toml"
+    );
     // Mixtape's own skill, so neither "from the store" nor "outside" on the hub's rows.
     for row in &pass.report.harnesses {
         assert_eq!(row.skills_outside, 0, "{:?}", row.kind);
@@ -54,7 +63,7 @@ fn the_owners_own_mixtape_skill_wins() {
         w.copy("knowledge/skills/mixtape")
     );
     assert!(
-        !exists(&w.paths.builtin_skills),
+        !exists(&builtin::folder(&w.paths.builtin_skills)),
         "nothing written for a skill the owner has"
     );
 }
