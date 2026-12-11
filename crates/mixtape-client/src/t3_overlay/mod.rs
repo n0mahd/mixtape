@@ -46,6 +46,16 @@ pub struct DesktopOpenConfig {
     pub search_path: bool,
 }
 
+/// Monotonic-generation cache state for `/__mixtape__/api/board`.
+///
+/// An in-flight `GET /board` captures `generation` before running `sqlite3` and only populates
+/// `entry` if `generation` has not been bumped by an intervening `POST /board/action`.
+#[derive(Debug, Default)]
+pub(crate) struct BoardCacheState {
+    pub(crate) generation: u64,
+    pub(crate) entry: Option<(Instant, MachineBoardReport)>,
+}
+
 /// Shared server state for the overlay proxy and loopback API.
 #[derive(Debug)]
 pub struct OverlayState {
@@ -77,8 +87,10 @@ pub struct OverlayState {
     pub board_sqlite3_bin_override: Option<PathBuf>,
     /// Short in-memory TTL for caching `/__mixtape__/api/board` snapshots (2s default).
     pub board_cache_ttl: Duration,
-    /// Cached Live Work Board snapshot `(collected_instant, report)` to avoid hammering SQLite.
-    pub(crate) board_cache: Mutex<Option<(Instant, MachineBoardReport)>>,
+    /// TTL for short-lived file-bound HMAC preview grants (5 minutes default).
+    pub board_preview_grant_ttl: Duration,
+    /// Cached Live Work Board snapshot with monotonic invalidation generation.
+    pub(crate) board_cache: Mutex<BoardCacheState>,
     /// Broadcast channel closed/sent on shutdown so open SSE streams end cleanly.
     pub shutdown_tx: broadcast::Sender<()>,
 }
@@ -128,7 +140,8 @@ impl OverlayState {
             board_t3_bin_override: None,
             board_sqlite3_bin_override: None,
             board_cache_ttl: Duration::from_secs(2),
-            board_cache: Mutex::new(None),
+            board_preview_grant_ttl: Duration::from_secs(api::BOARD_PREVIEW_GRANT_TTL_SECS),
+            board_cache: Mutex::new(BoardCacheState::default()),
             shutdown_tx,
         })
     }
@@ -150,6 +163,10 @@ pub fn app(state: Arc<OverlayState>) -> Router {
             get(proxy::handle_overlay_core_js),
         )
         .route(proxy::OVERLAY_FONT_PATH, get(proxy::handle_overlay_font))
+        .route(
+            api::BOARD_PREVIEW_GRANT_ROUTE,
+            get(api::get_board_preview_granted),
+        )
         .fallback(proxy::handle_proxy)
         .with_state(Arc::clone(&state))
         .nest("/__mixtape__/api", api::router(state))

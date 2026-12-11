@@ -680,6 +680,8 @@ mod tests {
             "/__mixtape__/api/board",
             "/__mixtape__/api/board/action",
             "/__mixtape__/api/board/preview/att_1.html",
+            "/__mixtape__/api/board/preview-grant/att_1.html",
+            "/__mixtape__/board-preview/~1700000300.abc/att_1.html",
         ] {
             assert_eq!(
                 validate_proxy_path(p),

@@ -123,6 +123,8 @@ pub(crate) fn build_t3_command_spec(
                 args.push("--id".to_owned());
                 args.push(key.to_owned());
             }
+            // Terminate option parsing so negative JSON numbers (e.g. `-1`) are never misparsed as flags.
+            args.push("--".to_owned());
             args.push(value_json.clone());
         }
         BoardAction::WithdrawWorkflow {
@@ -169,8 +171,7 @@ fn push_base_dir(args: &mut Vec<String>, base_dir: Option<&Path>) {
         && let Some(s) = dir.to_str()
         && !s.is_empty()
     {
-        args.push("--base-dir".to_owned());
-        args.push(s.to_owned());
+        args.push(format!("--base-dir={s}"));
     }
 }
 
@@ -253,8 +254,7 @@ pub fn execute_board_action(
             Stdio::null()
         });
 
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_retry_busy(&mut cmd)
         .map_err(|e| ActionError::Execution(format!("failed to start t3 CLI: {e}")))?;
 
     let writer = if let Some(payload) = stdin_payload {
@@ -282,22 +282,23 @@ pub fn execute_board_action(
     let out_reader = std::thread::spawn(move || read_bounded(stdout, MAX_ACTION_STDOUT_BYTES));
     let err_reader = std::thread::spawn(move || read_bounded(stderr, MAX_ACTION_STDERR_BYTES));
 
-    let Some(exit) = wait_with_timeout(&mut child, cfg.timeout)? else {
-        let mut result = BoardActionResult {
-            id: action_id.to_owned(),
-            ok: false,
-            message: format!("t3 CLI timed out after {}s.", cfg.timeout.as_secs()),
-            finished_at: now_unix_secs(),
-        };
-        result.sanitize();
-        return Ok(result);
-    };
-
+    let wait_outcome = wait_with_timeout(&mut child, cfg.timeout);
     if let Some(w) = writer {
         let _ = w.join();
     }
     let stdout_bytes = out_reader.join().unwrap_or_default();
     let stderr_bytes = err_reader.join().unwrap_or_default();
+
+    let Some(exit) = wait_outcome? else {
+        let mut result = BoardActionResult {
+            id: action_id.to_owned(),
+            ok: false,
+            message: format!("t3 CLI timed out after {}.", format_timeout(cfg.timeout)),
+            finished_at: now_unix_secs(),
+        };
+        result.sanitize();
+        return Ok(result);
+    };
 
     let mut result = BoardActionResult {
         id: action_id.to_owned(),
@@ -383,6 +384,30 @@ fn read_bounded(mut reader: impl Read, max_bytes: usize) -> Vec<u8> {
         }
     }
     buf
+}
+
+fn spawn_retry_busy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut attempt = 0u8;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 8 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(5 * u64::from(attempt)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn format_timeout(timeout: Duration) -> String {
+    if timeout < Duration::from_secs(1) {
+        format!("{}ms", timeout.as_millis())
+    } else if timeout.subsec_millis() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{:.1}s", timeout.as_secs_f64())
+    }
 }
 
 fn now_unix_secs() -> u64 {

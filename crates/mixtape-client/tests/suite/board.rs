@@ -15,7 +15,7 @@ use mixtape_client::board::{
 };
 use mixtape_client::config::Paths;
 use mixtape_client::t3_overlay::api::{
-    BOARD_PREVIEW_CSP, MAX_BOARD_ACTION_BODY_BYTES, T3_DESKTOP_ORIGIN,
+    BOARD_PREVIEW_CSP, BOARD_PREVIEW_GRANT_TTL_SECS, MAX_BOARD_ACTION_BODY_BYTES, T3_DESKTOP_ORIGIN,
 };
 use mixtape_client::t3_overlay::{OverlayIdentity, OverlayState, UpstreamOrigin, app};
 use mixtape_core::board::{
@@ -313,6 +313,7 @@ impl BoardFixture {
             .arg("-bail")
             .arg(&db_path)
             .arg(&full_sql)
+            .stdout(std::process::Stdio::null())
             .status()
             .expect("sqlite3 fixture creation should run");
         assert!(status.success(), "sqlite3 fixture setup failed: {status}");
@@ -521,7 +522,20 @@ fn collector_degrades_gracefully_when_sqlite_missing_and_refuses_symlinks_or_tim
     assert!(err.contains("symlink"), "{err}");
     fs::remove_file(userdata.join("statev2.sqlite")).unwrap();
 
+    // Nit #1: symlinked parent t3_userdata_dir (with or without trailing `/`) is refused.
     fs::write(userdata.join("statev2.sqlite"), b"").unwrap();
+    let userdata_link = tmp.path().join("userdata-link");
+    symlink(&userdata, &userdata_link).unwrap();
+    for bad_dir in [
+        userdata_link.clone(),
+        PathBuf::from(format!("{}/", userdata_link.display())),
+    ] {
+        let mut sym_cfg = cfg.clone();
+        sym_cfg.t3_userdata_dir = bad_dir;
+        let err = collect_machine_board(&sym_cfg).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+    }
+
     cfg.sqlite3_bin = Some(tmp.path().join("nonexistent-sqlite3"));
     let fallback = collect_machine_board(&cfg).expect("missing sqlite3 should fallback cleanly");
     assert_eq!(fallback.threads.len(), 0);
@@ -574,7 +588,7 @@ fn allowlisted_t3_action_runner_executes_all_five_actions_with_stdin_delivery() 
     assert!(!recorded_args.contains("dangerous-flag"));
     assert_eq!(fs::read_to_string(&stdin_log).unwrap(), tricky_msg);
 
-    // 2. SignalWorkflow exact argv with idempotency key.
+    // 2. SignalWorkflow exact argv with idempotency key and `--` end-of-options separator.
     let _ = execute_board_action(
         &cfg,
         "act-sig-1",
@@ -588,7 +602,7 @@ fn allowlisted_t3_action_runner_executes_all_five_actions_with_stdin_delivery() 
     .unwrap();
     assert_eq!(
         fs::read_to_string(&args_log).unwrap(),
-        "workflow\nsignal\n--run\nwf-run-1\n--wait\ndeploy-approval\n--id\nidem-42\n{\"choice\":\"Approve\"}\n"
+        "workflow\nsignal\n--run\nwf-run-1\n--wait\ndeploy-approval\n--id\nidem-42\n--\n{\"choice\":\"Approve\"}\n"
     );
 
     // 3. WithdrawWorkflow normal reason AND leading-dash reason (flag-safe).
@@ -647,6 +661,34 @@ fn allowlisted_t3_action_runner_executes_all_five_actions_with_stdin_delivery() 
     assert_eq!(
         fs::read_to_string(&args_log).unwrap(),
         "workflow\ncancel\nwf-run-1\n--reason\nNo longer needed\n--json\n"
+    );
+}
+
+#[test]
+fn allowlisted_t3_action_runner_protects_negative_signal_value_and_base_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (fake_t3, args_log, _) = make_recording_fake_t3(tmp.path());
+    let mut cfg = ActionRunnerConfig::for_home(tmp.path());
+    cfg.t3_bin = Some(fake_t3);
+    cfg.base_dir = Some(PathBuf::from("-weird-dir"));
+
+    // Blocking #3 regression: negative JSON number (`-1`) MUST follow `--` so CLI never
+    // misparses it as an option flag; Nit #5: `--base-dir=<dir>` is passed defensively.
+    let res = execute_board_action(
+        &cfg,
+        "act-sig-neg",
+        &BoardAction::SignalWorkflow {
+            run_id: "wf-run-1".into(),
+            wait_name: "score".into(),
+            value_json: "-1".into(),
+            idempotency_key: None,
+        },
+    )
+    .unwrap();
+    assert!(res.ok);
+    assert_eq!(
+        fs::read_to_string(&args_log).unwrap(),
+        "workflow\nsignal\n--base-dir=-weird-dir\n--run\nwf-run-1\n--wait\nscore\n--\n-1\n"
     );
 }
 
@@ -720,22 +762,136 @@ fn allowlisted_t3_action_runner_rejects_flag_injection_sanitizes_and_times_out()
     .unwrap();
     assert!(!timeout_res.ok);
     assert!(
-        timeout_res.message.contains("timed out"),
-        "{}",
+        timeout_res.message.contains("timed out after 120ms"),
+        "expected sub-second ms timeout formatting, got: {}",
         timeout_res.message
+    );
+}
+
+#[test]
+fn collector_tolerates_html_render_timeout_bounds_tails_and_handles_uppercase_secret_kind() {
+    let fx = BoardFixture::create();
+    let sqlite3 = find_sqlite3_binary().expect("sqlite3 CLI must be installed");
+    let db_path = fx.userdata.join("statev2.sqlite");
+
+    // Add an uppercase `SECRET` runtime request and long (>10 KiB) assistant messages on both
+    // a question-candidate thread and a settled (non-question) thread.
+    let long_prefix = "Earlier build log line completed cleanly. ".repeat(300);
+    let soft_long_text = format!(
+        "{long_prefix}\n\nShould we roll out the new preview grants now?\n[choices: Ship | Hold]"
+    );
+    let settled_long_text =
+        format!("{long_prefix}\n\nFinal clean summary paragraph for the settled thread.");
+    let secret_canary = format!("{}{}", "sk-proj-", "supersecretcanary1234567890abcdef");
+    let extra_sql = format!(
+        "INSERT INTO orchestration_v2_projection_runtime_requests VALUES \
+           ('rr-upper-secret', 'thread-coord', 'n1', NULL, 'SECRET', 'pending', '2026-12-11T12:29:30Z', NULL, \
+            '{{\"title\":\"Prod API Key\",\"prompt\":\"{secret_canary}\",\"command\":\"echo {secret_canary}\",\"options\":[\"{secret_canary}\"]}}');\n\
+         UPDATE orchestration_v2_projection_messages SET payload_json = json_object('text', '{soft}') WHERE message_id = 'msg-soft-1';\n\
+         UPDATE orchestration_v2_projection_messages SET payload_json = json_object('text', '{settled}') WHERE message_id = 'msg-settled-1';\n",
+        soft = soft_long_text.replace('\'', "''"),
+        settled = settled_long_text.replace('\'', "''"),
+    );
+    let status = Command::new(&sqlite3)
+        .arg("-init")
+        .arg("/dev/null")
+        .arg("-bail")
+        .arg(&db_path)
+        .arg(&extra_sql)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // Wrapper sqlite3 script that hangs ONLY on the best-effort `html_render` query so we prove
+    // Blocking #1: a slow/timed-out preview scan NEVER fails core board collection.
+    let wrapper = fx.tmp.path().join("sqlite3-slow-html-render");
+    write_executable_script(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\nsql=$(cat)\ncase \"$sql\" in\n  *\"'html_render'\"*)\n    exec sleep 5\n    ;;\nesac\nprintf '%s' \"$sql\" | exec \"{real}\" \"$@\"\n",
+            real = sqlite3.display(),
+        ),
+    );
+
+    let mut cfg = BoardCollectorConfig::for_home(&fx.home, "Studio Linux");
+    cfg.t3_userdata_dir = fx.userdata.clone();
+    cfg.sqlite3_bin = Some(wrapper);
+    cfg.sqlite_timeout = Duration::from_millis(600);
+
+    let report = collect_machine_board(&cfg)
+        .expect("core board collection must succeed even when html_render query times out");
+    report.validate().unwrap();
+
+    // Core threads, blockers, and image previews are intact; only html_render previews degraded.
+    let coord = report
+        .threads
+        .iter()
+        .find(|t| t.thread_id == "thread-coord")
+        .expect("coord thread");
+    assert!(
+        coord
+            .previews
+            .iter()
+            .any(|p| p.attachment_id == "att-img-01" && p.kind == PreviewKind::Image),
+        "image preview from assistant_message should remain intact"
+    );
+    assert!(
+        coord
+            .previews
+            .iter()
+            .all(|p| p.kind != PreviewKind::HtmlRender),
+        "timed-out html_render query should cleanly yield no HTML previews"
+    );
+
+    // Nit #3: uppercase `SECRET` runtime request must NEVER expose prompt/command/options.
+    let serialized = serde_json::to_string(&report).unwrap();
+    assert!(
+        !serialized.contains(&secret_canary),
+        "uppercase SECRET runtime request leaked secret fields: {serialized}"
+    );
+    assert!(
+        coord
+            .blockers
+            .iter()
+            .any(|b| b.kind == BlockerKind::SecretRequest && b.headline == "Prod API Key")
+    );
+
+    // Blocking #2 + Nit #4: question-candidate thread still classifies trailing question from
+    // its 8 KiB tail, and settled thread gets a clean trailing paragraph snippet (no mid-word cut).
+    let soft = report
+        .threads
+        .iter()
+        .find(|t| t.thread_id == "thread-soft-q")
+        .expect("soft question thread");
+    assert_eq!(soft.status, ThreadStatus::WaitingOnYou);
+    assert_eq!(soft.blockers[0].kind, BlockerKind::AssistantQuestion);
+    assert_eq!(soft.blockers[0].choices, vec!["Ship", "Hold"]);
+
+    let settled = report
+        .threads
+        .iter()
+        .find(|t| t.thread_id == "thread-settled")
+        .expect("settled thread");
+    assert_eq!(
+        settled.last_assistant_snippet.as_deref(),
+        Some("Final clean summary paragraph for the settled thread.")
     );
 }
 
 struct BoardOverlayServer {
     _fx: BoardFixture,
+    origin: String,
     base: String,
+    port: u16,
     auth: String,
     stdin_log: PathBuf,
     client: reqwest::Client,
     _handle: tokio::task::JoinHandle<()>,
 }
 
-async fn spawn_board_overlay() -> BoardOverlayServer {
+async fn spawn_board_overlay_with(
+    customize: impl FnOnce(&BoardFixture, &mut OverlayState),
+) -> BoardOverlayServer {
     let fx = BoardFixture::create();
     let paths = Paths::new(&fx.home);
     let (fake_t3, _, stdin_log) = make_recording_fake_t3(fx.tmp.path());
@@ -754,6 +910,7 @@ async fn spawn_board_overlay() -> BoardOverlayServer {
     state.disable_local_sync = true;
     state.t3_userdata_override = Some(fx.userdata.clone());
     state.board_t3_bin_override = Some(fake_t3);
+    customize(&fx, &mut state);
     let state = Arc::new(state);
     let router = app(Arc::clone(&state));
     let handle = tokio::spawn(async move {
@@ -768,12 +925,18 @@ async fn spawn_board_overlay() -> BoardOverlayServer {
 
     BoardOverlayServer {
         _fx: fx,
+        origin: format!("http://127.0.0.1:{port}"),
         base: format!("http://127.0.0.1:{port}/__mixtape__/api"),
+        port,
         auth: format!("Bearer {token}"),
         stdin_log,
         client,
         _handle: handle,
     }
+}
+
+async fn spawn_board_overlay() -> BoardOverlayServer {
+    spawn_board_overlay_with(|_, _| {}).await
 }
 
 #[tokio::test]
@@ -980,4 +1143,312 @@ async fn overlay_board_preview_enforces_sandbox_csp_mime_and_symlink_refusal() {
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND, "{missing}");
     }
+}
+
+#[tokio::test]
+async fn overlay_board_preview_grant_loads_iframe_and_img_without_bearer() {
+    let srv = spawn_board_overlay().await;
+
+    // Grant minting endpoint is strictly Bearer + Origin gated under `api_gate`.
+    let no_auth = srv
+        .client
+        .get(format!("{}/board/preview-grant/att-html-01.html", srv.base))
+        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let bad_origin = srv
+        .client
+        .get(format!("{}/board/preview-grant/att-html-01.html", srv.base))
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::AUTHORIZATION, &srv.auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let bad_file = srv
+        .client
+        .get(format!("{}/board/preview-grant/att-html-01.svg", srv.base))
+        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+        .header(header::AUTHORIZATION, &srv.auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_file.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    for missing in ["att-sym-01.html", "does-not-exist.html"] {
+        let resp = srv
+            .client
+            .get(format!("{}/board/preview-grant/{missing}", srv.base))
+            .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+            .header(header::AUTHORIZATION, &srv.auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND, "{missing}");
+    }
+
+    // Mint valid grants for HTML (`<iframe src>`) and image (`<img src>`) and load them
+    // WITHOUT `Authorization: Bearer`.
+    for (file, expected_ct, expected_prefix) in [
+        (
+            "att-html-01.html",
+            "text/html; charset=utf-8",
+            b"<!doctype html>".as_slice(),
+        ),
+        ("att-img-01.png", "image/png", b"\x89PNG".as_slice()),
+    ] {
+        let mint = srv
+            .client
+            .get(format!("{}/board/preview-grant/{file}", srv.base))
+            .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+            .header(header::AUTHORIZATION, &srv.auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mint.status(), reqwest::StatusCode::OK, "{file}");
+        let body: serde_json::Value = mint.json().await.unwrap();
+        let url = body["url"].as_str().expect("url field");
+        assert!(
+            url.starts_with("/__mixtape__/board-preview/~") && url.ends_with(&format!("/{file}")),
+            "unexpected grant url: {url}"
+        );
+        assert_eq!(body["expires_in_secs"], BOARD_PREVIEW_GRANT_TTL_SECS);
+
+        // Load with NO Authorization header (simulating browser `<iframe src>` / `<img src>`).
+        let granted = srv
+            .client
+            .get(format!("{}{url}", srv.origin))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(granted.status(), reqwest::StatusCode::OK, "{file}");
+        let headers = granted.headers().clone();
+        let csp = headers
+            .get(header::CONTENT_SECURITY_POLICY)
+            .expect("CSP header must be present")
+            .to_str()
+            .unwrap();
+        assert_eq!(csp, BOARD_PREVIEW_CSP);
+        assert!(!csp.contains("allow-same-origin"), "CSP: {csp}");
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), expected_ct);
+        assert_eq!(
+            headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(headers.get(header::REFERRER_POLICY).unwrap(), "no-referrer");
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+        let bytes = granted.bytes().await.unwrap();
+        assert!(bytes.starts_with(expected_prefix), "{file}");
+    }
+}
+
+#[tokio::test]
+async fn overlay_board_preview_grant_rejects_tamper_wrong_file_expired_and_bad_host() {
+    let srv = spawn_board_overlay().await;
+
+    let mint = srv
+        .client
+        .get(format!("{}/board/preview-grant/att-html-01.html", srv.base))
+        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+        .header(header::AUTHORIZATION, &srv.auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mint.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = mint.json().await.unwrap();
+    let html_grant_url = body["url"].as_str().unwrap().to_owned();
+
+    // Wrong-file grant returns 403.
+    let wrong_file_url = html_grant_url.replace("/att-html-01.html", "/att-html-02.html");
+    let wrong_file = srv
+        .client
+        .get(format!("{}{wrong_file_url}", srv.origin))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_file.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Tampered grant signature returns 403.
+    let grant_part = html_grant_url
+        .strip_prefix("/__mixtape__/board-preview/~")
+        .unwrap()
+        .strip_suffix("/att-html-01.html")
+        .unwrap();
+    let flipped = if grant_part.ends_with('A') { 'B' } else { 'A' };
+    let tampered_url = format!(
+        "/__mixtape__/board-preview/~{}{flipped}/att-html-01.html",
+        &grant_part[..grant_part.len() - 1]
+    );
+    let tampered = srv
+        .client
+        .get(format!("{}{tampered_url}", srv.origin))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tampered.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Missing `~` prefix returns 403.
+    let no_tilde = srv
+        .client
+        .get(format!(
+            "{}/__mixtape__/board-preview/{grant_part}/att-html-01.html",
+            srv.origin
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_tilde.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Non-loopback `Host` header is rejected with 403 even with a valid grant.
+    let bad_host = srv
+        .client
+        .get(format!("{}{html_grant_url}", srv.origin))
+        .header(header::HOST, format!("evil.example:{}", srv.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Expired grant returns 403.
+    let expired_srv = spawn_board_overlay_with(|_, state| {
+        state.board_preview_grant_ttl = Duration::ZERO;
+    })
+    .await;
+    let mint_expired = expired_srv
+        .client
+        .get(format!(
+            "{}/board/preview-grant/att-html-01.html",
+            expired_srv.base
+        ))
+        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+        .header(header::AUTHORIZATION, &expired_srv.auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mint_expired.status(), reqwest::StatusCode::OK);
+    let exp_body: serde_json::Value = mint_expired.json().await.unwrap();
+    let exp_url = exp_body["url"].as_str().unwrap();
+    let expired_res = expired_srv
+        .client
+        .get(format!("{}{exp_url}", expired_srv.origin))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_res.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn overlay_board_cache_generation_prevents_stale_repopulation_after_action() {
+    let real_sqlite = find_sqlite3_binary().expect("sqlite3 CLI must be installed");
+    let started_marker = Arc::new(std::sync::Mutex::new(PathBuf::new()));
+    let release_marker = Arc::new(std::sync::Mutex::new(PathBuf::new()));
+    let call_count_file = Arc::new(std::sync::Mutex::new(PathBuf::new()));
+
+    let sm = Arc::clone(&started_marker);
+    let rm = Arc::clone(&release_marker);
+    let cf = Arc::clone(&call_count_file);
+    let srv = spawn_board_overlay_with(move |fx, state| {
+        let started = fx.tmp.path().join("first-get-started");
+        let release = fx.tmp.path().join("first-get-release");
+        let calls = fx.tmp.path().join("sqlite-calls.log");
+        *sm.lock().unwrap() = started.clone();
+        *rm.lock().unwrap() = release.clone();
+        *cf.lock().unwrap() = calls.clone();
+
+        // First core snapshot pauses until `release` exists, letting `POST /board/action`
+        // run and bump the cache generation while the first `GET /board` is in flight.
+        let wrapper = fx.tmp.path().join("sqlite3-gate");
+        write_executable_script(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nsql=$(cat)\ncase \"$sql\" in\n  *\"'project'\"*)\n    printf '1\\n' >> \"{calls}\"\n    if [ ! -f \"{started}\" ]; then\n      : > \"{started}\"\n      i=0\n      while [ ! -f \"{release}\" ] && [ $i -lt 200 ]; do\n        sleep 0.02\n        i=$((i + 1))\n      done\n    fi\n    ;;\nesac\nprintf '%s' \"$sql\" | exec \"{real}\" \"$@\"\n",
+                calls = calls.display(),
+                started = started.display(),
+                release = release.display(),
+                real = real_sqlite.display(),
+            ),
+        );
+        state.board_sqlite3_bin_override = Some(wrapper);
+        state.board_cache_ttl = Duration::from_secs(30);
+    })
+    .await;
+
+    let started = started_marker.lock().unwrap().clone();
+    let release = release_marker.lock().unwrap().clone();
+    let calls = call_count_file.lock().unwrap().clone();
+
+    // 1. Start an in-flight GET /board.
+    let get1_client = srv.client.clone();
+    let get1_url = format!("{}/board", srv.base);
+    let get1_auth = srv.auth.clone();
+    let get1_task = tokio::spawn(async move {
+        get1_client
+            .get(get1_url)
+            .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+            .header(header::AUTHORIZATION, get1_auth)
+            .send()
+            .await
+            .unwrap()
+    });
+
+    // 2. Wait until GET #1 is mid-query inside sqlite3.
+    for _ in 0..150 {
+        if started.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(started.exists(), "first GET /board should have started");
+
+    // 3. Execute POST /board/action while GET #1 is still in flight -> bumps cache generation.
+    let act_resp = srv
+        .client
+        .post(format!("{}/board/action", srv.base))
+        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+        .header(header::AUTHORIZATION, &srv.auth)
+        .json(&json!({ "type": "resume_workflow", "run_id": "wf-run-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(act_resp.status(), reqwest::StatusCode::OK);
+
+    // 4. Release GET #1 and wait for it to finish; it must NOT populate stale cache state.
+    fs::write(&release, b"go").unwrap();
+    let get1_resp = get1_task.await.unwrap();
+    assert_eq!(get1_resp.status(), reqwest::StatusCode::OK);
+
+    // 5. Follow-up GET #2 must miss cache (calling sqlite3 a second time) and populate cache.
+    let get2_resp = srv
+        .client
+        .get(format!("{}/board", srv.base))
+        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+        .header(header::AUTHORIZATION, &srv.auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get2_resp.status(), reqwest::StatusCode::OK);
+
+    // 6. Follow-up GET #3 hits the freshly populated cache (no third sqlite3 call).
+    let get3_resp = srv
+        .client
+        .get(format!("{}/board", srv.base))
+        .header(header::ORIGIN, T3_DESKTOP_ORIGIN)
+        .header(header::AUTHORIZATION, &srv.auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get3_resp.status(), reqwest::StatusCode::OK);
+
+    let call_lines = fs::read_to_string(&calls).unwrap().lines().count();
+    assert_eq!(
+        call_lines, 2,
+        "expected exactly 2 sqlite3 core runs (GET #1 stale-discarded, GET #2 populated cache, GET #3 cache hit)"
+    );
 }

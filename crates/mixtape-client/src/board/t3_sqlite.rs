@@ -21,12 +21,24 @@ use crate::fsx;
 
 /// Default wall-clock timeout for a single `sqlite3` CLI query invocation.
 pub const DEFAULT_SQLITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tight wall-clock timeout for the best-effort `html_render` preview query so cold-cache scans
+/// never fail core board collection.
+const HTML_RENDER_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum stdout bytes accepted from `sqlite3` before aborting the query.
 pub const MAX_SQLITE_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum stderr bytes captured from `sqlite3` for error reporting.
 const MAX_SQLITE_STDERR_BYTES: usize = 16 * 1024;
-/// Maximum trailing bytes read from the latest assistant message per thread (matches classifier cap).
-const MAX_ASSISTANT_TAIL_CHARS: usize = 32 * 1024;
+/// Maximum number of recent active/unsettled threads scanned for best-effort `html_render` previews.
+const MAX_HTML_RENDER_THREADS: usize = 48;
+/// Maximum `html_render` rows returned per snapshot.
+const MAX_HTML_RENDER_ROWS: usize = 64;
+/// Maximum number of question-candidate threads receiving a multi-KiB assistant message tail.
+const MAX_QUESTION_CANDIDATE_THREADS: usize = 48;
+/// Trailing characters extracted from the latest assistant message on question-candidate threads.
+const MAX_QUESTION_ASSISTANT_TAIL_CHARS: usize = 8 * 1024;
+/// Trailing characters extracted from the latest assistant message on all other active threads
+/// (plenty for `extract_assistant_snippet`'s 800-byte cap while keeping stdout well below cap).
+const MAX_OTHER_ASSISTANT_TAIL_CHARS: usize = 1024;
 
 /// Raw snapshot extracted read-only from T3's `statev2.sqlite`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -175,7 +187,25 @@ pub fn read_t3_snapshot(
     sqlite3_bin: Option<&Path>,
     timeout: Duration,
 ) -> Result<Option<T3SqliteSnapshot>, String> {
-    let db_path = t3_userdata_dir.join("statev2.sqlite");
+    // Strip trailing `/` or `/.` so POSIX `lstat` inspects the directory entry itself rather
+    // than following a symlinked userdata directory (matching `mixtape_fs::board`).
+    let normalized_dir: PathBuf = t3_userdata_dir.components().collect();
+    if normalized_dir.as_os_str().is_empty() {
+        return Err("refusing to open statev2.sqlite in empty userdata directory".to_owned());
+    }
+    let dir_meta = match fs::symlink_metadata(&normalized_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("can't inspect {}: {e}", normalized_dir.display())),
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(
+            "refusing to open statev2.sqlite inside symlinked or non-directory userdata path"
+                .to_owned(),
+        );
+    }
+
+    let db_path = normalized_dir.join("statev2.sqlite");
     let meta = match fs::symlink_metadata(&db_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -209,7 +239,26 @@ pub fn read_t3_snapshot(
     }
 
     let rows = run_sqlite3_json(&resolved_bin, &db_path, &sql, timeout)?;
-    Ok(Some(parse_snapshot_rows(rows)))
+    let mut snapshot = parse_snapshot_rows(rows);
+
+    // Best-effort `html_render` preview lookup: isolated with its own tight timeout and
+    // narrowed to the top 48 most-recently-updated active/unsettled threads so a cold-cache
+    // scan can never fail core board collection.
+    if tables.contains("orchestration_v2_projection_threads")
+        && tables.contains("orchestration_v2_projection_turn_items")
+    {
+        let html_sql = build_html_render_sql();
+        let html_timeout = timeout.min(HTML_RENDER_TIMEOUT);
+        if let Ok(html_rows) = run_sqlite3_json(&resolved_bin, &db_path, &html_sql, html_timeout) {
+            for row in html_rows {
+                if row.get("_k").and_then(Value::as_str) == Some("html_render") {
+                    push_html_render_row(&row, &mut snapshot.html_renders);
+                }
+            }
+        }
+    }
+
+    Ok(Some(snapshot))
 }
 
 fn discover_schema(
@@ -359,7 +408,7 @@ fn append_thread_queries(sql: &mut String, tables: &BTreeSet<String>) {
     }
 
     if tables.contains("orchestration_v2_projection_messages") {
-        append_assistant_message_query(sql, &active_cte);
+        append_assistant_message_query(sql, tables.contains("orchestration_v2_projection_runs"));
     }
 }
 
@@ -370,13 +419,13 @@ fn append_runtime_request_query(sql: &mut String, active_cte: &str) {
         "SELECT 'runtime_request' AS _k, \
            runtime_request_id, thread_id, kind, status, created_at, \
            CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.title') END AS title, \
-           CASE WHEN json_valid(payload_json) AND kind != 'secret' THEN json_extract(payload_json, '$.prompt') END AS prompt, \
+           CASE WHEN json_valid(payload_json) AND lower(kind) != 'secret' THEN json_extract(payload_json, '$.prompt') END AS prompt, \
            CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.reason') END AS reason, \
            CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.label') END AS label, \
            CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.hint') END AS hint, \
-           CASE WHEN json_valid(payload_json) AND kind != 'secret' THEN json_extract(payload_json, '$.command') END AS command, \
-           CASE WHEN json_valid(payload_json) AND kind = 'user_input' THEN json_extract(payload_json, '$.questions') END AS questions_json, \
-           CASE WHEN json_valid(payload_json) AND kind != 'secret' THEN json_extract(payload_json, '$.options') END AS options_json \
+           CASE WHEN json_valid(payload_json) AND lower(kind) != 'secret' THEN json_extract(payload_json, '$.command') END AS command, \
+           CASE WHEN json_valid(payload_json) AND lower(kind) = 'user_input' THEN json_extract(payload_json, '$.questions') END AS questions_json, \
+           CASE WHEN json_valid(payload_json) AND lower(kind) != 'secret' THEN json_extract(payload_json, '$.options') END AS options_json \
          FROM orchestration_v2_projection_runtime_requests \
          WHERE thread_id IN (SELECT thread_id FROM active_threads) \
            AND status != 'resolved' \
@@ -385,15 +434,60 @@ fn append_runtime_request_query(sql: &mut String, active_cte: &str) {
     );
 }
 
-fn append_assistant_message_query(sql: &mut String, active_cte: &str) {
-    sql.push_str(active_cte);
+fn append_assistant_message_query(sql: &mut String, has_runs: bool) {
+    let not_running_clause = if has_runs {
+        " AND COALESCE((\
+            SELECT lower(r2.status) \
+            FROM orchestration_v2_projection_runs r2 \
+            WHERE r2.thread_id = t.thread_id \
+            ORDER BY (r2.completed_at IS NULL) DESC, r2.completed_at DESC, r2.ordinal DESC, r2.run_id DESC \
+            LIMIT 1\
+          ), '') NOT IN ('running', 'queued', 'preparing', 'starting')"
+    } else {
+        ""
+    };
+
     let _ = writeln!(
         sql,
-        "SELECT 'assistant_message' AS _k, m.thread_id, \
+        "WITH active_threads AS (\
+           SELECT thread_id, updated_at, payload_json \
+           FROM orchestration_v2_projection_threads \
+           WHERE deleted_at IS NULL \
+             AND archived_at IS NULL \
+             AND (NOT json_valid(payload_json) OR (\
+               json_extract(payload_json, '$.deletedAt') IS NULL \
+               AND json_extract(payload_json, '$.archivedAt') IS NULL\
+             )) \
+           ORDER BY updated_at DESC \
+           LIMIT {MAX_THREADS}\
+         ), \
+         question_candidates AS (\
+           SELECT t.thread_id \
+           FROM active_threads t \
+           WHERE json_valid(t.payload_json) \
+             AND COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') != 'settled' \
+             AND (\
+               json_extract(t.payload_json, '$.settledOverride') = 'unsettled' \
+               OR NULLIF(trim(COALESCE(json_extract(t.payload_json, '$.unsettledAt'), '')), '') IS NOT NULL\
+             ) \
+             AND NULLIF(trim(COALESCE(json_extract(t.payload_json, '$.snoozedUntil'), '')), '') IS NULL\
+             {not_running_clause} \
+           ORDER BY t.updated_at DESC \
+           LIMIT {MAX_QUESTION_CANDIDATE_THREADS}\
+         ) \
+         SELECT 'assistant_message' AS _k, m.thread_id, \
            CASE WHEN json_valid(m.payload_json) THEN \
-             CASE WHEN length(COALESCE(json_extract(m.payload_json, '$.text'), '')) > {MAX_ASSISTANT_TAIL_CHARS} \
-               THEN substr(json_extract(m.payload_json, '$.text'), -{MAX_ASSISTANT_TAIL_CHARS}) \
-               ELSE json_extract(m.payload_json, '$.text') \
+             CASE \
+               WHEN t.thread_id IN (SELECT thread_id FROM question_candidates) THEN \
+                 CASE WHEN length(COALESCE(json_extract(m.payload_json, '$.text'), '')) > {MAX_QUESTION_ASSISTANT_TAIL_CHARS} \
+                   THEN substr(json_extract(m.payload_json, '$.text'), -{MAX_QUESTION_ASSISTANT_TAIL_CHARS}) \
+                   ELSE json_extract(m.payload_json, '$.text') \
+                 END \
+               ELSE \
+                 CASE WHEN length(COALESCE(json_extract(m.payload_json, '$.text'), '')) > {MAX_OTHER_ASSISTANT_TAIL_CHARS} \
+                   THEN substr(json_extract(m.payload_json, '$.text'), -{MAX_OTHER_ASSISTANT_TAIL_CHARS}) \
+                   ELSE json_extract(m.payload_json, '$.text') \
+                 END \
              END \
            END AS text_tail, \
            CASE WHEN json_valid(m.payload_json) THEN json_extract(m.payload_json, '$.attachments') END AS attachments_json \
@@ -418,10 +512,10 @@ fn append_turn_item_queries(sql: &mut String, active_cte: &str) {
            CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.title') END AS title, \
            CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.label') END AS label, \
            CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.reason') END AS reason, \
-           CASE WHEN json_valid(payload_json) AND type != 'secret_request' THEN json_extract(payload_json, '$.prompt') END AS prompt, \
-           CASE WHEN json_valid(payload_json) AND type != 'secret_request' THEN json_extract(payload_json, '$.hint') END AS hint, \
-           CASE WHEN json_valid(payload_json) AND type = 'user_input_request' THEN json_extract(payload_json, '$.questions') END AS questions_json, \
-           CASE WHEN json_valid(payload_json) AND type = 'approval_request' THEN json_extract(payload_json, '$.options') END AS options_json \
+           CASE WHEN json_valid(payload_json) AND lower(type) != 'secret_request' THEN json_extract(payload_json, '$.prompt') END AS prompt, \
+           CASE WHEN json_valid(payload_json) AND lower(type) != 'secret_request' THEN json_extract(payload_json, '$.hint') END AS hint, \
+           CASE WHEN json_valid(payload_json) AND lower(type) = 'user_input_request' THEN json_extract(payload_json, '$.questions') END AS questions_json, \
+           CASE WHEN json_valid(payload_json) AND lower(type) = 'approval_request' THEN json_extract(payload_json, '$.options') END AS options_json \
          FROM orchestration_v2_projection_turn_items \
          WHERE thread_id IN (SELECT thread_id FROM active_threads) \
            AND type IN ('user_input_request', 'approval_request', 'secret_request', 'link_request') \
@@ -429,23 +523,49 @@ fn append_turn_item_queries(sql: &mut String, active_cte: &str) {
          ORDER BY updated_at DESC \
          LIMIT 128;\n",
     );
+}
 
-    // Completed html_render attachments (indexed by thread_id + type + status, prefiltered by instr).
-    sql.push_str(active_cte);
-    sql.push_str(
-        "SELECT 'html_render' AS _k, \
+fn build_html_render_sql() -> String {
+    format!(
+        "WITH active_threads AS (\
+           SELECT thread_id, updated_at, \
+             CASE \
+               WHEN json_valid(payload_json) AND json_extract(payload_json, '$.settledOverride') = 'settled' THEN 0 \
+               WHEN json_valid(payload_json) AND (\
+                 json_extract(payload_json, '$.settledOverride') = 'unsettled' \
+                 OR NULLIF(trim(COALESCE(json_extract(payload_json, '$.unsettledAt'), '')), '') IS NOT NULL\
+               ) THEN 1 \
+               ELSE 0 \
+             END AS is_unsettled \
+           FROM orchestration_v2_projection_threads \
+           WHERE deleted_at IS NULL \
+             AND archived_at IS NULL \
+             AND (NOT json_valid(payload_json) OR (\
+               json_extract(payload_json, '$.deletedAt') IS NULL \
+               AND json_extract(payload_json, '$.archivedAt') IS NULL\
+             )) \
+           ORDER BY updated_at DESC \
+           LIMIT {MAX_THREADS}\
+         ), \
+         preview_threads AS (\
+           SELECT thread_id \
+           FROM active_threads \
+           ORDER BY is_unsettled DESC, updated_at DESC \
+           LIMIT {MAX_HTML_RENDER_THREADS}\
+         ) \
+         SELECT 'html_render' AS _k, \
            thread_id, turn_item_id, updated_at, \
            substr(COALESCE(json_extract(payload_json, '$.output'), ''), 1, 8192) AS output_text \
          FROM orchestration_v2_projection_turn_items \
-         WHERE thread_id IN (SELECT thread_id FROM active_threads) \
+         WHERE thread_id IN (SELECT thread_id FROM preview_threads) \
            AND type = 'dynamic_tool' \
            AND status = 'completed' \
            AND instr(payload_json, 'html_render') > 0 \
            AND json_valid(payload_json) \
            AND json_extract(payload_json, '$.toolName') IN ('t3-code.html_render', 'mcp__t3-code__html_render') \
          ORDER BY updated_at DESC \
-         LIMIT 256;\n",
-    );
+         LIMIT {MAX_HTML_RENDER_ROWS};\n"
+    )
 }
 
 fn append_workflow_queries(sql: &mut String, has_runs: bool) {
@@ -485,8 +605,8 @@ fn run_sqlite3_json(
     timeout: Duration,
 ) -> Result<Vec<Value>, String> {
     let safe_db_arg = safe_cli_path_arg(db_path);
-    let mut child = Command::new(sqlite3_bin)
-        .arg("-init")
+    let mut cmd = Command::new(sqlite3_bin);
+    cmd.arg("-init")
         .arg("/dev/null")
         .arg("-bail")
         .arg("-readonly")
@@ -494,9 +614,9 @@ fn run_sqlite3_json(
         .arg(&safe_db_arg)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to launch sqlite3: {e}"))?;
+        .stderr(Stdio::piped());
+    let mut child =
+        spawn_retry_busy(&mut cmd).map_err(|e| format!("failed to launch sqlite3: {e}"))?;
 
     let mut stdin = child
         .stdin
@@ -527,6 +647,9 @@ fn run_sqlite3_json(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = writer.join();
+                    let _ = out_reader.join();
+                    let _ = err_reader.join();
                     return Err(format!(
                         "sqlite3 query timed out after {}ms",
                         timeout.as_millis()
@@ -568,6 +691,20 @@ fn run_sqlite3_json(
     }
 
     parse_json_arrays(&stdout_bytes)
+}
+
+fn spawn_retry_busy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut attempt = 0u8;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 8 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(5 * u64::from(attempt)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn safe_cli_path_arg(path: &Path) -> PathBuf {

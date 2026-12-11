@@ -16,7 +16,6 @@ use mixtape_core::board::{
     MAX_WORKSTREAMS, MachineBoardReport, ParsedBoardMd, PrState, PreviewKind, SubagentCounts,
     ThreadStatus, classify_assistant_turn, is_safe_http_url, is_valid_attachment_id,
     is_valid_t3_id, needs_you_priority, sanitize_machine_slug, thread_is_question_candidate,
-    truncate_utf8,
 };
 use mixtape_fs::board::{read_environment_id, read_project_board, resolve_attachment_path};
 use serde_json::Value;
@@ -1144,8 +1143,77 @@ fn extract_assistant_snippet(text: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let snippet = truncate_utf8(trimmed, MAX_SNIPPET_BYTES).trim();
-    (!snippet.is_empty()).then(|| snippet.to_owned())
+    if trimmed.len() <= MAX_SNIPPET_BYTES {
+        return Some(trimmed.to_owned());
+    }
+
+    let window_start = trimmed.ceil_char_boundary(trimmed.len() - MAX_SNIPPET_BYTES);
+    let prefix = &trimmed[..window_start];
+    let tail = &trimmed[window_start..];
+
+    // If the trailing window already starts cleanly right after a paragraph break, keep it intact.
+    if prefix.ends_with("\n\n") || prefix.ends_with("\r\n\r\n") {
+        let candidate = tail.trim();
+        if !candidate.is_empty() {
+            return Some(candidate.to_owned());
+        }
+    }
+
+    // Prefer the cleanest trailing boundary inside the window:
+    // paragraph break -> line break -> sentence boundary -> whitespace/word boundary -> UTF-8 tail.
+    let candidate = find_after_paragraph_break(tail)
+        .or_else(|| find_after_line_break(tail))
+        .or_else(|| find_after_sentence_boundary(tail))
+        .or_else(|| find_after_whitespace(tail))
+        .unwrap_or_else(|| tail.trim());
+
+    (!candidate.is_empty()).then(|| candidate.to_owned())
+}
+
+fn find_after_paragraph_break(s: &str) -> Option<&str> {
+    let split = match (s.find("\r\n\r\n"), s.find("\n\n")) {
+        (Some(a), Some(b)) => {
+            if a <= b {
+                Some(a + 4)
+            } else {
+                Some(b + 2)
+            }
+        }
+        (Some(a), None) => Some(a + 4),
+        (None, Some(b)) => Some(b + 2),
+        (None, None) => None,
+    }?;
+    let after = s[split..].trim();
+    (!after.is_empty()).then_some(after)
+}
+
+fn find_after_line_break(s: &str) -> Option<&str> {
+    let pos = s.find('\n')?;
+    let after = s[pos + 1..].trim();
+    (!after.is_empty()).then_some(after)
+}
+
+fn find_after_sentence_boundary(s: &str) -> Option<&str> {
+    for (idx, ch) in s.char_indices() {
+        if matches!(ch, '.' | '?' | '!') {
+            let next_idx = idx + ch.len_utf8();
+            if let Some(rest) = s.get(next_idx..)
+                && rest.starts_with(char::is_whitespace)
+            {
+                let after = rest.trim();
+                if !after.is_empty() {
+                    return Some(after);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_after_whitespace(s: &str) -> Option<&str> {
+    let pos = s.find(char::is_whitespace)?;
+    let after = s[pos..].trim();
+    (!after.is_empty()).then_some(after)
 }
 
 /// Ensures an extraordinarily dense snapshot stays strictly within [`MAX_REPORT_BYTES`] by
@@ -1170,5 +1238,59 @@ fn trim_to_report_budget(report: &mut MachineBoardReport) {
         } else {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_assistant_snippet_prefers_clean_trailing_boundaries() {
+        assert_eq!(extract_assistant_snippet("   "), None);
+        assert_eq!(
+            extract_assistant_snippet("  Short reply.  ").as_deref(),
+            Some("Short reply.")
+        );
+
+        // Exceeds MAX_SNIPPET_BYTES with a clean trailing paragraph -> starts at paragraph boundary.
+        let long_intro = "Earlier build output line. ".repeat(40);
+        let with_para = format!("{long_intro}\n\nFinal trailing summary paragraph.");
+        assert!(with_para.len() > MAX_SNIPPET_BYTES);
+        let para_snippet = extract_assistant_snippet(&with_para).unwrap();
+        assert_eq!(para_snippet, "Final trailing summary paragraph.");
+        assert!(para_snippet.len() <= MAX_SNIPPET_BYTES);
+
+        // Single huge paragraph with multiple sentences -> starts cleanly at a sentence boundary.
+        let sentences = (1..=30)
+            .map(|i| format!("Sentence number {i:02} completed cleanly with verified status."))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(sentences.len() > MAX_SNIPPET_BYTES);
+        let sent_snippet = extract_assistant_snippet(&sentences).unwrap();
+        assert!(sent_snippet.len() <= MAX_SNIPPET_BYTES);
+        assert!(
+            sent_snippet.starts_with("Sentence number "),
+            "expected clean sentence start, got: {sent_snippet:?}"
+        );
+        assert!(
+            sent_snippet.ends_with("Sentence number 30 completed cleanly with verified status.")
+        );
+
+        // Single unbroken sentence without punctuation -> starts cleanly at a word boundary.
+        let words = "alpha beta gamma delta ".repeat(50);
+        assert!(words.len() > MAX_SNIPPET_BYTES);
+        let word_snippet = extract_assistant_snippet(&words).unwrap();
+        assert!(word_snippet.len() <= MAX_SNIPPET_BYTES);
+        let first_word = word_snippet.split_whitespace().next().unwrap();
+        assert!(
+            matches!(first_word, "alpha" | "beta" | "gamma" | "delta"),
+            "sliced mid-word: {first_word:?}"
+        );
+
+        // Unbroken single token fallback stays within cap and valid UTF-8.
+        let solid = "x".repeat(MAX_SNIPPET_BYTES + 200);
+        let solid_snippet = extract_assistant_snippet(&solid).unwrap();
+        assert_eq!(solid_snippet.len(), MAX_SNIPPET_BYTES);
     }
 }
