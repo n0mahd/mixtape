@@ -209,6 +209,26 @@ impl ClaudeAgentsMd {
     }
 }
 
+/// Per-project instruction file overrides (`[instructions.project.<slug>."<file>"]` in
+/// `mixtape/placements.toml`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ProjectInstructionRule {
+    /// Agents explicitly opted out / silenced for this project instruction file.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub off: BTreeSet<HarnessKind>,
+    /// Agents explicitly opted into a local git-excluded bridge for this file.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub bridge: BTreeSet<HarnessKind>,
+}
+
+impl ProjectInstructionRule {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.off.is_empty() && self.bridge.is_empty()
+    }
+}
+
 /// How agents read instruction files, where the owner chose.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -216,12 +236,267 @@ pub struct InstructionSettings {
     /// `None`: Mixtape leaves Claude Code's setting as each machine has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_reads_agents_md: Option<ClaudeAgentsMd>,
+    /// Agents opted out of Global `AGENTS.md`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub global_off: BTreeSet<HarnessKind>,
+    /// Per-project instruction file rules, keyed by project slug -> instruction filename
+    /// (for example `"CLAUDE.md"`, `"AGENTS.md"`, `"GEMINI.md"`, `"CLAUDE.local.md"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project: BTreeMap<String, BTreeMap<String, ProjectInstructionRule>>,
 }
 
 impl InstructionSettings {
     #[must_use]
-    pub const fn is_default(&self) -> bool {
+    pub fn is_default(&self) -> bool {
         self.claude_reads_agents_md.is_none()
+            && self.global_off.is_empty()
+            && self
+                .project
+                .values()
+                .all(|files| files.values().all(ProjectInstructionRule::is_empty))
+    }
+
+    /// Whether `h` is opted out of Global `AGENTS.md`.
+    #[must_use]
+    pub fn instruction_global_off(&self, h: HarnessKind) -> bool {
+        self.global_off.contains(&h)
+    }
+
+    /// Opts `h` out of (`off == true`) or back into (`off == false`) Global `AGENTS.md`.
+    /// Returns `true` if the stored set changed.
+    pub fn set_instruction_global_off(&mut self, h: HarnessKind, off: bool) -> bool {
+        if off {
+            self.global_off.insert(h)
+        } else {
+            self.global_off.remove(&h)
+        }
+    }
+
+    /// Returns the non-empty rule for `(slug, file)`, if any.
+    #[must_use]
+    pub fn project_instruction_rule(
+        &self,
+        slug: &str,
+        file: &str,
+    ) -> Option<&ProjectInstructionRule> {
+        self.project
+            .get(slug)
+            .and_then(|files| files.get(file))
+            .filter(|rule| !rule.is_empty())
+    }
+
+    /// Sets whether `h` is explicitly opted out of project `slug`'s instruction `file`.
+    /// Mutually exclusive with `bridge`; auto-prunes empty rules and empty project maps.
+    /// Returns `true` if the stored rules changed.
+    pub fn set_project_instruction_off(
+        &mut self,
+        slug: &str,
+        file: &str,
+        h: HarnessKind,
+        off: bool,
+    ) -> bool {
+        if off {
+            let rule = self
+                .project
+                .entry(slug.to_owned())
+                .or_default()
+                .entry(file.to_owned())
+                .or_default();
+            let cleared_bridge = rule.bridge.remove(&h);
+            let inserted_off = rule.off.insert(h);
+            cleared_bridge || inserted_off
+        } else {
+            let Some(files) = self.project.get_mut(slug) else {
+                return false;
+            };
+            let Some(rule) = files.get_mut(file) else {
+                return false;
+            };
+            let removed = rule.off.remove(&h);
+            if rule.is_empty() {
+                files.remove(file);
+            }
+            if files.is_empty() {
+                self.project.remove(slug);
+            }
+            removed
+        }
+    }
+
+    /// Sets whether `h` is explicitly opted into a local git-excluded bridge for project
+    /// `slug`'s instruction `file`. Mutually exclusive with `off`; auto-prunes empty rules
+    /// and empty project maps. Returns `true` if the stored rules changed.
+    pub fn set_project_instruction_bridge(
+        &mut self,
+        slug: &str,
+        file: &str,
+        h: HarnessKind,
+        on: bool,
+    ) -> bool {
+        if on {
+            let rule = self
+                .project
+                .entry(slug.to_owned())
+                .or_default()
+                .entry(file.to_owned())
+                .or_default();
+            let cleared_off = rule.off.remove(&h);
+            let inserted_bridge = rule.bridge.insert(h);
+            cleared_off || inserted_bridge
+        } else {
+            let Some(files) = self.project.get_mut(slug) else {
+                return false;
+            };
+            let Some(rule) = files.get_mut(file) else {
+                return false;
+            };
+            let removed = rule.bridge.remove(&h);
+            if rule.is_empty() {
+                files.remove(file);
+            }
+            if files.is_empty() {
+                self.project.remove(slug);
+            }
+            removed
+        }
+    }
+}
+
+/// A local git-excluded bridge in a project root that lets an agent read an instruction
+/// file whose filename that agent does not load natively.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum InstructionBridgeKind {
+    /// Relative symlink `<project_root>/<link_name> -> <target>`.
+    Symlink {
+        link_name: &'static str,
+        target: String,
+    },
+    /// Claude Code import file `<project_root>/<file_name>` containing the Mixtape bridge
+    /// marker and `@<import_target>`.
+    ClaudeImport {
+        file_name: &'static str,
+        import_target: String,
+    },
+}
+
+impl InstructionBridgeKind {
+    /// The output filename created in the project root (`link_name` or `file_name`).
+    #[must_use]
+    pub const fn output_file(&self) -> &'static str {
+        match self {
+            Self::Symlink { link_name, .. } => link_name,
+            Self::ClaudeImport { file_name, .. } => file_name,
+        }
+    }
+
+    /// The source instruction filename in the project root that this bridge points to.
+    #[must_use]
+    pub fn source_file(&self) -> &str {
+        match self {
+            Self::Symlink { target, .. } => target,
+            Self::ClaudeImport { import_target, .. } => import_target,
+        }
+    }
+}
+
+/// Returns whether `name` is a plain single-segment root filename without path separators,
+/// traversal (`..`), or control characters (including NUL).
+fn is_plain_root_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\0'])
+        && !name.contains("..")
+        && !name.chars().any(char::is_control)
+}
+
+/// Returns the local git-excluded bridge that lets `harness` read `source_file` in a
+/// project root, or `None` if `harness` already loads `source_file` natively, is a host
+/// without project instruction files, or `source_file` is not a supported plain root
+/// instruction filename.
+///
+/// Aligned with `mixtape-harness::readers`:
+/// - `CLAUDE.md`: Codex, Antigravity, Kiro -> symlink `AGENTS.md`; Gemini -> symlink
+///   `GEMINI.md`. (Claude Code, `OpenCode`, Pi, Amp, Muse, Grok, Cursor, Copilot read it
+///   natively.)
+/// - `CLAUDE.local.md`: Codex, `OpenCode`, Pi, Antigravity, Amp, Muse, Copilot, Kiro ->
+///   symlink `AGENTS.md`; Gemini -> symlink `GEMINI.md`. (Claude Code, Grok, Cursor read
+///   it natively.)
+/// - `AGENTS.md`: Claude Code -> `CLAUDE.md` import (`@AGENTS.md`); Gemini -> symlink
+///   `GEMINI.md`. (All other 10 agents read `AGENTS.md` natively.)
+/// - `GEMINI.md`: Codex, `OpenCode`, Pi, Amp, Muse, Cursor, Kiro -> symlink `AGENTS.md`;
+///   Claude Code -> `CLAUDE.md` import (`@GEMINI.md`). (Antigravity, Gemini, Copilot read
+///   `GEMINI.md` natively; Grok skips git-ignored files so a local git-excluded bridge
+///   would be ignored.)
+#[must_use]
+pub fn bridge_for_project_instruction(
+    source_file: &str,
+    harness: HarnessKind,
+) -> Option<InstructionBridgeKind> {
+    if !is_plain_root_filename(source_file) || harness.is_host() {
+        return None;
+    }
+    match source_file {
+        "CLAUDE.md" => match harness {
+            HarnessKind::Codex | HarnessKind::Antigravity | HarnessKind::Kiro => {
+                Some(InstructionBridgeKind::Symlink {
+                    link_name: "AGENTS.md",
+                    target: source_file.to_owned(),
+                })
+            }
+            HarnessKind::Gemini => Some(InstructionBridgeKind::Symlink {
+                link_name: "GEMINI.md",
+                target: source_file.to_owned(),
+            }),
+            _ => None,
+        },
+        "CLAUDE.local.md" => match harness {
+            HarnessKind::Codex
+            | HarnessKind::OpenCode
+            | HarnessKind::Pi
+            | HarnessKind::Antigravity
+            | HarnessKind::Amp
+            | HarnessKind::Muse
+            | HarnessKind::Copilot
+            | HarnessKind::Kiro => Some(InstructionBridgeKind::Symlink {
+                link_name: "AGENTS.md",
+                target: source_file.to_owned(),
+            }),
+            HarnessKind::Gemini => Some(InstructionBridgeKind::Symlink {
+                link_name: "GEMINI.md",
+                target: source_file.to_owned(),
+            }),
+            _ => None,
+        },
+        "AGENTS.md" => match harness {
+            HarnessKind::ClaudeCode => Some(InstructionBridgeKind::ClaudeImport {
+                file_name: "CLAUDE.md",
+                import_target: "AGENTS.md".to_owned(),
+            }),
+            HarnessKind::Gemini => Some(InstructionBridgeKind::Symlink {
+                link_name: "GEMINI.md",
+                target: "AGENTS.md".to_owned(),
+            }),
+            _ => None,
+        },
+        "GEMINI.md" => match harness {
+            HarnessKind::Codex
+            | HarnessKind::OpenCode
+            | HarnessKind::Pi
+            | HarnessKind::Amp
+            | HarnessKind::Muse
+            | HarnessKind::Cursor
+            | HarnessKind::Kiro => Some(InstructionBridgeKind::Symlink {
+                link_name: "AGENTS.md",
+                target: "GEMINI.md".to_owned(),
+            }),
+            HarnessKind::ClaudeCode => Some(InstructionBridgeKind::ClaudeImport {
+                file_name: "CLAUDE.md",
+                import_target: "GEMINI.md".to_owned(),
+            }),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -334,6 +609,55 @@ impl Placements {
         let mut p = self.of(&home, name).clone();
         p.auto_update = value;
         self.set(&home, name, p);
+    }
+
+    /// Whether `h` is opted out of Global `AGENTS.md`.
+    #[must_use]
+    pub fn instruction_global_off(&self, h: HarnessKind) -> bool {
+        self.instructions.instruction_global_off(h)
+    }
+
+    /// Opts `h` out of (`off == true`) or back into (`off == false`) Global `AGENTS.md`.
+    /// Returns `true` if the stored set changed.
+    pub fn set_instruction_global_off(&mut self, h: HarnessKind, off: bool) -> bool {
+        self.instructions.set_instruction_global_off(h, off)
+    }
+
+    /// Returns the non-empty instruction rule for project `slug` and `file`, if any.
+    #[must_use]
+    pub fn project_instruction_rule(
+        &self,
+        slug: &str,
+        file: &str,
+    ) -> Option<&ProjectInstructionRule> {
+        self.instructions.project_instruction_rule(slug, file)
+    }
+
+    /// Sets whether `h` is explicitly opted out of project `slug`'s instruction `file`.
+    /// Mutually exclusive with `bridge`; auto-prunes empty rules and empty project maps.
+    pub fn set_project_instruction_off(
+        &mut self,
+        slug: &str,
+        file: &str,
+        h: HarnessKind,
+        off: bool,
+    ) -> bool {
+        self.instructions
+            .set_project_instruction_off(slug, file, h, off)
+    }
+
+    /// Sets whether `h` is explicitly opted into a local git-excluded bridge for project
+    /// `slug`'s instruction `file`. Mutually exclusive with `off`; auto-prunes empty rules
+    /// and empty project maps.
+    pub fn set_project_instruction_bridge(
+        &mut self,
+        slug: &str,
+        file: &str,
+        h: HarnessKind,
+        on: bool,
+    ) -> bool {
+        self.instructions
+            .set_project_instruction_bridge(slug, file, h, on)
     }
 }
 
@@ -469,5 +793,240 @@ mod tests {
         p.set_auto_update(&Scope::Project(proj.clone()), &pskill, None);
         assert_eq!(p, Placements::default());
         assert_eq!(serde_json::to_string(&p).unwrap(), "{}");
+    }
+
+    #[test]
+    fn instruction_settings_roundtrip_mutual_exclusivity_and_pruning() {
+        let mut p = Placements::default();
+        assert!(p.instructions.is_default());
+        assert!(!p.instruction_global_off(HarnessKind::Codex));
+        assert_eq!(p.project_instruction_rule("mixtape", "CLAUDE.md"), None);
+        assert_eq!(serde_json::to_string(&p).unwrap(), "{}");
+
+        // Global off toggle and idempotency.
+        assert!(p.set_instruction_global_off(HarnessKind::Codex, true));
+        assert!(!p.set_instruction_global_off(HarnessKind::Codex, true));
+        assert!(p.instruction_global_off(HarnessKind::Codex));
+        assert!(!p.instructions.is_default());
+
+        // Project bridge and off are mutually exclusive.
+        assert!(p.set_project_instruction_bridge("mixtape", "CLAUDE.md", HarnessKind::Codex, true));
+        assert!(!p.set_project_instruction_bridge(
+            "mixtape",
+            "CLAUDE.md",
+            HarnessKind::Codex,
+            true
+        ));
+        let rule = p.project_instruction_rule("mixtape", "CLAUDE.md").unwrap();
+        assert!(rule.bridge.contains(&HarnessKind::Codex));
+        assert!(rule.off.is_empty());
+
+        // Setting `off = true` removes the same harness from `bridge`.
+        assert!(p.set_project_instruction_off("mixtape", "CLAUDE.md", HarnessKind::Codex, true));
+        let rule = p.project_instruction_rule("mixtape", "CLAUDE.md").unwrap();
+        assert!(rule.off.contains(&HarnessKind::Codex));
+        assert!(!rule.bridge.contains(&HarnessKind::Codex));
+
+        // Setting `bridge = true` removes the same harness from `off`.
+        assert!(p.set_project_instruction_bridge("mixtape", "CLAUDE.md", HarnessKind::Codex, true));
+        assert!(p.set_project_instruction_bridge(
+            "mixtape",
+            "CLAUDE.md",
+            HarnessKind::Gemini,
+            true
+        ));
+        let rule = p.project_instruction_rule("mixtape", "CLAUDE.md").unwrap();
+        assert!(rule.off.is_empty());
+        assert_eq!(
+            rule.bridge,
+            BTreeSet::from([HarnessKind::Codex, HarnessKind::Gemini])
+        );
+
+        // Serde round-trip preserves exact kebab-case keys.
+        p.instructions.claude_reads_agents_md = Some(ClaudeAgentsMd::Alongside);
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(json.contains("\"global-off\":[\"codex\"]"), "{json}");
+        assert!(
+            json.contains("\"claude-reads-agents-md\":\"alongside\""),
+            "{json}"
+        );
+        assert!(json.contains("\"CLAUDE.md\""), "{json}");
+        assert_eq!(serde_json::from_str::<Placements>(&json).unwrap(), p);
+
+        // Clearing everything back to defaults prunes nested project maps and elides [instructions].
+        p.instructions.claude_reads_agents_md = None;
+        assert!(p.set_instruction_global_off(HarnessKind::Codex, false));
+        assert!(!p.set_instruction_global_off(HarnessKind::Codex, false));
+        assert!(p.set_project_instruction_bridge(
+            "mixtape",
+            "CLAUDE.md",
+            HarnessKind::Codex,
+            false
+        ));
+        assert!(p.set_project_instruction_bridge(
+            "mixtape",
+            "CLAUDE.md",
+            HarnessKind::Gemini,
+            false
+        ));
+        assert!(!p.set_project_instruction_bridge(
+            "mixtape",
+            "CLAUDE.md",
+            HarnessKind::Gemini,
+            false
+        ));
+        assert!(!p.set_project_instruction_off("mixtape", "CLAUDE.md", HarnessKind::Codex, false));
+        assert!(p.instructions.project.is_empty());
+        assert!(p.instructions.is_default());
+        assert_eq!(p, Placements::default());
+        assert_eq!(serde_json::to_string(&p).unwrap(), "{}");
+    }
+
+    #[test]
+    fn bridge_for_project_instruction_covers_all_harnesses_and_rejects_bad_paths() {
+        use HarnessKind::{
+            Amp, Antigravity, ClaudeCode, ClaudeDesktop, Codex, Copilot, Cursor, Gemini, Grok,
+            Herdr, Kiro, Muse, OpenCode, Pi, T3,
+        };
+        use InstructionBridgeKind::{ClaudeImport, Symlink};
+
+        let sym = |link: &'static str, target: &str| {
+            Some(Symlink {
+                link_name: link,
+                target: target.to_owned(),
+            })
+        };
+        let imp = |file: &'static str, target: &str| {
+            Some(ClaudeImport {
+                file_name: file,
+                import_target: target.to_owned(),
+            })
+        };
+
+        for (file, harness, want) in [
+            // CLAUDE.md
+            ("CLAUDE.md", ClaudeCode, None),
+            ("CLAUDE.md", Codex, sym("AGENTS.md", "CLAUDE.md")),
+            ("CLAUDE.md", OpenCode, None),
+            ("CLAUDE.md", Pi, None),
+            ("CLAUDE.md", Antigravity, sym("AGENTS.md", "CLAUDE.md")),
+            ("CLAUDE.md", Amp, None),
+            ("CLAUDE.md", Muse, None),
+            ("CLAUDE.md", Grok, None),
+            ("CLAUDE.md", Cursor, None),
+            ("CLAUDE.md", Gemini, sym("GEMINI.md", "CLAUDE.md")),
+            ("CLAUDE.md", Copilot, None),
+            ("CLAUDE.md", Kiro, sym("AGENTS.md", "CLAUDE.md")),
+            // CLAUDE.local.md
+            ("CLAUDE.local.md", ClaudeCode, None),
+            (
+                "CLAUDE.local.md",
+                Codex,
+                sym("AGENTS.md", "CLAUDE.local.md"),
+            ),
+            (
+                "CLAUDE.local.md",
+                OpenCode,
+                sym("AGENTS.md", "CLAUDE.local.md"),
+            ),
+            ("CLAUDE.local.md", Pi, sym("AGENTS.md", "CLAUDE.local.md")),
+            (
+                "CLAUDE.local.md",
+                Antigravity,
+                sym("AGENTS.md", "CLAUDE.local.md"),
+            ),
+            ("CLAUDE.local.md", Amp, sym("AGENTS.md", "CLAUDE.local.md")),
+            ("CLAUDE.local.md", Muse, sym("AGENTS.md", "CLAUDE.local.md")),
+            ("CLAUDE.local.md", Grok, None),
+            ("CLAUDE.local.md", Cursor, None),
+            (
+                "CLAUDE.local.md",
+                Gemini,
+                sym("GEMINI.md", "CLAUDE.local.md"),
+            ),
+            (
+                "CLAUDE.local.md",
+                Copilot,
+                sym("AGENTS.md", "CLAUDE.local.md"),
+            ),
+            ("CLAUDE.local.md", Kiro, sym("AGENTS.md", "CLAUDE.local.md")),
+            // AGENTS.md
+            ("AGENTS.md", ClaudeCode, imp("CLAUDE.md", "AGENTS.md")),
+            ("AGENTS.md", Codex, None),
+            ("AGENTS.md", OpenCode, None),
+            ("AGENTS.md", Pi, None),
+            ("AGENTS.md", Antigravity, None),
+            ("AGENTS.md", Amp, None),
+            ("AGENTS.md", Muse, None),
+            ("AGENTS.md", Grok, None),
+            ("AGENTS.md", Cursor, None),
+            ("AGENTS.md", Gemini, sym("GEMINI.md", "AGENTS.md")),
+            ("AGENTS.md", Copilot, None),
+            ("AGENTS.md", Kiro, None),
+            // GEMINI.md
+            ("GEMINI.md", ClaudeCode, imp("CLAUDE.md", "GEMINI.md")),
+            ("GEMINI.md", Codex, sym("AGENTS.md", "GEMINI.md")),
+            ("GEMINI.md", OpenCode, sym("AGENTS.md", "GEMINI.md")),
+            ("GEMINI.md", Pi, sym("AGENTS.md", "GEMINI.md")),
+            ("GEMINI.md", Antigravity, None),
+            ("GEMINI.md", Amp, sym("AGENTS.md", "GEMINI.md")),
+            ("GEMINI.md", Muse, sym("AGENTS.md", "GEMINI.md")),
+            ("GEMINI.md", Grok, None),
+            ("GEMINI.md", Cursor, sym("AGENTS.md", "GEMINI.md")),
+            ("GEMINI.md", Gemini, None),
+            ("GEMINI.md", Copilot, None),
+            ("GEMINI.md", Kiro, sym("AGENTS.md", "GEMINI.md")),
+            // Hosts never bridge.
+            ("CLAUDE.md", T3, None),
+            ("CLAUDE.md", Herdr, None),
+            ("CLAUDE.md", ClaudeDesktop, None),
+            ("AGENTS.md", T3, None),
+            ("GEMINI.md", Herdr, None),
+        ] {
+            assert_eq!(
+                bridge_for_project_instruction(file, harness),
+                want,
+                "{file} / {harness}"
+            );
+        }
+    }
+
+    #[test]
+    fn bridge_for_project_instruction_rejects_bad_and_unknown_paths() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../CLAUDE.md",
+            ".claude/CLAUDE.md",
+            "sub/AGENTS.md",
+            "CLAUDE.md/..",
+            "a\\CLAUDE.md",
+            "CLAUDE..md",
+            "README.md",
+            "CLAUDE.md\0",
+            "CLAUDE.md\n",
+            "CLAUDE.md\r",
+            "CLAUDE.md\t",
+            "CLAUDE.md\x1b",
+        ] {
+            for h in HarnessKind::ALL {
+                assert_eq!(bridge_for_project_instruction(bad, h), None, "{bad:?} {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_instructions_settings_deserialize_with_empty_defaults() {
+        let legacy: Placements =
+            serde_json::from_str(r#"{"instructions":{"claude-reads-agents-md":"alongside"}}"#)
+                .unwrap();
+        assert_eq!(
+            legacy.instructions.claude_reads_agents_md,
+            Some(ClaudeAgentsMd::Alongside)
+        );
+        assert!(legacy.instructions.global_off.is_empty());
+        assert!(legacy.instructions.project.is_empty());
+        assert!(!legacy.instructions.is_default());
     }
 }

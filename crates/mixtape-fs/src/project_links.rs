@@ -19,7 +19,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use mixtape_core::kernel::Slug;
@@ -109,15 +109,19 @@ impl std::error::Error for LinkError {}
 
 /// Paths git tracks in a checkout, relative to its root, with `/` separators.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Tracked(BTreeSet<String>);
+pub(crate) struct Tracked(BTreeSet<String>);
 
 impl Tracked {
-    fn covers(&self, rel: &str) -> bool {
+    pub(crate) fn covers(&self, rel: &str) -> bool {
         let rel = rel.trim_end_matches('/');
+        if self.0.contains(rel) {
+            return true;
+        }
+        let prefix = format!("{rel}/");
         self.0
-            .range(rel.to_owned()..)
+            .range(prefix.clone()..)
             .next()
-            .is_some_and(|p| p == rel || p.strip_prefix(rel).is_some_and(|r| r.starts_with('/')))
+            .is_some_and(|p| p.starts_with(&prefix))
     }
 }
 
@@ -128,17 +132,7 @@ fn validate_name(name: &str) -> Result<(), LinkError> {
 }
 
 fn read_small_regular(path: &Path, max: u64) -> Option<Vec<u8>> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > max {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .ok()?
-        .take(max)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    Some(bytes)
+    crate::safe_path::read_bounded_regular(path, max).ok()
 }
 
 fn ensure_real_git_dir(root: &Path) -> Result<PathBuf, LinkError> {
@@ -173,16 +167,23 @@ fn hash_len_for(git: &Path) -> usize {
     if sha256 { 32 } else { 20 }
 }
 
-fn read_tracked(git: &Path) -> Result<Tracked, LinkError> {
-    let index = git.join("index");
-    if fs::symlink_metadata(&index).is_err() {
-        return Ok(Tracked::default());
+pub(crate) fn read_tracked_from(index_dir: &Path, config_dir: &Path) -> Result<Tracked, String> {
+    let index = index_dir.join("index");
+    match fs::symlink_metadata(&index) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Tracked::default()),
+        Err(e) => return Err(format!("Its git index can't be inspected: {e}.")),
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err("Its git index isn't a regular file.".to_owned());
+        }
+        Ok(_) => {}
     }
-    let bytes = read_small_regular(&index, MAX_INDEX)
-        .ok_or_else(|| LinkError::Io("Its git index can't be read.".to_owned()))?;
-    parse_index(&bytes, hash_len_for(git))
-        .map(Tracked)
-        .map_err(LinkError::Io)
+    let bytes = crate::safe_path::read_bounded_regular(&index, MAX_INDEX)
+        .map_err(|e| format!("Its git index can't be read: {e}."))?;
+    parse_index(&bytes, hash_len_for(config_dir)).map(Tracked)
+}
+
+fn read_tracked(git: &Path) -> Result<Tracked, LinkError> {
+    read_tracked_from(git, git).map_err(LinkError::Io)
 }
 
 fn parse_index(b: &[u8], hash_len: usize) -> Result<BTreeSet<String>, String> {
@@ -788,5 +789,20 @@ mod tests {
             ],
         );
         assert!(has_origin_remote(&proj));
+    }
+
+    #[test]
+    fn tracked_covers_handles_ascii_punctuation_before_slash() {
+        let tracked = Tracked(BTreeSet::from([
+            "a-b".to_owned(),
+            "a.md".to_owned(),
+            "a/nested.txt".to_owned(),
+            "exact.md".to_owned(),
+        ]));
+        assert!(tracked.covers("exact.md"));
+        assert!(tracked.covers("a"));
+        assert!(tracked.covers("a/"));
+        assert!(!tracked.covers("a-"));
+        assert!(!tracked.covers("b"));
     }
 }

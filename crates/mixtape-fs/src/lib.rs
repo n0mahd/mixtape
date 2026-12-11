@@ -16,6 +16,7 @@ pub mod gitconfig;
 mod harness;
 pub mod hook_carry;
 pub mod hook_files;
+pub mod instruction_links;
 pub mod library;
 pub mod lock;
 pub mod mcp;
