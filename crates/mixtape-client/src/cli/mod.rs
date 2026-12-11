@@ -56,8 +56,8 @@ pub const USAGE: &str = "\
   mxtp memory import [name | --all] | remove <name>
   mxtp hooks list [--json] | show <name> [--project P] [--json]
   mxtp hooks enable <name> [--project P] | disable <name> [--project P]
-  mxtp hooks remove <name> [--project P] | import [name | --all]
-  mxtp hooks propose [key | --all] [--dry-run] [--json]
+  mxtp hooks remove <name> [--project P] | import [key | --all] [--allow-tool] [--json]
+  mxtp hooks propose [key | --all] [--allow-tool] [--dry-run] [--json]
                                                   list or stage local outside hooks as hub proposals
   mxtp mcp list [--json] | remove <name>
   mxtp mcp activity [--q Q] [--server S] [--machine M] [--verdict V] [--json]
@@ -269,7 +269,7 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
                 None,
             )
         }
-        ("hooks", "import") => import(io, &a, "hooks"),
+        ("hooks", "import") => hooks_import(io, &a),
         ("hooks", "propose") => Err(
             "`mxtp hooks propose` runs locally against this paired machine's config (client.toml)."
                 .to_owned(),
@@ -798,7 +798,27 @@ fn skills_remove(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     )
 }
 
-/// `skills|memory|hooks import [name | --all]`.
+/// `hooks import [key | --all] [--allow-tool] [--machine M]`.
+fn hooks_import(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
+    a.only(&["--all", "--allow-tool", "--machine"])?;
+    if let Some(machine) = a.value("--machine") {
+        return Err(format!(
+            "Importing hooks from remote machine {machine} requires passkey confirmation on the hub (/hooks#outside), or run `mxtp hooks propose` on {machine} to stage a proposal."
+        ));
+    }
+    let allow_tool = a.flag("--allow-tool");
+    let mut body = match (a.word(1), a.flag("--all")) {
+        (Some(n), false) => json!({ "name": n }),
+        (None, true) => json!({}),
+        _ => return Err("name one to bring in, or --all".to_owned()),
+    };
+    if allow_tool {
+        body["allow_tool"] = json!(true);
+    }
+    change(io, a, "POST", "/api/admin/hooks/import", Some(&body))
+}
+
+/// `skills|memory import [name | --all]`.
 fn import(io: &mut dyn Io, a: &Args, what: &str) -> Result<ExitCode, String> {
     a.only(&["--all"])?;
     let body = match (a.word(1), a.flag("--all")) {
@@ -1434,6 +1454,22 @@ mod tests {
                 Some(json!({ "enabled": true })),
             ),
             (
+                "hooks",
+                vec!["import", "omarchy-hook", "--allow-tool"],
+                vec![],
+                "POST",
+                "/api/admin/hooks/import",
+                Some(json!({ "name": "omarchy-hook", "allow_tool": true })),
+            ),
+            (
+                "hooks",
+                vec!["import", "--all", "--allow-tool"],
+                vec![],
+                "POST",
+                "/api/admin/hooks/import",
+                Some(json!({ "allow_tool": true })),
+            ),
+            (
                 "mcp",
                 vec!["remove", "search"],
                 vec![],
@@ -1588,6 +1624,15 @@ mod tests {
             "revoke-all needs the passkey, not the CLI token"
         );
         assert!(f.said[0].contains("/cookies#revoke-all"), "{:?}", f.said);
+    }
+
+    #[test]
+    fn hooks_import_remote_machine_points_to_passkey_confirmed_hub_flow() {
+        let mut f = Fake::default();
+        let err = run(&mut f, "hooks", &["import", "--machine", "workstation"]).unwrap_err();
+        assert!(err.contains("/hooks#outside"), "{err}");
+        assert!(err.contains("mxtp hooks propose"), "{err}");
+        assert_eq!(f.calls.len(), 0);
     }
 
     #[test]

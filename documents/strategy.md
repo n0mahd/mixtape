@@ -110,6 +110,11 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
 - Everything the hub's pages change can be changed from the terminal (`mxtp skills|
   instructions|memory|hooks|mcp|proposals|settings|sync`), through the same operations.
   Convention, helped by `Actor`: an operation the pages and the CLI share takes one.
+- **Universal Import Parity:** Every item Mixtape surfaces as outside Mixtape (Skills,
+  Instructions, Memory, Hooks, MCP, Subagents, Cookies, Artifacts — local or remote) must
+  offer a clear UI import path alongside CLI parity (subject to passkey and security gates
+  for executable or credentialed items), plus an explicit way to leave it outside when
+  applicable. Convention, reinforced by route and browser journeys.
 - A hub-run MCP server runs only walled off, out of sight of the hub's keystore, state,
   config, home and repos, and dies with its server; without a working bubblewrap none
   runs. Enforced by `crates/mixtape-gateway/tests/suite/sandbox.rs`,

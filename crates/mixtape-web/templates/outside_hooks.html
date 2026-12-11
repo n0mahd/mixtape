@@ -18,7 +18,7 @@
   {% else %}
   <ul class="rows" data-filterable>
     {% for f in outside.rows %}
-    <li data-filter-text="{{ f.name }} {{ f.command }} {{ f.harness }} {{ f.event }} {{ f.config }}{% if !f.project.is_empty() %} {{ f.project }}{% endif %}">
+    <li data-filter-text="{{ f.name }} {{ f.command }} {{ f.harness }} {{ f.event }} {{ f.config }}{% if !f.project.is_empty() %} {{ f.project }}{% endif %}{% if !f.tool_owner.is_empty() %} {{ f.tool_owner }}{% endif %}">
       <details class="row">
         <summary>
           <span class="mark lead" role="img" aria-label="{{ f.harness }}" title="{{ f.harness }}">{{ f.icon|safe }}</span>
@@ -26,6 +26,7 @@
             <span class="row-title-line">
               <span class="row-name mono-name">{{ f.command }}</span>
               {% if !f.project.is_empty() %}<span class="badge scope-badge">{{ f.project }}</span>{% endif %}
+              {% if !f.tool_owner.is_empty() %}<span class="badge badge-muted">{{ f.tool_owner }}</span>{% endif %}
             </span>
           </span>
           <span class="row-meta">{{ f.event }}</span>
@@ -34,8 +35,14 @@
         </summary>
         <div class="drawer">
           <span class="mono muted">{{ crate::views::breakable(f.config)|safe }}{% if !f.timeout.is_empty() %} · times out after {{ f.timeout }}{% endif %}</span>
+          {% if !f.tool_owner.is_empty() %}
+          <p class="drawer-note">{{ f.tool_owner }} — you can still import a copy into Mixtape.</p>
+          {% endif %}
+          {% if !f.flag.is_empty() %}
+          <p class="problem-line">{% include "problem_icon.html" %}<span>{{ f.flag }}</span></p>
+          {% endif %}
           {% if f.importable %}
-          <pre class="ink-block">{{ f.command }}</pre>
+          <pre class="ink-block wrap">{{ f.command }}</pre>
           {% if f.cleanup_notice.is_empty() %}
           <p class="drawer-note">Once imported, Mixtape's copy replaces this one and runs for {{ f.harness }} only, from an update you sign.</p>
           {% else %}
@@ -51,6 +58,7 @@
             <form class="inline-form" method="post" action="/import/hook" data-send-on-save>
               <input type="hidden" name="csrf" value="{{ page.csrf }}">
               <input type="hidden" name="key" value="{{ f.key }}">
+              {% if f.allow_tool %}<input type="hidden" name="allow_tool" value="1">{% endif %}
               <label class="field-inline" for="hook-name-{{ loop.index }}">Name</label>
               <input id="hook-name-{{ loop.index }}" class="input-small mono" type="text" name="name" value="{{ f.name }}" pattern="[a-z0-9]+(-[a-z0-9]+)*" required autocomplete="off" spellcheck="false">
               <button class="button-ink button-small" type="submit" aria-label="Import {{ f.command }}">Import</button>
@@ -63,14 +71,14 @@
             </form>
           </div>
           {% else if page.can_sign_in && f.importable %}
-          <a class="link-cap" href="/signin?next=/hooks">Sign in to import</a>
+          <a class="link-cap" href="/signin?next=/hooks%23outside">Sign in to import</a>
           {% endif %}
         </div>
       </details>
     </li>
     {% endfor %}
     {% for r in page.remote_outside_hooks %}
-    <li data-filter-text="{{ r.name }} {{ r.command }} {{ r.harness }} {{ r.event }} {{ r.config }} {{ r.machine }}">
+    <li data-filter-text="{{ r.name }} {{ r.command }} {{ r.harness }} {{ r.event }} {{ r.config }} {{ r.machine }}{% if !r.tool_owner.is_empty() %} {{ r.tool_owner }}{% endif %}">
       <details class="row">
         <summary>
           <span class="mark lead" role="img" aria-label="{{ r.harness }}" title="{{ r.harness }}">{{ r.icon|safe }}</span>
@@ -78,6 +86,7 @@
             <span class="row-title-line">
               <span class="row-name mono-name">{{ r.command }}</span>
               <span class="badge badge-muted">{{ r.machine }}</span>
+              {% if !r.tool_owner.is_empty() %}<span class="badge badge-muted">{{ r.tool_owner }}</span>{% endif %}
             </span>
           </span>
           <span class="row-meta">{{ r.event }}</span>
@@ -89,14 +98,58 @@
             <dt>Machine</dt><dd>{{ r.machine }}</dd>
             <dt>Agent</dt><dd>{{ r.harness }}</dd>
             {% if !r.config.is_empty() %}<dt>Config</dt><dd class="mono">{{ crate::views::breakable(r.config)|safe }}</dd>{% endif %}
+            {% if !r.timeout.is_empty() %}<dt>Timeout</dt><dd class="mono">{{ r.timeout }}</dd>{% endif %}
           </dl>
-          <pre class="ink-block">{{ r.command }}</pre>
+          <pre class="ink-block wrap">{{ r.command }}</pre>
+          {% if !r.tool_owner.is_empty() %}
+          <p class="drawer-note">{{ r.tool_owner }} — you can still import a copy into Mixtape.</p>
+          {% endif %}
           {% if !r.flag.is_empty() %}
           <p class="problem-line">{% include "problem_icon.html" %}<span>{{ r.flag }}</span></p>
-          {% else if !pending_hooks.rows.is_empty() %}
+          {% endif %}
+          {% if r.shortened_or_redacted %}
+          <p class="drawer-note">Command was shortened or contains a secret — run <span class="mono">mxtp hooks propose</span> on {{ r.machine }} or paste it in <a href="/hooks/new">New hook</a>.</p>
+          {% else if r.importable && r.has_pending_proposal %}
+          <p class="drawer-note">A full proposal from {{ r.machine }} with any carried script is waiting in Pending hook proposals above.</p>
+          {% else if r.importable %}
+          {% if r.cleanup_notice.is_empty() %}
+          <p class="drawer-note">Once imported, Mixtape's copy replaces this one and runs for {{ r.harness }} only.</p>
+          {% else %}
+          <p class="drawer-note">Once imported, Mixtape installs its own copy for {{ r.harness }} only.</p>
+          <p class="drawer-note"><strong>Manual cleanup:</strong> {{ crate::views::breakable(r.cleanup_notice)|safe }}.</p>
+          {% endif %}
+          {% endif %}
+          {% if page.signed_in %}
           <div class="row-actions">
-            <a class="link-cap" href="#hook-proposals">Review proposal</a>
+            {% if r.has_pending_proposal %}
+            <a class="button-ink button-small" href="#hook-proposals">Review proposal</a>
+            {% else if r.importable && !r.key.is_empty() %}
+            <form class="inline-form" method="post" action="/import/remote-hook" data-confirm="import_remote_hook">
+              <input type="hidden" name="csrf" value="{{ page.csrf }}">
+              <input type="hidden" name="grant" value="">
+              <input type="hidden" name="machine" value="{{ r.machine }}">
+              <input type="hidden" name="harness" value="{{ r.harness_id }}">
+              <input type="hidden" name="key" value="{{ r.key }}">
+              <input type="hidden" name="has_machine_only" value="1">
+              <label class="field-inline" for="remote-hook-name-{{ loop.index }}">Name</label>
+              <input id="remote-hook-name-{{ loop.index }}" class="input-small mono" type="text" name="name" value="{{ r.name }}" pattern="[a-z0-9]+(-[a-z0-9]+)*" required autocomplete="off" spellcheck="false">
+              <label class="choice"><input type="checkbox" name="machine_only" value="1" checked>Only on {{ r.machine }}</label>
+              <button class="button-ink button-small" type="submit" aria-label="Import {{ r.command }} from {{ r.machine }}">Import</button>
+              <p class="marginalia warn-note" data-error hidden role="alert"></p>
+            </form>
+            {% else if r.shortened_or_redacted %}
+            <a class="button-plain button-small" href="/hooks/new">New hook</a>
+            {% endif %}
+            {% if !r.key.is_empty() %}
+            <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+              <input type="hidden" name="csrf" value="{{ page.csrf }}">
+              <input type="hidden" name="key" value="{{ r.key }}">
+              <button class="button-plain button-small" type="submit">Leave it outside</button>
+            </form>
+            {% endif %}
           </div>
+          {% else if page.can_sign_in && (r.importable || r.has_pending_proposal) %}
+          <a class="link-cap" href="/signin?next=/hooks%23outside">Sign in to import</a>
           {% endif %}
         </div>
       </details>

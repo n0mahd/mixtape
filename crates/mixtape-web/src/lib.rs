@@ -642,6 +642,10 @@ impl AppState {
             scope,
             scoped,
         );
+        if section == "/hooks" {
+            page.remote_outside_hooks =
+                views::remote_outside_hooks(&self.hub, &clients, &snap.catalog);
+        }
         page.with_subagents(subagent_pages::enabled(self));
         page.with_cookies(cookies::pages::enabled(self));
         page.passkey_only = self.passkey_only;
@@ -816,6 +820,7 @@ fn catalog_routes() -> Router<AppState> {
         .route("/import/note", post(import::bring_note))
         .route("/import/notes", post(import::bring_all_notes))
         .route("/import/hook", post(import::bring_hook))
+        .route("/import/remote-hook", post(import::bring_remote_hook))
         .route("/import/hooks", post(import::bring_all_hooks))
         .route("/import/keep", post(import::keep))
         .route("/import/compare", get(import::compare))
@@ -2011,6 +2016,15 @@ async fn hooks(
     let pending_hooks = proposal_review::for_hooks(&s);
     let outside = import::hooks_outside(&snap, &s.this_machine());
     let mut page = s.page(&headers, "/hooks", "Hooks", &snap, &Scope::Global, false);
+    for r in &mut page.remote_outside_hooks {
+        r.has_pending_proposal = pending_hooks.rows.iter().any(|p| {
+            p.machine.eq_ignore_ascii_case(&r.machine)
+                && (p.title == r.name
+                    || (!r.config.is_empty()
+                        && p.found.contains(&r.config)
+                        && p.found.contains(&r.raw_event)))
+        });
+    }
     let outside_total = outside.rows.len() + page.remote_outside_hooks.len();
     page.totals = if pending_hooks.rows.is_empty() {
         format!("{} in Mixtape · {} outside", v.mixtape.len(), outside_total)

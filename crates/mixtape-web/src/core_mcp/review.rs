@@ -714,7 +714,7 @@ fn plan_item(
                 .iter()
                 .find(|h| !h.kept && import::hook_blocked(h, &machine).is_none() && h.name == rest)
                 .ok_or_else(gone)?;
-            let plan = import::plan_bring_hooks(s, snap, Some(rest))?.ok_or_else(gone)?;
+            let plan = import::plan_bring_hooks(s, snap, Some(rest), false)?.ok_or_else(gone)?;
             let tree = first_tree(&plan).ok_or_else(gone)?;
             let slug = mixtape_core::kernel::Slug::new(rest).map_err(|_| gone())?;
             let found = format!(

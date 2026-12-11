@@ -33,7 +33,7 @@ These commands operate on the local machine using `~/.config/mixtape/client.toml
 | `mxtp themes remove <herdr-desktop\|t3>` | Switch Herdr Desktop back to `main` first and remove Mixtape's Look, mod, layout state, and theme files (or remove T3 Code's `mixtape.json` while leaving user-customized legacy split files untouched), clearing Mixtape theme and layout settings. |
 | `mxtp dream status` | Show Memory Dreaming policy, assigned machine and agent, local sessions since the last dream, due state, and latest run summary. |
 | `mxtp dream run [--light \| --deep] [--agent <agent>] [--dry-run]` | Run one Memory Dreaming pass with an allowlisted headless agent (`claude-code`, `codex`, `opencode`, `antigravity`, `gemini`, `pi`), auto-selecting Light vs. Deep unless overridden, and post a secret-masked report to the hub. |
-| `mxtp hooks propose [key \| --all] [--dry-run] [--json]` | List local outside hooks on this paired machine or stage one (`<key>` / `<name>`) or all importable, secret-clean local outside hooks as non-executable proposals on the hub (`POST /api/proposals`) and print the hub review URL (`/hooks#hook-proposals`). |
+| `mxtp hooks propose [key \| --all] [--allow-tool] [--dry-run] [--json]` | List local outside hooks on this paired machine or stage one (`<key>` / `<name>`) or all importable, secret-clean local outside hooks as non-executable proposals on the hub (`POST /api/proposals`) and print the hub review URL (`/hooks#hook-proposals`). Pass `--allow-tool` to opt in to proposing tool-owned hooks. |
 | `mxtp sandbox-paths` | Print `ReadWritePaths=` lines needed by `mxtp.service` for `project_roots` or `memory_store` paths outside `$HOME`. |
 | `mxtp --version` | Print the installed `mxtp` version. |
 
@@ -102,12 +102,12 @@ mxtp hooks list [--json]
 mxtp hooks show <name> [--project P] [--json]
 mxtp hooks enable <name> [--project P]
 mxtp hooks disable <name> [--project P]
-mxtp hooks import [name | --all]
-mxtp hooks propose [key | --all] [--dry-run] [--json]
+mxtp hooks import [key | --all] [--allow-tool] [--json]
+mxtp hooks propose [key | --all] [--allow-tool] [--dry-run] [--json]
 mxtp hooks remove <name> [--project P]
 ```
 
-`mxtp hooks propose` runs locally on any paired machine using its machine token (`client.toml`, no CLI token required): without arguments it lists local outside hooks (secret-masked); with a hook key/name or `--all` it stages secret-clean hooks as proposals on the hub and prints `/hooks#hook-proposals` for passkey-guarded approval.
+`mxtp hooks import` imports hub-local outside hooks (add `--allow-tool` to include tool-owned hooks; importing remote machine hooks directly requires passkey confirmation on `/hooks#outside`). `mxtp hooks propose` runs locally on any paired machine using its machine token (`client.toml`, no CLI token required): without arguments it lists local outside hooks (secret-masked); with a hook key/name or `--all` (and optional `--allow-tool` for tool-owned hooks) it stages secret-clean hooks as proposals on the hub and prints `/hooks#hook-proposals` for passkey-guarded approval.
 
 ### MCP servers & secrets (`mxtp mcp`)
 

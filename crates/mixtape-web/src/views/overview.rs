@@ -166,7 +166,7 @@ fn tiles_with_remote(snap: &Snapshot, hub: &str, clients: &[crate::clients::Clie
         _ => "Notes in Mixtape".to_owned(),
     };
     let found_hooks = crate::import::outside_hooks_count(snap)
-        + super::hooks::remote_outside_hooks(hub, clients).len();
+        + super::hooks::remote_outside_hooks(hub, clients, c).len();
     let hooks_detail = match (c.hooks.len(), found_hooks) {
         (0, 0) => "None yet".to_owned(),
         (_, 0) => "In Mixtape".to_owned(),
@@ -284,7 +284,7 @@ fn notices(
         }
     }
     notices.extend(machine_notes(hub, clients, returning));
-    notices.extend(machine_outside_hooks(hub, clients));
+    notices.extend(machine_outside_hooks(hub, clients, &snap.catalog));
     for p in &snap.projects {
         let n = claude_missing(snap, p);
         if n > 0 {
@@ -368,10 +368,14 @@ fn machine_notes(
 
 /// Outside hooks reported by other paired machines, one line per machine, routed to
 /// `/hooks#outside` (never to `/machines`).
-fn machine_outside_hooks(hub: &str, clients: &[crate::clients::Client]) -> Vec<Notice> {
+fn machine_outside_hooks(
+    hub: &str,
+    clients: &[crate::clients::Client],
+    catalog: &mixtape_core::catalog::Catalog,
+) -> Vec<Notice> {
     let mut by_machine: std::collections::BTreeMap<String, (String, usize)> =
         std::collections::BTreeMap::new();
-    for row in super::hooks::remote_outside_hooks(hub, clients) {
+    for row in super::hooks::remote_outside_hooks(hub, clients, catalog) {
         let key = row.machine.to_ascii_lowercase();
         let entry = by_machine.entry(key).or_insert_with(|| (row.machine, 0));
         entry.1 += 1;

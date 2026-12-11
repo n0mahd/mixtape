@@ -511,9 +511,12 @@ async fn skills_github(
 
 #[derive(Default, Deserialize)]
 struct ImportBody {
-    /// One item by name; none brings every one that comes in plainly.
+    /// One item by name (or key for hooks); none brings every one that comes in plainly.
     #[serde(default)]
     name: Option<String>,
+    /// For hooks: explicitly opt in to importing tool-owned outside hooks.
+    #[serde(default)]
+    allow_tool: bool,
 }
 
 async fn skills_import(
@@ -975,7 +978,7 @@ async fn hooks_import(
             "Couldn't read the store.",
         );
     };
-    match import::plan_bring_hooks(&s, &snap, body.name.as_deref()) {
+    match import::plan_bring_hooks(&s, &snap, body.name.as_deref(), body.allow_tool) {
         Err(m) => error(StatusCode::CONFLICT, &m),
         Ok(None) => nothing_outside(&s, &w, body.name.as_deref(), "hook").await,
         Ok(Some(plan)) => commit_plans(&s, &w, &auth, vec![plan]).await,

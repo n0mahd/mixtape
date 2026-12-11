@@ -813,6 +813,8 @@ mod tests {
                     command: format!("my-tool --api-key secretvalue{i}"),
                     config: "~/.claude/settings.json".to_owned(),
                     name: format!("hook-{i}"),
+                    timeout: None,
+                    tool_owner: None,
                     blocked: None,
                 })
                 .collect(),
