@@ -677,6 +677,7 @@ fn t3_overlay_tip_lists_only_t3_machines_without_overlay_enabled() {
             hooks_managed: 0,
             hooks_outside: Vec::new(),
             agents_from_mixtape: 0,
+            subagents_outside: Vec::new(),
             mcp_from_mixtape: 0,
             mcp_servers: Vec::new(),
             mcp_by_hand: Vec::new(),
@@ -753,6 +754,7 @@ fn t3_overlay_tip_lists_only_t3_machines_without_overlay_enabled() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn remote_outside_hooks_route_to_hooks_and_home_never_as_machine_faults() {
     use mixtape_core::distribution::{HarnessReport, OutsideHookSummary, Report};
     let tmp = tempfile::tempdir().unwrap();
@@ -797,6 +799,7 @@ fn remote_outside_hooks_route_to_hooks_and_home_never_as_machine_faults() {
                 },
             ],
             agents_from_mixtape: 0,
+            subagents_outside: Vec::new(),
             mcp_from_mixtape: 0,
             mcp_servers: Vec::new(),
             mcp_by_hand: Vec::new(),

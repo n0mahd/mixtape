@@ -5,8 +5,9 @@ use std::sync::Mutex;
 
 use axum::http::{HeaderMap, header};
 use mixtape_core::distribution::{
-    MAX_OUTSIDE_HOOKS_PER_HARNESS, MAX_OUTSIDE_MCP_PER_HARNESS, PROTOCOL_HEADER, PROTOCOL_VERSION,
-    Report, sanitize_missing_requires, sanitize_outside_hook, sanitize_outside_mcp,
+    MAX_OUTSIDE_HOOKS_PER_HARNESS, MAX_OUTSIDE_MCP_PER_HARNESS, MAX_OUTSIDE_SUBAGENTS_PER_HARNESS,
+    PROTOCOL_HEADER, PROTOCOL_VERSION, Report, sanitize_missing_requires, sanitize_outside_hook,
+    sanitize_outside_mcp, sanitize_outside_subagent,
 };
 use serde::{Deserialize, Serialize};
 
@@ -101,6 +102,10 @@ fn sanitize_report(mut report: Report) -> Report {
         mixtape_core::kernel::HarnessKind,
         usize,
     > = std::collections::BTreeMap::new();
+    let mut seen_subagents_per_harness: std::collections::BTreeMap<
+        mixtape_core::kernel::HarnessKind,
+        usize,
+    > = std::collections::BTreeMap::new();
     for h in &mut report.harnesses {
         let count = seen_hooks_per_harness.entry(h.kind).or_insert(0);
         let remaining = MAX_OUTSIDE_HOOKS_PER_HARNESS.saturating_sub(*count);
@@ -121,6 +126,16 @@ fn sanitize_report(mut report: Report) -> Report {
             .collect();
         *mcp_count += mcp_sanitized.len();
         h.mcp_outside = mcp_sanitized;
+
+        let sub_count = seen_subagents_per_harness.entry(h.kind).or_insert(0);
+        let sub_remaining = MAX_OUTSIDE_SUBAGENTS_PER_HARNESS.saturating_sub(*sub_count);
+        let sub_sanitized: Vec<_> = std::mem::take(&mut h.subagents_outside)
+            .into_iter()
+            .filter_map(sanitize_outside_subagent)
+            .take(sub_remaining)
+            .collect();
+        *sub_count += sub_sanitized.len();
+        h.subagents_outside = sub_sanitized;
     }
     report.missing_requires = sanitize_missing_requires(report.missing_requires);
     report
@@ -839,6 +854,7 @@ mod tests {
                 })
                 .collect(),
             agents_from_mixtape: 0,
+            subagents_outside: Vec::new(),
             mcp_from_mixtape: 0,
             mcp_servers: Vec::new(),
             mcp_by_hand: Vec::new(),
@@ -946,6 +962,7 @@ mod tests {
             hooks_managed: 0,
             hooks_outside: Vec::new(),
             agents_from_mixtape: 0,
+            subagents_outside: Vec::new(),
             mcp_from_mixtape: 0,
             mcp_servers: Vec::new(),
             mcp_by_hand: Vec::new(),

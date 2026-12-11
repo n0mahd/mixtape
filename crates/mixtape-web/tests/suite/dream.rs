@@ -64,6 +64,7 @@ fn harness_report(kind: HarnessKind, present: bool) -> HarnessReport {
         hooks_managed: 0,
         hooks_outside: Vec::new(),
         agents_from_mixtape: 0,
+        subagents_outside: Vec::new(),
         mcp_from_mixtape: 0,
         mcp_servers: Vec::new(),
         mcp_by_hand: Vec::new(),

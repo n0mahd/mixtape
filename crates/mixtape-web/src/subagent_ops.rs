@@ -152,6 +152,7 @@ pub(crate) fn plan_bring_in(
         Slug::new(&item.name).map_err(|_| "Its name isn't lowercase-with-hyphens.".to_owned())?;
     let text = subagents::outside_text(item)?;
     let rel = subagents::rel(&name);
+    crate::change::no_secret(&rel, &text)?;
     let (root, slug, shown) = (knowledge.to_path_buf(), name.clone(), item.shown.clone());
     let apply: Apply = Box::new(move || {
         // What the scan saw is still so: free for a new one, a different copy to replace.
@@ -177,7 +178,13 @@ pub(crate) fn plan_bring_in(
 /// "Leave it outside": records `item`'s key in `[keep]` of `mixtape/placements.toml`, so it
 /// isn't offered again.
 pub(crate) fn plan_keep(knowledge: &Path, item: &OutsideAgent) -> Planned {
-    let key = item.key.clone();
+    plan_keep_key(knowledge, &item.key, &item.shown)
+}
+
+/// "Leave it outside" by explicit keep key (local `subagent:~/...` or machine-qualified
+/// remote `subagent:<machine>:~/...`).
+pub(crate) fn plan_keep_key(knowledge: &Path, key: &str, label: &str) -> Planned {
+    let key = key.to_owned();
     let root = knowledge.to_path_buf();
     let apply: Apply = Box::new(move || {
         rewrite_placements(&root, |p| {
@@ -189,10 +196,73 @@ pub(crate) fn plan_keep(knowledge: &Path, item: &OutsideAgent) -> Planned {
         change(
             knowledge,
             PLACEMENTS_FILE,
-            format!("Leave {} outside Mixtape", item.shown),
+            format!("Leave {label} outside Mixtape"),
         ),
         apply,
     )
+}
+
+/// Brings a batch of new subagents `(slug, canonical_text, origin_label)` into the store in
+/// a single atomic Knowledge commit, refusing secrets, invalid frontmatter, duplicates, or
+/// concurrent collisions. Returns `Ok(None)` when `entries` is empty.
+pub(crate) fn plan_bring_batch(
+    knowledge: &Path,
+    entries: Vec<(Slug, String, String)>,
+) -> Result<Option<Planned>, String> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut paths = Vec::with_capacity(entries.len());
+    let mut checked = Vec::with_capacity(entries.len());
+    for (slug, text, origin) in entries {
+        if !seen.insert(slug.clone()) {
+            continue;
+        }
+        let text = text.replace("\r\n", "\n");
+        subagents::check(slug.as_str(), &text)?;
+        let rel = subagents::rel(&slug);
+        crate::change::no_secret(&rel, &text)?;
+        if subagents::exists(knowledge, &slug) {
+            return Err(format!(
+                "Mixtape has a subagent called {slug} already; reload and try again."
+            ));
+        }
+        paths.push(PathBuf::from(&rel));
+        checked.push((slug, rel, text, origin));
+    }
+    if checked.is_empty() {
+        return Ok(None);
+    }
+    let message = if checked.len() == 1 {
+        let (slug, _, _, origin) = &checked[0];
+        format!("Bring subagent {slug} into Mixtape from {origin}")
+    } else {
+        format!("Bring {} subagents into Mixtape", checked.len())
+    };
+    let root = knowledge.to_path_buf();
+    let apply: Apply = Box::new(move || {
+        for (slug, _, _, _) in &checked {
+            if subagents::exists(&root, slug) {
+                return Err(format!(
+                    "agents/{slug}.md appeared meanwhile; reload and try again."
+                ));
+            }
+        }
+        for (_, rel, text, _) in &checked {
+            write(&root, rel, text)?;
+        }
+        Ok(())
+    });
+    Ok(Some((
+        vec![RepoChange {
+            kind: RepoKind::Knowledge,
+            root: knowledge.to_path_buf(),
+            paths,
+            message,
+        }],
+        apply,
+    )))
 }
 
 #[cfg(test)]

@@ -376,6 +376,7 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
         .map(|p| {
             let id = p["id"].as_str().unwrap_or_default().to_owned();
             let is_hook = p["kind"].as_str() == Some("hook");
+            let is_subagent = p["kind"].as_str() == Some("subagent");
             let flagged = p["flags"].as_array().is_some_and(|f| !f.is_empty());
             let blocked = p["blocked"].as_str().filter(|b| !b.is_empty());
             let title = format!(
@@ -384,9 +385,9 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
                 p["title"].as_str().unwrap_or_default(),
                 p["machine"].as_str().unwrap_or("a machine"),
             );
-            let mut v = match (blocked, is_hook, flagged) {
-                (Some(why), _, _) => item(None, "proposal", title, OWNER, why.to_owned()),
-                (None, true, _) => item(
+            let mut v = match (blocked, is_hook, is_subagent, flagged) {
+                (Some(why), _, _, _) => item(None, "proposal", title, OWNER, why.to_owned()),
+                (None, true, _, _) => item(
                     None,
                     "proposal",
                     title,
@@ -396,7 +397,17 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
                         link(s, "/hooks#hook-proposals")
                     ),
                 ),
-                (None, false, true) => item(
+                (None, false, true, _) => item(
+                    None,
+                    "proposal",
+                    title,
+                    OWNER,
+                    format!(
+                        "Subagent proposals require owner review on the hub before importing: {}",
+                        link(s, "/subagents#subagent-proposals")
+                    ),
+                ),
+                (None, false, false, true) => item(
                     None,
                     "proposal",
                     title,
@@ -406,7 +417,7 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
                         link(s, "/")
                     ),
                 ),
-                (None, false, false) => item(
+                (None, false, false, false) => item(
                     Some(format!("proposal:{id}")),
                     "proposal",
                     title,

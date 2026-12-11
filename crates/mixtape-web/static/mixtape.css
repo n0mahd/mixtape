@@ -490,7 +490,7 @@ details[open] > summary .row-desc { white-space: normal; }
 .marks { flex: none; display: flex; align-items: center; gap: 6px; color: var(--icon); }
 .marks.all { color: var(--accent); }
 .mark { display: inline-flex; width: 15px; height: 15px; }
-.mark.lead { color: var(--icon); }
+.mark.lead { flex: none; color: var(--icon); }
 .agent-icon { width: 15px; height: 15px; display: block; }
 .chev { flex: none; width: 14px; height: 14px; position: relative; color: var(--muted); }
 .chev::before {
@@ -1387,9 +1387,12 @@ form.row.static { margin: 0; }
   .section-head > h2 { flex: 1 1 0; min-width: 0; }
   .row > summary { flex-wrap: wrap; row-gap: 4px; }
   .row > summary .row-main { flex: 1 1 calc(100% - 30px); order: 1; }
+  .row > summary:has(> .mark.lead) .row-main { flex-basis: calc(100% - 64px); }
+  .row > summary:has(> .mark.lead):has(> .row-flag-icon) .row-main { flex-basis: calc(100% - 92px); }
   .row > summary .chev { order: 2; }
   .row > summary .row-meta, .row > summary .row-flag, .row > summary .row-flag-icon, .row > summary .row-flag-slot, .row > summary .instr-size, .row > summary .marks,
   .row > summary .badge, .row > summary .count, .row > summary .chip { order: 3; }
+  .row > summary:has(> .mark.lead) > .row-flag-icon { order: 2; }
   .row.help .ink-block { white-space: pre-wrap; overflow-wrap: anywhere; }
   .row > summary:has(.cell) .mark { order: 1; }
   .row > summary:has(.cell) .agent-name { flex: 1 1 auto; order: 1; }

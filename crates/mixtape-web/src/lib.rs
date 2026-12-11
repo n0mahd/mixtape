@@ -830,6 +830,7 @@ fn catalog_routes() -> Router<AppState> {
         .route("/import/compare", get(import::compare))
         .route("/import/compare-copies", get(tidy::compare_copies))
         .route("/import/subagent", post(subagent_pages::bring_in))
+        .route("/import/subagents", post(subagent_pages::bring_all))
         .route("/import/subagent/keep", post(subagent_pages::keep))
         .route("/import/subagent/compare", get(subagent_pages::compare))
         .route("/settings/subagents", post(subagent_pages::settings_save))

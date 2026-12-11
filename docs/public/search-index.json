@@ -302,6 +302,7 @@
       "Memory (mxtp memory)",
       "Hooks (mxtp hooks)",
       "MCP servers & secrets (mxtp mcp)",
+      "Subagents (mxtp subagents)",
       "Proposals (mxtp proposals)",
       "Settings & background sync (mxtp settings, mxtp sync)",
       "Cookie sync (mxtp cookies)",

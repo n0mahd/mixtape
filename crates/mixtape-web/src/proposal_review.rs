@@ -499,6 +499,34 @@ pub(crate) fn for_hooks(s: &AppState) -> FromMachines {
     }
 }
 
+/// Every waiting subagent proposal from paired machines, for `/subagents#subagent-proposals`.
+pub(crate) fn for_subagents(s: &AppState) -> FromMachines {
+    FromMachines {
+        rows: waiting_subagents(s).iter().map(|p| row(s, p)).collect(),
+        back: "/subagents#subagent-proposals".to_owned(),
+        all: false,
+    }
+}
+
+/// Raw waiting `Kind::Subagent` proposals from paired clients (excluding items left outside
+/// via machine-qualified `[keep]` entries), for matching against
+/// `HarnessReport::subagents_outside` on `/subagents` and `/api/admin/subagents/*`.
+pub(crate) fn waiting_subagents(s: &AppState) -> Vec<Stored> {
+    let keep =
+        mixtape_fs::library::read_placements(&s.sources.knowledge).map_or_default(|(p, _)| p.keep);
+    waiting(s)
+        .into_iter()
+        .filter(|p| {
+            p.proposal.kind == Kind::Subagent
+                && !keep.keeps_remote(
+                    mixtape_core::catalog::KeepKind::Subagent,
+                    &p.machine,
+                    &p.proposal.found,
+                )
+        })
+        .collect()
+}
+
 /// Every waiting proposal, notes included.
 pub(crate) fn for_page(s: &AppState) -> FromMachines {
     FromMachines {
@@ -572,6 +600,8 @@ pub(crate) fn home_notices(s: &AppState) -> Vec<Notice> {
             let verb = if total == 1 { "waits" } else { "wait" };
             let href = if others.len() == 1 && others.contains_key("hook") {
                 "/hooks#hook-proposals"
+            } else if others.len() == 1 && others.contains_key("subagent") {
+                "/subagents#subagent-proposals"
             } else {
                 "/proposals"
             };
@@ -689,7 +719,11 @@ const GONE: &str = "That proposal isn't waiting any more. Reload the page.";
 
 fn back_to(back: &str) -> String {
     let next = safe_next(back);
-    if next.starts_with("/memory") || next.starts_with("/proposals") || next.starts_with("/hooks") {
+    if next.starts_with("/memory")
+        || next.starts_with("/proposals")
+        || next.starts_with("/hooks")
+        || next.starts_with("/subagents")
+    {
         next
     } else {
         "/memory#from-machines".to_owned()
@@ -993,8 +1027,9 @@ pub(crate) fn listed(s: &AppState) -> Vec<serde_json::Value> {
 /// Brings waiting proposal `id` into Knowledge as one commit by `actor`, then marks it
 /// brought in (its files dropped).
 ///
-/// Unconditionally refuses `Actor::Agent` and `Actor::Cli` for [`Kind::Hook`] proposals:
-/// hooks require owner passkey confirmation in the hub browser.
+/// Unconditionally refuses `Actor::Agent` and `Actor::Cli` for [`Kind::Hook`] proposals
+/// (hooks require owner passkey confirmation in the hub browser), and refuses
+/// `Actor::Agent` for [`Kind::Subagent`] proposals (subagent proposals require owner review).
 pub(crate) async fn approve_as(
     s: &AppState,
     actor: change::Actor<'_>,
@@ -1032,6 +1067,15 @@ pub(crate) async fn approve_with_mode(
             }
             change::Actor::Owner { .. } => {}
         }
+    }
+    if stored.proposal.kind == Kind::Subagent && matches!(actor, change::Actor::Agent { .. }) {
+        let review_url = format!(
+            "{}/subagents#subagent-proposals",
+            w.origin().trim_end_matches('/')
+        );
+        return Err(ChangeError::Refused(format!(
+            "Agents cannot approve subagent proposals. Ask the owner to review and import it at {review_url}."
+        )));
     }
     let (repos, apply) = if stored.proposal.kind == Kind::Hook {
         plan_hook_approval(s, &stored, mode).map_err(ChangeError::Refused)?

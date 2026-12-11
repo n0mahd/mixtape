@@ -148,6 +148,15 @@ pub const MAX_OUTSIDE_HOOKS_PER_HARNESS: usize = 50;
 /// At most this many outside MCP servers are reported per harness.
 pub const MAX_OUTSIDE_MCP_PER_HARNESS: usize = 50;
 
+/// At most this many outside subagents are reported per harness.
+pub const MAX_OUTSIDE_SUBAGENTS_PER_HARNESS: usize = 50;
+
+/// Maximum character length of a reported outside subagent's one-line description.
+const MAX_OUTSIDE_SUBAGENT_DESC_CHARS: usize = 240;
+
+/// Maximum character length of metadata path/reason fields on [`OutsideSubagentSummary`].
+const MAX_OUTSIDE_SUBAGENT_FIELD_CHARS: usize = 300;
+
 /// Maximum character length of a reported outside MCP server's command, arg, env value, or URL.
 pub const MAX_OUTSIDE_MCP_VALUE_CHARS: usize = 300;
 
@@ -663,6 +672,114 @@ pub fn sanitize_outside_mcp(item: OutsideMcpReport) -> Option<OutsideMcpReport> 
     })
 }
 
+/// Compact, zero-secret metadata for one subagent definition found outside Mixtape in a
+/// harness's subagent folder (`~/.claude/agents/*.md`, `~/.codex/agents/*.toml`,
+/// `~/.config/opencode/agents/*.md`, `~/.grok/agents/*.md`). Never carries the prompt body
+/// or any secret-shaped line.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutsideSubagentSummary {
+    /// Stable item key (`subagent:~/.codex/agents/<file>`), never containing secrets.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    /// File stem (subagent slug or raw stem if invalid).
+    pub name: String,
+    /// Display path on the machine (`~/...`).
+    pub shown: String,
+    /// Secret-free one-line description from frontmatter or Codex TOML `description`, if any.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Harness definition format (`claude`, `opencode`, `codex`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub format: String,
+    /// True when the subagent file contains a secret-shaped line (never transmitted).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_secret: bool,
+    /// Why this subagent cannot be brought in as it is, or `None` when importable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
+/// Sanitizes and bounds every field of an [`OutsideSubagentSummary`], ensuring no prompt
+/// bodies, secrets, control characters, or oversized strings enter `clients.json` or UI.
+/// Returns `None` if `name` or `shown` is empty or looks like a secret.
+#[must_use]
+pub fn sanitize_outside_subagent(item: OutsideSubagentSummary) -> Option<OutsideSubagentSummary> {
+    use crate::catalog::secret::{key_like_name, looks_secret, secret_line};
+
+    let name = clean_bounded(&item.name, 120);
+    if name.is_empty() || looks_secret(&name) || key_like_name(&name) {
+        return None;
+    }
+    if item.shown.chars().any(char::is_control) {
+        return None;
+    }
+    let shown = item.shown.trim();
+    if shown.is_empty()
+        || shown.chars().count() > MAX_OUTSIDE_SUBAGENT_FIELD_CHARS
+        || !shown.starts_with("~/")
+        || shown.contains(':')
+        || shown.contains('\\')
+        || shown.strip_prefix("~/").is_none_or(|rest| {
+            rest.is_empty() || rest.split('/').any(|s| s.is_empty() || s == "..")
+        })
+        || looks_secret(shown)
+        || command_holds_secret(shown)
+    {
+        return None;
+    }
+    let shown = shown.to_owned();
+    let key = crate::catalog::Keep::key(crate::catalog::KeepKind::Subagent, &shown);
+    let mut has_secret = item.has_secret;
+    let raw_desc = clean_bounded(&item.description, MAX_OUTSIDE_SUBAGENT_DESC_CHARS);
+    let description = if has_secret
+        || looks_secret(&raw_desc)
+        || secret_line(&raw_desc).is_some()
+        || command_holds_secret(&raw_desc)
+    {
+        if !raw_desc.is_empty() && !has_secret {
+            has_secret = true;
+        }
+        String::new()
+    } else {
+        raw_desc
+    };
+    let format = match item.format.trim() {
+        "claude" => "claude".to_owned(),
+        "opencode" => "opencode".to_owned(),
+        "codex" => "codex".to_owned(),
+        _ => String::new(),
+    };
+    let blocked = item
+        .blocked
+        .map(|b| clean_bounded(&b, MAX_OUTSIDE_SUBAGENT_FIELD_CHARS))
+        .filter(|b| !b.is_empty())
+        .map(|b| {
+            if looks_secret(&b) || secret_line(&b).is_some() || command_holds_secret(&b) {
+                "Holds what looks like a secret; secrets never go in git. Remove the secret first"
+                    .to_owned()
+            } else {
+                b
+            }
+        });
+    let blocked = if has_secret && blocked.is_none() {
+        Some(
+            "Holds what looks like a secret; secrets never go in git. Remove the secret first"
+                .to_owned(),
+        )
+    } else {
+        blocked
+    };
+    Some(OutsideSubagentSummary {
+        key,
+        name,
+        shown,
+        description,
+        format,
+        has_secret,
+        blocked,
+    })
+}
+
 /// Bounds and strips control characters from [`Report::missing_requires`].
 #[must_use]
 pub fn sanitize_missing_requires(
@@ -709,10 +826,13 @@ pub struct HarnessReport {
     /// secret-masked and bounded). Absent in reports from older clients.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks_outside: Vec<OutsideHookSummary>,
-    /// Subagent definitions linked from Mixtape's copies (Claude Code only so far). Absent
-    /// in reports from older clients.
+    /// Subagent definitions linked from Mixtape's copies. Absent in reports from older clients.
     #[serde(default)]
     pub agents_from_mixtape: u32,
+    /// Outside subagents found in this harness's own subagent folder (never managed Mixtape
+    /// links; zero-secret metadata only, bounded per harness). Absent from older clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents_outside: Vec<OutsideSubagentSummary>,
     /// MCP servers Mixtape wrote into the harness's own MCP config. Absent in reports from
     /// older clients.
     #[serde(default)]
@@ -1587,5 +1707,106 @@ mod tests {
             assert!(!format!("{cleaned_cfg:?}").contains(fake_tok));
             assert!(!format!("{cleaned_cfg:?}").contains(secret));
         }
+    }
+
+    #[test]
+    fn sanitize_outside_subagent_scrubs_secrets_and_round_trips_on_harness_report() {
+        let fake = format!("{}{}", "sk_live_", "Q7xK2mP9vR4tY8wZ3nB6cF1h");
+
+        let clean = sanitize_outside_subagent(OutsideSubagentSummary {
+            key: "subagent:~/.codex/agents/reviewer.toml".to_owned(),
+            name: "reviewer".to_owned(),
+            shown: "~/.codex/agents/reviewer.toml".to_owned(),
+            description: "Reviews\nRust diffs\tcarefully".to_owned(),
+            format: "codex".to_owned(),
+            has_secret: false,
+            blocked: None,
+        })
+        .unwrap();
+        assert_eq!(clean.description, "Reviews Rust diffs carefully");
+        assert_eq!(clean.format, "codex");
+        assert!(!clean.has_secret);
+        assert_eq!(clean.blocked, None);
+
+        // Secret in description is scrubbed and flags has_secret + blocked without leaking.
+        let leaky = sanitize_outside_subagent(OutsideSubagentSummary {
+            key: "subagent:~/.claude/agents/api.md".to_owned(),
+            name: "api".to_owned(),
+            shown: "~/.claude/agents/api.md".to_owned(),
+            description: format!("Calls API with {fake}"),
+            format: "claude".to_owned(),
+            has_secret: false,
+            blocked: Some(format!("bad key {fake}")),
+        })
+        .unwrap();
+        assert!(leaky.has_secret);
+        assert_eq!(leaky.description, "");
+        assert!(leaky.blocked.as_deref().unwrap().contains("secret"));
+        assert!(!format!("{leaky:?}").contains(&fake));
+
+        // Secret-shaped name or path is dropped outright.
+        assert!(
+            sanitize_outside_subagent(OutsideSubagentSummary {
+                name: fake.clone(),
+                ..clean.clone()
+            })
+            .is_none()
+        );
+        assert!(
+            sanitize_outside_subagent(OutsideSubagentSummary {
+                shown: format!("~/.claude/agents/{fake}.md"),
+                ..clean.clone()
+            })
+            .is_none()
+        );
+
+        // Spoofed key is always overwritten with canonical `Keep::key(KeepKind::Subagent, &shown)`.
+        let spoofed = sanitize_outside_subagent(OutsideSubagentSummary {
+            key: "skill:~/.claude/skills/evil".to_owned(),
+            ..clean.clone()
+        })
+        .unwrap();
+        assert_eq!(spoofed.key, "subagent:~/.codex/agents/reviewer.toml");
+
+        // Invalid `shown` values (non-`~/`, `:`, `\`, `..`, empty segments, control chars) are dropped.
+        for bad_shown in [
+            "/etc/passwd",
+            "agents/reviewer.md",
+            "~",
+            "~/",
+            "~/.claude/agents/a:b.md",
+            "~/.claude\\agents\\reviewer.md",
+            "~/.claude/agents/../secret.md",
+            "~/../etc/passwd",
+            "~/.claude//agents/reviewer.md",
+            "~/.claude/agents/rev\niewer.md",
+            "~/.claude/agents/rev\0iewer.md",
+        ] {
+            assert!(
+                sanitize_outside_subagent(OutsideSubagentSummary {
+                    shown: bad_shown.to_owned(),
+                    ..clean.clone()
+                })
+                .is_none(),
+                "expected {bad_shown:?} to be rejected"
+            );
+        }
+
+        // Older HarnessReport JSON without subagents_outside deserializes cleanly.
+        let old = r#"{"kind":"codex","present":true,"skills_from_mixtape":0,"skills_outside":0,"broken":0,"instructions":"missing","hooks_managed":0}"#;
+        let mut parsed: HarnessReport = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.subagents_outside, []);
+        assert!(
+            serde_json::to_value(&parsed)
+                .unwrap()
+                .get("subagents_outside")
+                .is_none()
+        );
+        parsed.subagents_outside.push(clean);
+        let round = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            serde_json::from_value::<HarnessReport>(round).unwrap(),
+            parsed
+        );
     }
 }

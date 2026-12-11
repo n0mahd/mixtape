@@ -256,6 +256,27 @@ impl Keep {
     pub fn keeps(&self, kind: KeepKind, shown: &str) -> bool {
         self.items.contains(&Self::key(kind, shown))
     }
+
+    /// Machine-qualified key for a remote machine's outside item (`<kind>:<machine_lower>:<shown>`),
+    /// so leaving an item outside on one machine does not hide a different machine's item.
+    #[must_use]
+    pub fn remote_key(kind: KeepKind, machine: &str, shown: &str) -> String {
+        let kind = match kind {
+            KeepKind::Skill => "skill",
+            KeepKind::Instruction => "instruction",
+            KeepKind::Memory => "memory",
+            KeepKind::Hook => "hook",
+            KeepKind::Command => "command",
+            KeepKind::Agent => "agent",
+            KeepKind::Subagent => "subagent",
+        };
+        format!("{kind}:{}:{shown}", machine.to_ascii_lowercase())
+    }
+
+    #[must_use]
+    pub fn keeps_remote(&self, kind: KeepKind, machine: &str, shown: &str) -> bool {
+        self.items.contains(&Self::remote_key(kind, machine, shown))
+    }
 }
 
 /// The whole `mixtape/placements.toml`.

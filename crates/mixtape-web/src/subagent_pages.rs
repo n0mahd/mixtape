@@ -9,14 +9,15 @@
 //! Subagents is opt-in (off by default in Settings); when enabled it sits in the primary
 //! rail right after MCP wearing its own indigo stripe.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use askama::Template;
 use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use mixtape_core::catalog::Keep;
+use mixtape_core::catalog::{Keep, KeepKind};
 use mixtape_core::kernel::{Scope, Slug};
+use mixtape_core::proposal::State as ProposalStage;
 use mixtape_core::untrusted::{Markdown, Untrusted};
 use mixtape_fs::library;
 use mixtape_fs::subagents::{self, OutsideAgent, State as Standing};
@@ -44,23 +45,50 @@ pub(crate) struct StoredRow {
     pub problem: String,
 }
 
-/// One definition in an agent's own folder that Mixtape doesn't hold as its link.
+/// One definition in an agent's own folder on this machine that Mixtape doesn't hold as its link.
 pub(crate) struct OutsideRow {
     pub key: String,
     pub name: String,
     pub shown: String,
     pub agent: &'static str,
     pub icon: &'static str,
+    pub description: String,
     /// `new`, `same`, `differs` or `blocked`.
     pub state: &'static str,
     pub note: String,
 }
 
+/// One outside subagent reported by another paired machine (`HarnessReport::subagents_outside`).
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteOutsideRow {
+    pub machine: String,
+    pub key: String,
+    /// Machine-qualified key recorded in `[keep]` (`subagent:<machine_lower>:<shown>`).
+    pub keep_key: String,
+    pub name: String,
+    pub shown: String,
+    pub agent: &'static str,
+    pub agent_id: &'static str,
+    pub icon: &'static str,
+    pub format: String,
+    pub description: String,
+    /// `new`, `same`, `differs`, `pending`, or `blocked`.
+    pub state: &'static str,
+    pub note: String,
+    pub has_secret: bool,
+    /// Waiting `Kind::Subagent` proposal id on the hub, when staged.
+    pub proposal_id: String,
+}
+
 pub(crate) struct ListView {
     pub stored: Vec<StoredRow>,
     pub outside: Vec<OutsideRow>,
-    /// How many the owner chose to leave outside (not listed).
+    pub remote_outside: Vec<RemoteOutsideRow>,
+    pub proposals: crate::proposal_review::FromMachines,
+    /// How many outside subagents (local + remote) the owner chose to leave outside.
     pub kept: usize,
+    /// Count of distinct new subagents ready for 1-click Import / Import all.
+    pub importable: usize,
 }
 
 #[derive(Template)]
@@ -133,7 +161,20 @@ fn outside_of(s: &AppState) -> Vec<OutsideAgent> {
 
 fn outside_row(o: &OutsideAgent) -> OutsideRow {
     let (state, note) = match &o.state {
-        Standing::New => ("new", String::new()),
+        Standing::New => {
+            let note = match o.format {
+                mixtape_harness::commands::Format::Codex => {
+                    "Converted from Codex TOML into Mixtape's format and synced across your machines."
+                        .to_owned()
+                }
+                mixtape_harness::commands::Format::OpenCode => {
+                    "Converted from OpenCode into Mixtape's format and synced across your machines."
+                        .to_owned()
+                }
+                mixtape_harness::commands::Format::Claude => String::new(),
+            };
+            ("new", note)
+        }
         Standing::Same => (
             "same",
             "Same as Mixtape's; the next update links Mixtape's copy in its place.".to_owned(),
@@ -150,14 +191,185 @@ fn outside_row(o: &OutsideAgent) -> OutsideRow {
         shown: o.shown.clone(),
         agent: o.kind.display_name(),
         icon: crate::assets::agent_mark(o.kind),
+        description: o.description.clone(),
         state,
         note,
     }
 }
 
-/// The list's rows: the store and what is outside it.
+/// Collects remote outside subagents reported by paired machines other than the hub,
+/// matched against waiting/approved `Kind::Subagent` proposals and machine-qualified
+/// `[keep]` entries (`subagent:<machine_lower>:<shown>`). Returns `(rows, kept_count)`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn remote_outside_rows(
+    s: &AppState,
+    stored: &[subagents::Stored],
+    keep: &Keep,
+) -> (Vec<RemoteOutsideRow>, usize) {
+    let Some(w) = &s.writer else {
+        return (Vec::new(), 0);
+    };
+    let clients = w.clients.list();
+    let waiting = crate::proposal_review::waiting_subagents(s);
+    let stored_names: BTreeSet<&str> = stored.iter().map(|d| d.name.as_str()).collect();
+    let mut rows = Vec::new();
+    let mut kept_count = 0usize;
+    let mut seen: BTreeSet<(String, &'static str, String)> = BTreeSet::new();
+
+    for client in &clients {
+        if client.machine.eq_ignore_ascii_case(&s.hub) {
+            continue;
+        }
+        let Some(report) = client.report.as_ref() else {
+            continue;
+        };
+        let approved_names: BTreeSet<String> = w
+            .proposals
+            .of_client(&client.id)
+            .into_iter()
+            .filter(|st| {
+                st.kind == mixtape_core::proposal::Kind::Subagent
+                    && st.state == ProposalStage::Approved
+            })
+            .map(|st| st.name)
+            .collect();
+        let machine_lower = client.machine.to_ascii_lowercase();
+        for harness in &report.harnesses {
+            for sub in &harness.subagents_outside {
+                let keep_key = Keep::remote_key(KeepKind::Subagent, &client.machine, &sub.shown);
+                if keep.items.contains(&keep_key) {
+                    kept_count += 1;
+                    continue;
+                }
+                if !seen.insert((machine_lower.clone(), harness.kind.id(), sub.shown.clone())) {
+                    continue;
+                }
+                let in_mixtape = stored_names.contains(sub.name.as_str());
+                let matched_proposal = waiting
+                    .iter()
+                    .find(|p| p.client_id == client.id && p.proposal.found == sub.shown)
+                    .or_else(|| {
+                        waiting.iter().find(|p| {
+                            p.client_id == client.id
+                                && p.proposal.found.is_empty()
+                                && p.proposal.name == sub.name
+                        })
+                    });
+                if in_mixtape && matched_proposal.is_none() && approved_names.contains(&sub.name) {
+                    continue;
+                }
+                let (state, note, proposal_id) = if sub.has_secret || sub.blocked.is_some() {
+                    let msg = sub.blocked.clone().unwrap_or_else(|| {
+                        "Holds what looks like a secret; secrets never go in git. Remove the secret first"
+                            .to_owned()
+                    });
+                    (
+                        "blocked",
+                        format!("{msg}.").replace("..", "."),
+                        String::new(),
+                    )
+                } else if let Some(prop) = matched_proposal {
+                    let incoming = prop
+                        .files()
+                        .ok()
+                        .and_then(|f| f.into_iter().next())
+                        .map(|(_, b, _)| b);
+                    let current = Slug::new(&sub.name)
+                        .ok()
+                        .and_then(|slug| subagents::read(&s.sources.knowledge, &slug).ok());
+                    if let (Some(ours), Some(theirs)) = (current.as_deref(), incoming.as_deref()) {
+                        if ours.as_bytes() == theirs {
+                            continue;
+                        }
+                        (
+                            "differs",
+                            format!(
+                                "Mixtape has another subagent of this name. Review the proposal from {} above.",
+                                client.machine
+                            ),
+                            prop.id.clone(),
+                        )
+                    } else {
+                        (
+                            "new",
+                            format!(
+                                "Staged from {}. Import copies it into Mixtape and syncs it to your machines.",
+                                client.machine
+                            ),
+                            prop.id.clone(),
+                        )
+                    }
+                } else if in_mixtape {
+                    (
+                        "same",
+                        "A subagent of this name is already in Mixtape.".to_owned(),
+                        String::new(),
+                    )
+                } else {
+                    (
+                        "pending",
+                        format!(
+                            "Waiting for {} to stage its contents on its next check-in.",
+                            client.machine
+                        ),
+                        String::new(),
+                    )
+                };
+                rows.push(RemoteOutsideRow {
+                    machine: client.machine.clone(),
+                    key: sub.key.clone(),
+                    keep_key,
+                    name: sub.name.clone(),
+                    shown: sub.shown.clone(),
+                    agent: harness.kind.display_name(),
+                    agent_id: harness.kind.id(),
+                    icon: crate::assets::agent_mark(harness.kind),
+                    format: sub.format.clone(),
+                    description: sub.description.clone(),
+                    state,
+                    note,
+                    has_secret: sub.has_secret,
+                    proposal_id,
+                });
+            }
+        }
+    }
+    rows.sort_by(|a, b| {
+        (
+            a.machine.to_ascii_lowercase(),
+            a.name.as_str(),
+            a.shown.as_str(),
+        )
+            .cmp(&(
+                b.machine.to_ascii_lowercase(),
+                b.name.as_str(),
+                b.shown.as_str(),
+            ))
+    });
+    (rows, kept_count)
+}
+
+/// Whether `key` matches any remote machine's outside subagent keep key.
+/// Returns `(keep_key, label, machine, shown)`.
+pub(crate) fn find_remote_keep(
+    s: &AppState,
+    key: &str,
+) -> Option<(String, String, String, String)> {
+    let keep = keep_of(s);
+    let stored = subagents::list(&s.sources.knowledge);
+    let (remote, _) = remote_outside_rows(s, &stored, &keep);
+    remote.into_iter().find(|r| r.keep_key == key).map(|r| {
+        let label = format!("{} on {}", r.shown, r.machine);
+        (r.keep_key, label, r.machine, r.shown)
+    })
+}
+
+/// The list's rows: the store, pending subagent proposals, and local + remote outside items.
 pub(crate) fn list_view(s: &AppState) -> ListView {
-    let stored = subagents::list(&s.sources.knowledge)
+    let raw_stored = subagents::list(&s.sources.knowledge);
+    let keep = keep_of(s);
+    let (remote_outside, kept_remote) = remote_outside_rows(s, &raw_stored, &keep);
+    let stored: Vec<StoredRow> = raw_stored
         .into_iter()
         .map(|d| StoredRow {
             description: d.header.map_or_default(|h| h.description),
@@ -165,13 +377,29 @@ pub(crate) fn list_view(s: &AppState) -> ListView {
             problem: d.problem.unwrap_or_default(),
         })
         .collect();
-    let all = outside_of(s);
-    let kept = all.iter().filter(|o| o.kept).count();
-    let outside = all.iter().filter(|o| !o.kept).map(outside_row).collect();
+    let all = subagents::outside(&s.sources.home, &s.sources.knowledge, &keep);
+    let kept = all.iter().filter(|o| o.kept).count() + kept_remote;
+    let outside: Vec<OutsideRow> = all.iter().filter(|o| !o.kept).map(outside_row).collect();
+    let proposals = crate::proposal_review::for_subagents(s);
+    let mut importable_names: BTreeSet<&str> = BTreeSet::new();
+    for o in &outside {
+        if o.state == "new" {
+            importable_names.insert(o.name.as_str());
+        }
+    }
+    for r in &remote_outside {
+        if r.state == "new" && !r.proposal_id.is_empty() {
+            importable_names.insert(r.name.as_str());
+        }
+    }
+    let importable = importable_names.len();
     ListView {
         stored,
         outside,
+        remote_outside,
+        proposals,
         kept,
+        importable,
     }
 }
 
@@ -186,11 +414,12 @@ fn subagents_detail(stored: usize, outside: usize) -> String {
 /// Home's Subagents tile, wearing the indigo stripe right after MCP when enabled.
 pub(crate) fn home_tile(s: &AppState) -> crate::views::Tile {
     let v = list_view(s);
+    let outside_count = v.outside.len() + v.remote_outside.len();
     crate::views::Tile {
         stripe: crate::views::stripe(LIST),
         label: "Subagents",
         count: v.stored.len(),
-        detail: subagents_detail(v.stored.len(), v.outside.len()),
+        detail: subagents_detail(v.stored.len(), outside_count),
         href: LIST,
     }
 }
@@ -198,14 +427,15 @@ pub(crate) fn home_tile(s: &AppState) -> crate::views::Tile {
 /// Home's Subagents tile when the hub otherwise holds nothing yet, only if any subagent exists.
 pub(crate) fn home_tile_if_any(s: &AppState) -> Option<crate::views::Tile> {
     let v = list_view(s);
-    if v.stored.is_empty() && v.outside.is_empty() {
+    let outside_count = v.outside.len() + v.remote_outside.len();
+    if v.stored.is_empty() && outside_count == 0 && v.proposals.rows.is_empty() {
         return None;
     }
     Some(crate::views::Tile {
         stripe: crate::views::stripe(LIST),
         label: "Subagents",
         count: v.stored.len(),
-        detail: subagents_detail(v.stored.len(), v.outside.len()),
+        detail: subagents_detail(v.stored.len(), outside_count),
         href: LIST,
     })
 }
@@ -228,7 +458,7 @@ pub(crate) async fn list(
     page.totals = format!(
         "{} in Mixtape · {} outside",
         v.stored.len(),
-        v.outside.len()
+        v.outside.len() + v.remote_outside.len()
     );
     q.apply(&mut page, &s);
     render_html(ListPage { page, v })
@@ -562,25 +792,128 @@ pub(crate) async fn bring_in(
     })
 }
 
-/// POST /import/subagent/keep: Leave it outside, recorded in `[keep]`.
+/// POST /import/subagents: Bring in every clean, non-clashing outside subagent (local
+/// new files plus staged non-replacing proposals from paired machines) in one commit.
+pub(crate) async fn bring_all(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner {
+        w,
+        body: Form(form),
+        ..
+    }: Owner<Form<Vec<(String, String)>>>,
+) -> Result<Response, AppError> {
+    let mut entries: Vec<(Slug, String, String)> = Vec::new();
+    let mut seen: BTreeSet<Slug> = BTreeSet::new();
+    let mut approved_proposals: Vec<String> = Vec::new();
+
+    for item in outside_of(&s) {
+        if item.kept || item.state != Standing::New {
+            continue;
+        }
+        let Ok(slug) = Slug::new(&item.name) else {
+            continue;
+        };
+        if !seen.insert(slug.clone()) {
+            continue;
+        }
+        let Ok(text) = subagents::outside_text(&item) else {
+            continue;
+        };
+        entries.push((slug, text, item.shown));
+    }
+
+    for prop in crate::proposal_review::waiting_subagents(&s) {
+        if crate::proposals::validate(&prop.proposal).is_err() {
+            continue;
+        }
+        let Ok(slug) = Slug::new(&prop.proposal.name) else {
+            continue;
+        };
+        if subagents::exists(&s.sources.knowledge, &slug) || !seen.insert(slug.clone()) {
+            continue;
+        }
+        let Ok(files) = prop.files() else {
+            continue;
+        };
+        let Some((_, bytes, _)) = files.into_iter().next() else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        approved_proposals.push(prop.id.clone());
+        entries.push((
+            slug,
+            text,
+            format!("{} ({})", prop.proposal.found, prop.machine),
+        ));
+    }
+
+    let answer = match subagent_ops::plan_bring_batch(&s.sources.knowledge, entries) {
+        Ok(Some(plan)) => commit(&s, &headers, &form, plan).await,
+        Ok(None) => Ok(Outcome::Unchanged),
+        Err(msg) => Err(ChangeError::Refused(msg)),
+    };
+    if answer.is_ok() && !approved_proposals.is_empty() {
+        let now = crate::clients::now();
+        for id in approved_proposals {
+            let _ = w
+                .proposals
+                .decide(&id, ProposalStage::Approved, "Brought into Mixtape.", now);
+        }
+        s.ui_events.bump();
+    }
+    Ok(match answer {
+        Ok(o) => respond(&s, &headers, &o, &format!("{LIST}?done=imported")).await,
+        Err(e) => e.into_response(&headers),
+    })
+}
+
+/// POST /import/subagent/keep: Leave it outside, recorded in `[keep]` (local or
+/// machine-qualified remote key). For remote items, also declines any waiting proposal for
+/// that exact machine + path so it is no longer offered for import.
 pub(crate) async fn keep(
     State(s): State<AppState>,
     headers: HeaderMap,
     Owner {
-        body: Form(form), ..
+        w,
+        body: Form(form),
+        ..
     }: Owner<Form<Vec<(String, String)>>>,
 ) -> Result<Response, AppError> {
-    let Some(item) = find(&s, field(&form, "key")).filter(|o| !o.kept) else {
+    let raw_key = field(&form, "key");
+    let mut remote_kept: Option<(String, String)> = None;
+    let plan = if let Some(item) = find(&s, raw_key).filter(|o| !o.kept) {
+        subagent_ops::plan_keep(&s.sources.knowledge, &item)
+    } else if let Some((keep_key, label, machine, shown)) = find_remote_keep(&s, raw_key) {
+        remote_kept = Some((machine, shown));
+        subagent_ops::plan_keep_key(&s.sources.knowledge, &keep_key, &label)
+    } else {
         let gone = "That subagent isn't outside Mixtape any more. Nothing changed.";
         return Ok(ChangeError::Refused(gone.to_owned()).into_response(&headers));
     };
-    let answer = commit(
-        &s,
-        &headers,
-        &form,
-        subagent_ops::plan_keep(&s.sources.knowledge, &item),
-    )
-    .await;
+    let answer = commit(&s, &headers, &form, plan).await;
+    if answer.is_ok()
+        && let Some((machine, shown)) = remote_kept
+    {
+        let now = crate::clients::now();
+        let clients = w.clients.list();
+        for prop in w.proposals.waiting(&clients) {
+            if prop.proposal.kind == mixtape_core::proposal::Kind::Subagent
+                && prop.machine.eq_ignore_ascii_case(&machine)
+                && prop.proposal.found == shown
+            {
+                let _ = w.proposals.decide(
+                    &prop.id,
+                    ProposalStage::Declined,
+                    "Left outside on the hub.",
+                    now,
+                );
+            }
+        }
+        s.ui_events.bump();
+    }
     Ok(match answer {
         Ok(o) => respond(&s, &headers, &o, &format!("{LIST}?done=kept")).await,
         Err(e) => e.into_response(&headers),
