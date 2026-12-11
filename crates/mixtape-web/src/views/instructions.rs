@@ -1,12 +1,16 @@
-//! Instructions list, detail, own-file rows, and Claude AGENTS.md option views.
+//! Instructions list, detail, per-agent switches, byte/line size readouts, own-file rows,
+//! and Claude AGENTS.md option views.
 
 use std::collections::BTreeMap;
 
-use mixtape_core::catalog::ClaudeAgentsMd;
+use mixtape_core::catalog::placement::{
+    InstructionBridgeKind, ProjectInstructionRule, bridge_for_project_instruction,
+};
+use mixtape_core::catalog::{ClaudeAgentsMd, PLACEMENTS_FILE};
 use mixtape_core::kernel::{HarnessKind, Scope, Slug};
 use mixtape_core::untrusted::{Markdown, Untrusted};
 use mixtape_harness::instructions::claude_choice;
-use mixtape_harness::readers::{Access, HomeFile, home_access, project_access};
+use mixtape_harness::readers::{Access, HomeFile, Why, home_access, project_access, readers_of};
 
 use super::page::{Choice, ViewScope};
 use super::risk::Risk;
@@ -16,17 +20,150 @@ use super::{
 use crate::instructions_manage::{InstructionFacts, PROJECT_FILES, ProjectFacts};
 use crate::markdown;
 
+/// Threshold above which an instruction file gets a subtle warm size emphasis (16 KiB).
+const SIZE_WARN_BYTES: usize = 16 * 1024;
+/// Threshold approaching Codex's 32 KiB default cap (24 KiB).
+const CODEX_APPROACH_BYTES: usize = 24 * 1024;
+/// Codex's default 32 KiB instruction cap.
+const CODEX_CAP_BYTES: usize = 32 * 1024;
+
+/// Formats a byte count into a compact monospace readout (`480 B`, `2.4 KB`, `18.6 KB`, `1.2 MB`).
+#[must_use]
+pub fn format_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        let tenths = (bytes * 10 + 512) / 1024;
+        if tenths >= 1000 {
+            format!("{} KB", (tenths + 5) / 10)
+        } else {
+            format!("{}.{} KB", tenths / 10, tenths % 10)
+        }
+    } else {
+        let tenths = (bytes * 10 + 512 * 1024) / (1024 * 1024);
+        format!("{}.{} MB", tenths / 10, tenths % 10)
+    }
+}
+
+/// Formats an exact byte count with thousands separators (`2,418`).
+#[must_use]
+pub fn format_exact_bytes(bytes: usize) -> String {
+    let digits = bytes.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct SizeReadout {
+    bytes: usize,
+    lines: usize,
+    label: String,
+    title: String,
+    summary: String,
+    warn: bool,
+    hint: String,
+}
+
+fn size_readout(text: &str) -> SizeReadout {
+    let bytes = text.len();
+    let lines = lines_of(text);
+    let label = format_bytes(bytes);
+    let exact = format_exact_bytes(bytes);
+    let line_word = if lines == 1 { "line" } else { "lines" };
+    let hint = if bytes >= CODEX_CAP_BYTES {
+        "Exceeds Codex's 32 KiB default cap — consider pruning".to_owned()
+    } else if bytes >= CODEX_APPROACH_BYTES {
+        "Approaching Codex's 32 KiB limit — consider pruning".to_owned()
+    } else if bytes >= SIZE_WARN_BYTES {
+        "Large instruction file — consider pruning".to_owned()
+    } else {
+        String::new()
+    };
+    let title = if hint.is_empty() {
+        format!("{exact} bytes · {lines} {line_word}")
+    } else {
+        format!("{exact} bytes · {lines} {line_word} — {hint}")
+    };
+    let summary = if bytes < 1024 {
+        format!("{label} · {lines} {line_word}")
+    } else {
+        format!("{label} · {exact} bytes · {lines} {line_word}")
+    };
+    SizeReadout {
+        bytes,
+        lines,
+        label,
+        title,
+        summary,
+        warn: bytes >= SIZE_WARN_BYTES,
+        hint,
+    }
+}
+
+/// One installed agent's interactive switch row for an instruction file.
+#[derive(Debug, Clone)]
+pub struct InstructionSwitch {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub icon: &'static str,
+    pub on: bool,
+    /// Value posted by the switch (`"on"` or `"off"`).
+    pub next_mode: &'static str,
+    /// When locked (native reader, shared bridge, or unavailable like Cursor on Global),
+    /// explains why behind an `(i)` popover.
+    pub locked: Option<String>,
+    /// Concise status line shown beside/under the switch.
+    pub state: String,
+    /// CSS tone: `"ok"`, `"warn"`, or `"muted"`.
+    pub class: &'static str,
+    /// Unread and not yet muted: offers a 1-click `Ignore` button (`mode=off`).
+    pub can_silence: bool,
+    /// Optional quiet subtitle describing what turning ON creates locally.
+    pub bridge_hint: Option<String>,
+}
+
+/// Interactive per-agent switches + collapsible uninstalled list for one instruction file.
+#[derive(Debug, Clone)]
+pub struct InstructionPlace {
+    /// Safe DOM identifier (`global--AGENTS-md`, `shop--CLAUDE-md`).
+    pub dom: String,
+    /// POST target (`/instructions/{scope}/{file}/agents`).
+    pub action: String,
+    pub file_name: String,
+    pub switches: Vec<InstructionSwitch>,
+    pub uninstalled: Vec<AgentState>,
+    /// Set when `placements.toml` is invalid and switches are paused.
+    pub problem: Option<String>,
+    /// Return URL for non-JS POST fallback.
+    pub back: String,
+    /// Sign-in URL returning to this file.
+    pub signin: String,
+}
+
 #[derive(Debug)]
 pub struct InstructionRow {
     pub name: String,
+    pub dom: String,
     /// Shown on the row when viewing `All` scope (`"Global"` or the project name); empty otherwise.
     pub scope_label: String,
     pub href: String,
+    pub editable: bool,
     pub marks: Vec<AgentMark>,
     pub flag: String,
     pub lines: usize,
+    pub bytes: usize,
+    pub size_label: String,
+    pub size_title: String,
+    pub size_warn: bool,
     /// What the content scanner found; empty when nothing.
     pub risk: Risk,
+    pub place: InstructionPlace,
 }
 
 /// A link to a change, such as "Make it AGENTS.md".
@@ -57,12 +194,16 @@ pub struct OwnRow {
 }
 
 /// Claude Code's AGENTS.md option.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ClaudeOption {
     pub num: String,
     pub choices: Vec<Choice>,
     /// What this machine's settings say, when it differs from the owner's choice.
     pub note: String,
+    /// Whether the effective choice is already `alongside`.
+    pub effective_alongside: bool,
+    /// Return URL for non-JS form fallback.
+    pub back: String,
 }
 
 #[derive(Debug)]
@@ -76,6 +217,60 @@ pub struct InstructionsList {
 
 fn lines_of(text: &str) -> usize {
     text.lines().count()
+}
+
+fn dom_id(scope: &str, file: &str) -> String {
+    let clean_file: String = file
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("{scope}--{clean_file}")
+}
+
+fn placements_problem(snap: &Snapshot) -> Option<String> {
+    snap.catalog
+        .placements_error
+        .as_ref()
+        .map(|e| format!("Switches are off until {PLACEMENTS_FILE} is fixed: {e}."))
+}
+
+fn bridge_hint_text(bridge: &InstructionBridgeKind) -> String {
+    match bridge {
+        InstructionBridgeKind::Symlink { link_name, target } => {
+            format!("Local git-excluded {link_name} → {target}")
+        }
+        InstructionBridgeKind::ClaudeImport {
+            file_name,
+            import_target,
+        } => format!("Local git-excluded {file_name} (@{import_target})"),
+    }
+}
+
+fn no_bridge_reason(k: HarnessKind, file: &str, access: &Access) -> String {
+    match access {
+        Access::None(Why::Ignored) => format!(
+            "{} skips git-ignored files, so a local git-excluded bridge won't be read. Rename to AGENTS.md or commit a file instead.",
+            short(k)
+        ),
+        Access::None(Why::Earlier(other)) => format!(
+            "{} reads {other} before {file} in this repository.",
+            short(k)
+        ),
+        _ if k == HarnessKind::Grok => format!(
+            "{} skips git-ignored files, so Mixtape can't place a local git-excluded bridge for it. Consider Make it AGENTS.md.",
+            short(k)
+        ),
+        _ => format!(
+            "Mixtape has no local git-excluded bridge for {} to read {file}.",
+            short(k)
+        ),
+    }
 }
 
 /// How each present agent reaches a project file, given this machine's facts.
@@ -105,43 +300,323 @@ fn global_reach(present: &[HarnessKind], facts: &InstructionFacts) -> Vec<(Harne
         .collect()
 }
 
-/// One file's row. `delivered` as [`Snapshot::delivered`]: before this machine has applied
-/// an update, an agent not reading the file yet is no problem worth a flag.
+/// Builds the interactive switches for Global `AGENTS.md`.
+fn build_global_place(
+    snap: &Snapshot,
+    present: &[HarnessKind],
+    reach: &[(HarnessKind, Access)],
+    facts: &InstructionFacts,
+    file: &str,
+    back: String,
+) -> InstructionPlace {
+    let mut switches = Vec::new();
+    let mut uninstalled = Vec::new();
+    for k in HarnessKind::agents() {
+        let is_present = present.contains(&k);
+        if !is_present {
+            uninstalled.push(AgentState {
+                icon: crate::assets::agent_mark(k),
+                name: short(k),
+                state: "not set up here".to_owned(),
+                class: "muted",
+            });
+            continue;
+        }
+        let agent_home = facts.homes.get(&k).cloned().unwrap_or_default();
+        let access = reach
+            .iter()
+            .find(|(r, _)| *r == k)
+            .map_or(Access::None(Why::NoFiles), |(_, a)| a.clone());
+        let has_home = readers_of(k).and_then(|r| r.home).is_some();
+        if !has_home {
+            switches.push(InstructionSwitch {
+                id: k.id(),
+                name: short(k),
+                icon: crate::assets::agent_mark(k),
+                on: false,
+                next_mode: "on",
+                locked: Some(format!(
+                    "{} has no global instructions file (uses editor settings).",
+                    short(k)
+                )),
+                state: crate::instructions_manage::home_words(&access, &agent_home),
+                class: "muted",
+                can_silence: false,
+                bridge_hint: None,
+            });
+            continue;
+        }
+        let opted_out = snap.catalog.placements.instruction_global_off(k);
+        if opted_out {
+            switches.push(InstructionSwitch {
+                id: k.id(),
+                name: short(k),
+                icon: crate::assets::agent_mark(k),
+                on: false,
+                next_mode: "on",
+                locked: None,
+                state: "off (opted out of Global)".to_owned(),
+                class: "muted",
+                can_silence: false,
+                bridge_hint: None,
+            });
+        } else {
+            let state = crate::instructions_manage::home_words(&access, &agent_home);
+            switches.push(InstructionSwitch {
+                id: k.id(),
+                name: short(k),
+                icon: crate::assets::agent_mark(k),
+                on: true,
+                next_mode: "off",
+                locked: None,
+                state,
+                class: if access.reads() { "ok" } else { "warn" },
+                can_silence: false,
+                bridge_hint: None,
+            });
+        }
+    }
+    InstructionPlace {
+        dom: dom_id("global", file),
+        action: format!("/instructions/global/{file}/agents"),
+        file_name: file.to_owned(),
+        switches,
+        uninstalled,
+        problem: placements_problem(snap),
+        signin: crate::auth::signin_href(&back),
+        back,
+    }
+}
+
+/// Which agents in `rule.bridge` own a bridge writing `output_file` for `file`.
+fn bridge_owners_for_output(
+    rule: Option<&ProjectInstructionRule>,
+    file: &str,
+    output_file: &str,
+) -> Vec<HarnessKind> {
+    let Some(rule) = rule else {
+        return Vec::new();
+    };
+    rule.bridge
+        .iter()
+        .copied()
+        .filter(|&h| {
+            bridge_for_project_instruction(file, h).is_some_and(|b| b.output_file() == output_file)
+        })
+        .collect()
+}
+
+fn native_locked_reason(name: &str, file: &str, access: &Access) -> String {
+    match access {
+        Access::Setting => format!(
+            "{name} reads {file} via its global 'Claude reads AGENTS.md' setting (change it below)."
+        ),
+        Access::Direct => format!(
+            "{name} reads {file} natively from the repo root, so Mixtape can't turn it off without renaming or deleting {file}."
+        ),
+        Access::Link(via) => {
+            format!("{name} reads {file} through the repository's own {via} link.")
+        }
+        Access::Import(via) => format!("{name} reads {file} through {via}'s import."),
+        Access::None(_) => unreachable!(),
+    }
+}
+
+fn project_agent_switch(
+    k: HarnessKind,
+    file: &str,
+    access: &Access,
+    rule: Option<&ProjectInstructionRule>,
+    pf: &ProjectFacts,
+) -> InstructionSwitch {
+    let icon = crate::assets::agent_mark(k);
+    let name = short(k);
+    let is_off = rule.is_some_and(|r| r.off.contains(&k));
+    let is_bridged = rule.is_some_and(|r| r.bridge.contains(&k));
+    let bridge_opt = bridge_for_project_instruction(file, k);
+    let via_mixtape_bridge = match access {
+        Access::Link(via) | Access::Import(via) if pf.mixtape_bridges.contains(via) => {
+            Some(via.clone())
+        }
+        _ => None,
+    };
+    let make = |on, locked, state, class, can_silence, bridge_hint| InstructionSwitch {
+        id: k.id(),
+        name,
+        icon,
+        on,
+        next_mode: if on { "off" } else { "on" },
+        locked,
+        state,
+        class,
+        can_silence,
+        bridge_hint,
+    };
+
+    if is_bridged {
+        let via_name = via_mixtape_bridge
+            .clone()
+            .or_else(|| bridge_opt.as_ref().map(|b| b.output_file().to_owned()));
+        let state = match &via_name {
+            Some(via) if via_mixtape_bridge.is_some() => {
+                format!("reads via Mixtape's local git-excluded {via} bridge")
+            }
+            Some(via) => format!("bridged via local git-excluded {via} (syncs on next pass)"),
+            None => "reads via Mixtape bridge".to_owned(),
+        };
+        return make(true, None, state, "ok", false, None);
+    }
+
+    if let Some(via) = via_mixtape_bridge {
+        let owners = bridge_owners_for_output(rule, file, &via);
+        let locked = if owners.is_empty() {
+            format!("Reads via Mixtape's local git-excluded {via} bridge.")
+        } else {
+            format!(
+                "Reads via Mixtape's local git-excluded {via} bridge (enabled for {}). Turn off {} to remove {via}.",
+                join_names(&owners),
+                join_names(&owners)
+            )
+        };
+        return make(
+            true,
+            Some(locked),
+            format!("reads via Mixtape's local git-excluded {via} bridge"),
+            "ok",
+            false,
+            None,
+        );
+    }
+
+    if access.reads() {
+        return make(
+            true,
+            Some(native_locked_reason(name, file, access)),
+            crate::instructions_manage::project_words(access, file),
+            "ok",
+            false,
+            None,
+        );
+    }
+
+    let locked = bridge_opt
+        .is_none()
+        .then(|| no_bridge_reason(k, file, access));
+    let hint = bridge_opt.as_ref().map(bridge_hint_text);
+    if is_off {
+        make(false, locked, "Off".to_owned(), "muted", false, hint)
+    } else {
+        make(
+            false,
+            locked,
+            crate::instructions_manage::project_words(access, file),
+            "warn",
+            true,
+            hint,
+        )
+    }
+}
+
+/// Builds the interactive switches for a project instruction file.
+fn build_project_place(
+    snap: &Snapshot,
+    project: &Slug,
+    present: &[HarnessKind],
+    reach: &[(HarnessKind, Access)],
+    pf: &ProjectFacts,
+    file: &str,
+    back: String,
+) -> InstructionPlace {
+    let rule = snap
+        .catalog
+        .placements
+        .project_instruction_rule(project.as_str(), file);
+    let mut switches = Vec::new();
+    let mut uninstalled = Vec::new();
+    for k in HarnessKind::agents() {
+        if !present.contains(&k) {
+            uninstalled.push(AgentState {
+                icon: crate::assets::agent_mark(k),
+                name: short(k),
+                state: "not set up here".to_owned(),
+                class: "muted",
+            });
+            continue;
+        }
+        let access = reach
+            .iter()
+            .find(|(r, _)| *r == k)
+            .map_or(Access::None(Why::NoFiles), |(_, a)| a.clone());
+        switches.push(project_agent_switch(k, file, &access, rule, pf));
+    }
+    InstructionPlace {
+        dom: dom_id(project.as_str(), file),
+        action: format!("/instructions/{project}/{file}/agents"),
+        file_name: file.to_owned(),
+        switches,
+        uninstalled,
+        problem: placements_problem(snap),
+        signin: crate::auth::signin_href(&back),
+        back,
+    }
+}
+
+/// One file's row, respecting per-agent opt-outs (`global-off` / `project.off`) and
+/// explicit bridges (`project.bridge`) so silenced or bridged agents clear `"Not read by …"`.
+#[allow(clippy::too_many_arguments)]
 fn reach_row(
     name: &str,
     href: String,
+    editable: bool,
     reach: &[(HarnessKind, Access)],
     present: &[HarnessKind],
-    lines: usize,
+    size: SizeReadout,
     delivered: bool,
+    place: InstructionPlace,
+    is_silenced: impl Fn(HarnessKind) -> bool,
+    is_bridged: impl Fn(HarnessKind) -> bool,
+    exclude_no_home: bool,
 ) -> InstructionRow {
     let readers: Vec<HarnessKind> = reach
         .iter()
-        .filter(|(_, a)| a.reads())
+        .filter(|(k, a)| !is_silenced(*k) && (a.reads() || is_bridged(*k)))
         .map(|(k, _)| *k)
         .collect();
     let skipped: Vec<HarnessKind> = reach
         .iter()
-        .filter(|(_, a)| !a.reads())
+        .filter(|(k, a)| {
+            !is_silenced(*k)
+                && !is_bridged(*k)
+                && !a.reads()
+                && (!exclude_no_home || readers_of(*k).and_then(|r| r.home).is_some())
+        })
         .map(|(k, _)| *k)
         .collect();
     let (marks, _) = marks(&readers, present);
+    let flag = if !delivered {
+        String::new()
+    } else if readers.is_empty() && !skipped.is_empty() {
+        "No agent reads it".to_owned()
+    } else if skipped.is_empty() {
+        String::new()
+    } else {
+        format!("Not read by {}", join_names(&skipped))
+    };
     InstructionRow {
         name: name.to_owned(),
+        dom: place.dom.clone(),
         scope_label: String::new(),
         href,
+        editable,
         marks,
-        flag: if !delivered {
-            String::new()
-        } else if readers.is_empty() {
-            "No agent reads it".to_owned()
-        } else if skipped.is_empty() {
-            String::new()
-        } else {
-            format!("Not read by {}", join_names(&skipped))
-        },
-        lines,
+        flag,
+        lines: size.lines,
+        bytes: size.bytes,
+        size_label: size.label,
+        size_title: size.title,
+        size_warn: size.warn,
         risk: Risk::default(),
+        place,
     }
 }
 
@@ -170,6 +645,9 @@ fn project_text<'a>(
     if name == "CLAUDE.local.md" {
         return facts.local_text.as_deref();
     }
+    if let Some(extra) = facts.extra_text.get(name) {
+        return Some(extra.as_str());
+    }
     snap.catalog
         .instructions
         .iter()
@@ -177,8 +655,18 @@ fn project_text<'a>(
         .map(|f| f.body.raw().as_str())
 }
 
+fn scope_list_back(scope: &ViewScope) -> String {
+    match scope {
+        ViewScope::All => "/instructions?scope=all".to_owned(),
+        ViewScope::Global => "/instructions".to_owned(),
+        ViewScope::Project(p) => format!("/instructions?scope={p}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn project_instructions(
     snap: &Snapshot,
+    scope: &ViewScope,
     project: &Slug,
     present: &[HarnessKind],
     facts: &InstructionFacts,
@@ -188,13 +676,38 @@ fn project_instructions(
 ) -> InstructionSection {
     let pf = facts.projects.get(project).cloned().unwrap_or_default();
     let setting = facts.claude.effective();
+    let list_back = scope_list_back(scope);
     let rows = crate::instructions_manage::listed(&pf)
         .iter()
         .map(|name| {
             let reach = project_reach(present, &pf, name, setting);
-            let lines = project_text(snap, project, name, &pf).map_or(0, lines_of);
+            let text = project_text(snap, project, name, &pf).unwrap_or("");
+            let size = size_readout(text);
             let href = format!("/instructions/{project}/{name}");
-            let mut row = reach_row(name, href, &reach, present, lines, snap.delivered);
+            let editable = snap
+                .catalog
+                .instructions
+                .iter()
+                .any(|f| f.scope == Scope::Project(project.clone()) && f.file_name == *name);
+            let rule = snap
+                .catalog
+                .placements
+                .project_instruction_rule(project.as_str(), name);
+            let place =
+                build_project_place(snap, project, present, &reach, &pf, name, list_back.clone());
+            let mut row = reach_row(
+                name,
+                href,
+                editable,
+                &reach,
+                present,
+                size,
+                true,
+                place,
+                |k| rule.is_some_and(|r| r.off.contains(&k)),
+                |k| rule.is_some_and(|r| r.bridge.contains(&k)),
+                false,
+            );
             row.risk = project_flags(snap, project, name);
             if label_scope {
                 row.scope_label = project.to_string();
@@ -232,6 +745,7 @@ fn global_instructions(
 ) -> InstructionSection {
     let reach = global_reach(present, facts);
     let label_scope = scope.is_all();
+    let list_back = scope_list_back(scope);
     let rows: Vec<InstructionRow> = snap
         .catalog
         .instructions
@@ -239,14 +753,27 @@ fn global_instructions(
         .filter(|f| f.scope == Scope::Global)
         .map(|f| {
             let href = format!("/instructions/global/{}", f.file_name);
-            let lines = lines_of(f.body.raw().as_str());
+            let size = size_readout(f.body.raw().as_str());
+            let place = build_global_place(
+                snap,
+                present,
+                &reach,
+                facts,
+                &f.file_name,
+                list_back.clone(),
+            );
             let mut row = reach_row(
                 &f.file_name,
                 href.clone(),
+                true,
                 &reach,
                 present,
-                lines,
+                size,
                 snap.delivered,
+                place,
+                |k| snap.catalog.placements.instruction_global_off(k),
+                |_| false,
+                true,
             );
             row.risk = Risk::for_item(
                 &f.flags,
@@ -305,7 +832,7 @@ fn own_rows(present: &[HarnessKind], facts: &InstructionFacts) -> Vec<OwnRow> {
         .collect()
 }
 
-fn claude_option(facts: &InstructionFacts, num: String) -> ClaudeOption {
+fn claude_option(facts: &InstructionFacts, num: String, back: String) -> ClaudeOption {
     let words = [
         (
             ClaudeAgentsMd::WhenNoClaudeMd,
@@ -336,6 +863,8 @@ fn claude_option(facts: &InstructionFacts, num: String) -> ClaudeOption {
             })
             .collect(),
         note,
+        effective_alongside: setting == ClaudeAgentsMd::Alongside,
+        back,
     }
 }
 
@@ -359,6 +888,7 @@ pub fn instructions(
             for p in &snap.projects {
                 let sec = project_instructions(
                     snap,
+                    scope,
                     &p.project,
                     &present,
                     facts,
@@ -383,6 +913,7 @@ pub fn instructions(
         ViewScope::Project(project) => {
             sections.push(project_instructions(
                 snap,
+                scope,
                 project,
                 &present,
                 facts,
@@ -407,8 +938,14 @@ pub fn instructions(
         Vec::new()
     };
     let own_num = roman(sections.len());
-    let claude = (show_global_extras && present.contains(&HarnessKind::ClaudeCode))
-        .then(|| claude_option(facts, roman(sections.len() + usize::from(!own.is_empty()))));
+    // Surface Claude's AGENTS.md rule on Global, All, AND Project views whenever Claude Code is present.
+    let claude = present.contains(&HarnessKind::ClaudeCode).then(|| {
+        claude_option(
+            facts,
+            roman(sections.len() + usize::from(!own.is_empty())),
+            scope_list_back(scope),
+        )
+    });
     InstructionsList {
         sections,
         own_num,
@@ -422,10 +959,16 @@ pub fn instructions(
 pub struct InstructionDetail {
     pub title: String,
     pub path: String,
-    /// Installed agents on this machine, shown directly.
-    pub agents: Vec<AgentState>,
-    /// Agents not installed on this machine, collapsed by default.
-    pub uninstalled: Vec<AgentState>,
+    pub dom: String,
+    pub bytes: usize,
+    pub lines: usize,
+    pub size_summary: String,
+    pub size_warn: bool,
+    pub size_hint: String,
+    /// Interactive per-agent switches and collapsed uninstalled list.
+    pub place: InstructionPlace,
+    /// Global `Claude reads AGENTS.md` rule surfaced directly on project `AGENTS.md` / `CLAUDE.md`.
+    pub claude: Option<ClaudeOption>,
     pub body_html: String,
     pub raw_markdown: String,
     pub actions: Vec<ActionLink>,
@@ -434,33 +977,52 @@ pub struct InstructionDetail {
     pub risk: Risk,
 }
 
-fn states_split(
+fn global_instruction_detail(
+    snap: &Snapshot,
+    file: &str,
+    facts: &InstructionFacts,
     present: &[HarnessKind],
-    reach: &[(HarnessKind, Access)],
-    words: impl Fn(HarnessKind, &Access) -> String,
-) -> (Vec<AgentState>, Vec<AgentState>) {
-    let mut installed = Vec::new();
-    let mut uninstalled = Vec::new();
-    for k in HarnessKind::agents() {
-        let is_present = present.contains(&k);
-        let (state, class) = match reach.iter().find(|(r, _)| *r == k) {
-            _ if !is_present => ("not set up here".to_owned(), "muted"),
-            Some((_, a)) => (words(k, a), if a.reads() { "ok" } else { "warn" }),
-            None => ("not set up here".to_owned(), "muted"),
-        };
-        let entry = AgentState {
-            icon: crate::assets::agent_mark(k),
-            name: short(k),
-            state,
-            class,
-        };
-        if is_present {
-            installed.push(entry);
-        } else {
-            uninstalled.push(entry);
-        }
-    }
-    (installed, uninstalled)
+    memory: &std::collections::HashSet<&str>,
+) -> Option<InstructionDetail> {
+    let f = snap
+        .catalog
+        .instructions
+        .iter()
+        .find(|f| f.scope == Scope::Global && f.file_name == file)?;
+    let reach = global_reach(present, facts);
+    let back = format!("/instructions/global/{}", f.file_name);
+    let place = build_global_place(snap, present, &reach, facts, &f.file_name, back.clone());
+    let size = size_readout(f.body.raw().as_str());
+    let actions = snap
+        .projects
+        .iter()
+        .map(|p| ActionLink {
+            label: format!("Copy to {}", p.project),
+            href: format!("/instructions/{}/AGENTS.md/from-global", p.project),
+        })
+        .collect();
+    Some(InstructionDetail {
+        title: format!("Global {}", f.file_name),
+        path: f.path.clone(),
+        dom: place.dom.clone(),
+        bytes: size.bytes,
+        lines: size.lines,
+        size_summary: size.summary,
+        size_warn: size.warn,
+        size_hint: size.hint,
+        place,
+        claude: None,
+        body_html: markdown::render(&f.body, memory),
+        raw_markdown: f.body.raw().as_str().to_owned(),
+        actions,
+        editable: true,
+        risk: Risk::for_item(
+            &f.flags,
+            crate::flag_acks::instruction_key(&f.scope, &f.file_name),
+            back,
+            &snap.dismissed_flags,
+        ),
+    })
 }
 
 #[must_use]
@@ -473,42 +1035,7 @@ pub fn instruction_detail(
     let present = present_agents(snap);
     let memory = memory_names(&snap.catalog);
     if scope == "global" {
-        let f = snap
-            .catalog
-            .instructions
-            .iter()
-            .find(|f| f.scope == Scope::Global && f.file_name == file)?;
-        let reach = global_reach(&present, facts);
-        let (agents, uninstalled) = states_split(&present, &reach, |k, a| {
-            crate::instructions_manage::home_words(
-                a,
-                &facts.homes.get(&k).cloned().unwrap_or_default(),
-            )
-        });
-        let actions = snap
-            .projects
-            .iter()
-            .map(|p| ActionLink {
-                label: format!("Copy to {}", p.project),
-                href: format!("/instructions/{}/AGENTS.md/from-global", p.project),
-            })
-            .collect();
-        return Some(InstructionDetail {
-            title: format!("Global {}", f.file_name),
-            path: f.path.clone(),
-            agents,
-            uninstalled,
-            body_html: markdown::render(&f.body, &memory),
-            raw_markdown: f.body.raw().as_str().to_owned(),
-            actions,
-            editable: true,
-            risk: Risk::for_item(
-                &f.flags,
-                crate::flag_acks::instruction_key(&f.scope, &f.file_name),
-                format!("/instructions/global/{}", f.file_name),
-                &snap.dismissed_flags,
-            ),
-        });
+        return global_instruction_detail(snap, file, facts, &present, &memory);
     }
     let project = snap
         .projects
@@ -522,13 +1049,15 @@ pub fn instruction_detail(
         .find(|n| *n == file)?;
     let text = project_text(snap, &project, name, &pf)?;
     let reach = project_reach(&present, &pf, name, facts.claude.effective());
-    let (agents, uninstalled) = states_split(&present, &reach, |_, a| {
-        crate::instructions_manage::project_words(a, name)
-    });
+    let back = format!("/instructions/{project}/{name}");
+    let place = build_project_place(snap, &project, &present, &reach, &pf, name, back.clone());
+    let size = size_readout(text);
     let mut actions = Vec::new();
     if name == "CLAUDE.md" {
+        let has_real_agents =
+            pf.present.contains_key("AGENTS.md") && !pf.mixtape_bridges.contains("AGENTS.md");
         actions.push(ActionLink {
-            label: if pf.present.contains_key("AGENTS.md") {
+            label: if has_real_agents {
                 "Merge into AGENTS.md".to_owned()
             } else {
                 "Make it AGENTS.md".to_owned()
@@ -536,10 +1065,15 @@ pub fn instruction_detail(
             href: format!("/instructions/{project}/CLAUDE.md/to-agents"),
         });
     }
-    actions.push(ActionLink {
-        label: "Move to Global".to_owned(),
-        href: format!("/instructions/{project}/{name}/to-global"),
-    });
+    if crate::instructions_manage::PROJECT_FILES.contains(&name) {
+        actions.push(ActionLink {
+            label: "Move to Global".to_owned(),
+            href: format!("/instructions/{project}/{name}/to-global"),
+        });
+    }
+    let claude = (matches!(name, "AGENTS.md" | "CLAUDE.md")
+        && present.contains(&HarnessKind::ClaudeCode))
+    .then(|| claude_option(facts, String::new(), back));
     let shown = snap
         .catalog
         .instructions
@@ -550,8 +1084,14 @@ pub fn instruction_detail(
     Some(InstructionDetail {
         title: format!("{project} · {name}"),
         path: shown.unwrap_or_else(|| format!("{project}/{name}")),
-        agents,
-        uninstalled,
+        dom: place.dom.clone(),
+        bytes: size.bytes,
+        lines: size.lines,
+        size_summary: size.summary,
+        size_warn: size.warn,
+        size_hint: size.hint,
+        place,
+        claude,
         body_html: markdown::render(&Untrusted::new(Markdown(text.to_owned())), &memory),
         raw_markdown: text.to_owned(),
         actions,

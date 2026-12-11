@@ -1268,6 +1268,9 @@ impl Tally {
                 self.instructions = true;
                 self.imports.push(display(home, path));
             }
+            Action::RemoveFile { path, .. } if folders.of(path) == Some(Linked::Instruction) => {
+                self.instructions = true;
+            }
             Action::WriteFile { path, .. } | Action::LinkToFile { path, .. }
                 if folders.of(path) == Some(Linked::T3Theme) =>
             {
@@ -1318,6 +1321,7 @@ impl Tally {
                 self.changed.extend(own_changes(home, action));
             }
             Action::RemoveDir { .. } => self.mcp = true,
+            Action::SyncInstructionBridges { .. } => self.instructions = true,
             Action::RemoveLink { .. }
             | Action::LinkToFile { .. }
             | Action::CreateDir(_)

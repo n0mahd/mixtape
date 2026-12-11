@@ -536,14 +536,14 @@ fn instruction_detail_splits_installed_and_uninstalled_agents_and_hooks_mask_sec
     };
     let facts = crate::instructions_manage::InstructionFacts::default();
     let detail = instruction_detail(&snap, "global", "AGENTS.md", &facts).unwrap();
-    assert_eq!(detail.agents.len(), 1);
-    assert_eq!(detail.agents[0].name, "Claude");
+    assert_eq!(detail.place.switches.len(), 1);
+    assert_eq!(detail.place.switches[0].name, "Claude");
     assert!(
-        detail.uninstalled.len() >= 5,
+        detail.place.uninstalled.len() >= 5,
         "uninstalled agents are split out: {:?}",
-        detail.uninstalled
+        detail.place.uninstalled
     );
-    assert!(detail.uninstalled.iter().all(|a| a.name != "Claude"));
+    assert!(detail.place.uninstalled.iter().all(|a| a.name != "Claude"));
 
     let hooks = hooks(&snap, &[]);
     assert_eq!(hooks.mixtape.len(), 1);

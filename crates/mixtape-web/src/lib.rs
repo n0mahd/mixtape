@@ -721,6 +721,27 @@ fn cookie_routes() -> Router<AppState> {
         .route("/api/admin/cookies/off", post(cookies::admin::off))
 }
 
+fn instruction_routes() -> Router<AppState> {
+    Router::new()
+        .route("/instructions", get(instructions_manage::list))
+        .route(
+            "/instructions/{scope}/{file}",
+            get(instructions_manage::detail),
+        )
+        .route(
+            "/instructions/{scope}/{file}/agents",
+            post(instructions_manage::set_agents),
+        )
+        .route(
+            "/instructions/{scope}/{file}/{action}",
+            get(instructions_manage::confirm).post(instructions_manage::run),
+        )
+        .route(
+            "/instructions/claude-agents-md",
+            post(instructions_manage::claude_option),
+        )
+}
+
 /// The skills, instructions and import pages (decision 0027).
 fn catalog_routes() -> Router<AppState> {
     Router::new()
@@ -784,19 +805,7 @@ fn catalog_routes() -> Router<AppState> {
             "/skills/{home}/{name}/update",
             get(updates::preview).post(updates::apply),
         )
-        .route("/instructions", get(instructions_manage::list))
-        .route(
-            "/instructions/{scope}/{file}",
-            get(instructions_manage::detail),
-        )
-        .route(
-            "/instructions/{scope}/{file}/{action}",
-            get(instructions_manage::confirm).post(instructions_manage::run),
-        )
-        .route(
-            "/instructions/claude-agents-md",
-            post(instructions_manage::claude_option),
-        )
+        .merge(instruction_routes())
         .route("/import/skill", post(import::bring_skill))
         .route("/import/skill/theirs", post(import::take_theirs))
         .route("/import/skills", post(import::bring_all_skills))

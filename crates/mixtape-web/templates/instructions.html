@@ -9,15 +9,28 @@
     {% else %}
     <ul class="rows">
       {% for r in s.rows %}
-      <li>
-        <a class="row" href="{{ r.href }}">
-          <span class="row-main">
-            <span class="row-title-line"><span class="row-name">{{ r.name }}</span>{% if !r.scope_label.is_empty() %}<span class="badge scope-badge">{{ r.scope_label }}</span>{% endif %}</span>
-          </span>
-          {% if !r.risk.is_empty() %}<span class="row-flag risk-flag" title="{{ r.risk.summary }}">{% include "flag_icon.html" %}<span class="risk-text">{{ r.risk.summary }}</span></span>{% else if !r.flag.is_empty() %}<span class="row-flag">{{ r.flag }}</span>{% endif %}
-          <span class="marks">{% for m in r.marks %}<span class="mark" role="img" aria-label="{{ m.label }}" title="{{ m.label }}">{{ m.icon|safe }}</span>{% endfor %}</span>
-          <span class="chev right" aria-hidden="true"></span>
-        </a>
+      <li data-row="{{ r.dom }}">
+        <details class="row">
+          <summary>
+            <span class="row-main">
+              <span class="row-title-line"><span class="row-name">{{ r.name }}</span>{% if !r.scope_label.is_empty() %}<span class="badge scope-badge">{{ r.scope_label }}</span>{% endif %}</span>
+            </span>
+            <span class="row-flag-slot" id="flag-{{ r.dom }}">{% if !r.risk.is_empty() %}<span class="row-flag risk-flag" title="{{ r.risk.summary }}">{% include "flag_icon.html" %}<span class="risk-text">{{ r.risk.summary }}</span></span>{% else if !r.flag.is_empty() %}<span class="row-flag">{{ r.flag }}</span>{% endif %}</span>
+            <span class="instr-size mono{% if r.size_warn %} warn{% endif %}" title="{{ r.size_title }}">{{ r.size_label }}</span>
+            <span class="marks" id="marks-{{ r.dom }}">{% for m in r.marks %}<span class="mark" role="img" aria-label="{{ m.label }}" title="{{ m.label }}">{{ m.icon|safe }}</span>{% endfor %}</span>
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer" id="drawer-{{ r.dom }}">
+            {% let p = &r.place %}{% include "instruction_place.html" %}
+            <div class="drawer-foot">
+              <span class="mono muted">{{ r.size_title }}</span>
+              <span class="drawer-links">
+                <a class="link-cap" href="{{ r.href }}">Open {{ r.name }}</a>
+                {% if page.signed_in && r.editable %}<a class="link-cap" href="{{ r.href }}/edit">Edit</a>{% endif %}
+              </span>
+            </div>
+          </div>
+        </details>
       </li>
       {% endfor %}
     </ul>
@@ -48,11 +61,13 @@
   </section>
   {% endif %}
   {% if let Some(c) = v.claude %}
-  <section class="section">
+  <section class="section" id="claude-agents-md-section">
     <div class="section-head"><span class="num" aria-hidden="true">{{ c.num }}</span><h2>More settings</h2></div>
-    <form method="post" action="/instructions/claude-agents-md" class="setting-row"{% if page.signed_in %} data-send-on-save data-optimistic="autosave"{% endif %}>
+    <form method="post" action="/instructions/claude-agents-md" class="setting-row"{% if page.signed_in %} data-send-on-save data-optimistic="autosave" data-refresh="claude-agents-md-section"{% endif %}>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="next" value="{{ c.back }}">
       <label class="row-main" for="claude-agents-md"><span class="row-name">Claude Code reads a project's AGENTS.md</span></label>
+      <details class="info"><summary aria-label="About Claude Code AGENTS.md setting">i</summary><p>Global Claude Code setting (applies to all projects on Claude Code &gt;= 2.1.277). Use a project file's Claude switch for a per-project local git-excluded @AGENTS.md bridge instead.</p></details>
       <select id="claude-agents-md" class="select instr-select" name="value"{% if !page.signed_in %} disabled title="Sign in to change it"{% endif %}>
         {% for ch in c.choices %}<option value="{{ ch.value }}"{% if ch.checked %} selected{% endif %}>{{ ch.label }}</option>{% endfor %}
       </select>

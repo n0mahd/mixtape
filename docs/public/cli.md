@@ -80,7 +80,9 @@ mxtp skills remove <name> [--project P]
 mxtp instructions list [--json]
 mxtp instructions show [global | <project>] [--claude] [--json]
 mxtp instructions set [global | <project>] --file <path|-> [--claude]
-mxtp instructions claude-mode <choice>
+mxtp instructions agents <global | <project>> [file] [--on <agent>...] [--off <agent>...] [--clear <agent>...]
+mxtp instructions claude-mode <when-no-claude-md|alongside|never>
+mxtp instructions claude-reads-agents-md <when-no-claude-md|alongside|never>
 ```
 
 ### Memory (`mxtp memory`)

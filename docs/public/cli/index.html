@@ -127,7 +127,9 @@ mxtp skills remove &lt;name&gt; [--project P]</code></pre></div>
 <div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp instructions list [--json]
 mxtp instructions show [global | &lt;project&gt;] [--claude] [--json]
 mxtp instructions set [global | &lt;project&gt;] --file &lt;path|-&gt; [--claude]
-mxtp instructions claude-mode &lt;choice&gt;</code></pre></div>
+mxtp instructions agents &lt;global | &lt;project&gt;&gt; [file] [--on &lt;agent&gt;...] [--off &lt;agent&gt;...] [--clear &lt;agent&gt;...]
+mxtp instructions claude-mode &lt;when-no-claude-md|alongside|never&gt;
+mxtp instructions claude-reads-agents-md &lt;when-no-claude-md|alongside|never&gt;</code></pre></div>
 <h3 id="memory-mxtp-memory">Memory (<code>mxtp memory</code>)<a class="heading-anchor" href="#memory-mxtp-memory" aria-label="Link to Memory (mxtp memory)">#</a></h3>
 <div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp memory list [--json]
 mxtp memory show &lt;name&gt; [--json]

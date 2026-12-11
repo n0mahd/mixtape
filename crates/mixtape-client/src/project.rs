@@ -11,9 +11,14 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use mixtape_core::catalog::SkillHome;
+use mixtape_core::catalog::placement::{InstructionBridgeKind, bridge_for_project_instruction};
 use mixtape_core::distribution::{ProblemKind, ReportedProblem};
 use mixtape_core::kernel::Slug;
 use mixtape_core::release::remote_key;
+use mixtape_fs::instruction_links::{
+    BRIDGE_EXCLUDE_END, BRIDGE_EXCLUDE_START, is_mixtape_instruction_bridge_content,
+    render_claude_import_bridge,
+};
 use mixtape_fs::library::read_tree;
 use mixtape_harness::Layout;
 use mixtape_harness::placement::Reach;
@@ -297,6 +302,265 @@ pub(crate) fn links(
         });
     }
     plan.actions.extend(actions);
+}
+
+/// Computes the deduplicated desired local instruction bridges for `project` from
+/// `placements.instructions.project`. If two files claim the same output bridge filename
+/// with conflicting targets, the first wins and a calm note is returned.
+pub(crate) fn desired_instruction_bridges(
+    desired: &Desired,
+    project: &Slug,
+) -> (Vec<InstructionBridgeKind>, Vec<String>) {
+    let Some(files) = desired
+        .placements
+        .instructions
+        .project
+        .get(project.as_str())
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut by_output: BTreeMap<&'static str, InstructionBridgeKind> = BTreeMap::new();
+    let mut notes = Vec::new();
+    for (file, rule) in files {
+        for &harness in &rule.bridge {
+            let Some(bridge) = bridge_for_project_instruction(file, harness) else {
+                continue;
+            };
+            let output = bridge.output_file();
+            match by_output.get(output) {
+                Some(existing) if *existing == bridge => {}
+                Some(existing) => {
+                    notes.push(format!(
+                        "project {project}: skipped bridge {output} -> {} because {output} already bridges {}",
+                        bridge.source_file(),
+                        existing.source_file()
+                    ));
+                }
+                None => {
+                    by_output.insert(output, bridge);
+                }
+            }
+        }
+    }
+    (by_output.into_values().collect(), notes)
+}
+
+fn read_bridge_exclude(root: &Path) -> Option<(BTreeSet<String>, bool)> {
+    let dot_git = root.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    let (common_dir, linked_worktree) = if meta.is_dir() {
+        let worktrees = dot_git.join("worktrees");
+        let has_wt = fs::read_dir(&worktrees).is_ok_and(|mut it| it.next().is_some());
+        (dot_git, has_wt)
+    } else if meta.is_file() {
+        let text = fs::read_to_string(&dot_git).ok()?;
+        let raw = text.trim().strip_prefix("gitdir:")?.trim();
+        let git_dir = if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            normalize(&root.join(raw))
+        };
+        let commondir = git_dir.join("commondir");
+        let common = match fs::read_to_string(&commondir) {
+            Ok(c) => {
+                let c = c.trim();
+                if Path::new(c).is_absolute() {
+                    PathBuf::from(c)
+                } else {
+                    normalize(&git_dir.join(c))
+                }
+            }
+            Err(_) => git_dir,
+        };
+        (common, true)
+    } else {
+        return None;
+    };
+    let exclude = fs::read_to_string(common_dir.join("info/exclude")).unwrap_or_default();
+    let mut out = BTreeSet::new();
+    let mut inside = false;
+    for raw in exclude.lines() {
+        let line = raw.trim_end();
+        match line {
+            BRIDGE_EXCLUDE_START => inside = true,
+            BRIDGE_EXCLUDE_END => inside = false,
+            l if inside => {
+                if let Some(name) = l.strip_prefix('/')
+                    && !name.is_empty()
+                {
+                    out.insert(name.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((out, linked_worktree))
+}
+
+fn describe_bridge_short(b: &InstructionBridgeKind) -> String {
+    match b {
+        InstructionBridgeKind::Symlink { link_name, target } => format!("{link_name} -> {target}"),
+        InstructionBridgeKind::ClaudeImport {
+            file_name,
+            import_target,
+        } => format!("{file_name} (@{import_target})"),
+    }
+}
+
+fn collect_stale_bridge_changes(
+    root: &Path,
+    tracked: &checkout::Tracked,
+    currently_excluded: &BTreeSet<String>,
+    active_names: &BTreeSet<String>,
+    linked_worktree: bool,
+    changes: &mut Vec<String>,
+) {
+    for stale in currently_excluded.difference(active_names) {
+        if tracked.covers(stale) {
+            if !linked_worktree {
+                changes.push(format!("prune exclude /{stale}"));
+            }
+            continue;
+        }
+        let stale_path = root.join(stale);
+        match fs::symlink_metadata(&stale_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let is_ours = fs::read_link(&stale_path).is_ok_and(|t| {
+                    t.to_str().is_some_and(|s| {
+                        mixtape_core::kernel::HarnessKind::ALL.into_iter().any(|h| {
+                            matches!(
+                                bridge_for_project_instruction(s, h),
+                                Some(InstructionBridgeKind::Symlink { link_name, .. })
+                                    if link_name == stale
+                            )
+                        })
+                    })
+                });
+                if is_ours {
+                    changes.push(format!("remove {stale}"));
+                } else if !linked_worktree {
+                    changes.push(format!("prune exclude /{stale}"));
+                }
+            }
+            Ok(meta) if meta.is_file() => {
+                let is_ours = fs::read_to_string(&stale_path)
+                    .is_ok_and(|t| is_mixtape_instruction_bridge_content(&t));
+                if is_ours {
+                    changes.push(format!("remove {stale}"));
+                } else if !linked_worktree {
+                    changes.push(format!("prune exclude /{stale}"));
+                }
+            }
+            _ => {
+                if !linked_worktree {
+                    changes.push(format!("prune exclude /{stale}"));
+                }
+            }
+        }
+    }
+}
+
+/// Plans local git-excluded instruction bridges for `co` without writing on an idle pass
+/// or turning skipped existing user/git-tracked files into `/machines` faults.
+pub(crate) fn instruction_bridges(plan: &mut Plan, home: &Path, desired: &Desired, co: &Checkout) {
+    let (bridges, notes) = desired_instruction_bridges(desired, &co.project);
+    plan.notes.extend(notes);
+    let Some((currently_excluded, linked_worktree)) = read_bridge_exclude(&co.root) else {
+        return;
+    };
+    if bridges.is_empty() && currently_excluded.is_empty() {
+        return;
+    }
+    let Ok(tracked) = &co.tracked else {
+        return;
+    };
+    let shown = display(home, &co.root);
+    let mut active_names: BTreeSet<String> = BTreeSet::new();
+    let mut changes: Vec<String> = Vec::new();
+
+    for bridge in &bridges {
+        let source_path = co.root.join(bridge.source_file());
+        let source_ok = fs::symlink_metadata(&source_path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            && !fs::read_to_string(&source_path)
+                .is_ok_and(|t| is_mixtape_instruction_bridge_content(&t));
+        if !source_ok {
+            continue;
+        }
+        let output = bridge.output_file();
+        if tracked.covers(output) {
+            plan.notes.push(format!(
+                "{shown}/{output} is tracked by git, so Mixtape skipped the local instruction bridge"
+            ));
+            continue;
+        }
+        let out_path = co.root.join(output);
+        match fs::symlink_metadata(&out_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                changes.push(format!("create {}", describe_bridge_short(bridge)));
+                active_names.insert(output.to_owned());
+            }
+            Err(_) => {}
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link_target = fs::read_link(&out_path).ok();
+                if !currently_excluded.contains(output) {
+                    plan.notes.push(format!(
+                        "{shown}/{output} already exists, so Mixtape skipped the local instruction bridge"
+                    ));
+                    continue;
+                }
+                let matches = matches!(
+                    (bridge, link_target.as_deref()),
+                    (InstructionBridgeKind::Symlink { target, .. }, Some(cur))
+                        if cur == Path::new(target)
+                );
+                if !matches {
+                    changes.push(format!("update {}", describe_bridge_short(bridge)));
+                }
+                active_names.insert(output.to_owned());
+            }
+            Ok(meta) if meta.is_file() => {
+                let text = fs::read_to_string(&out_path).ok();
+                let Some(text) = text.filter(|t| is_mixtape_instruction_bridge_content(t)) else {
+                    plan.notes.push(format!(
+                        "{shown}/{output} already exists, so Mixtape skipped the local instruction bridge"
+                    ));
+                    continue;
+                };
+                let matches = matches!(
+                    bridge,
+                    InstructionBridgeKind::ClaudeImport { import_target, .. }
+                        if text == render_claude_import_bridge(import_target)
+                );
+                if !matches {
+                    changes.push(format!("update {}", describe_bridge_short(bridge)));
+                }
+                active_names.insert(output.to_owned());
+            }
+            Ok(_) => {
+                plan.notes.push(format!(
+                    "{shown}/{output} already exists, so Mixtape skipped the local instruction bridge"
+                ));
+            }
+        }
+    }
+
+    collect_stale_bridge_changes(
+        &co.root,
+        tracked,
+        &currently_excluded,
+        &active_names,
+        linked_worktree,
+        &mut changes,
+    );
+
+    if !changes.is_empty() {
+        plan.actions.push(Action::SyncInstructionBridges {
+            project_root: co.root.clone(),
+            desired: bridges,
+            detail: changes.join("; "),
+        });
+    }
 }
 
 /// Resolves `.` and `..` without touching the filesystem.

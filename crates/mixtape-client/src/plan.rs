@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use mixtape_core::catalog::ClaudeAgentsMd;
+use mixtape_core::catalog::placement::InstructionBridgeKind;
 use mixtape_core::kernel::HarnessKind;
 use mixtape_harness::hooks::{
     ManagedHook, antigravity_hooks, claude_settings, codex_hooks, copilot_hooks, gemini_settings,
@@ -148,6 +149,14 @@ pub enum Action {
         target: PathBuf,
         bytes: Vec<u8>,
     },
+    /// Synchronizes local git-excluded instruction bridges (`AGENTS.md -> CLAUDE.md`,
+    /// `CLAUDE.md` `@AGENTS.md`, etc.) inside a project checkout via
+    /// `mixtape_fs::instruction_links::sync_project_instruction_bridges`.
+    SyncInstructionBridges {
+        project_root: PathBuf,
+        desired: Vec<InstructionBridgeKind>,
+        detail: String,
+    },
 }
 
 impl Action {
@@ -179,7 +188,8 @@ impl Action {
             | Self::ReplaceLink { .. }
             | Self::RemoveLink { .. }
             | Self::RemoveDir { .. }
-            | Self::LinkToFile { .. } => false,
+            | Self::LinkToFile { .. }
+            | Self::SyncInstructionBridges { .. } => false,
         }
     }
 
@@ -247,6 +257,11 @@ impl Action {
                 d(path),
                 d(target)
             ),
+            Self::SyncInstructionBridges {
+                project_root,
+                detail,
+                ..
+            } => format!("sync instruction bridges in {} ({detail})", d(project_root)),
             Self::Render { path, what, .. } => format!("write {} ({what})", d(path)),
             Self::RemoveRendered { path, .. } => {
                 format!("remove {} (nothing uses Mixtape's copy now)", d(path))
@@ -498,6 +513,9 @@ pub fn plan_machine(
                 &mut digests,
             );
         }
+        if skills_on {
+            project::instruction_bridges(&mut plan, home, desired, co);
+        }
     }
     // T3 Code themes and optional keybindings (only when ~/.t3 exists).
     t3::plan_t3(&mut plan, home, desired, managed);
@@ -610,15 +628,21 @@ fn harness_files(
         .map(|s| read_store_text(plan, home, s));
     for layout in harnesses {
         if let (Some(store), Some(text)) = (&desired.instructions, &store_text) {
+            let opted_out = !desired.placements_invalid
+                && desired.placements.instruction_global_off(layout.kind);
             for file in layout.instruction_files {
-                instruction(
-                    plan,
-                    home,
-                    layout.kind,
-                    &home.join(file),
-                    (store, text),
-                    managed,
-                );
+                if opted_out {
+                    remove_instruction(plan, home, layout.kind, &home.join(file), store, managed);
+                } else {
+                    instruction(
+                        plan,
+                        home,
+                        layout.kind,
+                        &home.join(file),
+                        (store, text),
+                        managed,
+                    );
+                }
             }
         }
         if let Some(config) = layout.hook_config {
@@ -1197,6 +1221,75 @@ fn instruction(
                 "{shown}: the global instructions' path has a space, so Claude Code can't import it"
             ),
         }),
+    }
+}
+
+/// Removes ONLY Mixtape's own global instruction link or Claude `@<store>` import line when
+/// `kind` is opted out in `[instructions] global-off`. Never touches user-authored content
+/// or foreign symlinks.
+fn remove_instruction(
+    plan: &mut Plan,
+    home: &Path,
+    kind: HarnessKind,
+    file: &Path,
+    store: &Path,
+    roots: &[PathBuf],
+) {
+    let parent = file.parent().unwrap_or(home);
+    plan.look_for_leftovers(parent);
+    let Ok(current) = read_instruction(file) else {
+        return;
+    };
+    let store_norm = normalize(store);
+    match current {
+        InstructionFile::Link(raw_target) => {
+            let target = normalize(&parent.join(&raw_target));
+            let ours =
+                target == store_norm || roots.iter().any(|r| target.starts_with(normalize(r)));
+            if ours {
+                plan.actions.push(Action::RemoveLink {
+                    path: file.to_path_buf(),
+                    target,
+                });
+            }
+        }
+        InstructionFile::File(text) if kind == HarnessKind::ClaudeCode => {
+            let ours = |l: &str| is_mixtape_import(l, &store_norm, roots, parent, home);
+            let imports: Vec<String> = text
+                .lines()
+                .filter(|l| ours(l))
+                .map(str::to_owned)
+                .collect();
+            if imports.is_empty() {
+                return;
+            }
+            let kept: Vec<&str> = text.lines().filter(|l| !ours(l)).collect();
+            let has_own = kept.iter().any(|l| !l.trim().is_empty());
+            if !has_own {
+                plan.actions.push(Action::RemoveFile {
+                    path: file.to_path_buf(),
+                    was: text.into_bytes(),
+                    keep: false,
+                });
+                return;
+            }
+            let mut new_text = kept.join("\n");
+            if text.ends_with('\n') {
+                new_text.push('\n');
+            }
+            let dropped = removed_lines(&text, &new_text);
+            plan.actions.push(Action::WriteInstruction {
+                path: file.to_path_buf(),
+                was: Some(text.into_bytes()),
+                bytes: new_text.into_bytes(),
+                kept_in: None,
+                imports,
+                why: "remove Mixtape's import of the global instructions",
+                keep: true,
+                dropped,
+            });
+        }
+        InstructionFile::Missing | InstructionFile::File(_) => {}
     }
 }
 

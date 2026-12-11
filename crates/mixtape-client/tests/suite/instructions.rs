@@ -220,3 +220,248 @@ fn without_a_choice_claudes_setting_is_left_alone() {
     assert!(d.claude_agents_md.is_none());
     assert_eq!(d.problems.len(), 1, "{:?}", d.problems);
 }
+
+#[test]
+fn global_opt_out_removes_only_mixtape_symlink_and_preserves_user_files() {
+    let h = Machine::new(
+        "# Global\nBe brief.\n",
+        &[".codex", ".pi/agent", ".gemini/config"],
+    );
+    let antigravity_file = h.write(".gemini/config/AGENTS.md", "My own antigravity rules.\n");
+
+    // First pass links Codex and Pi; leaves Antigravity's own file alone.
+    let d = h.desired();
+    let p = h.plan(&d);
+    let (_, failed) = h.apply(&p);
+    assert!(failed.is_empty(), "{failed:?}");
+    let codex = h.home.join(".codex/AGENTS.md");
+    let pi = h.home.join(".pi/agent/AGENTS.md");
+    assert_eq!(link_target(&codex), Some(h.store()));
+    assert_eq!(link_target(&pi), Some(h.store()));
+
+    // Opt out Codex and Antigravity in placements.toml.
+    fs::create_dir_all(h.knowledge.join("mixtape")).unwrap();
+    fs::write(
+        h.knowledge.join("mixtape/placements.toml"),
+        "[instructions]\nglobal-off = [\"codex\", \"antigravity\"]\n",
+    )
+    .unwrap();
+    let d_off = h.desired();
+    let p_off = h.plan(&d_off);
+    assert!(
+        p_off.conflicts.is_empty(),
+        "opted-out Antigravity own file must not conflict: {:?}",
+        p_off.conflicts
+    );
+    let (_, failed) = h.apply(&p_off);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(
+        fs::symlink_metadata(&codex).is_err(),
+        "Mixtape symlink removed for opted-out Codex"
+    );
+    assert_eq!(link_target(&pi), Some(h.store()), "Pi stays linked");
+    assert_eq!(
+        fs::read_to_string(&antigravity_file).unwrap(),
+        "My own antigravity rules.\n",
+        "user-authored file never touched"
+    );
+    // Idle pass does nothing.
+    assert_eq!(h.plan(&d_off).actions, []);
+
+    // Opt Codex back in -> re-linked cleanly.
+    fs::write(
+        h.knowledge.join("mixtape/placements.toml"),
+        "[instructions]\nglobal-off = [\"antigravity\"]\n",
+    )
+    .unwrap();
+    let d_on = h.desired();
+    let (_, failed) = h.apply(&h.plan(&d_on));
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(link_target(&codex), Some(h.store()));
+}
+
+#[test]
+fn global_opt_out_for_claude_strips_only_mixtape_import_and_preserves_user_text() {
+    // Case 1: CLAUDE.md holds only Mixtape's import -> opting out removes the file.
+    let h = Machine::new("# Global\n", &[".claude"]);
+    let claude = h.home.join(".claude/CLAUDE.md");
+    let (_, failed) = h.apply(&h.plan(&h.desired()));
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(
+        fs::read_to_string(&claude).unwrap(),
+        format!("@{}\n", h.store().display())
+    );
+    fs::create_dir_all(h.knowledge.join("mixtape")).unwrap();
+    fs::write(
+        h.knowledge.join("mixtape/placements.toml"),
+        "[instructions]\nglobal-off = [\"claude-code\"]\n",
+    )
+    .unwrap();
+    let d_off = h.desired();
+    let (_, failed) = h.apply(&h.plan(&d_off));
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(fs::symlink_metadata(&claude).is_err());
+    assert_eq!(h.plan(&d_off).actions, []);
+
+    // Case 2: CLAUDE.md has user-authored text beside Mixtape's import -> only import stripped.
+    let owned_machine = Machine::new("# Global\n", &[".claude"]);
+    let claude_owned = owned_machine.write(
+        ".claude/CLAUDE.md",
+        &format!(
+            "# My Claude rules\n@{}\nKeep this line.\n",
+            owned_machine.store().display()
+        ),
+    );
+    fs::create_dir_all(owned_machine.knowledge.join("mixtape")).unwrap();
+    fs::write(
+        owned_machine.knowledge.join("mixtape/placements.toml"),
+        "[instructions]\nglobal-off = [\"claude-code\"]\n",
+    )
+    .unwrap();
+    let owned_off = owned_machine.desired();
+    let (_, failed) = owned_machine.apply(&owned_machine.plan(&owned_off));
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(
+        fs::read_to_string(&claude_owned).unwrap(),
+        "# My Claude rules\nKeep this line.\n"
+    );
+    assert_eq!(owned_machine.plan(&owned_off).actions, []);
+
+    // Re-enabling Claude restores the import beside the owner's lines.
+    fs::remove_file(owned_machine.knowledge.join("mixtape/placements.toml")).unwrap();
+    let owned_on = owned_machine.desired();
+    let (_, failed) = owned_machine.apply(&owned_machine.plan(&owned_on));
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(
+        fs::read_to_string(&claude_owned).unwrap(),
+        format!(
+            "# My Claude rules\nKeep this line.\n@{}\n",
+            owned_machine.store().display()
+        )
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn project_instruction_bridges_sync_cleanly_and_never_fault_on_existing_files() {
+    let h = Machine::new("# Global\n", &[".claude", ".codex", ".gemini/config"]);
+    let project = h.home.join("Projects/shop");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("CLAUDE.md"), "# Shop\nUse pnpm.\n").unwrap();
+    common::check_in(&project);
+    let _ = std::process::Command::new("git")
+        .args(["remote", "add", "origin", "https://example.test/shop.git"])
+        .current_dir(&project)
+        .status();
+
+    fs::create_dir_all(h.knowledge.join("mixtape")).unwrap();
+    fs::write(
+        h.knowledge.join("mixtape/placements.toml"),
+        "[instructions.project.shop.\"CLAUDE.md\"]\nbridge = [\"codex\", \"antigravity\"]\n",
+    )
+    .unwrap();
+
+    let (checkouts, _) = mixtape_client::checkout::find(
+        &[h.home.join("Projects")],
+        &[mixtape_core::release::ProjectRef {
+            name: mixtape_core::kernel::Slug::new("shop").unwrap(),
+            remote: "https://example.test/shop.git".to_owned(),
+        }],
+    );
+    assert_eq!(checkouts.len(), 1);
+    let machine = plan::Machine {
+        checkouts,
+        ..plan::Machine::default()
+    };
+
+    // 1. Plan & apply creates AGENTS.md -> CLAUDE.md once and excludes it.
+    let d = h.desired();
+    let p = plan::plan_machine(
+        &h.home,
+        &d,
+        &[h.knowledge.parent().unwrap().to_path_buf()],
+        &machine,
+    );
+    assert!(
+        p.actions.iter().any(|a| matches!(
+            a,
+            plan::Action::SyncInstructionBridges { detail, .. }
+                if detail.contains("create AGENTS.md -> CLAUDE.md")
+        )),
+        "{:?}",
+        p.actions
+    );
+    let (_, failed) = h.apply(&p);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(
+        link_target(&project.join("AGENTS.md")),
+        Some(PathBuf::from("CLAUDE.md"))
+    );
+    let exclude = fs::read_to_string(project.join(".git/info/exclude")).unwrap();
+    assert!(exclude.contains(
+        "# mixtape:instruction-bridges:start\n/AGENTS.md\n# mixtape:instruction-bridges:end"
+    ));
+
+    // 2. Idle pass plans zero bridge actions.
+    let p_idle = plan::plan_machine(
+        &h.home,
+        &d,
+        &[h.knowledge.parent().unwrap().to_path_buf()],
+        &machine,
+    );
+    assert!(
+        !p_idle
+            .actions
+            .iter()
+            .any(|a| matches!(a, plan::Action::SyncInstructionBridges { .. })),
+        "idle pass must emit no bridge action: {:?}",
+        p_idle.actions
+    );
+
+    // 3. Clearing the bridge removes AGENTS.md symlink and cleans exclude block.
+    fs::remove_file(h.knowledge.join("mixtape/placements.toml")).unwrap();
+    let d_clear = h.desired();
+    let p_clear = plan::plan_machine(
+        &h.home,
+        &d_clear,
+        &[h.knowledge.parent().unwrap().to_path_buf()],
+        &machine,
+    );
+    let (_, failed) = h.apply(&p_clear);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(fs::symlink_metadata(project.join("AGENTS.md")).is_err());
+    let exclude_after = fs::read_to_string(project.join(".git/info/exclude")).unwrap();
+    assert!(!exclude_after.contains("instruction-bridges"));
+
+    // 4. Existing user-authored AGENTS.md is skipped cleanly with zero conflicts (no /machines fault).
+    fs::write(project.join("AGENTS.md"), "# User authored\n").unwrap();
+    fs::write(
+        h.knowledge.join("mixtape/placements.toml"),
+        "[instructions.project.shop.\"CLAUDE.md\"]\nbridge = [\"codex\"]\n",
+    )
+    .unwrap();
+    let d_skip = h.desired();
+    let p_skip = plan::plan_machine(
+        &h.home,
+        &d_skip,
+        &[h.knowledge.parent().unwrap().to_path_buf()],
+        &machine,
+    );
+    assert!(
+        p_skip.conflicts.is_empty(),
+        "skipped_existing must not become a machine fault: {:?}",
+        p_skip.conflicts
+    );
+    assert!(
+        p_skip
+            .notes
+            .iter()
+            .any(|n| n.contains("already exists, so Mixtape skipped the local instruction bridge")),
+        "{:?}",
+        p_skip.notes
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("AGENTS.md")).unwrap(),
+        "# User authored\n"
+    );
+}

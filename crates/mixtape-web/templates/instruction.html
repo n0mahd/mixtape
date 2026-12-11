@@ -4,24 +4,44 @@
   <article class="prose">{{ v.body_html|safe }}</article>
   <aside class="aside">
     {% include "risk.html" %}
-    <dl class="facts"><dt>File</dt><dd class="mono">{{ crate::views::breakable(v.path)|safe }}</dd></dl>
+    <dl class="facts">
+      <dt>File</dt><dd class="mono">{{ crate::views::breakable(v.path)|safe }}</dd>
+      <dt>Size</dt><dd class="mono{% if v.size_warn %} instr-size-warn{% endif %}"{% if !v.size_hint.is_empty() %} title="{{ v.size_hint }}"{% endif %}>{{ v.size_summary }}</dd>
+    </dl>
+    {% if !v.size_hint.is_empty() %}<p class="marginalia instr-size-note">{{ v.size_hint }}</p>{% endif %}
     <div class="aside-tools">
       <textarea id="raw-markdown" hidden readonly>{{ v.raw_markdown }}</textarea>
       <button type="button" class="button-plain button-small" data-copy-from="#raw-markdown" data-js-only>Copy raw markdown</button>
     </div>
     <h2 class="aside-head">Who reads it</h2>
-    {% if !v.agents.is_empty() %}
-    <ul class="instr-readers">
-      {% for a in v.agents %}<li class="agent-note {{ a.class }}">{{ a.icon|safe }}<span><span class="instr-agent">{{ a.name }}</span> {{ a.state }}</span></li>{% endfor %}
-    </ul>
-    {% endif %}
-    {% if !v.uninstalled.is_empty() %}
-    <details class="instr-uninstalled" data-key="instr-uninstalled">
-      <summary>Not installed ({{ v.uninstalled.len() }})<span class="chev" aria-hidden="true"></span></summary>
-      <ul class="instr-readers">
-        {% for a in v.uninstalled %}<li class="agent-note {{ a.class }}">{{ a.icon|safe }}<span><span class="instr-agent">{{ a.name }}</span> {{ a.state }}</span></li>{% endfor %}
-      </ul>
-    </details>
+    {% let p = &v.place %}{% include "instruction_place.html" %}
+    {% if let Some(c) = v.claude %}
+    <div class="instr-claude-rule" id="claude-rule-{{ v.dom }}">
+      <div class="instr-claude-head">
+        <h2 class="aside-head">Claude reads AGENTS.md</h2>
+        <details class="info end"><summary aria-label="About Claude reads AGENTS.md">i</summary><p>Global Claude Code setting (applies to all projects on Claude Code &gt;= 2.1.277). Use the Claude switch above for a per-project local git-excluded @AGENTS.md bridge instead.</p></details>
+      </div>
+      {% if !c.effective_alongside && page.signed_in %}
+      <form method="post" action="/instructions/claude-agents-md" class="instr-claude-quick" data-send-on-save data-optimistic data-refresh="claude-rule-{{ v.dom }} place-{{ v.dom }}">
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <input type="hidden" name="value" value="alongside">
+        <input type="hidden" name="next" value="{{ c.back }}">
+        <button type="submit" class="button-plain button-small">Have Claude read AGENTS.md</button>
+      </form>
+      {% endif %}
+      <form method="post" action="/instructions/claude-agents-md" class="instr-claude-select-form"{% if page.signed_in %} data-send-on-save data-optimistic="autosave" data-refresh="claude-rule-{{ v.dom }} place-{{ v.dom }}"{% endif %}>
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <input type="hidden" name="next" value="{{ c.back }}">
+        <label class="sr" for="aside-claude-agents-md">Claude Code reads a project's AGENTS.md</label>
+        <select id="aside-claude-agents-md" class="select instr-select" name="value"{% if !page.signed_in %} disabled title="Sign in to change it"{% endif %}>
+          {% for ch in c.choices %}<option value="{{ ch.value }}"{% if ch.checked %} selected{% endif %}>{{ ch.label }}</option>{% endfor %}
+        </select>
+        {% if page.signed_in %}<noscript><button class="button-plain button-small" type="submit">Save</button></noscript>{% endif %}
+        <p class="marginalia warn-note" data-error hidden role="alert"></p>
+      </form>
+      <p class="marginalia">Global Claude Code setting (applies to all projects on Claude Code &gt;= 2.1.277).</p>
+      {% if !c.note.is_empty() %}<p class="marginalia">{{ c.note }}</p>{% endif %}
+    </div>
     {% endif %}
     {% if !v.actions.is_empty() %}
     <h2 class="aside-head">Change</h2>

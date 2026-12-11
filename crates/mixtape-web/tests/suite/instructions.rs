@@ -587,3 +587,295 @@ async fn the_list_reads_this_machine_once_per_snapshot() {
     let after = get(&h, "/instructions?scope=shop").await;
     assert!(after.body.contains(local), "{}", after.body);
 }
+
+#[tokio::test]
+async fn size_readouts_and_large_file_warning_on_list_and_detail() {
+    let big_claude = "# Big Rules\n".to_owned() + &"Rule line for testing size.\n".repeat(950);
+    assert!(big_claude.len() > 24 * 1024);
+    let h = hub(&[
+        ("AGENTS.md", "# Shop\nShort.\n"),
+        ("CLAUDE.md", &big_claude),
+    ]);
+
+    let list_all = get(&h, "/instructions?scope=all").await;
+    assert_eq!(list_all.status, StatusCode::OK);
+    assert!(
+        list_all.body.contains("15 B") || list_all.body.contains("20 B"),
+        "small global/shop files show byte size: {}",
+        list_all.body
+    );
+    assert!(
+        list_all.body.contains(r#"class="instr-size mono warn""#),
+        "large file gets subtle warn emphasis: {}",
+        list_all.body
+    );
+    assert!(
+        list_all.body.contains("Approaching Codex's 32 KiB limit"),
+        "tooltip warns about Codex 32 KiB cap: {}",
+        list_all.body
+    );
+
+    let detail = get(&h, "/instructions/shop/CLAUDE.md").await;
+    assert_eq!(detail.status, StatusCode::OK);
+    assert!(detail.body.contains("<dt>Size</dt>"), "{}", detail.body);
+    assert!(detail.body.contains("instr-size-warn"), "{}", detail.body);
+    assert!(detail.body.contains("lines"), "{}", detail.body);
+}
+
+#[tokio::test]
+async fn global_agent_toggle_switches_suppress_warning_and_commit_placements() {
+    let h = hub_with(&[("AGENTS.md", "# Shop\n")], true);
+    let before = get(&h, "/instructions").await;
+    assert!(before.body.contains("Not read by Codex"), "{}", before.body);
+
+    // Toggle Codex OFF for Global AGENTS.md.
+    let res = post(
+        &h,
+        "/instructions/global/AGENTS.md/agents",
+        &[
+            ("csrf", &h.csrf),
+            ("agent", "codex"),
+            ("mode", "off"),
+            ("back", "/instructions/global/AGENTS.md"),
+        ],
+        true,
+    )
+    .await;
+    assert_committed(&res);
+    assert!(
+        read(&h.knowledge.join("mixtape/placements.toml")).contains("global-off = [\"codex\"]"),
+        "{}",
+        read(&h.knowledge.join("mixtape/placements.toml"))
+    );
+
+    let after_list = get(&h, "/instructions").await;
+    assert!(
+        !after_list.body.contains("Not read by Codex"),
+        "opted-out agent warning suppressed: {}",
+        after_list.body
+    );
+
+    let detail = get(&h, "/instructions/global/AGENTS.md").await;
+    assert!(
+        detail.body.contains("off (opted out of Global)"),
+        "{}",
+        detail.body
+    );
+
+    // Cursor has no global instructions file -> refused cleanly.
+    let cursor_res = post(
+        &h,
+        "/instructions/global/AGENTS.md/agents",
+        &[("csrf", &h.csrf), ("agent", "cursor"), ("mode", "off")],
+        true,
+    )
+    .await;
+    assert_eq!(cursor_res.status, StatusCode::CONFLICT);
+
+    // Toggle Codex back ON clears global-off.
+    let res_on = post(
+        &h,
+        "/instructions/global/AGENTS.md/agents",
+        &[("csrf", &h.csrf), ("agent", "codex"), ("mode", "on")],
+        true,
+    )
+    .await;
+    assert_committed(&res_on);
+    assert!(
+        !read(&h.knowledge.join("mixtape/placements.toml")).contains("global-off"),
+        "{}",
+        read(&h.knowledge.join("mixtape/placements.toml"))
+    );
+    let detail_again = get(&h, "/instructions/global/AGENTS.md").await;
+    assert!(
+        detail_again
+            .body
+            .contains("uses its own ~/.codex/AGENTS.md"),
+        "{}",
+        detail_again.body
+    );
+}
+
+#[tokio::test]
+async fn project_agent_switches_bridge_silence_and_filter_bridge_files() {
+    let h = hub_with(&[("CLAUDE.md", "# Shop\nOnly Claude file.\n")], true);
+    // Also mark Antigravity as installed on the hub machine.
+    fs::create_dir_all(h.home.join(".gemini/config")).unwrap();
+
+    let list_before = get(&h, "/instructions?scope=shop").await;
+    assert!(
+        list_before
+            .body
+            .contains("Not read by Codex and Antigravity"),
+        "{}",
+        list_before.body
+    );
+
+    // Toggle Codex ON -> creates local git-excluded AGENTS.md -> CLAUDE.md bridge!
+    let res = post(
+        &h,
+        "/instructions/shop/CLAUDE.md/agents",
+        &[
+            ("csrf", &h.csrf),
+            ("agent", "codex"),
+            ("mode", "on"),
+            ("back", "/instructions/shop/CLAUDE.md"),
+        ],
+        true,
+    )
+    .await;
+    assert_committed(&res);
+    assert!(
+        read(&h.knowledge.join("mixtape/placements.toml")).contains("bridge = [\"codex\"]"),
+        "{}",
+        read(&h.knowledge.join("mixtape/placements.toml"))
+    );
+    assert_eq!(
+        fs::read_link(h.project.join("AGENTS.md")).unwrap(),
+        PathBuf::from("CLAUDE.md")
+    );
+    assert_eq!(
+        git(&h.project, &["status", "--porcelain"]),
+        "",
+        "local bridge must stay excluded from git status"
+    );
+
+    // Bridged AGENTS.md is filtered from /instructions?scope=shop (no duplicate row!),
+    // AND "Not read by" clears because both Codex and Antigravity read AGENTS.md!
+    let list_bridged = get(&h, "/instructions?scope=shop").await;
+    assert!(
+        !list_bridged
+            .body
+            .contains(r#"href="/instructions/shop/AGENTS.md""#),
+        "Mixtape-created AGENTS.md bridge must not show as a duplicate row: {}",
+        list_bridged.body
+    );
+    assert!(
+        !list_bridged.body.contains("Not read by Codex"),
+        "warning cleared once bridged: {}",
+        list_bridged.body
+    );
+    let detail_bridged = get(&h, "/instructions/shop/CLAUDE.md").await;
+    assert!(
+        detail_bridged
+            .body
+            .contains("reads via Mixtape's local git-excluded AGENTS.md bridge"),
+        "shared bridge state shown for Codex & Antigravity: {}",
+        detail_bridged.body
+    );
+
+    // Toggle Codex OFF -> removes AGENTS.md symlink and silences Codex in rule.off!
+    let res_off = post(
+        &h,
+        "/instructions/shop/CLAUDE.md/agents",
+        &[("csrf", &h.csrf), ("agent", "codex"), ("mode", "off")],
+        true,
+    )
+    .await;
+    assert_committed(&res_off);
+    assert!(fs::symlink_metadata(h.project.join("AGENTS.md")).is_err());
+    let list_off = get(&h, "/instructions?scope=shop").await;
+    assert!(
+        list_off.body.contains("Not read by Antigravity"),
+        "Codex suppressed, only Antigravity unread: {}",
+        list_off.body
+    );
+    assert!(!list_off.body.contains("Not read by Codex"));
+
+    // Ignore Antigravity -> clears all unread warnings!
+    let res_ignore = post(
+        &h,
+        "/instructions/shop/CLAUDE.md/agents",
+        &[("csrf", &h.csrf), ("agent", "antigravity"), ("mode", "off")],
+        true,
+    )
+    .await;
+    assert_committed(&res_ignore);
+    let list_clear = get(&h, "/instructions?scope=shop").await;
+    assert!(
+        !list_clear.body.contains("Not read by"),
+        "all warnings cleared: {}",
+        list_clear.body
+    );
+}
+
+#[tokio::test]
+async fn project_views_surface_claude_reads_agents_md_and_return_to_project() {
+    let h = hub(&[("AGENTS.md", "# Shop\n"), ("CLAUDE.md", "# Shop Claude\n")]);
+    let list = get(&h, "/instructions?scope=shop").await;
+    assert!(
+        list.body
+            .contains("Claude Code reads a project's AGENTS.md"),
+        "project list surfaces Claude AGENTS.md setting: {}",
+        list.body
+    );
+
+    let detail = get(&h, "/instructions/shop/AGENTS.md").await;
+    assert!(
+        detail.body.contains("Have Claude read AGENTS.md"),
+        "project detail aside offers 1-click Have Claude read AGENTS.md: {}",
+        detail.body
+    );
+    assert!(
+        detail
+            .body
+            .contains("Global Claude Code setting (applies to all projects on Claude Code"),
+        "{}",
+        detail.body
+    );
+
+    let res = post(
+        &h,
+        "/instructions/claude-agents-md",
+        &[
+            ("csrf", &h.csrf),
+            ("value", "alongside"),
+            ("next", "/instructions/shop/AGENTS.md"),
+        ],
+        true,
+    )
+    .await;
+    assert_committed(&res);
+    assert!(
+        res.location.starts_with("/instructions/shop/AGENTS.md?"),
+        "redirects back to current project page: {}",
+        res.location
+    );
+
+    let after = get(&h, "/instructions/shop/AGENTS.md").await;
+    assert!(
+        !after.body.contains("Have Claude read AGENTS.md"),
+        "1-click button hides once already alongside"
+    );
+}
+
+#[tokio::test]
+async fn instruction_agents_enforces_auth_and_cli_admin_api() {
+    let h = hub(&[("CLAUDE.md", "# Shop\n")]);
+
+    // Unauthenticated & bad CSRF refused with 403.
+    let unauth = post(
+        &h,
+        "/instructions/global/AGENTS.md/agents",
+        &[("csrf", &h.csrf), ("agent", "codex"), ("mode", "off")],
+        false,
+    )
+    .await;
+    assert_eq!(unauth.status, StatusCode::FORBIDDEN);
+    let bad_csrf = post(
+        &h,
+        "/instructions/global/AGENTS.md/agents",
+        &[("csrf", "wrong"), ("agent", "codex"), ("mode", "off")],
+        true,
+    )
+    .await;
+    assert_eq!(bad_csrf.status, StatusCode::FORBIDDEN);
+
+    // Admin CLI API requires a bearer token.
+    let no_token = Request::post("/api/admin/instructions/shop/CLAUDE.md/agents")
+        .header("tailscale-user-login", LOGIN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"on":["codex"]}"#))
+        .unwrap();
+    assert_eq!(send(&h, no_token).await.status, StatusCode::UNAUTHORIZED);
+}
