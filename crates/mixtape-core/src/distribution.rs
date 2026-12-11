@@ -710,16 +710,25 @@ pub fn sanitize_outside_subagent(item: OutsideSubagentSummary) -> Option<Outside
     if name.is_empty() || looks_secret(&name) || key_like_name(&name) {
         return None;
     }
-    let shown = clean_bounded(&item.shown, MAX_OUTSIDE_SUBAGENT_FIELD_CHARS);
-    if shown.is_empty() || looks_secret(&shown) || command_holds_secret(&shown) {
+    if item.shown.chars().any(char::is_control) {
         return None;
     }
-    let raw_key = clean_bounded(&item.key, MAX_OUTSIDE_SUBAGENT_FIELD_CHARS);
-    let key = if raw_key.is_empty() || looks_secret(&raw_key) || command_holds_secret(&raw_key) {
-        crate::catalog::Keep::key(crate::catalog::KeepKind::Subagent, &shown)
-    } else {
-        raw_key
-    };
+    let shown = item.shown.trim();
+    if shown.is_empty()
+        || shown.chars().count() > MAX_OUTSIDE_SUBAGENT_FIELD_CHARS
+        || !shown.starts_with("~/")
+        || shown.contains(':')
+        || shown.contains('\\')
+        || shown.strip_prefix("~/").is_none_or(|rest| {
+            rest.is_empty() || rest.split('/').any(|s| s.is_empty() || s == "..")
+        })
+        || looks_secret(shown)
+        || command_holds_secret(shown)
+    {
+        return None;
+    }
+    let shown = shown.to_owned();
+    let key = crate::catalog::Keep::key(crate::catalog::KeepKind::Subagent, &shown);
     let mut has_secret = item.has_secret;
     let raw_desc = clean_bounded(&item.description, MAX_OUTSIDE_SUBAGENT_DESC_CHARS);
     let description = if has_secret
@@ -1750,6 +1759,38 @@ mod tests {
             })
             .is_none()
         );
+
+        // Spoofed key is always overwritten with canonical `Keep::key(KeepKind::Subagent, &shown)`.
+        let spoofed = sanitize_outside_subagent(OutsideSubagentSummary {
+            key: "skill:~/.claude/skills/evil".to_owned(),
+            ..clean.clone()
+        })
+        .unwrap();
+        assert_eq!(spoofed.key, "subagent:~/.codex/agents/reviewer.toml");
+
+        // Invalid `shown` values (non-`~/`, `:`, `\`, `..`, empty segments, control chars) are dropped.
+        for bad_shown in [
+            "/etc/passwd",
+            "agents/reviewer.md",
+            "~",
+            "~/",
+            "~/.claude/agents/a:b.md",
+            "~/.claude\\agents\\reviewer.md",
+            "~/.claude/agents/../secret.md",
+            "~/../etc/passwd",
+            "~/.claude//agents/reviewer.md",
+            "~/.claude/agents/rev\niewer.md",
+            "~/.claude/agents/rev\0iewer.md",
+        ] {
+            assert!(
+                sanitize_outside_subagent(OutsideSubagentSummary {
+                    shown: bad_shown.to_owned(),
+                    ..clean.clone()
+                })
+                .is_none(),
+                "expected {bad_shown:?} to be rejected"
+            );
+        }
 
         // Older HarnessReport JSON without subagents_outside deserializes cleanly.
         let old = r#"{"kind":"codex","present":true,"skills_from_mixtape":0,"skills_outside":0,"broken":0,"instructions":"missing","hooks_managed":0}"#;

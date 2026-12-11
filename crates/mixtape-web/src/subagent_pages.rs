@@ -245,10 +245,16 @@ pub(crate) fn remote_outside_rows(
                     continue;
                 }
                 let in_mixtape = stored_names.contains(sub.name.as_str());
-                let matched_proposal = waiting.iter().find(|p| {
-                    p.client_id == client.id
-                        && (p.proposal.found == sub.shown || p.proposal.name == sub.name)
-                });
+                let matched_proposal = waiting
+                    .iter()
+                    .find(|p| p.client_id == client.id && p.proposal.found == sub.shown)
+                    .or_else(|| {
+                        waiting.iter().find(|p| {
+                            p.client_id == client.id
+                                && p.proposal.found.is_empty()
+                                && p.proposal.name == sub.name
+                        })
+                    });
                 if in_mixtape && matched_proposal.is_none() && approved_names.contains(&sub.name) {
                     continue;
                 }
@@ -303,8 +309,8 @@ pub(crate) fn remote_outside_rows(
                     (
                         "pending",
                         format!(
-                            "Waiting for {} to stage its contents. Run `mxtp subagents propose {}` on {} or wait for its next check-in.",
-                            client.machine, sub.name, client.machine
+                            "Waiting for {} to stage its contents on its next check-in.",
+                            client.machine
                         ),
                         String::new(),
                     )
@@ -852,7 +858,9 @@ pub(crate) async fn bring_all(
     if answer.is_ok() && !approved_proposals.is_empty() {
         let now = crate::clients::now();
         for id in approved_proposals {
-            let _ = w.proposals.decide(&id, ProposalStage::Approved, "", now);
+            let _ = w
+                .proposals
+                .decide(&id, ProposalStage::Approved, "Brought into Mixtape.", now);
         }
         s.ui_events.bump();
     }

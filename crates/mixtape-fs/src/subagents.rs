@@ -276,6 +276,8 @@ pub struct OutsideAgent {
     pub name: String,
     /// The file as `~/...`.
     pub shown: String,
+    /// The home directory anchor under which `path` lives, for ancestor symlink checks.
+    pub home: PathBuf,
     pub path: PathBuf,
     pub kind: HarnessKind,
     /// Native format of the harness folder (`Claude`, `OpenCode`, or `Codex`).
@@ -293,17 +295,15 @@ const SECRET_BLOCKED: &str =
     "Holds what looks like a secret; secrets never go in git. Remove the secret first";
 
 /// Reads a regular file in the home, never through a symlink, within [`MAX_BYTES`].
-fn read_home_file(home: Option<&Path>, path: &Path) -> Result<Vec<u8>, String> {
-    if let Some(anchor) = home {
-        match crate::safe_path::check_no_symlinks_along(anchor, path, false) {
-            Ok(true) => {}
-            Ok(false) => return Err("it is gone".to_owned()),
-            Err(e) => {
-                if e.to_string().contains("symlink") {
-                    return Err("it is a link, so Mixtape doesn't read it".to_owned());
-                }
-                return Err("it isn't a regular file".to_owned());
+fn read_home_file(home: &Path, path: &Path) -> Result<Vec<u8>, String> {
+    match crate::safe_path::check_no_symlinks_along(home, path, false) {
+        Ok(true) => {}
+        Ok(false) => return Err("it is gone".to_owned()),
+        Err(e) => {
+            if e.to_string().contains("symlink") {
+                return Err("it is a link, so Mixtape doesn't read it".to_owned());
             }
+            return Err("it isn't a regular file".to_owned());
         }
     }
     crate::safe_path::read_bounded_regular(path, MAX_BYTES).map_err(|e| {
@@ -376,8 +376,11 @@ pub fn outside(home: &Path, knowledge: &Path, keep: &Keep) -> Vec<OutsideAgent> 
     outside_for_machine(home, knowledge, keep, None)
 }
 
-/// Like [`outside`], also honoring machine-qualified `[keep]` entries
-/// (`subagent:<machine>:<shown>`) when `machine` is `Some`.
+/// Like [`outside`], scoped to a specific remote `machine` when `Some`: remote machines
+/// suppress only on machine-qualified `[keep]` entries (`subagent:<machine>:<shown>`) so
+/// hub-local "Leave it outside" (`subagent:<shown>`) never cross-hides another machine's
+/// subagent. When `machine` is `None` (hub-local scan), unqualified hub-local `[keep]`
+/// entries apply.
 #[must_use]
 pub fn outside_for_machine(
     home: &Path,
@@ -420,14 +423,19 @@ pub fn outside_for_machine(
                 let shown = format!("~/{dir_rel}/{file}");
                 let (state, description, has_secret) =
                     inspect_outside(home, knowledge, format, &name, &path);
-                let kept = keep.keeps(KeepKind::Subagent, &shown)
-                    || keep.keeps(KeepKind::Agent, &shown)
-                    || machine.is_some_and(|m| keep.keeps_remote(KeepKind::Subagent, m, &shown));
+                let kept = match machine {
+                    Some(m) => keep.keeps_remote(KeepKind::Subagent, m, &shown),
+                    None => {
+                        keep.keeps(KeepKind::Subagent, &shown)
+                            || keep.keeps(KeepKind::Agent, &shown)
+                    }
+                };
                 out.push(OutsideAgent {
                     key: Keep::key(KeepKind::Subagent, &shown),
                     kept,
                     name,
                     shown,
+                    home: home.to_path_buf(),
                     path,
                     kind: layout.kind,
                     format,
@@ -455,7 +463,7 @@ fn inspect_outside(
             false,
         );
     };
-    let bytes = match read_home_file(Some(home), path) {
+    let bytes = match read_home_file(home, path) {
         Ok(b) => b,
         Err(why) => return (State::Blocked(why), String::new(), false),
     };
@@ -493,7 +501,7 @@ fn inspect_outside(
 /// It is gone, is a symlink, exceeds [`MAX_BYTES`], holds a secret, or doesn't pass [`check`].
 pub fn outside_text(item: &OutsideAgent) -> Result<String, String> {
     let bytes =
-        read_home_file(None, &item.path).map_err(|why| format!("{}: {why}.", item.shown))?;
+        read_home_file(&item.home, &item.path).map_err(|why| format!("{}: {why}.", item.shown))?;
     parse_outside_bytes(item.format, &item.name, &bytes)
         .map(|(text, _)| text)
         .map_err(|(why, _)| format!("{}: {why}", item.shown))
@@ -742,5 +750,47 @@ mod tests {
         assert!(by("grok-rev").kept);
         let other = outside_for_machine(home, &k, &keep, Some("workstation"));
         assert!(!other.iter().find(|o| o.name == "grok-rev").unwrap().kept);
+
+        // Unqualified hub-local keep hides only hub-local `outside`, NEVER remote `outside_for_machine`.
+        let mut hub_only_keep = Keep::default();
+        hub_only_keep
+            .items
+            .insert(Keep::key(KeepKind::Subagent, "~/.grok/agents/grok-rev.md"));
+        let hub_scan = outside(home, &k, &hub_only_keep);
+        assert!(hub_scan.iter().find(|o| o.name == "grok-rev").unwrap().kept);
+        let remote_scan = outside_for_machine(home, &k, &hub_only_keep, Some("laptop"));
+        assert!(
+            !remote_scan
+                .iter()
+                .find(|o| o.name == "grok-rev")
+                .unwrap()
+                .kept
+        );
+    }
+
+    #[test]
+    fn outside_text_refuses_symlinked_ancestor_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let k = home.join("Knowledge");
+        fs::create_dir_all(&k).unwrap();
+        let agents_dir = home.join(".claude/agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        let valid = "---\nname: helper\ndescription: Helps\n---\nHelp.\n";
+        fs::write(agents_dir.join("helper.md"), valid).unwrap();
+
+        let scanned = outside(home, &k, &Keep::default());
+        let item = scanned.iter().find(|o| o.name == "helper").unwrap().clone();
+        assert!(outside_text(&item).is_ok());
+
+        // Replace ancestor directory `.claude/agents` with a symlink after scanning (TOCTOU).
+        let target_dir = home.join("redirected");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("helper.md"), valid).unwrap();
+        fs::remove_dir_all(&agents_dir).unwrap();
+        std::os::unix::fs::symlink(&target_dir, &agents_dir).unwrap();
+
+        let err = outside_text(&item).unwrap_err();
+        assert!(err.contains("link"), "{err}");
     }
 }

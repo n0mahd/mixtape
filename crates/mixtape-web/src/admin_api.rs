@@ -1778,7 +1778,7 @@ async fn subagents_import(
                 skipped.push(json!({
                     "name": r.name,
                     "machine": r.machine,
-                    "reason": format!("waiting for proposal from {}; run `mxtp subagents propose {}` on {}", r.machine, r.name, r.machine),
+                    "reason": format!("waiting for proposal from {}; run mxtp subagents propose {} on {}", r.machine, r.name, r.machine),
                 }));
                 continue;
             }
@@ -1908,9 +1908,12 @@ async fn subagents_import(
             if !approved_proposals.is_empty() {
                 let now = crate::clients::now();
                 for id in approved_proposals {
-                    let _ =
-                        w.proposals
-                            .decide(&id, mixtape_core::proposal::State::Approved, "", now);
+                    let _ = w.proposals.decide(
+                        &id,
+                        mixtape_core::proposal::State::Approved,
+                        "Brought into Mixtape.",
+                        now,
+                    );
                 }
                 s.ui_events.bump();
             }

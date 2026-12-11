@@ -1027,8 +1027,9 @@ pub(crate) fn listed(s: &AppState) -> Vec<serde_json::Value> {
 /// Brings waiting proposal `id` into Knowledge as one commit by `actor`, then marks it
 /// brought in (its files dropped).
 ///
-/// Unconditionally refuses `Actor::Agent` and `Actor::Cli` for [`Kind::Hook`] proposals:
-/// hooks require owner passkey confirmation in the hub browser.
+/// Unconditionally refuses `Actor::Agent` and `Actor::Cli` for [`Kind::Hook`] proposals
+/// (hooks require owner passkey confirmation in the hub browser), and refuses
+/// `Actor::Agent` for [`Kind::Subagent`] proposals (subagent proposals require owner review).
 pub(crate) async fn approve_as(
     s: &AppState,
     actor: change::Actor<'_>,
@@ -1066,6 +1067,15 @@ pub(crate) async fn approve_with_mode(
             }
             change::Actor::Owner { .. } => {}
         }
+    }
+    if stored.proposal.kind == Kind::Subagent && matches!(actor, change::Actor::Agent { .. }) {
+        let review_url = format!(
+            "{}/subagents#subagent-proposals",
+            w.origin().trim_end_matches('/')
+        );
+        return Err(ChangeError::Refused(format!(
+            "Agents cannot approve subagent proposals. Ask the owner to review and import it at {review_url}."
+        )));
     }
     let (repos, apply) = if stored.proposal.kind == Kind::Hook {
         plan_hook_approval(s, &stored, mode).map_err(ChangeError::Refused)?

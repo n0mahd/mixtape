@@ -284,6 +284,15 @@ pub fn queue_new(paths: &Paths, config: &Config, state: &State, now: u64) -> Ret
             }
             Err(why) => {
                 if item.has_secret {
+                    if !mixtape_fs::safe_path::check_no_symlinks_along(
+                        &paths.home,
+                        &item.path,
+                        false,
+                    )
+                    .is_ok_and(|ok| ok)
+                    {
+                        continue;
+                    }
                     let raw = mixtape_fs::safe_path::read_bounded_regular(
                         &item.path,
                         subagents::MAX_BYTES,
@@ -856,5 +865,92 @@ mod tests {
                 .contains("symlink")
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn found_ignores_unqualified_hub_local_keep_and_honors_machine_qualified_keep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let paths = Paths::new(home);
+        let knowledge = paths.sources.join(sources::key(&SourceId::Knowledge));
+        std::fs::create_dir_all(knowledge.join("mixtape")).unwrap();
+        std::fs::write(
+            knowledge.join("mixtape/placements.toml"),
+            "[keep]\nitems = [\n  \"subagent:~/.claude/agents/hub-kept.md\",\n  \"subagent:laptop:~/.claude/agents/laptop-kept.md\",\n]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".claude/agents")).unwrap();
+        std::fs::write(
+            home.join(".claude/agents/hub-kept.md"),
+            "---\nname: hub-kept\ndescription: Kept on hub only\n---\nBody.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude/agents/laptop-kept.md"),
+            "---\nname: laptop-kept\ndescription: Kept on laptop\n---\nBody.\n",
+        )
+        .unwrap();
+
+        let state = State {
+            last_applied: Some(1),
+            ..State::default()
+        };
+
+        let laptop_cfg = test_config();
+        let laptop_names: Vec<String> = found(&paths, &laptop_cfg, &state)
+            .into_iter()
+            .map(|o| o.name)
+            .collect();
+        assert_eq!(
+            laptop_names,
+            vec!["hub-kept".to_owned()],
+            "hub-local keep must not hide remote subagent, while laptop keep must hide laptop-kept"
+        );
+
+        let mut ws_cfg = test_config();
+        ws_cfg.machine = "workstation".to_owned();
+        let ws_names: Vec<String> = found(&paths, &ws_cfg, &state)
+            .into_iter()
+            .map(|o| o.name)
+            .collect();
+        assert_eq!(
+            ws_names,
+            vec!["hub-kept".to_owned(), "laptop-kept".to_owned()],
+            "laptop keep must not hide workstation subagent"
+        );
+    }
+
+    #[test]
+    fn queue_new_refuses_symlinked_ancestor_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let paths = Paths::new(home);
+        let knowledge = paths.sources.join(sources::key(&SourceId::Knowledge));
+        std::fs::create_dir_all(&knowledge).unwrap();
+
+        // Symlinked `.claude` ancestor pointing to an outside folder with clean + secret subagents.
+        let outside = home.join("external-claude");
+        std::fs::create_dir_all(outside.join("agents")).unwrap();
+        std::fs::write(
+            outside.join("agents/clean.md"),
+            "---\nname: clean\ndescription: Clean\n---\nBody.\n",
+        )
+        .unwrap();
+        let fake = format!("{}{}", "sk_live_", "Q7xK2mP9vR4tY8wZ3nB6cF1h");
+        std::fs::write(
+            outside.join("agents/leaky.md"),
+            format!("---\nname: leaky\ndescription: API\n---\nUse {fake}\n"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, home.join(".claude")).unwrap();
+
+        let cfg = test_config();
+        let state = State {
+            last_applied: Some(1),
+            ..State::default()
+        };
+        let returned = queue_new(&paths, &cfg, &state, 200);
+        assert!(returned.queued.is_empty(), "{returned:?}");
+        assert!(returned.held.is_empty(), "{returned:?}");
     }
 }

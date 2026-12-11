@@ -229,15 +229,19 @@ fn outside_hooks_by_harness(
 /// Compact, zero-secret metadata for outside subagents discovered on this machine across
 /// all subagent-capable harnesses (Claude Code, Codex `.toml`, `OpenCode`, Grok Build),
 /// grouped by harness and bounded per harness. Never carries prompt bodies or secrets.
+///
+/// Unqualified `[keep]` entries are intentionally not applied here (matching
+/// [`outside_mcp_by_harness`]): the hub filters remote rows by machine-qualified
+/// `Keep::remote_key` so hub-local "Leave it outside" never hides another machine's item.
 #[must_use]
 pub fn outside_subagents_by_harness(
     home: &Path,
     knowledge: &Path,
 ) -> BTreeMap<HarnessKind, Vec<OutsideSubagentSummary>> {
-    let keep = mixtape_fs::library::read_placements(knowledge).map_or_default(|(p, _)| p.keep);
+    let empty_keep = mixtape_core::catalog::Keep::default();
     let mut by_kind: BTreeMap<HarnessKind, Vec<OutsideSubagentSummary>> = BTreeMap::new();
-    for o in mixtape_fs::subagents::outside(home, knowledge, &keep) {
-        if o.kept || o.state == mixtape_fs::subagents::State::Same {
+    for o in mixtape_fs::subagents::outside(home, knowledge, &empty_keep) {
+        if o.state == mixtape_fs::subagents::State::Same {
             continue;
         }
         let list = by_kind.entry(o.kind).or_default();
@@ -1023,5 +1027,32 @@ mod tests {
         assert_eq!(claude.subagents_outside.len(), 1);
         assert!(claude.subagents_outside[0].has_secret);
         assert_eq!(claude.subagents_outside[0].description, "");
+    }
+
+    #[test]
+    fn outside_subagents_by_harness_ignores_unqualified_hub_local_keep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let knowledge = home.join(".local/share/mixtape/sources/knowledge");
+        fs::create_dir_all(knowledge.join("mixtape")).unwrap();
+        fs::write(
+            knowledge.join("mixtape/placements.toml"),
+            "[keep]\nitems = [\"subagent:~/.claude/agents/shared.md\"]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".claude/agents")).unwrap();
+        fs::write(
+            home.join(".claude/agents/shared.md"),
+            "---\nname: shared\ndescription: Shared helper\n---\nHelp.\n",
+        )
+        .unwrap();
+
+        let reported = outside_subagents_by_harness(&home, &knowledge);
+        let claude = reported
+            .get(&HarnessKind::ClaudeCode)
+            .expect("unqualified hub-local keep must not hide remote subagent from reports");
+        assert_eq!(claude.len(), 1);
+        assert_eq!(claude[0].name, "shared");
+        assert_eq!(claude[0].key, "subagent:~/.claude/agents/shared.md");
     }
 }

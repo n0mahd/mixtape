@@ -184,6 +184,12 @@
             <p class="problem-line">{% include "problem_icon.html" %}<span>{{ r.note }}</span></p>
             {% else if !r.note.is_empty() %}
             <p class="drawer-note">{{ r.note }}</p>
+            {% if r.state == "pending" %}
+            <details class="cli-disclosure">
+              <summary>Stage now from CLI</summary>
+              <span class="cli-disclosure-body"><code class="mono">mxtp subagents propose {{ r.name }}</code></span>
+            </details>
+            {% endif %}
             {% endif %}
             {% if page.signed_in %}
             <div class="row-actions">

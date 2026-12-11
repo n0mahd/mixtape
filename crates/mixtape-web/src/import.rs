@@ -53,6 +53,7 @@ pub(crate) fn done_text(code: &str) -> Option<String> {
                 "Mixtape already has this skill. The next update links Mixtape's copy in its place."
             }
             "kept" => "It stays outside Mixtape and isn't offered again.",
+            "imported" => "Imported into Mixtape.",
             "hook" => "The next update swaps the hand-made entry for Mixtape's.",
             "hook-manual" => {
                 "Imported into Mixtape. Remove the original file or entry after syncing so it doesn't run twice."

@@ -824,6 +824,7 @@ async fn subagent_changes_need_a_session_and_its_csrf_token() {
         ),
         ("/subagents/reviewer/delete", vec![]),
         ("/import/subagent", vec![("key", key)]),
+        ("/import/subagents", vec![]),
         ("/import/subagent/keep", vec![("key", key)]),
     ] {
         let (status, _, _) = post_with(&hub, path, &fields, false, None, false).await;
@@ -1199,6 +1200,21 @@ async fn subagents_universal_import_parity_remote_codex_proposals_keep_and_impor
         page.contains("subagent:workstation:~/.claude/agents/shared.md"),
         "{page}"
     );
+    // Pending remote subagent notice uses clean plain English without literal backticks and
+    // tucks the manual CLI command inside a collapsible disclosure.
+    assert!(
+        page.contains("Waiting for workstation to stage its contents on its next check-in."),
+        "{page}"
+    );
+    assert!(
+        !page.contains("`mxtp subagents propose"),
+        "raw markdown backticks must never appear in HTML: {page}"
+    );
+    assert!(
+        page.contains("<details class=\"cli-disclosure\">")
+            && page.contains("<code class=\"mono\">mxtp subagents propose shared</code>"),
+        "{page}"
+    );
 
     // Leave shared.md outside on laptop ONLY: hides laptop's row, keeps workstation's row!
     let (status, _, _) = post(
@@ -1216,6 +1232,12 @@ async fn subagents_universal_import_parity_remote_codex_proposals_keep_and_impor
     let (status, loc, body) = post(&hub, "/import/subagents", &[]).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
     assert!(loc.contains("/subagents"), "{loc}");
+    assert!(loc.contains("done=imported"), "{loc}");
+    let after_import = get(&hub, "/subagents?done=imported").await;
+    assert!(
+        after_import.contains("Imported into Mixtape."),
+        "{after_import}"
+    );
     assert!(hub.knowledge.join("agents/local-codex.md").exists());
     assert!(hub.knowledge.join("agents/local-claude.md").exists());
     assert_eq!(
