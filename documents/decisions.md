@@ -4519,3 +4519,66 @@ machine fault at all: a global skill whose only project has its own skill of tha
   remotely, and every remote outside hook row on `/hooks#outside` has direct passkey-guarded
   import, **Leave it outside**, or **Sign in to import** parity without relaxing Decision
   0109's trust boundary.
+
+## 00XX · 2026-12-11 · Mixtape Live Work Board architecture and security boundaries
+
+- **Context.** Owners coordinating active agent threads, pull requests, and project boards
+  across multiple machines need one live overview on Mixtape Hub showing what needs their
+  decision right now, what is actively being worked on, what is ready for review, and what
+  is merged but still awaiting live deploy — along with safe remote actions (replying to a
+  thread or signaling/resuming/canceling a workflow) without ever exposing arbitrary shell
+  execution, raw local filesystem paths, or leaked credentials.
+- **Decision.**
+  - **Pure, strictly bounded core domain (`crates/mixtape-core/src/board/model.rs`).**
+    Define zero-I/O, schema-versioned (`BOARD_SCHEMA_VERSION = 1`) DTOs
+    (`MachineBoardReport`, `BoardProject`, `BoardThread`, `BoardPr`, `BoardBlocker`,
+    `BoardPreviewRef`, `BoardNeedItem`, `BoardWorkstream`, `BoardDoneItem`) with hard
+    cardinality, per-field UTF-8 byte bounds, and an aggregate byte-budget estimator
+    (`MachineBoardReport::estimated_bytes() <= MAX_REPORT_BYTES`, `512 KiB`) covering
+    `MAX_PROJECTS = 64`, `MAX_THREADS = 256`, `MAX_NEEDS = 128`, `MAX_WORKSTREAMS = 256`,
+    `MAX_RECENT_DONE = 64`, `MAX_PREVIEWS_PER_ITEM = 8`, `MAX_CHOICES = 8`,
+    `MAX_HEADLINE_BYTES = 240`, `MAX_SNIPPET_BYTES = 800`, and
+    `MAX_ACTION_MESSAGE_BYTES = 16 KiB`. Fail closed on identifiers via strict ASCII
+    allowlists (`is_valid_t3_id`: `[A-Za-z0-9-_.:]`, no leading `-`/`.` or `..`;
+    `is_valid_attachment_id`: `[A-Za-z0-9-_]`, no leading `-`, `<= 128` bytes), validate
+    `SignalWorkflow::value_json` with a zero-dependency RFC 8259 JSON validator (depth cap
+    64), reject embedded NUL bytes and empty/control-only action text, and keep
+    `WorkstreamPhase::MergedAwaitingDeploy` strictly distinct from `WorkstreamPhase::Done`
+    (`Merged != Done`).
+  - **Zero-regex `.t3-project/board.md` parser and deterministic question classifier
+    (`board_md.rs`, `classify.rs`).**
+    Parse `## Waiting on You` (including inline `[choices: A | B | C]`), `## Working`,
+    `## Ready for Review` (extracting PR `#N` and GitHub PR URLs),
+    `## Merged (Awaiting Live Deploy)` (mapped exclusively to `MergedAwaitingDeploy`), and
+    `## Done (Recent)` without adding any regex dependency. Classify unsettled completed
+    assistant turns deterministically outside fenced code blocks (tracking fences opened
+    before the 32 KiB tail), blockquotes, inline code, and `http(s)://` URLs anywhere inside
+    tokens (including Markdown links and quoted URLs), with strict priority ordering
+    (`ApprovalRequest` / `SecretRequest` / `UserInputRequest` > `WorkflowWait` >
+    `BoardMdWaiting` > `AssistantQuestion`).
+  - **Mandatory secret redaction (`redact.rs`).**
+    Route every free-text field in `MachineBoardReport::sanitize` and
+    `BoardActionResult::sanitize` through `mixtape_core::catalog::secret` (`mask_secrets`,
+    `mask_args`, `looks_secret`, `secret_line` after stripping Markdown/comment prefixes)
+    and UTF-8-safe truncation while preserving validated 64-hex `BoardPreviewRef::sha256`
+    digests and normalizing `BoardNeedItem::machine_id` to `report.machine_id`, so
+    credentials never persist in the hub store or surface in UI snippets.
+  - **Allowlisted typed actions and hexagonal `BoardStore` port (`port.rs`).**
+    Restrict remote control strictly to typed `BoardAction` variants (`ReplyThread`,
+    `SignalWorkflow`, `WithdrawWorkflow`, `ResumeWorkflow`, `CancelWorkflow`) — never
+    arbitrary shell commands. Enforce report deduplication, `MAX_REPORT_BYTES`, unpair purge
+    (`remove_machine`), claim-once bounded action leases with `expires_at` pruning and
+    per-machine active-claim caps, TTL expiry, and cross-machine isolation behind
+    `BoardStore` with an in-memory `MemoryBoardStore` fake and contract suite.
+  - **Fail-closed local filesystem readers (`crates/mixtape-fs/src/board.rs`).**
+    Read `.t3-project/board.md` (`<= 256 KiB`), `environment-id` (`<= 128` bytes), and
+    preview attachments (`html <= 2 MiB`, `png`/`jpg`/`jpeg`/`webp <= 4 MiB`, via
+    `resolve_attachment_path` and TOCTOU-free `read_attachment_bytes`) with strict
+    normalized-parent symlink refusal (`symlink_metadata` + `O_NOFOLLOW | O_NONBLOCK` +
+    `(dev, ino)` checks), regular-file verification, extension allowlisting, and automatic
+    secret redaction.
+- **Consequences.** `mixtape-core` stays 100% pure (zero new dependencies), hub and client
+  phases build cleanly against the hexagonal `BoardStore` port and fail-closed `mixtape-fs`
+  readers, and security boundaries (no shell execution, no symlink escapes, no raw secrets,
+  cross-machine action isolation, and `Merged != Done`) are enforced in the type system and
+  contract tests from day one.
