@@ -530,9 +530,14 @@ pub struct HookRow {
     pub event: String,
     pub config: String,
     pub timeout: String,
+    /// Calm provenance pill (e.g. `"Added by omarchy"` or `"Added by a tool"`), empty for owner hooks.
+    pub tool_owner: String,
+    /// Hard block reason (secrets, unsupported event/harness, project hook); empty when importable.
     pub flag: String,
     pub name: String,
     pub importable: bool,
+    /// True when importing this hook requires explicit `allow_tool=1` opt-in (tool-owned, no hard block).
+    pub allow_tool: bool,
     /// The script it runs, which Bring in copies into its folder.
     pub carries: String,
     /// Why it would run on this machine only, when it would.
@@ -549,9 +554,24 @@ pub struct HooksOutside {
     pub importable: usize,
 }
 
-/// Why a hook can't come in: [`OutsideHook::blocked`] (which counts a secret in its
-/// command), or it can run on this machine only and `machine` (this machine's paired name)
-/// is unknown.
+/// Hard reason a hook can't come in even with explicit owner opt-in: [`OutsideHook::hard_blocked`]
+/// (secret, unsupported event/harness, project hook), or it can run on this machine only and
+/// `machine` (this machine's paired name) is unknown.
+pub(crate) fn hook_hard_blocked(
+    h: &OutsideHook,
+    machine: &Result<String, String>,
+) -> Option<String> {
+    h.hard_blocked().or_else(|| {
+        h.carry
+            .machine_only
+            .as_ref()
+            .and(machine.as_ref().err())
+            .cloned()
+    })
+}
+
+/// Why a hook can't come in automatically: [`OutsideHook::blocked`] (which includes advisory
+/// tool ownership and secrets), or it can run on this machine only and `machine` is unknown.
 pub(crate) fn hook_blocked(h: &OutsideHook, machine: &Result<String, String>) -> Option<String> {
     h.blocked().or_else(|| {
         h.carry
@@ -588,7 +608,10 @@ pub(crate) fn hooks_outside(snap: &Snapshot, machine: &Result<String, String>) -
         .iter()
         .filter(|h| is_visible_outside_hook(h))
         .map(|h| {
-            let flag = hook_blocked(h, machine);
+            let tool_owner = h.tool_owner().map_or_default(|t| format!("Added by {t}"));
+            let hard = hook_hard_blocked(h, machine);
+            let importable = hard.is_none();
+            let allow_tool = !tool_owner.is_empty() && importable;
             HookRow {
                 key: h.key.clone(),
                 icon: crate::assets::agent_mark(h.kind),
@@ -601,8 +624,10 @@ pub(crate) fn hooks_outside(snap: &Snapshot, machine: &Result<String, String>) -
                 ),
                 config: h.config.clone(),
                 timeout: h.timeout.map_or_else(String::new, |t| format!("{t}s")),
-                importable: flag.is_none(),
-                flag: flag.unwrap_or_default(),
+                tool_owner,
+                importable,
+                allow_tool,
+                flag: hard.unwrap_or_default(),
                 name: h.name.clone(),
                 carries: h
                     .carry
@@ -617,7 +642,10 @@ pub(crate) fn hooks_outside(snap: &Snapshot, machine: &Result<String, String>) -
         })
         .collect();
     HooksOutside {
-        importable: rows.iter().filter(|r| r.importable).count(),
+        importable: rows
+            .iter()
+            .filter(|r| r.importable && !r.allow_tool)
+            .count(),
         rows,
     }
 }
@@ -820,6 +848,29 @@ pub(crate) struct ItemForm {
     /// For a note whose name Mixtape has: use this machine's copy.
     #[serde(default)]
     replace: Option<String>,
+    /// For a tool-owned hook: explicit owner opt-in (`"1"` / `"true"` / `"on"`).
+    #[serde(default)]
+    allow_tool: Option<String>,
+}
+
+change::csrf_form! {
+    #[derive(Debug, Default)]
+    pub(crate) struct RemoteHookForm {
+        #[serde(default)]
+        grant: String,
+        #[serde(default)]
+        machine: String,
+        #[serde(default)]
+        harness: String,
+        #[serde(default)]
+        key: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        has_machine_only: Option<String>,
+        #[serde(default)]
+        machine_only: Option<String>,
+    }
 }
 
 pub(crate) fn refuse(headers: &HeaderMap, msg: impl Into<String>) -> Response {
@@ -1253,8 +1304,14 @@ fn hook_writes(
     hook: &OutsideHook,
     name: &str,
     machine: &Result<String, String>,
+    allow_tool: bool,
 ) -> Result<Vec<Write>, String> {
-    if let Some(reason) = hook_blocked(hook, machine) {
+    let blocked = if allow_tool {
+        hook_hard_blocked(hook, machine)
+    } else {
+        hook_blocked(hook, machine)
+    };
+    if let Some(reason) = blocked {
         return Err(format!("{reason}; Mixtape doesn't bring it in."));
     }
     let slug = Slug::new(name)
@@ -1313,7 +1370,8 @@ pub(crate) async fn bring_hook(
     } else {
         f.name.trim().to_owned()
     };
-    let writes = match hook_writes(&snap, hook, &name, &s.this_machine()) {
+    let allow_tool = matches!(f.allow_tool.as_deref(), Some("1" | "true" | "on"));
+    let writes = match hook_writes(&snap, hook, &name, &s.this_machine(), allow_tool) {
         Ok(w) => w,
         Err(m) => return refuse(&headers, m),
     };
@@ -1333,6 +1391,253 @@ pub(crate) async fn bring_hook(
     .await
 }
 
+/// Validates that a remote outside hook can be directly imported into Mixtape, returning its
+/// resolved `HookEvent` and trimmed command.
+fn validate_remote_hook(
+    harness: mixtape_core::kernel::HarnessKind,
+    hook: &mixtape_core::distribution::OutsideHookSummary,
+) -> Result<(mixtape_core::catalog::HookEvent, &str), String> {
+    use mixtape_core::distribution::command_holds_secret;
+    use mixtape_core::kernel::HarnessKind;
+
+    if let Some(reason) = hook.effective_hard_blocked() {
+        return Err(format!("{reason}; Mixtape doesn't bring it in."));
+    }
+    if let Some(project) = outside::project_of_config(&hook.config) {
+        return Err(format!(
+            "Belongs to project {project}; project hooks stay in their repo; Mixtape doesn't bring it in."
+        ));
+    }
+    let command = hook.command.trim();
+    if command.is_empty() {
+        return Err(GONE.to_owned());
+    }
+    if command.contains(mixtape_core::catalog::secret::HIDDEN) || command.ends_with('…') {
+        return Err(
+            "Command was shortened or contains a secret — run `mxtp hooks propose` on that machine or paste it in New hook."
+                .to_owned(),
+        );
+    }
+    if command_holds_secret(command)
+        || mixtape_core::catalog::secret::secret_line(command).is_some()
+    {
+        return Err(
+            "Holds what looks like a secret; secrets never go in git. Move it to an environment variable first."
+                .to_owned(),
+        );
+    }
+    let event = outside::mixtape_event(&hook.event)
+        .ok_or_else(|| format!("Mixtape has no {} event.", hook.event))?;
+    match harness {
+        HarnessKind::ClaudeCode
+        | HarnessKind::Codex
+        | HarnessKind::Gemini
+        | HarnessKind::Grok
+        | HarnessKind::Copilot => Ok((event, command)),
+        HarnessKind::Antigravity if mixtape_harness::hooks::antigravity_event(event).is_some() => {
+            Ok((event, command))
+        }
+        HarnessKind::Antigravity => Err(format!(
+            "Mixtape doesn't write {} hooks for Antigravity yet.",
+            hook.event
+        )),
+        other => Err(format!(
+            "Mixtape doesn't write {}'s hooks yet.",
+            other.display_name()
+        )),
+    }
+}
+
+/// Pure planner for bringing one remote machine's reported outside hook into Knowledge.
+/// Never takes form-supplied command/event/matcher: every hook field comes from the
+/// paired machine's stored report and is validated through [`crate::hook_ops::checked`].
+pub(crate) fn plan_remote_hook(
+    knowledge_root: &Path,
+    catalog: &mixtape_core::catalog::Catalog,
+    machine: &str,
+    harness: mixtape_core::kernel::HarnessKind,
+    hook: &mixtape_core::distribution::OutsideHookSummary,
+    name: &str,
+    machine_only: bool,
+) -> Result<(Plan, bool), String> {
+    use std::fmt::Write as _;
+
+    use mixtape_fs::hook_files::Fields;
+
+    let (event, command) = validate_remote_hook(harness, hook)?;
+
+    let slug = Slug::new(name.trim())
+        .map_err(|_| "A hook's name is lowercase a-z, 0-9 and hyphens.".to_owned())?;
+    let rel = format!("hooks/{slug}");
+    let taken = catalog
+        .hooks
+        .iter()
+        .any(|h| h.scope == Scope::Global && h.name == slug)
+        || std::fs::symlink_metadata(knowledge_root.join(&rel)).is_ok();
+    if taken {
+        return Err(format!(
+            "Mixtape has a hook called {slug} already; pick another name."
+        ));
+    }
+
+    let cleanup_notice = outside::cleanup_notice_for(harness, &hook.config);
+    let config_label = if hook.config.trim().is_empty() {
+        "config"
+    } else {
+        hook.config.trim()
+    };
+    let matcher = if event.takes_matcher() {
+        hook.matcher
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let fields = Fields {
+        description: format!(
+            "Brought in from {}'s {config_label} on {machine}",
+            harness.display_name()
+        ),
+        event,
+        matcher,
+        run: outside::HOOK_SCRIPT.to_owned(),
+        timeout: hook
+            .timeout
+            .and_then(mixtape_harness::hooks::normalize_timeout_secs),
+        harnesses: Some(vec![harness]),
+        replaces: cleanup_notice.is_none().then(|| command.to_owned()),
+        machines: machine_only.then(|| vec![machine.to_owned()]),
+        enabled: true,
+    };
+    let mut script = format!(
+        "#!/bin/sh\n# Brought into Mixtape from {config_label} on {machine} ({}).\n",
+        hook.event,
+    );
+    if let Some(notice) = &cleanup_notice {
+        let _ = writeln!(script, "# Note: {notice}.");
+    }
+    let _ = writeln!(script, "{command}");
+
+    let (manifest, checked_script) =
+        crate::hook_ops::checked(&crate::hook_ops::HookInput { fields, script })
+            .map_err(String::from)?;
+
+    let file = |path: &str, text: String, executable: bool| library::TreeFile {
+        rel: PathBuf::from(path),
+        bytes: text.into_bytes(),
+        executable,
+    };
+    let plan = Plan {
+        kind: RepoKind::Knowledge,
+        root: knowledge_root.to_path_buf(),
+        writes: vec![Write::Tree {
+            rel,
+            tree: Tree {
+                files: vec![
+                    file("hook.toml", manifest, false),
+                    file(outside::HOOK_SCRIPT, checked_script, true),
+                ],
+                skipped: Vec::new(),
+            },
+            replace: false,
+        }],
+        message: format!("Bring the hook {slug} into Mixtape from {machine}"),
+    };
+    Ok((plan, cleanup_notice.is_some()))
+}
+
+/// Brings one remote paired machine's reported outside hook into Mixtape (`POST /import/remote-hook`).
+/// Passkey-confirmed via single-use grant `import_remote_hook` (Decision 0109); looks up the
+/// hook exclusively from the hub's stored client reports and never trusts form-supplied commands.
+pub(crate) async fn bring_remote_hook(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    owner: Owner<Form<RemoteHookForm>>,
+) -> Response {
+    let f = &owner.body.0;
+    if let Err(e) = owner.require_grant(&headers, &f.grant, crate::edit::CONFIRM_IMPORT_REMOTE_HOOK)
+    {
+        return change::form_error(&headers, e);
+    }
+    let Some(harness_kind) = mixtape_core::kernel::HarnessKind::ALL
+        .into_iter()
+        .find(|k| k.id() == f.harness.trim())
+    else {
+        return refuse(&headers, GONE);
+    };
+    let key = f.key.trim();
+    if key.is_empty() || f.machine.trim().is_empty() {
+        return refuse(&headers, GONE);
+    }
+    let clients = owner.w.clients.list();
+    let found = clients.iter().find_map(|c| {
+        if c.machine.eq_ignore_ascii_case(&s.hub)
+            || !c.machine.eq_ignore_ascii_case(f.machine.trim())
+        {
+            return None;
+        }
+        let report = c.report.as_ref()?;
+        report.harnesses.iter().find_map(|h| {
+            (h.kind == harness_kind).then_some(())?;
+            h.hooks_outside
+                .iter()
+                .find(|hk| !hk.key.is_empty() && hk.key == key)
+                .map(|hk| (c.machine.clone(), hk.clone()))
+        })
+    });
+    let Some((machine, hook)) = found else {
+        return refuse(&headers, GONE);
+    };
+    let snap = match fresh(&s).await {
+        Ok(snap) => snap,
+        Err(e) => return e.into_response(),
+    };
+    if snap.catalog.placements.keep.items.contains(&hook.key) {
+        return refuse(&headers, GONE);
+    }
+    let name = if f.name.trim().is_empty() {
+        if Slug::new(hook.name.as_str()).is_ok() {
+            hook.name.clone()
+        } else {
+            outside::suggest_hook_name(harness_kind, &hook.event, &hook.command)
+        }
+    } else {
+        f.name.trim().to_owned()
+    };
+    let machine_only = match f.machine_only.as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => f.has_machine_only.as_deref() != Some("1"),
+    };
+    let (plan, needs_manual_cleanup) = match plan_remote_hook(
+        &s.sources.knowledge,
+        &snap.catalog,
+        &machine,
+        harness_kind,
+        &hook,
+        &name,
+        machine_only,
+    ) {
+        Ok(p) => p,
+        Err(m) => return refuse(&headers, m),
+    };
+    let done = if needs_manual_cleanup {
+        "hook-manual"
+    } else {
+        "hook"
+    };
+    commit(
+        &s,
+        &headers,
+        &f.csrf,
+        vec![plan],
+        &with_done("/hooks", done),
+    )
+    .await
+}
+
 /// Brings every hook that can come in, under their suggested names, as one commit.
 pub(crate) async fn bring_all_hooks(
     State(s): State<AppState>,
@@ -1343,7 +1648,7 @@ pub(crate) async fn bring_all_hooks(
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
     };
-    match plan_bring_hooks(&s, &snap, None) {
+    match plan_bring_hooks(&s, &snap, None, false) {
         Err(m) => refuse(&headers, m),
         Ok(None) => change::respond(&s, &headers, &Outcome::Unchanged, "/hooks").await,
         Ok(Some(plan)) => {
@@ -1365,20 +1670,27 @@ pub(crate) async fn bring_all_hooks(
 }
 
 /// Plans bringing the hooks that can come in under their suggested names, as one commit:
-/// every one, or only the one called `name`. `Ok(None)`: nothing to bring. Shared by the
-/// page's Bring all and the CLI.
+/// every one, or only the one whose name or key matches `name`. When `allow_tool` is true,
+/// tool-owned hooks without a hard block are included. `Ok(None)`: nothing to bring. Shared
+/// by the page's Bring all and the CLI.
 pub(crate) fn plan_bring_hooks(
     s: &AppState,
     snap: &Snapshot,
     name: Option<&str>,
+    allow_tool: bool,
 ) -> Result<Option<Plan>, String> {
     let mut writes = Vec::new();
     let mut count = 0;
     let machine = s.this_machine();
     for hook in snap.outside.hooks.iter().filter(|h| {
-        !h.kept && hook_blocked(h, &machine).is_none() && name.is_none_or(|n| h.name == n)
+        let blocked = if allow_tool {
+            hook_hard_blocked(h, &machine)
+        } else {
+            hook_blocked(h, &machine)
+        };
+        !h.kept && blocked.is_none() && name.is_none_or(|n| h.name == n || h.key == n)
     }) {
-        writes.extend(hook_writes(snap, hook, &hook.name, &machine)?);
+        writes.extend(hook_writes(snap, hook, &hook.name, &machine, allow_tool)?);
         count += 1;
     }
     if writes.is_empty() {
@@ -1439,17 +1751,34 @@ pub(crate) fn known_key(snap: &Snapshot, key: &str) -> bool {
             .any(|g| g.notes.iter().any(|n| n.key == key))
 }
 
+/// Whether `key` names a hook reported outside Mixtape by another paired machine.
+fn known_remote_hook_key(hub: &str, clients: &[crate::clients::Client], key: &str) -> bool {
+    if key.is_empty() || !key.starts_with("hook:") {
+        return false;
+    }
+    clients.iter().any(|c| {
+        !c.machine.eq_ignore_ascii_case(hub)
+            && c.report.as_ref().is_some_and(|r| {
+                r.harnesses
+                    .iter()
+                    .any(|h| h.hooks_outside.iter().any(|hk| hk.key == key))
+            })
+    })
+}
+
 /// "Leave it outside": records the item in `[keep]`, so it isn't offered again.
 pub(crate) async fn keep(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<ItemForm>>,
 ) -> Response {
     let snap = match fresh(&s).await {
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
     };
-    if !known_key(&snap, &f.key) {
+    if !known_key(&snap, &f.key) && !known_remote_hook_key(&s.hub, &w.clients.list(), &f.key) {
         return refuse(&headers, GONE);
     }
     let key = f.key.clone();

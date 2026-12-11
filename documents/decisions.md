@@ -4472,3 +4472,50 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Consequences.** Owners can control per-machine skill delivery from the Hub UI or terminal
   with zero clutter on normal skills, zero trap states, and clean pruning of stale adopted
   symlinks when a skill is skipped or turned off.
+
+## 00XX · 2026-12-11 · Direct Hub import for remote & tool-owned outside hooks and Universal Import Parity
+
+- **Context.** On `/hooks#outside`, a user-installed hook binary under `~/.local/bin/*` on a
+  paired remote machine was misclassified by `place_of` as `Place::Tool(None)` (matching the
+  catch-all `(Some(".local"), ..)` arm), causing the Hub to display a red `Added by a tool`
+  flag with no **Import**, **Leave it outside**, or **Sign in to import** controls. More
+  broadly, remote outside hooks on `/hooks#outside` had no direct UI import or dismissal
+  controls when no proposal was already waiting, and tool-owned hooks (`HookOwner::Tool`)
+  could not be explicitly imported by the owner.
+- **Decision.**
+  - **Recognize `~/.local/bin/*` as owner-installed (`mixtape-fs::outside::place_of`).**
+    Match `(Some(".local"), Some("bin"), ..) => Place::Owner` before the `.local/*` fallback,
+    while keeping `~/.local/share/<tool>`, `~/.local/lib`, and `~/.local/state` as
+    `Place::Tool`.
+  - **Separate advisory tool provenance from hard blocks (`outside.rs`, `distribution.rs`,
+    `report.rs`).** Keep `OutsideHook::blocked()` conservative so automatic background return
+    (`hook_return`) and bulk **Import all** never steal tool-managed hooks silently, while
+    adding `OutsideHook::tool_owner()`, `hard_blocked()`, and `can_import_with_override()`.
+    Extend `OutsideHookSummary` with backwards-compatible `timeout` and `tool_owner` fields
+    (and treat legacy `blocked: "Added by <tool>"` reports from older clients as advisory
+    provenance). Render tool-owned hooks with calm neutral `.badge.badge-muted` pills rather
+    than red `--problem` flags.
+  - **Passkey-confirmed direct Hub import & Leave it outside for remote hooks (`import.rs`,
+    `edit/confirm.rs`, `views/hooks.rs`, `outside_hooks.html`).** Add `POST /import/remote-hook`
+    guarded by `Owner` (passkey session + CSRF + same-origin) and single-use passkey grant
+    `CONFIRM_IMPORT_REMOTE_HOOK` (`import_remote_hook`, matching Decision 0109). Never trust
+    form-supplied command/event/matcher: look up `(machine, harness, key)` strictly from the
+    hub's stored client reports, refuse hard-blocked / `[redacted]` / truncated (`…`) /
+    secret-holding commands, default `Only on <machine>` checked (`machines = ["<machine>"]`),
+    set `replaces` only on standard global configs (`cleanup_notice_for`), validate through
+    `hook_ops::checked`, and extend `POST /import/keep` to accept remote hook keys. When a
+    matching pending `Kind::Hook` proposal is already waiting, highlight **Review proposal**
+    first; when signed out, render **Sign in to import** (`/signin?next=/hooks%23outside`).
+  - **CLI `--allow-tool` parity (`hook_return.rs`, `bring.rs`, `admin_api.rs`, `cli/mod.rs`).**
+    Add `--allow-tool` to `mxtp hooks propose` and hub-local `mxtp hooks import` (while
+    keeping remote hook imports passkey-gated on `/hooks#outside` or staged via
+    `mxtp hooks propose`).
+  - **Universal Import Parity (`documents/strategy.md`).** Codify as a product invariant that
+    every item Mixtape surfaces as outside Mixtape (local or remote) must offer a clear UI
+    import path alongside CLI parity, subject to passkey and security gates for executable or
+    credentialed items.
+- **Consequences.** User scripts in `~/.local/bin/*` are recognized as owner hooks across
+  all machines, tool-owned hooks appear calmly and can be explicitly imported locally or
+  remotely, and every remote outside hook row on `/hooks#outside` has direct passkey-guarded
+  import, **Leave it outside**, or **Sign in to import** parity without relaxing Decision
+  0109's trust boundary.

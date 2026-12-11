@@ -64,6 +64,7 @@ Because hooks execute shell scripts on every paired machine, AI agents can never
   - **Approve Paused** *(passkey-confirmed)*: commits `hook.toml` with `enabled = false` and `run.sh` (`0755`) so the hook stays paused until you enable it on **Hooks**.
   - **Reject**: declines the proposal and wipes its staged files without touching git.
 - **No self-approval or CLI bypass:** neither agents (`bring_in`) nor CLI tokens (`mxtp proposals approve`) can approve a hook proposal — approval always requires your passkey confirmation in the hub browser or Mixtape Desktop. Calling `bring_in` on a hub-local `hook:*` or `hook-script:*` item follows the same gate, staging a non-executable `Kind::Hook` proposal (`status: "pending_owner_review"`) at `/hooks#hook-proposals` instead of committing live hooks directly.
+- **Outside Mixtape (local & remote):** `/hooks#outside` lists outside hooks discovered on the hub machine alongside outside hooks reported by other paired machines. User scripts in `~/.local/bin/*` are recognized as owner hooks; hooks installed by external tools (for example under `~/.local/share/<tool>/`) wear a calm neutral `Added by <tool>` pill rather than a red error flag and stay out of automatic return and bulk **Import all**, while still letting you import a copy explicitly from the UI or with `--allow-tool`. On remote machine rows, signed-in owners see **Review proposal** when a matching pending proposal with carried script is already waiting, or direct passkey-confirmed **Import** (with inline **Name** and **Only on `<machine>`** checked by default) and **Leave it outside**; signed-out visitors see **Sign in to import**. Commands that were shortened (`…`) or redacted (`[redacted]`) stay disabled for direct Hub import and point to `mxtp hooks propose` on that machine or **New hook**.
 - **From the CLI:**
 
 ```sh
@@ -71,7 +72,8 @@ mxtp hooks list --json
 mxtp hooks show block-force-push
 mxtp hooks disable block-force-push [--project P]
 mxtp hooks enable block-force-push [--project P]
-mxtp hooks import --all
+mxtp hooks import [key | --all] [--allow-tool] [--json]
+mxtp hooks propose [key | --all] [--allow-tool] [--dry-run] [--json]
 mxtp hooks remove block-force-push
 ```
 

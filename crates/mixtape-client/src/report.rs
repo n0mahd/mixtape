@@ -194,7 +194,8 @@ fn outside_hooks_by_harness(
         if list.len() >= MAX_OUTSIDE_HOOKS_PER_HARNESS {
             continue;
         }
-        let blocked = h.blocked().or_else(|| {
+        let tool_owner = h.tool_owner().map(str::to_owned);
+        let blocked = h.hard_blocked().or_else(|| {
             command_holds_secret(&h.command).then(|| {
                 "Holds what looks like a secret; secrets never go in git. Move it to an environment variable first"
                     .to_owned()
@@ -207,6 +208,8 @@ fn outside_hooks_by_harness(
             command: redact_hook_command(&h.command),
             config: h.config,
             name: h.name,
+            timeout: h.timeout,
+            tool_owner,
             blocked,
         }));
     }
@@ -435,5 +438,66 @@ mod tests {
             .find(|r| r.kind == HarnessKind::ClaudeCode)
             .unwrap();
         assert_eq!(claude.skills_outside, 1);
+    }
+
+    #[test]
+    fn harnesses_reports_timeout_and_advisory_tool_owner_separately_from_hard_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let sources_dir = home.join(".local/share/mixtape/sources");
+        fs::create_dir_all(sources_dir.join("knowledge")).unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        let owner_bin = home.join(".local/bin/agent-signal-guard");
+        let tool_script = home.join(".local/share/omarchy/hook.sh");
+        fs::write(
+            home.join(".claude/settings.json"),
+            serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "Bash",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": owner_bin.display().to_string(),
+                                    "timeout": 15
+                                },
+                                {
+                                    "type": "command",
+                                    "command": tool_script.display().to_string(),
+                                    "timeout": 20
+                                }
+                            ]
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let reports = harnesses(&home, &sources_dir, &McpNotes::default());
+        let claude = reports
+            .iter()
+            .find(|r| r.kind == HarnessKind::ClaudeCode)
+            .unwrap();
+        assert_eq!(claude.hooks_outside.len(), 2);
+        let guard = claude
+            .hooks_outside
+            .iter()
+            .find(|h| h.command.contains("agent-signal-guard"))
+            .unwrap();
+        assert_eq!(guard.timeout, Some(15));
+        assert_eq!(guard.tool_owner, None);
+        assert_eq!(guard.blocked, None);
+
+        let tool = claude
+            .hooks_outside
+            .iter()
+            .find(|h| h.command.contains("omarchy/hook.sh"))
+            .unwrap();
+        assert_eq!(tool.timeout, Some(20));
+        assert_eq!(tool.tool_owner.as_deref(), Some("omarchy"));
+        assert_eq!(tool.blocked, None);
     }
 }

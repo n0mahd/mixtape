@@ -483,4 +483,31 @@ fn cli_propose_reports_clean_reason_for_tool_owned_hooks() {
         all_val["skipped"][0]["reason"],
         "Added by Herdr, so it can't be brought in."
     );
+
+    // Explicit --allow-tool opts in to proposing tool-owned hooks cleanly.
+    let mut submitted = Vec::new();
+    let mut allow_out = Vec::new();
+    let code = hook_return::run_cli_with(
+        &w.paths,
+        &w.config,
+        &["--all", "--allow-tool", "--json"],
+        |p| {
+            submitted.push(p.clone());
+            Ok(Status {
+                key: p.key.clone(),
+                kind: p.kind,
+                name: p.name.clone(),
+                state: ProposalState::Waiting,
+                at: 100,
+                note: String::new(),
+            })
+        },
+        &mut allow_out,
+    )
+    .unwrap();
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+    assert_eq!(submitted.len(), 1);
+    let allow_val: serde_json::Value = serde_json::from_str(&allow_out.join("\n")).unwrap();
+    assert_eq!(allow_val["proposed"].as_array().unwrap().len(), 1);
+    assert_eq!(allow_val["skipped"].as_array().unwrap().len(), 0);
 }
