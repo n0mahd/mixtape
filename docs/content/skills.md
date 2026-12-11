@@ -99,11 +99,13 @@ mxtp skills add owner/repo --name pdf
 
 - Every file is fetched and verified against its git blob SHA; nothing fetched is ever executed during import.
 - The content scanner checks every imported file for prompt-injection patterns, secrets, and runnable scripts.
+- **Update all skills (`/skills/updates/all`):** applies clean and cleanly merged updates in one atomic git commit per repo. Clean-scanned local-edit conflicts start unchecked as opt-in rows you can tick selectively (or overwrite in one click with **Overwrite all conflicts** when no clean updates remain); overwritten local edits stay recoverable in git history. Scanner-flagged, executable (`0755`), auto-starting, oversized, and errored updates are never applied in bulk and require individual review.
 - **Auto-updates (opt-in):** enable in **Settings** (`mxtp settings set --auto-update true`) to track upstream GitHub skills automatically. Clean updates commit and sync; edited, conflicted, scanner-flagged, or executable updates wait in **Home → To review** for your approval.
 
 ```sh
 mxtp skills updates check
 mxtp skills updates apply --all
+mxtp skills updates apply --all --overwrite-conflicts
 ```
 
 ## Subagents and slash commands

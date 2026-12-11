@@ -4390,3 +4390,44 @@ machine fault at all: a global skill whose only project has its own skill of tha
   proposals, and MCP `bring_in` on `hook:*` / `hook-script:*`) now enforces the same
   non-executable staging and owner passkey confirmation gate, and owners can import pasted
   hook snippets in one step with full preview and secret protection.
+
+## 00XX · 2026-12-11 · Bulk conflict overwrite in Update all skills
+
+- **Context.** On Mixtape Hub's **Update all skills** (`/skills/updates/all`) page, skills
+  whose local edits clashed with upstream updates were unconditionally disabled and forced
+  the owner to open every skill's individual Review page one by one — even when the owner
+  simply wanted to accept upstream across multiple clean conflicts. At the same time,
+  `scan_update_incoming` previously skipped `Fate::Clash` files and `classify_batch` checked
+  `has_clash` before `!incoming_scan.is_strictly_clean()`, meaning a conflicted skill whose
+  clashing upstream file introduced a content-scanner flag, `0755` executable script,
+  auto-starting file (`hooks/hooks.json`, `.mcp.json`), or >1 MiB unscanned file could be
+  classified as `Conflict` rather than `Flagged`.
+- **Decision.**
+  - **Security always beats conflict (`updates/batch.rs`, `updates/plan.rs`).**
+    `scan_update_incoming` now scans every `Fate::Clash` file with incoming upstream bytes
+    (`f.theirs: Some(bytes)` + `f.theirs_executable`; upstream deletions carry no incoming
+    bytes), and `classify_batch` checks `!incoming_scan.is_strictly_clean()` first so any
+    flagged, oversized (>1 MiB), executable (`0755`), or auto-starting update is always
+    classified `BatchClass::Flagged`, stays disabled in the UI, and is strictly refused
+    (`409 Conflict`) on the server.
+  - **Explicit opt-in bulk conflict overwrite (`updates/batch.rs`, `updates.rs`, `updates_all.html`, `mixtape.js`).**
+    Clean-scanned `BatchClass::Conflict` rows render as enabled, unchecked checkboxes with
+    their `l{i}`/`u{i}` pins and a hidden `o{i}` opt-in marker; `apply_all` allows a
+    conflict only when `s{i}` matches `o{i}` or via the zero-JS-compatible 1-click
+    `action=overwrite_conflicts` submit (shown when `applicable == 0 && conflicts > 0`),
+    resolving each `Fate::Clash` to upstream (`theirs` + `theirs_executable`, or deletion
+    when `theirs` is `None`), committing one atomic git commit per affected repo so
+    overwritten local edits stay recoverable in git history (`git revert`), updating locks,
+    and preserving `data-send-on-save` for Knowledge conflicts.
+  - **CLI and Admin API parity (`admin_api.rs`, `cli/mod.rs`).**
+    `POST /api/admin/skills/updates/check` adds `can_overwrite` and `class`;
+    `POST /api/admin/skills/updates/apply` adds `overwrite_conflicts` (default `false`);
+    `mxtp skills updates apply <name|--all> --overwrite-conflicts` exposes the same opt-in
+    path from the terminal while never overwriting `Flagged` or `Error` skills.
+  - **Background auto-update unchanged.** `run_auto_update_tick` / `process_auto_update_skill`
+    continues to apply only strictly unedited, clean, unflagged, non-executable skills and
+    never auto-overwrites conflicts.
+- **Consequences.** Owners can overwrite clean local-edit conflicts selectively or in one
+  click from **Update all skills** or via `mxtp skills updates apply --overwrite-conflicts`
+  with full git-history recoverability, while scanner-flagged, executable, auto-starting,
+  oversized, and errored updates remain strictly gated behind individual review.
