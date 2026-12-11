@@ -120,6 +120,28 @@ final class BoardTabTests: XCTestCase {
             .allow
         )
 
+        let artifactPreviewURL = URL(string: "\(testOrigin)/a/~grant123/index.html")!
+        XCTAssertEqual(
+            HubNavigationPolicy.decide(
+                url: artifactPreviewURL,
+                hasTargetFrame: true,
+                isMainFrame: false,
+                pairedOrigin: testOrigin
+            ),
+            .allow
+        )
+
+        let aboutBlank = URL(string: "about:blank")!
+        XCTAssertEqual(
+            HubNavigationPolicy.decide(
+                url: aboutBlank,
+                hasTargetFrame: true,
+                isMainFrame: false,
+                pairedOrigin: testOrigin
+            ),
+            .allow
+        )
+
         let aboutSrcdoc = URL(string: "about:srcdoc")!
         XCTAssertEqual(
             HubNavigationPolicy.decide(
@@ -130,6 +152,25 @@ final class BoardTabTests: XCTestCase {
             ),
             .allow
         )
+
+        // Untrusted preview HTML must NEVER navigate its iframe to external or local-file hosts.
+        for blockedSubframe in [
+            "https://attacker.example/exfil",
+            "http://127.0.0.1:8080/internal",
+            "file:///etc/passwd",
+        ] {
+            let blockedURL = URL(string: blockedSubframe)!
+            XCTAssertEqual(
+                HubNavigationPolicy.decide(
+                    url: blockedURL,
+                    hasTargetFrame: true,
+                    isMainFrame: false,
+                    pairedOrigin: testOrigin
+                ),
+                .cancel,
+                "Expected external subframe \(blockedSubframe) to be cancelled"
+            )
+        }
 
         let boardURL = URL(string: "\(testOrigin)/board?project=mixtape")!
         XCTAssertEqual(
@@ -203,8 +244,12 @@ final class BoardTabTests: XCTestCase {
         let previewPaths = [
             "/board/preview",
             "/board/preview/",
+            "/board/preview?x=1",
+            "/board/preview#top",
             "/board/preview/laptop/att_chart.html",
             "/BOARD/PREVIEW/laptop/att_chart.html",
+            "/board/%70review/laptop/att_chart.html",
+            "/board//preview/laptop/att_chart.html",
             "/foo/%2e%2e/board/preview/laptop/att_chart.html",
         ]
         for badPath in previewPaths {
@@ -213,23 +258,26 @@ final class BoardTabTests: XCTestCase {
                 "Expected \(badPath) to be treated as untrusted for passkey IPC"
             )
             let url = URL(string: "\(testOrigin)\(badPath)")!
-            XCTAssertThrowsError(
-                try PasskeySecurityGate.verifyIPCRequest(
-                    isMainFrame: true,
-                    frameScheme: "https",
-                    frameHost: testRPId,
-                    framePort: 7443,
-                    frameURL: url,
-                    webViewURL: url,
-                    pairedOrigin: testOrigin,
-                    requestedRPId: testRPId
-                )
-            ) { error in
-                guard case PasskeyError.security = error else {
-                    return XCTFail("Expected PasskeyError.security, got \(error)")
+            for isMain in [true, false] {
+                XCTAssertThrowsError(
+                    try PasskeySecurityGate.verifyIPCRequest(
+                        isMainFrame: isMain,
+                        frameScheme: "https",
+                        frameHost: testRPId,
+                        framePort: 7443,
+                        frameURL: url,
+                        webViewURL: url,
+                        pairedOrigin: testOrigin,
+                        requestedRPId: testRPId
+                    )
+                ) { error in
+                    guard case PasskeyError.security = error else {
+                        return XCTFail("Expected PasskeyError.security, got \(error)")
+                    }
                 }
             }
         }
+        XCTAssertTrue(PasskeySecurityGate.isUntrustedArtifactPath("/board\\preview/x"))
 
         let bridgeScript = PasskeyBridgeScript.build(hubOrigin: testOrigin)
         XCTAssertTrue(bridgeScript.contains("/board/preview"))

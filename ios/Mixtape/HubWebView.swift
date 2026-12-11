@@ -75,7 +75,7 @@ struct HubWebView: View {
            let target = Self.resolvePairedURL(origin: origin, path: path)
         {
             if !skipIfAlreadyCurrent || controller.currentURL != target {
-                controller.load(url: target)
+                controller.load(url: target, authSessionGeneration: state.authSessionGeneration)
             }
         }
         state.requestedHubPath = nil
@@ -145,14 +145,18 @@ enum HubNavigationPolicy {
             return .openTargetBlank(url)
         }
 
-        // Subframe loads (including sandboxed /board/preview/... and artifact previews)
-        // stay inside WKWebView under normal browser/sandbox rules.
+        let scheme = url.scheme?.lowercased() ?? ""
+        let isAllowedOrigin = scheme == "about"
+            || PasskeySecurityGate.matchesPairedOrigin(url: url, pairedOrigin: pairedOrigin)
+
+        // Subframe loads (including sandboxed /board/preview/... and /a/~grant/... previews)
+        // stay inside WKWebView ONLY for about: or the paired Hub origin; external subframe
+        // navigations are cancelled so untrusted preview HTML cannot redirect to third-party hosts.
         if !isMainFrame {
-            return .allow
+            return isAllowedOrigin ? .allow : .cancel
         }
 
-        let scheme = url.scheme?.lowercased() ?? ""
-        if scheme == "about" || PasskeySecurityGate.matchesPairedOrigin(url: url, pairedOrigin: pairedOrigin) {
+        if isAllowedOrigin {
             return .allow
         }
 
@@ -179,6 +183,7 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
     private var loadedOrigin: String?
     private var lastPath: String?
     private var lastLoadedAuthGeneration: Int?
+    private var isReloadingForAuthSync = false
     private let authenticator: NativePasskeyAuthenticator
     var onAuthSessionChanged: (() -> Int)?
 
@@ -206,8 +211,7 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
         }
         if loadedOrigin != pairedOrigin {
             loadedOrigin = pairedOrigin
-            lastLoadedAuthGeneration = authSessionGeneration
-            load(url: initialURL)
+            load(url: initialURL, authSessionGeneration: authSessionGeneration)
         }
     }
 
@@ -218,6 +222,7 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
             return
         }
         lastLoadedAuthGeneration = currentGeneration
+        isReloadingForAuthSync = true
         webView?.reload()
     }
 
@@ -238,10 +243,15 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
         loadedOrigin = nil
         lastPath = nil
         lastLoadedAuthGeneration = nil
+        isReloadingForAuthSync = false
         webView = nil
     }
 
-    func load(url: URL) {
+    func load(url: URL, authSessionGeneration: Int? = nil) {
+        if let authSessionGeneration {
+            lastLoadedAuthGeneration = authSessionGeneration
+        }
+        isReloadingForAuthSync = false
         currentURL = url
         webView?.load(URLRequest(url: url))
     }
@@ -351,6 +361,9 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
         let newPath = finishedURL?.path
         lastPath = newPath
 
+        let wasSyncReload = isReloadingForAuthSync
+        isReloadingForAuthSync = false
+
         // Auto-dismiss the 1Password / Safari hand-off sheet as soon as the Hub WKWebView
         // finishes navigating away from /signin after approval, and notify sibling tabs
         // sharing WKWebsiteDataStore.default() so they refresh with the new session cookie.
@@ -361,23 +374,29 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
             if safariSheet?.isHandoff == true {
                 safariSheet = nil
             }
-            notifyAuthSessionChanged()
+            if !wasSyncReload {
+                notifyAuthSessionChanged()
+            }
         } else if safariSheet?.isHandoff == true,
                   let newPath,
                   !newPath.hasPrefix("/signin"),
                   previousPath == nil
         {
             safariSheet = nil
-            notifyAuthSessionChanged()
+            if !wasSyncReload {
+                notifyAuthSessionChanged()
+            }
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         isLoading = false
+        isReloadingForAuthSync = false
         refreshControl?.endRefreshing()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        isReloadingForAuthSync = false
         isLoading = false
         refreshControl?.endRefreshing()
     }
