@@ -1577,6 +1577,7 @@ fn write_folder(root: &Path, rel: &str, tree: &Tree) -> Result<(), String> {
 #[derive(Debug)]
 struct BatchRowView {
     index: Option<usize>,
+    is_conflict: bool,
     key: String,
     name: String,
     source: String,
@@ -1629,8 +1630,9 @@ pub(crate) async fn batch_preview_page(
         .items
         .iter()
         .map(|item| {
-            let applicable = item.class.auto_applicable_in_batch();
-            let index = if applicable {
+            let selectable = item.class.selectable_in_batch();
+            let is_conflict = item.class == plan::BatchClass::Conflict;
+            let index = if selectable {
                 let idx = next_idx;
                 next_idx += 1;
                 if item.home_key == "private" {
@@ -1642,6 +1644,7 @@ pub(crate) async fn batch_preview_page(
             };
             BatchRowView {
                 index,
+                is_conflict,
                 key: format!("{}/{}", item.home_key, item.name),
                 name: item.name.clone(),
                 source: item.source.clone(),

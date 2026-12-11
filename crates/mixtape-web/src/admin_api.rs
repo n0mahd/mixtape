@@ -569,15 +569,18 @@ fn batch_json(preview: &updates::batch::BatchPreview) -> Value {
                 "name": i.name,
                 "source": i.source,
                 "state": i.class.label(),
+                "class": i.class.short().to_ascii_lowercase(),
                 "detail": i.detail,
                 "flags": i.flags,
                 "can_apply": i.class.applicable(),
+                "can_overwrite": i.class == updates::batch::BatchClass::Conflict,
             })
         })
         .collect();
     json!({
         "checked": preview.checked,
         "applicable": preview.applicable_count(),
+        "conflicts": preview.conflict_count,
         "updates": items,
     })
 }
@@ -600,9 +603,14 @@ async fn updates_check(State(s): State<AppState>, _: Cli) -> Response {
 
 #[derive(Default, Deserialize)]
 struct ApplyBody {
-    /// Skills to update by name; none updates every one that applies cleanly.
+    /// Skills to update by name; none updates every one that applies cleanly
+    /// (plus clean conflicts when `overwrite_conflicts` is true).
     #[serde(default)]
     names: Vec<String>,
+    /// Also overwrite clean local-edit conflicts (`BatchClass::Conflict`) with upstream.
+    /// Never applies scanner-flagged, executable-script, auto-starting, or errored skills.
+    #[serde(default)]
+    overwrite_conflicts: bool,
 }
 
 async fn updates_apply(
@@ -622,28 +630,41 @@ async fn updates_apply(
             "Check for updates first (`mxtp skills updates check`).",
         );
     }
-    // The same fields Update all's form sends: each row with its two pins.
+    // The same fields Update all's form sends: each row with its two pins (and opt-in `o{n}`
+    // for clean conflicts when `body.overwrite_conflicts` is true).
     let mut fields = Vec::new();
     let mut names = Vec::new();
-    for item in preview
-        .items
-        .iter()
-        .filter(|i| i.class.applicable() && (body.names.is_empty() || body.names.contains(&i.name)))
-    {
+    for item in preview.items.iter().filter(|i| {
+        let allowed = i.class.applicable()
+            || (body.overwrite_conflicts && i.class == updates::batch::BatchClass::Conflict);
+        allowed && (body.names.is_empty() || body.names.contains(&i.name))
+    }) {
         let n = names.len();
-        fields.push((format!("s{n}"), format!("{}/{}", item.home_key, item.name)));
+        let key = format!("{}/{}", item.home_key, item.name);
+        fields.push((format!("s{n}"), key.clone()));
         fields.push((format!("l{n}"), item.local_pin.clone()));
         fields.push((format!("u{n}"), item.upstream_pin.clone()));
+        if item.class == updates::batch::BatchClass::Conflict {
+            fields.push((format!("o{n}"), key));
+        }
         names.push(item.name.clone());
     }
     for wanted in &body.names {
         if !names.contains(wanted) {
-            return error(
-                StatusCode::CONFLICT,
-                &format!(
+            let hint = if preview
+                .items
+                .iter()
+                .any(|i| &i.name == wanted && i.class == updates::batch::BatchClass::Conflict)
+            {
+                format!(
+                    "{wanted} has local conflicts; pass --overwrite-conflicts to replace local edits with upstream, or review it on the hub's updates page."
+                )
+            } else {
+                format!(
                     "{wanted} has no update that applies cleanly; review it on the hub's updates page."
-                ),
-            );
+                )
+            };
+            return error(StatusCode::CONFLICT, &hint);
         }
     }
     if names.is_empty() {

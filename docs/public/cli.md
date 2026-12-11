@@ -70,7 +70,7 @@ mxtp skills edit <name> --file <path|-> [--project P]
 mxtp skills toggle <name> --agent <agent|all> --on|--off [--project P]
 mxtp skills scope <name> --global | --projects a,b
 mxtp skills import [name | --all]
-mxtp skills updates [check | apply <name|--all>] [--json]
+mxtp skills updates [check | apply <name|--all> [--overwrite-conflicts]] [--json]
 mxtp skills remove <name> [--project P]
 ```
 
