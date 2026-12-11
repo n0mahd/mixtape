@@ -2048,9 +2048,10 @@ async fn auto_update_respects_rate_limit_and_new_routes_require_session_and_csrf
 /// - Selective overwrite (`s{i}+o{i}`) and 1-click `action=overwrite_conflicts` each commit
 ///   in one atomic git commit, update the lock, and preserve overwritten local edits in the
 ///   parent git commit.
-/// - Conflicted skills whose clashing file carries a scanner flag, `0755` executable bit,
-///   or auto-start `hooks/hooks.json` are classified `Flagged`, stay disabled, and are
-///   strictly refused (`409 Conflict`) even on forged `o{i}` or `action=overwrite_conflicts`.
+/// - Conflicted skills whose clashing file carries a scanner flag or `0755` executable bit
+///   are classified `Flagged`, stay disabled, and are strictly refused (`409 Conflict`) even
+///   on forged `o{i}` or `action=overwrite_conflicts` (auto-start & >1 MiB clashes are also
+///   covered by unit tests).
 /// - A stale pin on a conflict row refuses the entire batch (`409 Conflict`).
 #[allow(clippy::too_many_lines)]
 #[tokio::test]

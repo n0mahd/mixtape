@@ -1,7 +1,7 @@
 //! **Update all** (`BatchPreview` + `apply_all`) and **Auto-update** (timer-based
 //! background loop with strict safety checks and Home's **To review** reporting).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -314,6 +314,7 @@ struct BatchRequest {
 
 fn parse_batch_requests(fields: &[(String, String)]) -> Result<Vec<BatchRequest>, ChangeError> {
     let mut requested = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
     let overwrite_all_conflicts = field(fields, "action") == "overwrite_conflicts";
     let mut i = 0usize;
     loop {
@@ -332,6 +333,11 @@ fn parse_batch_requests(fields: &[(String, String)]) -> Result<Vec<BatchRequest>
                     "Invalid skill reference in batch update; nothing changed.".to_owned(),
                 ));
             };
+            if !seen.insert((home_key.to_owned(), name.to_owned())) {
+                return Err(ChangeError::Refused(
+                    "Duplicate skill in batch update; nothing changed.".to_owned(),
+                ));
+            }
             requested.push(BatchRequest {
                 home_key: home_key.to_owned(),
                 name: name.to_owned(),
@@ -356,6 +362,11 @@ fn parse_batch_requests(fields: &[(String, String)]) -> Result<Vec<BatchRequest>
                 "Invalid skill reference in batch update; nothing changed.".to_owned(),
             ));
         };
+        if !seen.insert((home_key.to_owned(), name.to_owned())) {
+            return Err(ChangeError::Refused(
+                "Duplicate skill in batch update; nothing changed.".to_owned(),
+            ));
+        }
         let opt_in = field(fields, &format!("o{i}"));
         requested.push(BatchRequest {
             home_key: home_key.to_owned(),
@@ -1377,5 +1388,31 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         std::fs::write(state.path().join(super::REVIEW_FILE), "{not json").unwrap();
         assert_eq!(updates(Some(state.path())).review_items().await, vec![]);
+    }
+
+    #[test]
+    fn parse_batch_requests_rejects_duplicate_skills_across_indices() {
+        let dup_normal = fields(&[
+            ("s0", "private/clash-a"),
+            ("l0", "p0"),
+            ("u0", "u0"),
+            ("o0", "private/clash-a"),
+            ("s1", "private/clash-a"),
+            ("l1", "p0"),
+            ("u1", "u0"),
+            ("o1", "private/clash-a"),
+        ]);
+        assert!(parse_batch_requests(&dup_normal).is_err());
+
+        let dup_overwrite_all = fields(&[
+            ("action", "overwrite_conflicts"),
+            ("o0", "private/clash-a"),
+            ("l0", "p0"),
+            ("u0", "u0"),
+            ("o1", "private/clash-a"),
+            ("l1", "p0"),
+            ("u1", "u0"),
+        ]);
+        assert!(parse_batch_requests(&dup_overwrite_all).is_err());
     }
 }
