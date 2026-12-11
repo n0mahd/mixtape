@@ -1008,6 +1008,7 @@ pub fn router(mut state: AppState, access: Access) -> Router {
         access,
         state: state.clone(),
     });
+    let not_found_state = state.clone();
     assets::warm();
     Router::new()
         .route("/", get(overview))
@@ -1073,6 +1074,10 @@ pub fn router(mut state: AppState, access: Access) -> Router {
         .route("/sw.js", get(assets::service_worker))
         .fallback(not_found)
         .with_state(state)
+        .layer(middleware::from_fn_with_state(
+            not_found_state,
+            html_not_found,
+        ))
         // Compression sits inside the gate, which strips `Accept-Encoding` from requests
         // that may not get a compressed answer (`compress`).
         .layer(compress::layer())
@@ -1308,10 +1313,19 @@ impl From<askama::Error> for AppError {
     }
 }
 
+/// Marks a plain-text [`AppError::NotFound`] response eligible for styled HTML 404
+/// rendering when a browser requests `text/html` on a page route.
+#[derive(Clone, Copy, Debug)]
+struct PlainNotFound;
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         match self {
-            Self::NotFound => (StatusCode::NOT_FOUND, "Not in the mixtape.\n").into_response(),
+            Self::NotFound => {
+                let mut res = (StatusCode::NOT_FOUND, "Not in the mixtape.\n").into_response();
+                res.extensions_mut().insert(PlainNotFound);
+                res
+            }
             Self::Bad(msg) => (StatusCode::BAD_REQUEST, format!("{msg}\n")).into_response(),
             Self::Internal => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.\n").into_response()
@@ -1324,6 +1338,130 @@ type PageResult = Result<Html<String>, AppError>;
 
 async fn not_found() -> AppError {
     AppError::NotFound
+}
+
+#[derive(Template)]
+#[template(path = "not_found.html")]
+struct NotFoundPage {
+    page: Page,
+}
+
+fn accepts_html(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|part| {
+            let mut params = part.split(';');
+            let media = params.next().map_or("", str::trim);
+            if !media.eq_ignore_ascii_case("text/html") {
+                return false;
+            }
+            !params.any(|p| {
+                p.trim().split_once('=').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("q")
+                        && v.trim().parse::<f32>().is_ok_and(|q| q <= 0.0)
+                })
+            })
+        })
+}
+
+fn is_non_html_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api"
+            | "/gateway"
+            | "/static"
+            | "/install"
+            | "/a"
+            | "/mcp"
+            | "/oauth"
+            | "/ui/events"
+            | "/sw.js"
+            | "/favicon.ico"
+            | "/manifest.webmanifest"
+    ) || path.starts_with("/api/")
+        || path.starts_with("/gateway/")
+        || path.starts_with("/static/")
+        || path.starts_with("/install/")
+        || path.starts_with("/a/")
+        || path.starts_with("/oauth/")
+        || path.starts_with("/.well-known/")
+}
+
+fn wants_html_not_found(method: &axum::http::Method, path: &str, headers: &HeaderMap) -> bool {
+    matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
+        && !is_non_html_path(path)
+        && accepts_html(headers)
+}
+
+async fn render_not_found_page(
+    s: &AppState,
+    headers: &HeaderMap,
+    head_only: bool,
+) -> Option<Response> {
+    let unauthenticated_passkey_only = s.passkey_only
+        && s.writer
+            .as_ref()
+            .is_none_or(|w| w.auth.session(headers).is_none());
+    let page = if unauthenticated_passkey_only {
+        // Fail-closed: never read the store or expose hub name, nav flags, projects,
+        // machines, or problem counts before the owner authenticates.
+        Page {
+            title: "Not found".to_owned(),
+            section: "/not-found",
+            can_sign_in: true,
+            passkey_only: true,
+            ..Page::default()
+        }
+    } else {
+        let frame = s.frame().await.ok()?;
+        let mut page_headers = headers.clone();
+        page_headers.insert(crate::fragments::INTERNAL, HeaderValue::from_static("1"));
+        s.page_frame(&page_headers, "/not-found", "Not found", &frame)
+    };
+    let html = NotFoundPage { page }.render().ok()?;
+    if head_only {
+        return Some(
+            (
+                StatusCode::NOT_FOUND,
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/html; charset=utf-8"),
+                    ),
+                    (header::CONTENT_LENGTH, HeaderValue::from(html.len())),
+                ],
+                axum::body::Body::empty(),
+            )
+                .into_response(),
+        );
+    }
+    Some((StatusCode::NOT_FOUND, Html(html)).into_response())
+}
+
+/// Upgrades plain-text [`AppError::NotFound`] responses to the styled Tactile Studio 404
+/// page for browser `GET`/`HEAD` requests accepting `text/html` on non-API paths, so
+/// Mixtape Desktop (no address bar or back button) and browsers always have a one-click
+/// **Back to Home** path while API/CLI/non-HTML callers keep `text/plain`.
+async fn html_not_found(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let candidate =
+        wants_html_not_found(req.method(), req.uri().path(), req.headers()).then(|| {
+            (
+                req.headers().clone(),
+                *req.method() == axum::http::Method::HEAD,
+            )
+        });
+    let res = next.run(req).await;
+    if let Some((headers, head_only)) = candidate
+        && res.status() == StatusCode::NOT_FOUND
+        && res.extensions().get::<PlainNotFound>().is_some()
+        && let Some(html_res) = render_not_found_page(&s, &headers, head_only).await
+    {
+        return html_res;
+    }
+    res
 }
 
 // ---------------------------------------------------------------- templates

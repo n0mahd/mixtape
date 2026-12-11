@@ -601,3 +601,272 @@ async fn local_http_passkey_only_uses_plain_cookie_omits_hsts_and_rejects_host_c
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     assert_eq!(res.headers()[header::LOCATION], "/signin?next=/");
 }
+
+#[tokio::test]
+async fn styled_404_renders_html_for_browser_page_requests_and_plain_text_for_api_or_non_html() {
+    use axum::http::header;
+
+    let (_tmp, app) = app();
+
+    // Browser GET requests accepting text/html on fallback and missing item routes render
+    // the calm Tactile Studio 404 page with a one-click Back to Home link and strict headers.
+    for path in [
+        "/does-not-exist",
+        "/skills/private/nope",
+        "/memory/nope",
+        "/instructions/global/nope.md",
+    ] {
+        let r = send(
+            &app,
+            Request::get(path)
+                .header("Tailscale-User-Login", OWNER)
+                .header(
+                    header::ACCEPT,
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
+        let ct = r.headers[header::CONTENT_TYPE].to_str().unwrap();
+        assert!(ct.starts_with("text/html"), "{path}: {ct}");
+        assert_eq!(r.headers[header::CACHE_CONTROL], "no-store", "{path}");
+        assert_eq!(r.headers[header::X_FRAME_OPTIONS], "DENY", "{path}");
+        let csp = r.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(
+            csp.contains("script-src 'self'") && !csp.contains("unsafe"),
+            "{path}: {csp}"
+        );
+        let body = r.text();
+        assert!(body.contains("<!doctype html>"), "{path}");
+        assert!(body.contains("Not in the mixtape."), "{path}");
+        assert!(
+            body.contains("This page doesn&#39;t exist or was moved.")
+                || body.contains("This page doesn't exist or was moved."),
+            "{path}: {body}"
+        );
+        assert!(
+            body.contains(r#"<a class="button-ink" href="/">Back to Home</a>"#),
+            "{path}: {body}"
+        );
+        assert!(!body.contains(" style=\""), "inline style on {path}");
+        assert!(!body.contains("data-ui-gen"), "404 must not live-refresh");
+    }
+
+    // HEAD with Accept: text/html keeps 404 + text/html headers and an empty body.
+    let head = send(
+        &app,
+        Request::head("/does-not-exist")
+            .header("Tailscale-User-Login", OWNER)
+            .header(header::ACCEPT, "text/html")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(head.status, StatusCode::NOT_FOUND);
+    assert!(
+        head.headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert_eq!(head.body, b"");
+
+    // Non-HTML callers (no Accept, JSON, wildcard, or q=0) keep exact plain-text 404.
+    for accept in [
+        None,
+        Some("application/json"),
+        Some("*/*"),
+        Some("text/html;q=0"),
+    ] {
+        let mut req = Request::get("/does-not-exist").header("Tailscale-User-Login", OWNER);
+        if let Some(a) = accept {
+            req = req.header(header::ACCEPT, a);
+        }
+        let r = send(&app, req.body(Body::empty()).unwrap()).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "accept={accept:?}");
+        assert!(
+            r.headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain"),
+            "accept={accept:?}"
+        );
+        assert_eq!(r.text(), "Not in the mixtape.\n", "accept={accept:?}");
+    }
+
+    // POST never gets HTML even with Accept: text/html.
+    let post = send(
+        &app,
+        Request::post("/does-not-exist")
+            .header("Tailscale-User-Login", OWNER)
+            .header(header::ACCEPT, "text/html")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(post.status, StatusCode::NOT_FOUND);
+    assert_eq!(post.text(), "Not in the mixtape.\n");
+
+    // Excluded API / static / gateway / install / artifact / OAuth paths never render HTML 404.
+    for path in [
+        "/api/nope",
+        "/static/nope.css",
+        "/a/nope",
+        "/oauth/nope",
+        "/.well-known/nope",
+    ] {
+        let r = send(
+            &app,
+            Request::get(path)
+                .header("Tailscale-User-Login", OWNER)
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
+        let ct = r.headers[header::CONTENT_TYPE].to_str().unwrap();
+        assert!(
+            ct.starts_with("text/plain"),
+            "{path} must stay text/plain even with Accept: text/html, got {ct}"
+        );
+        assert_eq!(r.text(), "Not in the mixtape.\n", "{path}");
+    }
+    for path in ["/gateway/nope", "/install/nope"] {
+        let r = send(
+            &app,
+            Request::get(path)
+                .header("Tailscale-User-Login", OWNER)
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
+        let ct = r
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            !ct.contains("text/html"),
+            "{path} must never return HTML 404, got {ct}"
+        );
+        assert!(!r.text().contains("<!doctype html>"), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn passkey_only_404_preserves_zero_leak_when_signed_out_and_renders_chrome_when_signed_in() {
+    use axum::http::header;
+
+    const CANARY_HUB: &str = "secret-hub-404-canary";
+    const CANARY_SKILL: &str = "secret-skill-404-canary";
+
+    let (tmp, app, cookie) = {
+        use mixtape_fs::Sources;
+        use mixtape_web::{Access, AppState, Writer, router};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let k = home.join("Knowledge");
+        crate::common::init_repo(
+            &k,
+            &[
+                ("AGENTS.md", "# Global rules\n"),
+                (
+                    &format!("skills/{CANARY_SKILL}/SKILL.md"),
+                    "---\nname: secret-skill-404-canary\ndescription: top secret\n---\nBody\n",
+                ),
+            ],
+        );
+        let state_dir = home.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let sources = Sources {
+            home,
+            knowledge: k,
+            public_skills: None,
+            projects: Vec::new(),
+        };
+        let writer = Writer::open("https://hub.test", &state_dir, Duration::ZERO).unwrap();
+        let (cookie, _) = writer.test_session();
+        let state = AppState::new(sources, CANARY_HUB, Vec::new(), Some(writer));
+        (tmp, router(state, Access::passkey_only()), cookie)
+    };
+    let _tmp = tmp;
+
+    // Unauthenticated browser request to an unknown page redirects to /signin?next=...
+    let redir = send(
+        &app,
+        Request::get("/does-not-exist?tab=1")
+            .header(header::ACCEPT, "text/html")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(redir.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        redir.headers[header::LOCATION],
+        "/signin?next=/does-not-exist%3Ftab%3D1"
+    );
+    let redir_body = redir.text();
+    assert!(!redir_body.contains(CANARY_HUB) && !redir_body.contains(CANARY_SKILL));
+
+    // Unauthenticated browser request to a passkey-only-exempt missing route (/auth/nope)
+    // renders the minimal fail-closed HTML 404 with ZERO hub/nav/catalog metadata leaks.
+    let unauth = send(
+        &app,
+        Request::get("/auth/nope")
+            .header(header::ACCEPT, "text/html")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(unauth.status, StatusCode::NOT_FOUND);
+    assert!(
+        unauth.headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    let unauth_body = unauth.text();
+    assert!(unauth_body.contains("Not in the mixtape."), "{unauth_body}");
+    assert!(unauth_body.contains(r#"<a class="button-ink" href="/">Back to Home</a>"#));
+    for forbidden in [CANARY_HUB, CANARY_SKILL, r#"href="/skills""#] {
+        assert!(!unauth_body.contains(forbidden), "leaked {forbidden}");
+    }
+    assert!(!unauth_body.to_ascii_lowercase().contains("tailscale"));
+
+    // Authenticated browser request renders the styled 404 page with full navigation chrome
+    // and keeps plain-text 404 when Accept does not request HTML.
+    let auth_html = send(
+        &app,
+        Request::get("/does-not-exist")
+            .header(header::COOKIE, &cookie)
+            .header(header::ACCEPT, "text/html")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(auth_html.status, StatusCode::NOT_FOUND);
+    let auth_body = auth_html.text();
+    assert!(auth_body.contains("Not in the mixtape."));
+    assert!(auth_body.contains(r#"<a class="button-ink" href="/">Back to Home</a>"#));
+    assert!(auth_body.contains(r#"href="/skills""#));
+    assert!(auth_body.contains(CANARY_HUB));
+    assert!(!auth_body.contains("data-ui-gen"));
+
+    let auth_plain = send(
+        &app,
+        Request::get("/does-not-exist")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(auth_plain.status, StatusCode::NOT_FOUND);
+    assert_eq!(auth_plain.text(), "Not in the mixtape.\n");
+}
