@@ -2310,6 +2310,7 @@ mod tests {
             project_roots: Vec::new(),
             cookies: mixtape_client::config::CookiesConfig::default(),
             artifacts: mixtape_client::config::ArtifactsConfig::default(),
+            board_remote_actions: false,
         };
         let state = mixtape_client::config::State {
             owner_keys: hub.writer().signer.owner_keys(),

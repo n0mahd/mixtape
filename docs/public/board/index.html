@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live Work Board — Mixtape Docs</title>
+<meta name="description" content="Multi-machine Live Work Board on your Hub (/board) with WAL-debounced T3 Code sync, sandboxed HTML Render previews, and opt-in remote replies.">
+<meta name="theme-color" content="#0D0C10">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="canonical" href="https://docs.mxtp.dev/board/">
+<link rel="alternate" type="text/markdown" title="Live Work Board (Markdown)" href="https://docs.mxtp.dev/board.md">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Mixtape Docs">
+<meta property="og:url" content="https://docs.mxtp.dev/board/">
+<meta property="og:title" content="Live Work Board — Mixtape Docs">
+<meta property="og:description" content="Multi-machine Live Work Board on your Hub (/board) with WAL-debounced T3 Code sync, sandboxed HTML Render previews, and opt-in remote replies.">
+<meta property="og:image" content="https://docs.mxtp.dev/logo-512.png">
+<meta name="twitter:card" content="summary">
+<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/docs.d02bd094.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="stripe-trim" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="key icon-key menu-btn" type="button" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13"/></svg></button>
+    <a class="brand" href="/" aria-label="Mixtape Docs home">
+      <img src="/mark.svg" alt="" width="28" height="28">
+      <span class="brand-word">MIXTAPE</span>
+      <span class="brand-badge">DOCS</span>
+    </a>
+    <span class="nav-sep hide-md" aria-hidden="true"></span>
+    <button class="key search-trigger" type="button" data-search-open aria-label="Search documentation">
+      <span class="search-label"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg><span class="search-text">Search docs…</span></span>
+      <kbd>/</kbd>
+    </button>
+    <div class="topbar-right">
+      <a class="key hide-md" href="/llms.txt">llms.txt</a>
+      <a class="key hide-md" href="https://mxtp.dev/">mxtp.dev</a>
+      <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+<div class="shell">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation">
+    <div class="sidebar-mobile-head">
+    <span>Navigation</span>
+    <button class="key icon-key" type="button" id="drawer-close" aria-label="Close navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/cookies/"><span class="stripe-dash stripe-cookies" aria-hidden="true"></span><span>Cookies</span></a></li><li><a class="nav-link" href="/sync-and-updates/"><span>Sync &amp; updates</span></a></li><li><a class="nav-link" href="/artifacts/"><span>Artifacts</span></a></li><li><a class="nav-link" href="/board/" aria-current="page"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>Work Board</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/"><span>Troubleshooting</span></a></li></ul></div>
+  <div class="sidebar-agent-box">
+    <strong>For AI agents</strong>
+    Fetch plain Markdown directly instead of scraping HTML.
+    <div class="sidebar-agent-links">
+      <a class="pill-link" href="/llms.txt">llms.txt</a>
+      <a class="pill-link" href="/llms-full.txt">llms-full.txt</a>
+    </div>
+  </div>
+  <div class="sidebar-mobile-extras">
+    <p class="nav-group-title">Appearance</p>
+    <div class="theme-switch theme-switch-full" role="group" aria-label="Theme">
+      <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+      <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+      <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="sidebar-ext-links">
+      <a class="key" href="https://mxtp.dev/">mxtp.dev</a>
+      <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  </nav>
+
+  <main class="main" id="main">
+    <article class="sheet">
+      <header class="sheet-head">
+        <div class="sheet-head-top">
+          <span class="eyebrow"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span>Using Mixtape</span>
+          <div class="page-actions">
+        <button class="key" type="button" id="copy-md-btn" data-md-url="/board.md"><span>Copy Markdown</span></button>
+        <a class="key" href="/board.md">View .md</a>
+      </div>
+        </div>
+        <h1 class="page-title">Live Work Board</h1>
+        <p class="page-lede">Multi-machine Live Work Board on your Hub (/board) with WAL-debounced T3 Code sync, sandboxed HTML Render previews, and opt-in remote replies.</p>
+      </header>
+      <div class="prose">
+        <p>The <strong>Live Work Board</strong> (<code>/board</code>) brings every paired machine's active T3 Code threads, waiting decisions, <code>.t3-project/board.md</code> workstreams, and <code>html_render</code> previews into one Tactile Studio view on your Hub.</p>
+<h2 id="how-it-works">How it works<a class="heading-anchor" href="#how-it-works" aria-label="Link to How it works">#</a></h2>
+<ol><li><strong>Read-only local collection:</strong> On paired machines running T3 Code, <code>mxtp daemon</code> watches <code>~/.t3/userdata/statev2.sqlite-wal</code> cheaply (2-second debounce) and reads <code>statev2.sqlite</code>, <code>environment-id</code>, verified preview attachments, and <code>.t3-project/board.md</code> strictly read-only. Machines without T3 Code installed skip silently with zero faults.</li><li><strong>Ephemeral Hub state (never in git):</strong> Reports and preview attachments live exclusively under <code>&lt;state_dir&gt;/board/</code> (<code>0700</code> dirs, <code>0600</code> files) on your Hub — never in <code>~/Knowledge</code> or any git repository. Unpairing a machine immediately purges its board reports, previews, and queued actions.</li><li><strong>Needs you banner &amp; badge:</strong> When any item is waiting on you, the <strong>Board</strong> nav key shows a quiet amber count badge and Hub Home (<code>/</code>) displays a compact <strong>Needs you</strong> banner linking straight to <code>/board</code>.</li><li><strong>Merged ≠ Done:</strong> Workstreams are grouped clearly into <strong>Working</strong>, <strong>Ready for review</strong>, <strong>Merged — awaiting deploy</strong>, <strong>Blocked</strong>, and collapsible <strong>Done (recent)</strong> so merged PRs waiting on live deploy never disappear into Done prematurely.</li><li><strong>Sandboxed previews:</strong> Attached <code>html_render</code> charts and images render inside strict opaque-origin sandboxed iframes (<code>sandbox=&quot;allow-scripts allow-forms&quot;</code>, zero <code>allow-same-origin</code>, <code>default-src 'none'</code>, <code>Referrer-Policy: no-referrer</code>) with a full-size Lightbox expand view.</li></ol>
+<h2 id="opt-in-remote-replies">Opt-in remote replies<a class="heading-anchor" href="#opt-in-remote-replies" aria-label="Link to Opt-in remote replies">#</a></h2>
+<p>By default, every paired machine reports to <code>/board</code> in <strong>read-only</strong> mode (<code>board_remote_actions = false</code> in <code>~/.config/mixtape/client.toml</code>). When read-only, <code>/board</code> shows a clear hint rather than active reply buttons, and the machine never executes queued remote actions.</p>
+<p>To opt in on a specific machine so you can reply to threads or signal workflow waits from <code>/board</code> or <code>mxtp board reply</code>:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp board remote-actions enable</code></pre></div>
+<p>To check status or turn remote replies back off at any time:</p>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp board remote-actions status
+mxtp board remote-actions disable</code></pre></div>
+<aside class="callout callout-note" role="note"><p class="callout-title">note</p><p><strong>Approvals and secrets stay local.</strong> Tool approval prompts (<code>approval_request</code>) and secret entry requests (<code>secret_request</code>) are never executed remotely over the Work Board — <code>/board</code> directs you to open T3 Code on that machine.</p></aside>
+<h2 id="terminal-commands">Terminal commands<a class="heading-anchor" href="#terminal-commands" aria-label="Link to Terminal commands">#</a></h2>
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp board status [--local] [--json]
+mxtp board reply &lt;thread_id&gt; &lt;message&gt; [--machine &lt;name&gt;] [--json]
+mxtp board remote-actions enable|disable|status [--json]
+mxtp board sync</code></pre></div>
+<p>See the <a href="/cli/#live-work-board-mxtp-board">CLI reference</a> for all flags and JSON output formats.</p>
+      </div>
+    </article>
+    <nav class="pager" aria-label="Pagination">
+          <a class="pager-card prev" href="/artifacts/"><span class="pager-dir">← Previous</span><span class="pager-title">Artifacts</span></a>
+          <a class="pager-card next" href="/agents/"><span class="pager-dir">Next →</span><span class="pager-title">For AI agents</span></a>
+        </nav>
+    <footer class="site-footer">
+      <span>Mixtape · Open source under MIT · <a href="https://mxtp.dev/">mxtp.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
+    </footer>
+  </main>
+
+  <aside class="toc" aria-label="On this page">
+          <p class="toc-title">On this page</p>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#how-it-works">How it works</a></li><li><a class="toc-link depth-2" href="#opt-in-remote-replies">Opt-in remote replies</a></li><li><a class="toc-link depth-2" href="#terminal-commands">Terminal commands</a></li></ul>
+        </aside>
+</div>
+
+<div class="search-backdrop" id="search-backdrop" hidden>
+  <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <input type="search" id="search-input" placeholder="Search guides, CLI commands, MCP tools, agents…" autocomplete="off" spellcheck="false">
+      <button class="key" type="button" id="search-close" aria-label="Close search">Esc</button>
+    </div>
+    <ul class="search-results" id="search-results" role="listbox"></ul>
+  </div>
+</div>
+
+<script src="/docs.604e3741.js" defer></script>
+</body>
+</html>

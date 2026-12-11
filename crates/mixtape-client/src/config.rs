@@ -194,6 +194,10 @@ pub struct Config {
     /// take (`[artifacts]`).
     #[serde(default, skip_serializing_if = "ArtifactsConfig::is_default")]
     pub artifacts: ArtifactsConfig,
+    /// Opt-in local consent for executing queued Live Work Board remote actions from the
+    /// hub (`mxtp board remote-actions enable`). Strictly `false` by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub board_remote_actions: bool,
 }
 
 /// The CDP port a sink injects through unless `client.toml` says otherwise.
@@ -715,6 +719,7 @@ impl fmt::Debug for Config {
             .field("memory_store", &self.memory_store)
             .field("cookies", &self.cookies)
             .field("artifacts", &self.artifacts)
+            .field("board_remote_actions", &self.board_remote_actions)
             .finish()
     }
 }
@@ -812,6 +817,18 @@ impl Config {
         config.save(path)?;
         Ok(config.cookies)
     }
+
+    /// Atomically updates `board_remote_actions` in `client.toml` while preserving all other
+    /// pairing settings and sections.
+    ///
+    /// # Errors
+    /// The file is missing, isn't valid, or couldn't be written.
+    pub fn update_board_remote_actions(path: &Path, enabled: bool) -> Result<bool, String> {
+        let mut config = Self::load(path)?;
+        config.board_remote_actions = enabled;
+        config.save(path)?;
+        Ok(config.board_remote_actions)
+    }
 }
 
 /// What the client trusts and has applied, and its last contact with the hub. Changes
@@ -886,6 +903,7 @@ mod tests {
             memory_store: memory_store.map(str::to_owned),
             cookies: CookiesConfig::default(),
             artifacts: ArtifactsConfig::default(),
+            board_remote_actions: false,
         }
     }
 

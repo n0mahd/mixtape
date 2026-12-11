@@ -213,6 +213,19 @@ mxtp artifacts restore <slug>
 > [!NOTE]
 > **`--as-owner`.** On a paired machine, `mxtp artifacts …` acts as the machine, with an agent's narrower powers: its publishes to public or shared artifacts land in preview, and it can't change visibility, share links or domains, delete, restore, or resolve comments. Add `--as-owner` from an interactive terminal to use your saved CLI token instead. On a workstation that only has a CLI token and isn't paired, the CLI token is used.
 
+### Live Work Board (`mxtp board`)
+
+See [Live Work Board](/board/). View active work across paired machines, opt a machine into remote replies, or queue a reply to a T3 Code thread:
+
+```sh
+mxtp board status [--local] [--json]               # hub-wide work board (or local machine only)
+mxtp board reply <thread_id> <message> [--machine M] [--json]
+mxtp board remote-actions enable|disable|status [--json]
+mxtp board sync                                    # push this machine's snapshot now
+```
+
+`remote-actions` updates `board_remote_actions` in `~/.config/mixtape/client.toml` (`false` by default) and requires no CLI token. `status` (without `--local`) and `reply` use your saved CLI token (`GET /api/admin/board`, `POST /api/admin/board/action`).
+
 ## `mxtp hub` — hub server commands (macOS & Linux)
 
 Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_HUB_CONFIG`):

@@ -9,6 +9,7 @@ pub mod classify;
 pub mod model;
 pub mod port;
 pub mod redact;
+pub mod wire;
 
 pub use board_md::{ParsedBoardMd, WaitingOnYouItem, parse_board_md};
 pub use classify::{
@@ -24,8 +25,12 @@ pub use model::{
     MAX_RECENT_DONE, MAX_RECENT_RESULTS, MAX_REPORT_BYTES, MAX_SNIPPET_BYTES, MAX_T3_ID_BYTES,
     MAX_THREADS, MAX_WORKSTREAMS, MachineBoardReport, PrState, PreviewKind, SubagentCounts,
     ThreadStatus, WorkstreamPhase, is_safe_http_url, is_valid_attachment_id, is_valid_json,
-    is_valid_machine_id, is_valid_sha256_hex, is_valid_t3_id, sanitize_machine_slug,
-    truncate_string_utf8, truncate_utf8,
+    is_valid_machine_id, is_valid_sha256_hex, is_valid_t3_id, parse_preview_filename,
+    sanitize_machine_slug, truncate_string_utf8, truncate_utf8, validate_board_report,
 };
 pub use port::{BoardStore, BoardStoreError, MemoryBoardStore};
 pub use redact::redact_text;
+pub use wire::{
+    BoardActionEnqueueRequest, BoardActionEnqueueResponse, BoardAdminSnapshot, BoardMachineSummary,
+    BoardReportResponse,
+};

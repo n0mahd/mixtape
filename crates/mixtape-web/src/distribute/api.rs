@@ -116,6 +116,7 @@ pub(crate) async fn api_admin_remove_machine(
     if w.clients.list().iter().any(|c| c.id == target) {
         w.clients.remove(target).map_err(AppError::Bad)?;
         crate::gateway::forget_unpaired(&s);
+        crate::board::forget_unpaired(&s);
         s.ui_events.bump();
         return Ok(Json(RemoveMachineResponse {
             removed_machine: false,
@@ -131,6 +132,7 @@ pub(crate) async fn api_admin_remove_machine(
     let removed_machine = w.machines.remove(target).map_err(AppError::Bad)?;
     let removed_clients = w.clients.remove_machine(target).map_err(AppError::Bad)?;
     crate::gateway::forget_unpaired(&s);
+    crate::board::forget_unpaired(&s);
     if !removed_machine && removed_clients == 0 {
         return Ok((
             StatusCode::NOT_FOUND,

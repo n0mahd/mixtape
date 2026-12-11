@@ -62,6 +62,11 @@ usage:
   mxtp dream status                               show Memory Dreaming status and due state
   mxtp dream run [--light|--deep] [--agent A] [--dry-run]
                                                   run one Memory Dreaming pass now
+  mxtp board status [--local] [--json]            show Live Work Board across machines (or --local)
+  mxtp board reply <thread_id> <message> [--machine M] [--json]
+                                                  queue a remote reply to a T3 Code thread
+  mxtp board remote-actions enable|disable|status opt in/out of remote Work Board actions here
+  mxtp board sync                                 push this machine's Work Board snapshot now
   mxtp login <hub-url>                            save a CLI token from Settings → CLI tokens;
                                                   asks for it without echoing it (or reads
                                                   it from stdin), so it stays out of shell
@@ -127,6 +132,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
             ["herdr-overlay", rest @ ..] => crate::herdr_overlay::run_cli(&paths, rest),
             ["themes", rest @ ..] => crate::themes::run_cli(&paths, rest),
             ["dream", rest @ ..] => crate::dream::run_cli(&paths, rest),
+            ["board", rest @ ..] => crate::board::cli::run_cli(&paths, rest),
             ["auth" | "login", hub, token] => auth(&paths, hub, token),
             ["login", hub] => {
                 use crate::cli::Io as _;
@@ -384,6 +390,10 @@ fn pair(
         artifacts: earlier
             .as_ref()
             .map_or_else(Default::default, |c| c.artifacts.clone()),
+        board_remote_actions: earlier
+            .as_ref()
+            .filter(|_| same_hub)
+            .is_some_and(|c| c.board_remote_actions),
         memory_store: memory_store.or_else(|| earlier.and_then(|c| c.memory_store)),
     }
     .save(&paths.config)?;
@@ -489,9 +499,10 @@ fn after_self_update(paths: &Paths, mode: Mode) -> Result<ExitCode, String> {
 
 fn run(paths: &Paths, mode: Mode, after_self_update: bool) -> Result<ExitCode, String> {
     let ran = run_in(paths, mode, after_self_update, &mut Session::one_shot())?;
-    // The timer's one cookie sync, after the pass; it never fails or holds up the pass.
+    // The timer's one cookie sync and Work Board sync, after the pass; never fails or holds up the pass.
     if mode != Mode::DryRun && matches!(ran, Ran::Pass(_)) {
         crate::cookies::once(paths);
+        crate::board::sync_board_once(paths);
     }
     Ok(match ran {
         Ran::Pass(code) => code,
@@ -532,6 +543,11 @@ fn run_daemon(paths: &Paths) -> Result<ExitCode, String> {
     {
         let paths = paths.clone();
         std::thread::spawn(move || crate::cookies::serve(&paths));
+    }
+    // Live Work Board WAL-debounced sync on its own thread (skips cleanly if T3 Code is absent).
+    {
+        let paths = paths.clone();
+        std::thread::spawn(move || crate::board::serve_board(&paths));
     }
     // Zero-fork overlay server, when opted into via `[t3] overlay = true` or Herdr Desktop overlay.
     if let Ok(t3) = client_config::T3Config::load(&paths.config)
@@ -843,6 +859,14 @@ fn status(paths: &Paths) -> Result<ExitCode, String> {
     );
     let names: Vec<&str> = state.owner_keys.iter().map(|k| k.name.as_str()).collect();
     println!("Trusted passkeys: {}", names.join(", "));
+    println!(
+        "Work Board remote replies: {}",
+        if config.board_remote_actions {
+            "enabled"
+        } else {
+            "disabled (run `mxtp board remote-actions enable` to opt in)"
+        }
+    );
     for note in sandbox_notes(paths, &config) {
         println!("Note: {note}");
     }
@@ -1145,6 +1169,7 @@ mod tests {
             memory_store: None,
             cookies: client_config::CookiesConfig::default(),
             artifacts: client_config::ArtifactsConfig::default(),
+            board_remote_actions: false,
         };
         cfg.save(&paths.config).unwrap();
 

@@ -188,6 +188,7 @@ pub(crate) fn decorate_nav(page: &mut Page, s: &AppState, section: &str) {
         href: "/artifacts".to_owned(),
         active: section == "/artifacts",
         sep: false,
+        badge: 0,
     });
 }
 

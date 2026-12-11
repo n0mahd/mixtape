@@ -76,6 +76,11 @@ Two optional features build on the hub. Both are off until you turn them on in *
     <strong>Artifacts</strong>
     <span>Publish pages and small sites from your agents to the hub, keep every version, and share them.</span>
   </a>
+  <a class="card" href="/board/">
+    <span class="card-bar stripe-mcp"></span>
+    <strong>Live Work Board</strong>
+    <span>Monitor T3 Code threads, workstreams, sandboxed HTML renders, and opt-in remote replies across paired machines.</span>
+  </a>
 </div>
 
 ## How the pieces fit together

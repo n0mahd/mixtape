@@ -529,6 +529,85 @@ pub fn gateway_token(hub: &str, token: &str) -> Result<String, GatewayTokenError
     }
 }
 
+/// `POST /api/board/report`: uploads this machine's sanitized Live Work Board report and
+/// returns missing preview filenames plus any claimed remote actions (only when opted in).
+///
+/// # Errors
+/// The hub is unreachable, refused the token, or returned an invalid response.
+pub fn board_report(
+    hub: &str,
+    token: &str,
+    report: &mixtape_core::board::MachineBoardReport,
+) -> Result<mixtape_core::board::BoardReportResponse, String> {
+    let resp = builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?
+        .post(format!("{hub}/api/board/report"))
+        .bearer_auth(token)
+        .json(report)
+        .send()
+        .map_err(|e| Unreachable::from_error(&e).said)?;
+    if !resp.status().is_success() {
+        return Err(refused(resp));
+    }
+    resp.json()
+        .map_err(|_| "the hub's board report answer isn't valid".to_owned())
+}
+
+/// `PUT /api/board/previews/{file}`: uploads a verified preview attachment referenced by the
+/// machine's current board report.
+///
+/// # Errors
+/// The hub is unreachable or refused the preview upload.
+pub fn board_put_preview(hub: &str, token: &str, file: &str, bytes: &[u8]) -> Result<(), String> {
+    let resp = builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?
+        .put(format!("{hub}/api/board/previews/{file}"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .body(bytes.to_vec())
+        .send()
+        .map_err(|e| Unreachable::from_error(&e).said)?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(refused(resp))
+    }
+}
+
+/// `POST /api/board/actions/{id}/result`: reports the outcome of an executed remote board
+/// action back to the hub.
+///
+/// # Errors
+/// The hub is unreachable or refused the action result.
+pub fn board_action_result(
+    hub: &str,
+    token: &str,
+    action_id: &str,
+    result: &mixtape_core::board::BoardActionResult,
+) -> Result<(), String> {
+    let resp = builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?
+        .post(format!("{hub}/api/board/actions/{action_id}/result"))
+        .bearer_auth(token)
+        .json(result)
+        .send()
+        .map_err(|e| Unreachable::from_error(&e).said)?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(refused(resp))
+    }
+}
+
 /// Sends a pass's report.
 ///
 /// # Errors

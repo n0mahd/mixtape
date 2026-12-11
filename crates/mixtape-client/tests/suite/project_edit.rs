@@ -41,6 +41,7 @@ fn setup() -> Setup {
         memory_store: None,
         cookies: mixtape_client::config::CookiesConfig::default(),
         artifacts: mixtape_client::config::ArtifactsConfig::default(),
+        board_remote_actions: false,
     };
     Setup {
         paths: Paths::new(&home),

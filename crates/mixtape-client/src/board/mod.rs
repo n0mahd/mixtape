@@ -10,7 +10,9 @@
 //!   message always piped via `stdin`, fixed timeout, bounded sanitized output).
 
 pub mod actions;
+pub mod cli;
 pub mod collector;
+pub mod sync;
 pub mod t3_sqlite;
 
 use std::path::{Path, PathBuf};
@@ -19,6 +21,11 @@ pub use actions::{
     ActionError, ActionRunnerConfig, DEFAULT_ACTION_TIMEOUT, execute_board_action, find_t3_binary,
 };
 pub use collector::{BoardCollectorConfig, collect_machine_board};
+pub use sync::{
+    BoardSyncOutcome, BoardSyncState, HEARTBEAT_INTERVAL, REMOTE_ACTIONS_POLL_INTERVAL,
+    WAL_CHECK_INTERVAL, WAL_DEBOUNCE, WalStamp, once as sync_board_once, serve as serve_board,
+    sync_once, sync_once_with,
+};
 pub use t3_sqlite::{
     DEFAULT_SQLITE_TIMEOUT, MAX_SQLITE_STDOUT_BYTES, T3SqliteSnapshot, find_sqlite3_binary,
     read_t3_snapshot,

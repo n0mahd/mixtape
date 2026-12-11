@@ -74,6 +74,7 @@ pub(crate) async fn forget_machine_ui(
         w.machines.remove(name).map_err(AppError::Bad)?;
         w.clients.remove_machine(name).map_err(AppError::Bad)?;
         crate::gateway::forget_unpaired(&s);
+        crate::board::forget_unpaired(&s);
         s.ui_events.bump();
     }
     Ok(Redirect::to("/machines").into_response())
@@ -86,6 +87,7 @@ pub(crate) async fn unpair(
 ) -> Result<Response, AppError> {
     w.clients.remove(&id).map_err(AppError::Bad)?;
     crate::gateway::forget_unpaired(&s);
+    crate::board::forget_unpaired(&s);
     s.ui_events.bump();
     Ok(Redirect::to("/machines").into_response())
 }

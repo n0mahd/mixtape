@@ -276,10 +276,10 @@ test("cookies: off by default, turned on with a passkey, kept, injected into a r
       const item = navItems.nth(at);
       await expect(item).not.toHaveClass(/nav-sep/);
       await expect(navItems.nth(at + 1)).toHaveClass(/nav-sep/);
-      expect(await owner.locator(".rail .nav > li.nav-sep").count(), "one divider").toBe(1);
+      expect(await owner.locator(".rail .nav > li.nav-sep").count(), "two dividers: Board and Machines").toBe(2);
       expect(await item.locator(".stripe").getAttribute("class")).toBe("stripe stripe-cookies");
       const striped = await owner.locator(".rail .nav .stripe[class*='stripe-']").count();
-      expect(striped, "six striped sections when Cookies is on and Subagents is off").toBe(6);
+      expect(striped, "seven striped sections when Board and Cookies are on and Subagents is off").toBe(7);
 
       await owner.goto("/");
       const tile = owner.locator(".tiles a.tile[href='/cookies']");

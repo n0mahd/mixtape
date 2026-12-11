@@ -53,6 +53,7 @@ fn the_timers_run_prints_a_standing_problem_once() {
         memory_store: None,
         cookies: CookiesConfig::default(),
         artifacts: ArtifactsConfig::default(),
+        board_remote_actions: false,
     }
     .save(&paths.config)
     .unwrap();
@@ -430,6 +431,7 @@ fn save_paired_config(paths: &Paths, hub: &MockHub, machine: &str) -> Config {
         memory_store: None,
         cookies: CookiesConfig::default(),
         artifacts: ArtifactsConfig::default(),
+        board_remote_actions: false,
     };
     cfg.save(&paths.config).unwrap();
     cfg

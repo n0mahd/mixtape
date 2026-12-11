@@ -277,9 +277,11 @@ impl BoardStore for MemoryBoardStore {
         }
 
         let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        state
-            .claimed
-            .retain(|_, lease| lease.expires_at > result.finished_at);
+        // Scope expired-lease pruning strictly to the calling machine so one machine can
+        // never touch or expire another machine's claimed action leases.
+        state.claimed.retain(|_, lease| {
+            lease.machine_id != machine_id || lease.expires_at > result.finished_at
+        });
 
         let owned = state.claimed.get(&result.id).is_some_and(|lease| {
             lease.machine_id == machine_id && lease.expires_at > result.finished_at
@@ -576,6 +578,45 @@ mod tests {
         let after_expiry = store.claim_actions("laptop", 450);
         assert_eq!(after_expiry.len(), 1);
         assert_eq!(after_expiry[0].id, "c-extra");
+    }
+
+    #[test]
+    fn record_action_result_pruning_is_scoped_strictly_to_calling_machine() {
+        let store = MemoryBoardStore::new();
+        store
+            .enqueue_action(sample_action("act-a", "laptop", 100, 300))
+            .unwrap();
+        store
+            .enqueue_action(sample_action("act-b", "desktop", 100, 300))
+            .unwrap();
+        assert_eq!(store.claim_actions("laptop", 150).len(), 1);
+        assert_eq!(store.claim_actions("desktop", 150).len(), 1);
+
+        // Even if laptop sends a far-future finished_at, desktop's claimed lease must stay intact.
+        assert!(matches!(
+            store.record_action_result(
+                "laptop",
+                BoardActionResult {
+                    id: "act-a".into(),
+                    ok: true,
+                    message: "late".into(),
+                    finished_at: 9999,
+                },
+            ),
+            Err(BoardStoreError::NotClaimed { .. })
+        ));
+        store
+            .record_action_result(
+                "desktop",
+                BoardActionResult {
+                    id: "act-b".into(),
+                    ok: true,
+                    message: "ok".into(),
+                    finished_at: 200,
+                },
+            )
+            .unwrap();
+        assert_eq!(store.list_recent_results(5).len(), 1);
     }
 
     #[test]

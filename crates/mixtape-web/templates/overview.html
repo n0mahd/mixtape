@@ -4,6 +4,24 @@
 {% block content %}
 <h1 class="sr">Mixtape</h1>
 
+{% if let Some(b) = board_needs %}
+<section class="board-overview-banner" aria-label="Work Board needs you" data-board-overview-banner>
+  <div class="board-overview-copy">
+    <span class="board-led warn" aria-hidden="true"></span>
+    <span class="board-overview-main">
+      <strong class="board-overview-count">{{ b.heading() }}</strong>
+      {% if !b.top_headline.is_empty() %}
+      <span class="board-overview-title">{{ b.top_headline }}</span>
+      {% endif %}
+      {% if !b.top_context.is_empty() %}
+      <span class="board-overview-ctx">{{ b.top_context }}</span>
+      {% endif %}
+    </span>
+  </div>
+  <a class="button-ink button-small" href="/board">Open board</a>
+</section>
+{% endif %}
+
 {% if let Some(g) = start %}
 <section class="section get-started" aria-labelledby="get-started"{% if g.verifies() %} data-delegation{% endif %}>
   <div class="section-head"><h2 id="get-started">Get started</h2><span class="count">{{ g.done }} of {{ g.steps.len() }}</span></div>

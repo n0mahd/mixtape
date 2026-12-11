@@ -695,6 +695,7 @@ mod tests {
             memory_store: None,
             cookies: crate::config::CookiesConfig::default(),
             artifacts: crate::config::ArtifactsConfig::default(),
+            board_remote_actions: false,
         }
     }
 

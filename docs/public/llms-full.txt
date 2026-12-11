@@ -1664,6 +1664,55 @@ Artifacts live in `<state_dir>/artifacts/` on the hub, not in git. Back them up 
 
 ---
 
+# Live Work Board
+
+> Multi-machine Live Work Board on your Hub (/board) with WAL-debounced T3 Code sync, sandboxed HTML Render previews, and opt-in remote replies.
+
+Source: https://docs.mxtp.dev/board/
+
+The **Live Work Board** (`/board`) brings every paired machine's active T3 Code threads, waiting decisions, `.t3-project/board.md` workstreams, and `html_render` previews into one Tactile Studio view on your Hub.
+
+## How it works
+
+1. **Read-only local collection:** On paired machines running T3 Code, `mxtp daemon` watches `~/.t3/userdata/statev2.sqlite-wal` cheaply (2-second debounce) and reads `statev2.sqlite`, `environment-id`, verified preview attachments, and `.t3-project/board.md` strictly read-only. Machines without T3 Code installed skip silently with zero faults.
+2. **Ephemeral Hub state (never in git):** Reports and preview attachments live exclusively under `<state_dir>/board/` (`0700` dirs, `0600` files) on your Hub — never in `~/Knowledge` or any git repository. Unpairing a machine immediately purges its board reports, previews, and queued actions.
+3. **Needs you banner & badge:** When any item is waiting on you, the **Board** nav key shows a quiet amber count badge and Hub Home (`/`) displays a compact **Needs you** banner linking straight to `/board`.
+4. **Merged ≠ Done:** Workstreams are grouped clearly into **Working**, **Ready for review**, **Merged — awaiting deploy**, **Blocked**, and collapsible **Done (recent)** so merged PRs waiting on live deploy never disappear into Done prematurely.
+5. **Sandboxed previews:** Attached `html_render` charts and images render inside strict opaque-origin sandboxed iframes (`sandbox="allow-scripts allow-forms"`, zero `allow-same-origin`, `default-src 'none'`, `Referrer-Policy: no-referrer`) with a full-size Lightbox expand view.
+
+## Opt-in remote replies
+
+By default, every paired machine reports to `/board` in **read-only** mode (`board_remote_actions = false` in `~/.config/mixtape/client.toml`). When read-only, `/board` shows a clear hint rather than active reply buttons, and the machine never executes queued remote actions.
+
+To opt in on a specific machine so you can reply to threads or signal workflow waits from `/board` or `mxtp board reply`:
+
+```sh
+mxtp board remote-actions enable
+```
+
+To check status or turn remote replies back off at any time:
+
+```sh
+mxtp board remote-actions status
+mxtp board remote-actions disable
+```
+
+> [!NOTE]
+> **Approvals and secrets stay local.** Tool approval prompts (`approval_request`) and secret entry requests (`secret_request`) are never executed remotely over the Work Board — `/board` directs you to open T3 Code on that machine.
+
+## Terminal commands
+
+```sh
+mxtp board status [--local] [--json]
+mxtp board reply <thread_id> <message> [--machine <name>] [--json]
+mxtp board remote-actions enable|disable|status [--json]
+mxtp board sync
+```
+
+See the [CLI reference](/cli/#live-work-board-mxtp-board) for all flags and JSON output formats.
+
+---
+
 # Using Mixtape as an AI Agent
 
 > Operating rules and workflows for AI agents reading or modifying a user's shared Mixtape setup via MCP, CLI, or Markdown docs.
@@ -2314,6 +2363,19 @@ mxtp artifacts restore <slug>
 
 > [!NOTE]
 > **`--as-owner`.** On a paired machine, `mxtp artifacts …` acts as the machine, with an agent's narrower powers: its publishes to public or shared artifacts land in preview, and it can't change visibility, share links or domains, delete, restore, or resolve comments. Add `--as-owner` from an interactive terminal to use your saved CLI token instead. On a workstation that only has a CLI token and isn't paired, the CLI token is used.
+
+### Live Work Board (`mxtp board`)
+
+See [Live Work Board](/board/). View active work across paired machines, opt a machine into remote replies, or queue a reply to a T3 Code thread:
+
+```sh
+mxtp board status [--local] [--json]               # hub-wide work board (or local machine only)
+mxtp board reply <thread_id> <message> [--machine M] [--json]
+mxtp board remote-actions enable|disable|status [--json]
+mxtp board sync                                    # push this machine's snapshot now
+```
+
+`remote-actions` updates `board_remote_actions` in `~/.config/mixtape/client.toml` (`false` by default) and requires no CLI token. `status` (without `--local`) and `reply` use your saved CLI token (`GET /api/admin/board`, `POST /api/admin/board/action`).
 
 ## `mxtp hub` — hub server commands (macOS & Linux)
 
