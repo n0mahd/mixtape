@@ -17,10 +17,10 @@
 //! - Copilot CLI reads a folder of hook files; Mixtape's is `~/.copilot/hooks/mixtape.json`,
 //!   in Copilot's flat shape under Claude Code's event names.
 //! - A hook brought into Mixtape from a hand-made entry names that entry's command in
-//!   [`ManagedHook::replaces`]. Claude Code and Codex then drop the hand-made handler
-//!   when it is identical (same event, matcher, command and timeout); a group left empty
-//!   goes too. Antigravity's, Gemini CLI's and Copilot CLI's hooks aren't brought in, so their
-//!   formats have no such rule.
+//!   [`ManagedHook::replaces`]. Claude Code, Codex, Antigravity and Gemini CLI then drop the
+//!   hand-made handler when it is identical (same event, matcher, command and timeout); a
+//!   group or named hook left empty goes too. Grok Build and Copilot CLI keep Mixtape's hooks
+//!   in `mixtape.json` beside the owner's own files, so those are removed by hand.
 
 mod antigravity;
 mod copilot;
@@ -31,9 +31,12 @@ use mixtape_core::catalog::HookEvent;
 use mixtape_core::kernel::Slug;
 use serde_json::{Map, Value};
 
-pub use antigravity::{antigravity_event, antigravity_hooks};
+pub use antigravity::{
+    PREFIX as ANTIGRAVITY_PREFIX, antigravity_event, antigravity_event_from_name,
+    antigravity_hooks, replaced_antigravity_handlers,
+};
 pub use copilot::{copilot_event, copilot_hooks};
-pub use gemini::{gemini_event, gemini_matcher, gemini_settings};
+pub use gemini::{gemini_event, gemini_matcher, gemini_settings, replaced_gemini_handlers};
 pub use grouped::{claude_event, claude_settings, codex_event, codex_hooks, replaced_handlers};
 
 /// One Mixtape hook, resolved for a machine: the script's absolute path is known.
@@ -52,6 +55,18 @@ pub struct ManagedHook {
     /// timeout, is removed where the hook is written, so it doesn't run twice. Nothing
     /// else of the owner's is touched.
     pub replaces: Option<String>,
+}
+
+/// Normalizes a hook timeout in seconds to the positive `u32` range Mixtape stores in
+/// `hook.toml` (`1..=u32::MAX`). Zero and values above `u32::MAX` normalize to `None` so
+/// discovery, manifests, `already_in_mixtape`, and `replaces` matching stay consistent.
+#[must_use]
+pub fn normalize_timeout_secs(secs: u64) -> Option<u32> {
+    if secs == 0 {
+        None
+    } else {
+        u32::try_from(secs).ok()
+    }
 }
 
 /// What follows the command in a handler Mixtape wrote: a shell comment, so the harness

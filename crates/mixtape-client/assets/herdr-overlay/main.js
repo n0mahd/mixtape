@@ -80,43 +80,48 @@ function palette(t) {
   if (dark) {
     return {
       dark: true,
-      ground: t?.background ?? "#0D0C10",
+      ground: t?.canvas ?? "#0D0C10",
       plate: t?.chrome ?? "#19191E",
       surface: t?.surface ?? "#18171D",
       surfaceHead: "#1F1E25",
-      hair: "#2E2C36",
+      hair: "#2B2930",
       well: "#09080C",
       wellBorder: "#34333D",
-      wellShade: "#000000A6",
-      wellLip: "#FFF4DC14",
-      bevel: "#FFF4DC1E",
-      keyMid: "#24242C",
-      keyHover: "#2F2F39",
-      keyActive: "#17171D",
-      keyBorder: "#3A3945",
-      keyBorderHover: "#504F60",
-      keyFoot: "#08080ACC",
-      keySheenTop: "#FFF4DC18",
-      keySheenBot: "#00000038",
-      primaryBg: "#FFF4DC",
+      wellShade: "#00000066",
+      bevel: "#FFF4DC14",
+      keyBg: "#2A2A32",
+      keyHover: "#33333D",
+      keyActive: "#16161B",
+      keyBorder: "#383742",
+      keyBorderHover: "#4C4B59",
+      keySkirt: "#09090B",
+      keyShadeFrom: "#00000000",
+      keyShadeTo: "#0000002A",
+      primaryBg: "#FFF7E6",
       primaryHover: "#FFFFFF",
+      primaryActive: "#EBDDC0",
       primaryFg: "#0A0A0C",
       primaryBorder: "#FFF4DC",
+      primarySkirt: "#09090B",
+      primaryBevel: "#FFFFFFCC",
+      primaryShadeFrom: "#17171A00",
+      primaryShadeTo: "#17171A18",
       ink: t?.foreground ?? "#EDEAE4",
       inkSoft: "#CBC6CF",
       muted: t?.muted ?? "#A29DAA",
       dim: t?.dim ?? "#8A8596",
       accent: t?.accent ?? "#3EC6E0",
-      accentBg: "#3EC6E024",
-      ok: "#5ED999",
-      okBg: "#3DBE7A26",
-      okBorder: "#3DBE7A55",
+      accentBg: "#14272D",
+      accentBorder: "#255866",
+      ok: "#6EE2A3",
+      okBg: "#12261C",
+      okBorder: "#24573D",
       warn: "#FFCB47",
-      warnBg: "#FFB80024",
-      warnBorder: "#FFB80066",
-      err: "#FF6B60",
-      errBg: "#FF443624",
-      errBorder: "#FF443655",
+      warnBg: "#29210B",
+      warnBorder: "#6E5210",
+      err: "#FF9C94",
+      errBg: "#2A1516",
+      errBorder: "#6E2E2B",
       switchOn: "#3DBE7A",
       switchOff: "#2B2A34",
       thumb: "#FFFDF9",
@@ -125,43 +130,48 @@ function palette(t) {
   }
   return {
     dark: false,
-    ground: t?.background ?? "#F5F2EB",
+    ground: t?.canvas ?? "#F5F2EB",
     plate: t?.chrome ?? "#E8E6E0",
     surface: t?.surface ?? "#FFFFFF",
     surfaceHead: "#FAF7F0",
-    hair: "#DCD7CD",
-    well: "#E1DCD1",
+    hair: "#E4E0D7",
+    well: "#EAE5DA",
     wellBorder: "#B5B2AA",
-    wellShade: "#17171A16",
-    wellLip: "#FFFFFFC0",
-    bevel: "#FFFFFFEB",
-    keyMid: "#F7F5F0",
+    wellShade: "#17171A1A",
+    bevel: "#FFFFFFCC",
+    keyBg: "#F8F7F4",
     keyHover: "#FFFFFF",
-    keyActive: "#E2DFD7",
+    keyActive: "#E2E0D9",
     keyBorder: "#B5B2AA",
-    keyBorderHover: "#949087",
-    keyFoot: "#A39F956E",
-    keySheenTop: "#FFFFFF80",
-    keySheenBot: "#17171A0A",
-    primaryBg: "#17171A",
-    primaryHover: "#2A2930",
+    keyBorderHover: "#9C988F",
+    keySkirt: "#9D9A91",
+    keyShadeFrom: "#17171A00",
+    keyShadeTo: "#17171A14",
+    primaryBg: "#28272E",
+    primaryHover: "#35343D",
+    primaryActive: "#16161A",
     primaryFg: "#FFF4DC",
     primaryBorder: "#121114",
+    primarySkirt: "#070709",
+    primaryBevel: "#FFFFFF2E",
+    primaryShadeFrom: "#00000000",
+    primaryShadeTo: "#00000048",
     ink: t?.foreground ?? "#17171A",
     inkSoft: "#3B3842",
     muted: t?.muted ?? "#5C5866",
     dim: t?.dim ?? "#635F6E",
     accent: t?.accent ?? "#1A6F82",
-    accentBg: "#1A6F821F",
-    ok: "#166B41",
-    okBg: "#3DBE7A24",
-    okBorder: "#2A965E66",
-    warn: "#8A5A00",
-    warnBg: "#FFB80028",
-    warnBorder: "#B47A0066",
-    err: "#BA2A20",
-    errBg: "#BA2A201A",
-    errBorder: "#BA2A2055",
+    accentBg: "#E3EFF1",
+    accentBorder: "#9BC4CC",
+    ok: "#165935",
+    okBg: "#E3F4EB",
+    okBorder: "#8FC9AA",
+    warn: "#7A4D00",
+    warnBg: "#FBF2D9",
+    warnBorder: "#D9B35C",
+    err: "#8E1B13",
+    errBg: "#F9E8E6",
+    errBorder: "#E0A39E",
     switchOn: "#3DBE7A",
     switchOff: "#CEC9BE",
     thumb: "#FFFFFF",
@@ -171,7 +181,10 @@ function palette(t) {
 
 function gradLayer(from, to, angle = 180) {
   return globalThis.window
-    .paint_path(rectPath(), Background.linear_gradient(angle, from, to))
+    .paint_path(
+      rectPath(),
+      Background.linear_gradient(angle, from, to).color_space("srgb"),
+    )
     .absolute()
     .inset_0();
 }
@@ -186,57 +199,73 @@ function trimBar(P, h = 3) {
 
 function keycap(P, id, label, opts = {}) {
   const primary = Boolean(opts.primary);
-  const bg = primary ? P.primaryBg : (opts.bg ?? P.keyMid);
+  const r = opts.rounded ?? 4;
+  const bg = primary ? P.primaryBg : (opts.bg ?? P.keyBg);
   const hoverBg = primary ? P.primaryHover : (opts.hoverBg ?? P.keyHover);
+  const activeBg = primary ? P.primaryActive : P.keyActive;
   const border = primary ? P.primaryBorder : (opts.border ?? P.keyBorder);
+  const hoverBorder = primary ? P.primaryBorder : P.keyBorderHover;
   const fg = primary ? P.primaryFg : (opts.fg ?? P.ink);
+  const skirt = primary ? P.primarySkirt : P.keySkirt;
+  const bevel = primary ? P.primaryBevel : P.bevel;
+  const shadeFrom = primary ? P.primaryShadeFrom : P.keyShadeFrom;
+  const shadeTo = primary ? P.primaryShadeTo : P.keyShadeTo;
   const disabled = Boolean(opts.disabled);
 
-  let el = h_flex()
+  let wrap = div()
     .id(id)
-    .relative()
-    .overflow_hidden()
+    .flex()
+    .flex_col()
     .flex_none()
     .h(opts.h ?? 26)
+    .rounded(r + 1)
+    .bg(skirt)
+    .pb(2)
+    .when(disabled, (d) => d.opacity(0.5))
+    .when(!disabled, (d) => d.cursor_pointer())
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation());
+
+  if (opts.w !== undefined) wrap = wrap.w(opts.w);
+  if (opts.tooltip) wrap = wrap.tooltip(opts.tooltip);
+  if (opts.ariaLabel) wrap = wrap.accessibility_label(opts.ariaLabel);
+  if (!disabled && opts.onClick) {
+    wrap = wrap.on_click((e, cx) => {
+      cx.stop_propagation();
+      opts.onClick(e, cx);
+    });
+  }
+
+  let face = h_flex()
+    .id(`${id}-face`)
+    .relative()
+    .overflow_hidden()
+    .flex_1()
+    .min_h(0)
     .px(opts.px ?? 9)
     .gap(5)
     .items_center()
     .justify_center()
-    .rounded(opts.rounded ?? 6)
+    .rounded(r)
     .bg(bg)
     .border_1()
     .border_color(border)
     .text_size(opts.textSize ?? 11.5)
     .font_semibold()
     .text_color(fg)
-    .when(disabled, (d) => d.opacity(0.5))
     .when(!disabled, (d) =>
       d
-        .cursor_pointer()
-        .hover((s) => s.bg(hoverBg).border_color(primary ? P.primaryBorder : P.keyBorderHover))
-        .active((s) => s.bg(primary ? P.primaryBg : P.keyActive).pt(1)),
+        .hover((s) => s.bg(hoverBg).border_color(hoverBorder))
+        .active((s) => s.bg(activeBg).pt(1)),
     );
 
-  if (opts.w !== undefined) el = el.w(opts.w);
-  if (opts.tooltip) el = el.tooltip(opts.tooltip);
-  if (opts.ariaLabel) el = el.accessibility_label(opts.ariaLabel);
-  if (!disabled && opts.onClick) {
-    el = el
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((e, cx) => {
-        cx.stop_propagation();
-        opts.onClick(e, cx);
-      });
-  }
+  if (opts.w !== undefined) face = face.w_full();
 
-  return el
-    .when(!primary, (d) =>
-      d
-        .child(gradLayer(P.keySheenTop, P.keySheenBot, 180))
-        .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.bevel))
-        .child(div().absolute().bottom(0).left(0).right(0).h(2).bg(P.keyFoot)),
-    )
-    .child(div().relative().pb(primary ? 0 : 1).child(label));
+  return wrap.child(
+    face
+      .child(gradLayer(shadeFrom, shadeTo, 180))
+      .child(div().absolute().top(0).left(0).right(0).h(1).bg(bevel))
+      .child(div().relative().child(label)),
+  );
 }
 
 function well(P, child, opts = {}) {
@@ -244,7 +273,7 @@ function well(P, child, opts = {}) {
     .relative()
     .overflow_hidden()
     .items_center()
-    .rounded(opts.rounded ?? 7)
+    .rounded(opts.rounded ?? 6)
     .bg(P.well)
     .border_1()
     .border_color(P.wellBorder);
@@ -257,8 +286,7 @@ function well(P, child, opts = {}) {
   else el = el.flex_none();
 
   return el
-    .child(div().absolute().top(0).left(0).right(0).h(2).bg(P.wellShade))
-    .child(div().absolute().bottom(0).left(0).right(0).h(1).bg(P.wellLip))
+    .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.wellShade))
     .child(child);
 }
 
@@ -280,7 +308,7 @@ function chip(P, text, tone = "muted", opts = {}) {
     fg = P.err;
   } else if (tone === "accent") {
     bg = P.accentBg;
-    border = P.accent + "55";
+    border = P.accentBorder;
     fg = P.accent;
   }
   return h_flex()
@@ -329,7 +357,7 @@ function toggleSwitch(P, id, checked, disabled, onClick) {
           onClick(e, cx);
         }),
     )
-    .child(div().size(12).rounded(6).bg(P.thumb).shadow_xs());
+    .child(div().size(12).rounded(6).bg(P.thumb));
 }
 
 function findNode(node, id) {
@@ -1209,7 +1237,7 @@ export default class MixtapeOverlayMod extends View {
                   .gap(2.5)
                   .items_center()
                   .justify_center()
-                  .rounded(5)
+                  .rounded(4)
                   .cursor_pointer()
                   .when(active, (el) =>
                     el
@@ -1243,7 +1271,7 @@ export default class MixtapeOverlayMod extends View {
                   );
               }),
             ),
-          { wFull: true, rounded: 8 },
+          { wFull: true, rounded: 6 },
         ),
       );
   }
@@ -1303,7 +1331,7 @@ export default class MixtapeOverlayMod extends View {
                     .child("×"),
                 ),
               ),
-            { flex1: true, h: 28, rounded: 6 },
+            { flex1: true, h: 28, rounded: 5 },
           ),
         ),
       )
@@ -1350,7 +1378,7 @@ export default class MixtapeOverlayMod extends View {
       .flex_none()
       .items_center()
       .justify_between()
-      .rounded(6)
+      .rounded(5)
       .bg(bg)
       .border_1()
       .border_color(border)
@@ -2312,7 +2340,7 @@ export default class MixtapeOverlayMod extends View {
                         .h(22)
                         .px(8)
                         .items_center()
-                        .rounded(6)
+                        .rounded(4)
                         .bg(active ? P.accentBg : P.well)
                         .border_1()
                         .border_color(active ? P.accent : P.wellBorder)

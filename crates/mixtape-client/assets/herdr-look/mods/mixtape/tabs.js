@@ -34,7 +34,7 @@ import {
   palette,
   rectPath,
   gradLayer,
-  grainLayer,
+  tactileDepthEnabled,
   keycap,
   well,
   trimBar,
@@ -291,7 +291,7 @@ export class MixtapeTabs {
                 .h(30)
                 .px(8)
                 .gap(8)
-                .rounded(6)
+                .rounded(5)
                 .items_center()
                 .flex_none()
                 .text_color(P.ink)
@@ -416,7 +416,6 @@ export class MixtapeTabs {
         allPanes.find((p) => p.tab === c.id);
       const program = lead?.program;
       const name = label(c, lead);
-      const programSheet = c.active && Boolean(sheetColor);
       const ink = c.active ? (sheetInk ?? P.ink) : P.muted;
       const squeeze = c.active && narrowTab;
       const stripe = tabStripeColor(P, c, i);
@@ -428,7 +427,7 @@ export class MixtapeTabs {
         .h(c.active ? TAB_ACTIVE_H : TAB_IDLE_H)
         .px(squeeze ? 6 : c.active ? 12 : 10)
         .gap(squeeze ? 4 : 7)
-        .rounded(c.active ? 7 : 6)
+        .rounded(5)
         .items_center()
         .flex_none()
         .text_size(12.5)
@@ -439,16 +438,9 @@ export class MixtapeTabs {
             .bg(sheetColor ?? P.tabActiveBg)
             .border_1()
             .border_color(P.tabActiveBorder)
-            .shadow_xs()
             .font_semibold()
             .when(Number.isFinite(tabWidth), (tEl) =>
               tEl.max_w(Math.max(48, tabWidth - (compact ? 0 : 12))).tooltip(name),
-            )
-            .when(!programSheet, (tEl) =>
-              tEl
-                .child(gradLayer(P.keySheenTop, P.keySheenBot, 180))
-                .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.bevel))
-                .child(div().absolute().bottom(0).left(0).right(0).h(2).bg(P.keyFoot)),
             )
             .child(
               div()
@@ -456,8 +448,8 @@ export class MixtapeTabs {
                 .top(0)
                 .left(6)
                 .right(6)
-                .h(2.5)
-                .rounded_b(2)
+                .h(2)
+                .rounded_b(1.5)
                 .bg(stripe),
             ),
         )
@@ -621,6 +613,7 @@ export class MixtapeTabs {
           ),
         );
 
+    const groundBase = P.ground.slice(0, 7);
     const fade = (side) =>
       div()
         .absolute()
@@ -633,7 +626,11 @@ export class MixtapeTabs {
           globalThis.window
             .paint_path(
               rectPath(),
-              Background.linear_gradient(side === "left" ? 270 : 90, `${P.plate}00`, P.plate),
+              Background.linear_gradient(
+                side === "left" ? 270 : 90,
+                `${groundBase}00`,
+                groundBase,
+              ).color_space("srgb"),
             )
             .absolute()
             .inset_0(),
@@ -644,6 +641,7 @@ export class MixtapeTabs {
     const showFiles = panelIcons && enabled.includes("files");
     const showChanges = panelIcons && enabled.includes("changes");
     const showMixtape = panelIcons && hasMixtapePanel;
+    const depth = tactileDepthEnabled();
 
     const panelSegment = (id, textLabel, iconPath, multiColor = false) => {
       const on = Boolean(panel && !panel.hidden && body?.active === id);
@@ -657,21 +655,23 @@ export class MixtapeTabs {
         .flex_none()
         .items_center()
         .justify_center()
-        .rounded(5)
+        .rounded(4)
         .accessibility_label(textLabel)
         .when(!panelLabels, (el) => el.tooltip(textLabel))
         .text_size(12)
         .cursor_pointer()
         .when(on, (el) =>
           el
-            .bg(P.keyMid)
+            .bg(P.keyBg)
             .border_1()
             .border_color(P.keyBorder)
-            .shadow_xs()
             .font_semibold()
             .text_color(P.ink)
-            .child(gradLayer(P.keySheenTop, P.keySheenBot, 180))
-            .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.bevel)),
+            .when(depth, (d) =>
+              d
+                .child(gradLayer(P.keyShadeFrom, P.keyShadeTo, 180))
+                .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.bevel)),
+            ),
         )
         .when(!on, (el) =>
           el
@@ -692,7 +692,6 @@ export class MixtapeTabs {
 
     const windowIcon = (name) => svg(`mods/tabs/win-${name}.svg`).size(windows && !compact ? 14 : 12.5);
     const winBtnSize = compact ? 22 : windows ? 26 : 24;
-    const grain = grainLayer(P, true);
 
     return h_flex()
       .id("sheet-tab-row")
@@ -700,7 +699,9 @@ export class MixtapeTabs {
       .overflow_hidden()
       .size_full()
       .min_w(0)
-      .bg(P.plate)
+      .bg(P.ground)
+      .border_b_1()
+      .border_color(P.hair)
       .pl(left)
       .pr(right)
       .items_center()
@@ -719,7 +720,6 @@ export class MixtapeTabs {
         this.wheel(e);
         this.measure(cx);
       })
-      .when(Boolean(grain), (el) => el.child(grain))
       .when(Boolean(sidebar?.hidden), (el) =>
         el.child(
           div()
@@ -729,7 +729,7 @@ export class MixtapeTabs {
             .child(
               keycap(P, "restore-sidebar", svg("mods/workspace-chrome/sidebar.svg").size(14), {
                 size: 28,
-                rounded: 6,
+                rounded: 4,
                 label: "Show sidebar",
                 tooltip: "Show sidebar",
                 onClick: toggleSidebar,
@@ -772,7 +772,7 @@ export class MixtapeTabs {
           .child(
             keycap(P, "tab-new", svg("mods/workspace-chrome/plus.svg").size(14), {
               size: 28,
-              rounded: 6,
+              rounded: 4,
               label: "New tab",
               tooltip: "New tab",
               onClick: () =>
@@ -802,7 +802,7 @@ export class MixtapeTabs {
                   .when(showMixtape, (g) =>
                     g.child(panelSegment("mixtape", "Mixtape", "mods/mixtape/mark.svg", true)),
                   ),
-                { h: 30, px: 3, rounded: 7 },
+                { h: 30, px: 3, rounded: 6 },
               ),
             ),
           )
@@ -815,7 +815,7 @@ export class MixtapeTabs {
                 .child(
                   keycap(P, "minimize", windowIcon("min"), {
                     size: winBtnSize,
-                    rounded: 6,
+                    rounded: 4,
                     label: "Minimize",
                     tooltip: "Minimize",
                     onClick: () => run("window.minimize"),
@@ -824,7 +824,7 @@ export class MixtapeTabs {
                 .child(
                   keycap(P, "maximize", windowIcon(w.maximized ? "restore" : "max"), {
                     size: winBtnSize,
-                    rounded: 6,
+                    rounded: 4,
                     label: w.maximized ? "Restore" : "Maximize",
                     tooltip: w.maximized ? "Restore" : "Maximize",
                     onClick: () => run("window.maximize"),
@@ -833,7 +833,7 @@ export class MixtapeTabs {
                 .child(
                   keycap(P, "close-window", windowIcon("close"), {
                     size: winBtnSize,
-                    rounded: 6,
+                    rounded: 4,
                     danger: true,
                     label: "Close window",
                     tooltip: "Close window",

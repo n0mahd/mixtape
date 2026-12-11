@@ -59,7 +59,7 @@ export class MixtapePane {
         .flex_none()
         .items_center()
         .justify_center()
-        .rounded(5)
+        .rounded(4)
         .text_color(t.dim)
         .hover((s) => s.bg(danger ? P.dangerHover : t.hover).text_color(danger ? P.dangerFg : t.foreground))
         .cursor_pointer()
@@ -73,7 +73,7 @@ export class MixtapePane {
     }
     return keycap(P, id, svg(`mods/pane/${glyph}.svg`).size(12.5), {
       size: 22,
-      rounded: 5,
+      rounded: 4,
       danger,
       tooltip: tip,
       label: tip,
@@ -154,15 +154,15 @@ export class MixtapePane {
             .px(7)
             .gap(5)
             .items_center()
-            .rounded(6)
-            .bg(background ? t.hover : P.accentBg)
+            .rounded(4)
+            .bg(background ? t.hover : P.accentSurface)
             .border_1()
-            .border_color(background ? t.dim : P.accent + "44")
+            .border_color(background ? t.dim : P.accentBorder)
             .text_size(11)
             .font_semibold()
             .text_color(background ? t.foreground : P.accent)
             .cursor_pointer()
-            .hover((s) => s.bg(background ? t.hover : P.accentBgHover))
+            .hover((s) => s.bg(background ? t.hover : P.accentSurfaceHover))
             .tooltip("Show all panes")
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .on_click((_e, cx) => {
@@ -200,10 +200,10 @@ export class MixtapePane {
             .px(6)
             .h(18)
             .items_center()
-            .rounded(5)
+            .rounded(4)
             .bg(background ? t.hover : P.tintAmber)
             .border_1()
-            .border_color(background ? t.dim : P.laneAmber + "66")
+            .border_color(background ? t.dim : P.tintAmberBorder)
             .text_size(10.5)
             .font_semibold()
             .text_color(background ? t.blocked : P.laneAmber)

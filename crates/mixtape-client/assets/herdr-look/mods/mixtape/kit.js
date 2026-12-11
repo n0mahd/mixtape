@@ -73,145 +73,122 @@ export function palette(t) {
   if (dark) {
     return {
       dark: true,
+      ground: t?.canvas ?? "#0D0C10",
       plate: t?.chrome ?? "#19191E",
       plateBezel: "#2F2E37",
       surface: t?.surface ?? "#18171D",
       surfaceHead: "#1F1E25",
-      hair: "#2E2C36",
+      hair: "#2B2930",
       well: "#09080C",
       wellBorder: "#34333D",
-      wellShade: "#000000A6",
-      wellLip: "#FFF4DC14",
-      grain: "#FFF4DC0A",
-      washTop: "#FFF4DC0E",
-      washBot: "#0000001A",
-      bevel: "#FFF4DC22",
-      bevelStrong: "#FFF4DC30",
-      keyTop: "#2A2A32",
-      keyBot: "#1F1F26",
-      keyMid: "#24242C",
-      keyHoverTop: "#33333D",
-      keyHoverBot: "#25252E",
-      keyHover: "#2F2F39",
-      keyActive: "#17171D",
-      keyBorder: "#3A3945",
-      keyBorderHover: "#504F60",
-      keyFoot: "#08080ACC",
-      keySheenTop: "#FFF4DC1A",
-      keySheenBot: "#00000038",
-      inkBtnTop: "#FFF7E6",
-      inkBtnBot: "#EBDDC0",
-      inkBtnFg: "#0A0A0C",
+      wellShade: "#00000066",
+      bevel: "#FFF4DC14",
+      keyBg: "#2A2A32",
+      keyHover: "#33333D",
+      keyActive: "#16161B",
+      keyBorder: "#383742",
+      keyBorderHover: "#4C4B59",
+      keySkirt: "#09090B",
+      keyShadeFrom: "#00000000",
+      keyShadeTo: "#0000002A",
       ink: t?.foreground ?? "#EDEAE4",
       inkSoft: "#CBC6CF",
       muted: t?.muted ?? "#A29DAA",
       dim: t?.dim ?? "#8A8596",
       accent: t?.accent ?? "#3EC6E0",
-      accentBg: "#3EC6E024",
-      accentBgHover: "#3EC6E038",
-      badgeBg: "#0A0A0C",
-      badgeBorder: "#3C3B48",
+      accentSurface: "#14272D",
+      accentSurfaceHover: "#1B343C",
+      accentBorder: "#255866",
       popover: t?.popover ?? "#1F1E25",
       popoverBorder: "#3C3943",
-      rowHover: "#26252F",
-      rowActiveBg: "#25252E",
-      tabActiveBg: "#23222B",
-      tabActiveBorder: "#444352",
-      tabHoverBg: "#23222B",
+      rowHover: "#24232C",
+      rowActiveBg: "#26252F",
+      rowActiveShade: "#00000044",
+      tabActiveBg: "#1F1E25",
+      tabActiveBorder: "#383742",
+      tabHoverBg: "#18171D",
       dangerHover: "#D9382C",
       dangerFg: "#FFFFFF",
       laneCyan: "#3EC6E0",
       laneAmber: "#FFB800",
       laneGreen: "#3DBE7A",
       laneRed: "#FF4436",
-      tintCyan: "#3EC6E01C",
-      tintAmber: "#FFB8001E",
-      tintGreen: "#3DBE7A1A",
+      tintCyan: "#14272D",
+      tintAmber: "#29210B",
+      tintAmberBorder: "#6E5210",
+      tintGreen: "#12261C",
       stripes: BRAND_STRIPES,
       spectral: SPECTRAL_DARK,
     };
   }
   return {
     dark: false,
+    ground: t?.canvas ?? "#F5F2EB",
     plate: t?.chrome ?? "#E8E6E0",
     plateBezel: "#BDBAB2",
     surface: t?.surface ?? "#FFFFFF",
     surfaceHead: "#FAF7F0",
-    hair: "#DCD7CD",
-    well: "#E1DCD1",
+    hair: "#E4E0D7",
+    well: "#EAE5DA",
     wellBorder: "#B5B2AA",
-    wellShade: "#17171A16",
-    wellLip: "#FFFFFFC0",
-    grain: "#17171A09",
-    washTop: "#FFFFFF30",
-    washBot: "#17171A06",
-    bevel: "#FFFFFFEB",
-    bevelStrong: "#FFFFFFF5",
-    keyTop: "#FAF9F6",
-    keyBot: "#ECEAE3",
-    keyMid: "#F7F5F0",
-    keyHoverTop: "#FFFFFF",
-    keyHoverBot: "#F2F0EA",
+    wellShade: "#17171A1A",
+    bevel: "#FFFFFFCC",
+    keyBg: "#F8F7F4",
     keyHover: "#FFFFFF",
-    keyActive: "#E2DFD7",
+    keyActive: "#E2E0D9",
     keyBorder: "#B5B2AA",
-    keyBorderHover: "#949087",
-    keyFoot: "#A39F956E",
-    keySheenTop: "#FFFFFF80",
-    keySheenBot: "#17171A0A",
-    inkBtnTop: "#28272E",
-    inkBtnBot: "#16161A",
-    inkBtnFg: "#FFF4DC",
+    keyBorderHover: "#9C988F",
+    keySkirt: "#9D9A91",
+    keyShadeFrom: "#17171A00",
+    keyShadeTo: "#17171A14",
     ink: t?.foreground ?? "#17171A",
     inkSoft: "#3B3842",
     muted: t?.muted ?? "#5C5866",
     dim: t?.dim ?? "#635F6E",
     accent: t?.accent ?? "#1A6F82",
-    accentBg: "#1A6F821F",
-    accentBgHover: "#1A6F8233",
-    badgeBg: "#121114",
-    badgeBorder: "#2E2D36",
+    accentSurface: "#E3EFF1",
+    accentSurfaceHover: "#D3E5E8",
+    accentBorder: "#9BC4CC",
     popover: t?.popover ?? "#FFFFFF",
     popoverBorder: "#BDBAB2",
-    rowHover: "#DFDDD6",
-    rowActiveBg: "#F7F5F0",
-    tabActiveBg: "#FAF7F0",
-    tabActiveBorder: "#AEABA2",
-    tabHoverBg: "#F0EEE8",
+    rowHover: "#F2F0EA",
+    rowActiveBg: "#DFDDD6",
+    rowActiveShade: "#17171A14",
+    tabActiveBg: "#FFFFFF",
+    tabActiveBorder: "#CFCAC0",
+    tabHoverBg: "#ECE8DF",
     dangerHover: "#C93227",
     dangerFg: "#FFFFFF",
     laneCyan: "#1A6F82",
     laneAmber: "#855300",
     laneGreen: "#1F7546",
     laneRed: "#BA2A20",
-    tintCyan: "#1A6F821A",
-    tintAmber: "#FFB8002B",
-    tintGreen: "#2582501C",
+    tintCyan: "#E3EFF1",
+    tintAmber: "#FBF2D9",
+    tintAmberBorder: "#D9B35C",
+    tintGreen: "#E3F4EB",
     stripes: BRAND_STRIPES,
     spectral: SPECTRAL_LIGHT,
   };
 }
 
-export function gradLayer(from, to, angle = 180) {
-  return globalThis.window
-    .paint_path(rectPath(), Background.linear_gradient(angle, from, to))
-    .absolute()
-    .inset_0();
+export function tactileDepthEnabled() {
+  return layoutOptions().tactile_texture !== false;
 }
 
-export function grainLayer(P, withWash = false) {
-  if (layoutOptions().tactile_texture === false) return null;
-  return div()
-    .absolute()
-    .inset_0()
-    .overflow_hidden()
-    .child(
-      globalThis.window
-        .paint_path(rectPath(), Background.checkerboard(P.grain, 2))
-        .absolute()
-        .inset_0(),
+/**
+ * Same-RGB transparent→tint linear gradient in sRGB color space.
+ * Never pass two different RGB stops with differing alphas (GPUI interpolates
+ * gradient stops non-premultiplied, creating a dark metallic midpoint trough).
+ */
+export function gradLayer(from, to, angle = 180) {
+  return globalThis.window
+    .paint_path(
+      rectPath(),
+      Background.linear_gradient(angle, from, to).color_space("srgb"),
     )
-    .when(withWash, (el) => el.child(gradLayer(P.washTop, P.washBot, 180)));
+    .absolute()
+    .inset_0();
 }
 
 export function trimBar(P, h = 3) {
@@ -233,74 +210,93 @@ export function miniTrim(P, w = 48, h = 2) {
 }
 
 /**
- * Tactile 3D beveled hardware button matching Mixtape's Tactile Studio keycaps:
- * translucent studio sheen over hoverable/pressable base fill, 1px crisp rim,
- * 1px top specular bevel highlight, 2px physical bottom foot, and 1px press travel.
+ * Matte tactile hardware keycap matching Mixtape Hub & T3 Code:
+ * external 2px physical skirt under a crisp 1px-bordered matte face,
+ * same-RGB monotonic vertical shade, soft 1px top bevel, and 1px press travel.
  */
 export function keycap(P, id, child, opts = {}) {
-  const r = opts.rounded ?? 6;
+  const r = opts.rounded ?? 4;
   const px = opts.px ?? 0;
   const py = opts.py ?? 0;
-  const bg = opts.bg ?? P.keyMid;
+  const bg = opts.bg ?? P.keyBg;
   const hoverBg = opts.danger ? P.dangerHover : (opts.hoverBg ?? P.keyHover);
+  const activeBg = opts.danger ? P.dangerHover : P.keyActive;
   const border = opts.border ?? P.keyBorder;
   const hoverBorder = opts.danger ? P.dangerHover : (opts.hoverBorder ?? P.keyBorderHover);
   const fg = opts.fg ?? P.muted;
   const hoverFg = opts.danger ? P.dangerFg : (opts.hoverFg ?? P.ink);
+  const depth = tactileDepthEnabled();
 
-  let el = h_flex()
+  let wrap = div()
     .id(id)
+    .flex()
+    .flex_col()
+    .rounded(r + 1)
+    .bg(opts.skirt ?? P.keySkirt)
+    .pb(2)
+    .cursor_pointer();
+
+  if (opts.w !== undefined) wrap = wrap.w(opts.w);
+  if (opts.h !== undefined) wrap = wrap.h(opts.h);
+  if (opts.size !== undefined) wrap = wrap.size(opts.size);
+  if (opts.minW !== undefined) wrap = wrap.min_w(opts.minW);
+  if (opts.flex1) wrap = wrap.flex_1().min_w(0);
+  else wrap = wrap.flex_none();
+  if (opts.tooltip) wrap = wrap.tooltip(opts.tooltip);
+  if (opts.label) wrap = wrap.accessibility_label(opts.label);
+  if (opts.stopProp !== false) {
+    wrap = wrap.on_mouse_down("left", (_e, cx) => cx.stop_propagation());
+  }
+  if (opts.onClick) wrap = wrap.on_click(opts.onClick);
+
+  let face = h_flex()
+    .id(`${id}-face`)
     .relative()
     .overflow_hidden()
-    .flex_none()
     .items_center()
     .justify_center()
     .rounded(r)
     .bg(bg)
     .border_1()
     .border_color(border)
-    .shadow_xs()
     .text_color(fg)
-    .cursor_pointer()
     .hover((s) => s.bg(hoverBg).border_color(hoverBorder).text_color(hoverFg))
-    .active((s) => s.bg(P.keyActive).pt(py + 1));
+    .active((s) => s.bg(activeBg).pt(py + 1));
 
-  if (opts.w !== undefined) el = el.w(opts.w);
-  if (opts.h !== undefined) el = el.h(opts.h);
-  if (opts.size !== undefined) el = el.size(opts.size);
-  if (opts.minW !== undefined) el = el.min_w(opts.minW);
-  if (opts.flex1) el = el.flex_1().min_w(0);
-  if (px) el = el.px(px);
-  if (py) el = el.py(py);
-  if (opts.tooltip) el = el.tooltip(opts.tooltip);
-  if (opts.label) el = el.accessibility_label(opts.label);
-
-  if (opts.stopProp !== false) {
-    el = el.on_mouse_down("left", (_e, cx) => cx.stop_propagation());
+  if (opts.w !== undefined || opts.size !== undefined || opts.flex1) {
+    face = face.w_full();
   }
-  if (opts.onClick) el = el.on_click(opts.onClick);
+  if (opts.h !== undefined || opts.size !== undefined) {
+    face = face.flex_1().min_h(0);
+  }
+  if (opts.flex1) face = face.min_w(0);
+  if (px) face = face.px(px);
+  if (py) face = face.py(py);
 
-  return el
-    .child(gradLayer(P.keySheenTop, P.keySheenBot, 180))
-    .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.bevel))
-    .child(div().absolute().bottom(0).left(0).right(0).h(2).bg(P.keyFoot))
+  face = face
+    .when(depth, (el) =>
+      el
+        .child(gradLayer(P.keyShadeFrom, P.keyShadeTo, 180))
+        .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.bevel)),
+    )
     .child(
       h_flex()
         .relative()
         .items_center()
         .justify_center()
         .when(Boolean(opts.flex1), (c) => c.w_full().min_w(0))
-        .pb(1)
         .gap(opts.gap ?? 0)
         .child(child),
     );
+
+  return wrap.child(face);
 }
 
 /**
  * Recessed tactile hardware trough (search bar, Files/Changes segmented track, count pills).
  */
 export function well(P, child, opts = {}) {
-  const r = opts.rounded ?? 6;
+  const r = opts.rounded ?? 5;
   let el = (opts.column ? div().flex().flex_col() : h_flex().items_center())
     .relative()
     .overflow_hidden()
@@ -320,8 +316,7 @@ export function well(P, child, opts = {}) {
   if (opts.wFull) el = el.w_full().min_w(0);
 
   return el
-    .child(div().absolute().top(0).left(0).right(0).h(2).bg(P.wellShade))
-    .child(div().absolute().bottom(0).left(0).right(0).h(1).bg(P.wellLip))
+    .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.wellShade))
     .child(child);
 }
 

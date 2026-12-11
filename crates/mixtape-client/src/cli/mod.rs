@@ -56,6 +56,8 @@ pub const USAGE: &str = "\
   mxtp hooks list [--json] | show <name> [--project P] [--json]
   mxtp hooks enable <name> [--project P] | disable <name> [--project P]
   mxtp hooks remove <name> [--project P] | import [name | --all]
+  mxtp hooks propose [key | --all] [--dry-run] [--json]
+                                                  list or stage local outside hooks as hub proposals
   mxtp mcp list [--json] | remove <name>
   mxtp mcp activity [--q Q] [--server S] [--machine M] [--verdict V] [--json]
                                                   recent gateway activity (paste call_... to look up)
@@ -264,6 +266,10 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
             )
         }
         ("hooks", "import") => import(io, &a, "hooks"),
+        ("hooks", "propose") => Err(
+            "`mxtp hooks propose` runs locally against this paired machine's config (client.toml)."
+                .to_owned(),
+        ),
         ("mcp", "list" | "") => mcp_list(io, &a),
         ("mcp", "remove") => {
             a.only(&[])?;

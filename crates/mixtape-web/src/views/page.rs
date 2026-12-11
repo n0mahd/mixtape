@@ -87,6 +87,8 @@ pub struct Page {
     /// Current hub UI state generation on safe signed-in `GET` pages, emitted on
     /// `<body data-ui-gen="...">`. Omitted on `POST`-rendered HTML and wizard/review/editor pages.
     pub ui_gen: Option<u64>,
+    /// Outside hooks reported by other paired machines (populated on `/hooks` only).
+    pub remote_outside_hooks: Vec<super::RemoteOutsideHookRow>,
 }
 
 /// "3 notes and 1 skill changed outside Mixtape", and what they are.
@@ -305,6 +307,11 @@ impl Page {
                 disabled: true,
             }
         }));
+        let remote_outside_hooks = if section == "/hooks" {
+            super::remote_outside_hooks(hub, clients)
+        } else {
+            Vec::new()
+        };
         Self {
             title,
             section,
@@ -317,6 +324,7 @@ impl Page {
             show_scope: scoped,
             machines,
             back_href,
+            remote_outside_hooks,
             ..Self::default()
         }
     }

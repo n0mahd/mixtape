@@ -10,7 +10,8 @@
 
 use base64::Engine as _;
 use mixtape_core::catalog::DefKind;
-use mixtape_core::distribution::HarnessView;
+use mixtape_core::catalog::secret::secret_line;
+use mixtape_core::distribution::{HarnessView, command_holds_secret};
 use mixtape_core::proposal::{self, File, Kind, NewProposal};
 use mixtape_core::release::SourceId;
 use mixtape_fs::Sources;
@@ -92,44 +93,97 @@ fn skill_parts(paths: &Paths, out: &Outside, item_key: &str) -> Result<Parts, St
     ))
 }
 
+fn clean_found(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if cleaned.chars().count() <= proposal::MAX_FOUND {
+        return cleaned;
+    }
+    let mut out: String = cleaned
+        .chars()
+        .take(proposal::MAX_FOUND.saturating_sub(1))
+        .collect();
+    out.push('…');
+    out
+}
+
+/// Packages one discovered [`outside::OutsideHook`] into `Kind::Hook` proposal parts
+/// (`name`, `files`, `found`), reusing `hook_carry` and refusing any secret in the command,
+/// generated manifest/script, or carried script without repeating the secret.
+pub(crate) fn hook_proposal_parts(
+    machine: Result<&str, &str>,
+    hook: &outside::OutsideHook,
+) -> Result<(String, Vec<File>, String), String> {
+    if hook.kept || matches!(hook.owner, HookOwner::Mixtape(_)) {
+        return Err(GONE.to_owned());
+    }
+    if let Some(why) = hook.blocked() {
+        return Err(format!("{why}, so it can't be brought in."));
+    }
+    if hook.owner != HookOwner::Owner {
+        return Err(GONE.to_owned());
+    }
+    if command_holds_secret(&hook.command) {
+        return Err(format!(
+            "hook {} looks like it holds a secret, so it stays on this machine; move it to an environment variable first.",
+            hook.name
+        ));
+    }
+    if hook.carry.machine_only.is_some()
+        && let Err(why) = machine
+    {
+        return Err(format!("{why}, so it can't be brought in."));
+    }
+    let manifest = outside::hook_manifest(hook, machine.unwrap_or_default())?;
+    let script = outside::hook_script(hook);
+    for (path, text) in [
+        ("hook.toml", manifest.as_str()),
+        (outside::HOOK_SCRIPT, script.as_str()),
+    ] {
+        if let Some(line) = secret_line(text) {
+            return Err(format!(
+                "{path} for hook {} looks like it holds a key (line {line}), so it stays on this machine; take the key out first.",
+                hook.name
+            ));
+        }
+    }
+    let mut files = vec![
+        file("hook.toml", manifest.as_bytes(), false),
+        file(outside::HOOK_SCRIPT, script.as_bytes(), true),
+    ];
+    if let Some(carried) = &hook.carry.file {
+        let path = carried.rel.to_string_lossy().into_owned();
+        if let Ok(text) = std::str::from_utf8(&carried.bytes)
+            && let Some(line) = secret_line(text)
+        {
+            return Err(format!(
+                "{path} for hook {} looks like it holds a key (line {line}), so it stays on this machine; take the key out first.",
+                hook.name
+            ));
+        }
+        files.push(file(&path, &carried.bytes, carried.executable));
+    }
+    let found = clean_found(&format!(
+        "{} · {} in {}",
+        hook.kind.display_name(),
+        hook.event,
+        hook.config
+    ));
+    Ok((hook.name.clone(), files, found))
+}
+
 fn hook_parts(paths: &Paths, out: &Outside, item_key: &str) -> Result<Parts, String> {
     let hook = out
         .hooks
         .iter()
         .find(|h| h.key == item_key && h.owner == HookOwner::Owner && !h.kept)
         .ok_or(GONE)?;
-    if let Some(why) = hook.blocked() {
-        return Err(format!("{why}, so it can't be brought in."));
-    }
     let machine = Config::load(&paths.config).map(|c| c.machine);
-    if hook.carry.machine_only.is_some()
-        && let Err(why) = &machine
-    {
-        return Err(format!("{why}, so it can't be brought in."));
-    }
-    let manifest = outside::hook_manifest(hook, machine.as_deref().unwrap_or_default())?;
-    let mut files = vec![
-        file("hook.toml", manifest.as_bytes(), false),
-        file(
-            outside::HOOK_SCRIPT,
-            outside::hook_script(hook).as_bytes(),
-            true,
-        ),
-    ];
-    if let Some(carried) = &hook.carry.file {
-        files.push(file(
-            &carried.rel.to_string_lossy(),
-            &carried.bytes,
-            carried.executable,
-        ));
-    }
-    let found = format!(
-        "{} · {} in {}",
-        hook.kind.display_name(),
-        hook.event,
-        hook.config
-    );
-    Ok((Kind::Hook, hook.name.clone(), files, found))
+    let (name, files, found) =
+        hook_proposal_parts(machine.as_deref().map_err(String::as_str), hook)?;
+    Ok((Kind::Hook, name, files, found))
 }
 
 fn subagent_parts(out: &Outside, item_key: &str) -> Result<Parts, String> {

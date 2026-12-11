@@ -675,6 +675,7 @@ fn t3_overlay_tip_lists_only_t3_machines_without_overlay_enabled() {
             broken: 0,
             instructions: "none".to_owned(),
             hooks_managed: 0,
+            hooks_outside: Vec::new(),
             agents_from_mixtape: 0,
             mcp_from_mixtape: 0,
             mcp_servers: Vec::new(),
@@ -748,4 +749,114 @@ fn t3_overlay_tip_lists_only_t3_machines_without_overlay_enabled() {
             .unwrap();
     }
     assert!(t3_overlay_tip(&store.list()).is_none());
+}
+
+#[test]
+fn remote_outside_hooks_route_to_hooks_and_home_never_as_machine_faults() {
+    use mixtape_core::distribution::{HarnessReport, OutsideHookSummary, Report};
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::clients::Clients::open(tmp.path());
+    let laptop = store.pair("laptop", "me", None).unwrap();
+    let hub_client = store.pair("hub", "me", None).unwrap();
+
+    let report_with_hooks = Report {
+        release: Some(4),
+        at: crate::clients::now(),
+        harnesses: vec![HarnessReport {
+            kind: HarnessKind::ClaudeCode,
+            present: true,
+            skills_from_mixtape: 1,
+            skills_outside: 0,
+            broken: 0,
+            instructions: "linked".to_owned(),
+            hooks_managed: 0,
+            hooks_outside: vec![
+                OutsideHookSummary {
+                    key: "hook:~/.claude/settings.json#111111111111".to_owned(),
+                    event: "PreToolUse".to_owned(),
+                    matcher: Some("Bash".to_owned()),
+                    command: "~/.claude/hooks/guard.sh".to_owned(),
+                    config: "~/.claude/settings.json".to_owned(),
+                    name: "guard".to_owned(),
+                    blocked: None,
+                },
+                OutsideHookSummary {
+                    key: "hook:~/.claude/settings.json#222222222222".to_owned(),
+                    event: "PostToolUse".to_owned(),
+                    matcher: None,
+                    command: "OPENAI_API_KEY=sk-proj-0123456789abcdefABCDEF0123456789abcdefABCD ./run.sh"
+                        .to_owned(),
+                    config: "~/.claude/settings.json".to_owned(),
+                    name: "leaky".to_owned(),
+                    blocked: Some("Holds what looks like a secret".to_owned()),
+                },
+            ],
+            agents_from_mixtape: 0,
+            mcp_from_mixtape: 0,
+            mcp_servers: Vec::new(),
+            mcp_by_hand: Vec::new(),
+        }],
+        problems: vec![
+            "hook leaky looks like it holds a secret (line 1), so it stays on this machine; move it to an environment variable first"
+                .to_owned(),
+        ],
+        ..Report::default()
+    };
+
+    store
+        .record(
+            &laptop.id,
+            Some(report_with_hooks.clone()),
+            &crate::clients::Build::default(),
+        )
+        .unwrap();
+    store
+        .record(
+            &hub_client.id,
+            Some(report_with_hooks),
+            &crate::clients::Build::default(),
+        )
+        .unwrap();
+
+    // Secrets are scrubbed even on ingest before clients.json is written.
+    let on_disk = std::fs::read_to_string(tmp.path().join("clients.json")).unwrap();
+    assert!(!on_disk.contains("sk-proj-"), "{on_disk}");
+
+    let list = store.list();
+    let snap = empty_snapshot();
+
+    // /machines must show ZERO red faults for outside hooks.
+    let shown = machines(&snap.harnesses, "hub", &[], &list, (Some(4), false));
+    let card = shown.iter().find(|m| m.name == "laptop").unwrap();
+    assert_eq!(
+        card.clients[0].problems,
+        Vec::new(),
+        "outside hooks must never be red faults on /machines"
+    );
+    assert_eq!(card.clients[0].class, "ok");
+
+    // /hooks#outside shows only remote machines' outside hooks (not hub's own report).
+    let remote = crate::views::remote_outside_hooks("hub", &list);
+    assert_eq!(remote.len(), 2);
+    assert!(remote.iter().all(|r| r.machine == "laptop"));
+    assert!(remote.iter().all(|r| !r.command.contains("sk-proj-")));
+
+    // Home -> To review routes remote outside hooks to /hooks#outside.
+    let home = overview(
+        &snap,
+        &["laptop".to_owned()],
+        &Err(String::new()),
+        false,
+        "hub",
+        &list,
+        &[],
+        &crate::proposal_review::PendingNotes::default(),
+    );
+    assert!(
+        home.notices
+            .iter()
+            .any(|n| n.text == "2 outside hooks on laptop" && n.href == "/hooks#outside"),
+        "{:?}",
+        home.notices
+    );
 }

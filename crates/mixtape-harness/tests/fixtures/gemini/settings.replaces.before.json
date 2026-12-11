@@ -1,0 +1,57 @@
+{
+  // Set up by hand. Gemini CLI keeps these comments when it saves.
+  "general": {
+    "vimMode": true
+  },
+  "hooks": {
+    "disabled": ["catch-all-debug"],
+    "BeforeTool": [
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {
+            "name": "no-force-push",
+            "type": "command",
+            "command": "$HOME/bin/no-force-push.sh", // replaced
+            "timeout": 5000
+          }
+        ]
+      },
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/bin/no-force-push.sh",
+            "timeout": 5000
+          },
+          {
+            "type": "command",
+            "command": "$HOME/bin/keep-me.sh" // stays
+          }
+        ]
+      },
+      {
+        "matcher": "write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/bin/no-force-push.sh",
+            "timeout": 5000
+          }
+        ]
+      },
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/bin/no-force-push.sh",
+            "timeout": 30000
+          }
+        ]
+      }
+    ],
+    "AfterAgent": []
+  }
+}

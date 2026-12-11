@@ -1,0 +1,83 @@
+{
+  "post_write_code": [
+    {
+      "command": "bash ~/.gemini/hooks/keep-me.sh"
+    }
+  ],
+  "different-matcher": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/lint.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "multi-event": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/hello.sh"
+      }
+    ]
+  },
+  "safety-gate": {
+    "enabled": false,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "command": "./scripts/safety-check.sh"
+          }
+        ]
+      }
+    ]
+  },
+  "mixtape:guard": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/mixtape/store/hooks/guard/run.sh"
+          }
+        ]
+      }
+    ]
+  },
+  "mixtape:fmt": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/mixtape/store/hooks/fmt/run.sh",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  },
+  "mixtape:lint": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/mixtape/store/hooks/lint/run.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

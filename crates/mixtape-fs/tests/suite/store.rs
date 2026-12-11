@@ -802,11 +802,18 @@ fn reads_gemini_and_copilot_hooks() {
     let found: Vec<_> = gemini
         .hooks
         .iter()
-        .map(|h| (h.event.as_str(), h.matcher.as_deref(), h.command.as_str()))
+        .map(|h| {
+            (
+                h.event.as_str(),
+                h.matcher.as_deref(),
+                h.command.as_str(),
+                h.timeout,
+            )
+        })
         .collect();
     assert_eq!(
         found,
-        vec![("BeforeTool", Some("run_shell_command"), "guard.sh")]
+        vec![("BeforeTool", Some("run_shell_command"), "guard.sh", Some(5))]
     );
     let copilot = view(HarnessKind::Copilot);
     assert_eq!(copilot.hook_config.as_deref(), Some("~/.copilot/hooks"));

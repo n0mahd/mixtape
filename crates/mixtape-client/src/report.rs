@@ -1,11 +1,13 @@
 //! What each harness looks like after a pass, for the hub's Machines screen.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 use mixtape_core::distribution::{
-    HarnessReport, InstalledSkill, InstructionLink, OutsideKind, OutsideSkill,
+    HarnessReport, InstalledSkill, InstructionLink, MAX_OUTSIDE_HOOKS_PER_HARNESS,
+    OutsideHookSummary, OutsideKind, OutsideSkill, command_holds_secret, redact_hook_command,
+    sanitize_outside_hook,
 };
 use mixtape_core::kernel::HarnessKind;
 use mixtape_fs::Sources;
@@ -113,7 +115,9 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
         projects: Vec::new(),
     };
     let layouts = mixtape_harness::layouts();
-    mixtape_fs::scan_harnesses(&sources)
+    let views = mixtape_fs::scan_harnesses(&sources);
+    let outside_hooks = outside_hooks_by_harness(&sources, &views);
+    views
         .into_iter()
         .zip(layouts)
         .map(|(view, layout)| {
@@ -142,6 +146,7 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
                 None => "none",
             };
             let mcp_names = managed_mcp(view.kind, home);
+            let hooks_outside = outside_hooks.get(&view.kind).cloned().unwrap_or_default();
             HarnessReport {
                 kind: view.kind,
                 present: view.present,
@@ -152,6 +157,7 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
                 hooks_managed: layout.hook_config.map_or(0, |c| {
                     managed_hooks(view.kind, &hook_file(view.kind, &home.join(c)))
                 }),
+                hooks_outside,
                 agents_from_mixtape: layout
                     .agent_dirs
                     .iter()
@@ -166,6 +172,44 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
             }
         })
         .collect()
+}
+
+/// Compact, secret-masked summaries of non-kept outside hooks discovered by
+/// `mixtape_fs::outside::scan`, grouped by harness and bounded per harness.
+fn outside_hooks_by_harness(
+    sources: &Sources,
+    views: &[mixtape_core::distribution::HarnessView],
+) -> BTreeMap<HarnessKind, Vec<OutsideHookSummary>> {
+    let catalog = mixtape_fs::load_catalog(sources);
+    let outside = mixtape_fs::outside::scan(
+        sources,
+        &catalog,
+        views,
+        &mixtape_fs::outside::Rules::default(),
+    );
+    let mut by_kind: BTreeMap<HarnessKind, Vec<OutsideHookSummary>> = BTreeMap::new();
+    for h in outside.hooks.into_iter().filter(|h| !h.kept) {
+        let list = by_kind.entry(h.kind).or_default();
+        if list.len() >= MAX_OUTSIDE_HOOKS_PER_HARNESS {
+            continue;
+        }
+        let blocked = h.blocked().or_else(|| {
+            command_holds_secret(&h.command).then(|| {
+                "Holds what looks like a secret; secrets never go in git. Move it to an environment variable first"
+                    .to_owned()
+            })
+        });
+        list.push(sanitize_outside_hook(OutsideHookSummary {
+            key: h.key,
+            event: h.event,
+            matcher: h.matcher,
+            command: redact_hook_command(&h.command),
+            config: h.config,
+            name: h.name,
+            blocked,
+        }));
+    }
+    by_kind
 }
 
 /// At most this many outside skills are reported (and fingerprinted) per pass.

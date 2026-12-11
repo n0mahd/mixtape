@@ -1855,10 +1855,11 @@ mod tests {
             "shell row must omit resizable so sidebar drag-resize works"
         );
 
-        assert_herdr_builtin_look_nodes_and_mod(&layout, options);
+        assert_herdr_builtin_look_nodes(&layout, options);
+        assert_herdr_builtin_look_mod();
     }
 
-    fn assert_herdr_builtin_look_nodes_and_mod(layout: &Value, options: &Map<String, Value>) {
+    fn assert_herdr_builtin_look_nodes(layout: &Value, options: &Map<String, Value>) {
         for (node_id, expected_part) in [
             ("brand-trim", "trim"),
             ("sidebar-top", "top"),
@@ -1877,15 +1878,23 @@ mod tests {
         }
         let trim = find_layout_node(layout, "brand-trim").expect("brand-trim node");
         assert_eq!(trim["size"]["px"], 3);
+        assert_eq!(layout["background"], "canvas");
+
+        let sidebar = find_layout_node(layout, "sidebar").expect("sidebar node");
+        assert_eq!(sidebar["background"], "chrome");
+
+        let work = find_layout_node(layout, "work").expect("work node");
+        assert_eq!(work["background"], "canvas");
 
         let main = find_layout_node(layout, "main").expect("main node");
-        assert_eq!(main["background"], "chrome");
+        assert_eq!(main["background"], "canvas");
         assert_eq!(main["content"]["pane"]["gap"], 8);
+        assert_eq!(main["content"]["pane"]["veil"], 0);
         assert_eq!(
             main["content"]["pane"]["corners"]["radii"],
             json!([8, 8, 8, 8])
         );
-        assert_eq!(main["content"]["pane"]["corners"]["outside"], "chrome");
+        assert_eq!(main["content"]["pane"]["corners"]["outside"], "canvas");
         assert_eq!(
             main["content"]["pane"]["header"]["content"]["mod"],
             HERDR_LAYOUT_NAME
@@ -1897,7 +1906,7 @@ mod tests {
         assert_eq!(main["content"]["pane"]["header"]["height"], 34);
 
         let sheet = find_layout_node(layout, "sheet").expect("sheet node");
-        assert_eq!(sheet["background"], "chrome");
+        assert_eq!(sheet["background"], "canvas");
         assert_eq!(sheet["gap"], 8);
         assert!(
             sheet.get("corners").is_none()
@@ -1908,24 +1917,41 @@ mod tests {
         );
 
         let panel = find_layout_node(layout, "panel").expect("panel node");
+        assert_eq!(panel["background"], "surface");
         assert_eq!(panel["corners"]["radii"], json!([8, 8, 8, 8]));
-        assert_eq!(panel["corners"]["outside"], "chrome");
+        assert_eq!(panel["corners"]["outside"], "canvas");
 
         assert_eq!(
             options["pane_gaps"]["set"]["off"]["sheet"]["corners"]["radii"],
             json!([8, 8, 8, 8])
         );
+        assert_eq!(
+            options["pane_gaps"]["set"]["off"]["sheet"]["corners"]["outside"],
+            "canvas"
+        );
+        assert_eq!(
+            options["pane_gaps"]["set"]["off"]["panel"]["background"],
+            "surface"
+        );
         for gap in ["4", "8", "12"] {
+            let set = &options["pane_gaps"]["set"][gap];
+            assert_eq!(set["sheet"]["background"], "canvas");
+            assert_eq!(set["main"]["background"], "canvas");
             assert_eq!(
-                options["pane_gaps"]["set"][gap]["main"]["content"]["pane"]["corners"]["radii"],
+                set["main"]["content"]["pane"]["corners"]["radii"],
                 json!([8, 8, 8, 8])
             );
             assert_eq!(
-                options["pane_gaps"]["set"][gap]["panel"]["corners"]["radii"],
-                json!([8, 8, 8, 8])
+                set["main"]["content"]["pane"]["corners"]["outside"],
+                "canvas"
             );
+            assert_eq!(set["panel"]["background"], "surface");
+            assert_eq!(set["panel"]["corners"]["radii"], json!([8, 8, 8, 8]));
+            assert_eq!(set["panel"]["corners"]["outside"], "canvas");
         }
+    }
 
+    fn assert_herdr_builtin_look_mod() {
         let manifest: Value =
             serde_json::from_str(HERDR_MOD_MANIFEST_JSON).expect("valid mod.json");
         assert_eq!(manifest["id"], "mixtape");
@@ -1973,6 +1999,96 @@ mod tests {
         assert!(
             HERDR_MOD_TABS_JS.contains("image(iconPath).w(14).h(14).flex_none()"),
             "tabs.js panelSegment must use image() for multi-color icons"
+        );
+    }
+
+    #[test]
+    fn herdr_matte_texture_parity_forbids_glass_sheen_checkerboard_and_veil() {
+        let overlay_main_js = crate::herdr_overlay::HERDR_OVERLAY_MAIN_JS;
+        let js_sources = [
+            ("mods/mixtape/main.js", HERDR_MOD_MAIN_JS),
+            ("mods/mixtape/kit.js", HERDR_MOD_KIT_JS),
+            ("mods/mixtape/sidebar.js", HERDR_MOD_SIDEBAR_JS),
+            ("mods/mixtape/side.js", HERDR_MOD_SIDE_JS),
+            ("mods/mixtape/tabs.js", HERDR_MOD_TABS_JS),
+            ("mods/mixtape/pane.js", HERDR_MOD_PANE_JS),
+            ("mods/mixtape-overlay/main.js", overlay_main_js),
+        ];
+
+        for (name, src) in js_sources {
+            for forbidden in [
+                "Background.checkerboard",
+                "keySheenTop",
+                "keySheenBot",
+                "washTop",
+                "washBot",
+                "keyFoot",
+                "wellLip",
+                "shadow_xs",
+            ] {
+                assert!(
+                    !src.contains(forbidden),
+                    "{name} must not contain glass/grain artifact `{forbidden}`"
+                );
+            }
+            assert_eq!(
+                src.matches("Background.linear_gradient").count(),
+                src.matches(".color_space(\"srgb\")").count(),
+                "{name} must use sRGB color_space on every Background.linear_gradient"
+            );
+        }
+
+        // Layout must never dim inactive panes with a frosted 0.15 veil.
+        assert!(
+            !HERDR_LAYOUT_JSON.contains("\"veil\": 0.15"),
+            "layouts/mixtape.json must not apply frosted pane veil 0.15"
+        );
+        let layout: Value = serde_json::from_str(HERDR_LAYOUT_JSON).expect("valid layout JSON");
+        let main = find_layout_node(&layout, "main").expect("main node");
+        let veil = main["content"]["pane"]["veil"].as_f64().unwrap_or(0.0);
+        assert!(
+            veil == 0.0,
+            "layouts/mixtape.json pane veil must be 0, got {veil}"
+        );
+
+        // mixtape-light.json top-level background must be #FFFFFF so #FAF7F0 pane headers separate cleanly.
+        let light: Value = serde_json::from_str(HERDR_LIGHT_JSON).expect("valid light theme JSON");
+        assert_eq!(
+            light["background"], "#FFFFFF",
+            "mixtape-light.json top-level background must be #FFFFFF"
+        );
+
+        // Overlay must ground itself on t?.canvas (#F5F2EB / #0D0C10), never t?.background.
+        assert!(
+            overlay_main_js.contains("ground: t?.canvas ?? \"#0D0C10\"")
+                && overlay_main_js.contains("ground: t?.canvas ?? \"#F5F2EB\""),
+            "herdr-overlay/main.js must use t?.canvas for ground in both dark and light themes"
+        );
+
+        // Tab strip must sit seamlessly on P.ground (#F5F2EB / #0D0C10), not P.plate.
+        assert!(
+            HERDR_MOD_TABS_JS.contains(".bg(P.ground)"),
+            "tabs.js must paint tab strip in P.ground to match canvas workspace stage"
+        );
+
+        // Keycap outer wrap owns id/click/stop_propagation so the 2px skirt is clickable
+        // and never leaks clicks; face keeps its own state id for hover/active styling.
+        for (name, src) in [
+            ("mods/mixtape/kit.js", HERDR_MOD_KIT_JS),
+            ("mods/mixtape-overlay/main.js", overlay_main_js),
+        ] {
+            assert!(
+                src.contains("let wrap = div()\n    .id(id)")
+                    && src.contains(".id(`${id}-face`)")
+                    && src.contains("wrap = wrap.on_click("),
+                "{name} keycap() must bind id/on_click on outer wrap and give face `${{id}}-face`"
+            );
+        }
+
+        // Danger keycaps must keep red contrast when pressed (.active) on light & dark themes.
+        assert!(
+            HERDR_MOD_KIT_JS.contains("opts.danger ? P.dangerHover : P.keyActive"),
+            "kit.js keycap() must keep dangerHover background in .active() for danger buttons"
         );
     }
 
