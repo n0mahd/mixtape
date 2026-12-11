@@ -15,7 +15,10 @@ use std::collections::BTreeSet;
 use mixtape_core::catalog::HookEvent;
 use serde_json::{Map, Value};
 
-use super::{ManagedHook, command_for, handler_name, handler_with_timeout, matcher_group};
+use super::{
+    ManagedHook, command_for, handler_name, handler_with_timeout, matcher_group,
+    normalize_timeout_secs,
+};
 use crate::change::{Change, FormatError, shape};
 use crate::jsonc::{
     self, Member, NewMember, Object, child_object, finish_blank_or_bare, indent_unit,
@@ -97,15 +100,18 @@ impl Wanted<'_> {
         let kind_ok = handler
             .get("type")
             .is_none_or(|t| t.as_str() == Some("command"));
-        let timeout_ok = handler
-            .get("timeout")
-            .and_then(Value::as_u64)
-            .map(|ms| ms.div_ceil(1000))
-            == self.hook.timeout.map(u64::from);
+        let timeout_ok = match handler.get("timeout") {
+            None => self.hook.timeout.is_none(),
+            Some(v) => v
+                .as_u64()
+                .is_some_and(|ms| normalize_timeout_secs(ms.div_ceil(1000)) == self.hook.timeout),
+        };
+        let raw_matcher = self.hook.matcher.as_deref().filter(|m| !m.is_empty());
+        let matcher_ok = matcher == self.gemini_matcher.as_deref() || matcher == raw_matcher;
         kind_ok
             && handler.get("command").and_then(Value::as_str) == Some(command)
             && timeout_ok
-            && matcher == self.gemini_matcher.as_deref()
+            && matcher_ok
     }
 }
 

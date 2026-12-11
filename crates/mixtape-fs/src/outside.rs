@@ -423,6 +423,11 @@ impl OutsideHook {
         if let HookOwner::Tool(t) = &self.owner {
             return Some(format!("Added by {t}"));
         }
+        if let Some(project) = self.project() {
+            return Some(format!(
+                "Belongs to project {project}; project hooks stay in their repo"
+            ));
+        }
         let Some(event) = self.mixtape_event else {
             return Some(format!("Mixtape has no {} event", self.event));
         };
@@ -459,8 +464,7 @@ impl OutsideHook {
     /// config (`"<project>:<rel>"`), or `None` for global home configs.
     #[must_use]
     pub fn project(&self) -> Option<&str> {
-        let (project, rel) = self.config.split_once(':')?;
-        (rel.starts_with('.') && Slug::new(project).is_ok()).then_some(project)
+        project_of_config(&self.config)
     }
 
     /// Post-import manual cleanup hint when Mixtape doesn't remove the original entry
@@ -471,38 +475,42 @@ impl OutsideHook {
     /// `replaces`.
     #[must_use]
     pub fn cleanup_notice(&self) -> Option<String> {
-        let is_json_file = Path::new(&self.config)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-        match self.kind {
-            HarnessKind::Grok => Some(if is_json_file {
-                format!(
-                    "Remove {} after syncing so it doesn't run twice",
-                    self.config
-                )
-            } else {
-                "Remove the original file in ~/.grok/hooks/ after syncing so it doesn't run twice"
-                    .to_owned()
-            }),
-            HarnessKind::Copilot => Some(if is_json_file {
-                format!(
-                    "Remove {} after syncing so it doesn't run twice",
-                    self.config
-                )
-            } else {
-                "Remove the original file in ~/.copilot/hooks/ after syncing so it doesn't run twice"
-                    .to_owned()
-            }),
-            HarnessKind::ClaudeCode if self.config != "~/.claude/settings.json" => Some(format!(
-                "Remove the original entry in {} after syncing so it doesn't run twice",
-                self.config
-            )),
-            HarnessKind::Codex if self.config != "~/.codex/hooks.json" => Some(format!(
-                "Remove the original entry in {} after syncing so it doesn't run twice",
-                self.config
-            )),
-            _ => None,
-        }
+        cleanup_notice_for(self.kind, &self.config)
+    }
+}
+
+fn project_of_config(config: &str) -> Option<&str> {
+    let (project, rel) = config.split_once(':')?;
+    (rel.starts_with('.') && Slug::new(project).is_ok()).then_some(project)
+}
+
+fn cleanup_notice_for(kind: HarnessKind, config: &str) -> Option<String> {
+    let is_json_file = Path::new(config)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    match kind {
+        HarnessKind::Grok => Some(if is_json_file {
+            format!("Remove {config} after syncing so it doesn't run twice")
+        } else {
+            "Remove the original file in ~/.grok/hooks/ after syncing so it doesn't run twice"
+                .to_owned()
+        }),
+        HarnessKind::Copilot => Some(if is_json_file {
+            format!("Remove {config} after syncing so it doesn't run twice")
+        } else {
+            "Remove the original file in ~/.copilot/hooks/ after syncing so it doesn't run twice"
+                .to_owned()
+        }),
+        HarnessKind::ClaudeCode if config != "~/.claude/settings.json" => Some(format!(
+            "Remove the original entry in {config} after syncing so it doesn't run twice"
+        )),
+        HarnessKind::Codex if config != "~/.codex/hooks.json" => Some(format!(
+            "Remove the original entry in {config} after syncing so it doesn't run twice"
+        )),
+        _ if project_of_config(config).is_some() => Some(format!(
+            "Remove the original entry in {config} after syncing so it doesn't run twice"
+        )),
+        _ => None,
     }
 }
 
@@ -1294,9 +1302,18 @@ fn fingerprint(parts: &[&str]) -> String {
 
 /// Whether a hand-made hook in a harness's config has already been brought into Mixtape
 /// (a Mixtape hook's `replaces` matches it, waiting for mxtp to swap the entry).
-fn already_in_mixtape(catalog: &Catalog, kind: HarnessKind, f: &FoundHook) -> bool {
+///
+/// Project-scoped configs and files that mxtp doesn't auto-rewrite (`settings.local.json`,
+/// Grok, Copilot) are never suppressed by a Global `replaces` entry.
+fn already_in_mixtape(catalog: &Catalog, kind: HarnessKind, config: &str, f: &FoundHook) -> bool {
+    if project_of_config(config).is_some() || cleanup_notice_for(kind, config).is_some() {
+        return false;
+    }
     let event = mixtape_event(&f.event);
     let matcher = f.matcher.as_deref().filter(|m| !m.is_empty());
+    let found_timeout = f
+        .timeout
+        .and_then(mixtape_harness::hooks::normalize_timeout_secs);
     catalog.hooks.iter().any(|h| {
         let manifest_matcher = h.manifest.matcher.as_deref().filter(|m| !m.is_empty());
         let matcher_ok = manifest_matcher == matcher
@@ -1309,7 +1326,7 @@ fn already_in_mixtape(catalog: &Catalog, kind: HarnessKind, f: &FoundHook) -> bo
             && h.manifest.replaces.as_deref() == Some(f.command.as_str())
             && Some(h.manifest.event) == event
             && matcher_ok
-            && h.manifest.timeout.map(u64::from) == f.timeout
+            && h.manifest.timeout == found_timeout
             && h.manifest
                 .harnesses
                 .as_ref()
@@ -1330,7 +1347,7 @@ fn push_outside_hooks(
         let owner = hook_owner(&ctx.sources.home, ctx.rules, &f.command);
         if matches!(owner, HookOwner::Mixtape(_))
             || f.command.trim().is_empty()
-            || already_in_mixtape(catalog, kind, f)
+            || already_in_mixtape(catalog, kind, config, f)
         {
             continue;
         }
@@ -1660,8 +1677,9 @@ pub const HOOK_SCRIPT: &str = "run.sh";
 
 /// `hook.toml` for an imported hook (decision 0011): its event in Mixtape's words, matcher
 /// and timeout carried, limited to the agent it came from, `replaces` naming the
-/// hand-made entry so mxtp's managed one takes its place, and limited to `machine` (the
-/// hub's) when its command names something that can't be carried.
+/// hand-made entry when mxtp auto-removes it (omitted whenever [`OutsideHook::cleanup_notice`]
+/// is `Some`, so mxtp never deletes an unrelated hand-made global entry), and limited to
+/// `machine` (the hub's) when its command names something that can't be carried.
 ///
 /// # Errors
 /// The hook's event has no Mixtape name, or the file wouldn't read back as a manifest.
@@ -1683,15 +1701,16 @@ pub fn hook_manifest(hook: &OutsideHook, machine: &str) -> Result<String, String
         let _ = writeln!(text, "matcher = {}", q(m));
     }
     let _ = writeln!(text, "run = \"{HOOK_SCRIPT}\"");
-    if let Some(t) = hook.timeout.and_then(|t| u32::try_from(t).ok()) {
+    if let Some(t) = hook
+        .timeout
+        .and_then(mixtape_harness::hooks::normalize_timeout_secs)
+    {
         let _ = writeln!(text, "timeout = {t}");
     }
-    let _ = writeln!(
-        text,
-        "harnesses = [\"{}\"]\nreplaces = {}",
-        hook.kind.id(),
-        q(&hook.command)
-    );
+    let _ = writeln!(text, "harnesses = [\"{}\"]", hook.kind.id());
+    if hook.cleanup_notice().is_none() {
+        let _ = writeln!(text, "replaces = {}", q(&hook.command));
+    }
     if hook.carry.machine_only.is_some() {
         text.push_str(&machines_line(machine));
     }
@@ -1906,12 +1925,41 @@ mod tests {
         proj.kind = HarnessKind::ClaudeCode;
         proj.config = "shop:.claude/settings.json".into();
         assert_eq!(proj.project(), Some("shop"));
-        assert_eq!(proj.blocked(), None);
+        assert_eq!(
+            proj.blocked().as_deref(),
+            Some("Belongs to project shop; project hooks stay in their repo")
+        );
         assert!(
             proj.cleanup_notice()
                 .as_deref()
                 .is_some_and(|n| n.contains("shop:.claude/settings.json"))
         );
+
+        // cleanup_notice().is_some() omits `replaces` in hook_manifest so mxtp never deletes
+        // an unrelated hand-made global entry.
+        for non_replaced in [&grok, &copilot, &proj] {
+            let m: HookManifest =
+                toml::from_str(&hook_manifest(non_replaced, "box").unwrap()).unwrap();
+            assert_eq!(m.replaces, None, "{}", non_replaced.config);
+        }
+        let mut local = found("echo local", "PreToolUse");
+        local.config = "~/.claude/settings.local.json".into();
+        let local_m: HookManifest = toml::from_str(&hook_manifest(&local, "box").unwrap()).unwrap();
+        assert_eq!(local_m.replaces, None);
+
+        // Zero and > u32::MAX timeouts normalize to None and never emit invalid `timeout = 0`.
+        for bad_timeout in [Some(0), Some(u64::from(u32::MAX) + 1), Some(u64::MAX)] {
+            let mut h = found("echo hi", "Stop");
+            h.matcher = None;
+            h.timeout = bad_timeout;
+            let text = hook_manifest(&h, "box").unwrap();
+            let m: HookManifest = toml::from_str(&text).unwrap();
+            assert_eq!(m.timeout, None, "timeout {bad_timeout:?}");
+            assert!(
+                crate::hook_files::manifest_text(&crate::hook_files::Fields::of(&m)).is_ok(),
+                "manifest_text must accept normalized timeout {bad_timeout:?}: {text}"
+            );
+        }
     }
 
     #[test]

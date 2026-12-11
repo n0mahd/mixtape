@@ -57,6 +57,18 @@ pub struct ManagedHook {
     pub replaces: Option<String>,
 }
 
+/// Normalizes a hook timeout in seconds to the positive `u32` range Mixtape stores in
+/// `hook.toml` (`1..=u32::MAX`). Zero and values above `u32::MAX` normalize to `None` so
+/// discovery, manifests, `already_in_mixtape`, and `replaces` matching stay consistent.
+#[must_use]
+pub fn normalize_timeout_secs(secs: u64) -> Option<u32> {
+    if secs == 0 {
+        None
+    } else {
+        u32::try_from(secs).ok()
+    }
+}
+
 /// What follows the command in a handler Mixtape wrote: a shell comment, so the harness
 /// runs the command unchanged.
 pub const MARKER: &str = " # mixtape:";

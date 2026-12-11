@@ -39,7 +39,7 @@ pub fn scan_harnesses(sources: &Sources) -> Vec<HarnessView> {
                 hook_config: layout.hook_config.map(|c| sources.display(&home.join(c))),
                 hooks: layout
                     .hook_config
-                    .map_or_else(Vec::new, |c| read_hooks(layout.kind, &home.join(c))),
+                    .map_or_else(Vec::new, |c| read_hooks(home, layout.kind, &home.join(c))),
             }
         })
         .collect()
@@ -211,8 +211,8 @@ fn imports(sources: &Sources, text: &str, stores: &[PathBuf]) -> bool {
 ///   (`{"pre_run_command": [...]}`, `{"PreToolUse": [...]}`) and/or top-level named hook
 ///   objects (`{"lint-checker": {"PostToolUse": [...]}}`); Mixtape's own `mixtape:*` entries
 ///   are skipped.
-fn read_hooks(kind: HarnessKind, config: &Path) -> Vec<FoundHook> {
-    if config.is_dir() {
+fn read_hooks(home: &Path, kind: HarnessKind, config: &Path) -> Vec<FoundHook> {
+    if matches!(check_no_symlinks_along(home, config, true), Ok(true)) {
         let mut files: Vec<PathBuf> = fs::read_dir(config)
             .into_iter()
             .flatten()
@@ -221,20 +221,12 @@ fn read_hooks(kind: HarnessKind, config: &Path) -> Vec<FoundHook> {
             .filter(|p| p.extension().is_some_and(|x| x == "json"))
             .collect();
         files.sort();
-        return files.iter().flat_map(|f| read_hook_file(kind, f)).collect();
+        return files
+            .iter()
+            .flat_map(|f| read_hook_file_bounded(home, kind, f))
+            .collect();
     }
-    read_hook_file(kind, config)
-}
-
-fn read_hook_file(kind: HarnessKind, config: &Path) -> Vec<FoundHook> {
-    let too_big = fs::metadata(config).map_or(true, |m| !m.is_file() || m.len() > MAX_CONFIG_BYTES);
-    if too_big {
-        return Vec::new();
-    }
-    let Ok(text) = fs::read_to_string(config) else {
-        return Vec::new();
-    };
-    parse_hooks_json(kind, &text)
+    read_hook_file_bounded(home, kind, config)
 }
 
 /// Read-only hook file scan bounded inside `anchor`: refuses any symlink along
@@ -328,12 +320,16 @@ fn collect_event_hooks(
                 .get("timeout")
                 .or_else(|| hook.get("timeoutSec"))
                 .and_then(Value::as_u64);
-            // Gemini CLI stores hook timeouts in milliseconds; normalize to seconds so
-            // display, hook.toml manifests, and `replaces` matching share one unit.
-            let timeout = match kind {
-                HarnessKind::Gemini => raw_timeout.map(|ms| ms.div_ceil(1000)),
-                _ => raw_timeout,
-            };
+            // Gemini CLI stores hook timeouts in milliseconds; normalize to seconds and drop
+            // zero or out-of-range (> u32::MAX) values so display, hook.toml manifests,
+            // `already_in_mixtape`, and `replaces` matching all agree.
+            let timeout = raw_timeout
+                .map(|raw| match kind {
+                    HarnessKind::Gemini => raw.div_ceil(1000),
+                    _ => raw,
+                })
+                .and_then(mixtape_harness::hooks::normalize_timeout_secs)
+                .map(u64::from);
             found.push(FoundHook {
                 event: event.to_owned(),
                 matcher: matcher.clone().or_else(|| matcher_of(hook)),

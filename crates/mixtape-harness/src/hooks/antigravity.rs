@@ -5,7 +5,7 @@
 use mixtape_core::catalog::HookEvent;
 use serde_json::{Map, Value};
 
-use super::{ManagedHook, handler, matcher_group, shell_quote};
+use super::{ManagedHook, handler, matcher_group, normalize_timeout_secs, shell_quote};
 use crate::change::{Change, FormatError};
 use crate::json::{finish, parse_object};
 
@@ -81,15 +81,14 @@ fn hook_replaces(hook: &ManagedHook, event_key: &str, matcher: Option<&str>, h: 
     let cmd = ["command", "bash"]
         .iter()
         .find_map(|k| h.get(*k).and_then(Value::as_str));
-    let timeout = h
-        .get("timeout")
-        .or_else(|| h.get("timeoutSec"))
-        .and_then(Value::as_u64);
+    let timeout_ok = match h.get("timeout").or_else(|| h.get("timeoutSec")) {
+        None => hook.timeout.is_none(),
+        Some(v) => v
+            .as_u64()
+            .is_some_and(|secs| normalize_timeout_secs(secs) == hook.timeout),
+    };
     let hook_matcher = hook.matcher.as_deref().filter(|m| !m.is_empty());
-    kind_ok
-        && cmd == Some(command)
-        && timeout == hook.timeout.map(u64::from)
-        && matcher == hook_matcher
+    kind_ok && cmd == Some(command) && timeout_ok && matcher == hook_matcher
 }
 
 fn matching_names(

@@ -639,3 +639,299 @@ fn gemini_replaces_matches_claude_tool_name_translated_to_gemini() {
     let out = written(gemini_settings(Some(&before), &want).unwrap());
     assert_eq!(out, read("gemini/settings.replaces.after.json"));
 }
+
+#[test]
+fn gemini_replaces_matches_raw_claude_tool_matchers() {
+    let before = br#"{
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "Bash",
+        "hooks": [{"type": "command", "command": "$HOME/bin/guard-bash.sh", "timeout": 5000}]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": "Write",
+        "hooks": [{"type": "command", "command": "$HOME/bin/fmt-write.sh", "timeout": 10000}]
+      }
+    ]
+  }
+}
+"#;
+    let want = vec![
+        ManagedHook {
+            replaces: Some("$HOME/bin/guard-bash.sh".into()),
+            ..hook("guard-bash", HookEvent::PreToolUse, Some("Bash"), Some(5))
+        },
+        ManagedHook {
+            replaces: Some("$HOME/bin/fmt-write.sh".into()),
+            ..hook("fmt-write", HookEvent::PostToolUse, Some("Write"), Some(10))
+        },
+    ];
+    assert_eq!(
+        replaced_gemini_handlers(Some(before), &want),
+        ["guard-bash", "fmt-write"]
+    );
+    let out = written(gemini_settings(Some(before), &want).unwrap());
+    let text = gemini_text(&out);
+    assert!(!text.contains("$HOME/bin/guard-bash.sh"), "{text}");
+    assert!(!text.contains("$HOME/bin/fmt-write.sh"), "{text}");
+    assert!(
+        text.contains("\"matcher\": \"run_shell_command\""),
+        "{text}"
+    );
+    assert!(text.contains("\"matcher\": \"write_file\""), "{text}");
+    assert!(text.contains("# mixtape:guard-bash"), "{text}");
+    assert!(text.contains("# mixtape:fmt-write"), "{text}");
+    assert_eq!(
+        gemini_settings(Some(&out), &want).unwrap(),
+        Change::Unchanged
+    );
+    assert_eq!(
+        replaced_gemini_handlers(Some(&out), &want),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn gemini_replaces_timeout_edge_cases() {
+    let before = format!(
+        r#"{{
+  "hooks": {{
+    "BeforeTool": [
+      {{
+        "matcher": "run_shell_command",
+        "hooks": [
+          {{"type": "command", "command": "cmd-zero", "timeout": 0}},
+          {{"type": "command", "command": "cmd-subsec", "timeout": 500}},
+          {{"type": "command", "command": "cmd-neg", "timeout": -5000}},
+          {{"type": "command", "command": "cmd-float", "timeout": 5000.0}},
+          {{"type": "command", "command": "cmd-str", "timeout": "5000"}},
+          {{"type": "command", "command": "cmd-null", "timeout": null}},
+          {{"type": "command", "command": "cmd-max", "timeout": {}}}
+        ]
+      }}
+    ]
+  }}
+}}
+"#,
+        u64::MAX
+    );
+
+    let mk = |name, cmd, timeout| ManagedHook {
+        replaces: Some(str::to_owned(cmd)),
+        ..hook(name, HookEvent::PreToolUse, Some("Bash"), timeout)
+    };
+
+    // 0 and u64::MAX normalize to None; 500ms rounds up to 1s.
+    let valid = vec![
+        mk("zero", "cmd-zero", None),
+        mk("subsec", "cmd-subsec", Some(1)),
+        mk("max", "cmd-max", None),
+    ];
+    assert_eq!(
+        replaced_gemini_handlers(Some(before.as_bytes()), &valid),
+        ["zero", "subsec", "max"]
+    );
+
+    // 500ms must not match None or 2s.
+    let wrong_subsec = vec![
+        mk("subsec-none", "cmd-subsec", None),
+        mk("subsec-two", "cmd-subsec", Some(2)),
+    ];
+    assert_eq!(
+        replaced_gemini_handlers(Some(before.as_bytes()), &wrong_subsec),
+        Vec::<String>::new()
+    );
+
+    // Present non-u64 timeouts (-5000, 5000.0, "5000", null) must never match None or Some(5).
+    let non_u64 = vec![
+        mk("neg-none", "cmd-neg", None),
+        mk("float-none", "cmd-float", None),
+        mk("float-five", "cmd-float", Some(5)),
+        mk("str-none", "cmd-str", None),
+        mk("str-five", "cmd-str", Some(5)),
+        mk("null-none", "cmd-null", None),
+    ];
+    assert_eq!(
+        replaced_gemini_handlers(Some(before.as_bytes()), &non_u64),
+        Vec::<String>::new()
+    );
+
+    // Rendering with valid + non-u64 replaces removes only zero, subsec, and max, leaving the
+    // non-u64 hand-made entries untouched.
+    let mut all = valid;
+    all.extend(non_u64);
+    let out = written(gemini_settings(Some(before.as_bytes()), &all).unwrap());
+    let text = gemini_text(&out);
+    for removed in ["cmd-zero", "cmd-subsec", "cmd-max"] {
+        assert!(
+            !text.contains(removed),
+            "{removed} should be removed: {text}"
+        );
+    }
+    for kept in ["cmd-neg", "cmd-float", "cmd-str", "cmd-null"] {
+        assert!(text.contains(kept), "{kept} should stay untouched: {text}");
+    }
+    assert_eq!(
+        gemini_settings(Some(&out), &all).unwrap(),
+        Change::Unchanged
+    );
+}
+
+#[test]
+fn antigravity_replaces_timeout_edge_cases() {
+    let over_u32 = u64::from(u32::MAX) + 1;
+    let before = format!(
+        r#"{{
+  "pre_run_command": [
+    {{"command": "ag-zero", "timeout": 0}},
+    {{"command": "ag-over", "timeout": {over_u32}}},
+    {{"command": "ag-max", "timeoutSec": {}}},
+    {{"command": "ag-neg", "timeout": -10}},
+    {{"command": "ag-float", "timeout": 10.0}},
+    {{"command": "ag-str", "timeout": "10"}},
+    {{"command": "ag-null", "timeout": null}},
+    {{"command": "ag-sec-neg", "timeoutSec": -5}},
+    {{"command": "ag-sec-str", "timeoutSec": "5"}}
+  ]
+}}
+"#,
+        u64::MAX
+    );
+
+    let want = vec![
+        ManagedHook {
+            replaces: Some("ag-zero".into()),
+            ..hook("ag-zero", HookEvent::PreToolUse, None, None)
+        },
+        ManagedHook {
+            replaces: Some("ag-over".into()),
+            ..hook("ag-over", HookEvent::PreToolUse, None, None)
+        },
+        ManagedHook {
+            replaces: Some("ag-max".into()),
+            ..hook("ag-max", HookEvent::PreToolUse, None, None)
+        },
+        ManagedHook {
+            replaces: Some("ag-neg".into()),
+            ..hook("ag-neg", HookEvent::PreToolUse, None, None)
+        },
+        ManagedHook {
+            replaces: Some("ag-float".into()),
+            ..hook("ag-float", HookEvent::PreToolUse, None, None)
+        },
+        ManagedHook {
+            replaces: Some("ag-str".into()),
+            ..hook("ag-str", HookEvent::PreToolUse, None, None)
+        },
+        ManagedHook {
+            replaces: Some("ag-null".into()),
+            ..hook("ag-null", HookEvent::PreToolUse, None, None)
+        },
+        ManagedHook {
+            replaces: Some("ag-sec-neg".into()),
+            ..hook("ag-sec-neg", HookEvent::PreToolUse, None, None)
+        },
+        ManagedHook {
+            replaces: Some("ag-sec-str".into()),
+            ..hook("ag-sec-str", HookEvent::PreToolUse, None, None)
+        },
+    ];
+
+    assert_eq!(
+        replaced_antigravity_handlers(Some(before.as_bytes()), &want),
+        ["ag-zero", "ag-over", "ag-max"]
+    );
+    let out = written(antigravity_hooks(Some(before.as_bytes()), &want).unwrap());
+    let v = json(&out);
+    let remaining: Vec<&str> = v["pre_run_command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get("command").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        remaining,
+        [
+            "ag-neg",
+            "ag-float",
+            "ag-str",
+            "ag-null",
+            "ag-sec-neg",
+            "ag-sec-str"
+        ]
+    );
+    assert_eq!(
+        antigravity_hooks(Some(&out), &want).unwrap(),
+        Change::Unchanged
+    );
+}
+
+#[test]
+fn antigravity_nested_hooks_replaces_and_malformed_shapes() {
+    // Nested `{"hooks": {"pre_run_command": [...]}}` with sibling event and malformed entries.
+    let before = br#"{
+  "hooks": {
+    "pre_run_command": [
+      42,
+      "not-an-object",
+      null,
+      {"type": 123, "command": "python3 ~/guard.py"},
+      {"type": true, "command": "python3 ~/guard.py"},
+      {"command": "python3 ~/guard.py"}
+    ],
+    "post_write_code": [
+      {"command": "echo keep-post"}
+    ]
+  }
+}
+"#;
+    let guard = ManagedHook {
+        replaces: Some("python3 ~/guard.py".into()),
+        ..hook("guard", HookEvent::PreToolUse, None, None)
+    };
+    assert_eq!(
+        replaced_antigravity_handlers(Some(before), std::slice::from_ref(&guard)),
+        ["guard"]
+    );
+    let out = written(antigravity_hooks(Some(before), std::slice::from_ref(&guard)).unwrap());
+    let v = json(&out);
+    // Only the valid entry was replaced; malformed non-object / non-string-type items stay.
+    let pre = v["hooks"]["pre_run_command"].as_array().unwrap();
+    assert_eq!(pre.len(), 5, "{pre:?}");
+    assert_eq!(pre[0], 42);
+    assert_eq!(pre[1], "not-an-object");
+    assert_eq!(pre[2], Value::Null);
+    assert_eq!(pre[3]["type"], 123);
+    assert_eq!(pre[4]["type"], true);
+    assert_eq!(
+        v["hooks"]["post_write_code"][0]["command"],
+        "echo keep-post"
+    );
+    assert!(v.get("mixtape:guard").is_some());
+    assert_eq!(
+        antigravity_hooks(Some(&out), std::slice::from_ref(&guard)).unwrap(),
+        Change::Unchanged
+    );
+
+    // When `{"hooks": {"pre_run_command": [...]}}` holds only the replaced entry, the empty
+    // event array and wrapper `hooks` object are both dropped cleanly.
+    let nested_only = br#"{"hooks":{"pre_run_command":[{"command":"python3 ~/guard.py"}]}}"#;
+    let out_only =
+        written(antigravity_hooks(Some(nested_only), std::slice::from_ref(&guard)).unwrap());
+    let v_only = json(&out_only);
+    assert!(v_only.get("hooks").is_none(), "{v_only:?}");
+    assert!(v_only.get("mixtape:guard").is_some());
+
+    // Array root is rejected by antigravity_hooks and yields empty replaced_antigravity_handlers.
+    assert!(matches!(
+        antigravity_hooks(Some(b"[]"), std::slice::from_ref(&guard)),
+        Err(FormatError::UnexpectedShape { .. })
+    ));
+    assert_eq!(
+        replaced_antigravity_handlers(Some(b"[]"), &[guard]),
+        Vec::<String>::new()
+    );
+}
