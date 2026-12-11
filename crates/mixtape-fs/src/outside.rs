@@ -423,9 +423,9 @@ impl OutsideHook {
         if let HookOwner::Tool(t) = &self.owner {
             return Some(format!("Added by {t}"));
         }
-        if self.mixtape_event.is_none() {
+        let Some(event) = self.mixtape_event else {
             return Some(format!("Mixtape has no {} event", self.event));
-        }
+        };
         if mixtape_core::catalog::secret::mask_secrets(&self.command) != self.command {
             return Some(
                 "Holds what looks like a secret; secrets never go in git. Move it to an environment variable first"
@@ -433,19 +433,75 @@ impl OutsideHook {
             );
         }
         match self.kind {
-            HarnessKind::ClaudeCode | HarnessKind::Codex => None,
-            HarnessKind::Grok | HarnessKind::Copilot => Some(format!(
-                "{} keeps Mixtape's hooks in a file of their own, so this one would still run",
-                self.kind.display_name()
-            )),
-            HarnessKind::Gemini => Some(
-                "Mixtape writes Gemini CLI's hooks but doesn't take over a hand-made one yet"
-                    .to_owned(),
-            ),
+            HarnessKind::ClaudeCode
+            | HarnessKind::Codex
+            | HarnessKind::Gemini
+            | HarnessKind::Grok
+            | HarnessKind::Copilot => None,
+            HarnessKind::Antigravity => {
+                if mixtape_harness::hooks::antigravity_event(event).is_some() {
+                    None
+                } else {
+                    Some(format!(
+                        "Mixtape doesn't write {} hooks for Antigravity yet",
+                        self.event
+                    ))
+                }
+            }
             other => Some(format!(
                 "Mixtape doesn't write {}'s hooks yet",
                 other.display_name()
             )),
+        }
+    }
+
+    /// The registered project slug this hook came from when discovered in a project repo's
+    /// config (`"<project>:<rel>"`), or `None` for global home configs.
+    #[must_use]
+    pub fn project(&self) -> Option<&str> {
+        let (project, rel) = self.config.split_once(':')?;
+        (rel.starts_with('.') && Slug::new(project).is_ok()).then_some(project)
+    }
+
+    /// Post-import manual cleanup hint when Mixtape doesn't remove the original entry
+    /// automatically on sync (non-destructive, like `mcp-duplicate`): Grok Build and
+    /// Copilot CLI keep Mixtape's hooks in `mixtape.json` beside the owner's files, and
+    /// `~/.claude/settings.local.json` or project hook files are never rewritten for global
+    /// hooks. Returns `None` when `mxtp run` removes the original automatically via
+    /// `replaces`.
+    #[must_use]
+    pub fn cleanup_notice(&self) -> Option<String> {
+        let is_json_file = Path::new(&self.config)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        match self.kind {
+            HarnessKind::Grok => Some(if is_json_file {
+                format!(
+                    "Remove {} after syncing so it doesn't run twice",
+                    self.config
+                )
+            } else {
+                "Remove the original file in ~/.grok/hooks/ after syncing so it doesn't run twice"
+                    .to_owned()
+            }),
+            HarnessKind::Copilot => Some(if is_json_file {
+                format!(
+                    "Remove {} after syncing so it doesn't run twice",
+                    self.config
+                )
+            } else {
+                "Remove the original file in ~/.copilot/hooks/ after syncing so it doesn't run twice"
+                    .to_owned()
+            }),
+            HarnessKind::ClaudeCode if self.config != "~/.claude/settings.json" => Some(format!(
+                "Remove the original entry in {} after syncing so it doesn't run twice",
+                self.config
+            )),
+            HarnessKind::Codex if self.config != "~/.codex/hooks.json" => Some(format!(
+                "Remove the original entry in {} after syncing so it doesn't run twice",
+                self.config
+            )),
+            _ => None,
         }
     }
 }
@@ -1130,9 +1186,13 @@ fn built_in(ctx: &Ctx, out: &mut Outside) {
 
 // ---------------------------------------------------------------- hooks
 
-/// Mixtape's event for a Claude Code or Codex event name.
+/// Mixtape's event for a harness event name across Claude Code, Codex, Antigravity,
+/// Gemini CLI, Muse, Grok Build and Copilot CLI.
 #[must_use]
 pub fn mixtape_event(harness_event: &str) -> Option<HookEvent> {
+    if let Some(ev) = mixtape_harness::hooks::antigravity_event_from_name(harness_event) {
+        return Some(ev);
+    }
     Some(match harness_event {
         // Claude Code's names, which Codex, Muse, Grok Build and Copilot CLI use too;
         // then Gemini CLI's and Copilot CLI's own.
@@ -1238,10 +1298,17 @@ fn already_in_mixtape(catalog: &Catalog, kind: HarnessKind, f: &FoundHook) -> bo
     let event = mixtape_event(&f.event);
     let matcher = f.matcher.as_deref().filter(|m| !m.is_empty());
     catalog.hooks.iter().any(|h| {
+        let manifest_matcher = h.manifest.matcher.as_deref().filter(|m| !m.is_empty());
+        let matcher_ok = manifest_matcher == matcher
+            || (kind == HarnessKind::Gemini
+                && manifest_matcher
+                    .map(mixtape_harness::hooks::gemini_matcher)
+                    .as_deref()
+                    == matcher);
         h.scope == Scope::Global
             && h.manifest.replaces.as_deref() == Some(f.command.as_str())
             && Some(h.manifest.event) == event
-            && h.manifest.matcher.as_deref().filter(|m| !m.is_empty()) == matcher
+            && matcher_ok
             && h.manifest.timeout.map(u64::from) == f.timeout
             && h.manifest
                 .harnesses
@@ -1250,7 +1317,65 @@ fn already_in_mixtape(catalog: &Catalog, kind: HarnessKind, f: &FoundHook) -> bo
     })
 }
 
+fn push_outside_hooks(
+    ctx: &Ctx,
+    catalog: &Catalog,
+    kind: HarnessKind,
+    config: &str,
+    found: &[FoundHook],
+    taken: &mut BTreeSet<String>,
+    out: &mut Outside,
+) {
+    for f in found {
+        let owner = hook_owner(&ctx.sources.home, ctx.rules, &f.command);
+        if matches!(owner, HookOwner::Mixtape(_))
+            || f.command.trim().is_empty()
+            || already_in_mixtape(catalog, kind, f)
+        {
+            continue;
+        }
+        let timeout = f.timeout.map_or_else(String::new, |t| t.to_string());
+        let shown = format!(
+            "{config}#{}",
+            fingerprint(&[
+                kind.id(),
+                &f.event,
+                f.matcher.as_deref().unwrap_or(""),
+                &f.command,
+                &timeout,
+            ])
+        );
+        let base = suggest_hook_name(kind, &f.event, &f.command);
+        let mut name = base.clone();
+        let mut n = 2;
+        while taken.contains(&name) {
+            name = format!("{base}-{n}");
+            n += 1;
+        }
+        taken.insert(name.clone());
+        out.hooks.push(OutsideHook {
+            kept: ctx.kept(KeepKind::Hook, &shown),
+            key: Keep::key(KeepKind::Hook, &shown),
+            kind,
+            config: config.to_owned(),
+            event: f.event.clone(),
+            matcher: f.matcher.clone(),
+            command: f.command.clone(),
+            timeout: f.timeout,
+            owner,
+            mixtape_event: mixtape_event(&f.event),
+            name,
+            carry: crate::hook_carry::carry(&ctx.sources.home, &f.command),
+        });
+    }
+}
+
 fn hooks(ctx: &Ctx, catalog: &Catalog, harnesses: &[HarnessView], out: &mut Outside) {
+    const PROJECT_HOOK_FILES: [(&str, HarnessKind); 3] = [
+        (".claude/settings.json", HarnessKind::ClaudeCode),
+        (".claude/settings.local.json", HarnessKind::ClaudeCode),
+        (".codex/hooks.json", HarnessKind::Codex),
+    ];
     let mut taken: BTreeSet<String> = catalog
         .hooks
         .iter()
@@ -1259,47 +1384,38 @@ fn hooks(ctx: &Ctx, catalog: &Catalog, harnesses: &[HarnessView], out: &mut Outs
         .collect();
     for h in harnesses {
         let config = h.hook_config.clone().unwrap_or_default();
-        for f in &h.hooks {
-            let owner = hook_owner(&ctx.sources.home, ctx.rules, &f.command);
-            if matches!(owner, HookOwner::Mixtape(_))
-                || f.command.trim().is_empty()
-                || already_in_mixtape(catalog, h.kind, f)
-            {
-                continue;
+        push_outside_hooks(ctx, catalog, h.kind, &config, &h.hooks, &mut taken, out);
+    }
+
+    // Global local overrides in `~/.claude/settings.local.json` (read-only, symlink-refusing).
+    let claude_local = ctx.sources.home.join(".claude/settings.local.json");
+    let local_hooks = crate::harness::read_hook_file_bounded(
+        &ctx.sources.home,
+        HarnessKind::ClaudeCode,
+        &claude_local,
+    );
+    if !local_hooks.is_empty() {
+        let config = ctx.shown(&claude_local);
+        push_outside_hooks(
+            ctx,
+            catalog,
+            HarnessKind::ClaudeCode,
+            &config,
+            &local_hooks,
+            &mut taken,
+            out,
+        );
+    }
+
+    // Registered project repos' Claude Code and Codex hook configs (read-only, symlink-refusing).
+    for project in &ctx.sources.projects {
+        for (rel, kind) in PROJECT_HOOK_FILES {
+            let path = project.root.join(rel);
+            let found = crate::harness::read_hook_file_bounded(&project.root, kind, &path);
+            if !found.is_empty() {
+                let config = format!("{}:{rel}", project.name);
+                push_outside_hooks(ctx, catalog, kind, &config, &found, &mut taken, out);
             }
-            let timeout = f.timeout.map_or_else(String::new, |t| t.to_string());
-            let shown = format!(
-                "{config}#{}",
-                fingerprint(&[
-                    h.kind.id(),
-                    &f.event,
-                    f.matcher.as_deref().unwrap_or(""),
-                    &f.command,
-                    &timeout,
-                ])
-            );
-            let base = suggest_hook_name(h.kind, &f.event, &f.command);
-            let mut name = base.clone();
-            let mut n = 2;
-            while taken.contains(&name) {
-                name = format!("{base}-{n}");
-                n += 1;
-            }
-            taken.insert(name.clone());
-            out.hooks.push(OutsideHook {
-                kept: ctx.kept(KeepKind::Hook, &shown),
-                key: Keep::key(KeepKind::Hook, &shown),
-                kind: h.kind,
-                config: config.clone(),
-                event: f.event.clone(),
-                matcher: f.matcher.clone(),
-                command: f.command.clone(),
-                timeout: f.timeout,
-                owner,
-                mixtape_event: mixtape_event(&f.event),
-                name,
-                carry: crate::hook_carry::carry(&ctx.sources.home, &f.command),
-            });
         }
     }
 }
@@ -1528,12 +1644,15 @@ fn projects(
 /// carried into the folder, the command calls that copy, by a path relative to `run.sh`.
 #[must_use]
 pub fn hook_script(hook: &OutsideHook) -> String {
-    format!(
-        "#!/bin/sh\n# Brought into Mixtape from {} ({}).\n{}\n",
-        hook.config,
-        hook.event,
-        hook.carry.command.trim()
-    )
+    let mut out = format!(
+        "#!/bin/sh\n# Brought into Mixtape from {} ({}).\n",
+        hook.config, hook.event,
+    );
+    if let Some(notice) = hook.cleanup_notice() {
+        let _ = writeln!(out, "# Note: {notice}.");
+    }
+    let _ = writeln!(out, "{}", hook.carry.command.trim());
+    out
 }
 
 /// The script's file name inside the hook's folder.
@@ -1735,6 +1854,64 @@ mod tests {
         assert!(!plain.contains("machines"), "{plain}");
         assert!(found("x", "Notification").blocked().is_some());
         assert!(found("x", "Stop").blocked().is_none());
+        assert_eq!(found("x", "Stop").cleanup_notice(), None);
+        assert_eq!(found("x", "Stop").project(), None);
+    }
+
+    #[test]
+    fn outside_hook_harness_parity_and_cleanup_notices() {
+        let mut ag = found("python3 ~/.gemini/hooks/guard.py", "pre_run_command");
+        ag.kind = HarnessKind::Antigravity;
+        ag.config = "~/.gemini/config/hooks.json".into();
+        ag.matcher = None;
+        assert_eq!(ag.mixtape_event, Some(HookEvent::PreToolUse));
+        assert_eq!(ag.blocked(), None);
+        assert_eq!(ag.cleanup_notice(), None);
+
+        let mut ag_prompt = found("echo hi", "pre_user_prompt");
+        ag_prompt.kind = HarnessKind::Antigravity;
+        ag_prompt.config = "~/.gemini/config/hooks.json".into();
+        assert_eq!(ag_prompt.mixtape_event, Some(HookEvent::UserPrompt));
+        assert!(ag_prompt.blocked().is_some());
+
+        let mut gem = found("echo hi", "BeforeTool");
+        gem.kind = HarnessKind::Gemini;
+        gem.config = "~/.gemini/settings.json".into();
+        assert_eq!(gem.mixtape_event, Some(HookEvent::PreToolUse));
+        assert_eq!(gem.blocked(), None);
+        assert_eq!(gem.cleanup_notice(), None);
+
+        let mut grok = found("echo hi", "PreToolUse");
+        grok.kind = HarnessKind::Grok;
+        grok.config = "~/.grok/hooks".into();
+        assert_eq!(grok.blocked(), None);
+        assert!(
+            grok.cleanup_notice()
+                .as_deref()
+                .is_some_and(|n| n.contains("~/.grok/hooks/"))
+        );
+
+        let mut copilot = found("echo hi", "preToolUse");
+        copilot.kind = HarnessKind::Copilot;
+        copilot.config = "~/.copilot/hooks".into();
+        assert_eq!(copilot.blocked(), None);
+        assert!(
+            copilot
+                .cleanup_notice()
+                .as_deref()
+                .is_some_and(|n| n.contains("~/.copilot/hooks/"))
+        );
+
+        let mut proj = found("echo hi", "PostToolUse");
+        proj.kind = HarnessKind::ClaudeCode;
+        proj.config = "shop:.claude/settings.json".into();
+        assert_eq!(proj.project(), Some("shop"));
+        assert_eq!(proj.blocked(), None);
+        assert!(
+            proj.cleanup_notice()
+                .as_deref()
+                .is_some_and(|n| n.contains("shop:.claude/settings.json"))
+        );
     }
 
     #[test]

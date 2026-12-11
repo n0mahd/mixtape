@@ -7,7 +7,7 @@ use mixtape_core::catalog::HookEvent;
 use mixtape_core::kernel::Slug;
 use mixtape_harness::hooks::{
     ManagedHook, antigravity_hooks, claude_settings, codex_hooks, copilot_hooks, gemini_settings,
-    replaced_handlers,
+    replaced_antigravity_handlers, replaced_gemini_handlers, replaced_handlers,
 };
 use mixtape_harness::{Change, FormatError};
 use serde_json::Value;
@@ -507,4 +507,135 @@ fn copilot_hooks_keep_owner_entry_and_drop_only_mixtape() {
     let v = json(&kept);
     assert_eq!(v["hooks"]["sessionStart"][0]["bash"], "echo added by hand");
     assert!(v["hooks"].get("PreToolUse").is_none());
+}
+
+// ---------------------------------------------------------------- Antigravity & Gemini replaces
+
+#[test]
+fn antigravity_replaces_golden_is_exact_and_idempotent() {
+    let before = read("antigravity/hooks.replaces.before.json");
+    let want = vec![
+        ManagedHook {
+            replaces: Some("python3 ~/.gemini/hooks/guard.py".into()),
+            ..hook("guard", HookEvent::PreToolUse, None, None)
+        },
+        ManagedHook {
+            replaces: Some("bash ~/.gemini/hooks/fmt.sh".into()),
+            ..hook("fmt", HookEvent::PostToolUse, None, Some(15))
+        },
+        ManagedHook {
+            replaces: Some("./scripts/lint.sh".into()),
+            ..hook(
+                "lint",
+                HookEvent::PostToolUse,
+                Some("run_command"),
+                Some(10),
+            )
+        },
+    ];
+    assert_eq!(
+        replaced_antigravity_handlers(Some(&before), &want),
+        ["guard", "fmt", "lint"],
+        "every replaced hook named before writing"
+    );
+    let out = golden(
+        antigravity_hooks,
+        "antigravity/hooks.replaces.before.json",
+        "antigravity/hooks.replaces.after.json",
+        &want,
+    );
+    assert_eq!(
+        antigravity_hooks(Some(&out), &want).unwrap(),
+        Change::Unchanged,
+        "idempotent"
+    );
+    assert_eq!(
+        replaced_antigravity_handlers(Some(&out), &want),
+        Vec::<String>::new(),
+        "nothing left to replace"
+    );
+}
+
+#[test]
+fn antigravity_replaces_skips_unsupported_user_prompt_event() {
+    let before = br#"{
+  "pre_user_prompt": [
+    {
+      "command": "python3 ~/.gemini/hooks/prompt.py"
+    }
+  ]
+}
+"#;
+    let prompt_hook = ManagedHook {
+        replaces: Some("python3 ~/.gemini/hooks/prompt.py".into()),
+        ..hook("prompt-log", HookEvent::UserPrompt, None, None)
+    };
+    assert_eq!(
+        replaced_antigravity_handlers(Some(before), std::slice::from_ref(&prompt_hook)),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        antigravity_hooks(Some(before), &[prompt_hook]).unwrap(),
+        Change::Unchanged
+    );
+}
+
+#[test]
+fn gemini_replaces_golden_keeps_comments_and_is_idempotent() {
+    let before = read("gemini/settings.replaces.before.json");
+    let want = vec![ManagedHook {
+        replaces: Some("$HOME/bin/no-force-push.sh".into()),
+        ..hook(
+            "no-force-push",
+            HookEvent::PreToolUse,
+            Some("run_shell_command"),
+            Some(5),
+        )
+    }];
+    assert_eq!(
+        replaced_gemini_handlers(Some(&before), &want),
+        ["no-force-push"],
+        "named before writing"
+    );
+    let out = golden(
+        gemini_settings,
+        "gemini/settings.replaces.before.json",
+        "gemini/settings.replaces.after.json",
+        &want,
+    );
+    let text = gemini_text(&out);
+    assert!(text.contains("// Set up by hand. Gemini CLI keeps these comments when it saves."));
+    assert!(text.contains("// stays"));
+    assert!(mixtape_harness::jsonc::to_value(text).is_ok());
+    assert!(!text.contains(",\n}") && !text.contains(",\n  }") && !text.contains(",\n    ]"));
+    assert_eq!(
+        gemini_settings(Some(&out), &want).unwrap(),
+        Change::Unchanged,
+        "idempotent"
+    );
+    assert_eq!(
+        replaced_gemini_handlers(Some(&out), &want),
+        Vec::<String>::new(),
+        "nothing left to replace"
+    );
+}
+
+#[test]
+fn gemini_replaces_matches_claude_tool_name_translated_to_gemini() {
+    let before = read("gemini/settings.replaces.before.json");
+    let want = vec![ManagedHook {
+        replaces: Some("$HOME/bin/no-force-push.sh".into()),
+        ..hook(
+            "no-force-push",
+            HookEvent::PreToolUse,
+            Some("Bash"),
+            Some(5),
+        )
+    }];
+    assert_eq!(
+        replaced_gemini_handlers(Some(&before), &want),
+        ["no-force-push"]
+    );
+    let out = written(gemini_settings(Some(&before), &want).unwrap());
+    assert_eq!(out, read("gemini/settings.replaces.after.json"));
 }

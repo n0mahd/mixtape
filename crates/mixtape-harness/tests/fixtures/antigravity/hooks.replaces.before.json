@@ -1,0 +1,86 @@
+{
+  "pre_run_command": [
+    {
+      "command": "python3 ~/.gemini/hooks/guard.py",
+      "show_output": true
+    }
+  ],
+  "post_write_code": [
+    {
+      "command": "bash ~/.gemini/hooks/fmt.sh",
+      "timeout": 15
+    },
+    {
+      "command": "bash ~/.gemini/hooks/keep-me.sh"
+    }
+  ],
+  "lint-checker": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/lint.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "different-matcher": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/lint.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "multi-event": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/lint.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/hello.sh"
+      }
+    ]
+  },
+  "safety-gate": {
+    "enabled": false,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "command": "./scripts/safety-check.sh"
+          }
+        ]
+      }
+    ]
+  },
+  "mixtape:old-stale": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/opt/mixtape/store/hooks/old-stale/run.sh"
+      }
+    ]
+  }
+}

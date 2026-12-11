@@ -11,7 +11,7 @@ use mixtape_core::catalog::ClaudeAgentsMd;
 use mixtape_core::kernel::HarnessKind;
 use mixtape_harness::hooks::{
     ManagedHook, antigravity_hooks, claude_settings, codex_hooks, copilot_hooks, gemini_settings,
-    replaced_handlers,
+    replaced_antigravity_handlers, replaced_gemini_handlers, replaced_handlers,
 };
 use mixtape_harness::instructions::{
     InstructionAction, InstructionConflict, InstructionFile, claude_agents_md_setting, contained,
@@ -1275,16 +1275,30 @@ fn hook_step(kind: HarnessKind, wanted: Vec<ManagedHook>) -> Option<Step> {
         HarnessKind::Copilot => copilot_hooks,
         _ => return None,
     };
-    // Antigravity's, Gemini CLI's and Copilot CLI's hooks are never brought in, so nothing
-    // there names one to replace.
-    let replaces: Option<Replaces> = matches!(
-        kind,
-        HarnessKind::ClaudeCode | HarnessKind::Grok | HarnessKind::Codex
-    )
-    .then(|| {
-        let wanted = wanted.clone();
-        Box::new(move |current: Option<&[u8]>| replaced_handlers(current, &wanted)) as Replaces
-    });
+    // Copilot CLI writes `mixtape.json` beside user hook files, so it never strips another
+    // file; Claude Code, Codex, Grok (`mixtape.json`), Antigravity and Gemini CLI support
+    // in-file `replaces` cleanup.
+    let replaces: Option<Replaces> = match kind {
+        HarnessKind::ClaudeCode | HarnessKind::Grok | HarnessKind::Codex => {
+            let wanted = wanted.clone();
+            Some(Box::new(move |current: Option<&[u8]>| {
+                replaced_handlers(current, &wanted)
+            }))
+        }
+        HarnessKind::Antigravity => {
+            let wanted = wanted.clone();
+            Some(Box::new(move |current: Option<&[u8]>| {
+                replaced_antigravity_handlers(current, &wanted)
+            }))
+        }
+        HarnessKind::Gemini => {
+            let wanted = wanted.clone();
+            Some(Box::new(move |current: Option<&[u8]>| {
+                replaced_gemini_handlers(current, &wanted)
+            }))
+        }
+        _ => None,
+    };
     Some(Step {
         what: "hooks",
         wanted: !wanted.is_empty(),

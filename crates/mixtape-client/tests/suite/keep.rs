@@ -297,6 +297,108 @@ fn a_hand_made_hook_an_mixtape_hook_replaces_is_named_and_kept_before_it_goes() 
 }
 
 #[test]
+fn antigravity_and_gemini_replaced_hooks_are_named_backed_up_and_removed() {
+    let key = Key::new(1, "Laptop");
+    let ag_manifest = "\
+description = \"Antigravity guard\"
+event = \"pre-tool-use\"
+run = \"run.sh\"
+harnesses = [\"antigravity\"]
+replaces = \"python3 ~/.gemini/hooks/ag-guard.py\"
+";
+    let gem_manifest = "\
+description = \"Gemini guard\"
+event = \"pre-tool-use\"
+matcher = \"run_shell_command\"
+run = \"run.sh\"
+timeout = 5
+harnesses = [\"gemini\"]
+replaces = \"$HOME/bin/gem-guard.sh\"
+";
+    let mut w = World::with(
+        &key,
+        &[
+            ("hooks/ag-guard/hook.toml", ag_manifest),
+            ("hooks/ag-guard/run.sh", "#!/bin/sh\nexit 0\n"),
+            ("hooks/gem-guard/hook.toml", gem_manifest),
+            ("hooks/gem-guard/run.sh", "#!/bin/sh\nexit 0\n"),
+        ],
+    );
+
+    // Enable Antigravity (`~/.gemini/config`) and Gemini CLI (`~/.gemini/tmp`).
+    fs::create_dir_all(w.home().join(".gemini/config")).unwrap();
+    fs::create_dir_all(w.home().join(".gemini/tmp")).unwrap();
+    let ag_path = w.home().join(".gemini/config/hooks.json");
+    let ag_own = "{\n  \"pre_run_command\": [\n    {\n      \"command\": \"python3 ~/.gemini/hooks/ag-guard.py\",\n      \"show_output\": true\n    }\n  ],\n  \"keep-me\": {\n    \"Stop\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"echo keep\"\n      }\n    ]\n  }\n}\n";
+    write(&ag_path, ag_own);
+
+    let gem_path = w.home().join(".gemini/settings.json");
+    let gem_own = "{\n  // owner comment\n  \"hooks\": {\n    \"BeforeTool\": [\n      {\n        \"matcher\": \"run_shell_command\",\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"$HOME/bin/gem-guard.sh\",\n            \"timeout\": 5000\n          }\n        ]\n      }\n    ]\n  }\n}\n";
+    write(&gem_path, gem_own);
+
+    let dry = w.run(&signed(&w.manifest(1, &[&key]), &key), true);
+    assert!(
+        dry.lines
+            .iter()
+            .any(|l| l.contains("~/.gemini/config/hooks.json")
+                && l.contains("removing your own copy of hook ag-guard, which Mixtape runs now")),
+        "{:?}",
+        dry.lines
+    );
+    assert!(
+        dry.lines
+            .iter()
+            .any(|l| l.contains("~/.gemini/settings.json")
+                && l.contains("removing your own copy of hook gem-guard, which Mixtape runs now")),
+        "{:?}",
+        dry.lines
+    );
+
+    let pass = w.apply(1, &key);
+    let ag_after = fs::read_to_string(&ag_path).unwrap();
+    assert!(!ag_after.contains("ag-guard.py"), "{ag_after}");
+    assert!(ag_after.contains("\"mixtape:ag-guard\""), "{ag_after}");
+    assert!(ag_after.contains("\"keep-me\""), "{ag_after}");
+    assert_eq!(
+        fs::read_to_string(w.home().join(DAY).join(".gemini/config/hooks.json")).unwrap(),
+        ag_own
+    );
+
+    let gem_after = fs::read_to_string(&gem_path).unwrap();
+    assert!(!gem_after.contains("gem-guard.sh"), "{gem_after}");
+    assert!(gem_after.contains("# mixtape:gem-guard"), "{gem_after}");
+    assert!(gem_after.contains("// owner comment"), "{gem_after}");
+    assert!(gem_after.contains("\"timeout\": 5000"), "{gem_after}");
+    assert_eq!(
+        fs::read_to_string(w.home().join(DAY).join(".gemini/settings.json")).unwrap(),
+        gem_own
+    );
+
+    assert!(
+        pass.summary.iter().any(|l| l.contains(
+            "Your own copy of hook ag-guard in ~/.gemini/config/hooks.json was removed, since Mixtape runs it now"
+        )),
+        "{:?}",
+        pass.summary
+    );
+    assert!(
+        pass.summary.iter().any(|l| l.contains(
+            "your own copy of hook gem-guard in ~/.gemini/settings.json was removed, since Mixtape runs it now"
+        )),
+        "{:?}",
+        pass.summary
+    );
+
+    // Next pass is completely idle (nothing left to replace or write).
+    let idle = w.run(&signed(&w.manifest(1, &[&key]), &key), true);
+    assert!(
+        idle.lines.iter().all(|l| !l.contains(".gemini/")),
+        "second pass must be idle: {:?}",
+        idle.lines
+    );
+}
+
+#[test]
 fn codex_toml_and_opencode_jsonc_are_kept_before_mixtape_edits_them_in_place() {
     let key = Key::new(1, "Laptop");
     let mut w = World::with(

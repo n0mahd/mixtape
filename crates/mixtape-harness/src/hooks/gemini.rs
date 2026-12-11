@@ -6,8 +6,9 @@
 //! place ([`crate::jsonc`]): each Mixtape hook is one matcher group of its own, found by the
 //! `# mixtape:<name>` mark on its handler, and only those groups (or a Mixtape handler
 //! inside an owner's group) are added or removed. Gemini reads the file with comments but
-//! refuses a trailing comma, so Mixtape never leaves one. Hand-made hooks aren't brought in
-//! for Gemini, so [`ManagedHook::replaces`] isn't used here.
+//! refuses a trailing comma, so Mixtape never leaves one. A hand-made handler matching a
+//! desired hook's [`ManagedHook::replaces`] (same event, matcher, command, and millisecond
+//! timeout) is also removed in place, keeping the owner's comments and other entries.
 
 use std::collections::BTreeSet;
 
@@ -78,6 +79,101 @@ fn group(hook: &ManagedHook) -> Value {
     matcher_group(hook.matcher.as_deref().map(gemini_matcher), h)
 }
 
+struct Wanted<'a> {
+    event: &'static str,
+    name: &'a str,
+    group: Value,
+    hook: &'a ManagedHook,
+    gemini_matcher: Option<String>,
+}
+
+impl Wanted<'_> {
+    /// Whether a hand-made handler in a group with `matcher` under this event is the very
+    /// entry this hook was brought in from: same command, matcher and timeout (in ms).
+    fn replaces(&self, matcher: Option<&str>, handler: &Value) -> bool {
+        let Some(command) = self.hook.replaces.as_deref() else {
+            return false;
+        };
+        let kind_ok = handler
+            .get("type")
+            .is_none_or(|t| t.as_str() == Some("command"));
+        let timeout_ok = handler
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .map(|ms| ms.div_ceil(1000))
+            == self.hook.timeout.map(u64::from);
+        kind_ok
+            && handler.get("command").and_then(Value::as_str) == Some(command)
+            && timeout_ok
+            && matcher == self.gemini_matcher.as_deref()
+    }
+}
+
+fn wanted_hooks(desired: &[ManagedHook]) -> Vec<Wanted<'_>> {
+    desired
+        .iter()
+        .filter_map(|h| {
+            Some(Wanted {
+                event: gemini_event(h.event)?,
+                name: h.name.as_str(),
+                group: group(h),
+                hook: h,
+                gemini_matcher: h
+                    .matcher
+                    .as_deref()
+                    .filter(|m| !m.is_empty())
+                    .map(gemini_matcher),
+            })
+        })
+        .collect()
+}
+
+/// The names of the Mixtape hooks in `desired` whose hand-made original
+/// ([`ManagedHook::replaces`]) is in `current` and goes when [`gemini_settings`] renders
+/// it, so a plan can say so before anything is written. Empty when the file can't be read.
+#[must_use]
+pub fn replaced_gemini_handlers(current: Option<&[u8]>, desired: &[ManagedHook]) -> Vec<String> {
+    let Some(bytes) = current else {
+        return Vec::new();
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let Ok(json) = jsonc::to_value(text) else {
+        return Vec::new();
+    };
+    let wanted = wanted_hooks(desired);
+    let mut names = Vec::new();
+    let events = json.get("hooks").and_then(Value::as_object);
+    for (event, groups) in events.into_iter().flatten() {
+        for g in groups.as_array().into_iter().flatten() {
+            let matcher = g
+                .get("matcher")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty());
+            for h in g
+                .get("hooks")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if handler_name(h).is_some() {
+                    continue;
+                }
+                for w in &wanted {
+                    if w.event == event.as_str()
+                        && w.replaces(matcher, h)
+                        && !names.iter().any(|n| n == w.name)
+                    {
+                        names.push(w.name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
 /// `hooks`, checked for shape: its index in the root and the object.
 fn hooks_of(root: &Object) -> Result<Option<(usize, &Object)>, FormatError> {
     child_object(root, "hooks", "hooks")
@@ -101,12 +197,12 @@ enum Edit {
     },
 }
 
-/// The first Mixtape entry that shouldn't stay, given the groups wanted per event. `kept`
-/// collects the wanted groups found in place.
+/// The first Mixtape entry (or replaced hand-made entry) that shouldn't stay, given the
+/// groups wanted per event. `kept` collects the wanted groups found in place.
 fn next_edit(
     text: &str,
     hooks: &Object,
-    wanted: &[(&'static str, Value)],
+    wanted: &[Wanted<'_>],
     kept: &mut BTreeSet<usize>,
 ) -> Result<Option<Edit>, FormatError> {
     kept.clear();
@@ -116,32 +212,52 @@ fn next_edit(
             let Some(value) = jsonc::value_of(text, item.start, &item.value) else {
                 continue;
             };
-            let handlers = value.get("hooks").and_then(Value::as_array);
+            let Some(handlers) = value.get("hooks").and_then(Value::as_array) else {
+                continue;
+            };
+            let matcher = value
+                .get("matcher")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty());
             let managed: Vec<usize> = handlers
-                .into_iter()
-                .flatten()
+                .iter()
                 .enumerate()
                 .filter(|(_, h)| handler_name(h).is_some())
                 .map(|(k, _)| k)
                 .collect();
-            if managed.is_empty() {
+            if !managed.is_empty() {
+                if handlers.len() == 1 {
+                    let at = wanted.iter().enumerate().position(|(w, want)| {
+                        want.event == member.key && want.group == value && !kept.contains(&w)
+                    });
+                    match at {
+                        Some(w) => {
+                            kept.insert(w);
+                        }
+                        None => return Ok(Some(Edit::Group { event: e, item: i })),
+                    }
+                } else {
+                    return Ok(Some(Edit::Handler {
+                        event: e,
+                        item: i,
+                        handler: managed[0],
+                    }));
+                }
                 continue;
             }
-            if handlers.is_some_and(|h| h.len() == 1) {
-                let at = wanted.iter().enumerate().position(|(w, (ev, g))| {
-                    *ev == member.key && *g == value && !kept.contains(&w)
-                });
-                match at {
-                    Some(w) => {
-                        kept.insert(w);
-                    }
-                    None => return Ok(Some(Edit::Group { event: e, item: i })),
+            let replaced = handlers.iter().enumerate().find(|(_, h)| {
+                wanted
+                    .iter()
+                    .any(|w| w.event == member.key && w.replaces(matcher, h))
+            });
+            if let Some((k, _)) = replaced {
+                if handlers.len() == 1 {
+                    return Ok(Some(Edit::Group { event: e, item: i }));
                 }
-            } else {
                 return Ok(Some(Edit::Handler {
                     event: e,
                     item: i,
-                    handler: managed[0],
+                    handler: k,
                 }));
             }
         }
@@ -238,10 +354,7 @@ pub fn gemini_settings(
     desired: &[ManagedHook],
 ) -> Result<Change, FormatError> {
     let (original, mut text, blank) = load_or_empty(current)?;
-    let wanted: Vec<(&'static str, Value)> = desired
-        .iter()
-        .filter_map(|h| Some((gemini_event(h.event)?, group(h))))
-        .collect();
+    let wanted = wanted_hooks(desired);
 
     let mut kept = BTreeSet::new();
     loop {
@@ -256,9 +369,9 @@ pub fn gemini_settings(
             None => break,
         }
     }
-    for (w, (event, group)) in wanted.iter().enumerate() {
+    for (w, want) in wanted.iter().enumerate() {
         if !kept.contains(&w) {
-            text = add(&text, event, group)?;
+            text = add(&text, want.event, &want.group)?;
         }
     }
 
