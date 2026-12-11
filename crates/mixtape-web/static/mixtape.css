@@ -630,15 +630,22 @@ main[data-stripe="cookies"] { --page-stripe: var(--stripe-cookies); }
 
 .split { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 24px; align-items: start; }
 .aside {
-  display: flex; flex-direction: column; gap: 12px; position: sticky; top: 18px;
+  display: flex; flex-direction: column; gap: 12px;
+  position: sticky; top: 18px;
+  max-height: calc(100vh - 36px);
+  max-height: calc(100dvh - 36px);
+  overflow-y: auto; overscroll-behavior: contain;
+  scrollbar-width: thin; scrollbar-color: var(--hair-strong) transparent;
   padding: 14px 16px; background: var(--surface); border: 1px solid var(--hair); border-radius: var(--rad);
 }
+.aside > * { flex-shrink: 0; }
+.aside .marginalia { overflow-wrap: anywhere; }
 .aside-head { margin-top: 4px; font-size: 12.5px; color: var(--muted); }
 .machine-diff > summary { display: list-item; cursor: pointer; margin-top: 4px; font-size: 13px; color: var(--problem); }
 .machine-diff .agent-states { margin-top: 8px; }
 .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; margin: 0; font-size: 13px; }
 .facts dt { font-family: var(--mono); font-size: 11px; color: var(--muted); padding-top: 2px; }
-.facts dd { margin: 0; overflow-wrap: break-word; }
+.facts dd { margin: 0; min-width: 0; overflow-wrap: break-word; }
 .list-plain { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
 .ink-block {
   background: var(--code-bg); color: var(--code-fg); margin: 0; padding: 10px 12px;
@@ -919,7 +926,7 @@ fieldset.choice-row > legend { float: left; padding: 0; margin-right: 12px; }
 .place-actions { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; }
 .place-move { margin: 0; }
 .place-move .button-plain { min-height: 30px; padding: 5px 12px; }
-.use-in { align-self: flex-start; max-width: 100%; }
+.use-in { align-self: flex-start; max-width: 100%; min-width: 0; }
 .use-in > summary { list-style: none; min-height: 30px; padding: 5px 12px; }
 .use-in > summary::-webkit-details-marker { display: none; }
 .use-in > summary::after { content: ""; width: 5px; height: 5px; margin-left: 3px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(45deg) translateY(-2px); }
@@ -927,14 +934,15 @@ fieldset.choice-row > legend { float: left; padding: 0; margin-right: 12px; }
 .use-form {
   margin-top: 6px; padding: 12px 14px; border: 1px solid var(--hair); border-radius: var(--rad-sm);
   background: var(--surface); display: flex; flex-direction: column; align-items: flex-start; gap: 10px;
+  max-width: 100%;
 }
-.use-form fieldset { margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.use-form fieldset { margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; max-width: 100%; }
 .use-form legend { padding: 0 0 4px; font-weight: 600; font-size: 13px; color: var(--ink); }
 .use-choice { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 13.5px; }
 .use-choice select { max-width: 100%; font: inherit; font-size: 13px; background: var(--field); color: var(--ink); border: 1px solid var(--hair); border-radius: var(--rad-xs); padding: 2px 6px; }
 .use-form input[type="radio"], .use-form input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
 .use-projects { list-style: none; margin: 0; padding: 0 0 0 22px; display: flex; flex-direction: column; gap: 4px; }
-.use-projects label { display: inline-flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 12px; }
+.use-projects label { display: inline-flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
 
 .aside .place { margin-bottom: 2px; }
 .place-step { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
@@ -1148,8 +1156,8 @@ form.row.static { margin: 0; }
   :root { --rail-w: 184px; }
   main { padding: 20px 20px 44px; }
   .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .split { grid-template-columns: 1fr; }
-  .aside { position: static; }
+  .split { grid-template-columns: minmax(0, 1fr); }
+  .aside { position: static; max-height: none; overflow: visible; overscroll-behavior: auto; }
 }
 @media (max-width: 720px) {
   .frame { flex-direction: column; }
@@ -1286,6 +1294,13 @@ form.row.static { margin: 0; }
   .rail {
     top: env(titlebar-area-height, 3px);
     height: calc(100vh - env(titlebar-area-height, 3px));
+  }
+}
+@media (display-mode: window-controls-overlay) and (min-width: 1001px) {
+  .aside {
+    top: calc(env(titlebar-area-height, 3px) + 15px);
+    max-height: calc(100vh - env(titlebar-area-height, 3px) - 33px);
+    max-height: calc(100dvh - env(titlebar-area-height, 3px) - 33px);
   }
 }
 @media (display-mode: window-controls-overlay) and (max-width: 720px) {
@@ -1762,6 +1777,19 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 .info-pop strong { color: var(--ink); font-weight: 600; }
 .info-pop code { font-family: var(--mono); font-size: 12px; }
 .rail .info-pop { color: var(--ink-soft); }
+/* Inside the scrollable sticky aside, keep (i) popovers spanning the aside's inner width so
+   overflow-y: auto never clips them horizontally or spawns a sideways scrollbar. */
+@media (min-width: 1001px) {
+  .aside .info,
+  .aside .info-wrap { position: static; display: inline-block; }
+  .aside .info-wrap > .info-btn { display: grid; }
+  .aside .info > p,
+  .aside .info.end > p,
+  .aside .info-wrap > .info-pop,
+  .aside .info-wrap.end > .info-pop {
+    top: auto; left: 16px; right: 16px; width: auto; max-width: none; margin-top: 6px;
+  }
+}
 @media (max-width: 720px) {
   .info-pop, .info-wrap.end > .info-pop {
     position: fixed; top: auto; bottom: 16px; left: 16px; right: 16px; width: auto; max-width: none;
