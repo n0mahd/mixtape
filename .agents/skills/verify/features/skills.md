@@ -27,20 +27,27 @@
 - `GET /static/{*path}`
 
 ## Sub-features
-- List: Global section (private `~/Knowledge/skills` and public `~/Skills` together), an
-  "Outside Mixtape" section for skills agents have that Mixtape doesn't, row drawer with the
-  file path, file count, per-agent states and "Read the skill".
-- Filter box (`data-live`, matches name and description; "No skill here matches.").
-- **Showing** scope picker: Global or a project; a project adds "This project" first and
-  nav links carry `?scope=`. Unknown project names fall back to Global.
+- List: Global section (private `~/Knowledge/skills` and public `~/Skills` together), a
+  unified collapsible **Agent & tool skills** section (`#built-in`) grouping Mixtape's
+  always-on built-ins (`$mixtape`, `$dream`), conditional `$mixtape-artifacts` (when
+  Artifacts is enabled), and tool/vendor-bundled skills with calm `tool_tag` provenance
+  badges, an "Outside Mixtape" section for skills agents have that Mixtape doesn't, and a
+  row drawer with the file path, file count, per-agent states, and "Read the skill".
+- Filter box (`data-live`, matches name, description, and `tool_tag` / provenance fields;
+  "No skill here matches.").
+- **Showing** scope picker: `All`, Global, or a project; a project adds "This project"
+  first and nav links carry `?scope=`. Unknown project names fall back to Global.
 - Machine picker: when only the hub is selectable, it renders as muted context (`on <hub>`) instead of a dropdown with disabled options; a `<select>` appears only when switchable alternatives exist.
 - Editor preview: markdown editors (`edit.html`, new instruction creation) offer a JS-only **Edit / Preview** tab backed by `POST /preview/markdown` (authenticated, CSRF-checked, `ammonia`-sanitised HTML, strips YAML frontmatter, resolves `[[wiki]]` links); without JS the form submits normally.
 - Skill page: description, rendered body, "Lives in" (Global private / Global public /
-  The <project> repo), file path, extra files, agents. 404 "Not in the mixtape." otherwise.
+  The <project> repo), file path, extra files, agents, **Duplicate skill** (`POST /skills/{home}/{name}/duplicate`),
+  and **Copy raw markdown**. 404 "Not in the mixtape." otherwise.
+- Project `From <source>` groups also offer **Move to Global** and carry lock records into
+  the hub's global `.skill-lock.json` when moving between scopes.
 - Edit and Save (passkey session): one commit of exactly that file, `Edit skill <name> in
-  Mixtape`, in the repo that owns it. Knowledge saves also send (Settings default), which
-  pushes Knowledge and signs an update with one passkey tap. Public saves are never pushed.
-  Project saves commit to `main` and push only if the setting is on.
+  Mixtape`, in the repo that owns it. Knowledge saves also send via background sync (or a
+  passkey tap when sync is paused). Public saves are never pushed. Project saves commit to
+  `main` and push only if the setting is on.
 - Save refusals: the file has uncommitted hand edits; the file changed since the editor
   opened (text kept in the editor); saving identical text commits nothing.
 - Markdown sanitising: `<script>`, `on*=` handlers and `javascript:` links render inert.
@@ -48,7 +55,10 @@
   another text file in its folder) shows the red `!` and a few words on its row (before
   Conflict and placement flags), its lines (place, label, reason; never a secret) first in
   the drawer, and counts in **Needs attention**; the skill page has the same flag at the
-  top of the margin, its lines behind an expand. Clean skills show nothing.
+  top of the margin, its lines behind an expand, plus owner-only SHA-256-pinned
+  **Dismiss** / **Restore** controls (`POST /flags/dismiss`, `POST /flags/restore` in
+  `security.md`) that suppress false positives until any file in the skill changes. Clean
+  skills show nothing.
 - Library (decision 0027): **New skill** (name, one-line description, Global or this
   project; a taken or invalid name is refused in place), **Delete…** with a confirmation,
   **Select** with a bulk bar (turn on or off for one or every agent, move to Global or a
@@ -133,7 +143,7 @@ without the file's text.
 ## Gaps
 - Library browser journeys cover new, delete, confirm, bulk (off/on, move, delete) and
   the file viewer. Not driven in a browser (HTTP tests in
-  `crates/mixtape-web/tests/library.rs` only): moves Project → Global or to the public repo,
+  `crates/mixtape-web/tests/suite/library.rs` only): moves Project → Global or to the public repo,
   carrying a `skills` CLI record between locks, the Conflict mark, groups other than
   From owner/repo (`updates.md`), and Copy path. Needs attention is driven only for a
   skill machines skip (`security/paths.spec.mjs`). Switches and "Use in…" are in

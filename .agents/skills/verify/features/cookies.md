@@ -33,12 +33,17 @@ forms and drawers target so browser cookie-banner blockers don't hide Mixtape's 
   sheet, "Cookies are off", with Turn on…. While on, the side banner shows Cookies in the
   primary striped section right after MCP / Subagents (before the Machines divider) wearing
   the magenta stripe, and Home shows a magenta-striped Cookies tile (decision 0115).
-- **Two keys**: capture needs the owner's role on `/cookies` (**Shares sign-ins** or **Both**,
-  wire `source`/`both`) and the machine's own consent (`consent.source` in its sync);
-  injection needs **Receives sign-ins** or **Both** (wire `sink`/`both`) and is hub-controlled.
-  The Machines sheet shows each machine's consent and status as muted marks.
-- **Policy**: **Only allowed sites** (default, wire `allowlist`, nothing syncs until a site is
-  allowed) or **All except blocked** (wire `blocklist`).
+- **Two keys & machine readiness**: capture needs the owner's role on `/cookies`
+  (**Shares sign-ins** or **Both**, wire `source`/`both`) and the machine's own consent
+  (`consent.source` in its sync); injection needs **Receives sign-ins** or **Both**
+  (wire `sink`/`both`) and is hub-controlled. The Machines sheet shows each machine's
+  consent, readiness hints (missing consent, keyring issue, dedicated browser needed), and
+  inline Mixtape Desktop action buttons when viewed inside `MixtapeDesktop/2+`.
+- **Policy & context-aware domain form**: **Only allowed sites** (default, wire `allowlist`,
+  nothing syncs until a site is allowed) or **All except blocked** (wire `blocklist`).
+  Widening policy from allowlist to blocklist requires a fresh passkey confirmation gate
+  (`cookies_blocklist`). The domain input form is context-aware (submitting via `formaction`
+  for Allow vs Block according to the active mode and normalizing leading `www.` prefixes).
   The hub's own host and `__Host-mixtape` are refused in both, shown as a locked chip.
   Allow / Block per domain (Block's confirm says the session stays valid at the site
   until the owner signs out there) and per cookie in the drawer. Revoke all needs a fresh
@@ -49,14 +54,13 @@ forms and drawers target so browser cookie-banner blockers don't hide Mixtape's 
 - **Wire**: `POST /api/cookies/sync` takes a client token, at most 4 MiB, 5,000 cookies
   over 2,000 domains; never compressed, `Cache-Control: no-store`.
   The policy route with `?v=<version>` answers 304 when unchanged.
-- **CLI**: list (metadata only), revoke, off. No keep, turn-on or revoke-all with a CLI
-  token.
+- **CLI**: `mxtp cookies enable|disable|status|list|sync|doctor|launch|revoke|revoke-all|off` (admin API covers metadata list, revoke, and off; no keep, turn-on, or revoke-all with a CLI token alone).
 - **Home**: "N new domains seen on <machine>" in To review → `/cookies?show=new`.
 
 ## How to get to it (user POV)
 - Left side banner → **Settings** → **Cookies** switch (turn on with a fresh passkey tap).
 - Once enabled: left side banner → **Cookies** (magenta stripe, after MCP / Subagents) or the magenta-striped **Cookies** tile on Home.
-- Terminal: `mxtp cookies status|list|sync|revoke|off`.
+- Terminal: `mxtp cookies enable|disable|status|list|sync|doctor|launch|revoke|revoke-all|off`.
 
 ## Driving it with control-mixtape
 

@@ -6,8 +6,10 @@ theme (warm paper) and the dark theme (near black), and the System / Light / Dar
 the rail picks between them.
 
 For non-Hub visual gates (all equally mandatory before marking a PR Ready or merging), see:
-- [Mixtape Desktop](./desktop.md) (`desktop/` — real-display window captures + zoomed seam crops)
+- [Mixtape Desktop](./desktop.md) (`desktop/` — real-display window captures, native `/_desktop/this-machine`, macOS `1024px` HIG icon)
 - [T3 Code Overlay](./t3-overlay.md) (`t3_overlay/` — real T3 Code `t3code://app` pill & drawer captures)
+- [Herdr Desktop Overlay](./herdr-overlay.md) (`herdr_overlay.rs` — real Herdr `herdr-app check` & Light/Dark `herdr-app shot` captures)
+- [iOS Companion & Native Hub](./ios.md) (`ios/` — Simulator/device Light & Dark captures)
 - [Public site](./site.md) (`site/` — `mxtp.dev` Light & Dark desktop/phone captures)
 - [Public docs](./docs.md) (`docs/` — `docs.mxtp.dev` `node docs/verify.mjs` captures)
 
@@ -32,27 +34,32 @@ For non-Hub visual gates (all equally mandatory before marking a PR Ready or mer
 - `GET /static/{*path}`
 
 ## Sub-features
-- Each screen in light and dark: front (Get started at 2 of 4), front on a new hub with no
-  passkey (`front-first-run`), skills list, skills with a drawer open, skill
-  detail, instructions list and detail, memory list, memory with Select on, the memory
-  confirm page (two notes), memory detail, hooks, MCP, machines, machines with a pairing
-  command, settings, the edit page, Tidy up (shop's copy of pdf-tools).
-- Sign-in in each mode: passkey sign-in, setup link (`mixtape-hub setup`), first run (no
+- Each screen in light and dark: front (Get started at 2 of 3), front on a new hub with no
+  passkey (`front-first-run`), skills list, skills with a drawer open, skill detail,
+  instructions list and detail, memory list, memory with Select on, the memory confirm page
+  (two notes), memory detail, hooks, `hook-new`, `hook-edit`, MCP, `subagents`,
+  `subagent-detail`, `subagent-new`, machines, machines with a pairing command, settings,
+  the edit page, Tidy up (shop's copy of pdf-tools).
+- Sign-in in each mode: passkey sign-in, setup link (`mxtp hub setup`), first run (no
   passkey, window open), closed (no passkey, window over).
-- The rail collapsed on desktop, and remembered on the next page.
-- The System / Light / Dark switch: each press sets `data-theme` on `<html>` (System
-  removes it) and `aria-pressed`, the ground really changes (#F6F5F0 ↔ #131416), and the
-  choice survives a reload and other pages (localStorage `mixtape.theme`). Dark picked and a
-  dark device give identical colour tokens.
-- Structure: the design's fixed points (rail, ground, type, sheets, buttons, switches,
-  segmented filters, the red !, no numerals or grain) as computed styles at 1280px.
+- Mobile top bar + collapsible left drawer (PR #81): collapsed by default on narrow
+  viewports, full labels and theme switch inside the drawer when opened.
+- The System / Light / Dark switch: uses CSS `light-dark()` tokens; each press sets
+  `data-theme` on `<html>` (System removes it) and `aria-pressed`, the ground really
+  changes (`#F5F2EB` ↔ `#0D0C10`), and the choice survives a reload and other pages
+  (`localStorage` `mixtape.theme`). Dark picked and a dark device give identical colour
+  tokens.
+- Structure: the Tactile Studio design's fixed points (204px brushed-plate left side
+  banner, warm paper `#F5F2EB` / dark `#0D0C10` ground, type, sheets, buttons, switches,
+  segmented filters, the red `!`) as computed styles at 1280px.
 
-## How to get to it (owner's view)
-The rail (desktop) or collapsible left drawer opened from the mobile top bar (phone) for each section; Pair on Machines; `/signin` signed out; the setup link the hub prints.
+## How to get to it (user POV)
+The 204px left side banner (desktop) or collapsible left drawer opened from the mobile top bar (phone) for each section; Add a machine on Machines; `/signin` signed out; the setup link the hub prints.
 
 ## Journeys
-- `e2e/journeys/visual/screens.spec.mjs`: `<screen> (<scheme>)`, `skills with a drawer open`,
-  `machines with a pairing command`, `rail collapsed` (desktop only), `sign-in: passkey`,
+- `e2e/journeys/visual/screens.spec.mjs`: `<screen> (<scheme>)` (covering all 20 screens
+  including `hook-new`, `hook-edit`, `subagents`, `subagent-detail`, `subagent-new`),
+  `skills with a drawer open`, `machines with a pairing command`, `sign-in: passkey`,
   `sign-in: setup link`, `sign-in: first run`, `sign-in: closed`.
 - `e2e/journeys/visual/theme.spec.mjs`: `System, Light and Dark each apply and are
   remembered (device in <light|dark>)`, `the theme switch is reachable and named on every
@@ -60,10 +67,11 @@ The rail (desktop) or collapsible left drawer opened from the mobile top bar (ph
 
 - `e2e/journeys/visual/structure.spec.mjs`: `the stylesheet has no @media nested in @media`,
   `desktop styles apply: <screen>` (computed styles of known controls at 1280px in the
-  light theme, from documents/design.md: 168px dark rail with the theme switch and
-  stripe dashes, paper ground, Inter UI, 22px titles, 8px sheets, solid ink-on-cream and
-  problem-red buttons, pill switches, segmented filters, the red !, plain notices; Home's
-  tape banner with the emblem and the Alfa Slab One wordmark. A control missing from a screen is skipped, except the
+  light theme, from `documents/design.md`: 204px brushed-plate left side banner with the
+  theme switch and five-stripe dashes, warm paper `#F5F2EB` ground, `Inter` UI, 22px
+  titles, 8px sheets, solid ink-on-cream and problem-red buttons, pill switches, segmented
+  filters, the red `!`, plain notices; Home's tape banner with the emblem and the
+  `Alfa Slab One` wordmark. A control missing from a screen is skipped, except the
   always-present ones).
 
 ## Evidence

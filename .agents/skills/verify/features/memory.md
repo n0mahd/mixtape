@@ -20,19 +20,24 @@
 
 ## Sub-features
 - **Dreaming** (`#dreaming`): background memory consolidation policy (`mixtape/dream.toml`)
-  controlled from `/memory`. Off by default; enabling or changing schedule, machine, or
-  allowlisted agent requires passkey session verification (24-hour window or confirmation
-  grant), while turning it off is 1-click without re-verification. Paired machines report
-  finished runs via `POST /api/dream/report` (client bearer token matching the reported
-  machine; secrets masked before saving to 0600 `dream-runs.json`, capped at 10) and query
-  fleet status via `GET /api/dream/status` (client token or passkey session).
+  controlled from `/memory#dreaming`. Off by default; enabling or changing schedule,
+  machine, or allowlisted agent (`DreamAgent`) requires passkey session verification
+  (24-hour window or confirmation grant), while turning it off is 1-click without
+  re-verification. Paired machines run via `mxtp dream status|run|maybe` (cross-harness
+  `symlink_metadata` session counter including Claude subagent sessions, strict allowlisted
+  argv runner — including Antigravity `agy` `--settings=` least-privilege allowlist and
+  fail-closed detection of empty exit-0 / soft-denial runs — `dream.lock`, and 60-minute
+  backoff), report finished runs via `POST /api/dream/report` (client bearer token matching
+  the reported machine; secrets masked before saving to 0600 `dream-runs.json`, capped at
+  10), and query fleet status via `GET /api/dream/status` (client token or passkey session).
 - Content scanner (decision "Content scanner flags risky text without blocking"): a flagged note shows the red `!` and
   a few words on its row, and its page has the flag at the top of the margin with its lines
-  behind an expand. Clean notes show nothing.
+  behind an expand, plus owner-only SHA-256-pinned **Dismiss** / **Restore** controls
+  (`POST /flags/dismiss`, `POST /flags/restore` in `security.md`). Clean notes show nothing.
 - List with live filters (`data-live`, a plain GET without script): text (name, description), Host (All Hosts / Shared / each host
   named in `metadata.host`), Kind tabs (all, user, feedback, project, reference, untyped);
-  host-scoped notes show their host; "No note matches."; collapsible **In Mixtape** and
-  **Outside Mixtape** sections.
+  host-scoped notes show their host; "No note matches."; collapsible **In Mixtape**
+  (initial 15-row window with **Show more** pagination) and **Outside Mixtape** sections.
 - Select mode on the global Memory list (`/memory?select=1`, **Select** in the toolbar,
   **Done** to leave): checkboxes, **Select all** (then **Clear**), a live "N selected",
   and **Delete**, which posts `/memory/bulk` and lands on `/memory/confirm` listing the
@@ -43,8 +48,9 @@
   without a host picker.
 - Note page: description, kind, host, file, "Links to" (with "(no page yet)" for missing
   targets) and "Linked from"; `[[name]]` in the text becomes a link only when that note
-  exists; inline **Delete note** confirmation for store notes (signed in only): one
-  Knowledge commit "Delete memory <name> in Mixtape", sent; the page is then 404.
+  exists; **Duplicate note** (`POST /memory/{name}/duplicate`), **Copy raw markdown**, and
+  inline **Delete note** confirmation for store notes (signed in only): one Knowledge
+  commit "Delete memory <name> in Mixtape", sent; the page is then 404.
 - Edit and Save store notes (including `memory/hosts/<host>/…`): one Knowledge commit
   `Edit memory <name> in Mixtape`, sent.
 
@@ -68,10 +74,19 @@
   offers only Decline / Reject. Hook proposals always require owner passkey confirmation
   (`approve_proposal:<id>`) and refuse `Actor::Agent` and `Actor::Cli`.
 
-## How to get to it (owner's view)
-Rail **Memory** → filters → a row → wiki links / aside links → pencil → **Save**.
-A note's page → **Delete note** → **Delete**. Memory → **Select** → tick notes →
-**Delete** → the confirm page → **Delete N notes**. A section's header folds it.
+## How to get to it (user POV)
+- Rail **Memory** → `#dreaming` controls, filters, **Show more** → a row → wiki links / aside links → **Duplicate note** / **Copy raw markdown** / pencil → **Save**.
+- A note's page → **Delete note** → **Delete**. Memory → **Select** → tick notes → **Delete** → the confirm page → **Delete N notes**. A section's header folds it.
+- Terminal: `mxtp memory list|show|add|edit|delete`, `mxtp dream status|run|maybe`.
+
+## Driving it with control-mixtape
+
+Preconditions:
+
+- Isolated world launched (`control-mixtape launch --run-id mem-check`) and `control-mixtape doctor --run-id mem-check` passed.
+
+- **Inspect Memory list and `#dreaming` off by default.** Run `control-mixtape browser --run-id mem-check goto /memory`, `control-mixtape browser --run-id mem-check snapshot --aria --path memory/list.aria.txt`, and `control-mixtape browser --run-id mem-check screenshot --path memory/list-desktop.png --viewport desktop` + `--path memory/list-phone.png --viewport phone` (`horizontalOverflow: false`, `errors: []`). Confirm `#dreaming` shows off by default.
+- **Verify CLI dreaming status.** On a paired machine run `control-mixtape mxtp --run-id mem-check laptop -- dream status`.
 
 ## Journeys
 `e2e/journeys/day-in-the-life/memory-return.spec.mjs`:
@@ -83,9 +98,10 @@ A note's page → **Delete note** → **Delete**. Memory → **Select** → tick
 
 Unit tests: `proposals.rs` and `proposal_review.rs` in `mixtape-web` (auth, body limit,
 keys refused, per-login limit, one proposal per key, approve commits and drops the text,
-decline drops it, signed out and read-only refused), `mixtape-client`'s
-`tests/memory_return.rs` (once per content, idle run writes and sends nothing, keys,
-`[keep]` and links stay).
+decline drops it, signed out and read-only refused), `crates/mixtape-client/tests/suite/memory_return.rs`
+(once per content, idle run writes and sends nothing, keys, `[keep]` and links stay), and
+`crates/mixtape-client/src/dream.rs` / `crates/mixtape-web/src/dream.rs` (Dreaming policy,
+Antigravity `--settings=` allowlist, fail-closed soft-denial, Claude subagent session counting).
 
 `e2e/journeys/catalog/memory.spec.mjs`:
 - the list filters by text, host and kind

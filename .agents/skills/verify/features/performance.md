@@ -26,18 +26,25 @@ and apply.
 - `GET /static/{*path}`
 
 ## Sub-features
-- Time to first render (first contentful paint) and load (Navigation Timing) of every
-  screen, read cold (after the 3 s store cache expires).
-- Save → commit with send-on-save switched off, then Send (start → finish).
-- `mxtp pair` with a code from `mixtape-hub pair-code`, then one timed `mxtp run` that
+- Time to first render (first contentful paint) and load (Navigation Timing) across the 12
+  perf-baselined core screens (subset of the 20 visual/axe screens), read cold (after the
+  3 s store cache expires; note stale-while-revalidate nuance where the sliced snapshot
+  cache serves stale briefly while refreshing in the background after 3 s or when the 2 s
+  watcher detects an outside change).
+- `/skills` wire payload and DOM node budget (lazy drawers keep collapsed rows light) plus
+  optimistic **All off** toggle latency (`<16ms` immediate visual flip via `optimistic.js`).
+- Save → commit, then Send (start → finish), plus Rust snapshot cache (`crates/mixtape-web/src/snapshot.rs`),
+  build-time asset minify/compression (`crates/mixtape-web/build/minify.rs`), and fork
+  budget (`crates/mixtape-web/src/fork_budget.rs`) tests.
+- `mxtp pair` with a code from `mxtp hub pair-code`, then one timed `mxtp run` that
   places all 300 bulk skills in `~/.claude/skills`.
 
-## How to get to it (owner's view)
-Skills → a skill →
-Edit → Save; front page → Send. On the machine: the install command's code, then mxtp.
+## How to get to it (user POV)
+Skills → a skill → Edit → Save; front page → Send. On the machine: the install command's code, then `mxtp`.
 
 ## Journeys
-- `e2e/journeys/perf/big-store.spec.mjs`: `a big store stays quick to read, save, send and apply`.
+- `e2e/journeys/perf/big-store.spec.mjs`: `a big store stays quick to read, save, send and apply` (measures the 12 core screens, `/skills` wire/DOM size, optimistic `All off` `<16ms`, Save, Send, and 300-skill `mxtp run`).
+- Rust tests: `crates/mixtape-web/src/snapshot.rs`, `crates/mixtape-web/src/fork_budget.rs`, `crates/mixtape-web/build/minify.rs`, `crates/mixtape-web/tests/suite/wire.rs`.
 
 ## Evidence
 `target/verify/<run>/perf.json` (per project), compared with `e2e/perf-baseline.json`:

@@ -9,39 +9,63 @@
 - `POST /mcp/bring-in`
 
 ## Sub-features
-- **In Mixtape**: every valid server in `<knowledge>/mcp.toml`, with what it runs (each part
-  quoted, control and direction-changing characters escaped, secret arguments shown as
-  `••••`), its env (a value that looks like a key shown as `••••`), the
-  paths it needs, which agents get it, and a grid of machines × agents from each machine's
-  last report: on, skipped (a `requires` path is missing or it was refused), problem (also
-  set up by hand there), not for this agent, not there yet, or no such agent. A server set
-  up by hand too gets the red circled `!` (the words in its title). Problems in `mcp.toml`
-  are listed above the sections. Both sections fold, like the other pages'.
+- **In Mixtape**: every valid Local (`stdio`), Remote (`http`), and Hub-run (`hub`) server
+  in `<knowledge>/mcp.toml`, with what it runs or calls (each part quoted, control and
+  direction-changing characters escaped, secret references `{secret:…}` shown cleanly and
+  never leaked), OAuth2 / Bearer / named-header auth configuration, tool allowlists and
+  human approval rules (`approve_tools` / `approve_destructive`), machine scoping
+  (`"Limit to specific machines"`, `#machines` grid), the paths it needs (`requires`),
+  which agents get it (including `ClaudeDesktop` via `mxtp mcp-stdio` and `T3`), links to
+  **Tools** (`/mcp/{name}/tools`) and **Activity** (`/mcp/activity`), and a grid of
+  machines × agents from each machine's last report: on, skipped (a `requires` path is
+  missing or it was refused), problem (also set up by hand there), not for this agent,
+  not there yet, or no such agent. A server set up by hand too gets the red circled `!`
+  (the words in its title). Problems in `mcp.toml` are listed above the sections. Both
+  sections fold, like the other pages'.
 - **Refused before saving or sending**: a value the agent would fill in (`${…}`, `{env:…}`,
   `{file:…}`), and a server whose command, arguments or env values name a file in the
   knowledge repo (any case, through links), with "A server can't run files from the knowledge
   repo yet."; mxtp refuses the same.
 - **Add / edit / rename / remove** (signed in; **Add a server** in the In Mixtape header,
-  **Edit** and **Remove** in a row, Remove asking first): one commit of `mcp.toml` ("Add the MCP server
-  x in Mixtape"), through the save path; Save sends. A stale page (mcp.toml changed since it
-  opened) and a value that looks like a key are refused in place, with "This looks like a
-  key or token. Mixtape doesn't hold keys yet, so it can't go in mcp.toml." The value is never
-  repeated.
+  **Edit** and **Remove** in a row, Remove asking first): supports Local, Remote (OAuth2 or
+  Bearer/header secret), and Hub-run (bubblewrap-sandboxed) servers, optional tool
+  allowlists/approvals, and `"Limit to specific machines"`; commits `mcp.toml` ("Add the
+  MCP server x in Mixtape") through the save path and ships via background sync while Live
+  (no pre-0108 check page interruption unless sync is paused). A stale page (`mcp.toml`
+  changed since it opened) and a raw key/token pasted directly into a plain field are
+  refused in place (directing the owner to store keys in the hub's **Secrets** keystore
+  with `{secret:NAME}`); the refused value is never echoed back.
+- **Secrets (live keystore section)**: signed-in owners manage keystore secrets directly on
+  `/mcp` (**Add secret**, per-key **Set/Replace** and **Remove** behind fresh passkey
+  confirmation; see `gateway.md`).
 - **Outside Mixtape**: servers the agents on the hub's own machine have in their own configs
-  (`~/.claude.json` user scope, read only; Codex, OpenCode `.jsonc` and `.json`, Pi,
-  Antigravity, Amp, Muse, Grok Build), without the ones Mixtape wrote. One that holds a key
-  or token shows env names only and "Stays on this machine: it needs a key, and Mixtape does
-  not hold keys yet"; a remote one stays too. Others get **Import**, which re-reads the
-  server from the agent's file (never from the form), turns home paths into `~/…`, and
-  adds it to `mcp.toml`. "Also in Mixtape" marks a name already there.
-- The check before sending lists new or changed servers (see `send.md`).
-- The Keys button is shown disabled: keys arrive with the gateway.
+  (`~/.claude.json` user scope, read only; `ClaudeDesktop`, Codex, OpenCode `.jsonc` and
+  `.json`, Pi, Antigravity, Amp, Muse, Grok Build, T3), without the ones Mixtape wrote.
+  Servers holding a key in Pi, Antigravity, or Codex offer **Import (with its key)** via
+  `/mcp/bring-in/key` (moving the secret into the hub keystore and referencing
+  `{secret:…}` in `mcp.toml`, while Claude Code's `~/.claude.json` stays read-only). Plain
+  servers get **Import**, which re-reads the server from the agent's file (never from the
+  form), turns home paths into `~/…`, and adds it to `mcp.toml`. "Also in Mixtape" marks a
+  name already there.
+- **Remote MCP multiplexing on `/mcp`**: browser `GET /mcp` renders this Hub UI page, while
+  Streamable HTTP MCP probes (Bearer auth or JSON/SSE `Accept`) on `/mcp` dispatch to
+  Optional Remote MCP over OAuth 2.1 (see `gateway.md`).
 
-## How to get to it (owner's view)
-Rail **MCP** (on phones, inside the collapsible left drawer). Signed in: **Add a server** in the In Mixtape
-header, or open a row for **Edit** / **Remove** (then **Remove** in its confirm), or open an
-Outside Mixtape row for **Import**. The form's agents choice is one segmented control
-(Every agent / Only / All except) over the agent checkboxes.
+## How to get to it (user POV)
+- Rail **MCP** (on phones, inside the collapsible left drawer). Signed in: **Add a server**
+  in the In Mixtape header, **Activity** log, **Secrets** section, or open a row for
+  **Tools** / **Edit** / **Remove**, or open an Outside Mixtape row for **Import** /
+  **Import (with its key)**. The form's agents choice is one segmented control (Every agent /
+  Only / All except) over the agent checkboxes, plus `"Limit to specific machines"`.
+- Terminal: `mxtp mcp list|show|add|edit|remove|activity`, `mxtp hub keystore list|set|remove`.
+
+## Driving it with control-mixtape
+
+Preconditions:
+
+- Isolated world launched (`control-mixtape launch --run-id mcp-check`) and `control-mixtape doctor --run-id mcp-check` passed.
+
+- **Inspect MCP list, Add form, and Activity log.** Run `control-mixtape browser --run-id mcp-check goto /mcp`, `control-mixtape browser --run-id mcp-check snapshot --aria --path mcp/list.aria.txt`, `control-mixtape browser --run-id mcp-check screenshot --path mcp/list-desktop.png --viewport desktop`, and `--path mcp/list-phone.png --viewport phone` (`horizontalOverflow: false`, `errors: []`). Then visit `/mcp/new` and `/mcp/activity` and verify Local/Remote/Hub kind controls, Secrets section, and Activity log load `200` with zero console errors.
 
 ## Journeys
 `e2e/journeys/catalog/mcp.spec.mjs` (desktop; screenshots at 1280 and 390 in light and
@@ -59,7 +83,6 @@ an MCP server change. Side effects: a commit of `mcp.toml` in Knowledge per chan
 - The journey runs at desktop only; it sets the widths and schemes itself.
 - The visual baselines for `/mcp` (`screens.spec.mjs`) need re-recording after the restyle.
 - Outside Mixtape reads only the hub's own machine; other machines' servers need Local Mixtape.
-- Hub and remote servers, the gateway and the keystore (phase IV).
 
 ## Gotchas
 - The page reads outside servers on every request (not cached with the store), so a change

@@ -32,13 +32,13 @@ This feature has no hub routes of its own; it drives Send and the client API.
 - A project checkout (`~/Projects/shop`, cloned from its remote) gets its own `stock` skill
   in every harness run inside it.
 
-## How to get to it (owner's view)
+## How to get to it (user POV)
 
-Front page → **To Review** → **Send** (passkey tap). On the machine: `mxtp pair <hub>
-<code> --machine laptop`, then `mxtp run`. Machines shows the laptop "Update 1, up to
-date" with a row per harness. Per-agent switches have no control in the hub yet
-(`skills_place::set_agents` refuses), so the owner edits `mixtape/placements.toml` in
-Knowledge, commits, and the front page offers Send again.
+Home → **To Review** → **Send** (or automatic background sync once signed in). On the
+machine: `mxtp pair <hub> <code> --machine laptop`, then `mxtp run`. Machines shows the
+laptop "Update 1, up to date" with a row per agent harness (`T3 Code`, `Herdr`, and
+`ClaudeDesktop` are hosts/MCP-only consumers rather than harness rows). Per-agent switches
+toggle directly in the Hub UI (`placements.md`) and commit `mixtape/placements.toml`.
 
 ## Journeys
 
@@ -49,9 +49,9 @@ viewport; phone skips with that reason). Probes are in `e2e/lib/harnesses.mjs`
 - the owner sends and a laptop with every harness applies it
 - every harness lists the global skills
 - instructions, hooks and subagents are seen where each harness reports them
-- Claude Code runs the no-rm hook cleanly (`test.fail`: bug, below)
-- a skill switched off for some agents is gone for them only (`test.fail`: bug, below)
-- a project checkout's own skill shows inside it (`test.fail`: bug, below)
+- Claude Code runs the `no-rm` hook cleanly
+- a skill switched off for some agents in `mixtape/placements.toml` is gone for them only
+- a project checkout's own skill (`stock`) shows inside it across harnesses
 - every harness mxtp knows is probed (keeps the probes in step with `mixtape-harness` layouts)
 
 `e2e/journeys/harnesses/skill-plugin.spec.mjs`: a server written as
@@ -80,6 +80,7 @@ fresh git folder outside the repo and the real HOME.
 | Gemini CLI | skills with `[Disabled]` | `gemini skills list` (`GEMINI_CLI_TRUST_WORKSPACE=true` for a project run) |
 | Copilot CLI | skills with `enabled`, `~/.copilot/copilot-instructions.md` | `copilot skill list --json`, `copilot instruction list` |
 | Cursor, Kiro | nothing: recorded as a gap | `cursor-agent` has no offline listing; `kiro-cli` lists only after a sign-in |
+| Claude Desktop (MCP host) | wired via `mxtp mcp-stdio` in `claude_desktop_config.json` (tracked in `claude-desktop-mcp.json`) | verified by `crates/mixtape-harness/src/mcp/` and `crates/mixtape-client/src/mcp_proxy.rs` (consumes skills/memory/instructions via MCP rather than harness folders) |
 
 ## Evidence
 
@@ -87,28 +88,15 @@ fresh git folder outside the repo and the real HOME.
   placements change waiting, and sent.
 - Per probe a text attachment `<harness> · <step>.txt`: the parsed summary and what the
   harness itself printed. Each `mxtp run` output is attached too.
-- Side effects: `mxtp run` says `Release 1 is applied` / `Release 2 is applied`; Knowledge
+- Side effects: `mxtp run` says `Update 1 is applied` / `Update 2 is applied`; Knowledge
   isn't ahead of its remote after Send.
-
-## Bugs found (kept as `test.fail` with a `bug` annotation)
-
-- mxtp ignores `mixtape/placements.toml`: nothing in `crates/mixtape-client` reads it or writes
-  a switch, so `pdf-tools` switched off for claude-code, codex and pi is still listed and on
-  in all three (decision 0027, `documents/skills.md`).
-- Projects never reach machines: `release::build` leaves projects out of updates and mxtp
-  looks for no checkouts, so Claude Code (which reads only `.claude/skills` in a repo) doesn't
-  list shop's `stock`. Codex, OpenCode, Pi, Amp, Muse, Grok Build and Antigravity read
-  `.agents/skills` themselves and do.
-- A hook script without the execute bit is installed silently: mxtp checks only that the
-  script exists and writes its bare path as the command, so Claude Code's run fails with
-  "Permission denied" (exit 126). The seed's `check.sh` is committed 100644.
 
 ## Gaps
 
 - Instruction files: OpenCode, Amp, Antigravity and Gemini CLI have no offline way to say
   which they loaded. Codex shows the text, not the path.
 - Cursor and Kiro can't be asked offline at all, so what mxtp writes for them is checked
-  only by `crates/mixtape-client/tests/run.rs` and the facts in `HARNESSES.md`.
+  only by `crates/mixtape-client/tests/suite/run.rs` and the facts in `HARNESSES.md`.
 - Gemini CLI's and Copilot CLI's hooks show only in a signed-in session, so the hooks Mixtape
   writes there are checked against the formats, not seen by the agents. Gemini CLI and
   Copilot CLI are usually not installed under mise: put their `node_modules/.bin` on PATH
@@ -143,5 +131,3 @@ fresh git folder outside the repo and the real HOME.
 - OpenCode's `/api/skill` shows only built-ins for the first seconds; the probe polls until
   the list stops changing. `opencode debug agents` also needs loopback.
 - Without `AMP_API_KEY` Amp starts a sign-in flow and hangs; a dummy key is never used offline.
-- Machines counts 6 skills for OpenCode, Amp, Muse and Grok Build (they read both
-  `~/.claude/skills` and `~/.agents/skills`), but each harness lists every skill once.

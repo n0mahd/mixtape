@@ -18,23 +18,29 @@ GitHub source and updated in place (documents/skills.md).
 - Per skill: unedited skills update; edited ones merge; a clash is shown and nothing is
   written. The lock entry moves to the new folder hash; an execute-bit change counts.
 - **Update all** (`/skills/updates/all`): batch preview classifying every updatable skill
-  as Clean, Merged, Conflict (skipped), Flagged (content scanner flag or added/changed
-  executable `0755` script, skipped for individual passkey review) or Error; applies Clean
-  and Merged skills in one atomic commit per affected repo with stale-folder checks under
-  the git lock.
+  as Clean, Merged, Conflict (unticked by default, with explicit opt-in overwrite controls:
+  **Select conflicts**, **Overwrite selected**, **Overwrite all conflicts**, plus CLI parity
+  via `mxtp skills updates apply --overwrite-conflicts`), Flagged (content scanner flag or
+  added/changed executable `0755` script, skipped for individual passkey review) or Error;
+  applies selected skills in one atomic commit per affected repo with stale-folder checks
+  under the git lock.
 - **Auto-update** (`POST /skills/updates/auto` + 6h hub background loop): settings live in
-  `mixtape/placements.toml` (`[updates] auto-update-all` and per-skill `auto-update`).
-  Strictly commits only unedited, clean, unflagged, non-executable updates with trailer
-  `Mixtape-Change: auto-update`; edited, clashing, flagged or executable updates are held
-  for owner review in Home's **To review**.
+  `mixtape/placements.toml` (`[updates] auto-update-all` and per-skill `auto-update`),
+  surfaced as inline **Auto-update** switches directly on `/skills/updates` as well as each
+  tracked skill's drawer and Settings. Strictly commits only unedited, clean, unflagged,
+  non-executable updates with trailer `Mixtape-Change: auto-update`; edited, clashing,
+  flagged or executable updates are held for owner review in Home's **To review**.
 - **Add from GitHub** (`/skills/add-github`): parses `owner/repo`, `https://github.com/owner/repo`, subfolder URLs (`/tree/<ref>/<folder>`), and direct `SKILL.md` links (`/blob/<ref>/<folder>/SKILL.md`), preserving any subfolder when **Branch or tag** is filled in and falling back cleanly for slash-containing branch names (`release/v1`). Discovers skills via `GitHub::list_tree`, fetches public file blobs from `raw.githubusercontent.com` verified against each file's exact `git_blob_sha` (with REST blob API fallback so large repos use 1 REST API request), refuses symlinks, submodules, unsafe slugs and oversized folders, runs the content scanner before adding, offers **Select all** / **Select none** with a live `N selected` counter in Step 2 (skipping disabled "Already in Mixtape" rows; flagged skills start unticked), and installs into Global or a registered project in one atomic commit with v1.7.0 lock records.
 - Project locks are written in the same project commit; the hub's global `.skill-lock.json`
-  is updated atomically on disk after commit (creating parent `0700` dir, refusing symlinks).
+  is updated atomically on disk after commit (creating parent `0700` dir, refusing symlinks)
+  so updated or kept-mine global skills advance to the new tree hash and show
+  `"Current, with your edits"` on subsequent checks rather than re-offering v1.
 - Rate limits say when to try again; redirects stay on the API's origin; a folder hash
   that doesn't add up is refused. A passkey session is needed.
 
-- Update all's rows each have a tick (Clean and Merged, ticked by default); an unticked
-  row still posts its pins without `s{i}` and is skipped. Conflict, Flagged and Error rows
+- Update all's rows each have a tick (Clean and Merged ticked by default; Conflict unticked
+  by default unless opted in with **Select conflicts** / individual tick / **Overwrite all conflicts**);
+  an unticked row still posts its pins without `s{i}` and is skipped. Flagged and Error rows
   are disabled, with a pill and a **Review** link to the skill's own page.
 - Home's To review lists each update the auto-update loop held ("Skill update X waits for
   you", the reason, **Review** to its update page).
@@ -42,7 +48,7 @@ GitHub source and updated in place (documents/skills.md).
 ## How to get to it (user POV)
 - Left side banner → **Skills** → **Updates** (`/skills/updates`) → **Check for updates** → a skill with an update → **Update** (or **Update all**).
 - Left side banner → **Skills** → **Add from GitHub** (`/skills/add-github`) → paste `owner/repo`, a `/tree/<ref>/<folder>` URL, or a `/blob/<ref>/<folder>/SKILL.md` URL → **Discover skills** → **Select all** / **Select none** or tick rows → **Add selected**.
-- Terminal: `mxtp skills add <owner/repo-or-url>`, `mxtp skills updates check`, `mxtp skills updates apply --all`.
+- Terminal: `mxtp skills add <owner/repo-or-url>`, `mxtp skills updates check`, `mxtp skills updates apply --all [--overwrite-conflicts]`.
 
 ## Driving it with control-mixtape
 
@@ -56,7 +62,7 @@ Preconditions:
 
 ## Journeys
 Driven by HTTP tests through the router against a stand-in GitHub API with real git
-(`crates/mixtape-web/tests/updates.rs`).
+(`crates/mixtape-web/tests/suite/updates.rs`).
 
 `e2e/journeys/catalog/updates.spec.mjs` drives the real hub binary against the stand-in in
 `e2e/lib/github.mjs` (the hub's `HTTPS_PROXY` points at it; it answers only
@@ -71,7 +77,7 @@ Driven by HTTP tests through the router against a stand-in GitHub API with real 
 Commits in the owning repo, the lock file at `HEAD`, and the stand-in's request log. In
 the browser journeys: no request before the check, one tree listing per check, no
 refused proxy target, `check.sh` still 100755, Knowledge's remote at the update, the
-global lock (outside git) byte for byte unchanged, and shop's `computedHash` matching.
+global `.skill-lock.json` updated atomically on disk, and shop's `computedHash` matching.
 
 `e2e/journeys/distribute/background-sync.spec.mjs`:
 - Auto-update: the default switch in Settings' Background sync commits
@@ -108,5 +114,7 @@ gaining a 0755 script; acme/extras for Add from GitHub):
   skill, rate limits and unknown repos.
 
 ## Gotchas
-- After layout's merge the next check still offers it: its record is in the global lock,
-  outside git and left at v1 (documents/skills.md says so).
+- Keep-my-edits / merged global skills advance their tree hash in `.skill-lock.json` on
+  disk so subsequent checks report `"Current, with your edits"` instead of looping on the
+  same upstream commit; if the global lock file is missing or symlinked, updates refuse or
+  leave it unchanged rather than following a symlink.
