@@ -568,9 +568,14 @@ pub(crate) fn home_notices(s: &AppState) -> Vec<Notice> {
                 (_, n) => format!("{n} items"),
             };
             let verb = if total == 1 { "waits" } else { "wait" };
+            let href = if others.len() == 1 && others.contains_key("hook") {
+                "/hooks#hook-proposals"
+            } else {
+                "/proposals"
+            };
             out.push(Notice {
                 text: format!("{what} from {machine} {verb} for you"),
-                href: "/proposals".to_owned(),
+                href: href.to_owned(),
                 action: "Review",
                 category: crate::views::NoticeCategory::Incoming,
             });

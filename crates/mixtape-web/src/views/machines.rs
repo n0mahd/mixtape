@@ -190,7 +190,10 @@ pub fn classify_client_message(text: &str) -> ClientMessage {
         return ClientMessage::NotesToBringIn(n);
     }
     let hook_skipped = text.starts_with("hook ")
-        && (text.contains(" skipped here: ") || text.contains(" skipped: "));
+        && (text.contains(" skipped here: ")
+            || text.contains(" skipped: ")
+            || text.contains(" stays on this machine")
+            || text.contains(" wasn't queued for the hub"));
     let not_yet = text.contains("isn't in Mixtape yet") || text.contains("aren't in Mixtape yet");
     // Skill, instruction, subagent, hook and MCP config conflicts belong on Home or their
     // own section, never as red machine faults on the Machines tab.

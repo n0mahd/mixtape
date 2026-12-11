@@ -140,6 +140,110 @@ pub struct PairResponse {
     pub latest_release: Option<u64>,
 }
 
+/// At most this many outside hooks are reported per harness.
+pub const MAX_OUTSIDE_HOOKS_PER_HARNESS: usize = 50;
+
+/// Maximum character length of a reported outside hook's redacted command summary.
+pub const MAX_OUTSIDE_HOOK_COMMAND_CHARS: usize = 200;
+
+/// Maximum character length of metadata text fields on [`OutsideHookSummary`].
+const MAX_OUTSIDE_HOOK_FIELD_CHARS: usize = 300;
+
+/// Compact, secret-masked metadata for one hook found outside Mixtape in a harness's config.
+/// Never carries raw secrets (commands are redacted via [`redact_hook_command`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutsideHookSummary {
+    /// Stable item key (`hook:<config>#<fingerprint>`), never containing the raw command.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    /// Harness-native event name (e.g. `PreToolUse`, `BeforeTool`).
+    pub event: String,
+    /// Tool/matcher pattern, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    /// Secret-masked, bounded display summary of the hook command.
+    pub command: String,
+    /// Config file path on the machine (`~/...`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config: String,
+    /// Suggested Mixtape hook slug (e.g. `claude-pre-tool-use`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Why this hook cannot be brought in automatically, or `None` when importable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
+fn clean_bounded(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut last_space = true;
+    for c in text.chars() {
+        let mapped = if c.is_control() || c.is_whitespace() {
+            ' '
+        } else {
+            c
+        };
+        if mapped == ' ' {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(mapped);
+            last_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut cut: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+/// Redacts credentials and bounds a hook command before it leaves a machine in a report.
+///
+/// Runs `mask_secrets`, argument-level `mask_command`, and a final `secret_line` check so
+/// raw secrets never appear in [`OutsideHookSummary::command`].
+#[must_use]
+pub fn redact_hook_command(command: &str) -> String {
+    let normalized = clean_bounded(command, 2048);
+    if normalized.is_empty() {
+        return String::new();
+    }
+    let masked = crate::catalog::secret::mask_secrets(&normalized);
+    let words: Vec<String> = masked.split_whitespace().map(str::to_owned).collect();
+    let arg_masked = crate::catalog::secret::mask_command(None, &words).join(" ");
+    let safe = if crate::catalog::secret::secret_line(&arg_masked).is_some() {
+        crate::catalog::secret::HIDDEN.to_owned()
+    } else {
+        arg_masked
+    };
+    clean_bounded(&safe, MAX_OUTSIDE_HOOK_COMMAND_CHARS)
+}
+
+/// Sanitizes and bounds every field of an [`OutsideHookSummary`], ensuring no control
+/// characters, oversized fields, or unmasked secrets are persisted or displayed.
+#[must_use]
+pub fn sanitize_outside_hook(item: OutsideHookSummary) -> OutsideHookSummary {
+    OutsideHookSummary {
+        key: clean_bounded(&item.key, MAX_OUTSIDE_HOOK_FIELD_CHARS),
+        event: clean_bounded(&item.event, 80),
+        matcher: item
+            .matcher
+            .map(|m| clean_bounded(&m, MAX_OUTSIDE_HOOK_FIELD_CHARS))
+            .filter(|m| !m.is_empty()),
+        command: redact_hook_command(&item.command),
+        config: clean_bounded(&item.config, MAX_OUTSIDE_HOOK_FIELD_CHARS),
+        name: clean_bounded(&item.name, 120),
+        blocked: item
+            .blocked
+            .map(|b| clean_bounded(&b, MAX_OUTSIDE_HOOK_FIELD_CHARS))
+            .filter(|b| !b.is_empty()),
+    }
+}
+
 /// How one harness looks on a client after it applied a release.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HarnessReport {
@@ -151,6 +255,10 @@ pub struct HarnessReport {
     /// `linked`, `imports`, `separate` or `missing`.
     pub instructions: String,
     pub hooks_managed: u32,
+    /// Outside hooks found in this harness's own config (never managed Mixtape entries;
+    /// secret-masked and bounded). Absent in reports from older clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks_outside: Vec<OutsideHookSummary>,
     /// Subagent definitions linked from Mixtape's copies (Claude Code only so far). Absent
     /// in reports from older clients.
     #[serde(default)]
@@ -673,5 +781,82 @@ mod tests {
         ] {
             assert!(!is_benign_requires_skip(real), "must not hide: {real}");
         }
+    }
+
+    #[test]
+    fn outside_hooks_round_trip_and_older_harness_reports_still_deserialize() {
+        let old = r#"{"kind":"claude-code","present":true,"skills_from_mixtape":1,"skills_outside":0,"broken":0,"instructions":"linked","hooks_managed":2}"#;
+        let parsed: HarnessReport = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.hooks_outside, []);
+        let reserialized = serde_json::to_value(&parsed).unwrap();
+        assert!(
+            reserialized.get("hooks_outside").is_none(),
+            "empty hooks_outside is omitted for wire backward compatibility"
+        );
+
+        let mut with_hook = parsed;
+        with_hook.hooks_outside.push(OutsideHookSummary {
+            key: "hook:~/.claude/settings.json#abc123def456".to_owned(),
+            event: "PreToolUse".to_owned(),
+            matcher: Some("Bash".to_owned()),
+            command: "~/.claude/hooks/guard.sh".to_owned(),
+            config: "~/.claude/settings.json".to_owned(),
+            name: "guard".to_owned(),
+            blocked: None,
+        });
+        let val = serde_json::to_value(&with_hook).unwrap();
+        assert_eq!(val["hooks_outside"][0]["event"], "PreToolUse");
+        assert_eq!(
+            serde_json::from_value::<HarnessReport>(val).unwrap(),
+            with_hook
+        );
+    }
+
+    #[test]
+    fn redact_hook_command_never_leaks_secrets_and_preserves_safe_commands() {
+        assert_eq!(
+            redact_hook_command("python3 ~/.claude/hooks/guard.py --strict"),
+            "python3 ~/.claude/hooks/guard.py --strict"
+        );
+        for (raw, leak) in [
+            (
+                "OPENAI_API_KEY=sk-proj-0123456789abcdefABCDEF0123456789abcdefABCD ./run.sh",
+                "sk-proj-",
+            ),
+            (
+                "curl -H \"Authorization: Bearer ghp_0123456789abcdef0123456789abcdef0123\" https://api.example.com",
+                "ghp_",
+            ),
+            (
+                "curl -s https://hooks.example.invalid/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+                "XXXXXXXXXXXXXXXXXXXXXXXX",
+            ),
+            (
+                "my-tool --api-key supersecretvalue1234567890",
+                "supersecretvalue",
+            ),
+            (
+                "curl -u admin:hunter2secret https://example.com",
+                "hunter2secret",
+            ),
+            (
+                "sh -c 'API_KEY=\"sk-live-secret0123456789abcd\" ./run.sh'",
+                "sk-live-secret",
+            ),
+        ] {
+            let masked = redact_hook_command(raw);
+            assert!(
+                !masked.contains(leak),
+                "leaked {leak:?} in {masked:?} (from {raw:?})"
+            );
+            assert!(
+                crate::catalog::secret::secret_line(&masked).is_none(),
+                "still triggers secret_line: {masked:?}"
+            );
+        }
+        let long = format!("echo {}", "a".repeat(400));
+        let bounded = redact_hook_command(&long);
+        assert!(bounded.chars().count() <= MAX_OUTSIDE_HOOK_COMMAND_CHARS);
+        assert!(bounded.ends_with('…'));
     }
 }

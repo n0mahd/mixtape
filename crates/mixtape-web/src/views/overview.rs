@@ -108,7 +108,7 @@ pub fn overview(
     });
     Overview {
         repairs: crate::hook_repair::rows(&snap.outside, this_machine),
-        tiles: tiles(snap),
+        tiles: tiles_with_remote(snap, hub, clients),
         problems: c
             .problems
             .iter()
@@ -124,8 +124,13 @@ pub fn overview(
 }
 
 /// One tile per stripe, in the logo's order; none while the hub holds and finds nothing.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(super) fn tiles(snap: &Snapshot) -> Vec<Tile> {
+    tiles_with_remote(snap, "", &[])
+}
+
+#[allow(clippy::too_many_lines)]
+fn tiles_with_remote(snap: &Snapshot, hub: &str, clients: &[crate::clients::Client]) -> Vec<Tile> {
     let c = &snap.catalog;
     let global_skills = c
         .skills
@@ -160,7 +165,8 @@ pub(super) fn tiles(snap: &Snapshot) -> Vec<Tile> {
         1 => "Note in Mixtape".to_owned(),
         _ => "Notes in Mixtape".to_owned(),
     };
-    let found_hooks = crate::import::outside_hooks_count(snap);
+    let found_hooks = crate::import::outside_hooks_count(snap)
+        + super::hooks::remote_outside_hooks(hub, clients).len();
     let hooks_detail = match (c.hooks.len(), found_hooks) {
         (0, 0) => "None yet".to_owned(),
         (_, 0) => "In Mixtape".to_owned(),
@@ -278,6 +284,7 @@ fn notices(
         }
     }
     notices.extend(machine_notes(hub, clients, returning));
+    notices.extend(machine_outside_hooks(hub, clients));
     for p in &snap.projects {
         let n = claude_missing(snap, p);
         if n > 0 {
@@ -356,6 +363,30 @@ fn machine_notes(
     by_machine
         .into_iter()
         .filter_map(|(m, notes, projects)| notes_notice(m, notes, projects))
+        .collect()
+}
+
+/// Outside hooks reported by other paired machines, one line per machine, routed to
+/// `/hooks#outside` (never to `/machines`).
+fn machine_outside_hooks(hub: &str, clients: &[crate::clients::Client]) -> Vec<Notice> {
+    let mut by_machine: std::collections::BTreeMap<String, (String, usize)> =
+        std::collections::BTreeMap::new();
+    for row in super::hooks::remote_outside_hooks(hub, clients) {
+        let key = row.machine.to_ascii_lowercase();
+        let entry = by_machine.entry(key).or_insert_with(|| (row.machine, 0));
+        entry.1 += 1;
+    }
+    by_machine
+        .into_values()
+        .map(|(machine, count)| Notice {
+            text: format!(
+                "{} on {machine}",
+                plural(count, "outside hook", "outside hooks")
+            ),
+            href: "/hooks#outside".to_owned(),
+            action: "Review",
+            category: NoticeCategory::Incoming,
+        })
         .collect()
 }
 

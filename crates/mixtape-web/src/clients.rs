@@ -4,7 +4,9 @@
 use std::sync::Mutex;
 
 use axum::http::{HeaderMap, header};
-use mixtape_core::distribution::{PROTOCOL_HEADER, PROTOCOL_VERSION, Report};
+use mixtape_core::distribution::{
+    MAX_OUTSIDE_HOOKS_PER_HARNESS, PROTOCOL_HEADER, PROTOCOL_VERSION, Report, sanitize_outside_hook,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::json_store::JsonFile;
@@ -83,6 +85,21 @@ fn version_text(raw: &str) -> Option<String> {
 /// (seconds), so mxtp's every-minute run isn't a disk write on the hub each time. A
 /// hub restart can lose up to this much of `last_seen`.
 const SEEN_EVERY: u64 = 60;
+
+/// Bounds and secret-redacts any `hooks_outside` entries on an incoming client report
+/// before persisting to `clients.json`.
+fn sanitize_report(mut report: Report) -> Report {
+    for h in &mut report.harnesses {
+        if h.hooks_outside.len() > MAX_OUTSIDE_HOOKS_PER_HARNESS {
+            h.hooks_outside.truncate(MAX_OUTSIDE_HOOKS_PER_HARNESS);
+        }
+        h.hooks_outside = std::mem::take(&mut h.hooks_outside)
+            .into_iter()
+            .map(sanitize_outside_hook)
+            .collect();
+    }
+    report
+}
 
 /// The same report apart from when it was made.
 fn same_report(a: &Report, b: &Report) -> bool {
@@ -305,6 +322,7 @@ impl Clients {
         build: &Build,
         now: u64,
     ) -> Result<bool, String> {
+        let report = report.map(sanitize_report);
         let mut list = self.lock();
         let Some(client) = list.iter_mut().find(|c| c.id == id) else {
             return Err("unknown client".to_owned());

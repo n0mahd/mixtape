@@ -2,7 +2,7 @@
 <section class="section" id="outside" data-fold="hooks-outside">
   <div class="section-head is-collapsible">
     <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
-      <span class="num" aria-hidden="true">II</span><h2>Outside Mixtape</h2><span class="count">{{ outside.rows.len() }}</span>
+      <span class="num" aria-hidden="true">II</span><h2>Outside Mixtape</h2><span class="count">{{ outside.rows.len() + page.remote_outside_hooks.len() }}</span>
     </button>
     {% if page.signed_in && outside.importable > 1 %}
     <form class="head-action" method="post" action="/import/hooks" data-send-on-save>
@@ -13,7 +13,7 @@
     <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Outside Mixtape"><span class="chev" aria-hidden="true"></span></button>
   </div>
   <div class="section-body">
-  {% if outside.rows.is_empty() %}
+  {% if outside.rows.is_empty() && page.remote_outside_hooks.is_empty() %}
   <p class="empty">No agent on this machine has hooks of its own.</p>
   {% else %}
   <ul class="rows" data-filterable>
@@ -54,6 +54,39 @@
           </div>
           {% else if page.can_sign_in && f.importable %}
           <a class="link-cap" href="/signin?next=/hooks">Sign in to import</a>
+          {% endif %}
+        </div>
+      </details>
+    </li>
+    {% endfor %}
+    {% for r in page.remote_outside_hooks %}
+    <li data-filter-text="{{ r.name }} {{ r.command }} {{ r.harness }} {{ r.event }} {{ r.config }} {{ r.machine }}">
+      <details class="row">
+        <summary>
+          <span class="mark lead" role="img" aria-label="{{ r.harness }}" title="{{ r.harness }}">{{ r.icon|safe }}</span>
+          <span class="row-main">
+            <span class="row-title-line">
+              <span class="row-name mono-name">{{ r.command }}</span>
+              <span class="badge badge-muted">{{ r.machine }}</span>
+            </span>
+          </span>
+          <span class="row-meta">{{ r.event }}</span>
+          {% if !r.flag.is_empty() %}<span class="row-flag">{{ r.flag }}</span>{% endif %}
+          <span class="chev" aria-hidden="true"></span>
+        </summary>
+        <div class="drawer">
+          <dl class="facts">
+            <dt>Machine</dt><dd>{{ r.machine }}</dd>
+            <dt>Agent</dt><dd>{{ r.harness }}</dd>
+            {% if !r.config.is_empty() %}<dt>Config</dt><dd class="mono">{{ crate::views::breakable(r.config)|safe }}</dd>{% endif %}
+          </dl>
+          <pre class="ink-block">{{ r.command }}</pre>
+          {% if !r.flag.is_empty() %}
+          <p class="problem-line">{% include "problem_icon.html" %}<span>{{ r.flag }}</span></p>
+          {% else if !pending_hooks.rows.is_empty() %}
+          <div class="row-actions">
+            <a class="link-cap" href="#hook-proposals">Review proposal</a>
+          </div>
           {% endif %}
         </div>
       </details>
