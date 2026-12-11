@@ -6,8 +6,8 @@ use std::path::Path;
 
 use mixtape_core::distribution::{
     HarnessReport, InstalledSkill, InstructionLink, MAX_OUTSIDE_HOOKS_PER_HARNESS,
-    OutsideHookSummary, OutsideKind, OutsideSkill, command_holds_secret, redact_hook_command,
-    sanitize_outside_hook,
+    MAX_OUTSIDE_MCP_PER_HARNESS, OutsideHookSummary, OutsideKind, OutsideMcpReport, OutsideSkill,
+    command_holds_secret, redact_hook_command, sanitize_outside_hook, sanitize_outside_mcp,
 };
 use mixtape_core::kernel::HarnessKind;
 use mixtape_fs::Sources;
@@ -117,6 +117,7 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
     let layouts = mixtape_harness::layouts();
     let views = mixtape_fs::scan_harnesses(&sources);
     let outside_hooks = outside_hooks_by_harness(&sources, &views);
+    let outside_mcp = outside_mcp_by_harness(home);
     views
         .into_iter()
         .zip(layouts)
@@ -148,6 +149,7 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
             };
             let mcp_names = managed_mcp(view.kind, home);
             let hooks_outside = outside_hooks.get(&view.kind).cloned().unwrap_or_default();
+            let mcp_outside = outside_mcp.get(&view.kind).cloned().unwrap_or_default();
             HarnessReport {
                 kind: view.kind,
                 present: view.present,
@@ -170,6 +172,7 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
                     .by_hand
                     .get(&view.kind)
                     .map_or_else(Vec::new, |n| n.iter().cloned().collect()),
+                mcp_outside,
             }
         })
         .collect()
@@ -214,6 +217,255 @@ fn outside_hooks_by_harness(
         }));
     }
     by_kind
+}
+
+/// Rewrites `$HOME/...` paths (including `--flag=/home/u/...`) to `~/...` so personal
+/// usernames never leave a machine in reports and imported configs stay portable.
+fn home_relative(value: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
+        return value.to_owned();
+    }
+    let one = |v: &str| match v.strip_prefix(home) {
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        Some("") => "~".to_owned(),
+        _ => v.to_owned(),
+    };
+    value.split('=').map(one).collect::<Vec<_>>().join("=")
+}
+
+/// Compact, secret-free summaries of outside MCP servers discovered on this machine,
+/// grouped by harness and bounded per harness.
+#[must_use]
+pub fn outside_mcp_by_harness(home: &Path) -> BTreeMap<HarnessKind, Vec<OutsideMcpReport>> {
+    let home_str = home.to_string_lossy().into_owned();
+    let mut by_kind: BTreeMap<HarnessKind, Vec<OutsideMcpReport>> = BTreeMap::new();
+    for o in mixtape_fs::mcp::scan_outside(home) {
+        let list = by_kind.entry(o.kind).or_default();
+        if list.len() >= MAX_OUTSIDE_MCP_PER_HARNESS {
+            continue;
+        }
+        let target = if o.found.remote {
+            o.found.url.clone().unwrap_or_default()
+        } else {
+            o.found
+                .shown
+                .split(' ')
+                .map(|w| home_relative(w, &home_str))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (command, args, env) = if !o.found.key_held && !o.found.remote {
+            (
+                home_relative(&o.found.command, &home_str),
+                o.found
+                    .args
+                    .iter()
+                    .map(|a| home_relative(a, &home_str))
+                    .collect(),
+                o.found
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), home_relative(v, &home_str)))
+                    .collect(),
+            )
+        } else {
+            (String::new(), Vec::new(), BTreeMap::new())
+        };
+        let cleanup_notice = Some(mixtape_fs::mcp::outside_cleanup_notice(
+            o.kind,
+            &o.file,
+            &o.found.name,
+        ));
+        let key = format!("mcp:{}:{}#{}", o.kind.id(), o.file, o.found.name);
+        if let Some(clean) = sanitize_outside_mcp(OutsideMcpReport {
+            key,
+            name: o.found.name,
+            transport: o.found.transport,
+            target,
+            command,
+            args,
+            env,
+            url: o.found.url,
+            has_secrets: o.found.key_held,
+            secret_env_keys: o.found.secret_keys,
+            config: o.file,
+            cleanup_notice,
+        }) {
+            list.push(clean);
+        }
+    }
+    by_kind
+}
+
+/// Runs `mxtp mcp propose [name|--all] [--dry-run] [--json]` against this machine's local
+/// harness configs, syncing secret-free outside MCP metadata to the paired hub immediately
+/// so it appears under `/mcp#outside-mixtape`.
+///
+/// # Errors
+/// Invalid arguments, missing pairing config (when reporting), or hub communication failure.
+#[allow(clippy::too_many_lines)]
+pub fn run_mcp_propose_cli(
+    paths: &crate::config::Paths,
+    args: &[&str],
+) -> Result<std::process::ExitCode, String> {
+    let mut target: Option<String> = None;
+    let mut all = false;
+    let mut dry_run = false;
+    let mut as_json = false;
+    for &arg in args {
+        match arg {
+            "--all" => all = true,
+            "--dry-run" => dry_run = true,
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "usage:\n  mxtp mcp propose [--json]                      list local outside MCP servers\n  mxtp mcp propose <name|--all> [--dry-run] [--json]\n                                                 publish secret-free outside MCP metadata to your hub"
+                );
+                return Ok(std::process::ExitCode::SUCCESS);
+            }
+            a if a.starts_with('-') => return Err(format!("unknown flag {a}")),
+            word => {
+                if target.is_some() {
+                    return Err(format!("unexpected argument {word:?}"));
+                }
+                target = Some(word.to_owned());
+            }
+        }
+    }
+    if target.is_some() && all {
+        return Err("pass either a server name or --all, not both".to_owned());
+    }
+
+    let by_kind = outside_mcp_by_harness(&paths.home);
+    let mut items: Vec<(HarnessKind, OutsideMcpReport)> = by_kind
+        .into_iter()
+        .flat_map(|(k, v)| v.into_iter().map(move |m| (k, m)))
+        .collect();
+    items.sort_by(|a, b| (a.1.name.as_str(), a.0.id()).cmp(&(b.1.name.as_str(), b.0.id())));
+
+    let hub_url = crate::config::Config::load(&paths.config)
+        .ok()
+        .map(|c| c.hub.trim_end_matches('/').to_owned());
+    let review_url = hub_url
+        .as_deref()
+        .map(|u| format!("{u}/mcp#outside-mixtape"));
+
+    let selected: Vec<(HarnessKind, OutsideMcpReport)> = if let Some(ref name) = target {
+        let matched: Vec<_> = items
+            .into_iter()
+            .filter(|(_, m)| m.name == *name || m.key == *name)
+            .collect();
+        if matched.is_empty() {
+            return Err(format!(
+                "no outside MCP server matching {name:?} on this machine; run `mxtp mcp propose` to list them"
+            ));
+        }
+        matched
+    } else {
+        items
+    };
+
+    let render_item = |(kind, m): &(HarnessKind, OutsideMcpReport)| {
+        serde_json::json!({
+            "key": m.key,
+            "name": m.name,
+            "agent": kind.id(),
+            "transport": m.transport.label(),
+            "target": m.target,
+            "config": m.config,
+            "has_secrets": m.has_secrets,
+            "secret_env_keys": m.secret_env_keys,
+        })
+    };
+
+    if target.is_none() && !all {
+        if as_json {
+            let payload = serde_json::json!({
+                "servers": selected.iter().map(render_item).collect::<Vec<_>>(),
+                "hub_url": review_url,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            );
+        } else if selected.is_empty() {
+            println!("No outside MCP servers found on this machine.");
+        } else {
+            for (kind, m) in &selected {
+                let sec = if m.has_secrets {
+                    if m.secret_env_keys.is_empty() {
+                        "  (holds secret)"
+                    } else {
+                        "  (holds secret; never sent)"
+                    }
+                } else {
+                    ""
+                };
+                println!(
+                    "{}  ({})  {}  {}  {}{sec}",
+                    m.name,
+                    kind.display_name(),
+                    m.transport.label(),
+                    m.target,
+                    m.config
+                );
+            }
+            if let Some(url) = &review_url {
+                println!(
+                    "Run `mxtp mcp propose <name>` or `mxtp mcp propose --all` to sync metadata to {url}"
+                );
+            }
+        }
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+
+    if !dry_run {
+        let cfg = crate::config::Config::load(&paths.config)?;
+        let state = crate::config::State::load(&paths.state)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let report = crate::pass::snapshot_report(paths, &cfg, &state, now);
+        crate::http::report(&cfg.hub, &cfg.token, &report)?;
+    }
+
+    if as_json {
+        let payload = serde_json::json!({
+            "dry_run": dry_run,
+            "proposed": selected.iter().map(render_item).collect::<Vec<_>>(),
+            "hub_url": review_url,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+    } else if selected.is_empty() {
+        println!("No outside MCP servers to propose.");
+    } else {
+        let verb = if dry_run {
+            "Would publish"
+        } else {
+            "Published"
+        };
+        for (kind, m) in &selected {
+            let note = if m.has_secrets {
+                " (secret-free metadata only; add secret on the hub)"
+            } else {
+                ""
+            };
+            println!(
+                "{verb} {} ({}, {}){note}",
+                m.name,
+                kind.display_name(),
+                m.transport.label()
+            );
+        }
+        if let Some(url) = &review_url {
+            println!("Review and import on your hub: {url}");
+        }
+    }
+    Ok(std::process::ExitCode::SUCCESS)
 }
 
 /// At most this many outside skills are reported (and fingerprinted) per pass.
@@ -499,5 +751,183 @@ mod tests {
         assert_eq!(tool.timeout, Some(20));
         assert_eq!(tool.tool_owner.as_deref(), Some("omarchy"));
         assert_eq!(tool.blocked, None);
+    }
+
+    #[test]
+    fn harnesses_reports_secret_free_outside_mcp_servers_with_tilde_paths() {
+        let fake = "ghp_000000000000000000000000000000000000";
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let sources_dir = home.join(".local/share/mixtape/sources");
+        fs::create_dir_all(sources_dir.join("knowledge")).unwrap();
+        fs::write(
+            home.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "docs": {
+                        "command": format!("{}/bin/docs-mcp", home.display()),
+                        "args": ["--root", format!("{}/notes", home.display())],
+                        "env": { "MODE": "read" }
+                    },
+                    "linear": {
+                        "type": "http",
+                        "url": "https://mcp.linear.app/mcp"
+                    },
+                    "github": {
+                        "command": "gh-mcp",
+                        "args": ["--token", fake],
+                        "env": { "GITHUB_TOKEN": fake }
+                    },
+                    "secret-url": {
+                        "type": "sse",
+                        "url": format!("https://api.example.com/sse?api_key={fake}"),
+                        "headers": { "Authorization": format!("Bearer {fake}") }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let reports = harnesses(&home, &sources_dir, &McpNotes::default());
+        let claude = reports
+            .iter()
+            .find(|r| r.kind == HarnessKind::ClaudeCode)
+            .unwrap();
+        assert_eq!(claude.mcp_outside.len(), 4);
+        let serialized = serde_json::to_string(&claude.mcp_outside).unwrap();
+        assert!(!serialized.contains(fake), "secret leaked: {serialized}");
+        assert!(
+            !serialized.contains(&home.display().to_string()),
+            "home path leaked: {serialized}"
+        );
+
+        let by_name = |n: &str| claude.mcp_outside.iter().find(|m| m.name == n).unwrap();
+        let docs = by_name("docs");
+        assert!(!docs.has_secrets);
+        assert_eq!(docs.command, "~/bin/docs-mcp");
+        assert_eq!(docs.args, ["--root", "~/notes"]);
+        assert_eq!(docs.env["MODE"], "read");
+
+        let linear = by_name("linear");
+        assert!(!linear.has_secrets);
+        assert_eq!(linear.url.as_deref(), Some("https://mcp.linear.app/mcp"));
+
+        let github = by_name("github");
+        assert!(github.has_secrets);
+        assert!(github.command.is_empty() && github.args.is_empty() && github.env.is_empty());
+        assert_eq!(github.secret_env_keys, ["GITHUB_TOKEN"]);
+
+        let surl = by_name("secret-url");
+        assert!(surl.has_secrets);
+        assert_eq!(surl.url.as_deref(), Some("https://api.example.com/sse"));
+        assert_eq!(surl.secret_env_keys, ["Authorization"]);
+    }
+
+    #[test]
+    fn snapshot_report_preserves_outside_skills_missing_requires_and_mcp_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let paths = crate::config::Paths::new(&home);
+        let knowledge = paths
+            .sources
+            .join(key(&mixtape_core::release::SourceId::Knowledge));
+        fs::create_dir_all(knowledge.join("skills/ios-tool")).unwrap();
+        fs::write(
+            knowledge.join("skills/ios-tool/SKILL.md"),
+            "---\nname: ios-tool\ndescription: needs missing bin\nrequires:\n  - definitely-missing-cli-xyz\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            knowledge.join("mcp.toml"),
+            "version = 1\n\n[servers.byhand]\nkind = \"local\"\ncommand = \"byhand-mcp\"\n\n[servers.skipped-srv]\nkind = \"local\"\ncommand = \"skipped-mcp\"\nrequires = [\"/definitely/missing/bin-xyz\"]\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&knowledge)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "seed"]);
+
+        // Outside skill in Claude's skills folder.
+        fs::create_dir_all(home.join(".claude/skills/my-outside-skill")).unwrap();
+        fs::write(
+            home.join(".claude/skills/my-outside-skill/SKILL.md"),
+            "---\ndescription: local\n---\n",
+        )
+        .unwrap();
+
+        // Hand-configured copy of `byhand` plus an outside server `docs` in `~/.claude.json`.
+        fs::write(
+            home.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "byhand": { "command": "byhand-mcp" },
+                    "docs": { "type": "http", "url": "https://docs.example.com/mcp" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let config = crate::config::Config {
+            hub: "https://hub.example.invalid".to_owned(),
+            client_id: "c1".to_owned(),
+            token: "t1".to_owned(),
+            machine: "laptop".to_owned(),
+            project_roots: Vec::new(),
+            adopt: Vec::new(),
+            memory_store: None,
+            cookies: crate::config::CookiesConfig::default(),
+            artifacts: crate::config::ArtifactsConfig::default(),
+        };
+        let state = crate::config::State {
+            last_applied: Some(7),
+            ..crate::config::State::default()
+        };
+
+        let report = crate::pass::snapshot_report(&paths, &config, &state, 1234);
+        assert_eq!(report.release, Some(7));
+        assert!(
+            report.outside.iter().any(|s| s.name == "my-outside-skill"),
+            "expected outside skill preserved: {:?}",
+            report.outside
+        );
+        assert_eq!(
+            report.missing_requires.get("ios-tool"),
+            Some(&vec!["definitely-missing-cli-xyz".to_owned()]),
+            "expected missing_requires preserved: {:?}",
+            report.missing_requires
+        );
+        assert!(
+            report.mcp_skipped.contains(&"skipped-srv".to_owned()),
+            "expected mcp_skipped preserved: {:?}",
+            report.mcp_skipped
+        );
+        let claude = report
+            .harnesses
+            .iter()
+            .find(|h| h.kind == HarnessKind::ClaudeCode)
+            .unwrap();
+        assert!(
+            claude.mcp_by_hand.contains(&"byhand".to_owned()),
+            "expected mcp_by_hand preserved: {:?}",
+            claude.mcp_by_hand
+        );
+        assert!(
+            claude.mcp_outside.iter().any(|m| m.name == "docs"),
+            "expected mcp_outside present: {:?}",
+            claude.mcp_outside
+        );
     }
 }

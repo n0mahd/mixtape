@@ -89,6 +89,8 @@ pub(crate) fn routes() -> Router<AppState> {
             post(hook_set_enabled),
         )
         .route("/api/admin/mcp", get(mcp_list))
+        .route("/api/admin/mcp/outside", get(mcp_outside))
+        .route("/api/admin/mcp/import", post(mcp_import))
         .route("/api/admin/mcp/secrets", get(secrets_list))
         .route(
             "/api/admin/mcp/secrets/{name}",
@@ -221,6 +223,15 @@ pub(crate) async fn saved(
     outcome: &Outcome,
     files: Vec<String>,
 ) -> Response {
+    Json(saved_body(s, w, outcome, files).await).into_response()
+}
+
+async fn saved_body(
+    s: &AppState,
+    w: &Writer,
+    outcome: &Outcome,
+    files: Vec<String>,
+) -> serde_json::Value {
     let hub_url = w.origin().to_owned();
     let mut out = Saved {
         committed: false,
@@ -234,7 +245,7 @@ pub(crate) async fn saved(
         message: "Nothing changed.".to_owned(),
     };
     let Outcome::Committed { sha, .. } = outcome else {
-        return Json(out).into_response();
+        return json!(out);
     };
     out.committed = true;
     out.commit_sha = Some(sha.clone());
@@ -265,7 +276,7 @@ pub(crate) async fn saved(
             );
         }
     }
-    Json(out).into_response()
+    json!(out)
 }
 
 async fn written(s: &AppState, w: &Writer, result: WriteResult) -> Response {
@@ -1122,6 +1133,416 @@ async fn hooks_import(
 
 async fn mcp_list(State(s): State<AppState>, _: Cli) -> Response {
     read_answer(read::list_mcp_servers(&s).await)
+}
+
+#[derive(Deserialize, Default)]
+struct McpOutsideQuery {
+    #[serde(default)]
+    machine: Option<String>,
+}
+
+/// Lists secret-free outside MCP servers across the hub and paired remote machines.
+async fn mcp_outside(
+    State(s): State<AppState>,
+    Cli { w, .. }: Cli,
+    axum::extract::Query(q): axum::extract::Query<McpOutsideQuery>,
+) -> Response {
+    let Ok(snap) = s.snapshot().await else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not read the hub catalog.",
+        );
+    };
+    let existing: BTreeSet<String> = snap
+        .catalog
+        .mcp_servers
+        .iter()
+        .map(|sv| sv.name.to_string())
+        .chain(
+            snap.catalog
+                .mcp_gateway
+                .iter()
+                .map(|sv| sv.name.to_string()),
+        )
+        .collect();
+    let kept = &snap.catalog.placements.keep.items;
+    let home = s.sources.home.to_string_lossy().into_owned();
+    let filter_machine = q
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+
+    let mut out = Vec::new();
+    if filter_machine.is_none_or(|m| m.eq_ignore_ascii_case(&s.hub)) {
+        for o in mixtape_fs::mcp::scan_outside(&s.sources.home) {
+            let key = format!("mcp:{}:{}#{}", o.kind.id(), o.file, o.found.name);
+            if kept.contains(&key) {
+                continue;
+            }
+            let already = existing.contains(&o.found.name);
+            let importable =
+                !already && !o.found.key_held && crate::mcp::outside_edit(&s, &o, None).is_ok();
+            let target = if o.found.remote {
+                o.found.shown.clone()
+            } else {
+                o.found
+                    .shown
+                    .split(' ')
+                    .map(|word| crate::mcp::home_relative(word, &home))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            out.push(json!({
+                "key": key,
+                "name": o.found.name,
+                "machine": s.hub.as_ref(),
+                "agent": o.kind.id(),
+                "transport": o.found.transport.label(),
+                "target": target,
+                "config": o.file,
+                "has_secrets": o.found.key_held,
+                "secret_env_keys": o.found.secret_keys,
+                "already_in_mixtape": already,
+                "importable": importable,
+            }));
+        }
+    }
+
+    let names: Vec<&str> = existing.iter().map(String::as_str).collect();
+    for r in crate::mcp::remote_outside_rows(&s, &snap, &w.clients.list(), &s.hub, &names) {
+        if filter_machine.is_some_and(|m| !r.machine.eq_ignore_ascii_case(m)) {
+            continue;
+        }
+        out.push(json!({
+            "key": r.report_key,
+            "name": r.name,
+            "machine": r.machine,
+            "agent": r.agent.id,
+            "transport": r.transport_kind.label(),
+            "target": r.target,
+            "config": r.config,
+            "has_secrets": r.has_secrets,
+            "secret_env_keys": r.secret_env_keys,
+            "already_in_mixtape": r.also_in_mixtape,
+            "importable": !r.also_in_mixtape && r.importable_keyless,
+        }));
+    }
+    Json(json!({ "count": out.len(), "servers": out })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct ImportMcpBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    without_secrets: bool,
+    #[serde(default)]
+    machine: Option<String>,
+}
+
+/// Imports keyless outside MCP servers (or non-secret config with `without_secrets: true`)
+/// into `mcp.toml`. Raw secrets are never accepted or written here.
+#[allow(clippy::too_many_lines)]
+async fn mcp_import(
+    State(s): State<AppState>,
+    Cli { w, auth }: Cli,
+    body: Option<Json<ImportMcpBody>>,
+) -> Response {
+    let body = body.map_or_default(|Json(b)| b);
+    let Ok(snap) = s.snapshot().await else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not read the hub catalog.",
+        );
+    };
+    let mut existing: BTreeSet<String> = snap
+        .catalog
+        .mcp_servers
+        .iter()
+        .map(|sv| sv.name.to_string())
+        .chain(
+            snap.catalog
+                .mcp_gateway
+                .iter()
+                .map(|sv| sv.name.to_string()),
+        )
+        .collect();
+    let kept = &snap.catalog.placements.keep.items;
+    let target_name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let target_machine = body
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+
+    let mut planned: Vec<(String, mixtape_fs::mcp::McpEdit, bool)> = Vec::new();
+    let mut skipped: Vec<serde_json::Value> = Vec::new();
+    let mut matched_any = false;
+
+    let include_local = target_machine.is_none_or(|m| m.eq_ignore_ascii_case(&s.hub));
+    let include_remote = target_machine.is_none_or(|m| !m.eq_ignore_ascii_case(&s.hub));
+
+    if include_local {
+        for o in mixtape_fs::mcp::scan_outside(&s.sources.home) {
+            let key = format!("mcp:{}:{}#{}", o.kind.id(), o.file, o.found.name);
+            if kept.contains(&key) {
+                continue;
+            }
+            if target_name.is_some_and(|n| o.found.name != n && key != n) {
+                continue;
+            }
+            matched_any = true;
+            if existing.contains(&o.found.name) {
+                skipped.push(json!({ "name": o.found.name, "reason": "already in Mixtape" }));
+                continue;
+            }
+            if o.found.key_held {
+                if body.without_secrets {
+                    match crate::mcp::outside_local_without_secrets_edit(&s, &o) {
+                        Ok((slug, edit)) => {
+                            if existing.contains(&slug) {
+                                skipped.push(
+                                    json!({ "name": o.found.name, "reason": "already in Mixtape" }),
+                                );
+                                continue;
+                            }
+                            existing.insert(slug.clone());
+                            planned.push((slug, edit, true));
+                        }
+                        Err(reason) => {
+                            skipped.push(json!({ "name": o.found.name, "reason": reason }));
+                        }
+                    }
+                } else {
+                    let keys = if o.found.secret_keys.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", o.found.secret_keys.join(", "))
+                    };
+                    let slug = mixtape_fs::mcp::suggest_mcp_slug(&o.found.name)
+                        .unwrap_or_else(|| o.found.name.clone());
+                    skipped.push(json!({
+                        "name": o.found.name,
+                        "reason": format!(
+                            "holds a secret{keys}; import with its key on /mcp#outside-mixtape, or pass --without-secrets and run `mxtp mcp secrets set {slug}`"
+                        ),
+                    }));
+                }
+                continue;
+            }
+            match crate::mcp::outside_edit(&s, &o, None) {
+                Ok((slug, edit)) => {
+                    if existing.contains(&slug) {
+                        skipped
+                            .push(json!({ "name": o.found.name, "reason": "already in Mixtape" }));
+                        continue;
+                    }
+                    existing.insert(slug.clone());
+                    planned.push((slug, edit, false));
+                }
+                Err(reason) => {
+                    skipped.push(json!({ "name": o.found.name, "reason": reason }));
+                }
+            }
+        }
+    }
+
+    if include_remote {
+        let mut seen_remote: BTreeSet<(String, &'static str, String, String)> = BTreeSet::new();
+        for c in w.clients.list() {
+            if c.machine.eq_ignore_ascii_case(&s.hub)
+                || target_machine.is_some_and(|m| !c.machine.eq_ignore_ascii_case(m))
+            {
+                continue;
+            }
+            let Some(report) = c.report.as_ref() else {
+                continue;
+            };
+            let machine_lower = c.machine.to_ascii_lowercase();
+            for h in &report.harnesses {
+                for m in &h.mcp_outside {
+                    let keep_key = format!(
+                        "mcp:{machine_lower}:{}:{}#{}",
+                        h.kind.id(),
+                        m.config,
+                        m.name
+                    );
+                    if kept.contains(&keep_key) {
+                        continue;
+                    }
+                    if !seen_remote.insert((
+                        machine_lower.clone(),
+                        h.kind.id(),
+                        m.config.clone(),
+                        m.name.clone(),
+                    )) {
+                        continue;
+                    }
+                    if target_name.is_some_and(|n| m.name != n && m.key != n && keep_key != n) {
+                        continue;
+                    }
+                    matched_any = true;
+                    if existing.contains(&m.name) {
+                        skipped.push(json!({ "name": m.name, "reason": "already in Mixtape" }));
+                        continue;
+                    }
+                    match crate::mcp::remote_outside_edit(
+                        &s,
+                        &c.machine,
+                        m,
+                        !m.transport.is_remote(),
+                        body.without_secrets,
+                        None,
+                    ) {
+                        Ok((slug, edit, needs_secret)) => {
+                            if existing.contains(&slug) {
+                                skipped.push(
+                                    json!({ "name": m.name, "reason": "already in Mixtape" }),
+                                );
+                                continue;
+                            }
+                            existing.insert(slug.clone());
+                            planned.push((slug, edit, needs_secret));
+                        }
+                        Err(reason) => {
+                            skipped.push(json!({ "name": m.name, "reason": reason }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let kind_label = |edit: &mixtape_fs::mcp::McpEdit| match edit.kind {
+        mixtape_fs::mcp::McpEditKind::Local { .. } => "local",
+        mixtape_fs::mcp::McpEditKind::Remote { .. } => "remote",
+        mixtape_fs::mcp::McpEditKind::Hub { .. } => "hub",
+    };
+
+    if body.dry_run {
+        let would_import: Vec<serde_json::Value> = planned
+            .iter()
+            .map(|(slug, edit, needs_secret)| {
+                json!({
+                    "name": slug,
+                    "kind": kind_label(edit),
+                    "needs_secret": needs_secret,
+                    "note": if *needs_secret {
+                        format!("secret must be set separately (`mxtp mcp secrets set {slug}` or /mcp#keys)")
+                    } else {
+                        String::new()
+                    },
+                })
+            })
+            .collect();
+        return Json(json!({
+            "dry_run": true,
+            "would_import": would_import,
+            "skipped": skipped,
+        }))
+        .into_response();
+    }
+
+    if planned.is_empty() {
+        if let Some(n) = target_name {
+            if let Some(skip) = skipped.first() {
+                return error(
+                    StatusCode::CONFLICT,
+                    skip["reason"]
+                        .as_str()
+                        .unwrap_or("Could not import server."),
+                );
+            }
+            if !matched_any {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    &format!("No outside MCP server named {n} found."),
+                );
+            }
+        }
+        return Json(json!({
+            "committed": false,
+            "imported": [],
+            "skipped": skipped,
+            "message": "Nothing to import.",
+        }))
+        .into_response();
+    }
+
+    let imported_meta: Vec<serde_json::Value> = planned
+        .iter()
+        .map(|(slug, edit, needs_secret)| {
+            json!({
+                "name": slug,
+                "kind": kind_label(edit),
+                "needs_secret": needs_secret,
+            })
+        })
+        .collect();
+    let needs_secrets: Vec<String> = planned
+        .iter()
+        .filter(|(_, _, needs)| *needs)
+        .map(|(slug, _, _)| slug.clone())
+        .collect();
+    let names_imported: Vec<String> = planned.iter().map(|(s, _, _)| s.clone()).collect();
+    let commit_msg = if names_imported.len() == 1 {
+        format!("Bring the MCP server {} into Mixtape", names_imported[0])
+    } else {
+        format!("Bring {} MCP servers into Mixtape", names_imported.len())
+    };
+    let (_, base) = crate::mcp::current(&s);
+    let outcome = crate::mcp::change_file(
+        &s,
+        Actor::Cli(&auth),
+        &base,
+        commit_msg,
+        Box::new(move |text| {
+            let mut next = text.to_owned();
+            for (slug, edit, _) in &planned {
+                next = mixtape_fs::mcp::upsert_server(&next, None, slug, edit).map_err(|e| e.0)?;
+            }
+            Ok(next)
+        }),
+    )
+    .await;
+    match outcome {
+        Ok(outcome) => {
+            let mut resp = saved_body(
+                &s,
+                &w,
+                &outcome,
+                vec![mixtape_core::catalog::MCP_FILE.to_owned()],
+            )
+            .await;
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("imported".to_owned(), json!(imported_meta));
+                obj.insert("skipped".to_owned(), json!(skipped));
+                if !needs_secrets.is_empty() {
+                    let cmds: Vec<String> = needs_secrets
+                        .iter()
+                        .map(|n| format!("`mxtp mcp secrets set {n}`"))
+                        .collect();
+                    obj.insert(
+                        "message".to_owned(),
+                        json!(format!(
+                            "Imported {} without secrets. Set each secret with {} or on /mcp#keys.",
+                            names_imported.join(", "),
+                            cmds.join(", ")
+                        )),
+                    );
+                }
+            }
+            Json(resp).into_response()
+        }
+        Err(e) => change_error(e),
+    }
 }
 
 /// A local server, as the MCP page's form takes it.
@@ -2073,5 +2494,261 @@ mod tests {
             !toml_after.contains("machines-off") && !toml_after.contains("machines-on"),
             "{toml_after}"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_outside_and_import_api_covers_dry_run_keyless_and_without_secrets() {
+        let fake = "ghp_000000000000000000000000000000000000";
+        let hub = SendHub::new();
+        let (_, t) = token(&hub);
+
+        std::fs::create_dir_all(hub.home.join(".cursor")).unwrap();
+        std::fs::write(
+            hub.home.join(".cursor/mcp.json"),
+            format!(
+                r#"{{"mcpServers":{{"docs":{{"type":"http","url":"https://docs.example.com/mcp"}},"gh":{{"command":"gh-mcp","env":{{"GITHUB_TOKEN":"{fake}"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let listed = api(&hub, &t, "GET", "/api/admin/mcp/outside", None).await;
+        assert_eq!(listed["count"], 2, "{listed}");
+        assert!(!listed.to_string().contains(fake));
+
+        // Dry run writes nothing.
+        let dry = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/mcp/import",
+            Some(json!({ "dry_run": true })),
+        )
+        .await;
+        assert_eq!(dry["dry_run"], true, "{dry}");
+        assert_eq!(dry["would_import"][0]["name"], "docs");
+        assert_eq!(dry["skipped"][0]["name"], "gh");
+        assert!(!hub.knowledge.join("mcp.toml").exists());
+
+        // Attempting to import keyed server without --without-secrets returns 409 with guidance.
+        let (status, body) = call(
+            &hub.app,
+            req(
+                "POST",
+                "/api/admin/mcp/import",
+                Some(&t),
+                Some(json!({ "name": "gh" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.contains("--without-secrets") && !body.contains(fake),
+            "{body}"
+        );
+
+        // Importing keyless server succeeds.
+        let imported = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/mcp/import",
+            Some(json!({ "name": "docs" })),
+        )
+        .await;
+        assert_eq!(imported["committed"], true, "{imported}");
+        assert_eq!(imported["imported"][0]["name"], "docs");
+        assert_eq!(imported["imported"][0]["kind"], "remote");
+
+        // Importing keyed server with --without-secrets creates secret-free hub config.
+        let without = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/mcp/import",
+            Some(json!({ "name": "gh", "without_secrets": true })),
+        )
+        .await;
+        assert_eq!(without["committed"], true, "{without}");
+        assert!(
+            without["message"]
+                .as_str()
+                .unwrap()
+                .contains("mxtp mcp secrets set gh")
+        );
+        let toml = std::fs::read_to_string(hub.knowledge.join("mcp.toml")).unwrap();
+        assert!(toml.contains("GITHUB_TOKEN = \"{secret:gh}\""), "{toml}");
+        assert!(!toml.contains(fake));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn mcp_import_scans_local_and_remote_preserves_sse_and_rejects_redacted_urls() {
+        let fake = "ghp_000000000000000000000000000000000000";
+        let hub = SendHub::new();
+        let (_, t) = token(&hub);
+
+        // Hub-local: keyless stdio (`hub-tool`), path-token URL (`local-redacted`), and a
+        // server `shared` that we will dismiss in `[keep]`.
+        std::fs::write(
+            hub.home.join(".claude.json"),
+            format!(
+                r#"{{"mcpServers":{{"hub-tool":{{"command":"hub-mcp"}},"local-redacted":{{"type":"http","url":"https://api.example.com/v1/{fake}/mcp"}},"shared":{{"command":"local-shared"}}}}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(hub.knowledge.join("mixtape")).unwrap();
+        std::fs::write(
+            hub.knowledge.join("mixtape/placements.toml"),
+            "[keep]\nitems = [\"mcp:claude-code:~/.claude.json#shared\"]\n",
+        )
+        .unwrap();
+        git(&hub.knowledge, &["add", "mixtape/placements.toml"]);
+        git(&hub.knowledge, &["commit", "-m", "keep local shared"]);
+
+        // Paired remote machine `workstation` with keyless SSE, keyless stdio (`remote-tool`),
+        // same-named `shared` server, and a path-token redacted URL (`remote-redacted`).
+        let clients = &hub.writer().clients;
+        let crate::clients::Paired { id, .. } = clients.pair("workstation", "me", None).unwrap();
+        let report: mixtape_core::distribution::Report =
+            serde_json::from_value(serde_json::json!({
+                "release": 1,
+                "at": 100,
+                "problems": [],
+                "harnesses": [{
+                    "kind": "claude-code",
+                    "present": true,
+                    "skills_from_mixtape": 0,
+                    "skills_outside": 0,
+                    "broken": 0,
+                    "instructions": "missing",
+                    "hooks_managed": 0,
+                    "mcp_outside": [
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#events-sse",
+                            "name": "events-sse",
+                            "transport": "sse",
+                            "target": "https://events.example.com/sse",
+                            "url": "https://events.example.com/sse",
+                            "config": "~/.claude.json"
+                        },
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#remote-tool",
+                            "name": "remote-tool",
+                            "transport": "stdio",
+                            "target": "~/bin/remote-mcp",
+                            "command": "~/bin/remote-mcp",
+                            "config": "~/.claude.json"
+                        },
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#shared",
+                            "name": "shared",
+                            "transport": "stdio",
+                            "target": "remote-shared",
+                            "command": "remote-shared",
+                            "config": "~/.claude.json"
+                        },
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#remote-redacted",
+                            "name": "remote-redacted",
+                            "transport": "http",
+                            "target": format!("https://mcp.example.com/v1/{fake}/mcp"),
+                            "url": format!("https://mcp.example.com/v1/{fake}/mcp"),
+                            "has_secrets": true,
+                            "secret_env_keys": ["Authorization"],
+                            "config": "~/.claude.json"
+                        }
+                    ]
+                }]
+            }))
+            .unwrap();
+        clients
+            .record(&id, Some(report), &crate::clients::Build::default())
+            .unwrap();
+
+        // GET /api/admin/mcp/outside preserves exact `sse` transport and still lists remote `shared`.
+        let listed = api(&hub, &t, "GET", "/api/admin/mcp/outside", None).await;
+        let servers = listed["servers"].as_array().unwrap();
+        let sse = servers.iter().find(|s| s["name"] == "events-sse").unwrap();
+        assert_eq!(sse["transport"], "sse", "{listed}");
+        let remote_shared = servers
+            .iter()
+            .find(|s| s["name"] == "shared" && s["machine"] == "workstation");
+        assert!(
+            remote_shared.is_some(),
+            "dismissing hub-local shared must not hide workstation's shared: {listed}"
+        );
+        assert!(
+            !servers
+                .iter()
+                .any(|s| s["name"] == "shared" && s["machine"] != "workstation"),
+            "hub-local dismissed shared should be hidden: {listed}"
+        );
+
+        // Redacted URLs are rejected on both local and remote `--without-secrets` CLI imports.
+        for name in ["local-redacted", "remote-redacted"] {
+            let (status, body) = call(
+                &hub.app,
+                req(
+                    "POST",
+                    "/api/admin/mcp/import",
+                    Some(&t),
+                    Some(json!({ "name": name, "without_secrets": true })),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{name}: {body}");
+            assert!(
+                body.contains("redacted") || body.contains("truncated"),
+                "{name}: {body}"
+            );
+        }
+        assert!(!hub.knowledge.join("mcp.toml").exists());
+
+        // Strict machine filter: asking for a hub-local server with `machine: "workstation"` -> 404.
+        let (status, body) = call(
+            &hub.app,
+            req(
+                "POST",
+                "/api/admin/mcp/import",
+                Some(&t),
+                Some(json!({ "name": "hub-tool", "machine": "workstation" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        // Importing a remote server by name WITHOUT `machine` succeeds cleanly.
+        let one_remote = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/mcp/import",
+            Some(json!({ "name": "events-sse" })),
+        )
+        .await;
+        assert_eq!(one_remote["committed"], true, "{one_remote}");
+        assert_eq!(one_remote["imported"][0]["name"], "events-sse");
+
+        // Importing `--all` WITHOUT `machine` imports remaining hub-local AND remote keyless servers.
+        let all = api(&hub, &t, "POST", "/api/admin/mcp/import", Some(json!({}))).await;
+        assert_eq!(all["committed"], true, "{all}");
+        let imported_names: std::collections::BTreeSet<&str> = all["imported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert_eq!(
+            imported_names,
+            std::collections::BTreeSet::from(["hub-tool", "remote-tool", "shared"]),
+            "{all}"
+        );
+        let toml = std::fs::read_to_string(hub.knowledge.join("mcp.toml")).unwrap();
+        assert!(toml.contains("url = \"https://events.example.com/sse\""));
+        assert!(toml.contains("command = \"hub-mcp\""));
+        assert!(toml.contains("command = \"~/bin/remote-mcp\""));
+        assert!(toml.contains("machines = [\"workstation\"]"));
+        assert!(!toml.contains('…'));
+        assert!(!toml.contains(fake));
     }
 }

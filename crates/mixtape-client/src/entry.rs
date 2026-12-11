@@ -141,6 +141,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
                 crate::cookies::cli::run(&paths, rest)
             }
             ["hooks", "propose", rest @ ..] => crate::hook_return::run_cli(&paths, rest),
+            ["mcp", "propose", rest @ ..] => crate::report::run_mcp_propose_cli(&paths, rest),
             ["artifacts", rest @ ..] => artifacts(&paths, rest),
             [noun, rest @ ..] if crate::cli::NOUNS.contains(noun) => {
                 let cli = CliConfig::load(&paths.cli)?;

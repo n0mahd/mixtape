@@ -172,10 +172,12 @@ Each paired machine gets its own gateway token stored in `~/.local/state/mixtape
 
 ## Importing existing MCP servers
 
-The **MCP** page lists unmanaged servers found in your agents' configs on the hub machine under **Outside Mixtape**:
+The **MCP** page lists unmanaged servers found in your agents' configs on the hub machine **and** secret-free metadata reported from your paired remote machines under **Outside Mixtape** (with a calm machine badge for remote items):
 
-- For local servers without keys, press **Import** to copy the definition into `mcp.toml`.
-- For Pi, Antigravity, or Codex servers that hold a single API key, **Import** offers a confirmed one-step migration that stores the key in the keystore, adds the server to `mcp.toml`, removes the entry from the agent's file, and keeps a redacted backup. For Claude Code (`~/.claude.json`), move keyed servers by hand.
+- **Keyless local & remote servers (`stdio` and `http`/`sse` URLs):** press **Import** to copy the server definition into `mcp.toml` with one click (home paths become `~/…`; remote `stdio` servers default to scoping to that machine), or press **Leave it outside** to dismiss it cleanly.
+- **Hub-local keyed servers (Pi, Antigravity, Codex, Claude Code, OpenCode, Cursor, Gemini CLI, and more):** press **Import** for a passkey-confirmed one-step migration that stores the secret directly in the encrypted hub keystore (never git) and adds the server to `mcp.toml`. For Pi, Antigravity, and Codex, Mixtape removes the old entry and keeps a redacted backup; for read-only configs such as `~/.claude.json` and `opencode.jsonc`, Mixtape leaves the agent's file untouched and shows exact manual cleanup steps.
+- **Remote keyed servers:** raw secrets never leave a paired machine (only key/header names and redacted commands or credential-stripped URLs are reported). Press **Import config & add key** to import the non-secret server definition into Mixtape and land directly on **Secrets** (or a pre-filled server form) to paste the key into the hub keystore.
+- **CLI parity:** run `mxtp mcp import [name | --all] [--machine M] [--without-secrets] [--dry-run] [--json]` from any workstation with a CLI token, or `mxtp mcp propose [name | --all] [--dry-run] [--json]` on a paired machine to publish its secret-free outside MCP list to your hub immediately.
 
 ## Remote MCP for cloud chat apps (`/mcp` over OAuth 2.1)
 

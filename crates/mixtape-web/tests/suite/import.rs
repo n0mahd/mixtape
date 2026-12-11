@@ -800,6 +800,7 @@ fn hub_with_remote_outside_hooks() -> Hub {
                                 mcp_from_mixtape: 0,
                                 mcp_servers: Vec::new(),
                                 mcp_by_hand: Vec::new(),
+                                mcp_outside: Vec::new(),
                             }],
                             ..Default::default()
                         }),
@@ -1148,6 +1149,7 @@ async fn remote_hook_direct_import_passkey_gate_tool_override_and_leave_outside(
                                 mcp_from_mixtape: 0,
                                 mcp_servers: Vec::new(),
                                 mcp_by_hand: Vec::new(),
+                                mcp_outside: Vec::new(),
                             }],
                             ..Default::default()
                         }),
@@ -1535,6 +1537,7 @@ async fn remote_hook_pending_proposal_matching_and_machine_scoping_are_precise()
                                 mcp_from_mixtape: 0,
                                 mcp_servers: Vec::new(),
                                 mcp_by_hand: Vec::new(),
+                                mcp_outside: Vec::new(),
                             }],
                             ..Default::default()
                         }),
@@ -1574,6 +1577,7 @@ async fn remote_hook_pending_proposal_matching_and_machine_scoping_are_precise()
                                 mcp_from_mixtape: 0,
                                 mcp_servers: Vec::new(),
                                 mcp_by_hand: Vec::new(),
+                                mcp_outside: Vec::new(),
                             }],
                             ..Default::default()
                         }),

@@ -61,6 +61,8 @@ pub const USAGE: &str = "\
   mxtp hooks propose [key | --all] [--allow-tool] [--dry-run] [--json]
                                                   list or stage local outside hooks as hub proposals
   mxtp mcp list [--json] | remove <name>
+  mxtp mcp import [name | --all] [--machine M] [--without-secrets] [--dry-run] [--json]
+  mxtp mcp propose [name | --all] [--dry-run] [--json]
   mxtp mcp activity [--q Q] [--server S] [--machine M] [--verdict V] [--json]
                                                   recent gateway activity (paste call_... to look up)
   mxtp mcp secrets list [--json] | set <name> | remove <name>
@@ -218,6 +220,7 @@ fn on_off(raw: &str, flag: &str) -> Result<bool, String> {
 ///
 /// # Errors
 /// The arguments don't make a command, or the hub refused it.
+#[allow(clippy::too_many_lines)]
 pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String> {
     if noun == "instructions" && raw.first().copied() == Some("agents") {
         return instructions_agents(io, &raw[1..]);
@@ -279,6 +282,11 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
                 .to_owned(),
         ),
         ("mcp", "list" | "") => mcp_list(io, &a),
+        ("mcp", "import") => mcp_import(io, &a),
+        ("mcp", "propose") => Err(
+            "`mxtp mcp propose` runs locally against this paired machine's config (client.toml)."
+                .to_owned(),
+        ),
         ("mcp", "remove") => {
             a.only(&[])?;
             let name = seg(need(&a, 1, "server")?, "server")?;
@@ -1169,6 +1177,123 @@ fn mcp_list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     })
 }
 
+/// `mcp import [name | --all] [--machine M] [--without-secrets] [--dry-run] [--json]`.
+#[allow(clippy::too_many_lines)]
+fn mcp_import(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
+    a.only(&["--all", "--dry-run", "--without-secrets", "--machine"])?;
+    let name = a.word(1);
+    let all = a.flag("--all");
+    if name.is_some() && all {
+        return Err("name one server to import, or --all, not both".to_owned());
+    }
+    if name.is_none() && !all {
+        let machine = a.value("--machine");
+        let path = match machine {
+            Some(m) => format!("/api/admin/mcp/outside?machine={}", pct_encode(m)),
+            None => "/api/admin/mcp/outside".to_owned(),
+        };
+        return get_render(io, a, &path, |io, v| {
+            let rows = arr(v, "servers");
+            if rows.is_empty() {
+                io.say("No outside MCP servers found.");
+                return;
+            }
+            for s in rows {
+                let mut tags = Vec::new();
+                if is_true(s, "already_in_mixtape") {
+                    tags.push("already in Mixtape");
+                } else if is_true(s, "has_secrets") {
+                    tags.push("holds secret");
+                } else if is_true(s, "importable") {
+                    tags.push("importable");
+                }
+                let tag_str = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{}]", tags.join(", "))
+                };
+                io.say(&format!(
+                    "{}  ({})  {}  {}  {}{tag_str}",
+                    text(s, "name"),
+                    text(s, "machine"),
+                    text(s, "agent"),
+                    text(s, "transport"),
+                    text(s, "target"),
+                ));
+            }
+        });
+    }
+    let mut body = json!({});
+    if let Some(n) = name {
+        body["name"] = json!(n);
+    }
+    if a.flag("--dry-run") {
+        body["dry_run"] = json!(true);
+    }
+    if a.flag("--without-secrets") {
+        body["without_secrets"] = json!(true);
+    }
+    if let Some(m) = a.value("--machine") {
+        body["machine"] = json!(m);
+    }
+    let v = io.call("POST", "/api/admin/mcp/import", Some(&body))?;
+    if a.json() {
+        io.say(&serde_json::to_string_pretty(&v).unwrap_or_default());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if is_true(&v, "dry_run") {
+        let items = arr(&v, "would_import");
+        if items.is_empty() {
+            io.say("Nothing would be imported.");
+        } else {
+            for item in items {
+                let note = text(item, "note");
+                if note.is_empty() {
+                    io.say(&format!(
+                        "Would import {} ({})",
+                        text(item, "name"),
+                        text(item, "kind")
+                    ));
+                } else {
+                    io.say(&format!(
+                        "Would import {} ({}) — {note}",
+                        text(item, "name"),
+                        text(item, "kind")
+                    ));
+                }
+            }
+        }
+        for skip in arr(&v, "skipped") {
+            io.say(&format!(
+                "Skipped {}: {}",
+                text(skip, "name"),
+                text(skip, "reason")
+            ));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let msg = text(&v, "message");
+    if !msg.is_empty() {
+        return done(io, a, &v, msg);
+    }
+    let mut lines = Vec::new();
+    for item in arr(&v, "imported") {
+        lines.push(format!(
+            "Imported {} ({})",
+            text(item, "name"),
+            text(item, "kind")
+        ));
+    }
+    for skip in arr(&v, "skipped") {
+        lines.push(format!(
+            "Skipped {}: {}",
+            text(skip, "name"),
+            text(skip, "reason")
+        ));
+    }
+    done(io, a, &v, &lines.join("\n"))
+}
+
 fn mcp_activity(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     a.only(&["--q", "--server", "--machine", "--verdict"])?;
     let qs: Vec<String> = [
@@ -2002,5 +2127,97 @@ mod tests {
             assert!(run(&mut g, "skills", bad).is_err(), "{bad:?}");
             assert_eq!(g.calls.len(), 0, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn mcp_import_lists_imports_dry_runs_and_handles_without_secrets() {
+        // Listing with no name or --all calls GET /api/admin/mcp/outside.
+        let list = json!({
+            "servers": [
+                {
+                    "name": "docs",
+                    "machine": "hub",
+                    "agent": "codex",
+                    "transport": "stdio",
+                    "target": "docs-mcp",
+                    "has_secrets": false,
+                    "already_in_mixtape": false,
+                    "importable": true
+                },
+                {
+                    "name": "linear",
+                    "machine": "laptop",
+                    "agent": "claude-code",
+                    "transport": "http",
+                    "target": "https://mcp.linear.app/mcp",
+                    "has_secrets": true,
+                    "already_in_mixtape": false,
+                    "importable": false
+                }
+            ]
+        });
+        let f = calls("mcp", &["import"], vec![list]);
+        assert_eq!(
+            f.calls,
+            [("GET".to_owned(), "/api/admin/mcp/outside".to_owned(), None)]
+        );
+        assert!(f.said[0].contains("docs") && f.said[0].contains("[importable]"));
+        assert!(f.said[1].contains("linear") && f.said[1].contains("[holds secret]"));
+
+        // Single import with --dry-run and --without-secrets + --machine.
+        let dry = json!({
+            "dry_run": true,
+            "would_import": [{ "name": "linear", "kind": "remote", "note": "secret must be set separately" }],
+            "skipped": []
+        });
+        let f = calls(
+            "mcp",
+            &[
+                "import",
+                "linear",
+                "--machine",
+                "laptop",
+                "--without-secrets",
+                "--dry-run",
+            ],
+            vec![dry],
+        );
+        assert_eq!(
+            f.calls,
+            [(
+                "POST".to_owned(),
+                "/api/admin/mcp/import".to_owned(),
+                Some(json!({
+                    "name": "linear",
+                    "dry_run": true,
+                    "without_secrets": true,
+                    "machine": "laptop"
+                }))
+            )]
+        );
+        assert!(f.said[0].contains("Would import linear (remote)"));
+
+        // --all import.
+        let f = calls(
+            "mcp",
+            &["import", "--all"],
+            vec![
+                json!({ "imported": [{ "name": "docs", "kind": "local" }], "skipped": [], "sent": true }),
+            ],
+        );
+        assert_eq!(
+            f.calls,
+            [(
+                "POST".to_owned(),
+                "/api/admin/mcp/import".to_owned(),
+                Some(json!({}))
+            )]
+        );
+        assert!(f.said[0].contains("Imported docs (local)"));
+
+        // Combining name + --all is refused before any network call.
+        let mut g = Fake::default();
+        assert!(run(&mut g, "mcp", &["import", "docs", "--all"]).is_err());
+        assert_eq!(g.calls.len(), 0);
     }
 }

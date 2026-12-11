@@ -5,8 +5,8 @@ use std::sync::Mutex;
 
 use axum::http::{HeaderMap, header};
 use mixtape_core::distribution::{
-    MAX_OUTSIDE_HOOKS_PER_HARNESS, PROTOCOL_HEADER, PROTOCOL_VERSION, Report,
-    sanitize_missing_requires, sanitize_outside_hook,
+    MAX_OUTSIDE_HOOKS_PER_HARNESS, MAX_OUTSIDE_MCP_PER_HARNESS, PROTOCOL_HEADER, PROTOCOL_VERSION,
+    Report, sanitize_missing_requires, sanitize_outside_hook, sanitize_outside_mcp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -87,15 +87,22 @@ fn version_text(raw: &str) -> Option<String> {
 /// hub restart can lose up to this much of `last_seen`.
 const SEEN_EVERY: u64 = 60;
 
-/// Bounds and secret-redacts any `hooks_outside` entries on an incoming client report
-/// before persisting to `clients.json`, enforcing [`MAX_OUTSIDE_HOOKS_PER_HARNESS`] per
+/// Bounds and secret-redacts any `hooks_outside` and `mcp_outside` entries on an incoming
+/// client report before persisting to `clients.json`, enforcing
+/// [`MAX_OUTSIDE_HOOKS_PER_HARNESS`] and [`MAX_OUTSIDE_MCP_PER_HARNESS`] per
 /// [`mixtape_core::kernel::HarnessKind`] across the entire report (even if a client sends
 /// duplicate `HarnessReport` entries for the same harness kind).
 fn sanitize_report(mut report: Report) -> Report {
-    let mut seen_per_harness: std::collections::BTreeMap<mixtape_core::kernel::HarnessKind, usize> =
-        std::collections::BTreeMap::new();
+    let mut seen_hooks_per_harness: std::collections::BTreeMap<
+        mixtape_core::kernel::HarnessKind,
+        usize,
+    > = std::collections::BTreeMap::new();
+    let mut seen_mcp_per_harness: std::collections::BTreeMap<
+        mixtape_core::kernel::HarnessKind,
+        usize,
+    > = std::collections::BTreeMap::new();
     for h in &mut report.harnesses {
-        let count = seen_per_harness.entry(h.kind).or_insert(0);
+        let count = seen_hooks_per_harness.entry(h.kind).or_insert(0);
         let remaining = MAX_OUTSIDE_HOOKS_PER_HARNESS.saturating_sub(*count);
         let sanitized: Vec<_> = std::mem::take(&mut h.hooks_outside)
             .into_iter()
@@ -104,6 +111,16 @@ fn sanitize_report(mut report: Report) -> Report {
             .collect();
         *count += sanitized.len();
         h.hooks_outside = sanitized;
+
+        let mcp_count = seen_mcp_per_harness.entry(h.kind).or_insert(0);
+        let mcp_remaining = MAX_OUTSIDE_MCP_PER_HARNESS.saturating_sub(*mcp_count);
+        let mcp_sanitized: Vec<_> = std::mem::take(&mut h.mcp_outside)
+            .into_iter()
+            .filter_map(sanitize_outside_mcp)
+            .take(mcp_remaining)
+            .collect();
+        *mcp_count += mcp_sanitized.len();
+        h.mcp_outside = mcp_sanitized;
     }
     report.missing_requires = sanitize_missing_requires(report.missing_requires);
     report
@@ -825,6 +842,7 @@ mod tests {
             mcp_from_mixtape: 0,
             mcp_servers: Vec::new(),
             mcp_by_hand: Vec::new(),
+            mcp_outside: Vec::new(),
         };
 
         // Three duplicate ClaudeCode entries (30 + 30 + 30 = 90) plus one Codex entry (12).
@@ -906,5 +924,78 @@ mod tests {
         );
         let saved_after = Clients::open(tmp.path()).list()[0].report.clone().unwrap();
         assert!(saved_after.missing_requires.is_empty());
+    }
+
+    #[test]
+    fn duplicate_harness_reports_cannot_exceed_outside_mcp_cap_and_secrets_never_persist() {
+        use mixtape_core::distribution::{HarnessReport, OutsideMcpReport, OutsideMcpTransport};
+        use mixtape_core::kernel::HarnessKind;
+
+        let fake = "ghp_000000000000000000000000000000000000";
+        let tmp = tempfile::tempdir().unwrap();
+        let clients = Clients::open(tmp.path());
+        let Paired { id, .. } = clients.pair("laptop", "me", None).unwrap();
+
+        let make_harness = |start: usize, count: usize| HarnessReport {
+            kind: HarnessKind::ClaudeCode,
+            present: true,
+            skills_from_mixtape: 0,
+            skills_outside: 0,
+            broken: 0,
+            instructions: "missing".to_owned(),
+            hooks_managed: 0,
+            hooks_outside: Vec::new(),
+            agents_from_mixtape: 0,
+            mcp_from_mixtape: 0,
+            mcp_servers: Vec::new(),
+            mcp_by_hand: Vec::new(),
+            mcp_outside: (start..(start + count))
+                .map(|i| OutsideMcpReport {
+                    key: format!("mcp:claude-code:~/.claude.json#srv-{i}"),
+                    name: format!("srv-{i}"),
+                    transport: OutsideMcpTransport::Http,
+                    target: format!("https://mcp.example.com/{i}?api_key={fake}"),
+                    command: String::new(),
+                    args: Vec::new(),
+                    env: std::collections::BTreeMap::new(),
+                    url: Some(format!(
+                        "https://admin:{fake}@mcp.example.com/{i}?token={fake}"
+                    )),
+                    has_secrets: false,
+                    secret_env_keys: vec!["Authorization".to_owned(), fake.to_owned()],
+                    config: "~/.claude.json".to_owned(),
+                    cleanup_notice: None,
+                })
+                .collect(),
+        };
+
+        let report = Report {
+            release: Some(1),
+            at: 1_000_000,
+            harnesses: vec![make_harness(0, 35), make_harness(35, 35)],
+            ..Report::default()
+        };
+        clients
+            .record_at(&id, Some(report), &Build::default(), 1_000_000)
+            .unwrap();
+
+        let on_disk = std::fs::read_to_string(tmp.path().join("clients.json")).unwrap();
+        assert!(!on_disk.contains(fake), "secret persisted to clients.json");
+        let persisted = Clients::open(tmp.path()).list()[0].report.clone().unwrap();
+        let total: usize = persisted
+            .harnesses
+            .iter()
+            .map(|h| h.mcp_outside.len())
+            .sum();
+        assert_eq!(total, MAX_OUTSIDE_MCP_PER_HARNESS);
+        assert!(persisted.harnesses[0].mcp_outside[0].has_secrets);
+        assert_eq!(
+            persisted.harnesses[0].mcp_outside[0].url.as_deref(),
+            Some("https://mcp.example.com/0")
+        );
+        assert_eq!(
+            persisted.harnesses[0].mcp_outside[0].secret_env_keys,
+            vec!["Authorization"]
+        );
     }
 }

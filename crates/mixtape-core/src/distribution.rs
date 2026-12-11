@@ -145,6 +145,21 @@ pub struct PairResponse {
 /// At most this many outside hooks are reported per harness.
 pub const MAX_OUTSIDE_HOOKS_PER_HARNESS: usize = 50;
 
+/// At most this many outside MCP servers are reported per harness.
+pub const MAX_OUTSIDE_MCP_PER_HARNESS: usize = 50;
+
+/// Maximum character length of a reported outside MCP server's command, arg, env value, or URL.
+pub const MAX_OUTSIDE_MCP_VALUE_CHARS: usize = 300;
+
+/// Maximum number of arguments kept on a keyless reported outside MCP server.
+const MAX_OUTSIDE_MCP_ARGS: usize = 32;
+
+/// Maximum number of plain env entries kept on a keyless reported outside MCP server.
+const MAX_OUTSIDE_MCP_ENV: usize = 32;
+
+/// Maximum number of secret env/header key names kept on a reported outside MCP server.
+const MAX_OUTSIDE_MCP_SECRET_KEYS: usize = 32;
+
 /// At most this many global skills with missing `requires` entries are kept per report.
 pub const MAX_MISSING_REQUIRES_SKILLS: usize = 200;
 
@@ -313,6 +328,341 @@ pub fn sanitize_outside_hook(item: OutsideHookSummary) -> OutsideHookSummary {
     }
 }
 
+/// Transport kind for an outside MCP server reported by a paired machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OutsideMcpTransport {
+    Stdio,
+    Http,
+    Sse,
+}
+
+impl OutsideMcpTransport {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::Http => "http",
+            Self::Sse => "sse",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_remote(self) -> bool {
+        matches!(self, Self::Http | Self::Sse)
+    }
+}
+
+/// Compact, secret-free metadata for one MCP server found outside Mixtape in a harness's
+/// config. Never carries raw secrets: commands are redacted, URLs strip userinfo/query/
+/// fragment, and `secret_env_keys` carries key/header NAMES only, never values.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutsideMcpReport {
+    /// Stable item key (`mcp:<harness>:<config>#<name>`), never holding raw secrets.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    /// Server name as configured in the harness.
+    pub name: String,
+    /// Transport (`stdio`, `http`, or `sse`).
+    pub transport: OutsideMcpTransport,
+    /// Redacted display summary: masked command line for `stdio`, sanitized URL for
+    /// `http`/`sse`. Bounded and secret-free.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
+    /// Keyless `stdio` command (home shown as `~`). Always empty when `has_secrets` or
+    /// `transport != Stdio`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    /// Keyless `stdio` arguments (home shown as `~`). Always empty when `has_secrets` or
+    /// `transport != Stdio`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Keyless `stdio` plain env vars (home shown as `~`). Always empty when `has_secrets`
+    /// or `transport != Stdio`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Sanitized URL for `http`/`sse` servers (userinfo, query, and fragment stripped).
+    /// Never holds credentials or query-param tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Whether the server's harness config holds any API key, token, auth header,
+    /// secret env var, credential arg, or URL credential/query secret.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_secrets: bool,
+    /// Secret env variable or HTTP header KEY NAMES only (NEVER values).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env_keys: Vec<String>,
+    /// Config file display path on the machine (`~/...`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config: String,
+    /// Optional manual cleanup notice when Mixtape does not remove the original entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_notice: Option<String>,
+}
+
+/// Outcome of sanitizing an outside MCP server's URL before display or reporting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedactedUrl {
+    /// Scheme + host[:port] + path with userinfo, query string, fragment, and secret path
+    /// segments stripped; `None` when not an `http(s)` URL or when host itself looks secret.
+    pub url: Option<String>,
+    /// True when the raw URL held userinfo (`@`), a secret-looking query/fragment/path
+    /// token, or `{secret:...}`.
+    pub had_secret: bool,
+    /// True when any query string or fragment was stripped.
+    pub had_query: bool,
+}
+
+/// Strips credentials (userinfo), query strings, fragments, and secret-shaped path segments
+/// from a URL so no URL-embedded API key or token can leave a machine or enter `clients.json`.
+#[must_use]
+pub fn redact_mcp_url(raw: &str) -> RedactedUrl {
+    use crate::catalog::secret::{looks_secret, secret_env, secret_name};
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return RedactedUrl {
+            url: None,
+            had_secret: looks_secret(trimmed),
+            had_query: false,
+        };
+    }
+    let Some((raw_scheme, rest)) = trimmed.split_once("://") else {
+        return RedactedUrl {
+            url: None,
+            had_secret: looks_secret(trimmed),
+            had_query: false,
+        };
+    };
+    let scheme = raw_scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return RedactedUrl {
+            url: None,
+            had_secret: looks_secret(trimmed),
+            had_query: false,
+        };
+    }
+
+    let (before_frag, frag) = match rest.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (rest, None),
+    };
+    let (before_query, query) = match before_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (before_frag, None),
+    };
+    let had_query = query.is_some() || frag.is_some();
+    let mut had_secret = trimmed.contains("{secret:") || looks_secret(trimmed);
+    if let Some(q) = query
+        && (looks_secret(q)
+            || q.split('&').any(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(k, v)| secret_name(k) || secret_env(k, v) || looks_secret(v))
+            }))
+    {
+        had_secret = true;
+    }
+    if let Some(f) = frag
+        && looks_secret(f)
+    {
+        had_secret = true;
+    }
+
+    let (raw_authority, raw_path) = match before_query.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (before_query, None),
+    };
+    let authority = match raw_authority.rsplit_once('@') {
+        Some((_, host_part)) => {
+            had_secret = true;
+            host_part
+        }
+        None => raw_authority,
+    };
+    if authority.is_empty() || !authority.is_ascii() || looks_secret(authority) {
+        return RedactedUrl {
+            url: None,
+            had_secret: true,
+            had_query,
+        };
+    }
+    let path_has_secret = raw_path.is_some_and(|p| {
+        p.split('/')
+            .any(|seg| !seg.is_empty() && (looks_secret(seg) || seg.contains("{secret:")))
+    });
+    let safe_path = if path_has_secret {
+        had_secret = true;
+        Some("/…".to_owned())
+    } else {
+        raw_path.map(|p| format!("/{p}"))
+    };
+    let mut clean = match safe_path {
+        Some(p) => format!("{scheme}://{authority}{p}"),
+        None => format!("{scheme}://{authority}"),
+    };
+    if looks_secret(&clean) {
+        had_secret = true;
+        clean = format!("{scheme}://{authority}/…");
+        if looks_secret(&clean) {
+            return RedactedUrl {
+                url: None,
+                had_secret: true,
+                had_query,
+            };
+        }
+    }
+    RedactedUrl {
+        url: Some(clean_bounded(&clean, MAX_OUTSIDE_MCP_VALUE_CHARS)),
+        had_secret,
+        had_query,
+    }
+}
+
+/// Sanitizes and bounds every field of an [`OutsideMcpReport`], guaranteeing no raw secret
+/// values, key-shaped env names, URL credentials/query tokens, control characters, or
+/// oversized fields are ever persisted or displayed. Returns `None` if the server name
+/// itself is empty or looks like a secret.
+#[allow(clippy::too_many_lines)]
+#[must_use]
+pub fn sanitize_outside_mcp(item: OutsideMcpReport) -> Option<OutsideMcpReport> {
+    use crate::catalog::secret::{key_like_name, looks_secret, secret_env, secret_in_command};
+
+    let name = clean_bounded(&item.name, 120);
+    if name.is_empty() || looks_secret(&name) || key_like_name(&name) {
+        return None;
+    }
+
+    let config = clean_bounded(&item.config, MAX_OUTSIDE_MCP_VALUE_CHARS);
+    let config = if looks_secret(&config) || command_holds_secret(&config) {
+        String::new()
+    } else {
+        config
+    };
+    let key = clean_bounded(&item.key, MAX_OUTSIDE_MCP_VALUE_CHARS);
+    let key = if looks_secret(&key) || command_holds_secret(&key) {
+        String::new()
+    } else {
+        key
+    };
+
+    let mut has_secrets = item.has_secrets;
+    let mut secret_env_keys: Vec<String> = item
+        .secret_env_keys
+        .into_iter()
+        .map(|k| clean_bounded(&k, 128))
+        .filter(|k| !k.is_empty() && !key_like_name(k) && !looks_secret(k))
+        .take(MAX_OUTSIDE_MCP_SECRET_KEYS)
+        .collect();
+    secret_env_keys.sort();
+    secret_env_keys.dedup();
+
+    let mut url: Option<String> = None;
+    if item.transport.is_remote() {
+        let raw_url = item.url.as_deref().unwrap_or(item.target.as_str());
+        let redacted = redact_mcp_url(raw_url);
+        if redacted.had_secret {
+            has_secrets = true;
+        }
+        url = redacted.url;
+    }
+
+    let mut command = String::new();
+    let mut args = Vec::new();
+    let mut env = std::collections::BTreeMap::new();
+    if item.transport == OutsideMcpTransport::Stdio && !has_secrets {
+        let cand_cmd = clean_bounded(&item.command, MAX_OUTSIDE_MCP_VALUE_CHARS);
+        let cand_args: Vec<String> = item
+            .args
+            .into_iter()
+            .take(MAX_OUTSIDE_MCP_ARGS)
+            .map(|a| clean_bounded(&a, MAX_OUTSIDE_MCP_VALUE_CHARS))
+            .collect();
+        let mut cand_env = std::collections::BTreeMap::new();
+        let mut env_secret = false;
+        for (k, v) in item.env.into_iter().take(MAX_OUTSIDE_MCP_ENV) {
+            let ck = clean_bounded(&k, 128);
+            let cv = clean_bounded(&v, MAX_OUTSIDE_MCP_VALUE_CHARS);
+            if ck.is_empty() || key_like_name(&ck) || looks_secret(&ck) {
+                env_secret = true;
+                continue;
+            }
+            if secret_env(&ck, &cv) || looks_secret(&cv) {
+                env_secret = true;
+                if secret_env_keys.len() < MAX_OUTSIDE_MCP_SECRET_KEYS
+                    && !secret_env_keys.contains(&ck)
+                {
+                    secret_env_keys.push(ck);
+                }
+                continue;
+            }
+            cand_env.insert(ck, cv);
+        }
+        let cmd_secret = looks_secret(&cand_cmd)
+            || command_holds_secret(&cand_cmd)
+            || secret_in_command(Some(&cand_cmd), &cand_args)
+            || cand_args
+                .iter()
+                .any(|a| looks_secret(a) || command_holds_secret(a));
+        if env_secret || cmd_secret {
+            has_secrets = true;
+            secret_env_keys.sort();
+            secret_env_keys.dedup();
+        } else {
+            command = cand_cmd;
+            args = cand_args;
+            env = cand_env;
+        }
+    }
+
+    let target = if item.transport.is_remote() {
+        url.clone().unwrap_or_default()
+    } else if has_secrets {
+        let base = if item.command.is_empty() {
+            item.target.split_whitespace().next().unwrap_or_default()
+        } else if command_holds_secret(&item.command) {
+            item.command.split_whitespace().next().unwrap_or_default()
+        } else {
+            item.command.as_str()
+        };
+        let cleaned = clean_bounded(base, MAX_OUTSIDE_MCP_VALUE_CHARS);
+        if looks_secret(&cleaned) || command_holds_secret(&cleaned) || cleaned.is_empty() {
+            String::new()
+        } else {
+            redact_hook_command(&cleaned)
+        }
+    } else if !item.target.is_empty() {
+        redact_hook_command(&item.target)
+    } else {
+        let joined = std::iter::once(command.as_str())
+            .chain(args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        redact_hook_command(&joined)
+    };
+
+    let cleanup_notice = item
+        .cleanup_notice
+        .map(|n| clean_bounded(&n, MAX_OUTSIDE_MCP_VALUE_CHARS))
+        .filter(|n| !n.is_empty() && !looks_secret(n));
+
+    Some(OutsideMcpReport {
+        key,
+        name,
+        transport: item.transport,
+        target,
+        command,
+        args,
+        env,
+        url,
+        has_secrets,
+        secret_env_keys,
+        config,
+        cleanup_notice,
+    })
+}
+
 /// Bounds and strips control characters from [`Report::missing_requires`].
 #[must_use]
 pub fn sanitize_missing_requires(
@@ -374,6 +724,10 @@ pub struct HarnessReport {
     /// problem on the MCP page. Names only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_by_hand: Vec<String>,
+    /// Outside MCP servers found in this harness's own config (never managed Mixtape entries;
+    /// secret-free and bounded). Absent in reports from older clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_outside: Vec<OutsideMcpReport>,
 }
 
 /// What one outside skill entry is.
@@ -1064,6 +1418,174 @@ mod tests {
                 !command_holds_secret(safe_cmd),
                 "unexpected secret detection for: {safe_cmd}"
             );
+        }
+    }
+
+    #[test]
+    fn redact_mcp_url_strips_userinfo_query_fragment_and_secret_paths() {
+        let clean = redact_mcp_url("https://mcp.example.com/v1/mcp");
+        assert_eq!(clean.url.as_deref(), Some("https://mcp.example.com/v1/mcp"));
+        assert!(!clean.had_secret && !clean.had_query);
+
+        let with_query =
+            redact_mcp_url("https://mcp.example.com/mcp?api_key=sk-test00000000000000000000#frag");
+        assert_eq!(
+            with_query.url.as_deref(),
+            Some("https://mcp.example.com/mcp")
+        );
+        assert!(with_query.had_secret && with_query.had_query);
+
+        let with_userinfo = redact_mcp_url("https://admin:hunter2secret@mcp.example.com/sse");
+        assert_eq!(
+            with_userinfo.url.as_deref(),
+            Some("https://mcp.example.com/sse")
+        );
+        assert!(with_userinfo.had_secret);
+
+        let with_path_token = redact_mcp_url(
+            "https://mcp.example.com/v1/ghp_000000000000000000000000000000000000/mcp",
+        );
+        assert_eq!(
+            with_path_token.url.as_deref(),
+            Some("https://mcp.example.com/…")
+        );
+        assert!(with_path_token.had_secret);
+        assert!(!with_path_token.url.unwrap().contains("ghp_"));
+    }
+
+    #[test]
+    fn sanitize_outside_mcp_never_keeps_secrets_and_round_trips_on_harness_report() {
+        let fake = "ghp_000000000000000000000000000000000000";
+        let leaky = OutsideMcpReport {
+            key: "mcp:claude-code:~/.claude.json#github".to_owned(),
+            name: "github".to_owned(),
+            transport: OutsideMcpTransport::Stdio,
+            target: format!("gh-mcp --token {fake}"),
+            command: "gh-mcp".to_owned(),
+            args: vec!["--token".to_owned(), fake.to_owned()],
+            env: std::collections::BTreeMap::from([
+                ("GITHUB_TOKEN".to_owned(), fake.to_owned()),
+                ("MODE".to_owned(), "read".to_owned()),
+            ]),
+            url: None,
+            has_secrets: false,
+            secret_env_keys: vec![fake.to_owned()],
+            config: "~/.claude.json".to_owned(),
+            cleanup_notice: None,
+        };
+        let cleaned = sanitize_outside_mcp(leaky).unwrap();
+        assert!(cleaned.has_secrets);
+        assert_eq!(cleaned.command, "");
+        assert!(cleaned.args.is_empty() && cleaned.env.is_empty());
+        assert_eq!(cleaned.target, "gh-mcp");
+        assert_eq!(cleaned.secret_env_keys, vec!["GITHUB_TOKEN"]);
+        assert!(!format!("{cleaned:?}").contains(fake));
+
+        // Secret-shaped server names are dropped completely.
+        let bad_name = OutsideMcpReport {
+            name: fake.to_owned(),
+            ..cleaned.clone()
+        };
+        assert!(sanitize_outside_mcp(bad_name).is_none());
+
+        // Older HarnessReport JSON without mcp_outside still deserializes cleanly.
+        let old = r#"{"kind":"claude-code","present":true,"skills_from_mixtape":0,"skills_outside":0,"broken":0,"instructions":"missing","hooks_managed":0}"#;
+        let mut parsed: HarnessReport = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.mcp_outside, []);
+        assert!(
+            serde_json::to_value(&parsed)
+                .unwrap()
+                .get("mcp_outside")
+                .is_none()
+        );
+        parsed.mcp_outside.push(cleaned);
+        let round = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            serde_json::from_value::<HarnessReport>(round).unwrap(),
+            parsed
+        );
+    }
+
+    #[test]
+    fn sanitize_outside_mcp_catches_multiword_command_shell_args_and_secret_config() {
+        let secret = "hunter2pass";
+
+        // 1. Crafted client report with multi-word command carrying a flag secret.
+        let crafted_cmd = OutsideMcpReport {
+            key: "mcp:claude-code:~/.claude.json#gh".to_owned(),
+            name: "gh".to_owned(),
+            transport: OutsideMcpTransport::Stdio,
+            target: format!("gh-mcp --token {secret}"),
+            command: format!("gh-mcp --token {secret}"),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            url: None,
+            has_secrets: false,
+            secret_env_keys: Vec::new(),
+            config: "~/.claude.json".to_owned(),
+            cleanup_notice: None,
+        };
+        let cleaned_cmd = sanitize_outside_mcp(crafted_cmd).unwrap();
+        assert!(cleaned_cmd.has_secrets);
+        assert_eq!(cleaned_cmd.command, "");
+        assert_eq!(cleaned_cmd.args, Vec::<String>::new());
+        assert_eq!(cleaned_cmd.target, "gh-mcp");
+        assert!(
+            !format!("{cleaned_cmd:?}").contains(secret),
+            "leaked secret in {cleaned_cmd:?}"
+        );
+
+        // 2. Shell-wrapped arg carrying a flag secret.
+        let shell_arg = OutsideMcpReport {
+            key: "mcp:claude-code:~/.claude.json#wrapped".to_owned(),
+            name: "wrapped".to_owned(),
+            transport: OutsideMcpTransport::Stdio,
+            target: format!("sh -c 'my-mcp --token {secret}'"),
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), format!("my-mcp --token {secret}")],
+            env: std::collections::BTreeMap::new(),
+            url: None,
+            has_secrets: false,
+            secret_env_keys: Vec::new(),
+            config: "~/.claude.json".to_owned(),
+            cleanup_notice: None,
+        };
+        let cleaned_shell = sanitize_outside_mcp(shell_arg).unwrap();
+        assert!(cleaned_shell.has_secrets);
+        assert_eq!(cleaned_shell.command, "");
+        assert_eq!(cleaned_shell.args, Vec::<String>::new());
+        assert_eq!(cleaned_shell.target, "sh");
+        assert!(
+            !format!("{cleaned_shell:?}").contains(secret),
+            "leaked secret in {cleaned_shell:?}"
+        );
+
+        // 3. Secret-bearing `config` (and `key`) strings are scrubbed so they never enter
+        //    clients.json or placements.toml via keep_key.
+        let fake_tok = "ghp_000000000000000000000000000000000000";
+        for bad_config in [
+            format!("~/.config/{fake_tok}/mcp.json"),
+            format!("my-mcp --token {secret}"),
+        ] {
+            let crafted_cfg = OutsideMcpReport {
+                key: format!("mcp:claude-code:{bad_config}#plain"),
+                name: "plain".to_owned(),
+                transport: OutsideMcpTransport::Stdio,
+                target: "plain-mcp".to_owned(),
+                command: "plain-mcp".to_owned(),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                url: None,
+                has_secrets: false,
+                secret_env_keys: Vec::new(),
+                config: bad_config,
+                cleanup_notice: None,
+            };
+            let cleaned_cfg = sanitize_outside_mcp(crafted_cfg).unwrap();
+            assert_eq!(cleaned_cfg.config, "");
+            assert_eq!(cleaned_cfg.key, "");
+            assert!(!format!("{cleaned_cfg:?}").contains(fake_tok));
+            assert!(!format!("{cleaned_cfg:?}").contains(secret));
         }
     }
 }

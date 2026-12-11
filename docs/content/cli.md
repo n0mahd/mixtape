@@ -36,6 +36,7 @@ These commands operate on the local machine using `~/.config/mixtape/client.toml
 | `mxtp dream status` | Show Memory Dreaming policy, assigned machine and agent, local sessions since the last dream, due state, and latest run summary. |
 | `mxtp dream run [--light \| --deep] [--agent <agent>] [--dry-run]` | Run one Memory Dreaming pass with an allowlisted headless agent (`claude-code`, `codex`, `opencode`, `antigravity`, `gemini`, `pi`), auto-selecting Light vs. Deep unless overridden, and post a secret-masked report to the hub. |
 | `mxtp hooks propose [key \| --all] [--allow-tool] [--dry-run] [--json]` | List local outside hooks on this paired machine or stage one (`<key>` / `<name>`) or all importable, secret-clean local outside hooks as non-executable proposals on the hub (`POST /api/proposals`) and print the hub review URL (`/hooks#hook-proposals`). Pass `--allow-tool` to opt in to proposing tool-owned hooks. |
+| `mxtp mcp propose [name \| --all] [--dry-run] [--json]` | List local outside MCP servers on this paired machine (secret-free: URLs strip credentials/queries, secrets report key names only) or publish fresh outside MCP metadata immediately to the paired hub and print `/mcp#outside-mixtape`. |
 | `mxtp sandbox-paths` | Print `ReadWritePaths=` lines needed by `mxtp.service` for `project_roots` or `memory_store` paths outside `$HOME`. |
 | `mxtp --version` | Print the installed `mxtp` version. |
 
@@ -116,6 +117,8 @@ mxtp hooks remove <name> [--project P]
 
 ```sh
 mxtp mcp list [--json]
+mxtp mcp import [name | --all] [--machine M] [--without-secrets] [--dry-run] [--json]
+mxtp mcp propose [name | --all] [--dry-run] [--json]
 mxtp mcp remove <name>
 mxtp mcp activity [--q Q] [--server S] [--machine M] [--verdict V] [--json]
 mxtp mcp secrets list [--json]
@@ -124,6 +127,8 @@ mxtp mcp secrets remove <name>
 mxtp mcp-stdio [--server <name>] # stdio-to-HTTP bridge to <hub>/gateway/<name> (default: mixtape)
 mxtp mcp-proxy [server|all]      # stdio-to-HTTP bridge to <hub>/gateway/<server> (default: all)
 ```
+
+`mxtp mcp import` without arguments lists outside MCP servers discovered on the hub and paired machines (secret-free). Pass a server name or `--all` (plus optional `--machine M`, `--dry-run`, or `--without-secrets`) to import keyless `stdio` and `http`/`sse` servers via `/api/admin/mcp/import`; raw secrets are never sent over JSON — for keyed servers, import on `/mcp#outside-mixtape` or pass `--without-secrets` and run `mxtp mcp secrets set <name>`. `mxtp mcp propose` runs locally on any paired machine using `client.toml` to list or publish secret-free outside MCP metadata to `/mcp#outside-mixtape`.
 
 ### Proposals (`mxtp proposals`)
 

@@ -23,9 +23,14 @@ use mixtape_core::catalog::mcp::{
     GatewayMode, HarnessFilter, LocalServer, UNIFIED_GATEWAY_ENTRY, paths_in,
 };
 use mixtape_core::catalog::mcp_gateway::{EnvValue, GatewayKind, GatewayServer, KeyHeader};
-use mixtape_core::catalog::secret::{HIDDEN, mask_command, secret_env};
-use mixtape_core::kernel::{HarnessKind, Scope};
-use mixtape_fs::mcp::{McpEdit, McpEditKind, OutsideServer, RemoteAuth, ServerInput};
+use mixtape_core::catalog::secret::{
+    HIDDEN, key_like_name, looks_secret, mask_command, secret_env,
+};
+use mixtape_core::distribution::{OutsideMcpReport, OutsideMcpTransport, redact_mcp_url};
+use mixtape_core::kernel::{HarnessKind, Scope, Slug};
+use mixtape_fs::mcp::{
+    McpEdit, McpEditKind, OutsideServer, RemoteAuth, ServerInput, suggest_mcp_slug,
+};
 
 use crate::change::{ChangeError, Owner, RepoChange, respond};
 use crate::review::{escaped, quoted};
@@ -121,19 +126,63 @@ pub(crate) struct ServerRow {
     pub notes: Vec<String>,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub(crate) struct OutsideRow {
+    /// Stable `[keep]` key (`mcp:<agent>:<file>#<name>`).
+    pub key: String,
     pub agent: Agent,
     pub name: String,
     pub machine: String,
     pub file: String,
+    /// `"Local"` or `"Remote"`.
+    pub transport: &'static str,
+    pub is_remote: bool,
     pub shown: String,
     pub env_names: Vec<String>,
-    /// Why it can't be brought in; empty when it can.
+    /// Why it can't be brought in with 1 click; empty when it can.
     pub stays: String,
+    /// Manual cleanup guidance when Mixtape imports the server without editing the agent file.
+    pub manual_cleanup: String,
     /// It holds a key that Bring in can move into the hub's keystore.
     pub keyed: bool,
+    /// It has no secrets and validates for 1-click import (stdio or remote URL).
+    pub importable_keyless: bool,
+    /// Prefilled `/mcp/new?...` URL when a server needs guided config + secret entry.
+    pub guided_url: String,
     pub also_in_mixtape: bool,
+}
+
+/// One outside MCP server reported by another paired machine (`HarnessReport::mcp_outside`).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteOutsideRow {
+    /// Machine-scoped `[keep]` key (`mcp:<machine-lower>:<agent>:<config>#<name>`).
+    pub keep_key: String,
+    /// Client-reported key (`mcp:<agent>:<config>#<name>`), used to match the report on import.
+    pub report_key: String,
+    pub machine: String,
+    pub agent: Agent,
+    pub name: String,
+    /// `"Local"`, `"Remote (HTTP)"`, or `"Remote (SSE)"`.
+    pub transport: &'static str,
+    /// Wire transport kind (`stdio`, `http`, or `sse`), preserved for the admin API.
+    pub transport_kind: OutsideMcpTransport,
+    pub is_remote_url: bool,
+    pub target: String,
+    pub config: String,
+    pub has_secrets: bool,
+    pub secret_env_keys: Vec<String>,
+    pub cleanup_notice: String,
+    pub also_in_mixtape: bool,
+    /// Keyless `stdio` or keyless `http`/`sse` URL that validates for 1-click import.
+    pub importable_keyless: bool,
+    /// Keyed `http`/`sse` URL that supports 1-click non-secret config import → `#key-<name>`.
+    pub importable_keyed_url: bool,
+    /// Prefilled `/mcp/new?...` URL when guided setup is needed (e.g. remote keyed stdio).
+    pub guided_url: String,
+    /// Validation/stay note when not directly 1-click importable.
+    pub stays: String,
 }
 
 /// A hub or remote server.
@@ -204,6 +253,7 @@ pub(crate) struct McpView {
     /// The line after a key action.
     pub key_flash: String,
     pub outside: Vec<OutsideRow>,
+    pub remote_outside: Vec<RemoteOutsideRow>,
     pub problems: Vec<String>,
     pub agents: Vec<Agent>,
     pub base: String,
@@ -416,38 +466,313 @@ fn grid(
         .collect()
 }
 
+/// Builds a safe, secret-free prefilled `/mcp/new?...` URL for guided import & key setup.
+fn guided_new_url(
+    kind: &str,
+    name: &str,
+    url: Option<&str>,
+    command: Option<&str>,
+    secret_keys: &[String],
+    has_secrets: bool,
+    machine: Option<&str>,
+) -> String {
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    ser.append_pair("kind", kind);
+    if !name.is_empty() && !looks_secret(name) {
+        ser.append_pair("name", name);
+    }
+    if kind == "remote" {
+        if let Some(u) = url
+            .and_then(|raw| redact_mcp_url(raw).url)
+            .filter(|u| !u.contains('…'))
+        {
+            ser.append_pair("url", &u);
+        }
+        if has_secrets {
+            ser.append_pair("auth", "key");
+            if !name.is_empty() && !looks_secret(name) {
+                ser.append_pair("secret_key", name);
+            }
+            if secret_keys.len() == 1 && !secret_keys[0].eq_ignore_ascii_case("authorization") {
+                ser.append_pair("header", &secret_keys[0]);
+            }
+        }
+    } else {
+        if let Some(cmd) = command.filter(|c| !c.is_empty() && !looks_secret(c)) {
+            ser.append_pair("command", cmd);
+        }
+        if has_secrets
+            && let Some(env_key) = secret_keys.first().filter(|k| {
+                !k.is_empty()
+                    && !key_like_name(k)
+                    && !looks_secret(k)
+                    && mixtape_core::catalog::mcp_gateway::is_env_name(k)
+            })
+        {
+            ser.append_pair("secret_env", env_key);
+        }
+        if let Some(m) = machine.filter(|m| !m.is_empty() && !looks_secret(m)) {
+            ser.append_pair("machine", m);
+        }
+    }
+    format!("/mcp/new?{}", ser.finish())
+}
+
 /// The servers agents on the hub's own machine have outside Mixtape.
-fn outside_rows(s: &AppState, hub: &str, names: &[&str]) -> Vec<OutsideRow> {
+#[allow(clippy::too_many_lines)]
+fn outside_rows(
+    s: &AppState,
+    snap: &crate::views::Snapshot,
+    hub: &str,
+    names: &[&str],
+) -> Vec<OutsideRow> {
     let home = s.sources.home.to_string_lossy().into_owned();
+    let kept = &snap.catalog.placements.keep.items;
     mixtape_fs::mcp::scan_outside(&s.sources.home)
         .into_iter()
-        .map(|o: OutsideServer| OutsideRow {
-            agent: agent(o.kind),
-            also_in_mixtape: names.contains(&o.found.name.as_str()),
-            keyed: o.found.key_held
-                && crate::mcp_bring_key::movable(s, o.kind, &o.file, &o.found.name).is_ok(),
-            stays: if o.found.key_held {
-                crate::mcp_bring_key::movable(s, o.kind, &o.file, &o.found.name)
-                    .err()
-                    .map_or_else(String::new, |why| format!("Stays here: {why}"))
-            } else if o.found.remote {
-                REMOTE_BY_HAND.to_owned()
+        .filter_map(|o: OutsideServer| {
+            let key = format!("mcp:{}:{}#{}", o.kind.id(), o.file, o.found.name);
+            if kept.contains(&key) {
+                return None;
+            }
+            let suggested_name = if Slug::new(o.found.name.as_str()).is_ok() {
+                o.found.name.clone()
             } else {
-                String::new()
-            },
-            name: o.found.name,
-            machine: hub.to_owned(),
-            file: o.file,
-            shown: o
-                .found
-                .shown
-                .split(' ')
-                .map(|w| home_relative(w, &home))
-                .collect::<Vec<_>>()
-                .join(" "),
-            env_names: o.found.env.into_keys().collect(),
+                suggest_mcp_slug(&o.found.name).unwrap_or_default()
+            };
+            let also_in_mixtape = names.contains(&o.found.name.as_str())
+                || (!suggested_name.is_empty() && names.contains(&suggested_name.as_str()));
+            let shown = if o.found.remote {
+                o.found.shown.clone()
+            } else {
+                o.found
+                    .shown
+                    .split(' ')
+                    .map(|w| home_relative(w, &home))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let mut env_names: Vec<String> = o.found.env.keys().cloned().collect();
+            for k in &o.found.secret_keys {
+                if !env_names.contains(k) {
+                    env_names.push(k.clone());
+                }
+            }
+            let (keyed, manual_cleanup, importable_keyless, stays, guided_url) = if o.found.key_held
+            {
+                match crate::mcp_bring_key::movable(s, o.kind, &o.file, &o.found.name) {
+                    Ok(cleanup) => (
+                        true,
+                        cleanup.unwrap_or_default(),
+                        false,
+                        String::new(),
+                        String::new(),
+                    ),
+                    Err(why) => {
+                        let guided = guided_new_url(
+                            if o.found.remote { "remote" } else { "hub" },
+                            &suggested_name,
+                            o.found.url.as_deref(),
+                            (!o.found.remote).then_some(shown.as_str()),
+                            &o.found.secret_keys,
+                            true,
+                            None,
+                        );
+                        (
+                            false,
+                            String::new(),
+                            false,
+                            format!("Stays here: {why}"),
+                            guided,
+                        )
+                    }
+                }
+            } else {
+                match outside_edit(s, &o, None) {
+                    Ok(_) => (false, String::new(), true, String::new(), String::new()),
+                    Err(why) => {
+                        let guided = guided_new_url(
+                            if o.found.remote { "remote" } else { "local" },
+                            &suggested_name,
+                            o.found.url.as_deref(),
+                            (!o.found.remote)
+                                .then(|| home_relative(&o.found.command, &home))
+                                .as_deref(),
+                            &[],
+                            false,
+                            None,
+                        );
+                        (
+                            false,
+                            String::new(),
+                            false,
+                            format!("Stays here: {why}"),
+                            guided,
+                        )
+                    }
+                }
+            };
+            Some(OutsideRow {
+                key,
+                agent: agent(o.kind),
+                also_in_mixtape,
+                keyed,
+                importable_keyless,
+                manual_cleanup,
+                stays,
+                guided_url,
+                name: o.found.name,
+                machine: hub.to_owned(),
+                file: o.file,
+                transport: if o.found.remote { "Remote" } else { "Local" },
+                is_remote: o.found.remote,
+                shown,
+                env_names,
+            })
         })
         .collect()
+}
+
+/// Outside MCP servers reported by paired machines other than `hub`, secret-free and
+/// excluding items left outside (`[keep]`).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn remote_outside_rows(
+    s: &AppState,
+    snap: &crate::views::Snapshot,
+    clients: &[crate::clients::Client],
+    hub: &str,
+    names: &[&str],
+) -> Vec<RemoteOutsideRow> {
+    let kept = &snap.catalog.placements.keep.items;
+    let mut rows = Vec::new();
+    let mut seen: std::collections::BTreeSet<(String, &'static str, String, String)> =
+        std::collections::BTreeSet::new();
+    for client in clients {
+        if client.machine.eq_ignore_ascii_case(hub) {
+            continue;
+        }
+        let Some(report) = client.report.as_ref() else {
+            continue;
+        };
+        let machine_lower = client.machine.to_ascii_lowercase();
+        for harness in &report.harnesses {
+            for m in &harness.mcp_outside {
+                let keep_key = format!(
+                    "mcp:{machine_lower}:{}:{}#{}",
+                    harness.kind.id(),
+                    m.config,
+                    m.name
+                );
+                if kept.contains(&keep_key) {
+                    continue;
+                }
+                if !seen.insert((
+                    machine_lower.clone(),
+                    harness.kind.id(),
+                    m.config.clone(),
+                    m.name.clone(),
+                )) {
+                    continue;
+                }
+                let suggested_name = if Slug::new(m.name.as_str()).is_ok() {
+                    m.name.clone()
+                } else {
+                    suggest_mcp_slug(&m.name).unwrap_or_default()
+                };
+                let also_in_mixtape = names.contains(&m.name.as_str())
+                    || (!suggested_name.is_empty() && names.contains(&suggested_name.as_str()));
+                let transport = match m.transport {
+                    OutsideMcpTransport::Stdio => "Local",
+                    OutsideMcpTransport::Http => "Remote (HTTP)",
+                    OutsideMcpTransport::Sse => "Remote (SSE)",
+                };
+                let (importable_keyless, importable_keyed_url, stays, guided_url) =
+                    if !m.has_secrets {
+                        match remote_outside_edit(s, &client.machine, m, true, false, None) {
+                            Ok(_) => (true, false, String::new(), String::new()),
+                            Err(why) => {
+                                let guided = guided_new_url(
+                                    if m.transport.is_remote() {
+                                        "remote"
+                                    } else {
+                                        "local"
+                                    },
+                                    &suggested_name,
+                                    m.url.as_deref(),
+                                    (!m.transport.is_remote()).then_some(m.command.as_str()),
+                                    &[],
+                                    false,
+                                    Some(&client.machine),
+                                );
+                                (false, false, format!("Stays here: {why}"), guided)
+                            }
+                        }
+                    } else if m.transport.is_remote()
+                        && remote_outside_edit(s, &client.machine, m, false, true, None).is_ok()
+                    {
+                        (false, true, String::new(), String::new())
+                    } else {
+                        let guided = guided_new_url(
+                            if m.transport.is_remote() {
+                                "remote"
+                            } else {
+                                "hub"
+                            },
+                            &suggested_name,
+                            m.url.as_deref(),
+                            (!m.transport.is_remote())
+                                .then(|| m.target.split_whitespace().next().unwrap_or_default()),
+                            &m.secret_env_keys,
+                            true,
+                            Some(&client.machine),
+                        );
+                        (false, false, String::new(), guided)
+                    };
+                let cleanup_notice = m.cleanup_notice.as_deref().map_or_else(
+                    || mixtape_fs::mcp::outside_cleanup_notice(harness.kind, &m.config, &m.name),
+                    |n| n.replace('`', ""),
+                );
+                let report_key = if m.key.is_empty() {
+                    format!("mcp:{}:{}#{}", harness.kind.id(), m.config, m.name)
+                } else {
+                    m.key.clone()
+                };
+                rows.push(RemoteOutsideRow {
+                    keep_key,
+                    report_key,
+                    machine: client.machine.clone(),
+                    agent: agent(harness.kind),
+                    name: m.name.clone(),
+                    transport,
+                    transport_kind: m.transport,
+                    is_remote_url: m.transport.is_remote(),
+                    target: m.target.clone(),
+                    config: m.config.clone(),
+                    has_secrets: m.has_secrets,
+                    secret_env_keys: m.secret_env_keys.clone(),
+                    cleanup_notice,
+                    also_in_mixtape,
+                    importable_keyless,
+                    importable_keyed_url,
+                    guided_url,
+                    stays,
+                });
+            }
+        }
+    }
+    rows.sort_by(|a, b| {
+        (
+            a.machine.to_ascii_lowercase(),
+            a.agent.name,
+            a.name.as_str(),
+        )
+            .cmp(&(
+                b.machine.to_ascii_lowercase(),
+                b.agent.name,
+                b.name.as_str(),
+            ))
+    });
+    rows
 }
 
 fn machine_count(clients: &[crate::clients::Client]) -> usize {
@@ -549,11 +874,13 @@ pub(crate) fn view(
         .chain(gateway.iter().map(|r| r.name.as_str()))
         .collect();
     // What the hub's own agents hold is shown only with a passkey session.
+    // Remote machines' outside MCP entries are already secret-free in clients.json.
     let outside = if signed_in {
-        outside_rows(s, hub, &names)
+        outside_rows(s, snap, hub, &names)
     } else {
         Vec::new()
     };
+    let remote_outside = remote_outside_rows(s, snap, &clients, hub, &names);
     let problems = snap
         .catalog
         .problems
@@ -587,6 +914,7 @@ pub(crate) fn view(
         keys,
         key_flash: String::new(),
         outside,
+        remote_outside,
         problems,
         agents: MCP_AGENTS.iter().copied().map(agent).collect(),
         base: current(s).1,
@@ -814,6 +1142,22 @@ pub(crate) async fn page(
 pub(crate) struct NewQuery {
     #[serde(default)]
     kind: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    command: String,
+    #[serde(default)]
+    auth: String,
+    #[serde(default)]
+    secret_key: String,
+    #[serde(default)]
+    header: String,
+    #[serde(default)]
+    secret_env: String,
+    #[serde(default)]
+    machine: String,
 }
 
 fn secret_choices(s: &AppState, snap: &crate::views::Snapshot) -> Vec<SecretChoice> {
@@ -970,7 +1314,65 @@ pub(crate) async fn new_form(
     Query(q): Query<NewQuery>,
 ) -> Result<Response, AppError> {
     let snap = s.snapshot().await?;
-    let f = blank_form(&s, &snap, &q.kind, current(&s).1);
+    let mut f = blank_form(&s, &snap, &q.kind, current(&s).1);
+    let safe_name = q.name.trim();
+    if !safe_name.is_empty() && !looks_secret(safe_name) && Slug::new(safe_name).is_ok() {
+        f.name = safe_name.to_owned();
+    }
+    if f.kind == "remote" {
+        if let Some(u) = redact_mcp_url(&q.url).url {
+            f.url = u;
+        }
+        if q.auth.trim() == "key" || !q.secret_key.trim().is_empty() {
+            "key".clone_into(&mut f.auth_mode);
+            let raw_key = q.secret_key.trim();
+            let key_name = if !raw_key.is_empty()
+                && !looks_secret(raw_key)
+                && mixtape_core::catalog::mcp_gateway::valid_key_name(raw_key)
+            {
+                raw_key.to_owned()
+            } else {
+                f.name.clone()
+            };
+            if !key_name.is_empty() {
+                if f.secrets.iter().any(|sec| sec.name == key_name) {
+                    f.key_select = key_name;
+                } else {
+                    "__custom__".clone_into(&mut f.key_select);
+                    f.key_custom = key_name;
+                }
+            }
+            let header_val = q.header.trim();
+            if !header_val.is_empty()
+                && !looks_secret(header_val)
+                && !header_val.eq_ignore_ascii_case("authorization")
+            {
+                "custom".clone_into(&mut f.header_mode);
+                f.header_name = header_val.to_owned();
+            }
+        }
+    } else {
+        let cmd = q.command.trim();
+        if !cmd.is_empty() && !looks_secret(cmd) {
+            f.command = cmd.to_owned();
+        }
+        let env_k = q.secret_env.trim();
+        if f.kind == "hub"
+            && !env_k.is_empty()
+            && !key_like_name(env_k)
+            && !looks_secret(env_k)
+            && mixtape_core::catalog::mcp_gateway::is_env_name(env_k)
+        {
+            let secret_slug = if f.name.is_empty() { "secret" } else { &f.name };
+            f.env = format!("{env_k}={{secret:{secret_slug}}}");
+        }
+        let m = q.machine.trim();
+        if !m.is_empty() && !looks_secret(m) && crate::clients::validate_machine_name(m).is_ok() {
+            let mut set = std::collections::BTreeSet::new();
+            set.insert(m.to_ascii_lowercase());
+            apply_machines(&mut f, &s, Some(&set));
+        }
+    }
     show_form(&s, &headers, f, "Add an MCP server").await
 }
 
@@ -1578,8 +1980,307 @@ pub(crate) fn outside_input(
     Ok(input)
 }
 
-/// Copies a server an agent has outside Mixtape into `mcp.toml`. The server is read again
-/// from the agent's file here; nothing the browser sends but its name and where it is.
+/// Picks the target slug for an outside server: explicit `as_name`, else the server's own
+/// name when already a valid slug, else a normalized slug suggestion.
+fn resolve_outside_slug(raw_name: &str, as_name: Option<&str>) -> Result<String, String> {
+    let chosen = as_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw_name);
+    if Slug::new(chosen).is_ok() {
+        return Ok(chosen.to_owned());
+    }
+    if as_name.is_some() {
+        return Err(
+            "The server name must be lowercase a-z, 0-9 and single hyphens, up to 64 characters."
+                .to_owned(),
+        );
+    }
+    suggest_mcp_slug(raw_name).ok_or_else(|| {
+        "Its name must be lowercase a-z, 0-9 and single hyphens; add it with Add a server."
+            .to_owned()
+    })
+}
+
+/// Rejects missing, redacted (path-token `…`), or truncated (`…`) URLs so 1-click import
+/// never writes a broken placeholder URL into `mcp.toml`.
+fn usable_outside_url(url: Option<&str>, missing_msg: &str) -> Result<String, String> {
+    let url = url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| missing_msg.to_owned())?;
+    if url.contains('…') {
+        return Err(
+            "Its URL had a redacted path token or was truncated; enter the full URL on the Add a server screen."
+                .to_owned(),
+        );
+    }
+    Ok(url.to_owned())
+}
+
+/// Builds a validated [`McpEdit`] for a keyless local outside MCP server (either `stdio` or
+/// keyless `http`/`sse` remote URL).
+pub(crate) fn outside_edit(
+    s: &AppState,
+    o: &mixtape_fs::mcp::OutsideServer,
+    as_name: Option<&str>,
+) -> Result<(String, McpEdit), String> {
+    if o.found.key_held {
+        return Err(mixtape_core::catalog::secret::REFUSAL.to_owned());
+    }
+    let slug = resolve_outside_slug(&o.found.name, as_name)?;
+    let edit = if o.found.remote {
+        let url = usable_outside_url(o.found.url.as_deref(), REMOTE_BY_HAND)?;
+        McpEdit {
+            description: String::new(),
+            harnesses: None,
+            machines: None,
+            kind: McpEditKind::Remote {
+                url,
+                auth: RemoteAuth::None,
+                tools: None,
+                approve_tools: None,
+                approve_destructive: false,
+            },
+        }
+    } else {
+        let home = s.sources.home.to_string_lossy().into_owned();
+        McpEdit {
+            description: String::new(),
+            harnesses: None,
+            machines: None,
+            kind: McpEditKind::Local {
+                command: home_relative(&o.found.command, &home),
+                args: o
+                    .found
+                    .args
+                    .iter()
+                    .map(|a| home_relative(a, &home))
+                    .collect(),
+                env: o
+                    .found
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), home_relative(v, &home)))
+                    .collect(),
+                requires: Vec::new(),
+            },
+        }
+    };
+    mixtape_fs::mcp::check_edit(&slug, &edit).map_err(|e| e.0)?;
+    if runs_from_repo_edit(s, &edit) {
+        return Err(FROM_REPO.to_owned());
+    }
+    Ok((slug, edit))
+}
+
+/// Builds a non-secret [`McpEdit`] for a hub-local keyed outside MCP server when the caller
+/// opts into `--without-secrets` (never reading or writing any raw secret value).
+pub(crate) fn outside_local_without_secrets_edit(
+    s: &AppState,
+    o: &mixtape_fs::mcp::OutsideServer,
+) -> Result<(String, McpEdit), String> {
+    let slug = resolve_outside_slug(&o.found.name, None)?;
+    let edit = if o.found.remote {
+        let url = usable_outside_url(
+            o.found.url.as_deref(),
+            "Its URL couldn't be sanitized for secret-free import; add it with Add a server.",
+        )?;
+        let header = (o.found.secret_keys.len() == 1
+            && !o.found.secret_keys[0].eq_ignore_ascii_case("authorization"))
+        .then(|| o.found.secret_keys[0].clone());
+        McpEdit {
+            description: String::new(),
+            harnesses: None,
+            machines: None,
+            kind: McpEditKind::Remote {
+                url,
+                auth: RemoteAuth::Key {
+                    key: slug.clone(),
+                    header,
+                },
+                tools: None,
+                approve_tools: None,
+                approve_destructive: false,
+            },
+        }
+    } else {
+        let home = s.sources.home.to_string_lossy().into_owned();
+        let command = home_relative(o.found.shown.trim(), &home);
+        if command.is_empty() {
+            return Err(
+                "Its command couldn't be extracted without secrets; add it with Add a server."
+                    .to_owned(),
+            );
+        }
+        let mut env = BTreeMap::new();
+        for k in &o.found.secret_keys {
+            if mixtape_core::catalog::mcp_gateway::is_env_name(k)
+                && !key_like_name(k)
+                && !looks_secret(k)
+            {
+                env.insert(k.clone(), format!("{{secret:{slug}}}"));
+            }
+        }
+        McpEdit {
+            description: String::new(),
+            harnesses: None,
+            machines: None,
+            kind: McpEditKind::Hub {
+                command,
+                args: Vec::new(),
+                env,
+                network: true,
+                tools: None,
+                approve_tools: None,
+                approve_destructive: false,
+            },
+        }
+    };
+    mixtape_fs::mcp::check_edit(&slug, &edit).map_err(|e| e.0)?;
+    if runs_from_repo_edit(s, &edit) {
+        return Err(FROM_REPO.to_owned());
+    }
+    Ok((slug, edit))
+}
+
+/// Builds a validated [`McpEdit`] for a remote machine's reported [`OutsideMcpReport`].
+/// Returns `(slug, edit, needs_secret)`. Never accepts or writes raw secrets.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn remote_outside_edit(
+    s: &AppState,
+    machine: &str,
+    m: &OutsideMcpReport,
+    machine_only: bool,
+    allow_without_secrets: bool,
+    as_name: Option<&str>,
+) -> Result<(String, McpEdit, bool), String> {
+    let slug = resolve_outside_slug(&m.name, as_name)?;
+    if !m.has_secrets {
+        let edit = if m.transport.is_remote() {
+            let url = usable_outside_url(
+                m.url.as_deref(),
+                "Its URL couldn't be read cleanly; add it with Add a server (Remote).",
+            )?;
+            McpEdit {
+                description: String::new(),
+                harnesses: None,
+                machines: None,
+                kind: McpEditKind::Remote {
+                    url,
+                    auth: RemoteAuth::None,
+                    tools: None,
+                    approve_tools: None,
+                    approve_destructive: false,
+                },
+            }
+        } else {
+            if m.command.trim().is_empty() {
+                return Err(
+                    "Its command was redacted or missing; add it with Add a server.".to_owned(),
+                );
+            }
+            McpEdit {
+                description: String::new(),
+                harnesses: None,
+                machines: machine_only.then(|| vec![machine.to_owned()]),
+                kind: McpEditKind::Local {
+                    command: m.command.clone(),
+                    args: m.args.clone(),
+                    env: m.env.clone(),
+                    requires: Vec::new(),
+                },
+            }
+        };
+        mixtape_fs::mcp::check_edit(&slug, &edit).map_err(|e| e.0)?;
+        if runs_from_repo_edit(s, &edit) {
+            return Err(FROM_REPO.to_owned());
+        }
+        return Ok((slug, edit, false));
+    }
+
+    if !allow_without_secrets {
+        let keys = if m.secret_env_keys.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", m.secret_env_keys.join(", "))
+        };
+        return Err(format!(
+            "{} holds a secret{keys}. Pass --without-secrets to import its non-secret config, then set the secret with `mxtp mcp secrets set {slug}` or on /mcp#keys.",
+            m.name
+        ));
+    }
+
+    let edit = if m.transport.is_remote() {
+        let url = usable_outside_url(
+            m.url.as_deref(),
+            "Its URL couldn't be sanitized for secret-free import; add it with Add a server.",
+        )?;
+        let header = (m.secret_env_keys.len() == 1
+            && !m.secret_env_keys[0].eq_ignore_ascii_case("authorization"))
+        .then(|| m.secret_env_keys[0].clone());
+        McpEdit {
+            description: String::new(),
+            harnesses: None,
+            machines: None,
+            kind: McpEditKind::Remote {
+                url,
+                auth: RemoteAuth::Key {
+                    key: slug.clone(),
+                    header,
+                },
+                tools: None,
+                approve_tools: None,
+                approve_destructive: false,
+            },
+        }
+    } else {
+        let command = m
+            .target
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        if command.is_empty() {
+            return Err(
+                "Its command couldn't be extracted without secrets; add it with Add a server."
+                    .to_owned(),
+            );
+        }
+        let mut env = BTreeMap::new();
+        for k in &m.secret_env_keys {
+            if mixtape_core::catalog::mcp_gateway::is_env_name(k)
+                && !key_like_name(k)
+                && !looks_secret(k)
+            {
+                env.insert(k.clone(), format!("{{secret:{slug}}}"));
+            }
+        }
+        McpEdit {
+            description: String::new(),
+            harnesses: None,
+            machines: None,
+            kind: McpEditKind::Hub {
+                command,
+                args: Vec::new(),
+                env,
+                network: true,
+                tools: None,
+                approve_tools: None,
+                approve_destructive: false,
+            },
+        }
+    };
+    mixtape_fs::mcp::check_edit(&slug, &edit).map_err(|e| e.0)?;
+    if runs_from_repo_edit(s, &edit) {
+        return Err(FROM_REPO.to_owned());
+    }
+    Ok((slug, edit, true))
+}
+
+/// Copies a server an agent on the hub machine has outside Mixtape into `mcp.toml` (local
+/// `stdio` or keyless `http`/`sse` remote URL). The server is read again from the agent's
+/// file here; nothing the browser sends but its identity and optional target name.
 pub(crate) async fn bring_in(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -1593,6 +2294,7 @@ pub(crate) async fn bring_in(
         field(&form, "file"),
         field(&form, "name"),
     );
+    let as_name = opt_field(&form, "as_name");
     let found = mixtape_fs::mcp::scan_outside(&s.sources.home)
         .into_iter()
         .find(|o| o.kind.id() == agent_id && o.file == file && o.found.name == name);
@@ -1601,11 +2303,11 @@ pub(crate) async fn bring_in(
             "That server is no longer in the agent's config. Reload the page.",
         ));
     };
-    let input = match outside_input(&s, &o) {
-        Ok(input) => input,
+    let (slug, edit) = match outside_edit(&s, &o, as_name.as_deref()) {
+        Ok(pair) => pair,
         Err(why) => return Ok(refuse(&why)),
     };
-    let new_name = name.to_owned();
+    let new_name = slug.clone();
     let outcome = change_file(
         &s,
         crate::change::Actor::Owner {
@@ -1613,14 +2315,116 @@ pub(crate) async fn bring_in(
             csrf: field(&form, "csrf"),
         },
         field(&form, "base"),
-        format!("Bring the MCP server {name} into Mixtape"),
+        format!("Bring the MCP server {slug} into Mixtape"),
         Box::new(move |text| {
-            mixtape_fs::mcp::set_server(text, None, &new_name, &input).map_err(|e| e.0)
+            mixtape_fs::mcp::upsert_server(text, None, &new_name, &edit).map_err(|e| e.0)
         }),
     )
     .await;
     Ok(match outcome {
-        Ok(o) => respond(&s, &headers, &o, &format!("/mcp#server-{name}")).await,
+        Ok(o) => respond(&s, &headers, &o, &format!("/mcp#server-{slug}")).await,
+        Err(e) => e.into_response(&headers),
+    })
+}
+
+/// Copies an outside MCP server reported by a paired remote machine into `mcp.toml`.
+/// Re-reads the entry from the hub's stored client report (never trusting command/URL from
+/// the form body) and validates through `check_edit` + `upsert_server`.
+/// For keyed remote URLs, writes the non-secret config (`key = "<slug>"`) and redirects to
+/// `/mcp?key=need&name=<slug>#key-<slug>` so the owner can paste the key into the keystore.
+pub(crate) async fn bring_in_remote(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner {
+        w,
+        body: Form(form),
+        ..
+    }: Owner<Form<Vec<(String, String)>>>,
+) -> Result<Response, AppError> {
+    let refuse = |msg: &str| ChangeError::Refused(msg.to_owned()).into_response(&headers);
+    let (machine_q, agent_id, key_q) = (
+        field(&form, "machine").trim(),
+        field(&form, "agent").trim(),
+        field(&form, "key").trim(),
+    );
+    let as_name = opt_field(&form, "as_name");
+    let machine_only = match opt_field(&form, "machine_only").as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => field(&form, "has_machine_only") != "1",
+    };
+    let Ok(harness_kind) = agent_id.parse::<HarnessKind>() else {
+        return Ok(refuse("Unknown agent."));
+    };
+    let found = w.clients.list().into_iter().find_map(|c| {
+        if c.machine.eq_ignore_ascii_case(&s.hub) || !c.machine.eq_ignore_ascii_case(machine_q) {
+            return None;
+        }
+        let report = c.report.as_ref()?;
+        report.harnesses.iter().find_map(|h| {
+            if h.kind != harness_kind {
+                return None;
+            }
+            h.mcp_outside
+                .iter()
+                .find(|m| {
+                    let computed = format!("mcp:{}:{}#{}", h.kind.id(), m.config, m.name);
+                    (!m.key.is_empty() && m.key == key_q) || computed == key_q
+                })
+                .map(|m| (c.machine.clone(), m.clone()))
+        })
+    });
+    let Some((machine, report)) = found else {
+        return Ok(refuse(
+            "That server is no longer reported by that machine. Reload the page.",
+        ));
+    };
+    let snap = s.snapshot().await?;
+    let keep_key = format!(
+        "mcp:{}:{}:{}#{}",
+        machine.to_ascii_lowercase(),
+        harness_kind.id(),
+        report.config,
+        report.name
+    );
+    if snap.catalog.placements.keep.items.contains(&keep_key) {
+        return Ok(refuse(
+            "That server was left outside Mixtape. Reload the page.",
+        ));
+    }
+    let allow_without_secrets = report.has_secrets && report.transport.is_remote();
+    let (slug, edit, needs_secret) = match remote_outside_edit(
+        &s,
+        &machine,
+        &report,
+        machine_only,
+        allow_without_secrets,
+        as_name.as_deref(),
+    ) {
+        Ok(triple) => triple,
+        Err(why) => return Ok(refuse(&why)),
+    };
+    let new_name = slug.clone();
+    let outcome = change_file(
+        &s,
+        crate::change::Actor::Owner {
+            headers: &headers,
+            csrf: field(&form, "csrf"),
+        },
+        field(&form, "base"),
+        format!("Bring the MCP server {slug} from {machine} into Mixtape"),
+        Box::new(move |text| {
+            mixtape_fs::mcp::upsert_server(text, None, &new_name, &edit).map_err(|e| e.0)
+        }),
+    )
+    .await;
+    let next = if needs_secret {
+        format!("/mcp?key=need&name={slug}#key-{slug}")
+    } else {
+        format!("/mcp#server-{slug}")
+    };
+    Ok(match outcome {
+        Ok(o) => respond(&s, &headers, &o, &next).await,
         Err(e) => e.into_response(&headers),
     })
 }
@@ -2673,6 +3477,375 @@ mod tests {
         assert!(
             !scoped_html.contains("Limit to specific machines"),
             "{scoped_html}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn keyless_local_remote_url_and_remote_machine_outside_mcp_import_and_keep() {
+        let hub = SendHub::new();
+        // 1. Keyless remote HTTPS server in Cursor on the hub machine.
+        std::fs::create_dir_all(hub.home.join(".cursor")).unwrap();
+        std::fs::write(
+            hub.home.join(".cursor/mcp.json"),
+            r#"{"mcpServers":{"cursor-docs":{"type":"http","url":"https://docs.example.com/mcp"}}}"#,
+        )
+        .unwrap();
+
+        // 2. Paired remote machine with keyless URL, keyless stdio, keyed URL, and keyed stdio.
+        let clients = &hub.writer().clients;
+        let crate::clients::Paired { id, .. } = clients.pair("workstation", "me", None).unwrap();
+        let report: mixtape_core::distribution::Report =
+            serde_json::from_value(serde_json::json!({
+                "release": 1,
+                "at": 100,
+                "problems": [],
+                "harnesses": [{
+                    "kind": "claude-code",
+                    "present": true,
+                    "skills_from_mixtape": 0,
+                    "skills_outside": 0,
+                    "broken": 0,
+                    "instructions": "missing",
+                    "hooks_managed": 0,
+                    "mcp_outside": [
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#remote-docs",
+                            "name": "remote-docs",
+                            "transport": "http",
+                            "target": "https://mcp.example.com/mcp",
+                            "url": "https://mcp.example.com/mcp",
+                            "config": "~/.claude.json"
+                        },
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#remote-tool",
+                            "name": "remote-tool",
+                            "transport": "stdio",
+                            "target": "~/bin/tool-mcp --stdio",
+                            "command": "~/bin/tool-mcp",
+                            "args": ["--stdio"],
+                            "config": "~/.claude.json"
+                        },
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#linear",
+                            "name": "linear",
+                            "transport": "http",
+                            "target": format!("https://mcp.linear.app/mcp?api_key={FAKE}"),
+                            "url": format!("https://mcp.linear.app/mcp?api_key={FAKE}"),
+                            "has_secrets": true,
+                            "secret_env_keys": ["Authorization"],
+                            "config": "~/.claude.json"
+                        },
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#gh-stdio",
+                            "name": "gh-stdio",
+                            "transport": "stdio",
+                            "target": "gh-mcp",
+                            "has_secrets": true,
+                            "secret_env_keys": ["GITHUB_TOKEN"],
+                            "config": "~/.claude.json"
+                        }
+                    ]
+                }]
+            }))
+            .unwrap();
+        clients
+            .record(&id, Some(report), &crate::clients::Build::default())
+            .unwrap();
+
+        // Signed out sees remote outside servers with Sign in to import, never hub-local or secrets.
+        let signed_out = Request::get("/mcp")
+            .header("tailscale-user-login", LOGIN)
+            .body(Body::empty())
+            .unwrap();
+        let (status, out_html) = call(&hub.app, signed_out).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(out_html.contains("remote-docs"), "{out_html}");
+        assert!(out_html.contains("workstation"), "{out_html}");
+        assert!(out_html.contains("Sign in to import"), "{out_html}");
+        assert!(!out_html.contains("cursor-docs"), "{out_html}");
+        assert!(!out_html.contains(FAKE), "{out_html}");
+
+        // Signed in sees both local and remote outside servers, with guided link for keyed stdio.
+        let html = page(&hub).await;
+        assert!(html.contains("cursor-docs") && html.contains("https://docs.example.com/mcp"));
+        assert!(html.contains("Import config &amp; add key"), "{html}");
+        assert!(
+            html.contains(
+                "/mcp/new?kind=hub&#38;name=gh-stdio&#38;command=gh-mcp&#38;secret_env=GITHUB_TOKEN"
+            ),
+            "{html}"
+        );
+        assert!(!html.contains(FAKE));
+
+        // 1-click import of local keyless remote HTTPS server (Cursor).
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/bring-in",
+                &form(
+                    &hub,
+                    &[
+                        ("agent", "cursor"),
+                        ("file", "~/.cursor/mcp.json"),
+                        ("name", "cursor-docs"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(mcp_toml(&hub).contains("url = \"https://docs.example.com/mcp\""));
+
+        // 1-click import of remote keyless HTTPS server.
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/bring-in/remote",
+                &form(
+                    &hub,
+                    &[
+                        ("machine", "workstation"),
+                        ("agent", "claude-code"),
+                        ("key", "mcp:claude-code:~/.claude.json#remote-docs"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(mcp_toml(&hub).contains("url = \"https://mcp.example.com/mcp\""));
+
+        // 1-click import of remote keyless stdio (scoped to workstation).
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/bring-in/remote",
+                &form(
+                    &hub,
+                    &[
+                        ("machine", "workstation"),
+                        ("agent", "claude-code"),
+                        ("key", "mcp:claude-code:~/.claude.json#remote-tool"),
+                        ("has_machine_only", "1"),
+                        ("machine_only", "1"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let toml = mcp_toml(&hub);
+        assert!(toml.contains("command = \"~/bin/tool-mcp\""), "{toml}");
+        assert!(toml.contains("machines = [\"workstation\"]"), "{toml}");
+
+        // 1-click guided import of remote keyed URL -> redirects to ?key=need&name=linear#key-linear.
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/bring-in/remote",
+                &form(
+                    &hub,
+                    &[
+                        ("machine", "workstation"),
+                        ("agent", "claude-code"),
+                        ("key", "mcp:claude-code:~/.claude.json#linear"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let next = json["next"].as_str().unwrap();
+        assert!(
+            next.contains("key=need") && next.contains("name=linear"),
+            "{next}"
+        );
+        let toml = mcp_toml(&hub);
+        assert!(
+            toml.contains("key = \"linear\"") && !toml.contains(FAKE),
+            "{toml}"
+        );
+
+        // Leave it outside hides gh-stdio via /import/keep.
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/import/keep",
+                &format!(
+                    "csrf={}&key=mcp%3Aworkstation%3Aclaude-code%3A~%2F.claude.json%23gh-stdio",
+                    hub.csrf
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after = page(&hub).await;
+        assert!(!after.contains("gh-stdio"), "{after}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn redacted_urls_fall_back_to_guided_setup_and_keep_keys_are_machine_scoped() {
+        let hub = SendHub::new();
+
+        // 1. Hub-local server with a >300-char URL (truncated with `…`) and a shared-name server.
+        let long_path = "a".repeat(320);
+        std::fs::write(
+            hub.home.join(".claude.json"),
+            format!(
+                r#"{{"mcpServers":{{"trunc-local":{{"type":"http","url":"https://docs.example.com/{long_path}"}},"shared":{{"command":"local-shared"}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        // 2. Paired remote machine with:
+        //    - path-token URL redacted to `https://mcp.example.com/…`
+        //    - keyed URL with clean URL (should render cleanup_notice without backticks)
+        //    - same-named `shared` server in ~/.claude.json
+        let clients = &hub.writer().clients;
+        let crate::clients::Paired { id, .. } = clients.pair("workstation", "me", None).unwrap();
+        let report: mixtape_core::distribution::Report =
+            serde_json::from_value(serde_json::json!({
+                "release": 1,
+                "at": 100,
+                "problems": [],
+                "harnesses": [{
+                    "kind": "claude-code",
+                    "present": true,
+                    "skills_from_mixtape": 0,
+                    "skills_outside": 0,
+                    "broken": 0,
+                    "instructions": "missing",
+                    "hooks_managed": 0,
+                    "mcp_outside": [
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#path-tok",
+                            "name": "path-tok",
+                            "transport": "http",
+                            "target": format!("https://mcp.example.com/v1/{FAKE}/mcp"),
+                            "url": format!("https://mcp.example.com/v1/{FAKE}/mcp"),
+                            "has_secrets": true,
+                            "secret_env_keys": ["Authorization"],
+                            "config": "~/.claude.json"
+                        },
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#keyed-clean",
+                            "name": "keyed-clean",
+                            "transport": "http",
+                            "target": "https://clean.example.com/mcp",
+                            "url": "https://clean.example.com/mcp",
+                            "has_secrets": true,
+                            "secret_env_keys": ["Authorization"],
+                            "config": "~/.claude.json"
+                        },
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#shared",
+                            "name": "shared",
+                            "transport": "stdio",
+                            "target": "remote-shared",
+                            "command": "remote-shared",
+                            "config": "~/.claude.json"
+                        }
+                    ]
+                }]
+            }))
+            .unwrap();
+        clients
+            .record(&id, Some(report), &crate::clients::Build::default())
+            .unwrap();
+
+        let html = page(&hub).await;
+        // Redacted path-token URL falls back to guided `/mcp/new` without prefilling `…`.
+        assert!(
+            html.contains(
+                "/mcp/new?kind=remote&#38;name=path-tok&#38;auth=key&#38;secret_key=path-tok"
+            ),
+            "expected guided link without redacted URL for path-tok: {html}"
+        );
+        // Truncated local URL also falls back to guided `/mcp/new` without `…`.
+        assert!(
+            html.contains("/mcp/new?kind=remote&#38;name=trunc-local"),
+            "expected guided link for trunc-local: {html}"
+        );
+        // Keyed clean URL card displays cleanup_notice with no literal backticks.
+        assert!(
+            html.contains("Run claude mcp remove keyed-clean -s user"),
+            "expected cleanup_notice on importable_keyed_url card: {html}"
+        );
+        assert!(
+            !html.contains("`claude mcp remove"),
+            "literal backticks should not appear in cleanup copy: {html}"
+        );
+
+        // Direct 1-click POST for local truncated URL is refused and never writes `…` into mcp.toml.
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/bring-in",
+                &form(
+                    &hub,
+                    &[
+                        ("agent", "claude-code"),
+                        ("file", "~/.claude.json"),
+                        ("name", "trunc-local"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(!mcp_toml(&hub).contains('…'));
+
+        // Direct 1-click POST for remote path-token redacted URL is refused and never writes `…`.
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/bring-in/remote",
+                &form(
+                    &hub,
+                    &[
+                        ("machine", "workstation"),
+                        ("agent", "claude-code"),
+                        ("key", "mcp:claude-code:~/.claude.json#path-tok"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(!mcp_toml(&hub).contains('…'));
+
+        // Dismissing hub-local `shared` must NOT hide remote `workstation`'s `shared`.
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/import/keep",
+                &format!(
+                    "csrf={}&key=mcp%3Aclaude-code%3A~%2F.claude.json%23shared",
+                    hub.csrf
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after = page(&hub).await;
+        assert!(
+            !after.contains("data-key=\"claude-code/shared\""),
+            "hub-local shared should be hidden: {after}"
+        );
+        assert!(
+            after.contains("data-key=\"remote/workstation/claude-code/shared\""),
+            "remote workstation shared must still be visible: {after}"
         );
     }
 }

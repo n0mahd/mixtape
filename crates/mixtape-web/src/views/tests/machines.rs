@@ -680,6 +680,7 @@ fn t3_overlay_tip_lists_only_t3_machines_without_overlay_enabled() {
             mcp_from_mixtape: 0,
             mcp_servers: Vec::new(),
             mcp_by_hand: Vec::new(),
+            mcp_outside: Vec::new(),
         }],
         t3_overlay_enabled: overlay_enabled,
         ..Report::default()
@@ -799,6 +800,7 @@ fn remote_outside_hooks_route_to_hooks_and_home_never_as_machine_faults() {
             mcp_from_mixtape: 0,
             mcp_servers: Vec::new(),
             mcp_by_hand: Vec::new(),
+            mcp_outside: Vec::new(),
         }],
         problems: vec![
             "hook leaky looks like it holds a secret (line 1), so it stays on this machine; move it to an environment variable first"

@@ -22,6 +22,7 @@ use mixtape_core::catalog::mcp_gateway::valid_key_name;
 use mixtape_core::catalog::secret::{
     HIDDEN, looks_secret, mask_args, secret_env, secret_in_command, secret_name,
 };
+use mixtape_core::distribution::command_holds_secret;
 use mixtape_core::kernel::HarnessKind;
 use serde_json::{Map, Value};
 
@@ -38,6 +39,12 @@ pub struct Plan {
     pub key_field: String,
     /// The SHA-256 of the file as read, which the confirmation carries.
     pub file_hash: String,
+    /// True when Mixtape edits the agent's config file to remove the original entry
+    /// (Pi, Antigravity, Codex). False for read-only agent configs (Claude Code, `OpenCode`,
+    /// Cursor, Gemini CLI, etc.), where the owner cleans up manually.
+    pub removes_original: bool,
+    /// Manual cleanup guidance when `removes_original` is false.
+    pub manual_cleanup: Option<String>,
 }
 
 /// Why a server can't be brought in with its key, in the owner's words. Never holds a value.
@@ -49,7 +56,8 @@ fn refuse(m: &str) -> Refused {
     Refused(m.to_owned())
 }
 
-/// Whether Bring in can edit `kind`'s own file.
+/// Whether Bring in can edit `kind`'s own file to remove the original entry after moving
+/// its key.
 ///
 /// # Errors
 /// Why Mixtape won't edit that file, in words.
@@ -59,12 +67,39 @@ pub fn editable(kind: HarnessKind, rel: &str) -> Result<(), Refused> {
         | (HarnessKind::Antigravity, ".gemini/config/mcp_config.json")
         | (HarnessKind::Codex, ".codex/config.toml") => Ok(()),
         (HarnessKind::ClaudeCode, _) => Err(refuse(
-            "Mixtape never edits ~/.claude.json. Run `claude mcp remove`, then add it here with its key.",
+            "Mixtape never edits ~/.claude.json. Run claude mcp remove, then add it here with its key.",
         )),
         _ => Err(refuse(
-            "Mixtape can't take a key out of this agent's file without losing what else is in it. Move the key to Keys and the server to mcp.toml by hand.",
+            "Mixtape leaves this agent's file untouched to avoid losing other settings or comments.",
         )),
     }
+}
+
+/// Whether `kind` and `rel` match a known outside MCP config file Mixtape can read.
+fn readable(kind: HarnessKind, rel: &str) -> bool {
+    mixtape_harness::mcp::OUTSIDE_FILES
+        .into_iter()
+        .any(|(k, f)| k == kind && f == rel)
+}
+
+/// Manual cleanup guidance when Mixtape imports a keyed server without editing the agent's
+/// original file.
+#[must_use]
+pub fn manual_cleanup_notice(kind: HarnessKind, rel: &str, name: &str) -> Option<String> {
+    if editable(kind, rel).is_ok() {
+        return None;
+    }
+    Some(match kind {
+        HarnessKind::ClaudeCode => format!(
+            "Mixtape never edits ~/.claude.json. After importing, run claude mcp remove {name} -s user (or remove {name} from ~/.claude.json) so it doesn't run twice."
+        ),
+        HarnessKind::OpenCode => format!(
+            "Mixtape leaves ~/{rel} untouched to preserve comments. Remove {name} from ~/{rel} after syncing so it doesn't run twice."
+        ),
+        _ => format!(
+            "Mixtape leaves ~/{rel} untouched. Remove {name} from ~/{rel} after syncing so it doesn't run twice."
+        ),
+    })
 }
 
 /// One server's settings as found, values included.
@@ -93,71 +128,166 @@ fn json_map(v: Option<&Value>) -> BTreeMap<String, String> {
         })
 }
 
+#[allow(clippy::too_many_lines)]
 fn raw(kind: HarnessKind, bytes: &[u8], name: &str) -> Result<Raw, Refused> {
     let gone = || refuse("That server is no longer in the agent's config. Reload the page.");
-    if kind == HarnessKind::Codex {
-        let text = std::str::from_utf8(bytes).map_err(|_| gone())?;
-        let doc: toml::Table = toml::from_str(text).map_err(|_| gone())?;
-        let t = doc
-            .get("mcp_servers")
-            .and_then(|s| s.get(name))
-            .and_then(toml::Value::as_table)
-            .ok_or_else(gone)?;
-        let s = |k: &str| t.get(k).and_then(toml::Value::as_str).map(str::to_owned);
-        let list = |k: &str| {
-            t.get(k)
-                .and_then(toml::Value::as_array)
-                .map_or_else(Vec::new, |a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(str::to_owned))
-                        .collect()
-                })
-        };
-        let map = |k: &str| {
-            t.get(k)
+    match kind {
+        HarnessKind::Codex | HarnessKind::Grok => {
+            let text = std::str::from_utf8(bytes).map_err(|_| gone())?;
+            let doc: toml::Table = toml::from_str(text).map_err(|_| gone())?;
+            let t = doc
+                .get("mcp_servers")
+                .and_then(|s| s.get(name))
                 .and_then(toml::Value::as_table)
-                .map_or_else(BTreeMap::new, |m| {
-                    m.iter()
-                        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
-                        .collect()
-                })
-        };
-        if t.get("bearer_token_env_var").is_some() || t.get("env_http_headers").is_some() {
-            return Err(refuse(
-                "This server reads its key from the agent's environment, not its file; set the key under Keys and add the server by hand.",
-            ));
+                .ok_or_else(gone)?;
+            let s = |k: &str| t.get(k).and_then(toml::Value::as_str).map(str::to_owned);
+            let list = |k: &str| {
+                t.get(k)
+                    .and_then(toml::Value::as_array)
+                    .map_or_else(Vec::new, |a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
+            };
+            let map = |k: &str| {
+                t.get(k)
+                    .and_then(toml::Value::as_table)
+                    .map_or_else(BTreeMap::new, |m| {
+                        m.iter()
+                            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                            .collect()
+                    })
+            };
+            if t.get("bearer_token_env_var").is_some() || t.get("env_http_headers").is_some() {
+                return Err(refuse(
+                    "This server reads its key from the agent's environment, not its file; import its config and set the key under Secrets.",
+                ));
+            }
+            let mut headers = map("http_headers");
+            headers.extend(map("headers"));
+            Ok(Raw {
+                command: s("command").unwrap_or_default(),
+                args: list("args"),
+                env: map("env"),
+                url: s("url"),
+                headers,
+            })
         }
-        let mut headers = map("http_headers");
-        headers.extend(map("headers"));
-        return Ok(Raw {
-            command: s("command").unwrap_or_default(),
-            args: list("args"),
-            env: map("env"),
-            url: s("url"),
-            headers,
-        });
+        HarnessKind::OpenCode => {
+            let text = std::str::from_utf8(bytes).map_err(|_| gone())?;
+            let doc: Value = mixtape_harness::jsonc::to_value(text).map_err(|_| gone())?;
+            let o = doc
+                .get("mcp")
+                .and_then(|s| s.get(name))
+                .and_then(Value::as_object)
+                .ok_or_else(gone)?;
+            let mut cmd = json_strings(o.get("command"));
+            let command = if cmd.is_empty() {
+                String::new()
+            } else {
+                cmd.remove(0)
+            };
+            Ok(Raw {
+                command,
+                args: cmd,
+                env: json_map(o.get("environment")),
+                url: o.get("url").and_then(Value::as_str).map(str::to_owned),
+                headers: json_map(o.get("headers")),
+            })
+        }
+        HarnessKind::Amp => {
+            let doc: Map<String, Value> = serde_json::from_slice(bytes).map_err(|_| gone())?;
+            let o = doc
+                .get("amp.mcpServers")
+                .and_then(|s| s.get(name))
+                .and_then(Value::as_object)
+                .ok_or_else(gone)?;
+            Ok(Raw {
+                command: o
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                args: json_strings(o.get("args")),
+                env: json_map(o.get("env")),
+                url: o
+                    .get("url")
+                    .or_else(|| o.get("serverUrl"))
+                    .or_else(|| o.get("httpUrl"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                headers: json_map(o.get("headers")),
+            })
+        }
+        HarnessKind::T3 => {
+            let doc: Map<String, Value> = serde_json::from_slice(bytes).map_err(|_| gone())?;
+            let transport = doc
+                .get("mcpServers")
+                .and_then(|s| s.get(name))
+                .and_then(|s| s.get("transport"))
+                .and_then(Value::as_object)
+                .ok_or_else(gone)?;
+            let command = transport
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let args = json_strings(transport.get("args"));
+            let mut env = BTreeMap::new();
+            if let Some(arr) = transport.get("env").and_then(Value::as_array) {
+                for item in arr {
+                    let Some(pair) = item.as_object() else {
+                        continue;
+                    };
+                    if pair.get("valueRedacted").and_then(Value::as_bool) == Some(true)
+                        || pair.contains_key("storedAs")
+                    {
+                        return Err(refuse(
+                            "T3 Code stores this secret in your OS keychain rather than settings.json; import its config and set the key under Secrets.",
+                        ));
+                    }
+                    if let (Some(k), Some(v)) = (
+                        pair.get("name").and_then(Value::as_str),
+                        pair.get("value").and_then(Value::as_str),
+                    ) {
+                        env.insert(k.to_owned(), v.to_owned());
+                    }
+                }
+            }
+            Ok(Raw {
+                command,
+                args,
+                env,
+                url: None,
+                headers: BTreeMap::new(),
+            })
+        }
+        _ => {
+            let doc: Map<String, Value> = serde_json::from_slice(bytes).map_err(|_| gone())?;
+            let o = doc
+                .get("mcpServers")
+                .and_then(|s| s.get(name))
+                .and_then(Value::as_object)
+                .ok_or_else(gone)?;
+            Ok(Raw {
+                command: o
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                args: json_strings(o.get("args")),
+                env: json_map(o.get("env")),
+                url: o
+                    .get("url")
+                    .or_else(|| o.get("serverUrl"))
+                    .or_else(|| o.get("httpUrl"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                headers: json_map(o.get("headers")),
+            })
+        }
     }
-    let doc: Map<String, Value> = serde_json::from_slice(bytes).map_err(|_| gone())?;
-    let o = doc
-        .get("mcpServers")
-        .and_then(|s| s.get(name))
-        .and_then(Value::as_object)
-        .ok_or_else(gone)?;
-    Ok(Raw {
-        command: o
-            .get("command")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        args: json_strings(o.get("args")),
-        env: json_map(o.get("env")),
-        url: o
-            .get("url")
-            .or_else(|| o.get("serverUrl"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        headers: json_map(o.get("headers")),
-    })
 }
 
 /// Where the key is, and the server as `mcp.toml` will hold it.
@@ -224,7 +354,11 @@ fn found(raw: Raw, name: &str) -> Result<Found, Refused> {
     if raw.command.is_empty() {
         return Err(gone_refusal());
     }
-    if looks_secret(&raw.command) || secret_in_command(Some(&raw.command), &raw.args) {
+    if looks_secret(&raw.command)
+        || command_holds_secret(&raw.command)
+        || secret_in_command(Some(&raw.command), &raw.args)
+        || raw.args.iter().any(|a| command_holds_secret(a))
+    {
         return Err(refuse(
             "Its key is in its command line; Mixtape moves only a key held in env. Move it by hand.",
         ));
@@ -276,21 +410,29 @@ fn hash(bytes: &[u8]) -> String {
 /// What bringing server `name` in from `kind`'s file (`bytes`) would do.
 ///
 /// # Errors
-/// The file can't be edited, or the server's key isn't one Mixtape can move.
+/// The file isn't one Mixtape reads, or the server's key isn't one Mixtape can move.
 pub fn plan(kind: HarnessKind, rel: &str, bytes: &[u8], name: &str) -> Result<Plan, Refused> {
-    editable(kind, rel)?;
+    if !readable(kind, rel) {
+        return Err(refuse(
+            "Mixtape doesn't read that file, so nothing can be moved from it.",
+        ));
+    }
     if !valid_key_name(name) || looks_secret(name) {
         return Err(refuse(
             "Its name can't be a key name; rename it in the agent first.",
         ));
     }
     let f = found(raw(kind, bytes, name)?, name)?;
+    let removes_original = editable(kind, rel).is_ok();
+    let manual_cleanup = manual_cleanup_notice(kind, rel, name);
     Ok(Plan {
         entry: f.entry,
         kind: f.kind,
         key_name: name.to_owned(),
         key_field: f.key_field,
         file_hash: hash(bytes),
+        removes_original,
+        manual_cleanup,
     })
 }
 
@@ -573,18 +715,85 @@ mod tests {
     }
 
     #[test]
-    fn what_cant_be_moved_safely_is_refused_with_the_reason() {
+    fn claude_code_opencode_cursor_and_gemini_plan_key_import_with_manual_cleanup() {
         let claude = format!(
-            r#"{{"mcpServers": {{"github": {{"command": "x", "env": {{"GITHUB_TOKEN": "{FAKE}"}}}}}}}}"#
+            r#"{{"mcpServers": {{"github": {{"command": "gh-mcp", "env": {{"GITHUB_TOKEN": "{FAKE}"}}}}}}}}"#
         );
-        let e = plan(
+        let p = plan(
             HarnessKind::ClaudeCode,
             ".claude.json",
             claude.as_bytes(),
             "github",
         )
-        .unwrap_err();
-        assert!(e.0.contains("never edits ~/.claude.json") && !e.0.contains(FAKE));
+        .unwrap();
+        assert!(!p.removes_original);
+        assert!(
+            p.manual_cleanup
+                .as_deref()
+                .is_some_and(|m| m.contains("Mixtape never edits ~/.claude.json"))
+        );
+        assert_eq!(p.kind, "hub");
+        assert_eq!(
+            take_key(HarnessKind::ClaudeCode, claude.as_bytes(), "github", &p)
+                .unwrap()
+                .expose(),
+            FAKE
+        );
+
+        let opencode = format!(
+            "{{\n  // comment\n  \"mcp\": {{\n    \"linear\": {{\"type\": \"remote\", \"url\": \"https://mcp.linear.app/mcp\", \"headers\": {{\"Authorization\": \"Bearer {FAKE}\"}}}},\n  }},\n}}\n"
+        );
+        let p = plan(
+            HarnessKind::OpenCode,
+            ".config/opencode/opencode.jsonc",
+            opencode.as_bytes(),
+            "linear",
+        )
+        .unwrap();
+        assert!(!p.removes_original);
+        assert_eq!(p.kind, "remote");
+        assert!(
+            p.manual_cleanup
+                .as_deref()
+                .is_some_and(|m| m.contains("comments"))
+        );
+        assert_eq!(
+            take_key(HarnessKind::OpenCode, opencode.as_bytes(), "linear", &p)
+                .unwrap()
+                .expose(),
+            FAKE
+        );
+
+        let cursor = format!(
+            r#"{{"mcpServers": {{"search": {{"url": "https://search.example.com/mcp", "headers": {{"X-Api-Key": "{FAKE}"}}}}}}}}"#
+        );
+        let p = plan(
+            HarnessKind::Cursor,
+            ".cursor/mcp.json",
+            cursor.as_bytes(),
+            "search",
+        )
+        .unwrap();
+        assert!(!p.removes_original);
+        assert_eq!(p.kind, "remote");
+        assert!(p.entry.to_string().contains("header = \"X-Api-Key\""));
+
+        let gemini = format!(
+            r#"{{"mcpServers": {{"gsearch": {{"httpUrl": "https://gsearch.example.com/mcp", "headers": {{"Authorization": "Bearer {FAKE}"}}}}}}}}"#
+        );
+        let p = plan(
+            HarnessKind::Gemini,
+            ".gemini/settings.json",
+            gemini.as_bytes(),
+            "gsearch",
+        )
+        .unwrap();
+        assert!(!p.removes_original);
+        assert_eq!(p.kind, "remote");
+    }
+
+    #[test]
+    fn what_cant_be_moved_safely_is_refused_with_the_reason() {
         let two = format!(
             r#"{{"mcpServers": {{"gh": {{"command": "x", "env": {{"GITHUB_TOKEN": "{FAKE}", "OTHER_TOKEN": "{FAKE}"}}}}}}}}"#
         );
@@ -600,6 +809,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.0.contains("command line") && !e.0.contains(FAKE));
+        assert!(editable(HarnessKind::ClaudeCode, ".claude.json").is_err());
     }
 
     /// Bringing one server in keeps a copy of the file with no key in it at all: neither

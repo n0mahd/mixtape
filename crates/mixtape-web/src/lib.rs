@@ -1035,6 +1035,7 @@ pub fn router(mut state: AppState, access: Access) -> Router {
         .route("/mcp/new", get(mcp::new_form))
         .route("/mcp/save", post(mcp::save))
         .route("/mcp/bring-in", post(mcp::bring_in))
+        .route("/mcp/bring-in/remote", post(mcp::bring_in_remote))
         .route(
             "/mcp/bring-in/key",
             get(mcp_bring_key::review).post(mcp_bring_key::confirm),

@@ -47,16 +47,18 @@ fn read(s: &AppState, rel: &str) -> Option<Vec<u8>> {
 }
 
 /// Whether a key-held server can be moved in, for the Outside Mixtape list.
+/// Returns `Ok(manual_cleanup)` where `None` means Mixtape also removes the original entry
+/// and `Some(msg)` gives the manual cleanup guidance when Mixtape leaves the agent file alone.
 pub(crate) fn movable(
     s: &AppState,
     kind: HarnessKind,
     file: &str,
     name: &str,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let (kind, rel) = located(kind.id(), file).ok_or("not a file Mixtape reads")?;
     let bytes = read(s, rel).ok_or("can't be read")?;
     bring_key::plan(kind, rel, &bytes, name)
-        .map(|_| ())
+        .map(|p| p.manual_cleanup)
         .map_err(|e| e.0)
 }
 
@@ -71,6 +73,8 @@ struct BringKeyPage {
     kind: &'static str,
     key_field: String,
     entry: String,
+    removes_original: bool,
+    manual_cleanup: String,
     copy_at: String,
     /// What the agent has afterwards, in words.
     after: String,
@@ -130,7 +134,11 @@ pub(crate) async fn review(
     let title = format!("Import {}", q.name);
     let mut page = s.page(&headers, "/mcp", title, &snap, &Scope::Global, false);
     "MCP server".clone_into(&mut page.totals);
-    let copy_at = copy_path(&s, rel).map_or_else(String::new, |p| s.sources.display(&p));
+    let copy_at = if plan.removes_original {
+        copy_path(&s, rel).map_or_else(String::new, |p| s.sources.display(&p))
+    } else {
+        String::new()
+    };
     let entry = format!("[servers.{}]\n{}", q.name, plan.entry);
     crate::change::render_html(BringKeyPage {
         page,
@@ -141,6 +149,8 @@ pub(crate) async fn review(
         kind: plan.kind,
         key_field: plan.key_field,
         entry,
+        removes_original: plan.removes_original,
+        manual_cleanup: plan.manual_cleanup.unwrap_or_default(),
         copy_at,
         after: after_words(kind, &q.name),
         hash: plan.file_hash,
@@ -241,11 +251,16 @@ pub(crate) async fn confirm(
         Ok(k) => k,
         Err(e) => return Ok(refuse(&e.0)),
     };
-    let new_file = match bring_key::without_entry(kind, &was, name) {
-        Ok(b) => b,
-        Err(e) => return Ok(refuse(&e.0)),
+    let edit_plan = if plan.removes_original {
+        let new_file = match bring_key::without_entry(kind, &was, name) {
+            Ok(b) => b,
+            Err(e) => return Ok(refuse(&e.0)),
+        };
+        let copy = bring_key::without_key(kind, &was, &key, name);
+        Some((new_file, copy))
+    } else {
+        None
     };
-    let copy = bring_key::without_key(kind, &was, &key, name);
     if bring_key::holds(&plan.entry.to_string(), &key) {
         return Ok(refuse(
             "The new mcp.toml entry would hold the key, so nothing was moved. Move it by hand.",
@@ -283,24 +298,28 @@ pub(crate) async fn confirm(
             return Ok(e.into_response(&headers));
         }
     };
-    // 3. A copy of the agent's file as it was, without the key; 4. the entry goes.
-    let path = s.sources.home.join(rel);
-    let kept = copy_path(&s, rel).map(|p| keep_copy(&p, &copy));
-    match kept {
-        Some(Ok(_)) => {
-            if let Err(why) = rewrite(&path, &was, &new_file) {
-                tracing::warn!("bring in {name}: {} not edited: {why}", file);
+    // 3. For editable agent configs (Pi, Antigravity, Codex): keep a redacted copy and
+    // remove the entry. For read-only configs (Claude Code, OpenCode, Cursor, Gemini, …),
+    // leave the file untouched; the owner cleans up manually.
+    if let Some((new_file, copy)) = edit_plan {
+        let path = s.sources.home.join(rel);
+        let kept = copy_path(&s, rel).map(|p| keep_copy(&p, &copy));
+        match kept {
+            Some(Ok(_)) => {
+                if let Err(why) = rewrite(&path, &was, &new_file) {
+                    tracing::warn!("bring in {name}: {} not edited: {why}", file);
+                    return Ok(refuse(&format!(
+                        "{name} is in mcp.toml and its key is stored, but {file} changed meanwhile; remove the old entry in {} yourself.",
+                        kind.display_name()
+                    )));
+                }
+            }
+            _ => {
                 return Ok(refuse(&format!(
-                    "{name} is in mcp.toml and its key is stored, but {file} changed meanwhile; remove the old entry in {} yourself.",
+                    "{name} is in mcp.toml and its key is stored, but {file} couldn't be backed up; remove the old entry in {} yourself.",
                     kind.display_name()
                 )));
             }
-        }
-        _ => {
-            return Ok(refuse(&format!(
-                "{name} is in mcp.toml and its key is stored, but {file} couldn't be backed up; remove the old entry in {} yourself.",
-                kind.display_name()
-            )));
         }
     }
     tracing::warn!("brought in {name} from {file}; its key is in the keystore");
@@ -433,19 +452,53 @@ mod tests {
     #[tokio::test]
     async fn claude_codes_own_file_is_never_edited() {
         let hub = SendHub::new();
-        std::fs::write(
-            hub.home.join(".claude.json"),
-            format!(r#"{{"mcpServers": {{"github": {{"command": "x", "env": {{"GITHUB_TOKEN": "{FAKE}"}}}}}}}}"#),
-        )
-        .unwrap();
+        let claude_path = hub.home.join(".claude.json");
+        let original = format!(
+            r#"{{"mcpServers": {{"github": {{"command": "gh-mcp", "env": {{"GITHUB_TOKEN": "{FAKE}"}}}}}}}}"#
+        );
+        std::fs::write(&claude_path, &original).unwrap();
         let (_, page) = call(&hub.app, hub.get("/mcp")).await;
-        assert!(page.contains("Mixtape never edits ~/.claude.json"));
-        assert!(!page.contains("with its key\">Import") && !page.contains(FAKE));
-        let (status, _) = call(
+        assert!(
+            page.contains("Mixtape never edits ~/.claude.json"),
+            "{page}"
+        );
+        assert!(
+            page.contains("aria-label=\"Import github with its key\""),
+            "{page}"
+        );
+        assert!(!page.contains(FAKE));
+
+        let (status, review) = call(
             &hub.app,
             hub.get("/mcp/bring-in/key?agent=claude-code&file=~%2F.claude.json&name=github"),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::OK, "{review}");
+        assert!(
+            review.contains("Mixtape never edits ~/.claude.json"),
+            "{review}"
+        );
+        assert!(!review.contains("Keep a copy"), "{review}");
+        assert!(!review.contains(FAKE));
+
+        let g = grant(&hub, super::CONFIRM_BRING_IN_KEY);
+        let body = format!(
+            "csrf={}&grant={g}&agent=claude-code&file=~%2F.claude.json&name=github&hash={}&base={}",
+            hub.csrf,
+            hidden(&review, "hash"),
+            hidden(&review, "base")
+        );
+        let (status, resp) = call(&hub.app, post(&hub, "/mcp/bring-in/key", &body)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{resp}");
+        let gw = hub.state.gateway.as_ref().unwrap();
+        assert_eq!(gw.keystore().get("github").unwrap().unwrap().expose(), FAKE);
+        let toml = std::fs::read_to_string(hub.knowledge.join("mcp.toml")).unwrap();
+        assert!(
+            toml.contains("GITHUB_TOKEN = \"{secret:github}\""),
+            "{toml}"
+        );
+        assert!(!toml.contains(FAKE));
+        // ~/.claude.json must NEVER be modified by Mixtape.
+        assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), original);
     }
 }

@@ -570,6 +570,66 @@ fn one_at_a_time(sources: &Path) -> Result<Option<std::fs::File>, String> {
     }
 }
 
+/// Builds a complete, read-only [`Report`] from this machine's local copies and harness
+/// state without writing any files. Used by `mxtp mcp propose` so publishing fresh outside
+/// MCP metadata preserves `outside` skills, `missing_requires`, `mcp_skipped`,
+/// `mcp_by_hand`, `overrides`, `kept_edits`, and `t3_overlay_enabled` on the hub.
+#[must_use]
+pub fn snapshot_report(paths: &Paths, config: &Config, state: &State, now: u64) -> Report {
+    let keeper = Keeper::new(&paths.replaced, &paths.home, now);
+    let mut warm = Warm::cold();
+    let mut out = Outcome::default();
+
+    let knowledge = paths.sources.join(sources::key(&SourceId::Knowledge));
+    let public = paths.sources.join(sources::key(&SourceId::PublicSkills));
+    if knowledge.is_dir() {
+        let mut desired = desired::read(
+            Some(knowledge.as_path()),
+            public.is_dir().then_some(public.as_path()),
+        );
+        out.problems.extend(desired.problems.iter().cloned());
+        out.typed(desired.typed.iter().cloned());
+        add_builtins(
+            paths,
+            Some(knowledge.as_path()),
+            &mut desired,
+            false,
+            &mut out,
+        );
+        match crate::overrides::load(&paths.overrides) {
+            Ok(off) => crate::overrides::apply(&off, &mut desired),
+            Err(e) => out
+                .problems
+                .push(format!("{e}; nothing is turned off on this machine")),
+        }
+        let skipped = desired.keep_what_runs_here(&paths.home, &config.machine);
+        out.missing_requires = desired.missing_requires.clone();
+        said_once(paths, skipped, true, &mut out);
+        if let Some(mcp) = desired.mcp.as_mut() {
+            gateway_access(paths, config, true, mcp, &mut out);
+        }
+        let mut roots = vec![
+            paths.sources.clone(),
+            paths.builtin_skills.clone(),
+            paths.builtin_t3_themes.clone(),
+        ];
+        roots.extend(config.adopt_roots(&paths.home));
+        let machine = machine_from_refs(
+            paths,
+            config,
+            &state.last_projects,
+            &state.last_sources,
+            &mut out.lines,
+        );
+        let plan = plan::plan_machine(&paths.home, &desired, &roots, &machine);
+        out.problems.extend(plan.conflicts.iter().cloned());
+        out.typed(plan.typed.iter().cloned());
+        out.mcp = plan.mcp;
+    }
+
+    make_report(paths, config, (state, now), (&keeper, &mut warm), &mut out)
+}
+
 /// What this pass tells the hub.
 fn make_report(
     paths: &Paths,
@@ -997,9 +1057,22 @@ pub(crate) fn machine(
     manifest: &Manifest,
     lines: &mut Vec<String>,
 ) -> plan::Machine {
-    let (checkouts, notes) =
-        checkout::find(&config.project_root_paths(&paths.home), &manifest.projects);
+    machine_from_refs(paths, config, &manifest.projects, &manifest.sources, lines)
+}
+
+fn machine_from_refs(
+    paths: &Paths,
+    config: &Config,
+    projects: &[ProjectRef],
+    sources: &[mixtape_core::release::Source],
+    lines: &mut Vec<String>,
+) -> plan::Machine {
+    let (checkouts, notes) = checkout::find(&config.project_root_paths(&paths.home), projects);
     lines.extend(notes);
+    let knowledge_remote = sources
+        .iter()
+        .find(|s| s.id == SourceId::Knowledge)
+        .and_then(|s| s.remote.as_deref());
     let memory = if checkouts.is_empty() {
         plan::MemoryStore::None
     } else {
@@ -1007,13 +1080,10 @@ pub(crate) fn machine(
             config.memory_store_path(&paths.home),
             &config.adopt_roots(&paths.home),
             (&paths.home, &paths.sources),
-            manifest
-                .source(&SourceId::Knowledge)
-                .and_then(|s| s.remote.as_deref()),
+            knowledge_remote,
         )
     };
-    let store_remotes = manifest
-        .sources
+    let store_remotes = sources
         .iter()
         .filter(|s| matches!(s.id, SourceId::Knowledge | SourceId::PublicSkills))
         .filter_map(|s| s.remote.clone())

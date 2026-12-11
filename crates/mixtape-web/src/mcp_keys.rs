@@ -134,6 +134,9 @@ pub(crate) fn flash(key: &str, name: &str) -> String {
     match key {
         "set" => format!("Secret {name} saved. It is never shown again."),
         "replaced" => format!("Secret {name} replaced. It is never shown again."),
+        "need" if !name.is_empty() => {
+            format!("Imported {name}. Set secret {name} below to finish connecting it.")
+        }
         "removed" => "Secret removed.".to_owned(),
         "unconfirmed" => "Confirm with your passkey to do that.".to_owned(),
         "bad_name" => "Name the secret with lowercase letters, digits, `.`, `-` or `_`.".to_owned(),
