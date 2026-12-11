@@ -54,6 +54,9 @@ pub(crate) fn done_text(code: &str) -> Option<String> {
             }
             "kept" => "It stays outside Mixtape and isn't offered again.",
             "hook" => "The next update swaps the hand-made entry for Mixtape's.",
+            "hook-manual" => {
+                "Imported into Mixtape. Remove the original file or entry after syncing so it doesn't run twice."
+            }
             "hook-deleted" => "Removed from Mixtape; the next update takes it off your machines.",
             "subagent-deleted" => {
                 "Removed from Mixtape; the next update takes its link off your machines."
@@ -445,6 +448,10 @@ pub struct HookRow {
     pub carries: String,
     /// Why it would run on this machine only, when it would.
     pub machine_only: String,
+    /// Registered project slug when found in a project repo's config; empty for global configs.
+    pub project: String,
+    /// One-line manual cleanup guidance when Mixtape doesn't remove the original on sync.
+    pub cleanup_notice: String,
 }
 
 #[derive(Debug, Default)]
@@ -515,6 +522,8 @@ pub(crate) fn hooks_outside(snap: &Snapshot, machine: &Result<String, String>) -
                     .and(h.carry.script.clone())
                     .unwrap_or_default(),
                 machine_only: h.carry.machine_only.clone().unwrap_or_default(),
+                project: h.project().unwrap_or_default().to_owned(),
+                cleanup_notice: h.cleanup_notice().unwrap_or_default(),
             }
         })
         .collect();
@@ -1220,12 +1229,17 @@ pub(crate) async fn bring_hook(
         Err(m) => return refuse(&headers, m),
     };
     let message = format!("Bring the hook {name} into Mixtape from {}", hook.config);
+    let done = if hook.cleanup_notice().is_some() {
+        "hook-manual"
+    } else {
+        "hook"
+    };
     commit(
         &s,
         &headers,
         &f.csrf,
         vec![knowledge(&s, writes, message)],
-        &with_done("/hooks", "hook"),
+        &with_done("/hooks", done),
     )
     .await
 }
@@ -1244,12 +1258,17 @@ pub(crate) async fn bring_all_hooks(
         Err(m) => refuse(&headers, m),
         Ok(None) => change::respond(&s, &headers, &Outcome::Unchanged, "/hooks").await,
         Ok(Some(plan)) => {
+            let machine = s.this_machine();
+            let any_manual = snap.outside.hooks.iter().any(|h| {
+                !h.kept && hook_blocked(h, &machine).is_none() && h.cleanup_notice().is_some()
+            });
+            let done = if any_manual { "hook-manual" } else { "hook" };
             commit(
                 &s,
                 &headers,
                 &f.csrf,
                 vec![plan],
-                &with_done("/hooks", "hook"),
+                &with_done("/hooks", done),
             )
             .await
         }

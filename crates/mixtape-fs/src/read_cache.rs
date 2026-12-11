@@ -559,7 +559,13 @@ pub fn store_fingerprint(sources: &crate::Sources, extra: &[PathBuf]) -> u64 {
     }
     let home = &sources.home;
     for project in &sources.projects {
-        for f in ["AGENTS.md", "CLAUDE.md"] {
+        for f in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".codex/hooks.json",
+        ] {
             p.entry(&project.root.join(f));
         }
         p.tree(&project.root.join(".agents"), 8);
@@ -581,10 +587,11 @@ pub fn store_fingerprint(sources: &crate::Sources, extra: &[PathBuf]) -> u64 {
             p.entry(&home.join(f));
         }
         if let Some(c) = layout.hook_config {
-            p.entry(&home.join(c));
+            p.tree(&home.join(c), 1);
         }
     }
-    // Claude Code's notes for repos Mixtape doesn't know, and its plugins.
+    // Claude Code's local overrides, notes for repos Mixtape doesn't know, and its plugins.
+    p.entry(&home.join(".claude/settings.local.json"));
     p.tree(&home.join(".claude/projects"), 3);
     p.entry(&home.join(".claude/plugins/installed_plugins.json"));
     for path in extra {
@@ -755,6 +762,56 @@ mod tests {
         assert_ne!(third, second, "a commit");
         std::os::unix::fs::symlink(k.join("skills/a"), home.join(".claude/skills/a")).unwrap();
         assert_ne!(print(), third, "an agent's folder");
+    }
+
+    #[test]
+    fn the_watchers_fingerprint_tracks_local_folder_and_project_hook_configs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let k = home.join("Knowledge");
+        let shop = home.join("Projects/shop");
+        fs::create_dir_all(&k).unwrap();
+        fs::create_dir_all(shop.join(".claude")).unwrap();
+        fs::create_dir_all(shop.join(".codex")).unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".grok/hooks")).unwrap();
+        fs::create_dir_all(home.join(".copilot/hooks")).unwrap();
+
+        // Pre-create hook files so we also verify in-place edits inside hook folders change the
+        // fingerprint (not only directory entry creation).
+        let files = [
+            home.join(".claude/settings.local.json"),
+            home.join(".grok/hooks/custom.json"),
+            home.join(".copilot/hooks/custom.json"),
+            shop.join(".claude/settings.json"),
+            shop.join(".claude/settings.local.json"),
+            shop.join(".codex/hooks.json"),
+        ];
+        for f in &files {
+            fs::write(f, "{}\n").unwrap();
+        }
+        let sources = crate::Sources {
+            home: home.clone(),
+            knowledge: k,
+            public_skills: None,
+            projects: vec![crate::Project {
+                name: mixtape_core::kernel::Slug::new("shop").unwrap(),
+                root: shop,
+            }],
+        };
+
+        let mut prev = store_fingerprint(&sources, &[]);
+        for f in &files {
+            fs::write(f, "{\"hooks\":{}}\n").unwrap();
+            let next = store_fingerprint(&sources, &[]);
+            assert_ne!(
+                next,
+                prev,
+                "store_fingerprint must move when {} is edited",
+                f.display()
+            );
+            prev = next;
+        }
     }
 
     #[test]

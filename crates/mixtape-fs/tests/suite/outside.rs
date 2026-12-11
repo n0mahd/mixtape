@@ -1088,3 +1088,70 @@ fn grok_and_copilot_carried_script_security() {
         );
     }
 }
+
+#[test]
+fn claude_non_skill_folders_are_excluded_but_real_skills_with_same_names_are_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let k = h.join("Knowledge");
+    fs::create_dir_all(&k).unwrap();
+    // Mark multiple harnesses that also read `~/.claude/skills` as present.
+    fs::create_dir_all(h.join(".claude/skills")).unwrap();
+    fs::create_dir_all(h.join(".config/opencode")).unwrap();
+    fs::create_dir_all(h.join(".grok")).unwrap();
+
+    // 1. Mixtape's Claude Code MCP plugin folder & Claude Code internal synced/ bucket.
+    write(
+        &h.join(".claude/skills/mixtape-mcp/.claude-plugin/plugin.json"),
+        r#"{"name":"mixtape-mcp"}"#,
+    );
+    write(
+        &h.join(".claude/skills/synced/.bucket-17fb98a0-0a98-4801-a306-d35d20b00a78"),
+        "",
+    );
+    fs::create_dir_all(h.join(".claude/skills/synced/17fb98a0-0a98-4801-a306-d35d20b00a78"))
+        .unwrap();
+    skill(&h.join(".claude/skills/real-skill"), "a real skill");
+
+    let sources = Sources {
+        home: h.clone(),
+        knowledge: k.clone(),
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let rules = Rules::default();
+    let catalog = mixtape_fs::load_catalog(&sources);
+    let harnesses = mixtape_fs::scan_harnesses(&sources);
+    let out = outside::scan(&sources, &catalog, &harnesses, &rules);
+    let names: Vec<&str> = out.skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["real-skill"], "non-skill dirs must be excluded");
+    assert_eq!(outside::skills_outside_count(&sources, &rules), 1);
+
+    // 2. Real user skills named `synced` (has SKILL.md) and `mixtape-mcp` (has SKILL.md, no
+    //    .claude-plugin/) MUST still be discovered normally.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let h2 = tmp2.path().canonicalize().unwrap();
+    let k2 = h2.join("Knowledge");
+    fs::create_dir_all(&k2).unwrap();
+    skill(&h2.join(".claude/skills/synced"), "user skill named synced");
+    skill(
+        &h2.join(".claude/skills/mixtape-mcp"),
+        "user skill named mixtape-mcp",
+    );
+    let sources2 = Sources {
+        home: h2,
+        knowledge: k2,
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let catalog2 = mixtape_fs::load_catalog(&sources2);
+    let harnesses2 = mixtape_fs::scan_harnesses(&sources2);
+    let out2 = outside::scan(&sources2, &catalog2, &harnesses2, &rules);
+    let names2: Vec<&str> = out2.skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names2,
+        ["mixtape-mcp", "synced"],
+        "real skills with SKILL.md must never be hidden"
+    );
+    assert_eq!(outside::skills_outside_count(&sources2, &rules), 2);
+}
