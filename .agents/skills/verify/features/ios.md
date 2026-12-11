@@ -8,9 +8,11 @@ None (native iOS app; talks to the paired Hub over HTTPS, including `POST` `/api
 
 ## Sub-features
 
-- **Chromeless native iOS Hub (`HubWebView.swift`)**:
-  - Hosts the paired HTTPS Hub inside a full-bleed `WKWebView` with custom User-Agent token `MixtapeIOS/1` (locked to the canonical paired HTTPS origin via `PasskeySecurityGate`).
-  - Safe-area background matches Tactile Studio (`StudioColor.ground`), and deep-links/tab switches route only paths matching the paired origin.
+- **Chromeless native iOS Board & Hub tabs (`ContentView.swift`, `AppState.swift`, `HubWebView.swift`)**:
+  - Three-tab bar in exact order: **Board** (`square.grid.2x2`, default on launch & after pairing, opens `<hubURL>/board`), **Hub** (`rectangle.stack`, opens `<hubURL>/`), and **Safari Sync** (`safari`).
+  - Hosts the paired HTTPS Hub inside full-bleed `WKWebView`s sharing `WKWebsiteDataStore.default()` (zero double sign-in across Board and Hub) with custom User-Agent token `MixtapeIOS/1` (locked to the canonical paired HTTPS origin via `PasskeySecurityGate`).
+  - Allows sandboxed `/board/preview/...` subframes inside `WKWebView` while blocking passkey IPC on `/board/preview/*` and routing external top-level links out to `SFSafariViewController`.
+  - Safe-area background matches Tactile Studio (`StudioColor.ground`), and deep-links/tab switches route `/board` to Board and other Hub paths to Hub.
 - **Native Secure Enclave Face ID / Touch ID WebAuthn passkeys (`ios/Mixtape/Passkey/`)**:
   - `NativePasskeyAuthenticator.swift`, `PasskeyBridgeScript.swift`, and `WebAuthnCodec.swift` bridge WebAuthn ceremonies inside `WKWebView` to hardware-backed Secure Enclave ES256 keys isolated to the `<TEAM_ID>.<bundleId>.passkeys` Keychain access group (strictly separate from the shared extension Keychain group).
   - Supports **1Password / system-browser bootstrap** via an in-app `SFSafariViewController` sheet when signing in with an existing passkey before enrolling the iPhone's Secure Enclave passkey.
@@ -39,7 +41,7 @@ xcodebuild test \
   -destination 'platform=iOS Simulator,name=iPhone 16 Pro'
 ```
 
-Covers `PairingParserTests`, `CookieFilterTests`, `HubClientTests`, and `NativePasskeyTests` (Secure Enclave WebAuthn CBOR/COSE codec, origin binding, and bridge security gates).
+Covers `PairingParserTests`, `CookieFilterTests`, `HubClientTests`, `NativePasskeyTests`, and `BoardTabTests` (tab order & default `.board` routing, `unpair()` reset, `/board/preview/...` subframe navigation policy, and Secure Enclave WebAuthn CBOR/COSE codec / origin binding).
 
 ### 2. Visual & interactive Simulator / Device proof (mandatory before Ready / Merge)
 
@@ -52,8 +54,9 @@ mkdir -p "$OUT"
 1. Launch on iOS Simulator (or physical device for camera QR + Face ID / Touch ID Secure Enclave verification).
 2. Capture PNG screenshots in **both Light & Dark** appearances covering every affected screen:
    - `$OUT/pairing-light.png` & `$OUT/pairing-dark.png` (unpaired screen + QR scanner / paste flow)
+   - `$OUT/board-tab-light.png` & `$OUT/board-tab-dark.png` (default `Board` tab with `Board` → `Hub` → `Safari Sync` tab bar, `/board` content & sandboxed preview/Lightbox when paired)
+   - `$OUT/hub-webview-light.png` & `$OUT/hub-webview-dark.png` (chromeless `WKWebView` `Hub` tab UI with `MixtapeIOS/1` layout, safe-area inset, and mobile drawer)
    - `$OUT/safari-sync-light.png` & `$OUT/safari-sync-dark.png` (Safari Sync status & paired state)
-   - `$OUT/hub-webview-light.png` & `$OUT/hub-webview-dark.png` (chromeless `WKWebView` Hub UI with `MixtapeIOS/1` layout, safe-area inset, and mobile drawer)
    - When touching passkey or bootstrap flows, also capture the `SFSafariViewController` 1Password bootstrap sheet and confirm native passkey enrolment/sign-in completes on the Hub.
 3. Open **every** captured PNG via `read_file` and verify Tactile Studio colors, crisp safe-area margins, zero clipped labels, and zero layout regressions.
 
@@ -70,6 +73,7 @@ On Linux or any host without macOS and Xcode (`xcodebuild` / iOS Simulator unava
 - `ios/MixtapeTests/CookieFilterTests.swift` — allowlist/blocklist filtering and hub-host / `__Host-mixtape` hard blocks.
 - `ios/MixtapeTests/HubClientTests.swift` — ephemeral `URLSession` wire encoding and `no-store` headers.
 - `ios/MixtapeTests/NativePasskeyTests.swift` — WebAuthn CBOR/COSE encoding, RP/origin security gate, and bridge contract.
+- `ios/MixtapeTests/BoardTabTests.swift` — default `.board` tab, `Board` → `Hub` → `Safari Sync` order, `openHub(path:)` routing, `unpair()` reset, and `/board/preview/...` navigation & passkey security policy.
 
 ## Evidence
 

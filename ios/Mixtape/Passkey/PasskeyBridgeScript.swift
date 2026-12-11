@@ -31,7 +31,7 @@ enum PasskeyBridgeScript {
           var path;
           try { path = decodeURIComponent(rawPath); } catch (_) { path = rawPath; }
           path = path.toLowerCase().replace(/\\/+/g, "/");
-          if (path === "/a" || path.indexOf("/a/") === 0 || path === "/s" || path.indexOf("/s/") === 0) return;
+          if (path === "/a" || path.indexOf("/a/") === 0 || path === "/s" || path.indexOf("/s/") === 0 || path === "/board/preview" || path.indexOf("/board/preview/") === 0) return;
           if (window.__MIXTAPE_NATIVE_PASSKEY__) return;
 
           var webkitObj = window.webkit;

@@ -9,13 +9,34 @@ final class AppState: ObservableObject {
     @Published private(set) var isBusy: Bool = false
     @Published private(set) var lastRefreshed: Date?
     @Published var errorMessage: String?
-    @Published var selectedTab: AppTab = .safariSync
+    @Published var selectedTab: AppTab = .board
     @Published var requestedHubPath: String?
     @Published var pendingRePair: PairingInput?
+    @Published private(set) var authSessionGeneration: Int = 0
 
-    enum AppTab: Hashable {
-        case safariSync
+    enum AppTab: Hashable, CaseIterable {
+        case board
         case hub
+        case safariSync
+    }
+
+    /// Routes `/board` (including trailing slash, query string, or fragment) to `.board`,
+    /// and all other Hub paths to `.hub`.
+    static func targetTab(forHubPath path: String) -> AppTab {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withLeadingSlash = trimmed.hasPrefix("/") ? trimmed : "/" + trimmed
+        let withoutQuery = withLeadingSlash
+            .split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map(String.init) ?? withLeadingSlash
+        let withoutFragment = withoutQuery
+            .split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map(String.init) ?? withoutQuery
+        let normalized = withoutFragment
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return normalized == "board" ? .board : .hub
     }
 
     private let keychain: KeychainStore
@@ -97,7 +118,7 @@ final class AppState: ObservableObject {
                 policy = try? await client.fetchPolicy(paired: paired)
             }
             lastRefreshed = Date()
-            selectedTab = .safariSync
+            selectedTab = .board
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -129,7 +150,13 @@ final class AppState: ObservableObject {
 
     func openHub(path: String) {
         requestedHubPath = path
-        selectedTab = .hub
+        selectedTab = Self.targetTab(forHubPath: path)
+    }
+
+    @discardableResult
+    func noteAuthSessionChanged() -> Int {
+        authSessionGeneration &+= 1
+        return authSessionGeneration
     }
 
     func unpair() {
@@ -139,6 +166,7 @@ final class AppState: ObservableObject {
         lastRefreshed = nil
         errorMessage = nil
         requestedHubPath = nil
-        selectedTab = .safariSync
+        authSessionGeneration = 0
+        selectedTab = .board
     }
 }
