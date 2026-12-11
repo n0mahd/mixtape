@@ -44,10 +44,10 @@
 - **Standalone `Access::PasskeyOnly` mode**: hubs initialized with `auth = "passkey"`
   (`mxtp hub init`) run fail-closed without Tailscale headers, gating every route behind a
   passkey session (except public discovery/pairing/setup links).
-- **Localhost vs HTTPS session cookie & HSTS**: over `http://localhost` / `http://127.0.0.1`
-  the hub issues a non-`Secure` `mixtape=` session cookie and omits `Strict-Transport-Security`
-  so local macOS/Linux hubs work cleanly in Safari/WebKit/WKWebView; over HTTPS it issues
-  `__Host-mixtape; Secure; HttpOnly; SameSite=Lax` and sends HSTS.
+- **Localhost vs HTTPS session cookie & HSTS**: over `http://localhost[:port]`
+  the hub issues a non-`Secure` `mixtape=` (`HttpOnly; SameSite=Strict`) session cookie and omits
+  `Strict-Transport-Security` so local macOS/Linux hubs work cleanly in Safari/WebKit/WKWebView;
+  over HTTPS it issues `__Host-mixtape; Secure; HttpOnly; SameSite=Strict` and sends HSTS.
 - Sign out (rail) and sign in (passkey); a cancelled prompt shows "The passkey prompt was
   closed. Try again." and a retry works; `next` returns the owner where they were going.
 - Signed out: every page reads (in `auth = "tailscale"` mode); Settings and editors

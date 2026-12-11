@@ -35,6 +35,6 @@ Unit tests (`cargo test --manifest-path desktop/Cargo.toml`) NEVER satisfy `$ver
 
 ## Gotchas
 - Always pass `--features tauri/custom-protocol` when testing release-like bundled `desktop/ui/` assets (unpaired onboarding, offline fallback, or Hub Setup Wizard) so Tauri loads embedded assets instead of expecting a dev URL.
-- The `window.__MIXTAPE_DESKTOP__` IPC bridge is strictly origin- and path-scoped to the paired Hub's `/_desktop/this-machine` (and `/cookies` desktop hooks); test that regular pages and other origins never receive Desktop IPC capabilities.
+- The `window.__MIXTAPE_DESKTOP__` IPC bridge is strictly origin- and path-scoped to the paired Hub's `/_desktop/this-machine` (explicitly rejecting `/cookies`, `/a/...`, `/s/...`, regular pages, and other origins); test that no other page or origin receives Desktop IPC capabilities.
 - Verify close-to-tray + `open /` + `open /_desktop/this-machine` after any window/visibility change so GTK3/Wayland or macOS window restoration never shows a blank view or stale route.
 - **Headless fallback:** If no graphical display and no linked desktop host is reachable, report `UNVERIFIED (no display)` and keep the PR in draft — never mark visually verified.
