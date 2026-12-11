@@ -89,8 +89,8 @@ pub const fn needs_you_priority(kind: BlockerKind) -> u8 {
 /// avoid false positives on completed status summaries or quoted text.
 #[must_use]
 pub fn classify_assistant_turn(text: &str) -> Option<AssistantQuestion> {
-    let tail = bound_tail(text);
-    let paragraphs = visible_paragraphs(tail);
+    let (tail, initial_fence) = bound_tail_with_fence(text);
+    let paragraphs = visible_paragraphs(tail, initial_fence);
     let last = paragraphs.last()?;
 
     // If the final block is an options list or `[choices: ...]` directive, inspect it
@@ -159,14 +159,19 @@ pub fn classify_assistant_turn(text: &str) -> Option<AssistantQuestion> {
     })
 }
 
-fn bound_tail(text: &str) -> &str {
+fn bound_tail_with_fence(text: &str) -> (&str, Option<(char, usize)>) {
     if text.len() <= MAX_CLASSIFY_INPUT_BYTES {
-        return text;
+        return (text, None);
     }
     let start = text.len() - MAX_CLASSIFY_INPUT_BYTES;
     let boundary = text.ceil_char_boundary(start);
     let slice = &text[boundary..];
-    slice.find('\n').map_or(slice, |nl| &slice[nl + 1..])
+    let tail_offset = slice.find('\n').map_or(boundary, |nl| boundary + nl + 1);
+    let mut fence: Option<(char, usize)> = None;
+    for line in text[..tail_offset].lines() {
+        let _ = advance_fence(&mut fence, line);
+    }
+    (&text[tail_offset..], fence)
 }
 
 #[derive(Debug)]
@@ -176,10 +181,10 @@ struct Paragraph {
 }
 
 /// Extracts non-empty visible paragraphs outside fenced code blocks and blockquotes.
-fn visible_paragraphs(text: &str) -> Vec<Paragraph> {
+fn visible_paragraphs(text: &str, initial_fence: Option<(char, usize)>) -> Vec<Paragraph> {
     let mut paragraphs = Vec::new();
     let mut cur_lines: Vec<String> = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence: Option<(char, usize)> = initial_fence;
 
     let flush = |cur_lines: &mut Vec<String>, paragraphs: &mut Vec<Paragraph>| {
         if !cur_lines.is_empty() {
@@ -226,8 +231,9 @@ fn contains_decision_phrase(text: &str) -> bool {
     DECISION_PHRASES.iter().any(|phrase| plain.contains(phrase))
 }
 
-/// Strips inline backtick spans and `http(s)://...` URLs so `?` in Rust `Result?` or URL
-/// query strings never triggers question detection.
+/// Strips inline backtick spans and `http(s)://...` URLs anywhere inside tokens so `?` in
+/// Rust `Result?`, Markdown links `[label](https://...?a=b)`, or quoted URLs never triggers
+/// question detection.
 fn strip_inline_code_and_urls(text: &str) -> String {
     let mut no_code = String::with_capacity(text.len());
     let mut in_code = false;
@@ -241,18 +247,27 @@ fn strip_inline_code_and_urls(text: &str) -> String {
     }
 
     let mut out = String::with_capacity(no_code.len());
-    for (idx, word) in no_code.split_whitespace().enumerate() {
-        if idx > 0 {
-            out.push(' ');
-        }
-        let trimmed = word.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | '[' | ']'));
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            out.push_str("[url]");
-        } else {
-            out.push_str(word);
-        }
+    let mut rest = no_code.as_str();
+    while let Some(pos) = find_next_http_url(rest) {
+        out.push_str(&rest[..pos]);
+        out.push_str("[url]");
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | '`'))
+            .unwrap_or(after.len());
+        rest = &after[end..];
     }
+    out.push_str(rest);
     out
+}
+
+fn find_next_http_url(s: &str) -> Option<usize> {
+    match (s.find("https://"), s.find("http://")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 /// Finds a direct question sentence in `text` (outside inline code and URLs).
@@ -554,6 +569,9 @@ mod tests {
             "> Should I enable this setting?\n\nEnabled the setting and verified the output.",
             "Why did CI fail? The lockfile was stale.\n\nRefreshed Cargo.lock and all checks are now passing.",
             "Docs published at https://docs.mxtp.dev/search?q=board and verified `Option<T>?` handling.",
+            "Finished run — [view results](https://example.com/view?tab=all)",
+            "Deployed to \"https://example.com/view?tab=all\"",
+            "Endpoint is 'http://example.com/view?tab=all&sort=desc'",
         ];
         for sample in cases {
             assert_eq!(
@@ -562,6 +580,31 @@ mod tests {
                 "false positive on {sample:?}"
             );
         }
+
+        // Direct question containing a Markdown URL with query string still classifies cleanly.
+        let real_q = "Should I inspect [view results](https://example.com/view?tab=all)?";
+        assert!(classify_assistant_turn(real_q).is_some());
+    }
+
+    #[test]
+    fn tracks_code_fence_opened_before_32kib_tail() {
+        let padding = "let x = 1;\n".repeat(4_000); // > 40 KiB, exceeds MAX_CLASSIFY_INPUT_BYTES
+        assert!(padding.len() > MAX_CLASSIFY_INPUT_BYTES);
+
+        // Unclosed fence opened before the 32 KiB tail hides question-shaped code lines.
+        let inside_unclosed = format!("```rust\n{padding}\n// Should I retry?\n");
+        assert_eq!(classify_assistant_turn(&inside_unclosed), None);
+
+        // Fence opened before tail, closed in tail, followed by non-question summary.
+        let closed_summary =
+            format!("```rust\n{padding}\n// Should I retry?\n```\n\nAll checks are green.");
+        assert_eq!(classify_assistant_turn(&closed_summary), None);
+
+        // Fence opened before tail, closed in tail, followed by a real question.
+        let closed_question =
+            format!("```rust\n{padding}\n```\n\nShould I push these changes now?");
+        let q = classify_assistant_turn(&closed_question).expect("should detect trailing question");
+        assert_eq!(q.headline, "Should I push these changes now?");
     }
 
     #[test]

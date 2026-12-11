@@ -4,7 +4,9 @@
 //! so no token, API key, password, webhook URL, or private key ever enters the hub's board
 //! store or UI snippets.
 
-use crate::catalog::secret::{HIDDEN, looks_secret, mask_secrets, secret_line};
+use crate::catalog::secret::{
+    HIDDEN, looks_secret, mask_args, mask_secrets, secret_in_args, secret_line, secret_name,
+};
 
 use super::model::{
     BoardActionResult, BoardBlocker, BoardDoneItem, BoardNeedItem, BoardPr, BoardPreviewRef,
@@ -12,7 +14,7 @@ use super::model::{
     MAX_CHOICE_BYTES, MAX_CHOICES, MAX_HEADLINE_BYTES, MAX_NEEDS, MAX_PREVIEWS_PER_ITEM,
     MAX_PROJECTS, MAX_PRS_PER_THREAD, MAX_RECENT_DONE, MAX_REPORT_BYTES, MAX_SNIPPET_BYTES,
     MAX_THREADS, MAX_WORKSTREAMS, MachineBoardReport, is_safe_http_url, is_valid_attachment_id,
-    is_valid_t3_id, truncate_string_utf8,
+    is_valid_sha256_hex, is_valid_t3_id, truncate_string_utf8,
 };
 
 /// Redacts secrets from arbitrary free text while keeping safe surrounding prose intact.
@@ -49,13 +51,13 @@ pub fn redact_text(input: &str) -> String {
     }
 
     let mut joined = out_lines.join("\n");
-    if secret_line(&joined).is_some() {
-        // Defense in depth: if a multi-line pattern still triggers the detector, redact
-        // any offending lines cleanly.
+    if text_has_secret(&joined) {
+        // Defense in depth: if a multi-line or comment-prefixed pattern still triggers the
+        // detector, redact any offending lines cleanly.
         joined = joined
             .lines()
             .map(|l| {
-                if secret_line(l).is_some() {
+                if line_has_secret(l) {
                     HIDDEN.to_owned()
                 } else {
                     l.to_owned()
@@ -63,15 +65,99 @@ pub fn redact_text(input: &str) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        if secret_line(&joined).is_some() {
+        if text_has_secret(&joined) {
             return HIDDEN.to_owned();
         }
     }
     joined
 }
 
+/// Strips leading Markdown quote/bullet/heading markers and source-code comment prefixes so
+/// `secret_line` cannot skip URL credentials, assignments, or headers inside Markdown prose.
+fn strip_comment_and_md_prefixes(line: &str) -> &str {
+    let mut s = line.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix('>') {
+            s = rest.trim_start();
+        } else if s.starts_with('#') && !s.starts_with("#!") {
+            s = s.trim_start_matches('#').trim_start();
+        } else if let Some(rest) = s
+            .strip_prefix("//")
+            .or_else(|| s.strip_prefix("/*"))
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| s.strip_prefix("-- "))
+            .or_else(|| s.strip_prefix("- "))
+        {
+            s = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn line_has_secret(line: &str) -> bool {
+    secret_line(line).is_some() || secret_line(strip_comment_and_md_prefixes(line)).is_some()
+}
+
+fn text_has_secret(text: &str) -> bool {
+    secret_line(text).is_some() || text.lines().any(line_has_secret)
+}
+
+fn is_credential_flag_candidate(trimmed: &str, line_flagged: bool) -> bool {
+    if trimmed.starts_with("--") && trimmed.len() > 2 {
+        let flag_name = trimmed.split_once('=').map_or(trimmed, |(n, _)| n);
+        return flag_name == "--user" || secret_name(flag_name);
+    }
+    if trimmed.starts_with("-k") || trimmed.starts_with("-u") {
+        return true;
+    }
+    line_flagged && trimmed.starts_with("-p")
+}
+
+fn redact_flag_token(
+    tok: &str,
+    trimmed: &str,
+    next_raw: Option<&str>,
+    line_flagged: bool,
+    tokens: &mut Vec<String>,
+) -> usize {
+    if !is_credential_flag_candidate(trimmed, line_flagged) {
+        return 0;
+    }
+    let single = [trimmed.to_owned()];
+    if secret_in_args(&single) {
+        let masked = mask_args(&single);
+        tokens.push(
+            masked
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| HIDDEN.to_owned()),
+        );
+        return 1;
+    }
+    if let Some(next_raw) = next_raw {
+        let next_trimmed = next_raw.trim_matches(|c: char| "\"'`()[]{}<>,;".contains(c));
+        if !next_trimmed.is_empty() {
+            let pair = [trimmed.to_owned(), next_trimmed.to_owned()];
+            if secret_in_args(&pair) {
+                let masked = mask_args(&pair);
+                tokens.push(tok.to_owned());
+                tokens.push(
+                    masked
+                        .into_iter()
+                        .nth(1)
+                        .unwrap_or_else(|| HIDDEN.to_owned()),
+                );
+                return 2;
+            }
+        }
+    }
+    0
+}
+
 fn redact_line(raw_line: &str) -> String {
-    // Normalize tabs to spaces so `mask_secrets` (which splits on `' '`) sees every token.
+    // Normalize tabs to spaces so `mask_secrets` and token scanning see every word.
     let normalized = if raw_line.contains('\t') {
         raw_line.replace('\t', " ")
     } else {
@@ -79,52 +165,95 @@ fn redact_line(raw_line: &str) -> String {
     };
 
     let mut line = mask_secrets(&normalized);
-    if secret_line(&line).is_none() {
-        return line;
-    }
+    let line_flagged = line_has_secret(&line);
 
-    // Token-level pass for prefixes (`sk-...`, `ghp_...`, JWTs, URLs with userinfo,
-    // webhooks, `NAME=value` pairs) that `mask_secrets` alone does not rewrite.
-    let mut tokens: Vec<String> = Vec::new();
+    // Token-level pass runs unconditionally so URL query-parameter secrets, token-only URL
+    // userinfo, Markdown-prefixed assignments (`* DB_PW=...`), and CLI credential flags
+    // (`--api-key`, `--token`, `--password`, `-k`) are always redacted even when `secret_line`
+    // treats the line as a comment or prose.
+    let raw_tokens: Vec<&str> = line.split(' ').collect();
+    let mut tokens: Vec<String> = Vec::with_capacity(raw_tokens.len());
     let mut after_scheme = false;
-    for tok in line.split(' ') {
-        let lower = tok.to_ascii_lowercase();
+    let mut i = 0;
+    while i < raw_tokens.len() {
+        let tok = raw_tokens[i];
         let trimmed = tok.trim_matches(|c: char| "\"'`()[]{}<>,;".contains(c));
+        let lower = trimmed.to_ascii_lowercase();
+
+        if after_scheme && !trimmed.is_empty() {
+            tokens.push(HIDDEN.to_owned());
+            after_scheme = false;
+            i += 1;
+            continue;
+        }
+
+        let consumed = redact_flag_token(
+            tok,
+            trimmed,
+            raw_tokens.get(i + 1).copied(),
+            line_flagged,
+            &mut tokens,
+        );
+        if consumed > 0 {
+            after_scheme = false;
+            i += consumed;
+            continue;
+        }
+
         let is_secret_url = trimmed.contains("://")
             && (lower.contains("webhook") || lower.contains("://hooks.") || looks_secret(trimmed));
-        let replaced = if (after_scheme && !trimmed.is_empty()) || is_secret_url {
+        let replaced = if is_secret_url {
             HIDDEN.to_owned()
         } else if let Some((name, val)) = trimmed.split_once('=')
+            && !name.is_empty()
             && !val.is_empty()
             && (looks_secret(trimmed) || secret_line(trimmed).is_some())
         {
             format!("{name}={HIDDEN}")
-        } else if !trimmed.is_empty() && (looks_secret(trimmed) || secret_line(trimmed).is_some()) {
+        } else if !trimmed.is_empty()
+            && (secret_line(trimmed).is_some()
+                || (!lower.contains("webhook") && looks_secret(trimmed)))
+        {
             HIDDEN.to_owned()
         } else {
             tok.to_owned()
         };
+
         let scheme_word = trimmed.trim_end_matches(':').to_ascii_lowercase();
-        after_scheme = matches!(scheme_word.as_str(), "bearer" | "basic" | "token");
+        after_scheme = line_flagged && matches!(scheme_word.as_str(), "bearer" | "basic" | "token");
         tokens.push(replaced);
+        i += 1;
     }
     line = tokens.join(" ");
 
-    if secret_line(&line).is_some() {
-        // Fallback for `Header: value` or `name = "secret"` forms across multiple tokens.
-        if let Some((left, _)) = line.split_once(':')
-            && secret_line(left).is_none()
-            && !left.trim().is_empty()
-            && !left.contains('/')
-        {
-            let candidate = format!("{left}: {HIDDEN}");
-            if secret_line(&candidate).is_none() {
-                return candidate;
-            }
-        }
-        return HIDDEN.to_owned();
+    if line_has_secret(&line) {
+        return redact_line_fallback(&line);
     }
     line
+}
+
+fn redact_line_fallback(line: &str) -> String {
+    // Fallback for `Header: value` or `name = "secret"` forms across multiple tokens.
+    if let Some((left, _)) = line.split_once(':')
+        && !line_has_secret(left)
+        && !left.trim().is_empty()
+        && !left.contains('/')
+    {
+        let candidate = format!("{left}: {HIDDEN}");
+        if !line_has_secret(&candidate) {
+            return candidate;
+        }
+    }
+    if let Some((left, _)) = line.split_once('=')
+        && !line_has_secret(left)
+        && !left.trim().is_empty()
+    {
+        let candidate = format!("{left}= {HIDDEN}");
+        if !line_has_secret(&candidate) {
+            return candidate;
+        }
+    }
+    HIDDEN.to_owned()
 }
 
 pub(crate) fn redact_and_cap(s: &mut String, max_bytes: usize) {
@@ -133,7 +262,7 @@ pub(crate) fn redact_and_cap(s: &mut String, max_bytes: usize) {
     }
     *s = redact_text(s);
     truncate_string_utf8(s, max_bytes);
-    if secret_line(s).is_some() {
+    if text_has_secret(s) {
         HIDDEN.clone_into(s);
         truncate_string_utf8(s, max_bytes);
     }
@@ -177,7 +306,14 @@ fn sanitize_previews(previews: &mut Vec<BoardPreviewRef>) {
     for p in previews {
         redact_and_cap(&mut p.title, MAX_HEADLINE_BYTES);
         redact_opt_and_cap(&mut p.mime_type, MAX_HEADLINE_BYTES);
-        redact_opt_and_cap(&mut p.sha256, MAX_HEADLINE_BYTES);
+        if let Some(sha) = p.sha256.as_mut() {
+            let trimmed = sha.trim();
+            if is_valid_sha256_hex(trimmed) {
+                *sha = trimmed.to_ascii_lowercase();
+            } else {
+                p.sha256 = None;
+            }
+        }
     }
 }
 
@@ -261,8 +397,9 @@ fn sanitize_thread(thread: &mut BoardThread) {
     redact_opt_and_cap(&mut thread.last_assistant_snippet, MAX_SNIPPET_BYTES);
 }
 
-fn sanitize_need(need: &mut BoardNeedItem) {
+fn sanitize_need(need: &mut BoardNeedItem, report_machine_id: &str) {
     redact_and_cap(&mut need.id, MAX_HEADLINE_BYTES);
+    report_machine_id.clone_into(&mut need.machine_id);
     redact_and_cap(&mut need.machine_name, MAX_HEADLINE_BYTES);
     redact_and_cap(&mut need.project_title, MAX_HEADLINE_BYTES);
     if need
@@ -336,8 +473,9 @@ impl MachineBoardReport {
         }
 
         self.waiting_on_you.truncate(MAX_NEEDS);
+        let machine_id = self.machine_id.clone();
         for need in &mut self.waiting_on_you {
-            sanitize_need(need);
+            sanitize_need(need, &machine_id);
         }
 
         self.workstreams.truncate(MAX_WORKSTREAMS);
@@ -402,8 +540,120 @@ mod tests {
             assert!(!clean.contains("XXXXXXXXXXXXXXXXXXXXXXXX"));
         }
 
-        let safe = "PR #135 ready for review on branch feat/work-board-core-and-fs";
-        assert_eq!(redact_text(safe), safe);
+        let safe_cases = [
+            "PR #135 ready for review on branch feat/work-board-core-and-fs",
+            "Ran cargo test -p mixtape-core and added webhook support",
+            "The basic idea for token counting works",
+            "https://github.com/n0mahd/mixtape/pull/135",
+        ];
+        for safe in safe_cases {
+            assert_eq!(redact_text(safe), safe, "safe prose altered: {safe:?}");
+        }
+    }
+
+    #[test]
+    fn redact_text_closes_all_rev_135_markdown_flag_and_url_bypasses() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "* Connect to https://alice:hunter2secret@example.com/repo.git",
+                "hunter2secret",
+            ),
+            ("## Deploy https://user:secret@host", "user:secret"),
+            ("* DB_PW=hunter2", "hunter2"),
+            ("// DB_PW=hunter2", "hunter2"),
+            ("-- DB_PW=hunter2", "hunter2"),
+            ("Run cli --api-key mysecretvalue", "mysecretvalue"),
+            ("--token mysecret123", "mysecret123"),
+            ("cli --password supersecretpw", "supersecretpw"),
+            ("curl -k mysecretkeyval", "mysecretkeyval"),
+            (
+                "https://api.example.com/v1?foo=bar&api_key=mysecret123",
+                "mysecret123",
+            ),
+            (
+                "https://mysecrettoken12@github.com/org/repo.git",
+                "mysecrettoken12",
+            ),
+        ];
+        for (sample, forbidden) in cases {
+            let clean = redact_text(sample);
+            assert!(
+                !clean.contains(forbidden),
+                "secret {forbidden:?} leaked in {clean:?} from {sample:?}"
+            );
+            assert!(
+                !text_has_secret(&clean),
+                "detector still flags redacted output {clean:?} from {sample:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_preserves_valid_sha256_clears_invalid_and_normalizes_need_machine_id() {
+        let valid_sha_upper = "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90";
+        let valid_sha_lower = valid_sha_upper.to_ascii_lowercase();
+
+        let mut report = MachineBoardReport {
+            schema_version: BOARD_SCHEMA_VERSION,
+            machine_id: "laptop".into(),
+            machine_name: "Laptop".into(),
+            collected_at: 100,
+            threads: vec![BoardThread {
+                thread_id: "t-1".into(),
+                project_id: "p-1".into(),
+                title: "Preview test".into(),
+                previews: vec![
+                    BoardPreviewRef {
+                        attachment_id: "valid_sha".into(),
+                        kind: PreviewKind::Image,
+                        title: "Screenshot".into(),
+                        mime_type: Some("image/png".into()),
+                        height: Some(400),
+                        sha256: Some(valid_sha_upper.into()),
+                        size_bytes: Some(2048),
+                    },
+                    BoardPreviewRef {
+                        attachment_id: "bad_sha".into(),
+                        kind: PreviewKind::HtmlRender,
+                        title: "Chart".into(),
+                        mime_type: Some("text/html".into()),
+                        height: Some(300),
+                        sha256: Some("ghp_1234567890abcdef1234567890abcdef".into()),
+                        size_bytes: Some(512),
+                    },
+                ],
+                ..BoardThread::default()
+            }],
+            waiting_on_you: vec![BoardNeedItem {
+                id: "need-1".into(),
+                machine_id: "spoofed-machine".into(),
+                machine_name: "Laptop".into(),
+                project_title: "Mixtape".into(),
+                thread_id: "t-1".into(),
+                environment_id: None,
+                headline: "Approve deploy?".into(),
+                context_snippet: String::new(),
+                kind: BlockerKind::AssistantQuestion,
+                choices: vec![],
+                can_reply_via_cli: true,
+                workflow_run_id: None,
+                workflow_wait_name: None,
+                previews: vec![],
+                updated_at: String::new(),
+                source_priority: 30,
+            }],
+            ..MachineBoardReport::default()
+        };
+
+        report.sanitize();
+
+        assert_eq!(
+            report.threads[0].previews[0].sha256.as_deref(),
+            Some(valid_sha_lower.as_str())
+        );
+        assert_eq!(report.threads[0].previews[1].sha256, None);
+        assert_eq!(report.waiting_on_you[0].machine_id, "laptop");
+        report.validate().unwrap();
     }
 
     #[test]

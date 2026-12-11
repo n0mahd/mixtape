@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use mixtape_core::board::{ParsedBoardMd, is_valid_attachment_id, is_valid_t3_id, parse_board_md};
 
+use crate::atomic::read_capped_from;
 use crate::safe_path::read_bounded_regular;
 
 /// Maximum byte size accepted when reading `<workspace>/.t3-project/board.md`.
@@ -44,33 +45,27 @@ pub fn read_project_board(workspace_root: &Path) -> Option<ParsedBoardMd> {
 /// validates with [`is_valid_t3_id`].
 #[must_use]
 pub fn read_environment_id(t3_userdata_dir: &Path) -> Option<String> {
-    let dir_meta = fs::symlink_metadata(t3_userdata_dir).ok()?;
+    let normalized_dir: PathBuf = t3_userdata_dir.components().collect();
+    if normalized_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let dir_meta = fs::symlink_metadata(&normalized_dir).ok()?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return None;
     }
 
-    let env_path = t3_userdata_dir.join("environment-id");
+    let env_path = normalized_dir.join("environment-id");
     let bytes = read_bounded_regular(&env_path, MAX_ENVIRONMENT_ID_BYTES).ok()?;
     let raw = String::from_utf8(bytes).ok()?;
     let trimmed = raw.trim();
     is_valid_t3_id(trimmed).then(|| trimmed.to_owned())
 }
 
-/// Validates and resolves `<attachments_dir>/<attachment_id>.<ext>` fail-closed.
-///
-/// Enforces:
-/// - [`is_valid_attachment_id`] on `attachment_id`
-/// - strict extension allowlist (`"html"`, `"png"`, `"jpg"`, `"jpeg"`, `"webp"`)
-/// - symlink refusal on both `attachments_dir` and the target file (`symlink_metadata` +
-///   `O_NOFOLLOW | O_NONBLOCK` + `(dev, ino)` match)
-/// - regular file check and strict size cap ([`MAX_HTML_PREVIEW_BYTES`] for HTML,
-///   [`MAX_IMAGE_PREVIEW_BYTES`] for images)
-#[must_use]
-pub fn resolve_attachment_path(
+fn open_verified_attachment(
     attachments_dir: &Path,
     attachment_id: &str,
     ext: &str,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, fs::File, u64)> {
     if !is_valid_attachment_id(attachment_id) {
         return None;
     }
@@ -80,12 +75,22 @@ pub fn resolve_attachment_path(
         _ => return None,
     };
 
-    let dir_meta = fs::symlink_metadata(attachments_dir).ok()?;
+    // Strip any trailing `/` or `/.` so POSIX `lstat` inspects the directory entry itself
+    // rather than following a symlinked directory.
+    let normalized_dir: PathBuf = attachments_dir.components().collect();
+    if normalized_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let candidate = normalized_dir.join(format!("{attachment_id}.{ext}"));
+    let parent = match candidate.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir_meta = fs::symlink_metadata(parent).ok()?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return None;
     }
 
-    let candidate = attachments_dir.join(format!("{attachment_id}.{ext}"));
     let lmeta = fs::symlink_metadata(&candidate).ok()?;
     if lmeta.file_type().is_symlink() || !lmeta.is_file() || lmeta.len() > max_bytes {
         return None;
@@ -105,7 +110,42 @@ pub fn resolve_attachment_path(
         return None;
     }
 
-    Some(candidate)
+    Some((candidate, file, max_bytes))
+}
+
+/// Validates and resolves `<attachments_dir>/<attachment_id>.<ext>` fail-closed.
+///
+/// Enforces:
+/// - [`is_valid_attachment_id`] on `attachment_id`
+/// - strict extension allowlist (`"html"`, `"png"`, `"jpg"`, `"jpeg"`, `"webp"`)
+/// - symlink refusal on both `attachments_dir` (normalized without trailing `/`) and the
+///   target file (`symlink_metadata` + `O_NOFOLLOW | O_NONBLOCK` + `(dev, ino)` match)
+/// - regular file check and strict size cap ([`MAX_HTML_PREVIEW_BYTES`] for HTML,
+///   [`MAX_IMAGE_PREVIEW_BYTES`] for images)
+///
+/// Prefer [`read_attachment_bytes`] when reading attachment content so the bytes come
+/// directly from the verified file descriptor without a re-open TOCTOU window.
+#[must_use]
+pub fn resolve_attachment_path(
+    attachments_dir: &Path,
+    attachment_id: &str,
+    ext: &str,
+) -> Option<PathBuf> {
+    open_verified_attachment(attachments_dir, attachment_id, ext).map(|(path, _, _)| path)
+}
+
+/// Validates, opens (`O_NOFOLLOW | O_NONBLOCK`), and reads `<attachments_dir>/<attachment_id>.<ext>`
+/// directly from the verified regular-file descriptor with the strict size cap
+/// ([`MAX_HTML_PREVIEW_BYTES`] for HTML, [`MAX_IMAGE_PREVIEW_BYTES`] for images), eliminating
+/// re-open TOCTOU races.
+#[must_use]
+pub fn read_attachment_bytes(
+    attachments_dir: &Path,
+    attachment_id: &str,
+    ext: &str,
+) -> Option<Vec<u8>> {
+    let (_, file, max_bytes) = open_verified_attachment(attachments_dir, attachment_id, ext)?;
+    read_capped_from(file, max_bytes).ok()
 }
 
 #[cfg(test)]
@@ -253,14 +293,36 @@ mod tests {
         symlink(&html, &link_file).unwrap();
         assert_eq!(resolve_attachment_path(&dir, "sym_01", "html"), None);
 
-        // Symlinked attachments directory is refused.
+        // Symlinked attachments directory is refused — both with and without a trailing `/`.
         let link_dir = tmp.path().join("attachments-link");
         symlink(&dir, &link_dir).unwrap();
         assert_eq!(resolve_attachment_path(&link_dir, "att_01", "html"), None);
+        let link_dir_trailing = PathBuf::from(format!("{}/", link_dir.display()));
+        assert_eq!(
+            resolve_attachment_path(&link_dir_trailing, "att_01", "html"),
+            None
+        );
+        assert_eq!(
+            read_attachment_bytes(&link_dir_trailing, "att_01", "html"),
+            None
+        );
+
+        // `read_attachment_bytes` reads directly from the verified descriptor and honors caps.
+        assert_eq!(
+            read_attachment_bytes(&dir, "att_01", "html").as_deref(),
+            Some(b"<h1>Preview</h1>".as_slice())
+        );
+        assert_eq!(
+            read_attachment_bytes(&dir, "img-1", "png").as_deref(),
+            Some(b"imgdata".as_slice())
+        );
+        assert_eq!(read_attachment_bytes(&dir, "sym_01", "html"), None);
+        assert_eq!(read_attachment_bytes(&dir, "-flag", "html"), None);
 
         // Directory with matching filename is refused.
         fs::create_dir_all(dir.join("dir_as_file.png")).unwrap();
         assert_eq!(resolve_attachment_path(&dir, "dir_as_file", "png"), None);
+        assert_eq!(read_attachment_bytes(&dir, "dir_as_file", "png"), None);
 
         // Oversized HTML and oversized image are refused.
         let big_html = dir.join("big_html.html");
@@ -269,6 +331,7 @@ mod tests {
             .set_len(MAX_HTML_PREVIEW_BYTES + 1)
             .unwrap();
         assert_eq!(resolve_attachment_path(&dir, "big_html", "html"), None);
+        assert_eq!(read_attachment_bytes(&dir, "big_html", "html"), None);
 
         let big_img = dir.join("big_img.png");
         fs::File::create(&big_img)
@@ -276,5 +339,6 @@ mod tests {
             .set_len(MAX_IMAGE_PREVIEW_BYTES + 1)
             .unwrap();
         assert_eq!(resolve_attachment_path(&dir, "big_img", "png"), None);
+        assert_eq!(read_attachment_bytes(&dir, "big_img", "png"), None);
     }
 }

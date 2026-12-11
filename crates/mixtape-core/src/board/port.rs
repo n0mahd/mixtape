@@ -10,8 +10,9 @@ use std::sync::{Mutex, PoisonError};
 use thiserror::Error;
 
 use super::model::{
-    BoardActionRequest, BoardActionResult, BoardValidationError, MAX_PENDING_ACTIONS_PER_MACHINE,
-    MAX_RECENT_RESULTS, MachineBoardReport, is_valid_machine_id, is_valid_t3_id,
+    BoardActionRequest, BoardActionResult, BoardValidationError, MAX_CLAIMED_ACTIONS_PER_MACHINE,
+    MAX_PENDING_ACTIONS_PER_MACHINE, MAX_RECENT_RESULTS, MachineBoardReport, is_valid_machine_id,
+    is_valid_t3_id,
 };
 
 /// Why a [`BoardStore`] operation was refused or failed.
@@ -67,24 +68,32 @@ pub trait BoardStore: Send + Sync + std::fmt::Debug {
 
     /// Queues a validated, typed [`BoardActionRequest`] for its target machine.
     ///
+    /// Callers must populate `req.created_at` with the current wall-clock Unix timestamp
+    /// (seconds). Implementations use `req.created_at` both for TTL validation
+    /// (`expires_at > created_at`) and to prune expired pending and claimed leases before
+    /// enforcing per-machine capacity limits.
+    ///
     /// # Errors
     /// [`BoardStoreError::Invalid`] if validation fails, [`BoardStoreError::Conflict`] on a
     /// duplicate action ID, [`BoardStoreError::QueueFull`] if the machine's queue is full,
     /// or [`BoardStoreError::Failed`] on storage failure.
     fn enqueue_action(&self, req: BoardActionRequest) -> Result<(), BoardStoreError>;
 
-    /// Claims all unexpired pending actions targeted at `machine_id` as of Unix timestamp
-    /// `now`. Expired pending actions (`expires_at <= now`) are dropped without being
-    /// returned. Claimed actions are leased once and never returned by subsequent claims.
+    /// Claims up to [`MAX_CLAIMED_ACTIONS_PER_MACHINE`] unexpired pending actions targeted at
+    /// `machine_id` as of Unix timestamp `now`. Expired pending actions and expired claimed
+    /// leases (`expires_at <= now`) are pruned without being returned. Claimed actions are
+    /// leased once and never returned by subsequent claims; any unexpired pending actions
+    /// beyond the active-claim cap remain queued for a later claim.
     fn claim_actions(&self, machine_id: &str, now: u64) -> Vec<BoardActionRequest>;
 
-    /// Records the execution outcome for a previously claimed action belonging to
+    /// Records the execution outcome for a previously claimed, unexpired action belonging to
     /// `machine_id`.
     ///
     /// # Errors
     /// [`BoardStoreError::Invalid`] for invalid IDs, [`BoardStoreError::NotClaimed`] if the
-    /// action does not belong to `machine_id` or was not actively claimed, or
-    /// [`BoardStoreError::Failed`] on storage failure.
+    /// action does not belong to `machine_id`, was not actively claimed, or its lease already
+    /// expired (`result.finished_at >= expires_at`), or [`BoardStoreError::Failed`] on
+    /// storage failure.
     fn record_action_result(
         &self,
         machine_id: &str,
@@ -96,12 +105,18 @@ pub trait BoardStore: Send + Sync + std::fmt::Debug {
     fn list_recent_results(&self, limit: usize) -> Vec<BoardActionResult>;
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClaimedLease {
+    machine_id: String,
+    expires_at: u64,
+}
+
 #[derive(Debug, Default)]
 struct MemoryState {
     reports: BTreeMap<String, MachineBoardReport>,
     pending: BTreeMap<String, Vec<BoardActionRequest>>,
-    /// Maps `action_id -> target_machine_id` for leased actions awaiting a result.
-    claimed: BTreeMap<String, String>,
+    /// Maps `action_id -> ClaimedLease` for leased actions awaiting a result.
+    claimed: BTreeMap<String, ClaimedLease>,
     /// Most recent results (newest at front), tagged with `machine_id` for unpair purge.
     recent_results: VecDeque<(String, BoardActionResult)>,
 }
@@ -159,7 +174,9 @@ impl BoardStore for MemoryBoardStore {
             removed = true;
         }
         let claimed_before = state.claimed.len();
-        state.claimed.retain(|_, owner| owner != machine_id);
+        state
+            .claimed
+            .retain(|_, lease| lease.machine_id != machine_id);
         if state.claimed.len() != claimed_before {
             removed = true;
         }
@@ -177,6 +194,15 @@ impl BoardStore for MemoryBoardStore {
         req.validate()?;
 
         let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        // `req.created_at` represents current wall-clock Unix time: prune expired leases
+        // and expired pending actions before checking conflicts and capacity.
+        state
+            .claimed
+            .retain(|_, lease| lease.expires_at > req.created_at);
+        for q in state.pending.values_mut() {
+            q.retain(|existing| existing.expires_at > req.created_at);
+        }
+
         let id_taken = state.claimed.contains_key(&req.id)
             || state
                 .pending
@@ -191,7 +217,6 @@ impl BoardStore for MemoryBoardStore {
             .pending
             .entry(req.target_machine_id.clone())
             .or_default();
-        queue.retain(|existing| existing.expires_at > req.created_at);
         if queue.len() >= MAX_PENDING_ACTIONS_PER_MACHINE {
             return Err(BoardStoreError::QueueFull(req.target_machine_id));
         }
@@ -201,15 +226,40 @@ impl BoardStore for MemoryBoardStore {
 
     fn claim_actions(&self, machine_id: &str, now: u64) -> Vec<BoardActionRequest> {
         let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        state.claimed.retain(|_, lease| lease.expires_at > now);
+
         let Some(queue) = state.pending.remove(machine_id) else {
             return Vec::new();
         };
-        let mut live = Vec::with_capacity(queue.len());
+        let active_claims = state
+            .claimed
+            .values()
+            .filter(|lease| lease.machine_id == machine_id)
+            .count();
+        let mut remaining_slots = MAX_CLAIMED_ACTIONS_PER_MACHINE.saturating_sub(active_claims);
+
+        let mut live = Vec::new();
+        let mut deferred = Vec::new();
         for req in queue {
-            if req.expires_at > now {
-                state.claimed.insert(req.id.clone(), machine_id.to_owned());
-                live.push(req);
+            if req.expires_at <= now {
+                continue;
             }
+            if remaining_slots > 0 {
+                state.claimed.insert(
+                    req.id.clone(),
+                    ClaimedLease {
+                        machine_id: machine_id.to_owned(),
+                        expires_at: req.expires_at,
+                    },
+                );
+                live.push(req);
+                remaining_slots -= 1;
+            } else {
+                deferred.push(req);
+            }
+        }
+        if !deferred.is_empty() {
+            state.pending.insert(machine_id.to_owned(), deferred);
         }
         live
     }
@@ -227,10 +277,13 @@ impl BoardStore for MemoryBoardStore {
         }
 
         let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let owned = state
+        state
             .claimed
-            .get(&result.id)
-            .is_some_and(|owner| owner == machine_id);
+            .retain(|_, lease| lease.expires_at > result.finished_at);
+
+        let owned = state.claimed.get(&result.id).is_some_and(|lease| {
+            lease.machine_id == machine_id && lease.expires_at > result.finished_at
+        });
         if !owned {
             return Err(BoardStoreError::NotClaimed {
                 action_id: result.id,
@@ -474,5 +527,98 @@ mod tests {
             store.enqueue_action(sample_action("a-overflow", "laptop", 100, 500)),
             Err(BoardStoreError::QueueFull(_))
         ));
+    }
+
+    #[test]
+    fn memory_board_store_prunes_expired_claimed_leases_and_caps_active_claims() {
+        let store = MemoryBoardStore::new();
+
+        // Expired claimed lease is rejected when result arrives at or after `expires_at`.
+        store
+            .enqueue_action(sample_action("act-exp", "laptop", 100, 200))
+            .unwrap();
+        let claimed = store.claim_actions("laptop", 150);
+        assert_eq!(claimed.len(), 1);
+        assert!(matches!(
+            store.record_action_result(
+                "laptop",
+                BoardActionResult {
+                    id: "act-exp".into(),
+                    ok: true,
+                    message: "too late".into(),
+                    finished_at: 200,
+                },
+            ),
+            Err(BoardStoreError::NotClaimed { .. })
+        ));
+
+        // Fill active claims to `MAX_CLAIMED_ACTIONS_PER_MACHINE`.
+        for i in 0..MAX_CLAIMED_ACTIONS_PER_MACHINE {
+            store
+                .enqueue_action(sample_action(&format!("c-{i}"), "laptop", 250, 400))
+                .unwrap();
+        }
+        let batch = store.claim_actions("laptop", 260);
+        assert_eq!(batch.len(), MAX_CLAIMED_ACTIONS_PER_MACHINE);
+
+        // Queue one more live action while active claims are at capacity: claim returns empty
+        // and preserves the pending action until leases expire.
+        store
+            .enqueue_action(sample_action("c-extra", "laptop", 270, 600))
+            .unwrap();
+        assert_eq!(
+            store.claim_actions("laptop", 280),
+            Vec::<BoardActionRequest>::new()
+        );
+
+        // Once the earlier leases expire (`now = 450`), `claim_actions` prunes them and
+        // hands out `c-extra`.
+        let after_expiry = store.claim_actions("laptop", 450);
+        assert_eq!(after_expiry.len(), 1);
+        assert_eq!(after_expiry[0].id, "c-extra");
+    }
+
+    #[test]
+    fn memory_board_store_rejects_oversized_report_cleanly() {
+        use crate::board::model::{
+            BlockerKind, BoardBlocker, BoardThread, MAX_BLOCKERS_PER_THREAD, MAX_CHOICE_BYTES,
+            MAX_CHOICES, MAX_HEADLINE_BYTES, MAX_REPORT_BYTES, MAX_SNIPPET_BYTES,
+        };
+
+        let store = MemoryBoardStore::new();
+        let big_blocker = BoardBlocker {
+            kind: BlockerKind::AssistantQuestion,
+            request_id: None,
+            headline: "h".repeat(MAX_HEADLINE_BYTES),
+            detail: Some("d".repeat(MAX_SNIPPET_BYTES)),
+            choices: (0..MAX_CHOICES)
+                .map(|_| "c".repeat(MAX_CHOICE_BYTES))
+                .collect(),
+            can_reply_via_cli: true,
+            workflow_run_id: None,
+            workflow_wait_name: None,
+        };
+        let oversized = MachineBoardReport {
+            schema_version: BOARD_SCHEMA_VERSION,
+            machine_id: "laptop".into(),
+            machine_name: "Laptop".into(),
+            collected_at: 100,
+            threads: (0..32)
+                .map(|i| BoardThread {
+                    thread_id: format!("t-{i}"),
+                    project_id: "p1".into(),
+                    title: "Thread".into(),
+                    blockers: vec![big_blocker.clone(); MAX_BLOCKERS_PER_THREAD],
+                    ..BoardThread::default()
+                })
+                .collect(),
+            ..MachineBoardReport::default()
+        };
+        assert!(oversized.estimated_bytes() > MAX_REPORT_BYTES);
+        assert!(matches!(
+            store.upsert_report(oversized),
+            Err(BoardStoreError::Invalid(_))
+        ));
+        assert_eq!(store.get_report("laptop"), None);
     }
 }

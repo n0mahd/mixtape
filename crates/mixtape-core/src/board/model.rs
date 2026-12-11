@@ -42,8 +42,12 @@ pub const MAX_ATTACHMENT_ID_BYTES: usize = 128;
 pub const MAX_URL_BYTES: usize = 512;
 /// Maximum pending actions queued simultaneously for a single machine.
 pub const MAX_PENDING_ACTIONS_PER_MACHINE: usize = 64;
+/// Maximum actively claimed action leases held simultaneously for a single machine.
+pub const MAX_CLAIMED_ACTIONS_PER_MACHINE: usize = 64;
 /// Maximum recent action results retained in memory by a [`super::port::BoardStore`].
 pub const MAX_RECENT_RESULTS: usize = 128;
+/// Maximum JSON container nesting depth accepted for `SignalWorkflow::value_json`.
+pub const MAX_JSON_DEPTH: usize = 64;
 
 /// Why a board report, preview reference, or action request failed validation.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -66,36 +70,244 @@ pub enum BoardValidationError {
     InvalidExpiry,
     #[error("invalid URL in field `{field}` (only http:// and https:// URLs are allowed)")]
     InvalidUrl { field: &'static str },
+    #[error("field `value_json` is not valid RFC 8259 JSON")]
+    InvalidJson,
+    #[error("field `{field}` contains disallowed control characters")]
+    InvalidText { field: &'static str },
 }
 
-/// Strict validator for T3 identifiers (`thread_id`, `environment_id`, `run_id`,
-/// `wait_name`, `request_id`, action IDs).
+/// Strict ASCII allowlist validator for T3 identifiers (`thread_id`, `environment_id`,
+/// `run_id`, `wait_name`, `request_id`, action IDs).
 ///
-/// Fails closed so values passed into CLI arguments or lookups can never be interpreted
-/// as flags (`-...`), path traversals (`..`, `/`, `\`), or control/whitespace sequences.
+/// Allows only 1..=[`MAX_T3_ID_BYTES`] ASCII alphanumeric, `-`, `_`, `.`, or `:` bytes,
+/// rejecting leading `-`, leading `.`, and `..` so values passed into CLI arguments or
+/// lookups can never be interpreted as flags, path traversals, shell metacharacters, or
+/// invisible/control Unicode sequences.
 #[must_use]
 pub fn is_valid_t3_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_T3_ID_BYTES
-        && id != "."
         && !id.starts_with('-')
-        && !id.contains('/')
-        && !id.contains('\\')
+        && !id.starts_with('.')
         && !id.contains("..")
-        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
 /// Strict validator for preview attachment stems (`BoardPreviewRef::attachment_id`).
 ///
-/// Allows only 1..=128 ASCII alphanumeric, `-`, or `_` characters — no dots, slashes,
-/// `..`, whitespace, or control bytes.
+/// Allows only 1..=[`MAX_ATTACHMENT_ID_BYTES`] ASCII alphanumeric, `-`, or `_` bytes and
+/// rejects leading `-` — no dots, slashes, `..`, flags, whitespace, or control bytes.
 #[must_use]
 pub fn is_valid_attachment_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ATTACHMENT_ID_BYTES
+        && !id.starts_with('-')
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Returns `true` when `s` is an exact 64-character ASCII hexadecimal SHA-256 digest.
+#[must_use]
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Zero-dependency RFC 8259 JSON validator with a strict container nesting-depth cap
+/// ([`MAX_JSON_DEPTH`]).
+#[must_use]
+pub fn is_valid_json(input: &str) -> bool {
+    let mut validator = JsonValidator {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    if !validator.parse_value(0) {
+        return false;
+    }
+    validator.skip_ws();
+    validator.pos == validator.bytes.len()
+}
+
+struct JsonValidator<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl JsonValidator<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> bool {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth),
+            Some(b'[') => self.parse_array(depth),
+            Some(b'"') => self.parse_string(),
+            Some(b't') => self.expect_bytes(b"true"),
+            Some(b'f') => self.expect_bytes(b"false"),
+            Some(b'n') => self.expect_bytes(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            _ => false,
+        }
+    }
+
+    fn expect_bytes(&mut self, expected: &[u8]) -> bool {
+        let Some(slice) = self.bytes.get(self.pos..self.pos + expected.len()) else {
+            return false;
+        };
+        if slice == expected {
+            self.pos += expected.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> bool {
+        if depth >= MAX_JSON_DEPTH {
+            return false;
+        }
+        self.pos += 1; // '{'
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return true;
+        }
+        loop {
+            self.skip_ws();
+            if !self.parse_string() {
+                return false;
+            }
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return false;
+            }
+            self.pos += 1;
+            if !self.parse_value(depth + 1) {
+                return false;
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> bool {
+        if depth >= MAX_JSON_DEPTH {
+            return false;
+        }
+        self.pos += 1; // '['
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return true;
+        }
+        loop {
+            if !self.parse_value(depth + 1) {
+                return false;
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> bool {
+        if self.peek() != Some(b'"') {
+            return false;
+        }
+        self.pos += 1;
+        while let Some(b) = self.peek() {
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return true;
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let Some(esc) = self.peek() else {
+                        return false;
+                    };
+                    self.pos += 1;
+                    match esc {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                        b'u' => {
+                            let Some(hex) = self.bytes.get(self.pos..self.pos + 4) else {
+                                return false;
+                            };
+                            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                                return false;
+                            }
+                            self.pos += 4;
+                        }
+                        _ => return false,
+                    }
+                }
+                0x00..=0x1F => return false,
+                _ => self.pos += 1,
+            }
+        }
+        false
+    }
+
+    fn parse_number(&mut self) -> bool {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return false,
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return false;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return false;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        true
+    }
 }
 
 /// Strict validator for machine identifiers stored in [`MachineBoardReport`] and
@@ -328,17 +540,38 @@ pub struct BoardPreviewRef {
 }
 
 impl BoardPreviewRef {
-    /// Validates that `attachment_id` is a safe stem.
+    /// Validates `attachment_id`, optional `sha256` digest format, and string bounds.
     ///
     /// # Errors
-    /// [`BoardValidationError::InvalidId`] if `attachment_id` fails [`is_valid_attachment_id`].
+    /// [`BoardValidationError::InvalidId`] if `attachment_id` fails [`is_valid_attachment_id`]
+    /// or `sha256` is not 64 ASCII hex characters, or [`BoardValidationError::Oversized`] on
+    /// oversized fields.
     pub fn validate(&self) -> Result<(), BoardValidationError> {
         if !is_valid_attachment_id(&self.attachment_id) {
             return Err(BoardValidationError::InvalidId {
                 field: "attachment_id",
             });
         }
+        check_len("preview.title", self.title.len(), MAX_HEADLINE_BYTES)?;
+        if let Some(mime) = self.mime_type.as_deref() {
+            check_len("preview.mime_type", mime.len(), MAX_HEADLINE_BYTES)?;
+        }
+        if let Some(sha) = self.sha256.as_deref()
+            && !is_valid_sha256_hex(sha)
+        {
+            return Err(BoardValidationError::InvalidId {
+                field: "preview.sha256",
+            });
+        }
         Ok(())
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        120_usize
+            .saturating_add(self.attachment_id.len())
+            .saturating_add(self.title.len())
+            .saturating_add(opt_str_len(self.mime_type.as_deref()))
+            .saturating_add(opt_str_len(self.sha256.as_deref()))
     }
 }
 
@@ -490,43 +723,71 @@ impl MachineBoardReport {
             && self.recent_done == other.recent_done
     }
 
-    /// Validates the report's schema version, identifiers, relationships, URLs, and bounds.
+    /// Pure, deterministic byte-budget estimate of this report's serialized JSON footprint.
+    ///
+    /// Keeps `mixtape-core` free of `serde_json` while ensuring reports stay strictly within
+    /// [`MAX_REPORT_BYTES`].
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = 128_usize
+            .saturating_add(self.machine_id.len())
+            .saturating_add(self.machine_name.len())
+            .saturating_add(opt_str_len(self.environment_id.as_deref()));
+
+        for project in &self.projects {
+            total = total.saturating_add(
+                64_usize
+                    .saturating_add(project.project_id.len())
+                    .saturating_add(project.title.len())
+                    .saturating_add(project.repo_name.len()),
+            );
+        }
+        for thread in &self.threads {
+            total = total.saturating_add(estimate_thread_bytes(thread));
+        }
+        for need in &self.waiting_on_you {
+            total = total.saturating_add(estimate_need_bytes(need));
+        }
+        for ws in &self.workstreams {
+            total = total.saturating_add(estimate_workstream_bytes(ws));
+        }
+        for done in &self.recent_done {
+            total = total.saturating_add(estimate_done_bytes(done));
+        }
+        total
+    }
+
+    /// Validates the report's schema version, identifiers, relationships, URLs, string
+    /// lengths, list cardinalities, and aggregate [`MAX_REPORT_BYTES`] budget.
     ///
     /// # Errors
     /// Returns [`BoardValidationError`] on any unsupported schema version, malformed ID,
     /// unsafe URL, invalid relationship, or exceeded cardinality/byte bound.
     pub fn validate(&self) -> Result<(), BoardValidationError> {
         self.validate_envelope()?;
+        check_len("machine_name", self.machine_name.len(), MAX_HEADLINE_BYTES)?;
         check_len("projects", self.projects.len(), MAX_PROJECTS)?;
         check_len("threads", self.threads.len(), MAX_THREADS)?;
         check_len("waiting_on_you", self.waiting_on_you.len(), MAX_NEEDS)?;
         check_len("workstreams", self.workstreams.len(), MAX_WORKSTREAMS)?;
         check_len("recent_done", self.recent_done.len(), MAX_RECENT_DONE)?;
 
+        for project in &self.projects {
+            validate_project(project)?;
+        }
         for thread in &self.threads {
             validate_thread(thread)?;
         }
         for need in &self.waiting_on_you {
-            validate_need(need)?;
+            validate_need(need, &self.machine_id)?;
         }
         for ws in &self.workstreams {
-            if let Some(url) = ws.pr_url.as_deref()
-                && !is_safe_http_url(url)
-            {
-                return Err(BoardValidationError::InvalidUrl {
-                    field: "workstreams.pr_url",
-                });
-            }
+            validate_workstream(ws)?;
         }
         for done in &self.recent_done {
-            if let Some(url) = done.pr_url.as_deref()
-                && !is_safe_http_url(url)
-            {
-                return Err(BoardValidationError::InvalidUrl {
-                    field: "recent_done.pr_url",
-                });
-            }
+            validate_done_item(done)?;
         }
+        check_len("report", self.estimated_bytes(), MAX_REPORT_BYTES)?;
         Ok(())
     }
 
@@ -557,9 +818,117 @@ impl MachineBoardReport {
     }
 }
 
+fn opt_str_len(val: Option<&str>) -> usize {
+    val.map_or(0, str::len)
+}
+
+fn estimate_pr_bytes(pr: &BoardPr) -> usize {
+    160_usize
+        .saturating_add(pr.repository.len())
+        .saturating_add(pr.url.len())
+        .saturating_add(pr.title.len())
+        .saturating_add(opt_str_len(pr.review_decision.as_deref()))
+        .saturating_add(opt_str_len(pr.head_branch.as_deref()))
+}
+
+fn estimate_blocker_bytes(blocker: &BoardBlocker) -> usize {
+    let mut total = 140_usize
+        .saturating_add(opt_str_len(blocker.request_id.as_deref()))
+        .saturating_add(blocker.headline.len())
+        .saturating_add(opt_str_len(blocker.detail.as_deref()))
+        .saturating_add(opt_str_len(blocker.workflow_run_id.as_deref()))
+        .saturating_add(opt_str_len(blocker.workflow_wait_name.as_deref()));
+    for choice in &blocker.choices {
+        total = total.saturating_add(choice.len().saturating_add(4));
+    }
+    total
+}
+
+fn estimate_thread_bytes(thread: &BoardThread) -> usize {
+    let mut total = 220_usize
+        .saturating_add(thread.thread_id.len())
+        .saturating_add(thread.project_id.len())
+        .saturating_add(thread.title.len())
+        .saturating_add(opt_str_len(thread.parent_thread_id.as_deref()))
+        .saturating_add(opt_str_len(thread.root_thread_id.as_deref()))
+        .saturating_add(opt_str_len(thread.relationship.as_deref()))
+        .saturating_add(opt_str_len(thread.branch.as_deref()))
+        .saturating_add(thread.updated_at.len())
+        .saturating_add(opt_str_len(thread.snoozed_until.as_deref()))
+        .saturating_add(opt_str_len(thread.last_assistant_snippet.as_deref()));
+    for pr in &thread.pull_requests {
+        total = total.saturating_add(estimate_pr_bytes(pr));
+    }
+    for blocker in &thread.blockers {
+        total = total.saturating_add(estimate_blocker_bytes(blocker));
+    }
+    for preview in &thread.previews {
+        total = total.saturating_add(preview.estimated_bytes());
+    }
+    total
+}
+
+fn estimate_need_bytes(need: &BoardNeedItem) -> usize {
+    let mut total = 240_usize
+        .saturating_add(need.id.len())
+        .saturating_add(need.machine_id.len())
+        .saturating_add(need.machine_name.len())
+        .saturating_add(need.project_title.len())
+        .saturating_add(need.thread_id.len())
+        .saturating_add(opt_str_len(need.environment_id.as_deref()))
+        .saturating_add(need.headline.len())
+        .saturating_add(need.context_snippet.len())
+        .saturating_add(opt_str_len(need.workflow_run_id.as_deref()))
+        .saturating_add(opt_str_len(need.workflow_wait_name.as_deref()))
+        .saturating_add(need.updated_at.len());
+    for choice in &need.choices {
+        total = total.saturating_add(choice.len().saturating_add(4));
+    }
+    for preview in &need.previews {
+        total = total.saturating_add(preview.estimated_bytes());
+    }
+    total
+}
+
+fn estimate_workstream_bytes(ws: &BoardWorkstream) -> usize {
+    180_usize
+        .saturating_add(ws.id.len())
+        .saturating_add(ws.project_id.len())
+        .saturating_add(ws.title.len())
+        .saturating_add(opt_str_len(ws.owned_paths.as_deref()))
+        .saturating_add(opt_str_len(ws.branch.as_deref()))
+        .saturating_add(opt_str_len(ws.thread_ref.as_deref()))
+        .saturating_add(opt_str_len(ws.pr_url.as_deref()))
+        .saturating_add(opt_str_len(ws.verification.as_deref()))
+        .saturating_add(opt_str_len(ws.review_status.as_deref()))
+        .saturating_add(opt_str_len(ws.notes.as_deref()))
+}
+
+fn estimate_done_bytes(done: &BoardDoneItem) -> usize {
+    140_usize
+        .saturating_add(done.id.len())
+        .saturating_add(done.project_id.len())
+        .saturating_add(done.title.len())
+        .saturating_add(opt_str_len(done.pr_or_commit.as_deref()))
+        .saturating_add(opt_str_len(done.pr_url.as_deref()))
+        .saturating_add(opt_str_len(done.notes.as_deref()))
+        .saturating_add(opt_str_len(done.completed_at.as_deref()))
+}
+
 fn check_len(field: &'static str, len: usize, max: usize) -> Result<(), BoardValidationError> {
     if len > max {
         return Err(BoardValidationError::Oversized { field, len, max });
+    }
+    Ok(())
+}
+
+fn check_opt_len(
+    field: &'static str,
+    val: Option<&str>,
+    max: usize,
+) -> Result<(), BoardValidationError> {
+    if let Some(s) = val {
+        check_len(field, s.len(), max)?;
     }
     Ok(())
 }
@@ -570,6 +939,46 @@ fn validate_opt_t3_id(field: &'static str, val: Option<&str>) -> Result<(), Boar
     {
         return Err(BoardValidationError::InvalidId { field });
     }
+    Ok(())
+}
+
+fn validate_project(project: &BoardProject) -> Result<(), BoardValidationError> {
+    check_len(
+        "project.project_id",
+        project.project_id.len(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    check_len("project.title", project.title.len(), MAX_HEADLINE_BYTES)?;
+    check_len(
+        "project.repo_name",
+        project.repo_name.len(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    Ok(())
+}
+
+fn validate_pr(pr: &BoardPr) -> Result<(), BoardValidationError> {
+    check_len(
+        "pull_requests.repository",
+        pr.repository.len(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    if !pr.url.is_empty() && !is_safe_http_url(&pr.url) {
+        return Err(BoardValidationError::InvalidUrl {
+            field: "pull_requests.url",
+        });
+    }
+    check_len("pull_requests.title", pr.title.len(), MAX_HEADLINE_BYTES)?;
+    check_opt_len(
+        "pull_requests.review_decision",
+        pr.review_decision.as_deref(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    check_opt_len(
+        "pull_requests.head_branch",
+        pr.head_branch.as_deref(),
+        MAX_HEADLINE_BYTES,
+    )?;
     Ok(())
 }
 
@@ -584,14 +993,19 @@ fn validate_blocker(blocker: &BoardBlocker) -> Result<(), BoardValidationError> 
         blocker.workflow_wait_name.as_deref(),
     )?;
     check_len("blocker.choices", blocker.choices.len(), MAX_CHOICES)?;
+    for choice in &blocker.choices {
+        check_len("blocker.choices.item", choice.len(), MAX_CHOICE_BYTES)?;
+    }
     check_len(
         "blocker.headline",
         blocker.headline.len(),
         MAX_HEADLINE_BYTES,
     )?;
-    if let Some(detail) = blocker.detail.as_deref() {
-        check_len("blocker.detail", detail.len(), MAX_SNIPPET_BYTES)?;
-    }
+    check_opt_len(
+        "blocker.detail",
+        blocker.detail.as_deref(),
+        MAX_SNIPPET_BYTES,
+    )?;
     Ok(())
 }
 
@@ -599,6 +1013,12 @@ fn validate_thread(thread: &BoardThread) -> Result<(), BoardValidationError> {
     if !is_valid_t3_id(&thread.thread_id) {
         return Err(BoardValidationError::InvalidId { field: "thread_id" });
     }
+    check_len(
+        "thread.project_id",
+        thread.project_id.len(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    check_len("thread.title", thread.title.len(), MAX_HEADLINE_BYTES)?;
     validate_opt_t3_id("parent_thread_id", thread.parent_thread_id.as_deref())?;
     validate_opt_t3_id("root_thread_id", thread.root_thread_id.as_deref())?;
     if let Some(rel) = thread.relationship.as_deref()
@@ -607,17 +1027,28 @@ fn validate_thread(thread: &BoardThread) -> Result<(), BoardValidationError> {
     {
         return Err(BoardValidationError::InvalidRelationship(rel.to_owned()));
     }
+    check_opt_len(
+        "thread.branch",
+        thread.branch.as_deref(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    check_len(
+        "thread.updated_at",
+        thread.updated_at.len(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    check_opt_len(
+        "thread.snoozed_until",
+        thread.snoozed_until.as_deref(),
+        MAX_HEADLINE_BYTES,
+    )?;
     check_len(
         "thread.pull_requests",
         thread.pull_requests.len(),
         MAX_PRS_PER_THREAD,
     )?;
     for pr in &thread.pull_requests {
-        if !pr.url.is_empty() && !is_safe_http_url(&pr.url) {
-            return Err(BoardValidationError::InvalidUrl {
-                field: "pull_requests.url",
-            });
-        }
+        validate_pr(pr)?;
     }
     check_len(
         "thread.blockers",
@@ -635,17 +1066,34 @@ fn validate_thread(thread: &BoardThread) -> Result<(), BoardValidationError> {
     for preview in &thread.previews {
         preview.validate()?;
     }
-    if let Some(snippet) = thread.last_assistant_snippet.as_deref() {
-        check_len(
-            "thread.last_assistant_snippet",
-            snippet.len(),
-            MAX_SNIPPET_BYTES,
-        )?;
-    }
+    check_opt_len(
+        "thread.last_assistant_snippet",
+        thread.last_assistant_snippet.as_deref(),
+        MAX_SNIPPET_BYTES,
+    )?;
     Ok(())
 }
 
-fn validate_need(need: &BoardNeedItem) -> Result<(), BoardValidationError> {
+fn validate_need(
+    need: &BoardNeedItem,
+    report_machine_id: &str,
+) -> Result<(), BoardValidationError> {
+    check_len("waiting_on_you.id", need.id.len(), MAX_HEADLINE_BYTES)?;
+    if !is_valid_machine_id(&need.machine_id) || need.machine_id != report_machine_id {
+        return Err(BoardValidationError::InvalidId {
+            field: "waiting_on_you.machine_id",
+        });
+    }
+    check_len(
+        "waiting_on_you.machine_name",
+        need.machine_name.len(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    check_len(
+        "waiting_on_you.project_title",
+        need.project_title.len(),
+        MAX_HEADLINE_BYTES,
+    )?;
     if need.kind == BlockerKind::BoardMdWaiting {
         if !need.thread_id.is_empty() && !is_valid_t3_id(&need.thread_id) {
             return Err(BoardValidationError::InvalidId {
@@ -675,6 +1123,13 @@ fn validate_need(need: &BoardNeedItem) -> Result<(), BoardValidationError> {
         need.workflow_wait_name.as_deref(),
     )?;
     check_len("waiting_on_you.choices", need.choices.len(), MAX_CHOICES)?;
+    for choice in &need.choices {
+        check_len(
+            "waiting_on_you.choices.item",
+            choice.len(),
+            MAX_CHOICE_BYTES,
+        )?;
+    }
     check_len(
         "waiting_on_you.previews",
         need.previews.len(),
@@ -692,6 +1147,88 @@ fn validate_need(need: &BoardNeedItem) -> Result<(), BoardValidationError> {
         "waiting_on_you.context_snippet",
         need.context_snippet.len(),
         MAX_SNIPPET_BYTES,
+    )?;
+    check_len(
+        "waiting_on_you.updated_at",
+        need.updated_at.len(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    Ok(())
+}
+
+fn validate_workstream(ws: &BoardWorkstream) -> Result<(), BoardValidationError> {
+    check_len("workstreams.id", ws.id.len(), MAX_HEADLINE_BYTES)?;
+    check_len(
+        "workstreams.project_id",
+        ws.project_id.len(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    check_len("workstreams.title", ws.title.len(), MAX_HEADLINE_BYTES)?;
+    check_opt_len(
+        "workstreams.owned_paths",
+        ws.owned_paths.as_deref(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    check_opt_len(
+        "workstreams.branch",
+        ws.branch.as_deref(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    check_opt_len(
+        "workstreams.thread_ref",
+        ws.thread_ref.as_deref(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    if let Some(url) = ws.pr_url.as_deref()
+        && !is_safe_http_url(url)
+    {
+        return Err(BoardValidationError::InvalidUrl {
+            field: "workstreams.pr_url",
+        });
+    }
+    check_opt_len(
+        "workstreams.verification",
+        ws.verification.as_deref(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    check_opt_len(
+        "workstreams.review_status",
+        ws.review_status.as_deref(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    check_opt_len("workstreams.notes", ws.notes.as_deref(), MAX_SNIPPET_BYTES)?;
+    Ok(())
+}
+
+fn validate_done_item(done: &BoardDoneItem) -> Result<(), BoardValidationError> {
+    check_len("recent_done.id", done.id.len(), MAX_HEADLINE_BYTES)?;
+    check_len(
+        "recent_done.project_id",
+        done.project_id.len(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    check_len("recent_done.title", done.title.len(), MAX_HEADLINE_BYTES)?;
+    check_opt_len(
+        "recent_done.pr_or_commit",
+        done.pr_or_commit.as_deref(),
+        MAX_HEADLINE_BYTES,
+    )?;
+    if let Some(url) = done.pr_url.as_deref()
+        && !is_safe_http_url(url)
+    {
+        return Err(BoardValidationError::InvalidUrl {
+            field: "recent_done.pr_url",
+        });
+    }
+    check_opt_len(
+        "recent_done.notes",
+        done.notes.as_deref(),
+        MAX_SNIPPET_BYTES,
+    )?;
+    check_opt_len(
+        "recent_done.completed_at",
+        done.completed_at.as_deref(),
+        MAX_HEADLINE_BYTES,
     )?;
     Ok(())
 }
@@ -731,18 +1268,22 @@ pub enum BoardAction {
 }
 
 impl BoardAction {
-    /// Validates all identifiers and payload bounds for this action.
+    /// Validates all identifiers, RFC 8259 JSON payloads, NUL-free text, and payload bounds
+    /// for this action.
     ///
     /// # Errors
-    /// Returns [`BoardValidationError`] on any malformed ID, empty required text, or
-    /// oversized payload.
+    /// Returns [`BoardValidationError`] on any malformed ID, invalid JSON, NUL byte, empty
+    /// required text, or oversized payload.
     pub fn validate(&self) -> Result<(), BoardValidationError> {
         match self {
             Self::ReplyThread { thread_id, message } => {
                 if !is_valid_t3_id(thread_id) {
                     return Err(BoardValidationError::InvalidId { field: "thread_id" });
                 }
-                if message.trim().is_empty() {
+                if message.contains('\0') {
+                    return Err(BoardValidationError::InvalidText { field: "message" });
+                }
+                if message.chars().all(|c| c.is_whitespace() || c.is_control()) {
                     return Err(BoardValidationError::EmptyField { field: "message" });
                 }
                 check_len("message", message.len(), MAX_ACTION_MESSAGE_BYTES)?;
@@ -765,6 +1306,9 @@ impl BoardAction {
                     });
                 }
                 check_len("value_json", value_json.len(), MAX_ACTION_MESSAGE_BYTES)?;
+                if !is_valid_json(value_json) {
+                    return Err(BoardValidationError::InvalidJson);
+                }
                 validate_opt_t3_id("idempotency_key", idempotency_key.as_deref())?;
             }
             Self::WithdrawWorkflow {
@@ -779,7 +1323,7 @@ impl BoardAction {
                     return Err(BoardValidationError::InvalidId { field: "wait_name" });
                 }
                 if let Some(r) = reason.as_deref() {
-                    check_len("reason", r.len(), MAX_SNIPPET_BYTES)?;
+                    validate_optional_reason(r)?;
                 }
             }
             Self::ResumeWorkflow { run_id } => {
@@ -792,12 +1336,22 @@ impl BoardAction {
                     return Err(BoardValidationError::InvalidId { field: "run_id" });
                 }
                 if let Some(r) = reason.as_deref() {
-                    check_len("reason", r.len(), MAX_SNIPPET_BYTES)?;
+                    validate_optional_reason(r)?;
                 }
             }
         }
         Ok(())
     }
+}
+
+fn validate_optional_reason(reason: &str) -> Result<(), BoardValidationError> {
+    if reason.contains('\0') {
+        return Err(BoardValidationError::InvalidText { field: "reason" });
+    }
+    if reason.chars().all(|c| c.is_whitespace() || c.is_control()) {
+        return Err(BoardValidationError::EmptyField { field: "reason" });
+    }
+    check_len("reason", reason.len(), MAX_SNIPPET_BYTES)
 }
 
 /// A hub-queued, bounded-TTL action targeted at one specific machine.
@@ -860,7 +1414,9 @@ mod tests {
             "",
             ".",
             "..",
+            ".hidden",
             "-flag",
+            "--help",
             "--exec",
             "a/b",
             "a\\b",
@@ -869,6 +1425,18 @@ mod tests {
             "has\ttab",
             "has\nnewline",
             "has\0nul",
+            "$(id)",
+            "`whoami`",
+            "a;b",
+            "a|b",
+            "a&b",
+            "a$HOME",
+            "a?b#c",
+            "a%2fb",
+            "a\u{200B}b",
+            "a\u{202E}b",
+            "\u{200B}",
+            "\u{202E}",
             too_long.as_str(),
         ] {
             assert!(!is_valid_t3_id(bad), "should reject {bad:?}");
@@ -883,6 +1451,8 @@ mod tests {
         let too_long = "x".repeat(MAX_ATTACHMENT_ID_BYTES + 1);
         for bad in [
             "",
+            "-flag",
+            "--help",
             "file.png",
             "../secret",
             "a/b",
@@ -893,6 +1463,238 @@ mod tests {
         ] {
             assert!(!is_valid_attachment_id(bad), "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn json_validator_enforces_rfc_8259_and_depth_cap() {
+        for valid in [
+            "{}",
+            "[]",
+            "null",
+            "true",
+            "false",
+            "0",
+            "-0",
+            "42",
+            "-12.34e+5",
+            "\"hello\\n\\t\\\"\\\\\\/\\b\\f\\r\\u1234\"",
+            " {\"approved\": true, \"items\": [1, 2.5, null, {\"k\": \"v\"}]} ",
+        ] {
+            assert!(is_valid_json(valid), "should accept valid JSON: {valid:?}");
+        }
+
+        let depth_ok = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(is_valid_json(&depth_ok));
+
+        let depth_too_deep = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "]".repeat(MAX_JSON_DEPTH + 1)
+        );
+        let obj_too_deep = format!(
+            "{}1{}",
+            "{\"a\":".repeat(MAX_JSON_DEPTH + 1),
+            "}".repeat(MAX_JSON_DEPTH + 1)
+        );
+        for invalid in [
+            "",
+            "   ",
+            "not json",
+            "{{{",
+            "--flag",
+            "{\"a\":1} trailing",
+            "[1, 2,]",
+            "{\"a\": 1,}",
+            "01",
+            "-01",
+            ".5",
+            "1.",
+            "1e",
+            "\"unescaped\nnewline\"",
+            "\"unescaped\0nul\"",
+            "\"bad\\x41escape\"",
+            "\"short\\u123\"",
+            "\"unterminated",
+            "tru",
+            depth_too_deep.as_str(),
+            obj_too_deep.as_str(),
+        ] {
+            assert!(
+                !is_valid_json(invalid),
+                "should reject invalid JSON: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn action_validation_enforces_json_and_rejects_nul_and_empty_reasons() {
+        for bad_json in [
+            "not json",
+            "{{{",
+            "--flag",
+            "{\"ok\":true} garbage",
+            "\"bad\nctrl\"",
+            "\"bad\0nul\"",
+        ] {
+            let act = BoardAction::SignalWorkflow {
+                run_id: "run-1".into(),
+                wait_name: "approval".into(),
+                value_json: bad_json.into(),
+                idempotency_key: None,
+            };
+            assert_eq!(
+                act.validate(),
+                Err(BoardValidationError::InvalidJson),
+                "case {bad_json:?}"
+            );
+        }
+
+        let valid_signal = BoardAction::SignalWorkflow {
+            run_id: "run-1".into(),
+            wait_name: "approval".into(),
+            value_json: "{\"approved\":true}".into(),
+            idempotency_key: Some("idem-1".into()),
+        };
+        assert_eq!(valid_signal.validate(), Ok(()));
+
+        assert_eq!(
+            BoardAction::ReplyThread {
+                thread_id: "t-1".into(),
+                message: "hello\0world".into(),
+            }
+            .validate(),
+            Err(BoardValidationError::InvalidText { field: "message" })
+        );
+        assert_eq!(
+            BoardAction::ReplyThread {
+                thread_id: "t-1".into(),
+                message: "\x07\x1b".into(),
+            }
+            .validate(),
+            Err(BoardValidationError::EmptyField { field: "message" })
+        );
+
+        for make in [
+            |r: String| BoardAction::WithdrawWorkflow {
+                run_id: "run-1".into(),
+                wait_name: "w1".into(),
+                reason: Some(r),
+            },
+            |r: String| BoardAction::CancelWorkflow {
+                run_id: "run-1".into(),
+                reason: Some(r),
+            },
+        ] {
+            assert_eq!(
+                make("bad\0reason".into()).validate(),
+                Err(BoardValidationError::InvalidText { field: "reason" })
+            );
+            assert_eq!(
+                make("   ".into()).validate(),
+                Err(BoardValidationError::EmptyField { field: "reason" })
+            );
+            assert_eq!(
+                make("\x07\x1b".into()).validate(),
+                Err(BoardValidationError::EmptyField { field: "reason" })
+            );
+            assert_eq!(make("User requested stop".into()).validate(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn report_validate_checks_need_machine_id_string_bounds_and_byte_budget() {
+        let mut report = MachineBoardReport {
+            schema_version: BOARD_SCHEMA_VERSION,
+            machine_id: "laptop".into(),
+            machine_name: "Laptop".into(),
+            collected_at: 100,
+            waiting_on_you: vec![BoardNeedItem {
+                id: "n-1".into(),
+                machine_id: "other-machine".into(),
+                machine_name: "Other".into(),
+                project_title: "Mixtape".into(),
+                thread_id: "t-1".into(),
+                environment_id: None,
+                headline: "Confirm?".into(),
+                context_snippet: String::new(),
+                kind: BlockerKind::AssistantQuestion,
+                choices: vec![],
+                can_reply_via_cli: true,
+                workflow_run_id: None,
+                workflow_wait_name: None,
+                previews: vec![],
+                updated_at: String::new(),
+                source_priority: 30,
+            }],
+            ..MachineBoardReport::default()
+        };
+        assert_eq!(
+            report.validate(),
+            Err(BoardValidationError::InvalidId {
+                field: "waiting_on_you.machine_id"
+            })
+        );
+
+        report.waiting_on_you[0].machine_id = "laptop".into();
+        report.validate().unwrap();
+
+        // Standalone string-length bound check on project title.
+        report.projects.push(BoardProject {
+            project_id: "p1".into(),
+            title: "x".repeat(MAX_HEADLINE_BYTES + 1),
+            repo_name: "repo".into(),
+            has_board_md: false,
+        });
+        assert!(matches!(
+            report.validate(),
+            Err(BoardValidationError::Oversized {
+                field: "project.title",
+                ..
+            })
+        ));
+        report.projects.clear();
+
+        // Aggregate report byte budget enforcement (> MAX_REPORT_BYTES).
+        let big_blocker = BoardBlocker {
+            kind: BlockerKind::AssistantQuestion,
+            request_id: None,
+            headline: "h".repeat(MAX_HEADLINE_BYTES),
+            detail: Some("d".repeat(MAX_SNIPPET_BYTES)),
+            choices: (0..MAX_CHOICES)
+                .map(|_| "c".repeat(MAX_CHOICE_BYTES))
+                .collect(),
+            can_reply_via_cli: true,
+            workflow_run_id: None,
+            workflow_wait_name: None,
+        };
+        let oversized_report = MachineBoardReport {
+            schema_version: BOARD_SCHEMA_VERSION,
+            machine_id: "laptop".into(),
+            machine_name: "Laptop".into(),
+            collected_at: 100,
+            threads: (0..32)
+                .map(|i| BoardThread {
+                    thread_id: format!("t-{i}"),
+                    project_id: "p1".into(),
+                    title: "Thread".into(),
+                    blockers: vec![big_blocker.clone(); MAX_BLOCKERS_PER_THREAD],
+                    ..BoardThread::default()
+                })
+                .collect(),
+            ..MachineBoardReport::default()
+        };
+        assert!(oversized_report.estimated_bytes() > MAX_REPORT_BYTES);
+        assert!(matches!(
+            oversized_report.validate(),
+            Err(BoardValidationError::Oversized {
+                field: "report",
+                ..
+            })
+        ));
     }
 
     #[test]
