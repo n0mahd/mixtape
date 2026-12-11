@@ -590,6 +590,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
     .mx-preview-placeholder {
       padding: 20px 14px; text-align: center; font: 500 11.5px/1.3 var(--ui); color: var(--muted);
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
     }
 
     /* Zero-pill Workstream & Thread Sheets */
@@ -669,9 +670,13 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     .mx-done-link:hover { text-decoration: underline; }
     .mx-done-age { font: 500 11px/1 var(--ui); color: var(--muted); flex-shrink: 0; }
 
-    /* Sticky Home Confirmation Toast */
+    /* Dedicated Home Confirmation Toast Slot (sibling outside .mx-home-canvas) */
+    .mx-board-toast-slot {
+      position: absolute; left: 28px; right: 28px; bottom: 16px; z-index: 10;
+      display: flex; justify-content: center; pointer-events: none;
+    }
     .mx-board-toast {
-      position: sticky; bottom: 8px; z-index: 10; flex-shrink: 0;
+      width: 100%; max-width: 900px; pointer-events: auto;
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
       padding: 8px 12px; border-radius: 8px;
       background: var(--surface-head); border: 1px solid var(--accent);
@@ -1430,7 +1435,48 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       ? "⌘⇧H"
       : "Ctrl+⇧H";
 
-  function loadBrandFont() {
+  const PREVIEW_ERROR_BACKOFF_MS = 30_000;
+
+  function boardSemanticFingerprint(data) {
+    if (!data || typeof data !== "object") return "";
+    return safeSerialize({ ...data, collected_at: 0 });
+  }
+
+  function isEditableNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = String(node.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return true;
+    if (node.isContentEditable) return true;
+    const ce = typeof node.getAttribute === "function" ? node.getAttribute("contenteditable") : null;
+    if (ce !== null && ce !== undefined && String(ce).toLowerCase() !== "false") return true;
+    const role = typeof node.getAttribute === "function" ? node.getAttribute("role") : null;
+    if (role && String(role).toLowerCase() === "textbox") return true;
+    return false;
+  }
+
+  function hasEditableInTree(startNode) {
+    let cur = startNode;
+    while (cur && cur.nodeType === 1) {
+      if (isEditableNode(cur)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isEditableEvent(e, shadowRoots = []) {
+    if (!e) return false;
+    const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    for (const node of path) {
+      if (isEditableNode(node)) return true;
+    }
+    if (hasEditableInTree(e.target)) return true;
+    for (const root of shadowRoots) {
+      if (root && root.activeElement && hasEditableInTree(root.activeElement)) return true;
+    }
+    return false;
+  }
+
+  function loadBrandFont(onLoaded) {
     if (typeof FontFace === "undefined" || !document.fonts) return;
     try {
       const face = new FontFace(
@@ -1439,7 +1485,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         { weight: "400", style: "normal", display: "swap" },
       );
       document.fonts.add(face);
-      face.load().catch(() => {});
+      face
+        .load()
+        .then(() => {
+          if (typeof onLoaded === "function") onLoaded();
+        })
+        .catch(() => {});
     } catch {
       // Ignore environments where FontFace construction is restricted.
     }
@@ -1619,11 +1670,15 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.skillMutationChains = this.cache.skillMutationChains;
       this._previewGrants = new Map();
       this._boardInFlight = null;
+      this._boardReqSeq = 0;
       this._boardSerialized = "";
+      this._boardHasRendered = false;
+      this._boardRefreshBtn = null;
       this._boardToastTimer = null;
       this._detailReqSeq = 0;
       this._lastRenderKey = "";
       this._bypassHomeIntercept = false;
+      this._destroyed = false;
       this._lastHref = window.location.href;
       this._lastExpandedBrandW = 0;
       this._lastCompactBrandW = 0;
@@ -1655,7 +1710,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.brandDocStyle = null;
 
-      loadBrandFont();
+      loadBrandFont(() => {
+        if (!this._destroyed) this.scheduleDockSync();
+      });
       this.buildShell();
       this.attachHost();
       this.bindGlobalEvents();
@@ -1989,12 +2046,14 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.homeTopbar = el("header", { class: "mx-home-topbar" });
       this.homeCanvas = el("div", { class: "mx-home-canvas" });
       this.homeScroll = el("div", { class: "mx-home-scroll" }, this.homeCanvas);
+      this.homeToastSlot = el("div", { class: "mx-board-toast-slot" });
       this.homeStage = el(
         "section",
         { class: "mx-home-stage mx-hidden", role: "region", "aria-label": "Mixtape Home Work Board" },
         el("div", { class: "mx-trim" }),
         this.homeTopbar,
         this.homeScroll,
+        this.homeToastSlot,
       );
       this.homeRoot.appendChild(this.homeStage);
 
@@ -2156,6 +2215,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this._keyDockTimer = this._clickDockTimer = this._reattachTimer = null;
 
       this._onKeydown = (e) => {
+        const ownShadows = [this.homeShadow, this.shadow, this.brandShadow];
         if (e.key === "Escape") {
           if (this.state.lightbox) {
             e.preventDefault();
@@ -2167,17 +2227,38 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             e.preventDefault();
             this.setOpen(false);
           } else if (this.state.homeOpen) {
+            if (e.defaultPrevented) return;
             e.preventDefault();
             this.closeHome();
           }
           return;
         }
         if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && !e.repeat && e.key.toLowerCase() === "h") {
+          if (isEditableEvent(e, ownShadows)) return;
           e.preventDefault();
           this.toggleHome();
         } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.repeat && e.key.toLowerCase() === "m") {
           e.preventDefault();
           this.setOpen(!this.state.open);
+        } else if (
+          this.state.homeOpen &&
+          !this.state.lightbox &&
+          !this.state.open &&
+          !this.state.settingsOpen &&
+          !e.defaultPrevented &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          !e.shiftKey &&
+          !e.repeat &&
+          /^[1-9]$/.test(e.key) &&
+          !isEditableEvent(e, ownShadows)
+        ) {
+          const choiceBtn = this.findActiveNeedChoiceButton(e.key);
+          if (choiceBtn && !choiceBtn.disabled) {
+            e.preventDefault();
+            choiceBtn.click();
+          }
         } else if (
           this.state.open &&
           (e.metaKey || e.ctrlKey) &&
@@ -2286,6 +2367,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       if (typeof ResizeObserver !== "undefined") {
         this._headerResizeObserver = new ResizeObserver(() => this.scheduleDockSync());
         this._headerResizeObserver.observe(document.documentElement);
+        if (this.homeBrandBtn) this._headerResizeObserver.observe(this.homeBrandBtn);
       }
       this._sidebarObserver = new MutationObserver(() => this.scheduleDockSync());
       this._dockCheckTimer = window.setInterval(() => {
@@ -2320,6 +2402,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     destroy() {
+      this._destroyed = true;
       for (const k of ["pollTimer", "_dockCheckTimer"]) {
         if (this[k]) { window.clearInterval(this[k]); this[k] = null; }
       }
@@ -2329,6 +2412,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       }
       if (this._onKeydown) window.removeEventListener("keydown", this._onKeydown);
       if (this._onResize) window.removeEventListener("resize", this._onResize);
+      if (this._onPageHide) window.removeEventListener("pagehide", this._onPageHide);
       if (this._onLocationChange) {
         window.removeEventListener("popstate", this._onLocationChange);
         window.removeEventListener("hashchange", this._onLocationChange);
@@ -2352,8 +2436,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       if (this.brandDocStyle && this.brandDocStyle.parentNode) {
         this.brandDocStyle.parentNode.removeChild(this.brandDocStyle);
       }
+      for (const node of [this.host, this.homeHost, this.brandHost]) {
+        if (node && node.parentNode) node.parentNode.removeChild(node);
+      }
       document.documentElement.style.removeProperty("--mx-home-brand-w");
       document.documentElement.style.removeProperty("--mx-home-brand-compact-w");
+      globalThis.__MIXTAPE_T3_OVERLAY__ = false;
     }
 
     setBanner(kind, text) {
@@ -2805,6 +2893,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     openHome() {
       this.state.homeOpen = true;
+      this._lastHref = window.location.href;
       const theme = detectTheme();
       if (this.homeRoot) {
         this.homeRoot.setAttribute("data-theme", theme);
@@ -2814,6 +2903,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.updateHomeBrandUi();
       this.syncLayout();
       this.renderHomeBoard();
+      this.renderBoardToast();
       this.refreshBoard({ background: Boolean(this.state.board), force: true });
     }
 
@@ -3117,6 +3207,28 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       return Boolean(this.state.homeOpen);
     }
 
+    renderBoardToast() {
+      if (!this.homeToastSlot) return;
+      this.homeToastSlot.textContent = "";
+      const toast = this.state.boardToast;
+      if (!toast) return;
+      this.homeToastSlot.appendChild(
+        el(
+          "div",
+          {
+            class: toast.kind === "error" ? "mx-board-toast error" : "mx-board-toast",
+            role: "status",
+          },
+          el("span", null, toast.text),
+          btn("×", {
+            variant: "sm ghost",
+            "aria-label": "Dismiss",
+            onClick: () => this.setBoardToast(null, null),
+          }),
+        ),
+      );
+    }
+
     setBoardToast(kind, text) {
       if (this._boardToastTimer) {
         window.clearTimeout(this._boardToastTimer);
@@ -3127,15 +3239,35 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this._boardToastTimer = window.setTimeout(() => {
           this._boardToastTimer = null;
           this.state.boardToast = null;
-          if (this.isHomeActive()) this.renderHomeBoard();
+          this.renderBoardToast();
         }, 4200);
       }
-      if (this.isHomeActive()) this.renderHomeBoard();
+      this.renderBoardToast();
     }
 
     isTypingBoardReply() {
       const activeEl = this.homeShadow && this.homeShadow.activeElement;
       return Boolean(activeEl && activeEl.classList && activeEl.classList.contains("mx-board-reply-input"));
+    }
+
+    boardHeaderSubtitle() {
+      const machineName = (this.state.board && this.state.board.machine_name) || "This machine";
+      const updatedAgo = this.state.boardFetchedAt ? formatRelativeTime(this.state.boardFetchedAt) : "";
+      return [machineName, updatedAgo].filter(Boolean).join(" · ");
+    }
+
+    syncBoardChromeMeta() {
+      if (this._boardRefreshBtn) {
+        this._boardRefreshBtn.disabled = Boolean(this.state.boardLoading);
+        this._boardRefreshBtn.textContent = this.state.boardLoading ? "Refreshing…" : "Refresh";
+      }
+      if (this.homeStage) {
+        const subText = this.boardHeaderSubtitle();
+        for (const subEl of this.homeStage.querySelectorAll("[data-board-sub]")) {
+          subEl.textContent = subText;
+          subEl.classList.toggle("mx-hidden", !subText);
+        }
+      }
     }
 
     async refreshBoard(opts = {}) {
@@ -3144,36 +3276,57 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       const force = Boolean(opts && opts.force);
       if (this._boardInFlight && !force) return this._boardInFlight;
 
+      const reqSeq = ++this._boardReqSeq;
       this.state.boardLoading = true;
-      if (!background && !silent && this.isHomeActive()) this.renderHomeBoard();
+      if (!this.state.board && !background && !silent && this.isHomeActive()) {
+        this.renderHomeBoard();
+      } else if (this.isHomeActive()) {
+        this.syncBoardChromeMeta();
+      }
 
       const promise = (async () => {
         try {
           const data = await client.getBoard();
-          const serialized = safeSerialize(data);
-          const changed = serialized !== this._boardSerialized || !this.state.board;
-          this._boardSerialized = serialized;
+          if (reqSeq !== this._boardReqSeq) return null;
+
+          const fingerprint = boardSemanticFingerprint(data);
+          const hadError = Boolean(this.state.boardError);
+          const changed = fingerprint !== this._boardSerialized || !this.state.board;
           this.state.board = data;
           this.state.boardError = null;
           this.state.boardFetchedAt = Date.now();
+          this.state.boardLoading = false;
           this.updateHomeBrandUi();
 
-          if (this.isHomeActive() && (!this.isTypingBoardReply() || force || !background) && (changed || !background)) {
-            this.renderHomeBoard();
+          if (this.isHomeActive()) {
+            const canRenderCanvas = !this.isTypingBoardReply() || force || !background;
+            if (canRenderCanvas && (changed || hadError || !this._boardHasRendered)) {
+              this._boardSerialized = fingerprint;
+              this.renderHomeBoard();
+            } else {
+              if (!changed) this._boardSerialized = fingerprint;
+              this.syncBoardChromeMeta();
+            }
+          } else {
+            this._boardSerialized = fingerprint;
           }
           return data;
         } catch (err) {
+          if (reqSeq !== this._boardReqSeq) return null;
+          this.state.boardLoading = false;
           const msg = (err && err.message) || "Couldn't load Work Board.";
           if (!silent) {
             this.state.boardError = msg;
             if (this.isHomeActive()) this.renderHomeBoard();
+          } else if (this.isHomeActive()) {
+            this.syncBoardChromeMeta();
           }
           return null;
         } finally {
-          this.state.boardLoading = false;
-          if (this._boardInFlight === promise) this._boardInFlight = null;
-          if (!silent && this.isHomeActive() && !this.isTypingBoardReply()) {
-            this.renderHomeBoard();
+          if (reqSeq === this._boardReqSeq) {
+            this.state.boardLoading = false;
+            if (this._boardInFlight === promise) this._boardInFlight = null;
+            if (this.isHomeActive()) this.syncBoardChromeMeta();
           }
         }
       })();
@@ -3186,28 +3339,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       const target = buildRouterThreadTarget(envId, threadId, this.routerContext());
       if (!target) return false;
       this.closeHome();
-      try {
-        if (target.mode === "hash") {
-          if (window.location.hash === target.hash) {
-            window.dispatchEvent(new PopStateEvent("popstate"));
-          } else {
-            window.location.hash = target.hash;
-          }
-          this._lastHref = window.location.href;
-          return true;
-        }
-        window.history.pushState({}, "", target.path);
-        window.dispatchEvent(new PopStateEvent("popstate"));
-        this._lastHref = window.location.href;
-        return true;
-      } catch {
-        try {
-          window.location.assign(target.href);
-          return true;
-        } catch {
-          return false;
-        }
-      }
+      return this.navigateSpaPath(target.path);
     }
 
     async submitNeedAction(need, rawText) {
@@ -3218,7 +3350,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         return;
       }
       this.state.boardBusyNeedId = need.id;
-      this.state.boardToast = null;
+      this.setBoardToast(null, null);
       if (this.isHomeActive()) this.renderHomeBoard();
       try {
         const res = await client.runBoardAction(action);
@@ -3238,6 +3370,37 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       }
     }
 
+    clearPreviewGrantErrors(retryMounted = false) {
+      const cleared = new Set();
+      for (const [key, entry] of this._previewGrants.entries()) {
+        if (entry && entry.status === "error") {
+          this._previewGrants.delete(key);
+          cleared.add(key);
+        }
+      }
+      if (retryMounted && cleared.size > 0 && this.homeCanvas) {
+        for (const wrap of this.homeCanvas.querySelectorAll(".mx-render-preview")) {
+          const id = wrap.getAttribute("data-preview-id");
+          if (!id || !cleared.has(id) || !wrap._mxPreview) continue;
+          this.ensurePreviewGrant(wrap._mxPreview);
+          this.hydratePreviewEmbeds(id);
+        }
+      }
+    }
+
+    retryPreviewGrant(preview) {
+      if (!preview || !preview.attachment_id) return;
+      const key = preview.attachment_id;
+      this._previewGrants.delete(key);
+      const grant = this.ensurePreviewGrant(preview);
+      this.hydratePreviewEmbeds(key);
+      if (this.state.lightbox && this.state.lightbox.preview && this.state.lightbox.preview.attachment_id === key) {
+        this.state.lightbox.resolvedUrl = grant && grant.status === "ready" ? grant.url : "";
+        this.state.lightbox.error = grant && grant.status === "error" ? grant.error : "";
+        this.renderLightbox();
+      }
+    }
+
     ensurePreviewGrant(preview) {
       if (!preview || !preview.attachment_id) return null;
       const key = preview.attachment_id;
@@ -3246,16 +3409,26 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       if (existing) {
         if (existing.status === "loading") return existing;
         if (existing.status === "ready" && now < existing.expiresAt - 30_000) return existing;
+        if (existing.status === "error" && now < Number(existing.failedAt || 0) + PREVIEW_ERROR_BACKOFF_MS) {
+          return existing;
+        }
       }
 
       const candidates = previewFileCandidates(preview);
       if (!candidates.length) {
-        const bad = { status: "error", error: "Unsupported preview format." };
+        const bad = {
+          status: "error",
+          url: "",
+          file: "",
+          expiresAt: 0,
+          failedAt: now,
+          error: "Unsupported preview format.",
+        };
         this._previewGrants.set(key, bad);
         return bad;
       }
 
-      const entry = { status: "loading", url: "", file: candidates[0], expiresAt: 0, error: "" };
+      const entry = { status: "loading", url: "", file: candidates[0], expiresAt: 0, failedAt: 0, error: "" };
       this._previewGrants.set(key, entry);
 
       (async () => {
@@ -3274,25 +3447,35 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
               url: resolvedUrl,
               file,
               expiresAt: Date.now() + ttlMs,
+              failedAt: 0,
               error: "",
             });
             if (this.state.lightbox && this.state.lightbox.preview && this.state.lightbox.preview.attachment_id === key) {
               this.state.lightbox.resolvedUrl = resolvedUrl;
+              this.state.lightbox.error = "";
               this.renderLightbox();
             }
-            if (this.isHomeActive()) this.renderHomeBoard();
+            if (this.isHomeActive()) this.hydratePreviewEmbeds(key);
             return;
           } catch (err) {
             lastErr = (err && err.message) || lastErr;
             if (err && err.status && err.status !== 404) break;
           }
         }
-        this._previewGrants.set(key, { status: "error", url: "", file: candidates[0], expiresAt: 0, error: lastErr });
+        this._previewGrants.set(key, {
+          status: "error",
+          url: "",
+          file: candidates[0],
+          expiresAt: 0,
+          failedAt: Date.now(),
+          error: lastErr,
+        });
         if (this.state.lightbox && this.state.lightbox.preview && this.state.lightbox.preview.attachment_id === key) {
+          this.state.lightbox.resolvedUrl = "";
           this.state.lightbox.error = lastErr;
           this.renderLightbox();
         }
-        if (this.isHomeActive()) this.renderHomeBoard();
+        if (this.isHomeActive()) this.hydratePreviewEmbeds(key);
       })();
 
       return entry;
@@ -3343,7 +3526,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
               referrerpolicy: "no-referrer",
             });
       } else if (lb.error) {
-        contentNode = emptyBox(lb.error);
+        contentNode = emptyBox(
+          el("div", { style: { marginBottom: "8px" } }, lb.error),
+          btn("Retry", { variant: "sm", onClick: () => this.retryPreviewGrant(lb.preview) }),
+        );
       } else {
         contentNode = emptyBox("Loading sandboxed preview…");
       }
@@ -3392,17 +3578,13 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       );
     }
 
-    renderPreviewEmbed(preview, { contextLabel = "", need = null } = {}) {
-      const grant = this.ensurePreviewGrant(preview);
+    buildPreviewBodyNode(preview, grant, { contextLabel = "", need = null } = {}) {
       const isHtml = String(preview.kind || "") === "html_render";
       const title = preview.title || (isHtml ? "HTML preview" : "Image preview");
-      const label = isHtml ? `HTML Render · ${title}` : `Image · ${title}`;
-
-      let bodyNode;
       if (grant && grant.status === "ready" && grant.url) {
         if (isHtml) {
           const h = Math.min(Math.max(Number(preview.height || 180), 140), 250);
-          bodyNode = el("iframe", {
+          return el("iframe", {
             class: "mx-preview-frame",
             sandbox: "allow-scripts allow-forms",
             referrerpolicy: "no-referrer",
@@ -3411,23 +3593,58 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             src: grant.url,
             style: { height: `${h}px` },
           });
-        } else {
-          bodyNode = el("img", {
-            class: "mx-preview-img",
-            src: grant.url,
-            alt: title,
-            loading: "lazy",
-            referrerpolicy: "no-referrer",
-            onClick: () => this.openLightbox(preview, { contextLabel, need }),
-          });
         }
-      } else if (grant && grant.status === "error") {
-        bodyNode = el("div", { class: "mx-preview-placeholder" }, grant.error || "Preview unavailable.");
-      } else {
-        bodyNode = el("div", { class: "mx-preview-placeholder" }, "Loading preview…");
+        return el("img", {
+          class: "mx-preview-img",
+          src: grant.url,
+          alt: title,
+          loading: "lazy",
+          referrerpolicy: "no-referrer",
+          onClick: () => this.openLightbox(preview, { contextLabel, need }),
+        });
       }
+      if (grant && grant.status === "error") {
+        return el(
+          "div",
+          { class: "mx-preview-placeholder" },
+          el("span", null, grant.error || "Preview unavailable."),
+          btn("Retry", {
+            variant: "sm",
+            "data-preview-retry": preview.attachment_id,
+            onClick: (e) => {
+              e.stopPropagation();
+              this.retryPreviewGrant(preview);
+            },
+          }),
+        );
+      }
+      return el("div", { class: "mx-preview-placeholder" }, "Loading preview…");
+    }
 
-      return el(
+    hydratePreviewEmbeds(attachmentId) {
+      if (!this.homeCanvas || !attachmentId) return;
+      const grant = this._previewGrants.get(attachmentId);
+      const nextState = grant ? `${grant.status}:${grant.url || grant.error || ""}` : "none";
+      for (const wrap of this.homeCanvas.querySelectorAll(".mx-render-preview")) {
+        if (wrap.getAttribute("data-preview-id") !== attachmentId) continue;
+        if (wrap._mxPreviewState === nextState) continue;
+        const bodyWrap = wrap.querySelector(".mx-render-body");
+        if (!bodyWrap || !wrap._mxPreview) continue;
+        wrap._mxPreviewState = nextState;
+        bodyWrap.textContent = "";
+        bodyWrap.appendChild(this.buildPreviewBodyNode(wrap._mxPreview, grant, wrap._mxPreviewMeta || {}));
+      }
+    }
+
+    renderPreviewEmbed(preview, { contextLabel = "", need = null } = {}) {
+      const grant = this.ensurePreviewGrant(preview);
+      const isHtml = String(preview.kind || "") === "html_render";
+      const title = preview.title || (isHtml ? "HTML preview" : "Image preview");
+      const label = isHtml ? `HTML Render · ${title}` : `Image · ${title}`;
+      const meta = { contextLabel, need };
+      const bodyWrap = el("div", { class: "mx-render-body" }, this.buildPreviewBodyNode(preview, grant, meta));
+
+      const wrap = el(
         "div", { class: "mx-render-preview", "data-preview-id": preview.attachment_id },
         el(
           "div", { class: "mx-render-bar" },
@@ -3437,13 +3654,29 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             {
               type: "button",
               class: "mx-render-expand",
-              onClick: () => this.openLightbox(preview, { contextLabel, need }),
+              onClick: () => this.openLightbox(preview, meta),
             },
             "Expand ⤢",
           ),
         ),
-        bodyNode,
+        bodyWrap,
       );
+      wrap._mxPreview = preview;
+      wrap._mxPreviewMeta = meta;
+      wrap._mxPreviewState = grant ? `${grant.status}:${grant.url || grant.error || ""}` : "none";
+      return wrap;
+    }
+
+    findActiveNeedChoiceButton(digit) {
+      if (!this.homeCanvas) return null;
+      const activeEl = this.homeShadow && this.homeShadow.activeElement;
+      const focusedCard =
+        activeEl && typeof activeEl.closest === "function"
+          ? activeEl.closest(".mx-need-card")
+          : null;
+      const card = focusedCard || this.homeCanvas.querySelector(".mx-need-card");
+      if (!card) return null;
+      return card.querySelector(`button[data-choice-idx="${digit}"]`);
     }
 
     renderNeedCard(need, fallbackEnvId) {
@@ -3490,6 +3723,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
                   [el("span", { class: "mx-kbd", "aria-hidden": "true" }, String(idx + 1)), el("span", null, choice)],
                   {
                     variant: idx === 0 ? "primary" : "",
+                    "data-choice-idx": String(idx + 1),
                     disabled: anyBusy,
                     onClick: () => this.submitNeedAction(need, choice),
                   },
@@ -3632,6 +3866,49 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       return section;
     }
 
+    buildWorkstreamDetailNode(item) {
+      const threadPath = buildThreadPath(item.environmentId, item.threadId);
+      const metaTokens = [];
+      if (item.id) metaTokens.push(item.id);
+      if (item.projectTitle) metaTokens.push(item.projectTitle);
+      if (item.branch) metaTokens.push(item.branch);
+      if (item.pr && item.pr.number) {
+        const ciTxt = checksStateLabel(item.pr.checks_state);
+        metaTokens.push(ciTxt ? `PR #${item.pr.number} (${ciTxt})` : `PR #${item.pr.number}`);
+      }
+      if (item.verification) metaTokens.push(item.verification);
+      if (item.reviewStatus) metaTokens.push(item.reviewStatus);
+
+      const detailParts = [];
+      if (metaTokens.length) {
+        detailParts.push(el("div", { class: "mx-ws-detail-meta" }, metaTokens.join(" · ")));
+      }
+      if (item.snippet) {
+        detailParts.push(el("div", { class: "mx-ws-detail-snippet" }, item.snippet));
+      }
+      if (item.previews && item.previews.length > 0) {
+        detailParts.push(this.renderPreviewEmbed(item.previews[0], { contextLabel: `${item.projectTitle} · ${item.title}` }));
+      }
+      const actionBtns = [];
+      if (threadPath) {
+        actionBtns.push(
+          btn("Open thread ↗", { variant: "sm", onClick: () => this.jumpToThread(item.environmentId, item.threadId) }),
+        );
+      }
+      if (item.pr && item.pr.url) {
+        actionBtns.push(
+          btn(item.pr.number ? `View PR #${item.pr.number} ↗` : "View PR ↗", {
+            variant: "sm ghost",
+            onClick: () => window.open(item.pr.url, "_blank", "noopener,noreferrer"),
+          }),
+        );
+      }
+      if (actionBtns.length) {
+        detailParts.push(el("div", { class: "mx-ws-detail-actions" }, ...actionBtns));
+      }
+      return el("div", { class: "mx-ws-detail" }, ...detailParts);
+    }
+
     renderWorkPhaseSection({ label, ledClass, items, rightNote = "", showProjectPrefix = false, phaseKind = "working" }) {
       if (!items.length) return null;
       const rows = items.map((item) => {
@@ -3703,75 +3980,38 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           }
         }
 
-        const threadPath = buildThreadPath(item.environmentId, item.threadId);
-        let detailNode = null;
-        if (expanded) {
-          const metaTokens = [];
-          if (item.id) metaTokens.push(item.id);
-          if (item.projectTitle) metaTokens.push(item.projectTitle);
-          if (item.branch) metaTokens.push(item.branch);
-          if (item.pr && item.pr.number) {
-            const ciTxt = checksStateLabel(item.pr.checks_state);
-            metaTokens.push(ciTxt ? `PR #${item.pr.number} (${ciTxt})` : `PR #${item.pr.number}`);
-          }
-          if (item.verification) metaTokens.push(item.verification);
-          if (item.reviewStatus) metaTokens.push(item.reviewStatus);
-
-          const detailParts = [];
-          if (metaTokens.length) {
-            detailParts.push(el("div", { class: "mx-ws-detail-meta" }, metaTokens.join(" · ")));
-          }
-          if (item.snippet) {
-            detailParts.push(el("div", { class: "mx-ws-detail-snippet" }, item.snippet));
-          }
-          if (item.previews && item.previews.length > 0) {
-            detailParts.push(this.renderPreviewEmbed(item.previews[0], { contextLabel: `${item.projectTitle} · ${item.title}` }));
-          }
-          const actionBtns = [];
-          if (threadPath) {
-            actionBtns.push(
-              btn("Open thread ↗", { variant: "sm", onClick: () => this.jumpToThread(item.environmentId, item.threadId) }),
-            );
-          }
-          if (item.pr && item.pr.url) {
-            actionBtns.push(
-              btn(item.pr.number ? `View PR #${item.pr.number} ↗` : "View PR ↗", {
-                variant: "sm ghost",
-                onClick: () => window.open(item.pr.url, "_blank", "noopener,noreferrer"),
-              }),
-            );
-          }
-          if (actionBtns.length) {
-            detailParts.push(el("div", { class: "mx-ws-detail-actions" }, ...actionBtns));
-          }
-          detailNode = el("div", { class: "mx-ws-detail" }, ...detailParts);
-        }
-
-        return el(
-          "div",
-          { class: expanded ? "mx-ws-row-wrap open" : "mx-ws-row-wrap", "data-ws-key": item.key },
-          el(
-            "button",
-            {
-              type: "button",
-              class: rowCls,
-              "aria-expanded": expanded ? "true" : "false",
-              onClick: () => {
-                if (this.state.boardExpandedRows.has(item.key)) this.state.boardExpandedRows.delete(item.key);
-                else this.state.boardExpandedRows.add(item.key);
-                this.renderHomeBoard();
-              },
+        const rowWrap = el("div", { class: expanded ? "mx-ws-row-wrap open" : "mx-ws-row-wrap", "data-ws-key": item.key });
+        const rowBtn = el(
+          "button",
+          {
+            type: "button",
+            class: rowCls,
+            "aria-expanded": expanded ? "true" : "false",
+            onClick: () => {
+              const willExpand = !this.state.boardExpandedRows.has(item.key);
+              if (willExpand) this.state.boardExpandedRows.add(item.key);
+              else this.state.boardExpandedRows.delete(item.key);
+              rowWrap.classList.toggle("open", willExpand);
+              rowBtn.setAttribute("aria-expanded", willExpand ? "true" : "false");
+              const existingDetail = rowWrap.querySelector(".mx-ws-detail");
+              if (willExpand && !existingDetail) {
+                rowWrap.appendChild(this.buildWorkstreamDetailNode(item));
+              } else if (!willExpand && existingDetail) {
+                existingDetail.remove();
+              }
             },
-            el("span", { class: `mx-b-led ${rowLed}` }),
-            el(
-              "span", { class: "mx-ws-main" },
-              showProjectPrefix && item.projectTitle ? el("span", { class: "mx-ws-proj" }, `${item.projectTitle} ·`) : null,
-              el("span", { class: "mx-ws-title" }, item.title),
-            ),
-            el("span", { class: "mx-ws-right" }, ...rightItems),
+          },
+          el("span", { class: `mx-b-led ${rowLed}` }),
+          el(
+            "span", { class: "mx-ws-main" },
+            showProjectPrefix && item.projectTitle ? el("span", { class: "mx-ws-proj" }, `${item.projectTitle} ·`) : null,
+            el("span", { class: "mx-ws-title" }, item.title),
           ),
-          detailNode,
+          el("span", { class: "mx-ws-right" }, ...rightItems),
         );
+        rowWrap.appendChild(rowBtn);
+        if (expanded) rowWrap.appendChild(this.buildWorkstreamDetailNode(item));
+        return rowWrap;
       });
 
       return el(
@@ -3785,9 +4025,33 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       );
     }
 
+    buildDoneListNode(doneItems) {
+      return el(
+        "div", { class: "mx-done-list" },
+        doneItems.map((d) => {
+          const age = formatRelativeTime(d.completedAt);
+          const titleText = d.projectTitle ? `${d.projectTitle} · ${d.title}` : d.title;
+          return el(
+            "div", { class: "mx-done-row" },
+            el("span", { class: "mx-done-ck", "aria-hidden": "true" }, "✓"),
+            el("span", { class: "mx-done-title", title: titleText }, titleText),
+            d.prUrl && d.prOrCommit
+              ? el("a", { class: "mx-done-link", href: d.prUrl, target: "_blank", rel: "noopener noreferrer" }, d.prOrCommit)
+              : d.prOrCommit
+                ? el("span", { class: "mx-meta-mono" }, d.prOrCommit)
+                : null,
+            age ? el("span", { class: "mx-done-age" }, age) : null,
+          );
+        }),
+      );
+    }
+
     renderDoneSection(doneItems) {
       if (!doneItems.length) return null;
       const open = Boolean(this.state.boardDoneOpen);
+      const arrowSpan = el("span", { "aria-hidden": "true" }, open ? "▾" : "▸");
+      let listNode = open ? this.buildDoneListNode(doneItems) : null;
+      const section = el("section", { class: "mx-quiet-sheet", "data-phase": "done" });
       const toggle = el(
         "button",
         {
@@ -3795,37 +4059,27 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           class: "mx-quiet-toggle",
           "aria-expanded": open ? "true" : "false",
           onClick: () => {
-            this.state.boardDoneOpen = !this.state.boardDoneOpen;
-            this.renderHomeBoard();
+            const nextOpen = !this.state.boardDoneOpen;
+            this.state.boardDoneOpen = nextOpen;
+            toggle.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+            arrowSpan.textContent = nextOpen ? "▾" : "▸";
+            if (nextOpen) {
+              if (!listNode) {
+                listNode = this.buildDoneListNode(doneItems);
+                section.appendChild(listNode);
+              }
+            } else if (listNode) {
+              listNode.remove();
+              listNode = null;
+            }
           },
         },
         el("span", null, `Done (recent) · ${doneItems.length}`),
-        el("span", { "aria-hidden": "true" }, open ? "▾" : "▸"),
+        arrowSpan,
       );
 
-      let list = null;
-      if (open) {
-        list = el(
-          "div", { class: "mx-done-list" },
-          doneItems.map((d) => {
-            const age = formatRelativeTime(d.completedAt);
-            const titleText = d.projectTitle ? `${d.projectTitle} · ${d.title}` : d.title;
-            return el(
-              "div", { class: "mx-done-row" },
-              el("span", { class: "mx-done-ck", "aria-hidden": "true" }, "✓"),
-              el("span", { class: "mx-done-title", title: titleText }, titleText),
-              d.prUrl && d.prOrCommit
-                ? el("a", { class: "mx-done-link", href: d.prUrl, target: "_blank", rel: "noopener noreferrer" }, d.prOrCommit)
-                : d.prOrCommit
-                  ? el("span", { class: "mx-meta-mono" }, d.prOrCommit)
-                  : null,
-              age ? el("span", { class: "mx-done-age" }, age) : null,
-            );
-          }),
-        );
-      }
-
-      return el("section", { class: "mx-quiet-sheet", "data-phase": "done" }, toggle, list);
+      section.append(toggle, listNode);
+      return section;
     }
 
     renderHomeBoard() {
@@ -3833,6 +4087,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       const prevScroll = this.homeScroll.scrollTop;
       const board = this.state.board;
       const err = this.state.boardError;
+      this._boardHasRendered = true;
+      if (board) this._boardSerialized = boardSemanticFingerprint(board);
 
       let model = groupBoardWork(board || {}, { projectFilter: this.state.boardFilter });
       if (
@@ -3843,8 +4099,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         model = groupBoardWork(board || {}, { projectFilter: "all" });
       }
 
-      const updatedAgo = this.state.boardFetchedAt ? formatRelativeTime(this.state.boardFetchedAt) : "";
-      const headSub = [model.machineName, updatedAgo].filter(Boolean).join(" · ");
+      const headSub = this.boardHeaderSubtitle();
 
       const makeFilterBar = () => {
         if (model.projectFilters.length <= 1) return null;
@@ -3869,22 +4124,30 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       const compactHeader = Boolean(this._homeCompactHeader);
       const filterBar = makeFilterBar();
 
+      this._boardRefreshBtn = btn(this.state.boardLoading ? "Refreshing…" : "Refresh", {
+        variant: "sm",
+        "data-board-refresh": "true",
+        disabled: this.state.boardLoading,
+        onClick: () => {
+          this.clearPreviewGrantErrors(true);
+          this.refreshBoard({ background: true, force: true });
+        },
+      });
+
       this.homeTopbar.textContent = "";
       this.homeTopbar.append(
         el(
           "div", { class: "mx-board-title-wrap" },
           el("span", { class: "mx-board-dash", "aria-hidden": "true" }),
           el("span", { class: "mx-board-title" }, "Home"),
-          !compactHeader && headSub ? el("span", { class: "mx-board-sub" }, headSub) : null,
+          !compactHeader
+            ? el("span", { class: headSub ? "mx-board-sub" : "mx-board-sub mx-hidden", "data-board-sub": "true" }, headSub)
+            : null,
         ),
         el(
           "div", { class: "mx-board-controls" },
           !compactHeader ? filterBar : null,
-          btn(this.state.boardLoading ? "Refreshing…" : "Refresh", {
-            variant: "sm",
-            disabled: this.state.boardLoading,
-            onClick: () => this.refreshBoard({ background: true, force: true }),
-          }),
+          this._boardRefreshBtn,
           btn("+ New chat", {
             variant: "sm primary",
             "data-action": "new-chat",
@@ -3900,7 +4163,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.homeCanvas.appendChild(
           el(
             "div", { class: "mx-canvas-filter-row" },
-            headSub ? el("span", { class: "mx-board-sub" }, headSub) : null,
+            el("span", { class: headSub ? "mx-board-sub" : "mx-board-sub mx-hidden", "data-board-sub": "true" }, headSub),
             filterBar,
           ),
         );
@@ -3917,7 +4180,13 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           el(
             "div", { class: "mx-calm-banner" },
             el("div", { class: "mx-calm-left" }, el("span", { class: "mx-b-led err" }), el("span", null, err)),
-            btn("Retry", { variant: "sm", onClick: () => this.refreshBoard({ background: false, force: true }) }),
+            btn("Retry", {
+              variant: "sm",
+              onClick: () => {
+                this.clearPreviewGrantErrors(true);
+                this.refreshBoard({ background: false, force: true });
+              },
+            }),
           ),
         );
         this.homeScroll.scrollTop = prevScroll;
@@ -3929,7 +4198,13 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           el(
             "div", { class: "mx-readonly-note" },
             el("span", null, `Showing last snapshot — ${err}`),
-            btn("Retry", { variant: "sm", onClick: () => this.refreshBoard({ background: true, force: true }) }),
+            btn("Retry", {
+              variant: "sm",
+              onClick: () => {
+                this.clearPreviewGrantErrors(true);
+                this.refreshBoard({ background: true, force: true });
+              },
+            }),
           ),
         );
       }
@@ -3968,24 +4243,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         for (const s of sections) this.homeCanvas.appendChild(s);
       } else if (model.waitingOnYou.length === 0) {
         this.homeCanvas.appendChild(emptyBox("No active threads or workstreams reported on this machine yet."));
-      }
-
-      if (this.state.boardToast) {
-        this.homeCanvas.appendChild(
-          el(
-            "div",
-            {
-              class: this.state.boardToast.kind === "error" ? "mx-board-toast error" : "mx-board-toast",
-              role: "status",
-            },
-            el("span", null, this.state.boardToast.text),
-            btn("×", {
-              variant: "sm ghost",
-              "aria-label": "Dismiss",
-              onClick: () => this.setBoardToast(null, null),
-            }),
-          ),
-        );
       }
 
       this.homeScroll.scrollTop = prevScroll;

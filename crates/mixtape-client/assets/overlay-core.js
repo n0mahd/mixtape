@@ -816,14 +816,18 @@ export function previewFileName(preview) {
   return previewFileCandidates(preview)[0] || "";
 }
 
+const PREVIEW_GRANT_PATH_RE =
+  /^\/__mixtape__\/board-preview\/~[0-9]+\.[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\.(?:html|png|jpe?g|webp)$/;
+
 /**
- * Extracts the loopback origin (e.g. `http://127.0.0.1:47391`) from an overlay API base URL.
+ * Extracts the HTTP(S) loopback origin (e.g. `http://127.0.0.1:47391`) from an overlay API base URL.
  */
 export function resolvePreviewOrigin(apiBaseUrl) {
   if (!apiBaseUrl || typeof apiBaseUrl !== "string") return "";
   try {
     const parts = parseUrlParts(apiBaseUrl.trim());
-    return parts && parts.origin ? parts.origin : "";
+    const origin = parts && typeof parts.origin === "string" ? parts.origin : "";
+    return origin.startsWith("http://") || origin.startsWith("https://") ? origin : "";
   } catch {
     return "";
   }
@@ -836,12 +840,7 @@ export function resolvePreviewOrigin(apiBaseUrl) {
 export function buildPreviewGrantUrl(apiBaseUrl, grantPath) {
   if (typeof grantPath !== "string") return "";
   const trimmed = grantPath.trim();
-  if (
-    !trimmed.startsWith("/__mixtape__/board-preview/~") ||
-    trimmed.includes("..") ||
-    trimmed.includes("\\") ||
-    /[\s"'<>]/.test(trimmed)
-  ) {
+  if (!PREVIEW_GRANT_PATH_RE.test(trimmed)) {
     return "";
   }
   const origin = resolvePreviewOrigin(apiBaseUrl);
@@ -988,12 +987,14 @@ function projectMatchesFilter(project, filterKey) {
   );
 }
 
-function findMatchingThread(ws, threads) {
+export function findMatchingThread(ws, threads) {
   if (!ws || !Array.isArray(threads) || !threads.length) return null;
   const ref = String(ws.thread_ref || "").trim();
   if (ref) {
-    const byId = threads.find((t) => t.thread_id === ref || t.thread_id.startsWith(ref));
-    if (byId) return byId;
+    const exact = threads.find((t) => t && t.thread_id === ref);
+    if (exact) return exact;
+    const byPrefix = threads.find((t) => t && typeof t.thread_id === "string" && t.thread_id.startsWith(ref));
+    if (byPrefix) return byPrefix;
   }
   const branch = String(ws.branch || "").trim();
   if (branch) {
@@ -1101,6 +1102,13 @@ export function groupBoardWork(board, { projectFilter = "all" } = {}) {
     if (t && t.thread_id) threadById.set(t.thread_id, t);
   }
 
+  const selectedProj =
+    filterKey === "all"
+      ? null
+      : projectsList.find((p) => projectMatchesFilter(p, filterKey)) || null;
+  const selectedProjTitleKey = selectedProj ? normalizeFilterKey(selectedProj.title) : "";
+  const selectedProjRepoKey = selectedProj ? normalizeFilterKey(selectedProj.repo_name) : "";
+
   const allNeeds = sortBoardNeeds(safe.waiting_on_you);
   const waitingOnYou =
     filterKey === "all"
@@ -1108,8 +1116,10 @@ export function groupBoardWork(board, { projectFilter = "all" } = {}) {
       : allNeeds.filter((n) => {
           const t = n && n.thread_id ? threadById.get(n.thread_id) : null;
           const p = t ? projectById.get(t.project_id) : null;
+          const needProjKey = normalizeFilterKey(n && n.project_title);
           return (
-            normalizeFilterKey(n && n.project_title) === filterKey ||
+            needProjKey === filterKey ||
+            (needProjKey && (needProjKey === selectedProjTitleKey || needProjKey === selectedProjRepoKey)) ||
             projectMatchesFilter(p, filterKey)
           );
         });

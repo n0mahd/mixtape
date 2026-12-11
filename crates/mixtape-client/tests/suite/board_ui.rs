@@ -6,6 +6,7 @@ use std::process::Command;
 
 const OVERLAY_CORE_JS: &str = include_str!("../../assets/overlay-core.js");
 const T3_OVERLAY_JS: &str = include_str!("../../assets/t3-overlay/overlay.js");
+const BOARD_UI_RS: &str = include_str!("board_ui.rs");
 
 fn repo_asset_path(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -46,8 +47,10 @@ fn overlay_core_stays_quickjs_safe_and_dom_free() {
         "export function groupBoardWork(",
         "export function isWorkstreamDone(",
         "export function formatRelativeTime(",
+        "export function resolvePreviewOrigin(",
         "export function buildPreviewGrantUrl(",
         "export function buildNeedAction(",
+        "export function findMatchingThread(",
     ] {
         assert!(
             OVERLAY_CORE_JS.contains(required),
@@ -97,11 +100,35 @@ fn t3_overlay_js_enforces_zero_inner_html_and_strict_iframe_sandbox() {
         "mx-home-stage",
         "mx-lightbox",
         "toggleHome()",
+        "_boardReqSeq",
+        "failedAt",
+        "PREVIEW_ERROR_BACKOFF_MS",
+        "isEditableEvent",
+        "e.defaultPrevented",
+        "hydratePreviewEmbeds",
+        "homeToastSlot",
+        "findActiveNeedChoiceButton",
+        "clearPreviewGrantErrors",
     ] {
         assert!(
             T3_OVERLAY_JS.contains(required),
             "t3-overlay/overlay.js missing expected Work Board UI feature `{required}`"
         );
+    }
+
+    // Ensure no personal project names leak into overlay assets or test fixtures.
+    for forbidden_parts in [["alf", "layla"], ["iyf", "quran"]] {
+        let needle = forbidden_parts.join("-");
+        for (label, haystack) in [
+            ("overlay-core.js", OVERLAY_CORE_JS),
+            ("t3-overlay/overlay.js", T3_OVERLAY_JS),
+            ("board_ui.rs", BOARD_UI_RS),
+        ] {
+            assert!(
+                !haystack.to_ascii_lowercase().contains(&needle),
+                "{label} must never contain personal project name `{needle}`"
+            );
+        }
     }
 }
 
@@ -308,11 +335,29 @@ assert.deepEqual(
   [],
 );
 assert.equal(
+  core.resolvePreviewOrigin("http://127.0.0.1:47391/__mixtape__/api"),
+  "http://127.0.0.1:47391",
+);
+assert.equal(
+  core.resolvePreviewOrigin("https://localhost:8443/__mixtape__/api"),
+  "https://localhost:8443",
+);
+assert.equal(core.resolvePreviewOrigin("javascript:foo"), "");
+assert.equal(core.resolvePreviewOrigin("data:text/html,hi"), "");
+assert.equal(core.resolvePreviewOrigin("file:///etc/passwd"), "");
+assert.equal(
   core.buildPreviewGrantUrl(
     "http://127.0.0.1:47391/__mixtape__/api",
     "/__mixtape__/board-preview/~1700000300.abc/att_01.html",
   ),
   "http://127.0.0.1:47391/__mixtape__/board-preview/~1700000300.abc/att_01.html",
+);
+assert.equal(
+  core.buildPreviewGrantUrl(
+    "http://127.0.0.1:47391/__mixtape__/api",
+    "/__mixtape__/board-preview/~1700000300.abc_123/img-9.webp",
+  ),
+  "http://127.0.0.1:47391/__mixtape__/board-preview/~1700000300.abc_123/img-9.webp",
 );
 assert.equal(
   core.buildPreviewGrantUrl("http://127.0.0.1:47391/__mixtape__/api", "https://evil.test/x"),
@@ -322,6 +367,42 @@ assert.equal(
   core.buildPreviewGrantUrl("http://127.0.0.1:47391/__mixtape__/api", "/__mixtape__/board-preview/~1.s/../secret"),
   "",
 );
+assert.equal(
+  core.buildPreviewGrantUrl("http://127.0.0.1:47391/__mixtape__/api", "/__mixtape__/board-preview/~1.s/att_01.svg"),
+  "",
+);
+assert.equal(
+  core.buildPreviewGrantUrl("http://127.0.0.1:47391/__mixtape__/api", "/__mixtape__/board-preview/~notnum.sig/att_01.html"),
+  "",
+);
+assert.equal(
+  core.buildPreviewGrantUrl("http://127.0.0.1:47391/__mixtape__/api", "/__mixtape__/board-preview/~1.sig/att_01.html?x=1"),
+  "",
+);
+assert.equal(
+  core.buildPreviewGrantUrl("javascript:foo", "/__mixtape__/board-preview/~1700000300.abc/att_01.html"),
+  "/__mixtape__/board-preview/~1700000300.abc/att_01.html",
+);
+
+// --- findMatchingThread prefers exact ID match over earlier prefix match ---
+const exactMatchThread = core.findMatchingThread(
+  { thread_ref: "thr-1" },
+  [
+    { thread_id: "thr-10", title: "Prefix false positive" },
+    { thread_id: "thr-1", title: "Exact thread match" },
+  ],
+);
+assert.ok(exactMatchThread);
+assert.equal(exactMatchThread.thread_id, "thr-1");
+const prefixMatchThread = core.findMatchingThread(
+  { thread_ref: "thr-9" },
+  [
+    { thread_id: "thr-999-abc", title: "Prefix fallback" },
+    { thread_id: "thr-2", title: "Other" },
+  ],
+);
+assert.ok(prefixMatchThread);
+assert.equal(prefixMatchThread.thread_id, "thr-999-abc");
 
 // --- Relative times ---
 const nowMs = Date.parse("2026-12-11T15:00:00Z");
@@ -378,7 +459,7 @@ const boardReport = {
   collected_at: 1700000000,
   projects: [
     { project_id: "p-mix", title: "mixtape", repo_name: "mixtape", has_board_md: true },
-    { project_id: "p-app", title: "alf-layla", repo_name: "alf-layla", has_board_md: false },
+    { project_id: "p-app", title: "demo-app", repo_name: "demo-app", has_board_md: false },
   ],
   threads: [
     {
@@ -412,9 +493,9 @@ const boardReport = {
       updated_at: "2026-12-11T14:50:00Z",
       pull_requests: [
         {
-          repository: "owner/alf-layla",
+          repository: "owner/demo-app",
           number: 77,
-          url: "https://github.com/owner/alf-layla/pull/77",
+          url: "https://github.com/owner/demo-app/pull/77",
           title: "Fix audio timing",
           state: "open",
           checks_state: "passing",
@@ -430,7 +511,7 @@ const boardReport = {
       updated_at: "2026-12-11T14:40:00Z",
       pull_requests: [
         {
-          repository: "owner/alf-layla",
+          repository: "owner/demo-app",
           number: 76,
           url: "javascript:alert(1)",
           title: "Cleanup",
@@ -507,12 +588,59 @@ const mergedThreadItem = grouped.groups.mergedAwaitingDeploy.find((x) => x.threa
 assert.ok(mergedThreadItem);
 assert.equal(mergedThreadItem.pr.url, "");
 
-// Project filter narrows cleanly
-const mixOnly = core.groupBoardWork(boardReport, { projectFilter: "p-mix" });
+// Project filter narrows cleanly AND retains board_md_waiting items with empty thread_id when project_id !== title
+const boardWithMdWaiting = {
+  ...boardReport,
+  waiting_on_you: [
+    ...boardReport.waiting_on_you,
+    {
+      id: "need-board-md-mix",
+      machine_id: "workstation",
+      machine_name: "workstation",
+      project_title: "mixtape",
+      thread_id: "",
+      environment_id: "env-local",
+      headline: "Confirm release notes in board.md",
+      context_snippet: "No thread linked yet",
+      kind: "board_md_waiting",
+      choices: [],
+      can_reply_via_cli: false,
+      previews: [],
+      updated_at: "2026-12-11T14:58:00Z",
+      source_priority: 30,
+    },
+    {
+      id: "need-board-md-app",
+      machine_id: "workstation",
+      machine_name: "workstation",
+      project_title: "demo-app",
+      thread_id: "",
+      environment_id: "env-local",
+      headline: "Approve demo-app schema migration",
+      context_snippet: "Waiting on review",
+      kind: "board_md_waiting",
+      choices: [],
+      can_reply_via_cli: false,
+      previews: [],
+      updated_at: "2026-12-11T14:57:00Z",
+      source_priority: 30,
+    },
+  ],
+};
+const mixOnly = core.groupBoardWork(boardWithMdWaiting, { projectFilter: "p-mix" });
 assert.equal(mixOnly.groups.working.length, 1);
 assert.equal(mixOnly.groups.readyForReview.length, 0);
 assert.equal(mixOnly.groups.mergedAwaitingDeploy.length, 1);
 assert.equal(mixOnly.groups.done.length, 1);
+assert.deepEqual(
+  mixOnly.waitingOnYou.map((n) => n.id),
+  ["need-1", "need-board-md-mix"],
+);
+const appOnly = core.groupBoardWork(boardWithMdWaiting, { projectFilter: "p-app" });
+assert.deepEqual(
+  appOnly.waitingOnYou.map((n) => n.id),
+  ["need-board-md-app"],
+);
 
 console.log("ALL_BOARD_UI_VM_TESTS_PASSED");
 "##;
