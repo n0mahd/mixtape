@@ -166,6 +166,8 @@ pub(crate) struct RemoteOutsideRow {
     pub name: String,
     /// `"Local"`, `"Remote (HTTP)"`, or `"Remote (SSE)"`.
     pub transport: &'static str,
+    /// Wire transport kind (`stdio`, `http`, or `sse`), preserved for the admin API.
+    pub transport_kind: OutsideMcpTransport,
     pub is_remote_url: bool,
     pub target: String,
     pub config: String,
@@ -480,7 +482,10 @@ fn guided_new_url(
         ser.append_pair("name", name);
     }
     if kind == "remote" {
-        if let Some(u) = url.and_then(|raw| redact_mcp_url(raw).url) {
+        if let Some(u) = url
+            .and_then(|raw| redact_mcp_url(raw).url)
+            .filter(|u| !u.contains('…'))
+        {
             ser.append_pair("url", &u);
         }
         if has_secrets {
@@ -658,7 +663,7 @@ pub(crate) fn remote_outside_rows(
                     m.config,
                     m.name
                 );
-                if kept.contains(&keep_key) || (!m.key.is_empty() && kept.contains(&m.key)) {
+                if kept.contains(&keep_key) {
                     continue;
                 }
                 if !seen.insert((
@@ -723,9 +728,10 @@ pub(crate) fn remote_outside_rows(
                         );
                         (false, false, String::new(), guided)
                     };
-                let cleanup_notice = m.cleanup_notice.clone().unwrap_or_else(|| {
-                    mixtape_fs::mcp::outside_cleanup_notice(harness.kind, &m.config, &m.name)
-                });
+                let cleanup_notice = m.cleanup_notice.as_deref().map_or_else(
+                    || mixtape_fs::mcp::outside_cleanup_notice(harness.kind, &m.config, &m.name),
+                    |n| n.replace('`', ""),
+                );
                 let report_key = if m.key.is_empty() {
                     format!("mcp:{}:{}#{}", harness.kind.id(), m.config, m.name)
                 } else {
@@ -738,6 +744,7 @@ pub(crate) fn remote_outside_rows(
                     agent: agent(harness.kind),
                     name: m.name.clone(),
                     transport,
+                    transport_kind: m.transport,
                     is_remote_url: m.transport.is_remote(),
                     target: m.target.clone(),
                     config: m.config.clone(),
@@ -1995,6 +2002,22 @@ fn resolve_outside_slug(raw_name: &str, as_name: Option<&str>) -> Result<String,
     })
 }
 
+/// Rejects missing, redacted (path-token `…`), or truncated (`…`) URLs so 1-click import
+/// never writes a broken placeholder URL into `mcp.toml`.
+fn usable_outside_url(url: Option<&str>, missing_msg: &str) -> Result<String, String> {
+    let url = url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| missing_msg.to_owned())?;
+    if url.contains('…') {
+        return Err(
+            "Its URL had a redacted path token or was truncated; enter the full URL on the Add a server screen."
+                .to_owned(),
+        );
+    }
+    Ok(url.to_owned())
+}
+
 /// Builds a validated [`McpEdit`] for a keyless local outside MCP server (either `stdio` or
 /// keyless `http`/`sse` remote URL).
 pub(crate) fn outside_edit(
@@ -2007,11 +2030,7 @@ pub(crate) fn outside_edit(
     }
     let slug = resolve_outside_slug(&o.found.name, as_name)?;
     let edit = if o.found.remote {
-        let url = o
-            .found
-            .url
-            .clone()
-            .ok_or_else(|| REMOTE_BY_HAND.to_owned())?;
+        let url = usable_outside_url(o.found.url.as_deref(), REMOTE_BY_HAND)?;
         McpEdit {
             description: String::new(),
             harnesses: None,
@@ -2063,10 +2082,10 @@ pub(crate) fn outside_local_without_secrets_edit(
 ) -> Result<(String, McpEdit), String> {
     let slug = resolve_outside_slug(&o.found.name, None)?;
     let edit = if o.found.remote {
-        let url = o.found.url.clone().ok_or_else(|| {
-            "Its URL couldn't be sanitized for secret-free import; add it with Add a server."
-                .to_owned()
-        })?;
+        let url = usable_outside_url(
+            o.found.url.as_deref(),
+            "Its URL couldn't be sanitized for secret-free import; add it with Add a server.",
+        )?;
         let header = (o.found.secret_keys.len() == 1
             && !o.found.secret_keys[0].eq_ignore_ascii_case("authorization"))
         .then(|| o.found.secret_keys[0].clone());
@@ -2139,9 +2158,10 @@ pub(crate) fn remote_outside_edit(
     let slug = resolve_outside_slug(&m.name, as_name)?;
     if !m.has_secrets {
         let edit = if m.transport.is_remote() {
-            let url = m.url.clone().ok_or_else(|| {
-                "Its URL couldn't be read cleanly; add it with Add a server (Remote).".to_owned()
-            })?;
+            let url = usable_outside_url(
+                m.url.as_deref(),
+                "Its URL couldn't be read cleanly; add it with Add a server (Remote).",
+            )?;
             McpEdit {
                 description: String::new(),
                 harnesses: None,
@@ -2192,10 +2212,10 @@ pub(crate) fn remote_outside_edit(
     }
 
     let edit = if m.transport.is_remote() {
-        let url = m.url.clone().ok_or_else(|| {
-            "Its URL couldn't be sanitized for secret-free import; add it with Add a server."
-                .to_owned()
-        })?;
+        let url = usable_outside_url(
+            m.url.as_deref(),
+            "Its URL couldn't be sanitized for secret-free import; add it with Add a server.",
+        )?;
         let header = (m.secret_env_keys.len() == 1
             && !m.secret_env_keys[0].eq_ignore_ascii_case("authorization"))
         .then(|| m.secret_env_keys[0].clone());
@@ -2367,9 +2387,7 @@ pub(crate) async fn bring_in_remote(
         report.config,
         report.name
     );
-    if snap.catalog.placements.keep.items.contains(&keep_key)
-        || (!report.key.is_empty() && snap.catalog.placements.keep.items.contains(&report.key))
-    {
+    if snap.catalog.placements.keep.items.contains(&keep_key) {
         return Ok(refuse(
             "That server was left outside Mixtape. Reload the page.",
         ));
@@ -3670,5 +3688,164 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let after = page(&hub).await;
         assert!(!after.contains("gh-stdio"), "{after}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn redacted_urls_fall_back_to_guided_setup_and_keep_keys_are_machine_scoped() {
+        let hub = SendHub::new();
+
+        // 1. Hub-local server with a >300-char URL (truncated with `…`) and a shared-name server.
+        let long_path = "a".repeat(320);
+        std::fs::write(
+            hub.home.join(".claude.json"),
+            format!(
+                r#"{{"mcpServers":{{"trunc-local":{{"type":"http","url":"https://docs.example.com/{long_path}"}},"shared":{{"command":"local-shared"}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        // 2. Paired remote machine with:
+        //    - path-token URL redacted to `https://mcp.example.com/…`
+        //    - keyed URL with clean URL (should render cleanup_notice without backticks)
+        //    - same-named `shared` server in ~/.claude.json
+        let clients = &hub.writer().clients;
+        let crate::clients::Paired { id, .. } = clients.pair("workstation", "me", None).unwrap();
+        let report: mixtape_core::distribution::Report =
+            serde_json::from_value(serde_json::json!({
+                "release": 1,
+                "at": 100,
+                "problems": [],
+                "harnesses": [{
+                    "kind": "claude-code",
+                    "present": true,
+                    "skills_from_mixtape": 0,
+                    "skills_outside": 0,
+                    "broken": 0,
+                    "instructions": "missing",
+                    "hooks_managed": 0,
+                    "mcp_outside": [
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#path-tok",
+                            "name": "path-tok",
+                            "transport": "http",
+                            "target": format!("https://mcp.example.com/v1/{FAKE}/mcp"),
+                            "url": format!("https://mcp.example.com/v1/{FAKE}/mcp"),
+                            "has_secrets": true,
+                            "secret_env_keys": ["Authorization"],
+                            "config": "~/.claude.json"
+                        },
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#keyed-clean",
+                            "name": "keyed-clean",
+                            "transport": "http",
+                            "target": "https://clean.example.com/mcp",
+                            "url": "https://clean.example.com/mcp",
+                            "has_secrets": true,
+                            "secret_env_keys": ["Authorization"],
+                            "config": "~/.claude.json"
+                        },
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#shared",
+                            "name": "shared",
+                            "transport": "stdio",
+                            "target": "remote-shared",
+                            "command": "remote-shared",
+                            "config": "~/.claude.json"
+                        }
+                    ]
+                }]
+            }))
+            .unwrap();
+        clients
+            .record(&id, Some(report), &crate::clients::Build::default())
+            .unwrap();
+
+        let html = page(&hub).await;
+        // Redacted path-token URL falls back to guided `/mcp/new` without prefilling `…`.
+        assert!(
+            html.contains(
+                "/mcp/new?kind=remote&#38;name=path-tok&#38;auth=key&#38;secret_key=path-tok"
+            ),
+            "expected guided link without redacted URL for path-tok: {html}"
+        );
+        // Truncated local URL also falls back to guided `/mcp/new` without `…`.
+        assert!(
+            html.contains("/mcp/new?kind=remote&#38;name=trunc-local"),
+            "expected guided link for trunc-local: {html}"
+        );
+        // Keyed clean URL card displays cleanup_notice with no literal backticks.
+        assert!(
+            html.contains("Run claude mcp remove keyed-clean -s user"),
+            "expected cleanup_notice on importable_keyed_url card: {html}"
+        );
+        assert!(
+            !html.contains("`claude mcp remove"),
+            "literal backticks should not appear in cleanup copy: {html}"
+        );
+
+        // Direct 1-click POST for local truncated URL is refused and never writes `…` into mcp.toml.
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/bring-in",
+                &form(
+                    &hub,
+                    &[
+                        ("agent", "claude-code"),
+                        ("file", "~/.claude.json"),
+                        ("name", "trunc-local"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(!mcp_toml(&hub).contains('…'));
+
+        // Direct 1-click POST for remote path-token redacted URL is refused and never writes `…`.
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/mcp/bring-in/remote",
+                &form(
+                    &hub,
+                    &[
+                        ("machine", "workstation"),
+                        ("agent", "claude-code"),
+                        ("key", "mcp:claude-code:~/.claude.json#path-tok"),
+                    ],
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(!mcp_toml(&hub).contains('…'));
+
+        // Dismissing hub-local `shared` must NOT hide remote `workstation`'s `shared`.
+        let (status, body) = call(
+            &hub.app,
+            post(
+                &hub,
+                "/import/keep",
+                &format!(
+                    "csrf={}&key=mcp%3Aclaude-code%3A~%2F.claude.json%23shared",
+                    hub.csrf
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after = page(&hub).await;
+        assert!(
+            !after.contains("data-key=\"claude-code/shared\""),
+            "hub-local shared should be hidden: {after}"
+        );
+        assert!(
+            after.contains("data-key=\"remote/workstation/claude-code/shared\""),
+            "remote workstation shared must still be visible: {after}"
+        );
     }
 }

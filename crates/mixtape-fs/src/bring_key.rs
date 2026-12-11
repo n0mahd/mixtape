@@ -22,6 +22,7 @@ use mixtape_core::catalog::mcp_gateway::valid_key_name;
 use mixtape_core::catalog::secret::{
     HIDDEN, looks_secret, mask_args, secret_env, secret_in_command, secret_name,
 };
+use mixtape_core::distribution::command_holds_secret;
 use mixtape_core::kernel::HarnessKind;
 use serde_json::{Map, Value};
 
@@ -66,7 +67,7 @@ pub fn editable(kind: HarnessKind, rel: &str) -> Result<(), Refused> {
         | (HarnessKind::Antigravity, ".gemini/config/mcp_config.json")
         | (HarnessKind::Codex, ".codex/config.toml") => Ok(()),
         (HarnessKind::ClaudeCode, _) => Err(refuse(
-            "Mixtape never edits ~/.claude.json. Run `claude mcp remove`, then add it here with its key.",
+            "Mixtape never edits ~/.claude.json. Run claude mcp remove, then add it here with its key.",
         )),
         _ => Err(refuse(
             "Mixtape leaves this agent's file untouched to avoid losing other settings or comments.",
@@ -90,13 +91,13 @@ pub fn manual_cleanup_notice(kind: HarnessKind, rel: &str, name: &str) -> Option
     }
     Some(match kind {
         HarnessKind::ClaudeCode => format!(
-            "Mixtape never edits ~/.claude.json. After importing, run `claude mcp remove {name} -s user` (or remove `{name}` from ~/.claude.json) so it doesn't run twice."
+            "Mixtape never edits ~/.claude.json. After importing, run claude mcp remove {name} -s user (or remove {name} from ~/.claude.json) so it doesn't run twice."
         ),
         HarnessKind::OpenCode => format!(
-            "Mixtape leaves ~/{rel} untouched to preserve comments. Remove `{name}` from ~/{rel} after syncing so it doesn't run twice."
+            "Mixtape leaves ~/{rel} untouched to preserve comments. Remove {name} from ~/{rel} after syncing so it doesn't run twice."
         ),
         _ => format!(
-            "Mixtape leaves ~/{rel} untouched. Remove `{name}` from ~/{rel} after syncing so it doesn't run twice."
+            "Mixtape leaves ~/{rel} untouched. Remove {name} from ~/{rel} after syncing so it doesn't run twice."
         ),
     })
 }
@@ -353,7 +354,11 @@ fn found(raw: Raw, name: &str) -> Result<Found, Refused> {
     if raw.command.is_empty() {
         return Err(gone_refusal());
     }
-    if looks_secret(&raw.command) || secret_in_command(Some(&raw.command), &raw.args) {
+    if looks_secret(&raw.command)
+        || command_holds_secret(&raw.command)
+        || secret_in_command(Some(&raw.command), &raw.args)
+        || raw.args.iter().any(|a| command_holds_secret(a))
+    {
         return Err(refuse(
             "Its key is in its command line; Mixtape moves only a key held in env. Move it by hand.",
         ));

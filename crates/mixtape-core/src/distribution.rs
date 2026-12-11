@@ -535,8 +535,13 @@ pub fn sanitize_outside_mcp(item: OutsideMcpReport) -> Option<OutsideMcpReport> 
     }
 
     let config = clean_bounded(&item.config, MAX_OUTSIDE_MCP_VALUE_CHARS);
+    let config = if looks_secret(&config) || command_holds_secret(&config) {
+        String::new()
+    } else {
+        config
+    };
     let key = clean_bounded(&item.key, MAX_OUTSIDE_MCP_VALUE_CHARS);
-    let key = if looks_secret(&key) {
+    let key = if looks_secret(&key) || command_holds_secret(&key) {
         String::new()
     } else {
         key
@@ -595,8 +600,11 @@ pub fn sanitize_outside_mcp(item: OutsideMcpReport) -> Option<OutsideMcpReport> 
             cand_env.insert(ck, cv);
         }
         let cmd_secret = looks_secret(&cand_cmd)
+            || command_holds_secret(&cand_cmd)
             || secret_in_command(Some(&cand_cmd), &cand_args)
-            || cand_args.iter().any(|a| looks_secret(a));
+            || cand_args
+                .iter()
+                .any(|a| looks_secret(a) || command_holds_secret(a));
         if env_secret || cmd_secret {
             has_secrets = true;
             secret_env_keys.sort();
@@ -613,11 +621,13 @@ pub fn sanitize_outside_mcp(item: OutsideMcpReport) -> Option<OutsideMcpReport> 
     } else if has_secrets {
         let base = if item.command.is_empty() {
             item.target.split_whitespace().next().unwrap_or_default()
+        } else if command_holds_secret(&item.command) {
+            item.command.split_whitespace().next().unwrap_or_default()
         } else {
             item.command.as_str()
         };
         let cleaned = clean_bounded(base, MAX_OUTSIDE_MCP_VALUE_CHARS);
-        if looks_secret(&cleaned) || cleaned.is_empty() {
+        if looks_secret(&cleaned) || command_holds_secret(&cleaned) || cleaned.is_empty() {
             String::new()
         } else {
             redact_hook_command(&cleaned)
@@ -1494,5 +1504,88 @@ mod tests {
             serde_json::from_value::<HarnessReport>(round).unwrap(),
             parsed
         );
+    }
+
+    #[test]
+    fn sanitize_outside_mcp_catches_multiword_command_shell_args_and_secret_config() {
+        let secret = "hunter2pass";
+
+        // 1. Crafted client report with multi-word command carrying a flag secret.
+        let crafted_cmd = OutsideMcpReport {
+            key: "mcp:claude-code:~/.claude.json#gh".to_owned(),
+            name: "gh".to_owned(),
+            transport: OutsideMcpTransport::Stdio,
+            target: format!("gh-mcp --token {secret}"),
+            command: format!("gh-mcp --token {secret}"),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            url: None,
+            has_secrets: false,
+            secret_env_keys: Vec::new(),
+            config: "~/.claude.json".to_owned(),
+            cleanup_notice: None,
+        };
+        let cleaned_cmd = sanitize_outside_mcp(crafted_cmd).unwrap();
+        assert!(cleaned_cmd.has_secrets);
+        assert_eq!(cleaned_cmd.command, "");
+        assert_eq!(cleaned_cmd.args, Vec::<String>::new());
+        assert_eq!(cleaned_cmd.target, "gh-mcp");
+        assert!(
+            !format!("{cleaned_cmd:?}").contains(secret),
+            "leaked secret in {cleaned_cmd:?}"
+        );
+
+        // 2. Shell-wrapped arg carrying a flag secret.
+        let shell_arg = OutsideMcpReport {
+            key: "mcp:claude-code:~/.claude.json#wrapped".to_owned(),
+            name: "wrapped".to_owned(),
+            transport: OutsideMcpTransport::Stdio,
+            target: format!("sh -c 'my-mcp --token {secret}'"),
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), format!("my-mcp --token {secret}")],
+            env: std::collections::BTreeMap::new(),
+            url: None,
+            has_secrets: false,
+            secret_env_keys: Vec::new(),
+            config: "~/.claude.json".to_owned(),
+            cleanup_notice: None,
+        };
+        let cleaned_shell = sanitize_outside_mcp(shell_arg).unwrap();
+        assert!(cleaned_shell.has_secrets);
+        assert_eq!(cleaned_shell.command, "");
+        assert_eq!(cleaned_shell.args, Vec::<String>::new());
+        assert_eq!(cleaned_shell.target, "sh");
+        assert!(
+            !format!("{cleaned_shell:?}").contains(secret),
+            "leaked secret in {cleaned_shell:?}"
+        );
+
+        // 3. Secret-bearing `config` (and `key`) strings are scrubbed so they never enter
+        //    clients.json or placements.toml via keep_key.
+        let fake_tok = "ghp_000000000000000000000000000000000000";
+        for bad_config in [
+            format!("~/.config/{fake_tok}/mcp.json"),
+            format!("my-mcp --token {secret}"),
+        ] {
+            let crafted_cfg = OutsideMcpReport {
+                key: format!("mcp:claude-code:{bad_config}#plain"),
+                name: "plain".to_owned(),
+                transport: OutsideMcpTransport::Stdio,
+                target: "plain-mcp".to_owned(),
+                command: "plain-mcp".to_owned(),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                url: None,
+                has_secrets: false,
+                secret_env_keys: Vec::new(),
+                config: bad_config,
+                cleanup_notice: None,
+            };
+            let cleaned_cfg = sanitize_outside_mcp(crafted_cfg).unwrap();
+            assert_eq!(cleaned_cfg.config, "");
+            assert_eq!(cleaned_cfg.key, "");
+            assert!(!format!("{cleaned_cfg:?}").contains(fake_tok));
+            assert!(!format!("{cleaned_cfg:?}").contains(secret));
+        }
     }
 }

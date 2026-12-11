@@ -713,14 +713,19 @@ pub fn outside_cleanup_notice(
     name: &str,
 ) -> String {
     use mixtape_core::kernel::HarnessKind;
+    let config = if file.trim().is_empty() {
+        "its agent config"
+    } else {
+        file
+    };
     match kind {
         HarnessKind::ClaudeCode => format!(
-            "Mixtape never edits ~/.claude.json. Run `claude mcp remove {name} -s user` (or remove `{name}` from ~/.claude.json) after syncing to avoid duplicates."
+            "Mixtape never edits ~/.claude.json. Run claude mcp remove {name} -s user (or remove {name} from ~/.claude.json) after syncing to avoid duplicates."
         ),
         HarnessKind::OpenCode => format!(
-            "Mixtape leaves {file} untouched to preserve comments. Remove `{name}` from {file} after syncing to avoid duplicates."
+            "Mixtape leaves {config} untouched to preserve comments. Remove {name} from {config} after syncing to avoid duplicates."
         ),
-        _ => format!("Remove `{name}` from {file} after syncing to avoid duplicates."),
+        _ => format!("Remove {name} from {config} after syncing to avoid duplicates."),
     }
 }
 

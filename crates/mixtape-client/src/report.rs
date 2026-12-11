@@ -426,14 +426,7 @@ pub fn run_mcp_propose_cli(
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let report = mixtape_core::distribution::Report {
-            release: state.last_applied,
-            at: now,
-            harnesses: harnesses(&paths.home, &paths.sources, &McpNotes::default()),
-            protocol_version: Some(mixtape_core::distribution::PROTOCOL_VERSION),
-            client_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-            ..mixtape_core::distribution::Report::default()
-        };
+        let report = crate::pass::snapshot_report(paths, &cfg, &state, now);
         crate::http::report(&cfg.hub, &cfg.token, &report)?;
     }
 
@@ -829,5 +822,112 @@ mod tests {
         assert!(surl.has_secrets);
         assert_eq!(surl.url.as_deref(), Some("https://api.example.com/sse"));
         assert_eq!(surl.secret_env_keys, ["Authorization"]);
+    }
+
+    #[test]
+    fn snapshot_report_preserves_outside_skills_missing_requires_and_mcp_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let paths = crate::config::Paths::new(&home);
+        let knowledge = paths
+            .sources
+            .join(key(&mixtape_core::release::SourceId::Knowledge));
+        fs::create_dir_all(knowledge.join("skills/ios-tool")).unwrap();
+        fs::write(
+            knowledge.join("skills/ios-tool/SKILL.md"),
+            "---\nname: ios-tool\ndescription: needs missing bin\nrequires:\n  - definitely-missing-cli-xyz\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            knowledge.join("mcp.toml"),
+            "version = 1\n\n[servers.byhand]\nkind = \"local\"\ncommand = \"byhand-mcp\"\n\n[servers.skipped-srv]\nkind = \"local\"\ncommand = \"skipped-mcp\"\nrequires = [\"/definitely/missing/bin-xyz\"]\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&knowledge)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "seed"]);
+
+        // Outside skill in Claude's skills folder.
+        fs::create_dir_all(home.join(".claude/skills/my-outside-skill")).unwrap();
+        fs::write(
+            home.join(".claude/skills/my-outside-skill/SKILL.md"),
+            "---\ndescription: local\n---\n",
+        )
+        .unwrap();
+
+        // Hand-configured copy of `byhand` plus an outside server `docs` in `~/.claude.json`.
+        fs::write(
+            home.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "byhand": { "command": "byhand-mcp" },
+                    "docs": { "type": "http", "url": "https://docs.example.com/mcp" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let config = crate::config::Config {
+            hub: "https://hub.example.invalid".to_owned(),
+            client_id: "c1".to_owned(),
+            token: "t1".to_owned(),
+            machine: "laptop".to_owned(),
+            project_roots: Vec::new(),
+            adopt: Vec::new(),
+            memory_store: None,
+            cookies: crate::config::CookiesConfig::default(),
+            artifacts: crate::config::ArtifactsConfig::default(),
+        };
+        let state = crate::config::State {
+            last_applied: Some(7),
+            ..crate::config::State::default()
+        };
+
+        let report = crate::pass::snapshot_report(&paths, &config, &state, 1234);
+        assert_eq!(report.release, Some(7));
+        assert!(
+            report.outside.iter().any(|s| s.name == "my-outside-skill"),
+            "expected outside skill preserved: {:?}",
+            report.outside
+        );
+        assert_eq!(
+            report.missing_requires.get("ios-tool"),
+            Some(&vec!["definitely-missing-cli-xyz".to_owned()]),
+            "expected missing_requires preserved: {:?}",
+            report.missing_requires
+        );
+        assert!(
+            report.mcp_skipped.contains(&"skipped-srv".to_owned()),
+            "expected mcp_skipped preserved: {:?}",
+            report.mcp_skipped
+        );
+        let claude = report
+            .harnesses
+            .iter()
+            .find(|h| h.kind == HarnessKind::ClaudeCode)
+            .unwrap();
+        assert!(
+            claude.mcp_by_hand.contains(&"byhand".to_owned()),
+            "expected mcp_by_hand preserved: {:?}",
+            claude.mcp_by_hand
+        );
+        assert!(
+            claude.mcp_outside.iter().any(|m| m.name == "docs"),
+            "expected mcp_outside present: {:?}",
+            claude.mcp_outside
+        );
     }
 }

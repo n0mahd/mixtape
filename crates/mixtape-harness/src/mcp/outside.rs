@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use mixtape_core::catalog::secret::{
     key_like_name, looks_secret, mask_command, secret_env, secret_in_command, secret_name,
 };
-use mixtape_core::distribution::{OutsideMcpTransport, redact_mcp_url};
+use mixtape_core::distribution::{OutsideMcpTransport, command_holds_secret, redact_mcp_url};
 use mixtape_core::kernel::HarnessKind;
 use serde_json::{Map, Value};
 use toml_edit::{DocumentMut, Item};
@@ -121,7 +121,9 @@ fn found(
 
     let key_held = needs_token
         || looks_secret(&command)
+        || command_holds_secret(&command)
         || secret_in_command(Some(&command), &args)
+        || args.iter().any(|a| command_holds_secret(a))
         || env.iter().any(|(k, v)| secret_env(k, v))
         || headers
             .iter()
@@ -190,10 +192,17 @@ fn found(
 /// A key-held server's command, without arguments: arguments may carry the key.
 fn command_only(command: &str) -> String {
     if looks_secret(command) {
-        String::new()
-    } else {
-        command.to_owned()
+        return String::new();
     }
+    if command_holds_secret(command) {
+        let first = command.split_whitespace().next().unwrap_or_default();
+        return if first.is_empty() || looks_secret(first) || command_holds_secret(first) {
+            String::new()
+        } else {
+            first.to_owned()
+        };
+    }
+    command.to_owned()
 }
 
 /// `{"<name>": {command, args, env, url, headers, type}}` as Claude Code, Pi, Antigravity,
@@ -712,5 +721,30 @@ mod tests {
         assert_eq!(g.len(), 1);
         assert!(g[0].remote && !g[0].key_held);
         assert_eq!(g[0].url.as_deref(), Some("https://gdocs.example.com/mcp"));
+    }
+
+    #[test]
+    fn shell_wrapped_args_and_multiword_command_flag_secrets_are_flagged_and_redacted() {
+        let text = r#"{"mcpServers": {
+  "wrapped": {"command": "sh", "args": ["-c", "my-mcp --token hunter2pass"]},
+  "multiword": {"command": "gh-mcp --token hunter2pass", "args": []}
+}}"#;
+        let got = outside_servers(HarnessKind::ClaudeCode, ".claude.json", text.as_bytes());
+        assert_eq!(got.len(), 2);
+
+        let wrapped = got.iter().find(|f| f.name == "wrapped").unwrap();
+        assert!(wrapped.key_held);
+        assert!(wrapped.command.is_empty() && wrapped.args.is_empty());
+        assert_eq!(wrapped.shown, "sh");
+
+        let multiword = got.iter().find(|f| f.name == "multiword").unwrap();
+        assert!(multiword.key_held);
+        assert!(multiword.command.is_empty() && multiword.args.is_empty());
+        assert_eq!(multiword.shown, "gh-mcp");
+
+        assert!(
+            !format!("{got:?}").contains("hunter2pass"),
+            "leaked secret in {got:?}"
+        );
     }
 }

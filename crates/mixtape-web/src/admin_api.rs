@@ -1219,7 +1219,7 @@ async fn mcp_outside(
             "name": r.name,
             "machine": r.machine,
             "agent": r.agent.id,
-            "transport": if r.is_remote_url { "http" } else { "stdio" },
+            "transport": r.transport_kind.label(),
             "target": r.target,
             "config": r.config,
             "has_secrets": r.has_secrets,
@@ -1286,63 +1286,10 @@ async fn mcp_import(
     let mut skipped: Vec<serde_json::Value> = Vec::new();
     let mut matched_any = false;
 
-    let remote_mode = target_machine.is_some_and(|m| !m.eq_ignore_ascii_case(&s.hub));
-    if remote_mode {
-        let machine_q = target_machine.unwrap_or_default();
-        for c in w.clients.list() {
-            if c.machine.eq_ignore_ascii_case(&s.hub) || !c.machine.eq_ignore_ascii_case(machine_q)
-            {
-                continue;
-            }
-            let Some(report) = c.report.as_ref() else {
-                continue;
-            };
-            let machine_lower = c.machine.to_ascii_lowercase();
-            for h in &report.harnesses {
-                for m in &h.mcp_outside {
-                    let keep_key = format!(
-                        "mcp:{machine_lower}:{}:{}#{}",
-                        h.kind.id(),
-                        m.config,
-                        m.name
-                    );
-                    if kept.contains(&keep_key) || (!m.key.is_empty() && kept.contains(&m.key)) {
-                        continue;
-                    }
-                    if target_name.is_some_and(|n| m.name != n && m.key != n) {
-                        continue;
-                    }
-                    matched_any = true;
-                    if existing.contains(&m.name) {
-                        skipped.push(json!({ "name": m.name, "reason": "already in Mixtape" }));
-                        continue;
-                    }
-                    match crate::mcp::remote_outside_edit(
-                        &s,
-                        &c.machine,
-                        m,
-                        !m.transport.is_remote(),
-                        body.without_secrets,
-                        None,
-                    ) {
-                        Ok((slug, edit, needs_secret)) => {
-                            if existing.contains(&slug) {
-                                skipped.push(
-                                    json!({ "name": m.name, "reason": "already in Mixtape" }),
-                                );
-                                continue;
-                            }
-                            existing.insert(slug.clone());
-                            planned.push((slug, edit, needs_secret));
-                        }
-                        Err(reason) => {
-                            skipped.push(json!({ "name": m.name, "reason": reason }));
-                        }
-                    }
-                }
-            }
-        }
-    } else {
+    let include_local = target_machine.is_none_or(|m| m.eq_ignore_ascii_case(&s.hub));
+    let include_remote = target_machine.is_none_or(|m| !m.eq_ignore_ascii_case(&s.hub));
+
+    if include_local {
         for o in mixtape_fs::mcp::scan_outside(&s.sources.home) {
             let key = format!("mcp:{}:{}#{}", o.kind.id(), o.file, o.found.name);
             if kept.contains(&key) {
@@ -1402,6 +1349,72 @@ async fn mcp_import(
                 }
                 Err(reason) => {
                     skipped.push(json!({ "name": o.found.name, "reason": reason }));
+                }
+            }
+        }
+    }
+
+    if include_remote {
+        let mut seen_remote: BTreeSet<(String, &'static str, String, String)> = BTreeSet::new();
+        for c in w.clients.list() {
+            if c.machine.eq_ignore_ascii_case(&s.hub)
+                || target_machine.is_some_and(|m| !c.machine.eq_ignore_ascii_case(m))
+            {
+                continue;
+            }
+            let Some(report) = c.report.as_ref() else {
+                continue;
+            };
+            let machine_lower = c.machine.to_ascii_lowercase();
+            for h in &report.harnesses {
+                for m in &h.mcp_outside {
+                    let keep_key = format!(
+                        "mcp:{machine_lower}:{}:{}#{}",
+                        h.kind.id(),
+                        m.config,
+                        m.name
+                    );
+                    if kept.contains(&keep_key) {
+                        continue;
+                    }
+                    if !seen_remote.insert((
+                        machine_lower.clone(),
+                        h.kind.id(),
+                        m.config.clone(),
+                        m.name.clone(),
+                    )) {
+                        continue;
+                    }
+                    if target_name.is_some_and(|n| m.name != n && m.key != n && keep_key != n) {
+                        continue;
+                    }
+                    matched_any = true;
+                    if existing.contains(&m.name) {
+                        skipped.push(json!({ "name": m.name, "reason": "already in Mixtape" }));
+                        continue;
+                    }
+                    match crate::mcp::remote_outside_edit(
+                        &s,
+                        &c.machine,
+                        m,
+                        !m.transport.is_remote(),
+                        body.without_secrets,
+                        None,
+                    ) {
+                        Ok((slug, edit, needs_secret)) => {
+                            if existing.contains(&slug) {
+                                skipped.push(
+                                    json!({ "name": m.name, "reason": "already in Mixtape" }),
+                                );
+                                continue;
+                            }
+                            existing.insert(slug.clone());
+                            planned.push((slug, edit, needs_secret));
+                        }
+                        Err(reason) => {
+                            skipped.push(json!({ "name": m.name, "reason": reason }));
+                        }
+                    }
                 }
             }
         }
@@ -2564,6 +2577,178 @@ mod tests {
         );
         let toml = std::fs::read_to_string(hub.knowledge.join("mcp.toml")).unwrap();
         assert!(toml.contains("GITHUB_TOKEN = \"{secret:gh}\""), "{toml}");
+        assert!(!toml.contains(fake));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn mcp_import_scans_local_and_remote_preserves_sse_and_rejects_redacted_urls() {
+        let fake = "ghp_000000000000000000000000000000000000";
+        let hub = SendHub::new();
+        let (_, t) = token(&hub);
+
+        // Hub-local: keyless stdio (`hub-tool`), path-token URL (`local-redacted`), and a
+        // server `shared` that we will dismiss in `[keep]`.
+        std::fs::write(
+            hub.home.join(".claude.json"),
+            format!(
+                r#"{{"mcpServers":{{"hub-tool":{{"command":"hub-mcp"}},"local-redacted":{{"type":"http","url":"https://api.example.com/v1/{fake}/mcp"}},"shared":{{"command":"local-shared"}}}}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(hub.knowledge.join("mixtape")).unwrap();
+        std::fs::write(
+            hub.knowledge.join("mixtape/placements.toml"),
+            "[keep]\nitems = [\"mcp:claude-code:~/.claude.json#shared\"]\n",
+        )
+        .unwrap();
+        git(&hub.knowledge, &["add", "mixtape/placements.toml"]);
+        git(&hub.knowledge, &["commit", "-m", "keep local shared"]);
+
+        // Paired remote machine `workstation` with keyless SSE, keyless stdio (`remote-tool`),
+        // same-named `shared` server, and a path-token redacted URL (`remote-redacted`).
+        let clients = &hub.writer().clients;
+        let crate::clients::Paired { id, .. } = clients.pair("workstation", "me", None).unwrap();
+        let report: mixtape_core::distribution::Report =
+            serde_json::from_value(serde_json::json!({
+                "release": 1,
+                "at": 100,
+                "problems": [],
+                "harnesses": [{
+                    "kind": "claude-code",
+                    "present": true,
+                    "skills_from_mixtape": 0,
+                    "skills_outside": 0,
+                    "broken": 0,
+                    "instructions": "missing",
+                    "hooks_managed": 0,
+                    "mcp_outside": [
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#events-sse",
+                            "name": "events-sse",
+                            "transport": "sse",
+                            "target": "https://events.example.com/sse",
+                            "url": "https://events.example.com/sse",
+                            "config": "~/.claude.json"
+                        },
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#remote-tool",
+                            "name": "remote-tool",
+                            "transport": "stdio",
+                            "target": "~/bin/remote-mcp",
+                            "command": "~/bin/remote-mcp",
+                            "config": "~/.claude.json"
+                        },
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#shared",
+                            "name": "shared",
+                            "transport": "stdio",
+                            "target": "remote-shared",
+                            "command": "remote-shared",
+                            "config": "~/.claude.json"
+                        },
+                        {
+                            "key": "mcp:claude-code:~/.claude.json#remote-redacted",
+                            "name": "remote-redacted",
+                            "transport": "http",
+                            "target": format!("https://mcp.example.com/v1/{fake}/mcp"),
+                            "url": format!("https://mcp.example.com/v1/{fake}/mcp"),
+                            "has_secrets": true,
+                            "secret_env_keys": ["Authorization"],
+                            "config": "~/.claude.json"
+                        }
+                    ]
+                }]
+            }))
+            .unwrap();
+        clients
+            .record(&id, Some(report), &crate::clients::Build::default())
+            .unwrap();
+
+        // GET /api/admin/mcp/outside preserves exact `sse` transport and still lists remote `shared`.
+        let listed = api(&hub, &t, "GET", "/api/admin/mcp/outside", None).await;
+        let servers = listed["servers"].as_array().unwrap();
+        let sse = servers.iter().find(|s| s["name"] == "events-sse").unwrap();
+        assert_eq!(sse["transport"], "sse", "{listed}");
+        let remote_shared = servers
+            .iter()
+            .find(|s| s["name"] == "shared" && s["machine"] == "workstation");
+        assert!(
+            remote_shared.is_some(),
+            "dismissing hub-local shared must not hide workstation's shared: {listed}"
+        );
+        assert!(
+            !servers
+                .iter()
+                .any(|s| s["name"] == "shared" && s["machine"] != "workstation"),
+            "hub-local dismissed shared should be hidden: {listed}"
+        );
+
+        // Redacted URLs are rejected on both local and remote `--without-secrets` CLI imports.
+        for name in ["local-redacted", "remote-redacted"] {
+            let (status, body) = call(
+                &hub.app,
+                req(
+                    "POST",
+                    "/api/admin/mcp/import",
+                    Some(&t),
+                    Some(json!({ "name": name, "without_secrets": true })),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{name}: {body}");
+            assert!(
+                body.contains("redacted") || body.contains("truncated"),
+                "{name}: {body}"
+            );
+        }
+        assert!(!hub.knowledge.join("mcp.toml").exists());
+
+        // Strict machine filter: asking for a hub-local server with `machine: "workstation"` -> 404.
+        let (status, body) = call(
+            &hub.app,
+            req(
+                "POST",
+                "/api/admin/mcp/import",
+                Some(&t),
+                Some(json!({ "name": "hub-tool", "machine": "workstation" })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        // Importing a remote server by name WITHOUT `machine` succeeds cleanly.
+        let one_remote = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/mcp/import",
+            Some(json!({ "name": "events-sse" })),
+        )
+        .await;
+        assert_eq!(one_remote["committed"], true, "{one_remote}");
+        assert_eq!(one_remote["imported"][0]["name"], "events-sse");
+
+        // Importing `--all` WITHOUT `machine` imports remaining hub-local AND remote keyless servers.
+        let all = api(&hub, &t, "POST", "/api/admin/mcp/import", Some(json!({}))).await;
+        assert_eq!(all["committed"], true, "{all}");
+        let imported_names: std::collections::BTreeSet<&str> = all["imported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert_eq!(
+            imported_names,
+            std::collections::BTreeSet::from(["hub-tool", "remote-tool", "shared"]),
+            "{all}"
+        );
+        let toml = std::fs::read_to_string(hub.knowledge.join("mcp.toml")).unwrap();
+        assert!(toml.contains("url = \"https://events.example.com/sse\""));
+        assert!(toml.contains("command = \"hub-mcp\""));
+        assert!(toml.contains("command = \"~/bin/remote-mcp\""));
+        assert!(toml.contains("machines = [\"workstation\"]"));
+        assert!(!toml.contains('…'));
         assert!(!toml.contains(fake));
     }
 }

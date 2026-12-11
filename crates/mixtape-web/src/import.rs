@@ -1785,13 +1785,12 @@ fn known_mcp_key(s: &AppState, clients: &[crate::clients::Client], key: &str) ->
                 let machine_lower = c.machine.to_ascii_lowercase();
                 r.harnesses.iter().any(|h| {
                     h.mcp_outside.iter().any(|m| {
-                        m.key == key
-                            || format!(
-                                "mcp:{machine_lower}:{}:{}#{}",
-                                h.kind.id(),
-                                m.config,
-                                m.name
-                            ) == key
+                        format!(
+                            "mcp:{machine_lower}:{}:{}#{}",
+                            h.kind.id(),
+                            m.config,
+                            m.name
+                        ) == key
                     })
                 })
             })

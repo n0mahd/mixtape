@@ -350,6 +350,7 @@ tools = ["search"]</pre>
             <p class="drawer-note">Reported from {{ r.machine }} with no secrets. {{ r.cleanup_notice }}</p>
             {% else if r.importable_keyed_url %}
             <p class="drawer-note">Secrets stay on {{ r.machine }} and never enter git. Import this server's URL now, then paste its key into the hub's encrypted Secrets on the next screen.</p>
+            {% if !r.cleanup_notice.is_empty() %}<p class="drawer-note">{{ r.cleanup_notice }}</p>{% endif %}
             {% else if r.has_secrets %}
             <p class="drawer-note">Secrets stay on {{ r.machine }} and never leave it. Import the server config below and set its key under Secrets, or run <code class="mono">mxtp mcp import {{ r.name }} --machine {{ r.machine }} --without-secrets</code>.</p>
             {% else if !r.stays.is_empty() %}
