@@ -66,7 +66,7 @@ For terminal commands or scripts, after `mxtp login <hub-url>` once (`--json` to
 
     mxtp skills list --json
     mxtp skills add ./my-skill            # or: mxtp skills add owner/repo --name pdf
-    mxtp skills toggle pdf --agent codex --off
+    mxtp skills toggle pdf --agent codex --off    # or: mxtp skills machines pdf --off laptop
     mxtp hooks disable block-force-push   # pause/enable hooks without deleting
     mxtp memory set deploy-notes --file notes.md
     mxtp instructions set global --file AGENTS.md

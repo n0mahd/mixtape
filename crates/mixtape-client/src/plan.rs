@@ -490,7 +490,15 @@ pub fn plan_machine(
 
     let mut digests = Digests::default();
     if let Some(placed) = home_placed {
-        home_links(&mut plan, home, &harnesses, placed, managed, &mut digests);
+        home_links(
+            &mut plan,
+            home,
+            &harnesses,
+            placed,
+            desired,
+            managed,
+            &mut digests,
+        );
     }
     if skills_on {
         crate::defs::plan_defs(&mut plan, home, &harnesses, desired, managed, &mut digests);
@@ -523,6 +531,19 @@ pub fn plan_machine(
     }
     // T3 Code themes and optional keybindings (only when ~/.t3 exists).
     t3::plan_t3(&mut plan, home, desired, managed);
+    plan_mcp_and_slots(&mut plan, home, desired, managed, machine, slots);
+    plan.report_leftovers(home);
+    plan
+}
+
+fn plan_mcp_and_slots(
+    plan: &mut Plan,
+    home: &Path,
+    desired: &Desired,
+    managed: &[PathBuf],
+    machine: &Machine,
+    mut slots: Slots,
+) {
     // MCP servers: Claude Code's plugin now; a step for each other agent's file, which
     // joins the skill switches when they share it (Codex's config.toml, OpenCode's .jsonc).
     let mcp_harnesses = present_mcp(home);
@@ -535,7 +556,7 @@ pub fn plan_machine(
                 repos.push(knowledge.clone());
             }
             let unpinned = mixtape_fs::mcp::Unpinned::new(repos, machine.store_remotes.clone());
-            mcp::plan(&mut plan, home, &mcp_harnesses, servers, &unpinned)
+            mcp::plan(plan, home, &mcp_harnesses, servers, &unpinned)
         }
         None => Default::default(),
     };
@@ -551,16 +572,14 @@ pub fn plan_machine(
             }
             continue;
         }
-        let mut steps = vec![slot.step(&mut plan, &file)];
+        let mut steps = vec![slot.step(plan, &file)];
         steps.extend(mcp_steps.remove(&file));
-        edit_config(&mut plan, home, &file, &steps);
+        edit_config(plan, home, &file, &steps);
     }
     for (file, step) in mcp_steps {
-        edit_config(&mut plan, home, &file, &[step]);
+        edit_config(plan, home, &file, &[step]);
     }
-    mcp::finish(&mut plan, home, pending);
-    plan.report_leftovers(home);
-    plan
+    mcp::finish(plan, home, pending);
 }
 
 /// Resolves `.` and `..` without touching the filesystem.
@@ -585,6 +604,7 @@ fn home_links(
     home: &Path,
     harnesses: &[&'static Layout],
     placed: Placed,
+    desired: &Desired,
     managed: &[PathBuf],
     digests: &mut Digests,
 ) {
@@ -600,16 +620,18 @@ fn home_links(
         );
     }
     let mut seen: BTreeSet<&str> = placed.folders.iter().map(|(f, _)| *f).collect();
-    let placed_names: BTreeSet<&str> = placed
+    let managed_names: BTreeSet<&str> = placed
         .folders
         .iter()
         .flat_map(|(_, skills)| skills.keys().map(String::as_str))
+        .chain(desired.skills.keys().map(String::as_str))
+        .chain(desired.excluded_skills.iter().map(String::as_str))
         .collect();
     for dir in harnesses.iter().flat_map(|l| l.skill_dirs) {
         if seen.insert(dir)
             && let Some(own) = managed.first()
         {
-            unlink_unused_skill_dir(plan, &home.join(dir), own, &managed[1..], &placed_names);
+            unlink_unused_skill_dir(plan, &home.join(dir), own, &managed[1..], &managed_names);
         }
     }
     plan.conflicts.extend(placed.stuck);
@@ -1049,28 +1071,35 @@ pub(super) fn same_file(path: &Path, source: &Path) -> Option<Vec<u8>> {
 }
 
 /// Removes every link into `own` from a folder Mixtape no longer places skills in, plus
-/// any adopted link (`adopt_roots`) whose skill name is already placed elsewhere by Mixtape
-/// (so secondary folders like `~/.pi/agent/skills` don't keep stale duplicates beside
-/// `~/.agents/skills`). Nothing else there is touched or reported.
+/// any adopted link (`adopt_roots`) whose skill is managed by Mixtape (placed elsewhere,
+/// turned off on this machine, or skipped via `requires`) or whose target sits inside an
+/// adopted Mixtape skills folder (`<adopt_root>/skills/...`). Unrelated links (outside
+/// `own` and `adopt_roots`, or unmanaged items directly in an adopted folder) stay untouched.
 fn unlink_unused_skill_dir(
     plan: &mut Plan,
     dir: &Path,
     own: &Path,
     adopt_roots: &[PathBuf],
-    placed_names: &BTreeSet<&str>,
+    managed_names: &BTreeSet<&str>,
 ) {
     plan.look_for_leftovers(dir);
     let Ok(Some(current)) = current_entries(dir, "", "skill") else {
         return;
     };
+    let own = normalize(own);
     let mut roots = Vec::with_capacity(1 + adopt_roots.len());
-    roots.push(own.to_path_buf());
+    roots.push(own.clone());
     roots.extend_from_slice(adopt_roots);
+    let adopted_skills_dirs: Vec<PathBuf> = adopt_roots
+        .iter()
+        .map(|r| normalize(&r.join("skills")))
+        .collect();
     let planned = plan_skill_links(dir, &current, &BTreeMap::new(), &roots);
     for op in planned.ops {
         if let SkillOp::RemoveLink { name, target } = op {
-            let into_own = target.starts_with(own);
-            if into_own || placed_names.contains(name.as_str()) {
+            let into_own = target.starts_with(&own);
+            let into_adopted_skills = adopted_skills_dirs.iter().any(|s| target.starts_with(s));
+            if into_own || managed_names.contains(name.as_str()) || into_adopted_skills {
                 plan.actions.push(Action::RemoveLink {
                     path: dir.join(name),
                     target,

@@ -622,6 +622,9 @@ fn make_report(
             &paths.home,
             &crate::config::T3Config::load(&paths.config).unwrap_or_default(),
         ),
+        missing_requires: mixtape_core::distribution::sanitize_missing_requires(std::mem::take(
+            &mut out.missing_requires,
+        )),
     }
 }
 
@@ -646,6 +649,8 @@ struct Outcome {
     checkouts: Option<(Vec<ProjectRef>, Vec<checkout::Checkout>)>,
     /// Artifacts is on in the update this pass planned from.
     artifacts_on: bool,
+    /// Global skills with missing `requires` entries on this machine, even under `machines-on`.
+    missing_requires: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl Outcome {
@@ -791,6 +796,7 @@ fn apply_release(
             .push(format!("{e}; nothing is turned off on this machine")),
     }
     let skipped = desired.keep_what_runs_here(&paths.home, &config.machine);
+    out.missing_requires = desired.missing_requires.clone();
     said_once(paths, skipped, dry_run, out);
     if let Some(mcp) = desired.mcp.as_mut() {
         gateway_access(paths, config, dry_run, mcp, out);

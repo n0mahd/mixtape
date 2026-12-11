@@ -16,7 +16,9 @@ use askama::Template;
 use axum::extract::{Form, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use mixtape_core::catalog::{PLACEMENTS_FILE, Placement, Skill, SkillHome};
+use mixtape_core::catalog::{
+    MachineMode, PLACEMENTS_FILE, Placement, Skill, SkillHome, validate_machine_name,
+};
 use mixtape_core::kernel::{HarnessKind, Scope, Slug};
 use mixtape_fs::project_links::{
     ClaudeLinkBlock, ClaudeLinkState, LinkError, LinkOutcome, UnlinkOutcome, has_origin_remote,
@@ -196,6 +198,51 @@ pub(crate) async fn set_use(
     change::edit_placements(s, actor, message, move |p| {
         let mut placement = p.of(&home, &name).clone();
         placement.only_projects = projects;
+        p.set(&home, &name, placement);
+        Ok(())
+    })
+    .await
+}
+
+/// Sets a single machine's override mode (`Auto`, `Off`, or `On`) for a skill, as one commit.
+pub(crate) async fn set_machine(
+    s: &AppState,
+    actor: Actor<'_>,
+    home: SkillHome,
+    name: Slug,
+    machine: String,
+    mode: MachineMode,
+) -> Result<Outcome, ChangeError> {
+    let clean = validate_machine_name(&machine)
+        .map_err(|msg| ChangeError::Refused(msg.to_owned()))?
+        .to_owned();
+    let message = match mode {
+        MachineMode::Off => format!("Turn {name} off on {clean} in Mixtape"),
+        MachineMode::On => format!("Turn {name} on for {clean} in Mixtape"),
+        MachineMode::Auto => format!("Reset {name} on {clean} to automatic in Mixtape"),
+    };
+    change::edit_placements(s, actor, message, move |p| {
+        let mut placement = p.of(&home, &name).clone();
+        placement
+            .set_machine_mode(&clean, mode)
+            .map_err(str::to_owned)?;
+        p.set(&home, &name, placement);
+        Ok(())
+    })
+    .await
+}
+
+/// Clears all per-machine overrides for a skill, returning every machine to automatic rules.
+pub(crate) async fn reset_machines(
+    s: &AppState,
+    actor: Actor<'_>,
+    home: SkillHome,
+    name: Slug,
+) -> Result<Outcome, ChangeError> {
+    let message = format!("Reset {name} machines to automatic in Mixtape");
+    change::edit_placements(s, actor, message, move |p| {
+        let mut placement = p.of(&home, &name).clone();
+        placement.reset_machines();
         p.set(&home, &name, placement);
         Ok(())
     })
@@ -808,14 +855,16 @@ pub(crate) fn detail(
 
 /// Where this machine's agents differ from the switches, in words ("missing for Pi and
 /// Codex", "Grok still has it"). Empty until this machine has applied everything the owner
-/// saved (`delivered`): before that every difference only means "not sent yet".
+/// saved (`delivered`), and empty when the hub machine itself does not receive this skill
+/// (`!hub_receives`: skipped via `requires` or excluded via `machines-off`).
 #[must_use]
 pub fn machine_differs(
     switches: &[Switch],
     agents: &[views::AgentState],
     delivered: bool,
+    hub_receives: bool,
 ) -> Vec<String> {
-    if !delivered {
+    if !delivered || !hub_receives {
         return Vec::new();
     }
     let mut missing = Vec::new();
@@ -1208,7 +1257,75 @@ async fn use_in(
     finish(s, headers, result, &next, back_to).await
 }
 
+#[derive(Deserialize)]
+pub struct MachinesForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    machine: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    reset: String,
+    #[serde(default)]
+    scope: String,
+}
+
+/// `POST /skills/{home}/{name}/machines`: toggles one machine (`machine=<name>`,
+/// `mode=auto|on|off`) or resets all machine overrides (`reset=1`).
+pub(crate) async fn post_machines(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((home, name)): Path<(String, String)>,
+    Owner { body: Form(f), .. }: Owner<Form<MachinesForm>>,
+) -> Response {
+    machines(&s, &headers, &home, &name, f)
+        .await
+        .unwrap_or_else(|e| change::form_error(&headers, e))
+}
+
+async fn machines(
+    s: &AppState,
+    headers: &HeaderMap,
+    home: &str,
+    name: &str,
+    f: MachinesForm,
+) -> Result<Response, AppError> {
+    let snap = s.snapshot().await?;
+    let skill = find(&snap, home, name).ok_or(AppError::NotFound)?;
+    let scope = views::resolve_view_scope(&snap, &f.scope);
+    let back_to = back_href(Back::Page, skill, &scope);
+    let next = format!(
+        "/skills/{}/{}?scope={}&open=machines#machines",
+        skill.home.key(),
+        skill.name,
+        scope.key()
+    );
+    let actor = Actor::Owner {
+        headers,
+        csrf: &f.csrf,
+    };
+    let result = if f.reset == "1" || f.reset.eq_ignore_ascii_case("true") {
+        reset_machines(s, actor, skill.home.clone(), skill.name.clone()).await
+    } else {
+        let mode = MachineMode::from_id(&f.mode)
+            .ok_or_else(|| bad("Say auto, on, or off. Nothing changed."))?;
+        let machine = validate_machine_name(&f.machine).map_err(bad)?.to_owned();
+        set_machine(
+            s,
+            actor,
+            skill.home.clone(),
+            skill.name.clone(),
+            machine,
+            mode,
+        )
+        .await
+    };
+    finish(s, headers, result, &next, back_to).await
+}
+
 change::csrf_field!(AgentsForm);
+change::csrf_field!(MachinesForm);
 
 #[cfg(test)]
 mod tests {

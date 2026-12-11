@@ -22,6 +22,7 @@ the hub can't serve it and the update names one (decision 00XX).
   `POST /api/admin/skills/updates/check`, `POST /api/admin/skills/updates/apply`,
   `GET /api/admin/skills/{home}/{name}`, `PUT /api/admin/skills/{home}/{name}`,
   `DELETE /api/admin/skills/{home}/{name}`, `POST /api/admin/skills/{home}/{name}/agents`,
+  `GET /api/admin/skills/{home}/{name}/machines`, `POST /api/admin/skills/{home}/{name}/machines`,
   `POST /api/admin/skills/{home}/{name}/scope`, `GET /api/admin/instructions`,
   `POST /api/admin/instructions/claude-mode`, `GET /api/admin/instructions/{scope}`,
   `PUT /api/admin/instructions/{scope}`, `GET /api/admin/memory`,

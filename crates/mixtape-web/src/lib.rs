@@ -780,6 +780,10 @@ fn catalog_routes() -> Router<AppState> {
             "/skills/{home}/{name}/agents",
             post(skills_place::post_agents),
         )
+        .route(
+            "/skills/{home}/{name}/machines",
+            post(skills_place::post_machines),
+        )
         .route("/skills/{home}/{name}/use", post(skills_place::post_use))
         .route(
             "/skills/{home}/{name}/edit/{*path}",
@@ -1773,7 +1777,7 @@ async fn skills(
         .writer
         .as_ref()
         .map_or_else(Vec::new, |w| w.clients.list());
-    views::annotate_skill_skips(&mut v, &clients, &s.hub);
+    views::annotate_skill_machines(&mut v, &snap.catalog.placements, &clients, &s.hub);
     let mut page = s.page_scoped(&headers, "/skills", "Skills", &snap, &scope, true);
     let artifacts_active = artifacts::active(&s).is_some();
     let outside =
@@ -1844,7 +1848,7 @@ async fn skill_drawer(
         .writer
         .as_ref()
         .map_or_else(Vec::new, |w| w.clients.list());
-    views::annotate_skill_skips(&mut v, &clients, &s.hub);
+    views::annotate_skill_machines(&mut v, &snap.catalog.placements, &clients, &s.hub);
     let r = v
         .sections
         .iter_mut()
@@ -1880,19 +1884,31 @@ async fn skill_detail(
 ) -> PageResult {
     let snap = s.snapshot().await?;
     let mut v = views::skill_detail(&snap, &home, &name).ok_or(AppError::NotFound)?;
-    if !v.requires.is_empty() {
-        let clients = s
-            .writer
-            .as_ref()
-            .map_or_else(Vec::new, |w| w.clients.list());
-        v.skipped_machines = views::skipped_machines_for_skill(&clients, &name);
-    }
     let skill = snap
         .catalog
         .skills
         .iter()
         .find(|s| s.home.key() == home && s.name.as_str() == name)
         .ok_or(AppError::NotFound)?;
+    let clients = s
+        .writer
+        .as_ref()
+        .map_or_else(Vec::new, |w| w.clients.list());
+    let placement = snap.catalog.placements.of(&skill.home, &skill.name);
+    let machine_requires: &[String] = match skill.home {
+        mixtape_core::catalog::SkillHome::Project(_) => &[],
+        _ => &v.requires,
+    };
+    v.machines = views::skill_machines(
+        placement,
+        &name,
+        machine_requires,
+        &clients,
+        &s.hub,
+        q.open == "machines",
+    );
+    let hub_receives =
+        views::hub_receives_skill(placement, &name, machine_requires, &clients, &s.hub);
     // A link from a project's list carries it, so "This project only" means that one.
     let scope = views::resolve_scope(&snap, if q.scope.is_empty() { &home } else { &q.scope });
     let mut page = s.page(&headers, "/skills", v.name.clone(), &snap, &scope, false);
@@ -1911,7 +1927,8 @@ async fn skill_detail(
             .source(&skill.home, skill.name.as_str())
             .is_some())
     .then(|| format!("/skills/{home}/{name}/update"));
-    let differs = skills_place::machine_differs(&p.switches, &v.agents, snap.delivered);
+    let differs =
+        skills_place::machine_differs(&p.switches, &v.agents, snap.delivered, hub_receives);
     Ok(Html(
         SkillPage {
             page,

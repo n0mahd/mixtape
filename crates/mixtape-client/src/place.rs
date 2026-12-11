@@ -98,6 +98,31 @@ impl<'a> Placer<'a> {
         off: &BTreeSet<HarnessKind>,
         own: &[&'static str],
     ) {
+        self.add_inner(name, source, off, own, true);
+    }
+
+    /// Like [`Self::add`], but suppresses `stuck_on` conflict lines (used when a project's
+    /// own skill is turned off for this machine as a whole: link-based and switch-capable
+    /// project agents exclude it cleanly without raising red machine faults for agents that
+    /// read `.agents/skills` directly and lack project-level switch files).
+    pub(crate) fn add_best_effort(
+        &mut self,
+        name: &str,
+        source: &Path,
+        off: &BTreeSet<HarnessKind>,
+        own: &[&'static str],
+    ) {
+        self.add_inner(name, source, off, own, false);
+    }
+
+    fn add_inner(
+        &mut self,
+        name: &str,
+        source: &Path,
+        off: &BTreeSet<HarnessKind>,
+        own: &[&'static str],
+        report_stuck: bool,
+    ) {
         let s = self.solved(off, own);
         for f in &s.folders {
             self.folder(f).insert(name.to_owned(), source.to_path_buf());
@@ -118,7 +143,7 @@ impl<'a> Placer<'a> {
                     .insert(name.to_owned(), path);
             }
         }
-        if !s.stuck_on.is_empty() {
+        if report_stuck && !s.stuck_on.is_empty() {
             let who: Vec<&str> = s.stuck_on.iter().map(|k| k.display_name()).collect();
             let noun = self.noun;
             self.placed.stuck.push(format!(

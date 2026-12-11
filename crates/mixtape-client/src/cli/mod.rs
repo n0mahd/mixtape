@@ -43,6 +43,7 @@ pub const USAGE: &str = "\
   mxtp skills add <folder | github-url | owner/repo> [--name N] [--project P]
   mxtp skills edit <name> --file <path|-> [--project P]
   mxtp skills toggle <name> --agent <agent|all> --on|--off [--project P]
+  mxtp skills machines <name> [--project P] [--off M | --on M | --auto M | --reset] [--json]
   mxtp skills scope <name> --global | --projects a,b
   mxtp skills import [name | --all]             bring skills found outside Mixtape in
   mxtp skills updates [check | apply <name|--all> [--overwrite-conflicts]] [--json]
@@ -220,6 +221,9 @@ fn on_off(raw: &str, flag: &str) -> Result<bool, String> {
 pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String> {
     if noun == "instructions" && raw.first().copied() == Some("agents") {
         return instructions_agents(io, &raw[1..]);
+    }
+    if noun == "skills" && raw.first().copied() == Some("machines") {
+        return skills_machines(io, &raw[1..]);
     }
     let a = Args::parse(raw)?;
     let verb = a.word(0).unwrap_or("");
@@ -551,6 +555,14 @@ fn skills_list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
             if !off.is_empty() {
                 let _ = write!(line, "  off for {}", off.join(", "));
             }
+            let m_off = str_list(&k["placement"], "machines_off");
+            if !m_off.is_empty() {
+                let _ = write!(line, "  off on {}", m_off.join(", "));
+            }
+            let m_on = str_list(&k["placement"], "machines_on");
+            if !m_on.is_empty() {
+                let _ = write!(line, "  on for {}", m_on.join(", "));
+            }
             if let Some(only) = k["placement"]["only_projects"].as_array() {
                 let names: Vec<&str> = only.iter().filter_map(Value::as_str).collect();
                 let _ = write!(line, "  only in {}", names.join(", "));
@@ -704,6 +716,106 @@ fn skills_toggle(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         &format!("/api/admin/skills/{home}/{name}/agents"),
         Some(&json!({ "agent": agent, "on": on })),
     )
+}
+
+fn skills_machines(io: &mut dyn Io, raw: &[&str]) -> Result<ExitCode, String> {
+    let mut words: Vec<&str> = Vec::new();
+    let mut project: Option<String> = None;
+    let mut public = false;
+    let mut json_flag = false;
+    let mut action: Option<(&'static str, Option<String>)> = None;
+
+    let mut set_action = |kind: &'static str, val: Option<String>| -> Result<(), String> {
+        if action.is_some() {
+            return Err("pick one of --off, --on, --auto, or --reset".to_owned());
+        }
+        action = Some((kind, val));
+        Ok(())
+    };
+
+    let mut it = raw.iter().copied();
+    while let Some(w) = it.next() {
+        if w == "--json" {
+            json_flag = true;
+        } else if w == "--public" {
+            public = true;
+        } else if w == "--reset" {
+            set_action("reset", None)?;
+        } else if let Some(val) = w.strip_prefix("--project=") {
+            project = Some(val.to_owned());
+        } else if w == "--project" {
+            let val = it.next().ok_or("--project needs a project name")?;
+            project = Some(val.to_owned());
+        } else if let Some(val) = w.strip_prefix("--off=") {
+            set_action("off", Some(val.to_owned()))?;
+        } else if let Some(val) = w.strip_prefix("--on=") {
+            set_action("on", Some(val.to_owned()))?;
+        } else if let Some(val) = w.strip_prefix("--auto=") {
+            set_action("auto", Some(val.to_owned()))?;
+        } else if matches!(w, "--off" | "--on" | "--auto") {
+            let val = it
+                .next()
+                .ok_or_else(|| format!("{w} needs a machine name"))?;
+            let mode = match w {
+                "--off" => "off",
+                "--on" => "on",
+                "--auto" => "auto",
+                _ => unreachable!(),
+            };
+            set_action(mode, Some(val.to_owned()))?;
+        } else if w.starts_with("--") {
+            return Err(format!("{w} isn't an option here"));
+        } else {
+            words.push(w);
+        }
+    }
+
+    let name = seg(words.first().copied().ok_or("name the skill")?, "skill")?;
+    if words.len() > 1 {
+        return Err(format!("unexpected argument {:?}", words[1]));
+    }
+
+    let mut a = Args::default();
+    if let Some(p) = project {
+        a.values.push(("--project".to_owned(), p));
+    }
+    if public {
+        a.flags.push("--public".to_owned());
+    }
+    if json_flag {
+        a.flags.push("--json".to_owned());
+    }
+    let home = home_of(io, &a, &name)?;
+    let path = format!("/api/admin/skills/{home}/{name}/machines");
+
+    match action {
+        None => get_render(io, &a, &path, |io, v| {
+            let machines = arr(v, "machines");
+            if machines.is_empty() {
+                io.say("No paired machines yet.");
+                return;
+            }
+            for m in machines {
+                let state = if is_true(m, "active") { "on" } else { "off" };
+                let sub = text(m, "subtitle");
+                let hub_tag = if is_true(m, "hub") { " [Hub]" } else { "" };
+                if sub.is_empty() {
+                    io.say(&format!("{}{hub_tag}  {state}", text(m, "name")));
+                } else {
+                    io.say(&format!("{}{hub_tag}  {state}  ({sub})", text(m, "name")));
+                }
+            }
+        }),
+        Some(("reset", _)) => change(io, &a, "POST", &path, Some(&json!({ "reset": true }))),
+        Some((mode, Some(machine))) => change(
+            io,
+            &a,
+            "POST",
+            &path,
+            Some(&json!({ "machine": machine, "mode": mode })),
+        ),
+        Some((_, None)) => unreachable!(),
+    }
 }
 
 fn skills_scope(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
@@ -1735,5 +1847,115 @@ mod tests {
             .is_err()
         );
         assert_eq!(g.calls.len(), 0);
+    }
+
+    #[test]
+    fn skills_machines_cli_commands_and_validation() {
+        // Explicit --off with --project hits POST without calling /api/admin/skills.
+        let f = calls(
+            "skills",
+            &[
+                "machines",
+                "apple-release",
+                "--project",
+                "shop",
+                "--off",
+                "workstation",
+            ],
+            vec![],
+        );
+        assert_eq!(
+            f.calls,
+            [(
+                "POST".to_owned(),
+                "/api/admin/skills/shop/apple-release/machines".to_owned(),
+                Some(json!({ "machine": "workstation", "mode": "off" }))
+            )]
+        );
+
+        // --on and --auto look up scope when --project is omitted.
+        let list = json!({ "skills": [{ "name": "apple-release", "scope": "private" }] });
+        let f_on = calls(
+            "skills",
+            &["machines", "apple-release", "--on", "workstation"],
+            vec![list.clone()],
+        );
+        assert_eq!(
+            f_on.calls,
+            [
+                ("GET".to_owned(), "/api/admin/skills".to_owned(), None),
+                (
+                    "POST".to_owned(),
+                    "/api/admin/skills/private/apple-release/machines".to_owned(),
+                    Some(json!({ "machine": "workstation", "mode": "on" }))
+                )
+            ]
+        );
+
+        let f_auto = calls(
+            "skills",
+            &["machines", "apple-release", "--auto=workstation"],
+            vec![list.clone()],
+        );
+        assert_eq!(
+            f_auto.calls[1],
+            (
+                "POST".to_owned(),
+                "/api/admin/skills/private/apple-release/machines".to_owned(),
+                Some(json!({ "machine": "workstation", "mode": "auto" }))
+            )
+        );
+
+        let f_reset = calls(
+            "skills",
+            &["machines", "apple-release", "--reset"],
+            vec![list.clone()],
+        );
+        assert_eq!(
+            f_reset.calls[1],
+            (
+                "POST".to_owned(),
+                "/api/admin/skills/private/apple-release/machines".to_owned(),
+                Some(json!({ "reset": true }))
+            )
+        );
+
+        // No action flags inspects per-machine status via GET.
+        let status = json!({
+            "skill": "apple-release",
+            "machines": [
+                { "name": "macbook-air", "hub": false, "active": true, "mode": "auto", "subtitle": null },
+                { "name": "workstation", "hub": true, "active": false, "mode": "auto", "subtitle": "xcodebuild not installed" }
+            ]
+        });
+        let f_get = calls("skills", &["machines", "apple-release"], vec![list, status]);
+        assert_eq!(
+            f_get.calls[1],
+            (
+                "GET".to_owned(),
+                "/api/admin/skills/private/apple-release/machines".to_owned(),
+                None
+            )
+        );
+        assert_eq!(
+            f_get.said,
+            [
+                "macbook-air  on",
+                "workstation [Hub]  off  (xcodebuild not installed)",
+            ]
+        );
+
+        // Combining multiple actions or missing value is rejected before any network call.
+        for bad in [
+            &["machines"][..],
+            &["machines", "apple-release", "--off", "a", "--on", "b"][..],
+            &["machines", "apple-release", "--off", "a", "--reset"][..],
+            &["machines", "apple-release", "--off"][..],
+            &["machines", "apple-release", "--bogus"][..],
+        ] {
+            let mut g = Fake::default();
+            assert!(run(&mut g, "skills", bad).is_err(), "{bad:?}");
+            assert_eq!(g.calls.len(), 0, "{bad:?}");
+        }
     }
 }
