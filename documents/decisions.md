@@ -4582,3 +4582,40 @@ machine fault at all: a global skill whose only project has its own skill of tha
   readers, and security boundaries (no shell execution, no symlink escapes, no raw secrets,
   cross-machine action isolation, and `Merged != Done`) are enforced in the type system and
   contract tests from day one.
+
+## 00XX · 2026-12-11 · Live Work Board Hub ephemeral store & opt-in remote action consent
+- **Context.** Multi-machine coding sessions in T3 Code produce high-churn transient status
+  (active threads, questions waiting on the owner, `.t3-project/board.md` workstreams, and
+  `html_render` preview attachments) that needs a single Tactile Studio control plane on the
+  Hub (`/board`) without polluting `~/Knowledge` git history or letting a remote hub execute
+  actions on a machine without explicit local consent.
+- **Decision.**
+  - **Ephemeral `<state_dir>/board/` store (never in git).** `crates/mixtape-web/src/board/store.rs`
+    implements `mixtape_core::board::BoardStore` rooted strictly under `<state_dir>/board/`
+    (`0700` directories, `0600` files, symlink-refused bounded I/O), persisting a compact
+    ephemeral `state.json` snapshot and bounded preview files under
+    `<state_dir>/board/previews/<machine_id>/<attachment_id>.<ext>` (auto-pruned when dropped
+    from a report, expired, or when the machine is unpaired).
+  - **Paired-machine identity binding & server-clock lease invariants (`REV-135b`).**
+    `POST /api/board/report`, `PUT /api/board/previews/{file}`, and
+    `POST /api/board/actions/{id}/result` bind every write strictly to the authenticated
+    paired machine's canonical slug (`sanitize_machine_slug(&client.machine)`). Recording an
+    action result ALWAYS stamps `finished_at` from the Hub's server clock (ignoring
+    client-supplied timestamps) and scopes expired-lease pruning strictly to the calling
+    machine.
+  - **Opt-in local consent (`board_remote_actions = false` by default).** Machines report
+    read-only board state via WAL-debounced `mxtp daemon` sync (skipping silently when T3
+    Code is absent). Neither the Hub nor the client claims or executes remote `BoardAction`s
+    unless the machine's owner explicitly opts in locally via
+    `mxtp board remote-actions enable` (`board_remote_actions = true` in `client.toml`).
+  - **Sandboxed previews & pure SSE live refresh (`R-19`).** Hub previews at
+    `GET /board/preview/{machine_id}/{file}` carry strict opaque-origin sandbox headers
+    (`Content-Security-Policy: sandbox allow-scripts allow-forms; default-src 'none'; ...`,
+    `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, zero
+    `allow-same-origin`). Semantic board state or action changes bump `ui_events` (owner
+    `/ui/events` generation counter only; `/api/events` remains untouched) and `/board`
+    patches sections in place so mounted preview iframes never flicker.
+- **Consequences.** `~/Knowledge` stays clean and commit-free of live session churn, a
+  compromised machine cannot spoof or expire another machine's board state or leases,
+  remote replies require explicit per-machine opt-in, and untrusted `html_render` attachments
+  remain strictly sandboxed in an opaque origin.

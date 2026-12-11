@@ -109,6 +109,31 @@ pub fn is_valid_attachment_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Strictly parses a preview attachment filename (`<attachment_id>.<ext>`) into `(stem, ext)`.
+///
+/// Enforces [`is_valid_attachment_id`] on the stem and the strict extension allowlist
+/// (`html`, `png`, `jpg`, `jpeg`, `webp`). Rejects uppercase extensions, extra dots, paths,
+/// and leading `-`.
+#[must_use]
+pub fn parse_preview_filename(file: &str) -> Option<(&str, &str)> {
+    let (stem, ext) = file.rsplit_once('.')?;
+    if !is_valid_attachment_id(stem) {
+        return None;
+    }
+    if !matches!(ext, "html" | "png" | "jpg" | "jpeg" | "webp") {
+        return None;
+    }
+    Some((stem, ext))
+}
+
+/// Validates a [`MachineBoardReport`] envelope, fields, bounds, and byte budget.
+///
+/// # Errors
+/// Returns [`BoardValidationError`] on any invalid field or exceeded bound.
+pub fn validate_board_report(report: &MachineBoardReport) -> Result<(), BoardValidationError> {
+    report.validate()
+}
+
 /// Returns `true` when `s` is an exact 64-character ASCII hexadecimal SHA-256 digest.
 #[must_use]
 pub fn is_valid_sha256_hex(s: &str) -> bool {
@@ -540,6 +565,30 @@ pub struct BoardPreviewRef {
 }
 
 impl BoardPreviewRef {
+    /// Returns the canonical safe filename `<attachment_id>.<ext>` for this preview reference,
+    /// or `None` if `attachment_id` fails [`is_valid_attachment_id`].
+    #[must_use]
+    pub fn filename(&self) -> Option<String> {
+        if !is_valid_attachment_id(&self.attachment_id) {
+            return None;
+        }
+        let ext = match self.kind {
+            PreviewKind::HtmlRender => "html",
+            PreviewKind::Image => match self
+                .mime_type
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("image/jpeg" | "image/jpg") => "jpg",
+                Some("image/webp") => "webp",
+                _ => "png",
+            },
+        };
+        Some(format!("{}.{ext}", self.attachment_id))
+    }
+
     /// Validates `attachment_id`, optional `sha256` digest format, and string bounds.
     ///
     /// # Errors
@@ -697,6 +746,8 @@ pub struct MachineBoardReport {
     pub environment_id: Option<String>,
     pub collected_at: u64,
     #[serde(default)]
+    pub remote_actions_enabled: bool,
+    #[serde(default)]
     pub projects: Vec<BoardProject>,
     #[serde(default)]
     pub threads: Vec<BoardThread>,
@@ -716,6 +767,7 @@ impl MachineBoardReport {
             && self.machine_id == other.machine_id
             && self.machine_name == other.machine_name
             && self.environment_id == other.environment_id
+            && self.remote_actions_enabled == other.remote_actions_enabled
             && self.projects == other.projects
             && self.threads == other.threads
             && self.waiting_on_you == other.waiting_on_you

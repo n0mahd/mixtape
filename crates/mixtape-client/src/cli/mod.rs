@@ -32,6 +32,7 @@ pub const NOUNS: &[&str] = &[
     "sync",
     "cookies",
     "artifacts",
+    "board",
 ];
 
 /// The usage lines for these commands, joined to mxtp's own.
@@ -110,7 +111,12 @@ pub const USAGE: &str = "\
   mxtp artifacts … --as-owner                  on a paired machine, `artifacts` acts as the
                                                   machine (an agent); --as-owner uses your CLI
                                                   token instead, from a terminal only
-  mxtp settings artifacts on|off               turn Artifacts on or off on the hub";
+  mxtp settings artifacts on|off               turn Artifacts on or off on the hub
+  mxtp board status [--local] [--json]         Live Work Board across machines (or --local)
+  mxtp board reply <thread_id> <message> [--machine M] [--json]
+                                               queue a remote reply to a T3 Code thread
+  mxtp board remote-actions enable|disable|status
+                                               opt in/out of remote Work Board actions on this machine";
 
 /// Flags that take a value.
 const VALUE_FLAGS: &[&str] = &[
@@ -229,6 +235,9 @@ fn on_off(raw: &str, flag: &str) -> Result<bool, String> {
 /// The arguments don't make a command, or the hub refused it.
 #[allow(clippy::too_many_lines)]
 pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String> {
+    if noun == "board" {
+        return crate::board::cli::run_hub(io, raw);
+    }
     if noun == "instructions" && raw.first().copied() == Some("agents") {
         return instructions_agents(io, &raw[1..]);
     }

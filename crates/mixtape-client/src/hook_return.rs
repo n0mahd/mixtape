@@ -767,6 +767,7 @@ mod tests {
             memory_store: None,
             cookies: crate::config::CookiesConfig::default(),
             artifacts: crate::config::ArtifactsConfig::default(),
+            board_remote_actions: false,
         };
         let mut out = Vec::new();
         let code = run_cli_with(

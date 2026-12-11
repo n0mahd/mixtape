@@ -42,6 +42,7 @@ Each feature file starts with an H1 title and a short user-facing summary, keeps
 ## Features
 
 ### Hub web UI & library
+- [Live Work Board](./board.md) — Multi-machine `/board` control plane, stacked Needs you deck, sandboxed `html_render` previews & Lightbox, `Merged ≠ Done` workstreams, `/` Needs-you banner, opt-in remote replies, and `mxtp board` CLI.
 - [Home](./home.md) — 3-step Get started checklist, five-stripe count tiles (conditional Subagents/Cookies/Artifacts), prioritized To review (`Sync`, `Flags & problems`, `Incoming & updates`), and dismissible agent prompt tip.
 - [Skills](./skills.md) — Global/project/`All` skills list, unified Agent & tool skills (`#built-in`), calm provenance tags, Move to Global, SHA-256-pinned flag Dismiss/Restore, filter, editor, extra files, duplicate/copy, and bulk actions.
 - [Placements](./placements.md) — Per-agent skill switches, group switches, `Use in…` project scoping, Move to Global, optimistic saves.

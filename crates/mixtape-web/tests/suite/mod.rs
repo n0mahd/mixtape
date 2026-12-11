@@ -1,6 +1,7 @@
 mod artifacts;
 mod artifacts_api;
 mod artifacts_cli;
+mod board;
 mod cookies;
 mod core_mcp;
 mod dream;

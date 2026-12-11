@@ -725,6 +725,7 @@ mod client_end_to_end {
             memory_store: None,
             cookies,
             artifacts: mixtape_client::config::ArtifactsConfig::default(),
+            board_remote_actions: false,
         };
         config.save(&paths.config).unwrap();
         (paths, config)

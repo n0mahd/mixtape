@@ -1324,6 +1324,17 @@
         cancelReload();
         return;
       }
+      // Pages with [data-board-live] (/board) refresh sections in place so mounted
+      // sandboxed preview iframes never flicker on generation ticks.
+      if (document.querySelector("[data-board-live]")) {
+        currentGen = gen;
+        pendingRefresh = false;
+        cancelReload();
+        if (!document.hidden && !navigating) {
+          document.dispatchEvent(new CustomEvent("mixtape:board-refresh"));
+        }
+        return;
+      }
       // Pages with [data-poll] (such as /machines) refresh in place without a full reload.
       if (document.querySelector("[data-poll]")) {
         currentGen = gen;

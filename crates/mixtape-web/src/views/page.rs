@@ -12,6 +12,7 @@ use crate::icons;
 #[must_use]
 pub fn stripe(section: &str) -> &'static str {
     match section {
+        "/board" => "board",
         "/skills" => "skills",
         "/subagents" => "subagents",
         "/instructions" => "instructions",
@@ -33,6 +34,8 @@ pub struct NavItem {
     pub active: bool,
     /// The divider before it: the first section without a stripe.
     pub sep: bool,
+    /// Optional quiet amber badge count (shown only when > 0, e.g. Board Needs you).
+    pub badge: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -248,6 +251,7 @@ impl Page {
                 href: carry(href, scoped_page),
                 active: href == section,
                 sep: href == "/machines",
+                badge: 0,
             })
             .collect();
         let title = title.into();
@@ -348,6 +352,7 @@ impl Page {
                 href: "/subagents".to_owned(),
                 active,
                 sep: false,
+                badge: 0,
             },
         );
         if active && self.title != "Subagents" {
@@ -376,6 +381,7 @@ impl Page {
                 href: "/cookies".to_owned(),
                 active,
                 sep: false,
+                badge: 0,
             },
         );
         if active && self.title != "Cookies" {

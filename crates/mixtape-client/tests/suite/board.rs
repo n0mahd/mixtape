@@ -1452,3 +1452,326 @@ async fn overlay_board_cache_generation_prevents_stale_repopulation_after_action
         "expected exactly 2 sqlite3 core runs (GET #1 stale-discarded, GET #2 populated cache, GET #3 cache hit)"
     );
 }
+
+#[test]
+fn board_remote_actions_defaults_false_and_cli_toggles_client_toml() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = mixtape_client::config::Paths::new(tmp.path());
+    mixtape_client::config::Config {
+        hub: "https://hub.example.ts.net".into(),
+        client_id: "c1".into(),
+        token: "tok".into(),
+        machine: "laptop".into(),
+        adopt: Vec::new(),
+        project_roots: Vec::new(),
+        memory_store: None,
+        cookies: mixtape_client::config::CookiesConfig::default(),
+        artifacts: mixtape_client::config::ArtifactsConfig::default(),
+        board_remote_actions: false,
+    }
+    .save(&paths.config)
+    .unwrap();
+
+    // Default is false.
+    assert!(
+        !mixtape_client::config::Config::load(&paths.config)
+            .unwrap()
+            .board_remote_actions
+    );
+    assert_eq!(
+        mixtape_client::board::cli::run_cli(&paths, &["remote-actions", "status"]).unwrap(),
+        std::process::ExitCode::SUCCESS
+    );
+
+    // Enable -> true.
+    assert_eq!(
+        mixtape_client::board::cli::run_cli(&paths, &["remote-actions", "enable"]).unwrap(),
+        std::process::ExitCode::SUCCESS
+    );
+    assert!(
+        mixtape_client::config::Config::load(&paths.config)
+            .unwrap()
+            .board_remote_actions
+    );
+
+    // Disable -> false.
+    assert_eq!(
+        mixtape_client::board::cli::run_cli(&paths, &["remote-actions", "disable"]).unwrap(),
+        std::process::ExitCode::SUCCESS
+    );
+    assert!(
+        !mixtape_client::config::Config::load(&paths.config)
+            .unwrap()
+            .board_remote_actions
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn board_sync_skips_cleanly_when_t3_not_installed_and_enforces_local_consent_gate() {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::sync::{Arc, Mutex};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = mixtape_client::config::Paths::new(tmp.path());
+    let base_cfg = mixtape_client::config::Config {
+        hub: "http://127.0.0.1:9".into(),
+        client_id: "c1".into(),
+        token: "tok".into(),
+        machine: "laptop".into(),
+        adopt: Vec::new(),
+        project_roots: Vec::new(),
+        memory_store: None,
+        cookies: mixtape_client::config::CookiesConfig::default(),
+        artifacts: mixtape_client::config::ArtifactsConfig::default(),
+        board_remote_actions: false,
+    };
+
+    // 1. Without T3 installed (`statev2.sqlite` missing), sync skips cleanly with 0 faults.
+    let mut state = mixtape_client::board::BoardSyncState::default();
+    let collector_cfg = mixtape_client::board::BoardCollectorConfig::for_home(tmp.path(), "laptop");
+    let runner_cfg = mixtape_client::board::ActionRunnerConfig::for_home(tmp.path());
+    assert_eq!(
+        mixtape_client::board::sync_once_with(
+            &paths,
+            &base_cfg,
+            &mut state,
+            &collector_cfg,
+            &runner_cfg,
+            true,
+        )
+        .unwrap(),
+        mixtape_client::board::BoardSyncOutcome::Skipped
+    );
+
+    // 2. Stand up a tiny local HTTP server returning a queued action on /api/board/report,
+    //    and a fake `t3` script that logs any invocation to a file.
+    let t3_dir = tmp.path().join(".t3/userdata");
+    fs::create_dir_all(&t3_dir).unwrap();
+    fs::write(t3_dir.join("statev2.sqlite"), b"dummy").unwrap();
+    let fake_sqlite = tmp.path().join("fake-sqlite3");
+    fs::write(&fake_sqlite, "#!/bin/sh\nprintf '[]'\n").unwrap();
+    fs::set_permissions(&fake_sqlite, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let t3_log = tmp.path().join("t3-invocations.log");
+    let fake_t3 = tmp.path().join("fake-t3");
+    fs::write(
+        &fake_t3,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nprintf '{{\"status\":\"sent\"}}'\n",
+            t3_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_t3, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub_url = format!("http://{}", listener.local_addr().unwrap());
+    let seen_results: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_results_bg = Arc::clone(&seen_results);
+    std::thread::spawn(move || {
+        let mut report_count = 0usize;
+        for conn in listener.incoming().take(5) {
+            let Ok(conn) = conn else { break };
+            let mut reader = std::io::BufReader::new(conn);
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                break;
+            }
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = reader.read_exact(&mut body);
+            let resp_body = if first.starts_with("POST /api/board/report") {
+                report_count += 1;
+                if report_count <= 2 {
+                    json!({
+                        "changed": true,
+                        "missing_previews": [],
+                        "actions": [{
+                            "id": "act-test-1",
+                            "target_machine_id": "laptop",
+                            "action": {
+                                "type": "reply_thread",
+                                "thread_id": "thread-1",
+                                "message": "Proceed"
+                            },
+                            "created_at": 100,
+                            "expires_at": 400
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    json!({ "changed": false, "missing_previews": [], "actions": [] }).to_string()
+                }
+            } else if first.starts_with("POST /api/board/actions/act-test-1/result") {
+                seen_results_bg
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&body).into_owned());
+                json!({ "ok": true }).to_string()
+            } else {
+                json!({ "ok": true }).to_string()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = reader.get_mut().write_all(reply.as_bytes());
+        }
+    });
+
+    let mut client_cfg = base_cfg;
+    client_cfg.hub = hub_url;
+    let mut board_collector = collector_cfg;
+    board_collector.sqlite3_bin = Some(fake_sqlite);
+    let mut action_runner = runner_cfg;
+    action_runner.t3_bin = Some(fake_t3);
+
+    // With `board_remote_actions == false`, client MUST IGNORE returned actions!
+    let out_off = mixtape_client::board::sync_once_with(
+        &paths,
+        &client_cfg,
+        &mut state,
+        &board_collector,
+        &action_runner,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        out_off,
+        mixtape_client::board::BoardSyncOutcome::Synced {
+            changed: true,
+            previews_uploaded: 0,
+            actions_executed: 0,
+        }
+    );
+    assert!(
+        !t3_log.exists(),
+        "t3 must NEVER run when board_remote_actions is false"
+    );
+
+    // With `board_remote_actions == true`, client executes the action and reports the result!
+    client_cfg.board_remote_actions = true;
+    let out_on = mixtape_client::board::sync_once_with(
+        &paths,
+        &client_cfg,
+        &mut state,
+        &board_collector,
+        &action_runner,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        out_on,
+        mixtape_client::board::BoardSyncOutcome::Synced {
+            changed: true,
+            previews_uploaded: 0,
+            actions_executed: 1,
+        }
+    );
+    assert!(
+        t3_log.exists(),
+        "t3 must execute when board_remote_actions is true"
+    );
+    assert_eq!(seen_results.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn board_cli_status_and_reply_roundtrip_via_fake_io() {
+    struct FakeIo {
+        calls: Vec<(String, String, Option<serde_json::Value>)>,
+    }
+    impl mixtape_client::cli::Io for FakeIo {
+        fn call(
+            &mut self,
+            method: &str,
+            path: &str,
+            body: Option<&serde_json::Value>,
+        ) -> Result<serde_json::Value, String> {
+            self.calls
+                .push((method.to_owned(), path.to_owned(), body.cloned()));
+            if method == "GET" && path == "/api/admin/board" {
+                Ok(json!({
+                    "machines": [{
+                        "machine_id": "laptop",
+                        "machine_name": "laptop",
+                        "collected_at": 100,
+                        "received_at": 101,
+                        "remote_actions_enabled": true,
+                        "projects": 1,
+                        "threads": 1,
+                        "waiting_on_you": 1,
+                        "workstreams": 0
+                    }],
+                    "reports": [{
+                        "schema_version": 1,
+                        "machine_id": "laptop",
+                        "machine_name": "laptop",
+                        "collected_at": 100,
+                        "remote_actions_enabled": true,
+                        "projects": [],
+                        "threads": [{
+                            "thread_id": "thread-99",
+                            "project_id": "p1",
+                            "title": "Board PR"
+                        }],
+                        "waiting_on_you": [],
+                        "workstreams": [],
+                        "recent_done": []
+                    }],
+                    "recent_results": []
+                }))
+            } else if method == "POST" && path == "/api/admin/board/action" {
+                Ok(json!({
+                    "ok": true,
+                    "id": "act-123",
+                    "target_machine_id": "laptop",
+                    "expires_at": 500
+                }))
+            } else {
+                Err(format!("unexpected {method} {path}"))
+            }
+        }
+        fn read_text(&mut self, _: &str) -> Result<String, String> {
+            Err("unused".into())
+        }
+        fn read_skill(&mut self, _: &str) -> Result<(String, Vec<(String, String)>), String> {
+            Err("unused".into())
+        }
+        fn read_secret(&mut self, _: &str) -> Result<String, String> {
+            Err("unused".into())
+        }
+        fn exists(&self, _: &str) -> bool {
+            false
+        }
+        fn say(&mut self, _: &str) {}
+        fn note(&mut self, _: &str) {}
+    }
+
+    let mut io = FakeIo { calls: Vec::new() };
+    assert_eq!(
+        mixtape_client::board::cli::run_hub(&mut io, &["status", "--json"]).unwrap(),
+        std::process::ExitCode::SUCCESS
+    );
+    assert_eq!(
+        mixtape_client::board::cli::run_hub(&mut io, &["reply", "thread-99", "Ship", "it"])
+            .unwrap(),
+        std::process::ExitCode::SUCCESS
+    );
+    assert_eq!(io.calls.len(), 3);
+    assert_eq!(io.calls[2].0, "POST");
+    assert_eq!(io.calls[2].1, "/api/admin/board/action");
+    let payload = io.calls[2].2.as_ref().unwrap();
+    assert_eq!(payload["target_machine_id"], "laptop");
+    assert_eq!(payload["action"]["thread_id"], "thread-99");
+    assert_eq!(payload["action"]["message"], "Ship it");
+}

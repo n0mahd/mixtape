@@ -72,13 +72,12 @@ For terminal commands or scripts, after `mxtp login <hub-url>` once (`--json` to
     mxtp instructions set global --file AGENTS.md
     mxtp mcp secrets set search-api-key   # stdin or hidden prompt; also: mxtp subagents list|outside|import|propose
     mxtp sync status
+    mxtp board status [--local] [--json]  # also: mxtp board reply|remote-actions enable|disable
     mxtp status                           # this machine: pairing and pending changes
 
 ## 5. Security and sync
 
-- Your writes commit on the hub and **sync to the owner's machines in the background**
-  once enabled (`"syncing": true`): "Saved to your Mixtape hub; it syncs to your machines
-  on its own." Paused: resume on Settings. New passkeys or `mxtp` builds need a passkey.
+- Writes commit on the hub and **sync to machines in the background** once enabled (`"syncing": true`): "Saved to your Mixtape hub; it syncs to your machines on its own." Paused: resume on Settings. New passkeys or `mxtp` builds need a passkey.
 - Never put an API key or token in `mcp.toml`, a skill, a hook or git. Use
   `request_secret_link` (or `mxtp mcp secrets set <name>`) for **MCP → Secrets** and
   reference `{secret:<name>}`. Never ask the user to paste a secret into chat.

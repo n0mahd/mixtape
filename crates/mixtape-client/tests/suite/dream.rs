@@ -205,6 +205,7 @@ fn save_paired_config(paths: &Paths, hub: &MockHub, machine: &str) -> Config {
         memory_store: None,
         cookies: CookiesConfig::default(),
         artifacts: ArtifactsConfig::default(),
+        board_remote_actions: false,
     };
     cfg.save(&paths.config).unwrap();
     cfg
@@ -656,6 +657,7 @@ fn dream_helpers_are_idle_safe_when_disabled() {
         memory_store: None,
         cookies: CookiesConfig::default(),
         artifacts: ArtifactsConfig::default(),
+        board_remote_actions: false,
     };
     dream::spawn_maybe_if_due(&paths, &cfg);
     assert!(!paths.dream_lock.exists());
@@ -711,6 +713,7 @@ fn spawn_throttle_limits_idle_checks_to_15_minutes() {
         memory_store: None,
         cookies: CookiesConfig::default(),
         artifacts: ArtifactsConfig::default(),
+        board_remote_actions: false,
     };
     write_signed_dream_toml(
         &paths,

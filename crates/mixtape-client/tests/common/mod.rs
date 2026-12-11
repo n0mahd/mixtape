@@ -198,6 +198,7 @@ impl World {
                 memory_store: None,
                 cookies: mixtape_client::config::CookiesConfig::default(),
                 artifacts: mixtape_client::config::ArtifactsConfig::default(),
+                board_remote_actions: false,
             },
             state: State {
                 owner_keys: vec![key.owner()],

@@ -122,6 +122,7 @@ pub fn collect_machine_board(cfg: &BoardCollectorConfig) -> Result<MachineBoardR
         machine_name,
         environment_id,
         collected_at,
+        remote_actions_enabled: false,
         projects: project_bundle.projects,
         threads,
         waiting_on_you,

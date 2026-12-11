@@ -25,6 +25,7 @@ Mixtape runs as a single binary (`mxtp`): a private web hub (`mxtp hub`) over Ta
 - [Cookie Sync](https://docs.mxtp.dev/cookies.md): Carry browser sign-ins from the machine you browse on to your agent machines' Chromium, one site at a time, with values encrypted on the hub.
 - [Background Sync & Updates](https://docs.mxtp.dev/sync-and-updates.md): How edits become git commits and signed updates, how one-tap background sync works, instant wake over SSE, and self-updating mxtp.
 - [Artifacts](https://docs.mxtp.dev/artifacts.md): Publish HTML, Markdown and SVG pages or small static sites to your hub, keep every version, and share them with a link or on your own domain.
+- [Live Work Board](https://docs.mxtp.dev/board.md): Multi-machine Live Work Board on your Hub (/board) with WAL-debounced T3 Code sync, sandboxed HTML Render previews, and opt-in remote replies.
 
 ## For AI agents
 

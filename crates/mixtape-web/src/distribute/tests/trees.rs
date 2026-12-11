@@ -531,6 +531,7 @@ async fn a_machine_with_no_remote_applies_an_update_from_the_hub() {
         memory_store: None,
         cookies: mixtape_client::config::CookiesConfig::default(),
         artifacts: mixtape_client::config::ArtifactsConfig::default(),
+        board_remote_actions: false,
     };
     let state = mixtape_client::config::State {
         owner_keys: hub.writer().signer.owner_keys(),

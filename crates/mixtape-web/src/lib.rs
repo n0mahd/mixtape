@@ -13,6 +13,7 @@ mod artifacts;
 mod artifacts_api;
 mod assets;
 mod auth;
+mod board;
 mod change;
 pub mod clients;
 mod compress;
@@ -80,7 +81,7 @@ use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{any, delete, get, post};
+use axum::routing::{any, delete, get, post, put};
 use mixtape_fs::Sources;
 use mixtape_tailscale::{Peer, Refused, Serve};
 use serde::Deserialize;
@@ -178,6 +179,8 @@ pub struct AppState {
     tree_packs: Arc<tokio::sync::Semaphore>,
     /// Cookie sync's index and vault (decision 0110), when the hub can write.
     cookies: Option<Arc<cookies::CookieHub>>,
+    /// Ephemeral Live Work Board store (`<state_dir>/board/`, never in git), when writable.
+    board: Option<Arc<board::HubBoardStore>>,
     /// The artifact store (decision 0111), when the hub keeps one.
     artifacts: Option<Arc<dyn mixtape_core::artifacts::port::ArtifactStore>>,
     /// How artifacts are served, and what serving keeps between requests.
@@ -216,8 +219,15 @@ impl AppState {
                 .ok()
                 .map(|c| Arc::new(c.with_ui_events(ui_events.clone())))
         });
+        let board = writer.as_ref().and_then(|w| {
+            board::HubBoardStore::open(&w.state_dir)
+                .map_err(|e| tracing::warn!("live work board store is off: {e}"))
+                .ok()
+                .map(|b| Arc::new(b.with_ui_events(ui_events.clone())))
+        });
         Self {
             cookies,
+            board,
             gateway,
             updates,
             sources,
@@ -649,6 +659,7 @@ impl AppState {
         page.with_subagents(subagent_pages::enabled(self));
         page.with_cookies(cookies::pages::enabled(self));
         page.passkey_only = self.passkey_only;
+        board::decorate_nav(&mut page, self, section);
         artifacts::pages::decorate_nav(&mut page, self, section);
         edit::decorate(&mut page, self, headers);
         page
@@ -680,10 +691,47 @@ impl AppState {
         page.with_subagents(subagent_pages::enabled(self));
         page.with_cookies(cookies::pages::enabled(self));
         page.passkey_only = self.passkey_only;
+        board::decorate_nav(&mut page, self, section);
         artifacts::pages::decorate_nav(&mut page, self, section);
         edit::decorate(&mut page, self, headers);
         page
     }
+}
+
+/// Live Work Board pages, sandboxed previews, paired-machine sync, and CLI admin routes.
+fn board_routes() -> Router<AppState> {
+    Router::new()
+        .route("/board", get(board::pages::board_page))
+        .route("/board/action", post(board::pages::post_action))
+        .route(
+            "/board/preview/{machine_id}/{file}",
+            get(board::pages::get_preview),
+        )
+        .route(
+            "/api/board/report",
+            post(board::api::post_report).layer(axum::extract::DefaultBodyLimit::max(
+                mixtape_core::board::MAX_REPORT_BYTES,
+            )),
+        )
+        .route(
+            "/api/board/previews/{file}",
+            put(board::api::put_preview).layer(axum::extract::DefaultBodyLimit::max(
+                usize::try_from(mixtape_fs::board::MAX_IMAGE_PREVIEW_BYTES).unwrap_or(4 << 20),
+            )),
+        )
+        .route(
+            "/api/board/actions/{id}/result",
+            post(board::api::post_action_result).layer(axum::extract::DefaultBodyLimit::max(
+                board::api::MAX_ACTION_RESULT_BODY_BYTES,
+            )),
+        )
+        .route("/api/admin/board", get(board::api::api_admin_board))
+        .route(
+            "/api/admin/board/action",
+            post(board::api::api_admin_board_action).layer(axum::extract::DefaultBodyLimit::max(
+                board::api::MAX_ACTION_ENQUEUE_BODY_BYTES,
+            )),
+        )
 }
 
 /// Cookie sync's pages and forms, the machines' routes and the CLI's (decision 0110).
@@ -1053,6 +1101,7 @@ pub fn router(mut state: AppState, access: Access) -> Router {
         .merge(distribute_routes())
         .merge(mcp_oauth::routes())
         .merge(admin_api::routes())
+        .merge(board_routes())
         .merge(cookie_routes())
         .merge(artifacts::pages::routes(&state))
         .merge(artifacts_api::routes(&state))
@@ -1388,6 +1437,7 @@ fn is_non_html_path(path: &str) -> bool {
         || path.starts_with("/static/")
         || path.starts_with("/install/")
         || path.starts_with("/a/")
+        || path.starts_with("/board/preview/")
         || path.starts_with("/oauth/")
         || path.starts_with("/.well-known/")
 }
@@ -1480,6 +1530,8 @@ struct OverviewPage {
     sync_notice: Option<home::SyncNotice>,
     /// Skill updates the auto-update loop held back for the owner (edits, clashes, flags).
     held: Vec<AutoReviewItem>,
+    /// Compact "Needs you" banner at the top of `/` when any Live Work Board item waits.
+    board_needs: Option<board::NeedsBanner>,
 }
 
 impl OverviewPage {
@@ -1891,6 +1943,7 @@ async fn overview(
         v.tiles.push(t);
     }
     let held = s.updates.review_items_for(&snap).await;
+    let board_needs = board::needs_banner(&s);
     Ok(Html(
         OverviewPage {
             page,
@@ -1898,6 +1951,7 @@ async fn overview(
             start,
             sync_notice,
             held,
+            board_needs,
         }
         .render()?,
     ))

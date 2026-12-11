@@ -1,0 +1,356 @@
+{% extends "base.html" %}
+{% block scripts %}<script src="{{ crate::assets::url("board.js")|safe }}" defer></script>
+{% endblock %}
+{% block content %}
+<div id="board-root" class="board-root" data-board-live>
+  {% if !error_banner.is_empty() %}
+  <p class="marginalia flash warn-note" role="alert">{{ error_banner }}</p>
+  {% endif %}
+
+  {% if project_filters.len() > 1 || machine_filters.len() > 1 %}
+  <div class="board-filters" aria-label="Filter work board">
+    {% if project_filters.len() > 1 %}
+    <div class="filter-bar" role="group" aria-label="Projects" data-board-filter-group="project">
+      {% for f in project_filters %}
+      <a class="filter-btn{% if f.active %} active{% endif %}" href="{{ f.href }}" data-filter-project="{{ f.value }}"{% if f.active %} aria-current="true"{% endif %}>{{ f.label }}</a>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% if machine_filters.len() > 1 %}
+    <div class="filter-bar" role="group" aria-label="Machines" data-board-filter-group="machine">
+      {% for m in machine_filters %}
+      <a class="filter-btn{% if m.active %} active{% endif %}" href="{{ m.href }}" data-filter-machine="{{ m.value }}"{% if m.active %} aria-current="true"{% endif %}>{% if !m.freshness.is_empty() %}<span class="board-led {{ m.freshness }}" aria-hidden="true"></span>{% endif %}{{ m.label }}</a>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  <section id="board-needs-section" class="board-sec" aria-labelledby="board-needs-heading">
+    <div class="board-sec-head">
+      <h2 id="board-needs-heading" class="board-sec-label">
+        <span class="board-led {% if self.needs_count() > 0 %}warn{% else %}live{% endif %}" aria-hidden="true"></span>
+        <span data-deck-heading>{% if self.needs_count() == 0 %}Needs you · 0{% else if self.needs_count() == 1 %}Needs you · 1{% else %}Needs you · 1 of {{ self.needs_count() }}{% endif %}</span>
+      </h2>
+      {% if self.needs_count() > 1 %}
+      <div class="board-deck-controls">
+        <button type="button" class="board-sec-action" data-deck-prev aria-label="Previous item" title="Previous">‹</button>
+        <button type="button" class="board-sec-action" data-deck-next aria-label="Next item" title="Next">›</button>
+        <button type="button" class="board-sec-action" data-deck-spread data-total="{{ self.needs_count() }}">Show all {{ self.needs_count() }}</button>
+      </div>
+      {% endif %}
+    </div>
+
+    {% if needs.is_empty() %}
+    <div class="board-calm-banner" data-board-calm>
+      <div class="board-calm-left">
+        <span class="board-led live" aria-hidden="true"></span>
+        <span>All clear — nothing waiting on you.</span>
+      </div>
+      {% if machines.is_empty() %}
+      <span class="board-meta-quiet">Paired machines with T3 Code report automatically.</span>
+      {% endif %}
+    </div>
+    {% else %}
+    <div class="{{ self.deck_class() }}" data-deck-wrap>
+      <div class="needs-stack" data-needs-stack>
+        {% for item in needs %}
+        <article class="need-card{% if !loop.first %} hidden-in-stack{% endif %}" data-need-card data-need-id="{{ item.id }}" data-project="{{ item.project_slug }}" data-machine="{{ item.machine_id }}">
+          <div class="need-meta">
+            <span class="need-meta-left">
+              <strong>{{ item.project_title }}</strong>
+              <span aria-hidden="true">·</span>
+              <span>{{ item.kind_label }}</span>
+              {% if !item.updated_label.is_empty() %}
+              <span aria-hidden="true">·</span>
+              <span>{{ item.updated_label }}</span>
+              {% endif %}
+            </span>
+            <span class="meta-host">{{ item.machine_name }}</span>
+          </div>
+
+          <div class="need-title">{{ item.headline }}</div>
+          {% if !item.context_snippet.is_empty() %}
+          <p class="need-note">{{ item.context_snippet }}</p>
+          {% endif %}
+
+          {% for prev in item.previews %}
+          <div class="render-preview" data-preview-card>
+            <div class="render-bar">
+              <span class="r-left">{{ prev.kind_label }} · {{ prev.title }}</span>
+              <button type="button" class="r-expand" data-open-lightbox data-lb-url="{{ prev.url }}" data-lb-title="{{ prev.kind_label }} · {{ prev.title }}" data-lb-kind="{% if prev.is_html %}html{% else %}image{% endif %}">Expand ⤢</button>
+            </div>
+            <div class="render-frame-wrap">
+              {% if prev.is_html %}
+              <iframe class="board-preview-frame" src="{{ prev.url }}" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" loading="lazy" title="{{ prev.title }}" data-preview-src="{{ prev.url }}"></iframe>
+              {% else %}
+              <img class="board-preview-img" src="{{ prev.url }}" alt="{{ prev.title }}" loading="lazy">
+              {% endif %}
+            </div>
+          </div>
+          {% endfor %}
+
+          {% if item.is_local_only_kind %}
+          <div class="board-hint-row">
+            <span class="board-meta-quiet">{{ item.local_only_reason }}</span>
+          </div>
+          {% else if !item.remote_actions_enabled %}
+          <div class="board-hint-row board-consent-hint">
+            <span class="board-meta-quiet">Enable remote replies on <strong>{{ item.machine_name }}</strong> to reply from here.</span>
+            <details class="board-cli-hint">
+              <summary>CLI command</summary>
+              <code class="mono">mxtp board remote-actions enable</code>
+            </details>
+          </div>
+          {% else if !page.signed_in %}
+          <div class="board-hint-row">
+            <a class="button-plain button-small" href="/signin?next=/board">Sign in to reply</a>
+          </div>
+          {% else %}
+          <div class="need-actions">
+            {% for choice in item.choices %}
+            <form method="post" action="/board/action" class="board-inline-form" data-board-action>
+              <input type="hidden" name="csrf" value="{{ page.csrf }}">
+              <input type="hidden" name="machine" value="{{ item.machine_id }}">
+              {% if item.is_workflow_wait %}
+              <input type="hidden" name="action_type" value="signal_workflow">
+              <input type="hidden" name="run_id" value="{{ item.workflow_run_id }}">
+              <input type="hidden" name="wait_name" value="{{ item.workflow_wait_name }}">
+              <input type="hidden" name="message" value="{{ choice }}">
+              {% else %}
+              <input type="hidden" name="action_type" value="reply_thread">
+              <input type="hidden" name="thread_id" value="{{ item.thread_id }}">
+              <input type="hidden" name="message" value="{{ choice }}">
+              {% endif %}
+              <button type="submit" class="{% if loop.first %}button-ink{% else %}button-plain{% endif %} button-small">
+                <span class="board-kbd" aria-hidden="true">{{ loop.index }}</span>
+                <span>{{ choice }}</span>
+              </button>
+            </form>
+            {% endfor %}
+
+            {% if item.is_workflow_wait %}
+            <form method="post" action="/board/action" class="board-inline-form" data-board-action>
+              <input type="hidden" name="csrf" value="{{ page.csrf }}">
+              <input type="hidden" name="machine" value="{{ item.machine_id }}">
+              <input type="hidden" name="action_type" value="resume_workflow">
+              <input type="hidden" name="run_id" value="{{ item.workflow_run_id }}">
+              <button type="submit" class="button-plain button-small">Resume</button>
+            </form>
+            <form method="post" action="/board/action" class="board-inline-form" data-board-action>
+              <input type="hidden" name="csrf" value="{{ page.csrf }}">
+              <input type="hidden" name="machine" value="{{ item.machine_id }}">
+              <input type="hidden" name="action_type" value="withdraw_workflow">
+              <input type="hidden" name="run_id" value="{{ item.workflow_run_id }}">
+              <input type="hidden" name="wait_name" value="{{ item.workflow_wait_name }}">
+              <button type="submit" class="button-plain button-small">Withdraw</button>
+            </form>
+            {% endif %}
+
+            {% if !item.thread_id.is_empty() %}
+            <form method="post" action="/board/action" class="inline-reply" data-board-action>
+              <input type="hidden" name="csrf" value="{{ page.csrf }}">
+              <input type="hidden" name="machine" value="{{ item.machine_id }}">
+              {% if item.is_workflow_wait %}
+              <input type="hidden" name="action_type" value="signal_workflow">
+              <input type="hidden" name="run_id" value="{{ item.workflow_run_id }}">
+              <input type="hidden" name="wait_name" value="{{ item.workflow_wait_name }}">
+              {% else %}
+              <input type="hidden" name="action_type" value="reply_thread">
+              <input type="hidden" name="thread_id" value="{{ item.thread_id }}">
+              {% endif %}
+              <label class="sr" for="reply-{{ item.id }}">Reply to {{ item.project_title }}</label>
+              <input id="reply-{{ item.id }}" type="text" name="message" placeholder="Reply to {{ item.project_title }}…" required autocomplete="off">
+              <button type="submit" class="button-ink button-small">Send</button>
+            </form>
+            {% endif %}
+          </div>
+          {% endif %}
+        </article>
+        {% endfor %}
+      </div>
+      <div class="deck-peek-1" aria-hidden="true"></div>
+      <div class="deck-peek-2" aria-hidden="true"></div>
+    </div>
+    {% endif %}
+  </section>
+
+  <section id="board-workstreams-section" class="board-sec" aria-labelledby="board-ws-heading">
+    <div class="board-sec-head">
+      <h2 id="board-ws-heading" class="board-sec-label">
+        <span class="board-led pulse" aria-hidden="true"></span>
+        <span>Workstreams</span>
+      </h2>
+      {% if has_active_workstreams %}
+      <span class="board-meta-quiet">Click any row for PR &amp; details</span>
+      {% endif %}
+    </div>
+
+    {% if groups.is_empty() %}
+    <div class="board-calm-banner">
+      <div class="board-calm-left">
+        <span class="board-led idle" aria-hidden="true"></span>
+        <span>No active workstreams reported right now.</span>
+      </div>
+    </div>
+    {% else %}
+    <div class="proj-stack">
+      {% for g in groups %}
+      <section class="proj-card" data-ws-group="{{ g.key }}">
+        <div class="proj-head">
+          <div class="proj-head-left">
+            <span class="board-led {{ g.led_class }}" aria-hidden="true"></span>
+            <span class="proj-name">{{ g.label }}</span>
+            {% if !g.subtitle.is_empty() %}
+            <span class="proj-sub">{{ g.subtitle }}</span>
+            {% endif %}
+          </div>
+          <span class="count">{{ g.rows.len() }}</span>
+        </div>
+        {% for row in g.rows %}
+        <details class="ws-row-wrap" data-ws-id="{{ row.machine_id }}:{{ row.id }}" data-project="{{ row.project_slug }}" data-machine="{{ row.machine_id }}">
+          <summary class="ws-row {{ row.phase_class }}">
+            <span class="board-led {{ row.led_class }}" aria-hidden="true"></span>
+            <span class="ws-title">{{ row.title }}</span>
+            <span class="ws-right">
+              {% if selected_project == "all" %}
+              <span class="board-meta-quiet">{{ row.project_title }}</span>
+              {% endif %}
+              {% if multi_machine %}
+              <span class="meta-host">{{ row.machine_name }}</span>
+              {% endif %}
+              {% if let Some(prev) = row.preview %}
+              <button type="button" class="meta-preview" data-open-lightbox data-lb-url="{{ prev.url }}" data-lb-title="{{ prev.kind_label }} · {{ prev.title }}" data-lb-kind="{% if prev.is_html %}html{% else %}image{% endif %}">Preview</button>
+              {% endif %}
+              <span class="board-meta-{{ row.status_tone }}">{{ row.status_label }}</span>
+            </span>
+          </summary>
+          <div class="ws-detail">
+            <div class="ws-detail-meta">
+              <span class="mono">{{ row.id }}</span>
+              <span>{{ row.project_title }}</span>
+              <span>{{ row.machine_name }}</span>
+              {% if !row.branch.is_empty() %}
+              <span class="mono">{{ row.branch }}</span>
+              {% endif %}
+              {% if !row.owned_paths.is_empty() %}
+              <span class="mono">{{ row.owned_paths }}</span>
+              {% endif %}
+            </div>
+            {% if !row.verification.is_empty() %}
+            <p class="ws-detail-line"><strong>Verification:</strong> {{ row.verification }}</p>
+            {% endif %}
+            {% if !row.notes.is_empty() %}
+            <p class="ws-detail-line">{{ row.notes }}</p>
+            {% endif %}
+            {% if !row.pr_url.is_empty() %}
+            <div class="ws-detail-actions">
+              <a class="button-plain button-small" href="{{ row.pr_url }}" target="_blank" rel="noopener noreferrer">{% if let Some(n) = row.pr_number %}View PR #{{ n }}{% else %}View PR{% endif %} ↗</a>
+            </div>
+            {% endif %}
+          </div>
+        </details>
+        {% endfor %}
+      </section>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    {% if !done.is_empty() %}
+    <details class="board-done-fold" data-ws-done{% if !has_active_workstreams %} open{% endif %}>
+      <summary class="board-done-summary">
+        <span class="board-sec-label">
+          <span class="board-led live" aria-hidden="true"></span>
+          <span>Done (recent)</span>
+        </span>
+        <span class="count">{{ done.len() }}</span>
+      </summary>
+      <div class="board-done-list">
+        {% for item in done %}
+        <div class="done-row" data-project="{{ item.project_slug }}" data-machine="{{ item.machine_id }}">
+          <span class="done-ck" aria-hidden="true">✓</span>
+          <span class="done-title"><strong>{{ item.project_title }}</strong> · {{ item.title }}</span>
+          {% if !item.pr_url.is_empty() %}
+          <a class="mono done-link" href="{{ item.pr_url }}" target="_blank" rel="noopener noreferrer">{% if item.pr_or_commit.is_empty() %}PR{% else %}{{ item.pr_or_commit }}{% endif %}</a>
+          {% else if !item.pr_or_commit.is_empty() %}
+          <span class="mono board-meta-quiet">{{ item.pr_or_commit }}</span>
+          {% endif %}
+          {% if !item.completed_at.is_empty() %}
+          <span class="board-meta-quiet">{{ item.completed_at }}</span>
+          {% endif %}
+        </div>
+        {% endfor %}
+      </div>
+    </details>
+    {% endif %}
+  </section>
+
+  <div id="board-machines-section" class="board-bottom-grid">
+    <section class="quiet-sheet" aria-labelledby="board-machines-heading">
+      <div class="board-sec-head board-sec-head-tight">
+        <h2 id="board-machines-heading" class="board-sec-label">Machines</h2>
+        <span class="board-meta-quiet">{{ machines.len() }} reporting</span>
+      </div>
+      {% if machines.is_empty() %}
+      <p class="board-meta-quiet">No paired machines have sent a Work Board report yet.</p>
+      {% else %}
+      <ul class="board-machine-list">
+        {% for m in machines %}
+        <li class="board-machine-row">
+          <span class="board-machine-left">
+            <span class="board-led {{ m.freshness_class }}" aria-hidden="true"></span>
+            <strong class="mono">{{ m.machine_name }}</strong>
+            <span class="board-meta-quiet">{{ m.freshness_label }} · {{ m.last_seen }}</span>
+          </span>
+          <span class="board-machine-right">
+            <span class="board-meta-quiet">{{ m.projects_count }} proj · {{ m.threads_count }} threads</span>
+            {% if m.remote_actions_enabled %}
+            <span class="board-meta-ok">Remote replies on</span>
+            {% else %}
+            <span class="board-meta-quiet">Read-only</span>
+            {% endif %}
+            {% if m.pending_actions > 0 %}
+            <span class="board-meta-warn">{{ m.pending_actions }} queued</span>
+            {% endif %}
+          </span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+
+    <section class="quiet-sheet" aria-labelledby="board-activity-heading">
+      <div class="board-sec-head board-sec-head-tight">
+        <h2 id="board-activity-heading" class="board-sec-label">Recent replies</h2>
+      </div>
+      {% if recent_results.is_empty() %}
+      <p class="board-meta-quiet">Remote replies you send from this board appear here once executed on the target machine.</p>
+      {% else %}
+      <ul class="board-machine-list">
+        {% for r in recent_results %}
+        <li class="done-row">
+          <span class="{% if r.ok %}done-ck{% else %}board-meta-err{% endif %}" aria-hidden="true">{% if r.ok %}✓{% else %}!{% endif %}</span>
+          <span class="done-title">{{ r.message }}</span>
+          <span class="board-meta-quiet">{{ r.when }}</span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+  </div>
+
+  <div class="board-toast" data-board-toast role="status" aria-live="polite" hidden>
+    <span data-board-toast-text></span>
+  </div>
+
+  <dialog class="board-lightbox" id="board-lightbox" aria-labelledby="board-lb-title">
+    <div class="board-lb-sheet">
+      <div class="board-lb-head">
+        <span id="board-lb-title" class="board-lb-title">Preview</span>
+        <button type="button" class="button-plain button-small" data-close-lightbox>Close</button>
+      </div>
+      <div class="board-lb-body" data-lb-body></div>
+    </div>
+  </dialog>
+</div>
+{% endblock %}

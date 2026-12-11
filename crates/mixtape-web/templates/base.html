@@ -46,7 +46,7 @@
       </div>
       <ul class="nav">
         {% for n in page.nav %}
-        <li{% if n.sep %} class="nav-sep"{% endif %}><a href="{{ n.href }}" title="{{ n.label }}" aria-label="{{ n.label }}"{% if n.active %} class="active" aria-current="page"{% endif %}><span class="stripe{% if !n.stripe.is_empty() %} stripe-{{ n.stripe }}{% endif %}" aria-hidden="true"></span>{{ n.icon|safe }}<span class="label">{{ n.label }}</span></a></li>
+        <li{% if n.sep %} class="nav-sep"{% endif %}><a href="{{ n.href }}" title="{{ n.label }}" aria-label="{{ n.label }}"{% if n.active %} class="active" aria-current="page"{% endif %}><span class="stripe{% if !n.stripe.is_empty() %} stripe-{{ n.stripe }}{% endif %}" aria-hidden="true"></span>{{ n.icon|safe }}<span class="label">{{ n.label }}</span>{% if n.badge > 0 %}<span class="nav-badge" aria-label="{{ n.badge }} waiting on you">{{ n.badge }}</span>{% endif %}</a></li>
         {% endfor %}
       </ul>
       <div class="rail-foot">
