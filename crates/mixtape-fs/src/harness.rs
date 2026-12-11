@@ -6,10 +6,11 @@ use mixtape_core::distribution::{
     FoundHook, HarnessView, InstalledSkill, InstructionLink, InstructionView, ProjectHarness,
     ProjectView, SkillDir,
 };
-use mixtape_core::kernel::Slug;
+use mixtape_core::kernel::{HarnessKind, Slug};
 use serde_json::Value;
 
 use crate::paths::Sources;
+use crate::safe_path::{check_no_symlinks_along, read_bounded_regular};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
@@ -38,7 +39,7 @@ pub fn scan_harnesses(sources: &Sources) -> Vec<HarnessView> {
                 hook_config: layout.hook_config.map(|c| sources.display(&home.join(c))),
                 hooks: layout
                     .hook_config
-                    .map_or_else(Vec::new, |c| read_hooks(&home.join(c))),
+                    .map_or_else(Vec::new, |c| read_hooks(home, layout.kind, &home.join(c))),
             }
         })
         .collect()
@@ -200,12 +201,18 @@ fn imports(sources: &Sources, text: &str, stores: &[PathBuf]) -> bool {
         })
 }
 
-/// Reads hooks from a Claude-style config: `{"hooks": {Event: [{matcher, hooks: [..]}]}}`,
-/// comments allowed (Gemini CLI's `settings.json`). A folder (Grok Build's `~/.grok/hooks`,
-/// Copilot CLI's `~/.copilot/hooks`) holds any number of such files, read by name; Copilot's
-/// list handlers straight under the event, each with its own `matcher`.
-fn read_hooks(config: &Path) -> Vec<FoundHook> {
-    if config.is_dir() {
+/// Reads hooks from a harness's config file or folder.
+///
+/// - Claude Code, Codex, Muse, Gemini CLI, Grok Build, Copilot CLI:
+///   `{"hooks": {Event: [{matcher, hooks: [..]}]}}` (or direct handlers under `Event` for
+///   Copilot); comments allowed (Gemini CLI's `settings.json`). Folders (`~/.grok/hooks`,
+///   `~/.copilot/hooks`) read every `*.json` file in name order.
+/// - Antigravity (`~/.gemini/config/hooks.json`): top-level event arrays
+///   (`{"pre_run_command": [...]}`, `{"PreToolUse": [...]}`) and/or top-level named hook
+///   objects (`{"lint-checker": {"PostToolUse": [...]}}`); Mixtape's own `mixtape:*` entries
+///   are skipped.
+fn read_hooks(home: &Path, kind: HarnessKind, config: &Path) -> Vec<FoundHook> {
+    if matches!(check_no_symlinks_along(home, config, true), Ok(true)) {
         let mut files: Vec<PathBuf> = fs::read_dir(config)
             .into_iter()
             .flatten()
@@ -214,25 +221,76 @@ fn read_hooks(config: &Path) -> Vec<FoundHook> {
             .filter(|p| p.extension().is_some_and(|x| x == "json"))
             .collect();
         files.sort();
-        return files.iter().flat_map(|f| read_hook_file(f)).collect();
+        return files
+            .iter()
+            .flat_map(|f| read_hook_file_bounded(home, kind, f))
+            .collect();
     }
-    read_hook_file(config)
+    read_hook_file_bounded(home, kind, config)
 }
 
-fn read_hook_file(config: &Path) -> Vec<FoundHook> {
-    let too_big = fs::metadata(config).map_or(true, |m| !m.is_file() || m.len() > MAX_CONFIG_BYTES);
-    if too_big {
+/// Read-only hook file scan bounded inside `anchor`: refuses any symlink along
+/// `anchor..=config`, refuses path traversal outside `anchor`, enforces `MAX_CONFIG_BYTES`,
+/// and returns an empty list on any violation or missing file.
+pub(crate) fn read_hook_file_bounded(
+    anchor: &Path,
+    kind: HarnessKind,
+    config: &Path,
+) -> Vec<FoundHook> {
+    if !matches!(check_no_symlinks_along(anchor, config, false), Ok(true)) {
         return Vec::new();
     }
-    let Ok(text) = fs::read_to_string(config) else {
+    let Ok(bytes) = read_bounded_regular(config, MAX_CONFIG_BYTES) else {
         return Vec::new();
     };
-    let Ok(json) = mixtape_harness::jsonc::to_value(&text) else {
+    let Ok(text) = String::from_utf8(bytes) else {
         return Vec::new();
     };
+    parse_hooks_json(kind, &text)
+}
+
+fn parse_hooks_json(kind: HarnessKind, text: &str) -> Vec<FoundHook> {
+    let Ok(json) = mixtape_harness::jsonc::to_value(text) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    if kind == HarnessKind::Antigravity {
+        let Some(root) = json.as_object() else {
+            return found;
+        };
+        for (top_key, top_val) in root {
+            if top_key.starts_with(mixtape_harness::hooks::ANTIGRAVITY_PREFIX) {
+                continue;
+            }
+            if let Some(groups) = top_val.as_array() {
+                collect_event_hooks(kind, top_key, groups, &mut found);
+            } else if let Some(spec) = top_val.as_object() {
+                for (event, val) in spec {
+                    if let Some(groups) = val.as_array() {
+                        collect_event_hooks(kind, event, groups, &mut found);
+                    }
+                }
+            }
+        }
+        return found;
+    }
     let Some(events) = json.get("hooks").and_then(Value::as_object) else {
-        return Vec::new();
+        return found;
     };
+    for (event, groups) in events {
+        if let Some(list) = groups.as_array() {
+            collect_event_hooks(kind, event, list, &mut found);
+        }
+    }
+    found
+}
+
+fn collect_event_hooks(
+    kind: HarnessKind,
+    event: &str,
+    groups: &[Value],
+    found: &mut Vec<FoundHook>,
+) {
     let matcher_of = |v: &Value| {
         v.get("matcher")
             .and_then(Value::as_str)
@@ -240,36 +298,46 @@ fn read_hook_file(config: &Path) -> Vec<FoundHook> {
             .map(str::to_owned)
     };
     let command_of = |h: &Value| {
+        if h.get("type").is_some_and(|t| t.as_str() != Some("command")) {
+            return None;
+        }
         ["command", "bash"]
             .iter()
             .find_map(|k| h.get(*k).and_then(Value::as_str))
             .map(str::to_owned)
     };
-    let mut found = Vec::new();
-    for (event, groups) in events {
-        for group in groups.as_array().into_iter().flatten() {
-            let matcher = matcher_of(group);
-            let handlers: Vec<&Value> = match group.get("hooks").and_then(Value::as_array) {
-                Some(list) => list.iter().collect(),
-                None => vec![group],
+    for group in groups {
+        let matcher = matcher_of(group);
+        let handlers: Vec<&Value> = match group.get("hooks").and_then(Value::as_array) {
+            Some(list) => list.iter().collect(),
+            None => vec![group],
+        };
+        for hook in handlers {
+            let Some(command) = command_of(hook) else {
+                continue;
             };
-            for hook in handlers {
-                let Some(command) = command_of(hook) else {
-                    continue;
-                };
-                found.push(FoundHook {
-                    event: event.clone(),
-                    matcher: matcher.clone().or_else(|| matcher_of(hook)),
-                    command,
-                    timeout: hook
-                        .get("timeout")
-                        .or_else(|| hook.get("timeoutSec"))
-                        .and_then(Value::as_u64),
-                });
-            }
+            let raw_timeout = hook
+                .get("timeout")
+                .or_else(|| hook.get("timeoutSec"))
+                .and_then(Value::as_u64);
+            // Gemini CLI stores hook timeouts in milliseconds; normalize to seconds and drop
+            // zero or out-of-range (> u32::MAX) values so display, hook.toml manifests,
+            // `already_in_mixtape`, and `replaces` matching all agree.
+            let timeout = raw_timeout
+                .map(|raw| match kind {
+                    HarnessKind::Gemini => raw.div_ceil(1000),
+                    _ => raw,
+                })
+                .and_then(mixtape_harness::hooks::normalize_timeout_secs)
+                .map(u64::from);
+            found.push(FoundHook {
+                event: event.to_owned(),
+                matcher: matcher.clone().or_else(|| matcher_of(hook)),
+                command,
+                timeout,
+            });
         }
     }
-    found
 }
 
 /// For each project, what each harness loads from inside the repo: skill names from its

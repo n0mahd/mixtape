@@ -385,3 +385,706 @@ fn commands_and_subagents_outside_mixtape_are_found_once_in_their_own_format() {
     );
     assert_eq!(out.kept(), 1);
 }
+
+fn scan_hooks(sources: &Sources) -> Vec<outside::OutsideHook> {
+    let catalog = mixtape_fs::load_catalog(sources);
+    let harnesses = mixtape_fs::scan_harnesses(sources);
+    outside::scan(sources, &catalog, &harnesses, &Rules::default()).hooks
+}
+
+#[test]
+fn discovers_antigravity_top_level_and_named_hooks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let k = h.join("Knowledge");
+    fs::create_dir_all(h.join(".gemini/config")).unwrap();
+    write(&h.join(".gemini/hooks/guard.py"), "print('ok')\n");
+    write(
+        &h.join(".gemini/hooks/leaked.sh"),
+        "#!/bin/sh\necho ghp_abcdefghijklmnop1234567890\n",
+    );
+    write(
+        &h.join(".gemini/config/hooks.json"),
+        r#"{
+  "pre_run_command": [{"command": "python3 ~/.gemini/hooks/guard.py", "show_output": true}],
+  "post_write_code": [{"command": "bash ~/.gemini/hooks/leaked.sh", "timeout": 15}],
+  "pre_user_prompt": [{"command": "echo prompt-hook"}],
+  "post_cascade_response": [{"command": "echo cascade-done"}],
+  "lint-checker": {"PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./scripts/lint.sh", "timeout": 10}]}]},
+  "mixtape:managed-one": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "/opt/mixtape/hooks/managed-one/run.sh"}]}]}
+}"#,
+    );
+
+    let hooks = scan_hooks(&Sources {
+        home: h,
+        knowledge: k,
+        public_skills: None,
+        projects: Vec::new(),
+    });
+    let by_cmd = |cmd: &str| hooks.iter().find(|hk| hk.command == cmd).unwrap();
+    assert!(
+        hooks
+            .iter()
+            .all(|hk| !hk.command.contains("/opt/mixtape/hooks/"))
+    );
+
+    let ag_pre = by_cmd("python3 ~/.gemini/hooks/guard.py");
+    assert_eq!(ag_pre.kind, HarnessKind::Antigravity);
+    assert_eq!(ag_pre.event, "pre_run_command");
+    assert_eq!(
+        ag_pre.mixtape_event,
+        Some(mixtape_core::catalog::HookEvent::PreToolUse)
+    );
+    assert_eq!(ag_pre.blocked(), None);
+    assert_eq!(ag_pre.cleanup_notice(), None);
+    assert!(ag_pre.carry.file.is_some() && ag_pre.carry.machine_only.is_none());
+    let parsed: mixtape_core::catalog::HookManifest =
+        toml::from_str(&outside::hook_manifest(ag_pre, "box").unwrap()).unwrap();
+    assert_eq!(parsed.harnesses, Some(vec![HarnessKind::Antigravity]));
+    assert_eq!(parsed.replaces.as_deref(), Some(ag_pre.command.as_str()));
+
+    let ag_secret = by_cmd("bash ~/.gemini/hooks/leaked.sh");
+    assert!(ag_secret.carry.file.is_none());
+    assert!(
+        ag_secret
+            .carry
+            .machine_only
+            .as_deref()
+            .is_some_and(|m| m.contains("looks like a secret"))
+    );
+
+    let ag_prompt = by_cmd("echo prompt-hook");
+    assert_eq!(
+        ag_prompt.mixtape_event,
+        Some(mixtape_core::catalog::HookEvent::UserPrompt)
+    );
+    assert!(ag_prompt.blocked().is_some());
+    assert_eq!(by_cmd("echo cascade-done").blocked(), None);
+
+    let ag_named = by_cmd("./scripts/lint.sh");
+    assert_eq!(ag_named.event, "PostToolUse");
+    assert_eq!(ag_named.matcher.as_deref(), Some("run_command"));
+    assert_eq!(ag_named.timeout, Some(10));
+    assert_eq!(ag_named.blocked(), None);
+    assert!(ag_named.carry.machine_only.is_some());
+}
+
+#[test]
+fn discovers_gemini_cli_hooks_with_comments_and_ms_timeout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let k = h.join("Knowledge");
+    fs::create_dir_all(h.join(".gemini/tmp")).unwrap();
+    write(
+        &h.join(".gemini/settings.json"),
+        "{\n  // owner comment\n  \"hooks\": {\n    \"BeforeTool\": [\n      {\n        \"matcher\": \"run_shell_command\",\n        \"hooks\": [\n          {\"name\": \"no-force-push\", \"type\": \"command\", \"command\": \"echo gemini-guard\", \"timeout\": 5000},\n          {\"type\": \"command\", \"command\": \"/opt/mixtape/hooks/gm/run.sh # mixtape:gm\", \"timeout\": 5000}\n        ]\n      }\n    ]\n  }\n}\n",
+    );
+
+    let hooks = scan_hooks(&Sources {
+        home: h,
+        knowledge: k,
+        public_skills: None,
+        projects: Vec::new(),
+    });
+    assert_eq!(hooks.len(), 1, "{hooks:?}");
+    let gem = &hooks[0];
+    assert_eq!(gem.kind, HarnessKind::Gemini);
+    assert_eq!(gem.command, "echo gemini-guard");
+    assert_eq!(gem.timeout, Some(5));
+    assert_eq!(gem.blocked(), None);
+    assert_eq!(gem.cleanup_notice(), None);
+    let parsed: mixtape_core::catalog::HookManifest =
+        toml::from_str(&outside::hook_manifest(gem, "box").unwrap()).unwrap();
+    assert_eq!(parsed.timeout, Some(5));
+    assert_eq!(parsed.harnesses, Some(vec![HarnessKind::Gemini]));
+}
+
+#[test]
+fn unlocks_grok_and_copilot_hooks_with_cleanup_notices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let k = h.join("Knowledge");
+    fs::create_dir_all(h.join(".grok/hooks")).unwrap();
+    fs::create_dir_all(h.join(".copilot/hooks")).unwrap();
+    write(
+        &h.join(".grok/hooks/custom.json"),
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo grok-custom","timeout":12}]}]}}"#,
+    );
+    write(
+        &h.join(".grok/hooks/mixtape.json"),
+        r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/opt/mixtape/hooks/g/run.sh # mixtape:g"}]}]}}"#,
+    );
+    write(
+        &h.join(".copilot/hooks/custom.json"),
+        r#"{"version":1,"hooks":{"preToolUse":[{"type":"command","bash":"echo copilot-custom","matcher":"bash","timeoutSec":8}]}}"#,
+    );
+    write(
+        &h.join(".copilot/hooks/mixtape.json"),
+        r#"{"version":1,"hooks":{"Stop":[{"type":"command","command":"/opt/mixtape/hooks/c/run.sh # mixtape:c"}]}}"#,
+    );
+
+    let hooks = scan_hooks(&Sources {
+        home: h,
+        knowledge: k,
+        public_skills: None,
+        projects: Vec::new(),
+    });
+    assert_eq!(hooks.len(), 2, "{hooks:?}");
+    let by_cmd = |cmd: &str| hooks.iter().find(|hk| hk.command == cmd).unwrap();
+
+    let grok = by_cmd("echo grok-custom");
+    assert_eq!(grok.kind, HarnessKind::Grok);
+    assert_eq!(grok.blocked(), None);
+    assert_eq!(
+        grok.cleanup_notice().as_deref(),
+        Some("Remove the original file in ~/.grok/hooks/ after syncing so it doesn't run twice")
+    );
+    let grok_script = outside::hook_script(grok);
+    assert!(grok_script.contains("~/.grok/hooks/"));
+    assert_eq!(
+        mixtape_core::catalog::hook_command::wrapper_line(&grok_script),
+        Some("echo grok-custom")
+    );
+
+    let copilot = by_cmd("echo copilot-custom");
+    assert_eq!(copilot.kind, HarnessKind::Copilot);
+    assert_eq!(copilot.timeout, Some(8));
+    assert_eq!(copilot.blocked(), None);
+    assert_eq!(
+        copilot.cleanup_notice().as_deref(),
+        Some("Remove the original file in ~/.copilot/hooks/ after syncing so it doesn't run twice")
+    );
+    let copilot_script = outside::hook_script(copilot);
+    assert!(copilot_script.contains("~/.copilot/hooks/"));
+    assert_eq!(
+        mixtape_core::catalog::hook_command::wrapper_line(&copilot_script),
+        Some("echo copilot-custom")
+    );
+}
+
+#[test]
+fn discovers_global_settings_local_and_project_hooks_with_provenance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let k = h.join("Knowledge");
+    let shop = h.join("Projects/shop");
+    fs::create_dir_all(shop.join(".git")).unwrap();
+    fs::create_dir_all(h.join(".claude")).unwrap();
+
+    write(
+        &h.join(".claude/settings.local.json"),
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo local-override","timeout":7}]}]}}"#,
+    );
+    write(
+        &shop.join(".claude/settings.json"),
+        r#"{"hooks":{"PostToolUse":[{"matcher":"Edit","hooks":[
+          {"type":"command","command":"echo shop-claude-hook"},
+          {"type":"command","command":"/opt/mixtape/hooks/p/run.sh # mixtape:p"}
+        ]}]}}"#,
+    );
+    write(
+        &shop.join(".claude/settings.local.json"),
+        r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo shop-claude-local"}]}]}}"#,
+    );
+    write(
+        &shop.join(".codex/hooks.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo shop-codex-hook"}]}]}}"#,
+    );
+
+    let hooks = scan_hooks(&Sources {
+        home: h,
+        knowledge: k,
+        public_skills: None,
+        projects: vec![Project {
+            name: Slug::new("shop").unwrap(),
+            root: shop,
+        }],
+    });
+    assert_eq!(hooks.len(), 4, "{hooks:?}");
+    let by_cmd = |cmd: &str| hooks.iter().find(|hk| hk.command == cmd).unwrap();
+
+    let local = by_cmd("echo local-override");
+    assert_eq!(local.kind, HarnessKind::ClaudeCode);
+    assert_eq!(local.config, "~/.claude/settings.local.json");
+    assert_eq!(local.project(), None);
+    assert_eq!(local.blocked(), None);
+    assert_eq!(
+        local.cleanup_notice().as_deref(),
+        Some(
+            "Remove the original entry in ~/.claude/settings.local.json after syncing so it doesn't run twice"
+        )
+    );
+    let local_manifest: mixtape_core::catalog::HookManifest =
+        toml::from_str(&outside::hook_manifest(local, "box").unwrap()).unwrap();
+    assert_eq!(
+        local_manifest.replaces, None,
+        "settings.local.json must omit replaces so mxtp never deletes a global settings.json entry"
+    );
+
+    let p_claude = by_cmd("echo shop-claude-hook");
+    assert_eq!(p_claude.kind, HarnessKind::ClaudeCode);
+    assert_eq!(p_claude.config, "shop:.claude/settings.json");
+    assert_eq!(p_claude.project(), Some("shop"));
+    assert_eq!(
+        p_claude.blocked().as_deref(),
+        Some("Belongs to project shop; project hooks stay in their repo")
+    );
+    assert!(
+        p_claude
+            .cleanup_notice()
+            .as_deref()
+            .is_some_and(|n| n.contains("shop:.claude/settings.json"))
+    );
+
+    let p_local = by_cmd("echo shop-claude-local");
+    assert_eq!(p_local.config, "shop:.claude/settings.local.json");
+    assert_eq!(p_local.project(), Some("shop"));
+    assert_eq!(
+        p_local.blocked().as_deref(),
+        Some("Belongs to project shop; project hooks stay in their repo")
+    );
+
+    let p_codex = by_cmd("echo shop-codex-hook");
+    assert_eq!(p_codex.kind, HarnessKind::Codex);
+    assert_eq!(p_codex.config, "shop:.codex/hooks.json");
+    assert_eq!(p_codex.project(), Some("shop"));
+    assert_eq!(
+        p_codex.blocked().as_deref(),
+        Some("Belongs to project shop; project hooks stay in their repo")
+    );
+}
+
+#[test]
+fn local_and_project_hook_scans_refuse_symlinks_and_escaping_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let k = h.join("Knowledge");
+    let outside_dir = tmp.path().canonicalize().unwrap().join("outside");
+    let secret_cfg = outside_dir.join("evil.json");
+    write(
+        &secret_cfg,
+        r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo escaped"}]}]}}"#,
+    );
+
+    // Symlinked ~/.claude/settings.local.json must be refused.
+    fs::create_dir_all(h.join(".claude")).unwrap();
+    symlink(&secret_cfg, h.join(".claude/settings.local.json")).unwrap();
+
+    // Project 1: symlinked hook file inside `.claude` and `.codex`.
+    let p1 = h.join("Projects/p1");
+    fs::create_dir_all(p1.join(".claude")).unwrap();
+    fs::create_dir_all(p1.join(".codex")).unwrap();
+    symlink(&secret_cfg, p1.join(".claude/settings.json")).unwrap();
+    symlink(&secret_cfg, p1.join(".claude/settings.local.json")).unwrap();
+    symlink(&secret_cfg, p1.join(".codex/hooks.json")).unwrap();
+
+    // Project 2: symlinked `.claude` directory pointing outside the repo.
+    let p2 = h.join("Projects/p2");
+    fs::create_dir_all(&p2).unwrap();
+    let fake_claude = outside_dir.join("fake-claude");
+    write(
+        &fake_claude.join("settings.json"),
+        r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo dir-escape"}]}]}}"#,
+    );
+    symlink(&fake_claude, p2.join(".claude")).unwrap();
+
+    // Project 3: symlinked project root itself.
+    let real_p3 = outside_dir.join("real-p3");
+    write(
+        &real_p3.join(".claude/settings.json"),
+        r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo root-escape"}]}]}}"#,
+    );
+    let p3 = h.join("Projects/p3");
+    symlink(&real_p3, &p3).unwrap();
+
+    let sources = Sources {
+        home: h,
+        knowledge: k,
+        public_skills: None,
+        projects: vec![
+            Project {
+                name: Slug::new("p1").unwrap(),
+                root: p1,
+            },
+            Project {
+                name: Slug::new("p2").unwrap(),
+                root: p2,
+            },
+            Project {
+                name: Slug::new("p3").unwrap(),
+                root: p3,
+            },
+        ],
+    };
+    let catalog = mixtape_fs::load_catalog(&sources);
+    let harnesses = mixtape_fs::scan_harnesses(&sources);
+    let out = outside::scan(&sources, &catalog, &harnesses, &Rules::default());
+    assert!(
+        out.hooks.is_empty(),
+        "symlinked/escaping hook configs must never be read: {:?}",
+        out.hooks
+    );
+}
+
+#[test]
+fn global_replaces_never_suppresses_project_or_local_hooks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let k = h.join("Knowledge");
+    let shop = h.join("Projects/shop");
+    fs::create_dir_all(shop.join(".git")).unwrap();
+    fs::create_dir_all(h.join(".claude")).unwrap();
+
+    // Global Mixtape hook replacing `"echo shared-guard"`.
+    write(
+        &k.join("hooks/shared-guard/hook.toml"),
+        "description = \"Shared\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash\"\nrun = \"run.sh\"\nharnesses = [\"claude-code\"]\nreplaces = \"echo shared-guard\"\n",
+    );
+    write(
+        &k.join("hooks/shared-guard/run.sh"),
+        "#!/bin/sh\necho shared-guard\n",
+    );
+
+    let cfg = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo shared-guard"}]}]}}"#;
+    write(&h.join(".claude/settings.json"), cfg);
+    write(&h.join(".claude/settings.local.json"), cfg);
+    write(&shop.join(".claude/settings.json"), cfg);
+
+    let hooks = scan_hooks(&Sources {
+        home: h,
+        knowledge: k,
+        public_skills: None,
+        projects: vec![Project {
+            name: Slug::new("shop").unwrap(),
+            root: shop,
+        }],
+    });
+    let configs: Vec<&str> = hooks.iter().map(|hk| hk.config.as_str()).collect();
+    assert!(
+        !configs.contains(&"~/.claude/settings.json"),
+        "global settings.json entry is suppressed by already_in_mixtape: {configs:?}"
+    );
+    assert!(
+        configs.contains(&"~/.claude/settings.local.json"),
+        "settings.local.json must not be suppressed by global replaces: {configs:?}"
+    );
+    assert!(
+        configs.contains(&"shop:.claude/settings.json"),
+        "project hook must not be suppressed by global replaces: {configs:?}"
+    );
+    let proj = hooks
+        .iter()
+        .find(|hk| hk.config == "shop:.claude/settings.json")
+        .unwrap();
+    assert_eq!(
+        proj.blocked().as_deref(),
+        Some("Belongs to project shop; project hooks stay in their repo")
+    );
+}
+
+#[test]
+fn timeout_normalization_agrees_across_discovery_manifest_and_already_in_mixtape() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let k = h.join("Knowledge");
+    fs::create_dir_all(h.join(".gemini/config")).unwrap();
+
+    write(
+        &h.join(".gemini/settings.json"),
+        &format!(
+            r#"{{
+  "hooks": {{
+    "BeforeTool": [
+      {{
+        "matcher": "run_shell_command",
+        "hooks": [
+          {{"type": "command", "command": "echo gem-zero", "timeout": 0}},
+          {{"type": "command", "command": "echo gem-subsec", "timeout": 500}},
+          {{"type": "command", "command": "echo gem-max", "timeout": {}}}
+        ]
+      }}
+    ]
+  }}
+}}
+"#,
+            u64::MAX
+        ),
+    );
+    write(
+        &h.join(".gemini/config/hooks.json"),
+        &format!(
+            r#"{{
+  "pre_run_command": [
+    {{"command": "echo ag-zero", "timeout": 0}},
+    {{"command": "echo ag-max", "timeout": {}}}
+  ]
+}}
+"#,
+            u64::MAX
+        ),
+    );
+
+    let sources = Sources {
+        home: h,
+        knowledge: k.clone(),
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let hooks = scan_hooks(&sources);
+    assert_eq!(hooks.len(), 5, "{hooks:?}");
+    let by_cmd = |cmd: &str| hooks.iter().find(|hk| hk.command == cmd).unwrap();
+
+    assert_eq!(by_cmd("echo gem-zero").timeout, None);
+    assert_eq!(by_cmd("echo gem-subsec").timeout, Some(1));
+    assert_eq!(by_cmd("echo gem-max").timeout, None);
+    assert_eq!(by_cmd("echo ag-zero").timeout, None);
+    assert_eq!(by_cmd("echo ag-max").timeout, None);
+
+    // Every generated hook.toml is valid (never writes `timeout = 0`) and accepted by
+    // `hook_files::manifest_text`. Once committed to the store, `already_in_mixtape` agrees
+    // with discovery and suppresses all 5.
+    for (idx, hk) in hooks.iter().enumerate() {
+        let manifest_str = outside::hook_manifest(hk, "box").unwrap();
+        assert!(!manifest_str.contains("timeout = 0"), "{manifest_str}");
+        let parsed: mixtape_core::catalog::HookManifest = toml::from_str(&manifest_str).unwrap();
+        assert!(
+            mixtape_fs::hook_files::manifest_text(&mixtape_fs::hook_files::Fields::of(&parsed))
+                .is_ok(),
+            "manifest_text rejected imported manifest for {}: {manifest_str}",
+            hk.command
+        );
+        let dir = k.join(format!("hooks/brought-{idx}"));
+        write(&dir.join("hook.toml"), &manifest_str);
+        write(&dir.join("run.sh"), &outside::hook_script(hk));
+    }
+
+    let remaining = scan_hooks(&sources);
+    assert!(
+        remaining.is_empty(),
+        "already_in_mixtape must agree on normalized 0/subsec/u64::MAX timeouts: {remaining:?}"
+    );
+}
+
+#[test]
+fn harness_hook_scans_refuse_symlinks_for_gemini_antigravity_grok_and_copilot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let k = h.join("Knowledge");
+    let outside_dir = tmp.path().canonicalize().unwrap().join("outside");
+
+    let evil_ag = outside_dir.join("ag.json");
+    write(
+        &evil_ag,
+        r#"{"pre_run_command":[{"command":"echo escaped-ag"}]}"#,
+    );
+    let evil_gem = outside_dir.join("gem.json");
+    write(
+        &evil_gem,
+        r#"{"hooks":{"BeforeTool":[{"hooks":[{"type":"command","command":"echo escaped-gem"}]}]}}"#,
+    );
+    let evil_grok = outside_dir.join("grok.json");
+    write(
+        &evil_grok,
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo escaped-grok"}]}]}}"#,
+    );
+    let evil_copilot = outside_dir.join("copilot.json");
+    write(
+        &evil_copilot,
+        r#"{"version":1,"hooks":{"preToolUse":[{"type":"command","bash":"echo escaped-copilot"}]}}"#,
+    );
+
+    // Leaf symlinks for Antigravity, Gemini CLI, Grok, and Copilot.
+    fs::create_dir_all(h.join(".gemini/config")).unwrap();
+    symlink(&evil_ag, h.join(".gemini/config/hooks.json")).unwrap();
+    symlink(&evil_gem, h.join(".gemini/settings.json")).unwrap();
+    fs::create_dir_all(h.join(".grok/hooks")).unwrap();
+    symlink(&evil_grok, h.join(".grok/hooks/evil.json")).unwrap();
+    write(
+        &h.join(".grok/hooks/good.json"),
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo good-grok"}]}]}}"#,
+    );
+    fs::create_dir_all(h.join(".copilot/hooks")).unwrap();
+    symlink(&evil_copilot, h.join(".copilot/hooks/evil.json")).unwrap();
+
+    let sources = Sources {
+        home: h.clone(),
+        knowledge: k.clone(),
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let hooks = scan_hooks(&sources);
+    let cmds: Vec<&str> = hooks.iter().map(|hk| hk.command.as_str()).collect();
+    assert_eq!(
+        cmds,
+        ["echo good-grok"],
+        "only regular non-symlink hook read"
+    );
+
+    // Ancestor / directory symlinks must also be refused before `read_dir`.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let h2 = tmp2.path().canonicalize().unwrap();
+    let fake_gemini = outside_dir.join("fake-gemini");
+    write(
+        &fake_gemini.join("config/hooks.json"),
+        r#"{"pre_run_command":[{"command":"echo escaped-ag-dir"}]}"#,
+    );
+    write(
+        &fake_gemini.join("settings.json"),
+        r#"{"hooks":{"BeforeTool":[{"hooks":[{"type":"command","command":"echo escaped-gem-dir"}]}]}}"#,
+    );
+    symlink(&fake_gemini, h2.join(".gemini")).unwrap();
+
+    let fake_grok_hooks = outside_dir.join("fake-grok-hooks");
+    write(
+        &fake_grok_hooks.join("a.json"),
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo escaped-grok-dir"}]}]}}"#,
+    );
+    fs::create_dir_all(h2.join(".grok")).unwrap();
+    symlink(&fake_grok_hooks, h2.join(".grok/hooks")).unwrap();
+
+    let fake_copilot = outside_dir.join("fake-copilot");
+    write(
+        &fake_copilot.join("hooks/a.json"),
+        r#"{"version":1,"hooks":{"preToolUse":[{"type":"command","bash":"echo escaped-copilot-dir"}]}}"#,
+    );
+    symlink(&fake_copilot, h2.join(".copilot")).unwrap();
+
+    let hooks2 = scan_hooks(&Sources {
+        home: h2,
+        knowledge: k,
+        public_skills: None,
+        projects: Vec::new(),
+    });
+    assert!(
+        hooks2.is_empty(),
+        "ancestor/directory symlinks must never be read: {hooks2:?}"
+    );
+}
+
+#[test]
+fn discovers_antigravity_nested_hooks_and_skips_malformed_shapes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let k = h.join("Knowledge");
+    fs::create_dir_all(h.join(".gemini/config")).unwrap();
+
+    write(
+        &h.join(".gemini/config/hooks.json"),
+        r#"{
+  "hooks": {
+    "pre_run_command": [{"command": "echo nested-pre"}],
+    "post_write_code": [
+      42,
+      "str-entry",
+      null,
+      {"type": 123, "command": "echo bad-num-type"},
+      {"type": true, "command": "echo bad-bool-type"},
+      {"command": "echo valid-post"}
+    ]
+  }
+}"#,
+    );
+    let sources = Sources {
+        home: h.clone(),
+        knowledge: k.clone(),
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let hooks = scan_hooks(&sources);
+    let cmds: Vec<&str> = hooks.iter().map(|hk| hk.command.as_str()).collect();
+    assert_eq!(cmds, ["echo nested-pre", "echo valid-post"]);
+    assert_eq!(hooks[0].event, "pre_run_command");
+    assert_eq!(hooks[1].event, "post_write_code");
+
+    // Array root in hooks.json is skipped cleanly without panicking.
+    write(&h.join(".gemini/config/hooks.json"), "[]");
+    assert!(scan_hooks(&sources).is_empty());
+}
+
+#[test]
+fn grok_and_copilot_carried_script_security() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let k = h.join("Knowledge");
+    fs::create_dir_all(h.join(".grok/hooks")).unwrap();
+    fs::create_dir_all(h.join(".copilot/hooks")).unwrap();
+    fs::create_dir_all(h.join("scripts")).unwrap();
+
+    let clean = h.join("scripts/clean.sh");
+    write(&clean, "#!/bin/sh\necho ok\n");
+    symlink(&clean, h.join("scripts/linked.sh")).unwrap();
+    fs::write(h.join("scripts/oversized.sh"), vec![b'a'; 257 * 1024]).unwrap();
+    write(
+        &h.join("scripts/secret.sh"),
+        "#!/bin/sh\necho ghp_abcdefghijklmnop1234567890\n",
+    );
+
+    write(
+        &h.join(".grok/hooks/sec.json"),
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
+          {"type":"command","command":"bash ~/scripts/clean.sh"},
+          {"type":"command","command":"bash ~/scripts/linked.sh"},
+          {"type":"command","command":"bash ~/scripts/oversized.sh"},
+          {"type":"command","command":"bash ~/scripts/secret.sh"}
+        ]}]}}"#,
+    );
+    write(
+        &h.join(".copilot/hooks/sec.json"),
+        r#"{"version":1,"hooks":{"preToolUse":[
+          {"type":"command","bash":"bash ~/scripts/clean.sh"},
+          {"type":"command","bash":"bash ~/scripts/linked.sh"},
+          {"type":"command","bash":"bash ~/scripts/oversized.sh"},
+          {"type":"command","bash":"bash ~/scripts/secret.sh"}
+        ]}}"#,
+    );
+
+    let hooks = scan_hooks(&Sources {
+        home: h,
+        knowledge: k,
+        public_skills: None,
+        projects: Vec::new(),
+    });
+    for kind in [HarnessKind::Grok, HarnessKind::Copilot] {
+        let find = |script: &str| {
+            hooks
+                .iter()
+                .find(|hk| hk.kind == kind && hk.command.contains(script))
+                .unwrap_or_else(|| panic!("{kind:?} missing {script}"))
+        };
+        let ok = find("clean.sh");
+        assert!(ok.carry.file.is_some() && ok.carry.machine_only.is_none());
+
+        let link = find("linked.sh");
+        assert!(link.carry.file.is_none());
+        assert!(
+            link.carry
+                .machine_only
+                .as_deref()
+                .is_some_and(|m| m.contains("is a link")),
+            "{kind:?} link: {:?}",
+            link.carry.machine_only
+        );
+
+        let big = find("oversized.sh");
+        assert!(big.carry.file.is_none());
+        assert!(
+            big.carry
+                .machine_only
+                .as_deref()
+                .is_some_and(|m| m.contains("larger than 256 KB")),
+            "{kind:?} big: {:?}",
+            big.carry.machine_only
+        );
+
+        let sec = find("secret.sh");
+        assert!(sec.carry.file.is_none());
+        assert!(
+            sec.carry
+                .machine_only
+                .as_deref()
+                .is_some_and(|m| m.contains("looks like a secret")),
+            "{kind:?} secret: {:?}",
+            sec.carry.machine_only
+        );
+    }
+}
