@@ -244,6 +244,8 @@ pub(crate) async fn list_skills(s: &AppState, args: Value) -> ToolOutcome {
                     "only_projects": p.only_projects.as_ref().map(|set| {
                         set.iter().map(Slug::as_str).collect::<Vec<_>>()
                     }),
+                    "machines_off": p.machines_off.iter().collect::<Vec<_>>(),
+                    "machines_on": p.machines_on.iter().collect::<Vec<_>>(),
                 },
                 "skipped": sk.skipped,
             })

@@ -30,7 +30,7 @@ use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use mixtape_core::catalog::{ClaudeAgentsMd, SkillHome};
+use mixtape_core::catalog::{ClaudeAgentsMd, MachineMode, SkillHome, validate_machine_name};
 use mixtape_core::kernel::{HarnessKind, Slug};
 use mixtape_keystore::Secret;
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,10 @@ pub(crate) fn routes() -> Router<AppState> {
             get(skill_get).put(skill_put).delete(skill_delete),
         )
         .route("/api/admin/skills/{home}/{name}/agents", post(skill_agents))
+        .route(
+            "/api/admin/skills/{home}/{name}/machines",
+            get(skill_machines_get).post(skill_machines_post),
+        )
         .route("/api/admin/skills/{home}/{name}/scope", post(skill_scope))
         .route("/api/admin/instructions", get(instructions_list))
         .route("/api/admin/instructions/claude-mode", post(claude_mode))
@@ -408,6 +412,135 @@ async fn skill_agents(
     };
     let result =
         skills_place::set_agents(&s, Actor::Cli(&auth), vec![(home, name)], agent, body.on).await;
+    changed(
+        &s,
+        &w,
+        result,
+        vec![mixtape_core::catalog::PLACEMENTS_FILE.to_owned()],
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct SkillMachinesBody {
+    #[serde(default)]
+    machine: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    reset: bool,
+}
+
+async fn skill_machines_get(
+    State(s): State<AppState>,
+    Cli { w, .. }: Cli,
+    Path((home, name)): Path<(String, String)>,
+) -> Response {
+    let (home, name) = match (parse_home(&s, &home), slug(&name, "skill")) {
+        (Ok(h), Ok(n)) => (h, n),
+        (Err(r), _) | (_, Err(r)) => return *r,
+    };
+    let Ok(snap) = s.snapshot().await else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Couldn't read the store.",
+        );
+    };
+    let Some(skill) = snap
+        .catalog
+        .skills
+        .iter()
+        .find(|k| k.home == home && k.name == name)
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            &format!("Skill {name} isn't in {}.", home.key()),
+        );
+    };
+    let placement = snap.catalog.placements.of(&skill.home, &skill.name);
+    let clients = w.clients.list();
+    let machine_requires: &[String] = match skill.home {
+        SkillHome::Project(_) => &[],
+        _ => &skill.requires,
+    };
+    let view = crate::views::skill_machines(
+        placement,
+        skill.name.as_str(),
+        machine_requires,
+        &clients,
+        &s.hub,
+        false,
+    );
+    let machines: Vec<Value> = view
+        .rows
+        .iter()
+        .map(|r| {
+            json!({
+                "name": r.name,
+                "hub": r.hub,
+                "active": r.active,
+                "mode": r.mode,
+                "subtitle": r.subtitle,
+            })
+        })
+        .collect();
+    Json(json!({
+        "skill": skill.name.as_str(),
+        "scope": skill.home.key(),
+        "requires": skill.requires,
+        "machines_off": placement.machines_off.iter().collect::<Vec<_>>(),
+        "machines_on": placement.machines_on.iter().collect::<Vec<_>>(),
+        "machines": machines,
+    }))
+    .into_response()
+}
+
+async fn skill_machines_post(
+    State(s): State<AppState>,
+    Cli { w, auth }: Cli,
+    Path((home, name)): Path<(String, String)>,
+    Json(body): Json<SkillMachinesBody>,
+) -> Response {
+    let (home, name) = match (parse_home(&s, &home), slug(&name, "skill")) {
+        (Ok(h), Ok(n)) => (h, n),
+        (Err(r), _) | (_, Err(r)) => return *r,
+    };
+    if let Err(r) = known_skill(&s, &home, &name).await {
+        return *r;
+    }
+    let result = if body.reset {
+        if body.machine.is_some() || body.mode.is_some() {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Cannot combine reset with machine or mode.",
+            );
+        }
+        skills_place::reset_machines(&s, Actor::Cli(&auth), home, name).await
+    } else {
+        let Some(raw_machine) = body.machine.as_deref() else {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Name a machine or pass reset: true.",
+            );
+        };
+        let machine = match validate_machine_name(raw_machine) {
+            Ok(clean) => clean.to_owned(),
+            Err(msg) => return error(StatusCode::BAD_REQUEST, msg),
+        };
+        let Some(raw_mode) = body.mode.as_deref() else {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Say mode: \"auto\", \"on\", or \"off\".",
+            );
+        };
+        let Some(mode) = MachineMode::from_id(raw_mode) else {
+            return error(
+                StatusCode::BAD_REQUEST,
+                &format!("Unknown mode {raw_mode:?}. Say \"auto\", \"on\", or \"off\"."),
+            );
+        };
+        skills_place::set_machine(&s, Actor::Cli(&auth), home, name, machine, mode).await
+    };
     changed(
         &s,
         &w,
@@ -1764,5 +1897,181 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    async fn seed_apple_skill_hub() -> (SendHub, String) {
+        let hub = SendHub::new();
+        let (_, t) = token(&hub);
+        let put = api(
+            &hub,
+            &t,
+            "PUT",
+            "/api/admin/skills/private/apple-release",
+            Some(json!({
+                "content": "---\nname: apple-release\ndescription: Ship iOS builds\nrequires:\n  - xcodebuild\n---\n# Apple\n"
+            })),
+        )
+        .await;
+        assert_eq!(put["committed"], true, "{put}");
+        let _ = hub
+            .writer()
+            .clients
+            .pair("macbook-air", "me", None)
+            .unwrap();
+        let om = hub
+            .writer()
+            .clients
+            .pair("workstation", "me", None)
+            .unwrap();
+        let skip_msg =
+            "skill apple-release skipped here: requires xcodebuild (not installed)".to_owned();
+        hub.writer()
+            .clients
+            .record(
+                &om.id,
+                Some(mixtape_core::distribution::Report {
+                    release: Some(1),
+                    at: crate::clients::now(),
+                    harnesses: Vec::new(),
+                    problems: vec![skip_msg.clone()],
+                    problem_items: vec![mixtape_core::distribution::ReportedProblem {
+                        kind: mixtape_core::distribution::ProblemKind::SkillSkipped {
+                            name: "apple-release".to_owned(),
+                        },
+                        text: skip_msg,
+                    }],
+                    ..Default::default()
+                }),
+                &crate::clients::Build::default(),
+            )
+            .unwrap();
+        (hub, t)
+    }
+
+    #[tokio::test]
+    async fn skill_machines_admin_api_round_trip_and_validation() {
+        let (hub, t) = seed_apple_skill_hub().await;
+
+        let (status, html) = call(&hub.app, hub.get("/skills/private/apple-release")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains("<dt>Skipped on</dt>"), "{html}");
+        assert!(html.contains("<dt>Needs</dt>"), "{html}");
+        assert!(
+            html.contains(r#"<details id="machines" class="aside-machines" open>"#),
+            "{html}"
+        );
+        assert!(html.contains("xcodebuild not installed"), "{html}");
+        assert!(html.contains("1 of 2"), "{html}");
+
+        let got = api(
+            &hub,
+            &t,
+            "GET",
+            "/api/admin/skills/private/apple-release/machines",
+            None,
+        )
+        .await;
+        assert_eq!(got["machines"].as_array().unwrap().len(), 2, "{got}");
+        assert_eq!(got["machines"][1]["subtitle"], "xcodebuild not installed");
+
+        let on = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/skills/private/apple-release/machines",
+            Some(json!({ "machine": "workstation", "mode": "on" })),
+        )
+        .await;
+        assert_eq!(on["committed"], true, "{on}");
+        let toml = std::fs::read_to_string(hub.knowledge.join("mixtape/placements.toml")).unwrap();
+        assert!(toml.contains("machines-on = [\"workstation\"]"), "{toml}");
+
+        let (status, html) = call(&hub.app, hub.get("/skills/private/apple-release")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("On without xcodebuild"), "{html}");
+        assert!(html.contains("Reset to automatic"), "{html}");
+
+        for bad in [
+            json!({ "machine": "workstation", "mode": "bogus" }),
+            json!({ "machine": "bad/name", "mode": "off" }),
+            json!({ "machine": "workstation", "mode": "off", "reset": true }),
+        ] {
+            let (status, _) = call(
+                &hub.app,
+                req(
+                    "POST",
+                    "/api/admin/skills/private/apple-release/machines",
+                    Some(&t),
+                    Some(bad),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_machines_web_form_route_enforces_csrf_toggles_and_resets() {
+        let (hub, _) = seed_apple_skill_hub().await;
+        let form_req = |cookie: Option<String>, body: String| {
+            let mut b = axum::http::Request::builder()
+                .method("POST")
+                .uri("/skills/private/apple-release/machines")
+                .header("tailscale-user-login", crate::test_repo::LOGIN)
+                .header("origin", crate::test_repo::ORIGIN)
+                .header("content-type", "application/x-www-form-urlencoded");
+            if let Some(c) = cookie {
+                b = b.header("cookie", c);
+            }
+            b.body(axum::body::Body::from(body)).unwrap()
+        };
+
+        let (status, _) = call(
+            &hub.app,
+            form_req(None, "csrf=bad&machine=macbook-air&mode=off".to_owned()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let cookie = format!("{}={}", crate::auth::COOKIE, hub.cookie);
+        let res = tower::ServiceExt::oneshot(
+            hub.app.clone(),
+            form_req(
+                Some(cookie.clone()),
+                format!(
+                    "csrf={}&machine=macbook-air&mode=off&scope=global",
+                    hub.csrf
+                ),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let loc = res.headers().get("location").unwrap().to_str().unwrap();
+        assert!(
+            loc.starts_with("/skills/private/apple-release?")
+                && loc.contains("open=machines")
+                && loc.ends_with("#machines"),
+            "{loc}"
+        );
+        let toml = std::fs::read_to_string(hub.knowledge.join("mixtape/placements.toml")).unwrap();
+        assert!(toml.contains("machines-off = [\"macbook-air\"]"), "{toml}");
+
+        let res = tower::ServiceExt::oneshot(
+            hub.app.clone(),
+            form_req(
+                Some(cookie),
+                format!("csrf={}&reset=1&scope=global", hub.csrf),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let toml_after = std::fs::read_to_string(hub.knowledge.join("mixtape/placements.toml"))
+            .unwrap_or_default();
+        assert!(
+            !toml_after.contains("machines-off") && !toml_after.contains("machines-on"),
+            "{toml_after}"
+        );
     }
 }

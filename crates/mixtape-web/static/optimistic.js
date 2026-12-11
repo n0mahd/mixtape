@@ -108,9 +108,13 @@
 
   function isOn(sw) { return sw.getAttribute("aria-checked") === "true"; }
   function switchOf(form) { return form.querySelector('[role="switch"]'); }
-  // What a form posts next for a switch now showing `on`: "on" fields 0/1, "mode" off/on.
-  function nextValue(name, on) {
-    if (name === "on") return on ? "0" : "1";
+  // What a form posts next for a switch now showing `on`: explicit data-on/off-value when
+  // set, otherwise "on" fields 0/1, "mode" off/on.
+  function nextValue(f, on) {
+    if (f.hasAttribute("data-on-value") && f.hasAttribute("data-off-value")) {
+      return on ? f.getAttribute("data-on-value") : f.getAttribute("data-off-value");
+    }
+    if (f.name === "on") return on ? "0" : "1";
     return on ? "off" : "on";
   }
 
@@ -123,7 +127,7 @@
     var state = sw.querySelector(".toggle-state[data-on-text]");
     var text = state ? state.textContent : null;
     sw.setAttribute("aria-checked", on ? "true" : "false");
-    flips.forEach(function (f) { f.value = nextValue(f.name, on); });
+    flips.forEach(function (f) { f.value = nextValue(f, on); });
     if (state) state.textContent = on ? state.getAttribute("data-on-text") : state.getAttribute("data-off-text");
     undo.push(function () {
       sw.setAttribute("aria-checked", was ? "true" : "false");

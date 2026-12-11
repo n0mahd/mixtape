@@ -47,8 +47,9 @@ pub use page::{
 pub use risk::{Risk, RiskLine};
 pub(crate) use skills::rewrite_frontmatter_name;
 pub use skills::{
-    SkillDetail, SkillGroup, SkillRow, SkillSection, SkillsList, annotate_skill_skips,
-    default_copy_slug, skill_detail, skills, skills_library, skipped_machines_for_skill,
+    SkillDetail, SkillDrawerMachines, SkillGroup, SkillMachineMeta, SkillMachineRow, SkillMachines,
+    SkillRow, SkillSection, SkillsList, annotate_skill_machines, default_copy_slug,
+    hub_receives_skill, skill_detail, skill_machines, skills, skills_library,
 };
 
 /// Everything read for one request.

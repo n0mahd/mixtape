@@ -99,7 +99,7 @@ export async function gotoPage(owner, url) {
   const target = new URL(url, "http://mixtape.invalid");
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      await owner.goto(url, { waitUntil: "load" });
+      await owner.goto(url, { waitUntil: "load", timeout: 20000 });
       await owner.waitForLoadState("load");
       const current = new URL(owner.url());
       if (current.pathname === target.pathname && current.search === target.search && current.hash === target.hash) {
@@ -109,7 +109,7 @@ export async function gotoPage(owner, url) {
         throw new Error(`Expected navigation to ${url}, landed on ${owner.url()}`);
       }
     } catch (err) {
-      if (attempt === 2 || !/interrupted by another navigation|ERR_ABORTED/i.test(String(err))) throw err;
+      if (attempt === 2 || !/interrupted by another navigation|ERR_ABORTED|Timeout/i.test(String(err))) throw err;
       await owner.waitForLoadState("load").catch(() => {});
     }
   }

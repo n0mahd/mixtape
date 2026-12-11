@@ -145,6 +145,15 @@ pub struct PairResponse {
 /// At most this many outside hooks are reported per harness.
 pub const MAX_OUTSIDE_HOOKS_PER_HARNESS: usize = 50;
 
+/// At most this many global skills with missing `requires` entries are kept per report.
+pub const MAX_MISSING_REQUIRES_SKILLS: usize = 200;
+
+/// At most this many missing `requires` entries are kept per skill in a report.
+pub const MAX_MISSING_REQUIRES_PER_SKILL: usize = 20;
+
+/// Maximum character length of a skill name or requirement entry in [`Report::missing_requires`].
+const MAX_MISSING_REQUIRE_CHARS: usize = 120;
+
 /// Maximum character length of a reported outside hook's redacted command summary.
 pub const MAX_OUTSIDE_HOOK_COMMAND_CHARS: usize = 200;
 
@@ -302,6 +311,37 @@ pub fn sanitize_outside_hook(item: OutsideHookSummary) -> OutsideHookSummary {
             .map(|b| clean_bounded(&b, MAX_OUTSIDE_HOOK_FIELD_CHARS))
             .filter(|b| !b.is_empty()),
     }
+}
+
+/// Bounds and strips control characters from [`Report::missing_requires`].
+#[must_use]
+pub fn sanitize_missing_requires(
+    raw: std::collections::BTreeMap<String, Vec<String>>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut out = std::collections::BTreeMap::new();
+    for (skill, reqs) in raw {
+        if out.len() >= MAX_MISSING_REQUIRES_SKILLS {
+            break;
+        }
+        let skill = clean_bounded(&skill, MAX_MISSING_REQUIRE_CHARS);
+        if skill.is_empty() {
+            continue;
+        }
+        let mut cleaned = Vec::new();
+        for req in reqs {
+            if cleaned.len() >= MAX_MISSING_REQUIRES_PER_SKILL {
+                break;
+            }
+            let req = clean_bounded(&req, MAX_MISSING_REQUIRE_CHARS);
+            if !req.is_empty() && !cleaned.contains(&req) {
+                cleaned.push(req);
+            }
+        }
+        if !cleaned.is_empty() {
+            out.insert(skill, cleaned);
+        }
+    }
+    out
 }
 
 /// How one harness looks on a client after it applied a release.
@@ -602,6 +642,11 @@ pub struct Report {
     /// from older clients.
     #[serde(default, skip_serializing_if = "is_false")]
     pub t3_overlay_enabled: bool,
+    /// Global skills whose `requires` CLI/path entries are currently missing on this machine
+    /// (skill name → missing requirement names), recorded even when `machines-on` keeps the
+    /// skill installed. Absent in reports from older clients.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub missing_requires: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl Report {
@@ -726,6 +771,10 @@ mod tests {
                 kind: NetErrorKind::Dns,
             }),
             t3_overlay_enabled: true,
+            missing_requires: std::collections::BTreeMap::from([(
+                "apple-release".to_owned(),
+                vec!["xcodebuild".to_owned()],
+            )]),
             ..Report::default()
         };
         let json = serde_json::to_value(&report).unwrap();
@@ -736,6 +785,10 @@ mod tests {
         assert_eq!(json["problem_items"][2]["kind"], "write-failed");
         assert_eq!(json["last_contact_error"]["kind"], "dns");
         assert_eq!(json["t3_overlay_enabled"], true);
+        assert_eq!(
+            json["missing_requires"],
+            serde_json::json!({"apple-release": ["xcodebuild"]})
+        );
         assert_eq!(serde_json::from_value::<Report>(json).unwrap(), report);
     }
 
@@ -746,6 +799,7 @@ mod tests {
         assert!(report.typed_problems().is_none());
         assert_eq!(report.protocol_version, None);
         assert!(!report.t3_overlay_enabled);
+        assert!(report.missing_requires.is_empty());
         let again = serde_json::to_value(&report).unwrap();
         for absent in [
             "problem_items",
@@ -754,9 +808,43 @@ mod tests {
             "last_hub_ok_at",
             "last_contact_error",
             "t3_overlay_enabled",
+            "missing_requires",
         ] {
             assert!(again.get(absent).is_none(), "{absent} is left out");
         }
+    }
+
+    #[test]
+    fn sanitize_missing_requires_bounds_dedups_and_strips_controls() {
+        let mut raw = std::collections::BTreeMap::new();
+        raw.insert(String::new(), vec!["ignored".to_owned()]);
+        raw.insert(
+            "apple-\nrelease".to_owned(),
+            vec![
+                "xcodebuild".to_owned(),
+                "xcodebuild".to_owned(),
+                "  \t ".to_owned(),
+                "xcrun\r\n".to_owned(),
+            ],
+        );
+        for i in 0..(MAX_MISSING_REQUIRES_SKILLS + 25) {
+            raw.insert(
+                format!("skill-{i:04}"),
+                (0..(MAX_MISSING_REQUIRES_PER_SKILL + 5))
+                    .map(|j| format!("tool-{j}"))
+                    .collect(),
+            );
+        }
+        let cleaned = sanitize_missing_requires(raw);
+        assert_eq!(cleaned.len(), MAX_MISSING_REQUIRES_SKILLS);
+        assert_eq!(
+            cleaned.get("apple- release"),
+            Some(&vec!["xcodebuild".to_owned(), "xcrun".to_owned()])
+        );
+        assert_eq!(
+            cleaned.get("skill-0000").map(Vec::len),
+            Some(MAX_MISSING_REQUIRES_PER_SKILL)
+        );
     }
 
     #[test]

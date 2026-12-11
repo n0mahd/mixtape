@@ -716,7 +716,26 @@ requires: [ardia]
 
 - Bare names (like `ardia`) are checked as executables on `PATH` plus `~/.local/bin`, `/opt/homebrew/bin`, and `/usr/local/bin`.
 - Entries containing `/` (like `~/.local/bin/cua-driver`) are checked as paths (expanding leading `~/` or `$HOME/`).
-- On machines where a requirement is missing, `mxtp` skips linking the skill cleanly and reports it as a non-fault note shown on the **Skills** page (never turning **Machines** red).
+- On machines where a requirement is missing, `mxtp` skips linking the skill cleanly (never turning **Machines** red) and shows its per-machine state on the skill's detail page under **Machines** and calmly in the **Skills** list.
+
+### Per-machine overrides (`machines-off` / `machines-on`)
+
+By default, every machine receives a skill automatically (subject to any `requires` check). Open a skill's page and expand **Machines** (automatically expanded whenever a machine is off or overridden, and collapsed to a quiet one-liner like **Machines · All 3** when every machine gets it) to turn the skill off on specific machines or turn it on even when a required tool isn't installed. Overrides are stored in `mixtape/placements.toml` (`machines-off` and `machines-on`), sync in the background, and can be reset in one click (**Use on all machines** / **Reset to automatic**) or from the terminal:
+
+```sh
+# Inspect per-machine status for a skill
+mxtp skills machines apple-release
+
+# Exclude a skill on one machine (silent, no warning)
+mxtp skills machines code-review --off studio-mini
+
+# Force-enable a requires-gated skill on a machine
+mxtp skills machines apple-release --on workstation
+
+# Return one machine, or all machines, to automatic rules
+mxtp skills machines apple-release --auto workstation
+mxtp skills machines apple-release --reset
+```
 
 > [!NOTE]
 > A skill folder that bundles its own plugin manifest, MCP config, or hooks file is flagged and skipped by `mxtp` rather than installed blindly. Links inside a skill folder are followed only to plain files inside the same repository (never hidden paths like `.env` or `.git`).
@@ -2148,6 +2167,7 @@ mxtp skills show <name> [--project P | --public] [--file F] [--json]
 mxtp skills add <folder | github-url | owner/repo> [--name N] [--project P]
 mxtp skills edit <name> --file <path|-> [--project P]
 mxtp skills toggle <name> --agent <agent|all> --on|--off [--project P]
+mxtp skills machines <name> [--project P] [--off M | --on M | --auto M | --reset] [--json]
 mxtp skills scope <name> --global | --projects a,b
 mxtp skills import [name | --all]
 mxtp skills updates [check | apply <name|--all> [--overwrite-conflicts]] [--json]

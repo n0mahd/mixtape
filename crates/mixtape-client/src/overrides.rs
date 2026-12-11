@@ -46,9 +46,15 @@ pub fn save(path: &Path, overrides: &Overrides) -> Result<(), String> {
 
 /// Takes what is off on this machine out of what an update installs here.
 pub fn apply(overrides: &Overrides, desired: &mut Desired) {
-    desired
-        .skills
-        .retain(|name, _| !overrides.skills_off.iter().any(|o| o == name));
+    let excluded = &mut desired.excluded_skills;
+    desired.skills.retain(|name, _| {
+        if overrides.skills_off.iter().any(|o| o == name) {
+            excluded.insert(name.clone());
+            false
+        } else {
+            true
+        }
+    });
     desired.hooks.retain(|h| {
         !overrides
             .hooks_off

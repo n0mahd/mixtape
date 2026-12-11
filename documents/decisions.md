@@ -4432,6 +4432,47 @@ machine fault at all: a global skill whose only project has its own skill of tha
   with full git-history recoverability, while scanner-flagged, executable, auto-starting,
   oversized, and errored updates remain strictly gated behind individual review.
 
+## 00XX · 2026-12-11 · Per-machine skill controls and stale adopted-symlink pruning
+
+- **Context.** Skills with frontmatter `requires` (such as `apple-release` requiring
+  `xcodebuild`) were skipped automatically on machines lacking the tool, but owners had no
+  way in the hub or CLI to exclude an ordinary skill on a specific machine or opt a machine
+  into a `requires`-gated skill. Separately, when `adopt` included `~/Knowledge`, unused
+  secondary skill folders (such as `~/.pi/agent/skills`) only pruned adopted symlinks whose
+  skill name appeared in `placed_names`, leaving stale `~/.pi/agent/skills/<name> -> ~/Knowledge/skills/<name>`
+  links behind whenever a skill was skipped via `requires` or excluded on that machine, and
+  `/skills` still rendered stale agent marks and local `machine_differs` warnings on the hub
+  machine.
+- **Decision.**
+  - **Pure `Placement` machine overrides (`crates/mixtape-core/src/catalog/placement.rs`).**
+    Extend `Placement` (`kebab-case`, `deny_unknown_fields`) with `machines-off` and
+    `machines-on` (`BTreeSet<String>`), `MachineMode` (`Auto`, `Off`, `On`), case-insensitive
+    matching, strict mutual exclusivity, machine-name validation (`<= 128` bytes, no control
+    chars or `/` / `\`), and `reset_machines()`, eliding defaults so existing
+    `mixtape/placements.toml` files stay minimal.
+  - **Client sync and stale adopted-symlink pruning (`crates/mixtape-client/src/desired.rs`,
+    `crates/mixtape-client/src/plan.rs`, `crates/mixtape-client/src/project.rs`).**
+    `Desired::keep_what_runs_here` excludes `MachineMode::Off` skills silently (no
+    `SkillSkipped`), keeps `MachineMode::On` skills even when `requires` entries are missing
+    (no `SkillSkipped`), and records excluded skill names so `unlink_unused_skill_dir` prunes
+    stale links pointing into Mixtape's store, managed skill names, or `<adopt_root>/skills/`
+    while leaving unrelated external or unmanaged links untouched.
+  - **Smart Hybrid Hub UI, Admin API, and CLI (`crates/mixtape-web/src/views/skills.rs`,
+    `crates/mixtape-web/src/skills_place.rs`, `crates/mixtape-web/src/admin_api.rs`,
+    `crates/mixtape-client/src/cli/mod.rs`).**
+    Add a collapsible **Machines** section on the skill detail sidebar (`POST /skills/{home}/{name}/machines`)
+    that hides when `0` machines are paired or `1` machine is normal, collapses to a single
+    quiet line (`Machines · All N`) when `2+` machines are normal, and auto-expands whenever
+    any machine lacks a required tool or has a manual override, using a reversible 1-click
+    state machine (`Auto` ON ↔ `Off`, `Auto` OFF ↔ `On`, plus 1-click reset), plain-English
+    copy on `/skills` rows and drawers (no switches added to the main list), and full
+    suppression of bogus local `machine_differs` / `row.flag` / stale agent marks when the
+    hub machine does not receive the skill. Expose matching `GET`/`POST /api/admin/skills/{home}/{name}/machines`
+    and `mxtp skills machines <name> [--project P] [--off M | --on M | --auto M | --reset] [--json]`.
+- **Consequences.** Owners can control per-machine skill delivery from the Hub UI or terminal
+  with zero clutter on normal skills, zero trap states, and clean pruning of stale adopted
+  symlinks when a skill is skipped or turned off.
+
 ## 00XX · 2026-12-11 · Direct Hub import for remote & tool-owned outside hooks and Universal Import Parity
 
 - **Context.** On `/hooks#outside`, a user-installed hook binary under `~/.local/bin/*` on a

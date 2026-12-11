@@ -5,7 +5,8 @@ use std::sync::Mutex;
 
 use axum::http::{HeaderMap, header};
 use mixtape_core::distribution::{
-    MAX_OUTSIDE_HOOKS_PER_HARNESS, PROTOCOL_HEADER, PROTOCOL_VERSION, Report, sanitize_outside_hook,
+    MAX_OUTSIDE_HOOKS_PER_HARNESS, PROTOCOL_HEADER, PROTOCOL_VERSION, Report,
+    sanitize_missing_requires, sanitize_outside_hook,
 };
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +105,7 @@ fn sanitize_report(mut report: Report) -> Report {
         *count += sanitized.len();
         h.hooks_outside = sanitized;
     }
+    report.missing_requires = sanitize_missing_requires(report.missing_requires);
     report
 }
 
@@ -114,6 +116,7 @@ fn same_report(a: &Report, b: &Report) -> bool {
         && a.problems == b.problems
         && a.kept_edits == b.kept_edits
         && a.last_contact_error == b.last_contact_error
+        && a.missing_requires == b.missing_requires
 }
 
 /// A client just paired: its id, its token (shown once, never stored) and the machine
@@ -859,5 +862,49 @@ mod tests {
         // Secrets in persisted commands must also be redacted.
         let json = serde_json::to_string(&persisted).unwrap();
         assert!(!json.contains("secretvalue"), "{json}");
+    }
+
+    #[test]
+    fn missing_requires_is_sanitized_and_changes_trigger_persist() {
+        use std::collections::BTreeMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let clients = Clients::open(tmp.path());
+        let Paired { id, .. } = clients.pair("workstation", "me", None).unwrap();
+
+        let report_missing = Report {
+            release: Some(1),
+            at: 1_000_000,
+            missing_requires: BTreeMap::from([(
+                "apple-release".to_owned(),
+                vec!["xcodebuild\n".to_owned(), "xcodebuild".to_owned()],
+            )]),
+            ..Report::default()
+        };
+        assert!(
+            clients
+                .record_at(&id, Some(report_missing), &Build::default(), 1_000_000)
+                .unwrap()
+        );
+        let saved = Clients::open(tmp.path()).list()[0].report.clone().unwrap();
+        assert_eq!(
+            saved.missing_requires.get("apple-release"),
+            Some(&vec!["xcodebuild".to_owned()])
+        );
+
+        // Once xcodebuild is installed (within SEEN_EVERY), clearing missing_requires must
+        // count as news and persist immediately.
+        let report_cleared = Report {
+            release: Some(1),
+            at: 1_000_010,
+            ..Report::default()
+        };
+        assert!(
+            clients
+                .record_at(&id, Some(report_cleared), &Build::default(), 1_000_010)
+                .unwrap()
+        );
+        let saved_after = Clients::open(tmp.path()).list()[0].report.clone().unwrap();
+        assert!(saved_after.missing_requires.is_empty());
     }
 }
