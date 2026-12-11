@@ -93,6 +93,10 @@ pub struct Desired {
     /// `requires`, `machines-off`, or local overrides), so stale adopted symlinks in unused
     /// skill folders are pruned cleanly.
     pub excluded_skills: BTreeSet<String>,
+    /// Global skills whose `requires` CLI/path entries are missing on this machine (skill
+    /// name → missing requirement names), populated by [`Self::keep_what_runs_here`] even
+    /// when `machines-on` keeps the skill installed.
+    pub missing_requires: BTreeMap<String, Vec<String>>,
     /// This machine's paired name (populated by [`Self::keep_what_runs_here`]).
     pub machine: String,
     /// Where each skill goes. Only exceptions are listed.
@@ -183,10 +187,12 @@ impl Desired {
                 }
             }
         });
+        self.missing_requires.clear();
         let path_env = std::env::var_os("PATH");
         let placements_valid = !self.placements_invalid;
         let placements = &self.placements;
         let excluded = &mut self.excluded_skills;
+        let missing_requires = &mut self.missing_requires;
         self.skills.retain(|name, dir| {
             let mode = if placements_valid {
                 Slug::new(name.as_str())
@@ -196,6 +202,10 @@ impl Desired {
             } else {
                 MachineMode::Auto
             };
+            let missing = missing_skill_requires(home, dir, path_env.as_deref());
+            if !missing.is_empty() {
+                missing_requires.insert(name.clone(), missing.clone());
+            }
             match mode {
                 MachineMode::Off => {
                     excluded.insert(name.clone());
@@ -203,7 +213,6 @@ impl Desired {
                 }
                 MachineMode::On => true,
                 MachineMode::Auto => {
-                    let missing = missing_skill_requires(home, dir, path_env.as_deref());
                     if missing.is_empty() {
                         true
                     } else {

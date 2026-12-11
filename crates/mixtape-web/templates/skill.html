@@ -59,7 +59,7 @@
         <span class="aside-machines-title">Machines</span>
         <span class="aside-machines-right"><span class="aside-machines-count">{{ v.machines.summary }}</span><span class="chev" aria-hidden="true"></span></span>
       </summary>
-      <ul class="machine-list">
+      <ul class="aside-machine-list">
         {% for m in v.machines.rows %}
         <li class="machine-item">
           <form method="post" action="/skills/{{ v.home }}/{{ v.name }}/machines" class="place-form"{% if p.send %} data-send-on-save{% endif %} data-optimistic data-refresh="machines-slot machine-diff-slot">
@@ -67,10 +67,10 @@
             <input type="hidden" name="machine" value="{{ m.name }}">
             <input type="hidden" name="mode" value="{{ m.next_mode }}" data-flip data-on-value="{{ m.flip_on_value }}" data-off-value="{{ m.flip_off_value }}">
             <input type="hidden" name="scope" value="{{ p.scope }}">
-            <button type="submit" class="toggle machine-toggle" role="switch" aria-checked="{{ m.active }}" aria-label="Use {{ v.name }} on {{ m.name }}"{% if !p.can_change() %} disabled{% endif %}>
+            <button type="submit" class="toggle machine-toggle" role="switch" aria-checked="{{ m.active }}" aria-label="Use {{ v.name }} on {{ m.name }}"{% if m.subtitle.is_some() %} aria-describedby="machine-sub-{{ loop.index0 }}"{% endif %}{% if !p.can_change() %} disabled{% endif %}>
               <span class="machine-info">
                 <span class="machine-name-line"><span class="machine-name">{{ m.name }}</span>{% if m.hub %}<span class="badge">Hub</span>{% endif %}</span>
-                {% if let Some(sub) = m.subtitle %}<span class="machine-sub">{{ sub }}</span>{% endif %}
+                {% if let Some(sub) = m.subtitle %}<span id="machine-sub-{{ loop.index0 }}" class="machine-sub">{{ sub }}</span>{% endif %}
               </span>
               <span class="switch-track" aria-hidden="true"></span>
             </button>

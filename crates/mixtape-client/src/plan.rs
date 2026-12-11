@@ -1086,8 +1086,9 @@ fn unlink_unused_skill_dir(
     let Ok(Some(current)) = current_entries(dir, "", "skill") else {
         return;
     };
+    let own = normalize(own);
     let mut roots = Vec::with_capacity(1 + adopt_roots.len());
-    roots.push(own.to_path_buf());
+    roots.push(own.clone());
     roots.extend_from_slice(adopt_roots);
     let adopted_skills_dirs: Vec<PathBuf> = adopt_roots
         .iter()
@@ -1096,7 +1097,7 @@ fn unlink_unused_skill_dir(
     let planned = plan_skill_links(dir, &current, &BTreeMap::new(), &roots);
     for op in planned.ops {
         if let SkillOp::RemoveLink { name, target } = op {
-            let into_own = target.starts_with(own);
+            let into_own = target.starts_with(&own);
             let into_adopted_skills = adopted_skills_dirs.iter().any(|s| target.starts_with(s));
             if into_own || managed_names.contains(name.as_str()) || into_adopted_skills {
                 plan.actions.push(Action::RemoveLink {

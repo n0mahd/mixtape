@@ -459,10 +459,14 @@ async fn skill_machines_get(
     };
     let placement = snap.catalog.placements.of(&skill.home, &skill.name);
     let clients = w.clients.list();
+    let machine_requires: &[String] = match skill.home {
+        SkillHome::Project(_) => &[],
+        _ => &skill.requires,
+    };
     let view = crate::views::skill_machines(
         placement,
         skill.name.as_str(),
-        &skill.requires,
+        machine_requires,
         &clients,
         &s.hub,
         false,

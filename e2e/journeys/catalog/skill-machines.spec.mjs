@@ -9,22 +9,41 @@ import path from "node:path";
 import { test, expect, shot } from "../../lib/owner.mjs";
 import { machine } from "../../lib/world.mjs";
 import {
-  commitFiles,
   installHarnesses,
   mxtp,
   pairMachine,
-  remoteHead,
   seesSkill as sees,
   sendNow,
 } from "../../lib/distribute.mjs";
-import { agentsOnHub, flip } from "../../lib/library.mjs";
+import { agentsOnHub, commitSeed, flip } from "../../lib/library.mjs";
 
 const MISSING_BIN = "nonexistent-xcodebuild-t106";
 
 test.use({
   worldOptions: {
     tag: "skill-machines",
-    seedWith: (world) => agentsOnHub(world, ".claude", ".codex", ".pi/agent"),
+    seedWith: (world) => {
+      agentsOnHub(world, ".claude", ".codex", ".pi/agent");
+      const skillDir = path.join(world.knowledge, "skills/apple-release");
+      fs.mkdirSync(skillDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(skillDir, "SKILL.md"),
+        [
+          "---",
+          "name: apple-release",
+          "description: Build and upload macOS and iOS releases",
+          "requires:",
+          `  - ${MISSING_BIN}`,
+          "---",
+          "",
+          "# Apple Release",
+          "",
+          "Run xcodebuild archive and notarize.",
+          "",
+        ].join("\n"),
+      );
+      commitSeed(world, world.knowledge, "Add requires-gated apple-release skill");
+    },
   },
 });
 test.describe.configure({ mode: "serial" });
@@ -34,28 +53,7 @@ test("per-machine controls: Smart Hybrid UI, autosave, no-JS, and real mxtp sync
   browser,
   world,
 }) => {
-  // Add a requires-gated skill (`apple-release`) beside existing normal skills (`deploy`, `pdf-tools`).
-  const head = commitFiles(
-    world,
-    world.knowledge,
-    {
-      "skills/apple-release/SKILL.md": [
-        "---",
-        "name: apple-release",
-        "description: Build and upload macOS and iOS releases",
-        "requires:",
-        `  - ${MISSING_BIN}`,
-        "---",
-        "",
-        "# Apple Release",
-        "",
-        "Run xcodebuild archive and notarize.",
-        "",
-      ].join("\n"),
-    },
-    "Add requires-gated apple-release skill",
-  );
-  await expect.poll(() => remoteHead(world, "Knowledge"), { timeout: 15000 }).toBe(head);
+  test.slow();
   await sendNow(owner);
 
   // Pair 3 machines: macbook-air has the required CLI; workstation and studio-mini do not.
@@ -130,6 +128,9 @@ test("per-machine controls: Smart Hybrid UI, autosave, no-JS, and real mxtp sync
   const proSwitch = owner.getByRole("switch", { name: "Use apple-release on workstation" });
   await expect(proSwitch).toHaveAttribute("aria-checked", "false");
   await expect(proSwitch).toContainText(`${MISSING_BIN} not installed`);
+  const proSubId = await proSwitch.getAttribute("aria-describedby");
+  expect(proSubId).toBeTruthy();
+  await expect(owner.locator(`#${proSubId}`)).toHaveText(`${MISSING_BIN} not installed`);
   await shot(owner, "apple-release detail machines auto-open");
 
   // Flip workstation ON despite missing CLI (optimistic autosave).
@@ -146,7 +147,8 @@ test("per-machine controls: Smart Hybrid UI, autosave, no-JS, and real mxtp sync
   await expect(proSwitch).toContainText(`${MISSING_BIN} not installed`);
   await expect(owner.getByRole("button", { name: /Reset to automatic/ })).toHaveCount(0);
 
-  // Flip ON again, sync to workstation -> real mxtp installs apple-release without skipping!
+  // Flip ON again, sync to workstation -> real mxtp installs apple-release without skipping,
+  // while still reporting missing_requires so the Hub remembers the tool is absent.
   await flip(owner, proSwitch);
   await expect(proSwitch).toHaveAttribute("aria-checked", "true");
   await sendNow(owner);
@@ -154,16 +156,28 @@ test("per-machine controls: Smart Hybrid UI, autosave, no-JS, and real mxtp sync
   expect(proRunOn.code, proRunOn.out).toBe(0);
   expect(sees(pro, "claude-code", "apple-release")).toBe(true);
 
-  // Reset to automatic -> next mxtp run removes apple-release and re-reports missing CLI.
-  await owner.getByRole("button", { name: /Reset to automatic/ }).click();
-  await expect(owner.locator("html")).not.toHaveAttribute("data-saving", "");
+  // Reload after mxtp run, then click the MachineMode::On switch OFF directly -> must settle
+  // immediately OFF with `not installed` (never snapping back ON, never trapped in explicit Off!).
+  await owner.reload();
+  await expect(proSwitch).toHaveAttribute("aria-checked", "true");
+  await expect(proSwitch).toContainText(`On without ${MISSING_BIN}`);
+  await flip(owner, proSwitch);
+  await expect(proSwitch).toHaveAttribute("aria-checked", "false");
+  await expect(proSwitch).toContainText(`${MISSING_BIN} not installed`);
+  await expect(owner.getByRole("button", { name: /Reset to automatic/ })).toHaveCount(0);
   await sendNow(owner);
   const proRunAuto = await mxtp(pro, ["run"]);
   expect(proRunAuto.code, proRunAuto.out).toBe(0);
   expect(sees(pro, "claude-code", "apple-release")).toBe(false);
-  await owner.reload();
+
+  // Also verify "Reset to automatic" shortcut returns workstation from forced ON back to Auto.
+  await flip(owner, proSwitch);
+  await expect(proSwitch).toHaveAttribute("aria-checked", "true");
+  await owner.getByRole("button", { name: /Reset to automatic/ }).click();
+  await expect(owner.locator("html")).not.toHaveAttribute("data-saving", "");
   await expect(proSwitch).toHaveAttribute("aria-checked", "false");
   await expect(proSwitch).toContainText(`${MISSING_BIN} not installed`);
+  await expect(owner.getByRole("button", { name: /Reset to automatic/ })).toHaveCount(0);
 
   // 3. Normal skill detail page: collapsed quiet 1-liner "Machines · All 3".
   await owner.goto("/skills/private/deploy");

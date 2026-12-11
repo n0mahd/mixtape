@@ -796,14 +796,27 @@ pub struct SkillDetail {
     pub risk: Risk,
 }
 
-/// Extracts missing required tool names from a client's `SkillSkipped` report entry,
-/// e.g. `"skill apple-release skipped here: requires xcodebuild (not installed)"`.
+/// Returns missing required tool/path names reported by `client` for `skill_name`.
+///
+/// Returns `None` when `requires` is empty (so project skills or skills without `requires`
+/// never inherit a same-named global skill's missing-tool report). Prefers
+/// [`mixtape_core::distribution::Report::missing_requires`] (which stays populated even
+/// when `MachineMode::On` keeps the skill installed), falling back to parsing
+/// `ProblemKind::SkillSkipped` for older `mxtp` clients.
 fn reported_missing_tools(
     client: &crate::clients::Client,
     skill_name: &str,
-    fallback_requires: &[String],
+    requires: &[String],
 ) -> Option<Vec<String>> {
+    if requires.is_empty() {
+        return None;
+    }
     let rep = client.report.as_ref()?;
+    if let Some(tools) = rep.missing_requires.get(skill_name)
+        && !tools.is_empty()
+    {
+        return Some(tools.clone());
+    }
     let marker = "skipped here: requires ";
     for p in &rep.problem_items {
         let matches_skill = matches!(
@@ -826,7 +839,7 @@ fn reported_missing_tools(
                 .map(ToOwned::to_owned)
                 .collect();
             return Some(if tools.is_empty() {
-                fallback_requires.to_vec()
+                requires.to_vec()
             } else {
                 tools
             });
@@ -925,23 +938,29 @@ fn build_machine_row(
             subtitle: Some("Turned off".to_owned()),
         },
         MachineMode::On => {
-            let subtitle = (!requires.is_empty()).then(|| {
-                let tools = if info.missing_tools.is_empty() {
-                    requires
-                } else {
-                    &info.missing_tools
-                };
-                format!("On without {}", tools.join(", "))
-            });
-            SkillMachineRow {
-                name: info.name,
-                hub: info.hub,
-                active: true,
-                mode: "on",
-                next_mode: "auto",
-                flip_on_value: "auto",
-                flip_off_value: "on",
-                subtitle,
+            if !requires.is_empty() && !info.missing_tools.is_empty() {
+                SkillMachineRow {
+                    name: info.name,
+                    hub: info.hub,
+                    active: true,
+                    mode: "on",
+                    next_mode: "auto",
+                    flip_on_value: "auto",
+                    flip_off_value: "on",
+                    subtitle: Some(format!("On without {}", info.missing_tools.join(", "))),
+                }
+            } else {
+                SkillMachineRow {
+                    name: info.name,
+                    hub: info.hub,
+                    active: true,
+                    mode: "on",
+                    next_mode: "off",
+                    flip_on_value: "off",
+                    flip_off_value: "auto",
+                    subtitle: (!requires.is_empty() && !info.has_report)
+                        .then(|| "Waiting for first sync".to_owned()),
+                }
             }
         }
         MachineMode::Auto if !info.missing_tools.is_empty() => SkillMachineRow {
@@ -1048,6 +1067,53 @@ fn placement_for_row<'a>(placements: &'a Placements, row: &SkillRow) -> Option<&
     Some(placements.of(&home, &slug))
 }
 
+fn row_machine_meta(
+    n: usize,
+    on_names: &[String],
+    off_names: &[String],
+    off_missing_names: &[String],
+    missing_tools_unique: &[String],
+) -> Option<SkillMachineMeta> {
+    if n == 0 || on_names.len() == n {
+        None
+    } else if n >= 2 {
+        if on_names.is_empty() {
+            Some(SkillMachineMeta {
+                text: "Off on all machines".to_owned(),
+                title: format!("Off on all {n} machines"),
+            })
+        } else {
+            Some(SkillMachineMeta {
+                text: format!("{} of {n} machines", on_names.len()),
+                title: format!(
+                    "On {}; off on {}",
+                    on_names.join(", "),
+                    off_names.join(", ")
+                ),
+            })
+        }
+    } else if !off_missing_names.is_empty() {
+        let text = if missing_tools_unique.len() == 1 {
+            format!("Missing {}", missing_tools_unique[0])
+        } else {
+            format!("Missing {} tools", missing_tools_unique.len())
+        };
+        Some(SkillMachineMeta {
+            text,
+            title: format!(
+                "{} on {}",
+                missing_tools_subtitle(missing_tools_unique),
+                off_missing_names[0]
+            ),
+        })
+    } else {
+        Some(SkillMachineMeta {
+            text: "Turned off".to_owned(),
+            title: format!("Turned off on {}", off_names[0]),
+        })
+    }
+}
+
 fn build_row_machine_copy(
     placement: &Placement,
     skill_name: &str,
@@ -1080,44 +1146,13 @@ fn build_row_machine_copy(
     }
 
     let manage = href.map(|h| format!("{h}?open=machines#machines"));
-    let meta = if n == 0 || on_names.len() == n {
-        None
-    } else if n >= 2 {
-        if on_names.is_empty() {
-            Some(SkillMachineMeta {
-                text: "Off on all machines".to_owned(),
-                title: format!("Off on all {n} machines"),
-            })
-        } else {
-            Some(SkillMachineMeta {
-                text: format!("{} of {n} machines", on_names.len()),
-                title: format!(
-                    "On {}; off on {}",
-                    on_names.join(", "),
-                    off_names.join(", ")
-                ),
-            })
-        }
-    } else if !off_missing_names.is_empty() {
-        let text = if missing_tools_unique.len() == 1 {
-            format!("Missing {}", missing_tools_unique[0])
-        } else {
-            format!("Missing {} tools", missing_tools_unique.len())
-        };
-        Some(SkillMachineMeta {
-            text,
-            title: format!(
-                "{} on {}",
-                missing_tools_subtitle(&missing_tools_unique),
-                off_missing_names[0]
-            ),
-        })
-    } else {
-        Some(SkillMachineMeta {
-            text: "Turned off".to_owned(),
-            title: format!("Turned off on {}", off_names[0]),
-        })
-    };
+    let meta = row_machine_meta(
+        n,
+        &on_names,
+        &off_names,
+        &off_missing_names,
+        &missing_tools_unique,
+    );
 
     let drawer = if n > 0 && on_names.len() < n {
         if !on_names.is_empty() {
@@ -1134,14 +1169,24 @@ fn build_row_machine_copy(
                 manage_href: manage,
             })
         } else if !off_missing_names.is_empty() {
+            let headline = if n == 1 {
+                format!("Off on {}", off_names[0])
+            } else {
+                "Off on all machines".to_owned()
+            };
             Some(SkillDrawerMachines {
-                headline: "Off on all machines".to_owned(),
+                headline,
                 detail: Some(missing_tools_subtitle(&missing_tools_unique)),
                 manage_href: manage,
             })
         } else {
+            let headline = if n == 1 {
+                format!("Turned off on {}", off_names[0])
+            } else {
+                "Turned off on all machines".to_owned()
+            };
             Some(SkillDrawerMachines {
-                headline: "Turned off on all machines".to_owned(),
+                headline,
                 detail: None,
                 manage_href: manage,
             })
@@ -1177,7 +1222,9 @@ pub fn annotate_skill_machines(
         let Some(placement) = placement_for_row(placements, row) else {
             return;
         };
-        if !hub_receives_skill(placement, &row.name, &row.requires, clients, hub) {
+        let is_project = !matches!(row.home.as_str(), "private" | "public");
+        let machine_requires: &[String] = if is_project { &[] } else { &row.requires };
+        if !hub_receives_skill(placement, &row.name, machine_requires, clients, hub) {
             row.marks.clear();
             row.all = false;
             if row.flag.starts_with("Not in ") || row.flag == "No agent has it" {
@@ -1189,7 +1236,7 @@ pub fn annotate_skill_machines(
         let (meta, drawer) = build_row_machine_copy(
             placement,
             &row.name,
-            &row.requires,
+            machine_requires,
             row.href.as_deref(),
             clients,
             hub,

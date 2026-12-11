@@ -467,6 +467,195 @@ fn annotate_skill_machines_clears_stale_marks_and_populates_row_and_drawer_copy(
 }
 
 #[test]
+fn machine_mode_on_never_snaps_back_for_plain_or_post_sync_requires_skills() {
+    use mixtape_core::catalog::{MachineMode, Placement};
+
+    // Case A: plain skill (requires is empty) with MachineMode::On (e.g. CLI `--on`).
+    let plain_clients = vec![
+        test_client("c1", "macbook-air", None, true),
+        test_client("c2", "workstation", None, true),
+    ];
+    let mut forced_plain = Placement::default();
+    forced_plain
+        .set_machine_mode("workstation", MachineMode::On)
+        .unwrap();
+    let plain_view = skill_machines(
+        &forced_plain,
+        "deploy",
+        &[],
+        &plain_clients,
+        "workstation",
+        false,
+    );
+    let ws = &plain_view.rows[1];
+    assert!(ws.active);
+    assert_eq!(ws.next_mode, "off");
+    assert_eq!(ws.flip_on_value, "off");
+    assert_eq!(ws.flip_off_value, "auto");
+    assert!(ws.subtitle.is_none());
+
+    // Case B: requires skill AFTER `mxtp run` with MachineMode::On — zero SkillSkipped problems,
+    // only `Report.missing_requires` populated!
+    let mut synced_ws = test_client("c2", "workstation", None, true);
+    synced_ws
+        .report
+        .as_mut()
+        .unwrap()
+        .missing_requires
+        .insert("apple-release".to_owned(), vec!["xcodebuild".to_owned()]);
+    let post_sync = vec![test_client("c1", "macbook-air", None, true), synced_ws];
+    let reqs = vec!["xcodebuild".to_owned()];
+    let mut forced_req = Placement::default();
+    forced_req
+        .set_machine_mode("workstation", MachineMode::On)
+        .unwrap();
+    let on_view = skill_machines(
+        &forced_req,
+        "apple-release",
+        &reqs,
+        &post_sync,
+        "workstation",
+        false,
+    );
+    assert!(on_view.rows[1].active);
+    assert_eq!(
+        on_view.rows[1].subtitle.as_deref(),
+        Some("On without xcodebuild")
+    );
+    assert_eq!(on_view.rows[1].next_mode, "auto");
+    assert_eq!(on_view.rows[1].flip_on_value, "auto");
+    assert_eq!(on_view.rows[1].flip_off_value, "on");
+
+    // Flipping back to Auto immediately renders OFF with `xcodebuild not installed` (no snap-back!).
+    let back_to_auto = skill_machines(
+        &Placement::default(),
+        "apple-release",
+        &reqs,
+        &post_sync,
+        "workstation",
+        false,
+    );
+    assert!(!back_to_auto.rows[1].active);
+    assert_eq!(
+        back_to_auto.rows[1].subtitle.as_deref(),
+        Some("xcodebuild not installed")
+    );
+    assert_eq!(back_to_auto.rows[1].next_mode, "on");
+
+    // Once xcodebuild is installed on workstation (`missing_requires` clears), MachineMode::On
+    // stops claiming "On without xcodebuild" and flips to `off` cleanly.
+    let installed_clients = vec![
+        test_client("c1", "macbook-air", None, true),
+        test_client("c2", "workstation", None, true),
+    ];
+    let installed_view = skill_machines(
+        &forced_req,
+        "apple-release",
+        &reqs,
+        &installed_clients,
+        "workstation",
+        false,
+    );
+    assert!(installed_view.rows[1].active);
+    assert!(installed_view.rows[1].subtitle.is_none());
+    assert_eq!(installed_view.rows[1].next_mode, "off");
+    assert_eq!(installed_view.rows[1].flip_on_value, "off");
+    assert_eq!(installed_view.rows[1].flip_off_value, "auto");
+}
+
+#[test]
+fn project_skill_ignores_same_named_global_skill_skipped_and_single_machine_drawer_copy() {
+    use mixtape_core::catalog::{MachineMode, Placement, Placements};
+
+    let mut client = test_client(
+        "c1",
+        "workstation",
+        Some((
+            "apple-release",
+            "skill apple-release skipped here: requires xcodebuild (not installed)",
+        )),
+        true,
+    );
+    client
+        .report
+        .as_mut()
+        .unwrap()
+        .missing_requires
+        .insert("apple-release".to_owned(), vec!["xcodebuild".to_owned()]);
+    let clients = vec![client];
+
+    let mut project_row = stub_skill_row("apple-release", vec!["xcodebuild".to_owned()]);
+    project_row.home = "shop".to_owned();
+    project_row.href = Some("/skills/shop/apple-release".to_owned());
+
+    let global_missing_row = stub_skill_row("apple-release", vec!["xcodebuild".to_owned()]);
+    let global_off_row = stub_skill_row("code-review", vec![]);
+
+    let mut placements = Placements::default();
+    let mut off = Placement::default();
+    off.set_machine_mode("workstation", MachineMode::Off)
+        .unwrap();
+    placements.set(&SkillHome::Private, &Slug::new("code-review").unwrap(), off);
+
+    let mut list = SkillsList {
+        sections: vec![SkillSection {
+            id: "global".to_owned(),
+            num: "I".to_owned(),
+            title: "Global".to_owned(),
+            rows: vec![global_missing_row, global_off_row, project_row],
+            notice: None,
+            groups: Vec::new(),
+        }],
+        total: 3,
+        q: String::new(),
+        attention: false,
+        attention_count: 3,
+        select: false,
+        agents: Vec::new(),
+        destinations: Vec::new(),
+        back: String::new(),
+        back_enc: String::new(),
+        attention_href: String::new(),
+        select_href: String::new(),
+        new_href: String::new(),
+        drawer_query: String::new(),
+    };
+
+    annotate_skill_machines(&mut list, &placements, &clients, "workstation");
+
+    // Single-machine drawer copy says "Off on workstation" / "Turned off on workstation".
+    let global_missing = &list.sections[0].rows[0];
+    assert_eq!(
+        global_missing
+            .drawer_machines
+            .as_ref()
+            .map(|d| d.headline.as_str()),
+        Some("Off on workstation")
+    );
+    let global_off = &list.sections[0].rows[1];
+    assert_eq!(
+        global_off
+            .drawer_machines
+            .as_ref()
+            .map(|d| d.headline.as_str()),
+        Some("Turned off on workstation")
+    );
+
+    // Same-named project skill must NOT inherit global SkillSkipped / missing_requires.
+    let proj = &list.sections[0].rows[2];
+    assert_eq!(proj.marks.len(), 1);
+    assert!(proj.machine_meta.is_none());
+    assert!(proj.drawer_machines.is_none());
+    assert!(hub_receives_skill(
+        &Placement::default(),
+        "apple-release",
+        &[],
+        &clients,
+        "workstation"
+    ));
+}
+
+#[test]
 fn machine_differs_is_suppressed_when_hub_does_not_receive_skill() {
     let switches = vec![crate::skills_place::Switch {
         id: "claude-code",

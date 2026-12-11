@@ -1895,15 +1895,20 @@ async fn skill_detail(
         .as_ref()
         .map_or_else(Vec::new, |w| w.clients.list());
     let placement = snap.catalog.placements.of(&skill.home, &skill.name);
+    let machine_requires: &[String] = match skill.home {
+        mixtape_core::catalog::SkillHome::Project(_) => &[],
+        _ => &v.requires,
+    };
     v.machines = views::skill_machines(
         placement,
         &name,
-        &v.requires,
+        machine_requires,
         &clients,
         &s.hub,
         q.open == "machines",
     );
-    let hub_receives = views::hub_receives_skill(placement, &name, &v.requires, &clients, &s.hub);
+    let hub_receives =
+        views::hub_receives_skill(placement, &name, machine_requires, &clients, &s.hub);
     // A link from a project's list carries it, so "This project only" means that one.
     let scope = views::resolve_scope(&snap, if q.scope.is_empty() { &home } else { &q.scope });
     let mut page = s.page(&headers, "/skills", v.name.clone(), &snap, &scope, false);

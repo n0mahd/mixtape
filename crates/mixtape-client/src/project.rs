@@ -64,20 +64,25 @@ pub(crate) fn place(harnesses: &[&'static Layout], desired: &Desired, co: &Check
     let mut conflicts = skipped;
     let home = SkillHome::Project(co.project.clone());
     for (name, source) in &own_skills {
-        let off = Slug::new(name.as_str()).map_or_else(
-            |_| BTreeSet::new(),
+        let (machine_off, off) = Slug::new(name.as_str()).map_or_else(
+            |_| (false, BTreeSet::new()),
             |s| {
                 let placement = desired.placements.of(&home, &s);
                 if !desired.machine.is_empty()
                     && placement.machine_mode(&desired.machine) == MachineMode::Off
                 {
-                    HarnessKind::agents().collect()
+                    (true, HarnessKind::agents().collect())
                 } else {
-                    placement.off.clone()
+                    (false, placement.off.clone())
                 }
             },
         );
-        placer.add(name, source, &off, &holders(harnesses, co, name));
+        let own = holders(harnesses, co, name);
+        if machine_off {
+            placer.add_best_effort(name, source, &off, &own);
+        } else {
+            placer.add(name, source, &off, &own);
+        }
     }
     for (name, source) in &desired.skills {
         let placement = desired.placement(name);
@@ -795,6 +800,75 @@ mod tests {
         assert_eq!(
             normalize(&Path::new("/h/p/shop/.claude/skills").join("../../.agents/skills/x")),
             PathBuf::from("/h/p/shop/.agents/skills/x")
+        );
+    }
+
+    #[test]
+    fn machine_off_on_project_skill_with_unswitchable_agents_emits_zero_stuck_faults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("shop");
+        let skill_dir = root.join(".agents/skills/stock");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: stock\ndescription: Stock helper\n---\nBody\n",
+        )
+        .unwrap();
+
+        let project = Slug::new("shop").unwrap();
+        let mut placements = mixtape_core::catalog::Placements::default();
+        let mut p = mixtape_core::catalog::Placement::default();
+        p.set_machine_mode("workstation", MachineMode::Off).unwrap();
+        placements.set(
+            &SkillHome::Project(project.clone()),
+            &Slug::new("stock").unwrap(),
+            p,
+        );
+
+        let desired = Desired {
+            machine: "workstation".to_owned(),
+            placements,
+            ..Desired::default()
+        };
+        let co = Checkout {
+            project,
+            root,
+            tracked: Ok(checkout::Tracked::default()),
+        };
+        // Include link-based (ClaudeCode), project-switchable (Codex), and agents without
+        // project-level switch files (Pi, OpenCode, Antigravity, Gemini, Copilot, Cursor,
+        // Amp, Muse, Grok, Kiro).
+        let all_layouts: Vec<&'static Layout> = mixtape_harness::layouts().iter().collect();
+        let placed = place(&all_layouts, &desired, &co);
+
+        assert!(
+            placed.placed.stuck.is_empty(),
+            "MachineMode::Off on a project skill must not emit stuck_on faults: {:?}",
+            placed.placed.stuck
+        );
+        assert!(
+            placed.conflicts.is_empty(),
+            "unexpected conflicts: {:?}",
+            placed.conflicts
+        );
+        // Link-based project agents (Claude Code, etc.) must NOT get a link created.
+        assert!(
+            placed
+                .placed
+                .folders
+                .iter()
+                .all(|(_, m)| !m.contains_key("stock")),
+            "no project skill folder should link `stock`: {:?}",
+            placed.placed.folders
+        );
+        // Switch-capable project agent (Codex) still switches it off cleanly.
+        assert!(
+            placed
+                .placed
+                .off
+                .get(&HarnessKind::Codex)
+                .is_some_and(|m| m.contains_key("stock")),
+            "Codex should still switch off `stock` at project reach"
         );
     }
 }
