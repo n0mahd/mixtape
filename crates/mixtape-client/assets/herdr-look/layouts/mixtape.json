@@ -19,8 +19,8 @@
     },
     "tactile_texture": {
       "kind": "switch",
-      "label": "Tactile studio grain",
-      "description": "Show the subtle micro-grain faceplate texture on Mixtape chrome.",
+      "label": "Tactile studio finish",
+      "description": "Show tactile matte bevels and shading on Mixtape hardware controls.",
       "default": true
     },
     "pane_gaps": {
@@ -57,7 +57,7 @@
                 8,
                 8
               ],
-              "outside": "chrome"
+              "outside": "canvas"
             },
             "gap": 0,
             "divider": {
@@ -83,7 +83,7 @@
             }
           },
           "panel": {
-            "background": "background",
+            "background": "surface",
             "corners": null,
             "padding": [
               1,
@@ -93,13 +93,13 @@
         },
         "4": {
           "sheet": {
-            "background": "chrome",
+            "background": "canvas",
             "corners": null,
             "gap": 4,
             "divider": null
           },
           "main": {
-            "background": "chrome",
+            "background": "canvas",
             "content": {
               "pane": {
                 "gap": 4,
@@ -118,13 +118,13 @@
                     8,
                     8
                   ],
-                  "outside": "chrome"
+                  "outside": "canvas"
                 }
               }
             }
           },
           "panel": {
-            "background": "background",
+            "background": "surface",
             "corners": {
               "radii": [
                 8,
@@ -132,20 +132,20 @@
                 8,
                 8
               ],
-              "outside": "chrome"
+              "outside": "canvas"
             },
             "padding": 0
           }
         },
         "8": {
           "sheet": {
-            "background": "chrome",
+            "background": "canvas",
             "corners": null,
             "gap": 8,
             "divider": null
           },
           "main": {
-            "background": "chrome",
+            "background": "canvas",
             "content": {
               "pane": {
                 "gap": 8,
@@ -164,13 +164,13 @@
                     8,
                     8
                   ],
-                  "outside": "chrome"
+                  "outside": "canvas"
                 }
               }
             }
           },
           "panel": {
-            "background": "background",
+            "background": "surface",
             "corners": {
               "radii": [
                 8,
@@ -178,20 +178,20 @@
                 8,
                 8
               ],
-              "outside": "chrome"
+              "outside": "canvas"
             },
             "padding": 0
           }
         },
         "12": {
           "sheet": {
-            "background": "chrome",
+            "background": "canvas",
             "corners": null,
             "gap": 12,
             "divider": null
           },
           "main": {
-            "background": "chrome",
+            "background": "canvas",
             "content": {
               "pane": {
                 "gap": 12,
@@ -210,13 +210,13 @@
                     8,
                     8
                   ],
-                  "outside": "chrome"
+                  "outside": "canvas"
                 }
               }
             }
           },
           "panel": {
-            "background": "background",
+            "background": "surface",
             "corners": {
               "radii": [
                 8,
@@ -224,7 +224,7 @@
                 8,
                 8
               ],
-              "outside": "chrome"
+              "outside": "canvas"
             },
             "padding": 0
           }
@@ -286,7 +286,7 @@
     12,
     19
   ],
-  "background": "chrome",
+  "background": "canvas",
   "terminal_padding": [
     8,
     18
@@ -312,6 +312,7 @@
         {
           "id": "sidebar",
           "type": "column",
+          "background": "chrome",
           "size": {
             "px": 268
           },
@@ -391,6 +392,7 @@
         {
           "id": "work",
           "type": "column",
+          "background": "canvas",
           "resizable": false,
           "children": [
             {
@@ -424,13 +426,13 @@
                 {
                   "id": "sheet",
                   "type": "row",
-                  "background": "chrome",
+                  "background": "canvas",
                   "gap": 8,
                   "children": [
                     {
                       "id": "main",
                       "type": "block",
-                      "background": "chrome",
+                      "background": "canvas",
                       "content": {
                         "tab": "active",
                         "pane": {
@@ -452,9 +454,9 @@
                               8,
                               8
                             ],
-                            "outside": "chrome"
+                            "outside": "canvas"
                           },
-                          "veil": 0.15,
+                          "veil": 0,
                           "lone": true,
                           "header": {
                             "content": {
@@ -478,7 +480,7 @@
                       },
                       "min": 280,
                       "max": 900,
-                      "background": "background",
+                      "background": "surface",
                       "corners": {
                         "radii": [
                           8,
@@ -486,7 +488,7 @@
                           8,
                           8
                         ],
-                        "outside": "chrome"
+                        "outside": "canvas"
                       },
                       "padding": 0,
                       "children": [
