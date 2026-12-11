@@ -1051,7 +1051,7 @@ async fn an_agent_brings_in_hooks_and_the_scripts_they_run_from_outside() {
     let (is_error, done, text) = hub
         .call_tool(
             "bring_in",
-            json!({ "ids": ["hook-script:old-guard", hook_id] }),
+            json!({ "ids": ["hook-script:old-guard", &hook_id] }),
         )
         .await;
     assert!(!is_error, "{text}");
@@ -1067,6 +1067,25 @@ async fn an_agent_brings_in_hooks_and_the_scripts_they_run_from_outside() {
     assert!(done["commits"].as_array().unwrap().is_empty(), "{text}");
     let staged = done["staged_proposals"].as_array().unwrap();
     assert_eq!(staged.len(), 2, "{text}");
+
+    // Idempotency: calling bring_in twice on the same `hook:*` returns `duplicate: true`
+    // with the same `proposal_id` and does not consume a second proposal slot.
+    let first_hook_entry = staged
+        .iter()
+        .find(|e| e["id"] == hook_id)
+        .expect("hook proposal entry");
+    assert_eq!(first_hook_entry["duplicate"], false, "{first_hook_entry}");
+    let first_hook_pid = first_hook_entry["proposal_id"].as_str().unwrap().to_owned();
+    let (dup_err, dup_done, dup_text) = hub
+        .call_tool("bring_in", json!({ "ids": [&hook_id] }))
+        .await;
+    assert!(!dup_err, "{dup_text}");
+    let dup_staged = dup_done["staged_proposals"].as_array().unwrap();
+    assert_eq!(dup_staged.len(), 1, "{dup_text}");
+    assert_eq!(dup_staged[0]["duplicate"], true, "{dup_text}");
+    assert_eq!(dup_staged[0]["proposal_id"], first_hook_pid, "{dup_text}");
+    let (_, props_after_dup, _) = hub.call_tool("list_proposals", json!({})).await;
+    assert_eq!(props_after_dup["count"], 2, "{props_after_dup}");
 
     // Zero live files, zero git commits, zero execute bits before owner passkey approval!
     assert_eq!(git(&hub.knowledge, &["rev-parse", "HEAD"]), head_before);
@@ -1161,6 +1180,51 @@ async fn an_agent_brings_in_hooks_and_the_scripts_they_run_from_outside() {
         .unwrap()
         .any(|e| e.unwrap().path().extension().is_some_and(|x| x == "py"));
     assert!(script_carried);
+}
+
+#[tokio::test]
+async fn bring_in_all_commits_non_hooks_and_stages_hooks_for_owner_review() {
+    let hub = setup().await;
+    let home = hub.knowledge.parent().unwrap().to_path_buf();
+
+    // Mixed outside items: one clean skill (commits live) and one outside hook (staged proposal).
+    write(
+        &home.join(".claude/skills/tidy/SKILL.md"),
+        "---\nname: tidy\ndescription: Tidies formatting\n---\n# Tidy\n",
+    );
+    write(&home.join(".claude/hooks/guard.py"), "print('ok')\n");
+    write(
+        &home.join(".claude/settings.json"),
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python3 ~/.claude/hooks/guard.py","timeout":10}]}]}}"#,
+    );
+
+    let head_before = git(&hub.knowledge, &["rev-parse", "HEAD"]);
+    let (is_error, done, text) = hub.call_tool("bring_in", json!({ "all": true })).await;
+    assert!(!is_error, "{text}");
+    assert_eq!(done["status"], "pending_owner_review", "{text}");
+    assert!(
+        done["review_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/hooks#hook-proposals"),
+        "{text}"
+    );
+    let brought: Vec<&str> = done["brought_in"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(brought, vec!["skill:tidy"], "{text}");
+    assert_eq!(done["commits"].as_array().unwrap().len(), 1, "{text}");
+    assert_ne!(git(&hub.knowledge, &["rev-parse", "HEAD"]), head_before);
+    assert!(hub.knowledge.join("skills/tidy/SKILL.md").is_file());
+
+    let staged = done["staged_proposals"].as_array().unwrap();
+    assert_eq!(staged.len(), 1, "{text}");
+    let hook_name = staged[0]["hook_name"].as_str().unwrap();
+    assert_eq!(staged[0]["duplicate"], false, "{text}");
+    assert!(!hub.knowledge.join("hooks").join(hook_name).exists());
 }
 
 #[tokio::test]

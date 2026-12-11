@@ -49,7 +49,7 @@
   <section class="section hook-preview" aria-labelledby="import-banner-head" data-import-banner>
     <div class="section-head"><h2 id="import-banner-head">Imported</h2><span class="count">{{ b.format }}</span></div>
     <div class="form-body">
-      <p class="ok-line" data-import-status="clean"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span>{{ b.summary }}</span></p>
+      <p class="ok-line" data-import-status="{% if b.warnings.is_empty() %}clean{% else %}flagged{% endif %}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span>{{ b.summary }}</span></p>
       {% for note in b.notes %}<p class="field-hint">{{ note }}</p>{% endfor %}
       {% for warn in b.warnings %}<p class="problem-line" data-import-warning>{% include "problem_icon.html" %}<span>{{ warn }}</span></p>{% endfor %}
     </div>

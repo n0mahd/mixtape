@@ -694,7 +694,7 @@ fn validate_proposed_helper_files(
 fn package_hook_proposal(
     slug: Slug,
     hook_base: Option<String>,
-    found: String,
+    found: &str,
     raw_files: Vec<(String, String, bool)>,
 ) -> PreparedHookProposal {
     let mut scanner_warnings = Vec::new();
@@ -724,6 +724,7 @@ fn package_hook_proposal(
         });
     }
 
+    let found = one_line_preview(found, proposal::MAX_FOUND);
     let key = mixtape_fs::edit::content_hash(&hash_input)[..32].to_owned();
     let proposal = NewProposal {
         key,
@@ -870,7 +871,7 @@ fn prepare_hook_proposal(
     raw_files.push((run, script_content, true));
     raw_files.extend(carried);
 
-    let found = "Proposed via MCP propose_hook".to_owned();
+    let found = "Proposed via MCP propose_hook";
     Ok(package_hook_proposal(slug, hook_base, found, raw_files))
 }
 
@@ -880,7 +881,7 @@ fn prepare_hook_proposal(
 pub(crate) fn prepare_brought_hook_proposal(
     slug: Slug,
     hook_base: Option<String>,
-    found: String,
+    found: &str,
     tree: &Tree,
 ) -> Result<PreparedHookProposal, HookProposalErr> {
     let manifest_file = tree
@@ -1096,6 +1097,7 @@ pub(crate) struct ImportedHook {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HookImportError {
     pub secret: bool,
+    pub reflect: bool,
     pub message: String,
 }
 
@@ -1287,12 +1289,11 @@ fn parse_import_timeout(handler: &Value, ms_default: bool, notes: &mut Vec<Strin
         .and_then(Value::as_u64)
     {
         (ms, true)
+    } else if let Some(secs) = handler.get("timeoutSec").and_then(Value::as_u64) {
+        (secs, false)
     } else {
-        let t = handler
-            .get("timeout")
-            .or_else(|| handler.get("timeoutSec"))
-            .and_then(Value::as_u64)?;
-        (t, ms_default && t >= 1000)
+        let t = handler.get("timeout").and_then(Value::as_u64)?;
+        (t, ms_default)
     };
     if raw == 0 {
         return None;
@@ -1425,6 +1426,7 @@ fn collect_handlers_for_event(
             if let Some(kind) = h.get("type").and_then(Value::as_str)
                 && !kind.eq_ignore_ascii_case("command")
                 && !kind.eq_ignore_ascii_case("shell")
+                && !kind.eq_ignore_ascii_case("bash")
             {
                 continue;
             }
@@ -1590,6 +1592,7 @@ fn extract_from_json(value: &Value) -> Result<Vec<RawImported>, HookImportError>
     }
     Err(HookImportError {
         secret: false,
+        reflect: true,
         message: "No command hooks were found in that JSON. Paste a Claude Code, Codex, Gemini CLI, or Antigravity hooks block, or a shell command.".to_owned(),
     })
 }
@@ -1654,6 +1657,7 @@ fn finalize_imported_hook(
     let (manifest, checked_script) =
         checked(&HookInput { fields, script }).map_err(|r| HookImportError {
             secret: r.secret,
+            reflect: !r.secret,
             message: r.message,
         })?;
     let mut warnings = Vec::new();
@@ -1695,40 +1699,45 @@ fn finalize_imported_hook(
 /// the content scanner (collecting non-blocking warnings to surface in the preview banner).
 /// Pure of axum and `AppState`.
 pub(crate) fn parse_hook_snippet(raw: &str) -> Result<Vec<ImportedHook>, HookImportError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.len() as u64 > hook_files::MAX_BYTES {
         return Err(HookImportError {
             secret: false,
-            message: "Paste a hook JSON snippet or shell command first.".to_owned(),
-        });
-    }
-    if trimmed.len() as u64 > hook_files::MAX_BYTES {
-        return Err(HookImportError {
-            secret: false,
+            reflect: false,
             message: format!(
                 "That snippet is larger than {} KB.",
                 hook_files::MAX_BYTES / 1024
             ),
         });
     }
-    if trimmed.contains('\0') {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Err(HookImportError {
             secret: false,
-            message: "The pasted snippet holds a NUL character; paste plain text.".to_owned(),
+            reflect: true,
+            message: "Paste a hook JSON snippet or shell command first.".to_owned(),
         });
     }
     if let Some(line) = secret_line(trimmed) {
         return Err(HookImportError {
             secret: true,
+            reflect: false,
             message: format!(
                 "Line {line} looks like a key, token or password; secrets never go in git. Replace it with an environment variable such as \"$MY_TOKEN\" before importing."
             ),
+        });
+    }
+    if trimmed.contains('\0') {
+        return Err(HookImportError {
+            secret: false,
+            reflect: false,
+            message: "The pasted snippet holds a NUL character; paste plain text.".to_owned(),
         });
     }
 
     let raw_items = if looks_like_json(trimmed) {
         let value = mixtape_harness::jsonc::to_value(trimmed).map_err(|_| HookImportError {
             secret: false,
+            reflect: true,
             message:
                 "That looks like JSON, but it isn't valid JSON. Check brackets, quotes and commas."
                     .to_owned(),
@@ -2407,5 +2416,69 @@ mod tests {
 
         let empty = parse_hook_snippet("   \n  ").unwrap_err();
         assert!(!empty.secret);
+        assert!(empty.reflect);
+
+        // NUL + secret must still report the secret error and set reflect = false.
+        let nul_secret = format!("#!/bin/sh\nTOKEN={secret}\0\n");
+        let err = parse_hook_snippet(&nul_secret).unwrap_err();
+        assert!(err.secret && !err.reflect, "{err:?}");
+        assert!(err.message.contains("looks like a key"), "{err:?}");
+
+        // Plain NUL without secret sets reflect = false.
+        let nul_only = parse_hook_snippet("echo hi\0there").unwrap_err();
+        assert!(!nul_only.secret && !nul_only.reflect, "{nul_only:?}");
+
+        // Oversized snippet (> 64 KB) sets reflect = false.
+        let oversized = "x".repeat(usize::try_from(hook_files::MAX_BYTES).unwrap() + 1);
+        let too_big = parse_hook_snippet(&oversized).unwrap_err();
+        assert!(!too_big.secret && !too_big.reflect, "{too_big:?}");
+
+        // Gemini CLI sub-second timeout (500 ms -> 1 s) and Copilot CLI type="bash".
+        let gemini_subsec = r#"{"hooks":{"BeforeTool":[{"hooks":[{"type":"command","command":"echo fast","timeout":500}]}]}}"#;
+        let parsed = parse_hook_snippet(gemini_subsec).unwrap();
+        assert_eq!(parsed[0].timeout, Some(1));
+        assert!(
+            parsed[0].notes.iter().any(|n| n.contains("500 ms to 1 s")),
+            "{:?}",
+            parsed[0].notes
+        );
+
+        let copilot_bash =
+            r#"{"preToolUse":[{"type":"bash","bash":"echo from-copilot","timeoutSec":7}]}"#;
+        let parsed = parse_hook_snippet(copilot_bash).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].format, "Copilot CLI JSON");
+        assert_eq!(parsed[0].timeout, Some(7));
+        assert_eq!(parsed[0].script, "#!/bin/sh\necho from-copilot\n");
+
+        // Long / control-char `found` strings are sanitized so `proposal::check` never fails.
+        let long_found = format!("claude-code · pre-tool-use in ~/{}\nnext", "a".repeat(500));
+        let prepared = package_hook_proposal(
+            guard(),
+            None,
+            &long_found,
+            vec![
+                (
+                    MANIFEST.to_owned(),
+                    "description = \"d\"\nevent = \"stop\"\nrun = \"run.sh\"\n".to_owned(),
+                    false,
+                ),
+                (RUN_SH.to_owned(), "#!/bin/sh\nexit 0\n".to_owned(), true),
+            ],
+        );
+        assert!(prepared.proposal.found.chars().count() <= proposal::MAX_FOUND);
+        assert!(!prepared.proposal.found.chars().any(char::is_control));
+        let sizes: Vec<usize> = prepared
+            .proposal
+            .files
+            .iter()
+            .map(|f| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(&f.content)
+                    .unwrap()
+                    .len()
+            })
+            .collect();
+        proposal::check(&prepared.proposal, &sizes).unwrap();
     }
 }

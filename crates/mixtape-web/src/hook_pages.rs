@@ -427,8 +427,12 @@ pub(crate) async fn import_snippet(
     match hook_ops::parse_hook_snippet(snippet) {
         Err(err) => {
             f.import.open = true;
-            // Never reflect a secret-bearing paste back in the HTML response.
-            if !err.secret {
+            // Never reflect a secret-bearing, oversized, or NUL-containing paste back in HTML.
+            if err.reflect
+                && !err.secret
+                && snippet.len() as u64 <= hook_files::MAX_BYTES
+                && !snippet.contains('\0')
+            {
                 f.import.snippet = snippet.to_owned();
             }
             f.import.error = err.message;

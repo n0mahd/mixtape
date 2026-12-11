@@ -638,6 +638,45 @@ fn first_tree(plan: &Plan) -> Option<&Tree> {
     })
 }
 
+fn plan_hook_script(
+    s: &AppState,
+    snap: &views::Snapshot,
+    rest: &str,
+    gone: impl Fn() -> String,
+) -> Result<Planned, String> {
+    let machine = s.this_machine();
+    let row = crate::hook_repair::rows(&snap.outside, &machine)
+        .into_iter()
+        .find(|r| r.name == rest)
+        .ok_or_else(&gone)?;
+    let k = &s.sources.knowledge;
+    let plan = match row.action {
+        "script" => {
+            crate::hook_repair::plan_bring_script(k, &snap.outside, &snap.catalog, rest, &machine)?
+        }
+        "machine" => {
+            crate::hook_repair::plan_this_machine(k, &snap.outside, &snap.catalog, rest, &machine)?
+        }
+        _ => return Err(row.why),
+    };
+    let tree = first_tree(&plan).ok_or_else(&gone)?;
+    let slug = mixtape_core::kernel::Slug::new(rest).map_err(|_| gone())?;
+    let loaded = mixtape_fs::hook_files::read(k, &slug)?;
+    let found = if row.action == "machine" {
+        format!(
+            "Limit hooks/{rest} to {} only (runs {} outside Mixtape)",
+            machine.as_deref().unwrap_or(&s.hub),
+            row.script
+        )
+    } else {
+        format!("Bring {} into hooks/{rest} on {}", row.script, s.hub)
+    };
+    let prepared =
+        crate::hook_ops::prepare_brought_hook_proposal(slug, Some(loaded.base), &found, tree)
+            .map_err(|(_, msg)| msg)?;
+    Ok(Planned::HookProposal(prepared))
+}
+
 /// Plans item `id` against a fresh scan, or says why it stays.
 fn plan_item(
     s: &AppState,
@@ -682,47 +721,11 @@ fn plan_item(
                 "{} · {} in {}",
                 outside_hook.kind, outside_hook.event, outside_hook.config
             );
-            let prepared = crate::hook_ops::prepare_brought_hook_proposal(slug, None, found, tree)
+            let prepared = crate::hook_ops::prepare_brought_hook_proposal(slug, None, &found, tree)
                 .map_err(|(_, msg)| msg)?;
             Ok(Planned::HookProposal(prepared))
         }
-        "hook-script" => {
-            let machine = s.this_machine();
-            let row = crate::hook_repair::rows(&snap.outside, &machine)
-                .into_iter()
-                .find(|r| r.name == rest)
-                .ok_or_else(gone)?;
-            let k = &s.sources.knowledge;
-            let plan = match row.action {
-                "script" => crate::hook_repair::plan_bring_script(
-                    k,
-                    &snap.outside,
-                    &snap.catalog,
-                    rest,
-                    &machine,
-                )?,
-                "machine" => crate::hook_repair::plan_this_machine(
-                    k,
-                    &snap.outside,
-                    &snap.catalog,
-                    rest,
-                    &machine,
-                )?,
-                _ => return Err(row.why),
-            };
-            let tree = first_tree(&plan).ok_or_else(gone)?;
-            let slug = mixtape_core::kernel::Slug::new(rest).map_err(|_| gone())?;
-            let loaded = mixtape_fs::hook_files::read(k, &slug)?;
-            let found = format!("Bring {} into hooks/{rest} on {}", row.script, s.hub);
-            let prepared = crate::hook_ops::prepare_brought_hook_proposal(
-                slug,
-                Some(loaded.base),
-                found,
-                tree,
-            )
-            .map_err(|(_, msg)| msg)?;
-            Ok(Planned::HookProposal(prepared))
-        }
+        "hook-script" => plan_hook_script(s, snap, rest, gone),
         "subagent" => {
             let item = defs
                 .iter()
