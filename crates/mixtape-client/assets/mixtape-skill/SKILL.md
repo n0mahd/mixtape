@@ -70,7 +70,7 @@ For terminal commands or scripts, after `mxtp login <hub-url>` once (`--json` to
     mxtp hooks disable block-force-push   # pause/enable hooks without deleting
     mxtp memory set deploy-notes --file notes.md
     mxtp instructions set global --file AGENTS.md
-    mxtp mcp secrets set search-api-key   # reads the value from stdin or a hidden prompt
+    mxtp mcp secrets set search-api-key   # stdin or hidden prompt; also: mxtp subagents list|outside|import|propose
     mxtp sync status
     mxtp status                           # this machine: pairing and pending changes
 

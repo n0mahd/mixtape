@@ -97,6 +97,9 @@ pub(crate) fn routes() -> Router<AppState> {
             put(secret_put).delete(secret_delete),
         )
         .route("/api/admin/mcp/{name}", put(mcp_put).delete(mcp_delete))
+        .route("/api/admin/subagents", get(subagents_list))
+        .route("/api/admin/subagents/outside", get(subagents_outside))
+        .route("/api/admin/subagents/import", post(subagents_import))
         .route("/api/admin/proposals", get(proposals_list))
         .route("/api/admin/proposals/{id}/approve", post(proposal_approve))
         .route("/api/admin/proposals/{id}/decline", post(proposal_decline))
@@ -1545,6 +1548,383 @@ async fn mcp_import(
     }
 }
 
+/// Lists subagent definitions stored in Mixtape (`<knowledge>/agents/*.md`).
+async fn subagents_list(State(s): State<AppState>, Cli { .. }: Cli) -> Response {
+    let items: Vec<serde_json::Value> = mixtape_fs::subagents::list(&s.sources.knowledge)
+        .into_iter()
+        .map(|d| {
+            let fields: std::collections::BTreeMap<String, String> = d
+                .header
+                .as_ref()
+                .map_or_default(|h| h.fields.iter().cloned().collect());
+            json!({
+                "name": d.name,
+                "file": d.file,
+                "description": d.header.map_or_default(|h| h.description),
+                "fields": fields,
+                "problem": d.problem,
+            })
+        })
+        .collect();
+    Json(json!({
+        "enabled": crate::subagent_pages::enabled(&s),
+        "count": items.len(),
+        "subagents": items,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct SubagentsOutsideQuery {
+    #[serde(default)]
+    machine: Option<String>,
+}
+
+/// Lists zero-secret outside subagent metadata across the hub and paired remote machines.
+async fn subagents_outside(
+    State(s): State<AppState>,
+    Cli { .. }: Cli,
+    axum::extract::Query(q): axum::extract::Query<SubagentsOutsideQuery>,
+) -> Response {
+    let filter_machine = q
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let stored = mixtape_fs::subagents::list(&s.sources.knowledge);
+    let keep =
+        mixtape_fs::library::read_placements(&s.sources.knowledge).map_or_default(|(p, _)| p.keep);
+    let mut out = Vec::new();
+
+    if filter_machine.is_none_or(|m| m.eq_ignore_ascii_case(&s.hub)) {
+        for o in mixtape_fs::subagents::outside(&s.sources.home, &s.sources.knowledge, &keep) {
+            if o.kept {
+                continue;
+            }
+            let (state, blocked) = match &o.state {
+                mixtape_fs::subagents::State::New => ("new", None),
+                mixtape_fs::subagents::State::Same => ("same", None),
+                mixtape_fs::subagents::State::Differs => ("differs", None),
+                mixtape_fs::subagents::State::Blocked(why) => ("blocked", Some(why.clone())),
+            };
+            out.push(json!({
+                "key": o.key,
+                "keep_key": o.key,
+                "name": o.name,
+                "machine": s.hub.as_ref(),
+                "agent": o.kind.id(),
+                "format": o.format.id(),
+                "shown": o.shown,
+                "description": o.description,
+                "state": state,
+                "has_secret": o.has_secret,
+                "importable": o.state == mixtape_fs::subagents::State::New,
+                "blocked": blocked,
+                "proposal_id": null,
+            }));
+        }
+    }
+
+    let (remote, _) = crate::subagent_pages::remote_outside_rows(&s, &stored, &keep);
+    for r in remote {
+        if filter_machine.is_some_and(|m| !r.machine.eq_ignore_ascii_case(m)) {
+            continue;
+        }
+        let blocked = if r.state == "blocked" {
+            Some(r.note.clone())
+        } else {
+            None
+        };
+        let proposal_id = if r.proposal_id.is_empty() {
+            None
+        } else {
+            Some(r.proposal_id.clone())
+        };
+        out.push(json!({
+            "key": r.key,
+            "keep_key": r.keep_key,
+            "name": r.name,
+            "machine": r.machine,
+            "agent": r.agent_id,
+            "format": r.format,
+            "shown": r.shown,
+            "description": r.description,
+            "state": r.state,
+            "has_secret": r.has_secret,
+            "importable": r.state == "new" && proposal_id.is_some(),
+            "blocked": blocked,
+            "proposal_id": proposal_id,
+        }));
+    }
+
+    Json(json!({ "count": out.len(), "subagents": out })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct ImportSubagentsBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    machine: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Imports clean outside subagents (hub-local Claude/Codex/OpenCode/Grok files and staged
+/// remote proposals from paired machines) in one atomic commit. Never accepts raw secrets.
+#[allow(clippy::too_many_lines)]
+async fn subagents_import(
+    State(s): State<AppState>,
+    Cli { w, auth }: Cli,
+    body: Option<Json<ImportSubagentsBody>>,
+) -> Response {
+    let body = body.map_or_default(|Json(b)| b);
+    let target_name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let target_machine = body
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+
+    let include_local = target_machine.is_none_or(|m| m.eq_ignore_ascii_case(&s.hub));
+    let include_remote = target_machine.is_none_or(|m| !m.eq_ignore_ascii_case(&s.hub));
+
+    let stored = mixtape_fs::subagents::list(&s.sources.knowledge);
+    let keep =
+        mixtape_fs::library::read_placements(&s.sources.knowledge).map_or_default(|(p, _)| p.keep);
+    let mut existing: BTreeSet<String> = stored.iter().map(|d| d.name.clone()).collect();
+
+    let mut planned: Vec<(Slug, String, String, String, Option<String>)> = Vec::new();
+    let mut skipped: Vec<serde_json::Value> = Vec::new();
+    let mut matched_any = false;
+
+    if include_local {
+        for o in mixtape_fs::subagents::outside(&s.sources.home, &s.sources.knowledge, &keep) {
+            if o.kept {
+                continue;
+            }
+            if target_name.is_some_and(|n| o.name != n && o.key != n && o.shown != n) {
+                continue;
+            }
+            matched_any = true;
+            match &o.state {
+                mixtape_fs::subagents::State::Same => {
+                    skipped.push(json!({ "name": o.name, "machine": s.hub.as_ref(), "reason": "already in Mixtape" }));
+                    continue;
+                }
+                mixtape_fs::subagents::State::Differs => {
+                    skipped.push(json!({ "name": o.name, "machine": s.hub.as_ref(), "reason": "Mixtape has another copy; compare on /subagents first" }));
+                    continue;
+                }
+                mixtape_fs::subagents::State::Blocked(why) => {
+                    skipped
+                        .push(json!({ "name": o.name, "machine": s.hub.as_ref(), "reason": why }));
+                    continue;
+                }
+                mixtape_fs::subagents::State::New => {}
+            }
+            let Ok(slug) = Slug::new(&o.name) else {
+                skipped.push(json!({ "name": o.name, "machine": s.hub.as_ref(), "reason": "invalid subagent name" }));
+                continue;
+            };
+            if existing.contains(slug.as_str()) {
+                skipped.push(json!({ "name": o.name, "machine": s.hub.as_ref(), "reason": "already in Mixtape" }));
+                continue;
+            }
+            match mixtape_fs::subagents::outside_text(&o) {
+                Ok(text) => {
+                    existing.insert(slug.as_str().to_owned());
+                    planned.push((slug, text, o.shown, s.hub.to_string(), None));
+                }
+                Err(why) => {
+                    skipped
+                        .push(json!({ "name": o.name, "machine": s.hub.as_ref(), "reason": why }));
+                }
+            }
+        }
+    }
+
+    if include_remote {
+        let (remote, _) = crate::subagent_pages::remote_outside_rows(&s, &stored, &keep);
+        for r in remote {
+            if target_machine.is_some_and(|m| !r.machine.eq_ignore_ascii_case(m)) {
+                continue;
+            }
+            if target_name
+                .is_some_and(|n| r.name != n && r.key != n && r.keep_key != n && r.shown != n)
+            {
+                continue;
+            }
+            matched_any = true;
+            if r.state == "same" {
+                skipped.push(
+                    json!({ "name": r.name, "machine": r.machine, "reason": "already in Mixtape" }),
+                );
+                continue;
+            }
+            if r.state == "differs" {
+                skipped.push(json!({ "name": r.name, "machine": r.machine, "reason": "Mixtape has another copy; review and approve on /subagents#subagent-proposals" }));
+                continue;
+            }
+            if r.state == "blocked" {
+                skipped.push(json!({ "name": r.name, "machine": r.machine, "reason": r.note }));
+                continue;
+            }
+            if r.proposal_id.is_empty() {
+                skipped.push(json!({
+                    "name": r.name,
+                    "machine": r.machine,
+                    "reason": format!("waiting for proposal from {}; run `mxtp subagents propose {}` on {}", r.machine, r.name, r.machine),
+                }));
+                continue;
+            }
+            let Some(prop) = w.proposals.get_waiting(&r.proposal_id) else {
+                skipped.push(json!({ "name": r.name, "machine": r.machine, "reason": "proposal is no longer waiting" }));
+                continue;
+            };
+            if let Err(why) = crate::proposals::validate(&prop.proposal) {
+                skipped.push(json!({ "name": r.name, "machine": r.machine, "reason": why }));
+                continue;
+            }
+            let Ok(slug) = Slug::new(&prop.proposal.name) else {
+                skipped.push(json!({ "name": r.name, "machine": r.machine, "reason": "invalid subagent name" }));
+                continue;
+            };
+            if existing.contains(slug.as_str()) {
+                skipped.push(
+                    json!({ "name": r.name, "machine": r.machine, "reason": "already in Mixtape" }),
+                );
+                continue;
+            }
+            let Some(text) = prop
+                .files()
+                .ok()
+                .and_then(|f| f.into_iter().next())
+                .and_then(|(_, b, _)| String::from_utf8(b).ok())
+            else {
+                skipped.push(json!({ "name": r.name, "machine": r.machine, "reason": "proposal file could not be read" }));
+                continue;
+            };
+            existing.insert(slug.as_str().to_owned());
+            planned.push((
+                slug,
+                text,
+                format!("{} ({})", r.shown, r.machine),
+                r.machine,
+                Some(prop.id),
+            ));
+        }
+    }
+
+    if body.dry_run {
+        let would_import: Vec<serde_json::Value> = planned
+            .iter()
+            .map(|(slug, _, origin, machine, _)| {
+                json!({
+                    "name": slug.as_str(),
+                    "machine": machine,
+                    "origin": origin,
+                })
+            })
+            .collect();
+        return Json(json!({
+            "dry_run": true,
+            "would_import": would_import,
+            "skipped": skipped,
+        }))
+        .into_response();
+    }
+
+    if planned.is_empty() {
+        if let Some(n) = target_name {
+            if let Some(skip) = skipped.first() {
+                return error(
+                    StatusCode::CONFLICT,
+                    skip["reason"]
+                        .as_str()
+                        .unwrap_or("Could not import subagent."),
+                );
+            }
+            if !matched_any {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    &format!("No outside subagent named {n} found."),
+                );
+            }
+        }
+        return Json(json!({
+            "committed": false,
+            "imported": [],
+            "skipped": skipped,
+            "message": "Nothing to import.",
+        }))
+        .into_response();
+    }
+
+    let imported_meta: Vec<serde_json::Value> = planned
+        .iter()
+        .map(|(slug, _, origin, machine, _)| {
+            json!({
+                "name": slug.as_str(),
+                "machine": machine,
+                "origin": origin,
+            })
+        })
+        .collect();
+    let files: Vec<String> = planned
+        .iter()
+        .map(|(slug, _, _, _, _)| mixtape_fs::subagents::rel(slug))
+        .collect();
+    let approved_proposals: Vec<String> = planned
+        .iter()
+        .filter_map(|(_, _, _, _, pid)| pid.clone())
+        .collect();
+    let batch_entries: Vec<(Slug, String, String)> = planned
+        .into_iter()
+        .map(|(slug, text, origin, _, _)| (slug, text, origin))
+        .collect();
+
+    let (repos, apply) =
+        match crate::subagent_ops::plan_bring_batch(&s.sources.knowledge, batch_entries) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                return Json(json!({
+                    "committed": false,
+                    "imported": [],
+                    "skipped": skipped,
+                    "message": "Nothing to import.",
+                }))
+                .into_response();
+            }
+            Err(why) => return error(StatusCode::CONFLICT, &why),
+        };
+
+    match crate::change::commit_as(&s, Actor::Cli(&auth), repos, apply).await {
+        Ok(outcome) => {
+            if !approved_proposals.is_empty() {
+                let now = crate::clients::now();
+                for id in approved_proposals {
+                    let _ =
+                        w.proposals
+                            .decide(&id, mixtape_core::proposal::State::Approved, "", now);
+                }
+                s.ui_events.bump();
+            }
+            let mut resp = saved_body(&s, &w, &outcome, files).await;
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("imported".to_owned(), json!(imported_meta));
+                obj.insert("skipped".to_owned(), json!(skipped));
+            }
+            Json(resp).into_response()
+        }
+        Err(e) => change_error(e),
+    }
+}
+
 /// A local server, as the MCP page's form takes it.
 #[derive(Deserialize)]
 struct ServerBody {
@@ -2750,5 +3130,151 @@ mod tests {
         assert!(toml.contains("machines = [\"workstation\"]"));
         assert!(!toml.contains('…'));
         assert!(!toml.contains(fake));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn subagents_list_outside_and_import_api_covers_local_codex_and_remote_proposals() {
+        use base64::Engine as _;
+        use std::collections::BTreeSet;
+
+        let hub = SendHub::new();
+        let (_, t) = token(&hub);
+
+        // Local Codex .toml outside subagent on the hub.
+        std::fs::create_dir_all(hub.home.join(".codex/agents")).unwrap();
+        std::fs::write(
+            hub.home.join(".codex/agents/local-codex.toml"),
+            "name = \"local-codex\"\ndescription = \"Local Codex reviewer\"\ndeveloper_instructions = \"Review carefully.\"\n",
+        )
+        .unwrap();
+
+        // Paired remote machine `workstation` reporting a Codex outside subagent + staging its proposal.
+        let paired = hub
+            .writer()
+            .clients
+            .pair("workstation", "me", None)
+            .unwrap();
+        let report_payload = json!({
+            "release": 1,
+            "at": 100,
+            "problems": [],
+            "harnesses": [{
+                "kind": "codex",
+                "present": true,
+                "skills_from_mixtape": 0,
+                "skills_outside": 0,
+                "broken": 0,
+                "instructions": "missing",
+                "hooks_managed": 0,
+                "subagents_outside": [{
+                    "key": "subagent:~/.codex/agents/remote-helper.toml",
+                    "name": "remote-helper",
+                    "shown": "~/.codex/agents/remote-helper.toml",
+                    "description": "Remote helper",
+                    "format": "codex",
+                    "has_secret": false
+                }]
+            }]
+        });
+        let (st, body) = call(
+            &hub.app,
+            req(
+                "POST",
+                "/api/report",
+                Some(&paired.token),
+                Some(report_payload),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NO_CONTENT, "{body}");
+
+        let remote_md =
+            "---\nname: remote-helper\ndescription: \"Remote helper\"\n---\nHelp remotely.\n";
+        let prop_payload = json!({
+            "key": "0123456789abcdef0123456789abcdef",
+            "kind": "subagent",
+            "name": "remote-helper",
+            "files": [{
+                "path": "remote-helper.md",
+                "content": base64::engine::general_purpose::STANDARD.encode(remote_md),
+                "executable": false
+            }],
+            "found": "~/.codex/agents/remote-helper.toml"
+        });
+        let (st, body) = call(
+            &hub.app,
+            req(
+                "POST",
+                "/api/proposals",
+                Some(&paired.token),
+                Some(prop_payload),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+
+        // GET /api/admin/subagents/outside returns both local and remote when `machine` is omitted.
+        let outside = api(&hub, &t, "GET", "/api/admin/subagents/outside", None).await;
+        assert_eq!(outside["count"], 2, "{outside}");
+        let names: BTreeSet<&str> = outside["subagents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert_eq!(names, BTreeSet::from(["local-codex", "remote-helper"]));
+
+        // Machine filter works.
+        let ws = api(
+            &hub,
+            &t,
+            "GET",
+            "/api/admin/subagents/outside?machine=workstation",
+            None,
+        )
+        .await;
+        assert_eq!(ws["count"], 1, "{ws}");
+        assert_eq!(ws["subagents"][0]["name"], "remote-helper");
+        assert_eq!(ws["subagents"][0]["importable"], true);
+
+        // Dry run writes nothing.
+        let dry = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/subagents/import",
+            Some(json!({ "dry_run": true })),
+        )
+        .await;
+        assert_eq!(dry["dry_run"], true);
+        assert_eq!(dry["would_import"].as_array().unwrap().len(), 2, "{dry}");
+        assert!(!hub.knowledge.join("agents/local-codex.md").exists());
+
+        // Import all commits both local Codex .toml (converted to .md) and remote proposal,
+        // and marks the proposal Approved.
+        let imported = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/subagents/import",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(imported["committed"], true, "{imported}");
+        assert_eq!(
+            imported["imported"].as_array().unwrap().len(),
+            2,
+            "{imported}"
+        );
+        assert!(hub.knowledge.join("agents/local-codex.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(hub.knowledge.join("agents/remote-helper.md")).unwrap(),
+            remote_md
+        );
+
+        // GET /api/admin/subagents lists both stored subagents.
+        let listed = api(&hub, &t, "GET", "/api/admin/subagents", None).await;
+        assert_eq!(listed["count"], 2, "{listed}");
     }
 }

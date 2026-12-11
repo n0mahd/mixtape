@@ -53,6 +53,7 @@ pub mod self_update;
 pub mod sources;
 pub mod ssh;
 pub mod status;
+pub mod subagent_return;
 pub mod t3_overlay;
 pub mod themes;
 pub mod tree;

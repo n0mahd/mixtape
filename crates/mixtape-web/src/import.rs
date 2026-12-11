@@ -1736,6 +1736,8 @@ fn page_of(key: &str) -> &'static str {
         "/memory"
     } else if key.starts_with("mcp:") {
         "/mcp"
+    } else if key.starts_with("subagent:") {
+        "/subagents"
     } else {
         "/skills"
     }
@@ -1797,6 +1799,22 @@ fn known_mcp_key(s: &AppState, clients: &[crate::clients::Client], key: &str) ->
     })
 }
 
+/// Whether `key` names an outside subagent on this machine or on another paired machine.
+fn known_subagent_key(s: &AppState, key: &str) -> bool {
+    if key.is_empty() || !key.starts_with("subagent:") {
+        return false;
+    }
+    let keep =
+        mixtape_fs::library::read_placements(&s.sources.knowledge).map_or_default(|(p, _)| p.keep);
+    if mixtape_fs::subagents::outside(&s.sources.home, &s.sources.knowledge, &keep)
+        .into_iter()
+        .any(|o| !o.kept && o.key == key)
+    {
+        return true;
+    }
+    crate::subagent_pages::find_remote_keep(s, key).is_some()
+}
+
 /// "Leave it outside": records the item in `[keep]`, so it isn't offered again.
 pub(crate) async fn keep(
     State(s): State<AppState>,
@@ -1813,6 +1831,7 @@ pub(crate) async fn keep(
     if !known_key(&snap, &f.key)
         && !known_remote_hook_key(&s.hub, &clients, &f.key)
         && !known_mcp_key(&s, &clients, &f.key)
+        && !known_subagent_key(&s, &f.key)
     {
         return refuse(&headers, GONE);
     }

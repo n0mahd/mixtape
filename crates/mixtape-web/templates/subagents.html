@@ -1,8 +1,8 @@
 {% extends "base.html" %}
 {% block content %}
-{% if page.signed_in || !v.stored.is_empty() || !v.outside.is_empty() %}
+{% if page.signed_in || !v.stored.is_empty() || !v.outside.is_empty() || !v.remote_outside.is_empty() || !v.proposals.rows.is_empty() %}
 <div class="toolbar toolbar-end">
-  {% if !v.stored.is_empty() || !v.outside.is_empty() %}
+  {% if !v.stored.is_empty() || !v.outside.is_empty() || !v.remote_outside.is_empty() || !v.proposals.rows.is_empty() %}
   <div class="filter-wrap" role="search" data-js-only>
     <label class="sr" for="subagents-filter">Filter subagents</label>
     <input id="subagents-filter" class="search" type="search" data-filter-list="#subagents-sections ul.rows[data-filterable]" placeholder="Filter subagents…" autocomplete="off">
@@ -12,8 +12,72 @@
   {% if page.signed_in %}<span class="tools"><a class="tool tool-primary" href="/subagents/new">New subagent</a></span>{% endif %}
 </div>
 {% endif %}
-<p class="toolbar-note page-note">Subagents for Claude Code and Codex, linked into <span class="mono">~/.claude/agents</span> and <span class="mono">~/.codex/agents</span> on every machine.</p>
+<p class="toolbar-note page-note">Subagents for Claude Code (<span class="mono">~/.claude/agents</span>), Codex (<span class="mono">~/.codex/agents</span>), OpenCode, and Grok Build, synced across your machines.</p>
 <div id="subagents-sections" class="sections">
+  {% if !v.proposals.rows.is_empty() %}
+  <section class="section" id="subagent-proposals" data-fold="subagent-proposals">
+    <div class="section-head is-collapsible">
+      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+        <span class="num" aria-hidden="true">§</span><h2>Pending subagent proposals</h2><span class="count">{{ v.proposals.rows.len() }}</span>
+      </button>
+      <details class="info"><summary aria-label="About pending subagent proposals">i</summary><p>Paired machines staged these subagents for review. They stay out of Mixtape until you import or decline them.</p></details>
+      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Pending subagent proposals"><span class="chev" aria-hidden="true"></span></button>
+    </div>
+    <div class="section-body">
+      <ul class="rows" data-filterable>
+        {% for r in v.proposals.rows %}
+        <li data-filter-text="{{ r.title }} {{ r.description }} {{ r.machine }} {{ r.found }} proposal">
+          <details class="row proposal" data-proposal="{{ r.title }}">
+            <summary>
+              <span class="row-main">
+                <span class="row-title-line">
+                  <span class="row-name mono-name">{{ r.title }}</span>
+                  <span class="badge badge-muted">{{ r.machine }}</span>
+                </span>
+                {% if !r.description.is_empty() %}<span class="row-desc">{{ r.description }}</span>{% endif %}
+              </span>
+              {% if !r.risk.is_empty() %}<span class="row-flag risk-flag" title="{{ r.risk.summary }}">{% include "flag_icon.html" %}<span class="risk-text">{{ r.risk.summary }}</span></span>{% endif %}
+              {% if r.replaces || r.same %}<span class="row-kind{% if r.replaces %} warn{% endif %}">{% if r.same %}In Mixtape{% else %}Replaces Mixtape's{% endif %}</span>{% endif %}
+              <span class="chev" aria-hidden="true"></span>
+            </summary>
+            <div class="drawer">
+              {% if !r.risk.is_empty() %}<ul class="risk-lines">{% for l in r.risk.items %}<li><span class="risk-place">{{ l.place }}</span><span class="risk-label">{{ l.label }}</span><span class="risk-why">{{ l.reason }}</span></li>{% endfor %}</ul>{% endif %}
+              {% if !r.preview_html.is_empty() %}<div class="prose proposal-preview">{{ r.preview_html|safe }}</div>{% endif %}
+              <dl class="facts">
+                <dt>From</dt><dd>{{ r.machine }}</dd>
+                <dt>Found</dt><dd class="mono">{{ crate::views::breakable(r.found)|safe }}</dd>
+                <dt>Goes to</dt><dd class="mono">{{ crate::views::breakable(r.dest)|safe }}</dd>
+              </dl>
+              {% if r.replaces %}<p class="drawer-note warn">Mixtape has another {{ r.title }}. Import replaces it; git keeps the old one.</p>{% endif %}
+              {% if !r.blocked.is_empty() %}<p class="problem-line">{% include "problem_icon.html" %}<span>{{ r.blocked }}</span></p>{% endif %}
+              {% if page.signed_in %}
+              <div class="drawer-foot">
+                {% if r.blocked.is_empty() %}
+                <form class="inline-form" method="post" action="/proposals/{{ r.id }}/approve" data-send-on-save>
+                  <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                  <input type="hidden" name="back" value="{{ v.proposals.back }}">
+                  <button class="button-ink button-small" type="submit" aria-label="{% if r.replaces %}Use this copy of{% else %}Import{% endif %} {{ r.title }} from {{ r.machine }}">{% if r.replaces %}Use this copy{% else %}Import{% endif %}</button>
+                  <p class="marginalia warn-note" data-error hidden role="alert"></p>
+                </form>
+                {% endif %}
+                <form class="inline-form" method="post" action="/proposals/{{ r.id }}/decline">
+                  <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                  <input type="hidden" name="back" value="{{ v.proposals.back }}">
+                  <button class="button-plain button-small" type="submit" aria-label="Decline {{ r.title }} from {{ r.machine }}">Decline</button>
+                </form>
+              </div>
+              {% else if page.can_sign_in %}
+              <a class="link-cap" href="/signin?next=/subagents%23subagent-proposals">Sign in to import</a>
+              {% endif %}
+            </div>
+          </details>
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+  </section>
+  {% endif %}
+
   <section class="section" id="in-mixtape" data-fold="subagents-mixtape">
     <div class="section-head is-collapsible">
       <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
@@ -41,17 +105,23 @@
   <section class="section" id="outside" data-fold="subagents-outside">
     <div class="section-head is-collapsible">
       <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
-        <span class="num" aria-hidden="true">II</span><h2>Outside Mixtape</h2><span class="count">{{ v.outside.len() }}</span>
+        <span class="num" aria-hidden="true">II</span><h2>Outside Mixtape</h2><span class="count">{{ v.outside.len() + v.remote_outside.len() }}</span>
       </button>
+      {% if page.signed_in && v.importable > 1 %}
+      <form class="head-action" method="post" action="/import/subagents" data-send-on-save>
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <button class="button-plain button-small" type="submit" aria-label="Import all subagents">Import all</button>
+      </form>
+      {% endif %}
       <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Outside Mixtape"><span class="chev" aria-hidden="true"></span></button>
     </div>
     <div class="section-body">
-    {% if v.outside.is_empty() %}
-    <p class="empty">No agent on this machine has subagents of its own.{% if v.kept > 0 %} {{ v.kept }} left outside by choice.{% endif %}</p>
+    {% if v.outside.is_empty() && v.remote_outside.is_empty() %}
+    <p class="empty">No agent on your machines has subagents of its own.{% if v.kept > 0 %} {{ v.kept }} left outside by choice.{% endif %}</p>
     {% else %}
     <ul class="rows" data-filterable>
       {% for o in v.outside %}
-      <li data-filter-text="{{ o.name }} {{ o.agent }} {{ o.shown }} {{ o.state }}">
+      <li data-filter-text="{{ o.name }} {{ o.agent }} {{ o.shown }} {{ o.description }} {{ o.state }}">
         <details class="row" data-state="{{ o.state }}">
           <summary>
             <span class="mark lead" role="img" aria-label="{{ o.agent }}" title="{{ o.agent }}">{{ o.icon|safe }}</span>
@@ -60,6 +130,7 @@
             <span class="chev" aria-hidden="true"></span>
           </summary>
           <div class="drawer">
+            {% if !o.description.is_empty() %}<p class="drawer-desc">{{ o.description }}</p>{% endif %}
             {% if o.state == "blocked" %}<p class="problem-line">{% include "problem_icon.html" %}<span>{{ o.note }}</span></p>
             {% else if !o.note.is_empty() %}<p class="drawer-note">{{ o.note }}</p>
             {% else %}<p class="drawer-note">Import copies it into Mixtape unchanged; Mixtape keeps it synced across your machines.</p>{% endif %}
@@ -80,8 +151,59 @@
                 <button class="button-plain button-small" type="submit">Leave it outside</button>
               </form>
             </div>
-            {% else if !page.signed_in && page.can_sign_in && o.state == "new" %}
-            <a class="link-cap" href="/signin?next=/subagents">Sign in to import</a>
+            {% else if !page.signed_in && page.can_sign_in && (o.state == "new" || o.state == "differs") %}
+            <a class="link-cap" href="/signin?next=/subagents%23outside">Sign in to import</a>
+            {% endif %}
+          </div>
+        </details>
+      </li>
+      {% endfor %}
+      {% for r in v.remote_outside %}
+      <li data-filter-text="{{ r.name }} {{ r.agent }} {{ r.machine }} {{ r.shown }} {{ r.description }} {{ r.state }}">
+        <details class="row" data-state="{{ r.state }}" data-remote="{{ r.machine }}">
+          <summary>
+            <span class="mark lead" role="img" aria-label="{{ r.agent }}" title="{{ r.agent }}">{{ r.icon|safe }}</span>
+            <span class="row-main">
+              <span class="row-title-line">
+                <span class="row-name">{{ r.name }}</span>
+                <span class="badge badge-muted">{{ r.machine }}</span>
+              </span>
+              <span class="row-desc mono">{{ r.shown }}</span>
+            </span>
+            {% if r.state == "differs" %}<span class="row-flag">Differs</span>{% else if r.state == "same" %}<span class="row-flag quiet">Also in Mixtape</span>{% else if r.state == "blocked" %}{% include "problem_icon.html" %}{% else if r.state == "pending" %}<span class="row-meta">Pending</span>{% endif %}
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer">
+            <dl class="facts">
+              <dt>Machine</dt><dd>{{ r.machine }}</dd>
+              <dt>Agent</dt><dd>{{ r.agent }}</dd>
+              <dt>File</dt><dd class="mono">{{ crate::views::breakable(r.shown)|safe }}</dd>
+              {% if !r.description.is_empty() %}<dt>Summary</dt><dd>{{ r.description }}</dd>{% endif %}
+            </dl>
+            {% if r.state == "blocked" %}
+            <p class="problem-line">{% include "problem_icon.html" %}<span>{{ r.note }}</span></p>
+            {% else if !r.note.is_empty() %}
+            <p class="drawer-note">{{ r.note }}</p>
+            {% endif %}
+            {% if page.signed_in %}
+            <div class="row-actions">
+              {% if r.state == "new" && !r.proposal_id.is_empty() %}
+              <form class="inline-form" method="post" action="/proposals/{{ r.proposal_id }}/approve" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                <input type="hidden" name="back" value="/subagents">
+                <button class="button-ink button-small" type="submit" aria-label="Import {{ r.name }} from {{ r.machine }}">Import</button>
+              </form>
+              {% else if r.state == "differs" && !r.proposal_id.is_empty() %}
+              <a class="button-ink button-small" href="#subagent-proposals">Review proposal</a>
+              {% endif %}
+              <form class="inline-form" method="post" action="/import/subagent/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                <input type="hidden" name="key" value="{{ r.keep_key }}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
+            </div>
+            {% else if page.can_sign_in && (r.state == "new" || r.state == "differs") %}
+            <a class="link-cap" href="/signin?next=/subagents%23outside">Sign in to import</a>
             {% endif %}
           </div>
         </details>

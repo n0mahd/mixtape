@@ -6,8 +6,9 @@ use std::path::Path;
 
 use mixtape_core::distribution::{
     HarnessReport, InstalledSkill, InstructionLink, MAX_OUTSIDE_HOOKS_PER_HARNESS,
-    MAX_OUTSIDE_MCP_PER_HARNESS, OutsideHookSummary, OutsideKind, OutsideMcpReport, OutsideSkill,
-    command_holds_secret, redact_hook_command, sanitize_outside_hook, sanitize_outside_mcp,
+    MAX_OUTSIDE_MCP_PER_HARNESS, MAX_OUTSIDE_SUBAGENTS_PER_HARNESS, OutsideHookSummary,
+    OutsideKind, OutsideMcpReport, OutsideSkill, OutsideSubagentSummary, command_holds_secret,
+    redact_hook_command, sanitize_outside_hook, sanitize_outside_mcp, sanitize_outside_subagent,
 };
 use mixtape_core::kernel::HarnessKind;
 use mixtape_fs::Sources;
@@ -118,6 +119,7 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
     let views = mixtape_fs::scan_harnesses(&sources);
     let outside_hooks = outside_hooks_by_harness(&sources, &views);
     let outside_mcp = outside_mcp_by_harness(home);
+    let outside_subagents = outside_subagents_by_harness(home, &sources.knowledge);
     views
         .into_iter()
         .zip(layouts)
@@ -150,6 +152,10 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
             let mcp_names = managed_mcp(view.kind, home);
             let hooks_outside = outside_hooks.get(&view.kind).cloned().unwrap_or_default();
             let mcp_outside = outside_mcp.get(&view.kind).cloned().unwrap_or_default();
+            let subagents_outside = outside_subagents
+                .get(&view.kind)
+                .cloned()
+                .unwrap_or_default();
             HarnessReport {
                 kind: view.kind,
                 present: view.present,
@@ -166,6 +172,7 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
                     .iter()
                     .map(|d| linked_agents(&home.join(d), sources_dir))
                     .sum(),
+                subagents_outside,
                 mcp_from_mixtape: count(mcp_names.len()),
                 mcp_servers: mcp_names,
                 mcp_by_hand: mcp
@@ -215,6 +222,43 @@ fn outside_hooks_by_harness(
             tool_owner,
             blocked,
         }));
+    }
+    by_kind
+}
+
+/// Compact, zero-secret metadata for outside subagents discovered on this machine across
+/// all subagent-capable harnesses (Claude Code, Codex `.toml`, `OpenCode`, Grok Build),
+/// grouped by harness and bounded per harness. Never carries prompt bodies or secrets.
+#[must_use]
+pub fn outside_subagents_by_harness(
+    home: &Path,
+    knowledge: &Path,
+) -> BTreeMap<HarnessKind, Vec<OutsideSubagentSummary>> {
+    let keep = mixtape_fs::library::read_placements(knowledge).map_or_default(|(p, _)| p.keep);
+    let mut by_kind: BTreeMap<HarnessKind, Vec<OutsideSubagentSummary>> = BTreeMap::new();
+    for o in mixtape_fs::subagents::outside(home, knowledge, &keep) {
+        if o.kept || o.state == mixtape_fs::subagents::State::Same {
+            continue;
+        }
+        let list = by_kind.entry(o.kind).or_default();
+        if list.len() >= MAX_OUTSIDE_SUBAGENTS_PER_HARNESS {
+            continue;
+        }
+        let blocked = match o.state {
+            mixtape_fs::subagents::State::Blocked(why) => Some(why),
+            _ => None,
+        };
+        if let Some(clean) = sanitize_outside_subagent(OutsideSubagentSummary {
+            key: o.key,
+            name: o.name,
+            shown: o.shown,
+            description: o.description,
+            format: o.format.id().to_owned(),
+            has_secret: o.has_secret,
+            blocked,
+        }) {
+            list.push(clean);
+        }
     }
     by_kind
 }
@@ -929,5 +973,55 @@ mod tests {
             "expected mcp_outside present: {:?}",
             claude.mcp_outside
         );
+    }
+
+    #[test]
+    fn harnesses_reports_zero_secret_outside_subagents_including_codex_toml() {
+        let fake = format!("{}{}", "sk_live_", "Q7xK2mP9vR4tY8wZ3nB6cF1h");
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let sources_dir = home.join(".local/share/mixtape/sources");
+        fs::create_dir_all(sources_dir.join("knowledge")).unwrap();
+        fs::create_dir_all(home.join(".codex/agents")).unwrap();
+        fs::create_dir_all(home.join(".claude/agents")).unwrap();
+        fs::write(
+            home.join(".codex/agents/rust-reviewer.toml"),
+            "name = \"rust-reviewer\"\ndescription = \"Reviews Rust\"\ndeveloper_instructions = \"SECRET_BODY_CANARY_NEVER_REPORTED\"\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".claude/agents/leaky.md"),
+            format!("---\nname: leaky\ndescription: Uses {fake}\n---\nPrompt with {fake}\n"),
+        )
+        .unwrap();
+
+        let reports = harnesses(&home, &sources_dir, &McpNotes::default());
+        let serialized = serde_json::to_string(&reports).unwrap();
+        assert!(
+            !serialized.contains("SECRET_BODY_CANARY_NEVER_REPORTED"),
+            "prompt body leaked in report: {serialized}"
+        );
+        assert!(
+            !serialized.contains(&fake),
+            "secret leaked in report: {serialized}"
+        );
+
+        let codex = reports
+            .iter()
+            .find(|r| r.kind == HarnessKind::Codex)
+            .unwrap();
+        assert_eq!(codex.subagents_outside.len(), 1);
+        assert_eq!(codex.subagents_outside[0].name, "rust-reviewer");
+        assert_eq!(codex.subagents_outside[0].format, "codex");
+        assert_eq!(codex.subagents_outside[0].description, "Reviews Rust");
+        assert!(!codex.subagents_outside[0].has_secret);
+
+        let claude = reports
+            .iter()
+            .find(|r| r.kind == HarnessKind::ClaudeCode)
+            .unwrap();
+        assert_eq!(claude.subagents_outside.len(), 1);
+        assert!(claude.subagents_outside[0].has_secret);
+        assert_eq!(claude.subagents_outside[0].description, "");
     }
 }

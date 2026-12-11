@@ -990,3 +990,245 @@ async fn hooks_can_be_paused_and_re_enabled_from_ui_and_edit_preserves_state() {
     assert!(!page.contains("badge-muted\">Paused</span>"), "{page}");
     assert!(page.contains("aria-checked=\"true\""), "{page}");
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn subagents_universal_import_parity_remote_codex_proposals_keep_and_import_all() {
+    use base64::Engine as _;
+
+    let builder = Hub::builder()
+        .first_run(Duration::from_secs(60))
+        .knowledge_repo(&[("agents/reviewer.md", REVIEWER)]);
+    write(
+        &builder.home().join(".codex/agents/local-codex.toml"),
+        "name = \"local-codex\"\ndescription = \"Local Codex helper\"\ndeveloper_instructions = \"Check Cargo.toml.\"\n",
+    );
+    write(
+        &builder.home().join(".claude/agents/local-claude.md"),
+        "---\nname: local-claude\ndescription: Local Claude helper\n---\nHelp locally.\n",
+    );
+    let mut laptop_tok = String::new();
+    let mut ws_tok = String::new();
+    let hub = builder.build_with(
+        |writer, _| {
+            laptop_tok = writer.clients.pair("laptop", "me", None).unwrap().token;
+            ws_tok = writer
+                .clients
+                .pair("workstation", "me", None)
+                .unwrap()
+                .token;
+        },
+        |s| s,
+    );
+
+    // Enable Subagents section.
+    let (status, _, _) = post(&hub, "/settings/subagents", &[("mode", "on")]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+
+    let send_report = |token: &str, payload: serde_json::Value| {
+        let req = crate::common::bearer_req(
+            axum::http::Method::POST,
+            "/api/report",
+            Some(token),
+            Some("application/json"),
+            payload.to_string().into_bytes(),
+        );
+        hub.send(req)
+    };
+
+    let send_proposal = |token: &str, payload: serde_json::Value| {
+        let req = crate::common::bearer_req(
+            axum::http::Method::POST,
+            "/api/proposals",
+            Some(token),
+            Some("application/json"),
+            payload.to_string().into_bytes(),
+        );
+        hub.send(req)
+    };
+
+    let laptop_report = send_report(
+        &laptop_tok,
+        serde_json::json!({
+            "release": 1,
+            "at": 100,
+            "problems": [],
+            "harnesses": [
+                {
+                    "kind": "codex",
+                    "present": true,
+                    "skills_from_mixtape": 0,
+                    "skills_outside": 0,
+                    "broken": 0,
+                    "instructions": "missing",
+                    "hooks_managed": 0,
+                    "subagents_outside": [
+                        {
+                            "key": "subagent:~/.codex/agents/remote-codex.toml",
+                            "name": "remote-codex",
+                            "shown": "~/.codex/agents/remote-codex.toml",
+                            "description": "Remote Codex auditor",
+                            "format": "codex",
+                            "has_secret": false
+                        }
+                    ]
+                },
+                {
+                    "kind": "claude-code",
+                    "present": true,
+                    "skills_from_mixtape": 0,
+                    "skills_outside": 0,
+                    "broken": 0,
+                    "instructions": "missing",
+                    "hooks_managed": 0,
+                    "subagents_outside": [
+                        {
+                            "key": "subagent:~/.claude/agents/shared.md",
+                            "name": "shared",
+                            "shown": "~/.claude/agents/shared.md",
+                            "description": "Shared on laptop",
+                            "format": "claude",
+                            "has_secret": false
+                        }
+                    ]
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(laptop_report.status, StatusCode::NO_CONTENT);
+
+    let ws_report = send_report(
+        &ws_tok,
+        serde_json::json!({
+            "release": 1,
+            "at": 100,
+            "problems": [],
+            "harnesses": [
+                {
+                    "kind": "claude-code",
+                    "present": true,
+                    "skills_from_mixtape": 0,
+                    "skills_outside": 0,
+                    "broken": 0,
+                    "instructions": "missing",
+                    "hooks_managed": 0,
+                    "subagents_outside": [
+                        {
+                            "key": "subagent:~/.claude/agents/shared.md",
+                            "name": "shared",
+                            "shown": "~/.claude/agents/shared.md",
+                            "description": "Shared on workstation",
+                            "format": "claude",
+                            "has_secret": false
+                        }
+                    ]
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ws_report.status, StatusCode::NO_CONTENT);
+
+    // Stage a valid Kind::Subagent proposal from laptop, and verify a malformed one is refused.
+    let remote_md = "---\nname: remote-codex\ndescription: \"Remote Codex auditor\"\n---\nAudit unsafe blocks.\n";
+    let ok_prop = send_proposal(
+        &laptop_tok,
+        serde_json::json!({
+            "key": "11111111111111111111111111111111",
+            "kind": "subagent",
+            "name": "remote-codex",
+            "files": [{
+                "path": "remote-codex.md",
+                "content": base64::engine::general_purpose::STANDARD.encode(remote_md),
+                "executable": false
+            }],
+            "found": "~/.codex/agents/remote-codex.toml"
+        }),
+    )
+    .await;
+    assert_eq!(ok_prop.status, StatusCode::CREATED);
+
+    let bad_prop = send_proposal(
+        &laptop_tok,
+        serde_json::json!({
+            "key": "22222222222222222222222222222222",
+            "kind": "subagent",
+            "name": "bad-sub",
+            "files": [{
+                "path": "bad-sub.md",
+                "content": base64::engine::general_purpose::STANDARD.encode("missing frontmatter\n"),
+                "executable": false
+            }],
+            "found": "~/.claude/agents/bad-sub.md"
+        }),
+    )
+    .await;
+    assert_eq!(bad_prop.status, StatusCode::BAD_REQUEST);
+
+    // Machines page shows zero faults for both machines.
+    let machines_page = get(&hub, "/machines").await;
+    assert!(!machines_page.contains("problem-line"), "{machines_page}");
+
+    // Signed-out /subagents offers Sign in to import and hides Import all / Leave outside forms.
+    let (status, _, signed_out) = get_as(&hub, "/subagents", false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(signed_out.contains("Sign in to import"), "{signed_out}");
+    assert!(
+        !signed_out.contains("action=\"/import/subagents\""),
+        "{signed_out}"
+    );
+
+    // Signed-out POST to /import/subagents is refused.
+    let (status, _, _) = post_with(&hub, "/import/subagents", &[], false, None, false).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Signed-in /subagents renders pending proposal, local Codex .toml, local Claude .md,
+    // remote laptop + workstation rows, and Import all button.
+    let page = get(&hub, "/subagents").await;
+    assert!(page.contains("id=\"subagent-proposals\""), "{page}");
+    assert!(page.contains("remote-codex.md"), "{page}");
+    assert!(page.contains("local-codex"), "{page}");
+    assert!(page.contains("~/.codex/agents/local-codex.toml"), "{page}");
+    assert!(page.contains("action=\"/import/subagents\""), "{page}");
+    assert!(
+        page.contains("subagent:laptop:~/.claude/agents/shared.md"),
+        "{page}"
+    );
+    assert!(
+        page.contains("subagent:workstation:~/.claude/agents/shared.md"),
+        "{page}"
+    );
+
+    // Leave shared.md outside on laptop ONLY: hides laptop's row, keeps workstation's row!
+    let (status, _, _) = post(
+        &hub,
+        "/import/subagent/keep",
+        &[("key", "subagent:laptop:~/.claude/agents/shared.md")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let after_keep = get(&hub, "/subagents").await;
+    assert!(!after_keep.contains("subagent:laptop:~/.claude/agents/shared.md"));
+    assert!(after_keep.contains("subagent:workstation:~/.claude/agents/shared.md"));
+
+    // Import all brings in local-codex (converted from TOML), local-claude, AND remote-codex proposal in one commit!
+    let (status, loc, body) = post(&hub, "/import/subagents", &[]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(loc.contains("/subagents"), "{loc}");
+    assert!(hub.knowledge.join("agents/local-codex.md").exists());
+    assert!(hub.knowledge.join("agents/local-claude.md").exists());
+    assert_eq!(
+        fs::read_to_string(hub.knowledge.join("agents/remote-codex.md")).unwrap(),
+        remote_md
+    );
+    let codex_converted = fs::read_to_string(hub.knowledge.join("agents/local-codex.md")).unwrap();
+    assert!(
+        codex_converted.contains("name: local-codex"),
+        "{codex_converted}"
+    );
+    assert!(
+        codex_converted.contains("Check Cargo.toml."),
+        "{codex_converted}"
+    );
+}

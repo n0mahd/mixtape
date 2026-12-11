@@ -144,6 +144,9 @@ pub(crate) fn validate(p: &NewProposal) -> Result<(), String> {
                 "{path} looks like it holds a key (line {line}); take it out and send it again"
             ));
         }
+        if p.kind == Kind::Subagent {
+            mixtape_fs::subagents::check(&p.name, text)?;
+        }
     }
     Ok(())
 }

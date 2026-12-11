@@ -26,6 +26,7 @@ pub const NOUNS: &[&str] = &[
     "memory",
     "hooks",
     "mcp",
+    "subagents",
     "proposals",
     "settings",
     "sync",
@@ -68,6 +69,12 @@ pub const USAGE: &str = "\
   mxtp mcp secrets list [--json] | set <name> | remove <name>
                                                   set reads the key from stdin or a hidden
                                                   prompt, never from an argument
+  mxtp subagents list [--json]                  subagent definitions in Mixtape
+  mxtp subagents outside [--machine M] [--json] outside subagents across hub and paired machines
+  mxtp subagents import [name | --all] [--machine M] [--dry-run] [--json]
+                                                  bring outside subagents into Mixtape
+  mxtp subagents propose [key|name | --all] [--dry-run] [--json]
+                                                  list or stage local outside subagents as hub proposals
   mxtp proposals list [--json] | approve <id> | decline <id>
   mxtp settings show [--json]
   mxtp settings set [--push-after-save true|false] [--auto-update true|false]
@@ -294,6 +301,13 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
         }
         ("mcp", "secrets") => mcp_secrets(io, &a),
         ("mcp", "activity") => mcp_activity(io, &a),
+        ("subagents", "list" | "") => subagents_list(io, &a),
+        ("subagents", "outside") => subagents_outside(io, &a),
+        ("subagents", "import") => subagents_import(io, &a),
+        ("subagents", "propose") => Err(
+            "`mxtp subagents propose` runs locally against this paired machine's config (client.toml)."
+                .to_owned(),
+        ),
         ("proposals", "list" | "") => proposals_list(io, &a),
         ("proposals", "approve") => {
             let id = seg(need(&a, 1, "proposal id")?, "proposal")?;
@@ -1294,6 +1308,140 @@ fn mcp_import(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     done(io, a, &v, &lines.join("\n"))
 }
 
+fn subagents_list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
+    a.only(&[])?;
+    get_render(io, a, "/api/admin/subagents", |io, v| {
+        let rows = arr(v, "subagents");
+        if rows.is_empty() {
+            io.say("No subagents in Mixtape yet.");
+            return;
+        }
+        for s in rows {
+            let problem = text(s, "problem");
+            if problem.is_empty() {
+                io.say(&format!("{}  {}", text(s, "name"), text(s, "description")));
+            } else {
+                io.say(&format!("{}  [problem: {problem}]", text(s, "name")));
+            }
+        }
+    })
+}
+
+fn render_outside_subagents(io: &mut dyn Io, v: &Value) {
+    let rows = arr(v, "subagents");
+    if rows.is_empty() {
+        io.say("No outside subagents found.");
+        return;
+    }
+    for s in rows {
+        let state = text(s, "state");
+        let tag = if is_true(s, "has_secret") {
+            "holds secret".to_owned()
+        } else if is_true(s, "importable") {
+            "importable".to_owned()
+        } else {
+            let blocked = text(s, "blocked");
+            if !blocked.is_empty() {
+                format!("blocked: {blocked}")
+            } else if !state.is_empty() {
+                state.to_owned()
+            } else {
+                "pending".to_owned()
+            }
+        };
+        io.say(&format!(
+            "{}  ({})  {}  {}  [{tag}]",
+            text(s, "name"),
+            text(s, "machine"),
+            text(s, "agent"),
+            text(s, "shown"),
+        ));
+    }
+}
+
+fn subagents_outside(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
+    a.only(&["--machine"])?;
+    let path = match a.value("--machine") {
+        Some(m) => format!("/api/admin/subagents/outside?machine={}", pct_encode(m)),
+        None => "/api/admin/subagents/outside".to_owned(),
+    };
+    get_render(io, a, &path, render_outside_subagents)
+}
+
+/// `subagents import [name | --all] [--machine M] [--dry-run] [--json]`.
+fn subagents_import(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
+    a.only(&["--all", "--dry-run", "--machine"])?;
+    let name = a.word(1);
+    let all = a.flag("--all");
+    if name.is_some() && all {
+        return Err("name one subagent to import, or --all, not both".to_owned());
+    }
+    if name.is_none() && !all {
+        let path = match a.value("--machine") {
+            Some(m) => format!("/api/admin/subagents/outside?machine={}", pct_encode(m)),
+            None => "/api/admin/subagents/outside".to_owned(),
+        };
+        return get_render(io, a, &path, render_outside_subagents);
+    }
+    let mut body = json!({});
+    if let Some(n) = name {
+        body["name"] = json!(n);
+    }
+    if a.flag("--dry-run") {
+        body["dry_run"] = json!(true);
+    }
+    if let Some(m) = a.value("--machine") {
+        body["machine"] = json!(m);
+    }
+    let v = io.call("POST", "/api/admin/subagents/import", Some(&body))?;
+    if a.json() {
+        io.say(&serde_json::to_string_pretty(&v).unwrap_or_default());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if is_true(&v, "dry_run") {
+        let items = arr(&v, "would_import");
+        if items.is_empty() {
+            io.say("Nothing would be imported.");
+        } else {
+            for item in items {
+                io.say(&format!(
+                    "Would import {} ({})",
+                    text(item, "name"),
+                    text(item, "machine")
+                ));
+            }
+        }
+        for skip in arr(&v, "skipped") {
+            io.say(&format!(
+                "Skipped {}: {}",
+                text(skip, "name"),
+                text(skip, "reason")
+            ));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let msg = text(&v, "message");
+    if !msg.is_empty() {
+        return done(io, a, &v, msg);
+    }
+    let mut lines = Vec::new();
+    for item in arr(&v, "imported") {
+        lines.push(format!(
+            "Imported {} ({})",
+            text(item, "name"),
+            text(item, "machine")
+        ));
+    }
+    for skip in arr(&v, "skipped") {
+        lines.push(format!(
+            "Skipped {}: {}",
+            text(skip, "name"),
+            text(skip, "reason")
+        ));
+    }
+    done(io, a, &v, &lines.join("\n"))
+}
+
 fn mcp_activity(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     a.only(&["--q", "--server", "--machine", "--verdict"])?;
     let qs: Vec<String> = [
@@ -2218,6 +2366,126 @@ mod tests {
         // Combining name + --all is refused before any network call.
         let mut g = Fake::default();
         assert!(run(&mut g, "mcp", &["import", "docs", "--all"]).is_err());
+        assert_eq!(g.calls.len(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn subagents_list_outside_and_import_cover_dry_run_and_machine_filter() {
+        let f = calls(
+            "subagents",
+            &["list"],
+            vec![json!({
+                "enabled": true,
+                "count": 1,
+                "subagents": [
+                    { "name": "reviewer", "description": "Reviews diffs", "file": "agents/reviewer.md", "problem": null }
+                ]
+            })],
+        );
+        assert_eq!(
+            f.calls,
+            [("GET".to_owned(), "/api/admin/subagents".to_owned(), None)]
+        );
+        assert!(f.said[0].contains("reviewer") && f.said[0].contains("Reviews diffs"));
+
+        let outside = json!({
+            "count": 2,
+            "subagents": [
+                {
+                    "name": "codex-helper",
+                    "machine": "laptop",
+                    "agent": "codex",
+                    "shown": "~/.codex/agents/codex-helper.toml",
+                    "state": "new",
+                    "has_secret": false,
+                    "importable": true
+                },
+                {
+                    "name": "leaky",
+                    "machine": "hub",
+                    "agent": "claude-code",
+                    "shown": "~/.claude/agents/leaky.md",
+                    "state": "blocked",
+                    "has_secret": true,
+                    "importable": false
+                }
+            ]
+        });
+        let f = calls(
+            "subagents",
+            &["outside", "--machine", "laptop"],
+            vec![outside.clone()],
+        );
+        assert_eq!(
+            f.calls,
+            [(
+                "GET".to_owned(),
+                "/api/admin/subagents/outside?machine=laptop".to_owned(),
+                None
+            )]
+        );
+        assert!(f.said[0].contains("codex-helper") && f.said[0].contains("[importable]"));
+        assert!(f.said[1].contains("leaky") && f.said[1].contains("[holds secret]"));
+
+        // `subagents import` with no target calls GET /api/admin/subagents/outside.
+        let f = calls("subagents", &["import"], vec![outside]);
+        assert_eq!(
+            f.calls,
+            [(
+                "GET".to_owned(),
+                "/api/admin/subagents/outside".to_owned(),
+                None
+            )]
+        );
+
+        // `subagents import <name> --machine laptop --dry-run`.
+        let f = calls(
+            "subagents",
+            &["import", "codex-helper", "--machine", "laptop", "--dry-run"],
+            vec![json!({
+                "dry_run": true,
+                "would_import": [{ "name": "codex-helper", "machine": "laptop" }],
+                "skipped": []
+            })],
+        );
+        assert_eq!(
+            f.calls,
+            [(
+                "POST".to_owned(),
+                "/api/admin/subagents/import".to_owned(),
+                Some(json!({
+                    "name": "codex-helper",
+                    "machine": "laptop",
+                    "dry_run": true
+                }))
+            )]
+        );
+        assert!(f.said[0].contains("Would import codex-helper (laptop)"));
+
+        // `subagents import --all`.
+        let f = calls(
+            "subagents",
+            &["import", "--all"],
+            vec![json!({
+                "imported": [{ "name": "codex-helper", "machine": "laptop" }],
+                "skipped": [],
+                "sent": true
+            })],
+        );
+        assert_eq!(
+            f.calls,
+            [(
+                "POST".to_owned(),
+                "/api/admin/subagents/import".to_owned(),
+                Some(json!({}))
+            )]
+        );
+        assert!(f.said[0].contains("Imported codex-helper (laptop)"));
+
+        // Combining name + --all is refused before any network call.
+        let mut g = Fake::default();
+        assert!(run(&mut g, "subagents", &["import", "codex-helper", "--all"]).is_err());
         assert_eq!(g.calls.len(), 0);
     }
 }

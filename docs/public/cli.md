@@ -128,6 +128,17 @@ mxtp mcp-proxy [server|all]      # stdio-to-HTTP bridge to <hub>/gateway/<server
 
 `mxtp mcp import` without arguments lists outside MCP servers discovered on the hub and paired machines (secret-free). Pass a server name or `--all` (plus optional `--machine M`, `--dry-run`, or `--without-secrets`) to import keyless `stdio` and `http`/`sse` servers via `/api/admin/mcp/import`; raw secrets are never sent over JSON — for keyed servers, import on `/mcp#outside-mixtape` or pass `--without-secrets` and run `mxtp mcp secrets set <name>`. `mxtp mcp propose` runs locally on any paired machine using `client.toml` to list or publish secret-free outside MCP metadata to `/mcp#outside-mixtape`.
 
+### Subagents (`mxtp subagents`)
+
+```sh
+mxtp subagents list [--json]
+mxtp subagents outside [--machine M] [--json]
+mxtp subagents import [name | --all] [--machine M] [--dry-run] [--json]
+mxtp subagents propose [key|name | --all] [--dry-run] [--json]
+```
+
+`mxtp subagents list` lists subagent definitions stored in Mixtape (`<knowledge>/agents/*.md`). `mxtp subagents outside` (and `mxtp subagents import` without a target) lists zero-secret outside subagent metadata across the hub and paired machines (Claude Code `.md`, Codex `.toml`, OpenCode `.md`, and Grok Build `.md`). Pass a name or `--all` (plus optional `--machine M` or `--dry-run`) to import clean local subagents and staged remote proposals in one atomic commit. `mxtp subagents propose` runs locally on any paired machine using `client.toml` to list or stage local outside subagents as `Kind::Subagent` proposals on `/subagents#subagent-proposals` while refreshing the machine's full report.
+
 ### Proposals (`mxtp proposals`)
 
 ```sh
