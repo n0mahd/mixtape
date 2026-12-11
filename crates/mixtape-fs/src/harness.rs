@@ -29,7 +29,7 @@ pub fn scan_harnesses(sources: &Sources) -> Vec<HarnessView> {
                 skill_dirs: layout
                     .skill_dirs
                     .iter()
-                    .map(|d| scan_skill_dir(sources, &homes, &home.join(d)))
+                    .map(|d| scan_skill_dir(sources, &homes, d))
                     .collect(),
                 instructions: layout
                     .instruction_files
@@ -92,9 +92,10 @@ fn builtin_skills(home: &Path) -> std::path::PathBuf {
     fs::canonicalize(&dir).unwrap_or(dir)
 }
 
-fn scan_skill_dir(sources: &Sources, homes: &SkillHomes, dir: &Path) -> SkillDir {
+fn scan_skill_dir(sources: &Sources, homes: &SkillHomes, d: &str) -> SkillDir {
+    let dir = sources.home.join(d);
     let mut entries = Vec::new();
-    let read = fs::read_dir(dir);
+    let read = fs::read_dir(&dir);
     let exists = read.is_ok();
     let builtin = builtin_skills(&sources.home);
     for entry in read.into_iter().flatten().flatten() {
@@ -123,8 +124,12 @@ fn scan_skill_dir(sources: &Sources, homes: &SkillHomes, dir: &Path) -> SkillDir
                     },
                 },
             }
-        } else if meta.is_dir() && is_mcp_plugin(&name, &path) {
-            // Mixtape's MCP plugin for Claude Code sits here but isn't a skill.
+        } else if meta.is_dir()
+            && d == ".claude/skills"
+            && crate::outside::is_claude_non_skill_dir(&name, &path)
+        {
+            // Non-skill folders in `~/.claude/skills` (Mixtape's MCP plugin and Claude Code's
+            // internal cloud-sync bucket) aren't skills.
             continue;
         } else if meta.is_dir() {
             InstalledSkill::Outside {
@@ -138,16 +143,10 @@ fn scan_skill_dir(sources: &Sources, homes: &SkillHomes, dir: &Path) -> SkillDir
     }
     entries.sort_by(|a, b| a.name().cmp(b.name()));
     SkillDir {
-        path: sources.display(dir),
+        path: sources.display(&dir),
         exists,
         entries,
     }
-}
-
-/// Whether a folder in a skills folder is Mixtape's MCP plugin for Claude Code.
-fn is_mcp_plugin(name: &str, path: &Path) -> bool {
-    name == mixtape_harness::mcp::CLAUDE_PLUGIN
-        && fs::symlink_metadata(path.join(".claude-plugin")).is_ok_and(|m| m.is_dir())
 }
 
 fn scan_instruction(sources: &Sources, file: &Path) -> InstructionView {

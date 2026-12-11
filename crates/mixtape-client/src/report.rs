@@ -244,8 +244,8 @@ pub fn outside_with(
     dirs.sort_unstable();
     dirs.dedup();
     let mut out = Vec::new();
-    'dirs: for dir in dirs {
-        let dir = home.join(dir);
+    'dirs: for rel in dirs {
+        let dir = home.join(rel);
         if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             continue;
         }
@@ -267,6 +267,12 @@ pub fn outside_with(
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
+            if meta.is_dir()
+                && rel == ".claude/skills"
+                && mixtape_fs::outside::is_claude_non_skill_dir(&name, &path)
+            {
+                continue;
+            }
             let shown = crate::display(home, &path);
             let item = if meta.file_type().is_symlink() {
                 let target = fs::read_link(&path).ok().map(|t| crate::display(home, &t));
@@ -395,5 +401,38 @@ mod tests {
         fs::create_dir_all(unit.parent().unwrap()).unwrap();
         fs::write(&unit, "[Unit]\n").unwrap();
         assert!(t3_overlay_enabled(home, &off));
+    }
+
+    #[test]
+    fn outside_and_harnesses_skip_claude_non_skill_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let sources_dir = home.join(".local/share/mixtape/sources");
+        fs::create_dir_all(sources_dir.join("knowledge")).unwrap();
+        fs::create_dir_all(home.join(".claude/skills/mixtape-mcp/.claude-plugin")).unwrap();
+        fs::write(
+            home.join(".claude/skills/mixtape-mcp/.claude-plugin/plugin.json"),
+            r#"{"name":"mixtape-mcp"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".claude/skills/synced")).unwrap();
+        fs::write(home.join(".claude/skills/synced/.bucket-test"), "").unwrap();
+        fs::create_dir_all(home.join(".claude/skills/real-skill")).unwrap();
+        fs::write(
+            home.join(".claude/skills/real-skill/SKILL.md"),
+            "---\ndescription: real\n---\n",
+        )
+        .unwrap();
+
+        let out = outside(&home, &[]);
+        let names: Vec<&str> = out.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["real-skill"]);
+
+        let reports = harnesses(&home, &sources_dir, &McpNotes::default());
+        let claude = reports
+            .iter()
+            .find(|r| r.kind == HarnessKind::ClaudeCode)
+            .unwrap();
+        assert_eq!(claude.skills_outside, 1);
     }
 }

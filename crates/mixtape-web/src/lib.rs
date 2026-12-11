@@ -1992,18 +1992,15 @@ async fn hooks(
     let pending_hooks = proposal_review::for_hooks(&s);
     let outside = import::hooks_outside(&snap, &s.this_machine());
     let mut page = s.page(&headers, "/hooks", "Hooks", &snap, &Scope::Global, false);
+    let outside_total = outside.rows.len() + page.remote_outside_hooks.len();
     page.totals = if pending_hooks.rows.is_empty() {
-        format!(
-            "{} in Mixtape · {} outside",
-            v.mixtape.len(),
-            outside.rows.len()
-        )
+        format!("{} in Mixtape · {} outside", v.mixtape.len(), outside_total)
     } else {
         format!(
             "{} in Mixtape · {} pending · {} outside",
             v.mixtape.len(),
             pending_hooks.rows.len(),
-            outside.rows.len()
+            outside_total
         )
     };
     q.apply(&mut page, &s);

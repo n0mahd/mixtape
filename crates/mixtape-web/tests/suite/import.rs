@@ -748,3 +748,173 @@ async fn tidy_up_keeps_a_twin_s_switches() {
         "the Private twin keeps Codex off: {text}"
     );
 }
+
+fn hub_with_remote_outside_hooks() -> Hub {
+    use mixtape_core::distribution::{HarnessReport, OutsideHookSummary, Report};
+    use mixtape_web::clients::Build;
+
+    let inner = TestHub::builder()
+        .origin(ORIGIN)
+        .machine("hub")
+        .project("shop", &[("AGENTS.md", "# Shop\n")])
+        .build_with(
+            |writer, _| {
+                let laptop = writer.clients.pair("laptop", "me", None).unwrap();
+                let hook =
+                    |id: &str, event: &str, matcher: Option<&str>, cmd: &str| OutsideHookSummary {
+                        key: format!("hook:~/.claude/settings.json#{id}"),
+                        event: event.to_owned(),
+                        matcher: matcher.map(str::to_owned),
+                        command: cmd.to_owned(),
+                        config: "~/.claude/settings.json".to_owned(),
+                        name: id.to_owned(),
+                        blocked: None,
+                    };
+                writer
+                    .clients
+                    .record(
+                        &laptop.id,
+                        Some(Report {
+                            release: Some(1),
+                            at: 1_700_000_000,
+                            harnesses: vec![HarnessReport {
+                                kind: HarnessKind::ClaudeCode,
+                                present: true,
+                                skills_from_mixtape: 0,
+                                skills_outside: 0,
+                                broken: 0,
+                                instructions: "linked".to_owned(),
+                                hooks_managed: 0,
+                                hooks_outside: vec![
+                                    hook(
+                                        "remote-one",
+                                        "PreToolUse",
+                                        Some("Bash"),
+                                        "echo remote-one",
+                                    ),
+                                    hook("remote-two", "Stop", None, "echo remote-two"),
+                                ],
+                                agents_from_mixtape: 0,
+                                mcp_from_mixtape: 0,
+                                mcp_servers: Vec::new(),
+                                mcp_by_hand: Vec::new(),
+                            }],
+                            ..Default::default()
+                        }),
+                        &Build::default(),
+                    )
+                    .unwrap();
+            },
+            |s| s,
+        );
+    let shop = inner.home.join("Projects/shop");
+    Hub { inner, shop }
+}
+
+#[tokio::test]
+async fn hooks_page_surfaces_cleanup_notice_project_pill_and_remote_count() {
+    let hub = hub_with_remote_outside_hooks();
+    write(
+        &hub.home.join(".grok/hooks/custom.json"),
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo grok-check"}]}]}}"#,
+    );
+    write(
+        &hub.home.join(".copilot/hooks/custom.json"),
+        r#"{"version":1,"hooks":{"preToolUse":[{"type":"command","bash":"echo copilot-check"}]}}"#,
+    );
+    write(
+        &hub.home.join(".claude/settings.local.json"),
+        r#"{"hooks":{"PostToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"echo claude-local-check"}]}]}}"#,
+    );
+    write(
+        &hub.shop.join(".claude/settings.json"),
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo shop-hook"}]}]}}"#,
+    );
+
+    let hooks_html = get(&hub, "/hooks").await;
+    // 4 local + 2 remote = 6 outside, matching both header subtitle and Outside Mixtape section.
+    assert!(
+        hooks_html.contains("0 in Mixtape · 6 outside"),
+        "header total should include remote outside hooks: {hooks_html}"
+    );
+    assert!(
+        hooks_html.contains(r#"<h2>Outside Mixtape</h2><span class="count">6</span>"#),
+        "section count should match header total"
+    );
+    assert!(
+        hooks_html.contains("Remove the original file in ~/<wbr>.grok/<wbr>hooks/<wbr> after syncing so it doesn't run twice"),
+        "Grok cleanup notice missing: {hooks_html}"
+    );
+    assert!(
+        hooks_html.contains("Remove the original file in ~/<wbr>.copilot/<wbr>hooks/<wbr> after syncing so it doesn't run twice"),
+        "Copilot cleanup notice missing: {hooks_html}"
+    );
+    assert!(
+        hooks_html.contains("Remove the original entry in ~/<wbr>.claude/<wbr>settings.local.json after syncing so it doesn't run twice"),
+        "Claude settings.local.json cleanup notice missing: {hooks_html}"
+    );
+    assert!(
+        hooks_html.contains(r#"<span class="badge scope-badge">shop</span>"#),
+        "project scope pill missing on shop hook row: {hooks_html}"
+    );
+
+    // Importing a manual-cleanup hook uses `done=hook-manual` and renders the flash notice.
+    let grok_key = key_after(&hooks_html, "echo grok-check");
+    let (status, location, body) = post(
+        &hub,
+        "/import/hook",
+        &[("key", &grok_key), ("name", "grok-check")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(
+        location.starts_with("/hooks?done=hook-manual"),
+        "{location}"
+    );
+    let after_single = get(&hub, &location).await;
+    assert!(
+        after_single.contains("Imported into Mixtape. Remove the original file or entry after syncing so it doesn't run twice."),
+        "single-hook redirect should render hook-manual flash: {after_single}"
+    );
+
+    // Bringing all hooks (`POST /import/hooks`) also uses `done=hook-manual` whenever any
+    // brought-in hook needs manual cleanup (even alongside a standard auto-replaced hook).
+    write(
+        &hub.home.join(".claude/settings.json"),
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo standard-claude-hook"}]}]}}"#,
+    );
+    let (status, all_location, body) = post(&hub, "/import/hooks", &[]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(
+        all_location.starts_with("/hooks?done=hook-manual"),
+        "{all_location}"
+    );
+    let after_all = get(&hub, &all_location).await;
+    assert!(
+        after_all.contains("Imported into Mixtape. Remove the original file or entry after syncing so it doesn't run twice."),
+        "bring-all redirect should render hook-manual flash: {after_all}"
+    );
+}
+
+#[tokio::test]
+async fn skills_page_excludes_claude_non_skill_folders() {
+    let hub = hub_with_remote_outside_hooks();
+    write(
+        &hub.home
+            .join(".claude/skills/mixtape-mcp/.claude-plugin/plugin.json"),
+        r#"{"name":"mixtape-mcp"}"#,
+    );
+    write(
+        &hub.home.join(".claude/skills/synced/.bucket-test-uuid"),
+        "",
+    );
+    let skills_html = get(&hub, "/skills").await;
+    assert!(
+        !skills_html.contains("mixtape-mcp"),
+        "mixtape-mcp plugin must not appear on /skills"
+    );
+    assert!(
+        !skills_html.contains(">synced<"),
+        "Claude synced/ bucket must not appear on /skills"
+    );
+}

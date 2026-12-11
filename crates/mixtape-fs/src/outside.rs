@@ -759,6 +759,33 @@ fn is_md(name: &str) -> bool {
 
 use crate::library::{has_skill_md, is_real_dir};
 
+/// Whether a real folder in `~/.claude/skills` is a non-skill directory owned by Mixtape's
+/// Claude Code MCP plugin (`mixtape-mcp/.claude-plugin/`) or Claude Code's internal cloud-sync
+/// bucket (`synced/.bucket-*` with no `SKILL.md`).
+#[must_use]
+pub fn is_claude_non_skill_dir(name: &str, path: &Path) -> bool {
+    if !is_real_dir(path) {
+        return false;
+    }
+    if name == mixtape_harness::mcp::CLAUDE_PLUGIN && is_real_dir(&path.join(".claude-plugin")) {
+        return true;
+    }
+    if name == "synced" && !has_skill_md(path) {
+        return fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .take(MAX_ENTRIES)
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".bucket-"))
+                    && fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_file())
+            });
+    }
+    false
+}
+
 fn store_homes(sources: &Sources) -> Vec<PathBuf> {
     let mut homes = vec![sources.knowledge.join("skills")];
     homes.extend(sources.public_skills.clone());
@@ -793,6 +820,9 @@ fn skills(ctx: &Ctx, catalog: Option<&Catalog>, out: &mut Outside) {
             let dir = ctx.sources.home.join(d);
             for (name, path) in list_dir(&dir) {
                 if name.starts_with('.') {
+                    continue;
+                }
+                if *d == ".claude/skills" && is_claude_non_skill_dir(&name, &path) {
                     continue;
                 }
                 let Some((key, origin, real)) = classify_entry(ctx, &store, &name, &path, out)

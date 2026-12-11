@@ -18,11 +18,16 @@
   {% else %}
   <ul class="rows" data-filterable>
     {% for f in outside.rows %}
-    <li data-filter-text="{{ f.name }} {{ f.command }} {{ f.harness }} {{ f.event }} {{ f.config }}">
+    <li data-filter-text="{{ f.name }} {{ f.command }} {{ f.harness }} {{ f.event }} {{ f.config }}{% if !f.project.is_empty() %} {{ f.project }}{% endif %}">
       <details class="row">
         <summary>
           <span class="mark lead" role="img" aria-label="{{ f.harness }}" title="{{ f.harness }}">{{ f.icon|safe }}</span>
-          <span class="row-main"><span class="row-name mono-name">{{ f.command }}</span></span>
+          <span class="row-main">
+            <span class="row-title-line">
+              <span class="row-name mono-name">{{ f.command }}</span>
+              {% if !f.project.is_empty() %}<span class="badge scope-badge">{{ f.project }}</span>{% endif %}
+            </span>
+          </span>
           <span class="row-meta">{{ f.event }}</span>
           {% if !f.flag.is_empty() %}<span class="row-flag">{{ f.flag }}</span>{% endif %}
           <span class="chev" aria-hidden="true"></span>
@@ -31,7 +36,12 @@
           <span class="mono muted">{{ crate::views::breakable(f.config)|safe }}{% if !f.timeout.is_empty() %} · times out after {{ f.timeout }}{% endif %}</span>
           {% if f.importable %}
           <pre class="ink-block">{{ f.command }}</pre>
+          {% if f.cleanup_notice.is_empty() %}
           <p class="drawer-note">Once imported, Mixtape's copy replaces this one and runs for {{ f.harness }} only, from an update you sign.</p>
+          {% else %}
+          <p class="drawer-note">Once imported, Mixtape installs its own copy for {{ f.harness }} only, from an update you sign.</p>
+          <p class="drawer-note"><strong>Manual cleanup:</strong> {{ crate::views::breakable(f.cleanup_notice)|safe }}.</p>
+          {% endif %}
           {% if !f.carries.is_empty() %}<p class="drawer-note">Its script <span class="mono">{{ crate::views::breakable(f.carries)|safe }}</span> comes along.</p>{% endif %}
           {% if !f.machine_only.is_empty() %}<p class="problem-line">{% include "problem_icon.html" %}<span>This machine only: {{ f.machine_only }}.</span></p>{% endif %}
           {% endif %}
