@@ -11,7 +11,7 @@
 use base64::Engine as _;
 use mixtape_core::catalog::DefKind;
 use mixtape_core::catalog::secret::secret_line;
-use mixtape_core::distribution::HarnessView;
+use mixtape_core::distribution::{HarnessView, command_holds_secret};
 use mixtape_core::proposal::{self, File, Kind, NewProposal};
 use mixtape_core::release::SourceId;
 use mixtape_fs::Sources;
@@ -116,15 +116,18 @@ pub(crate) fn hook_proposal_parts(
     machine: Result<&str, &str>,
     hook: &outside::OutsideHook,
 ) -> Result<(String, Vec<File>, String), String> {
-    if hook.owner != HookOwner::Owner || hook.kept {
+    if hook.kept || matches!(hook.owner, HookOwner::Mixtape(_)) {
         return Err(GONE.to_owned());
     }
     if let Some(why) = hook.blocked() {
         return Err(format!("{why}, so it can't be brought in."));
     }
-    if let Some(line) = secret_line(&hook.command) {
+    if hook.owner != HookOwner::Owner {
+        return Err(GONE.to_owned());
+    }
+    if command_holds_secret(&hook.command) {
         return Err(format!(
-            "hook {} looks like it holds a secret (line {line}), so it stays on this machine; move it to an environment variable first.",
+            "hook {} looks like it holds a secret, so it stays on this machine; move it to an environment variable first.",
             hook.name
         ));
     }

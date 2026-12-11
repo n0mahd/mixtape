@@ -6,7 +6,8 @@ use std::path::Path;
 
 use mixtape_core::distribution::{
     HarnessReport, InstalledSkill, InstructionLink, MAX_OUTSIDE_HOOKS_PER_HARNESS,
-    OutsideHookSummary, OutsideKind, OutsideSkill, redact_hook_command, sanitize_outside_hook,
+    OutsideHookSummary, OutsideKind, OutsideSkill, command_holds_secret, redact_hook_command,
+    sanitize_outside_hook,
 };
 use mixtape_core::kernel::HarnessKind;
 use mixtape_fs::Sources;
@@ -193,7 +194,7 @@ fn outside_hooks_by_harness(
             continue;
         }
         let blocked = h.blocked().or_else(|| {
-            mixtape_core::catalog::secret::secret_line(&h.command).map(|_| {
+            command_holds_secret(&h.command).then(|| {
                 "Holds what looks like a secret; secrets never go in git. Move it to an environment variable first"
                     .to_owned()
             })

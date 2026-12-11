@@ -202,6 +202,24 @@ fn clean_bounded(text: &str, max_chars: usize) -> String {
     cut
 }
 
+/// Whether a hook command looks like it holds a secret: inline credentials
+/// (`mask_secrets` / `secret_line`) or credential-flag arguments (`--api-key VALUE`,
+/// `--token VALUE`, `--password VALUE`, `-k VALUE`, `-p VALUE`, `-u user:pass`, etc.).
+///
+/// Passes the command name to [`crate::catalog::secret::secret_in_command`] so commands
+/// where `-p` is not a password (`docker`, `node`, `npx`, …) are not false-positived.
+#[must_use]
+pub fn command_holds_secret(command: &str) -> bool {
+    if crate::catalog::secret::mask_secrets(command) != command
+        || crate::catalog::secret::secret_line(command).is_some()
+    {
+        return true;
+    }
+    let words: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+    words.len() > 1
+        && crate::catalog::secret::secret_in_command(words.first().map(String::as_str), &words[1..])
+}
+
 /// Redacts credentials and bounds a hook command before it leaves a machine in a report.
 ///
 /// Runs `mask_secrets`, argument-level `mask_command`, and a final `secret_line` check so
@@ -214,7 +232,8 @@ pub fn redact_hook_command(command: &str) -> String {
     }
     let masked = crate::catalog::secret::mask_secrets(&normalized);
     let words: Vec<String> = masked.split_whitespace().map(str::to_owned).collect();
-    let arg_masked = crate::catalog::secret::mask_command(None, &words).join(" ");
+    let arg_masked =
+        crate::catalog::secret::mask_command(words.first().map(String::as_str), &words).join(" ");
     let safe = if crate::catalog::secret::secret_line(&arg_masked).is_some() {
         crate::catalog::secret::HIDDEN.to_owned()
     } else {
@@ -858,5 +877,49 @@ mod tests {
         let bounded = redact_hook_command(&long);
         assert!(bounded.chars().count() <= MAX_OUTSIDE_HOOK_COMMAND_CHARS);
         assert!(bounded.ends_with('…'));
+
+        // Commands where `-p` is not a password keep `-p` unredacted.
+        assert_eq!(
+            redact_hook_command("docker run -p 8080:8080 nginx"),
+            "docker run -p 8080:8080 nginx"
+        );
+        assert_eq!(
+            redact_hook_command("npx -p typescript tsc"),
+            "npx -p typescript tsc"
+        );
+        assert_eq!(
+            redact_hook_command("node -p process.version"),
+            "node -p process.version"
+        );
+    }
+
+    #[test]
+    fn command_holds_secret_catches_flag_secrets_and_allows_safe_commands() {
+        for secret_cmd in [
+            "my-tool --api-key hunter2secret",
+            "my-tool --token mysecret123",
+            "my-tool --password supersecret",
+            "my-tool -k secret99",
+            "my-tool -p supersecret",
+            "curl -u admin:hunter2secret https://example.com",
+            "OPENAI_API_KEY=sk-proj-0123456789abcdefABCDEF0123456789abcdefABCD ./run.sh",
+        ] {
+            assert!(
+                command_holds_secret(secret_cmd),
+                "expected secret detection for: {secret_cmd}"
+            );
+        }
+        for safe_cmd in [
+            "python3 ~/.claude/hooks/guard.py --strict",
+            "docker run -p 8080:8080 nginx",
+            "node -p process.version",
+            "npx -p typescript tsc",
+            "echo ok",
+        ] {
+            assert!(
+                !command_holds_secret(safe_cmd),
+                "unexpected secret detection for: {safe_cmd}"
+            );
+        }
     }
 }

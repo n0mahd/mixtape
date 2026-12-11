@@ -87,16 +87,22 @@ fn version_text(raw: &str) -> Option<String> {
 const SEEN_EVERY: u64 = 60;
 
 /// Bounds and secret-redacts any `hooks_outside` entries on an incoming client report
-/// before persisting to `clients.json`.
+/// before persisting to `clients.json`, enforcing [`MAX_OUTSIDE_HOOKS_PER_HARNESS`] per
+/// [`mixtape_core::kernel::HarnessKind`] across the entire report (even if a client sends
+/// duplicate `HarnessReport` entries for the same harness kind).
 fn sanitize_report(mut report: Report) -> Report {
+    let mut seen_per_harness: std::collections::BTreeMap<mixtape_core::kernel::HarnessKind, usize> =
+        std::collections::BTreeMap::new();
     for h in &mut report.harnesses {
-        if h.hooks_outside.len() > MAX_OUTSIDE_HOOKS_PER_HARNESS {
-            h.hooks_outside.truncate(MAX_OUTSIDE_HOOKS_PER_HARNESS);
-        }
-        h.hooks_outside = std::mem::take(&mut h.hooks_outside)
+        let count = seen_per_harness.entry(h.kind).or_insert(0);
+        let remaining = MAX_OUTSIDE_HOOKS_PER_HARNESS.saturating_sub(*count);
+        let sanitized: Vec<_> = std::mem::take(&mut h.hooks_outside)
             .into_iter()
+            .take(remaining)
             .map(sanitize_outside_hook)
             .collect();
+        *count += sanitized.len();
+        h.hooks_outside = sanitized;
     }
     report
 }
@@ -780,5 +786,76 @@ mod tests {
         let reloaded = Machines::open(tmp.path());
         reloaded.seed(&["laptop".to_owned(), "server".to_owned()]);
         assert_eq!(reloaded.list(), vec!["laptop", "workstation"]);
+    }
+
+    #[test]
+    fn duplicate_harness_reports_cannot_exceed_outside_hooks_cap_per_kind() {
+        use mixtape_core::distribution::{HarnessReport, OutsideHookSummary};
+        use mixtape_core::kernel::HarnessKind;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let clients = Clients::open(tmp.path());
+        let Paired { id, .. } = clients.pair("laptop", "me", None).unwrap();
+
+        let make_harness = |kind: HarnessKind, start: usize, count: usize| HarnessReport {
+            kind,
+            present: true,
+            skills_from_mixtape: 0,
+            skills_outside: 0,
+            broken: 0,
+            instructions: "missing".to_owned(),
+            hooks_managed: 0,
+            hooks_outside: (start..(start + count))
+                .map(|i| OutsideHookSummary {
+                    key: format!("hook:~/.claude/settings.json#{i:012x}"),
+                    event: "PreToolUse".to_owned(),
+                    matcher: Some("Bash".to_owned()),
+                    command: format!("my-tool --api-key secretvalue{i}"),
+                    config: "~/.claude/settings.json".to_owned(),
+                    name: format!("hook-{i}"),
+                    blocked: None,
+                })
+                .collect(),
+            agents_from_mixtape: 0,
+            mcp_from_mixtape: 0,
+            mcp_servers: Vec::new(),
+            mcp_by_hand: Vec::new(),
+        };
+
+        // Three duplicate ClaudeCode entries (30 + 30 + 30 = 90) plus one Codex entry (12).
+        let report = Report {
+            release: Some(1),
+            at: 1_000_000,
+            harnesses: vec![
+                make_harness(HarnessKind::ClaudeCode, 0, 30),
+                make_harness(HarnessKind::ClaudeCode, 30, 30),
+                make_harness(HarnessKind::ClaudeCode, 60, 30),
+                make_harness(HarnessKind::Codex, 0, 12),
+            ],
+            ..Report::default()
+        };
+        clients
+            .record_at(&id, Some(report), &Build::default(), 1_000_000)
+            .unwrap();
+
+        let persisted = Clients::open(tmp.path()).list()[0].report.clone().unwrap();
+        let claude_total: usize = persisted
+            .harnesses
+            .iter()
+            .filter(|h| h.kind == HarnessKind::ClaudeCode)
+            .map(|h| h.hooks_outside.len())
+            .sum();
+        assert_eq!(claude_total, MAX_OUTSIDE_HOOKS_PER_HARNESS);
+        let codex_total: usize = persisted
+            .harnesses
+            .iter()
+            .filter(|h| h.kind == HarnessKind::Codex)
+            .map(|h| h.hooks_outside.len())
+            .sum();
+        assert_eq!(codex_total, 12);
+
+        // Secrets in persisted commands must also be redacted.
+        let json = serde_json::to_string(&persisted).unwrap();
+        assert!(!json.contains("secretvalue"), "{json}");
     }
 }

@@ -19,8 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use base64::Engine as _;
-use mixtape_core::catalog::secret::secret_line;
-use mixtape_core::distribution::redact_hook_command;
+use mixtape_core::distribution::{command_holds_secret, redact_hook_command};
 use mixtape_core::proposal::{self, File, Kind, NewProposal, State as ProposalState, Status};
 use mixtape_core::release::SourceId;
 use mixtape_fs::outside::{HookOwner, OutsideHook};
@@ -35,6 +34,12 @@ pub const LEDGER: &str = "hooks-returned.json";
 
 /// At most this many newly discovered outside hooks are automatically staged in one pass.
 pub const MAX_PER_PASS: usize = 10;
+
+/// Maximum byte size accepted when reading `hooks-returned.json`.
+const MAX_LEDGER_BYTES: u64 = 256 * 1024;
+
+/// Maximum number of 32-char lowercase hex keys kept in `hooks-returned.json`.
+const MAX_LEDGER_ENTRIES: usize = 2048;
 
 /// What one automatic look at this machine's outside hooks did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -100,15 +105,57 @@ fn ledger_path(paths: &Paths) -> PathBuf {
     paths.state.with_file_name(LEDGER)
 }
 
-fn read_ledger(path: &Path) -> BTreeSet<String> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+fn is_valid_ledger_key(key: &str) -> bool {
+    key.len() == 32
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read_ledger(paths: &Paths, path: &Path) -> Result<BTreeSet<String>, String> {
+    let bytes = match mixtape_fs::safe_path::read_bounded_regular(path, MAX_LEDGER_BYTES) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => {
+            return Err(format!(
+                "couldn't read {}: {e}",
+                crate::display(&paths.home, path)
+            ));
+        }
+    };
+    let mut keys = BTreeSet::new();
+    if let Ok(raw) = serde_json::from_slice::<Vec<String>>(&bytes) {
+        for k in raw {
+            if is_valid_ledger_key(&k) {
+                keys.insert(k);
+                if keys.len() >= MAX_LEDGER_ENTRIES {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(keys)
 }
 
 fn write_ledger(paths: &Paths, path: &Path, keys: &BTreeSet<String>) -> Result<(), String> {
-    let bytes = serde_json::to_vec(keys).unwrap_or_default();
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "couldn't keep {}: path has no folder",
+                crate::display(&paths.home, path)
+            )
+        })?;
+    mixtape_fs::safe_path::check_no_symlinks_along(parent, path, false)
+        .map_err(|e| format!("couldn't keep {}: {e}", crate::display(&paths.home, path)))?;
+    let capped: Vec<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .filter(|k| is_valid_ledger_key(k))
+        .take(MAX_LEDGER_ENTRIES)
+        .collect();
+    let bytes = serde_json::to_vec(&capped).unwrap_or_default();
     fsx::write_private(path, &bytes)
         .map_err(|e| format!("couldn't keep {}: {e}", crate::display(&paths.home, path)))
 }
@@ -166,8 +213,7 @@ pub fn proposal_for(machine: &str, hook: &OutsideHook) -> Result<NewProposal, St
 
 /// Whether `hook` looks like it holds a secret (either in its command or in its carried script).
 fn holds_secret(hook: &OutsideHook) -> bool {
-    mixtape_core::catalog::secret::mask_secrets(&hook.command) != hook.command
-        || secret_line(&hook.command).is_some()
+    command_holds_secret(&hook.command)
         || hook
             .carry
             .machine_only
@@ -181,7 +227,15 @@ fn holds_secret(hook: &OutsideHook) -> bool {
 #[must_use]
 pub fn queue_new(paths: &Paths, config: &Config, state: &State, now: u64) -> Returned {
     let ledger_file = ledger_path(paths);
-    let before = read_ledger(&ledger_file);
+    let before = match read_ledger(paths, &ledger_file) {
+        Ok(keys) => keys,
+        Err(e) => {
+            return Returned {
+                queued: Vec::new(),
+                held: vec![e],
+            };
+        }
+    };
     let mut out = Returned::default();
     let mut present = BTreeSet::new();
     let mut skipped_by_cap = false;
@@ -226,6 +280,7 @@ pub fn queue_new(paths: &Paths, config: &Config, state: &State, now: u64) -> Ret
         }
     }
 
+    let present: BTreeSet<String> = present.into_iter().take(MAX_LEDGER_ENTRIES).collect();
     if present != before
         && let Err(e) = write_ledger(paths, &ledger_file, &present)
     {
@@ -251,15 +306,21 @@ struct ProposeArgs {
     json: bool,
 }
 
-impl ProposeArgs {
+#[derive(Debug)]
+enum ProposeAction {
+    Help,
+    Run(ProposeArgs),
+}
+
+impl ProposeAction {
     fn parse(raw: &[&str]) -> Result<Self, String> {
-        let mut out = Self::default();
+        let mut out = ProposeArgs::default();
         for &arg in raw {
             match arg {
                 "--all" => out.all = true,
                 "--dry-run" => out.dry_run = true,
                 "--json" => out.json = true,
-                "-h" | "--help" => return Err(PROPOSE_USAGE.to_owned()),
+                "-h" | "--help" => return Ok(Self::Help),
                 flag if flag.starts_with('-') => {
                     return Err(format!("{flag} isn't an option here\n{PROPOSE_USAGE}"));
                 }
@@ -278,7 +339,7 @@ impl ProposeArgs {
                 "say either a hook key/name or --all, not both\n{PROPOSE_USAGE}"
             ));
         }
-        Ok(out)
+        Ok(Self::Run(out))
     }
 }
 
@@ -303,6 +364,10 @@ fn state_label(state: ProposalState) -> &'static str {
 /// If this machine isn't paired, arguments are invalid, the target hook is missing/blocked,
 /// or the hub rejects/cannot be reached.
 pub fn run_cli(paths: &Paths, raw: &[&str]) -> Result<ExitCode, String> {
+    if matches!(ProposeAction::parse(raw)?, ProposeAction::Help) {
+        println!("{PROPOSE_USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
     let config = Config::load(&paths.config)?;
     let mut output = Vec::new();
     let code = run_cli_with(
@@ -340,12 +405,18 @@ pub fn run_cli_with<F>(
 where
     F: FnMut(&NewProposal) -> Result<Status, String>,
 {
-    let args = ProposeArgs::parse(raw)?;
+    let args = match ProposeAction::parse(raw)? {
+        ProposeAction::Help => {
+            out.push(PROPOSE_USAGE.to_owned());
+            return Ok(ExitCode::SUCCESS);
+        }
+        ProposeAction::Run(args) => args,
+    };
     let sources = bring::local_sources(paths);
     let (scanned, _) = bring::look(&sources);
     let hooks: Vec<OutsideHook> = scanned.hooks.into_iter().filter(|h| !h.kept).collect();
     let ledger_file = ledger_path(paths);
-    let mut ledger = read_ledger(&ledger_file);
+    let mut ledger = read_ledger(paths, &ledger_file)?;
     let url = review_url(&config.hub);
 
     // Listing mode: no target key and no --all.
@@ -577,18 +648,116 @@ mod tests {
 
     #[test]
     fn propose_args_validates_flags_and_mutual_exclusion() {
-        let list = ProposeArgs::parse(&[]).unwrap();
+        let ProposeAction::Run(list) = ProposeAction::parse(&[]).unwrap() else {
+            panic!("expected Run");
+        };
         assert!(!list.all && list.target.is_none() && !list.dry_run && !list.json);
 
-        let one = ProposeArgs::parse(&["guard", "--dry-run", "--json"]).unwrap();
+        let ProposeAction::Run(one) =
+            ProposeAction::parse(&["guard", "--dry-run", "--json"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
         assert_eq!(one.target.as_deref(), Some("guard"));
         assert!(one.dry_run && one.json && !one.all);
 
-        let all = ProposeArgs::parse(&["--all"]).unwrap();
+        let ProposeAction::Run(all) = ProposeAction::parse(&["--all"]).unwrap() else {
+            panic!("expected Run");
+        };
         assert!(all.all && all.target.is_none());
 
-        assert!(ProposeArgs::parse(&["guard", "--all"]).is_err());
-        assert!(ProposeArgs::parse(&["a", "b"]).is_err());
-        assert!(ProposeArgs::parse(&["--unknown"]).is_err());
+        assert!(matches!(
+            ProposeAction::parse(&["--help"]).unwrap(),
+            ProposeAction::Help
+        ));
+        assert!(matches!(
+            ProposeAction::parse(&["-h"]).unwrap(),
+            ProposeAction::Help
+        ));
+
+        assert!(ProposeAction::parse(&["guard", "--all"]).is_err());
+        assert!(ProposeAction::parse(&["a", "b"]).is_err());
+        assert!(ProposeAction::parse(&["--unknown"]).is_err());
+    }
+
+    #[test]
+    fn ledger_refuses_symlinks_and_bounds_size_and_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path());
+        let ledger_file = ledger_path(&paths);
+        std::fs::create_dir_all(ledger_file.parent().unwrap()).unwrap();
+
+        // Missing file returns empty set.
+        assert!(read_ledger(&paths, &ledger_file).unwrap().is_empty());
+
+        // Symlinked ledger file is refused on both read and write, leaving target untouched.
+        let target = tmp.path().join("victim.txt");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &ledger_file).unwrap();
+        let read_err = read_ledger(&paths, &ledger_file).unwrap_err();
+        assert!(read_err.contains("symlink"), "{read_err}");
+        let mut keys = BTreeSet::new();
+        keys.insert("0123456789abcdef0123456789abcdef".to_owned());
+        let write_err = write_ledger(&paths, &ledger_file, &keys).unwrap_err();
+        assert!(write_err.contains("symlink"), "{write_err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        std::fs::remove_file(&ledger_file).unwrap();
+
+        // Oversized ledger file (> MAX_LEDGER_BYTES) is refused on read.
+        let oversized = vec![b' '; usize::try_from(MAX_LEDGER_BYTES + 1).unwrap()];
+        std::fs::write(&ledger_file, oversized).unwrap();
+        assert!(read_ledger(&paths, &ledger_file).is_err());
+        std::fs::remove_file(&ledger_file).unwrap();
+
+        // Unbounded entry count and non-hex entries are filtered and capped at MAX_LEDGER_ENTRIES.
+        let mut raw_entries: Vec<String> = (0..(MAX_LEDGER_ENTRIES + 50))
+            .map(|i| format!("{i:032x}"))
+            .collect();
+        raw_entries.push("not-a-valid-hex-key".to_owned());
+        raw_entries.push("0123456789ABCDEF0123456789ABCDEF".to_owned()); // uppercase rejected
+        std::fs::write(&ledger_file, serde_json::to_vec(&raw_entries).unwrap()).unwrap();
+        let loaded = read_ledger(&paths, &ledger_file).unwrap();
+        assert_eq!(loaded.len(), MAX_LEDGER_ENTRIES);
+        assert!(loaded.iter().all(|k| is_valid_ledger_key(k)));
+
+        // Writing an oversized set caps the persisted file to MAX_LEDGER_ENTRIES.
+        let big_set: BTreeSet<String> = (0..(MAX_LEDGER_ENTRIES + 100))
+            .map(|i| format!("{i:032x}"))
+            .collect();
+        write_ledger(&paths, &ledger_file, &big_set).unwrap();
+        let persisted: Vec<String> =
+            serde_json::from_slice(&std::fs::read(&ledger_file).unwrap()).unwrap();
+        assert_eq!(persisted.len(), MAX_LEDGER_ENTRIES);
+    }
+
+    #[test]
+    fn cli_help_exits_zero_even_when_unpaired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path());
+        assert_eq!(run_cli(&paths, &["--help"]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(run_cli(&paths, &["-h"]).unwrap(), ExitCode::SUCCESS);
+
+        let config = Config {
+            hub: "https://hub.example".to_owned(),
+            client_id: "c1".to_owned(),
+            machine: "box".to_owned(),
+            token: "0".repeat(64),
+            adopt: Vec::new(),
+            project_roots: Vec::new(),
+            memory_store: None,
+            cookies: crate::config::CookiesConfig::default(),
+            artifacts: crate::config::ArtifactsConfig::default(),
+        };
+        let mut out = Vec::new();
+        let code = run_cli_with(
+            &paths,
+            &config,
+            &["--help"],
+            |_| panic!("help must not submit"),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(out.join("\n").contains("mxtp hooks propose"));
     }
 }

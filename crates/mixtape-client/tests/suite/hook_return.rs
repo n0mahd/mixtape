@@ -327,3 +327,160 @@ fn cli_propose_lists_dry_runs_submits_and_prints_review_url() {
     .unwrap_err();
     assert!(!err.contains("sk-proj-"), "{err}");
 }
+
+#[test]
+fn flag_style_secret_hooks_never_stage_and_report_blocked_redacted() {
+    let key = Key::new(1, "Laptop");
+    let mut w = World::new(&key);
+    w.apply(1, &key);
+
+    claude_settings(
+        &w,
+        r#"{"PreToolUse":[
+            {"matcher":"Bash","hooks":[{"type":"command","command":"my-tool --api-key hunter2secret"}]},
+            {"matcher":"Bash","hooks":[{"type":"command","command":"my-tool --token mysecret123"}]},
+            {"matcher":"Bash","hooks":[{"type":"command","command":"my-tool --password supersecret"}]},
+            {"matcher":"Bash","hooks":[{"type":"command","command":"my-tool -k secret99"}]},
+            {"matcher":"Bash","hooks":[{"type":"command","command":"docker run -p 8080:8080 nginx"}]}
+        ]}"#,
+    );
+
+    // 1. Report marks all 4 flag-style secret hooks as blocked with redacted commands,
+    //    while keeping `docker run -p 8080:8080 nginx` unblocked and unredacted.
+    let pass = w.apply(2, &key);
+    let claude = pass
+        .report
+        .harnesses
+        .iter()
+        .find(|h| h.kind == HarnessKind::ClaudeCode)
+        .unwrap();
+    assert_eq!(claude.hooks_outside.len(), 5, "{:?}", claude.hooks_outside);
+
+    let report_json = serde_json::to_string(&pass.report).unwrap();
+    for leak in ["hunter2secret", "mysecret123", "supersecret", "secret99"] {
+        assert!(
+            !report_json.contains(leak),
+            "leaked {leak} in {report_json}"
+        );
+    }
+
+    let blocked_count = claude
+        .hooks_outside
+        .iter()
+        .filter(|h| h.command.starts_with("my-tool "))
+        .inspect(|h| {
+            assert!(h.blocked.is_some(), "must be blocked: {h:?}");
+            assert!(h.command.contains("••••"), "must be redacted: {h:?}");
+        })
+        .count();
+    assert_eq!(blocked_count, 4);
+
+    let docker = claude
+        .hooks_outside
+        .iter()
+        .find(|h| h.command.starts_with("docker "))
+        .unwrap();
+    assert_eq!(docker.command, "docker run -p 8080:8080 nginx");
+    assert!(
+        docker.blocked.is_none(),
+        "docker -p is not a secret: {docker:?}"
+    );
+
+    // 2. Auto hook_return never stages any of the 4 flag-style secret hooks into outbox/;
+    //    only the safe docker hook is queued, and held messages never echo secrets.
+    let returned = hook_return::queue_new(&w.paths, &w.config, &w.state, 100);
+    assert_eq!(returned.queued.len(), 1, "{:?}", returned.queued);
+    assert_eq!(returned.held.len(), 4, "{:?}", returned.held);
+    for msg in &returned.held {
+        for leak in ["hunter2secret", "mysecret123", "supersecret", "secret99"] {
+            assert!(!msg.contains(leak), "leaked {leak} in held: {msg}");
+        }
+    }
+
+    let queued = outbox::list(&w.paths.outbox);
+    assert_eq!(queued.len(), 1);
+    let queued_json = serde_json::to_string(&queued).unwrap();
+    for leak in ["hunter2secret", "mysecret123", "supersecret", "secret99"] {
+        assert!(
+            !queued_json.contains(leak),
+            "leaked {leak} in outbox: {queued_json}"
+        );
+    }
+
+    // 3. `mxtp hooks propose --all` submits only the safe hook and skips all 4 secret hooks.
+    let mut submitted = Vec::new();
+    let mut cli_out = Vec::new();
+    let code = hook_return::run_cli_with(
+        &w.paths,
+        &w.config,
+        &["--all", "--json"],
+        |p| {
+            submitted.push(p.clone());
+            Ok(Status {
+                key: p.key.clone(),
+                kind: p.kind,
+                name: p.name.clone(),
+                state: ProposalState::Waiting,
+                at: 100,
+                note: String::new(),
+            })
+        },
+        &mut cli_out,
+    )
+    .unwrap();
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+    assert_eq!(submitted.len(), 1);
+    let cli_val: serde_json::Value = serde_json::from_str(&cli_out.join("\n")).unwrap();
+    assert_eq!(cli_val["proposed"].as_array().unwrap().len(), 1);
+    assert_eq!(cli_val["skipped"].as_array().unwrap().len(), 4);
+    for leak in ["hunter2secret", "mysecret123", "supersecret", "secret99"] {
+        assert!(!cli_out.join("\n").contains(leak));
+    }
+}
+
+#[test]
+fn cli_propose_reports_clean_reason_for_tool_owned_hooks() {
+    let key = Key::new(1, "Laptop");
+    let mut w = World::new(&key);
+    w.apply(1, &key);
+
+    claude_settings(
+        &w,
+        r#"{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"herdr notify"}]}]}"#,
+    );
+
+    let mut list_out = Vec::new();
+    let code = hook_return::run_cli_with(
+        &w.paths,
+        &w.config,
+        &["--json"],
+        |_| panic!("list must not submit"),
+        &mut list_out,
+    )
+    .unwrap();
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+    let listed: serde_json::Value = serde_json::from_str(&list_out.join("\n")).unwrap();
+    let hook = &listed["hooks"][0];
+    assert_eq!(hook["importable"], false);
+    assert_eq!(
+        hook["blocked"],
+        "Added by Herdr, so it can't be brought in."
+    );
+    assert!(!list_out.join("\n").contains("Reload the page"));
+
+    let mut all_out = Vec::new();
+    let code = hook_return::run_cli_with(
+        &w.paths,
+        &w.config,
+        &["--all", "--json"],
+        |_| panic!("tool-owned hook must not submit"),
+        &mut all_out,
+    )
+    .unwrap();
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+    let all_val: serde_json::Value = serde_json::from_str(&all_out.join("\n")).unwrap();
+    assert_eq!(
+        all_val["skipped"][0]["reason"],
+        "Added by Herdr, so it can't be brought in."
+    );
+}
