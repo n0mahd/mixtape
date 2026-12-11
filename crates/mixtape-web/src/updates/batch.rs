@@ -809,6 +809,20 @@ impl Updates {
         }
     }
 
+    pub(crate) async fn clear_review_items(&self, keys: &[(String, String)]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut review = self.review.lock().await;
+        let before = review.len();
+        for key in keys {
+            review.remove(key);
+        }
+        if review.len() != before {
+            self.save_review_items(&review).await;
+        }
+    }
+
     /// Writes the items to [`REVIEW_FILE`] (removed when none are left), with the lock on
     /// them still held so two changes can't land out of order. A failure is logged: the
     /// items stay in memory for this run.
@@ -833,7 +847,52 @@ impl Updates {
         }
     }
 
-    /// Snapshot of pending auto-update review items (for tests and views).
+    /// Snapshot of pending auto-update review items whose skill is still present and
+    /// GitHub-tracked in `snap`. Stale entries (from deleted, moved, or unlocked skills)
+    /// are pruned from memory and `auto-review.json` (best-effort, never failing on
+    /// read-only hubs).
+    pub(crate) async fn review_items_for(
+        &self,
+        snap: &crate::views::Snapshot,
+    ) -> Vec<AutoReviewItem> {
+        let mut review = self.review.lock().await;
+        if review.is_empty() {
+            return Vec::new();
+        }
+        let live: HashSet<(&str, &str)> = snap
+            .catalog
+            .skills
+            .iter()
+            .filter(|sk| snap.library.source(&sk.home, sk.name.as_str()).is_some())
+            .map(|sk| (sk.home.key(), sk.name.as_str()))
+            .collect();
+        let before = review.len();
+        review.retain(|(home, name), _| live.contains(&(home.as_str(), name.as_str())));
+        if review.len() != before {
+            self.save_review_items(&review).await;
+        }
+        review.values().cloned().collect()
+    }
+
+    /// Prunes persisted review items whose skill is no longer in `locked`.
+    async fn prune_review_items(&self, locked: &[Locked]) {
+        let mut review = self.review.lock().await;
+        if review.is_empty() {
+            return;
+        }
+        let live: HashSet<(&str, &str)> = locked
+            .iter()
+            .map(|l| (l.home.key(), l.name.as_str()))
+            .collect();
+        let before = review.len();
+        review.retain(|(home, name), _| live.contains(&(home.as_str(), name.as_str())));
+        if review.len() != before {
+            self.save_review_items(&review).await;
+        }
+    }
+
+    /// Raw snapshot of pending auto-update review items (for unit tests).
+    #[cfg(test)]
     pub(crate) async fn review_items(&self) -> Vec<AutoReviewItem> {
         self.review.lock().await.values().cloned().collect()
     }
@@ -1105,6 +1164,8 @@ pub async fn run_auto_update_tick(state: &AppState) -> AutoUpdateTickReport {
     else {
         return report;
     };
+
+    state.updates.prune_review_items(&locked).await;
 
     let opted_in: Vec<Locked> = locked
         .into_iter()

@@ -130,8 +130,48 @@ pub fn present_existing(app: &AppHandle) -> bool {
     let Some(wv) = app.get_webview(LABEL) else {
         return false;
     };
-    let _ = show_existing_hub(app, &shell, &wv, None);
+    let _ = show_existing_hub(app, &shell, &wv, None, None);
     true
+}
+
+/// Recovery action taken when unhiding an already-open `"hub"` child webview with no
+/// explicit navigation target (`target.is_none()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExistingHubRecovery {
+    /// Leave the current document untouched (for example `/setup/<token>` or `/a/...`).
+    Preserve,
+    /// The webview is missing a URL or drifted off the paired hub origin (e.g. `about:blank`):
+    /// navigate directly back to `/`.
+    NavigateHome,
+    /// The webview is on a regular hub route: inspect the live DOM and recover back to `/`
+    /// only if it landed on a non-HTML or broken/empty error document.
+    CheckDocument,
+}
+
+/// Decides how [`show_existing_hub`] should recover (or preserve) an already-open `"hub"`
+/// webview when revealing it with no explicit target URL.
+#[must_use]
+pub fn plan_existing_hub_recovery(
+    current_url: Option<&Url>,
+    expected_origin: &str,
+) -> ExistingHubRecovery {
+    let Some(url) = current_url else {
+        return ExistingHubRecovery::NavigateHome;
+    };
+    if !on_hub(url, expected_origin) {
+        return ExistingHubRecovery::NavigateHome;
+    }
+    if is_setup_page(url, expected_origin) || is_untrusted_artifact_path(url.path()) {
+        return ExistingHubRecovery::Preserve;
+    }
+    ExistingHubRecovery::CheckDocument
+}
+
+/// Whether [`reload`] should call native `Webview::reload()` (true) or navigate back to `/`
+/// because the webview drifted off `expected_origin` (false).
+#[must_use]
+pub fn should_reload_or_navigate_home(current_url: Option<&Url>, expected_origin: &str) -> bool {
+    current_url.is_some_and(|url| on_hub(url, expected_origin))
 }
 
 /// Pure origin and window-label gate for passkey IPC commands.
@@ -394,17 +434,62 @@ pub fn show_this_machine(
         .map_err(|e| format!("Couldn't open the hub view: {e}"))
 }
 
+/// Reloads the active `"hub"` child webview (or navigates back to `origin` if it drifted
+/// off-origin), creating and opening `"hub"` if it does not exist yet or needs recreation.
+///
+/// # Errors
+/// When the hub webview cannot be created, shown, navigated, or reloaded.
+pub fn reload(app: &AppHandle, origin: &str, client_id: Option<&str>) -> tauri::Result<()> {
+    let parsed_origin = Url::parse(origin).map_err(tauri::Error::InvalidUrl)?;
+    let canonical_origin = parsed_origin.origin().ascii_serialization();
+    let normalized_client_id = client_id.and_then(sanitize_client_id).map(str::to_owned);
+    if let Some(wv) = app.get_webview(LABEL)
+        && !should_recreate_hub_webview(
+            active_origin().as_deref(),
+            &canonical_origin,
+            active_client_id().as_deref(),
+            normalized_client_id.as_deref(),
+        )
+    {
+        let shell = crate::app::present_shell(app).ok_or(tauri::Error::WebviewNotFound)?;
+        crate::app::sync_webview_to_shell(&shell, &wv);
+        crate::app::hide_main_webview(app);
+        crate::app::show_child_webview_widget(&wv);
+        let current = wv.url().ok();
+        if should_reload_or_navigate_home(current.as_ref(), &canonical_origin) {
+            wv.reload()?;
+        } else {
+            wv.navigate(parsed_origin)?;
+        }
+        return wv.set_focus();
+    }
+    show_url(app, origin, client_id, None)
+}
+
 fn show_existing_hub(
     app: &AppHandle,
     shell: &tauri::Window,
     wv: &Webview,
     target: Option<Url>,
+    recovery_origin: Option<&Url>,
 ) -> tauri::Result<()> {
     crate::app::sync_webview_to_shell(shell, wv);
     crate::app::hide_main_webview(app);
     crate::app::show_child_webview_widget(wv);
     if let Some(url) = target {
         wv.navigate(url)?;
+    } else if let Some(origin_url) = recovery_origin {
+        let canonical = origin_url.origin().ascii_serialization();
+        let current = wv.url().ok();
+        match plan_existing_hub_recovery(current.as_ref(), &canonical) {
+            ExistingHubRecovery::Preserve => {}
+            ExistingHubRecovery::NavigateHome => {
+                wv.navigate(origin_url.clone())?;
+            }
+            ExistingHubRecovery::CheckDocument => {
+                let _ = wv.eval(build_stuck_document_recovery_script(&canonical));
+            }
+        }
     }
     wv.set_focus()
 }
@@ -482,7 +567,7 @@ fn show_url(
             active_client_id().as_deref(),
             normalized_client_id.as_deref(),
         ) {
-            return show_existing_hub(app, &shell, &wv, target);
+            return show_existing_hub(app, &shell, &wv, target, Some(&parsed_origin));
         }
         if target.is_none()
             && active_origin().as_deref() == Some(canonical_origin.as_str())
@@ -542,6 +627,34 @@ pub fn build_passkey_init_script(
         .replace("__CREDENTIAL_BACKEND__", &cred_backend_js)
         .replace("__BACKEND_NAME__", &backend_js)
         .replace("__HUB_ORIGIN__", &origin_js)
+}
+
+/// Builds a tiny, safe top-frame JS check evaluated when unhiding `"hub"` without an explicit
+/// target path. Healthy Hub pages (`.frame`, `.signin`, `main`), `/setup/<token>`, `/a/...`,
+/// `/s/...`, in-progress loads, and active passkey ceremonies stay untouched; stuck non-HTML
+/// or empty/minimal error documents recover cleanly to `/`.
+#[must_use]
+pub fn build_stuck_document_recovery_script(hub_origin: &str) -> String {
+    let origin_js = serde_json::to_string(hub_origin).unwrap_or_else(|_| "\"\"".to_owned());
+    format!(
+        r#"(function () {{
+  var HUB_ORIGIN = {origin_js};
+  if (window !== window.top || window.location.origin !== HUB_ORIGIN) return;
+  if (document.readyState === "loading") return;
+  var p = window.location.pathname || "";
+  if ((p.indexOf("/setup/") === 0 && p.length > 7) || p === "/a" || p.indexOf("/a/") === 0 || p === "/s" || p.indexOf("/s/") === 0) return;
+  if (window.__MIXTAPE_PASSKEY_BUSY__) return;
+  var nonHtml = document.contentType !== "text/html";
+  var brokenHtml = !document.querySelector(".frame, .signin, main") && (!document.body || document.body.children.length <= 1);
+  if (nonHtml || brokenHtml) {{
+    if (p === "/" && !window.location.search && !window.location.hash) {{
+      window.location.reload();
+    }} else {{
+      window.location.assign("/");
+    }}
+  }}
+}})();"#
+    )
 }
 
 #[cfg(test)]
@@ -945,5 +1058,130 @@ mod tests {
             Some("a1b2c3d4"),
             Some("a1b2c3d4")
         ));
+    }
+
+    #[test]
+    fn existing_hub_recovery_preserves_setup_and_artifacts_and_recovers_off_origin() {
+        let hub = "https://hub.example.ts.net:7443";
+        let at = |s: &str| Url::parse(s).unwrap();
+
+        // Missing URL or off-origin / about:blank recovers directly to `/`.
+        assert_eq!(
+            plan_existing_hub_recovery(None, hub),
+            ExistingHubRecovery::NavigateHome
+        );
+        for off in [
+            "about:blank",
+            "about:neterror",
+            "https://evil.example/",
+            "http://hub.example.ts.net:7443/",
+            "https://hub.example.ts.net/",
+        ] {
+            assert_eq!(
+                plan_existing_hub_recovery(Some(&at(off)), hub),
+                ExistingHubRecovery::NavigateHome,
+                "expected NavigateHome for {off}"
+            );
+        }
+
+        // First-run passkey setup and user/agent artifact previews stay strictly untouched.
+        for preserve in [
+            "https://hub.example.ts.net:7443/setup/0a1b2c3d",
+            "https://hub.example.ts.net:7443/a",
+            "https://hub.example.ts.net:7443/a/demo/index.html",
+            "https://hub.example.ts.net:7443/s",
+            "https://hub.example.ts.net:7443/s/token/index.html",
+        ] {
+            assert_eq!(
+                plan_existing_hub_recovery(Some(&at(preserve)), hub),
+                ExistingHubRecovery::Preserve,
+                "expected Preserve for {preserve}"
+            );
+        }
+
+        // Regular hub pages (including /signin, /_desktop/this-machine, /, /skills, /missing)
+        // run the non-disruptive DOM stuck-document check.
+        for checked in [
+            "https://hub.example.ts.net:7443/",
+            "https://hub.example.ts.net:7443/signin",
+            "https://hub.example.ts.net:7443/_desktop/this-machine",
+            "https://hub.example.ts.net:7443/skills",
+            "https://hub.example.ts.net:7443/old-404-route",
+        ] {
+            assert_eq!(
+                plan_existing_hub_recovery(Some(&at(checked)), hub),
+                ExistingHubRecovery::CheckDocument,
+                "expected CheckDocument for {checked}"
+            );
+        }
+    }
+
+    #[test]
+    fn reload_prefers_native_reload_on_hub_and_home_navigation_off_origin() {
+        let hub = "https://hub.example.ts.net:7443";
+        let at = |s: &str| Url::parse(s).unwrap();
+
+        assert!(should_reload_or_navigate_home(
+            Some(&at("https://hub.example.ts.net:7443/skills")),
+            hub
+        ));
+        assert!(should_reload_or_navigate_home(
+            Some(&at("https://hub.example.ts.net:7443/_desktop/this-machine")),
+            hub
+        ));
+        assert!(!should_reload_or_navigate_home(None, hub));
+        assert!(!should_reload_or_navigate_home(
+            Some(&at("about:blank")),
+            hub
+        ));
+        assert!(!should_reload_or_navigate_home(
+            Some(&at("https://evil.example/")),
+            hub
+        ));
+    }
+
+    #[test]
+    fn stuck_document_recovery_script_guards_origin_setup_artifacts_and_passkeys() {
+        let script = build_stuck_document_recovery_script("https://hub.example.ts.net:7443");
+        assert!(script.contains("var HUB_ORIGIN = \"https://hub.example.ts.net:7443\";"));
+        assert!(script.contains("window !== window.top || window.location.origin !== HUB_ORIGIN"));
+        assert!(script.contains("document.readyState === \"loading\""));
+        assert!(script.contains("p.indexOf(\"/setup/\") === 0"));
+        assert!(script.contains("p.indexOf(\"/a/\") === 0"));
+        assert!(script.contains("p.indexOf(\"/s/\") === 0"));
+        assert!(script.contains("__MIXTAPE_PASSKEY_BUSY__"));
+        assert!(script.contains("document.contentType !== \"text/html\""));
+        assert!(script.contains("document.querySelector(\".frame, .signin, main\")"));
+        assert!(script.contains("document.body.children.length <= 1"));
+        assert!(script.contains("window.location.assign(\"/\")"));
+        assert!(script.contains("window.location.reload()"));
+    }
+
+    #[test]
+    fn init_script_installs_chromeless_keyboard_shortcuts_with_editable_guards() {
+        let script = build_passkey_init_script(
+            "https://hub.example.ts.net:7443",
+            BackendKind::EncryptedVault,
+            None,
+        );
+        // Shortcuts are gated to top-frame paired hub origin and guarded against double-binding.
+        assert!(script.contains("__MIXTAPE_DESKTOP_KEYS__"));
+        assert!(script.contains("window.addEventListener(\"keydown\""));
+        // Reload: Cmd/Ctrl + R and F5.
+        assert!(script.contains("lowerKey === \"r\""));
+        assert!(script.contains("key === \"F5\""));
+        assert!(script.contains("window.location.reload()"));
+        // Editable target guard skips inputs, textareas, selects, and contenteditable.
+        assert!(script.contains("tag === \"INPUT\" || tag === \"TEXTAREA\" || tag === \"SELECT\""));
+        assert!(script.contains("el.isContentEditable"));
+        // Back: Alt + ArrowLeft and Cmd + [.
+        assert!(script.contains("key === \"ArrowLeft\""));
+        assert!(script.contains("key === \"[\" || e.code === \"BracketLeft\""));
+        assert!(script.contains("window.history.back()"));
+        // Home: Alt + Home.
+        assert!(script.contains("key === \"Home\""));
+        assert!(script.contains("window.location.assign(\"/\")"));
+        // Passkey busy state is tracked for stuck-document recovery safety.
+        assert!(script.contains("__MIXTAPE_PASSKEY_BUSY__"));
     }
 }

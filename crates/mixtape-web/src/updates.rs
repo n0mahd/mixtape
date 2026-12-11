@@ -1239,14 +1239,27 @@ fn views(files: &[Prep]) -> Vec<FileView> {
 }
 
 /// `GET /skills/{home}/{name}/update`: the preview.
+///
+/// Checks that the hub is writable and the skill exists and is GitHub-tracked before
+/// asking a signed-out Tailscale owner to sign in, so dead or mistyped links return `404`
+/// directly rather than prompting for a passkey only to 404 afterward. In `PasskeyOnly`
+/// mode `require_login` intercepts unauthenticated requests before this handler runs, so
+/// existence is never leaked there.
 pub(crate) async fn preview(
     State(s): State<AppState>,
-    _signed_in: change::SignedIn,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     UrlPath((home, name)): UrlPath<(String, String)>,
     Query(q): Query<crate::ListQuery>,
 ) -> Result<Response, AppError> {
+    let Some(writer) = s.writer.as_ref() else {
+        return Err(AppError::NotFound);
+    };
     let l = find(&s, &home, &name).await?;
+    if writer.auth.session(&headers).is_none() {
+        let here = uri.path_and_query().map_or("/", |pq| pq.as_str());
+        return Ok(Redirect::to(&crate::auth::signin_href(here)).into_response());
+    }
     let snap = s.snapshot().await?;
     let mut page = s.page(
         &headers,

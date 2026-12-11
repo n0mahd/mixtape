@@ -4,6 +4,7 @@
 //! runtime or web framework; `tests/dependency_allowlist.rs` enforces that.
 
 pub mod artifacts;
+pub mod board;
 pub mod catalog;
 pub mod cookies;
 pub mod distribution;

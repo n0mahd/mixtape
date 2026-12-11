@@ -1889,7 +1889,7 @@ async fn overview(
     if let Some(t) = artifacts::pages::home_tile(&s).await {
         v.tiles.push(t);
     }
-    let held = s.updates.review_items().await;
+    let held = s.updates.review_items_for(&snap).await;
     Ok(Html(
         OverviewPage {
             page,
