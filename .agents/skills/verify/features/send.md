@@ -23,11 +23,15 @@ list or mxtp build waits. The UI says "update", never "release".
 
 ## Sub-features
 - Background sync (decision 0108): the first passkey's enrolment runs the sign-in tap at
-  once, and that tap signs a full-scope, never-expiring delegation, so every save after
-  it (pages, CLI, `/gateway/mixtape`, outside commits, hooks, MCP servers, scripts) becomes
-  the next update with no tap. Home shows no Send while sync is on.
-- **Send update** in Settings → Updates (and To review's row when a passkey list or build
-  waits) while sync is paused or off, or a boundary waits; one passkey tap signs update N.
+  once (`sign_in_with_sync`), signing a full-scope, never-expiring hybrid post-quantum
+  `Ed25519 + ML-DSA-87` delegation (`post_quantum`, with startup keystore PQ upgrade to
+  `ML-KEM-768 + X25519`), so every save after it (pages, CLI, `/gateway/mixtape`, outside
+  commits, hooks, MCP servers, scripts) becomes the next update with no tap. Home shows no
+  Send while sync is on.
+- **I Sync & updates** in Settings (`#sync-and-updates`, showing update history with commit
+  summaries, passkey/auto-sync provenance, and **Send update** when paused or when a new
+  passkey list or mxtp build waits; To review's `Sync` group also surfaces it); one passkey
+  tap signs update N.
 - Send pushes Knowledge first when it has unpushed commits; public skills are never pushed.
 - Nothing new: no tap, no new update; Settings says "Your machines have every saved change".
   Nothing is new only when the newest update carries the owner's signature: after an
@@ -41,26 +45,29 @@ list or mxtp build waits. The UI says "update", never "release".
 - Check before sending also lists every MCP server in `mcp.toml` that is new ("New server":
   runs, env with key-like values as `••••`, agents) or changed (a diff); a removed server
   needs no look. A linked `mcp.toml`, or a command reaching the knowledge repo through a
-  link, is flagged ("…so your machines will refuse it"). Rust: `distribute::tests`
-  `first_send_lists_every_mcp_server_without_its_keys`, `a_changed_mcp_server_shows_its_diff`,
+  link, is flagged ("…so your machines will refuse it"). Rust:
+  `crates/mixtape-web/src/distribute/tests/check.rs`
+  (`first_send_lists_every_mcp_server_without_its_keys`, `a_changed_mcp_server_shows_its_diff`,
   `an_unchanged_mcp_toml_is_one_tap_and_a_removed_server_needs_no_look`,
-  `links_in_mcp_are_flagged`.
+  `links_in_mcp_are_flagged`).
 - A key in `mcp.toml`, at HEAD or in any commit not yet pushed, stops the send before the
   push ("…so Mixtape won't push or send it"; an earlier commit asks for a rewrite), and so
-  does a history git can't read. Rust: `distribute::tests`
-  `an_mcp_toml_holding_a_key_is_never_pushed_or_sent`,
-  `a_knowledge_history_that_cant_be_read_is_never_pushed_or_sent`.
+  does a history git can't read. Rust: `crates/mixtape-web/src/distribute/tests/check.rs`
+  (`an_mcp_toml_holding_a_key_is_never_pushed_or_sent`,
+  `a_knowledge_history_that_cant_be_read_is_never_pushed_or_sent`).
 - A server whose command is a shell or interpreter given inline code (`sh -c`, `node -e`,
   `python -c`, `perl -e`, `deno eval`, `env -C`) gets the problem mark and "Runs shell
   code: check it yourself" (Mixtape doesn't read that code). Removing `MCP.toml` in another
-  case needs a look. Rust: `distribute::tests` `inline_code_is_left_to_the_owner`,
-  `removing_a_case_variant_mcp_toml_needs_a_look`.
-- Settings → Updates lists "Update N · date · passkey name", newest first (auto-synced background updates show "· Auto-synced").
+  case needs a look. Rust: `crates/mixtape-web/src/distribute/tests/check.rs`
+  (`inline_code_is_left_to_the_owner`, `removing_a_case_variant_mcp_toml_needs_a_look`).
+- Settings → **I Sync & updates** lists "Update N · date · passkey name" with commit
+  summaries, newest first (auto-synced background updates show "· Auto-synced").
 - Background sync delegation (`POST /delegation/start` — Resume or Turn on — with no
   expiry unless a script asks for a `ttl`, `POST /delegation/finish`, Pause through
   `POST /settings/sync/pause` or `POST /delegation/revoke`, `GET /delegation/status` with
-  `never_expires` and `paused`): full scope, so machines take every content and config
-  change and refuse only a changed passkey list or mxtp build
+  `never_expires`, `paused`, and `post_quantum`): full-scope hybrid `Ed25519 + ML-DSA-87`
+  delegation (`mixtape-verify`), so machines take every content and config change and refuse
+  only a changed passkey list or mxtp build
   (`crates/mixtape-client/tests/suite/full_delegation.rs`, `crates/mixtape-client/tests/suite/delegation.rs`,
   `crates/mixtape-web/src/delegation.rs`). Legacy pre-0108 routine-only delegations are
   retired and refused cleanly.
@@ -130,15 +137,12 @@ mxtp, sign counts checked at every step):
 - a machine paired during background sync takes the owner's update, then the newest, in
   one run (`e2e/journeys/distribute/catch-up.spec.mjs`). The "Needs an update signed with
   your passkey" note and Send signing the same content again (decision 0083) are covered
-  by `views::paired` and `distribute` tests, not a journey
+  by `crates/mixtape-web/src/views/machines.rs` (`paired`) and `distribute/tests/` unit
+  tests, not a journey
 
 ## Gaps
-- The note a send carries (`SignOptions.note`, e.g. the public-skills note or a source
-  left out) is shown only when there is nothing else to send: `passkey.js` ignores it on a
-  real send, so the owner never sees it then. Not asserted as a bug; noted.
-- Send update with nothing new still lands on `?flash=sent` ("Sent"), which reads as if
-  something was sent. The journey asserts no update and no tap.
-- Two tabs sending at once (one pending update per hub) isn't driven.
+- Concurrent multi-tab sends (`PENDING_PER_SESSION = 4` cap in `distribute`) are unit-tested
+  rather than driven across multiple browser tabs in Playwright.
 
 ## Gotchas
 - Every world publishes an mxtp build to the hub's `dist`, so after enrolment Update 1

@@ -31,16 +31,30 @@
   draws that row's drawer on the page, and without script the link reaches every switch.
 - "Use in…": this project only (moves the folder), globally, only these projects
   (`only-projects`: a global skill linked into the listed projects' checkouts, not home).
-  A project skill limited to some projects is one change (both repos).
-- Project checkouts under `project_roots` (`~/Projects`): project skills linked into
-  `.claude/skills` as relative links listed in `.git/info/exclude`.
+  A project skill limited to some projects is one change (both repos). On project skills,
+  **Move to Global** appears beside **Use in…** (carrying any lock entry to global
+  `.skill-lock.json`).
+- Project checkouts under `project_roots` (`~/Projects`): project skills are linked into
+  `.claude/skills` as relative symlinks listed in `.git/info/exclude`; hub-side saves and
+  moves apply `.claude/skills` symlinking and `.git/info/exclude` updates immediately on
+  the hub machine as well as via `mxtp` on paired machines.
 - Refusals (session ended, dirty file, locked index) show their reason in place; the form
   posts once; nothing is left changed on disk.
 
-## How to get to it (owner's view)
-Skills → open a row (or the skill's page) → the switches and "Use in…". Each change saves,
-commits `mixtape/placements.toml` and, with "Send changes when I save" on, asks for the tap
-that sends it.
+## How to get to it (user POV)
+Skills → open a row (or the skill's page) → the switches, **Use in…**, and **Move to Global**
+(on project skills). Each change saves, commits `mixtape/placements.toml` (and repo moves
+when moving scopes), and ships automatically through background sync while Live (no per-save
+passkey tap).
+
+## Driving it with control-mixtape
+
+Preconditions:
+
+- Isolated world launched (`control-mixtape launch --run-id place-check`) and `control-mixtape doctor --run-id place-check` passed.
+
+- **Toggle a skill switch optimistically.** Run `control-mixtape browser --run-id place-check goto /skills`, toggle a row's switch (`control-mixtape browser --run-id place-check click --role switch --nth 0`), reload `/skills`, and confirm the new switch state persists and `control-mixtape git --run-id place-check knowledge -- log -1 --stat` shows `mixtape/placements.toml`.
+- **Inspect lazy drawer and Use in…** Expand a skill row, verify `GET /skills/{home}/{name}/drawer` populates per-agent switches and **Use in…**, and capture desktop/phone PNG proof (`horizontalOverflow: false`, `errors: []`).
 
 ## Journeys
 `e2e/journeys/catalog/library.spec.mjs` (Claude Code, Codex and Pi set up on the hub; a
@@ -77,7 +91,7 @@ second project, notes):
 ## Gaps
 - Browser journeys drive the skill page's switches, the list row's all-agents switch, a
   drawer's per-agent switch and Use in… (global skill). Not driven in a browser (HTTP
-  tests in `crates/mixtape-web/tests/placement.rs`): locked switches (needs OpenCode on the
+  tests in `crates/mixtape-web/tests/suite/placement.rs`): locked switches (needs OpenCode on the
   hub), Only these projects on a project's own skill, the section and group All on / All
   off, and an unreadable placements.toml.
 

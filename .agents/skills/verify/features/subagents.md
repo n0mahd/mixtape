@@ -35,23 +35,36 @@
 - **Subagents**: an opt-in primary rail section (off by default in Settings → Subagents;
   visiting `/subagents` while off renders the off-state page with a Turn on button). When
   enabled it sits right after MCP wearing its indigo stripe (`#7C6CF0`) and adds a Home
-  count tile right after MCP. **In Mixtape** lists each definition with its description, or
-  its problem with the red "!"; **Outside Mixtape** lists regular `*.md` files in agents'
-  folders on the hub's machine (New, Same, Differs, Blocked), with Import, Compare, and
-  Leave it outside. Non-empty lists show a client-side live filter with Clear.
+  count tile right after MCP. Collapsible **In Mixtape** and **Outside Mixtape** sections:
+  **In Mixtape** lists each definition with its description, or its problem with the red "!";
+  **Outside Mixtape** lists regular `*.md` files in agents' folders on the hub's machine
+  (New, Same, Differs, Blocked), with Import, Compare, and Leave it outside. Non-empty lists
+  show a client-side live filter with Clear.
 - **Detail, New, Edit, Delete**: rendered sanitised prompt + facts panel; New creates a
   starter file; Edit checks frontmatter (`name` + `description`, <= 256 KB, UTF-8) and
   refuses stale saves (409); every change is one Knowledge commit through `mixtape-web::change`.
+- **Built-in MCP subagent tools (`/gateway/mixtape`, `/mcp`)**: exposes `list_subagents`,
+  `read_subagent`, `upsert_subagent`, and `delete_subagent` with the same frontmatter,
+  content-scanner, and secret-refusal checks as the web UI.
 
-## How to get to it (owner's view)
-Enable **Settings → Subagents** (or visit `/subagents` and press **Turn on Subagents**),
-then open rail **Subagents** (below **MCP**) or the Home **Subagents** tile → **New subagent**,
-a row, or an outside row's drawer. Slash commands are placed on machines by `mxtp run` (no
-hub page yet).
+## How to get to it (user POV)
+- Enable **Settings → Subagents** (or visit `/subagents` and press **Turn on Subagents**),
+  then open rail **Subagents** (below **MCP**) or the Home **Subagents** tile → **New subagent**,
+  a row, or an outside row's drawer.
+- Built-in MCP: `list_subagents`, `read_subagent`, `upsert_subagent`, `delete_subagent`.
+- Slash commands are placed on machines by `mxtp run` (no hub page yet).
+
+## Driving it with control-mixtape
+
+Preconditions:
+
+- Isolated world launched (`control-mixtape launch --run-id sub-check`) and `control-mixtape doctor --run-id sub-check` passed.
+
+- **Inspect Subagents off-state and enable.** Run `control-mixtape browser --run-id sub-check goto /subagents`, `control-mixtape browser --run-id sub-check snapshot --aria --path subagents/off.aria.txt`, and `control-mixtape browser --run-id sub-check screenshot --path subagents/off-desktop.png --viewport desktop` (`horizontalOverflow: false`, `errors: []`). Click **Turn on Subagents** to enable the primary rail section and inspect collapsible **In Mixtape** / **Outside Mixtape** sections.
 
 ## Journeys
 - `e2e/journeys/catalog/subagents.spec.mjs`: list, create, view, edit, delete, bring in, compare and take theirs, leave outside.
-- Rust tests: `crates/mixtape-web/tests/hooks_subagents.rs`, `crates/mixtape-client/tests/commands.rs`, `crates/mixtape-client/tests/run.rs`.
+- Rust tests: `crates/mixtape-web/tests/suite/hooks_subagents.rs`, `crates/mixtape-client/tests/suite/commands.rs`, `crates/mixtape-client/tests/suite/run.rs`.
 
 ## Evidence
 Screenshots of the list (both sections), a definition's page, New subagent and the editor,

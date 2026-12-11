@@ -29,34 +29,40 @@ without sideways scrolling.
 - `GET /static/{*path}`
 
 ## Sub-features
-- axe on all 16 signed-in screens (`SCREENS` in `e2e/lib/screens.mjs`, with Memory's
-  Select mode, its confirm page and Tidy up) plus sign-in, light and dark, at 1280 (desktop)
-  and at 390 and 320 (phone).
+- axe on all 20 signed-in screens (`SCREENS` in `e2e/lib/screens.mjs`, including `hook-new`,
+  `hook-edit`, `subagents`, `subagent-detail`, `subagent-new`, Memory's Select mode, its
+  confirm page, and Tidy up) plus `front-first-run` and sign-in, light and dark, at 1280
+  (desktop) and at 390 and 320 (phone).
 - Keyboard, at 1280, 390 and 320: Tab from the top reaches the skip link, every nav section,
   the System / Light / Dark buttons, then the page's controls; Enter on the skip link lands
   in main; focus rings are visible.
 - Keyboard: open a skill's drawer, follow "Read the skill", Edit, type, Save (which also
-  sends, with the passkey tap), and the commit lands in the knowledge repo.
+  sends, with background sync or passkey tap), and the commit lands in the knowledge repo.
 - Keyboard: start a passkey sign-in from a signed-out browser.
-- Every visible nav link, button and `role=img` has an accessible name, rail collapsed or not.
+- Every visible nav link, button and `role=img` has an accessible name.
 - Settings and sign-out reachable from every page (both widths).
-- Reflow at 200% and 1280px (desktop), 390px (phone) and 320px (both), and the mobile top
-  bar + collapsible left drawer at 412, 390, 360 and 320px: collapsed by default with zero
-  overflow, opening on toggle to show every section with full labels, Settings, Sign out,
-  and the three theme buttons unclipped, closing cleanly on backdrop tap, Escape, or nav click.
+- Reflow at 200% and 1280px (desktop), 390px (phone) and 320px (both), sticky detail aside
+  scrolling (`sticky-aside.spec.mjs` when tall detail asides exceed viewport height), and
+  the PR #81 mobile top bar + collapsible left drawer at 412, 390, 360 and 320px: collapsed
+  by default with zero overflow, setting `inert` / `aria-hidden` on background content and
+  trapping `Tab` inside the open drawer, accessible `(i)` info tooltips, and no-JS fallback
+  navigation, closing cleanly on backdrop tap, Escape, or nav click.
 
-## How to get to it (owner's view)
+## How to get to it (user POV)
 Any page; Tab from the address bar. Skills → a row → Read the skill → Edit → Save.
 
 ## Journeys
-- `e2e/journeys/a11y/axe.spec.mjs`: `axe: <screen> (<scheme>)`, `axe: sign-in (<scheme>)`.
+- `e2e/journeys/a11y/axe.spec.mjs`: `axe: <screen> (<scheme>)` (20 screens + `front-first-run`), `axe: sign-in (<scheme>)`.
 - `e2e/journeys/a11y/keyboard.spec.mjs`: `Tab reaches the skip link, the nav and the page,
   with a visible focus ring, at <1280|390|320>px`, `a skill is opened, edited and saved by keyboard alone`,
   `a passkey sign-in is started by keyboard alone`, `every nav item and icon button has an
   accessible name`, `Settings and sign-out can be reached from every page`.
 - `e2e/journeys/a11y/reflow.spec.mjs`: `reflow at <200%|1280px|390px|320px>`,
-  `the mobile top bar and collapsible left drawer work cleanly at <412|390|360|320>px`,
+  `the mobile top bar and collapsible left drawer work cleanly at <412|390|360|320>px`
+  (including `inert`/`aria-hidden`, `Tab` trap, `(i)` tooltip, and no-JS fallback),
   and the 12-item (Subagents + Cookies + Artifacts) mobile drawer check.
+- `e2e/journeys/a11y/sticky-aside.spec.mjs`: tall sticky detail asides scroll cleanly
+  without trapping bottom controls off-screen.
 - `e2e/journeys/visual/theme.spec.mjs`: `the theme switch is reachable and named on every
   width`.
 
@@ -91,5 +97,6 @@ and file contents in `~/Knowledge`.
 - The phone (Pixel 7) project still takes keyboard input; Tab order is the same.
 - The widths are set with `setViewportSize` inside the test and put back in `finally`: the
   owner's page is shared by the other journeys on the worker.
-- At ≤520px the rail's labels are hidden, so the Settings link's name falls back to its
-  title, "Settings and passkeys": match it by substring.
+- On narrow viewports (`≤768px`), navigation lives inside the collapsible mobile drawer
+  opened from the top bar's menu toggle (replacing the retired icon-only bottom/side rail);
+  open the drawer before querying rail links such as Settings or Sign out.

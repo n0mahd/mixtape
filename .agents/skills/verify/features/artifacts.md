@@ -2,7 +2,9 @@
 
 Publish HTML and Markdown pages from the hub, keep every version, preview them sandboxed,
 and share them (decision 0111). Off by default: `mixtape/artifacts.toml` in the knowledge
-repo turns it on from Settings; off, every route here answers 404 and nothing is deleted.
+repo turns it on from Settings or `/artifacts`; while off, `GET /artifacts` returns **200**
+rendering `artifacts_off.html` ("Artifacts are off" with an inline **Turn on Artifacts**
+control), while subroutes (`/artifacts/*`, `/a/*`) answer `404` and nothing is deleted.
 
 ## Routes
 - `GET /artifacts`
@@ -62,10 +64,12 @@ repo turns it on from Settings; off, every route here answers 404 and nothing is
   /settings/artifacts/public`, loopback-only `>= 1024`, owner session + CSRF, persisted to
   `<state_dir>/artifacts/public.json` unless locked by `hub.toml`), and storage against
   the quota.
-- **Publish** (`/artifacts` drop zone): a folder (drag or picker), one `.html`/`.md`, or a
-  `.zip`. Files are hashed in the browser (SHA-256); start → only missing blobs are sent
-  → finish. A `.zip` goes up whole and is checked by the hub (no ZIP64, encryption,
-  symlinks, duplicates or zip bombs). Secrets in any text file refuse the publish.
+- **Publish & guided upload UI** (`/artifacts`): guided upload controls (**Upload HTML / files**,
+  **Upload folder**, drag-and-drop drop zone, and **Live** / **Preview** target selector)
+  supporting a folder, single `.html`/`.md`, or `.zip`. Files are hashed in the browser
+  (SHA-256); start → only missing blobs are sent → finish. A `.zip` goes up whole and is
+  checked by the hub (no ZIP64, encryption, symlinks, duplicates or zip bombs). Secrets in
+  any text file refuse the publish.
 - **List**: filter All / Private / Public / Shared; Recently deleted with Restore (30 days).
 - **Artifact page**: Open, Copy link, Export .zip, Delete; tabs Preview (sandboxed iframe,
   version picker, phone/tablet/desktop widths), Versions (Promote / Roll back), Files (raw
@@ -80,8 +84,9 @@ repo turns it on from Settings; off, every route here answers 404 and nothing is
 - **Public listener** (`artifact_bind`): a separate router with none of the hub's routes
   and no cookies. Public artifacts on attached exact domains and `<slug>[--v<n>].<base>`
   under an active wildcard; share links at `/s/<token>/` on `artifact_public_url`, with a
-  password page and a signed 12-hour path grant (no cookie); 5 tries per link per 15
-  minutes. `/.well-known/mixtape-artifacts/ask` answers Caddy's on-demand TLS.
+  password page and a signed 12-hour path grant redirecting to `/a/~<grant>/<site>` (no
+  cookie); 5 tries per link per 15 minutes. `http://localhost` omits HSTS while HTTPS sets
+  it. `/.well-known/mixtape-artifacts/ask` answers Caddy's on-demand TLS.
 - **Domains** (`/artifacts/domains`): add (exact or `*.base`) → DNS records (TXT
   `_mixtape-challenge.<base>`) and proxy snippets (Caddy, cloudflared, Nginx, Funnel) →
   Check (TXT, then an HTTPS probe through the proxy) → Active; attach an exact domain to
@@ -91,8 +96,9 @@ repo turns it on from Settings; off, every route here answers 404 and nothing is
   artifact, read manifests, blobs and comments, reply). An agent's publish to a public or
   shared artifact lands in preview. `/api/admin/artifacts/*` refuses a machine token
   (403). The index answers `304` to a matching `If-None-Match`; a blob is served only when
-  a version of an artifact not deleted names it. `mxtp artifacts publish <dir>` sends
-  only the blobs the hub lacks and prints the hub links; `mxtp settings artifacts
+  a version of an artifact not deleted names it. `mxtp artifacts` verbs cover `publish`,
+  `list`, `show`, `promote`, `visibility`, `share`, `shares`, `unshare`, `comments`,
+  `reply`, `delete`, `restore`, `export`, `domains`, and `nudge`; `mxtp settings artifacts
   on|off` flips the switch.
 - **MCP tools** (`/gateway/mixtape`, while on): `list_artifacts`, `read_artifact`,
   `read_artifact_file`, `publish_artifact`, `promote_artifact`, `list_artifact_comments`,
@@ -120,7 +126,7 @@ Preconditions:
 
 - Isolated world launched (`control-mixtape launch --run-id artifacts-check`) and `control-mixtape doctor --run-id artifacts-check` passed.
 
-- **Confirm off-by-default gate.** Run `control-mixtape browser --run-id artifacts-check goto /artifacts`. Answers `404` while Artifacts is off in Settings.
+- **Confirm off-by-default screen.** Run `control-mixtape browser --run-id artifacts-check goto /artifacts` and `control-mixtape browser --run-id artifacts-check snapshot --aria --path artifacts/off.aria.txt`. `GET /artifacts` answers **`200`** rendering `artifacts_off.html` ("Artifacts are off"), NOT `404` (only `/artifacts/*` subroutes answer `404` while off).
 - **Full end-to-end Artifacts verification.** Run `cd e2e && npx playwright test journeys/artifacts/artifacts.spec.mjs` to exercise enabling in Settings, folder/zip publish, sandboxed preview CSP (`sandbox` without `allow-same-origin`), versions/promote, comments, password-protected share links, custom domains, and client machine mirror.
 
 ## Journeys
@@ -135,4 +141,4 @@ Screenshots of Settings toggle, `/artifacts`, sandboxed preview (phone/tablet/de
 
 ## Gotchas
 - Only the artifact viewer page adds `frame-src 'self'` to its CSP; `/a/<site>/*` must never include `allow-same-origin` in its sandbox CSP.
-- Turning Artifacts off answers `404` on all `/artifacts*` and `/a/*` routes without deleting stored versions on disk.
+- While Artifacts is off, `GET /artifacts` answers **`200`** (`artifacts_off.html`, with a button to enable it) while `/artifacts/*` subroutes and `/a/*` answer `404` without deleting stored versions on disk.

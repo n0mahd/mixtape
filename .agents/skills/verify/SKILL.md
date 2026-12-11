@@ -1,15 +1,15 @@
 ---
 name: verify
-description: Verify Mixtape end to end across its Hub web UI, mxtp CLI/client, MCP gateway, Mixtape Desktop app (desktop/), T3 Code Overlay (t3_overlay/), public site (site/), public docs (docs/), synced harness files, and visual/security boundaries. Enforces a mandatory real-target visual proof gate (real PNG screenshots inspected via read_file) before any UI/Desktop/Overlay/Site/Docs PR is marked Ready or merged. Provides the executable control-mixtape harness plus Playwright E2E, Desktop/Overlay capture recipes, VM, and Rust model suites with a route-checked feature map. Use after any change to Mixtape before saying it works, when asked to verify, test end to end, QA, check visually, reproduce a bug, or keep the verification map current.
+description: Verify Mixtape end to end across its Hub web UI, mxtp CLI/client, MCP gateway, Mixtape Desktop app (desktop/), T3 Code Overlay (t3_overlay/), Herdr Desktop Overlay (herdr_overlay.rs), iOS companion app (ios/), public site (site/), public docs (docs/), synced harness files, and visual/security boundaries. Enforces a mandatory real-target visual proof gate (real PNG screenshots inspected via read_file) before any UI/Desktop/Overlay/iOS/Site/Docs PR is marked Ready or merged. Provides the executable control-mixtape harness plus Playwright E2E, Desktop/Overlay/iOS capture recipes, VM, and Rust model suites with a route-checked feature map. Use after any change to Mixtape before saying it works, when asked to verify, test end to end, QA, check visually, reproduce a bug, or keep the verification map current.
 ---
 
 # Verify Mixtape
 
-Proof that Mixtape works is what the owner sees on real screens and what lands on their machines — **never** green unit tests or static code review alone. This skill enforces real-target verification across every Mixtape surface: the Hub web UI, `mxtp` CLI/client, MCP gateway, Mixtape Desktop (`desktop/`), T3 Code Overlay (`crates/mixtape-client/src/t3_overlay/`), public site (`site/`), and public docs (`docs/`), and preserves proof artifacts across teardown.
+Proof that Mixtape works is what the owner sees on real screens and what lands on their machines — **never** green unit tests or static code review alone. This skill enforces real-target verification across every Mixtape surface: the Hub web UI, `mxtp` CLI/client, MCP gateway, Mixtape Desktop (`desktop/`), T3 Code Overlay (`crates/mixtape-client/src/t3_overlay/`), Herdr Desktop Overlay (`crates/mixtape-client/src/herdr_overlay.rs`), iOS companion & Hub (`ios/`), public site (`site/`), and public docs (`docs/`), and preserves proof artifacts across teardown.
 
 - **Control CLI:** `.agents/skills/verify/bin/control-mixtape` (interactive launch/doctor/drive/cleanup for cold mid-task Hub + `mxtp` verification)
 - **Automated suite:** `e2e/` (Playwright journeys at desktop `1366×900` and phone `Pixel 7` widths)
-- **Feature map:** `.agents/skills/verify/features/README.md` (every hub route is enforced by `cargo test -p mixtape-web --test main feature_map`; Desktop, Overlay, Site, and Docs each have dedicated feature guides)
+- **Feature map:** `.agents/skills/verify/features/README.md` (every hub route is enforced by `cargo test -p mixtape-web --test main feature_map`; Desktop, T3 Overlay, Herdr Overlay, iOS, Site, and Docs each have dedicated feature guides)
 - **Evidence:** `target/verify/<run-id>/evidence/` (interactive, Desktop, Overlay, and Site runs), `target/verify/<timestamp>/` (`target/verify/latest` for Playwright runs), and `target/docs-verify/` (docs visual checks)
 
 ## Surfaces & isolation
@@ -18,12 +18,14 @@ Proof that Mixtape works is what the owner sees on real screens and what lands o
   1. **Hub web UI (`crates/mixtape-web/`)** — `mxtp hub` on a Unix socket behind a localhost Tailscale-identity proxy, driven with real Chromium + CDP virtual WebAuthn passkey.
   2. **`mxtp` CLI, client sync & security (`crates/mixtape-client/`, `mixtape-core`, `mixtape-fs`, `mixtape-harness`)** — `mxtp pair`, `mxtp run`, `mxtp status`, `mxtp mcp-proxy`, `mxtp hub …` against real git repos, bare remotes, and harness config files.
   3. **MCP gateway (`crates/mixtape-gateway/`)** — `/gateway/{server}`, `/gateway/mixtape`, `/gateway/all`, keystore secret isolation, and bubblewrap sandboxing.
-  4. **Mixtape Desktop (`desktop/`)** — Tauri v2 single-window shell hosting `"hub"` and docked `"main"` (`"This machine"`) child webviews, system tray, close-to-tray lifecycle, and single-instance Unix `control.sock`.
+  4. **Mixtape Desktop (`desktop/`)** — Tauri v2 single-window shell hosting the paired hub in a single `"hub"` webview with the native `/_desktop/this-machine` Hub tab (App themes, Herdr/T3 overlay toggles, macOS & Linux Hub Setup Wizard, local-Hub auto-pair/auto-heal, `1024px` Apple HIG icon, `--features tauri/custom-protocol`), system tray, close-to-tray lifecycle, and single-instance Unix `control.sock`.
   5. **T3 Code Overlay (`crates/mixtape-client/src/t3_overlay/`, `crates/mixtape-client/assets/t3-overlay/`)** — `mxtp t3-overlay` ML-DSA-44 signed custom-frontend proxy + closed Shadow-DOM docked pill and slide-over drawer inside the real T3 Code desktop app (`t3code://app` origin).
-  6. **Public site (`site/` — `mxtp.dev`)** — static landing page, `/download/`, `/install.sh`, and Cloudflare Worker headers/body.
-  7. **Public docs (`docs/` — `docs.mxtp.dev`)** — source Markdown build integrity (`node docs/build.mjs --check`) and Playwright layout/visual checks (`node docs/verify.mjs`).
-- **Additional surfaces:** Local Mixtape (`mxtp ui`) and iOS companion & Safari Web Extension (`ios/`).
-- **Isolation:** Every `control-mixtape` run gets its own directory under `target/verify/<run-id>/`, its own `HOME`, `XDG_*`, `GIT_CONFIG_GLOBAL`, Unix socket under `/tmp/mxtp-v-*`, and free localhost port. Multiple runs can run side by side with distinct `--run-id` values, and `control-mixtape launch` refuses to collide with an already-running `--run-id`. Nothing ever reads or writes the owner's real `~`, `~/Knowledge`, or live hub (except the strictly read-only `journeys/live` check when `MIXTAPE_VERIFY_LIVE` is explicitly set, or live-display Desktop/Overlay visual capture against the local GUI session).
+  6. **Herdr Desktop Overlay (`crates/mixtape-client/src/herdr_overlay.rs`, `crates/mixtape-client/assets/herdr-overlay/`)** — `mxtp herdr-overlay` standalone GPUI `mods/mixtape-overlay/` mod + Mixtape Look docked `Files | Changes | Mixtape` panel sharing `overlay-session.json` and `overlay-core.js` with T3 Code Overlay.
+  7. **iOS Companion & Native Hub (`ios/`)** — SwiftUI companion app, chromeless native iOS Hub `WKWebView` (`MixtapeIOS/1` UA, Secure Enclave Face ID/Touch ID passkeys, `SFSafariViewController` 1Password bootstrap), `mixtape://pair`/QR pairing, and MV3 Safari Web Extension cookie sync.
+  8. **Public site (`site/` — `mxtp.dev`)** — static landing page, `/download/`, `/install.sh`, and Cloudflare Worker headers/body.
+  9. **Public docs (`docs/` — `docs.mxtp.dev`)** — source Markdown build integrity (`node docs/build.mjs --check`) and Playwright layout/visual checks (`node docs/verify.mjs`).
+- **Additional surfaces:** Local Mixtape (`mxtp ui`).
+- **Isolation:** Every `control-mixtape` run gets its own directory under `target/verify/<run-id>/`, its own `HOME`, `XDG_*`, `GIT_CONFIG_GLOBAL`, Unix socket under `$XDG_RUNTIME_DIR/mxtp-v-*` (falling back to `/tmp/mxtp-v-*`), and free localhost port. Multiple runs can run side by side with distinct `--run-id` values, and `control-mixtape launch` refuses to collide with an already-running `--run-id`. Nothing ever reads or writes the owner's real `~`, `~/Knowledge`, or live hub (except the strictly read-only `journeys/live` check when `MIXTAPE_VERIFY_LIVE` is explicitly set, or live-display Desktop/Overlay visual capture against the local GUI session).
 
 ## Mandatory Surface Proof Matrix (PR Ready / Merge Gate)
 
@@ -32,13 +34,15 @@ Proof that Mixtape works is what the owner sees on real screens and what lands o
 | Surface | Required Real-Target Proof (all mandatory before Ready / Merge) |
 |---|---|
 | **Hub Web UI** (`crates/mixtape-web/`) | `control-mixtape` or Playwright desktop (`1366×900`) + phone (`390×844`) PNGs in **Light & Dark**, visually opened & inspected via `read_file`, zero console/CSP errors, `horizontalOverflow: false`, plus second-view persistence & underlying git/`mxtp` side effect. |
-| **Mixtape Desktop** (`desktop/`) | Build real `mixtape-desktop` binary, launch on a real display (local Wayland/Hyprland or macOS, or linked desktop host if headless), capture real window PNGs (`grim -g` on Hyprland/Wayland, `screencapture` on macOS) covering **every affected path** (cold launch, affected screens/tabs, Light & Dark themes, sidebar/content alignment seam zoomed in, close-to-tray + reopen via `control.sock`), and visually inspect every PNG via `read_file` for zero clipped borders, overlapping panes, wrong active tab states, or console/runtime errors. |
-| **T3 Code Overlay** (`crates/mixtape-client/src/t3_overlay/`) | Verify inside the real T3 Code desktop app (`t3code://app` origin), confirming zero console/CORS/CSP errors, real webfont loading (`document.fonts.check` for `Alfa Slab One` / `Inter` / `IBM Plex Mono`), and visually inspected PNG screenshots via `read_file` of the docked pill & open drawer in **Light & Dark** modes. |
+| **Mixtape Desktop** (`desktop/`) | Build real `mixtape-desktop` binary (with `--features tauri/custom-protocol` when testing bundled assets/onboarding), launch on a real display (local Wayland/Hyprland or macOS, or linked desktop host if headless), capture real window PNGs (`grim -g` on Hyprland/Wayland, `screencapture` on macOS) covering **every affected path** (cold launch, native `/_desktop/this-machine` Hub tab inside the single `"hub"` webview, App themes & Herdr/T3 overlay toggles, Hub Setup Wizard, Light & Dark themes, close-to-tray + reopen via `control.sock`), and visually inspect every PNG via `read_file` for zero clipped borders, wrong active tab states, or console/runtime errors. |
+| **T3 Code Overlay** (`crates/mixtape-client/src/t3_overlay/`) | Verify inside the real T3 Code desktop app (`t3code://app` origin), confirming zero console/CORS/CSP errors, real self-hosted webfont loading (`document.fonts.check('16px "Alfa Slab One"') === true`; `Inter` and `IBM Plex Mono` are CSS fallback stacks only), and visually inspected PNG screenshots via `read_file` of the docked pill & open drawer in **Light & Dark** modes. |
+| **Herdr Desktop Overlay** (`crates/mixtape-client/src/herdr_overlay.rs`) | Verify inside the real Herdr Desktop app with `herdr-app check` and Light & Dark `herdr-app shot` PNGs covering the standalone `mods/mixtape-overlay/` mod and (when Mixtape Look is active) the docked `Files \| Changes \| Mixtape` panel, visually inspected via `read_file`. On hosts without Herdr Desktop or a graphical display, report **`UNVERIFIED (no Herdr Desktop / display)`** and keep the PR in draft. |
+| **iOS Companion & Hub** (`ios/`) | Run `xcodebuild test -project ios/Mixtape.xcodeproj -scheme Mixtape`, launch on iOS Simulator or physical device, capture PNGs of Pairing, Safari Sync, and native `WKWebView` Hub screens in Light & Dark, and visually inspect via `read_file`. On Linux / hosts without macOS + Xcode, report **`UNVERIFIED (no macOS/Xcode host)`** and keep the PR in draft. |
 | **Public Site** (`site/` — `mxtp.dev`) | Headless Playwright screenshots across desktop (`1440×900`) and phone (`390×844`) in **both** Dark and Light themes, zero console errors, `horizontalOverflow: false`, visually inspected via `read_file` before merge + live HTTP header/body verification after deploy. |
 | **Public Docs** (`docs/`) | `node docs/build.mjs --check`, plus `node docs/verify.mjs` and visually inspecting PNGs in `target/docs-verify/` via `read_file` when layout/CSS/JS changes. |
 | **CLI / Sync / Harness / Security** (`mixtape-client`, `mixtape-core`, `mixtape-fs`, `mixtape-harness`) | Execute the real `mxtp` commands on an isolated fixture/world, verify real files/symlinks/permissions on disk, plus `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `model` / `feature_map` tests as applicable. |
 
-**Headless / no-display rule:** If a Desktop or Overlay change is being verified on a headless machine with no active display and no reachable linked desktop host, `$verify` **MUST** report **`UNVERIFIED (no display)`** and leave the PR in **draft** — never claim visually verified.
+**Headless / missing-host honesty rule:** If a Desktop, Overlay, or iOS change is verified on a host lacking the required runtime (no active graphical display and no reachable linked desktop host, no Herdr Desktop installed, or Linux without macOS/Xcode), `$verify` **MUST** report **`UNVERIFIED (no display)`**, **`UNVERIFIED (no Herdr Desktop / display)`**, or **`UNVERIFIED (no macOS/Xcode host)`** and leave the PR in **draft** — never claim visually verified.
 
 ## Launch
 
@@ -131,7 +135,7 @@ Worker cap: use at most 4 Playwright workers (`MIXTAPE_VERIFY_WORKERS`, default 
 
 ## Desktop & Overlay Visual Verification
 
-Whenever a change touches `desktop/`, `crates/mixtape-client/src/t3_overlay/`, `crates/mixtape-client/assets/t3-overlay/`, `site/`, or `docs/`, capture real-target PNG proof under `target/verify/<run-id>/evidence/<surface>/` and visually inspect **every** PNG with `read_file`.
+Whenever a change touches `desktop/`, `crates/mixtape-client/src/t3_overlay/`, `crates/mixtape-client/assets/t3-overlay/`, `crates/mixtape-client/src/herdr_overlay.rs`, `ios/`, `site/`, or `docs/`, capture real-target PNG proof under `target/verify/<run-id>/evidence/<surface>/` and visually inspect **every** PNG with `read_file`.
 
 ### 1. Build & launch Mixtape Desktop (`desktop/`) on a real display
 
@@ -211,7 +215,7 @@ hyprctl dispatch closewindow "address:$ADDR"
 sleep 0.5
 kill -0 "$(cat "$OUT/desktop.pid")"   # must still be running in tray
 
-# Reopen Hub view and docked This machine view (catches GTK3 show_all / stacked webview bugs)
+# Reopen Hub view and native /_desktop/this-machine Hub tab (both live inside the single "hub" webview)
 desktop_ctl "open /"
 sleep 0.5
 # -> capture $OUT/reopen-hub.png
@@ -222,7 +226,7 @@ sleep 0.5
 
 On macOS, close the window with Cmd+W or window close button, verify `kill -0 "$(cat "$OUT/desktop.pid")"` remains alive in the menu bar tray, then send `desktop_ctl "open /"` and `desktop_ctl "open /_desktop/this-machine"` and capture fresh PNGs.
 
-### 3. Capture exact window PNGs & zoomed seam crops
+### 3. Capture exact window PNGs & rail/content checks
 
 **Linux (Hyprland / Wayland — `hyprctl clients -j` + `grim -g`):**
 
@@ -272,18 +276,7 @@ PY
 }
 ```
 
-**Zoomed sidebar/content alignment seam crop** (mandatory whenever checking rail geometry, docked `"main"` bounds, or border alignment — wide rail seam sits at `x=204`, medium at `x=184`):
-
-```sh
-python3 - "$OUT/this-machine-light.png" "$OUT/seam-crop-light.png" <<'PY'
-import sys
-from PIL import Image
-im = Image.open(sys.argv[1])
-# Crop around the left rail/content seam (adjust x if HiDPI 2x) and upscale 3x with NEAREST
-crop = im.crop((160, 0, 260, min(420, im.height)))
-crop.resize((crop.width * 3, crop.height * 3), Image.Resampling.NEAREST).save(sys.argv[2])
-PY
-```
+**Native `/_desktop/this-machine` & icon checks:** Because `/_desktop/this-machine` now renders as a native Hub tab inside the single `"hub"` webview (the retired dual-webview docked `"main"` pane is gone), inspect the full window PNGs (`this-machine-light.png` / `this-machine-dark.png`) for flush rail alignment, clean active rail highlight, live App themes and Herdr/T3 overlay toggles, and zero clipped cards or console errors. When testing bundled desktop UI or the macOS/Linux Hub Setup Wizard, build with `--features tauri/custom-protocol`; for icon changes, verify the `1024px` Apple HIG icon renders crisply in Cmd+Tab/Dock and tray.
 
 ### 4. Verify T3 Code Overlay (`crates/mixtape-client/src/t3_overlay/`) inside real T3 Code
 
@@ -300,11 +293,10 @@ mxtp t3-overlay status --json | tee "$OUT/status.json"
 
 1. **Console, CORS, CSP & real webfont checks** (via T3 Code DevTools / CDP on the `t3code://app` renderer):
    - Assert **zero** console errors, **zero** CORS failures, and **zero** CSP violations.
-   - Run the font readiness check directly in the `t3code://app` page context and record the JSON output:
+   - Run the self-hosted webfont readiness check directly in the `t3code://app` page context and record the JSON output (only **`Alfa Slab One`** is self-hosted by the overlay; `Inter` and `IBM Plex Mono` are CSS fallback font stacks only):
      ```js
      await document.fonts.ready;
-     ['Alfa Slab One', 'Inter', 'IBM Plex Mono'].map(f => [f, document.fonts.check(`16px "${f}"`)]);
-     // Every entry MUST be true
+     document.fonts.check('16px "Alfa Slab One"'); // MUST be true
      ```
 2. **Capture real T3 Code window PNGs** (using `hyprctl clients -j` matching T3 Code + `grim -g` on Linux, or `screencapture -l` on macOS) for all four required states:
    - `$OUT/pill-dark.png` & `$OUT/pill-light.png` (docked Mixtape pill in Dark & Light modes)
@@ -323,7 +315,7 @@ Open **every** captured PNG (and zoomed seam crop) with `read_file`. A PNG on di
 - [ ] **No wrong active tab / rail highlight state** (especially after `control.sock` jumps or back-to-Hub switches).
 - [ ] **No overlapping panes or stale child webviews** bleeding through (especially after close-to-tray + reopen).
 - [ ] **Correct Light & Dark theme tokens** (Tactile Studio warm paper `#F5F2EB` / dark `#0D0C10`, crisp contrast, flush rail/content seam).
-- [ ] **Legible webfonts** (`Alfa Slab One`, `Inter`, `IBM Plex Mono` rendered cleanly with no fallback regressions).
+- [ ] **Legible webfonts** (`Alfa Slab One` wordmark self-hosted; `Inter` and `IBM Plex Mono` on the Hub, or clean CSS fallback stacks in T3 Overlay).
 - [ ] **Zero console, CORS, CSP, or runtime log errors** (inspect `desktop.log`, T3 DevTools console, or Playwright error list).
 
 ### 7. Honesty fallback (headless / no display)
@@ -340,7 +332,7 @@ Every verification proof must live under `target/verify/<run-id>/evidence/<featu
 1. **Action + resulting state:** capture both the action and its observable result, not just a landing page.
 2. **UI & visual proof (mandatory `read_file` inspection):**
    - **Hub web UI:** ARIA snapshot (`.aria.txt`) + full-page PNG screenshots at **both** desktop (`1366×900`) and phone (`390×844`) widths in Light & Dark with `horizontalOverflow: false` and `errors: []`.
-   - **Desktop, T3 Overlay, Site, Docs:** real-target PNG screenshots (plus zoomed seam crops for Desktop layout changes) matching the Mandatory Surface Proof Matrix above.
+   - **Desktop, T3 Overlay, Herdr Overlay, iOS, Site, Docs:** real-target PNG screenshots matching the Mandatory Surface Proof Matrix above (see `features/desktop.md`, `features/t3-overlay.md`, `features/herdr-overlay.md`, `features/ios.md`, `features/site.md`, `features/docs.md`).
    - **Open and visually inspect every PNG via `read_file`** against `documents/design.md` (Tactile Studio left side banner, five-stripe palette, flush seams, no clipped/overlapping panes, clean Dark & Light modes, legible webfonts, clean phone wrap).
 3. **Mutation proof:** confirm persistence from a **second read-only view** (reload/reopen from the list) AND verify the underlying side effect (`git log -1 --stat` in the world's repo, bare remote ref, `mxtp` symlinks/files under `world/machines/<name>/`, or HTTP status code).
 4. **CLI proof:** record the exact command, stdout, stderr, and exit code.
@@ -367,7 +359,7 @@ Always clean up after every run — including failed runs — so processes, sock
 
 Cleanup:
 - Sends `/shutdown` to the run's supervisor and kills **only** `hubPid` and `daemonPid` from `state.json` (never kills by process name).
-- Deletes `/tmp/mxtp-v-*` runtime sockets and `target/verify/<run-id>/world/`.
+- Deletes `$XDG_RUNTIME_DIR/mxtp-v-*` (or `/tmp/mxtp-v-*`) runtime sockets and `target/verify/<run-id>/world/`.
 - **Preserves** `target/verify/<run-id>/evidence/`, `hub.log`, and `state.json` — verify `evidencePreserved: true` in its JSON output and confirm the proof files still exist on disk after cleanup.
 
 After a Desktop or local Site verification run, stop only the process you started using its saved PID file (never kill by process name):
@@ -384,7 +376,7 @@ Prune old runs keeping the newest two:
 
 All helper scripts ship executable inside `.agents/skills/verify/bin/`:
 
-- `.agents/skills/verify/bin/control-mixtape` — main CLI (`launch`, `doctor`, `browser`, `hub-cli`, `pair`, `mxtp`, `git`, `cleanup`). Run without arguments for usage.
+- `.agents/skills/verify/bin/control-mixtape` — main CLI (`launch`, `doctor`, `browser`, `ardia`, `hub-cli`, `pair`, `mxtp`, `git`, `cleanup`). Run without arguments for usage.
 - `.agents/skills/verify/bin/daemon.mjs` — detached world supervisor started automatically by `control-mixtape launch` (do not invoke directly).
 
 ## Maintain

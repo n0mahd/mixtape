@@ -15,25 +15,32 @@
 ## Sub-features
 - Content scanner (decision "Content scanner flags risky text without blocking"): a flagged
   hook (its `hook.toml` or script) shows the red `!` and a few words on its
-  row in place of other flags, its lines first in the drawer. Clean ones show nothing.
-- **Pending hook proposals** (`#hook-proposals`): staged hook proposals from agents (`propose_hook`)
-  and paired machines, rendered above **In Mixtape** when waiting. Shows New / Edit badge,
-  description, scanner flags, provenance, full metadata (`event`, `matcher`, `run`, `timeout`,
-  `harnesses`, `machines`), unified diff against the live hook for edits, and full script +
-  carried file contents. Signed-in owners have three actions: **Approve & Enable** and
-  **Approve Paused** (both passkey-confirmed via `data-confirm="approve_proposal:<id>"` on
-  `POST /proposals/{id}/approve` with `mode=enable|paused`), and **Reject** (`POST /proposals/{id}/decline`).
-  Agents (`bring_in`) and CLI tokens (`mxtp proposals approve`) are unconditionally refused.
-- **In Mixtape**: each `hooks/<name>/hook.toml` with description, event in words,
+  row in place of other flags, its lines first in the drawer, plus owner-only SHA-256-pinned
+  **Dismiss** / **Restore** controls (`POST /flags/dismiss`, `POST /flags/restore` in
+  `security.md`). Clean ones show nothing.
+- **Pending hook proposals** (`#hook-proposals`): staged hook proposals from agents (`propose_hook`),
+  agent `bring_in` on outside hooks (stages a non-executable hook proposal for owner passkey
+  review rather than committing directly; only approval is refused to agents/CLI), and paired
+  machines (`hook_return` / `mxtp hooks propose`), rendered above **In Mixtape** when waiting.
+  Shows New / Edit badge, description, scanner flags, provenance, full metadata (`event`,
+  `matcher`, `run`, `timeout`, `harnesses`, `machines`), unified diff against the live hook
+  for edits, and full script + carried file contents. Signed-in owners have three actions:
+  **Approve & Enable** and **Approve Paused** (both passkey-confirmed via
+  `data-confirm="approve_proposal:<id>"` on `POST /proposals/{id}/approve` with
+  `mode=enable|paused`), and **Reject** (`POST /proposals/{id}/decline`). Approval by agents
+  or CLI tokens (`mxtp proposals approve`) is unconditionally refused.
+- **In Mixtape**: live text filter, each `hooks/<name>/hook.toml` with description, event in words,
   "Script missing" flag, an inline **On / Off** toggle switch (when signed in; pauses by writing
   `enabled = false` to `hook.toml` and showing a muted **Paused** badge + drawer note without
-  deleting the folder or script, and omits `enabled` when re-enabled; `mxtp` skips disabled hooks
-  without reporting a fault), and a drawer with scope, tools (matcher), runs (script · timeout),
-  agents, file, and inline **Delete hook** confirmation (when signed in, removes the hook's
-  folder in one commit and sends an update).
+  deleting the folder or script, and omits `enabled` when re-enabled; `mxtp hooks enable|disable`
+  offers CLI parity and `mxtp` skips disabled hooks without reporting a fault), and a drawer
+  with scope, tools (matcher), runs (script · timeout), carried script preview, agents, file,
+  and inline **Delete hook** confirmation (when signed in, removes the hook's folder in one
+  commit and sends an update).
 - **Outside Mixtape**: hooks found in agents' own configs on the hub machine (e.g. Claude
-  Code's `~/.claude/settings.json`) that Mixtape doesn't hold yet (one brought in is no
-  longer listed), with the
+  Code's `~/.claude/settings.json`, Codex, Gemini CLI, Copilot CLI, Antigravity) AND
+  cross-machine outside hooks reported by paired machines via `hook_return` (surfaced with
+  source machine provenance and `Manual cleanup` guidance when outside the hub), with the
   agent's mark, command, event · matcher, config path and timeout; "No agent on this
   machine has hooks of its own." when none.
 - **Hooks carry their scripts**: a drawer shows **Machines** ("<name> only") for a hook
@@ -68,9 +75,18 @@
   with Save sends on, an update in the same tap through Check before sending. Project
   hooks have no Edit button; `/hooks/<project>/<name>/edit` is a 404.
 
-## How to get to it (owner's view)
-Rail **Hooks** → expand a row → **Delete hook** → **Delete** (signed in).
-Rail **Hooks** → **New hook**; or expand a Global row → **Edit hook**.
+## How to get to it (user POV)
+- Rail **Hooks** → filter / expand a row → carried script preview, **On / Off** toggle, **Edit hook**, or **Delete hook** → **Delete** (signed in).
+- Rail **Hooks** → **New hook** (with optional **Import from JSON or command** panel).
+- Terminal: `mxtp hooks list|show|add|edit|enable|disable|delete|propose`.
+
+## Driving it with control-mixtape
+
+Preconditions:
+
+- Isolated world launched (`control-mixtape launch --run-id hooks-check`) and `control-mixtape doctor --run-id hooks-check` passed.
+
+- **Inspect Hooks list and New hook form.** Run `control-mixtape browser --run-id hooks-check goto /hooks`, `control-mixtape browser --run-id hooks-check snapshot --aria --path hooks/list.aria.txt`, `control-mixtape browser --run-id hooks-check screenshot --path hooks/list-desktop.png --viewport desktop`, then `control-mixtape browser --run-id hooks-check goto /hooks/new` and verify the **Import from JSON or command** panel and hook form render cleanly with zero console errors.
 
 ## Journeys
 `e2e/journeys/catalog/hooks.spec.mjs`:
@@ -112,7 +128,7 @@ that commit (sent), the flash "Removed from Mixtape…" and "0 in Mixtape".
 - **This machine only** from Home, the refused shapes (a missing file, a folder, a link,
   outside the home, unclear commands, other paths, a secret in the script, key files, files
   beside it) and limits holding no paired machine are driven in
-  `crates/mixtape-web/tests/hook_scripts.rs`, not in a browser journey.
+  `crates/mixtape-web/tests/suite/hook_scripts.rs`, not in a browser journey.
 - Project hooks (`.agents/hooks`) and the "Script missing" flag aren't driven (no seeded
   broken hook). **Import** and **Import all** are driven in
   `import.md`.

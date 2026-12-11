@@ -23,30 +23,38 @@ workstation CLI (decisions 0019, 0031).
 
 ## Sub-features
 - **Add a machine**: one **Add a machine** button issues a one-time code (15 minutes) and
-  shows `curl -fsSL <hub>/install | sh -s -- <code>` with Copy, plus a closed **Other ways**
-  row holding `ssh you@machine '<command>'` and `mxtp machines add you@machine` (each
-  with Copy); no form, since the hub runs no SSH. A code
-  works once; a wrong hub address is refused before the code is spent. Without mxtp builds
-  in `<state>/dist/`, the page says so and offers no command.
+  presents Mixtape Desktop pairing, an inline SVG **iPhone QR code** (`mixtape://pair` for
+  the iOS app), and a collapsible **Terminal / SSH** drawer holding
+  `curl -fsSL <hub>/install | sh -s -- <code>`, `mxtp pair <hub> <code>`,
+  `ssh you@machine '<command>'`, and `mxtp machines add you@machine` (each with Copy; no
+  hub-side SSH form). A code works once; a wrong hub address is refused before the code is
+  spent. Even when `<state>/dist/` is empty, Desktop pairing, iPhone QR, and `mxtp pair`
+  still work — only `GET /install` refuses without a matching build in `<state>/dist/`.
+- **Local Hub pairing & native macOS Hub**: `mxtp hub pair-local` pairs the local machine
+  directly to a local hub without a manual pair-code flow; native macOS hubs run via
+  `dev.mxtp.hub.plist` and resolve hostnames via cross-platform `machine_hostname`.
 - **Forget / remove**: removing a machine from its row opens a plain form confirmation
   (`confirm=1`) before forgetting the machine and unpairing its clients. Tracking a machine
   before pairing remains available through the CLI (`mxtp machines track` /
   `POST /api/admin/machines`).
 - **Unpair** a client (labelled **Unpair**, with confirmation): its token stops working; its files stay.
-- **Status**: the title count pluralises ("1 machine" vs "N machines"); per machine "N paired",
+- **Status & quick actions**: the title count pluralises ("1 machine" vs "N machines"),
+  with **Refresh status** and per-machine **Copy sync command**; per machine "N paired",
   per client "Update N, up to date · seen just now" or "Update N, 1 behind", problems it
-  reported that need fixing there (only faults, in problem red: a refused update, an
-  unsynced clock, an mxtp build that was rolled back or didn't match the signed digest,
-  a revoked gateway token, a file it can't write, a folder of the owner's
-  own in the way, a link out of the repository with "Its symlink points outside the
-  repository, so Mixtape won't follow it."; notes not in Mixtape yet go to Home's To
-  review and "hook <name> skipped here" shows nowhere, decision 0089), one line "Kept N local edits" (its title says where mxtp keeps them and to
-  make the change in Mixtape) for a week after mxtp last kept one, and one row per harness present
-  (skills from Mixtape / outside, instructions linked or imported, hooks, subagents). Only
-  agents are listed: T3 Code and Herdr, which host agents, never show as rows or under
-  "Not set up here". Outside skills ("N outside") are always in normal ink; before a
-  machine has applied its first update, broken links and separate/missing instructions
-  are in normal ink too, not warn.
+  reported that need fixing there (only genuine machine faults, in problem red: a refused
+  update, an unsynced clock, an mxtp build that was rolled back or didn't match the signed
+  digest, a revoked gateway token, a file it can't write; notes not in Mixtape yet go to
+  Home's To review, "hook <name> skipped here" shows nowhere, and non-fault catalog/conflict
+  items classified as `NotAFault` — including symlinks outside repo / own folders /
+  `mcp_by_hand` — belong on Home or their own tabs rather than turning a Machines card red,
+  decision 0089), one line "Kept N local edits" (its title says where mxtp keeps them and to
+  make the change in Mixtape) for a week after mxtp last kept one, a T3 tip when T3 Code is
+  detected, and one row per harness present (skills from Mixtape / outside, instructions
+  linked or imported, hooks, subagents). Only agent harnesses are listed: T3 Code, Herdr,
+  and `ClaudeDesktop` (which consumes Mixtape via MCP stdio) never show as harness rows or
+  under "Not set up here". Outside skills ("N outside") are always in normal ink; before a
+  machine has applied its first update, broken links and separate/missing instructions are
+  in normal ink too, not warn.
 - **Install script** `GET /install`: once pairing succeeded it stops an earlier install's
   timer or launchd agent (a failed download or pairing leaves it running); then it prints the first run's plan (`mxtp run --dry-run`);
   when `/dev/tty` can be opened it asks "Apply this now, and keep this machine up
@@ -71,55 +79,43 @@ workstation CLI (decisions 0019, 0031).
   token): a fresh code, `ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new --
   <target> sh -c '<download to a file, then run it>' sh '<hub>' '<code>'` (works whatever
   the login shell), then a check with the hub that a new client paired; bad addresses never
-  reach ssh. the old `/machines/pair/ssh` route is gone (404) and `mixtape-hub add-machine` only says
-  where the command went.
-- **CLI**: Settings → CLI tokens (shown once; revocable) or `mixtape-hub token <name>`;
-  `mxtp login` (`mxtp auth <hub> <token>` deprecated), `mxtp machines [list|track|remove|add]`, `mxtp pair-code`.
+  reach ssh. The old `/machines/pair/ssh` route is gone (404) and `mxtp hub add-machine`
+  only says where the command went.
+- **CLI**: Settings → CLI tokens (shown once; revocable) or `mxtp hub token <name>`;
+  `mxtp login` (`mxtp auth <hub> <token>` deprecated), `mxtp machines [list|track|remove|add]`,
+  `mxtp pair-code`, `mxtp hub pair-local`.
 
-## How to get to it (owner's view)
-Front page → V Machines. CLI tokens: Settings (top right) → III CLI tokens.
+## How to get to it (user POV)
+Left side banner → **Machines** → **Add a machine** (Desktop, iPhone QR, or Terminal drawer).
+CLI tokens: left side banner → **Settings** → **CLI tokens**.
 
 ## Journeys
 - `e2e/journeys/day-in-the-life/hooks-and-machines-day.spec.mjs`: a hook skipped where its
-  script isn't and Claude Code notes not in Mixtape yet never turn a card red (they show on
-  Home's To review); a skill linking out of its repository shows in problem red with "Its
-  symlink points outside the repository, so Mixtape won't follow it." (decision 0089;
-  unit test `machines_page_shows_only_machine_faults_never_imports_or_skipped_hooks`).
-- `e2e/journeys/distribute/machines.spec.mjs`: `The open Machines page picks up a newly paired machine without a reload`.
-- `e2e/journeys/distribute/machines.spec.mjs`: Add a machine shows one install command
-  that works once (Other ways closed until opened: the `ssh you@machine '…'` variant and
-  `mxtp machines add you@machine`, no form) · Removing a machine asks first, then forgets it · Unpair a client: its
-  token stops working (after its confirmation) · T3 Code and Herdr host agents but aren't
-  listed as agents · Removing a paired machine also unpairs its clients
-- `e2e/journeys/distribute/install.spec.mjs`: with no build, /install, Add a machine and
-  pair-code all refuse · with only another architecture's build, refuses without installing or
-  spending the code · a tampered `mxtp-linux-<arch>` download is refused by SHA-256 without
-  running or spending the code · the script carries the hub's address and build checksum ·
-  running the script installs, pairs, runs the first pass, and sets up systemd timer and wake
-- `e2e/journeys/distribute/cli.spec.mjs`: a CLI token from Settings drives mxtp machines
-  and pair-code and revoking locks it out · The Machines page offers SSH commands and the hub
-  runs none (the old `/machines/pair/ssh` route answers 404, `mixtape-hub add-machine` points
+  script isn't, Claude Code notes not in Mixtape yet, and `NotAFault` skill/catalog conflicts
+  never turn a Machines card red (notes and skill conflicts route to Home's To review / their
+  own tabs; decision 0089; unit test
+  `machines_page_shows_only_machine_faults_never_imports_or_skipped_hooks` in
+  `crates/mixtape-web/src/views/tests/machines.rs`).
+- `e2e/journeys/distribute/machines.spec.mjs`: `The open Machines page picks up a newly paired machine without a reload` · Add a machine shows Desktop / iPhone QR / Terminal pairing (SSH & `mxtp machines add` in the closed Terminal drawer, no form) · Removing a machine asks first, then forgets it · Unpair a client: its token stops working (after its confirmation) · T3 Code, Herdr, and `ClaudeDesktop` host/consume agents and aren't listed as harness rows · Removing a paired machine also unpairs its clients.
+- `e2e/journeys/distribute/install.spec.mjs`: with no build, `GET /install` refuses while pairing codes / Desktop / QR / `mxtp pair` still issue cleanly · with only another architecture's build, refuses without installing or spending the code · a tampered `mxtp-linux-<arch>` download is refused by SHA-256 without running or spending the code · the script carries the hub's address and build checksum · running the script installs, pairs, runs the first pass, and sets up systemd timer and wake.
+- `e2e/journeys/distribute/cli.spec.mjs`: a CLI token from Settings drives `mxtp machines`
+  and `pair-code` and revoking locks it out · The Machines page offers SSH commands and the hub
+  runs none (the old `/machines/pair/ssh` route answers 404, `mxtp hub add-machine` points
   to `mxtp machines add`, nothing reaches ssh) · `mxtp machines add` installs and pairs over
   the workstation's own ssh (`sh -c` on the far side, never `curl | sh`; spent code can't
   reuse; failure modes for bad address, unreachable host, failed download, empty script) · the
-  admin API refuses calls without a CLI token
+  admin API refuses calls without a CLI token.
 - `e2e/journeys/distribute/catch-up.spec.mjs`: a machine paired while background sync signs
   the newest update is handed the owner-signed one first and one `mxtp run` applies it
   and the delegated one on top, with no tap; pairing it again keeps what it applied · two
   machines pairing as `ubuntu`/`verify` both stay paired (the second as `ubuntu-2`) and both
-  report; pairing one again replaces only its own entry and keeps its applied update
+  report; pairing one again replaces only its own entry and keeps its applied update.
 - Status and drift: `mxtp.spec.mjs` (laptop one update behind, then up to date).
 - `e2e/journeys/day-in-the-life/multi-machine-day.spec.mjs`: two machines' agents and
   "Update N, up to date"; laptop "Update 1, 4 behind" while off; "Kept 1 local edit" (its
   title names `~/.local/state/mixtape-client/replaced`) after it catches up; machines that
   missed an owner-signed hook change are handed it first and take it and the delegated
   update after it in one run, with no tap.
-- `e2e/journeys/day-in-the-life/hooks-and-machines-day.spec.mjs`: "hook guard skipped
-  here: ~/.claude/hooks/guard.py is not on this machine" as a warning; laptop's Claude Code
-  memory notes Mixtape lacks as a quiet notice (`muted`, not `warn`) with **Import on
-  Memory** leading to `/memory`; a project skill whose SKILL.md links outside its folder
-  as a warning with the fix ("Replace the symlink with a regular file inside the skill
-  folder so Mixtape can sync it.").
 
 - VM level (`npm run verify:vm`, real machines under KVM):
   `e2e/vm/journeys/linux-install-and-timer.spec.mjs`: the one-liner on stock Ubuntu 24.04
@@ -158,8 +154,6 @@ Front page → V Machines. CLI tokens: Settings (top right) → III CLI tokens.
   real OpenSSH (keys, accept-new host keys) to a Debian VM; Tailscale SSH isn't driven, and
   neither is an interactive ssh prompt (the journeys run without a terminal).
 - Only the build for this machine's architecture is published and checked.
-- Reloading Settings right after creating a CLI token resubmits the POST (no redirect after
-  it), which would create a second token; the journey navigates instead.
 
 ## Gotchas
 - VM level: stock images differ from desktops. The Arch cloud image has no polkit (so
@@ -167,7 +161,7 @@ Front page → V Machines. CLI tokens: Settings (top right) → III CLI tokens.
   `/proc/sys/kernel/hostname` (as mxtp does). Run anything that must not give `mix` a
   login session (the reboot/lingering check) as root: `vm.exec(cmd, { as: "root" })`.
 - The ssh variant and `mxtp machines add` only exist after **Add a machine**: they
-  live in the closed **Other ways** row, so open its summary first.
+  live in the closed Terminal / SSH drawer, so open its summary first.
 - Remove and Unpair are `<details class="confirm-remove">`: the labelled **Remove** /
   **Unpair** summary (named "Remove <machine>" / "Unpair <user> on <machine>") opens a box
   whose own **Remove** / **Unpair** button posts.
@@ -179,5 +173,5 @@ Front page → V Machines. CLI tokens: Settings (top right) → III CLI tokens.
   ETXTBSY, as in commit 9ff1304.
 - The fake ssh needs the machine folder `<world>/machines/<host>` to exist (call
   `machine(world, host)` first); otherwise it answers like an unknown host (exit 255).
-- An unpaired client's `mxtp run` says "couldn't reach the hub (the hub answered 401
-  Unauthorized: Unknown client token.)" and exits 0.
+- An unpaired client's `mxtp run` reports the hub `401 Unauthorized: Unknown client token`
+  and exits non-zero (never silently `0` on auth failure).

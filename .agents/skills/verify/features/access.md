@@ -35,20 +35,34 @@
 
 ## Sub-features
 - First run: with no passkey and the window open (`first_run_minutes`), the signed-in
-  Tailscale login creates the first passkey; afterwards /signin is the usual sign-in.
-- First run closed: the page points to `mixtape-hub setup`; enrol/start is refused (403).
-- Setup link (`mixtape-hub setup`): enrols a passkey on another device, works once (404
+  Tailscale login (or standalone `Access::PasskeyOnly` bootstrap setup link) creates the
+  first passkey; `sign_in_with_sync` runs inline on enrolment/sign-in so Update #1 is sent
+  and awaited before landing signed in. Afterwards `/signin` is the usual sign-in.
+- First run closed: the page points to `mxtp hub setup`; enrol/start is refused (403).
+- Setup link (`mxtp hub setup`): enrols a passkey on another device, works once (404
   after), lands on Settings signed in.
+- **Standalone `Access::PasskeyOnly` mode**: hubs initialized with `auth = "passkey"`
+  (`mxtp hub init`) run fail-closed without Tailscale headers, gating every route behind a
+  passkey session (except public discovery/pairing/setup links).
+- **Localhost vs HTTPS session cookie & HSTS**: over `http://localhost[:port]`
+  the hub issues a non-`Secure` `mixtape=` (`HttpOnly; SameSite=Strict`) session cookie and omits
+  `Strict-Transport-Security` so local macOS/Linux hubs work cleanly in Safari/WebKit/WKWebView;
+  over HTTPS it issues `__Host-mixtape; Secure; HttpOnly; SameSite=Strict` and sends HSTS.
 - Sign out (rail) and sign in (passkey); a cancelled prompt shows "The passkey prompt was
   closed. Try again." and a retry works; `next` returns the owner where they were going.
-- Signed out: every page reads; Settings and editors redirect to /signin; a save posted
-  without a session is refused (403) and changes nothing.
-- Read-only hub (no `public_url`): no sign-in control, no pencils; /signin, /settings and
-  the edit routes are 404.
+- Signed out: every page reads (in `auth = "tailscale"` mode); Settings and editors
+  redirect to `/signin`; a save posted without a session is refused (403) and changes
+  nothing.
+- Read-only hub (no `public_url`): no sign-in control, no pencils; `/signin`, `/settings`
+  and the edit routes are 404.
 - Settings: passkey list (name, added, by, last used), add a passkey (another
   authenticator), remove one (not the last: no button, plus a nudge to add a second); a
-  removed passkey can't sign in; the two switches (send on save, push project repos) save
-  and change the editor's note and send behaviour.
+  removed passkey can't sign in; **Sync & updates** (`#sync-and-updates`, background sync
+  pause/resume, push project repos toggle, skill auto-update default; the pre-0108 "Send on
+  save" switch is retired), **Connected apps** (`#connected-apps`, Remote MCP OAuth 2.1
+  clients with 1-click revoke via `POST` `/settings/connected-apps/{id}/revoke`), passkey
+  verification window & Lock now, Cookies/Subagents/Artifacts feature switches, and CLI
+  tokens.
 - Desktop app sign-in: in a webview whose user agent carries `MixtapeDesktop/`, Sign in
   shows a six-digit code and opens `/auth/app/approve/{id}` in the system browser; the
   signed-in owner sees the same code there and approves with a fresh tap; the app then
@@ -57,7 +71,8 @@
 - CLI tokens: create (shown once as `mxtp login <hub>` and the token beside it, each with
   a Copy button; the token is pasted at the hidden prompt, never put on a command line), listed
   after reload without the secret, works on `/api/admin/machines`, revoke → 401; a blank
-  name is refused with a reason.
+  name is refused with a reason. Sessions persist across hub restarts in `<state>/sessions.json`
+  (mode `0600`).
 
 ## How to get to it (user POV)
 Left side banner footer: **Sign in to edit** / **Settings** / **Sign out**; on a phone the
@@ -100,7 +115,6 @@ credential counts; HTTP status of the CLI token before and after revoking; 403 b
 ## Gaps
 - Removing the last passkey through the UI is impossible by design (no button); the
   server's "That's your only passkey" refusal isn't driven.
-- Sessions ending on hub restart (debt register) isn't driven here.
 - The first-run window expiring while the page is open isn't driven (needs a 1-minute wait).
 
 ## Gotchas

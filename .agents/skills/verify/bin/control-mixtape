@@ -21,6 +21,7 @@ const DOCTOR_SCREENS = [
   "/memory",
   "/hooks",
   "/mcp",
+  "/mcp/activity",
   "/cookies",
   "/machines",
   "/settings",
@@ -269,9 +270,19 @@ async function cmdDoctor(runId) {
   }
 
   // Core screens via proxy must return 200.
+  // In read-only mode (no `public_url`), owner-only screens return 404 by design.
+  const READ_ONLY_SKIP = new Set([
+    "/settings",
+    "/skills/add-github",
+    "/skills/updates",
+    "/mcp/activity",
+    "/cookies",
+  ]);
   const failedScreens = [];
+  let checked = 0;
   for (const p of DOCTOR_SCREENS) {
-    if (state.readOnly && (p === "/settings" || p === "/skills/add-github")) continue;
+    if (state.readOnly && READ_ONLY_SKIP.has(p)) continue;
+    checked++;
     try {
       const r = await fetch(`${state.url}${p}`);
       if (r.status !== 200) failedScreens.push(`${p}:${r.status}`);
@@ -282,7 +293,7 @@ async function cmdDoctor(runId) {
   record(
     "core_screens",
     failedScreens.length === 0,
-    failedScreens.length === 0 ? `${DOCTOR_SCREENS.length} screens 200` : failedScreens.join(", "),
+    failedScreens.length === 0 ? `${checked} screens 200` : failedScreens.join(", "),
   );
 
   // Isolated repos inside runDir.

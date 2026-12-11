@@ -2,7 +2,7 @@
 
 This directory is the maintained source for verifying every user-facing behavior of Mixtape. Read this index before driving the app, then open the matching feature file for the routes, user entry points, driving recipes, automated journeys, and gotchas.
 
-`crates/mixtape-web/tests/feature_map.rs` fails whenever the hub serves a route that no file here lists (as `` `METHOD /path` ``) or whenever a file lists a route the hub no longer serves.
+`crates/mixtape-web/tests/suite/feature_map.rs` fails whenever the hub serves a route that no file here lists (as `` `METHOD /path` ``) or whenever a file lists a route the hub no longer serves.
 
 ## Baseline preconditions
 
@@ -21,10 +21,10 @@ This directory is the maintained source for verifying every user-facing behavior
 
 ## Proof and skip reporting
 
-- **Hard visual proof gate:** Unit tests and static code review **never** satisfy `$verify` for any user-visible surface. Any PR touching Hub UI, layout, CSS, Mixtape Desktop (`desktop/`), T3 Code Overlay (`t3_overlay/`), Public Site (`site/`), or Public Docs (`docs/`) MUST NOT be marked Ready, merged, or declared fixed until real-target PNG screenshots are captured and visually opened/inspected via `read_file` (see the Mandatory Surface Proof Matrix in `../SKILL.md`).
+- **Hard visual proof gate:** Unit tests and static code review **never** satisfy `$verify` for any user-visible surface. Any PR touching Hub UI, layout, CSS, Mixtape Desktop (`desktop/`), T3 Code Overlay (`t3_overlay/`), Herdr Desktop Overlay (`herdr_overlay.rs`), iOS (`ios/`), Public Site (`site/`), or Public Docs (`docs/`) MUST NOT be marked Ready, merged, or declared fixed until real-target PNG screenshots are captured and visually opened/inspected via `read_file` (see the Mandatory Surface Proof Matrix in `../SKILL.md`).
 - Capture both the user action and the resulting state, not only the final screen.
 - Hub UI proof includes an ARIA snapshot (`control-mixtape browser snapshot --aria --path ...`) and full-page PNG screenshots at desktop (`1366×900`) and phone (`390×844`) widths in **Light & Dark** with zero horizontal overflow (`horizontalOverflow: false`) and zero console/CSP errors, visually inspected via `read_file`.
-- Desktop & T3 Overlay proof requires real-display window PNGs (`grim -g` on Hyprland/Wayland or `screencapture -l` on macOS) — plus zoomed seam crops for Desktop layout changes and `document.fonts.check` / zero-CORS-CSP-error checks inside `t3code://app` for Overlay — all visually inspected via `read_file`.
+- Desktop, T3 Overlay, Herdr Overlay & iOS proof requires real-target window/simulator PNGs (`grim -g` on Hyprland/Wayland, `screencapture` on macOS, `herdr-app shot` for Herdr, iOS Simulator/device screenshots for iOS) — plus `document.fonts.check('16px "Alfa Slab One"')` and zero-CORS/CSP-error checks inside `t3code://app` for T3 Overlay — all visually inspected via `read_file`.
 - Site & Docs proof requires Playwright screenshots (`1440×900` + `390×844` in Dark & Light for `site/`; `node docs/build.mjs --check` + `node docs/verify.mjs` for `docs/`) visually inspected via `read_file`.
 - CLI proof (`control-mixtape mxtp ...` / `hub-cli ...`) includes the literal command, stdout, stderr, and exit code, plus real files/symlinks/permissions verified on disk.
 - Mutation proof includes a read-only second view (reopening the item or reloading the list) plus the underlying git commit or machine file side effect.
@@ -42,20 +42,20 @@ Each feature file starts with an H1 title and a short user-facing summary, keeps
 ## Features
 
 ### Hub web UI & library
-- [Home](./home.md) — Get started onboarding, five-stripe count tiles, To review, and navigation rail.
-- [Skills](./skills.md) — Global/project skills list, filter, `requires`, editor, extra files, create/delete/bulk actions.
-- [Placements](./placements.md) — Per-agent skill switches, group switches, `Use in…` project scoping, optimistic saves.
-- [Skill updates & Add from GitHub](./updates.md) — GitHub update checks, Update all, Auto-update, and Add from GitHub (subfolder/`SKILL.md` URLs, Select all/none).
-- [Instructions](./instructions.md) — Global and project `AGENTS.md` / `CLAUDE.md` reading, editing, and Claude alongside mode.
-- [Memory](./memory.md) — Knowledge memory notes, host/kind filters, editing, bulk delete, and machine proposals.
-- [Hooks](./hooks.md) — Global and project hooks, carried scripts, hook repairs, and check-before-sending gates.
-- [Subagents](./subagents.md) — Cross-agent subagent definitions and slash commands.
-- [Import & Tidy up](./import.md) — Importing outside skills/hooks/notes/MCP servers and resolving duplicates.
-- [MCP servers](./mcp.md) — Local, remote, and hub-run MCP server management and secrets.
-- [MCP gateway & keystore](./gateway.md) — `/gateway/{server}`, `/gateway/mixtape`, `/gateway/all`, `mxtp mcp-proxy`, OAuth2, approvals, Tools Explorer, response masking, and activity log.
-- [Cookie sync](./cookies.md) — Vault-encrypted cross-machine browser cookie capture, policy, and injection.
-- [Artifacts](./artifacts.md) — Sandboxed HTML/Markdown publishing, versions, comments, sharing, custom domains, and machine mirrors.
-- [Access, passkeys & Settings](./access.md) — WebAuthn enrolment, sign-in, confirm taps, desktop hand-off, CLI tokens, and read-only mode.
+- [Home](./home.md) — 3-step Get started checklist, five-stripe count tiles (conditional Subagents/Cookies/Artifacts), prioritized To review (`Sync`, `Flags & problems`, `Incoming & updates`), and dismissible agent prompt tip.
+- [Skills](./skills.md) — Global/project/`All` skills list, unified Agent & tool skills (`#built-in`), calm provenance tags, Move to Global, SHA-256-pinned flag Dismiss/Restore, filter, editor, extra files, duplicate/copy, and bulk actions.
+- [Placements](./placements.md) — Per-agent skill switches, group switches, `Use in…` project scoping, Move to Global, optimistic saves.
+- [Skill updates & Add from GitHub](./updates.md) — GitHub update checks, Update all with opt-in conflict overwrite, inline Auto-update switches, and Add from GitHub (subfolder/`SKILL.md` URLs, Select all/none).
+- [Instructions](./instructions.md) — Global and project `AGENTS.md` / `CLAUDE.md` reading, editing, per-agent switches/Ignore, flag Dismiss/Restore, and Claude alongside mode.
+- [Memory](./memory.md) — Knowledge memory notes, host/kind filters, Memory Dreaming (`#dreaming`, `mxtp dream`), flag Dismiss/Restore, editing, duplicate/copy, bulk delete, and machine proposals.
+- [Hooks](./hooks.md) — Global and project hooks, carried scripts, cross-machine outside hooks, staged `propose_hook` review, hook repairs, and flag Dismiss/Restore.
+- [Subagents](./subagents.md) — Cross-agent subagent definitions, built-in MCP subagent tools, and slash commands.
+- [Import & Tidy up](./import.md) — Importing outside skills/hooks/notes/MCP servers, cross-machine outside hooks, and resolving duplicates.
+- [MCP servers](./mcp.md) — Local, remote, and hub-run MCP server management, OAuth/Bearer auth, machine scoping, approvals, keyed outside import, and live Secrets.
+- [MCP gateway & keystore](./gateway.md) — `/gateway/{server}`, `/gateway/mixtape`, `/gateway/all`, `/mcp` Remote MCP OAuth 2.1 + PKCE, `mxtp mcp-stdio`/`mcp-proxy` (`ClaudeDesktop`), enriched Chat Context, approvals, Tools Explorer, response masking, and activity log.
+- [Cookie sync](./cookies.md) — Vault-encrypted cross-machine browser cookie capture, allowlist/blocklist policy, passkey widening gate, and sink injection.
+- [Artifacts](./artifacts.md) — Sandboxed HTML/Markdown publishing, guided upload UI, versions, comments, sharing, custom domains, and machine mirrors.
+- [Access, passkeys & Settings](./access.md) — WebAuthn enrolment, sign-in (with inline Update #1 sync), confirm taps, desktop hand-off, standalone `PasskeyOnly`, localhost vs HTTPS cookie/HSTS rules, Connected apps, CLI tokens, and read-only mode.
 
 ### Sync, machines & harnesses
 - [Sending updates & background sync](./send.md) — Delegated background sync, pause/resume, passkey-signed Send, check before sending, and SSE wake.
@@ -65,10 +65,12 @@ Each feature file starts with an H1 title and a short user-facing summary, keeps
 - [Real harnesses](./harnesses.md) — Offline verification against real installed agent binaries (Claude Code, Codex, OpenCode, Pi, Antigravity, etc.).
 
 ### Desktop, Overlay, Site & Docs
-- [Mixtape Desktop (`desktop/`)](./desktop.md) — Tauri v2 single-window shell, docked `"This machine"`, system tray, `control.sock`, close-to-tray reopen, and real-display PNG + seam-crop proof.
-- [T3 Code Overlay (`t3_overlay/`)](./t3-overlay.md) — Real T3 Code desktop app (`t3code://app`), console/CORS/CSP cleanliness, real webfont loading, and docked pill + open drawer Light & Dark PNG proof.
+- [Mixtape Desktop (`desktop/`)](./desktop.md) — Tauri v2 single-window shell, native `/_desktop/this-machine` Hub tab inside the single `"hub"` webview, App themes, Herdr/T3 overlay toggles, macOS & Linux Hub Setup Wizard, local-Hub auto-pair/auto-heal, tray, `control.sock`, and real-display PNG proof.
+- [T3 Code Overlay (`t3_overlay/`)](./t3-overlay.md) — Real T3 Code desktop app (`t3code://app`), console/CORS/CSP cleanliness, `Alfa Slab One` webfont check, shared `overlay-core.js`/`overlay-session.json`, and docked pill + open drawer Light & Dark PNG proof.
+- [Herdr Desktop Overlay (`herdr_overlay.rs`)](./herdr-overlay.md) — Standalone GPUI `mods/mixtape-overlay/` mod, Mixtape Look docked `Files | Changes | Mixtape` panel, shared `overlay-session.json`/`overlay-core.js`, and `herdr-app check`/`shot` Light & Dark PNG proof.
+- [iOS Companion & Native Hub (`ios/`)](./ios.md) — Chromeless native iOS Hub `WKWebView` (`MixtapeIOS/1`), Secure Enclave Face ID/Touch ID passkeys, `SFSafariViewController` 1Password bootstrap, `mixtape://pair`/QR pairing, and MV3 Safari Web Extension cookie sync.
 - [Public site (`site/` — `mxtp.dev`)](./site.md) — Playwright desktop (`1440×900`) and phone (`390×844`) Light & Dark visual proof, `/download/`, `/install.sh`, and post-deploy HTTP verification.
-- [Public docs (`docs/` — `docs.mxtp.dev`)](./docs.md) — `node docs/build.mjs --check`, `node docs/verify.mjs`, and `target/docs-verify/` visual PNG review.
+- [Public docs (`docs/` — `docs.mxtp.dev`)](./docs.md) — `node docs/build.mjs --check`, `node docs/verify.mjs` (4 viewports, 9 PNGs), and `target/docs-verify/` visual PNG review.
 
 ### Cross-cutting quality & security
 - [Security](./security.md) — Auth boundaries, CSRF, CSP, BREACH walls, sandbox walls, tree/symlink safety, and passkey trust invariants.

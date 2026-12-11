@@ -21,13 +21,20 @@ is gone (decision 0030, documents/skills.md).
 ## Sub-features
 - **Import** per skill, note or hook, and **Import all** per kind: the item is
   copied into the Knowledge repo (a skill without the links inside it; a note byte for
-  byte; a hook as a valid `hook.toml` and executable script) and committed once. mxtp
-  then replaces the outside copy, keeping a copy of anything not byte-identical under
+  byte; a hook as a valid `hook.toml` and executable script) and committed directly once;
+  when background sync (decision 0108) is active, the hub queues the signed update in the
+  background without interrupting on a pre-0108 check page (check-before-sending applies
+  only when sync is paused or an owner-signed Send is needed). `mxtp` then replaces the
+  outside copy, keeping a copy of anything not byte-identical under
   `~/.local/state/mixtape-client/replaced/<date>/`.
+- Built-in and tool-bundled skills appear under the unified **Agent & tool skills**
+  (`#built-in`) section on `/skills` rather than polluting **Outside Mixtape**.
+- Cross-machine outside hooks reported via `hook_return` appear with machine provenance and
+  `Manual cleanup` notes when their original config sits on another machine.
 - A clash with an identical item in Mixtape copies nothing; a different one shows
   **Compare** (`/import/compare`) and can take theirs (`/import/skill/theirs`).
-- **Leave outside** (`/import/keep`): recorded in placements.toml `[keep]` and not offered
-  again.
+- **Leave it outside** (`/import/keep`): recorded in `placements.toml` `[keep]` and not
+  offered again.
 - **Tidy up** (`/skills/tidy`): duplicate copies across homes and repos, compared side by
   side (`/import/compare-copies`), fixed in one change with one commit per repo. Skills
   offers it in one line ("Tidy up: 2 outside skills, 1 project skill"), and Home lists it
@@ -39,12 +46,21 @@ is gone (decision 0030, documents/skills.md).
   Import all.
 - Refusals: a dirty store, an unknown item, no session. Nothing is changed.
 
-## How to get to it (owner's view)
-Skills → "Outside Mixtape" → **Import** / **Import all** / **Compare** /
-**Leave outside**; Memory and Hooks have the same section. Skills → **Tidy up**.
+## How to get to it (user POV)
+- Skills → "Outside Mixtape" → **Import** / **Import all** / **Compare** /
+  **Leave it outside**; Memory and Hooks have the same section. Skills → **Tidy up**.
+- Built-in MCP: `list_review_items` and `bring_in` (stages hook bring-ins as proposals for passkey review).
+
+## Driving it with control-mixtape
+
+Preconditions:
+
+- Isolated world launched (`control-mixtape launch --run-id import-check`) and `control-mixtape doctor --run-id import-check` passed.
+
+- **Inspect Tidy up and Outside Mixtape sections.** Run `control-mixtape browser --run-id import-check goto /skills/tidy`, `control-mixtape browser --run-id import-check snapshot --aria --path import/tidy.aria.txt`, and `control-mixtape browser --run-id import-check screenshot --path import/tidy-desktop.png --viewport desktop` (`horizontalOverflow: false`, `errors: []`).
 
 ## Journeys
-Driven by HTTP tests through the router with real git (`crates/mixtape-web/tests/import.rs`):
+Driven by HTTP tests through the router with real git (`crates/mixtape-web/tests/suite/import.rs`):
 - a skill is copied and committed without the links inside
 - home skills and Tidy count outside Mixtape the same way
 - an identical clash copies nothing; a different clash is compared and theirs can replace
@@ -64,9 +80,10 @@ with a different copy of pdf-tools; Pi with lint-notes; `~/.agents` with scratch
 - Leave it outside records the item in [keep] and stops offering it
 - Import all copies every skill left, a linked folder as real files
 - a note, then all notes, come into memory/projects byte for byte
-- Import all on Hooks brings every hand-made hook, through Check before sending
-- bringing one hook in commits it as hook.toml and run.sh and stops at Check before
-  sending
+- Import all on Hooks brings every hand-made hook directly into Knowledge (sent by
+  background sync when Live, or via Check before sending when sync is paused)
+- bringing one hook in commits it as `hook.toml` and `run.sh` (sent directly by background
+  sync when Live; Check before sending only when an explicit owner-signed Send is triggered)
 - a hook already brought into Mixtape isn't offered again
 - Tidy up plans each change, compares copies, and runs as one commit per repo
 - Tidy up three-way choice (copies of Global's pdf-tools, deploy, and public review in shop):
@@ -98,12 +115,13 @@ Knowledge, so nothing is sent ("Tidied and committed.").
   folder holding links ("A copy leaves out …"); a hook that looks like it holds a secret;
   Tidy up's Turn back on, Leave outside and Later, and its refusal when an item has gone
   or when two projects' choices would drop both copies of one skill (HTTP-tested in
-  `crates/mixtape-web/tests/import.rs`).
+  `crates/mixtape-web/tests/suite/import.rs`).
 
 ## Gotchas
-- Bringing a hook in lands on `/send/review/<id>`: drive it with `manualReview(owner)`
-  (and turn it off after), or `autoReview` sends it. Decision 0040 gates the signature,
-  not git: Knowledge is already pushed when the page shows.
+- Under decision 0108 (full-scope background sync), bringing a hook in commits and queues
+  background sync directly instead of landing on `/send/review/<id>`; `/send/review/<id>`
+  only opens when sync is paused or when explicitly driving an owner-signed Send with
+  `manualReview(owner)`.
 - Hand-made outside items written during a journey need `SNAPSHOT_TTL_MS` before the
   next page load.
 - The hub never deletes the outside copy itself; mxtp replaces it on the machine after
