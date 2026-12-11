@@ -27,9 +27,16 @@ struct TrackedSource {
 }
 
 fn strip_http_scheme(s: &str) -> Option<&str> {
-    if s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://") {
+    if s.as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
         Some(&s[8..])
-    } else if s.len() >= 7 && s[..7].eq_ignore_ascii_case("http://") {
+    } else if s
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
         Some(&s[7..])
     } else {
         None
@@ -439,6 +446,25 @@ mod tests {
         assert_eq!(
             format_lock_source("/opt/tools/my-local-tool/", "local").as_deref(),
             Some("my-local-tool")
+        );
+        // Multi-byte UTF-8 straddling byte indices 7 and 8 must never panic.
+        assert_eq!(strip_http_scheme("tools/ü"), None);
+        assert_eq!(strip_http_scheme("/Users/é/skill"), None);
+        assert_eq!(
+            strip_http_scheme("HTTPS://example.com/x"),
+            Some("example.com/x")
+        );
+        assert_eq!(
+            format_lock_source("my-dir/é/skill", "custom").as_deref(),
+            Some("skill")
+        );
+        assert_eq!(
+            format_lock_source("tools/ü", "well-known").as_deref(),
+            Some("tools")
+        );
+        assert_eq!(
+            format_lock_source("/Users/é/skill", "custom").as_deref(),
+            Some("skill")
         );
         for (source, source_type) in [
             ("https://user:pass@skills.example.com/v1", "well-known"),
