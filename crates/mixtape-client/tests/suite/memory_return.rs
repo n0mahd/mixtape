@@ -109,11 +109,26 @@ fn notes_left_outside_and_linked_folders_stay_here() {
     let found = memory_return::found(&w.paths, &w.config, &w.state);
     assert_eq!(found.len(), 1, "offered until the owner leaves it outside");
     let shown = mixtape_client::display(w.home(), &memory.join("kept.md"));
+    // Hub-local unqualified keep must NOT hide a remote machine's note.
     w.change_knowledge(&[(
         "mixtape/placements.toml",
         Some(&format!("[keep]\nitems = [\"memory:{shown}\"]\n")),
     )]);
     w.apply(2, &key);
+    assert_eq!(
+        memory_return::found(&w.paths, &w.config, &w.state).len(),
+        1,
+        "hub-local unqualified keep never hides a remote machine's note"
+    );
+    // Machine-qualified keep hides this machine's note.
+    let machine_lower = w.config.machine.to_ascii_lowercase();
+    w.change_knowledge(&[(
+        "mixtape/placements.toml",
+        Some(&format!(
+            "[keep]\nitems = [\"memory:{machine_lower}:{shown}\"]\n"
+        )),
+    )]);
+    w.apply(3, &key);
     assert_eq!(queue(&w), memory_return::Returned::default());
 
     // Mixtape's link: the notes are Mixtape's already.

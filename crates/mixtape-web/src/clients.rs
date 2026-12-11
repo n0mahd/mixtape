@@ -5,9 +5,11 @@ use std::sync::Mutex;
 
 use axum::http::{HeaderMap, header};
 use mixtape_core::distribution::{
-    MAX_OUTSIDE_HOOKS_PER_HARNESS, MAX_OUTSIDE_MCP_PER_HARNESS, MAX_OUTSIDE_SUBAGENTS_PER_HARNESS,
+    MAX_OUTSIDE_HOOKS_PER_HARNESS, MAX_OUTSIDE_INSTRUCTIONS_PER_HARNESS,
+    MAX_OUTSIDE_MCP_PER_HARNESS, MAX_OUTSIDE_MEMORY, MAX_OUTSIDE_SUBAGENTS_PER_HARNESS,
     PROTOCOL_HEADER, PROTOCOL_VERSION, Report, sanitize_missing_requires, sanitize_outside_hook,
-    sanitize_outside_mcp, sanitize_outside_subagent,
+    sanitize_outside_instruction, sanitize_outside_mcp, sanitize_outside_memory,
+    sanitize_outside_subagent,
 };
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +108,10 @@ fn sanitize_report(mut report: Report) -> Report {
         mixtape_core::kernel::HarnessKind,
         usize,
     > = std::collections::BTreeMap::new();
+    let mut seen_instructions_per_harness: std::collections::BTreeMap<
+        mixtape_core::kernel::HarnessKind,
+        usize,
+    > = std::collections::BTreeMap::new();
     for h in &mut report.harnesses {
         let count = seen_hooks_per_harness.entry(h.kind).or_insert(0);
         let remaining = MAX_OUTSIDE_HOOKS_PER_HARNESS.saturating_sub(*count);
@@ -136,8 +142,23 @@ fn sanitize_report(mut report: Report) -> Report {
             .collect();
         *sub_count += sub_sanitized.len();
         h.subagents_outside = sub_sanitized;
+
+        let instr_count = seen_instructions_per_harness.entry(h.kind).or_insert(0);
+        let instr_remaining = MAX_OUTSIDE_INSTRUCTIONS_PER_HARNESS.saturating_sub(*instr_count);
+        let instr_sanitized: Vec<_> = std::mem::take(&mut h.instructions_outside)
+            .into_iter()
+            .filter_map(sanitize_outside_instruction)
+            .take(instr_remaining)
+            .collect();
+        *instr_count += instr_sanitized.len();
+        h.instructions_outside = instr_sanitized;
     }
     report.missing_requires = sanitize_missing_requires(report.missing_requires);
+    report.memory_outside = std::mem::take(&mut report.memory_outside)
+        .into_iter()
+        .filter_map(sanitize_outside_memory)
+        .take(MAX_OUTSIDE_MEMORY)
+        .collect();
     report
 }
 
@@ -149,6 +170,7 @@ fn same_report(a: &Report, b: &Report) -> bool {
         && a.kept_edits == b.kept_edits
         && a.last_contact_error == b.last_contact_error
         && a.missing_requires == b.missing_requires
+        && a.memory_outside == b.memory_outside
 }
 
 /// A client just paired: its id, its token (shown once, never stored) and the machine
@@ -839,6 +861,7 @@ mod tests {
             skills_outside: 0,
             broken: 0,
             instructions: "missing".to_owned(),
+            instructions_outside: Vec::new(),
             hooks_managed: 0,
             hooks_outside: (start..(start + count))
                 .map(|i| OutsideHookSummary {
@@ -959,6 +982,7 @@ mod tests {
             skills_outside: 0,
             broken: 0,
             instructions: "missing".to_owned(),
+            instructions_outside: Vec::new(),
             hooks_managed: 0,
             hooks_outside: Vec::new(),
             agents_from_mixtape: 0,

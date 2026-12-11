@@ -101,7 +101,7 @@
 <h2 id="global-instructions">Global instructions<a class="heading-anchor" href="#global-instructions" aria-label="Link to Global instructions">#</a></h2>
 <p>Your global instructions live at <code>&lt;knowledge&gt;/AGENTS.md</code>. On every paired machine, <code>mxtp</code> connects each installed agent's home instruction path to that single file:</p>
 <div class="table-wrap"><table><thead><tr><th>Agent</th><th>How Mixtape connects global <code>AGENTS.md</code></th></tr></thead><tbody><tr><td><strong>Claude Code</strong></td><td>Adds a single <code>@&lt;path&gt;</code> import line inside <code>~/.claude/CLAUDE.md</code>, keeping any other lines you wrote yourself.</td></tr><tr><td><strong>Codex</strong></td><td>Symlinks <code>~/.codex/AGENTS.md</code></td></tr><tr><td><strong>OpenCode</strong></td><td>Symlinks <code>~/.config/opencode/AGENTS.md</code></td></tr><tr><td><strong>Pi</strong></td><td>Symlinks <code>~/.pi/agent/AGENTS.md</code></td></tr><tr><td><strong>Antigravity</strong></td><td>Symlinks <code>~/.gemini/config/AGENTS.md</code></td></tr><tr><td><strong>Amp</strong></td><td>Symlinks <code>~/.config/amp/AGENTS.md</code> and <code>~/.config/AGENTS.md</code></td></tr><tr><td><strong>Muse</strong></td><td>Symlinks <code>~/.config/muse/AGENTS.md</code></td></tr><tr><td><strong>Grok Build</strong></td><td>Symlinks <code>~/.grok/AGENTS.md</code></td></tr><tr><td><strong>Gemini CLI</strong></td><td>Symlinks <code>~/.gemini/GEMINI.md</code></td></tr><tr><td><strong>Copilot CLI</strong></td><td>Symlinks <code>~/.copilot/copilot-instructions.md</code></td></tr><tr><td><strong>Kiro</strong></td><td>Symlinks <code>~/.kiro/steering/AGENTS.md</code></td></tr><tr><td><strong>Cursor</strong></td><td>No home file (Cursor User Rules live inside its editor settings, not a markdown file).</td></tr></tbody></table></div>
-<aside class="callout callout-note" role="note"><p class="callout-title">note</p><p>If an agent's home instruction file already exists as a regular file you wrote by hand, <code>mxtp</code> leaves it untouched and reports it rather than overwriting your work. You can import its contents into Mixtape and then remove or move the local file aside.</p></aside>
+<aside class="callout callout-note" role="note"><p class="callout-title">note</p><p>If an agent's home instruction file already exists as a regular file you wrote by hand, <code>mxtp</code> leaves it untouched and reports zero-secret metadata to the hub rather than overwriting your work. Both hub-local and remote paired machines' separate instruction files appear under <strong>Instructions → Agents' own files</strong> (with machine pills, 1-click <strong>Merge into Global</strong>, <strong>Import all</strong>, machine-qualified <strong>Leave it outside</strong>, and collapsible CLI staging hints). Paired machines automatically stage clean files as <code>Kind::Instruction</code> proposals — or you can run <code>mxtp instructions propose</code> on that machine.</p></aside>
 <h3 id="opting-an-agent-out-of-global-agentsmd">Opting an agent out of Global <code>AGENTS.md</code><a class="heading-anchor" href="#opting-an-agent-out-of-global-agentsmd" aria-label="Link to Opting an agent out of Global AGENTS.md">#</a></h3>
 <p>On the <strong>Instructions</strong> page (inside the expandable row drawer or on the <code>Global AGENTS.md</code> detail page), each installed agent with a home instruction file has an interactive switch (saved to <code>[instructions] global-off</code> in <code>mixtape/placements.toml</code>):</p>
 <ul><li>Turning an agent <strong>OFF</strong> suppresses any <code>&quot;Not read by …&quot;</code> warning for it and, on the next <code>mxtp run</code>, removes <strong>only</strong> Mixtape's symlink (or strips <strong>only</strong> Mixtape's <code>@&lt;store&gt;</code> import line from <code>~/.claude/CLAUDE.md</code>) without touching any content you wrote by hand.</li><li>Cursor has no global markdown file (User Rules live in editor settings), so its switch stays locked with an <code>(i)</code> explanation.</li></ul>
@@ -133,8 +133,16 @@ mxtp instructions set my-project --file ./CLAUDE.md --claude
 # Toggle per-agent opt-outs or local git-excluded bridges
 mxtp instructions agents global AGENTS.md --off codex
 mxtp instructions agents my-project CLAUDE.md --on codex --off gemini
-mxtp instructions agents my-project CLAUDE.md --clear codex</code></pre></div>
-<p>Agents can also call <code>list_instructions</code>, <code>read_instruction</code>, and <code>upsert_instruction</code> on the built-in <code>mixtape</code> MCP server.</p>
+mxtp instructions agents my-project CLAUDE.md --clear codex
+
+# Discover and merge outside agent home instruction files across the hub and paired machines
+mxtp instructions outside [--machine laptop] [--json]
+mxtp instructions import codex --machine laptop --dry-run
+mxtp instructions import --all
+
+# On a paired machine: stage local outside instruction files as proposals for the hub
+mxtp instructions propose [--all] [--dry-run] [--json]</code></pre></div>
+<p>Agents can also call <code>list_instructions</code>, <code>read_instruction</code>, <code>upsert_instruction</code>, <code>list_review_items</code>, and <code>bring_in</code> (for clean hub-local outside instruction files and clean non-flagged instruction proposals) on the built-in <code>mixtape</code> MCP server.</p>
       </div>
     </article>
     <nav class="pager" aria-label="Pagination">

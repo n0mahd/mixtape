@@ -151,6 +151,15 @@ pub const MAX_OUTSIDE_MCP_PER_HARNESS: usize = 50;
 /// At most this many outside subagents are reported per harness.
 pub const MAX_OUTSIDE_SUBAGENTS_PER_HARNESS: usize = 50;
 
+/// At most this many outside instruction files are reported per harness.
+pub const MAX_OUTSIDE_INSTRUCTIONS_PER_HARNESS: usize = 16;
+
+/// At most this many outside memory notes are reported per machine.
+pub const MAX_OUTSIDE_MEMORY: usize = 100;
+
+/// Maximum character length of metadata path/reason fields on outside instruction/memory summaries.
+const MAX_OUTSIDE_FIELD_CHARS: usize = 300;
+
 /// Maximum character length of a reported outside subagent's one-line description.
 const MAX_OUTSIDE_SUBAGENT_DESC_CHARS: usize = 240;
 
@@ -780,6 +789,179 @@ pub fn sanitize_outside_subagent(item: OutsideSubagentSummary) -> Option<Outside
     })
 }
 
+/// Compact, zero-secret metadata for one agent's own home instruction file found outside
+/// Mixtape (e.g. `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`). Never carries instruction
+/// bodies or raw secrets.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutsideInstructionSummary {
+    /// Canonical keep key (`instruction:<shown>`). Never holds raw content or secrets.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    /// Home-relative display path (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, ...).
+    pub shown: String,
+    /// True when the file already imports Global and also has text of its own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub imports_global: bool,
+    /// Line count of the agent's own instruction text.
+    #[serde(default)]
+    pub lines: u32,
+    /// Byte size of the agent's own instruction text.
+    #[serde(default)]
+    pub bytes: u32,
+    /// True when a secret-shaped line was detected locally (file stays on machine).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_secret: bool,
+    /// Reason it cannot be brought in (secret, oversized, symlink, etc.), or `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
+/// Validates a home-relative display path (`~/...`) with no control chars, `:`, `\`, `..`,
+/// or secret-shaped content.
+fn sanitize_home_shown(raw: &str) -> Option<String> {
+    use crate::catalog::secret::looks_secret;
+
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let shown = raw.trim();
+    if shown.is_empty()
+        || shown.chars().count() > MAX_OUTSIDE_FIELD_CHARS
+        || !shown.starts_with("~/")
+        || shown.contains(':')
+        || shown.contains('\\')
+        || shown.strip_prefix("~/").is_none_or(|rest| {
+            rest.is_empty() || rest.split('/').any(|s| s.is_empty() || s == "..")
+        })
+        || looks_secret(shown)
+        || command_holds_secret(shown)
+    {
+        return None;
+    }
+    Some(shown.to_owned())
+}
+
+/// Sanitizes an optional blocked reason so raw secrets never leave a machine or enter
+/// `clients.json`.
+fn sanitize_blocked_reason(raw: Option<String>, has_secret: bool) -> Option<String> {
+    use crate::catalog::secret::{looks_secret, secret_line};
+
+    const SECRET_MSG: &str =
+        "Holds what looks like a secret; secrets never go in git. Remove the secret first";
+
+    let cleaned = raw
+        .map(|b| clean_bounded(&b, MAX_OUTSIDE_FIELD_CHARS))
+        .filter(|b| !b.is_empty())
+        .map(|b| {
+            if looks_secret(&b) || secret_line(&b).is_some() || command_holds_secret(&b) {
+                SECRET_MSG.to_owned()
+            } else {
+                b
+            }
+        });
+    if has_secret && cleaned.is_none() {
+        Some(SECRET_MSG.to_owned())
+    } else {
+        cleaned
+    }
+}
+
+/// Sanitizes and bounds every field of an [`OutsideInstructionSummary`], ensuring no
+/// instruction bodies, secrets, control characters, or path traversals enter `clients.json`.
+#[must_use]
+pub fn sanitize_outside_instruction(
+    item: OutsideInstructionSummary,
+) -> Option<OutsideInstructionSummary> {
+    let shown = sanitize_home_shown(&item.shown)?;
+    let key = crate::catalog::Keep::key(crate::catalog::KeepKind::Instruction, &shown);
+    let blocked = sanitize_blocked_reason(item.blocked, item.has_secret);
+    Some(OutsideInstructionSummary {
+        key,
+        shown,
+        imports_global: item.imports_global,
+        lines: item.lines,
+        bytes: item.bytes,
+        has_secret: item.has_secret,
+        blocked,
+    })
+}
+
+/// Compact, zero-secret metadata for one memory note found outside Mixtape on a paired
+/// machine (registered project notes or unregistered stray notes under `~/.claude/projects/`).
+/// Never carries note bodies or raw secrets.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutsideMemorySummary {
+    /// Canonical keep key (`memory:<shown>`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    /// Note filename (`MEMORY.md`, `staging.md`, ...).
+    pub file: String,
+    /// Home-relative display path (`~/.claude/projects/<folder>/memory/<file>`).
+    pub shown: String,
+    /// Registered project slug when known on that machine; `None` for stray/unregistered repos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Slug>,
+    /// Claude Code's folder key under `~/.claude/projects` (e.g. `-home-u-Projects-beta`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder_key: String,
+    /// True when a secret-shaped line was detected locally (note stays on machine).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_secret: bool,
+    /// Reason it cannot be brought in (secret, oversized, non-UTF8, etc.), or `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
+/// Sanitizes and bounds every field of an [`OutsideMemorySummary`], ensuring no note
+/// bodies, secrets, control characters, or path traversals enter `clients.json`.
+#[must_use]
+pub fn sanitize_outside_memory(item: OutsideMemorySummary) -> Option<OutsideMemorySummary> {
+    use crate::catalog::secret::{key_like_name, looks_secret};
+
+    let file = item.file.trim();
+    if file.is_empty()
+        || file.chars().count() > 160
+        || file.chars().any(char::is_control)
+        || file.contains(['/', '\\', ':'])
+        || file == "."
+        || file == ".."
+        || file.starts_with('.')
+        || !file
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && ext == "md")
+        || looks_secret(file)
+        || key_like_name(file)
+    {
+        return None;
+    }
+    let shown = sanitize_home_shown(&item.shown)?;
+    let folder_key = item.folder_key.trim();
+    let folder_key = if folder_key.is_empty()
+        || folder_key.chars().count() > 200
+        || folder_key.chars().any(char::is_control)
+        || folder_key.contains(['/', '\\', ':'])
+        || folder_key == "."
+        || folder_key == ".."
+        || looks_secret(folder_key)
+        || command_holds_secret(folder_key)
+    {
+        String::new()
+    } else {
+        folder_key.to_owned()
+    };
+    let key = crate::catalog::Keep::key(crate::catalog::KeepKind::Memory, &shown);
+    let blocked = sanitize_blocked_reason(item.blocked, item.has_secret);
+    Some(OutsideMemorySummary {
+        key,
+        file: file.to_owned(),
+        shown,
+        project: item.project,
+        folder_key,
+        has_secret: item.has_secret,
+        blocked,
+    })
+}
+
 /// Bounds and strips control characters from [`Report::missing_requires`].
 #[must_use]
 pub fn sanitize_missing_requires(
@@ -821,6 +1003,10 @@ pub struct HarnessReport {
     pub broken: u32,
     /// `linked`, `imports`, `separate` or `missing`.
     pub instructions: String,
+    /// Outside home instruction files found for this harness (never managed Mixtape links;
+    /// zero-secret metadata only, bounded per harness). Absent from older clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instructions_outside: Vec<OutsideInstructionSummary>,
     pub hooks_managed: u32,
     /// Outside hooks found in this harness's own config (never managed Mixtape entries;
     /// secret-masked and bounded). Absent in reports from older clients.
@@ -1121,6 +1307,10 @@ pub struct Report {
     /// skill installed. Absent in reports from older clients.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub missing_requires: std::collections::BTreeMap<String, Vec<String>>,
+    /// Outside memory notes (registered project notes and unregistered stray notes) found on
+    /// this machine (zero-secret metadata only, bounded). Absent from older clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_outside: Vec<OutsideMemorySummary>,
 }
 
 impl Report {

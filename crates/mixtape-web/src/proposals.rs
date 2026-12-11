@@ -134,7 +134,7 @@ pub(crate) fn validate(p: &NewProposal) -> Result<(), String> {
     proposal::check(p, &sizes).map_err(|e| e.to_string())?;
     for (path, bytes, _) in &files {
         let Ok(text) = std::str::from_utf8(bytes) else {
-            if matches!(p.kind, Kind::Note | Kind::Subagent) {
+            if matches!(p.kind, Kind::Note | Kind::Subagent | Kind::Instruction) {
                 return Err(format!("{path} isn't text"));
             }
             continue;

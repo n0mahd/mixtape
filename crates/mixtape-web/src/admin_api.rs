@@ -64,6 +64,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/admin/skills/{home}/{name}/scope", post(skill_scope))
         .route("/api/admin/instructions", get(instructions_list))
         .route("/api/admin/instructions/claude-mode", post(claude_mode))
+        .route("/api/admin/instructions/outside", get(instructions_outside))
+        .route("/api/admin/instructions/import", post(instructions_import))
         .route(
             "/api/admin/instructions/{scope}/{file}/agents",
             post(instruction_agents),
@@ -73,6 +75,7 @@ pub(crate) fn routes() -> Router<AppState> {
             get(instruction_get).put(instruction_put),
         )
         .route("/api/admin/memory", get(memory_list))
+        .route("/api/admin/memory/outside", get(memory_outside))
         .route("/api/admin/memory/import", post(memory_import))
         .route(
             "/api/admin/memory/{*name}",
@@ -940,6 +943,398 @@ async fn instruction_agents(
     .await
 }
 
+#[derive(Deserialize, Default)]
+struct MachineOutsideQuery {
+    #[serde(default)]
+    machine: Option<String>,
+}
+
+/// Lists zero-secret outside instruction file metadata across the hub and paired remote machines.
+async fn instructions_outside(
+    State(s): State<AppState>,
+    Cli { .. }: Cli,
+    Query(q): Query<MachineOutsideQuery>,
+) -> Response {
+    let filter_machine = q
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let keep =
+        mixtape_fs::library::read_placements(&s.sources.knowledge).map_or_default(|(p, _)| p.keep);
+    let mut out = Vec::new();
+
+    if filter_machine.is_none_or(|m| m.eq_ignore_ascii_case(&s.hub)) {
+        for o in
+            mixtape_fs::outside_instructions::scan(&s.sources.home, &s.sources.knowledge, &keep)
+        {
+            if o.kept {
+                continue;
+            }
+            let state = if o.has_secret || o.blocked.is_some() {
+                "blocked"
+            } else if o.already_in_global {
+                "same"
+            } else {
+                "new"
+            };
+            let blocked = if o.has_secret {
+                Some("Holds what looks like a secret; secrets never go in git.".to_owned())
+            } else {
+                o.blocked.clone()
+            };
+            out.push(json!({
+                "key": o.key,
+                "keep_key": o.key,
+                "machine": s.hub.as_ref(),
+                "agent": o.kind.id(),
+                "shown": o.shown,
+                "size_bytes": o.bytes,
+                "imports_global": o.imports_global,
+                "state": state,
+                "has_secret": o.has_secret,
+                "importable": state == "new",
+                "blocked": blocked,
+                "proposal_id": null,
+            }));
+        }
+    }
+
+    let (remote, _) = crate::views::remote_own_rows(&s, &keep);
+    for r in remote {
+        if filter_machine.is_some_and(|m| !r.machine.eq_ignore_ascii_case(m)) {
+            continue;
+        }
+        let blocked = (r.state == "blocked").then(|| r.note.clone());
+        let proposal_id = (!r.proposal_id.is_empty()).then(|| r.proposal_id.clone());
+        out.push(json!({
+            "key": r.key,
+            "keep_key": r.keep_key,
+            "machine": r.machine,
+            "agent": r.agent_id,
+            "shown": r.shown,
+            "imports_global": r.imports_global,
+            "state": r.state,
+            "has_secret": r.has_secret,
+            "importable": r.state == "new" && proposal_id.is_some() && !r.has_secret,
+            "blocked": blocked,
+            "proposal_id": proposal_id,
+        }));
+    }
+
+    Json(json!({ "count": out.len(), "instructions": out })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct ImportScopedBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    machine: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+struct PlannedInstruction {
+    agent: String,
+    shown: String,
+    machine: String,
+    source_label: String,
+    text: String,
+    proposal_id: Option<String>,
+}
+
+/// Merges clean outside instruction files (hub-local and staged remote proposals) into Global
+/// `AGENTS.md` in one atomic commit. Never accepts or leaks raw secrets.
+#[allow(clippy::too_many_lines)]
+async fn instructions_import(
+    State(s): State<AppState>,
+    Cli { w, auth }: Cli,
+    body: Option<Json<ImportScopedBody>>,
+) -> Response {
+    let body = body.map_or_default(|Json(b)| b);
+    let target_name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let target_machine = body
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+
+    let include_local = target_machine.is_none_or(|m| m.eq_ignore_ascii_case(&s.hub));
+    let include_remote = target_machine.is_none_or(|m| !m.eq_ignore_ascii_case(&s.hub));
+
+    let keep =
+        mixtape_fs::library::read_placements(&s.sources.knowledge).map_or_default(|(p, _)| p.keep);
+
+    let mut planned: Vec<PlannedInstruction> = Vec::new();
+    let mut skipped: Vec<Value> = Vec::new();
+    let mut matched_any = false;
+
+    if include_local {
+        for o in
+            mixtape_fs::outside_instructions::scan(&s.sources.home, &s.sources.knowledge, &keep)
+        {
+            if o.kept {
+                continue;
+            }
+            if target_name.is_some_and(|n| o.kind.id() != n && o.key != n && o.shown != n) {
+                continue;
+            }
+            matched_any = true;
+            if o.already_in_global {
+                skipped.push(json!({
+                    "agent": o.kind.id(),
+                    "shown": o.shown,
+                    "machine": s.hub.as_ref(),
+                    "reason": "already in Global AGENTS.md",
+                }));
+                continue;
+            }
+            if o.has_secret {
+                skipped.push(json!({
+                    "agent": o.kind.id(),
+                    "shown": o.shown,
+                    "machine": s.hub.as_ref(),
+                    "reason": "holds what looks like a secret; remove the secret first",
+                }));
+                continue;
+            }
+            if let Some(why) = &o.blocked {
+                skipped.push(json!({
+                    "agent": o.kind.id(),
+                    "shown": o.shown,
+                    "machine": s.hub.as_ref(),
+                    "reason": why,
+                }));
+                continue;
+            }
+            match mixtape_fs::outside_instructions::read_own_text(&o, &s.sources.knowledge) {
+                Ok(text) => {
+                    if let Some(line) = mixtape_core::catalog::secret::secret_line(&text) {
+                        skipped.push(json!({
+                            "agent": o.kind.id(),
+                            "shown": o.shown,
+                            "machine": s.hub.as_ref(),
+                            "reason": format!("line {line} looks like a secret; remove it first"),
+                        }));
+                        continue;
+                    }
+                    planned.push(PlannedInstruction {
+                        agent: o.kind.id().to_owned(),
+                        shown: o.shown.clone(),
+                        machine: s.hub.to_string(),
+                        source_label: o.shown,
+                        text,
+                        proposal_id: None,
+                    });
+                }
+                Err(why) => {
+                    skipped.push(json!({
+                        "agent": o.kind.id(),
+                        "shown": o.shown,
+                        "machine": s.hub.as_ref(),
+                        "reason": why,
+                    }));
+                }
+            }
+        }
+    }
+
+    if include_remote {
+        let (remote, _) = crate::views::remote_own_rows(&s, &keep);
+        for r in remote {
+            if target_machine.is_some_and(|m| !r.machine.eq_ignore_ascii_case(m)) {
+                continue;
+            }
+            if target_name
+                .is_some_and(|n| r.agent_id != n && r.key != n && r.keep_key != n && r.shown != n)
+            {
+                continue;
+            }
+            matched_any = true;
+            if r.state == "same" {
+                skipped.push(json!({
+                    "agent": r.agent_id,
+                    "shown": r.shown,
+                    "machine": r.machine,
+                    "reason": "already in Global AGENTS.md",
+                }));
+                continue;
+            }
+            if r.state == "blocked" || r.has_secret {
+                skipped.push(json!({
+                    "agent": r.agent_id,
+                    "shown": r.shown,
+                    "machine": r.machine,
+                    "reason": r.note,
+                }));
+                continue;
+            }
+            if r.proposal_id.is_empty() {
+                skipped.push(json!({
+                    "agent": r.agent_id,
+                    "shown": r.shown,
+                    "machine": r.machine,
+                    "reason": format!(
+                        "waiting for proposal from {}; run mxtp instructions propose {} on {}",
+                        r.machine, r.agent_id, r.machine
+                    ),
+                }));
+                continue;
+            }
+            let Some(prop) = w.proposals.get_waiting(&r.proposal_id) else {
+                skipped.push(json!({
+                    "agent": r.agent_id,
+                    "shown": r.shown,
+                    "machine": r.machine,
+                    "reason": "proposal is no longer waiting",
+                }));
+                continue;
+            };
+            if let Err(why) = crate::proposals::validate(&prop.proposal) {
+                skipped.push(json!({
+                    "agent": r.agent_id,
+                    "shown": r.shown,
+                    "machine": r.machine,
+                    "reason": why,
+                }));
+                continue;
+            }
+            let Some(text) = prop
+                .files()
+                .ok()
+                .and_then(|f| f.into_iter().next())
+                .and_then(|(_, b, _)| String::from_utf8(b).ok())
+            else {
+                skipped.push(json!({
+                    "agent": r.agent_id,
+                    "shown": r.shown,
+                    "machine": r.machine,
+                    "reason": "proposal file could not be read",
+                }));
+                continue;
+            };
+            if let Some(line) = mixtape_core::catalog::secret::secret_line(&text) {
+                skipped.push(json!({
+                    "agent": r.agent_id,
+                    "shown": r.shown,
+                    "machine": r.machine,
+                    "reason": format!("line {line} looks like a secret; remove it first"),
+                }));
+                continue;
+            }
+            planned.push(PlannedInstruction {
+                agent: r.agent_id.to_owned(),
+                shown: r.shown.clone(),
+                machine: r.machine.clone(),
+                source_label: format!("{} on {}", r.shown, r.machine),
+                text,
+                proposal_id: Some(prop.id),
+            });
+        }
+    }
+
+    if body.dry_run {
+        let would_import: Vec<Value> = planned
+            .iter()
+            .map(|p| {
+                json!({
+                    "agent": p.agent,
+                    "shown": p.shown,
+                    "machine": p.machine,
+                })
+            })
+            .collect();
+        return Json(json!({
+            "dry_run": true,
+            "would_import": would_import,
+            "skipped": skipped,
+        }))
+        .into_response();
+    }
+
+    if planned.is_empty() {
+        if let Some(n) = target_name {
+            if let Some(skip) = skipped.first() {
+                return error(
+                    StatusCode::CONFLICT,
+                    skip["reason"]
+                        .as_str()
+                        .unwrap_or("Could not merge instruction file."),
+                );
+            }
+            if !matched_any {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    &format!("No outside instruction file matching {n} found."),
+                );
+            }
+        }
+        return Json(json!({
+            "committed": false,
+            "imported": [],
+            "skipped": skipped,
+            "message": "Nothing to import.",
+        }))
+        .into_response();
+    }
+
+    let imported_meta: Vec<Value> = planned
+        .iter()
+        .map(|p| {
+            json!({
+                "agent": p.agent,
+                "shown": p.shown,
+                "machine": p.machine,
+            })
+        })
+        .collect();
+    let approved_proposals: Vec<String> = planned
+        .iter()
+        .filter_map(|p| p.proposal_id.clone())
+        .collect();
+    let writes: Vec<import::Write> = planned
+        .into_iter()
+        .map(|p| import::Write::AppendInstruction {
+            source_label: p.source_label,
+            text: p.text,
+        })
+        .collect();
+    let message = format!(
+        "Merge {} into Global AGENTS.md",
+        crate::views::plural(writes.len(), "instruction file", "instruction files")
+    );
+    let plan = import::knowledge(&s, writes, message);
+    let (repos, apply) = import::to_change(vec![plan]);
+    match change::commit_as(&s, Actor::Cli(&auth), repos, apply).await {
+        Ok(outcome) => {
+            if !approved_proposals.is_empty() {
+                let now = crate::clients::now();
+                for id in approved_proposals {
+                    let _ = w.proposals.decide(
+                        &id,
+                        mixtape_core::proposal::State::Approved,
+                        "Merged into Global AGENTS.md.",
+                        now,
+                    );
+                }
+                s.ui_events.bump();
+            }
+            let mut resp = saved_body(&s, &w, &outcome, vec!["AGENTS.md".to_owned()]).await;
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("imported".to_owned(), json!(imported_meta));
+                obj.insert("skipped".to_owned(), json!(skipped));
+            }
+            Json(resp).into_response()
+        }
+        Err(e) => change_error(e),
+    }
+}
+
 // ---------------------------------------------------------------- memory
 
 async fn memory_list(State(s): State<AppState>, _: Cli) -> Response {
@@ -1010,10 +1405,12 @@ async fn memory_delete(
     changed(&s, &w, result, vec![file]).await
 }
 
-async fn memory_import(
+/// Lists zero-secret outside memory note metadata across the hub and paired remote machines.
+#[allow(clippy::too_many_lines)]
+async fn memory_outside(
     State(s): State<AppState>,
-    Cli { w, auth }: Cli,
-    Json(body): Json<ImportBody>,
+    Cli { .. }: Cli,
+    Query(q): Query<MachineOutsideQuery>,
 ) -> Response {
     let Ok(snap) = import::fresh(&s).await else {
         return error(
@@ -1021,11 +1418,498 @@ async fn memory_import(
             "Couldn't read the store.",
         );
     };
+    let filter_machine = q
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let mut out = Vec::new();
+
+    if filter_machine.is_none_or(|m| m.eq_ignore_ascii_case(&s.hub)) {
+        for g in &snap.outside.memory {
+            for n in g.notes.iter().filter(|n| !n.kept) {
+                let state = match n.state {
+                    mixtape_fs::outside::NoteState::New => "new",
+                    mixtape_fs::outside::NoteState::Same => "same",
+                    mixtape_fs::outside::NoteState::Differs => "differs",
+                };
+                out.push(json!({
+                    "key": n.key,
+                    "keep_key": n.key,
+                    "machine": s.hub.as_ref(),
+                    "scope": g.project.as_str(),
+                    "file": n.file,
+                    "shown": format!("{}/{}", g.shown, n.file),
+                    "state": state,
+                    "has_secret": false,
+                    "importable": state == "new",
+                    "blocked": null,
+                    "proposal_id": null,
+                }));
+            }
+        }
+        for st in &snap.outside.stray_memory {
+            for n in st.items.iter().filter(|n| !n.kept) {
+                let (state, blocked) = if let Some(why) = &n.blocked {
+                    ("blocked", Some(why.clone()))
+                } else {
+                    match n.state {
+                        mixtape_fs::outside::NoteState::New => ("new", None),
+                        mixtape_fs::outside::NoteState::Same => ("same", None),
+                        mixtape_fs::outside::NoteState::Differs => ("differs", None),
+                    }
+                };
+                out.push(json!({
+                    "key": n.key,
+                    "keep_key": n.key,
+                    "machine": s.hub.as_ref(),
+                    "scope": "global",
+                    "slug": n.slug.as_str(),
+                    "file": n.file,
+                    "shown": n.shown,
+                    "state": state,
+                    "has_secret": n.has_secret,
+                    "importable": state == "new" && !n.has_secret,
+                    "blocked": blocked,
+                    "proposal_id": null,
+                }));
+            }
+        }
+    }
+
     let global = mixtape_core::kernel::Scope::Global;
-    match import::plan_bring_notes(&s, &snap, &global, body.name.as_deref()) {
-        Err(m) => error(StatusCode::CONFLICT, &m),
-        Ok(None) => nothing_outside(&s, &w, body.name.as_deref(), "note").await,
-        Ok(Some(plan)) => commit_plans(&s, &w, &auth, vec![plan]).await,
+    let (remote, _) = import::remote_memory_rows(&s, &global, &snap.catalog.placements.keep);
+    for r in remote {
+        if filter_machine.is_some_and(|m| !r.machine.eq_ignore_ascii_case(m)) {
+            continue;
+        }
+        let blocked = (r.state == "blocked").then(|| r.note.clone());
+        let proposal_id = (!r.proposal_id.is_empty()).then(|| r.proposal_id.clone());
+        let scope = if r.project.is_empty() {
+            "global"
+        } else {
+            r.project.as_str()
+        };
+        out.push(json!({
+            "key": r.key,
+            "keep_key": r.keep_key,
+            "machine": r.machine,
+            "scope": scope,
+            "file": r.file,
+            "shown": r.shown,
+            "state": r.state,
+            "has_secret": r.has_secret,
+            "importable": r.state == "new" && proposal_id.is_some() && !r.has_secret,
+            "blocked": blocked,
+            "proposal_id": proposal_id,
+        }));
+    }
+
+    Json(json!({ "count": out.len(), "notes": out })).into_response()
+}
+
+/// Imports clean outside memory notes (hub-local project notes, hub-local stray notes into
+/// Global, and staged non-replacing remote proposals) in one atomic commit.
+#[allow(clippy::too_many_lines)]
+async fn memory_import(
+    State(s): State<AppState>,
+    Cli { w, auth }: Cli,
+    body: Option<Json<ImportScopedBody>>,
+) -> Response {
+    let body = body.map_or_default(|Json(b)| b);
+    let Ok(snap) = import::fresh(&s).await else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Couldn't read the store.",
+        );
+    };
+    let target_name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let target_machine = body
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+
+    let include_local = target_machine.is_none_or(|m| m.eq_ignore_ascii_case(&s.hub));
+    let include_remote = target_machine.is_none_or(|m| !m.eq_ignore_ascii_case(&s.hub));
+
+    let pending = crate::proposal_review::pending_notes(&s);
+    let mut writes: Vec<import::Write> = Vec::new();
+    let mut seen_rels: BTreeSet<String> = BTreeSet::new();
+    let mut imported_meta: Vec<Value> = Vec::new();
+    let mut approved_proposals: Vec<String> = Vec::new();
+    let mut skipped: Vec<Value> = Vec::new();
+    let mut matched_any = false;
+
+    if include_local {
+        for group in &snap.outside.memory {
+            for n in group.notes.iter().filter(|n| !n.kept) {
+                let shown = format!("{}/{}", group.shown, n.file);
+                if target_name.is_some_and(|w| {
+                    n.file != w
+                        && n.file.strip_suffix(".md") != Some(w)
+                        && format!("{}/{}", group.project, n.file) != w
+                        && n.key != w
+                        && shown != w
+                }) {
+                    continue;
+                }
+                if target_name.is_none()
+                    && pending.contains(group.project.as_str(), &n.file, &group.shown)
+                {
+                    continue;
+                }
+                matched_any = true;
+                match n.state {
+                    mixtape_fs::outside::NoteState::Same => {
+                        skipped.push(json!({
+                            "file": n.file,
+                            "machine": s.hub.as_ref(),
+                            "reason": "already in Mixtape",
+                        }));
+                        continue;
+                    }
+                    mixtape_fs::outside::NoteState::Differs => {
+                        skipped.push(json!({
+                            "file": n.file,
+                            "machine": s.hub.as_ref(),
+                            "reason": "Mixtape has another copy; review on /memory#outside",
+                        }));
+                        continue;
+                    }
+                    mixtape_fs::outside::NoteState::New => {}
+                }
+                match import::note_writes(&s, group, std::slice::from_ref(&n.file)) {
+                    Ok(gw) => {
+                        let secret_hit = gw.iter().find_map(|w| match w {
+                            import::Write::File { bytes, .. } => std::str::from_utf8(bytes)
+                                .ok()
+                                .and_then(mixtape_core::catalog::secret::secret_line),
+                            _ => None,
+                        });
+                        if let Some(line) = secret_hit {
+                            skipped.push(json!({
+                                "file": n.file,
+                                "machine": s.hub.as_ref(),
+                                "reason": format!("line {line} looks like a secret; remove it first"),
+                            }));
+                            continue;
+                        }
+                        let mut added = false;
+                        for write in gw {
+                            if seen_rels.insert(write.rel().to_owned()) {
+                                writes.push(write);
+                                added = true;
+                            }
+                        }
+                        if added {
+                            imported_meta.push(json!({
+                                "file": n.file,
+                                "scope": group.project.as_str(),
+                                "machine": s.hub.as_ref(),
+                            }));
+                        }
+                    }
+                    Err(why) => {
+                        skipped.push(json!({
+                            "file": n.file,
+                            "machine": s.hub.as_ref(),
+                            "reason": why,
+                        }));
+                    }
+                }
+            }
+        }
+
+        for stray in &snap.outside.stray_memory {
+            for n in stray.items.iter().filter(|n| !n.kept) {
+                if target_name.is_some_and(|w| {
+                    n.key != w
+                        && n.shown != w
+                        && n.file != w
+                        && n.slug.as_str() != w
+                        && format!("{}/{}", stray.key, n.file) != w
+                }) {
+                    continue;
+                }
+                if target_name.is_none() && pending.contains("", &n.file, &stray.shown) {
+                    continue;
+                }
+                matched_any = true;
+                if let Some(why) = &n.blocked {
+                    skipped.push(json!({
+                        "file": n.file,
+                        "machine": s.hub.as_ref(),
+                        "reason": why,
+                    }));
+                    continue;
+                }
+                if n.has_secret {
+                    skipped.push(json!({
+                        "file": n.file,
+                        "machine": s.hub.as_ref(),
+                        "reason": "holds what looks like a secret; remove it first",
+                    }));
+                    continue;
+                }
+                match n.state {
+                    mixtape_fs::outside::NoteState::Same => {
+                        skipped.push(json!({
+                            "file": n.file,
+                            "machine": s.hub.as_ref(),
+                            "reason": "already in Mixtape",
+                        }));
+                        continue;
+                    }
+                    mixtape_fs::outside::NoteState::Differs => {
+                        skipped.push(json!({
+                            "file": n.file,
+                            "machine": s.hub.as_ref(),
+                            "reason": "Mixtape has another copy; review on /memory#outside",
+                        }));
+                        continue;
+                    }
+                    mixtape_fs::outside::NoteState::New => {}
+                }
+                let rel = format!("memory/{}.md", n.slug);
+                if !seen_rels.insert(rel.clone()) {
+                    skipped.push(json!({
+                        "file": n.file,
+                        "machine": s.hub.as_ref(),
+                        "reason": "another note in this batch uses the same destination",
+                    }));
+                    continue;
+                }
+                match mixtape_fs::outside::read_stray_note(&s.sources.home, &stray.key, &n.file) {
+                    Ok(bytes) => {
+                        let Ok(text) = std::str::from_utf8(&bytes) else {
+                            skipped.push(json!({
+                                "file": n.file,
+                                "machine": s.hub.as_ref(),
+                                "reason": "not valid UTF-8 text",
+                            }));
+                            continue;
+                        };
+                        if let Some(line) = mixtape_core::catalog::secret::secret_line(text) {
+                            skipped.push(json!({
+                                "file": n.file,
+                                "machine": s.hub.as_ref(),
+                                "reason": format!("line {line} looks like a secret; remove it first"),
+                            }));
+                            continue;
+                        }
+                        writes.push(import::Write::File { rel, bytes });
+                        imported_meta.push(json!({
+                            "file": n.file,
+                            "scope": "global",
+                            "slug": n.slug.as_str(),
+                            "machine": s.hub.as_ref(),
+                        }));
+                    }
+                    Err(why) => {
+                        skipped.push(json!({
+                            "file": n.file,
+                            "machine": s.hub.as_ref(),
+                            "reason": why,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    if include_remote {
+        let global = mixtape_core::kernel::Scope::Global;
+        let (remote, _) = import::remote_memory_rows(&s, &global, &snap.catalog.placements.keep);
+        for r in remote {
+            if target_machine.is_some_and(|m| !r.machine.eq_ignore_ascii_case(m)) {
+                continue;
+            }
+            if target_name.is_some_and(|n| {
+                r.file != n
+                    && r.key != n
+                    && r.keep_key != n
+                    && r.shown != n
+                    && format!("{}/{}", r.project, r.file) != n
+            }) {
+                continue;
+            }
+            matched_any = true;
+            if r.state == "same" {
+                skipped.push(json!({
+                    "file": r.file,
+                    "machine": r.machine,
+                    "reason": "already in Mixtape",
+                }));
+                continue;
+            }
+            if r.state == "differs" {
+                skipped.push(json!({
+                    "file": r.file,
+                    "machine": r.machine,
+                    "reason": "Mixtape has another copy; review the proposal on /memory",
+                }));
+                continue;
+            }
+            if r.state == "blocked" || r.has_secret {
+                skipped.push(json!({
+                    "file": r.file,
+                    "machine": r.machine,
+                    "reason": r.note,
+                }));
+                continue;
+            }
+            if r.proposal_id.is_empty() {
+                skipped.push(json!({
+                    "file": r.file,
+                    "machine": r.machine,
+                    "reason": format!(
+                        "waiting for proposal from {}; run mxtp memory propose {} on {}",
+                        r.machine, r.file, r.machine
+                    ),
+                }));
+                continue;
+            }
+            let Some(prop) = w.proposals.get_waiting(&r.proposal_id) else {
+                skipped.push(json!({
+                    "file": r.file,
+                    "machine": r.machine,
+                    "reason": "proposal is no longer waiting",
+                }));
+                continue;
+            };
+            if let Err(why) = crate::proposals::validate(&prop.proposal) {
+                skipped.push(json!({
+                    "file": r.file,
+                    "machine": r.machine,
+                    "reason": why,
+                }));
+                continue;
+            }
+            let Some((file_name, bytes, _)) = prop.files().ok().and_then(|f| f.into_iter().next())
+            else {
+                skipped.push(json!({
+                    "file": r.file,
+                    "machine": r.machine,
+                    "reason": "proposal file could not be read",
+                }));
+                continue;
+            };
+            if let Ok(text) = std::str::from_utf8(&bytes)
+                && let Some(line) = mixtape_core::catalog::secret::secret_line(text)
+            {
+                skipped.push(json!({
+                    "file": r.file,
+                    "machine": r.machine,
+                    "reason": format!("line {line} looks like a secret; remove it first"),
+                }));
+                continue;
+            }
+            let dest = mixtape_core::proposal::destination(&prop.proposal);
+            let rel = if dest.is_empty() {
+                file_name
+            } else {
+                format!("{dest}/{file_name}")
+            };
+            if std::fs::symlink_metadata(s.sources.knowledge.join(&rel)).is_ok() {
+                skipped.push(json!({
+                    "file": r.file,
+                    "machine": r.machine,
+                    "reason": "Mixtape already has a note there; review the proposal on /memory",
+                }));
+                continue;
+            }
+            if !seen_rels.insert(rel.clone()) {
+                skipped.push(json!({
+                    "file": r.file,
+                    "machine": r.machine,
+                    "reason": "another note in this batch uses the same destination",
+                }));
+                continue;
+            }
+            let scope = if r.project.is_empty() {
+                "global"
+            } else {
+                r.project.as_str()
+            };
+            writes.push(import::Write::File { rel, bytes });
+            approved_proposals.push(prop.id);
+            imported_meta.push(json!({
+                "file": r.file,
+                "scope": scope,
+                "machine": r.machine,
+            }));
+        }
+    }
+
+    if body.dry_run {
+        return Json(json!({
+            "dry_run": true,
+            "would_import": imported_meta,
+            "skipped": skipped,
+        }))
+        .into_response();
+    }
+
+    if writes.is_empty() {
+        if let Some(n) = target_name {
+            if let Some(skip) = skipped.first() {
+                return error(
+                    StatusCode::CONFLICT,
+                    skip["reason"]
+                        .as_str()
+                        .unwrap_or("Could not import memory note."),
+                );
+            }
+            if !matched_any {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    &format!("No outside memory note matching {n} found."),
+                );
+            }
+        }
+        return Json(json!({
+            "committed": false,
+            "imported": [],
+            "skipped": skipped,
+            "message": "Nothing to import.",
+        }))
+        .into_response();
+    }
+
+    let files: Vec<String> = writes.iter().map(|wr| wr.rel().to_owned()).collect();
+    let message = format!(
+        "Bring {} into Mixtape",
+        crate::views::plural(imported_meta.len(), "Claude Code note", "Claude Code notes")
+    );
+    let plan = import::knowledge(&s, writes, message);
+    let (repos, apply) = import::to_change(vec![plan]);
+    match change::commit_as(&s, Actor::Cli(&auth), repos, apply).await {
+        Ok(outcome) => {
+            if !approved_proposals.is_empty() {
+                let now = crate::clients::now();
+                for id in approved_proposals {
+                    let _ = w.proposals.decide(
+                        &id,
+                        mixtape_core::proposal::State::Approved,
+                        "Brought into Mixtape.",
+                        now,
+                    );
+                }
+                s.ui_events.bump();
+            }
+            let mut resp = saved_body(&s, &w, &outcome, files).await;
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("imported".to_owned(), json!(imported_meta));
+                obj.insert("skipped".to_owned(), json!(skipped));
+            }
+            Json(resp).into_response()
+        }
+        Err(e) => change_error(e),
     }
 }
 
@@ -3279,5 +4163,311 @@ mod tests {
         // GET /api/admin/subagents lists both stored subagents.
         let listed = api(&hub, &t, "GET", "/api/admin/subagents", None).await;
         assert_eq!(listed["count"], 2, "{listed}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn instructions_outside_and_import_cover_local_remote_dry_run_and_zero_secrets() {
+        use std::collections::BTreeSet;
+
+        use base64::Engine as _;
+        use mixtape_core::distribution::{HarnessReport, OutsideInstructionSummary, Report};
+        use mixtape_core::kernel::HarnessKind;
+
+        let hub = SendHub::new();
+        let (_, t) = token(&hub);
+
+        // Local clean Codex instruction + local secret-holding Gemini instruction.
+        let codex_dir = hub.home.join(".codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            codex_dir.join("AGENTS.md"),
+            "# Local Codex\nPrefer small PRs.\n",
+        )
+        .unwrap();
+
+        let gemini_dir = hub.home.join(".gemini");
+        std::fs::create_dir_all(gemini_dir.join("tmp")).unwrap();
+        let fake_secret = "ghp_000000000000000000000000000000000000";
+        std::fs::write(
+            gemini_dir.join("GEMINI.md"),
+            format!("# Secret\nTOKEN={fake_secret}\n"),
+        )
+        .unwrap();
+
+        // Paired remote machine `workstation` reporting a separate Claude instruction + staged proposal.
+        let paired = hub
+            .writer()
+            .clients
+            .pair("workstation", "me", None)
+            .unwrap();
+        hub.writer()
+            .clients
+            .record(
+                &paired.id,
+                Some(Report {
+                    release: Some(1),
+                    at: crate::clients::now(),
+                    harnesses: vec![HarnessReport {
+                        kind: HarnessKind::ClaudeCode,
+                        present: true,
+                        skills_from_mixtape: 0,
+                        skills_outside: 0,
+                        broken: 0,
+                        instructions: "separate".to_owned(),
+                        instructions_outside: vec![OutsideInstructionSummary {
+                            key: "instruction:~/.claude/CLAUDE.md".to_owned(),
+                            shown: "~/.claude/CLAUDE.md".to_owned(),
+                            lines: 2,
+                            bytes: 42,
+                            imports_global: false,
+                            has_secret: false,
+                            blocked: None,
+                        }],
+                        hooks_managed: 0,
+                        hooks_outside: Vec::new(),
+                        agents_from_mixtape: 0,
+                        subagents_outside: Vec::new(),
+                        mcp_from_mixtape: 0,
+                        mcp_servers: Vec::new(),
+                        mcp_by_hand: Vec::new(),
+                        mcp_outside: Vec::new(),
+                    }],
+                    ..Report::default()
+                }),
+                &crate::clients::Build::default(),
+            )
+            .unwrap();
+
+        let remote_md = "# Remote Claude\nRun cargo clippy before pushing.\n";
+        let prop_payload = json!({
+            "key": "11111111111111111111111111111111",
+            "kind": "instruction",
+            "name": "claude-code",
+            "files": [{
+                "path": "CLAUDE.md",
+                "content": base64::engine::general_purpose::STANDARD.encode(remote_md),
+                "executable": false
+            }],
+            "found": "~/.claude/CLAUDE.md"
+        });
+        let (st, body) = call(
+            &hub.app,
+            req(
+                "POST",
+                "/api/proposals",
+                Some(&paired.token),
+                Some(prop_payload),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+
+        // GET /api/admin/instructions/outside scans both local and remote when machine is omitted.
+        let outside = api(&hub, &t, "GET", "/api/admin/instructions/outside", None).await;
+        assert_eq!(outside["count"], 3, "{outside}");
+        assert!(!outside.to_string().contains(fake_secret), "no secret leak");
+        let agents: BTreeSet<&str> = outside["instructions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["agent"].as_str())
+            .collect();
+        assert_eq!(agents, BTreeSet::from(["codex", "gemini", "claude-code"]));
+
+        // Machine filter works.
+        let ws = api(
+            &hub,
+            &t,
+            "GET",
+            "/api/admin/instructions/outside?machine=workstation",
+            None,
+        )
+        .await;
+        assert_eq!(ws["count"], 1, "{ws}");
+        assert_eq!(ws["instructions"][0]["agent"], "claude-code");
+        assert_eq!(ws["instructions"][0]["importable"], true);
+
+        // Dry run merges nothing and skips the secret-holding file.
+        let dry = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/instructions/import",
+            Some(json!({ "dry_run": true })),
+        )
+        .await;
+        assert_eq!(dry["dry_run"], true);
+        assert_eq!(dry["would_import"].as_array().unwrap().len(), 2, "{dry}");
+        assert_eq!(dry["skipped"].as_array().unwrap().len(), 1, "{dry}");
+        assert!(!dry.to_string().contains(fake_secret), "no secret leak");
+
+        // Import all merges both local Codex + remote Claude proposal into Global AGENTS.md.
+        let imported = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/instructions/import",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(imported["committed"], true, "{imported}");
+        assert_eq!(
+            imported["imported"].as_array().unwrap().len(),
+            2,
+            "{imported}"
+        );
+        let global = std::fs::read_to_string(hub.knowledge.join("AGENTS.md")).unwrap();
+        assert!(global.contains("Prefer small PRs."), "{global}");
+        assert!(
+            global.contains("Run cargo clippy before pushing."),
+            "{global}"
+        );
+        assert!(!global.contains(fake_secret), "{global}");
+        assert_eq!(
+            hub.writer()
+                .proposals
+                .waiting(&hub.writer().clients.list())
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn memory_outside_and_import_cover_stray_global_remote_dry_run_and_zero_secrets() {
+        use base64::Engine as _;
+        use mixtape_core::distribution::{OutsideMemorySummary, Report};
+
+        let hub = SendHub::new();
+        let (_, t) = token(&hub);
+
+        // Hub-local stray memory folder with one clean note and one secret-holding note.
+        let stray_dir = hub.home.join(".claude/projects/-tmp-alpha/memory");
+        std::fs::create_dir_all(&stray_dir).unwrap();
+        std::fs::write(
+            stray_dir.join("MEMORY.md"),
+            "# Alpha\nAlways check staging.\n",
+        )
+        .unwrap();
+        let fake_secret = "sk-proj-0123456789abcdefABCDEF0123456789abcdefABCD";
+        std::fs::write(
+            stray_dir.join("secret.md"),
+            format!("# Leak\nOPENAI_API_KEY={fake_secret}\n"),
+        )
+        .unwrap();
+
+        // Paired remote machine `workstation` reporting a stray outside note + staged proposal.
+        let paired = hub
+            .writer()
+            .clients
+            .pair("workstation", "me", None)
+            .unwrap();
+        hub.writer()
+            .clients
+            .record(
+                &paired.id,
+                Some(Report {
+                    release: Some(1),
+                    at: crate::clients::now(),
+                    memory_outside: vec![OutsideMemorySummary {
+                        key: "memory:-tmp-gamma/notes.md".to_owned(),
+                        project: None,
+                        folder_key: "-tmp-gamma".to_owned(),
+                        file: "notes.md".to_owned(),
+                        shown: "~/.claude/projects/-tmp-gamma/memory/notes.md".to_owned(),
+                        has_secret: false,
+                        blocked: None,
+                    }],
+                    ..Report::default()
+                }),
+                &crate::clients::Build::default(),
+            )
+            .unwrap();
+
+        let remote_note = "# Gamma\nRelease on Tuesdays.\n";
+        let prop_payload = json!({
+            "key": "22222222222222222222222222222222",
+            "kind": "note",
+            "name": "gamma-notes",
+            "files": [{
+                "path": "gamma-notes.md",
+                "content": base64::engine::general_purpose::STANDARD.encode(remote_note),
+                "executable": false
+            }],
+            "found": "~/.claude/projects/-tmp-gamma/memory/notes.md"
+        });
+        let (st, body) = call(
+            &hub.app,
+            req(
+                "POST",
+                "/api/proposals",
+                Some(&paired.token),
+                Some(prop_payload),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+
+        // GET /api/admin/memory/outside returns both local stray notes and remote note.
+        let outside = api(&hub, &t, "GET", "/api/admin/memory/outside", None).await;
+        assert_eq!(outside["count"], 3, "{outside}");
+        assert!(!outside.to_string().contains(fake_secret), "no secret leak");
+
+        // Machine filter works.
+        let ws = api(
+            &hub,
+            &t,
+            "GET",
+            "/api/admin/memory/outside?machine=workstation",
+            None,
+        )
+        .await;
+        assert_eq!(ws["count"], 1, "{ws}");
+        assert_eq!(ws["notes"][0]["file"], "notes.md");
+        assert_eq!(ws["notes"][0]["importable"], true);
+
+        // Dry run writes nothing and skips secret note.
+        let dry = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/memory/import",
+            Some(json!({ "dry_run": true })),
+        )
+        .await;
+        assert_eq!(dry["dry_run"], true);
+        assert_eq!(dry["would_import"].as_array().unwrap().len(), 2, "{dry}");
+        assert_eq!(dry["skipped"].as_array().unwrap().len(), 1, "{dry}");
+        assert!(!dry.to_string().contains(fake_secret));
+
+        // Import all commits both clean local stray note (into Global) and remote proposal.
+        let imported = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/memory/import",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(imported["committed"], true, "{imported}");
+        assert_eq!(
+            imported["imported"].as_array().unwrap().len(),
+            2,
+            "{imported}"
+        );
+        assert!(hub.knowledge.join("memory/tmp-alpha-memory.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(hub.knowledge.join("memory/gamma-notes.md")).unwrap(),
+            remote_note
+        );
+        assert!(!hub.knowledge.join("memory/tmp-alpha-secret.md").exists());
+        assert_eq!(
+            hub.writer()
+                .proposals
+                .waiting(&hub.writer().clients.list())
+                .len(),
+            0
+        );
     }
 }

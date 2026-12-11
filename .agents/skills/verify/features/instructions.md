@@ -7,6 +7,9 @@
 - `POST /instructions/{scope}/{file}/edit`
 - `POST /instructions/{scope}/{file}/agents`
 - `POST /api/admin/instructions/{scope}/{file}/agents`
+- `GET /api/admin/instructions/outside`
+- `POST /api/admin/instructions/import`
+- `POST /import/instructions`
 - `GET /instructions/{scope}/{file}/{action}`
 - `POST /instructions/{scope}/{file}/{action}`
 - `POST /instructions/claude-agents-md`
@@ -36,9 +39,22 @@
   collapsible `Not installed (N)`, and the global `Claude reads AGENTS.md` rule surfaced
   directly on project `AGENTS.md` and `CLAUDE.md` detail asides (with a 1-click "Have
   Claude read AGENTS.md" control). 404 for unknown scopes or files.
-- CLI parity (`POST /api/admin/instructions/{scope}/{file}/agents`):
-  `mxtp instructions agents <global|<project>> [file] [--on <agent>...] [--off <agent>...] [--clear <agent>...]`
-  and `mxtp instructions claude-mode` / `claude-reads-agents-md`.
+- CLI parity (`POST /api/admin/instructions/{scope}/{file}/agents`,
+  `GET /api/admin/instructions/outside`, `POST /api/admin/instructions/import`):
+  `mxtp instructions agents <global|<project>> [file] [--on <agent>...] [--off <agent>...] [--clear <agent>...]`,
+  `mxtp instructions claude-mode` / `claude-reads-agents-md`,
+  `mxtp instructions outside [--machine M] [--json]`,
+  `mxtp instructions import [agent|key|--all] [--machine M] [--dry-run] [--json]`, and
+  `mxtp instructions propose [agent|key|--all] [--dry-run] [--json]`.
+- **Universal outside instruction discovery & merge** (`#instruction-proposals`, `#outside`,
+  `POST /import/instructions`): surfaces local and paired remote machines' separate home
+  instruction files (zero-secret bounded metadata via `HarnessReport::instructions_outside`),
+  calm machine pills, 1-click **Merge into Global**, **Import all** (local + clean waiting
+  remote `Kind::Instruction` proposals in one atomic commit), machine-qualified
+  **Leave it outside** (`instruction:<machine>:<shown>` so hub-local keeps never cross-hide
+  remote files), collapsible CLI disclosure, and **Sign in to import** when signed out.
+  Built-in MCP `bring_in` supports clean local `instruction:<agent>` items and clean
+  non-flagged `Kind::Instruction` proposals, never bypassing secrets or content-scanner checks.
 - Edit and Save: one commit (`Edit global AGENTS.md in Mixtape` / `Edit shop AGENTS.md in
   Mixtape`); global saves send via background sync.
 - Changes, each confirmed on its own page (`GET …/{action}`) and made as one change

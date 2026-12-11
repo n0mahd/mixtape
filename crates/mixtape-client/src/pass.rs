@@ -685,6 +685,7 @@ fn make_report(
         missing_requires: mixtape_core::distribution::sanitize_missing_requires(std::mem::take(
             &mut out.missing_requires,
         )),
+        memory_outside: report::outside_memory_summaries(paths, config, state),
     }
 }
 

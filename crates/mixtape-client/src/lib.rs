@@ -34,6 +34,7 @@ pub mod gateway;
 pub mod herdr_overlay;
 pub mod hook_return;
 pub mod http;
+pub mod instruction_return;
 pub mod keep;
 pub mod last;
 pub mod mcp_proxy;

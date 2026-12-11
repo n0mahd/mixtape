@@ -657,11 +657,35 @@ pub struct ProjectNotes {
     pub problem: Option<String>,
 }
 
+/// One note inside a Claude Code memory folder for a repo Mixtape doesn't know as a project.
+#[derive(Clone, Debug)]
+pub struct StrayNote {
+    /// Canonical keep key (`memory:<shown>`).
+    pub key: String,
+    /// Original file name (`MEMORY.md`, `deploy_tips.md`, ...).
+    pub file: String,
+    /// Home-relative display path (`~/.claude/projects/<key>/memory/<file>`).
+    pub shown: String,
+    /// Deterministic Global memory slug (`memory/<slug>.md`).
+    pub slug: Slug,
+    pub state: NoteState,
+    pub kept: bool,
+    pub has_secret: bool,
+    pub blocked: Option<String>,
+}
+
 /// A Claude Code memory folder for a repo Mixtape doesn't know as a project.
 #[derive(Clone, Debug)]
 pub struct StrayNotes {
     /// The folder's own name under `~/.claude/projects`.
     pub key: String,
+    /// Absolute path to `~/.claude/projects/<key>/memory`.
+    pub folder: PathBuf,
+    /// Home-relative path (`~/.claude/projects/<key>/memory`).
+    pub shown: String,
+    /// Individual notes inside this folder.
+    pub items: Vec<StrayNote>,
+    /// Count of non-kept notes (kept for callers displaying a quick total).
     pub notes: usize,
 }
 
@@ -709,6 +733,12 @@ impl Outside {
                 .memory
                 .iter()
                 .flat_map(|p| &p.notes)
+                .filter(|n| n.kept)
+                .count()
+            + self
+                .stray_memory
+                .iter()
+                .flat_map(|s| &s.items)
                 .filter(|n| n.kept)
                 .count()
     }
@@ -1619,12 +1649,150 @@ fn wrapped(ctx: &Ctx, catalog: &Catalog, out: &mut Outside) {
 
 // ---------------------------------------------------------------- memory
 
+/// Extracts a clean, human-readable project label from a mangled Claude Code project folder
+/// name (such as `-home-owner-Projects-alpha`) or a full path containing `.claude/projects/`.
+/// Hyphens can't be told from slashes, so this is a display label, never a filesystem path.
+#[must_use]
+pub fn claude_project_label(raw: &str, home: &Path) -> String {
+    let key = raw
+        .split_once(".claude/projects/")
+        .map_or(raw, |(_, rest)| {
+            rest.split('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw)
+        });
+    for marker in [
+        "-Projects-",
+        "-projects-",
+        "-Code-",
+        "-code-",
+        "-Repos-",
+        "-repos-",
+        "-Workspaces-",
+        "-workspaces-",
+        "-workspace-",
+        "-src-",
+        "-dev-",
+    ] {
+        if let Some((_, rest)) = key.rsplit_once(marker)
+            && !rest.is_empty()
+        {
+            return rest.to_owned();
+        }
+    }
+    let prefix: String = home
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c == '/' || c == '.' { '-' } else { c })
+        .collect();
+    if let Some(rest) = key.strip_prefix(&format!("{prefix}-"))
+        && !rest.is_empty()
+    {
+        return rest.to_owned();
+    }
+    for root in ["-home-", "-Users-"] {
+        if let Some(after_root) = key.strip_prefix(root)
+            && let Some((_, rest)) = after_root.split_once('-')
+            && !rest.is_empty()
+        {
+            return rest.to_owned();
+        }
+    }
+    key.to_owned()
+}
+
+/// Deterministic Global memory slug for a stray note (`<project-label>-<file-stem>`),
+/// bounded to 64 characters and guaranteed to be a valid [`Slug`].
+#[must_use]
+#[allow(clippy::missing_panics_doc)]
+pub fn stray_note_slug(folder_key: &str, file: &str, home: &Path) -> Slug {
+    let label = claude_project_label(folder_key, home);
+    let label_slug = slugify(&label);
+    let stem = file.strip_suffix(".md").unwrap_or(file);
+    let stem_slug = slugify(stem);
+    let combined = match (label_slug, stem_slug) {
+        (Some(l), Some(s)) if s == l || s.starts_with(&format!("{l}-")) => s,
+        (Some(l), Some(s)) => format!("{l}-{s}"),
+        (Some(l), None) => l,
+        (None, Some(s)) => s,
+        (None, None) => "stray-note".to_owned(),
+    };
+    let bounded: String = combined.chars().take(64).collect();
+    let trimmed = bounded.trim_end_matches('-');
+    Slug::new(trimmed)
+        .or_else(|_| Slug::new("stray-note"))
+        .expect("static slug is valid")
+}
+
+/// Reads a single stray Claude Code note from `~/.claude/projects/<folder_key>/memory/<file>`
+/// safely, unconditionally verifying no symlinks exist along `home..=path` and enforcing the
+/// 1 MB regular-file read cap.
+///
+/// # Errors
+/// Returns a plain-English reason if `folder_key` or `file` is invalid, missing, behind a
+/// symlink, or over 1 MB.
+pub fn read_stray_note(home: &Path, folder_key: &str, file: &str) -> Result<Vec<u8>, String> {
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.contains(['/', '\\', ':', '\0'])
+            && !s.chars().any(char::is_control)
+    };
+    if !valid_seg(folder_key) || !valid_seg(file) || !is_md(file) {
+        return Err("That note path isn't valid.".to_owned());
+    }
+    let path = home
+        .join(".claude/projects")
+        .join(folder_key)
+        .join("memory")
+        .join(file);
+    match crate::safe_path::check_no_symlinks_along(home, &path, false) {
+        Ok(true) => {}
+        Ok(false) => return Err("That note is gone.".to_owned()),
+        Err(e) => {
+            if e.to_string().contains("symlink") {
+                return Err(
+                    "That note sits behind a symlink; Mixtape only reads regular files.".to_owned(),
+                );
+            }
+            return Err("That note isn't a regular file.".to_owned());
+        }
+    }
+    crate::safe_path::read_bounded_regular(&path, MAX_NOTE_BYTES).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::FileTooLarge {
+            "That note is larger than 1 MB.".to_owned()
+        } else if e.kind() == std::io::ErrorKind::NotFound {
+            "That note is gone.".to_owned()
+        } else {
+            "That note couldn't be read safely.".to_owned()
+        }
+    })
+}
+
 /// Claude Code's own notes on each of `sources.projects`, in folders that are still real
 /// folders (not Mixtape's link), compared with `sources.knowledge`, as [`scan`] finds
 /// them; `keep` is `[keep]` from `mixtape/placements.toml`. mxtp uses it to return a
 /// machine's notes to the hub (`mixtape-client::memory_return`) without the rest of the scan.
 #[must_use]
 pub fn project_notes(sources: &Sources, keep: &Keep) -> Vec<ProjectNotes> {
+    outside_memory_for_machine(sources, keep, None).0
+}
+
+/// Scans both registered project notes and unregistered stray Claude Code notes on this
+/// machine.
+///
+/// When `machine` is `None` (hub-local scan), checks unqualified `[keep]` entries
+/// (`memory:<shown>`). When `machine` is `Some(m)` (remote client scan), checks ONLY
+/// machine-qualified `[keep]` entries (`memory:<m_lower>:<shown>`) so hub-local keeps never
+/// cross-hide remote machines' files.
+#[must_use]
+pub fn outside_memory_for_machine(
+    sources: &Sources,
+    keep: &Keep,
+    machine: Option<&str>,
+) -> (Vec<ProjectNotes>, Vec<StrayNotes>) {
     let rules = Rules::default();
     let ctx = Ctx {
         sources,
@@ -1634,12 +1802,24 @@ pub fn project_notes(sources: &Sources, keep: &Keep) -> Vec<ProjectNotes> {
         keep: keep.clone(),
     };
     let mut out = Outside::default();
-    memory(&ctx, &mut out);
-    out.memory
+    memory_for_machine(&ctx, &mut out, machine);
+    (out.memory, out.stray_memory)
 }
 
 fn memory(ctx: &Ctx, out: &mut Outside) {
+    memory_for_machine(ctx, out, None);
+}
+
+#[allow(clippy::too_many_lines)]
+fn memory_for_machine(ctx: &Ctx, out: &mut Outside, machine: Option<&str>) {
+    const SECRET_BLOCKED: &str =
+        "Holds what looks like a secret; secrets never go in git. Remove the secret first";
+
     let home = &ctx.sources.home;
+    let is_kept = |shown: &str| match machine {
+        Some(m) => ctx.keep.keeps_remote(KeepKind::Memory, m, shown),
+        None => ctx.kept(KeepKind::Memory, shown),
+    };
     let mut registered = BTreeSet::new();
     for p in &ctx.sources.projects {
         let folder = mixtape_harness::claude_project_memory(home, &p.root);
@@ -1655,6 +1835,10 @@ fn memory(ctx: &Ctx, out: &mut Outside) {
         };
         // A link is mxtp's work: the folder already is the store's.
         if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        // Refuse ancestor symlinks along home..=folder before reading.
+        if !crate::safe_path::check_no_symlinks_along(home, &folder, true).is_ok_and(|ok| ok) {
             continue;
         }
         let shown = ctx.shown(&folder);
@@ -1676,20 +1860,14 @@ fn memory(ctx: &Ctx, out: &mut Outside) {
                         continue;
                     }
                     let at = store.join(file);
-                    let state = match fs::symlink_metadata(&at) {
-                        Err(_) => NoteState::New,
-                        Ok(m) if m.is_file() && m.len() <= MAX_NOTE_BYTES => {
-                            if fs::read(&at).is_ok_and(|b| b == f.bytes) {
-                                NoteState::Same
-                            } else {
-                                NoteState::Differs
-                            }
-                        }
-                        Ok(_) => NoteState::Differs,
+                    let state = match crate::safe_path::read_bounded_regular(&at, MAX_NOTE_BYTES) {
+                        Ok(b) if b == f.bytes => NoteState::Same,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => NoteState::New,
+                        Ok(_) | Err(_) => NoteState::Differs,
                     };
                     let item = format!("{shown}/{file}");
                     notes.push(Note {
-                        kept: ctx.kept(KeepKind::Memory, &item),
+                        kept: is_kept(&item),
                         key: Keep::key(KeepKind::Memory, &item),
                         file: file.to_owned(),
                         state,
@@ -1708,17 +1886,83 @@ fn memory(ctx: &Ctx, out: &mut Outside) {
             problem,
         });
     }
-    for (key, path) in list_dir(&home.join(".claude/projects")) {
+    let projects_root = home.join(".claude/projects");
+    if !crate::safe_path::check_no_symlinks_along(home, &projects_root, true).is_ok_and(|ok| ok) {
+        return;
+    }
+    let global_store = ctx.sources.knowledge.join("memory");
+    for (key, path) in list_dir(&projects_root) {
         let folder = path.join("memory");
-        if registered.contains(&key) || !is_real_dir(&folder) {
+        if registered.contains(&key)
+            || !crate::safe_path::check_no_symlinks_along(home, &folder, true).is_ok_and(|ok| ok)
+        {
             continue;
         }
-        let notes = list_dir(&folder)
-            .iter()
-            .filter(|(n, p)| is_md(n) && fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
-            .count();
-        if notes > 0 {
-            out.stray_memory.push(StrayNotes { key, notes });
+        let shown_folder = ctx.shown(&folder);
+        let mut items = Vec::new();
+        for (file, file_path) in list_dir(&folder) {
+            if file.starts_with('.') || !is_md(&file) {
+                continue;
+            }
+            if !crate::safe_path::check_no_symlinks_along(home, &file_path, false)
+                .is_ok_and(|ok| ok)
+            {
+                continue;
+            }
+            let shown = format!("{shown_folder}/{file}");
+            let kept = is_kept(&shown);
+            let slug = stray_note_slug(&key, &file, home);
+            let (state, has_secret, blocked) =
+                match crate::safe_path::read_bounded_regular(&file_path, MAX_NOTE_BYTES) {
+                    Ok(bytes) => {
+                        let store_at = global_store.join(format!("{slug}.md"));
+                        let state =
+                            match crate::safe_path::read_bounded_regular(&store_at, MAX_NOTE_BYTES)
+                            {
+                                Ok(existing) if existing == bytes => NoteState::Same,
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    NoteState::New
+                                }
+                                Ok(_) | Err(_) => NoteState::Differs,
+                            };
+                        match std::str::from_utf8(&bytes) {
+                            Ok(text) => {
+                                if mixtape_core::catalog::secret::secret_line(text).is_some() {
+                                    (state, true, Some(SECRET_BLOCKED.to_owned()))
+                                } else {
+                                    (state, false, None)
+                                }
+                            }
+                            Err(_) => (state, false, Some("It isn't valid UTF-8 text".to_owned())),
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => (
+                        NoteState::New,
+                        false,
+                        Some("It is larger than 1 MB".to_owned()),
+                    ),
+                    Err(_) => continue,
+                };
+            items.push(StrayNote {
+                key: Keep::key(KeepKind::Memory, &shown),
+                file,
+                shown,
+                slug,
+                state,
+                kept,
+                has_secret,
+                blocked,
+            });
+        }
+        let notes = items.iter().filter(|n| !n.kept).count();
+        if !items.is_empty() {
+            out.stray_memory.push(StrayNotes {
+                key,
+                folder,
+                shown: shown_folder,
+                items,
+                notes,
+            });
         }
     }
 }

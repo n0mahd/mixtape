@@ -54,6 +54,7 @@ pub(crate) fn done_text(code: &str) -> Option<String> {
             }
             "kept" => "It stays outside Mixtape and isn't offered again.",
             "imported" => "Imported into Mixtape.",
+            "instruction-merged" => "Merged into Global AGENTS.md.",
             "hook" => "The next update swaps the hand-made entry for Mixtape's.",
             "hook-manual" => {
                 "Imported into Mixtape. Remove the original file or entry after syncing so it doesn't run twice."
@@ -385,75 +386,72 @@ pub struct NotesGroup {
     pub problem: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct StrayNoteRow {
+    pub key: String,
+    pub file: String,
+    pub slug: String,
+    /// `new`, `same`, `differs`, or `blocked`.
+    pub state: &'static str,
+    pub label: String,
+    pub blocked: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StrayGroup {
+    pub name: String,
+    pub key: String,
+    pub folder: String,
+    pub rows: Vec<StrayNoteRow>,
+    pub new: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteMemoryRow {
+    pub machine: String,
+    pub key: String,
+    /// Machine-qualified key recorded in `[keep]` (`memory:<machine_lower>:<shown>`).
+    pub keep_key: String,
+    pub file: String,
+    pub shown: String,
+    pub scope_label: String,
+    pub project: String,
+    /// `new`, `same`, `differs`, `pending`, or `blocked`.
+    pub state: &'static str,
+    pub note: String,
+    pub has_secret: bool,
+    /// Waiting `Kind::Note` proposal id on the hub, when staged.
+    pub proposal_id: String,
+}
+
 /// The Outside Mixtape part of the Memory page.
 #[derive(Debug, Default)]
 pub struct MemoryOutside {
     pub groups: Vec<NotesGroup>,
-    /// Folders for repos Mixtape doesn't know: a readable name ([`stray_name`]), Claude
-    /// Code's raw folder name (for a title) and how many notes each has.
-    pub stray: Vec<(String, String, usize)>,
-    pub new: usize,
-    /// The project a project-scoped page shows, for Bring all in.
+    /// Unregistered Claude Code project memory folders on the hub (importable into Global).
+    pub stray: Vec<StrayGroup>,
+    /// Outside memory notes reported by paired remote machines (`Report::memory_outside`).
+    pub remote: Vec<RemoteMemoryRow>,
+    /// Total clean importable notes across local project notes, local stray notes, and
+    /// staged non-replacing remote note proposals.
+    pub importable: usize,
+    /// Total outside notes left outside by choice (local + remote).
+    pub kept: usize,
+    /// The project a project-scoped page shows, for Import all.
     pub project: String,
 }
 
 /// Extracts a clean, human-readable project label from a mangled Claude Code project folder
 /// name (such as `-home-owner-Projects-alpha`) or a full path containing `.claude/projects/`.
-/// Hyphens can't be told from slashes, so this is a display label, never a filesystem path.
 #[must_use]
 pub(crate) fn claude_project_label(raw: &str, home: &std::path::Path) -> String {
-    let key = raw
-        .split_once(".claude/projects/")
-        .map_or(raw, |(_, rest)| {
-            rest.split('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(raw)
-        });
-    for marker in [
-        "-Projects-",
-        "-projects-",
-        "-Code-",
-        "-code-",
-        "-Repos-",
-        "-repos-",
-        "-Workspaces-",
-        "-workspaces-",
-        "-workspace-",
-        "-src-",
-        "-dev-",
-    ] {
-        if let Some((_, rest)) = key.rsplit_once(marker)
-            && !rest.is_empty()
-        {
-            return rest.to_owned();
-        }
-    }
-    let prefix: String = home
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c == '/' || c == '.' { '-' } else { c })
-        .collect();
-    if let Some(rest) = key.strip_prefix(&format!("{prefix}-"))
-        && !rest.is_empty()
-    {
-        return rest.to_owned();
-    }
-    for root in ["-home-", "-Users-"] {
-        if let Some(after_root) = key.strip_prefix(root)
-            && let Some((_, rest)) = after_root.split_once('-')
-            && !rest.is_empty()
-        {
-            return rest.to_owned();
-        }
-    }
-    key.to_owned()
+    outside::claude_project_label(raw, home)
 }
 
 /// A readable name for one of Claude Code's per-repo folders.
 #[must_use]
 pub(crate) fn stray_name(key: &str, home: &std::path::Path) -> String {
-    claude_project_label(key, home)
+    outside::claude_project_label(key, home)
 }
 
 #[must_use]
@@ -463,12 +461,14 @@ pub(crate) fn memory_outside(
     home: &std::path::Path,
     pending: &crate::proposal_review::PendingNotes,
 ) -> MemoryOutside {
+    let mut kept_local = 0usize;
     let groups: Vec<NotesGroup> = snap
         .outside
         .memory
         .iter()
         .filter(|p| scope.project().is_none_or(|s| s == &p.project))
         .filter_map(|p| {
+            kept_local += p.notes.iter().filter(|n| n.kept).count();
             let rows: Vec<NoteRow> = p
                 .notes
                 .iter()
@@ -499,25 +499,277 @@ pub(crate) fn memory_outside(
             })
         })
         .collect();
-    MemoryOutside {
-        new: groups.iter().map(|g| g.new).sum(),
-        groups,
-        stray: if scope == &Scope::Global {
-            snap.outside
-                .stray_memory
-                .iter()
-                .filter_map(|s| {
-                    let remaining = s.notes.saturating_sub(pending.stray_count(&s.key));
-                    (remaining > 0).then(|| (stray_name(&s.key, home), s.key.clone(), remaining))
+    let stray: Vec<StrayGroup> = if scope == &Scope::Global {
+        snap.outside
+            .stray_memory
+            .iter()
+            .filter_map(|s| {
+                kept_local += s.items.iter().filter(|n| n.kept).count();
+                let rows: Vec<StrayNoteRow> = s
+                    .items
+                    .iter()
+                    .filter(|n| !n.kept && !pending.contains("", &n.file, &s.shown))
+                    .map(|n| {
+                        let (state, label, blocked) = if let Some(why) = &n.blocked {
+                            ("blocked", String::new(), why.clone())
+                        } else {
+                            match n.state {
+                                NoteState::New => ("new", String::new(), String::new()),
+                                NoteState::Same => ("same", "In Mixtape".to_owned(), String::new()),
+                                NoteState::Differs => (
+                                    "differs",
+                                    "Mixtape's copy differs".to_owned(),
+                                    String::new(),
+                                ),
+                            }
+                        };
+                        StrayNoteRow {
+                            key: n.key.clone(),
+                            file: n.file.clone(),
+                            slug: n.slug.to_string(),
+                            state,
+                            label,
+                            blocked,
+                        }
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    return None;
+                }
+                let new = rows.iter().filter(|r| r.state == "new").count();
+                Some(StrayGroup {
+                    name: stray_name(&s.key, home),
+                    key: s.key.clone(),
+                    folder: s.shown.clone(),
+                    rows,
+                    new,
                 })
-                .collect()
-        } else {
-            Vec::new()
-        },
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let project_new: usize = groups.iter().map(|g| g.new).sum();
+    let stray_new: usize = stray.iter().map(|g| g.new).sum();
+    MemoryOutside {
+        importable: project_new + stray_new,
+        kept: kept_local,
+        groups,
+        stray,
+        remote: Vec::new(),
         project: scope
             .project()
             .map_or_else(String::new, ToString::to_string),
     }
+}
+
+/// Collects remote outside memory notes reported by paired machines other than the hub,
+/// matched against waiting/approved `Kind::Note` proposals and machine-qualified `[keep]`
+/// entries (`memory:<machine_lower>:<shown>`). Returns `(rows, kept_count)`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn remote_memory_rows(
+    s: &AppState,
+    scope: &Scope,
+    keep: &mixtape_core::catalog::Keep,
+) -> (Vec<RemoteMemoryRow>, usize) {
+    use mixtape_core::catalog::{Keep, KeepKind};
+    use mixtape_core::proposal::{Kind as ProposalKind, State as ProposalStage};
+
+    let Some(w) = &s.writer else {
+        return (Vec::new(), 0);
+    };
+    let clients = w.clients.list();
+    let waiting = crate::proposal_review::waiting_notes(s);
+    let mut rows = Vec::new();
+    let mut kept_count = 0usize;
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for client in &clients {
+        if client.machine.eq_ignore_ascii_case(&s.hub) {
+            continue;
+        }
+        let Some(report) = client.report.as_ref() else {
+            continue;
+        };
+        let approved_names: BTreeSet<String> = w
+            .proposals
+            .of_client(&client.id)
+            .into_iter()
+            .filter(|st| st.kind == ProposalKind::Note && st.state == ProposalStage::Approved)
+            .map(|st| st.name)
+            .collect();
+        let machine_lower = client.machine.to_ascii_lowercase();
+        for note in &report.memory_outside {
+            if let Some(filter_proj) = scope.project()
+                && note.project.as_ref() != Some(filter_proj)
+            {
+                continue;
+            }
+            let keep_key = Keep::remote_key(KeepKind::Memory, &client.machine, &note.shown);
+            if keep.items.contains(&keep_key) {
+                kept_count += 1;
+                continue;
+            }
+            if !seen.insert((machine_lower.clone(), note.shown.clone())) {
+                continue;
+            }
+            let matched_proposal = waiting
+                .iter()
+                .find(|p| p.client_id == client.id && p.proposal.found == note.shown)
+                .or_else(|| {
+                    waiting.iter().find(|p| {
+                        p.client_id == client.id
+                            && p.proposal.project == note.project
+                            && p.proposal
+                                .files
+                                .first()
+                                .is_some_and(|f| f.path == note.file)
+                    })
+                });
+            let (dest_rel, expected_name) = if let Some(proj) = &note.project {
+                (
+                    format!("memory/projects/{proj}/{}", note.file),
+                    note.file
+                        .strip_suffix(".md")
+                        .unwrap_or(&note.file)
+                        .to_owned(),
+                )
+            } else {
+                let slug = outside::stray_note_slug(&note.folder_key, &note.file, &s.sources.home);
+                (format!("memory/{slug}.md"), slug.to_string())
+            };
+            let store_bytes = std::fs::symlink_metadata(s.sources.knowledge.join(&dest_rel))
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .and_then(|_| {
+                    mixtape_fs::safe_path::read_bounded_regular(
+                        &s.sources.knowledge.join(&dest_rel),
+                        1024 * 1024,
+                    )
+                    .ok()
+                });
+            if store_bytes.is_some()
+                && matched_proposal.is_none()
+                && approved_names.contains(&expected_name)
+            {
+                continue;
+            }
+            let (state, note_msg, proposal_id) = if note.has_secret || note.blocked.is_some() {
+                let msg = note.blocked.clone().unwrap_or_else(|| {
+                    "Holds what looks like a secret; secrets never go in git. Remove the secret first"
+                        .to_owned()
+                });
+                (
+                    "blocked",
+                    format!("{msg}.").replace("..", "."),
+                    String::new(),
+                )
+            } else if let Some(prop) = matched_proposal {
+                let incoming = prop
+                    .files()
+                    .ok()
+                    .and_then(|f| f.into_iter().next())
+                    .map(|(_, b, _)| b);
+                if let (Some(ours), Some(theirs)) = (store_bytes.as_deref(), incoming.as_deref()) {
+                    if ours == theirs {
+                        continue;
+                    }
+                    (
+                        "differs",
+                        format!(
+                            "Mixtape has another copy at {dest_rel}. Review the proposal from {} above.",
+                            client.machine
+                        ),
+                        prop.id.clone(),
+                    )
+                } else {
+                    (
+                        "new",
+                        format!(
+                            "Staged from {}. Import copies it into {dest_rel} and syncs it to your machines.",
+                            client.machine
+                        ),
+                        prop.id.clone(),
+                    )
+                }
+            } else if store_bytes.is_some() {
+                (
+                    "same",
+                    format!("Mixtape already has a note at {dest_rel}."),
+                    String::new(),
+                )
+            } else {
+                (
+                    "pending",
+                    format!(
+                        "Waiting for {} to stage this note on its next check-in.",
+                        client.machine
+                    ),
+                    String::new(),
+                )
+            };
+            let scope_label = match &note.project {
+                Some(p) => p.to_string(),
+                None if !note.folder_key.is_empty() => format!(
+                    "{} → Global",
+                    claude_project_label(&note.folder_key, &s.sources.home)
+                ),
+                None => "Global".to_owned(),
+            };
+            rows.push(RemoteMemoryRow {
+                machine: client.machine.clone(),
+                key: note.key.clone(),
+                keep_key,
+                file: note.file.clone(),
+                shown: note.shown.clone(),
+                scope_label,
+                project: note
+                    .project
+                    .as_ref()
+                    .map_or_else(String::new, ToString::to_string),
+                state,
+                note: note_msg,
+                has_secret: note.has_secret,
+                proposal_id,
+            });
+        }
+    }
+    rows.sort_by(|a, b| {
+        (
+            a.machine.to_ascii_lowercase(),
+            a.project.as_str(),
+            a.file.as_str(),
+            a.shown.as_str(),
+        )
+            .cmp(&(
+                b.machine.to_ascii_lowercase(),
+                b.project.as_str(),
+                b.file.as_str(),
+                b.shown.as_str(),
+            ))
+    });
+    (rows, kept_count)
+}
+
+/// Full Outside Mixtape view for `/memory`, combining hub-local project notes, hub-local
+/// stray notes, and remote paired machines' reported outside notes.
+#[must_use]
+pub(crate) fn memory_outside_page(
+    s: &AppState,
+    snap: &Snapshot,
+    scope: &Scope,
+    pending: &crate::proposal_review::PendingNotes,
+) -> MemoryOutside {
+    let mut out = memory_outside(snap, scope, &s.sources.home, pending);
+    let (remote, kept_remote) = remote_memory_rows(s, scope, &snap.catalog.placements.keep);
+    let remote_importable = remote
+        .iter()
+        .filter(|r| r.state == "new" && !r.proposal_id.is_empty())
+        .count();
+    out.importable += remote_importable;
+    out.kept += kept_remote;
+    out.remote = remote;
+    out
 }
 
 /// One hook found in a harness's config, on the Hooks page.
@@ -685,6 +937,12 @@ pub(crate) enum Write {
     Delete {
         rel: String,
     },
+    /// Merges `text` into Global `AGENTS.md` under the git lock via `append_section`
+    /// (never overwriting existing Global text; enforces 1 MB cap and secret check).
+    AppendInstruction {
+        source_label: String,
+        text: String,
+    },
     /// An edit of `mixtape/placements.toml`, read and written under the change's lock.
     Placements(PlacementsEdit),
 }
@@ -699,6 +957,7 @@ impl Write {
             | Self::FileMode { rel, .. }
             | Self::Remove { rel }
             | Self::Delete { rel } => rel,
+            Self::AppendInstruction { .. } => "AGENTS.md",
             Self::Placements(_) => mixtape_core::catalog::PLACEMENTS_FILE,
         }
     }
@@ -730,6 +989,38 @@ impl Write {
                     ));
                 }
                 library::remove_tree(root, rel).map_err(fail)
+            }
+            Self::AppendInstruction { source_label, text } => {
+                if let Some(line) = mixtape_core::catalog::secret::secret_line(text) {
+                    return Err(format!(
+                        "{source_label} line {line} looks like a secret; secrets never go in git."
+                    ));
+                }
+                let global_path = root.join("AGENTS.md");
+                let current =
+                    match mixtape_fs::safe_path::check_no_symlinks_along(root, &global_path, false)
+                    {
+                        Ok(true) => {
+                            let raw = mixtape_fs::safe_path::read_bounded_regular(
+                                &global_path,
+                                mixtape_fs::outside_instructions::MAX_BYTES,
+                            )
+                            .map_err(|e| format!("Global AGENTS.md can't be read: {e}."))?;
+                            String::from_utf8(raw)
+                                .map_err(|_| "Global AGENTS.md isn't valid UTF-8.".to_owned())?
+                        }
+                        Ok(false) => String::new(),
+                        Err(e) => return Err(format!("Global AGENTS.md can't be used: {e}.")),
+                    };
+                let joined =
+                    mixtape_harness::instructions::append_section(&current, source_label, text);
+                if joined.len() as u64 > mixtape_fs::outside_instructions::MAX_BYTES {
+                    return Err("Global AGENTS.md would be larger than 1 MB.".to_owned());
+                }
+                if joined == current {
+                    return Ok(());
+                }
+                library::write_file(root, "AGENTS.md", joined.as_bytes()).map_err(fail)
             }
             Self::Placements(edit) => crate::change::rewrite_placements(root, |p| {
                 edit(p);
@@ -778,7 +1069,7 @@ pub(crate) fn to_change(plans: Vec<Plan>) -> (Vec<RepoChange>, Apply) {
     (repos, apply)
 }
 
-fn knowledge(s: &AppState, writes: Vec<Write>, message: String) -> Plan {
+pub(crate) fn knowledge(s: &AppState, writes: Vec<Write>, message: String) -> Plan {
     Plan {
         kind: RepoKind::Knowledge,
         root: s.sources.knowledge.clone(),
@@ -1109,7 +1400,7 @@ fn memory_next(snap: &Snapshot, scope: &str) -> String {
 
 /// The writes that bring `files` of one project's Claude Code notes into the store:
 /// each note byte for byte, and the index recording which machine they came from.
-fn note_writes(
+pub(crate) fn note_writes(
     s: &AppState,
     group: &outside::ProjectNotes,
     files: &[String],
@@ -1228,8 +1519,9 @@ pub(crate) async fn bring_note(
     .await
 }
 
-/// Brings every new note in (one project's, on a project page), as one commit.
-pub(crate) async fn bring_all_notes(
+/// Brings one hub-local stray Claude Code note into Global `memory/<slug>.md`
+/// (`POST /import/stray-note`).
+pub(crate) async fn bring_stray_note(
     State(s): State<AppState>,
     headers: HeaderMap,
     Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
@@ -1238,19 +1530,244 @@ pub(crate) async fn bring_all_notes(
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
     };
+    let found = snap.outside.stray_memory.iter().find_map(|g| {
+        g.items
+            .iter()
+            .find(|n| n.key == f.key && !n.kept)
+            .map(|n| (g, n))
+    });
+    let Some((group, note)) = found else {
+        return refuse(&headers, GONE);
+    };
+    if let Some(why) = &note.blocked {
+        return refuse(&headers, format!("{why}; Mixtape doesn't bring it in."));
+    }
+    let next = with_done("/memory", "imported");
+    match note.state {
+        NoteState::Same => {
+            return change::respond(&s, &headers, &Outcome::Unchanged, &next).await;
+        }
+        NoteState::Differs if f.replace.is_none() => {
+            return refuse(
+                &headers,
+                format!(
+                    "Mixtape already has a Global note memory/{}.md. Use this machine's copy, or keep Mixtape's.",
+                    note.slug
+                ),
+            );
+        }
+        NoteState::New | NoteState::Differs => {}
+    }
+    let bytes = match outside::read_stray_note(&s.sources.home, &group.key, &note.file) {
+        Ok(b) => b,
+        Err(m) => return refuse(&headers, m),
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return refuse(&headers, "That note isn't valid UTF-8 text.");
+    };
+    if let Some(line) = mixtape_core::catalog::secret::secret_line(text) {
+        return refuse(
+            &headers,
+            format!(
+                "{} looks like it holds a secret (line {line}); secrets never go in git.",
+                note.file
+            ),
+        );
+    }
+    let rel = format!("memory/{}.md", note.slug);
+    let label = stray_name(&group.key, &s.sources.home);
+    let message = format!(
+        "Bring Claude Code's note {} ({label}) into Global memory",
+        note.file
+    );
+    commit(
+        &s,
+        &headers,
+        &f.csrf,
+        vec![knowledge(&s, vec![Write::File { rel, bytes }], message)],
+        &next,
+    )
+    .await
+}
+
+/// Brings every clean new note in (local project notes, local stray notes into Global,
+/// plus clean staged non-replacing remote note proposals) as one atomic commit.
+pub(crate) async fn bring_all_notes(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<ItemForm>>,
+) -> Response {
+    let snap = match fresh(&s).await {
+        Ok(snap) => snap,
+        Err(e) => return e.into_response(),
+    };
     let scope = views::resolve_scope(&snap, &f.scope);
     let next = with_done(&memory_next(&snap, &f.scope), "notes");
-    match plan_bring_notes(&s, &snap, &scope, None) {
+    match plan_bring_notes_with_remote(&s, &snap, &scope, None) {
         Err(m) => refuse(&headers, m),
         Ok(None) => change::respond(&s, &headers, &Outcome::Unchanged, &next).await,
-        Ok(Some(plan)) => commit(&s, &headers, &f.csrf, vec![plan], &next).await,
+        Ok(Some((plan, approved_ids))) => {
+            let (repos, apply) = to_change(vec![plan]);
+            match change::commit_change(&s, &headers, &f.csrf, repos, apply).await {
+                Ok(outcome) => {
+                    for id in approved_ids {
+                        let _ = w.proposals.decide(
+                            &id,
+                            mixtape_core::proposal::State::Approved,
+                            "Brought into Mixtape.",
+                            crate::clients::now(),
+                        );
+                    }
+                    s.ui_events.bump();
+                    change::respond(&s, &headers, &outcome, &next).await
+                }
+                Err(e) => e.into_response(&headers),
+            }
+        }
     }
 }
 
-/// Plans bringing Claude Code's new notes into the store as one commit: every new one
-/// (in `scope`'s project when it is one), or only the note whose file or
-/// `<project>/<file>` is `name`. `Ok(None)`: nothing to bring. Shared by the page's Bring
-/// all and the CLI.
+/// Plans bringing all clean new notes (local project notes, local stray notes when Global,
+/// and clean non-replacing remote staged `Kind::Note` proposals) as one Knowledge commit.
+///
+/// Returns `(Plan, approved_proposal_ids)`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn plan_bring_notes_with_remote(
+    s: &AppState,
+    snap: &Snapshot,
+    scope: &Scope,
+    name: Option<&str>,
+) -> Result<Option<(Plan, Vec<String>)>, String> {
+    let pending = crate::proposal_review::pending_notes(s);
+    let mut writes = Vec::new();
+    let mut seen_rels: BTreeSet<String> = BTreeSet::new();
+    let mut approved_ids = Vec::new();
+    let mut count = 0usize;
+
+    for group in &snap.outside.memory {
+        if scope.project().is_some_and(|p| p != &group.project) {
+            continue;
+        }
+        let files: Vec<String> = group
+            .notes
+            .iter()
+            .filter(|n| !n.kept && n.state == NoteState::New)
+            .filter(|n| {
+                name.is_some() || !pending.contains(group.project.as_str(), &n.file, &group.shown)
+            })
+            .filter(|n| {
+                name.is_none_or(|w| {
+                    n.file == w
+                        || n.file.strip_suffix(".md") == Some(w)
+                        || format!("{}/{}", group.project, n.file) == w
+                        || n.key == w
+                })
+            })
+            .map(|n| n.file.clone())
+            .collect();
+        if files.is_empty() {
+            continue;
+        }
+        let group_writes = note_writes(s, group, &files)?;
+        for w in group_writes {
+            seen_rels.insert(w.rel().to_owned());
+            writes.push(w);
+        }
+        count += files.len();
+    }
+
+    if scope == &Scope::Global {
+        for stray in &snap.outside.stray_memory {
+            for note in stray
+                .items
+                .iter()
+                .filter(|n| !n.kept && n.state == NoteState::New && n.blocked.is_none())
+                .filter(|n| name.is_some() || !pending.contains("", &n.file, &stray.shown))
+                .filter(|n| {
+                    name.is_none_or(|w| {
+                        n.key == w
+                            || n.shown == w
+                            || n.file == w
+                            || n.slug.as_str() == w
+                            || format!("{}/{}", stray.key, n.file) == w
+                    })
+                })
+            {
+                let rel = format!("memory/{}.md", note.slug);
+                if !seen_rels.insert(rel.clone()) {
+                    continue;
+                }
+                let bytes = outside::read_stray_note(&s.sources.home, &stray.key, &note.file)?;
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                if mixtape_core::catalog::secret::secret_line(text).is_some() {
+                    continue;
+                }
+                writes.push(Write::File { rel, bytes });
+                count += 1;
+            }
+        }
+    }
+
+    // Also include clean, non-replacing staged remote `Kind::Note` proposals matching scope.
+    let (remote, _) = remote_memory_rows(s, scope, &snap.catalog.placements.keep);
+    if let Some(w) = &s.writer {
+        for r in remote {
+            if r.state != "new" || r.proposal_id.is_empty() {
+                continue;
+            }
+            if name.is_some_and(|n| {
+                r.file != n
+                    && r.key != n
+                    && r.keep_key != n
+                    && r.shown != n
+                    && format!("{}/{}", r.project, r.file) != n
+            }) {
+                continue;
+            }
+            let Some(stored) = w.proposals.get_waiting(&r.proposal_id) else {
+                continue;
+            };
+            if crate::proposals::validate(&stored.proposal).is_err() {
+                continue;
+            }
+            let Ok(files) = stored.files() else {
+                continue;
+            };
+            let Some((file_name, bytes, _)) = files.into_iter().next() else {
+                continue;
+            };
+            let dest = mixtape_core::proposal::destination(&stored.proposal);
+            let rel = if dest.is_empty() {
+                file_name
+            } else {
+                format!("{dest}/{file_name}")
+            };
+            if std::fs::symlink_metadata(s.sources.knowledge.join(&rel)).is_ok()
+                || !seen_rels.insert(rel.clone())
+            {
+                continue;
+            }
+            writes.push(Write::File { rel, bytes });
+            approved_ids.push(stored.id);
+            count += 1;
+        }
+    }
+
+    if writes.is_empty() {
+        return Ok(None);
+    }
+    let message = format!(
+        "Bring {} into Mixtape",
+        plural(count, "Claude Code note", "Claude Code notes")
+    );
+    Ok(Some((knowledge(s, writes, message), approved_ids)))
+}
+
+/// Plans bringing Claude Code's new local project notes into the store as one commit.
 pub(crate) fn plan_bring_notes(
     s: &AppState,
     snap: &Snapshot,
@@ -1294,6 +1811,92 @@ pub(crate) fn plan_bring_notes(
         plural(count, "Claude Code note", "Claude Code notes")
     );
     Ok(Some(knowledge(s, writes, message)))
+}
+
+/// Merges every clean, non-kept local outside instruction file plus every clean waiting
+/// remote `Kind::Instruction` proposal into Global `AGENTS.md` in one atomic commit
+/// (`POST /import/instructions`).
+pub(crate) async fn bring_all_instructions(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<ItemForm>>,
+) -> Response {
+    let snap = match fresh(&s).await {
+        Ok(snap) => snap,
+        Err(e) => return e.into_response(),
+    };
+    let keep = &snap.catalog.placements.keep;
+    let mut writes = Vec::new();
+    let mut approved_ids = Vec::new();
+
+    for item in mixtape_fs::outside_instructions::scan(&s.sources.home, &s.sources.knowledge, keep)
+    {
+        if item.kept || item.already_in_global || item.blocked.is_some() || item.has_secret {
+            continue;
+        }
+        let Ok(own) = mixtape_fs::outside_instructions::read_own_text(&item, &s.sources.knowledge)
+        else {
+            continue;
+        };
+        writes.push(Write::AppendInstruction {
+            source_label: item.shown.clone(),
+            text: own,
+        });
+    }
+
+    let (remote, _) = crate::views::remote_own_rows(&s, keep);
+    for r in remote {
+        if r.state != "new" || r.proposal_id.is_empty() {
+            continue;
+        }
+        let Some(stored) = w.proposals.get_waiting(&r.proposal_id) else {
+            continue;
+        };
+        if crate::proposals::validate(&stored.proposal).is_err() {
+            continue;
+        }
+        let Ok(files) = stored.files() else {
+            continue;
+        };
+        let Some((_, bytes, _)) = files.into_iter().next() else {
+            continue;
+        };
+        let Ok(own) = String::from_utf8(bytes) else {
+            continue;
+        };
+        writes.push(Write::AppendInstruction {
+            source_label: format!("{} on {}", r.shown, r.machine),
+            text: own,
+        });
+        approved_ids.push(stored.id);
+    }
+
+    let next = with_done("/instructions", "instruction-merged");
+    if writes.is_empty() {
+        return change::respond(&s, &headers, &Outcome::Unchanged, &next).await;
+    }
+    let message = format!(
+        "Merge {} into Global AGENTS.md",
+        plural(writes.len(), "instruction file", "instruction files")
+    );
+    let (repos, apply) = to_change(vec![knowledge(&s, writes, message)]);
+    match change::commit_change(&s, &headers, &f.csrf, repos, apply).await {
+        Ok(outcome) => {
+            for id in approved_ids {
+                let _ = w.proposals.decide(
+                    &id,
+                    mixtape_core::proposal::State::Approved,
+                    "Merged into Global AGENTS.md.",
+                    crate::clients::now(),
+                );
+            }
+            s.ui_events.bump();
+            change::respond(&s, &headers, &outcome, &next).await
+        }
+        Err(e) => e.into_response(&headers),
+    }
 }
 
 /// The writes for one hook: `hooks/<name>/hook.toml` and its script.
@@ -1735,6 +2338,8 @@ fn page_of(key: &str) -> &'static str {
         "/hooks"
     } else if key.starts_with("memory:") {
         "/memory"
+    } else if key.starts_with("instruction:") {
+        "/instructions"
     } else if key.starts_with("mcp:") {
         "/mcp"
     } else if key.starts_with("subagent:") {
@@ -1754,6 +2359,63 @@ pub(crate) fn known_key(snap: &Snapshot, key: &str) -> bool {
         || o.memory
             .iter()
             .any(|g| g.notes.iter().any(|n| n.key == key))
+        || o.stray_memory
+            .iter()
+            .any(|g| g.items.iter().any(|n| n.key == key))
+}
+
+/// Whether `key` names a memory note reported outside Mixtape by another paired machine
+/// (`memory:<machine_lower>:<shown>`).
+fn known_remote_memory_key(hub: &str, clients: &[crate::clients::Client], key: &str) -> bool {
+    if key.is_empty() || !key.starts_with("memory:") {
+        return false;
+    }
+    clients.iter().any(|c| {
+        !c.machine.eq_ignore_ascii_case(hub)
+            && c.report.as_ref().is_some_and(|r| {
+                r.memory_outside.iter().any(|m| {
+                    mixtape_core::catalog::Keep::remote_key(
+                        mixtape_core::catalog::KeepKind::Memory,
+                        &c.machine,
+                        &m.shown,
+                    ) == key
+                })
+            })
+    })
+}
+
+/// Whether `key` names an outside home instruction file on this machine or on another
+/// paired machine (`instruction:<shown>` or `instruction:<machine_lower>:<shown>`).
+fn known_instruction_key(s: &AppState, clients: &[crate::clients::Client], key: &str) -> bool {
+    if key.is_empty() || !key.starts_with("instruction:") {
+        return false;
+    }
+    let keep =
+        mixtape_fs::library::read_placements(&s.sources.knowledge).map_or_default(|(p, _)| p.keep);
+    if mixtape_fs::outside_instructions::scan(&s.sources.home, &s.sources.knowledge, &keep)
+        .into_iter()
+        .any(|o| !o.kept && o.key == key)
+    {
+        return true;
+    }
+    let (remote, _) = crate::views::remote_own_rows(s, &keep);
+    if remote.iter().any(|r| r.keep_key == key) {
+        return true;
+    }
+    clients.iter().any(|c| {
+        !c.machine.eq_ignore_ascii_case(&s.hub)
+            && c.report.as_ref().is_some_and(|r| {
+                r.harnesses.iter().any(|h| {
+                    h.instructions_outside.iter().any(|i| {
+                        mixtape_core::catalog::Keep::remote_key(
+                            mixtape_core::catalog::KeepKind::Instruction,
+                            &c.machine,
+                            &i.shown,
+                        ) == key
+                    })
+                })
+            })
+    })
 }
 
 /// Whether `key` names a hook reported outside Mixtape by another paired machine.
@@ -1831,6 +2493,8 @@ pub(crate) async fn keep(
     let clients = w.clients.list();
     if !known_key(&snap, &f.key)
         && !known_remote_hook_key(&s.hub, &clients, &f.key)
+        && !known_remote_memory_key(&s.hub, &clients, &f.key)
+        && !known_instruction_key(&s, &clients, &f.key)
         && !known_mcp_key(&s, &clients, &f.key)
         && !known_subagent_key(&s, &f.key)
     {
@@ -2172,6 +2836,18 @@ mod tests {
         });
         outside.stray_memory.push(StrayNotes {
             key: "-home-me-Projects-beta".to_owned(),
+            folder: PathBuf::from("/home/me/.claude/projects/-home-me-Projects-beta/memory"),
+            shown: "~/.claude/projects/-home-me-Projects-beta/memory".to_owned(),
+            items: vec![outside::StrayNote {
+                key: "memory:~/.claude/projects/-home-me-Projects-beta/memory/MEMORY.md".to_owned(),
+                file: "MEMORY.md".to_owned(),
+                shown: "~/.claude/projects/-home-me-Projects-beta/memory/MEMORY.md".to_owned(),
+                slug: Slug::new("beta-memory").unwrap(),
+                state: NoteState::New,
+                kept: false,
+                has_secret: false,
+                blocked: None,
+            }],
             notes: 1,
         });
         let snap = Snapshot {
@@ -2209,11 +2885,11 @@ mod tests {
             files,
             [("extra.md", ""), ("changed.md", "Mixtape's copy differs")]
         );
-        assert_eq!(view.new, 1);
+        assert_eq!(view.importable, 1);
         assert!(view.stray.is_empty(), "beta's 1 stray note is pending");
 
         // Home's Found::of agrees with Outside Mixtape's count.
         let found = crate::home::Found::of(&snap, &pending);
-        assert_eq!(found.notes, view.new);
+        assert_eq!(found.notes, view.importable);
     }
 }

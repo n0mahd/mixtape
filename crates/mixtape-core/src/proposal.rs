@@ -46,6 +46,8 @@ pub enum Kind {
     Hook,
     /// A memory note: one file, `<name>.md`.
     Note,
+    /// An agent's own home instruction file to merge into Global `AGENTS.md`: one `.md` file.
+    Instruction,
     /// Changed files of things already in Knowledge, by their path there.
     Edit,
 }
@@ -59,6 +61,7 @@ impl Kind {
             Self::Subagent => "subagent",
             Self::Hook => "hook",
             Self::Note => "note",
+            Self::Instruction => "instruction",
             Self::Edit => "edit",
         }
     }
@@ -281,6 +284,20 @@ pub fn check(p: &NewProposal, sizes: &[usize]) -> Result<(), Refused> {
                 })
             }
         }
+        Kind::Instruction => {
+            if p.files.len() == 1
+                && !p.files[0].path.contains('/')
+                && markdown(&p.files[0].path)
+                && !p.files[0].executable
+            {
+                Ok(())
+            } else {
+                Err(Refused::OneFile {
+                    kind: p.kind.word(),
+                    expected: "a single non-executable .md file".to_owned(),
+                })
+            }
+        }
         Kind::Edit => match p.files.iter().find(|f| !editable(&f.path)) {
             Some(f) => Err(Refused::EditOutside(f.path.clone())),
             None => Ok(()),
@@ -300,6 +317,7 @@ pub fn destination(p: &NewProposal) -> String {
         (Kind::Subagent, _) => "agents".to_owned(),
         (Kind::Note, Some(project)) => format!("memory/projects/{project}"),
         (Kind::Note, None) => "memory".to_owned(),
+        (Kind::Instruction, _) => "AGENTS.md".to_owned(),
         (Kind::Edit, _) => String::new(),
     }
 }

@@ -68,8 +68,8 @@ For terminal commands or scripts, after `mxtp login <hub-url>` once (`--json` to
     mxtp skills add ./my-skill            # or: mxtp skills add owner/repo --name pdf
     mxtp skills toggle pdf --agent codex --off    # or: mxtp skills machines pdf --off laptop
     mxtp hooks disable block-force-push   # pause/enable hooks without deleting
-    mxtp memory set deploy-notes --file notes.md
-    mxtp instructions set global --file AGENTS.md
+    mxtp memory set deploy-notes --file notes.md   # also: mxtp memory outside|import|propose
+    mxtp instructions set global --file AGENTS.md  # also: mxtp instructions outside|import|propose
     mxtp mcp secrets set search-api-key   # stdin or hidden prompt; also: mxtp subagents list|outside|import|propose
     mxtp sync status
     mxtp board status [--local] [--json]  # also: mxtp board reply|remote-actions enable|disable

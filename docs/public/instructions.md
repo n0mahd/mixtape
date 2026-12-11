@@ -26,7 +26,7 @@ Your global instructions live at `<knowledge>/AGENTS.md`. On every paired machin
 | **Cursor** | No home file (Cursor User Rules live inside its editor settings, not a markdown file). |
 
 > [!NOTE]
-> If an agent's home instruction file already exists as a regular file you wrote by hand, `mxtp` leaves it untouched and reports it rather than overwriting your work. You can import its contents into Mixtape and then remove or move the local file aside.
+> If an agent's home instruction file already exists as a regular file you wrote by hand, `mxtp` leaves it untouched and reports zero-secret metadata to the hub rather than overwriting your work. Both hub-local and remote paired machines' separate instruction files appear under **Instructions → Agents' own files** (with machine pills, 1-click **Merge into Global**, **Import all**, machine-qualified **Leave it outside**, and collapsible CLI staging hints). Paired machines automatically stage clean files as `Kind::Instruction` proposals — or you can run `mxtp instructions propose` on that machine.
 
 ### Opting an agent out of Global `AGENTS.md`
 
@@ -83,6 +83,14 @@ mxtp instructions set my-project --file ./CLAUDE.md --claude
 mxtp instructions agents global AGENTS.md --off codex
 mxtp instructions agents my-project CLAUDE.md --on codex --off gemini
 mxtp instructions agents my-project CLAUDE.md --clear codex
+
+# Discover and merge outside agent home instruction files across the hub and paired machines
+mxtp instructions outside [--machine laptop] [--json]
+mxtp instructions import codex --machine laptop --dry-run
+mxtp instructions import --all
+
+# On a paired machine: stage local outside instruction files as proposals for the hub
+mxtp instructions propose [--all] [--dry-run] [--json]
 ```
 
-Agents can also call `list_instructions`, `read_instruction`, and `upsert_instruction` on the built-in `mixtape` MCP server.
+Agents can also call `list_instructions`, `read_instruction`, `upsert_instruction`, `list_review_items`, and `bring_in` (for clean hub-local outside instruction files and clean non-flagged instruction proposals) on the built-in `mixtape` MCP server.

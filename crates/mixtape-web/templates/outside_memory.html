@@ -1,21 +1,24 @@
-{# Outside Mixtape part of the Memory page: Claude Code's own per-repo notes (import::memory_outside). #}
-{% if !outside.groups.is_empty() || !outside.stray.is_empty() %}
+{# Outside Mixtape part of the Memory page: local project notes, Global/stray notes, and remote paired machines (import::memory_outside_page). #}
+{% if !outside.groups.is_empty() || !outside.stray.is_empty() || !outside.remote.is_empty() || outside.kept > 0 %}
 <section class="section" id="outside" data-fold="memory-outside">
   <div class="section-head is-collapsible">
     <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
-      <span class="num" aria-hidden="true">§</span><h2>Outside Mixtape</h2><span class="count">{{ outside.new }}</span>
+      <span class="num" aria-hidden="true">§</span><h2>Outside Mixtape</h2><span class="count">{{ outside.importable }}</span>
     </button>
-    {% if page.signed_in && outside.new > 0 %}
+    {% if page.signed_in && outside.importable > 0 %}
     <form class="head-action" method="post" action="/import/notes" data-send-on-save>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="scope" value="{{ outside.project }}">
       <button class="button-plain button-small" type="submit" aria-label="Import all notes">Import all</button>
     </form>
     {% endif %}
-    <details class="info"><summary aria-label="About these notes">i</summary><p>Claude Code keeps these notes beside each project. Once Mixtape has every one, Claude Code's new notes go straight into Mixtape.</p></details>
+    <details class="info"><summary aria-label="About these notes">i</summary><p>Claude Code keeps these notes beside each project. Once Mixtape has every one, Claude Code's new notes go straight into Mixtape. Notes from unregistered repos can be imported straight into Global memory.</p></details>
     <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Outside Mixtape"><span class="chev" aria-hidden="true"></span></button>
   </div>
   <div class="section-body">
+  {% if outside.groups.is_empty() && outside.stray.is_empty() && outside.remote.is_empty() %}
+  <p class="empty">No notes waiting outside Mixtape.{% if outside.kept > 0 %} {{ outside.kept }} left outside by choice.{% endif %}</p>
+  {% else %}
   {% for g in outside.groups %}
   <h3 class="sub-head" title="{{ g.folder }}">{{ g.project }} <span class="muted">· Claude Code</span></h3>
   {% if let Some(p) = g.problem %}<p class="marginalia warn-note">{{ p }}</p>{% endif %}
@@ -49,18 +52,117 @@
   <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="30">Show more ({{ g.rows.len() - 15 }} remaining)</button></div>
   {% endif %}
   {% endfor %}
+
   {% if !outside.stray.is_empty() %}
-  <h3 class="sub-head">Projects Mixtape doesn't know <details class="info"><summary aria-label="How to bring these in">i</summary><p>Add the project to Mixtape to bring these in.</p></details></h3>
-  <ul class="rows"{% if outside.stray.len() > 15 %} data-capped="15"{% endif %}>
-    {% for (name, key, n) in outside.stray %}
-    <li{% if loop.index0 >= 15 %} hidden{% endif %}><div class="row static" title="{{ key }}"><span class="row-main"><span class="row-name mono-name">{{ name }}</span></span><span class="row-meta">{{ n }} {% if *n == 1 %}note{% else %}notes{% endif %}</span></div></li>
+  {% for g in outside.stray %}
+  <h3 class="sub-head" title="{{ g.folder }}">{{ g.name }} <span class="muted">· Global</span></h3>
+  <ul class="rows"{% if g.rows.len() > 15 %} data-capped="15"{% endif %}>
+    {% for n in g.rows %}
+    <li{% if loop.index0 >= 15 %} hidden{% endif %}><div class="row static" data-stray="{{ g.key }}" data-state="{{ n.state }}">
+      <span class="row-main">
+        <span class="row-title-line">
+          <span class="row-name mono-name">{{ n.file }}</span>
+          <span class="badge badge-muted">→ {{ n.slug }}.md</span>
+        </span>
+      </span>
+      {% if n.state == "blocked" %}
+      <span class="row-flag" title="{{ n.blocked }}">{% include "problem_icon.html" %}</span>
+      {% else if !n.label.is_empty() %}
+      <span class="row-kind{% if n.state == "differs" %} warn{% endif %}">{{ n.label }}</span>
+      {% endif %}
+      {% if page.signed_in && n.state != "same" %}
+      {% if n.state != "blocked" %}
+      <form class="inline-form" method="post" action="/import/stray-note" data-send-on-save>
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <input type="hidden" name="key" value="{{ n.key }}">
+        {% if n.state == "differs" %}<input type="hidden" name="replace" value="1">
+        <button class="button-plain button-small" type="submit" aria-label="Use this machine's {{ n.file }} from {{ g.name }}">Use this copy</button>
+        {% else %}
+        <button class="button-ink button-small" type="submit" aria-label="Import {{ n.file }} from {{ g.name }}">Import</button>
+        {% endif %}
+      </form>
+      {% endif %}
+      <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+        <input type="hidden" name="csrf" value="{{ page.csrf }}">
+        <input type="hidden" name="key" value="{{ n.key }}">
+        <input type="hidden" name="scope" value="{{ outside.project }}">
+        <button class="icon-button" type="submit" title="Leave it outside" aria-label="Leave {{ n.file }} outside">×</button>
+      </form>
+      {% endif %}
+    </div></li>
     {% endfor %}
   </ul>
-  {% if outside.stray.len() > 15 %}
-  <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="30">Show more ({{ outside.stray.len() - 15 }} remaining)</button></div>
+  {% if g.rows.len() > 15 %}
+  <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="30">Show more ({{ g.rows.len() - 15 }} remaining)</button></div>
   {% endif %}
+  {% endfor %}
   {% endif %}
-  {% if !page.signed_in && page.can_sign_in && outside.new > 0 %}<p><a class="link-cap" href="/signin?next=/memory">Sign in to import</a></p>{% endif %}
+
+  {% if !outside.remote.is_empty() %}
+  <h3 class="sub-head">On other machines</h3>
+  <ul class="rows">
+    {% for r in outside.remote %}
+    <li>
+      <details class="row" data-state="{{ r.state }}" data-remote="{{ r.machine }}">
+        <summary>
+          <span class="row-main">
+            <span class="row-title-line">
+              <span class="row-name mono-name">{{ r.file }}</span>
+              <span class="badge badge-muted">{{ r.machine }}</span>
+              <span class="badge proposal-scope">{{ r.scope_label }}</span>
+            </span>
+            <span class="row-desc mono">{{ r.shown }}</span>
+          </span>
+          {% if r.state == "differs" %}<span class="row-flag">Differs</span>{% else if r.state == "same" %}<span class="row-flag quiet">In Mixtape</span>{% else if r.state == "blocked" %}{% include "problem_icon.html" %}{% else if r.state == "pending" %}<span class="row-meta">Pending</span>{% endif %}
+          <span class="chev" aria-hidden="true"></span>
+        </summary>
+        <div class="drawer">
+          <dl class="facts">
+            <dt>Machine</dt><dd>{{ r.machine }}</dd>
+            <dt>Scope</dt><dd>{{ r.scope_label }}</dd>
+            <dt>File</dt><dd class="mono">{{ crate::views::breakable(r.shown)|safe }}</dd>
+          </dl>
+          {% if r.state == "blocked" %}
+          <p class="problem-line">{% include "problem_icon.html" %}<span>{{ r.note }}</span></p>
+          {% else if !r.note.is_empty() %}
+          <p class="drawer-note">{{ r.note }}</p>
+          {% if r.state == "pending" %}
+          <details class="cli-disclosure">
+            <summary>Stage now from CLI</summary>
+            <span class="cli-disclosure-body"><code class="mono">mxtp memory propose --all</code></span>
+          </details>
+          {% endif %}
+          {% endif %}
+          {% if page.signed_in %}
+          <div class="row-actions">
+            {% if r.state == "new" && !r.proposal_id.is_empty() %}
+            <form class="inline-form" method="post" action="/proposals/{{ r.proposal_id }}/approve" data-send-on-save>
+              <input type="hidden" name="csrf" value="{{ page.csrf }}">
+              <input type="hidden" name="back" value="/memory">
+              <button class="button-ink button-small" type="submit" aria-label="Import {{ r.file }} from {{ r.machine }}">Import</button>
+            </form>
+            {% else if r.state == "differs" && !r.proposal_id.is_empty() %}
+            <a class="button-ink button-small" href="#from-machines">Review proposal</a>
+            {% endif %}
+            <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+              <input type="hidden" name="csrf" value="{{ page.csrf }}">
+              <input type="hidden" name="key" value="{{ r.keep_key }}">
+              <input type="hidden" name="scope" value="{{ outside.project }}">
+              <button class="button-plain button-small" type="submit">Leave it outside</button>
+            </form>
+          </div>
+          {% else if page.can_sign_in && (r.state == "new" || r.state == "differs" || r.state == "pending") %}
+          <a class="link-cap" href="/signin?next=/memory%23outside">Sign in to import</a>
+          {% endif %}
+        </div>
+      </details>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if outside.kept > 0 %}<p class="marginalia">{{ outside.kept }} more left outside by choice.</p>{% endif %}
+  {% endif %}
+  {% if !page.signed_in && page.can_sign_in && (outside.importable > 0 || !outside.groups.is_empty() || !outside.stray.is_empty() || !outside.remote.is_empty()) %}<p><a class="link-cap" href="/signin?next=/memory%23outside">Sign in to import</a></p>{% endif %}
   </div>
 </section>
 {% endif %}
