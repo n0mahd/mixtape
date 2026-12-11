@@ -918,3 +918,104 @@ async fn skills_page_excludes_claude_non_skill_folders() {
         "Claude synced/ bucket must not appear on /skills"
     );
 }
+
+#[tokio::test]
+async fn agent_and_tool_skills_fold_mixtape_builtins_and_use_calm_provenance_tags() {
+    let hub = hub();
+    // Tool skill installed by Omarchy.
+    write(
+        &hub.home
+            .join(".local/share/omarchy/skills/omarchy-theme/SKILL.md"),
+        "---\ndescription: Omarchy theme helper\n---\n",
+    );
+    symlink(
+        hub.home.join(".local/share/omarchy/skills/omarchy-theme"),
+        hub.home.join(".claude/skills/omarchy-theme"),
+    )
+    .unwrap();
+    // Codex built-in system skill.
+    write(
+        &hub.home.join(".codex/skills/.system/codex-sys/SKILL.md"),
+        "---\ndescription: Codex built-in\n---\n",
+    );
+    // Real errors: broken link and folder with no SKILL.md.
+    symlink(
+        hub.home.join("does-not-exist"),
+        hub.home.join(".claude/skills/broken-one"),
+    )
+    .unwrap();
+    fs::create_dir_all(hub.home.join(".claude/skills/empty-skill")).unwrap();
+
+    let skills_html = get(&hub, "/skills").await;
+    // Zero standalone Built into Mixtape section.
+    assert!(
+        !skills_html.contains(r#"id="mixtape-builtins""#),
+        "standalone Built into Mixtape section must be removed"
+    );
+    assert!(
+        !skills_html.contains("Built into Mixtape"),
+        "Built into Mixtape heading must be removed"
+    );
+
+    let folded = &skills_html[skills_html.find(r#"id="built-in""#).unwrap()..];
+    // Mixtape built-ins folded into Agent & tool skills with calm tag and zero Leave it outside button.
+    assert!(folded.contains(">mixtape<"), "{folded}");
+    assert!(folded.contains(">dream<"), "{folded}");
+    assert!(
+        folded.contains(r#"<span class="badge badge-muted">Installed by Mixtape</span>"#),
+        "{folded}"
+    );
+    // Calm provenance badges for Omarchy & Codex (not red .row-flag, no Leave it outside).
+    assert!(
+        folded.contains(r#"<span class="badge badge-muted">Installed by Omarchy</span>"#),
+        "{folded}"
+    );
+    assert!(
+        folded.contains(r#"<span class="badge badge-muted">Installed by Codex</span>"#),
+        "{folded}"
+    );
+    let row_slice = |name: &str| {
+        let start = folded
+            .find(&format!(">{name}<"))
+            .unwrap_or_else(|| panic!("{name} missing from #built-in"));
+        let before = folded[..start].rfind("<details class=\"row\"").unwrap();
+        let after = start + folded[start..].find("</details>").unwrap();
+        &folded[before..after]
+    };
+    for calm in ["mixtape", "dream", "omarchy-theme", "codex-sys", "same"] {
+        let row = row_slice(calm);
+        assert!(
+            !row.contains("Leave it outside"),
+            "{calm} must NOT show Leave it outside: {row}"
+        );
+        assert!(
+            !row.contains(r#"data-state="blocked""#),
+            "{calm} must NOT have blocked state: {row}"
+        );
+    }
+    // True errors stay red `.row-flag` with `data-state="blocked"` and keep Leave it outside.
+    for (err_name, label) in [
+        ("broken-one", "Broken link"),
+        ("empty-skill", "No SKILL.md"),
+    ] {
+        let row = row_slice(err_name);
+        assert!(row.contains(r#"data-state="blocked""#), "{row}");
+        assert!(
+            row.contains(&format!(r#"<span class="row-flag">{label}</span>"#)),
+            "{row}"
+        );
+        assert!(row.contains("Leave it outside"), "{row}");
+    }
+
+    // `?attention=1` hides `#built-in` / Mixtape built-ins.
+    let attn = get(&hub, "/skills?attention=1").await;
+    assert!(!attn.contains(r#"id="built-in""#), "{attn}");
+
+    // `?q=` matches built-in provenance tags and opens `#built-in` automatically.
+    let search_tag = get(&hub, "/skills?q=omarchy").await;
+    assert!(
+        search_tag.contains(r#"<details class="folded" open>"#),
+        "{search_tag}"
+    );
+    assert!(search_tag.contains(">omarchy-theme<"), "{search_tag}");
+}

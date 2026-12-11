@@ -22,6 +22,14 @@
       </form>
       <p class="toggle-why">When on, clean updates from <span class="mono">{{ r.source.as_deref().unwrap_or("GitHub") }}</span> come in on their own. It stops and asks if you edit the skill or an update adds a script.</p>
       {% endif %}
+      {% if r.has_provenance() %}
+      <dl class="facts drawer-facts">
+        {% if let Some(t) = r.tool_tag %}{% if r.display_source.as_deref() != Some(t.as_str()) %}<dt>Tool</dt><dd class="mono">{{ t }}</dd>{% endif %}{% endif %}
+        {% if let Some(src) = r.display_source %}<dt>Source</dt><dd class="mono">{{ src }}</dd>{% endif %}
+        {% if let Some(a) = r.author %}<dt>Author</dt><dd>{{ a }}</dd>{% endif %}
+        {% if let Some(h) = r.homepage %}<dt>Homepage</dt><dd><a class="link-cap" href="{{ h }}" target="_blank" rel="noopener noreferrer">{{ crate::views::breakable(h)|safe }}</a></dd>{% endif %}
+      </dl>
+      {% endif %}
       <div class="drawer-foot"{% if let Some(p) = place_row %} id="foot-{{ p.dom }}"{% endif %}>
         <span class="mono muted">{% if !r.path.is_empty() %}{{ crate::views::breakable(r.path)|safe }}{% if r.files == 1 %} · 1 more file{% else if r.files > 1 %} · {{ r.files }} more files{% endif %}{% endif %}{% if !r.requires.is_empty() %} · needs {{ r.requires|join(", ") }}{% endif %}{% if r.also_global %} · also global{% endif %}{% if let Some(p) = place_row %}{% if let Some(b) = p.badge %} · used in {{ b|lower }}{% endif %}{% endif %}</span>
         <span class="drawer-links">

@@ -129,6 +129,7 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
             for e in entries {
                 match e {
                     InstalledSkill::FromMixtape { .. } => mixtape.insert(e.name()),
+                    InstalledSkill::BuiltIn { .. } => false,
                     InstalledSkill::Outside { .. } => outside.insert(e.name()),
                     InstalledSkill::Broken { .. } => broken.insert(e.name()),
                 };

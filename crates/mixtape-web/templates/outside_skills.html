@@ -67,23 +67,31 @@
 
 {% if !outside.built_in.is_empty() %}
 <section class="section" id="built-in">
-  <details class="folded">
+  <details class="folded"{% if v.total == 0 || !v.q.is_empty() %} open{% endif %}>
     <summary class="section-head"><span class="num" aria-hidden="true">§</span><h2>Agent &amp; tool skills</h2><span class="count">{{ outside.built_in.len() }}</span><span class="chev" aria-hidden="true"></span></summary>
     <ul class="rows">
       {% for b in outside.built_in %}
-      <li>
-        <details class="row">
+      <li data-filter-text="{{ b.name }} {{ b.source }} {{ b.flag }}">
+        <details class="row" data-state="{{ b.state }}">
           <summary>
             <span class="row-main"><span class="row-name">{{ b.name }}</span></span>
-            {% if !b.flag.is_empty() %}<span class="row-flag{% if b.state != "blocked" %} quiet{% endif %}">{{ b.flag }}</span>{% endif %}
+            {% if !b.flag.is_empty() %}
+              {% if b.state == "mixtape" || b.state == "builtin" || b.state == "tool" %}
+              <span class="badge badge-muted">{{ b.flag }}</span>
+              {% else if b.state == "same" %}
+              <span class="row-flag quiet">{{ b.flag }}</span>
+              {% else %}
+              <span class="row-flag">{{ b.flag }}</span>
+              {% endif %}
+            {% endif %}
             <span class="marks{% if b.all %} all{% endif %}">{% for m in b.marks %}<span class="mark" role="img" aria-label="{{ m.label }}" title="{{ m.label }}">{{ m.icon|safe }}</span>{% endfor %}</span>
             <span class="chev" aria-hidden="true"></span>
           </summary>
           <div class="drawer">
             <p class="drawer-desc"{% if !b.source_title.is_empty() %} title="{{ b.source_title }}"{% endif %}>{{ b.source }}</p>
-            {% if b.state == "same" %}<p class="drawer-note">Mixtape has the same skill; the next update swaps in Mixtape's copy on each machine.</p>{% endif %}
-            {% if b.state.is_empty() %}<span class="mono muted">{{ crate::views::breakable(b.path)|safe }}</span>{% endif %}
-            {% if page.signed_in && b.state == "blocked" %}
+            {% if !b.note.is_empty() %}<p class="drawer-note">{{ b.note }}</p>{% endif %}
+            {% if !b.path.is_empty() %}<span class="mono muted">{{ crate::views::breakable(b.path)|safe }}</span>{% endif %}
+            {% if page.signed_in && b.state == "blocked" && !b.key.is_empty() %}
             <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
               <input type="hidden" name="csrf" value="{{ page.csrf }}">
               <input type="hidden" name="key" value="{{ b.key }}">

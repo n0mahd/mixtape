@@ -16,15 +16,108 @@ use crate::views::{Choice, SkillGroup, SkillRow, SkillSection, Snapshot};
 
 #[derive(Debug, Clone)]
 struct TrackedSource {
-    slug: String,
+    /// Validated GitHub `owner/repo` slug when the record is a GitHub source.
+    github_slug: Option<String>,
+    /// Validated `https://github.com/...` URL when the record is a GitHub source.
     github_url: Option<String>,
+    /// True when the GitHub record came from the writable primary lock (not display-only fallback).
+    primary_github: bool,
+    /// Display attribution for non-GitHub records (`local`, `node_modules`, `well-known`, etc.).
+    display_source: Option<String>,
+}
+
+fn strip_http_scheme(s: &str) -> Option<&str> {
+    if s.as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
+        Some(&s[8..])
+    } else if s
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        Some(&s[7..])
+    } else {
+        None
+    }
+}
+
+/// Extracts a credential-free authority from a URL remainder (`host` or `host:port`),
+/// rejecting `user:pass@` userinfo and non-port `:` segments.
+fn clean_url_authority(rest: &str) -> Option<&str> {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if !authority.starts_with('[')
+        && let Some((host, port)) = authority.split_once(':')
+        && (host.is_empty()
+            || port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || !port.parse::<u16>().is_ok_and(|p| p > 0))
+    {
+        return None;
+    }
+    Some(authority)
+}
+
+/// Formats a non-GitHub `.skill-lock.json` `Record.source` into a crisp, safe display label.
+fn format_lock_source(source: &str, source_type: &str) -> Option<String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let cleaned = match source_type {
+        "well-known" => {
+            let rest = strip_http_scheme(trimmed).unwrap_or(trimmed);
+            clean_url_authority(rest)?
+        }
+        "node_modules" => {
+            if trimmed.starts_with('@')
+                && trimmed.matches('/').count() == 1
+                && !trimmed.contains('\\')
+            {
+                trimmed
+            } else {
+                trimmed
+                    .trim_end_matches('/')
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("")
+            }
+        }
+        "local" => trimmed
+            .trim_end_matches('/')
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(""),
+        _ => {
+            if let Some(rest) = strip_http_scheme(trimmed) {
+                clean_url_authority(rest)?
+            } else if trimmed.contains('/') || trimmed.contains('\\') {
+                trimmed
+                    .trim_end_matches(['/', '\\'])
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("")
+            } else {
+                trimmed
+            }
+        }
+    };
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned.len() > 80 || cleaned == "." || cleaned == ".." {
+        return None;
+    }
+    Some(cleaned.to_owned())
 }
 
 #[derive(Debug, Default)]
 pub struct Index {
-    /// `owner/repo` and validated GitHub URL of Global skills, by name (the CLI's global lock).
+    /// Lock attribution of Global skills, by name (primary lock + `~/.agents/.skill-lock.json` fallback).
     global_sources: HashMap<String, TrackedSource>,
-    /// `owner/repo` and validated GitHub URL of project skills, by project then name (each `skills-lock.json`).
+    /// Lock attribution of project skills, by project then name (each `skills-lock.json`).
     project_sources: HashMap<String, HashMap<String, TrackedSource>>,
     /// Names held in more than one place, with each copy's fingerprint.
     copies: BTreeMap<String, Vec<Copy>>,
@@ -40,41 +133,71 @@ impl Index {
         harnesses: &[HarnessView],
         cache: Option<&mixtape_fs::read_cache::ReadCache>,
     ) -> Self {
-        let read = |path: &Path, kind| {
-            lock::read_lock(path, kind)
-                .ok()
-                .flatten()
-                .map_or_else(HashMap::new, |l| {
-                    l.records
-                        .iter()
-                        .filter_map(|(name, r)| {
-                            let g = r.github()?;
+        let collect_records = |lock_file: Option<lock::LockFile>, primary: bool| {
+            lock_file.map_or_else(HashMap::new, |l| {
+                l.records
+                    .iter()
+                    .filter_map(|(name, r)| {
+                        if let Some(g) = r.github() {
                             let github_url = crate::updates::discover::github_url(
                                 &g.owner,
                                 &g.repo,
                                 g.git_ref.as_deref(),
                                 g.folder.as_deref(),
                             );
-                            Some((
+                            return Some((
                                 name.clone(),
                                 TrackedSource {
-                                    slug: g.slug(),
+                                    github_slug: Some(g.slug()),
                                     github_url,
+                                    primary_github: primary,
+                                    display_source: None,
                                 },
-                            ))
-                        })
-                        .collect()
-                })
+                            ));
+                        }
+                        let display_source = format_lock_source(&r.source, &r.source_type)?;
+                        Some((
+                            name.clone(),
+                            TrackedSource {
+                                github_slug: None,
+                                github_url: None,
+                                primary_github: false,
+                                display_source: Some(display_source),
+                            },
+                        ))
+                    })
+                    .collect()
+            })
         };
+        let mut global_sources = collect_records(
+            lock::read_lock(global_lock, LockKind::Global)
+                .ok()
+                .flatten(),
+            true,
+        );
+        let fallback_lock = lock::global_lock_path(&sources.home, None);
+        if global_lock != fallback_lock {
+            let fallback = lock::read_lock_strict(&sources.home, &fallback_lock, LockKind::Global)
+                .ok()
+                .flatten();
+            for (name, src) in collect_records(fallback, false) {
+                global_sources.entry(name).or_insert(src);
+            }
+        }
         Self {
-            global_sources: read(global_lock, LockKind::Global),
+            global_sources,
             project_sources: sources
                 .projects
                 .iter()
                 .map(|p| {
                     (
                         p.name.to_string(),
-                        read(&lock::project_lock_path(&p.root), LockKind::Project),
+                        collect_records(
+                            lock::read_lock(&lock::project_lock_path(&p.root), LockKind::Project)
+                                .ok()
+                                .flatten(),
+                            true,
+                        ),
                     )
                 })
                 .collect(),
@@ -82,24 +205,38 @@ impl Index {
         }
     }
 
-    /// Where the `skills` CLI installed this skill from, as `owner/repo`.
-    #[must_use]
-    pub fn source(&self, home: &SkillHome, name: &str) -> Option<&str> {
+    fn entry(&self, home: &SkillHome, name: &str) -> Option<&TrackedSource> {
         match home {
             SkillHome::Private | SkillHome::Public => self.global_sources.get(name),
             SkillHome::Project(p) => self.project_sources.get(p.as_str())?.get(name),
         }
-        .map(|t| t.slug.as_str())
+    }
+
+    /// Where the `skills` CLI installed this skill from, as `owner/repo` (updatable primary
+    /// lock GitHub sources only; display-only fallback records are excluded).
+    #[must_use]
+    pub fn source(&self, home: &SkillHome, name: &str) -> Option<&str> {
+        self.entry(home, name)
+            .filter(|t| t.primary_github)
+            .and_then(|t| t.github_slug.as_deref())
+    }
+
+    /// Display-only lock attribution for a skill: GitHub `owner/repo` (from either primary
+    /// or `~/.agents/.skill-lock.json` fallback) or non-GitHub `.skill-lock.json` source
+    /// (`local`, `node_modules`, `well-known`). Never implies update tracking.
+    #[must_use]
+    pub fn display_source(&self, home: &SkillHome, name: &str) -> Option<&str> {
+        let entry = self.entry(home, name)?;
+        entry
+            .github_slug
+            .as_deref()
+            .or(entry.display_source.as_deref())
     }
 
     /// Validated `https://github.com/...` URL for a GitHub-tracked skill, if any.
     #[must_use]
     pub fn github_url(&self, home: &SkillHome, name: &str) -> Option<&str> {
-        match home {
-            SkillHome::Private | SkillHome::Public => self.global_sources.get(name),
-            SkillHome::Project(p) => self.project_sources.get(p.as_str())?.get(name),
-        }
-        .and_then(|t| t.github_url.as_deref())
+        self.entry(home, name)?.github_url.as_deref()
     }
 
     /// For the copy at `shown`: the other copies whose `SKILL.md` differs, as words.
@@ -286,4 +423,111 @@ pub fn destinations(snap: &Snapshot) -> Vec<Choice> {
         disabled: false,
     }));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_lock_source_rejects_url_credentials_and_keeps_clean_hosts() {
+        assert_eq!(
+            format_lock_source("https://skills.example.com/v1/tool", "well-known").as_deref(),
+            Some("skills.example.com")
+        );
+        assert_eq!(
+            format_lock_source("https://skills.example.com:8443/v1", "well-known").as_deref(),
+            Some("skills.example.com:8443")
+        );
+        assert_eq!(
+            format_lock_source("@acme/skills", "node_modules").as_deref(),
+            Some("@acme/skills")
+        );
+        assert_eq!(
+            format_lock_source("/opt/tools/my-local-tool/", "local").as_deref(),
+            Some("my-local-tool")
+        );
+        // Multi-byte UTF-8 straddling byte indices 7 and 8 must never panic.
+        assert_eq!(strip_http_scheme("tools/ü"), None);
+        assert_eq!(strip_http_scheme("/Users/é/skill"), None);
+        assert_eq!(
+            strip_http_scheme("HTTPS://example.com/x"),
+            Some("example.com/x")
+        );
+        assert_eq!(
+            format_lock_source("my-dir/é/skill", "custom").as_deref(),
+            Some("skill")
+        );
+        assert_eq!(
+            format_lock_source("tools/ü", "well-known").as_deref(),
+            Some("tools")
+        );
+        assert_eq!(
+            format_lock_source("/Users/é/skill", "custom").as_deref(),
+            Some("skill")
+        );
+        for (source, source_type) in [
+            ("https://user:pass@skills.example.com/v1", "well-known"),
+            ("https://token@skills.example.com/v1", "well-known"),
+            ("user:pass@skills.example.com/v1", "well-known"),
+            ("HTTPS://user:secret@gitlab.example.com/org/repo", "gitlab"),
+            ("http://user:pass@internal.example.com/pkg", "custom"),
+            ("https://user:secret/path", "well-known"),
+            ("https://skills.example.com:0/v1", "well-known"),
+            ("https://skills.example.com:99999/v1", "well-known"),
+        ] {
+            assert_eq!(
+                format_lock_source(source, source_type),
+                None,
+                "should reject credentialed/invalid authority {source:?} ({source_type})"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_lock_ignores_symlinked_file_and_symlinked_agents_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let knowledge = tmp.path().join("knowledge");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&knowledge).unwrap();
+        let primary_lock = tmp.path().join("state/skills/.skill-lock.json");
+        let outside_lock = tmp.path().join("outside-lock.json");
+        let lock_json = r#"{
+            "version": 3,
+            "skills": {
+                "leaked": {
+                    "source": "acme/leaked-repo",
+                    "sourceType": "github"
+                }
+            }
+        }"#;
+        std::fs::write(&outside_lock, lock_json).unwrap();
+
+        let sources = Sources {
+            home: home.clone(),
+            knowledge,
+            public_skills: None,
+            projects: Vec::new(),
+        };
+        let catalog = Catalog::default();
+
+        // Case 1: symlinked `~/.agents/.skill-lock.json` is ignored.
+        let agents_dir = home.join(".agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_lock, agents_dir.join(".skill-lock.json")).unwrap();
+        let idx = Index::read(&sources, &primary_lock, &catalog, &[], None);
+        assert_eq!(idx.source(&SkillHome::Private, "leaked"), None);
+        assert_eq!(idx.display_source(&SkillHome::Private, "leaked"), None);
+
+        // Case 2: symlinked `~/.agents/` directory is ignored.
+        let outside_agents = tmp.path().join("outside-agents");
+        std::fs::create_dir_all(&outside_agents).unwrap();
+        std::fs::write(outside_agents.join(".skill-lock.json"), lock_json).unwrap();
+        std::fs::remove_dir_all(&agents_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_agents, &agents_dir).unwrap();
+        let idx = Index::read(&sources, &primary_lock, &catalog, &[], None);
+        assert_eq!(idx.source(&SkillHome::Private, "leaked"), None);
+        assert_eq!(idx.display_source(&SkillHome::Private, "leaked"), None);
+    }
 }

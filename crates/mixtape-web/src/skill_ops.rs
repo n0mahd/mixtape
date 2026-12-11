@@ -312,13 +312,20 @@ pub(crate) fn check_description(text: &str) -> Result<String, String> {
 }
 
 /// Where `name` is already used by a skill folder any agent reads, if anywhere.
+/// Mixtape's own read-only built-in skill links (`InstalledSkill::BuiltIn`) are ignored so
+/// the owner can create or duplicate a Global skill with the same name to override them.
 pub(crate) fn name_taken(snap: &Snapshot, name: &str) -> Option<String> {
     if let Some(s) = snap.catalog.skills.iter().find(|s| s.name.as_str() == name) {
         return Some(s.path.trim_end_matches("/SKILL.md").to_owned());
     }
     for h in &snap.harnesses {
         for d in &h.skill_dirs {
-            if d.entries.iter().any(|e| e.name() == name) {
+            if d.entries.iter().any(|e| {
+                !matches!(
+                    e,
+                    mixtape_core::distribution::InstalledSkill::BuiltIn { .. }
+                ) && e.name() == name
+            }) {
                 return Some(format!("{}/{name}", d.path));
             }
         }
@@ -1217,6 +1224,48 @@ mod tests {
     fn names_read_as_a_list() {
         assert_eq!(list_names(&["a"]), "a");
         assert_eq!(list_names(&["a", "b", "c", "d"]), "a, b and 2 more");
+    }
+
+    #[test]
+    fn name_taken_ignores_mixtape_builtin_links_so_global_override_succeeds() {
+        use mixtape_core::catalog::Catalog;
+        use mixtape_core::distribution::{HarnessView, InstalledSkill, SkillDir};
+        use mixtape_core::kernel::HarnessKind;
+        use mixtape_fs::outside::Outside;
+
+        let snap = Snapshot {
+            catalog: std::sync::Arc::new(Catalog::default()),
+            harnesses: vec![HarnessView {
+                kind: HarnessKind::ClaudeCode,
+                present: true,
+                skill_dirs: vec![SkillDir {
+                    path: "~/.claude/skills".to_owned(),
+                    exists: true,
+                    entries: vec![
+                        InstalledSkill::BuiltIn {
+                            name: Slug::new("mixtape").unwrap(),
+                        },
+                        InstalledSkill::Outside {
+                            name: "handmade".to_owned(),
+                            detail: "its own folder".to_owned(),
+                        },
+                    ],
+                }],
+                instructions: Vec::new(),
+                hook_config: None,
+                hooks: Vec::new(),
+            }],
+            projects: Vec::new(),
+            library: crate::library::Index::default(),
+            outside: Outside::default(),
+            delivered: true,
+            dismissed_flags: BTreeSet::new(),
+        };
+        assert_eq!(name_taken(&snap, "mixtape"), None);
+        assert_eq!(
+            name_taken(&snap, "handmade").as_deref(),
+            Some("~/.claude/skills/handmade")
+        );
     }
 
     #[test]

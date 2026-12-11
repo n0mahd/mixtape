@@ -261,6 +261,30 @@ impl OutsideSkill {
         !self.kept && self.blocked().is_none() && self.clash.as_ref().is_none_or(|c| !c.same)
     }
 
+    /// Whether this entry is installed by an external tool (never imported, never an error).
+    #[must_use]
+    pub const fn is_tool(&self) -> bool {
+        matches!(self.origin, Origin::Tool { .. })
+    }
+
+    /// Calm provenance label for a tool-installed skill (`"Installed by Omarchy"`,
+    /// `"Installed by Homebrew"`, `"Installed by <tool>"`, or `"Installed by a tool"`).
+    #[must_use]
+    pub fn tool_label(&self) -> Option<String> {
+        match &self.origin {
+            Origin::Tool { tool: Some(t), .. } => {
+                let formatted = format_tool_name(t);
+                if formatted.is_empty() {
+                    Some("Installed by a tool".to_owned())
+                } else {
+                    Some(format!("Installed by {formatted}"))
+                }
+            }
+            Origin::Tool { tool: None, .. } => Some("Installed by a tool".to_owned()),
+            _ => None,
+        }
+    }
+
     /// Why it can't be brought in as it is, or None when it can.
     #[must_use]
     pub fn blocked(&self) -> Option<String> {
@@ -281,14 +305,66 @@ impl OutsideSkill {
     }
 }
 
+/// Deterministic display formatting for external tool names shown on provenance badges.
+#[must_use]
+pub fn format_tool_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "omarchy" => "Omarchy".to_owned(),
+        "homebrew" | "brew" => "Homebrew".to_owned(),
+        "nix" => "Nix".to_owned(),
+        "mixtape" => "Mixtape".to_owned(),
+        "codex" => "Codex".to_owned(),
+        "claude" => "Claude".to_owned(),
+        "cua" => "Cua".to_owned(),
+        _ => {
+            if trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+                let mut chars = trimmed.chars();
+                let Some(first) = chars.next() else {
+                    return String::new();
+                };
+                let mut out = String::with_capacity(trimmed.len());
+                out.push(first.to_ascii_uppercase());
+                for ch in chars {
+                    out.push(ch.to_ascii_lowercase());
+                }
+                out
+            } else {
+                trimmed.to_owned()
+            }
+        }
+    }
+}
+
 /// A skill that came with an agent or a plugin. Listed, never moved or imported.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuiltIn {
     pub agent: HarnessKind,
     /// As the agent names it: `<plugin>:<folder>` for a Claude Code plugin.
     pub name: String,
+    /// Plugin name when this skill came from an installed agent plugin.
+    pub plugin: Option<String>,
     pub source: String,
     pub path: String,
+}
+
+impl BuiltIn {
+    /// Calm provenance label for UI badges (`"Installed by Codex"`, `"Plugin: <name>"`, etc.).
+    #[must_use]
+    pub fn provenance_label(&self) -> String {
+        if let Some(plugin) = &self.plugin {
+            return format!("Plugin: {plugin}");
+        }
+        if self.agent == HarnessKind::ClaudeCode
+            && self.source.to_ascii_lowercase().contains("plugin")
+        {
+            return "Claude Code plugin".to_owned();
+        }
+        format!("Installed by {}", self.agent.display_name())
+    }
 }
 
 // ---------------------------------------------------------------- projects (Tidy up)
@@ -1128,6 +1204,7 @@ fn built_in_entry(ctx: &Ctx, name: &str, real: &Path, out: &mut Outside) {
     let item = BuiltIn {
         agent,
         name: name.to_owned(),
+        plugin: None,
         source,
         path: ctx.shown(real),
     };
@@ -1146,6 +1223,7 @@ fn built_in(ctx: &Ctx, out: &mut Outside) {
             out.built_in.push(BuiltIn {
                 agent: HarnessKind::Codex,
                 name,
+                plugin: None,
                 source: "Codex's own".to_owned(),
                 path: ctx.shown(&path),
             });
@@ -1206,6 +1284,7 @@ fn built_in(ctx: &Ctx, out: &mut Outside) {
                 let item = BuiltIn {
                     agent: HarnessKind::ClaudeCode,
                     name: format!("{plugin}:{name}"),
+                    plugin: Some(plugin.to_owned()),
                     source: match &project {
                         Some(p) => format!("Claude Code plugin {plugin}, in {p}"),
                         None => format!("Claude Code plugin {plugin}"),

@@ -546,7 +546,11 @@ impl AppState {
 
     /// Starts the store watcher, once, from inside the runtime.
     fn watch(&self) {
-        let extra = vec![self.updates.global_lock().to_path_buf()];
+        let mut extra = vec![self.updates.global_lock().to_path_buf()];
+        let fallback = mixtape_fs::lock::global_lock_path(&self.sources.home, None);
+        if fallback != extra[0] {
+            extra.push(fallback);
+        }
         self.slices.watch(&self.sources, extra);
     }
 
@@ -1771,13 +1775,19 @@ async fn skills(
         .map_or_else(Vec::new, |w| w.clients.list());
     views::annotate_skill_skips(&mut v, &clients, &s.hub);
     let mut page = s.page_scoped(&headers, "/skills", "Skills", &snap, &scope, true);
-    page.totals = if v.total == 0 && !v.builtins.is_empty() {
-        views::plural(v.builtins.len(), "built-in skill", "built-in skills")
+    let artifacts_active = artifacts::active(&s).is_some();
+    let outside =
+        import::skills_outside(&snap, &scope, &q.q, q.attention.is_some(), artifacts_active);
+    page.totals = if v.total == 0 && outside.show && outside.mixtape_builtins > 0 {
+        views::plural(
+            outside.mixtape_builtins,
+            "built-in skill",
+            "built-in skills",
+        )
     } else {
         views::plural(v.total, "skill", "skills")
     };
     q.apply(&mut page, &s);
-    let outside = import::skills_outside(&snap, &scope, &q.q);
     let place_scope = scope.as_scope();
     let place = skills_place::list(&s, &snap, &place_scope, &page, &q.open)
         .with_eager(open.map_or_else(Vec::new, |o| o.0.0));
@@ -1894,7 +1904,7 @@ async fn skill_detail(
         .then(|| format!("/skills/{home}/{name}/edit"));
     let files = library_pages::file_tree(&snap, &home, &name, page.signed_in);
     let p = skills_place::detail(&s, &snap, skill, &scope, &page);
-    // Only a skill installed from GitHub has anything to check.
+    // Only a skill installed from GitHub in the primary lock has anything to check.
     let update_href = (s.writer.is_some()
         && snap
             .library

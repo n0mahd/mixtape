@@ -247,6 +247,38 @@ async fn bad_or_taken_names_are_refused_and_nothing_changes() {
 }
 
 #[tokio::test]
+async fn creating_a_global_override_for_a_builtin_skill_succeeds() {
+    let hub = hub();
+    // Simulate mxtp having placed the read-only built-in `mixtape` skill symlink in Claude Code.
+    let builtin_dir = hub.home.join(".local/share/mixtape/builtin-skills/mixtape");
+    write(
+        &builtin_dir.join("SKILL.md"),
+        "---\nname: mixtape\ndescription: Built-in Mixtape skill\n---\n",
+    );
+    let claude_skills = hub.home.join(".claude/skills");
+    fs::create_dir_all(&claude_skills).unwrap();
+    std::os::unix::fs::symlink(&builtin_dir, claude_skills.join("mixtape")).unwrap();
+
+    let got = post(
+        &hub,
+        "/skills/new",
+        &[
+            ("name", "mixtape"),
+            ("description", "Custom Global override for mixtape"),
+            ("where", "global"),
+        ],
+    )
+    .await;
+    assert_eq!(got.status, StatusCode::SEE_OTHER, "{}", got.body);
+    assert!(
+        got.location.starts_with("/skills/private/mixtape?saved="),
+        "{}",
+        got.location
+    );
+    assert!(hub.knowledge.join("skills/mixtape/SKILL.md").is_file());
+}
+
+#[tokio::test]
 async fn deleting_asks_first_then_removes_folder_and_entry_in_one_commit() {
     let hub = hub();
     let before = commits(&hub.knowledge);

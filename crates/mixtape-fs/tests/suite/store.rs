@@ -1102,3 +1102,78 @@ fn scan_harnesses_recognizes_mxtp_source_copies_as_from_mixtape() {
     assert_eq!(outside, vec!["custom-skill"]);
     assert_eq!(cc.instructions[0].link, InstructionLink::Linked);
 }
+
+#[test]
+fn skill_frontmatter_parses_metadata_and_merges_openclaw_bins() {
+    let (_tmp, sources) = fixture();
+    let k = &sources.knowledge;
+    write(
+        &k.join("skills/openclaw-tool/SKILL.md"),
+        "---\nname: openclaw-tool\ndescription: Drive iOS builds: fast\nrequires: [ardia]\nmetadata:\n  author: n0mahd\n  source: openclaw-local\n  openclaw:\n    homepage: https://docs.mxtp.dev/skills/\n    requires:\n      bins:\n        - ardia\n        - xcodebuild\n---\n# OpenClaw Tool\n",
+    );
+    write(
+        &k.join("skills/unsafe-home/SKILL.md"),
+        "---\nname: unsafe-home\ndescription: Bad URL\nhomepage: javascript:alert(1)\nmetadata:\n  homepage: http://insecure.example.com\n---\n# Unsafe\n",
+    );
+    write(
+        &k.join("skills/weird-meta/SKILL.md"),
+        "---\nname: weird-meta\ndescription: Still loads\nauthor: 42\nmetadata: not-a-map\n---\n# Weird\n",
+    );
+    let catalog = load_catalog(&sources);
+    let find = |n: &str| {
+        catalog
+            .skills
+            .iter()
+            .find(|s| s.name.as_str() == n)
+            .unwrap_or_else(|| panic!("{n} missing: {:?}", catalog.problems))
+    };
+    let oc = find("openclaw-tool");
+    assert_eq!(oc.author.as_deref(), Some("n0mahd"));
+    assert_eq!(oc.source.as_deref(), Some("openclaw-local"));
+    assert_eq!(
+        oc.homepage.as_deref(),
+        Some("https://docs.mxtp.dev/skills/")
+    );
+    assert_eq!(oc.requires, vec!["ardia", "xcodebuild"]);
+
+    let unsafe_home = find("unsafe-home");
+    assert_eq!(unsafe_home.homepage, None);
+
+    let weird = find("weird-meta");
+    assert_eq!(weird.description, "Still loads");
+    assert_eq!(weird.author, None);
+    assert_eq!(weird.homepage, None);
+}
+
+#[test]
+fn scan_harnesses_tracks_builtin_skill_links_separately_from_owner_and_outside_skills() {
+    let (_tmp, sources) = fixture();
+    let home = &sources.home;
+    let builtin_mixtape = home.join(".local/share/mixtape/builtin-skills/mixtape");
+    write(
+        &builtin_mixtape.join("SKILL.md"),
+        "---\nname: mixtape\ndescription: Built-in\n---\n",
+    );
+    fs::create_dir_all(home.join(".claude/skills")).unwrap();
+    symlink(&builtin_mixtape, home.join(".claude/skills/mixtape")).unwrap();
+
+    let views = scan_harnesses(&sources);
+    let cc = views
+        .iter()
+        .find(|v| v.kind == HarnessKind::ClaudeCode)
+        .unwrap();
+    assert!(cc.sees("mixtape"));
+    let entries: Vec<&InstalledSkill> = cc.skill_dirs.iter().flat_map(|d| &d.entries).collect();
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e, InstalledSkill::BuiltIn { name } if name.as_str() == "mixtape")),
+        "expected InstalledSkill::BuiltIn for mixtape, got {entries:?}"
+    );
+    assert!(
+        entries.iter().all(
+            |e| !matches!(e, InstalledSkill::FromMixtape { name, .. } if name.as_str() == "mixtape")
+        ),
+        "built-in mixtape must not count as FromMixtape"
+    );
+}

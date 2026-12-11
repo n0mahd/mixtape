@@ -483,6 +483,38 @@ pub fn read_lock(path: &Path, kind: LockKind) -> Result<Option<LockFile>, LockEr
     parse_lock(&text, path, kind).map(Some)
 }
 
+/// Reads a lock file strictly anchored inside `anchor`: verifies no component along
+/// `anchor..=path` is a symlink or wrong file type, opens with `O_NOFOLLOW | O_NONBLOCK`
+/// (FIFO-safe), verifies a regular file with matching `(dev, ino)` and size at most
+/// [`MAX_LOCK_BYTES`], and parses it. Returns `Ok(None)` when `anchor`, an intermediate
+/// directory, or the file does not exist.
+///
+/// # Errors
+/// Symlink, path escape, non-regular file, oversized file, invalid UTF-8/JSON, old version,
+/// or I/O failure.
+pub fn read_lock_strict(
+    anchor: &Path,
+    path: &Path,
+    kind: LockKind,
+) -> Result<Option<LockFile>, LockError> {
+    match crate::safe_path::check_no_symlinks_along(anchor, path, false) {
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Err(LockError::Link),
+        Err(e) => return Err(LockError::Io(e.to_string())),
+    }
+    let bytes = match crate::safe_path::read_bounded_regular(path, MAX_LOCK_BYTES) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => return Err(LockError::TooBig),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Err(LockError::Link),
+        Err(e) => return Err(LockError::Io(e.to_string())),
+    };
+    let text =
+        String::from_utf8(bytes).map_err(|e| LockError::Invalid(format!("not UTF-8: {e}")))?;
+    parse_lock(&text, path, kind).map(Some)
+}
+
 /// Reads a lock file, or returns a fresh empty lock of `kind` when the file does not exist
 /// yet. Existing corrupt, too-big, symlinked (for project) or older-version locks still
 /// return `Err` so Mixtape never overwrites a file it couldn't read.
@@ -1753,5 +1785,72 @@ mod tests {
         std::fs::create_dir(outside.join("skills")).unwrap();
         assert_refused_link("sym_ancestor_real_child", &nested_under_link);
         assert!(!outside.join("skills/.skill-lock.json").exists());
+    }
+
+    #[test]
+    fn read_lock_strict_refuses_symlinks_fifos_and_oversized_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let agents = home.join(".agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let valid_json = "{\"version\":3,\"skills\":{\"demo\":{\"source\":\"acme/demo\",\"sourceType\":\"github\"}},\"dismissed\":{}}";
+
+        // Missing file returns Ok(None).
+        let lock_path = agents.join(".skill-lock.json");
+        assert!(
+            read_lock_strict(&home, &lock_path, LockKind::Global)
+                .unwrap()
+                .is_none()
+        );
+
+        // Regular valid file parses.
+        std::fs::write(&lock_path, valid_json).unwrap();
+        let parsed = read_lock_strict(&home, &lock_path, LockKind::Global)
+            .unwrap()
+            .expect("valid regular lock");
+        assert!(parsed.records.contains_key("demo"));
+
+        // Oversized regular file is refused.
+        let oversized = vec![b' '; usize::try_from(MAX_LOCK_BYTES).unwrap() + 1];
+        std::fs::write(&lock_path, oversized).unwrap();
+        assert_eq!(
+            read_lock_strict(&home, &lock_path, LockKind::Global).unwrap_err(),
+            LockError::TooBig
+        );
+
+        // Symlinked lock file is refused.
+        let outside_lock = tmp.path().join("outside-lock.json");
+        std::fs::write(&outside_lock, valid_json).unwrap();
+        std::fs::remove_file(&lock_path).unwrap();
+        std::os::unix::fs::symlink(&outside_lock, &lock_path).unwrap();
+        assert_eq!(
+            read_lock_strict(&home, &lock_path, LockKind::Global).unwrap_err(),
+            LockError::Link
+        );
+
+        // FIFO is refused without blocking.
+        std::fs::remove_file(&lock_path).unwrap();
+        if std::process::Command::new("mkfifo")
+            .arg(&lock_path)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert_eq!(
+                read_lock_strict(&home, &lock_path, LockKind::Global).unwrap_err(),
+                LockError::Link
+            );
+            std::fs::remove_file(&lock_path).unwrap();
+        }
+
+        // Symlinked `.agents/` directory is refused.
+        let outside_agents = tmp.path().join("outside-agents");
+        std::fs::create_dir_all(&outside_agents).unwrap();
+        std::fs::write(outside_agents.join(".skill-lock.json"), valid_json).unwrap();
+        std::fs::remove_dir_all(&agents).unwrap();
+        std::os::unix::fs::symlink(&outside_agents, &agents).unwrap();
+        assert_eq!(
+            read_lock_strict(&home, &lock_path, LockKind::Global).unwrap_err(),
+            LockError::Link
+        );
     }
 }

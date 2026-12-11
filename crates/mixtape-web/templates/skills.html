@@ -62,7 +62,7 @@
     <div class="section-body">
     {% if let Some(n) = s.notice %}<p class="marginalia">{{ n }}</p>{% endif %}
     {% if s.shown() == 0 %}
-    <p class="empty">{% if v.attention %}Nothing here needs attention.{% else if v.q.is_empty() %}{% if s.id == "global" && !v.builtins.is_empty() %}No custom skills yet. Built-in Mixtape skills below sync automatically.{% else %}None here.{% endif %}{% else %}No skill here matches.{% endif %}</p>
+    <p class="empty">{% if v.attention %}Nothing here needs attention.{% else if v.q.is_empty() %}{% if s.id == "global" && outside.mixtape_builtins > 0 %}No custom skills yet. Mixtape's built-in skills are listed in Agent &amp; tool skills below and sync automatically.{% else %}None here.{% endif %}{% else %}No skill here matches.{% endif %}</p>
     {% else %}
     {% if !s.rows.is_empty() %}
     <ul class="rows">
@@ -110,30 +110,6 @@
   </section>
   {% endfor %}
   {% include "outside_skills.html" %}
-  {% if !v.builtins.is_empty() %}
-  <section class="section" id="mixtape-builtins" data-fold="skills-builtins">
-    <div class="section-head is-collapsible">
-      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
-        <span class="num" aria-hidden="true">§</span><h2>Built into Mixtape</h2><span class="count">{{ v.builtins.len() }}</span>
-      </button>
-      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Built into Mixtape"><span class="chev" aria-hidden="true"></span></button>
-    </div>
-    <div class="section-body">
-      <ul class="rows">
-        {% for b in v.builtins %}
-        <li>
-          <div class="row static">
-            <span class="row-main">
-              <span class="row-title-line"><span class="row-name">{{ b.name }}</span><span class="badge badge-muted">Built-in</span></span>
-              <span class="builtin-desc">{{ b.description }}</span>
-            </span>
-          </div>
-        </li>
-        {% endfor %}
-      </ul>
-    </div>
-  </section>
-  {% endif %}
 </div>
 {% if page.signed_in %}<p class="sr" id="check-why">Checking asks GitHub once per source, without signing in.</p>{% endif %}
 {% endblock %}
