@@ -324,9 +324,76 @@ impl Shared {
 
 type Handles = Arc<Shared>;
 
+const TRAY_ID_STATUS: &str = "status";
+const TRAY_ID_OPEN: &str = "open";
+const TRAY_ID_HOME: &str = "home";
+const TRAY_ID_RELOAD: &str = "reload";
+const TRAY_ID_MACHINE: &str = "machine";
+const TRAY_ID_HUB: &str = "hub";
+const TRAY_ID_SYNC: &str = "sync";
+const TRAY_ID_QUIT: &str = "quit";
+
+/// Pure enabled/label state for the dynamic tray menu items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrayMenuState {
+    pub hub_actions_enabled: bool,
+    pub hub_browser_enabled: bool,
+    pub sync_enabled: bool,
+    pub sync_label: &'static str,
+}
+
+impl TrayMenuState {
+    #[must_use]
+    pub const fn home_enabled(self) -> bool {
+        self.hub_actions_enabled
+    }
+
+    #[must_use]
+    pub const fn reload_enabled(self) -> bool {
+        self.hub_actions_enabled
+    }
+}
+
+/// Computes the dynamic tray item states from pairing and sync flags without any I/O.
+#[must_use]
+pub(crate) const fn compute_tray_menu_state(
+    paired: bool,
+    has_hub_origin: bool,
+    syncing: bool,
+) -> TrayMenuState {
+    TrayMenuState {
+        hub_actions_enabled: paired,
+        hub_browser_enabled: has_hub_origin,
+        sync_enabled: paired && !syncing,
+        sync_label: if syncing { "Syncing…" } else { "Sync now" },
+    }
+}
+
+/// Pure routing decision for `open <path>` from startup argv or the single-instance control socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenPathAction<'a> {
+    ThisMachine,
+    ShowOrRecoverDefault,
+    NavigatePath(&'a str),
+}
+
+/// Decides how [`open_hub_path_or_default`] should route a validated relative hub `path`.
+#[must_use]
+pub(crate) fn plan_open_hub_path(path: &str) -> OpenPathAction<'_> {
+    if path == hub_window::THIS_MACHINE_PATH {
+        OpenPathAction::ThisMachine
+    } else if path == "/" {
+        OpenPathAction::ShowOrRecoverDefault
+    } else {
+        OpenPathAction::NavigatePath(path)
+    }
+}
+
 /// The tray menu items whose text or state changes.
 struct TrayItems {
     status: MenuItem<Wry>,
+    home: MenuItem<Wry>,
+    reload: MenuItem<Wry>,
     hub: MenuItem<Wry>,
     sync: MenuItem<Wry>,
     last: Mutex<String>,
@@ -1940,31 +2007,91 @@ fn show_mixtape(app: &AppHandle) {
     }
 }
 
-/// Opens a validated relative hub path (or default hub view for `"/"`) in the running
-/// desktop app, healing an existing local Hub when present or falling back to local
-/// onboarding if this machine has no hub yet.
-fn open_hub_path_or_default(app: &AppHandle, path: &str) {
-    if path == hub_window::THIS_MACHINE_PATH {
-        show_this_machine(app, false);
-        return;
-    }
-    if path == "/" {
-        show_mixtape(app);
-        return;
-    }
+/// Explicitly navigates the `"hub"` webview to `/` and reveals the window.
+fn show_hub_home(app: &AppHandle) {
     let shared = app.state::<Handles>();
     match shared.startup_plan() {
         StartupPlan::Paired { origin, client_id } => {
             if preserve_busy_hub_webview(app, &shared, &origin) {
                 return;
             }
-            if let Err(e) = hub_window::show_path(app, &origin, client_id.as_deref(), path) {
-                eprintln!("mixtape: couldn't open hub path {path:?}: {e}");
+            if let Err(e) = hub_window::show_path(app, &origin, client_id.as_deref(), "/") {
+                eprintln!("mixtape: couldn't open hub home: {e}");
+                show_main_full(app, false);
+            }
+        }
+        StartupPlan::UnpairedLocalHubReadyToPair(info) => {
+            spawn_local_hub_heal(app.clone(), info, true, HubTarget::Path("/".to_owned()));
+        }
+        StartupPlan::UnpairedLocalHubNeedsPasskey(info) => {
+            spawn_local_hub_heal(app.clone(), info, false, HubTarget::Default);
+        }
+        StartupPlan::UnpairedNoHub => {
+            reset_hub_if_unpaired(app, None);
+            show_main_full(app, false);
+        }
+    }
+}
+
+/// Reloads the active `"hub"` webview (or opens Mixtape if `"hub"` is not yet created).
+fn reload_hub(app: &AppHandle) {
+    let shared = app.state::<Handles>();
+    match shared.startup_plan() {
+        StartupPlan::Paired { origin, client_id } => {
+            if preserve_busy_hub_webview(app, &shared, &origin) {
+                return;
+            }
+            if let Err(e) = hub_window::reload(app, &origin, client_id.as_deref()) {
+                eprintln!("mixtape: couldn't reload the hub view: {e}");
+                show_main_full(app, false);
+            }
+        }
+        StartupPlan::UnpairedLocalHubReadyToPair(info) => {
+            spawn_local_hub_heal(app.clone(), info, true, HubTarget::Default);
+        }
+        StartupPlan::UnpairedLocalHubNeedsPasskey(info) => {
+            spawn_local_hub_heal(app.clone(), info, false, HubTarget::Default);
+        }
+        StartupPlan::UnpairedNoHub => {
+            reset_hub_if_unpaired(app, None);
+            show_main_full(app, false);
+        }
+    }
+}
+
+/// Opens a validated relative hub path (or default hub view with stuck-document recovery for
+/// `"/"`) in the running desktop app, healing an existing local Hub when present or falling
+/// back to local onboarding if this machine has no hub yet.
+fn open_hub_path_or_default(app: &AppHandle, path: &str) {
+    let target_path = match plan_open_hub_path(path) {
+        OpenPathAction::ThisMachine => {
+            show_this_machine(app, false);
+            return;
+        }
+        OpenPathAction::ShowOrRecoverDefault => {
+            show_mixtape(app);
+            return;
+        }
+        OpenPathAction::NavigatePath(p) => p,
+    };
+    let shared = app.state::<Handles>();
+    match shared.startup_plan() {
+        StartupPlan::Paired { origin, client_id } => {
+            if preserve_busy_hub_webview(app, &shared, &origin) {
+                return;
+            }
+            if let Err(e) = hub_window::show_path(app, &origin, client_id.as_deref(), target_path) {
+                eprintln!("mixtape: couldn't open hub path {target_path:?}: {e}");
                 show_mixtape(app);
             }
         }
         StartupPlan::UnpairedLocalHubReadyToPair(info) => {
-            spawn_local_hub_heal(app.clone(), info, true, HubTarget::Path(path.to_owned()));
+            spawn_local_hub_heal(
+                app.clone(),
+                info,
+                true,
+                HubTarget::Path(target_path.to_owned()),
+            );
         }
         StartupPlan::UnpairedLocalHubNeedsPasskey(info) => {
             spawn_local_hub_heal(app.clone(), info, false, HubTarget::Default);
@@ -1986,11 +2113,12 @@ fn refresh_tray(app: &AppHandle) {
         return;
     };
     let key = format!(
-        "{}|{:?}|{:?}|{syncing}|{}",
+        "{}|{:?}|{:?}|{syncing}|{}|{}",
         summary.headline,
         summary.hub_host,
         summary.machine_name,
-        hub_origin.is_some()
+        hub_origin.is_some(),
+        summary.paired,
     );
     let mut last = items
         .last
@@ -2000,12 +2128,13 @@ fn refresh_tray(app: &AppHandle) {
         return;
     }
     *last = key;
+    let state = compute_tray_menu_state(summary.paired, hub_origin.is_some(), syncing);
     let _ = items.status.set_text(&summary.headline);
-    let _ = items.hub.set_enabled(hub_origin.is_some());
-    let _ = items.sync.set_enabled(summary.paired && !syncing);
-    let _ = items
-        .sync
-        .set_text(if syncing { "Syncing…" } else { "Sync now" });
+    let _ = items.home.set_enabled(state.home_enabled());
+    let _ = items.reload.set_enabled(state.reload_enabled());
+    let _ = items.hub.set_enabled(state.hub_browser_enabled);
+    let _ = items.sync.set_enabled(state.sync_enabled);
+    let _ = items.sync.set_text(state.sync_label);
     let _ = tray.set_tooltip(Some(status::tooltip(
         &summary.headline,
         summary.machine_name.as_deref(),
@@ -2014,18 +2143,28 @@ fn refresh_tray(app: &AppHandle) {
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    let status = MenuItem::with_id(app, "status", "Mixtape", false, None::<&str>)?;
-    let hub = MenuItem::with_id(app, "hub", "Open Mixtape in browser", false, None::<&str>)?;
-    let open = MenuItem::with_id(app, "open", "Open Mixtape", true, None::<&str>)?;
-    let machine = MenuItem::with_id(app, "machine", "This machine", true, None::<&str>)?;
-    let sync = MenuItem::with_id(app, "sync", "Sync now", false, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Mixtape", true, None::<&str>)?;
+    let status = MenuItem::with_id(app, TRAY_ID_STATUS, "Mixtape", false, None::<&str>)?;
+    let open = MenuItem::with_id(app, TRAY_ID_OPEN, "Open Mixtape", true, None::<&str>)?;
+    let home = MenuItem::with_id(app, TRAY_ID_HOME, "Home", false, None::<&str>)?;
+    let reload = MenuItem::with_id(app, TRAY_ID_RELOAD, "Reload", false, None::<&str>)?;
+    let machine = MenuItem::with_id(app, TRAY_ID_MACHINE, "This machine", true, None::<&str>)?;
+    let hub = MenuItem::with_id(
+        app,
+        TRAY_ID_HUB,
+        "Open Mixtape in browser",
+        false,
+        None::<&str>,
+    )?;
+    let sync = MenuItem::with_id(app, TRAY_ID_SYNC, "Sync now", false, None::<&str>)?;
+    let quit = MenuItem::with_id(app, TRAY_ID_QUIT, "Quit Mixtape", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
         &[
             &status,
             &PredefinedMenuItem::separator(app)?,
             &open,
+            &home,
+            &reload,
             &machine,
             &hub,
             &sync,
@@ -2040,9 +2179,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .tooltip("Mixtape")
         .menu(&menu)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "open" => show_mixtape(app),
-            "machine" => show_this_machine(app, false),
-            "hub" => {
+            TRAY_ID_OPEN => show_mixtape(app),
+            TRAY_ID_HOME => show_hub_home(app),
+            TRAY_ID_RELOAD => reload_hub(app),
+            TRAY_ID_MACHINE => show_this_machine(app, false),
+            TRAY_ID_HUB => {
                 let shared = app.state::<Handles>();
                 let url = shared
                     .pairing_snapshot()
@@ -2052,18 +2193,20 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                     let _ = browser::open(&url);
                 }
             }
-            "sync" => {
+            TRAY_ID_SYNC => {
                 let app = app.clone();
                 std::thread::spawn(move || {
                     let _ = run_sync(&app);
                 });
             }
-            "quit" => app.exit(0),
+            TRAY_ID_QUIT => app.exit(0),
             _ => {}
         })
         .build(app)?;
     app.manage(TrayItems {
         status,
+        home,
+        reload,
         hub,
         sync,
         last: Mutex::new(String::new()),
@@ -2303,10 +2446,12 @@ mod tests {
     use tauri::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Rect, Theme};
 
     use super::{
-        DARK_GROUND, DEFAULT_POST_PAIR_WAIT, LIGHT_GROUND, PostPairWaitConfig, StartupPlan,
-        app_context, friendly_herdr_overlay_output, friendly_themes_output, plan_startup_state,
-        resolve_ground_color, room_logical_size_from_bounds, should_reset_hub,
-        validate_app_theme_app, validate_app_theme_mode, wait_for_post_pair_settlement,
+        DARK_GROUND, DEFAULT_POST_PAIR_WAIT, LIGHT_GROUND, OpenPathAction, PostPairWaitConfig,
+        StartupPlan, TRAY_ID_HOME, TRAY_ID_OPEN, TRAY_ID_RELOAD, TrayMenuState, app_context,
+        compute_tray_menu_state, friendly_herdr_overlay_output, friendly_themes_output,
+        plan_open_hub_path, plan_startup_state, resolve_ground_color,
+        room_logical_size_from_bounds, should_reset_hub, validate_app_theme_app,
+        validate_app_theme_mode, wait_for_post_pair_settlement,
     };
     use crate::process::RunOutput;
     use crate::setup::LocalHubInfo;
@@ -2613,6 +2758,89 @@ mod tests {
         assert!(
             child.get_visible() && child.is_visible(),
             "parent hide() -> show_all() must keep an already-visible child visible"
+        );
+    }
+
+    #[test]
+    fn tray_menu_state_enables_home_and_reload_only_when_paired() {
+        assert_eq!(TRAY_ID_OPEN, "open");
+        assert_eq!(TRAY_ID_HOME, "home");
+        assert_eq!(TRAY_ID_RELOAD, "reload");
+
+        // Unpaired with no hub: Home, Reload, browser link, and Sync are all disabled.
+        let unpaired = compute_tray_menu_state(false, false, false);
+        assert_eq!(
+            unpaired,
+            TrayMenuState {
+                hub_actions_enabled: false,
+                hub_browser_enabled: false,
+                sync_enabled: false,
+                sync_label: "Sync now",
+            }
+        );
+        assert!(!unpaired.home_enabled());
+        assert!(!unpaired.reload_enabled());
+
+        // Unpaired with a local hub configured: only "Open Mixtape in browser" is enabled.
+        let local_unpaired = compute_tray_menu_state(false, true, false);
+        assert_eq!(
+            local_unpaired,
+            TrayMenuState {
+                hub_actions_enabled: false,
+                hub_browser_enabled: true,
+                sync_enabled: false,
+                sync_label: "Sync now",
+            }
+        );
+        assert!(!local_unpaired.home_enabled());
+        assert!(!local_unpaired.reload_enabled());
+
+        // Paired and idle: Home, Reload, browser link, and Sync are all enabled.
+        let paired_idle = compute_tray_menu_state(true, true, false);
+        assert_eq!(
+            paired_idle,
+            TrayMenuState {
+                hub_actions_enabled: true,
+                hub_browser_enabled: true,
+                sync_enabled: true,
+                sync_label: "Sync now",
+            }
+        );
+        assert!(paired_idle.home_enabled());
+        assert!(paired_idle.reload_enabled());
+
+        // Paired while syncing: Home and Reload remain enabled so the user can always recover.
+        let paired_syncing = compute_tray_menu_state(true, true, true);
+        assert_eq!(
+            paired_syncing,
+            TrayMenuState {
+                hub_actions_enabled: true,
+                hub_browser_enabled: true,
+                sync_enabled: false,
+                sync_label: "Syncing…",
+            }
+        );
+        assert!(paired_syncing.home_enabled());
+        assert!(paired_syncing.reload_enabled());
+    }
+
+    #[test]
+    fn open_hub_path_routing_distinguishes_root_recovery_this_machine_and_deep_paths() {
+        assert_eq!(
+            plan_open_hub_path("/"),
+            OpenPathAction::ShowOrRecoverDefault
+        );
+        assert_eq!(
+            plan_open_hub_path("/_desktop/this-machine"),
+            OpenPathAction::ThisMachine
+        );
+        assert_eq!(
+            plan_open_hub_path("/skills"),
+            OpenPathAction::NavigatePath("/skills")
+        );
+        assert_eq!(
+            plan_open_hub_path("/settings"),
+            OpenPathAction::NavigatePath("/settings")
         );
     }
 }

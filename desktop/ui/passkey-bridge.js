@@ -3,6 +3,72 @@
   var BACKEND_NAME = __BACKEND_NAME__;
   var CREDENTIAL_BACKEND = __CREDENTIAL_BACKEND__;
   if (window !== window.top || window.location.origin !== HUB_ORIGIN) return;
+
+  // Standard chromeless WebView keyboard shortcuts (top-frame paired hub origin only).
+  if (!window.__MIXTAPE_DESKTOP_KEYS__) {
+    try {
+      Object.defineProperty(window, "__MIXTAPE_DESKTOP_KEYS__", {
+        value: true,
+        writable: false,
+        configurable: false,
+        enumerable: false
+      });
+    } catch (_) {
+      window.__MIXTAPE_DESKTOP_KEYS__ = true;
+    }
+
+    var isEditableElement = function (node) {
+      var el = node && node.nodeType === 3 ? node.parentElement : node;
+      if (!el || el.nodeType !== 1) return false;
+      var tag = (el.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+      if (el.isContentEditable) return true;
+      if (typeof el.getAttribute === "function") {
+        var ce = el.getAttribute("contenteditable");
+        if (ce === "" || ce === "true" || ce === "plaintext-only") return true;
+      }
+      return (
+        typeof el.closest === "function" &&
+        !!el.closest("input, textarea, select, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only']")
+      );
+    };
+
+    window.addEventListener("keydown", function (e) {
+      if (!e || e.defaultPrevented || e.isComposing) return;
+      if (window !== window.top || window.location.origin !== HUB_ORIGIN) return;
+      var key = e.key || "";
+      var lowerKey = key.toLowerCase();
+
+      // Reload: Cmd/Ctrl + R or F5 (safe globally, matching standard browsers).
+      if (
+        ((e.metaKey || e.ctrlKey) && !e.altKey && lowerKey === "r") ||
+        (!e.altKey && !e.metaKey && key === "F5")
+      ) {
+        e.preventDefault();
+        window.location.reload();
+        return;
+      }
+
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+
+      // Back: Alt + ArrowLeft (Linux/Windows) or Cmd + [ (macOS).
+      if (
+        (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && key === "ArrowLeft") ||
+        (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (key === "[" || e.code === "BracketLeft"))
+      ) {
+        e.preventDefault();
+        window.history.back();
+        return;
+      }
+
+      // Home: Alt + Home.
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && key === "Home") {
+        e.preventDefault();
+        window.location.assign("/");
+      }
+    }, false);
+  }
+
   if (window.__MIXTAPE_NATIVE_PASSKEY__) return;
 
   var internals = window.__TAURI_INTERNALS__;
@@ -81,6 +147,32 @@
     return tauriInvoke(cmd, args || {}).catch(function (err) {
       throw ipcError(err);
     });
+  }
+
+  var activePasskeyCeremonies = 0;
+  try {
+    ObjectDefineProperty(window, "__MIXTAPE_PASSKEY_BUSY__", {
+      get: function () { return activePasskeyCeremonies > 0; },
+      configurable: false,
+      enumerable: false
+    });
+  } catch (_) {}
+
+  function callPasskeyCeremony(cmd, args) {
+    activePasskeyCeremonies += 1;
+    var finish = function () {
+      if (activePasskeyCeremonies > 0) activePasskeyCeremonies -= 1;
+    };
+    return callIpc(cmd, args).then(
+      function (res) {
+        finish();
+        return res;
+      },
+      function (err) {
+        finish();
+        throw err;
+      }
+    );
   }
 
   function callDesktopIpc(cmd, args) {
@@ -168,7 +260,7 @@
     } catch (e) {
       return PromiseCtor.reject(e);
     }
-    return callIpc("passkey_create", { options: payload }).then(function (res) {
+    return callPasskeyCeremony("passkey_create", { options: payload }).then(function (res) {
       var transports = ArrayIsArray(res.response && res.response.transports)
         ? res.response.transports.slice()
         : ["internal"];
@@ -205,7 +297,7 @@
     } catch (e) {
       return PromiseCtor.reject(e);
     }
-    return callIpc("passkey_get", { options: payload }).then(function (res) {
+    return callPasskeyCeremony("passkey_get", { options: payload }).then(function (res) {
       return {
         id: res.id,
         rawId: toBuf(res.rawId),
