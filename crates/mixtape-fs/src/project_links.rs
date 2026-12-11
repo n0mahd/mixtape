@@ -109,10 +109,10 @@ impl std::error::Error for LinkError {}
 
 /// Paths git tracks in a checkout, relative to its root, with `/` separators.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Tracked(BTreeSet<String>);
+pub(crate) struct Tracked(BTreeSet<String>);
 
 impl Tracked {
-    fn covers(&self, rel: &str) -> bool {
+    pub(crate) fn covers(&self, rel: &str) -> bool {
         let rel = rel.trim_end_matches('/');
         self.0
             .range(rel.to_owned()..)
@@ -173,16 +173,18 @@ fn hash_len_for(git: &Path) -> usize {
     if sha256 { 32 } else { 20 }
 }
 
-fn read_tracked(git: &Path) -> Result<Tracked, LinkError> {
-    let index = git.join("index");
+pub(crate) fn read_tracked_from(index_dir: &Path, config_dir: &Path) -> Result<Tracked, String> {
+    let index = index_dir.join("index");
     if fs::symlink_metadata(&index).is_err() {
         return Ok(Tracked::default());
     }
     let bytes = read_small_regular(&index, MAX_INDEX)
-        .ok_or_else(|| LinkError::Io("Its git index can't be read.".to_owned()))?;
-    parse_index(&bytes, hash_len_for(git))
-        .map(Tracked)
-        .map_err(LinkError::Io)
+        .ok_or_else(|| "Its git index can't be read.".to_owned())?;
+    parse_index(&bytes, hash_len_for(config_dir)).map(Tracked)
+}
+
+fn read_tracked(git: &Path) -> Result<Tracked, LinkError> {
+    read_tracked_from(git, git).map_err(LinkError::Io)
 }
 
 fn parse_index(b: &[u8], hash_len: usize) -> Result<BTreeSet<String>, String> {
