@@ -1778,7 +1778,7 @@ async fn skills(
     let artifacts_active = artifacts::active(&s).is_some();
     let outside =
         import::skills_outside(&snap, &scope, &q.q, q.attention.is_some(), artifacts_active);
-    page.totals = if v.total == 0 && outside.mixtape_builtins > 0 {
+    page.totals = if v.total == 0 && outside.show && outside.mixtape_builtins > 0 {
         views::plural(
             outside.mixtape_builtins,
             "built-in skill",
@@ -1908,7 +1908,8 @@ async fn skill_detail(
     let update_href = (s.writer.is_some()
         && snap
             .library
-            .tracked_for_updates(&skill.home, skill.name.as_str()))
+            .source(&skill.home, skill.name.as_str())
+            .is_some())
     .then(|| format!("/skills/{home}/{name}/update"));
     let differs = skills_place::machine_differs(&p.switches, &v.agents, snap.delivered);
     Ok(Html(

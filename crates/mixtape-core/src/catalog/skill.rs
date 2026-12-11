@@ -64,8 +64,9 @@ pub struct Skill {
     pub files: Vec<String>,
     /// Those of `files` with an execute bit set (a skill's helper scripts).
     pub executables: Vec<String>,
-    /// Commands or paths that must exist on a machine for this skill to install there
-    /// (including `metadata.openclaw.requires.bins` when present).
+    /// Required commands or paths from top-level `requires`, with
+    /// `metadata.openclaw.requires.bins` merged for hub display and tool-tagging (`mxtp`
+    /// install-gating currently enforces top-level `requires`).
     pub requires: Vec<String>,
     /// Why machines won't install it, in mxtp's words, when the folder breaks the rule
     /// for what Mixtape installs (a link leading out of the skill's own folder).
@@ -128,10 +129,10 @@ impl SkillFrontmatter {
     /// Deterministic author from `author` or `metadata.author` (single-line, trimmed).
     #[must_use]
     pub fn resolved_author(&self) -> Option<String> {
-        self.author
-            .as_deref()
-            .or(self.metadata.author.as_deref())
-            .and_then(clean_inline)
+        [self.author.as_deref(), self.metadata.author.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(clean_inline)
     }
 
     /// Deterministic validated `https://` homepage URL from `homepage`, `metadata.homepage`,
@@ -151,10 +152,10 @@ impl SkillFrontmatter {
     /// Deterministic source attribution from `source` or `metadata.source` (single-line, trimmed).
     #[must_use]
     pub fn resolved_source(&self) -> Option<String> {
-        self.source
-            .as_deref()
-            .or(self.metadata.source.as_deref())
-            .and_then(clean_inline)
+        [self.source.as_deref(), self.metadata.source.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(clean_inline)
     }
 
     /// Required commands/paths with `metadata.openclaw.requires.bins` merged in order,
@@ -179,8 +180,8 @@ pub fn valid_https_url(raw: &str) -> Option<String> {
     let s = raw.trim();
     let rest = s.strip_prefix("https://")?;
     if s.len() > 512
-        || s.bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'<' | b'>' | b'"' | b'\''))
+        || s.chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
     {
         return None;
     }
@@ -190,7 +191,10 @@ pub fn valid_https_url(raw: &str) -> Option<String> {
     }
     let host = match authority.split_once(':') {
         Some((h, port)) => {
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || !port.parse::<u16>().is_ok_and(|p| p > 0)
+            {
                 return None;
             }
             h
@@ -201,6 +205,7 @@ pub fn valid_https_url(raw: &str) -> Option<String> {
         || !host.contains('.')
         || host.starts_with('.')
         || host.ends_with('.')
+        || host.contains("..")
         || !host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
@@ -306,7 +311,12 @@ mod tests {
             "https://example.com/a b",
             "https://example.com/<script>",
             "https://example.com:notaport",
+            "https://example.com:0",
+            "https://example.com:65536",
             "https://.example.com",
+            "https://a..example.com",
+            "https://example.com/a\u{00A0}b",
+            "https://example.com/a\u{0085}b",
         ] {
             assert_eq!(valid_https_url(bad), None, "should reject {bad:?}");
         }
@@ -318,9 +328,9 @@ mod tests {
             name: Some("browser".to_owned()),
             description: "Drive browser".to_owned(),
             requires: vec!["ardia".to_owned()],
-            author: None,
+            author: Some("invalid\nauthor".to_owned()),
             homepage: Some("http://insecure.example.com".to_owned()),
-            source: None,
+            source: Some("invalid\tsource".to_owned()),
             metadata: SkillMetadata {
                 author: Some("n0mahd".to_owned()),
                 homepage: None,

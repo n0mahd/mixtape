@@ -260,13 +260,13 @@ fn has_mcp_server(snap: &Snapshot, name: &str) -> bool {
 /// Deterministic tool/source tag for a catalog skill row (zero fuzzy prose matching):
 /// 1. Exact configured MCP server match (by skill slug or required binary).
 /// 2. First non-generic frontmatter `requires` / `metadata.openclaw.requires.bins` binary.
-/// 3. Non-GitHub `.skill-lock.json` source or frontmatter `source` (when not already grouped
-///    under `"From <owner/repo>"`).
+/// 3. Display-only lock attribution (fallback GitHub or non-GitHub `.skill-lock.json`
+///    source) or frontmatter `source` (when not already grouped under `"From <owner/repo>"`).
 fn derive_tool_tag(
     snap: &Snapshot,
     skill: &Skill,
-    github_source: Option<&str>,
-    lock_display_source: Option<&str>,
+    grouped_source: Option<&str>,
+    attribution_source: Option<&str>,
 ) -> Option<String> {
     if has_mcp_server(snap, skill.name.as_str()) {
         return Some(format!("MCP · {}", skill.name));
@@ -279,8 +279,8 @@ fn derive_tool_tag(
     if let Some(bin) = skill.requires.iter().find_map(|r| domain_binary(r)) {
         return Some(bin.to_owned());
     }
-    if github_source.is_none() {
-        return lock_display_source
+    if grouped_source.is_none() {
+        return attribution_source
             .or(skill.source.as_deref())
             .map(str::to_owned);
     }
@@ -296,13 +296,12 @@ fn provenance_for(
     Option<String>,
     Option<String>,
 ) {
-    let github_source = snap.library.source(&skill.home, skill.name.as_str());
-    let lock_display_source = snap
+    let grouped_source = snap.library.source(&skill.home, skill.name.as_str());
+    let attribution_source = snap
         .library
         .display_source(&skill.home, skill.name.as_str());
-    let tool_tag = derive_tool_tag(snap, skill, github_source, lock_display_source);
-    let display_source = github_source
-        .or(lock_display_source)
+    let tool_tag = derive_tool_tag(snap, skill, grouped_source, attribution_source);
+    let display_source = attribution_source
         .or(skill.source.as_deref())
         .map(str::to_owned);
     (

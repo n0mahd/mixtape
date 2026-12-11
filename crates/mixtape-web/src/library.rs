@@ -26,6 +26,35 @@ struct TrackedSource {
     display_source: Option<String>,
 }
 
+fn strip_http_scheme(s: &str) -> Option<&str> {
+    if s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://") {
+        Some(&s[8..])
+    } else if s.len() >= 7 && s[..7].eq_ignore_ascii_case("http://") {
+        Some(&s[7..])
+    } else {
+        None
+    }
+}
+
+/// Extracts a credential-free authority from a URL remainder (`host` or `host:port`),
+/// rejecting `user:pass@` userinfo and non-port `:` segments.
+fn clean_url_authority(rest: &str) -> Option<&str> {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if !authority.starts_with('[')
+        && let Some((host, port)) = authority.split_once(':')
+        && (host.is_empty()
+            || port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || !port.parse::<u16>().is_ok_and(|p| p > 0))
+    {
+        return None;
+    }
+    Some(authority)
+}
+
 /// Formats a non-GitHub `.skill-lock.json` `Record.source` into a crisp, safe display label.
 fn format_lock_source(source: &str, source_type: &str) -> Option<String> {
     let trimmed = source.trim();
@@ -34,11 +63,8 @@ fn format_lock_source(source: &str, source_type: &str) -> Option<String> {
     }
     let cleaned = match source_type {
         "well-known" => {
-            let rest = trimmed
-                .strip_prefix("https://")
-                .or_else(|| trimmed.strip_prefix("http://"))
-                .unwrap_or(trimmed);
-            rest.split(['/', '?', '#']).next().unwrap_or("")
+            let rest = strip_http_scheme(trimmed).unwrap_or(trimmed);
+            clean_url_authority(rest)?
         }
         "node_modules" => {
             if trimmed.starts_with('@')
@@ -60,14 +86,8 @@ fn format_lock_source(source: &str, source_type: &str) -> Option<String> {
             .next()
             .unwrap_or(""),
         _ => {
-            if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-                trimmed
-                    .strip_prefix("https://")
-                    .or_else(|| trimmed.strip_prefix("http://"))
-                    .unwrap_or(trimmed)
-                    .split(['/', '?', '#'])
-                    .next()
-                    .unwrap_or("")
+            if let Some(rest) = strip_http_scheme(trimmed) {
+                clean_url_authority(rest)?
             } else if trimmed.contains('/') || trimmed.contains('\\') {
                 trimmed
                     .trim_end_matches(['/', '\\'])
@@ -106,49 +126,54 @@ impl Index {
         harnesses: &[HarnessView],
         cache: Option<&mixtape_fs::read_cache::ReadCache>,
     ) -> Self {
-        let read = |path: &Path, kind, primary: bool| {
-            lock::read_lock(path, kind)
-                .ok()
-                .flatten()
-                .map_or_else(HashMap::new, |l| {
-                    l.records
-                        .iter()
-                        .filter_map(|(name, r)| {
-                            if let Some(g) = r.github() {
-                                let github_url = crate::updates::discover::github_url(
-                                    &g.owner,
-                                    &g.repo,
-                                    g.git_ref.as_deref(),
-                                    g.folder.as_deref(),
-                                );
-                                return Some((
-                                    name.clone(),
-                                    TrackedSource {
-                                        github_slug: Some(g.slug()),
-                                        github_url,
-                                        primary_github: primary,
-                                        display_source: None,
-                                    },
-                                ));
-                            }
-                            let display_source = format_lock_source(&r.source, &r.source_type)?;
-                            Some((
+        let collect_records = |lock_file: Option<lock::LockFile>, primary: bool| {
+            lock_file.map_or_else(HashMap::new, |l| {
+                l.records
+                    .iter()
+                    .filter_map(|(name, r)| {
+                        if let Some(g) = r.github() {
+                            let github_url = crate::updates::discover::github_url(
+                                &g.owner,
+                                &g.repo,
+                                g.git_ref.as_deref(),
+                                g.folder.as_deref(),
+                            );
+                            return Some((
                                 name.clone(),
                                 TrackedSource {
-                                    github_slug: None,
-                                    github_url: None,
-                                    primary_github: false,
-                                    display_source: Some(display_source),
+                                    github_slug: Some(g.slug()),
+                                    github_url,
+                                    primary_github: primary,
+                                    display_source: None,
                                 },
-                            ))
-                        })
-                        .collect()
-                })
+                            ));
+                        }
+                        let display_source = format_lock_source(&r.source, &r.source_type)?;
+                        Some((
+                            name.clone(),
+                            TrackedSource {
+                                github_slug: None,
+                                github_url: None,
+                                primary_github: false,
+                                display_source: Some(display_source),
+                            },
+                        ))
+                    })
+                    .collect()
+            })
         };
-        let mut global_sources = read(global_lock, LockKind::Global, true);
+        let mut global_sources = collect_records(
+            lock::read_lock(global_lock, LockKind::Global)
+                .ok()
+                .flatten(),
+            true,
+        );
         let fallback_lock = lock::global_lock_path(&sources.home, None);
         if global_lock != fallback_lock {
-            for (name, src) in read(&fallback_lock, LockKind::Global, false) {
+            let fallback = lock::read_lock_strict(&sources.home, &fallback_lock, LockKind::Global)
+                .ok()
+                .flatten();
+            for (name, src) in collect_records(fallback, false) {
                 global_sources.entry(name).or_insert(src);
             }
         }
@@ -160,7 +185,12 @@ impl Index {
                 .map(|p| {
                     (
                         p.name.to_string(),
-                        read(&lock::project_lock_path(&p.root), LockKind::Project, true),
+                        collect_records(
+                            lock::read_lock(&lock::project_lock_path(&p.root), LockKind::Project)
+                                .ok()
+                                .flatten(),
+                            true,
+                        ),
                     )
                 })
                 .collect(),
@@ -175,24 +205,25 @@ impl Index {
         }
     }
 
-    /// Where the `skills` CLI installed this skill from, as `owner/repo` (GitHub sources).
+    /// Where the `skills` CLI installed this skill from, as `owner/repo` (updatable primary
+    /// lock GitHub sources only; display-only fallback records are excluded).
     #[must_use]
     pub fn source(&self, home: &SkillHome, name: &str) -> Option<&str> {
-        self.entry(home, name)?.github_slug.as_deref()
-    }
-
-    /// Whether this skill has a GitHub record in the writable primary lock (eligible for
-    /// hub-side update checks and auto-updates).
-    #[must_use]
-    pub fn tracked_for_updates(&self, home: &SkillHome, name: &str) -> bool {
         self.entry(home, name)
-            .is_some_and(|t| t.primary_github && t.github_slug.is_some())
+            .filter(|t| t.primary_github)
+            .and_then(|t| t.github_slug.as_deref())
     }
 
-    /// Non-GitHub `.skill-lock.json` display attribution (`local`, `node_modules`, `well-known`).
+    /// Display-only lock attribution for a skill: GitHub `owner/repo` (from either primary
+    /// or `~/.agents/.skill-lock.json` fallback) or non-GitHub `.skill-lock.json` source
+    /// (`local`, `node_modules`, `well-known`). Never implies update tracking.
     #[must_use]
     pub fn display_source(&self, home: &SkillHome, name: &str) -> Option<&str> {
-        self.entry(home, name)?.display_source.as_deref()
+        let entry = self.entry(home, name)?;
+        entry
+            .github_slug
+            .as_deref()
+            .or(entry.display_source.as_deref())
     }
 
     /// Validated `https://github.com/...` URL for a GitHub-tracked skill, if any.
@@ -385,4 +416,92 @@ pub fn destinations(snap: &Snapshot) -> Vec<Choice> {
         disabled: false,
     }));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_lock_source_rejects_url_credentials_and_keeps_clean_hosts() {
+        assert_eq!(
+            format_lock_source("https://skills.example.com/v1/tool", "well-known").as_deref(),
+            Some("skills.example.com")
+        );
+        assert_eq!(
+            format_lock_source("https://skills.example.com:8443/v1", "well-known").as_deref(),
+            Some("skills.example.com:8443")
+        );
+        assert_eq!(
+            format_lock_source("@acme/skills", "node_modules").as_deref(),
+            Some("@acme/skills")
+        );
+        assert_eq!(
+            format_lock_source("/opt/tools/my-local-tool/", "local").as_deref(),
+            Some("my-local-tool")
+        );
+        for (source, source_type) in [
+            ("https://user:pass@skills.example.com/v1", "well-known"),
+            ("https://token@skills.example.com/v1", "well-known"),
+            ("user:pass@skills.example.com/v1", "well-known"),
+            ("HTTPS://user:secret@gitlab.example.com/org/repo", "gitlab"),
+            ("http://user:pass@internal.example.com/pkg", "custom"),
+            ("https://user:secret/path", "well-known"),
+            ("https://skills.example.com:0/v1", "well-known"),
+            ("https://skills.example.com:99999/v1", "well-known"),
+        ] {
+            assert_eq!(
+                format_lock_source(source, source_type),
+                None,
+                "should reject credentialed/invalid authority {source:?} ({source_type})"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_lock_ignores_symlinked_file_and_symlinked_agents_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let knowledge = tmp.path().join("knowledge");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&knowledge).unwrap();
+        let primary_lock = tmp.path().join("state/skills/.skill-lock.json");
+        let outside_lock = tmp.path().join("outside-lock.json");
+        let lock_json = r#"{
+            "version": 3,
+            "skills": {
+                "leaked": {
+                    "source": "acme/leaked-repo",
+                    "sourceType": "github"
+                }
+            }
+        }"#;
+        std::fs::write(&outside_lock, lock_json).unwrap();
+
+        let sources = Sources {
+            home: home.clone(),
+            knowledge,
+            public_skills: None,
+            projects: Vec::new(),
+        };
+        let catalog = Catalog::default();
+
+        // Case 1: symlinked `~/.agents/.skill-lock.json` is ignored.
+        let agents_dir = home.join(".agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_lock, agents_dir.join(".skill-lock.json")).unwrap();
+        let idx = Index::read(&sources, &primary_lock, &catalog, &[], None);
+        assert_eq!(idx.source(&SkillHome::Private, "leaked"), None);
+        assert_eq!(idx.display_source(&SkillHome::Private, "leaked"), None);
+
+        // Case 2: symlinked `~/.agents/` directory is ignored.
+        let outside_agents = tmp.path().join("outside-agents");
+        std::fs::create_dir_all(&outside_agents).unwrap();
+        std::fs::write(outside_agents.join(".skill-lock.json"), lock_json).unwrap();
+        std::fs::remove_dir_all(&agents_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_agents, &agents_dir).unwrap();
+        let idx = Index::read(&sources, &primary_lock, &catalog, &[], None);
+        assert_eq!(idx.source(&SkillHome::Private, "leaked"), None);
+        assert_eq!(idx.display_source(&SkillHome::Private, "leaked"), None);
+    }
 }

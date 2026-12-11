@@ -812,13 +812,17 @@ fn deterministic_tool_tags_and_agents_lock_fallback() {
         projects: Vec::new(),
     };
     let library = crate::library::Index::read(&sources, &primary_lock, &catalog, &[], None);
-    assert!(library.tracked_for_updates(&SkillHome::Private, "tracked-gh"));
-    assert!(
-        !library.tracked_for_updates(&SkillHome::Private, "fallback-gh"),
-        "fallback ~/.agents/.skill-lock.json is display-only"
+    assert_eq!(
+        library.source(&SkillHome::Private, "tracked-gh"),
+        Some("acme/primary")
     );
     assert_eq!(
         library.source(&SkillHome::Private, "fallback-gh"),
+        None,
+        "fallback ~/.agents/.skill-lock.json is display-only and never update-tracked"
+    );
+    assert_eq!(
+        library.display_source(&SkillHome::Private, "fallback-gh"),
         Some("acme/fallback-repo")
     );
     assert_eq!(
@@ -836,6 +840,15 @@ fn deterministic_tool_tags_and_agents_lock_fallback() {
         dismissed_flags: BTreeSet::new(),
     };
     let list = skills_library(&snap, &ViewScope::Global, "", false, false);
+    // Only primary-lock GitHub skills form an update-checkable "From <owner/repo>" group.
+    assert_eq!(
+        list.sections[0]
+            .groups
+            .iter()
+            .map(|g| g.source.as_str())
+            .collect::<Vec<_>>(),
+        vec!["acme/primary"]
+    );
     let tag_of = |name: &str| {
         list.sections[0]
             .all_rows()
@@ -850,7 +863,8 @@ fn deterministic_tool_tags_and_agents_lock_fallback() {
     assert_eq!(tag_of("pkg-skill").as_deref(), Some("primary-pkg"));
     assert_eq!(tag_of("fallback-local").as_deref(), Some("my-local-tool"));
     assert_eq!(tag_of("fallback-wk").as_deref(), Some("skills.example.com"));
-    assert_eq!(tag_of("fallback-gh"), None);
+    // Fallback-only GitHub skill stays ungrouped (no Check for updates) and gets display attribution.
+    assert_eq!(tag_of("fallback-gh").as_deref(), Some("acme/fallback-repo"));
     assert_eq!(tag_of("front-src").as_deref(), Some("omarchy"));
 
     // Search matches by deterministic tool tag.
