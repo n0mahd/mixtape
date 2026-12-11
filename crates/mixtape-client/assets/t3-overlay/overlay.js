@@ -7,6 +7,11 @@ import {
   MEMORY_KINDS,
   TABS,
   applyReviewBringInLocally,
+  blockerKindLabel,
+  buildNeedAction,
+  buildPreviewGrantUrl,
+  buildThreadPath,
+  checksStateLabel,
   cleanReviewHow,
   combineMcpServers,
   computeAttentionCount,
@@ -18,10 +23,14 @@ import {
   discoverProjects,
   encodePath,
   extractHubPath,
+  formatRelativeTime,
   formatSize,
+  formatSubagentRollup,
+  groupBoardWork,
   matchesSearch,
   normalizeSkillPlacement,
   parseFrontmatterMeta,
+  previewFileCandidates,
   removeListItem,
   resolveAgents,
   reviewItemHubPath,
@@ -63,27 +72,34 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     .mx-root {
       --ground: #F5F2EB;
+      --grain: rgba(23, 23, 26, 0.028);
       --surface: #FFFFFF;
+      --surface-2: #FAF7F1;
       --surface-head: #FAF7F0;
+      --surface-hover: #F5F2EA;
       --well: #EAE5DA;
       --well-shadow: inset 0 1.5px 3px rgba(23, 23, 26, 0.10), 0 1px 0 rgba(255, 255, 255, 0.8);
       --bevel: rgba(255, 255, 255, 0.9);
       --sheet-shadow: inset 0 1px 0 var(--bevel), 0 2px 8px rgba(23, 23, 26, 0.08);
       --ink: #17171A;
-      --ink-soft: #3B3842;
+      --ink-soft: #3F3C46;
       --muted: #5C5866;
       --hair: #E4E0D7;
       --hair-strong: #CFCAC0;
       --field: #FFFFFF;
       --accent: #1A6F82;
       --accent-soft: rgba(26, 111, 130, 0.10);
+      --accent-ink: #135867;
       --problem: #BA2A20;
-      --problem-soft: rgba(186, 42, 32, 0.10);
-      --warn-ink: #8A5A00;
+      --problem-soft: rgba(186, 42, 32, 0.08);
+      --warn: #B47A00;
+      --warn-ink: #805400;
       --warn-bg: rgba(255, 184, 0, 0.16);
-      --warn-border: rgba(180, 122, 0, 0.50);
-      --ok-ink: #166B41;
+      --warn-border: rgba(180, 122, 0, 0.45);
+      --ok: #1D8A52;
+      --ok-ink: #14633B;
       --ok-bg: rgba(61, 190, 122, 0.14);
+      --preview-ring: rgba(0, 0, 0, 0.09);
       --key-bg: linear-gradient(180deg, #F8F7F4, #E5E3DC);
       --key-bg-hover: linear-gradient(180deg, #FFFFFF, #ECEAE3);
       --key-border: #B5B2AA;
@@ -115,27 +131,34 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     .mx-root[data-theme="dark"] {
       --ground: #0D0C10;
+      --grain: rgba(255, 244, 220, 0.028);
       --surface: #18171D;
+      --surface-2: #141318;
       --surface-head: #1F1E25;
+      --surface-hover: #22212A;
       --well: #09080C;
       --well-shadow: inset 0 1.5px 4px rgba(0, 0, 0, 0.7), 0 1px 0 rgba(255, 244, 220, 0.04);
       --bevel: rgba(255, 244, 220, 0.085);
       --sheet-shadow: inset 0 1px 0 var(--bevel), 0 6px 18px rgba(0, 0, 0, 0.48);
       --ink: #EDEAE4;
-      --ink-soft: #CBC6CF;
+      --ink-soft: #C5C0C9;
       --muted: #A29DAA;
       --hair: #2B2930;
       --hair-strong: #3C3943;
       --field: #131217;
       --accent: #3EC6E0;
       --accent-soft: rgba(62, 198, 224, 0.12);
+      --accent-ink: #8CD9E9;
       --problem: #FF6B60;
-      --problem-soft: rgba(255, 107, 96, 0.14);
-      --warn-ink: #FFCB47;
-      --warn-bg: rgba(255, 184, 0, 0.15);
+      --problem-soft: rgba(255, 107, 96, 0.12);
+      --warn: #FFB800;
+      --warn-ink: #F5C342;
+      --warn-bg: rgba(255, 184, 0, 0.14);
       --warn-border: rgba(255, 203, 71, 0.45);
-      --ok-ink: #5ED999;
-      --ok-bg: rgba(61, 190, 122, 0.15);
+      --ok: #3DBE7A;
+      --ok-ink: #6CDCA0;
+      --ok-bg: rgba(61, 190, 122, 0.14);
+      --preview-ring: rgba(255, 255, 255, 0.10);
       --key-bg: linear-gradient(180deg, #2A2A32, #1F1F26);
       --key-bg-hover: linear-gradient(180deg, #33333D, #25252E);
       --key-border: #383742;
@@ -158,17 +181,22 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     *, *::before, *::after { box-sizing: border-box; }
 
-    /* Header-Docked Mixtape Toolbar Button (flush inside T3 Code's topbar, non-floating, non-draggable) */
-    .mx-pill, .mx-backdrop, .mx-drawer {
+    /* Header-Docked Mixtape Toolbar Cluster (flush inside T3 Code's topbar, non-floating, non-draggable) */
+    .mx-dock-group, .mx-backdrop, .mx-drawer, .mx-lightbox {
       pointer-events: auto;
       -webkit-app-region: no-drag;
       app-region: no-drag;
       position: fixed;
     }
-    .mx-pill {
+    .mx-dock-group {
       top: var(--mx-dock-top, 13px);
       right: var(--mx-dock-right, 112px);
       z-index: 1;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .mx-pill, .mx-home-pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
@@ -188,15 +216,33 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       user-select: none;
       transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
     }
-    .mx-pill[data-compact="true"] { padding: 0 6px; gap: 5px; }
-    .mx-pill[data-compact="true"] .mx-pill-label { display: none; }
-    .mx-pill:hover { background: var(--dock-bg-hover); border-color: var(--dock-border-hover); }
-    .mx-pill:active { background: var(--dock-bg-active); }
-    .mx-pill:focus-visible, .mx-status-chip:focus-visible, .mx-icon-opt:focus-visible, .mx-switch:focus-visible {
+    .mx-home-pill { padding: 0 8px; gap: 5px; }
+    .mx-home-pill[data-has-needs="true"] {
+      border-color: var(--warn-border);
+    }
+    .mx-pill[data-compact="true"], .mx-home-pill[data-compact="true"] { padding: 0 6px; gap: 5px; }
+    .mx-pill[data-compact="true"] .mx-pill-label,
+    .mx-home-pill[data-compact="true"] .mx-home-label,
+    .mx-home-pill[data-compact="true"] .mx-dock-kbd { display: none; }
+    .mx-pill:hover, .mx-home-pill:hover { background: var(--dock-bg-hover); border-color: var(--dock-border-hover); }
+    .mx-pill:active, .mx-home-pill:active { background: var(--dock-bg-active); }
+    .mx-pill:focus-visible, .mx-home-pill:focus-visible, .mx-status-chip:focus-visible, .mx-icon-opt:focus-visible, .mx-switch:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
-    .mx-root[data-open="true"] .mx-pill { opacity: 0; visibility: hidden; pointer-events: none; }
+    .mx-root[data-open="true"] .mx-dock-group { opacity: 0; visibility: hidden; pointer-events: none; }
+    .mx-dock-kbd {
+      display: inline-flex; align-items: center; justify-content: center;
+      height: 15px; padding: 0 4px; border-radius: 3.5px;
+      font: 600 9.5px/1 var(--mono); color: var(--muted);
+      background: rgba(128, 128, 140, 0.16);
+    }
+    .mx-home-needs-dot {
+      width: 6.5px; height: 6.5px; border-radius: 50%; background: var(--warn); flex-shrink: 0;
+    }
+    .mx-home-badge {
+      font: 700 10.5px/1 var(--mono); color: var(--warn-ink);
+    }
 
     .mx-pill-icon { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
     .mx-reel { width: 18px; height: 18px; display: block; flex-shrink: 0; }
@@ -268,7 +314,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       display: flex;
       flex-direction: column;
       transform: translateX(100%);
-      transition: transform 200ms cubic-bezier(.2,.8,.2,1);
+      transition: transform 200ms cubic-bezier(.2,.8,.2,1), width 180ms ease;
+    }
+    .mx-drawer[data-mode="home"] {
+      width: clamp(520px, 52vw, 700px);
     }
     .mx-drawer.open { transform: translateX(0); }
     .mx-hidden { display: none !important; }
@@ -487,6 +536,307 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
     .mx-tab-lamp { width: 18px; height: 3px; border-radius: 2px; opacity: 0.45; transition: opacity 120ms ease, box-shadow 120ms ease; }
     .mx-tab[aria-selected="true"] .mx-tab-lamp { opacity: 1; box-shadow: 0 0 6px currentColor; }
+    .mx-tab-label-wrap { display: inline-flex; align-items: center; gap: 4px; }
+    .mx-tab-count {
+      font: 700 9.5px/1 var(--mono); color: var(--warn-ink);
+      background: var(--warn-bg); border: 1px solid var(--warn-border);
+      border-radius: 999px; padding: 1px 4.5px;
+    }
+
+    /* Live Work Board (Calm Tactile Studio Home View) */
+    .mx-body[data-board="true"] {
+      background: radial-gradient(var(--grain) 1px, transparent 1px), var(--ground);
+      background-size: 5px 5px;
+      padding: 14px 16px 20px;
+      gap: 16px;
+    }
+    .mx-board-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .mx-board-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .mx-board-dash { width: 12px; height: 4px; border-radius: 2px; background: var(--b5); flex-shrink: 0; }
+    .mx-board-title {
+      font: 800 13.5px/1 var(--ui); letter-spacing: 0.05em; text-transform: uppercase; color: var(--ink);
+    }
+    .mx-board-sub { font: 500 11px/1 var(--mono); color: var(--muted); white-space: nowrap; }
+    .mx-board-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .mx-filter-bar { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; }
+    .mx-filter-btn {
+      appearance: none; border: 1px solid transparent; background: transparent;
+      color: var(--muted); font: 600 11px/1 var(--ui); padding: 4px 8px;
+      border-radius: 6px; cursor: pointer; white-space: nowrap;
+      transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+    }
+    .mx-filter-btn:hover { color: var(--ink); background: var(--surface-hover); }
+    .mx-filter-btn[aria-pressed="true"] {
+      background: var(--surface); border-color: var(--hair-strong); color: var(--ink);
+      box-shadow: var(--sheet-shadow);
+    }
+
+    .mx-b-section { display: flex; flex-direction: column; gap: 8px; }
+    .mx-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .mx-sec-label {
+      font: 700 10px/1 var(--ui); letter-spacing: 0.07em; text-transform: uppercase;
+      color: var(--muted); display: inline-flex; align-items: center; gap: 6px;
+    }
+    .mx-sec-right { display: inline-flex; align-items: center; gap: 4px; }
+    .mx-sec-action {
+      appearance: none; border: 1px solid transparent; background: transparent;
+      font: 500 11px/1 var(--ui); color: var(--muted); cursor: pointer;
+      padding: 3px 6px; border-radius: 5px;
+    }
+    .mx-sec-action:hover:not(:disabled) { color: var(--ink); background: var(--surface-hover); }
+    .mx-sec-action:disabled { opacity: 0.4; cursor: default; }
+
+    .mx-b-led { width: 6.5px; height: 6.5px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .mx-b-led.live { background: var(--ok); }
+    .mx-b-led.pulse { background: var(--accent); animation: mx-pulse 2s ease-in-out infinite; }
+    .mx-b-led.warn { background: var(--warn); }
+    .mx-b-led.err { background: var(--problem); }
+    .mx-b-led.idle { background: var(--muted); opacity: 0.45; }
+    .mx-b-led.merged {
+      background: transparent; border: 1.5px solid var(--accent);
+      box-shadow: inset 0 -2.5px 0 var(--accent);
+    }
+
+    /* Stacked Needs You Deck */
+    .mx-deck-wrap { position: relative; padding-bottom: 14px; }
+    .mx-deck-wrap.one, .mx-deck-wrap.spread { padding-bottom: 0; }
+    .mx-deck-wrap.two { padding-bottom: 8px; }
+    .mx-deck-peek-1, .mx-deck-peek-2 {
+      position: absolute; left: 16px; right: 16px; bottom: 0; height: 18px;
+      border-radius: 10px; background: var(--surface-2); border: 1px solid var(--hair);
+      pointer-events: none;
+    }
+    .mx-deck-peek-1 {
+      left: 8px; right: 8px; bottom: 6px;
+      background: var(--surface); border-color: var(--hair-strong); opacity: 0.82;
+    }
+    .mx-deck-wrap.one .mx-deck-peek-1,
+    .mx-deck-wrap.one .mx-deck-peek-2,
+    .mx-deck-wrap.spread .mx-deck-peek-1,
+    .mx-deck-wrap.spread .mx-deck-peek-2,
+    .mx-deck-wrap.two .mx-deck-peek-2 { display: none; }
+
+    .mx-needs-stack { display: flex; flex-direction: column; gap: 10px; position: relative; z-index: 2; }
+    .mx-need-card {
+      background: var(--surface); border: 1px solid var(--hair-strong); border-radius: 10px;
+      padding: 13px 14px; box-shadow: var(--sheet-shadow);
+      display: flex; flex-direction: column; gap: 9px;
+    }
+    .mx-need-meta {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font: 500 11px/1.2 var(--ui); color: var(--muted);
+    }
+    .mx-need-meta-left { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+    .mx-need-meta strong { color: var(--ink-soft); font-weight: 600; }
+    .mx-meta-host {
+      font: 600 10px/1 var(--mono); color: var(--accent-ink); background: var(--accent-soft);
+      padding: 2.5px 6px; border-radius: 5px; white-space: nowrap; flex-shrink: 0;
+    }
+    .mx-need-title {
+      font: 600 13.5px/1.35 var(--ui); color: var(--ink); letter-spacing: -0.01em;
+      overflow-wrap: anywhere;
+    }
+    .mx-need-note {
+      font: 400 12px/1.45 var(--ui); color: var(--muted); margin-top: -2px;
+      display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+      overflow-wrap: anywhere;
+    }
+    .mx-need-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+    .mx-inline-reply { display: flex; align-items: center; gap: 6px; width: 100%; }
+    .mx-inline-reply .mx-input { flex: 1; min-width: 0; height: 29px; font-size: 12px; }
+    .mx-kbd {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 15px; height: 15px; padding: 0 4px; border-radius: 3.5px;
+      font: 700 9.5px/1 var(--mono); background: rgba(128, 128, 140, 0.22); color: inherit; opacity: 0.85;
+    }
+    .mx-btn.ghost {
+      background: transparent; border-color: transparent; box-shadow: none;
+      color: var(--muted); padding: 0 8px;
+    }
+    .mx-btn.ghost:hover:not(:disabled) { color: var(--ink); background: var(--surface-hover); }
+
+    .mx-calm-banner {
+      background: var(--surface); border: 1px solid var(--hair); border-radius: 10px;
+      padding: 13px 14px; display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; box-shadow: var(--sheet-shadow);
+    }
+    .mx-calm-left {
+      display: flex; align-items: center; gap: 9px; font: 500 12.5px/1.3 var(--ui); color: var(--ink-soft);
+    }
+
+    /* Sandboxed HTML Render & Image Preview */
+    .mx-render-preview {
+      position: relative; border-radius: 8px; overflow: hidden;
+      background: var(--well); border: 1px solid var(--hair-strong);
+      transition: border-color 140ms ease;
+    }
+    .mx-render-preview::after {
+      content: ""; position: absolute; inset: 0; border-radius: inherit;
+      box-shadow: inset 0 0 0 1px var(--preview-ring); pointer-events: none;
+    }
+    .mx-render-preview:hover { border-color: var(--accent); }
+    .mx-render-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 9px; background: var(--surface-head); border-bottom: 1px solid var(--hair);
+      font: 600 10.5px/1 var(--ui); color: var(--ink-soft);
+    }
+    .mx-render-bar-left {
+      display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .mx-render-expand {
+      appearance: none; border: 0; background: transparent; padding: 2px 4px; border-radius: 4px;
+      font: 600 10.5px/1 var(--ui); color: var(--accent-ink); cursor: pointer; flex-shrink: 0;
+    }
+    .mx-render-expand:hover { background: var(--accent-soft); }
+    .mx-preview-frame {
+      display: block; width: 100%; border: 0; background: var(--surface);
+    }
+    .mx-preview-img {
+      display: block; width: 100%; max-height: 220px; object-fit: contain; background: var(--well);
+      cursor: pointer;
+    }
+    .mx-preview-placeholder {
+      padding: 18px 12px; text-align: center; font: 500 11px/1.3 var(--ui); color: var(--muted);
+    }
+
+    /* Zero-pill Workstream & Thread Sheets */
+    .mx-ws-sheet {
+      background: var(--surface); border: 1px solid var(--hair); border-radius: 10px;
+      overflow: hidden; box-shadow: var(--sheet-shadow);
+    }
+    .mx-ws-row-wrap { border-bottom: 1px solid var(--hair); }
+    .mx-ws-row-wrap:last-child { border-bottom: none; }
+    .mx-ws-row {
+      width: 100%; border: 0; background: transparent; color: inherit; text-align: left;
+      display: flex; align-items: center; gap: 9px; padding: 9px 13px; cursor: pointer;
+      font-family: var(--ui); transition: background 100ms ease;
+    }
+    .mx-ws-row:hover { background: var(--surface-hover); }
+    .mx-ws-row.failed { background: var(--problem-soft); }
+    .mx-ws-row.merged .mx-ws-title { color: var(--ink-soft); }
+    .mx-ws-main {
+      flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 6px;
+      overflow: hidden;
+    }
+    .mx-ws-proj {
+      font: 600 11px/1.2 var(--ui); color: var(--muted); flex-shrink: 0;
+    }
+    .mx-ws-title {
+      flex: 1; min-width: 0; font: 500 12px/1.3 var(--ui); color: var(--ink);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .mx-ws-right { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .mx-meta-quiet { font: 500 10.5px/1 var(--ui); color: var(--muted); white-space: nowrap; }
+    .mx-meta-mono { font: 500 10.5px/1 var(--mono); color: var(--muted); white-space: nowrap; }
+    .mx-meta-ok { font: 600 10.5px/1 var(--ui); color: var(--ok-ink); white-space: nowrap; }
+    .mx-meta-warn { font: 600 10.5px/1 var(--ui); color: var(--warn-ink); white-space: nowrap; }
+    .mx-meta-err { font: 600 10.5px/1 var(--ui); color: var(--problem); white-space: nowrap; }
+    .mx-meta-preview {
+      display: inline-flex; align-items: center; gap: 3px;
+      font: 600 10px/1 var(--ui); color: var(--ink-soft);
+      background: var(--surface-head); border: 1px solid var(--hair-strong);
+      padding: 2.5px 6px; border-radius: 5px; cursor: pointer; white-space: nowrap;
+    }
+    .mx-meta-preview:hover { border-color: var(--accent); color: var(--ink); }
+
+    .mx-ws-detail {
+      padding: 2px 13px 11px 28px; display: flex; flex-direction: column; gap: 8px;
+      font: 400 11.5px/1.45 var(--ui); color: var(--muted);
+    }
+    .mx-ws-detail-meta {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      font: 500 10.5px/1.3 var(--mono); color: var(--muted);
+    }
+    .mx-ws-detail-snippet {
+      color: var(--ink-soft); font: 400 11.5px/1.45 var(--ui); overflow-wrap: anywhere;
+    }
+    .mx-ws-detail-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+    /* Quiet collapsible Done (recent) sheet */
+    .mx-quiet-sheet {
+      background: var(--surface); border: 1px solid var(--hair); border-radius: 10px;
+      box-shadow: var(--sheet-shadow); overflow: hidden;
+    }
+    .mx-quiet-toggle {
+      width: 100%; border: 0; background: transparent; color: var(--muted);
+      padding: 9px 13px; display: flex; align-items: center; justify-content: space-between;
+      cursor: pointer; font: 700 10px/1 var(--ui); letter-spacing: 0.07em; text-transform: uppercase;
+    }
+    .mx-quiet-toggle:hover { color: var(--ink); background: var(--surface-hover); }
+    .mx-done-list {
+      border-top: 1px solid var(--hair); padding: 8px 13px 10px;
+      display: flex; flex-direction: column; gap: 7px;
+    }
+    .mx-done-row {
+      display: flex; align-items: center; gap: 7px; font: 400 11.5px/1.35 var(--ui); color: var(--ink-soft);
+    }
+    .mx-done-ck { color: var(--ok-ink); font-weight: 700; flex-shrink: 0; }
+    .mx-done-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .mx-done-link {
+      font: 500 10.5px/1 var(--mono); color: var(--accent-ink); text-decoration: none; flex-shrink: 0;
+    }
+    .mx-done-link:hover { text-decoration: underline; }
+    .mx-done-age { font: 500 10.5px/1 var(--ui); color: var(--muted); flex-shrink: 0; }
+
+    /* Sticky Home Confirmation Toast */
+    .mx-board-toast {
+      position: sticky; bottom: 4px; z-index: 10; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 10px; border-radius: 8px;
+      background: var(--surface-head); border: 1px solid var(--accent);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.30);
+      font: 500 11.5px/1.25 var(--ui); color: var(--ink);
+    }
+    .mx-board-toast.error { border-color: var(--problem); color: var(--problem); }
+
+    /* Full-Size Preview Lightbox */
+    .mx-lightbox {
+      inset: 0; z-index: 40;
+      background: rgba(8, 8, 12, 0.74);
+      padding: 20px;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .mx-lightbox-sheet {
+      width: min(860px, 100%); max-height: 92vh;
+      background: var(--surface); border: 1px solid var(--hair-strong);
+      border-radius: 12px; overflow: hidden;
+      box-shadow: 0 22px 54px rgba(0, 0, 0, 0.52);
+      display: flex; flex-direction: column;
+    }
+    .mx-lightbox-head {
+      padding: 10px 14px; background: var(--surface-head); border-bottom: 1px solid var(--hair);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0;
+    }
+    .mx-lightbox-title-wrap {
+      display: flex; align-items: center; gap: 8px; min-width: 0;
+    }
+    .mx-lightbox-title {
+      font: 600 12.5px/1.2 var(--ui); color: var(--ink);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .mx-lightbox-sandbox-tag {
+      font: 600 10px/1 var(--mono); color: var(--muted);
+      background: var(--well); padding: 2px 6px; border-radius: 4px; flex-shrink: 0;
+    }
+    .mx-lightbox-body {
+      flex: 1; min-height: 0; padding: 12px 14px; background: var(--ground);
+      display: flex; flex-direction: column; gap: 10px; overflow: auto;
+    }
+    .mx-lightbox-frame {
+      width: 100%; height: min(64vh, 520px); border: 1px solid var(--hair-strong);
+      border-radius: 8px; background: var(--surface);
+    }
+    .mx-lightbox-img {
+      display: block; max-width: 100%; max-height: min(68vh, 560px); margin: 0 auto;
+      object-fit: contain; border-radius: 8px; border: 1px solid var(--hair);
+    }
+    .mx-lightbox-foot {
+      padding: 9px 14px; background: var(--surface-head); border-top: 1px solid var(--hair);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
 
     /* Toolbar & Inputs */
     .mx-toolbar { display: flex; align-items: center; gap: 8px; padding: 10px 14px 6px; flex-shrink: 0; }
@@ -679,7 +1029,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     @media (prefers-reduced-motion: reduce) {
-      .mx-pill, .mx-drawer, .mx-backdrop, .mx-led, .mx-reel-hub, .mx-switch-thumb {
+      .mx-pill, .mx-home-pill, .mx-drawer, .mx-backdrop, .mx-led, .mx-b-led, .mx-reel-hub, .mx-switch-thumb {
         transition: none !important;
         animation: none !important;
       }
@@ -877,6 +1227,38 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     );
   }
 
+  function homeGridIconSvg(size = 13) {
+    return svgEl(
+      "svg",
+      {
+        width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
+        "stroke-width": "2.1", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true",
+      },
+      svgEl("rect", { x: 3, y: 3, width: 7, height: 7, rx: 1.2 }),
+      svgEl("rect", { x: 14, y: 3, width: 7, height: 7, rx: 1.2 }),
+      svgEl("rect", { x: 14, y: 14, width: 7, height: 7, rx: 1.2 }),
+      svgEl("rect", { x: 3, y: 14, width: 7, height: 7, rx: 1.2 }),
+    );
+  }
+
+  function previewFrameIconSvg() {
+    return svgEl(
+      "svg",
+      {
+        width: 11, height: 11, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
+        "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true",
+      },
+      svgEl("rect", { x: 3, y: 3, width: 18, height: 18, rx: 2 }),
+      svgEl("path", { d: "M3 9h18" }),
+    );
+  }
+
+  const HOME_TAB = { id: "home", label: "Home", color: "#3EC6E0" };
+  const HOME_SHORTCUT_HINT =
+    typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent || "")
+      ? "⌘⇧H"
+      : "Ctrl+⇧H";
+
   function loadBrandFont() {
     if (typeof FontFace === "undefined" || !document.fonts) return;
     try {
@@ -1011,7 +1393,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.state = {
         open: false,
         settingsOpen: false,
-        tab: "skills",
+        tab: "home",
+        lastLibraryTab: "skills",
         search: "",
         memoryKind: "all",
         pillIcon: readPillIconPref(),
@@ -1020,6 +1403,19 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         review: null,
         reviewLoading: false,
         reviewBusyId: null,
+        board: null,
+        boardLoading: false,
+        boardError: null,
+        boardFetchedAt: 0,
+        boardFilter: "all",
+        boardDeckIndex: 0,
+        boardDeckSpread: false,
+        boardExpandedRows: new Set(),
+        boardDoneOpen: false,
+        boardReplyDrafts: new Map(),
+        boardBusyNeedId: null,
+        boardToast: null,
+        lightbox: null,
         busySkills: new Set(),
         busyControls: new Set(),
         importingGithub: false,
@@ -1042,6 +1438,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.detailCache = this.cache.detailCache;
       this.detailVersions = this.cache.detailVersions;
       this.skillMutationChains = this.cache.skillMutationChains;
+      this._previewGrants = new Map();
+      this._boardInFlight = null;
+      this._boardSerialized = "";
+      this._boardToastTimer = null;
       this._detailReqSeq = 0;
       this._lastRenderKey = "";
 
@@ -1058,7 +1458,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.bindGlobalEvents();
       this.scheduleDockSync();
       this.refreshStatus();
-      this.pollTimer = window.setInterval(() => this.refreshStatus(), 30000);
+      this.refreshBoard({ background: true, silent: true });
+      this.pollTimer = window.setInterval(() => {
+        this.refreshStatus();
+        this.refreshBoard({ background: true, silent: true });
+      }, 30000);
     }
 
     attachHost() {
@@ -1189,13 +1593,34 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         }
       }
 
-      const compact = rightEdge - leftContentRight < 112 || barRight - barLeft < 520;
+      const compact = rightEdge - leftContentRight < 220 || barRight - barLeft < 580;
       this.root.style.setProperty("--mx-dock-top", `${top}px`);
       this.root.style.setProperty("--mx-dock-right", `${Math.max(8, Math.round(vw - rightEdge))}px`);
       this.pill.setAttribute("data-compact", compact ? "true" : "false");
+      if (this.homePill) this.homePill.setAttribute("data-compact", compact ? "true" : "false");
     }
 
     buildShell() {
+      this.homeNeedsDot = el("span", { class: "mx-home-needs-dot mx-hidden", "aria-hidden": "true" });
+      this.homeBadge = el("span", { class: "mx-home-badge mx-hidden" }, "0");
+      this.homePill = el(
+        "button",
+        {
+          type: "button",
+          class: "mx-home-pill",
+          "data-has-needs": "false",
+          "aria-label": "Open Work Board Home",
+          "aria-expanded": "false",
+          title: `Work Board Home (${HOME_SHORTCUT_HINT})`,
+          onClick: () => this.openHome(),
+        },
+        this.homeNeedsDot,
+        homeGridIconSvg(12),
+        el("span", { class: "mx-home-label" }, "Home"),
+        this.homeBadge,
+        el("span", { class: "mx-dock-kbd", "aria-hidden": "true" }, HOME_SHORTCUT_HINT),
+      );
+
       this.pillReelEl = cassetteReelSvg();
       this.pillStripesEl = cassetteStripesEl();
       this.pillIconSlot = el("span", { class: "mx-pill-icon", "aria-hidden": "true" });
@@ -1210,13 +1635,15 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         },
         this.pillIconSlot, this.pillLed, this.pillText, this.pillBadge,
       );
-      this.pill.addEventListener("click", () => this.setOpen(!this.state.open));
+      this.pill.addEventListener("click", () => this.openLibrary());
       this.pill.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          this.setOpen(!this.state.open);
+          this.openLibrary();
         }
       });
+
+      this.dockGroup = el("div", { class: "mx-dock-group" }, this.homePill, this.pill);
 
       this.backdrop = el("div", { class: "mx-backdrop mx-hidden", onClick: () => this.setOpen(false) });
 
@@ -1312,8 +1739,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.body,
       );
 
+      this.lightboxSlot = el("div");
       this.updatePillIcon();
-      this.root.append(this.pill, this.backdrop, this.drawer);
+      this.root.append(this.dockGroup, this.backdrop, this.drawer, this.lightboxSlot);
     }
 
     setSettingsOpen(open) {
@@ -1352,12 +1780,18 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this._keyDockTimer = this._clickDockTimer = this._reattachTimer = null;
 
       this._onKeydown = (e) => {
-        if (e.key === "Escape" && this.state.settingsOpen) {
+        if (e.key === "Escape" && this.state.lightbox) {
+          e.preventDefault();
+          this.closeLightbox();
+        } else if (e.key === "Escape" && this.state.settingsOpen) {
           e.preventDefault();
           this.setSettingsOpen(false);
         } else if (e.key === "Escape" && this.state.open) {
           e.preventDefault();
           this.setOpen(false);
+        } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "h") {
+          e.preventDefault();
+          this.toggleHome();
         } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "m") {
           e.preventDefault();
           this.setOpen(!this.state.open);
@@ -1421,7 +1855,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         if (this[k]) { window.clearInterval(this[k]); this[k] = null; }
       }
       if (this._dockRaf) { window.cancelAnimationFrame(this._dockRaf); this._dockRaf = null; }
-      for (const k of ["_clickDockTimer", "_keyDockTimer", "_reattachTimer"]) {
+      for (const k of ["_clickDockTimer", "_keyDockTimer", "_reattachTimer", "_boardToastTimer"]) {
         if (this[k]) { window.clearTimeout(this[k]); this[k] = null; }
       }
       if (this._onKeydown) window.removeEventListener("keydown", this._onKeydown);
@@ -1493,17 +1927,56 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     visibleTabs() {
-      return computeVisibleTabs(this.state.features);
+      return [HOME_TAB, ...computeVisibleTabs(this.state.features)];
+    }
+
+    boardNeedsCount() {
+      const b = this.state.board;
+      return b && Array.isArray(b.waiting_on_you) ? b.waiting_on_you.length : 0;
+    }
+
+    updateHomeDockUi() {
+      const count = this.boardNeedsCount();
+      const hasNeeds = count > 0;
+      if (this.homePill) {
+        this.homePill.setAttribute("data-has-needs", hasNeeds ? "true" : "false");
+        this.homePill.setAttribute(
+          "aria-label",
+          hasNeeds
+            ? `Open Work Board Home (${count} waiting on you)`
+            : "Open Work Board Home",
+        );
+      }
+      if (this.homeNeedsDot) this.homeNeedsDot.classList.toggle("mx-hidden", !hasNeeds);
+      if (this.homeBadge) {
+        this.homeBadge.textContent = String(count);
+        this.homeBadge.classList.toggle("mx-hidden", !hasNeeds);
+      }
+      if (this.homeTabCountBadge) {
+        this.homeTabCountBadge.textContent = String(count);
+        this.homeTabCountBadge.classList.toggle("mx-hidden", !hasNeeds);
+      }
     }
 
     renderTabs() {
       if (!this.tabsBar) return;
       const tabs = this.visibleTabs();
-      if (!tabs.some((t) => t.id === this.state.tab)) this.state.tab = "skills";
+      if (!tabs.some((t) => t.id === this.state.tab)) this.state.tab = "home";
       this.tabsBar.textContent = "";
       this.tabsBar.setAttribute("data-many", tabs.length > 5 ? "true" : "false");
       this.tabButtons = {};
+      this.homeTabCountBadge = null;
+      const needsCount = this.boardNeedsCount();
       for (const t of tabs) {
+        let countBadge = null;
+        if (t.id === "home") {
+          countBadge = el(
+            "span",
+            { class: needsCount > 0 ? "mx-tab-count" : "mx-tab-count mx-hidden" },
+            String(needsCount),
+          );
+          this.homeTabCountBadge = countBadge;
+        }
         const tabBtn = el(
           "button",
           {
@@ -1514,7 +1987,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             onFocus: () => this.prefetchTab(t.id),
           },
           el("span", { class: "mx-tab-lamp", style: { background: t.color, color: t.color } }),
-          el("span", null, t.label),
+          el("span", { class: "mx-tab-label-wrap" }, el("span", null, t.label), countBadge),
         );
         this.tabButtons[t.id] = tabBtn;
         this.tabsBar.appendChild(tabBtn);
@@ -1545,6 +2018,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     setDetailCache(cacheKey, data) { this.cache.setDetail(cacheKey, data); }
 
     prefetchTab(tabId) {
+      if (tabId === "home") {
+        if (this.state.open && !this.state.board && !this._boardInFlight) {
+          this.refreshBoard({ background: true, silent: true });
+        }
+        return;
+      }
       if (!this.state.open || !this.state.status || !this.state.status.hub_reachable) return;
       if (this.state.items[tabId] !== null || this.inFlightTabs.has(tabId) || this.state.tabErrors[tabId]) return;
       this.loadTab(tabId, { background: true, silent: true });
@@ -1582,6 +2061,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     contextualHubPath() {
       if (this.state.view && this.state.view.kind === "review") return "/";
+      if (this.state.tab === "home") return "/";
       return ALL_TABS.some((t) => t.id === this.state.tab) ? `/${this.state.tab}` : "/";
     }
 
@@ -1839,6 +2319,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.setBanner("ok", "Sync triggered.");
         if (this.state.view.kind === "review") {
           await this.loadReview({ background: Boolean(this.state.review) });
+        } else if (this.state.tab === "home") {
+          await this.refreshBoard({ background: Boolean(this.state.board), force: true });
         } else {
           await this.loadTab(this.state.tab, { background: this.state.items[this.state.tab] !== null, force: true });
         }
@@ -1854,28 +2336,75 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       }
     }
 
+    openHome() {
+      if (this.state.open) {
+        this.selectTab("home");
+      } else {
+        this.selectTab("home", { skipLoadIfClosed: true });
+        this.setOpen(true);
+      }
+    }
+
+    openLibrary() {
+      if (this.state.open && this.state.tab !== "home") {
+        this.setOpen(false);
+        return;
+      }
+      const targetTab =
+        this.state.tab === "home"
+          ? this.state.lastLibraryTab || "skills"
+          : this.state.tab || "skills";
+      if (this.state.open) {
+        this.selectTab(targetTab);
+      } else {
+        this.selectTab(targetTab, { skipLoadIfClosed: true });
+        this.setOpen(true);
+      }
+    }
+
+    toggleHome() {
+      if (this.state.open && this.state.tab === "home" && this.state.view.kind === "list") {
+        this.setOpen(false);
+      } else {
+        this.openHome();
+      }
+    }
+
     setOpen(open) {
       this.state.open = open;
       this.setSettingsOpen(false);
+      if (!open) this.closeLightbox();
       this.root.setAttribute("data-open", open ? "true" : "false");
       this.pill.setAttribute("aria-expanded", open ? "true" : "false");
       this.pill.setAttribute("aria-hidden", open ? "true" : "false");
       this.pill.tabIndex = open ? -1 : 0;
       this.pill.classList.toggle("mx-hidden", open);
+      if (this.homePill) {
+        this.homePill.setAttribute("aria-expanded", open && this.state.tab === "home" ? "true" : "false");
+        this.homePill.setAttribute("aria-hidden", open ? "true" : "false");
+        this.homePill.tabIndex = open ? -1 : 0;
+      }
+      this.dockGroup.classList.toggle("mx-hidden", open);
       if (open) {
         this.root.setAttribute("data-theme", detectTheme());
+        this.drawer.setAttribute("data-mode", this.state.tab === "home" ? "home" : "library");
         this.backdrop.classList.remove("mx-hidden");
         this.drawer.classList.remove("mx-hidden");
         requestAnimationFrame(() => {
           this.backdrop.classList.add("open");
           this.drawer.classList.add("open");
         });
-        if (this.state.lastError && !this.state.banner) this.setBanner("error", this.state.lastError);
-        this.state.tabErrors[this.state.tab] = null;
+        if (this.state.tab !== "home" && this.state.lastError && !this.state.banner) {
+          this.setBanner("error", this.state.lastError);
+        }
+        if (this.state.tab !== "home") this.state.tabErrors[this.state.tab] = null;
         this.refreshStatus();
         if (this.state.view.kind === "review") {
           this.renderBody();
           this.loadReview({ background: Boolean(this.state.review) });
+        } else if (this.state.tab === "home") {
+          this.renderBody();
+          this.refreshBoard({ background: Boolean(this.state.board), force: true });
         } else if (this.state.view.kind === "list") {
           const cached = this.state.items[this.state.tab] !== null;
           if (cached) this.renderBody();
@@ -1897,28 +2426,37 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       }
     }
 
-    selectTab(tabId) {
+    selectTab(tabId, opts = {}) {
       this.setSettingsOpen(false);
       this._detailReqSeq++;
       this.state.detailLoading = false;
       this.state.tab = tabId;
+      if (tabId !== "home") this.state.lastLibraryTab = tabId;
       this.state.view = { kind: "list" };
       this.state.search = "";
       this.searchInput.value = "";
       this.setBanner(null, null);
-      this.state.tabErrors[tabId] = null;
+      if (tabId !== "home") this.state.tabErrors[tabId] = null;
+      if (this.drawer) this.drawer.setAttribute("data-mode", tabId === "home" ? "home" : "library");
       for (const [id, tabBtn] of Object.entries(this.tabButtons)) {
         tabBtn.setAttribute("aria-selected", id === tabId ? "true" : "false");
       }
       this.updateToolbar();
       this.renderAttentionBar();
+      if (opts.skipLoadIfClosed && !this.state.open) return;
+      if (tabId === "home") {
+        this.renderBody();
+        this.refreshBoard({ background: Boolean(this.state.board) });
+        return;
+      }
       const cached = this.state.items[tabId] !== null;
       if (cached) this.renderBody();
       this.loadTab(tabId, { background: cached });
     }
 
     updateToolbar() {
-      this.toolbar.classList.toggle("mx-hidden", this.state.view.kind !== "list");
+      const hideToolbar = this.state.view.kind !== "list" || this.state.tab === "home";
+      this.toolbar.classList.toggle("mx-hidden", hideToolbar);
       const labels = { skills: "+ Add skill", subagents: "+ New subagent", memory: "+ New note" };
       const label = labels[this.state.tab];
       this.newBtn.classList.toggle("mx-hidden", !label);
@@ -1926,6 +2464,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     async loadTab(tabId, opts = {}) {
+      if (tabId === "home") return this.refreshBoard(opts);
       const options = typeof opts === "boolean" ? { force: opts, background: false } : (opts || {});
       const force = Boolean(options.force);
       const hasCached = this.state.items[tabId] !== null;
@@ -2046,6 +2585,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.updateToolbar();
       this.body.textContent = "";
+      this.body.setAttribute("data-board", v.kind === "list" && this.state.tab === "home" ? "true" : "false");
       this.body.style.setProperty("--tab-color", this.activeTabColor());
 
       if (this.state.detailLoading && v.kind === "list") {
@@ -2058,6 +2598,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       else if (v.kind === "new") this.renderNewForm();
       else {
         const renderers = {
+          home: () => this.renderHomeBoard(),
           skills: () => this.renderSkillsList(),
           instructions: () => this.renderInstructionsList(),
           memory: () => this.renderMemoryList(),
@@ -2069,6 +2610,851 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         if (renderers[this.state.tab]) renderers[this.state.tab]();
       }
       if (preserveScroll) this.body.scrollTop = prevScroll;
+    }
+
+    // -------------------------------------------------------------------------
+    // Live Work Board (Home Tab)
+    // -------------------------------------------------------------------------
+
+    isHomeActive() {
+      return this.state.open && this.state.tab === "home" && this.state.view.kind === "list";
+    }
+
+    setBoardToast(kind, text) {
+      if (this._boardToastTimer) {
+        window.clearTimeout(this._boardToastTimer);
+        this._boardToastTimer = null;
+      }
+      this.state.boardToast = text ? { kind, text } : null;
+      if (text) {
+        this._boardToastTimer = window.setTimeout(() => {
+          this._boardToastTimer = null;
+          this.state.boardToast = null;
+          if (this.isHomeActive()) this.renderBody();
+        }, 4200);
+      }
+      if (this.isHomeActive()) this.renderBody();
+    }
+
+    async refreshBoard(opts = {}) {
+      const background = Boolean(opts && opts.background);
+      const silent = Boolean(opts && opts.silent);
+      const force = Boolean(opts && opts.force);
+      if (this._boardInFlight && !force) return this._boardInFlight;
+
+      this.state.boardLoading = true;
+      if (!background && !silent && this.isHomeActive()) this.renderBody();
+
+      const promise = (async () => {
+        try {
+          const data = await client.getBoard();
+          const serialized = safeSerialize(data);
+          const changed = serialized !== this._boardSerialized || !this.state.board;
+          this._boardSerialized = serialized;
+          this.state.board = data;
+          this.state.boardError = null;
+          this.state.boardFetchedAt = Date.now();
+          this.updateHomeDockUi();
+
+          const activeEl = this.shadow && this.shadow.activeElement;
+          const typingReply = Boolean(activeEl && activeEl.classList && activeEl.classList.contains("mx-board-reply-input"));
+          if (this.isHomeActive() && (!typingReply || force || !background) && (changed || !background)) {
+            this.renderBody();
+          }
+          return data;
+        } catch (err) {
+          const msg = (err && err.message) || "Couldn't load Work Board.";
+          if (!silent) {
+            this.state.boardError = msg;
+            if (this.isHomeActive()) this.renderBody();
+          }
+          return null;
+        } finally {
+          this.state.boardLoading = false;
+          if (this._boardInFlight === promise) this._boardInFlight = null;
+          if (!silent && this.isHomeActive()) {
+            const activeEl = this.shadow && this.shadow.activeElement;
+            const typingReply = Boolean(activeEl && activeEl.classList && activeEl.classList.contains("mx-board-reply-input"));
+            if (!typingReply) this.renderBody();
+          }
+        }
+      })();
+
+      this._boardInFlight = promise;
+      return promise;
+    }
+
+    jumpToThread(envId, threadId) {
+      const target = buildThreadPath(envId, threadId);
+      if (!target) return false;
+      this.closeLightbox();
+      this.setOpen(false);
+      try {
+        window.history.pushState({}, "", target);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+        return true;
+      } catch {
+        try {
+          window.location.assign(target);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    }
+
+    async submitNeedAction(need, rawText) {
+      if (!need || this.state.boardBusyNeedId) return;
+      const action = buildNeedAction(need, rawText);
+      if (!action) {
+        this.setBoardToast("error", "Enter a reply before sending.");
+        return;
+      }
+      this.state.boardBusyNeedId = need.id;
+      this.state.boardToast = null;
+      if (this.isHomeActive()) this.renderBody();
+      try {
+        const res = await client.runBoardAction(action);
+        if (res && res.ok === false) {
+          throw new Error(res.message || "Action failed.");
+        }
+        this.state.boardReplyDrafts.delete(need.id);
+        const targetLabel = need.project_title || "thread";
+        const verb = action.type === "signal_workflow" ? "Sent workflow signal to" : "Sent reply to";
+        this.setBoardToast("ok", `${verb} ${targetLabel}.`);
+        await this.refreshBoard({ background: true, force: true });
+      } catch (err) {
+        this.setBoardToast("error", (err && err.message) || "Couldn't send reply.");
+      } finally {
+        this.state.boardBusyNeedId = null;
+        if (this.isHomeActive()) this.renderBody();
+      }
+    }
+
+    ensurePreviewGrant(preview) {
+      if (!preview || !preview.attachment_id) return null;
+      const key = preview.attachment_id;
+      const existing = this._previewGrants.get(key);
+      const now = Date.now();
+      if (existing) {
+        if (existing.status === "loading") return existing;
+        if (existing.status === "ready" && now < existing.expiresAt - 30_000) return existing;
+      }
+
+      const candidates = previewFileCandidates(preview);
+      if (!candidates.length) {
+        const bad = { status: "error", error: "Unsupported preview format." };
+        this._previewGrants.set(key, bad);
+        return bad;
+      }
+
+      const entry = { status: "loading", url: "", file: candidates[0], expiresAt: 0, error: "" };
+      this._previewGrants.set(key, entry);
+
+      (async () => {
+        let lastErr = "Preview unavailable.";
+        for (const file of candidates) {
+          try {
+            const res = await client.getBoardPreviewGrant(file);
+            const resolvedUrl = buildPreviewGrantUrl(API_BASE, res && res.url);
+            if (!resolvedUrl) {
+              lastErr = "Invalid preview grant URL.";
+              continue;
+            }
+            const ttlMs = Math.max(30, Number((res && res.expires_in_secs) || 300)) * 1000;
+            this._previewGrants.set(key, {
+              status: "ready",
+              url: resolvedUrl,
+              file,
+              expiresAt: Date.now() + ttlMs,
+              error: "",
+            });
+            if (this.state.lightbox && this.state.lightbox.preview && this.state.lightbox.preview.attachment_id === key) {
+              this.state.lightbox.resolvedUrl = resolvedUrl;
+              this.renderLightbox();
+            }
+            if (this.isHomeActive()) this.renderBody();
+            return;
+          } catch (err) {
+            lastErr = (err && err.message) || lastErr;
+            if (err && err.status && err.status !== 404) break;
+          }
+        }
+        this._previewGrants.set(key, { status: "error", url: "", file: candidates[0], expiresAt: 0, error: lastErr });
+        if (this.state.lightbox && this.state.lightbox.preview && this.state.lightbox.preview.attachment_id === key) {
+          this.state.lightbox.error = lastErr;
+          this.renderLightbox();
+        }
+        if (this.isHomeActive()) this.renderBody();
+      })();
+
+      return entry;
+    }
+
+    openLightbox(preview, meta = {}) {
+      if (!preview) return;
+      const grant = this.ensurePreviewGrant(preview);
+      this.state.lightbox = {
+        preview,
+        title: preview.title || (preview.kind === "html_render" ? "HTML Render" : "Image preview"),
+        resolvedUrl: grant && grant.status === "ready" ? grant.url : "",
+        error: grant && grant.status === "error" ? grant.error : "",
+        contextLabel: meta.contextLabel || "",
+        need: meta.need || null,
+      };
+      this.renderLightbox();
+    }
+
+    closeLightbox() {
+      if (!this.state.lightbox) return;
+      this.state.lightbox = null;
+      this.renderLightbox();
+    }
+
+    renderLightbox() {
+      if (!this.lightboxSlot) return;
+      this.lightboxSlot.textContent = "";
+      const lb = this.state.lightbox;
+      if (!lb) return;
+
+      const isHtml = String(lb.preview && lb.preview.kind) === "html_render";
+      let contentNode;
+      if (lb.resolvedUrl) {
+        contentNode = isHtml
+          ? el("iframe", {
+              class: "mx-lightbox-frame",
+              sandbox: "allow-scripts allow-forms",
+              referrerpolicy: "no-referrer",
+              title: lb.title,
+              src: lb.resolvedUrl,
+            })
+          : el("img", {
+              class: "mx-lightbox-img",
+              src: lb.resolvedUrl,
+              alt: lb.title,
+              referrerpolicy: "no-referrer",
+            });
+      } else if (lb.error) {
+        contentNode = emptyBox(lb.error);
+      } else {
+        contentNode = emptyBox("Loading sandboxed preview…");
+      }
+
+      let footer = null;
+      if (lb.contextLabel || (lb.need && lb.need.can_reply_via_cli && lb.need.choices && lb.need.choices.length)) {
+        const primaryChoice =
+          lb.need && lb.need.can_reply_via_cli && Array.isArray(lb.need.choices) && lb.need.choices[0]
+            ? lb.need.choices[0]
+            : null;
+        footer = el(
+          "div", { class: "mx-lightbox-foot" },
+          el("span", { class: "mx-meta-quiet" }, lb.contextLabel || ""),
+          primaryChoice
+            ? btn(primaryChoice, {
+                variant: "primary",
+                disabled: Boolean(this.state.boardBusyNeedId),
+                onClick: () => {
+                  const need = lb.need;
+                  this.closeLightbox();
+                  this.submitNeedAction(need, primaryChoice);
+                },
+              })
+            : null,
+        );
+      }
+
+      const sheet = el(
+        "div",
+        { class: "mx-lightbox-sheet", role: "dialog", "aria-modal": "true", "aria-label": lb.title, onClick: (e) => e.stopPropagation() },
+        el(
+          "div", { class: "mx-lightbox-head" },
+          el(
+            "div", { class: "mx-lightbox-title-wrap" },
+            el("span", { class: "mx-lightbox-title" }, lb.title),
+            isHtml ? el("span", { class: "mx-lightbox-sandbox-tag" }, "sandboxed") : null,
+          ),
+          btn("Close", { variant: "sm", onClick: () => this.closeLightbox() }),
+        ),
+        el("div", { class: "mx-lightbox-body" }, contentNode),
+        footer,
+      );
+
+      this.lightboxSlot.appendChild(
+        el("div", { class: "mx-lightbox", onClick: () => this.closeLightbox() }, sheet),
+      );
+    }
+
+    renderPreviewEmbed(preview, { contextLabel = "", need = null } = {}) {
+      const grant = this.ensurePreviewGrant(preview);
+      const isHtml = String(preview.kind || "") === "html_render";
+      const title = preview.title || (isHtml ? "HTML preview" : "Image preview");
+      const label = isHtml ? `HTML Render · ${title}` : `Image · ${title}`;
+
+      let bodyNode;
+      if (grant && grant.status === "ready" && grant.url) {
+        if (isHtml) {
+          const h = Math.min(Math.max(Number(preview.height || 180), 140), 250);
+          bodyNode = el("iframe", {
+            class: "mx-preview-frame",
+            sandbox: "allow-scripts allow-forms",
+            referrerpolicy: "no-referrer",
+            loading: "lazy",
+            title,
+            src: grant.url,
+            style: { height: `${h}px` },
+          });
+        } else {
+          bodyNode = el("img", {
+            class: "mx-preview-img",
+            src: grant.url,
+            alt: title,
+            loading: "lazy",
+            referrerpolicy: "no-referrer",
+            onClick: () => this.openLightbox(preview, { contextLabel, need }),
+          });
+        }
+      } else if (grant && grant.status === "error") {
+        bodyNode = el("div", { class: "mx-preview-placeholder" }, grant.error || "Preview unavailable.");
+      } else {
+        bodyNode = el("div", { class: "mx-preview-placeholder" }, "Loading preview…");
+      }
+
+      return el(
+        "div", { class: "mx-render-preview", "data-preview-id": preview.attachment_id },
+        el(
+          "div", { class: "mx-render-bar" },
+          el("span", { class: "mx-render-bar-left" }, previewFrameIconSvg(), el("span", null, label)),
+          el(
+            "button",
+            {
+              type: "button",
+              class: "mx-render-expand",
+              onClick: () => this.openLightbox(preview, { contextLabel, need }),
+            },
+            "Expand ⤢",
+          ),
+        ),
+        bodyNode,
+      );
+    }
+
+    renderNeedCard(need, fallbackEnvId) {
+      const envId = need.environment_id || fallbackEnvId || "";
+      const threadPath = buildThreadPath(envId, need.thread_id);
+      const relTime = formatRelativeTime(need.updated_at);
+      const kindLbl = blockerKindLabel(need.kind);
+      const busy = this.state.boardBusyNeedId === need.id;
+      const anyBusy = Boolean(this.state.boardBusyNeedId);
+      const choices = Array.isArray(need.choices) ? need.choices : [];
+      const previews = Array.isArray(need.previews) ? need.previews : [];
+
+      const metaParts = [el("strong", null, need.project_title || "Workspace")];
+      if (kindLbl) metaParts.push(` · ${kindLbl}`);
+      if (relTime) metaParts.push(` · ${relTime}`);
+
+      const cardChildren = [
+        el(
+          "div", { class: "mx-need-meta" },
+          el("span", { class: "mx-need-meta-left" }, ...metaParts),
+          need.machine_name ? el("span", { class: "mx-meta-host" }, need.machine_name) : null,
+        ),
+        el("div", { class: "mx-need-title" }, need.headline || "Waiting on your input"),
+      ];
+
+      if (need.context_snippet && need.context_snippet !== need.headline) {
+        cardChildren.push(el("div", { class: "mx-need-note" }, need.context_snippet));
+      }
+
+      if (previews.length > 0) {
+        const ctxLabel = [need.project_title, need.headline].filter(Boolean).join(" · ");
+        for (const p of previews.slice(0, 2)) {
+          cardChildren.push(this.renderPreviewEmbed(p, { contextLabel: ctxLabel, need }));
+        }
+      }
+
+      if (need.can_reply_via_cli) {
+        if (choices.length > 0) {
+          cardChildren.push(
+            el(
+              "div", { class: "mx-need-actions" },
+              choices.map((choice, idx) =>
+                btn(
+                  [el("span", { class: "mx-kbd", "aria-hidden": "true" }, String(idx + 1)), el("span", null, choice)],
+                  {
+                    variant: idx === 0 ? "primary" : "",
+                    disabled: anyBusy,
+                    onClick: () => this.submitNeedAction(need, choice),
+                  },
+                ),
+              ),
+              threadPath
+                ? btn("Open thread ↗", { variant: "ghost", onClick: () => this.jumpToThread(envId, need.thread_id) })
+                : null,
+            ),
+          );
+        }
+
+        const draft = this.state.boardReplyDrafts.get(need.id) || "";
+        const sendCurrentDraft = () => {
+          const val = (this.state.boardReplyDrafts.get(need.id) || "").trim();
+          if (val) this.submitNeedAction(need, val);
+        };
+        const inputEl = el("input", {
+          type: "text",
+          class: "mx-input mx-board-reply-input",
+          "aria-label": `Reply to ${need.project_title || "thread"}`,
+          placeholder: need.kind === "workflow_wait" ? "Send signal response…" : "Reply inline…",
+          disabled: anyBusy,
+          onInput: (e) => {
+            this.state.boardReplyDrafts.set(need.id, e.target.value);
+          },
+          onKeydown: (e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              sendCurrentDraft();
+            }
+          },
+        });
+        inputEl.value = draft;
+
+        cardChildren.push(
+          el(
+            "div", { class: "mx-inline-reply" },
+            inputEl,
+            btn(busy ? "Sending…" : "Send", {
+              variant: choices.length === 0 ? "primary" : "",
+              disabled: anyBusy,
+              onClick: sendCurrentDraft,
+            }),
+            choices.length === 0 && threadPath
+              ? btn("Open thread ↗", { variant: "ghost", onClick: () => this.jumpToThread(envId, need.thread_id) })
+              : null,
+          ),
+        );
+      } else {
+        const nativeHint =
+          need.kind === "secret_request"
+            ? "Secret values stay local — enter directly in T3 Code."
+            : need.kind === "approval_request"
+              ? "Native approval requires confirmation in T3 Code."
+              : "Complete this request directly in T3 Code.";
+        cardChildren.push(
+          el(
+            "div", { class: "mx-need-actions" },
+            threadPath
+              ? btn("Open in T3 Code ↗", {
+                  variant: "primary",
+                  onClick: () => this.jumpToThread(envId, need.thread_id),
+                })
+              : null,
+            el("span", { class: "mx-meta-quiet" }, nativeHint),
+          ),
+        );
+      }
+
+      return el("article", { class: "mx-need-card", "data-need-id": need.id }, ...cardChildren);
+    }
+
+    renderNeedsDeck(model) {
+      const needs = model.waitingOnYou;
+      const total = needs.length;
+      const section = el("section", { class: "mx-b-section", "aria-label": "Needs you" });
+
+      if (total === 0) {
+        section.append(
+          el(
+            "div", { class: "mx-sec-head" },
+            el("span", { class: "mx-sec-label" }, el("span", { class: "mx-b-led live" }), el("span", null, "Needs you")),
+          ),
+          el(
+            "div", { class: "mx-calm-banner", "data-calm": "true" },
+            el("div", { class: "mx-calm-left" }, el("span", { class: "mx-b-led live" }), el("span", null, "All clear — nothing waiting on you.")),
+          ),
+        );
+        return section;
+      }
+
+      const idx = Math.max(0, Math.min(this.state.boardDeckIndex, total - 1));
+      this.state.boardDeckIndex = idx;
+      const spread = Boolean(this.state.boardDeckSpread) || total === 1;
+      const heading = total === 1 ? "Needs you · 1" : spread ? `Needs you · ${total}` : `Needs you · ${idx + 1} of ${total}`;
+
+      const headRight = [];
+      if (total > 1) {
+        if (!spread) {
+          headRight.push(
+            el("button", {
+              type: "button", class: "mx-sec-action", "aria-label": "Previous item", disabled: idx === 0,
+              onClick: () => { this.state.boardDeckIndex = Math.max(0, idx - 1); this.renderBody(); },
+            }, "‹"),
+            el("button", {
+              type: "button", class: "mx-sec-action", "aria-label": "Next item", disabled: idx >= total - 1,
+              onClick: () => { this.state.boardDeckIndex = Math.min(total - 1, idx + 1); this.renderBody(); },
+            }, "›"),
+          );
+        }
+        headRight.push(
+          el("button", {
+            type: "button", class: "mx-sec-action",
+            onClick: () => { this.state.boardDeckSpread = !this.state.boardDeckSpread; this.renderBody(); },
+          }, this.state.boardDeckSpread ? "Stack" : `Show all ${total}`),
+        );
+      }
+
+      const visibleNeeds = spread ? needs : [needs[idx]];
+      const deckClass = [
+        "mx-deck-wrap",
+        total === 1 ? "one" : total === 2 ? "two" : "",
+        spread ? "spread" : "",
+      ].filter(Boolean).join(" ");
+
+      section.append(
+        el(
+          "div", { class: "mx-sec-head" },
+          el("span", { class: "mx-sec-label" }, el("span", { class: "mx-b-led warn" }), el("span", null, heading)),
+          headRight.length ? el("div", { class: "mx-sec-right" }, ...headRight) : null,
+        ),
+        el(
+          "div", { class: deckClass },
+          el("div", { class: "mx-needs-stack" }, visibleNeeds.map((n) => this.renderNeedCard(n, model.environmentId))),
+          el("div", { class: "mx-deck-peek-1", "aria-hidden": "true" }),
+          el("div", { class: "mx-deck-peek-2", "aria-hidden": "true" }),
+        ),
+      );
+      return section;
+    }
+
+    renderWorkPhaseSection({ label, ledClass, items, rightNote = "", showProjectPrefix = false, phaseKind = "working" }) {
+      if (!items.length) return null;
+      const rows = items.map((item) => {
+        const expanded = this.state.boardExpandedRows.has(item.key);
+        const rowLed = item.isFailed
+          ? "err"
+          : item.isBlocked
+            ? "warn"
+            : phaseKind === "merged"
+              ? "merged"
+              : phaseKind === "review"
+                ? "warn"
+                : "pulse";
+        const rowCls = [
+          "mx-ws-row",
+          item.isFailed ? "failed" : "",
+          phaseKind === "merged" ? "merged" : "",
+        ].filter(Boolean).join(" ");
+
+        const rightItems = [];
+        if (item.previews && item.previews.length > 0) {
+          const firstPreview = item.previews[0];
+          rightItems.push(
+            el("button", {
+              type: "button",
+              class: "mx-meta-preview",
+              onClick: (e) => {
+                e.stopPropagation();
+                this.openLightbox(firstPreview, { contextLabel: `${item.projectTitle} · ${item.title}` });
+              },
+            }, "Preview ⤢"),
+          );
+        }
+
+        const rollup = formatSubagentRollup(item.subagentCounts);
+        if (rollup && phaseKind === "working") {
+          rightItems.push(el("span", { class: "mx-meta-mono" }, rollup));
+        }
+
+        if (phaseKind === "review") {
+          if (item.pr && item.pr.number) {
+            rightItems.push(el("span", { class: "mx-meta-mono" }, `#${item.pr.number}`));
+          }
+          const ciLabel = item.pr ? checksStateLabel(item.pr.checks_state) : "";
+          if (ciLabel) {
+            const ciCls =
+              item.pr.checks_state === "passing"
+                ? "mx-meta-ok"
+                : item.pr.checks_state === "failing"
+                  ? "mx-meta-err"
+                  : "mx-meta-warn";
+            rightItems.push(el("span", { class: ciCls }, ciLabel));
+          }
+        } else if (phaseKind === "merged") {
+          if (item.pr && item.pr.number) {
+            rightItems.push(el("span", { class: "mx-meta-mono" }, `#${item.pr.number}`));
+          }
+          rightItems.push(el("span", { class: "mx-meta-quiet" }, "Awaiting deploy"));
+        } else {
+          if (item.isFailed) {
+            rightItems.push(el("span", { class: "mx-meta-err" }, "Failed"));
+          } else if (item.isBlocked) {
+            rightItems.push(el("span", { class: "mx-meta-warn" }, "Blocked"));
+          } else if (item.pr && item.pr.number) {
+            rightItems.push(el("span", { class: "mx-meta-mono" }, `#${item.pr.number}`));
+          } else {
+            const age = formatRelativeTime(item.updatedAt);
+            if (age) rightItems.push(el("span", { class: "mx-meta-quiet" }, age));
+          }
+        }
+
+        const threadPath = buildThreadPath(item.environmentId, item.threadId);
+        let detailNode = null;
+        if (expanded) {
+          const metaTokens = [];
+          if (item.id) metaTokens.push(item.id);
+          if (item.projectTitle) metaTokens.push(item.projectTitle);
+          if (item.branch) metaTokens.push(item.branch);
+          if (item.pr && item.pr.number) {
+            const ciTxt = checksStateLabel(item.pr.checks_state);
+            metaTokens.push(ciTxt ? `PR #${item.pr.number} (${ciTxt})` : `PR #${item.pr.number}`);
+          }
+          if (item.verification) metaTokens.push(item.verification);
+          if (item.reviewStatus) metaTokens.push(item.reviewStatus);
+
+          const detailParts = [];
+          if (metaTokens.length) {
+            detailParts.push(el("div", { class: "mx-ws-detail-meta" }, metaTokens.join(" · ")));
+          }
+          if (item.snippet) {
+            detailParts.push(el("div", { class: "mx-ws-detail-snippet" }, item.snippet));
+          }
+          if (item.previews && item.previews.length > 0) {
+            detailParts.push(this.renderPreviewEmbed(item.previews[0], { contextLabel: `${item.projectTitle} · ${item.title}` }));
+          }
+          const actionBtns = [];
+          if (threadPath) {
+            actionBtns.push(
+              btn("Open thread ↗", { variant: "sm", onClick: () => this.jumpToThread(item.environmentId, item.threadId) }),
+            );
+          }
+          if (item.pr && item.pr.url) {
+            actionBtns.push(
+              btn(item.pr.number ? `View PR #${item.pr.number} ↗` : "View PR ↗", {
+                variant: "sm ghost",
+                onClick: () => window.open(item.pr.url, "_blank", "noopener,noreferrer"),
+              }),
+            );
+          }
+          if (actionBtns.length) {
+            detailParts.push(el("div", { class: "mx-ws-detail-actions" }, ...actionBtns));
+          }
+          detailNode = el("div", { class: "mx-ws-detail" }, ...detailParts);
+        }
+
+        return el(
+          "div",
+          { class: expanded ? "mx-ws-row-wrap open" : "mx-ws-row-wrap", "data-ws-key": item.key },
+          el(
+            "button",
+            {
+              type: "button",
+              class: rowCls,
+              "aria-expanded": expanded ? "true" : "false",
+              onClick: () => {
+                if (this.state.boardExpandedRows.has(item.key)) this.state.boardExpandedRows.delete(item.key);
+                else this.state.boardExpandedRows.add(item.key);
+                this.renderBody();
+              },
+            },
+            el("span", { class: `mx-b-led ${rowLed}` }),
+            el(
+              "span", { class: "mx-ws-main" },
+              showProjectPrefix && item.projectTitle ? el("span", { class: "mx-ws-proj" }, `${item.projectTitle} ·`) : null,
+              el("span", { class: "mx-ws-title" }, item.title),
+            ),
+            el("span", { class: "mx-ws-right" }, ...rightItems),
+          ),
+          detailNode,
+        );
+      });
+
+      return el(
+        "section", { class: "mx-b-section", "data-phase": phaseKind },
+        el(
+          "div", { class: "mx-sec-head" },
+          el("span", { class: "mx-sec-label" }, el("span", { class: `mx-b-led ${ledClass}` }), el("span", null, `${label} · ${items.length}`)),
+          rightNote ? el("span", { class: "mx-meta-quiet" }, rightNote) : null,
+        ),
+        el("div", { class: "mx-ws-sheet" }, ...rows),
+      );
+    }
+
+    renderDoneSection(doneItems) {
+      if (!doneItems.length) return null;
+      const open = Boolean(this.state.boardDoneOpen);
+      const toggle = el(
+        "button",
+        {
+          type: "button",
+          class: "mx-quiet-toggle",
+          "aria-expanded": open ? "true" : "false",
+          onClick: () => {
+            this.state.boardDoneOpen = !this.state.boardDoneOpen;
+            this.renderBody();
+          },
+        },
+        el("span", null, `Done (recent) · ${doneItems.length}`),
+        el("span", { "aria-hidden": "true" }, open ? "▾" : "▸"),
+      );
+
+      let list = null;
+      if (open) {
+        list = el(
+          "div", { class: "mx-done-list" },
+          doneItems.map((d) => {
+            const age = formatRelativeTime(d.completedAt);
+            const titleText = d.projectTitle ? `${d.projectTitle} · ${d.title}` : d.title;
+            return el(
+              "div", { class: "mx-done-row" },
+              el("span", { class: "mx-done-ck", "aria-hidden": "true" }, "✓"),
+              el("span", { class: "mx-done-title", title: titleText }, titleText),
+              d.prUrl && d.prOrCommit
+                ? el("a", { class: "mx-done-link", href: d.prUrl, target: "_blank", rel: "noopener noreferrer" }, d.prOrCommit)
+                : d.prOrCommit
+                  ? el("span", { class: "mx-meta-mono" }, d.prOrCommit)
+                  : null,
+              age ? el("span", { class: "mx-done-age" }, age) : null,
+            );
+          }),
+        );
+      }
+
+      return el("section", { class: "mx-quiet-sheet", "data-phase": "done" }, toggle, list);
+    }
+
+    renderHomeBoard() {
+      const board = this.state.board;
+      const err = this.state.boardError;
+
+      if (!board && this.state.boardLoading) {
+        this.body.appendChild(emptyBox("Loading Work Board…"));
+        return;
+      }
+
+      if (!board && err) {
+        this.body.appendChild(
+          el(
+            "div", { class: "mx-calm-banner" },
+            el("div", { class: "mx-calm-left" }, el("span", { class: "mx-b-led err" }), el("span", null, err)),
+            btn("Retry", { variant: "sm", onClick: () => this.refreshBoard({ background: false, force: true }) }),
+          ),
+        );
+        return;
+      }
+
+      let model = groupBoardWork(board || {}, { projectFilter: this.state.boardFilter });
+      if (
+        this.state.boardFilter !== "all" &&
+        !model.projectFilters.some((p) => p.id.toLowerCase() === this.state.boardFilter.toLowerCase())
+      ) {
+        this.state.boardFilter = "all";
+        model = groupBoardWork(board || {}, { projectFilter: "all" });
+      }
+
+      const updatedAgo = this.state.boardFetchedAt ? formatRelativeTime(this.state.boardFetchedAt) : "";
+      const headSub = [model.machineName, updatedAgo].filter(Boolean).join(" · ");
+
+      const filterButtons = [];
+      if (model.projectFilters.length > 1) {
+        filterButtons.push(
+          el("button", {
+            type: "button", class: "mx-filter-btn", "aria-pressed": this.state.boardFilter === "all" ? "true" : "false",
+            onClick: () => { this.state.boardFilter = "all"; this.state.boardDeckIndex = 0; this.renderBody(); },
+          }, "All"),
+        );
+        for (const proj of model.projectFilters) {
+          const active = this.state.boardFilter.toLowerCase() === proj.id.toLowerCase();
+          filterButtons.push(
+            el("button", {
+              type: "button", class: "mx-filter-btn", "aria-pressed": active ? "true" : "false",
+              onClick: () => { this.state.boardFilter = proj.id; this.state.boardDeckIndex = 0; this.renderBody(); },
+            }, proj.title),
+          );
+        }
+      }
+
+      this.body.appendChild(
+        el(
+          "div", { class: "mx-board-head" },
+          el(
+            "div", { class: "mx-board-title-wrap" },
+            el("span", { class: "mx-board-dash", "aria-hidden": "true" }),
+            el("span", { class: "mx-board-title" }, "Home"),
+            headSub ? el("span", { class: "mx-board-sub" }, headSub) : null,
+          ),
+          el(
+            "div", { class: "mx-board-controls" },
+            filterButtons.length ? el("div", { class: "mx-filter-bar", role: "group", "aria-label": "Filter by project" }, ...filterButtons) : null,
+            btn(this.state.boardLoading ? "Refreshing…" : "Refresh", {
+              variant: "sm",
+              disabled: this.state.boardLoading,
+              onClick: () => this.refreshBoard({ background: true, force: true }),
+            }),
+          ),
+        ),
+      );
+
+      if (err) {
+        this.body.appendChild(
+          el(
+            "div", { class: "mx-readonly-note" },
+            el("span", null, `Showing last snapshot — ${err}`),
+            btn("Retry", { variant: "sm", onClick: () => this.refreshBoard({ background: true, force: true }) }),
+          ),
+        );
+      }
+
+      this.body.appendChild(this.renderNeedsDeck(model));
+
+      const showProjectPrefix = this.state.boardFilter === "all" && model.projectFilters.length > 1;
+      const sections = [
+        this.renderWorkPhaseSection({
+          label: "Working",
+          ledClass: "pulse",
+          items: model.groups.working,
+          rightNote: "Click any row for details",
+          showProjectPrefix,
+          phaseKind: "working",
+        }),
+        this.renderWorkPhaseSection({
+          label: "Ready for review",
+          ledClass: "warn",
+          items: model.groups.readyForReview,
+          showProjectPrefix,
+          phaseKind: "review",
+        }),
+        this.renderWorkPhaseSection({
+          label: "Merged — awaiting deploy",
+          ledClass: "merged",
+          items: model.groups.mergedAwaitingDeploy,
+          rightNote: "Merged ≠ Done",
+          showProjectPrefix,
+          phaseKind: "merged",
+        }),
+        this.renderDoneSection(model.groups.done),
+      ].filter(Boolean);
+
+      if (sections.length > 0) {
+        for (const s of sections) this.body.appendChild(s);
+      } else if (model.waitingOnYou.length === 0) {
+        this.body.appendChild(emptyBox("No active threads or workstreams reported on this machine yet."));
+      }
+
+      if (this.state.boardToast) {
+        this.body.appendChild(
+          el(
+            "div",
+            {
+              class: this.state.boardToast.kind === "error" ? "mx-board-toast error" : "mx-board-toast",
+              role: "status",
+            },
+            el("span", null, this.state.boardToast.text),
+            btn("×", {
+              variant: "sm ghost",
+              "aria-label": "Dismiss",
+              onClick: () => this.setBoardToast(null, null),
+            }),
+          ),
+        );
+      }
     }
 
     matchesSearch(...fields) {
