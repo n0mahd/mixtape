@@ -237,11 +237,7 @@ pub struct InstructionSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_reads_agents_md: Option<ClaudeAgentsMd>,
     /// Agents opted out of Global `AGENTS.md`.
-    #[serde(
-        rename = "global-off",
-        default,
-        skip_serializing_if = "BTreeSet::is_empty"
-    )]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub global_off: BTreeSet<HarnessKind>,
     /// Per-project instruction file rules, keyed by project slug -> instruction filename
     /// (for example `"CLAUDE.md"`, `"AGENTS.md"`, `"GEMINI.md"`, `"CLAUDE.local.md"`).
@@ -404,13 +400,14 @@ impl InstructionBridgeKind {
 }
 
 /// Returns whether `name` is a plain single-segment root filename without path separators,
-/// traversal (`..`), or NUL bytes.
+/// traversal (`..`), or control characters (including NUL).
 fn is_plain_root_filename(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
         && !name.contains(['/', '\\', '\0'])
         && !name.contains("..")
+        && !name.chars().any(char::is_control)
 }
 
 /// Returns the local git-excluded bridge that lets `harness` read `source_file` in a
@@ -427,9 +424,10 @@ fn is_plain_root_filename(name: &str) -> bool {
 ///   it natively.)
 /// - `AGENTS.md`: Claude Code -> `CLAUDE.md` import (`@AGENTS.md`); Gemini -> symlink
 ///   `GEMINI.md`. (All other 10 agents read `AGENTS.md` natively.)
-/// - `GEMINI.md`: Codex, `OpenCode`, Pi, Amp, Muse, Grok, Cursor, Kiro -> symlink
-///   `AGENTS.md`; Claude Code -> `CLAUDE.md` import (`@GEMINI.md`). (Antigravity, Gemini,
-///   Copilot read `GEMINI.md` natively.)
+/// - `GEMINI.md`: Codex, `OpenCode`, Pi, Amp, Muse, Cursor, Kiro -> symlink `AGENTS.md`;
+///   Claude Code -> `CLAUDE.md` import (`@GEMINI.md`). (Antigravity, Gemini, Copilot read
+///   `GEMINI.md` natively; Grok skips git-ignored files so a local git-excluded bridge
+///   would be ignored.)
 #[must_use]
 pub fn bridge_for_project_instruction(
     source_file: &str,
@@ -487,7 +485,6 @@ pub fn bridge_for_project_instruction(
             | HarnessKind::Pi
             | HarnessKind::Amp
             | HarnessKind::Muse
-            | HarnessKind::Grok
             | HarnessKind::Cursor
             | HarnessKind::Kiro => Some(InstructionBridgeKind::Symlink {
                 link_name: "AGENTS.md",
@@ -974,7 +971,7 @@ mod tests {
             ("GEMINI.md", Antigravity, None),
             ("GEMINI.md", Amp, sym("AGENTS.md", "GEMINI.md")),
             ("GEMINI.md", Muse, sym("AGENTS.md", "GEMINI.md")),
-            ("GEMINI.md", Grok, sym("AGENTS.md", "GEMINI.md")),
+            ("GEMINI.md", Grok, None),
             ("GEMINI.md", Cursor, sym("AGENTS.md", "GEMINI.md")),
             ("GEMINI.md", Gemini, None),
             ("GEMINI.md", Copilot, None),
@@ -1008,10 +1005,28 @@ mod tests {
             "CLAUDE..md",
             "README.md",
             "CLAUDE.md\0",
+            "CLAUDE.md\n",
+            "CLAUDE.md\r",
+            "CLAUDE.md\t",
+            "CLAUDE.md\x1b",
         ] {
             for h in HarnessKind::ALL {
                 assert_eq!(bridge_for_project_instruction(bad, h), None, "{bad:?} {h}");
             }
         }
+    }
+
+    #[test]
+    fn legacy_instructions_settings_deserialize_with_empty_defaults() {
+        let legacy: Placements =
+            serde_json::from_str(r#"{"instructions":{"claude-reads-agents-md":"alongside"}}"#)
+                .unwrap();
+        assert_eq!(
+            legacy.instructions.claude_reads_agents_md,
+            Some(ClaudeAgentsMd::Alongside)
+        );
+        assert!(legacy.instructions.global_off.is_empty());
+        assert!(legacy.instructions.project.is_empty());
+        assert!(!legacy.instructions.is_default());
     }
 }

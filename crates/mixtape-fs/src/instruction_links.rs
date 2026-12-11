@@ -23,13 +23,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use mixtape_core::catalog::placement::{InstructionBridgeKind, bridge_for_project_instruction};
 use mixtape_core::kernel::HarnessKind;
 
-use crate::atomic::write_atomic;
+use crate::atomic::{temp_beside, write_atomic};
 use crate::project_links::read_tracked_from;
 use crate::safe_path::{check_no_symlinks_along, read_bounded_regular};
 
@@ -90,6 +90,7 @@ fn is_plain_root_filename(name: &str) -> bool {
         && name != ".."
         && !name.contains(['/', '\\', '\0'])
         && !name.contains("..")
+        && !name.chars().any(char::is_control)
 }
 
 /// Renders the exact contents of a Mixtape-managed Claude import bridge file.
@@ -231,22 +232,96 @@ fn ensure_real_dir_no_symlink(path: &Path, label: &str) -> Result<(), Instructio
     }
 }
 
+fn ensure_real_file_no_symlink(path: &Path, label: &str) -> Result<(), InstructionBridgeError> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(InstructionBridgeError::NotGitRepo),
+        Err(e) => Err(InstructionBridgeError::Io(format!(
+            "Can't inspect {label}: {e}."
+        ))),
+        Ok(m) if m.file_type().is_symlink() => Err(InstructionBridgeError::Symlink(format!(
+            "{label} is a symlink; refusing to follow it."
+        ))),
+        Ok(m) if !m.is_file() => Err(InstructionBridgeError::NotGitRepo),
+        Ok(_) => Ok(()),
+    }
+}
+
+fn clean_absolute_base(base: &Path) -> Result<PathBuf, InstructionBridgeError> {
+    let raw_abs = if base.is_absolute() {
+        base.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| {
+                InstructionBridgeError::Io(format!("Can't determine current directory: {e}."))
+            })?
+            .join(base)
+    };
+    let mut out = PathBuf::new();
+    for comp in raw_abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return Err(InstructionBridgeError::Io(
+                        "Base path escaped the filesystem root.".to_owned(),
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                out.push(comp);
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn resolve_dir_no_symlinks(
     base: &Path,
     raw: &Path,
     label: &str,
 ) -> Result<PathBuf, InstructionBridgeError> {
     ensure_real_dir_no_symlink(base, label)?;
+    let base_abs = clean_absolute_base(base)?;
+    ensure_real_dir_no_symlink(&base_abs, label)?;
     if raw.is_absolute() {
-        if raw.components().any(|c| matches!(c, Component::ParentDir)) {
-            return Err(InstructionBridgeError::Symlink(format!(
-                "{label} contains parent traversal in an absolute path; refusing to follow it."
-            )));
+        let mut raw_comps = Vec::new();
+        for comp in raw.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    return Err(InstructionBridgeError::Symlink(format!(
+                        "{label} contains parent traversal in an absolute path; refusing to follow it."
+                    )));
+                }
+                Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                    raw_comps.push(comp);
+                }
+            }
         }
-        ensure_real_dir_no_symlink(raw, label)?;
-        return Ok(raw.to_path_buf());
+        // Walk every component below the longest common prefix with `base_abs` so
+        // intermediate symlinks in `raw` are always rejected while preserving OS-level
+        // ancestor symlinks shared with `base_abs` (such as macOS `/var -> /private/var`).
+        let base_comps: Vec<Component<'_>> = base_abs.components().collect();
+        let common_len = base_comps
+            .iter()
+            .zip(raw_comps.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        let mut cur = PathBuf::new();
+        for comp in &raw_comps[..common_len] {
+            cur.push(comp);
+        }
+        for comp in &raw_comps[common_len..] {
+            cur.push(comp);
+            if matches!(comp, Component::Normal(_)) {
+                ensure_real_dir_no_symlink(&cur, label)?;
+            }
+        }
+        ensure_real_dir_no_symlink(&cur, label)?;
+        return Ok(cur);
     }
-    let mut cur = base.to_path_buf();
+    let mut cur = base_abs;
     for comp in raw.components() {
         match comp {
             Component::CurDir => {}
@@ -272,6 +347,20 @@ fn resolve_dir_no_symlinks(
     }
     ensure_real_dir_no_symlink(&cur, label)?;
     Ok(cur)
+}
+
+fn has_linked_worktrees(git_dirs: &GitDirs) -> bool {
+    if git_dirs.git_dir != git_dirs.common_dir {
+        return true;
+    }
+    let worktrees_dir = git_dirs.common_dir.join("worktrees");
+    match fs::symlink_metadata(&worktrees_dir) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
+            fs::read_dir(&worktrees_dir).map_or(true, |mut it| it.next().is_some())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Ok(_) | Err(_) => true,
+    }
 }
 
 fn resolve_git_dirs(project_root: &Path) -> Result<GitDirs, InstructionBridgeError> {
@@ -354,6 +443,14 @@ fn resolve_git_dirs(project_root: &Path) -> Result<GitDirs, InstructionBridgeErr
         return Err(InstructionBridgeError::NotGitRepo);
     };
 
+    // Verify both `git_dir` and `common_dir` are real git directories (valid for normal
+    // repos, unborn repos, linked worktrees, and submodules) before touching `info/exclude`.
+    ensure_real_file_no_symlink(&git_dir.join("HEAD"), "git HEAD")?;
+    if common_dir != git_dir {
+        ensure_real_file_no_symlink(&common_dir.join("HEAD"), "git common HEAD")?;
+    }
+    ensure_real_dir_no_symlink(&common_dir.join("objects"), "git objects")?;
+
     let exclude_path = common_dir.join("info/exclude");
     check_no_symlinks_along(&common_dir, &exclude_path, false).map_err(|e| {
         if e.kind() == io::ErrorKind::InvalidInput {
@@ -403,12 +500,21 @@ fn write_exclude_file(
     content: &str,
 ) -> Result<(), InstructionBridgeError> {
     let info_dir = common_dir.join("info");
-    check_no_symlinks_along(common_dir, &info_dir, true)
-        .map_err(|e| InstructionBridgeError::Symlink(format!("Refusing unsafe .git/info: {e}.")))?;
+    check_no_symlinks_along(common_dir, &info_dir, true).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidInput {
+            InstructionBridgeError::Symlink(format!("Refusing unsafe .git/info: {e}."))
+        } else {
+            InstructionBridgeError::Io(format!("Can't inspect .git/info: {e}."))
+        }
+    })?;
     fs::create_dir_all(&info_dir)
         .map_err(|e| InstructionBridgeError::Io(format!("Can't create .git/info: {e}.")))?;
     check_no_symlinks_along(common_dir, exclude_path, false).map_err(|e| {
-        InstructionBridgeError::Symlink(format!("Refusing unsafe .git/info/exclude: {e}."))
+        if e.kind() == io::ErrorKind::InvalidInput {
+            InstructionBridgeError::Symlink(format!("Refusing unsafe .git/info/exclude: {e}."))
+        } else {
+            InstructionBridgeError::Io(format!("Can't inspect .git/info/exclude: {e}."))
+        }
     })?;
     write_atomic(exclude_path, content.as_bytes(), None)
         .map_err(|e| InstructionBridgeError::Io(format!("Can't update .git/info/exclude: {e}.")))
@@ -481,8 +587,9 @@ fn render_bridge_exclude(current: &str, entries: &BTreeSet<String>) -> String {
 }
 
 fn source_is_regular_file(project_root: &Path, source_file: &str) -> bool {
-    fs::symlink_metadata(project_root.join(source_file))
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    let path = project_root.join(source_file);
+    fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        && read_mixtape_bridge_import_file(&path).is_none()
 }
 
 fn read_mixtape_bridge_import_file(path: &Path) -> Option<String> {
@@ -604,61 +711,168 @@ fn plan_desired_bridges(
     Ok(plan)
 }
 
+fn create_file_no_clobber(out_path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    let tmp = temp_beside(out_path)?;
+    let write_res = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let link_res = fs::hard_link(&tmp, out_path);
+    let _ = fs::remove_file(&tmp);
+    match link_res {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn verify_mixtape_owned_for_replace(
+    out_path: &Path,
+    output_name: &str,
+    was_symlink: bool,
+    currently_excluded: &BTreeSet<String>,
+) -> Result<bool, InstructionBridgeError> {
+    match fs::symlink_metadata(out_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(InstructionBridgeError::Io(format!(
+            "Can't inspect {output_name} before replacing: {e}."
+        ))),
+        Ok(meta) if was_symlink && meta.file_type().is_symlink() => {
+            let link_target = fs::read_link(out_path).map_err(|e| {
+                InstructionBridgeError::Io(format!("Can't read symlink {output_name}: {e}."))
+            })?;
+            Ok(currently_excluded.contains(output_name)
+                && is_known_bridge_symlink(output_name, &link_target))
+        }
+        Ok(meta) if !was_symlink && meta.is_file() => {
+            Ok(read_mixtape_bridge_import_file(out_path).is_some())
+        }
+        Ok(_) => Ok(false),
+    }
+}
+
+fn replace_bridge_atomic(
+    out_path: &Path,
+    output_name: &str,
+    bridge: &InstructionBridgeKind,
+) -> Result<(), InstructionBridgeError> {
+    match bridge {
+        InstructionBridgeKind::Symlink { target, .. } => {
+            #[cfg(unix)]
+            {
+                let tmp = temp_beside(out_path).map_err(|e| {
+                    InstructionBridgeError::Io(format!(
+                        "Can't allocate temp symlink for {output_name}: {e}."
+                    ))
+                })?;
+                std::os::unix::fs::symlink(target, &tmp).map_err(|e| {
+                    InstructionBridgeError::Io(format!(
+                        "Can't create temp symlink {output_name} -> {target}: {e}."
+                    ))
+                })?;
+                if let Err(e) = fs::rename(&tmp, out_path) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(InstructionBridgeError::Io(format!(
+                        "Can't replace bridge {output_name}: {e}."
+                    )));
+                }
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            Err(InstructionBridgeError::Io(
+                "Instruction bridge symlinks require Unix symlink support.".to_owned(),
+            ))
+        }
+        InstructionBridgeKind::ClaudeImport { import_target, .. } => {
+            let content = render_claude_import_bridge(import_target);
+            write_atomic(out_path, content.as_bytes(), None).map_err(|e| {
+                InstructionBridgeError::Io(format!("Can't write bridge file {output_name}: {e}."))
+            })
+        }
+    }
+}
+
 fn apply_planned_writes(
     project_root: &Path,
     writes: BTreeMap<String, PlannedWrite>,
-    created: &mut Vec<String>,
+    currently_excluded: &BTreeSet<String>,
+    active_names: &mut BTreeSet<String>,
+    outcome: &mut InstructionBridgeOutcome,
 ) -> Result<(), InstructionBridgeError> {
     if !writes.is_empty() {
         ensure_real_dir_no_symlink(project_root, "project_root")?;
     }
+    let mut added_skipped = false;
     for (output_name, plan) in writes {
         let out_path = project_root.join(&output_name);
-        let (replace_symlink, replace_file, bridge) = match plan {
-            PlannedWrite::Create(b) => (false, false, b),
-            PlannedWrite::Replace {
-                was_symlink,
-                bridge: b,
-            } => (was_symlink, !was_symlink, b),
-        };
-        match bridge {
-            InstructionBridgeKind::Symlink { target, .. } => {
-                if replace_symlink || replace_file {
-                    fs::remove_file(&out_path).map_err(|e| {
-                        InstructionBridgeError::Io(format!(
-                            "Can't replace bridge {output_name}: {e}."
-                        ))
-                    })?;
-                }
+        match plan {
+            PlannedWrite::Create(InstructionBridgeKind::Symlink { target, .. }) => {
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(&target, &out_path).map_err(|e| {
-                    InstructionBridgeError::Io(format!(
-                        "Can't create symlink {output_name} -> {target}: {e}."
-                    ))
-                })?;
+                match std::os::unix::fs::symlink(&target, &out_path) {
+                    Ok(()) => outcome.created.push(output_name),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        active_names.remove(&output_name);
+                        outcome.skipped_existing.push(output_name);
+                        added_skipped = true;
+                    }
+                    Err(e) => {
+                        return Err(InstructionBridgeError::Io(format!(
+                            "Can't create symlink {output_name} -> {target}: {e}."
+                        )));
+                    }
+                }
                 #[cfg(not(unix))]
                 return Err(InstructionBridgeError::Io(
                     "Instruction bridge symlinks require Unix symlink support.".to_owned(),
                 ));
-                created.push(output_name);
             }
-            InstructionBridgeKind::ClaudeImport { import_target, .. } => {
-                if replace_symlink {
-                    fs::remove_file(&out_path).map_err(|e| {
+            PlannedWrite::Create(InstructionBridgeKind::ClaudeImport { import_target, .. }) => {
+                let content = render_claude_import_bridge(&import_target);
+                let created =
+                    create_file_no_clobber(&out_path, content.as_bytes()).map_err(|e| {
                         InstructionBridgeError::Io(format!(
-                            "Can't replace bridge symlink {output_name}: {e}."
+                            "Can't write bridge file {output_name}: {e}."
                         ))
                     })?;
+                if created {
+                    outcome.created.push(output_name);
+                } else {
+                    active_names.remove(&output_name);
+                    outcome.skipped_existing.push(output_name);
+                    added_skipped = true;
                 }
-                let content = render_claude_import_bridge(&import_target);
-                write_atomic(&out_path, content.as_bytes(), None).map_err(|e| {
-                    InstructionBridgeError::Io(format!(
-                        "Can't write bridge file {output_name}: {e}."
-                    ))
-                })?;
-                created.push(output_name);
+            }
+            PlannedWrite::Replace {
+                was_symlink,
+                bridge,
+            } => {
+                if !verify_mixtape_owned_for_replace(
+                    &out_path,
+                    &output_name,
+                    was_symlink,
+                    currently_excluded,
+                )? {
+                    active_names.remove(&output_name);
+                    outcome.skipped_existing.push(output_name);
+                    added_skipped = true;
+                    continue;
+                }
+                replace_bridge_atomic(&out_path, &output_name, &bridge)?;
+                outcome.created.push(output_name);
             }
         }
+    }
+    if added_skipped {
+        outcome.skipped_existing.sort();
     }
     Ok(())
 }
@@ -668,18 +882,24 @@ fn remove_stale_bridges(
     tracked: &crate::project_links::Tracked,
     currently_excluded: &BTreeSet<String>,
     active_names: &BTreeSet<String>,
+    preserve_shared_exclude: bool,
     final_excluded: &mut BTreeSet<String>,
     removed: &mut Vec<String>,
 ) -> Result<(), InstructionBridgeError> {
+    ensure_real_dir_no_symlink(project_root, "project_root")?;
     for stale_name in currently_excluded.difference(active_names) {
         if tracked.covers(stale_name) {
-            final_excluded.remove(stale_name);
+            if !preserve_shared_exclude {
+                final_excluded.remove(stale_name);
+            }
             continue;
         }
         let stale_path = project_root.join(stale_name);
         match fs::symlink_metadata(&stale_path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                final_excluded.remove(stale_name);
+                if !preserve_shared_exclude {
+                    final_excluded.remove(stale_name);
+                }
             }
             Err(e) => {
                 return Err(InstructionBridgeError::Io(format!(
@@ -700,7 +920,9 @@ fn remove_stale_bridges(
                     })?;
                     removed.push(stale_name.clone());
                 }
-                final_excluded.remove(stale_name);
+                if !preserve_shared_exclude {
+                    final_excluded.remove(stale_name);
+                }
             }
             Ok(meta) if meta.is_file() => {
                 if read_mixtape_bridge_import_file(&stale_path).is_some() {
@@ -711,10 +933,14 @@ fn remove_stale_bridges(
                     })?;
                     removed.push(stale_name.clone());
                 }
-                final_excluded.remove(stale_name);
+                if !preserve_shared_exclude {
+                    final_excluded.remove(stale_name);
+                }
             }
             Ok(_) => {
-                final_excluded.remove(stale_name);
+                if !preserve_shared_exclude {
+                    final_excluded.remove(stale_name);
+                }
             }
         }
     }
@@ -749,7 +975,7 @@ pub fn sync_project_instruction_bridges(
     // Phase 3: Plan desired bridges without modifying anything yet.
     let BridgePlan {
         writes,
-        active_names,
+        mut active_names,
         mut outcome,
     } = plan_desired_bridges(project_root, &deduped, &tracked, &currently_excluded)?;
 
@@ -764,16 +990,27 @@ pub fn sync_project_instruction_bridges(
     }
 
     // Phase 5: Create or replace desired Mixtape-owned bridges.
-    apply_planned_writes(project_root, writes, &mut outcome.created)?;
+    apply_planned_writes(
+        project_root,
+        writes,
+        &currently_excluded,
+        &mut active_names,
+        &mut outcome,
+    )?;
 
     // Phase 6 (Invariant 5): Remove stale Mixtape-managed bridges listed in our exclude
     // block that are no longer active, re-verifying ownership on disk before deletion.
-    let mut final_excluded = pre_exclude;
+    // When linked worktrees share `<common_dir>/info/exclude`, keep existing shared
+    // exclude entries so sibling worktrees are never exposed in `git status` or orphaned.
+    let preserve_shared_exclude = has_linked_worktrees(&git_dirs);
+    let mut final_excluded: BTreeSet<String> =
+        currently_excluded.union(&active_names).cloned().collect();
     remove_stale_bridges(
         project_root,
         &tracked,
         &currently_excluded,
         &active_names,
+        preserve_shared_exclude,
         &mut final_excluded,
         &mut outcome.removed,
     )?;
@@ -878,14 +1115,24 @@ mod tests {
                 present.insert(source.to_owned(), FileFacts::default());
                 let before = project_access(harness, source, &present, ClaudeAgentsMd::Never);
                 let bridge = bridge_for_project_instruction(source, harness);
+                let skips_ignored = mixtape_harness::readers::readers_of(harness)
+                    .and_then(|r| r.project)
+                    .is_some_and(|p| p.skips_ignored);
                 if before == Access::Direct {
                     assert_eq!(
                         bridge, None,
                         "{harness} already reads {source} directly and must not bridge"
                     );
+                } else if skips_ignored {
+                    assert_eq!(
+                        bridge, None,
+                        "{harness} skips git-ignored files and must not use a local git-excluded bridge for {source}"
+                    );
                 } else {
                     let b = bridge.unwrap_or_else(|| {
-                        panic!("{harness} does not directly read {source} ({before:?}), expected bridge")
+                        panic!(
+                            "{harness} does not directly read {source} ({before:?}), expected bridge"
+                        )
                     });
                     let mut after = present.clone();
                     match &b {
@@ -894,6 +1141,7 @@ mod tests {
                                 (*link_name).to_owned(),
                                 FileFacts {
                                     links_to: Some(target.clone()),
+                                    ignored: true,
                                     ..FileFacts::default()
                                 },
                             );
@@ -906,6 +1154,7 @@ mod tests {
                                 (*file_name).to_owned(),
                                 FileFacts {
                                     imports: BTreeSet::from([import_target.clone()]),
+                                    ignored: true,
                                     ..FileFacts::default()
                                 },
                             );
@@ -1393,6 +1642,435 @@ mod tests {
         assert!(matches!(
             sync_project_instruction_bridges(&sym_wt, &[symlink_bridge("AGENTS.md", "CLAUDE.md")]),
             Err(InstructionBridgeError::Symlink(_))
+        ));
+    }
+
+    #[test]
+    fn newly_git_added_bridges_are_preserved_while_exclude_is_cleaned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("repo");
+        init_repo(&proj, &[("AGENTS.md", "# Shared rules\n")]);
+
+        // Create both a symlink bridge (GEMINI.md -> AGENTS.md) and a ClaudeImport bridge (CLAUDE.md).
+        let desired = vec![
+            symlink_bridge("GEMINI.md", "AGENTS.md"),
+            import_bridge("CLAUDE.md", "AGENTS.md"),
+        ];
+        let out = sync_project_instruction_bridges(&proj, &desired).unwrap();
+        assert_eq!(out.created, vec!["CLAUDE.md", "GEMINI.md"]);
+
+        // User explicitly force-adds both Mixtape-created bridges into git.
+        git(&proj, &["add", "-f", "GEMINI.md", "CLAUDE.md"]);
+
+        // Toggling off must refuse to delete the now-tracked bridges while cleaning up exclude.
+        let out_off = sync_project_instruction_bridges(&proj, &[]).unwrap();
+        assert_eq!(out_off, InstructionBridgeOutcome::default());
+        assert_eq!(
+            fs::read_link(proj.join("GEMINI.md")).unwrap(),
+            PathBuf::from("AGENTS.md")
+        );
+        assert_eq!(
+            fs::read_to_string(proj.join("CLAUDE.md")).unwrap(),
+            format!("{BRIDGE_MARKER}\n@AGENTS.md\n")
+        );
+        let exclude = fs::read_to_string(proj.join(".git/info/exclude")).unwrap();
+        assert!(!exclude.contains(BRIDGE_EXCLUDE_START), "{exclude}");
+        assert!(!exclude.contains("/GEMINI.md"), "{exclude}");
+        assert!(!exclude.contains("/CLAUDE.md"), "{exclude}");
+    }
+
+    #[test]
+    fn unborn_repo_works_and_symlinked_or_unreadable_git_index_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Unborn git repo (no commits yet, `.git/index` missing) works cleanly.
+        let unborn = tmp.path().join("unborn");
+        fs::create_dir_all(&unborn).unwrap();
+        git(&unborn, &["init", "-q", "-b", "main"]);
+        fs::write(unborn.join("CLAUDE.md"), "# Unborn rules\n").unwrap();
+        assert!(fs::symlink_metadata(unborn.join(".git/index")).is_err());
+
+        let out =
+            sync_project_instruction_bridges(&unborn, &[symlink_bridge("AGENTS.md", "CLAUDE.md")])
+                .unwrap();
+        assert_eq!(out.created, vec!["AGENTS.md"]);
+        assert_eq!(
+            fs::read_link(unborn.join("AGENTS.md")).unwrap(),
+            PathBuf::from("CLAUDE.md")
+        );
+        let out_off = sync_project_instruction_bridges(&unborn, &[]).unwrap();
+        assert_eq!(out_off.removed, vec!["AGENTS.md"]);
+
+        // 2. Symlinked `.git/index` fails closed (Err) without creating bridges.
+        let sym_idx_repo = tmp.path().join("sym_idx");
+        init_repo(&sym_idx_repo, &[("CLAUDE.md", "# Rules\n")]);
+        let outside_idx = tmp.path().join("outside_index");
+        fs::copy(sym_idx_repo.join(".git/index"), &outside_idx).unwrap();
+        fs::remove_file(sym_idx_repo.join(".git/index")).unwrap();
+        std::os::unix::fs::symlink(&outside_idx, sym_idx_repo.join(".git/index")).unwrap();
+        assert!(matches!(
+            sync_project_instruction_bridges(
+                &sym_idx_repo,
+                &[symlink_bridge("AGENTS.md", "CLAUDE.md")]
+            ),
+            Err(InstructionBridgeError::Io(_))
+        ));
+        assert!(fs::symlink_metadata(sym_idx_repo.join("AGENTS.md")).is_err());
+
+        // 3. Directory at `.git/index` fails closed.
+        let dir_idx_repo = tmp.path().join("dir_idx");
+        init_repo(&dir_idx_repo, &[("CLAUDE.md", "# Rules\n")]);
+        fs::remove_file(dir_idx_repo.join(".git/index")).unwrap();
+        fs::create_dir(dir_idx_repo.join(".git/index")).unwrap();
+        assert!(matches!(
+            sync_project_instruction_bridges(
+                &dir_idx_repo,
+                &[symlink_bridge("AGENTS.md", "CLAUDE.md")]
+            ),
+            Err(InstructionBridgeError::Io(_))
+        ));
+        assert!(fs::symlink_metadata(dir_idx_repo.join("AGENTS.md")).is_err());
+
+        // 4. Unreadable `.git/index` (`0o000`) fails closed (skip permission assertion under root).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let unreadable_repo = tmp.path().join("unreadable_idx");
+            init_repo(&unreadable_repo, &[("CLAUDE.md", "# Rules\n")]);
+            let idx_path = unreadable_repo.join(".git/index");
+            fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o000)).unwrap();
+            let actually_unreadable = fs::File::open(&idx_path).is_err();
+            if actually_unreadable {
+                assert!(matches!(
+                    sync_project_instruction_bridges(
+                        &unreadable_repo,
+                        &[symlink_bridge("AGENTS.md", "CLAUDE.md")]
+                    ),
+                    Err(InstructionBridgeError::Io(_))
+                ));
+                assert!(fs::symlink_metadata(unreadable_repo.join("AGENTS.md")).is_err());
+            }
+            let _ = fs::set_permissions(&idx_path, fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    #[test]
+    fn rejects_intermediate_symlinks_in_gitdir_and_commondir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        init_repo(&main, &[("CLAUDE.md", "# Rules\n")]);
+
+        // 1. Intermediate symlink in absolute `gitdir:`.
+        let real_parent = tmp.path().join("real_parent");
+        fs::create_dir_all(&real_parent).unwrap();
+        let real_repo = real_parent.join("inner");
+        init_repo(&real_repo, &[("CLAUDE.md", "# Rules\n")]);
+        let link_parent = tmp.path().join("link_parent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+
+        let wt_inter = tmp.path().join("wt_inter");
+        fs::create_dir_all(&wt_inter).unwrap();
+        fs::write(wt_inter.join("CLAUDE.md"), "# Rules\n").unwrap();
+        fs::write(
+            wt_inter.join(".git"),
+            format!("gitdir: {}\n", link_parent.join("inner/.git").display()),
+        )
+        .unwrap();
+        assert!(matches!(
+            sync_project_instruction_bridges(
+                &wt_inter,
+                &[symlink_bridge("AGENTS.md", "CLAUDE.md")]
+            ),
+            Err(InstructionBridgeError::Symlink(_))
+        ));
+
+        // 2. Symlink `commondir` file.
+        let wt_sym_common = tmp.path().join("wt_sym_common");
+        let fake_gitdir = tmp.path().join("fake_gitdir_sym_file");
+        fs::create_dir_all(&wt_sym_common).unwrap();
+        fs::create_dir_all(&fake_gitdir).unwrap();
+        fs::write(wt_sym_common.join("CLAUDE.md"), "# Rules\n").unwrap();
+        fs::write(fake_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let real_commondir_file = tmp.path().join("real_commondir_file");
+        fs::write(
+            &real_commondir_file,
+            format!("{}\n", main.join(".git").display()),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real_commondir_file, fake_gitdir.join("commondir")).unwrap();
+        fs::write(
+            wt_sym_common.join(".git"),
+            format!("gitdir: {}\n", fake_gitdir.display()),
+        )
+        .unwrap();
+        assert!(matches!(
+            sync_project_instruction_bridges(
+                &wt_sym_common,
+                &[symlink_bridge("AGENTS.md", "CLAUDE.md")]
+            ),
+            Err(InstructionBridgeError::Symlink(_))
+        ));
+
+        // 3. Intermediate symlink in `commondir` (both absolute and relative).
+        for (name, common_target) in [
+            (
+                "abs_commondir_inter",
+                link_parent.join("inner/.git").display().to_string(),
+            ),
+            (
+                "rel_commondir_inter",
+                "../link_parent/inner/.git".to_owned(),
+            ),
+        ] {
+            let wt = tmp.path().join(format!("wt_{name}"));
+            let gd = tmp.path().join(format!("gd_{name}"));
+            fs::create_dir_all(&wt).unwrap();
+            fs::create_dir_all(&gd).unwrap();
+            fs::write(wt.join("CLAUDE.md"), "# Rules\n").unwrap();
+            fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            fs::write(gd.join("commondir"), format!("{common_target}\n")).unwrap();
+            fs::write(wt.join(".git"), format!("gitdir: {}\n", gd.display())).unwrap();
+            assert!(
+                matches!(
+                    sync_project_instruction_bridges(
+                        &wt,
+                        &[symlink_bridge("AGENTS.md", "CLAUDE.md")]
+                    ),
+                    Err(InstructionBridgeError::Symlink(_))
+                ),
+                "case {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_git_gitdir_targets_and_resolves_relative_base() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // `gitdir:` pointing to a non-git directory (missing HEAD/objects) refused.
+        let not_git_target = tmp.path().join("not_a_git_dir");
+        fs::create_dir_all(&not_git_target).unwrap();
+        let wt_non_git = tmp.path().join("wt_non_git");
+        fs::create_dir_all(&wt_non_git).unwrap();
+        fs::write(wt_non_git.join("CLAUDE.md"), "# Rules\n").unwrap();
+        fs::write(
+            wt_non_git.join(".git"),
+            format!("gitdir: {}\n", not_git_target.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            sync_project_instruction_bridges(
+                &wt_non_git,
+                &[symlink_bridge("AGENTS.md", "CLAUDE.md")]
+            ),
+            Err(InstructionBridgeError::NotGitRepo)
+        );
+        assert!(fs::symlink_metadata(not_git_target.join("info/exclude")).is_err());
+
+        // Also refuse a directory that has `HEAD` but no `objects` directory.
+        fs::write(not_git_target.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(
+            sync_project_instruction_bridges(
+                &wt_non_git,
+                &[symlink_bridge("AGENTS.md", "CLAUDE.md")]
+            ),
+            Err(InstructionBridgeError::NotGitRepo)
+        );
+        assert!(fs::symlink_metadata(not_git_target.join("info/exclude")).is_err());
+
+        // Relative `base` with relative `../` traversal works without popping to `""`.
+        let cwd = std::env::current_dir().unwrap();
+        if cwd.join("src").is_dir() {
+            let resolved =
+                resolve_dir_no_symlinks(Path::new("src"), Path::new("../src"), "gitdir").unwrap();
+            assert_eq!(resolved, cwd.join("src"));
+        }
+    }
+
+    #[test]
+    fn replaces_mixtape_owned_bridges_in_place_and_never_chains_from_bridge_file() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Symlink -> symlink in-place target switch: AGENTS.md -> CLAUDE.md to AGENTS.md -> GEMINI.md.
+        let repo1 = tmp.path().join("repo1");
+        init_repo(
+            &repo1,
+            &[("CLAUDE.md", "# Claude\n"), ("GEMINI.md", "# Gemini\n")],
+        );
+        let out1 =
+            sync_project_instruction_bridges(&repo1, &[symlink_bridge("AGENTS.md", "CLAUDE.md")])
+                .unwrap();
+        assert_eq!(out1.created, vec!["AGENTS.md"]);
+        assert_eq!(
+            fs::read_link(repo1.join("AGENTS.md")).unwrap(),
+            PathBuf::from("CLAUDE.md")
+        );
+
+        let out2 =
+            sync_project_instruction_bridges(&repo1, &[symlink_bridge("AGENTS.md", "GEMINI.md")])
+                .unwrap();
+        assert_eq!(
+            out2,
+            InstructionBridgeOutcome {
+                created: vec!["AGENTS.md".into()],
+                ..InstructionBridgeOutcome::default()
+            }
+        );
+        assert_eq!(
+            fs::read_link(repo1.join("AGENTS.md")).unwrap(),
+            PathBuf::from("GEMINI.md")
+        );
+        assert_eq!(git(&repo1, &["status", "--porcelain"]), "");
+
+        // 2. ClaudeImport -> ClaudeImport in-place target switch: @AGENTS.md to @GEMINI.md.
+        let repo2 = tmp.path().join("repo2");
+        init_repo(
+            &repo2,
+            &[("AGENTS.md", "# Agents\n"), ("GEMINI.md", "# Gemini\n")],
+        );
+        let imp1 =
+            sync_project_instruction_bridges(&repo2, &[import_bridge("CLAUDE.md", "AGENTS.md")])
+                .unwrap();
+        assert_eq!(imp1.created, vec!["CLAUDE.md"]);
+        assert_eq!(
+            fs::read_to_string(repo2.join("CLAUDE.md")).unwrap(),
+            format!("{BRIDGE_MARKER}\n@AGENTS.md\n")
+        );
+
+        let imp2 =
+            sync_project_instruction_bridges(&repo2, &[import_bridge("CLAUDE.md", "GEMINI.md")])
+                .unwrap();
+        assert_eq!(
+            imp2,
+            InstructionBridgeOutcome {
+                created: vec!["CLAUDE.md".into()],
+                ..InstructionBridgeOutcome::default()
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(repo2.join("CLAUDE.md")).unwrap(),
+            format!("{BRIDGE_MARKER}\n@GEMINI.md\n")
+        );
+        assert_eq!(git(&repo2, &["status", "--porcelain"]), "");
+
+        // 3. Never bridge *from* a Mixtape-generated ClaudeImport bridge file.
+        let repo3 = tmp.path().join("repo3");
+        init_repo(&repo3, &[("AGENTS.md", "# Agents\n")]);
+        sync_project_instruction_bridges(&repo3, &[import_bridge("CLAUDE.md", "AGENTS.md")])
+            .unwrap();
+        let chain = sync_project_instruction_bridges(
+            &repo3,
+            &[
+                import_bridge("CLAUDE.md", "AGENTS.md"),
+                symlink_bridge("GEMINI.md", "CLAUDE.md"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            chain,
+            InstructionBridgeOutcome {
+                unchanged: vec!["CLAUDE.md".into()],
+                ..InstructionBridgeOutcome::default()
+            }
+        );
+        assert!(fs::symlink_metadata(repo3.join("GEMINI.md")).is_err());
+
+        // 4. `create_file_no_clobber` never overwrites an existing file and leaves no temp file.
+        let race_target = repo3.join("EXISTING.md");
+        fs::write(&race_target, "# User won race\n").unwrap();
+        assert!(!create_file_no_clobber(&race_target, b"overwrite").unwrap());
+        assert_eq!(
+            fs::read_to_string(&race_target).unwrap(),
+            "# User won race\n"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&repo3)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".mixtape-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn legacy_placements_toml_deserializes_cleanly() {
+        let legacy_toml = "[instructions]\nclaude-reads-agents-md = \"alongside\"\n";
+        let parsed: Placements = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(
+            parsed.instructions.claude_reads_agents_md,
+            Some(ClaudeAgentsMd::Alongside)
+        );
+        assert!(parsed.instructions.global_off.is_empty());
+        assert!(parsed.instructions.project.is_empty());
+        assert_eq!(toml::to_string_pretty(&parsed).unwrap(), legacy_toml);
+    }
+
+    #[test]
+    fn multi_worktree_coexistence_preserves_shared_exclude() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        init_repo(&main, &[("CLAUDE.md", "# Rules\n")]);
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                wt.to_str().unwrap(),
+            ],
+        );
+
+        let agents_bridge = vec![symlink_bridge("AGENTS.md", "CLAUDE.md")];
+        let gemini_bridge = vec![symlink_bridge("GEMINI.md", "CLAUDE.md")];
+
+        // 1. Create AGENTS.md bridge in `wt` only.
+        let out_wt = sync_project_instruction_bridges(&wt, &agents_bridge).unwrap();
+        assert_eq!(out_wt.created, vec!["AGENTS.md"]);
+        assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+
+        // 2. Sync `main` with empty desired (AGENTS.md is NotFound in `main`) -> must NOT prune
+        //    `/AGENTS.md` from shared `main/.git/info/exclude`, keeping `wt` clean!
+        let out_main_empty = sync_project_instruction_bridges(&main, &[]).unwrap();
+        assert_eq!(out_main_empty, InstructionBridgeOutcome::default());
+        assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+        let shared = fs::read_to_string(main.join(".git/info/exclude")).unwrap();
+        assert!(shared.contains("/AGENTS.md"), "{shared}");
+
+        // 3. Sync `main` with a different bridge (`GEMINI.md`) -> both checkouts stay clean.
+        let out_main_gem = sync_project_instruction_bridges(&main, &gemini_bridge).unwrap();
+        assert_eq!(out_main_gem.created, vec!["GEMINI.md"]);
+        assert_eq!(git(&main, &["status", "--porcelain"]), "");
+        assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+
+        // 4. Add `AGENTS.md` in `main` too, then toggle off `main` -> `main`'s bridges are
+        //    removed, while `wt`'s `AGENTS.md` stays excluded and clean in `git status`.
+        sync_project_instruction_bridges(&main, &agents_bridge).unwrap();
+        assert_eq!(git(&main, &["status", "--porcelain"]), "");
+        assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+
+        let out_main_off = sync_project_instruction_bridges(&main, &[]).unwrap();
+        assert_eq!(out_main_off.removed, vec!["AGENTS.md"]);
+        assert!(fs::symlink_metadata(main.join("AGENTS.md")).is_err());
+        assert_eq!(git(&main, &["status", "--porcelain"]), "");
+        assert_eq!(
+            fs::read_link(wt.join("AGENTS.md")).unwrap(),
+            PathBuf::from("CLAUDE.md")
+        );
+        assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+
+        // 5. Toggling off `wt` still recognizes and removes `wt/AGENTS.md` (not orphaned!).
+        let out_wt_off = sync_project_instruction_bridges(&wt, &[]).unwrap();
+        assert_eq!(out_wt_off.removed, vec!["AGENTS.md"]);
+        assert!(fs::symlink_metadata(wt.join("AGENTS.md")).is_err());
+        assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+
+        // 6. Control characters in filenames are rejected before touching disk.
+        assert!(matches!(
+            sync_project_instruction_bridges(&main, &[symlink_bridge("AGENTS.md", "CLAUDE.md\n")]),
+            Err(InstructionBridgeError::InvalidBridge(_))
         ));
     }
 }
