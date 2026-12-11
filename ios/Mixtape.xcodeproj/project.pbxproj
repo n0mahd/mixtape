@@ -40,6 +40,7 @@
 		AA0300010001000100000002 /* CookieFilterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0400010001000100000002 /* CookieFilterTests.swift */; };
 		AA0300010001000100000003 /* HubClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0400010001000100000003 /* HubClientTests.swift */; };
 		AA0300010001000100000004 /* NativePasskeyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0400010001000100000004 /* NativePasskeyTests.swift */; };
+		AA0300010001000100000005 /* BoardTabTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0400010001000100000005 /* BoardTabTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -108,6 +109,7 @@
 		BB0400010001000100000002 /* CookieFilterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CookieFilterTests.swift; sourceTree = "<group>"; };
 		BB0400010001000100000003 /* HubClientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubClientTests.swift; sourceTree = "<group>"; };
 		BB0400010001000100000004 /* NativePasskeyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePasskeyTests.swift; sourceTree = "<group>"; };
+		BB0400010001000100000005 /* BoardTabTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardTabTests.swift; sourceTree = "<group>"; };
 		BB0500010001000100000001 /* Mixtape.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Mixtape.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		BB0500010001000100000002 /* MixtapeExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MixtapeExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		BB0500010001000100000003 /* MixtapeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MixtapeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -231,6 +233,7 @@
 				BB0400010001000100000002 /* CookieFilterTests.swift */,
 				BB0400010001000100000003 /* HubClientTests.swift */,
 				BB0400010001000100000004 /* NativePasskeyTests.swift */,
+				BB0400010001000100000005 /* BoardTabTests.swift */,
 			);
 			path = MixtapeTests;
 			sourceTree = "<group>";
@@ -419,6 +422,7 @@
 				AA0300010001000100000002 /* CookieFilterTests.swift in Sources */,
 				AA0300010001000100000003 /* HubClientTests.swift in Sources */,
 				AA0300010001000100000004 /* NativePasskeyTests.swift in Sources */,
+				AA0300010001000100000005 /* BoardTabTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

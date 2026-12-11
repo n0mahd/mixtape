@@ -5,7 +5,17 @@ import WebKit
 
 struct HubWebView: View {
     @ObservedObject var state: AppState
+    let initialPath: String
     @StateObject private var controller = WebViewController()
+
+    init(state: AppState, initialPath: String = "/") {
+        self.state = state
+        self.initialPath = initialPath
+    }
+
+    private var handledTab: AppState.AppTab {
+        AppState.targetTab(forHubPath: initialPath)
+    }
 
     var body: some View {
         ZStack {
@@ -15,9 +25,13 @@ struct HubWebView: View {
                 MixtapeWebViewRepresentable(
                     url: hubURL,
                     pairedOrigin: pairedOrigin,
+                    authSessionGeneration: state.authSessionGeneration,
+                    onAuthSessionChanged: { [weak state] in
+                        state?.noteAuthSessionChanged() ?? 0
+                    },
                     controller: controller
                 )
-                .id(pairedOrigin)
+                .id("\(pairedOrigin)#\(initialPath)")
             } else {
                 VStack(spacing: 10) {
                     Text("Hub address unavailable")
@@ -35,26 +49,36 @@ struct HubWebView: View {
                 .ignoresSafeArea()
         }
         .onChange(of: state.requestedHubPath) { _, newPath in
-            guard let path = newPath, let base = state.pairedHub?.hub else { return }
-            let trimmed = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let suffix = path.hasPrefix("/") ? path : "/" + path
-            if let target = URL(string: trimmed + suffix),
-               PasskeySecurityGate.matchesPairedOrigin(url: target, pairedOrigin: canonicalPairedOrigin)
-            {
-                controller.load(url: target)
-            }
-            state.requestedHubPath = nil
+            consumeRequestedPathIfMatching(newPath, skipIfAlreadyCurrent: false)
         }
         .onAppear {
-            if state.requestedHubPath != nil {
-                state.requestedHubPath = nil
+            controller.onAuthSessionChanged = { [weak state] in
+                state?.noteAuthSessionChanged() ?? 0
             }
+            consumeRequestedPathIfMatching(state.requestedHubPath, skipIfAlreadyCurrent: true)
+            controller.syncAuthSessionIfNeeded(currentGeneration: state.authSessionGeneration)
         }
         .onChange(of: state.pairedHub?.hub) { _, newHub in
             if newHub == nil {
                 controller.teardown()
             }
         }
+    }
+
+    private func consumeRequestedPathIfMatching(_ path: String?, skipIfAlreadyCurrent: Bool) {
+        guard let path,
+              AppState.targetTab(forHubPath: path) == handledTab
+        else {
+            return
+        }
+        if let origin = canonicalPairedOrigin,
+           let target = Self.resolvePairedURL(origin: origin, path: path)
+        {
+            if !skipIfAlreadyCurrent || controller.currentURL != target {
+                controller.load(url: target)
+            }
+        }
+        state.requestedHubPath = nil
     }
 
     private var canonicalPairedOrigin: String? {
@@ -68,15 +92,72 @@ struct HubWebView: View {
 
     private var initialURL: URL? {
         guard let origin = canonicalPairedOrigin else { return nil }
-        if let path = state.requestedHubPath {
-            let suffix = path.hasPrefix("/") ? path : "/" + path
-            if let target = URL(string: origin + suffix),
-               PasskeySecurityGate.matchesPairedOrigin(url: target, pairedOrigin: origin)
-            {
-                return target
-            }
+        if let path = state.requestedHubPath,
+           AppState.targetTab(forHubPath: path) == handledTab,
+           let target = Self.resolvePairedURL(origin: origin, path: path)
+        {
+            return target
         }
-        return URL(string: origin + "/")
+        return Self.resolvePairedURL(origin: origin, path: initialPath)
+            ?? URL(string: origin + "/")
+    }
+
+    static func resolvePairedURL(origin: String, path: String) -> URL? {
+        let trimmedOrigin = origin.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix: String
+        if trimmedPath.isEmpty {
+            suffix = "/"
+        } else if trimmedPath.hasPrefix("/") {
+            suffix = trimmedPath
+        } else {
+            suffix = "/" + trimmedPath
+        }
+        guard let target = URL(string: trimmedOrigin + suffix),
+              PasskeySecurityGate.matchesPairedOrigin(url: target, pairedOrigin: origin)
+        else {
+            return nil
+        }
+        return target
+    }
+}
+
+enum HubNavigationDecision: Equatable {
+    case allow
+    case cancel
+    case openTargetBlank(URL)
+    case openExternal(URL)
+}
+
+enum HubNavigationPolicy {
+    static func decide(
+        url: URL?,
+        hasTargetFrame: Bool,
+        isMainFrame: Bool,
+        pairedOrigin: String?
+    ) -> HubNavigationDecision {
+        guard let url else {
+            return .cancel
+        }
+
+        // target="_blank" links: open inside in-app SFSafariViewController (never spawn a popup WKWebView).
+        if !hasTargetFrame {
+            return .openTargetBlank(url)
+        }
+
+        // Subframe loads (including sandboxed /board/preview/... and artifact previews)
+        // stay inside WKWebView under normal browser/sandbox rules.
+        if !isMainFrame {
+            return .allow
+        }
+
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "about" || PasskeySecurityGate.matchesPairedOrigin(url: url, pairedOrigin: pairedOrigin) {
+            return .allow
+        }
+
+        // External top-level navigations never load inside the passkey-capable Hub WKWebView.
+        return .openExternal(url)
     }
 }
 
@@ -97,14 +178,21 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
     private var pairedOrigin: String?
     private var loadedOrigin: String?
     private var lastPath: String?
+    private var lastLoadedAuthGeneration: Int?
     private let authenticator: NativePasskeyAuthenticator
+    var onAuthSessionChanged: (() -> Int)?
 
     init(authenticator: NativePasskeyAuthenticator = .shared) {
         self.authenticator = authenticator
         super.init()
     }
 
-    func attach(webView: WKWebView, pairedOrigin: String, initialURL: URL) {
+    func attach(
+        webView: WKWebView,
+        pairedOrigin: String,
+        initialURL: URL,
+        authSessionGeneration: Int
+    ) {
         if self.webView !== webView || self.pairedOrigin != pairedOrigin {
             teardown()
             self.webView = webView
@@ -118,7 +206,24 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
         }
         if loadedOrigin != pairedOrigin {
             loadedOrigin = pairedOrigin
+            lastLoadedAuthGeneration = authSessionGeneration
             load(url: initialURL)
+        }
+    }
+
+    func syncAuthSessionIfNeeded(currentGeneration: Int) {
+        guard let loadedGeneration = lastLoadedAuthGeneration,
+              loadedGeneration != currentGeneration
+        else {
+            return
+        }
+        lastLoadedAuthGeneration = currentGeneration
+        webView?.reload()
+    }
+
+    private func notifyAuthSessionChanged() {
+        if let nextGeneration = onAuthSessionChanged?() {
+            lastLoadedAuthGeneration = nextGeneration
         }
     }
 
@@ -132,6 +237,7 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
         pairedOrigin = nil
         loadedOrigin = nil
         lastPath = nil
+        lastLoadedAuthGeneration = nil
         webView = nil
     }
 
@@ -157,33 +263,24 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        guard let url = navigationAction.request.url else {
+        let decision = HubNavigationPolicy.decide(
+            url: navigationAction.request.url,
+            hasTargetFrame: navigationAction.targetFrame != nil,
+            isMainFrame: navigationAction.targetFrame?.isMainFrame ?? false,
+            pairedOrigin: pairedOrigin
+        )
+        switch decision {
+        case .allow:
+            decisionHandler(.allow)
+        case .cancel:
             decisionHandler(.cancel)
-            return
-        }
-
-        // target="_blank" links: open inside in-app SFSafariViewController (never spawn a popup WKWebView).
-        if navigationAction.targetFrame == nil {
+        case .openTargetBlank(let url):
             handleTargetBlankNavigation(navigationAction, url: url)
             decisionHandler(.cancel)
-            return
+        case .openExternal(let url):
+            openExternalURL(url)
+            decisionHandler(.cancel)
         }
-
-        // Subframe loads (for example sandboxed artifact previews) follow normal browser rules.
-        guard navigationAction.targetFrame?.isMainFrame == true else {
-            decisionHandler(.allow)
-            return
-        }
-
-        let scheme = url.scheme?.lowercased() ?? ""
-        if scheme == "about" || PasskeySecurityGate.matchesPairedOrigin(url: url, pairedOrigin: pairedOrigin) {
-            decisionHandler(.allow)
-            return
-        }
-
-        // External top-level navigations never load inside the passkey-capable Hub WKWebView.
-        openExternalURL(url)
-        decisionHandler(.cancel)
     }
 
     func webView(
@@ -255,13 +352,23 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
         lastPath = newPath
 
         // Auto-dismiss the 1Password / Safari hand-off sheet as soon as the Hub WKWebView
-        // finishes navigating away from /signin after approval.
-        if safariSheet?.isHandoff == true,
-           let newPath,
+        // finishes navigating away from /signin after approval, and notify sibling tabs
+        // sharing WKWebsiteDataStore.default() so they refresh with the new session cookie.
+        if let newPath,
            !newPath.hasPrefix("/signin"),
-           (previousPath == nil || previousPath?.hasPrefix("/signin") == true)
+           previousPath?.hasPrefix("/signin") == true
+        {
+            if safariSheet?.isHandoff == true {
+                safariSheet = nil
+            }
+            notifyAuthSessionChanged()
+        } else if safariSheet?.isHandoff == true,
+                  let newPath,
+                  !newPath.hasPrefix("/signin"),
+                  previousPath == nil
         {
             safariSheet = nil
+            notifyAuthSessionChanged()
         }
     }
 
@@ -317,6 +424,7 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
         switch action {
         case "handoffDone":
             dismissHandoffSheetIfNeeded()
+            notifyAuthSessionChanged()
             return ["ok": true, "result": ["dismissed": true]]
 
         case "status":
@@ -328,6 +436,7 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
             do {
                 let options = try decodeOptions(CreatePasskeyOptions.self, from: body["options"])
                 let response = try await authenticator.create(origin: verified.canonicalOrigin, options: options)
+                notifyAuthSessionChanged()
                 return ["ok": true, "result": response.toDictionary()]
             } catch let error as PasskeyError {
                 return error.toIPCErrorDictionary()
@@ -339,6 +448,7 @@ final class WebViewController: NSObject, ObservableObject, WKNavigationDelegate,
             do {
                 let options = try decodeOptions(GetPasskeyOptions.self, from: body["options"])
                 let response = try await authenticator.get(origin: verified.canonicalOrigin, options: options)
+                notifyAuthSessionChanged()
                 return ["ok": true, "result": response.toDictionary()]
             } catch let error as PasskeyError {
                 return error.toIPCErrorDictionary()
@@ -393,9 +503,12 @@ private final class WeakPasskeyMessageHandler: NSObject, WKScriptMessageHandlerW
 private struct MixtapeWebViewRepresentable: UIViewRepresentable {
     let url: URL
     let pairedOrigin: String
+    let authSessionGeneration: Int
+    let onAuthSessionChanged: () -> Int
     let controller: WebViewController
 
     func makeUIView(context: Context) -> WKWebView {
+        controller.onAuthSessionChanged = onAuthSessionChanged
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.applicationNameForUserAgent = "MixtapeIOS/1"
@@ -433,7 +546,12 @@ private struct MixtapeWebViewRepresentable: UIViewRepresentable {
         webView.scrollView.backgroundColor = .clear
         webView.underPageBackgroundColor = StudioColor.groundUIColor
 
-        controller.attach(webView: webView, pairedOrigin: pairedOrigin, initialURL: url)
+        controller.attach(
+            webView: webView,
+            pairedOrigin: pairedOrigin,
+            initialURL: url,
+            authSessionGeneration: authSessionGeneration
+        )
         return webView
     }
 

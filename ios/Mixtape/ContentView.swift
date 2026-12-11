@@ -10,17 +10,23 @@ struct ContentView: View {
                 PairingView(state: state)
             } else {
                 TabView(selection: $state.selectedTab) {
+                    HubWebView(state: state, initialPath: "/board")
+                        .tabItem {
+                            Label("Board", systemImage: "square.grid.2x2")
+                        }
+                        .tag(AppState.AppTab.board)
+
+                    HubWebView(state: state, initialPath: "/")
+                        .tabItem {
+                            Label("Hub", systemImage: "rectangle.stack")
+                        }
+                        .tag(AppState.AppTab.hub)
+
                     SafariSyncView(state: state)
                         .tabItem {
                             Label("Safari Sync", systemImage: "safari")
                         }
                         .tag(AppState.AppTab.safariSync)
-
-                    HubWebView(state: state)
-                        .tabItem {
-                            Label("Hub", systemImage: "rectangle.stack")
-                        }
-                        .tag(AppState.AppTab.hub)
                 }
                 .tint(StudioColor.accent)
             }

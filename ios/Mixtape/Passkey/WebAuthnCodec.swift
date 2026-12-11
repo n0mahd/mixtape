@@ -409,11 +409,14 @@ enum PasskeySecurityGate {
         return "/" + segments.joined(separator: "/")
     }
 
-    /// Returns true for user/agent-authored artifact paths (`/a`, `/a/*`, `/s`, `/s/*`)
+    /// Returns true for user/agent-authored artifact or board preview paths
+    /// (`/a`, `/a/*`, `/s`, `/s/*`, `/board/preview`, `/board/preview/*`)
     /// where passkey IPC must always stay disabled.
     static func isUntrustedArtifactPath(_ path: String) -> Bool {
         let p = normalizePath(path)
-        return p == "/a" || p.hasPrefix("/a/") || p == "/s" || p.hasPrefix("/s/")
+        return p == "/a" || p.hasPrefix("/a/")
+            || p == "/s" || p.hasPrefix("/s/")
+            || p == "/board/preview" || p.hasPrefix("/board/preview/")
     }
 
     /// Checks a URL's raw percent-encoded path, decoded path, and standardized path
