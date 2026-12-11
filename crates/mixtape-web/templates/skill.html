@@ -15,7 +15,6 @@
       {% if let Some(a) = v.author %}<dt>Author</dt><dd>{{ a }}</dd>{% endif %}
       {% if let Some(h) = v.homepage %}<dt>Homepage</dt><dd><a class="link-cap" href="{{ h }}" target="_blank" rel="noopener noreferrer">{{ crate::views::breakable(h)|safe }}</a></dd>{% endif %}
       {% if !v.requires.is_empty() %}<dt>Needs</dt><dd class="mono">{{ v.requires|join(", ") }}</dd>{% endif %}
-      {% if !v.skipped_machines.is_empty() %}<dt>Skipped on</dt><dd class="muted">{{ v.skipped_machines|join(", ") }} (not installed)</dd>{% endif %}
       {% if let Some(d) = v.declared_name %}<dt>Named</dt><dd class="warn">“{{ d }}” in the skill's header</dd>{% endif %}
     </dl>
     <div class="aside-tools">
@@ -46,14 +45,52 @@
     {% endif %}
     <h2 class="aside-head">Who gets it</h2>
     {% include "skill_place.html" %}
-    {% if !differs.is_empty() %}
+    <div id="machine-diff-slot">{%- if !differs.is_empty() -%}
     <details class="machine-diff">
       <summary>On this machine: {{ differs|join("; ") }}</summary>
       <ul class="agent-states">
         {% for a in v.agents %}<li class="agent-state {{ a.class }}"><span class="agent-state-mark" role="img" aria-label="{{ a.name }}: {{ a.state }}" title="{{ a.name }}: {{ a.state }}">{{ a.icon|safe }}{{ a.badge()|safe }}</span></li>{% endfor %}
       </ul>
     </details>
-    {% endif %}
+    {%- endif -%}</div>
+    <div id="machines-slot">{%- if v.machines.show -%}
+    <details id="machines" class="aside-machines"{% if v.machines.open %} open{% endif %}>
+      <summary class="aside-machines-head">
+        <span class="aside-machines-title">Machines</span>
+        <span class="aside-machines-right"><span class="aside-machines-count">{{ v.machines.summary }}</span><span class="chev" aria-hidden="true"></span></span>
+      </summary>
+      <ul class="machine-list">
+        {% for m in v.machines.rows %}
+        <li class="machine-item">
+          <form method="post" action="/skills/{{ v.home }}/{{ v.name }}/machines" class="place-form"{% if p.send %} data-send-on-save{% endif %} data-optimistic data-refresh="machines-slot machine-diff-slot">
+            <input type="hidden" name="csrf" value="{{ page.csrf }}">
+            <input type="hidden" name="machine" value="{{ m.name }}">
+            <input type="hidden" name="mode" value="{{ m.next_mode }}" data-flip data-on-value="{{ m.flip_on_value }}" data-off-value="{{ m.flip_off_value }}">
+            <input type="hidden" name="scope" value="{{ p.scope }}">
+            <button type="submit" class="toggle machine-toggle" role="switch" aria-checked="{{ m.active }}" aria-label="Use {{ v.name }} on {{ m.name }}"{% if !p.can_change() %} disabled{% endif %}>
+              <span class="machine-info">
+                <span class="machine-name-line"><span class="machine-name">{{ m.name }}</span>{% if m.hub %}<span class="badge">Hub</span>{% endif %}</span>
+                {% if let Some(sub) = m.subtitle %}<span class="machine-sub">{{ sub }}</span>{% endif %}
+              </span>
+              <span class="switch-track" aria-hidden="true"></span>
+            </button>
+          </form>
+        </li>
+        {% endfor %}
+      </ul>
+      <div class="aside-machines-foot">
+        <p class="aside-machines-helper">{{ v.machines.helper }}</p>
+        {% if p.can_change() %}{% if let Some(reset_label) = v.machines.reset_label %}
+        <form method="post" action="/skills/{{ v.home }}/{{ v.name }}/machines" class="place-form"{% if p.send %} data-send-on-save{% endif %} data-optimistic data-refresh="machines-slot machine-diff-slot">
+          <input type="hidden" name="csrf" value="{{ page.csrf }}">
+          <input type="hidden" name="reset" value="1">
+          <input type="hidden" name="scope" value="{{ p.scope }}">
+          <button type="submit" class="link-cap link-button" aria-label="{{ reset_label }} for {{ v.name }}">{{ reset_label }}</button>
+        </form>
+        {% endif %}{% endif %}
+      </div>
+    </details>
+    {%- endif -%}</div>
     {% include "skill_files.html" %}
     {% if page.signed_in %}{% if let Some(href) = update_href %}<a class="link-cap" href="{{ href }}">Check for updates</a>{% endif %}{% endif %}
     <a class="link-cap" href="/skills">All skills</a>

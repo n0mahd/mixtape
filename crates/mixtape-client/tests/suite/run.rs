@@ -2522,3 +2522,82 @@ fn pi_cleans_up_adopted_skill_links_when_skill_is_placed_in_agents_dir() {
         "adopted link for a skill Mixtape doesn't manage stays untouched"
     );
 }
+
+#[test]
+fn per_machine_skill_controls_and_stale_adopted_symlink_pruning() {
+    use mixtape_core::distribution::ProblemKind;
+    use std::os::unix::fs::symlink;
+
+    let key = Key::new(1, "Omarchy");
+    let mut w = world(&key);
+    w.config.machine = "workstation".to_owned();
+    let h = w.home().to_path_buf();
+
+    w.change_knowledge(&[
+        (
+            "skills/apple-release/SKILL.md",
+            Some("---\nname: apple-release\ndescription: Apple release\nrequires:\n  - nonexistent-xcodebuild-t106\n---\nBody\n"),
+        ),
+        (
+            "skills/beta/SKILL.md",
+            Some("---\nname: beta\ndescription: Normal skill\n---\nBody\n"),
+        ),
+        (
+            "mixtape/placements.toml",
+            Some("[global.beta]\nmachines-off = [\"WORKSTATION\"]\n"),
+        ),
+    ]);
+
+    // Pre-existing adopted symlinks in unused ~/.pi/agent/skills and active ~/.agents/skills,
+    // plus an unrelated foreign symlink that must never be touched.
+    let adopted = h.join("Knowledge");
+    for s in ["apple-release", "beta"] {
+        fs::create_dir_all(adopted.join("skills").join(s)).unwrap();
+    }
+    let foreign_dir = h.join("external-tool/foo");
+    fs::create_dir_all(&foreign_dir).unwrap();
+    for dir in [".pi/agent/skills", ".agents/skills"] {
+        fs::create_dir_all(h.join(dir)).unwrap();
+        for s in ["apple-release", "beta"] {
+            symlink(adopted.join("skills").join(s), h.join(dir).join(s)).unwrap();
+        }
+    }
+    symlink(&foreign_dir, h.join(".pi/agent/skills/foo")).unwrap();
+    w.config.adopt = vec!["~/Knowledge".to_owned()];
+
+    let has_skip = |pass: &mixtape_client::pass::Pass, skill: &str| {
+        pass.report
+            .problem_items
+            .iter()
+            .any(|p| matches!(&p.kind, ProblemKind::SkillSkipped { name } if name == skill))
+    };
+
+    // Pass 1: Auto skips `apple-release` (with SkillSkipped); `machines-off` drops `beta` silently.
+    let r1 = signed(&w.manifest(1, &[&key]), &key);
+    let pass1 = w.run(&r1, false);
+    assert!(!pass1.failed, "{:?}", pass1.problems);
+    assert!(h.join(".agents/skills/alpha").exists());
+    for rel in [
+        ".agents/skills/apple-release",
+        ".pi/agent/skills/apple-release",
+        ".agents/skills/beta",
+        ".pi/agent/skills/beta",
+    ] {
+        assert!(fs::symlink_metadata(h.join(rel)).is_err(), "{rel} pruned");
+    }
+    assert!(fs::symlink_metadata(h.join(".pi/agent/skills/foo")).is_ok());
+    assert!(has_skip(&pass1, "apple-release"));
+    assert!(!has_skip(&pass1, "beta"));
+
+    // Pass 2: `machines-on` installs `apple-release` without skipping despite missing requires.
+    w.change_knowledge(&[(
+        "mixtape/placements.toml",
+        Some("[global.apple-release]\nmachines-on = [\"workstation\"]\n\n[global.beta]\nmachines-off = [\"workstation\"]\n"),
+    )]);
+    let r2 = signed(&w.manifest(2, &[&key]), &key);
+    let pass2 = w.run(&r2, false);
+    assert!(!pass2.failed, "{:?}", pass2.problems);
+    assert!(h.join(".agents/skills/apple-release").exists());
+    assert!(!has_skip(&pass2, "apple-release"));
+    assert!(fs::symlink_metadata(h.join(".agents/skills/beta")).is_err());
+}

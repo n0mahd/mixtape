@@ -20,8 +20,8 @@ pub use mcp::{LocalServer, MCP_FILE};
 pub use mcp_gateway::GatewayServer;
 pub use memory::{MemoryFrontmatter, MemoryKind, MemoryMetadata, MemoryPage};
 pub use placement::{
-    ClaudeAgentsMd, InstructionSettings, Keep, KeepKind, PLACEMENTS_FILE, Placement, Placements,
-    UpdatesConfig,
+    ClaudeAgentsMd, InstructionSettings, Keep, KeepKind, MachineMode, PLACEMENTS_FILE, Placement,
+    Placements, UpdatesConfig, validate_machine_name,
 };
 pub use skill::{
     OpenClawMetadata, OpenClawRequires, Skill, SkillFrontmatter, SkillHome, SkillMetadata,

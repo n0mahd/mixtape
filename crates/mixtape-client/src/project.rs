@@ -10,10 +10,10 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use mixtape_core::catalog::SkillHome;
 use mixtape_core::catalog::placement::{InstructionBridgeKind, bridge_for_project_instruction};
+use mixtape_core::catalog::{MachineMode, SkillHome};
 use mixtape_core::distribution::{ProblemKind, ReportedProblem};
-use mixtape_core::kernel::Slug;
+use mixtape_core::kernel::{HarnessKind, Slug};
 use mixtape_core::release::remote_key;
 use mixtape_fs::instruction_links::{
     BRIDGE_EXCLUDE_END, BRIDGE_EXCLUDE_START, is_known_bridge_symlink,
@@ -66,7 +66,16 @@ pub(crate) fn place(harnesses: &[&'static Layout], desired: &Desired, co: &Check
     for (name, source) in &own_skills {
         let off = Slug::new(name.as_str()).map_or_else(
             |_| BTreeSet::new(),
-            |s| desired.placements.of(&home, &s).off.clone(),
+            |s| {
+                let placement = desired.placements.of(&home, &s);
+                if !desired.machine.is_empty()
+                    && placement.machine_mode(&desired.machine) == MachineMode::Off
+                {
+                    HarnessKind::agents().collect()
+                } else {
+                    placement.off.clone()
+                }
+            },
         );
         placer.add(name, source, &off, &holders(harnesses, co, name));
     }

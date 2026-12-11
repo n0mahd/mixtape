@@ -68,6 +68,7 @@ mxtp skills show <name> [--project P | --public] [--file F] [--json]
 mxtp skills add <folder | github-url | owner/repo> [--name N] [--project P]
 mxtp skills edit <name> --file <path|-> [--project P]
 mxtp skills toggle <name> --agent <agent|all> --on|--off [--project P]
+mxtp skills machines <name> [--project P] [--off M | --on M | --auto M | --reset] [--json]
 mxtp skills scope <name> --global | --projects a,b
 mxtp skills import [name | --all]
 mxtp skills updates [check | apply <name|--all> [--overwrite-conflicts]] [--json]

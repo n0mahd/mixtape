@@ -893,6 +893,8 @@ mod tests {
                 off: BTreeSet::from([HarnessKind::Codex]),
                 only_projects: Some(BTreeSet::from([Slug::new("mixtape").unwrap()])),
                 auto_update: None,
+                machines_off: BTreeSet::new(),
+                machines_on: BTreeSet::new(),
             },
         );
         write_placements(repo.path(), &p, &base).unwrap();
@@ -913,6 +915,26 @@ mod tests {
         let parsed = parse_placements(existing).unwrap();
         assert!(parsed.updates.is_default());
         assert_eq!(toml::to_string_pretty(&parsed).unwrap(), existing);
+
+        // Per-machine overrides round-trip cleanly in TOML and elide when reset.
+        let mut with_machines = Placements::default();
+        let apple = Slug::new("apple-release").unwrap();
+        let mut mp = Placement::default();
+        mp.set_machine_mode("workstation", mixtape_core::catalog::MachineMode::Off)
+            .unwrap();
+        mp.set_machine_mode("studio-mini", mixtape_core::catalog::MachineMode::On)
+            .unwrap();
+        with_machines.set(&SkillHome::Private, &apple, mp);
+        let rendered = toml::to_string_pretty(&with_machines).unwrap();
+        assert!(
+            rendered.contains("machines-off = [\"workstation\"]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("machines-on = [\"studio-mini\"]"),
+            "{rendered}"
+        );
+        assert_eq!(parse_placements(&rendered).unwrap(), with_machines);
 
         // Auto-update settings round-trip cleanly in TOML.
         let mut with_updates = Placements::default();

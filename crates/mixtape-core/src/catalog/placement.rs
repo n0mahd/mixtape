@@ -34,6 +34,65 @@ use crate::kernel::{HarnessKind, Scope, Slug};
 /// The file's path inside the knowledge repo.
 pub const PLACEMENTS_FILE: &str = "mixtape/placements.toml";
 
+/// Maximum length in bytes for a machine name stored in `mixtape/placements.toml`.
+pub const MAX_MACHINE_NAME_BYTES: usize = 128;
+
+/// How a skill is enabled on a specific machine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MachineMode {
+    /// Follow automatic rules (`requires` checks on that machine; on if no `requires`).
+    #[default]
+    Auto,
+    /// Explicitly excluded on this machine (silent, no warning).
+    Off,
+    /// Explicitly enabled on this machine, even when `requires` entries are missing.
+    On,
+}
+
+impl MachineMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Off, Self::On];
+
+    /// The lowercase identifier used in forms, JSON API, and CLI.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+
+    #[must_use]
+    pub fn from_id(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|v| v.id().eq_ignore_ascii_case(s))
+    }
+}
+
+/// Validates a machine name for `machines-off` / `machines-on`: non-empty when trimmed,
+/// at most 128 bytes, and free of control characters or path separators (`/` or `\`).
+///
+/// # Errors
+/// Returns a short plain-English reason if the machine name is invalid.
+pub fn validate_machine_name(raw: &str) -> Result<&str, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Machine name cannot be empty.");
+    }
+    if trimmed.len() > MAX_MACHINE_NAME_BYTES {
+        return Err("Machine name is too long.");
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Machine name cannot contain control characters.");
+    }
+    if trimmed.contains(['/', '\\']) {
+        return Err("Machine name cannot contain slashes.");
+    }
+    Ok(trimmed)
+}
+
 /// One skill's exceptions. The default (nothing set) means on for every agent, everywhere.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -49,12 +108,22 @@ pub struct Placement {
     /// `None` = follow `[updates] auto-update-all`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
+    /// Machines explicitly opted out of this skill (silent exclusion, no warning).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub machines_off: BTreeSet<String>,
+    /// Machines explicitly opted into this skill (overrides missing `requires`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub machines_on: BTreeSet<String>,
 }
 
 impl Placement {
     #[must_use]
     pub fn is_default(&self) -> bool {
-        self.off.is_empty() && self.only_projects.is_none() && self.auto_update.is_none()
+        self.off.is_empty()
+            && self.only_projects.is_none()
+            && self.auto_update.is_none()
+            && self.machines_off.is_empty()
+            && self.machines_on.is_empty()
     }
 
     /// Whether `kind` should get the skill.
@@ -77,6 +146,69 @@ impl Placement {
         self.only_projects
             .as_ref()
             .is_some_and(|p| p.contains(project))
+    }
+
+    /// How this skill is configured for `machine` (case-insensitive match).
+    #[must_use]
+    pub fn machine_mode(&self, machine: &str) -> MachineMode {
+        let m = machine.trim();
+        if m.is_empty() {
+            return MachineMode::Auto;
+        }
+        if self
+            .machines_off
+            .iter()
+            .any(|x| x.trim().eq_ignore_ascii_case(m))
+        {
+            MachineMode::Off
+        } else if self
+            .machines_on
+            .iter()
+            .any(|x| x.trim().eq_ignore_ascii_case(m))
+        {
+            MachineMode::On
+        } else {
+            MachineMode::Auto
+        }
+    }
+
+    /// Sets `machine` to `mode`, enforcing mutual exclusivity between `machines_off` and
+    /// `machines_on` (removing any case-insensitive matches from both sets first).
+    ///
+    /// # Errors
+    /// Returns an error if `machine` fails [`validate_machine_name`].
+    pub fn set_machine_mode(
+        &mut self,
+        machine: &str,
+        mode: MachineMode,
+    ) -> Result<(), &'static str> {
+        let clean = validate_machine_name(machine)?;
+        self.machines_off
+            .retain(|x| !x.trim().eq_ignore_ascii_case(clean));
+        self.machines_on
+            .retain(|x| !x.trim().eq_ignore_ascii_case(clean));
+        match mode {
+            MachineMode::Auto => {}
+            MachineMode::Off => {
+                self.machines_off.insert(clean.to_owned());
+            }
+            MachineMode::On => {
+                self.machines_on.insert(clean.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Clears all per-machine overrides, returning every machine to automatic behaviour.
+    pub fn reset_machines(&mut self) {
+        self.machines_off.clear();
+        self.machines_on.clear();
+    }
+
+    /// Whether any machine has an explicit `off` or `on` override.
+    #[must_use]
+    pub fn has_machine_overrides(&self) -> bool {
+        !self.machines_off.is_empty() || !self.machines_on.is_empty()
     }
 }
 
@@ -504,6 +636,8 @@ static DEFAULT: Placement = Placement {
     off: BTreeSet::new(),
     only_projects: None,
     auto_update: None,
+    machines_off: BTreeSet::new(),
+    machines_on: BTreeSet::new(),
 };
 
 impl Placements {
@@ -576,6 +710,8 @@ impl Placements {
                     off: placement.off,
                     only_projects: None,
                     auto_update: None,
+                    machines_off: BTreeSet::new(),
+                    machines_on: BTreeSet::new(),
                 },
             );
         }
@@ -704,6 +840,8 @@ mod tests {
             off: k.iter().copied().collect(),
             only_projects: Some(BTreeSet::from([slug("ignored")])),
             auto_update: None,
+            machines_off: BTreeSet::new(),
+            machines_on: BTreeSet::new(),
         };
         p.set_def(DefKind::Command, &slug("review"), off(&[HarnessKind::Pi]));
         p.set_def(DefKind::Agent, &slug("review"), off(&[HarnessKind::Codex]));
@@ -740,6 +878,8 @@ mod tests {
                 off: BTreeSet::new(),
                 only_projects: Some(BTreeSet::from([slug("other")])),
                 auto_update: None,
+                machines_off: BTreeSet::new(),
+                machines_on: BTreeSet::new(),
             },
         );
         assert_eq!(p, Placements::default());
@@ -1028,5 +1168,93 @@ mod tests {
         assert!(legacy.instructions.global_off.is_empty());
         assert!(legacy.instructions.project.is_empty());
         assert!(!legacy.instructions.is_default());
+    }
+
+    #[test]
+    fn machine_modes_round_trip_case_insensitive_exclusive_and_validated() {
+        let mut p = Placement::default();
+        assert!(p.is_default());
+        assert!(!p.has_machine_overrides());
+        assert_eq!(p.machine_mode("workstation"), MachineMode::Auto);
+
+        p.set_machine_mode("  workstation  ", MachineMode::Off)
+            .unwrap();
+        assert!(!p.is_default());
+        assert!(p.has_machine_overrides());
+        assert_eq!(p.machine_mode("workstation"), MachineMode::Off);
+        assert_eq!(p.machine_mode("WORKSTATION"), MachineMode::Off);
+        assert!(p.machines_off.contains("workstation"));
+        assert!(p.machines_on.is_empty());
+
+        // Switching the same machine (even with different case) to On removes it from Off.
+        p.set_machine_mode("Workstation", MachineMode::On).unwrap();
+        assert_eq!(p.machine_mode("workstation"), MachineMode::On);
+        assert!(p.machines_off.is_empty());
+        assert_eq!(p.machines_on.len(), 1);
+        assert!(p.machines_on.contains("Workstation"));
+
+        // Second machine Off alongside first machine On.
+        p.set_machine_mode("macbook-air", MachineMode::Off).unwrap();
+        assert_eq!(p.machine_mode("macbook-air"), MachineMode::Off);
+        assert_eq!(p.machine_mode("workstation"), MachineMode::On);
+        assert_eq!(p.machine_mode("other-box"), MachineMode::Auto);
+
+        // JSON/serde round-trip preserves kebab-case keys.
+        let mut all = Placements::default();
+        all.set(&SkillHome::Private, &slug("apple-release"), p.clone());
+        let json = serde_json::to_string(&all).unwrap();
+        assert!(
+            json.contains("\"machines-off\":[\"macbook-air\"]"),
+            "{json}"
+        );
+        assert!(json.contains("\"machines-on\":[\"Workstation\"]"), "{json}");
+        let back: Placements = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, all);
+
+        // Clearing back to Auto removes from both sets.
+        p.set_machine_mode("WORKSTATION", MachineMode::Auto)
+            .unwrap();
+        assert_eq!(p.machine_mode("workstation"), MachineMode::Auto);
+        assert!(p.machines_on.is_empty());
+        assert_eq!(p.machines_off.len(), 1);
+
+        // Reset clears both sets and restores is_default().
+        p.reset_machines();
+        assert!(p.is_default());
+        assert!(!p.has_machine_overrides());
+
+        // Setting default back on Placements prunes the table completely.
+        all.set(&SkillHome::Private, &slug("apple-release"), p.clone());
+        assert_eq!(all, Placements::default());
+        assert_eq!(serde_json::to_string(&all).unwrap(), "{}");
+
+        // MachineMode id round-trip.
+        for mode in MachineMode::ALL {
+            assert_eq!(MachineMode::from_id(mode.id()), Some(mode));
+        }
+        assert_eq!(MachineMode::from_id("ON"), Some(MachineMode::On));
+        assert_eq!(MachineMode::from_id("invalid"), None);
+
+        // Invalid machine names are rejected.
+        for bad in [
+            "",
+            "   ",
+            "a/b",
+            "a\\b",
+            "bad\nname",
+            "bad\0name",
+            "bad\tname",
+            &"x".repeat(MAX_MACHINE_NAME_BYTES + 1),
+        ] {
+            assert!(
+                validate_machine_name(bad).is_err(),
+                "expected invalid machine name: {bad:?}"
+            );
+            assert!(
+                p.set_machine_mode(bad, MachineMode::Off).is_err(),
+                "expected set_machine_mode error for {bad:?}"
+            );
+        }
+        assert!(validate_machine_name(&"x".repeat(MAX_MACHINE_NAME_BYTES)).is_ok());
     }
 }

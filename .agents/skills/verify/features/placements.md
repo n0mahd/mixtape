@@ -9,6 +9,7 @@
 - `GET /skills/{home}/{name}`
 - `GET /skills/{home}/{name}/drawer`
 - `POST /skills/{home}/{name}/agents`
+- `POST /skills/{home}/{name}/machines`
 - `POST /skills/{home}/{name}/use`
 - `POST /send/start`
 - `POST /send/finish`
@@ -51,6 +52,9 @@ second project, notes):
 - a per-agent switch in a Skills row's drawer toggles in place and keeps the row open
 - Use in… only these projects records them; Globally takes it back
 - Use in… one project only moves the skill's folder into that project
+
+`e2e/journeys/catalog/skill-machines.spec.mjs`:
+- Smart Hybrid `Machines` disclosure on skill detail pages (collapsed `All 3` on normal skills, auto-expanded on `requires`-skipped or overridden skills), reversible 1-click toggles (`Auto` ↔ `Off`, `Auto`-missing ↔ `On`), 1-click Reset, `/skills` calm row meta + drawer `Manage machines` link, zero-JS POST-Redirect-GET, and real `mxtp` enforcement + stale adopted-symlink pruning
 
 `e2e/journeys/day-in-the-life/optimistic-ui.spec.mjs`:
 - a closed row's drawer loads when opened by click and by keyboard, its switches work

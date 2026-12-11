@@ -1,8 +1,8 @@
 //! Skills list, library decoration, skill detail, and frontmatter/slug helpers.
 
-use mixtape_core::catalog::{Skill, SkillHome};
+use mixtape_core::catalog::{MachineMode, Placement, Placements, Skill, SkillHome};
 use mixtape_core::distribution::ProjectView;
-use mixtape_core::kernel::{HarnessKind, Scope};
+use mixtape_core::kernel::{HarnessKind, Scope, Slug};
 
 use super::page::{Choice, ViewScope};
 use super::risk::Risk;
@@ -11,6 +11,52 @@ use super::{
     present_agents, roman, short,
 };
 use crate::markdown;
+
+/// Compact per-machine summary shown in `.row-meta` on `/skills` (omitted when all paired
+/// machines receive the skill).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillMachineMeta {
+    pub text: String,
+    pub title: String,
+}
+
+/// Calm per-machine / requirement summary shown inside a skill row's drawer on `/skills`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillDrawerMachines {
+    pub headline: String,
+    pub detail: Option<String>,
+    pub manage_href: Option<String>,
+}
+
+/// One paired machine's row in the skill detail sidebar's `Machines` disclosure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillMachineRow {
+    pub name: String,
+    pub hub: bool,
+    pub active: bool,
+    /// Configured placement mode (`"auto"`, `"off"`, or `"on"`).
+    pub mode: &'static str,
+    /// Mode submitted by clicking the switch once (reversible 1-click state machine).
+    pub next_mode: &'static str,
+    /// Value `optimistic.js` writes to `input[name=mode]` after flipping to ON.
+    pub flip_on_value: &'static str,
+    /// Value `optimistic.js` writes to `input[name=mode]` after flipping to OFF.
+    pub flip_off_value: &'static str,
+    /// Muted plain-English subtitle; `None` when active normally (omitted from DOM).
+    pub subtitle: Option<String>,
+}
+
+/// The `Machines` sidebar disclosure on a skill detail page (Option C — Smart Hybrid).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillMachines {
+    pub show: bool,
+    pub open: bool,
+    pub summary: String,
+    pub rows: Vec<SkillMachineRow>,
+    pub helper: String,
+    pub reset_label: Option<&'static str>,
+    pub has_overrides: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct SkillRow {
@@ -50,8 +96,10 @@ pub struct SkillRow {
     pub reasons: Vec<String>,
     /// Commands or paths required on a machine (`requires` in frontmatter).
     pub requires: Vec<String>,
-    /// Paired machines that skipped this skill because a required CLI/path wasn't installed.
-    pub skipped_machines: Vec<String>,
+    /// Compact per-machine status in `.row-meta` (omitted when all paired machines are active).
+    pub machine_meta: Option<SkillMachineMeta>,
+    /// Per-machine or requirement note shown in the drawer above `.drawer-foot`.
+    pub drawer_machines: Option<SkillDrawerMachines>,
     /// What the content scanner found; empty when nothing.
     pub risk: Risk,
 }
@@ -352,7 +400,8 @@ fn global_row(snap: &Snapshot, skill: &Skill, present: &[HarnessKind]) -> SkillR
         files: skill.files.len(),
         also_global: false,
         requires: skill.requires.clone(),
-        skipped_machines: Vec::new(),
+        machine_meta: None,
+        drawer_machines: None,
     }
 }
 
@@ -447,7 +496,8 @@ fn project_section(
                     .iter()
                     .any(|g| g.home.scope() == Scope::Global && g.name == s.name),
                 requires: s.requires.clone(),
-                skipped_machines: Vec::new(),
+                machine_meta: None,
+                drawer_machines: None,
             }
         })
         .collect();
@@ -739,57 +789,413 @@ pub struct SkillDetail {
     pub homepage: Option<String>,
     pub files: Vec<String>,
     pub requires: Vec<String>,
-    pub skipped_machines: Vec<String>,
+    pub machines: SkillMachines,
     pub agents: Vec<AgentState>,
     pub body_html: String,
     pub raw_markdown: String,
     pub risk: Risk,
 }
 
-/// Paired machines whose latest report skipped `skill_name` because a `requires` CLI/path
-/// wasn't installed there.
-#[must_use]
-pub fn skipped_machines_for_skill(
-    clients: &[crate::clients::Client],
+/// Extracts missing required tool names from a client's `SkillSkipped` report entry,
+/// e.g. `"skill apple-release skipped here: requires xcodebuild (not installed)"`.
+fn reported_missing_tools(
+    client: &crate::clients::Client,
     skill_name: &str,
-) -> Vec<String> {
-    let mut out = Vec::new();
+    fallback_requires: &[String],
+) -> Option<Vec<String>> {
+    let rep = client.report.as_ref()?;
+    let marker = "skipped here: requires ";
+    for p in &rep.problem_items {
+        let matches_skill = matches!(
+            &p.kind,
+            mixtape_core::distribution::ProblemKind::SkillSkipped { name } if name == skill_name
+        );
+        if !matches_skill {
+            continue;
+        }
+        if let Some((_, rest)) = p.text.split_once(marker) {
+            let trimmed = rest
+                .trim()
+                .strip_suffix("(not installed)")
+                .unwrap_or(rest)
+                .trim();
+            let tools: Vec<String> = trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            return Some(if tools.is_empty() {
+                fallback_requires.to_vec()
+            } else {
+                tools
+            });
+        }
+    }
+    None
+}
+
+struct MachineInfo {
+    name: String,
+    hub: bool,
+    has_report: bool,
+    missing_tools: Vec<String>,
+}
+
+/// Paired machines deduplicated case-insensitively by machine name.
+fn paired_machine_infos(
+    clients: &[crate::clients::Client],
+    hub: &str,
+    skill_name: &str,
+    requires: &[String],
+) -> Vec<MachineInfo> {
+    let mut out: Vec<MachineInfo> = Vec::new();
     for c in clients {
-        let Some(rep) = &c.report else { continue };
-        let skipped = rep.problem_items.iter().any(|p| {
-            matches!(&p.kind, mixtape_core::distribution::ProblemKind::SkillSkipped { name } if name == skill_name)
-                && p.text.contains("skipped here: requires ")
-        });
-        if skipped
-            && !out
-                .iter()
-                .any(|m: &String| m.eq_ignore_ascii_case(&c.machine))
+        let missing = reported_missing_tools(c, skill_name, requires);
+        let has_report = c.report.is_some();
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|m| m.name.eq_ignore_ascii_case(&c.machine))
         {
-            out.push(c.machine.clone());
+            existing.has_report |= has_report;
+            if let Some(tools) = missing {
+                for t in tools {
+                    if !existing.missing_tools.iter().any(|x| x == &t) {
+                        existing.missing_tools.push(t);
+                    }
+                }
+            }
+        } else {
+            out.push(MachineInfo {
+                name: c.machine.clone(),
+                hub: !hub.is_empty() && c.machine.eq_ignore_ascii_case(hub),
+                has_report,
+                missing_tools: missing.unwrap_or_default(),
+            });
         }
     }
     out
 }
 
-/// Populates per-machine `skipped_machines` on each row of a [`SkillsList`] from the
-/// hub's paired clients. When the hub machine itself skipped a skill due to a missing
-/// `requires` CLI, clears any `"Not in ..."` or `"No agent has it"` missing-agent flag
-/// and reason so it isn't shown red or counted under Needs attention. Always keeps
+fn missing_tools_subtitle(missing: &[String]) -> String {
+    if missing.iter().any(|t| t.contains('/') || t.contains('~')) {
+        format!("Missing {}", missing.join(", "))
+    } else {
+        format!("{} not installed", missing.join(", "))
+    }
+}
+
+/// Whether the hub machine itself should receive `skill_name` according to `placement`
+/// and the hub machine's latest client report.
+#[must_use]
+pub fn hub_receives_skill(
+    placement: &Placement,
+    skill_name: &str,
+    requires: &[String],
+    clients: &[crate::clients::Client],
+    hub: &str,
+) -> bool {
+    if hub.is_empty() {
+        return true;
+    }
+    match placement.machine_mode(hub) {
+        MachineMode::Off => false,
+        MachineMode::On => true,
+        MachineMode::Auto => !clients.iter().any(|c| {
+            c.machine.eq_ignore_ascii_case(hub)
+                && reported_missing_tools(c, skill_name, requires).is_some()
+        }),
+    }
+}
+
+fn build_machine_row(
+    info: MachineInfo,
+    placement: &Placement,
+    requires: &[String],
+) -> SkillMachineRow {
+    match placement.machine_mode(&info.name) {
+        MachineMode::Off => SkillMachineRow {
+            name: info.name,
+            hub: info.hub,
+            active: false,
+            mode: "off",
+            next_mode: "auto",
+            flip_on_value: "off",
+            flip_off_value: "auto",
+            subtitle: Some("Turned off".to_owned()),
+        },
+        MachineMode::On => {
+            let subtitle = (!requires.is_empty()).then(|| {
+                let tools = if info.missing_tools.is_empty() {
+                    requires
+                } else {
+                    &info.missing_tools
+                };
+                format!("On without {}", tools.join(", "))
+            });
+            SkillMachineRow {
+                name: info.name,
+                hub: info.hub,
+                active: true,
+                mode: "on",
+                next_mode: "auto",
+                flip_on_value: "auto",
+                flip_off_value: "on",
+                subtitle,
+            }
+        }
+        MachineMode::Auto if !info.missing_tools.is_empty() => SkillMachineRow {
+            name: info.name,
+            hub: info.hub,
+            active: false,
+            mode: "auto",
+            next_mode: "on",
+            flip_on_value: "auto",
+            flip_off_value: "on",
+            subtitle: Some(missing_tools_subtitle(&info.missing_tools)),
+        },
+        MachineMode::Auto if !info.has_report => SkillMachineRow {
+            name: info.name,
+            hub: info.hub,
+            active: true,
+            mode: "auto",
+            next_mode: "off",
+            flip_on_value: "off",
+            flip_off_value: "auto",
+            subtitle: Some("Waiting for first sync".to_owned()),
+        },
+        MachineMode::Auto => SkillMachineRow {
+            name: info.name,
+            hub: info.hub,
+            active: true,
+            mode: "auto",
+            next_mode: "off",
+            flip_on_value: "off",
+            flip_off_value: "auto",
+            subtitle: None,
+        },
+    }
+}
+
+/// Builds the skill detail sidebar's `Machines` disclosure view model (Option C — Smart Hybrid).
+#[must_use]
+pub fn skill_machines(
+    placement: &Placement,
+    skill_name: &str,
+    requires: &[String],
+    clients: &[crate::clients::Client],
+    hub: &str,
+    open_requested: bool,
+) -> SkillMachines {
+    let rows: Vec<SkillMachineRow> = paired_machine_infos(clients, hub, skill_name, requires)
+        .into_iter()
+        .map(|info| build_machine_row(info, placement, requires))
+        .collect();
+
+    let n = rows.len();
+    let active_count = rows.iter().filter(|r| r.active).count();
+    let has_overrides = placement.has_machine_overrides();
+    let has_exception = has_overrides || active_count < n;
+    let show = n >= 2 || (n == 1 && has_exception);
+    let open = has_exception || open_requested;
+    let summary = if n == 1 {
+        if active_count == 0 {
+            "Off".to_owned()
+        } else {
+            "On".to_owned()
+        }
+    } else if active_count == n {
+        format!("All {n}")
+    } else if active_count == 0 {
+        "Off on all".to_owned()
+    } else {
+        format!("{active_count} of {n}")
+    };
+    let helper = match requires {
+        [] => "New machines get this automatically.".to_owned(),
+        [one] => format!("Turns on automatically where {one} is installed."),
+        _ => "Turns on automatically where required tools are installed.".to_owned(),
+    };
+    let reset_label = if !has_overrides {
+        None
+    } else if requires.is_empty() {
+        Some("Use on all machines")
+    } else {
+        Some("Reset to automatic")
+    };
+
+    SkillMachines {
+        show,
+        open,
+        summary,
+        rows,
+        helper,
+        reset_label,
+        has_overrides,
+    }
+}
+
+fn placement_for_row<'a>(placements: &'a Placements, row: &SkillRow) -> Option<&'a Placement> {
+    if row.home.is_empty() {
+        return None;
+    }
+    let slug = Slug::new(row.name.as_str()).ok()?;
+    let home = match row.home.as_str() {
+        "private" => SkillHome::Private,
+        "public" => SkillHome::Public,
+        proj => SkillHome::Project(Slug::new(proj).ok()?),
+    };
+    Some(placements.of(&home, &slug))
+}
+
+fn build_row_machine_copy(
+    placement: &Placement,
+    skill_name: &str,
+    requires: &[String],
+    href: Option<&str>,
+    clients: &[crate::clients::Client],
+    hub: &str,
+) -> (Option<SkillMachineMeta>, Option<SkillDrawerMachines>) {
+    let infos = paired_machine_infos(clients, hub, skill_name, requires);
+    let n = infos.len();
+    let mut on_names = Vec::new();
+    let mut off_names = Vec::new();
+    let mut off_missing_names = Vec::new();
+    let mut missing_tools_unique: Vec<String> = Vec::new();
+
+    for info in &infos {
+        match placement.machine_mode(&info.name) {
+            MachineMode::Off => off_names.push(info.name.clone()),
+            MachineMode::Auto if !info.missing_tools.is_empty() => {
+                off_names.push(info.name.clone());
+                off_missing_names.push(info.name.clone());
+                for t in &info.missing_tools {
+                    if !missing_tools_unique.iter().any(|x| x == t) {
+                        missing_tools_unique.push(t.clone());
+                    }
+                }
+            }
+            MachineMode::On | MachineMode::Auto => on_names.push(info.name.clone()),
+        }
+    }
+
+    let manage = href.map(|h| format!("{h}?open=machines#machines"));
+    let meta = if n == 0 || on_names.len() == n {
+        None
+    } else if n >= 2 {
+        if on_names.is_empty() {
+            Some(SkillMachineMeta {
+                text: "Off on all machines".to_owned(),
+                title: format!("Off on all {n} machines"),
+            })
+        } else {
+            Some(SkillMachineMeta {
+                text: format!("{} of {n} machines", on_names.len()),
+                title: format!(
+                    "On {}; off on {}",
+                    on_names.join(", "),
+                    off_names.join(", ")
+                ),
+            })
+        }
+    } else if !off_missing_names.is_empty() {
+        let text = if missing_tools_unique.len() == 1 {
+            format!("Missing {}", missing_tools_unique[0])
+        } else {
+            format!("Missing {} tools", missing_tools_unique.len())
+        };
+        Some(SkillMachineMeta {
+            text,
+            title: format!(
+                "{} on {}",
+                missing_tools_subtitle(&missing_tools_unique),
+                off_missing_names[0]
+            ),
+        })
+    } else {
+        Some(SkillMachineMeta {
+            text: "Turned off".to_owned(),
+            title: format!("Turned off on {}", off_names[0]),
+        })
+    };
+
+    let drawer = if n > 0 && on_names.len() < n {
+        if !on_names.is_empty() {
+            let detail = (!off_missing_names.is_empty()).then(|| {
+                format!(
+                    "{} on {}",
+                    missing_tools_subtitle(&missing_tools_unique),
+                    off_missing_names.join(", ")
+                )
+            });
+            Some(SkillDrawerMachines {
+                headline: format!("On {} of {n} machines", on_names.len()),
+                detail,
+                manage_href: manage,
+            })
+        } else if !off_missing_names.is_empty() {
+            Some(SkillDrawerMachines {
+                headline: "Off on all machines".to_owned(),
+                detail: Some(missing_tools_subtitle(&missing_tools_unique)),
+                manage_href: manage,
+            })
+        } else {
+            Some(SkillDrawerMachines {
+                headline: "Turned off on all machines".to_owned(),
+                detail: None,
+                manage_href: manage,
+            })
+        }
+    } else if !requires.is_empty() {
+        Some(SkillDrawerMachines {
+            headline: format!("Requires {}", requires.join(", ")),
+            detail: None,
+            manage_href: (n > 0 && placement.has_machine_overrides())
+                .then_some(manage)
+                .flatten(),
+        })
+    } else {
+        None
+    };
+
+    (meta, drawer)
+}
+
+/// Populates per-machine status (`machine_meta` and `drawer_machines`) on each row of a
+/// [`SkillsList`] from `placements` and paired `clients`. When the hub machine itself does
+/// not receive a skill (either skipped via `requires` or turned off via `machines-off`),
+/// suppresses bogus local missing-agent flags/reasons AND clears stale leftover agent marks
+/// so no single-agent icon appears for a skill excluded on the hub machine. Always keeps
 /// `list.attention_count` identical to the rows needing attention in the current scope.
-pub fn annotate_skill_skips(list: &mut SkillsList, clients: &[crate::clients::Client], hub: &str) {
+pub fn annotate_skill_machines(
+    list: &mut SkillsList,
+    placements: &Placements,
+    clients: &[crate::clients::Client],
+    hub: &str,
+) {
     let apply = |row: &mut SkillRow| {
-        if row.requires.is_empty() {
+        let Some(placement) = placement_for_row(placements, row) else {
             return;
+        };
+        if !hub_receives_skill(placement, &row.name, &row.requires, clients, hub) {
+            row.marks.clear();
+            row.all = false;
+            if row.flag.starts_with("Not in ") || row.flag == "No agent has it" {
+                let cleared = std::mem::take(&mut row.flag);
+                row.missing.clear();
+                row.reasons.retain(|r| r != &cleared);
+            }
         }
-        let skipped = skipped_machines_for_skill(clients, &row.name);
-        if skipped.iter().any(|m| m.eq_ignore_ascii_case(hub))
-            && (row.flag.starts_with("Not in ") || row.flag == "No agent has it")
-        {
-            let cleared = std::mem::take(&mut row.flag);
-            row.missing.clear();
-            row.reasons.retain(|r| r != &cleared);
-        }
-        row.skipped_machines = skipped;
+        let (meta, drawer) = build_row_machine_copy(
+            placement,
+            &row.name,
+            &row.requires,
+            row.href.as_deref(),
+            clients,
+            hub,
+        );
+        row.machine_meta = meta;
+        row.drawer_machines = drawer;
     };
     for sec in &mut list.sections {
         for r in &mut sec.rows {
@@ -855,7 +1261,7 @@ pub fn skill_detail(snap: &Snapshot, home: &str, name: &str) -> Option<SkillDeta
         homepage,
         files: skill.files.clone(),
         requires: skill.requires.clone(),
-        skipped_machines: Vec::new(),
+        machines: SkillMachines::default(),
         agents,
         body_html: markdown::render(&skill.body, &memory_names(&snap.catalog)),
         raw_markdown: skill.body.raw().as_str().to_owned(),
