@@ -1,0 +1,47 @@
+<div class="instr-place" id="place-{{ p.dom }}">
+  {% if let Some(problem) = p.problem %}<p class="marginalia warn-note" role="alert">{{ problem }}</p>{% endif %}
+  {% if p.switches.is_empty() %}
+  <p class="place-none">No installed agents found on this machine.</p>
+  {% else %}
+  <ul class="instr-toggles">
+    {% for a in p.switches %}
+    <li class="instr-toggle-row{% if a.locked.is_some() %} locked{% endif %}">
+      <div class="instr-toggle-head">
+        <form method="post" action="{{ p.action }}" class="place-form"{% if page.signed_in %} data-send-on-save data-optimistic data-refresh="place-{{ p.dom }} marks-{{ p.dom }} flag-{{ p.dom }}"{% endif %}>
+          <input type="hidden" name="csrf" value="{{ page.csrf }}">
+          <input type="hidden" name="agent" value="{{ a.id }}">
+          <input type="hidden" name="mode" value="{{ a.next_mode }}" data-flip>
+          <input type="hidden" name="back" value="{{ p.back }}">
+          <button type="submit" class="toggle" role="switch" aria-checked="{{ a.on }}" aria-label="{{ a.name }} reads {{ p.file_name }}"{% if let Some(why) = a.locked %} disabled title="{{ why }}" aria-describedby="why-{{ p.dom }}-{{ a.id }}"{% else if !page.signed_in || p.problem.is_some() %} disabled{% endif %}>
+            {{ a.icon|safe }}<span class="toggle-label">{{ a.name }}</span><span class="switch-track" aria-hidden="true"></span>
+          </button>
+        </form>
+        {% if let Some(why) = a.locked %}<span class="sr" id="why-{{ p.dom }}-{{ a.id }}">{{ why }}</span><details class="info end"><summary aria-label="Why {{ a.name }} is locked">i</summary><p>{{ why }}</p></details>{% endif %}
+        {% if a.can_silence && page.signed_in && p.problem.is_none() %}
+        <form method="post" action="{{ p.action }}" class="inline-form" data-send-on-save data-optimistic data-refresh="place-{{ p.dom }} marks-{{ p.dom }} flag-{{ p.dom }}">
+          <input type="hidden" name="csrf" value="{{ page.csrf }}">
+          <input type="hidden" name="agent" value="{{ a.id }}">
+          <input type="hidden" name="mode" value="off">
+          <input type="hidden" name="back" value="{{ p.back }}">
+          <button type="submit" class="link-cap link-button instr-ignore" aria-label="Ignore {{ a.name }} for {{ p.file_name }}">Ignore</button>
+        </form>
+        {% endif %}
+      </div>
+      <div class="instr-toggle-meta">
+        <span class="instr-state {{ a.class }}">{{ a.state }}</span>
+        {% if let Some(hint) = a.bridge_hint %}<span class="instr-hint">{{ hint }}</span>{% endif %}
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if !p.uninstalled.is_empty() %}
+  <details class="instr-uninstalled" data-key="instr-uninstalled-{{ p.dom }}">
+    <summary>Not installed ({{ p.uninstalled.len() }})<span class="chev" aria-hidden="true"></span></summary>
+    <ul class="instr-readers">
+      {% for a in p.uninstalled %}<li class="agent-note {{ a.class }}">{{ a.icon|safe }}<span><span class="instr-agent">{{ a.name }}</span> {{ a.state }}</span></li>{% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+  {% if !page.signed_in && page.can_sign_in %}<p class="place-none"><a href="{{ p.signin }}">Sign in</a> to change which agents read it.</p>{% endif %}
+</div>

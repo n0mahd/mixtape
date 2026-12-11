@@ -5,6 +5,8 @@
 - `GET /instructions/{scope}/{file}`
 - `GET /instructions/{scope}/{file}/edit`
 - `POST /instructions/{scope}/{file}/edit`
+- `POST /instructions/{scope}/{file}/agents`
+- `POST /api/admin/instructions/{scope}/{file}/agents`
 - `GET /instructions/{scope}/{file}/{action}`
 - `POST /instructions/{scope}/{file}/{action}`
 - `POST /instructions/claude-agents-md`
@@ -16,13 +18,24 @@
   instruction file shows the red `!` and a few words on its row in place of
   the reach flag, and its page has the flag at the top of the margin with its lines behind
   an expand. Clean ones show nothing.
-- List: Global section (`~/Knowledge/AGENTS.md`, marks for agents reading it, and once
-  the hub's machine has applied every update a "Not read by <agents>" flag for installed
-  agents that don't); with a project picked,
-  "This project" first with the repo's AGENTS.md / CLAUDE.md ("No agent reads it", "X reads
-  the other file").
-- File page: rendered text, file path, per-agent state (linked from, imported by, uses its
-  own, not set up here). 404 for unknown scopes or files.
+- List: Global section (`~/Knowledge/AGENTS.md`, compact byte size readout with exact
+  bytes/lines tooltip and amber warn emphasis at `>= 16 KB` / Codex's `32 KB` cap,
+  marks for agents reading it, expandable row drawer with per-agent toggle switches,
+  and once the hub's machine has applied every update a "Not read by <agents>" flag for
+  installed agents that aren't opted out or bridged); with a project picked, "This project"
+  first with the repo's `AGENTS.md` / `CLAUDE.md` / `CLAUDE.local.md` / `GEMINI.md`
+  (filtering out Mixtape-generated local bridge symlinks and `<!-- mixtape-instruction-bridge -->`
+  import files).
+- File page: rendered text, file path, `Size` fact row (`2.4 KB · 2,418 bytes · 54 lines`),
+  interactive per-agent switches (`POST /instructions/{scope}/{file}/agents` for Global
+  `global-off` opt-outs and Project local git-excluded bridges or warning silence `off`,
+  plus locked `(i)` explanations for native readers, shared bridges, and Cursor on Global),
+  collapsible `Not installed (N)`, and the global `Claude reads AGENTS.md` rule surfaced
+  directly on project `AGENTS.md` and `CLAUDE.md` detail asides (with a 1-click "Have
+  Claude read AGENTS.md" control). 404 for unknown scopes or files.
+- CLI parity (`POST /api/admin/instructions/{scope}/{file}/agents`):
+  `mxtp instructions agents <global|<project>> [file] [--on <agent>...] [--off <agent>...] [--clear <agent>...]`
+  and `mxtp instructions claude-mode` / `claude-reads-agents-md`.
 - Edit and Save: one commit (`Edit global AGENTS.md in Mixtape` / `Edit shop AGENTS.md in
   Mixtape`); global saves send.
 - Changes, each confirmed on its own page (`GET …/{action}`) and made as one change

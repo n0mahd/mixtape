@@ -8,3 +8,10 @@ verify-hub
 <button type="submit">Go</button>
 IGlobal
 AGENTS.md
+74 B
+No installed agents found on this machine.
+Not installed (12)
+Claude not set up hereCodex not set up hereOpenCode not set up herePi not set up hereAntigravity not set up hereAmp not set up hereMuse not set up hereGrok not set up hereCursor not set up hereGemini not set up hereCopilot not set up hereKiro not set up here
+74 bytes · 3 lines
+Open AGENTS.md
+Edit

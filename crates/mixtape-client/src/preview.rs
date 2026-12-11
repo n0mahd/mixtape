@@ -433,7 +433,7 @@ fn headline(number: u64, actions: &[Action]) -> String {
             keeps += 1;
         }
         match a {
-            Action::CreateLink { .. } => links += 1,
+            Action::CreateLink { .. } | Action::SyncInstructionBridges { .. } => links += 1,
             Action::ReplaceLink { .. } => repoints += 1,
             Action::RemoveLink { .. }
             | Action::RemoveFile { .. }

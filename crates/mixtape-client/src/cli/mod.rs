@@ -50,7 +50,8 @@ pub const USAGE: &str = "\
   mxtp instructions list [--json]
   mxtp instructions show [global | <project>] [--claude] [--json]
   mxtp instructions set [global | <project>] --file <path|-> [--claude]
-  mxtp instructions claude-mode <choice>
+  mxtp instructions agents <global | <project>> [file] [--on <agent>...] [--off <agent>...] [--clear <agent>...]
+  mxtp instructions claude-mode <when-no-claude-md|alongside|never>
   mxtp memory list [--json] | show <name> [--json] | set <name> --file <path|->
   mxtp memory import [name | --all] | remove <name>
   mxtp hooks list [--json] | show <name> [--project P] [--json]
@@ -217,6 +218,9 @@ fn on_off(raw: &str, flag: &str) -> Result<bool, String> {
 /// # Errors
 /// The arguments don't make a command, or the hub refused it.
 pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String> {
+    if noun == "instructions" && raw.first().copied() == Some("agents") {
+        return instructions_agents(io, &raw[1..]);
+    }
     let a = Args::parse(raw)?;
     let verb = a.word(0).unwrap_or("");
     match (noun, verb) {
@@ -232,7 +236,7 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
         ("instructions", "list" | "") => instructions_list(io, &a),
         ("instructions", "show") => instructions_show(io, &a),
         ("instructions", "set") => instructions_set(io, &a),
-        ("instructions", "claude-mode") => {
+        ("instructions", "claude-mode" | "claude-reads-agents-md") => {
             let body = json!({ "value": need(&a, 1, "choice")? });
             change(
                 io,
@@ -850,6 +854,74 @@ fn instructions_set(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
         "PUT",
         &format!("/api/admin/instructions/{scope}"),
         Some(&json!({ "content": content, "file": instruction_file(a) })),
+    )
+}
+
+fn instructions_agents(io: &mut dyn Io, raw: &[&str]) -> Result<ExitCode, String> {
+    let mut words: Vec<&str> = Vec::new();
+    let mut on: Vec<String> = Vec::new();
+    let mut off: Vec<String> = Vec::new();
+    let mut clear: Vec<String> = Vec::new();
+    let mut json_flag = false;
+
+    let push_agents = |dst: &mut Vec<String>, raw_val: &str| {
+        for part in raw_val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            dst.push(part.to_owned());
+        }
+    };
+
+    let mut it = raw.iter().copied();
+    while let Some(w) = it.next() {
+        if w == "--json" {
+            json_flag = true;
+        } else if let Some(val) = w.strip_prefix("--on=") {
+            push_agents(&mut on, val);
+        } else if let Some(val) = w.strip_prefix("--off=") {
+            push_agents(&mut off, val);
+        } else if let Some(val) = w.strip_prefix("--clear=") {
+            push_agents(&mut clear, val);
+        } else if matches!(w, "--on" | "--off" | "--clear") {
+            let val = it
+                .next()
+                .ok_or_else(|| format!("{w} needs an agent name"))?;
+            match w {
+                "--on" => push_agents(&mut on, val),
+                "--off" => push_agents(&mut off, val),
+                "--clear" => push_agents(&mut clear, val),
+                _ => unreachable!(),
+            }
+        } else if w.starts_with("--") {
+            return Err(format!("{w} isn't an option here"));
+        } else {
+            words.push(w);
+        }
+    }
+
+    let scope = seg(
+        words.first().copied().ok_or("name global or a project")?,
+        "project",
+    )?;
+    let file = seg(words.get(1).copied().unwrap_or("AGENTS.md"), "file")?;
+    if words.len() > 2 {
+        return Err(format!("unexpected argument {:?}", words[2]));
+    }
+    if on.is_empty() && off.is_empty() && clear.is_empty() {
+        return Err(
+            "say at least one of --on <agent>, --off <agent>, or --clear <agent>".to_owned(),
+        );
+    }
+
+    let mut a = Args::default();
+    if json_flag {
+        a.flags.push("--json".to_owned());
+    }
+    let body = json!({ "on": on, "off": off, "clear": clear });
+    change(
+        io,
+        &a,
+        "POST",
+        &format!("/api/admin/instructions/{scope}/{file}/agents"),
+        Some(&body),
     )
 }
 
@@ -1526,5 +1598,75 @@ mod tests {
                 "guard  (global)  (paused)  pre-tool-use  Block rm",
             ]
         );
+    }
+
+    #[test]
+    fn instructions_agents_and_claude_reads_agents_md_cli_commands_work() {
+        let f = calls(
+            "instructions",
+            &[
+                "agents",
+                "shop",
+                "CLAUDE.md",
+                "--on",
+                "codex,antigravity",
+                "--off",
+                "gemini",
+                "--clear",
+                "pi",
+            ],
+            vec![],
+        );
+        assert_eq!(
+            f.calls,
+            [(
+                "POST".to_owned(),
+                "/api/admin/instructions/shop/CLAUDE.md/agents".to_owned(),
+                Some(json!({
+                    "on": ["codex", "antigravity"],
+                    "off": ["gemini"],
+                    "clear": ["pi"],
+                }))
+            )]
+        );
+
+        // Global defaults file to AGENTS.md when omitted.
+        let f2 = calls(
+            "instructions",
+            &["agents", "global", "--off", "codex"],
+            vec![],
+        );
+        assert_eq!(
+            f2.calls,
+            [(
+                "POST".to_owned(),
+                "/api/admin/instructions/global/AGENTS.md/agents".to_owned(),
+                Some(json!({
+                    "on": [],
+                    "off": ["codex"],
+                    "clear": [],
+                }))
+            )]
+        );
+
+        // Alias `claude-reads-agents-md` hits the same endpoint as `claude-mode`.
+        let f3 = calls(
+            "instructions",
+            &["claude-reads-agents-md", "alongside"],
+            vec![],
+        );
+        assert_eq!(
+            f3.calls,
+            [(
+                "POST".to_owned(),
+                "/api/admin/instructions/claude-mode".to_owned(),
+                Some(json!({ "value": "alongside" }))
+            )]
+        );
+
+        // Missing flags refused before sending anything.
+        let mut g = Fake::default();
+        assert!(run(&mut g, "instructions", &["agents", "global"]).is_err());
+        assert_eq!(g.calls.len(), 0);
     }
 }

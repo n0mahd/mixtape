@@ -137,7 +137,8 @@ pub fn is_mixtape_instruction_bridge_content(content: &str) -> bool {
 
 /// Returns whether `(link_name, target)` matches a bridge symlink that Mixtape could create
 /// via [`bridge_for_project_instruction`].
-fn is_known_bridge_symlink(link_name: &str, target: &Path) -> bool {
+#[must_use]
+pub fn is_known_bridge_symlink(link_name: &str, target: &Path) -> bool {
     let Some(target_str) = target.to_str() else {
         return false;
     };
@@ -541,6 +542,24 @@ fn listed_in_bridge_exclude(exclude: &str) -> BTreeSet<String> {
         }
     }
     out
+}
+
+/// Reads the plain root filenames currently listed in `project_root`'s
+/// `# mixtape:instruction-bridges:start` .. `# mixtape:instruction-bridges:end` block of
+/// `<git_common_dir>/info/exclude` without spawning `git`.
+///
+/// Returns an empty set if `project_root` is not a git repo, has no exclude block, or
+/// cannot be inspected safely.
+#[must_use]
+pub fn read_managed_bridge_names(project_root: &Path) -> BTreeSet<String> {
+    let Ok(git_dirs) = resolve_git_dirs(project_root) else {
+        return BTreeSet::new();
+    };
+    let exclude_path = git_dirs.common_dir.join("info/exclude");
+    match read_exclude_file(&git_dirs.common_dir, &exclude_path) {
+        Ok(Some(text)) => listed_in_bridge_exclude(&text),
+        Ok(None) | Err(_) => BTreeSet::new(),
+    }
 }
 
 /// Replaces (or inserts/removes) Mixtape's dedicated `# mixtape:instruction-bridges:start`

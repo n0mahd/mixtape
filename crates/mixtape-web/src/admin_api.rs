@@ -61,6 +61,10 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/admin/instructions", get(instructions_list))
         .route("/api/admin/instructions/claude-mode", post(claude_mode))
         .route(
+            "/api/admin/instructions/{scope}/{file}/agents",
+            post(instruction_agents),
+        )
+        .route(
             "/api/admin/instructions/{scope}",
             get(instruction_get).put(instruction_put),
         )
@@ -703,6 +707,59 @@ async fn claude_mode(
         return error(StatusCode::BAD_REQUEST, "Unknown choice.");
     };
     let result = crate::instructions_manage::set_claude_choice(&s, Actor::Cli(&auth), choice).await;
+    changed(
+        &s,
+        &w,
+        result,
+        vec![mixtape_core::catalog::PLACEMENTS_FILE.to_owned()],
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct InstructionAgentsBody {
+    #[serde(default)]
+    on: Vec<String>,
+    #[serde(default)]
+    off: Vec<String>,
+    #[serde(default)]
+    clear: Vec<String>,
+}
+
+async fn instruction_agents(
+    State(s): State<AppState>,
+    Cli { w, auth }: Cli,
+    Path((scope, file)): Path<(String, String)>,
+    Json(body): Json<InstructionAgentsBody>,
+) -> Response {
+    let mut updates = Vec::new();
+    for (list, mode) in [
+        (&body.on, crate::instructions_manage::AgentToggle::On),
+        (&body.off, crate::instructions_manage::AgentToggle::Off),
+        (&body.clear, crate::instructions_manage::AgentToggle::Clear),
+    ] {
+        for raw in list {
+            let id = raw.trim();
+            match id.parse::<HarnessKind>().ok().filter(|k| !k.is_host()) {
+                Some(k) => updates.push((k, mode)),
+                None => return error(StatusCode::BAD_REQUEST, &format!("Unknown agent {id:?}.")),
+            }
+        }
+    }
+    if updates.is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Name at least one agent with on, off, or clear.",
+        );
+    }
+    let result = crate::instructions_manage::update_instruction_agents(
+        &s,
+        Actor::Cli(&auth),
+        &scope,
+        &file,
+        updates,
+    )
+    .await;
     changed(
         &s,
         &w,
@@ -1637,5 +1694,51 @@ mod tests {
         assert_eq!(resumed["committed"], true, "{resumed}");
         let listed = api(&hub, &t, "GET", "/api/admin/hooks", None).await;
         assert_eq!(listed["hooks"][0]["enabled"], true, "{listed}");
+    }
+
+    #[tokio::test]
+    async fn cli_token_can_toggle_instruction_agents() {
+        let hub = SendHub::new();
+        let (_, t) = token(&hub);
+
+        // Opt Codex out of Global AGENTS.md.
+        let off = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/instructions/global/AGENTS.md/agents",
+            Some(json!({ "off": ["codex"] })),
+        )
+        .await;
+        assert_eq!(off["committed"], true, "{off}");
+        let toml = std::fs::read_to_string(hub.knowledge.join("mixtape/placements.toml")).unwrap();
+        assert!(toml.contains("global-off = [\"codex\"]"), "{toml}");
+
+        // Clear Codex back to default.
+        let on = api(
+            &hub,
+            &t,
+            "POST",
+            "/api/admin/instructions/global/AGENTS.md/agents",
+            Some(json!({ "on": ["codex"] })),
+        )
+        .await;
+        assert_eq!(on["committed"], true, "{on}");
+        let toml_after =
+            std::fs::read_to_string(hub.knowledge.join("mixtape/placements.toml")).unwrap();
+        assert!(!toml_after.contains("global-off"), "{toml_after}");
+
+        // Empty body is refused with 400.
+        let (status, _) = call(
+            &hub.app,
+            req(
+                "POST",
+                "/api/admin/instructions/global/AGENTS.md/agents",
+                Some(&t),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

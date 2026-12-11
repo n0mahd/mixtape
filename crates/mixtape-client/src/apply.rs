@@ -151,6 +151,13 @@ fn step(action: &Action, keeper: &Keeper, kept: &mut Vec<(PathBuf, PathBuf)>) ->
             target,
             bytes,
         } => link_to_file(path, target, bytes),
+        Action::SyncInstructionBridges {
+            project_root,
+            desired,
+            ..
+        } => mixtape_fs::instruction_links::sync_project_instruction_bridges(project_root, desired)
+            .map(|_| ())
+            .map_err(|e| io::Error::other(e.to_string())),
     }
 }
 
