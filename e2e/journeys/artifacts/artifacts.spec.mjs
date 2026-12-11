@@ -267,12 +267,12 @@ test("artifacts: off by default, on in Settings, sandboxed preview, versions, co
       const hrefs = await navHrefs(owner);
       const at = hrefs.indexOf("/artifacts");
       const items = owner.locator(".rail .nav > li");
-      const sepAt = await items.evaluateAll((lis) => lis.findIndex((li) => li.classList.contains("nav-sep")));
+      const sepAt = await items.evaluateAll((lis) => lis.findLastIndex((li) => li.classList.contains("nav-sep")));
       expect(sepAt, `nav: ${hrefs.join(" ")}`).toBeGreaterThanOrEqual(0);
       expect(at, `nav: ${hrefs.join(" ")}`).toBeGreaterThan(sepAt);
-      expect(await owner.locator(".rail .nav > li.nav-sep").count(), "one divider").toBe(1);
+      expect(await owner.locator(".rail .nav > li.nav-sep").count(), "two dividers: Board and Machines").toBe(2);
       expect(await items.nth(at).locator(".stripe").getAttribute("class")).toBe("stripe");
-      expect(await owner.locator(".rail .nav .stripe[class*='stripe-']").count(), "still five striped sections: Artifacts wears no stripe").toBe(5);
+      expect(await owner.locator(".rail .nav .stripe[class*='stripe-']").count(), "six striped sections (Board + five content sections): Artifacts wears no stripe").toBe(6);
       const tile = owner.locator(".tiles a.tile[href='/artifacts']");
       await expect(tile).toHaveClass(/unstriped/);
       await expect(tile.locator(".stripe-bar")).toHaveCount(0);
