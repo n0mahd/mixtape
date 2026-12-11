@@ -10,11 +10,14 @@ import {
   blockerKindLabel,
   buildNeedAction,
   buildPreviewGrantUrl,
+  buildRouterThreadTarget,
   buildThreadPath,
   checksStateLabel,
   cleanReviewHow,
   combineMcpServers,
   computeAttentionCount,
+  computeBrandSlotLayout,
+  computeHomeStageLayout,
   computeStatusState,
   computeVisibleTabs,
   createOverlayCache,
@@ -27,6 +30,7 @@ import {
   formatSize,
   formatSubagentRollup,
   groupBoardWork,
+  isHashRouterMode,
   matchesSearch,
   normalizeSkillPlacement,
   parseFrontmatterMeta,
@@ -60,16 +64,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
   });
   const api = (path, options) => client.request(path, options);
 
-  const CSS = `
-    :host {
-      all: initial;
-      position: fixed;
-      inset: 0;
-      pointer-events: none;
-      z-index: 2147483000;
-      font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    }
-
+  const SHARED_TOKENS_CSS = `
     .mx-root {
       --ground: #F5F2EB;
       --grain: rgba(23, 23, 26, 0.028);
@@ -180,23 +175,539 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     *, *::before, *::after { box-sizing: border-box; }
+    .mx-hidden { display: none !important; }
+    @keyframes mx-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 
-    /* Header-Docked Mixtape Toolbar Cluster (flush inside T3 Code's topbar, non-floating, non-draggable) */
-    .mx-dock-group, .mx-backdrop, .mx-drawer, .mx-lightbox {
+    .mx-trim {
+      height: 3px;
+      width: 100%;
+      flex-shrink: 0;
+      background: linear-gradient(90deg, var(--b1) 0 20%, var(--b2) 20% 40%, var(--b3) 40% 60%, var(--b4) 60% 80%, var(--b5) 80% 100%);
+    }
+
+    /* Tactile hardware keycap buttons */
+    .mx-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 1px solid var(--key-border);
+      background: var(--key-bg);
+      box-shadow: var(--key-shadow);
+      color: var(--ink);
+      font-family: var(--ui);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      white-space: nowrap;
+      transition: transform 90ms ease, background 120ms ease;
+    }
+    .mx-btn:hover:not(:disabled) { background: var(--key-bg-hover); }
+    .mx-btn:active:not(:disabled) { transform: translateY(1px); box-shadow: var(--key-active-shadow); }
+    .mx-btn:disabled { opacity: 0.55; cursor: default; }
+    .mx-btn.primary {
+      background: var(--btn-ink-bg);
+      color: var(--btn-ink-fg);
+      border-color: var(--btn-ink-border);
+      box-shadow: var(--btn-ink-shadow);
+    }
+    .mx-btn.primary:hover:not(:disabled) { background: var(--btn-ink-hover); }
+    .mx-btn.danger { color: var(--problem); border-color: rgba(186, 42, 32, 0.45); }
+    .mx-btn.danger-solid { background: #C62F24; color: #FFFFFF; border-color: #9A2017; }
+    .mx-btn.icon { width: 28px; padding: 0; font-size: 15px; }
+    .mx-btn.sm { height: 24px; padding: 0 8px; font-size: 11px; }
+    .mx-btn.ghost {
+      background: transparent; border-color: transparent; box-shadow: none;
+      color: var(--muted); padding: 0 8px;
+    }
+    .mx-btn.ghost:hover:not(:disabled) { color: var(--ink); background: var(--surface-hover); }
+
+    .mx-input {
+      width: 100%; height: 30px; padding: 0 10px; border-radius: 6px;
+      border: 1px solid var(--hair-strong); background: var(--field); color: var(--ink);
+      font-family: var(--ui); font-size: 12.5px; outline: none;
+    }
+    .mx-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+    .mx-empty { padding: 28px 16px; text-align: center; color: var(--muted); font-size: 12.5px; }
+    .mx-readonly-note {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px;
+      border-radius: 6px; background: var(--surface-head); border: 1px solid var(--hair); font-size: 12px; color: var(--muted);
+    }
+    .mx-meta-quiet { font: 500 10.5px/1 var(--ui); color: var(--muted); white-space: nowrap; }
+    .mx-meta-mono { font: 500 10.5px/1 var(--mono); color: var(--muted); white-space: nowrap; }
+  `;
+
+  const BRAND_DOC_STYLE_CSS = `
+    a[aria-label="T3 Code home"] {
+      position: relative !important;
+      display: inline-flex !important;
+      align-items: center !important;
+      flex-shrink: 0 !important;
+      width: auto !important;
+      min-width: var(--mx-home-brand-w, 108px) !important;
+      color: transparent !important;
+    }
+    a[aria-label="T3 Code home"] > *,
+    a[aria-label="T3 Code home"] svg {
+      opacity: 0 !important;
+      pointer-events: none !important;
+    }
+    [data-slot="sidebar-wrapper"][data-sidebar-state="collapsed"]:not([data-sidebar-drag-state="expanded"]) {
+      --workspace-titlebar-content-left: calc(
+        var(--workspace-controls-left, 10px) +
+        var(--workspace-titlebar-control-size, 28px) +
+        6px +
+        var(--mx-home-brand-compact-w, 104px) +
+        8px
+      ) !important;
+    }
+  `;
+
+  const BRAND_HOST_CSS = `
+    :host {
+      all: initial;
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 55;
+      font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    ${SHARED_TOKENS_CSS}
+
+    .mx-home-brand {
+      position: fixed;
+      left: var(--mx-brand-left, 50px);
+      top: var(--mx-brand-top, 12px);
+      height: 28px;
+      padding: 0 8px 0 5px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+      pointer-events: auto;
+      -webkit-app-region: no-drag;
+      app-region: no-drag;
+      transition: background 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+    }
+    .mx-home-brand[data-mode="collapsed"] {
+      background: var(--dock-bg);
+      border-color: var(--dock-border);
+      padding: 0 7px 0 5px;
+    }
+    .mx-home-brand:hover {
+      background: var(--dock-bg-hover);
+      border-color: var(--dock-border-hover);
+    }
+    .mx-home-brand:active {
+      background: var(--dock-bg-active);
+    }
+    .mx-home-brand:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .mx-home-brand[data-has-needs="true"]:not([data-active="true"]) {
+      border-color: var(--warn-border);
+      background: var(--warn-bg);
+    }
+    .mx-home-brand[data-active="true"] {
+      background: var(--surface);
+      border-color: var(--accent);
+      box-shadow: var(--sheet-shadow);
+    }
+    .mx-home-brand-mark {
+      width: 18px;
+      height: 18px;
+      display: block;
+      flex-shrink: 0;
+      border-radius: 4px;
+      box-shadow: 0 0 0 1px rgba(255, 244, 220, 0.14), 0 1px 2px rgba(0, 0, 0, 0.22);
+    }
+    .mx-home-brand-word {
+      font-family: var(--display);
+      font-weight: 400;
+      font-size: 11.5px;
+      line-height: 1;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--ink);
+    }
+    .mx-home-brand-needs {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding-left: 2px;
+    }
+    .mx-home-brand-dot {
+      width: 6.5px;
+      height: 6.5px;
+      border-radius: 50%;
+      background: var(--warn);
+      flex-shrink: 0;
+    }
+    .mx-home-brand-count {
+      font: 700 10.5px/1 var(--mono);
+      color: var(--warn-ink);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .mx-home-brand { transition: none !important; }
+    }
+  `;
+
+  const HOME_HOST_CSS = `
+    :host {
+      all: initial;
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 35;
+      font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    ${SHARED_TOKENS_CSS}
+
+    .mx-home-stage {
+      position: fixed;
+      left: var(--mx-stage-left, 0px);
+      top: var(--mx-stage-top, 0px);
+      width: var(--mx-stage-width, 100vw);
+      height: var(--mx-stage-height, 100vh);
+      pointer-events: auto;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      background: radial-gradient(var(--grain) 1px, transparent 1px), var(--ground);
+      background-size: 5px 5px;
+    }
+    .mx-home-stage > .mx-trim {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 2;
+      pointer-events: none;
+    }
+
+    .mx-home-topbar {
+      position: relative;
+      height: var(--mx-stage-topbar-h, 52px);
+      min-height: var(--mx-stage-topbar-h, 52px);
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 var(--mx-stage-pad-right, 160px) 0 var(--mx-stage-pad-left, 24px);
+      background: var(--surface-head);
+      border-bottom: 1px solid var(--hair);
+      -webkit-app-region: drag;
+      app-region: drag;
+    }
+    .mx-home-topbar button, .mx-home-topbar a, .mx-home-topbar input, .mx-home-topbar .mx-filter-bar {
+      -webkit-app-region: no-drag;
+      app-region: no-drag;
+    }
+
+    .mx-board-title-wrap { display: flex; align-items: center; gap: 9px; min-width: 0; overflow: hidden; }
+    .mx-board-dash { width: 14px; height: 4.5px; border-radius: 2px; background: var(--b5); flex-shrink: 0; }
+    .mx-board-title {
+      font-family: var(--display); font-weight: 400; font-size: 14px; line-height: 1;
+      letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink); flex-shrink: 0;
+    }
+    .mx-board-sub {
+      font: 500 11px/1 var(--mono); color: var(--muted);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .mx-board-controls {
+      display: flex; align-items: center; gap: 7px; flex-shrink: 0;
+    }
+    .mx-filter-bar {
+      display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+      border-radius: 7px; background: var(--well); box-shadow: var(--well-shadow);
+    }
+    .mx-filter-btn {
+      appearance: none; border: 1px solid transparent; background: transparent;
+      color: var(--muted); font: 600 11px/1 var(--ui); padding: 4px 8px;
+      border-radius: 5px; cursor: pointer; white-space: nowrap;
+      transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+    }
+    .mx-filter-btn:hover { color: var(--ink); }
+    .mx-filter-btn[aria-pressed="true"] {
+      background: var(--surface); border-color: var(--hair-strong); color: var(--ink);
+      box-shadow: var(--sheet-shadow);
+    }
+
+    .mx-home-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      overflow-x: hidden;
+      padding: 24px 28px 40px;
+    }
+    .mx-home-canvas {
+      width: 100%;
+      max-width: 900px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .mx-canvas-filter-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .mx-b-section { display: flex; flex-direction: column; gap: 9px; }
+    .mx-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .mx-sec-label {
+      font: 700 10.5px/1 var(--ui); letter-spacing: 0.07em; text-transform: uppercase;
+      color: var(--muted); display: inline-flex; align-items: center; gap: 7px;
+    }
+    .mx-sec-right { display: inline-flex; align-items: center; gap: 4px; }
+    .mx-sec-action {
+      appearance: none; border: 1px solid transparent; background: transparent;
+      font: 500 11.5px/1 var(--ui); color: var(--muted); cursor: pointer;
+      padding: 4px 7px; border-radius: 5px;
+    }
+    .mx-sec-action:hover:not(:disabled) { color: var(--ink); background: var(--surface-hover); }
+    .mx-sec-action:disabled { opacity: 0.4; cursor: default; }
+
+    .mx-b-led { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .mx-b-led.live { background: var(--ok); }
+    .mx-b-led.pulse { background: var(--accent); animation: mx-pulse 2s ease-in-out infinite; }
+    .mx-b-led.warn { background: var(--warn); }
+    .mx-b-led.err { background: var(--problem); }
+    .mx-b-led.idle { background: var(--muted); opacity: 0.45; }
+    .mx-b-led.merged {
+      background: transparent; border: 1.5px solid var(--accent);
+      box-shadow: inset 0 -2.5px 0 var(--accent);
+    }
+
+    /* Stacked Needs You Deck */
+    .mx-deck-wrap { position: relative; padding-bottom: 14px; }
+    .mx-deck-wrap.one, .mx-deck-wrap.spread { padding-bottom: 0; }
+    .mx-deck-wrap.two { padding-bottom: 8px; }
+    .mx-deck-peek-1, .mx-deck-peek-2 {
+      position: absolute; left: 18px; right: 18px; bottom: 0; height: 18px;
+      border-radius: 10px; background: var(--surface-2); border: 1px solid var(--hair);
+      pointer-events: none;
+    }
+    .mx-deck-peek-1 {
+      left: 9px; right: 9px; bottom: 6px;
+      background: var(--surface); border-color: var(--hair-strong); opacity: 0.85;
+    }
+    .mx-deck-wrap.one .mx-deck-peek-1,
+    .mx-deck-wrap.one .mx-deck-peek-2,
+    .mx-deck-wrap.spread .mx-deck-peek-1,
+    .mx-deck-wrap.spread .mx-deck-peek-2,
+    .mx-deck-wrap.two .mx-deck-peek-2 { display: none; }
+
+    .mx-needs-stack { display: flex; flex-direction: column; gap: 12px; position: relative; z-index: 2; }
+    .mx-need-card {
+      background: var(--surface); border: 1px solid var(--hair-strong); border-radius: 10px;
+      padding: 15px 17px; box-shadow: var(--sheet-shadow);
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .mx-need-meta {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font: 500 11.5px/1.2 var(--ui); color: var(--muted);
+    }
+    .mx-need-meta-left { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+    .mx-need-meta strong { color: var(--ink-soft); font-weight: 600; }
+    .mx-meta-host {
+      font: 600 10px/1 var(--mono); color: var(--accent-ink); background: var(--accent-soft);
+      padding: 3px 6px; border-radius: 5px; white-space: nowrap; flex-shrink: 0;
+    }
+    .mx-need-title {
+      font: 600 14.5px/1.35 var(--ui); color: var(--ink); letter-spacing: -0.012em;
+      overflow-wrap: anywhere;
+    }
+    .mx-need-note {
+      font: 400 12.5px/1.5 var(--ui); color: var(--muted); margin-top: -2px;
+      display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+      overflow-wrap: anywhere;
+    }
+    .mx-need-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-top: 2px; }
+    .mx-inline-reply { display: flex; align-items: center; gap: 7px; width: 100%; }
+    .mx-inline-reply .mx-input { flex: 1; min-width: 0; height: 30px; font-size: 12.5px; }
+    .mx-kbd {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 16px; height: 16px; padding: 0 4px; border-radius: 3.5px;
+      font: 700 9.5px/1 var(--mono); background: rgba(128, 128, 140, 0.22); color: inherit; opacity: 0.85;
+    }
+
+    .mx-calm-banner {
+      background: var(--surface); border: 1px solid var(--hair); border-radius: 10px;
+      padding: 15px 17px; display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; box-shadow: var(--sheet-shadow);
+    }
+    .mx-calm-left {
+      display: flex; align-items: center; gap: 10px; font: 500 13px/1.3 var(--ui); color: var(--ink-soft);
+    }
+
+    /* Sandboxed HTML Render & Image Preview */
+    .mx-render-preview {
+      position: relative; border-radius: 8px; overflow: hidden;
+      background: var(--well); border: 1px solid var(--hair-strong);
+      transition: border-color 140ms ease;
+    }
+    .mx-render-preview::after {
+      content: ""; position: absolute; inset: 0; border-radius: inherit;
+      box-shadow: inset 0 0 0 1px var(--preview-ring); pointer-events: none;
+    }
+    .mx-render-preview:hover { border-color: var(--accent); }
+    .mx-render-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 10px; background: var(--surface-head); border-bottom: 1px solid var(--hair);
+      font: 600 11px/1 var(--ui); color: var(--ink-soft);
+    }
+    .mx-render-bar-left {
+      display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .mx-render-expand {
+      appearance: none; border: 0; background: transparent; padding: 2px 5px; border-radius: 4px;
+      font: 600 11px/1 var(--ui); color: var(--accent-ink); cursor: pointer; flex-shrink: 0;
+    }
+    .mx-render-expand:hover { background: var(--accent-soft); }
+    .mx-preview-frame {
+      display: block; width: 100%; border: 0; background: var(--surface);
+    }
+    .mx-preview-img {
+      display: block; width: 100%; max-height: 240px; object-fit: contain; background: var(--well);
+      cursor: pointer;
+    }
+    .mx-preview-placeholder {
+      padding: 20px 14px; text-align: center; font: 500 11.5px/1.3 var(--ui); color: var(--muted);
+    }
+
+    /* Zero-pill Workstream & Thread Sheets */
+    .mx-ws-sheet {
+      background: var(--surface); border: 1px solid var(--hair); border-radius: 10px;
+      overflow: hidden; box-shadow: var(--sheet-shadow);
+    }
+    .mx-ws-row-wrap { border-bottom: 1px solid var(--hair); }
+    .mx-ws-row-wrap:last-child { border-bottom: none; }
+    .mx-ws-row {
+      width: 100%; border: 0; background: transparent; color: inherit; text-align: left;
+      display: flex; align-items: center; gap: 10px; padding: 10px 15px; cursor: pointer;
+      font-family: var(--ui); transition: background 100ms ease;
+    }
+    .mx-ws-row:hover { background: var(--surface-hover); }
+    .mx-ws-row.failed { background: var(--problem-soft); }
+    .mx-ws-row.merged .mx-ws-title { color: var(--ink-soft); }
+    .mx-ws-main {
+      flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 7px;
+      overflow: hidden;
+    }
+    .mx-ws-proj {
+      font: 600 11.5px/1.2 var(--ui); color: var(--muted); flex-shrink: 0;
+    }
+    .mx-ws-title {
+      flex: 1; min-width: 0; font: 500 12.5px/1.35 var(--ui); color: var(--ink);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .mx-ws-right { display: inline-flex; align-items: center; gap: 9px; flex-shrink: 0; }
+    .mx-meta-ok { font: 600 11px/1 var(--ui); color: var(--ok-ink); white-space: nowrap; }
+    .mx-meta-warn { font: 600 11px/1 var(--ui); color: var(--warn-ink); white-space: nowrap; }
+    .mx-meta-err { font: 600 11px/1 var(--ui); color: var(--problem); white-space: nowrap; }
+    .mx-meta-preview {
+      display: inline-flex; align-items: center; gap: 3px;
+      font: 600 10.5px/1 var(--ui); color: var(--ink-soft);
+      background: var(--surface-head); border: 1px solid var(--hair-strong);
+      padding: 3px 7px; border-radius: 5px; cursor: pointer; white-space: nowrap;
+    }
+    .mx-meta-preview:hover { border-color: var(--accent); color: var(--ink); }
+
+    .mx-ws-detail {
+      padding: 2px 15px 13px 32px; display: flex; flex-direction: column; gap: 8px;
+      font: 400 12px/1.5 var(--ui); color: var(--muted);
+    }
+    .mx-ws-detail-meta {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      font: 500 11px/1.3 var(--mono); color: var(--muted);
+    }
+    .mx-ws-detail-snippet {
+      color: var(--ink-soft); font: 400 12px/1.5 var(--ui); overflow-wrap: anywhere;
+    }
+    .mx-ws-detail-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+
+    /* Quiet collapsible Done (recent) sheet */
+    .mx-quiet-sheet {
+      background: var(--surface); border: 1px solid var(--hair); border-radius: 10px;
+      box-shadow: var(--sheet-shadow); overflow: hidden;
+    }
+    .mx-quiet-toggle {
+      width: 100%; border: 0; background: transparent; color: var(--muted);
+      padding: 10px 15px; display: flex; align-items: center; justify-content: space-between;
+      cursor: pointer; font: 700 10.5px/1 var(--ui); letter-spacing: 0.07em; text-transform: uppercase;
+    }
+    .mx-quiet-toggle:hover { color: var(--ink); background: var(--surface-hover); }
+    .mx-done-list {
+      border-top: 1px solid var(--hair); padding: 9px 15px 11px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .mx-done-row {
+      display: flex; align-items: center; gap: 8px; font: 400 12px/1.35 var(--ui); color: var(--ink-soft);
+    }
+    .mx-done-ck { color: var(--ok-ink); font-weight: 700; flex-shrink: 0; }
+    .mx-done-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .mx-done-link {
+      font: 500 11px/1 var(--mono); color: var(--accent-ink); text-decoration: none; flex-shrink: 0;
+    }
+    .mx-done-link:hover { text-decoration: underline; }
+    .mx-done-age { font: 500 11px/1 var(--ui); color: var(--muted); flex-shrink: 0; }
+
+    /* Sticky Home Confirmation Toast */
+    .mx-board-toast {
+      position: sticky; bottom: 8px; z-index: 10; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 8px 12px; border-radius: 8px;
+      background: var(--surface-head); border: 1px solid var(--accent);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+      font: 500 12px/1.25 var(--ui); color: var(--ink);
+    }
+    .mx-board-toast.error { border-color: var(--problem); color: var(--problem); }
+
+    @media (prefers-reduced-motion: reduce) {
+      .mx-b-led, .mx-btn, .mx-filter-btn, .mx-ws-row { transition: none !important; animation: none !important; }
+    }
+  `;
+
+  const CSS = `
+    :host {
+      all: initial;
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 2147483000;
+      font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    ${SHARED_TOKENS_CSS}
+
+    /* Header-Docked Mixtape Toolbar Button (flush inside T3 Code's topbar, non-floating, non-draggable) */
+    .mx-pill, .mx-backdrop, .mx-drawer, .mx-lightbox {
       pointer-events: auto;
       -webkit-app-region: no-drag;
       app-region: no-drag;
       position: fixed;
     }
-    .mx-dock-group {
+    .mx-pill {
       top: var(--mx-dock-top, 13px);
       right: var(--mx-dock-right, 112px);
       z-index: 1;
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .mx-pill, .mx-home-pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
@@ -216,33 +727,15 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       user-select: none;
       transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
     }
-    .mx-home-pill { padding: 0 8px; gap: 5px; }
-    .mx-home-pill[data-has-needs="true"] {
-      border-color: var(--warn-border);
-    }
-    .mx-pill[data-compact="true"], .mx-home-pill[data-compact="true"] { padding: 0 6px; gap: 5px; }
-    .mx-pill[data-compact="true"] .mx-pill-label,
-    .mx-home-pill[data-compact="true"] .mx-home-label,
-    .mx-home-pill[data-compact="true"] .mx-dock-kbd { display: none; }
-    .mx-pill:hover, .mx-home-pill:hover { background: var(--dock-bg-hover); border-color: var(--dock-border-hover); }
-    .mx-pill:active, .mx-home-pill:active { background: var(--dock-bg-active); }
-    .mx-pill:focus-visible, .mx-home-pill:focus-visible, .mx-status-chip:focus-visible, .mx-icon-opt:focus-visible, .mx-switch:focus-visible {
+    .mx-pill[data-compact="true"] { padding: 0 6px; gap: 5px; }
+    .mx-pill[data-compact="true"] .mx-pill-label { display: none; }
+    .mx-pill:hover { background: var(--dock-bg-hover); border-color: var(--dock-border-hover); }
+    .mx-pill:active { background: var(--dock-bg-active); }
+    .mx-pill:focus-visible, .mx-status-chip:focus-visible, .mx-icon-opt:focus-visible, .mx-switch:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
-    .mx-root[data-open="true"] .mx-dock-group { opacity: 0; visibility: hidden; pointer-events: none; }
-    .mx-dock-kbd {
-      display: inline-flex; align-items: center; justify-content: center;
-      height: 15px; padding: 0 4px; border-radius: 3.5px;
-      font: 600 9.5px/1 var(--mono); color: var(--muted);
-      background: rgba(128, 128, 140, 0.16);
-    }
-    .mx-home-needs-dot {
-      width: 6.5px; height: 6.5px; border-radius: 50%; background: var(--warn); flex-shrink: 0;
-    }
-    .mx-home-badge {
-      font: 700 10.5px/1 var(--mono); color: var(--warn-ink);
-    }
+    .mx-root[data-open="true"] .mx-pill { opacity: 0; visibility: hidden; pointer-events: none; }
 
     .mx-pill-icon { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
     .mx-reel { width: 18px; height: 18px; display: block; flex-shrink: 0; }
@@ -314,20 +807,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       display: flex;
       flex-direction: column;
       transform: translateX(100%);
-      transition: transform 200ms cubic-bezier(.2,.8,.2,1), width 180ms ease;
-    }
-    .mx-drawer[data-mode="home"] {
-      width: clamp(520px, 52vw, 700px);
+      transition: transform 200ms cubic-bezier(.2,.8,.2,1);
     }
     .mx-drawer.open { transform: translateX(0); }
-    .mx-hidden { display: none !important; }
-
-    .mx-trim {
-      height: 3px;
-      width: 100%;
-      flex-shrink: 0;
-      background: linear-gradient(90deg, var(--b1) 0 20%, var(--b2) 20% 40%, var(--b3) 40% 60%, var(--b4) 60% 80%, var(--b5) 80% 100%);
-    }
 
     .mx-header {
       position: relative;
@@ -463,42 +945,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     .mx-attention-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .mx-attention-cta { flex-shrink: 0; font-size: 11.5px; opacity: 0.9; }
 
-    /* Tactile hardware keycap buttons */
-    .mx-btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 5px;
-      height: 28px;
-      padding: 0 10px;
-      border-radius: 6px;
-      border: 1px solid var(--key-border);
-      background: var(--key-bg);
-      box-shadow: var(--key-shadow);
-      color: var(--ink);
-      font-family: var(--ui);
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      text-decoration: none;
-      white-space: nowrap;
-      transition: transform 90ms ease, background 120ms ease;
-    }
-    .mx-btn:hover:not(:disabled) { background: var(--key-bg-hover); }
-    .mx-btn:active:not(:disabled) { transform: translateY(1px); box-shadow: var(--key-active-shadow); }
-    .mx-btn:disabled { opacity: 0.55; cursor: default; }
-    .mx-btn.primary {
-      background: var(--btn-ink-bg);
-      color: var(--btn-ink-fg);
-      border-color: var(--btn-ink-border);
-      box-shadow: var(--btn-ink-shadow);
-    }
-    .mx-btn.primary:hover:not(:disabled) { background: var(--btn-ink-hover); }
-    .mx-btn.danger { color: var(--problem); border-color: rgba(186, 42, 32, 0.45); }
-    .mx-btn.danger-solid { background: #C62F24; color: #FFFFFF; border-color: #9A2017; }
-    .mx-btn.icon { width: 28px; padding: 0; font-size: 15px; }
-    .mx-btn.sm { height: 24px; padding: 0 8px; font-size: 11px; }
-
     /* Spectral Tabs */
     .mx-tabs-wrap { padding: 10px 14px 8px; border-bottom: 1px solid var(--hair); background: var(--ground); flex-shrink: 0; }
     .mx-tabs {
@@ -536,263 +982,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
     .mx-tab-lamp { width: 18px; height: 3px; border-radius: 2px; opacity: 0.45; transition: opacity 120ms ease, box-shadow 120ms ease; }
     .mx-tab[aria-selected="true"] .mx-tab-lamp { opacity: 1; box-shadow: 0 0 6px currentColor; }
-    .mx-tab-label-wrap { display: inline-flex; align-items: center; gap: 4px; }
-    .mx-tab-count {
-      font: 700 9.5px/1 var(--mono); color: var(--warn-ink);
-      background: var(--warn-bg); border: 1px solid var(--warn-border);
-      border-radius: 999px; padding: 1px 4.5px;
-    }
 
-    /* Live Work Board (Calm Tactile Studio Home View) */
-    .mx-body[data-board="true"] {
-      background: radial-gradient(var(--grain) 1px, transparent 1px), var(--ground);
-      background-size: 5px 5px;
-      padding: 14px 16px 20px;
-      gap: 16px;
-    }
-    .mx-board-head {
-      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-    }
-    .mx-board-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }
-    .mx-board-dash { width: 12px; height: 4px; border-radius: 2px; background: var(--b5); flex-shrink: 0; }
-    .mx-board-title {
-      font: 800 13.5px/1 var(--ui); letter-spacing: 0.05em; text-transform: uppercase; color: var(--ink);
-    }
-    .mx-board-sub { font: 500 11px/1 var(--mono); color: var(--muted); white-space: nowrap; }
-    .mx-board-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-    .mx-filter-bar { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; }
-    .mx-filter-btn {
-      appearance: none; border: 1px solid transparent; background: transparent;
-      color: var(--muted); font: 600 11px/1 var(--ui); padding: 4px 8px;
-      border-radius: 6px; cursor: pointer; white-space: nowrap;
-      transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
-    }
-    .mx-filter-btn:hover { color: var(--ink); background: var(--surface-hover); }
-    .mx-filter-btn[aria-pressed="true"] {
-      background: var(--surface); border-color: var(--hair-strong); color: var(--ink);
-      box-shadow: var(--sheet-shadow);
-    }
-
-    .mx-b-section { display: flex; flex-direction: column; gap: 8px; }
-    .mx-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .mx-sec-label {
-      font: 700 10px/1 var(--ui); letter-spacing: 0.07em; text-transform: uppercase;
-      color: var(--muted); display: inline-flex; align-items: center; gap: 6px;
-    }
-    .mx-sec-right { display: inline-flex; align-items: center; gap: 4px; }
-    .mx-sec-action {
-      appearance: none; border: 1px solid transparent; background: transparent;
-      font: 500 11px/1 var(--ui); color: var(--muted); cursor: pointer;
-      padding: 3px 6px; border-radius: 5px;
-    }
-    .mx-sec-action:hover:not(:disabled) { color: var(--ink); background: var(--surface-hover); }
-    .mx-sec-action:disabled { opacity: 0.4; cursor: default; }
-
-    .mx-b-led { width: 6.5px; height: 6.5px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
-    .mx-b-led.live { background: var(--ok); }
-    .mx-b-led.pulse { background: var(--accent); animation: mx-pulse 2s ease-in-out infinite; }
-    .mx-b-led.warn { background: var(--warn); }
-    .mx-b-led.err { background: var(--problem); }
-    .mx-b-led.idle { background: var(--muted); opacity: 0.45; }
-    .mx-b-led.merged {
-      background: transparent; border: 1.5px solid var(--accent);
-      box-shadow: inset 0 -2.5px 0 var(--accent);
-    }
-
-    /* Stacked Needs You Deck */
-    .mx-deck-wrap { position: relative; padding-bottom: 14px; }
-    .mx-deck-wrap.one, .mx-deck-wrap.spread { padding-bottom: 0; }
-    .mx-deck-wrap.two { padding-bottom: 8px; }
-    .mx-deck-peek-1, .mx-deck-peek-2 {
-      position: absolute; left: 16px; right: 16px; bottom: 0; height: 18px;
-      border-radius: 10px; background: var(--surface-2); border: 1px solid var(--hair);
-      pointer-events: none;
-    }
-    .mx-deck-peek-1 {
-      left: 8px; right: 8px; bottom: 6px;
-      background: var(--surface); border-color: var(--hair-strong); opacity: 0.82;
-    }
-    .mx-deck-wrap.one .mx-deck-peek-1,
-    .mx-deck-wrap.one .mx-deck-peek-2,
-    .mx-deck-wrap.spread .mx-deck-peek-1,
-    .mx-deck-wrap.spread .mx-deck-peek-2,
-    .mx-deck-wrap.two .mx-deck-peek-2 { display: none; }
-
-    .mx-needs-stack { display: flex; flex-direction: column; gap: 10px; position: relative; z-index: 2; }
-    .mx-need-card {
-      background: var(--surface); border: 1px solid var(--hair-strong); border-radius: 10px;
-      padding: 13px 14px; box-shadow: var(--sheet-shadow);
-      display: flex; flex-direction: column; gap: 9px;
-    }
-    .mx-need-meta {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      font: 500 11px/1.2 var(--ui); color: var(--muted);
-    }
-    .mx-need-meta-left { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
-    .mx-need-meta strong { color: var(--ink-soft); font-weight: 600; }
-    .mx-meta-host {
-      font: 600 10px/1 var(--mono); color: var(--accent-ink); background: var(--accent-soft);
-      padding: 2.5px 6px; border-radius: 5px; white-space: nowrap; flex-shrink: 0;
-    }
-    .mx-need-title {
-      font: 600 13.5px/1.35 var(--ui); color: var(--ink); letter-spacing: -0.01em;
-      overflow-wrap: anywhere;
-    }
-    .mx-need-note {
-      font: 400 12px/1.45 var(--ui); color: var(--muted); margin-top: -2px;
-      display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
-      overflow-wrap: anywhere;
-    }
-    .mx-need-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
-    .mx-inline-reply { display: flex; align-items: center; gap: 6px; width: 100%; }
-    .mx-inline-reply .mx-input { flex: 1; min-width: 0; height: 29px; font-size: 12px; }
-    .mx-kbd {
-      display: inline-flex; align-items: center; justify-content: center;
-      min-width: 15px; height: 15px; padding: 0 4px; border-radius: 3.5px;
-      font: 700 9.5px/1 var(--mono); background: rgba(128, 128, 140, 0.22); color: inherit; opacity: 0.85;
-    }
-    .mx-btn.ghost {
-      background: transparent; border-color: transparent; box-shadow: none;
-      color: var(--muted); padding: 0 8px;
-    }
-    .mx-btn.ghost:hover:not(:disabled) { color: var(--ink); background: var(--surface-hover); }
-
-    .mx-calm-banner {
-      background: var(--surface); border: 1px solid var(--hair); border-radius: 10px;
-      padding: 13px 14px; display: flex; align-items: center; justify-content: space-between;
-      gap: 10px; box-shadow: var(--sheet-shadow);
-    }
-    .mx-calm-left {
-      display: flex; align-items: center; gap: 9px; font: 500 12.5px/1.3 var(--ui); color: var(--ink-soft);
-    }
-
-    /* Sandboxed HTML Render & Image Preview */
-    .mx-render-preview {
-      position: relative; border-radius: 8px; overflow: hidden;
-      background: var(--well); border: 1px solid var(--hair-strong);
-      transition: border-color 140ms ease;
-    }
-    .mx-render-preview::after {
-      content: ""; position: absolute; inset: 0; border-radius: inherit;
-      box-shadow: inset 0 0 0 1px var(--preview-ring); pointer-events: none;
-    }
-    .mx-render-preview:hover { border-color: var(--accent); }
-    .mx-render-bar {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      padding: 6px 9px; background: var(--surface-head); border-bottom: 1px solid var(--hair);
-      font: 600 10.5px/1 var(--ui); color: var(--ink-soft);
-    }
-    .mx-render-bar-left {
-      display: inline-flex; align-items: center; gap: 6px; min-width: 0;
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    }
-    .mx-render-expand {
-      appearance: none; border: 0; background: transparent; padding: 2px 4px; border-radius: 4px;
-      font: 600 10.5px/1 var(--ui); color: var(--accent-ink); cursor: pointer; flex-shrink: 0;
-    }
-    .mx-render-expand:hover { background: var(--accent-soft); }
-    .mx-preview-frame {
-      display: block; width: 100%; border: 0; background: var(--surface);
-    }
-    .mx-preview-img {
-      display: block; width: 100%; max-height: 220px; object-fit: contain; background: var(--well);
-      cursor: pointer;
-    }
-    .mx-preview-placeholder {
-      padding: 18px 12px; text-align: center; font: 500 11px/1.3 var(--ui); color: var(--muted);
-    }
-
-    /* Zero-pill Workstream & Thread Sheets */
-    .mx-ws-sheet {
-      background: var(--surface); border: 1px solid var(--hair); border-radius: 10px;
-      overflow: hidden; box-shadow: var(--sheet-shadow);
-    }
-    .mx-ws-row-wrap { border-bottom: 1px solid var(--hair); }
-    .mx-ws-row-wrap:last-child { border-bottom: none; }
-    .mx-ws-row {
-      width: 100%; border: 0; background: transparent; color: inherit; text-align: left;
-      display: flex; align-items: center; gap: 9px; padding: 9px 13px; cursor: pointer;
-      font-family: var(--ui); transition: background 100ms ease;
-    }
-    .mx-ws-row:hover { background: var(--surface-hover); }
-    .mx-ws-row.failed { background: var(--problem-soft); }
-    .mx-ws-row.merged .mx-ws-title { color: var(--ink-soft); }
-    .mx-ws-main {
-      flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 6px;
-      overflow: hidden;
-    }
-    .mx-ws-proj {
-      font: 600 11px/1.2 var(--ui); color: var(--muted); flex-shrink: 0;
-    }
-    .mx-ws-title {
-      flex: 1; min-width: 0; font: 500 12px/1.3 var(--ui); color: var(--ink);
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    }
-    .mx-ws-right { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
-    .mx-meta-quiet { font: 500 10.5px/1 var(--ui); color: var(--muted); white-space: nowrap; }
-    .mx-meta-mono { font: 500 10.5px/1 var(--mono); color: var(--muted); white-space: nowrap; }
-    .mx-meta-ok { font: 600 10.5px/1 var(--ui); color: var(--ok-ink); white-space: nowrap; }
-    .mx-meta-warn { font: 600 10.5px/1 var(--ui); color: var(--warn-ink); white-space: nowrap; }
-    .mx-meta-err { font: 600 10.5px/1 var(--ui); color: var(--problem); white-space: nowrap; }
-    .mx-meta-preview {
-      display: inline-flex; align-items: center; gap: 3px;
-      font: 600 10px/1 var(--ui); color: var(--ink-soft);
-      background: var(--surface-head); border: 1px solid var(--hair-strong);
-      padding: 2.5px 6px; border-radius: 5px; cursor: pointer; white-space: nowrap;
-    }
-    .mx-meta-preview:hover { border-color: var(--accent); color: var(--ink); }
-
-    .mx-ws-detail {
-      padding: 2px 13px 11px 28px; display: flex; flex-direction: column; gap: 8px;
-      font: 400 11.5px/1.45 var(--ui); color: var(--muted);
-    }
-    .mx-ws-detail-meta {
-      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-      font: 500 10.5px/1.3 var(--mono); color: var(--muted);
-    }
-    .mx-ws-detail-snippet {
-      color: var(--ink-soft); font: 400 11.5px/1.45 var(--ui); overflow-wrap: anywhere;
-    }
-    .mx-ws-detail-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-
-    /* Quiet collapsible Done (recent) sheet */
-    .mx-quiet-sheet {
-      background: var(--surface); border: 1px solid var(--hair); border-radius: 10px;
-      box-shadow: var(--sheet-shadow); overflow: hidden;
-    }
-    .mx-quiet-toggle {
-      width: 100%; border: 0; background: transparent; color: var(--muted);
-      padding: 9px 13px; display: flex; align-items: center; justify-content: space-between;
-      cursor: pointer; font: 700 10px/1 var(--ui); letter-spacing: 0.07em; text-transform: uppercase;
-    }
-    .mx-quiet-toggle:hover { color: var(--ink); background: var(--surface-hover); }
-    .mx-done-list {
-      border-top: 1px solid var(--hair); padding: 8px 13px 10px;
-      display: flex; flex-direction: column; gap: 7px;
-    }
-    .mx-done-row {
-      display: flex; align-items: center; gap: 7px; font: 400 11.5px/1.35 var(--ui); color: var(--ink-soft);
-    }
-    .mx-done-ck { color: var(--ok-ink); font-weight: 700; flex-shrink: 0; }
-    .mx-done-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .mx-done-link {
-      font: 500 10.5px/1 var(--mono); color: var(--accent-ink); text-decoration: none; flex-shrink: 0;
-    }
-    .mx-done-link:hover { text-decoration: underline; }
-    .mx-done-age { font: 500 10.5px/1 var(--ui); color: var(--muted); flex-shrink: 0; }
-
-    /* Sticky Home Confirmation Toast */
-    .mx-board-toast {
-      position: sticky; bottom: 4px; z-index: 10; flex-shrink: 0;
-      display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      padding: 6px 10px; border-radius: 8px;
-      background: var(--surface-head); border: 1px solid var(--accent);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.30);
-      font: 500 11.5px/1.25 var(--ui); color: var(--ink);
-    }
-    .mx-board-toast.error { border-color: var(--problem); color: var(--problem); }
-
-    /* Full-Size Preview Lightbox */
+    /* Full-Size Preview Lightbox (sits in high-z overlay host above sidebar & Home stage) */
     .mx-lightbox {
       inset: 0; z-index: 40;
       background: rgba(8, 8, 12, 0.74);
@@ -800,7 +991,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       display: flex; align-items: center; justify-content: center;
     }
     .mx-lightbox-sheet {
-      width: min(860px, 100%); max-height: 92vh;
+      width: min(880px, 100%); max-height: 92vh;
       background: var(--surface); border: 1px solid var(--hair-strong);
       border-radius: 12px; overflow: hidden;
       box-shadow: 0 22px 54px rgba(0, 0, 0, 0.52);
@@ -826,7 +1017,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       display: flex; flex-direction: column; gap: 10px; overflow: auto;
     }
     .mx-lightbox-frame {
-      width: 100%; height: min(64vh, 520px); border: 1px solid var(--hair-strong);
+      width: 100%; height: min(64vh, 540px); border: 1px solid var(--hair-strong);
       border-radius: 8px; background: var(--surface);
     }
     .mx-lightbox-img {
@@ -840,12 +1031,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     /* Toolbar & Inputs */
     .mx-toolbar { display: flex; align-items: center; gap: 8px; padding: 10px 14px 6px; flex-shrink: 0; }
-    .mx-input {
-      width: 100%; height: 30px; padding: 0 10px; border-radius: 6px;
-      border: 1px solid var(--hair-strong); background: var(--field); color: var(--ink);
-      font-family: var(--ui); font-size: 12.5px; outline: none;
-    }
-    .mx-input:focus, .mx-editor:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+    .mx-editor:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 
     /* Banner */
     .mx-banner {
@@ -1029,7 +1215,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     @media (prefers-reduced-motion: reduce) {
-      .mx-pill, .mx-home-pill, .mx-drawer, .mx-backdrop, .mx-led, .mx-b-led, .mx-reel-hub, .mx-switch-thumb {
+      .mx-pill, .mx-drawer, .mx-backdrop, .mx-led, .mx-reel-hub, .mx-switch-thumb {
         transition: none !important;
         animation: none !important;
       }
@@ -1152,7 +1338,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     );
   }
 
-  function cassetteMarkSvg() {
+  function cassetteMarkSvg(className = "mx-brand-mark", size = 24) {
     // Official Mixtape dark-bezel 5-stripe cassette emblem (matches assets/logo/mixtape-icon.svg).
     const stripes = [
       ["17.5", "#FF4436"],
@@ -1163,7 +1349,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     ];
     return svgEl(
       "svg",
-      { class: "mx-brand-mark", width: 24, height: 24, viewBox: "0 0 64 64", fill: "none", "aria-hidden": "true" },
+      { class: className, width: size, height: size, viewBox: "0 0 64 64", fill: "none", "aria-hidden": "true" },
       svgEl("rect", { width: 64, height: 64, rx: 14, fill: "#0A0A0C" }),
       svgEl("rect", { x: 7, y: 14, width: 50, height: 36, rx: 4, fill: "#FFF4DC" }),
       stripes.map(([y, fill]) => svgEl("rect", { x: 7, y, width: 50, height: "2.6", fill })),
@@ -1227,20 +1413,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     );
   }
 
-  function homeGridIconSvg(size = 13) {
-    return svgEl(
-      "svg",
-      {
-        width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
-        "stroke-width": "2.1", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true",
-      },
-      svgEl("rect", { x: 3, y: 3, width: 7, height: 7, rx: 1.2 }),
-      svgEl("rect", { x: 14, y: 3, width: 7, height: 7, rx: 1.2 }),
-      svgEl("rect", { x: 14, y: 14, width: 7, height: 7, rx: 1.2 }),
-      svgEl("rect", { x: 3, y: 14, width: 7, height: 7, rx: 1.2 }),
-    );
-  }
-
   function previewFrameIconSvg() {
     return svgEl(
       "svg",
@@ -1253,7 +1425,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     );
   }
 
-  const HOME_TAB = { id: "home", label: "Home", color: "#3EC6E0" };
   const HOME_SHORTCUT_HINT =
     typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent || "")
       ? "⌘⇧H"
@@ -1389,12 +1560,20 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.host.id = "mixtape-t3-overlay-host";
       this.shadow = this.host.attachShadow({ mode: "closed" });
 
+      this.homeHost = document.createElement("div");
+      this.homeHost.id = "mixtape-t3-home-host";
+      this.homeShadow = this.homeHost.attachShadow({ mode: "closed" });
+
+      this.brandHost = document.createElement("div");
+      this.brandHost.id = "mixtape-t3-brand-host";
+      this.brandShadow = this.brandHost.attachShadow({ mode: "closed" });
+
       this.cache = createOverlayCache();
       this.state = {
         open: false,
+        homeOpen: false,
         settingsOpen: false,
-        tab: "home",
-        lastLibraryTab: "skills",
+        tab: "skills",
         search: "",
         memoryKind: "all",
         pillIcon: readPillIconPref(),
@@ -1444,13 +1623,37 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this._boardToastTimer = null;
       this._detailReqSeq = 0;
       this._lastRenderKey = "";
+      this._bypassHomeIntercept = false;
+      this._lastHref = window.location.href;
+      this._lastExpandedBrandW = 0;
+      this._lastCompactBrandW = 0;
+      this._lastDockRightEdge = null;
+      this._lastTopbarHeight = 52;
+      this._homeCompactHeader = false;
+      this._origPushState = null;
+      this._origReplaceState = null;
+
+      const theme = detectTheme();
 
       const style = document.createElement("style");
       style.textContent = CSS;
       this.shadow.appendChild(style);
-
-      this.root = el("div", { class: "mx-root", "data-theme": detectTheme(), "data-open": "false" });
+      this.root = el("div", { class: "mx-root", "data-theme": theme, "data-open": "false" });
       this.shadow.appendChild(this.root);
+
+      const homeStyle = document.createElement("style");
+      homeStyle.textContent = HOME_HOST_CSS;
+      this.homeShadow.appendChild(homeStyle);
+      this.homeRoot = el("div", { class: "mx-root mx-home-root", "data-theme": theme, "data-open": "false" });
+      this.homeShadow.appendChild(this.homeRoot);
+
+      const brandStyle = document.createElement("style");
+      brandStyle.textContent = BRAND_HOST_CSS;
+      this.brandShadow.appendChild(brandStyle);
+      this.brandRoot = el("div", { class: "mx-root mx-brand-root", "data-theme": theme });
+      this.brandShadow.appendChild(this.brandRoot);
+
+      this.brandDocStyle = null;
 
       loadBrandFont();
       this.buildShell();
@@ -1465,13 +1668,42 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       }, 30000);
     }
 
+    ensureBrandDocStyle() {
+      const target = document.head || document.documentElement;
+      if (!target) return;
+      if (this.brandDocStyle && this.brandDocStyle.isConnected) return;
+      const existing = document.querySelector('style[data-mixtape-home-brand="true"]');
+      if (existing) {
+        this.brandDocStyle = existing;
+        existing.textContent = BRAND_DOC_STYLE_CSS;
+        return;
+      }
+      const st = document.createElement("style");
+      st.setAttribute("data-mixtape-home-brand", "true");
+      st.textContent = BRAND_DOC_STYLE_CSS;
+      target.appendChild(st);
+      this.brandDocStyle = st;
+    }
+
     attachHost() {
+      this.ensureBrandDocStyle();
       if (!document.body) {
         window.addEventListener("DOMContentLoaded", () => this.attachHost(), { once: true });
         return;
       }
+      if (!document.body.contains(this.homeHost)) document.body.appendChild(this.homeHost);
+      if (!document.body.contains(this.brandHost)) document.body.appendChild(this.brandHost);
       if (!document.body.contains(this.host)) document.body.appendChild(this.host);
       this.scheduleDockSync();
+    }
+
+    isOwnOverlayNode(node) {
+      return Boolean(
+        node &&
+          ((this.host && this.host.contains(node)) ||
+            (this.homeHost && this.homeHost.contains(node)) ||
+            (this.brandHost && this.brandHost.contains(node))),
+      );
     }
 
     findTopHeader() {
@@ -1502,16 +1734,32 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     parsePxCssVar(node, name) {
+      if (!node) return 0;
       const n = Number.parseFloat(getComputedStyle(node).getPropertyValue(name).trim());
       return Number.isFinite(n) && n > 0 ? n : 0;
+    }
+
+    isSidebarCollapsed() {
+      const wrapper = document.querySelector('[data-slot="sidebar-wrapper"]');
+      if (!wrapper) return false;
+      const state = wrapper.getAttribute("data-sidebar-state");
+      const dragState = wrapper.getAttribute("data-sidebar-drag-state");
+      return state === "collapsed" && dragState !== "expanded";
     }
 
     scheduleDockSync() {
       if (this._dockRaf) return;
       this._dockRaf = window.requestAnimationFrame(() => {
         this._dockRaf = null;
-        this.syncDockPosition();
+        this.syncLayout();
       });
+    }
+
+    syncLayout() {
+      this.ensureBrandDocStyle();
+      this.syncDockPosition();
+      this.syncBrandSlot();
+      this.syncHomeStageBounds();
     }
 
     syncDockPosition() {
@@ -1549,7 +1797,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       let foundRightControl = false;
 
       const considerObstacle = (node) => {
-        if (!node || this.host.contains(node) || node.closest('[inert], [aria-hidden="true"]') || !this.isNodeVisible(node)) return;
+        if (!node || this.isOwnOverlayNode(node) || node.closest('[inert], [aria-hidden="true"]') || !this.isNodeVisible(node)) return;
         const r = node.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0 || r.bottom <= barTop + 2 || r.top >= barBottom - 2) return;
         if (r.right > barRight + 8 || r.left < barCenter) return;
@@ -1594,33 +1842,163 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       }
 
       const compact = rightEdge - leftContentRight < 220 || barRight - barLeft < 580;
+      this._lastDockRightEdge = rightEdge;
+      this._lastTopbarHeight = barHeight;
       this.root.style.setProperty("--mx-dock-top", `${top}px`);
       this.root.style.setProperty("--mx-dock-right", `${Math.max(8, Math.round(vw - rightEdge))}px`);
       this.pill.setAttribute("data-compact", compact ? "true" : "false");
-      if (this.homePill) this.homePill.setAttribute("data-compact", compact ? "true" : "false");
+    }
+
+    syncBrandSlot() {
+      if (!this.homeBrandBtn) return;
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const wrapper = document.querySelector('[data-slot="sidebar-wrapper"]');
+      const collapsed = this.isSidebarCollapsed();
+      const logoLink = document.querySelector('a[aria-label="T3 Code home"]');
+      const sidebarCtrl = document.querySelector("[data-sidebar-control]");
+
+      const logoVisible = Boolean(!collapsed && logoLink && this.isNodeVisible(logoLink));
+      const logoRect = logoVisible ? logoLink.getBoundingClientRect() : null;
+      const ctrlVisible = Boolean(sidebarCtrl && this.isNodeVisible(sidebarCtrl));
+      const controlRect = ctrlVisible ? sidebarCtrl.getBoundingClientRect() : null;
+
+      const varSource = wrapper || document.documentElement;
+      const controlsLeft =
+        this.parsePxCssVar(varSource, "--workspace-controls-left") ||
+        this.parsePxCssVar(document.documentElement, "--workspace-controls-left") ||
+        10;
+      const controlSize =
+        this.parsePxCssVar(varSource, "--workspace-titlebar-control-size") ||
+        this.parsePxCssVar(document.documentElement, "--workspace-titlebar-control-size") ||
+        28;
+      const topbarHeight =
+        this.parsePxCssVar(varSource, "--workspace-topbar-height") ||
+        this.parsePxCssVar(document.documentElement, "--workspace-topbar-height") ||
+        this._lastTopbarHeight ||
+        52;
+
+      const slot = computeBrandSlotLayout({
+        expanded: !collapsed,
+        logoRect,
+        controlRect,
+        controlsLeft,
+        controlSize,
+        topbarHeight,
+        brandHeight: 28,
+        viewportWidth: vw,
+      });
+
+      this.homeBrandBtn.setAttribute("data-mode", slot.mode);
+      this.brandRoot.style.setProperty("--mx-brand-left", `${slot.left}px`);
+      this.brandRoot.style.setProperty("--mx-brand-top", `${slot.top}px`);
+
+      const bw = Math.ceil(this.homeBrandBtn.getBoundingClientRect().width);
+      if (bw > 0) {
+        if (slot.mode === "expanded" && bw !== this._lastExpandedBrandW) {
+          this._lastExpandedBrandW = bw;
+          document.documentElement.style.setProperty("--mx-home-brand-w", `${bw}px`);
+        } else if (slot.mode === "collapsed" && bw !== this._lastCompactBrandW) {
+          this._lastCompactBrandW = bw;
+          document.documentElement.style.setProperty("--mx-home-brand-compact-w", `${bw}px`);
+        }
+      }
+    }
+
+    syncHomeStageBounds() {
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+      const inset = document.querySelector('main[data-slot="sidebar-inset"]');
+      const wrapper = document.querySelector('[data-slot="sidebar-wrapper"]');
+
+      if (this._headerResizeObserver && inset !== this._observedInset) {
+        if (this._observedInset) this._headerResizeObserver.unobserve(this._observedInset);
+        this._observedInset = inset;
+        if (inset) this._headerResizeObserver.observe(inset);
+      }
+      if (this._sidebarObserver && wrapper !== this._observedWrapper) {
+        this._sidebarObserver.disconnect();
+        this._observedWrapper = wrapper;
+        if (wrapper) {
+          this._sidebarObserver.observe(wrapper, {
+            attributes: true,
+            attributeFilter: ["data-sidebar-state", "data-sidebar-drag-state", "style", "class"],
+          });
+        }
+      }
+
+      const insetRect = inset && this.isNodeVisible(inset) ? inset.getBoundingClientRect() : null;
+      const brandRect = this.homeBrandBtn ? this.homeBrandBtn.getBoundingClientRect() : null;
+      const pillRect = !this.state.open && this.pill ? this.pill.getBoundingClientRect() : null;
+      const varSource = wrapper || document.documentElement;
+      const topbarHeight =
+        this.parsePxCssVar(varSource, "--workspace-topbar-height") ||
+        this.parsePxCssVar(document.documentElement, "--workspace-topbar-height") ||
+        this._lastTopbarHeight ||
+        52;
+
+      const layout = computeHomeStageLayout({
+        insetRect,
+        viewportWidth: vw,
+        viewportHeight: vh,
+        collapsed: this.isSidebarCollapsed(),
+        brandRect,
+        pillRect,
+        dockRightEdge: this._lastDockRightEdge,
+        topbarHeight,
+      });
+
+      this.homeRoot.style.setProperty("--mx-stage-left", `${layout.left}px`);
+      this.homeRoot.style.setProperty("--mx-stage-top", `${layout.top}px`);
+      this.homeRoot.style.setProperty("--mx-stage-width", `${layout.width}px`);
+      this.homeRoot.style.setProperty("--mx-stage-height", `${layout.height}px`);
+      this.homeRoot.style.setProperty("--mx-stage-topbar-h", `${layout.topbarHeight}px`);
+      this.homeRoot.style.setProperty("--mx-stage-pad-left", `${layout.padLeft}px`);
+      this.homeRoot.style.setProperty("--mx-stage-pad-right", `${layout.padRight}px`);
+
+      if (layout.compactHeader !== this._homeCompactHeader) {
+        this._homeCompactHeader = layout.compactHeader;
+        if (this.state.homeOpen) this.renderHomeBoard();
+      }
     }
 
     buildShell() {
-      this.homeNeedsDot = el("span", { class: "mx-home-needs-dot mx-hidden", "aria-hidden": "true" });
-      this.homeBadge = el("span", { class: "mx-home-badge mx-hidden" }, "0");
-      this.homePill = el(
+      // Top-left Mixtape Home brand button (z-index: 55, replacing T3 Code logo slot)
+      this.homeBrandDot = el("span", { class: "mx-home-brand-dot", "aria-hidden": "true" });
+      this.homeBrandCount = el("span", { class: "mx-home-brand-count" }, "0");
+      this.homeBrandNeeds = el("span", { class: "mx-home-brand-needs mx-hidden" }, this.homeBrandDot, this.homeBrandCount);
+      this.homeBrandBtn = el(
         "button",
         {
           type: "button",
-          class: "mx-home-pill",
+          class: "mx-home-brand",
+          "data-mode": "expanded",
+          "data-active": "false",
           "data-has-needs": "false",
-          "aria-label": "Open Work Board Home",
-          "aria-expanded": "false",
-          title: `Work Board Home (${HOME_SHORTCUT_HINT})`,
-          onClick: () => this.openHome(),
+          "aria-label": "Mixtape Home Work Board",
+          "aria-pressed": "false",
+          title: `Mixtape Home (${HOME_SHORTCUT_HINT})`,
+          onClick: () => this.toggleHome(),
         },
-        this.homeNeedsDot,
-        homeGridIconSvg(12),
-        el("span", { class: "mx-home-label" }, "Home"),
-        this.homeBadge,
-        el("span", { class: "mx-dock-kbd", "aria-hidden": "true" }, HOME_SHORTCUT_HINT),
+        cassetteMarkSvg("mx-home-brand-mark", 18),
+        el("span", { class: "mx-home-brand-word" }, "MIXTAPE"),
+        this.homeBrandNeeds,
       );
+      this.brandRoot.appendChild(this.homeBrandBtn);
 
+      // Full main-pane Home Work Board stage (z-index: 35, aligned to main[data-slot="sidebar-inset"])
+      this.homeTopbar = el("header", { class: "mx-home-topbar" });
+      this.homeCanvas = el("div", { class: "mx-home-canvas" });
+      this.homeScroll = el("div", { class: "mx-home-scroll" }, this.homeCanvas);
+      this.homeStage = el(
+        "section",
+        { class: "mx-home-stage mx-hidden", role: "region", "aria-label": "Mixtape Home Work Board" },
+        el("div", { class: "mx-trim" }),
+        this.homeTopbar,
+        this.homeScroll,
+      );
+      this.homeRoot.appendChild(this.homeStage);
+
+      // Top-right Mixtape reel pill ONLY (z-index: 2147483000)
       this.pillReelEl = cassetteReelSvg();
       this.pillStripesEl = cassetteStripesEl();
       this.pillIconSlot = el("span", { class: "mx-pill-icon", "aria-hidden": "true" });
@@ -1635,15 +2013,13 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         },
         this.pillIconSlot, this.pillLed, this.pillText, this.pillBadge,
       );
-      this.pill.addEventListener("click", () => this.openLibrary());
+      this.pill.addEventListener("click", () => this.setOpen(!this.state.open));
       this.pill.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          this.openLibrary();
+          this.setOpen(!this.state.open);
         }
       });
-
-      this.dockGroup = el("div", { class: "mx-dock-group" }, this.homePill, this.pill);
 
       this.backdrop = el("div", { class: "mx-backdrop mx-hidden", onClick: () => this.setOpen(false) });
 
@@ -1741,7 +2117,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.lightboxSlot = el("div");
       this.updatePillIcon();
-      this.root.append(this.dockGroup, this.backdrop, this.drawer, this.lightboxSlot);
+      this.root.append(this.pill, this.backdrop, this.drawer, this.lightboxSlot);
     }
 
     setSettingsOpen(open) {
@@ -1780,19 +2156,26 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this._keyDockTimer = this._clickDockTimer = this._reattachTimer = null;
 
       this._onKeydown = (e) => {
-        if (e.key === "Escape" && this.state.lightbox) {
-          e.preventDefault();
-          this.closeLightbox();
-        } else if (e.key === "Escape" && this.state.settingsOpen) {
-          e.preventDefault();
-          this.setSettingsOpen(false);
-        } else if (e.key === "Escape" && this.state.open) {
-          e.preventDefault();
-          this.setOpen(false);
-        } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "h") {
+        if (e.key === "Escape") {
+          if (this.state.lightbox) {
+            e.preventDefault();
+            this.closeLightbox();
+          } else if (this.state.settingsOpen) {
+            e.preventDefault();
+            this.setSettingsOpen(false);
+          } else if (this.state.open) {
+            e.preventDefault();
+            this.setOpen(false);
+          } else if (this.state.homeOpen) {
+            e.preventDefault();
+            this.closeHome();
+          }
+          return;
+        }
+        if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && !e.repeat && e.key.toLowerCase() === "h") {
           e.preventDefault();
           this.toggleHome();
-        } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "m") {
+        } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.repeat && e.key.toLowerCase() === "m") {
           e.preventDefault();
           this.setOpen(!this.state.open);
         } else if (
@@ -1813,25 +2196,106 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       };
       window.addEventListener("keydown", this._onKeydown);
 
-      this._syncTheme = () => this.root.setAttribute("data-theme", detectTheme());
+      this._syncTheme = () => {
+        const t = detectTheme();
+        this.root.setAttribute("data-theme", t);
+        if (this.homeRoot) this.homeRoot.setAttribute("data-theme", t);
+        if (this.brandRoot) this.brandRoot.setAttribute("data-theme", t);
+      };
       this._mql = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
       if (this._mql) this._mql.addEventListener("change", this._syncTheme);
       this._themeObserver = new MutationObserver(this._syncTheme);
       this._themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme", "style"] });
 
       this._onResize = () => this.scheduleDockSync();
-      for (const ev of ["resize", "popstate", "hashchange"]) window.addEventListener(ev, this._onResize);
+      window.addEventListener("resize", this._onResize);
 
-      this._onWindowClick = (e) => { if (!this.host.contains(e.target)) deferDock("_clickDockTimer"); };
+      this._onLocationChange = () => {
+        const nextHref = window.location.href;
+        if (nextHref !== this._lastHref) {
+          this._lastHref = nextHref;
+          if (this.state.homeOpen) this.closeHome();
+        }
+        this.scheduleDockSync();
+      };
+      window.addEventListener("popstate", this._onLocationChange);
+      window.addEventListener("hashchange", this._onLocationChange);
+      if (window.navigation && typeof window.navigation.addEventListener === "function") {
+        window.navigation.addEventListener("currententrychange", this._onLocationChange);
+      } else if (window.history && typeof window.history.pushState === "function") {
+        this._origPushState = window.history.pushState;
+        this._origReplaceState = window.history.replaceState;
+        const self = this;
+        window.history.pushState = function (...args) {
+          const ret = self._origPushState.apply(this, args);
+          self._onLocationChange();
+          return ret;
+        };
+        window.history.replaceState = function (...args) {
+          const ret = self._origReplaceState.apply(this, args);
+          self._onLocationChange();
+          return ret;
+        };
+      }
+
+      this._onWindowClick = (e) => {
+        const target = e.target;
+        if (this.isOwnOverlayNode(target)) return;
+
+        const isUnmodifiedPrimary =
+          e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
+
+        if (target && typeof target.closest === "function") {
+          const logoLink = target.closest('a[aria-label="T3 Code home"]');
+          if (logoLink && isUnmodifiedPrimary && !this._bypassHomeIntercept) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+            this.toggleHome();
+            return;
+          }
+
+          if (this.state.homeOpen && isUnmodifiedPrimary) {
+            const inSidebar = target.closest(
+              '[data-slot="sidebar-container"][data-app-sidebar], [data-mobile="true"][data-slot="sidebar"]',
+            );
+            if (inSidebar) {
+              const isExcluded = Boolean(
+                target.closest(
+                  'button[data-sidebar-row][aria-expanded], [data-sidebar="rail"], [data-sidebar-control], input, textarea, select',
+                ),
+              );
+              const isDismissTarget = Boolean(
+                !isExcluded &&
+                  target.closest(
+                    'li[data-thread-item] [data-sidebar-row], [data-testid="sidebar-draft-row"], [data-sidebar="footer"] button, [data-sidebar="menu-button"][aria-label="New thread"], [data-sidebar-action-for]',
+                  ),
+              );
+              if (isDismissTarget) {
+                this.closeHome();
+              }
+            }
+          }
+        }
+
+        deferDock("_clickDockTimer");
+      };
       window.addEventListener("click", this._onWindowClick, true);
 
-      this._dockHeader = this._dockControls = null;
+      this._dockHeader = this._dockControls = this._observedInset = this._observedWrapper = null;
       if (typeof ResizeObserver !== "undefined") {
         this._headerResizeObserver = new ResizeObserver(() => this.scheduleDockSync());
         this._headerResizeObserver.observe(document.documentElement);
       }
+      this._sidebarObserver = new MutationObserver(() => this.scheduleDockSync());
       this._dockCheckTimer = window.setInterval(() => {
-        if (!this._dockHeader || !this._dockHeader.isConnected || (this._dockControls && !this._dockControls.isConnected)) {
+        if (
+          !this._dockHeader ||
+          !this._dockHeader.isConnected ||
+          (this._dockControls && !this._dockControls.isConnected) ||
+          (this._observedInset && !this._observedInset.isConnected) ||
+          (this._observedWrapper && !this._observedWrapper.isConnected)
+        ) {
           this.scheduleDockSync();
         }
       }, 1000);
@@ -1840,7 +2304,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         if (this._reattachTimer) return;
         this._reattachTimer = window.setTimeout(() => {
           this._reattachTimer = null;
-          if (document.body && !document.body.contains(this.host)) document.body.appendChild(this.host);
+          this.ensureBrandDocStyle();
+          if (document.body) {
+            if (!document.body.contains(this.homeHost)) document.body.appendChild(this.homeHost);
+            if (!document.body.contains(this.brandHost)) document.body.appendChild(this.brandHost);
+            if (!document.body.contains(this.host)) document.body.appendChild(this.host);
+          }
           this.scheduleDockSync();
         }, 120);
       });
@@ -1859,14 +2328,32 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         if (this[k]) { window.clearTimeout(this[k]); this[k] = null; }
       }
       if (this._onKeydown) window.removeEventListener("keydown", this._onKeydown);
-      if (this._onResize) {
-        for (const ev of ["resize", "popstate", "hashchange"]) window.removeEventListener(ev, this._onResize);
+      if (this._onResize) window.removeEventListener("resize", this._onResize);
+      if (this._onLocationChange) {
+        window.removeEventListener("popstate", this._onLocationChange);
+        window.removeEventListener("hashchange", this._onLocationChange);
+        if (window.navigation && typeof window.navigation.removeEventListener === "function") {
+          window.navigation.removeEventListener("currententrychange", this._onLocationChange);
+        }
+      }
+      if (this._origPushState) {
+        window.history.pushState = this._origPushState;
+        this._origPushState = null;
+      }
+      if (this._origReplaceState) {
+        window.history.replaceState = this._origReplaceState;
+        this._origReplaceState = null;
       }
       if (this._onWindowClick) window.removeEventListener("click", this._onWindowClick, true);
       if (this._mql && this._syncTheme) this._mql.removeEventListener("change", this._syncTheme);
-      for (const obs of [this._headerResizeObserver, this._themeObserver, this._bodyObserver]) {
+      for (const obs of [this._headerResizeObserver, this._sidebarObserver, this._themeObserver, this._bodyObserver]) {
         if (obs) obs.disconnect();
       }
+      if (this.brandDocStyle && this.brandDocStyle.parentNode) {
+        this.brandDocStyle.parentNode.removeChild(this.brandDocStyle);
+      }
+      document.documentElement.style.removeProperty("--mx-home-brand-w");
+      document.documentElement.style.removeProperty("--mx-home-brand-compact-w");
     }
 
     setBanner(kind, text) {
@@ -1927,7 +2414,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     visibleTabs() {
-      return [HOME_TAB, ...computeVisibleTabs(this.state.features)];
+      return computeVisibleTabs(this.state.features);
     }
 
     boardNeedsCount() {
@@ -1935,48 +2422,34 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       return b && Array.isArray(b.waiting_on_you) ? b.waiting_on_you.length : 0;
     }
 
-    updateHomeDockUi() {
+    updateHomeBrandUi() {
       const count = this.boardNeedsCount();
       const hasNeeds = count > 0;
-      if (this.homePill) {
-        this.homePill.setAttribute("data-has-needs", hasNeeds ? "true" : "false");
-        this.homePill.setAttribute(
+      const active = Boolean(this.state.homeOpen);
+      if (this.homeBrandBtn) {
+        this.homeBrandBtn.setAttribute("data-active", active ? "true" : "false");
+        this.homeBrandBtn.setAttribute("data-has-needs", hasNeeds ? "true" : "false");
+        this.homeBrandBtn.setAttribute("aria-pressed", active ? "true" : "false");
+        this.homeBrandBtn.setAttribute(
           "aria-label",
           hasNeeds
-            ? `Open Work Board Home (${count} waiting on you)`
-            : "Open Work Board Home",
+            ? `Mixtape Home Work Board (${count} waiting on you)`
+            : "Mixtape Home Work Board",
         );
       }
-      if (this.homeNeedsDot) this.homeNeedsDot.classList.toggle("mx-hidden", !hasNeeds);
-      if (this.homeBadge) {
-        this.homeBadge.textContent = String(count);
-        this.homeBadge.classList.toggle("mx-hidden", !hasNeeds);
-      }
-      if (this.homeTabCountBadge) {
-        this.homeTabCountBadge.textContent = String(count);
-        this.homeTabCountBadge.classList.toggle("mx-hidden", !hasNeeds);
-      }
+      if (this.homeBrandCount) this.homeBrandCount.textContent = String(count);
+      if (this.homeBrandNeeds) this.homeBrandNeeds.classList.toggle("mx-hidden", !hasNeeds);
+      this.scheduleDockSync();
     }
 
     renderTabs() {
       if (!this.tabsBar) return;
       const tabs = this.visibleTabs();
-      if (!tabs.some((t) => t.id === this.state.tab)) this.state.tab = "home";
+      if (!tabs.some((t) => t.id === this.state.tab)) this.state.tab = "skills";
       this.tabsBar.textContent = "";
       this.tabsBar.setAttribute("data-many", tabs.length > 5 ? "true" : "false");
       this.tabButtons = {};
-      this.homeTabCountBadge = null;
-      const needsCount = this.boardNeedsCount();
       for (const t of tabs) {
-        let countBadge = null;
-        if (t.id === "home") {
-          countBadge = el(
-            "span",
-            { class: needsCount > 0 ? "mx-tab-count" : "mx-tab-count mx-hidden" },
-            String(needsCount),
-          );
-          this.homeTabCountBadge = countBadge;
-        }
         const tabBtn = el(
           "button",
           {
@@ -1987,7 +2460,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
             onFocus: () => this.prefetchTab(t.id),
           },
           el("span", { class: "mx-tab-lamp", style: { background: t.color, color: t.color } }),
-          el("span", { class: "mx-tab-label-wrap" }, el("span", null, t.label), countBadge),
+          el("span", null, t.label),
         );
         this.tabButtons[t.id] = tabBtn;
         this.tabsBar.appendChild(tabBtn);
@@ -2018,12 +2491,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     setDetailCache(cacheKey, data) { this.cache.setDetail(cacheKey, data); }
 
     prefetchTab(tabId) {
-      if (tabId === "home") {
-        if (this.state.open && !this.state.board && !this._boardInFlight) {
-          this.refreshBoard({ background: true, silent: true });
-        }
-        return;
-      }
       if (!this.state.open || !this.state.status || !this.state.status.hub_reachable) return;
       if (this.state.items[tabId] !== null || this.inFlightTabs.has(tabId) || this.state.tabErrors[tabId]) return;
       this.loadTab(tabId, { background: true, silent: true });
@@ -2061,7 +2528,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     contextualHubPath() {
       if (this.state.view && this.state.view.kind === "review") return "/";
-      if (this.state.tab === "home") return "/";
       return ALL_TABS.some((t) => t.id === this.state.tab) ? `/${this.state.tab}` : "/";
     }
 
@@ -2319,10 +2785,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.setBanner("ok", "Sync triggered.");
         if (this.state.view.kind === "review") {
           await this.loadReview({ background: Boolean(this.state.review) });
-        } else if (this.state.tab === "home") {
-          await this.refreshBoard({ background: Boolean(this.state.board), force: true });
         } else {
           await this.loadTab(this.state.tab, { background: this.state.items[this.state.tab] !== null, force: true });
+        }
+        if (this.state.homeOpen) {
+          this.refreshBoard({ background: Boolean(this.state.board), force: true });
         }
         if (res && (res.mode === "run" || (res.status && res.status.state === "syncing"))) {
           window.setTimeout(() => this.refreshStatus(), 1200);
@@ -2337,74 +2804,116 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     openHome() {
-      if (this.state.open) {
-        this.selectTab("home");
-      } else {
-        this.selectTab("home", { skipLoadIfClosed: true });
-        this.setOpen(true);
+      this.state.homeOpen = true;
+      const theme = detectTheme();
+      if (this.homeRoot) {
+        this.homeRoot.setAttribute("data-theme", theme);
+        this.homeRoot.setAttribute("data-open", "true");
       }
+      if (this.homeStage) this.homeStage.classList.remove("mx-hidden");
+      this.updateHomeBrandUi();
+      this.syncLayout();
+      this.renderHomeBoard();
+      this.refreshBoard({ background: Boolean(this.state.board), force: true });
     }
 
-    openLibrary() {
-      if (this.state.open && this.state.tab !== "home") {
-        this.setOpen(false);
-        return;
-      }
-      const targetTab =
-        this.state.tab === "home"
-          ? this.state.lastLibraryTab || "skills"
-          : this.state.tab || "skills";
-      if (this.state.open) {
-        this.selectTab(targetTab);
-      } else {
-        this.selectTab(targetTab, { skipLoadIfClosed: true });
-        this.setOpen(true);
-      }
+    closeHome() {
+      if (!this.state.homeOpen) return;
+      this.state.homeOpen = false;
+      this.closeLightbox();
+      if (this.homeRoot) this.homeRoot.setAttribute("data-open", "false");
+      if (this.homeStage) this.homeStage.classList.add("mx-hidden");
+      this.updateHomeBrandUi();
     }
 
     toggleHome() {
-      if (this.state.open && this.state.tab === "home" && this.state.view.kind === "list") {
-        this.setOpen(false);
+      if (this.state.homeOpen) {
+        this.closeHome();
       } else {
         this.openHome();
+      }
+    }
+
+    routerContext() {
+      return {
+        hasDesktopBridge: typeof window !== "undefined" && window.desktopBridge !== undefined,
+        hash: (typeof window !== "undefined" && window.location && window.location.hash) || "",
+        protocol: (typeof window !== "undefined" && window.location && window.location.protocol) || "",
+      };
+    }
+
+    navigateSpaPath(path) {
+      const cleanPath = typeof path === "string" && path.startsWith("/") ? path : "/";
+      const useHash = isHashRouterMode(this.routerContext());
+      try {
+        if (useHash) {
+          const nextHash = `#${cleanPath}`;
+          if (window.location.hash === nextHash) {
+            window.dispatchEvent(new PopStateEvent("popstate"));
+          } else {
+            window.location.hash = nextHash;
+          }
+          this._lastHref = window.location.href;
+          return true;
+        }
+        window.history.pushState({}, "", cleanPath);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+        this._lastHref = window.location.href;
+        return true;
+      } catch {
+        try {
+          window.location.assign(useHash ? `#${cleanPath}` : cleanPath);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    }
+
+    startNewChat() {
+      this.closeHome();
+      this._bypassHomeIntercept = true;
+      try {
+        const homeLink = document.querySelector('a[aria-label="T3 Code home"]');
+        if (homeLink) {
+          homeLink.click();
+          return true;
+        }
+        const newThreadBtn = document.querySelector('button[data-sidebar="menu-button"][aria-label="New thread"]');
+        if (newThreadBtn) {
+          newThreadBtn.click();
+          return true;
+        }
+        return this.navigateSpaPath("/");
+      } finally {
+        this._bypassHomeIntercept = false;
       }
     }
 
     setOpen(open) {
       this.state.open = open;
       this.setSettingsOpen(false);
-      if (!open) this.closeLightbox();
       this.root.setAttribute("data-open", open ? "true" : "false");
       this.pill.setAttribute("aria-expanded", open ? "true" : "false");
       this.pill.setAttribute("aria-hidden", open ? "true" : "false");
       this.pill.tabIndex = open ? -1 : 0;
       this.pill.classList.toggle("mx-hidden", open);
-      if (this.homePill) {
-        this.homePill.setAttribute("aria-expanded", open && this.state.tab === "home" ? "true" : "false");
-        this.homePill.setAttribute("aria-hidden", open ? "true" : "false");
-        this.homePill.tabIndex = open ? -1 : 0;
-      }
-      this.dockGroup.classList.toggle("mx-hidden", open);
       if (open) {
         this.root.setAttribute("data-theme", detectTheme());
-        this.drawer.setAttribute("data-mode", this.state.tab === "home" ? "home" : "library");
         this.backdrop.classList.remove("mx-hidden");
         this.drawer.classList.remove("mx-hidden");
         requestAnimationFrame(() => {
           this.backdrop.classList.add("open");
           this.drawer.classList.add("open");
         });
-        if (this.state.tab !== "home" && this.state.lastError && !this.state.banner) {
+        if (this.state.lastError && !this.state.banner) {
           this.setBanner("error", this.state.lastError);
         }
-        if (this.state.tab !== "home") this.state.tabErrors[this.state.tab] = null;
+        this.state.tabErrors[this.state.tab] = null;
         this.refreshStatus();
         if (this.state.view.kind === "review") {
           this.renderBody();
           this.loadReview({ background: Boolean(this.state.review) });
-        } else if (this.state.tab === "home") {
-          this.renderBody();
-          this.refreshBoard({ background: Boolean(this.state.board), force: true });
         } else if (this.state.view.kind === "list") {
           const cached = this.state.items[this.state.tab] !== null;
           if (cached) this.renderBody();
@@ -2426,37 +2935,28 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       }
     }
 
-    selectTab(tabId, opts = {}) {
+    selectTab(tabId) {
       this.setSettingsOpen(false);
       this._detailReqSeq++;
       this.state.detailLoading = false;
       this.state.tab = tabId;
-      if (tabId !== "home") this.state.lastLibraryTab = tabId;
       this.state.view = { kind: "list" };
       this.state.search = "";
       this.searchInput.value = "";
       this.setBanner(null, null);
-      if (tabId !== "home") this.state.tabErrors[tabId] = null;
-      if (this.drawer) this.drawer.setAttribute("data-mode", tabId === "home" ? "home" : "library");
+      this.state.tabErrors[tabId] = null;
       for (const [id, tabBtn] of Object.entries(this.tabButtons)) {
         tabBtn.setAttribute("aria-selected", id === tabId ? "true" : "false");
       }
       this.updateToolbar();
       this.renderAttentionBar();
-      if (opts.skipLoadIfClosed && !this.state.open) return;
-      if (tabId === "home") {
-        this.renderBody();
-        this.refreshBoard({ background: Boolean(this.state.board) });
-        return;
-      }
       const cached = this.state.items[tabId] !== null;
       if (cached) this.renderBody();
       this.loadTab(tabId, { background: cached });
     }
 
     updateToolbar() {
-      const hideToolbar = this.state.view.kind !== "list" || this.state.tab === "home";
-      this.toolbar.classList.toggle("mx-hidden", hideToolbar);
+      this.toolbar.classList.toggle("mx-hidden", this.state.view.kind !== "list");
       const labels = { skills: "+ Add skill", subagents: "+ New subagent", memory: "+ New note" };
       const label = labels[this.state.tab];
       this.newBtn.classList.toggle("mx-hidden", !label);
@@ -2464,7 +2964,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     async loadTab(tabId, opts = {}) {
-      if (tabId === "home") return this.refreshBoard(opts);
       const options = typeof opts === "boolean" ? { force: opts, background: false } : (opts || {});
       const force = Boolean(options.force);
       const hasCached = this.state.items[tabId] !== null;
@@ -2585,7 +3084,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       this.updateToolbar();
       this.body.textContent = "";
-      this.body.setAttribute("data-board", v.kind === "list" && this.state.tab === "home" ? "true" : "false");
       this.body.style.setProperty("--tab-color", this.activeTabColor());
 
       if (this.state.detailLoading && v.kind === "list") {
@@ -2598,7 +3096,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       else if (v.kind === "new") this.renderNewForm();
       else {
         const renderers = {
-          home: () => this.renderHomeBoard(),
           skills: () => this.renderSkillsList(),
           instructions: () => this.renderInstructionsList(),
           memory: () => this.renderMemoryList(),
@@ -2613,11 +3110,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     // -------------------------------------------------------------------------
-    // Live Work Board (Home Tab)
+    // Live Work Board (Full Main-Pane Home Stage, z-index: 35)
     // -------------------------------------------------------------------------
 
     isHomeActive() {
-      return this.state.open && this.state.tab === "home" && this.state.view.kind === "list";
+      return Boolean(this.state.homeOpen);
     }
 
     setBoardToast(kind, text) {
@@ -2630,10 +3127,15 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this._boardToastTimer = window.setTimeout(() => {
           this._boardToastTimer = null;
           this.state.boardToast = null;
-          if (this.isHomeActive()) this.renderBody();
+          if (this.isHomeActive()) this.renderHomeBoard();
         }, 4200);
       }
-      if (this.isHomeActive()) this.renderBody();
+      if (this.isHomeActive()) this.renderHomeBoard();
+    }
+
+    isTypingBoardReply() {
+      const activeEl = this.homeShadow && this.homeShadow.activeElement;
+      return Boolean(activeEl && activeEl.classList && activeEl.classList.contains("mx-board-reply-input"));
     }
 
     async refreshBoard(opts = {}) {
@@ -2643,7 +3145,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       if (this._boardInFlight && !force) return this._boardInFlight;
 
       this.state.boardLoading = true;
-      if (!background && !silent && this.isHomeActive()) this.renderBody();
+      if (!background && !silent && this.isHomeActive()) this.renderHomeBoard();
 
       const promise = (async () => {
         try {
@@ -2654,28 +3156,24 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           this.state.board = data;
           this.state.boardError = null;
           this.state.boardFetchedAt = Date.now();
-          this.updateHomeDockUi();
+          this.updateHomeBrandUi();
 
-          const activeEl = this.shadow && this.shadow.activeElement;
-          const typingReply = Boolean(activeEl && activeEl.classList && activeEl.classList.contains("mx-board-reply-input"));
-          if (this.isHomeActive() && (!typingReply || force || !background) && (changed || !background)) {
-            this.renderBody();
+          if (this.isHomeActive() && (!this.isTypingBoardReply() || force || !background) && (changed || !background)) {
+            this.renderHomeBoard();
           }
           return data;
         } catch (err) {
           const msg = (err && err.message) || "Couldn't load Work Board.";
           if (!silent) {
             this.state.boardError = msg;
-            if (this.isHomeActive()) this.renderBody();
+            if (this.isHomeActive()) this.renderHomeBoard();
           }
           return null;
         } finally {
           this.state.boardLoading = false;
           if (this._boardInFlight === promise) this._boardInFlight = null;
-          if (!silent && this.isHomeActive()) {
-            const activeEl = this.shadow && this.shadow.activeElement;
-            const typingReply = Boolean(activeEl && activeEl.classList && activeEl.classList.contains("mx-board-reply-input"));
-            if (!typingReply) this.renderBody();
+          if (!silent && this.isHomeActive() && !this.isTypingBoardReply()) {
+            this.renderHomeBoard();
           }
         }
       })();
@@ -2685,17 +3183,26 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     jumpToThread(envId, threadId) {
-      const target = buildThreadPath(envId, threadId);
+      const target = buildRouterThreadTarget(envId, threadId, this.routerContext());
       if (!target) return false;
-      this.closeLightbox();
-      this.setOpen(false);
+      this.closeHome();
       try {
-        window.history.pushState({}, "", target);
+        if (target.mode === "hash") {
+          if (window.location.hash === target.hash) {
+            window.dispatchEvent(new PopStateEvent("popstate"));
+          } else {
+            window.location.hash = target.hash;
+          }
+          this._lastHref = window.location.href;
+          return true;
+        }
+        window.history.pushState({}, "", target.path);
         window.dispatchEvent(new PopStateEvent("popstate"));
+        this._lastHref = window.location.href;
         return true;
       } catch {
         try {
-          window.location.assign(target);
+          window.location.assign(target.href);
           return true;
         } catch {
           return false;
@@ -2712,7 +3219,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       }
       this.state.boardBusyNeedId = need.id;
       this.state.boardToast = null;
-      if (this.isHomeActive()) this.renderBody();
+      if (this.isHomeActive()) this.renderHomeBoard();
       try {
         const res = await client.runBoardAction(action);
         if (res && res.ok === false) {
@@ -2727,7 +3234,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.setBoardToast("error", (err && err.message) || "Couldn't send reply.");
       } finally {
         this.state.boardBusyNeedId = null;
-        if (this.isHomeActive()) this.renderBody();
+        if (this.isHomeActive()) this.renderHomeBoard();
       }
     }
 
@@ -2773,7 +3280,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
               this.state.lightbox.resolvedUrl = resolvedUrl;
               this.renderLightbox();
             }
-            if (this.isHomeActive()) this.renderBody();
+            if (this.isHomeActive()) this.renderHomeBoard();
             return;
           } catch (err) {
             lastErr = (err && err.message) || lastErr;
@@ -2785,7 +3292,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           this.state.lightbox.error = lastErr;
           this.renderLightbox();
         }
-        if (this.isHomeActive()) this.renderBody();
+        if (this.isHomeActive()) this.renderHomeBoard();
       })();
 
       return entry;
@@ -2793,6 +3300,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     openLightbox(preview, meta = {}) {
       if (!preview) return;
+      this.root.setAttribute("data-theme", detectTheme());
       const grant = this.ensurePreviewGrant(preview);
       this.state.lightbox = {
         preview,
@@ -3085,18 +3593,18 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           headRight.push(
             el("button", {
               type: "button", class: "mx-sec-action", "aria-label": "Previous item", disabled: idx === 0,
-              onClick: () => { this.state.boardDeckIndex = Math.max(0, idx - 1); this.renderBody(); },
+              onClick: () => { this.state.boardDeckIndex = Math.max(0, idx - 1); this.renderHomeBoard(); },
             }, "‹"),
             el("button", {
               type: "button", class: "mx-sec-action", "aria-label": "Next item", disabled: idx >= total - 1,
-              onClick: () => { this.state.boardDeckIndex = Math.min(total - 1, idx + 1); this.renderBody(); },
+              onClick: () => { this.state.boardDeckIndex = Math.min(total - 1, idx + 1); this.renderHomeBoard(); },
             }, "›"),
           );
         }
         headRight.push(
           el("button", {
             type: "button", class: "mx-sec-action",
-            onClick: () => { this.state.boardDeckSpread = !this.state.boardDeckSpread; this.renderBody(); },
+            onClick: () => { this.state.boardDeckSpread = !this.state.boardDeckSpread; this.renderHomeBoard(); },
           }, this.state.boardDeckSpread ? "Stack" : `Show all ${total}`),
         );
       }
@@ -3251,7 +3759,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
               onClick: () => {
                 if (this.state.boardExpandedRows.has(item.key)) this.state.boardExpandedRows.delete(item.key);
                 else this.state.boardExpandedRows.add(item.key);
-                this.renderBody();
+                this.renderHomeBoard();
               },
             },
             el("span", { class: `mx-b-led ${rowLed}` }),
@@ -3288,7 +3796,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           "aria-expanded": open ? "true" : "false",
           onClick: () => {
             this.state.boardDoneOpen = !this.state.boardDoneOpen;
-            this.renderBody();
+            this.renderHomeBoard();
           },
         },
         el("span", null, `Done (recent) · ${doneItems.length}`),
@@ -3321,24 +3829,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     renderHomeBoard() {
+      if (!this.homeTopbar || !this.homeCanvas || !this.homeScroll) return;
+      const prevScroll = this.homeScroll.scrollTop;
       const board = this.state.board;
       const err = this.state.boardError;
-
-      if (!board && this.state.boardLoading) {
-        this.body.appendChild(emptyBox("Loading Work Board…"));
-        return;
-      }
-
-      if (!board && err) {
-        this.body.appendChild(
-          el(
-            "div", { class: "mx-calm-banner" },
-            el("div", { class: "mx-calm-left" }, el("span", { class: "mx-b-led err" }), el("span", null, err)),
-            btn("Retry", { variant: "sm", onClick: () => this.refreshBoard({ background: false, force: true }) }),
-          ),
-        );
-        return;
-      }
 
       let model = groupBoardWork(board || {}, { projectFilter: this.state.boardFilter });
       if (
@@ -3352,48 +3846,86 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       const updatedAgo = this.state.boardFetchedAt ? formatRelativeTime(this.state.boardFetchedAt) : "";
       const headSub = [model.machineName, updatedAgo].filter(Boolean).join(" · ");
 
-      const filterButtons = [];
-      if (model.projectFilters.length > 1) {
-        filterButtons.push(
+      const makeFilterBar = () => {
+        if (model.projectFilters.length <= 1) return null;
+        const buttons = [
           el("button", {
             type: "button", class: "mx-filter-btn", "aria-pressed": this.state.boardFilter === "all" ? "true" : "false",
-            onClick: () => { this.state.boardFilter = "all"; this.state.boardDeckIndex = 0; this.renderBody(); },
+            onClick: () => { this.state.boardFilter = "all"; this.state.boardDeckIndex = 0; this.renderHomeBoard(); },
           }, "All"),
-        );
+        ];
         for (const proj of model.projectFilters) {
           const active = this.state.boardFilter.toLowerCase() === proj.id.toLowerCase();
-          filterButtons.push(
+          buttons.push(
             el("button", {
               type: "button", class: "mx-filter-btn", "aria-pressed": active ? "true" : "false",
-              onClick: () => { this.state.boardFilter = proj.id; this.state.boardDeckIndex = 0; this.renderBody(); },
+              onClick: () => { this.state.boardFilter = proj.id; this.state.boardDeckIndex = 0; this.renderHomeBoard(); },
             }, proj.title),
           );
         }
-      }
+        return el("div", { class: "mx-filter-bar", role: "group", "aria-label": "Filter by project" }, ...buttons);
+      };
 
-      this.body.appendChild(
+      const compactHeader = Boolean(this._homeCompactHeader);
+      const filterBar = makeFilterBar();
+
+      this.homeTopbar.textContent = "";
+      this.homeTopbar.append(
         el(
-          "div", { class: "mx-board-head" },
-          el(
-            "div", { class: "mx-board-title-wrap" },
-            el("span", { class: "mx-board-dash", "aria-hidden": "true" }),
-            el("span", { class: "mx-board-title" }, "Home"),
-            headSub ? el("span", { class: "mx-board-sub" }, headSub) : null,
-          ),
-          el(
-            "div", { class: "mx-board-controls" },
-            filterButtons.length ? el("div", { class: "mx-filter-bar", role: "group", "aria-label": "Filter by project" }, ...filterButtons) : null,
-            btn(this.state.boardLoading ? "Refreshing…" : "Refresh", {
-              variant: "sm",
-              disabled: this.state.boardLoading,
-              onClick: () => this.refreshBoard({ background: true, force: true }),
-            }),
-          ),
+          "div", { class: "mx-board-title-wrap" },
+          el("span", { class: "mx-board-dash", "aria-hidden": "true" }),
+          el("span", { class: "mx-board-title" }, "Home"),
+          !compactHeader && headSub ? el("span", { class: "mx-board-sub" }, headSub) : null,
+        ),
+        el(
+          "div", { class: "mx-board-controls" },
+          !compactHeader ? filterBar : null,
+          btn(this.state.boardLoading ? "Refreshing…" : "Refresh", {
+            variant: "sm",
+            disabled: this.state.boardLoading,
+            onClick: () => this.refreshBoard({ background: true, force: true }),
+          }),
+          btn("+ New chat", {
+            variant: "sm primary",
+            "data-action": "new-chat",
+            title: "Start a new chat in T3 Code",
+            onClick: () => this.startNewChat(),
+          }),
         ),
       );
 
+      this.homeCanvas.textContent = "";
+
+      if (compactHeader && (filterBar || headSub)) {
+        this.homeCanvas.appendChild(
+          el(
+            "div", { class: "mx-canvas-filter-row" },
+            headSub ? el("span", { class: "mx-board-sub" }, headSub) : null,
+            filterBar,
+          ),
+        );
+      }
+
+      if (!board && this.state.boardLoading) {
+        this.homeCanvas.appendChild(emptyBox("Loading Work Board…"));
+        this.homeScroll.scrollTop = prevScroll;
+        return;
+      }
+
+      if (!board && err) {
+        this.homeCanvas.appendChild(
+          el(
+            "div", { class: "mx-calm-banner" },
+            el("div", { class: "mx-calm-left" }, el("span", { class: "mx-b-led err" }), el("span", null, err)),
+            btn("Retry", { variant: "sm", onClick: () => this.refreshBoard({ background: false, force: true }) }),
+          ),
+        );
+        this.homeScroll.scrollTop = prevScroll;
+        return;
+      }
+
       if (err) {
-        this.body.appendChild(
+        this.homeCanvas.appendChild(
           el(
             "div", { class: "mx-readonly-note" },
             el("span", null, `Showing last snapshot — ${err}`),
@@ -3402,7 +3934,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         );
       }
 
-      this.body.appendChild(this.renderNeedsDeck(model));
+      this.homeCanvas.appendChild(this.renderNeedsDeck(model));
 
       const showProjectPrefix = this.state.boardFilter === "all" && model.projectFilters.length > 1;
       const sections = [
@@ -3433,13 +3965,13 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       ].filter(Boolean);
 
       if (sections.length > 0) {
-        for (const s of sections) this.body.appendChild(s);
+        for (const s of sections) this.homeCanvas.appendChild(s);
       } else if (model.waitingOnYou.length === 0) {
-        this.body.appendChild(emptyBox("No active threads or workstreams reported on this machine yet."));
+        this.homeCanvas.appendChild(emptyBox("No active threads or workstreams reported on this machine yet."));
       }
 
       if (this.state.boardToast) {
-        this.body.appendChild(
+        this.homeCanvas.appendChild(
           el(
             "div",
             {
@@ -3455,6 +3987,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           ),
         );
       }
+
+      this.homeScroll.scrollTop = prevScroll;
     }
 
     matchesSearch(...fields) {

@@ -38,6 +38,10 @@ fn overlay_core_stays_quickjs_safe_and_dom_free() {
         "runBoardAction:",
         "getBoardPreviewGrant:",
         "export function buildThreadPath(",
+        "export function isHashRouterMode(",
+        "export function buildRouterThreadTarget(",
+        "export function computeBrandSlotLayout(",
+        "export function computeHomeStageLayout(",
         "export function sortBoardNeeds(",
         "export function groupBoardWork(",
         "export function isWorkstreamDone(",
@@ -62,6 +66,9 @@ fn t3_overlay_js_enforces_zero_inner_html_and_strict_iframe_sandbox() {
         "allow-same-origin",
         "eval(",
         "new Function",
+        "mx-home-pill",
+        "mx-dock-group",
+        "HOME_TAB",
     ] {
         assert!(
             !T3_OVERLAY_JS.contains(forbidden),
@@ -77,7 +84,17 @@ fn t3_overlay_js_enforces_zero_inner_html_and_strict_iframe_sandbox() {
         "Open in T3 Code",
         "Open thread",
         "All clear — nothing waiting on you.",
-        "mx-home-pill",
+        "+ New chat",
+        "startNewChat()",
+        "_bypassHomeIntercept",
+        "data-mixtape-home-brand",
+        r#"a[aria-label="T3 Code home"]"#,
+        r#"main[data-slot="sidebar-inset"]"#,
+        "li[data-thread-item] [data-sidebar-row]",
+        "z-index: 35;",
+        "z-index: 55;",
+        "mx-home-brand",
+        "mx-home-stage",
         "mx-lightbox",
         "toggleHome()",
     ] {
@@ -88,7 +105,7 @@ fn t3_overlay_js_enforces_zero_inner_html_and_strict_iframe_sandbox() {
     }
 }
 
-const NODE_BOARD_VM_TEST_SCRIPT: &str = r#"
+const NODE_BOARD_VM_TEST_SCRIPT: &str = r##"
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
@@ -166,7 +183,22 @@ assert.deepEqual(JSON.parse(calls[1].body), { type: "reply_thread", thread_id: "
 assert.equal(calls[2].url, "http://127.0.0.1:47391/__mixtape__/api/board/preview-grant/att_1.html");
 assert.equal(calls[2].method, "GET");
 
-// --- ID & path builders ---
+// --- Config drawer tabs stay clean (no Home tab in TABS / ALL_TABS / computeVisibleTabs) ---
+assert.deepEqual(
+  core.TABS.map((t) => t.id),
+  ["skills", "instructions", "memory", "hooks", "mcp"],
+);
+assert.equal(core.ALL_TABS.some((t) => t.id === "home"), false);
+assert.deepEqual(
+  core.computeVisibleTabs({ subagents: false, artifacts: false }).map((t) => t.id),
+  ["skills", "instructions", "memory", "hooks", "mcp"],
+);
+assert.equal(
+  core.computeVisibleTabs({ subagents: true, artifacts: true }).some((t) => t.id === "home"),
+  false,
+);
+
+// --- ID & path builders + router-aware HashHistory vs BrowserHistory ---
 assert.equal(core.buildThreadPath("env-1", "thr-42"), "/env-1/thr-42");
 assert.equal(core.buildThreadPath("", "thr-42"), "/thr-42");
 assert.equal(core.buildThreadPath(null, "thr-42"), "/thr-42");
@@ -175,6 +207,92 @@ assert.equal(core.buildThreadPath("env-1", "../evil"), "");
 assert.equal(core.buildThreadPath("env-1", "-flag"), "");
 assert.equal(core.buildThreadPath("env-1", "has space"), "");
 assert.equal(core.buildThreadPath("env-1", ""), "");
+
+assert.equal(core.isHashRouterMode({ hasDesktopBridge: true, hash: "" }), true);
+assert.equal(core.isHashRouterMode({ hasDesktopBridge: false, hash: "#/env-1/thr-1" }), true);
+assert.equal(core.isHashRouterMode({ hasDesktopBridge: false, hash: "", protocol: "file:" }), true);
+assert.equal(core.isHashRouterMode({ hasDesktopBridge: false, hash: "", protocol: "http:" }), false);
+
+assert.deepEqual(
+  core.buildRouterThreadTarget("env-1", "thr-42", { hasDesktopBridge: true, hash: "#/" }),
+  { mode: "hash", path: "/env-1/thr-42", hash: "#/env-1/thr-42", href: "#/env-1/thr-42" },
+);
+assert.deepEqual(
+  core.buildRouterThreadTarget("env-1", "thr-42", { hasDesktopBridge: false, hash: "", protocol: "http:" }),
+  { mode: "browser", path: "/env-1/thr-42", hash: "", href: "/env-1/thr-42" },
+);
+assert.equal(core.buildRouterThreadTarget("../bad", "thr-42", { hasDesktopBridge: true }), null);
+
+// --- Top-left brand slot & full main-pane Home stage layout helpers ---
+assert.deepEqual(
+  core.computeBrandSlotLayout({
+    expanded: true,
+    logoRect: { left: 50, top: 12, width: 92, height: 28 },
+    controlRect: { left: 10, top: 12, right: 38, width: 28, height: 28 },
+  }),
+  { mode: "expanded", left: 50, top: 12 },
+);
+assert.deepEqual(
+  core.computeBrandSlotLayout({
+    expanded: false,
+    logoRect: { left: 50, top: 12, width: 92, height: 28 },
+    controlRect: { left: 10, top: 12, right: 38, width: 28, height: 28 },
+  }),
+  { mode: "collapsed", left: 44, top: 12 },
+);
+// macOS traffic-light offset fallback when controlRect is unavailable
+assert.deepEqual(
+  core.computeBrandSlotLayout({
+    expanded: false,
+    logoRect: null,
+    controlRect: null,
+    controlsLeft: 78,
+    controlSize: 28,
+    topbarHeight: 52,
+  }),
+  { mode: "collapsed", left: 112, top: 12 },
+);
+
+const expandedStage = core.computeHomeStageLayout({
+  insetRect: { left: 260, top: 0, width: 1020, height: 800 },
+  viewportWidth: 1280,
+  viewportHeight: 800,
+  collapsed: false,
+  brandRect: { left: 50, right: 162, width: 112, height: 28 },
+  pillRect: { left: 1060, right: 1168, width: 108, height: 26 },
+  topbarHeight: 52,
+});
+assert.equal(expandedStage.left, 260);
+assert.equal(expandedStage.width, 1020);
+assert.equal(expandedStage.padLeft, 24);
+assert.equal(expandedStage.padRight, 234);
+assert.equal(expandedStage.compactHeader, false);
+
+const collapsedStage = core.computeHomeStageLayout({
+  insetRect: { left: 0, top: 0, width: 1280, height: 800 },
+  viewportWidth: 1280,
+  viewportHeight: 800,
+  collapsed: true,
+  brandRect: { left: 44, right: 152, width: 108, height: 28 },
+  pillRect: { left: 1060, right: 1168, width: 108, height: 26 },
+  topbarHeight: 52,
+});
+assert.equal(collapsedStage.left, 0);
+assert.equal(collapsedStage.width, 1280);
+assert.equal(collapsedStage.padLeft, 168);
+assert.equal(collapsedStage.padRight, 234);
+assert.equal(collapsedStage.compactHeader, false);
+
+// Fallback to full viewport when main[data-slot="sidebar-inset"] is absent
+const fallbackStage = core.computeHomeStageLayout({
+  insetRect: null,
+  viewportWidth: 1024,
+  viewportHeight: 700,
+  collapsed: false,
+});
+assert.equal(fallbackStage.left, 0);
+assert.equal(fallbackStage.width, 1024);
+assert.equal(fallbackStage.height, 700);
 
 // --- Preview helpers ---
 assert.deepEqual(
@@ -397,7 +515,7 @@ assert.equal(mixOnly.groups.mergedAwaitingDeploy.length, 1);
 assert.equal(mixOnly.groups.done.length, 1);
 
 console.log("ALL_BOARD_UI_VM_TESTS_PASSED");
-"#;
+"##;
 
 #[test]
 fn node_vm_verifies_overlay_core_board_client_view_model_and_dom_safety() {

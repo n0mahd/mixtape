@@ -661,6 +661,136 @@ export function buildThreadPath(envId, threadId) {
 }
 
 /**
+ * Detects whether the host T3 Code renderer uses Electron HashHistory (`#/`)
+ * instead of standard BrowserHistory (`/`).
+ */
+export function isHashRouterMode({ hasDesktopBridge = false, hash = "", protocol = "" } = {}) {
+  return Boolean(
+    hasDesktopBridge ||
+      String(hash || "").startsWith("#/") ||
+      String(protocol || "").toLowerCase() === "file:",
+  );
+}
+
+/**
+ * Builds a router-aware navigation target for a thread (HashHistory `#/...` or BrowserHistory `/...`).
+ * Returns `null` if `envId` or `threadId` fails validation.
+ */
+export function buildRouterThreadTarget(envId, threadId, routerOpts = {}) {
+  const path = buildThreadPath(envId, threadId);
+  if (!path) return null;
+  if (isHashRouterMode(routerOpts)) {
+    return { mode: "hash", path, hash: `#${path}`, href: `#${path}` };
+  }
+  return { mode: "browser", path, hash: "", href: path };
+}
+
+/**
+ * Pure placement helper for the top-left Mixtape Home brand button.
+ * Aligns directly over `a[aria-label="T3 Code home"]` when the sidebar is expanded,
+ * and docks cleanly beside `[data-sidebar-control]` when collapsed.
+ */
+export function computeBrandSlotLayout({
+  expanded = false,
+  logoRect = null,
+  controlRect = null,
+  controlsLeft = 10,
+  controlSize = 28,
+  topbarHeight = 52,
+  brandHeight = 28,
+  viewportWidth = 1280,
+} = {}) {
+  if (
+    expanded &&
+    logoRect &&
+    Number(logoRect.width) >= 10 &&
+    Number(logoRect.height) >= 10 &&
+    Number(logoRect.left) >= 0 &&
+    Number(logoRect.top) >= -2 &&
+    Number(logoRect.left) < Math.max(120, Number(viewportWidth) || 1280) - 40
+  ) {
+    return {
+      mode: "expanded",
+      left: Math.round(logoRect.left),
+      top: Math.max(2, Math.round(logoRect.top + (logoRect.height - brandHeight) / 2)),
+    };
+  }
+  if (controlRect && Number(controlRect.width) > 0 && Number(controlRect.height) > 0) {
+    return {
+      mode: "collapsed",
+      left: Math.round(controlRect.right + 6),
+      top: Math.max(2, Math.round(controlRect.top + (controlRect.height - brandHeight) / 2)),
+    };
+  }
+  const cLeft = Number.isFinite(Number(controlsLeft)) && Number(controlsLeft) > 0 ? Number(controlsLeft) : 10;
+  const cSize = Number.isFinite(Number(controlSize)) && Number(controlSize) > 0 ? Number(controlSize) : 28;
+  const barH = Number.isFinite(Number(topbarHeight)) && Number(topbarHeight) >= 32 ? Number(topbarHeight) : 52;
+  return {
+    mode: "collapsed",
+    left: Math.round(cLeft + cSize + 6),
+    top: Math.max(2, Math.round((barH - brandHeight) / 2)),
+  };
+}
+
+/**
+ * Pure geometry helper for the full main-pane Home Work Board stage (`main[data-slot="sidebar-inset"]`).
+ * Computes topbar left/right clearances so `[data-sidebar-control]`, the compact Mixtape Home button,
+ * and the top-right Mixtape reel pill are never obstructed.
+ */
+export function computeHomeStageLayout({
+  insetRect = null,
+  viewportWidth = 1280,
+  viewportHeight = 800,
+  collapsed = false,
+  brandRect = null,
+  pillRect = null,
+  dockRightEdge = null,
+  topbarHeight = 52,
+} = {}) {
+  const vw = Math.max(320, Math.round(Number(viewportWidth) || 1280));
+  const vh = Math.max(240, Math.round(Number(viewportHeight) || 800));
+  const hasInset = Boolean(insetRect && Number(insetRect.width) > 0 && Number(insetRect.height) > 0);
+  const left = hasInset ? Math.max(0, Math.round(insetRect.left)) : 0;
+  const top = hasInset ? Math.max(0, Math.round(insetRect.top)) : 0;
+  const width = hasInset ? Math.max(240, Math.round(insetRect.width)) : vw;
+  const height = hasInset ? Math.max(200, Math.round(insetRect.height)) : vh;
+  const stageRight = left + width;
+
+  const needsLeftClearance = Boolean(collapsed || left <= 40);
+  let padLeft = 24;
+  if (needsLeftClearance) {
+    if (brandRect && Number(brandRect.width) > 0 && Number(brandRect.right) > left) {
+      padLeft = Math.max(24, Math.ceil(brandRect.right - left + 16));
+    } else {
+      padLeft = 160;
+    }
+  }
+  padLeft = Math.min(padLeft, Math.max(24, Math.floor(width * 0.42)));
+
+  let padRight = 156;
+  if (pillRect && Number(pillRect.width) > 0 && Number(pillRect.left) < stageRight) {
+    padRight = Math.max(24, Math.ceil(stageRight - pillRect.left + 14));
+  } else if (Number.isFinite(Number(dockRightEdge)) && Number(dockRightEdge) > 0) {
+    padRight = Math.max(24, Math.ceil(stageRight - Number(dockRightEdge) + 120));
+  }
+  padRight = Math.min(padRight, Math.max(24, Math.floor(width * 0.42)));
+
+  const barH = Math.max(40, Math.min(72, Math.round(Number(topbarHeight) || 52)));
+  const compactHeader = width - padLeft - padRight < 540;
+
+  return {
+    left,
+    top,
+    width,
+    height,
+    topbarHeight: barH,
+    padLeft,
+    padRight,
+    compactHeader,
+  };
+}
+
+/**
  * Returns ordered candidate `<attachment_id>.<ext>` filenames for a `BoardPreviewRef`.
  */
 export function previewFileCandidates(preview) {
