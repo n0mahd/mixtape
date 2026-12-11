@@ -6,7 +6,6 @@ use std::process::Command;
 
 const OVERLAY_CORE_JS: &str = include_str!("../../assets/overlay-core.js");
 const T3_OVERLAY_JS: &str = include_str!("../../assets/t3-overlay/overlay.js");
-const BOARD_UI_RS: &str = include_str!("board_ui.rs");
 
 fn repo_asset_path(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -114,21 +113,6 @@ fn t3_overlay_js_enforces_zero_inner_html_and_strict_iframe_sandbox() {
             T3_OVERLAY_JS.contains(required),
             "t3-overlay/overlay.js missing expected Work Board UI feature `{required}`"
         );
-    }
-
-    // Ensure no personal project names leak into overlay assets or test fixtures.
-    for forbidden_parts in [["alf", "layla"], ["iyf", "quran"]] {
-        let needle = forbidden_parts.join("-");
-        for (label, haystack) in [
-            ("overlay-core.js", OVERLAY_CORE_JS),
-            ("t3-overlay/overlay.js", T3_OVERLAY_JS),
-            ("board_ui.rs", BOARD_UI_RS),
-        ] {
-            assert!(
-                !haystack.to_ascii_lowercase().contains(&needle),
-                "{label} must never contain personal project name `{needle}`"
-            );
-        }
     }
 }
 

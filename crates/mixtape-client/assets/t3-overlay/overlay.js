@@ -4078,7 +4078,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         arrowSpan,
       );
 
-      section.append(toggle, listNode);
+      section.appendChild(toggle);
+      if (listNode) section.appendChild(listNode);
       return section;
     }
 
