@@ -41,6 +41,35 @@ pub(crate) struct Preview {
     pub problems: Vec<String>,
 }
 
+/// One parsed hook in a multi-hook paste, with a 1-click "Load into form" button.
+pub(crate) struct ImportChoice {
+    pub index: usize,
+    pub name: String,
+    pub event_label: &'static str,
+    pub matcher: String,
+    pub command_preview: String,
+    pub selected: bool,
+    pub has_warnings: bool,
+}
+
+/// Preview banner shown right after importing a JSON / command snippet into `/hooks/new`.
+pub(crate) struct ImportBanner {
+    pub format: &'static str,
+    pub summary: String,
+    pub notes: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Collapsible "Import from JSON or command" panel state on `/hooks/new`.
+#[derive(Default)]
+pub(crate) struct ImportPanel {
+    pub open: bool,
+    pub snippet: String,
+    pub error: String,
+    pub banner: Option<ImportBanner>,
+    pub choices: Vec<ImportChoice>,
+}
+
 /// The form's values, as typed or as loaded.
 pub(crate) struct HookForm {
     /// Creating a hook (the name and script file are typed), not editing one.
@@ -64,6 +93,7 @@ pub(crate) struct HookForm {
     pub replaces: String,
     pub error: String,
     pub preview: Option<Preview>,
+    pub import: ImportPanel,
     pub max_description: usize,
     pub max_timeout: u32,
 }
@@ -131,6 +161,7 @@ fn blank(name: &str, new: bool) -> HookForm {
         replaces: String::new(),
         error: String::new(),
         preview: None,
+        import: ImportPanel::default(),
         max_description: hook_files::MAX_DESCRIPTION,
         max_timeout: hook_files::MAX_TIMEOUT,
     }
@@ -378,6 +409,87 @@ pub(crate) async fn create(
         Ok(o) => Ok(respond(&s, &headers, &o, &format!("/hooks#hook-global-{name}")).await),
         Err(ChangeError::Refused(msg)) => refuse(&s, &headers, f, msg).await,
         Err(e) => Ok(e.into_response(&headers)),
+    }
+}
+
+/// POST /hooks/new/import: Parses a pasted Claude Code, Codex, Gemini CLI, Antigravity JSON
+/// snippet or shell command into `/hooks/new` fields without saving anything.
+pub(crate) async fn import_snippet(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Owner {
+        body: Form(form), ..
+    }: Owner<Form<Vec<(String, String)>>>,
+) -> Result<Response, AppError> {
+    let snippet = field(&form, "snippet");
+    let pick = field(&form, "pick").trim().parse::<usize>().unwrap_or(0);
+    let mut f = blank("", true);
+    match hook_ops::parse_hook_snippet(snippet) {
+        Err(err) => {
+            f.import.open = true;
+            // Never reflect a secret-bearing paste back in the HTML response.
+            if !err.secret {
+                f.import.snippet = snippet.to_owned();
+            }
+            f.import.error = err.message;
+            show(&s, &headers, f, StatusCode::CONFLICT).await
+        }
+        Ok(hooks) => {
+            let idx = pick.min(hooks.len().saturating_sub(1));
+            let total = hooks.len();
+            let chosen = &hooks[idx];
+            f.name.clone_from(&chosen.name);
+            f.description.clone_from(&chosen.description);
+            f.events = events(Some(chosen.event));
+            f.matcher = chosen.matcher.clone().unwrap_or_default();
+            f.run.clone_from(&chosen.run);
+            f.timeout = chosen.timeout.map_or_default(|t| t.to_string());
+            if let Some(h) = &chosen.harnesses {
+                "only".clone_into(&mut f.mode);
+                f.agents = agents(h);
+            } else {
+                "all".clone_into(&mut f.mode);
+                f.agents = agents(&[]);
+            }
+            f.script.clone_from(&chosen.script);
+
+            f.import.snippet = snippet.to_owned();
+            f.import.open = total > 1;
+            let summary = if total > 1 {
+                format!(
+                    "Loaded hook {} of {total} ({}) — no secrets found. Review below and click Create.",
+                    idx + 1,
+                    chosen.name
+                )
+            } else {
+                format!(
+                    "Loaded {} into the form — no secrets found. Review below and click Create.",
+                    chosen.name
+                )
+            };
+            f.import.banner = Some(ImportBanner {
+                format: chosen.format,
+                summary,
+                notes: chosen.notes.clone(),
+                warnings: chosen.warnings.clone(),
+            });
+            if total > 1 {
+                f.import.choices = hooks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, h)| ImportChoice {
+                        index: i,
+                        name: h.name.clone(),
+                        event_label: event_label(h.event),
+                        matcher: h.matcher.clone().unwrap_or_default(),
+                        command_preview: h.command_preview.clone(),
+                        selected: i == idx,
+                        has_warnings: !h.warnings.is_empty(),
+                    })
+                    .collect();
+            }
+            show(&s, &headers, f, StatusCode::OK).await
+        }
     }
 }
 

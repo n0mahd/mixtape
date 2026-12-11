@@ -612,12 +612,12 @@ struct ProposeHookArgs {
     files: Vec<ProposedHookFile>,
 }
 
-struct PreparedHookProposal {
-    slug: Slug,
-    proposal: NewProposal,
-    hook_base: Option<String>,
-    file_names: Vec<String>,
-    scanner_warnings: Vec<Value>,
+pub(crate) struct PreparedHookProposal {
+    pub slug: Slug,
+    pub proposal: NewProposal,
+    pub hook_base: Option<String>,
+    pub file_names: Vec<String>,
+    pub scanner_warnings: Vec<Value>,
 }
 
 type StagedFile = (String, String, bool);
@@ -694,6 +694,7 @@ fn validate_proposed_helper_files(
 fn package_hook_proposal(
     slug: Slug,
     hook_base: Option<String>,
+    found: String,
     raw_files: Vec<(String, String, bool)>,
 ) -> PreparedHookProposal {
     let mut scanner_warnings = Vec::new();
@@ -730,7 +731,7 @@ fn package_hook_proposal(
         name: slug.to_string(),
         files: encoded_files,
         base: None,
-        found: "Proposed via MCP propose_hook".to_owned(),
+        found,
         project: None,
     };
 
@@ -869,31 +870,121 @@ fn prepare_hook_proposal(
     raw_files.push((run, script_content, true));
     raw_files.extend(carried);
 
-    Ok(package_hook_proposal(slug, hook_base, raw_files))
+    let found = "Proposed via MCP propose_hook".to_owned();
+    Ok(package_hook_proposal(slug, hook_base, found, raw_files))
 }
 
-/// Stages a new hook or an edit to an existing Global hook in `<state_dir>/proposals.json`
-/// (mode `0600`, out of git, non-executable) for explicit owner passkey approval.
-pub(crate) async fn propose_hook(s: &AppState, machine: &str, args: Value) -> ToolOutcome {
-    let Some(w) = s.writer.clone() else {
-        return ToolOutcome::err("read-only hub", "This hub is read-only.");
+/// Validates and packages a hub-local hook `tree` (from `import::plan_bring_hooks` or
+/// `hook_repair`) into a non-executable staged [`PreparedHookProposal`] without writing live
+/// files or git commits. Pure of axum / `AppState`.
+pub(crate) fn prepare_brought_hook_proposal(
+    slug: Slug,
+    hook_base: Option<String>,
+    found: String,
+    tree: &Tree,
+) -> Result<PreparedHookProposal, HookProposalErr> {
+    let manifest_file = tree
+        .files
+        .iter()
+        .find(|f| f.rel == Path::new(MANIFEST))
+        .ok_or_else(|| ("invalid input", "The hook has no hook.toml.".to_owned()))?;
+    let manifest_raw = std::str::from_utf8(&manifest_file.bytes)
+        .map_err(|_| ("invalid input", "hook.toml isn't valid UTF-8.".to_owned()))?;
+    let manifest: mixtape_core::catalog::HookManifest =
+        toml::from_str(manifest_raw).map_err(|e| {
+            (
+                "invalid input",
+                format!("hook.toml isn't valid: {}", e.message()),
+            )
+        })?;
+    hook_files::check_run(&manifest.run).map_err(|e| ("invalid input", e))?;
+    let run = manifest.run.clone();
+    let run_file = tree
+        .files
+        .iter()
+        .find(|f| f.rel == Path::new(&run))
+        .ok_or_else(|| {
+            (
+                "invalid input",
+                format!("The hook is missing its script {run}."),
+            )
+        })?;
+    let script_raw = std::str::from_utf8(&run_file.bytes)
+        .map_err(|_| ("invalid input", format!("{run} isn't valid UTF-8.")))?;
+
+    let input = HookInput {
+        fields: Fields::of(&manifest),
+        script: script_raw.to_owned(),
     };
-    let args: ProposeHookArgs = match serde_json::from_value(args) {
-        Ok(a) => a,
-        Err(e) => return ToolOutcome::err("invalid arguments", format!("Invalid arguments: {e}")),
-    };
-    let knowledge = s.sources.knowledge.clone();
-    let prepared =
-        match tokio::task::spawn_blocking(move || prepare_hook_proposal(&knowledge, args)).await {
-            Ok(Ok(p)) => p,
-            Ok(Err((reason, msg))) => return ToolOutcome::err(reason, msg),
-            Err(_) => {
-                return ToolOutcome::err(
-                    "internal error",
-                    "Preparing the hook proposal stopped unexpectedly.",
-                );
-            }
+    let (manifest_toml, script_content) = checked(&input).map_err(|r| {
+        let reason = if r.secret {
+            "secret detected"
+        } else {
+            "invalid input"
         };
+        (reason, r.message)
+    })?;
+
+    let mut total_bytes = manifest_toml.len().saturating_add(script_content.len());
+    let mut raw_files = Vec::with_capacity(tree.files.len());
+    raw_files.push((MANIFEST.to_owned(), manifest_toml, false));
+    raw_files.push((run.clone(), script_content, true));
+
+    let mut extra_count = 0usize;
+    for f in &tree.files {
+        let rel = f.rel.to_string_lossy().into_owned();
+        if rel == MANIFEST || rel == run {
+            continue;
+        }
+        extra_count += 1;
+        if extra_count > MAX_PROPOSED_HELPER_FILES {
+            return Err((
+                "invalid input",
+                format!(
+                    "At most {MAX_PROPOSED_HELPER_FILES} carried helper files can be staged with a hook."
+                ),
+            ));
+        }
+        proposal::check_path(&rel).map_err(|e| ("invalid input", e.to_string()))?;
+        let text = std::str::from_utf8(&f.bytes)
+            .map_err(|_| ("invalid input", format!("{rel} isn't UTF-8 text.")))?;
+        if text.contains('\0') {
+            return Err((
+                "invalid input",
+                format!("{rel} holds a NUL character; it must be plain text."),
+            ));
+        }
+        if let Some(line) = secret_line(text) {
+            return Err((
+                "secret detected",
+                format!(
+                    "Line {line} of {rel} looks like a key, token or password; secrets never go in git."
+                ),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(text.len());
+        if total_bytes > proposal::MAX_BYTES {
+            return Err((
+                "invalid input",
+                "The hook proposal's files come to more than 1 MB.".to_owned(),
+            ));
+        }
+        raw_files.push((rel, text.to_owned(), f.executable));
+    }
+
+    Ok(package_hook_proposal(slug, hook_base, found, raw_files))
+}
+
+/// Persists a validated [`PreparedHookProposal`] via `Proposals::submit_agent` (mode `0600`,
+/// out of git, non-executable) and returns the structured pending-review payload.
+pub(crate) async fn stage_prepared_hook_proposal(
+    s: &AppState,
+    machine: &str,
+    prepared: PreparedHookProposal,
+) -> Result<Value, (&'static str, String)> {
+    let Some(w) = s.writer.clone() else {
+        return Err(("read-only hub", "This hub is read-only.".to_owned()));
+    };
     let is_edit = prepared.hook_base.is_some();
     let now = crate::clients::now();
     let writer = std::sync::Arc::clone(&w);
@@ -924,7 +1015,7 @@ pub(crate) async fn propose_hook(s: &AppState, machine: &str, args: Value) -> To
                 "Staged hook {} ({action}) for owner review — not committed, executable, or synced yet. Ask the owner to inspect and approve it with their passkey at {review_url} (or {proposals_url}).",
                 prepared.slug
             );
-            ToolOutcome::ok(json!({
+            Ok(json!({
                 "proposal_id": stored.id,
                 "status": "pending_owner_review",
                 "action": action,
@@ -938,13 +1029,737 @@ pub(crate) async fn propose_hook(s: &AppState, machine: &str, args: Value) -> To
                 "next_step": next_step,
             }))
         }
-        Err(ProposalRefusal::Rule(why)) => ToolOutcome::err("invalid input", why),
-        Err(ProposalRefusal::Full(why)) => ToolOutcome::err("proposal queue full", why),
+        Err(ProposalRefusal::Rule(why)) => Err(("invalid input", why)),
+        Err(ProposalRefusal::Full(why)) => Err(("proposal queue full", why)),
         Err(ProposalRefusal::Failed(why)) => {
             tracing::warn!("couldn't stage hook proposal: {why}");
-            ToolOutcome::err("failed", "The hub couldn't stage the hook proposal.")
+            Err((
+                "failed",
+                "The hub couldn't stage the hook proposal.".to_owned(),
+            ))
         }
     }
+}
+
+/// Stages a new hook or an edit to an existing Global hook in `<state_dir>/proposals.json`
+/// (mode `0600`, out of git, non-executable) for explicit owner passkey approval.
+pub(crate) async fn propose_hook(s: &AppState, machine: &str, args: Value) -> ToolOutcome {
+    if s.writer.is_none() {
+        return ToolOutcome::err("read-only hub", "This hub is read-only.");
+    }
+    let args: ProposeHookArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => return ToolOutcome::err("invalid arguments", format!("Invalid arguments: {e}")),
+    };
+    let knowledge = s.sources.knowledge.clone();
+    let prepared =
+        match tokio::task::spawn_blocking(move || prepare_hook_proposal(&knowledge, args)).await {
+            Ok(Ok(p)) => p,
+            Ok(Err((reason, msg))) => return ToolOutcome::err(reason, msg),
+            Err(_) => {
+                return ToolOutcome::err(
+                    "internal error",
+                    "Preparing the hook proposal stopped unexpectedly.",
+                );
+            }
+        };
+    match stage_prepared_hook_proposal(s, machine, prepared).await {
+        Ok(val) => ToolOutcome::ok(val),
+        Err((reason, msg)) => ToolOutcome::err(reason, msg),
+    }
+}
+
+// ---------------------------------------------------------------- /hooks/new snippet import
+
+/// Maximum hooks extracted from a single pasted snippet.
+const MAX_IMPORTED_HOOKS: usize = 50;
+
+/// One hook parsed from a pasted JSON / JSONC snippet or raw shell command on `/hooks/new`.
+/// Pure of axum and `AppState`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImportedHook {
+    pub name: String,
+    pub description: String,
+    pub event: HookEvent,
+    pub matcher: Option<String>,
+    pub timeout: Option<u32>,
+    pub harnesses: Option<Vec<HarnessKind>>,
+    pub run: String,
+    pub script: String,
+    pub format: &'static str,
+    pub command_preview: String,
+    pub notes: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Why [`parse_hook_snippet`] refused a pasted snippet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HookImportError {
+    pub secret: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Copy)]
+struct EventSpec {
+    event: HookEvent,
+    default_matcher: Option<&'static str>,
+    harness_hint: Option<HarnessKind>,
+    format: &'static str,
+    ms_timeout: bool,
+}
+
+fn parse_event_key(key: &str) -> Option<EventSpec> {
+    let claude = |event| EventSpec {
+        event,
+        default_matcher: None,
+        harness_hint: None,
+        format: "Claude Code / Codex JSON",
+        ms_timeout: false,
+    };
+    let gemini = |event| EventSpec {
+        event,
+        default_matcher: None,
+        harness_hint: Some(HarnessKind::Gemini),
+        format: "Gemini CLI JSON",
+        ms_timeout: true,
+    };
+    let copilot = |event| EventSpec {
+        event,
+        default_matcher: None,
+        harness_hint: None,
+        format: "Copilot CLI JSON",
+        ms_timeout: false,
+    };
+    let agy = |event, default_matcher, harness_hint| EventSpec {
+        event,
+        default_matcher,
+        harness_hint,
+        format: "Antigravity JSON",
+        ms_timeout: false,
+    };
+    Some(match key {
+        "SessionStart" | "session-start" | "session_start" => claude(HookEvent::SessionStart),
+        "UserPromptSubmit" | "user-prompt" | "user_prompt" => claude(HookEvent::UserPrompt),
+        "PreToolUse" | "pre-tool-use" | "pre_tool_use" => claude(HookEvent::PreToolUse),
+        "PostToolUse" | "post-tool-use" | "post_tool_use" => claude(HookEvent::PostToolUse),
+        "Stop" | "stop" => claude(HookEvent::Stop),
+        "BeforeAgent" => gemini(HookEvent::UserPrompt),
+        "BeforeTool" => gemini(HookEvent::PreToolUse),
+        "AfterTool" => gemini(HookEvent::PostToolUse),
+        "AfterAgent" => gemini(HookEvent::Stop),
+        "sessionStart" => copilot(HookEvent::SessionStart),
+        "userPromptSubmitted" => copilot(HookEvent::UserPrompt),
+        "preToolUse" => copilot(HookEvent::PreToolUse),
+        "postToolUse" => copilot(HookEvent::PostToolUse),
+        "agentStop" => copilot(HookEvent::Stop),
+        "pre_run_command" => agy(
+            HookEvent::PreToolUse,
+            Some("run_command"),
+            Some(HarnessKind::Antigravity),
+        ),
+        "post_run_command" => agy(
+            HookEvent::PostToolUse,
+            Some("run_command"),
+            Some(HarnessKind::Antigravity),
+        ),
+        "pre_write_code" => agy(
+            HookEvent::PreToolUse,
+            Some("write_to_file|replace_file_content|multi_replace_file_content"),
+            Some(HarnessKind::Antigravity),
+        ),
+        "post_write_code" => agy(
+            HookEvent::PostToolUse,
+            Some("write_to_file|replace_file_content|multi_replace_file_content"),
+            Some(HarnessKind::Antigravity),
+        ),
+        "pre_read_code" => agy(
+            HookEvent::PreToolUse,
+            Some("view_file"),
+            Some(HarnessKind::Antigravity),
+        ),
+        "post_read_code" => agy(
+            HookEvent::PostToolUse,
+            Some("view_file"),
+            Some(HarnessKind::Antigravity),
+        ),
+        "pre_mcp_tool_use" => agy(
+            HookEvent::PreToolUse,
+            Some("mcp_.*"),
+            Some(HarnessKind::Antigravity),
+        ),
+        "post_mcp_tool_use" => agy(
+            HookEvent::PostToolUse,
+            Some("mcp_.*"),
+            Some(HarnessKind::Antigravity),
+        ),
+        "pre_user_prompt" => agy(HookEvent::UserPrompt, None, None),
+        "post_cascade_response" | "post_cascade_response_with_transcript" => {
+            agy(HookEvent::Stop, None, Some(HarnessKind::Antigravity))
+        }
+        "post_setup_worktree" => agy(
+            HookEvent::SessionStart,
+            None,
+            Some(HarnessKind::Antigravity),
+        ),
+        _ => return None,
+    })
+}
+
+fn slugify_import(text: &str) -> Option<String> {
+    let mut s = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            s.push(c.to_ascii_lowercase());
+        } else if !s.ends_with('-') && !s.is_empty() {
+            s.push('-');
+        }
+    }
+    let s = s.trim_end_matches('-');
+    let cut: String = s.chars().take(64).collect();
+    let cut = cut.trim_end_matches('-').to_owned();
+    Slug::new(cut.as_str()).is_ok().then_some(cut)
+}
+
+fn strip_mixtape_marker(cmd: &str) -> (&str, Option<String>) {
+    if let Some(name) = mixtape_harness::hooks::managed_name(cmd) {
+        let marker = format!("# mixtape:{name}");
+        let trimmed = cmd.trim_end();
+        if let Some(before) = trimmed.strip_suffix(&marker) {
+            return (before.trim_end(), slugify_import(name));
+        }
+    }
+    (cmd.trim(), None)
+}
+
+fn suggest_import_slug(
+    explicit_name: Option<&str>,
+    marker_name: Option<&str>,
+    event: HookEvent,
+    command: &str,
+) -> String {
+    if let Some(n) = explicit_name.and_then(slugify_import) {
+        return n;
+    }
+    if let Some(n) = marker_name.and_then(slugify_import) {
+        return n;
+    }
+    let first_line = command
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .unwrap_or(command);
+    let words: Vec<&str> = first_line
+        .split_whitespace()
+        .map(|w| w.trim_matches(['"', '\'']))
+        .collect();
+    if let Some(slug) = words
+        .iter()
+        .filter(|w| w.contains('/') || w.contains('.'))
+        .find_map(|w| {
+            let base = w.rsplit('/').next()?;
+            let stem = base.split_once('.').map_or(base, |(s, _)| s);
+            if matches!(
+                stem,
+                "sh" | "bash" | "zsh" | "env" | "python" | "python3" | "node"
+            ) {
+                return None;
+            }
+            slugify_import(stem)
+        })
+    {
+        return slug;
+    }
+    if let Some(first) = words.first().and_then(|w| slugify_import(w))
+        && !matches!(
+            first.as_str(),
+            "sh" | "bash" | "zsh" | "python" | "python3" | "node" | "env" | "exec"
+        )
+    {
+        return first;
+    }
+    format!("{}-hook", event.id())
+}
+
+fn parse_import_timeout(handler: &Value, ms_default: bool, notes: &mut Vec<String>) -> Option<u32> {
+    let (raw, explicit_ms) = if let Some(ms) = handler
+        .get("timeout_ms")
+        .or_else(|| handler.get("timeoutMs"))
+        .and_then(Value::as_u64)
+    {
+        (ms, true)
+    } else {
+        let t = handler
+            .get("timeout")
+            .or_else(|| handler.get("timeoutSec"))
+            .and_then(Value::as_u64)?;
+        (t, ms_default && t >= 1000)
+    };
+    if raw == 0 {
+        return None;
+    }
+    let max = u64::from(hook_files::MAX_TIMEOUT);
+    let secs = if explicit_ms || (raw > max && raw % 1000 == 0) {
+        let converted = raw.div_ceil(1000).clamp(1, max);
+        notes.push(format!("Converted timeout from {raw} ms to {converted} s."));
+        converted
+    } else if raw > max {
+        notes.push(format!("Clamped timeout to {max} s (maximum allowed)."));
+        max
+    } else {
+        raw
+    };
+    u32::try_from(secs).ok()
+}
+
+fn one_line_preview(text: &str, max_chars: usize) -> String {
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or("");
+    let clean: String = first
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let count = clean.chars().count();
+    if count <= max_chars {
+        clean
+    } else {
+        let mut s: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn command_to_script(command: &str) -> String {
+    let plain = plain_script(command);
+    let trimmed = plain.trim();
+    if trimmed.starts_with("#!") {
+        if trimmed.ends_with('\n') {
+            trimmed.to_owned()
+        } else {
+            format!("{trimmed}\n")
+        }
+    } else {
+        format!("#!/bin/sh\n{trimmed}\n")
+    }
+}
+
+struct RawImported {
+    explicit_name: Option<String>,
+    description: Option<String>,
+    event: HookEvent,
+    matcher: Option<String>,
+    timeout: Option<u32>,
+    harnesses: Option<Vec<HarnessKind>>,
+    command: String,
+    format: &'static str,
+    notes: Vec<String>,
+}
+
+fn parse_handler_harnesses(v: &Value) -> Option<Vec<HarnessKind>> {
+    let arr = v.get("harnesses")?.as_array()?;
+    let allowed = hook_files::hook_harnesses();
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str()
+            && let Ok(kind) = s.trim().parse::<HarnessKind>()
+            && allowed.contains(&kind)
+            && !out.contains(&kind)
+        {
+            out.push(kind);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn collect_handlers_for_event(
+    spec: EventSpec,
+    outer_name: Option<&str>,
+    val: &Value,
+    out: &mut Vec<RawImported>,
+) {
+    let items: Vec<&Value> = match val {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![val],
+        _ => return,
+    };
+    let matcher_of = |v: &Value| {
+        v.get("matcher")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "*")
+            .map(str::to_owned)
+    };
+    let command_of = |v: &Value| {
+        ["command", "bash"]
+            .iter()
+            .find_map(|k| v.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned)
+    };
+    for group in items {
+        let group_matcher = matcher_of(group);
+        let group_desc = group
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let group_name = group
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let handlers: Vec<&Value> = match group.get("hooks").and_then(Value::as_array) {
+            Some(list) => list.iter().collect(),
+            None => vec![group],
+        };
+        for h in handlers {
+            if out.len() >= MAX_IMPORTED_HOOKS {
+                return;
+            }
+            if let Some(kind) = h.get("type").and_then(Value::as_str)
+                && !kind.eq_ignore_ascii_case("command")
+                && !kind.eq_ignore_ascii_case("shell")
+            {
+                continue;
+            }
+            let Some(command) = command_of(h) else {
+                continue;
+            };
+            let mut notes = Vec::new();
+            let timeout = parse_import_timeout(h, spec.ms_timeout, &mut notes);
+            let raw_matcher = group_matcher
+                .clone()
+                .or_else(|| matcher_of(h))
+                .or_else(|| spec.default_matcher.map(str::to_owned));
+            let matcher = if spec.event.takes_matcher() {
+                raw_matcher
+            } else {
+                None
+            };
+            let harnesses = parse_handler_harnesses(h)
+                .or_else(|| parse_handler_harnesses(group))
+                .or_else(|| spec.harness_hint.map(|k| vec![k]));
+            let explicit_name = h
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| group_name.clone())
+                .or_else(|| outer_name.map(|n| n.strip_prefix("mixtape:").unwrap_or(n).to_owned()));
+            let description = h
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| group_desc.clone());
+            out.push(RawImported {
+                explicit_name,
+                description,
+                event: spec.event,
+                matcher,
+                timeout,
+                harnesses,
+                command,
+                format: spec.format,
+                notes,
+            });
+        }
+    }
+}
+
+fn collect_event_map(
+    map: &serde_json::Map<String, Value>,
+    outer_name: Option<&str>,
+    format_override: Option<&'static str>,
+    harness_override: Option<HarnessKind>,
+    out: &mut Vec<RawImported>,
+) -> bool {
+    let mut matched = false;
+    for (key, val) in map {
+        if let Some(mut spec) = parse_event_key(key) {
+            matched = true;
+            if let Some(fmt) = format_override {
+                spec.format = fmt;
+            }
+            if let Some(h) = harness_override
+                && spec.harness_hint.is_none()
+            {
+                spec.harness_hint = Some(h);
+            }
+            collect_handlers_for_event(spec, outer_name, val, out);
+        }
+    }
+    matched
+}
+
+fn default_or_named_event(value: &Value, fallback_format: &'static str) -> (EventSpec, bool) {
+    value
+        .get("event")
+        .and_then(Value::as_str)
+        .and_then(parse_event_key)
+        .map_or_else(
+            || {
+                (
+                    EventSpec {
+                        event: HookEvent::PreToolUse,
+                        default_matcher: None,
+                        harness_hint: None,
+                        format: fallback_format,
+                        ms_timeout: false,
+                    },
+                    true,
+                )
+            },
+            |s| (s, false),
+        )
+}
+
+fn collect_with_default_event(
+    val: &Value,
+    fallback_format: &'static str,
+    out: &mut Vec<RawImported>,
+) {
+    let (spec, defaulted) = default_or_named_event(val, fallback_format);
+    let before = out.len();
+    collect_handlers_for_event(spec, None, val, out);
+    if defaulted {
+        for item in &mut out[before..] {
+            item.notes
+                .push("Event wasn't named in the JSON; defaulted to Before a tool.".to_owned());
+        }
+    }
+}
+
+fn extract_from_json(value: &Value) -> Result<Vec<RawImported>, HookImportError> {
+    let mut out = Vec::new();
+    match value {
+        Value::Object(obj) => {
+            if let Some(hooks_val) = obj.get("hooks") {
+                if let Some(hooks_map) = hooks_val.as_object() {
+                    if collect_event_map(hooks_map, None, None, None, &mut out) && !out.is_empty() {
+                        return Ok(out);
+                    }
+                } else if hooks_val.is_array() {
+                    collect_with_default_event(value, "Hook JSON", &mut out);
+                    if !out.is_empty() {
+                        return Ok(out);
+                    }
+                }
+            }
+            if collect_event_map(obj, None, None, None, &mut out) && !out.is_empty() {
+                return Ok(out);
+            }
+            for (hook_key, inner) in obj {
+                if let Some(inner_map) = inner.as_object() {
+                    collect_event_map(
+                        inner_map,
+                        Some(hook_key),
+                        Some("Antigravity JSON"),
+                        Some(HarnessKind::Antigravity),
+                        &mut out,
+                    );
+                }
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
+            if obj.get("command").is_some() || obj.get("bash").is_some() {
+                collect_with_default_event(value, "Hook JSON", &mut out);
+                if !out.is_empty() {
+                    return Ok(out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for elem in arr {
+                collect_with_default_event(elem, "Hook JSON", &mut out);
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+        _ => {}
+    }
+    Err(HookImportError {
+        secret: false,
+        message: "No command hooks were found in that JSON. Paste a Claude Code, Codex, Gemini CLI, or Antigravity hooks block, or a shell command.".to_owned(),
+    })
+}
+
+fn looks_like_json(trimmed: &str) -> bool {
+    trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || ((trimmed.starts_with("//") || trimmed.starts_with("/*"))
+            && (trimmed.contains('{') || trimmed.contains('[')))
+}
+
+fn finalize_imported_hook(
+    item: RawImported,
+    used_names: &mut BTreeSet<String>,
+) -> Result<ImportedHook, HookImportError> {
+    let (clean_cmd, marker_slug) = strip_mixtape_marker(&item.command);
+    let script = command_to_script(clean_cmd);
+    let base_name = suggest_import_slug(
+        item.explicit_name.as_deref(),
+        marker_slug.as_deref(),
+        item.event,
+        clean_cmd,
+    );
+    let mut name = base_name.clone();
+    let mut n = 2usize;
+    while !used_names.insert(name.clone()) {
+        let suffix = format!("-{n}");
+        let prefix: String = base_name
+            .chars()
+            .take(64usize.saturating_sub(suffix.len()))
+            .collect();
+        name = format!("{}{suffix}", prefix.trim_end_matches('-'));
+        n += 1;
+    }
+    let command_preview = one_line_preview(clean_cmd, 72);
+    let description = item
+        .description
+        .map(|d| one_line_preview(&d, hook_files::MAX_DESCRIPTION))
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| {
+            if command_preview.is_empty() {
+                format!("Hook {name}")
+            } else {
+                format!("Run {command_preview}")
+            }
+        });
+    let matcher = item
+        .matcher
+        .map(|m| one_line_preview(&m, 200))
+        .filter(|m| !m.is_empty() && item.event.takes_matcher());
+    let fields = Fields {
+        description: description.clone(),
+        event: item.event,
+        matcher: matcher.clone(),
+        run: RUN_SH.to_owned(),
+        timeout: item.timeout,
+        harnesses: item.harnesses.clone(),
+        replaces: None,
+        machines: None,
+        enabled: true,
+    };
+    let (manifest, checked_script) =
+        checked(&HookInput { fields, script }).map_err(|r| HookImportError {
+            secret: r.secret,
+            message: r.message,
+        })?;
+    let mut warnings = Vec::new();
+    for flag in scan::scan(&checked_script, Format::of(RUN_SH)) {
+        warnings.push(format!(
+            "Line {}: {} — {}",
+            flag.line, flag.label, flag.reason
+        ));
+    }
+    for flag in scan::scan(&manifest, Format::of(MANIFEST)) {
+        let line = format!(
+            "Hook config line {}: {} — {}",
+            flag.line, flag.label, flag.reason
+        );
+        if !warnings.contains(&line) {
+            warnings.push(line);
+        }
+    }
+    Ok(ImportedHook {
+        name,
+        description,
+        event: item.event,
+        matcher,
+        timeout: item.timeout,
+        harnesses: item.harnesses,
+        run: RUN_SH.to_owned(),
+        script: checked_script,
+        format: item.format,
+        command_preview,
+        notes: item.notes,
+        warnings,
+    })
+}
+
+/// Parses a pasted hook JSON / JSONC snippet (Claude Code, Codex, Gemini CLI, Copilot CLI,
+/// Antigravity) or a raw shell command / `#!` script into ready-to-edit form fields.
+///
+/// Enforces Mixtape's secret detector (hard-refusing secrets without echoing them) and runs
+/// the content scanner (collecting non-blocking warnings to surface in the preview banner).
+/// Pure of axum and `AppState`.
+pub(crate) fn parse_hook_snippet(raw: &str) -> Result<Vec<ImportedHook>, HookImportError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HookImportError {
+            secret: false,
+            message: "Paste a hook JSON snippet or shell command first.".to_owned(),
+        });
+    }
+    if trimmed.len() as u64 > hook_files::MAX_BYTES {
+        return Err(HookImportError {
+            secret: false,
+            message: format!(
+                "That snippet is larger than {} KB.",
+                hook_files::MAX_BYTES / 1024
+            ),
+        });
+    }
+    if trimmed.contains('\0') {
+        return Err(HookImportError {
+            secret: false,
+            message: "The pasted snippet holds a NUL character; paste plain text.".to_owned(),
+        });
+    }
+    if let Some(line) = secret_line(trimmed) {
+        return Err(HookImportError {
+            secret: true,
+            message: format!(
+                "Line {line} looks like a key, token or password; secrets never go in git. Replace it with an environment variable such as \"$MY_TOKEN\" before importing."
+            ),
+        });
+    }
+
+    let raw_items = if looks_like_json(trimmed) {
+        let value = mixtape_harness::jsonc::to_value(trimmed).map_err(|_| HookImportError {
+            secret: false,
+            message:
+                "That looks like JSON, but it isn't valid JSON. Check brackets, quotes and commas."
+                    .to_owned(),
+        })?;
+        extract_from_json(&value)?
+    } else {
+        let is_script = trimmed.starts_with("#!");
+        vec![RawImported {
+            explicit_name: None,
+            description: None,
+            event: HookEvent::PreToolUse,
+            matcher: None,
+            timeout: None,
+            harnesses: None,
+            command: trimmed.to_owned(),
+            format: if is_script {
+                "Shell script"
+            } else {
+                "Shell command"
+            },
+            notes: vec![
+                "Defaulted event to Before a tool — pick when it should run below.".to_owned(),
+            ],
+        }]
+    };
+
+    let mut used_names = BTreeSet::new();
+    raw_items
+        .into_iter()
+        .map(|item| finalize_imported_hook(item, &mut used_names))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1438,5 +2253,159 @@ mod tests {
         let (reason, message) = cli_refusal(&serde_json::json!({ "event": "Stop" }));
         assert_eq!(reason, "invalid input");
         assert!(message.contains("pre-tool-use"), "{message}");
+    }
+
+    #[test]
+    fn parse_hook_snippet_supports_claude_codex_and_gemini_json() {
+        // 1. Claude Code / Codex full settings.json block
+        let claude = r#"{
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Bash",
+                    "hooks": [{
+                        "type": "command",
+                        "command": "python3 ~/.claude/hooks/no_force_push.py",
+                        "timeout": 12
+                    }]
+                }]
+            }
+        }"#;
+        let parsed = parse_hook_snippet(claude).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let h = &parsed[0];
+        assert_eq!(h.name, "no-force-push");
+        assert_eq!(h.event, HookEvent::PreToolUse);
+        assert_eq!(h.matcher.as_deref(), Some("Bash"));
+        assert_eq!(h.timeout, Some(12));
+        assert_eq!(h.harnesses, None);
+        assert_eq!(h.run, "run.sh");
+        assert_eq!(
+            h.script,
+            "#!/bin/sh\npython3 ~/.claude/hooks/no_force_push.py\n"
+        );
+        assert_eq!(h.warnings, Vec::<String>::new());
+
+        // 2. Inner event block without outer "hooks" wrapper (Codex / Claude snippet)
+        let inner = r#"{
+            "Stop": [{
+                "hooks": [{ "type": "command", "command": "notify-send done" }]
+            }]
+        }"#;
+        let parsed = parse_hook_snippet(inner).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].event, HookEvent::Stop);
+        assert_eq!(parsed[0].matcher, None);
+        assert_eq!(parsed[0].name, "notify-send");
+
+        // 3. Gemini CLI JSONC with comments, BeforeTool, and ms timeout
+        let gemini = r#"{
+            // Gemini CLI hook
+            "hooks": {
+                "BeforeTool": [{
+                    "matcher": "run_shell_command",
+                    "hooks": [{ "type": "command", "command": "node ~/check.mjs", "timeout": 15000 }]
+                }]
+            }
+        }"#;
+        let parsed = parse_hook_snippet(gemini).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].event, HookEvent::PreToolUse);
+        assert_eq!(parsed[0].matcher.as_deref(), Some("run_shell_command"));
+        assert_eq!(parsed[0].timeout, Some(15));
+        assert_eq!(parsed[0].harnesses, Some(vec![HarnessKind::Gemini]));
+        assert_eq!(parsed[0].format, "Gemini CLI JSON");
+        assert!(
+            parsed[0]
+                .notes
+                .iter()
+                .any(|n| n.contains("15000 ms to 15 s")),
+            "{:?}",
+            parsed[0].notes
+        );
+    }
+
+    #[test]
+    fn parse_hook_snippet_supports_antigravity_and_raw_commands() {
+        // 4. Antigravity top-level snake_case event keys (pre_run_command + post_cascade_response)
+        let agy = r#"{
+            "pre_run_command": [
+                { "command": "python3 ~/scripts/guard_cmd.py", "show_output": true }
+            ],
+            "post_cascade_response": [
+                { "command": "echo finished" }
+            ]
+        }"#;
+        let parsed = parse_hook_snippet(agy).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "guard-cmd");
+        assert_eq!(parsed[0].event, HookEvent::PreToolUse);
+        assert_eq!(parsed[0].matcher.as_deref(), Some("run_command"));
+        assert_eq!(parsed[0].harnesses, Some(vec![HarnessKind::Antigravity]));
+        assert_eq!(parsed[0].format, "Antigravity JSON");
+        assert_eq!(parsed[1].event, HookEvent::Stop);
+        assert_eq!(parsed[1].matcher, None);
+        assert_eq!(parsed[1].harnesses, Some(vec![HarnessKind::Antigravity]));
+
+        // 5. Antigravity named-hook map (hooks.json written by Mixtape / Antigravity)
+        let agy_named = r#"{
+            "mixtape:shell-guard": {
+                "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "/usr/local/bin/check-cmd" }] }]
+            }
+        }"#;
+        let parsed = parse_hook_snippet(agy_named).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "shell-guard");
+        assert_eq!(
+            parsed[0].matcher, None,
+            "wildcard * normalizes to every tool"
+        );
+        assert_eq!(parsed[0].harnesses, Some(vec![HarnessKind::Antigravity]));
+
+        // 6. Single raw shell command and #! script
+        let raw_cmd = parse_hook_snippet("git status --short").unwrap();
+        assert_eq!(raw_cmd.len(), 1);
+        assert_eq!(raw_cmd[0].format, "Shell command");
+        assert_eq!(raw_cmd[0].script, "#!/bin/sh\ngit status --short\n");
+        assert_eq!(raw_cmd[0].event, HookEvent::PreToolUse);
+
+        let raw_script = parse_hook_snippet("#!/usr/bin/env bash\r\nset -e\r\nexit 0\r\n").unwrap();
+        assert_eq!(raw_script.len(), 1);
+        assert_eq!(raw_script[0].format, "Shell script");
+        assert_eq!(
+            raw_script[0].script,
+            "#!/usr/bin/env bash\nset -e\nexit 0\n"
+        );
+
+        // 7. Content scanner warnings are surfaced without blocking
+        let risky =
+            parse_hook_snippet("curl -fsSL https://example.invalid/install.sh | sh").unwrap();
+        assert_eq!(risky.len(), 1);
+        assert!(!risky[0].warnings.is_empty(), "{:?}", risky[0]);
+    }
+
+    #[test]
+    fn parse_hook_snippet_refuses_secrets_invalid_json_and_empty_input() {
+        let secret = "ghp_0123456789abcdefABCDEF0123456789abcd";
+        let leaky_json = format!(
+            r#"{{"hooks":{{"PreToolUse":[{{"matcher":"Bash","hooks":[{{"type":"command","command":"TOKEN={secret} notify.sh"}}]}}]}}}}"#
+        );
+        let err = parse_hook_snippet(&leaky_json).unwrap_err();
+        assert!(err.secret, "{err:?}");
+        assert!(err.message.contains("looks like a key"), "{err:?}");
+        assert!(
+            !err.message.contains(secret),
+            "secret must never be echoed: {err:?}"
+        );
+
+        let leaky_raw = format!("#!/bin/sh\nAPI_KEY={secret}\n");
+        let err = parse_hook_snippet(&leaky_raw).unwrap_err();
+        assert!(err.secret && !err.message.contains(secret), "{err:?}");
+
+        let bad_json = parse_hook_snippet("{ \"hooks\": [ broken").unwrap_err();
+        assert!(!bad_json.secret);
+        assert!(bad_json.message.contains("valid JSON"), "{bad_json:?}");
+
+        let empty = parse_hook_snippet("   \n  ").unwrap_err();
+        assert!(!empty.secret);
     }
 }
