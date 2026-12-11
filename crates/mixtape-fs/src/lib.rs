@@ -8,6 +8,7 @@
 pub mod artifact_mirror;
 pub mod artifacts;
 pub mod atomic;
+pub mod board;
 pub mod bring_key;
 mod catalog;
 pub mod change;
