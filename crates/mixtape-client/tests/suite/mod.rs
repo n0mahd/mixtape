@@ -1,5 +1,6 @@
 mod adopt;
 mod artifacts_here;
+mod board;
 mod bring;
 mod builtin_skill;
 mod claude_md;

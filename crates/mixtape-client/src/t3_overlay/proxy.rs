@@ -677,6 +677,9 @@ mod tests {
             "/%77s",
             "/@t3code/desktop-frontend",
             "/__mixtape__/api/status",
+            "/__mixtape__/api/board",
+            "/__mixtape__/api/board/action",
+            "/__mixtape__/api/board/preview/att_1.html",
         ] {
             assert_eq!(
                 validate_proxy_path(p),

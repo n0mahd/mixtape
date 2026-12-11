@@ -15,12 +15,13 @@ pub mod upstream;
 
 use std::future::{Future, IntoFuture as _};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::routing::get;
+use mixtape_core::board::MachineBoardReport;
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
@@ -68,6 +69,16 @@ pub struct OverlayState {
     pub syncing: AtomicBool,
     /// Disables spawning `mxtp run` during tests.
     pub disable_local_sync: bool,
+    /// Optional test override for `~/.t3/userdata` when collecting Live Work Board state or previews.
+    pub t3_userdata_override: Option<PathBuf>,
+    /// Optional test override for the `t3` CLI binary used by `/__mixtape__/api/board/action`.
+    pub board_t3_bin_override: Option<PathBuf>,
+    /// Optional test override for the `sqlite3` CLI binary used by `/__mixtape__/api/board`.
+    pub board_sqlite3_bin_override: Option<PathBuf>,
+    /// Short in-memory TTL for caching `/__mixtape__/api/board` snapshots (2s default).
+    pub board_cache_ttl: Duration,
+    /// Cached Live Work Board snapshot `(collected_instant, report)` to avoid hammering SQLite.
+    pub(crate) board_cache: Mutex<Option<(Instant, MachineBoardReport)>>,
     /// Broadcast channel closed/sent on shutdown so open SSE streams end cleanly.
     pub shutdown_tx: broadcast::Sender<()>,
 }
@@ -113,6 +124,11 @@ impl OverlayState {
             desktop_open_override: None,
             syncing: AtomicBool::new(false),
             disable_local_sync: false,
+            t3_userdata_override: None,
+            board_t3_bin_override: None,
+            board_sqlite3_bin_override: None,
+            board_cache_ttl: Duration::from_secs(2),
+            board_cache: Mutex::new(None),
             shutdown_tx,
         })
     }

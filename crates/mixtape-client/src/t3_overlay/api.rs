@@ -39,27 +39,39 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use mixtape_core::board::{BoardAction, is_valid_attachment_id};
 use mixtape_core::distribution::is_benign_requires_skip;
 use mixtape_core::kernel::HarnessKind;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
+use crate::board::{
+    ActionError, ActionRunnerConfig, BoardCollectorConfig, DEFAULT_ACTION_TIMEOUT,
+    DEFAULT_SQLITE_TIMEOUT, attachments_dir, collect_machine_board, default_t3_userdata_dir,
+    execute_board_action,
+};
 use crate::config::{Config, State as ClientState};
 use crate::{daemon, gateway, last, mcp_proxy};
 
 use super::{DesktopOpenConfig, OverlayState};
 
 const MCP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Maximum JSON request body accepted by `POST /__mixtape__/api/board/action` (32 KiB).
+pub const MAX_BOARD_ACTION_BODY_BYTES: usize = 32 * 1024;
+/// Strict sandbox CSP applied to every `/__mixtape__/api/board/preview/{file}` response.
+/// Never includes `allow-same-origin`.
+pub const BOARD_PREVIEW_CSP: &str = "sandbox allow-scripts allow-forms; frame-ancestors 'self' t3code://app t3code-dev://app http://127.0.0.1:* http://localhost:*";
 
 /// Exact Origin sent by T3 Code's Electron custom protocol (`t3code://app`).
 pub const T3_DESKTOP_ORIGIN: &str = "t3code://app";
@@ -106,6 +118,12 @@ pub(crate) fn router(state: Arc<OverlayState>) -> Router {
         )
         .route("/sync", post(trigger_sync))
         .route("/open-hub", post(open_hub))
+        .route("/board", get(get_board))
+        .route(
+            "/board/action",
+            post(post_board_action).layer(DefaultBodyLimit::max(MAX_BOARD_ACTION_BODY_BYTES)),
+        )
+        .route("/board/preview/{file}", get(get_board_preview))
         .fallback(api_not_found)
         .with_state(Arc::clone(&state));
 
@@ -281,7 +299,9 @@ fn apply_cors(headers: &mut HeaderMap, origin: Option<&str>) {
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
     }
     headers.insert(header::VARY, HeaderValue::from_static("Origin"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -1743,6 +1763,170 @@ async fn open_hub(
         "url": url,
     }))
     .into_response()
+}
+
+fn resolve_board_userdata_dir(state: &OverlayState) -> PathBuf {
+    state
+        .t3_userdata_override
+        .clone()
+        .unwrap_or_else(|| default_t3_userdata_dir(&state.paths.home))
+}
+
+/// `GET /__mixtape__/api/board`: returns this machine's sanitized, validated Live Work Board
+/// snapshot, cached briefly in memory (`state.board_cache_ttl`, 2s default) so rapid UI clicks
+/// do not repeatedly invoke `sqlite3`.
+async fn get_board(State(state): State<Arc<OverlayState>>) -> Response {
+    if !state.board_cache_ttl.is_zero()
+        && let Ok(guard) = state.board_cache.lock()
+        && let Some((ts, cached)) = guard.as_ref()
+        && ts.elapsed() < state.board_cache_ttl
+    {
+        return Json(cached.clone()).into_response();
+    }
+
+    let machine_name = Config::load(&state.paths.config)
+        .ok()
+        .map(|c| c.machine)
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| "This machine".to_owned());
+    let mut cfg = BoardCollectorConfig::for_home(&state.paths.home, &machine_name);
+    cfg.t3_userdata_dir = resolve_board_userdata_dir(&state);
+    cfg.sqlite3_bin = state.board_sqlite3_bin_override.clone();
+    cfg.sqlite_timeout = DEFAULT_SQLITE_TIMEOUT;
+
+    let collected = tokio::task::spawn_blocking(move || collect_machine_board(&cfg)).await;
+    match collected {
+        Ok(Ok(report)) => {
+            if !state.board_cache_ttl.is_zero()
+                && let Ok(mut guard) = state.board_cache.lock()
+            {
+                *guard = Some((Instant::now(), report.clone()));
+            }
+            Json(report).into_response()
+        }
+        Ok(Err(err)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Board collector task failed.",
+        ),
+    }
+}
+
+/// `POST /__mixtape__/api/board/action`: validates an allowlisted [`BoardAction`] (body capped
+/// at 32 KiB), executes it via the local `t3` CLI runner on `spawn_blocking`, invalidates the
+/// short board cache, and returns the sanitized [`mixtape_core::board::BoardActionResult`].
+async fn post_board_action(State(state): State<Arc<OverlayState>>, body: Bytes) -> Response {
+    if body.len() > MAX_BOARD_ACTION_BODY_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Board action payload exceeds 32 KiB limit.",
+        );
+    }
+    let action: BoardAction = match serde_json::from_slice(&body) {
+        Ok(a) => a,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid board action: {e}"),
+            );
+        }
+    };
+    if let Err(e) = action.validate() {
+        return json_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+
+    let mut runner_cfg = ActionRunnerConfig::for_home(&state.paths.home);
+    runner_cfg.t3_bin = state.board_t3_bin_override.clone();
+    runner_cfg.timeout = DEFAULT_ACTION_TIMEOUT;
+    let action_id = format!("local-{}", uuid::Uuid::new_v4());
+
+    let outcome =
+        tokio::task::spawn_blocking(move || execute_board_action(&runner_cfg, &action_id, &action))
+            .await;
+
+    if let Ok(mut guard) = state.board_cache.lock() {
+        *guard = None;
+    }
+
+    match outcome {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(ActionError::Validation(e))) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Ok(Err(ActionError::Unavailable(msg))) => json_error(StatusCode::SERVICE_UNAVAILABLE, msg),
+        Ok(Err(ActionError::Execution(msg))) => json_error(StatusCode::BAD_GATEWAY, msg),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Board action task failed.",
+        ),
+    }
+}
+
+/// Strictly parses `<attachment_id>.<ext>` for `/__mixtape__/api/board/preview/{file}` and
+/// returns `(attachment_id, ext, exact_content_type)`.
+fn parse_preview_filename(file: &str) -> Option<(&str, &str, &'static str)> {
+    let (stem, ext) = file.split_once('.')?;
+    if ext.contains('.') || !is_valid_attachment_id(stem) {
+        return None;
+    }
+    let content_type = match ext {
+        "html" => "text/html; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => return None,
+    };
+    Some((stem, ext, content_type))
+}
+
+/// `GET /__mixtape__/api/board/preview/{file}`: serves a validated local T3 preview attachment
+/// (`html`, `png`, `jpg`, `jpeg`, `webp`) directly from a TOCTOU-free `O_NOFOLLOW | O_NONBLOCK`
+/// descriptor with strict sandbox CSP headers (never `allow-same-origin`).
+async fn get_board_preview(
+    State(state): State<Arc<OverlayState>>,
+    AxumPath(file): AxumPath<String>,
+) -> Response {
+    let Some((stem, ext, content_type)) = parse_preview_filename(&file) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid preview filename.");
+    };
+    let stem = stem.to_owned();
+    let ext = ext.to_owned();
+    let dir = attachments_dir(&resolve_board_userdata_dir(&state));
+
+    let read = tokio::task::spawn_blocking(move || {
+        mixtape_fs::board::read_attachment_bytes(&dir, &stem, &ext)
+    })
+    .await;
+
+    let bytes = match read {
+        Ok(Some(b)) => b,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "Preview attachment not found."),
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to read preview attachment.",
+            );
+        }
+    };
+
+    let mut res = (StatusCode::OK, bytes).into_response();
+    let headers = res.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(BOARD_PREVIEW_CSP),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    res
 }
 
 #[cfg(test)]

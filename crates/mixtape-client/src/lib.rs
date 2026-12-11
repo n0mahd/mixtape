@@ -13,6 +13,7 @@
 
 pub mod apply;
 pub mod artifacts;
+pub mod board;
 pub mod bring;
 pub mod builtin;
 pub mod builtin_artifacts;
