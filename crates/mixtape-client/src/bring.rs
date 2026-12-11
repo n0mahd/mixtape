@@ -116,13 +116,28 @@ pub(crate) fn hook_proposal_parts(
     machine: Result<&str, &str>,
     hook: &outside::OutsideHook,
 ) -> Result<(String, Vec<File>, String), String> {
+    hook_proposal_parts_with_override(machine, hook, false)
+}
+
+/// Like [`hook_proposal_parts`], with explicit opt-in (`allow_tool = true`) to stage
+/// `HookOwner::Tool` hooks while still enforcing every hard block and secret check.
+pub(crate) fn hook_proposal_parts_with_override(
+    machine: Result<&str, &str>,
+    hook: &outside::OutsideHook,
+    allow_tool: bool,
+) -> Result<(String, Vec<File>, String), String> {
     if hook.kept || matches!(hook.owner, HookOwner::Mixtape(_)) {
         return Err(GONE.to_owned());
     }
-    if let Some(why) = hook.blocked() {
+    let blocked = if allow_tool {
+        hook.hard_blocked()
+    } else {
+        hook.blocked()
+    };
+    if let Some(why) = blocked {
         return Err(format!("{why}, so it can't be brought in."));
     }
-    if hook.owner != HookOwner::Owner {
+    if !allow_tool && hook.owner != HookOwner::Owner {
         return Err(GONE.to_owned());
     }
     if command_holds_secret(&hook.command) {

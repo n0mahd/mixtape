@@ -180,9 +180,43 @@ pub struct OutsideHookSummary {
     /// Suggested Mixtape hook slug (e.g. `claude-pre-tool-use`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
-    /// Why this hook cannot be brought in automatically, or `None` when importable.
+    /// Timeout in seconds from the harness's config, if set. Absent from older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    /// Advisory external-tool provenance (e.g. `"omarchy"`, `"Herdr"`, `"a tool"`) when the
+    /// hook appears to have been added by a tool. Absent for owner hooks or older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_owner: Option<String>,
+    /// Hard reason this hook cannot be brought in (secret, unsupported event/harness, project
+    /// hook), or `None` when importable. Older clients may also put `"Added by <tool>"` here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
+}
+
+impl OutsideHookSummary {
+    /// Advisory tool provenance, supporting both `tool_owner` (newer clients) and legacy
+    /// `blocked: "Added by <tool>"` from older clients.
+    #[must_use]
+    pub fn effective_tool_owner(&self) -> Option<&str> {
+        if let Some(t) = self.tool_owner.as_deref().filter(|t| !t.is_empty()) {
+            return Some(t);
+        }
+        self.blocked
+            .as_deref()
+            .and_then(|b| b.strip_prefix("Added by "))
+            .filter(|t| !t.is_empty())
+    }
+
+    /// Hard block reason, excluding legacy advisory `"Added by <tool>"` entries sent by older
+    /// clients that didn't populate `tool_owner`.
+    #[must_use]
+    pub fn effective_hard_blocked(&self) -> Option<&str> {
+        let b = self.blocked.as_deref().filter(|b| !b.is_empty())?;
+        if self.tool_owner.is_none() && b.starts_with("Added by ") {
+            return None;
+        }
+        Some(b)
+    }
 }
 
 fn clean_bounded(text: &str, max_chars: usize) -> String {
@@ -267,6 +301,11 @@ pub fn sanitize_outside_hook(item: OutsideHookSummary) -> OutsideHookSummary {
         command: redact_hook_command(&item.command),
         config: clean_bounded(&item.config, MAX_OUTSIDE_HOOK_FIELD_CHARS),
         name: clean_bounded(&item.name, 120),
+        timeout: item.timeout.filter(|&t| t > 0 && u32::try_from(t).is_ok()),
+        tool_owner: item
+            .tool_owner
+            .map(|t| clean_bounded(&t, 80))
+            .filter(|t| !t.is_empty()),
         blocked: item
             .blocked
             .map(|b| clean_bounded(&b, MAX_OUTSIDE_HOOK_FIELD_CHARS))
@@ -911,14 +950,29 @@ mod tests {
             command: "~/.claude/hooks/guard.sh".to_owned(),
             config: "~/.claude/settings.json".to_owned(),
             name: "guard".to_owned(),
+            timeout: Some(15),
+            tool_owner: Some("omarchy".to_owned()),
             blocked: None,
         });
         let val = serde_json::to_value(&with_hook).unwrap();
         assert_eq!(val["hooks_outside"][0]["event"], "PreToolUse");
+        assert_eq!(val["hooks_outside"][0]["timeout"], 15);
+        assert_eq!(val["hooks_outside"][0]["tool_owner"], "omarchy");
         assert_eq!(
             serde_json::from_value::<HarnessReport>(val).unwrap(),
             with_hook
         );
+
+        // Legacy reports without timeout / tool_owner still deserialize, and legacy
+        // `blocked: "Added by ..."` is recognised as advisory tool provenance.
+        let legacy: OutsideHookSummary = serde_json::from_str(
+            r#"{"key":"hook:~/.claude/settings.json#1","event":"PreToolUse","command":"/home/u/.local/bin/guard","config":"~/.claude/settings.json","name":"guard","blocked":"Added by a tool"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.timeout, None);
+        assert_eq!(legacy.tool_owner, None);
+        assert_eq!(legacy.effective_tool_owner(), Some("a tool"));
+        assert_eq!(legacy.effective_hard_blocked(), None);
     }
 
     #[test]

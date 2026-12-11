@@ -183,7 +183,21 @@ pub fn found(paths: &Paths, state: &State) -> Vec<OutsideHook> {
 /// # Errors
 /// Why the hook cannot be proposed (blocked, contains a secret, or breaks a proposal rule).
 pub fn proposal_for(machine: &str, hook: &OutsideHook) -> Result<NewProposal, String> {
-    let (name, files, found) = bring::hook_proposal_parts(Ok(machine), hook)?;
+    proposal_for_with_override(machine, hook, false)
+}
+
+/// Like [`proposal_for`], with explicit `allow_tool` opt-in for `HookOwner::Tool` hooks.
+///
+/// # Errors
+/// Why the hook cannot be proposed (hard-blocked, tool-owned without `allow_tool`, contains
+/// a secret, or breaks a proposal rule).
+pub fn proposal_for_with_override(
+    machine: &str,
+    hook: &OutsideHook,
+    allow_tool: bool,
+) -> Result<NewProposal, String> {
+    let (name, files, found) =
+        bring::hook_proposal_parts_with_override(Ok(machine), hook, allow_tool)?;
     let k = key(&hook.key, &name, &files);
     let sizes: Vec<usize> = files
         .iter()
@@ -293,15 +307,18 @@ pub fn queue_new(paths: &Paths, config: &Config, state: &State, now: u64) -> Ret
 
 const PROPOSE_USAGE: &str = "\
 usage:
-  mxtp hooks propose [--json]                      list local outside hooks on this machine
-  mxtp hooks propose <key|name> [--dry-run] [--json]
+  mxtp hooks propose [--allow-tool] [--json]       list local outside hooks on this machine
+  mxtp hooks propose <key|name> [--allow-tool] [--dry-run] [--json]
                                                    stage one local outside hook as a proposal on the hub
-  mxtp hooks propose --all [--dry-run] [--json]    stage every importable local outside hook on the hub";
+  mxtp hooks propose --all [--allow-tool] [--dry-run] [--json]
+                                                   stage every importable local outside hook on the hub";
 
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct ProposeArgs {
     target: Option<String>,
     all: bool,
+    allow_tool: bool,
     dry_run: bool,
     json: bool,
 }
@@ -318,6 +335,7 @@ impl ProposeAction {
         for &arg in raw {
             match arg {
                 "--all" => out.all = true,
+                "--allow-tool" => out.allow_tool = true,
                 "--dry-run" => out.dry_run = true,
                 "--json" => out.json = true,
                 "-h" | "--help" => return Ok(Self::Help),
@@ -424,7 +442,7 @@ where
         let mut items = Vec::with_capacity(hooks.len());
         for h in &hooks {
             let masked = redact_hook_command(&h.command);
-            let prep = proposal_for(&config.machine, h);
+            let prep = proposal_for_with_override(&config.machine, h, args.allow_tool);
             let (importable, blocked, already_proposed, proposal_key) = match prep {
                 Ok(p) => {
                     let sent = ledger.contains(&p.key);
@@ -440,6 +458,7 @@ where
                 "matcher": h.matcher,
                 "config": h.config,
                 "command": masked,
+                "tool_owner": h.tool_owner(),
                 "importable": importable,
                 "blocked": blocked,
                 "already_proposed": already_proposed,
@@ -516,7 +535,7 @@ where
     let mut ledger_changed = false;
 
     for hook in selected {
-        let proposal = match proposal_for(&config.machine, hook) {
+        let proposal = match proposal_for_with_override(&config.machine, hook, args.allow_tool) {
             Ok(p) => p,
             Err(why) => {
                 if args.target.is_some() {
@@ -661,10 +680,11 @@ mod tests {
         assert_eq!(one.target.as_deref(), Some("guard"));
         assert!(one.dry_run && one.json && !one.all);
 
-        let ProposeAction::Run(all) = ProposeAction::parse(&["--all"]).unwrap() else {
+        let ProposeAction::Run(all) = ProposeAction::parse(&["--all", "--allow-tool"]).unwrap()
+        else {
             panic!("expected Run");
         };
-        assert!(all.all && all.target.is_none());
+        assert!(all.all && all.allow_tool && all.target.is_none());
 
         assert!(matches!(
             ProposeAction::parse(&["--help"]).unwrap(),

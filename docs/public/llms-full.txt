@@ -1049,6 +1049,7 @@ Because hooks execute shell scripts on every paired machine, AI agents can never
   - **Approve Paused** *(passkey-confirmed)*: commits `hook.toml` with `enabled = false` and `run.sh` (`0755`) so the hook stays paused until you enable it on **Hooks**.
   - **Reject**: declines the proposal and wipes its staged files without touching git.
 - **No self-approval or CLI bypass:** neither agents (`bring_in`) nor CLI tokens (`mxtp proposals approve`) can approve a hook proposal — approval always requires your passkey confirmation in the hub browser or Mixtape Desktop. Calling `bring_in` on a hub-local `hook:*` or `hook-script:*` item follows the same gate, staging a non-executable `Kind::Hook` proposal (`status: "pending_owner_review"`) at `/hooks#hook-proposals` instead of committing live hooks directly.
+- **Outside Mixtape (local & remote):** `/hooks#outside` lists outside hooks discovered on the hub machine alongside outside hooks reported by other paired machines. User scripts in `~/.local/bin/*` are recognized as owner hooks; hooks installed by external tools (for example under `~/.local/share/<tool>/`) wear a calm neutral `Added by <tool>` pill rather than a red error flag and stay out of automatic return and bulk **Import all**, while still letting you import a copy explicitly from the UI or with `--allow-tool`. On remote machine rows, signed-in owners see **Review proposal** when a matching pending proposal with carried script is already waiting, or direct passkey-confirmed **Import** (with inline **Name** and **Only on `<machine>`** checked by default) and **Leave it outside**; signed-out visitors see **Sign in to import**. Commands that were shortened (`…`) or redacted (`[redacted]`) stay disabled for direct Hub import and point to `mxtp hooks propose` on that machine or **New hook**.
 - **From the CLI:**
 
 ```sh
@@ -1056,7 +1057,8 @@ mxtp hooks list --json
 mxtp hooks show block-force-push
 mxtp hooks disable block-force-push [--project P]
 mxtp hooks enable block-force-push [--project P]
-mxtp hooks import --all
+mxtp hooks import [key | --all] [--allow-tool] [--json]
+mxtp hooks propose [key | --all] [--allow-tool] [--dry-run] [--json]
 mxtp hooks remove block-force-push
 ```
 
@@ -2130,7 +2132,7 @@ These commands operate on the local machine using `~/.config/mixtape/client.toml
 | `mxtp themes remove <herdr-desktop\|t3>` | Switch Herdr Desktop back to `main` first and remove Mixtape's Look, mod, layout state, and theme files (or remove T3 Code's `mixtape.json` while leaving user-customized legacy split files untouched), clearing Mixtape theme and layout settings. |
 | `mxtp dream status` | Show Memory Dreaming policy, assigned machine and agent, local sessions since the last dream, due state, and latest run summary. |
 | `mxtp dream run [--light \| --deep] [--agent <agent>] [--dry-run]` | Run one Memory Dreaming pass with an allowlisted headless agent (`claude-code`, `codex`, `opencode`, `antigravity`, `gemini`, `pi`), auto-selecting Light vs. Deep unless overridden, and post a secret-masked report to the hub. |
-| `mxtp hooks propose [key \| --all] [--dry-run] [--json]` | List local outside hooks on this paired machine or stage one (`<key>` / `<name>`) or all importable, secret-clean local outside hooks as non-executable proposals on the hub (`POST /api/proposals`) and print the hub review URL (`/hooks#hook-proposals`). |
+| `mxtp hooks propose [key \| --all] [--allow-tool] [--dry-run] [--json]` | List local outside hooks on this paired machine or stage one (`<key>` / `<name>`) or all importable, secret-clean local outside hooks as non-executable proposals on the hub (`POST /api/proposals`) and print the hub review URL (`/hooks#hook-proposals`). Pass `--allow-tool` to opt in to proposing tool-owned hooks. |
 | `mxtp sandbox-paths` | Print `ReadWritePaths=` lines needed by `mxtp.service` for `project_roots` or `memory_store` paths outside `$HOME`. |
 | `mxtp --version` | Print the installed `mxtp` version. |
 
@@ -2200,12 +2202,12 @@ mxtp hooks list [--json]
 mxtp hooks show <name> [--project P] [--json]
 mxtp hooks enable <name> [--project P]
 mxtp hooks disable <name> [--project P]
-mxtp hooks import [name | --all]
-mxtp hooks propose [key | --all] [--dry-run] [--json]
+mxtp hooks import [key | --all] [--allow-tool] [--json]
+mxtp hooks propose [key | --all] [--allow-tool] [--dry-run] [--json]
 mxtp hooks remove <name> [--project P]
 ```
 
-`mxtp hooks propose` runs locally on any paired machine using its machine token (`client.toml`, no CLI token required): without arguments it lists local outside hooks (secret-masked); with a hook key/name or `--all` it stages secret-clean hooks as proposals on the hub and prints `/hooks#hook-proposals` for passkey-guarded approval.
+`mxtp hooks import` imports hub-local outside hooks (add `--allow-tool` to include tool-owned hooks; importing remote machine hooks directly requires passkey confirmation on `/hooks#outside`). `mxtp hooks propose` runs locally on any paired machine using its machine token (`client.toml`, no CLI token required): without arguments it lists local outside hooks (secret-masked); with a hook key/name or `--all` (and optional `--allow-tool` for tool-owned hooks) it stages secret-clean hooks as proposals on the hub and prints `/hooks#hook-proposals` for passkey-guarded approval.
 
 ### MCP servers & secrets (`mxtp mcp`)
 

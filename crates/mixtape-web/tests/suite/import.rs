@@ -768,6 +768,8 @@ fn hub_with_remote_outside_hooks() -> Hub {
                         command: cmd.to_owned(),
                         config: "~/.claude/settings.json".to_owned(),
                         name: id.to_owned(),
+                        timeout: None,
+                        tool_owner: None,
                         blocked: None,
                     };
                 writer
@@ -1018,4 +1020,671 @@ async fn agent_and_tool_skills_fold_mixtape_builtins_and_use_calm_provenance_tag
         "{search_tag}"
     );
     assert!(search_tag.contains(">omarchy-theme<"), "{search_tag}");
+}
+
+async fn mint_confirm_grant(hub: &Hub, action: &str) -> String {
+    use tower::ServiceExt;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/auth/confirm/start")
+        .header("tailscale-user-login", LOGIN)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &hub.cookie)
+        .header("X-Mixtape-CSRF", &hub.csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({ "action": action }).to_string(),
+        ))
+        .unwrap();
+    let res = hub.app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let body = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    serde_json::from_str::<serde_json::Value>(&body).unwrap()["grant"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn remote_hook_direct_import_passkey_gate_tool_override_and_leave_outside() {
+    use mixtape_core::distribution::{HarnessReport, OutsideHookSummary, Report};
+    use mixtape_web::clients::Build;
+    use std::os::unix::fs::PermissionsExt;
+    use tower::ServiceExt;
+
+    let truncated_cmd = format!("echo {}", "a".repeat(260));
+    let inner = TestHub::builder()
+        .origin(ORIGIN)
+        .machine("hub")
+        .project("shop", &[("AGENTS.md", "# Shop\n")])
+        .build_with(
+            |writer, _| {
+                let remote = writer.clients.pair("workstation", "demo", None).unwrap();
+                writer
+                    .clients
+                    .record(
+                        &remote.id,
+                        Some(Report {
+                            release: Some(1),
+                            at: 1_700_000_000,
+                            harnesses: vec![HarnessReport {
+                                kind: HarnessKind::ClaudeCode,
+                                present: true,
+                                skills_from_mixtape: 0,
+                                skills_outside: 0,
+                                broken: 0,
+                                instructions: "linked".to_owned(),
+                                hooks_managed: 0,
+                                hooks_outside: vec![
+                                    OutsideHookSummary {
+                                        key: "hook:~/.claude/settings.json#111111111111".to_owned(),
+                                        event: "PreToolUse".to_owned(),
+                                        matcher: Some("Bash".to_owned()),
+                                        command: "/home/demo/.local/bin/agent-signal-guard"
+                                            .to_owned(),
+                                        config: "~/.claude/settings.json".to_owned(),
+                                        name: "agent-signal-guard".to_owned(),
+                                        timeout: Some(15),
+                                        tool_owner: None,
+                                        blocked: None,
+                                    },
+                                    // Tool-owned hook reported via `tool_owner`
+                                    OutsideHookSummary {
+                                        key: "hook:~/.claude/settings.json#222222222222".to_owned(),
+                                        event: "Stop".to_owned(),
+                                        matcher: None,
+                                        command: "/home/demo/.local/share/omarchy/hook.sh"
+                                            .to_owned(),
+                                        config: "~/.claude/settings.json".to_owned(),
+                                        name: "omarchy-hook".to_owned(),
+                                        timeout: Some(20),
+                                        tool_owner: Some("omarchy".to_owned()),
+                                        blocked: None,
+                                    },
+                                    OutsideHookSummary {
+                                        key: "hook:~/.claude/settings.local.json#333333333333"
+                                            .to_owned(),
+                                        event: "PostToolUse".to_owned(),
+                                        matcher: Some("Edit".to_owned()),
+                                        command: "/home/demo/.local/bin/post-check".to_owned(),
+                                        config: "~/.claude/settings.local.json".to_owned(),
+                                        name: "post-check".to_owned(),
+                                        timeout: None,
+                                        tool_owner: None,
+                                        blocked: None,
+                                    },
+                                    OutsideHookSummary {
+                                        key: "hook:~/.claude/settings.json#444444444444".to_owned(),
+                                        event: "PreToolUse".to_owned(),
+                                        matcher: Some("Bash".to_owned()),
+                                        command: truncated_cmd.clone(),
+                                        config: "~/.claude/settings.json".to_owned(),
+                                        name: "too-long".to_owned(),
+                                        timeout: None,
+                                        tool_owner: None,
+                                        blocked: None,
+                                    },
+                                    OutsideHookSummary {
+                                        key: "hook:~/.claude/settings.json#555555555555".to_owned(),
+                                        event: "PreToolUse".to_owned(),
+                                        matcher: Some("Bash".to_owned()),
+                                        command: "my-tool --api-key secretvalue12345".to_owned(),
+                                        config: "~/.claude/settings.json".to_owned(),
+                                        name: "leaky-hook".to_owned(),
+                                        timeout: None,
+                                        tool_owner: None,
+                                        blocked: None,
+                                    },
+                                ],
+                                agents_from_mixtape: 0,
+                                mcp_from_mixtape: 0,
+                                mcp_servers: Vec::new(),
+                                mcp_by_hand: Vec::new(),
+                            }],
+                            ..Default::default()
+                        }),
+                        &Build::default(),
+                    )
+                    .unwrap();
+            },
+            |s| s,
+        );
+    let shop = inner.home.join("Projects/shop");
+    let hub = Hub { inner, shop };
+
+    // Signed-out GET /hooks renders Sign in to import on remote outside hooks (including tool-owned),
+    // and calm neutral badge (no red .row-flag) on tool-owned hooks.
+    let signed_out_res = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/hooks")
+                .header("tailscale-user-login", LOGIN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signed_out_res.status(), StatusCode::OK);
+    let signed_out_html = String::from_utf8(
+        axum::body::to_bytes(signed_out_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        signed_out_html.contains(r#"href="/signin?next=/hooks%23outside">Sign in to import</a>"#),
+        "signed-out remote hooks must offer Sign in to import: {signed_out_html}"
+    );
+    assert!(
+        signed_out_html.contains(r#"<span class="badge badge-muted">Added by omarchy</span>"#),
+        "tool-owned remote hook must use calm neutral pill: {signed_out_html}"
+    );
+    assert!(
+        !signed_out_html.contains(r#"<span class="row-flag">Added by omarchy</span>"#),
+        "tool-owned remote hook must never render red .row-flag"
+    );
+
+    // Signed-in GET /hooks renders inline Name, Only on workstation checkbox, Import (data-confirm),
+    // Leave it outside, and helpful guidance for truncated/redacted hooks.
+    let hooks_html = get(&hub, "/hooks").await;
+    assert!(hooks_html.contains(r#"action="/import/remote-hook""#));
+    assert!(hooks_html.contains(r#"data-confirm="import_remote_hook""#));
+    assert!(hooks_html.contains("Only on workstation"));
+    assert!(hooks_html.contains("Leave it outside"));
+    assert!(hooks_html.contains("Command was shortened or contains a secret"));
+
+    // 1. Missing passkey grant is refused.
+    let (status, _, body) = post(
+        &hub,
+        "/import/remote-hook",
+        &[
+            ("machine", "workstation"),
+            ("harness", "claude-code"),
+            ("key", "hook:~/.claude/settings.json#111111111111"),
+            ("name", "agent-signal-guard"),
+            ("has_machine_only", "1"),
+            ("machine_only", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("fresh passkey tap"), "{body}");
+
+    // 2. Forged/unknown key is refused even with a valid grant.
+    let g_forged = mint_confirm_grant(&hub, "import_remote_hook").await;
+    let (status, _, body) = post(
+        &hub,
+        "/import/remote-hook",
+        &[
+            ("grant", &g_forged),
+            ("machine", "workstation"),
+            ("harness", "claude-code"),
+            ("key", "hook:~/.claude/settings.json#deadbeef0000"),
+            ("name", "forged"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // 3. Truncated and [redacted] commands are refused even with a valid grant.
+    for (bad_key, bad_name) in [
+        ("hook:~/.claude/settings.json#444444444444", "too-long"),
+        ("hook:~/.claude/settings.json#555555555555", "leaky-hook"),
+    ] {
+        let g = mint_confirm_grant(&hub, "import_remote_hook").await;
+        let (status, _, body) = post(
+            &hub,
+            "/import/remote-hook",
+            &[
+                ("grant", &g),
+                ("machine", "workstation"),
+                ("harness", "claude-code"),
+                ("key", bad_key),
+                ("name", bad_name),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{bad_name}: {body}");
+    }
+
+    // 4. Valid grant imports agent-signal-guard with machines = ["workstation"], timeout = 15,
+    // replaces = "/home/demo/.local/bin/agent-signal-guard", and 0755 run.sh.
+    let g1 = mint_confirm_grant(&hub, "import_remote_hook").await;
+    let (status, location, body) = post(
+        &hub,
+        "/import/remote-hook",
+        &[
+            ("grant", &g1),
+            ("machine", "workstation"),
+            ("harness", "claude-code"),
+            ("key", "hook:~/.claude/settings.json#111111111111"),
+            ("name", "agent-signal-guard"),
+            ("has_machine_only", "1"),
+            ("machine_only", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(location.starts_with("/hooks?done=hook"), "{location}");
+
+    // Grant is single-use: reusing g1 is refused.
+    let (status, _, _) = post(
+        &hub,
+        "/import/remote-hook",
+        &[
+            ("grant", &g1),
+            ("machine", "workstation"),
+            ("harness", "claude-code"),
+            ("key", "hook:~/.claude/settings.json#222222222222"),
+            ("name", "omarchy-hook"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let toml_text =
+        fs::read_to_string(hub.knowledge.join("hooks/agent-signal-guard/hook.toml")).unwrap();
+    assert!(
+        toml_text.contains(r#"event = "pre-tool-use""#),
+        "{toml_text}"
+    );
+    assert!(toml_text.contains(r#"matcher = "Bash""#), "{toml_text}");
+    assert!(toml_text.contains("timeout = 15"), "{toml_text}");
+    assert!(
+        toml_text.contains(r#"harnesses = ["claude-code"]"#),
+        "{toml_text}"
+    );
+    assert!(
+        toml_text.contains(r#"machines = ["workstation"]"#),
+        "{toml_text}"
+    );
+    assert!(
+        toml_text.contains(r#"replaces = "/home/demo/.local/bin/agent-signal-guard""#),
+        "{toml_text}"
+    );
+    let run_path = hub.knowledge.join("hooks/agent-signal-guard/run.sh");
+    let run_text = fs::read_to_string(&run_path).unwrap();
+    assert!(run_text.contains("/home/demo/.local/bin/agent-signal-guard"));
+    assert_eq!(
+        fs::metadata(&run_path).unwrap().permissions().mode() & 0o111,
+        0o111
+    );
+
+    // Imported remote hook disappears immediately from /hooks#outside!
+    let after_import = get(&hub, "/hooks").await;
+    let outside_section = &after_import[after_import.find(r#"id="outside""#).unwrap()..];
+    assert!(
+        !outside_section.contains("agent-signal-guard"),
+        "imported remote hook must leave Outside Mixtape immediately: {outside_section}"
+    );
+
+    // 5. Importing tool-owned remote hook with Only on unticked (all machines) omits `machines`.
+    let g2 = mint_confirm_grant(&hub, "import_remote_hook").await;
+    let (status, location, body) = post(
+        &hub,
+        "/import/remote-hook",
+        &[
+            ("grant", &g2),
+            ("machine", "workstation"),
+            ("harness", "claude-code"),
+            ("key", "hook:~/.claude/settings.json#222222222222"),
+            ("name", "omarchy-hook"),
+            ("has_machine_only", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(location.starts_with("/hooks?done=hook"), "{location}");
+    let toml2 = fs::read_to_string(hub.knowledge.join("hooks/omarchy-hook/hook.toml")).unwrap();
+    assert!(
+        !toml2.contains("machines ="),
+        "unticking Only on must omit machines: {toml2}"
+    );
+    assert!(toml2.contains("timeout = 20"), "{toml2}");
+
+    // 6. Manual-cleanup config (`~/.claude/settings.local.json`) omits `replaces` and redirects done=hook-manual.
+    let g3 = mint_confirm_grant(&hub, "import_remote_hook").await;
+    let (status, location, body) = post(
+        &hub,
+        "/import/remote-hook",
+        &[
+            ("grant", &g3),
+            ("machine", "workstation"),
+            ("harness", "claude-code"),
+            ("key", "hook:~/.claude/settings.local.json#333333333333"),
+            ("name", "post-check"),
+            ("has_machine_only", "1"),
+            ("machine_only", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(
+        location.starts_with("/hooks?done=hook-manual"),
+        "{location}"
+    );
+    let toml3 = fs::read_to_string(hub.knowledge.join("hooks/post-check/hook.toml")).unwrap();
+    assert!(!toml3.contains("replaces ="), "{toml3}");
+
+    // 7. Leave it outside on a remote hook key records it in [keep] and hides it immediately.
+    let (status, location, body) = post(
+        &hub,
+        "/import/keep",
+        &[("key", "hook:~/.claude/settings.json#444444444444")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(location.starts_with("/hooks?done=kept"), "{location}");
+    let placements = fs::read_to_string(hub.knowledge.join("mixtape/placements.toml")).unwrap();
+    assert!(placements.contains("hook:~/.claude/settings.json#444444444444"));
+    let after_keep = get(&hub, "/hooks").await;
+    let outside_after_keep = &after_keep[after_keep.find(r#"id="outside""#).unwrap()..];
+    assert!(
+        !outside_after_keep.contains("too-long"),
+        "{outside_after_keep}"
+    );
+}
+
+#[tokio::test]
+async fn local_tool_owned_hook_renders_calm_pill_and_imports_with_allow_tool() {
+    let hub = hub();
+    let tool_script = hub.home.join(".local/share/omarchy/hook.sh");
+    write(&tool_script, "#!/bin/sh\necho from-omarchy\n");
+    write(
+        &hub.home.join(".claude/settings.json"),
+        &serde_json::json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Bash",
+                    "hooks": [{
+                        "type": "command",
+                        "command": tool_script.display().to_string(),
+                        "timeout": 10
+                    }]
+                }]
+            }
+        })
+        .to_string(),
+    );
+
+    let hooks_html = get(&hub, "/hooks").await;
+    assert!(
+        hooks_html.contains(r#"<span class="badge badge-muted">Added by omarchy</span>"#),
+        "{hooks_html}"
+    );
+    assert!(
+        !hooks_html.contains(r#"<span class="row-flag">Added by omarchy</span>"#),
+        "tool-owned local hook must not use red .row-flag"
+    );
+    assert!(hooks_html.contains(r#"name="allow_tool" value="1""#));
+
+    let key = key_after(&hooks_html, "omarchy/hook.sh");
+    // Without allow_tool=1, direct import stays conservative and refuses.
+    let (status, _, body) = post(
+        &hub,
+        "/import/hook",
+        &[("key", &key), ("name", "omarchy-local")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // With allow_tool=1, explicit owner import succeeds.
+    let (status, location, body) = post(
+        &hub,
+        "/import/hook",
+        &[
+            ("key", &key),
+            ("name", "omarchy-local"),
+            ("allow_tool", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(location.starts_with("/hooks?done=hook"), "{location}");
+    assert!(
+        hub.knowledge
+            .join("hooks/omarchy-local/hook.toml")
+            .is_file()
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn remote_hook_pending_proposal_matching_and_machine_scoping_are_precise() {
+    use base64::Engine as _;
+    use mixtape_core::distribution::{HarnessReport, OutsideHookSummary, Report};
+    use mixtape_core::proposal::{File as PropFile, Kind, NewProposal};
+    use mixtape_web::clients::Build;
+    use tower::ServiceExt;
+
+    let mut ws_token = String::new();
+    let inner = TestHub::builder()
+        .origin(ORIGIN)
+        .machine("hub")
+        .project("shop", &[("AGENTS.md", "# Shop\n")])
+        .build_with(
+            |writer, _| {
+                let ws = writer.clients.pair("workstation", "demo", None).unwrap();
+                ws_token = ws.token.clone();
+                writer
+                    .clients
+                    .record(
+                        &ws.id,
+                        Some(Report {
+                            release: Some(1),
+                            at: 1_700_000_000,
+                            harnesses: vec![HarnessReport {
+                                kind: HarnessKind::ClaudeCode,
+                                present: true,
+                                skills_from_mixtape: 0,
+                                skills_outside: 0,
+                                broken: 0,
+                                instructions: "linked".to_owned(),
+                                hooks_managed: 0,
+                                hooks_outside: vec![
+                                    OutsideHookSummary {
+                                        key: "hook:~/.claude/settings.json#aaaa11111111".to_owned(),
+                                        event: "PreToolUse".to_owned(),
+                                        matcher: Some("Bash".to_owned()),
+                                        command: "/home/demo/.local/bin/agent-signal-guard"
+                                            .to_owned(),
+                                        config: "~/.claude/settings.json".to_owned(),
+                                        name: "agent-signal-guard".to_owned(),
+                                        timeout: Some(15),
+                                        tool_owner: None,
+                                        blocked: None,
+                                    },
+                                    // Sibling tool-owned hook on same (config, event) using legacy `blocked`
+                                    OutsideHookSummary {
+                                        key: "hook:~/.claude/settings.json#bbbb22222222".to_owned(),
+                                        event: "PreToolUse".to_owned(),
+                                        matcher: Some("Bash".to_owned()),
+                                        command: "/home/demo/.local/share/omarchy/hook.sh"
+                                            .to_owned(),
+                                        config: "~/.claude/settings.json".to_owned(),
+                                        name: "omarchy-hook".to_owned(),
+                                        timeout: None,
+                                        tool_owner: None,
+                                        blocked: Some("Added by omarchy".to_owned()),
+                                    },
+                                    // Sibling secret-holding hook on same (config, event) with forged `blocked`
+                                    OutsideHookSummary {
+                                        key: "hook:~/.claude/settings.json#cccc33333333".to_owned(),
+                                        event: "PreToolUse".to_owned(),
+                                        matcher: Some("Bash".to_owned()),
+                                        command: "my-tool --api-key secretvalue12345".to_owned(),
+                                        config: "~/.claude/settings.json".to_owned(),
+                                        name: "leaky-sibling".to_owned(),
+                                        timeout: None,
+                                        tool_owner: None,
+                                        blocked: Some("Added by omarchy".to_owned()),
+                                    },
+                                ],
+                                agents_from_mixtape: 0,
+                                mcp_from_mixtape: 0,
+                                mcp_servers: Vec::new(),
+                                mcp_by_hand: Vec::new(),
+                            }],
+                            ..Default::default()
+                        }),
+                        &Build::default(),
+                    )
+                    .unwrap();
+
+                // Second machine reporting the exact same command; importing for `workstation` only must keep `laptop` visible.
+                let laptop = writer.clients.pair("laptop", "demo", None).unwrap();
+                writer
+                    .clients
+                    .record(
+                        &laptop.id,
+                        Some(Report {
+                            release: Some(1),
+                            at: 1_700_000_000,
+                            harnesses: vec![HarnessReport {
+                                kind: HarnessKind::ClaudeCode,
+                                present: true,
+                                skills_from_mixtape: 0,
+                                skills_outside: 0,
+                                broken: 0,
+                                instructions: "linked".to_owned(),
+                                hooks_managed: 0,
+                                hooks_outside: vec![OutsideHookSummary {
+                                    key: "hook:~/.claude/settings.json#dddd44444444".to_owned(),
+                                    event: "PreToolUse".to_owned(),
+                                    matcher: Some("Bash".to_owned()),
+                                    command: "/home/demo/.local/bin/agent-signal-guard".to_owned(),
+                                    config: "~/.claude/settings.json".to_owned(),
+                                    name: "agent-signal-guard".to_owned(),
+                                    timeout: Some(15),
+                                    tool_owner: None,
+                                    blocked: None,
+                                }],
+                                agents_from_mixtape: 0,
+                                mcp_from_mixtape: 0,
+                                mcp_servers: Vec::new(),
+                                mcp_by_hand: Vec::new(),
+                            }],
+                            ..Default::default()
+                        }),
+                        &Build::default(),
+                    )
+                    .unwrap();
+            },
+            |s| s,
+        );
+    let shop = inner.home.join("Projects/shop");
+    let hub = Hub { inner, shop };
+
+    // Submit a pending proposal from `workstation` for `agent-signal-guard` only.
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+    let proposal = NewProposal {
+        key: "0123456789abcdef0123456789abcdef".to_owned(),
+        kind: Kind::Hook,
+        name: "agent-signal-guard".to_owned(),
+        base: None,
+        project: None,
+        found: "Claude · PreToolUse in ~/.claude/settings.json".to_owned(),
+        files: vec![
+            PropFile {
+                path: "hook.toml".to_owned(),
+                content: b64(concat!(
+                    "description = \"Imported from workstation\"\n",
+                    "event = \"pre-tool-use\"\n",
+                    "matcher = \"Bash\"\n",
+                    "run = \"run.sh\"\n",
+                    "timeout = 15\n",
+                    "harnesses = [\"claude-code\"]\n",
+                    "machines = [\"workstation\"]\n",
+                    "replaces = \"/home/demo/.local/bin/agent-signal-guard\"\n",
+                )),
+                executable: false,
+            },
+            PropFile {
+                path: "run.sh".to_owned(),
+                content: b64("#!/bin/sh\nexec /home/demo/.local/bin/agent-signal-guard\n"),
+                executable: true,
+            },
+        ],
+    };
+    let prop_res = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/proposals")
+                .header("tailscale-user-login", LOGIN)
+                .header("authorization", format!("Bearer {ws_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&proposal).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        prop_res.status() == StatusCode::CREATED || prop_res.status() == StatusCode::OK,
+        "unexpected proposal status: {}",
+        prop_res.status()
+    );
+
+    let html = get(&hub, "/hooks").await;
+    // Only `agent-signal-guard` on `workstation` gets `Review proposal`; sibling legacy tool hook still has its Import form!
+    assert_eq!(
+        html.matches("href=\"#hook-proposals\">Review proposal</a>")
+            .count(),
+        1,
+        "only the exact matching hook should link to Review proposal:\n{html}"
+    );
+    assert!(
+        html.contains(
+            "aria-label=\"Import /home/demo/.local/share/omarchy/hook.sh from workstation\""
+        ),
+        "sibling tool-owned hook must still show its direct Import form"
+    );
+    assert!(
+        !html.contains("aria-label=\"Import my-tool --api-key"),
+        "secret-holding sibling hook must remain blocked even with forged Added by string"
+    );
+
+    // Import `agent-signal-guard` scoped to `workstation` only -> `workstation` disappears, `laptop` stays visible!
+    let grant = mint_confirm_grant(&hub, "import_remote_hook").await;
+    let (status, _, body) = post(
+        &hub,
+        "/import/remote-hook",
+        &[
+            ("grant", &grant),
+            ("machine", "workstation"),
+            ("harness", "claude-code"),
+            ("key", "hook:~/.claude/settings.json#aaaa11111111"),
+            ("name", "agent-signal-guard"),
+            ("has_machine_only", "1"),
+            ("machine_only", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+
+    let after = get(&hub, "/hooks").await;
+    assert!(
+        !after.contains(
+            "aria-label=\"Import /home/demo/.local/bin/agent-signal-guard from workstation\""
+        ),
+        "workstation's imported hook should disappear from outside"
+    );
+    assert!(
+        after
+            .contains("aria-label=\"Import /home/demo/.local/bin/agent-signal-guard from laptop\""),
+        "laptop's identical hook must remain visible when Mixtape's hook is scoped only to workstation"
+    );
 }

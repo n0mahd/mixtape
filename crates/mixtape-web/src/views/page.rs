@@ -307,11 +307,6 @@ impl Page {
                 disabled: true,
             }
         }));
-        let remote_outside_hooks = if section == "/hooks" {
-            super::remote_outside_hooks(hub, clients)
-        } else {
-            Vec::new()
-        };
         Self {
             title,
             section,
@@ -324,7 +319,6 @@ impl Page {
             show_scope: scoped,
             machines,
             back_href,
-            remote_outside_hooks,
             ..Self::default()
         }
     }

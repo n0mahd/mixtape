@@ -778,6 +778,8 @@ fn remote_outside_hooks_route_to_hooks_and_home_never_as_machine_faults() {
                     command: "~/.claude/hooks/guard.sh".to_owned(),
                     config: "~/.claude/settings.json".to_owned(),
                     name: "guard".to_owned(),
+                    timeout: Some(15),
+                    tool_owner: None,
                     blocked: None,
                 },
                 OutsideHookSummary {
@@ -788,6 +790,8 @@ fn remote_outside_hooks_route_to_hooks_and_home_never_as_machine_faults() {
                         .to_owned(),
                     config: "~/.claude/settings.json".to_owned(),
                     name: "leaky".to_owned(),
+                    timeout: None,
+                    tool_owner: None,
                     blocked: Some("Holds what looks like a secret".to_owned()),
                 },
             ],
@@ -836,7 +840,7 @@ fn remote_outside_hooks_route_to_hooks_and_home_never_as_machine_faults() {
     assert_eq!(card.clients[0].class, "ok");
 
     // /hooks#outside shows only remote machines' outside hooks (not hub's own report).
-    let remote = crate::views::remote_outside_hooks("hub", &list);
+    let remote = crate::views::remote_outside_hooks("hub", &list, &snap.catalog);
     assert_eq!(remote.len(), 2);
     assert!(remote.iter().all(|r| r.machine == "laptop"));
     assert!(remote.iter().all(|r| !r.command.contains("sk-proj-")));

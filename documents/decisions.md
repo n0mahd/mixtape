@@ -4473,6 +4473,53 @@ machine fault at all: a global skill whose only project has its own skill of tha
   with zero clutter on normal skills, zero trap states, and clean pruning of stale adopted
   symlinks when a skill is skipped or turned off.
 
+## 00XX · 2026-12-11 · Direct Hub import for remote & tool-owned outside hooks and Universal Import Parity
+
+- **Context.** On `/hooks#outside`, a user-installed hook binary under `~/.local/bin/*` on a
+  paired remote machine was misclassified by `place_of` as `Place::Tool(None)` (matching the
+  catch-all `(Some(".local"), ..)` arm), causing the Hub to display a red `Added by a tool`
+  flag with no **Import**, **Leave it outside**, or **Sign in to import** controls. More
+  broadly, remote outside hooks on `/hooks#outside` had no direct UI import or dismissal
+  controls when no proposal was already waiting, and tool-owned hooks (`HookOwner::Tool`)
+  could not be explicitly imported by the owner.
+- **Decision.**
+  - **Recognize `~/.local/bin/*` as owner-installed (`mixtape-fs::outside::place_of`).**
+    Match `(Some(".local"), Some("bin"), ..) => Place::Owner` before the `.local/*` fallback,
+    while keeping `~/.local/share/<tool>`, `~/.local/lib`, and `~/.local/state` as
+    `Place::Tool`.
+  - **Separate advisory tool provenance from hard blocks (`outside.rs`, `distribution.rs`,
+    `report.rs`).** Keep `OutsideHook::blocked()` conservative so automatic background return
+    (`hook_return`) and bulk **Import all** never steal tool-managed hooks silently, while
+    adding `OutsideHook::tool_owner()`, `hard_blocked()`, and `can_import_with_override()`.
+    Extend `OutsideHookSummary` with backwards-compatible `timeout` and `tool_owner` fields
+    (and treat legacy `blocked: "Added by <tool>"` reports from older clients as advisory
+    provenance). Render tool-owned hooks with calm neutral `.badge.badge-muted` pills rather
+    than red `--problem` flags.
+  - **Passkey-confirmed direct Hub import & Leave it outside for remote hooks (`import.rs`,
+    `edit/confirm.rs`, `views/hooks.rs`, `outside_hooks.html`).** Add `POST /import/remote-hook`
+    guarded by `Owner` (passkey session + CSRF + same-origin) and single-use passkey grant
+    `CONFIRM_IMPORT_REMOTE_HOOK` (`import_remote_hook`, matching Decision 0109). Never trust
+    form-supplied command/event/matcher: look up `(machine, harness, key)` strictly from the
+    hub's stored client reports, refuse hard-blocked / `[redacted]` / truncated (`…`) /
+    secret-holding commands, default `Only on <machine>` checked (`machines = ["<machine>"]`),
+    set `replaces` only on standard global configs (`cleanup_notice_for`), validate through
+    `hook_ops::checked`, and extend `POST /import/keep` to accept remote hook keys. When a
+    matching pending `Kind::Hook` proposal is already waiting, highlight **Review proposal**
+    first; when signed out, render **Sign in to import** (`/signin?next=/hooks%23outside`).
+  - **CLI `--allow-tool` parity (`hook_return.rs`, `bring.rs`, `admin_api.rs`, `cli/mod.rs`).**
+    Add `--allow-tool` to `mxtp hooks propose` and hub-local `mxtp hooks import` (while
+    keeping remote hook imports passkey-gated on `/hooks#outside` or staged via
+    `mxtp hooks propose`).
+  - **Universal Import Parity (`documents/strategy.md`).** Codify as a product invariant that
+    every item Mixtape surfaces as outside Mixtape (local or remote) must offer a clear UI
+    import path alongside CLI parity, subject to passkey and security gates for executable or
+    credentialed items.
+- **Consequences.** User scripts in `~/.local/bin/*` are recognized as owner hooks across
+  all machines, tool-owned hooks appear calmly and can be explicitly imported locally or
+  remotely, and every remote outside hook row on `/hooks#outside` has direct passkey-guarded
+  import, **Leave it outside**, or **Sign in to import** parity without relaxing Decision
+  0109's trust boundary.
+
 ## 00XX · 2026-12-11 · Mixtape Live Work Board architecture and security boundaries
 
 - **Context.** Owners coordinating active agent threads, pull requests, and project boards
@@ -4486,39 +4533,50 @@ machine fault at all: a global skill whose only project has its own skill of tha
     Define zero-I/O, schema-versioned (`BOARD_SCHEMA_VERSION = 1`) DTOs
     (`MachineBoardReport`, `BoardProject`, `BoardThread`, `BoardPr`, `BoardBlocker`,
     `BoardPreviewRef`, `BoardNeedItem`, `BoardWorkstream`, `BoardDoneItem`) with hard
-    cardinality and UTF-8 byte bounds (`MAX_PROJECTS = 64`, `MAX_THREADS = 256`,
-    `MAX_NEEDS = 128`, `MAX_WORKSTREAMS = 256`, `MAX_RECENT_DONE = 64`,
-    `MAX_PREVIEWS_PER_ITEM = 8`, `MAX_CHOICES = 8`, `MAX_HEADLINE_BYTES = 240`,
-    `MAX_SNIPPET_BYTES = 800`, `MAX_ACTION_MESSAGE_BYTES = 16 KiB`,
-    `MAX_REPORT_BYTES = 512 KiB`). Fail closed on identifiers via `is_valid_t3_id` (no
-    leading `-`, whitespace/control chars, `/`, `\`, or `..`) and `is_valid_attachment_id`
-    (ASCII alphanumeric + `-_`, `<= 128` bytes), and keep `WorkstreamPhase::MergedAwaitingDeploy`
-    strictly distinct from `WorkstreamPhase::Done` (`Merged != Done`).
+    cardinality, per-field UTF-8 byte bounds, and an aggregate byte-budget estimator
+    (`MachineBoardReport::estimated_bytes() <= MAX_REPORT_BYTES`, `512 KiB`) covering
+    `MAX_PROJECTS = 64`, `MAX_THREADS = 256`, `MAX_NEEDS = 128`, `MAX_WORKSTREAMS = 256`,
+    `MAX_RECENT_DONE = 64`, `MAX_PREVIEWS_PER_ITEM = 8`, `MAX_CHOICES = 8`,
+    `MAX_HEADLINE_BYTES = 240`, `MAX_SNIPPET_BYTES = 800`, and
+    `MAX_ACTION_MESSAGE_BYTES = 16 KiB`. Fail closed on identifiers via strict ASCII
+    allowlists (`is_valid_t3_id`: `[A-Za-z0-9-_.:]`, no leading `-`/`.` or `..`;
+    `is_valid_attachment_id`: `[A-Za-z0-9-_]`, no leading `-`, `<= 128` bytes), validate
+    `SignalWorkflow::value_json` with a zero-dependency RFC 8259 JSON validator (depth cap
+    64), reject embedded NUL bytes and empty/control-only action text, and keep
+    `WorkstreamPhase::MergedAwaitingDeploy` strictly distinct from `WorkstreamPhase::Done`
+    (`Merged != Done`).
   - **Zero-regex `.t3-project/board.md` parser and deterministic question classifier
     (`board_md.rs`, `classify.rs`).**
     Parse `## Waiting on You` (including inline `[choices: A | B | C]`), `## Working`,
     `## Ready for Review` (extracting PR `#N` and GitHub PR URLs),
     `## Merged (Awaiting Live Deploy)` (mapped exclusively to `MergedAwaitingDeploy`), and
     `## Done (Recent)` without adding any regex dependency. Classify unsettled completed
-    assistant turns deterministically outside fenced code blocks, blockquotes, inline code,
-    and URLs, with strict priority ordering (`ApprovalRequest` / `SecretRequest` /
-    `UserInputRequest` > `WorkflowWait` > `BoardMdWaiting` > `AssistantQuestion`).
+    assistant turns deterministically outside fenced code blocks (tracking fences opened
+    before the 32 KiB tail), blockquotes, inline code, and `http(s)://` URLs anywhere inside
+    tokens (including Markdown links and quoted URLs), with strict priority ordering
+    (`ApprovalRequest` / `SecretRequest` / `UserInputRequest` > `WorkflowWait` >
+    `BoardMdWaiting` > `AssistantQuestion`).
   - **Mandatory secret redaction (`redact.rs`).**
     Route every free-text field in `MachineBoardReport::sanitize` and
     `BoardActionResult::sanitize` through `mixtape_core::catalog::secret` (`mask_secrets`,
-    `secret_line`) and UTF-8-safe truncation so credentials never persist in the hub store
-    or surface in UI snippets.
+    `mask_args`, `looks_secret`, `secret_line` after stripping Markdown/comment prefixes)
+    and UTF-8-safe truncation while preserving validated 64-hex `BoardPreviewRef::sha256`
+    digests and normalizing `BoardNeedItem::machine_id` to `report.machine_id`, so
+    credentials never persist in the hub store or surface in UI snippets.
   - **Allowlisted typed actions and hexagonal `BoardStore` port (`port.rs`).**
     Restrict remote control strictly to typed `BoardAction` variants (`ReplyThread`,
     `SignalWorkflow`, `WithdrawWorkflow`, `ResumeWorkflow`, `CancelWorkflow`) — never
-    arbitrary shell commands. Enforce report deduplication, unpair purge
-    (`remove_machine`), claim-once action leases, TTL expiry, and cross-machine isolation
-    behind `BoardStore` with an in-memory `MemoryBoardStore` fake and contract suite.
+    arbitrary shell commands. Enforce report deduplication, `MAX_REPORT_BYTES`, unpair purge
+    (`remove_machine`), claim-once bounded action leases with `expires_at` pruning and
+    per-machine active-claim caps, TTL expiry, and cross-machine isolation behind
+    `BoardStore` with an in-memory `MemoryBoardStore` fake and contract suite.
   - **Fail-closed local filesystem readers (`crates/mixtape-fs/src/board.rs`).**
     Read `.t3-project/board.md` (`<= 256 KiB`), `environment-id` (`<= 128` bytes), and
-    preview attachments (`html <= 2 MiB`, `png`/`jpg`/`jpeg`/`webp <= 4 MiB`) with strict
-    symlink refusal (`symlink_metadata` + `O_NOFOLLOW | O_NONBLOCK` + `(dev, ino)` checks),
-    regular-file verification, extension allowlisting, and automatic secret redaction.
+    preview attachments (`html <= 2 MiB`, `png`/`jpg`/`jpeg`/`webp <= 4 MiB`, via
+    `resolve_attachment_path` and TOCTOU-free `read_attachment_bytes`) with strict
+    normalized-parent symlink refusal (`symlink_metadata` + `O_NOFOLLOW | O_NONBLOCK` +
+    `(dev, ino)` checks), regular-file verification, extension allowlisting, and automatic
+    secret redaction.
 - **Consequences.** `mixtape-core` stays 100% pure (zero new dependencies), hub and client
   phases build cleanly against the hexagonal `BoardStore` port and fail-closed `mixtape-fs`
   readers, and security boundaries (no shell execution, no symlink escapes, no raw secrets,

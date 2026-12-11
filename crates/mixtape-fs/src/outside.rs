@@ -165,6 +165,7 @@ pub fn place_of(home: &Path, rules: &Rules, path: &Path) -> Place {
     match (part(0), part(1), part(2)) {
         (Some(".claude"), Some("plugins"), _) => Place::ClaudePlugin,
         (Some(".codex"), Some("skills"), Some(".system")) => Place::CodexSystem,
+        (Some(".local"), Some("bin"), ..) => Place::Owner,
         (Some(".local"), Some("share"), _) | (Some("Library"), Some("Application Support"), _) => {
             Place::Tool(named(2))
         }
@@ -493,12 +494,21 @@ pub struct OutsideHook {
 }
 
 impl OutsideHook {
-    /// Why it can't be brought in, or None when it can.
+    /// Advisory external-tool provenance (e.g. `"omarchy"`, `"Herdr"`, `"a tool"`) when this
+    /// hook appears to have been installed by a tool rather than authored directly by the owner.
     #[must_use]
-    pub fn blocked(&self) -> Option<String> {
-        if let HookOwner::Tool(t) = &self.owner {
-            return Some(format!("Added by {t}"));
+    pub fn tool_owner(&self) -> Option<&str> {
+        match &self.owner {
+            HookOwner::Tool(t) => Some(t.as_str()),
+            _ => None,
         }
+    }
+
+    /// Hard reason this hook cannot be imported even with explicit owner opt-in (project-scoped
+    /// hook, unsupported event or harness, or a secret in its command). Tool ownership is
+    /// advisory and is excluded here so explicit owner actions can override it.
+    #[must_use]
+    pub fn hard_blocked(&self) -> Option<String> {
         if let Some(project) = self.project() {
             return Some(format!(
                 "Belongs to project {project}; project hooks stay in their repo"
@@ -507,7 +517,9 @@ impl OutsideHook {
         let Some(event) = self.mixtape_event else {
             return Some(format!("Mixtape has no {} event", self.event));
         };
-        if mixtape_core::catalog::secret::mask_secrets(&self.command) != self.command {
+        if mixtape_core::catalog::secret::mask_secrets(&self.command) != self.command
+            || mixtape_core::distribution::command_holds_secret(&self.command)
+        {
             return Some(
                 "Holds what looks like a secret; secrets never go in git. Move it to an environment variable first"
                     .to_owned(),
@@ -536,6 +548,23 @@ impl OutsideHook {
         }
     }
 
+    /// Whether explicit owner actions (Hub UI **Import**, `mxtp hooks import --allow-tool`,
+    /// `mxtp hooks propose --allow-tool`) may import this hook, including tool-owned hooks.
+    #[must_use]
+    pub fn can_import_with_override(&self) -> bool {
+        !self.kept && !matches!(self.owner, HookOwner::Mixtape(_)) && self.hard_blocked().is_none()
+    }
+
+    /// Why it can't be brought in automatically, or None when it can. Conservative for
+    /// automatic background return and bulk import: tool-owned hooks wait for explicit opt-in.
+    #[must_use]
+    pub fn blocked(&self) -> Option<String> {
+        if let HookOwner::Tool(t) = &self.owner {
+            return Some(format!("Added by {t}"));
+        }
+        self.hard_blocked()
+    }
+
     /// The registered project slug this hook came from when discovered in a project repo's
     /// config (`"<project>:<rel>"`), or `None` for global home configs.
     #[must_use]
@@ -555,12 +584,18 @@ impl OutsideHook {
     }
 }
 
-fn project_of_config(config: &str) -> Option<&str> {
+/// The registered project slug encoded in a project-scoped hook config path (`"<project>:<rel>"`),
+/// or `None` for global home configs.
+#[must_use]
+pub fn project_of_config(config: &str) -> Option<&str> {
     let (project, rel) = config.split_once(':')?;
     (rel.starts_with('.') && Slug::new(project).is_ok()).then_some(project)
 }
 
-fn cleanup_notice_for(kind: HarnessKind, config: &str) -> Option<String> {
+/// Post-import manual cleanup guidance for a hook config when `mxtp` won't remove the original
+/// entry automatically via `replaces`.
+#[must_use]
+pub fn cleanup_notice_for(kind: HarnessKind, config: &str) -> Option<String> {
     let is_json_file = Path::new(config)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
@@ -1875,6 +1910,9 @@ mod tests {
             ("/home/u/.claude/skills/x", Place::Owner),
             ("/home/u/.config/opencode/skills/x", Place::Owner),
             ("/home/u/.agents/skills/x", Place::Owner),
+            ("/home/u/.local/bin/agent-signal-guard", Place::Owner),
+            ("/home/u/.local/lib/tool/helper.sh", Place::Tool(None)),
+            ("/home/u/.local/state/tool/state.sh", Place::Tool(None)),
             ("/home/u/.cua-driver/skills/cua", tool("cua-driver")),
             ("/home/u/.local/share/omarchy/skills/x", tool("omarchy")),
             ("/home/u/.config/herdr/skills/x", tool("herdr")),
@@ -1902,12 +1940,18 @@ mod tests {
         let rules = rules();
         for (cmd, want) in [
             ("python3 ~/.claude/hooks/no-worktrees.py", HookOwner::Owner),
+            ("/home/u/.local/bin/agent-signal-guard", HookOwner::Owner),
+            ("~/.local/bin/agent-signal-guard --strict", HookOwner::Owner),
             ("echo done", HookOwner::Owner),
             // System paths in a hand-made command are arguments, not a tool's install.
             ("grep -q 'rm -rf /' && exit 2 || exit 0", HookOwner::Owner),
             (
                 "/bin/sh -c 'cargo fmt >/dev/null 2>&1; cp x /tmp/y'",
                 HookOwner::Owner,
+            ),
+            (
+                "/home/u/.local/share/omarchy/hook.sh",
+                HookOwner::Tool("omarchy".into()),
             ),
             (
                 "/home/u/.claude/hooks/herdr-agent-state.sh",
@@ -1984,6 +2028,27 @@ mod tests {
         assert!(found("x", "Stop").blocked().is_none());
         assert_eq!(found("x", "Stop").cleanup_notice(), None);
         assert_eq!(found("x", "Stop").project(), None);
+
+        // Tool-owned hook: conservative blocked() keeps auto-return off, while hard_blocked()
+        // is None and can_import_with_override() unlocks explicit owner import.
+        let mut tool_hook = found("/home/u/.local/share/omarchy/hook.sh", "PreToolUse");
+        tool_hook.owner = HookOwner::Tool("omarchy".into());
+        assert_eq!(tool_hook.tool_owner(), Some("omarchy"));
+        assert_eq!(tool_hook.blocked().as_deref(), Some("Added by omarchy"));
+        assert_eq!(tool_hook.hard_blocked(), None);
+        assert!(tool_hook.can_import_with_override());
+
+        // Tool-owned hook with a hard block (secret or unsupported event) stays blocked even
+        // with explicit override.
+        let mut tool_secret = found("my-tool --api-key supersecretvalue12345", "PreToolUse");
+        tool_secret.owner = HookOwner::Tool("omarchy".into());
+        assert!(tool_secret.hard_blocked().is_some());
+        assert!(!tool_secret.can_import_with_override());
+
+        let mut tool_bad_event = found("/home/u/.local/share/omarchy/hook.sh", "Notification");
+        tool_bad_event.owner = HookOwner::Tool("omarchy".into());
+        assert!(tool_bad_event.hard_blocked().is_some());
+        assert!(!tool_bad_event.can_import_with_override());
     }
 
     #[test]

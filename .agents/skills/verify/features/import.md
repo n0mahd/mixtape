@@ -11,6 +11,7 @@ is gone (decision 0030, documents/skills.md).
 - `POST /import/note`
 - `POST /import/notes`
 - `POST /import/hook`
+- `POST /import/remote-hook`
 - `POST /import/hooks`
 - `POST /import/keep`
 - `GET /import/compare`
@@ -29,8 +30,13 @@ is gone (decision 0030, documents/skills.md).
   `~/.local/state/mixtape-client/replaced/<date>/`.
 - Built-in and tool-bundled skills appear under the unified **Agent & tool skills**
   (`#built-in`) section on `/skills` rather than polluting **Outside Mixtape**.
-- Cross-machine outside hooks reported via `hook_return` appear with machine provenance and
-  `Manual cleanup` notes when their original config sits on another machine.
+- Cross-machine outside hooks reported by paired machines appear on `/hooks#outside` with
+  machine provenance, calm neutral pills for tool-owned hooks (never red), **Sign in to
+  import** when signed out, **Review proposal** when a matching pending `Kind::Hook` proposal
+  is already waiting, or direct passkey-confirmed **Import** (`POST /import/remote-hook`,
+  defaulting to **Only on `<machine>`**) and **Leave it outside** (`POST /import/keep`).
+  Hub-local tool-owned hooks can also be imported explicitly (`allow_tool=1`), while
+  `~/.local/bin/*` commands classify as owner hooks.
 - A clash with an identical item in Mixtape copies nothing; a different one shows
   **Compare** (`/import/compare`) and can take theirs (`/import/skill/theirs`).
 - **Leave it outside** (`/import/keep`): recorded in `placements.toml` `[keep]` and not
