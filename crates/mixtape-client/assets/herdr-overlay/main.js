@@ -213,6 +213,7 @@ function keycap(P, id, label, opts = {}) {
   const disabled = Boolean(opts.disabled);
 
   let wrap = div()
+    .id(id)
     .flex()
     .flex_col()
     .flex_none()
@@ -220,12 +221,22 @@ function keycap(P, id, label, opts = {}) {
     .rounded(r + 1)
     .bg(skirt)
     .pb(2)
-    .when(disabled, (d) => d.opacity(0.5));
+    .when(disabled, (d) => d.opacity(0.5))
+    .when(!disabled, (d) => d.cursor_pointer())
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation());
 
   if (opts.w !== undefined) wrap = wrap.w(opts.w);
+  if (opts.tooltip) wrap = wrap.tooltip(opts.tooltip);
+  if (opts.ariaLabel) wrap = wrap.accessibility_label(opts.ariaLabel);
+  if (!disabled && opts.onClick) {
+    wrap = wrap.on_click((e, cx) => {
+      cx.stop_propagation();
+      opts.onClick(e, cx);
+    });
+  }
 
   let face = h_flex()
-    .id(id)
+    .id(`${id}-face`)
     .relative()
     .overflow_hidden()
     .flex_1()
@@ -243,22 +254,11 @@ function keycap(P, id, label, opts = {}) {
     .text_color(fg)
     .when(!disabled, (d) =>
       d
-        .cursor_pointer()
         .hover((s) => s.bg(hoverBg).border_color(hoverBorder))
         .active((s) => s.bg(activeBg).pt(1)),
     );
 
   if (opts.w !== undefined) face = face.w_full();
-  if (opts.tooltip) face = face.tooltip(opts.tooltip);
-  if (opts.ariaLabel) face = face.accessibility_label(opts.ariaLabel);
-  if (!disabled && opts.onClick) {
-    face = face
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((e, cx) => {
-        cx.stop_propagation();
-        opts.onClick(e, cx);
-      });
-  }
 
   return wrap.child(
     face

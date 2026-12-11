@@ -220,6 +220,7 @@ export function keycap(P, id, child, opts = {}) {
   const py = opts.py ?? 0;
   const bg = opts.bg ?? P.keyBg;
   const hoverBg = opts.danger ? P.dangerHover : (opts.hoverBg ?? P.keyHover);
+  const activeBg = opts.danger ? P.dangerHover : P.keyActive;
   const border = opts.border ?? P.keyBorder;
   const hoverBorder = opts.danger ? P.dangerHover : (opts.hoverBorder ?? P.keyBorderHover);
   const fg = opts.fg ?? P.muted;
@@ -227,11 +228,13 @@ export function keycap(P, id, child, opts = {}) {
   const depth = tactileDepthEnabled();
 
   let wrap = div()
+    .id(id)
     .flex()
     .flex_col()
     .rounded(r + 1)
     .bg(opts.skirt ?? P.keySkirt)
-    .pb(2);
+    .pb(2)
+    .cursor_pointer();
 
   if (opts.w !== undefined) wrap = wrap.w(opts.w);
   if (opts.h !== undefined) wrap = wrap.h(opts.h);
@@ -239,9 +242,15 @@ export function keycap(P, id, child, opts = {}) {
   if (opts.minW !== undefined) wrap = wrap.min_w(opts.minW);
   if (opts.flex1) wrap = wrap.flex_1().min_w(0);
   else wrap = wrap.flex_none();
+  if (opts.tooltip) wrap = wrap.tooltip(opts.tooltip);
+  if (opts.label) wrap = wrap.accessibility_label(opts.label);
+  if (opts.stopProp !== false) {
+    wrap = wrap.on_mouse_down("left", (_e, cx) => cx.stop_propagation());
+  }
+  if (opts.onClick) wrap = wrap.on_click(opts.onClick);
 
   let face = h_flex()
-    .id(id)
+    .id(`${id}-face`)
     .relative()
     .overflow_hidden()
     .items_center()
@@ -251,9 +260,8 @@ export function keycap(P, id, child, opts = {}) {
     .border_1()
     .border_color(border)
     .text_color(fg)
-    .cursor_pointer()
     .hover((s) => s.bg(hoverBg).border_color(hoverBorder).text_color(hoverFg))
-    .active((s) => s.bg(P.keyActive).pt(py + 1));
+    .active((s) => s.bg(activeBg).pt(py + 1));
 
   if (opts.w !== undefined || opts.size !== undefined || opts.flex1) {
     face = face.w_full();
@@ -264,13 +272,6 @@ export function keycap(P, id, child, opts = {}) {
   if (opts.flex1) face = face.min_w(0);
   if (px) face = face.px(px);
   if (py) face = face.py(py);
-  if (opts.tooltip) face = face.tooltip(opts.tooltip);
-  if (opts.label) face = face.accessibility_label(opts.label);
-
-  if (opts.stopProp !== false) {
-    face = face.on_mouse_down("left", (_e, cx) => cx.stop_propagation());
-  }
-  if (opts.onClick) face = face.on_click(opts.onClick);
 
   face = face
     .when(depth, (el) =>

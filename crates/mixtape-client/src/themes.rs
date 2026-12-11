@@ -2031,12 +2031,11 @@ mod tests {
                     "{name} must not contain glass/grain artifact `{forbidden}`"
                 );
             }
-            if src.contains("Background.linear_gradient") {
-                assert!(
-                    src.contains(".color_space(\"srgb\")"),
-                    "{name} must use sRGB color_space on every Background.linear_gradient"
-                );
-            }
+            assert_eq!(
+                src.matches("Background.linear_gradient").count(),
+                src.matches(".color_space(\"srgb\")").count(),
+                "{name} must use sRGB color_space on every Background.linear_gradient"
+            );
         }
 
         // Layout must never dim inactive panes with a frosted 0.15 veil.
@@ -2070,6 +2069,26 @@ mod tests {
         assert!(
             HERDR_MOD_TABS_JS.contains(".bg(P.ground)"),
             "tabs.js must paint tab strip in P.ground to match canvas workspace stage"
+        );
+
+        // Keycap outer wrap owns id/click/stop_propagation so the 2px skirt is clickable
+        // and never leaks clicks; face keeps its own state id for hover/active styling.
+        for (name, src) in [
+            ("mods/mixtape/kit.js", HERDR_MOD_KIT_JS),
+            ("mods/mixtape-overlay/main.js", overlay_main_js),
+        ] {
+            assert!(
+                src.contains("let wrap = div()\n    .id(id)")
+                    && src.contains(".id(`${id}-face`)")
+                    && src.contains("wrap = wrap.on_click("),
+                "{name} keycap() must bind id/on_click on outer wrap and give face `${{id}}-face`"
+            );
+        }
+
+        // Danger keycaps must keep red contrast when pressed (.active) on light & dark themes.
+        assert!(
+            HERDR_MOD_KIT_JS.contains("opts.danger ? P.dangerHover : P.keyActive"),
+            "kit.js keycap() must keep dangerHover background in .active() for danger buttons"
         );
     }
 
