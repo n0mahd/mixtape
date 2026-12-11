@@ -121,7 +121,7 @@
           {% endif %}
           {% if page.signed_in %}
           <div class="row-actions">
-            {% if r.has_pending_proposal %}
+            {% if r.importable && r.has_pending_proposal %}
             <a class="button-ink button-small" href="#hook-proposals">Review proposal</a>
             {% else if r.importable && !r.key.is_empty() %}
             <form class="inline-form" method="post" action="/import/remote-hook" data-confirm="import_remote_hook">
@@ -148,7 +148,7 @@
             </form>
             {% endif %}
           </div>
-          {% else if page.can_sign_in && (r.importable || r.has_pending_proposal) %}
+          {% else if page.can_sign_in && r.importable %}
           <a class="link-cap" href="/signin?next=/hooks%23outside">Sign in to import</a>
           {% endif %}
         </div>

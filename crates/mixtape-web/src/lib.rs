@@ -2017,13 +2017,23 @@ async fn hooks(
     let outside = import::hooks_outside(&snap, &s.this_machine());
     let mut page = s.page(&headers, "/hooks", "Hooks", &snap, &Scope::Global, false);
     for r in &mut page.remote_outside_hooks {
-        r.has_pending_proposal = pending_hooks.rows.iter().any(|p| {
-            p.machine.eq_ignore_ascii_case(&r.machine)
-                && (p.title == r.name
-                    || (!r.config.is_empty()
+        r.has_pending_proposal = r.importable
+            && pending_hooks.rows.iter().any(|p| {
+                let Some(hook_view) = p.hook.as_ref() else {
+                    return false;
+                };
+                if hook_view.is_edit || !p.machine.eq_ignore_ascii_case(&r.machine) {
+                    return false;
+                }
+                if let Some(replaces) = hook_view.replaces.as_deref() {
+                    replaces == r.command
+                } else {
+                    p.title == r.name
+                        && !r.config.is_empty()
                         && p.found.contains(&r.config)
-                        && p.found.contains(&r.raw_event)))
-        });
+                        && p.found.contains(&r.raw_event)
+                }
+            });
     }
     let outside_total = outside.rows.len() + page.remote_outside_hooks.len();
     page.totals = if pending_hooks.rows.is_empty() {

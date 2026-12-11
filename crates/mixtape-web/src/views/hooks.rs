@@ -80,6 +80,7 @@ pub struct RemoteOutsideHookRow {
 
 fn remote_hook_already_in_mixtape(
     catalog: &Catalog,
+    machine: &str,
     kind: HarnessKind,
     hook: &OutsideHookSummary,
     command: &str,
@@ -90,12 +91,21 @@ fn remote_hook_already_in_mixtape(
         return false;
     }
     let event = mixtape_fs::outside::mixtape_event(&hook.event);
-    let matcher = hook.matcher.as_deref().filter(|m| !m.is_empty());
+    let takes_matcher = event.is_some_and(mixtape_core::catalog::HookEvent::takes_matcher);
+    let matcher = if takes_matcher {
+        hook.matcher.as_deref().filter(|m| !m.is_empty())
+    } else {
+        None
+    };
     let found_timeout = hook
         .timeout
         .and_then(mixtape_harness::hooks::normalize_timeout_secs);
     catalog.hooks.iter().any(|h| {
-        let manifest_matcher = h.manifest.matcher.as_deref().filter(|m| !m.is_empty());
+        let manifest_matcher = if takes_matcher {
+            h.manifest.matcher.as_deref().filter(|m| !m.is_empty())
+        } else {
+            None
+        };
         let matcher_ok = manifest_matcher == matcher
             || (kind == HarnessKind::Gemini
                 && manifest_matcher
@@ -111,6 +121,10 @@ fn remote_hook_already_in_mixtape(
                 .harnesses
                 .as_ref()
                 .is_none_or(|hs| hs.contains(&kind))
+            && h.manifest
+                .machines
+                .as_ref()
+                .is_none_or(|ms| ms.iter().any(|m| m.trim().eq_ignore_ascii_case(machine)))
     })
 }
 
@@ -251,7 +265,13 @@ pub fn remote_outside_hooks(
                     continue;
                 }
                 let command = redact_hook_command(&hook.command);
-                if remote_hook_already_in_mixtape(catalog, harness.kind, hook, &command) {
+                if remote_hook_already_in_mixtape(
+                    catalog,
+                    &client.machine,
+                    harness.kind,
+                    hook,
+                    &command,
+                ) {
                     continue;
                 }
                 let dedup_id = if hook.key.is_empty() {

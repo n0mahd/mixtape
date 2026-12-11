@@ -102,6 +102,7 @@ pub struct HookProposalView {
     pub machines: String,
     pub run: String,
     pub is_edit: bool,
+    pub replaces: Option<String>,
     pub diffs: Vec<HookFileDiff>,
     pub provenance: String,
 }
@@ -345,6 +346,7 @@ fn hook_view(
             machines,
             run: manifest.run,
             is_edit,
+            replaces: manifest.replaces,
             diffs,
             provenance: provenance_label(stored),
         },

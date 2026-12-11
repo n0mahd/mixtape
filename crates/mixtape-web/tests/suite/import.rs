@@ -1096,7 +1096,7 @@ async fn remote_hook_direct_import_passkey_gate_tool_override_and_leave_outside(
                                         tool_owner: None,
                                         blocked: None,
                                     },
-                                    // Legacy client report with `"Added by a tool"` in `blocked`
+                                    // Tool-owned hook reported via `tool_owner`
                                     OutsideHookSummary {
                                         key: "hook:~/.claude/settings.json#222222222222".to_owned(),
                                         event: "Stop".to_owned(),
@@ -1456,5 +1456,235 @@ async fn local_tool_owned_hook_renders_calm_pill_and_imports_with_allow_tool() {
         hub.knowledge
             .join("hooks/omarchy-local/hook.toml")
             .is_file()
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn remote_hook_pending_proposal_matching_and_machine_scoping_are_precise() {
+    use base64::Engine as _;
+    use mixtape_core::distribution::{HarnessReport, OutsideHookSummary, Report};
+    use mixtape_core::proposal::{File as PropFile, Kind, NewProposal};
+    use mixtape_web::clients::Build;
+    use tower::ServiceExt;
+
+    let mut ws_token = String::new();
+    let inner = TestHub::builder()
+        .origin(ORIGIN)
+        .machine("hub")
+        .project("shop", &[("AGENTS.md", "# Shop\n")])
+        .build_with(
+            |writer, _| {
+                let ws = writer.clients.pair("workstation", "demo", None).unwrap();
+                ws_token = ws.token.clone();
+                writer
+                    .clients
+                    .record(
+                        &ws.id,
+                        Some(Report {
+                            release: Some(1),
+                            at: 1_700_000_000,
+                            harnesses: vec![HarnessReport {
+                                kind: HarnessKind::ClaudeCode,
+                                present: true,
+                                skills_from_mixtape: 0,
+                                skills_outside: 0,
+                                broken: 0,
+                                instructions: "linked".to_owned(),
+                                hooks_managed: 0,
+                                hooks_outside: vec![
+                                    OutsideHookSummary {
+                                        key: "hook:~/.claude/settings.json#aaaa11111111".to_owned(),
+                                        event: "PreToolUse".to_owned(),
+                                        matcher: Some("Bash".to_owned()),
+                                        command: "/home/demo/.local/bin/agent-signal-guard"
+                                            .to_owned(),
+                                        config: "~/.claude/settings.json".to_owned(),
+                                        name: "agent-signal-guard".to_owned(),
+                                        timeout: Some(15),
+                                        tool_owner: None,
+                                        blocked: None,
+                                    },
+                                    // Sibling tool-owned hook on same (config, event) using legacy `blocked`
+                                    OutsideHookSummary {
+                                        key: "hook:~/.claude/settings.json#bbbb22222222".to_owned(),
+                                        event: "PreToolUse".to_owned(),
+                                        matcher: Some("Bash".to_owned()),
+                                        command: "/home/demo/.local/share/omarchy/hook.sh"
+                                            .to_owned(),
+                                        config: "~/.claude/settings.json".to_owned(),
+                                        name: "omarchy-hook".to_owned(),
+                                        timeout: None,
+                                        tool_owner: None,
+                                        blocked: Some("Added by omarchy".to_owned()),
+                                    },
+                                    // Sibling secret-holding hook on same (config, event) with forged `blocked`
+                                    OutsideHookSummary {
+                                        key: "hook:~/.claude/settings.json#cccc33333333".to_owned(),
+                                        event: "PreToolUse".to_owned(),
+                                        matcher: Some("Bash".to_owned()),
+                                        command: "my-tool --api-key secretvalue12345".to_owned(),
+                                        config: "~/.claude/settings.json".to_owned(),
+                                        name: "leaky-sibling".to_owned(),
+                                        timeout: None,
+                                        tool_owner: None,
+                                        blocked: Some("Added by omarchy".to_owned()),
+                                    },
+                                ],
+                                agents_from_mixtape: 0,
+                                mcp_from_mixtape: 0,
+                                mcp_servers: Vec::new(),
+                                mcp_by_hand: Vec::new(),
+                            }],
+                            ..Default::default()
+                        }),
+                        &Build::default(),
+                    )
+                    .unwrap();
+
+                // Second machine reporting the exact same command; importing for `workstation` only must keep `laptop` visible.
+                let laptop = writer.clients.pair("laptop", "demo", None).unwrap();
+                writer
+                    .clients
+                    .record(
+                        &laptop.id,
+                        Some(Report {
+                            release: Some(1),
+                            at: 1_700_000_000,
+                            harnesses: vec![HarnessReport {
+                                kind: HarnessKind::ClaudeCode,
+                                present: true,
+                                skills_from_mixtape: 0,
+                                skills_outside: 0,
+                                broken: 0,
+                                instructions: "linked".to_owned(),
+                                hooks_managed: 0,
+                                hooks_outside: vec![OutsideHookSummary {
+                                    key: "hook:~/.claude/settings.json#dddd44444444".to_owned(),
+                                    event: "PreToolUse".to_owned(),
+                                    matcher: Some("Bash".to_owned()),
+                                    command: "/home/demo/.local/bin/agent-signal-guard".to_owned(),
+                                    config: "~/.claude/settings.json".to_owned(),
+                                    name: "agent-signal-guard".to_owned(),
+                                    timeout: Some(15),
+                                    tool_owner: None,
+                                    blocked: None,
+                                }],
+                                agents_from_mixtape: 0,
+                                mcp_from_mixtape: 0,
+                                mcp_servers: Vec::new(),
+                                mcp_by_hand: Vec::new(),
+                            }],
+                            ..Default::default()
+                        }),
+                        &Build::default(),
+                    )
+                    .unwrap();
+            },
+            |s| s,
+        );
+    let shop = inner.home.join("Projects/shop");
+    let hub = Hub { inner, shop };
+
+    // Submit a pending proposal from `workstation` for `agent-signal-guard` only.
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+    let proposal = NewProposal {
+        key: "0123456789abcdef0123456789abcdef".to_owned(),
+        kind: Kind::Hook,
+        name: "agent-signal-guard".to_owned(),
+        base: None,
+        project: None,
+        found: "Claude · PreToolUse in ~/.claude/settings.json".to_owned(),
+        files: vec![
+            PropFile {
+                path: "hook.toml".to_owned(),
+                content: b64(concat!(
+                    "description = \"Imported from workstation\"\n",
+                    "event = \"pre-tool-use\"\n",
+                    "matcher = \"Bash\"\n",
+                    "run = \"run.sh\"\n",
+                    "timeout = 15\n",
+                    "harnesses = [\"claude-code\"]\n",
+                    "machines = [\"workstation\"]\n",
+                    "replaces = \"/home/demo/.local/bin/agent-signal-guard\"\n",
+                )),
+                executable: false,
+            },
+            PropFile {
+                path: "run.sh".to_owned(),
+                content: b64("#!/bin/sh\nexec /home/demo/.local/bin/agent-signal-guard\n"),
+                executable: true,
+            },
+        ],
+    };
+    let prop_res = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/proposals")
+                .header("tailscale-user-login", LOGIN)
+                .header("authorization", format!("Bearer {ws_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&proposal).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        prop_res.status() == StatusCode::CREATED || prop_res.status() == StatusCode::OK,
+        "unexpected proposal status: {}",
+        prop_res.status()
+    );
+
+    let html = get(&hub, "/hooks").await;
+    // Only `agent-signal-guard` on `workstation` gets `Review proposal`; sibling legacy tool hook still has its Import form!
+    assert_eq!(
+        html.matches("href=\"#hook-proposals\">Review proposal</a>")
+            .count(),
+        1,
+        "only the exact matching hook should link to Review proposal:\n{html}"
+    );
+    assert!(
+        html.contains(
+            "aria-label=\"Import /home/demo/.local/share/omarchy/hook.sh from workstation\""
+        ),
+        "sibling tool-owned hook must still show its direct Import form"
+    );
+    assert!(
+        !html.contains("aria-label=\"Import my-tool --api-key"),
+        "secret-holding sibling hook must remain blocked even with forged Added by string"
+    );
+
+    // Import `agent-signal-guard` scoped to `workstation` only -> `workstation` disappears, `laptop` stays visible!
+    let grant = mint_confirm_grant(&hub, "import_remote_hook").await;
+    let (status, _, body) = post(
+        &hub,
+        "/import/remote-hook",
+        &[
+            ("grant", &grant),
+            ("machine", "workstation"),
+            ("harness", "claude-code"),
+            ("key", "hook:~/.claude/settings.json#aaaa11111111"),
+            ("name", "agent-signal-guard"),
+            ("has_machine_only", "1"),
+            ("machine_only", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+
+    let after = get(&hub, "/hooks").await;
+    assert!(
+        !after.contains(
+            "aria-label=\"Import /home/demo/.local/bin/agent-signal-guard from workstation\""
+        ),
+        "workstation's imported hook should disappear from outside"
+    );
+    assert!(
+        after
+            .contains("aria-label=\"Import /home/demo/.local/bin/agent-signal-guard from laptop\""),
+        "laptop's identical hook must remain visible when Mixtape's hook is scoped only to workstation"
     );
 }
