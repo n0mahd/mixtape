@@ -7,9 +7,17 @@ import {
   MEMORY_KINDS,
   TABS,
   applyReviewBringInLocally,
+  blockerKindLabel,
+  buildNeedAction,
+  buildPreviewGrantUrl,
+  buildRouterThreadTarget,
+  buildThreadPath,
+  checksStateLabel,
   cleanReviewHow,
   combineMcpServers,
   computeAttentionCount,
+  computeBrandSlotLayout,
+  computeHomeStageLayout,
   computeStatusState,
   computeVisibleTabs,
   createOverlayCache,
@@ -18,10 +26,15 @@ import {
   discoverProjects,
   encodePath,
   extractHubPath,
+  formatRelativeTime,
   formatSize,
+  formatSubagentRollup,
+  groupBoardWork,
+  isHashRouterMode,
   matchesSearch,
   normalizeSkillPlacement,
   parseFrontmatterMeta,
+  previewFileCandidates,
   removeListItem,
   resolveAgents,
   reviewItemHubPath,
@@ -51,39 +64,37 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
   });
   const api = (path, options) => client.request(path, options);
 
-  const CSS = `
-    :host {
-      all: initial;
-      position: fixed;
-      inset: 0;
-      pointer-events: none;
-      z-index: 2147483000;
-      font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    }
-
+  const SHARED_TOKENS_CSS = `
     .mx-root {
       --ground: #F5F2EB;
+      --grain: rgba(23, 23, 26, 0.028);
       --surface: #FFFFFF;
+      --surface-2: #FAF7F1;
       --surface-head: #FAF7F0;
+      --surface-hover: #F5F2EA;
       --well: #EAE5DA;
       --well-shadow: inset 0 1.5px 3px rgba(23, 23, 26, 0.10), 0 1px 0 rgba(255, 255, 255, 0.8);
       --bevel: rgba(255, 255, 255, 0.9);
       --sheet-shadow: inset 0 1px 0 var(--bevel), 0 2px 8px rgba(23, 23, 26, 0.08);
       --ink: #17171A;
-      --ink-soft: #3B3842;
+      --ink-soft: #3F3C46;
       --muted: #5C5866;
       --hair: #E4E0D7;
       --hair-strong: #CFCAC0;
       --field: #FFFFFF;
       --accent: #1A6F82;
       --accent-soft: rgba(26, 111, 130, 0.10);
+      --accent-ink: #135867;
       --problem: #BA2A20;
-      --problem-soft: rgba(186, 42, 32, 0.10);
-      --warn-ink: #8A5A00;
+      --problem-soft: rgba(186, 42, 32, 0.08);
+      --warn: #B47A00;
+      --warn-ink: #805400;
       --warn-bg: rgba(255, 184, 0, 0.16);
-      --warn-border: rgba(180, 122, 0, 0.50);
-      --ok-ink: #166B41;
+      --warn-border: rgba(180, 122, 0, 0.45);
+      --ok: #1D8A52;
+      --ok-ink: #14633B;
       --ok-bg: rgba(61, 190, 122, 0.14);
+      --preview-ring: rgba(0, 0, 0, 0.09);
       --key-bg: linear-gradient(180deg, #F8F7F4, #E5E3DC);
       --key-bg-hover: linear-gradient(180deg, #FFFFFF, #ECEAE3);
       --key-border: #B5B2AA;
@@ -115,27 +126,34 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     .mx-root[data-theme="dark"] {
       --ground: #0D0C10;
+      --grain: rgba(255, 244, 220, 0.028);
       --surface: #18171D;
+      --surface-2: #141318;
       --surface-head: #1F1E25;
+      --surface-hover: #22212A;
       --well: #09080C;
       --well-shadow: inset 0 1.5px 4px rgba(0, 0, 0, 0.7), 0 1px 0 rgba(255, 244, 220, 0.04);
       --bevel: rgba(255, 244, 220, 0.085);
       --sheet-shadow: inset 0 1px 0 var(--bevel), 0 6px 18px rgba(0, 0, 0, 0.48);
       --ink: #EDEAE4;
-      --ink-soft: #CBC6CF;
+      --ink-soft: #C5C0C9;
       --muted: #A29DAA;
       --hair: #2B2930;
       --hair-strong: #3C3943;
       --field: #131217;
       --accent: #3EC6E0;
       --accent-soft: rgba(62, 198, 224, 0.12);
+      --accent-ink: #8CD9E9;
       --problem: #FF6B60;
-      --problem-soft: rgba(255, 107, 96, 0.14);
-      --warn-ink: #FFCB47;
-      --warn-bg: rgba(255, 184, 0, 0.15);
+      --problem-soft: rgba(255, 107, 96, 0.12);
+      --warn: #FFB800;
+      --warn-ink: #F5C342;
+      --warn-bg: rgba(255, 184, 0, 0.14);
       --warn-border: rgba(255, 203, 71, 0.45);
-      --ok-ink: #5ED999;
-      --ok-bg: rgba(61, 190, 122, 0.15);
+      --ok: #3DBE7A;
+      --ok-ink: #6CDCA0;
+      --ok-bg: rgba(61, 190, 122, 0.14);
+      --preview-ring: rgba(255, 255, 255, 0.10);
       --key-bg: linear-gradient(180deg, #2A2A32, #1F1F26);
       --key-bg-hover: linear-gradient(180deg, #33333D, #25252E);
       --key-border: #383742;
@@ -157,9 +175,535 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     *, *::before, *::after { box-sizing: border-box; }
+    .mx-hidden { display: none !important; }
+    @keyframes mx-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+    .mx-trim {
+      height: 3px;
+      width: 100%;
+      flex-shrink: 0;
+      background: linear-gradient(90deg, var(--b1) 0 20%, var(--b2) 20% 40%, var(--b3) 40% 60%, var(--b4) 60% 80%, var(--b5) 80% 100%);
+    }
+
+    /* Tactile hardware keycap buttons */
+    .mx-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 1px solid var(--key-border);
+      background: var(--key-bg);
+      box-shadow: var(--key-shadow);
+      color: var(--ink);
+      font-family: var(--ui);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      white-space: nowrap;
+      transition: transform 90ms ease, background 120ms ease;
+    }
+    .mx-btn:hover:not(:disabled) { background: var(--key-bg-hover); }
+    .mx-btn:active:not(:disabled) { transform: translateY(1px); box-shadow: var(--key-active-shadow); }
+    .mx-btn:disabled { opacity: 0.55; cursor: default; }
+    .mx-btn.primary {
+      background: var(--btn-ink-bg);
+      color: var(--btn-ink-fg);
+      border-color: var(--btn-ink-border);
+      box-shadow: var(--btn-ink-shadow);
+    }
+    .mx-btn.primary:hover:not(:disabled) { background: var(--btn-ink-hover); }
+    .mx-btn.danger { color: var(--problem); border-color: rgba(186, 42, 32, 0.45); }
+    .mx-btn.danger-solid { background: #C62F24; color: #FFFFFF; border-color: #9A2017; }
+    .mx-btn.icon { width: 28px; padding: 0; font-size: 15px; }
+    .mx-btn.sm { height: 24px; padding: 0 8px; font-size: 11px; }
+    .mx-btn.ghost {
+      background: transparent; border-color: transparent; box-shadow: none;
+      color: var(--muted); padding: 0 8px;
+    }
+    .mx-btn.ghost:hover:not(:disabled) { color: var(--ink); background: var(--surface-hover); }
+
+    .mx-input {
+      width: 100%; height: 30px; padding: 0 10px; border-radius: 6px;
+      border: 1px solid var(--hair-strong); background: var(--field); color: var(--ink);
+      font-family: var(--ui); font-size: 12.5px; outline: none;
+    }
+    .mx-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+    .mx-empty { padding: 28px 16px; text-align: center; color: var(--muted); font-size: 12.5px; }
+    .mx-readonly-note {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px;
+      border-radius: 6px; background: var(--surface-head); border: 1px solid var(--hair); font-size: 12px; color: var(--muted);
+    }
+    .mx-meta-quiet { font: 500 10.5px/1 var(--ui); color: var(--muted); white-space: nowrap; }
+    .mx-meta-mono { font: 500 10.5px/1 var(--mono); color: var(--muted); white-space: nowrap; }
+  `;
+
+  const BRAND_DOC_STYLE_CSS = `
+    a[aria-label="T3 Code home"] {
+      position: relative !important;
+      display: inline-flex !important;
+      align-items: center !important;
+      flex-shrink: 0 !important;
+      width: auto !important;
+      min-width: var(--mx-home-brand-w, 108px) !important;
+      color: transparent !important;
+    }
+    a[aria-label="T3 Code home"] > *,
+    a[aria-label="T3 Code home"] svg {
+      opacity: 0 !important;
+      pointer-events: none !important;
+    }
+    [data-slot="sidebar-wrapper"][data-sidebar-state="collapsed"]:not([data-sidebar-drag-state="expanded"]) {
+      --workspace-titlebar-content-left: calc(
+        var(--workspace-controls-left, 10px) +
+        var(--workspace-titlebar-control-size, 28px) +
+        6px +
+        var(--mx-home-brand-compact-w, 104px) +
+        8px
+      ) !important;
+    }
+  `;
+
+  const BRAND_HOST_CSS = `
+    :host {
+      all: initial;
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 55;
+      font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    ${SHARED_TOKENS_CSS}
+
+    .mx-home-brand {
+      position: fixed;
+      left: var(--mx-brand-left, 50px);
+      top: var(--mx-brand-top, 12px);
+      height: 28px;
+      padding: 0 8px 0 5px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+      pointer-events: auto;
+      -webkit-app-region: no-drag;
+      app-region: no-drag;
+      transition: background 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+    }
+    .mx-home-brand[data-mode="collapsed"] {
+      background: var(--dock-bg);
+      border-color: var(--dock-border);
+      padding: 0 7px 0 5px;
+    }
+    .mx-home-brand:hover {
+      background: var(--dock-bg-hover);
+      border-color: var(--dock-border-hover);
+    }
+    .mx-home-brand:active {
+      background: var(--dock-bg-active);
+    }
+    .mx-home-brand:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .mx-home-brand[data-has-needs="true"]:not([data-active="true"]) {
+      border-color: var(--warn-border);
+      background: var(--warn-bg);
+    }
+    .mx-home-brand[data-active="true"] {
+      background: var(--surface);
+      border-color: var(--accent);
+      box-shadow: var(--sheet-shadow);
+    }
+    .mx-home-brand-mark {
+      width: 18px;
+      height: 18px;
+      display: block;
+      flex-shrink: 0;
+      border-radius: 4px;
+      box-shadow: 0 0 0 1px rgba(255, 244, 220, 0.14), 0 1px 2px rgba(0, 0, 0, 0.22);
+    }
+    .mx-home-brand-word {
+      font-family: var(--display);
+      font-weight: 400;
+      font-size: 11.5px;
+      line-height: 1;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--ink);
+    }
+    .mx-home-brand-needs {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding-left: 2px;
+    }
+    .mx-home-brand-dot {
+      width: 6.5px;
+      height: 6.5px;
+      border-radius: 50%;
+      background: var(--warn);
+      flex-shrink: 0;
+    }
+    .mx-home-brand-count {
+      font: 700 10.5px/1 var(--mono);
+      color: var(--warn-ink);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .mx-home-brand { transition: none !important; }
+    }
+  `;
+
+  const HOME_HOST_CSS = `
+    :host {
+      all: initial;
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 35;
+      font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    ${SHARED_TOKENS_CSS}
+
+    .mx-home-stage {
+      position: fixed;
+      left: var(--mx-stage-left, 0px);
+      top: var(--mx-stage-top, 0px);
+      width: var(--mx-stage-width, 100vw);
+      height: var(--mx-stage-height, 100vh);
+      pointer-events: auto;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      background: radial-gradient(var(--grain) 1px, transparent 1px), var(--ground);
+      background-size: 5px 5px;
+    }
+    .mx-home-stage > .mx-trim {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 2;
+      pointer-events: none;
+    }
+
+    .mx-home-topbar {
+      position: relative;
+      height: var(--mx-stage-topbar-h, 52px);
+      min-height: var(--mx-stage-topbar-h, 52px);
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 var(--mx-stage-pad-right, 160px) 0 var(--mx-stage-pad-left, 24px);
+      background: var(--surface-head);
+      border-bottom: 1px solid var(--hair);
+      -webkit-app-region: drag;
+      app-region: drag;
+    }
+    .mx-home-topbar button, .mx-home-topbar a, .mx-home-topbar input, .mx-home-topbar .mx-filter-bar {
+      -webkit-app-region: no-drag;
+      app-region: no-drag;
+    }
+
+    .mx-board-title-wrap { display: flex; align-items: center; gap: 9px; min-width: 0; overflow: hidden; }
+    .mx-board-dash { width: 14px; height: 4.5px; border-radius: 2px; background: var(--b5); flex-shrink: 0; }
+    .mx-board-title {
+      font-family: var(--display); font-weight: 400; font-size: 14px; line-height: 1;
+      letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink); flex-shrink: 0;
+    }
+    .mx-board-sub {
+      font: 500 11px/1 var(--mono); color: var(--muted);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .mx-board-controls {
+      display: flex; align-items: center; gap: 7px; flex-shrink: 0;
+    }
+    .mx-filter-bar {
+      display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+      border-radius: 7px; background: var(--well); box-shadow: var(--well-shadow);
+    }
+    .mx-filter-btn {
+      appearance: none; border: 1px solid transparent; background: transparent;
+      color: var(--muted); font: 600 11px/1 var(--ui); padding: 4px 8px;
+      border-radius: 5px; cursor: pointer; white-space: nowrap;
+      transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+    }
+    .mx-filter-btn:hover { color: var(--ink); }
+    .mx-filter-btn[aria-pressed="true"] {
+      background: var(--surface); border-color: var(--hair-strong); color: var(--ink);
+      box-shadow: var(--sheet-shadow);
+    }
+
+    .mx-home-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      overflow-x: hidden;
+      padding: 24px 28px 40px;
+    }
+    .mx-home-canvas {
+      width: 100%;
+      max-width: 900px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .mx-canvas-filter-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .mx-b-section { display: flex; flex-direction: column; gap: 9px; }
+    .mx-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .mx-sec-label {
+      font: 700 10.5px/1 var(--ui); letter-spacing: 0.07em; text-transform: uppercase;
+      color: var(--muted); display: inline-flex; align-items: center; gap: 7px;
+    }
+    .mx-sec-right { display: inline-flex; align-items: center; gap: 4px; }
+    .mx-sec-action {
+      appearance: none; border: 1px solid transparent; background: transparent;
+      font: 500 11.5px/1 var(--ui); color: var(--muted); cursor: pointer;
+      padding: 4px 7px; border-radius: 5px;
+    }
+    .mx-sec-action:hover:not(:disabled) { color: var(--ink); background: var(--surface-hover); }
+    .mx-sec-action:disabled { opacity: 0.4; cursor: default; }
+
+    .mx-b-led { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .mx-b-led.live { background: var(--ok); }
+    .mx-b-led.pulse { background: var(--accent); animation: mx-pulse 2s ease-in-out infinite; }
+    .mx-b-led.warn { background: var(--warn); }
+    .mx-b-led.err { background: var(--problem); }
+    .mx-b-led.idle { background: var(--muted); opacity: 0.45; }
+    .mx-b-led.merged {
+      background: transparent; border: 1.5px solid var(--accent);
+      box-shadow: inset 0 -2.5px 0 var(--accent);
+    }
+
+    /* Stacked Needs You Deck */
+    .mx-deck-wrap { position: relative; padding-bottom: 14px; }
+    .mx-deck-wrap.one, .mx-deck-wrap.spread { padding-bottom: 0; }
+    .mx-deck-wrap.two { padding-bottom: 8px; }
+    .mx-deck-peek-1, .mx-deck-peek-2 {
+      position: absolute; left: 18px; right: 18px; bottom: 0; height: 18px;
+      border-radius: 10px; background: var(--surface-2); border: 1px solid var(--hair);
+      pointer-events: none;
+    }
+    .mx-deck-peek-1 {
+      left: 9px; right: 9px; bottom: 6px;
+      background: var(--surface); border-color: var(--hair-strong); opacity: 0.85;
+    }
+    .mx-deck-wrap.one .mx-deck-peek-1,
+    .mx-deck-wrap.one .mx-deck-peek-2,
+    .mx-deck-wrap.spread .mx-deck-peek-1,
+    .mx-deck-wrap.spread .mx-deck-peek-2,
+    .mx-deck-wrap.two .mx-deck-peek-2 { display: none; }
+
+    .mx-needs-stack { display: flex; flex-direction: column; gap: 12px; position: relative; z-index: 2; }
+    .mx-need-card {
+      background: var(--surface); border: 1px solid var(--hair-strong); border-radius: 10px;
+      padding: 15px 17px; box-shadow: var(--sheet-shadow);
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .mx-need-meta {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font: 500 11.5px/1.2 var(--ui); color: var(--muted);
+    }
+    .mx-need-meta-left { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+    .mx-need-meta strong { color: var(--ink-soft); font-weight: 600; }
+    .mx-meta-host {
+      font: 600 10px/1 var(--mono); color: var(--accent-ink); background: var(--accent-soft);
+      padding: 3px 6px; border-radius: 5px; white-space: nowrap; flex-shrink: 0;
+    }
+    .mx-need-title {
+      font: 600 14.5px/1.35 var(--ui); color: var(--ink); letter-spacing: -0.012em;
+      overflow-wrap: anywhere;
+    }
+    .mx-need-note {
+      font: 400 12.5px/1.5 var(--ui); color: var(--muted); margin-top: -2px;
+      display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+      overflow-wrap: anywhere;
+    }
+    .mx-need-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-top: 2px; }
+    .mx-inline-reply { display: flex; align-items: center; gap: 7px; width: 100%; }
+    .mx-inline-reply .mx-input { flex: 1; min-width: 0; height: 30px; font-size: 12.5px; }
+    .mx-kbd {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 16px; height: 16px; padding: 0 4px; border-radius: 3.5px;
+      font: 700 9.5px/1 var(--mono); background: rgba(128, 128, 140, 0.22); color: inherit; opacity: 0.85;
+    }
+
+    .mx-calm-banner {
+      background: var(--surface); border: 1px solid var(--hair); border-radius: 10px;
+      padding: 15px 17px; display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; box-shadow: var(--sheet-shadow);
+    }
+    .mx-calm-left {
+      display: flex; align-items: center; gap: 10px; font: 500 13px/1.3 var(--ui); color: var(--ink-soft);
+    }
+
+    /* Sandboxed HTML Render & Image Preview */
+    .mx-render-preview {
+      position: relative; border-radius: 8px; overflow: hidden;
+      background: var(--well); border: 1px solid var(--hair-strong);
+      transition: border-color 140ms ease;
+    }
+    .mx-render-preview::after {
+      content: ""; position: absolute; inset: 0; border-radius: inherit;
+      box-shadow: inset 0 0 0 1px var(--preview-ring); pointer-events: none;
+    }
+    .mx-render-preview:hover { border-color: var(--accent); }
+    .mx-render-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 10px; background: var(--surface-head); border-bottom: 1px solid var(--hair);
+      font: 600 11px/1 var(--ui); color: var(--ink-soft);
+    }
+    .mx-render-bar-left {
+      display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .mx-render-expand {
+      appearance: none; border: 0; background: transparent; padding: 2px 5px; border-radius: 4px;
+      font: 600 11px/1 var(--ui); color: var(--accent-ink); cursor: pointer; flex-shrink: 0;
+    }
+    .mx-render-expand:hover { background: var(--accent-soft); }
+    .mx-preview-frame {
+      display: block; width: 100%; border: 0; background: var(--surface);
+    }
+    .mx-preview-img {
+      display: block; width: 100%; max-height: 240px; object-fit: contain; background: var(--well);
+      cursor: pointer;
+    }
+    .mx-preview-placeholder {
+      padding: 20px 14px; text-align: center; font: 500 11.5px/1.3 var(--ui); color: var(--muted);
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+    }
+
+    /* Zero-pill Workstream & Thread Sheets */
+    .mx-ws-sheet {
+      background: var(--surface); border: 1px solid var(--hair); border-radius: 10px;
+      overflow: hidden; box-shadow: var(--sheet-shadow);
+    }
+    .mx-ws-row-wrap { border-bottom: 1px solid var(--hair); }
+    .mx-ws-row-wrap:last-child { border-bottom: none; }
+    .mx-ws-row {
+      width: 100%; border: 0; background: transparent; color: inherit; text-align: left;
+      display: flex; align-items: center; gap: 10px; padding: 10px 15px; cursor: pointer;
+      font-family: var(--ui); transition: background 100ms ease;
+    }
+    .mx-ws-row:hover { background: var(--surface-hover); }
+    .mx-ws-row.failed { background: var(--problem-soft); }
+    .mx-ws-row.merged .mx-ws-title { color: var(--ink-soft); }
+    .mx-ws-main {
+      flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 7px;
+      overflow: hidden;
+    }
+    .mx-ws-proj {
+      font: 600 11.5px/1.2 var(--ui); color: var(--muted); flex-shrink: 0;
+    }
+    .mx-ws-title {
+      flex: 1; min-width: 0; font: 500 12.5px/1.35 var(--ui); color: var(--ink);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .mx-ws-right { display: inline-flex; align-items: center; gap: 9px; flex-shrink: 0; }
+    .mx-meta-ok { font: 600 11px/1 var(--ui); color: var(--ok-ink); white-space: nowrap; }
+    .mx-meta-warn { font: 600 11px/1 var(--ui); color: var(--warn-ink); white-space: nowrap; }
+    .mx-meta-err { font: 600 11px/1 var(--ui); color: var(--problem); white-space: nowrap; }
+    .mx-meta-preview {
+      display: inline-flex; align-items: center; gap: 3px;
+      font: 600 10.5px/1 var(--ui); color: var(--ink-soft);
+      background: var(--surface-head); border: 1px solid var(--hair-strong);
+      padding: 3px 7px; border-radius: 5px; cursor: pointer; white-space: nowrap;
+    }
+    .mx-meta-preview:hover { border-color: var(--accent); color: var(--ink); }
+
+    .mx-ws-detail {
+      padding: 2px 15px 13px 32px; display: flex; flex-direction: column; gap: 8px;
+      font: 400 12px/1.5 var(--ui); color: var(--muted);
+    }
+    .mx-ws-detail-meta {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      font: 500 11px/1.3 var(--mono); color: var(--muted);
+    }
+    .mx-ws-detail-snippet {
+      color: var(--ink-soft); font: 400 12px/1.5 var(--ui); overflow-wrap: anywhere;
+    }
+    .mx-ws-detail-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+
+    /* Quiet collapsible Done (recent) sheet */
+    .mx-quiet-sheet {
+      background: var(--surface); border: 1px solid var(--hair); border-radius: 10px;
+      box-shadow: var(--sheet-shadow); overflow: hidden;
+    }
+    .mx-quiet-toggle {
+      width: 100%; border: 0; background: transparent; color: var(--muted);
+      padding: 10px 15px; display: flex; align-items: center; justify-content: space-between;
+      cursor: pointer; font: 700 10.5px/1 var(--ui); letter-spacing: 0.07em; text-transform: uppercase;
+    }
+    .mx-quiet-toggle:hover { color: var(--ink); background: var(--surface-hover); }
+    .mx-done-list {
+      border-top: 1px solid var(--hair); padding: 9px 15px 11px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .mx-done-row {
+      display: flex; align-items: center; gap: 8px; font: 400 12px/1.35 var(--ui); color: var(--ink-soft);
+    }
+    .mx-done-ck { color: var(--ok-ink); font-weight: 700; flex-shrink: 0; }
+    .mx-done-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .mx-done-link {
+      font: 500 11px/1 var(--mono); color: var(--accent-ink); text-decoration: none; flex-shrink: 0;
+    }
+    .mx-done-link:hover { text-decoration: underline; }
+    .mx-done-age { font: 500 11px/1 var(--ui); color: var(--muted); flex-shrink: 0; }
+
+    /* Dedicated Home Confirmation Toast Slot (sibling outside .mx-home-canvas) */
+    .mx-board-toast-slot {
+      position: absolute; left: 28px; right: 28px; bottom: 16px; z-index: 10;
+      display: flex; justify-content: center; pointer-events: none;
+    }
+    .mx-board-toast {
+      width: 100%; max-width: 900px; pointer-events: auto;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 8px 12px; border-radius: 8px;
+      background: var(--surface-head); border: 1px solid var(--accent);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+      font: 500 12px/1.25 var(--ui); color: var(--ink);
+    }
+    .mx-board-toast.error { border-color: var(--problem); color: var(--problem); }
+
+    @media (prefers-reduced-motion: reduce) {
+      .mx-b-led, .mx-btn, .mx-filter-btn, .mx-ws-row { transition: none !important; animation: none !important; }
+    }
+  `;
+
+  const CSS = `
+    :host {
+      all: initial;
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 2147483000;
+      font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    ${SHARED_TOKENS_CSS}
 
     /* Header-Docked Mixtape Toolbar Button (flush inside T3 Code's topbar, non-floating, non-draggable) */
-    .mx-pill, .mx-backdrop, .mx-drawer {
+    .mx-pill, .mx-backdrop, .mx-drawer, .mx-lightbox {
       pointer-events: auto;
       -webkit-app-region: no-drag;
       app-region: no-drag;
@@ -271,14 +815,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       transition: transform 200ms cubic-bezier(.2,.8,.2,1);
     }
     .mx-drawer.open { transform: translateX(0); }
-    .mx-hidden { display: none !important; }
-
-    .mx-trim {
-      height: 3px;
-      width: 100%;
-      flex-shrink: 0;
-      background: linear-gradient(90deg, var(--b1) 0 20%, var(--b2) 20% 40%, var(--b3) 40% 60%, var(--b4) 60% 80%, var(--b5) 80% 100%);
-    }
 
     .mx-header {
       position: relative;
@@ -414,42 +950,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     .mx-attention-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .mx-attention-cta { flex-shrink: 0; font-size: 11.5px; opacity: 0.9; }
 
-    /* Tactile hardware keycap buttons */
-    .mx-btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 5px;
-      height: 28px;
-      padding: 0 10px;
-      border-radius: 6px;
-      border: 1px solid var(--key-border);
-      background: var(--key-bg);
-      box-shadow: var(--key-shadow);
-      color: var(--ink);
-      font-family: var(--ui);
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      text-decoration: none;
-      white-space: nowrap;
-      transition: transform 90ms ease, background 120ms ease;
-    }
-    .mx-btn:hover:not(:disabled) { background: var(--key-bg-hover); }
-    .mx-btn:active:not(:disabled) { transform: translateY(1px); box-shadow: var(--key-active-shadow); }
-    .mx-btn:disabled { opacity: 0.55; cursor: default; }
-    .mx-btn.primary {
-      background: var(--btn-ink-bg);
-      color: var(--btn-ink-fg);
-      border-color: var(--btn-ink-border);
-      box-shadow: var(--btn-ink-shadow);
-    }
-    .mx-btn.primary:hover:not(:disabled) { background: var(--btn-ink-hover); }
-    .mx-btn.danger { color: var(--problem); border-color: rgba(186, 42, 32, 0.45); }
-    .mx-btn.danger-solid { background: #C62F24; color: #FFFFFF; border-color: #9A2017; }
-    .mx-btn.icon { width: 28px; padding: 0; font-size: 15px; }
-    .mx-btn.sm { height: 24px; padding: 0 8px; font-size: 11px; }
-
     /* Spectral Tabs */
     .mx-tabs-wrap { padding: 10px 14px 8px; border-bottom: 1px solid var(--hair); background: var(--ground); flex-shrink: 0; }
     .mx-tabs {
@@ -488,14 +988,55 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     .mx-tab-lamp { width: 18px; height: 3px; border-radius: 2px; opacity: 0.45; transition: opacity 120ms ease, box-shadow 120ms ease; }
     .mx-tab[aria-selected="true"] .mx-tab-lamp { opacity: 1; box-shadow: 0 0 6px currentColor; }
 
+    /* Full-Size Preview Lightbox (sits in high-z overlay host above sidebar & Home stage) */
+    .mx-lightbox {
+      inset: 0; z-index: 40;
+      background: rgba(8, 8, 12, 0.74);
+      padding: 20px;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .mx-lightbox-sheet {
+      width: min(880px, 100%); max-height: 92vh;
+      background: var(--surface); border: 1px solid var(--hair-strong);
+      border-radius: 12px; overflow: hidden;
+      box-shadow: 0 22px 54px rgba(0, 0, 0, 0.52);
+      display: flex; flex-direction: column;
+    }
+    .mx-lightbox-head {
+      padding: 10px 14px; background: var(--surface-head); border-bottom: 1px solid var(--hair);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0;
+    }
+    .mx-lightbox-title-wrap {
+      display: flex; align-items: center; gap: 8px; min-width: 0;
+    }
+    .mx-lightbox-title {
+      font: 600 12.5px/1.2 var(--ui); color: var(--ink);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .mx-lightbox-sandbox-tag {
+      font: 600 10px/1 var(--mono); color: var(--muted);
+      background: var(--well); padding: 2px 6px; border-radius: 4px; flex-shrink: 0;
+    }
+    .mx-lightbox-body {
+      flex: 1; min-height: 0; padding: 12px 14px; background: var(--ground);
+      display: flex; flex-direction: column; gap: 10px; overflow: auto;
+    }
+    .mx-lightbox-frame {
+      width: 100%; height: min(64vh, 540px); border: 1px solid var(--hair-strong);
+      border-radius: 8px; background: var(--surface);
+    }
+    .mx-lightbox-img {
+      display: block; max-width: 100%; max-height: min(68vh, 560px); margin: 0 auto;
+      object-fit: contain; border-radius: 8px; border: 1px solid var(--hair);
+    }
+    .mx-lightbox-foot {
+      padding: 9px 14px; background: var(--surface-head); border-top: 1px solid var(--hair);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+
     /* Toolbar & Inputs */
     .mx-toolbar { display: flex; align-items: center; gap: 8px; padding: 10px 14px 6px; flex-shrink: 0; }
-    .mx-input {
-      width: 100%; height: 30px; padding: 0 10px; border-radius: 6px;
-      border: 1px solid var(--hair-strong); background: var(--field); color: var(--ink);
-      font-family: var(--ui); font-size: 12.5px; outline: none;
-    }
-    .mx-input:focus, .mx-editor:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+    .mx-editor:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 
     /* Banner */
     .mx-banner {
@@ -802,7 +1343,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     );
   }
 
-  function cassetteMarkSvg() {
+  function cassetteMarkSvg(className = "mx-brand-mark", size = 24) {
     // Official Mixtape dark-bezel 5-stripe cassette emblem (matches assets/logo/mixtape-icon.svg).
     const stripes = [
       ["17.5", "#FF4436"],
@@ -813,7 +1354,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     ];
     return svgEl(
       "svg",
-      { class: "mx-brand-mark", width: 24, height: 24, viewBox: "0 0 64 64", fill: "none", "aria-hidden": "true" },
+      { class: className, width: size, height: size, viewBox: "0 0 64 64", fill: "none", "aria-hidden": "true" },
       svgEl("rect", { width: 64, height: 64, rx: 14, fill: "#0A0A0C" }),
       svgEl("rect", { x: 7, y: 14, width: 50, height: 36, rx: 4, fill: "#FFF4DC" }),
       stripes.map(([y, fill]) => svgEl("rect", { x: 7, y, width: 50, height: "2.6", fill })),
@@ -877,7 +1418,65 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     );
   }
 
-  function loadBrandFont() {
+  function previewFrameIconSvg() {
+    return svgEl(
+      "svg",
+      {
+        width: 11, height: 11, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
+        "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true",
+      },
+      svgEl("rect", { x: 3, y: 3, width: 18, height: 18, rx: 2 }),
+      svgEl("path", { d: "M3 9h18" }),
+    );
+  }
+
+  const HOME_SHORTCUT_HINT =
+    typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent || "")
+      ? "⌘⇧H"
+      : "Ctrl+⇧H";
+
+  const PREVIEW_ERROR_BACKOFF_MS = 30_000;
+
+  function boardSemanticFingerprint(data) {
+    if (!data || typeof data !== "object") return "";
+    return safeSerialize({ ...data, collected_at: 0 });
+  }
+
+  function isEditableNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = String(node.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return true;
+    if (node.isContentEditable) return true;
+    const ce = typeof node.getAttribute === "function" ? node.getAttribute("contenteditable") : null;
+    if (ce !== null && ce !== undefined && String(ce).toLowerCase() !== "false") return true;
+    const role = typeof node.getAttribute === "function" ? node.getAttribute("role") : null;
+    if (role && String(role).toLowerCase() === "textbox") return true;
+    return false;
+  }
+
+  function hasEditableInTree(startNode) {
+    let cur = startNode;
+    while (cur && cur.nodeType === 1) {
+      if (isEditableNode(cur)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isEditableEvent(e, shadowRoots = []) {
+    if (!e) return false;
+    const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    for (const node of path) {
+      if (isEditableNode(node)) return true;
+    }
+    if (hasEditableInTree(e.target)) return true;
+    for (const root of shadowRoots) {
+      if (root && root.activeElement && hasEditableInTree(root.activeElement)) return true;
+    }
+    return false;
+  }
+
+  function loadBrandFont(onLoaded) {
     if (typeof FontFace === "undefined" || !document.fonts) return;
     try {
       const face = new FontFace(
@@ -886,7 +1485,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         { weight: "400", style: "normal", display: "swap" },
       );
       document.fonts.add(face);
-      face.load().catch(() => {});
+      face
+        .load()
+        .then(() => {
+          if (typeof onLoaded === "function") onLoaded();
+        })
+        .catch(() => {});
     } catch {
       // Ignore environments where FontFace construction is restricted.
     }
@@ -1007,9 +1611,18 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.host.id = "mixtape-t3-overlay-host";
       this.shadow = this.host.attachShadow({ mode: "closed" });
 
+      this.homeHost = document.createElement("div");
+      this.homeHost.id = "mixtape-t3-home-host";
+      this.homeShadow = this.homeHost.attachShadow({ mode: "closed" });
+
+      this.brandHost = document.createElement("div");
+      this.brandHost.id = "mixtape-t3-brand-host";
+      this.brandShadow = this.brandHost.attachShadow({ mode: "closed" });
+
       this.cache = createOverlayCache();
       this.state = {
         open: false,
+        homeOpen: false,
         settingsOpen: false,
         tab: "skills",
         search: "",
@@ -1020,6 +1633,19 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         review: null,
         reviewLoading: false,
         reviewBusyId: null,
+        board: null,
+        boardLoading: false,
+        boardError: null,
+        boardFetchedAt: 0,
+        boardFilter: "all",
+        boardDeckIndex: 0,
+        boardDeckSpread: false,
+        boardExpandedRows: new Set(),
+        boardDoneOpen: false,
+        boardReplyDrafts: new Map(),
+        boardBusyNeedId: null,
+        boardToast: null,
+        lightbox: null,
         busySkills: new Set(),
         busyControls: new Set(),
         importingGithub: false,
@@ -1042,32 +1668,99 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.detailCache = this.cache.detailCache;
       this.detailVersions = this.cache.detailVersions;
       this.skillMutationChains = this.cache.skillMutationChains;
+      this._previewGrants = new Map();
+      this._boardInFlight = null;
+      this._boardReqSeq = 0;
+      this._boardSerialized = "";
+      this._boardHasRendered = false;
+      this._boardRefreshBtn = null;
+      this._boardToastTimer = null;
       this._detailReqSeq = 0;
       this._lastRenderKey = "";
+      this._bypassHomeIntercept = false;
+      this._destroyed = false;
+      this._lastHref = window.location.href;
+      this._lastExpandedBrandW = 0;
+      this._lastCompactBrandW = 0;
+      this._lastDockRightEdge = null;
+      this._lastTopbarHeight = 52;
+      this._homeCompactHeader = false;
+      this._origPushState = null;
+      this._origReplaceState = null;
+
+      const theme = detectTheme();
 
       const style = document.createElement("style");
       style.textContent = CSS;
       this.shadow.appendChild(style);
-
-      this.root = el("div", { class: "mx-root", "data-theme": detectTheme(), "data-open": "false" });
+      this.root = el("div", { class: "mx-root", "data-theme": theme, "data-open": "false" });
       this.shadow.appendChild(this.root);
 
-      loadBrandFont();
+      const homeStyle = document.createElement("style");
+      homeStyle.textContent = HOME_HOST_CSS;
+      this.homeShadow.appendChild(homeStyle);
+      this.homeRoot = el("div", { class: "mx-root mx-home-root", "data-theme": theme, "data-open": "false" });
+      this.homeShadow.appendChild(this.homeRoot);
+
+      const brandStyle = document.createElement("style");
+      brandStyle.textContent = BRAND_HOST_CSS;
+      this.brandShadow.appendChild(brandStyle);
+      this.brandRoot = el("div", { class: "mx-root mx-brand-root", "data-theme": theme });
+      this.brandShadow.appendChild(this.brandRoot);
+
+      this.brandDocStyle = null;
+
+      loadBrandFont(() => {
+        if (!this._destroyed) this.scheduleDockSync();
+      });
       this.buildShell();
       this.attachHost();
       this.bindGlobalEvents();
       this.scheduleDockSync();
       this.refreshStatus();
-      this.pollTimer = window.setInterval(() => this.refreshStatus(), 30000);
+      this.refreshBoard({ background: true, silent: true });
+      this.pollTimer = window.setInterval(() => {
+        this.refreshStatus();
+        this.refreshBoard({ background: true, silent: true });
+      }, 30000);
+    }
+
+    ensureBrandDocStyle() {
+      const target = document.head || document.documentElement;
+      if (!target) return;
+      if (this.brandDocStyle && this.brandDocStyle.isConnected) return;
+      const existing = document.querySelector('style[data-mixtape-home-brand="true"]');
+      if (existing) {
+        this.brandDocStyle = existing;
+        existing.textContent = BRAND_DOC_STYLE_CSS;
+        return;
+      }
+      const st = document.createElement("style");
+      st.setAttribute("data-mixtape-home-brand", "true");
+      st.textContent = BRAND_DOC_STYLE_CSS;
+      target.appendChild(st);
+      this.brandDocStyle = st;
     }
 
     attachHost() {
+      this.ensureBrandDocStyle();
       if (!document.body) {
         window.addEventListener("DOMContentLoaded", () => this.attachHost(), { once: true });
         return;
       }
+      if (!document.body.contains(this.homeHost)) document.body.appendChild(this.homeHost);
+      if (!document.body.contains(this.brandHost)) document.body.appendChild(this.brandHost);
       if (!document.body.contains(this.host)) document.body.appendChild(this.host);
       this.scheduleDockSync();
+    }
+
+    isOwnOverlayNode(node) {
+      return Boolean(
+        node &&
+          ((this.host && this.host.contains(node)) ||
+            (this.homeHost && this.homeHost.contains(node)) ||
+            (this.brandHost && this.brandHost.contains(node))),
+      );
     }
 
     findTopHeader() {
@@ -1098,16 +1791,32 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     parsePxCssVar(node, name) {
+      if (!node) return 0;
       const n = Number.parseFloat(getComputedStyle(node).getPropertyValue(name).trim());
       return Number.isFinite(n) && n > 0 ? n : 0;
+    }
+
+    isSidebarCollapsed() {
+      const wrapper = document.querySelector('[data-slot="sidebar-wrapper"]');
+      if (!wrapper) return false;
+      const state = wrapper.getAttribute("data-sidebar-state");
+      const dragState = wrapper.getAttribute("data-sidebar-drag-state");
+      return state === "collapsed" && dragState !== "expanded";
     }
 
     scheduleDockSync() {
       if (this._dockRaf) return;
       this._dockRaf = window.requestAnimationFrame(() => {
         this._dockRaf = null;
-        this.syncDockPosition();
+        this.syncLayout();
       });
+    }
+
+    syncLayout() {
+      this.ensureBrandDocStyle();
+      this.syncDockPosition();
+      this.syncBrandSlot();
+      this.syncHomeStageBounds();
     }
 
     syncDockPosition() {
@@ -1145,7 +1854,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       let foundRightControl = false;
 
       const considerObstacle = (node) => {
-        if (!node || this.host.contains(node) || node.closest('[inert], [aria-hidden="true"]') || !this.isNodeVisible(node)) return;
+        if (!node || this.isOwnOverlayNode(node) || node.closest('[inert], [aria-hidden="true"]') || !this.isNodeVisible(node)) return;
         const r = node.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0 || r.bottom <= barTop + 2 || r.top >= barBottom - 2) return;
         if (r.right > barRight + 8 || r.left < barCenter) return;
@@ -1189,13 +1898,166 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         }
       }
 
-      const compact = rightEdge - leftContentRight < 112 || barRight - barLeft < 520;
+      const compact = rightEdge - leftContentRight < 220 || barRight - barLeft < 580;
+      this._lastDockRightEdge = rightEdge;
+      this._lastTopbarHeight = barHeight;
       this.root.style.setProperty("--mx-dock-top", `${top}px`);
       this.root.style.setProperty("--mx-dock-right", `${Math.max(8, Math.round(vw - rightEdge))}px`);
       this.pill.setAttribute("data-compact", compact ? "true" : "false");
     }
 
+    syncBrandSlot() {
+      if (!this.homeBrandBtn) return;
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const wrapper = document.querySelector('[data-slot="sidebar-wrapper"]');
+      const collapsed = this.isSidebarCollapsed();
+      const logoLink = document.querySelector('a[aria-label="T3 Code home"]');
+      const sidebarCtrl = document.querySelector("[data-sidebar-control]");
+
+      const logoVisible = Boolean(!collapsed && logoLink && this.isNodeVisible(logoLink));
+      const logoRect = logoVisible ? logoLink.getBoundingClientRect() : null;
+      const ctrlVisible = Boolean(sidebarCtrl && this.isNodeVisible(sidebarCtrl));
+      const controlRect = ctrlVisible ? sidebarCtrl.getBoundingClientRect() : null;
+
+      const varSource = wrapper || document.documentElement;
+      const controlsLeft =
+        this.parsePxCssVar(varSource, "--workspace-controls-left") ||
+        this.parsePxCssVar(document.documentElement, "--workspace-controls-left") ||
+        10;
+      const controlSize =
+        this.parsePxCssVar(varSource, "--workspace-titlebar-control-size") ||
+        this.parsePxCssVar(document.documentElement, "--workspace-titlebar-control-size") ||
+        28;
+      const topbarHeight =
+        this.parsePxCssVar(varSource, "--workspace-topbar-height") ||
+        this.parsePxCssVar(document.documentElement, "--workspace-topbar-height") ||
+        this._lastTopbarHeight ||
+        52;
+
+      const slot = computeBrandSlotLayout({
+        expanded: !collapsed,
+        logoRect,
+        controlRect,
+        controlsLeft,
+        controlSize,
+        topbarHeight,
+        brandHeight: 28,
+        viewportWidth: vw,
+      });
+
+      this.homeBrandBtn.setAttribute("data-mode", slot.mode);
+      this.brandRoot.style.setProperty("--mx-brand-left", `${slot.left}px`);
+      this.brandRoot.style.setProperty("--mx-brand-top", `${slot.top}px`);
+
+      const bw = Math.ceil(this.homeBrandBtn.getBoundingClientRect().width);
+      if (bw > 0) {
+        if (slot.mode === "expanded" && bw !== this._lastExpandedBrandW) {
+          this._lastExpandedBrandW = bw;
+          document.documentElement.style.setProperty("--mx-home-brand-w", `${bw}px`);
+        } else if (slot.mode === "collapsed" && bw !== this._lastCompactBrandW) {
+          this._lastCompactBrandW = bw;
+          document.documentElement.style.setProperty("--mx-home-brand-compact-w", `${bw}px`);
+        }
+      }
+    }
+
+    syncHomeStageBounds() {
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+      const inset = document.querySelector('main[data-slot="sidebar-inset"]');
+      const wrapper = document.querySelector('[data-slot="sidebar-wrapper"]');
+
+      if (this._headerResizeObserver && inset !== this._observedInset) {
+        if (this._observedInset) this._headerResizeObserver.unobserve(this._observedInset);
+        this._observedInset = inset;
+        if (inset) this._headerResizeObserver.observe(inset);
+      }
+      if (this._sidebarObserver && wrapper !== this._observedWrapper) {
+        this._sidebarObserver.disconnect();
+        this._observedWrapper = wrapper;
+        if (wrapper) {
+          this._sidebarObserver.observe(wrapper, {
+            attributes: true,
+            attributeFilter: ["data-sidebar-state", "data-sidebar-drag-state", "style", "class"],
+          });
+        }
+      }
+
+      const insetRect = inset && this.isNodeVisible(inset) ? inset.getBoundingClientRect() : null;
+      const brandRect = this.homeBrandBtn ? this.homeBrandBtn.getBoundingClientRect() : null;
+      const pillRect = !this.state.open && this.pill ? this.pill.getBoundingClientRect() : null;
+      const varSource = wrapper || document.documentElement;
+      const topbarHeight =
+        this.parsePxCssVar(varSource, "--workspace-topbar-height") ||
+        this.parsePxCssVar(document.documentElement, "--workspace-topbar-height") ||
+        this._lastTopbarHeight ||
+        52;
+
+      const layout = computeHomeStageLayout({
+        insetRect,
+        viewportWidth: vw,
+        viewportHeight: vh,
+        collapsed: this.isSidebarCollapsed(),
+        brandRect,
+        pillRect,
+        dockRightEdge: this._lastDockRightEdge,
+        topbarHeight,
+      });
+
+      this.homeRoot.style.setProperty("--mx-stage-left", `${layout.left}px`);
+      this.homeRoot.style.setProperty("--mx-stage-top", `${layout.top}px`);
+      this.homeRoot.style.setProperty("--mx-stage-width", `${layout.width}px`);
+      this.homeRoot.style.setProperty("--mx-stage-height", `${layout.height}px`);
+      this.homeRoot.style.setProperty("--mx-stage-topbar-h", `${layout.topbarHeight}px`);
+      this.homeRoot.style.setProperty("--mx-stage-pad-left", `${layout.padLeft}px`);
+      this.homeRoot.style.setProperty("--mx-stage-pad-right", `${layout.padRight}px`);
+
+      if (layout.compactHeader !== this._homeCompactHeader) {
+        this._homeCompactHeader = layout.compactHeader;
+        if (this.state.homeOpen) this.renderHomeBoard();
+      }
+    }
+
     buildShell() {
+      // Top-left Mixtape Home brand button (z-index: 55, replacing T3 Code logo slot)
+      this.homeBrandDot = el("span", { class: "mx-home-brand-dot", "aria-hidden": "true" });
+      this.homeBrandCount = el("span", { class: "mx-home-brand-count" }, "0");
+      this.homeBrandNeeds = el("span", { class: "mx-home-brand-needs mx-hidden" }, this.homeBrandDot, this.homeBrandCount);
+      this.homeBrandBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "mx-home-brand",
+          "data-mode": "expanded",
+          "data-active": "false",
+          "data-has-needs": "false",
+          "aria-label": "Mixtape Home Work Board",
+          "aria-pressed": "false",
+          title: `Mixtape Home (${HOME_SHORTCUT_HINT})`,
+          onClick: () => this.toggleHome(),
+        },
+        cassetteMarkSvg("mx-home-brand-mark", 18),
+        el("span", { class: "mx-home-brand-word" }, "MIXTAPE"),
+        this.homeBrandNeeds,
+      );
+      this.brandRoot.appendChild(this.homeBrandBtn);
+
+      // Full main-pane Home Work Board stage (z-index: 35, aligned to main[data-slot="sidebar-inset"])
+      this.homeTopbar = el("header", { class: "mx-home-topbar" });
+      this.homeCanvas = el("div", { class: "mx-home-canvas" });
+      this.homeScroll = el("div", { class: "mx-home-scroll" }, this.homeCanvas);
+      this.homeToastSlot = el("div", { class: "mx-board-toast-slot" });
+      this.homeStage = el(
+        "section",
+        { class: "mx-home-stage mx-hidden", role: "region", "aria-label": "Mixtape Home Work Board" },
+        el("div", { class: "mx-trim" }),
+        this.homeTopbar,
+        this.homeScroll,
+        this.homeToastSlot,
+      );
+      this.homeRoot.appendChild(this.homeStage);
+
+      // Top-right Mixtape reel pill ONLY (z-index: 2147483000)
       this.pillReelEl = cassetteReelSvg();
       this.pillStripesEl = cassetteStripesEl();
       this.pillIconSlot = el("span", { class: "mx-pill-icon", "aria-hidden": "true" });
@@ -1312,8 +2174,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.body,
       );
 
+      this.lightboxSlot = el("div");
       this.updatePillIcon();
-      this.root.append(this.pill, this.backdrop, this.drawer);
+      this.root.append(this.pill, this.backdrop, this.drawer, this.lightboxSlot);
     }
 
     setSettingsOpen(open) {
@@ -1352,15 +2215,50 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this._keyDockTimer = this._clickDockTimer = this._reattachTimer = null;
 
       this._onKeydown = (e) => {
-        if (e.key === "Escape" && this.state.settingsOpen) {
+        const ownShadows = [this.homeShadow, this.shadow, this.brandShadow];
+        if (e.key === "Escape") {
+          if (this.state.lightbox) {
+            e.preventDefault();
+            this.closeLightbox();
+          } else if (this.state.settingsOpen) {
+            e.preventDefault();
+            this.setSettingsOpen(false);
+          } else if (this.state.open) {
+            e.preventDefault();
+            this.setOpen(false);
+          } else if (this.state.homeOpen) {
+            if (e.defaultPrevented) return;
+            e.preventDefault();
+            this.closeHome();
+          }
+          return;
+        }
+        if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && !e.repeat && e.key.toLowerCase() === "h") {
+          if (isEditableEvent(e, ownShadows)) return;
           e.preventDefault();
-          this.setSettingsOpen(false);
-        } else if (e.key === "Escape" && this.state.open) {
-          e.preventDefault();
-          this.setOpen(false);
-        } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "m") {
+          this.toggleHome();
+        } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.repeat && e.key.toLowerCase() === "m") {
           e.preventDefault();
           this.setOpen(!this.state.open);
+        } else if (
+          this.state.homeOpen &&
+          !this.state.lightbox &&
+          !this.state.open &&
+          !this.state.settingsOpen &&
+          !e.defaultPrevented &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          !e.shiftKey &&
+          !e.repeat &&
+          /^[1-9]$/.test(e.key) &&
+          !isEditableEvent(e, ownShadows)
+        ) {
+          const choiceBtn = this.findActiveNeedChoiceButton(e.key);
+          if (choiceBtn && !choiceBtn.disabled) {
+            e.preventDefault();
+            choiceBtn.click();
+          }
         } else if (
           this.state.open &&
           (e.metaKey || e.ctrlKey) &&
@@ -1379,25 +2277,107 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       };
       window.addEventListener("keydown", this._onKeydown);
 
-      this._syncTheme = () => this.root.setAttribute("data-theme", detectTheme());
+      this._syncTheme = () => {
+        const t = detectTheme();
+        this.root.setAttribute("data-theme", t);
+        if (this.homeRoot) this.homeRoot.setAttribute("data-theme", t);
+        if (this.brandRoot) this.brandRoot.setAttribute("data-theme", t);
+      };
       this._mql = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
       if (this._mql) this._mql.addEventListener("change", this._syncTheme);
       this._themeObserver = new MutationObserver(this._syncTheme);
       this._themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme", "style"] });
 
       this._onResize = () => this.scheduleDockSync();
-      for (const ev of ["resize", "popstate", "hashchange"]) window.addEventListener(ev, this._onResize);
+      window.addEventListener("resize", this._onResize);
 
-      this._onWindowClick = (e) => { if (!this.host.contains(e.target)) deferDock("_clickDockTimer"); };
+      this._onLocationChange = () => {
+        const nextHref = window.location.href;
+        if (nextHref !== this._lastHref) {
+          this._lastHref = nextHref;
+          if (this.state.homeOpen) this.closeHome();
+        }
+        this.scheduleDockSync();
+      };
+      window.addEventListener("popstate", this._onLocationChange);
+      window.addEventListener("hashchange", this._onLocationChange);
+      if (window.navigation && typeof window.navigation.addEventListener === "function") {
+        window.navigation.addEventListener("currententrychange", this._onLocationChange);
+      } else if (window.history && typeof window.history.pushState === "function") {
+        this._origPushState = window.history.pushState;
+        this._origReplaceState = window.history.replaceState;
+        const self = this;
+        window.history.pushState = function (...args) {
+          const ret = self._origPushState.apply(this, args);
+          self._onLocationChange();
+          return ret;
+        };
+        window.history.replaceState = function (...args) {
+          const ret = self._origReplaceState.apply(this, args);
+          self._onLocationChange();
+          return ret;
+        };
+      }
+
+      this._onWindowClick = (e) => {
+        const target = e.target;
+        if (this.isOwnOverlayNode(target)) return;
+
+        const isUnmodifiedPrimary =
+          e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
+
+        if (target && typeof target.closest === "function") {
+          const logoLink = target.closest('a[aria-label="T3 Code home"]');
+          if (logoLink && isUnmodifiedPrimary && !this._bypassHomeIntercept) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+            this.toggleHome();
+            return;
+          }
+
+          if (this.state.homeOpen && isUnmodifiedPrimary) {
+            const inSidebar = target.closest(
+              '[data-slot="sidebar-container"][data-app-sidebar], [data-mobile="true"][data-slot="sidebar"]',
+            );
+            if (inSidebar) {
+              const isExcluded = Boolean(
+                target.closest(
+                  'button[data-sidebar-row][aria-expanded], [data-sidebar="rail"], [data-sidebar-control], input, textarea, select',
+                ),
+              );
+              const isDismissTarget = Boolean(
+                !isExcluded &&
+                  target.closest(
+                    'li[data-thread-item] [data-sidebar-row], [data-testid="sidebar-draft-row"], [data-sidebar="footer"] button, [data-sidebar="menu-button"][aria-label="New thread"], [data-sidebar-action-for]',
+                  ),
+              );
+              if (isDismissTarget) {
+                this.closeHome();
+              }
+            }
+          }
+        }
+
+        deferDock("_clickDockTimer");
+      };
       window.addEventListener("click", this._onWindowClick, true);
 
-      this._dockHeader = this._dockControls = null;
+      this._dockHeader = this._dockControls = this._observedInset = this._observedWrapper = null;
       if (typeof ResizeObserver !== "undefined") {
         this._headerResizeObserver = new ResizeObserver(() => this.scheduleDockSync());
         this._headerResizeObserver.observe(document.documentElement);
+        if (this.homeBrandBtn) this._headerResizeObserver.observe(this.homeBrandBtn);
       }
+      this._sidebarObserver = new MutationObserver(() => this.scheduleDockSync());
       this._dockCheckTimer = window.setInterval(() => {
-        if (!this._dockHeader || !this._dockHeader.isConnected || (this._dockControls && !this._dockControls.isConnected)) {
+        if (
+          !this._dockHeader ||
+          !this._dockHeader.isConnected ||
+          (this._dockControls && !this._dockControls.isConnected) ||
+          (this._observedInset && !this._observedInset.isConnected) ||
+          (this._observedWrapper && !this._observedWrapper.isConnected)
+        ) {
           this.scheduleDockSync();
         }
       }, 1000);
@@ -1406,7 +2386,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         if (this._reattachTimer) return;
         this._reattachTimer = window.setTimeout(() => {
           this._reattachTimer = null;
-          if (document.body && !document.body.contains(this.host)) document.body.appendChild(this.host);
+          this.ensureBrandDocStyle();
+          if (document.body) {
+            if (!document.body.contains(this.homeHost)) document.body.appendChild(this.homeHost);
+            if (!document.body.contains(this.brandHost)) document.body.appendChild(this.brandHost);
+            if (!document.body.contains(this.host)) document.body.appendChild(this.host);
+          }
           this.scheduleDockSync();
         }, 120);
       });
@@ -1417,22 +2402,46 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     }
 
     destroy() {
+      this._destroyed = true;
       for (const k of ["pollTimer", "_dockCheckTimer"]) {
         if (this[k]) { window.clearInterval(this[k]); this[k] = null; }
       }
       if (this._dockRaf) { window.cancelAnimationFrame(this._dockRaf); this._dockRaf = null; }
-      for (const k of ["_clickDockTimer", "_keyDockTimer", "_reattachTimer"]) {
+      for (const k of ["_clickDockTimer", "_keyDockTimer", "_reattachTimer", "_boardToastTimer"]) {
         if (this[k]) { window.clearTimeout(this[k]); this[k] = null; }
       }
       if (this._onKeydown) window.removeEventListener("keydown", this._onKeydown);
-      if (this._onResize) {
-        for (const ev of ["resize", "popstate", "hashchange"]) window.removeEventListener(ev, this._onResize);
+      if (this._onResize) window.removeEventListener("resize", this._onResize);
+      if (this._onPageHide) window.removeEventListener("pagehide", this._onPageHide);
+      if (this._onLocationChange) {
+        window.removeEventListener("popstate", this._onLocationChange);
+        window.removeEventListener("hashchange", this._onLocationChange);
+        if (window.navigation && typeof window.navigation.removeEventListener === "function") {
+          window.navigation.removeEventListener("currententrychange", this._onLocationChange);
+        }
+      }
+      if (this._origPushState) {
+        window.history.pushState = this._origPushState;
+        this._origPushState = null;
+      }
+      if (this._origReplaceState) {
+        window.history.replaceState = this._origReplaceState;
+        this._origReplaceState = null;
       }
       if (this._onWindowClick) window.removeEventListener("click", this._onWindowClick, true);
       if (this._mql && this._syncTheme) this._mql.removeEventListener("change", this._syncTheme);
-      for (const obs of [this._headerResizeObserver, this._themeObserver, this._bodyObserver]) {
+      for (const obs of [this._headerResizeObserver, this._sidebarObserver, this._themeObserver, this._bodyObserver]) {
         if (obs) obs.disconnect();
       }
+      if (this.brandDocStyle && this.brandDocStyle.parentNode) {
+        this.brandDocStyle.parentNode.removeChild(this.brandDocStyle);
+      }
+      for (const node of [this.host, this.homeHost, this.brandHost]) {
+        if (node && node.parentNode) node.parentNode.removeChild(node);
+      }
+      document.documentElement.style.removeProperty("--mx-home-brand-w");
+      document.documentElement.style.removeProperty("--mx-home-brand-compact-w");
+      globalThis.__MIXTAPE_T3_OVERLAY__ = false;
     }
 
     setBanner(kind, text) {
@@ -1494,6 +2503,31 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     visibleTabs() {
       return computeVisibleTabs(this.state.features);
+    }
+
+    boardNeedsCount() {
+      const b = this.state.board;
+      return b && Array.isArray(b.waiting_on_you) ? b.waiting_on_you.length : 0;
+    }
+
+    updateHomeBrandUi() {
+      const count = this.boardNeedsCount();
+      const hasNeeds = count > 0;
+      const active = Boolean(this.state.homeOpen);
+      if (this.homeBrandBtn) {
+        this.homeBrandBtn.setAttribute("data-active", active ? "true" : "false");
+        this.homeBrandBtn.setAttribute("data-has-needs", hasNeeds ? "true" : "false");
+        this.homeBrandBtn.setAttribute("aria-pressed", active ? "true" : "false");
+        this.homeBrandBtn.setAttribute(
+          "aria-label",
+          hasNeeds
+            ? `Mixtape Home Work Board (${count} waiting on you)`
+            : "Mixtape Home Work Board",
+        );
+      }
+      if (this.homeBrandCount) this.homeBrandCount.textContent = String(count);
+      if (this.homeBrandNeeds) this.homeBrandNeeds.classList.toggle("mx-hidden", !hasNeeds);
+      this.scheduleDockSync();
     }
 
     renderTabs() {
@@ -1842,6 +2876,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         } else {
           await this.loadTab(this.state.tab, { background: this.state.items[this.state.tab] !== null, force: true });
         }
+        if (this.state.homeOpen) {
+          this.refreshBoard({ background: Boolean(this.state.board), force: true });
+        }
         if (res && (res.mode === "run" || (res.status && res.status.state === "syncing"))) {
           window.setTimeout(() => this.refreshStatus(), 1200);
           window.setTimeout(() => this.refreshStatus(), 3500);
@@ -1851,6 +2888,95 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       } finally {
         this.state.syncing = false;
         this.updateStatusUi();
+      }
+    }
+
+    openHome() {
+      this.state.homeOpen = true;
+      this._lastHref = window.location.href;
+      const theme = detectTheme();
+      if (this.homeRoot) {
+        this.homeRoot.setAttribute("data-theme", theme);
+        this.homeRoot.setAttribute("data-open", "true");
+      }
+      if (this.homeStage) this.homeStage.classList.remove("mx-hidden");
+      this.updateHomeBrandUi();
+      this.syncLayout();
+      this.renderHomeBoard();
+      this.renderBoardToast();
+      this.refreshBoard({ background: Boolean(this.state.board), force: true });
+    }
+
+    closeHome() {
+      if (!this.state.homeOpen) return;
+      this.state.homeOpen = false;
+      this.closeLightbox();
+      if (this.homeRoot) this.homeRoot.setAttribute("data-open", "false");
+      if (this.homeStage) this.homeStage.classList.add("mx-hidden");
+      this.updateHomeBrandUi();
+    }
+
+    toggleHome() {
+      if (this.state.homeOpen) {
+        this.closeHome();
+      } else {
+        this.openHome();
+      }
+    }
+
+    routerContext() {
+      return {
+        hasDesktopBridge: typeof window !== "undefined" && window.desktopBridge !== undefined,
+        hash: (typeof window !== "undefined" && window.location && window.location.hash) || "",
+        protocol: (typeof window !== "undefined" && window.location && window.location.protocol) || "",
+      };
+    }
+
+    navigateSpaPath(path) {
+      const cleanPath = typeof path === "string" && path.startsWith("/") ? path : "/";
+      const useHash = isHashRouterMode(this.routerContext());
+      try {
+        if (useHash) {
+          const nextHash = `#${cleanPath}`;
+          if (window.location.hash === nextHash) {
+            window.dispatchEvent(new PopStateEvent("popstate"));
+          } else {
+            window.location.hash = nextHash;
+          }
+          this._lastHref = window.location.href;
+          return true;
+        }
+        window.history.pushState({}, "", cleanPath);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+        this._lastHref = window.location.href;
+        return true;
+      } catch {
+        try {
+          window.location.assign(useHash ? `#${cleanPath}` : cleanPath);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    }
+
+    startNewChat() {
+      this.closeHome();
+      this._bypassHomeIntercept = true;
+      try {
+        const homeLink = document.querySelector('a[aria-label="T3 Code home"]');
+        if (homeLink) {
+          homeLink.click();
+          return true;
+        }
+        const newThreadBtn = document.querySelector('button[data-sidebar="menu-button"][aria-label="New thread"]');
+        if (newThreadBtn) {
+          newThreadBtn.click();
+          return true;
+        }
+        return this.navigateSpaPath("/");
+      } finally {
+        this._bypassHomeIntercept = false;
       }
     }
 
@@ -1870,7 +2996,9 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           this.backdrop.classList.add("open");
           this.drawer.classList.add("open");
         });
-        if (this.state.lastError && !this.state.banner) this.setBanner("error", this.state.lastError);
+        if (this.state.lastError && !this.state.banner) {
+          this.setBanner("error", this.state.lastError);
+        }
         this.state.tabErrors[this.state.tab] = null;
         this.refreshStatus();
         if (this.state.view.kind === "review") {
@@ -2069,6 +3197,1056 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         if (renderers[this.state.tab]) renderers[this.state.tab]();
       }
       if (preserveScroll) this.body.scrollTop = prevScroll;
+    }
+
+    // -------------------------------------------------------------------------
+    // Live Work Board (Full Main-Pane Home Stage, z-index: 35)
+    // -------------------------------------------------------------------------
+
+    isHomeActive() {
+      return Boolean(this.state.homeOpen);
+    }
+
+    renderBoardToast() {
+      if (!this.homeToastSlot) return;
+      this.homeToastSlot.textContent = "";
+      const toast = this.state.boardToast;
+      if (!toast) return;
+      this.homeToastSlot.appendChild(
+        el(
+          "div",
+          {
+            class: toast.kind === "error" ? "mx-board-toast error" : "mx-board-toast",
+            role: "status",
+          },
+          el("span", null, toast.text),
+          btn("×", {
+            variant: "sm ghost",
+            "aria-label": "Dismiss",
+            onClick: () => this.setBoardToast(null, null),
+          }),
+        ),
+      );
+    }
+
+    setBoardToast(kind, text) {
+      if (this._boardToastTimer) {
+        window.clearTimeout(this._boardToastTimer);
+        this._boardToastTimer = null;
+      }
+      this.state.boardToast = text ? { kind, text } : null;
+      if (text) {
+        this._boardToastTimer = window.setTimeout(() => {
+          this._boardToastTimer = null;
+          this.state.boardToast = null;
+          this.renderBoardToast();
+        }, 4200);
+      }
+      this.renderBoardToast();
+    }
+
+    isTypingBoardReply() {
+      const activeEl = this.homeShadow && this.homeShadow.activeElement;
+      return Boolean(activeEl && activeEl.classList && activeEl.classList.contains("mx-board-reply-input"));
+    }
+
+    boardHeaderSubtitle() {
+      const machineName = (this.state.board && this.state.board.machine_name) || "This machine";
+      const updatedAgo = this.state.boardFetchedAt ? formatRelativeTime(this.state.boardFetchedAt) : "";
+      return [machineName, updatedAgo].filter(Boolean).join(" · ");
+    }
+
+    syncBoardChromeMeta() {
+      if (this._boardRefreshBtn) {
+        this._boardRefreshBtn.disabled = Boolean(this.state.boardLoading);
+        this._boardRefreshBtn.textContent = this.state.boardLoading ? "Refreshing…" : "Refresh";
+      }
+      if (this.homeStage) {
+        const subText = this.boardHeaderSubtitle();
+        for (const subEl of this.homeStage.querySelectorAll("[data-board-sub]")) {
+          subEl.textContent = subText;
+          subEl.classList.toggle("mx-hidden", !subText);
+        }
+      }
+    }
+
+    async refreshBoard(opts = {}) {
+      const background = Boolean(opts && opts.background);
+      const silent = Boolean(opts && opts.silent);
+      const force = Boolean(opts && opts.force);
+      if (this._boardInFlight && !force) return this._boardInFlight;
+
+      const reqSeq = ++this._boardReqSeq;
+      this.state.boardLoading = true;
+      if (!this.state.board && !background && !silent && this.isHomeActive()) {
+        this.renderHomeBoard();
+      } else if (this.isHomeActive()) {
+        this.syncBoardChromeMeta();
+      }
+
+      const promise = (async () => {
+        try {
+          const data = await client.getBoard();
+          if (reqSeq !== this._boardReqSeq) return null;
+
+          const fingerprint = boardSemanticFingerprint(data);
+          const hadError = Boolean(this.state.boardError);
+          const changed = fingerprint !== this._boardSerialized || !this.state.board;
+          this.state.board = data;
+          this.state.boardError = null;
+          this.state.boardFetchedAt = Date.now();
+          this.state.boardLoading = false;
+          this.updateHomeBrandUi();
+
+          if (this.isHomeActive()) {
+            const canRenderCanvas = !this.isTypingBoardReply() || force || !background;
+            if (canRenderCanvas && (changed || hadError || !this._boardHasRendered)) {
+              this._boardSerialized = fingerprint;
+              this.renderHomeBoard();
+            } else {
+              if (!changed) this._boardSerialized = fingerprint;
+              this.syncBoardChromeMeta();
+            }
+          } else {
+            this._boardSerialized = fingerprint;
+          }
+          return data;
+        } catch (err) {
+          if (reqSeq !== this._boardReqSeq) return null;
+          this.state.boardLoading = false;
+          const msg = (err && err.message) || "Couldn't load Work Board.";
+          if (!silent) {
+            this.state.boardError = msg;
+            if (this.isHomeActive()) this.renderHomeBoard();
+          } else if (this.isHomeActive()) {
+            this.syncBoardChromeMeta();
+          }
+          return null;
+        } finally {
+          if (reqSeq === this._boardReqSeq) {
+            this.state.boardLoading = false;
+            if (this._boardInFlight === promise) this._boardInFlight = null;
+            if (this.isHomeActive()) this.syncBoardChromeMeta();
+          }
+        }
+      })();
+
+      this._boardInFlight = promise;
+      return promise;
+    }
+
+    jumpToThread(envId, threadId) {
+      const target = buildRouterThreadTarget(envId, threadId, this.routerContext());
+      if (!target) return false;
+      this.closeHome();
+      return this.navigateSpaPath(target.path);
+    }
+
+    async submitNeedAction(need, rawText) {
+      if (!need || this.state.boardBusyNeedId) return;
+      const action = buildNeedAction(need, rawText);
+      if (!action) {
+        this.setBoardToast("error", "Enter a reply before sending.");
+        return;
+      }
+      this.state.boardBusyNeedId = need.id;
+      this.setBoardToast(null, null);
+      if (this.isHomeActive()) this.renderHomeBoard();
+      try {
+        const res = await client.runBoardAction(action);
+        if (res && res.ok === false) {
+          throw new Error(res.message || "Action failed.");
+        }
+        this.state.boardReplyDrafts.delete(need.id);
+        const targetLabel = need.project_title || "thread";
+        const verb = action.type === "signal_workflow" ? "Sent workflow signal to" : "Sent reply to";
+        this.setBoardToast("ok", `${verb} ${targetLabel}.`);
+        await this.refreshBoard({ background: true, force: true });
+      } catch (err) {
+        this.setBoardToast("error", (err && err.message) || "Couldn't send reply.");
+      } finally {
+        this.state.boardBusyNeedId = null;
+        if (this.isHomeActive()) this.renderHomeBoard();
+      }
+    }
+
+    clearPreviewGrantErrors(retryMounted = false) {
+      const cleared = new Set();
+      for (const [key, entry] of this._previewGrants.entries()) {
+        if (entry && entry.status === "error") {
+          this._previewGrants.delete(key);
+          cleared.add(key);
+        }
+      }
+      if (retryMounted && cleared.size > 0 && this.homeCanvas) {
+        for (const wrap of this.homeCanvas.querySelectorAll(".mx-render-preview")) {
+          const id = wrap.getAttribute("data-preview-id");
+          if (!id || !cleared.has(id) || !wrap._mxPreview) continue;
+          this.ensurePreviewGrant(wrap._mxPreview);
+          this.hydratePreviewEmbeds(id);
+        }
+      }
+    }
+
+    retryPreviewGrant(preview) {
+      if (!preview || !preview.attachment_id) return;
+      const key = preview.attachment_id;
+      this._previewGrants.delete(key);
+      const grant = this.ensurePreviewGrant(preview);
+      this.hydratePreviewEmbeds(key);
+      if (this.state.lightbox && this.state.lightbox.preview && this.state.lightbox.preview.attachment_id === key) {
+        this.state.lightbox.resolvedUrl = grant && grant.status === "ready" ? grant.url : "";
+        this.state.lightbox.error = grant && grant.status === "error" ? grant.error : "";
+        this.renderLightbox();
+      }
+    }
+
+    ensurePreviewGrant(preview) {
+      if (!preview || !preview.attachment_id) return null;
+      const key = preview.attachment_id;
+      const existing = this._previewGrants.get(key);
+      const now = Date.now();
+      if (existing) {
+        if (existing.status === "loading") return existing;
+        if (existing.status === "ready" && now < existing.expiresAt - 30_000) return existing;
+        if (existing.status === "error" && now < Number(existing.failedAt || 0) + PREVIEW_ERROR_BACKOFF_MS) {
+          return existing;
+        }
+      }
+
+      const candidates = previewFileCandidates(preview);
+      if (!candidates.length) {
+        const bad = {
+          status: "error",
+          url: "",
+          file: "",
+          expiresAt: 0,
+          failedAt: now,
+          error: "Unsupported preview format.",
+        };
+        this._previewGrants.set(key, bad);
+        return bad;
+      }
+
+      const entry = { status: "loading", url: "", file: candidates[0], expiresAt: 0, failedAt: 0, error: "" };
+      this._previewGrants.set(key, entry);
+
+      (async () => {
+        let lastErr = "Preview unavailable.";
+        for (const file of candidates) {
+          try {
+            const res = await client.getBoardPreviewGrant(file);
+            const resolvedUrl = buildPreviewGrantUrl(API_BASE, res && res.url);
+            if (!resolvedUrl) {
+              lastErr = "Invalid preview grant URL.";
+              continue;
+            }
+            const ttlMs = Math.max(30, Number((res && res.expires_in_secs) || 300)) * 1000;
+            this._previewGrants.set(key, {
+              status: "ready",
+              url: resolvedUrl,
+              file,
+              expiresAt: Date.now() + ttlMs,
+              failedAt: 0,
+              error: "",
+            });
+            if (this.state.lightbox && this.state.lightbox.preview && this.state.lightbox.preview.attachment_id === key) {
+              this.state.lightbox.resolvedUrl = resolvedUrl;
+              this.state.lightbox.error = "";
+              this.renderLightbox();
+            }
+            if (this.isHomeActive()) this.hydratePreviewEmbeds(key);
+            return;
+          } catch (err) {
+            lastErr = (err && err.message) || lastErr;
+            if (err && err.status && err.status !== 404) break;
+          }
+        }
+        this._previewGrants.set(key, {
+          status: "error",
+          url: "",
+          file: candidates[0],
+          expiresAt: 0,
+          failedAt: Date.now(),
+          error: lastErr,
+        });
+        if (this.state.lightbox && this.state.lightbox.preview && this.state.lightbox.preview.attachment_id === key) {
+          this.state.lightbox.resolvedUrl = "";
+          this.state.lightbox.error = lastErr;
+          this.renderLightbox();
+        }
+        if (this.isHomeActive()) this.hydratePreviewEmbeds(key);
+      })();
+
+      return entry;
+    }
+
+    openLightbox(preview, meta = {}) {
+      if (!preview) return;
+      this.root.setAttribute("data-theme", detectTheme());
+      const grant = this.ensurePreviewGrant(preview);
+      this.state.lightbox = {
+        preview,
+        title: preview.title || (preview.kind === "html_render" ? "HTML Render" : "Image preview"),
+        resolvedUrl: grant && grant.status === "ready" ? grant.url : "",
+        error: grant && grant.status === "error" ? grant.error : "",
+        contextLabel: meta.contextLabel || "",
+        need: meta.need || null,
+      };
+      this.renderLightbox();
+    }
+
+    closeLightbox() {
+      if (!this.state.lightbox) return;
+      this.state.lightbox = null;
+      this.renderLightbox();
+    }
+
+    renderLightbox() {
+      if (!this.lightboxSlot) return;
+      this.lightboxSlot.textContent = "";
+      const lb = this.state.lightbox;
+      if (!lb) return;
+
+      const isHtml = String(lb.preview && lb.preview.kind) === "html_render";
+      let contentNode;
+      if (lb.resolvedUrl) {
+        contentNode = isHtml
+          ? el("iframe", {
+              class: "mx-lightbox-frame",
+              sandbox: "allow-scripts allow-forms",
+              referrerpolicy: "no-referrer",
+              title: lb.title,
+              src: lb.resolvedUrl,
+            })
+          : el("img", {
+              class: "mx-lightbox-img",
+              src: lb.resolvedUrl,
+              alt: lb.title,
+              referrerpolicy: "no-referrer",
+            });
+      } else if (lb.error) {
+        contentNode = emptyBox(
+          el("div", { style: { marginBottom: "8px" } }, lb.error),
+          btn("Retry", { variant: "sm", onClick: () => this.retryPreviewGrant(lb.preview) }),
+        );
+      } else {
+        contentNode = emptyBox("Loading sandboxed preview…");
+      }
+
+      let footer = null;
+      if (lb.contextLabel || (lb.need && lb.need.can_reply_via_cli && lb.need.choices && lb.need.choices.length)) {
+        const primaryChoice =
+          lb.need && lb.need.can_reply_via_cli && Array.isArray(lb.need.choices) && lb.need.choices[0]
+            ? lb.need.choices[0]
+            : null;
+        footer = el(
+          "div", { class: "mx-lightbox-foot" },
+          el("span", { class: "mx-meta-quiet" }, lb.contextLabel || ""),
+          primaryChoice
+            ? btn(primaryChoice, {
+                variant: "primary",
+                disabled: Boolean(this.state.boardBusyNeedId),
+                onClick: () => {
+                  const need = lb.need;
+                  this.closeLightbox();
+                  this.submitNeedAction(need, primaryChoice);
+                },
+              })
+            : null,
+        );
+      }
+
+      const sheet = el(
+        "div",
+        { class: "mx-lightbox-sheet", role: "dialog", "aria-modal": "true", "aria-label": lb.title, onClick: (e) => e.stopPropagation() },
+        el(
+          "div", { class: "mx-lightbox-head" },
+          el(
+            "div", { class: "mx-lightbox-title-wrap" },
+            el("span", { class: "mx-lightbox-title" }, lb.title),
+            isHtml ? el("span", { class: "mx-lightbox-sandbox-tag" }, "sandboxed") : null,
+          ),
+          btn("Close", { variant: "sm", onClick: () => this.closeLightbox() }),
+        ),
+        el("div", { class: "mx-lightbox-body" }, contentNode),
+        footer,
+      );
+
+      this.lightboxSlot.appendChild(
+        el("div", { class: "mx-lightbox", onClick: () => this.closeLightbox() }, sheet),
+      );
+    }
+
+    buildPreviewBodyNode(preview, grant, { contextLabel = "", need = null } = {}) {
+      const isHtml = String(preview.kind || "") === "html_render";
+      const title = preview.title || (isHtml ? "HTML preview" : "Image preview");
+      if (grant && grant.status === "ready" && grant.url) {
+        if (isHtml) {
+          const h = Math.min(Math.max(Number(preview.height || 180), 140), 250);
+          return el("iframe", {
+            class: "mx-preview-frame",
+            sandbox: "allow-scripts allow-forms",
+            referrerpolicy: "no-referrer",
+            loading: "lazy",
+            title,
+            src: grant.url,
+            style: { height: `${h}px` },
+          });
+        }
+        return el("img", {
+          class: "mx-preview-img",
+          src: grant.url,
+          alt: title,
+          loading: "lazy",
+          referrerpolicy: "no-referrer",
+          onClick: () => this.openLightbox(preview, { contextLabel, need }),
+        });
+      }
+      if (grant && grant.status === "error") {
+        return el(
+          "div",
+          { class: "mx-preview-placeholder" },
+          el("span", null, grant.error || "Preview unavailable."),
+          btn("Retry", {
+            variant: "sm",
+            "data-preview-retry": preview.attachment_id,
+            onClick: (e) => {
+              e.stopPropagation();
+              this.retryPreviewGrant(preview);
+            },
+          }),
+        );
+      }
+      return el("div", { class: "mx-preview-placeholder" }, "Loading preview…");
+    }
+
+    hydratePreviewEmbeds(attachmentId) {
+      if (!this.homeCanvas || !attachmentId) return;
+      const grant = this._previewGrants.get(attachmentId);
+      const nextState = grant ? `${grant.status}:${grant.url || grant.error || ""}` : "none";
+      for (const wrap of this.homeCanvas.querySelectorAll(".mx-render-preview")) {
+        if (wrap.getAttribute("data-preview-id") !== attachmentId) continue;
+        if (wrap._mxPreviewState === nextState) continue;
+        const bodyWrap = wrap.querySelector(".mx-render-body");
+        if (!bodyWrap || !wrap._mxPreview) continue;
+        wrap._mxPreviewState = nextState;
+        bodyWrap.textContent = "";
+        bodyWrap.appendChild(this.buildPreviewBodyNode(wrap._mxPreview, grant, wrap._mxPreviewMeta || {}));
+      }
+    }
+
+    renderPreviewEmbed(preview, { contextLabel = "", need = null } = {}) {
+      const grant = this.ensurePreviewGrant(preview);
+      const isHtml = String(preview.kind || "") === "html_render";
+      const title = preview.title || (isHtml ? "HTML preview" : "Image preview");
+      const label = isHtml ? `HTML Render · ${title}` : `Image · ${title}`;
+      const meta = { contextLabel, need };
+      const bodyWrap = el("div", { class: "mx-render-body" }, this.buildPreviewBodyNode(preview, grant, meta));
+
+      const wrap = el(
+        "div", { class: "mx-render-preview", "data-preview-id": preview.attachment_id },
+        el(
+          "div", { class: "mx-render-bar" },
+          el("span", { class: "mx-render-bar-left" }, previewFrameIconSvg(), el("span", null, label)),
+          el(
+            "button",
+            {
+              type: "button",
+              class: "mx-render-expand",
+              onClick: () => this.openLightbox(preview, meta),
+            },
+            "Expand ⤢",
+          ),
+        ),
+        bodyWrap,
+      );
+      wrap._mxPreview = preview;
+      wrap._mxPreviewMeta = meta;
+      wrap._mxPreviewState = grant ? `${grant.status}:${grant.url || grant.error || ""}` : "none";
+      return wrap;
+    }
+
+    findActiveNeedChoiceButton(digit) {
+      if (!this.homeCanvas) return null;
+      const activeEl = this.homeShadow && this.homeShadow.activeElement;
+      const focusedCard =
+        activeEl && typeof activeEl.closest === "function"
+          ? activeEl.closest(".mx-need-card")
+          : null;
+      const card = focusedCard || this.homeCanvas.querySelector(".mx-need-card");
+      if (!card) return null;
+      return card.querySelector(`button[data-choice-idx="${digit}"]`);
+    }
+
+    renderNeedCard(need, fallbackEnvId) {
+      const envId = need.environment_id || fallbackEnvId || "";
+      const threadPath = buildThreadPath(envId, need.thread_id);
+      const relTime = formatRelativeTime(need.updated_at);
+      const kindLbl = blockerKindLabel(need.kind);
+      const busy = this.state.boardBusyNeedId === need.id;
+      const anyBusy = Boolean(this.state.boardBusyNeedId);
+      const choices = Array.isArray(need.choices) ? need.choices : [];
+      const previews = Array.isArray(need.previews) ? need.previews : [];
+
+      const metaParts = [el("strong", null, need.project_title || "Workspace")];
+      if (kindLbl) metaParts.push(` · ${kindLbl}`);
+      if (relTime) metaParts.push(` · ${relTime}`);
+
+      const cardChildren = [
+        el(
+          "div", { class: "mx-need-meta" },
+          el("span", { class: "mx-need-meta-left" }, ...metaParts),
+          need.machine_name ? el("span", { class: "mx-meta-host" }, need.machine_name) : null,
+        ),
+        el("div", { class: "mx-need-title" }, need.headline || "Waiting on your input"),
+      ];
+
+      if (need.context_snippet && need.context_snippet !== need.headline) {
+        cardChildren.push(el("div", { class: "mx-need-note" }, need.context_snippet));
+      }
+
+      if (previews.length > 0) {
+        const ctxLabel = [need.project_title, need.headline].filter(Boolean).join(" · ");
+        for (const p of previews.slice(0, 2)) {
+          cardChildren.push(this.renderPreviewEmbed(p, { contextLabel: ctxLabel, need }));
+        }
+      }
+
+      if (need.can_reply_via_cli) {
+        if (choices.length > 0) {
+          cardChildren.push(
+            el(
+              "div", { class: "mx-need-actions" },
+              choices.map((choice, idx) =>
+                btn(
+                  [el("span", { class: "mx-kbd", "aria-hidden": "true" }, String(idx + 1)), el("span", null, choice)],
+                  {
+                    variant: idx === 0 ? "primary" : "",
+                    "data-choice-idx": String(idx + 1),
+                    disabled: anyBusy,
+                    onClick: () => this.submitNeedAction(need, choice),
+                  },
+                ),
+              ),
+              threadPath
+                ? btn("Open thread ↗", { variant: "ghost", onClick: () => this.jumpToThread(envId, need.thread_id) })
+                : null,
+            ),
+          );
+        }
+
+        const draft = this.state.boardReplyDrafts.get(need.id) || "";
+        const sendCurrentDraft = () => {
+          const val = (this.state.boardReplyDrafts.get(need.id) || "").trim();
+          if (val) this.submitNeedAction(need, val);
+        };
+        const inputEl = el("input", {
+          type: "text",
+          class: "mx-input mx-board-reply-input",
+          "aria-label": `Reply to ${need.project_title || "thread"}`,
+          placeholder: need.kind === "workflow_wait" ? "Send signal response…" : "Reply inline…",
+          disabled: anyBusy,
+          onInput: (e) => {
+            this.state.boardReplyDrafts.set(need.id, e.target.value);
+          },
+          onKeydown: (e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              sendCurrentDraft();
+            }
+          },
+        });
+        inputEl.value = draft;
+
+        cardChildren.push(
+          el(
+            "div", { class: "mx-inline-reply" },
+            inputEl,
+            btn(busy ? "Sending…" : "Send", {
+              variant: choices.length === 0 ? "primary" : "",
+              disabled: anyBusy,
+              onClick: sendCurrentDraft,
+            }),
+            choices.length === 0 && threadPath
+              ? btn("Open thread ↗", { variant: "ghost", onClick: () => this.jumpToThread(envId, need.thread_id) })
+              : null,
+          ),
+        );
+      } else {
+        const nativeHint =
+          need.kind === "secret_request"
+            ? "Secret values stay local — enter directly in T3 Code."
+            : need.kind === "approval_request"
+              ? "Native approval requires confirmation in T3 Code."
+              : "Complete this request directly in T3 Code.";
+        cardChildren.push(
+          el(
+            "div", { class: "mx-need-actions" },
+            threadPath
+              ? btn("Open in T3 Code ↗", {
+                  variant: "primary",
+                  onClick: () => this.jumpToThread(envId, need.thread_id),
+                })
+              : null,
+            el("span", { class: "mx-meta-quiet" }, nativeHint),
+          ),
+        );
+      }
+
+      return el("article", { class: "mx-need-card", "data-need-id": need.id }, ...cardChildren);
+    }
+
+    renderNeedsDeck(model) {
+      const needs = model.waitingOnYou;
+      const total = needs.length;
+      const section = el("section", { class: "mx-b-section", "aria-label": "Needs you" });
+
+      if (total === 0) {
+        section.append(
+          el(
+            "div", { class: "mx-sec-head" },
+            el("span", { class: "mx-sec-label" }, el("span", { class: "mx-b-led live" }), el("span", null, "Needs you")),
+          ),
+          el(
+            "div", { class: "mx-calm-banner", "data-calm": "true" },
+            el("div", { class: "mx-calm-left" }, el("span", { class: "mx-b-led live" }), el("span", null, "All clear — nothing waiting on you.")),
+          ),
+        );
+        return section;
+      }
+
+      const idx = Math.max(0, Math.min(this.state.boardDeckIndex, total - 1));
+      this.state.boardDeckIndex = idx;
+      const spread = Boolean(this.state.boardDeckSpread) || total === 1;
+      const heading = total === 1 ? "Needs you · 1" : spread ? `Needs you · ${total}` : `Needs you · ${idx + 1} of ${total}`;
+
+      const headRight = [];
+      if (total > 1) {
+        if (!spread) {
+          headRight.push(
+            el("button", {
+              type: "button", class: "mx-sec-action", "aria-label": "Previous item", disabled: idx === 0,
+              onClick: () => { this.state.boardDeckIndex = Math.max(0, idx - 1); this.renderHomeBoard(); },
+            }, "‹"),
+            el("button", {
+              type: "button", class: "mx-sec-action", "aria-label": "Next item", disabled: idx >= total - 1,
+              onClick: () => { this.state.boardDeckIndex = Math.min(total - 1, idx + 1); this.renderHomeBoard(); },
+            }, "›"),
+          );
+        }
+        headRight.push(
+          el("button", {
+            type: "button", class: "mx-sec-action",
+            onClick: () => { this.state.boardDeckSpread = !this.state.boardDeckSpread; this.renderHomeBoard(); },
+          }, this.state.boardDeckSpread ? "Stack" : `Show all ${total}`),
+        );
+      }
+
+      const visibleNeeds = spread ? needs : [needs[idx]];
+      const deckClass = [
+        "mx-deck-wrap",
+        total === 1 ? "one" : total === 2 ? "two" : "",
+        spread ? "spread" : "",
+      ].filter(Boolean).join(" ");
+
+      section.append(
+        el(
+          "div", { class: "mx-sec-head" },
+          el("span", { class: "mx-sec-label" }, el("span", { class: "mx-b-led warn" }), el("span", null, heading)),
+          headRight.length ? el("div", { class: "mx-sec-right" }, ...headRight) : null,
+        ),
+        el(
+          "div", { class: deckClass },
+          el("div", { class: "mx-needs-stack" }, visibleNeeds.map((n) => this.renderNeedCard(n, model.environmentId))),
+          el("div", { class: "mx-deck-peek-1", "aria-hidden": "true" }),
+          el("div", { class: "mx-deck-peek-2", "aria-hidden": "true" }),
+        ),
+      );
+      return section;
+    }
+
+    buildWorkstreamDetailNode(item) {
+      const threadPath = buildThreadPath(item.environmentId, item.threadId);
+      const metaTokens = [];
+      if (item.id) metaTokens.push(item.id);
+      if (item.projectTitle) metaTokens.push(item.projectTitle);
+      if (item.branch) metaTokens.push(item.branch);
+      if (item.pr && item.pr.number) {
+        const ciTxt = checksStateLabel(item.pr.checks_state);
+        metaTokens.push(ciTxt ? `PR #${item.pr.number} (${ciTxt})` : `PR #${item.pr.number}`);
+      }
+      if (item.verification) metaTokens.push(item.verification);
+      if (item.reviewStatus) metaTokens.push(item.reviewStatus);
+
+      const detailParts = [];
+      if (metaTokens.length) {
+        detailParts.push(el("div", { class: "mx-ws-detail-meta" }, metaTokens.join(" · ")));
+      }
+      if (item.snippet) {
+        detailParts.push(el("div", { class: "mx-ws-detail-snippet" }, item.snippet));
+      }
+      if (item.previews && item.previews.length > 0) {
+        detailParts.push(this.renderPreviewEmbed(item.previews[0], { contextLabel: `${item.projectTitle} · ${item.title}` }));
+      }
+      const actionBtns = [];
+      if (threadPath) {
+        actionBtns.push(
+          btn("Open thread ↗", { variant: "sm", onClick: () => this.jumpToThread(item.environmentId, item.threadId) }),
+        );
+      }
+      if (item.pr && item.pr.url) {
+        actionBtns.push(
+          btn(item.pr.number ? `View PR #${item.pr.number} ↗` : "View PR ↗", {
+            variant: "sm ghost",
+            onClick: () => window.open(item.pr.url, "_blank", "noopener,noreferrer"),
+          }),
+        );
+      }
+      if (actionBtns.length) {
+        detailParts.push(el("div", { class: "mx-ws-detail-actions" }, ...actionBtns));
+      }
+      return el("div", { class: "mx-ws-detail" }, ...detailParts);
+    }
+
+    renderWorkPhaseSection({ label, ledClass, items, rightNote = "", showProjectPrefix = false, phaseKind = "working" }) {
+      if (!items.length) return null;
+      const rows = items.map((item) => {
+        const expanded = this.state.boardExpandedRows.has(item.key);
+        const rowLed = item.isFailed
+          ? "err"
+          : item.isBlocked
+            ? "warn"
+            : phaseKind === "merged"
+              ? "merged"
+              : phaseKind === "review"
+                ? "warn"
+                : "pulse";
+        const rowCls = [
+          "mx-ws-row",
+          item.isFailed ? "failed" : "",
+          phaseKind === "merged" ? "merged" : "",
+        ].filter(Boolean).join(" ");
+
+        const rightItems = [];
+        if (item.previews && item.previews.length > 0) {
+          const firstPreview = item.previews[0];
+          rightItems.push(
+            el("button", {
+              type: "button",
+              class: "mx-meta-preview",
+              onClick: (e) => {
+                e.stopPropagation();
+                this.openLightbox(firstPreview, { contextLabel: `${item.projectTitle} · ${item.title}` });
+              },
+            }, "Preview ⤢"),
+          );
+        }
+
+        const rollup = formatSubagentRollup(item.subagentCounts);
+        if (rollup && phaseKind === "working") {
+          rightItems.push(el("span", { class: "mx-meta-mono" }, rollup));
+        }
+
+        if (phaseKind === "review") {
+          if (item.pr && item.pr.number) {
+            rightItems.push(el("span", { class: "mx-meta-mono" }, `#${item.pr.number}`));
+          }
+          const ciLabel = item.pr ? checksStateLabel(item.pr.checks_state) : "";
+          if (ciLabel) {
+            const ciCls =
+              item.pr.checks_state === "passing"
+                ? "mx-meta-ok"
+                : item.pr.checks_state === "failing"
+                  ? "mx-meta-err"
+                  : "mx-meta-warn";
+            rightItems.push(el("span", { class: ciCls }, ciLabel));
+          }
+        } else if (phaseKind === "merged") {
+          if (item.pr && item.pr.number) {
+            rightItems.push(el("span", { class: "mx-meta-mono" }, `#${item.pr.number}`));
+          }
+          rightItems.push(el("span", { class: "mx-meta-quiet" }, "Awaiting deploy"));
+        } else {
+          if (item.isFailed) {
+            rightItems.push(el("span", { class: "mx-meta-err" }, "Failed"));
+          } else if (item.isBlocked) {
+            rightItems.push(el("span", { class: "mx-meta-warn" }, "Blocked"));
+          } else if (item.pr && item.pr.number) {
+            rightItems.push(el("span", { class: "mx-meta-mono" }, `#${item.pr.number}`));
+          } else {
+            const age = formatRelativeTime(item.updatedAt);
+            if (age) rightItems.push(el("span", { class: "mx-meta-quiet" }, age));
+          }
+        }
+
+        const rowWrap = el("div", { class: expanded ? "mx-ws-row-wrap open" : "mx-ws-row-wrap", "data-ws-key": item.key });
+        const rowBtn = el(
+          "button",
+          {
+            type: "button",
+            class: rowCls,
+            "aria-expanded": expanded ? "true" : "false",
+            onClick: () => {
+              const willExpand = !this.state.boardExpandedRows.has(item.key);
+              if (willExpand) this.state.boardExpandedRows.add(item.key);
+              else this.state.boardExpandedRows.delete(item.key);
+              rowWrap.classList.toggle("open", willExpand);
+              rowBtn.setAttribute("aria-expanded", willExpand ? "true" : "false");
+              const existingDetail = rowWrap.querySelector(".mx-ws-detail");
+              if (willExpand && !existingDetail) {
+                rowWrap.appendChild(this.buildWorkstreamDetailNode(item));
+              } else if (!willExpand && existingDetail) {
+                existingDetail.remove();
+              }
+            },
+          },
+          el("span", { class: `mx-b-led ${rowLed}` }),
+          el(
+            "span", { class: "mx-ws-main" },
+            showProjectPrefix && item.projectTitle ? el("span", { class: "mx-ws-proj" }, `${item.projectTitle} ·`) : null,
+            el("span", { class: "mx-ws-title" }, item.title),
+          ),
+          el("span", { class: "mx-ws-right" }, ...rightItems),
+        );
+        rowWrap.appendChild(rowBtn);
+        if (expanded) rowWrap.appendChild(this.buildWorkstreamDetailNode(item));
+        return rowWrap;
+      });
+
+      return el(
+        "section", { class: "mx-b-section", "data-phase": phaseKind },
+        el(
+          "div", { class: "mx-sec-head" },
+          el("span", { class: "mx-sec-label" }, el("span", { class: `mx-b-led ${ledClass}` }), el("span", null, `${label} · ${items.length}`)),
+          rightNote ? el("span", { class: "mx-meta-quiet" }, rightNote) : null,
+        ),
+        el("div", { class: "mx-ws-sheet" }, ...rows),
+      );
+    }
+
+    buildDoneListNode(doneItems) {
+      return el(
+        "div", { class: "mx-done-list" },
+        doneItems.map((d) => {
+          const age = formatRelativeTime(d.completedAt);
+          const titleText = d.projectTitle ? `${d.projectTitle} · ${d.title}` : d.title;
+          return el(
+            "div", { class: "mx-done-row" },
+            el("span", { class: "mx-done-ck", "aria-hidden": "true" }, "✓"),
+            el("span", { class: "mx-done-title", title: titleText }, titleText),
+            d.prUrl && d.prOrCommit
+              ? el("a", { class: "mx-done-link", href: d.prUrl, target: "_blank", rel: "noopener noreferrer" }, d.prOrCommit)
+              : d.prOrCommit
+                ? el("span", { class: "mx-meta-mono" }, d.prOrCommit)
+                : null,
+            age ? el("span", { class: "mx-done-age" }, age) : null,
+          );
+        }),
+      );
+    }
+
+    renderDoneSection(doneItems) {
+      if (!doneItems.length) return null;
+      const open = Boolean(this.state.boardDoneOpen);
+      const arrowSpan = el("span", { "aria-hidden": "true" }, open ? "▾" : "▸");
+      let listNode = open ? this.buildDoneListNode(doneItems) : null;
+      const section = el("section", { class: "mx-quiet-sheet", "data-phase": "done" });
+      const toggle = el(
+        "button",
+        {
+          type: "button",
+          class: "mx-quiet-toggle",
+          "aria-expanded": open ? "true" : "false",
+          onClick: () => {
+            const nextOpen = !this.state.boardDoneOpen;
+            this.state.boardDoneOpen = nextOpen;
+            toggle.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+            arrowSpan.textContent = nextOpen ? "▾" : "▸";
+            if (nextOpen) {
+              if (!listNode) {
+                listNode = this.buildDoneListNode(doneItems);
+                section.appendChild(listNode);
+              }
+            } else if (listNode) {
+              listNode.remove();
+              listNode = null;
+            }
+          },
+        },
+        el("span", null, `Done (recent) · ${doneItems.length}`),
+        arrowSpan,
+      );
+
+      section.appendChild(toggle);
+      if (listNode) section.appendChild(listNode);
+      return section;
+    }
+
+    renderHomeBoard() {
+      if (!this.homeTopbar || !this.homeCanvas || !this.homeScroll) return;
+      const prevScroll = this.homeScroll.scrollTop;
+      const board = this.state.board;
+      const err = this.state.boardError;
+      this._boardHasRendered = true;
+      if (board) this._boardSerialized = boardSemanticFingerprint(board);
+
+      let model = groupBoardWork(board || {}, { projectFilter: this.state.boardFilter });
+      if (
+        this.state.boardFilter !== "all" &&
+        !model.projectFilters.some((p) => p.id.toLowerCase() === this.state.boardFilter.toLowerCase())
+      ) {
+        this.state.boardFilter = "all";
+        model = groupBoardWork(board || {}, { projectFilter: "all" });
+      }
+
+      const headSub = this.boardHeaderSubtitle();
+
+      const makeFilterBar = () => {
+        if (model.projectFilters.length <= 1) return null;
+        const buttons = [
+          el("button", {
+            type: "button", class: "mx-filter-btn", "aria-pressed": this.state.boardFilter === "all" ? "true" : "false",
+            onClick: () => { this.state.boardFilter = "all"; this.state.boardDeckIndex = 0; this.renderHomeBoard(); },
+          }, "All"),
+        ];
+        for (const proj of model.projectFilters) {
+          const active = this.state.boardFilter.toLowerCase() === proj.id.toLowerCase();
+          buttons.push(
+            el("button", {
+              type: "button", class: "mx-filter-btn", "aria-pressed": active ? "true" : "false",
+              onClick: () => { this.state.boardFilter = proj.id; this.state.boardDeckIndex = 0; this.renderHomeBoard(); },
+            }, proj.title),
+          );
+        }
+        return el("div", { class: "mx-filter-bar", role: "group", "aria-label": "Filter by project" }, ...buttons);
+      };
+
+      const compactHeader = Boolean(this._homeCompactHeader);
+      const filterBar = makeFilterBar();
+
+      this._boardRefreshBtn = btn(this.state.boardLoading ? "Refreshing…" : "Refresh", {
+        variant: "sm",
+        "data-board-refresh": "true",
+        disabled: this.state.boardLoading,
+        onClick: () => {
+          this.clearPreviewGrantErrors(true);
+          this.refreshBoard({ background: true, force: true });
+        },
+      });
+
+      this.homeTopbar.textContent = "";
+      this.homeTopbar.append(
+        el(
+          "div", { class: "mx-board-title-wrap" },
+          el("span", { class: "mx-board-dash", "aria-hidden": "true" }),
+          el("span", { class: "mx-board-title" }, "Home"),
+          !compactHeader
+            ? el("span", { class: headSub ? "mx-board-sub" : "mx-board-sub mx-hidden", "data-board-sub": "true" }, headSub)
+            : null,
+        ),
+        el(
+          "div", { class: "mx-board-controls" },
+          !compactHeader ? filterBar : null,
+          this._boardRefreshBtn,
+          btn("+ New chat", {
+            variant: "sm primary",
+            "data-action": "new-chat",
+            title: "Start a new chat in T3 Code",
+            onClick: () => this.startNewChat(),
+          }),
+        ),
+      );
+
+      this.homeCanvas.textContent = "";
+
+      if (compactHeader && (filterBar || headSub)) {
+        this.homeCanvas.appendChild(
+          el(
+            "div", { class: "mx-canvas-filter-row" },
+            el("span", { class: headSub ? "mx-board-sub" : "mx-board-sub mx-hidden", "data-board-sub": "true" }, headSub),
+            filterBar,
+          ),
+        );
+      }
+
+      if (!board && this.state.boardLoading) {
+        this.homeCanvas.appendChild(emptyBox("Loading Work Board…"));
+        this.homeScroll.scrollTop = prevScroll;
+        return;
+      }
+
+      if (!board && err) {
+        this.homeCanvas.appendChild(
+          el(
+            "div", { class: "mx-calm-banner" },
+            el("div", { class: "mx-calm-left" }, el("span", { class: "mx-b-led err" }), el("span", null, err)),
+            btn("Retry", {
+              variant: "sm",
+              onClick: () => {
+                this.clearPreviewGrantErrors(true);
+                this.refreshBoard({ background: false, force: true });
+              },
+            }),
+          ),
+        );
+        this.homeScroll.scrollTop = prevScroll;
+        return;
+      }
+
+      if (err) {
+        this.homeCanvas.appendChild(
+          el(
+            "div", { class: "mx-readonly-note" },
+            el("span", null, `Showing last snapshot — ${err}`),
+            btn("Retry", {
+              variant: "sm",
+              onClick: () => {
+                this.clearPreviewGrantErrors(true);
+                this.refreshBoard({ background: true, force: true });
+              },
+            }),
+          ),
+        );
+      }
+
+      this.homeCanvas.appendChild(this.renderNeedsDeck(model));
+
+      const showProjectPrefix = this.state.boardFilter === "all" && model.projectFilters.length > 1;
+      const sections = [
+        this.renderWorkPhaseSection({
+          label: "Working",
+          ledClass: "pulse",
+          items: model.groups.working,
+          rightNote: "Click any row for details",
+          showProjectPrefix,
+          phaseKind: "working",
+        }),
+        this.renderWorkPhaseSection({
+          label: "Ready for review",
+          ledClass: "warn",
+          items: model.groups.readyForReview,
+          showProjectPrefix,
+          phaseKind: "review",
+        }),
+        this.renderWorkPhaseSection({
+          label: "Merged — awaiting deploy",
+          ledClass: "merged",
+          items: model.groups.mergedAwaitingDeploy,
+          rightNote: "Merged ≠ Done",
+          showProjectPrefix,
+          phaseKind: "merged",
+        }),
+        this.renderDoneSection(model.groups.done),
+      ].filter(Boolean);
+
+      if (sections.length > 0) {
+        for (const s of sections) this.homeCanvas.appendChild(s);
+      } else if (model.waitingOnYou.length === 0) {
+        this.homeCanvas.appendChild(emptyBox("No active threads or workstreams reported on this machine yet."));
+      }
+
+      this.homeScroll.scrollTop = prevScroll;
     }
 
     matchesSearch(...fields) {
