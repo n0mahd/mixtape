@@ -13,9 +13,9 @@ use mixtape_harness::readers::FileFacts;
 
 use crate::views::overview::tiles;
 use crate::views::{
-    BuiltinSkillRow, Page, Risk, SkillRow, SkillSection, SkillsList, Snapshot, ViewScope,
-    annotate_skill_skips, default_copy_slug, hooks, instruction_detail, instructions, plural,
-    rewrite_frontmatter_name, skills_library,
+    Page, Risk, SkillRow, SkillSection, SkillsList, Snapshot, ViewScope, annotate_skill_skips,
+    default_copy_slug, hooks, instruction_detail, instructions, plural, rewrite_frontmatter_name,
+    skill_detail, skills_library,
 };
 
 #[test]
@@ -51,6 +51,10 @@ fn skipped_required_skill_is_not_counted_as_needing_attention() {
         also_global: false,
         source: None,
         github_url: None,
+        tool_tag: None,
+        display_source: None,
+        author: None,
+        homepage: None,
         conflict: false,
         reasons: vec!["Not in Claude Code, Codex".to_owned()],
         requires: vec!["xcodebuild".to_owned()],
@@ -65,7 +69,6 @@ fn skipped_required_skill_is_not_counted_as_needing_attention() {
             notice: None,
             groups: Vec::new(),
         }],
-        builtins: Vec::new(),
         total: 1,
         q: String::new(),
         attention: true,
@@ -336,6 +339,9 @@ fn all_scope_on_skills_and_instructions_matches_home_tiles_and_labels_scopes() {
         home,
         name: Slug::new(name).unwrap(),
         declared_name: None,
+        author: None,
+        homepage: None,
+        source: None,
         description: desc.to_owned(),
         path: format!("skills/{name}/SKILL.md"),
         body: Untrusted::new(Markdown("# Body".to_owned())),
@@ -556,11 +562,47 @@ fn instruction_detail_splits_installed_and_uninstalled_agents_and_hooks_mask_sec
 }
 
 #[test]
-fn builtin_skills_show_on_fresh_hub_and_yield_to_owner_overrides() {
+#[allow(clippy::too_many_lines)]
+fn builtin_skills_fold_into_agent_and_tool_skills_and_yield_to_overrides() {
     let mut catalog = Catalog::default();
+    let harnesses = vec![
+        HarnessView {
+            kind: HarnessKind::ClaudeCode,
+            present: true,
+            skill_dirs: vec![mixtape_core::distribution::SkillDir {
+                path: "~/.claude/skills".to_owned(),
+                exists: true,
+                entries: vec![
+                    mixtape_core::distribution::InstalledSkill::BuiltIn {
+                        name: Slug::new("mixtape").unwrap(),
+                    },
+                    mixtape_core::distribution::InstalledSkill::BuiltIn {
+                        name: Slug::new("dream").unwrap(),
+                    },
+                ],
+            }],
+            instructions: Vec::new(),
+            hook_config: None,
+            hooks: Vec::new(),
+        },
+        HarnessView {
+            kind: HarnessKind::Codex,
+            present: true,
+            skill_dirs: vec![mixtape_core::distribution::SkillDir {
+                path: "~/.codex/skills".to_owned(),
+                exists: true,
+                entries: vec![mixtape_core::distribution::InstalledSkill::BuiltIn {
+                    name: Slug::new("mixtape").unwrap(),
+                }],
+            }],
+            instructions: Vec::new(),
+            hook_config: None,
+            hooks: Vec::new(),
+        },
+    ];
     let make_snap = |cat: &Catalog| Snapshot {
         catalog: std::sync::Arc::new(cat.clone()),
-        harnesses: Vec::new(),
+        harnesses: harnesses.clone(),
         projects: Vec::new(),
         library: crate::library::Index::default(),
         outside: Outside::default(),
@@ -568,20 +610,59 @@ fn builtin_skills_show_on_fresh_hub_and_yield_to_owner_overrides() {
         dismissed_flags: BTreeSet::new(),
     };
     let snap = make_snap(&catalog);
-    let list = skills_library(&snap, &ViewScope::Global, "", false, false);
-    let names: Vec<&str> = list.builtins.iter().map(|b| b.name).collect();
+    let out = crate::import::skills_outside(&snap, &ViewScope::Global, "", false, false);
+    assert_eq!(out.mixtape_builtins, 2);
+    let names: Vec<&str> = out.built_in.iter().map(|b| b.name.as_str()).collect();
     assert_eq!(names, vec!["mixtape", "dream"]);
+    assert!(out.built_in.iter().all(|b| b.state == "mixtape"));
+    assert!(
+        out.built_in
+            .iter()
+            .all(|b| b.flag == "Installed by Mixtape")
+    );
+    assert!(out.built_in.iter().all(|b| b.key.is_empty()));
+    // Live agent visibility: `mixtape` is in both present agents (`all == true`); `dream` only in Claude.
+    assert!(out.built_in[0].all);
+    assert_eq!(out.built_in[0].marks.len(), 1);
+    assert!(!out.built_in[1].all);
+    assert_eq!(out.built_in[1].marks.len(), 1);
+    assert_eq!(out.built_in[1].marks[0].label, "Claude has it");
 
-    // Search filters built-in skills by name and description.
-    let filtered = skills_library(&snap, &ViewScope::Global, "consolidate", false, false);
+    // When Artifacts is enabled, `mixtape-artifacts` joins `Agent & tool skills`.
+    let with_artifacts = crate::import::skills_outside(&snap, &ViewScope::Global, "", false, true);
+    assert_eq!(with_artifacts.mixtape_builtins, 3);
     assert_eq!(
-        filtered.builtins.iter().map(|b| b.name).collect::<Vec<_>>(),
-        vec!["dream"]
+        with_artifacts
+            .built_in
+            .iter()
+            .map(|b| b.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["mixtape", "dream", "mixtape-artifacts"]
     );
 
-    // Needs-attention filter hides built-in skills.
-    let attn = skills_library(&snap, &ViewScope::Global, "", true, false);
-    assert_eq!(attn.builtins, Vec::<BuiltinSkillRow>::new());
+    // Search filters built-in skills by name, description, AND provenance tag.
+    let by_desc =
+        crate::import::skills_outside(&snap, &ViewScope::Global, "consolidate", false, false);
+    assert_eq!(
+        by_desc
+            .built_in
+            .iter()
+            .map(|b| b.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["dream"]
+    );
+    let by_tag = crate::import::skills_outside(
+        &snap,
+        &ViewScope::Global,
+        "installed by mixtape",
+        false,
+        true,
+    );
+    assert_eq!(by_tag.built_in.len(), 3);
+
+    // Needs-attention filter hides `#built-in` / Mixtape built-ins.
+    let attn = crate::import::skills_outside(&snap, &ViewScope::Global, "", true, true);
+    assert!(attn.built_in.is_empty());
 
     // Overriding `dream` in Global skills hides the built-in `dream` row while keeping `mixtape`.
     catalog.skills.push(Skill {
@@ -589,6 +670,9 @@ fn builtin_skills_show_on_fresh_hub_and_yield_to_owner_overrides() {
         home: SkillHome::Private,
         description: "Custom dream".to_owned(),
         declared_name: None,
+        author: None,
+        homepage: None,
+        source: None,
         path: "skills/dream/SKILL.md".to_owned(),
         files: Vec::new(),
         executables: Vec::new(),
@@ -598,13 +682,190 @@ fn builtin_skills_show_on_fresh_hub_and_yield_to_owner_overrides() {
         flags: Vec::new(),
     });
     let overridden_snap = make_snap(&catalog);
-    let overridden = skills_library(&overridden_snap, &ViewScope::Global, "", false, false);
+    let overridden =
+        crate::import::skills_outside(&overridden_snap, &ViewScope::Global, "", false, false);
+    assert_eq!(overridden.mixtape_builtins, 1);
     assert_eq!(
         overridden
-            .builtins
+            .built_in
             .iter()
-            .map(|b| b.name)
+            .map(|b| b.name.as_str())
             .collect::<Vec<_>>(),
         vec!["mixtape"]
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn deterministic_tool_tags_and_agents_lock_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let knowledge = home.join("Knowledge");
+    std::fs::create_dir_all(knowledge.join("skills")).unwrap();
+    let xdg_state = home.join(".local/state");
+    let primary_lock = mixtape_fs::lock::global_lock_path(&home, Some(&xdg_state));
+    let fallback_lock = mixtape_fs::lock::global_lock_path(&home, None);
+    std::fs::create_dir_all(primary_lock.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(fallback_lock.parent().unwrap()).unwrap();
+
+    // Primary XDG lock tracks `tracked-gh` and overrides `pkg-skill`.
+    std::fs::write(
+        &primary_lock,
+        r#"{
+  "version": 3,
+  "skills": {
+    "tracked-gh": {
+      "source": "acme/primary",
+      "sourceType": "github",
+      "skillFolderHash": "0123456789abcdef0123456789abcdef01234567"
+    },
+    "pkg-skill": {
+      "source": "primary-pkg",
+      "sourceType": "node_modules"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    // Fallback ~/.agents/.skill-lock.json provides display-only attribution for skills absent
+    // from the XDG lock (`fallback-local`, `fallback-wk`, `fallback-gh`), and loses to primary
+    // on `pkg-skill`.
+    std::fs::write(
+        &fallback_lock,
+        r#"{
+  "version": 3,
+  "skills": {
+    "pkg-skill": {
+      "source": "stale-fallback-pkg",
+      "sourceType": "node_modules"
+    },
+    "fallback-local": {
+      "source": "/opt/tools/my-local-tool",
+      "sourceType": "local"
+    },
+    "fallback-wk": {
+      "source": "https://skills.example.com/.well-known/skills/wk",
+      "sourceType": "well-known"
+    },
+    "fallback-gh": {
+      "source": "acme/fallback-repo",
+      "sourceType": "github"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let mut catalog = Catalog::default();
+    catalog
+        .mcp_servers
+        .push(mixtape_core::catalog::LocalServer {
+            name: Slug::new("cua-driver").unwrap(),
+            description: None,
+            command: "cua-driver".to_owned(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            harnesses: None,
+            machines: None,
+            requires: Vec::new(),
+        });
+    let mk = |name: &str, requires: &[&str], source: Option<&str>| Skill {
+        name: Slug::new(name).unwrap(),
+        home: SkillHome::Private,
+        description: format!("{name} desc"),
+        declared_name: None,
+        author: Some("n0mahd".to_owned()),
+        homepage: Some("https://mxtp.dev".to_owned()),
+        source: source.map(str::to_owned),
+        path: format!("~/Knowledge/skills/{name}/SKILL.md"),
+        files: Vec::new(),
+        executables: Vec::new(),
+        requires: requires.iter().map(|s| (*s).to_owned()).collect(),
+        skipped: None,
+        body: Untrusted::new(Markdown(String::new())),
+        flags: Vec::new(),
+    };
+    catalog.skills.push(mk("cua-driver", &[], None));
+    catalog.skills.push(mk(
+        "browser",
+        &["bash", "git", "curl", "python3", "node", "jq", "ardia"],
+        None,
+    ));
+    catalog.skills.push(mk(
+        "generic-only",
+        &["sh", "bash", "git", "curl", "python3", "node", "jq"],
+        None,
+    ));
+    catalog
+        .skills
+        .push(mk("tracked-gh", &[], Some("ignored-because-grouped")));
+    catalog.skills.push(mk("pkg-skill", &[], None));
+    catalog.skills.push(mk("fallback-local", &[], None));
+    catalog.skills.push(mk("fallback-wk", &[], None));
+    catalog.skills.push(mk("fallback-gh", &[], None));
+    catalog.skills.push(mk("front-src", &[], Some("omarchy")));
+
+    let sources = mixtape_fs::Sources {
+        home,
+        knowledge,
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let library = crate::library::Index::read(&sources, &primary_lock, &catalog, &[], None);
+    assert!(library.tracked_for_updates(&SkillHome::Private, "tracked-gh"));
+    assert!(
+        !library.tracked_for_updates(&SkillHome::Private, "fallback-gh"),
+        "fallback ~/.agents/.skill-lock.json is display-only"
+    );
+    assert_eq!(
+        library.source(&SkillHome::Private, "fallback-gh"),
+        Some("acme/fallback-repo")
+    );
+    assert_eq!(
+        library.display_source(&SkillHome::Private, "pkg-skill"),
+        Some("primary-pkg")
+    );
+
+    let snap = Snapshot {
+        catalog: std::sync::Arc::new(catalog),
+        harnesses: Vec::new(),
+        projects: Vec::new(),
+        library,
+        outside: Outside::default(),
+        delivered: true,
+        dismissed_flags: BTreeSet::new(),
+    };
+    let list = skills_library(&snap, &ViewScope::Global, "", false, false);
+    let tag_of = |name: &str| {
+        list.sections[0]
+            .all_rows()
+            .find(|r| r.name == name)
+            .and_then(|r| r.tool_tag.clone())
+    };
+    assert_eq!(tag_of("cua-driver").as_deref(), Some("MCP · cua-driver"));
+    assert_eq!(tag_of("browser").as_deref(), Some("ardia"));
+    assert_eq!(tag_of("generic-only"), None);
+    // Already grouped under "From acme/primary", so frontmatter `source` does not duplicate as a tag.
+    assert_eq!(tag_of("tracked-gh"), None);
+    assert_eq!(tag_of("pkg-skill").as_deref(), Some("primary-pkg"));
+    assert_eq!(tag_of("fallback-local").as_deref(), Some("my-local-tool"));
+    assert_eq!(tag_of("fallback-wk").as_deref(), Some("skills.example.com"));
+    assert_eq!(tag_of("fallback-gh"), None);
+    assert_eq!(tag_of("front-src").as_deref(), Some("omarchy"));
+
+    // Search matches by deterministic tool tag.
+    let by_tool = skills_library(&snap, &ViewScope::Global, "ardia", false, false);
+    assert_eq!(
+        by_tool.sections[0]
+            .all_rows()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["browser"]
+    );
+
+    // Detail view exposes tool tag, author, and validated https:// homepage.
+    let detail = skill_detail(&snap, "private", "browser").unwrap();
+    assert_eq!(detail.tool_tag.as_deref(), Some("ardia"));
+    assert_eq!(detail.author.as_deref(), Some("n0mahd"));
+    assert_eq!(detail.homepage.as_deref(), Some("https://mxtp.dev"));
 }

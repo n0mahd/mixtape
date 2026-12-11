@@ -9,6 +9,8 @@ use crate::kernel::{HarnessKind, Slug};
 pub enum InstalledSkill {
     /// A link to a skill in the store.
     FromMixtape { home: SkillHome, name: Slug },
+    /// A link to a built-in skill shipped by `mxtp` (`~/.local/share/mixtape/builtin-skills/`).
+    BuiltIn { name: Slug },
     /// A real folder, or a link somewhere Mixtape doesn't manage.
     Outside { name: String, detail: String },
     /// A link whose target is gone.
@@ -19,7 +21,7 @@ impl InstalledSkill {
     #[must_use]
     pub fn name(&self) -> &str {
         match self {
-            Self::FromMixtape { name, .. } => name.as_str(),
+            Self::FromMixtape { name, .. } | Self::BuiltIn { name } => name.as_str(),
             Self::Outside { name, .. } | Self::Broken { name, .. } => name,
         }
     }

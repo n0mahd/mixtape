@@ -884,7 +884,7 @@ impl AutoUpdates {
             .catalog
             .skills
             .iter()
-            .filter(|sk| snap.library.source(&sk.home, sk.name.as_str()).is_some())
+            .filter(|sk| snap.library.tracked_for_updates(&sk.home, sk.name.as_str()))
             .map(|sk| {
                 let own = placements.of(&sk.home, &sk.name).auto_update;
                 let row = AutoRow {

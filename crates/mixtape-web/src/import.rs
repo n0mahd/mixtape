@@ -96,7 +96,6 @@ pub struct SkillRow {
     /// `import`, `same` (Mixtape has it already), `differs` (Mixtape has another copy) or
     /// `blocked`.
     pub state: &'static str,
-    pub entries: String,
     /// The project it was found in, which it may go to instead of Global.
     pub project: Option<String>,
     pub compare: Option<String>,
@@ -104,34 +103,41 @@ pub struct SkillRow {
     pub left_out: String,
 }
 
-/// A skill on this machine that Mixtape lists and leaves where it is: built into an agent,
-/// from a plugin or a tool, already in Mixtape (mxtp swaps it for Mixtape's link), or broken.
+/// A skill on this machine that Mixtape lists and leaves where it is: built into Mixtape,
+/// built into an agent, from a plugin or a tool, already in Mixtape (mxtp swaps it for
+/// Mixtape's link), or broken.
 #[derive(Debug, Clone)]
 pub struct BuiltInRow {
     pub name: String,
-    /// One short flag, such as "Installed by toolbox"; empty for an agent's own skill.
+    /// Short provenance badge or error flag, e.g. `"Installed by Mixtape"`, `"Installed by Omarchy"`,
+    /// `"Installed by Codex"`, `"Plugin: superpowers"`, `"Already in Mixtape"`, or `"Broken link"`.
     pub flag: String,
     pub marks: Vec<AgentMark>,
     pub all: bool,
-    /// Where it comes from, for the drawer.
+    /// Description or origin shown in the drawer.
     pub source: String,
     /// The full path when `source` shortens it.
     pub source_title: String,
+    /// Optional quiet hint shown in the drawer.
+    pub note: String,
     pub path: String,
-    /// An outside item's key, which Leave it outside takes; empty for built-in skills.
+    /// An outside item's key, which Leave it outside takes; populated only for `blocked` errors.
     pub key: String,
-    /// `same` (Mixtape has it already) or `blocked`; empty for built-in skills.
+    /// `"mixtape"`, `"builtin"`, `"tool"`, `"same"`, or `"blocked"` (true errors only).
     pub state: &'static str,
 }
 
-/// The Outside Mixtape and Built in parts of the Skills page.
+/// The Outside Mixtape and Agent & tool skills parts of the Skills page.
 #[derive(Debug, Default)]
 pub struct SkillsOutside {
-    /// Shown only on the Global scope: these are the login's own folders.
+    /// Shown only on the Global/All scopes: these are the login's own folders.
     pub show: bool,
     /// What the owner can bring in or compare ([`actionable`]).
     pub rows: Vec<SkillRow>,
     pub built_in: Vec<BuiltInRow>,
+    /// Active built-in Mixtape skills (`mixtape`, `dream`, and `mixtape-artifacts` when enabled)
+    /// not overridden by a Global skill of the same name.
+    pub mixtape_builtins: usize,
     /// Rows Bring all in would copy.
     pub importable: usize,
     pub kept: usize,
@@ -195,7 +201,6 @@ fn skill_row(snap: &Snapshot, item: &OutsideSkill) -> SkillRow {
         marks,
         all,
         state,
-        entries: item.entries.join(", "),
         project: item.project.as_ref().map(ToString::to_string),
         compare: (state == "differs").then(|| format!("/import/compare?key={}", query(&item.key))),
         left_out: item.left_out.join(", "),
@@ -219,57 +224,141 @@ pub(crate) fn plain_import(item: &OutsideSkill) -> bool {
     !item.kept && item.blocked().is_none() && item.clash.is_none()
 }
 
+/// Built-in skills shipped by `mxtp` unless overridden by a Global skill of the same name.
+/// Tuple: `(name, description, requires_artifacts_enabled)`.
+const MIXTAPE_BUILTINS: [(&str, &str, bool); 3] = [
+    (
+        "mixtape",
+        "Manage skills, instructions, memory, hooks, and MCP servers on your Mixtape hub.",
+        false,
+    ),
+    (
+        "dream",
+        "Consolidate memories and harvest corrections across agent sessions.",
+        false,
+    ),
+    (
+        "mixtape-artifacts",
+        "Publish HTML pages, reports, diagrams, and small static sites to your Mixtape hub as Artifacts.",
+        true,
+    ),
+];
+
+fn matches_any(q: &str, fields: &[&str]) -> bool {
+    q.is_empty() || fields.iter().any(|f| f.to_lowercase().contains(q))
+}
+
+fn built_in_outside_row(snap: &Snapshot, s: &OutsideSkill) -> BuiltInRow {
+    let (marks, all) = views::agent_marks(snap, &s.kinds);
+    let (source, source_title) = skill_source(s);
+    let (state, flag, key, note) = if let Some(label) = s.tool_label() {
+        ("tool", label, String::new(), String::new())
+    } else if let Some(reason) = s.blocked() {
+        ("blocked", reason, s.key.clone(), String::new())
+    } else {
+        (
+            "same",
+            "Already in Mixtape".to_owned(),
+            String::new(),
+            "Mixtape has the same skill; the next update swaps in Mixtape's copy on each machine."
+                .to_owned(),
+        )
+    };
+    BuiltInRow {
+        name: s.name.clone(),
+        flag,
+        marks,
+        all,
+        source,
+        source_title,
+        note,
+        path: s.entries.join(", "),
+        key,
+        state,
+    }
+}
+
 #[must_use]
-pub(crate) fn skills_outside(snap: &Snapshot, scope: &views::ViewScope, q: &str) -> SkillsOutside {
+pub(crate) fn skills_outside(
+    snap: &Snapshot,
+    scope: &views::ViewScope,
+    q: &str,
+    attention: bool,
+    artifacts_active: bool,
+) -> SkillsOutside {
     let o = &snap.outside;
     let q = q.trim().to_lowercase();
-    let wanted = |name: &str| q.is_empty() || name.to_lowercase().contains(&q);
-    SkillsOutside {
-        show: matches!(scope, views::ViewScope::Global | views::ViewScope::All),
-        rows: o
-            .skills
-            .iter()
-            .filter(|s| actionable(s) && wanted(&s.name))
-            .map(|s| skill_row(snap, s))
-            .collect(),
-        built_in: o
-            .built_in
-            .iter()
-            .filter(|b| wanted(&b.name))
-            .map(|b| BuiltInRow {
+    let show = matches!(scope, views::ViewScope::Global | views::ViewScope::All);
+    let active_mixtape: Vec<(&str, &str)> = MIXTAPE_BUILTINS
+        .iter()
+        .filter(|(_, _, needs_artifacts)| !needs_artifacts || artifacts_active)
+        .filter(|(name, _, _)| {
+            !snap
+                .catalog
+                .skills
+                .iter()
+                .any(|s| s.home.scope() == Scope::Global && s.name.as_str() == *name)
+        })
+        .map(|(name, desc, _)| (*name, *desc))
+        .collect();
+    let mixtape_builtins = active_mixtape.len();
+
+    let built_in = if attention {
+        Vec::new()
+    } else {
+        active_mixtape
+            .into_iter()
+            .map(|(name, desc)| {
+                let (marks, all) = views::skill_agent_marks(snap, name);
+                BuiltInRow {
+                    name: name.to_owned(),
+                    flag: "Installed by Mixtape".to_owned(),
+                    marks,
+                    all,
+                    source: desc.to_owned(),
+                    source_title: String::new(),
+                    note: "Shipped by mxtp; add a Global skill with the same name to override it."
+                        .to_owned(),
+                    path: format!("~/.local/share/mixtape/builtin-skills/{name}/SKILL.md"),
+                    key: String::new(),
+                    state: "mixtape",
+                }
+            })
+            .chain(o.built_in.iter().map(|b| BuiltInRow {
                 marks: vec![AgentMark {
                     icon: crate::assets::agent_mark(b.agent),
                     label: views::short(b.agent).to_owned(),
                 }],
                 all: false,
-                flag: String::new(),
+                flag: b.provenance_label(),
                 name: b.name.clone(),
                 source: b.source.clone(),
                 source_title: String::new(),
+                note: String::new(),
                 path: b.path.clone(),
                 key: String::new(),
-                state: "",
-            })
+                state: "builtin",
+            }))
             .chain(
                 o.skills
                     .iter()
-                    .filter(|s| !s.kept && !actionable(s) && wanted(&s.name))
-                    .map(|s| {
-                        let row = skill_row(snap, s);
-                        BuiltInRow {
-                            name: row.name,
-                            flag: row.flag,
-                            marks: row.marks,
-                            all: row.all,
-                            source: row.source,
-                            source_title: row.source_title,
-                            path: row.entries,
-                            key: row.key,
-                            state: row.state,
-                        }
-                    }),
+                    .filter(|s| !s.kept && !actionable(s))
+                    .map(|s| built_in_outside_row(snap, s)),
             )
+            .filter(|r| matches_any(&q, &[&r.name, &r.source, &r.flag]))
+            .collect()
+    };
+
+    SkillsOutside {
+        show,
+        rows: o
+            .skills
+            .iter()
+            .filter(|s| actionable(s) && matches_any(&q, &[&s.name]))
+            .map(|s| skill_row(snap, s))
             .collect(),
+        built_in,
+        mixtape_builtins,
         importable: o.skills.iter().filter(|s| plain_import(s)).count(),
         kept: o.skills.iter().filter(|s| s.kept).count(),
         tidy: crate::tidy::offer(snap),

@@ -518,7 +518,6 @@ impl Reader<'_> {
                 Read::Missing | Read::Failed => continue,
             };
             let (fm, body): (SkillFrontmatter, String) = self.parse_front(&skill_md, &text);
-            let declared_name = fm.name.filter(|n| n != slug.as_str());
             let mut files = Vec::new();
             self.walk(
                 &folder,
@@ -556,14 +555,17 @@ impl Reader<'_> {
             self.scan_other_files(&folder, &shown, &files);
             self.ranges.skills.push(start..self.jobs.len());
             self.catalog.skills.push(Skill {
+                declared_name: fm.name.as_ref().filter(|n| *n != slug.as_str()).cloned(),
+                author: fm.resolved_author(),
+                homepage: fm.resolved_homepage(),
+                source: fm.resolved_source(),
+                requires: fm.resolved_requires(),
                 name: slug,
                 home: home.clone(),
                 description: fm.description.trim().to_owned(),
-                declared_name,
                 path: self.sources.display(&skill_md),
                 files,
                 executables,
-                requires: fm.requires,
                 skipped,
                 body: Untrusted::new(Markdown(body)),
                 flags: Vec::new(),

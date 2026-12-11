@@ -23,7 +23,10 @@ pub use placement::{
     ClaudeAgentsMd, InstructionSettings, Keep, KeepKind, PLACEMENTS_FILE, Placement, Placements,
     UpdatesConfig,
 };
-pub use skill::{Skill, SkillFrontmatter, SkillHome};
+pub use skill::{
+    OpenClawMetadata, OpenClawRequires, Skill, SkillFrontmatter, SkillHome, SkillMetadata,
+    valid_https_url,
+};
 
 use crate::kernel::Scope;
 use crate::untrusted::{Markdown, Untrusted};

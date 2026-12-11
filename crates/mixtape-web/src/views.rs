@@ -47,9 +47,8 @@ pub use page::{
 pub use risk::{Risk, RiskLine};
 pub(crate) use skills::rewrite_frontmatter_name;
 pub use skills::{
-    BuiltinSkillRow, SkillDetail, SkillGroup, SkillRow, SkillSection, SkillsList,
-    annotate_skill_skips, default_copy_slug, skill_detail, skills, skills_library,
-    skipped_machines_for_skill,
+    SkillDetail, SkillGroup, SkillRow, SkillSection, SkillsList, annotate_skill_skips,
+    default_copy_slug, skill_detail, skills, skills_library, skipped_machines_for_skill,
 };
 
 /// Everything read for one request.
@@ -116,6 +115,18 @@ pub(crate) const fn short(kind: HarnessKind) -> &'static str {
 #[must_use]
 pub(crate) fn agent_marks(snap: &Snapshot, have: &[HarnessKind]) -> (Vec<AgentMark>, bool) {
     marks(have, &present_agents(snap))
+}
+
+/// Live agent visibility marks for a skill name across every agent set up on this machine.
+#[must_use]
+pub(crate) fn skill_agent_marks(snap: &Snapshot, name: &str) -> (Vec<AgentMark>, bool) {
+    let present = present_agents(snap);
+    let have: Vec<HarnessKind> = present
+        .iter()
+        .copied()
+        .filter(|&k| harness(snap, k).is_some_and(|h| h.sees(name)))
+        .collect();
+    marks(&have, &present)
 }
 
 pub(crate) fn join_names(kinds: &[HarnessKind]) -> String {

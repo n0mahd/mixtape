@@ -115,11 +115,12 @@ Mixtape also stores cross-agent subagents and slash commands once in Claude Code
 
 `mxtp` links them directly for harnesses that read Claude Code's format (Claude Code, Grok Build, and Pi for commands) and renders native files into `~/.local/share/mixtape/sources/rendered/` for others (such as Codex `.toml` subagents and OpenCode `.md` subagents). See [Supported Agents & File Paths](/harnesses/#slash-commands-and-subagents) for exact details.
 
-## Built-in `mixtape` and `dream` skills
+## Built-in Mixtape skills
 
-Every paired machine automatically receives two read-only built-in skills under `~/.local/share/mixtape/builtin-skills/` (also listed in the **Built into Mixtape** section on **Skills**):
+Every paired machine automatically receives read-only built-in skills under `~/.local/share/mixtape/builtin-skills/` (listed under **Agent & tool skills** on **Skills** with an **Installed by Mixtape** tag):
 
 - **`mixtape`** — teaches agents to edit skills, instructions, memory, hooks, and MCP servers through the hub rather than modifying local read-only copies.
 - **`dream`** — consolidates memories and harvests corrections across agent sessions on demand (automatic scheduled dreaming remains opt-in under **Memory → Dreaming**).
+- **`mixtape-artifacts`** *(when Artifacts is enabled)* — teaches agents to publish HTML pages, reports, diagrams, and static sites as Artifacts and share the hub link.
 
-If you define your own Global skill named `mixtape` or `dream` in `~/Knowledge/skills/`, your skill always overrides the built-in copy; `mixtape/placements.toml` also toggles either skill per agent.
+If you define your own Global skill named `mixtape`, `dream`, or `mixtape-artifacts` in `~/Knowledge/skills/`, your skill always overrides the built-in copy; `mixtape/placements.toml` also toggles each skill per agent.

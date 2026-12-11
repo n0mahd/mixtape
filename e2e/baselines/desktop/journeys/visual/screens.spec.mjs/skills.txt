@@ -22,4 +22,15 @@ deploy
 Open deploy
 pdf-tools
 Open pdf-tools
+§Agent & tool skills2
+mixtape
+Installed by Mixtape
+Manage skills, instructions, memory, hooks, and MCP servers on your Mixtape hub.
+Shipped by mxtp; add a Global skill with the same name to override it.
+~/.local/share/mixtape/builtin-skills/mixtape/SKILL.md
+dream
+Installed by Mixtape
+Consolidate memories and harvest corrections across agent sessions.
+Shipped by mxtp; add a Global skill with the same name to override it.
+~/.local/share/mixtape/builtin-skills/dream/SKILL.md
 Checking asks GitHub once per source, without signing in.

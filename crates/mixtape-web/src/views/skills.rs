@@ -36,6 +36,14 @@ pub struct SkillRow {
     pub source: Option<String>,
     /// Validated `https://github.com/...` URL when installed from GitHub.
     pub github_url: Option<String>,
+    /// Compact deterministic tool/source tag shown beside the skill name.
+    pub tool_tag: Option<String>,
+    /// Full attribution source shown in the drawer (`owner/repo`, lock source, or frontmatter `source`).
+    pub display_source: Option<String>,
+    /// Optional author from `SKILL.md` frontmatter.
+    pub author: Option<String>,
+    /// Optional validated `https://` homepage URL from `SKILL.md` frontmatter.
+    pub homepage: Option<String>,
     /// A same-named copy elsewhere has different text.
     pub conflict: bool,
     /// Why it needs attention, in plain words; empty when it doesn't.
@@ -59,6 +67,15 @@ impl SkillRow {
     #[must_use]
     pub fn key(&self) -> String {
         format!("{}/{}", self.home, self.name)
+    }
+
+    /// Whether the drawer has deterministic provenance metadata to display.
+    #[must_use]
+    pub const fn has_provenance(&self) -> bool {
+        self.tool_tag.is_some()
+            || self.display_source.is_some()
+            || self.author.is_some()
+            || self.homepage.is_some()
     }
 }
 
@@ -109,28 +126,9 @@ impl SkillSection {
     }
 }
 
-/// A built-in skill shipped automatically by `mxtp` unless overridden in `~/Knowledge/skills/`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BuiltinSkillRow {
-    pub name: &'static str,
-    pub description: &'static str,
-}
-
-const BUILTIN_SKILLS: [BuiltinSkillRow; 2] = [
-    BuiltinSkillRow {
-        name: "mixtape",
-        description: "Manage skills, instructions, memory, hooks, and MCP servers on your Mixtape hub.",
-    },
-    BuiltinSkillRow {
-        name: "dream",
-        description: "Consolidate memories and harvest corrections across agent sessions.",
-    },
-];
-
 #[derive(Debug)]
 pub struct SkillsList {
     pub sections: Vec<SkillSection>,
-    pub builtins: Vec<BuiltinSkillRow>,
     pub total: usize,
     pub q: String,
     /// Only rows that need attention are shown.
@@ -225,6 +223,96 @@ fn lack_flag(have: &[HarnessKind], missing: &[HarnessKind]) -> String {
     }
 }
 
+/// Generic POSIX shells, coreutils, and scripting runtimes omitted from row tool tags so
+/// only actual domain tools appear as badges.
+const GENERIC_BINS: [&str; 42] = [
+    "sh", "bash", "zsh", "fish", "dash", "ash", "env", "git", "curl", "wget", "python", "python3",
+    "pip", "pip3", "node", "npm", "npx", "jq", "awk", "sed", "grep", "find", "xargs", "tar",
+    "gzip", "unzip", "zip", "ssh", "make", "cat", "ls", "rm", "cp", "mv", "mkdir", "chmod", "date",
+    "mktemp", "diff", "patch", "base64", "tr",
+];
+
+fn domain_binary(req: &str) -> Option<&str> {
+    let trimmed = req.trim().trim_end_matches('/');
+    let base = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
+    if base.is_empty()
+        || base == "."
+        || base == ".."
+        || GENERIC_BINS.iter().any(|g| g.eq_ignore_ascii_case(base))
+    {
+        return None;
+    }
+    Some(base)
+}
+
+fn has_mcp_server(snap: &Snapshot, name: &str) -> bool {
+    snap.catalog
+        .mcp_servers
+        .iter()
+        .any(|s| s.name.as_str() == name)
+        || snap
+            .catalog
+            .mcp_gateway
+            .iter()
+            .any(|s| s.name.as_str() == name)
+}
+
+/// Deterministic tool/source tag for a catalog skill row (zero fuzzy prose matching):
+/// 1. Exact configured MCP server match (by skill slug or required binary).
+/// 2. First non-generic frontmatter `requires` / `metadata.openclaw.requires.bins` binary.
+/// 3. Non-GitHub `.skill-lock.json` source or frontmatter `source` (when not already grouped
+///    under `"From <owner/repo>"`).
+fn derive_tool_tag(
+    snap: &Snapshot,
+    skill: &Skill,
+    github_source: Option<&str>,
+    lock_display_source: Option<&str>,
+) -> Option<String> {
+    if has_mcp_server(snap, skill.name.as_str()) {
+        return Some(format!("MCP · {}", skill.name));
+    }
+    for bin in skill.requires.iter().filter_map(|r| domain_binary(r)) {
+        if has_mcp_server(snap, bin) {
+            return Some(format!("MCP · {bin}"));
+        }
+    }
+    if let Some(bin) = skill.requires.iter().find_map(|r| domain_binary(r)) {
+        return Some(bin.to_owned());
+    }
+    if github_source.is_none() {
+        return lock_display_source
+            .or(skill.source.as_deref())
+            .map(str::to_owned);
+    }
+    None
+}
+
+fn provenance_for(
+    snap: &Snapshot,
+    skill: &Skill,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let github_source = snap.library.source(&skill.home, skill.name.as_str());
+    let lock_display_source = snap
+        .library
+        .display_source(&skill.home, skill.name.as_str());
+    let tool_tag = derive_tool_tag(snap, skill, github_source, lock_display_source);
+    let display_source = github_source
+        .or(lock_display_source)
+        .or(skill.source.as_deref())
+        .map(str::to_owned);
+    (
+        tool_tag,
+        display_source,
+        skill.author.clone(),
+        skill.homepage.clone(),
+    )
+}
+
 fn global_row(snap: &Snapshot, skill: &Skill, present: &[HarnessKind]) -> SkillRow {
     let have: Vec<HarnessKind> = present
         .iter()
@@ -240,11 +328,16 @@ fn global_row(snap: &Snapshot, skill: &Skill, present: &[HarnessKind]) -> SkillR
         href.clone(),
         &snap.dismissed_flags,
     );
+    let (tool_tag, display_source, author, homepage) = provenance_for(snap, skill);
     SkillRow {
         home: skill.home.key().to_owned(),
         scope_label: String::new(),
         source: None,
         github_url: None,
+        tool_tag,
+        display_source,
+        author,
+        homepage,
         conflict: false,
         reasons: risk.lines(),
         risk,
@@ -322,6 +415,7 @@ fn project_section(
                 href.clone(),
                 &snap.dismissed_flags,
             );
+            let (tool_tag, display_source, author, homepage) = provenance_for(snap, s);
             SkillRow {
                 home: s.home.key().to_owned(),
                 scope_label: if label_scope {
@@ -331,6 +425,10 @@ fn project_section(
                 },
                 source: None,
                 github_url: None,
+                tool_tag,
+                display_source,
+                author,
+                homepage,
                 conflict: false,
                 reasons: risk.lines(),
                 risk,
@@ -372,19 +470,17 @@ fn project_section(
     }
 }
 
-fn builtin_skills(snap: &Snapshot, q: &str) -> Vec<BuiltinSkillRow> {
-    BUILTIN_SKILLS
-        .iter()
-        .filter(|b| {
-            !snap
-                .catalog
-                .skills
-                .iter()
-                .any(|s| s.home.scope() == Scope::Global && s.name.as_str() == b.name)
-        })
-        .filter(|b| matches(q, &[b.name, b.description]))
-        .cloned()
-        .collect()
+fn row_matches_query(r: &SkillRow, q: &str) -> bool {
+    matches(
+        q,
+        &[
+            &r.name,
+            &r.description,
+            r.tool_tag.as_deref().unwrap_or(""),
+            r.display_source.as_deref().unwrap_or(""),
+            r.author.as_deref().unwrap_or(""),
+        ],
+    )
 }
 
 #[must_use]
@@ -464,14 +560,12 @@ pub fn skills(snap: &Snapshot, scope: &ViewScope, q: &str) -> SkillsList {
         }
     }
 
-    // Outside Mixtape and Built in come from `crate::import::skills_outside`.
+    // Outside Mixtape and Agent & tool skills come from `crate::import::skills_outside`.
     for s in &mut sections {
-        s.rows.retain(|r| matches(q, &[&r.name, &r.description]));
+        s.rows.retain(|r| row_matches_query(r, q));
     }
-    let builtins = builtin_skills(snap, q);
     SkillsList {
         sections,
-        builtins,
         total,
         q: q.to_owned(),
         attention: false,
@@ -501,9 +595,6 @@ pub fn skills_library(
     let mut list = skills(snap, scope, q);
     list.attention_count = crate::library::decorate(snap, &mut list.sections, attention);
     list.attention = attention;
-    if attention {
-        list.builtins.clear();
-    }
     list.select = select;
     let mut agents = vec![Choice {
         value: String::new(),
@@ -642,8 +733,11 @@ pub struct SkillDetail {
     pub declared_name: Option<String>,
     pub lives_in: String,
     pub path: String,
+    pub tool_tag: Option<String>,
     pub source: Option<String>,
     pub github_url: Option<String>,
+    pub author: Option<String>,
+    pub homepage: Option<String>,
     pub files: Vec<String>,
     pub requires: Vec<String>,
     pub skipped_machines: Vec<String>,
@@ -739,6 +833,7 @@ pub fn skill_detail(snap: &Snapshot, home: &str, name: &str) -> Option<SkillDeta
         }
         _ => global_row(snap, skill, &present).agents,
     };
+    let (tool_tag, display_source, author, homepage) = provenance_for(snap, skill);
     Some(SkillDetail {
         home: skill.home.key().to_owned(),
         name: skill.name.to_string(),
@@ -751,14 +846,14 @@ pub fn skill_detail(snap: &Snapshot, home: &str, name: &str) -> Option<SkillDeta
             SkillHome::Project(p) => format!("The {p} repo"),
         },
         path: skill.path.clone(),
-        source: snap
-            .library
-            .source(&skill.home, skill.name.as_str())
-            .map(str::to_owned),
+        tool_tag,
+        source: display_source,
         github_url: snap
             .library
             .github_url(&skill.home, skill.name.as_str())
             .map(str::to_owned),
+        author,
+        homepage,
         files: skill.files.clone(),
         requires: skill.requires.clone(),
         skipped_machines: Vec::new(),

@@ -1246,3 +1246,48 @@ fn symlinked_claude_non_skill_markers_never_trigger_skip() {
         "symlinked markers must not hide directories from scan_harnesses"
     );
 }
+
+#[test]
+fn tool_labels_and_builtin_provenance_format_deterministically() {
+    assert_eq!(outside::format_tool_name("omarchy"), "Omarchy");
+    assert_eq!(outside::format_tool_name("homebrew"), "Homebrew");
+    assert_eq!(outside::format_tool_name("nix"), "Nix");
+    assert_eq!(outside::format_tool_name("mixtape"), "Mixtape");
+    assert_eq!(outside::format_tool_name("codex"), "Codex");
+    assert_eq!(outside::format_tool_name("claude"), "Claude");
+    assert_eq!(outside::format_tool_name("cua"), "Cua");
+    assert_eq!(outside::format_tool_name("toolbox"), "Toolbox");
+    assert_eq!(outside::format_tool_name("cua-driver"), "cua-driver");
+
+    let h = home();
+    let catalog = mixtape_fs::load_catalog(&h.sources);
+    let harnesses = mixtape_fs::scan_harnesses(&h.sources);
+    let out = outside::scan(&h.sources, &catalog, &harnesses, &h.rules);
+
+    let tooled = out.skills.iter().find(|s| s.name == "tooled").unwrap();
+    assert!(tooled.is_tool());
+    assert_eq!(
+        tooled.tool_label().as_deref(),
+        Some("Installed by Sometool")
+    );
+    let dotted = out.skills.iter().find(|s| s.name == "dotted").unwrap();
+    assert!(dotted.is_tool());
+    assert_eq!(
+        dotted.tool_label().as_deref(),
+        Some("Installed by cua-driver")
+    );
+    let gone = out.skills.iter().find(|s| s.name == "gone").unwrap();
+    assert!(!gone.is_tool());
+    assert_eq!(gone.tool_label(), None);
+
+    let codex_builtin = out
+        .built_in
+        .iter()
+        .find(|b| b.agent == HarnessKind::Codex && b.name == "imagegen")
+        .unwrap();
+    assert_eq!(codex_builtin.provenance_label(), "Installed by Codex");
+
+    let claude_plugin = out.built_in.iter().find(|b| b.name == "pr:review").unwrap();
+    assert_eq!(claude_plugin.plugin.as_deref(), Some("pr"));
+    assert_eq!(claude_plugin.provenance_label(), "Plugin: pr");
+}

@@ -114,8 +114,15 @@ fn scan_skill_dir(sources: &Sources, homes: &SkillHomes, d: &str) -> SkillDir {
                 fs::read_link(&path).map_or_else(|_| "?".to_owned(), |t| sources.display(&t));
             match fs::canonicalize(&path) {
                 Err(_) => InstalledSkill::Broken { name, target },
-                // mxtp's built-in `mixtape` skill isn't one of the owner's.
-                Ok(resolved) if resolved.starts_with(&builtin) => continue,
+                // mxtp's built-in skills aren't owner skills, but recording them as BuiltIn
+                // lets the Skills page show real live agent visibility without counting them
+                // as owner or outside skills on Machines.
+                Ok(resolved) if resolved.starts_with(&builtin) => {
+                    let Ok(slug) = Slug::new(name) else {
+                        continue;
+                    };
+                    InstalledSkill::BuiltIn { name: slug }
+                }
                 Ok(resolved) => match homes.classify(&resolved) {
                     Some((home, slug)) => InstalledSkill::FromMixtape { home, name: slug },
                     None => InstalledSkill::Outside {

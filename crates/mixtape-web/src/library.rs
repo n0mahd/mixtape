@@ -16,15 +16,81 @@ use crate::views::{Choice, SkillGroup, SkillRow, SkillSection, Snapshot};
 
 #[derive(Debug, Clone)]
 struct TrackedSource {
-    slug: String,
+    /// Validated GitHub `owner/repo` slug when the record is a GitHub source.
+    github_slug: Option<String>,
+    /// Validated `https://github.com/...` URL when the record is a GitHub source.
     github_url: Option<String>,
+    /// True when the GitHub record came from the writable primary lock (not display-only fallback).
+    primary_github: bool,
+    /// Display attribution for non-GitHub records (`local`, `node_modules`, `well-known`, etc.).
+    display_source: Option<String>,
+}
+
+/// Formats a non-GitHub `.skill-lock.json` `Record.source` into a crisp, safe display label.
+fn format_lock_source(source: &str, source_type: &str) -> Option<String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let cleaned = match source_type {
+        "well-known" => {
+            let rest = trimmed
+                .strip_prefix("https://")
+                .or_else(|| trimmed.strip_prefix("http://"))
+                .unwrap_or(trimmed);
+            rest.split(['/', '?', '#']).next().unwrap_or("")
+        }
+        "node_modules" => {
+            if trimmed.starts_with('@')
+                && trimmed.matches('/').count() == 1
+                && !trimmed.contains('\\')
+            {
+                trimmed
+            } else {
+                trimmed
+                    .trim_end_matches('/')
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("")
+            }
+        }
+        "local" => trimmed
+            .trim_end_matches('/')
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(""),
+        _ => {
+            if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                trimmed
+                    .strip_prefix("https://")
+                    .or_else(|| trimmed.strip_prefix("http://"))
+                    .unwrap_or(trimmed)
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or("")
+            } else if trimmed.contains('/') || trimmed.contains('\\') {
+                trimmed
+                    .trim_end_matches(['/', '\\'])
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("")
+            } else {
+                trimmed
+            }
+        }
+    };
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned.len() > 80 || cleaned == "." || cleaned == ".." {
+        return None;
+    }
+    Some(cleaned.to_owned())
 }
 
 #[derive(Debug, Default)]
 pub struct Index {
-    /// `owner/repo` and validated GitHub URL of Global skills, by name (the CLI's global lock).
+    /// Lock attribution of Global skills, by name (primary lock + `~/.agents/.skill-lock.json` fallback).
     global_sources: HashMap<String, TrackedSource>,
-    /// `owner/repo` and validated GitHub URL of project skills, by project then name (each `skills-lock.json`).
+    /// Lock attribution of project skills, by project then name (each `skills-lock.json`).
     project_sources: HashMap<String, HashMap<String, TrackedSource>>,
     /// Names held in more than one place, with each copy's fingerprint.
     copies: BTreeMap<String, Vec<Copy>>,
@@ -40,7 +106,7 @@ impl Index {
         harnesses: &[HarnessView],
         cache: Option<&mixtape_fs::read_cache::ReadCache>,
     ) -> Self {
-        let read = |path: &Path, kind| {
+        let read = |path: &Path, kind, primary: bool| {
             lock::read_lock(path, kind)
                 .ok()
                 .flatten()
@@ -48,33 +114,53 @@ impl Index {
                     l.records
                         .iter()
                         .filter_map(|(name, r)| {
-                            let g = r.github()?;
-                            let github_url = crate::updates::discover::github_url(
-                                &g.owner,
-                                &g.repo,
-                                g.git_ref.as_deref(),
-                                g.folder.as_deref(),
-                            );
+                            if let Some(g) = r.github() {
+                                let github_url = crate::updates::discover::github_url(
+                                    &g.owner,
+                                    &g.repo,
+                                    g.git_ref.as_deref(),
+                                    g.folder.as_deref(),
+                                );
+                                return Some((
+                                    name.clone(),
+                                    TrackedSource {
+                                        github_slug: Some(g.slug()),
+                                        github_url,
+                                        primary_github: primary,
+                                        display_source: None,
+                                    },
+                                ));
+                            }
+                            let display_source = format_lock_source(&r.source, &r.source_type)?;
                             Some((
                                 name.clone(),
                                 TrackedSource {
-                                    slug: g.slug(),
-                                    github_url,
+                                    github_slug: None,
+                                    github_url: None,
+                                    primary_github: false,
+                                    display_source: Some(display_source),
                                 },
                             ))
                         })
                         .collect()
                 })
         };
+        let mut global_sources = read(global_lock, LockKind::Global, true);
+        let fallback_lock = lock::global_lock_path(&sources.home, None);
+        if global_lock != fallback_lock {
+            for (name, src) in read(&fallback_lock, LockKind::Global, false) {
+                global_sources.entry(name).or_insert(src);
+            }
+        }
         Self {
-            global_sources: read(global_lock, LockKind::Global),
+            global_sources,
             project_sources: sources
                 .projects
                 .iter()
                 .map(|p| {
                     (
                         p.name.to_string(),
-                        read(&lock::project_lock_path(&p.root), LockKind::Project),
+                        read(&lock::project_lock_path(&p.root), LockKind::Project, true),
                     )
                 })
                 .collect(),
@@ -82,24 +168,37 @@ impl Index {
         }
     }
 
-    /// Where the `skills` CLI installed this skill from, as `owner/repo`.
-    #[must_use]
-    pub fn source(&self, home: &SkillHome, name: &str) -> Option<&str> {
+    fn entry(&self, home: &SkillHome, name: &str) -> Option<&TrackedSource> {
         match home {
             SkillHome::Private | SkillHome::Public => self.global_sources.get(name),
             SkillHome::Project(p) => self.project_sources.get(p.as_str())?.get(name),
         }
-        .map(|t| t.slug.as_str())
+    }
+
+    /// Where the `skills` CLI installed this skill from, as `owner/repo` (GitHub sources).
+    #[must_use]
+    pub fn source(&self, home: &SkillHome, name: &str) -> Option<&str> {
+        self.entry(home, name)?.github_slug.as_deref()
+    }
+
+    /// Whether this skill has a GitHub record in the writable primary lock (eligible for
+    /// hub-side update checks and auto-updates).
+    #[must_use]
+    pub fn tracked_for_updates(&self, home: &SkillHome, name: &str) -> bool {
+        self.entry(home, name)
+            .is_some_and(|t| t.primary_github && t.github_slug.is_some())
+    }
+
+    /// Non-GitHub `.skill-lock.json` display attribution (`local`, `node_modules`, `well-known`).
+    #[must_use]
+    pub fn display_source(&self, home: &SkillHome, name: &str) -> Option<&str> {
+        self.entry(home, name)?.display_source.as_deref()
     }
 
     /// Validated `https://github.com/...` URL for a GitHub-tracked skill, if any.
     #[must_use]
     pub fn github_url(&self, home: &SkillHome, name: &str) -> Option<&str> {
-        match home {
-            SkillHome::Private | SkillHome::Public => self.global_sources.get(name),
-            SkillHome::Project(p) => self.project_sources.get(p.as_str())?.get(name),
-        }
-        .and_then(|t| t.github_url.as_deref())
+        self.entry(home, name)?.github_url.as_deref()
     }
 
     /// For the copy at `shown`: the other copies whose `SKILL.md` differs, as words.
