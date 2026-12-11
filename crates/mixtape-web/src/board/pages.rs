@@ -12,8 +12,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use mixtape_core::board::{
     BlockerKind, BoardAction, BoardActionResult, BoardDoneItem, BoardPreviewRef, BoardStore as _,
-    BoardStoreError, BoardWorkstream, PreviewKind, WorkstreamPhase, is_valid_machine_id,
-    parse_preview_filename,
+    BoardWorkstream, PreviewKind, WorkstreamPhase, is_valid_machine_id, parse_preview_filename,
 };
 use serde::Deserialize;
 
@@ -235,7 +234,24 @@ struct BoardPage {
     recent_results: Vec<ResultRowView>,
     multi_machine: bool,
     has_active_workstreams: bool,
-    error_banner: String,
+    error_banner: &'static str,
+}
+
+/// Maps `?err=` query codes to a fixed allowlist of plain-English static messages so
+/// arbitrary query strings are never reflected inside `<p role="alert">`.
+fn board_error_banner(code: &str) -> &'static str {
+    match code {
+        "read-only" => "This hub is read-only.",
+        "invalid-action" => "That board action is invalid or missing required fields.",
+        "unknown-machine" => "That machine has not reported to the Live Work Board.",
+        "remote-disabled" => {
+            "Remote replies are disabled on that machine. Enable remote actions on that machine first."
+        }
+        "queue-full" => "The action queue for that machine is full. Try again shortly.",
+        "conflict" => "That action was already queued.",
+        "failed" => "Something went wrong while queueing that action.",
+        _ => "",
+    }
 }
 
 impl BoardPage {
@@ -841,7 +857,7 @@ pub(crate) async fn board_page(
         recent_results: results_view,
         multi_machine,
         has_active_workstreams,
-        error_banner: q.err,
+        error_banner: board_error_banner(&q.err),
     })?;
     // Allow framing sandboxed same-origin `/board/preview/...` previews on `/board`.
     res.extensions_mut().insert(FramesSelf);
@@ -901,7 +917,9 @@ fn build_action_from_form(f: &BoardActionForm) -> Result<BoardAction, String> {
         },
         _ => return Err("Unsupported board action type.".to_owned()),
     };
-    action.validate().map_err(|e| e.to_string())?;
+    action
+        .validate()
+        .map_err(|e| e.to_string().replace('`', ""))?;
     Ok(action)
 }
 
@@ -929,7 +947,7 @@ pub(crate) async fn post_action(
             return if wants_json {
                 json_error(StatusCode::BAD_REQUEST, &msg)
             } else {
-                Redirect::to(&format!("/board?err={}", url_encode(&msg))).into_response()
+                Redirect::to("/board?err=invalid-action").into_response()
             };
         }
     };
@@ -944,34 +962,19 @@ pub(crate) async fn post_action(
                 Redirect::to("/board?queued=1").into_response()
             }
         }
-        Ok(Err(BoardStoreError::Invalid(msg))) => {
+        Ok(Err(err)) => {
             if wants_json {
-                json_error(StatusCode::BAD_REQUEST, &msg)
+                let (status, msg) = err.status_and_message();
+                json_error(status, &msg)
             } else {
-                Redirect::to(&format!("/board?err={}", url_encode(&msg))).into_response()
-            }
-        }
-        Ok(Err(BoardStoreError::QueueFull(m))) => {
-            let msg = format!("Action queue for `{m}` is full.");
-            if wants_json {
-                json_error(StatusCode::TOO_MANY_REQUESTS, &msg)
-            } else {
-                Redirect::to(&format!("/board?err={}", url_encode(&msg))).into_response()
-            }
-        }
-        Ok(Err(e)) => {
-            let msg = e.to_string();
-            if wants_json {
-                json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg)
-            } else {
-                Redirect::to(&format!("/board?err={}", url_encode(&msg))).into_response()
+                Redirect::to(&format!("/board?err={}", err.err_code())).into_response()
             }
         }
         Err(_) => {
             if wants_json {
                 json_error(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.")
             } else {
-                Redirect::to("/board?err=Something%20went%20wrong.").into_response()
+                Redirect::to("/board?err=failed").into_response()
             }
         }
     }

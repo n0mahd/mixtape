@@ -29,6 +29,9 @@ pub const WAL_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 /// Faster poll interval when local `board_remote_actions == true` so remote replies execute promptly.
 pub const REMOTE_ACTIONS_POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// Exponential backoff steps (in seconds) after consecutive board sync errors:
+/// `10s -> 30s -> 60s -> 300s` (capped at 300s, reset to 0 on success).
+pub const ERROR_BACKOFF_SECS: &[u64] = &[10, 30, 60, 300];
 
 /// Cheap file metadata stamp for `statev2.sqlite` and `statev2.sqlite-wal`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,13 +41,20 @@ pub struct WalStamp {
 }
 
 impl WalStamp {
-    /// Reads metadata (length + mtime) for `statev2.sqlite` and `statev2.sqlite-wal` without
-    /// opening SQLite.
+    /// Reads non-following metadata (length + mtime) for `statev2.sqlite` and
+    /// `statev2.sqlite-wal` without opening SQLite or traversing symlinks.
     #[must_use]
     pub fn read(t3_userdata_dir: &Path) -> Self {
+        if std::fs::symlink_metadata(t3_userdata_dir)
+            .ok()
+            .is_none_or(|m| m.file_type().is_symlink() || !m.is_dir())
+        {
+            return Self::default();
+        }
         let meta_of = |p: &Path| {
-            std::fs::metadata(p)
+            std::fs::symlink_metadata(p)
                 .ok()
+                .filter(std::fs::Metadata::is_file)
                 .map(|m| (m.len(), m.modified().ok()))
         };
         Self {
@@ -53,19 +63,58 @@ impl WalStamp {
         }
     }
 
-    /// True when `statev2.sqlite` exists on this machine.
+    /// True when `statev2.sqlite` exists as a regular file on this machine.
     #[must_use]
     pub const fn has_t3_db(&self) -> bool {
         self.db.is_some()
     }
 }
 
-/// In-memory deduplication & debounce state kept by `mxtp daemon`.
+/// In-memory deduplication, debounce, and error-backoff state kept by `mxtp daemon`.
 #[derive(Debug, Default)]
 pub struct BoardSyncState {
     pub last_report: Option<MachineBoardReport>,
     pub last_uploaded_at: Option<Instant>,
     pub last_wal_stamp: Option<WalStamp>,
+    pub last_attempt_at: Option<Instant>,
+    pub consecutive_errors: u32,
+}
+
+impl BoardSyncState {
+    /// Backoff wait duration for the current `consecutive_errors` count
+    /// (`0s` when healthy, then `10s -> 30s -> 60s -> 300s` capped at `300s`).
+    #[must_use]
+    pub fn backoff_duration(&self) -> Duration {
+        let Some(step) = self.consecutive_errors.checked_sub(1) else {
+            return Duration::ZERO;
+        };
+        let idx = usize::try_from(step)
+            .unwrap_or(usize::MAX)
+            .min(ERROR_BACKOFF_SECS.len() - 1);
+        Duration::from_secs(ERROR_BACKOFF_SECS[idx])
+    }
+
+    /// Records the outcome of a sync attempt, updating `last_attempt_at` and either
+    /// resetting `consecutive_errors` to `0` on success or advancing backoff on failure.
+    pub fn record_attempt(&mut self, now: Instant, succeeded: bool) {
+        self.last_attempt_at = Some(now);
+        if succeeded {
+            self.consecutive_errors = 0;
+        } else {
+            self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        }
+    }
+
+    /// Returns `true` when the daemon is currently cooling down after a prior sync error.
+    #[must_use]
+    pub fn in_backoff_at(&self, now: Instant) -> bool {
+        let wait = self.backoff_duration();
+        if wait.is_zero() {
+            return false;
+        }
+        self.last_attempt_at
+            .is_some_and(|t| now.saturating_duration_since(t) < wait)
+    }
 }
 
 /// Outcome of a single [`sync_once`] pass.
@@ -205,27 +254,42 @@ pub fn once(paths: &Paths) {
 /// Long-lived WAL-debounced Work Board sync loop spawned by `mxtp daemon`.
 ///
 /// Cheaply polls `statev2.sqlite` + `statev2.sqlite-wal` metadata every [`WAL_CHECK_INTERVAL`],
-/// coalesces rapid writes with [`WAL_DEBOUNCE`], and sends periodic heartbeats. Skips silently
-/// when unpaired or when T3 Code is not installed.
+/// coalesces rapid writes with [`WAL_DEBOUNCE`], backs off exponentially (`10s -> 30s -> 60s ->
+/// 300s`) when the Hub is unreachable or returns an error, and sends periodic heartbeats.
+/// Checks [`WalStamp::read`] before touching `client.toml` so machines without T3 Code never
+/// parse `client.toml` on idle ticks.
 pub fn serve(paths: &Paths) {
     let t3_dir = default_t3_userdata_dir(&paths.home);
     let mut state = BoardSyncState::default();
     let mut pending_since: Option<Instant> = None;
     let mut last_seen_stamp = WalStamp::default();
+    let mut last_config_stamp: Option<(u64, Option<SystemTime>)> = None;
+    let mut cached_config: Option<Config> = None;
 
     loop {
-        if let Ok(config) = Config::load(&paths.config) {
-            let stamp = WalStamp::read(&t3_dir);
-            if stamp.has_t3_db() {
+        // Check cheap WAL/DB metadata FIRST so machines without T3 Code never parse `client.toml`.
+        let stamp = WalStamp::read(&t3_dir);
+        if stamp.has_t3_db() {
+            let cfg_stamp = std::fs::symlink_metadata(&paths.config)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|m| (m.len(), m.modified().ok()));
+            if cfg_stamp != last_config_stamp {
+                last_config_stamp = cfg_stamp;
+                cached_config = cfg_stamp.and_then(|_| Config::load(&paths.config).ok());
+            }
+
+            if let Some(config) = cached_config.as_ref() {
+                let now = Instant::now();
                 let first_run = state.last_uploaded_at.is_none();
                 if stamp != last_seen_stamp {
                     last_seen_stamp = stamp;
                     if !first_run {
-                        pending_since = Some(Instant::now());
+                        pending_since = Some(now);
                     }
                 }
-                let debounce_ready =
-                    pending_since.is_some_and(|since| since.elapsed() >= WAL_DEBOUNCE);
+                let debounce_ready = pending_since
+                    .is_some_and(|since| now.saturating_duration_since(since) >= WAL_DEBOUNCE);
                 let interval = if config.board_remote_actions {
                     REMOTE_ACTIONS_POLL_INTERVAL
                 } else {
@@ -233,15 +297,21 @@ pub fn serve(paths: &Paths) {
                 };
                 let heartbeat_due = state
                     .last_uploaded_at
-                    .is_none_or(|t| t.elapsed() >= interval);
+                    .is_none_or(|t| now.saturating_duration_since(t) >= interval);
+                let retry_due = state.consecutive_errors > 0;
 
-                if first_run || debounce_ready || heartbeat_due {
+                if (first_run || debounce_ready || heartbeat_due || retry_due)
+                    && !state.in_backoff_at(now)
+                {
                     pending_since = None;
-                    let _ = sync_once(paths, &config, &mut state, first_run || debounce_ready);
+                    let force = first_run || debounce_ready || retry_due;
+                    let res = sync_once(paths, config, &mut state, force);
+                    state.record_attempt(Instant::now(), res.is_ok());
                 }
-            } else {
-                pending_since = None;
             }
+        } else {
+            pending_since = None;
+            last_seen_stamp = WalStamp::default();
         }
         std::thread::sleep(WAL_CHECK_INTERVAL);
     }
@@ -251,4 +321,92 @@ fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_progresses_10_30_60_300_caps_at_300_and_resets_on_success() {
+        let mut state = BoardSyncState::default();
+        let t0 = Instant::now();
+
+        assert_eq!(state.consecutive_errors, 0);
+        assert_eq!(state.backoff_duration(), Duration::ZERO);
+        assert!(!state.in_backoff_at(t0));
+
+        // 1st error -> 10s backoff
+        state.record_attempt(t0, false);
+        assert_eq!(state.consecutive_errors, 1);
+        assert_eq!(state.backoff_duration(), Duration::from_secs(10));
+        assert!(state.in_backoff_at(t0 + Duration::from_secs(1)));
+        assert!(state.in_backoff_at(t0 + Duration::from_secs(9)));
+        assert!(!state.in_backoff_at(t0 + Duration::from_secs(10)));
+
+        // 2nd error -> 30s backoff
+        let t1 = t0 + Duration::from_secs(10);
+        state.record_attempt(t1, false);
+        assert_eq!(state.consecutive_errors, 2);
+        assert_eq!(state.backoff_duration(), Duration::from_secs(30));
+        assert!(state.in_backoff_at(t1 + Duration::from_secs(29)));
+        assert!(!state.in_backoff_at(t1 + Duration::from_secs(30)));
+
+        // 3rd error -> 60s backoff
+        let t2 = t1 + Duration::from_secs(30);
+        state.record_attempt(t2, false);
+        assert_eq!(state.consecutive_errors, 3);
+        assert_eq!(state.backoff_duration(), Duration::from_secs(60));
+        assert!(state.in_backoff_at(t2 + Duration::from_secs(59)));
+        assert!(!state.in_backoff_at(t2 + Duration::from_secs(60)));
+
+        // 4th error -> 300s backoff
+        let t3 = t2 + Duration::from_secs(60);
+        state.record_attempt(t3, false);
+        assert_eq!(state.consecutive_errors, 4);
+        assert_eq!(state.backoff_duration(), Duration::from_secs(300));
+        assert!(state.in_backoff_at(t3 + Duration::from_secs(299)));
+        assert!(!state.in_backoff_at(t3 + Duration::from_secs(300)));
+
+        // 5th & 6th errors -> stay capped at 300s
+        let t4 = t3 + Duration::from_secs(300);
+        state.record_attempt(t4, false);
+        state.record_attempt(t4 + Duration::from_secs(300), false);
+        assert_eq!(state.consecutive_errors, 6);
+        assert_eq!(state.backoff_duration(), Duration::from_secs(300));
+
+        // Success resets consecutive_errors and clears backoff immediately.
+        let t5 = t4 + Duration::from_secs(600);
+        state.record_attempt(t5, true);
+        assert_eq!(state.consecutive_errors, 0);
+        assert_eq!(state.backoff_duration(), Duration::ZERO);
+        assert!(!state.in_backoff_at(t5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_stamp_uses_symlink_metadata_and_ignores_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_db = tmp.path().join("outside.sqlite");
+        std::fs::write(&real_db, b"sqlite").unwrap();
+
+        let userdata = tmp.path().join("userdata");
+        std::fs::create_dir_all(&userdata).unwrap();
+        symlink(&real_db, userdata.join("statev2.sqlite")).unwrap();
+
+        // Symlinked DB must not be followed or treated as a regular DB.
+        assert!(!WalStamp::read(&userdata).has_t3_db());
+
+        // Symlinked userdata dir must also be ignored.
+        let real_dir = tmp.path().join("real-userdata");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(real_dir.join("statev2.sqlite"), b"sqlite").unwrap();
+        assert!(WalStamp::read(&real_dir).has_t3_db());
+
+        let linked_dir = tmp.path().join("linked-userdata");
+        symlink(&real_dir, &linked_dir).unwrap();
+        assert!(!WalStamp::read(&linked_dir).has_t3_db());
+    }
 }

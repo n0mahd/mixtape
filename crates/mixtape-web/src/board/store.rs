@@ -68,6 +68,10 @@ struct InnerState {
 pub struct HubBoardStore {
     root: PathBuf,
     inner: Mutex<InnerState>,
+    /// Serializes preview directory cap checks, disk writes, missing-preview scans, and
+    /// pruning across concurrent uploads/reports/removals. Lock ordering when both locks
+    /// are needed is strictly `preview_io` -> `inner`.
+    preview_io: Mutex<()>,
     ui_events: Option<UiEvents>,
 }
 
@@ -115,6 +119,7 @@ impl HubBoardStore {
         Ok(Self {
             root,
             inner: Mutex::new(inner),
+            preview_io: Mutex::new(()),
             ui_events: None,
         })
     }
@@ -180,57 +185,65 @@ impl HubBoardStore {
         let machine_id = report.machine_id.clone();
         let referenced = collect_referenced_previews(&report);
 
-        let changed = {
-            let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let changed = if let Some(existing) = state.reports.get_mut(&machine_id) {
-                if report.collected_at < existing.report.collected_at {
-                    existing.received_at = received_at;
-                    false
-                } else if existing.report.content_eq(&report)
-                    && existing.remote_actions_enabled == remote_actions_enabled
-                {
-                    existing.report.collected_at = report.collected_at;
-                    existing.received_at = received_at;
-                    false
+        let (changed, missing) = {
+            let _preview_guard = self
+                .preview_io
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let (changed, stale_machines) = {
+                let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                let changed = if let Some(existing) = state.reports.get_mut(&machine_id) {
+                    if report.collected_at < existing.report.collected_at {
+                        existing.received_at = received_at;
+                        false
+                    } else if existing.report.content_eq(&report)
+                        && existing.remote_actions_enabled == remote_actions_enabled
+                    {
+                        existing.report.collected_at = report.collected_at;
+                        existing.received_at = received_at;
+                        false
+                    } else {
+                        existing.report = report;
+                        existing.received_at = received_at;
+                        existing.remote_actions_enabled = remote_actions_enabled;
+                        true
+                    }
                 } else {
-                    existing.report = report;
-                    existing.received_at = received_at;
-                    existing.remote_actions_enabled = remote_actions_enabled;
+                    state.reports.insert(
+                        machine_id.clone(),
+                        StoredReport {
+                            report,
+                            received_at,
+                            remote_actions_enabled,
+                        },
+                    );
                     true
+                };
+                // Collect stale machines whose reports are older than TTL so we can prune
+                // their preview dirs cleanly under `preview_io` after releasing `inner`.
+                let stale_machines: Vec<String> = state
+                    .reports
+                    .iter()
+                    .filter(|(id, sr)| {
+                        id.as_str() != machine_id.as_str()
+                            && received_at.saturating_sub(sr.received_at) > REPORT_STALE_PRUNE_SECS
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if changed {
+                    self.persist_locked(&state);
                 }
-            } else {
-                state.reports.insert(
-                    machine_id.clone(),
-                    StoredReport {
-                        report,
-                        received_at,
-                        remote_actions_enabled,
-                    },
-                );
-                true
+                (changed, stale_machines)
             };
-            // Prune stale machine previews for any machine whose report is older than TTL.
-            let stale_machines: Vec<String> = state
-                .reports
-                .iter()
-                .filter(|(id, sr)| {
-                    id.as_str() != machine_id.as_str()
-                        && received_at.saturating_sub(sr.received_at) > REPORT_STALE_PRUNE_SECS
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
+
             for stale_id in stale_machines {
                 self.prune_machine_previews(&stale_id, &BTreeSet::new());
             }
-            if changed {
-                self.persist_locked(&state);
-            }
-            changed
+            let keep_names: BTreeSet<String> = referenced.keys().cloned().collect();
+            self.prune_machine_previews(&machine_id, &keep_names);
+            let missing = self.compute_missing_previews(&machine_id, &referenced);
+            (changed, missing)
         };
-
-        let keep_names: BTreeSet<String> = referenced.keys().cloned().collect();
-        self.prune_machine_previews(&machine_id, &keep_names);
-        let missing = self.compute_missing_previews(&machine_id, &referenced);
 
         if changed {
             self.bump_ui();
@@ -344,69 +357,82 @@ impl HubBoardStore {
             )));
         }
 
-        // Verify this machine's stored report actually references this preview file.
-        let expected_sha = {
-            let state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(stored) = state.reports.get(machine_id) else {
-                return Err(BoardStoreError::Invalid(
-                    "machine has not submitted a board report yet".to_owned(),
-                ));
-            };
-            let referenced = collect_referenced_previews(&stored.report);
-            match referenced.get(file) {
-                Some(sha) => sha.clone(),
-                None => {
-                    return Err(BoardStoreError::Invalid(
-                        "preview is not referenced by this machine's current board report"
-                            .to_owned(),
-                    ));
-                }
-            }
-        };
-
         let actual_sha = sha256_hex(bytes);
-        if let Some(expected) = expected_sha.as_deref()
-            && !expected.eq_ignore_ascii_case(&actual_sha)
+
+        // Serialize report lookup + cap checks + disk write under `preview_io` so concurrent
+        // uploads cannot bypass `MAX_PREVIEW_FILES_PER_MACHINE` / `MAX_PREVIEW_BYTES_PER_MACHINE`
+        // or race with `prune_machine_previews`.
         {
-            return Err(BoardStoreError::Invalid(
-                "preview SHA-256 does not match board report".to_owned(),
-            ));
-        }
+            let _preview_guard = self
+                .preview_io
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
 
-        ensure_private_non_symlink_dir(&self.root).map_err(BoardStoreError::Failed)?;
-        ensure_private_non_symlink_dir(&self.previews_root()).map_err(BoardStoreError::Failed)?;
-        let Some(machine_dir) = self.machine_previews_dir(machine_id) else {
-            return Err(BoardStoreError::Invalid("invalid machine_id".to_owned()));
-        };
-        ensure_private_non_symlink_dir(&machine_dir).map_err(BoardStoreError::Failed)?;
+            // Verify this machine's stored report actually references this preview file.
+            let expected_sha = {
+                let state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(stored) = state.reports.get(machine_id) else {
+                    return Err(BoardStoreError::Invalid(
+                        "machine has not submitted a board report yet".to_owned(),
+                    ));
+                };
+                let referenced = collect_referenced_previews(&stored.report);
+                match referenced.get(file) {
+                    Some(sha) => sha.clone(),
+                    None => {
+                        return Err(BoardStoreError::Invalid(
+                            "preview is not referenced by this machine's current board report"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            };
 
-        // Enforce per-machine count and total byte caps across existing previews.
-        let target_path = machine_dir.join(file);
-        if let Ok(meta) = fs::symlink_metadata(&target_path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(BoardStoreError::Failed(
-                "refusing to overwrite symlinked preview file".to_owned(),
-            ));
-        }
+            if let Some(expected) = expected_sha.as_deref()
+                && !expected.eq_ignore_ascii_case(&actual_sha)
+            {
+                return Err(BoardStoreError::Invalid(
+                    "preview SHA-256 does not match board report".to_owned(),
+                ));
+            }
 
-        let (file_count, total_bytes, existing_same) =
-            inspect_machine_previews(&machine_dir, file, &actual_sha);
-        if existing_same {
-            return Ok(false);
-        }
-        if file_count >= MAX_PREVIEW_FILES_PER_MACHINE {
-            return Err(BoardStoreError::Invalid(
-                "machine preview file count limit reached".to_owned(),
-            ));
-        }
-        if total_bytes.saturating_add(bytes.len() as u64) > MAX_PREVIEW_BYTES_PER_MACHINE {
-            return Err(BoardStoreError::Invalid(
-                "machine preview storage cap exceeded".to_owned(),
-            ));
-        }
+            ensure_private_non_symlink_dir(&self.root).map_err(BoardStoreError::Failed)?;
+            ensure_private_non_symlink_dir(&self.previews_root())
+                .map_err(BoardStoreError::Failed)?;
+            let Some(machine_dir) = self.machine_previews_dir(machine_id) else {
+                return Err(BoardStoreError::Invalid("invalid machine_id".to_owned()));
+            };
+            ensure_private_non_symlink_dir(&machine_dir).map_err(BoardStoreError::Failed)?;
 
-        write_private(&target_path, bytes).map_err(|e| BoardStoreError::Failed(e.to_string()))?;
+            // Enforce per-machine count and total byte caps across existing previews.
+            let target_path = machine_dir.join(file);
+            if let Ok(meta) = fs::symlink_metadata(&target_path)
+                && meta.file_type().is_symlink()
+            {
+                return Err(BoardStoreError::Failed(
+                    "refusing to overwrite symlinked preview file".to_owned(),
+                ));
+            }
+
+            let (file_count, total_bytes, existing_same) =
+                inspect_machine_previews(&machine_dir, file, &actual_sha);
+            if existing_same {
+                return Ok(false);
+            }
+            if file_count >= MAX_PREVIEW_FILES_PER_MACHINE {
+                return Err(BoardStoreError::Invalid(
+                    "machine preview file count limit reached".to_owned(),
+                ));
+            }
+            if total_bytes.saturating_add(bytes.len() as u64) > MAX_PREVIEW_BYTES_PER_MACHINE {
+                return Err(BoardStoreError::Invalid(
+                    "machine preview storage cap exceeded".to_owned(),
+                ));
+            }
+
+            write_private(&target_path, bytes)
+                .map_err(|e| BoardStoreError::Failed(e.to_string()))?;
+        }
         self.bump_ui();
         Ok(true)
     }
@@ -543,33 +569,40 @@ impl BoardStore for HubBoardStore {
 
     fn remove_machine(&self, machine_id: &str) -> bool {
         let removed = {
-            let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut removed = state.reports.remove(machine_id).is_some();
-            if let Some(queue) = state.pending.remove(machine_id)
-                && !queue.is_empty()
-            {
-                removed = true;
-            }
-            let claimed_before = state.claimed.len();
-            state
-                .claimed
-                .retain(|_, lease| lease.machine_id != machine_id);
-            if state.claimed.len() != claimed_before {
-                removed = true;
-            }
-            let results_before = state.recent_results.len();
-            state
-                .recent_results
-                .retain(|(owner, _)| owner != machine_id);
-            if state.recent_results.len() != results_before {
-                removed = true;
-            }
-            if removed {
-                self.persist_locked(&state);
-            }
+            let _preview_guard = self
+                .preview_io
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let removed = {
+                let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut removed = state.reports.remove(machine_id).is_some();
+                if let Some(queue) = state.pending.remove(machine_id)
+                    && !queue.is_empty()
+                {
+                    removed = true;
+                }
+                let claimed_before = state.claimed.len();
+                state
+                    .claimed
+                    .retain(|_, lease| lease.machine_id != machine_id);
+                if state.claimed.len() != claimed_before {
+                    removed = true;
+                }
+                let results_before = state.recent_results.len();
+                state
+                    .recent_results
+                    .retain(|(owner, _)| owner != machine_id);
+                if state.recent_results.len() != results_before {
+                    removed = true;
+                }
+                if removed {
+                    self.persist_locked(&state);
+                }
+                removed
+            };
+            self.prune_machine_previews(machine_id, &BTreeSet::new());
             removed
         };
-        self.prune_machine_previews(machine_id, &BTreeSet::new());
         if removed {
             self.bump_ui();
         }
@@ -1008,5 +1041,82 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    #[test]
+    fn concurrent_store_preview_never_exceeds_per_machine_file_cap() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(HubBoardStore::open(tmp.path()).unwrap());
+
+        // Reference more than MAX_PREVIEW_FILES_PER_MACHINE unique previews across threads
+        // (8 previews per thread × 10 threads = 80 unique files > 64 cap).
+        let total_files = MAX_PREVIEW_FILES_PER_MACHINE + 16;
+        let payload = b"<h1>ok</h1>";
+        let sha = sha256_hex(payload);
+        let mut threads = Vec::new();
+        for chunk in 0..10usize {
+            let mut previews = Vec::new();
+            for j in 0..8usize {
+                let idx = chunk * 8 + j;
+                if idx >= total_files {
+                    break;
+                }
+                previews.push(BoardPreviewRef {
+                    attachment_id: format!("att_{idx:03}"),
+                    kind: PreviewKind::HtmlRender,
+                    title: format!("Preview {idx}"),
+                    mime_type: Some("text/html".into()),
+                    height: Some(200),
+                    sha256: Some(sha.clone()),
+                    size_bytes: Some(payload.len() as u64),
+                });
+            }
+            threads.push(mixtape_core::board::BoardThread {
+                thread_id: format!("t-{chunk}"),
+                project_id: "p1".into(),
+                title: format!("Thread {chunk}"),
+                previews,
+                ..mixtape_core::board::BoardThread::default()
+            });
+        }
+        let report = MachineBoardReport {
+            schema_version: BOARD_SCHEMA_VERSION,
+            machine_id: "laptop".into(),
+            machine_name: "laptop".into(),
+            collected_at: 100,
+            threads,
+            ..MachineBoardReport::default()
+        };
+        store.ingest_report(report, 1000, false).unwrap();
+
+        let workers = 8usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::new();
+        for w in 0..workers {
+            let s = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut ok = 0usize;
+                for idx in (w..total_files).step_by(workers) {
+                    if s.store_preview("laptop", &format!("att_{idx:03}.html"), payload)
+                        .is_ok()
+                    {
+                        ok += 1;
+                    }
+                }
+                ok
+            }));
+        }
+        let stored: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(stored, MAX_PREVIEW_FILES_PER_MACHINE);
+
+        let on_disk = fs::read_dir(tmp.path().join("board/previews/laptop"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
+        assert_eq!(on_disk, MAX_PREVIEW_FILES_PER_MACHINE);
     }
 }

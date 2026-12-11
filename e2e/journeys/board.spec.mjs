@@ -97,9 +97,10 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
   await expect(owner.locator("[data-board-calm]")).toContainText("All clear");
   await noSideScroll(owner);
 
-  // 2. Pair two machines (studio-mac with remote replies ON, build-box read-only).
+  // 2. Pair machines (studio-mac with remote replies ON, build-box read-only, edge-node reports later over SSE).
   const studio = await pairMachine(owner, world, "studio-mac");
   const builder = await pairMachine(owner, world, "build-box");
+  const edge = await pairMachine(owner, world, "edge-node");
 
   const now = Math.floor(Date.now() / 1000);
   const previewHash = sha256Hex(SAMPLE_HTML_PREVIEW);
@@ -321,9 +322,108 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
   await doneFold.locator("summary").click();
   await expect(doneFold).toContainText("Core BoardStore port");
 
-  // 6. Queue an inline reply on studio-mac and verify machine claims it on next report.
+  // Verify board.js uses zero innerHTML reads or writes.
+  const boardJsSource = fs.readFileSync(
+    path.join(REPO_ROOT, "crates/mixtape-web/static/board.js"),
+    "utf8",
+  );
+  expect(boardJsSource).not.toContain("innerHTML");
+
+  // 5b. Verify real ui_events SSE refresh:
+  //   - Never detaches or reloads an already-mounted preview <iframe>
+  //   - Preserves a blurred non-empty reply draft keyed by data-need-id
+  //   - Refreshes .board-filters when a new machine reports
+  //   - Defers refresh while focused inside a reply input and runs smoothly on blur
   const replyCard = owner.locator('[data-need-id="need-preview-1"]');
-  await replyCard.locator('input[type="text"][name="message"]').fill("Proceed with release");
+  const replyInput = replyCard.locator('input[type="text"][name="message"]');
+  const previewSelector = 'iframe.board-preview-frame[data-preview-src="/board/preview/studio-mac/att_wal_latency.html"]';
+
+  // Wait briefly for the initial iframe load and mixtape.js's 1s deferred EventSource(/ui/events) connect.
+  await owner.waitForTimeout(1300);
+  await owner.evaluate((sel) => {
+    const el = document.querySelector(sel);
+    if (!el) throw new Error("preview iframe not found");
+    window.__boardTestIframe = el;
+    window.__boardTestWin = el.contentWindow;
+    window.__boardIframeLoads = 0;
+    el.addEventListener("load", () => {
+      window.__boardIframeLoads += 1;
+    });
+  }, previewSelector);
+
+  // Type a non-empty reply draft and blur the input before triggering an SSE update.
+  await replyInput.fill("Draft reply before SSE");
+  await replyInput.blur();
+
+  // Submit edge-node's first board report to trigger a real ui_events SSE tick while staying on /board.
+  const edgeReport = {
+    schema_version: 1,
+    machine_id: "edge-node",
+    machine_name: "edge-node",
+    collected_at: now + 5,
+    remote_actions_enabled: false,
+    projects: [
+      { project_id: "p-edge", title: "edge-service", repo_name: "edge-service", has_board_md: true },
+    ],
+    threads: [],
+    waiting_on_you: [],
+    workstreams: [
+      {
+        id: "T-111",
+        project_id: "p-edge",
+        title: "Updated via SSE tick",
+        phase: "working",
+        notes: "Arrived over real ui_events stream.",
+      },
+    ],
+    recent_done: [],
+  };
+  const rEdge = await owner.request.post("/api/board/report", {
+    headers: { Authorization: `Bearer ${edge.token}` },
+    data: edgeReport,
+  });
+  expect(rEdge.status()).toBe(200);
+
+  // Confirm the real SSE refresh patched workstreams AND .board-filters in place.
+  await expect(owner.locator("#board-workstreams-section")).toContainText("Updated via SSE tick");
+  await expect(owner.locator(".board-filters")).toContainText("edge-node");
+  await expect(owner.locator(".board-filters")).toContainText("edge-service");
+
+  // Confirm mounted preview iframe NEVER reloaded and kept exact DOM identity & contentWindow,
+  // AND the blurred non-empty reply draft survived intact!
+  const sseState = await owner.evaluate((sel) => {
+    const el = document.querySelector(sel);
+    return {
+      loads: window.__boardIframeLoads,
+      sameElement: el === window.__boardTestIframe,
+      sameWindow: !!el && el.contentWindow === window.__boardTestWin,
+    };
+  }, previewSelector);
+  expect(sseState.loads, "mounted preview iframe must not reload on SSE tick").toBe(0);
+  expect(sseState.sameElement, "mounted preview iframe element identity must stay intact").toBe(true);
+  expect(sseState.sameWindow, "mounted preview iframe contentWindow must stay intact").toBe(true);
+  await expect(replyInput).toHaveValue("Draft reply before SSE");
+
+  // Confirm an SSE tick arriving while focused inside a reply input is queued (not dropped)
+  // and applies smoothly right after blur without reloading the iframe or losing the draft.
+  await replyInput.focus();
+  edgeReport.collected_at += 5;
+  edgeReport.workstreams[0].title = "Updated after reply blur";
+  const rEdge2 = await owner.request.post("/api/board/report", {
+    headers: { Authorization: `Bearer ${edge.token}` },
+    data: edgeReport,
+  });
+  expect(rEdge2.status()).toBe(200);
+  await owner.waitForTimeout(400);
+  await expect(owner.locator("#board-workstreams-section")).not.toContainText("Updated after reply blur");
+  await replyInput.blur();
+  await expect(owner.locator("#board-workstreams-section")).toContainText("Updated after reply blur");
+  await expect(replyInput).toHaveValue("Draft reply before SSE");
+  const loadsAfterBlur = await owner.evaluate(() => window.__boardIframeLoads);
+  expect(loadsAfterBlur, "iframe must still have 0 reloads after blur-flushed SSE refresh").toBe(0);
+
+  // 6. Queue an inline reply on studio-mac and verify machine claims it on next report.
+  await replyInput.fill("Proceed with release");
   await replyCard.getByRole("button", { name: "Send" }).click();
   await expect(owner.locator("[data-board-toast]")).toContainText("Queued action for studio-mac");
 

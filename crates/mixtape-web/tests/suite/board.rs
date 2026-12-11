@@ -421,3 +421,176 @@ async fn board_sync_preview_sandbox_actions_banner_and_unpair_purge() {
     let preview_gone = h.inner.get("/board/preview/laptop/att_chart_01.html").await;
     assert_eq!(preview_gone.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn board_err_query_uses_fixed_allowlist_ignores_remote_actions_query_and_avoids_slug_collisions()
+ {
+    let mut mac_hyphen = (String::new(), String::new());
+    let mut mac_space = (String::new(), String::new());
+    let mut cli_token = String::new();
+    let inner = TestHub::builder().origin(ORIGIN).machine("hub").build_with(
+        |writer, _cookie| {
+            let a = writer.clients.pair("my-mac", "me", None).unwrap();
+            let b = writer.clients.pair("my mac", "me", None).unwrap();
+            mac_hyphen = (a.id, a.token);
+            mac_space = (b.id, b.token);
+            cli_token = writer.tokens.create("workstation").unwrap().1;
+        },
+        |s| s,
+    );
+
+    // 1. Arbitrary `?err=` values MUST NOT be reflected inside `<p role="alert">`.
+    let injected = inner.get("/board?err=arbitrary-spoofed-alert-999").await;
+    assert_eq!(injected.status, StatusCode::OK);
+    let injected_html = injected.text();
+    assert!(!injected_html.contains("arbitrary-spoofed-alert-999"));
+    assert!(!injected_html.contains("role=\"alert\""));
+
+    // Allowlisted `?err=` code renders a static plain-English alert with zero backticks.
+    let known_err = inner.get("/board?err=remote-disabled").await;
+    assert_eq!(known_err.status, StatusCode::OK);
+    let known_html = known_err.text();
+    assert!(known_html.contains("role=\"alert\""));
+    assert!(known_html.contains("Remote replies are disabled on that machine."));
+    assert!(!known_html.contains('`'));
+
+    // 2. `?remote_actions=true` query param MUST NOT override `remote_actions_enabled: false`.
+    let html_a = b"<!doctype html><h1>Hyphen Mac</h1>";
+    let html_b = b"<!doctype html><h1>Space Mac</h1>";
+    let report_a = sample_report("my-mac", false, html_a);
+    let report_b = sample_report("my mac", false, html_b);
+
+    let ra = inner
+        .send(
+            Request::post("/api/board/report?remote_actions=true")
+                .header("tailscale-user-login", LOGIN)
+                .header(header::AUTHORIZATION, format!("Bearer {}", mac_hyphen.1))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&report_a).unwrap()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(ra.status, StatusCode::OK);
+
+    let rb = inner
+        .send(
+            Request::post("/api/board/report")
+                .header("tailscale-user-login", LOGIN)
+                .header(header::AUTHORIZATION, format!("Bearer {}", mac_space.1))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&report_b).unwrap()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(rb.status, StatusCode::OK);
+
+    // Both colliding machines must keep distinct machine_ids and remote_actions_enabled == false.
+    let snap_resp = inner
+        .send(
+            Request::get("/api/admin/board")
+                .header("tailscale-user-login", LOGIN)
+                .header(header::AUTHORIZATION, format!("Bearer {cli_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(snap_resp.status, StatusCode::OK);
+    let snap: BoardAdminSnapshot = serde_json::from_str(&snap_resp.text()).unwrap();
+    assert_eq!(snap.machines.len(), 2, "{:?}", snap.machines);
+    let id_hyphen = snap
+        .machines
+        .iter()
+        .find(|m| m.machine_name == "my-mac")
+        .expect("my-mac")
+        .machine_id
+        .clone();
+    let id_space = snap
+        .machines
+        .iter()
+        .find(|m| m.machine_name == "my mac")
+        .expect("my mac")
+        .machine_id
+        .clone();
+    assert_eq!(id_hyphen, "my-mac");
+    assert_ne!(id_hyphen, id_space);
+    assert!(id_space.starts_with("my-mac-"), "{id_space}");
+    assert!(
+        !snap
+            .machines
+            .iter()
+            .find(|m| m.machine_name == "my-mac")
+            .unwrap()
+            .remote_actions_enabled,
+        "?remote_actions=true query override must be ignored"
+    );
+
+    // Enqueue error JSON and HTML redirect contain zero backticks and use static error code.
+    let err_json = inner
+        .send(
+            Request::post("/api/admin/board/action")
+                .header("tailscale-user-login", LOGIN)
+                .header(header::AUTHORIZATION, format!("Bearer {cli_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&BoardActionEnqueueRequest {
+                        target_machine_id: id_hyphen.clone(),
+                        action: BoardAction::ReplyThread {
+                            thread_id: "thread-42".into(),
+                            message: "Ship it".into(),
+                        },
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(err_json.status, StatusCode::BAD_REQUEST);
+    assert!(!err_json.text().contains('`'), "{}", err_json.text());
+
+    let err_redir = inner
+        .send(
+            Request::post("/board/action")
+                .header("tailscale-user-login", LOGIN)
+                .header(header::COOKIE, &inner.cookie)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf={}&machine={}&action_type=reply_thread&thread_id=thread-42&message=Hi",
+                    urlencode(&inner.csrf),
+                    urlencode(&id_hyphen),
+                )))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(err_redir.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        err_redir.headers[header::LOCATION],
+        "/board?err=remote-disabled"
+    );
+
+    // Both colliding machines can upload and serve distinct previews without overwriting each other.
+    for (token, bytes) in [
+        (&mac_hyphen.1, html_a.as_slice()),
+        (&mac_space.1, html_b.as_slice()),
+    ] {
+        let put = inner
+            .send(
+                Request::put("/api/board/previews/att_chart_01.html")
+                    .header("tailscale-user-login", LOGIN)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::from(bytes))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(put.status, StatusCode::OK);
+    }
+    let pa = inner
+        .get(&format!("/board/preview/{id_hyphen}/att_chart_01.html"))
+        .await;
+    let pb = inner
+        .get(&format!("/board/preview/{id_space}/att_chart_01.html"))
+        .await;
+    assert_eq!(pa.text(), String::from_utf8_lossy(html_a));
+    assert_eq!(pb.text(), String::from_utf8_lossy(html_b));
+}

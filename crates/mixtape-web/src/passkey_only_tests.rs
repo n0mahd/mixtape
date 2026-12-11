@@ -88,6 +88,8 @@ async fn unauthenticated_hub_pages_redirect_to_signin_and_leak_zero_catalog_cont
 
     for path in [
         "/",
+        "/board",
+        "/board/preview/laptop/att_01.html",
         "/skills",
         "/memory",
         "/mcp",
@@ -139,6 +141,7 @@ async fn unauthenticated_hub_pages_redirect_to_signin_and_leak_zero_catalog_cont
 
     // Non-GET mutations fail closed with 401 before reaching handlers.
     for path in [
+        "/board/action",
         "/skills/new",
         "/settings",
         "/settings/passkey-window",
@@ -167,7 +170,16 @@ async fn unauthenticated_hub_pages_redirect_to_signin_and_leak_zero_catalog_cont
 async fn spoofing_tailscale_or_forwarded_headers_grants_zero_access() {
     let hub = PasskeyHub::new(Duration::from_mins(30));
 
-    for path in ["/", "/skills", "/memory", "/mcp", "/settings", "/machines"] {
+    for path in [
+        "/",
+        "/board",
+        "/board/preview/laptop/att_01.html",
+        "/skills",
+        "/memory",
+        "/mcp",
+        "/settings",
+        "/machines",
+    ] {
         let mut req = Request::get(path)
             .header("Tailscale-User-Login", "owner@github")
             .header("X-Forwarded-User", "owner@github")
@@ -497,6 +509,8 @@ async fn bearer_token_apis_work_over_tcp_and_reject_unauthenticated_with_401() {
         ("GET", "/api/pending"),
         ("GET", "/api/proposals"),
         ("GET", "/api/cookies/policy"),
+        ("POST", "/api/board/report"),
+        ("GET", "/api/admin/board"),
         ("GET", "/api/admin/skills"),
         ("GET", "/api/admin/machines"),
         ("POST", "/gateway/mixtape"),
@@ -837,4 +851,96 @@ async fn unauthenticated_auth_and_setup_endpoints_enforce_rate_limits() {
         )
         .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn unauthenticated_board_routes_fail_closed_and_leak_zero_preview_content() {
+    use mixtape_core::board::{
+        BOARD_SCHEMA_VERSION, BlockerKind, BoardNeedItem, BoardPreviewRef, MachineBoardReport,
+        PreviewKind,
+    };
+
+    const BOARD_CANARY: &str = "SECRET-BOARD-PREVIEW-CANARY-665544";
+
+    let hub = PasskeyHub::new(Duration::ZERO);
+    let board = hub.state.board.as_ref().expect("writable hub has board");
+    let preview_html = format!("<!doctype html><h1>{BOARD_CANARY}</h1>");
+    let report = MachineBoardReport {
+        schema_version: BOARD_SCHEMA_VERSION,
+        machine_id: "laptop".into(),
+        machine_name: "laptop".into(),
+        collected_at: 1_700_000_000,
+        remote_actions_enabled: true,
+        waiting_on_you: vec![BoardNeedItem {
+            id: "n-secret".into(),
+            machine_id: "laptop".into(),
+            machine_name: "laptop".into(),
+            project_title: "secret-proj".into(),
+            thread_id: "thread-1".into(),
+            environment_id: None,
+            headline: BOARD_CANARY.into(),
+            context_snippet: String::new(),
+            kind: BlockerKind::AssistantQuestion,
+            choices: Vec::new(),
+            can_reply_via_cli: true,
+            workflow_run_id: None,
+            workflow_wait_name: None,
+            previews: vec![BoardPreviewRef {
+                attachment_id: "att_secret".into(),
+                kind: PreviewKind::HtmlRender,
+                title: "Secret preview".into(),
+                mime_type: Some("text/html".into()),
+                height: Some(200),
+                sha256: None,
+                size_bytes: Some(preview_html.len() as u64),
+            }],
+            updated_at: "1m ago".into(),
+            source_priority: 20,
+        }],
+        ..MachineBoardReport::default()
+    };
+    board.ingest_report(report, 1_700_000_000, true).unwrap();
+    board
+        .store_preview("laptop", "att_secret.html", preview_html.as_bytes())
+        .unwrap();
+
+    for path in ["/board", "/board/preview/laptop/att_secret.html"] {
+        let (status, headers, body) = hub
+            .send(Request::get(path).body(Body::empty()).unwrap())
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::SEE_OTHER,
+            "{path} must redirect to /signin when unauthenticated"
+        );
+        assert!(
+            headers
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|l| l.starts_with("/signin?next=")),
+            "{path} redirected unexpectedly"
+        );
+        assert!(
+            !body.contains(BOARD_CANARY),
+            "{path} leaked board canary when unauthenticated"
+        );
+    }
+
+    let (status, _, body) = hub
+        .send(
+            Request::post("/board/action")
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "csrf=bogus&machine=laptop&action_type=reply_thread&thread_id=thread-1&message=hi",
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "POST /board/action must fail closed with 401: {body}"
+    );
+    assert!(!body.contains(BOARD_CANARY));
 }

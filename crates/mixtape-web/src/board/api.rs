@@ -4,10 +4,10 @@
 //! Security invariants:
 //! - Paired-machine routes authenticate via `w.clients.authenticate(&headers)` and bind every
 //!   report, preview, action claim, and action result strictly to the authenticated client's
-//!   canonical `sanitize_machine_slug(&client.machine)` so no machine can read, overwrite, or
-//!   prune another machine's state.
+//!   canonical collision-free machine slug (`canonical_machine_id`) so no machine can read,
+//!   overwrite, or prune another machine's state.
 //! - `POST /api/board/report` returns claimed pending actions ONLY when the calling machine
-//!   explicitly declares `remote_actions_enabled = true`.
+//!   explicitly declares `remote_actions_enabled = true` in the report JSON body.
 //! - `POST /api/board/actions/{id}/result` ALWAYS stamps `finished_at` from the Hub's server
 //!   clock (`crate::clients::now()`) — NEVER trusting client-supplied `finished_at` (REV-135b).
 
@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use mixtape_core::board::{
@@ -23,9 +23,8 @@ use mixtape_core::board::{
     BoardReportResponse, BoardStore as _, BoardStoreError, MAX_REPORT_BYTES, MachineBoardReport,
     is_valid_t3_id, sanitize_machine_slug,
 };
-use serde::Deserialize;
 
-use super::HubBoardStore;
+use super::{HubBoardStore, canonical_machine_id};
 use crate::AppState;
 use crate::admin_api::Cli;
 use crate::change::json_error;
@@ -61,19 +60,12 @@ fn machine_auth(
     Ok((Arc::clone(w), Arc::clone(board), client))
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct ReportQuery {
-    #[serde(default)]
-    pub remote_actions: Option<bool>,
-}
-
 /// `POST /api/board/report`: ingests a paired machine's bounded [`MachineBoardReport`],
 /// returns any missing preview filenames and (ONLY when `remote_actions_enabled == true`)
 /// pending claimed [`BoardActionRequest`]s for that machine.
 pub(crate) async fn post_report(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<ReportQuery>,
     body: Bytes,
 ) -> Response {
     let (w, board, client) = match machine_auth(&s, &headers) {
@@ -93,9 +85,10 @@ pub(crate) async fn post_report(
 
     // Bind report identity strictly to the authenticated paired machine so a compromised
     // machine token cannot spoof another machine's report or waiting items.
-    let canonical_id = sanitize_machine_slug(&client.machine);
+    let all_clients = w.clients.list();
+    let canonical_id = canonical_machine_id(&all_clients, &client);
     let canonical_name = client.machine.clone();
-    let remote_enabled = report.remote_actions_enabled || q.remote_actions.unwrap_or(false);
+    let remote_enabled = report.remote_actions_enabled;
     report.machine_id.clone_from(&canonical_id);
     report.machine_name.clone_from(&canonical_name);
     for need in &mut report.waiting_on_you {
@@ -146,11 +139,11 @@ pub(crate) async fn put_preview(
     Path(file): Path<String>,
     body: Bytes,
 ) -> Response {
-    let (_w, board, client) = match machine_auth(&s, &headers) {
+    let (w, board, client) = match machine_auth(&s, &headers) {
         Ok(m) => m,
         Err(r) => return *r,
     };
-    let canonical_id = sanitize_machine_slug(&client.machine);
+    let canonical_id = canonical_machine_id(&w.clients.list(), &client);
     let res =
         tokio::task::spawn_blocking(move || board.store_preview(&canonical_id, &file, &body)).await;
     match res {
@@ -178,7 +171,7 @@ pub(crate) async fn post_action_result(
     Path(action_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let (_w, board, client) = match machine_auth(&s, &headers) {
+    let (w, board, client) = match machine_auth(&s, &headers) {
         Ok(m) => m,
         Err(r) => return *r,
     };
@@ -194,7 +187,7 @@ pub(crate) async fn post_action_result(
     result.id = action_id;
     result.finished_at = crate::clients::now();
 
-    let canonical_id = sanitize_machine_slug(&client.machine);
+    let canonical_id = canonical_machine_id(&w.clients.list(), &client);
     let res =
         tokio::task::spawn_blocking(move || board.record_action_result(&canonical_id, result))
             .await;
@@ -227,24 +220,72 @@ pub(crate) fn new_action_id() -> String {
     id
 }
 
+/// Structured failure returned by [`enqueue_board_action`] so both JSON APIs and
+/// redirect-based HTML forms can render plain-English errors without reflected query text or
+/// Markdown backticks.
+#[derive(Debug)]
+pub(crate) enum EnqueueError {
+    UnknownMachine(String),
+    RemoteDisabled(String),
+    Invalid(String),
+    QueueFull(String),
+    Conflict(String),
+    Internal,
+}
+
+impl EnqueueError {
+    #[must_use]
+    pub(crate) const fn err_code(&self) -> &'static str {
+        match self {
+            Self::UnknownMachine(_) => "unknown-machine",
+            Self::RemoteDisabled(_) => "remote-disabled",
+            Self::Invalid(_) => "invalid-action",
+            Self::QueueFull(_) => "queue-full",
+            Self::Conflict(_) => "conflict",
+            Self::Internal => "failed",
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn status_and_message(&self) -> (StatusCode, String) {
+        match self {
+            Self::UnknownMachine(m) => (
+                StatusCode::BAD_REQUEST,
+                format!("Machine {m} has not reported to the Live Work Board."),
+            ),
+            Self::RemoteDisabled(name) => (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Remote replies are disabled on {name}. Run mxtp board remote-actions enable on that machine first."
+                ),
+            ),
+            Self::Invalid(msg) => (StatusCode::BAD_REQUEST, msg.replace('`', "")),
+            Self::QueueFull(m) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("Action queue for machine {m} is full."),
+            ),
+            Self::Conflict(id) => (StatusCode::CONFLICT, format!("Action {id} already exists.")),
+            Self::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong.".to_owned(),
+            ),
+        }
+    }
+}
+
 /// Shared non-axum enqueue helper used by both `/board/action` (Owner UI) and
 /// `/api/admin/board/action` (CLI token).
 pub(crate) fn enqueue_board_action(
     board: &HubBoardStore,
     target_machine_raw: &str,
     action: mixtape_core::board::BoardAction,
-) -> Result<BoardActionEnqueueResponse, BoardStoreError> {
+) -> Result<BoardActionEnqueueResponse, EnqueueError> {
     let target_machine_id = sanitize_machine_slug(target_machine_raw);
     let Some(stored) = board.get_stored_report(&target_machine_id) else {
-        return Err(BoardStoreError::Invalid(format!(
-            "machine `{target_machine_id}` has not reported to the Live Work Board"
-        )));
+        return Err(EnqueueError::UnknownMachine(target_machine_id));
     };
     if !stored.remote_actions_enabled {
-        return Err(BoardStoreError::Invalid(format!(
-            "remote replies are disabled on `{}` — run `mxtp board remote-actions enable` on that machine first",
-            stored.report.machine_name
-        )));
+        return Err(EnqueueError::RemoteDisabled(stored.report.machine_name));
     }
     let created_at = crate::clients::now();
     let expires_at = created_at.saturating_add(ACTION_TTL_SECS);
@@ -256,7 +297,12 @@ pub(crate) fn enqueue_board_action(
         created_at,
         expires_at,
     };
-    board.enqueue_action(req)?;
+    board.enqueue_action(req).map_err(|e| match e {
+        BoardStoreError::Invalid(msg) => EnqueueError::Invalid(msg),
+        BoardStoreError::QueueFull(m) => EnqueueError::QueueFull(m),
+        BoardStoreError::Conflict(id) => EnqueueError::Conflict(id),
+        BoardStoreError::NotClaimed { .. } | BoardStoreError::Failed(_) => EnqueueError::Internal,
+    })?;
     Ok(BoardActionEnqueueResponse {
         ok: true,
         id,
@@ -302,16 +348,10 @@ pub(crate) async fn api_admin_board_action(
     .await
     {
         Ok(Ok(answer)) => Json(answer).into_response(),
-        Ok(Err(BoardStoreError::Invalid(msg))) => json_error(StatusCode::BAD_REQUEST, &msg),
-        Ok(Err(BoardStoreError::QueueFull(m))) => json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            &format!("Action queue for machine `{m}` is full."),
-        ),
-        Ok(Err(BoardStoreError::Conflict(id))) => json_error(
-            StatusCode::CONFLICT,
-            &format!("Action `{id}` already exists."),
-        ),
-        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Ok(Err(err)) => {
+            let (status, msg) = err.status_and_message();
+            json_error(status, &msg)
+        }
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong."),
     }
 }
