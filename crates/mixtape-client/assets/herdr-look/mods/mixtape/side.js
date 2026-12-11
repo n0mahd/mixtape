@@ -39,7 +39,7 @@ import {
   palette,
   luminance,
   gradLayer,
-  grainLayer,
+  tactileDepthEnabled,
   keycap,
   well,
   countPill,
@@ -195,6 +195,7 @@ function resolveSpaceColor(t, P, color) {
 function spaceTile(P, name, fill, active) {
   const emoji = EMOJI.exec(name)?.[0];
   const letters = lettersOn();
+  const depth = tactileDepthEnabled();
   if (letters) {
     const glyphChar = emoji ?? ([...name][0]?.toUpperCase() ?? "?");
     return h_flex()
@@ -202,15 +203,17 @@ function spaceTile(P, name, fill, active) {
       .overflow_hidden()
       .size(20)
       .flex_none()
-      .rounded(5)
-      .bg(P.keyMid)
+      .rounded(4)
+      .bg(P.keyBg)
       .border_1()
       .border_color(active ? P.keyBorderHover : P.keyBorder)
-      .shadow_xs()
       .items_center()
       .justify_center()
-      .child(gradLayer(P.keySheenTop, P.keySheenBot, 180))
-      .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.bevel))
+      .when(depth, (el) =>
+        el
+          .child(gradLayer(P.keyShadeFrom, P.keyShadeTo, 180))
+          .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.bevel)),
+      )
       .child(
         div()
           .relative()
@@ -237,12 +240,12 @@ function spaceTile(P, name, fill, active) {
     .size(16)
     .flex_none()
     .rounded(4)
-    .bg(P.keyMid)
+    .bg(P.keyBg)
     .border_1()
     .border_color(active ? P.keyBorderHover : P.keyBorder)
     .items_center()
     .justify_center()
-    .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.bevel))
+    .when(depth, (el) => el.child(div().absolute().top(0).left(0).right(0).h(1).bg(P.bevel)))
     .child(div().relative().w(8).h(4).rounded(1.5).bg(fill));
 }
 
@@ -678,7 +681,7 @@ class SpaceList {
         .px(collapsed ? 0 : 8)
         .gap(7)
         .items_center()
-        .rounded(6)
+        .rounded(5)
         .text_size(11)
         .text_color(P.dim)
         .when(collapsed, (el) =>
@@ -786,7 +789,7 @@ class SpaceList {
         .px(collapsed ? 0 : 8)
         .gap(7)
         .items_center()
-        .rounded(6)
+        .rounded(5)
         .text_size(12)
         .text_color(P.dim)
         .hover((s) => s.bg(P.rowHover).text_color(P.ink))
@@ -916,17 +919,14 @@ class SpaceList {
       .mb(2)
       .flex_none()
       .justify_center()
-      .rounded(6)
+      .rounded(5)
       .cursor_pointer()
       .when(on, (el) =>
         el
           .bg(P.rowActiveBg)
           .border_1()
           .border_color(P.keyBorder)
-          .shadow_xs()
-          .child(gradLayer(P.keySheenTop, P.keySheenBot, 180))
-          .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.bevel))
-          .child(div().absolute().bottom(0).left(0).right(0).h(2).bg(P.keyFoot))
+          .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.rowActiveShade))
           .child(div().absolute().left(3).top(5).bottom(5).w(3).rounded(2).bg(fill)),
       )
       .when(!on, (el) =>
@@ -1008,7 +1008,7 @@ class SpaceList {
         .w(RAIL_CELL)
         .h(28)
         .mb(2)
-        .rounded(6)
+        .rounded(5)
         .justify_center()
         .items_center()
         .cursor_pointer()
@@ -1017,7 +1017,7 @@ class SpaceList {
             .bg(P.rowActiveBg)
             .border_1()
             .border_color(P.keyBorder)
-            .shadow_xs()
+            .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.rowActiveShade))
             .child(div().absolute().left(2).top(5).bottom(5).w(2.5).rounded(1.5).bg(fill)),
         )
         .when(!w.active, (el) =>
@@ -1164,10 +1164,10 @@ function agentMark(P, status, compact = false) {
       .flex_none()
       .items_center()
       .justify_center()
-      .rounded(5)
+      .rounded(4)
       .bg(P.tintAmber)
       .border_1()
-      .border_color(P.laneAmber + "66")
+      .border_color(P.tintAmberBorder)
       .text_color(P.laneAmber)
       .text_size(10)
       .font_semibold()
@@ -1371,7 +1371,7 @@ class AgentList {
       .pl(led ? 12 : 8)
       .pr(8)
       .gap(7)
-      .rounded(6)
+      .rounded(5)
       .flex_none()
       .items_center()
       .when(Boolean(tint), (el) => el.bg(tint))
@@ -1380,8 +1380,7 @@ class AgentList {
           .when(!tint, (e) => e.bg(P.rowActiveBg))
           .border_1()
           .border_color(P.keyBorder)
-          .shadow_xs()
-          .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.bevel)),
+          .child(div().absolute().top(0).left(0).right(0).h(1).bg(P.rowActiveShade)),
       )
       .when(!a.focused, (el) =>
         el
@@ -1488,7 +1487,7 @@ class AgentList {
       .h(26)
       .pl(28)
       .pr(8)
-      .rounded(6)
+      .rounded(5)
       .flex_none()
       .items_center()
       .when(active, (el) => el.bg(P.rowActiveBg).border_1().border_color(P.keyBorder))
@@ -1594,7 +1593,7 @@ class AgentList {
               .mb(2)
               .px(2)
               .gap(3)
-              .rounded(6)
+              .rounded(5)
               .flex_none()
               .items_center()
               .when(Boolean(tint), (el) => el.bg(tint))
@@ -1657,7 +1656,7 @@ class AgentList {
         .text_color(headColor)
         .child(div().font_semibold().truncate().child(grpLabel))
         .when(byPriority || !open, (el) => el.child(countPill(P, members.length)))
-        .rounded(6)
+        .rounded(5)
         .hover((s) => s.bg(P.rowHover))
         .cursor_pointer()
         .on_click((_e, cx) => {
@@ -1907,7 +1906,7 @@ class SidebarMenu {
                 .h(30)
                 .px(8)
                 .gap(9)
-                .rounded(6)
+                .rounded(5)
                 .items_center()
                 .flex_none()
                 .text_color(P.ink)
@@ -2010,8 +2009,7 @@ export class MixtapeSide {
     }
   }
 
-  plateWrap(P, child, withWash = false) {
-    const grain = grainLayer(P, withWash);
+  plateWrap(P, child) {
     return div()
       .relative()
       .overflow_hidden()
@@ -2019,30 +2017,23 @@ export class MixtapeSide {
       .bg(P.plate)
       .border_r(1)
       .border_color(P.plateBezel)
-      .when(Boolean(grain), (el) => el.child(grain))
       .child(child);
   }
 
   cassetteBadge(P) {
     return h_flex()
       .id("mixtape-cassette-badge")
-      .relative()
-      .overflow_hidden()
       .size(28)
       .flex_none()
       .items_center()
       .justify_center()
-      .rounded(6)
-      .bg(P.badgeBg)
-      .border_1()
-      .border_color(P.badgeBorder)
-      .shadow_xs()
+      .rounded(5)
       .cursor_pointer()
+      .hover((s) => s.bg(P.rowHover))
       .tooltip("Mixtape · Command palette")
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click(() => run("app.palette"))
-      .child(div().absolute().top(0).left(0).right(0).h(1).bg("#FFF4DC28"))
-      .child(image("mods/mixtape/mark.svg").w(20).h(20).flex_none());
+      .child(image("mods/mixtape/mark.svg").w(24).h(24).flex_none());
   }
 
   search(P, mac, width) {
@@ -2067,7 +2058,7 @@ export class MixtapeSide {
             .px(5)
             .items_center()
             .rounded(4)
-            .bg(P.keyMid)
+            .bg(P.keyBg)
             .border_1()
             .border_color(P.keyBorder)
             .text_size(10)
@@ -2077,7 +2068,7 @@ export class MixtapeSide {
         ),
       );
 
-    return well(P, inner, { id: "sheet-search", h: 28, px: 8, rounded: 6, flex1: true })
+    return well(P, inner, { id: "sheet-search", h: 28, px: 8, rounded: 5, flex1: true })
       .cursor_pointer()
       .hover((s) => s.border_color(P.keyBorderHover))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -2092,7 +2083,7 @@ export class MixtapeSide {
         : "Fold sidebar";
     const toggle = keycap(P, "sheet-sidebar-toggle", chromeIcon("sidebar", 14), {
       size: 28,
-      rounded: 6,
+      rounded: 4,
       tooltip: lbl,
       label: lbl,
       onClick: toggleSidebar,
@@ -2104,13 +2095,12 @@ export class MixtapeSide {
         hasLights && appWindow()?.titlebar === "none"
           ? rail
           : rail.items_center().child(toggle);
-      return this.plateWrap(P, body, true);
+      return this.plateWrap(P, body);
     }
     if (hasLights) {
       return this.plateWrap(
         P,
         h_flex().relative().size_full().pr(8).items_center().justify_end().child(toggle),
-        true,
       );
     }
     return this.plateWrap(
@@ -2125,7 +2115,6 @@ export class MixtapeSide {
         .child(this.cassetteBadge(P))
         .child(this.search(P, mac, width))
         .child(toggle),
-      true,
     );
   }
 
@@ -2180,7 +2169,7 @@ export class MixtapeSide {
         ),
       {
         size: narrow ? 22 : 28,
-        rounded: 6,
+        rounded: 4,
         tooltip: "Settings",
         label: "Settings",
         onClick: () => run("app.settings"),
@@ -2202,7 +2191,7 @@ export class MixtapeSide {
           .child(
             keycap(P, "sheet-machines", chromeIcon(machine ? "server" : "monitor", 12), {
               size: 20,
-              rounded: 5,
+              rounded: 4,
               tooltip: lbl,
               label: lbl,
               onClick: openMachines,
@@ -2239,7 +2228,7 @@ export class MixtapeSide {
           keycap(P, "sheet-machines", hostContent, {
             h: 28,
             flex1: true,
-            rounded: 6,
+            rounded: 4,
             fg: P.inkSoft,
             hoverFg: P.ink,
             tooltip: `Host: ${lbl}`,
@@ -2278,7 +2267,7 @@ export class MixtapeSide {
 
     const addBtn = keycap(P, "sheet-new-space", chromeIcon("plus", 13), {
       size: 24,
-      rounded: 5,
+      rounded: 4,
       tooltip: "New space",
       label: "New space",
       onClick: () => run("space.new"),
@@ -2351,10 +2340,10 @@ export class MixtapeSide {
             .px(5)
             .flex_none()
             .items_center()
-            .rounded(5)
+            .rounded(4)
             .bg(P.tintAmber)
             .border_1()
-            .border_color(P.laneAmber + "66")
+            .border_color(P.tintAmberBorder)
             .text_size(10)
             .font_semibold()
             .text_color(P.laneAmber)
@@ -2376,7 +2365,7 @@ export class MixtapeSide {
       chromeIcon(grouped ? "layers" : "clock", 13),
       {
         size: 24,
-        rounded: 5,
+        rounded: 4,
         tooltip: `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
         label: "Sort agents",
         onClick: () =>
@@ -2426,7 +2415,7 @@ export class MixtapeSide {
                   .text_color(P.dim)
                   .tooltip("Older versions and agents inside tmux may not report it.")
                   .child("Agents show up here once they report their status."),
-                { rounded: 6, column: true, wFull: true },
+                { rounded: 5, column: true, wFull: true },
               ),
             ),
         ),
@@ -2452,7 +2441,7 @@ export class MixtapeSide {
             .child(
               keycap(P, "sheet-agents-expand", div().text_size(12).font_semibold().child("»"), {
                 size: 24,
-                rounded: 5,
+                rounded: 4,
                 tooltip: "Expand sidebar",
                 onClick: toggleSidebar,
               }),
