@@ -555,6 +555,7 @@ struct Plan {
     writes: Vec<Write>,
     placements_at: Option<usize>,
     outside_global_lock: Vec<(String, serde_json::Value)>,
+    clear_review: Vec<(String, String)>,
     message: String,
     lines: Vec<String>,
     notes: Vec<String>,
@@ -567,6 +568,7 @@ impl Plan {
             writes: Vec::new(),
             placements_at: None,
             outside_global_lock: Vec::new(),
+            clear_review: Vec::new(),
             message,
             lines: Vec::new(),
             notes: Vec::new(),
@@ -650,6 +652,7 @@ impl Plan {
         }
         let writes = self.writes;
         let outside_global_lock = self.outside_global_lock;
+        let clear_review = self.clear_review;
         let apply: Apply = Box::new(move || {
             for w in writes {
                 w.run()?;
@@ -657,11 +660,16 @@ impl Plan {
             Ok(())
         });
         let outcome = crate::change::commit_as(s, actor, self.repos, apply).await?;
-        if !outside_global_lock.is_empty() && matches!(outcome, Outcome::Committed { .. }) {
-            s.updates
-                .upsert_global_lock_raw_records(&outside_global_lock)
-                .await;
-            s.invalidate().await;
+        if matches!(outcome, Outcome::Committed { .. }) {
+            if !clear_review.is_empty() {
+                s.updates.clear_review_items(&clear_review).await;
+            }
+            if !outside_global_lock.is_empty() {
+                s.updates
+                    .upsert_global_lock_raw_records(&outside_global_lock)
+                    .await;
+                s.invalidate().await;
+            }
         }
         Ok(outcome)
     }
@@ -826,6 +834,8 @@ fn plan_delete(s: &AppState, skills: &[(SkillHome, Slug)]) -> Result<Plan, Chang
             rel,
         });
         plan.lines.push(format!("{}/{name}", at.shown));
+        plan.clear_review
+            .push((home.key().to_owned(), name.to_string()));
         let keep = shared_global(s, home, name, skills);
         entries |= !keep && *placed.of(home, name) != Placement::default();
         plan.placement(
@@ -946,6 +956,8 @@ fn plan_move(
         plan.touch(&src.kind, &src.root, &from_rel);
         plan.lines
             .push(format!("{}/{name} → {}/{name}", src.shown, dest.shown));
+        plan.clear_review
+            .push((from.key().to_owned(), name.to_string()));
         let keep = shared_global(s, from, name, skills);
         entries |= *placed.of(from, name) != Placement::default();
         plan.placement(

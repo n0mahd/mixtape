@@ -637,11 +637,19 @@ async fn rate_limits_say_when_to_try_again() {
 
 #[tokio::test]
 async fn updates_need_a_passkey_session() {
+    let alpha_v1: Files<'_> = &[("SKILL.md", "---\nname: alpha\n---\nv1\n", false)];
     let (api, served) = stand_in(Canned::default()).await;
     let hub = hub(
         &api,
         |home| home.join(".agents/.skill-lock.json"),
-        |_, _| {},
+        |knowledge, _| {
+            write_skill(&knowledge.join("skills/alpha"), alpha_v1);
+            let home = knowledge.parent().unwrap();
+            write(
+                &home.join(".agents/.skill-lock.json"),
+                &global_lock(&[("alpha", &tree_sha(alpha_v1))]),
+            );
+        },
     );
     let req = Request::get("/skills/updates")
         .header("tailscale-user-login", LOGIN)
@@ -658,15 +666,23 @@ async fn updates_need_a_passkey_session() {
         .body(Body::from("csrf=wrong"))
         .unwrap();
     assert_eq!(hub.send(req).await.0, StatusCode::FORBIDDEN);
-    // A skill's update preview is a GET that reads from GitHub, so it too needs the
-    // session (its cookie is SameSite=Strict, so another site can't make one start).
-    let req = Request::get("/skills/private/anything/update")
+    // A valid locked skill's update preview is a GET that reads from GitHub, so it needs
+    // the session (its cookie is SameSite=Strict, so another site can't make one start).
+    let req = Request::get("/skills/private/alpha/update")
         .header("tailscale-user-login", LOGIN)
         .body(Body::empty())
         .unwrap();
     let (status, location, _) = hub.send(req).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert!(location.starts_with("/signin"), "{location}");
+    assert_eq!(location, "/signin?next=/skills/private/alpha/update");
+    // A missing skill returns 404 directly in Tailscale mode rather than trapping the
+    // owner in a passkey sign-in just to hand them a 404 afterward.
+    let req = Request::get("/skills/private/anything/update")
+        .header("tailscale-user-login", LOGIN)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = hub.send(req).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(
         served.hits.lock().unwrap().is_empty(),
         "nothing was asked of GitHub"
@@ -2526,5 +2542,229 @@ async fn admin_api_updates_apply_respects_overwrite_conflicts_and_blocks_flagged
         fs::read_to_string(hub.knowledge.join("skills/bad/SKILL.md")).unwrap(),
         bad_mine[0].1,
         "flagged skill stays strictly untouched"
+    );
+}
+
+fn review_entry(home_key: &str, name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "home_key": home_key,
+        "name": name,
+        "source": "acme/skills",
+        "reason": "has local edits or conflicts",
+        "flags": [],
+        "href": format!("/skills/{home_key}/{name}/update")
+    })
+}
+
+fn persisted_review_keys(review_file: &Path) -> Vec<(String, String)> {
+    if !review_file.exists() {
+        return Vec::new();
+    }
+    let items: Vec<mixtape_web::AutoReviewItem> =
+        serde_json::from_str(&fs::read_to_string(review_file).unwrap()).unwrap();
+    items.into_iter().map(|i| (i.home_key, i.name)).collect()
+}
+
+async fn setup_held_review_hub(seeded: serde_json::Value) -> (TestHub, PathBuf) {
+    let kept_v1: Files<'_> = &[("SKILL.md", "---\nname: kept\n---\nv1\n", false)];
+    let removed_v1: Files<'_> = &[("SKILL.md", "---\nname: removed-by-ui\n---\nv1\n", false)];
+    let moved_v1: Files<'_> = &[("SKILL.md", "---\nname: moved-skill\n---\nv1\n", false)];
+    let unlocked_v1: Files<'_> = &[("SKILL.md", "---\nname: unlocked\n---\nv1\n", false)];
+
+    let (api, _) = stand_in(Canned::default()).await;
+    let builder = TestHub::builder();
+    let home = builder.home().to_path_buf();
+    let knowledge = builder.knowledge().to_path_buf();
+    let review_file = builder.state_dir().join("auto-review.json");
+    let project = home.join("Projects/shop");
+    write_skill(&knowledge.join("skills/kept"), kept_v1);
+    write_skill(&knowledge.join("skills/removed-by-ui"), removed_v1);
+    write_skill(&knowledge.join("skills/unlocked"), unlocked_v1);
+    write_skill(&project.join(".agents/skills/moved-skill"), moved_v1);
+
+    let lock_path = home.join(".agents/.skill-lock.json");
+    write(
+        &lock_path,
+        &global_lock(&[
+            ("kept", &tree_sha(kept_v1)),
+            ("removed-by-ui", &tree_sha(removed_v1)),
+        ]),
+    );
+    let shop_lock = serde_json::json!({
+        "version": 1,
+        "skills": {
+            "moved-skill": {
+                "source": "acme/skills",
+                "sourceType": "github",
+                "skillPath": "skills/moved-skill/SKILL.md",
+                "computedHash": computed_hash(&[("SKILL.md", moved_v1[0].1.as_bytes())]),
+            }
+        }
+    });
+    write(&project.join("skills-lock.json"), &shop_lock.to_string());
+    repo(&knowledge, &[("AGENTS.md", "# Rules\n")]);
+    repo(&project, &[("AGENTS.md", "# Shop\n")]);
+    write(&review_file, &seeded.to_string());
+
+    let hub = builder
+        .project_at("shop", project)
+        .build_with(|_, _| {}, |s| s.with_github_stand_in(&api, lock_path));
+    (hub, review_file)
+}
+
+#[tokio::test]
+async fn stale_held_review_items_are_filtered_and_pruned_on_home() {
+    let seeded = serde_json::json!([
+        review_entry("private", "kept"),
+        review_entry("shop", "ghost"),
+        review_entry("private", "unlocked"),
+        review_entry("shop", "moved-skill"),
+    ]);
+    let (hub, review_file) = setup_held_review_hub(seeded).await;
+
+    let body = hub.get_text("/").await;
+    assert!(body.contains("/skills/private/kept/update"), "{body}");
+    assert!(body.contains("/skills/shop/moved-skill/update"), "{body}");
+    assert!(!body.contains("/skills/shop/ghost/update"), "{body}");
+    assert!(!body.contains("/skills/private/unlocked/update"), "{body}");
+    assert_eq!(
+        persisted_review_keys(&review_file),
+        vec![
+            ("private".to_owned(), "kept".to_owned()),
+            ("shop".to_owned(), "moved-skill".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn moving_or_deleting_skill_proactively_clears_held_review_item() {
+    let seeded = serde_json::json!([
+        review_entry("private", "kept"),
+        review_entry("shop", "moved-skill"),
+        review_entry("private", "removed-by-ui"),
+    ]);
+    let (hub, review_file) = setup_held_review_hub(seeded).await;
+
+    // Moving `shop/moved-skill` to Global proactively clears its old entry on commit.
+    let res = hub
+        .post("/skills/shop/moved-skill/use", &[("use", "global")])
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.text());
+    assert_eq!(
+        persisted_review_keys(&review_file),
+        vec![
+            ("private".to_owned(), "kept".to_owned()),
+            ("private".to_owned(), "removed-by-ui".to_owned()),
+        ]
+    );
+    let body = hub.get_text("/").await;
+    assert!(!body.contains("/skills/shop/moved-skill/update"), "{body}");
+    assert!(body.contains("/skills/private/kept/update"), "{body}");
+
+    // Deleting `private/removed-by-ui` proactively clears its entry on commit.
+    let res = hub
+        .post(
+            "/skills/bulk",
+            &[
+                ("action", "delete"),
+                ("s", "private/removed-by-ui"),
+                ("confirmed", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.text());
+    assert_eq!(
+        persisted_review_keys(&review_file),
+        vec![("private".to_owned(), "kept".to_owned())]
+    );
+
+    // Deleting the last held skill removes `auto-review.json` cleanly.
+    let res = hub
+        .post(
+            "/skills/bulk",
+            &[
+                ("action", "delete"),
+                ("s", "private/kept"),
+                ("confirmed", "1"),
+            ],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.text());
+    assert!(
+        !review_file.exists(),
+        "empty auto-review.json should be removed"
+    );
+    assert!(
+        !hub.get_text("/")
+            .await
+            .contains("/skills/private/kept/update")
+    );
+}
+
+#[tokio::test]
+async fn update_preview_missing_skill_returns_404_in_tailscale_and_fails_closed_in_passkey_only() {
+    let alpha_v1: Files<'_> = &[("SKILL.md", "---\nname: alpha\n---\nv1\n", false)];
+    let plain_v1: Files<'_> = &[("SKILL.md", "---\nname: plain\n---\nv1\n", false)];
+    let (api, served) = stand_in(Canned::default()).await;
+    let hub = hub(
+        &api,
+        |home| home.join(".agents/.skill-lock.json"),
+        |knowledge, _| {
+            write_skill(&knowledge.join("skills/alpha"), alpha_v1);
+            write_skill(&knowledge.join("skills/plain"), plain_v1);
+            let home = knowledge.parent().unwrap();
+            write(
+                &home.join(".agents/.skill-lock.json"),
+                &global_lock(&[("alpha", &tree_sha(alpha_v1))]),
+            );
+        },
+    );
+
+    // Tailscale mode, signed out: missing or unlocked skill returns 404 directly (no
+    // misleading /signin redirect trap), while a valid locked skill redirects to /signin.
+    let res = hub
+        .get_as("/skills/missing-home/missing-skill/update", false)
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    let res = hub.get_as("/skills/private/plain/update", false).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    let res = hub.get_as("/skills/private/alpha/update", false).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    assert_eq!(res.location(), "/signin?next=/skills/private/alpha/update");
+
+    // PasskeyOnly mode, unauthenticated: MUST stay 100% fail-closed and redirect to /signin
+    // for both missing and existing skills without leaking existence.
+    let passkey_app = mixtape_web::router(hub.state.clone(), mixtape_web::Access::passkey_only());
+    for path in [
+        "/skills/missing-home/missing-skill/update",
+        "/skills/private/alpha/update",
+    ] {
+        let req = Request::get(path).body(Body::empty()).unwrap();
+        let res = crate::common::send(&passkey_app, req).await;
+        assert_eq!(res.status, StatusCode::SEE_OTHER, "{path}");
+        assert_eq!(res.location(), format!("/signin?next={path}"));
+    }
+
+    // PasskeyOnly mode, signed in: missing skill returns 404, valid locked skill returns 200.
+    let req = Request::get("/skills/missing-home/missing-skill/update")
+        .header(header::COOKIE, &hub.cookie)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        crate::common::send(&passkey_app, req).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let req = Request::get("/skills/private/alpha/update")
+        .header(header::COOKIE, &hub.cookie)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        crate::common::send(&passkey_app, req).await.status,
+        StatusCode::OK
+    );
+
+    assert!(
+        served.hits.lock().unwrap().is_empty(),
+        "none of these checks should contact GitHub"
     );
 }
