@@ -858,7 +858,7 @@ async fn hooks_page_surfaces_cleanup_notice_project_pill_and_remote_count() {
         "project scope pill missing on shop hook row: {hooks_html}"
     );
 
-    // Importing a manual-cleanup hook uses `done=hook-manual`.
+    // Importing a manual-cleanup hook uses `done=hook-manual` and renders the flash notice.
     let grok_key = key_after(&hooks_html, "echo grok-check");
     let (status, location, body) = post(
         &hub,
@@ -870,6 +870,29 @@ async fn hooks_page_surfaces_cleanup_notice_project_pill_and_remote_count() {
     assert!(
         location.starts_with("/hooks?done=hook-manual"),
         "{location}"
+    );
+    let after_single = get(&hub, &location).await;
+    assert!(
+        after_single.contains("Imported into Mixtape. Remove the original file or entry after syncing so it doesn't run twice."),
+        "single-hook redirect should render hook-manual flash: {after_single}"
+    );
+
+    // Bringing all hooks (`POST /import/hooks`) also uses `done=hook-manual` whenever any
+    // brought-in hook needs manual cleanup (even alongside a standard auto-replaced hook).
+    write(
+        &hub.home.join(".claude/settings.json"),
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo standard-claude-hook"}]}]}}"#,
+    );
+    let (status, all_location, body) = post(&hub, "/import/hooks", &[]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(
+        all_location.starts_with("/hooks?done=hook-manual"),
+        "{all_location}"
+    );
+    let after_all = get(&hub, &all_location).await;
+    assert!(
+        after_all.contains("Imported into Mixtape. Remove the original file or entry after syncing so it doesn't run twice."),
+        "bring-all redirect should render hook-manual flash: {after_all}"
     );
 }
 

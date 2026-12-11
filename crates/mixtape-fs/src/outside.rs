@@ -762,7 +762,8 @@ use crate::library::{has_skill_md, is_real_dir};
 /// Whether a real folder in `~/.claude/skills` is a non-skill directory owned by Mixtape's
 /// Claude Code MCP plugin (`mixtape-mcp/.claude-plugin/`) or Claude Code's internal cloud-sync
 /// bucket (`synced/.bucket-*` with no `SKILL.md`).
-fn is_claude_non_skill_dir(name: &str, path: &Path) -> bool {
+#[must_use]
+pub fn is_claude_non_skill_dir(name: &str, path: &Path) -> bool {
     if !is_real_dir(path) {
         return false;
     }
@@ -770,10 +771,17 @@ fn is_claude_non_skill_dir(name: &str, path: &Path) -> bool {
         return true;
     }
     if name == "synced" && !has_skill_md(path) {
-        return list_dir(path).into_iter().any(|(entry, entry_path)| {
-            entry.starts_with(".bucket-")
-                && fs::symlink_metadata(&entry_path).is_ok_and(|m| m.is_file())
-        });
+        return fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .take(MAX_ENTRIES)
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".bucket-"))
+                    && fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_file())
+            });
     }
     false
 }

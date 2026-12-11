@@ -1089,6 +1089,24 @@ fn grok_and_copilot_carried_script_security() {
     }
 }
 
+fn claude_skill_entries(
+    harnesses: &[mixtape_core::distribution::HarnessView],
+    kind: HarnessKind,
+) -> Vec<&str> {
+    harnesses
+        .iter()
+        .find(|v| v.kind == kind)
+        .unwrap()
+        .skill_dirs
+        .iter()
+        .find(|d| d.path == "~/.claude/skills")
+        .unwrap()
+        .entries
+        .iter()
+        .map(mixtape_core::distribution::InstalledSkill::name)
+        .collect()
+}
+
 #[test]
 fn claude_non_skill_folders_are_excluded_but_real_skills_with_same_names_are_kept() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1126,6 +1144,17 @@ fn claude_non_skill_folders_are_excluded_but_real_skills_with_same_names_are_kep
     let names: Vec<&str> = out.skills.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["real-skill"], "non-skill dirs must be excluded");
     assert_eq!(outside::skills_outside_count(&sources, &rules), 1);
+    for kind in [
+        HarnessKind::ClaudeCode,
+        HarnessKind::OpenCode,
+        HarnessKind::Grok,
+    ] {
+        assert_eq!(
+            claude_skill_entries(&harnesses, kind),
+            ["real-skill"],
+            "scan_harnesses ({kind:?}) must agree with outside::scan"
+        );
+    }
 
     // 2. Real user skills named `synced` (has SKILL.md) and `mixtape-mcp` (has SKILL.md, no
     //    .claude-plugin/) MUST still be discovered normally.
@@ -1154,4 +1183,66 @@ fn claude_non_skill_folders_are_excluded_but_real_skills_with_same_names_are_kep
         "real skills with SKILL.md must never be hidden"
     );
     assert_eq!(outside::skills_outside_count(&sources2, &rules), 2);
+    assert_eq!(
+        claude_skill_entries(&harnesses2, HarnessKind::ClaudeCode),
+        ["mixtape-mcp", "synced"],
+        "scan_harnesses must keep real mixtape-mcp and synced skills"
+    );
+}
+
+#[test]
+fn symlinked_claude_non_skill_markers_never_trigger_skip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path().canonicalize().unwrap();
+    let k = h.join("Knowledge");
+    fs::create_dir_all(&k).unwrap();
+    let outside_dir = h.join("elsewhere");
+    fs::create_dir_all(outside_dir.join("plugin-dir")).unwrap();
+    write(&outside_dir.join("bucket-file"), "");
+
+    let mcp_dir = h.join(".claude/skills/mixtape-mcp");
+    fs::create_dir_all(&mcp_dir).unwrap();
+    symlink(
+        outside_dir.join("plugin-dir"),
+        mcp_dir.join(".claude-plugin"),
+    )
+    .unwrap();
+
+    let synced_dir = h.join(".claude/skills/synced");
+    fs::create_dir_all(&synced_dir).unwrap();
+    symlink(
+        outside_dir.join("bucket-file"),
+        synced_dir.join(".bucket-symlinked"),
+    )
+    .unwrap();
+
+    assert!(
+        !outside::is_claude_non_skill_dir("mixtape-mcp", &mcp_dir),
+        "symlinked .claude-plugin must not trigger skip"
+    );
+    assert!(
+        !outside::is_claude_non_skill_dir("synced", &synced_dir),
+        "symlinked .bucket-* must not trigger skip"
+    );
+    let sources = Sources {
+        home: h,
+        knowledge: k,
+        public_skills: None,
+        projects: Vec::new(),
+    };
+    let rules = Rules::default();
+    let catalog = mixtape_fs::load_catalog(&sources);
+    let harnesses = mixtape_fs::scan_harnesses(&sources);
+    let out = outside::scan(&sources, &catalog, &harnesses, &rules);
+    let names: Vec<&str> = out.skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["mixtape-mcp", "synced"],
+        "symlinked markers must not hide directories from outside::scan"
+    );
+    assert_eq!(
+        claude_skill_entries(&harnesses, HarnessKind::ClaudeCode),
+        ["mixtape-mcp", "synced"],
+        "symlinked markers must not hide directories from scan_harnesses"
+    );
 }
