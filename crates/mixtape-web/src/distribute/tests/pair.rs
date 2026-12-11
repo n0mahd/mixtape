@@ -452,6 +452,7 @@ async fn machines_page_shows_t3_discovery_tip_only_until_overlay_enabled() {
             mcp_from_mixtape: 0,
             mcp_servers: Vec::new(),
             mcp_by_hand: Vec::new(),
+            mcp_outside: Vec::new(),
         }],
         t3_overlay_enabled: overlay_enabled,
         ..Default::default()

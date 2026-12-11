@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use mixtape_core::catalog::secret::{
     key_like_name, looks_secret, mask_command, secret_env, secret_in_command, secret_name,
 };
+use mixtape_core::distribution::{OutsideMcpTransport, redact_mcp_url};
 use mixtape_core::kernel::HarnessKind;
 use serde_json::{Map, Value};
 use toml_edit::{DocumentMut, Item};
@@ -19,7 +20,7 @@ use crate::jsonc;
 
 /// Where each agent keeps its own MCP servers, relative to the home. Claude Code's user
 /// servers are in `~/.claude.json`, which Mixtape only ever reads.
-pub const OUTSIDE_FILES: [(HarnessKind, &str); 11] = [
+pub const OUTSIDE_FILES: [(HarnessKind, &str); 14] = [
     (HarnessKind::ClaudeCode, ".claude.json"),
     (HarnessKind::ClaudeDesktop, crate::CLAUDE_DESKTOP_MCP_CONFIG),
     (HarnessKind::Codex, ".codex/config.toml"),
@@ -27,6 +28,9 @@ pub const OUTSIDE_FILES: [(HarnessKind, &str); 11] = [
     (HarnessKind::OpenCode, ".config/opencode/opencode.json"),
     (HarnessKind::Pi, ".pi/agent/mcp.json"),
     (HarnessKind::Antigravity, ".gemini/config/mcp_config.json"),
+    (HarnessKind::Cursor, ".cursor/mcp.json"),
+    (HarnessKind::Gemini, ".gemini/settings.json"),
+    (HarnessKind::Copilot, ".copilot/mcp-config.json"),
     (HarnessKind::Amp, ".config/amp/settings.json"),
     (HarnessKind::Muse, ".config/muse/settings.json"),
     (HarnessKind::Grok, ".grok/config.toml"),
@@ -39,6 +43,8 @@ pub struct Found {
     pub name: String,
     /// It reaches a URL rather than starting a command (arrives with the gateway).
     pub remote: bool,
+    /// Transport (`stdio`, `http`, or `sse`).
+    pub transport: OutsideMcpTransport,
     /// Its config holds a key or token: it stays on its machine and keeps no values here.
     pub key_held: bool,
     /// Empty when `key_held` or `remote`.
@@ -47,7 +53,12 @@ pub struct Found {
     pub args: Vec<String>,
     /// Name to value; values are empty when `key_held`.
     pub env: BTreeMap<String, String>,
-    /// For display: the command line with any secret argument hidden.
+    /// Sanitized URL for remote servers (userinfo, query, fragment, and secret path
+    /// segments stripped); `None` for stdio servers or unreadable URLs.
+    pub url: Option<String>,
+    /// Env variable or HTTP header KEY NAMES that hold secrets (never values).
+    pub secret_keys: Vec<String>,
+    /// For display: the command line with any secret argument hidden, or the sanitized URL.
     pub shown: String,
 }
 
@@ -74,6 +85,7 @@ fn string_map(v: Option<&Value>) -> BTreeMap<String, String> {
 }
 
 /// Builds a [`Found`], deciding `key_held` and dropping values when it is.
+#[allow(clippy::too_many_arguments)]
 fn found(
     name: &str,
     command: String,
@@ -82,7 +94,31 @@ fn found(
     url: Option<&str>,
     headers: &BTreeMap<String, String>,
     needs_token: bool,
+    transport_hint: Option<&str>,
+    extra_secret_keys: &[String],
 ) -> Found {
+    let url_redacted = url.map(redact_mcp_url);
+    let url_has_secret =
+        url.is_some_and(looks_secret) || url_redacted.as_ref().is_some_and(|r| r.had_secret);
+    let mut secret_keys: Vec<String> = Vec::new();
+    for (k, v) in &env {
+        if secret_env(k, v) && !key_like_name(k) && !looks_secret(k) {
+            secret_keys.push(k.clone());
+        }
+    }
+    for (k, v) in headers {
+        if (secret_name(k) || looks_secret(v)) && !key_like_name(k) && !looks_secret(k) {
+            secret_keys.push(k.clone());
+        }
+    }
+    for k in extra_secret_keys {
+        if !k.is_empty() && !key_like_name(k) && !looks_secret(k) {
+            secret_keys.push(k.clone());
+        }
+    }
+    secret_keys.sort();
+    secret_keys.dedup();
+
     let key_held = needs_token
         || looks_secret(&command)
         || secret_in_command(Some(&command), &args)
@@ -90,19 +126,39 @@ fn found(
         || headers
             .iter()
             .any(|(k, v)| secret_name(k) || looks_secret(v))
-        || url.is_some_and(looks_secret);
+        || url_has_secret;
     let remote = url.is_some() && command.is_empty();
-    let mut shown = std::iter::once(command.clone())
-        .chain(mask_command(Some(&command), &args))
-        .collect::<Vec<_>>()
-        .join(" ");
-    if remote {
-        "a remote server".clone_into(&mut shown);
-    }
+    let safe_url = if remote {
+        url_redacted.and_then(|r| r.url)
+    } else {
+        None
+    };
+    let transport = if !remote {
+        OutsideMcpTransport::Stdio
+    } else if transport_hint.is_some_and(|t| t.eq_ignore_ascii_case("sse"))
+        || safe_url.as_deref().is_some_and(|u| u.ends_with("/sse"))
+    {
+        OutsideMcpTransport::Sse
+    } else {
+        OutsideMcpTransport::Http
+    };
+    let shown = if remote {
+        safe_url
+            .clone()
+            .unwrap_or_else(|| "a remote server".to_owned())
+    } else if key_held {
+        command_only(&command)
+    } else {
+        std::iter::once(command.clone())
+            .chain(mask_command(Some(&command), &args))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     if key_held {
         return Found {
             name: name.to_owned(),
             remote,
+            transport,
             key_held,
             command: String::new(),
             args: Vec::new(),
@@ -112,20 +168,21 @@ fn found(
                 .filter(|k| !key_like_name(k))
                 .map(|k| (k, String::new()))
                 .collect(),
-            shown: if remote {
-                shown
-            } else {
-                command_only(&command)
-            },
+            url: safe_url,
+            secret_keys,
+            shown,
         };
     }
     Found {
         name: name.to_owned(),
         remote,
+        transport,
         key_held,
         command: if remote { String::new() } else { command },
         args: if remote { Vec::new() } else { args },
-        env,
+        env: if remote { BTreeMap::new() } else { env },
+        url: safe_url,
+        secret_keys,
         shown,
     }
 }
@@ -156,6 +213,10 @@ fn from_json_map(map: &Map<String, Value>, skip: &[String]) -> Vec<Found> {
                 .or_else(|| o.get("serverUrl"))
                 .or_else(|| o.get("httpUrl"))
                 .and_then(Value::as_str);
+            let transport_hint = o
+                .get("type")
+                .or_else(|| o.get("transport"))
+                .and_then(Value::as_str);
             Some(found(
                 name,
                 command,
@@ -164,6 +225,8 @@ fn from_json_map(map: &Map<String, Value>, skip: &[String]) -> Vec<Found> {
                 url,
                 &string_map(o.get("headers")),
                 false,
+                transport_hint,
+                &[],
             ))
         })
         .collect()
@@ -264,6 +327,7 @@ fn t3_servers(bytes: &[u8], known: &super::Known) -> Vec<Found> {
             }
             let args = strings(transport.get("args"));
             let mut needs_token = false;
+            let mut sensitive_keys = Vec::new();
             let env =
                 transport
                     .get("env")
@@ -272,14 +336,16 @@ fn t3_servers(bytes: &[u8], known: &super::Known) -> Vec<Found> {
                         arr.iter()
                             .filter_map(|item| {
                                 let pair = item.as_object()?;
-                                if pair.get("sensitive").and_then(Value::as_bool) == Some(true)
+                                let is_sensitive = pair.get("sensitive").and_then(Value::as_bool)
+                                    == Some(true)
                                     || pair.get("valueRedacted").and_then(Value::as_bool)
                                         == Some(true)
-                                    || pair.contains_key("storedAs")
-                                {
-                                    needs_token = true;
-                                }
+                                    || pair.contains_key("storedAs");
                                 let k = pair.get("name")?.as_str()?.to_owned();
+                                if is_sensitive {
+                                    needs_token = true;
+                                    sensitive_keys.push(k.clone());
+                                }
                                 let v = match pair.get("value") {
                                     None => String::new(),
                                     Some(raw_v) => raw_v
@@ -298,6 +364,8 @@ fn t3_servers(bytes: &[u8], known: &super::Known) -> Vec<Found> {
                 None,
                 &BTreeMap::new(),
                 needs_token,
+                Some("stdio"),
+                &sensitive_keys,
             ))
         })
         .collect()
@@ -343,6 +411,18 @@ fn toml_servers(bytes: &[u8], known: &super::Known) -> Vec<Found> {
             let t = item.as_table_like()?;
             let mut headers = map(t.get("http_headers"));
             headers.extend(map(t.get("headers")));
+            let mut extra_secret_keys = Vec::new();
+            if let Some(var) = s(t.get("bearer_token_env_var")) {
+                extra_secret_keys.push(var);
+            }
+            if t.get("bearer_token").is_some() {
+                extra_secret_keys.push("Authorization".to_owned());
+            }
+            if let Some(env_hdrs) = t.get("env_http_headers").and_then(Item::as_table_like) {
+                for (k, _) in env_hdrs.iter() {
+                    extra_secret_keys.push(k.to_owned());
+                }
+            }
             let needs_token = t.get("bearer_token_env_var").is_some()
                 || t.get("bearer_token").is_some()
                 || t.get("env_http_headers").is_some();
@@ -354,6 +434,8 @@ fn toml_servers(bytes: &[u8], known: &super::Known) -> Vec<Found> {
                 s(t.get("url")).as_deref(),
                 &headers,
                 needs_token,
+                s(t.get("type")).as_deref(),
+                &extra_secret_keys,
             ))
         })
         .collect()
@@ -390,6 +472,8 @@ fn opencode_servers(bytes: &[u8]) -> Vec<Found> {
                 o.get("url").and_then(Value::as_str),
                 &string_map(o.get("headers")),
                 false,
+                o.get("type").and_then(Value::as_str),
+                &[],
             ))
         })
         .collect()
@@ -586,6 +670,47 @@ mod tests {
         assert_eq!(names, ["sqlite", "secret-srv"]);
         assert!(!got[0].key_held);
         assert!(got[1].key_held && got[1].env["GITHUB_TOKEN"].is_empty());
+        assert_eq!(got[1].secret_keys, ["GITHUB_TOKEN"]);
         assert!(!format!("{got:?}").contains(FAKE));
+    }
+
+    #[test]
+    fn cursor_gemini_and_keyless_remote_urls_are_scanned_and_redacted() {
+        let cursor = format!(
+            r#"{{"mcpServers": {{
+  "docs-remote": {{"type": "http", "url": "https://mcp.example.com/mcp"}},
+  "events": {{"type": "sse", "url": "https://events.example.com/sse"}},
+  "secret-remote": {{"url": "https://api.example.com/mcp?api_key={FAKE}", "headers": {{"X-Api-Key": "{FAKE}"}}}}
+}}}}"#
+        );
+        let got = outside_servers(HarnessKind::Cursor, ".cursor/mcp.json", cursor.as_bytes());
+        assert_eq!(got.len(), 3);
+        let by_name = |n: &str| got.iter().find(|f| f.name == n).unwrap();
+
+        let docs = by_name("docs-remote");
+        assert!(docs.remote && !docs.key_held);
+        assert_eq!(docs.transport, OutsideMcpTransport::Http);
+        assert_eq!(docs.url.as_deref(), Some("https://mcp.example.com/mcp"));
+        assert_eq!(docs.shown, "https://mcp.example.com/mcp");
+
+        let events = by_name("events");
+        assert!(events.remote && !events.key_held);
+        assert_eq!(events.transport, OutsideMcpTransport::Sse);
+        assert_eq!(
+            events.url.as_deref(),
+            Some("https://events.example.com/sse")
+        );
+
+        let secret = by_name("secret-remote");
+        assert!(secret.remote && secret.key_held);
+        assert_eq!(secret.url.as_deref(), Some("https://api.example.com/mcp"));
+        assert_eq!(secret.secret_keys, ["X-Api-Key"]);
+        assert!(!format!("{got:?}").contains(FAKE));
+
+        let gemini = br#"{"mcpServers": {"gdocs": {"httpUrl": "https://gdocs.example.com/mcp"}}}"#;
+        let g = outside_servers(HarnessKind::Gemini, ".gemini/settings.json", gemini);
+        assert_eq!(g.len(), 1);
+        assert!(g[0].remote && !g[0].key_held);
+        assert_eq!(g[0].url.as_deref(), Some("https://gdocs.example.com/mcp"));
     }
 }

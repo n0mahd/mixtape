@@ -1734,6 +1734,8 @@ fn page_of(key: &str) -> &'static str {
         "/hooks"
     } else if key.starts_with("memory:") {
         "/memory"
+    } else if key.starts_with("mcp:") {
+        "/mcp"
     } else {
         "/skills"
     }
@@ -1766,6 +1768,36 @@ fn known_remote_hook_key(hub: &str, clients: &[crate::clients::Client], key: &st
     })
 }
 
+/// Whether `key` names an outside MCP server on this machine or on another paired machine.
+fn known_mcp_key(s: &AppState, clients: &[crate::clients::Client], key: &str) -> bool {
+    if key.is_empty() || !key.starts_with("mcp:") {
+        return false;
+    }
+    let local = mixtape_fs::mcp::scan_outside(&s.sources.home)
+        .into_iter()
+        .any(|o| format!("mcp:{}:{}#{}", o.kind.id(), o.file, o.found.name) == key);
+    if local {
+        return true;
+    }
+    clients.iter().any(|c| {
+        !c.machine.eq_ignore_ascii_case(&s.hub)
+            && c.report.as_ref().is_some_and(|r| {
+                let machine_lower = c.machine.to_ascii_lowercase();
+                r.harnesses.iter().any(|h| {
+                    h.mcp_outside.iter().any(|m| {
+                        m.key == key
+                            || format!(
+                                "mcp:{machine_lower}:{}:{}#{}",
+                                h.kind.id(),
+                                m.config,
+                                m.name
+                            ) == key
+                    })
+                })
+            })
+    })
+}
+
 /// "Leave it outside": records the item in `[keep]`, so it isn't offered again.
 pub(crate) async fn keep(
     State(s): State<AppState>,
@@ -1778,7 +1810,11 @@ pub(crate) async fn keep(
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
     };
-    if !known_key(&snap, &f.key) && !known_remote_hook_key(&s.hub, &w.clients.list(), &f.key) {
+    let clients = w.clients.list();
+    if !known_key(&snap, &f.key)
+        && !known_remote_hook_key(&s.hub, &clients, &f.key)
+        && !known_mcp_key(&s, &clients, &f.key)
+    {
         return refuse(&headers, GONE);
     }
     let key = f.key.clone();

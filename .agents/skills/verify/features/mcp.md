@@ -7,6 +7,7 @@
 - `POST /mcp/save`
 - `POST /mcp/{name}/remove`
 - `POST /mcp/bring-in`
+- `POST /mcp/bring-in/remote`
 
 ## Sub-features
 - **In Mixtape**: every valid Local (`stdio`), Remote (`http`), and Hub-run (`hub`) server
@@ -40,13 +41,21 @@
   confirmation; see `gateway.md`).
 - **Outside Mixtape**: servers the agents on the hub's own machine have in their own configs
   (`~/.claude.json` user scope, read only; `ClaudeDesktop`, Codex, OpenCode `.jsonc` and
-  `.json`, Pi, Antigravity, Amp, Muse, Grok Build, T3), without the ones Mixtape wrote.
-  Servers holding a key in Pi, Antigravity, or Codex offer **Import (with its key)** via
-  `/mcp/bring-in/key` (moving the secret into the hub keystore and referencing
-  `{secret:…}` in `mcp.toml`, while Claude Code's `~/.claude.json` stays read-only). Plain
-  servers get **Import**, which re-reads the server from the agent's file (never from the
-  form), turns home paths into `~/…`, and adds it to `mcp.toml`. "Also in Mixtape" marks a
-  name already there.
+  `.json`, Pi, Antigravity, Cursor, Gemini CLI, Copilot CLI, Amp, Muse, Grok Build, T3),
+  plus secret-free `mcp_outside` summaries reported by paired remote machines (with calm
+  machine pills).
+  - Keyless local & remote servers (both `stdio` and `http`/`sse` URLs) get 1-click **Import**
+    (`/mcp/bring-in` and `/mcp/bring-in/remote`), **Sign in to import** when signed out, and
+    **Leave it outside** (`/import/keep`).
+  - Hub-local keyed servers (Pi, Antigravity, Codex, Claude Code, OpenCode, Cursor, Gemini CLI,
+    etc.) offer **Import** via `/mcp/bring-in/key` (moving the secret straight into the hub
+    keystore; Pi/Antigravity/Codex remove the old entry with a redacted backup, while read-only
+    configs such as `~/.claude.json` and `opencode.jsonc` stay untouched with clear manual
+    cleanup guidance).
+  - Remote keyed servers show key/header names only (never values) and offer guided
+    **Import config & add key** (1-click config import for remote URLs landing on `#key-<name>`,
+    or prefilled `/mcp/new` for stdio/custom servers) alongside **Leave it outside**.
+  - "Also in Mixtape" marks a name already in `mcp.toml`.
 - **Remote MCP multiplexing on `/mcp`**: browser `GET /mcp` renders this Hub UI page, while
   Streamable HTTP MCP probes (Bearer auth or JSON/SSE `Accept`) on `/mcp` dispatch to
   Optional Remote MCP over OAuth 2.1 (see `gateway.md`).
@@ -57,7 +66,7 @@
   **Tools** / **Edit** / **Remove**, or open an Outside Mixtape row for **Import** /
   **Import (with its key)**. The form's agents choice is one segmented control (Every agent /
   Only / All except) over the agent checkboxes, plus `"Limit to specific machines"`.
-- Terminal: `mxtp mcp list|show|add|edit|remove|activity`, `mxtp hub keystore list|set|remove`.
+- Terminal: `mxtp mcp list|import|propose|remove|activity|secrets`, `mxtp hub keystore list|set|remove`.
 
 ## Driving it with control-mixtape
 
@@ -82,7 +91,6 @@ an MCP server change. Side effects: a commit of `mcp.toml` in Knowledge per chan
 ## Gaps
 - The journey runs at desktop only; it sets the widths and schemes itself.
 - The visual baselines for `/mcp` (`screens.spec.mjs`) need re-recording after the restyle.
-- Outside Mixtape reads only the hub's own machine; other machines' servers need Local Mixtape.
 
 ## Gotchas
 - The page reads outside servers on every request (not cached with the store), so a change

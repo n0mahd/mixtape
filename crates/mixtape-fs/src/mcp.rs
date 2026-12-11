@@ -704,6 +704,63 @@ fn read_known_record(
         .unwrap_or_default()
 }
 
+/// Manual cleanup guidance shown after importing an outside MCP server whose original
+/// entry Mixtape does not remove automatically.
+#[must_use]
+pub fn outside_cleanup_notice(
+    kind: mixtape_core::kernel::HarnessKind,
+    file: &str,
+    name: &str,
+) -> String {
+    use mixtape_core::kernel::HarnessKind;
+    match kind {
+        HarnessKind::ClaudeCode => format!(
+            "Mixtape never edits ~/.claude.json. Run `claude mcp remove {name} -s user` (or remove `{name}` from ~/.claude.json) after syncing to avoid duplicates."
+        ),
+        HarnessKind::OpenCode => format!(
+            "Mixtape leaves {file} untouched to preserve comments. Remove `{name}` from {file} after syncing to avoid duplicates."
+        ),
+        _ => format!("Remove `{name}` from {file} after syncing to avoid duplicates."),
+    }
+}
+
+/// Suggests a valid MCP server slug (lowercase ASCII letters, digits, single hyphens, <= 64
+/// chars) from a harness server name. Returns `None` if nothing usable remains or it looks
+/// like a secret or reserved name.
+#[must_use]
+pub fn suggest_mcp_slug(raw: &str) -> Option<String> {
+    if looks_secret(raw) {
+        return None;
+    }
+    let mut slug = String::new();
+    let mut last_dash = true;
+    for c in raw.chars() {
+        let low = c.to_ascii_lowercase();
+        if low.is_ascii_lowercase() || low.is_ascii_digit() {
+            slug.push(low);
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 64 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_owned();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.as_str(),
+            mixtape_core::catalog::mcp::BUILTIN_SERVER | mixtape_core::catalog::mcp::META_SERVER
+        )
+        || looks_secret(&trimmed)
+        || mixtape_core::kernel::Slug::new(&trimmed).is_err()
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 /// Every MCP server the agents of the login at `home` have in their own configs, leaving
 /// out the ones Mixtape wrote. Read only; a missing or unreadable file gives none.
 #[must_use]

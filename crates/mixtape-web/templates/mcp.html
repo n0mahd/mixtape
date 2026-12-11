@@ -2,7 +2,7 @@
 {% import "_confirm_remove.html" as confirm %}
 {% block content %}
 <div class="toolbar mcp-bar">
-  {% if !v.keys.is_empty() || !v.servers.is_empty() || !v.gateway.is_empty() || !v.outside.is_empty() %}
+  {% if !v.keys.is_empty() || !v.servers.is_empty() || !v.gateway.is_empty() || !v.outside.is_empty() || !v.remote_outside.is_empty() %}
   <div class="filter-wrap" role="search" data-js-only>
     <label class="sr" for="mcp-filter">Filter MCP servers</label>
     <input id="mcp-filter" class="search" type="search" data-filter-list="#mcp-sections ul.rows[data-filterable]" placeholder="Filter servers and secrets…" autocomplete="off">
@@ -230,43 +230,66 @@ tools = ["search"]</pre>
   <section class="section" id="outside-mixtape" data-fold="mcp-outside">
     <div class="section-head is-collapsible">
       <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
-        <span class="num" aria-hidden="true">II</span><h2>Outside Mixtape</h2><span class="count">{{ v.outside.len() }}</span>
+        <span class="num" aria-hidden="true">II</span><h2>Outside Mixtape</h2><span class="count">{{ v.outside.len() + v.remote_outside.len() }}</span>
       </button>
       <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Outside Mixtape"><span class="chev" aria-hidden="true"></span></button>
     </div>
     <div class="section-body">
-    {% if !page.signed_in %}
+    {% if !page.signed_in && v.remote_outside.is_empty() %}
     <p class="empty">Sign in to see the servers agents on {{ page.hub }} have of their own.</p>
-    {% else if v.outside.is_empty() %}
+    {% else if page.signed_in && v.outside.is_empty() && v.remote_outside.is_empty() %}
     <p class="empty">No agent on {{ page.hub }} has servers of its own.</p>
     {% else %}
+    {% if !page.signed_in %}
+    <p class="marginalia">Sign in to see the servers agents on {{ page.hub }} have of their own, or to import remote servers below.</p>
+    {% endif %}
     <ul class="rows" data-filterable>
       {% for o in v.outside %}
-      <li data-filter-text="{{ o.name }} {{ o.agent.name }} {{ o.machine }} {{ o.file }}">
+      <li data-filter-text="{{ o.name }} {{ o.agent.name }} {{ o.machine }} {{ o.file }} {{ o.transport }} {{ o.shown }}">
         <details class="row" data-key="{{ o.agent.id }}/{{ o.name }}">
           <summary>
             <span class="mark lead" role="img" aria-label="{{ o.agent.name }}" title="{{ o.agent.name }}">{{ o.agent.icon|safe }}</span>
-            <span class="row-main"><span class="row-name mono-name">{{ o.name }}</span></span>
+            <span class="row-main">
+              <span class="row-title-line">
+                <span class="row-name mono-name">{{ o.name }}</span>
+                {% if o.is_remote %}<span class="badge badge-muted">Remote</span>{% endif %}
+              </span>
+            </span>
             <span class="row-meta">{{ o.machine }}</span>
-            {% if o.also_in_mixtape %}<span class="row-flag quiet">Also in Mixtape</span>{% else if !o.stays.is_empty() %}<span class="row-flag quiet">Stays here</span>{% endif %}
+            {% if o.also_in_mixtape %}<span class="row-flag quiet">Also in Mixtape</span>{% else if !o.stays.is_empty() %}<span class="row-flag quiet">Needs setup</span>{% endif %}
             <span class="chev" aria-hidden="true"></span>
           </summary>
           <div class="drawer">
             <dl class="facts">
-              {% if !o.shown.is_empty() %}<dt>Runs</dt><dd class="mono">{{ o.shown }}</dd>{% endif %}
-              {% if !o.env_names.is_empty() %}<dt>Env</dt><dd><ul class="chips">{% for n in o.env_names %}<li class="chip" title="Name only"><span class="chip-name">{{ n }}</span></li>{% endfor %}</ul></dd>{% endif %}
+              {% if !o.shown.is_empty() %}<dt>{% if o.is_remote %}URL{% else %}Runs{% endif %}</dt><dd class="mono">{{ o.shown }}</dd>{% endif %}
+              {% if !o.env_names.is_empty() %}<dt>{% if o.keyed %}Secrets{% else %}Env{% endif %}</dt><dd><ul class="chips">{% for n in o.env_names %}<li class="chip" title="Name only"><span class="chip-name">{{ n }}</span></li>{% endfor %}</ul></dd>{% endif %}
               <dt>File</dt><dd class="mono">{{ o.file }}</dd>
             </dl>
             {% if o.keyed && !o.also_in_mixtape %}
+            {% if o.manual_cleanup.is_empty() %}
             <p class="drawer-note">Its key moves to the hub's Secrets, and its entry leaves {{ o.file }}.</p>
+            {% else %}
+            <p class="drawer-note">Its key moves straight into the hub's encrypted Secrets (never git).</p>
+            <p class="drawer-note"><strong>Manual cleanup:</strong> {{ o.manual_cleanup }}</p>
+            {% endif %}
             <div class="row-actions">
               <a class="button-ink button-small" href="/mcp/bring-in/key?agent={{ o.agent.id }}&amp;file={{ o.file|urlencode }}&amp;name={{ o.name|urlencode }}" aria-label="Import {{ o.name }} with its key">Import</a>
+              <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                <input type="hidden" name="key" value="{{ o.key }}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
             </div>
-            {% else if !o.stays.is_empty() %}
-            <p class="drawer-note">{{ o.stays }}</p>
             {% else if o.also_in_mixtape %}
             <p class="drawer-note">A server of this name is already in Mixtape. Remove this copy in {{ o.agent.name }} to avoid duplicates.</p>
-            {% else if page.signed_in %}
+            <div class="row-actions">
+              <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                <input type="hidden" name="key" value="{{ o.key }}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
+            </div>
+            {% else if o.importable_keyless && page.signed_in %}
             <p class="drawer-note">Goes to every agent in your next signed update; this copy stays.</p>
             <div class="row-actions">
               <form class="inline-form" method="post" action="/mcp/bring-in" data-send-on-save>
@@ -274,7 +297,93 @@ tools = ["search"]</pre>
                 <input type="hidden" name="agent" value="{{ o.agent.id }}"><input type="hidden" name="file" value="{{ o.file }}"><input type="hidden" name="name" value="{{ o.name }}">
                 <button class="button-ink button-small" type="submit" aria-label="Import {{ o.name }}">Import</button>
               </form>
+              <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                <input type="hidden" name="key" value="{{ o.key }}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
             </div>
+            {% else %}
+            {% if !o.stays.is_empty() %}<p class="drawer-note">{{ o.stays }}</p>{% endif %}
+            {% if page.signed_in %}
+            <div class="row-actions">
+              {% if !o.guided_url.is_empty() %}<a class="button-ink button-small" href="{{ o.guided_url }}">Import config &amp; add key</a>{% endif %}
+              <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                <input type="hidden" name="key" value="{{ o.key }}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
+            </div>
+            {% endif %}
+            {% endif %}
+          </div>
+        </details>
+      </li>
+      {% endfor %}
+      {% for r in v.remote_outside %}
+      <li data-filter-text="{{ r.name }} {{ r.agent.name }} {{ r.machine }} {{ r.config }} {{ r.transport }} {{ r.target }}">
+        <details class="row" data-key="remote/{{ r.machine }}/{{ r.agent.id }}/{{ r.name }}">
+          <summary>
+            <span class="mark lead" role="img" aria-label="{{ r.agent.name }}" title="{{ r.agent.name }}">{{ r.agent.icon|safe }}</span>
+            <span class="row-main">
+              <span class="row-title-line">
+                <span class="row-name mono-name">{{ r.name }}</span>
+                <span class="badge badge-muted">{{ r.machine }}</span>
+                {% if r.is_remote_url %}<span class="badge badge-muted">{{ r.transport }}</span>{% endif %}
+              </span>
+            </span>
+            {% if r.also_in_mixtape %}<span class="row-flag quiet">Also in Mixtape</span>{% else if r.has_secrets %}<span class="row-flag quiet">Holds secret</span>{% else if !r.stays.is_empty() %}<span class="row-flag quiet">Needs setup</span>{% endif %}
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer">
+            <dl class="facts">
+              <dt>Machine</dt><dd>{{ r.machine }}</dd>
+              <dt>Agent</dt><dd>{{ r.agent.name }}</dd>
+              <dt>Transport</dt><dd>{{ r.transport }}</dd>
+              {% if !r.target.is_empty() %}<dt>{% if r.is_remote_url %}URL{% else %}Runs{% endif %}</dt><dd class="mono">{{ r.target }}</dd>{% endif %}
+              {% if !r.secret_env_keys.is_empty() %}<dt>Secrets</dt><dd><ul class="chips">{% for k in r.secret_env_keys %}<li class="chip" title="Key name only — values never leave {{ r.machine }}"><span class="chip-name">{{ k }}</span></li>{% endfor %}</ul></dd>{% endif %}
+              {% if !r.config.is_empty() %}<dt>Config</dt><dd class="mono">{{ r.config }}</dd>{% endif %}
+            </dl>
+            {% if r.also_in_mixtape %}
+            <p class="drawer-note">A server of this name is already in Mixtape. {{ r.cleanup_notice }}</p>
+            {% else if r.importable_keyless %}
+            <p class="drawer-note">Reported from {{ r.machine }} with no secrets. {{ r.cleanup_notice }}</p>
+            {% else if r.importable_keyed_url %}
+            <p class="drawer-note">Secrets stay on {{ r.machine }} and never enter git. Import this server's URL now, then paste its key into the hub's encrypted Secrets on the next screen.</p>
+            {% else if r.has_secrets %}
+            <p class="drawer-note">Secrets stay on {{ r.machine }} and never leave it. Import the server config below and set its key under Secrets, or run <code class="mono">mxtp mcp import {{ r.name }} --machine {{ r.machine }} --without-secrets</code>.</p>
+            {% else if !r.stays.is_empty() %}
+            <p class="drawer-note">{{ r.stays }}</p>
+            {% endif %}
+            {% if page.signed_in %}
+            <div class="row-actions">
+              {% if !r.also_in_mixtape && r.importable_keyless %}
+              <form class="inline-form" method="post" action="/mcp/bring-in/remote" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="base" value="{{ v.base }}">
+                <input type="hidden" name="machine" value="{{ r.machine }}"><input type="hidden" name="agent" value="{{ r.agent.id }}"><input type="hidden" name="key" value="{{ r.report_key }}">
+                {% if !r.is_remote_url %}
+                <input type="hidden" name="has_machine_only" value="1">
+                <label class="choice"><input type="checkbox" name="machine_only" value="1" checked>Only on {{ r.machine }}</label>
+                {% endif %}
+                <button class="button-ink button-small" type="submit" aria-label="Import {{ r.name }} from {{ r.machine }}">Import</button>
+              </form>
+              {% else if !r.also_in_mixtape && r.importable_keyed_url %}
+              <form class="inline-form" method="post" action="/mcp/bring-in/remote" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{ page.csrf }}"><input type="hidden" name="base" value="{{ v.base }}">
+                <input type="hidden" name="machine" value="{{ r.machine }}"><input type="hidden" name="agent" value="{{ r.agent.id }}"><input type="hidden" name="key" value="{{ r.report_key }}">
+                <button class="button-ink button-small" type="submit" aria-label="Import config for {{ r.name }} from {{ r.machine }} and add key">Import config &amp; add key</button>
+              </form>
+              {% else if !r.also_in_mixtape && !r.guided_url.is_empty() %}
+              <a class="button-ink button-small" href="{{ r.guided_url }}" aria-label="Import config for {{ r.name }} from {{ r.machine }} and add key">Import config &amp; add key</a>
+              {% endif %}
+              <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                <input type="hidden" name="key" value="{{ r.keep_key }}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
+            </div>
+            {% else if page.can_sign_in && !r.also_in_mixtape %}
+            <a class="link-cap" href="/signin?next=/mcp%23outside-mixtape">Sign in to import</a>
             {% endif %}
           </div>
         </details>

@@ -67,6 +67,7 @@ fn harness_report(kind: HarnessKind, present: bool) -> HarnessReport {
         mcp_from_mixtape: 0,
         mcp_servers: Vec::new(),
         mcp_by_hand: Vec::new(),
+        mcp_outside: Vec::new(),
     }
 }
 

@@ -50,7 +50,8 @@ test("without bubblewrap a hub server is never started, and the MCP page says so
   await expect(flag).toHaveAttribute("aria-label", REFUSAL);
   const outside = owner.locator("#outside-mixtape");
   await outside.locator('[data-key="claude-code/github"] > summary').click();
-  await expect(outside).toContainText("Mixtape never edits ~/.claude.json. Run `claude mcp remove`, then add it here with its key.");
+  await expect(outside).toContainText("Mixtape never edits ~/.claude.json.");
+  await expect(outside).toContainText("claude mcp remove github -s user");
   await outside.locator('[data-key="codex/docs"] > summary').click();
   await expect(outside).toContainText("Goes to every agent in your next signed update; this copy stays.");
   expect(await owner.content()).not.toContain(FAKE);

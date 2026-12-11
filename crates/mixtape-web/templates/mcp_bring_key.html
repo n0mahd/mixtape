@@ -9,8 +9,12 @@
         <pre class="ink-block" role="region" tabindex="0" aria-label="The new entry">{{ entry }}</pre>
       </details>
     </li>
+    {% if removes_original %}
     <li class="warn"><strong>Remove</strong> the <span class="mono">{{ name }}</span> entry from {{ agent_name }}'s {{ file }}.</li>
     <li><strong>Keep a copy</strong> of {{ file }} as it is now, with the key taken out, at <span class="mono">{{ copy_at }}</span>.</li>
+    {% else %}
+    <li><strong>Manual cleanup:</strong> {{ manual_cleanup }}</li>
+    {% endif %}
   </ol>
   <p>{{ after }}</p>
   <form class="confirm-actions" method="post" action="/mcp/bring-in/key" data-confirm="bring_in_key">
