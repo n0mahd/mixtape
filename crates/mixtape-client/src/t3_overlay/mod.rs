@@ -15,12 +15,13 @@ pub mod upstream;
 
 use std::future::{Future, IntoFuture as _};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::routing::get;
+use mixtape_core::board::MachineBoardReport;
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
@@ -43,6 +44,16 @@ pub struct DesktopOpenConfig {
     /// Whether to also search `$PATH` for `mixtape-desktop` on Linux.
     #[cfg(not(target_os = "macos"))]
     pub search_path: bool,
+}
+
+/// Monotonic-generation cache state for `/__mixtape__/api/board`.
+///
+/// An in-flight `GET /board` captures `generation` before running `sqlite3` and only populates
+/// `entry` if `generation` has not been bumped by an intervening `POST /board/action`.
+#[derive(Debug, Default)]
+pub(crate) struct BoardCacheState {
+    pub(crate) generation: u64,
+    pub(crate) entry: Option<(Instant, MachineBoardReport)>,
 }
 
 /// Shared server state for the overlay proxy and loopback API.
@@ -68,6 +79,18 @@ pub struct OverlayState {
     pub syncing: AtomicBool,
     /// Disables spawning `mxtp run` during tests.
     pub disable_local_sync: bool,
+    /// Optional test override for `~/.t3/userdata` when collecting Live Work Board state or previews.
+    pub t3_userdata_override: Option<PathBuf>,
+    /// Optional test override for the `t3` CLI binary used by `/__mixtape__/api/board/action`.
+    pub board_t3_bin_override: Option<PathBuf>,
+    /// Optional test override for the `sqlite3` CLI binary used by `/__mixtape__/api/board`.
+    pub board_sqlite3_bin_override: Option<PathBuf>,
+    /// Short in-memory TTL for caching `/__mixtape__/api/board` snapshots (2s default).
+    pub board_cache_ttl: Duration,
+    /// TTL for short-lived file-bound HMAC preview grants (5 minutes default).
+    pub board_preview_grant_ttl: Duration,
+    /// Cached Live Work Board snapshot with monotonic invalidation generation.
+    pub(crate) board_cache: Mutex<BoardCacheState>,
     /// Broadcast channel closed/sent on shutdown so open SSE streams end cleanly.
     pub shutdown_tx: broadcast::Sender<()>,
 }
@@ -113,6 +136,12 @@ impl OverlayState {
             desktop_open_override: None,
             syncing: AtomicBool::new(false),
             disable_local_sync: false,
+            t3_userdata_override: None,
+            board_t3_bin_override: None,
+            board_sqlite3_bin_override: None,
+            board_cache_ttl: Duration::from_secs(2),
+            board_preview_grant_ttl: Duration::from_secs(api::BOARD_PREVIEW_GRANT_TTL_SECS),
+            board_cache: Mutex::new(BoardCacheState::default()),
             shutdown_tx,
         })
     }
@@ -134,6 +163,10 @@ pub fn app(state: Arc<OverlayState>) -> Router {
             get(proxy::handle_overlay_core_js),
         )
         .route(proxy::OVERLAY_FONT_PATH, get(proxy::handle_overlay_font))
+        .route(
+            api::BOARD_PREVIEW_GRANT_ROUTE,
+            get(api::get_board_preview_granted),
+        )
         .fallback(proxy::handle_proxy)
         .with_state(Arc::clone(&state))
         .nest("/__mixtape__/api", api::router(state))

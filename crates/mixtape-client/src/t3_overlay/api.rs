@@ -39,27 +39,48 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::hmac;
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use mixtape_core::board::{BoardAction, is_valid_attachment_id};
 use mixtape_core::distribution::is_benign_requires_skip;
 use mixtape_core::kernel::HarnessKind;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
+use crate::board::{
+    ActionError, ActionRunnerConfig, BoardCollectorConfig, DEFAULT_ACTION_TIMEOUT,
+    DEFAULT_SQLITE_TIMEOUT, attachments_dir, collect_machine_board, default_t3_userdata_dir,
+    execute_board_action,
+};
 use crate::config::{Config, State as ClientState};
 use crate::{daemon, gateway, last, mcp_proxy};
 
 use super::{DesktopOpenConfig, OverlayState};
 
 const MCP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Maximum JSON request body accepted by `POST /__mixtape__/api/board/action` (32 KiB).
+pub const MAX_BOARD_ACTION_BODY_BYTES: usize = 32 * 1024;
+/// Default TTL (5 minutes) for short-lived file-bound HMAC board preview grants.
+pub const BOARD_PREVIEW_GRANT_TTL_SECS: u64 = 300;
+/// Top-level route path (mounted directly on `t3_overlay::app`, never proxied upstream)
+/// serving sandboxed board preview attachments via a short-lived file-bound HMAC grant.
+pub const BOARD_PREVIEW_GRANT_ROUTE: &str = "/__mixtape__/board-preview/{grant}/{file}";
+/// Strict sandbox CSP applied to every board preview response.
+/// Never includes `allow-same-origin`.
+pub const BOARD_PREVIEW_CSP: &str = "sandbox allow-scripts allow-forms; frame-ancestors 'self' t3code://app t3code-dev://app http://127.0.0.1:* http://localhost:*";
 
 /// Exact Origin sent by T3 Code's Electron custom protocol (`t3code://app`).
 pub const T3_DESKTOP_ORIGIN: &str = "t3code://app";
@@ -106,6 +127,13 @@ pub(crate) fn router(state: Arc<OverlayState>) -> Router {
         )
         .route("/sync", post(trigger_sync))
         .route("/open-hub", post(open_hub))
+        .route("/board", get(get_board))
+        .route(
+            "/board/action",
+            post(post_board_action).layer(DefaultBodyLimit::max(MAX_BOARD_ACTION_BODY_BYTES)),
+        )
+        .route("/board/preview/{file}", get(get_board_preview))
+        .route("/board/preview-grant/{file}", get(get_board_preview_grant))
         .fallback(api_not_found)
         .with_state(Arc::clone(&state));
 
@@ -281,7 +309,9 @@ fn apply_cors(headers: &mut HeaderMap, origin: Option<&str>) {
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
     }
     headers.insert(header::VARY, HeaderValue::from_static("Origin"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -1745,6 +1775,293 @@ async fn open_hub(
     .into_response()
 }
 
+fn resolve_board_userdata_dir(state: &OverlayState) -> PathBuf {
+    state
+        .t3_userdata_override
+        .clone()
+        .unwrap_or_else(|| default_t3_userdata_dir(&state.paths.home))
+}
+
+/// `GET /__mixtape__/api/board`: returns this machine's sanitized, validated Live Work Board
+/// snapshot, cached briefly in memory (`state.board_cache_ttl`, 2s default) so rapid UI clicks
+/// do not repeatedly invoke `sqlite3`. Uses a monotonic generation counter so an in-flight
+/// `GET /board` completing after `POST /board/action` never repopulates stale cache state.
+async fn get_board(State(state): State<Arc<OverlayState>>) -> Response {
+    let gen_before = if let Ok(guard) = state.board_cache.lock() {
+        if !state.board_cache_ttl.is_zero()
+            && let Some((ts, cached)) = guard.entry.as_ref()
+            && ts.elapsed() < state.board_cache_ttl
+        {
+            return Json(cached.clone()).into_response();
+        }
+        Some(guard.generation)
+    } else {
+        None
+    };
+
+    let machine_name = Config::load(&state.paths.config)
+        .ok()
+        .map(|c| c.machine)
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| "This machine".to_owned());
+    let mut cfg = BoardCollectorConfig::for_home(&state.paths.home, &machine_name);
+    cfg.t3_userdata_dir = resolve_board_userdata_dir(&state);
+    cfg.sqlite3_bin = state.board_sqlite3_bin_override.clone();
+    cfg.sqlite_timeout = DEFAULT_SQLITE_TIMEOUT;
+
+    let collected = tokio::task::spawn_blocking(move || collect_machine_board(&cfg)).await;
+    match collected {
+        Ok(Ok(report)) => {
+            if !state.board_cache_ttl.is_zero()
+                && let Some(expected_gen) = gen_before
+                && let Ok(mut guard) = state.board_cache.lock()
+                && guard.generation == expected_gen
+            {
+                guard.entry = Some((Instant::now(), report.clone()));
+            }
+            Json(report).into_response()
+        }
+        Ok(Err(err)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Board collector task failed.",
+        ),
+    }
+}
+
+/// `POST /__mixtape__/api/board/action`: validates an allowlisted [`BoardAction`] (body capped
+/// at 32 KiB), executes it via the local `t3` CLI runner on `spawn_blocking`, bumps the
+/// monotonic cache generation and clears the short board cache, and returns the sanitized
+/// [`mixtape_core::board::BoardActionResult`].
+async fn post_board_action(State(state): State<Arc<OverlayState>>, body: Bytes) -> Response {
+    if body.len() > MAX_BOARD_ACTION_BODY_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Board action payload exceeds 32 KiB limit.",
+        );
+    }
+    let action: BoardAction = match serde_json::from_slice(&body) {
+        Ok(a) => a,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid board action: {e}"),
+            );
+        }
+    };
+    if let Err(e) = action.validate() {
+        return json_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
+
+    let mut runner_cfg = ActionRunnerConfig::for_home(&state.paths.home);
+    runner_cfg.t3_bin = state.board_t3_bin_override.clone();
+    runner_cfg.timeout = DEFAULT_ACTION_TIMEOUT;
+    let action_id = format!("local-{}", uuid::Uuid::new_v4());
+
+    let outcome =
+        tokio::task::spawn_blocking(move || execute_board_action(&runner_cfg, &action_id, &action))
+            .await;
+
+    if let Ok(mut guard) = state.board_cache.lock() {
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.entry = None;
+    }
+
+    match outcome {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(ActionError::Validation(e))) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Ok(Err(ActionError::Unavailable(msg))) => json_error(StatusCode::SERVICE_UNAVAILABLE, msg),
+        Ok(Err(ActionError::Execution(msg))) => json_error(StatusCode::BAD_GATEWAY, msg),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Board action task failed.",
+        ),
+    }
+}
+
+/// Strictly parses `<attachment_id>.<ext>` for board preview routes and returns
+/// `(attachment_id, ext, exact_content_type)`.
+fn parse_preview_filename(file: &str) -> Option<(&str, &str, &'static str)> {
+    let (stem, ext) = file.split_once('.')?;
+    if ext.contains('.') || !is_valid_attachment_id(stem) {
+        return None;
+    }
+    let content_type = match ext {
+        "html" => "text/html; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => return None,
+    };
+    Some((stem, ext, content_type))
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn preview_grant_hmac_key(api_token: &str) -> hmac::Key {
+    let mut hasher = Sha256::new();
+    hasher.update(b"mixtape-board-preview-grant-key-v1\0");
+    hasher.update(api_token.as_bytes());
+    let subkey = Zeroizing::new(hasher.finalize());
+    hmac::Key::new(hmac::HMAC_SHA256, subkey.as_slice())
+}
+
+fn preview_grant_message(expires_at_secs: u64, file: &str) -> String {
+    format!("mixtape-board-preview-v1\0{expires_at_secs}\0{file}")
+}
+
+fn mint_preview_grant_at(api_token: &str, file: &str, expires_at_secs: u64) -> String {
+    let key = preview_grant_hmac_key(api_token);
+    let msg = preview_grant_message(expires_at_secs, file);
+    let tag = hmac::sign(&key, msg.as_bytes());
+    let sig = URL_SAFE_NO_PAD.encode(tag.as_ref());
+    format!("{expires_at_secs}.{sig}")
+}
+
+fn verify_preview_grant_at(api_token: &str, grant: &str, file: &str, now_secs: u64) -> bool {
+    let Some((exp_str, sig_b64)) = grant.split_once('.') else {
+        return false;
+    };
+    if exp_str.is_empty() || sig_b64.is_empty() || !exp_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(expires_at_secs) = exp_str.parse::<u64>() else {
+        return false;
+    };
+    let Ok(tag_bytes) = URL_SAFE_NO_PAD.decode(sig_b64) else {
+        return false;
+    };
+    let key = preview_grant_hmac_key(api_token);
+    let msg = preview_grant_message(expires_at_secs, file);
+    // Always verify the HMAC in constant time before checking expiry so timing does not
+    // distinguish expired valid grants from forged grants.
+    let sig_ok = hmac::verify(&key, msg.as_bytes(), &tag_bytes).is_ok();
+    sig_ok && now_secs < expires_at_secs
+}
+
+async fn serve_board_preview_file(state: &OverlayState, file: &str) -> Response {
+    let Some((stem, ext, content_type)) = parse_preview_filename(file) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid preview filename.");
+    };
+    let stem = stem.to_owned();
+    let ext = ext.to_owned();
+    let dir = attachments_dir(&resolve_board_userdata_dir(state));
+
+    let read = tokio::task::spawn_blocking(move || {
+        mixtape_fs::board::read_attachment_bytes(&dir, &stem, &ext)
+    })
+    .await;
+
+    let bytes = match read {
+        Ok(Some(b)) => b,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "Preview attachment not found."),
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to read preview attachment.",
+            );
+        }
+    };
+
+    let mut res = (StatusCode::OK, bytes).into_response();
+    let headers = res.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(BOARD_PREVIEW_CSP),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    res
+}
+
+/// `GET /__mixtape__/api/board/preview/{file}`: Bearer-gated endpoint for programmatic callers
+/// serving a validated local T3 preview attachment (`html`, `png`, `jpg`, `jpeg`, `webp`)
+/// directly from a TOCTOU-free `O_NOFOLLOW | O_NONBLOCK` descriptor with strict sandbox CSP
+/// headers (never `allow-same-origin`).
+async fn get_board_preview(
+    State(state): State<Arc<OverlayState>>,
+    AxumPath(file): AxumPath<String>,
+) -> Response {
+    serve_board_preview_file(&state, &file).await
+}
+
+/// `GET /__mixtape__/api/board/preview-grant/{file}`: Bearer-gated endpoint under `api_gate`
+/// that validates `{file}`, checks attachment existence via `resolve_attachment_path`, and mints
+/// a short-lived (5-minute default) constant-time HMAC-SHA256 grant URL bound to `{file}` so
+/// `<iframe src>` and `<img src>` can load previews without sending `Authorization: Bearer`.
+async fn get_board_preview_grant(
+    State(state): State<Arc<OverlayState>>,
+    AxumPath(file): AxumPath<String>,
+) -> Response {
+    let Some((stem, ext, _)) = parse_preview_filename(&file) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid preview filename.");
+    };
+    let stem = stem.to_owned();
+    let ext = ext.to_owned();
+    let dir = attachments_dir(&resolve_board_userdata_dir(&state));
+
+    let exists = tokio::task::spawn_blocking(move || {
+        mixtape_fs::board::resolve_attachment_path(&dir, &stem, &ext).is_some()
+    })
+    .await;
+
+    match exists {
+        Ok(true) => {}
+        Ok(false) => return json_error(StatusCode::NOT_FOUND, "Preview attachment not found."),
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to verify preview attachment.",
+            );
+        }
+    }
+
+    let ttl_secs = state.board_preview_grant_ttl.as_secs();
+    let expires_at = now_unix_secs().saturating_add(ttl_secs);
+    let grant = mint_preview_grant_at(state.identity.api_token(), &file, expires_at);
+    let url = format!("/__mixtape__/board-preview/~{grant}/{file}");
+    Json(json!({
+        "url": url,
+        "expires_in_secs": ttl_secs,
+    }))
+    .into_response()
+}
+
+/// `GET /__mixtape__/board-preview/~{grant}/{file}`: top-level route (mounted directly on
+/// `t3_overlay::app`, never proxied upstream) serving a sandboxed preview attachment for
+/// `<iframe src>` and `<img src>` elements using a short-lived file-bound HMAC-SHA256 grant.
+pub(crate) async fn get_board_preview_granted(
+    State(state): State<Arc<OverlayState>>,
+    headers: HeaderMap,
+    AxumPath((grant_seg, file)): AxumPath<(String, String)>,
+) -> Response {
+    if !host_allowed(&headers, state.port()) {
+        return json_error(StatusCode::FORBIDDEN, "Invalid Host header.");
+    }
+    let Some(grant) = grant_seg.strip_prefix('~') else {
+        return json_error(StatusCode::FORBIDDEN, "Invalid preview grant.");
+    };
+    if !verify_preview_grant_at(state.identity.api_token(), grant, &file, now_unix_secs()) {
+        return json_error(StatusCode::FORBIDDEN, "Invalid or expired preview grant.");
+    }
+    serve_board_preview_file(&state, &file).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1903,5 +2220,72 @@ mod tests {
             it["kind"] == "local-notice"
                 && it["title"] == "can't write ~/.codex/config.toml: permission denied"
         }));
+    }
+
+    #[test]
+    fn preview_grant_hmac_enforces_file_binding_tamper_and_expiry() {
+        let secret = "ephemeral-overlay-secret-123456";
+        let grant = mint_preview_grant_at(secret, "att-html-01.html", 1_700_000_300);
+
+        assert!(verify_preview_grant_at(
+            secret,
+            &grant,
+            "att-html-01.html",
+            1_700_000_000
+        ));
+        assert!(verify_preview_grant_at(
+            secret,
+            &grant,
+            "att-html-01.html",
+            1_700_000_299
+        ));
+        // Expired at exact boundary and beyond.
+        assert!(!verify_preview_grant_at(
+            secret,
+            &grant,
+            "att-html-01.html",
+            1_700_000_300
+        ));
+        assert!(!verify_preview_grant_at(
+            secret,
+            &grant,
+            "att-html-01.html",
+            1_700_000_500
+        ));
+        // Wrong file or wrong process secret rejected.
+        assert!(!verify_preview_grant_at(
+            secret,
+            &grant,
+            "att-html-02.html",
+            1_700_000_000
+        ));
+        assert!(!verify_preview_grant_at(
+            "different-overlay-secret",
+            &grant,
+            "att-html-01.html",
+            1_700_000_000
+        ));
+        // Tampered expiry or signature rejected.
+        let (_, sig) = grant.split_once('.').unwrap();
+        assert!(!verify_preview_grant_at(
+            secret,
+            &format!("1700000999.{sig}"),
+            "att-html-01.html",
+            1_700_000_000
+        ));
+        let flipped_char = if sig.ends_with('A') { 'B' } else { 'A' };
+        let tampered_sig = format!("1700000300.{}{flipped_char}", &sig[..sig.len() - 1]);
+        assert!(!verify_preview_grant_at(
+            secret,
+            &tampered_sig,
+            "att-html-01.html",
+            1_700_000_000
+        ));
+        assert!(!verify_preview_grant_at(
+            secret,
+            "malformed",
+            "att-html-01.html",
+            1_700_000_000
+        ));
     }
 }
