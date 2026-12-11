@@ -31,6 +31,7 @@ pub mod entry;
 mod fsx;
 pub mod gateway;
 pub mod herdr_overlay;
+pub mod hook_return;
 pub mod http;
 pub mod keep;
 pub mod last;

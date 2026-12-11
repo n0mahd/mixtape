@@ -447,6 +447,7 @@ async fn machines_page_shows_t3_discovery_tip_only_until_overlay_enabled() {
             broken: 0,
             instructions: "none".to_owned(),
             hooks_managed: 0,
+            hooks_outside: Vec::new(),
             agents_from_mixtape: 0,
             mcp_from_mixtape: 0,
             mcp_servers: Vec::new(),

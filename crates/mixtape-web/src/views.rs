@@ -24,7 +24,9 @@ use crate::icons;
 /// scripts Bring in carries are held to the same check).
 pub use mixtape_core::catalog::secret::mask_secrets;
 
-pub use hooks::{FoundHookRow, Hooks, MixtapeHookRow, hooks};
+pub use hooks::{
+    FoundHookRow, Hooks, MixtapeHookRow, RemoteOutsideHookRow, hooks, remote_outside_hooks,
+};
 pub use instructions::{
     ActionLink, ClaudeOption, InstructionDetail, InstructionRow, InstructionSection,
     InstructionsList, OwnRow, instruction_detail, instructions,

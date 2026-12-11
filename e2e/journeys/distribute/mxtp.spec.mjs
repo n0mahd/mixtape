@@ -89,11 +89,19 @@ test("laptop: pair, dry run, run, status: every harness gets its files and the o
   const run = await mxtp(m, ["run"]);
   expect(run.code, run.out).toBe(0);
   expect(run.out).toContain(`Update ${n} is applied.`);
-  // The run did what the dry run said, step for step (ignoring post-apply backup notes).
+  // The run did what the dry run said, step for step (ignoring post-apply backup and proposal notes).
   const steps = (out) =>
     out
       .split("\n")
-      .filter((l) => l && !l.startsWith("problem:") && !l.startsWith("Update ") && !l.startsWith("fetched ") && !l.startsWith("Kept a copy of "));
+      .filter(
+        (l) =>
+          l &&
+          !l.startsWith("problem:") &&
+          !l.startsWith("Update ") &&
+          !l.startsWith("fetched ") &&
+          !l.startsWith("Kept a copy of ") &&
+          !l.startsWith("Sent the proposal "),
+      );
   expect(steps(run.out)).toEqual(steps(dry.out).map((l) => l.replace(/^would /, "")));
 
   // Skills: one folder per harness, none twice; harnesses that read a linked folder get none.

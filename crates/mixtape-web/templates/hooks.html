@@ -1,9 +1,9 @@
 {% extends "base.html" %}
 {% import "_confirm_remove.html" as confirm %}
 {% block content %}
-{% if page.signed_in || !v.mixtape.is_empty() || !outside.rows.is_empty() || !pending_hooks.rows.is_empty() %}
+{% if page.signed_in || !v.mixtape.is_empty() || !outside.rows.is_empty() || !page.remote_outside_hooks.is_empty() || !pending_hooks.rows.is_empty() %}
 <div class="toolbar toolbar-end">
-  {% if !v.mixtape.is_empty() || !outside.rows.is_empty() || !pending_hooks.rows.is_empty() %}
+  {% if !v.mixtape.is_empty() || !outside.rows.is_empty() || !page.remote_outside_hooks.is_empty() || !pending_hooks.rows.is_empty() %}
   <div class="filter-wrap" role="search" data-js-only>
     <label class="sr" for="hooks-filter">Filter hooks</label>
     <input id="hooks-filter" class="search" type="search" data-filter-list="#hooks-sections ul.rows[data-filterable]" placeholder="Filter hooks…" autocomplete="off">

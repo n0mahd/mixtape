@@ -1,5 +1,8 @@
 //! Hooks page view models and machine-limit / script-masking helpers.
 
+use std::collections::BTreeSet;
+
+use mixtape_core::distribution::redact_hook_command;
 use mixtape_core::kernel::Scope;
 
 use super::risk::Risk;
@@ -43,6 +46,95 @@ pub struct FoundHookRow {
     pub command: String,
     pub timeout: String,
     pub config: String,
+}
+
+/// One outside hook reported by another paired machine, shown under Outside Mixtape on `/hooks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteOutsideHookRow {
+    pub machine: String,
+    pub icon: &'static str,
+    pub harness: &'static str,
+    pub event: String,
+    /// Always secret-masked.
+    pub command: String,
+    pub config: String,
+    pub name: String,
+    /// Why it cannot be brought in automatically; empty when importable.
+    pub flag: String,
+    pub importable: bool,
+}
+
+/// Collects secret-masked outside hooks reported by paired machines other than `hub`,
+/// deduplicated per machine and sorted for display on `/hooks#outside`.
+#[must_use]
+pub fn remote_outside_hooks(
+    hub: &str,
+    clients: &[crate::clients::Client],
+) -> Vec<RemoteOutsideHookRow> {
+    let mut rows = Vec::new();
+    let mut seen: BTreeSet<(String, &'static str, String)> = BTreeSet::new();
+    for client in clients {
+        if client.machine.eq_ignore_ascii_case(hub) {
+            continue;
+        }
+        let Some(report) = client.report.as_ref() else {
+            continue;
+        };
+        let machine_key = client.machine.to_ascii_lowercase();
+        for harness in &report.harnesses {
+            let harness_name = short(harness.kind);
+            let icon = crate::assets::agent_mark(harness.kind);
+            for hook in &harness.hooks_outside {
+                let command = redact_hook_command(&hook.command);
+                let dedup_id = if hook.key.is_empty() {
+                    format!(
+                        "{}|{}|{}",
+                        hook.event,
+                        hook.matcher.as_deref().unwrap_or(""),
+                        command
+                    )
+                } else {
+                    hook.key.clone()
+                };
+                if !seen.insert((machine_key.clone(), harness_name, dedup_id)) {
+                    continue;
+                }
+                let event = format!(
+                    "{} · {}",
+                    hook.event,
+                    hook.matcher.as_deref().unwrap_or("every tool")
+                );
+                let flag = hook.blocked.clone().unwrap_or_default();
+                let importable = flag.is_empty();
+                rows.push(RemoteOutsideHookRow {
+                    machine: client.machine.clone(),
+                    icon,
+                    harness: harness_name,
+                    event,
+                    command,
+                    config: hook.config.clone(),
+                    name: hook.name.clone(),
+                    flag,
+                    importable,
+                });
+            }
+        }
+    }
+    rows.sort_by(|a, b| {
+        (
+            a.machine.to_ascii_lowercase(),
+            a.harness,
+            &a.event,
+            &a.command,
+        )
+            .cmp(&(
+                b.machine.to_ascii_lowercase(),
+                b.harness,
+                &b.event,
+                &b.command,
+            ))
+    });
+    rows
 }
 
 #[derive(Debug)]
