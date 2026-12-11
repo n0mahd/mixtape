@@ -80,6 +80,35 @@
       var mode = btn.getAttribute("data-select-value");
       btn.disabled = mode === "all" ? (visBoxes.length === 0 || visChecked === visBoxes.length) : visChecked === 0;
     });
+    var conflictBoxes = visBoxes.filter(function (b) { return b.getAttribute("data-conflict") === "1"; });
+    var conflictVisChecked = conflictBoxes.filter(function (b) { return b.checked; }).length;
+    document.querySelectorAll('[data-select-conflicts="' + safe + '"]').forEach(function (btn) {
+      btn.textContent = conflictBoxes.length > 0 && conflictVisChecked === conflictBoxes.length
+        ? "Deselect conflicts"
+        : "Select conflicts";
+    });
+    var form = document.getElementById(formId);
+    var submitBtn = form && form.querySelector("#update-all-submit");
+    if (submitBtn) {
+      var conflictChecked = allBoxes.filter(function (b) {
+        return b.checked && b.getAttribute("data-conflict") === "1";
+      }).length;
+      var cleanChecked = totalChecked - conflictChecked;
+      var noun = conflictChecked === 1 ? "1 conflict" : conflictChecked + " conflicts";
+      var mode = submitBtn.getAttribute("data-submit-mode");
+      submitBtn.disabled = totalChecked === 0;
+      if (mode === "conflicts-only") {
+        submitBtn.textContent = conflictChecked > 0 ? "Overwrite " + noun : "Overwrite selected";
+      } else if (conflictChecked === 0) {
+        submitBtn.classList.remove("danger");
+        submitBtn.textContent = "Update selected";
+      } else {
+        submitBtn.classList.add("danger");
+        submitBtn.textContent = cleanChecked > 0
+          ? "Update & overwrite " + noun
+          : "Overwrite " + noun;
+      }
+    }
   }
 
   // Mobile collapsible left navigation drawer (<= 720px).
@@ -171,6 +200,17 @@
       var want = selSet.getAttribute("data-select-value") === "all";
       bulkBoxes(targetId, true).forEach(function (b) { b.checked = want; });
       syncBulk(targetId);
+      return;
+    }
+    var selConflicts = event.target.closest("[data-select-conflicts]");
+    if (selConflicts) {
+      var cFormId = selConflicts.getAttribute("data-select-conflicts");
+      var cBoxes = bulkBoxes(cFormId, true).filter(function (b) {
+        return b.getAttribute("data-conflict") === "1";
+      });
+      var allConflictsChecked = cBoxes.length > 0 && cBoxes.every(function (b) { return b.checked; });
+      cBoxes.forEach(function (b) { b.checked = !allConflictsChecked; });
+      syncBulk(cFormId);
       return;
     }
     var clearBtn = event.target.closest("[data-filter-clear]");

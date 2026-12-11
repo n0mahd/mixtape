@@ -423,10 +423,10 @@ pub(crate) enum BatchClass {
     /// Locally edited, 3-way merges cleanly with no clashes, unflagged, no added/changed
     /// executable scripts.
     Merged,
-    /// Locally edited with clashes (or unknown baseline): skipped by Update all.
+    /// Locally edited with clashes (or unknown baseline): opt-in overwrite or individual review.
     Conflict,
-    /// Content scanner flagged or adds/changes executable (`0755`) scripts: requires
-    /// individual passkey review and is skipped by Update all.
+    /// Content scanner flagged, >1 MiB unscanned, auto-starting, or adds/changes executable
+    /// (`0755`) scripts: requires individual review and is never applied in batch.
     Flagged,
     /// Fetch, validation, or local-read error.
     Error,
@@ -462,19 +462,29 @@ impl BatchClass {
     pub(crate) const fn auto_applicable_in_batch(self) -> bool {
         matches!(self, Self::Clean | Self::Merged)
     }
+
+    /// Selectable in **Update all** (checked by default for Clean/Merged, opt-in for clean
+    /// Conflicts). Flagged and Error rows are never selectable.
+    pub(crate) const fn selectable_in_batch(self) -> bool {
+        matches!(self, Self::Clean | Self::Merged | Self::Conflict)
+    }
 }
 
 /// Pure batch classification given whether the skill had local edits, whether any file
 /// clashed, and the [`ScanReport`] over the incoming (added or modified) files.
+///
+/// Security always beats conflict: any incoming scanner flag, oversized (>1 MiB) file,
+/// executable (`0755`) script, or auto-starting file classifies as [`BatchClass::Flagged`]
+/// even when the skill also has local-edit clashes.
 pub(crate) fn classify_batch(
     edited: bool,
     has_clash: bool,
     incoming_scan: &ScanReport,
 ) -> BatchClass {
-    if has_clash {
-        BatchClass::Conflict
-    } else if !incoming_scan.is_strictly_clean() {
+    if !incoming_scan.is_strictly_clean() {
         BatchClass::Flagged
+    } else if has_clash {
+        BatchClass::Conflict
     } else if edited {
         BatchClass::Merged
     } else {
@@ -747,10 +757,33 @@ mod tests {
         )]);
         assert!(!flagged.is_strictly_clean());
         assert_eq!(classify_batch(false, false, &flagged), BatchClass::Flagged);
+        assert_eq!(
+            classify_batch(true, true, &flagged),
+            BatchClass::Flagged,
+            "scanner flags always beat conflict"
+        );
 
         let exec = scan_incoming_files([("run.sh", b"#!/bin/sh\necho hi\n".as_slice(), true)]);
         assert_eq!(exec.executables, ["run.sh"]);
         assert_eq!(classify_batch(false, false, &exec), BatchClass::Flagged);
+        assert_eq!(
+            classify_batch(true, true, &exec),
+            BatchClass::Flagged,
+            "executable scripts always beat conflict"
+        );
+
+        let auto_start =
+            scan_incoming_files([("hooks/hooks.json", b"{\"hooks\":{}}\n".as_slice(), false)]);
+        assert_eq!(auto_start.auto_start_files, ["hooks/hooks.json"]);
+        assert_eq!(
+            classify_batch(false, false, &auto_start),
+            BatchClass::Flagged
+        );
+        assert_eq!(
+            classify_batch(true, true, &auto_start),
+            BatchClass::Flagged,
+            "auto-starting files always beat conflict"
+        );
 
         let big = vec![b'a'; MAX_SCAN_BYTES + 1];
         let oversized = scan_incoming_files([("notes.md", big.as_slice(), false)]);
@@ -759,6 +792,11 @@ mod tests {
         assert_eq!(
             classify_batch(false, false, &oversized),
             BatchClass::Flagged
+        );
+        assert_eq!(
+            classify_batch(true, true, &oversized),
+            BatchClass::Flagged,
+            "oversized unscanned files always beat conflict"
         );
     }
 }

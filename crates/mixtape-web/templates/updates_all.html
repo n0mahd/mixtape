@@ -2,27 +2,55 @@
 {% block content %}
 <div class="sections">
   <section class="section preview-sheet" id="update-all">
-    <div class="section-head"><span class="num" aria-hidden="true">I</span><h2>Update all skills</h2><span class="count">{{ rows.len() }}</span></div>
+    <div class="section-head step-head">
+      <span class="num" aria-hidden="true">I</span>
+      <h2>Update all skills</h2>
+      <span class="count">{{ rows.len() }}</span>
+      {% if checked && (applicable + conflicts) > 0 %}
+      <span class="switches pick-actions" data-js-only>
+        <span class="muted mono pick-count" data-select-count="update-all-form" aria-live="polite">{{ applicable }} selected</span>
+        {% if conflicts > 0 %}
+        <button class="mini" type="button" data-select-conflicts="update-all-form">Select conflicts</button>
+        {% endif %}
+        {% if applicable > 0 && conflicts > 0 %}
+        <button class="mini" type="button" data-select-set="update-all-form" data-select-value="all">Select all</button>
+        <button class="mini" type="button" data-select-set="update-all-form" data-select-value="none">Select none</button>
+        {% endif %}
+      </span>
+      {% endif %}
+    </div>
     {% if !checked %}
     <p class="marginalia">Not checked yet.</p>
     {% include "updates_button.html" %}
     {% else if rows.is_empty() %}
     <p class="empty">All tracked skills are up to date.</p>
     {% else %}
-    <p class="marginalia update-summary">{{ applicable }} ready to apply{% if conflicts > 0 %} · {{ conflicts }} with conflicts (skipped){% endif %}{% if flagged > 0 %} · {{ flagged }} flagged for review (skipped){% endif %}{% if errors > 0 %} · {{ errors }} with errors{% endif %}.</p>
-    <form class="update-form" method="post" action="/skills/updates/all"{% if send_on_save %} data-send-on-save{% endif %}>
+    <p class="marginalia update-summary">{{ applicable }} ready to apply{% if conflicts > 0 %} · {{ conflicts }} with conflicts (opt-in){% endif %}{% if flagged > 0 %} · {{ flagged }} flagged for review (skipped){% endif %}{% if errors > 0 %} · {{ errors }} with errors{% endif %}.</p>
+    <form id="update-all-form" class="update-form" method="post" action="/skills/updates/all"{% if send_on_save %} data-send-on-save{% endif %}>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <ul class="preview-list">
         {% for r in rows %}
         {% if let Some(idx) = r.index %}
+        {% if r.is_conflict %}
         <li>
           <input type="hidden" name="l{{ idx }}" value="{{ r.local_pin }}">
           <input type="hidden" name="u{{ idx }}" value="{{ r.upstream_pin }}">
-          <input class="preview-check" type="checkbox" id="pick-{{ idx }}" name="s{{ idx }}" value="{{ r.key }}" checked>
+          <input type="hidden" name="o{{ idx }}" value="{{ r.key }}">
+          <input class="preview-check" type="checkbox" id="pick-{{ idx }}" name="s{{ idx }}" value="{{ r.key }}" data-pick data-conflict="1">
+          <label class="row-main" for="pick-{{ idx }}"><span class="row-name">{{ r.name }}</span><span class="row-desc update-state warn">Conflict · {{ r.detail }} · <span class="mono">{{ r.source }}</span></span></label>
+          <span class="row-kind warn">{{ r.short }}</span>
+          <a class="link-cap warn" href="{{ r.href }}" aria-label="Review {{ r.name }} on its own">Review</a>
+        </li>
+        {% else %}
+        <li>
+          <input type="hidden" name="l{{ idx }}" value="{{ r.local_pin }}">
+          <input type="hidden" name="u{{ idx }}" value="{{ r.upstream_pin }}">
+          <input class="preview-check" type="checkbox" id="pick-{{ idx }}" name="s{{ idx }}" value="{{ r.key }}" data-pick checked>
           <label class="row-main" for="pick-{{ idx }}"><span class="row-name">{{ r.name }}</span><span class="row-desc update-state">{{ r.class_label }} · {{ r.detail }} · <span class="mono">{{ r.source }}</span></span></label>
           <span class="row-kind{% if r.short == "Clean" %} ok{% endif %}">{{ r.short }}</span>
           <a class="link-cap" href="{{ r.href }}" aria-label="Preview the update to {{ r.name }}">Preview</a>
         </li>
+        {% endif %}
         {% else %}
         <li class="skipped">
           <input class="preview-check" type="checkbox" disabled aria-label="{{ r.name }} is skipped">
@@ -42,9 +70,19 @@
         {% endfor %}
       </ul>
       <div class="preview-foot">
-        <p class="editor-note">{% if applicable == 0 %}Nothing here can update in one go. Open each skill to review it.{% else if sync_active %}Background sync sends these updates to your machines on its own.{% else %}Background sync is paused, so these updates reach your machines once you resume it.{% endif %} Flagged, clashing and script updates never update in one go.</p>
+        {% if applicable == 0 && conflicts == 0 %}
+        <p class="editor-note">Nothing here can update in one go. Open each skill to review it. Flagged and script updates never update in one go.</p>
         <a class="button-plain" href="/skills/updates">Cancel</a>
-        {% if applicable > 0 %}<button class="button-ink" type="submit">Update selected</button>{% endif %}
+        {% else if applicable == 0 %}
+        <p class="editor-note">Overwriting replaces local edits with upstream (kept in git history). {% if sync_active %}Background sync sends these updates to your machines on its own.{% else %}Background sync is paused, so these updates reach your machines once you resume it.{% endif %} Flagged and script updates never update in one go.</p>
+        <a class="button-plain" href="/skills/updates">Cancel</a>
+        <button id="update-all-submit" class="button-plain danger" type="submit" data-submit-mode="conflicts-only">Overwrite selected</button>
+        <button class="button-ink danger" type="submit" name="action" value="overwrite_conflicts">Overwrite all conflicts ({{ conflicts }})</button>
+        {% else %}
+        <p class="editor-note">{% if sync_active %}Background sync sends these updates to your machines on its own.{% else %}Background sync is paused, so these updates reach your machines once you resume it.{% endif %}{% if conflicts > 0 %} Overwriting a conflict replaces local edits with upstream (kept in git history).{% endif %} Flagged and script updates never update in one go.</p>
+        <a class="button-plain" href="/skills/updates">Cancel</a>
+        <button id="update-all-submit" class="button-ink" type="submit" data-submit-mode="mixed">Update selected</button>
+        {% endif %}
       </div>
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>

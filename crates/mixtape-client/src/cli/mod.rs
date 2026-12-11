@@ -45,7 +45,7 @@ pub const USAGE: &str = "\
   mxtp skills toggle <name> --agent <agent|all> --on|--off [--project P]
   mxtp skills scope <name> --global | --projects a,b
   mxtp skills import [name | --all]             bring skills found outside Mixtape in
-  mxtp skills updates [check | apply <name|--all>] [--json]
+  mxtp skills updates [check | apply <name|--all> [--overwrite-conflicts]] [--json]
   mxtp skills remove <name> [--project P]
   mxtp instructions list [--json]
   mxtp instructions show [global | <project>] [--claude] [--json]
@@ -734,9 +734,9 @@ fn skills_scope(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
 }
 
 fn skills_updates(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
-    a.only(&["--all"])?;
     match a.word(1).unwrap_or("check") {
         "check" => {
+            a.only(&[])?;
             let v = io.call("POST", "/api/admin/skills/updates/check", None)?;
             render_list(
                 io,
@@ -747,6 +747,8 @@ fn skills_updates(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
                 |i| {
                     let mark = if is_true(i, "can_apply") {
                         "can update"
+                    } else if is_true(i, "can_overwrite") {
+                        "conflict (--overwrite-conflicts or review on the hub)"
                     } else {
                         "review on the hub"
                     };
@@ -760,17 +762,23 @@ fn skills_updates(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
             )
         }
         "apply" => {
+            a.only(&["--all", "--overwrite-conflicts"])?;
             let names: Vec<&str> = match (a.word(2), a.flag("--all")) {
                 (Some(n), false) => vec![n],
                 (None, true) => Vec::new(),
                 _ => return Err("say which skill to update, or --all".to_owned()),
+            };
+            let body = if a.flag("--overwrite-conflicts") {
+                json!({ "names": names, "overwrite_conflicts": true })
+            } else {
+                json!({ "names": names })
             };
             change(
                 io,
                 a,
                 "POST",
                 "/api/admin/skills/updates/apply",
-                Some(&json!({ "names": names })),
+                Some(&body),
             )
         }
         other => Err(format!("unknown: mxtp skills updates {other}")),
@@ -1667,6 +1675,65 @@ mod tests {
         // Missing flags refused before sending anything.
         let mut g = Fake::default();
         assert!(run(&mut g, "instructions", &["agents", "global"]).is_err());
+        assert_eq!(g.calls.len(), 0);
+    }
+
+    #[test]
+    fn skills_updates_overwrite_conflicts_flag_and_check_hint() {
+        let f = calls(
+            "skills",
+            &["updates", "apply", "--all", "--overwrite-conflicts"],
+            vec![],
+        );
+        assert_eq!(
+            f.calls,
+            [(
+                "POST".to_owned(),
+                "/api/admin/skills/updates/apply".to_owned(),
+                Some(json!({ "names": [], "overwrite_conflicts": true }))
+            )]
+        );
+
+        let f2 = calls(
+            "skills",
+            &["updates", "apply", "clash-a", "--overwrite-conflicts"],
+            vec![],
+        );
+        assert_eq!(
+            f2.calls,
+            [(
+                "POST".to_owned(),
+                "/api/admin/skills/updates/apply".to_owned(),
+                Some(json!({ "names": ["clash-a"], "overwrite_conflicts": true }))
+            )]
+        );
+
+        let checked = json!({
+            "updates": [
+                { "name": "tone", "source": "acme/skills", "state": "Clean update", "can_apply": true, "can_overwrite": false },
+                { "name": "clash-a", "source": "acme/skills", "state": "Conflict — review individually", "can_apply": false, "can_overwrite": true },
+                { "name": "runner", "source": "acme/skills", "state": "Flagged — requires passkey review", "can_apply": false, "can_overwrite": false }
+            ]
+        });
+        let f3 = calls("skills", &["updates", "check"], vec![checked]);
+        assert_eq!(
+            f3.said,
+            [
+                "tone  (acme/skills)  Clean update: can update",
+                "clash-a  (acme/skills)  Conflict — review individually: conflict (--overwrite-conflicts or review on the hub)",
+                "runner  (acme/skills)  Flagged — requires passkey review: review on the hub",
+            ]
+        );
+
+        let mut g = Fake::default();
+        assert!(
+            run(
+                &mut g,
+                "skills",
+                &["updates", "check", "--overwrite-conflicts"]
+            )
+            .is_err()
+        );
         assert_eq!(g.calls.len(), 0);
     }
 }

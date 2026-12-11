@@ -107,23 +107,44 @@ test("Update all: unticked and unsafe rows are skipped, every row after them sti
   const before = lastCommit(world, world.knowledge).sha;
   const lockBefore = lock(world);
   await owner.goto("/skills/updates/all");
-  await expect(owner.locator(".update-summary")).toHaveText("4 ready to apply · 2 with conflicts (skipped) · 1 flagged for review (skipped).");
+  await expect(owner.locator(".update-summary")).toHaveText("4 ready to apply · 2 with conflicts (opt-in) · 1 flagged for review (skipped).");
   for (const [name, kind] of [["glossary", "Clean"], ["layout", "Merged"], ["notes", "Clean"], ["tone", "Clean"]]) {
     await expect(allRow(owner, name).locator(".row-kind")).toHaveText(kind);
     await expect(owner.getByRole("checkbox", { name: new RegExp(`^${name}`) })).toBeChecked();
   }
-  for (const name of ["clash-a", "clash-b", "runner"]) {
+  for (const name of ["clash-a", "clash-b"]) {
     const row = allRow(owner, name);
-    await expect(row.getByRole("checkbox", { name: `${name} is skipped` })).toBeDisabled();
+    await expect(row.getByRole("checkbox", { name: new RegExp(`^${name}`) })).not.toBeChecked();
+    await expect(row.getByRole("checkbox", { name: new RegExp(`^${name}`) })).toBeEnabled();
+    await expect(row.locator(".row-kind")).toHaveText("Conflict");
+    await expect(row).toContainText("Conflict · Overwrites 1 clashing file(s) with upstream");
     await expect(row.getByRole("link", { name: `Review ${name} on its own` })).toHaveAttribute("href", `/skills/private/${name}/update`);
   }
-  await expect(allRow(owner, "clash-a").locator(".row-kind")).toHaveText("Conflict");
-  await expect(allRow(owner, "runner").locator(".row-kind")).toHaveText("Flagged");
-  await expect(allRow(owner, "runner")).toContainText(/run\.sh/);
-  // The applicable rows are numbered in order; glossary is the first of them.
-  const order = await owner.locator("#update-all input.preview-check:not([disabled])").evaluateAll((els) => els.map((e) => e.value));
-  expect(order).toEqual(["private/glossary", "private/layout", "private/notes", "private/tone"]);
+  const runnerRow = allRow(owner, "runner");
+  await expect(runnerRow.getByRole("checkbox", { name: "runner is skipped" })).toBeDisabled();
+  await expect(runnerRow.getByRole("link", { name: "Review runner on its own" })).toHaveAttribute("href", "/skills/private/runner/update");
+  await expect(runnerRow.locator(".row-kind")).toHaveText("Flagged");
+  await expect(runnerRow).toContainText(/run\.sh/);
+
+  // Header quick-select toolbar toggles conflicts and updates the submit button live.
+  const submitBtn = owner.locator("#update-all-submit");
+  await expect(owner.locator('[data-select-count="update-all-form"]')).toHaveText("4 selected");
+  await expect(submitBtn).toHaveText("Update selected");
+  await expect(submitBtn).not.toHaveClass(/\bdanger\b/);
+  await owner.getByRole("button", { name: "Select conflicts" }).click();
+  await expect(owner.locator('[data-select-count="update-all-form"]')).toHaveText("6 selected");
+  await expect(submitBtn).toHaveText("Update & overwrite 2 conflicts");
+  await expect(submitBtn).toHaveClass(/\bdanger\b/);
+  await owner.getByRole("button", { name: "Deselect conflicts" }).click();
+  await expect(owner.locator('[data-select-count="update-all-form"]')).toHaveText("4 selected");
+  await expect(submitBtn).toHaveText("Update selected");
+  await expect(submitBtn).not.toHaveClass(/\bdanger\b/);
+
+  // The checked applicable rows are numbered in order; glossary is the first of them.
+  const checkedOrder = await owner.locator("#update-all input.preview-check:checked").evaluateAll((els) => els.map((e) => e.value));
+  expect(checkedOrder).toEqual(["private/glossary", "private/layout", "private/notes", "private/tone"]);
   await owner.getByRole("checkbox", { name: /^glossary/ }).uncheck();
+  await expect(owner.locator('[data-select-count="update-all-form"]')).toHaveText("3 selected");
   await noSideScroll(owner);
   await shot(owner, "update all: glossary unticked");
 
@@ -300,4 +321,76 @@ test("Add from GitHub: a non-GitHub address is refused; a skill that changed aft
   expect(lock(world).checklist.source).toBe("acme/extras");
   expect(lock(world).checklist.skillFolderHash).toBe(git(world, world.extras, "rev-parse", "HEAD:skills/checklist"));
   expect(fs.existsSync(path.join(world.knowledge, "skills/installer")), "the unticked skill isn't added").toBe(false);
+});
+
+test("Update all: selective conflict overwrite and 1-click Overwrite all conflicts (N)", async ({ owner, world }) => {
+  // Seed a v3 upstream commit for notes & tone, and make conflicting local edits to both
+  // (glossary already has a local hand edit clashing with upstream; runner stays Flagged).
+  const v3Notes = md("notes", ["Take crisp v3 notes."]);
+  const v3Tone = md("tone", ["Write plainly in v3."]);
+  const mineNotes = md("notes", ["Take my local notes."]);
+  const mineTone = md("tone", ["Write in my local voice."]);
+  writeSkillFile(path.join(world.upstream, "skills/notes/SKILL.md"), v3Notes);
+  writeSkillFile(path.join(world.upstream, "skills/tone/SKILL.md"), v3Tone);
+  git(world, world.upstream, "commit", "-q", "-am", "v3");
+  const v3NotesHash = git(world, world.upstream, "rev-parse", "HEAD:skills/notes");
+  const v3ToneHash = git(world, world.upstream, "rev-parse", "HEAD:skills/tone");
+
+  writeSkillFile(path.join(world.knowledge, "skills/notes/SKILL.md"), mineNotes);
+  writeSkillFile(path.join(world.knowledge, "skills/tone/SKILL.md"), mineTone);
+  git(world, world.knowledge, "commit", "-q", "-am", "Local edits to notes and tone");
+
+  await owner.goto("/skills/updates");
+  await owner.locator("form.updates-check").getByRole("button", { name: "Check for updates" }).click();
+  await expect(owner).toHaveURL(/\/skills\/updates\?checked=1/);
+
+  await owner.goto("/skills/updates/all");
+  await expect(owner.locator(".update-summary")).toHaveText("0 ready to apply · 3 with conflicts (opt-in) · 1 flagged for review (skipped).");
+  await expect(owner.locator('[data-select-count="update-all-form"]')).toHaveText("0 selected");
+  const selectiveBtn = owner.locator("#update-all-submit");
+  const oneClickBtn = owner.getByRole("button", { name: "Overwrite all conflicts (3)" });
+  await expect(selectiveBtn).toBeDisabled();
+  await expect(selectiveBtn).toHaveText("Overwrite selected");
+  await expect(oneClickBtn).toBeEnabled();
+  await expect(allRow(owner, "runner").getByRole("checkbox", { name: "runner is skipped" })).toBeDisabled();
+  await noSideScroll(owner);
+  await shot(owner, "update all: conflicts only");
+
+  // 1. Selective conflict overwrite: tick only glossary and apply.
+  const beforeSelective = lastCommit(world, world.knowledge).sha;
+  await owner.getByRole("checkbox", { name: /^glossary/ }).check();
+  await expect(owner.locator('[data-select-count="update-all-form"]')).toHaveText("1 selected");
+  await expect(selectiveBtn).toBeEnabled();
+  await expect(selectiveBtn).toHaveText("Overwrite 1 conflict");
+  await press(owner, selectiveBtn, /\/skills\/updates\?/);
+
+  const selectiveCommits = git(world, world.knowledge, "log", "--format=%s", `${beforeSelective}..HEAD`).split("\n");
+  expect(selectiveCommits).toHaveLength(1);
+  expect(atHead(world, world.knowledge, "skills/glossary/SKILL.md")).toBe(V2["skills/glossary/SKILL.md"].trimEnd());
+  expect(onDisk(world, "notes"), "unticked conflict stays untouched").toBe(mineNotes);
+  expect(onDisk(world, "tone"), "unticked conflict stays untouched").toBe(mineTone);
+  expect(lock(world).glossary.skillFolderHash).toBe(world.v2("glossary"));
+
+  // 2. 1-click Overwrite all conflicts (2) overwrites notes & tone in 1 atomic commit while keeping runner disabled.
+  await owner.goto("/skills/updates/all");
+  await expect(owner.locator(".update-summary")).toHaveText("0 ready to apply · 2 with conflicts (opt-in) · 1 flagged for review (skipped).");
+  await owner.getByRole("button", { name: "Select conflicts" }).click();
+  await expect(owner.locator('[data-select-count="update-all-form"]')).toHaveText("2 selected");
+  await expect(owner.locator("#update-all-submit")).toHaveText("Overwrite 2 conflicts");
+  await owner.getByRole("button", { name: "Deselect conflicts" }).click();
+  await expect(owner.locator('[data-select-count="update-all-form"]')).toHaveText("0 selected");
+
+  const beforeOneClick = lastCommit(world, world.knowledge).sha;
+  await press(owner, owner.getByRole("button", { name: "Overwrite all conflicts (2)" }), /\/skills\/updates\?/);
+  const oneClickCommits = git(world, world.knowledge, "log", "--format=%s", `${beforeOneClick}..HEAD`).split("\n");
+  expect(oneClickCommits).toHaveLength(1);
+  const files = git(world, world.knowledge, "show", "--name-only", "--format=", "HEAD").split("\n").filter(Boolean).sort();
+  expect(files).toEqual(["skills/notes/SKILL.md", "skills/tone/SKILL.md"]);
+  expect(atHead(world, world.knowledge, "skills/notes/SKILL.md")).toBe(v3Notes.trimEnd());
+  expect(atHead(world, world.knowledge, "skills/tone/SKILL.md")).toBe(v3Tone.trimEnd());
+  expect(git(world, world.knowledge, "show", "HEAD~1:skills/notes/SKILL.md")).toBe(mineNotes.trimEnd());
+  expect(git(world, world.knowledge, "show", "HEAD~1:skills/tone/SKILL.md")).toBe(mineTone.trimEnd());
+  expect(lock(world).notes.skillFolderHash).toBe(v3NotesHash);
+  expect(lock(world).tone.skillFolderHash).toBe(v3ToneHash);
+  expect(fs.existsSync(path.join(world.knowledge, "skills/runner/run.sh")), "flagged skill stays untouched").toBe(false);
 });
