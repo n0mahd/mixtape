@@ -24,17 +24,26 @@ mxtp memory set deploy-notes --file ./deploy-notes.md
 
 # Delete a note (refuses git-ignored files so nothing is lost)
 mxtp memory remove deploy-notes
+
+# Discover and import outside notes across the hub and paired machines (including Global stray notes)
+mxtp memory outside [--machine laptop] [--json]
+mxtp memory import --all --dry-run
+mxtp memory import --all
+
+# On a paired machine: list or stage local Claude Code notes (project or stray) as proposals
+mxtp memory propose [--all] [--dry-run] [--json]
 ```
 
-## Cross-machine memory return (Proposals)
+## Outside memory & cross-machine return (Proposals)
 
-Agents like Claude Code write per-project memory notes locally on whichever machine you happen to be using. Because paired machines never push directly to your hub's git repository without review, `mxtp` sends notes that Mixtape does not yet have back to the hub as **Proposals**:
+Agents like Claude Code write per-project memory notes locally on whichever machine you happen to be using (including repositories Mixtape does not track yet). Because paired machines never push directly to your hub's git repository without review, `mxtp` reports zero-secret outside memory metadata and sends notes that Mixtape does not yet have back to the hub as **Proposals**:
 
-1. On a paired machine, `mxtp` scans local Claude Code memory notes (and any items you submit through Local Mixtape's `mxtp ui`).
-2. Proposals are sent to the hub (`POST /api/proposals`) — or queued in `~/.local/state/mixtape-client/outbox/` (mode `0600`) when offline and flushed on the next run.
-3. On the hub, pending proposals are held outside git in `<state_dir>/proposals.json` and appear on **Home → To review** and under **Memory → From your machines** (never as red machine faults on the Machines page).
-4. Each proposal shows which machine and login sent it, rendered safely as escaped text with scanner flags highlighted and hub-computed diffs.
-5. **Import** (or `mxtp proposals approve <id>`) commits the note to your knowledge repo; **Decline** (`mxtp proposals decline <id>`) deletes the staged proposal.
+1. On the hub (**Memory → Outside Mixtape**), registered project notes, unregistered Global stray notes (imported as `memory/<slug>.md`), and remote paired machines' outside notes appear with calm machine pills, 1-click **Import**, **Import all**, and machine-qualified **Leave it outside** controls.
+2. On any paired machine, `mxtp` scans local Claude Code memory notes automatically (or on demand via `mxtp memory propose`), refusing symlinks and secret-holding notes.
+3. Proposals are sent to the hub (`POST /api/proposals`) — or queued in `~/.local/state/mixtape-client/outbox/` (mode `0600`) when offline and flushed on the next run.
+4. On the hub, pending proposals are held outside git in `<state_dir>/proposals.json` and appear on **Home → To review** and under **Memory → From your machines** (never as red machine faults on the Machines page).
+5. Each proposal shows which machine and login sent it, rendered safely as escaped text with scanner flags highlighted and hub-computed diffs.
+6. **Import** (or `mxtp memory import` / `mxtp proposals approve <id>`) commits the note to your knowledge repo; **Decline** (`mxtp proposals decline <id>`) deletes the staged proposal. Agents calling `bring_in` can fold in clean non-replacing notes and stray notes, while scanner-flagged or replacing proposals always require owner review.
 
 > [!NOTE]
 > If a machine has its own local checkout of your knowledge repo, you can set `memory_store = "~/Knowledge"` in `~/.config/mixtape/client.toml` (or pass `--memory-store ~/Knowledge` to `mxtp pair`) so Claude Code's per-repo memory folders link directly into that checkout.

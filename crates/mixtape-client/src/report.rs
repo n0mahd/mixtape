@@ -6,9 +6,11 @@ use std::path::Path;
 
 use mixtape_core::distribution::{
     HarnessReport, InstalledSkill, InstructionLink, MAX_OUTSIDE_HOOKS_PER_HARNESS,
-    MAX_OUTSIDE_MCP_PER_HARNESS, MAX_OUTSIDE_SUBAGENTS_PER_HARNESS, OutsideHookSummary,
-    OutsideKind, OutsideMcpReport, OutsideSkill, OutsideSubagentSummary, command_holds_secret,
-    redact_hook_command, sanitize_outside_hook, sanitize_outside_mcp, sanitize_outside_subagent,
+    MAX_OUTSIDE_INSTRUCTIONS_PER_HARNESS, MAX_OUTSIDE_MCP_PER_HARNESS, MAX_OUTSIDE_MEMORY,
+    MAX_OUTSIDE_SUBAGENTS_PER_HARNESS, OutsideHookSummary, OutsideInstructionSummary, OutsideKind,
+    OutsideMcpReport, OutsideMemorySummary, OutsideSkill, OutsideSubagentSummary,
+    command_holds_secret, redact_hook_command, sanitize_outside_hook, sanitize_outside_instruction,
+    sanitize_outside_mcp, sanitize_outside_memory, sanitize_outside_subagent,
 };
 use mixtape_core::kernel::HarnessKind;
 use mixtape_fs::Sources;
@@ -120,6 +122,7 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
     let outside_hooks = outside_hooks_by_harness(&sources, &views);
     let outside_mcp = outside_mcp_by_harness(home);
     let outside_subagents = outside_subagents_by_harness(home, &sources.knowledge);
+    let outside_instructions = outside_instructions_by_harness(home, &sources.knowledge);
     views
         .into_iter()
         .zip(layouts)
@@ -156,6 +159,10 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
                 .get(&view.kind)
                 .cloned()
                 .unwrap_or_default();
+            let instructions_outside = outside_instructions
+                .get(&view.kind)
+                .cloned()
+                .unwrap_or_default();
             HarnessReport {
                 kind: view.kind,
                 present: view.present,
@@ -163,6 +170,7 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
                 skills_outside: outside,
                 broken,
                 instructions: instructions.to_owned(),
+                instructions_outside,
                 hooks_managed: layout.hook_config.map_or(0, |c| {
                     managed_hooks(view.kind, &hook_file(view.kind, &home.join(c)))
                 }),
@@ -265,6 +273,177 @@ pub fn outside_subagents_by_harness(
         }
     }
     by_kind
+}
+
+/// Compact, zero-secret metadata for outside home instruction files discovered on this
+/// machine, grouped by harness and bounded per harness. Never carries instruction bodies or
+/// secrets. Unqualified `[keep]` entries are intentionally not applied here so the hub can
+/// filter remote rows by machine-qualified `Keep::remote_key`.
+#[must_use]
+pub fn outside_instructions_by_harness(
+    home: &Path,
+    knowledge: &Path,
+) -> BTreeMap<HarnessKind, Vec<OutsideInstructionSummary>> {
+    let empty_keep = mixtape_core::catalog::Keep::default();
+    let mut by_kind: BTreeMap<HarnessKind, Vec<OutsideInstructionSummary>> = BTreeMap::new();
+    for o in mixtape_fs::outside_instructions::scan(home, knowledge, &empty_keep) {
+        if o.already_in_global {
+            continue;
+        }
+        let list = by_kind.entry(o.kind).or_default();
+        if list.len() >= MAX_OUTSIDE_INSTRUCTIONS_PER_HARNESS {
+            continue;
+        }
+        if let Some(clean) = sanitize_outside_instruction(OutsideInstructionSummary {
+            key: o.key,
+            shown: o.shown,
+            imports_global: o.imports_global,
+            lines: count(o.lines),
+            bytes: count(o.bytes),
+            has_secret: o.has_secret,
+            blocked: o.blocked,
+        }) {
+            list.push(clean);
+        }
+    }
+    by_kind
+}
+
+/// Compact, zero-secret metadata for outside memory notes (registered project notes and
+/// unregistered stray notes under `~/.claude/projects/`) on this machine, bounded by
+/// [`MAX_OUTSIDE_MEMORY`]. Never carries note bodies or secrets. Unqualified `[keep]`
+/// entries are intentionally not applied here so the hub filters remote rows by
+/// machine-qualified `Keep::remote_key`.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn outside_memory_summaries(
+    paths: &crate::config::Paths,
+    config: &crate::config::Config,
+    state: &crate::config::State,
+) -> Vec<OutsideMemorySummary> {
+    let knowledge = paths
+        .sources
+        .join(key(&mixtape_core::release::SourceId::Knowledge));
+    if !knowledge.is_dir() {
+        return Vec::new();
+    }
+    let checkouts = if state.last_projects.is_empty() {
+        Vec::new()
+    } else {
+        crate::checkout::find(
+            &config.project_root_paths(&paths.home),
+            &state.last_projects,
+        )
+        .0
+    };
+    let sources = Sources {
+        home: paths.home.clone(),
+        knowledge,
+        public_skills: None,
+        projects: checkouts
+            .into_iter()
+            .map(|c| mixtape_fs::Project {
+                name: c.project,
+                root: c.root,
+            })
+            .collect(),
+    };
+    let empty_keep = mixtape_core::catalog::Keep::default();
+    let (project_groups, stray_groups) = mixtape_fs::outside::outside_memory_for_machine(
+        &sources,
+        &empty_keep,
+        Some(&config.machine),
+    );
+    let mut out = Vec::new();
+    for group in project_groups {
+        let folder_key = group
+            .folder
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        for note in group
+            .notes
+            .into_iter()
+            .filter(|n| n.state != mixtape_fs::outside::NoteState::Same)
+        {
+            if out.len() >= MAX_OUTSIDE_MEMORY {
+                return out;
+            }
+            let shown = format!("{}/{}", group.shown, note.file);
+            let file_path = group.folder.join(&note.file);
+            let (has_secret, blocked) = if mixtape_fs::safe_path::check_no_symlinks_along(
+                &paths.home,
+                &file_path,
+                false,
+            )
+            .is_ok_and(|ok| ok)
+            {
+                match mixtape_fs::safe_path::read_bounded_regular(&file_path, MAX_FILE) {
+                    Ok(bytes) => match std::str::from_utf8(&bytes) {
+                        Ok(text) => {
+                            if mixtape_core::catalog::secret::secret_line(text).is_some() {
+                                (
+                                    true,
+                                    Some(
+                                        "Holds what looks like a secret; secrets never go in git. Remove the secret first"
+                                            .to_owned(),
+                                    ),
+                                )
+                            } else {
+                                (false, None)
+                            }
+                        }
+                        Err(_) => (false, Some("It isn't valid UTF-8 text".to_owned())),
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                        (false, Some("It is larger than 1 MB".to_owned()))
+                    }
+                    Err(_) => (false, Some("It couldn't be read safely".to_owned())),
+                }
+            } else {
+                (
+                    false,
+                    Some("It sits behind a symlink; Mixtape only reads regular files".to_owned()),
+                )
+            };
+            if let Some(clean) = sanitize_outside_memory(OutsideMemorySummary {
+                key: note.key,
+                file: note.file,
+                shown,
+                project: Some(group.project.clone()),
+                folder_key: folder_key.clone(),
+                has_secret,
+                blocked,
+            }) {
+                out.push(clean);
+            }
+        }
+    }
+    for stray in stray_groups {
+        for note in stray
+            .items
+            .into_iter()
+            .filter(|n| n.state != mixtape_fs::outside::NoteState::Same)
+        {
+            if out.len() >= MAX_OUTSIDE_MEMORY {
+                return out;
+            }
+            if let Some(clean) = sanitize_outside_memory(OutsideMemorySummary {
+                key: note.key,
+                file: note.file,
+                shown: note.shown,
+                project: None,
+                folder_key: stray.key.clone(),
+                has_secret: note.has_secret,
+                blocked: note.blocked,
+            }) {
+                out.push(clean);
+            }
+        }
+    }
+    out
 }
 
 /// Rewrites `$HOME/...` paths (including `--flag=/home/u/...`) to `~/...` so personal

@@ -61,6 +61,7 @@ fn harness_report(kind: HarnessKind, present: bool) -> HarnessReport {
         skills_outside: 0,
         broken: 0,
         instructions: if present { "linked" } else { "missing" }.to_owned(),
+        instructions_outside: Vec::new(),
         hooks_managed: 0,
         hooks_outside: Vec::new(),
         agents_from_mixtape: 0,

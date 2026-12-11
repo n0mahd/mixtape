@@ -353,12 +353,13 @@ fn hook_view(
     ))
 }
 
+#[allow(clippy::too_many_lines)]
 fn row(s: &AppState, stored: &Stored) -> Row {
     let p = &stored.proposal;
     let files = stored.files().unwrap_or_default();
     let main = match p.kind {
         Kind::Skill => Some("SKILL.md".to_owned()),
-        Kind::Note | Kind::Subagent => p.files.first().map(|f| f.path.clone()),
+        Kind::Note | Kind::Subagent | Kind::Instruction => p.files.first().map(|f| f.path.clone()),
         Kind::Hook | Kind::Edit => None,
     };
     let mut flags = Vec::new();
@@ -399,8 +400,22 @@ fn row(s: &AppState, stored: &Stored) -> Row {
     let one_file = matches!(p.kind, Kind::Note | Kind::Subagent);
     let now = one_file.then(|| held(s, &file_rel(p))).flatten();
     let incoming = files.first().map(|(_, b, _)| b.as_slice());
-    let same = one_file && now.is_some() && now.as_deref() == incoming;
-    let goes_to = if one_file {
+    let same = if p.kind == Kind::Instruction {
+        let global_now = held(s, "AGENTS.md")
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_default();
+        incoming
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .is_some_and(|own| {
+                !global_now.is_empty()
+                    && mixtape_harness::instructions::contained(own, &global_now, |_| false)
+            })
+    } else {
+        one_file && now.is_some() && now.as_deref() == incoming
+    };
+    let goes_to = if p.kind == Kind::Instruction {
+        "AGENTS.md (merged)".to_owned()
+    } else if one_file {
         file_rel(p)
     } else {
         proposal::destination(p)
@@ -417,13 +432,29 @@ fn row(s: &AppState, stored: &Stored) -> Row {
         } else {
             "Global".to_owned()
         }
+    } else if p.kind == Kind::Instruction {
+        "Global".to_owned()
     } else {
         project.clone()
     };
     Row {
         id: stored.id.clone(),
         kind: p.kind.word(),
-        title: if one_file {
+        title: if p.kind == Kind::Instruction {
+            p.name
+                .parse::<mixtape_core::kernel::HarnessKind>()
+                .map_or_else(
+                    |_| {
+                        p.files
+                            .first()
+                            .map_or_else(|| p.name.clone(), |f| f.path.clone())
+                    },
+                    |k| {
+                        let file = p.files.first().map_or("AGENTS.md", |f| f.path.as_str());
+                        format!("{} · {file}", crate::views::short(k))
+                    },
+                )
+        } else if one_file {
             p.files
                 .first()
                 .map_or_else(|| p.name.clone(), |f| f.path.clone())
@@ -463,11 +494,28 @@ fn waiting(s: &AppState) -> Vec<Stored> {
     w.proposals.waiting(&clients)
 }
 
+/// Raw waiting `Kind::Note` proposals from paired clients (excluding items left outside
+/// via machine-qualified `[keep]` entries).
+pub(crate) fn waiting_notes(s: &AppState) -> Vec<Stored> {
+    let keep =
+        mixtape_fs::library::read_placements(&s.sources.knowledge).map_or_default(|(p, _)| p.keep);
+    waiting(s)
+        .into_iter()
+        .filter(|p| {
+            p.proposal.kind == Kind::Note
+                && !keep.keeps_remote(
+                    mixtape_core::catalog::KeepKind::Memory,
+                    &p.machine,
+                    &p.proposal.found,
+                )
+        })
+        .collect()
+}
+
 /// Memory's From your machines: notes, those of `scope`'s project only on a project page.
 pub(crate) fn for_memory(s: &AppState, scope: &Scope) -> FromMachines {
-    let rows = waiting(s)
+    let rows = waiting_notes(s)
         .iter()
-        .filter(|p| p.proposal.kind == Kind::Note)
         .filter(|p| {
             scope
                 .project()
@@ -482,6 +530,33 @@ pub(crate) fn for_memory(s: &AppState, scope: &Scope) -> FromMachines {
     FromMachines {
         rows,
         back,
+        all: false,
+    }
+}
+
+/// Raw waiting `Kind::Instruction` proposals from paired clients (excluding items left
+/// outside via machine-qualified `[keep]` entries).
+pub(crate) fn waiting_instructions(s: &AppState) -> Vec<Stored> {
+    let keep =
+        mixtape_fs::library::read_placements(&s.sources.knowledge).map_or_default(|(p, _)| p.keep);
+    waiting(s)
+        .into_iter()
+        .filter(|p| {
+            p.proposal.kind == Kind::Instruction
+                && !keep.keeps_remote(
+                    mixtape_core::catalog::KeepKind::Instruction,
+                    &p.machine,
+                    &p.proposal.found,
+                )
+        })
+        .collect()
+}
+
+/// Every waiting instruction proposal from paired machines, for `/instructions#instruction-proposals`.
+pub(crate) fn for_instructions(s: &AppState) -> FromMachines {
+    FromMachines {
+        rows: waiting_instructions(s).iter().map(|p| row(s, p)).collect(),
+        back: "/instructions#instruction-proposals".to_owned(),
         all: false,
     }
 }
@@ -602,6 +677,8 @@ pub(crate) fn home_notices(s: &AppState) -> Vec<Notice> {
                 "/hooks#hook-proposals"
             } else if others.len() == 1 && others.contains_key("subagent") {
                 "/subagents#subagent-proposals"
+            } else if others.len() == 1 && others.contains_key("instruction") {
+                "/instructions#instruction-proposals"
             } else {
                 "/proposals"
             };
@@ -723,6 +800,7 @@ fn back_to(back: &str) -> String {
         || next.starts_with("/proposals")
         || next.starts_with("/hooks")
         || next.starts_with("/subagents")
+        || next.starts_with("/instructions")
     {
         next
     } else {
@@ -779,6 +857,24 @@ fn plan(s: &AppState, stored: &Stored) -> Result<Plan, String> {
                     rel: dest,
                     tree,
                     replace: false,
+                }],
+                message,
+            )
+        }
+        Kind::Instruction => {
+            let (_, bytes, _) = files.into_iter().next().ok_or_else(|| GONE.to_owned())?;
+            let own = String::from_utf8(bytes)
+                .map_err(|_| "That instruction file isn't valid UTF-8 text.".to_owned())?;
+            let source_label = if p.found.is_empty() {
+                format!("{} on {from}", p.name)
+            } else {
+                format!("{} on {from}", p.found)
+            };
+            let message = format!("Merge {} from {from} into Global AGENTS.md", p.found);
+            (
+                vec![Write::AppendInstruction {
+                    source_label,
+                    text: own,
                 }],
                 message,
             )
@@ -1076,6 +1172,39 @@ pub(crate) async fn approve_with_mode(
         return Err(ChangeError::Refused(format!(
             "Agents cannot approve subagent proposals. Ask the owner to review and import it at {review_url}."
         )));
+    }
+    if matches!(actor, change::Actor::Agent { .. }) {
+        if stored.proposal.kind == Kind::Edit {
+            let review_url = format!("{}/proposals", w.origin().trim_end_matches('/'));
+            return Err(ChangeError::Refused(format!(
+                "Agents cannot approve edit proposals. Ask the owner to review it at {review_url}."
+            )));
+        }
+        let r = row(s, &stored);
+        if r.replaces {
+            let review_url = format!("{}/proposals", w.origin().trim_end_matches('/'));
+            return Err(ChangeError::Refused(format!(
+                "Agents cannot overwrite an existing file in Mixtape via a proposal. Ask the owner to review it at {review_url}."
+            )));
+        }
+        if !r.risk.is_empty() {
+            let review_url = format!("{}/proposals", w.origin().trim_end_matches('/'));
+            return Err(ChangeError::Refused(format!(
+                "The content scanner flagged this proposal ({}), so an agent cannot approve it. Ask the owner to review it at {review_url}.",
+                r.risk.summary
+            )));
+        }
+        if let Ok(files) = stored.files() {
+            for (path, bytes, _) in files {
+                if let Ok(text) = std::str::from_utf8(&bytes)
+                    && let Some(line) = mixtape_core::catalog::secret::secret_line(text)
+                {
+                    return Err(ChangeError::Refused(format!(
+                        "{path} line {line} looks like a secret, so an agent cannot approve it."
+                    )));
+                }
+            }
+        }
     }
     let (repos, apply) = if stored.proposal.kind == Kind::Hook {
         plan_hook_approval(s, &stored, mode).map_err(ChangeError::Refused)?

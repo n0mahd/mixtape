@@ -147,6 +147,10 @@ pub fn run_cli(args: &[String]) -> ExitCode {
                 crate::cookies::cli::run(&paths, rest)
             }
             ["hooks", "propose", rest @ ..] => crate::hook_return::run_cli(&paths, rest),
+            ["instructions", "propose", rest @ ..] => {
+                crate::instruction_return::run_cli(&paths, rest)
+            }
+            ["memory", "propose", rest @ ..] => crate::memory_return::run_cli(&paths, rest),
             ["mcp", "propose", rest @ ..] => crate::report::run_mcp_propose_cli(&paths, rest),
             ["subagents", "propose", rest @ ..] => crate::subagent_return::run_cli(&paths, rest),
             ["artifacts", rest @ ..] => artifacts(&paths, rest),
@@ -801,6 +805,11 @@ fn report(
     let subagents_returned =
         crate::subagent_return::queue_new(paths, config, &pass.state, release::now_secs());
     for line in &subagents_returned.held {
+        eprintln!("problem: {line}");
+    }
+    let instructions_returned =
+        crate::instruction_return::queue_new(paths, config, &pass.state, release::now_secs());
+    for line in &instructions_returned.held {
         eprintln!("problem: {line}");
     }
     let flushed = outbox::flush_with(&paths.outbox, config, backoff, Instant::now());

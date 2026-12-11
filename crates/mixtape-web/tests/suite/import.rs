@@ -786,6 +786,7 @@ fn hub_with_remote_outside_hooks() -> Hub {
                                 skills_outside: 0,
                                 broken: 0,
                                 instructions: "linked".to_owned(),
+                                instructions_outside: Vec::new(),
                                 hooks_managed: 0,
                                 hooks_outside: vec![
                                     hook(
@@ -1084,6 +1085,7 @@ async fn remote_hook_direct_import_passkey_gate_tool_override_and_leave_outside(
                                 skills_outside: 0,
                                 broken: 0,
                                 instructions: "linked".to_owned(),
+                                instructions_outside: Vec::new(),
                                 hooks_managed: 0,
                                 hooks_outside: vec![
                                     OutsideHookSummary {
@@ -1495,6 +1497,7 @@ async fn remote_hook_pending_proposal_matching_and_machine_scoping_are_precise()
                                 skills_outside: 0,
                                 broken: 0,
                                 instructions: "linked".to_owned(),
+                                instructions_outside: Vec::new(),
                                 hooks_managed: 0,
                                 hooks_outside: vec![
                                     OutsideHookSummary {
@@ -1564,6 +1567,7 @@ async fn remote_hook_pending_proposal_matching_and_machine_scoping_are_precise()
                                 skills_outside: 0,
                                 broken: 0,
                                 instructions: "linked".to_owned(),
+                                instructions_outside: Vec::new(),
                                 hooks_managed: 0,
                                 hooks_outside: vec![OutsideHookSummary {
                                     key: "hook:~/.claude/settings.json#dddd44444444".to_owned(),
@@ -1694,5 +1698,253 @@ async fn remote_hook_pending_proposal_matching_and_machine_scoping_are_precise()
         after
             .contains("aria-label=\"Import /home/demo/.local/bin/agent-signal-guard from laptop\""),
         "laptop's identical hook must remain visible when Mixtape's hook is scoped only to workstation"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn remote_instructions_and_stray_memory_pages_support_import_all_machine_keep_and_signed_out_cta()
+ {
+    use base64::Engine as _;
+    use mixtape_core::distribution::{
+        HarnessReport, OutsideInstructionSummary, OutsideMemorySummary, Report,
+    };
+    use mixtape_core::kernel::HarnessKind;
+    use mixtape_core::proposal::{File as PropFile, Kind as PropKind, NewProposal};
+    use mixtape_web::clients::Build;
+    use tower::ServiceExt;
+
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+    let mut ws_token = String::new();
+
+    let inner = TestHub::builder().origin(ORIGIN).machine("hub").build_with(
+        |writer, _| {
+            let ws = writer.clients.pair("workstation", "demo", None).unwrap();
+            ws_token.clone_from(&ws.token);
+            writer
+                .clients
+                .record(
+                    &ws.id,
+                    Some(Report {
+                        release: Some(1),
+                        at: 1_700_000_000,
+                        harnesses: vec![HarnessReport {
+                            kind: HarnessKind::Codex,
+                            present: true,
+                            skills_from_mixtape: 0,
+                            skills_outside: 0,
+                            broken: 0,
+                            instructions: "separate".to_owned(),
+                            instructions_outside: vec![OutsideInstructionSummary {
+                                key: "instruction:~/.codex/AGENTS.md".to_owned(),
+                                shown: "~/.codex/AGENTS.md".to_owned(),
+                                lines: 2,
+                                bytes: 38,
+                                imports_global: false,
+                                has_secret: false,
+                                blocked: None,
+                            }],
+                            hooks_managed: 0,
+                            hooks_outside: Vec::new(),
+                            agents_from_mixtape: 0,
+                            subagents_outside: Vec::new(),
+                            mcp_from_mixtape: 0,
+                            mcp_servers: Vec::new(),
+                            mcp_by_hand: Vec::new(),
+                            mcp_outside: Vec::new(),
+                        }],
+                        memory_outside: vec![OutsideMemorySummary {
+                            key: "memory:-tmp-remote/notes.md".to_owned(),
+                            project: None,
+                            folder_key: "-tmp-remote".to_owned(),
+                            file: "notes.md".to_owned(),
+                            shown: "~/.claude/projects/-tmp-remote/memory/notes.md".to_owned(),
+                            has_secret: false,
+                            blocked: None,
+                        }],
+                        ..Default::default()
+                    }),
+                    &Build::default(),
+                )
+                .unwrap();
+        },
+        |s| s,
+    );
+    let shop = inner.home.join("Projects/shop");
+    let hub = Hub { inner, shop };
+
+    // Hub-local outside Codex instruction + hub-local stray memory note.
+    let codex_dir = hub.home.join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    fs::write(codex_dir.join("AGENTS.md"), "# Hub Codex\nUse cargo fmt.\n").unwrap();
+
+    let stray_dir = hub.home.join(".claude/projects/-tmp-local/memory");
+    fs::create_dir_all(&stray_dir).unwrap();
+    fs::write(
+        stray_dir.join("MEMORY.md"),
+        "# Local stray\nKeep diffs small.\n",
+    )
+    .unwrap();
+
+    // Stage remote instruction and memory proposals from `workstation`.
+    let stage = |prop: NewProposal| {
+        let app = hub.app.clone();
+        let tok = ws_token.clone();
+        async move {
+            let res = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/proposals")
+                        .header("tailscale-user-login", LOGIN)
+                        .header("authorization", format!("Bearer {tok}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&prop).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::CREATED);
+        }
+    };
+
+    stage(NewProposal {
+        key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        kind: PropKind::Instruction,
+        name: "codex".to_owned(),
+        project: None,
+        base: None,
+        found: "~/.codex/AGENTS.md".to_owned(),
+        files: vec![PropFile {
+            path: "AGENTS.md".to_owned(),
+            content: b64("# Remote Codex\nRun clippy cleanly.\n"),
+            executable: false,
+        }],
+    })
+    .await;
+
+    stage(NewProposal {
+        key: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        kind: PropKind::Note,
+        name: "remote-notes".to_owned(),
+        project: None,
+        base: None,
+        found: "~/.claude/projects/-tmp-remote/memory/notes.md".to_owned(),
+        files: vec![PropFile {
+            path: "remote-notes.md".to_owned(),
+            content: b64("# Remote note\nDeploy on Fridays never.\n"),
+            executable: false,
+        }],
+    })
+    .await;
+
+    // 1. Signed-out views show "Sign in to import" and reject unauthenticated POSTs.
+    let get_signed_out = |uri: &str| {
+        let app = hub.app.clone();
+        let uri = uri.to_owned();
+        async move {
+            let res = app
+                .oneshot(
+                    Request::builder()
+                        .uri(&uri)
+                        .header("tailscale-user-login", LOGIN)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        }
+    };
+    let instr_out = get_signed_out("/instructions").await;
+    assert!(instr_out.contains("Sign in to import"), "{instr_out}");
+    assert!(instr_out.contains("workstation"), "{instr_out}");
+    assert!(
+        !instr_out.contains('`'),
+        "no raw backticks in instructions HTML"
+    );
+
+    let mem_out = get_signed_out("/memory").await;
+    assert!(mem_out.contains("Sign in to import"), "{mem_out}");
+    assert!(mem_out.contains("workstation"), "{mem_out}");
+    assert!(mem_out.contains("MEMORY.md"), "{mem_out}");
+    assert!(!mem_out.contains('`'), "no raw backticks in memory HTML");
+
+    // Unauthenticated POSTs to /import/instructions and /import/stray-note are refused.
+    for path in ["/import/instructions", "/import/stray-note"] {
+        let res = hub
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("tailscale-user-login", LOGIN)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("key=x"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+
+    // 2. Hub-local Leave outside (`instruction:~/.codex/AGENTS.md`) MUST NOT hide workstation's copy.
+    let (status, _, body) = post(
+        &hub,
+        "/import/keep",
+        &[("key", "instruction:~/.codex/AGENTS.md")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+
+    let instr_after_local_keep = get(&hub, "/instructions").await;
+    assert!(
+        instr_after_local_keep.contains("workstation"),
+        "hub-local keep must never cross-hide workstation's outside instruction"
+    );
+
+    // 3. Signed-in Import all on /instructions merges workstation's staged instruction proposal.
+    let (status, _, body) = post(&hub, "/import/instructions", &[("key", "all")]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    let global = fs::read_to_string(hub.knowledge.join("AGENTS.md")).unwrap();
+    assert!(global.contains("Run clippy cleanly."), "{global}");
+    assert!(
+        !global.contains("Use cargo fmt."),
+        "kept local file stays outside"
+    );
+
+    // 4. Signed-in Import one stray note on /memory (`POST /import/stray-note`).
+    let (status, _, body) = post(
+        &hub,
+        "/import/stray-note",
+        &[(
+            "key",
+            "memory:~/.claude/projects/-tmp-local/memory/MEMORY.md",
+        )],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(hub.knowledge.join("memory/tmp-local-memory.md").is_file());
+
+    // 5. Machine-qualified Leave outside on workstation's remote note hides it cleanly.
+    let (status, _, body) = post(
+        &hub,
+        "/import/keep",
+        &[(
+            "key",
+            "memory:workstation:~/.claude/projects/-tmp-remote/memory/notes.md",
+        )],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    let placements = fs::read_to_string(hub.knowledge.join("mixtape/placements.toml")).unwrap();
+    assert!(
+        placements.contains("memory:workstation:~/.claude/projects/-tmp-remote/memory/notes.md"),
+        "{placements}"
     );
 }

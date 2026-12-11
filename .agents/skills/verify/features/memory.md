@@ -12,6 +12,9 @@
 - `POST /memory/{name}/edit`
 - `POST /api/dream/report`
 - `GET /api/dream/status`
+- `GET /api/admin/memory/outside`
+- `POST /api/admin/memory/import`
+- `POST /import/stray-note`
 - `GET /proposals`
 - `POST /proposals/{id}/approve`
 - `POST /proposals/{id}/decline`
@@ -65,8 +68,20 @@
   text and the row goes; the machine reads the outcome from `GET /api/proposals`. Signed
   out: no buttons, "Sign in to bring them in"; a read-only hub has none. A project page
   lists only that project's notes.
+- **Universal outside memory & stray Global import** (`#outside`, `POST /import/stray-note`,
+  `POST /import/notes`, `GET /api/admin/memory/outside`, `POST /api/admin/memory/import`):
+  hub-local registered project notes, hub-local unregistered (`stray_memory`) Claude Code
+  notes (importable directly into Global `memory/<slug>.md`), and paired remote machines'
+  outside notes (`Report::memory_outside`, zero-secret bounded metadata) all surface with
+  calm machine pills, 1-click **Import**, **Import all** (local project + stray + clean
+  staged non-replacing remote note proposals in one commit), machine-qualified
+  **Leave it outside** (`memory:<machine>:<shown>`), collapsible CLI disclosure, and
+  **Sign in to import** when signed out. CLI supports `mxtp memory outside [--machine M]`,
+  `mxtp memory import [name|key|--all] [--machine M] [--dry-run] [--json]`, and
+  `mxtp memory propose [name|key|--all] [--dry-run] [--json]`. Built-in MCP `bring_in`
+  supports clean `stray-note:<folder>/<file>` items and refuses flagged or replacing proposals.
 - `/proposals` lists every kind a machine or agent sent (notes, skills, subagents, hooks,
-  edits). Hook proposals render full hook metadata, unified diff when editing an existing
+  instructions, edits). Hook proposals render full hook metadata, unified diff when editing an existing
   hook, full script + carried files, scanner flags, and passkey-guarded **Approve & Enable**,
   **Approve Paused**, and **Reject** actions (same partial as `/hooks#hook-proposals`). A skill
   whose name Mixtape has, a new-hook proposal colliding with an existing hook, a stale hook

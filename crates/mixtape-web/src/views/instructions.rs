@@ -185,12 +185,35 @@ pub struct InstructionSection {
 /// An agent whose home file is its own, not Global.
 #[derive(Debug)]
 pub struct OwnRow {
+    pub key: String,
     pub icon: &'static str,
     pub agent: &'static str,
+    pub agent_id: &'static str,
     pub shown: String,
     pub note: String,
     pub lines: usize,
     pub href: String,
+}
+
+/// An agent's own home instruction file reported on another paired machine.
+#[derive(Debug, Clone)]
+pub struct RemoteOwnRow {
+    pub machine: String,
+    pub key: String,
+    /// Machine-qualified key recorded in `[keep]` (`instruction:<machine_lower>:<shown>`).
+    pub keep_key: String,
+    pub icon: &'static str,
+    pub agent: &'static str,
+    pub agent_id: &'static str,
+    pub shown: String,
+    pub size_label: String,
+    pub imports_global: bool,
+    /// `new`, `same`, `pending`, or `blocked`.
+    pub state: &'static str,
+    pub note: String,
+    pub has_secret: bool,
+    /// Waiting `Kind::Instruction` proposal id on the hub, when staged.
+    pub proposal_id: String,
 }
 
 /// Claude Code's AGENTS.md option.
@@ -211,6 +234,10 @@ pub struct InstructionsList {
     pub sections: Vec<InstructionSection>,
     pub own_num: String,
     pub own: Vec<OwnRow>,
+    pub remote_own: Vec<RemoteOwnRow>,
+    pub proposals: crate::proposal_review::FromMachines,
+    pub kept: usize,
+    pub importable: usize,
     pub claude: Option<ClaudeOption>,
     pub files: usize,
 }
@@ -857,31 +884,233 @@ fn global_instructions(
     }
 }
 
-/// Agents on this machine whose home file has text of its own.
-fn own_rows(present: &[HarnessKind], facts: &InstructionFacts) -> Vec<OwnRow> {
-    present
-        .iter()
-        .filter_map(|&k| {
-            let home = facts.homes.get(&k)?;
-            let text = home.own_text.as_deref()?;
-            let imports = home
-                .files
-                .values()
-                .any(|f| matches!(f, HomeFile::ImportsGlobal { .. }));
-            Some(OwnRow {
-                icon: crate::assets::agent_mark(k),
-                agent: short(k),
-                shown: home.shown.clone(),
-                note: if imports {
-                    "Imports Global and has text of its own".to_owned()
-                } else {
-                    "Its own text, not Global".to_owned()
-                },
-                lines: lines_of(text),
-                href: format!("/instructions/global/{}/use-global", k.id()),
+/// Agents on this machine whose home file has text of its own (excluding hub-local kept items).
+fn own_rows(
+    present: &[HarnessKind],
+    facts: &InstructionFacts,
+    keep: &mixtape_core::catalog::Keep,
+) -> (Vec<OwnRow>, usize) {
+    let mut rows = Vec::new();
+    let mut kept = 0usize;
+    for &k in present {
+        let Some(home) = facts.homes.get(&k) else {
+            continue;
+        };
+        let Some(text) = home.own_text.as_deref() else {
+            continue;
+        };
+        if keep.keeps(mixtape_core::catalog::KeepKind::Instruction, &home.shown) {
+            kept += 1;
+            continue;
+        }
+        let imports = home
+            .files
+            .values()
+            .any(|f| matches!(f, HomeFile::ImportsGlobal { .. }));
+        rows.push(OwnRow {
+            key: mixtape_core::catalog::Keep::key(
+                mixtape_core::catalog::KeepKind::Instruction,
+                &home.shown,
+            ),
+            icon: crate::assets::agent_mark(k),
+            agent: short(k),
+            agent_id: k.id(),
+            shown: home.shown.clone(),
+            note: if imports {
+                "Imports Global and has text of its own".to_owned()
+            } else {
+                "Its own text, not Global".to_owned()
+            },
+            lines: lines_of(text),
+            href: format!("/instructions/global/{}/use-global", k.id()),
+        });
+    }
+    (rows, kept)
+}
+
+/// Collects remote outside home instruction files reported by paired machines other than
+/// the hub (`HarnessReport::instructions_outside`, plus a fallback for older clients with
+/// `instructions == "separate"`), matched against waiting/approved `Kind::Instruction`
+/// proposals and machine-qualified `[keep]` entries (`instruction:<machine_lower>:<shown>`).
+/// Returns `(rows, kept_count)`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn remote_own_rows(
+    s: &crate::AppState,
+    keep: &mixtape_core::catalog::Keep,
+) -> (Vec<RemoteOwnRow>, usize) {
+    use std::collections::BTreeSet;
+
+    use mixtape_core::catalog::{Keep, KeepKind};
+    use mixtape_core::distribution::OutsideInstructionSummary;
+    use mixtape_core::proposal::{Kind as ProposalKind, State as ProposalStage};
+
+    let Some(w) = &s.writer else {
+        return (Vec::new(), 0);
+    };
+    let clients = w.clients.list();
+    let waiting = crate::proposal_review::waiting_instructions(s);
+    let global_path = s.sources.knowledge.join("AGENTS.md");
+    let global_text = mixtape_fs::safe_path::read_bounded_regular(
+        &global_path,
+        mixtape_fs::outside_instructions::MAX_BYTES,
+    )
+    .ok()
+    .and_then(|b| String::from_utf8(b).ok())
+    .unwrap_or_default();
+
+    let mut rows = Vec::new();
+    let mut kept_count = 0usize;
+    let mut seen: BTreeSet<(String, &'static str, String)> = BTreeSet::new();
+
+    for client in &clients {
+        if client.machine.eq_ignore_ascii_case(&s.hub) {
+            continue;
+        }
+        let Some(report) = client.report.as_ref() else {
+            continue;
+        };
+        let approved_names: BTreeSet<String> = w
+            .proposals
+            .of_client(&client.id)
+            .into_iter()
+            .filter(|st| {
+                st.kind == ProposalKind::Instruction && st.state == ProposalStage::Approved
             })
-        })
-        .collect()
+            .map(|st| st.name)
+            .collect();
+        let machine_lower = client.machine.to_ascii_lowercase();
+        for harness in &report.harnesses {
+            let fallback: Vec<OutsideInstructionSummary> =
+                if harness.instructions_outside.is_empty() && harness.instructions == "separate" {
+                    readers_of(harness.kind)
+                        .and_then(|r| r.home)
+                        .map(|h| {
+                            let shown = format!("~/{}", h.shared);
+                            OutsideInstructionSummary {
+                                key: Keep::key(KeepKind::Instruction, &shown),
+                                shown,
+                                imports_global: false,
+                                lines: 0,
+                                bytes: 0,
+                                has_secret: false,
+                                blocked: None,
+                            }
+                        })
+                        .into_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            for item in harness.instructions_outside.iter().chain(&fallback) {
+                let keep_key =
+                    Keep::remote_key(KeepKind::Instruction, &client.machine, &item.shown);
+                if keep.items.contains(&keep_key) {
+                    kept_count += 1;
+                    continue;
+                }
+                if !seen.insert((machine_lower.clone(), harness.kind.id(), item.shown.clone())) {
+                    continue;
+                }
+                let matched_proposal = waiting
+                    .iter()
+                    .find(|p| p.client_id == client.id && p.proposal.found == item.shown)
+                    .or_else(|| {
+                        waiting.iter().find(|p| {
+                            p.client_id == client.id
+                                && p.proposal.found.is_empty()
+                                && p.proposal.name == harness.kind.id()
+                        })
+                    });
+                if matched_proposal.is_none() && approved_names.contains(harness.kind.id()) {
+                    continue;
+                }
+                let (state, note, proposal_id) = if item.has_secret || item.blocked.is_some() {
+                    let msg = item.blocked.clone().unwrap_or_else(|| {
+                        "Holds what looks like a secret; secrets never go in git. Remove the secret first"
+                            .to_owned()
+                    });
+                    (
+                        "blocked",
+                        format!("{msg}.").replace("..", "."),
+                        String::new(),
+                    )
+                } else if let Some(prop) = matched_proposal {
+                    let incoming = prop
+                        .files()
+                        .ok()
+                        .and_then(|f| f.into_iter().next())
+                        .and_then(|(_, b, _)| String::from_utf8(b).ok());
+                    let already = incoming.as_deref().is_some_and(|own| {
+                        !global_text.is_empty()
+                            && mixtape_harness::instructions::contained(own, &global_text, |_| {
+                                false
+                            })
+                    });
+                    if already {
+                        (
+                            "same",
+                            format!(
+                                "Every line from {} is already in Global AGENTS.md.",
+                                client.machine
+                            ),
+                            String::new(),
+                        )
+                    } else {
+                        (
+                            "new",
+                            format!(
+                                "Staged from {}. Merge adds its text to the end of Global AGENTS.md without overwriting existing lines.",
+                                client.machine
+                            ),
+                            prop.id.clone(),
+                        )
+                    }
+                } else {
+                    (
+                        "pending",
+                        format!(
+                            "Waiting for {} to stage this file on its next check-in.",
+                            client.machine
+                        ),
+                        String::new(),
+                    )
+                };
+                let size_label = if item.bytes > 0 {
+                    format!(
+                        "{} · {} {}",
+                        format_bytes(item.bytes as usize),
+                        item.lines,
+                        if item.lines == 1 { "line" } else { "lines" }
+                    )
+                } else {
+                    String::new()
+                };
+                rows.push(RemoteOwnRow {
+                    machine: client.machine.clone(),
+                    key: item.key.clone(),
+                    keep_key,
+                    icon: crate::assets::agent_mark(harness.kind),
+                    agent: short(harness.kind),
+                    agent_id: harness.kind.id(),
+                    shown: item.shown.clone(),
+                    size_label,
+                    imports_global: item.imports_global,
+                    state,
+                    note,
+                    has_secret: item.has_secret,
+                    proposal_id,
+                });
+            }
+        }
+    }
+    rows.sort_by(|a, b| {
+        (a.machine.to_ascii_lowercase(), a.agent_id, a.shown.as_str()).cmp(&(
+            b.machine.to_ascii_lowercase(),
+            b.agent_id,
+            b.shown.as_str(),
+        ))
+    });
+    (rows, kept_count)
 }
 
 fn claude_option(facts: &InstructionFacts, num: String, back: String) -> ClaudeOption {
@@ -984,12 +1213,13 @@ pub fn instructions(
     }
     let files = sections.iter().map(|s| s.rows.len()).sum();
     let show_global_extras = !matches!(scope, ViewScope::Project(_));
-    let own = if show_global_extras {
-        own_rows(&present, facts)
+    let (own, kept) = if show_global_extras {
+        own_rows(&present, facts, &snap.catalog.placements.keep)
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     let own_num = roman(sections.len());
+    let importable = own.len();
     // Surface Claude's AGENTS.md rule on Global, All, AND Project views whenever Claude Code is present.
     let claude = present.contains(&HarnessKind::ClaudeCode).then(|| {
         claude_option(
@@ -1002,9 +1232,41 @@ pub fn instructions(
         sections,
         own_num,
         own,
+        remote_own: Vec::new(),
+        proposals: crate::proposal_review::FromMachines::default(),
+        kept,
+        importable,
         claude,
         files,
     }
+}
+
+/// Full Instructions page view, attaching remote paired machines' separate home instruction
+/// files and waiting `Kind::Instruction` proposals on Global / All scopes.
+#[must_use]
+pub(crate) fn instructions_page(
+    s: &crate::AppState,
+    snap: &Snapshot,
+    scope: &ViewScope,
+    facts: &InstructionFacts,
+) -> InstructionsList {
+    let mut v = instructions(snap, scope, facts);
+    if !matches!(scope, ViewScope::Project(_)) {
+        let (remote_own, kept_remote) = remote_own_rows(s, &snap.catalog.placements.keep);
+        let remote_importable = remote_own
+            .iter()
+            .filter(|r| r.state == "new" && !r.proposal_id.is_empty())
+            .count();
+        v.proposals = crate::proposal_review::for_instructions(s);
+        v.kept += kept_remote;
+        v.importable += remote_importable;
+        v.remote_own = remote_own;
+        let has_own_section = !v.own.is_empty() || !v.remote_own.is_empty() || v.kept > 0;
+        if let Some(c) = v.claude.as_mut() {
+            c.num = roman(v.sections.len() + usize::from(has_own_section));
+        }
+    }
+    v
 }
 
 #[derive(Debug)]

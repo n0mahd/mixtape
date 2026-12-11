@@ -29,8 +29,9 @@ pub use hooks::{
 };
 pub use instructions::{
     ActionLink, ClaudeOption, InstructionDetail, InstructionRow, InstructionSection,
-    InstructionsList, OwnRow, instruction_detail, instructions,
+    InstructionsList, OwnRow, RemoteOwnRow, instruction_detail, instructions,
 };
+pub(crate) use instructions::{instructions_page, remote_own_rows};
 pub(crate) use machines::ago;
 pub use machines::{
     ClientMessage, ClientNote, HarnessLine, Machine, PairedClient, ReportedLine, T3OverlayTip,

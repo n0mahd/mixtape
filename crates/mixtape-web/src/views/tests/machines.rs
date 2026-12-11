@@ -674,6 +674,7 @@ fn t3_overlay_tip_lists_only_t3_machines_without_overlay_enabled() {
             skills_outside: 0,
             broken: 0,
             instructions: "none".to_owned(),
+            instructions_outside: Vec::new(),
             hooks_managed: 0,
             hooks_outside: Vec::new(),
             agents_from_mixtape: 0,
@@ -772,6 +773,7 @@ fn remote_outside_hooks_route_to_hooks_and_home_never_as_machine_faults() {
             skills_outside: 0,
             broken: 0,
             instructions: "linked".to_owned(),
+            instructions_outside: Vec::new(),
             hooks_managed: 0,
             hooks_outside: vec![
                 OutsideHookSummary {

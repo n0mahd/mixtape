@@ -22,7 +22,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -125,27 +124,41 @@ pub struct InstructionFacts {
     pub claude: ClaudeSetting,
 }
 
-/// A small file's text, refusing links and anything over [`MAX_BYTES`]. `Ok(None)`: missing.
+/// A small file's text, refusing symlinks (target & parent) and anything over [`MAX_BYTES`].
+/// `Ok(None)`: missing.
 fn read_text(path: &Path) -> Result<Option<String>, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-        Ok(m) => m,
-    };
-    if meta.file_type().is_symlink() {
-        return Err("it is a link; Mixtape only changes real files".to_owned());
+    match mixtape_fs::safe_path::read_bounded_regular(path, MAX_BYTES) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| "it isn't valid UTF-8 text".to_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+            Err("it is larger than 1 MB".to_owned())
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("symlink") {
+                Err("it is a link; Mixtape only changes real files".to_owned())
+            } else {
+                Err("it isn't a regular file".to_owned())
+            }
+        }
     }
-    if !meta.is_file() {
-        return Err("it isn't a regular file".to_owned());
+}
+
+/// Like [`read_text`], also verifying no ancestor symlink exists along `anchor..=path`.
+fn read_text_under(anchor: &Path, path: &Path) -> Result<Option<String>, String> {
+    match mixtape_fs::safe_path::check_no_symlinks_along(anchor, path, false) {
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+        Err(e) => {
+            if e.to_string().contains("symlink") {
+                return Err("it is a link; Mixtape only changes real files".to_owned());
+            }
+            return Err("it isn't a regular file".to_owned());
+        }
     }
-    if meta.len() > MAX_BYTES {
-        return Err("it is larger than 1 MB".to_owned());
-    }
-    let mut text = String::new();
-    fs::File::open(path)
-        .and_then(|f| f.take(MAX_BYTES + 1).read_to_string(&mut text))
-        .map_err(|e| e.to_string())?;
-    Ok(Some(text))
+    read_text(path)
 }
 
 fn globals(sources: &Sources) -> Vec<PathBuf> {
@@ -191,7 +204,7 @@ fn home_file(
         };
         return Some((kind, None));
     }
-    let Ok(Some(text)) = read_text(path) else {
+    let Ok(Some(text)) = read_text_under(&sources.home, path) else {
         return Some((HomeFile::Other, None));
     };
     let dir = path.parent().unwrap_or(&sources.home);
@@ -443,7 +456,7 @@ pub(crate) async fn list(
 ) -> PageResult {
     let (snap, facts) = facts(&s, &q.scope).await?;
     let scope = views::resolve_view_scope(&snap, &q.scope);
-    let v = views::instructions(&snap, &scope, &facts);
+    let v = views::instructions_page(&s, &snap, &scope, &facts);
     let mut page = s.page_scoped(
         &headers,
         "/instructions",

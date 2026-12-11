@@ -228,6 +228,54 @@ fn skill_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
         .collect()
 }
 
+fn instruction_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
+    let keep = &snap.catalog.placements.keep;
+    mixtape_fs::outside_instructions::scan(&s.sources.home, &s.sources.knowledge, keep)
+        .into_iter()
+        .filter(|o| !o.kept && !o.already_in_global)
+        .map(|o| {
+            let title = format!(
+                "{} instructions ({}) are outside Mixtape on {hub}",
+                o.kind, o.shown
+            );
+            let href = link(s, "/instructions#outside");
+            let (id, fix, how) = if o.has_secret {
+                (
+                    None,
+                    OWNER,
+                    format!(
+                        "Holds what looks like a secret; secrets never go in git. Remove the secret first: {href}"
+                    ),
+                )
+            } else if let Some(why) = &o.blocked {
+                (None, OWNER, format!("{why}: {href}"))
+            } else {
+                match mixtape_fs::outside_instructions::read_own_text(&o, &s.sources.knowledge) {
+                    Err(why) => (None, OWNER, format!("{why}: {href}")),
+                    Ok(text) => match flag_in(&o.shown, &text) {
+                        Some(why) => (
+                            None,
+                            OWNER,
+                            format!("{why}, so only the owner can merge it on the hub: {href}"),
+                        ),
+                        None => (
+                            Some(format!("instruction:{}", o.kind.id())),
+                            BRING_IN,
+                            "bring_in merges it into Global AGENTS.md so every agent on every machine reads it."
+                                .to_owned(),
+                        ),
+                    },
+                }
+            };
+            let mut v = item(id, "instruction-outside", title, fix, how);
+            v["machine"] = json!(hub);
+            v["agent"] = json!(o.kind.id());
+            v["file"] = json!(o.shown);
+            v
+        })
+        .collect()
+}
+
 fn note_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
     let pending = crate::proposal_review::pending_notes(s);
     let mut out = Vec::new();
@@ -249,24 +297,58 @@ fn note_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
             ));
         }
     }
+    let href = link(s, "/memory#outside");
     for stray in &snap.outside.stray_memory {
-        let remaining = stray.notes.saturating_sub(pending.stray_count(&stray.key));
-        if remaining == 0 {
-            continue;
+        let label = import::stray_name(&stray.key, &s.sources.home);
+        for n in stray.items.iter().filter(|n| {
+            !n.kept && n.state != NoteState::Same && !pending.contains("", &n.file, &stray.shown)
+        }) {
+            let title = format!(
+                "Claude Code note {} ({label}) is outside Mixtape on {hub}",
+                n.file
+            );
+            let (id, fix, how) = if let Some(why) = &n.blocked {
+                (None, OWNER, format!("{why}: {href}"))
+            } else if n.state == NoteState::Differs {
+                (
+                    None,
+                    OWNER,
+                    format!(
+                        "Mixtape already has Global memory/{}.md with different text; the owner compares them: {href}",
+                        n.slug
+                    ),
+                )
+            } else {
+                match mixtape_fs::outside::read_stray_note(&s.sources.home, &stray.key, &n.file) {
+                    Err(why) => (None, OWNER, format!("{why}: {href}")),
+                    Ok(bytes) => match std::str::from_utf8(&bytes) {
+                        Err(_) => (
+                            None,
+                            OWNER,
+                            format!("Not valid UTF-8 text; review on the hub: {href}"),
+                        ),
+                        Ok(text) => match flag_in(&n.shown, text) {
+                            Some(why) => (
+                                None,
+                                OWNER,
+                                format!(
+                                    "{why}, so only the owner can bring it in on the hub: {href}"
+                                ),
+                            ),
+                            None => (
+                                Some(format!("stray-note:{}/{}", stray.key, n.file)),
+                                BRING_IN,
+                                format!("bring_in copies it into Global memory/{}.md.", n.slug),
+                            ),
+                        },
+                    },
+                }
+            };
+            let mut v = item(id, "note-outside", title, fix, how);
+            v["machine"] = json!(hub);
+            v["file"] = json!(n.shown);
+            out.push(v);
         }
-        out.push(item(
-            None,
-            "notes-unknown-project",
-            format!(
-                "{remaining} Claude Code notes in ~/.claude/projects/{} on {hub} belong to a repo Mixtape doesn't know",
-                stray.key
-            ),
-            OWNER,
-            format!(
-                "Register the repo as a project on the hub, then its notes can come in: {}",
-                link(s, "/memory")
-            ),
-        ));
     }
     out
 }
@@ -375,19 +457,21 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
         .into_iter()
         .map(|p| {
             let id = p["id"].as_str().unwrap_or_default().to_owned();
-            let is_hook = p["kind"].as_str() == Some("hook");
-            let is_subagent = p["kind"].as_str() == Some("subagent");
+            let kind = p["kind"].as_str().unwrap_or("item");
+            let is_hook = kind == "hook";
+            let is_subagent = kind == "subagent";
+            let is_edit = kind == "edit";
+            let replaces = p["replaces"].as_bool().unwrap_or(false);
             let flagged = p["flags"].as_array().is_some_and(|f| !f.is_empty());
             let blocked = p["blocked"].as_str().filter(|b| !b.is_empty());
             let title = format!(
-                "{} {} from {}, waiting to come into Mixtape",
-                p["kind"].as_str().unwrap_or("item"),
+                "{kind} {} from {}, waiting to come into Mixtape",
                 p["title"].as_str().unwrap_or_default(),
                 p["machine"].as_str().unwrap_or("a machine"),
             );
-            let mut v = match (blocked, is_hook, is_subagent, flagged) {
-                (Some(why), _, _, _) => item(None, "proposal", title, OWNER, why.to_owned()),
-                (None, true, _, _) => item(
+            let mut v = match (blocked, is_hook, is_subagent, is_edit || replaces, flagged) {
+                (Some(why), _, _, _, _) => item(None, "proposal", title, OWNER, why.to_owned()),
+                (None, true, _, _, _) => item(
                     None,
                     "proposal",
                     title,
@@ -397,7 +481,7 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
                         link(s, "/hooks#hook-proposals")
                     ),
                 ),
-                (None, false, true, _) => item(
+                (None, false, true, _, _) => item(
                     None,
                     "proposal",
                     title,
@@ -407,7 +491,17 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
                         link(s, "/subagents#subagent-proposals")
                     ),
                 ),
-                (None, false, false, true) => item(
+                (None, false, false, true, _) => item(
+                    None,
+                    "proposal",
+                    title,
+                    OWNER,
+                    format!(
+                        "It replaces an existing item in Mixtape, so only the owner can approve it on the hub: {}",
+                        link(s, "/")
+                    ),
+                ),
+                (None, false, false, false, true) => item(
                     None,
                     "proposal",
                     title,
@@ -417,12 +511,16 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
                         link(s, "/")
                     ),
                 ),
-                (None, false, false, false) => item(
+                (None, false, false, false, false) => item(
                     Some(format!("proposal:{id}")),
                     "proposal",
                     title,
                     BRING_IN,
-                    "bring_in brings it into Mixtape.".to_owned(),
+                    if kind == "instruction" {
+                        "bring_in merges it into Global AGENTS.md.".to_owned()
+                    } else {
+                        "bring_in brings it into Mixtape.".to_owned()
+                    },
                 ),
             };
             v["machine"] = p["machine"].clone();
@@ -556,6 +654,7 @@ pub(crate) async fn list_review_items(s: &AppState) -> ToolOutcome {
     items.extend(mcp_items(s, &snap, &hub));
     items.extend(skill_items(s, &snap, &hub));
     items.extend(hook_items(s, &snap, &hub));
+    items.extend(instruction_items(s, &snap, &hub));
     items.extend(note_items(s, &snap, &hub));
     items.extend(subagent_items(s, &hub));
     items.extend(proposal_items(s));
@@ -610,6 +709,7 @@ fn flag_in_plan(plan: &Plan) -> Option<String> {
         Write::File { rel, bytes } | Write::FileMode { rel, bytes, .. } => {
             flag_in(rel, std::str::from_utf8(bytes).ok()?)
         }
+        Write::AppendInstruction { source_label, text } => flag_in(source_label, text),
         _ => None,
     })
 }
@@ -689,6 +789,7 @@ fn plan_hook_script(
 }
 
 /// Plans item `id` against a fresh scan, or says why it stays.
+#[allow(clippy::too_many_lines)]
 fn plan_item(
     s: &AppState,
     snap: &views::Snapshot,
@@ -711,12 +812,80 @@ fn plan_item(
     };
     match kind {
         "skill" => knowledge(import::plan_bring_skills(s, snap, Some(rest))?.map(|(p, _)| p)),
+        "instruction" => {
+            let keep = &snap.catalog.placements.keep;
+            let found =
+                mixtape_fs::outside_instructions::scan(&s.sources.home, &s.sources.knowledge, keep)
+                    .into_iter()
+                    .find(|o| {
+                        !o.kept
+                            && !o.already_in_global
+                            && o.blocked.is_none()
+                            && !o.has_secret
+                            && (o.kind.id() == rest || o.key == rest)
+                    })
+                    .ok_or_else(gone)?;
+            let text =
+                mixtape_fs::outside_instructions::read_own_text(&found, &s.sources.knowledge)?;
+            let plan = import::knowledge(
+                s,
+                vec![Write::AppendInstruction {
+                    source_label: found.shown,
+                    text,
+                }],
+                format!("Merge {}'s instructions into Global AGENTS.md", found.kind),
+            );
+            knowledge(Some(plan))
+        }
         "note" => knowledge(import::plan_bring_notes(
             s,
             snap,
             &Scope::Global,
             Some(rest),
         )?),
+        "stray-note" => {
+            let (folder_key, file) = rest.split_once('/').ok_or_else(gone)?;
+            let (group, note) = snap
+                .outside
+                .stray_memory
+                .iter()
+                .find_map(|g| {
+                    if g.key != folder_key {
+                        return None;
+                    }
+                    g.items
+                        .iter()
+                        .find(|n| {
+                            n.file == file
+                                && !n.kept
+                                && n.blocked.is_none()
+                                && n.state == NoteState::New
+                        })
+                        .map(|n| (g, n))
+                })
+                .ok_or_else(gone)?;
+            let rel = format!("memory/{}.md", note.slug);
+            if std::fs::symlink_metadata(s.sources.knowledge.join(&rel)).is_ok() {
+                return Err(format!(
+                    "Mixtape already has Global {rel}; the owner compares them on the hub."
+                ));
+            }
+            let bytes =
+                mixtape_fs::outside::read_stray_note(&s.sources.home, &group.key, &note.file)?;
+            if std::str::from_utf8(&bytes).is_err() {
+                return Err("That note isn't valid UTF-8 text.".to_owned());
+            }
+            let label = import::stray_name(&group.key, &s.sources.home);
+            let plan = import::knowledge(
+                s,
+                vec![Write::File { rel, bytes }],
+                format!(
+                    "Bring Claude Code's note {} ({label}) into Global memory",
+                    note.file
+                ),
+            );
+            knowledge(Some(plan))
+        }
         "hook" => {
             let machine = s.this_machine();
             let outside_hook = snap
@@ -852,11 +1021,18 @@ async fn commit_knowledge(
     let mut writes: Vec<Write> = Vec::new();
     let mut ids = Vec::new();
     for (id, plan) in items {
-        if plan
-            .writes
-            .iter()
-            .any(|w| writes.iter().any(|x| x.rel() == w.rel()))
-        {
+        if plan.writes.iter().any(|w| {
+            writes.iter().any(|x| {
+                x.rel() == w.rel()
+                    && !matches!(
+                        (x, w),
+                        (
+                            Write::AppendInstruction { .. },
+                            Write::AppendInstruction { .. }
+                        )
+                    )
+            })
+        }) {
             t.leave(
                 &id,
                 "Another item in this call writes the same place; bring it in on its own.",

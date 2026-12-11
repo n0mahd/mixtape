@@ -870,7 +870,9 @@ fn catalog_routes() -> Router<AppState> {
         .route("/import/skill/theirs", post(import::take_theirs))
         .route("/import/skills", post(import::bring_all_skills))
         .route("/import/note", post(import::bring_note))
+        .route("/import/stray-note", post(import::bring_stray_note))
         .route("/import/notes", post(import::bring_all_notes))
+        .route("/import/instructions", post(import::bring_all_instructions))
         .route("/import/hook", post(import::bring_hook))
         .route("/import/remote-hook", post(import::bring_remote_hook))
         .route("/import/hooks", post(import::bring_all_hooks))
@@ -2153,7 +2155,7 @@ async fn memory(
     page.totals = views::plural(v.total, "note", "notes");
     q.apply(&mut page, &s);
     let pending = proposal_review::pending_notes(&s);
-    let outside = import::memory_outside(&snap, &scope, &s.sources.home, &pending);
+    let outside = import::memory_outside_page(&s, &snap, &scope, &pending);
     let from = proposal_review::for_memory(&s, &scope);
     let dream_cfg = dream::read_config(&s.sources.knowledge);
     let clients = s

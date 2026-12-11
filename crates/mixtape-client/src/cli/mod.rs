@@ -55,8 +55,17 @@ pub const USAGE: &str = "\
   mxtp instructions set [global | <project>] --file <path|-> [--claude]
   mxtp instructions agents <global | <project>> [file] [--on <agent>...] [--off <agent>...] [--clear <agent>...]
   mxtp instructions claude-mode <when-no-claude-md|alongside|never>
+  mxtp instructions outside [--machine M] [--json]
+                                                  outside instruction files across hub and paired machines
+  mxtp instructions import [agent|key | --all] [--machine M] [--dry-run] [--json]
+                                                  merge outside instruction files into Global AGENTS.md
+  mxtp instructions propose [agent|key | --all] [--dry-run] [--json]
+                                                  list or stage local outside instruction files as hub proposals
   mxtp memory list [--json] | show <name> [--json] | set <name> --file <path|->
-  mxtp memory import [name | --all] | remove <name>
+  mxtp memory outside [--machine M] [--json]    outside memory notes across hub and paired machines
+  mxtp memory import [name|key | --all] [--machine M] [--dry-run] [--json] | remove <name>
+  mxtp memory propose [name|key | --all] [--dry-run] [--json]
+                                                  list or stage local outside memory notes as hub proposals
   mxtp hooks list [--json] | show <name> [--project P] [--json]
   mxtp hooks enable <name> [--project P] | disable <name> [--project P]
   mxtp hooks remove <name> [--project P] | import [key | --all] [--allow-tool] [--json]
@@ -259,6 +268,12 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
         ("instructions", "list" | "") => instructions_list(io, &a),
         ("instructions", "show") => instructions_show(io, &a),
         ("instructions", "set") => instructions_set(io, &a),
+        ("instructions", "outside") => instructions_outside(io, &a),
+        ("instructions", "import") => instructions_import(io, &a),
+        ("instructions", "propose") => Err(
+            "`mxtp instructions propose` runs locally against this paired machine's config (client.toml)."
+                .to_owned(),
+        ),
         ("instructions", "claude-mode" | "claude-reads-agents-md") => {
             let body = json!({ "value": need(&a, 1, "choice")? });
             change(
@@ -272,7 +287,12 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
         ("memory", "list" | "") => memory_list(io, &a),
         ("memory", "show") => memory_show(io, &a),
         ("memory", "set") => memory_set(io, &a),
-        ("memory", "import") => import(io, &a, "memory"),
+        ("memory", "outside") => memory_outside(io, &a),
+        ("memory", "import") => memory_import(io, &a),
+        ("memory", "propose") => Err(
+            "`mxtp memory propose` runs locally against this paired machine's config (client.toml)."
+                .to_owned(),
+        ),
         ("memory", "remove") => {
             a.only(&[])?;
             let name = seg(need(&a, 1, "note")?, "note")?;
@@ -1094,6 +1114,239 @@ fn instructions_agents(io: &mut dyn Io, raw: &[&str]) -> Result<ExitCode, String
         &format!("/api/admin/instructions/{scope}/{file}/agents"),
         Some(&body),
     )
+}
+
+fn render_outside_instructions(io: &mut dyn Io, v: &Value) {
+    let rows = arr(v, "instructions");
+    if rows.is_empty() {
+        io.say("No outside instruction files found.");
+        return;
+    }
+    for item in rows {
+        let state = text(item, "state");
+        let tag = if is_true(item, "has_secret") {
+            "holds secret".to_owned()
+        } else if is_true(item, "importable") {
+            "importable".to_owned()
+        } else {
+            let blocked = text(item, "blocked");
+            if !blocked.is_empty() {
+                format!("blocked: {blocked}")
+            } else if !state.is_empty() {
+                state.to_owned()
+            } else {
+                "pending".to_owned()
+            }
+        };
+        io.say(&format!(
+            "{}  ({})  {}  [{tag}]",
+            text(item, "agent"),
+            text(item, "machine"),
+            text(item, "shown"),
+        ));
+    }
+}
+
+fn instructions_outside(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
+    a.only(&["--machine"])?;
+    let path = match a.value("--machine") {
+        Some(m) => format!("/api/admin/instructions/outside?machine={}", pct_encode(m)),
+        None => "/api/admin/instructions/outside".to_owned(),
+    };
+    get_render(io, a, &path, render_outside_instructions)
+}
+
+/// `instructions import [agent|key | --all] [--machine M] [--dry-run] [--json]`.
+fn instructions_import(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
+    a.only(&["--all", "--dry-run", "--machine"])?;
+    let name = a.word(1);
+    let all = a.flag("--all");
+    if name.is_some() && all {
+        return Err("name one instruction file to import, or --all, not both".to_owned());
+    }
+    if name.is_none() && !all {
+        let path = match a.value("--machine") {
+            Some(m) => format!("/api/admin/instructions/outside?machine={}", pct_encode(m)),
+            None => "/api/admin/instructions/outside".to_owned(),
+        };
+        return get_render(io, a, &path, render_outside_instructions);
+    }
+    let mut body = json!({});
+    if let Some(n) = name {
+        body["name"] = json!(n);
+    }
+    if a.flag("--dry-run") {
+        body["dry_run"] = json!(true);
+    }
+    if let Some(m) = a.value("--machine") {
+        body["machine"] = json!(m);
+    }
+    let v = io.call("POST", "/api/admin/instructions/import", Some(&body))?;
+    if a.json() {
+        io.say(&serde_json::to_string_pretty(&v).unwrap_or_default());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if is_true(&v, "dry_run") {
+        let items = arr(&v, "would_import");
+        if items.is_empty() {
+            io.say("Nothing would be imported.");
+        } else {
+            for item in items {
+                io.say(&format!(
+                    "Would merge {} ({}) into Global AGENTS.md",
+                    text(item, "shown"),
+                    text(item, "machine")
+                ));
+            }
+        }
+        for skip in arr(&v, "skipped") {
+            io.say(&format!(
+                "Skipped {}: {}",
+                text(skip, "shown"),
+                text(skip, "reason")
+            ));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let imported = arr(&v, "imported");
+    for item in imported {
+        io.say(&format!(
+            "Merged {} ({}) into Global AGENTS.md.",
+            text(item, "shown"),
+            text(item, "machine")
+        ));
+    }
+    for skip in arr(&v, "skipped") {
+        io.say(&format!(
+            "Skipped {}: {}",
+            text(skip, "shown"),
+            text(skip, "reason")
+        ));
+    }
+    if imported.is_empty() {
+        io.say("No outside instruction files were merged.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    done(io, a, &v, "Saved.")
+}
+
+fn render_outside_memory(io: &mut dyn Io, v: &Value) {
+    let rows = arr(v, "notes");
+    if rows.is_empty() {
+        io.say("No outside memory notes found.");
+        return;
+    }
+    for item in rows {
+        let state = text(item, "state");
+        let tag = if is_true(item, "has_secret") {
+            "holds secret".to_owned()
+        } else if is_true(item, "importable") {
+            "importable".to_owned()
+        } else {
+            let blocked = text(item, "blocked");
+            if !blocked.is_empty() {
+                format!("blocked: {blocked}")
+            } else if !state.is_empty() {
+                state.to_owned()
+            } else {
+                "pending".to_owned()
+            }
+        };
+        let scope = text(item, "scope");
+        let scope_display = if scope.is_empty() { "global" } else { scope };
+        io.say(&format!(
+            "{}  ({} · {scope_display})  {}  [{tag}]",
+            text(item, "file"),
+            text(item, "machine"),
+            text(item, "shown"),
+        ));
+    }
+}
+
+fn memory_outside(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
+    a.only(&["--machine"])?;
+    let path = match a.value("--machine") {
+        Some(m) => format!("/api/admin/memory/outside?machine={}", pct_encode(m)),
+        None => "/api/admin/memory/outside".to_owned(),
+    };
+    get_render(io, a, &path, render_outside_memory)
+}
+
+/// `memory import [name|key | --all] [--machine M] [--dry-run] [--json]`.
+fn memory_import(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
+    a.only(&["--all", "--dry-run", "--machine"])?;
+    let name = a.word(1);
+    let all = a.flag("--all");
+    if name.is_some() && all {
+        return Err("name one note to import, or --all, not both".to_owned());
+    }
+    if name.is_none() && !all {
+        let path = match a.value("--machine") {
+            Some(m) => format!("/api/admin/memory/outside?machine={}", pct_encode(m)),
+            None => "/api/admin/memory/outside".to_owned(),
+        };
+        return get_render(io, a, &path, render_outside_memory);
+    }
+    let mut body = json!({});
+    if let Some(n) = name {
+        body["name"] = json!(n);
+    }
+    if a.flag("--dry-run") {
+        body["dry_run"] = json!(true);
+    }
+    if let Some(m) = a.value("--machine") {
+        body["machine"] = json!(m);
+    }
+    let v = io.call("POST", "/api/admin/memory/import", Some(&body))?;
+    if a.json() {
+        io.say(&serde_json::to_string_pretty(&v).unwrap_or_default());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if is_true(&v, "dry_run") {
+        let items = arr(&v, "would_import");
+        if items.is_empty() {
+            io.say("Nothing would be imported.");
+        } else {
+            for item in items {
+                io.say(&format!(
+                    "Would import {} ({})",
+                    text(item, "file"),
+                    text(item, "machine")
+                ));
+            }
+        }
+        for skip in arr(&v, "skipped") {
+            io.say(&format!(
+                "Skipped {}: {}",
+                text(skip, "file"),
+                text(skip, "reason")
+            ));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let imported = arr(&v, "imported");
+    for item in imported {
+        io.say(&format!(
+            "Imported {} ({}).",
+            text(item, "file"),
+            text(item, "machine")
+        ));
+    }
+    for skip in arr(&v, "skipped") {
+        io.say(&format!(
+            "Skipped {}: {}",
+            text(skip, "file"),
+            text(skip, "reason")
+        ));
+    }
+    if imported.is_empty() {
+        if v.get("changed").and_then(Value::as_bool) == Some(true) {
+            return done(io, a, &v, "Saved.");
+        }
+        io.say("No outside memory notes were imported.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    done(io, a, &v, "Saved.")
 }
 
 fn memory_list(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
@@ -2495,6 +2748,136 @@ mod tests {
         // Combining name + --all is refused before any network call.
         let mut g = Fake::default();
         assert!(run(&mut g, "subagents", &["import", "codex-helper", "--all"]).is_err());
+        assert_eq!(g.calls.len(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn instructions_and_memory_outside_and_import_commands() {
+        let instr_outside = json!({
+            "count": 2,
+            "instructions": [
+                {
+                    "agent": "codex",
+                    "machine": "laptop",
+                    "shown": "~/.codex/AGENTS.md",
+                    "importable": true,
+                    "has_secret": false,
+                    "state": "new"
+                },
+                {
+                    "agent": "gemini",
+                    "machine": "laptop",
+                    "shown": "~/.gemini/GEMINI.md",
+                    "importable": false,
+                    "has_secret": true,
+                    "state": "blocked"
+                }
+            ]
+        });
+        let f = calls(
+            "instructions",
+            &["outside", "--machine", "laptop"],
+            vec![instr_outside.clone()],
+        );
+        assert_eq!(
+            f.calls,
+            [(
+                "GET".to_owned(),
+                "/api/admin/instructions/outside?machine=laptop".to_owned(),
+                None
+            )]
+        );
+        assert!(f.said[0].contains("codex") && f.said[0].contains("[importable]"));
+        assert!(f.said[1].contains("gemini") && f.said[1].contains("[holds secret]"));
+
+        // `instructions import` without target lists outside files.
+        let f = calls("instructions", &["import"], vec![instr_outside]);
+        assert_eq!(
+            f.calls,
+            [(
+                "GET".to_owned(),
+                "/api/admin/instructions/outside".to_owned(),
+                None
+            )]
+        );
+
+        // `instructions import codex --machine laptop --dry-run`.
+        let f = calls(
+            "instructions",
+            &["import", "codex", "--machine", "laptop", "--dry-run"],
+            vec![json!({
+                "dry_run": true,
+                "would_import": [{ "agent": "codex", "shown": "~/.codex/AGENTS.md", "machine": "laptop" }],
+                "skipped": []
+            })],
+        );
+        assert_eq!(
+            f.calls,
+            [(
+                "POST".to_owned(),
+                "/api/admin/instructions/import".to_owned(),
+                Some(json!({
+                    "name": "codex",
+                    "machine": "laptop",
+                    "dry_run": true
+                }))
+            )]
+        );
+        assert!(f.said[0].contains("Would merge ~/.codex/AGENTS.md (laptop)"));
+
+        // `memory outside --machine laptop`.
+        let mem_outside = json!({
+            "count": 1,
+            "notes": [{
+                "file": "MEMORY.md",
+                "machine": "laptop",
+                "scope": "global",
+                "shown": "~/.claude/projects/-tmp-a/memory/MEMORY.md",
+                "importable": true,
+                "has_secret": false,
+                "state": "new"
+            }]
+        });
+        let f = calls(
+            "memory",
+            &["outside", "--machine", "laptop"],
+            vec![mem_outside.clone()],
+        );
+        assert_eq!(
+            f.calls,
+            [(
+                "GET".to_owned(),
+                "/api/admin/memory/outside?machine=laptop".to_owned(),
+                None
+            )]
+        );
+        assert!(f.said[0].contains("MEMORY.md") && f.said[0].contains("[importable]"));
+
+        // `memory import --all --dry-run`.
+        let f = calls(
+            "memory",
+            &["import", "--all", "--dry-run"],
+            vec![json!({
+                "dry_run": true,
+                "would_import": [{ "file": "MEMORY.md", "machine": "laptop" }],
+                "skipped": []
+            })],
+        );
+        assert_eq!(
+            f.calls,
+            [(
+                "POST".to_owned(),
+                "/api/admin/memory/import".to_owned(),
+                Some(json!({ "dry_run": true }))
+            )]
+        );
+        assert!(f.said[0].contains("Would import MEMORY.md (laptop)"));
+
+        // Combining name + --all is refused before any network call.
+        let mut g = Fake::default();
+        assert!(run(&mut g, "instructions", &["import", "codex", "--all"]).is_err());
+        assert!(run(&mut g, "memory", &["import", "MEMORY.md", "--all"]).is_err());
         assert_eq!(g.calls.len(), 0);
     }
 }

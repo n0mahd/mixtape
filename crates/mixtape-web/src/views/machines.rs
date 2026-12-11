@@ -209,6 +209,7 @@ pub fn classify_client_message(text: &str) -> ClientMessage {
         && text.ends_with(", which Mixtape doesn't manage, so it was left alone");
     let own_folder = text.contains(" is your own folder or file, so Mixtape didn't link ");
     let unmanaged_file = text.ends_with(" isn't a file Mixtape made, so it was left alone");
+    let own_instructions = text.contains(" has text that isn't in the global instructions");
     let mcp_notice = (text.starts_with("MCP server ")
         && (text.contains(" is set up by hand in ")
             || text.contains(" isn't set up on this machine")
@@ -222,6 +223,7 @@ pub fn classify_client_message(text: &str) -> ClientMessage {
         || unmanaged_link
         || own_folder
         || unmanaged_file
+        || own_instructions
         || mcp_notice
     {
         return ClientMessage::NotAFault;

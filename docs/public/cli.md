@@ -85,7 +85,12 @@ mxtp instructions set [global | <project>] --file <path|-> [--claude]
 mxtp instructions agents <global | <project>> [file] [--on <agent>...] [--off <agent>...] [--clear <agent>...]
 mxtp instructions claude-mode <when-no-claude-md|alongside|never>
 mxtp instructions claude-reads-agents-md <when-no-claude-md|alongside|never>
+mxtp instructions outside [--machine M] [--json]
+mxtp instructions import [agent|key | --all] [--machine M] [--dry-run] [--json]
+mxtp instructions propose [agent|key | --all] [--dry-run] [--json]
 ```
+
+`mxtp instructions outside` (and `mxtp instructions import` without a target) lists zero-secret outside agent home instruction files across the hub and paired machines. Pass an agent/key or `--all` (with optional `--machine M` or `--dry-run`) to merge clean local files and staged remote proposals into Global `AGENTS.md` in one commit. `mxtp instructions propose` runs locally on any paired machine using `client.toml` to list or stage local outside instruction files as `Kind::Instruction` proposals while refreshing the machine's full report.
 
 ### Memory (`mxtp memory`)
 
@@ -93,9 +98,13 @@ mxtp instructions claude-reads-agents-md <when-no-claude-md|alongside|never>
 mxtp memory list [--json]
 mxtp memory show <name> [--json]
 mxtp memory set <name> --file <path|->
-mxtp memory import [name | --all]
+mxtp memory outside [--machine M] [--json]
+mxtp memory import [name|key | --all] [--machine M] [--dry-run] [--json]
+mxtp memory propose [name|key | --all] [--dry-run] [--json]
 mxtp memory remove <name>
 ```
+
+`mxtp memory outside` (and `mxtp memory import` without a target) lists zero-secret outside Claude Code memory notes across the hub (registered projects and unregistered Global stray folders) and paired machines. Pass a name/key or `--all` (with optional `--machine M` or `--dry-run`) to import clean local notes and staged non-replacing remote proposals in one commit. `mxtp memory propose` runs locally on any paired machine using `client.toml` to list or stage local project and stray memory notes as `Kind::Note` proposals while refreshing the machine's full report.
 
 ### Hooks (`mxtp hooks`)
 
