@@ -307,6 +307,10 @@ pub struct Plan {
     pub switches: Vec<SwitchIntent>,
     /// Worth saying, but not a problem.
     pub notes: Vec<String>,
+    /// Standing non-fault notices (such as skipped local instruction bridges) that repeat
+    /// on every pass while unchanged: shown in `--dry-run` and once on real passes, never
+    /// triggering idle-pass output or `/machines` faults.
+    pub standing_notes: Vec<String>,
     /// What runs that stopped part-way left in the folders this plan looked in: temp files
     /// and folders moved aside before their swap ([`crate::fsx::temp_of`]).
     pub leftovers: BTreeSet<PathBuf>,

@@ -453,15 +453,268 @@ fn project_instruction_bridges_sync_cleanly_and_never_fault_on_existing_files() 
         p_skip.conflicts
     );
     assert!(
+        p_skip.notes.is_empty(),
+        "standing skipped-bridge notices must not go into plan.notes: {:?}",
+        p_skip.notes
+    );
+    assert!(
         p_skip
-            .notes
+            .standing_notes
             .iter()
             .any(|n| n.contains("already exists, so Mixtape skipped the local instruction bridge")),
         "{:?}",
-        p_skip.notes
+        p_skip.standing_notes
     );
     assert_eq!(
         fs::read_to_string(project.join("AGENTS.md")).unwrap(),
         "# User authored\n"
+    );
+}
+
+#[test]
+fn skipped_existing_bridge_produces_zero_stdout_lines_on_second_idle_pass() {
+    let key = common::Key::new(1, "Laptop");
+    let mut w = common::World::with(
+        &key,
+        &[(
+            "mixtape/placements.toml",
+            "[instructions.project.shop.\"CLAUDE.md\"]\nbridge = [\"codex\"]\n",
+        )],
+    );
+    let shop = w.home().join("Projects/shop");
+    fs::create_dir_all(&shop).unwrap();
+    fs::write(shop.join("CLAUDE.md"), "# Shop Claude\n").unwrap();
+    common::check_in(&shop);
+    fs::write(shop.join("AGENTS.md"), "# User authored AGENTS\n").unwrap();
+    common::git(
+        &shop,
+        &["remote", "add", "origin", "https://example.test/shop.git"],
+    );
+    w.projects.push(mixtape_core::release::ProjectRef {
+        name: mixtape_core::kernel::Slug::new("shop").unwrap(),
+        remote: "https://example.test/shop.git".to_owned(),
+    });
+    // Point memory_store at a checkout whose origin matches knowledge so memory doesn't emit a standing note.
+    let knowledge_remote = w.root.join("remotes/knowledge");
+    common::git(
+        &knowledge_remote,
+        &[
+            "remote",
+            "add",
+            "origin",
+            knowledge_remote.to_str().unwrap(),
+        ],
+    );
+    w.config.memory_store = Some(knowledge_remote.to_string_lossy().into_owned());
+
+    let release = common::signed(&w.manifest(1, &[&key]), &key);
+    let first = w.run(&release, false);
+    assert!(!first.failed, "{:?}", first.problems);
+    assert!(
+        first
+            .lines
+            .iter()
+            .any(|l| l.contains("already exists, so Mixtape skipped the local instruction bridge")),
+        "first pass announces the skipped bridge once: {:?}",
+        first.lines
+    );
+    assert!(
+        !first.problems.iter().any(|p| p.contains("AGENTS.md")),
+        "skipped bridge must not become a machine fault: {:?}",
+        first.problems
+    );
+
+    // 2nd idle pass: ZERO stdout lines, changed is None, and zero disk writes!
+    let before = common::snapshot(w.home());
+    let second = w.run(&release, false);
+    assert!(!second.failed, "{:?}", second.problems);
+    assert!(
+        second.lines.is_empty(),
+        "second idle pass with skipped_existing bridge must print nothing: {:?}",
+        second.lines
+    );
+    assert_eq!(second.changed, None, "idle pass must not mark changed");
+    assert_eq!(
+        common::snapshot(w.home()),
+        before,
+        "idle pass must write nothing"
+    );
+
+    // Dry run still surfaces the standing skipped-bridge notice!
+    let dry = w.run(&release, true);
+    assert!(
+        dry.lines
+            .iter()
+            .any(|l| l.contains("already exists, so Mixtape skipped the local instruction bridge")),
+        "dry run should still show skipped bridge notice: {:?}",
+        dry.lines
+    );
+}
+
+#[test]
+fn worktree_foreign_symlink_does_not_loop_bridge_sync() {
+    let h = Machine::new("# Global\n", &[".claude", ".codex"]);
+    let main_repo = h.home.join("Projects/shop");
+    let wt_parent = h.home.join("Worktrees");
+    fs::create_dir_all(&wt_parent).unwrap();
+    let wt_repo = wt_parent.join("shop-wt");
+    fs::create_dir_all(&main_repo).unwrap();
+    fs::write(main_repo.join("CLAUDE.md"), "# Shop Claude\n").unwrap();
+    fs::write(main_repo.join("README.md"), "# Readme\n").unwrap();
+    common::check_in(&main_repo);
+    common::git(
+        &main_repo,
+        &["remote", "add", "origin", "https://example.test/shop.git"],
+    );
+    common::git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt",
+            wt_repo.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+
+    // Put /AGENTS.md in the shared exclude block (as if another worktree bridged it), and
+    // replace AGENTS.md with a user-owned foreign symlink -> README.md.
+    fs::write(
+        main_repo.join(".git/info/exclude"),
+        "# mixtape:instruction-bridges:start\n/AGENTS.md\n# mixtape:instruction-bridges:end\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("README.md", main_repo.join("AGENTS.md")).unwrap();
+    std::os::unix::fs::symlink("README.md", wt_repo.join("AGENTS.md")).unwrap();
+
+    fs::create_dir_all(h.knowledge.join("mixtape")).unwrap();
+    fs::write(
+        h.knowledge.join("mixtape/placements.toml"),
+        "[instructions.project.shop.\"CLAUDE.md\"]\nbridge = [\"codex\"]\n",
+    )
+    .unwrap();
+    let (mut checkouts, _) = mixtape_client::checkout::find(
+        &[h.home.join("Projects")],
+        &[mixtape_core::release::ProjectRef {
+            name: mixtape_core::kernel::Slug::new("shop").unwrap(),
+            remote: "https://example.test/shop.git".to_owned(),
+        }],
+    );
+    assert_eq!(checkouts.len(), 1);
+    checkouts.push(mixtape_client::checkout::Checkout {
+        project: mixtape_core::kernel::Slug::new("shop").unwrap(),
+        root: wt_repo.clone(),
+        tracked: Ok(mixtape_client::checkout::Tracked::default()),
+    });
+    let machine = plan::Machine {
+        checkouts,
+        ..plan::Machine::default()
+    };
+    let d = h.desired();
+    let p = plan::plan_machine(
+        &h.home,
+        &d,
+        &[h.knowledge.parent().unwrap().to_path_buf()],
+        &machine,
+    );
+    assert!(
+        !p.actions
+            .iter()
+            .any(|a| matches!(a, plan::Action::SyncInstructionBridges { .. })),
+        "foreign symlink in linked worktree must not loop SyncInstructionBridges: {:?}",
+        p.actions
+    );
+    assert_eq!(
+        link_target(&main_repo.join("AGENTS.md")),
+        Some(PathBuf::from("README.md"))
+    );
+    assert_eq!(
+        link_target(&wt_repo.join("AGENTS.md")),
+        Some(PathBuf::from("README.md"))
+    );
+}
+
+#[test]
+fn regular_bridge_self_heals_missing_exclude_block() {
+    let h = Machine::new("# Global\n", &[".claude", ".codex"]);
+    let blog_parent = h.home.join("Projects2");
+    let repo2 = blog_parent.join("blog");
+    fs::create_dir_all(&repo2).unwrap();
+    fs::write(repo2.join("AGENTS.md"), "# Blog\n").unwrap();
+    common::check_in(&repo2);
+    common::git(
+        &repo2,
+        &["remote", "add", "origin", "https://example.test/blog.git"],
+    );
+    fs::write(
+        repo2.join("CLAUDE.md"),
+        mixtape_fs::instruction_links::render_claude_import_bridge("AGENTS.md"),
+    )
+    .unwrap();
+    fs::create_dir_all(h.knowledge.join("mixtape")).unwrap();
+    fs::write(
+        h.knowledge.join("mixtape/placements.toml"),
+        "[instructions.project.blog.\"AGENTS.md\"]\nbridge = [\"claude-code\"]\n",
+    )
+    .unwrap();
+    let (checkouts2, _) = mixtape_client::checkout::find(
+        &[blog_parent],
+        &[mixtape_core::release::ProjectRef {
+            name: mixtape_core::kernel::Slug::new("blog").unwrap(),
+            remote: "https://example.test/blog.git".to_owned(),
+        }],
+    );
+    let machine2 = plan::Machine {
+        checkouts: checkouts2,
+        ..plan::Machine::default()
+    };
+    let d2 = h.desired();
+    let p2 = plan::plan_machine(
+        &h.home,
+        &d2,
+        &[h.knowledge.parent().unwrap().to_path_buf()],
+        &machine2,
+    );
+    assert!(
+        p2.actions
+            .iter()
+            .any(|a| matches!(a, plan::Action::SyncInstructionBridges { .. })),
+        "missing exclude block for regular-file bridge must self-heal: {:?}",
+        p2.actions
+    );
+    let (_, failed) = h.apply(&p2);
+    assert!(failed.is_empty(), "{failed:?}");
+    let exclude = fs::read_to_string(repo2.join(".git/info/exclude")).unwrap();
+    assert!(exclude.contains("/CLAUDE.md"), "{exclude}");
+}
+
+#[test]
+fn global_opt_out_remove_link_counts_in_summary_instructions() {
+    let key = common::Key::new(1, "Laptop");
+    let mut w = common::World::new(&key);
+    let r1 = common::signed(&w.manifest(1, &[&key]), &key);
+    let p1 = w.run(&r1, false);
+    assert!(!p1.failed, "{:?}", p1.problems);
+    assert!(w.home().join(".codex/AGENTS.md").is_symlink());
+
+    // Opt Codex out of Global in update 2.
+    let knowledge = w.root.join("remotes/knowledge");
+    common::write(
+        &knowledge.join("mixtape/placements.toml"),
+        "[instructions]\nglobal-off = [\"codex\"]\n",
+    );
+    common::git(&knowledge, &["add", "-A"]);
+    common::git(&knowledge, &["commit", "-q", "-m", "opt out codex"]);
+    w.sources[0] = common::source_at(&knowledge, mixtape_core::release::SourceId::Knowledge);
+    let r2 = common::signed(&w.manifest(2, &[&key]), &key);
+    let p2 = w.run(&r2, false);
+    assert!(!p2.failed, "{:?}", p2.problems);
+    assert!(
+        p2.summary
+            .iter()
+            .any(|s| s.contains("the global instructions")),
+        "removing opted-out global symlink should count under instructions in summary: {:?}",
+        p2.summary
     );
 }

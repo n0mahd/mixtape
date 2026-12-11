@@ -37,7 +37,7 @@ On the **Instructions** page (inside the expandable row drawer or on the `Global
 
 ## Project instructions
 
-When `projects_dir` is set in `hub.toml`, Mixtape discovers repositories containing agent files and shows each project's `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, and `GEMINI.md` on the **Instructions** page alongside a compact monospace byte & line size readout (highlighting files approaching or exceeding Codex's `32 KiB` default cap so you can spot files to prune).
+When `projects_dir` is set in `hub.toml`, Mixtape discovers repositories containing agent files and shows each project's `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, and `GEMINI.md` on the **Instructions** page alongside a compact monospace byte & line size readout (highlighting files approaching or exceeding Codex's `32 KB` default cap so you can spot files to prune).
 
 - Edits to project instruction files commit directly to that repository's `main` branch.
 - Saves refuse if the repository is not on `main` or if the file has uncommitted changes outside Mixtape.

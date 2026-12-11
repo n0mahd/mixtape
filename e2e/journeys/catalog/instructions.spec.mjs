@@ -27,6 +27,7 @@ test.use({
     tag: "instructions",
     seedWith: (world) => {
       addProject(world, "notes", { "CLAUDE.md": NOTES_CLAUDE });
+      addProject(world, "docs", { "CLAUDE.md": DOCS_CLAUDE });
     },
   },
 });
@@ -35,11 +36,19 @@ test.describe.configure({ mode: "serial" });
 const CODEX = "# Codex instructions\n\n- Always use the simplest solution that works.\n- Use rg instead of grep.\n";
 const SHOP_CLAUDE = "# Shop (Claude)\n\n- The checkout flow lives in web/checkout/.\n";
 const NOTES_CLAUDE = "# Notes app\n\n- Notes are Markdown files under data/.\n";
+const DOCS_CLAUDE = "# Docs site\n\n- Keep examples runnable.\n";
 
 const confirmButton = (page, name) => page.locator("form.instr-confirm").getByRole("button", { name, exact: true });
 const shop = (world) => path.join(world.projectsDir, "shop");
 const notes = (world) => path.join(world.projectsDir, "notes");
+const docs = (world) => path.join(world.projectsDir, "docs");
 const read = (file) => fs.readFileSync(file, "utf8");
+const instructionRow = (container, dom) => container.locator(`li[data-row="${dom}"]`);
+async function openInstruction(container, dom, file) {
+  const row = instructionRow(container, dom);
+  await row.locator("details.row > summary").click();
+  await row.locator(".drawer").getByRole("link", { name: `Open ${file}`, exact: true }).click();
+}
 
 test("the list shows the global file, and Showing adds the project's", async ({ owner }) => {
   await owner.goto("/");
@@ -47,28 +56,36 @@ test("the list shows the global file, and Showing adds the project's", async ({ 
   await expect(title(owner)).toHaveText("Instructions");
   const global = section(owner, "Global");
   await expect(global.locator(".row-name")).toHaveText(["AGENTS.md"]);
+  await expect(instructionRow(global, "global--AGENTS-md").locator(".instr-size")).toBeVisible();
   await shot(owner, "instructions global");
 
   await owner.getByLabel("Scope").selectOption("shop");
   await expect(owner).toHaveURL(/[?&]scope=shop/);
   const project = section(owner, "This project");
   await expect(project.locator(".row-name")).toHaveText(["AGENTS.md"]);
-  await expect(project.locator("a.row")).toHaveAttribute("href", "/instructions/shop/AGENTS.md");
+  const shopRow = instructionRow(project, "shop--AGENTS-md");
+  await expect(shopRow.locator(".instr-size")).toBeVisible();
+  await shopRow.locator("details.row > summary").click();
+  await expect(shopRow.locator(".drawer").getByRole("link", { name: "Open AGENTS.md", exact: true })).toHaveAttribute(
+    "href",
+    "/instructions/shop/AGENTS.md",
+  );
   await expect(owner.locator(".title-totals")).toContainText("2 files");
   await shot(owner, "instructions for shop");
 });
 
 test("each file has its own page", async ({ owner }) => {
   await owner.goto("/instructions");
-  await owner.getByRole("link", { name: /AGENTS\.md/ }).click();
+  await openInstruction(owner, "global--AGENTS-md", "AGENTS.md");
   await expect(owner).toHaveURL(/\/instructions\/global\/AGENTS\.md$/);
   await expect(title(owner)).toHaveText("Global AGENTS.md");
   await expect(owner.locator("article.prose h1")).toHaveText("Global agent instructions");
   await expect(owner.locator("dl.facts")).toContainText("~/Knowledge/AGENTS.md");
+  await expect(owner.locator("dl.facts")).toContainText(/\bB\b|\bKB\b/);
   await shot(owner, "global AGENTS.md");
 
   await owner.goto("/instructions?scope=shop");
-  await owner.locator('a.row[href="/instructions/shop/AGENTS.md"]').click();
+  await openInstruction(owner, "shop--AGENTS-md", "AGENTS.md");
   await expect(title(owner)).toHaveText("shop · AGENTS.md");
   await expect(owner.locator("article.prose")).toContainText("Run the tests before committing.");
   await expect(owner.locator("dl.facts")).toContainText("~/Projects/shop/AGENTS.md");
@@ -127,18 +144,19 @@ test("the file's page says how each agent reads the global file, and the list ma
     .poll(
       async () => {
         await owner.goto("/instructions/global/AGENTS.md");
-        return owner.locator(".instr-readers li").filter({ hasText: "Claude" }).innerText();
+        const claudeRow = owner.locator(".instr-toggles li").filter({ hasText: "Claude" });
+        return (await claudeRow.count()) ? claudeRow.innerText() : "";
       },
       { timeout: 6000, intervals: [300, 500, 1000] },
     )
     .toMatch(/reads it through/);
-  const readers = owner.locator(".instr-readers li");
-  await expect(readers.filter({ hasText: "Claude" })).toHaveText(/^\s*Claude reads it through ~\/\.claude\/CLAUDE\.md, a link to it\s*$/);
-  await expect(readers.filter({ hasText: "Codex" })).toHaveText(/^\s*Codex no ~\/\.codex\/AGENTS\.md yet; mxtp links it\s*$/);
+  const toggles = owner.locator(".instr-toggles li");
+  await expect(toggles.filter({ hasText: "Claude" }).locator(".instr-state")).toHaveText("reads it through ~/.claude/CLAUDE.md, a link to it");
+  await expect(toggles.filter({ hasText: "Codex" }).locator(".instr-state")).toHaveText("no ~/.codex/AGENTS.md yet; mxtp links it");
   await shot(owner, "agents reading the global file");
 
   await owner.goto("/instructions");
-  const row = owner.locator('a.row[href="/instructions/global/AGENTS.md"]');
+  const row = instructionRow(owner, "global--AGENTS-md").locator("details.row > summary");
   await shot(owner, "only Claude reads it");
   await expect(row.locator(".row-flag")).toHaveCount(0);
   await expect(row.getByRole("img", { name: "Every agent has it" })).toHaveCount(0);
@@ -148,7 +166,7 @@ test("the file's page says how each agent reads the global file, and the list ma
     .poll(
       async () => {
         await owner.reload();
-        return owner.locator('a.row[href="/instructions/global/AGENTS.md"]').getByRole("img", { name: "Every agent has it" }).count();
+        return instructionRow(owner, "global--AGENTS-md").locator("details.row > summary").getByRole("img", { name: "Every agent has it" }).count();
       },
       { timeout: 6000, intervals: [300, 500, 1000] },
     )
@@ -200,7 +218,7 @@ test("Use Global instead adds an agent's own file to Global, once", async ({ own
 test("a project's CLAUDE.md merges into its AGENTS.md, and a solo CLAUDE.md becomes AGENTS.md", async ({ owner, world }) => {
   const before = lastCommit(world, shop(world)).sha;
   await owner.goto("/instructions?scope=shop");
-  await section(owner, "This project").getByRole("link", { name: /CLAUDE\.md/ }).click();
+  await openInstruction(section(owner, "This project"), "shop--CLAUDE-md", "CLAUDE.md");
   await expect(title(owner)).toHaveText("shop · CLAUDE.md");
   await owner.getByRole("link", { name: "Merge into AGENTS.md" }).click();
   await expect(owner).toHaveURL(/\/instructions\/shop\/CLAUDE\.md\/to-agents$/);
@@ -302,4 +320,62 @@ test("Move to Global, Copy to this project, New CLAUDE.local.md, and Claude Code
   expect(commit.files).toEqual(["mixtape/placements.toml"]);
   expect(tomlTable(placements(world), "instructions")).toMatch(/^claude-reads-agents-md = "alongside"$/m);
   await expectPushed(world, commit.sha);
+});
+
+test("per-agent switches toggle Global opt-out, project bridges, and refresh project rows live", async ({ owner, world }) => {
+  // 1. Toggle Codex OFF then ON for Global AGENTS.md from the list drawer.
+  await owner.goto("/instructions");
+  const globalRow = instructionRow(owner, "global--AGENTS-md");
+  await expect(globalRow.locator(".instr-size")).toContainText(/\bB\b|\bKB\b/);
+  await globalRow.locator("details.row > summary").click();
+  const globalCodexSwitch = globalRow.getByRole("switch", { name: "Codex reads AGENTS.md" });
+  await expect(globalCodexSwitch).toHaveAttribute("aria-checked", "true");
+  await globalCodexSwitch.click();
+  await expect(globalCodexSwitch).toHaveAttribute("aria-checked", "false");
+  await expect(owner.locator("[data-optimistic-status]")).toContainText(/Synced|Saved/);
+  await expect(globalRow.locator(".instr-toggles li").filter({ hasText: "Codex" }).locator(".instr-state")).toHaveText("off (opted out of Global)");
+  expect(tomlTable(placements(world), "instructions")).toMatch(/^global-off = \["codex"\]$/m);
+
+  await globalRow.getByRole("switch", { name: "Codex reads AGENTS.md" }).click();
+  await expect(globalRow.getByRole("switch", { name: "Codex reads AGENTS.md" })).toHaveAttribute("aria-checked", "true");
+  await expect(owner.locator("[data-optimistic-status]")).toContainText(/Synced|Saved/);
+  expect(tomlTable(placements(world), "instructions")).not.toMatch(/global-off/);
+
+  // 2. Project bridge flow on docs/CLAUDE.md: toggle Codex ON -> local git-excluded AGENTS.md symlink!
+  await owner.goto("/instructions?scope=docs");
+  const project = section(owner, "This project");
+  const docsRow = instructionRow(project, "docs--CLAUDE-md");
+  await expect(docsRow.locator(".instr-size")).toContainText(/\bB\b/);
+  await expect(docsRow.locator(".row-flag")).toHaveText("Not read by Codex");
+  await docsRow.locator("details.row > summary").click();
+  await expect(docsRow.getByRole("switch", { name: "Claude reads CLAUDE.md" })).toBeDisabled();
+  const docsCodexSwitch = docsRow.getByRole("switch", { name: "Codex reads CLAUDE.md" });
+  await expect(docsCodexSwitch).toHaveAttribute("aria-checked", "false");
+  await docsCodexSwitch.click();
+  await expect(docsCodexSwitch).toHaveAttribute("aria-checked", "true");
+  await expect(owner.locator("[data-optimistic-status]")).toContainText(/Synced|Saved/);
+  await expect(docsRow.locator(".row-flag")).toHaveCount(0);
+  await expect(docsRow.locator(".instr-toggles li").filter({ hasText: "Codex" }).locator(".instr-state")).toHaveText(
+    "reads via Mixtape's local git-excluded AGENTS.md bridge",
+  );
+  await shot(owner, "docs CLAUDE.md bridged for Codex");
+
+  expect(fs.readlinkSync(path.join(docs(world), "AGENTS.md"))).toBe("CLAUDE.md");
+  expect(clean(world, docs(world)), "bridge stays git-excluded").toBe(true);
+  await expect(project.locator(".row-name"), "bridged AGENTS.md never shows as duplicate row").toHaveText(["CLAUDE.md"]);
+
+  // Toggle Codex OFF -> removes bridge symlink and silences unread warning.
+  await docsRow.getByRole("switch", { name: "Codex reads CLAUDE.md" }).click();
+  await expect(docsRow.getByRole("switch", { name: "Codex reads CLAUDE.md" })).toHaveAttribute("aria-checked", "false");
+  await expect(owner.locator("[data-optimistic-status]")).toContainText(/Synced|Saved/);
+  await expect(docsRow.locator(".row-flag")).toHaveCount(0);
+  expect(fs.existsSync(path.join(docs(world), "AGENTS.md"))).toBe(false);
+
+  // 3. Changing Claude's AGENTS.md option refreshes project rows immediately without reload.
+  await owner.goto("/instructions?scope=shop");
+  const shopRow = instructionRow(section(owner, "This project"), "shop--AGENTS-md");
+  await expect(shopRow.locator(".row-flag")).toHaveCount(0);
+  await section(owner, "More settings").getByLabel("Claude Code reads a project's AGENTS.md").selectOption("never");
+  await expect(owner.locator("[data-optimistic-status]")).toContainText(/Synced|Saved/);
+  await expect(instructionRow(section(owner, "This project"), "shop--AGENTS-md").locator(".row-flag")).toHaveText("Not read by Claude");
 });

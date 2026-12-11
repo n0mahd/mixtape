@@ -1287,7 +1287,7 @@ form.row.static { margin: 0; }
   .row > summary { flex-wrap: wrap; row-gap: 4px; }
   .row > summary .row-main { flex: 1 1 calc(100% - 30px); order: 1; }
   .row > summary .chev { order: 2; }
-  .row > summary .row-meta, .row > summary .row-flag, .row > summary .row-flag-icon, .row > summary .row-flag-slot, .row > summary .marks,
+  .row > summary .row-meta, .row > summary .row-flag, .row > summary .row-flag-icon, .row > summary .row-flag-slot, .row > summary .instr-size, .row > summary .marks,
   .row > summary .badge, .row > summary .count, .row > summary .chip { order: 3; }
   .row.help .ink-block { white-space: pre-wrap; overflow-wrap: anywhere; }
   .row > summary:has(.cell) .mark { order: 1; }

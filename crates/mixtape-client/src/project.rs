@@ -16,8 +16,8 @@ use mixtape_core::distribution::{ProblemKind, ReportedProblem};
 use mixtape_core::kernel::Slug;
 use mixtape_core::release::remote_key;
 use mixtape_fs::instruction_links::{
-    BRIDGE_EXCLUDE_END, BRIDGE_EXCLUDE_START, is_mixtape_instruction_bridge_content,
-    render_claude_import_bridge,
+    BRIDGE_EXCLUDE_END, BRIDGE_EXCLUDE_START, is_known_bridge_symlink,
+    is_mixtape_instruction_bridge_content, render_claude_import_bridge,
 };
 use mixtape_fs::library::read_tree;
 use mixtape_harness::Layout;
@@ -425,17 +425,8 @@ fn collect_stale_bridge_changes(
         let stale_path = root.join(stale);
         match fs::symlink_metadata(&stale_path) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                let is_ours = fs::read_link(&stale_path).is_ok_and(|t| {
-                    t.to_str().is_some_and(|s| {
-                        mixtape_core::kernel::HarnessKind::ALL.into_iter().any(|h| {
-                            matches!(
-                                bridge_for_project_instruction(s, h),
-                                Some(InstructionBridgeKind::Symlink { link_name, .. })
-                                    if link_name == stale
-                            )
-                        })
-                    })
-                });
+                let is_ours =
+                    fs::read_link(&stale_path).is_ok_and(|t| is_known_bridge_symlink(stale, &t));
                 if is_ours {
                     changes.push(format!("remove {stale}"));
                 } else if !linked_worktree {
@@ -464,7 +455,7 @@ fn collect_stale_bridge_changes(
 /// or turning skipped existing user/git-tracked files into `/machines` faults.
 pub(crate) fn instruction_bridges(plan: &mut Plan, home: &Path, desired: &Desired, co: &Checkout) {
     let (bridges, notes) = desired_instruction_bridges(desired, &co.project);
-    plan.notes.extend(notes);
+    plan.standing_notes.extend(notes);
     let Some((currently_excluded, linked_worktree)) = read_bridge_exclude(&co.root) else {
         return;
     };
@@ -489,7 +480,7 @@ pub(crate) fn instruction_bridges(plan: &mut Plan, home: &Path, desired: &Desire
         }
         let output = bridge.output_file();
         if tracked.covers(output) {
-            plan.notes.push(format!(
+            plan.standing_notes.push(format!(
                 "{shown}/{output} is tracked by git, so Mixtape skipped the local instruction bridge"
             ));
             continue;
@@ -503,8 +494,12 @@ pub(crate) fn instruction_bridges(plan: &mut Plan, home: &Path, desired: &Desire
             Err(_) => {}
             Ok(meta) if meta.file_type().is_symlink() => {
                 let link_target = fs::read_link(&out_path).ok();
-                if !currently_excluded.contains(output) {
-                    plan.notes.push(format!(
+                let mixtape_owned = currently_excluded.contains(output)
+                    && link_target
+                        .as_deref()
+                        .is_some_and(|t| is_known_bridge_symlink(output, t));
+                if !mixtape_owned {
+                    plan.standing_notes.push(format!(
                         "{shown}/{output} already exists, so Mixtape skipped the local instruction bridge"
                     ));
                     continue;
@@ -522,7 +517,7 @@ pub(crate) fn instruction_bridges(plan: &mut Plan, home: &Path, desired: &Desire
             Ok(meta) if meta.is_file() => {
                 let text = fs::read_to_string(&out_path).ok();
                 let Some(text) = text.filter(|t| is_mixtape_instruction_bridge_content(t)) else {
-                    plan.notes.push(format!(
+                    plan.standing_notes.push(format!(
                         "{shown}/{output} already exists, so Mixtape skipped the local instruction bridge"
                     ));
                     continue;
@@ -532,13 +527,13 @@ pub(crate) fn instruction_bridges(plan: &mut Plan, home: &Path, desired: &Desire
                     InstructionBridgeKind::ClaudeImport { import_target, .. }
                         if text == render_claude_import_bridge(import_target)
                 );
-                if !matches {
+                if !matches || !currently_excluded.contains(output) {
                     changes.push(format!("update {}", describe_bridge_short(bridge)));
                 }
                 active_names.insert(output.to_owned());
             }
             Ok(_) => {
-                plan.notes.push(format!(
+                plan.standing_notes.push(format!(
                     "{shown}/{output} already exists, so Mixtape skipped the local instruction bridge"
                 ));
             }

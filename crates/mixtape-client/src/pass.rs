@@ -806,6 +806,7 @@ fn apply_release(
     out.checkouts = Some((manifest.projects.clone(), machine.checkouts.clone()));
     let plan = plan::plan_machine(&paths.home, &desired, &roots, &machine);
     out.lines.extend(plan.notes.iter().cloned());
+    said_notes_once(paths, &plan.standing_notes, dry_run, out);
     out.problems.extend(plan.conflicts.iter().cloned());
     out.typed(plan.typed.iter().cloned());
     out.left_alone.extend(plan.conflicts.iter().cloned());
@@ -891,6 +892,37 @@ fn said_once(paths: &Paths, skipped: Vec<ReportedProblem>, dry_run: bool, out: &
                 Some(0o600),
             )
         })
+    };
+}
+
+/// Standing non-fault notices (such as skipped local instruction bridges): shown in every
+/// dry run and once on real passes (so 1-minute idle passes stay completely silent and
+/// write nothing), never added to `report.problems`.
+fn said_notes_once(paths: &Paths, notes: &[String], dry_run: bool, out: &mut Outcome) {
+    let file = paths.state.with_file_name("notes-said.json");
+    let before: BTreeSet<String> = std::fs::read(&file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    out.lines.extend(
+        notes
+            .iter()
+            .filter(|l| dry_run || !before.contains(*l))
+            .cloned(),
+    );
+    let now: BTreeSet<String> = notes.iter().cloned().collect();
+    if dry_run || now == before {
+        return;
+    }
+    let _ = if now.is_empty() {
+        std::fs::remove_file(&file)
+    } else {
+        serde_json::to_vec(&now)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| {
+                std::fs::create_dir_all(paths.state.parent().unwrap_or(Path::new(".")))?;
+                crate::fsx::write_atomic(&file, &bytes, Some(0o600))
+            })
     };
 }
 
@@ -1261,8 +1293,13 @@ impl Tally {
                     ));
                 }
             }
-            Action::RemoveLink { path, target } if !target.starts_with(sources) => {
-                self.removed.push(display(home, path));
+            Action::RemoveLink { path, target } => {
+                if folders.of(path) == Some(Linked::Instruction) {
+                    self.instructions = true;
+                }
+                if !target.starts_with(sources) {
+                    self.removed.push(display(home, path));
+                }
             }
             Action::WriteFile { path, .. } if folders.of(path) == Some(Linked::Instruction) => {
                 self.instructions = true;
@@ -1322,8 +1359,7 @@ impl Tally {
             }
             Action::RemoveDir { .. } => self.mcp = true,
             Action::SyncInstructionBridges { .. } => self.instructions = true,
-            Action::RemoveLink { .. }
-            | Action::LinkToFile { .. }
+            Action::LinkToFile { .. }
             | Action::CreateDir(_)
             | Action::Render { .. }
             | Action::RemoveRendered { .. } => {}

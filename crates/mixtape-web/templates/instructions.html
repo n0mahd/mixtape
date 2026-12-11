@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="sections">
+<div class="sections" id="instructions-sections">
   {% for s in v.sections %}
   <section class="section">
     <div class="section-head"><span class="num" aria-hidden="true">{{ s.num }}</span><h2>{{ s.title }}</h2></div>
@@ -63,7 +63,7 @@
   {% if let Some(c) = v.claude %}
   <section class="section" id="claude-agents-md-section">
     <div class="section-head"><span class="num" aria-hidden="true">{{ c.num }}</span><h2>More settings</h2></div>
-    <form method="post" action="/instructions/claude-agents-md" class="setting-row"{% if page.signed_in %} data-send-on-save data-optimistic="autosave" data-refresh="claude-agents-md-section"{% endif %}>
+    <form method="post" action="/instructions/claude-agents-md" class="setting-row"{% if page.signed_in %} data-send-on-save data-optimistic="autosave" data-refresh="instructions-sections"{% endif %}>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="next" value="{{ c.back }}">
       <label class="row-main" for="claude-agents-md"><span class="row-name">Claude Code reads a project's AGENTS.md</span></label>

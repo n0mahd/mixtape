@@ -610,8 +610,8 @@ async fn size_readouts_and_large_file_warning_on_list_and_detail() {
         list_all.body
     );
     assert!(
-        list_all.body.contains("Approaching Codex's 32 KiB limit"),
-        "tooltip warns about Codex 32 KiB cap: {}",
+        list_all.body.contains("Approaching Codex's 32 KB limit"),
+        "tooltip warns about Codex 32 KB cap: {}",
         list_all.body
     );
 
@@ -878,4 +878,209 @@ async fn instruction_agents_enforces_auth_and_cli_admin_api() {
         .body(Body::from(r#"{"on":["codex"]}"#))
         .unwrap();
     assert_eq!(send(&h, no_token).await.status, StatusCode::UNAUTHORIZED);
+
+    // Bad agent/mode with Accept: application/json returns structured JSON {error}.
+    let bad_json = Request::post("/instructions/shop/CLAUDE.md/agents")
+        .header("tailscale-user-login", LOGIN)
+        .header(header::ORIGIN, "https://hub.test")
+        .header(header::COOKIE, &h.cookie)
+        .header(header::ACCEPT, "application/json")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(format!("csrf={}&agent=nope&mode=on", h.csrf)))
+        .unwrap();
+    let res = send(&h, bad_json).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.body);
+    let parsed: serde_json::Value = serde_json::from_str(&res.body).unwrap();
+    assert_eq!(parsed["error"], "Unknown agent.");
+}
+
+#[tokio::test]
+async fn real_user_symlinks_are_not_classified_as_mixtape_bridges() {
+    let h = hub(&[("CLAUDE.md", "# Shop\n")]);
+    std::os::unix::fs::symlink("CLAUDE.md", h.project.join("AGENTS.md")).unwrap();
+    git(&h.project, &["add", "AGENTS.md"]);
+    git(&h.project, &["commit", "-q", "-m", "commit symlink"]);
+
+    let list = get(&h, "/instructions?scope=shop").await;
+    assert!(
+        list.body.contains(r#"href="/instructions/shop/AGENTS.md""#),
+        "real git-tracked symlink AGENTS.md -> CLAUDE.md stays listed: {}",
+        list.body
+    );
+    let detail = get(&h, "/instructions/shop/CLAUDE.md").await;
+    assert!(
+        detail
+            .body
+            .contains("through the repository's own AGENTS.md link"),
+        "real symlink uses native_locked_reason Link branch: {}",
+        detail.body
+    );
+    assert!(
+        !detail
+            .body
+            .contains("reads via Mixtape's local git-excluded AGENTS.md bridge"),
+        "real symlink must not be labeled as Mixtape bridge: {}",
+        detail.body
+    );
+}
+
+#[tokio::test]
+async fn occupied_bridge_target_is_locked_refused_and_stale_bridge_warns() {
+    let h = hub_with(
+        &[
+            ("CLAUDE.md", "# Shop Claude\n"),
+            ("AGENTS.md", "# Shop Agents\n"),
+        ],
+        true,
+    );
+
+    // Turning Codex ON for CLAUDE.md must be refused because real AGENTS.md already exists.
+    let refused = post(
+        &h,
+        "/instructions/shop/CLAUDE.md/agents",
+        &[("csrf", &h.csrf), ("agent", "codex"), ("mode", "on")],
+        true,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert!(
+        refused
+            .body
+            .contains("AGENTS.md already exists in this repository"),
+        "{}",
+        refused.body
+    );
+
+    // Turning Claude OFF for CLAUDE.md (native direct reader) must be refused.
+    let refused_off = post(
+        &h,
+        "/instructions/shop/CLAUDE.md/agents",
+        &[("csrf", &h.csrf), ("agent", "claude-code"), ("mode", "off")],
+        true,
+    )
+    .await;
+    assert_eq!(
+        refused_off.status,
+        StatusCode::CONFLICT,
+        "{}",
+        refused_off.body
+    );
+
+    // UI locks Codex's switch with (i) explanation and keeps Ignore button.
+    let detail = get(&h, "/instructions/shop/CLAUDE.md").await;
+    assert!(
+        detail
+            .body
+            .contains("AGENTS.md already exists in this repository, so Mixtape won't overwrite it with a local bridge."),
+        "{}",
+        detail.body
+    );
+    assert!(
+        detail.body.contains("Ignore Codex for CLAUDE.md"),
+        "Ignore stays available on occupied target: {}",
+        detail.body
+    );
+
+    // Stale bridge rule in placements.toml for occupied target shows warn state and is NOT counted as reading!
+    fs::create_dir_all(h.knowledge.join("mixtape")).unwrap();
+    fs::write(
+        h.knowledge.join("mixtape/placements.toml"),
+        "[instructions.project.shop.\"CLAUDE.md\"]\nbridge = [\"codex\"]\n",
+    )
+    .unwrap();
+    git(&h.knowledge, &["add", "-A"]);
+    git(&h.knowledge, &["commit", "-q", "-m", "stale bridge rule"]);
+    // Invalidate snapshot by posting a no-op/setting or just use a fresh hub request after cache or post claude option.
+    let _ = post(
+        &h,
+        "/instructions/claude-agents-md",
+        &[("csrf", &h.csrf), ("value", "when-no-claude-md")],
+        true,
+    )
+    .await;
+
+    let list_stale = get(&h, "/instructions?scope=shop").await;
+    assert!(
+        list_stale.body.contains("Not read by Codex"),
+        "stale bridge on occupied target must not count Codex as reading: {}",
+        list_stale.body
+    );
+    let detail_stale = get(&h, "/instructions/shop/CLAUDE.md").await;
+    assert!(
+        detail_stale
+            .body
+            .contains("AGENTS.md already exists here; local bridge skipped"),
+        "{}",
+        detail_stale.body
+    );
+}
+
+#[tokio::test]
+async fn shared_bridge_keeps_silenced_agent_in_row_readers() {
+    let h = hub_with(&[("CLAUDE.md", "# Shop\n")], true);
+    fs::create_dir_all(h.home.join(".gemini/config")).unwrap();
+
+    // First ignore Antigravity, then turn on Codex's AGENTS.md bridge (which Antigravity also reads).
+    let res_off = post(
+        &h,
+        "/instructions/shop/CLAUDE.md/agents",
+        &[("csrf", &h.csrf), ("agent", "antigravity"), ("mode", "off")],
+        true,
+    )
+    .await;
+    assert_committed(&res_off);
+    let res_on = post(
+        &h,
+        "/instructions/shop/CLAUDE.md/agents",
+        &[("csrf", &h.csrf), ("agent", "codex"), ("mode", "on")],
+        true,
+    )
+    .await;
+    assert_committed(&res_on);
+
+    // Row marks must show every agent reads it (including Antigravity via the shared bridge!).
+    let list = get(&h, "/instructions?scope=shop").await;
+    assert!(
+        list.body.contains(r#"aria-label="Every agent has it""#),
+        "shared-bridge reader must stay in row readers even if rule.off had it: {}",
+        list.body
+    );
+}
+
+#[tokio::test]
+async fn make_it_agents_md_cleanly_replaces_active_mixtape_bridge_and_prunes_rule() {
+    let h = hub_with(&[("CLAUDE.md", "# Shop\nShip cleanly.\n")], true);
+    let res_bridge = post(
+        &h,
+        "/instructions/shop/CLAUDE.md/agents",
+        &[("csrf", &h.csrf), ("agent", "codex"), ("mode", "on")],
+        true,
+    )
+    .await;
+    assert_committed(&res_bridge);
+    assert_eq!(
+        fs::read_link(h.project.join("AGENTS.md")).unwrap(),
+        PathBuf::from("CLAUDE.md")
+    );
+
+    // Now click "Make it AGENTS.md" -> unlinks Mixtape bridge, commits real AGENTS.md, deletes CLAUDE.md, prunes rule!
+    let page = get(&h, "/instructions/shop/CLAUDE.md/to-agents").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("Make it AGENTS.md"), "{}", page.body);
+    let res = confirm(&h, "/instructions/shop/CLAUDE.md/to-agents", &[]).await;
+    assert_committed(&res);
+
+    let meta = fs::symlink_metadata(h.project.join("AGENTS.md")).unwrap();
+    assert!(!meta.file_type().is_symlink() && meta.is_file());
+    assert_eq!(
+        read(&h.project.join("AGENTS.md")),
+        "# Shop\nShip cleanly.\n"
+    );
+    assert!(!h.project.join("CLAUDE.md").exists());
+    assert_eq!(git(&h.project, &["status", "--porcelain"]), "");
+    let exclude = fs::read_to_string(h.project.join(".git/info/exclude")).unwrap_or_default();
+    assert!(!exclude.contains("instruction-bridges"), "{exclude}");
+    let placements =
+        fs::read_to_string(h.knowledge.join("mixtape/placements.toml")).unwrap_or_default();
+    assert!(!placements.contains("CLAUDE.md"), "{placements}");
 }

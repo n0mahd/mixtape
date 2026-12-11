@@ -20,11 +20,11 @@ use super::{
 use crate::instructions_manage::{InstructionFacts, PROJECT_FILES, ProjectFacts};
 use crate::markdown;
 
-/// Threshold above which an instruction file gets a subtle warm size emphasis (16 KiB).
+/// Threshold above which an instruction file gets a subtle warm size emphasis (16 KB).
 const SIZE_WARN_BYTES: usize = 16 * 1024;
-/// Threshold approaching Codex's 32 KiB default cap (24 KiB).
+/// Threshold approaching Codex's 32 KB default cap (24 KB).
 const CODEX_APPROACH_BYTES: usize = 24 * 1024;
-/// Codex's default 32 KiB instruction cap.
+/// Codex's default 32 KB instruction cap.
 const CODEX_CAP_BYTES: usize = 32 * 1024;
 
 /// Formats a byte count into a compact monospace readout (`480 B`, `2.4 KB`, `18.6 KB`, `1.2 MB`).
@@ -77,9 +77,9 @@ fn size_readout(text: &str) -> SizeReadout {
     let exact = format_exact_bytes(bytes);
     let line_word = if lines == 1 { "line" } else { "lines" };
     let hint = if bytes >= CODEX_CAP_BYTES {
-        "Exceeds Codex's 32 KiB default cap — consider pruning".to_owned()
+        "Exceeds Codex's 32 KB default cap — consider pruning".to_owned()
     } else if bytes >= CODEX_APPROACH_BYTES {
-        "Approaching Codex's 32 KiB limit — consider pruning".to_owned()
+        "Approaching Codex's 32 KB limit — consider pruning".to_owned()
     } else if bytes >= SIZE_WARN_BYTES {
         "Large instruction file — consider pruning".to_owned()
     } else {
@@ -422,6 +422,30 @@ fn native_locked_reason(name: &str, file: &str, access: &Access) -> String {
     }
 }
 
+fn bridge_occupied(pf: &ProjectFacts, bridge: &InstructionBridgeKind) -> bool {
+    let out = bridge.output_file();
+    pf.present.contains_key(out) && !pf.mixtape_bridges.contains(out)
+}
+
+fn occupied_target_reason(out: &str) -> String {
+    format!(
+        "{out} already exists in this repository, so Mixtape won't overwrite it with a local bridge."
+    )
+}
+
+fn bridged_state_label(
+    via_mixtape_bridge: Option<&str>,
+    bridge_opt: Option<&InstructionBridgeKind>,
+) -> String {
+    match via_mixtape_bridge {
+        Some(via) => format!("reads via Mixtape's local git-excluded {via} bridge"),
+        None => match bridge_opt.map(InstructionBridgeKind::output_file) {
+            Some(via) => format!("bridged via local git-excluded {via} (syncs on next pass)"),
+            None => "reads via Mixtape bridge".to_owned(),
+        },
+    }
+}
+
 fn project_agent_switch(
     k: HarnessKind,
     file: &str,
@@ -434,6 +458,10 @@ fn project_agent_switch(
     let is_off = rule.is_some_and(|r| r.off.contains(&k));
     let is_bridged = rule.is_some_and(|r| r.bridge.contains(&k));
     let bridge_opt = bridge_for_project_instruction(file, k);
+    let occupied_out = bridge_opt
+        .as_ref()
+        .filter(|b| bridge_occupied(pf, b))
+        .map(InstructionBridgeKind::output_file);
     let via_mixtape_bridge = match access {
         Access::Link(via) | Access::Import(via) if pf.mixtape_bridges.contains(via) => {
             Some(via.clone())
@@ -454,17 +482,21 @@ fn project_agent_switch(
     };
 
     if is_bridged {
-        let via_name = via_mixtape_bridge
-            .clone()
-            .or_else(|| bridge_opt.as_ref().map(|b| b.output_file().to_owned()));
-        let state = match &via_name {
-            Some(via) if via_mixtape_bridge.is_some() => {
-                format!("reads via Mixtape's local git-excluded {via} bridge")
+        if let Some(out) = occupied_out.filter(|_| via_mixtape_bridge.is_none()) {
+            if !access.reads() {
+                return make(
+                    false,
+                    Some(occupied_target_reason(out)),
+                    format!("{out} already exists here; local bridge skipped"),
+                    "warn",
+                    true,
+                    None,
+                );
             }
-            Some(via) => format!("bridged via local git-excluded {via} (syncs on next pass)"),
-            None => "reads via Mixtape bridge".to_owned(),
-        };
-        return make(true, None, state, "ok", false, None);
+        } else {
+            let state = bridged_state_label(via_mixtape_bridge.as_deref(), bridge_opt.as_ref());
+            return make(true, None, state, "ok", false, None);
+        }
     }
 
     if let Some(via) = via_mixtape_bridge {
@@ -499,10 +531,15 @@ fn project_agent_switch(
         );
     }
 
-    let locked = bridge_opt
+    let locked = occupied_out.map(occupied_target_reason).or_else(|| {
+        bridge_opt
+            .is_none()
+            .then(|| no_bridge_reason(k, file, access))
+    });
+    let hint = occupied_out
         .is_none()
-        .then(|| no_bridge_reason(k, file, access));
-    let hint = bridge_opt.as_ref().map(bridge_hint_text);
+        .then(|| bridge_opt.as_ref().map(bridge_hint_text))
+        .flatten();
     if is_off {
         make(false, locked, "Off".to_owned(), "muted", false, hint)
     } else {
@@ -561,6 +598,14 @@ fn build_project_place(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReachMode {
+    /// Global opt-out stops mxtp from linking the file, and agents without a home file are ignored.
+    Global,
+    /// Project `off` only silences unread warnings; it cannot stop native or shared-bridge reads.
+    Project,
+}
+
 /// One file's row, respecting per-agent opt-outs (`global-off` / `project.off`) and
 /// explicit bridges (`project.bridge`) so silenced or bridged agents clear `"Not read by …"`.
 #[allow(clippy::too_many_arguments)]
@@ -575,11 +620,14 @@ fn reach_row(
     place: InstructionPlace,
     is_silenced: impl Fn(HarnessKind) -> bool,
     is_bridged: impl Fn(HarnessKind) -> bool,
-    exclude_no_home: bool,
+    mode: ReachMode,
 ) -> InstructionRow {
     let readers: Vec<HarnessKind> = reach
         .iter()
-        .filter(|(k, a)| !is_silenced(*k) && (a.reads() || is_bridged(*k)))
+        .filter(|(k, a)| match mode {
+            ReachMode::Global => !is_silenced(*k) && (a.reads() || is_bridged(*k)),
+            ReachMode::Project => a.reads() || (!is_silenced(*k) && is_bridged(*k)),
+        })
         .map(|(k, _)| *k)
         .collect();
     let skipped: Vec<HarnessKind> = reach
@@ -588,7 +636,7 @@ fn reach_row(
             !is_silenced(*k)
                 && !is_bridged(*k)
                 && !a.reads()
-                && (!exclude_no_home || readers_of(*k).and_then(|r| r.home).is_some())
+                && (mode == ReachMode::Project || readers_of(*k).and_then(|r| r.home).is_some())
         })
         .map(|(k, _)| *k)
         .collect();
@@ -705,8 +753,12 @@ fn project_instructions(
                 true,
                 place,
                 |k| rule.is_some_and(|r| r.off.contains(&k)),
-                |k| rule.is_some_and(|r| r.bridge.contains(&k)),
-                false,
+                |k| {
+                    rule.is_some_and(|r| r.bridge.contains(&k))
+                        && bridge_for_project_instruction(name, k)
+                            .is_some_and(|b| !bridge_occupied(&pf, &b))
+                },
+                ReachMode::Project,
             );
             row.risk = project_flags(snap, project, name);
             if label_scope {
@@ -773,7 +825,7 @@ fn global_instructions(
                 place,
                 |k| snap.catalog.placements.instruction_global_off(k),
                 |_| false,
-                true,
+                ReachMode::Global,
             );
             row.risk = Risk::for_item(
                 &f.flags,

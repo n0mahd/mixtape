@@ -19,7 +19,7 @@
   the reach flag, and its page has the flag at the top of the margin with its lines behind
   an expand. Clean ones show nothing.
 - List: Global section (`~/Knowledge/AGENTS.md`, compact byte size readout with exact
-  bytes/lines tooltip and amber warn emphasis at `>= 16 KiB` / Codex's `32 KiB` cap,
+  bytes/lines tooltip and amber warn emphasis at `>= 16 KB` / Codex's `32 KB` cap,
   marks for agents reading it, expandable row drawer with per-agent toggle switches,
   and once the hub's machine has applied every update a "Not read by <agents>" flag for
   installed agents that aren't opted out or bridged); with a project picked, "This project"
