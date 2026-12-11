@@ -21,6 +21,8 @@ struct McpHub {
     shop: PathBuf,
     client_token: String,
     gateway_token: String,
+    owner_cookie: String,
+    owner_csrf: String,
 }
 
 impl Deref for McpHub {
@@ -92,9 +94,15 @@ async fn setup_with_subagents(subagents: bool) -> McpHub {
     }
     let shop = builder.home().join("Projects/shop");
     let mut client_token = String::new();
+    let mut owner_cookie = String::new();
+    let mut owner_csrf = String::new();
     let inner = builder.build_with(
         |writer, _| {
             client_token = writer.clients.pair("laptop", "owner", None).unwrap().token;
+            let (c, t) = writer.test_session();
+            writer.test_verify_session(&c);
+            owner_cookie = c;
+            owner_csrf = t;
         },
         |s| s,
     );
@@ -104,6 +112,8 @@ async fn setup_with_subagents(subagents: bool) -> McpHub {
         shop,
         client_token,
         gateway_token,
+        owner_cookie,
+        owner_csrf,
     }
 }
 
@@ -954,9 +964,37 @@ async fn an_agent_lists_what_the_hub_flags_and_brings_in_what_it_can() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn an_agent_brings_in_hooks_and_the_scripts_they_run_from_outside() {
     let hub = setup().await;
     let home = hub.knowledge.parent().unwrap().to_path_buf();
+    let cookie = hub.owner_cookie.clone();
+    let csrf = hub.owner_csrf.clone();
+    let mint_confirm_grant = |action: String| {
+        let app = hub.app.clone();
+        let c = cookie.clone();
+        let t = csrf.clone();
+        async move {
+            let res = send(
+                &app,
+                Request::post("/auth/confirm/start")
+                    .header("tailscale-user-login", LOGIN)
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::COOKIE, &c)
+                    .header("X-Mixtape-CSRF", &t)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "action": action }).to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+            serde_json::from_str::<Value>(&res.text()).unwrap()["grant"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+
     // A hook brought in before hooks carried their scripts: run.sh calls one outside.
     write(
         &hub.knowledge.join("hooks/old-guard/hook.toml"),
@@ -985,22 +1023,123 @@ async fn an_agent_brings_in_hooks_and_the_scripts_they_run_from_outside() {
         .find(|i| i["id"] == "hook-script:old-guard")
         .unwrap_or_else(|| panic!("{text}"));
     assert_eq!(repair["fix"], "bring_in");
+    assert!(
+        repair["how"]
+            .as_str()
+            .unwrap()
+            .contains("/hooks#hook-proposals"),
+        "{repair}"
+    );
     let outside = items
         .iter()
         .find(|i| i["kind"] == "hook-outside")
         .unwrap_or_else(|| panic!("{text}"));
     assert_eq!(outside["fix"], "bring_in", "{text}");
+    assert!(
+        outside["how"]
+            .as_str()
+            .unwrap()
+            .contains("/hooks#hook-proposals"),
+        "{outside}"
+    );
     let hook_id = outside["id"].as_str().unwrap().to_owned();
+    let hook_name = hook_id.strip_prefix("hook:").unwrap().to_owned();
 
+    // Decision 0109 alignment: bring_in on hub-local hooks stages non-executable Kind::Hook
+    // proposals instead of committing live executable hooks directly as Actor::Agent.
+    let head_before = git(&hub.knowledge, &["rev-parse", "HEAD"]);
     let (is_error, done, text) = hub
         .call_tool(
             "bring_in",
-            json!({ "ids": ["hook-script:old-guard", hook_id] }),
+            json!({ "ids": ["hook-script:old-guard", &hook_id] }),
         )
         .await;
     assert!(!is_error, "{text}");
-    assert_eq!(done["brought_in"].as_array().unwrap().len(), 2, "{text}");
-    assert_eq!(done["commits"].as_array().unwrap().len(), 1, "{text}");
+    assert_eq!(done["status"], "pending_owner_review", "{text}");
+    assert!(
+        done["review_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/hooks#hook-proposals"),
+        "{text}"
+    );
+    assert!(done["brought_in"].as_array().unwrap().is_empty(), "{text}");
+    assert!(done["commits"].as_array().unwrap().is_empty(), "{text}");
+    let staged = done["staged_proposals"].as_array().unwrap();
+    assert_eq!(staged.len(), 2, "{text}");
+
+    // Idempotency: calling bring_in twice on the same `hook:*` returns `duplicate: true`
+    // with the same `proposal_id` and does not consume a second proposal slot.
+    let first_hook_entry = staged
+        .iter()
+        .find(|e| e["id"] == hook_id)
+        .expect("hook proposal entry");
+    assert_eq!(first_hook_entry["duplicate"], false, "{first_hook_entry}");
+    let first_hook_pid = first_hook_entry["proposal_id"].as_str().unwrap().to_owned();
+    let (dup_err, dup_done, dup_text) = hub
+        .call_tool("bring_in", json!({ "ids": [&hook_id] }))
+        .await;
+    assert!(!dup_err, "{dup_text}");
+    let dup_staged = dup_done["staged_proposals"].as_array().unwrap();
+    assert_eq!(dup_staged.len(), 1, "{dup_text}");
+    assert_eq!(dup_staged[0]["duplicate"], true, "{dup_text}");
+    assert_eq!(dup_staged[0]["proposal_id"], first_hook_pid, "{dup_text}");
+    let (_, props_after_dup, _) = hub.call_tool("list_proposals", json!({})).await;
+    assert_eq!(props_after_dup["count"], 2, "{props_after_dup}");
+
+    // Zero live files, zero git commits, zero execute bits before owner passkey approval!
+    assert_eq!(git(&hub.knowledge, &["rev-parse", "HEAD"]), head_before);
+    assert!(!hub.knowledge.join("hooks").join(&hook_name).exists());
+    assert!(
+        fs::read_to_string(&run)
+            .unwrap()
+            .contains("~/.claude/hooks/old.py"),
+        "existing hook must remain untouched before owner approval"
+    );
+    assert!(!hub.knowledge.join("hooks/old-guard/old.py").exists());
+    let proposals_file = hub.state_dir.join("proposals.json");
+    assert_eq!(
+        fs::metadata(&proposals_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(hub.releases_count(), 0);
+
+    // Agent cannot self-approve the staged hook proposals via bring_in.
+    for entry in staged {
+        let pid = entry["proposal_id"].as_str().unwrap();
+        let (err, res, raw) = hub
+            .call_tool("bring_in", json!({ "ids": [format!("proposal:{pid}")] }))
+            .await;
+        assert!(!err, "{raw}");
+        assert!(res["brought_in"].as_array().unwrap().is_empty(), "{res}");
+        assert!(
+            res["left"][0]["why"]
+                .as_str()
+                .unwrap()
+                .contains("Agents cannot approve hook proposals"),
+            "{res}"
+        );
+    }
+
+    // Owner passkey approval commits both the new hook + carried script and the repair + carried script.
+    for entry in staged {
+        let pid = entry["proposal_id"].as_str().unwrap();
+        let grant = mint_confirm_grant(format!("approve_proposal:{pid}")).await;
+        let resp = send(
+            &hub.app,
+            Request::post(format!("/proposals/{pid}/approve"))
+                .header("tailscale-user-login", LOGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf={csrf}&back=/hooks%23hook-proposals&grant={grant}&mode=enable"
+                )))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.text());
+    }
 
     // The old hook now carries its script, still executable, and calls the copy.
     let folder = hub.knowledge.join("hooks/old-guard");
@@ -1019,15 +1158,73 @@ async fn an_agent_brings_in_hooks_and_the_scripts_they_run_from_outside() {
             .unwrap()
             .contains("~/.claude/hooks")
     );
-    // The hand-made hook came in as its own folder with its script.
-    let name = hook_id.strip_prefix("hook:").unwrap();
-    let new = hub.knowledge.join("hooks").join(name);
+    assert!(
+        git(
+            &hub.knowledge,
+            &["ls-files", "-s", "hooks/old-guard/run.sh"]
+        )
+        .starts_with("100755")
+    );
+
+    // The hand-made hook came in as its own folder with its script and execute bit.
+    let new = hub.knowledge.join("hooks").join(&hook_name);
     assert!(new.join("hook.toml").is_file(), "{text}");
+    assert!(
+        git(
+            &hub.knowledge,
+            &["ls-files", "-s", &format!("hooks/{hook_name}/run.sh")]
+        )
+        .starts_with("100755")
+    );
     let script_carried = fs::read_dir(&new)
         .unwrap()
         .any(|e| e.unwrap().path().extension().is_some_and(|x| x == "py"));
     assert!(script_carried);
-    assert_eq!(hub.releases_count(), 0);
+}
+
+#[tokio::test]
+async fn bring_in_all_commits_non_hooks_and_stages_hooks_for_owner_review() {
+    let hub = setup().await;
+    let home = hub.knowledge.parent().unwrap().to_path_buf();
+
+    // Mixed outside items: one clean skill (commits live) and one outside hook (staged proposal).
+    write(
+        &home.join(".claude/skills/tidy/SKILL.md"),
+        "---\nname: tidy\ndescription: Tidies formatting\n---\n# Tidy\n",
+    );
+    write(&home.join(".claude/hooks/guard.py"), "print('ok')\n");
+    write(
+        &home.join(".claude/settings.json"),
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python3 ~/.claude/hooks/guard.py","timeout":10}]}]}}"#,
+    );
+
+    let head_before = git(&hub.knowledge, &["rev-parse", "HEAD"]);
+    let (is_error, done, text) = hub.call_tool("bring_in", json!({ "all": true })).await;
+    assert!(!is_error, "{text}");
+    assert_eq!(done["status"], "pending_owner_review", "{text}");
+    assert!(
+        done["review_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/hooks#hook-proposals"),
+        "{text}"
+    );
+    let brought: Vec<&str> = done["brought_in"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(brought, vec!["skill:tidy"], "{text}");
+    assert_eq!(done["commits"].as_array().unwrap().len(), 1, "{text}");
+    assert_ne!(git(&hub.knowledge, &["rev-parse", "HEAD"]), head_before);
+    assert!(hub.knowledge.join("skills/tidy/SKILL.md").is_file());
+
+    let staged = done["staged_proposals"].as_array().unwrap();
+    assert_eq!(staged.len(), 1, "{text}");
+    let hook_name = staged[0]["hook_name"].as_str().unwrap();
+    assert_eq!(staged[0]["duplicate"], false, "{text}");
+    assert!(!hub.knowledge.join("hooks").join(hook_name).exists());
 }
 
 #[tokio::test]

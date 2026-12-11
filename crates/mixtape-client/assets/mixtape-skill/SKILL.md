@@ -36,7 +36,7 @@ Write (each call is one git commit on the hub):
 - Memory / instructions: `upsert_memory` (`name`, `content`); `upsert_instruction`
   (`scope` `global` or project, `file`, `content`)
 - Hooks: use `propose_hook` for new/edited Global hooks (never ask the user to copy-paste
-  scripts) and share the hub review link for passkey approval; `bring_in` outside hooks.
+  scripts) and `bring_in` for outside hooks — both stage proposals for passkey approval.
 - Secrets & scanner: the hub refuses writes holding a secret or scanner-flagged text
   (instruction overrides, exfiltration, download-and-run, hidden chars), and agent writes
   are never executable. Report refusals; never work around them locally.

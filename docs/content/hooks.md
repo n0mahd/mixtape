@@ -50,8 +50,8 @@ OpenCode, Pi, and Amp use TypeScript/JavaScript plugins rather than JSON hook en
 
 ## Editing and pausing hooks
 
-- **In the hub UI:** open **Hooks** to create, edit, import, pause/enable, or delete hooks. Every hook row has an **On / Off** toggle switch to pause a hook without deleting it: pausing sets `enabled = false` in `hook.toml` (omitted when enabled), shows a **Paused** badge on the row, and causes `mxtp` to remove the hook from each harness's config while leaving the hook folder and script intact in git. Every save validates the manifest, checks the carried script for secrets, ensures the script has a shebang (`#!`) and stays under 64 KiB, sets executable permissions (`0755`), and commits in one git commit.
-- **Through the built-in MCP server:** agents can call `list_hooks` and `read_hook` (both include `enabled`), and can stage a new Global hook or a proposed edit to an existing Global hook via `propose_hook` without ever writing live executable files.
+- **In the hub UI:** open **Hooks** to create, edit, import, pause/enable, or delete hooks. On **New hook** (`/hooks/new`), expand **Import from JSON or command** to paste a hook snippet from Claude Code, Codex, Gemini CLI, Copilot CLI, Antigravity (including top-level event keys such as `pre_run_command`), or a raw shell command / `#!` script — Mixtape parses it, runs its secret detector and content scanner, fills every form field for review (with a 1-click **Load into form** picker when a paste contains multiple hooks), and commits only when you click **Create**. Every hook row has an **On / Off** toggle switch to pause a hook without deleting it: pausing sets `enabled = false` in `hook.toml` (omitted when enabled), shows a **Paused** badge on the row, and causes `mxtp` to remove the hook from each harness's config while leaving the hook folder and script intact in git. Every save validates the manifest, checks the carried script for secrets, ensures the script has a shebang (`#!`) and stays under 64 KiB, sets executable permissions (`0755`), and commits in one git commit.
+- **Through the built-in MCP server:** agents can call `list_hooks` and `read_hook` (both include `enabled`), can stage a new Global hook or a proposed edit to an existing Global hook via `propose_hook`, and when calling `bring_in` on hub-local outside hooks (`hook:*`) or hook script repairs (`hook-script:*`), Mixtape stages them as non-executable hook proposals for owner passkey review rather than committing live executable hooks directly.
 
 ## Staged hook proposals (`propose_hook`)
 
@@ -63,7 +63,7 @@ Because hooks execute shell scripts on every paired machine, AI agents can never
   - **Approve & Enable** *(passkey-confirmed)*: commits `hook.toml` active, `run.sh` (`0755`), and carried files in one git commit and triggers background sync.
   - **Approve Paused** *(passkey-confirmed)*: commits `hook.toml` with `enabled = false` and `run.sh` (`0755`) so the hook stays paused until you enable it on **Hooks**.
   - **Reject**: declines the proposal and wipes its staged files without touching git.
-- **No self-approval or CLI bypass:** neither agents (`bring_in`) nor CLI tokens (`mxtp proposals approve`) can approve a hook proposal — approval always requires your passkey confirmation in the hub browser or Mixtape Desktop.
+- **No self-approval or CLI bypass:** neither agents (`bring_in`) nor CLI tokens (`mxtp proposals approve`) can approve a hook proposal — approval always requires your passkey confirmation in the hub browser or Mixtape Desktop. Calling `bring_in` on a hub-local `hook:*` or `hook-script:*` item follows the same gate, staging a non-executable `Kind::Hook` proposal (`status: "pending_owner_review"`) at `/hooks#hook-proposals` instead of committing live hooks directly.
 - **From the CLI:**
 
 ```sh

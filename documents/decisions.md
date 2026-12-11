@@ -4359,3 +4359,34 @@ machine fault at all: a global skill whose only project has its own skill of tha
   hooks without copy-paste friction, while preserving Decision 0109's hard trust boundary:
   no agent or CLI token can activate a hook without explicit owner inspection and passkey
   confirmation.
+
+## 00XX · 2026-12-10 · Uniform passkey gate for MCP hook `bring_in` and `/hooks/new` snippet import
+
+- **Context.** While `propose_hook` and paired-machine `Kind::Hook` proposals require
+  owner passkey confirmation before any hook file or execute bit enters git, MCP
+  `bring_in` on hub-local `hook:*` and `hook-script:*` items still committed live
+  executable hooks directly as `Actor::Agent`, leaving an inconsistent gap in Decision
+  0109's boundary. Separately, owners pasting hook configs from Claude Code, Codex,
+  Gemini CLI, Antigravity, or shell one-liners onto `/hooks/new` had to transcribe each
+  field by hand.
+- **Decision.**
+  - **Stage hub-local hook `bring_in` as `Kind::Hook` proposals (`core_mcp/review.rs`, `hook_ops.rs`).**
+    Route `bring_in` for `hook:*` and `hook-script:*` through `hook_ops::prepare_brought_hook_proposal`
+    (`hook_ops::checked` + `hook_carry` + carried-file secret checks) and
+    `Proposals::submit_agent` (mode `0600`, bounded, out of git, non-executable), returning
+    `status: "pending_owner_review"` with `review_url` (`/hooks#hook-proposals`) and
+    `staged_proposals` rather than committing live executable hooks as `Actor::Agent`.
+    Owner passkey approval on `/proposals/{id}/approve` commits both the hook and any
+    carried script with their execute bits.
+  - **Manual "Import from JSON or command" on `/hooks/new` (`POST /hooks/new/import`).**
+    Add a pure snippet parser (`hook_ops::parse_hook_snippet`, zero axum types) and a
+    collapsible, zero-JS-compatible import panel on `/hooks/new` that parses Claude Code,
+    Codex, Gemini CLI (JSONC + ms timeout conversion), Copilot CLI, Antigravity (including
+    top-level snake_case events like `pre_run_command`), and raw shell commands/`#!`
+    scripts, hard-refuses secrets without reflecting them, surfaces content-scanner
+    warnings in an Imported banner, and lists multi-hook pastes with 1-click **Load into
+    form** buttons.
+- **Consequences.** Every agent-initiated hook path (`propose_hook`, paired-machine
+  proposals, and MCP `bring_in` on `hook:*` / `hook-script:*`) now enforces the same
+  non-executable staging and owner passkey confirmation gate, and owners can import pasted
+  hook snippets in one step with full preview and secret protection.

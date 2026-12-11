@@ -182,7 +182,7 @@
   },
   {
     "name": "bring_in",
-    "description": "Fold items from list_review_items into Mixtape by id (or all: true for every item whose fix is \"bring_in\"): outside skills, notes, hooks, subagents and local MCP servers, a hook's outside script, and machines' proposals. The hub reads each again from its own scan, so it comes in byte for byte; it commits on the hub and background sync sends it to every machine. An item whose text the content scanner flags or that holds a key is left for the owner; `left` says why for each.",
+    "description": "Fold items from list_review_items into Mixtape by id (or all: true for every item whose fix is \"bring_in\"). The hub reads each item again from its own scan, byte for byte. Outside skills, notes, subagents, local MCP servers, and non-hook proposals commit on the hub and background sync sends them to every machine. Hub-local hooks (`hook:*`) and hook script repairs (`hook-script:*`) are never committed or synced live by an agent — they are staged as non-executable hook proposals (`staged_proposals`, `status: \"pending_owner_review\"`) for owner passkey review at /hooks#hook-proposals. An item whose text the content scanner flags or that holds a key (or any waiting hook proposal) is left for the owner; `left` says why for each.",
     "inputSchema": {
       "type": "object",
       "properties": {

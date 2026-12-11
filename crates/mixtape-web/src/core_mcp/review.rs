@@ -4,10 +4,12 @@
 //! in itself, by the ids the list gave (decision 0118).
 //!
 //! An agent names items only by id: what comes in is read again from the hub's own scan,
-//! byte for byte, never from the agent. It goes through the same planners as the owner's
-//! Bring in buttons (`import`, `hook_repair`, `subagent_ops`, `mcp::outside_input`,
-//! `proposal_review::approve_as`) and commits as `Actor::Agent`. An item whose text the
-//! content scanner flags, or that holds a key, is left for the owner.
+//! byte for byte, never from the agent. Non-hook items go through the same planners as
+//! the owner's Bring in buttons (`import`, `subagent_ops`, `mcp::outside_input`,
+//! `proposal_review::approve_as`) and commit as `Actor::Agent`; hub-local hooks (`hook:*`
+//! and `hook-script:*`) are staged as non-executable `Kind::Hook` proposals for owner
+//! passkey review (decision 0109) rather than committed live. An item whose text the
+//! content scanner flags (for direct commits), or that holds a key, is left for the owner.
 
 use std::collections::BTreeMap;
 
@@ -288,8 +290,9 @@ fn hook_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
                     title,
                     BRING_IN,
                     format!(
-                        "bring_in adds it as hooks/{}, carrying the script it runs; every machine runs it.",
-                        h.name
+                        "bring_in stages hooks/{} (carrying the script it runs) as a non-executable hook proposal for owner passkey review at {}.",
+                        h.name,
+                        link(s, "/hooks#hook-proposals")
                     ),
                 ),
                 Some(why) => item(None, "hook-outside", title, OWNER, format!("{why}: {}", link(s, "/hooks"))),
@@ -301,13 +304,17 @@ fn hook_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
             "Hook {} runs {}, which is outside Mixtape, so machines without it skip the hook",
             r.name, r.script
         );
+        let review_href = link(s, "/hooks#hook-proposals");
         out.push(match r.action {
             "script" => item(
                 Some(format!("hook-script:{}", r.name)),
                 "hook-runs-outside",
                 title,
                 BRING_IN,
-                "bring_in copies the script into the hook's folder and has run.sh call the copy, so every machine can run it.".to_owned(),
+                format!(
+                    "bring_in stages a hook edit proposal copying the script into hooks/{} and updating run.sh for owner passkey review at {review_href}.",
+                    r.name
+                ),
             ),
             "machine" => item(
                 Some(format!("hook-script:{}", r.name)),
@@ -315,8 +322,8 @@ fn hook_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
                 title,
                 BRING_IN,
                 format!(
-                    "The script can't be brought in ({}); bring_in limits the hook to {hub}, the one machine that has it.",
-                    r.why
+                    "The script can't be brought in ({}); bring_in stages a hook edit proposal limiting hooks/{} to {hub} for owner passkey review at {review_href}.",
+                    r.why, r.name
                 ),
             ),
             _ => item(None, "hook-runs-outside", title, OWNER, r.why),
@@ -618,9 +625,56 @@ fn server_input(
 /// One planned item: the knowledge-repo plan it adds to, or a change of its own.
 enum Planned {
     Knowledge(Plan),
+    HookProposal(crate::hook_ops::PreparedHookProposal),
     Subagent(OutsideAgent),
     Server(String, mixtape_fs::mcp::ServerInput),
     Proposal(String),
+}
+
+fn first_tree(plan: &Plan) -> Option<&Tree> {
+    plan.writes.iter().find_map(|w| match w {
+        Write::Tree { tree, .. } => Some(tree),
+        _ => None,
+    })
+}
+
+fn plan_hook_script(
+    s: &AppState,
+    snap: &views::Snapshot,
+    rest: &str,
+    gone: impl Fn() -> String,
+) -> Result<Planned, String> {
+    let machine = s.this_machine();
+    let row = crate::hook_repair::rows(&snap.outside, &machine)
+        .into_iter()
+        .find(|r| r.name == rest)
+        .ok_or_else(&gone)?;
+    let k = &s.sources.knowledge;
+    let plan = match row.action {
+        "script" => {
+            crate::hook_repair::plan_bring_script(k, &snap.outside, &snap.catalog, rest, &machine)?
+        }
+        "machine" => {
+            crate::hook_repair::plan_this_machine(k, &snap.outside, &snap.catalog, rest, &machine)?
+        }
+        _ => return Err(row.why),
+    };
+    let tree = first_tree(&plan).ok_or_else(&gone)?;
+    let slug = mixtape_core::kernel::Slug::new(rest).map_err(|_| gone())?;
+    let loaded = mixtape_fs::hook_files::read(k, &slug)?;
+    let found = if row.action == "machine" {
+        format!(
+            "Limit hooks/{rest} to {} only (runs {} outside Mixtape)",
+            machine.as_deref().unwrap_or(&s.hub),
+            row.script
+        )
+    } else {
+        format!("Bring {} into hooks/{rest} on {}", row.script, s.hub)
+    };
+    let prepared =
+        crate::hook_ops::prepare_brought_hook_proposal(slug, Some(loaded.base), &found, tree)
+            .map_err(|(_, msg)| msg)?;
+    Ok(Planned::HookProposal(prepared))
 }
 
 /// Plans item `id` against a fresh scan, or says why it stays.
@@ -652,33 +706,26 @@ fn plan_item(
             &Scope::Global,
             Some(rest),
         )?),
-        "hook" => knowledge(import::plan_bring_hooks(s, snap, Some(rest))?),
-        "hook-script" => {
+        "hook" => {
             let machine = s.this_machine();
-            let row = crate::hook_repair::rows(&snap.outside, &machine)
-                .into_iter()
-                .find(|r| r.name == rest)
+            let outside_hook = snap
+                .outside
+                .hooks
+                .iter()
+                .find(|h| !h.kept && import::hook_blocked(h, &machine).is_none() && h.name == rest)
                 .ok_or_else(gone)?;
-            let k = &s.sources.knowledge;
-            let plan = match row.action {
-                "script" => crate::hook_repair::plan_bring_script(
-                    k,
-                    &snap.outside,
-                    &snap.catalog,
-                    rest,
-                    &machine,
-                )?,
-                "machine" => crate::hook_repair::plan_this_machine(
-                    k,
-                    &snap.outside,
-                    &snap.catalog,
-                    rest,
-                    &machine,
-                )?,
-                _ => return Err(row.why),
-            };
-            knowledge(Some(plan))
+            let plan = import::plan_bring_hooks(s, snap, Some(rest))?.ok_or_else(gone)?;
+            let tree = first_tree(&plan).ok_or_else(gone)?;
+            let slug = mixtape_core::kernel::Slug::new(rest).map_err(|_| gone())?;
+            let found = format!(
+                "{} · {} in {}",
+                outside_hook.kind, outside_hook.event, outside_hook.config
+            );
+            let prepared = crate::hook_ops::prepare_brought_hook_proposal(slug, None, &found, tree)
+                .map_err(|(_, msg)| msg)?;
+            Ok(Planned::HookProposal(prepared))
         }
+        "hook-script" => plan_hook_script(s, snap, rest, gone),
         "subagent" => {
             let item = defs
                 .iter()
@@ -733,6 +780,7 @@ fn refusal(e: ChangeError) -> String {
 #[derive(Default)]
 struct Tally {
     brought: Vec<String>,
+    staged: Vec<Value>,
     left: Vec<Value>,
     commits: Vec<String>,
 }
@@ -867,24 +915,46 @@ async fn commit_servers(
 fn answer(s: &AppState, t: &Tally) -> ToolOutcome {
     let reach = super::Reach::of(s);
     let syncing = !t.commits.is_empty() && reach.sends(s);
+    let review_url = link(s, "/hooks#hook-proposals");
     let again = "Run list_review_items again: a brought-in MCP server's hand-made copies now show as mcp-duplicate items to remove on each machine.";
-    let next_step = if t.brought.is_empty() {
-        "Nothing came in; `left` says why for each.".to_owned()
-    } else {
-        match reach.waiting(&hub_url(s)) {
+    let next_step = match (t.brought.is_empty(), t.staged.is_empty()) {
+        (true, true) => "Nothing came in; `left` says why for each.".to_owned(),
+        (true, false) => format!(
+            "Staged {} for owner passkey review — not committed, executable, or synced yet. Ask the owner to inspect and approve at {review_url}.",
+            crate::views::plural(t.staged.len(), "hook proposal", "hook proposals")
+        ),
+        (false, true) => match reach.waiting(&hub_url(s)) {
             None => format!(
                 "Committed on the hub; background sync sends it to the owner's machines. {again}"
             ),
             Some(why) => format!("Committed on the hub. {why} {again}"),
+        },
+        (false, false) => {
+            let committed = match reach.waiting(&hub_url(s)) {
+                None => {
+                    "Non-hook items committed on the hub and syncing in the background.".to_owned()
+                }
+                Some(why) => why,
+            };
+            format!(
+                "{committed} Staged {} for owner passkey review at {review_url} — hooks are not committed, executable, or synced until approved.",
+                crate::views::plural(t.staged.len(), "hook proposal", "hook proposals")
+            )
         }
     };
-    ToolOutcome::ok(json!({
+    let mut payload = json!({
         "brought_in": t.brought,
+        "staged_proposals": t.staged,
         "left": t.left,
         "commits": t.commits,
         "syncing": syncing,
         "next_step": next_step,
-    }))
+    });
+    if !t.staged.is_empty() {
+        payload["status"] = json!("pending_owner_review");
+        payload["review_url"] = json!(review_url);
+    }
+    ToolOutcome::ok(payload)
 }
 
 /// `bring_in`: folds the named items (or every one that can come in) into Mixtape as an
@@ -922,18 +992,31 @@ pub(crate) async fn bring_in(s: &AppState, machine: &str, args: Value) -> ToolOu
     commit_knowledge(s, actor, knowledge, &mut t).await;
     commit_servers(s, actor, adds, &mut t).await;
     for (id, p) in rest {
-        let outcome = match p {
-            Planned::Subagent(item) => {
-                match crate::subagent_ops::plan_bring_in(&s.sources.knowledge, &item, false) {
-                    Ok(Some((repos, apply))) => change::commit_as(s, actor, repos, apply).await,
-                    Ok(None) => Ok(Outcome::Unchanged),
-                    Err(why) => Err(ChangeError::Refused(why)),
+        match p {
+            Planned::HookProposal(prepared) => {
+                match crate::hook_ops::stage_prepared_hook_proposal(s, machine, prepared).await {
+                    Ok(mut staged) => {
+                        staged["id"] = json!(id);
+                        t.staged.push(staged);
+                    }
+                    Err((_, why)) => t.leave(&id, &why),
                 }
             }
-            Planned::Proposal(pid) => crate::proposal_review::approve_as(s, actor, &pid).await,
-            Planned::Knowledge(_) | Planned::Server(..) => continue,
-        };
-        t.record(vec![id], outcome);
+            Planned::Subagent(item) => {
+                let outcome =
+                    match crate::subagent_ops::plan_bring_in(&s.sources.knowledge, &item, false) {
+                        Ok(Some((repos, apply))) => change::commit_as(s, actor, repos, apply).await,
+                        Ok(None) => Ok(Outcome::Unchanged),
+                        Err(why) => Err(ChangeError::Refused(why)),
+                    };
+                t.record(vec![id], outcome);
+            }
+            Planned::Proposal(pid) => {
+                let outcome = crate::proposal_review::approve_as(s, actor, &pid).await;
+                t.record(vec![id], outcome);
+            }
+            Planned::Knowledge(_) | Planned::Server(..) => {}
+        }
     }
     answer(s, &t)
 }

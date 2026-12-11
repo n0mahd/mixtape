@@ -833,6 +833,11 @@ fn hook_routes() -> Router<AppState> {
             get(hook_pages::new_form).post(hook_pages::create),
         )
         .route(
+            "/hooks/new/import",
+            post(hook_pages::import_snippet)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
             "/hooks/{scope}/{name}/edit",
             get(hook_pages::edit_form).post(hook_pages::save),
         )

@@ -1,5 +1,62 @@
 {% extends "base.html" %}
 {% block content %}
+<div class="hook-form">
+  {% if f.new %}
+  <details class="section folded" id="hook-import"{% if f.import.open %} open{% endif %}>
+    <summary class="section-head">
+      <h2>Import from JSON or command</h2>
+      <span class="count">{% if !f.import.choices.is_empty() %}{{ f.import.choices.len() }} found{% else %}Paste{% endif %}</span>
+      <span class="chev" aria-hidden="true"></span>
+    </summary>
+    <form method="post" action="/hooks/new/import">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <div class="form-body">
+        {% if !f.import.error.is_empty() %}
+        <p class="marginalia warn-note" role="alert">{{ f.import.error }}</p>
+        {% endif %}
+        <label class="field" for="hook-import-snippet">JSON or shell command
+          <textarea id="hook-import-snippet" class="script-text" name="snippet" rows="6" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder='{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python3 ~/.claude/hooks/guard.py"}]}]}}' aria-describedby="hook-import-hint">{{ f.import.snippet }}</textarea>
+        </label>
+        <span id="hook-import-hint" class="field-hint">Claude Code, Codex, Gemini CLI, Antigravity JSON, or a shell command.</span>
+        <div class="editor-actions form-actions">
+          <button class="button-plain" type="submit">Parse &amp; fill form</button>
+        </div>
+      </div>
+      {% if !f.import.choices.is_empty() %}
+      <div class="section-head sub-head">
+        <h3>Parsed hooks</h3>
+        <span class="count">{{ f.import.choices.len() }}</span>
+      </div>
+      <ul class="rows">
+        {% for c in f.import.choices %}
+        <li class="row static">
+          <span class="row-main">
+            <span class="row-title-line">
+              <span class="row-name">{{ c.name }}</span>
+              {% if c.has_warnings %}<span class="row-flag risk-flag">{% include "flag_icon.html" %}<span class="risk-text">Flagged</span></span>{% endif %}
+            </span>
+            <span class="row-desc">{{ c.event_label }}{% if !c.matcher.is_empty() %} · {{ c.matcher }}{% endif %} · <span class="mono">{{ c.command_preview }}</span></span>
+          </span>
+          <button class="button-plain button-small" type="submit" name="pick" value="{{ c.index }}" aria-label="Load {{ c.name }} into form"{% if c.selected %} disabled{% endif %}>{% if c.selected %}Loaded{% else %}Load into form{% endif %}</button>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </form>
+  </details>
+
+  {% if let Some(b) = f.import.banner %}
+  <section class="section hook-preview" aria-labelledby="import-banner-head" data-import-banner>
+    <div class="section-head"><h2 id="import-banner-head">Imported</h2><span class="count">{{ b.format }}</span></div>
+    <div class="form-body">
+      <p class="ok-line" data-import-status="{% if b.warnings.is_empty() %}clean{% else %}flagged{% endif %}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span>{{ b.summary }}</span></p>
+      {% for note in b.notes %}<p class="field-hint">{{ note }}</p>{% endfor %}
+      {% for warn in b.warnings %}<p class="problem-line" data-import-warning>{% include "problem_icon.html" %}<span>{{ warn }}</span></p>{% endfor %}
+    </div>
+  </section>
+  {% endif %}
+  {% endif %}
+
 <form class="hook-form" method="post" action="{{ f.action }}"{% if send_on_save %} data-send-on-save{% endif %}>
   <input type="hidden" name="csrf" value="{{ page.csrf }}">
   <input type="hidden" name="base" value="{{ f.base }}">
@@ -114,4 +171,5 @@
     <a class="link-cap" href="/hooks">Cancel</a>
   </div>
 </form>
+</div>
 {% endblock %}

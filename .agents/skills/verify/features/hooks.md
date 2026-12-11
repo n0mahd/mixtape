@@ -4,6 +4,7 @@
 - `GET /hooks`
 - `GET /hooks/new`
 - `POST /hooks/new`
+- `POST /hooks/new/import` (Parse a pasted hook JSON or shell command into `/hooks/new`)
 - `GET /hooks/{scope}/{name}/edit`
 - `POST /hooks/{scope}/{name}/edit`
 - `POST /hooks/{scope}/{name}/enabled`
@@ -49,7 +50,12 @@
   in and **This machine only** refuse to add a limit.
 - Both sections fold from their header and stay folded for the visit.
 - **New hook** (signed in, the toolbar) and **Edit hook** (a Global hook's drawer): one form
-  in sheets: name (new only), description; When it runs (a segmented control of the five
+  in sheets: optional collapsible **Import from JSON or command** panel on `/hooks/new`
+  (`POST /hooks/new/import`, works with and without JS: pastes Claude Code, Codex, Gemini CLI,
+  Copilot CLI, Antigravity JSON, or a raw shell command / `#!` script, hard-refuses secrets,
+  surfaces content-scanner warnings in an Imported preview banner, auto-fills all form fields,
+  and offers a 1-click **Load into form** list when a paste contains multiple hooks); name
+  (new only), description; When it runs (a segmented control of the five
   events; Tools shows only for Before a tool and After a tool), timeout in seconds; Agents
   (Every agent, or Only with the agents Mixtape writes hooks for); the script (file name
   for a new hook, `run.sh` by default; text starting with `#!`, saved executable). An edit
