@@ -282,6 +282,7 @@
       "upsert_instruction",
       "upsert_memory",
       "bring_in",
+      "propose_edit",
       "propose_hook",
       "Artifact tools",
       "list_artifacts",

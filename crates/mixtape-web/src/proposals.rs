@@ -11,6 +11,7 @@
 //! [`Status`] the machine asks about stays, for a while. A machine's token reaches only
 //! its own proposals.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -40,6 +41,25 @@ pub(crate) const KEEP_DECIDED_FOR: u64 = 30 * 24 * 60 * 60;
 /// The file is never read past this (every waiting proposal at its largest, base64).
 const MAX_FILE: u64 = (proposal::MAX_OPEN as u64) * (proposal::MAX_BODY as u64);
 
+/// Which repository a [`Kind::Edit`] proposal targets (`Knowledge` by default).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "repo", content = "project", rename_all = "kebab-case")]
+pub(crate) enum EditTarget {
+    #[default]
+    Knowledge,
+    PublicSkills,
+    Project(mixtape_core::kernel::Slug),
+}
+
+/// Optional metadata carried by an agent-staged proposal.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AgentStageMeta {
+    pub hook_base: Option<String>,
+    pub summary: Option<String>,
+    pub edit_target: Option<EditTarget>,
+    pub edit_base: Option<BTreeMap<String, Option<String>>>,
+}
+
 /// One proposal as the hub keeps it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Stored {
@@ -56,13 +76,23 @@ pub(crate) struct Stored {
     pub decided_at: Option<u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
-    /// True when staged by an agent via MCP (`propose_hook`) rather than a paired machine sync.
+    /// True when staged by an agent via MCP (`propose_hook` / `propose_edit`) rather than a paired machine sync.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_proposed: bool,
     /// For a hook proposal editing an existing hook: the live hook's [`hook_files::Loaded::base`]
     /// fingerprint at submission time, so approval refuses concurrent edits cleanly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_base: Option<String>,
+    /// Short human-readable rationale for a staged edit proposal (e.g. from `propose_edit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Which repository a [`Kind::Edit`] proposal targets (`None` means Knowledge).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_target: Option<EditTarget>,
+    /// Per-file SHA-256 hex digest at staging time (`None` for a net-new file), keyed by the
+    /// proposal's logical file path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_base: Option<BTreeMap<String, Option<String>>>,
     /// What the machine or agent sent. Once decided, its files are dropped.
     pub proposal: NewProposal,
 }
@@ -89,6 +119,169 @@ impl Stored {
     pub(crate) fn files(&self) -> Result<Vec<(String, Vec<u8>, bool)>, String> {
         decode(&self.proposal)
     }
+
+    /// The repository a [`Kind::Edit`] proposal targets (defaults to Knowledge).
+    pub(crate) fn target_repo(&self) -> EditTarget {
+        self.edit_target.clone().unwrap_or_default()
+    }
+}
+
+/// SHA-256 hex digest of `bytes`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// SHA-256 hex digest of a regular file at `root.join(rel)`, or `None` when the file does
+/// not exist yet. Refuses symlinks and non-regular files.
+pub(crate) fn file_hash(root: &Path, rel: &str) -> Result<Option<String>, String> {
+    let path = root.join(rel);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{rel} is a symlink and cannot be updated via a proposal."
+        )),
+        Ok(meta) if meta.is_file() => {
+            let bytes = std::fs::read(&path).map_err(|e| format!("Couldn't read {rel}: {e}."))?;
+            Ok(Some(sha256_hex(&bytes)))
+        }
+        Ok(_) => Err(format!("{rel} is not a regular file.")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Couldn't inspect {rel}: {e}.")),
+    }
+}
+
+/// Maps a logical [`Kind::Edit`] path onto the actual relative path inside `target`.
+pub(crate) fn resolve_edit_repo_path(
+    target: &EditTarget,
+    logical_path: &str,
+) -> Result<String, String> {
+    proposal::check_path(logical_path).map_err(|e| e.to_string())?;
+    match target {
+        EditTarget::Knowledge => Ok(logical_path.to_owned()),
+        EditTarget::PublicSkills => {
+            let rest = logical_path.strip_prefix("skills/").ok_or_else(|| {
+                format!("Public skill edits must be under skills/<name>/..., not {logical_path:?}.")
+            })?;
+            let (slug, file) = rest.split_once('/').ok_or_else(|| {
+                format!("Public skill edit path {logical_path:?} must name a file inside a skill folder.")
+            })?;
+            mixtape_core::kernel::Slug::new(slug)
+                .map_err(|_| format!("Invalid skill slug {slug:?} in {logical_path:?}."))?;
+            if file.is_empty() {
+                return Err(format!("Invalid file path {logical_path:?}."));
+            }
+            Ok(rest.to_owned())
+        }
+        EditTarget::Project(_) => {
+            if matches!(logical_path, "AGENTS.md" | "CLAUDE.md") {
+                return Ok(logical_path.to_owned());
+            }
+            if let Some(rest) = logical_path.strip_prefix("skills/") {
+                let (slug, file) = rest.split_once('/').ok_or_else(|| {
+                    format!("Project skill edit path {logical_path:?} must name a file inside a skill folder.")
+                })?;
+                mixtape_core::kernel::Slug::new(slug)
+                    .map_err(|_| format!("Invalid skill slug {slug:?} in {logical_path:?}."))?;
+                if file.is_empty() {
+                    return Err(format!("Invalid file path {logical_path:?}."));
+                }
+                return Ok(format!(".agents/skills/{rest}"));
+            }
+            Err(format!(
+                "Project edits may change only AGENTS.md, CLAUDE.md, or skills/<name>/..., not {logical_path:?}."
+            ))
+        }
+    }
+}
+
+/// Checks a stored proposal (including project / public-skill `Kind::Edit` targets).
+pub(crate) fn validate_stored(stored: &Stored) -> Result<(), String> {
+    if stored.proposal.kind != Kind::Edit
+        || matches!(stored.edit_target, None | Some(EditTarget::Knowledge))
+    {
+        validate(&stored.proposal)?;
+        if stored.proposal.kind == Kind::Edit {
+            check_edit_skill_autostart(&stored.proposal)?;
+        }
+        return Ok(());
+    }
+    let p = &stored.proposal;
+    let target = stored.target_repo();
+    let files = decode(p)?;
+    let key_ok = p.key.len() == 32
+        && p.key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !key_ok {
+        return Err(proposal::Refused::Key.to_string());
+    }
+    if p.found.chars().count() > proposal::MAX_FOUND || p.found.chars().any(char::is_control) {
+        return Err(proposal::Refused::Found.to_string());
+    }
+    if p.project.is_some() {
+        return Err(proposal::Refused::Project.to_string());
+    }
+    if p.name.is_empty() || p.name.chars().count() > 120 || p.name.chars().any(char::is_control) {
+        return Err(proposal::Refused::Name(p.name.clone()).to_string());
+    }
+    if p.files.is_empty() {
+        return Err(proposal::Refused::Empty.to_string());
+    }
+    if p.files.len() > proposal::MAX_FILES {
+        return Err(proposal::Refused::TooManyFiles.to_string());
+    }
+    let total_bytes: usize = files.iter().map(|(_, b, _)| b.len()).sum();
+    if total_bytes > proposal::MAX_BYTES {
+        return Err(proposal::Refused::TooBig.to_string());
+    }
+    let mut seen = BTreeSet::new();
+    for (path, bytes, _) in &files {
+        resolve_edit_repo_path(&target, path)?;
+        if !seen.insert(path.to_lowercase()) {
+            return Err(proposal::Refused::Case(path.clone()).to_string());
+        }
+        if let Some(rest) = path.strip_prefix("skills/")
+            && let Some((_, inner)) = rest.split_once('/')
+        {
+            let parts: Vec<&str> = inner.split('/').collect();
+            if mixtape_harness::skills::starts_by_itself(&parts) {
+                return Err(format!(
+                    "{path} starts by itself when an agent loads a skill; keep it out of Mixtape"
+                ));
+            }
+        }
+        if let Ok(text) = std::str::from_utf8(bytes)
+            && let Some(line) = secret_line(text)
+        {
+            return Err(format!(
+                "{path} looks like it holds a key (line {line}); take it out and send it again"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_edit_skill_autostart(p: &NewProposal) -> Result<(), String> {
+    for f in &p.files {
+        if let Some(rest) = f.path.strip_prefix("skills/")
+            && let Some((_, inner)) = rest.split_once('/')
+        {
+            let parts: Vec<&str> = inner.split('/').collect();
+            if mixtape_harness::skills::starts_by_itself(&parts) {
+                return Err(format!(
+                    "{} starts by itself when an agent loads a skill; keep it out of Mixtape",
+                    f.path
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Why a proposal wasn't kept.
@@ -233,6 +426,9 @@ impl Proposals {
             note: String::new(),
             agent_proposed: false,
             hook_base: None,
+            summary: None,
+            edit_target: None,
+            edit_base: None,
             proposal: p,
         };
         let status = stored.status();
@@ -257,6 +453,25 @@ impl Proposals {
         hook_base: Option<String>,
         now: u64,
     ) -> Result<(Stored, bool), Refusal> {
+        self.submit_agent_with(
+            machine,
+            p,
+            AgentStageMeta {
+                hook_base,
+                ..Default::default()
+            },
+            now,
+        )
+    }
+
+    /// Stages an agent-submitted proposal (hook or edit) with optional target/base metadata.
+    pub(crate) fn submit_agent_with(
+        &self,
+        machine: &str,
+        p: NewProposal,
+        meta: AgentStageMeta,
+        now: u64,
+    ) -> Result<(Stored, bool), Refusal> {
         let client_id = format!("{AGENT_CLIENT_PREFIX}{machine}");
         let mut list = self.lock();
         if let Some(s) = list.iter().find(|s| {
@@ -267,7 +482,23 @@ impl Proposals {
         }) {
             return Ok((s.clone(), false));
         }
-        validate(&p).map_err(Refusal::Rule)?;
+        let stored = Stored {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            client_id,
+            machine: machine.to_owned(),
+            user: "agent".to_owned(),
+            received_at: now,
+            state: Stage::Waiting,
+            decided_at: None,
+            note: String::new(),
+            agent_proposed: true,
+            hook_base: meta.hook_base,
+            summary: meta.summary,
+            edit_target: meta.edit_target,
+            edit_base: meta.edit_base,
+            proposal: p,
+        };
+        validate_stored(&stored).map_err(Refusal::Rule)?;
         let waiting = |s: &&Stored| s.state == Stage::Waiting;
         let agent_open = list.iter().filter(waiting).filter(|s| s.is_agent()).count();
         if agent_open >= proposal::MAX_OPEN_AGENT {
@@ -282,19 +513,6 @@ impl Proposals {
                 proposal::MAX_OPEN
             )));
         }
-        let stored = Stored {
-            id: uuid::Uuid::new_v4().simple().to_string(),
-            client_id,
-            machine: machine.to_owned(),
-            user: "agent".to_owned(),
-            received_at: now,
-            state: Stage::Waiting,
-            decided_at: None,
-            note: String::new(),
-            agent_proposed: true,
-            hook_base,
-            proposal: p,
-        };
         let mut next = list.clone();
         next.push(stored.clone());
         self.save(&mut next, now).map_err(Refusal::Failed)?;
@@ -635,6 +853,9 @@ mod tests {
                 note: String::new(),
                 agent_proposed: false,
                 hook_base: None,
+                summary: None,
+                edit_target: None,
+                edit_base: None,
                 proposal: note(&hex(i), "a", "A"),
             })
             .collect();

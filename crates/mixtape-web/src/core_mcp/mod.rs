@@ -22,7 +22,7 @@
 mod artifacts;
 mod context;
 pub(crate) mod read;
-mod review;
+pub(crate) mod review;
 mod schema;
 pub(crate) mod write;
 
@@ -144,6 +144,7 @@ pub(crate) fn is_write_tool(name: &str) -> bool {
             | "upsert_memory"
             | "set_skill_agents"
             | "add_skill_from_github"
+            | "propose_edit"
             | "propose_hook"
             | "request_secret_link"
             | "publish_artifact"
@@ -429,11 +430,12 @@ async fn dispatch_tool(s: &AppState, machine: &str, name: &str, args: Value) -> 
         "list_machines" => read::list_machines(s),
         "list_review_items" => review::list_review_items(s).await,
         "bring_in" => review::bring_in(s, machine, args).await,
-        "upsert_skill" => write::into_tool(s, write::upsert_skill(s, agent, args).await),
+        "upsert_skill" => write::upsert_skill_tool(s, machine, args).await,
         "delete_skill" => write::into_tool(s, write::delete_skill(s, agent, args).await),
         "set_skill_placement" => {
             write::into_tool(s, write::set_skill_placement(s, agent, args).await)
         }
+        "propose_edit" => write::propose_edit(s, machine, args).await,
         // No `upsert_hook`: a hook is a script every paired machine runs, so only the owner
         // commits one (the hub's editor, `mxtp hooks` with a CLI token, or passkey-approved
         // `propose_hook` review).

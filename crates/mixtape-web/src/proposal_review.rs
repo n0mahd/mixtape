@@ -29,7 +29,7 @@ use crate::auth::safe_next;
 use crate::change::{self, Apply, ChangeError, Owner, RepoChange};
 use crate::hook_ops::{self, HookInput};
 use crate::import::{Plan, Write};
-use crate::proposals::Stored;
+use crate::proposals::{self, EditTarget, Stored};
 use crate::views::{Notice, Risk};
 
 /// One line of a unified diff for a staged hook edit proposal.
@@ -88,6 +88,16 @@ pub(crate) enum ApproveMode {
 #[derive(Debug, Clone)]
 pub struct HookFileDiff {
     pub path: String,
+    pub lines: Vec<DiffLine>,
+}
+
+/// Unified diff for one file of a `Kind::Edit` proposal against what Mixtape currently holds.
+#[derive(Debug, Clone)]
+pub struct EditFileDiff {
+    pub path: String,
+    pub is_new: bool,
+    pub added: usize,
+    pub removed: usize,
     pub lines: Vec<DiffLine>,
 }
 
@@ -154,10 +164,14 @@ pub struct Row {
     pub replaces: bool,
     /// Why it can't be brought in as it is; empty when it can.
     pub blocked: String,
-    /// A hook, skill, or edit: bringing it in requires owner passkey confirmation.
+    /// A hook, skill, or script-bearing edit: bringing it in requires owner passkey confirmation.
     pub needs_tap: bool,
-    /// True when a skill proposal carries executable or script files.
+    /// True when a skill or edit proposal carries executable or script files.
     pub has_scripts: bool,
+    /// True when staged by an agent via MCP (`propose_hook` / `propose_edit`) rather than a machine.
+    pub is_agent: bool,
+    /// Unified diffs against live Mixtape files when `kind == "edit"`.
+    pub diffs: Vec<EditFileDiff>,
     /// Parsed hook metadata and diffs when `kind == "hook"`.
     pub hook: Option<HookProposalView>,
 }
@@ -189,13 +203,134 @@ fn description(frontmatter: &str) -> String {
         .map_or_else(String::new, |d| d.trim().trim_matches('"').to_owned())
 }
 
-/// What Knowledge holds now at `rel`: None when nothing.
-fn held(s: &AppState, rel: &str) -> Option<Vec<u8>> {
-    let at = s.sources.knowledge.join(rel);
+/// What `root` holds now at `rel`: None when nothing (refuses symlinks).
+fn held_in(root: &std::path::Path, rel: &str) -> Option<Vec<u8>> {
+    let at = root.join(rel);
     std::fs::symlink_metadata(&at)
         .ok()
         .filter(std::fs::Metadata::is_file)
         .and_then(|_| std::fs::read(&at).ok())
+}
+
+/// What Knowledge holds now at `rel`: None when nothing.
+fn held(s: &AppState, rel: &str) -> Option<Vec<u8>> {
+    held_in(&s.sources.knowledge, rel)
+}
+
+fn resolve_edit_target_root(
+    s: &AppState,
+    target: &EditTarget,
+) -> Result<(RepoKind, PathBuf), String> {
+    match target {
+        EditTarget::Knowledge => Ok((RepoKind::Knowledge, s.sources.knowledge.clone())),
+        EditTarget::PublicSkills => s
+            .sources
+            .public_skills
+            .clone()
+            .map(|p| (RepoKind::PublicSkills, p))
+            .ok_or_else(|| "Public skills aren't configured on this hub.".to_owned()),
+        EditTarget::Project(slug) => s
+            .sources
+            .projects
+            .iter()
+            .find(|p| &p.name == slug)
+            .map(|p| (RepoKind::Project(slug.clone()), p.root.clone()))
+            .ok_or_else(|| format!("Project {slug} is no longer registered on this hub.")),
+    }
+}
+
+/// Whether a [`Kind::Edit`] proposal carries any executable, script, auto-starting, or hook file.
+pub(crate) fn edit_has_scripts(stored: &Stored) -> bool {
+    if stored.proposal.kind != Kind::Edit {
+        return false;
+    }
+    stored.proposal.files.iter().any(|f| {
+        if f.executable
+            || f.path.starts_with("hooks/")
+            || mixtape_core::distribution::is_script_path(&f.path)
+        {
+            return true;
+        }
+        if let Some(rest) = f.path.strip_prefix("skills/")
+            && let Some((_, inner)) = rest.split_once('/')
+        {
+            let parts: Vec<&str> = inner.split('/').collect();
+            if mixtape_harness::skills::starts_by_itself(&parts) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// Verifies per-file base hashes for a [`Kind::Edit`] proposal against `root`.
+///
+/// When `stored.edit_base` is present, compares each target file's current SHA-256 hash on
+/// disk against the recorded base hash (`None` for net-new files), so unrelated commits in
+/// the same repository (e.g. `Memory = On` writing a memory note) never falsely stale an
+/// instruction or skill suggestion. Falls back to per-file comparison against `p.base` in
+/// git for legacy paired-machine edits.
+fn check_edit_base(root: &std::path::Path, target: &EditTarget, stored: &Stored) -> Option<String> {
+    let p = &stored.proposal;
+    if let Some(base_map) = &stored.edit_base {
+        for f in &p.files {
+            let Some(expected) = base_map.get(&f.path) else {
+                return Some(format!(
+                    "{} is missing its base version check. Dismiss this suggestion and try again.",
+                    f.path
+                ));
+            };
+            let repo_rel = match proposals::resolve_edit_repo_path(target, &f.path) {
+                Ok(r) => r,
+                Err(why) => return Some(why),
+            };
+            match proposals::file_hash(root, &repo_rel) {
+                Ok(current) if current == *expected => {}
+                Ok(_) => {
+                    return Some(if expected.is_none() {
+                        format!(
+                            "{} already appeared in Mixtape since this suggestion was made. Dismiss it if no longer needed.",
+                            f.path
+                        )
+                    } else {
+                        format!(
+                            "{} changed in Mixtape since this suggestion was made. Dismiss it and suggest again if still needed.",
+                            f.path
+                        )
+                    });
+                }
+                Err(why) => return Some(why),
+            }
+        }
+        return None;
+    }
+    let base = p.base.as_ref()?;
+    let Ok(repo) = mixtape_git::Repo::open(root) else {
+        return Some(format!(
+            "Mixtape couldn't check whether the edited files changed since {} sent this.",
+            stored.machine
+        ));
+    };
+    if !repo.has_commit(base.as_str()) {
+        return Some(format!(
+            "Mixtape changed since {} made this edit. Decline it and make it again there.",
+            stored.machine
+        ));
+    }
+    for f in &p.files {
+        let base_bytes = repo
+            .file_at(base.as_str(), &f.path, proposal::MAX_BYTES as u64)
+            .ok()
+            .flatten();
+        let curr_bytes = held_in(root, &f.path);
+        if base_bytes != curr_bytes {
+            return Some(format!(
+                "{} changed in Mixtape since {} made this edit. Decline it and make it again there.",
+                f.path, stored.machine
+            ));
+        }
+    }
+    None
 }
 
 fn exists(s: &AppState, rel: &str) -> bool {
@@ -258,16 +393,12 @@ fn blocked(s: &AppState, stored: &Stored) -> Option<String> {
             }
         }
         Kind::Edit => {
-            let base = p.base.as_ref()?;
-            let head = mixtape_git::Repo::open(&s.sources.knowledge)
-                .and_then(|r| r.head())
-                .map_or_else(|_| String::new(), |(commit, _)| commit);
-            (head != base.as_str()).then(|| {
-                format!(
-                    "Mixtape changed since {} made this edit. Decline it and make it again there.",
-                    stored.machine
-                )
-            })
+            let target = stored.target_repo();
+            let (_, root) = match resolve_edit_target_root(s, &target) {
+                Ok(v) => v,
+                Err(why) => return Some(why),
+            };
+            check_edit_base(&root, &target, stored)
         }
         _ => None,
     }
@@ -368,12 +499,21 @@ fn row(s: &AppState, stored: &Stored) -> Row {
     let mut flags = Vec::new();
     let mut code = Vec::new();
     let mut binary = Vec::new();
+    let mut diffs = Vec::new();
     let mut preview_html = String::new();
-    let mut desc = String::new();
+    let mut desc = stored.summary.clone().unwrap_or_default();
     let several = files.len() > 1;
+    let edit_target = (p.kind == Kind::Edit).then(|| stored.target_repo());
+    let edit_root = edit_target
+        .as_ref()
+        .and_then(|t| resolve_edit_target_root(s, t).ok())
+        .map(|(_, root)| root);
+    let mut edit_all_same = p.kind == Kind::Edit && !files.is_empty();
+    let mut edit_any_existing = false;
     for (path, bytes, _) in &files {
         let Ok(text) = std::str::from_utf8(bytes) else {
             binary.push(path.clone());
+            edit_all_same = false;
             continue;
         };
         flags.extend(
@@ -381,9 +521,41 @@ fn row(s: &AppState, stored: &Stored) -> Row {
                 .into_iter()
                 .map(|f| if several { f.in_file(path) } else { f }),
         );
-        if main.as_deref() == Some(path.as_str()) {
+        if p.kind == Kind::Edit {
+            let old = edit_target
+                .as_ref()
+                .zip(edit_root.as_deref())
+                .and_then(|(target, root)| {
+                    proposals::resolve_edit_repo_path(target, path)
+                        .ok()
+                        .and_then(|rel| held_in(root, &rel))
+                });
+            if old.is_some() {
+                edit_any_existing = true;
+            }
+            if old.as_deref() != Some(bytes.as_slice()) {
+                edit_all_same = false;
+                if let Some(lines) = unified_diff(old.as_deref(), bytes)
+                    && !lines.is_empty()
+                {
+                    let added = lines.iter().filter(|l| l.class == "add").count();
+                    let removed = lines.iter().filter(|l| l.class == "del").count();
+                    diffs.push(EditFileDiff {
+                        path: path.clone(),
+                        is_new: old.is_none(),
+                        added,
+                        removed,
+                        lines,
+                    });
+                } else {
+                    code.push((path.clone(), text.to_owned()));
+                }
+            }
+        } else if main.as_deref() == Some(path.as_str()) {
             let (front, body) = split_frontmatter(text);
-            desc = description(front);
+            if desc.is_empty() {
+                desc = description(front);
+            }
             preview_html = crate::markdown::render(
                 &Untrusted::new(Markdown(body.to_owned())),
                 &HashSet::new(),
@@ -413,20 +585,43 @@ fn row(s: &AppState, stored: &Stored) -> Row {
                 !global_now.is_empty()
                     && mixtape_harness::instructions::contained(own, &global_now, |_| false)
             })
+    } else if p.kind == Kind::Edit {
+        edit_all_same
     } else {
         one_file && now.is_some() && now.as_deref() == incoming
     };
     let goes_to = if p.kind == Kind::Instruction {
         "AGENTS.md (merged)".to_owned()
+    } else if p.kind == Kind::Edit {
+        match files.as_slice() {
+            [(only, _, _)] => only.clone(),
+            [] => "Knowledge".to_owned(),
+            many => {
+                let first_prefix = many[0].0.split('/').take(2).collect::<Vec<_>>().join("/");
+                if many[0].0.starts_with("skills/")
+                    && many
+                        .iter()
+                        .all(|(fp, _, _)| fp.starts_with(&format!("{first_prefix}/")))
+                {
+                    first_prefix
+                } else {
+                    many.iter()
+                        .take(3)
+                        .map(|(fp, _, _)| fp.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            }
+        }
     } else if one_file {
         file_rel(p)
     } else {
         proposal::destination(p)
     };
-    let project = p
-        .project
-        .as_ref()
-        .map_or_else(String::new, ToString::to_string);
+    let project = match (&p.project, &edit_target) {
+        (Some(slug), _) | (_, Some(EditTarget::Project(slug))) => slug.to_string(),
+        _ => String::new(),
+    };
     let scope_label = if p.kind == Kind::Note {
         if !project.is_empty() {
             project.clone()
@@ -437,16 +632,23 @@ fn row(s: &AppState, stored: &Stored) -> Row {
         }
     } else if p.kind == Kind::Instruction {
         "Global".to_owned()
+    } else if p.kind == Kind::Edit {
+        match edit_target.as_ref().unwrap_or(&EditTarget::Knowledge) {
+            EditTarget::Knowledge => "Global".to_owned(),
+            EditTarget::PublicSkills => "Public".to_owned(),
+            EditTarget::Project(slug) => slug.to_string(),
+        }
     } else {
         project.clone()
     };
-    let has_scripts = p.kind == Kind::Skill
+    let has_scripts = (p.kind == Kind::Skill
         && files.iter().any(|(path, _, executable)| {
             let parts: Vec<&str> = path.split('/').collect();
             *executable
                 || mixtape_core::distribution::is_script_path(path)
                 || mixtape_harness::skills::starts_by_itself(&parts)
-        });
+        }))
+        || edit_has_scripts(stored);
     Row {
         id: stored.id.clone(),
         kind: p.kind.word(),
@@ -486,10 +688,15 @@ fn row(s: &AppState, stored: &Stored) -> Row {
         binary,
         risk: Risk::of(&flags),
         same,
-        replaces: (one_file && now.is_some() && !same) || is_hook_edit,
+        replaces: (one_file && now.is_some() && !same)
+            || is_hook_edit
+            || (p.kind == Kind::Edit && edit_any_existing && !same),
         blocked: blocked(s, stored).unwrap_or_default(),
-        needs_tap: matches!(p.kind, Kind::Hook | Kind::Edit | Kind::Skill),
+        needs_tap: matches!(p.kind, Kind::Hook | Kind::Skill)
+            || (p.kind == Kind::Edit && has_scripts),
         has_scripts,
+        is_agent: stored.is_agent(),
+        diffs,
         hook,
     }
 }
@@ -660,7 +867,7 @@ pub(crate) fn home_notices(s: &AppState) -> Vec<Notice> {
             agent_hooks.push(p);
             continue;
         }
-        let entry = by_machine.entry(p.machine.clone()).or_default();
+        let entry = by_machine.entry(provenance_label(&p)).or_default();
         if p.proposal.kind == Kind::Note {
             entry.0 += 1;
         } else {
@@ -1134,6 +1341,87 @@ fn plan_hook_approval(
     Ok((repos, apply))
 }
 
+/// Plans committing a [`Kind::Edit`] proposal (Knowledge, Public skills, or registered
+/// project repo) with per-file base hash re-verification under the git lock.
+fn plan_edit_approval(s: &AppState, stored: &Stored) -> Result<(Vec<RepoChange>, Apply), String> {
+    proposals::validate_stored(stored)?;
+    if let Some(why) = blocked(s, stored) {
+        return Err(why);
+    }
+    let target = stored.target_repo();
+    let (kind, root) = resolve_edit_target_root(s, &target)?;
+    let files = stored.files()?;
+    let is_agent = stored.is_agent();
+    let mut resolved = Vec::with_capacity(files.len());
+    let mut commit_paths = Vec::with_capacity(files.len());
+    let mut skill_folders = std::collections::BTreeSet::new();
+    for (logical_path, bytes, executable) in files {
+        let repo_rel = proposals::resolve_edit_repo_path(&target, &logical_path)?;
+        if let Some(rest) = logical_path.strip_prefix("skills/")
+            && let Some((slug, _)) = rest.split_once('/')
+        {
+            let folder = match &target {
+                EditTarget::Knowledge => format!("skills/{slug}"),
+                EditTarget::PublicSkills => slug.to_owned(),
+                EditTarget::Project(_) => format!(".agents/skills/{slug}"),
+            };
+            skill_folders.insert(folder);
+        }
+        commit_paths.push(PathBuf::from(&repo_rel));
+        // Decision 0109 defense-in-depth: an agent-staged edit never sets an execute bit.
+        let exec = if is_agent { false } else { executable };
+        resolved.push((repo_rel, bytes, exec));
+    }
+    let raw_message = if is_agent {
+        format!(
+            "Approve suggested edit {} from {}",
+            stored.proposal.name,
+            provenance_label(stored)
+        )
+    } else {
+        format!(
+            "Bring the edit {} in from {}",
+            stored.proposal.name, stored.machine
+        )
+    };
+    let message = mixtape_git::with_proposal_trailer(&raw_message);
+    let repos = vec![RepoChange {
+        kind,
+        root: root.clone(),
+        paths: commit_paths,
+        message,
+    }];
+    let stored_check = stored.clone();
+    let apply: Apply = Box::new(move || {
+        if let Some(why) = check_edit_base(&root, &target, &stored_check) {
+            return Err(why);
+        }
+        for (repo_rel, bytes, exec) in &resolved {
+            library::write_file_mode(&root, repo_rel, bytes, *exec).map_err(|e| format!("{e}."))?;
+        }
+        for folder in &skill_folders {
+            let dir = root.join(folder);
+            if dir.join(mixtape_fs::skill_files::SKILL_MD).is_file() {
+                library::installable_folder(&dir, mixtape_fs::skill_files::SKILL_MD, Some(&root))
+                    .map_err(|why| format!("Machines wouldn't install this skill: {why}."))?;
+            }
+        }
+        Ok(())
+    });
+    Ok((repos, apply))
+}
+
+fn agent_proposal_review_url(w: &crate::Writer, kind: Kind) -> String {
+    let origin = w.origin().trim_end_matches('/');
+    match kind {
+        Kind::Hook => format!("{origin}/hooks#hook-proposals"),
+        Kind::Skill => format!("{origin}/skills#skill-proposals"),
+        Kind::Subagent => format!("{origin}/subagents#subagent-proposals"),
+        Kind::Instruction => format!("{origin}/instructions#instruction-proposals"),
+        Kind::Note | Kind::Edit => format!("{origin}/proposals"),
+    }
+}
+
 /// The waiting proposals as plain records for the CLI and the MCP server: what, from
 /// where, where it goes and whether it can come in. Never a file's content.
 pub(crate) fn listed(s: &AppState) -> Vec<serde_json::Value> {
@@ -1149,7 +1437,8 @@ pub(crate) fn listed(s: &AppState) -> Vec<serde_json::Value> {
                 "machine": r.machine,
                 "provenance": provenance_label(stored),
                 "agent_proposed": stored.is_agent(),
-                "is_edit": stored.hook_base.is_some(),
+                "is_edit": stored.hook_base.is_some() || stored.proposal.kind == Kind::Edit,
+                "summary": stored.summary,
                 "goes_to": r.dest,
                 "description": r.description,
                 "flags": r.risk.lines(),
@@ -1207,6 +1496,12 @@ pub(crate) async fn approve_with_mode(
             }
             change::Actor::Owner { .. } => {}
         }
+    }
+    if stored.is_agent() && matches!(actor, change::Actor::Agent { .. }) {
+        let review_url = agent_proposal_review_url(&w, stored.proposal.kind);
+        return Err(ChangeError::Refused(format!(
+            "Agents cannot approve agent-staged proposals. Ask the owner to review and approve it at {review_url}."
+        )));
     }
     if stored.proposal.kind == Kind::Subagent && matches!(actor, change::Actor::Agent { .. }) {
         let review_url = format!(
@@ -1271,6 +1566,8 @@ pub(crate) async fn approve_with_mode(
     }
     let (repos, apply) = if stored.proposal.kind == Kind::Hook {
         plan_hook_approval(s, &stored, mode).map_err(ChangeError::Refused)?
+    } else if stored.proposal.kind == Kind::Edit {
+        plan_edit_approval(s, &stored).map_err(ChangeError::Refused)?
     } else {
         let plan = plan(s, &stored).map_err(ChangeError::Refused)?;
         crate::import::to_change(vec![plan])
@@ -1342,7 +1639,8 @@ pub(crate) async fn approve(
                 .into_response(&headers);
         }
     };
-    if matches!(stored.proposal.kind, Kind::Hook | Kind::Skill)
+    if (matches!(stored.proposal.kind, Kind::Hook | Kind::Skill)
+        || (stored.proposal.kind == Kind::Edit && edit_has_scripts(&stored)))
         && let Err(e) = owner.require_grant(&headers, &f.grant, &confirm_approve_proposal(&id))
     {
         return change::form_error(&headers, e);
@@ -1735,5 +2033,137 @@ mod tests {
             with_done("/memory?scope=shop#from-machines", "proposal"),
             "/memory?scope=shop&done=proposal#from-machines"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn agent_cannot_self_approve_any_agent_staged_proposal_kind() {
+        let (hub, _token) = hub();
+        let before = git(&hub.knowledge, &["rev-parse", "HEAD"]);
+        let w = hub.writer();
+
+        let cases = [
+            (
+                "note",
+                proposal::NewProposal {
+                    key: hex(901),
+                    kind: Kind::Note,
+                    name: "agent-note".to_owned(),
+                    files: vec![proposal::File {
+                        path: "agent-note.md".to_owned(),
+                        content: B64.encode("# Note\nClean text.\n"),
+                        executable: false,
+                    }],
+                    base: None,
+                    found: "Proposed by agent".to_owned(),
+                    project: None,
+                },
+            ),
+            (
+                "instruction",
+                proposal::NewProposal {
+                    key: hex(902),
+                    kind: Kind::Instruction,
+                    name: "claude-code".to_owned(),
+                    files: vec![proposal::File {
+                        path: "CLAUDE.md".to_owned(),
+                        content: B64.encode("# Agent rule\nKeep commits focused.\n"),
+                        executable: false,
+                    }],
+                    base: None,
+                    found: "Proposed by agent".to_owned(),
+                    project: None,
+                },
+            ),
+            (
+                "skill",
+                proposal::NewProposal {
+                    key: hex(903),
+                    kind: Kind::Skill,
+                    name: "agent-skill".to_owned(),
+                    files: vec![proposal::File {
+                        path: "SKILL.md".to_owned(),
+                        content: B64.encode(
+                            "---\nname: agent-skill\ndescription: Clean skill\n---\n# Body\n",
+                        ),
+                        executable: false,
+                    }],
+                    base: None,
+                    found: "Proposed by agent".to_owned(),
+                    project: None,
+                },
+            ),
+            (
+                "edit",
+                proposal::NewProposal {
+                    key: hex(904),
+                    kind: Kind::Edit,
+                    name: "Global AGENTS.md".to_owned(),
+                    files: vec![proposal::File {
+                        path: "AGENTS.md".to_owned(),
+                        content: B64.encode("# Updated Global\nShorter rules.\n"),
+                        executable: false,
+                    }],
+                    base: None,
+                    found: "Proposed via MCP propose_edit".to_owned(),
+                    project: None,
+                },
+            ),
+        ];
+
+        let mut ids = Vec::new();
+        for (label, prop) in cases {
+            let (stored, is_new) = w.proposals.submit_agent("laptop", prop, None, 100).unwrap();
+            assert!(is_new, "{label}");
+            assert!(stored.is_agent(), "{label}");
+            ids.push((label, stored.id));
+        }
+
+        // Every agent-staged proposal must be refused for Actor::Agent without mutating Knowledge.
+        for (label, id) in &ids {
+            let err = approve_with_mode(
+                &hub.state,
+                change::Actor::Agent { machine: "laptop" },
+                id,
+                ApproveMode::Active,
+            )
+            .await
+            .unwrap_err();
+            match err {
+                ChangeError::Refused(msg) => {
+                    assert!(
+                        msg.contains("agent-staged proposals"),
+                        "unexpected refusal for {label}: {msg}"
+                    );
+                }
+                other => panic!("expected Refused for {label}, got {other:?}"),
+            }
+            assert!(
+                w.proposals.get_waiting(id).is_some(),
+                "{label} must remain waiting"
+            );
+        }
+        assert_eq!(
+            git(&hub.knowledge, &["rev-parse", "HEAD"]),
+            before,
+            "Knowledge must not be mutated"
+        );
+
+        // `list_review_items` must mark every agent-staged proposal `fix = "owner"` with `id = null`.
+        let list_out = crate::core_mcp::review::list_review_items(&hub.state).await;
+        let crate::core_mcp::ToolOutcome::Ok(val) = list_out else {
+            panic!("expected Ok from list_review_items");
+        };
+        let prop_items: Vec<&serde_json::Value> = val["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "proposal")
+            .collect();
+        assert_eq!(prop_items.len(), ids.len(), "{val}");
+        for item in prop_items {
+            assert_eq!(item["fix"], "owner", "{item}");
+            assert!(item["id"].is_null(), "{item}");
+        }
     }
 }

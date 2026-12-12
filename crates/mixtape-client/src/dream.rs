@@ -1080,6 +1080,7 @@ fn config_from_status(status: &DreamStatus) -> DreamConfig {
         deep_interval_days: status.deep_interval_days,
         machine: status.machine.clone(),
         agent: status.agent,
+        scopes: status.scopes,
     }
 }
 
@@ -2370,6 +2371,7 @@ mod tests {
             deep_interval_days: 30,
             machine: Some("box".to_owned()),
             agent: Some(DreamAgent::Antigravity),
+            scopes: mixtape_core::dream::DreamScopes::default(),
             last_run: Some(DreamRunReport {
                 at: 2_000,
                 machine: "box".to_owned(),
