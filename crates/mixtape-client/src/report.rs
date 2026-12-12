@@ -1419,7 +1419,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
         let paths = crate::config::Paths::new(&home);
-        let chrome_dir = home.join(".config/google-chrome/Default/Network");
+        let chrome_root = crate::cookies::discover::roots(
+            mixtape_core::cookies::Browser::Chrome,
+            crate::cookies::discover::Os::here(),
+        )[0];
+        let chrome_dir = home.join(chrome_root).join("Default/Network");
         fs::create_dir_all(&chrome_dir).unwrap();
         let chrome_db = chrome_dir.join("Cookies");
         let sql = "\
