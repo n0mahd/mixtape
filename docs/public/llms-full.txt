@@ -825,7 +825,7 @@ Your global instructions live at `<knowledge>/AGENTS.md`. On every paired machin
 | **Codex** | Symlinks `~/.codex/AGENTS.md` |
 | **OpenCode** | Symlinks `~/.config/opencode/AGENTS.md` |
 | **Pi** | Symlinks `~/.pi/agent/AGENTS.md` |
-| **Antigravity** | Symlinks `~/.gemini/config/AGENTS.md` |
+| **Antigravity** | Symlinks `~/.gemini/config/AGENTS.md` (and `<profile>/config/AGENTS.md` for T3 Code isolated Antigravity profiles) |
 | **Amp** | Symlinks `~/.config/amp/AGENTS.md` and `~/.config/AGENTS.md` |
 | **Muse** | Symlinks `~/.config/muse/AGENTS.md` |
 | **Grok Build** | Symlinks `~/.grok/AGENTS.md` |
@@ -1091,7 +1091,7 @@ Mixtape carries a hook's script inside `hooks/<name>/` rather than referencing l
 - **No escaping symlinks:** a hook folder or script that is a symlink (or contains one) is skipped.
 - **Secret detection:** importing or saving a hook runs Mixtape's secret detector and refuses scripts containing credential shapes.
 - **Machine-only skips:** if a hook references a script that only exists on another machine, or is limited via `machines = [...]`, skipping it on other machines is normal and never shown as a red fault on the Machines page.
-- **Non-destructive config writes:** `mxtp` marks every hook entry it writes (trailing `# mixtape:<name>` in shell commands, or top-level key `mixtape:<name>` in Antigravity) so your hand-edited hooks in the same config file are always preserved.
+- **Non-destructive config writes:** `mxtp` marks every hook entry it writes (trailing `# mixtape:<name>` in shell commands, or top-level key `mixtape:<name>` in Antigravity's `~/.gemini/config/hooks.json` and any T3 Code isolated Antigravity profile `~/.t3/userdata/providers/antigravity/<64-hex>/config/hooks.json`) so your hand-edited hooks in the same config file are always preserved.
 
 ---
 
@@ -2473,7 +2473,7 @@ All paths below are relative to `$HOME`.
 | **Codex** | `.agents/skills`, `.codex/skills` | `.codex/AGENTS.md` | `.codex/hooks.json` | Local (`.codex/config.toml`) | `.codex/config.toml` (`[[skills.config]]`) |
 | **OpenCode** | `.config/opencode/skills`, `.claude/skills`, `.agents/skills` | `.config/opencode/AGENTS.md` | *(JS/TS plugins)* | Local + Gateway (`.config/opencode/opencode.jsonc`) | `.config/opencode/opencode.jsonc` (`permission.skill`) |
 | **Pi** | `.pi/agent/skills`, `.agents/skills` | `.pi/agent/AGENTS.md` | *(TS extensions)* | Local + Gateway (`.pi/agent/mcp.json`) | `.pi/agent/settings.json` (`skills`) |
-| **Antigravity** | `.gemini/config/skills`, `.gemini/antigravity-cli/skills` | `.gemini/config/AGENTS.md` | `.gemini/config/hooks.json` | Local (`.gemini/config/mcp_config.json`) | *(none)* |
+| **Antigravity** | `.gemini/config/skills`, `.gemini/antigravity-cli/skills` | `.gemini/config/AGENTS.md` *(+ T3 isolated profiles)* | `.gemini/config/hooks.json` *(+ T3 isolated profiles)* | Local + Unified proxy (`.gemini/config/mcp_config.json`) | *(none)* |
 | **Amp** | `.config/agents/skills`, `.agents/skills`, `.config/amp/skills`, `.claude/skills` | `.config/amp/AGENTS.md`, `.config/AGENTS.md` | *(TS plugins)* | *(planned)* | *(none)* |
 | **Muse** | `.config/muse/skills`, `.agents/skills`, `.claude/skills`, `.codex/skills` | `.config/muse/AGENTS.md` | `.config/muse/settings.json` | *(planned)* | *(none)* |
 | **Grok Build** | `.grok/skills`, `.agents/skills`, `.claude/skills`, `.cursor/skills` | `.grok/AGENTS.md` | `.grok/hooks/mixtape.json` | *(planned)* | *(none)* |
@@ -2484,7 +2484,7 @@ All paths below are relative to `$HOME`.
 | **T3 Code** | *(host — runs the agents above)* | — | — | Local + Unified proxy (`.t3/userdata/settings.json`) | *(none)* |
 | **Herdr** | *(host — runs the agents above)* | — | — | — | — |
 
-T3 Code and Herdr are agent hosts: Mixtape detects them and displays them on the Machines page, and they automatically pick up the files Mixtape writes for the underlying agents they launch. For **T3 Code**, Mixtape also syncs `mcpServers` in `.t3/userdata/settings.json`, installs the built-in dual-mode **Mixtape** (`mixtape.json`) theme into `.t3/userdata/themes/`, and optionally syncs `<knowledge>/t3/themes/<slug>.json` and `<knowledge>/t3/keybindings.json` without ever touching machine-local T3 state (`providerInstances`, auth/tokens, `state.sqlite`, `attachments/`, `providers/`, `worktrees/`, or `deviceHosts`).
+T3 Code and Herdr are agent hosts: Mixtape detects them and displays them on the Machines page, and they automatically pick up the files Mixtape writes for the underlying agents they launch. For **T3 Code**, Mixtape also syncs `mcpServers` in `.t3/userdata/settings.json`, installs the built-in dual-mode **Mixtape** (`mixtape.json`) theme into `.t3/userdata/themes/`, optionally syncs `<knowledge>/t3/themes/<slug>.json` and `<knowledge>/t3/keybindings.json`, and reconciles `config/hooks.json`, `config/AGENTS.md`, and any existing regular `config/mcp_config.json` inside T3 Code's isolated Antigravity profiles (`.t3/userdata/providers/antigravity/<64-hex>/config/`) — without ever touching machine-local T3 state (`providerInstances`, auth/tokens, `state.sqlite`, `attachments/`, `worktrees/`, `deviceHosts`, `antigravity-acp/`, `usage-home/`, `t3-runtime-modes.json`, `config/config.json`, or root `<hash>/AGENTS.md`).
 
 ## Hook formats
 
@@ -2493,7 +2493,7 @@ Mixtape writes hook entries without overwriting your hand-authored hooks by mark
 - **Claude Code, Codex, Muse, Gemini CLI:** adds a trailing shell comment `# mixtape:<name>` to each managed command.
 - **Grok Build:** writes `.grok/hooks/mixtape.json` holding only hooks not already delivered through Claude Code's settings.
 - **Copilot CLI:** writes `.copilot/hooks/mixtape.json` with `# mixtape:<name>` markers.
-- **Antigravity:** writes under top-level key `mixtape:<name>` in `.gemini/config/hooks.json`.
+- **Antigravity:** writes under top-level key `mixtape:<name>` in `.gemini/config/hooks.json` and, when T3 Code isolated Antigravity profiles exist, in each `.t3/userdata/providers/antigravity/<64-hex>/config/hooks.json` (mode `0600` on creation, skipping symlinks already pointing to `~/.gemini/config/hooks.json`).
 
 > [!NOTE]
 > Codex requires hooks outside managed config to be trusted once in Codex's own `config.toml` trust state when a hook changes. Gemini CLI automatically maps Claude-style tool names (`Bash` → `run_shell_command`, `Edit` → `replace`, `Read` → `read_file`, `Write` → `write_file`, `Glob` → `glob`, `Grep` → `grep_search`, `LS` → `list_directory`) and converts timeout seconds to milliseconds.
@@ -2568,7 +2568,7 @@ mxtp herdr-overlay disable    # remove mods/mixtape-overlay/ and stop the shared
 
 ## Agent-specific notes
 
-- **Gemini CLI vs Antigravity:** both live under `~/.gemini/`. Mixtape treats `~/.gemini/config` as Antigravity's marker and `~/.gemini/tmp` as Gemini CLI's marker so neither is misdetected.
+- **Gemini CLI vs Antigravity:** both live under `~/.gemini/`. Mixtape treats `~/.gemini/config` (or valid T3 Code isolated profiles under `~/.t3/userdata/providers/antigravity/<64-hex>/config/`) as Antigravity's marker and `~/.gemini/tmp` as Gemini CLI's marker so neither is misdetected, and keeps hooks, global `AGENTS.md`, and any non-symlinked `mcp_config.json` synced across standalone and T3-isolated Antigravity profiles without touching OAuth tokens, DBs, logs, or root `<hash>/AGENTS.md`.
 - **Cursor Sync Skills:** Mixtape links into `~/.cursor/skills` only when no other installed agent's shared folder already reaches Cursor, avoiding conflicts with Cursor's own skill sync.
 - **Gemini CLI `GEMINI.md`:** if you set a custom `context.fileName` in Gemini CLI settings, Gemini ignores `GEMINI.md` and will not read Mixtape's symlink.
 

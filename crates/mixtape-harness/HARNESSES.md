@@ -23,7 +23,7 @@ arrives only after a sign-in, so its rows are `docs` (kiro.dev), with the few fa
 | Codex | `.agents/skills`, `.codex/skills` · verified | `.codex/AGENTS.md` · verified | `.codex/hooks.json` · verified (file); format and events · docs |
 | OpenCode | `.config/opencode/skills`, `.claude/skills`, `.agents/skills` (also `.config/opencode/skill`, `.opencode/skills`, `.opencode/skill`, which Mixtape doesn't use) · verified | `.config/opencode/AGENTS.md`, else `.claude/CLAUDE.md` · verified | none in a config file: JS/TS plugins in `.config/opencode/plugins/` · docs |
 | Pi | `.pi/agent/skills`, `.agents/skills` · verified | `.pi/agent/AGENTS.md` · verified (bundled docs) | none in a config file: TypeScript extensions in `.pi/agent/extensions/` · docs |
-| Antigravity | `.gemini/config/skills`, `.gemini/antigravity-cli/skills` · verified (first), T3 driver (second) | `.gemini/config/AGENTS.md` · verified | `.gemini/config/hooks.json` · verified |
+| Antigravity | `.gemini/config/skills`, `.gemini/antigravity-cli/skills` · verified (first), T3 driver (second) | `.gemini/config/AGENTS.md` (and T3 isolated `.t3/userdata/providers/antigravity/<64-hex>/config/AGENTS.md`) · verified | `.gemini/config/hooks.json` (and T3 isolated `.t3/userdata/providers/antigravity/<64-hex>/config/hooks.json`) · verified |
 | Amp | `.config/agents/skills`, `.agents/skills`, `.config/amp/skills`, `.claude/skills` · docs | `.config/amp/AGENTS.md` and `.config/AGENTS.md` · docs | none in a config file: TypeScript plugins in `.config/amp/plugins/` · docs |
 | Muse | `.config/muse/skills`, `.agents/skills`, `.claude/skills`, `.codex/skills` · verified | `.config/muse/AGENTS.md` · verified | `.config/muse/settings.json` key `hooks`, Claude Code's shape · verified |
 | Grok Build | `.grok/skills`, `.agents/skills`, `.claude/skills`, `.cursor/skills` · verified | `.grok/AGENTS.md` (also `.grok/Agents.md`, `.grok/CLAUDE.md`, `.grok/rules/*.md`, `.claude/CLAUDE.md`, `.claude/rules/*.md`) · verified | `.grok/hooks`, a folder of `*.json` files in Claude Code's shape; also runs `.claude/settings.json` hooks · verified |
@@ -49,8 +49,18 @@ Notes behind the table:
 - Gemini CLI shares `~/.gemini` with Antigravity (`~/.gemini/config`,
   `~/.gemini/antigravity-cli`), so Mixtape takes Gemini CLI as set up when
   `~/.gemini/tmp` exists, which every Gemini CLI run makes and Antigravity doesn't.
-  Antigravity's marker is now `~/.gemini/config`, where all its files are (verified on
-  1.5.18); before, a login with only Gemini CLI counted as having Antigravity too. A project's skills load only in a trusted folder
+  Antigravity's marker is `~/.gemini/config`, where all its standalone files live (verified on
+  1.5.18); before, a login with only Gemini CLI counted as having Antigravity too. When T3 Code
+  launches Antigravity with `--gemini-dir ~/.t3/userdata/providers/antigravity/<sha256(instanceId)>`,
+  T3 symlinks `config/skills` and `config/mcp_config.json` from `~/.gemini/config/` but never links
+  `config/hooks.json` or `config/AGENTS.md`, and deletes root `<hash>/AGENTS.md` when
+  `~/.gemini/AGENTS.md` is absent. Mixtape detects Antigravity from either `~/.gemini/config` or
+  valid symlink-free `.t3/userdata/providers/antigravity/<64-hex>/config/` profiles (up to 32) and
+  reconciles `<hash>/config/hooks.json` (`0600` on creation), `<hash>/config/AGENTS.md`, and any
+  existing regular `<hash>/config/mcp_config.json` (skipping symlinks already pointing to
+  `~/.gemini/config/`), while never touching `<hash>/AGENTS.md`, `<hash>/config/skills`, or any
+  private T3 profile state (`antigravity-acp/`, `usage-home/`, `t3-runtime-modes.json`,
+  `config/config.json`, `config/projects/`). A project's skills load only in a trusted folder
   (`~/.gemini/trustedFolders.json`). Gemini expands `@<path>` imports in `GEMINI.md`.
   Two things a person should know (geminicli.com/docs): `context.fileName` renames the home
   file too, so with `["AGENTS.md"]` set Gemini never reads Mixtape's `GEMINI.md` link; and its
@@ -180,8 +190,11 @@ Notes behind the table:
   exists and is a valid JSON array of objects, mxtp links it into
   `.t3/userdata/keybindings.json` without clobbering a divergent local file; when absent,
   any local `keybindings.json` is never touched. Machine-local T3 state
-  (`providerInstances`, auth/tokens, `state.sqlite`, `attachments/`, `providers/`,
-  `worktrees/`, `deviceHosts`) is never synced.
+  (`providerInstances`, auth/tokens, `state.sqlite`, `attachments/`, `worktrees/`, `deviceHosts`,
+  and private per-profile state such as `providers/antigravity/<hash>/antigravity-acp/`,
+  `usage-home/`, `t3-runtime-modes.json`, `config/config.json`, and root `<hash>/AGENTS.md`) is
+  never synced; only `<hash>/config/{hooks.json,AGENTS.md}` and existing regular
+  `<hash>/config/mcp_config.json` inside validated 64-hex Antigravity profiles are reconciled.
 
 ## Hook formats
 

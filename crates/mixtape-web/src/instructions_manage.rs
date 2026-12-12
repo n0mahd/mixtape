@@ -318,7 +318,7 @@ fn read_facts_for(
         let Some(home) = readers_of(layout.kind).and_then(|r| r.home) else {
             continue;
         };
-        if !sources.home.join(layout.marker).exists() {
+        if !mixtape_fs::is_present(&sources.home, layout) {
             continue;
         }
         let mut agent = AgentHome {

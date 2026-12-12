@@ -14,7 +14,7 @@ mod catalog;
 pub mod change;
 pub mod edit;
 pub mod gitconfig;
-mod harness;
+pub mod harness;
 pub mod hook_carry;
 pub mod hook_files;
 pub mod instruction_links;
@@ -35,7 +35,11 @@ pub mod subagents;
 pub(crate) mod test_util;
 
 pub use catalog::{load_catalog, load_catalog_with, parse_skill_frontmatter};
-pub use harness::{scan_harnesses, scan_projects};
+pub use harness::{
+    MAX_T3_ANTIGRAVITY_PROFILES, T3_ANTIGRAVITY_PROVIDERS_REL, is_present, scan_harnesses,
+    scan_projects, symlink_points_to_global, t3_antigravity_config_dirs,
+    verify_t3_antigravity_config_dir,
+};
 pub use paths::{Project, Sources, discover_projects};
 
 /// Computes the lowercase 64-character hexadecimal SHA-256 digest of `bytes`.

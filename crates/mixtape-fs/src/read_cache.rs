@@ -594,6 +594,13 @@ pub fn store_fingerprint(sources: &crate::Sources, extra: &[PathBuf]) -> u64 {
     p.entry(&home.join(".claude/settings.local.json"));
     p.tree(&home.join(".claude/projects"), 3);
     p.entry(&home.join(".claude/plugins/installed_plugins.json"));
+    // T3 Code isolated Antigravity profiles (config/{hooks.json,AGENTS.md} only).
+    p.entry(&home.join(crate::harness::T3_ANTIGRAVITY_PROVIDERS_REL));
+    for config_dir in crate::harness::t3_antigravity_config_dirs(home) {
+        p.entry(&config_dir);
+        p.entry(&config_dir.join("hooks.json"));
+        p.entry(&config_dir.join("AGENTS.md"));
+    }
     for path in extra {
         p.tree(path, 1);
     }
@@ -812,6 +819,44 @@ mod tests {
             );
             prev = next;
         }
+    }
+
+    #[test]
+    fn the_watchers_fingerprint_tracks_t3_antigravity_profiles_without_touching_private_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let k = home.join("Knowledge");
+        fs::create_dir_all(&k).unwrap();
+        let hash = "a".repeat(64);
+        let profile = home
+            .join(crate::harness::T3_ANTIGRAVITY_PROVIDERS_REL)
+            .join(&hash);
+        fs::create_dir_all(profile.join("config")).unwrap();
+        fs::create_dir_all(profile.join("antigravity-acp")).unwrap();
+
+        let sources = crate::Sources {
+            home,
+            knowledge: k,
+            public_skills: None,
+            projects: Vec::new(),
+        };
+        let p0 = store_fingerprint(&sources, &[]);
+
+        fs::write(profile.join("config/hooks.json"), "{}\n").unwrap();
+        let p1 = store_fingerprint(&sources, &[]);
+        assert_ne!(p1, p0, "creating profile hooks.json must move fingerprint");
+
+        fs::write(profile.join("config/AGENTS.md"), "# Rules\n").unwrap();
+        let p2 = store_fingerprint(&sources, &[]);
+        assert_ne!(p2, p1, "creating profile AGENTS.md must move fingerprint");
+
+        // Private OAuth/DB/log sibling files are never fingerprinted.
+        fs::write(profile.join("antigravity-acp/state.db"), "private").unwrap();
+        let p3 = store_fingerprint(&sources, &[]);
+        assert_eq!(
+            p3, p2,
+            "private antigravity-acp files must not be watched or read"
+        );
     }
 
     #[test]

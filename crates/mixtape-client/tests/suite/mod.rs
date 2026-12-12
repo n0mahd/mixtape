@@ -38,6 +38,7 @@ mod status;
 // `ONE_AT_A_TIME` mutex prevents Linux ETXTBSY / flock-inheritance races from
 // concurrent `Command::new` forks in the other integration test modules.
 mod t3;
+mod t3_antigravity;
 mod t3_overlay;
 mod themes;
 mod ui;

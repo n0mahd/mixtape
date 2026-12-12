@@ -30,8 +30,38 @@ fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
+/// Mixtape's `mixtape:*` hook names in a single Antigravity `hooks.json` regular file.
+fn antigravity_managed_hook_names(config: &Path) -> BTreeSet<String> {
+    let small = fs::symlink_metadata(config).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE);
+    let Some(json) = small
+        .then(|| fs::read(config).ok())
+        .flatten()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| mixtape_harness::jsonc::to_value(&t).ok())
+    else {
+        return BTreeSet::new();
+    };
+    json.as_object().map_or_else(BTreeSet::new, |o| {
+        o.keys()
+            .filter(|k| k.starts_with(mixtape_harness::hooks::ANTIGRAVITY_PREFIX))
+            .cloned()
+            .collect()
+    })
+}
+
 /// Mixtape's hooks in a harness's hook config, as written there now.
-fn managed_hooks(kind: HarnessKind, config: &Path) -> u32 {
+fn managed_hooks(home: &Path, kind: HarnessKind, config: &Path) -> u32 {
+    if kind == HarnessKind::Antigravity {
+        // Count unique `mixtape:*` hook names across `~/.gemini/config/hooks.json` and every
+        // T3 Code isolated Antigravity profile so Hub `/machines` never double-counts.
+        let mut names = antigravity_managed_hook_names(config);
+        for config_dir in mixtape_fs::t3_antigravity_config_dirs(home) {
+            names.extend(antigravity_managed_hook_names(
+                &config_dir.join("hooks.json"),
+            ));
+        }
+        return count(names.len());
+    }
     let small = fs::symlink_metadata(config).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE);
     let Some(json) = small
         .then(|| fs::read(config).ok())
@@ -41,11 +71,6 @@ fn managed_hooks(kind: HarnessKind, config: &Path) -> u32 {
     else {
         return 0;
     };
-    if kind == HarnessKind::Antigravity {
-        return json.as_object().map_or(0, |o| {
-            count(o.keys().filter(|k| k.starts_with("mixtape:")).count())
-        });
-    }
     let handlers = json
         .get("hooks")
         .and_then(Value::as_object)
@@ -88,10 +113,19 @@ fn managed_mcp(kind: HarnessKind, home: &Path) -> Vec<String> {
         .and_then(|rel| small_file(&home.join(rel)))
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    let mut names =
-        small_file(&path).map_or_else(Vec::new, |b| managed_servers_known(kind, &b, &known));
-    names.sort();
-    names
+    let mut names: BTreeSet<String> = small_file(&path)
+        .map_or_else(Vec::new, |b| managed_servers_known(kind, &b, &known))
+        .into_iter()
+        .collect();
+    if kind == HarnessKind::Antigravity {
+        for config_dir in mixtape_fs::t3_antigravity_config_dirs(home) {
+            let profile_mcp = config_dir.join("mcp_config.json");
+            if let Some(bytes) = small_file(&profile_mcp) {
+                names.extend(managed_servers_known(kind, &bytes, &known));
+            }
+        }
+    }
+    names.into_iter().collect()
 }
 
 /// Subagent links in `dir` that point into Mixtape's copies and resolve.
@@ -173,7 +207,7 @@ pub fn harnesses(home: &Path, sources_dir: &Path, mcp: &McpNotes) -> Vec<Harness
                 instructions: instructions.to_owned(),
                 instructions_outside,
                 hooks_managed: layout.hook_config.map_or(0, |c| {
-                    managed_hooks(view.kind, &hook_file(view.kind, &home.join(c)))
+                    managed_hooks(home, view.kind, &hook_file(view.kind, &home.join(c)))
                 }),
                 hooks_outside,
                 agents_from_mixtape: layout
@@ -794,7 +828,7 @@ pub fn outside_with(
         };
         let mut agents: Vec<HarnessKind> = layouts
             .iter()
-            .filter(|l| l.skill_dirs.contains(&rel) && home.join(l.marker).exists())
+            .filter(|l| l.skill_dirs.contains(&rel) && mixtape_fs::is_present(home, l))
             .map(|l| l.kind)
             .collect();
         if agents.is_empty() {

@@ -84,4 +84,4 @@ Mixtape carries a hook's script inside `hooks/<name>/` rather than referencing l
 - **No escaping symlinks:** a hook folder or script that is a symlink (or contains one) is skipped.
 - **Secret detection:** importing or saving a hook runs Mixtape's secret detector and refuses scripts containing credential shapes.
 - **Machine-only skips:** if a hook references a script that only exists on another machine, or is limited via `machines = [...]`, skipping it on other machines is normal and never shown as a red fault on the Machines page.
-- **Non-destructive config writes:** `mxtp` marks every hook entry it writes (trailing `# mixtape:<name>` in shell commands, or top-level key `mixtape:<name>` in Antigravity) so your hand-edited hooks in the same config file are always preserved.
+- **Non-destructive config writes:** `mxtp` marks every hook entry it writes (trailing `# mixtape:<name>` in shell commands, or top-level key `mixtape:<name>` in Antigravity's `~/.gemini/config/hooks.json` and any T3 Code isolated Antigravity profile `~/.t3/userdata/providers/antigravity/<64-hex>/config/hooks.json`) so your hand-edited hooks in the same config file are always preserved.

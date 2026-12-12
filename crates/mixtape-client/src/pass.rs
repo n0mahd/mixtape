@@ -1140,6 +1140,13 @@ impl Folders<'_> {
         {
             return Some(Linked::Instruction);
         }
+        if path.file_name().and_then(|n| n.to_str()) == Some("AGENTS.md")
+            && path
+                .parent()
+                .is_some_and(|p| mixtape_fs::verify_t3_antigravity_config_dir(home, p))
+        {
+            return Some(Linked::Instruction);
+        }
         let parent = path.parent()?;
         if parent == home.join(mixtape_harness::t3::THEMES_DIR) {
             return Some(Linked::T3Theme);

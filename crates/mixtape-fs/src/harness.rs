@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use mixtape_core::catalog::SkillHome;
 use mixtape_core::distribution::{
@@ -14,6 +14,168 @@ use crate::safe_path::{check_no_symlinks_along, read_bounded_regular};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
+/// Maximum number of T3 Code isolated Antigravity profiles discovered per login.
+pub const MAX_T3_ANTIGRAVITY_PROFILES: usize = 32;
+
+/// Maximum directory entries scanned directly under `.t3/userdata/providers/antigravity/`.
+const MAX_T3_PROVIDER_DIR_SCAN: usize = 1024;
+
+/// Relative path under `$HOME` where T3 Code stores isolated Antigravity provider profiles.
+pub const T3_ANTIGRAVITY_PROVIDERS_REL: &str = ".t3/userdata/providers/antigravity";
+
+fn is_lower_hex_64(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Discovers T3 Code isolated Antigravity profile `config/` directories under
+/// `<home>/.t3/userdata/providers/antigravity/<64-hex>/config`.
+///
+/// Strictly refuses symlinks anywhere along `<canon_home>/.t3/userdata/providers/antigravity/<hash>/config`,
+/// accepts only 64-character lowercase ASCII hex profile directory names, sorts deterministically,
+/// and caps results at [`MAX_T3_ANTIGRAVITY_PROFILES`]. Never reads or inspects any sibling
+/// private profile state (`antigravity-acp/`, `usage-home/`, `t3-runtime-modes.json`,
+/// `config/config.json`, `config/projects/`, `config/.migrated`, or root `<hash>/AGENTS.md`).
+#[must_use]
+pub fn t3_antigravity_config_dirs(home: &Path) -> Vec<PathBuf> {
+    let Ok(canon_home) = fs::canonicalize(home) else {
+        return Vec::new();
+    };
+    let providers_root = canon_home.join(T3_ANTIGRAVITY_PROVIDERS_REL);
+    if !matches!(
+        check_no_symlinks_along(&canon_home, &providers_root, true),
+        Ok(true)
+    ) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&providers_root) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .take(MAX_T3_PROVIDER_DIR_SCAN)
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| is_lower_hex_64(name))
+        .collect();
+    names.sort();
+
+    let mut out = Vec::new();
+    for name in names {
+        if out.len() >= MAX_T3_ANTIGRAVITY_PROFILES {
+            break;
+        }
+        let canon_config = providers_root.join(&name).join("config");
+        if matches!(
+            check_no_symlinks_along(&canon_home, &canon_config, true),
+            Ok(true)
+        ) {
+            out.push(
+                home.join(T3_ANTIGRAVITY_PROVIDERS_REL)
+                    .join(name)
+                    .join("config"),
+            );
+        }
+    }
+    out
+}
+
+/// Verifies that `config_dir` is a valid, symlink-free
+/// `<home>/.t3/userdata/providers/antigravity/<64-hex>/config` directory anchored inside
+/// `home`.
+#[must_use]
+pub fn verify_t3_antigravity_config_dir(home: &Path, config_dir: &Path) -> bool {
+    let Ok(canon_home) = fs::canonicalize(home) else {
+        return false;
+    };
+    let Ok(rel) = config_dir
+        .strip_prefix(home)
+        .or_else(|_| config_dir.strip_prefix(&canon_home))
+    else {
+        return false;
+    };
+    let mut parts = Vec::with_capacity(6);
+    for comp in rel.components() {
+        let Component::Normal(s) = comp else {
+            return false;
+        };
+        let Some(s) = s.to_str() else {
+            return false;
+        };
+        parts.push(s);
+    }
+    if parts.len() != 6
+        || parts[0] != ".t3"
+        || parts[1] != "userdata"
+        || parts[2] != "providers"
+        || parts[3] != "antigravity"
+        || !is_lower_hex_64(parts[4])
+        || parts[5] != "config"
+    {
+        return false;
+    }
+    let canon_config = canon_home.join(rel);
+    matches!(
+        check_no_symlinks_along(&canon_home, &canon_config, true),
+        Ok(true)
+    )
+}
+
+/// Whether `layout` is installed for this login, including T3 Code isolated Antigravity
+/// profiles even when standalone `~/.gemini/config` does not yet exist.
+#[must_use]
+pub fn is_present(home: &Path, layout: &mixtape_harness::Layout) -> bool {
+    home.join(layout.marker).exists()
+        || (layout.kind == HarnessKind::Antigravity && !t3_antigravity_config_dirs(home).is_empty())
+}
+
+/// Whether `link_path` is a symlink pointing to `home.join(global_rel)` (by canonical
+/// target equality when both exist, or by lexical target resolution otherwise).
+#[must_use]
+pub fn symlink_points_to_global(home: &Path, link_path: &Path, global_rel: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(link_path) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let global = home.join(global_rel);
+    if let (Ok(c_link), Ok(c_global)) = (fs::canonicalize(link_path), fs::canonicalize(&global))
+        && c_link == c_global
+    {
+        return true;
+    }
+    let parent = link_path.parent().unwrap_or(home);
+    let Ok(raw) = fs::read_link(link_path) else {
+        return false;
+    };
+    let resolved = normalize_path(&parent.join(raw));
+    if resolved == normalize_path(&global) {
+        return true;
+    }
+    if let Ok(canon_home) = fs::canonicalize(home)
+        && resolved == normalize_path(&canon_home.join(global_rel))
+    {
+        return true;
+    }
+    false
+}
+
 /// Looks at what every harness of this login currently sees. Reads link targets and the
 /// harnesses' own config files; never follows a link to read what's behind it.
 #[must_use]
@@ -23,19 +185,41 @@ pub fn scan_harnesses(sources: &Sources) -> Vec<HarnessView> {
         .iter()
         .map(|layout| {
             let home = &sources.home;
+            let mut instructions: Vec<InstructionView> = layout
+                .instruction_files
+                .iter()
+                .map(|f| scan_instruction(sources, &home.join(f)))
+                .collect();
+            if layout.kind == HarnessKind::Antigravity {
+                let mut profile_instructions = Vec::new();
+                for config_dir in t3_antigravity_config_dirs(home) {
+                    let agents_md = config_dir.join("AGENTS.md");
+                    if symlink_points_to_global(home, &agents_md, ".gemini/config/AGENTS.md") {
+                        continue;
+                    }
+                    if fs::symlink_metadata(&agents_md).is_ok() {
+                        profile_instructions.push(scan_instruction(sources, &agents_md));
+                    }
+                }
+                // On a T3-only install where `~/.gemini/config/AGENTS.md` does not exist yet
+                // but a T3 profile has `AGENTS.md`, put profile instructions first so summary
+                // views (`instructions.first()`) reflect the live profile state.
+                if !home.join(layout.marker).exists() && !profile_instructions.is_empty() {
+                    profile_instructions.extend(instructions);
+                    instructions = profile_instructions;
+                } else {
+                    instructions.extend(profile_instructions);
+                }
+            }
             HarnessView {
                 kind: layout.kind,
-                present: home.join(layout.marker).exists(),
+                present: is_present(home, layout),
                 skill_dirs: layout
                     .skill_dirs
                     .iter()
                     .map(|d| scan_skill_dir(sources, &homes, d))
                     .collect(),
-                instructions: layout
-                    .instruction_files
-                    .iter()
-                    .map(|f| scan_instruction(sources, &home.join(f)))
-                    .collect(),
+                instructions,
                 hook_config: layout.hook_config.map(|c| sources.display(&home.join(c))),
                 hooks: layout
                     .hook_config
@@ -391,4 +575,144 @@ fn skill_names(dir: &Path) -> Vec<String> {
         .filter(|n| !n.starts_with('.'))
         .filter(|n| dir.join(n).join("SKILL.md").exists())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    fn hex64(ch: char) -> String {
+        std::iter::repeat_n(ch, 64).collect()
+    }
+
+    #[test]
+    fn t3_antigravity_discovery_validates_hex64_caps_at_32_and_sorts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let root = home.join(T3_ANTIGRAVITY_PROVIDERS_REL);
+        fs::create_dir_all(&root).unwrap();
+
+        // Ignored non-64-hex or incomplete entries.
+        for bad in [
+            "short",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", // uppercase
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", // non-hex
+            "00000000000000000000000000000000000000000000000000000000000000000", // 65 chars
+        ] {
+            fs::create_dir_all(root.join(bad).join("config")).unwrap();
+        }
+        // Valid 64-hex without a `config/` dir is ignored.
+        fs::create_dir_all(root.join(hex64('f'))).unwrap();
+        // Regular file named as 64-hex is ignored.
+        fs::write(root.join(hex64('e')), "not a dir").unwrap();
+
+        // Create 35 valid 64-hex profiles with `config/`; discovery must cap at 32 sorted.
+        for i in 0..35u8 {
+            let name = format!("{i:064x}");
+            fs::create_dir_all(root.join(&name).join("config")).unwrap();
+        }
+        let dirs = t3_antigravity_config_dirs(home);
+        assert_eq!(dirs.len(), MAX_T3_ANTIGRAVITY_PROFILES);
+        assert_eq!(dirs[0], root.join(format!("{:064x}", 0)).join("config"));
+        assert_eq!(
+            dirs[MAX_T3_ANTIGRAVITY_PROFILES - 1],
+            root.join(format!("{:064x}", MAX_T3_ANTIGRAVITY_PROFILES - 1))
+                .join("config")
+        );
+
+        // Antigravity is detected as present even without `~/.gemini/config`.
+        let ag = mixtape_harness::layouts()
+            .iter()
+            .find(|l| l.kind == HarnessKind::Antigravity)
+            .unwrap();
+        assert!(!home.join(ag.marker).exists());
+        assert!(is_present(home, ag));
+    }
+
+    #[test]
+    fn t3_antigravity_discovery_refuses_symlinks_at_every_ancestor_level() {
+        let hash = hex64('a');
+        for level in [
+            ".t3",
+            ".t3/userdata",
+            ".t3/userdata/providers",
+            ".t3/userdata/providers/antigravity",
+            "hash",
+            "config",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let decoy = tmp.path().join("decoy");
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&decoy).unwrap();
+
+            let rel = match level {
+                "hash" => format!("{T3_ANTIGRAVITY_PROVIDERS_REL}/{hash}"),
+                "config" => format!("{T3_ANTIGRAVITY_PROVIDERS_REL}/{hash}/config"),
+                other => other.to_owned(),
+            };
+            let link_path = home.join(&rel);
+            fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+            let suffix = match level {
+                ".t3" => format!("userdata/providers/antigravity/{hash}/config"),
+                ".t3/userdata" => format!("providers/antigravity/{hash}/config"),
+                ".t3/userdata/providers" => format!("antigravity/{hash}/config"),
+                ".t3/userdata/providers/antigravity" => format!("{hash}/config"),
+                "hash" => "config".to_owned(),
+                "config" => String::new(),
+                _ => unreachable!(),
+            };
+            if !suffix.is_empty() {
+                fs::create_dir_all(decoy.join(&suffix)).unwrap();
+            }
+            symlink(&decoy, &link_path).unwrap();
+
+            assert!(
+                t3_antigravity_config_dirs(&home).is_empty(),
+                "must refuse symlink at {level}"
+            );
+            assert!(
+                !verify_t3_antigravity_config_dir(
+                    &home,
+                    &home
+                        .join(T3_ANTIGRAVITY_PROVIDERS_REL)
+                        .join(&hash)
+                        .join("config"),
+                ),
+                "verify must refuse symlink at {level}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_t3_antigravity_config_dir_rejects_private_paths_and_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let hash = hex64('b');
+        let profile = home.join(T3_ANTIGRAVITY_PROVIDERS_REL).join(&hash);
+        fs::create_dir_all(profile.join("config")).unwrap();
+        fs::create_dir_all(profile.join("antigravity-acp")).unwrap();
+        fs::create_dir_all(profile.join("usage-home")).unwrap();
+
+        assert!(verify_t3_antigravity_config_dir(
+            home,
+            &profile.join("config")
+        ));
+        for bad in [
+            profile.clone(),
+            profile.join("antigravity-acp"),
+            profile.join("usage-home"),
+            profile.join("config/projects"),
+            profile.join("antigravity-acp/../config"),
+            home.join(".gemini/config"),
+        ] {
+            assert!(
+                !verify_t3_antigravity_config_dir(home, &bad),
+                "must reject {}",
+                bad.display()
+            );
+        }
+    }
 }

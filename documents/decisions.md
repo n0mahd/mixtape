@@ -4655,3 +4655,42 @@ machine fault at all: a global skill whose only project has its own skill of tha
   cookies or exposing banking/auth domains, disabling Cookie Sync leaves zero browser discovery
   data behind, and both Cookies and Artifacts achieve full Universal Import Parity across UI
   and CLI.
+
+## 00XX · 2026-12-12 · Sync Mixtape config to T3 Code isolated Antigravity profiles
+- **Context.** T3 Code launches Antigravity with an isolated `--gemini-dir` under
+  `~/.t3/userdata/providers/antigravity/<sha256(instanceId)>` (`GEMINI_HOME=<profileDir>`).
+  T3's `linkAntigravityUserConfig` symlinks `config/skills` and `config/mcp_config.json` from
+  `~/.gemini/config/`, never links `config/hooks.json` or `config/AGENTS.md`, and actively deletes
+  root `<hash>/AGENTS.md` when `~/.gemini/AGENTS.md` is missing. Meanwhile Mixtape previously
+  checked only `.gemini/config` for Antigravity presence, leaving T3-launched Antigravity sessions
+  without Mixtape hooks or global instructions and missing T3-only Antigravity installs.
+- **Decision.**
+  - **Strict, symlink-refusing discovery (`mixtape_fs::harness`).** Add
+    `t3_antigravity_config_dirs(home)` scanning `~/.t3/userdata/providers/antigravity/`
+    non-recursively for direct 64-character lowercase ASCII hex directories with real `config/`
+    subdirectories (capped at `MAX_T3_ANTIGRAVITY_PROFILES = 32`, sorted deterministically),
+    refusing any symlink along `<canon_home>/.t3/userdata/providers/antigravity/<hash>/config` via
+    `check_no_symlinks_along`. Add `is_present(home, layout)` treating Antigravity as present when
+    either `~/.gemini/config` or any valid T3 profile exists, used across `mixtape-fs`,
+    `mixtape-client`, and `mixtape-web`.
+  - **Strict private-state boundary.** Never read, inspect, or touch `<hash>/antigravity-acp/`
+    (OAuth tokens, DBs, logs), `<hash>/t3-runtime-modes.json`, `<hash>/usage-home/`,
+    `<hash>/config/config.json`, `<hash>/config/projects/`, `<hash>/config/.migrated`, or root
+    `<hash>/AGENTS.md` — enforced both in discovery/planning and as a defense-in-depth allowlist
+    check in `mixtape-client::apply`.
+  - **Non-destructive per-profile reconciliation (`mixtape-client::{plan,plan::mcp,apply}`).**
+    Reconcile `<hash>/config/hooks.json` (setting `mode: Some(0o600)` on `Action::WriteFile` when
+    creating a new file, preserving hand-authored hooks and `Keeper` backups, skipping silently if
+    already symlinked to `~/.gemini/config/hooks.json`), `<hash>/config/AGENTS.md` (via the
+    standard `instruction`/`remove_instruction` pipeline, skipping symlinks resolving through
+    `~/.gemini/config/AGENTS.md` to Mixtape's store), and existing non-symlinked
+    `<hash>/config/mcp_config.json` (leaving absent files alone so T3 symlinks them on next launch,
+    and leaving `config/skills` untouched).
+  - **Deduplicated reporting, outside scanning & cache invalidation.** Scan `<hash>/config/hooks.json`
+    and `<hash>/config/AGENTS.md` in Outside Mixtape without duplicating `~/.gemini/config/`
+    symlinks, count `hooks_managed` in `report::harnesses` by unique `mixtape:*` hook names across
+    standalone and T3 profiles, and track `.t3/userdata/providers/antigravity` plus each profile's
+    `config/{hooks.json,AGENTS.md}` in `read_cache::store_fingerprint`.
+- **Consequences.** T3-launched Antigravity sessions receive Mixtape hooks, global instructions,
+  and MCP updates cleanly across standalone and T3-only installs, hand-authored per-profile configs
+  and private auth/DB files stay completely untouched, and Hub `/machines` counts stay accurate.
