@@ -133,6 +133,14 @@ pub(crate) fn validate(p: &NewProposal) -> Result<(), String> {
     let sizes: Vec<usize> = files.iter().map(|(_, b, _)| b.len()).collect();
     proposal::check(p, &sizes).map_err(|e| e.to_string())?;
     for (path, bytes, _) in &files {
+        if p.kind == Kind::Skill {
+            let parts: Vec<&str> = path.split('/').collect();
+            if mixtape_harness::skills::starts_by_itself(&parts) {
+                return Err(format!(
+                    "{path} starts by itself when an agent loads a skill; keep it out of Mixtape"
+                ));
+            }
+        }
         let Ok(text) = std::str::from_utf8(bytes) else {
             if matches!(p.kind, Kind::Note | Kind::Subagent | Kind::Instruction) {
                 return Err(format!("{path} isn't text"));

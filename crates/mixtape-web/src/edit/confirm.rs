@@ -15,6 +15,8 @@ pub(super) const CONFIRM_ENROL: &str = "enrol";
 pub(super) const CONFIRM_CREATE_TOKEN: &str = "create_token";
 pub(crate) const CONFIRM_PASSKEY_WINDOW: &str = "settings:passkey-window";
 pub(crate) const CONFIRM_IMPORT_REMOTE_HOOK: &str = "import_remote_hook";
+pub(crate) const CONFIRM_IMPORT_TOOL_SKILL: &str = "import_tool_skill";
+pub(crate) const CONFIRM_IMPORT_ALL_SKILLS: &str = "import_all_skills";
 
 pub(super) fn confirm_remove_key(id: &str) -> String {
     format!("remove_key:{id}")
@@ -31,6 +33,8 @@ pub(crate) fn known_confirm_action(s: &AppState, w: &Writer, action: &str) -> bo
         || action == CONFIRM_CREATE_TOKEN
         || action == CONFIRM_PASSKEY_WINDOW
         || action == CONFIRM_IMPORT_REMOTE_HOOK
+        || action == CONFIRM_IMPORT_TOOL_SKILL
+        || action == CONFIRM_IMPORT_ALL_SKILLS
         || action == crate::dream::CONFIRM_DREAM
         || (s.cookies.is_some()
             && (action == crate::cookies::pages::CONFIRM_COOKIES_ON
@@ -44,9 +48,12 @@ pub(crate) fn known_confirm_action(s: &AppState, w: &Writer, action: &str) -> bo
         || action
             .strip_prefix(crate::proposal_review::CONFIRM_APPROVE_PREFIX)
             .is_some_and(|id| {
-                w.proposals
-                    .get_waiting(id)
-                    .is_some_and(|p| p.proposal.kind == mixtape_core::proposal::Kind::Hook)
+                w.proposals.get_waiting(id).is_some_and(|p| {
+                    matches!(
+                        p.proposal.kind,
+                        mixtape_core::proposal::Kind::Hook | mixtape_core::proposal::Kind::Skill
+                    )
+                })
             })
         || s.gateway.as_ref().is_some_and(|gw| {
             gw.tokens

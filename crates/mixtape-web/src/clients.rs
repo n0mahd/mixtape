@@ -6,9 +6,10 @@ use std::sync::Mutex;
 use axum::http::{HeaderMap, header};
 use mixtape_core::distribution::{
     MAX_OUTSIDE_HOOKS_PER_HARNESS, MAX_OUTSIDE_INSTRUCTIONS_PER_HARNESS,
-    MAX_OUTSIDE_MCP_PER_HARNESS, MAX_OUTSIDE_MEMORY, MAX_OUTSIDE_SUBAGENTS_PER_HARNESS,
-    PROTOCOL_HEADER, PROTOCOL_VERSION, Report, sanitize_missing_requires, sanitize_outside_hook,
-    sanitize_outside_instruction, sanitize_outside_mcp, sanitize_outside_memory,
+    MAX_OUTSIDE_MCP_PER_HARNESS, MAX_OUTSIDE_MEMORY, MAX_OUTSIDE_SKILLS,
+    MAX_OUTSIDE_SUBAGENTS_PER_HARNESS, PROTOCOL_HEADER, PROTOCOL_VERSION, Report,
+    sanitize_missing_requires, sanitize_outside_hook, sanitize_outside_instruction,
+    sanitize_outside_mcp, sanitize_outside_memory, sanitize_outside_skill,
     sanitize_outside_subagent,
 };
 use serde::{Deserialize, Serialize};
@@ -153,6 +154,11 @@ fn sanitize_report(mut report: Report) -> Report {
         *instr_count += instr_sanitized.len();
         h.instructions_outside = instr_sanitized;
     }
+    report.outside = std::mem::take(&mut report.outside)
+        .into_iter()
+        .filter_map(sanitize_outside_skill)
+        .take(MAX_OUTSIDE_SKILLS)
+        .collect();
     report.missing_requires = sanitize_missing_requires(report.missing_requires);
     report.memory_outside = std::mem::take(&mut report.memory_outside)
         .into_iter()
@@ -167,6 +173,7 @@ fn same_report(a: &Report, b: &Report) -> bool {
     a.release == b.release
         && a.harnesses == b.harnesses
         && a.problems == b.problems
+        && a.outside == b.outside
         && a.kept_edits == b.kept_edits
         && a.last_contact_error == b.last_contact_error
         && a.missing_requires == b.missing_requires
@@ -1038,5 +1045,71 @@ mod tests {
             persisted.harnesses[0].mcp_outside[0].secret_env_keys,
             vec!["Authorization"]
         );
+    }
+
+    #[test]
+    fn outside_skills_are_capped_sanitized_and_detected_as_report_news() {
+        use mixtape_core::distribution::{OutsideKind, OutsideSkill};
+        use mixtape_core::kernel::HarnessKind;
+
+        let fake = format!("{}{}", "sk_live_", "Q7xK2mP9vR4tY8wZ3nB6cF1h");
+        let tmp = tempfile::tempdir().unwrap();
+        let clients = Clients::open(tmp.path());
+        let Paired { id, .. } = clients.pair("laptop", "me", None).unwrap();
+
+        let outside: Vec<OutsideSkill> = (0..(MAX_OUTSIDE_SKILLS + 25))
+            .map(|i| OutsideSkill {
+                name: format!("skill-{i}"),
+                path: format!("~/.claude/skills/skill-{i}"),
+                kind: OutsideKind::Folder,
+                target: None,
+                digest: None,
+                key: format!("hook:spoofed-{i}"),
+                description: if i == 0 {
+                    format!("Calls {fake}")
+                } else {
+                    format!("Skill {i}")
+                },
+                agents: vec![HarnessKind::ClaudeCode],
+                tool_owner: None,
+                has_secret: false,
+                has_scripts: false,
+                has_flags: false,
+                blocked: None,
+            })
+            .collect();
+
+        let report = Report {
+            release: Some(1),
+            at: 1_000_000,
+            outside,
+            ..Report::default()
+        };
+        assert!(
+            clients
+                .record_at(&id, Some(report), &Build::default(), 1_000_000)
+                .unwrap()
+        );
+        let on_disk = std::fs::read_to_string(tmp.path().join("clients.json")).unwrap();
+        assert!(!on_disk.contains(&fake), "secret persisted to clients.json");
+        let persisted = Clients::open(tmp.path()).list()[0].report.clone().unwrap();
+        assert_eq!(persisted.outside.len(), MAX_OUTSIDE_SKILLS);
+        assert_eq!(persisted.outside[0].key, "skill:~/.claude/skills/skill-0");
+        assert!(persisted.outside[0].has_secret);
+        assert_eq!(persisted.outside[0].description, "");
+
+        // Clearing report.outside within SEEN_EVERY counts as news and persists immediately.
+        let cleared = Report {
+            release: Some(1),
+            at: 1_000_010,
+            ..Report::default()
+        };
+        assert!(
+            clients
+                .record_at(&id, Some(cleared), &Build::default(), 1_000_010)
+                .unwrap()
+        );
+        let after = Clients::open(tmp.path()).list()[0].report.clone().unwrap();
+        assert_eq!(after.outside, Vec::new());
     }
 }

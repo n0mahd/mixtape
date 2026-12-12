@@ -40,6 +40,18 @@ pub const FULL_EVERY: Duration = Duration::from_mins(10);
 /// At most this many entries are stamped in one copy or folder; past it nothing is kept.
 const MAX_STAMPED: usize = 50_000;
 
+/// Cached zero-secret inspection of one outside skill folder, remembered by [`TreeStamp`]
+/// in memory only while `mxtp daemon` runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OutsideSkillCache {
+    pub digest: Option<String>,
+    pub description: String,
+    pub has_secret: bool,
+    pub has_scripts: bool,
+    pub has_flags: bool,
+    pub blocked: Option<String>,
+}
+
 /// What `mxtp daemon` keeps between passes. [`Warm::cold`] (the default) keeps nothing.
 #[derive(Debug, Default)]
 pub struct Warm {
@@ -54,7 +66,7 @@ pub struct Warm {
     /// Copies taken as checked without running git, all told.
     taken: u64,
     copies: BTreeMap<String, CopyMark>,
-    outside: BTreeMap<PathBuf, (TreeStamp, Option<String>)>,
+    outside: BTreeMap<PathBuf, (TreeStamp, OutsideSkillCache)>,
 }
 
 /// A copy checked in full, and what it looked like then.
@@ -192,13 +204,14 @@ impl Warm {
         self.copies.remove(key);
     }
 
-    /// The digest of the folder at `dir` remembered for its stamp, or `compute`'s answer
-    /// (remembered when the folder is settled). Without remembering, `compute` alone.
-    pub(crate) fn outside_digest(
+    /// The zero-secret metadata & digest of the folder at `dir` remembered for its stamp,
+    /// or `compute`'s answer (remembered when the folder is settled). Without remembering,
+    /// `compute` alone.
+    pub(crate) fn outside_skill(
         &mut self,
         dir: &Path,
-        compute: impl FnOnce() -> Option<String>,
-    ) -> Option<String> {
+        compute: impl FnOnce() -> OutsideSkillCache,
+    ) -> OutsideSkillCache {
         if !self.enabled {
             return compute();
         }
@@ -207,19 +220,34 @@ impl Warm {
             self.outside.remove(dir);
             return compute();
         };
-        if let Some((seen, digest)) = self.outside.get(dir)
+        if let Some((seen, cached)) = self.outside.get(dir)
             && *seen == stamp
         {
-            return digest.clone();
+            return cached.clone();
         }
-        let digest = compute();
+        let cached = compute();
         if self.trust_fresh || stamp.settled_at(seen_ns) {
             self.outside
-                .insert(dir.to_path_buf(), (stamp, digest.clone()));
+                .insert(dir.to_path_buf(), (stamp, cached.clone()));
         } else {
             self.outside.remove(dir);
         }
-        digest
+        cached
+    }
+
+    /// The digest of the folder at `dir` remembered for its stamp, or `compute`'s answer
+    /// (remembered when the folder is settled). Without remembering, `compute` alone.
+    #[cfg(test)]
+    pub(crate) fn outside_digest(
+        &mut self,
+        dir: &Path,
+        compute: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        self.outside_skill(dir, || OutsideSkillCache {
+            digest: compute(),
+            ..OutsideSkillCache::default()
+        })
+        .digest
     }
 
     /// Forgets outside folders not seen in the last report.
@@ -581,8 +609,16 @@ mod tests {
         assert_eq!(calls.get(), 2);
         // Remembered once settled (a stamp from the past stands in for waiting).
         let stamp = TreeStamp::of(&dir).unwrap();
-        warm.outside
-            .insert(dir.clone(), (stamp, Some("one".to_owned())));
+        warm.outside.insert(
+            dir.clone(),
+            (
+                stamp,
+                OutsideSkillCache {
+                    digest: Some("one".to_owned()),
+                    ..OutsideSkillCache::default()
+                },
+            ),
+        );
         assert_eq!(digest(&mut warm).as_deref(), Some("one"));
         assert_eq!(calls.get(), 2, "read from memory");
         // Anything that changes the folder is read again: an edit, a touch (the time
@@ -590,7 +626,16 @@ mod tests {
         let remember = |w: &mut Warm| {
             let stamp = TreeStamp::of(&dir).unwrap();
             let digest = fs::read_to_string(dir.join("SKILL.md")).ok();
-            w.outside.insert(dir.clone(), (stamp, digest));
+            w.outside.insert(
+                dir.clone(),
+                (
+                    stamp,
+                    OutsideSkillCache {
+                        digest,
+                        ..OutsideSkillCache::default()
+                    },
+                ),
+            );
         };
         let changes: Vec<(&str, Change)> = vec![
             (

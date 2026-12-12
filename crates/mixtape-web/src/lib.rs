@@ -1589,6 +1589,7 @@ struct SkillsPage {
     page: Page,
     v: views::SkillsList,
     outside: import::SkillsOutside,
+    proposals: proposal_review::FromMachines,
     place: skills_place::ListPlace,
     /// Auto-update switches for tracked skills' drawers.
     auto: updates::AutoUpdates,
@@ -1981,8 +1982,28 @@ async fn skills(
     views::annotate_skill_machines(&mut v, &snap.catalog.placements, &clients, &s.hub);
     let mut page = s.page_scoped(&headers, "/skills", "Skills", &snap, &scope, true);
     let artifacts_active = artifacts::active(&s).is_some();
-    let outside =
-        import::skills_outside(&snap, &scope, &q.q, q.attention.is_some(), artifacts_active);
+    let outside = import::skills_outside_page(
+        &s,
+        &snap,
+        &scope,
+        &q.q,
+        q.attention.is_some(),
+        artifacts_active,
+    );
+    let mut proposals = if outside.show {
+        proposal_review::for_skills(&s)
+    } else {
+        proposal_review::FromMachines::default()
+    };
+    let q_trim = q.q.trim().to_lowercase();
+    if !q_trim.is_empty() {
+        proposals.rows.retain(|r| {
+            r.title.to_lowercase().contains(&q_trim)
+                || r.description.to_lowercase().contains(&q_trim)
+                || r.machine.to_lowercase().contains(&q_trim)
+                || r.found.to_lowercase().contains(&q_trim)
+        });
+    }
     page.totals = if v.total == 0 && outside.show && outside.mixtape_builtins > 0 {
         views::plural(
             outside.mixtape_builtins,
@@ -2006,6 +2027,7 @@ async fn skills(
             page,
             v,
             outside,
+            proposals,
             place,
             auto,
             add_github_href,

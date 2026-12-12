@@ -761,7 +761,8 @@ mxtp skills scope deploy --global
 
 ## Importing skills and Tidy up
 
-- **Outside Mixtape:** the Skills page lists unmanaged skills found in your agents' home folders on the hub machine (and Local Mixtape lets you propose unmanaged skills from any other machine). Press **Import** (or `mxtp skills import`) to copy them into Mixtape, or ask a connected agent to use `$mixtape` to import and clean up everything in **Home → To review**.
+- **Outside Mixtape (`/skills#outside`) & Pending skill proposals (`/skills#skill-proposals`):** the Skills page surfaces unmanaged skills found in agents' home folders on both the hub machine and paired remote machines. Paired machines report zero-secret metadata (`Report.outside`, never raw bodies or secrets) and automatically stage new secret-clean, non-flagged owner skills as `Kind::Skill` proposals under `/skills#skill-proposals` (ledgered in `0600` `skills-returned.json`). Use 1-click passkey-confirmed **Import**, **Import all** (covering ready local and remote owner skills without touching tool-managed skills), or machine-qualified **Leave it outside** (`skill:<machine>:<path>` on remote machines so leaving a skill outside on one machine never hides another machine's copy). Manage them from the terminal with `mxtp skills outside|import|propose`.
+- **Tool-managed skills (`Origin::Tool`):** skills installed by external tools (such as Omarchy or Homebrew) keep their calm neutral **Installed by `<tool>`** tag and are never uploaded automatically. Owners can opt in explicitly with passkey-confirmed **Copy into Mixtape** (or `mxtp skills import <name> --allow-tool` / `mxtp skills propose <name> --allow-tool`) alongside **Leave it outside**.
 - **Secrets in skills:** Mixtape refuses skills or notes containing hardcoded keys or tokens. When `$mixtape` hits a refusal, it guides your agent to strip the secret out (replacing it with an environment variable or `{secret:<name>}`), offer `request_secret_link` (or `mxtp mcp secrets set <name>`) so you move the real value into **MCP → Secrets** without pasting it into chat, and save the cleaned skill.
 - **Tidy up:** detects duplicate skills that exist in both Global and a project repo and lets you choose which copy to keep.
 
@@ -2025,7 +2026,7 @@ Creates or updates a store memory note under `memory/` in the Knowledge repo in 
 
 ### `bring_in`
 
-Folds items from `list_review_items` into Mixtape by id: outside skills, instructions (`instruction:<agent>`), project and Global stray notes (`note:<project>/<file>`, `stray-note:<folder>/<file>`), subagents, local MCP servers, and clean non-replacing non-hook/non-subagent proposals commit directly in as few commits as possible (one for the knowledge repo's files, one for `mcp.toml`, one per subagent and per proposal; background sync sends them to every machine). Hub-local outside hooks (`hook:*`) and hook script repairs (`hook-script:*`) are never committed live by an agent — `bring_in` validates them through Mixtape's hook checks and stages each one as a non-executable `Kind::Hook` proposal in `<state_dir>/proposals.json` (mode `0600`, out of git) for owner passkey review at `/hooks#hook-proposals`. Scanner-flagged, secret-holding, or replacing proposals are always refused for agents and left for owner review.
+Folds items from `list_review_items` into Mixtape by id: outside skills, instructions (`instruction:<agent>`), project and Global stray notes (`note:<project>/<file>`, `stray-note:<folder>/<file>`), subagents, local MCP servers, and clean non-replacing non-hook/non-subagent proposals commit directly in as few commits as possible (one for the knowledge repo's files, one for `mcp.toml`, one per subagent and per proposal; background sync sends them to every machine). Hub-local outside hooks (`hook:*`) and hook script repairs (`hook-script:*`) are never committed live by an agent — `bring_in` validates them through Mixtape's hook checks and stages each one as a non-executable `Kind::Hook` proposal in `<state_dir>/proposals.json` (mode `0600`, out of git) for owner passkey review at `/hooks#hook-proposals`. Scanner-flagged, secret-holding, script-bearing skill, or replacing proposals are always refused for agents and left for owner passkey review (decision 0109).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -2201,6 +2202,7 @@ These commands operate on the local machine using `~/.config/mixtape/client.toml
 | `mxtp themes remove <herdr-desktop\|t3>` | Switch Herdr Desktop back to `main` first and remove Mixtape's Look, mod, layout state, and theme files (or remove T3 Code's `mixtape.json` while leaving user-customized legacy split files untouched), clearing Mixtape theme and layout settings. |
 | `mxtp dream status` | Show Memory Dreaming policy, assigned machine and agent, local sessions since the last dream, due state, and latest run summary. |
 | `mxtp dream run [--light \| --deep] [--agent <agent>] [--dry-run]` | Run one Memory Dreaming pass with an allowlisted headless agent (`claude-code`, `codex`, `opencode`, `antigravity`, `gemini`, `pi`), auto-selecting Light vs. Deep unless overridden, and post a secret-masked report to the hub. |
+| `mxtp skills propose [name \| --all] [--allow-tool] [--dry-run] [--json]` | List local outside skills on this paired machine or stage one or all secret-clean outside skills as `Kind::Skill` proposals on the hub (`POST /api/proposals`) while refreshing the machine's full report. Pass `--allow-tool` to opt in to staging tool-managed skills. |
 | `mxtp hooks propose [key \| --all] [--allow-tool] [--dry-run] [--json]` | List local outside hooks on this paired machine or stage one (`<key>` / `<name>`) or all importable, secret-clean local outside hooks as non-executable proposals on the hub (`POST /api/proposals`) and print the hub review URL (`/hooks#hook-proposals`). Pass `--allow-tool` to opt in to proposing tool-owned hooks. |
 | `mxtp mcp propose [name \| --all] [--dry-run] [--json]` | List local outside MCP servers on this paired machine (secret-free: URLs strip credentials/queries, secrets report key names only) or publish fresh outside MCP metadata immediately to the paired hub and print `/mcp#outside-mixtape`. |
 | `mxtp sandbox-paths` | Print `ReadWritePaths=` lines needed by `mxtp.service` for `project_roots` or `memory_store` paths outside `$HOME`. |
@@ -2239,10 +2241,14 @@ mxtp skills edit <name> --file <path|-> [--project P]
 mxtp skills toggle <name> --agent <agent|all> --on|--off [--project P]
 mxtp skills machines <name> [--project P] [--off M | --on M | --auto M | --reset] [--json]
 mxtp skills scope <name> --global | --projects a,b
-mxtp skills import [name | --all]
+mxtp skills outside [--machine M] [--json]
+mxtp skills import [name | --all] [--machine M] [--allow-tool] [--dry-run] [--json]
+mxtp skills propose [name | --all] [--allow-tool] [--dry-run] [--json]
 mxtp skills updates [check | apply <name|--all> [--overwrite-conflicts]] [--json]
 mxtp skills remove <name> [--project P]
 ```
+
+`mxtp skills outside` (and `mxtp skills import` without a target) lists zero-secret outside skill metadata across the hub and paired remote machines. Pass a name or `--all` (with optional `--machine M`, `--allow-tool`, or `--dry-run`) to import clean local skills and staged remote proposals in one atomic commit. `mxtp skills propose` runs locally on any paired machine using `client.toml` to list or stage local outside skills as `Kind::Skill` proposals on `/skills#skill-proposals` (pass `--allow-tool` to stage tool-managed skills) while refreshing the machine's full report.
 
 ### Instructions (`mxtp instructions`)
 

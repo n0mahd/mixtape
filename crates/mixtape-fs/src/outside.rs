@@ -237,8 +237,13 @@ pub struct OutsideSkill {
     /// Agents set up here that read one of those entries.
     pub kinds: Vec<HarnessKind>,
     pub origin: Origin,
-    /// The real folder (links resolved), when there is one.
+    /// The real folder (links resolved), when there is one and it belongs to the owner.
+    /// Always `None` for `Origin::Tool` and `Origin::Broken` so automatic imports never read
+    /// tool installs.
     pub real: Option<PathBuf>,
+    /// The resolved real folder for an `Origin::Tool` skill, populated only for explicit
+    /// owner opt-in ("Copy into Mixtape" / `--allow-tool`).
+    pub tool_real: Option<PathBuf>,
     /// The real folder as `~/...`.
     pub shown_real: String,
     /// A registered project the real folder sits in.
@@ -262,39 +267,45 @@ impl OutsideSkill {
         !self.kept && self.blocked().is_none() && self.clash.as_ref().is_none_or(|c| !c.same)
     }
 
-    /// Whether this entry is installed by an external tool (never imported, never an error).
+    /// Whether this entry is installed by an external tool (never imported automatically,
+    /// never an error).
     #[must_use]
     pub const fn is_tool(&self) -> bool {
         matches!(self.origin, Origin::Tool { .. })
+    }
+
+    /// Formatted external tool name (`"Omarchy"`, `"Homebrew"`, `"a tool"`, ...) when this
+    /// skill came from a tool install, or `None` for owner/broken skills.
+    #[must_use]
+    pub fn tool_name(&self) -> Option<String> {
+        match &self.origin {
+            Origin::Tool { tool: Some(t), .. } => {
+                let formatted = format_tool_name(t);
+                if formatted.is_empty() {
+                    Some("a tool".to_owned())
+                } else {
+                    Some(formatted)
+                }
+            }
+            Origin::Tool { tool: None, .. } => Some("a tool".to_owned()),
+            _ => None,
+        }
     }
 
     /// Calm provenance label for a tool-installed skill (`"Installed by Omarchy"`,
     /// `"Installed by Homebrew"`, `"Installed by <tool>"`, or `"Installed by a tool"`).
     #[must_use]
     pub fn tool_label(&self) -> Option<String> {
-        match &self.origin {
-            Origin::Tool { tool: Some(t), .. } => {
-                let formatted = format_tool_name(t);
-                if formatted.is_empty() {
-                    Some("Installed by a tool".to_owned())
-                } else {
-                    Some(format!("Installed by {formatted}"))
-                }
-            }
-            Origin::Tool { tool: None, .. } => Some("Installed by a tool".to_owned()),
-            _ => None,
-        }
+        self.tool_name().map(|t| format!("Installed by {t}"))
     }
 
-    /// Why it can't be brought in as it is, or None when it can.
+    /// Hard reason this skill cannot be brought in even with explicit owner opt-in (broken
+    /// link, invalid slug, or missing `SKILL.md`). Tool ownership is advisory and excluded
+    /// here so explicit owner opt-in ("Copy into Mixtape" / `--allow-tool`) can copy it.
     #[must_use]
-    pub fn blocked(&self) -> Option<String> {
-        if !self.origin.importable() {
-            return Some(match &self.origin {
-                Origin::Broken { .. } => "Broken link".to_owned(),
-                Origin::Tool { tool: Some(t), .. } => format!("Installed by {t}"),
-                _ => "Installed by a tool".to_owned(),
-            });
+    pub fn hard_blocked(&self) -> Option<String> {
+        if matches!(self.origin, Origin::Broken { .. }) {
+            return Some("Broken link".to_owned());
         }
         if Slug::new(self.name.as_str()).is_err() {
             return Some("Its name isn't lowercase-with-hyphens; rename it first".to_owned());
@@ -304,6 +315,205 @@ impl OutsideSkill {
         }
         None
     }
+
+    /// Whether explicit owner opt-in ("Copy into Mixtape" / `--allow-tool`) can copy this
+    /// tool-managed skill into Mixtape.
+    #[must_use]
+    pub fn can_copy_tool(&self) -> bool {
+        self.is_tool()
+            && !self.kept
+            && self.tool_real.is_some()
+            && self.hard_blocked().is_none()
+            && self.clash.is_none()
+    }
+
+    /// Why it can't be brought in automatically, or None when it can. Conservative for
+    /// automatic background return and bulk import: tool-owned skills wait for explicit opt-in.
+    #[must_use]
+    pub fn blocked(&self) -> Option<String> {
+        if !self.origin.importable() {
+            return Some(match &self.origin {
+                Origin::Broken { .. } => "Broken link".to_owned(),
+                Origin::Tool { tool: Some(t), .. } => format!("Installed by {t}"),
+                _ => "Installed by a tool".to_owned(),
+            });
+        }
+        self.hard_blocked()
+    }
+}
+
+/// Zero-secret summary extracted from an already-read skill folder [`library::Tree`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkillInspection {
+    /// One-line description from `SKILL.md` frontmatter (empty when missing or secret-bearing).
+    pub description: String,
+    /// True when any UTF-8 file in the tree holds a secret-shaped line.
+    pub has_secret: bool,
+    /// Human-readable secret refusal reason (naming path and line only, never the secret).
+    pub secret_detail: Option<String>,
+    /// True when any file in the tree is executable (`0755`) or matches a script path.
+    pub has_scripts: bool,
+    /// True when the content scanner flagged any UTF-8 file in the tree.
+    pub has_flags: bool,
+    /// First content-scanner finding summary, if any.
+    pub flag_summary: Option<String>,
+    /// First auto-starting file name (`hooks.json`, etc.) found in the tree, if any.
+    pub starts_by_itself: Option<String>,
+}
+
+/// Extracts frontmatter `description:` from `SKILL.md` text without allocating a full YAML parser.
+fn skill_frontmatter_description(text: &str) -> String {
+    let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    else {
+        return String::new();
+    };
+    for line in rest.lines() {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
+        }
+        if let Some(val) = line.strip_prefix("description:") {
+            return val
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_owned();
+        }
+    }
+    String::new()
+}
+
+/// Inspects an already-read skill [`library::Tree`] for secrets, content-scanner flags,
+/// executable/script files, auto-starting files, and frontmatter description.
+#[must_use]
+pub fn inspect_skill_tree(tree: &library::Tree) -> SkillInspection {
+    use mixtape_core::catalog::secret::secret_line;
+    use mixtape_core::distribution::is_script_path;
+    use mixtape_core::scan::{self, Format};
+
+    let mut out = SkillInspection::default();
+    for file in &tree.files {
+        let rel = file.rel.to_string_lossy();
+        if file.executable || is_script_path(&rel) {
+            out.has_scripts = true;
+        }
+        let parts: Vec<&str> = rel.split('/').collect();
+        if out.starts_by_itself.is_none() && mixtape_harness::skills::starts_by_itself(&parts) {
+            out.starts_by_itself = Some(rel.clone().into_owned());
+        }
+        let Ok(text) = std::str::from_utf8(&file.bytes) else {
+            continue;
+        };
+        if let Some(line) = secret_line(text) {
+            out.has_secret = true;
+            if out.secret_detail.is_none() {
+                out.secret_detail = Some(format!(
+                    "{rel} looks like it holds a secret (line {line}); secrets never go in git"
+                ));
+            }
+        }
+        if out.flag_summary.is_none()
+            && let Some(flag) = scan::scan(text, Format::of(&rel)).first()
+        {
+            out.has_flags = true;
+            out.flag_summary = Some(format!("{rel} line {}: {}", flag.line, flag.label));
+        }
+        if rel == "SKILL.md" && out.description.is_empty() {
+            out.description = skill_frontmatter_description(text);
+        }
+    }
+    if out.has_secret
+        || (!out.description.is_empty()
+            && (mixtape_core::catalog::secret::looks_secret(&out.description)
+                || secret_line(&out.description).is_some()))
+    {
+        if !out.has_secret {
+            out.has_secret = true;
+            out.secret_detail = Some(
+                "SKILL.md description looks like it holds a secret; secrets never go in git"
+                    .to_owned(),
+            );
+        }
+        out.description.clear();
+    }
+    out
+}
+
+/// Safely reads an [`OutsideSkill`]'s folder into a bounded [`library::Tree`].
+///
+/// For owner skills, verifies the folder sits inside `home` and (for `Origin::OwnFolder`)
+/// enforces symlink-free ancestor components via [`crate::safe_path::check_no_symlinks_along`].
+/// For `Origin::Tool`, refuses unless `allow_tool` is `true` and reads from `item.tool_real`.
+/// Nested symlinks inside the folder are never followed (`library::read_tree`).
+///
+/// # Errors
+/// Why the folder cannot be read safely.
+pub fn read_skill_tree_safe(
+    home: &Path,
+    item: &OutsideSkill,
+    allow_tool: bool,
+) -> Result<library::Tree, String> {
+    if item.is_tool() {
+        if !allow_tool {
+            let label = item
+                .tool_label()
+                .unwrap_or_else(|| "Installed by a tool".to_owned());
+            return Err(format!(
+                "{label}; pass --allow-tool or choose Copy into Mixtape to copy it"
+            ));
+        }
+        let dir = item
+            .tool_real
+            .as_ref()
+            .ok_or_else(|| "That skill folder is no longer available.".to_owned())?;
+        if !library::is_real_dir(dir) {
+            return Err(format!(
+                "{} is no longer a regular skill folder.",
+                item.name
+            ));
+        }
+        return library::read_tree(dir).map_err(|e| format!("{} can't be copied: {e}.", item.name));
+    }
+    let real = item
+        .real
+        .as_ref()
+        .ok_or_else(|| "That skill folder is no longer available.".to_owned())?;
+    let canon_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    if !real.starts_with(&canon_home) {
+        return Err("Mixtape copies skills only from your home folder.".to_owned());
+    }
+    if matches!(item.origin, Origin::OwnFolder) {
+        if !crate::safe_path::check_no_symlinks_along(&canon_home, real, true)
+            .map_err(|e| format!("{} can't be read safely: {e}.", item.shown_real))?
+        {
+            return Err(format!("{} is no longer available.", item.shown_real));
+        }
+        // Also verify the uncanonicalized discovery path(s) in `item.entries`, since
+        // `item.real` was produced by `fs::canonicalize` and already resolved symlinks.
+        for entry in &item.entries {
+            let entry_abs = if let Some(rel) = entry.strip_prefix("~/") {
+                canon_home.join(rel)
+            } else {
+                let raw = Path::new(entry);
+                if raw.starts_with(&canon_home) {
+                    raw.to_path_buf()
+                } else if let Ok(rel) = raw.strip_prefix(home) {
+                    canon_home.join(rel)
+                } else {
+                    continue;
+                }
+            };
+            if !crate::safe_path::check_no_symlinks_along(&canon_home, &entry_abs, true)
+                .map_err(|e| format!("{entry} can't be read safely: {e}."))?
+            {
+                return Err(format!("{entry} is no longer available."));
+            }
+        }
+    }
+    library::read_tree(real).map_err(|e| format!("{} can't be copied: {e}.", item.shown_real))
 }
 
 /// Deterministic display formatting for external tool names shown on provenance badges.
@@ -942,9 +1152,41 @@ fn store_homes(sources: &Sources) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Scans outside skills on this machine, applying machine-qualified `[keep]` entries
+/// (`skill:<machine_lower>:<shown>`) when `machine` is `Some` and hub-local unqualified
+/// `[keep]` entries (`skill:<shown>`) when `machine` is `None`.
+#[must_use]
+pub fn scan_skills_for_machine(
+    sources: &Sources,
+    catalog: Option<&Catalog>,
+    rules: &Rules,
+    keep: &Keep,
+    machine: Option<&str>,
+) -> Vec<OutsideSkill> {
+    let ctx = Ctx {
+        sources,
+        rules,
+        cache: None,
+        home: fs::canonicalize(&sources.home).unwrap_or_else(|_| sources.home.clone()),
+        keep: keep.clone(),
+    };
+    let mut out = Outside::default();
+    skills_with_machine(&ctx, catalog, machine, &mut out);
+    out.skills
+}
+
 /// The skills in agents' folders that aren't Mixtape's. Without `catalog` (a count only),
 /// no folder's files are read: `left_out` and `clash` stay empty.
 fn skills(ctx: &Ctx, catalog: Option<&Catalog>, out: &mut Outside) {
+    skills_with_machine(ctx, catalog, None, out);
+}
+
+fn skills_with_machine(
+    ctx: &Ctx,
+    catalog: Option<&Catalog>,
+    machine: Option<&str>,
+    out: &mut Outside,
+) {
     let store = store_homes(ctx.sources);
     let projects: Vec<(Slug, PathBuf)> = ctx
         .sources
@@ -972,7 +1214,9 @@ fn skills(ctx: &Ctx, catalog: Option<&Catalog>, out: &mut Outside) {
                 };
                 let shown = ctx.shown(&path);
                 let first = seen.insert(path.clone());
-                let skill = found.entry(key).or_insert_with(|| {
+                let skill = found.entry(key.clone()).or_insert_with(|| {
+                    let tool_real = matches!(origin, Origin::Tool { .. }).then(|| key.clone());
+                    let inspect_dir = real.as_deref().or(tool_real.as_deref());
                     let project = real.as_ref().and_then(|r| {
                         projects
                             .iter()
@@ -985,13 +1229,14 @@ fn skills(ctx: &Ctx, catalog: Option<&Catalog>, out: &mut Outside) {
                             (Some(_), Some(r)) => left_out(r),
                             _ => Vec::new(),
                         },
-                        has_skill_md: real.as_deref().is_some_and(has_skill_md),
+                        has_skill_md: inspect_dir.is_some_and(has_skill_md),
                         shown_real: real.as_deref().map_or_else(String::new, |r| ctx.shown(r)),
                         name: name.clone(),
                         entries: Vec::new(),
                         kinds: Vec::new(),
                         origin,
                         real,
+                        tool_real,
                         project,
                         clash: None,
                         kept: false,
@@ -1007,7 +1252,10 @@ fn skills(ctx: &Ctx, catalog: Option<&Catalog>, out: &mut Outside) {
         }
     }
     for mut skill in found.into_values() {
-        skill.kept = skill.entries.iter().any(|e| ctx.kept(KeepKind::Skill, e));
+        skill.kept = skill.entries.iter().any(|e| match machine {
+            Some(m) => ctx.keep.keeps_remote(KeepKind::Skill, m, e),
+            None => ctx.kept(KeepKind::Skill, e),
+        });
         skill.clash = catalog.and_then(|c| clash(ctx, c, &skill));
         out.skills.push(skill);
     }
@@ -1239,7 +1487,7 @@ fn classify_entry(
 /// The Mixtape skill an outside one would land on: a Global one first, else one in the
 /// project it was found in. Folders are compared only here, for clashes.
 fn clash(ctx: &Ctx, catalog: &Catalog, skill: &OutsideSkill) -> Option<Clash> {
-    let real = skill.real.as_ref()?;
+    let real = skill.real.as_ref().or(skill.tool_real.as_ref())?;
     let hit = catalog
         .skills
         .iter()
@@ -2393,5 +2641,40 @@ mod tests {
         assert!(again.starts_with(&first));
         assert!(again.ends_with("- [b.md](b.md) · from other\n"));
         assert_eq!(again.matches("](a.md)").count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_skill_tree_safe_rejects_symlinked_ancestor_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let real_skills = home.join("real-skills/demo");
+        fs::create_dir_all(&real_skills).unwrap();
+        fs::write(
+            real_skills.join("SKILL.md"),
+            "---\ndescription: Demo\n---\n",
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        symlink(home.join("real-skills"), home.join(".claude/skills")).unwrap();
+
+        let srcs = Sources {
+            home: home.to_path_buf(),
+            knowledge: home.join("knowledge"),
+            public_skills: None,
+            projects: Vec::new(),
+        };
+        let found = scan_skills_for_machine(&srcs, None, &Rules::default(), &Keep::default(), None);
+        let item = found
+            .iter()
+            .find(|s| s.name == "demo")
+            .expect("demo skill found via symlinked ~/.claude/skills");
+        assert!(matches!(item.origin, Origin::OwnFolder));
+        let err = read_skill_tree_safe(home, item, false).expect_err(
+            "read_skill_tree_safe must reject OwnFolder behind symlinked ~/.claude/skills",
+        );
+        assert!(err.contains("symlink"), "unexpected error: {err}");
     }
 }

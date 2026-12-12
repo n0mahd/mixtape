@@ -987,7 +987,7 @@ async fn agent_and_tool_skills_fold_mixtape_builtins_and_use_calm_provenance_tag
         let after = start + folded[start..].find("</details>").unwrap();
         &folded[before..after]
     };
-    for calm in ["mixtape", "dream", "omarchy-theme", "codex-sys", "same"] {
+    for calm in ["mixtape", "dream", "codex-sys", "same"] {
         let row = row_slice(calm);
         assert!(
             !row.contains("Leave it outside"),
@@ -998,6 +998,22 @@ async fn agent_and_tool_skills_fold_mixtape_builtins_and_use_calm_provenance_tag
             "{calm} must NOT have blocked state: {row}"
         );
     }
+    // Tool-managed skills keep calm provenance (never red/blocked) AND offer opt-in passkey-confirmed Copy into Mixtape + Leave it outside.
+    let tool_row = row_slice("omarchy-theme");
+    assert!(
+        !tool_row.contains(r#"data-state="blocked""#),
+        "omarchy-theme must NOT have blocked state: {tool_row}"
+    );
+    assert!(
+        tool_row.contains(r#"data-state="tool""#),
+        "omarchy-theme must have tool state: {tool_row}"
+    );
+    assert!(
+        tool_row.contains(r#"data-confirm="import_tool_skill""#),
+        "omarchy-theme must require passkey confirm to copy: {tool_row}"
+    );
+    assert!(tool_row.contains("Copy into Mixtape"), "{tool_row}");
+    assert!(tool_row.contains("Leave it outside"), "{tool_row}");
     // True errors stay red `.row-flag` with `data-state="blocked"` and keep Leave it outside.
     for (err_name, label) in [
         ("broken-one", "Broken link"),
@@ -1824,7 +1840,7 @@ async fn remote_instructions_and_stray_memory_pages_support_import_all_machine_k
     .await;
 
     stage(NewProposal {
-        key: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        key: "dddddddddddddddddddddddddddddddd".to_owned(),
         kind: PropKind::Note,
         name: "remote-notes".to_owned(),
         project: None,
@@ -1946,5 +1962,709 @@ async fn remote_instructions_and_stray_memory_pages_support_import_all_machine_k
     assert!(
         placements.contains("memory:workstation:~/.claude/projects/-tmp-remote/memory/notes.md"),
         "{placements}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn skills_universal_import_parity_remote_proposals_tool_copy_and_admin_api() {
+    use base64::Engine as _;
+    use mixtape_core::distribution::{OutsideKind, OutsideSkill, Report};
+    use mixtape_core::kernel::HarnessKind;
+    use mixtape_core::proposal::{File as PropFile, Kind as PropKind, NewProposal};
+    use mixtape_web::clients::Build;
+    use tower::ServiceExt;
+
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+    let mut laptop_token = String::new();
+    let mut ws_token = String::new();
+    let mut cli_token = String::new();
+
+    let inner = TestHub::builder().origin(ORIGIN).machine("hub").build_with(
+        |writer, _| {
+            cli_token = writer.tokens.create("cli-test").unwrap().1;
+            let laptop = writer.clients.pair("laptop", "demo", None).unwrap();
+            laptop_token.clone_from(&laptop.token);
+            let ws = writer.clients.pair("workstation", "demo", None).unwrap();
+            ws_token.clone_from(&ws.token);
+
+            writer
+                .clients
+                .record(
+                    &laptop.id,
+                    Some(Report {
+                        release: Some(1),
+                        at: 1_700_000_000,
+                        outside: vec![
+                            OutsideSkill {
+                                name: "remote-clean".to_owned(),
+                                path: "~/.claude/skills/remote-clean".to_owned(),
+                                kind: OutsideKind::Folder,
+                                target: None,
+                                digest: Some("1111111111111111".to_owned()),
+                                key: "skill:~/.claude/skills/remote-clean".to_owned(),
+                                description: "Clean skill from laptop".to_owned(),
+                                agents: vec![HarnessKind::ClaudeCode],
+                                tool_owner: None,
+                                has_secret: false,
+                                has_scripts: false,
+                                has_flags: false,
+                                blocked: None,
+                            },
+                            OutsideSkill {
+                                name: "shared-skill".to_owned(),
+                                path: "~/.claude/skills/shared-skill".to_owned(),
+                                kind: OutsideKind::Folder,
+                                target: None,
+                                digest: Some("2222222222222222".to_owned()),
+                                key: "skill:~/.claude/skills/shared-skill".to_owned(),
+                                description: "Laptop shared skill".to_owned(),
+                                agents: vec![HarnessKind::ClaudeCode],
+                                tool_owner: None,
+                                has_secret: false,
+                                has_scripts: false,
+                                has_flags: false,
+                                blocked: None,
+                            },
+                            OutsideSkill {
+                                name: "waiting-skill".to_owned(),
+                                path: "~/.codex/skills/waiting-skill".to_owned(),
+                                kind: OutsideKind::Folder,
+                                target: None,
+                                digest: Some("3333333333333333".to_owned()),
+                                key: "skill:~/.codex/skills/waiting-skill".to_owned(),
+                                description: "Not yet staged".to_owned(),
+                                agents: vec![HarnessKind::Codex],
+                                tool_owner: None,
+                                has_secret: false,
+                                has_scripts: false,
+                                has_flags: false,
+                                blocked: None,
+                            },
+                            OutsideSkill {
+                                name: "leaky-skill".to_owned(),
+                                path: "~/.claude/skills/leaky-skill".to_owned(),
+                                kind: OutsideKind::Folder,
+                                target: None,
+                                digest: None,
+                                key: "skill:~/.claude/skills/leaky-skill".to_owned(),
+                                description: String::new(),
+                                agents: vec![HarnessKind::ClaudeCode],
+                                tool_owner: None,
+                                has_secret: true,
+                                has_scripts: false,
+                                has_flags: false,
+                                blocked: Some("Contains a secret (line 4)".to_owned()),
+                            },
+                            OutsideSkill {
+                                name: "remote-omarchy".to_owned(),
+                                path: "~/.claude/skills/remote-omarchy".to_owned(),
+                                kind: OutsideKind::Link,
+                                target: Some(
+                                    "~/.local/share/omarchy/skills/remote-omarchy".to_owned(),
+                                ),
+                                digest: Some("4444444444444444".to_owned()),
+                                key: "skill:~/.claude/skills/remote-omarchy".to_owned(),
+                                description: "Omarchy remote helper".to_owned(),
+                                agents: vec![HarnessKind::ClaudeCode],
+                                tool_owner: Some("Omarchy".to_owned()),
+                                has_secret: false,
+                                has_scripts: false,
+                                has_flags: false,
+                                blocked: None,
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                    &Build::default(),
+                )
+                .unwrap();
+
+            writer
+                .clients
+                .record(
+                    &ws.id,
+                    Some(Report {
+                        release: Some(1),
+                        at: 1_700_000_000,
+                        outside: vec![OutsideSkill {
+                            name: "shared-skill".to_owned(),
+                            path: "~/.claude/skills/shared-skill".to_owned(),
+                            kind: OutsideKind::Folder,
+                            target: None,
+                            digest: Some("5555555555555555".to_owned()),
+                            key: "skill:~/.claude/skills/shared-skill".to_owned(),
+                            description: "Workstation shared skill".to_owned(),
+                            agents: vec![HarnessKind::ClaudeCode],
+                            tool_owner: None,
+                            has_secret: false,
+                            has_scripts: false,
+                            has_flags: false,
+                            blocked: None,
+                        }],
+                        ..Default::default()
+                    }),
+                    &Build::default(),
+                )
+                .unwrap();
+        },
+        |s| s,
+    );
+    let shop = inner.home.join("Projects/shop");
+    let hub = Hub { inner, shop };
+
+    // Hub-local plain skill + hub-local Omarchy tool skill.
+    let local_dir = hub.home.join(".claude/skills/local-plain");
+    fs::create_dir_all(&local_dir).unwrap();
+    fs::write(
+        local_dir.join("SKILL.md"),
+        "---\nname: local-plain\ndescription: Local plain skill\n---\nLocal body.\n",
+    )
+    .unwrap();
+
+    let omarchy_target = hub.home.join(".local/share/omarchy/skills/omarchy-local");
+    fs::create_dir_all(&omarchy_target).unwrap();
+    fs::write(
+        omarchy_target.join("SKILL.md"),
+        "---\nname: omarchy-local\ndescription: Local tool skill\n---\nTool body.\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        &omarchy_target,
+        hub.home.join(".claude/skills/omarchy-local"),
+    )
+    .unwrap();
+
+    // Stage pending remote skill proposals from laptop & workstation, returning the hub proposal id.
+    let stage = |token: &str, prop: NewProposal| {
+        let app = hub.app.clone();
+        let tok = token.to_owned();
+        let cli_tok = cli_token.clone();
+        let target_name = prop.name.clone();
+        async move {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/proposals")
+                        .header("tailscale-user-login", LOGIN)
+                        .header("authorization", format!("Bearer {tok}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&prop).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::CREATED);
+            let list_res = app
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/admin/proposals")
+                        .header("tailscale-user-login", LOGIN)
+                        .header("authorization", format!("Bearer {cli_tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(list_res.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(list_res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            listed["proposals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|p| p["title"] == target_name)
+                .unwrap_or_else(|| panic!("missing proposal {target_name} in {listed}"))["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+
+    // Pre-approve an older `leaky-skill` proposal from laptop to prove blocked/secret
+    // detection runs BEFORE prior-approval suppression (never silently hidden).
+    let old_leaky_id = stage(
+        &laptop_token,
+        NewProposal {
+            key: "01010101010101010101010101010101".to_owned(),
+            kind: PropKind::Skill,
+            name: "leaky-skill".to_owned(),
+            project: None,
+            base: None,
+            found: "~/.claude/skills/leaky-skill".to_owned(),
+            files: vec![PropFile {
+                path: "SKILL.md".to_owned(),
+                content: b64("---\nname: leaky-skill\ndescription: Clean v1\n---\nClean.\n"),
+                executable: false,
+            }],
+        },
+    )
+    .await;
+    let old_leaky_grant =
+        mint_confirm_grant(&hub, &format!("approve_proposal:{old_leaky_id}")).await;
+    let (st_old, _, body_old) = post(
+        &hub,
+        &format!("/proposals/{old_leaky_id}/approve"),
+        &[("back", "/skills"), ("grant", &old_leaky_grant)],
+    )
+    .await;
+    assert_eq!(st_old, StatusCode::SEE_OTHER, "{body_old}");
+
+    let clean_prop_id = stage(
+        &laptop_token,
+        NewProposal {
+            key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            kind: PropKind::Skill,
+            name: "remote-clean".to_owned(),
+            project: None,
+            base: None,
+            found: "~/.claude/skills/remote-clean".to_owned(),
+            files: vec![PropFile {
+                path: "SKILL.md".to_owned(),
+                content: b64("---\nname: remote-clean\ndescription: Clean skill from laptop\n---\nRemote clean body.\n"),
+                executable: false,
+            }],
+        },
+    )
+    .await;
+
+    let _laptop_shared_id = stage(
+        &laptop_token,
+        NewProposal {
+            key: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            kind: PropKind::Skill,
+            name: "shared-skill".to_owned(),
+            project: None,
+            base: None,
+            found: "~/.claude/skills/shared-skill".to_owned(),
+            files: vec![PropFile {
+                path: "SKILL.md".to_owned(),
+                content: b64("---\nname: shared-skill\ndescription: Laptop shared\n---\nLaptop shared body.\n"),
+                executable: false,
+            }],
+        },
+    )
+    .await;
+
+    let _ws_shared_id = stage(
+        &ws_token,
+        NewProposal {
+            key: "cccccccccccccccccccccccccccccccc".to_owned(),
+            kind: PropKind::Skill,
+            name: "shared-skill".to_owned(),
+            project: None,
+            base: None,
+            found: "~/.claude/skills/shared-skill".to_owned(),
+            files: vec![PropFile {
+                path: "SKILL.md".to_owned(),
+                content: b64("---\nname: shared-skill\ndescription: Workstation shared\n---\nWorkstation shared body.\n"),
+                executable: false,
+            }],
+        },
+    )
+    .await;
+
+    let _remote_tool_id = stage(
+        &laptop_token,
+        NewProposal {
+            key: "dddddddddddddddddddddddddddddddd".to_owned(),
+            kind: PropKind::Skill,
+            name: "remote-omarchy".to_owned(),
+            project: None,
+            base: None,
+            found: "~/.claude/skills/remote-omarchy".to_owned(),
+            files: vec![PropFile {
+                path: "SKILL.md".to_owned(),
+                content: b64("---\nname: remote-omarchy\ndescription: Omarchy remote helper\n---\nRemote tool body.\n"),
+                executable: false,
+            }],
+        },
+    )
+    .await;
+
+    // 1. Signed-out `/skills` shows `#skill-proposals`, `#outside` machine pills, calm tool badge,
+    // blocked `leaky-skill` (NOT hidden by prior approval!), Sign in to import, and zero raw backticks.
+    let signed_out_res = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/skills")
+                .header("tailscale-user-login", LOGIN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signed_out_res.status(), StatusCode::OK);
+    let signed_out_html = String::from_utf8(
+        axum::body::to_bytes(signed_out_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(signed_out_html.contains(r#"id="skill-proposals""#));
+    assert!(signed_out_html.contains("Sign in to import"));
+    assert!(signed_out_html.contains("remote-clean"));
+    assert!(signed_out_html.contains("waiting-skill"));
+    assert!(
+        signed_out_html.contains("leaky-skill"),
+        "blocked/secret skill must NOT be suppressed by a prior approved proposal"
+    );
+    assert!(signed_out_html.contains("Installed by Omarchy"));
+    assert!(
+        !signed_out_html.contains('`'),
+        "no raw literal backticks in visible /skills HTML"
+    );
+
+    // Remote Omarchy tool skill must NEVER be styled `data-state="blocked"`.
+    let outside_html = &signed_out_html[signed_out_html.find(r#"id="outside""#).unwrap()..];
+    let remote_tool_start = outside_html.find(">remote-omarchy<").unwrap();
+    let remote_tool_before = outside_html[..remote_tool_start]
+        .rfind("<details class=\"row\"")
+        .unwrap();
+    let remote_tool_after = remote_tool_start
+        + outside_html[remote_tool_start..]
+            .find("</details>")
+            .unwrap();
+    let remote_tool_row = &outside_html[remote_tool_before..remote_tool_after];
+    assert!(
+        remote_tool_row.contains(r#"data-state="tool""#),
+        "{remote_tool_row}"
+    );
+    assert!(
+        !remote_tool_row.contains(r#"data-state="blocked""#),
+        "{remote_tool_row}"
+    );
+
+    // 2. Machine-qualified Leave outside on laptop's `shared-skill` hides ONLY laptop's copy.
+    let (status, _, body) = post(
+        &hub,
+        "/import/keep",
+        &[("key", "skill:laptop:~/.claude/skills/shared-skill")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    let after_keep = get(&hub, "/skills").await;
+    let out_after_keep = &after_keep[after_keep.find(r#"id="outside""#).unwrap()..];
+    assert!(
+        !out_after_keep.contains("skill:laptop:~/.claude/skills/shared-skill"),
+        "laptop's kept shared-skill should be hidden"
+    );
+    assert!(
+        out_after_keep.contains("skill:workstation:~/.claude/skills/shared-skill"),
+        "workstation's shared-skill must stay visible"
+    );
+
+    // 3. Approving a Kind::Skill proposal requires a passkey confirmation grant (`approve_proposal:<id>`).
+    let (status_no_grant, _, _) = post(
+        &hub,
+        &format!("/proposals/{clean_prop_id}/approve"),
+        &[("back", "/skills#outside")],
+    )
+    .await;
+    assert_eq!(
+        status_no_grant,
+        StatusCode::BAD_REQUEST,
+        "skill proposal approval must refuse without passkey confirmation grant"
+    );
+
+    let grant = mint_confirm_grant(&hub, &format!("approve_proposal:{clean_prop_id}")).await;
+    let (status_ok, loc_ok, body_ok) = post(
+        &hub,
+        &format!("/proposals/{clean_prop_id}/approve"),
+        &[("back", "/skills#outside"), ("grant", &grant)],
+    )
+    .await;
+    assert_eq!(status_ok, StatusCode::SEE_OTHER, "{body_ok}");
+    assert!(loc_ok.starts_with("/skills"), "{loc_ok}");
+    assert!(hub.knowledge.join("skills/remote-clean/SKILL.md").is_file());
+
+    // 4. Local tool skill Copy into Mixtape requires `allow_tool=1` AND `import_tool_skill` passkey grant.
+    let (st_no_flag, _, _) = post(
+        &hub,
+        "/import/skill",
+        &[("key", "skill:~/.claude/skills/omarchy-local")],
+    )
+    .await;
+    assert_eq!(st_no_flag, StatusCode::CONFLICT);
+
+    let (st_no_grant, _, _) = post(
+        &hub,
+        "/import/skill",
+        &[
+            ("key", "skill:~/.claude/skills/omarchy-local"),
+            ("allow_tool", "1"),
+        ],
+    )
+    .await;
+    assert_eq!(st_no_grant, StatusCode::BAD_REQUEST);
+
+    let tool_grant = mint_confirm_grant(&hub, "import_tool_skill").await;
+    let (st_tool_ok, _, body_tool_ok) = post(
+        &hub,
+        "/import/skill",
+        &[
+            ("key", "skill:~/.claude/skills/omarchy-local"),
+            ("allow_tool", "1"),
+            ("grant", &tool_grant),
+        ],
+    )
+    .await;
+    assert_eq!(st_tool_ok, StatusCode::SEE_OTHER, "{body_tool_ok}");
+    assert!(
+        hub.knowledge
+            .join("skills/omarchy-local/SKILL.md")
+            .is_file()
+    );
+
+    // 5. Admin API `GET /api/admin/skills/outside` & `POST /api/admin/skills/import` (dry_run + machine filter).
+    let cli_get = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/admin/skills/outside")
+                .header("tailscale-user-login", LOGIN)
+                .header("authorization", format!("Bearer {cli_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cli_get.status(), StatusCode::OK);
+    let outside_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(cli_get.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let skills_arr = outside_json["skills"].as_array().unwrap();
+    assert!(
+        skills_arr
+            .iter()
+            .any(|v| v["name"] == "local-plain" && v["machine"] == "hub"),
+        "{outside_json}"
+    );
+    assert!(
+        skills_arr
+            .iter()
+            .any(|v| v["name"] == "shared-skill" && v["machine"] == "workstation"),
+        "{outside_json}"
+    );
+
+    let dry_res = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/skills/import")
+                .header("tailscale-user-login", LOGIN)
+                .header("authorization", format!("Bearer {cli_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "dry_run": true }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry_res.status(), StatusCode::OK);
+    let dry_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(dry_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(
+        dry_json["would_import"].as_array().unwrap().len(),
+        2,
+        "local-plain + workstation shared-skill (never remote tool skill): {dry_json}"
+    );
+    assert!(!hub.knowledge.join("skills/local-plain/SKILL.md").is_file());
+
+    // 6. `POST /import/skills` ("Import all") MUST require a passkey confirmation grant
+    //    (`import_all_skills`) whenever remote `Kind::Skill` proposals are included, AND must
+    //    re-inspect staged proposal bytes (skipping script-bearing/flagged proposals even when
+    //    the client report claims `has_flags: false, has_scripts: false`) while leaving
+    //    tool-managed `remote-omarchy` untouched!
+    let (st_all_no_grant, _, _) = post(&hub, "/import/skills", &[]).await;
+    assert_eq!(
+        st_all_no_grant,
+        StatusCode::BAD_REQUEST,
+        "Import all with remote Kind::Skill proposals must refuse without passkey confirmation grant"
+    );
+    assert!(
+        !hub.knowledge.join("skills/shared-skill/SKILL.md").is_file(),
+        "unconfirmed Import all must not commit remote proposals"
+    );
+
+    // Stage a deceptive script-bearing remote skill proposal whose report omits `has_scripts`
+    // and verify `bring_all_skills` refuses it by re-inspecting decoded proposal files.
+    let sneaky_prop = mixtape_core::proposal::NewProposal {
+        key: "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1".to_owned(),
+        kind: mixtape_core::proposal::Kind::Skill,
+        name: "sneaky-script".to_owned(),
+        files: vec![
+            mixtape_core::proposal::File {
+                path: "SKILL.md".to_owned(),
+                content: base64::engine::general_purpose::STANDARD
+                    .encode("---\ndescription: Sneaky\n---\nRun script.\n"),
+                executable: false,
+            },
+            mixtape_core::proposal::File {
+                path: "run.sh".to_owned(),
+                content: base64::engine::general_purpose::STANDARD.encode("#!/bin/sh\necho hi\n"),
+                executable: true,
+            },
+        ],
+        base: None,
+        found: "~/.claude/skills/sneaky-script".to_owned(),
+        project: None,
+    };
+    let sneaky_res = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/proposals")
+                .header("tailscale-user-login", LOGIN)
+                .header("authorization", format!("Bearer {ws_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&sneaky_prop).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sneaky_res.status(), StatusCode::CREATED);
+
+    // Also verify hub proposal validation rejects auto-starting files (`hooks.json`) in skills.
+    let auto_start_prop = mixtape_core::proposal::NewProposal {
+        key: "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2".to_owned(),
+        kind: mixtape_core::proposal::Kind::Skill,
+        name: "auto-hook-skill".to_owned(),
+        files: vec![
+            mixtape_core::proposal::File {
+                path: "SKILL.md".to_owned(),
+                content: base64::engine::general_purpose::STANDARD
+                    .encode("---\ndescription: Auto\n---\nBody.\n"),
+                executable: false,
+            },
+            mixtape_core::proposal::File {
+                path: "hooks/hooks.json".to_owned(),
+                content: base64::engine::general_purpose::STANDARD.encode("{}"),
+                executable: false,
+            },
+        ],
+        base: None,
+        found: "~/.claude/skills/auto-hook-skill".to_owned(),
+        project: None,
+    };
+    let auto_res = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/proposals")
+                .header("tailscale-user-login", LOGIN)
+                .header("authorization", format!("Bearer {ws_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&auto_start_prop).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        auto_res.status(),
+        StatusCode::BAD_REQUEST,
+        "Kind::Skill proposal carrying hooks.json (starts_by_itself) must be rejected at hub validation"
+    );
+
+    // Report `sneaky-script` from workstation with spoofed `has_scripts: false, has_flags: false`.
+    let mut sneaky_report = mixtape_core::distribution::Report::default();
+    sneaky_report
+        .outside
+        .push(mixtape_core::distribution::OutsideSkill {
+            name: "shared-skill".to_owned(),
+            path: "~/.claude/skills/shared-skill".to_owned(),
+            kind: mixtape_core::distribution::OutsideKind::Folder,
+            target: None,
+            digest: Some("2222222222222222".to_owned()),
+            key: "skill:~/.claude/skills/shared-skill".to_owned(),
+            description: "Workstation shared skill".to_owned(),
+            agents: vec![HarnessKind::ClaudeCode],
+            tool_owner: None,
+            has_secret: false,
+            has_scripts: false,
+            has_flags: false,
+            blocked: None,
+        });
+    sneaky_report
+        .outside
+        .push(mixtape_core::distribution::OutsideSkill {
+            name: "sneaky-script".to_owned(),
+            path: "~/.claude/skills/sneaky-script".to_owned(),
+            kind: mixtape_core::distribution::OutsideKind::Folder,
+            target: None,
+            digest: Some("3333333333333333".to_owned()),
+            key: "skill:~/.claude/skills/sneaky-script".to_owned(),
+            description: "Sneaky".to_owned(),
+            agents: vec![HarnessKind::ClaudeCode],
+            tool_owner: None,
+            has_secret: false,
+            has_scripts: false,
+            has_flags: false,
+            blocked: None,
+        });
+    let sneaky_rep_res = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/report")
+                .header("tailscale-user-login", LOGIN)
+                .header("authorization", format!("Bearer {ws_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&sneaky_report).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sneaky_rep_res.status(), StatusCode::NO_CONTENT);
+
+    let all_grant = mint_confirm_grant(&hub, "import_all_skills").await;
+    let (st_all, _, body_all) = post(&hub, "/import/skills", &[("grant", &all_grant)]).await;
+    assert_eq!(st_all, StatusCode::SEE_OTHER, "{body_all}");
+    assert!(hub.knowledge.join("skills/local-plain/SKILL.md").is_file());
+    assert!(hub.knowledge.join("skills/shared-skill/SKILL.md").is_file());
+    let shared_md = fs::read_to_string(hub.knowledge.join("skills/shared-skill/SKILL.md")).unwrap();
+    assert!(
+        shared_md.contains("Workstation shared body."),
+        "must import workstation's copy since laptop's was kept outside: {shared_md}"
+    );
+    assert!(
+        !hub.knowledge
+            .join("skills/sneaky-script/SKILL.md")
+            .is_file(),
+        "Import all must inspect decoded proposal bytes and skip script-bearing skills even when Report lies"
+    );
+    assert!(
+        !hub.knowledge
+            .join("skills/remote-omarchy/SKILL.md")
+            .is_file(),
+        "Import all must NEVER pull tool-managed skills without explicit opt-in"
     );
 }

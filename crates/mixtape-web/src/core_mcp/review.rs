@@ -221,7 +221,7 @@ fn skill_items(s: &AppState, snap: &views::Snapshot, hub: &str) -> Vec<Value> {
                     "skill-outside",
                     title,
                     OWNER,
-                    format!("{why}: {}", link(s, "/skills?outside=1")),
+                    format!("{why}: {}", link(s, "/skills#outside")),
                 )
             }
         })
@@ -459,8 +459,10 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
             let id = p["id"].as_str().unwrap_or_default().to_owned();
             let kind = p["kind"].as_str().unwrap_or("item");
             let is_hook = kind == "hook";
+            let is_skill = kind == "skill";
             let is_subagent = kind == "subagent";
             let is_edit = kind == "edit";
+            let has_scripts = p["has_scripts"].as_bool().unwrap_or(false);
             let replaces = p["replaces"].as_bool().unwrap_or(false);
             let flagged = p["flags"].as_array().is_some_and(|f| !f.is_empty());
             let blocked = p["blocked"].as_str().filter(|b| !b.is_empty());
@@ -469,9 +471,21 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
                 p["title"].as_str().unwrap_or_default(),
                 p["machine"].as_str().unwrap_or("a machine"),
             );
-            let mut v = match (blocked, is_hook, is_subagent, is_edit || replaces, flagged) {
-                (Some(why), _, _, _, _) => item(None, "proposal", title, OWNER, why.to_owned()),
-                (None, true, _, _, _) => item(
+            let review_href = if is_skill {
+                link(s, "/skills#skill-proposals")
+            } else {
+                link(s, "/")
+            };
+            let mut v = match (
+                blocked,
+                is_hook,
+                is_subagent,
+                is_skill && has_scripts,
+                is_edit || replaces,
+                flagged,
+            ) {
+                (Some(why), _, _, _, _, _) => item(None, "proposal", title, OWNER, why.to_owned()),
+                (None, true, _, _, _, _) => item(
                     None,
                     "proposal",
                     title,
@@ -481,7 +495,7 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
                         link(s, "/hooks#hook-proposals")
                     ),
                 ),
-                (None, false, true, _, _) => item(
+                (None, false, true, _, _, _) => item(
                     None,
                     "proposal",
                     title,
@@ -491,27 +505,34 @@ fn proposal_items(s: &AppState) -> Vec<Value> {
                         link(s, "/subagents#subagent-proposals")
                     ),
                 ),
-                (None, false, false, true, _) => item(
+                (None, false, false, true, _, _) => item(
                     None,
                     "proposal",
                     title,
                     OWNER,
                     format!(
-                        "It replaces an existing item in Mixtape, so only the owner can approve it on the hub: {}",
-                        link(s, "/")
+                        "Skill proposals with scripts or executable files require owner passkey review on the hub: {review_href}"
                     ),
                 ),
-                (None, false, false, false, true) => item(
+                (None, false, false, false, true, _) => item(
                     None,
                     "proposal",
                     title,
                     OWNER,
                     format!(
-                        "The content scanner flags it, so only the owner can bring it in: {}",
-                        link(s, "/")
+                        "It replaces an existing item in Mixtape, so only the owner can approve it on the hub: {review_href}"
                     ),
                 ),
-                (None, false, false, false, false) => item(
+                (None, false, false, false, false, true) => item(
+                    None,
+                    "proposal",
+                    title,
+                    OWNER,
+                    format!(
+                        "The content scanner flags it, so only the owner can bring it in: {review_href}"
+                    ),
+                ),
+                (None, false, false, false, false, false) => item(
                     Some(format!("proposal:{id}")),
                     "proposal",
                     title,

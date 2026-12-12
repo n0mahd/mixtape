@@ -122,6 +122,7 @@ pub(crate) fn provenance_label(stored: &Stored) -> String {
 
 /// One waiting proposal, as the owner reviews it.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Row {
     pub id: String,
     /// "note", "skill", "subagent", "hook" or "edit".
@@ -153,8 +154,10 @@ pub struct Row {
     pub replaces: bool,
     /// Why it can't be brought in as it is; empty when it can.
     pub blocked: String,
-    /// A hook or an edit: bringing it in requires owner passkey confirmation.
+    /// A hook, skill, or edit: bringing it in requires owner passkey confirmation.
     pub needs_tap: bool,
+    /// True when a skill proposal carries executable or script files.
+    pub has_scripts: bool,
     /// Parsed hook metadata and diffs when `kind == "hook"`.
     pub hook: Option<HookProposalView>,
 }
@@ -437,6 +440,13 @@ fn row(s: &AppState, stored: &Stored) -> Row {
     } else {
         project.clone()
     };
+    let has_scripts = p.kind == Kind::Skill
+        && files.iter().any(|(path, _, executable)| {
+            let parts: Vec<&str> = path.split('/').collect();
+            *executable
+                || mixtape_core::distribution::is_script_path(path)
+                || mixtape_harness::skills::starts_by_itself(&parts)
+        });
     Row {
         id: stored.id.clone(),
         kind: p.kind.word(),
@@ -478,7 +488,8 @@ fn row(s: &AppState, stored: &Stored) -> Row {
         same,
         replaces: (one_file && now.is_some() && !same) || is_hook_edit,
         blocked: blocked(s, stored).unwrap_or_default(),
-        needs_tap: matches!(p.kind, Kind::Hook | Kind::Edit),
+        needs_tap: matches!(p.kind, Kind::Hook | Kind::Edit | Kind::Skill),
+        has_scripts,
         hook,
     }
 }
@@ -583,6 +594,34 @@ pub(crate) fn for_subagents(s: &AppState) -> FromMachines {
     }
 }
 
+/// Raw waiting `Kind::Skill` proposals from paired clients (excluding items left outside
+/// via machine-qualified `[keep]` entries), for `/skills#skill-proposals`, `/skills#outside`,
+/// and `/api/admin/skills/*`.
+pub(crate) fn waiting_skills(s: &AppState) -> Vec<Stored> {
+    let keep =
+        mixtape_fs::library::read_placements(&s.sources.knowledge).map_or_default(|(p, _)| p.keep);
+    waiting(s)
+        .into_iter()
+        .filter(|p| {
+            p.proposal.kind == Kind::Skill
+                && !keep.keeps_remote(
+                    mixtape_core::catalog::KeepKind::Skill,
+                    &p.machine,
+                    &p.proposal.found,
+                )
+        })
+        .collect()
+}
+
+/// Every waiting skill proposal from paired machines, for `/skills#skill-proposals`.
+pub(crate) fn for_skills(s: &AppState) -> FromMachines {
+    FromMachines {
+        rows: waiting_skills(s).iter().map(|p| row(s, p)).collect(),
+        back: "/skills#skill-proposals".to_owned(),
+        all: false,
+    }
+}
+
 /// Raw waiting `Kind::Subagent` proposals from paired clients (excluding items left outside
 /// via machine-qualified `[keep]` entries), for matching against
 /// `HarnessReport::subagents_outside` on `/subagents` and `/api/admin/subagents/*`.
@@ -675,6 +714,8 @@ pub(crate) fn home_notices(s: &AppState) -> Vec<Notice> {
             let verb = if total == 1 { "waits" } else { "wait" };
             let href = if others.len() == 1 && others.contains_key("hook") {
                 "/hooks#hook-proposals"
+            } else if others.len() == 1 && others.contains_key("skill") {
+                "/skills#skill-proposals"
             } else if others.len() == 1 && others.contains_key("subagent") {
                 "/subagents#subagent-proposals"
             } else if others.len() == 1 && others.contains_key("instruction") {
@@ -799,6 +840,7 @@ fn back_to(back: &str) -> String {
     if next.starts_with("/memory")
         || next.starts_with("/proposals")
         || next.starts_with("/hooks")
+        || next.starts_with("/skills")
         || next.starts_with("/subagents")
         || next.starts_with("/instructions")
     {
@@ -1114,6 +1156,7 @@ pub(crate) fn listed(s: &AppState) -> Vec<serde_json::Value> {
                 "replaces": r.replaces,
                 "same": r.same,
                 "blocked": r.blocked,
+                "has_scripts": r.has_scripts,
                 "needs_passkey": r.needs_tap,
             })
         })
@@ -1136,6 +1179,7 @@ pub(crate) async fn approve_as(
 
 /// Brings waiting proposal `id` into Knowledge as one commit by `actor` with `mode`
 /// (`Active` or `Paused` for hooks), then marks it approved and drops its staged files.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn approve_with_mode(
     s: &AppState,
     actor: change::Actor<'_>,
@@ -1181,21 +1225,40 @@ pub(crate) async fn approve_with_mode(
             )));
         }
         let r = row(s, &stored);
-        if r.replaces {
-            let review_url = format!("{}/proposals", w.origin().trim_end_matches('/'));
+        let review_url = if stored.proposal.kind == Kind::Skill {
+            format!(
+                "{}/skills#skill-proposals",
+                w.origin().trim_end_matches('/')
+            )
+        } else {
+            format!("{}/proposals", w.origin().trim_end_matches('/'))
+        };
+        if r.replaces
+            || (stored.proposal.kind == Kind::Skill
+                && exists(s, &proposal::destination(&stored.proposal)))
+        {
             return Err(ChangeError::Refused(format!(
                 "Agents cannot overwrite an existing file in Mixtape via a proposal. Ask the owner to review it at {review_url}."
             )));
         }
+        if stored.proposal.kind == Kind::Skill && r.has_scripts {
+            return Err(ChangeError::Refused(format!(
+                "Agents cannot approve skill proposals that contain scripts or executable files. Ask the owner to review and approve it with their passkey at {review_url}."
+            )));
+        }
         if !r.risk.is_empty() {
-            let review_url = format!("{}/proposals", w.origin().trim_end_matches('/'));
             return Err(ChangeError::Refused(format!(
                 "The content scanner flagged this proposal ({}), so an agent cannot approve it. Ask the owner to review it at {review_url}.",
                 r.risk.summary
             )));
         }
         if let Ok(files) = stored.files() {
-            for (path, bytes, _) in files {
+            for (path, bytes, executable) in files {
+                if stored.proposal.kind == Kind::Skill && executable {
+                    return Err(ChangeError::Refused(format!(
+                        "Agents cannot approve skill proposals with executable files ({path}). Ask the owner to review it at {review_url}."
+                    )));
+                }
                 if let Ok(text) = std::str::from_utf8(&bytes)
                     && let Some(line) = mixtape_core::catalog::secret::secret_line(text)
                 {
@@ -1279,7 +1342,7 @@ pub(crate) async fn approve(
                 .into_response(&headers);
         }
     };
-    if stored.proposal.kind == Kind::Hook
+    if matches!(stored.proposal.kind, Kind::Hook | Kind::Skill)
         && let Err(e) = owner.require_grant(&headers, &f.grant, &confirm_approve_proposal(&id))
     {
         return change::form_error(&headers, e);

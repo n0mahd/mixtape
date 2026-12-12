@@ -146,6 +146,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
             ["cookies", rest @ ..] if crate::cookies::cli::is_local(rest) => {
                 crate::cookies::cli::run(&paths, rest)
             }
+            ["skills", "propose", rest @ ..] => crate::skill_return::run_cli(&paths, rest),
             ["hooks", "propose", rest @ ..] => crate::hook_return::run_cli(&paths, rest),
             ["instructions", "propose", rest @ ..] => {
                 crate::instruction_return::run_cli(&paths, rest)
@@ -810,6 +811,11 @@ fn report(
     let instructions_returned =
         crate::instruction_return::queue_new(paths, config, &pass.state, release::now_secs());
     for line in &instructions_returned.held {
+        eprintln!("problem: {line}");
+    }
+    let skills_returned =
+        crate::skill_return::queue_new(paths, config, &pass.state, release::now_secs());
+    for line in &skills_returned.held {
         eprintln!("problem: {line}");
     }
     let flushed = outbox::flush_with(&paths.outbox, config, backoff, Instant::now());
