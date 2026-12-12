@@ -225,7 +225,7 @@ struct Prepared {
 pub const HUB_COOKIE: &str = "__Host-mixtape";
 
 /// The hub's host, from its origin (`https://hub.example.ts.net:7443`).
-fn hub_host(hub: &str) -> Option<String> {
+pub(crate) fn hub_host(hub: &str) -> Option<String> {
     let url = reqwest::Url::parse(hub).ok()?;
     let host = url
         .host_str()?

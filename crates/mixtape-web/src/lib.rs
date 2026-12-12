@@ -773,6 +773,10 @@ fn cookie_routes() -> Router<AppState> {
             )),
         )
         .route("/api/admin/cookies", get(cookies::admin::list))
+        .route(
+            "/api/admin/cookies/discovered",
+            get(cookies::admin::discovered),
+        )
         .route("/api/admin/cookies/revoke", post(cookies::admin::revoke))
         .route("/api/admin/cookies/off", post(cookies::admin::off))
 }

@@ -27,6 +27,159 @@ pub const MAX_COOKIES_PER_PUSH: usize = 5000;
 pub const MAX_DOMAINS: usize = 2000;
 /// The largest request body `/api/cookies/sync` reads.
 pub const MAX_BODY: usize = 4 << 20;
+/// Maximum number of discovered browser cookie domains reported per machine.
+pub const MAX_DISCOVERED_COOKIE_DOMAINS: usize = 200;
+
+/// Internal, non-routable, or private tailnet TLDs/suffixes that browser discovery never surfaces.
+const DISCOVERY_INTERNAL_SUFFIXES: &[&str] = &[
+    "local",
+    "internal",
+    "lan",
+    "home",
+    "corp",
+    "intranet",
+    "arpa",
+    "onion",
+    "invalid",
+    "localdomain",
+    "ts.net",
+];
+
+/// Common two-label public/hosting suffixes where the registrable site sits one label above
+/// (e.g. `bbc.co.uk`, `app.vercel.app`, `alice.github.io`).
+const TWO_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+    "co.uk",
+    "org.uk",
+    "ac.uk",
+    "gov.uk",
+    "com.au",
+    "net.au",
+    "org.au",
+    "gov.au",
+    "co.jp",
+    "ne.jp",
+    "or.jp",
+    "go.jp",
+    "co.nz",
+    "co.za",
+    "com.br",
+    "com.cn",
+    "com.mx",
+    "co.kr",
+    "com.sg",
+    "com.hk",
+    "com.tw",
+    "co.in",
+    "com.tr",
+    "com.ar",
+    "co.il",
+    "com.pl",
+    "com.ua",
+    "gc.ca",
+    "gov.ca",
+    "github.io",
+    "pages.dev",
+    "vercel.app",
+    "netlify.app",
+    "workers.dev",
+    "fly.dev",
+    "web.app",
+    "firebaseapp.com",
+    "herokuapp.com",
+    "onrender.com",
+];
+
+/// Default sensitive domains (banking, payments, brokerages, password managers, identity
+/// providers, tax, and health) that zero-decryption browser discovery NEVER surfaces.
+/// An owner can still explicitly type any allowed site into the allowlist form if desired.
+const DEFAULT_BLOCKED_COOKIE_DOMAINS: &[&str] = &[
+    // Banking, cards & brokerages
+    "chase.com",
+    "bankofamerica.com",
+    "wellsfargo.com",
+    "citi.com",
+    "citibank.com",
+    "capitalone.com",
+    "usbank.com",
+    "pnc.com",
+    "tdbank.com",
+    "td.com",
+    "schwab.com",
+    "fidelity.com",
+    "vanguard.com",
+    "morganstanley.com",
+    "goldmansachs.com",
+    "americanexpress.com",
+    "amex.com",
+    "discover.com",
+    "ally.com",
+    "sofi.com",
+    "chime.com",
+    "mercury.com",
+    "brex.com",
+    "ramp.com",
+    "hsbc.com",
+    "barclays.co.uk",
+    "lloydsbank.co.uk",
+    "natwest.com",
+    "monzo.com",
+    "revolut.com",
+    "wise.com",
+    "paypal.com",
+    "venmo.com",
+    "cash.app",
+    "stripe.com",
+    "plaid.com",
+    "robinhood.com",
+    "coinbase.com",
+    "kraken.com",
+    "binance.com",
+    "interactivebrokers.com",
+    "etrade.com",
+    "wealthfront.com",
+    "betterment.com",
+    "intuit.com",
+    "turbotax.com",
+    "creditkarma.com",
+    "experian.com",
+    "equifax.com",
+    "transunion.com",
+    // Password managers, email vaults & SSO/identity providers
+    "1password.com",
+    "1password.eu",
+    "1password.ca",
+    "bitwarden.com",
+    "bitwarden.eu",
+    "lastpass.com",
+    "dashlane.com",
+    "nordpass.com",
+    "proton.me",
+    "protonmail.com",
+    "okta.com",
+    "auth0.com",
+    "duosecurity.com",
+    "duo.com",
+    "yubico.com",
+    "login.gov",
+    "id.me",
+    // Health
+    "mychart.com",
+    "healthcare.gov",
+];
+
+/// One domain discovered read-only (zero decryption) from a machine's local browser
+/// cookie stores. Carries ONLY the normalized domain name and which browser(s) hold
+/// cookies for it — never cookie names, counts, paths, or values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredCookieDomain {
+    /// Normalized site domain (lowercase ASCII, no leading dot, no `www.`, non-IP,
+    /// non-localhost, not on the default sensitive-domain blocklist).
+    pub domain: String,
+    /// Browsers on this machine whose cookie store holds at least one non-partitioned
+    /// cookie for `domain` (sorted and deduplicated).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browsers: Vec<Browser>,
+}
 
 /// The kinds of cookie store a browser keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -666,6 +819,135 @@ pub fn expired(meta: &CookieMeta, now_unix: i64) -> bool {
     meta.expires.is_some_and(|e| e <= now_unix)
 }
 
+/// Whether `domain` is on the default sensitive-domain blocklist (banking, payments,
+/// brokerages, password managers, SSO/identity providers, government/military TLDs, or
+/// banking-named hosts) and must never be surfaced by browser cookie discovery.
+#[must_use]
+pub fn is_sensitive_cookie_domain(domain: &str) -> bool {
+    let d = domain.trim().strip_prefix('.').unwrap_or(domain.trim());
+    if d.is_empty() {
+        return true;
+    }
+    let lower = d.to_ascii_lowercase();
+    if DEFAULT_BLOCKED_COOKIE_DOMAINS
+        .iter()
+        .any(|blocked| within(&lower, blocked))
+    {
+        return true;
+    }
+    let labels: Vec<&str> = lower.split('.').collect();
+    if let Some(&tld) = labels.last()
+        && matches!(tld, "gov" | "mil")
+    {
+        return true;
+    }
+    if labels.len() >= 2 && labels[labels.len() - 2] == "gov" {
+        return true;
+    }
+    // Any label with a hyphen-delimited bank/banking/creditunion token (e.g. `bank.com`,
+    // `private-bank.example`, `onlinebanking.test`).
+    labels.iter().any(|label| {
+        *label == "bank"
+            || *label == "banking"
+            || *label == "creditunion"
+            || *label == "onlinebanking"
+            || label
+                .split('-')
+                .any(|part| matches!(part, "bank" | "banking" | "creditunion"))
+    })
+}
+
+/// Collapses a normalized multi-label hostname to its clean registrable site domain
+/// (matching Mixtape's allowlist model where `"github.com"` covers `*.github.com`).
+fn registrable_site_domain(normalized: &str) -> String {
+    let stripped = port::strip_www(normalized.to_owned());
+    let labels: Vec<&str> = stripped.split('.').collect();
+    if labels.len() <= 2 {
+        return stripped;
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if TWO_LABEL_PUBLIC_SUFFIXES.contains(&last_two.as_str()) {
+        format!("{}.{last_two}", labels[labels.len() - 3])
+    } else {
+        last_two
+    }
+}
+
+/// Normalizes and validates a raw browser cookie host for zero-decryption discovery.
+///
+/// Rejects invalid hostnames, IPs, `localhost`, single-label/internal hosts, `.ts.net`
+/// tailnet hosts, secret-shaped strings, and any domain on the default sensitive-domain
+/// blocklist ([`is_sensitive_cookie_domain`]).
+#[must_use]
+pub fn normalize_discovered_cookie_domain(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || crate::catalog::secret::looks_secret(trimmed)
+        || crate::catalog::secret::key_like_name(trimmed)
+    {
+        return None;
+    }
+    let normalized = normalize_domain(trimmed).ok()?;
+    if !normalized.contains('.') {
+        return None;
+    }
+    if DISCOVERY_INTERNAL_SUFFIXES
+        .iter()
+        .any(|suffix| within(&normalized, suffix))
+    {
+        return None;
+    }
+    // Check sensitivity both before and after collapsing subdomains so e.g. `bank.example.com`
+    // and `sub.chase.com` are both excluded.
+    if is_sensitive_cookie_domain(&normalized) {
+        return None;
+    }
+    let site = registrable_site_domain(&normalized);
+    if !site.contains('.')
+        || site.len() > MAX_DOMAIN
+        || DISCOVERY_INTERNAL_SUFFIXES
+            .iter()
+            .any(|suffix| within(&site, suffix))
+        || is_sensitive_cookie_domain(&site)
+        || crate::catalog::secret::looks_secret(&site)
+        || crate::catalog::secret::key_like_name(&site)
+    {
+        return None;
+    }
+    Some(site)
+}
+
+/// Sanitizes, deduplicates, sorts, and caps a list of discovered browser cookie domains
+/// before persisting on the hub or displaying in UI.
+#[must_use]
+pub fn sanitize_discovered_cookie_domains(
+    raw: Vec<DiscoveredCookieDomain>,
+) -> Vec<DiscoveredCookieDomain> {
+    let mut by_domain: std::collections::BTreeMap<String, std::collections::BTreeSet<Browser>> =
+        std::collections::BTreeMap::new();
+    for item in raw {
+        let Some(domain) = normalize_discovered_cookie_domain(&item.domain) else {
+            continue;
+        };
+        if !by_domain.contains_key(&domain) && by_domain.len() >= MAX_DISCOVERED_COOKIE_DOMAINS {
+            continue;
+        }
+        let browsers = by_domain.entry(domain).or_default();
+        for b in item.browsers.into_iter().take(Browser::ALL.len()) {
+            browsers.insert(b);
+        }
+    }
+    by_domain
+        .into_iter()
+        .take(MAX_DISCOVERED_COOKIE_DOMAINS)
+        .map(|(domain, browsers)| DiscoveredCookieDomain {
+            domain,
+            browsers: browsers.into_iter().collect(),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -990,5 +1272,92 @@ mod tests {
         }
         assert_eq!(Browser::Zen.family(), BrowserFamily::Firefox);
         assert_eq!(Browser::Ardia.family(), BrowserFamily::Chromium);
+    }
+
+    #[test]
+    fn discovered_cookie_domains_normalize_filter_sensitive_and_cap() {
+        assert_eq!(
+            normalize_discovered_cookie_domain(".GitHub.com").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_discovered_cookie_domain("www.linear.app").as_deref(),
+            Some("linear.app")
+        );
+        assert_eq!(
+            normalize_discovered_cookie_domain("api.gist.github.com").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_discovered_cookie_domain("news.bbc.co.uk").as_deref(),
+            Some("bbc.co.uk")
+        );
+        assert_eq!(
+            normalize_discovered_cookie_domain("sub.myapp.vercel.app").as_deref(),
+            Some("myapp.vercel.app")
+        );
+        // Rejects IPs, localhost, single-label, internal TLDs, tailnet, sensitive/banking/auth,
+        // and secret-shaped strings.
+        for rejected in [
+            "127.0.0.1",
+            "[::1]",
+            "localhost",
+            "app.localhost",
+            "intranet",
+            "printer.local",
+            "router.lan",
+            "service.internal",
+            "hub.example.ts.net",
+            "chase.com",
+            "secure.chase.com",
+            "bankofamerica.com",
+            "1password.com",
+            "vault.bitwarden.com",
+            "login.okta.com",
+            "auth0.com",
+            "paypal.com",
+            "stripe.com",
+            "coinbase.com",
+            "irs.gov",
+            "service.gov.uk",
+            "private-bank.example",
+            "bank.example.com",
+            "sk-ant-api03-secretvalue12345678901234567890.com",
+            "ghp_1234567890abcdefghijklmnopqrstuvwxyz.com",
+            "bad\ndomain.com",
+        ] {
+            assert_eq!(
+                normalize_discovered_cookie_domain(rejected),
+                None,
+                "must reject {rejected:?}"
+            );
+        }
+
+        // Sanitize deduplicates, merges browsers, filters sensitive, and caps at MAX.
+        let mut raw = vec![
+            DiscoveredCookieDomain {
+                domain: ".www.GitHub.com".to_owned(),
+                browsers: vec![Browser::Chrome],
+            },
+            DiscoveredCookieDomain {
+                domain: "api.github.com".to_owned(),
+                browsers: vec![Browser::Firefox, Browser::Chrome],
+            },
+            DiscoveredCookieDomain {
+                domain: "chase.com".to_owned(),
+                browsers: vec![Browser::Chrome],
+            },
+        ];
+        for i in 0..(MAX_DISCOVERED_COOKIE_DOMAINS + 25) {
+            raw.push(DiscoveredCookieDomain {
+                domain: format!("site-{i:04}.example"),
+                browsers: vec![Browser::Brave],
+            });
+        }
+        let cleaned = sanitize_discovered_cookie_domains(raw);
+        assert_eq!(cleaned.len(), MAX_DISCOVERED_COOKIE_DOMAINS);
+        let gh = cleaned.iter().find(|d| d.domain == "github.com").unwrap();
+        assert_eq!(gh.browsers, vec![Browser::Firefox, Browser::Chrome]);
+        assert!(!cleaned.iter().any(|d| d.domain == "chase.com"));
     }
 }

@@ -66,7 +66,9 @@ control), while subroutes (`/artifacts/*`, `/a/*`) answer `404` and nothing is d
   the quota.
 - **Publish & guided upload UI** (`/artifacts`): guided upload controls (**Upload HTML / files**,
   **Upload folder**, drag-and-drop drop zone, and **Live** / **Preview** target selector)
-  supporting a folder, single `.html`/`.md`, or `.zip`. Files are hashed in the browser
+  supporting a folder, single `.html`/`.md`, or `.zip`; when signed out (`!signed_in && can_sign_in`),
+  renders a calm **Publish** section with a **Sign in to publish** CTA (`/signin?next=/artifacts`)
+  and collapsible CLI disclosure (`mxtp artifacts import`). Files are hashed in the browser
   (SHA-256); start → only missing blobs are sent → finish. A `.zip` goes up whole and is
   checked by the hub (no ZIP64, encryption, symlinks, duplicates or zip bombs). Secrets in
   any text file refuse the publish.
@@ -96,7 +98,7 @@ control), while subroutes (`/artifacts/*`, `/a/*`) answer `404` and nothing is d
   artifact, read manifests, blobs and comments, reply). An agent's publish to a public or
   shared artifact lands in preview. `/api/admin/artifacts/*` refuses a machine token
   (403). The index answers `304` to a matching `If-None-Match`; a blob is served only when
-  a version of an artifact not deleted names it. `mxtp artifacts` verbs cover `publish`,
+  a version of an artifact not deleted names it. `mxtp artifacts` verbs cover `publish` (and `import` alias),
   `list`, `show`, `promote`, `visibility`, `share`, `shares`, `unshare`, `comments`,
   `reply`, `delete`, `restore`, `export`, `domains`, and `nudge`; `mxtp settings artifacts
   on|off` flips the switch.

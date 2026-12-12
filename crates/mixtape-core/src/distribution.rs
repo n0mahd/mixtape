@@ -2,6 +2,9 @@
 //! currently sees, and whether that came from Mixtape.
 
 use crate::catalog::SkillHome;
+pub use crate::cookies::{
+    DiscoveredCookieDomain, MAX_DISCOVERED_COOKIE_DOMAINS, sanitize_discovered_cookie_domains,
+};
 use crate::kernel::{HarnessKind, Slug};
 
 /// What one entry in a harness's skills folder is.
@@ -1454,6 +1457,12 @@ pub struct Report {
     /// this machine (zero-secret metadata only, bounded). Absent from older clients.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory_outside: Vec<OutsideMemorySummary>,
+    /// Normalized, non-sensitive domains discovered read-only (zero decryption) from local
+    /// browser cookie stores on this machine. Populated only when local cookie source sharing
+    /// is enabled (`[cookies] source = true`); bounded to [`MAX_DISCOVERED_COOKIE_DOMAINS`].
+    /// Never carries cookie names, counts, or values. Absent from older clients or when off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cookie_domains_discovered: Vec<DiscoveredCookieDomain>,
 }
 
 impl Report {

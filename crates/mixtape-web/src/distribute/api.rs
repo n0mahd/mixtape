@@ -247,12 +247,24 @@ pub(crate) async fn api_release(
 pub(crate) async fn api_report(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(report): Json<Report>,
+    Json(mut report): Json<Report>,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
     let Some(client) = w.clients.authenticate(&headers) else {
         return Ok((StatusCode::UNAUTHORIZED, "Unknown client token.\n").into_response());
     };
+    if !w.settings().cookies {
+        report.cookie_domains_discovered.clear();
+    } else if let Some(hub_host) = s
+        .cookies
+        .as_ref()
+        .map(|c| mixtape_core::cookies::port::CookieStore::hub_host(c.as_ref()))
+        && !hub_host.is_empty()
+    {
+        report
+            .cookie_domains_discovered
+            .retain(|d| !mixtape_core::cookies::rule_matches(hub_host, &d.domain));
+    }
     let news = w
         .clients
         .record_news(

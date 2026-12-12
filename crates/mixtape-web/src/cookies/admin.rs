@@ -1,5 +1,7 @@
 //! The CLI's cookie routes, with a CLI token (`admin_api::Cli`):
 //! - `GET /api/admin/cookies`: metadata only (domains, statuses, counts, machines' roles).
+//! - `GET /api/admin/cookies/discovered`: non-sensitive, non-allowlisted browser domains seen
+//!   read-only on sharing machines (domain names, machines, and browsers only).
 //! - `POST /api/admin/cookies/revoke`: `{domain, name?, path?}`.
 //! - `POST /api/admin/cookies/off`: cookie sync off, the vault emptied.
 //!
@@ -112,6 +114,46 @@ pub(crate) async fn list(State(s): State<AppState>, Cli { w, .. }: Cli) -> Respo
     .into_response()
 }
 
+#[derive(Serialize)]
+struct DiscoveredJson {
+    domain: String,
+    machines: Vec<String>,
+    browsers: Vec<String>,
+}
+
+/// `GET /api/admin/cookies/discovered`.
+pub(crate) async fn discovered(State(s): State<AppState>, Cli { w, .. }: Cli) -> Response {
+    let store = match store_of(&s) {
+        Ok(st) => st,
+        Err(r) => return *r,
+    };
+    if !w.settings().cookies {
+        return Json(json!({
+            "enabled": false,
+            "domains": Vec::<DiscoveredJson>::new(),
+        }))
+        .into_response();
+    }
+    let idx = match super::blocking(Arc::clone(&store), CookieStore::index).await {
+        Ok(idx) => idx,
+        Err(e) => return store_error(&e),
+    };
+    let domains: Vec<DiscoveredJson> =
+        pages::discovered_rows(&idx, store.hub_host(), &w.clients.list(), "")
+            .into_iter()
+            .map(|r| DiscoveredJson {
+                domain: r.domain,
+                machines: r.machines,
+                browsers: r.browsers,
+            })
+            .collect();
+    Json(json!({
+        "enabled": true,
+        "domains": domains,
+    }))
+    .into_response()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RevokeBody {
@@ -164,6 +206,9 @@ pub(crate) async fn off(State(s): State<AppState>, Cli { w, .. }: Cli) -> Respon
     }
     match super::blocking(store, CookieStore::off).await {
         Ok(()) => {
+            if let Err(e) = w.clients.clear_cookie_domains_discovered() {
+                tracing::warn!("discovered cookie domains not cleared: {e}");
+            }
             s.ui_events.bump();
             tracing::warn!("cookie sync turned off from the CLI; the vault was emptied");
             Json(json!({ "enabled": false })).into_response()

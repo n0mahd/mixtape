@@ -2497,3 +2497,33 @@ async fn upload_zip_honors_custom_message_and_preview_flag() {
     assert_eq!(live_body["version"], 3);
     assert_eq!(live_body["target"], "live");
 }
+
+#[tokio::test]
+async fn signed_out_artifacts_page_renders_sign_in_to_publish_cta() {
+    let hub = hub();
+    turn_on(&hub).await;
+
+    let req = Request::get("/artifacts")
+        .header("tailscale-user-login", LOGIN)
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&hub.app, req).await;
+    assert_eq!(res.status, StatusCode::OK);
+    let html = res.text();
+    assert!(
+        html.contains("Sign in to publish"),
+        "signed-out /artifacts must show Sign in to publish CTA: {html}"
+    );
+    assert!(
+        html.contains("/signin?next=/artifacts"),
+        "signed-out /artifacts CTA must link to /signin?next=/artifacts: {html}"
+    );
+    assert!(
+        html.contains("mxtp artifacts import"),
+        "signed-out /artifacts should tuck CLI import command into disclosure: {html}"
+    );
+    assert!(
+        !html.contains("data-art-drop"),
+        "signed-out /artifacts must not render the signed-in upload drop zone"
+    );
+}

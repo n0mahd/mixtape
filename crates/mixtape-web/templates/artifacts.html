@@ -38,6 +38,18 @@
       <p class="marginalia warn-note" data-error hidden role="alert"></p>
     </form>
   </section>
+  {% else if page.can_sign_in %}
+  <section class="section" id="publish">
+    <div class="section-head"><h2>Publish</h2><span class="count">{{ usage }} of {{ quota }}</span></div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name">Upload HTML, Markdown, SVG, folders, or .zip archives</span>
+        <span class="row-desc wrap">Sign in with your passkey to publish files or folders directly from the browser.</span>
+        <details class="cli-disclosure"><summary>CLI</summary><span class="cli-disclosure-body"><code class="mono">mxtp artifacts import ./report.html --slug my-report</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp artifacts import ./report.html --slug my-report">Copy</button></span></details>
+      </span>
+      <a class="button-ink" href="/signin?next=/artifacts">Sign in to publish</a>
+    </div>
+  </section>
   {% endif %}
   <section class="section" id="list">
     <div class="section-head"><h2>Artifacts</h2><span class="count">{{ rows.len() }}</span><a class="link-cap art-head-link" href="/artifacts/domains">Domains{% if domains_count > 0 %} ({{ domains_count }}){% endif %}</a></div>

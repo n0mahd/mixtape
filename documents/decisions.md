@@ -4619,3 +4619,39 @@ machine fault at all: a global skill whose only project has its own skill of tha
   compromised machine cannot spoof or expire another machine's board state or leases,
   remote replies require explicit per-machine opt-in, and untrusted `html_render` attachments
   remain strictly sandboxed in an opaque origin.
+
+## 00XX · 2026-12-11 · Zero-decryption browser cookie discovery and Artifacts import parity
+- **Context.** Under Decision 0123's strict Allowlist mode, owners had to remember and type
+  every domain they wanted to sync by hand on `/cookies`, while signed-out visitors on
+  `/artifacts` saw no upload CTA and CLI users expected `mxtp artifacts import` alongside
+  `publish` (completing Universal Import Parity across all Mixtape surfaces).
+- **Decision.**
+  - **Zero-decryption, domain-names-only discovery (`mixtape-core::cookies`, `mixtape-client::cookies::{sqlite,discover,cli}`).**
+    Add `Db::open_no_symlinks` and column-selective `Db::column_texts` so discovery reads ONLY
+    distinct normalized hostnames (`host_key` in Chromium SQLite, `host` in Firefox SQLite,
+    and `url_offset` headers in macOS Safari `.binarycookies`) via symlink-refusing bounded
+    reads (`O_NOFOLLOW | O_NONBLOCK`, `(dev, ino)` checked) — never decrypting cookies, never
+    touching OS keychains or `Local State` encryption keys, and never reading `value` or
+    `encrypted_value` columns. Normalize to registrable site domains, cap at
+    `MAX_DISCOVERED_COOKIE_DOMAINS` (200), and exclude IPs, `localhost`, internal/tailnet
+    TLDs, secret-shaped strings, hub host, policy-revoked hosts, and a default
+    sensitive-domain blocklist (banking, payments, brokerages, password managers, SSO/identity
+    providers, `.gov`/`.mil`).
+  - **Opt-in reporting, feature-off purge, and Hub Allowlist Picker (`mixtape-web::clients`, `cookies/{pages,admin}`, `distribute/api`).**
+    Machines populate `Report::cookie_domains_discovered` only when local cookie source
+    consent (`[cookies] source = true`) is enabled. On the hub, `/api/report` drops discovered
+    domains while Cookie Sync is off, `clients.rs` sanitizes and caps incoming reports,
+    turning Cookie Sync off immediately purges stored discovered domains from `clients.json`,
+    `GET /api/admin/cookies/discovered` serves the filtered list, and `/cookies` renders a
+    collapsible **From your browsers** picker with calm machine pills, browser badges,
+    1-click **Add** (`POST /browser-signins/keep`, Owner + CSRF + same-origin), and **Sign in
+    to add** when signed out. Decision 0123's `index.json` `seen` invariant stays intact:
+    zero cookie values, names, or counts ever leave a source in Allowlist mode.
+  - **Artifacts parity (`artifacts.html`, `cli/artifacts.rs`).**
+    Show a calm **Sign in to publish** CTA (`/signin?next=/artifacts`) on `/artifacts` when
+    signed out (`!signed_in && can_sign_in`), and expose `mxtp artifacts import` as an alias
+    for `mxtp artifacts publish`.
+- **Consequences.** Owners can allowlist sites in one click without ever decrypting unselected
+  cookies or exposing banking/auth domains, disabling Cookie Sync leaves zero browser discovery
+  data behind, and both Cookies and Artifacts achieve full Universal Import Parity across UI
+  and CLI.

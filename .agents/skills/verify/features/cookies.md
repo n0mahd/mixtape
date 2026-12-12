@@ -20,6 +20,7 @@ or in a log line.
 - `GET /api/cookies/policy`
 - `POST /api/cookies/sync`
 - `GET /api/admin/cookies`
+- `GET /api/admin/cookies/discovered`
 - `POST /api/admin/cookies/revoke`
 - `POST /api/admin/cookies/off`
 
@@ -54,7 +55,8 @@ forms and drawers target so browser cookie-banner blockers don't hide Mixtape's 
 - **Wire**: `POST /api/cookies/sync` takes a client token, at most 4 MiB, 5,000 cookies
   over 2,000 domains; never compressed, `Cache-Control: no-store`.
   The policy route with `?v=<version>` answers 304 when unchanged.
-- **CLI**: `mxtp cookies enable|disable|status|list|sync|doctor|launch|revoke|revoke-all|off` (admin API covers metadata list, revoke, and off; no keep, turn-on, or revoke-all with a CLI token alone).
+- **CLI**: `mxtp cookies enable|disable|status|discover|list|sync|doctor|launch|revoke|revoke-all|off` (admin API covers metadata list, discovered domains, revoke, and off; no keep, turn-on, or revoke-all with a CLI token alone).
+- **Zero-decryption browser discovery**: sharing machines with local source consent (`[cookies] source = true`) report bounded, sanitized domain names (and browser slugs) read read-only without decrypting cookies or touching OS keychains, excluding banking, password-manager, government, internal, and blocklisted sites. On `/cookies`, the collapsible **From your browsers** picker surfaces non-allowlisted sites with machine pills, browser badges, 1-click **Add** (or **Sign in to add** when signed out). Turning Cookies off purges discovered domains immediately.
 - **Home**: "N new domains seen on <machine>" in To review → `/cookies?show=new`.
 
 ## How to get to it (user POV)
@@ -75,6 +77,8 @@ Preconditions:
 ## Journeys
 `e2e/journeys/cookies/cookies.spec.mjs`:
 - `cookies: off by default, turned on with a passkey, kept, injected into a real Chromium, revoked, off again`
+`e2e/journeys/cookies/discover.spec.mjs`:
+- `cookies zero-decryption browser discovery picker and artifacts import parity`
 
 ## Evidence
 Screenshots of `/cookies` (off, on, kept domains, machine roles, drawer, revoked) at desktop and phone widths; encrypted vault files under `<state>/cookies/vault/*.age` (verified never plaintext); real Chromium sink cookie jar before and after injection/revocation; zero cookie values in HTML, CLI JSON, `index.json`, or `hub.log`.

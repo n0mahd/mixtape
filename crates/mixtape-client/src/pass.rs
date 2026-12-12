@@ -686,6 +686,7 @@ fn make_report(
             &mut out.missing_requires,
         )),
         memory_outside: report::outside_memory_summaries(paths, config, state),
+        cookie_domains_discovered: report::discovered_cookie_domains(paths, config),
     }
 }
 

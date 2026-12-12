@@ -33,7 +33,7 @@ const MAX_DOWNLOAD: u64 = MAX_VERSION_BYTES + (8 << 20);
 /// The arguments don't make a command, a file can't be read, or the hub refused.
 pub(super) fn run(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     match a.word(0).unwrap_or("") {
-        "publish" => publish(io, a),
+        "publish" | "import" => publish(io, a),
         "list" | "" => list(io, a),
         "show" => show(io, a, false),
         "versions" => show(io, a, true),
@@ -774,5 +774,93 @@ mod tests {
         assert_eq!(pct_encode("a b&c/é"), "a%20b%26c%2F%C3%A9");
         assert_eq!(number("v3").unwrap(), 3);
         assert!(number("0").is_err());
+    }
+
+    struct FakeIo {
+        calls: Vec<(String, String)>,
+        lines: Vec<String>,
+    }
+
+    impl Io for FakeIo {
+        fn hub(&self) -> String {
+            "https://hub.example".to_owned()
+        }
+        fn call(
+            &mut self,
+            method: &str,
+            path: &str,
+            _body: Option<&Value>,
+        ) -> Result<Value, String> {
+            self.calls.push((method.to_owned(), path.to_owned()));
+            if path.ends_with("/publish/start") {
+                Ok(json!({ "draft": "d1", "missing": [], "warnings": [] }))
+            } else {
+                Ok(
+                    json!({ "version": 1, "target": "live", "new_bytes": 12, "total_bytes": 12, "warnings": [] }),
+                )
+            }
+        }
+        fn bytes(
+            &mut self,
+            method: &str,
+            path: &str,
+            _body: Option<(&str, Vec<u8>)>,
+            _limit: u64,
+        ) -> Result<Vec<u8>, String> {
+            self.calls.push((method.to_owned(), path.to_owned()));
+            Ok(Vec::new())
+        }
+        fn say(&mut self, line: &str) {
+            self.lines.push(line.to_owned());
+        }
+        fn note(&mut self, line: &str) {
+            self.lines.push(line.to_owned());
+        }
+        fn read_text(&mut self, _path: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn read_skill(&mut self, _path: &str) -> Result<(String, Vec<(String, String)>), String> {
+            Ok((String::new(), Vec::new()))
+        }
+        fn exists(&self, _path: &str) -> bool {
+            false
+        }
+        fn read_secret(&mut self, _prompt: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn artifacts_import_is_an_alias_for_publish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let html = tmp.path().join("report.html");
+        std::fs::write(&html, "<h1>Hello</h1>").unwrap();
+        let html_str = html.to_str().unwrap();
+        let args =
+            Args::parse(&["import", html_str, "--slug", "q3-report", "--title", "Q3"]).unwrap();
+        let mut io = FakeIo {
+            calls: Vec::new(),
+            lines: Vec::new(),
+        };
+        let code = run(&mut io, &args).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            io.calls,
+            vec![
+                (
+                    "POST".to_owned(),
+                    "/api/artifacts/q3-report/publish/start".to_owned()
+                ),
+                (
+                    "POST".to_owned(),
+                    "/api/artifacts/q3-report/draft/d1/finish".to_owned()
+                ),
+            ]
+        );
+        assert!(
+            io.lines
+                .iter()
+                .any(|l| l.contains("Published q3-report v1"))
+        );
     }
 }

@@ -100,13 +100,14 @@ pub const USAGE: &str = "\
   mxtp cookies disable [--source | --sink]     withdraw it; --sink first removes what was
                                                   injected, when the browser is open
   mxtp cookies status [--json] | doctor | sync this machine's side; sync runs one now
+  mxtp cookies discover [--json]               list local browser domains read-only (zero decryption)
   mxtp cookies launch [--browser B] [--port N] [--url U]
                                                   open a Chromium browser for sink injection
   mxtp cookies list [--domain D] [--json]      what the hub keeps (metadata only)
   mxtp cookies revoke <domain> [--name N --path P]
   mxtp cookies off                             turn cookie sync off and empty the vault
   mxtp cookies revoke-all                      needs your passkey: prints the hub's page
-  mxtp artifacts publish <folder|file.html|file.md|file.zip> --slug S
+  mxtp artifacts publish|import <folder|file.html|file.md|file.zip> --slug S
                      [--title T] [--message M] [--preview]
                                                   only changed files go up; prints the links
   mxtp artifacts list [--json] | show <slug> [--json] | versions <slug> [--json]

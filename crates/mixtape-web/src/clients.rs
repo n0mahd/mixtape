@@ -8,9 +8,9 @@ use mixtape_core::distribution::{
     MAX_OUTSIDE_HOOKS_PER_HARNESS, MAX_OUTSIDE_INSTRUCTIONS_PER_HARNESS,
     MAX_OUTSIDE_MCP_PER_HARNESS, MAX_OUTSIDE_MEMORY, MAX_OUTSIDE_SKILLS,
     MAX_OUTSIDE_SUBAGENTS_PER_HARNESS, PROTOCOL_HEADER, PROTOCOL_VERSION, Report,
-    sanitize_missing_requires, sanitize_outside_hook, sanitize_outside_instruction,
-    sanitize_outside_mcp, sanitize_outside_memory, sanitize_outside_skill,
-    sanitize_outside_subagent,
+    sanitize_discovered_cookie_domains, sanitize_missing_requires, sanitize_outside_hook,
+    sanitize_outside_instruction, sanitize_outside_mcp, sanitize_outside_memory,
+    sanitize_outside_skill, sanitize_outside_subagent,
 };
 use serde::{Deserialize, Serialize};
 
@@ -165,6 +165,8 @@ fn sanitize_report(mut report: Report) -> Report {
         .filter_map(sanitize_outside_memory)
         .take(MAX_OUTSIDE_MEMORY)
         .collect();
+    report.cookie_domains_discovered =
+        sanitize_discovered_cookie_domains(std::mem::take(&mut report.cookie_domains_discovered));
     report
 }
 
@@ -178,6 +180,7 @@ fn same_report(a: &Report, b: &Report) -> bool {
         && a.last_contact_error == b.last_contact_error
         && a.missing_requires == b.missing_requires
         && a.memory_outside == b.memory_outside
+        && a.cookie_domains_discovered == b.cookie_domains_discovered
 }
 
 /// A client just paired: its id, its token (shown once, never stored) and the machine
@@ -432,6 +435,28 @@ impl Clients {
             return Ok(false);
         }
         self.save(&mut list).map(|()| news)
+    }
+
+    /// Clears any discovered browser cookie domains from stored client reports (called when
+    /// Cookie Sync is turned off so disabled features retain zero browser discovery data).
+    ///
+    /// # Errors
+    /// If the client list can't be saved.
+    pub fn clear_cookie_domains_discovered(&self) -> Result<(), String> {
+        let mut list = self.lock();
+        let mut changed = false;
+        for c in list.iter_mut() {
+            if let Some(r) = c.report.as_mut()
+                && !r.cookie_domains_discovered.is_empty()
+            {
+                r.cookie_domains_discovered.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(&mut list)?;
+        }
+        Ok(())
     }
 
     /// Forgets a machine; its token stops working.

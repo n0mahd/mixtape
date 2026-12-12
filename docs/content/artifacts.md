@@ -26,12 +26,12 @@ The **Artifacts** page (`/artifacts`) then lists your artifacts. Turning it off 
 
 There are three ways to publish. Each one makes a new version.
 
-- **In the browser.** On the Artifacts page, click **Upload HTML / files** or **Upload folder** (or drop a folder, an `.html` or `.md` file, or a `.zip`). Give it a title, a name for its address (the slug), an optional note on what changed, and choose **Live** or **Preview**. To publish an update to an existing artifact, open its page and click **Upload new version**.
-- **From a terminal.**
+- **In the browser.** On the Artifacts page (sign in with **Sign in to publish** if signed out), click **Upload HTML / files** or **Upload folder** (or drop a folder, an `.html` or `.md` file, or a `.zip`). Give it a title, a name for its address (the slug), an optional note on what changed, and choose **Live** or **Preview**. To publish an update to an existing artifact, open its page and click **Upload new version**.
+- **From a terminal.** (`mxtp artifacts import` is an alias for `mxtp artifacts publish`.)
 
   ```sh
   mxtp artifacts publish ./report --slug q3-report --title "Q3 report" --message "First draft"
-  mxtp artifacts publish chart.html --slug sales-chart
+  mxtp artifacts import chart.html --slug sales-chart
   mxtp artifacts publish site.zip --slug docs-preview --preview
   ```
 

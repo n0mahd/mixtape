@@ -215,6 +215,17 @@ fn read_capped(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, SqlError> {
     Ok(Some(buf))
 }
 
+/// Like [`read_capped`], but refuses symlinks on the file or its parent directory via
+/// `O_NOFOLLOW | O_NONBLOCK` and `(dev, ino)` verification.
+fn read_capped_no_symlinks(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, SqlError> {
+    match mixtape_fs::safe_path::read_bounded_regular(path, MAX_FILE) {
+        Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => Err(SqlError::TooBig),
+        Err(e) => Err(SqlError::Io(e.kind().to_string())),
+    }
+}
+
 fn be16(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
 }
@@ -309,27 +320,53 @@ impl Db {
     /// # Errors
     /// The file is missing, unreadable, too big, kept changing, or isn't a database.
     pub fn open(path: &Path) -> Result<Self, SqlError> {
+        Self::open_with(path, false)
+    }
+
+    /// Reads the database at `path` and its WAL read-only while strictly refusing symlinks
+    /// on the database, its WAL, and their parent directory.
+    ///
+    /// # Errors
+    /// The file is missing, a symlink, unreadable, too big, kept changing, or isn't a database.
+    pub fn open_no_symlinks(path: &Path) -> Result<Self, SqlError> {
+        Self::open_with(path, true)
+    }
+
+    fn open_with(path: &Path, refuse_symlinks: bool) -> Result<Self, SqlError> {
         let wal = wal_path(path);
+        let reader = if refuse_symlinks {
+            read_capped_no_symlinks
+        } else {
+            read_capped
+        };
+        let meta_fn = |p: &Path| {
+            if refuse_symlinks {
+                std::fs::symlink_metadata(p)
+            } else {
+                std::fs::metadata(p)
+            }
+        };
         for attempt in 0..3 {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
             }
             // A rollback journal with content: a writer is committing, or crashed mid-way
             // (a hot journal the next writer rolls back). Either way, not now.
-            if std::fs::metadata(journal_path(path)).is_ok_and(|m| m.len() > 0) {
+            if meta_fn(&journal_path(path)).is_ok_and(|m| m.is_file() && m.len() > 0) {
                 continue;
             }
             let stamp = |p: &Path| {
-                std::fs::metadata(p)
+                meta_fn(p)
                     .ok()
+                    .filter(std::fs::Metadata::is_file)
                     .map(|m| (m.len(), m.modified().ok()))
             };
-            let wal_before = read_capped(&wal)?;
+            let wal_before = reader(&wal)?;
             let main_stamp = stamp(path);
-            let Some(main) = read_capped(path)? else {
+            let Some(main) = reader(path)? else {
                 return Err(SqlError::Missing);
             };
-            let wal_after = read_capped(&wal)?;
+            let wal_after = reader(&wal)?;
             let same_wal = wal_identity(wal_before.as_ref().map(|w| w.as_slice()))
                 == wal_identity(wal_after.as_ref().map(|w| w.as_slice()));
             if !same_wal || stamp(path) != main_stamp {
@@ -564,6 +601,76 @@ impl Db {
         }
         Ok(out)
     }
+
+    /// Reads ONLY the UTF-8 text column at `text_col` for rows where `must_be_empty_col`
+    /// (if given) is `Null` or zero-length, skipping every other column without decoding
+    /// or copying its bytes (so `value` / `encrypted_value` columns are never read).
+    ///
+    /// # Errors
+    /// Its b-tree or a record is damaged.
+    pub fn column_texts(
+        &self,
+        table: &Table,
+        text_col: usize,
+        must_be_empty_col: Option<usize>,
+    ) -> Result<Vec<String>, SqlError> {
+        let mut out = Vec::new();
+        for (_, payload) in self.walk(table.root)? {
+            if let Some(text) = record_text_only(&payload, text_col, must_be_empty_col)? {
+                out.push(text);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Decodes ONLY `text_col` (and checks that `must_be_empty_col`, if present, is empty/null),
+/// advancing past every other column without copying its bytes.
+fn record_text_only(
+    payload: &[u8],
+    text_col: usize,
+    must_be_empty_col: Option<usize>,
+) -> Result<Option<String>, SqlError> {
+    let bad = || SqlError::Corrupt("bad record");
+    let (header_len, mut at) = varint(payload, 0).ok_or_else(bad)?;
+    let header_len = usize::try_from(header_len).map_err(|_| bad())?;
+    if header_len > payload.len() {
+        return Err(bad());
+    }
+    let mut types = Vec::new();
+    while at < header_len {
+        let (t, n) = varint(payload, at).ok_or_else(bad)?;
+        types.push(t);
+        at += n;
+    }
+    let mut body = header_len;
+    let mut found: Option<String> = None;
+    for (idx, t) in types.into_iter().enumerate() {
+        let len = match t {
+            0 | 8 | 9 => 0,
+            1..=4 => usize::try_from(t).unwrap_or(0),
+            5 => 6,
+            6 | 7 => 8,
+            10 | 11 => return Err(bad()),
+            _ => usize::try_from((t - 12) / 2).map_err(|_| bad())?,
+        };
+        let end = body.checked_add(len).ok_or_else(bad)?;
+        if end > payload.len() {
+            return Err(bad());
+        }
+        if must_be_empty_col == Some(idx) && len > 0 {
+            return Ok(None);
+        }
+        if idx == text_col
+            && t >= 12
+            && len > 0
+            && let Ok(s) = std::str::from_utf8(&payload[body..end])
+        {
+            found = Some(s.to_owned());
+        }
+        body = end;
+    }
+    Ok(found)
 }
 
 /// A SQLite varint at `at`: its value and length.

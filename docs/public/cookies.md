@@ -85,7 +85,8 @@ Each tap sends a partial single-site push (`partial: true`) so syncing one site 
 
 The **Cookies** page has two modes:
 
-- **Only allowed sites** (default, allowlist): strict manual allowlist privacy — only the websites you add with **Allow website** sync. Nothing is read from a sharing browser while the list is empty, and non-allowed domains or cookie counts never leave a machine or appear on the hub.
+- **Only allowed sites** (default, allowlist): strict manual allowlist privacy — only the websites you add with **Allow website** (or 1-click **Add** under **From your browsers**) sync. Nothing is decrypted from a sharing browser while the list is empty, and non-allowed cookie values or counts never leave a machine.
+- **From your browsers (zero-decryption discovery)**: when a sharing machine has local source consent (`[cookies] source = true`) and Cookie Sync is enabled, `mxtp` reads only distinct, normalized domain names from local browsers without decrypting cookies or touching your OS keychain. Banking, payment, password-manager, government, internal, and blocked domains are excluded automatically; remaining sites appear in the collapsible **From your browsers** picker on `/cookies` with calm machine pills, browser badges, and 1-click **Add** (or **Sign in to add** when signed out). Turning Cookie Sync off purges discovered domains immediately.
 - **All except blocked** (blocklist): every site syncs except the ones you block. Switching to **All except blocked** needs a fresh passkey tap; switching back to **Only allowed sites** never does (and immediately prunes non-allowed history).
 
 For each domain, or each cookie inside it:
@@ -121,6 +122,7 @@ Whatever the policy says, the hub's own address and its sign-in cookie `__Host-m
 
 ```sh
 mxtp cookies status        # this machine's consent, its hub role, what was injected
+mxtp cookies discover      # list local browser domains read-only (zero decryption; supports --json)
 mxtp cookies doctor        # browsers found, whether they decrypt, the DevTools port
 mxtp cookies sync          # run one sync now
 ```
