@@ -9,9 +9,11 @@
     </button>
     <details class="info"><summary aria-label="What Import does">i</summary><p id="bring-why">Import copies the skill into Mixtape. Each machine then swaps its old folder for Mixtape's identical copy.</p></details>
     {% if page.signed_in && (outside.importable > 1 || (outside.importable > 0 && !outside.remote.is_empty())) %}
-    <form class="head-action" method="post" action="/import/skills" data-send-on-save>
+    <form class="head-action" method="post" action="/import/skills"{% if outside.remote_importable > 0 %} data-confirm="import_all_skills"{% else %} data-send-on-save{% endif %}>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      {% if outside.remote_importable > 0 %}<input type="hidden" name="grant" value="">{% endif %}
       <button class="button-plain button-small" type="submit" aria-describedby="bring-why" aria-label="Import all skills">Import all</button>
+      {% if outside.remote_importable > 0 %}<p class="marginalia warn-note" data-error hidden role="alert"></p>{% endif %}
     </form>
     {% endif %}
     <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Outside Mixtape"><span class="chev" aria-hidden="true"></span></button>
@@ -134,6 +136,7 @@
               <button class="button-ink button-small" type="submit" aria-label="Copy {{ r.name }} from {{ r.machine }} into Mixtape">Copy into Mixtape</button>
               <p class="marginalia warn-note" data-error hidden role="alert"></p>
             </form>
+            <a class="link-cap" href="#skill-proposals">Review</a>
             {% else if r.state == "differs" && !r.proposal_id.is_empty() %}
             <a class="button-ink button-small" href="#skill-proposals">Review proposal</a>
             {% endif %}

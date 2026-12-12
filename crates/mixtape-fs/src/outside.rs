@@ -469,6 +469,12 @@ pub fn read_skill_tree_safe(
             .tool_real
             .as_ref()
             .ok_or_else(|| "That skill folder is no longer available.".to_owned())?;
+        if !library::is_real_dir(dir) {
+            return Err(format!(
+                "{} is no longer a regular skill folder.",
+                item.name
+            ));
+        }
         return library::read_tree(dir).map_err(|e| format!("{} can't be copied: {e}.", item.name));
     }
     let real = item
@@ -480,8 +486,32 @@ pub fn read_skill_tree_safe(
         return Err("Mixtape copies skills only from your home folder.".to_owned());
     }
     if matches!(item.origin, Origin::OwnFolder) {
-        crate::safe_path::check_no_symlinks_along(&canon_home, real, true)
-            .map_err(|e| format!("{} can't be read safely: {e}.", item.shown_real))?;
+        if !crate::safe_path::check_no_symlinks_along(&canon_home, real, true)
+            .map_err(|e| format!("{} can't be read safely: {e}.", item.shown_real))?
+        {
+            return Err(format!("{} is no longer available.", item.shown_real));
+        }
+        // Also verify the uncanonicalized discovery path(s) in `item.entries`, since
+        // `item.real` was produced by `fs::canonicalize` and already resolved symlinks.
+        for entry in &item.entries {
+            let entry_abs = if let Some(rel) = entry.strip_prefix("~/") {
+                canon_home.join(rel)
+            } else {
+                let raw = Path::new(entry);
+                if raw.starts_with(&canon_home) {
+                    raw.to_path_buf()
+                } else if let Ok(rel) = raw.strip_prefix(home) {
+                    canon_home.join(rel)
+                } else {
+                    continue;
+                }
+            };
+            if !crate::safe_path::check_no_symlinks_along(&canon_home, &entry_abs, true)
+                .map_err(|e| format!("{entry} can't be read safely: {e}."))?
+            {
+                return Err(format!("{entry} is no longer available."));
+            }
+        }
     }
     library::read_tree(real).map_err(|e| format!("{} can't be copied: {e}.", item.shown_real))
 }
@@ -2611,5 +2641,40 @@ mod tests {
         assert!(again.starts_with(&first));
         assert!(again.ends_with("- [b.md](b.md) · from other\n"));
         assert_eq!(again.matches("](a.md)").count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_skill_tree_safe_rejects_symlinked_ancestor_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let real_skills = home.join("real-skills/demo");
+        fs::create_dir_all(&real_skills).unwrap();
+        fs::write(
+            real_skills.join("SKILL.md"),
+            "---\ndescription: Demo\n---\n",
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        symlink(home.join("real-skills"), home.join(".claude/skills")).unwrap();
+
+        let srcs = Sources {
+            home: home.to_path_buf(),
+            knowledge: home.join("knowledge"),
+            public_skills: None,
+            projects: Vec::new(),
+        };
+        let found = scan_skills_for_machine(&srcs, None, &Rules::default(), &Keep::default(), None);
+        let item = found
+            .iter()
+            .find(|s| s.name == "demo")
+            .expect("demo skill found via symlinked ~/.claude/skills");
+        assert!(matches!(item.origin, Origin::OwnFolder));
+        let err = read_skill_tree_safe(home, item, false).expect_err(
+            "read_skill_tree_safe must reject OwnFolder behind symlinked ~/.claude/skills",
+        );
+        assert!(err.contains("symlink"), "unexpected error: {err}");
     }
 }

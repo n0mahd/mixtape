@@ -25,8 +25,8 @@ use crate::{AppError, AppState};
 
 pub(crate) use crate::change::CsrfOnly as CsrfForm;
 pub(crate) use confirm::{
-    CONFIRM_IMPORT_REMOTE_HOOK, CONFIRM_IMPORT_TOOL_SKILL, CONFIRM_PASSKEY_WINDOW, confirm_finish,
-    confirm_start, known_confirm_action,
+    CONFIRM_IMPORT_ALL_SKILLS, CONFIRM_IMPORT_REMOTE_HOOK, CONFIRM_IMPORT_TOOL_SKILL,
+    CONFIRM_PASSKEY_WINDOW, confirm_finish, confirm_start, known_confirm_action,
 };
 pub use editor::EditForm;
 pub(crate) use editor::{

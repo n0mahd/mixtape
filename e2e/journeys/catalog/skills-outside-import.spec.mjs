@@ -291,13 +291,14 @@ test("machine-qualified Leave outside, passkey-confirmed remote Import, tool Cop
     "Theme helper body.",
   );
 
-  // 5. Import all commits remaining clean hub-local (`local-plain`) + workstation's `shared-skill`.
+  // 5. Import all commits remaining clean hub-local (`local-plain`) + workstation's `shared-skill`
+  //    (with passkey confirmation because remote proposals are included).
   await owner.goto("/skills");
   const importAll = section(owner, "Outside Mixtape").getByRole("button", {
     name: "Import all skills",
   });
   await expect(importAll).toBeVisible();
-  await press(owner, importAll, /\/skills/);
+  await Promise.all([owner.waitForNavigation({ url: /\/skills/ }), importAll.click()]);
   expect(atHead(world, world.knowledge, "skills/local-plain/SKILL.md")).toContain(
     "Check Cargo.toml on the hub.",
   );

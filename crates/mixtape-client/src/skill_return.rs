@@ -228,9 +228,9 @@ fn scan_all(paths: &Paths, config: &Config) -> Vec<OutsideSkill> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hold {
     /// Secret detected; held silently after first notice.
-    Secret(String),
+    Secret { message: String, digest: String },
     /// Content scanner flagged text during automatic return.
-    Flagged(String),
+    Flagged { message: String, digest: String },
     /// Any other refusal (kept, tool skill without `--allow-tool`, broken, too big, etc.).
     Other(String),
 }
@@ -239,7 +239,9 @@ impl Hold {
     #[must_use]
     pub fn message(&self) -> &str {
         match self {
-            Self::Secret(m) | Self::Flagged(m) | Self::Other(m) => m,
+            Self::Secret { message, .. } | Self::Flagged { message, .. } | Self::Other(message) => {
+                message
+            }
         }
     }
 }
@@ -287,13 +289,16 @@ pub fn proposal_for(
     let tree = outside::read_skill_tree_safe(home, item, allow_tool).map_err(Hold::Other)?;
     let insp = outside::inspect_skill_tree(&tree);
     if insp.has_secret {
-        return Err(Hold::Secret(format!(
-            "{} stays on this machine: {}",
-            item.name,
-            insp.secret_detail.unwrap_or_else(|| {
-                "holds what looks like a secret; remove the secret first".to_owned()
-            })
-        )));
+        return Err(Hold::Secret {
+            message: format!(
+                "{} stays on this machine: {}",
+                item.name,
+                insp.secret_detail.unwrap_or_else(|| {
+                    "holds what looks like a secret; remove the secret first".to_owned()
+                })
+            ),
+            digest: tree.digest(),
+        });
     }
     if let Some(auto_start) = insp.starts_by_itself {
         return Err(Hold::Other(format!(
@@ -302,12 +307,15 @@ pub fn proposal_for(
         )));
     }
     if reject_flagged && insp.has_flags {
-        return Err(Hold::Flagged(format!(
-            "{} wasn't uploaded automatically because the content scanner flagged it ({})",
-            item.name,
-            insp.flag_summary
-                .unwrap_or_else(|| "flagged text".to_owned())
-        )));
+        return Err(Hold::Flagged {
+            message: format!(
+                "{} wasn't uploaded automatically because the content scanner flagged it ({})",
+                item.name,
+                insp.flag_summary
+                    .unwrap_or_else(|| "flagged text".to_owned())
+            ),
+            digest: tree.digest(),
+        });
     }
 
     let mut sorted_files: Vec<(String, bool, &[u8])> = tree
@@ -396,16 +404,11 @@ pub fn queue_new(paths: &Paths, config: &Config, state: &State, now: u64) -> Ret
                 present.insert(k);
                 out.queued.push(item.name);
             }
-            Err(Hold::Secret(why) | Hold::Flagged(why)) => {
-                let digest = item
-                    .real
-                    .as_deref()
-                    .and_then(|d| mixtape_fs::library::read_tree(d).ok())
-                    .map(|t| t.digest());
-                let hk = held_key(&item, &why, digest.as_deref());
+            Err(Hold::Secret { message, digest } | Hold::Flagged { message, digest }) => {
+                let hk = held_key(&item, &message, Some(&digest));
                 present.insert(hk.clone());
                 if !before.contains(&hk) {
-                    out.held.push(why);
+                    out.held.push(message);
                 }
             }
             Err(Hold::Other(_)) => {}

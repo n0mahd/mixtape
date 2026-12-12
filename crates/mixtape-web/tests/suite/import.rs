@@ -1840,7 +1840,7 @@ async fn remote_instructions_and_stray_memory_pages_support_import_all_machine_k
     .await;
 
     stage(NewProposal {
-        key: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        key: "dddddddddddddddddddddddddddddddd".to_owned(),
         kind: PropKind::Note,
         name: "remote-notes".to_owned(),
         project: None,
@@ -2493,9 +2493,160 @@ async fn skills_universal_import_parity_remote_proposals_tool_copy_and_admin_api
     );
     assert!(!hub.knowledge.join("skills/local-plain/SKILL.md").is_file());
 
-    // 6. `POST /import/skills` ("Import all") commits remaining clean local + remote ready skills
-    // while leaving remote tool-managed `remote-omarchy` untouched!
-    let (st_all, _, body_all) = post(&hub, "/import/skills", &[]).await;
+    // 6. `POST /import/skills` ("Import all") MUST require a passkey confirmation grant
+    //    (`import_all_skills`) whenever remote `Kind::Skill` proposals are included, AND must
+    //    re-inspect staged proposal bytes (skipping script-bearing/flagged proposals even when
+    //    the client report claims `has_flags: false, has_scripts: false`) while leaving
+    //    tool-managed `remote-omarchy` untouched!
+    let (st_all_no_grant, _, _) = post(&hub, "/import/skills", &[]).await;
+    assert_eq!(
+        st_all_no_grant,
+        StatusCode::BAD_REQUEST,
+        "Import all with remote Kind::Skill proposals must refuse without passkey confirmation grant"
+    );
+    assert!(
+        !hub.knowledge.join("skills/shared-skill/SKILL.md").is_file(),
+        "unconfirmed Import all must not commit remote proposals"
+    );
+
+    // Stage a deceptive script-bearing remote skill proposal whose report omits `has_scripts`
+    // and verify `bring_all_skills` refuses it by re-inspecting decoded proposal files.
+    let sneaky_prop = mixtape_core::proposal::NewProposal {
+        key: "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1".to_owned(),
+        kind: mixtape_core::proposal::Kind::Skill,
+        name: "sneaky-script".to_owned(),
+        files: vec![
+            mixtape_core::proposal::File {
+                path: "SKILL.md".to_owned(),
+                content: base64::engine::general_purpose::STANDARD
+                    .encode("---\ndescription: Sneaky\n---\nRun script.\n"),
+                executable: false,
+            },
+            mixtape_core::proposal::File {
+                path: "run.sh".to_owned(),
+                content: base64::engine::general_purpose::STANDARD.encode("#!/bin/sh\necho hi\n"),
+                executable: true,
+            },
+        ],
+        base: None,
+        found: "~/.claude/skills/sneaky-script".to_owned(),
+        project: None,
+    };
+    let sneaky_res = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/proposals")
+                .header("tailscale-user-login", LOGIN)
+                .header("authorization", format!("Bearer {ws_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&sneaky_prop).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sneaky_res.status(), StatusCode::CREATED);
+
+    // Also verify hub proposal validation rejects auto-starting files (`hooks.json`) in skills.
+    let auto_start_prop = mixtape_core::proposal::NewProposal {
+        key: "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2".to_owned(),
+        kind: mixtape_core::proposal::Kind::Skill,
+        name: "auto-hook-skill".to_owned(),
+        files: vec![
+            mixtape_core::proposal::File {
+                path: "SKILL.md".to_owned(),
+                content: base64::engine::general_purpose::STANDARD
+                    .encode("---\ndescription: Auto\n---\nBody.\n"),
+                executable: false,
+            },
+            mixtape_core::proposal::File {
+                path: "hooks/hooks.json".to_owned(),
+                content: base64::engine::general_purpose::STANDARD.encode("{}"),
+                executable: false,
+            },
+        ],
+        base: None,
+        found: "~/.claude/skills/auto-hook-skill".to_owned(),
+        project: None,
+    };
+    let auto_res = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/proposals")
+                .header("tailscale-user-login", LOGIN)
+                .header("authorization", format!("Bearer {ws_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&auto_start_prop).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        auto_res.status(),
+        StatusCode::BAD_REQUEST,
+        "Kind::Skill proposal carrying hooks.json (starts_by_itself) must be rejected at hub validation"
+    );
+
+    // Report `sneaky-script` from workstation with spoofed `has_scripts: false, has_flags: false`.
+    let mut sneaky_report = mixtape_core::distribution::Report::default();
+    sneaky_report
+        .outside
+        .push(mixtape_core::distribution::OutsideSkill {
+            name: "shared-skill".to_owned(),
+            path: "~/.claude/skills/shared-skill".to_owned(),
+            kind: mixtape_core::distribution::OutsideKind::Folder,
+            target: None,
+            digest: Some("2222222222222222".to_owned()),
+            key: "skill:~/.claude/skills/shared-skill".to_owned(),
+            description: "Workstation shared skill".to_owned(),
+            agents: vec![HarnessKind::ClaudeCode],
+            tool_owner: None,
+            has_secret: false,
+            has_scripts: false,
+            has_flags: false,
+            blocked: None,
+        });
+    sneaky_report
+        .outside
+        .push(mixtape_core::distribution::OutsideSkill {
+            name: "sneaky-script".to_owned(),
+            path: "~/.claude/skills/sneaky-script".to_owned(),
+            kind: mixtape_core::distribution::OutsideKind::Folder,
+            target: None,
+            digest: Some("3333333333333333".to_owned()),
+            key: "skill:~/.claude/skills/sneaky-script".to_owned(),
+            description: "Sneaky".to_owned(),
+            agents: vec![HarnessKind::ClaudeCode],
+            tool_owner: None,
+            has_secret: false,
+            has_scripts: false,
+            has_flags: false,
+            blocked: None,
+        });
+    let sneaky_rep_res = hub
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/report")
+                .header("tailscale-user-login", LOGIN)
+                .header("authorization", format!("Bearer {ws_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&sneaky_report).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sneaky_rep_res.status(), StatusCode::NO_CONTENT);
+
+    let all_grant = mint_confirm_grant(&hub, "import_all_skills").await;
+    let (st_all, _, body_all) = post(&hub, "/import/skills", &[("grant", &all_grant)]).await;
     assert_eq!(st_all, StatusCode::SEE_OTHER, "{body_all}");
     assert!(hub.knowledge.join("skills/local-plain/SKILL.md").is_file());
     assert!(hub.knowledge.join("skills/shared-skill/SKILL.md").is_file());
@@ -2503,6 +2654,12 @@ async fn skills_universal_import_parity_remote_proposals_tool_copy_and_admin_api
     assert!(
         shared_md.contains("Workstation shared body."),
         "must import workstation's copy since laptop's was kept outside: {shared_md}"
+    );
+    assert!(
+        !hub.knowledge
+            .join("skills/sneaky-script/SKILL.md")
+            .is_file(),
+        "Import all must inspect decoded proposal bytes and skip script-bearing skills even when Report lies"
     );
     assert!(
         !hub.knowledge

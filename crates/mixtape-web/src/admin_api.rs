@@ -707,11 +707,8 @@ async fn skills_outside(
                 .cloned()
                 .unwrap_or_else(|| o.shown_real.clone());
             let tool_owner = o.tool_name().unwrap_or_default();
-            let insp = o
-                .real
-                .as_deref()
-                .or(o.tool_real.as_deref())
-                .and_then(|dir| mixtape_fs::library::read_tree(dir).ok())
+            let insp = mixtape_fs::outside::read_skill_tree_safe(&s.sources.home, o, true)
+                .ok()
                 .map(|t| mixtape_fs::outside::inspect_skill_tree(&t));
             let has_secret = insp.as_ref().is_some_and(|i| i.has_secret);
             let has_scripts = insp.as_ref().is_some_and(|i| i.has_scripts);
@@ -1031,6 +1028,14 @@ async fn skills_import(
                     "name": r.name,
                     "machine": r.machine,
                     "reason": insp.secret_detail.unwrap_or_else(|| "holds what looks like a secret".to_owned()),
+                }));
+                continue;
+            }
+            if let Some(auto_start) = insp.starts_by_itself {
+                skipped.push(json!({
+                    "name": r.name,
+                    "machine": r.machine,
+                    "reason": format!("holds {auto_start}, which an agent would start by itself"),
                 }));
                 continue;
             }

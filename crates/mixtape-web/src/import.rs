@@ -177,8 +177,11 @@ pub struct SkillsOutside {
     /// Active built-in Mixtape skills (`mixtape`, `dream`, and `mixtape-artifacts` when enabled)
     /// not overridden by a Global skill of the same name.
     pub mixtape_builtins: usize,
-    /// Rows Bring all in would copy (local plain + ready non-tool remote proposals).
+    /// Rows Bring all in would copy (local plain + ready non-tool, non-script remote proposals).
     pub importable: usize,
+    /// Ready non-tool, non-flagged, non-script remote skill proposals eligible for Import all.
+    /// When `> 0`, the Import all button requires passkey confirmation (`import_all_skills`).
+    pub remote_importable: usize,
     pub kept: usize,
     /// Tidy up's offer ([`crate::tidy::offer`]); the link shows when there is one.
     pub tidy: Option<String>,
@@ -411,6 +414,7 @@ pub(crate) fn skills_outside(
         built_in,
         mixtape_builtins,
         importable: o.skills.iter().filter(|s| plain_import(s)).count(),
+        remote_importable: 0,
         kept: o.skills.iter().filter(|s| s.kept).count(),
         tidy: crate::tidy::offer(snap),
     }
@@ -534,6 +538,7 @@ pub(crate) fn remote_skill_rows(s: &AppState, snap: &Snapshot) -> (Vec<RemoteSki
                         )
                     }
                 } else if existing.is_some()
+                    && !skill.has_flags
                     && (same_digest || approved_names.contains(&skill.name))
                 {
                     continue;
@@ -684,6 +689,7 @@ pub(crate) fn skills_outside_page(
                 && r.tool_owner.is_empty()
                 && !r.has_flags
                 && !r.has_secret
+                && !r.has_scripts
         })
         .count();
     let remote: Vec<RemoteSkillRow> = all_remote
@@ -704,6 +710,7 @@ pub(crate) fn skills_outside_page(
         })
         .collect();
     out.importable += remote_importable;
+    out.remote_importable = remote_importable;
     out.kept += kept_remote;
     out.remote = remote;
     out
@@ -1434,6 +1441,11 @@ pub(crate) fn read_source_with(
                 .to_owned()
         }));
     }
+    if let Some(auto_start) = insp.starts_by_itself {
+        return Err(format!(
+            "Holds {auto_start}, which an agent would start by itself; Mixtape doesn't bring it in."
+        ));
+    }
     Ok(tree)
 }
 
@@ -1693,16 +1705,16 @@ pub(crate) async fn take_theirs(
 }
 
 /// Brings every plain outside skill into Global (hub-local owner skills + ready non-tool,
-/// non-flagged, secret-clean remote skill proposals), as one atomic commit.
-/// Never touches tool-managed skills unless explicitly chosen individually.
+/// non-flagged, non-script, secret-clean remote skill proposals), as one atomic commit.
+/// Never touches tool-managed skills unless explicitly chosen individually, and requires
+/// a single-use passkey confirmation grant whenever remote skill proposals are included.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn bring_all_skills(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Owner {
-        w, body: Form(f), ..
-    }: Owner<Form<ItemForm>>,
+    owner: Owner<Form<ItemForm>>,
 ) -> Response {
+    let f = &owner.body.0;
     let snap = match fresh(&s).await {
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
@@ -1734,10 +1746,11 @@ pub(crate) async fn bring_all_skills(
             || !r.tool_owner.is_empty()
             || r.has_flags
             || r.has_secret
+            || r.has_scripts
         {
             continue;
         }
-        let Some(stored) = w.proposals.get_waiting(&r.proposal_id) else {
+        let Some(stored) = owner.w.proposals.get_waiting(&r.proposal_id) else {
             continue;
         };
         if crate::proposals::validate(&stored.proposal).is_err() {
@@ -1745,9 +1758,6 @@ pub(crate) async fn bring_all_skills(
         }
         let dest = mixtape_core::proposal::destination(&stored.proposal);
         if std::fs::symlink_metadata(s.sources.knowledge.join(&dest)).is_ok() {
-            continue;
-        }
-        if !names.insert(stored.proposal.name.clone()) {
             continue;
         }
         let Ok(files) = stored.files() else {
@@ -1764,7 +1774,14 @@ pub(crate) async fn bring_all_skills(
                 .collect(),
             skipped: Vec::new(),
         };
-        if outside::inspect_skill_tree(&tree).has_secret {
+        // Re-inspect the actual staged proposal bytes on the hub — never trust client-supplied
+        // report flags (`has_flags` / `has_scripts`) to gate bulk import.
+        let insp = outside::inspect_skill_tree(&tree);
+        if insp.has_secret || insp.has_flags || insp.has_scripts || insp.starts_by_itself.is_some()
+        {
+            continue;
+        }
+        if !names.insert(stored.proposal.name.clone()) {
             continue;
         }
         writes.push(Write::Tree {
@@ -1773,6 +1790,13 @@ pub(crate) async fn bring_all_skills(
             replace: false,
         });
         approved_ids.push(stored.id);
+    }
+
+    if !approved_ids.is_empty()
+        && let Err(e) =
+            owner.require_grant(&headers, &f.grant, crate::edit::CONFIRM_IMPORT_ALL_SKILLS)
+    {
+        return change::form_error(&headers, e);
     }
 
     if writes.is_empty() {
@@ -1791,7 +1815,7 @@ pub(crate) async fn bring_all_skills(
     match change::commit_change(&s, &headers, &f.csrf, repos, apply).await {
         Ok(outcome) => {
             for id in approved_ids {
-                let _ = w.proposals.decide(
+                let _ = owner.w.proposals.decide(
                     &id,
                     mixtape_core::proposal::State::Approved,
                     "Brought into Mixtape.",

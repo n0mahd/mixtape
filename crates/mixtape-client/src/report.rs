@@ -882,8 +882,9 @@ pub fn outside_with(
                     }
                 }
             } else if meta.is_dir() {
+                let check_path = canon_home.join(rel).join(&name);
                 let ancestor_safe =
-                    mixtape_fs::safe_path::check_no_symlinks_along(home, &path, true)
+                    mixtape_fs::safe_path::check_no_symlinks_along(&canon_home, &check_path, true)
                         .is_ok_and(|ok| ok);
                 let cached = if ancestor_safe {
                     seen.push(path.clone());

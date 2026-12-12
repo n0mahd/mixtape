@@ -1179,6 +1179,13 @@ pub fn sanitize_outside_skill(item: OutsideSkill) -> Option<OutsideSkill> {
         !t.is_empty() && !looks_secret(t) && secret_line(t).is_none() && !command_holds_secret(t)
     });
 
+    if item
+        .blocked
+        .as_deref()
+        .is_some_and(|b| looks_secret(b) || secret_line(b).is_some() || command_holds_secret(b))
+    {
+        has_secret = true;
+    }
     let mut blocked = sanitize_blocked_reason(item.blocked, has_secret);
     if item.kind == OutsideKind::Broken && blocked.is_none() {
         blocked = Some("Broken link".to_owned());
