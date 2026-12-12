@@ -246,9 +246,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       position: relative !important;
       display: inline-flex !important;
       align-items: center !important;
-      flex-shrink: 0 !important;
+      flex: 0 1 var(--mx-home-brand-w, 80px) !important;
       width: auto !important;
-      min-width: var(--mx-home-brand-w, 108px) !important;
+      min-width: 0 !important;
+      max-width: 100% !important;
+      overflow: hidden !important;
       color: transparent !important;
     }
     a[aria-label="T3 Code home"] > *,
@@ -261,7 +263,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         var(--workspace-controls-left, 10px) +
         var(--workspace-titlebar-control-size, 28px) +
         6px +
-        var(--mx-home-brand-compact-w, 104px) +
+        var(--mx-home-brand-compact-w, 80px) +
         8px
       ) !important;
     }
@@ -281,16 +283,19 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     .mx-home-brand {
       position: fixed;
       left: var(--mx-brand-left, 50px);
-      top: var(--mx-brand-top, 12px);
-      height: 28px;
-      padding: 0 8px 0 5px;
+      top: var(--mx-brand-top, 13px);
+      height: 26px;
+      min-width: 0;
+      max-width: var(--mx-brand-max-w, calc(100vw - 16px));
+      padding: 0 5px 0 4px;
       border-radius: 6px;
       border: 1px solid transparent;
       background: transparent;
       color: var(--ink);
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 3.5px;
+      overflow: hidden;
       cursor: pointer;
       user-select: none;
       white-space: nowrap;
@@ -302,7 +307,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     .mx-home-brand[data-mode="collapsed"] {
       background: var(--dock-bg);
       border-color: var(--dock-border);
-      padding: 0 7px 0 5px;
+      padding: 0 5px 0 4px;
     }
     .mx-home-brand:hover {
       background: var(--dock-bg-hover);
@@ -315,6 +320,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
+    .mx-home-brand[data-has-needs="true"] {
+      padding: 0 5px 0 3.5px;
+      gap: 3px;
+    }
     .mx-home-brand[data-has-needs="true"]:not([data-active="true"]) {
       border-color: var(--warn-border);
       background: var(--warn-bg);
@@ -325,37 +334,42 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       box-shadow: var(--sheet-shadow);
     }
     .mx-home-brand-mark {
-      width: 18px;
-      height: 18px;
+      width: 15px;
+      height: 15px;
       display: block;
       flex-shrink: 0;
-      border-radius: 4px;
+      border-radius: 3.5px;
       box-shadow: 0 0 0 1px rgba(255, 244, 220, 0.14), 0 1px 2px rgba(0, 0, 0, 0.22);
     }
     .mx-home-brand-word {
       font-family: var(--display);
       font-weight: 400;
-      font-size: 11.5px;
+      font-size: 9.5px;
       line-height: 1;
-      letter-spacing: 0.04em;
+      letter-spacing: 0.01em;
       text-transform: uppercase;
       color: var(--ink);
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .mx-home-brand-needs {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
-      padding-left: 2px;
+      gap: 2.5px;
+      padding-left: 0;
+      flex-shrink: 0;
     }
     .mx-home-brand-dot {
-      width: 6.5px;
-      height: 6.5px;
+      width: 5px;
+      height: 5px;
       border-radius: 50%;
       background: var(--warn);
       flex-shrink: 0;
     }
     .mx-home-brand-count {
-      font: 700 10.5px/1 var(--mono);
+      font: 700 9.5px/1 var(--mono);
+      font-variant-numeric: tabular-nums;
       color: var(--warn-ink);
     }
     @media (prefers-reduced-motion: reduce) {
@@ -1914,6 +1928,25 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       const logoLink = document.querySelector('a[aria-label="T3 Code home"]');
       const sidebarCtrl = document.querySelector("[data-sidebar-control]");
 
+      const mode = !collapsed && logoLink && this.isNodeVisible(logoLink) ? "expanded" : "collapsed";
+      this.homeBrandBtn.setAttribute("data-mode", mode);
+
+      // Measure intrinsic natural width unconstrained so widening the sidebar restores full width.
+      const hadMaxW = Boolean(this._lastBrandMaxW);
+      if (hadMaxW) this.brandRoot.style.setProperty("--mx-brand-max-w", "none");
+      const bw = Math.ceil(this.homeBrandBtn.getBoundingClientRect().width);
+      if (hadMaxW) this.brandRoot.style.setProperty("--mx-brand-max-w", this._lastBrandMaxW);
+
+      if (bw > 0) {
+        if (mode === "expanded" && bw !== this._lastExpandedBrandW) {
+          this._lastExpandedBrandW = bw;
+          document.documentElement.style.setProperty("--mx-home-brand-w", `${bw}px`);
+        } else if (mode === "collapsed" && bw !== this._lastCompactBrandW) {
+          this._lastCompactBrandW = bw;
+          document.documentElement.style.setProperty("--mx-home-brand-compact-w", `${bw}px`);
+        }
+      }
+
       const logoVisible = Boolean(!collapsed && logoLink && this.isNodeVisible(logoLink));
       const logoRect = logoVisible ? logoLink.getBoundingClientRect() : null;
       const ctrlVisible = Boolean(sidebarCtrl && this.isNodeVisible(sidebarCtrl));
@@ -1941,7 +1974,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         controlsLeft,
         controlSize,
         topbarHeight,
-        brandHeight: 28,
+        brandHeight: 26,
         viewportWidth: vw,
       });
 
@@ -1949,15 +1982,17 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.brandRoot.style.setProperty("--mx-brand-left", `${slot.left}px`);
       this.brandRoot.style.setProperty("--mx-brand-top", `${slot.top}px`);
 
-      const bw = Math.ceil(this.homeBrandBtn.getBoundingClientRect().width);
-      if (bw > 0) {
-        if (slot.mode === "expanded" && bw !== this._lastExpandedBrandW) {
-          this._lastExpandedBrandW = bw;
-          document.documentElement.style.setProperty("--mx-home-brand-w", `${bw}px`);
-        } else if (slot.mode === "collapsed" && bw !== this._lastCompactBrandW) {
-          this._lastCompactBrandW = bw;
-          document.documentElement.style.setProperty("--mx-home-brand-compact-w", `${bw}px`);
-        }
+      let nextMaxW = "";
+      if (slot.mode === "expanded" && logoRect && logoRect.width > 0 && bw > 0 && logoRect.width < bw) {
+        nextMaxW = `${Math.max(24, Math.floor(logoRect.width))}px`;
+      } else if (slot.mode === "collapsed") {
+        const avail = Math.max(48, Math.floor(vw - slot.left - 12));
+        if (bw > avail) nextMaxW = `${avail}px`;
+      }
+      if (nextMaxW !== (this._lastBrandMaxW || "")) {
+        this._lastBrandMaxW = nextMaxW;
+        if (nextMaxW) this.brandRoot.style.setProperty("--mx-brand-max-w", nextMaxW);
+        else this.brandRoot.style.removeProperty("--mx-brand-max-w");
       }
     }
 
@@ -2036,7 +2071,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           title: `Mixtape Home (${HOME_SHORTCUT_HINT})`,
           onClick: () => this.toggleHome(),
         },
-        cassetteMarkSvg("mx-home-brand-mark", 18),
+        cassetteMarkSvg("mx-home-brand-mark", 15),
         el("span", { class: "mx-home-brand-word" }, "MIXTAPE"),
         this.homeBrandNeeds,
       );
