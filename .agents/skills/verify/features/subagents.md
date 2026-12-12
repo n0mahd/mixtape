@@ -42,14 +42,12 @@
   count tile right after MCP. Collapsible **In Mixtape** and **Outside Mixtape** sections:
   **In Mixtape** lists each definition with its description, or its problem with the red "!";
   **Pending subagent proposals** (`#subagent-proposals`) surfaces waiting `Kind::Subagent` proposals from paired machines with sanitized markdown preview, Import/Use this copy, and Decline;
-  **Outside Mixtape** (`#outside`) lists regular subagent files across all subagent-capable harnesses (Claude Code `.md`, Codex `.toml`, OpenCode `.md`, Grok Build `.md`) on both the hub and paired remote machines (zero-secret `HarnessReport::subagents_outside`, bounded per harness, zero `/machines` faults), with 1-click Import, Compare (local), Import all, machine-qualified Leave it outside (`subagent:<machine>:<shown>`), and Sign in to import when signed out. Non-empty lists show a client-side live filter with Clear.
-- **Cross-machine return & CLI (`mxtp subagents`)**: `mixtape-client::subagent_return` automatically queues newly discovered secret-clean outside subagents (including Codex `.toml`) as ledgered `Kind::Subagent` proposals (`subagents-returned.json`, `0600`, symlink-refused); `mxtp subagents list|outside|import|propose` provides full CLI parity (with `propose` preserving full `Report` via `pass::snapshot_report`).
+  **Outside Mixtape** (`#outside`) lists regular subagent files across all subagent-capable harnesses (Claude Code `.md`, Codex `.toml`, OpenCode `.md`, Grok Build `.md`) on both the hub and paired remote machines (zero-secret `HarnessReport::subagents_outside`, capped at 50 per harness, zero `/machines` faults), with local 1-click **Import** (converting Codex `.toml` / OpenCode `.md` via `commands::to_store`), **Compare** + **Take this machine's**, remote states (`new` with 1-click **Import** posting to `/proposals/{id}/approve`, `differs` linking **Review proposal** to `#subagent-proposals`, `pending` with collapsible `Stage now from CLI` → `mxtp subagents propose <name>`, `same` as `Also in Mixtape`, `blocked`), **Import all** (rendered when signed in with `> 1` distinct importable subagents), machine-qualified **Leave it outside** (`subagent:<machine>:<shown>`, also declining matching waiting proposals), and **Sign in to import** when signed out. Non-empty lists show a client-side live filter with Clear.
+- **Cross-machine return & CLI (`mxtp subagents`)**: `mixtape-client::subagent_return` automatically queues up to 10 newly discovered secret-clean outside subagents per pass (including Codex `.toml`) as ledgered `Kind::Subagent` proposals (`subagents-returned.json`, `0600`, symlink-refused); `mxtp subagents list|outside|import|propose` provides full CLI parity (with `propose` preserving full `Report` via `pass::snapshot_report`).
 - **Detail, New, Edit, Delete**: rendered sanitised prompt + facts panel; New creates a
-  starter file; Edit checks frontmatter (`name` + `description`, <= 256 KB, UTF-8) and
+  starter file; Edit provides **Edit / Preview** sanitized-Markdown tabs, checks frontmatter (`name` + `description`, <= 256 KB, UTF-8), and
   refuses stale saves (409); every change is one Knowledge commit through `mixtape-web::change`.
-- **Built-in MCP subagent tools (`/gateway/mixtape`, `/mcp`)**: exposes `list_subagents`,
-  `read_subagent`, `upsert_subagent`, and `delete_subagent` with the same frontmatter,
-  content-scanner, and secret-refusal checks as the web UI.
+- **Built-in MCP subagent tools (`/gateway/mixtape`, `/mcp`)**: conditionally listed and callable **only while `Settings → Subagents` is on** (returns `"subagents off"` when off): `list_subagents`, `read_subagent`, `upsert_subagent` (enforces `agent_scan` + `check_no_secrets` + frontmatter), and `delete_subagent`, plus `mixtape_status` (`subagents_enabled`, `counts.subagents`) and `list_review_items` / `bring_in` for hub-local outside subagents (agents cannot approve `Kind::Subagent` proposals).
 
 ## How to get to it (user POV)
 - Enable **Settings → Subagents** (or visit `/subagents` and press **Turn on Subagents**),
@@ -67,14 +65,12 @@ Preconditions:
 - **Inspect Subagents off-state and enable.** Run `control-mixtape browser --run-id sub-check goto /subagents`, `control-mixtape browser --run-id sub-check snapshot --aria --path subagents/off.aria.txt`, and `control-mixtape browser --run-id sub-check screenshot --path subagents/off-desktop.png --viewport desktop` (`horizontalOverflow: false`, `errors: []`). Click **Turn on Subagents** to enable the primary rail section and inspect collapsible **In Mixtape** / **Outside Mixtape** sections.
 
 ## Journeys
-- `e2e/journeys/catalog/subagents.spec.mjs`: list, create, view, edit, delete, bring in, compare and take theirs, leave outside, Codex `.toml` + remote outside discovery, pending proposals, Import all, and machine-qualified Leave outside.
-- Rust tests: `crates/mixtape-web/tests/suite/hooks_subagents.rs`, `crates/mixtape-web/src/admin_api.rs`, `crates/mixtape-fs/src/subagents.rs`, `crates/mixtape-client/src/subagent_return.rs`, `crates/mixtape-client/tests/suite/commands.rs`, `crates/mixtape-client/tests/suite/run.rs`.
+- `e2e/journeys/catalog/subagents.spec.mjs`: local Claude Code subagent list, live filter, create, view, edit + Preview tab, delete, local import, compare + take theirs, and local leave outside.
+- `e2e/journeys/catalog/subagents-outside-import.spec.mjs`: T-108c Codex `.toml` + remote outside discovery, zero-secret `clients.json` / zero `/machines` faults, signed-out **Sign in to import**, `#subagent-proposals`, 1-click remote **Import**, **Import all**, and machine-qualified **Leave it outside**.
+- Rust tests: `crates/mixtape-web/tests/suite/hooks_subagents.rs`, `crates/mixtape-web/tests/suite/core_mcp.rs`, `crates/mixtape-web/src/subagent_ops.rs`, `crates/mixtape-web/src/admin_api.rs`, `crates/mixtape-fs/src/subagents.rs`, `crates/mixtape-client/src/subagent_return.rs`, `crates/mixtape-client/src/cli/mod.rs`, `crates/mixtape-client/tests/suite/commands.rs`, `crates/mixtape-client/tests/suite/run.rs`.
 
 ## Evidence
-Screenshots of the list (both sections), a definition's page, New subagent and the editor,
-light and dark, desktop and phone. Commits "Create subagent <name> in Mixtape", "Edit
-subagent …", "Delete subagent …", "Bring subagent <name> into Mixtape from
-~/.claude/agents/<file>", "Leave ~/.claude/agents/<file> outside Mixtape".
+Screenshots of the list (In Mixtape, `#subagent-proposals`, `#outside`), a definition's page, New subagent, and the editor, light and dark, desktop and phone. Commits `"Create subagent <name> in Mixtape"`, `"Edit subagent …"`, `"Delete subagent …"`, `"Bring subagent <name> into Mixtape from <shown>"`, `"Take <shown>'s copy of subagent <name> into Mixtape"`, `"Bring <N> subagents into Mixtape"`, `"Leave <shown> [on <machine>] outside Mixtape"`, and MCP `"Create/Update subagent <name> via MCP"`.
 
 ## Gaps
 - No hub UI yet for slash commands (`commands/*.md`) or per-agent switches for commands/subagents.

@@ -10,6 +10,8 @@ Not "the links look right" but "Claude Code lists the skill".
 This feature has no hub routes of its own; it drives Send and the client API.
 
 - `GET /`
+- `GET /settings`
+- `GET /send/review/{id}`
 - `POST /send/start`
 - `POST /send/finish`
 - `GET /machines`
@@ -22,22 +24,22 @@ This feature has no hub routes of its own; it drives Send and the client API.
 - Global skills from Knowledge and public skills (deploy, pdf-tools, review) are listed by
   every harness mxtp treats as present.
 - The global `AGENTS.md` is loaded, where the harness can say which instruction files it
-  read.
+  read (and `[instructions] global-off` opt-outs + local project instruction bridges are applied by `mxtp`).
 - The `no-rm` hook (pre-tool-use, Bash) is seen where Mixtape writes hooks and the harness can
   show them offline; Claude Code also runs it.
-- The `reviewer` subagent is listed by Claude Code, and by Grok Build, which reads
-  `~/.claude/agents`.
+- The `reviewer` subagent is linked/rendered across Claude Code (`~/.claude/agents`), Grok Build (reading `~/.claude/agents` or `~/.grok/agents`), Codex (rendered `~/.codex/agents/reviewer.toml`), and OpenCode (rendered `~/.config/opencode/agents/reviewer.md`); slash commands are placed for Claude Code, Grok Build, Pi (`~/.pi/agent/prompts`), and OpenCode (`~/.config/opencode/commands`).
 - A skill switched off for some agents in `mixtape/placements.toml` is gone (or reported off)
   for those agents only, after the next Send and `mxtp run`.
 - A project checkout (`~/Projects/shop`, cloned from its remote) gets its own `stock` skill
   in every harness run inside it.
+- Offline MCP config probes (`e2e/lib/mcp-probe.mjs`) verify Claude Code plugin MCP, Codex TOML `# mixtape:` markers (surviving `codex mcp add`), Pi `mcp.json`, and Antigravity `mcp_config.json`; unified gateway mode (`mxtp mcp-proxy`) also wires Codex, Antigravity, and T3 Code.
 
 ## How to get to it (user POV)
 
-Home → **To Review** → **Send** (or automatic background sync once signed in). On the
+Auto-sync Update #1 on first sign-in, or **Settings → I Sync & updates** (`/settings#updates`) → **Send update** when sync is paused / an owner-signed build waits. On the
 machine: `mxtp pair <hub> <code> --machine laptop`, then `mxtp run`. Machines shows the
-laptop "Update 1, up to date" with a row per agent harness (`T3 Code`, `Herdr`, and
-`ClaudeDesktop` are hosts/MCP-only consumers rather than harness rows). Per-agent switches
+laptop "Update N, up to date" with a row per agent harness (`T3 Code`, `Herdr`, and
+`Claude Desktop` are hosts/MCP-only consumers rather than harness rows). Per-agent switches
 toggle directly in the Hub UI (`placements.md`) and commit `mixtape/placements.toml`.
 
 ## Journeys
@@ -50,8 +52,8 @@ viewport; phone skips with that reason). Probes are in `e2e/lib/harnesses.mjs`
 - every harness lists the global skills
 - instructions, hooks and subagents are seen where each harness reports them
 - Claude Code runs the `no-rm` hook cleanly
-- a skill switched off for some agents in `mixtape/placements.toml` is gone for them only
-- a project checkout's own skill (`stock`) shows inside it across harnesses
+- a skill switched off for some agents is gone for them only
+- a project checkout's own skill shows inside it
 - every harness mxtp knows is probed (keeps the probes in step with `mixtape-harness` layouts)
 
 `e2e/journeys/harnesses/skill-plugin.spec.mjs`: a server written as
@@ -59,6 +61,8 @@ viewport; phone skips with that reason). Probes are in `e2e/lib/harnesses.mjs`
 HOME) lists only Mixtape's other server, with nothing run from Knowledge. Also there: a skill carrying its own servers is shown
 before sending and not installed (the check page says why, mxtp skips it, and Claude Code's
 `/context` on the machine lists no server or plugin from it).
+
+`e2e/lib/mcp-probe.mjs`: standalone offline real-binary MCP config probe (`node e2e/lib/mcp-probe.mjs`) across Claude Code, Codex, Pi, and Antigravity.
 
 ## Per harness
 
@@ -81,17 +85,19 @@ fresh git folder outside the repo and the real HOME.
 | Copilot CLI | skills with `enabled`, `~/.copilot/copilot-instructions.md` | `copilot skill list --json`, `copilot instruction list` |
 | Cursor, Kiro | nothing: recorded as a gap | `cursor-agent` has no offline listing; `kiro-cli` lists only after a sign-in |
 | Claude Desktop (MCP host) | wired via `mxtp mcp-stdio` in `claude_desktop_config.json` (tracked in `claude-desktop-mcp.json`) | verified by `crates/mixtape-harness/src/mcp/` and `crates/mixtape-client/src/mcp_proxy.rs` (consumes skills/memory/instructions via MCP rather than harness folders) |
+| T3 Code (host) | `mcpServers` in `~/.t3/userdata/settings.json` (`t3-mcp.json`), regular-file themes in `~/.t3/userdata/themes/*.json` (`t3-themes.json`), optional `keybindings.json` | verified by `crates/mixtape-harness/src/mcp/t3.rs`, `crates/mixtape-client/src/plan/t3.rs`, and `crates/mixtape-client/tests/suite/t3.rs` |
 
 ## Evidence
 
-- Screenshots: front page before Send, after Send, Machines with the laptop up to date, the
-  placements change waiting, and sent.
+- Screenshots: `front page: synced`, `sent`, `machines: laptop up to date`, `placements sent`, and `check before sending: a skill with its own servers`.
 - Per probe a text attachment `<harness> · <step>.txt`: the parsed summary and what the
   harness itself printed. Each `mxtp run` output is attached too.
-- Side effects: `mxtp run` says `Update 1 is applied` / `Update 2 is applied`; Knowledge
+- Side effects: `mxtp run` says `Update <first> is applied` / `Update <first+1> is applied`; Knowledge
   isn't ahead of its remote after Send.
 
 ## Gaps
+
+- Codex (`.codex/agents/*.toml`) and OpenCode (`.config/opencode/agents/*.md`) subagents are rendered by `mxtp` and tested in Rust (`tests/suite/commands.rs`), but `e2e/lib/harnesses.mjs` currently still returns `agents: null` for Codex and OpenCode.
 
 - Instruction files: OpenCode, Amp, Antigravity and Gemini CLI have no offline way to say
   which they loaded. Codex shows the text, not the path.

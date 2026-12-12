@@ -344,13 +344,15 @@ async function main() {
       }
       if (req.url === "/browser/click") {
         const loc = resolveLocator(page, body);
+        const timeout = body.timeout ?? 10000;
         if (body.waitNav) {
           await Promise.all([
-            page.waitForLoadState("networkidle"),
-            loc.click({ timeout: body.timeout ?? 10000 }),
+            page.waitForEvent("load", { timeout }),
+            loc.click({ timeout }),
           ]);
+          await page.waitForLoadState("networkidle").catch(() => {});
         } else {
-          await loc.click({ timeout: body.timeout ?? 10000 });
+          await loc.click({ timeout });
           await page.waitForLoadState("networkidle").catch(() => {});
         }
         return send(200, { url: page.url(), title: await page.title(), errors: [...errors] });
@@ -397,16 +399,35 @@ async function main() {
         } else if (body.viewport === "desktop") {
           await page.setViewportSize({ width: 1366, height: 900 });
         }
+        let prevTheme = null;
+        if (body.theme) {
+          if (!["light", "dark", "system"].includes(body.theme)) {
+            return send(400, { error: `invalid --theme "${body.theme}" (expected light, dark, or system)` });
+          }
+          prevTheme = await page.evaluate((next) => {
+            const had = document.documentElement.getAttribute("data-theme");
+            if (next === "system") document.documentElement.removeAttribute("data-theme");
+            else document.documentElement.setAttribute("data-theme", next);
+            return had;
+          }, body.theme);
+        }
         fs.mkdirSync(path.dirname(body.path), { recursive: true });
         await page.screenshot({ path: body.path, fullPage: body.fullPage !== false });
         const overflow = await page.evaluate(
           () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
         );
+        if (body.theme) {
+          await page.evaluate((had) => {
+            if (had === null) document.documentElement.removeAttribute("data-theme");
+            else document.documentElement.setAttribute("data-theme", had);
+          }, prevTheme);
+        }
         if (prev && body.viewport) await page.setViewportSize(prev);
         return send(200, {
           url: page.url(),
           path: body.path,
           viewport: body.viewport ?? "current",
+          theme: body.theme ?? "current",
           horizontalOverflow: overflow,
           errors: [...errors],
         });

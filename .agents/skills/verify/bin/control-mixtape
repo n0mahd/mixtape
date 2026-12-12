@@ -16,13 +16,16 @@ const DAEMON = path.join(import.meta.dirname, "daemon.mjs");
 
 const DOCTOR_SCREENS = [
   "/",
+  "/board",
   "/skills",
   "/instructions",
   "/memory",
   "/hooks",
   "/mcp",
   "/mcp/activity",
+  "/subagents",
   "/cookies",
+  "/artifacts",
   "/machines",
   "/settings",
   "/skills/updates",
@@ -391,6 +394,7 @@ async function cmdBrowser(runId, argv) {
     res = await controlCall(state, "/browser/screenshot", {
       path: mapPath(flags.path),
       viewport: flags.viewport,
+      theme: flags.theme,
       fullPage: flags["full-page"] !== undefined ? Boolean(flags["full-page"]) : true,
     });
   } else if (action === "text") {
@@ -616,6 +620,7 @@ Commands:
                                                      Start an isolated Mixtape world
   doctor                                             Verify instance health, auth gate, screens, build
   browser goto|click|fill|select|check|uncheck|wait|snapshot|screenshot|text|errors
+                                                     (screenshot supports --viewport desktop|phone --theme light|dark|system)
   ardia -- <ardia-browse-args...>                    Run \`ardia browse --port <port>\` against Ardia
   hub-cli -- <mxtp-hub-args...>                      Run mxtp hub subcommands in this world
   pair [machine] [--bare]                            Pair a fake client machine and run mxtp run

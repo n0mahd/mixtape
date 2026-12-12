@@ -46,30 +46,15 @@
   `mxtp instructions outside [--machine M] [--json]`,
   `mxtp instructions import [agent|key|--all] [--machine M] [--dry-run] [--json]`, and
   `mxtp instructions propose [agent|key|--all] [--dry-run] [--json]`.
-- **Universal outside instruction discovery & merge** (`#instruction-proposals`, `#outside`,
-  `POST /import/instructions`): surfaces local and paired remote machines' separate home
-  instruction files (zero-secret bounded metadata via `HarnessReport::instructions_outside`),
-  calm machine pills, 1-click **Merge into Global**, **Import all** (local + clean waiting
-  remote `Kind::Instruction` proposals in one atomic commit), machine-qualified
-  **Leave it outside** (`instruction:<machine>:<shown>` so hub-local keeps never cross-hide
-  remote files), collapsible CLI disclosure, and **Sign in to import** when signed out.
-  Built-in MCP `bring_in` supports clean local `instruction:<agent>` items and clean
-  non-flagged `Kind::Instruction` proposals, never bypassing secrets or content-scanner checks.
-- Edit and Save: one commit (`Edit global AGENTS.md in Mixtape` / `Edit shop AGENTS.md in
-  Mixtape`); global saves send via background sync.
-- Changes, each confirmed on its own page (`GET …/{action}`) and made as one change
-  (`POST …/{action}`): `use-global` (an agent's own home file's text goes into Global and
-  the agent reads Global), `to-agents` (a project's CLAUDE.md becomes or merges into its
-  AGENTS.md), `to-global` (move a project file's text into Global), `from-global` (copy
-  Global into this project), `create`. Unknown actions are 404; no file is read before
-  the session is checked.
-- Claude's option (`POST /instructions/claude-agents-md`): Claude Code reads AGENTS.md,
-  stored as `[instructions] claude-reads-agents-md` in `placements.toml` for every machine;
-  turning it on autosaves and ships via background sync while Live.
+- **Universal outside instruction discovery & merge** (`#instruction-proposals`, `#outside`, `POST /import/instructions`, `POST /import/keep`): paired machines report zero-secret bounded home instruction metadata (`HarnessReport::instructions_outside`) and `mxtp run` automatically stages clean, non-kept files via `instruction_return` (`instructions-returned.json` ledger, up to 10/pass) as `Kind::Instruction` proposals. `#instruction-proposals` shows preview, risk flags, `Already in Global` badge, **Merge into Global** (`POST /proposals/{id}/approve`), and **Decline** (`POST /proposals/{id}/decline`). `#outside` surfaces hub-local own files (`use-global`) and paired remote files with calm machine pills, 1-click **Merge into Global**, **Import all** (rendered when `importable > 1 || (importable > 0 && !remote_own.is_empty())`; local + clean waiting remote proposals in one atomic commit), machine-qualified **Leave it outside** on remote rows (`instruction:<machine>:<shown>` so hub-local keeps never cross-hide remote files), collapsible CLI disclosure (`mxtp instructions propose <agent>`), and **Sign in to import** when signed out. Built-in MCP exposes `list_instructions`, `read_instruction`, `upsert_instruction`, `mixtape://instructions/global`, plus `list_review_items` / `bring_in` for clean local `instruction:<agent>` items and clean non-flagged `Kind::Instruction` proposals.
+- Edit and Save: tracked git files (`Global AGENTS.md`, project `AGENTS.md` / `CLAUDE.md`) commit in one commit (`Edit global AGENTS.md in Mixtape` / `Edit shop AGENTS.md in Mixtape`); global saves send via background sync. `CLAUDE.local.md` and `GEMINI.md` are view-only (`GEMINI.md` is listed and bridgeable but excluded from `edit`, `to-global`, and `create`).
+- Changes, each confirmed on its own page (`GET …/{action}`) and made as one change (`POST …/{action}`): `use-global` (an agent's own home file's text goes into Global and the agent reads Global), `to-agents` (a project's CLAUDE.md becomes or merges into its AGENTS.md, cleanly unlinking an active Mixtape `AGENTS.md` bridge and pruning stale `CLAUDE.md` bridge rules), `to-global` (move a project file's text into Global), `from-global` (copy Global into this project), `create` (with Edit/Preview tabs; `CLAUDE.local.md` goes to `.git/info/exclude`). Unknown actions are 404; no file is read before the session is checked.
+- Claude's option (`POST /instructions/claude-agents-md`): Claude Code reads AGENTS.md, stored as `[instructions] claude-reads-agents-md` in `placements.toml` for every machine (surfaced under **More settings** on Global, All, and Project list views when Claude Code is present, plus project `AGENTS.md`/`CLAUDE.md` detail asides); turning it on autosaves and ships via background sync while Live.
 
 ## How to get to it (user POV)
-- Rail **Instructions** → filter/scope (`All`, Global, or project) → a row → per-agent switches / **Ignore** → detail page (**Copy raw markdown**, pencil → **Save**).
-- Terminal: `mxtp instructions agents <global|<project>> ...`, `mxtp instructions claude-mode`.
+- Rail **Instructions** → filter/scope (`All`, Global, or project) → **More settings** (Claude Code option), `#instruction-proposals`, `#outside`, or a row → per-agent switches / **Ignore** → detail page (**Copy raw markdown**, pencil → **Save**).
+- Terminal: `mxtp instructions list|show|set|agents|claude-mode|claude-reads-agents-md|outside|import|propose` (`import` with no args lists outside files).
+- Built-in MCP: `list_instructions`, `read_instruction`, `upsert_instruction`, resource `mixtape://instructions/global`, and `list_review_items` / `bring_in`.
 
 ## Driving it with control-mixtape
 
@@ -86,15 +71,14 @@ Preconditions:
 - each file has its own page
 - saving the global file commits it to Knowledge and sends it
 - saving a project's file commits it to the project's main
-- the file's page says how each agent reads the global file, and the list marks them
-  (Claude Code linked to the store, Codex installed without it, then both linked)
+- the file's page says how each agent reads the global file, and the list marks them (Claude Code linked to the store, Codex installed without it, then both linked)
 - Use Global instead adds an agent's own file to Global, once
-- a project's CLAUDE.md merges into its AGENTS.md
-- a project's only CLAUDE.md becomes its AGENTS.md
-- Move to Global adds the project's text to Global, then deletes the project's file
-- Copy to this project puts Global's text in the project's AGENTS.md; Global stays
-- a new CLAUDE.local.md is written in the project but kept out of git
-- Claude Code's AGENTS.md option is one commit of placements.toml
+- project CLAUDE.md merges into AGENTS.md, renames when alone, and Claude's AGENTS.md option saves in one commit
+- Move to Global, Copy to this project, and new CLAUDE.local.md (git-excluded)
+- per-agent switches toggle Global opt-out, project bridges, and refresh project rows live (including `"Not read by <agents>"` on project rows)
+
+`e2e/journeys/catalog/instructions-memory-outside-import.spec.mjs`:
+- T-108d zero-secret remote outside instruction discovery, `/machines` zero-fault check, signed-out calm machine pills + **Sign in to import**, machine-qualified **Leave it outside**, remote 1-click **Merge into Global**, and `/instructions` **Import all**
 
 ## Evidence
 Screenshots; git commit subject, single file, text at HEAD, Knowledge remote after send.
@@ -108,13 +92,9 @@ the hub's own Codex file left for mxtp.
 - Not driven in a browser (HTTP tests in `crates/mixtape-web/tests/suite/instructions.rs`): the
   confirmation's "Also let Claude read AGENTS.md" box, Use Global instead for Claude Code
   (its CLAUDE.md becomes the import), and Move to Global of a CLAUDE.local.md.
-- With a project's CLAUDE.md seeded (instructions-manage), the list's "reads the other
-  file" note still isn't asserted.
-- The "Not read by <agents>" flag shows only once the hub's own machine has applied every
-  update (`snap.delivered`); no world runs mxtp on the hub's machine, so it isn't driven.
+- On **Global** `AGENTS.md`, the `"Not read by <agents>"` flag shows only once the hub's own machine has applied every update (`snap.delivered`); no world runs `mxtp` on the hub's machine, so Global's flag isn't driven (project rows pass `delivered = true` and ARE driven in `instructions.spec.mjs`).
 
 ## Gotchas
 - Containment is checked on the whole text: a file with one new line is appended in full.
   Confirmations name an agent's file by path (`~/.codex/AGENTS.md's text …`).
-- The agents journey creates `~/.claude` and `~/.codex` in the hub's sandbox home and
-  removes them afterwards; other files on the same worker see them for that test only.
+- `instructions.spec.mjs` runs in its own isolated `tag: "instructions"` world and seeds `~/.claude` and `~/.codex` on the hub for the serial tests in that file.

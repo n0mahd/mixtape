@@ -9,22 +9,22 @@ None (client-side GPUI mod in `~/.config/herdr-app/mods/mixtape-overlay/` talkin
 ## Sub-features
 
 - **CLI lifecycle (`mxtp herdr-overlay`)**:
-  - `mxtp herdr-overlay enable [--port 47391]` — installs the 4 managed files (`mod.json`, `main.js`, `overlay-core.js`, `mark.svg`) into `~/.config/herdr-app/mods/mixtape-overlay/` with symlink-safe atomic writes, ensures the shared loopback overlay service (`mxtp-t3-overlay.service` / `dev.mxtp.t3-overlay.plist`) is running, and if Mixtape Look is installed adds the docked `Mixtape` panel tab (`Files | Changes | Mixtape`).
-  - `mxtp herdr-overlay disable` — removes `mods/mixtape-overlay/`, updates Mixtape Look if present, and keeps the shared overlay service running when T3 Code overlay is still enabled (stopping and removing it only when neither overlay needs it).
-  - `mxtp herdr-overlay status [--json]` — reports `herdr_detected`, `enabled`, `mod_installed`, `service`, `service_installed`, `listening`, `session_present`, `port`, `url`, and `look_integrated`.
-- **Shared runtime & security (`overlay-session.json` + `overlay-core.js`)**:
-  - Reads the shared `0600` session file `~/.local/state/mixtape-client/run/overlay-session.json` (port + bearer token) rather than storing any hub token in Herdr config.
-  - Shares `crates/mixtape-client/assets/overlay-core.js` (single source of truth with T3 Code's `/__mixtape__/overlay-core.js`) for SWR caching, skills/memory/review/bring-in actions, and hub health status.
+  - `mxtp herdr-overlay enable [--port 47391 | --port=47391]` — requires a paired machine (`~/.config/mixtape/client.toml`), installs the 4 managed files (`mod.json`, `main.js`, `overlay-core.js`, `mark.svg`) into `<HERDR_APP_HOME>/mods/mixtape-overlay/` (default `~/.config/herdr-app/`) with symlink-safe atomic writes, ensures the shared loopback overlay service (`mxtp-t3-overlay.service` / `dev.mxtp.t3-overlay.plist`, also auto-spawned by `mxtp daemon` when enabled) is running, and if Mixtape Look is installed adds the docked `Mixtape` panel tab (`Files | Changes | Mixtape`).
+  - `mxtp herdr-overlay disable` — strips the `mixtape` panel from `layouts/mixtape.json` first, removes the 4 managed files plus Herdr 0.1.21's auto-generated `gpui-kit.d.ts` and `jsconfig.json`, and keeps the shared overlay service running when T3 Code overlay is still enabled (stopping and removing it only when neither overlay needs it).
+  - `mxtp herdr-overlay status [--json]` — strictly read-only; reports `herdr_detected`, `enabled`, `mod_installed`, `service`, `service_installed`, `listening`, `session_present`, `port`, `url`, and `look_integrated`.
+- **Shared runtime, tabs & security (`overlay-session.json` + `overlay-core.js`)**:
+  - Reads the shared `0600` session file `~/.local/state/mixtape-client/run/overlay-session.json` (port + bearer token, retrying once on 401/network rotation) rather than storing any hub token in Herdr config.
+  - Shares `crates/mixtape-client/assets/overlay-core.js` (single source of truth with T3 Code's `/__mixtape__/overlay-core.js`) and exposes up to **8 tabs** (`Skills` with per-agent and per-project `only_projects` toggles, `Instructions`, `Memory` with kind pills, `Hooks`, `MCP` with OAuth/secret connect links, feature-gated `Subagents` & `Artifacts` with `Promote vN`, and `Review` single/batch import), Markdown detail views, header `Sync` / `Hub ↗`, and an offline **"Start Mixtape overlay"** recovery action.
   - Never modifies `~/.config/herdr-app/keys.json` or `~/.t3/userdata/desktop-settings.json`.
 - **Standalone vs Mixtape Look docked panel**:
   - Standalone (`mods/mixtape-overlay/`): opens on any Herdr layout from the Command Palette (`"Mixtape"`) or `herdr-app do mod.open --name mixtape-overlay`.
-  - Mixtape Look (`mxtp themes apply herdr`): integrates as a docked tab (`Files | Changes | Mixtape`) alongside matte Tactile Studio Light & Dark themes.
+  - Mixtape Look (`mxtp themes apply herdr-desktop [--mode auto|light|dark] [--install-only]`): integrates as a docked tab (`Files | Changes | Mixtape`) alongside matte Tactile Studio Light & Dark themes.
 - **Mixtape Desktop toggle**:
   - Mixtape Desktop's native `/_desktop/this-machine` tab exposes a one-click Herdr Desktop Overlay toggle wired to `mxtp herdr-overlay enable|disable|status`.
 
 ## How to get to it (user POV)
 
-- **CLI:** `mxtp herdr-overlay enable`, `mxtp herdr-overlay status --json`, `mxtp herdr-overlay disable` (and optionally `mxtp themes apply herdr` for Mixtape Look integration).
+- **CLI:** `mxtp herdr-overlay enable`, `mxtp herdr-overlay status --json`, `mxtp herdr-overlay disable` (and optionally `mxtp themes apply herdr-desktop` for Mixtape Look integration).
 - **Mixtape Desktop:** open **This machine** (`/_desktop/this-machine`) and toggle **Herdr Desktop overlay** (and **Herdr Desktop** under **App themes**).
 - **Inside Herdr Desktop:** Command Palette → `"Mixtape"`, `herdr-app do mod.open --name mixtape-overlay`, or click the **Mixtape** tab in the docked `Files | Changes | Mixtape` panel when Mixtape Look is active.
 
@@ -51,20 +51,25 @@ mxtp herdr-overlay status --json | tee "$OUT/status.json"
 herdr-app check | tee "$OUT/herdr-check.txt"
 
 # 2. Capture Light & Dark screenshots of the standalone mod and docked Look panel
+mxtp themes apply herdr-desktop --mode dark
 herdr-app do mod.open --name mixtape-overlay
 herdr-app shot "$OUT/overlay-dark.png"
-# Switch Herdr to Light theme, then:
+herdr-app do app.theme --name mixtape-light
 herdr-app shot "$OUT/overlay-light.png"
-# When Mixtape Look is active, also capture the docked Files | Changes | Mixtape panel:
-herdr-app shot "$OUT/look-panel-dark.png"
+# When Mixtape Look is active, also open and capture the docked Files | Changes | Mixtape panel:
+herdr-app do layout.switch --name mixtape
+herdr-app do layout.select --stack panel-body --child mixtape
+herdr-app do layout.show --id panel
 herdr-app shot "$OUT/look-panel-light.png"
+herdr-app do app.theme --name mixtape-dark
+herdr-app shot "$OUT/look-panel-dark.png"
 ```
 
 Open **every** captured PNG via `read_file` and verify:
 - Zero JS/mod errors in `herdr-app check`.
 - Matte Tactile Studio surface parity (no glass sheen, checkerboard grain, or veil) in both Light and Dark themes.
-- Live skills, memory, review counts, and cassette mark (`mark.svg`) render crisply with no clipped text or broken tab highlights.
-- Disabling Herdr overlay while T3 Code overlay is enabled keeps the shared loopback service alive (`kept_shared_service: true`).
+- Live tabs (Skills, Instructions, Memory, Hooks, MCP, optional Subagents/Artifacts, Review), counts, and cassette mark (`mark.svg`) render crisply with no clipped text or broken tab highlights.
+- Disabling Herdr overlay while T3 Code overlay is enabled prints plain-text confirmation that the shared loopback service stayed running (backed internally by `DisableHerdrOutcome.kept_shared_service == true`; `disable` has no `--json` flag).
 
 ## Honesty fallback (no Herdr Desktop / no display)
 
@@ -75,8 +80,10 @@ If Herdr Desktop (`herdr-app`) is not installed or no active graphical display i
 
 ## Journeys
 
-- `crates/mixtape-client/src/herdr_overlay.rs` (`mod tests`) — enable/disable file set, symlink rejection, shared-service coexistence with T3 overlay, Look panel sync, and `status --json` serialization.
-- `crates/mixtape-client/src/themes.rs` (`mod tests`) — Mixtape Look `Files | Changes | Mixtape` panel toggling and custom `mixtape.json` backup.
+- `crates/mixtape-client/src/herdr_overlay.rs` (`mod tests`) — enable/disable file set, symlink rejection, shared-service coexistence with T3 overlay, and Look panel sync.
+- `crates/mixtape-client/tests/suite/herdr_overlay.rs` — live `serve_with_session`, `overlay-session.json` discovery, Bearer auth without T3, Look panel toggling, and `status --json` schema.
+- `crates/mixtape-client/src/themes.rs` (`mod tests`) — Herdr theme schema/WCAG AA contrast, Look layout/mod schema, `image()` mark rendering, matte surface parity across `mods/mixtape/*` and `mods/mixtape-overlay/main.js`, apply/remove + typing cleanup, and symlink refusal (plus T3 custom `mixtape.json` backup).
+- `crates/mixtape-client/tests/suite/themes.rs` — live `herdr-app.sock` `layout.switch`/`app.theme` ordering and Look panel toggling.
 
 ## Evidence
 
