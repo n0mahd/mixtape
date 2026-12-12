@@ -381,7 +381,9 @@ async fn desktop_this_machine_renders_native_tab_for_desktop_v2_and_fallback_for
         "this-machine.js script missing for desktop v2:\n{body}"
     );
     assert!(
-        body.contains(r#"id="app-themes""#) && body.contains(r#"id="browser-signins""#),
+        body.contains(r#"id="app-themes""#)
+            && body.contains(r#"id="browser-signins""#)
+            && body.contains(r#"id="work-board""#),
         "native sections missing for desktop v2:\n{body}"
     );
     assert!(
@@ -406,11 +408,12 @@ async fn desktop_this_machine_renders_native_tab_for_desktop_v2_and_fallback_for
             "this-machine.js must not load for {ua}:\n{body}"
         );
         assert!(
-            body.contains("Browser sign-in controls live in Mixtape Desktop"),
+            body.contains("Local machine controls live in Mixtape Desktop"),
             "plain-English fallback copy missing for {ua}:\n{body}"
         );
         assert!(
-            body.contains("mxtp cookies enable --source"),
+            body.contains("mxtp cookies enable --source")
+                && body.contains("mxtp board remote-actions enable"),
             "CLI disclosure missing for {ua}:\n{body}"
         );
     }

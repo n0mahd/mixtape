@@ -138,6 +138,7 @@ struct PreviewView {
     url: String,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 struct NeedCardView {
     id: String,
@@ -154,6 +155,7 @@ struct NeedCardView {
     is_local_only_kind: bool,
     local_only_reason: &'static str,
     remote_actions_enabled: bool,
+    is_this_machine: bool,
     is_workflow_wait: bool,
     workflow_run_id: String,
     workflow_wait_name: String,
@@ -209,6 +211,7 @@ struct MachineRowView {
     freshness_label: &'static str,
     last_seen: String,
     remote_actions_enabled: bool,
+    is_this_machine: bool,
     projects_count: usize,
     threads_count: usize,
     pending_actions: usize,
@@ -483,6 +486,12 @@ pub(crate) async fn board_page(
 ) -> Result<Response, AppError> {
     let frame = s.frame().await?;
     let mut page = s.page_frame(&headers, "/board", "Board", &frame);
+    let local_board_machine_id: Option<String> = crate::cookies::pages::desktop_client_id(&headers)
+        .and_then(|cid| {
+            let clients = s.writer.as_ref()?.clients.list();
+            let client = clients.iter().find(|c| c.id == cid)?;
+            Some(super::canonical_machine_id(&clients, client))
+        });
     let now = crate::clients::now();
     let now_iso = unix_secs_to_iso8601(now);
 
@@ -536,6 +545,8 @@ pub(crate) async fn board_page(
             }
         }
         let (f_class, f_label) = freshness(sr.received_at, now);
+        let is_this_machine =
+            local_board_machine_id.as_deref() == Some(sr.report.machine_id.as_str());
         machine_rows.push(MachineRowView {
             machine_id: sr.report.machine_id.clone(),
             machine_name: sr.report.machine_name.clone(),
@@ -543,6 +554,7 @@ pub(crate) async fn board_page(
             freshness_label: f_label,
             last_seen: ago(sr.received_at),
             remote_actions_enabled: sr.remote_actions_enabled,
+            is_this_machine,
             projects_count: sr.report.projects.len(),
             threads_count: sr
                 .report
@@ -641,6 +653,8 @@ pub(crate) async fn board_page(
         }
 
         let snoozed_threads = snoozed_thread_ids(&sr.report.threads, &now_iso);
+        let is_this_machine =
+            local_board_machine_id.as_deref() == Some(sr.report.machine_id.as_str());
 
         for need in &sr.report.waiting_on_you {
             if !need.thread_id.is_empty() && snoozed_threads.contains(need.thread_id.as_str()) {
@@ -678,6 +692,7 @@ pub(crate) async fn board_page(
                     local_only_reason: local_reason
                         .unwrap_or("Open in T3 Code on this machine to respond to this item."),
                     remote_actions_enabled: sr.remote_actions_enabled,
+                    is_this_machine,
                     is_workflow_wait: need.kind == BlockerKind::WorkflowWait
                         && need.workflow_run_id.is_some()
                         && need.workflow_wait_name.is_some(),

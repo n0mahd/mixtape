@@ -494,6 +494,7 @@ fn linux_helper_protocol_roundtrip_uid_validation_and_zero_secret_leakage() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn scoped_tauri_capabilities_and_hub_origin_gate_are_strictly_isolated() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
 
@@ -526,6 +527,7 @@ fn scoped_tauri_capabilities_and_hub_origin_gate_are_strictly_isolated() {
             "allow-launch-cookie-browser",
             "allow-set-t3-overlay",
             "allow-set-herdr-overlay",
+            "allow-set-board-remote-actions",
             "allow-apply-app-theme",
             "allow-remove-app-theme",
             "allow-connect-local-hub"

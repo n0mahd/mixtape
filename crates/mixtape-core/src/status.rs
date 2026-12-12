@@ -178,6 +178,9 @@ pub struct MachineStatus {
     pub mxtp_version: Option<String>,
     #[serde(default)]
     pub cookies: CookiesConsent,
+    /// Local opt-in consent for Live Work Board remote replies (`board_remote_actions` in `client.toml`).
+    #[serde(default)]
+    pub board_remote_actions: bool,
     /// Present only when T3 Code (`~/.t3/userdata`) is detected on this machine.
     #[serde(default)]
     pub t3_overlay: Option<T3OverlayStatus>,
@@ -413,15 +416,24 @@ mod tests {
                 cdp_port: 9333,
                 browsers: vec!["chrome".to_owned()],
             },
+            board_remote_actions: true,
             app_themes: Some(AppThemesStatus::default()),
             ..MachineStatus::default()
         };
         let json = serde_json::to_string(&status).unwrap();
         assert!(!json.to_lowercase().contains("token"), "{json}");
         assert!(json.contains("\"cdp_port\":9333"), "{json}");
+        assert!(json.contains("\"board_remote_actions\":true"), "{json}");
         assert_eq!(
             serde_json::from_str::<MachineStatus>(&json).unwrap(),
             status
         );
+
+        // Older `mxtp status --json` payloads without `board_remote_actions` default to `false`.
+        let legacy: MachineStatus = serde_json::from_str(
+            r#"{"paired":true,"led":"synced","headline":"Synced","hub_url":null,"hub_host":null,"machine_name":"laptop","applied_update":1,"last_ok_at":null,"last_change_at":null}"#,
+        )
+        .unwrap();
+        assert!(!legacy.board_remote_actions);
     }
 }

@@ -17,6 +17,7 @@ fn main() {
             "launch_cookie_browser",
             "set_t3_overlay",
             "set_herdr_overlay",
+            "set_board_remote_actions",
             "apply_app_theme",
             "remove_app_theme",
             "connect_local_hub",

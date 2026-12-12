@@ -69,6 +69,8 @@ pub struct Pairing {
     pub machine: String,
     #[serde(default)]
     pub token: Token,
+    #[serde(default)]
+    pub board_remote_actions: bool,
 }
 
 /// Status of the optional Linux Polkit Fingerprint / Touch ID passkey helper on this
@@ -278,6 +280,10 @@ impl PairingSnapshot {
             paired: self.paired(),
             hub_url: self.hub_url(),
             machine_name: self.pairing.as_ref().map(|p| p.machine.clone()),
+            board_remote_actions: self
+                .pairing
+                .as_ref()
+                .is_some_and(|p| p.board_remote_actions),
             problems,
             agents,
             mxtp_version,
@@ -392,6 +398,7 @@ project_roots = ["~/Projects"]
                 "allow-launch-cookie-browser",
                 "allow-set-t3-overlay",
                 "allow-set-herdr-overlay",
+                "allow-set-board-remote-actions",
                 "allow-apply-app-theme",
                 "allow-remove-app-theme",
                 "allow-connect-local-hub",
@@ -560,6 +567,7 @@ project_roots = ["~/Projects"]
             "mxtp_found",
             "services",
             "cookies",
+            "board_remote_actions",
             "t3_overlay",
             "herdr_overlay",
             "app_themes",

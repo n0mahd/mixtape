@@ -201,6 +201,9 @@
       setHerdrOverlay: function (enabled) {
         return callDesktopIpc("set_herdr_overlay", { enabled: !!enabled });
       },
+      setBoardRemoteActions: function (enabled) {
+        return callDesktopIpc("set_board_remote_actions", { enabled: !!enabled });
+      },
       applyAppTheme: function (appId, mode, installOnly) {
         return callDesktopIpc("apply_app_theme", {
           appId: appId,

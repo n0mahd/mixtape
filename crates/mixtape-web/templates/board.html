@@ -96,11 +96,22 @@
           </div>
           {% else if !item.remote_actions_enabled %}
           <div class="board-hint-row board-consent-hint">
-            <span class="board-meta-quiet">Enable remote replies on <strong>{{ item.machine_name }}</strong> to reply from here.</span>
+            {% if item.is_this_machine %}
+            <span class="board-meta-quiet">Remote replies are off on this machine.</span>
+            <span class="board-hint-actions">
+              <a class="button-ink button-small" href="/_desktop/this-machine#work-board">Enable on this machine</a>
+              <details class="board-cli-hint">
+                <summary>CLI command</summary>
+                <code class="mono">mxtp board remote-actions enable</code>
+              </details>
+            </span>
+            {% else %}
+            <span class="board-meta-quiet">Enable remote replies on <strong>{{ item.machine_name }}</strong> in Mixtape Desktop → This machine to reply from here.</span>
             <details class="board-cli-hint">
               <summary>CLI command</summary>
               <code class="mono">mxtp board remote-actions enable</code>
             </details>
+            {% endif %}
           </div>
           {% else if !page.signed_in %}
           <div class="board-hint-row">
@@ -306,6 +317,9 @@
             <span class="board-meta-quiet">{{ m.projects_count }} proj · {{ m.threads_count }} threads</span>
             {% if m.remote_actions_enabled %}
             <span class="board-meta-ok">Remote replies on</span>
+            {% else if m.is_this_machine %}
+            <span class="board-meta-quiet">Read-only</span>
+            <a class="link-cap" href="/_desktop/this-machine#work-board">Enable</a>
             {% else %}
             <span class="board-meta-quiet">Read-only</span>
             {% endif %}

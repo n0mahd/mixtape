@@ -891,6 +891,7 @@ mod tests {
         assert!(script.contains("window.location.pathname === \"/_desktop/this-machine\""));
         assert!(script.contains("__MIXTAPE_DESKTOP__"));
         assert!(script.contains("set_herdr_overlay"));
+        assert!(script.contains("set_board_remote_actions"));
         assert!(script.contains("apply_app_theme"));
         assert!(script.contains("remove_app_theme"));
         assert!(script.contains("connect_local_hub"));
