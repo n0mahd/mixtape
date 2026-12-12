@@ -14,7 +14,19 @@
 - `GET /api/dream/status`
 - `GET /api/admin/memory/outside`
 - `POST /api/admin/memory/import`
+- `POST /import/note`
+- `POST /import/notes`
 - `POST /import/stray-note`
+- `POST /import/keep`
+- `GET /api/proposals`
+- `POST /api/proposals`
+- `GET /api/admin/memory`
+- `GET /api/admin/memory/{*name}`
+- `PUT /api/admin/memory/{*name}`
+- `DELETE /api/admin/memory/{*name}`
+- `GET /api/admin/proposals`
+- `POST /api/admin/proposals/{id}/approve`
+- `POST /api/admin/proposals/{id}/decline`
 - `GET /proposals`
 - `POST /proposals/{id}/approve`
 - `POST /proposals/{id}/decline`
@@ -51,23 +63,26 @@
   without a host picker.
 - Note page: description, kind, host, file, "Links to" (with "(no page yet)" for missing
   targets) and "Linked from"; `[[name]]` in the text becomes a link only when that note
-  exists; **Duplicate note** (`POST /memory/{name}/duplicate`), **Copy raw markdown**, and
-  inline **Delete note** confirmation for store notes (signed in only): one Knowledge
-  commit "Delete memory <name> in Mixtape", sent; the page is then 404.
-- Edit and Save store notes (including `memory/hosts/<host>/…`): one Knowledge commit
-  `Edit memory <name> in Mixtape`, sent.
+  exists; **Duplicate note** (`POST /memory/{name}/duplicate`), **Copy raw markdown**,
+  inline **Import** (`POST /import/note` with `to=detail`, or **Sign in** when signed out)
+  for local outside project notes, and inline **Delete note** confirmation for store notes
+  (signed in only): one Knowledge commit "Delete memory <name> in Mixtape", sent; the page
+  is then 404.
+- Edit and Save store notes (including `memory/hosts/<host>/…` and imported project store
+  notes `memory/projects/<project>/…` via `/memory/{name}/edit?scope=<project>`): one
+  Knowledge commit `Edit memory <name> in Mixtape`, sent.
 
 - **From your machines** (`#from-machines`, decision "Hub proposals storage and
   cross-machine memory return"): notes paired machines sent and the owner hasn't decided on, one expandable row
-  each (file, description, machine; "In Mixtape" or "Replaces Mixtape's" when the store has
-  that file): the rendered, sanitised preview, the scanner's flags, From, Project, Found
-  (`~/...` on that machine) and Goes to (`memory/projects/<project>/<file>`). Signed in:
-  **Import** (or **Use this copy**) commits it to Knowledge ("Bring Claude Code's note
-  staging.md on shop in from laptop") and sends it like any save (a tap, or background sync
-  when Live and clean); **Decline** commits nothing. Either way the hub drops the note's
-  text and the row goes; the machine reads the outcome from `GET /api/proposals`. Signed
-  out: no buttons, "Sign in to bring them in"; a read-only hub has none. A project page
-  lists only that project's notes.
+  each (file, description, machine, `proposal-scope` disambiguation badge for stray/project
+  notes; "In Mixtape" or "Replaces Mixtape's" when the store has that file): the rendered,
+  sanitised preview, the scanner's flags, From, Project / Scope, Found (`~/...` on that
+  machine) and Goes to (`memory/projects/<project>/<file>` or `memory/<slug>.md` for T-108d
+  stray-to-Global notes). Signed in: **Import** (or **Use this copy**) commits it to Knowledge
+  and sends it via background sync when Live (no tap); **Decline** commits nothing. Either
+  way the hub drops the note's text and the row goes; the machine reads the outcome from
+  `GET /api/proposals`. Signed out: no buttons, `"Sign in to import"`; a read-only hub has
+  none. A project page lists only that project's notes.
 - **Universal outside memory & stray Global import** (`#outside`, `POST /import/stray-note`,
   `POST /import/notes`, `GET /api/admin/memory/outside`, `POST /api/admin/memory/import`):
   hub-local registered project notes, hub-local unregistered (`stray_memory`) Claude Code
@@ -86,13 +101,15 @@
   **Approve Paused**, and **Reject** actions (same partial as `/hooks#hook-proposals`). A skill
   whose name Mixtape has, a new-hook proposal colliding with an existing hook, a stale hook
   edit whose live hook changed meanwhile, or an edit made on an older Knowledge says why and
-  offers only Decline / Reject. Hook proposals always require owner passkey confirmation
-  (`approve_proposal:<id>`) and refuse `Actor::Agent` and `Actor::Cli`.
+  offers only Decline / Reject. Both `Kind::Hook` and `Kind::Skill` proposals require owner
+  passkey confirmation (`approve_proposal:<id>`) in the browser; `Kind::Hook` refuses
+  `Actor::Agent` and `Actor::Cli`, and `Actor::Agent` is also refused for subagent, edit,
+  replacing, flagged, secret-bearing, and scripted-skill proposals.
 
 ## How to get to it (user POV)
 - Rail **Memory** → `#dreaming` controls, filters, **Show more** → a row → wiki links / aside links → **Duplicate note** / **Copy raw markdown** / pencil → **Save**.
 - A note's page → **Delete note** → **Delete**. Memory → **Select** → tick notes → **Delete** → the confirm page → **Delete N notes**. A section's header folds it.
-- Terminal: `mxtp memory list|show|add|edit|delete`, `mxtp dream status|run|maybe`.
+- Terminal: `mxtp memory list|show|set|outside|import|propose|remove`, `mxtp proposals list|approve|decline`, `mxtp dream status|run|maybe`.
 
 ## Driving it with control-mixtape
 
@@ -108,8 +125,11 @@ Preconditions:
 - laptop's mxtp sends its notes once; a note with a key stays there
 - the hub refuses a note holding a key, even sent by hand
 - Home's To review leads to Memory, where each note shows with a preview
-- Import commits the note and sends it with a tap; Decline drops the other
+- Bring in commits the note and syncs it with no tap; Decline drops the other
 - the next update carries the note to workstation, and laptop sends nothing again
+
+`e2e/journeys/catalog/instructions-memory-outside-import.spec.mjs`:
+- T-108d stray Global memory import (`POST /import/stray-note`), remote outside memory (`On other machines` + zero-secret `Report::memory_outside`), signed-out **Sign in to import**, machine-qualified **Leave it outside**, and atomic **Import all** (`POST /import/notes`)
 
 Unit tests: `proposals.rs` and `proposal_review.rs` in `mixtape-web` (auth, body limit,
 keys refused, per-login limit, one proposal per key, approve commits and drops the text,
@@ -126,9 +146,7 @@ Antigravity `--settings=` allowlist, fail-closed soft-denial, Claude subagent se
 - saving a note commits it to Knowledge, and new links show
 - saving a host's note commits it under that host's folder
 - Duplicate note copies a memory note in one commit and Copy raw markdown is present
-- Delete note on a note's page removes it in one commit
-- Select, pick two, Delete: the confirm page lists exactly those, then one commit
-- Cancel on the confirm page deletes nothing
+- Delete note, bulk Select + confirm page, and Cancel on confirm (single consolidated test)
 
 `e2e/journeys/catalog/hooks.spec.mjs`:
 - Memory: In Mixtape folds, and filtering opens it again
@@ -147,11 +165,8 @@ Visual baselines for Memory with Select on and the confirm page.
   `import.md`; bringing one in while sync is Live sends it with no tap in
   `day-in-the-life/multi-machine-day.spec.mjs`.
 
-- Notes from another machine whose mxtp predates the way back still show only as
-  Home's "2 notes on laptop aren't in Mixtape yet" (to `/memory#outside`, which lists only
-  the hub's own notes); updating mxtp there turns them into proposals.
-- Non-note proposals (skills, subagents, hooks from Local Mixtape) are covered by unit
-  tests only; no journey drives `/proposals` with them yet.
+- Notes from another machine whose legacy `mxtp` predates `Report::memory_outside` and proposals still show only as Home's "2 notes on laptop aren't in Mixtape yet"; modern `mxtp` populates `/memory#outside` (`On other machines`) and `#from-machines`.
+- Skill, hook, subagent, and instruction proposals are driven on their own section pages (`skills-outside-import`, `hooks-outside-import`, `subagents-outside-import`, `instructions-memory-outside-import`), while the unified `/proposals` page and `Kind::Edit` proposals are covered by unit tests only.
 
 ## Gotchas
 - `memory/index.md` has no frontmatter and isn't listed as a note.

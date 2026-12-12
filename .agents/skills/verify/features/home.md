@@ -1,54 +1,27 @@
 # Home: Get started, tiles and To review
 
-Home opens with the brand banner. A new hub then shows **Get started**, a three-step
-checklist: 1. Add your passkey, 2. Import what's here, 3. Add a machine. Each step is read
-from what the hub holds (nothing is recorded), and once all three are done the sheet is
-gone (signing in with your first passkey automatically enables background sync and sends
-Update #1 inline). Below are the five-stripe count tiles (Skills, Instructions, Memory,
-Hooks, MCP servers, plus conditional Subagents, Cookies, and Artifacts tiles when
-populated/enabled), a dismissible agent prompt tip, and prioritized **To review** when
-something waits.
+Home is masthead-free (`<h1 class="sr">Mixtape</h1>`; the cassette mark and `MIXTAPE` wordmark sit in the persistent left rail / mobile top bar). When the Live Work Board has waiting items, Home opens with a compact **Needs you** banner (`[data-board-overview-banner]`) linking to `/board`. A new writable hub then shows **Get started**, a three-step checklist: 1. Add your passkey, 2. Import what's here, 3. Add a machine. Each step is read from what the hub holds (nothing is recorded), and once all three are done the sheet is gone (signing in with your first passkey automatically enables background sync and sends Update #1 inline). Below are the striped count tiles (Skills, Instructions, Memory, Hooks, MCP servers, plus conditional Subagents, Cookies, and Artifacts tiles when enabled) and prioritized **To review** (which holds the dismissible agent prompt tip while signed in). Unmatched browser HTML routes render a styled Tactile Studio **Not found** (`404`, `"Not in the mixtape."`, **Back to Home**) page while API/CLI callers stay plain text.
 
 ## Routes
 - `GET /`
-- `GET /ui/events` (owner-only SSE generation tick stream for zero-polling UI live refresh)
+- `GET /ui/events` (owner-only SSE generation tick stream for zero-polling UI live refresh; `HEAD` `/ui/events` also acts as an auth probe)
 
 ## Sub-features
-- Step 1 is done once the hub holds a passkey; until then it offers **Create passkey**
-  (`/signin?next=/`, the first-run screen).
-- Step 2 is done once Mixtape holds anything. Until then it counts what this machine has
-  outside Mixtape ("3 skills, 2 notes and 1 hook on this machine") and **Import** leads
-  to the first page that has some (Tidy up, Memory's or Hooks' Outside Mixtape); with
-  nothing found it offers **New skill**.
-- Step 3 is done once a machine is paired ("laptop paired"); until then **Add** leads to
-  Machines.
+- **Work Board Needs-you banner (`[data-board-overview-banner]`)**: rendered at the top of `/` only when `Needs you > 0` (`"1 item needs you"` / `"N items need you"`, top headline, `project · machine`, and **Open board** → `/board`).
+- **Step 1**: done once the hub holds a passkey AND background sync is settled (`has_passkey && (delegation.is_active || delegation.is_paused)`). Until then it offers **Create passkey** (`/signin?next=/`) when no passkey exists, **Sign in** (`/signin?next=/`) when signed out, or **Turn on sync** (`button[data-delegation-unlock]`) when signed in with sync unsettled.
+- **Step 2**: done once Mixtape holds anything. Until then it counts what this machine has outside Mixtape ("3 skills, 2 notes and 1 hook on this machine") and **Import** leads to the first page that has some (Tidy up, Memory's or Hooks' Outside Mixtape); with nothing found it offers **New skill**.
+- **Step 3**: done once a machine is paired ("laptop paired"); until then **Add** leads to Machines.
 - Only the first step left with an action has the solid button; the rest are plain.
 - No duplicates: while step 2 is open, To review leaves outside items to it.
-- **To review** groups waiting items by priority (`Sync`, `Flags & problems`, `Incoming & updates`)
-  rather than showing a separate background-sync band:
-  - **Sync**: sync notices (paused sync, failed push / "Not synced yet", pending owner-signed
-    Send for passkeys or mxtp builds, held updates).
-  - **Flags & problems**: unacknowledged content scanner flags (red `!`, a few words,
-    **Review** button to the item's page; owner-dismissed SHA-256-pinned flags are filtered
-    out automatically), hooks to repair, project skills Claude can't use, and machine/catalog
-    problems.
-  - **Incoming & updates**: proposals sent by paired machines or agents first ("2 notes from
-    laptop wait to come in" → **Review** `/memory#from-machines`; hook/skill/other proposals
-    → **Review** `/proposals`), held skill updates ("Skill update X waits for you" → **Review**),
-    Tidy up's offer, outside notes on the hub or legacy machines (**Import** to `/memory#outside`,
-    never on Machines, decision 0089), and outside hooks from the hub or remote machines
-    (**Review** to `/hooks#outside` or `/proposals`).
-- **Dismissible agent prompt tip**: helps the owner ask an agent to inspect/manage Mixtape
-  via the built-in `mixtape` skill; can be dismissed in the browser.
-- A read-only hub (no passkeys configured) shows no Get started.
-- **Tiles**: none while Mixtape holds and finds nothing. Five core stripe tiles (Skills,
-  Instructions, Memory, Hooks, MCP servers) link with `?scope=all` where applicable, plus
-  conditional **Subagents**, **Cookies**, and **Artifacts** tiles when active/non-empty.
-  Five columns on desktop, three under 1000 px, two on phones.
-- Live refresh (`GET /ui/events`): signed-in pages emit `data-ui-gen` on `<body>` and open
-  `/ui/events` while visible (closing when hidden, reconnecting on visibility/focus); any
-  hub mutation bumps the monotonic integer generation counter so idle pages refresh
-  without polling or clobbering active edits. Unit tests in `crates/mixtape-web/src/ui_events.rs`.
+- **To review**: groups waiting items by priority (`Sync`, `Flags & problems`, `Incoming & updates`); the group `<h3>` headings render only when at least 2 groups are non-empty:
+  - **Sync**: sync notices (`Paused` → **Resume**, `Off` → **Turn on**, `NeedsTap` → `POST /send/review` **Send update**, failed push / `"Not synced yet"`) and pending `mxtp` builds (`/settings#updates` → **Send update**).
+  - **Flags & problems**: unacknowledged content scanner flags (red `!`, a few words, **Review** button to the item's page; owner-dismissed SHA-256-pinned flags are filtered out automatically), inline hook script repairs (`POST /hooks/{scope}/{name}/script`, `POST /hooks/{scope}/{name}/machine`), project skills Claude can't use, and machine/catalog problems.
+  - **Incoming & updates**: held auto-updated skills (`[data-held]` → **Review**), proposals sent by paired machines or agents (notes → `/memory#from-machines`; single-kind hooks/skills/subagents/instructions → `/hooks#hook-proposals`, `/skills#skill-proposals`, `/subagents#subagent-proposals`, `/instructions#instruction-proposals`; mixed batches → `/proposals`), Tidy up's offer, outside notes on the hub or legacy machines (**Import** to `/memory#outside`, never on Machines, decision 0089), local/remote outside hooks (**Review** to `/hooks#outside`), and Cookie sync new-domain notices (`"{n} new domain(s) seen on {machine}"` → **Review** `/cookies?show=new` in blocklist mode).
+- **Dismissible agent prompt tip (`[data-home-tip]`)**: rendered **inside `To review`** only when `page.signed_in && review_count() > 0`, with **Copy prompt** (`[data-home-tip-copy]`) and **Dismiss** (`[data-home-tip-dismiss]`, stored in `localStorage["mixtape.homeAgentTipDismissed"]`).
+- A read-only hub (`s.writer.is_none()`, i.e. `public_url` unset) shows no Get started; a writable hub with no passkeys configured **does** show Get started.
+- **Tiles**: none while Mixtape holds and finds nothing (unless an enabled opt-in tile has content). Five core stripe tiles (Skills, Instructions, Memory, Hooks, MCP servers — Skills and Instructions append `?scope=all` only when projects exist), plus conditional **Subagents** (indigo stripe, after MCP), **Cookies** (magenta stripe), and **Artifacts** (unstriped) tiles when enabled. Five columns on desktop (switching to 3 columns automatically when 6+ tiles exist), three under 1000 px, two on phones (odd last tile spans full width).
+- **Styled Tactile Studio 404 (`templates/not_found.html`, `html_not_found`)**: browser `GET`/`HEAD` requests accepting `text/html` on unmatched or missing routes (excluding API/static/gateway/install/preview/OAuth paths) render HTTP `404` with `"Not in the mixtape."` and **Back to Home** (`/`), omitting `data-ui-gen` and failing closed without store reads when unauthenticated in `PasskeyOnly` mode; API/CLI/non-HTML callers receive `text/plain` `"Not in the mixtape.\n"`.
+- Live refresh (`GET /ui/events`): signed-in pages emit `data-ui-gen` on `<body>` and open `/ui/events` while visible (closing when hidden, reconnecting on visibility/focus; capped at 16 streams); any hub mutation bumps the monotonic integer generation counter so idle pages refresh without polling or clobbering active edits. Unit tests in `crates/mixtape-web/src/ui_events.rs`.
 
 ## How to get to it (user POV)
 Open the hub (`/`).
@@ -62,21 +35,13 @@ Preconditions:
 - **Inspect Home tiles, checklist, and To review.** Run `control-mixtape browser --run-id home-check goto /`, `control-mixtape browser --run-id home-check snapshot --aria --path home/home.aria.txt`, `control-mixtape browser --run-id home-check screenshot --path home/home-desktop.png --viewport desktop`, and `--path home/home-phone.png --viewport phone` (`horizontalOverflow: false`, `errors: []`).
 - **Verify Get started completion.** Pair a machine via `control-mixtape pair --run-id home-check laptop`, reload `/`, and confirm the 3-step Get started checklist disappears once passkey + content + paired machine are all satisfied.
 
+- **Verify styled 404 & plain-text API 404.** Navigate to `/does-not-exist` (confirm HTTP `404`, `"Not in the mixtape."`, **Back to Home** link, then run `browser errors --clear` to clear the expected Chromium 404 console message), and verify `curl -H "Accept: text/plain" <url>/api/does-not-exist` returns plain-text `"Not in the mixtape.\n"`.
+
 ## Journeys
 `e2e/journeys/distribute/first-run.spec.mjs`:
-- Get started leads a new hub through its steps and is gone once it is set up (no
-  passkey → Create passkey → Send → pair a machine with mxtp → Home has no checklist)
+- Get started leads a new hub through its steps and is gone once it is set up (no passkey → Create passkey → auto-sync Update #1 with zero manual `[data-action=send]` → pair a machine with mxtp → Home has no checklist).
 
-`e2e/journeys/day-in-the-life/hooks-and-machines-day.spec.mjs`: laptop's Claude Code notes
-not in Mixtape yet come back as proposals and show in To review ("2 notes from laptop wait
-to come in", **Review** to Memory's From your machines) and never on Machines.
-`e2e/journeys/day-in-the-life/memory-return.spec.mjs` drives the rest of the way back. Unit tests: `crates/mixtape-web/src/views/tests/machines.rs` (`machines_page_shows_only_machine_faults_never_imports_or_skipped_hooks` and `notes_to_bring_in_read_as_one_line_per_machine`).
-
-`e2e/journeys/distribute/send.spec.mjs` and `e2e/journeys/harnesses/harnesses.spec.mjs` send
-from Home. `e2e/journeys/visual/screens.spec.mjs` records `front` (Get started, 2 of 3) and
-`front-first-run` (no passkey yet); `e2e/journeys/a11y/axe.spec.mjs` audits both. Unit
-tests in `crates/mixtape-web/src/home.rs`; `crates/mixtape-web/src/distribute/tests/send.rs`
-(`a_change_is_pushed_signed_and_sent_once`) checks Home before and after the first update.
+`e2e/journeys/board.spec.mjs` verifies the `[data-board-overview-banner]` Needs-you banner on `/`. `e2e/journeys/doctor.spec.mjs` verifies the `[data-home-tip]` agent cleanup tip. `e2e/journeys/day-in-the-life/hooks-and-machines-day.spec.mjs` and `memory-return.spec.mjs` cover machine note proposals on Home To review (never Machines). `e2e/journeys/visual/screens.spec.mjs` records `front` (Get started, 2 of 3) and `front-first-run` (no passkey yet); `e2e/journeys/a11y/axe.spec.mjs` audits both. Rust tests: `crates/mixtape-web/src/home.rs`, `crates/mixtape-web/tests/suite/http.rs` (styled 404 & fail-closed PasskeyOnly 404), `crates/mixtape-web/tests/suite/board.rs` (Needs-you banner), `crates/mixtape-web/tests/suite/library.rs` (`home-tip`), `crates/mixtape-web/src/views/tests/machines.rs`, and `crates/mixtape-web/src/distribute/tests/send.rs`.
 
 ## Evidence
 Screenshots of Home on a new hub, with the passkey added, after the first update and once

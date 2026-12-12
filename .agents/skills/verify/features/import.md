@@ -9,7 +9,9 @@ is gone (decision 0030, documents/skills.md).
 - `POST /import/skill/theirs`
 - `POST /import/skills`
 - `POST /import/note`
+- `POST /import/stray-note`
 - `POST /import/notes`
+- `POST /import/instructions`
 - `POST /import/hook`
 - `POST /import/remote-hook`
 - `POST /import/hooks`
@@ -28,19 +30,14 @@ is gone (decision 0030, documents/skills.md).
   only when sync is paused or an owner-signed Send is needed). `mxtp` then replaces the
   outside copy, keeping a copy of anything not byte-identical under
   `~/.local/state/mixtape-client/replaced/<date>/`.
-- Built-in and tool-bundled skills appear under the unified **Agent & tool skills**
-  (`#built-in`) section on `/skills` rather than polluting **Outside Mixtape**.
-- Cross-machine outside hooks reported by paired machines appear on `/hooks#outside` with
-  machine provenance, calm neutral pills for tool-owned hooks (never red), **Sign in to
-  import** when signed out, **Review proposal** when a matching pending `Kind::Hook` proposal
-  is already waiting, or direct passkey-confirmed **Import** (`POST /import/remote-hook`,
-  defaulting to **Only on `<machine>`**) and **Leave it outside** (`POST /import/keep`).
-  Hub-local tool-owned hooks can also be imported explicitly (`allow_tool=1`), while
-  `~/.local/bin/*` commands classify as owner hooks.
+- **Universal Import Parity (T-108a–f)**:
+  - **Skills (`skills.md`)**: hub-local & remote paired-machine outside skills on `/skills#outside` & `#skill-proposals`, passkey-confirmed **Copy into Mixtape** (`allow_tool=1`, grant `import_tool_skill`) for local/remote tool-managed skills under `#built-in` / `#outside`, and passkey-confirmed **Import all** (`POST /import/skills`, grant `import_all_skills` when staged remote proposals are included; excludes tool-managed, flagged, secret, and script-bearing skills).
+  - **Memory & Instructions (`memory.md`, `instructions.md`)**: hub-local stray Claude Code notes into Global `memory/<slug>.md` (`POST /import/stray-note`), remote paired-machine outside memory (`On other machines`) + atomic `/import/notes`, and atomic `/import/instructions` merging local + remote home instruction files into Global `AGENTS.md`.
+  - **Hooks (`hooks.md`)**: hub-local outside hooks (with `done=hook-manual` cleanup notices for Grok/Copilot/`settings.local.json`, project-repo scope badge & hard-block, explicit `allow_tool=1` for tool-owned hooks, and `~/.local/bin/*` owner recognition) plus remote outside hooks with calm neutral tool pills, **Review proposal** when staged, shortened/redacted fallback to `mxtp hooks propose` / **New hook**, or passkey-confirmed direct **Import** (`POST /import/remote-hook`, grant `import_remote_hook`, defaulting to **Only on `<machine>`**).
+  - **MCP, Subagents, Cookies & Artifacts**: remote/keyed MCP import (`mcp.md`, `gateway.md`), multi-harness/Codex TOML subagent import (`subagents.md`), zero-decryption browser cookie domain discovery (`cookies.md`), and `mxtp artifacts import` + signed-out `/artifacts` CTA (`artifacts.md`).
 - A clash with an identical item in Mixtape copies nothing; a different one shows
   **Compare** (`/import/compare`) and can take theirs (`/import/skill/theirs`).
-- **Leave it outside** (`/import/keep`): recorded in `placements.toml` `[keep]` and not
-  offered again.
+- **Leave it outside** (`POST /import/keep`): validates and records local and machine-qualified remote `[keep]` keys in `placements.toml` across all six domains (`skill:`, `memory:`, `hook:`, `instruction:`, `mcp:`, `subagent:`) so items are not offered again.
 - **Tidy up** (`/skills/tidy`): duplicate copies across homes and repos, compared side by
   side (`/import/compare-copies`), fixed in one change with one commit per repo. Skills
   offers it in one line ("Tidy up: 2 outside skills, 1 project skill"), and Home lists it
@@ -53,9 +50,9 @@ is gone (decision 0030, documents/skills.md).
 - Refusals: a dirty store, an unknown item, no session. Nothing is changed.
 
 ## How to get to it (user POV)
-- Skills → "Outside Mixtape" → **Import** / **Import all** / **Compare** /
-  **Leave it outside**; Memory and Hooks have the same section. Skills → **Tidy up**.
-- Built-in MCP: `list_review_items` and `bring_in` (stages hook bring-ins as proposals for passkey review).
+- Skills, Instructions, Memory, Hooks, MCP, and Subagents → **Outside Mixtape** (`#outside`) → **Import** / **Import all** / **Compare** / **Leave it outside**; Skills → **Tidy up**; Cookies → **From your browsers** (`#signin-discovered`); Artifacts → **Publish** / **Upload new version**.
+- Terminal: `mxtp {skills,instructions,memory,mcp,subagents} outside|import`, `mxtp hooks import [--allow-tool]`, `mxtp {skills,hooks,instructions,memory,mcp,subagents} propose`, `mxtp cookies discover`, and `mxtp artifacts import`.
+- Built-in MCP: `list_review_items` and `bring_in` (supports `skill:`, `instruction:`, `stray-note:`, `hook:`, `hook-script:`, `subagent:`, `mcp:`, and `proposal:` ids; stages hooks/hook-scripts as non-executable proposals and refuses to self-approve hook, subagent, script-bearing skill, replacing, or scanner-flagged proposals).
 
 ## Driving it with control-mixtape
 
@@ -97,6 +94,14 @@ with a different copy of pdf-tools; Pi with lint-notes; `~/.agents` with scratch
   Keep in shop deletes Global's copy and keeps the project's;
   Keep in Global deletes the project's copy and keeps Global's
 
+Universal import parity E2E specs (T-108a–f):
+- `e2e/journeys/catalog/hooks-outside-import.spec.mjs`
+- `e2e/journeys/catalog/mcp-outside-import.spec.mjs`
+- `e2e/journeys/catalog/subagents-outside-import.spec.mjs`
+- `e2e/journeys/catalog/instructions-memory-outside-import.spec.mjs`
+- `e2e/journeys/catalog/skills-outside-import.spec.mjs`
+- `e2e/journeys/cookies/discover.spec.mjs`
+
 mxtp's side (adoption, memory links, the replaced copies) is in `mxtp.md`.
 
 ## Evidence
@@ -104,10 +109,10 @@ Commits in the Knowledge repo (one per change), the files at `HEAD`, placements.
 `[keep]`, and the outside copies left untouched by the hub. In the browser journeys also:
 brought-in text equal to the original byte for byte, a linked skill copied as real files
 (mode 100644), `memory/projects/shop/index.md` naming the hub, `hooks/<name>/run.sh` at
-100755 and `hook.toml` with event, matcher, timeout and harnesses, the count of signed
-updates (`releases/` in the hub's state) unchanged on Check before sending and one more
-after Send, and Tidy up's `Tidy up: …` and `Tidy up shop: …` commits (Knowledge's no
-later) with review dropped from shop and test-data moved to `.agents/skills`.
+100755 and `hook.toml` with event, matcher, timeout and harnesses, signed update count
+(`releases/`) incremented via background sync (`sent=1`), and Tidy up's `Tidy up: …` and
+`Tidy up shop: …` commits (Knowledge's no later) with review dropped from shop and
+test-data moved to `.agents/skills`.
 
 Tidy up's three-way choice: Keep in shop is one commit in Knowledge ("Tidy up: remove 1
 duplicate from Global, forget 2 dropped copies") and one in the public skills repo ("Tidy
@@ -116,20 +121,25 @@ in shop ("Tidy up shop: drop 1 copy also in Global", the folder's files) and non
 Knowledge, so nothing is sent ("Tidied and committed.").
 
 ## Gaps
-- Not driven in a browser: Use this copy for a note whose store copy differs; Leave it
-  outside for a note or a hook; bringing a skill into its project's `.agents/skills`; a
-  folder holding links ("A copy leaves out …"); a hook that looks like it holds a secret;
-  Tidy up's Turn back on, Leave outside and Later, and its refusal when an item has gone
-  or when two projects' choices would drop both copies of one skill (HTTP-tested in
-  `crates/mixtape-web/tests/suite/import.rs`).
+- Not driven in a browser: Use this copy for a note whose store copy differs; hub-local
+  Leave it outside for a note or hook (remote Leave outside IS driven in
+  `hooks-outside-import.spec.mjs` and `instructions-memory-outside-import.spec.mjs`);
+  bringing a skill into its project's `.agents/skills`; a folder holding links ("A copy
+  leaves out …"); a hub-local secret hook (secret stray/remote notes, instructions, skills,
+  and subagents ARE driven in the T-108 specs); Tidy up's Turn back on, Leave outside and
+  Later, and its refusal when an item has gone or when two projects' choices would drop both
+  copies of one skill (HTTP-tested in `crates/mixtape-web/tests/suite/import.rs`).
 
 ## Gotchas
 - Under decision 0108 (full-scope background sync), bringing a hook in commits and queues
   background sync directly instead of landing on `/send/review/<id>`; `/send/review/<id>`
   only opens when sync is paused or when explicitly driving an owner-signed Send with
   `manualReview(owner)`.
-- Hand-made outside items written during a journey need `SNAPSHOT_TTL_MS` before the
-  next page load.
+- Passkey confirmation grants (`edit/confirm.rs`) are required for `import_remote_hook`,
+  `import_tool_skill`, and `import_all_skills` (when `remote_importable > 0`).
+- Hand-made outside items written on disk during a journey are picked up by the hub's sliced
+  3 s snapshot cache / 2 s `WATCH_EVERY` disk watcher (`crates/mixtape-web/src/snapshot.rs`);
+  poll with `expect.poll(...)` rather than assuming instant visibility.
 - The hub never deletes the outside copy itself; mxtp replaces it on the machine after
   the update arrives.
 - A project-only Tidy up (Keep in Global) commits only the project's repo, and the hub

@@ -11,6 +11,12 @@ GitHub source and updated in place (documents/skills.md).
 - `POST /skills/updates/auto`
 - `GET /skills/{home}/{name}/update`
 - `POST /skills/{home}/{name}/update`
+- `GET /skills/add-github`
+- `POST /skills/add-github/discover`
+- `POST /skills/add-github/install`
+- `POST /api/admin/skills/github`
+- `POST /api/admin/skills/updates/check`
+- `POST /api/admin/skills/updates/apply`
 
 ## Sub-features
 - **Check for updates**: one check at a time over every source; a page after a check asks
@@ -18,25 +24,24 @@ GitHub source and updated in place (documents/skills.md).
 - Per skill: unedited skills update; edited ones merge; a clash is shown and nothing is
   written. The lock entry moves to the new folder hash; an execute-bit change counts.
 - **Update all** (`/skills/updates/all`): batch preview classifying every updatable skill
-  as Clean, Merged, Conflict (unticked by default, with explicit opt-in overwrite controls:
-  **Select conflicts**, **Overwrite selected**, **Overwrite all conflicts**, plus CLI parity
-  via `mxtp skills updates apply --overwrite-conflicts`), Flagged (content scanner flag or
-  added/changed executable `0755` script, skipped for individual passkey review) or Error;
+  as Clean, Merged, Conflict (enabled & unticked by default, with explicit opt-in overwrite controls:
+  **Select all** / **Select none** when applicable + conflicts exist, **Select conflicts** / **Deselect conflicts**, live `N selected` counter, dynamic submit labels `Update & overwrite N conflict(s)` / `Overwrite N conflict(s)`, **Overwrite all conflicts (N)**, plus CLI parity
+  via `mxtp skills updates apply --overwrite-conflicts`), Flagged (disabled — content scanner flag, oversized `>1 MiB` `not_scanned`, added/changed executable `0755` script, or auto-starting file such as `hooks/hooks.json`/`.mcp.json`; `Flagged` always beats `Conflict`) or Error (disabled);
   applies selected skills in one atomic commit per affected repo with stale-folder checks
   under the git lock.
-- **Auto-update** (`POST /skills/updates/auto` + 6h hub background loop): settings live in
+- **Auto-update & held review-item pruning (T-111)** (`POST /skills/updates/auto` + 6h hub background loop): settings live in
   `mixtape/placements.toml` (`[updates] auto-update-all` and per-skill `auto-update`),
   surfaced as inline **Auto-update** switches directly on `/skills/updates` as well as each
   tracked skill's drawer and Settings. Strictly commits only unedited, clean, unflagged,
-  non-executable updates with trailer `Mixtape-Change: auto-update`; edited, clashing,
-  flagged or executable updates are held for owner review in Home's **To review**.
-- **Add from GitHub** (`/skills/add-github`): parses `owner/repo`, `https://github.com/owner/repo`, subfolder URLs (`/tree/<ref>/<folder>`), and direct `SKILL.md` links (`/blob/<ref>/<folder>/SKILL.md`), preserving any subfolder when **Branch or tag** is filled in and falling back cleanly for slash-containing branch names (`release/v1`). Discovers skills via `GitHub::list_tree`, fetches public file blobs from `raw.githubusercontent.com` verified against each file's exact `git_blob_sha` (with REST blob API fallback so large repos use 1 REST API request), refuses symlinks, submodules, unsafe slugs and oversized folders, runs the content scanner before adding, offers **Select all** / **Select none** with a live `N selected` counter in Step 2 (skipping disabled "Already in Mixtape" rows; flagged skills start unticked), and installs into Global or a registered project in one atomic commit with v1.7.0 lock records.
+  non-executable, non-auto-starting updates with trailer `Mixtape-Change: auto-update`; edited, clashing,
+  flagged or executable updates persist in `<state>/auto-review.json` across restarts and surface in Home's **To review**. Stale held entries (deleted, moved, or unlocked skills) are proactively cleared on skill delete/move (`skill_ops.rs`), filtered and pruned on Home render (`Updates::review_items_for`), and pruned on every auto-update tick (`Updates::prune_review_items`), removing `auto-review.json` when empty.
+- **Add from GitHub** (`/skills/add-github`): parses `owner/repo`, `https://github.com/owner/repo`, subfolder URLs (`/tree/<ref>/<folder>`), and direct `SKILL.md` links (`/blob/<ref>/<folder>/SKILL.md`), preserving any subfolder when **Branch or tag** is filled in and falling back cleanly for slash-containing branch names (`release/v1`). Discovers skills via `GitHub::list_tree`, fetches public file blobs from `raw.githubusercontent.com` verified against each file's exact `git_blob_sha` (with REST blob API fallback so large repos use 1 REST API request), refuses symlinks, submodules, unsafe slugs and oversized folders in `#refused`, runs the content scanner before adding, offers **Select all** / **Select none** + live `N selected` counter + `#add-github-filter` (when >5 discovered skills) + per-row **Open on GitHub** / **Copy URL** in Step 2 (skipping disabled "Already in Mixtape" rows; flagged skills start unticked), and installs into Global or a registered project in one atomic commit with v1.7.0 lock records.
 - Project locks are written in the same project commit; the hub's global `.skill-lock.json`
   is updated atomically on disk after commit (creating parent `0700` dir, refusing symlinks)
   so updated or kept-mine global skills advance to the new tree hash and show
   `"Current, with your edits"` on subsequent checks rather than re-offering v1.
 - Rate limits say when to try again; redirects stay on the API's origin; a folder hash
-  that doesn't add up is refused. A passkey session is needed.
+  that doesn't add up is refused. A passkey session is needed to preview or apply updates; however, `GET /skills/{home}/{name}/update` checks writability and skill existence/lock status *before* checking the session in Tailscale mode (returning `404` directly for missing/unlocked skills instead of redirecting to `/signin`), while staying fail-closed (redirecting to `/signin`) in `PasskeyOnly` mode (T-111).
 
 - Update all's rows each have a tick (Clean and Merged ticked by default; Conflict unticked
   by default unless opted in with **Select conflicts** / individual tick / **Overwrite all conflicts**);
@@ -46,9 +51,10 @@ GitHub source and updated in place (documents/skills.md).
   you", the reason, **Review** to its update page).
 
 ## How to get to it (user POV)
-- Left side banner → **Skills** → **Updates** (`/skills/updates`) → **Check for updates** → a skill with an update → **Update** (or **Update all**).
+- Left side banner → **Skills** → **Updates** (`/skills/updates`) → **Check for updates** → a skill with an update → **Preview** → **Update** (or **Update all (N)**).
 - Left side banner → **Skills** → **Add from GitHub** (`/skills/add-github`) → paste `owner/repo`, a `/tree/<ref>/<folder>` URL, or a `/blob/<ref>/<folder>/SKILL.md` URL → **Discover skills** → **Select all** / **Select none** or tick rows → **Add selected**.
-- Terminal: `mxtp skills add <owner/repo-or-url>`, `mxtp skills updates check`, `mxtp skills updates apply --all [--overwrite-conflicts]`.
+- Terminal: `mxtp skills add <owner/repo-or-url>`, `mxtp skills updates check`, `mxtp skills updates apply [<name> | --all] [--overwrite-conflicts]`.
+- Built-in MCP: `add_skill_from_github`.
 
 ## Driving it with control-mixtape
 
@@ -56,9 +62,10 @@ Preconditions:
 
 - Isolated world launched (`control-mixtape launch --run-id updates-check`) and `control-mixtape doctor --run-id updates-check` passed.
 
-- **Open Add from GitHub and verify invalid URL rejection.** Run `control-mixtape browser --run-id updates-check goto /skills/add-github`, `control-mixtape browser --run-id updates-check fill --label "Repository" --value "https://gitlab.com/acme/extras"`, and `control-mixtape browser --run-id updates-check click --role button --name "Discover skills"`. An alert reading `Only https://github.com/owner/repo URLs (or owner/repo) are supported.` appears without making any network request.
+- **Open Add from GitHub and verify invalid URL rejection.** Run `control-mixtape browser --run-id updates-check goto /skills/add-github`, `control-mixtape browser --run-id updates-check fill --label "Repository" --value "https://gitlab.com/acme/extras"`, and `control-mixtape browser --run-id updates-check click --role button --name "Discover skills" --exact --wait-nav`. An alert reading `Only https://github.com/owner/repo URLs (or owner/repo) are supported.` appears without making any network request (then run `browser errors --clear` to clear the expected `400` console error).
+- **Verify T-111 404-before-signin.** Without a session cookie in Tailscale mode, request `GET` `/skills/missing-home/missing-skill/update` via `curl -i` and confirm HTTP `404` directly (no `303 /signin` redirect).
 - **Inspect Updates page.** Run `control-mixtape browser --run-id updates-check goto /skills/updates`, `control-mixtape browser --run-id updates-check snapshot --aria --path updates/list.aria.txt`, and `control-mixtape browser --run-id updates-check screenshot --path updates/list-desktop.png --viewport desktop`.
-- **Full GitHub stand-in verification.** Run `cd e2e && npx playwright test journeys/day-in-the-life/updates-fringe-cases.spec.mjs` to exercise Check for updates, Update all, clashes, Select all/none, and stale-pin refusal against the sandboxed fake GitHub server (`e2e/lib/github.mjs`).
+- **Full GitHub stand-in verification.** Run `cd e2e && npx playwright test journeys/catalog/updates.spec.mjs journeys/day-in-the-life/updates-fringe-cases.spec.mjs` to exercise Check for updates, Update all, conflict opt-in overwrite, clashes, Select all/none, and stale-pin refusal against the sandboxed fake GitHub server (`e2e/lib/github.mjs`).
 
 ## Journeys
 Driven by HTTP tests through the router against a stand-in GitHub API with real git
@@ -83,7 +90,7 @@ global `.skill-lock.json` updated atomically on disk, and shop's `computedHash` 
 - Auto-update: the default switch in Settings' Background sync commits
   `auto-update-all = true`; tone's drawer on Skills shows "On · follows the default", turns
   off as its own setting ("Off (override)") and goes back with **Use the default**
-- Update all after a check: tone ticked with a Clean pill and the passkey note; Update
+- Update all after a check: tone ticked with a Clean pill and background-sync footer (`"Background sync sends these updates to your machines on its own."`); Update
   selected commits "Update tone from acme/skills" (axe clean, no sideways scroll)
 - Add from GitHub: Find, then Choose: tone "Already in Mixtape" and disabled, brief ticked
   and Clean, runner Flagged with its 0755 script and unticked, three `pin` inputs; Add
@@ -93,9 +100,8 @@ global `.skill-lock.json` updated atomically on disk, and shop's `computedHash` 
 tracked skills: three clean, one merged, two clashing on the owner's edited line, one
 gaining a 0755 script; acme/extras for Add from GitHub):
 - a check sorts the day's updates (clean, "you edited it")
-- Update all: "4 ready to apply · 2 with conflicts (skipped) · 1 flagged for review
-  (skipped)"; clashing and flagged rows disabled with **Review** links; the first
-  applicable row unticked; one tap; one commit holding exactly the other three; their lock
+- Update all: `"4 ready to apply · 2 with conflicts (opt-in) · 1 flagged for review (skipped)."` — conflict rows enabled & unticked by default (with **Select conflicts**, selective overwrite, and 1-click **Overwrite all conflicts (N)**); flagged rows disabled with **Review** links; the first
+  applicable row unticked; one commit holding exactly the other three; their lock
   records at the new tree, every skipped skill's file and record untouched
 - a preview whose skill is changed and committed by hand before **Update** is refused in
   place ("changed since the preview … nothing changed"): no commit, the hand edit kept, a

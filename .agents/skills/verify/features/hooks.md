@@ -11,6 +11,12 @@
 - `POST /hooks/{scope}/{name}/delete`
 - `POST /hooks/{scope}/{name}/script` (Home's **Import** (its script))
 - `POST /hooks/{scope}/{name}/machine` (Home's **This machine only**)
+- `POST /import/hook` (local outside hook import, incl. explicit `allow_tool=1`)
+- `POST /import/remote-hook` (T-108a passkey-confirmed direct remote outside hook import)
+- `POST /import/hooks` (bulk local clean outside hook import; excludes tool-owned)
+- `POST /import/keep` (local & machine-qualified remote **Leave it outside**)
+- `POST /proposals/{id}/approve`
+- `POST /proposals/{id}/decline`
 
 ## Sub-features
 - Content scanner (decision "Content scanner flags risky text without blocking"): a flagged
@@ -37,12 +43,9 @@
   with scope, tools (matcher), runs (script · timeout), carried script preview, agents, file,
   and inline **Delete hook** confirmation (when signed in, removes the hook's folder in one
   commit and sends an update).
-- **Outside Mixtape**: hooks found in agents' own configs on the hub machine (e.g. Claude
-  Code's `~/.claude/settings.json`, Codex, Gemini CLI, Copilot CLI, Antigravity) AND
-  cross-machine outside hooks reported by paired machines via `hook_return` (surfaced with
-  source machine provenance and `Manual cleanup` guidance when outside the hub), with the
-  agent's mark, command, event · matcher, config path and timeout; "No agent on this
-  machine has hooks of its own." when none.
+- **Outside Mixtape (`#outside`, T-108a universal parity)**:
+  - **Hub-local outside hooks**: discovered across Claude Code (`~/.claude/settings.json`), Codex, Gemini CLI, Copilot CLI, Grok Build, and Antigravity. `~/.local/bin/*` is recognized as `Place::Owner` (`HookOwner::Owner`), not a tool. Tool-owned hooks (e.g. `~/.local/share/omarchy/*`, Herdr, Claude plugins, Codex system) render a calm neutral `.badge-muted` pill (`Added by <tool>`, zero red `.row-flag`), stay excluded from bulk **Import all** (`POST /import/hooks`) and auto-return, and allow explicit single-hook import (`POST /import/hook` with hidden `allow_tool=1`). Project-repo hooks show a project scope badge and are hard-blocked.
+  - **Remote outside hooks**: populated from paired machines' sync reports (`report.harnesses[].hooks_outside`, excluding `[keep]` and already-replaced hooks). Signed out shows **Sign in to import** (`/signin?next=/hooks%23outside`). Signed in shows **Review proposal** (`#hook-proposals`) if a matching pending proposal exists; if shortened (`…`) or redacted (`[redacted]`), directs to `mxtp hooks propose` or **New hook**; otherwise offers inline **Name** + **Only on `<machine>`** (checked by default) + passkey-confirmed **Import** (`POST /import/remote-hook`, `data-confirm="import_remote_hook"`, committing `hook.toml` + `0755` `run.sh`), plus **Leave it outside** (`POST /import/keep`).
 - **Hooks carry their scripts**: a drawer shows **Machines** ("<name> only") for a hook
   limited to machines, **Also names** for other local paths its command names, and a red
   "!" with "Calls <path>, outside Mixtape" for a hook whose `run.sh` still calls a script in
@@ -67,18 +70,17 @@
   (Every agent, or Only with the agents Mixtape writes hooks for); the script (file name
   for a new hook, `run.sh` by default; text starting with `#!`, saved executable). An edit
   keeps the script's file name and the manifest's `replaces` and `machines` (shown, never
-  typed). **Preview** saves nothing: it shows the `hook.toml` that would be written and the
+  typed), and adds an **Enabled on machines** toggle (`has_enabled=1`, `enabled=1`). **Preview** saves nothing: it shows the `hook.toml` that would be written and the
   secret check (the script detector Bring in uses, over the script and `hook.toml`), or
   each problem with the red "!". **Create**/**Save** refuses with the same reasons, a
   name already taken, a hook holding a link, or a change made meanwhile; otherwise one
-  Knowledge commit ("Create hook <name> in Mixtape", "Edit hook <name> in Mixtape") and,
-  with Save sends on, an update in the same tap through Check before sending. Project
+  Knowledge commit ("Create hook <name> in Mixtape", "Edit hook <name> in Mixtape") synced automatically under Live background sync (decision 0108, no per-save Check before sending stop; manual Send still shows Check before sending `[data-carries]`/`[data-outside]`). Project
   hooks have no Edit button; `/hooks/<project>/<name>/edit` is a 404.
 
 ## How to get to it (user POV)
 - Rail **Hooks** → filter / expand a row → carried script preview, **On / Off** toggle, **Edit hook**, or **Delete hook** → **Delete** (signed in).
 - Rail **Hooks** → **New hook** (with optional **Import from JSON or command** panel).
-- Terminal: `mxtp hooks list|show|add|edit|enable|disable|delete|propose`.
+- Terminal: `mxtp hooks list|show|enable|disable|remove|import|propose` (`--allow-tool` supported on `import` and `propose`; `import --machine M` refuses and directs to `/hooks#outside` or `mxtp hooks propose` on `M`).
 
 ## Driving it with control-mixtape
 
@@ -95,19 +97,19 @@ Preconditions:
 - a hand-made agent hook shows outside Mixtape
 - signed out, a Mixtape hook has no Delete hook
 - New hook (Preview, a key refused, Create) and Edit hook keeping the script's file name (stale edits, project scope 404 and signed-out/CSRF refusals are HTTP-tested in `crates/mixtape-web/tests/suite/hooks_subagents.rs`)
-- Delete hook in its drawer removes it from Mixtape in one commit (through Check before sending, as every hook change)
+- Delete hook in its drawer removes it from Mixtape in one commit (synced automatically under Live background sync, decision 0108)
+
+`e2e/journeys/catalog/hooks-outside-import.spec.mjs`:
+- T-108a remote `~/.local/bin` owner hook recognition, calm `.badge-muted` tool-owned pills (zero red `.row-flag`), signed-out **Sign in to import**, **Review proposal**, passkey-confirmed `POST /import/remote-hook` with **Only on `<machine>`** checked/unchecked, remote **Leave it outside**, and local tool-owned `allow_tool=1` import
 
 `e2e/journeys/catalog/hook-scripts.spec.mjs`:
-- a hook brought in before is flagged on Check before sending, skipped by mxtp where its
-  script is missing ("hook legacy skipped here: … is not on this machine"), and repaired
-  from Home with **Import** (its script); the paired machine then runs it
-- bringing in a hook that calls a script carries it, Check before sending shows the copy,
-  and a paired machine without the script runs the hook
+- a hook brought in before is skipped by mxtp where its script is missing ("hook legacy skipped here: … is not on this machine"), and repaired from Home with **Import** (its script); background sync sends the repair with no tap and the paired machine then runs it
+- bringing in a hook that calls a script carries it, background sync sends it with no tap (decision 0108), and a paired machine without the script runs the hook (`[data-carries]` / `[data-outside]` on manual Check before sending are unit-tested in `crates/mixtape-web/src/distribute/tests/send.rs`)
 
 `e2e/journeys/day-in-the-life/hooks-and-machines-day.spec.mjs` (two paired machines with
 Claude Code, Codex and Gemini CLI):
 - New hook refuses a script holding a key in place (nothing committed or written), then a
-  clean hook is created with one tap and mxtp writes it into Claude Code, Codex and
+  clean hook is created and synced via background sync with no tap, and mxtp writes it into Claude Code, Codex and
   Gemini CLI with its matcher and timeout
 - Edit hook changes its tools (`Bash|Edit`) and script; the next update rewrites every
   agent's entry on both machines
@@ -115,12 +117,11 @@ Claude Code, Codex and Gemini CLI):
   skipped on laptop (a line in `mxtp run`, never a red line on Machines: decision
   0089); once the script is deleted from workstation
   the next run takes the managed entry out of every agent's settings there
-- (New hook while sync is Live still asks for the passkey and shows Check
-  before sending: `multi-machine-day.spec.mjs`)
+- (`multi-machine-day.spec.mjs` also confirms a new hook with its script syncs under Live background sync with zero passkey taps)
 
 ## Evidence
 Screenshots of both sections and the open drawers; the title counts
-("1 in Mixtape · 1 outside"). Delete hook: one Knowledge commit "Delete hook no-rm in Mixtape"
+(`"1 in Mixtape · 1 outside"`, or `"1 in Mixtape · N pending · 1 outside"` when proposals wait). Delete hook: one Knowledge commit "Delete hook no-rm in Mixtape"
 removing `hooks/no-rm/hook.toml` and `check.sh`, the folder gone, Knowledge's remote at
 that commit (sent), the flash "Removed from Mixtape…" and "0 in Mixtape".
 

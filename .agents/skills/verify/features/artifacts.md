@@ -2,9 +2,8 @@
 
 Publish HTML and Markdown pages from the hub, keep every version, preview them sandboxed,
 and share them (decision 0111). Off by default: `mixtape/artifacts.toml` in the knowledge
-repo turns it on from Settings or `/artifacts`; while off, `GET /artifacts` returns **200**
-rendering `artifacts_off.html` ("Artifacts are off" with an inline **Turn on Artifacts**
-control), while subroutes (`/artifacts/*`, `/a/*`) answer `404` and nothing is deleted.
+repo turns it on from Settings (`POST /settings/artifacts` or `mxtp settings artifacts on`); while off, `GET /artifacts` returns **200**
+rendering `artifacts_off.html` ("Artifacts are off" with an **Open Settings** link when signed in, or **Sign in** + **Settings** links when signed out — no inline toggle button), while subroutes (`/artifacts/*`, `/a/*`) answer `404` and nothing is deleted.
 
 ## Routes
 - `GET /artifacts`
@@ -59,47 +58,36 @@ control), while subroutes (`/artifacts/*`, `/a/*`) answer `404` and nothing is d
 
 ## Sub-features
 - **Switch & public serving** (Settings → Artifacts): on adds Artifacts to the nav after
-  Machines (no stripe) and an unstriped Home tile ("N · M public"); shows Open Artifacts,
-  Custom domains counts + Manage domains, live Public serving setup (`POST
+  Machines (no stripe) and an unstriped Home tile (count + `"None yet"` / `"Private only"` / `"All public"` / `"<M> public"`); shows `Open Artifacts →`,
+  Custom domains counts + `Manage domains →`, live Public serving setup (`POST
   /settings/artifacts/public`, loopback-only `>= 1024`, owner session + CSRF, persisted to
   `<state_dir>/artifacts/public.json` unless locked by `hub.toml`), and storage against
   the quota.
-- **Publish & guided upload UI** (`/artifacts`): guided upload controls (**Upload HTML / files**,
-  **Upload folder**, drag-and-drop drop zone, and **Live** / **Preview** target selector)
-  supporting a folder, single `.html`/`.md`, or `.zip`; when signed out (`!signed_in && can_sign_in`),
-  renders a calm **Publish** section with a **Sign in to publish** CTA (`/signin?next=/artifacts`)
-  and collapsible CLI disclosure (`mxtp artifacts import`). Files are hashed in the browser
-  (SHA-256); start → only missing blobs are sent → finish. A `.zip` goes up whole and is
-  checked by the hub (no ZIP64, encryption, symlinks, duplicates or zip bombs). Secrets in
-  any text file refuse the publish.
+- **Publish & guided upload UI** (`/artifacts` & `/artifacts/{slug}`, T-108f):
+  - `/artifacts` (signed in): guided upload controls (**Upload HTML / files**, **Upload folder**, drag-and-drop drop zone, and **Live** / **Preview** target selector, default Live) supporting a folder, single `.html`/`.md`, or `.zip`; when signed out (`!signed_in && can_sign_in`), renders a calm **Publish** section with a **Sign in to publish** CTA (`/signin?next=/artifacts`) and collapsible CLI disclosure (`mxtp artifacts import`).
+  - `/artifacts/{slug}` (signed in): **Upload new version** button (`data-art-upload-toggle`) opening a collapsible `#art-upload-panel` bound to that artifact's slug/title with file/folder/drop-zone upload, optional `"What changed (optional)"` note, and **Live** / **Preview** toggle defaulting to **Preview** when `seen_by_others` (public or has live share links) and **Live** otherwise.
+  - Files are hashed in the browser (SHA-256): start → only missing blobs are sent → finish. A `.zip` goes up whole (`POST /artifacts/upload/zip` with `?slug=&title=&message=&preview=1`) and is checked by the hub (no ZIP64, encryption, symlinks, duplicates or zip bombs). Secrets in any text file refuse the publish.
 - **List**: filter All / Private / Public / Shared; Recently deleted with Restore (30 days).
-- **Artifact page**: Open, Copy link, Export .zip, Delete; tabs Preview (sandboxed iframe,
-  version picker, phone/tablet/desktop widths), Versions (Promote / Roll back), Files (raw
-  links), Comments (by version and optional file; Add, Resolve, Reopen), Sharing.
-- **Preview** (`/a/<slug>[--v<n>]/…`): `Content-Security-Policy: sandbox allow-scripts
+- **Artifact page**: **Upload new version**, Open, Copy link, Export .zip, Delete; tabs Preview (sandboxed iframe `sandbox="allow-scripts allow-forms allow-downloads"` pointing at `/a/~<grant>/<site>/`, version picker, phone/tablet/desktop widths), Versions (Promote / Roll back, newest 50), Files (raw links), Comments (by version and optional file; Add, Resolve, Reopen), Sharing (Private/Public toggle, share links, plus inline **Add a custom domain for this artifact** and **Attach an existing domain** forms).
+- **Preview** (`/a/[~<grant>/]<slug>[--v<n>]/…`): `Content-Security-Policy: sandbox allow-scripts
   allow-forms allow-popups allow-downloads; frame-ancestors 'self'` and never
   `allow-same-origin`; only the artifact page's CSP adds `frame-src 'self'`. Every other
-  hub page keeps its CSP exactly. Cross-site fetches are refused (fetch metadata).
+  hub page keeps its CSP exactly. A 12-hour HMAC preview grant (`/a/~<grant>/<site>/`) lets the opaque sandbox load its own subresources while refusing cross-site/hub subresource fetches (`403`) and failing closed (`403`) in standalone `PasskeyOnly` mode without session or grant. Hub `security_headers` omits HSTS on `http://localhost` and sends it on HTTPS.
 - **Sharing**: Private / Public (Public and links need `artifact_bind`); share links with
   label, version (live or pinned), expiry and optional password. The URL is shown once on
   an uncompressed page; Revoke stops it at once.
 - **Public listener** (`artifact_bind`): a separate router with none of the hub's routes
   and no cookies. Public artifacts on attached exact domains and `<slug>[--v<n>].<base>`
   under an active wildcard; share links at `/s/<token>/` on `artifact_public_url`, with a
-  password page and a signed 12-hour path grant redirecting to `/a/~<grant>/<site>` (no
-  cookie); 5 tries per link per 15 minutes. `http://localhost` omits HSTS while HTTPS sets
-  it. `/.well-known/mixtape-artifacts/ask` answers Caddy's on-demand TLS.
-- **Domains** (`/artifacts/domains`): add (exact or `*.base`) → DNS records (TXT
-  `_mixtape-challenge.<base>`) and proxy snippets (Caddy, cloudflared, Nginx, Funnel) →
-  Check (TXT, then an HTTPS probe through the proxy) → Active; attach an exact domain to
-  one artifact or every public one.
+  password page and a signed 12-hour path grant redirecting `303` to **`/s/<token>/~<grant>/`** (no
+  cookie); 5 tries per link per 15 minutes. Serves `/.well-known/mixtape-artifacts/<challenge>` and `/.well-known/mixtape-artifacts/ask` (Caddy on-demand TLS).
+- **Domains** (`/artifacts/domains`): inline **Turn on the public listener** (**Enable public listener**) setup when off (or collapsible **Public listener settings** when on), add (exact or `*.base`) → DNS records (TXT `_mixtape-challenge.<base>`) and proxy snippets (Caddy, cloudflared, Nginx, Funnel) → **Check now** (TXT, then an HTTPS probe through the proxy) → status labels (`Waiting for DNS`, `Verified, not reaching this hub yet`, `Live`, `Check failed`); attach an exact domain to one artifact or every public one, plus collapsed **Advanced / CLI** disclosure.
 - **API and CLI** (`/api/artifacts/*`, `mxtp artifacts …`): the CLI token acts as the
-  owner; a paired machine's client token acts as an agent (publish, promote a private
-  artifact, read manifests, blobs and comments, reply). An agent's publish to a public or
+  owner; a paired machine's client token acts as an agent (unless `--as-owner` is passed from an interactive TTY; agents can publish, promote a private artifact, read manifests, blobs and comments, reply). An agent's publish to a public or
   shared artifact lands in preview. `/api/admin/artifacts/*` refuses a machine token
   (403). The index answers `304` to a matching `If-None-Match`; a blob is served only when
   a version of an artifact not deleted names it. `mxtp artifacts` verbs cover `publish` (and `import` alias),
-  `list`, `show`, `promote`, `visibility`, `share`, `shares`, `unshare`, `comments`,
+  `list`, `show`, `versions`, `promote`, `rollback`, `pull`, `visibility`, `share`, `shares`, `unshare`, `comments`,
   `reply`, `delete`, `restore`, `export`, `domains`, and `nudge`; `mxtp settings artifacts
   on|off` flips the switch.
 - **MCP tools** (`/gateway/mixtape`, while on): `list_artifacts`, `read_artifact`,
@@ -128,8 +116,8 @@ Preconditions:
 
 - Isolated world launched (`control-mixtape launch --run-id artifacts-check`) and `control-mixtape doctor --run-id artifacts-check` passed.
 
-- **Confirm off-by-default screen.** Run `control-mixtape browser --run-id artifacts-check goto /artifacts` and `control-mixtape browser --run-id artifacts-check snapshot --aria --path artifacts/off.aria.txt`. `GET /artifacts` answers **`200`** rendering `artifacts_off.html` ("Artifacts are off"), NOT `404` (only `/artifacts/*` subroutes answer `404` while off).
-- **Full end-to-end Artifacts verification.** Run `cd e2e && npx playwright test journeys/artifacts/artifacts.spec.mjs` to exercise enabling in Settings, folder/zip publish, sandboxed preview CSP (`sandbox` without `allow-same-origin`), versions/promote, comments, password-protected share links, custom domains, and client machine mirror.
+- **Confirm off-by-default screen.** Run `control-mixtape browser --run-id artifacts-check goto /artifacts` and `control-mixtape browser --run-id artifacts-check snapshot --aria --path artifacts/off.aria.txt`. `GET /artifacts` answers **`200`** rendering `artifacts_off.html` ("Artifacts are off" with **Open Settings**), NOT `404` (only `/artifacts/*` subroutes answer `404` while off).
+- **Full end-to-end Artifacts verification.** Run `cd e2e && npx playwright test journeys/artifacts/artifacts.spec.mjs` to exercise enabling in Settings, single-HTML browser upload, CLI folder publish, `Export .zip`, sandboxed preview CSP (`sandbox` without `allow-same-origin`), versions/promote, comments, password-protected share links (`/s/<token>/~<grant>/`), custom domains, and client machine mirror.
 
 ## Journeys
 `e2e/journeys/artifacts/artifacts.spec.mjs`:
@@ -140,7 +128,8 @@ Screenshots of Settings toggle, `/artifacts`, sandboxed preview (phone/tablet/de
 
 ## Gaps
 - Real public DNS TXT propagation and Caddy on-demand TLS against external networks are mocked at the DNS/probe boundary in `artifacts.spec.mjs`.
+- Browser `.zip`/folder upload, `/artifacts/{slug}` **Upload new version** panel, signed-out `/artifacts` **Sign in to publish** CTA, and live UI public-listener enable/rebind/disable are currently verified in Rust router tests (`crates/mixtape-web/tests/suite/artifacts.rs`) rather than Playwright.
 
 ## Gotchas
 - Only the artifact viewer page adds `frame-src 'self'` to its CSP; `/a/<site>/*` must never include `allow-same-origin` in its sandbox CSP.
-- While Artifacts is off, `GET /artifacts` answers **`200`** (`artifacts_off.html`, with a button to enable it) while `/artifacts/*` subroutes and `/a/*` answer `404` without deleting stored versions on disk.
+- While Artifacts is off, `GET /artifacts` answers **`200`** (`artifacts_off.html`, linking to **Open Settings** `/settings#artifacts`) while `/artifacts/*` subroutes and `/a/*` answer `404` without deleting stored versions on disk.

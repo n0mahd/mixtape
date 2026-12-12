@@ -16,13 +16,16 @@ const DAEMON = path.join(import.meta.dirname, "daemon.mjs");
 
 const DOCTOR_SCREENS = [
   "/",
+  "/board",
   "/skills",
   "/instructions",
   "/memory",
   "/hooks",
   "/mcp",
   "/mcp/activity",
+  "/subagents",
   "/cookies",
+  "/artifacts",
   "/machines",
   "/settings",
   "/skills/updates",
@@ -115,6 +118,7 @@ function extractGlobalOpts(argv) {
   const rest = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--run-id") {
+      if (i + 1 >= argv.length) die("--run-id requires a value");
       runId = argv[++i];
     } else if (argv[i] === "--") {
       rest.push(...argv.slice(i));
@@ -139,6 +143,10 @@ function parseFlags(argv) {
       const key = a.slice(2);
       if (["exact", "wait-nav", "aria", "full-page", "clear", "no-build", "signed-out", "read-only"].includes(key)) {
         flags[key] = true;
+      } else if (key === "theme" && (i + 1 >= argv.length || argv[i + 1].startsWith("--"))) {
+        die("--theme requires a value (light, dark, or system)");
+      } else if (i + 1 >= argv.length) {
+        die(`--${key} requires a value`);
       } else {
         flags[key] = argv[++i];
       }
@@ -314,10 +322,31 @@ async function cmdDoctor(runId) {
 }
 
 async function cmdBrowser(runId, argv) {
-  const state = loadState(runId);
   const action = argv[0];
   if (!action) die("browser requires a subcommand: goto|click|fill|select|check|uncheck|wait|snapshot|screenshot|text|errors");
   const { flags, pos } = parseFlags(argv.slice(1));
+
+  if (action === "goto" && !pos[0]) {
+    die("browser goto requires a path or URL");
+  }
+  if (action === "screenshot") {
+    if (!flags.path) die("browser screenshot requires --path <file>");
+    if (flags.viewport !== undefined && !["desktop", "phone"].includes(flags.viewport)) {
+      die(`invalid --viewport "${flags.viewport}" (expected desktop or phone)`);
+    }
+    if (flags.theme !== undefined && !["light", "dark", "system"].includes(flags.theme)) {
+      die(`invalid --theme "${flags.theme}" (expected light, dark, or system)`);
+    }
+  }
+  if (
+    !["goto", "click", "fill", "select", "check", "uncheck", "wait", "snapshot", "screenshot", "text", "errors"].includes(
+      action,
+    )
+  ) {
+    die(`unknown browser subcommand "${action}"`);
+  }
+
+  const state = loadState(runId);
 
   const mapPath = (p) => {
     if (!p) return undefined;
@@ -326,7 +355,6 @@ async function cmdBrowser(runId, argv) {
 
   let res;
   if (action === "goto") {
-    if (!pos[0]) die("browser goto requires a path or URL");
     res = await controlCall(state, "/browser/goto", { target: pos[0] });
   } else if (action === "click") {
     res = await controlCall(state, "/browser/click", {
@@ -387,10 +415,10 @@ async function cmdBrowser(runId, argv) {
     }
     return;
   } else if (action === "screenshot") {
-    if (!flags.path) die("browser screenshot requires --path <file>");
     res = await controlCall(state, "/browser/screenshot", {
       path: mapPath(flags.path),
       viewport: flags.viewport,
+      theme: flags.theme,
       fullPage: flags["full-page"] !== undefined ? Boolean(flags["full-page"]) : true,
     });
   } else if (action === "text") {
@@ -399,8 +427,6 @@ async function cmdBrowser(runId, argv) {
     return;
   } else if (action === "errors") {
     res = await controlCall(state, "/browser/errors", { clear: Boolean(flags.clear) });
-  } else {
-    die(`unknown browser subcommand "${action}"`);
   }
   console.log(JSON.stringify(res, null, 2));
 }
@@ -616,6 +642,7 @@ Commands:
                                                      Start an isolated Mixtape world
   doctor                                             Verify instance health, auth gate, screens, build
   browser goto|click|fill|select|check|uncheck|wait|snapshot|screenshot|text|errors
+                                                     (screenshot supports --viewport desktop|phone --theme light|dark|system)
   ardia -- <ardia-browse-args...>                    Run \`ardia browse --port <port>\` against Ardia
   hub-cli -- <mxtp-hub-args...>                      Run mxtp hub subcommands in this world
   pair [machine] [--bare]                            Pair a fake client machine and run mxtp run

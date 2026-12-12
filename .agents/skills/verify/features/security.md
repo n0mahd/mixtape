@@ -7,8 +7,7 @@ says which attacker it plays. They assert through public interfaces only (HTTP, 
 mxtp, git remotes), never the hub's file layout: a compromised hub is played by
 intercepting `GET /api/release` at the test proxy (`interceptRelease`), and expiry is
 driven by a clock shim (`e2e/lib/clock-shim.c`, `restartHubWithClock`, `advanceClock`).
-Only the secrets journey looks at files on disk, because leaked files are its subject. Tests marked `test.fail()` carry a `bug` annotation and are expected to fail
-until the product changes.
+Only the secrets journey looks at files on disk, because leaked files are its subject. Every security spec currently passes (no active `test.fail()` entries remain).
 
 ## Routes
 - `GET /`
@@ -69,19 +68,24 @@ Threat table rows and the tests that prove them (all under `e2e/journeys/securit
 
 | Threat / promise | Proven by |
 |---|---|
-| Hub compromise: the hub can't sign | `updates.spec.mjs`: edited update bytes refused; update signed by a key the machine never enrolled refused (with a control signed by the owner's key, accepted); `send.spec.mjs`: a stolen session can't finish a send without the passkey, and an old owner assertion can't sign a new update. Background sync's delegation (`POST /delegation/start`, `POST /delegation/finish`, Pause via `POST /settings/sync/pause` or `POST /delegation/revoke`, `GET /delegation/status`; also signed by the sign-in tap) uses hybrid `Ed25519 + ML-DSA-87`, requires a passkey tap, ends everywhere with Pause's revocation epoch, and can never change the trusted passkeys or mxtp builds on any client (`crates/mixtape-verify/tests/suite/verify.rs`, `crates/mixtape-client/tests/suite/full_delegation.rs`, `crates/mixtape-client/tests/suite/delegation.rs`, `crates/mixtape-web/src/delegation.rs`); keystore startup automatically upgrades legacy X25519 files to hybrid `ML-KEM-768 + X25519` (`crates/mixtape-keystore/tests/suite/`) |
+| Hub compromise: the hub can't sign | `updates.spec.mjs`: edited update bytes refused; update signed by a key the machine never enrolled refused (with a control signed by the owner's key, accepted); `send.spec.mjs`: a stolen session can't finish a send without the passkey, and an old owner assertion can't sign a new update. Background sync's delegation (`POST /delegation/start`, `POST /delegation/finish`, Pause via `POST /settings/sync/pause` or `POST /delegation/revoke`, `GET /delegation/status`; also signed by the sign-in tap) uses hybrid `Ed25519 + ML-DSA-87`, requires a passkey tap, ends everywhere with Pause's revocation epoch, and can never change the trusted passkeys or mxtp builds on any client (`crates/mixtape-verify/tests/verify.rs`, `crates/mixtape-client/tests/suite/full_delegation.rs`, `crates/mixtape-client/tests/suite/delegation.rs`, `crates/mixtape-web/src/delegation.rs`); keystore startup automatically upgrades legacy X25519 files to hybrid `ML-KEM-768 + X25519` (`crates/mixtape-keystore/tests/{keystore,secret,vault}.rs`) |
+| Standalone `Access::PasskeyOnly`, rate limits & zero-leak 404 | `crates/mixtape-web/src/passkey_only_tests.rs` & `crates/mixtape-web/tests/suite/http.rs`: fail-closed redirect/401 across all browser/API routes ignoring spoofed `Tailscale-User-Login`/`X-Forwarded-User`, one-time setup link required for enrolment, unauthenticated `/auth/*` & `/setup/*` `429` rate limits + isolated `privileged_flows`, and fail-closed minimal HTML 404 without store reads (plain-text 404 on API/gateway/static/install/preview/OAuth paths) |
+| Passkey confirmation gates & verification window | `crates/mixtape-web/src/edit/tests/confirm.rs` & `crates/mixtape-web/src/auth.rs`: single-use session/action-bound grants (`POST /auth/confirm/start`, `POST /auth/confirm/finish`, `POST /auth/app/confirm/start`, `POST /auth/app/confirm/{id}`), lockable verification window (`POST /settings/passkey-window`, `POST /settings/passkey-lock`, `POST /settings/signout-everywhere`), `app_signin:*` always fresh tap |
 | Passkey enrolment | `enrolment.spec.mjs`: first-run window closes after 30m (`mxtp hub setup`), setup link expires after 15m; first run claimed once; enrol needs a session and its CSRF token once a passkey exists; setup link works once; RP/origin derivation verified by `origin_and_rp` |
 | Another tailnet device | `socket.spec.mjs` (no login, near-miss logins, stranger login, forged header replaced by the proxy, no first-run enrolment, socket 0600 in a 0700 folder); `sessions.spec.mjs`; `secrets.spec.mjs` (API tokens) |
 | A taken-over hub reaching machines over SSH | The hub runs no SSH: `distribute/cli.spec.mjs` (the old `/machines/pair/ssh` route answers 404, `mxtp hub add-machine` gone, nothing reaches ssh); installs over SSH run only from the owner's computer with `mxtp machines add` |
 | Poisoned content (skills, memory, hooks) | `paths.spec.mjs` (sanitised rendering, CSP stops a beacon, editor shows text; the content scanner's flag in Home's To review, on the skills and memory rows and each page, and on the check before sending; escaping hook flagged on the hub and never installed by mxtp); safe bounded file reads via `read_bounded_regular` (`crates/mixtape-fs/src/safe_path.rs`) and `BlockCursor` parser bounds |
 | False-positive scanner alert dismissal | Owner-only `POST /flags/dismiss` and `POST /flags/restore` (passkey session + CSRF + same-origin, never via MCP; SHA-256-pinned over all scanned files in `<state_dir>/flag-acks.json`, mode `0600`, symlink-refused; any edit to any file invalidates the digest and re-surfaces the alert; read-only `content-flag` surfacing in `list_review_items`): `crates/mixtape-web/tests/suite/flag_acks.rs` + `control-mixtape` Light/Dark desktop/phone visual proof |
-| Remote MCP OAuth 2.1 + PKCE (`S256`) | `crates/mixtape-web/src/mcp_oauth.rs` tests: mandatory PKCE `S256`, owner passkey consent on `GET`/`POST` `/oauth/authorize` with strictly validated `FormActionOrigin` CSP extension, SHA-256-only persisted tokens in `0600` `oauth-tokens.json`, atomic refresh-token rotation with whole-family replay revocation, and 1-click revoke in Settings → Connected apps |
+| Remote MCP OAuth 2.1 + PKCE (`S256`) | `crates/mixtape-web/tests/suite/mcp_oauth.rs` & `crates/mixtape-web/src/mcp_oauth.rs`: mandatory PKCE `S256`, owner passkey consent on `GET`/`POST` `/oauth/authorize` with strictly validated `FormActionOrigin` CSP extension, SHA-256-only persisted tokens in `0600` `oauth-tokens.json`, atomic refresh-token rotation with whole-family replay revocation, and 1-click revoke in Settings → Connected apps |
+| Live Work Board isolation & preview sandbox | `e2e/journeys/board.spec.mjs`, `crates/mixtape-web/tests/suite/board.rs` & `passkey_only_tests.rs`: ephemeral `<state_dir>/board/` (`0700`/`0600`, never git), collision-free `canonical_machine_id`, opt-in `remote_actions_enabled` (ignoring query params), `REV-135b` server-clock `finished_at` + per-machine lease isolation, unpair purge, fixed `?err=` allowlist, and opaque-origin `/board/preview/{machine_id}/{file}` sandbox CSP (`default-src 'none'`, zero `allow-same-origin`, `NoCompress`) |
+| Artifact preview sandbox & public isolation | `e2e/journeys/artifacts/artifacts.spec.mjs`, `crates/mixtape-web/tests/suite/artifacts.rs` & `passkey_only_tests.rs`: `/a/[~<grant>/]<slug>/…` & `/s/<token>/…` opaque-origin CSP without `allow-same-origin`, fetch-metadata + HMAC preview-grant fail-closed gate in `PasskeyOnly`, and isolated `public_router` stripping `Set-Cookie` |
+| Cookie Sync vault & zero-decryption discovery | `e2e/journeys/cookies/{cookies,discover}.spec.mjs`, `crates/mixtape-web/tests/suite/cookies.rs`, `crates/mixtape-client/src/cookies/discover.rs`: per-domain encrypted vault `<state>/cookies/vault/*.age`, values quarantined to `seal.rs`/`wire.rs`, hub host & `__Host-mixtape` hard-blocked, and read-only zero-decryption hostname discovery (refusing symlinks, never touching OS keychains, purged when Cookies off) |
 | Pure core boundary | `crates/mixtape-core/tests/suite/dependency_allowlist.rs` enforces that `mixtape-core` stays pure (no I/O, tokio, or axum) |
 | Secret leaks | `secrets.spec.mjs`: passkey private key, session cookie, CSRF token and used pairing code appear in no file of the world; each token only in its own 0600 machine file; hub state 0600/0700 |
 | Bad client writes | `updates.spec.mjs`: every refusal leaves the machine's files byte-identical; `paths.spec.mjs` |
 | Replay of an old release | `updates.spec.mjs`: update 1 after update 2 refused (no rollbacks); update 1 relabelled as 3 refused |
 | Tampering in transit, at the hub's tree endpoint or at GitHub | `updates.spec.mjs`: force-pushed main ignored (the hub serves the pinned tree; with its tree endpoint down, the remote's pinned commit is used); with the tree endpoint down, pinned commit pruned from the remote refused and another commit stored under the pinned id refused. A hub serving a wrong or unsafe tree is covered by `crates/mixtape-client/tests/suite/run.rs` (`a_tree_the_hub_changed_is_refused`, `a_hub_tree_with_an_escaping_symlink_is_refused`) and `crates/mixtape-web/src/distribute/tests/` (`the_hub_refuses_what_no_update_pins_and_wrong_auth`, `the_hub_refuses_unverified_releases_unsafe_trees_and_excess_concurrency`) |
-| Strict CSP, CSRF tokens, cookies & BREACH walls | `headers.spec.mjs`; `sessions.spec.mjs`; `crates/mixtape-web/src/compress.rs` & `crates/mixtape-web/tests/suite/wire.rs` (masked CSRF per response, `Sec-Fetch-Site` compression gate, `NoCompress` on secret/token/gateway/wake/OAuth routes; HTTPS uses `__Host-mixtape; Secure; HttpOnly; SameSite=Strict` + HSTS while `http://localhost` uses non-`Secure` `mixtape=; HttpOnly; SameSite=Strict` and omits HSTS) |
+| Strict CSP, CSRF tokens, cookies & BREACH walls | `headers.spec.mjs`; `sessions.spec.mjs`; `crates/mixtape-web/src/compress.rs` & `crates/mixtape-web/tests/suite/wire.rs` (masked CSRF per response, `Sec-Fetch-Site` compression gate, `NoCompress` on secret/token/gateway/wake/OAuth/`/ui/events`/`/api/cookies/sync`/`/preview/markdown`/`/mcp`/`/mcp/approve/`/`/mcp/connect/`/`/board/preview/`/artifact routes; HTTPS uses `__Host-mixtape; Secure; HttpOnly; SameSite=Strict` + HSTS while `http://localhost` uses non-`Secure` `mixtape=; HttpOnly; SameSite=Strict` and omits HSTS) |
 | Live parts of a page (filters, polled lists, parts loaded later) | `live-swap.spec.mjs`: a hostile skill description stays text after a live filter and its drawer; a swapped fragment's `<script>` and inline handler never run; a cross-origin `data-poll`, `data-live` or `data-load` asks the other origin nothing; Back reloads; without script the filters are plain GETs |
 | Signed-in pages kept in the browser by the installable app | `headers.spec.mjs`: `/sw.js` carries the headers, registers at scope `/`, serves no response itself (`fromServiceWorker()` false) and leaves CacheStorage empty after browsing signed in |
 | Sessions last 24 hours; passkey ceremonies 5 minutes; an unsigned Send 10 minutes | `expiry.spec.mjs`: a session survives a hub restart within 24 h and writes, then is refused (403, pages signed out) after 24 h and stays refused after another restart; a sign-in and an added passkey finished after 5 minutes are refused with a clear message, a Send signed after 10 minutes is refused and stores nothing; each has a just-inside-the-window control that works |
@@ -97,8 +101,7 @@ Threat table rows and the tests that prove them (all under `e2e/journeys/securit
 ## How to get to it (owner's view)
 - Send: any save, sent by background sync once the passkey was checked; while sync is
   paused, Settings → Updates → **Send update** (one passkey tap).
-- Pair: Machines → **Pair** shows `curl … | sh -s -- <code>`; the journeys run
-  `mxtp pair <hub> <code>` with that code.
+- Pair: Machines → **Add a machine** shows `curl … | sh -s -- <code>` in the Terminal drawer; the journeys run `mxtp pair <hub> <code>` with that code.
 - CLI token: Settings → CLI tokens → name → **Create token**; revoke with the bin icon.
 - Unpair: Machines → **Unpair** on a client row.
 - Problems: the front page's **To Review**; hooks show **Script missing**.
@@ -127,12 +130,11 @@ Threat table rows and the tests that prove them (all under `e2e/journeys/securit
   Machines page listing each machine's refusal reason, To Review listing skipped links
   and the escaping hook, the poisoned pages rendered inert, a stranger refused, the
   framed hub replaced by Chromium's error page.
-- Side effects asserted: mxtp's exit code and its "refused release N: …" line; a hash
+- Side effects asserted: mxtp's exit code and its `"refused update N: …"` line; a hash
   of every file in the machine's home before and after a refused run; the hub state
-  folder and each repo's HEAD before and after 128 refused writes; files under the world
+  folder and each repo's HEAD before and after 112 refused writes (`14 routes × 8 attempts`); files under the world
   root searched for each secret; file modes of the state folder and token files.
-- Annotations: `mxtp said` (substitution case), `mxtp` (paths), `frame url`, and
-  `bug` on expected failures.
+- Annotations: `mxtp said` (substitution case), `mxtp` (paths), `frame url`, and historical `bug` regression annotations.
 
 ## Paper only: green here doesn't mean covered
 
@@ -194,6 +196,6 @@ says why, so a green run isn't read as proof of them.
   clock); the hub is what refuses it.
 - `owner.goto("/settings#x")` while on `/settings` is a same-page jump with no reload, so
   the page shows stale content. Go to `/settings` instead.
-- Creating a CLI token answers 200 with Settings showing it "(shown once)", not a redirect.
+- Creating a CLI token via `POST /settings/tokens` returns a `303` redirect to `/settings#cli-tokens`, where the subsequent `GET /settings` renders the one-time token `(shown once)`.
 - Header values are trimmed by HTTP, so `"owner@github "` is the allowed login, not a
   near miss.
