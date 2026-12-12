@@ -1454,9 +1454,11 @@ async fn discovered_browser_domains_respect_feature_off_blocklist_and_allowlist_
             { "domain": "notion.so", "browsers": ["brave"] },
             { "domain": "github.com", "browsers": ["chrome"] },
             { "domain": "blocked.example", "browsers": ["chrome"] },
+            { "domain": " blocked.example ", "browsers": ["firefox"] },
             { "domain": "chase.com", "browsers": ["chrome"] },
             { "domain": "1password.com", "browsers": ["chrome"] },
             { "domain": HUB_HOST, "browsers": ["chrome"] },
+            { "domain": format!(" {HUB_HOST} "), "browsers": ["firefox"] },
         ],
     });
     let (status, _, body) = send(
@@ -1465,6 +1467,16 @@ async fn discovered_browser_domains_respect_feature_off_blocklist_and_allowlist_
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // Verify neither custom-blocked domains nor whitespace-padded hub_host nor sensitive
+    // domains were persisted to clients.json on ingress.
+    let clients_after_report = fs::read_to_string(hub.state.join("clients.json")).unwrap();
+    for forbidden in ["blocked.example", HUB_HOST, "chase.com", "1password.com"] {
+        assert!(
+            !clients_after_report.contains(forbidden),
+            "POST /api/report must drop {forbidden} before persisting clients.json: {clients_after_report}"
+        );
+    }
 
     // Signed-in owner sees "From your browsers" with linear.app & notion.so, 1-click Add button,
     // calm machine pill ("laptop") and browser badges, and NEVER blocked/sensitive/allowlisted domains.

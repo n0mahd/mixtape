@@ -391,6 +391,7 @@ const MAX_BINARYCOOKIES_BYTES: u64 = 32 << 20;
 /// Maximum pages / cookies walked in a Safari `.binarycookies` file.
 const MAX_BINARYCOOKIES_PAGES: usize = 4096;
 const MAX_BINARYCOOKIES_PER_PAGE: usize = 8192;
+const MAX_BINARYCOOKIES_TOTAL_RECORDS: usize = 32_768;
 
 /// Relative paths under `home` where macOS Safari keeps `Cookies.binarycookies`.
 const SAFARI_BINARYCOOKIES: &[&str] = &[
@@ -422,9 +423,10 @@ fn safari_binarycookies_domains(data: &[u8]) -> Vec<String> {
         .unwrap_or(0);
         page_sizes.push(sz);
     }
-    let mut out = Vec::new();
+    let mut out = BTreeSet::new();
+    let mut total_records = 0usize;
     let mut cursor = sizes_end;
-    for sz in page_sizes {
+    'pages: for sz in page_sizes {
         let Some(page_end) = cursor.checked_add(sz) else {
             break;
         };
@@ -445,6 +447,10 @@ fn safari_binarycookies_domains(data: &[u8]) -> Vec<String> {
             _ => continue,
         };
         for i in 0..n_cookies {
+            if total_records >= MAX_BINARYCOOKIES_TOTAL_RECORDS {
+                break 'pages;
+            }
+            total_records += 1;
             let off_pos = 8 + i * 4;
             let cookie_off = usize::try_from(u32::from_le_bytes(
                 page[off_pos..off_pos + 4].try_into().unwrap_or_default(),
@@ -475,12 +481,12 @@ fn safari_binarycookies_domains(data: &[u8]) -> Vec<String> {
                 && nul <= mixtape_core::cookies::MAX_DOMAIN + 1
                 && let Ok(host) = std::str::from_utf8(&rest[..nul])
             {
-                out.push(host.to_owned());
+                out.insert(host.to_owned());
             }
         }
         let _ = offsets_end;
     }
-    out
+    out.into_iter().collect()
 }
 
 /// Reads distinct raw hostnames from one SQLite cookie database without decrypting,
