@@ -43,6 +43,7 @@ fn overlay_core_stays_quickjs_safe_and_dom_free() {
         "export function computeBrandSlotLayout(",
         "export function computeHomeStageLayout(",
         "export function sortBoardNeeds(",
+        "export function isActivelySnoozed(",
         "export function groupBoardWork(",
         "export function isWorkstreamDone(",
         "export function formatRelativeTime(",
@@ -629,6 +630,105 @@ assert.deepEqual(
   appOnly.waitingOnYou.map((n) => n.id),
   ["need-board-md-app"],
 );
+
+// --- Active snooze defense-in-depth vs expired snooze wake-up ---
+assert.equal(core.isActivelySnoozed({ snoozed_until: "9999-12-31T23:59:59.000Z" }, nowMs), true);
+assert.equal(core.isActivelySnoozed({ snoozed_until: "2026-12-11T15:00:01Z" }, nowMs), true);
+assert.equal(core.isActivelySnoozed({ snoozed_until: "2026-12-11T15:00:00Z" }, nowMs), false);
+assert.equal(core.isActivelySnoozed({ snoozed_until: "2026-12-11T14:00:00Z" }, nowMs), false);
+assert.equal(core.isActivelySnoozed({ snoozed_until: "" }, nowMs), false);
+assert.equal(core.isActivelySnoozed({ snoozed_until: "not-a-date" }, nowMs), false);
+assert.equal(core.isActivelySnoozed({}, nowMs), false);
+
+const snoozeBoard = {
+  ...boardReport,
+  workstreams: [],
+  recent_done: [],
+  threads: [
+    {
+      thread_id: "t-snoozed-working",
+      project_id: "p-app",
+      title: "Snoozed Project — Coordinator",
+      status: "active",
+      unsettled: true,
+      snoozed_until: "9999-12-31T23:59:59.000Z",
+      updated_at: "2026-12-11T14:55:00Z",
+    },
+    {
+      thread_id: "t-snoozed-review",
+      project_id: "p-app",
+      title: "Snoozed open PR",
+      status: "completed",
+      snoozed_until: "2026-12-12T15:00:00Z",
+      updated_at: "2026-12-11T14:50:00Z",
+      pull_requests: [{ number: 88, state: "open", url: "https://github.com/owner/demo-app/pull/88" }],
+    },
+    {
+      thread_id: "t-snoozed-merged",
+      project_id: "p-app",
+      title: "Snoozed merged PR",
+      status: "idle",
+      unsettled: true,
+      snoozed_until: "2026-12-12T15:00:00Z",
+      updated_at: "2026-12-11T14:45:00Z",
+      pull_requests: [{ number: 89, state: "merged", url: "https://github.com/owner/demo-app/pull/89" }],
+    },
+    {
+      thread_id: "t-snoozed-done",
+      project_id: "p-app",
+      title: "Snoozed completed",
+      status: "completed",
+      snoozed_until: "2026-12-12T15:00:00Z",
+      updated_at: "2026-12-11T14:40:00Z",
+    },
+    {
+      thread_id: "t-expired-snooze",
+      project_id: "p-app",
+      title: "Expired snooze wakes up",
+      status: "completed",
+      unsettled: true,
+      snoozed_until: "2026-12-11T14:00:00Z",
+      updated_at: "2026-12-11T14:35:00Z",
+    },
+  ],
+  waiting_on_you: [
+    {
+      id: "need-snoozed",
+      machine_id: "workstation",
+      machine_name: "workstation",
+      project_title: "demo-app",
+      thread_id: "t-snoozed-working",
+      headline: "Should be hidden while snoozed",
+      kind: "assistant_question",
+      updated_at: "2026-12-11T14:55:00Z",
+      source_priority: 30,
+    },
+    {
+      id: "need-expired",
+      machine_id: "workstation",
+      machine_name: "workstation",
+      project_title: "demo-app",
+      thread_id: "t-expired-snooze",
+      headline: "Visible once snooze expires",
+      kind: "assistant_question",
+      updated_at: "2026-12-11T14:35:00Z",
+      source_priority: 30,
+    },
+  ],
+};
+const snoozeGrouped = core.groupBoardWork(snoozeBoard, { nowMs });
+assert.deepEqual(
+  snoozeGrouped.waitingOnYou.map((n) => n.id),
+  ["need-expired"],
+);
+assert.equal(snoozeGrouped.totalNeedsCount, 1);
+assert.deepEqual(
+  snoozeGrouped.groups.working.map((w) => w.threadId),
+  ["t-expired-snooze"],
+);
+assert.equal(snoozeGrouped.groups.readyForReview.length, 0);
+assert.equal(snoozeGrouped.groups.mergedAwaitingDeploy.length, 0);
+assert.equal(snoozeGrouped.groups.done.length, 0);
 
 console.log("ALL_BOARD_UI_VM_TESTS_PASSED");
 "##;

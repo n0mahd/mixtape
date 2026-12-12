@@ -1,5 +1,7 @@
 //! Pure, deterministic assistant-turn question classifier and "Needs you" priority ordering.
 
+use std::cmp::Ordering;
+
 use serde::{Deserialize, Serialize};
 
 use super::board_md::{advance_fence, collapse_spaces, extract_inline_choices};
@@ -53,17 +55,225 @@ pub struct AssistantQuestion {
     pub choices: Vec<String>,
 }
 
+/// Formats a Unix epoch timestamp (seconds since `1970-01-01T00:00:00Z`) as an RFC 3339 /
+/// ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.000Z`).
+#[must_use]
+pub fn unix_secs_to_iso8601(secs: u64) -> String {
+    // Howard Hinnant's `civil_from_days`, for days since 1970-01-01.
+    let z = i64::try_from(secs / 86_400).unwrap_or(i64::MAX / 2) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem / 60) % 60;
+    let ss = rem % 60;
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.000Z")
+}
+
+/// Returns `true` when a T3 thread is settled according to T3 Code's exact precedence rules:
+/// - `settledOverride == "settled"` -> always settled
+/// - `settledOverride == "unsettled"` -> never settled
+/// - Otherwise: settled iff `settledAt` is non-empty AND there is no strictly newer `unsettledAt`.
+#[must_use]
+pub fn is_thread_settled(
+    settled_override: Option<&str>,
+    settled_at: Option<&str>,
+    unsettled_at: Option<&str>,
+) -> bool {
+    let override_val = trim_non_empty(settled_override);
+    if override_val == Some("settled") {
+        return true;
+    }
+    if override_val == Some("unsettled") {
+        return false;
+    }
+    let Some(sa) = trim_non_empty(settled_at) else {
+        return false;
+    };
+    let Some(ua) = trim_non_empty(unsettled_at) else {
+        return true;
+    };
+    compare_iso_timestamps(ua, sa) != Ordering::Greater
+}
+
+/// Returns `true` when a T3 thread is explicitly marked unsettled (not settled AND either
+/// `settledOverride == "unsettled"` or `unsettledAt` is present and newer than `settledAt`).
+#[must_use]
+pub fn is_thread_unsettled(
+    settled_override: Option<&str>,
+    settled_at: Option<&str>,
+    unsettled_at: Option<&str>,
+) -> bool {
+    if is_thread_settled(settled_override, settled_at, unsettled_at) {
+        return false;
+    }
+    if trim_non_empty(settled_override) == Some("unsettled") {
+        return true;
+    }
+    let Some(ua) = trim_non_empty(unsettled_at) else {
+        return false;
+    };
+    match trim_non_empty(settled_at) {
+        None => true,
+        Some(sa) => compare_iso_timestamps(ua, sa) == Ordering::Greater,
+    }
+}
+
+/// Returns `true` when a thread has a valid future snooze timestamp (`snoozed_until > now_iso`).
+///
+/// Expired snoozes (`snoozed_until <= now_iso`), empty values, and malformed timestamps return
+/// `false` so expired snoozes wake up cleanly.
+#[must_use]
+pub fn is_actively_snoozed(snoozed_until: Option<&str>, now_iso: &str) -> bool {
+    let Some(snooze) = trim_non_empty(snoozed_until) else {
+        return false;
+    };
+    let Some(snooze_ns) = parse_iso8601_utc_nanos(snooze) else {
+        return false;
+    };
+    parse_iso8601_utc_nanos(now_iso.trim())
+        .map_or_else(|| snooze > now_iso.trim(), |now_ns| snooze_ns > now_ns)
+}
+
+fn trim_non_empty(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn compare_iso_timestamps(a: &str, b: &str) -> Ordering {
+    match (parse_iso8601_utc_nanos(a), parse_iso8601_utc_nanos(b)) {
+        (Some(na), Some(nb)) => na.cmp(&nb),
+        _ => a.trim().cmp(b.trim()),
+    }
+}
+
+/// Parses an RFC 3339 / ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) into
+/// UTC nanoseconds since the Unix epoch.
+fn parse_iso8601_utc_nanos(raw: &str) -> Option<i128> {
+    let s = raw.trim();
+    if !s.is_ascii() || s.len() < 20 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year = parse_ascii_i64(&b[0..4])?;
+    let month = parse_ascii_i64(&b[5..7])?;
+    let day = parse_ascii_i64(&b[8..10])?;
+    let hour = parse_ascii_i64(&b[11..13])?;
+    let minute = parse_ascii_i64(&b[14..16])?;
+    let raw_second = parse_ascii_i64(&b[17..19])?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&raw_second)
+    {
+        return None;
+    }
+    let second = raw_second.min(59);
+
+    let mut idx = 19usize;
+    let mut frac_ns: i64 = 0;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let frac_start = idx;
+        let mut scale: i64 = 100_000_000;
+        while let Some(&ch) = b.get(idx) {
+            if !ch.is_ascii_digit() {
+                break;
+            }
+            if scale > 0 {
+                frac_ns += i64::from(ch - b'0') * scale;
+                scale /= 10;
+            }
+            idx += 1;
+        }
+        if idx == frac_start {
+            return None;
+        }
+    }
+
+    let offset_secs: i64 = match &b[idx..] {
+        b"Z" | b"z" => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] | [sign @ (b'+' | b'-'), h1, h2, m1, m2] => {
+            let oh = parse_ascii_i64(&[*h1, *h2])?;
+            let om = parse_ascii_i64(&[*m1, *m2])?;
+            if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+                return None;
+            }
+            let mag = oh * 3600 + om * 60;
+            if *sign == b'-' { -mag } else { mag }
+        }
+        _ => return None,
+    };
+
+    let days = days_from_civil(year, month, day);
+    let total_secs = days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs;
+    Some(i128::from(total_secs) * 1_000_000_000 + i128::from(frac_ns))
+}
+
+fn parse_ascii_i64(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val: i64 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + i64::from(b - b'0');
+    }
+    Some(val)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 /// Returns `true` when a thread is eligible for assistant-turn question classification:
-/// latest run is [`ThreadStatus::Completed`], `unsettled == true`, and not snoozed.
+/// latest run is [`ThreadStatus::Completed`], `unsettled == true`, and not actively snoozed.
 #[must_use]
 pub fn thread_is_question_candidate(
     status: ThreadStatus,
     unsettled: bool,
     snoozed_until: Option<&str>,
+    now_iso: &str,
 ) -> bool {
-    status == ThreadStatus::Completed
-        && unsettled
-        && snoozed_until.is_none_or(|s| s.trim().is_empty())
+    status == ThreadStatus::Completed && unsettled && !is_actively_snoozed(snoozed_until, now_iso)
 }
 
 /// Priority rank for sorting "Needs you" items (higher value = higher urgency):
@@ -509,31 +719,159 @@ mod tests {
 
     #[test]
     fn question_candidate_checks_status_unsettled_and_snooze() {
+        let now = "2026-12-12T12:00:00.000Z";
         assert!(thread_is_question_candidate(
             ThreadStatus::Completed,
             true,
-            None
+            None,
+            now,
         ));
         assert!(thread_is_question_candidate(
             ThreadStatus::Completed,
             true,
-            Some("   ")
+            Some("   "),
+            now,
+        ));
+        // Expired snooze is eligible again.
+        assert!(thread_is_question_candidate(
+            ThreadStatus::Completed,
+            true,
+            Some("2026-12-12T00:00:00Z"),
+            now,
+        ));
+        // Exact boundary (snoozed_until == now) is expired and eligible.
+        assert!(thread_is_question_candidate(
+            ThreadStatus::Completed,
+            true,
+            Some("2026-12-12T12:00:00Z"),
+            now,
+        ));
+        // Active future snooze (including far-future indefinite snooze) is suppressed.
+        assert!(!thread_is_question_candidate(
+            ThreadStatus::Completed,
+            true,
+            Some("2026-12-12T12:00:00.500Z"),
+            now,
+        ));
+        assert!(!thread_is_question_candidate(
+            ThreadStatus::Completed,
+            true,
+            Some("9999-12-31T23:59:59.000Z"),
+            now,
         ));
         assert!(!thread_is_question_candidate(
             ThreadStatus::Active,
             true,
-            None
+            None,
+            now,
         ));
         assert!(!thread_is_question_candidate(
             ThreadStatus::Completed,
             false,
+            None,
+            now,
+        ));
+    }
+
+    #[test]
+    fn settled_and_unsettled_semantics_match_t3_code() {
+        // Explicit settled override always wins, even with newer unsettledAt.
+        assert!(is_thread_settled(
+            Some("settled"),
+            Some("2026-12-10T00:00:00Z"),
+            Some("2026-12-12T00:00:00Z"),
+        ));
+        assert!(!is_thread_unsettled(
+            Some("settled"),
+            Some("2026-12-10T00:00:00Z"),
+            Some("2026-12-12T00:00:00Z"),
+        ));
+
+        // Explicit unsettled override always wins, even with old/new settledAt.
+        assert!(!is_thread_settled(
+            Some("unsettled"),
+            Some("2026-12-12T12:00:00Z"),
+            None,
+        ));
+        assert!(is_thread_unsettled(
+            Some("unsettled"),
+            Some("2026-12-12T12:00:00Z"),
+            None,
+        ));
+
+        // Auto-settled: settledAt present with no unsettledAt, or settledAt >= unsettledAt.
+        assert!(is_thread_settled(
+            None,
+            Some("2026-12-12T10:00:00.000Z"),
             None
         ));
-        assert!(!thread_is_question_candidate(
-            ThreadStatus::Completed,
-            true,
-            Some("2026-12-12T00:00:00Z")
+        assert!(!is_thread_unsettled(
+            None,
+            Some("2026-12-12T10:00:00.000Z"),
+            None,
         ));
+        assert!(is_thread_settled(
+            None,
+            Some("2026-12-12T10:00:00.500Z"),
+            Some("2026-12-12T10:00:00Z"),
+        ));
+        assert!(is_thread_settled(
+            None,
+            Some("2026-12-12T10:00:00.000Z"),
+            Some("2026-12-12T10:00:00Z"),
+        ));
+        assert!(!is_thread_unsettled(
+            None,
+            Some("2026-12-12T10:00:00.500Z"),
+            Some("2026-12-12T10:00:00Z"),
+        ));
+
+        // Re-unsettled: unsettledAt > settledAt (handles optional fractional seconds & offsets).
+        assert!(!is_thread_settled(
+            None,
+            Some("2026-12-12T10:00:00Z"),
+            Some("2026-12-12T10:00:00.500Z"),
+        ));
+        assert!(is_thread_unsettled(
+            None,
+            Some("2026-12-12T10:00:00Z"),
+            Some("2026-12-12T10:00:00.500Z"),
+        ));
+        assert!(!is_thread_settled(
+            None,
+            Some("2026-12-12T10:00:00Z"),
+            Some("2026-12-12T06:00:00-05:00"), // 11:00:00Z > 10:00:00Z
+        ));
+
+        // Brand-new thread with all three NULL is NOT settled (and not explicitly unsettled).
+        assert!(!is_thread_settled(None, None, None));
+        assert!(!is_thread_unsettled(None, None, None));
+
+        // UnsettledAt without settledAt is NOT settled and IS unsettled.
+        assert!(!is_thread_settled(None, None, Some("2026-12-12T10:00:00Z")));
+        assert!(is_thread_unsettled(
+            None,
+            None,
+            Some("2026-12-12T10:00:00Z")
+        ));
+    }
+
+    #[test]
+    fn snooze_comparison_and_unix_iso_round_trip() {
+        assert_eq!(unix_secs_to_iso8601(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            unix_secs_to_iso8601(1_797_076_800),
+            "2026-12-12T12:00:00.000Z"
+        );
+        let now = "2026-12-12T12:00:00.000Z";
+        assert!(is_actively_snoozed(Some("9999-12-31T23:59:59.000Z"), now));
+        assert!(is_actively_snoozed(Some("2026-12-12T12:00:00.001Z"), now));
+        assert!(is_actively_snoozed(Some("2026-12-12T08:00:00-05:00"), now)); // 13:00Z > 12:00Z
+        assert!(!is_actively_snoozed(Some("2026-12-12T12:00:00Z"), now));
+        assert!(!is_actively_snoozed(Some("2026-12-12T11:59:59.999Z"), now));
+        assert!(!is_actively_snoozed(Some("not-a-timestamp"), now));
+        assert!(!is_actively_snoozed(Some("   "), now));
+        assert!(!is_actively_snoozed(None, now));
     }
 
     #[test]

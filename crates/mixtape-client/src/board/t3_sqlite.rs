@@ -73,6 +73,7 @@ pub struct RawThread {
     pub root_thread_id: Option<String>,
     pub relationship: Option<String>,
     pub settled_override: Option<String>,
+    pub settled_at: Option<String>,
     pub unsettled_at: Option<String>,
     pub snoozed_until: Option<String>,
     pub pull_requests_json: Option<String>,
@@ -324,23 +325,95 @@ fn build_snapshot_sql(tables: &BTreeSet<String>, proj_cols: &BTreeSet<String>) -
         append_thread_queries(&mut sql, tables);
     }
     if tables.contains("workflow_waits") {
-        append_workflow_queries(&mut sql, tables.contains("workflow_runs"));
+        append_workflow_queries(
+            &mut sql,
+            tables.contains("workflow_runs"),
+            tables.contains("orchestration_v2_projection_threads"),
+        );
     }
 
     sql
 }
 
+/// Shared SQLite predicate matching T3 Code's exact `settled` semantics on `payload_json`.
+///
+/// Excludes threads with `settledOverride = 'settled'` or a non-empty `settledAt` unless
+/// `settledOverride = 'unsettled'` or `unsettledAt > settledAt`. Normalizes ISO-8601 values
+/// with `strftime('%Y-%m-%dT%H:%M:%fZ', ...)` so timestamps with/without fractional seconds
+/// or timezone offsets compare accurately.
+const SQL_THREAD_NOT_SETTLED: &str = "\
+  AND COALESCE(json_extract(payload_json, '$.settledOverride'), '') != 'settled' \
+  AND (\
+    json_extract(payload_json, '$.settledOverride') = 'unsettled' \
+    OR NULLIF(trim(COALESCE(json_extract(payload_json, '$.settledAt'), '')), '') IS NULL \
+    OR (\
+      NULLIF(trim(COALESCE(json_extract(payload_json, '$.unsettledAt'), '')), '') IS NOT NULL \
+      AND COALESCE(\
+        strftime('%Y-%m-%dT%H:%M:%fZ', json_extract(payload_json, '$.unsettledAt')), \
+        trim(json_extract(payload_json, '$.unsettledAt'))\
+      ) > COALESCE(\
+        strftime('%Y-%m-%dT%H:%M:%fZ', json_extract(payload_json, '$.settledAt')), \
+        trim(json_extract(payload_json, '$.settledAt'))\
+      )\
+    )\
+  )";
+
+fn sql_thread_not_settled(payload_col: &str) -> String {
+    SQL_THREAD_NOT_SETTLED.replace("payload_json", payload_col)
+}
+
+fn sql_thread_not_actively_snoozed(payload_col: &str) -> String {
+    format!(
+        "COALESCE(\
+          strftime('%Y-%m-%dT%H:%M:%fZ', NULLIF(trim(COALESCE(json_extract({payload_col}, '$.snoozedUntil'), '')), '')), \
+          ''\
+        ) <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
+    )
+}
+
+fn sql_thread_explicitly_unsettled(payload_col: &str) -> String {
+    format!(
+        "(\
+          json_extract({payload_col}, '$.settledOverride') = 'unsettled' \
+          OR (\
+            NULLIF(trim(COALESCE(json_extract({payload_col}, '$.unsettledAt'), '')), '') IS NOT NULL \
+            AND (\
+              NULLIF(trim(COALESCE(json_extract({payload_col}, '$.settledAt'), '')), '') IS NULL \
+              OR COALESCE(\
+                strftime('%Y-%m-%dT%H:%M:%fZ', json_extract({payload_col}, '$.unsettledAt')), \
+                trim(json_extract({payload_col}, '$.unsettledAt'))\
+              ) > COALESCE(\
+                strftime('%Y-%m-%dT%H:%M:%fZ', json_extract({payload_col}, '$.settledAt')), \
+                trim(json_extract({payload_col}, '$.settledAt'))\
+              )\
+            )\
+          )\
+        )"
+    )
+}
+
+fn sql_active_thread_where() -> String {
+    let not_snoozed = sql_thread_not_actively_snoozed("payload_json");
+    format!(
+        "deleted_at IS NULL \
+         AND archived_at IS NULL \
+         AND instr(thread_id, '%') = 0 \
+         AND (NOT json_valid(payload_json) OR (\
+           json_extract(payload_json, '$.deletedAt') IS NULL \
+           AND json_extract(payload_json, '$.archivedAt') IS NULL \
+           {SQL_THREAD_NOT_SETTLED} \
+           AND {not_snoozed}\
+         ))"
+    )
+}
+
 fn append_thread_queries(sql: &mut String, tables: &BTreeSet<String>) {
+    let active_where = sql_active_thread_where();
     let active_cte = format!(
         "WITH active_threads AS (\
            SELECT thread_id \
            FROM orchestration_v2_projection_threads \
-           WHERE deleted_at IS NULL \
-             AND archived_at IS NULL \
-             AND (NOT json_valid(payload_json) OR (\
-               json_extract(payload_json, '$.deletedAt') IS NULL \
-               AND json_extract(payload_json, '$.archivedAt') IS NULL\
-             )) \
+           WHERE {active_where} \
            ORDER BY updated_at DESC \
            LIMIT {MAX_THREADS}\
          ) "
@@ -355,16 +428,12 @@ fn append_thread_queries(sql: &mut String, tables: &BTreeSet<String>) {
            CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.rootThreadId') END AS root_thread_id, \
            CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.relationshipToParent') END AS relationship, \
            CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END AS settled_override, \
+           CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END AS settled_at, \
            CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.unsettledAt') END AS unsettled_at, \
            CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.snoozedUntil') END AS snoozed_until, \
            CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.pullRequests') END AS pull_requests_json \
          FROM orchestration_v2_projection_threads \
-         WHERE deleted_at IS NULL \
-           AND archived_at IS NULL \
-           AND (NOT json_valid(payload_json) OR (\
-             json_extract(payload_json, '$.deletedAt') IS NULL \
-             AND json_extract(payload_json, '$.archivedAt') IS NULL\
-           )) \
+         WHERE {active_where} \
          ORDER BY updated_at DESC \
          LIMIT {MAX_THREADS};"
     );
@@ -447,17 +516,17 @@ fn append_assistant_message_query(sql: &mut String, has_runs: bool) {
         ""
     };
 
+    let active_where = sql_active_thread_where();
+    let not_settled_t = sql_thread_not_settled("t.payload_json");
+    let explicitly_unsettled_t = sql_thread_explicitly_unsettled("t.payload_json");
+    let not_snoozed_t = sql_thread_not_actively_snoozed("t.payload_json");
+
     let _ = writeln!(
         sql,
         "WITH active_threads AS (\
            SELECT thread_id, updated_at, payload_json \
            FROM orchestration_v2_projection_threads \
-           WHERE deleted_at IS NULL \
-             AND archived_at IS NULL \
-             AND (NOT json_valid(payload_json) OR (\
-               json_extract(payload_json, '$.deletedAt') IS NULL \
-               AND json_extract(payload_json, '$.archivedAt') IS NULL\
-             )) \
+           WHERE {active_where} \
            ORDER BY updated_at DESC \
            LIMIT {MAX_THREADS}\
          ), \
@@ -465,12 +534,9 @@ fn append_assistant_message_query(sql: &mut String, has_runs: bool) {
            SELECT t.thread_id \
            FROM active_threads t \
            WHERE json_valid(t.payload_json) \
-             AND COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') != 'settled' \
-             AND (\
-               json_extract(t.payload_json, '$.settledOverride') = 'unsettled' \
-               OR NULLIF(trim(COALESCE(json_extract(t.payload_json, '$.unsettledAt'), '')), '') IS NOT NULL\
-             ) \
-             AND NULLIF(trim(COALESCE(json_extract(t.payload_json, '$.snoozedUntil'), '')), '') IS NULL\
+             {not_settled_t} \
+             AND {explicitly_unsettled_t} \
+             AND {not_snoozed_t}\
              {not_running_clause} \
            ORDER BY t.updated_at DESC \
            LIMIT {MAX_QUESTION_CANDIDATE_THREADS}\
@@ -526,24 +592,17 @@ fn append_turn_item_queries(sql: &mut String, active_cte: &str) {
 }
 
 fn build_html_render_sql() -> String {
+    let active_where = sql_active_thread_where();
+    let explicitly_unsettled = sql_thread_explicitly_unsettled("payload_json");
     format!(
         "WITH active_threads AS (\
            SELECT thread_id, updated_at, \
              CASE \
-               WHEN json_valid(payload_json) AND json_extract(payload_json, '$.settledOverride') = 'settled' THEN 0 \
-               WHEN json_valid(payload_json) AND (\
-                 json_extract(payload_json, '$.settledOverride') = 'unsettled' \
-                 OR NULLIF(trim(COALESCE(json_extract(payload_json, '$.unsettledAt'), '')), '') IS NOT NULL\
-               ) THEN 1 \
+               WHEN json_valid(payload_json) AND {explicitly_unsettled} THEN 1 \
                ELSE 0 \
              END AS is_unsettled \
            FROM orchestration_v2_projection_threads \
-           WHERE deleted_at IS NULL \
-             AND archived_at IS NULL \
-             AND (NOT json_valid(payload_json) OR (\
-               json_extract(payload_json, '$.deletedAt') IS NULL \
-               AND json_extract(payload_json, '$.archivedAt') IS NULL\
-             )) \
+           WHERE {active_where} \
            ORDER BY updated_at DESC \
            LIMIT {MAX_THREADS}\
          ), \
@@ -568,8 +627,42 @@ fn build_html_render_sql() -> String {
     )
 }
 
-fn append_workflow_queries(sql: &mut String, has_runs: bool) {
-    if has_runs {
+fn append_workflow_queries(sql: &mut String, has_runs: bool, has_threads: bool) {
+    if has_runs && has_threads {
+        let not_settled_t = sql_thread_not_settled("t.payload_json");
+        let not_snoozed_t = sql_thread_not_actively_snoozed("t.payload_json");
+        let _ = writeln!(
+            sql,
+            "SELECT 'workflow_wait' AS _k, \
+               w.run_id, w.name AS wait_name, w.workflow, w.opened_at, w.deadline, \
+               substr(COALESCE(w.request_json, ''), 1, 8192) AS request_json, \
+               r.title AS run_title, r.status AS run_status, r.detail AS run_detail, \
+               r.subject_key, substr(COALESCE(r.input_json, ''), 1, 4096) AS input_json \
+             FROM workflow_waits w \
+             LEFT JOIN workflow_runs r ON r.run_id = w.run_id \
+             LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = COALESCE(\
+               CASE WHEN json_valid(r.input_json) THEN NULLIF(trim(COALESCE(json_extract(r.input_json, '$.threadId'), '')), '') END, \
+               CASE WHEN json_valid(r.input_json) THEN NULLIF(trim(COALESCE(json_extract(r.input_json, '$.thread_id'), '')), '') END, \
+               NULLIF(trim(COALESCE(r.subject_key, '')), '')\
+             ) \
+             WHERE w.signalled_at IS NULL \
+               AND (\
+                 t.thread_id IS NULL \
+                 OR (\
+                   t.deleted_at IS NULL \
+                   AND t.archived_at IS NULL \
+                   AND (NOT json_valid(t.payload_json) OR (\
+                     json_extract(t.payload_json, '$.deletedAt') IS NULL \
+                     AND json_extract(t.payload_json, '$.archivedAt') IS NULL \
+                     {not_settled_t} \
+                     AND {not_snoozed_t}\
+                   ))\
+                 )\
+               ) \
+             ORDER BY w.opened_at DESC \
+             LIMIT 64;"
+        );
+    } else if has_runs {
         sql.push_str(
             "SELECT 'workflow_wait' AS _k, \
                w.run_id, w.name AS wait_name, w.workflow, w.opened_at, w.deadline, \
@@ -832,6 +925,7 @@ fn push_thread_row(row: &Value, out: &mut Vec<RawThread>) {
             root_thread_id: non_empty_str_field(row, "root_thread_id"),
             relationship: non_empty_str_field(row, "relationship"),
             settled_override: non_empty_str_field(row, "settled_override"),
+            settled_at: non_empty_str_field(row, "settled_at"),
             unsettled_at: non_empty_str_field(row, "unsettled_at"),
             snoozed_until: non_empty_str_field(row, "snoozed_until"),
             pull_requests_json: non_empty_str_field(row, "pull_requests_json"),

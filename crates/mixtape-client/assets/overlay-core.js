@@ -1051,10 +1051,30 @@ function primaryPrOf(prs, fallbackNumber = null, fallbackUrl = null) {
   return null;
 }
 
-function inferThreadPhase(thread) {
-  const status = String((thread && thread.status) || "idle").toLowerCase();
+/**
+ * Returns `true` when a thread (or raw timestamp string) has an active future snooze
+ * (`snoozed_until > nowMs`). Expired snoozes, empty strings, and invalid dates return `false`.
+ */
+export function isActivelySnoozed(thread, nowMs = Date.now()) {
+  const raw =
+    thread && typeof thread === "object"
+      ? thread.snoozed_until
+      : typeof thread === "string"
+        ? thread
+        : null;
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const ts = Date.parse(trimmed);
+  return Number.isFinite(ts) && ts > nowMs;
+}
+
+function inferThreadPhase(thread, nowMs = Date.now()) {
+  if (!thread || typeof thread !== "object") return null;
+  if (isActivelySnoozed(thread, nowMs)) return null;
+  const status = String(thread.status || "idle").toLowerCase();
   if (status === "archived") return null;
-  const prs = Array.isArray(thread && thread.pull_requests) ? thread.pull_requests : [];
+  const prs = Array.isArray(thread.pull_requests) ? thread.pull_requests : [];
   const hasMergedPr = prs.some((p) => p && p.state === "merged");
   const hasOpenPr = prs.some((p) => p && p.state === "open");
   if (hasMergedPr && (thread.unsettled || status !== "completed")) {
@@ -1081,7 +1101,7 @@ function inferThreadPhase(thread) {
  * Groups work cleanly by phase while strictly honoring `Merged != Done`:
  * `merged_awaiting_deploy` is ALWAYS placed in `groups.mergedAwaitingDeploy`, never `groups.done`.
  */
-export function groupBoardWork(board, { projectFilter = "all" } = {}) {
+export function groupBoardWork(board, { projectFilter = "all", nowMs = Date.now() } = {}) {
   const safe = board && typeof board === "object" ? board : {};
   const filterKey = normalizeFilterKey(projectFilter || "all");
   const envId = typeof safe.environment_id === "string" ? safe.environment_id : "";
@@ -1098,8 +1118,14 @@ export function groupBoardWork(board, { projectFilter = "all" } = {}) {
 
   const threads = Array.isArray(safe.threads) ? safe.threads : [];
   const threadById = new Map();
+  const snoozedThreadIds = new Set();
   for (const t of threads) {
-    if (t && t.thread_id) threadById.set(t.thread_id, t);
+    if (t && t.thread_id) {
+      threadById.set(t.thread_id, t);
+      if (isActivelySnoozed(t, nowMs)) {
+        snoozedThreadIds.add(t.thread_id);
+      }
+    }
   }
 
   const selectedProj =
@@ -1109,7 +1135,9 @@ export function groupBoardWork(board, { projectFilter = "all" } = {}) {
   const selectedProjTitleKey = selectedProj ? normalizeFilterKey(selectedProj.title) : "";
   const selectedProjRepoKey = selectedProj ? normalizeFilterKey(selectedProj.repo_name) : "";
 
-  const allNeeds = sortBoardNeeds(safe.waiting_on_you);
+  const allNeeds = sortBoardNeeds(safe.waiting_on_you).filter(
+    (n) => !(n && n.thread_id && snoozedThreadIds.has(n.thread_id)),
+  );
   const waitingOnYou =
     filterKey === "all"
       ? allNeeds
@@ -1195,6 +1223,7 @@ export function groupBoardWork(board, { projectFilter = "all" } = {}) {
 
   for (const t of threads) {
     if (!t || !t.thread_id || claimedThreadIds.has(t.thread_id)) continue;
+    if (isActivelySnoozed(t, nowMs)) continue;
     // Roll up child subagent threads into their parent unless they failed or need attention.
     if (
       t.parent_thread_id &&
@@ -1212,7 +1241,7 @@ export function groupBoardWork(board, { projectFilter = "all" } = {}) {
     };
     if (!projectMatchesFilter(proj, filterKey)) continue;
 
-    const phase = inferThreadPhase(t);
+    const phase = inferThreadPhase(t, nowMs);
     if (!phase) continue;
 
     const pr = primaryPrOf(t.pull_requests);

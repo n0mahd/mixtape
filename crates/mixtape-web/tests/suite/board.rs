@@ -15,8 +15,8 @@ use axum::http::{Request, StatusCode, header};
 use mixtape_core::board::{
     BOARD_SCHEMA_VERSION, BlockerKind, BoardAction, BoardActionEnqueueRequest,
     BoardActionEnqueueResponse, BoardActionResult, BoardAdminSnapshot, BoardDoneItem,
-    BoardNeedItem, BoardPreviewRef, BoardProject, BoardReportResponse, BoardWorkstream,
-    MachineBoardReport, PreviewKind, WorkstreamPhase,
+    BoardNeedItem, BoardPreviewRef, BoardProject, BoardReportResponse, BoardThread,
+    BoardWorkstream, MachineBoardReport, PreviewKind, ThreadStatus, WorkstreamPhase,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -593,4 +593,104 @@ async fn board_err_query_uses_fixed_allowlist_ignores_remote_actions_query_and_a
         .await;
     assert_eq!(pa.text(), String::from_utf8_lossy(html_a));
     assert_eq!(pb.text(), String::from_utf8_lossy(html_b));
+}
+
+#[tokio::test]
+async fn board_page_hides_actively_snoozed_threads_and_shows_expired_snoozes() {
+    let h = hub();
+    let report = MachineBoardReport {
+        schema_version: BOARD_SCHEMA_VERSION,
+        machine_id: "laptop".into(),
+        machine_name: "laptop".into(),
+        collected_at: 1_700_000_200,
+        remote_actions_enabled: false,
+        projects: vec![BoardProject {
+            project_id: "p-snooze".into(),
+            title: "demo-app".into(),
+            repo_name: "demo-app".into(),
+            has_board_md: false,
+        }],
+        threads: vec![
+            BoardThread {
+                thread_id: "t-snoozed-forever".into(),
+                project_id: "p-snooze".into(),
+                title: "Indefinitely Snoozed Coordinator".into(),
+                status: ThreadStatus::Active,
+                unsettled: true,
+                snoozed_until: Some("9999-12-31T23:59:59.000Z".into()),
+                updated_at: "2026-12-11T12:00:00Z".into(),
+                ..BoardThread::default()
+            },
+            BoardThread {
+                thread_id: "t-snoozed-expired".into(),
+                project_id: "p-snooze".into(),
+                title: "Expired Snooze Thread".into(),
+                status: ThreadStatus::Active,
+                unsettled: true,
+                snoozed_until: Some("2020-01-01T00:00:00.000Z".into()),
+                updated_at: "2026-12-11T12:05:00Z".into(),
+                ..BoardThread::default()
+            },
+        ],
+        waiting_on_you: vec![
+            BoardNeedItem {
+                id: "need-snoozed-hub".into(),
+                machine_id: "laptop".into(),
+                machine_name: "laptop".into(),
+                project_title: "demo-app".into(),
+                thread_id: "t-snoozed-forever".into(),
+                environment_id: None,
+                headline: "Hidden Snoozed Need".into(),
+                context_snippet: String::new(),
+                kind: BlockerKind::AssistantQuestion,
+                choices: Vec::new(),
+                can_reply_via_cli: true,
+                workflow_run_id: None,
+                workflow_wait_name: None,
+                previews: Vec::new(),
+                updated_at: "2026-12-11T12:00:00Z".into(),
+                source_priority: 30,
+            },
+            BoardNeedItem {
+                id: "need-expired-hub".into(),
+                machine_id: "laptop".into(),
+                machine_name: "laptop".into(),
+                project_title: "demo-app".into(),
+                thread_id: "t-snoozed-expired".into(),
+                environment_id: None,
+                headline: "Visible Expired Snooze Need".into(),
+                context_snippet: String::new(),
+                kind: BlockerKind::AssistantQuestion,
+                choices: Vec::new(),
+                can_reply_via_cli: true,
+                workflow_run_id: None,
+                workflow_wait_name: None,
+                previews: Vec::new(),
+                updated_at: "2026-12-11T12:05:00Z".into(),
+                source_priority: 30,
+            },
+        ],
+        ..MachineBoardReport::default()
+    };
+
+    let post = h
+        .inner
+        .send(
+            Request::post("/api/board/report")
+                .header("tailscale-user-login", LOGIN)
+                .header(header::AUTHORIZATION, format!("Bearer {}", h.laptop_token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&report).unwrap()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(post.status, StatusCode::OK);
+
+    let page = h.inner.get("/board").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let html = page.text();
+    assert!(!html.contains("Indefinitely Snoozed Coordinator"), "{html}");
+    assert!(!html.contains("Hidden Snoozed Need"), "{html}");
+    assert!(html.contains("Expired Snooze Thread"), "{html}");
+    assert!(html.contains("Visible Expired Snooze Need"), "{html}");
 }
