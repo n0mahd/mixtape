@@ -1198,7 +1198,7 @@ fn skills_with_machine(
     let mut found: BTreeMap<PathBuf, OutsideSkill> = BTreeMap::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     for layout in mixtape_harness::layouts() {
-        let present = ctx.sources.home.join(layout.marker).exists();
+        let present = crate::harness::is_present(&ctx.sources.home, layout);
         for d in layout.skill_dirs {
             let dir = ctx.sources.home.join(d);
             for (name, path) in list_dir(&dir) {
@@ -1276,7 +1276,7 @@ fn defs(ctx: &Ctx, out: &mut Outside) {
         .collect();
     let mut found: BTreeMap<(DefKind, PathBuf), OutsideDef> = BTreeMap::new();
     for layout in mixtape_harness::layouts() {
-        let present = ctx.sources.home.join(layout.marker).exists();
+        let present = crate::harness::is_present(&ctx.sources.home, layout);
         for kind in DefKind::ALL {
             let dirs = match kind {
                 DefKind::Command => layout.command_dirs,
@@ -1844,6 +1844,39 @@ fn hooks(ctx: &Ctx, catalog: &Catalog, harnesses: &[HarnessView], out: &mut Outs
             &mut taken,
             out,
         );
+    }
+
+    // T3 Code isolated Antigravity profiles (`<hash>/config/hooks.json`, read-only,
+    // symlink-refusing so symlinks to `~/.gemini/config/hooks.json` or elsewhere are skipped).
+    for config_dir in crate::harness::t3_antigravity_config_dirs(&ctx.sources.home) {
+        let profile_hooks = config_dir.join("hooks.json");
+        if crate::harness::symlink_points_to_global(
+            &ctx.sources.home,
+            &profile_hooks,
+            ".gemini/config/hooks.json",
+        ) {
+            continue;
+        }
+        let canon_hooks = profile_hooks
+            .strip_prefix(&ctx.sources.home)
+            .map_or_else(|_| profile_hooks.clone(), |rel| ctx.home.join(rel));
+        let found = crate::harness::read_hook_file_bounded(
+            &ctx.home,
+            HarnessKind::Antigravity,
+            &canon_hooks,
+        );
+        if !found.is_empty() {
+            let config = ctx.shown(&profile_hooks);
+            push_outside_hooks(
+                ctx,
+                catalog,
+                HarnessKind::Antigravity,
+                &config,
+                &found,
+                &mut taken,
+                out,
+            );
+        }
     }
 
     // Registered project repos' Claude Code and Codex hook configs (read-only, symlink-refusing).

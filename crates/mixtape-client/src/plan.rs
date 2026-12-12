@@ -72,6 +72,9 @@ pub enum Action {
         /// What the write does to Mixtape's MCP entries, named for a dry run ("adds notes;
         /// removes cua"). Empty when there is nothing to name.
         detail: String,
+        /// Explicit file permissions when set (e.g. `Some(0o600)` for newly created private
+        /// T3 Antigravity profile hook configs); `None` preserves existing mode or umask default.
+        mode: Option<u32>,
     },
     /// Removes an empty folder Mixtape made (its MCP plugin for Claude Code).
     RemoveDir {
@@ -427,7 +430,7 @@ pub fn hook_file(kind: HarnessKind, config: &Path) -> PathBuf {
 pub fn present(home: &Path) -> Vec<&'static Layout> {
     layouts()
         .iter()
-        .filter(|l| !l.kind.is_host() && home.join(l.marker).exists())
+        .filter(|l| !l.kind.is_host() && mixtape_fs::is_present(home, l))
         .collect()
 }
 
@@ -437,7 +440,7 @@ fn present_mcp(home: &Path) -> Vec<&'static Layout> {
     layouts()
         .iter()
         .filter(|l| {
-            mixtape_harness::mcp::mcp_config(l.kind).is_some() && home.join(l.marker).exists()
+            mixtape_harness::mcp::mcp_config(l.kind).is_some() && mixtape_fs::is_present(home, l)
         })
         .collect()
 }
@@ -692,6 +695,74 @@ fn harness_files(
                 steps.push(agents_md_step(choice));
             }
             edit_config(plan, home, &file, &steps);
+        }
+        if layout.kind == HarnessKind::Antigravity {
+            plan_t3_antigravity_profiles(plan, home, desired, store_text.as_deref(), managed);
+        }
+    }
+}
+
+/// Reconciles `<hash>/config/AGENTS.md` and `<hash>/config/hooks.json` for every T3 Code
+/// isolated Antigravity profile under `~/.t3/userdata/providers/antigravity/<64-hex>/config/`.
+///
+/// Strictly refuses symlinked ancestor directories and never touches root `<hash>/AGENTS.md`
+/// (which T3 deletes if `~/.gemini/AGENTS.md` is missing) or any private profile state
+/// (`antigravity-acp/`, `usage-home/`, `t3-runtime-modes.json`, `config.json`, `projects/`).
+fn plan_t3_antigravity_profiles(
+    plan: &mut Plan,
+    home: &Path,
+    desired: &Desired,
+    store_text: Option<&str>,
+    managed: &[PathBuf],
+) {
+    let opted_out = !desired.placements_invalid
+        && desired
+            .placements
+            .instruction_global_off(HarnessKind::Antigravity);
+    for config_dir in mixtape_fs::t3_antigravity_config_dirs(home) {
+        if !mixtape_fs::verify_t3_antigravity_config_dir(home, &config_dir) {
+            continue;
+        }
+        // `<hash>/config/AGENTS.md` (never `<hash>/AGENTS.md`).
+        if let (Some(store), Some(text)) = (&desired.instructions, store_text) {
+            let profile_agents = config_dir.join("AGENTS.md");
+            if opted_out {
+                remove_instruction(
+                    plan,
+                    home,
+                    HarnessKind::Antigravity,
+                    &profile_agents,
+                    store,
+                    managed,
+                );
+            } else {
+                let linked_to_global_store = mixtape_fs::symlink_points_to_global(
+                    home,
+                    &profile_agents,
+                    ".gemini/config/AGENTS.md",
+                ) && fs::canonicalize(&profile_agents)
+                    .is_ok_and(|c| fs::canonicalize(store).is_ok_and(|s| c == s));
+                if !linked_to_global_store {
+                    instruction(
+                        plan,
+                        home,
+                        HarnessKind::Antigravity,
+                        &profile_agents,
+                        (store, text),
+                        managed,
+                    );
+                }
+            }
+        }
+        // `<hash>/config/hooks.json` (0600 on creation to match Antigravity's private config files).
+        let profile_hooks = config_dir.join("hooks.json");
+        if !mixtape_fs::symlink_points_to_global(home, &profile_hooks, ".gemini/config/hooks.json")
+        {
+            let wanted = desired.hooks_for(HarnessKind::Antigravity);
+            let steps: Vec<Step> = hook_step(HarnessKind::Antigravity, wanted)
+                .into_iter()
+                .collect();
+            edit_config_with_mode(plan, home, &profile_hooks, &steps, Some(0o600));
         }
     }
 }
@@ -1486,6 +1557,17 @@ fn why(changed: &[&str]) -> &'static str {
 /// Runs `steps` in order over one config file's bytes and plans a single write (or
 /// removal) with the result, so formats sharing a file never undo each other.
 pub(crate) fn edit_config(plan: &mut Plan, home: &Path, config: &Path, steps: &[Step]) {
+    edit_config_with_mode(plan, home, config, steps, None);
+}
+
+/// [`edit_config`], setting `create_mode` on [`Action::WriteFile`] when creating a new file.
+pub(crate) fn edit_config_with_mode(
+    plan: &mut Plan,
+    home: &Path,
+    config: &Path,
+    steps: &[Step],
+    create_mode: Option<u32>,
+) {
     if steps.is_empty() {
         return;
     }
@@ -1562,6 +1644,7 @@ pub(crate) fn edit_config(plan: &mut Plan, home: &Path, config: &Path, steps: &[
     match (bytes, current) {
         (Some(bytes), was) => {
             plan.ensure_dir(config.parent().unwrap_or(home));
+            let mode = if was.is_none() { create_mode } else { None };
             plan.actions.push(Action::WriteFile {
                 path: config.to_path_buf(),
                 was,
@@ -1571,6 +1654,7 @@ pub(crate) fn edit_config(plan: &mut Plan, home: &Path, config: &Path, steps: &[
                 reformats,
                 replaces,
                 detail: details.join("; "),
+                mode,
             });
         }
         (None, Some(was)) => plan.actions.push(Action::RemoveFile {
@@ -1624,6 +1708,7 @@ mod tests {
                 reformats: true,
                 replaces: Vec::new(),
                 detail: String::new(),
+                mode: None,
             }],
             "one write, with both formats' entries and the owner's"
         );

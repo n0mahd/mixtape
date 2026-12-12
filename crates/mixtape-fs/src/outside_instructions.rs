@@ -119,53 +119,95 @@ pub fn scan_for_machine(
         let Some(home_spec) = readers_of(layout.kind).and_then(|r| r.home) else {
             continue;
         };
-        if !home.join(layout.marker).exists() {
+        if !crate::harness::is_present(home, layout) {
             continue;
         }
-        let target = home.join(home_spec.shared);
-        let Ok(meta) = fs::symlink_metadata(&target) else {
-            continue;
-        };
-        let shown = display_home(home, home_spec.shared);
-        let key = Keep::key(KeepKind::Instruction, &shown);
-        let kept = match machine {
-            Some(m) => keep.keeps_remote(KeepKind::Instruction, m, &shown),
-            None => keep.keeps(KeepKind::Instruction, &shown),
-        };
-        let file_name = Path::new(home_spec.shared)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("AGENTS.md")
-            .to_owned();
+        let mut candidates = vec![(
+            home.join(home_spec.shared),
+            display_home(home, home_spec.shared),
+        )];
+        if layout.kind == HarnessKind::Antigravity {
+            for config_dir in crate::harness::t3_antigravity_config_dirs(home) {
+                let profile_agents = config_dir.join("AGENTS.md");
+                if crate::harness::symlink_points_to_global(
+                    home,
+                    &profile_agents,
+                    ".gemini/config/AGENTS.md",
+                ) {
+                    continue;
+                }
+                let shown = profile_agents.strip_prefix(home).map_or_else(
+                    |_| profile_agents.display().to_string(),
+                    |rel| format!("~/{}", rel.display()),
+                );
+                candidates.push((profile_agents, shown));
+            }
+        }
 
-        // A symlink pointing at Global is already managed by Mixtape. Any other symlink is
-        // skipped rather than followed.
-        if meta.file_type().is_symlink() {
-            if is_global(&target, &globals) {
+        for (target, shown) in candidates {
+            let Ok(meta) = fs::symlink_metadata(&target) else {
+                continue;
+            };
+            let key = Keep::key(KeepKind::Instruction, &shown);
+            let kept = match machine {
+                Some(m) => keep.keeps_remote(KeepKind::Instruction, m, &shown),
+                None => keep.keeps(KeepKind::Instruction, &shown),
+            };
+            let file_name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("AGENTS.md")
+                .to_owned();
+
+            // A symlink pointing at Global is already managed by Mixtape. Any other symlink is
+            // skipped rather than followed.
+            if meta.file_type().is_symlink() {
+                if is_global(&target, &globals) {
+                    continue;
+                }
                 continue;
             }
-            continue;
-        }
-        if !meta.is_file() {
-            continue;
-        }
+            if !meta.is_file() {
+                continue;
+            }
 
-        // Unconditionally refuse ancestor symlinks before reading.
-        let read_res = match check_no_symlinks_along(home, &target, false) {
-            Ok(true) => read_bounded_regular(&target, MAX_BYTES),
-            Ok(false) => continue,
-            Err(e) => Err(e),
-        };
-        let raw_bytes = match read_res {
-            Ok(b) => b,
-            Err(e) => {
-                let reason = if e.kind() == std::io::ErrorKind::FileTooLarge {
-                    "It is larger than 1 MB".to_owned()
-                } else if e.to_string().contains("symlink") {
-                    "It sits behind a symlink; Mixtape only reads regular files".to_owned()
-                } else {
-                    "It couldn't be read safely".to_owned()
-                };
+            // Unconditionally refuse ancestor symlinks before reading.
+            let read_res = match check_no_symlinks_along(home, &target, false) {
+                Ok(true) => read_bounded_regular(&target, MAX_BYTES),
+                Ok(false) => continue,
+                Err(e) => Err(e),
+            };
+            let raw_bytes = match read_res {
+                Ok(b) => b,
+                Err(e) => {
+                    let reason = if e.kind() == std::io::ErrorKind::FileTooLarge {
+                        "It is larger than 1 MB".to_owned()
+                    } else if e.to_string().contains("symlink") {
+                        "It sits behind a symlink; Mixtape only reads regular files".to_owned()
+                    } else {
+                        "It couldn't be read safely".to_owned()
+                    };
+                    out.push(OutsideInstruction {
+                        key,
+                        kind: layout.kind,
+                        shown,
+                        home: home.to_path_buf(),
+                        path: target,
+                        file_name,
+                        imports_global: false,
+                        own_text: None,
+                        lines: 0,
+                        bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+                        already_in_global: false,
+                        kept,
+                        has_secret: false,
+                        blocked: Some(reason),
+                    });
+                    continue;
+                }
+            };
+
+            let Ok(text) = String::from_utf8(raw_bytes) else {
                 out.push(OutsideInstruction {
                     key,
                     kind: layout.kind,
@@ -180,13 +222,34 @@ pub fn scan_for_machine(
                     already_in_global: false,
                     kept,
                     has_secret: false,
-                    blocked: Some(reason),
+                    blocked: Some("It isn't valid UTF-8 text".to_owned()),
                 });
                 continue;
-            }
-        };
+            };
 
-        let Ok(text) = String::from_utf8(raw_bytes) else {
+            let dir = target.parent().unwrap_or(home);
+            let import_of_global =
+                |l: &str| imports_path(l, dir, home).is_some_and(|p| is_global(&p, &globals));
+            let imports_global = text.lines().any(import_of_global);
+            let own = if imports_global {
+                without_global_imports(&text, dir, home, &globals)
+            } else {
+                text
+            };
+            if own.trim().is_empty() {
+                // Pure import of Global (or empty file): nothing outside Mixtape.
+                continue;
+            }
+            let lines = own.lines().count();
+            let bytes = own.len();
+            let already_in_global =
+                !global_text.is_empty() && contained(&own, &global_text, |_| false);
+            let has_secret = secret_line(&own).is_some();
+            let (own_text, blocked) = if has_secret {
+                (None, Some(SECRET_BLOCKED.to_owned()))
+            } else {
+                (Some(own), None)
+            };
             out.push(OutsideInstruction {
                 key,
                 kind: layout.kind,
@@ -194,56 +257,16 @@ pub fn scan_for_machine(
                 home: home.to_path_buf(),
                 path: target,
                 file_name,
-                imports_global: false,
-                own_text: None,
-                lines: 0,
-                bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
-                already_in_global: false,
+                imports_global,
+                own_text,
+                lines,
+                bytes,
+                already_in_global,
                 kept,
-                has_secret: false,
-                blocked: Some("It isn't valid UTF-8 text".to_owned()),
+                has_secret,
+                blocked,
             });
-            continue;
-        };
-
-        let dir = target.parent().unwrap_or(home);
-        let import_of_global =
-            |l: &str| imports_path(l, dir, home).is_some_and(|p| is_global(&p, &globals));
-        let imports_global = text.lines().any(import_of_global);
-        let own = if imports_global {
-            without_global_imports(&text, dir, home, &globals)
-        } else {
-            text
-        };
-        if own.trim().is_empty() {
-            // Pure import of Global (or empty file): nothing outside Mixtape.
-            continue;
         }
-        let lines = own.lines().count();
-        let bytes = own.len();
-        let already_in_global = !global_text.is_empty() && contained(&own, &global_text, |_| false);
-        let has_secret = secret_line(&own).is_some();
-        let (own_text, blocked) = if has_secret {
-            (None, Some(SECRET_BLOCKED.to_owned()))
-        } else {
-            (Some(own), None)
-        };
-        out.push(OutsideInstruction {
-            key,
-            kind: layout.kind,
-            shown,
-            home: home.to_path_buf(),
-            path: target,
-            file_name,
-            imports_global,
-            own_text,
-            lines,
-            bytes,
-            already_in_global,
-            kept,
-            has_secret,
-            blocked,
-        });
     }
 
     out
@@ -408,6 +431,69 @@ mod tests {
                 .find(|o| o.kind == HarnessKind::Codex)
                 .unwrap()
                 .kept
+        );
+    }
+
+    #[test]
+    fn scans_t3_antigravity_profile_instructions_and_skips_global_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let knowledge = tmp.path().join("knowledge");
+        fs::create_dir_all(&knowledge).unwrap();
+        fs::write(knowledge.join("AGENTS.md"), "# Global\n").unwrap();
+
+        // T3-only Antigravity install (NO `~/.gemini/config` initially).
+        let hash_a = "a".repeat(64);
+        let hash_b = "b".repeat(64);
+        let cfg_a = home
+            .join(crate::harness::T3_ANTIGRAVITY_PROVIDERS_REL)
+            .join(&hash_a)
+            .join("config");
+        let cfg_b = home
+            .join(crate::harness::T3_ANTIGRAVITY_PROVIDERS_REL)
+            .join(&hash_b)
+            .join("config");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+
+        // Profile A has its own user-authored AGENTS.md; profile B links to Global.
+        fs::write(cfg_a.join("AGENTS.md"), "# Profile A rules\n").unwrap();
+        symlink(knowledge.join("AGENTS.md"), cfg_b.join("AGENTS.md")).unwrap();
+
+        let found = scan(&home, &knowledge, &Keep::default());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].kind, HarnessKind::Antigravity);
+        assert!(
+            found[0]
+                .shown
+                .ends_with(&format!("{hash_a}/config/AGENTS.md")),
+            "{}",
+            found[0].shown
+        );
+        assert_eq!(found[0].own_text.as_deref(), Some("# Profile A rules\n"));
+
+        // If profile B instead symlinks to `~/.gemini/config/AGENTS.md`, no duplicate entry.
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        fs::write(home.join(".gemini/config/AGENTS.md"), "# Standalone AG\n").unwrap();
+        fs::remove_file(cfg_b.join("AGENTS.md")).unwrap();
+        symlink(
+            home.join(".gemini/config/AGENTS.md"),
+            cfg_b.join("AGENTS.md"),
+        )
+        .unwrap();
+
+        let found2 = scan(&home, &knowledge, &Keep::default());
+        let ag_shown: Vec<&str> = found2
+            .iter()
+            .filter(|o| o.kind == HarnessKind::Antigravity)
+            .map(|o| o.shown.as_str())
+            .collect();
+        assert_eq!(
+            ag_shown,
+            vec![
+                "~/.gemini/config/AGENTS.md".to_owned(),
+                format!("~/.t3/userdata/providers/antigravity/{hash_a}/config/AGENTS.md"),
+            ]
         );
     }
 }

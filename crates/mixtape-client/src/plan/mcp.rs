@@ -254,9 +254,37 @@ pub(super) fn plan(
                 leave.insert(mixtape_core::catalog::mcp::UNIFIED_GATEWAY_ENTRY.to_owned());
                 leave.extend(desired.gateway.iter().map(|s| s.name.to_string()));
             }
-            let (step, p) = harness_step(plan, home, kind, &path, entries, &leave);
+            let (step, p) = harness_step(plan, home, kind, &path, entries.clone(), &leave);
             steps.insert(path, step);
             pending.push(p);
+
+            if kind == HarnessKind::Antigravity {
+                for config_dir in mixtape_fs::t3_antigravity_config_dirs(home) {
+                    if !mixtape_fs::verify_t3_antigravity_config_dir(home, &config_dir) {
+                        continue;
+                    }
+                    let profile_mcp = config_dir.join("mcp_config.json");
+                    if mixtape_fs::symlink_points_to_global(
+                        home,
+                        &profile_mcp,
+                        ".gemini/config/mcp_config.json",
+                    ) {
+                        continue;
+                    }
+                    // Only reconcile `<hash>/config/mcp_config.json` when it already exists
+                    // (regular file, or foreign symlink so `edit_config` emits the standard
+                    // conflict). When absent, leave it absent so T3 Code's
+                    // `linkAntigravityUserConfig` can symlink it to `~/.gemini/config/mcp_config.json`
+                    // on next launch.
+                    if fs::symlink_metadata(&profile_mcp).is_err() {
+                        continue;
+                    }
+                    let (p_step, p_pending) =
+                        harness_step(plan, home, kind, &profile_mcp, entries.clone(), &leave);
+                    steps.insert(profile_mcp, p_step);
+                    pending.push(p_pending);
+                }
+            }
         }
     }
     (steps, pending)
@@ -387,6 +415,7 @@ pub(super) fn finish(plan: &mut Plan, home: &Path, pending: Vec<Pending>) {
                 reformats: false,
                 replaces: Vec::new(),
                 detail: String::new(),
+                mode: None,
             });
         }
     }
@@ -513,6 +542,7 @@ fn claude(plan: &mut Plan, home: &Path, entries: &[McpEntry]) {
                         reformats: false,
                         replaces: Vec::new(),
                         detail,
+                        mode: None,
                     });
                 }
             }

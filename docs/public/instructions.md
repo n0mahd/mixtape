@@ -16,7 +16,7 @@ Your global instructions live at `<knowledge>/AGENTS.md`. On every paired machin
 | **Codex** | Symlinks `~/.codex/AGENTS.md` |
 | **OpenCode** | Symlinks `~/.config/opencode/AGENTS.md` |
 | **Pi** | Symlinks `~/.pi/agent/AGENTS.md` |
-| **Antigravity** | Symlinks `~/.gemini/config/AGENTS.md` |
+| **Antigravity** | Symlinks `~/.gemini/config/AGENTS.md` (and `<profile>/config/AGENTS.md` for T3 Code isolated Antigravity profiles) |
 | **Amp** | Symlinks `~/.config/amp/AGENTS.md` and `~/.config/AGENTS.md` |
 | **Muse** | Symlinks `~/.config/muse/AGENTS.md` |
 | **Grok Build** | Symlinks `~/.grok/AGENTS.md` |

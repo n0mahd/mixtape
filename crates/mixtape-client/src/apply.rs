@@ -60,7 +60,54 @@ fn remove_empty_dir(path: &Path) -> io::Result<()> {
     fs::remove_dir(path)
 }
 
-fn step(action: &Action, keeper: &Keeper, kept: &mut Vec<(PathBuf, PathBuf)>) -> io::Result<()> {
+/// Defense-in-depth guard for T3 Code isolated Antigravity profile paths: refuses any
+/// write, link, or removal inside `.t3/userdata/providers/antigravity` if any ancestor is
+/// a symlink or if the target is outside `<64-hex>/config/{hooks.json,AGENTS.md,mcp_config.json}`.
+fn verify_t3_antigravity_target(home: &Path, action: &Action) -> io::Result<()> {
+    let (Action::CreateLink { path, .. }
+    | Action::ReplaceLink { path, .. }
+    | Action::RemoveLink { path, .. }
+    | Action::WriteFile { path, .. }
+    | Action::RemoveFile { path, .. }
+    | Action::WriteInstruction { path, .. }
+    | Action::FileToLink { path, .. }
+    | Action::LinkToFile { path, .. }) = action
+    else {
+        return Ok(());
+    };
+    let providers_rel = mixtape_fs::T3_ANTIGRAVITY_PROVIDERS_REL;
+    let in_providers = path.starts_with(home.join(providers_rel))
+        || fs::canonicalize(home).is_ok_and(|ch| path.starts_with(ch.join(providers_rel)));
+    if !in_providers {
+        return Ok(());
+    }
+    let parent = path.parent().unwrap_or(home);
+    if !mixtape_fs::verify_t3_antigravity_config_dir(home, parent) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to modify T3 Antigravity profile path behind a symlink or outside config/",
+        ));
+    }
+    let allowed = matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("hooks.json" | "AGENTS.md" | "mcp_config.json")
+    );
+    if !allowed {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to modify private T3 Antigravity profile file",
+        ));
+    }
+    Ok(())
+}
+
+fn step(
+    action: &Action,
+    home: &Path,
+    keeper: &Keeper,
+    kept: &mut Vec<(PathBuf, PathBuf)>,
+) -> io::Result<()> {
+    verify_t3_antigravity_target(home, action)?;
     let changed = || io::Error::other("it changed since the plan was made");
     match action {
         Action::CreateDir(dir) => fs::create_dir_all(dir),
@@ -85,8 +132,9 @@ fn step(action: &Action, keeper: &Keeper, kept: &mut Vec<(PathBuf, PathBuf)>) ->
             was,
             bytes,
             keep,
+            mode,
             ..
-        } => write_planned(path, (was.as_deref(), bytes), *keep, None, (keeper, kept)),
+        } => write_planned(path, (was.as_deref(), bytes), *keep, *mode, (keeper, kept)),
         // Mixtape's own rendered copies: read-only, so an agent that saves through the link
         // fails rather than editing what the next run would replace.
         Action::Render {
@@ -365,7 +413,7 @@ fn read_small(path: &Path) -> io::Result<String> {
 pub fn apply<'a>(plan: &'a Plan, home: &Path, keeper: &Keeper) -> Applied<'a> {
     let mut applied = Applied::default();
     for action in &plan.actions {
-        match step(action, keeper, &mut applied.kept) {
+        match step(action, home, keeper, &mut applied.kept) {
             Ok(()) => applied.done.push(action),
             Err(e) => applied.failed.push(format!(
                 "couldn't {}: {e}",

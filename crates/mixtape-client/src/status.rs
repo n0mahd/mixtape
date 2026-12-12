@@ -20,7 +20,7 @@ use crate::themes::{self, ThemeEnv};
 pub fn detect_agents(home: &Path) -> Vec<DetectedAgent> {
     let mut found: Vec<DetectedAgent> = mixtape_harness::layouts()
         .iter()
-        .filter(|l| home.join(l.marker).exists())
+        .filter(|l| mixtape_fs::is_present(home, l))
         .map(|l| DetectedAgent {
             id: l.kind.id().to_owned(),
             name: l.kind.display_name().to_owned(),

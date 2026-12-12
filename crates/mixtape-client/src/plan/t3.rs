@@ -70,6 +70,7 @@ fn plain_write(path: PathBuf, was: Option<Vec<u8>>, bytes: Vec<u8>, why: &'stati
         reformats: false,
         replaces: Vec::new(),
         detail: String::new(),
+        mode: None,
     }
 }
 

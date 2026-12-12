@@ -343,6 +343,7 @@ fn rebase_write(action: Action, from: &Path, to: &Path) -> Option<Action> {
             reformats,
             replaces,
             detail,
+            mode,
         } => {
             let (path, bytes) = (m(&path), moved_bytes(&bytes, from, to));
             (!holds(&path, &bytes)).then_some(Action::WriteFile {
@@ -354,6 +355,7 @@ fn rebase_write(action: Action, from: &Path, to: &Path) -> Option<Action> {
                 reformats,
                 replaces,
                 detail,
+                mode,
             })
         }
         Action::WriteInstruction {
