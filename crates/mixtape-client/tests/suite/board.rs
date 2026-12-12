@@ -375,12 +375,12 @@ fn collector_extracts_threads_subagents_and_verified_previews() {
     cfg.t3_userdata_dir = fx.userdata.clone();
     let report = collect_machine_board(&cfg).unwrap();
 
-    assert_eq!(report.threads.len(), 4);
+    assert_eq!(report.threads.len(), 3);
     assert!(
         report
             .threads
             .iter()
-            .all(|t| t.thread_id != "thread-archived")
+            .all(|t| t.thread_id != "thread-archived" && t.thread_id != "thread-settled")
     );
 
     let coord = report
@@ -460,13 +460,19 @@ fn collector_extracts_blockers_soft_questions_workflow_waits_and_priority_order(
     assert_eq!(soft_q.blockers[0].kind, BlockerKind::AssistantQuestion);
     assert_eq!(soft_q.blockers[0].choices, vec!["Compact", "Comfortable"]);
 
-    let settled = report
-        .threads
-        .iter()
-        .find(|t| t.thread_id == "thread-settled")
-        .expect("settled thread");
-    assert_eq!(settled.status, ThreadStatus::Completed);
-    assert_eq!(settled.blockers.len(), 0);
+    // Settled thread is completely excluded from both `threads` and `waiting_on_you`.
+    assert!(
+        report
+            .threads
+            .iter()
+            .all(|t| t.thread_id != "thread-settled")
+    );
+    assert!(
+        report
+            .waiting_on_you
+            .iter()
+            .all(|n| n.thread_id != "thread-settled")
+    );
 
     let kinds: Vec<BlockerKind> = report.waiting_on_you.iter().map(|n| n.kind).collect();
     assert_eq!(
@@ -769,28 +775,36 @@ fn allowlisted_t3_action_runner_rejects_flag_injection_sanitizes_and_times_out()
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn collector_tolerates_html_render_timeout_bounds_tails_and_handles_uppercase_secret_kind() {
     let fx = BoardFixture::create();
     let sqlite3 = find_sqlite3_binary().expect("sqlite3 CLI must be installed");
     let db_path = fx.userdata.join("statev2.sqlite");
 
-    // Add an uppercase `SECRET` runtime request and long (>10 KiB) assistant messages on both
-    // a question-candidate thread and a settled (non-question) thread.
+    // Add an uppercase `SECRET` runtime request, a non-question active completed thread, and
+    // long (>10 KiB) assistant messages on both a question-candidate thread and a non-question
+    // thread.
     let long_prefix = "Earlier build log line completed cleanly. ".repeat(300);
     let soft_long_text = format!(
         "{long_prefix}\n\nShould we roll out the new preview grants now?\n[choices: Ship | Hold]"
     );
-    let settled_long_text =
-        format!("{long_prefix}\n\nFinal clean summary paragraph for the settled thread.");
+    let summary_long_text =
+        format!("{long_prefix}\n\nFinal clean summary paragraph for the active thread.");
     let secret_canary = format!("{}{}", "sk-proj-", "supersecretcanary1234567890abcdef");
     let extra_sql = format!(
         "INSERT INTO orchestration_v2_projection_runtime_requests VALUES \
            ('rr-upper-secret', 'thread-coord', 'n1', NULL, 'SECRET', 'pending', '2026-12-11T12:29:30Z', NULL, \
             '{{\"title\":\"Prod API Key\",\"prompt\":\"{secret_canary}\",\"command\":\"echo {secret_canary}\",\"options\":[\"{secret_canary}\"]}}');\n\
-         UPDATE orchestration_v2_projection_messages SET payload_json = json_object('text', '{soft}') WHERE message_id = 'msg-soft-1';\n\
-         UPDATE orchestration_v2_projection_messages SET payload_json = json_object('text', '{settled}') WHERE message_id = 'msg-settled-1';\n",
+         INSERT INTO orchestration_v2_projection_threads VALUES \
+           ('thread-summary', 'proj-mixtape', 'Summary Thread', 'codex', 'default', 'default', NULL, \
+            '2026-12-11T11:05:00Z', '2026-12-11T12:15:00Z', NULL, NULL, '{{}}');\n\
+         INSERT INTO orchestration_v2_projection_runs VALUES \
+           ('run-summary-1', 'thread-summary', 1, 'codex', NULL, 'completed', '2026-12-11T12:00:00Z', '2026-12-11T12:14:00Z', '{{}}');\n\
+         INSERT INTO orchestration_v2_projection_messages VALUES \
+           ('msg-summary-1', 'thread-summary', 'run-summary-1', 'n1', 'assistant', 0, '2026-12-11T12:14:00Z', '2026-12-11T12:14:00Z', json_object('text', '{summary}'));\n\
+         UPDATE orchestration_v2_projection_messages SET payload_json = json_object('text', '{soft}') WHERE message_id = 'msg-soft-1';\n",
         soft = soft_long_text.replace('\'', "''"),
-        settled = settled_long_text.replace('\'', "''"),
+        summary = summary_long_text.replace('\'', "''"),
     );
     let status = Command::new(&sqlite3)
         .arg("-init")
@@ -857,7 +871,8 @@ fn collector_tolerates_html_render_timeout_bounds_tails_and_handles_uppercase_se
     );
 
     // Blocking #2 + Nit #4: question-candidate thread still classifies trailing question from
-    // its 8 KiB tail, and settled thread gets a clean trailing paragraph snippet (no mid-word cut).
+    // its 8 KiB tail, and non-question thread gets a clean trailing paragraph snippet (no mid-word cut),
+    // while `thread-settled` remains excluded.
     let soft = report
         .threads
         .iter()
@@ -867,15 +882,232 @@ fn collector_tolerates_html_render_timeout_bounds_tails_and_handles_uppercase_se
     assert_eq!(soft.blockers[0].kind, BlockerKind::AssistantQuestion);
     assert_eq!(soft.blockers[0].choices, vec!["Ship", "Hold"]);
 
-    let settled = report
+    let summary = report
         .threads
         .iter()
-        .find(|t| t.thread_id == "thread-settled")
-        .expect("settled thread");
+        .find(|t| t.thread_id == "thread-summary")
+        .expect("summary thread");
     assert_eq!(
-        settled.last_assistant_snippet.as_deref(),
-        Some("Final clean summary paragraph for the settled thread.")
+        summary.last_assistant_snippet.as_deref(),
+        Some("Final clean summary paragraph for the active thread.")
     );
+    assert!(
+        report
+            .threads
+            .iter()
+            .all(|t| t.thread_id != "thread-settled")
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn collector_filters_settled_and_actively_snoozed_threads_and_waits() {
+    let fx = BoardFixture::create();
+    let sqlite3 = find_sqlite3_binary().expect("sqlite3 CLI must be installed");
+    let db_path = fx.userdata.join("statev2.sqlite");
+
+    // Seed comprehensive settled / re-unsettled / snoozed / subagent / workflow_wait edge cases:
+    // 1. `thread-settled` (settledOverride='settled') gets unresolved runtime_request,
+    //    blocker_turn_item, workflow_wait, and open PR -> completely excluded.
+    // 2. Auto-settled threads (`settledAt` with no `unsettledAt`, and `settledAt >= unsettledAt`)
+    //    -> excluded.
+    // 3. Re-unsettled threads (`settledOverride='unsettled'` with old `settledAt`,
+    //    `unsettledAt > settledAt`, and brand-new all-NULL) -> included!
+    // 4. Finished child subagent with `settledOverride='settled'` is NOT emitted as a standalone
+    //    thread, while parent `thread-coord`'s `subagent_counts` still counts it!
+    // 5. Active future snooze (`9999-12-31T23:59:59.000Z`) with blocker + workflow_wait + open PR
+    //    -> excluded; expired past snooze (`2020-01-01T00:00:00.000Z`) -> included & eligible for
+    //    question classification + workflow_wait!
+    // 6. Standalone non-thread workflow_wait -> included; workflow_wait tied to deleted/archived/
+    //    settled/snoozed thread (via input_json.threadId or subject_key) -> excluded.
+    // 7. Percent-encoded delegated-task subagent thread IDs -> filtered in SQL.
+    let extra_sql = r#"
+INSERT INTO orchestration_v2_projection_threads VALUES
+  ('thread-auto-settled-null', 'proj-mixtape', 'Auto Settled Null', 'codex', 'default', 'default', NULL,
+   '2026-12-11T10:00:00Z', '2026-12-11T12:28:00Z', NULL, NULL,
+   '{"settledAt":"2026-12-11T12:20:00.000Z"}'),
+  ('thread-auto-settled-ge', 'proj-mixtape', 'Auto Settled GE', 'codex', 'default', 'default', NULL,
+   '2026-12-11T10:00:00Z', '2026-12-11T12:27:00Z', NULL, NULL,
+   '{"settledAt":"2026-12-11T12:20:00.500Z","unsettledAt":"2026-12-11T12:20:00Z"}'),
+  ('thread-reunsettled-override', 'proj-mixtape', 'Re-unsettled Override', 'codex', 'default', 'default', NULL,
+   '2026-12-11T10:00:00Z', '2026-12-11T12:26:00Z', NULL, NULL,
+   '{"settledOverride":"unsettled","settledAt":"2026-12-11T12:00:00.000Z"}'),
+  ('thread-reunsettled-ts', 'proj-mixtape', 'Re-unsettled Timestamp', 'codex', 'default', 'default', NULL,
+   '2026-12-11T10:00:00Z', '2026-12-11T12:25:30Z', NULL, NULL,
+   '{"settledAt":"2026-12-11T12:00:00Z","unsettledAt":"2026-12-11T12:00:00.500Z"}'),
+  ('thread-brand-new', 'proj-mixtape', 'Brand New Thread', 'codex', 'default', 'default', NULL,
+   '2026-12-11T10:00:00Z', '2026-12-11T12:25:15Z', NULL, NULL,
+   '{}'),
+  ('thread-sub-settled', 'proj-mixtape', 'Finished Settled Subagent', 'codex', 'default', 'default', NULL,
+   '2026-12-11T11:00:00Z', '2026-12-11T12:29:00Z', NULL, NULL,
+   '{"settledOverride":"settled","settledAt":"2026-12-11T12:29:00Z","lineage":{"parentThreadId":"thread-coord","rootThreadId":"thread-coord","relationshipToParent":"subagent"}}'),
+  ('thread:delegated-task:foo%20bar', 'proj-mixtape', 'Percent Encoded Subagent', 'codex', 'default', 'default', NULL,
+   '2026-12-11T11:00:00Z', '2026-12-11T12:31:00Z', NULL, NULL,
+   '{"lineage":{"parentThreadId":"thread-coord","rootThreadId":"thread-coord","relationshipToParent":"subagent"}}'),
+  ('thread-snoozed-future', 'proj-mixtape', 'Snoozed Project — Coordinator', 'codex', 'default', 'default', NULL,
+   '2026-12-11T10:00:00Z', '2026-12-11T12:29:30Z', NULL, NULL,
+   '{"unsettledAt":"2026-12-11T12:00:00Z","snoozedUntil":"9999-12-31T23:59:59.000Z","pullRequests":[{"repository":"n0mahd/mixtape","number":199,"url":"https://github.com/n0mahd/mixtape/pull/199","snapshot":{"state":"open"}}]}'),
+  ('thread-snoozed-expired', 'proj-mixtape', 'Woken Up Snoozed Thread', 'codex', 'default', 'default', NULL,
+   '2026-12-11T10:00:00Z', '2026-12-11T12:24:00Z', NULL, NULL,
+   '{"unsettledAt":"2026-12-11T12:00:00Z","snoozedUntil":"2020-01-01T00:00:00.000Z"}'),
+  ('thread-deleted', 'proj-mixtape', 'Deleted Thread', 'codex', 'default', 'default', NULL,
+   '2026-12-11T10:00:00Z', '2026-12-11T12:20:00Z', NULL, '2026-12-11T12:21:00Z', '{}');
+
+UPDATE orchestration_v2_projection_threads
+SET payload_json = '{"settledOverride":"settled","unsettledAt":"2026-12-11T12:00:00Z","pullRequests":[{"repository":"n0mahd/mixtape","number":188,"url":"https://github.com/n0mahd/mixtape/pull/188","snapshot":{"state":"open"}}]}'
+WHERE thread_id = 'thread-settled';
+
+INSERT INTO orchestration_v2_projection_runs VALUES
+  ('run-reunsettled-1', 'thread-reunsettled-override', 1, 'codex', NULL, 'completed', '2026-12-11T12:00:00Z', '2026-12-11T12:26:00Z', '{}'),
+  ('run-reunsettled-2', 'thread-reunsettled-ts', 1, 'codex', NULL, 'completed', '2026-12-11T12:00:00Z', '2026-12-11T12:25:30Z', '{}'),
+  ('run-brand-new', 'thread-brand-new', 1, 'codex', NULL, 'running', '2026-12-11T12:25:00Z', NULL, '{}'),
+  ('run-snoozed-future', 'thread-snoozed-future', 1, 'codex', NULL, 'completed', '2026-12-11T12:00:00Z', '2026-12-11T12:29:30Z', '{}'),
+  ('run-snoozed-expired', 'thread-snoozed-expired', 1, 'codex', NULL, 'completed', '2026-12-11T12:00:00Z', '2026-12-11T12:24:00Z', '{}');
+
+INSERT INTO orchestration_v2_projection_subagents VALUES
+  ('sa-settled-child', 'thread-coord', 'run-coord-1', 'n1', 'codex', NULL, 'thread-sub-settled', 't3', 'completed', '2026-12-11T12:01:00Z', '2026-12-11T12:29:00Z', '2026-12-11T12:29:00Z', '{}');
+
+INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+  ('rr-settled-stale', 'thread-settled', 'n1', NULL, 'command', 'pending', '2026-12-11T12:29:00Z', NULL, '{"title":"Stale approval on settled thread"}'),
+  ('rr-snoozed-stale', 'thread-snoozed-future', 'n1', NULL, 'command', 'pending', '2026-12-11T12:29:00Z', NULL, '{"title":"Approval on snoozed thread"}');
+
+INSERT INTO orchestration_v2_projection_turn_items VALUES
+  ('ti-settled-stale', 'thread-settled', 'run-settled-1', 'n1', NULL, NULL, NULL, 1, 'user_input_request', 'waiting', '2026-12-11T12:28:00Z',
+   '{"requestId":"req-settled-1","questions":[{"question":"Stale settled input?"}]}'),
+  ('ti-snoozed-stale', 'thread-snoozed-future', 'run-snoozed-future', 'n1', NULL, NULL, NULL, 1, 'user_input_request', 'waiting', '2026-12-11T12:28:00Z',
+   '{"requestId":"req-snoozed-1","questions":[{"question":"Snoozed input?"}]}');
+
+INSERT INTO orchestration_v2_projection_messages VALUES
+  ('msg-snoozed-expired', 'thread-snoozed-expired', 'run-snoozed-expired', 'n1', 'assistant', 0, '2026-12-11T12:24:00Z', '2026-12-11T12:24:00Z',
+   '{"text":"Snooze timer elapsed.\n\nShould I resume the migration now?\n[choices: Resume | Skip]"}');
+
+INSERT INTO workflow_runs VALUES
+  ('wf-settled-in', 'release-pipeline', 1, 'v1', 'idem-s1', 'Settled via input', 'waiting', NULL, NULL, 0, '2026-12-11T12:00:00Z', '2026-12-11T12:22:00Z', NULL, '{"threadId":"thread-settled"}', NULL),
+  ('wf-settled-subj', 'release-pipeline', 1, 'v1', 'idem-s2', 'Settled via subject', 'waiting', NULL, NULL, 0, '2026-12-11T12:00:00Z', '2026-12-11T12:22:00Z', NULL, NULL, 'thread-auto-settled-null'),
+  ('wf-snoozed', 'release-pipeline', 1, 'v1', 'idem-s3', 'Snoozed workflow', 'waiting', NULL, NULL, 0, '2026-12-11T12:00:00Z', '2026-12-11T12:22:00Z', NULL, '{"threadId":"thread-snoozed-future"}', NULL),
+  ('wf-deleted', 'release-pipeline', 1, 'v1', 'idem-s4', 'Deleted workflow', 'waiting', NULL, NULL, 0, '2026-12-11T12:00:00Z', '2026-12-11T12:22:00Z', NULL, '{"threadId":"thread-deleted"}', NULL),
+  ('wf-archived', 'release-pipeline', 1, 'v1', 'idem-s5', 'Archived workflow', 'waiting', NULL, NULL, 0, '2026-12-11T12:00:00Z', '2026-12-11T12:22:00Z', NULL, NULL, 'thread-archived'),
+  ('wf-expired-snooze', 'release-pipeline', 1, 'v1', 'idem-s6', 'Woken workflow', 'waiting', NULL, NULL, 0, '2026-12-11T12:00:00Z', '2026-12-11T12:22:00Z', NULL, '{"threadId":"thread-snoozed-expired"}', NULL),
+  ('wf-standalone', 'nightly-audit', 1, 'v1', 'idem-s7', 'Standalone workflow', 'waiting', NULL, NULL, 0, '2026-12-11T12:00:00Z', '2026-12-11T12:22:00Z', NULL, '{}', 'non-thread-subject');
+
+INSERT INTO workflow_waits VALUES
+  ('wf-settled-in', 'gate', 'release-pipeline', 't-s1', NULL, '{}', '{"question":"Settled wait?"}', NULL, '2026-12-11T12:22:00Z', NULL),
+  ('wf-settled-subj', 'gate', 'release-pipeline', 't-s2', NULL, '{}', '{"question":"Auto-settled wait?"}', NULL, '2026-12-11T12:22:00Z', NULL),
+  ('wf-snoozed', 'gate', 'release-pipeline', 't-s3', NULL, '{}', '{"question":"Snoozed wait?"}', NULL, '2026-12-11T12:22:00Z', NULL),
+  ('wf-deleted', 'gate', 'release-pipeline', 't-s4', NULL, '{}', '{"question":"Deleted wait?"}', NULL, '2026-12-11T12:22:00Z', NULL),
+  ('wf-archived', 'gate', 'release-pipeline', 't-s5', NULL, '{}', '{"question":"Archived wait?"}', NULL, '2026-12-11T12:22:00Z', NULL),
+  ('wf-expired-snooze', 'gate', 'release-pipeline', 't-s6', NULL, '{}', '{"question":"Woken wait?"}', NULL, '2026-12-11T12:22:00Z', NULL),
+  ('wf-standalone', 'gate', 'nightly-audit', 't-s7', NULL, '{}', '{"question":"Standalone wait?"}', NULL, '2026-12-11T12:22:00Z', NULL);
+"#;
+
+    let status = Command::new(&sqlite3)
+        .arg("-init")
+        .arg("/dev/null")
+        .arg("-bail")
+        .arg(&db_path)
+        .arg(extra_sql)
+        .status()
+        .unwrap();
+    assert!(status.success(), "extra fixture SQL failed: {status}");
+
+    let mut cfg = BoardCollectorConfig::for_home(&fx.home, "Studio Linux");
+    cfg.t3_userdata_dir = fx.userdata.clone();
+    let report = collect_machine_board(&cfg).expect("collect_machine_board should succeed");
+    report.validate().expect("report must validate");
+
+    let thread_ids: Vec<&str> = report
+        .threads
+        .iter()
+        .map(|t| t.thread_id.as_str())
+        .collect();
+
+    // Excluded threads (settled override, auto-settled, settled subagent, percent-encoded, snoozed, deleted, archived).
+    for excluded in [
+        "thread-settled",
+        "thread-auto-settled-null",
+        "thread-auto-settled-ge",
+        "thread-sub-settled",
+        "thread:delegated-task:foo%20bar",
+        "thread-snoozed-future",
+        "thread-deleted",
+        "thread-archived",
+    ] {
+        assert!(
+            !thread_ids.contains(&excluded),
+            "expected `{excluded}` to be excluded from threads, got: {thread_ids:?}"
+        );
+        assert!(
+            report
+                .waiting_on_you
+                .iter()
+                .all(|n| n.thread_id != excluded),
+            "expected `{excluded}` to be excluded from waiting_on_you"
+        );
+    }
+
+    // Included threads (re-unsettled override, re-unsettled timestamp, brand-new, expired snooze).
+    for included in [
+        "thread-coord",
+        "thread-sub-1",
+        "thread-soft-q",
+        "thread-reunsettled-override",
+        "thread-reunsettled-ts",
+        "thread-brand-new",
+        "thread-snoozed-expired",
+    ] {
+        assert!(
+            thread_ids.contains(&included),
+            "expected `{included}` to be included in threads, got: {thread_ids:?}"
+        );
+    }
+
+    // Verify `unsettled` flag accuracy.
+    let by_id = |id: &str| {
+        report
+            .threads
+            .iter()
+            .find(|t| t.thread_id == id)
+            .unwrap_or_else(|| panic!("missing thread {id}"))
+    };
+    assert!(by_id("thread-reunsettled-override").unsettled);
+    assert!(by_id("thread-reunsettled-ts").unsettled);
+    assert!(!by_id("thread-brand-new").unsettled);
+
+    // Subagent rollup on active parent thread STILL counts the settled child subagent!
+    let coord = by_id("thread-coord");
+    assert_eq!(coord.subagent_counts.completed, 3);
+    assert_eq!(coord.subagent_counts.total, 6);
+
+    // Expired snooze woke up: classified its assistant question into `waiting_on_you`!
+    let woken = by_id("thread-snoozed-expired");
+    assert_eq!(woken.status, ThreadStatus::WaitingOnYou);
+    assert_eq!(woken.blockers.len(), 1);
+    assert_eq!(woken.blockers[0].kind, BlockerKind::AssistantQuestion);
+    assert!(report.waiting_on_you.iter().any(
+        |n| n.thread_id == "thread-snoozed-expired" && n.kind == BlockerKind::AssistantQuestion
+    ));
+
+    // Workflow waits: standalone + expired-snooze + active coord remain; settled/snoozed/deleted/archived are gone!
+    let wf_run_ids: Vec<&str> = report
+        .waiting_on_you
+        .iter()
+        .filter_map(|n| n.workflow_run_id.as_deref())
+        .collect();
+    assert!(wf_run_ids.contains(&"wf-run-1"), "{wf_run_ids:?}");
+    assert!(wf_run_ids.contains(&"wf-expired-snooze"), "{wf_run_ids:?}");
+    assert!(wf_run_ids.contains(&"wf-standalone"), "{wf_run_ids:?}");
+    for excluded_wf in [
+        "wf-settled-in",
+        "wf-settled-subj",
+        "wf-snoozed",
+        "wf-deleted",
+        "wf-archived",
+    ] {
+        assert!(
+            !wf_run_ids.contains(&excluded_wf),
+            "expected workflow wait `{excluded_wf}` to be excluded, got: {wf_run_ids:?}"
+        );
+    }
 }
 
 struct BoardOverlayServer {

@@ -13,7 +13,8 @@ pub mod wire;
 
 pub use board_md::{ParsedBoardMd, WaitingOnYouItem, parse_board_md};
 pub use classify::{
-    AssistantQuestion, classify_assistant_turn, needs_you_priority, thread_is_question_candidate,
+    AssistantQuestion, classify_assistant_turn, is_actively_snoozed, is_thread_settled,
+    is_thread_unsettled, needs_you_priority, thread_is_question_candidate, unix_secs_to_iso8601,
 };
 pub use model::{
     BOARD_SCHEMA_VERSION, BlockerKind, BoardAction, BoardActionRequest, BoardActionResult,

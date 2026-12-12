@@ -14,8 +14,9 @@ use mixtape_core::board::{
     MAX_BLOCKERS_PER_THREAD, MAX_CHOICES, MAX_NEEDS, MAX_PREVIEWS_PER_ITEM, MAX_PROJECTS,
     MAX_PRS_PER_THREAD, MAX_RECENT_DONE, MAX_REPORT_BYTES, MAX_SNIPPET_BYTES, MAX_THREADS,
     MAX_WORKSTREAMS, MachineBoardReport, ParsedBoardMd, PrState, PreviewKind, SubagentCounts,
-    ThreadStatus, classify_assistant_turn, is_safe_http_url, is_valid_attachment_id,
-    is_valid_t3_id, needs_you_priority, sanitize_machine_slug, thread_is_question_candidate,
+    ThreadStatus, classify_assistant_turn, is_actively_snoozed, is_safe_http_url,
+    is_thread_settled, is_thread_unsettled, is_valid_attachment_id, is_valid_t3_id,
+    needs_you_priority, sanitize_machine_slug, thread_is_question_candidate, unix_secs_to_iso8601,
 };
 use mixtape_fs::board::{read_environment_id, read_project_board, resolve_attachment_path};
 use serde_json::Value;
@@ -99,13 +100,16 @@ pub fn collect_machine_board(cfg: &BoardCollectorConfig) -> Result<MachineBoardR
         return Ok(empty);
     };
 
+    let now_iso = unix_secs_to_iso8601(collected_at);
     let project_bundle = collect_projects(&snapshot.projects);
     let mut threads = collect_threads(
         &snapshot,
         &attachments_dir,
         &project_bundle.project_has_board,
+        &now_iso,
     );
-    let project_coordinator = assign_coordinators(&mut threads, &project_bundle.project_has_board);
+    let project_coordinator =
+        assign_coordinators(&mut threads, &project_bundle.project_has_board, &now_iso);
     let waiting_on_you = collect_waiting_on_you(
         &threads,
         &snapshot.workflow_waits,
@@ -114,6 +118,7 @@ pub fn collect_machine_board(cfg: &BoardCollectorConfig) -> Result<MachineBoardR
         &machine_id,
         &machine_name,
         environment_id.as_deref(),
+        &now_iso,
     );
 
     let mut report = MachineBoardReport {
@@ -283,6 +288,7 @@ fn collect_threads(
     snapshot: &T3SqliteSnapshot,
     attachments_dir: &Path,
     project_has_board: &BTreeSet<String>,
+    now_iso: &str,
 ) -> Vec<BoardThread> {
     let idx = index_snapshot(snapshot);
     let mut threads: Vec<BoardThread> = Vec::new();
@@ -291,104 +297,123 @@ fn collect_threads(
     for raw in &snapshot.threads {
         if threads.len() >= MAX_THREADS
             || !is_valid_t3_id(&raw.thread_id)
+            || is_thread_settled(
+                raw.settled_override.as_deref(),
+                raw.settled_at.as_deref(),
+                raw.unsettled_at.as_deref(),
+            )
+            || is_actively_snoozed(raw.snoozed_until.as_deref(), now_iso)
             || !seen_threads.insert(raw.thread_id.clone())
         {
             continue;
         }
-        let tid = raw.thread_id.as_str();
-        let parent_thread_id = raw
-            .parent_thread_id
-            .as_deref()
-            .filter(|id| is_valid_t3_id(id))
-            .map(str::to_owned);
-        let root_thread_id = raw
-            .root_thread_id
-            .as_deref()
-            .filter(|id| is_valid_t3_id(id))
-            .map(str::to_owned);
-        let relationship = raw
-            .relationship
-            .as_deref()
-            .filter(|r| *r == "subagent" || *r == "fork")
-            .map(str::to_owned);
-        let unsettled = match raw.settled_override.as_deref() {
-            Some("settled") => false,
-            Some("unsettled") => true,
-            _ => raw
-                .unsettled_at
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-        };
-
-        let counts = idx.subagent_counts.get(tid).copied().unwrap_or_default();
-        let pull_requests = raw
-            .pull_requests_json
-            .as_deref()
-            .map_or_default(parse_pull_requests);
-        let assistant_msg = idx.assistant_by_thread.get(tid).copied();
-        let previews = collect_thread_previews(
-            idx.html_renders_by_thread.get(tid).map(Vec::as_slice),
-            assistant_msg,
+        threads.push(build_board_thread(
+            raw,
+            &idx,
             attachments_dir,
-        );
-        let mut blockers = collect_thread_blockers(
-            idx.blocker_items_by_thread.get(tid).map(Vec::as_slice),
-            idx.reqs_by_thread.get(tid).map(Vec::as_slice),
-        );
-
-        let mut status = if blockers.is_empty() {
-            map_run_status(idx.latest_runs.get(tid).copied())
-        } else {
-            ThreadStatus::WaitingOnYou
-        };
-
-        let assistant_text = assistant_msg.and_then(|m| m.text_tail.as_deref());
-        if blockers.is_empty()
-            && thread_is_question_candidate(status, unsettled, raw.snoozed_until.as_deref())
-            && let Some(text) = assistant_text
-            && let Some(q) = classify_assistant_turn(text)
-        {
-            let detail = (!q.context_snippet.trim().is_empty()).then_some(q.context_snippet);
-            blockers.push(BoardBlocker {
-                kind: BlockerKind::AssistantQuestion,
-                request_id: None,
-                headline: q.headline,
-                detail,
-                choices: q.choices,
-                can_reply_via_cli: true,
-                workflow_run_id: None,
-                workflow_wait_name: None,
-            });
-            status = ThreadStatus::WaitingOnYou;
-        }
-
-        let last_assistant_snippet = assistant_text.and_then(extract_assistant_snippet);
-        let is_coordinator = parent_thread_id.is_none()
-            && project_has_board.contains(&raw.project_id)
-            && (counts.total > 0 || raw.title.to_ascii_lowercase().contains("coordinator"));
-
-        threads.push(BoardThread {
-            thread_id: raw.thread_id.clone(),
-            project_id: raw.project_id.clone(),
-            title: raw.title.clone(),
-            parent_thread_id,
-            root_thread_id,
-            relationship,
-            status,
-            branch: raw.branch.clone(),
-            updated_at: raw.updated_at.clone(),
-            unsettled,
-            snoozed_until: raw.snoozed_until.clone(),
-            subagent_counts: counts,
-            pull_requests,
-            blockers,
-            previews,
-            last_assistant_snippet,
-            is_coordinator,
-        });
+            project_has_board,
+            now_iso,
+        ));
     }
 
     threads
+}
+
+fn build_board_thread(
+    raw: &super::t3_sqlite::RawThread,
+    idx: &ThreadIndexes<'_>,
+    attachments_dir: &Path,
+    project_has_board: &BTreeSet<String>,
+    now_iso: &str,
+) -> BoardThread {
+    let tid = raw.thread_id.as_str();
+    let parent_thread_id = raw
+        .parent_thread_id
+        .as_deref()
+        .filter(|id| is_valid_t3_id(id))
+        .map(str::to_owned);
+    let root_thread_id = raw
+        .root_thread_id
+        .as_deref()
+        .filter(|id| is_valid_t3_id(id))
+        .map(str::to_owned);
+    let relationship = raw
+        .relationship
+        .as_deref()
+        .filter(|r| *r == "subagent" || *r == "fork")
+        .map(str::to_owned);
+    let unsettled = is_thread_unsettled(
+        raw.settled_override.as_deref(),
+        raw.settled_at.as_deref(),
+        raw.unsettled_at.as_deref(),
+    );
+
+    let counts = idx.subagent_counts.get(tid).copied().unwrap_or_default();
+    let pull_requests = raw
+        .pull_requests_json
+        .as_deref()
+        .map_or_default(parse_pull_requests);
+    let assistant_msg = idx.assistant_by_thread.get(tid).copied();
+    let previews = collect_thread_previews(
+        idx.html_renders_by_thread.get(tid).map(Vec::as_slice),
+        assistant_msg,
+        attachments_dir,
+    );
+    let mut blockers = collect_thread_blockers(
+        idx.blocker_items_by_thread.get(tid).map(Vec::as_slice),
+        idx.reqs_by_thread.get(tid).map(Vec::as_slice),
+    );
+
+    let mut status = if blockers.is_empty() {
+        map_run_status(idx.latest_runs.get(tid).copied())
+    } else {
+        ThreadStatus::WaitingOnYou
+    };
+
+    let assistant_text = assistant_msg.and_then(|m| m.text_tail.as_deref());
+    if blockers.is_empty()
+        && thread_is_question_candidate(status, unsettled, raw.snoozed_until.as_deref(), now_iso)
+        && let Some(text) = assistant_text
+        && let Some(q) = classify_assistant_turn(text)
+    {
+        let detail = (!q.context_snippet.trim().is_empty()).then_some(q.context_snippet);
+        blockers.push(BoardBlocker {
+            kind: BlockerKind::AssistantQuestion,
+            request_id: None,
+            headline: q.headline,
+            detail,
+            choices: q.choices,
+            can_reply_via_cli: true,
+            workflow_run_id: None,
+            workflow_wait_name: None,
+        });
+        status = ThreadStatus::WaitingOnYou;
+    }
+
+    let last_assistant_snippet = assistant_text.and_then(extract_assistant_snippet);
+    let is_coordinator = parent_thread_id.is_none()
+        && project_has_board.contains(&raw.project_id)
+        && (counts.total > 0 || raw.title.to_ascii_lowercase().contains("coordinator"));
+
+    BoardThread {
+        thread_id: raw.thread_id.clone(),
+        project_id: raw.project_id.clone(),
+        title: raw.title.clone(),
+        parent_thread_id,
+        root_thread_id,
+        relationship,
+        status,
+        branch: raw.branch.clone(),
+        updated_at: raw.updated_at.clone(),
+        unsettled,
+        snoozed_until: raw.snoozed_until.clone(),
+        subagent_counts: counts,
+        pull_requests,
+        blockers,
+        previews,
+        last_assistant_snippet,
+        is_coordinator,
+    }
 }
 
 fn collect_thread_previews(
@@ -464,9 +489,14 @@ fn collect_thread_blockers(
 fn assign_coordinators(
     threads: &mut [BoardThread],
     project_has_board: &BTreeSet<String>,
+    now_iso: &str,
 ) -> BTreeMap<String, String> {
     let mut project_coordinator: BTreeMap<String, String> = BTreeMap::new();
-    for thread in threads.iter() {
+    for thread in threads.iter_mut() {
+        if is_actively_snoozed(thread.snoozed_until.as_deref(), now_iso) {
+            thread.is_coordinator = false;
+            continue;
+        }
         if thread.is_coordinator {
             project_coordinator
                 .entry(thread.project_id.clone())
@@ -474,7 +504,8 @@ fn assign_coordinators(
         }
     }
     for thread in threads.iter_mut() {
-        if thread.parent_thread_id.is_none()
+        if !is_actively_snoozed(thread.snoozed_until.as_deref(), now_iso)
+            && thread.parent_thread_id.is_none()
             && project_has_board.contains(&thread.project_id)
             && !project_coordinator.contains_key(&thread.project_id)
         {
@@ -485,6 +516,7 @@ fn assign_coordinators(
     project_coordinator
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_waiting_on_you(
     threads: &[BoardThread],
     workflow_waits: &[RawWorkflowWait],
@@ -493,10 +525,14 @@ fn collect_waiting_on_you(
     machine_id: &str,
     machine_name: &str,
     environment_id: Option<&str>,
+    now_iso: &str,
 ) -> Vec<BoardNeedItem> {
     let mut waiting_on_you: Vec<BoardNeedItem> = Vec::new();
 
     for thread in threads {
+        if is_actively_snoozed(thread.snoozed_until.as_deref(), now_iso) {
+            continue;
+        }
         let project_title = project_bundle
             .project_titles
             .get(&thread.project_id)
@@ -1293,5 +1329,157 @@ mod tests {
         let solid = "x".repeat(MAX_SNIPPET_BYTES + 200);
         let solid_snippet = extract_assistant_snippet(&solid).unwrap();
         assert_eq!(solid_snippet.len(), MAX_SNIPPET_BYTES);
+    }
+
+    #[test]
+    fn collector_defensively_skips_settled_and_snoozed_threads_in_synthetic_snapshots() {
+        use super::super::t3_sqlite::{RawLatestRun, RawThread};
+
+        let now_iso = "2026-12-12T12:00:00.000Z";
+        let snapshot = T3SqliteSnapshot {
+            threads: vec![
+                RawThread {
+                    thread_id: "t-settled-override".into(),
+                    project_id: "p1".into(),
+                    title: "Settled Override".into(),
+                    updated_at: "2026-12-12T11:00:00Z".into(),
+                    settled_override: Some("settled".into()),
+                    unsettled_at: Some("2026-12-12T11:30:00Z".into()),
+                    ..RawThread::default()
+                },
+                RawThread {
+                    thread_id: "t-auto-settled".into(),
+                    project_id: "p1".into(),
+                    title: "Auto Settled".into(),
+                    updated_at: "2026-12-12T11:00:00Z".into(),
+                    settled_at: Some("2026-12-12T11:00:00.000Z".into()),
+                    unsettled_at: Some("2026-12-12T10:00:00.000Z".into()),
+                    ..RawThread::default()
+                },
+                RawThread {
+                    thread_id: "t-snoozed-future".into(),
+                    project_id: "p1".into(),
+                    title: "Indefinitely Snoozed Coordinator".into(),
+                    updated_at: "2026-12-12T11:00:00Z".into(),
+                    unsettled_at: Some("2026-12-12T10:00:00.000Z".into()),
+                    snoozed_until: Some("9999-12-31T23:59:59.000Z".into()),
+                    ..RawThread::default()
+                },
+                RawThread {
+                    thread_id: "t-reunsettled".into(),
+                    project_id: "p1".into(),
+                    title: "Re-unsettled".into(),
+                    updated_at: "2026-12-12T11:50:00Z".into(),
+                    settled_at: Some("2026-12-12T10:00:00.000Z".into()),
+                    unsettled_at: Some("2026-12-12T11:00:00.000Z".into()),
+                    ..RawThread::default()
+                },
+                RawThread {
+                    thread_id: "t-expired-snooze".into(),
+                    project_id: "p1".into(),
+                    title: "Expired Snooze".into(),
+                    updated_at: "2026-12-12T11:40:00Z".into(),
+                    unsettled_at: Some("2026-12-12T11:00:00.000Z".into()),
+                    snoozed_until: Some("2026-12-12T11:30:00.000Z".into()),
+                    ..RawThread::default()
+                },
+            ],
+            latest_runs: vec![
+                RawLatestRun {
+                    thread_id: "t-reunsettled".into(),
+                    run_id: "r1".into(),
+                    status: "completed".into(),
+                    completed_at: Some("2026-12-12T11:50:00Z".into()),
+                },
+                RawLatestRun {
+                    thread_id: "t-expired-snooze".into(),
+                    run_id: "r2".into(),
+                    status: "completed".into(),
+                    completed_at: Some("2026-12-12T11:40:00Z".into()),
+                },
+            ],
+            assistant_messages: vec![RawAssistantMessage {
+                thread_id: "t-expired-snooze".into(),
+                text_tail: Some("Should I proceed with the release?".into()),
+                attachments_json: None,
+            }],
+            ..T3SqliteSnapshot::default()
+        };
+
+        let mut has_board = BTreeSet::new();
+        has_board.insert("p1".to_owned());
+        let threads = collect_threads(&snapshot, Path::new("/nonexistent"), &has_board, now_iso);
+        let ids: Vec<&str> = threads.iter().map(|t| t.thread_id.as_str()).collect();
+        assert_eq!(ids, vec!["t-reunsettled", "t-expired-snooze"]);
+        assert!(threads[0].unsettled);
+        assert_eq!(threads[1].status, ThreadStatus::WaitingOnYou);
+        assert_eq!(threads[1].blockers.len(), 1);
+        assert_eq!(threads[1].blockers[0].kind, BlockerKind::AssistantQuestion);
+    }
+
+    #[test]
+    fn snoozed_threads_are_never_selected_as_coordinator_or_emitted_as_needs() {
+        let now_iso = "2026-12-12T12:00:00.000Z";
+        let mut has_board = BTreeSet::new();
+        has_board.insert("p1".to_owned());
+
+        // Defensive check: even if an actively snoozed BoardThread is passed directly into
+        // `assign_coordinators` / `collect_waiting_on_you`, it is never selected or emitted.
+        let mut direct_threads = vec![
+            BoardThread {
+                thread_id: "t-snoozed".into(),
+                project_id: "p1".into(),
+                title: "Snoozed Project — Coordinator".into(),
+                status: ThreadStatus::WaitingOnYou,
+                unsettled: true,
+                snoozed_until: Some("9999-12-31T23:59:59.000Z".into()),
+                is_coordinator: true,
+                blockers: vec![BoardBlocker {
+                    kind: BlockerKind::UserInputRequest,
+                    request_id: Some("req-1".into()),
+                    headline: "Snoozed blocker".into(),
+                    detail: None,
+                    choices: Vec::new(),
+                    can_reply_via_cli: true,
+                    workflow_run_id: None,
+                    workflow_wait_name: None,
+                }],
+                ..BoardThread::default()
+            },
+            BoardThread {
+                thread_id: "t-active".into(),
+                project_id: "p1".into(),
+                title: "Active thread".into(),
+                status: ThreadStatus::Active,
+                ..BoardThread::default()
+            },
+        ];
+        let coords = assign_coordinators(&mut direct_threads, &has_board, now_iso);
+        assert!(!direct_threads[0].is_coordinator);
+        assert!(direct_threads[1].is_coordinator);
+        assert_eq!(coords.get("p1").map(String::as_str), Some("t-active"));
+
+        let bundle = ProjectBundle {
+            projects: Vec::new(),
+            project_titles: BTreeMap::from([("p1".to_owned(), "mixtape".to_owned())]),
+            project_has_board: has_board,
+            parsed_boards: Vec::new(),
+            workstreams: Vec::new(),
+            recent_done: Vec::new(),
+        };
+        let needs = collect_waiting_on_you(
+            &direct_threads,
+            &[],
+            &bundle,
+            &coords,
+            "m1",
+            "Machine",
+            None,
+            now_iso,
+        );
+        assert!(
+            needs.is_empty(),
+            "snoozed thread must not emit needs: {needs:?}"
+        );
     }
 }

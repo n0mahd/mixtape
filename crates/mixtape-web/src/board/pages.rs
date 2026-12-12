@@ -12,7 +12,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use mixtape_core::board::{
     BlockerKind, BoardAction, BoardActionResult, BoardDoneItem, BoardPreviewRef, BoardStore as _,
-    BoardWorkstream, PreviewKind, WorkstreamPhase, is_valid_machine_id, parse_preview_filename,
+    BoardThread, BoardWorkstream, PreviewKind, WorkstreamPhase, is_actively_snoozed,
+    is_valid_machine_id, parse_preview_filename, unix_secs_to_iso8601,
 };
 use serde::Deserialize;
 
@@ -465,6 +466,14 @@ fn build_done_row(
     }
 }
 
+fn snoozed_thread_ids<'a>(threads: &'a [BoardThread], now_iso: &str) -> BTreeSet<&'a str> {
+    threads
+        .iter()
+        .filter(|t| is_actively_snoozed(t.snoozed_until.as_deref(), now_iso))
+        .map(|t| t.thread_id.as_str())
+        .collect()
+}
+
 /// `GET /board`: Tactile Studio multi-machine Live Work Board page.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn board_page(
@@ -475,6 +484,7 @@ pub(crate) async fn board_page(
     let frame = s.frame().await?;
     let mut page = s.page_frame(&headers, "/board", "Board", &frame);
     let now = crate::clients::now();
+    let now_iso = unix_secs_to_iso8601(now);
 
     let (stored_reports, recent_results, pending_counts, preview_lookup) =
         if let Some(board) = s.board.as_ref() {
@@ -513,7 +523,12 @@ pub(crate) async fn board_page(
                     .or_insert_with(|| title.trim().to_owned());
             }
         }
+        let snoozed_threads = snoozed_thread_ids(&sr.report.threads, &now_iso);
+
         for need in &sr.report.waiting_on_you {
+            if !need.thread_id.is_empty() && snoozed_threads.contains(need.thread_id.as_str()) {
+                continue;
+            }
             if !need.project_title.trim().is_empty() {
                 project_names
                     .entry(project_slug_of(&need.project_title))
@@ -529,7 +544,12 @@ pub(crate) async fn board_page(
             last_seen: ago(sr.received_at),
             remote_actions_enabled: sr.remote_actions_enabled,
             projects_count: sr.report.projects.len(),
-            threads_count: sr.report.threads.len(),
+            threads_count: sr
+                .report
+                .threads
+                .iter()
+                .filter(|t| !is_actively_snoozed(t.snoozed_until.as_deref(), &now_iso))
+                .count(),
             pending_actions: pending_counts
                 .get(&sr.report.machine_id)
                 .copied()
@@ -620,7 +640,12 @@ pub(crate) async fn board_page(
             }
         }
 
+        let snoozed_threads = snoozed_thread_ids(&sr.report.threads, &now_iso);
+
         for need in &sr.report.waiting_on_you {
+            if !need.thread_id.is_empty() && snoozed_threads.contains(need.thread_id.as_str()) {
+                continue;
+            }
             let p_slug = project_slug_of(&need.project_title);
             if selected_project != "all" && p_slug != selected_project {
                 continue;
@@ -696,7 +721,9 @@ pub(crate) async fn board_page(
             .map(|w| w.project_id.as_str())
             .collect();
         for t in &sr.report.threads {
-            if projects_with_ws.contains(t.project_id.as_str()) {
+            if projects_with_ws.contains(t.project_id.as_str())
+                || is_actively_snoozed(t.snoozed_until.as_deref(), &now_iso)
+            {
                 continue;
             }
             if matches!(
