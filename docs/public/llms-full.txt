@@ -1376,7 +1376,8 @@ Each tap sends a partial single-site push (`partial: true`) so syncing one site 
 
 The **Cookies** page has two modes:
 
-- **Only allowed sites** (default, allowlist): strict manual allowlist privacy — only the websites you add with **Allow website** sync. Nothing is read from a sharing browser while the list is empty, and non-allowed domains or cookie counts never leave a machine or appear on the hub.
+- **Only allowed sites** (default, allowlist): strict manual allowlist privacy — only the websites you add with **Allow website** (or 1-click **Add** under **From your browsers**) sync. Nothing is decrypted from a sharing browser while the list is empty, and non-allowed cookie values or counts never leave a machine.
+- **From your browsers (zero-decryption discovery)**: when a sharing machine has local source consent (`[cookies] source = true`) and Cookie Sync is enabled, `mxtp` reads only distinct, normalized domain names from local browsers without decrypting cookies or touching your OS keychain. Banking, payment, password-manager, government, internal, and blocked domains are excluded automatically; remaining sites appear in the collapsible **From your browsers** picker on `/cookies` with calm machine pills, browser badges, and 1-click **Add** (or **Sign in to add** when signed out). Turning Cookie Sync off purges discovered domains immediately.
 - **All except blocked** (blocklist): every site syncs except the ones you block. Switching to **All except blocked** needs a fresh passkey tap; switching back to **Only allowed sites** never does (and immediately prunes non-allowed history).
 
 For each domain, or each cookie inside it:
@@ -1412,6 +1413,7 @@ Whatever the policy says, the hub's own address and its sign-in cookie `__Host-m
 
 ```sh
 mxtp cookies status        # this machine's consent, its hub role, what was injected
+mxtp cookies discover      # list local browser domains read-only (zero decryption; supports --json)
 mxtp cookies doctor        # browsers found, whether they decrypt, the DevTools port
 mxtp cookies sync          # run one sync now
 ```
@@ -1508,12 +1510,12 @@ The **Artifacts** page (`/artifacts`) then lists your artifacts. Turning it off 
 
 There are three ways to publish. Each one makes a new version.
 
-- **In the browser.** On the Artifacts page, click **Upload HTML / files** or **Upload folder** (or drop a folder, an `.html` or `.md` file, or a `.zip`). Give it a title, a name for its address (the slug), an optional note on what changed, and choose **Live** or **Preview**. To publish an update to an existing artifact, open its page and click **Upload new version**.
-- **From a terminal.**
+- **In the browser.** On the Artifacts page (sign in with **Sign in to publish** if signed out), click **Upload HTML / files** or **Upload folder** (or drop a folder, an `.html` or `.md` file, or a `.zip`). Give it a title, a name for its address (the slug), an optional note on what changed, and choose **Live** or **Preview**. To publish an update to an existing artifact, open its page and click **Upload new version**.
+- **From a terminal.** (`mxtp artifacts import` is an alias for `mxtp artifacts publish`.)
 
   ```sh
   mxtp artifacts publish ./report --slug q3-report --title "Q3 report" --message "First draft"
-  mxtp artifacts publish chart.html --slug sales-chart
+  mxtp artifacts import chart.html --slug sales-chart
   mxtp artifacts publish site.zip --slug docs-preview --preview
   ```
 
@@ -2349,6 +2351,7 @@ mxtp cookies enable --source [--browser firefox[:profile]]...   # allow this mac
 mxtp cookies enable --sink [--cdp-port N]                       # optional: save a custom sink DevTools port (default 9223)
 mxtp cookies disable [--source | --sink]    # turn off local source consent; --sink removes injected cookies locally
 mxtp cookies status [--json]                # source consent, hub role, CDP port, injected count
+mxtp cookies discover [--json]              # list local browser domains read-only (zero decryption)
 mxtp cookies doctor                         # browsers, decryption, DevTools port (counts only)
 mxtp cookies sync                           # run one sync now
 mxtp cookies launch [--browser B] [--port N] [--url U]  # open a dedicated Chromium browser for sink injection
@@ -2368,7 +2371,7 @@ mxtp cookies revoke-all                     # needs your passkey: prints the hub
 See [Artifacts](/artifacts/). Artifacts must be on (`mxtp settings artifacts on`).
 
 ```sh
-mxtp artifacts publish <folder|file.html|file.md|file.zip> --slug S [--title T] [--message M] [--preview]
+mxtp artifacts publish|import <folder|file.html|file.md|file.zip> --slug S [--title T] [--message M] [--preview]
 mxtp artifacts list [--json]
 mxtp artifacts show <slug> [--json]
 mxtp artifacts versions <slug> [--json]

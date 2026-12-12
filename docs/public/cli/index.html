@@ -190,6 +190,7 @@ mxtp settings artifacts on|off   # turn Artifacts on or off on the hub</code></p
 mxtp cookies enable --sink [--cdp-port N]                       # optional: save a custom sink DevTools port (default 9223)
 mxtp cookies disable [--source | --sink]    # turn off local source consent; --sink removes injected cookies locally
 mxtp cookies status [--json]                # source consent, hub role, CDP port, injected count
+mxtp cookies discover [--json]              # list local browser domains read-only (zero decryption)
 mxtp cookies doctor                         # browsers, decryption, DevTools port (counts only)
 mxtp cookies sync                           # run one sync now
 mxtp cookies launch [--browser B] [--port N] [--url U]  # open a dedicated Chromium browser for sink injection</code></pre></div>
@@ -200,7 +201,7 @@ mxtp cookies off                            # turn cookie sync off and empty the
 mxtp cookies revoke-all                     # needs your passkey: prints the hub page to do it</code></pre></div>
 <h3 id="artifacts-mxtp-artifacts">Artifacts (<code>mxtp artifacts</code>)<a class="heading-anchor" href="#artifacts-mxtp-artifacts" aria-label="Link to Artifacts (mxtp artifacts)">#</a></h3>
 <p>See <a href="/artifacts/">Artifacts</a>. Artifacts must be on (<code>mxtp settings artifacts on</code>).</p>
-<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp artifacts publish &lt;folder|file.html|file.md|file.zip&gt; --slug S [--title T] [--message M] [--preview]
+<div class="code-block"><div class="code-head"><span>shell</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-sh">mxtp artifacts publish|import &lt;folder|file.html|file.md|file.zip&gt; --slug S [--title T] [--message M] [--preview]
 mxtp artifacts list [--json]
 mxtp artifacts show &lt;slug&gt; [--json]
 mxtp artifacts versions &lt;slug&gt; [--json]

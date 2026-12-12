@@ -1393,3 +1393,162 @@ async fn blocking_www_url_in_blocklist_mode_purges_apex_and_subdomains() {
     assert!(revoked_page.contains("bank.com"), "{revoked_page}");
     assert!(revoked_page.contains("status-revoked"), "{revoked_page}");
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn discovered_browser_domains_respect_feature_off_blocklist_and_allowlist_picker() {
+    // 1. When Cookies is OFF, /api/report drops cookie_domains_discovered and admin API returns empty.
+    let off_hub = hub(false);
+    let report_body = json!({
+        "release": null,
+        "at": 1_765_000_000_u64,
+        "harnesses": [],
+        "problems": [],
+        "cookie_domains_discovered": [
+            { "domain": "linear.app", "browsers": ["chrome"] },
+            { "domain": "chase.com", "browsers": ["chrome"] },
+        ],
+    });
+    let (status, _, body) = send(
+        &off_hub,
+        machine_req("/api/report", &off_hub.laptop.1, &report_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let clients_text = fs::read_to_string(off_hub.state.join("clients.json")).unwrap();
+    assert!(
+        !clients_text.contains("linear.app"),
+        "feature-off hub must never persist discovered cookie domains: {clients_text}"
+    );
+    let req = Request::get("/api/admin/cookies/discovered")
+        .header("tailscale-user-login", LOGIN)
+        .header(header::AUTHORIZATION, format!("Bearer {}", off_hub.cli))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = send(&off_hub, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["enabled"], false);
+    assert_eq!(v["domains"], json!([]));
+
+    // 2. When Cookies is ON, /api/report sanitizes & stores non-sensitive discovered domains,
+    // excluding hub_host, sensitive/banking domains, and already-allowlisted/blocklisted domains.
+    let hub = hub(true);
+    let (status, _) = owner_post(&hub, "/browser-signins/keep", &[("domain", "github.com")]).await;
+    assert!(status.is_redirection());
+    let (status, _) = owner_post(
+        &hub,
+        "/browser-signins/revoke",
+        &[("domain", "blocked.example")],
+    )
+    .await;
+    assert!(status.is_redirection());
+
+    let report_body = json!({
+        "release": null,
+        "at": 1_765_000_001_u64,
+        "harnesses": [],
+        "problems": [],
+        "cookie_domains_discovered": [
+            { "domain": ".www.linear.app", "browsers": ["chrome", "firefox"] },
+            { "domain": "notion.so", "browsers": ["brave"] },
+            { "domain": "github.com", "browsers": ["chrome"] },
+            { "domain": "blocked.example", "browsers": ["chrome"] },
+            { "domain": " blocked.example ", "browsers": ["firefox"] },
+            { "domain": "chase.com", "browsers": ["chrome"] },
+            { "domain": "1password.com", "browsers": ["chrome"] },
+            { "domain": HUB_HOST, "browsers": ["chrome"] },
+            { "domain": format!(" {HUB_HOST} "), "browsers": ["firefox"] },
+        ],
+    });
+    let (status, _, body) = send(
+        &hub,
+        machine_req("/api/report", &hub.laptop.1, &report_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // Verify neither custom-blocked domains nor whitespace-padded hub_host nor sensitive
+    // domains were persisted to clients.json on ingress.
+    let clients_after_report = fs::read_to_string(hub.state.join("clients.json")).unwrap();
+    for forbidden in ["blocked.example", HUB_HOST, "chase.com", "1password.com"] {
+        assert!(
+            !clients_after_report.contains(forbidden),
+            "POST /api/report must drop {forbidden} before persisting clients.json: {clients_after_report}"
+        );
+    }
+
+    // Signed-in owner sees "From your browsers" with linear.app & notion.so, 1-click Add button,
+    // calm machine pill ("laptop") and browser badges, and NEVER blocked/sensitive/allowlisted domains.
+    let (status, html) = page(&hub, "/cookies").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("From your browsers"), "{html}");
+    assert!(
+        html.contains("data-discovered-row=\"linear.app\""),
+        "{html}"
+    );
+    assert!(html.contains("data-discovered-row=\"notion.so\""), "{html}");
+    assert!(html.contains("aria-label=\"Add linear.app\""), "{html}");
+    assert!(html.contains("laptop"), "{html}");
+    assert!(html.contains("Chrome"), "{html}");
+    assert!(html.contains("Firefox"), "{html}");
+    for excluded in ["chase.com", "1password.com"] {
+        assert!(!html.contains(excluded), "{excluded} leaked into /cookies");
+    }
+    assert!(!html.contains("data-discovered-row=\"github.com\""));
+    assert!(!html.contains("data-discovered-row=\"blocked.example\""));
+    assert!(!html.contains(&format!("data-discovered-row=\"{HUB_HOST}\"")));
+
+    // Signed-out visitor sees "Sign in to add" CTA pointing to /signin?next=/cookies%23signin-discovered.
+    let signed_out_req = Request::get("/cookies")
+        .header("tailscale-user-login", LOGIN)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, signed_out_html) = send(&hub, signed_out_req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        signed_out_html.contains("Sign in to add")
+            && signed_out_html.contains("/signin?next=/cookies%23signin-discovered"),
+        "signed-out /cookies must render Sign in to add CTA: {signed_out_html}"
+    );
+    assert!(
+        !signed_out_html.contains("aria-label=\"Add linear.app\""),
+        "signed-out view must not render Add submit button"
+    );
+
+    // Admin API GET /api/admin/cookies/discovered returns the filtered list (domain, machines, browsers).
+    let req = Request::get("/api/admin/cookies/discovered")
+        .header("tailscale-user-login", LOGIN)
+        .header(header::AUTHORIZATION, format!("Bearer {}", hub.cli))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = send(&hub, req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["enabled"], true);
+    let domains: Vec<&str> = v["domains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["domain"].as_str())
+        .collect();
+    assert_eq!(domains, vec!["linear.app", "notion.so"]);
+
+    // 1-click Add moves linear.app into the allowlist and out of "From your browsers".
+    let (status, body) =
+        owner_post(&hub, "/browser-signins/keep", &[("domain", "linear.app")]).await;
+    assert!(status.is_redirection(), "{status} {body}");
+    let (_, after_add) = page(&hub, "/cookies").await;
+    assert!(!after_add.contains("data-discovered-row=\"linear.app\""));
+    assert!(after_add.contains("data-discovered-row=\"notion.so\""));
+    assert!(after_add.contains("linear.app"));
+
+    // Turning cookies off purges discovered cookie domains from clients.json immediately.
+    let (status, body) = owner_post(&hub, "/settings/browser-signins", &[("on", "0")]).await;
+    assert!(status.is_redirection(), "{status} {body}");
+    let clients_after_off = fs::read_to_string(hub.state.join("clients.json")).unwrap();
+    assert!(
+        !clients_after_off.contains("notion.so"),
+        "turning cookies off must purge discovered cookie domains: {clients_after_off}"
+    );
+}

@@ -174,6 +174,15 @@ pub(crate) struct DomainRow {
     pub has_rule: bool,
 }
 
+/// One domain discovered read-only from paired machines' browsers (domain name + machines +
+/// browsers only; never cookie names, counts, or values).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiscoveredRow {
+    pub domain: String,
+    pub machines: Vec<String>,
+    pub browsers: Vec<String>,
+}
+
 /// The `/cookies` page.
 #[derive(Debug)]
 pub(crate) struct CookiesView {
@@ -186,6 +195,8 @@ pub(crate) struct CookiesView {
     pub blocklist: bool,
     pub hub_host: String,
     pub rows: Vec<DomainRow>,
+    /// Discovered browser domains not yet in the allowlist and not blocklisted.
+    pub discovered: Vec<DiscoveredRow>,
     pub q: String,
     pub shows: Vec<Choice>,
     /// True when at least one sharing machine is configured on the hub but still has a
@@ -654,6 +665,7 @@ pub(crate) fn view(
         revoked,
         total,
     );
+    let discovered = discovered_rows(idx, hub_host, clients, &q);
     CookiesView {
         domains_kept,
         cookies_kept,
@@ -663,10 +675,80 @@ pub(crate) fn view(
         blocklist,
         hub_host: hub_host.to_owned(),
         rows,
+        discovered,
         q,
         shows,
         sources_waiting,
     }
+}
+
+/// Aggregates zero-decryption discovered browser domains across paired machines, strictly
+/// excluding anything already allowlisted, blocklisted/revoked, hard-blocked (hub host),
+/// or on the default sensitive-domain blocklist.
+pub(crate) fn discovered_rows(
+    idx: &Index,
+    hub_host: &str,
+    clients: &[crate::clients::Client],
+    q: &str,
+) -> Vec<DiscoveredRow> {
+    if idx.policy.mode == Mode::Blocklist {
+        return Vec::new();
+    }
+    let hard = [hub_host];
+    let q = q.trim().to_ascii_lowercase();
+    let mut grouped: std::collections::BTreeMap<String, (BTreeSet<String>, BTreeSet<Browser>)> =
+        std::collections::BTreeMap::new();
+    for client in clients {
+        let Some(report) = client.report.as_ref() else {
+            continue;
+        };
+        for item in &report.cookie_domains_discovered {
+            let Some(domain) =
+                mixtape_core::cookies::normalize_discovered_cookie_domain(&item.domain)
+            else {
+                continue;
+            };
+            if !hub_host.is_empty() && mixtape_core::cookies::rule_matches(hub_host, &domain) {
+                continue;
+            }
+            if idx.policy.domain_status(&domain, &hard) != Status::NotSynced {
+                continue;
+            }
+            if idx.domains.contains_key(&domain)
+                || idx
+                    .policy
+                    .rules
+                    .iter()
+                    .any(|r| mixtape_core::cookies::rule_matches(&r.pattern, &domain))
+            {
+                continue;
+            }
+            let entry = grouped.entry(domain).or_default();
+            entry.0.insert(client.machine.clone());
+            for &b in &item.browsers {
+                entry.1.insert(b);
+            }
+        }
+    }
+    grouped
+        .into_iter()
+        .filter_map(|(domain, (machines, browsers))| {
+            let machines: Vec<String> = machines.into_iter().collect();
+            let browsers: Vec<String> = browsers.into_iter().map(|b| b.name().to_owned()).collect();
+            if !q.is_empty()
+                && !domain.contains(&q)
+                && !machines.iter().any(|m| m.to_ascii_lowercase().contains(&q))
+                && !browsers.iter().any(|b| b.to_ascii_lowercase().contains(&q))
+            {
+                return None;
+            }
+            Some(DiscoveredRow {
+                domain,
+                machines,
+                browsers,
+            })
+        })
+        .collect()
 }
 
 /// Home's tile line and To review's "new domains" lines.
@@ -1045,6 +1127,9 @@ pub(crate) async fn toggle(
         }
         if let Err(e) = super::blocking(store, CookieStore::off).await {
             return Ok(failed(&headers, &e));
+        }
+        if let Err(e) = w.clients.clear_cookie_domains_discovered() {
+            tracing::warn!("discovered cookie domains not cleared: {e}");
         }
         tracing::warn!("cookie sync turned off; the vault was emptied");
     }

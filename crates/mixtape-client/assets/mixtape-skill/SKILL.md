@@ -81,8 +81,8 @@ For terminal commands or scripts, after `mxtp login <hub-url>` once (`--json` to
 - Never put an API key or token in `mcp.toml`, a skill, a hook or git. Use
   `request_secret_link` (or `mxtp mcp secrets set <name>`) for **MCP → Secrets** and
   reference `{secret:<name>}`. Never ask the user to paste a secret into chat.
-- Cookies (when on): `mxtp cookies status|doctor|launch`; never read/print values.
-- Artifacts (when on): `publish_artifact` or `mxtp artifacts publish`, then give the hub
+- Cookies (when on): `mxtp cookies status|discover|doctor|launch`; never read/print values.
+- Artifacts (when on): `publish_artifact` or `mxtp artifacts publish|import`, then give the hub
   link (lands in preview on public/shared artifacts).
 
 ## 6. Full documentation

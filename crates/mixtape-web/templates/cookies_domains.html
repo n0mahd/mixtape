@@ -2,7 +2,7 @@
   <div class="section-head"><h2 id="signin-domains-head">Domains</h2><span class="count">{{ v.rows.len() }}</span></div>
   {% if page.signed_in %}
   {% if v.blocklist || show == "revoked" %}
-  <form class="setting-row signin-add" method="post" action="/browser-signins/revoke" data-optimistic data-refresh="page-totals signin-tabs signin-domains">
+  <form class="setting-row signin-add" method="post" action="/browser-signins/revoke" data-optimistic data-refresh="page-totals signin-tabs signin-domains signin-discovered">
     <input type="hidden" name="csrf" value="{{ page.csrf }}">
     <input type="hidden" name="next" value="/cookies?show={{ show }}">
     <label class="field grow"><span class="sr">Block a website</span><input class="search" name="domain" placeholder="Block a website (e.g. bank.com or https://mail.example.com)" autocomplete="off" spellcheck="false" required></label>
@@ -10,7 +10,7 @@
     <p class="marginalia warn-note" data-error hidden role="alert"></p>
   </form>
   {% else %}
-  <form class="setting-row signin-add" method="post" action="/browser-signins/keep" data-optimistic data-refresh="page-totals signin-tabs signin-domains">
+  <form class="setting-row signin-add" method="post" action="/browser-signins/keep" data-optimistic data-refresh="page-totals signin-tabs signin-domains signin-discovered">
     <input type="hidden" name="csrf" value="{{ page.csrf }}">
     <input type="hidden" name="next" value="/cookies?show={{ show }}">
     <label class="field grow"><span class="sr">Allow or block a website</span><input class="search" name="domain" placeholder="Allow or block a website (e.g. github.com or https://linear.app)" autocomplete="off" spellcheck="false" required></label>
@@ -38,7 +38,7 @@
       <div class="drawer signin-actions">
         <div class="drawer-foot">
           {% if r.status != mixtape_core::cookies::Status::Kept %}
-          <form method="post" action="/browser-signins/keep" data-optimistic data-refresh="page-totals signin-tabs signin-domains">
+          <form method="post" action="/browser-signins/keep" data-optimistic data-refresh="page-totals signin-tabs signin-domains signin-discovered">
             <input type="hidden" name="csrf" value="{{ page.csrf }}">
             <input type="hidden" name="domain" value="{{ r.domain }}">
             <button class="button-ink button-small" type="submit" aria-label="Allow {{ r.domain }}">Allow</button>
@@ -48,7 +48,7 @@
           {% if r.status != mixtape_core::cookies::Status::Revoked %}
           <details class="confirm-remove">
             <summary class="button-plain button-small warn-btn" aria-label="Block {{ r.domain }}">Block</summary>
-            <form method="post" action="/browser-signins/revoke" class="confirm-box" data-optimistic data-refresh="page-totals signin-tabs signin-domains">
+            <form method="post" action="/browser-signins/revoke" class="confirm-box" data-optimistic data-refresh="page-totals signin-tabs signin-domains signin-discovered">
               <input type="hidden" name="csrf" value="{{ page.csrf }}">
               <input type="hidden" name="domain" value="{{ r.domain }}">
               <span class="confirm-text">Removes it from Mixtape and your agent machines' browsers. The session stays valid at <strong class="mono">{{ r.domain }}</strong> until you sign out there.</span>
@@ -58,7 +58,7 @@
           </details>
           {% endif %}
           {% if r.has_rule %}
-          <form method="post" action="/browser-signins/remove" data-optimistic data-refresh="page-totals signin-tabs signin-domains">
+          <form method="post" action="/browser-signins/remove" data-optimistic data-refresh="page-totals signin-tabs signin-domains signin-discovered">
             <input type="hidden" name="csrf" value="{{ page.csrf }}">
             <input type="hidden" name="domain" value="{{ r.domain }}">
             <button class="button-plain button-small" type="submit" aria-label="Remove {{ r.domain }}">Remove</button>

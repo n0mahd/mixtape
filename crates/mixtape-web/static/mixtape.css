@@ -1517,6 +1517,14 @@ form.row.static { margin: 0; }
 .signin-table .chips { gap: 4px; }
 .signin-table form { display: flex; justify-content: flex-end; }
 .signin-actions { border-left-color: var(--hair); }
+#signin-discovered[hidden] { display: none; }
+.signin-discovered-row { flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.signin-discovered-row .row-main { min-width: 0; flex: 1 1 200px; }
+.signin-discovered-row .row-name { overflow-wrap: anywhere; }
+.signin-discovered-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 6px; margin-top: 4px; }
+.signin-discovered-pills .chip { padding: 1px 7px; }
+.signin-discovered-pills .chip-name { font-family: var(--ui); font-size: 11.5px; }
+.signin-discovered-foot { padding-block: 8px 10px; border-top: 1px solid var(--hair); }
 .pair-qr-row {
   display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
   margin: 12px 14px 10px; padding: 12px;

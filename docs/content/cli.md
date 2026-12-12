@@ -182,6 +182,7 @@ mxtp cookies enable --source [--browser firefox[:profile]]...   # allow this mac
 mxtp cookies enable --sink [--cdp-port N]                       # optional: save a custom sink DevTools port (default 9223)
 mxtp cookies disable [--source | --sink]    # turn off local source consent; --sink removes injected cookies locally
 mxtp cookies status [--json]                # source consent, hub role, CDP port, injected count
+mxtp cookies discover [--json]              # list local browser domains read-only (zero decryption)
 mxtp cookies doctor                         # browsers, decryption, DevTools port (counts only)
 mxtp cookies sync                           # run one sync now
 mxtp cookies launch [--browser B] [--port N] [--url U]  # open a dedicated Chromium browser for sink injection
@@ -201,7 +202,7 @@ mxtp cookies revoke-all                     # needs your passkey: prints the hub
 See [Artifacts](/artifacts/). Artifacts must be on (`mxtp settings artifacts on`).
 
 ```sh
-mxtp artifacts publish <folder|file.html|file.md|file.zip> --slug S [--title T] [--message M] [--preview]
+mxtp artifacts publish|import <folder|file.html|file.md|file.zip> --slug S [--title T] [--message M] [--preview]
 mxtp artifacts list [--json]
 mxtp artifacts show <slug> [--json]
 mxtp artifacts versions <slug> [--json]

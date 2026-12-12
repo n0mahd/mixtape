@@ -9,7 +9,7 @@
     <ul class="rows">
       {% for m in v.machines %}
       <li id="signin-machine-{{ m.id }}">
-        {% if page.signed_in %}<form class="row static signin-machine" method="post" action="/browser-signins/machines/{{ m.id }}/role" data-optimistic data-refresh="page-totals machines signin-tabs signin-domains">
+        {% if page.signed_in %}<form class="row static signin-machine" method="post" action="/browser-signins/machines/{{ m.id }}/role" data-optimistic data-refresh="page-totals machines signin-tabs signin-domains signin-discovered">
         <input type="hidden" name="csrf" value="{{ page.csrf }}">
         <input type="hidden" name="current" value="{{ m.role }}">{% else %}<div class="row static signin-machine">{% endif %}
         <span class="row-main"><span class="row-name plain">{{ m.name }}</span>{% if m.is_source() || m.is_sink() %}<span class="row-desc consent">{% if m.is_source() %}<span class="consent-mark" title="{% if m.consent_source %}Agreed on this machine to share sign-ins{% else %}Hasn't agreed on this machine to share sign-ins{% endif %}">Shares sign-ins {% if m.consent_source %}✓{% else %}—{% endif %}</span>{% endif %}{% if m.is_sink() %}{% if m.is_source() %} {% endif %}<span class="consent-mark" title="Hub-controlled: receives synced sign-ins when a synced Chromium browser is open">Receiving sign-ins</span>{% if !m.sink_line.is_empty() %} · <span data-sink-status>{{ m.sink_line }}</span>{% endif %}{% endif %}</span>{% endif %}</span>
@@ -34,7 +34,7 @@
 
   <section class="section" id="policy" aria-labelledby="signin-policy">
     <div class="section-head"><h2 id="signin-policy">Policy</h2></div>
-    {% if !page.signed_in %}<div class="setting-row">{% else if v.blocklist %}<form class="setting-row" method="post" action="/browser-signins/policy" data-optimistic data-refresh="page-totals policy signin-tabs signin-domains">
+    {% if !page.signed_in %}<div class="setting-row">{% else if v.blocklist %}<form class="setting-row" method="post" action="/browser-signins/policy" data-optimistic data-refresh="page-totals policy signin-tabs signin-domains signin-discovered">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">{% else %}<form class="setting-row" method="post" action="/browser-signins/policy" data-confirm="cookies_blocklist">
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <input type="hidden" name="mode" value="blocklist">
@@ -71,5 +71,50 @@
   </form>
 
   {% include "cookies_domains.html" %}
+
+  <div id="signin-discovered"{% if v.discovered.is_empty() %} hidden{% endif %}>
+    {% if !v.discovered.is_empty() %}
+    <section class="section" data-fold="cookies-discovered" aria-labelledby="signin-discovered-head">
+      <div class="section-head is-collapsible">
+        <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+          <h2 id="signin-discovered-head">From your browsers</h2><span class="count">{{ v.discovered.len() }}</span>
+        </button>
+        <span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser domain discovery" aria-expanded="false" aria-controls="info-signin-discovered">i</button><span class="info-pop" role="tooltip" id="info-signin-discovered">Domain names read read-only from sharing machines' browsers without decrypting cookies or touching your OS keychain. Banking, password-manager, government, and blocked sites are excluded.</span></span>
+        <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand From your browsers"><span class="chev" aria-hidden="true"></span></button>
+      </div>
+      <div class="section-body">
+        <ul class="rows">
+          {% for d in v.discovered %}
+          <li data-discovered-row="{{ d.domain }}">
+            <div class="row static signin-discovered-row">
+              <span class="row-main">
+                <span class="row-name mono">{{ d.domain }}</span>
+                <span class="signin-discovered-pills">
+                  {% for m in d.machines %}<span class="badge badge-muted">{{ m }}</span>{% endfor %}
+                  {% for b in d.browsers %}<span class="chip"><span class="chip-name">{{ b }}</span></span>{% endfor %}
+                </span>
+              </span>
+              {% if page.signed_in %}
+              <form class="inline-form" method="post" action="/browser-signins/keep" data-optimistic data-refresh="page-totals signin-tabs signin-domains signin-discovered">
+                <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                <input type="hidden" name="domain" value="{{ d.domain }}">
+                <input type="hidden" name="next" value="/cookies?show={{ show }}">
+                <button class="button-ink button-small" type="submit" aria-label="Add {{ d.domain }}">Add</button>
+                <p class="marginalia warn-note" data-error hidden role="alert"></p>
+              </form>
+              {% else if page.can_sign_in %}
+              <a class="link-cap" href="/signin?next=/cookies%23signin-discovered">Sign in to add</a>
+              {% endif %}
+            </div>
+          </li>
+          {% endfor %}
+        </ul>
+        <div class="setting-row signin-discovered-foot">
+          <details class="cli-disclosure"><summary>CLI</summary><span class="cli-disclosure-body"><code class="mono">mxtp cookies discover</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp cookies discover">Copy</button></span></details>
+        </div>
+      </div>
+    </section>
+    {% endif %}
+  </div>
 </div>
 {% endblock %}

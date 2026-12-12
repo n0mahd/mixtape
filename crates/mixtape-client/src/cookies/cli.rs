@@ -15,7 +15,9 @@ use super::discover::Os;
 use super::sink_state::{self, SinkState};
 
 /// The verbs handled here; the rest go to the hub.
-pub const LOCAL: &[&str] = &["enable", "disable", "status", "doctor", "sync", "launch"];
+pub const LOCAL: &[&str] = &[
+    "enable", "disable", "status", "doctor", "sync", "launch", "discover",
+];
 
 /// Whether `args` (after `cookies`) is a local command.
 #[must_use]
@@ -103,6 +105,7 @@ pub fn run(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
             })
         }
         "launch" => launch(paths, rest),
+        "discover" => discover_cmd(paths, rest),
         other => Err(format!("unknown: mxtp cookies {other}")),
     }
 }
@@ -334,6 +337,106 @@ fn launch(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Zero-decryption local browser cookie domain discovery (`mxtp cookies discover [--json]`).
+/// Reads ONLY distinct normalized hostnames from local browser stores (never decrypts cookies,
+/// never touches OS keychains, and excludes sensitive/blocklisted domains). If this machine is
+/// paired with a hub, also annotates whether each domain is already on Mixtape's allowlist.
+fn discover_cmd(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
+    only(args, &["--json"])?;
+    let json_out = args.contains(&"--json");
+    let config = Config::load(&paths.config).ok();
+    let policy = config.as_ref().and_then(|cfg| {
+        crate::http::cookie_policy(&cfg.hub, &cfg.token, None)
+            .ok()
+            .flatten()
+    });
+
+    let mut blocked: Vec<String> = Vec::new();
+    let mut hard_hosts: Vec<String> = Vec::new();
+    if let Some(cfg) = &config
+        && let Some(h) = super::hub_host(&cfg.hub)
+    {
+        blocked.push(h.clone());
+        hard_hosts.push(h);
+    }
+    if let Some(p) = &policy {
+        for h in &p.hard_block_hosts {
+            blocked.push(h.clone());
+            hard_hosts.push(h.clone());
+        }
+        for r in &p.policy.rules {
+            if r.verdict == mixtape_core::cookies::Verdict::Revoke {
+                blocked.push(r.pattern.clone());
+            }
+        }
+    }
+    blocked.sort();
+    blocked.dedup();
+    hard_hosts.sort();
+    hard_hosts.dedup();
+
+    let blocked_refs: Vec<&str> = blocked.iter().map(String::as_str).collect();
+    let hard_refs: Vec<&str> = hard_hosts.iter().map(String::as_str).collect();
+    let found = super::discover::discover_domains(&paths.home, Os::here(), &blocked_refs);
+
+    let rows: Vec<serde_json::Value> = found
+        .iter()
+        .map(|d| {
+            let in_allowlist = policy.as_ref().map(|p| {
+                p.policy.domain_status(&d.domain, &hard_refs) == mixtape_core::cookies::Status::Kept
+            });
+            let browsers: Vec<&str> = d.browsers.iter().map(|b| b.slug()).collect();
+            json!({
+                "domain": d.domain,
+                "browsers": browsers,
+                "in_allowlist": in_allowlist,
+            })
+        })
+        .collect();
+
+    if json_out {
+        let out = json!({
+            "hub_checked": policy.is_some(),
+            "zero_decryption": true,
+            "domains": rows,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if found.is_empty() {
+        println!("No non-sensitive browser cookie domains found (read-only, zero decryption).");
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "Discovered {} site {} in local browsers (read-only, zero decryption):",
+        found.len(),
+        if found.len() == 1 {
+            "domain"
+        } else {
+            "domains"
+        }
+    );
+    for (d, row) in found.iter().zip(&rows) {
+        let browsers: Vec<&str> = d.browsers.iter().map(|b| b.name()).collect();
+        let status = match row["in_allowlist"].as_bool() {
+            Some(true) => "  [in allowlist]",
+            Some(false) | None => "",
+        };
+        println!("  {}  ({}){status}", d.domain, browsers.join(", "));
+    }
+    if let Some(cfg) = &config {
+        println!(
+            "Add sites to your allowlist on {}/cookies.",
+            cfg.hub.trim_end_matches('/')
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,6 +479,17 @@ mod tests {
             ExitCode::FAILURE,
             "sync reports failure when hub is unreachable even without local consent"
         );
-        assert!(is_local(&["status"]) && is_local(&[]) && !is_local(&["list"]));
+        assert!(
+            is_local(&["status"])
+                && is_local(&[])
+                && is_local(&["discover"])
+                && !is_local(&["list"])
+        );
+        assert_eq!(run(&paths, &["discover"]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(
+            run(&paths, &["discover", "--json"]).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(run(&paths, &["discover", "--unknown"]).is_err());
     }
 }

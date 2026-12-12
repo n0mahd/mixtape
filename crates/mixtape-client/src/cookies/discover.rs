@@ -6,9 +6,14 @@
 //! `Default`); each keeps `Network/Cookies` (or `Cookies` before that move), encrypted
 //! with a key from the OS keyring ([`Keyring`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use mixtape_core::cookies::{Browser, BrowserFamily};
+use mixtape_core::cookies::{
+    Browser, BrowserFamily, DiscoveredCookieDomain, MAX_DISCOVERED_COOKIE_DOMAINS,
+    normalize_discovered_cookie_domain, normalize_domain, rule_matches,
+};
+use zeroize::Zeroizing;
 
 /// Which OS's paths to use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,7 +167,11 @@ impl Profile {
 
 /// `profiles.ini`'s profiles: (name, folder, default).
 fn firefox_profiles(root: &Path) -> Vec<(String, PathBuf, bool)> {
-    let Ok(text) = std::fs::read_to_string(root.join("profiles.ini")) else {
+    let ini = root.join("profiles.ini");
+    let Ok(bytes) = mixtape_fs::safe_path::read_bounded_regular(&ini, 1 << 20) else {
+        return Vec::new();
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
         return Vec::new();
     };
     let mut out: Vec<(String, PathBuf, bool)> = Vec::new();
@@ -227,17 +236,19 @@ fn firefox_profiles(root: &Path) -> Vec<(String, PathBuf, bool)> {
 }
 
 /// `Local State`'s profile folders, or `Default` when it lists none.
+/// Reads ONLY `profile.info_cache` folder names (never `os_crypt` or encryption keys).
 fn chromium_profiles(root: &Path) -> Vec<String> {
-    let listed: Vec<String> = std::fs::read(root.join("Local State"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| {
-            v.get("profile")?
-                .get("info_cache")?
-                .as_object()
-                .map(|m| m.keys().cloned().collect())
-        })
-        .unwrap_or_default();
+    let listed: Vec<String> =
+        mixtape_fs::safe_path::read_bounded_regular(&root.join("Local State"), 4 << 20)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| {
+                v.get("profile")?
+                    .get("info_cache")?
+                    .as_object()
+                    .map(|m| m.keys().cloned().collect())
+            })
+            .unwrap_or_default();
     if listed.is_empty() {
         vec!["Default".to_owned()]
     } else {
@@ -375,6 +386,205 @@ pub fn installed(home: &Path, os: Os) -> Vec<Browser> {
     out
 }
 
+/// Largest Safari `.binarycookies` file read during zero-decryption domain discovery.
+const MAX_BINARYCOOKIES_BYTES: u64 = 32 << 20;
+/// Maximum pages / cookies walked in a Safari `.binarycookies` file.
+const MAX_BINARYCOOKIES_PAGES: usize = 4096;
+const MAX_BINARYCOOKIES_PER_PAGE: usize = 8192;
+const MAX_BINARYCOOKIES_TOTAL_RECORDS: usize = 32_768;
+
+/// Relative paths under `home` where macOS Safari keeps `Cookies.binarycookies`.
+const SAFARI_BINARYCOOKIES: &[&str] = &[
+    "Library/Cookies/Cookies.binarycookies",
+    "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+];
+
+/// Reads ONLY the domain (`url_offset`) C-strings from a Safari `.binarycookies` buffer.
+/// Never reads `name_offset`, `path_offset`, or `value_offset`.
+fn safari_binarycookies_domains(data: &[u8]) -> Vec<String> {
+    if data.len() < 8 || &data[..4] != b"cook" {
+        return Vec::new();
+    }
+    let page_count = usize::try_from(u32::from_be_bytes(
+        data[4..8].try_into().unwrap_or_default(),
+    ))
+    .unwrap_or(0)
+    .min(MAX_BINARYCOOKIES_PAGES);
+    let sizes_end = match 8usize.checked_add(page_count.saturating_mul(4)) {
+        Some(end) if end <= data.len() => end,
+        _ => return Vec::new(),
+    };
+    let mut page_sizes = Vec::with_capacity(page_count);
+    for i in 0..page_count {
+        let off = 8 + i * 4;
+        let sz = usize::try_from(u32::from_be_bytes(
+            data[off..off + 4].try_into().unwrap_or_default(),
+        ))
+        .unwrap_or(0);
+        page_sizes.push(sz);
+    }
+    let mut out = BTreeSet::new();
+    let mut total_records = 0usize;
+    let mut cursor = sizes_end;
+    'pages: for sz in page_sizes {
+        let Some(page_end) = cursor.checked_add(sz) else {
+            break;
+        };
+        let Some(page) = data.get(cursor..page_end) else {
+            break;
+        };
+        cursor = page_end;
+        if page.len() < 8 || page[..4] != [0x00, 0x00, 0x01, 0x00] {
+            continue;
+        }
+        let n_cookies = usize::try_from(u32::from_le_bytes(
+            page[4..8].try_into().unwrap_or_default(),
+        ))
+        .unwrap_or(0)
+        .min(MAX_BINARYCOOKIES_PER_PAGE);
+        let offsets_end = match 8usize.checked_add(n_cookies.saturating_mul(4)) {
+            Some(end) if end <= page.len() => end,
+            _ => continue,
+        };
+        for i in 0..n_cookies {
+            if total_records >= MAX_BINARYCOOKIES_TOTAL_RECORDS {
+                break 'pages;
+            }
+            total_records += 1;
+            let off_pos = 8 + i * 4;
+            let cookie_off = usize::try_from(u32::from_le_bytes(
+                page[off_pos..off_pos + 4].try_into().unwrap_or_default(),
+            ))
+            .unwrap_or(0);
+            // Cookie record header: size(4), unknown(4), flags(4), unknown(4), url_offset(4)...
+            // We read ONLY `size` and `url_offset` and never touch name/path/value offsets.
+            let Some(hdr) = page.get(cookie_off..cookie_off.saturating_add(20)) else {
+                continue;
+            };
+            let cookie_size =
+                usize::try_from(u32::from_le_bytes(hdr[0..4].try_into().unwrap_or_default()))
+                    .unwrap_or(0);
+            let url_off = usize::try_from(u32::from_le_bytes(
+                hdr[16..20].try_into().unwrap_or_default(),
+            ))
+            .unwrap_or(0);
+            if cookie_size == 0 || url_off < 20 || url_off >= cookie_size {
+                continue;
+            }
+            let Some(cookie_slice) = page.get(cookie_off..cookie_off.saturating_add(cookie_size))
+            else {
+                continue;
+            };
+            let rest = &cookie_slice[url_off..];
+            let nul = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+            if nul > 0
+                && nul <= mixtape_core::cookies::MAX_DOMAIN + 1
+                && let Ok(host) = std::str::from_utf8(&rest[..nul])
+            {
+                out.insert(host.to_owned());
+            }
+        }
+        let _ = offsets_end;
+    }
+    out.into_iter().collect()
+}
+
+/// Reads distinct raw hostnames from one SQLite cookie database without decrypting,
+/// touching OS keychains, or reading `value` / `encrypted_value` columns. Refuses symlinks.
+fn read_sqlite_hosts_only(home: &Path, profile: &Profile) -> Vec<String> {
+    if !mixtape_fs::safe_path::check_no_symlinks_along(home, &profile.db, false).unwrap_or(false) {
+        return Vec::new();
+    }
+    let Ok(db) = super::sqlite::Db::open_no_symlinks(&profile.db) else {
+        return Vec::new();
+    };
+    let (table_name, host_col_name, partition_col_name) = match profile.browser.family() {
+        BrowserFamily::Chromium => ("cookies", "host_key", Some("top_frame_site_key")),
+        BrowserFamily::Firefox => ("moz_cookies", "host", Some("originAttributes")),
+        BrowserFamily::Safari => return Vec::new(),
+    };
+    let Ok(table) = db.table(table_name) else {
+        return Vec::new();
+    };
+    let Some(host_col) = table.col(host_col_name) else {
+        return Vec::new();
+    };
+    let partition_col = partition_col_name.and_then(|name| table.col(name));
+    db.column_texts(&table, host_col, partition_col)
+        .unwrap_or_default()
+}
+
+/// Zero-decryption, domain-names-only discovery across every supported browser under `home`.
+///
+/// **Strict privacy invariant:** NEVER decrypts cookies, NEVER accesses OS keychains /
+/// Secret Service / `KWallet` / macOS Keychain / DPAPI / `Local State` encryption keys, and
+/// NEVER reads `value` or `encrypted_value` columns. Refuses symlinks along every path,
+/// normalizes domains to clean site names, excludes internal/localhost/IP/secret-shaped
+/// strings, excludes every domain matching `blocked_hosts` (Hub host, hard blocks, and
+/// revoked rules) and the default sensitive-domain blocklist, and caps the result at
+/// [`MAX_DISCOVERED_COOKIE_DOMAINS`].
+#[must_use]
+pub fn discover_domains(
+    home: &Path,
+    os: Os,
+    blocked_hosts: &[&str],
+) -> Vec<DiscoveredCookieDomain> {
+    let mut by_domain: BTreeMap<String, BTreeSet<Browser>> = BTreeMap::new();
+    let mut record = |raw_host: &str, browser: Browser| {
+        if let Ok(raw_norm) = normalize_domain(raw_host.trim())
+            && blocked_hosts
+                .iter()
+                .any(|blocked| !blocked.is_empty() && rule_matches(blocked, &raw_norm))
+        {
+            return;
+        }
+        let Some(site) = normalize_discovered_cookie_domain(raw_host) else {
+            return;
+        };
+        if blocked_hosts
+            .iter()
+            .any(|blocked| !blocked.is_empty() && rule_matches(blocked, &site))
+        {
+            return;
+        }
+        by_domain.entry(site).or_default().insert(browser);
+    };
+
+    for profile in all(home, os) {
+        for raw_host in read_sqlite_hosts_only(home, &profile) {
+            record(&raw_host, profile.browser);
+        }
+    }
+
+    if os == Os::MacOs {
+        for rel in SAFARI_BINARYCOOKIES {
+            let path = home.join(rel);
+            if !mixtape_fs::safe_path::check_no_symlinks_along(home, &path, false).unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(raw) =
+                mixtape_fs::safe_path::read_bounded_regular(&path, MAX_BINARYCOOKIES_BYTES)
+            else {
+                continue;
+            };
+            let buf = Zeroizing::new(raw);
+            for raw_host in safari_binarycookies_domains(&buf) {
+                record(&raw_host, Browser::Safari);
+            }
+        }
+    }
+
+    by_domain
+        .into_iter()
+        .take(MAX_DISCOVERED_COOKIE_DOMAINS)
+        .map(|(domain, browsers)| DiscoveredCookieDomain {
+            domain,
+            browsers: browsers.into_iter().collect(),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,5 +667,177 @@ mod tests {
             keyring(Browser::Chrome).unwrap().macos[0].0,
             "Chrome Safe Storage"
         );
+    }
+
+    fn build_binarycookies(records: &[(&str, &str, &str)]) -> Vec<u8> {
+        let mut page = Vec::new();
+        page.extend_from_slice(&[0x00, 0x00, 0x01, 0x00]);
+        page.extend_from_slice(&u32::try_from(records.len()).unwrap().to_le_bytes());
+        let header_size = 8 + records.len() * 4 + 4;
+        let mut cookies_buf = Vec::new();
+        let mut offsets = Vec::new();
+        for &(domain, name, value) in records {
+            offsets.push(u32::try_from(header_size + cookies_buf.len()).unwrap());
+            let url_off: u32 = 48;
+            let name_off: u32 = url_off + u32::try_from(domain.len()).unwrap() + 1;
+            let path_off: u32 = name_off + u32::try_from(name.len()).unwrap() + 1;
+            let value_off: u32 = path_off + 2; // "/\0"
+            let size: u32 = value_off + u32::try_from(value.len()).unwrap() + 1;
+            let mut rec = Vec::with_capacity(size as usize);
+            rec.extend_from_slice(&size.to_le_bytes());
+            rec.extend_from_slice(&0u32.to_le_bytes());
+            rec.extend_from_slice(&0u32.to_le_bytes());
+            rec.extend_from_slice(&0u32.to_le_bytes());
+            rec.extend_from_slice(&url_off.to_le_bytes());
+            rec.extend_from_slice(&name_off.to_le_bytes());
+            rec.extend_from_slice(&path_off.to_le_bytes());
+            rec.extend_from_slice(&value_off.to_le_bytes());
+            rec.extend_from_slice(&[0u8; 16]); // end header + dates
+            rec.extend_from_slice(domain.as_bytes());
+            rec.push(0);
+            rec.extend_from_slice(name.as_bytes());
+            rec.push(0);
+            rec.extend_from_slice(b"/\0");
+            rec.extend_from_slice(value.as_bytes());
+            rec.push(0);
+            assert_eq!(rec.len(), size as usize);
+            cookies_buf.extend_from_slice(&rec);
+        }
+        for off in offsets {
+            page.extend_from_slice(&off.to_le_bytes());
+        }
+        page.extend_from_slice(&0u32.to_le_bytes());
+        page.extend_from_slice(&cookies_buf);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"cook");
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&u32::try_from(page.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(&page);
+        out
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn discover_domains_reads_hosts_only_with_zero_decryption_and_refuses_symlinks() {
+        let home = tempfile::tempdir().unwrap();
+
+        // 1. Chromium DB with encrypted v11 blobs (no keyring!), sensitive/blocked/partitioned/localhost rows.
+        let chrome_dir = home.path().join(".config/google-chrome/Default/Network");
+        std::fs::create_dir_all(&chrome_dir).unwrap();
+        let chrome_db = chrome_dir.join("Cookies");
+        let chrome_sql = "\
+CREATE TABLE cookies (host_key TEXT, top_frame_site_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT);\n\
+INSERT INTO cookies VALUES ('.github.com', '', 'sid', '', X'763131deadbeefcafebabe0011223344', '/');\n\
+INSERT INTO cookies VALUES ('api.github.com', '', 'api', '', X'76313100112233445566778899aabbcc', '/');\n\
+INSERT INTO cookies VALUES ('www.linear.app', '', 'lin', '', X'76313100112233445566778899aabbcc', '/');\n\
+INSERT INTO cookies VALUES ('.chase.com', '', 'bnk', '', X'76313100112233445566778899aabbcc', '/');\n\
+INSERT INTO cookies VALUES ('.1password.com', '', 'pw', '', X'76313100112233445566778899aabbcc', '/');\n\
+INSERT INTO cookies VALUES ('.blocked-by-hub.example', '', 'x', '', X'76313100112233445566778899aabbcc', '/');\n\
+INSERT INTO cookies VALUES ('partitioned.example', 'https://other.example', 'p', '', X'76313100112233445566778899aabbcc', '/');\n\
+INSERT INTO cookies VALUES ('localhost', '', 'l', 'v', X'', '/');\n\
+INSERT INTO cookies VALUES ('127.0.0.1', '', 'i', 'v', X'', '/');";
+        let Ok(out) = std::process::Command::new("sqlite3")
+            .arg(&chrome_db)
+            .arg(chrome_sql)
+            .output()
+        else {
+            return;
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // 2. Firefox DB with github.com + notion.so + container row + bank.
+        let ff_root = home.path().join(".mozilla/firefox");
+        let ff_prof = ff_root.join("abc.default-release");
+        std::fs::create_dir_all(&ff_prof).unwrap();
+        std::fs::write(
+            ff_root.join("profiles.ini"),
+            "[Profile0]\nName=default-release\nIsRelative=1\nPath=abc.default-release\nDefault=1\n",
+        )
+        .unwrap();
+        let ff_db = ff_prof.join("cookies.sqlite");
+        let ff_sql = "\
+CREATE TABLE moz_cookies (originAttributes TEXT, name TEXT, value TEXT, host TEXT, path TEXT);\n\
+INSERT INTO moz_cookies VALUES ('', 'sid', 'secret-plain-value', '.github.com', '/');\n\
+INSERT INTO moz_cookies VALUES ('', 'tok', 'another-secret', 'www.notion.so', '/');\n\
+INSERT INTO moz_cookies VALUES ('^userContextId=1', 'c', 'x', 'container.example', '/');\n\
+INSERT INTO moz_cookies VALUES ('', 'b', 'x', 'private-bank.example', '/');";
+        let out = std::process::Command::new("sqlite3")
+            .arg(&ff_db)
+            .arg(ff_sql)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // 3. Symlinked Brave DB pointing at an outside SQLite file must be refused.
+        let outside = tempfile::tempdir().unwrap();
+        let outside_db = outside.path().join("Cookies");
+        let out = std::process::Command::new("sqlite3")
+            .arg(&outside_db)
+            .arg("CREATE TABLE cookies (host_key TEXT, top_frame_site_key TEXT, name TEXT, value TEXT, encrypted_value BLOB); INSERT INTO cookies VALUES ('symlink-escaped.example', '', 's', 'v', X'');")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let brave_dir = home
+            .path()
+            .join(".config/BraveSoftware/Brave-Browser/Default/Network");
+        std::fs::create_dir_all(&brave_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_db, brave_dir.join("Cookies")).unwrap();
+
+        let discovered = discover_domains(home.path(), Os::Linux, &["blocked-by-hub.example"]);
+        let map: BTreeMap<String, Vec<Browser>> = discovered
+            .into_iter()
+            .map(|d| (d.domain, d.browsers))
+            .collect();
+        assert_eq!(
+            map.get("github.com").map(Vec::as_slice),
+            Some(&[Browser::Firefox, Browser::Chrome][..])
+        );
+        assert_eq!(
+            map.get("linear.app").map(Vec::as_slice),
+            Some(&[Browser::Chrome][..])
+        );
+        assert_eq!(
+            map.get("notion.so").map(Vec::as_slice),
+            Some(&[Browser::Firefox][..])
+        );
+        for excluded in [
+            "chase.com",
+            "1password.com",
+            "blocked-by-hub.example",
+            "partitioned.example",
+            "container.example",
+            "private-bank.example",
+            "symlink-escaped.example",
+            "localhost",
+            "127.0.0.1",
+        ] {
+            assert!(
+                !map.contains_key(excluded),
+                "{excluded} must never be discovered: {map:?}"
+            );
+        }
+
+        // 4. Safari .binarycookies domain-only parsing on macOS.
+        let mac_home = tempfile::tempdir().unwrap();
+        let safari_dir = mac_home.path().join("Library/Cookies");
+        std::fs::create_dir_all(&safari_dir).unwrap();
+        let bin = build_binarycookies(&[
+            (".figma.com", "sid", "safari-secret-value"),
+            (".paypal.com", "sid", "bank-secret"),
+        ]);
+        std::fs::write(safari_dir.join("Cookies.binarycookies"), bin).unwrap();
+        let mac_found = discover_domains(mac_home.path(), Os::MacOs, &[]);
+        assert_eq!(mac_found.len(), 1);
+        assert_eq!(mac_found[0].domain, "figma.com");
+        assert_eq!(mac_found[0].browsers, vec![Browser::Safari]);
     }
 }

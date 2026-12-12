@@ -954,6 +954,62 @@ pub fn t3_overlay_enabled(home: &Path, t3: &crate::config::T3Config) -> bool {
     fs::symlink_metadata(&unit).is_ok_and(|m| m.is_file())
 }
 
+/// Zero-decryption, domain-names-only browser discovery for [`mixtape_core::distribution::Report`].
+///
+/// Strictly respects opt-in privacy gating on both sides: returns an empty list without
+/// opening any browser database whenever local cookie source sharing (`[cookies] source = true`)
+/// is off OR the hub's cookie policy is disabled / cannot be confirmed enabled. Always excludes
+/// the hub's own host, `policy.hard_block_hosts`, custom `Verdict::Revoke` blocklist rules,
+/// and the default sensitive-domain blocklist.
+#[must_use]
+pub fn discovered_cookie_domains(
+    paths: &crate::config::Paths,
+    config: &crate::config::Config,
+) -> Vec<mixtape_core::distribution::DiscoveredCookieDomain> {
+    if !config.cookies.source {
+        return Vec::new();
+    }
+    let policy = crate::http::cookie_policy(&config.hub, &config.token, None)
+        .ok()
+        .flatten();
+    discovered_cookie_domains_with_policy(paths, config, policy.as_ref())
+}
+
+/// Pure policy-checked helper behind [`discovered_cookie_domains`].
+#[must_use]
+pub(crate) fn discovered_cookie_domains_with_policy(
+    paths: &crate::config::Paths,
+    config: &crate::config::Config,
+    policy: Option<&mixtape_core::cookies::PolicyAnswer>,
+) -> Vec<mixtape_core::distribution::DiscoveredCookieDomain> {
+    if !config.cookies.source {
+        return Vec::new();
+    }
+    let Some(policy) = policy.filter(|p| p.enabled) else {
+        return Vec::new();
+    };
+    let mut blocked: Vec<String> = Vec::new();
+    if let Some(hub) = crate::cookies::hub_host(&config.hub) {
+        blocked.push(hub);
+    }
+    for host in &policy.hard_block_hosts {
+        blocked.push(host.clone());
+    }
+    for rule in &policy.policy.rules {
+        if rule.verdict == mixtape_core::cookies::Verdict::Revoke {
+            blocked.push(rule.pattern.clone());
+        }
+    }
+    blocked.sort();
+    blocked.dedup();
+    let blocked_refs: Vec<&str> = blocked.iter().map(String::as_str).collect();
+    crate::cookies::discover::discover_domains(
+        &paths.home,
+        crate::cookies::discover::Os::here(),
+        &blocked_refs,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1356,5 +1412,98 @@ mod tests {
         assert_eq!(claude.len(), 1);
         assert_eq!(claude[0].name, "shared");
         assert_eq!(claude[0].key, "subagent:~/.claude/agents/shared.md");
+    }
+
+    #[test]
+    fn discovered_cookie_domains_is_empty_when_source_consent_is_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let paths = crate::config::Paths::new(&home);
+        let chrome_root = crate::cookies::discover::roots(
+            mixtape_core::cookies::Browser::Chrome,
+            crate::cookies::discover::Os::here(),
+        )[0];
+        let chrome_dir = home.join(chrome_root).join("Default/Network");
+        fs::create_dir_all(&chrome_dir).unwrap();
+        let chrome_db = chrome_dir.join("Cookies");
+        let sql = "\
+CREATE TABLE cookies (host_key TEXT, top_frame_site_key TEXT, name TEXT, value TEXT, encrypted_value BLOB);\n\
+INSERT INTO cookies VALUES ('.linear.app', '', 'sid', '', X'763131deadbeef');\n\
+INSERT INTO cookies VALUES ('.hub.example.org', '', 's', '', X'763131deadbeef');\n\
+INSERT INTO cookies VALUES ('.chase.com', '', 'b', '', X'763131deadbeef');\n\
+INSERT INTO cookies VALUES ('private.company.com', '', 'c', '', X'763131deadbeef');\n\
+INSERT INTO cookies VALUES ('mycreditunion.example', '', 'm', '', X'763131deadbeef');";
+        let Ok(out) = std::process::Command::new("sqlite3")
+            .arg(&chrome_db)
+            .arg(sql)
+            .output()
+        else {
+            return;
+        };
+        assert!(out.status.success());
+
+        let mut cfg = crate::config::Config {
+            hub: "https://hub.example.org".into(),
+            client_id: "c1".into(),
+            token: "t1".into(),
+            machine: "laptop".into(),
+            adopt: Vec::new(),
+            project_roots: Vec::new(),
+            memory_store: None,
+            cookies: crate::config::CookiesConfig::default(),
+            artifacts: crate::config::ArtifactsConfig::default(),
+            board_remote_actions: false,
+        };
+        let mut policy = mixtape_core::cookies::PolicyAnswer {
+            protocol: 1,
+            enabled: true,
+            role: mixtape_core::cookies::Role::Source,
+            browser: None,
+            policy: mixtape_core::cookies::Policy {
+                version: 1,
+                mode: mixtape_core::cookies::Mode::Allowlist,
+                rules: vec![
+                    mixtape_core::cookies::Rule {
+                        pattern: "private.company.com".into(),
+                        verdict: mixtape_core::cookies::Verdict::Revoke,
+                    },
+                    mixtape_core::cookies::Rule {
+                        pattern: "mycreditunion.example".into(),
+                        verdict: mixtape_core::cookies::Verdict::Revoke,
+                    },
+                ],
+                revoked: Vec::new(),
+            },
+            hard_block_hosts: vec!["hub.example.org".into()],
+            hard_block_names: Vec::new(),
+        };
+        // Off locally -> zero data reported.
+        assert_eq!(
+            discovered_cookie_domains_with_policy(&paths, &cfg, Some(&policy)),
+            []
+        );
+
+        // Enabled locally, but policy missing/unconfirmed or disabled on hub -> zero data reported.
+        cfg.cookies.source = true;
+        assert_eq!(
+            discovered_cookie_domains_with_policy(&paths, &cfg, None),
+            []
+        );
+        policy.enabled = false;
+        assert_eq!(
+            discovered_cookie_domains_with_policy(&paths, &cfg, Some(&policy)),
+            []
+        );
+
+        // Both local source consent AND hub Cookie Sync enabled -> only clean non-hub,
+        // non-sensitive, non-custom-blocklisted domains (blocked subdomains never collapse).
+        policy.enabled = true;
+        let found = discovered_cookie_domains_with_policy(&paths, &cfg, Some(&policy));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].domain, "linear.app");
+        assert_eq!(
+            found[0].browsers,
+            vec![mixtape_core::cookies::Browser::Chrome]
+        );
     }
 }

@@ -247,12 +247,63 @@ pub(crate) async fn api_release(
 pub(crate) async fn api_report(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(report): Json<Report>,
+    Json(mut report): Json<Report>,
 ) -> Result<Response, AppError> {
     let w = writer(&s)?;
     let Some(client) = w.clients.authenticate(&headers) else {
         return Ok((StatusCode::UNAUTHORIZED, "Unknown client token.\n").into_response());
     };
+    if !w.settings().cookies {
+        report.cookie_domains_discovered.clear();
+    } else if let Some(store) = &s.cookies {
+        let hub_host = mixtape_core::cookies::port::CookieStore::hub_host(store.as_ref());
+        let Ok(index) = mixtape_core::cookies::port::CookieStore::index(store.as_ref()) else {
+            report.cookie_domains_discovered.clear();
+            let news = w
+                .clients
+                .record_news(
+                    &client.id,
+                    Some(report),
+                    &crate::clients::Build::of(&headers),
+                )
+                .map_err(AppError::Bad)?;
+            if news {
+                s.ui_events.bump();
+            }
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        };
+        let revoked_rules: Vec<String> = index
+            .policy
+            .rules
+            .iter()
+            .filter(|r| r.verdict == mixtape_core::cookies::Verdict::Revoke)
+            .map(|r| r.pattern.clone())
+            .collect();
+        let is_blocked = |raw: &str| {
+            let trimmed = raw.trim();
+            let normalized = mixtape_core::cookies::normalize_domain(trimmed)
+                .unwrap_or_else(|_| trimmed.to_ascii_lowercase());
+            (!hub_host.is_empty()
+                && (mixtape_core::cookies::rule_matches(hub_host, &normalized)
+                    || mixtape_core::cookies::rule_matches(hub_host, trimmed)))
+                || revoked_rules.iter().any(|p| {
+                    mixtape_core::cookies::rule_matches(p, &normalized)
+                        || mixtape_core::cookies::rule_matches(p, trimmed)
+                })
+        };
+        report
+            .cookie_domains_discovered
+            .retain(|d| !is_blocked(&d.domain));
+        report.cookie_domains_discovered =
+            mixtape_core::distribution::sanitize_discovered_cookie_domains(std::mem::take(
+                &mut report.cookie_domains_discovered,
+            ));
+        report
+            .cookie_domains_discovered
+            .retain(|d| !is_blocked(&d.domain));
+    } else {
+        report.cookie_domains_discovered.clear();
+    }
     let news = w
         .clients
         .record_news(
