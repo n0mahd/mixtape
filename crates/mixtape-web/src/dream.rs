@@ -1,6 +1,6 @@
-//! Hub side of memory dreaming: reads/writes `mixtape/dream.toml` in Knowledge, stores
-//! bounded recent run reports in `<state_dir>/dream-runs.json` (mode `0600`, secret-masked),
-//! and serves `/memory/dream`, `/api/dream/report`, and `/api/dream/status`.
+//! Hub side of Dreaming: reads/writes `mixtape/dream.toml` in Knowledge, stores bounded
+//! recent run reports in `<state_dir>/dream-runs.json` (mode `0600`, secret-masked), and
+//! serves `/settings/dream`, `/memory/dream`, `/api/dream/report`, and `/api/dream/status`.
 
 use std::path::{Path, PathBuf};
 
@@ -11,8 +11,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use mixtape_core::catalog::edit::RepoKind;
 use mixtape_core::dream::{
-    DREAM_FILE, DreamAgent, DreamCadence, DreamConfig, DreamMode, DreamRunReport, DreamStatus,
-    MAX_SUMMARY_BYTES,
+    DREAM_FILE, DreamAgent, DreamCadence, DreamConfig, DreamMode, DreamRunReport, DreamScopeMode,
+    DreamScopes, DreamStatus, MAX_SUMMARY_BYTES,
 };
 use serde::Deserialize;
 
@@ -175,9 +175,185 @@ pub(crate) struct DreamForm {
     machine: String,
     #[serde(default)]
     agent: String,
+    #[serde(default)]
+    scope_memory: String,
+    #[serde(default)]
+    scope_instructions: String,
+    #[serde(default)]
+    scope_skills: String,
 }
 
 csrf_field!(DreamForm);
+
+/// Pure patch structure shared by `/api/admin/dream` (CLI) without axum types.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DreamScopesPatch {
+    #[serde(default)]
+    pub memory: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub skills: Option<String>,
+}
+
+/// Three-state patch field distinguishing omitted (`Keep`), explicit `null` (`Clear`),
+/// and a string value (`Set`).
+#[derive(Debug, Default)]
+pub(crate) enum PatchString {
+    #[default]
+    Keep,
+    Clear,
+    Set(String),
+}
+
+fn deserialize_patch_string<'de, D>(deserializer: D) -> Result<PatchString, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::<String>::deserialize(deserializer)? {
+        Some(v) => PatchString::Set(v),
+        None => PatchString::Clear,
+    })
+}
+
+/// Pure patch payload for `PATCH /api/admin/dream`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DreamAdminPatch {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub cadence: Option<String>,
+    #[serde(default)]
+    pub session_threshold: Option<u32>,
+    #[serde(default)]
+    pub deep_interval_days: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_patch_string")]
+    pub machine: PatchString,
+    #[serde(default, deserialize_with = "deserialize_patch_string")]
+    pub agent: PatchString,
+    #[serde(default)]
+    pub scopes: Option<DreamScopesPatch>,
+    #[serde(default)]
+    pub memory: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub skills: Option<String>,
+}
+
+fn parse_scope_field(
+    raw: &str,
+    current: DreamScopeMode,
+    label: &str,
+) -> Result<DreamScopeMode, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(current);
+    }
+    DreamScopeMode::parse(trimmed)
+        .ok_or_else(|| format!("{label} mode must be Off, Suggest, or On."))
+}
+
+/// Applies an admin JSON patch onto `current`, validating paired machines, agents, and scopes.
+/// Pure business logic (no axum or `AppState` types).
+pub(crate) fn apply_admin_patch(
+    current: &DreamConfig,
+    patch: &DreamAdminPatch,
+    paired: &[crate::clients::Client],
+) -> Result<DreamConfig, String> {
+    let enabled = patch.enabled.unwrap_or(current.enabled);
+    let cadence = match patch.cadence.as_deref() {
+        Some(raw) => DreamCadence::parse(raw).ok_or_else(|| {
+            "Pick a valid Dreaming schedule (both, daily, weekly, sessions, manual).".to_owned()
+        })?,
+        None => current.cadence,
+    };
+    let session_threshold = patch.session_threshold.unwrap_or(current.session_threshold);
+    let deep_interval_days = patch
+        .deep_interval_days
+        .unwrap_or(current.deep_interval_days);
+
+    let find_paired = |name: &str| {
+        paired
+            .iter()
+            .find(|c| c.machine.eq_ignore_ascii_case(name))
+            .map(|c| c.machine.clone())
+    };
+    let machine = match &patch.machine {
+        PatchString::Keep => current.machine.clone(),
+        PatchString::Clear => None,
+        PatchString::Set(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "__none__" || trimmed.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(
+                    find_paired(trimmed)
+                        .ok_or_else(|| "Pick a paired machine for Dreaming.".to_owned())?,
+                )
+            }
+        }
+    };
+    let agent = match &patch.agent {
+        PatchString::Keep => current.agent,
+        PatchString::Clear => None,
+        PatchString::Set(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "__none__" || trimmed.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(
+                    DreamAgent::parse(trimmed)
+                        .ok_or_else(|| "Pick a supported Dreaming agent.".to_owned())?,
+                )
+            }
+        }
+    };
+
+    let mem_raw = patch
+        .memory
+        .as_deref()
+        .or_else(|| patch.scopes.as_ref().and_then(|s| s.memory.as_deref()));
+    let inst_raw = patch.instructions.as_deref().or_else(|| {
+        patch
+            .scopes
+            .as_ref()
+            .and_then(|s| s.instructions.as_deref())
+    });
+    let skills_raw = patch
+        .skills
+        .as_deref()
+        .or_else(|| patch.scopes.as_ref().and_then(|s| s.skills.as_deref()));
+
+    let scopes = DreamScopes {
+        memory: match mem_raw {
+            Some(v) => parse_scope_field(v, current.scopes.memory, "Memory")?,
+            None => current.scopes.memory,
+        },
+        instructions: match inst_raw {
+            Some(v) => parse_scope_field(v, current.scopes.instructions, "Instructions")?,
+            None => current.scopes.instructions,
+        },
+        skills: match skills_raw {
+            Some(v) => parse_scope_field(v, current.scopes.skills, "Skills")?,
+            None => current.scopes.skills,
+        },
+    };
+
+    let next = DreamConfig {
+        enabled,
+        cadence,
+        session_threshold,
+        deep_interval_days,
+        machine,
+        agent,
+        scopes,
+    };
+    next.validate()?;
+    Ok(next)
+}
 
 fn parse_bool_field(raw: &str) -> Option<bool> {
     match raw.trim() {
@@ -262,6 +438,16 @@ fn parse_enabled_config(
         }
     };
 
+    let scopes = DreamScopes {
+        memory: parse_scope_field(&f.scope_memory, current.scopes.memory, "Memory")?,
+        instructions: parse_scope_field(
+            &f.scope_instructions,
+            current.scopes.instructions,
+            "Instructions",
+        )?,
+        skills: parse_scope_field(&f.scope_skills, current.scopes.skills, "Skills")?,
+    };
+
     Ok(DreamConfig {
         enabled: true,
         cadence,
@@ -269,18 +455,33 @@ fn parse_enabled_config(
         deep_interval_days,
         machine,
         agent,
-        scopes: current.scopes,
+        scopes,
     })
 }
 
-/// `POST /memory/dream`: updates `mixtape/dream.toml` in Knowledge and triggers background
-/// sync if active. Turning Dreaming off is 1-click with no passkey re-verification; turning
-/// it on or changing policy while on requires passkey session verification (active
-/// verification window or single-use confirmation grant).
-pub(crate) async fn save(
+/// `POST /settings/dream`: primary Dreaming configuration route under Settings → Dreaming.
+pub(crate) async fn save_settings(
     State(s): State<AppState>,
     headers: HeaderMap,
     owner: Owner<Form<DreamForm>>,
+) -> Result<Response, AppError> {
+    save_with_next(s, headers, owner, "/settings#dreaming").await
+}
+
+/// `POST /memory/dream`: backwards-compatible Dreaming configuration route.
+pub(crate) async fn save_memory(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    owner: Owner<Form<DreamForm>>,
+) -> Result<Response, AppError> {
+    save_with_next(s, headers, owner, "/memory#dreaming").await
+}
+
+async fn save_with_next(
+    s: AppState,
+    headers: HeaderMap,
+    owner: Owner<Form<DreamForm>>,
+    default_next: &str,
 ) -> Result<Response, AppError> {
     let f = &owner.body.0;
     let Some(want_enabled) = parse_bool_field(&f.enabled) else {
@@ -327,7 +528,7 @@ pub(crate) async fn save(
     )
     .await;
     Ok(match res {
-        Ok(outcome) => change::respond(&s, &headers, &outcome, "/memory#dreaming").await,
+        Ok(outcome) => change::respond(&s, &headers, &outcome, default_next).await,
         Err(e) => e.into_response(&headers),
     })
 }

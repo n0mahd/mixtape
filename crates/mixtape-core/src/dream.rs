@@ -109,6 +109,26 @@ impl DreamScopeMode {
     pub const fn is_active(self) -> bool {
         !matches!(self, Self::Off)
     }
+
+    /// Numeric permissiveness rank (`Off = 0`, `Suggest = 1`, `On = 2`).
+    #[must_use]
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Suggest => 1,
+            Self::On => 2,
+        }
+    }
+
+    /// Returns the stricter (less permissive) of `self` and `other` (`Off < Suggest < On`).
+    #[must_use]
+    pub const fn stricter(self, other: Self) -> Self {
+        if self.rank() <= other.rank() {
+            self
+        } else {
+            other
+        }
+    }
 }
 
 impl fmt::Display for DreamScopeMode {
@@ -196,6 +216,18 @@ impl DreamScopes {
     #[must_use]
     pub const fn is_active(self, scope: DreamScope) -> bool {
         self.mode(scope).is_active()
+    }
+
+    /// Intersects `self` and `other` per surface, taking the stricter mode on each
+    /// (`Off < Suggest < On`). Guarantees immediate Hub downgrades take effect while
+    /// never allowing an unsigned Hub status response to escalate past signed local policy.
+    #[must_use]
+    pub const fn intersect_stricter(self, other: Self) -> Self {
+        Self {
+            memory: self.memory.stricter(other.memory),
+            instructions: self.instructions.stricter(other.instructions),
+            skills: self.skills.stricter(other.skills),
+        }
     }
 }
 
@@ -1508,5 +1540,72 @@ mod tests {
             sanitize_summary(esc_utf8, MAX_SUMMARY_BYTES),
             "ok —emdash and éaccent and trailing"
         );
+    }
+
+    #[test]
+    fn intersect_stricter_enforces_downgrades_and_blocks_escalation() {
+        use DreamScopeMode::{Off, On, Suggest};
+
+        // Pairwise ordering: Off < Suggest < On.
+        assert_eq!(On.stricter(Off), Off);
+        assert_eq!(On.stricter(Suggest), Suggest);
+        assert_eq!(Suggest.stricter(Off), Off);
+        assert_eq!(Off.stricter(On), Off);
+        assert_eq!(Suggest.stricter(On), Suggest);
+        assert_eq!(Off.stricter(Suggest), Off);
+        assert_eq!(On.stricter(On), On);
+        assert_eq!(Suggest.stricter(Suggest), Suggest);
+        assert_eq!(Off.stricter(Off), Off);
+
+        // Hub downgrades take effect immediately while Hub escalations are rejected.
+        let signed_local = DreamScopes {
+            memory: On,
+            instructions: On,
+            skills: Suggest,
+        };
+        let hub_status = DreamScopes {
+            memory: Off,
+            instructions: Suggest,
+            skills: On,
+        };
+        let effective = signed_local.intersect_stricter(hub_status);
+        assert_eq!(
+            effective,
+            DreamScopes {
+                memory: Off,
+                instructions: Suggest,
+                skills: Suggest,
+            }
+        );
+
+        // Non-escalation from Off -> On.
+        let strict_local = DreamScopes {
+            memory: Off,
+            instructions: Suggest,
+            skills: Off,
+        };
+        let permissive_hub = DreamScopes {
+            memory: On,
+            instructions: On,
+            skills: On,
+        };
+        assert_eq!(
+            strict_local.intersect_stricter(permissive_hub),
+            strict_local
+        );
+
+        // Disjoint active surfaces intersect to all Off (`!any_active()`).
+        let local_mem_only = DreamScopes {
+            memory: On,
+            instructions: Off,
+            skills: Off,
+        };
+        let hub_skills_only = DreamScopes {
+            memory: Off,
+            instructions: Off,
+            skills: On,
+        };
+        let disjoint = local_mem_only.intersect_stricter(hub_skills_only);
+        assert!(!disjoint.any_active());
     }
 }

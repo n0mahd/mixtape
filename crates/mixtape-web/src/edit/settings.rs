@@ -55,6 +55,8 @@ struct SettingsPage {
     oauth_auth_server_url: String,
     /// Active OAuth 2.1 connected apps for Remote MCP.
     connected_apps: Vec<crate::mcp_oauth::ConnectedAppRow>,
+    /// Dreaming 3-way scopes, schedule, machine, agent, and recent run history.
+    dream: crate::views::DreamView,
 }
 
 struct PasskeyWindowOption {
@@ -189,7 +191,9 @@ async fn render_settings(
     token_error: String,
 ) -> Result<Response, AppError> {
     let w = writer(s)?;
-    let frame = s.frame().await?;
+    // CRITICAL: Settings is a light page (`the_light_pages_never_read_the_catalog`).
+    // Load hub harness facts via `machine_facts()`, NEVER `s.snapshot()`.
+    let (frame, facts) = tokio::try_join!(s.frame(), s.machine_facts())?;
     let mut page = s.page_frame(headers, "/settings", "Settings", &frame);
     page.flash = flash.to_owned();
     if flash == SENT {
@@ -253,6 +257,16 @@ async fn render_settings(
             .collect(),
         unlocked_left,
     };
+    let dream_cfg = crate::dream::read_config(&s.sources.knowledge);
+    let dream_clients = w.clients.list();
+    let dream_runs = w.dream_runs.list();
+    let dream = crate::views::dream(
+        &dream_cfg,
+        &dream_clients,
+        &dream_runs,
+        &s.hub,
+        &facts.harnesses,
+    );
     let mut res = Html(
         SettingsPage {
             page,
@@ -284,6 +298,7 @@ async fn render_settings(
                 w.origin().trim_end_matches('/')
             ),
             connected_apps: w.oauth.list_connected_apps(),
+            dream,
         }
         .render()?,
     )

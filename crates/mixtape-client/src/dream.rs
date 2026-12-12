@@ -31,11 +31,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use mixtape_core::dream::{
-    DreamAgent, DreamCadence, DreamConfig, DreamMode, DreamRunReport, DreamStatus,
+    DreamAgent, DreamCadence, DreamConfig, DreamMode, DreamRunReport, DreamScopeMode, DreamScopes,
+    DreamStatus,
 };
 use serde::Serialize;
 
-use crate::config::{Config, Paths};
+use crate::cli::Io as _;
+use crate::config::{CliConfig, Config, Paths};
 use crate::{builtin_dream, fsx, http, release};
 
 /// Environment variable set in spawned dreaming agents to prevent recursive re-entry.
@@ -76,7 +78,11 @@ const TIMEOUT_READER_GRACE: Duration = Duration::from_millis(150);
 
 const DREAM_USAGE: &str = "\
 usage:
-  mxtp dream status
+  mxtp dream status [--json]
+  mxtp dream configure [--enable | --disable | --enabled true|false]
+                       [--memory off|suggest|on] [--instructions off|suggest|on] [--skills off|suggest|on]
+                       [--cadence both|daily|weekly|sessions|manual] [--sessions <1..500>] [--deep-days <1..365>]
+                       [--machine <name|none>] [--agent <claude-code|codex|opencode|antigravity|gemini|pi|none>] [--json]
   mxtp dream run [--light | --deep] [--agent <claude-code|codex|opencode|antigravity|gemini|pi>] [--dry-run]
   mxtp dream maybe";
 
@@ -369,31 +375,135 @@ pub const fn executable_name(agent: DreamAgent) -> &'static str {
 /// existing Antigravity permission rules (`256 KiB`).
 const MAX_AGY_SETTINGS_BYTES: u64 = 256 * 1024;
 
-/// Least-privilege Mixtape MCP tools granted session-only to headless Antigravity (`agy`)
-/// during Memory Dreaming (matching `assets/dream-skill/SKILL.md`: read-only hub tools plus
-/// `upsert_memory` and `bring_in` only — never `mcp(mixtape/*)` or skill/instruction/secret
-/// mutation tools).
-pub const AGY_DREAM_ALLOW_TOOLS: &[&str] = &[
-    // Read tools
-    "mcp(mixtape/mixtape_status)",
-    "mcp(mixtape/list_memory)",
-    "mcp(mixtape/read_memory)",
-    "mcp(mixtape/list_proposals)",
-    "mcp(mixtape/list_review_items)",
-    "mcp(mixtape/list_instructions)",
-    "mcp(mixtape/read_instruction)",
-    "mcp(mixtape/list_skills)",
-    "mcp(mixtape/read_skill)",
-    "mcp(mixtape/list_machines)",
-    "mcp(mixtape/list_mcp_servers)",
-    "mcp(mixtape/list_hooks)",
-    "mcp(mixtape/read_hook)",
-    "mcp(mixtape/list_subagents)",
-    "mcp(mixtape/read_subagent)",
-    // Write tools (memory + outside-note import only)
-    "mcp(mixtape/upsert_memory)",
-    "mcp(mixtape/bring_in)",
+/// Computes the least-privilege Mixtape MCP tool names granted to a headless dreaming pass
+/// dynamically from `scopes`:
+/// - Returns an empty list when all three scopes are `Off`.
+/// - Includes read-only tools for active scopes (`mixtape_status`, `list_*`, `read_*`).
+/// - Includes direct write tools (`upsert_memory` + `bring_in`, `upsert_instruction`,
+///   `upsert_skill`) ONLY when that exact surface is set to [`DreamScopeMode::On`].
+/// - Includes `propose_edit` whenever any surface is [`DreamScopeMode::Suggest`] (or when
+///   `Skills = On`, which may fall back to proposals).
+/// - Excludes write and propose tools for any surface set to [`DreamScopeMode::Off`], and
+///   never grants wildcard `mcp(mixtape/*)`, `delete_skill`, placement/agent/GitHub mutation
+///   tools, `propose_hook`, `request_secret_link`, subagent mutations, or `run_command`.
+#[must_use]
+pub fn dream_allow_mcp_tools(scopes: DreamScopes) -> Vec<&'static str> {
+    if !scopes.any_active() {
+        return Vec::new();
+    }
+    let mut tools = vec![
+        // Base read tools (shared across all active passes)
+        "mixtape_status",
+        "list_proposals",
+        "list_review_items",
+        "list_machines",
+        "list_mcp_servers",
+        "list_hooks",
+        "read_hook",
+        "list_subagents",
+        "read_subagent",
+    ];
+    if scopes.memory.is_active() {
+        tools.push("list_memory");
+        tools.push("read_memory");
+    }
+    if scopes.instructions.is_active() {
+        tools.push("list_instructions");
+        tools.push("read_instruction");
+    }
+    if scopes.skills.is_active() {
+        tools.push("list_skills");
+        tools.push("read_skill");
+    }
+    // Direct write tools strictly gated on surface == On
+    if scopes.memory == DreamScopeMode::On {
+        tools.push("upsert_memory");
+        tools.push("bring_in");
+    }
+    if scopes.instructions == DreamScopeMode::On {
+        tools.push("upsert_instruction");
+    }
+    if scopes.skills == DreamScopeMode::On {
+        tools.push("upsert_skill");
+    }
+    // Proposal tool when any surface is Suggest (or Skills = On fallback)
+    if scopes.memory == DreamScopeMode::Suggest
+        || scopes.instructions == DreamScopeMode::Suggest
+        || scopes.skills.is_active()
+    {
+        tools.push("propose_edit");
+    }
+    tools
+}
+
+/// Every write, propose, or destructive tool exposed by the built-in Mixtape MCP server
+/// (`crates/mixtape-web/src/core_mcp/{tools,artifact_tools,subagent_tools}.json`).
+/// Any tool here not allowed by [`dream_allow_mcp_tools`] for the effective scopes is
+/// explicitly session-denied so global user allowlists (such as `mcp(mixtape/*)`) cannot
+/// bypass Dreaming scope limits.
+const ALL_MIXTAPE_WRITE_TOOLS: [&str; 16] = [
+    "upsert_memory",
+    "bring_in",
+    "upsert_instruction",
+    "upsert_skill",
+    "propose_edit",
+    "delete_skill",
+    "set_skill_placement",
+    "set_skill_agents",
+    "add_skill_from_github",
+    "propose_hook",
+    "request_secret_link",
+    "publish_artifact",
+    "promote_artifact",
+    "reply_artifact_comment",
+    "upsert_subagent",
+    "delete_subagent",
 ];
+
+/// Computes every Mixtape MCP write/propose/destructive tool NOT permitted by `scopes`.
+#[must_use]
+pub fn dream_deny_mcp_tools(scopes: DreamScopes) -> Vec<&'static str> {
+    let allowed = dream_allow_mcp_tools(scopes);
+    ALL_MIXTAPE_WRITE_TOOLS
+        .iter()
+        .copied()
+        .filter(|tool| !allowed.contains(tool))
+        .collect()
+}
+
+/// Computes Antigravity (`agy`) `permissions.allow` MCP tool entries dynamically from `scopes`.
+#[must_use]
+pub fn agy_dream_allow_tools(scopes: DreamScopes) -> Vec<String> {
+    dream_allow_mcp_tools(scopes)
+        .into_iter()
+        .map(|tool| format!("mcp(mixtape/{tool})"))
+        .collect()
+}
+
+/// Computes Antigravity (`agy`) `permissions.deny` MCP tool entries for every Mixtape
+/// write/propose/destructive tool outside `scopes`.
+#[must_use]
+pub fn agy_dream_deny_tools(scopes: DreamScopes) -> Vec<String> {
+    dream_deny_mcp_tools(scopes)
+        .into_iter()
+        .map(|tool| format!("mcp(mixtape/{tool})"))
+        .collect()
+}
+
+/// Computes Claude Code (`claude -p --disallowedTools`) entries for every Mixtape
+/// write/propose/destructive tool outside `scopes`, covering both direct
+/// (`mcp__mixtape__<tool>`) and Mixtape plugin (`mcp__plugin_mixtape-mcp_mixtape__<tool>`)
+/// tool names.
+#[must_use]
+pub fn claude_dream_disallowed_tools(scopes: DreamScopes) -> Vec<String> {
+    let denied = dream_deny_mcp_tools(scopes);
+    let mut out = Vec::with_capacity(denied.len() * 2);
+    for tool in denied {
+        out.push(format!("mcp__mixtape__{tool}"));
+        out.push(format!("mcp__plugin_mixtape-mcp_mixtape__{tool}"));
+    }
+    out
+}
 
 #[derive(Default)]
 struct UserAgyPermissions {
@@ -496,36 +606,53 @@ fn read_user_agy_permissions(home: &Path) -> UserAgyPermissions {
 }
 
 /// Builds the session-only `--settings` JSON payload for headless Antigravity (`agy`),
-/// unioning [`AGY_DREAM_ALLOW_TOOLS`] into `permissions.allow` while preserving any
-/// existing user `permissions.{allow,deny,ask}` from `<home>/.gemini/antigravity-cli/settings.json`
-/// without weakening `deny` or `ask` and without leaking any settings outside `permissions`.
+/// unioning [`agy_dream_allow_tools`] into `permissions.allow` and [`agy_dream_deny_tools`]
+/// into `permissions.deny` while preserving any existing user `permissions.{allow,deny,ask}`
+/// from `<home>/.gemini/antigravity-cli/settings.json` without weakening `deny` or `ask`,
+/// strictly blocking out-of-scope Mixtape write/propose/destructive tools even when the user
+/// has `mcp(mixtape/*)` allowed globally, and never leaking settings outside `permissions`.
 #[must_use]
-pub fn agy_dream_settings_json(home: Option<&Path>) -> String {
+pub fn agy_dream_settings_json(home: Option<&Path>, scopes: DreamScopes) -> String {
     let user = home.map_or_default(read_user_agy_permissions);
-    let blocked: HashSet<&str> = user
-        .deny
+    let session_deny = agy_dream_deny_tools(scopes);
+
+    let mut deny = Vec::with_capacity(user.deny.len() + session_deny.len());
+    let mut deny_seen = HashSet::with_capacity(user.deny.len() + session_deny.len());
+    for entry in user.deny {
+        if deny_seen.insert(entry.clone()) {
+            deny.push(entry);
+        }
+    }
+    for tool in session_deny {
+        if deny_seen.insert(tool.clone()) {
+            deny.push(tool);
+        }
+    }
+
+    let blocked: HashSet<&str> = deny
         .iter()
         .chain(user.ask.iter())
         .map(String::as_str)
         .collect();
+    let dynamic_tools = agy_dream_allow_tools(scopes);
 
-    let mut allow = Vec::with_capacity(user.allow.len() + AGY_DREAM_ALLOW_TOOLS.len());
-    let mut seen = HashSet::with_capacity(user.allow.len() + AGY_DREAM_ALLOW_TOOLS.len());
+    let mut allow = Vec::with_capacity(user.allow.len() + dynamic_tools.len());
+    let mut seen = HashSet::with_capacity(user.allow.len() + dynamic_tools.len());
     for entry in user.allow {
-        if seen.insert(entry.clone()) {
+        if !deny_seen.contains(&entry) && seen.insert(entry.clone()) {
             allow.push(entry);
         }
     }
-    for &tool in AGY_DREAM_ALLOW_TOOLS {
-        if !blocked.contains(tool) && seen.insert(tool.to_owned()) {
-            allow.push(tool.to_owned());
+    for tool in dynamic_tools {
+        if !blocked.contains(tool.as_str()) && seen.insert(tool.clone()) {
+            allow.push(tool);
         }
     }
 
     let settings = AgySessionSettings {
         permissions: AgySessionPermissions {
             allow,
-            deny: user.deny,
+            deny,
             ask: user.ask,
         },
     };
@@ -538,23 +665,44 @@ pub fn agy_dream_settings_json(home: Option<&Path>) -> String {
 /// Never invokes a shell.
 #[must_use]
 pub fn build_command(agent: DreamAgent, prompt: &str) -> AgentCommand {
-    build_command_for_home(agent, prompt, None)
+    build_command_for_scopes(agent, prompt, None, DreamScopes::default())
 }
 
-/// Maps `agent` to its allowlisted executable and argument vector, optionally reading
-/// `<home>/.gemini/antigravity-cli/settings.json` (read-only) to preserve user `permissions`
-/// when building Antigravity's session-only `--settings=<json>` flag.
+/// Maps `agent` to its allowlisted executable and argument vector using default scopes.
 #[must_use]
 pub fn build_command_for_home(
     agent: DreamAgent,
     prompt: &str,
     home: Option<&Path>,
 ) -> AgentCommand {
+    build_command_for_scopes(agent, prompt, home, DreamScopes::default())
+}
+
+/// Maps `agent` to its allowlisted executable and argument vector for `scopes`, optionally
+/// reading `<home>/.gemini/antigravity-cli/settings.json` (read-only) to preserve user
+/// `permissions` when building Antigravity's session-only `--settings=<json>` flag.
+#[must_use]
+pub fn build_command_for_scopes(
+    agent: DreamAgent,
+    prompt: &str,
+    home: Option<&Path>,
+    scopes: DreamScopes,
+) -> AgentCommand {
     match agent {
-        DreamAgent::ClaudeCode => AgentCommand {
-            program: "claude",
-            args: vec!["-p".to_owned(), "--".to_owned(), prompt.to_owned()],
-        },
+        DreamAgent::ClaudeCode => {
+            let disallowed = claude_dream_disallowed_tools(scopes);
+            let mut args = vec!["-p".to_owned()];
+            if !disallowed.is_empty() {
+                args.push("--disallowedTools".to_owned());
+                args.push(disallowed.join(","));
+            }
+            args.push("--".to_owned());
+            args.push(prompt.to_owned());
+            AgentCommand {
+                program: "claude",
+                args,
+            }
+        }
         DreamAgent::Codex => AgentCommand {
             program: "codex",
             args: vec![
@@ -571,7 +719,7 @@ pub fn build_command_for_home(
             args: vec!["run".to_owned(), "--".to_owned(), prompt.to_owned()],
         },
         DreamAgent::Antigravity => {
-            let settings_json = agy_dream_settings_json(home);
+            let settings_json = agy_dream_settings_json(home, scopes);
             AgentCommand {
                 program: "agy",
                 args: vec![
@@ -620,24 +768,57 @@ fn utc_date_ymd(unix_secs: u64) -> String {
 #[cfg(test)]
 #[must_use]
 pub fn build_prompt(mode: DreamMode, sessions_scanned: u32) -> String {
-    build_prompt_with_context(mode, sessions_scanned, None, None)
+    build_prompt_with_context(mode, sessions_scanned, DreamScopes::default(), None, None)
 }
 
-/// Builds the dreaming prompt with optional deterministic host and UTC date context so
-/// headless passes do not need shell commands to look up hostname or date.
+fn scope_directive(surface: &str, mode: DreamScopeMode) -> &'static str {
+    match (surface, mode) {
+        ("memory", DreamScopeMode::Off) => {
+            "Off — do NOT read, edit, or propose changes to memory notes."
+        }
+        ("memory", DreamScopeMode::Suggest) => {
+            "Suggest — do NOT call `upsert_memory` directly; use `propose_edit` so the owner reviews changes on `/proposals`."
+        }
+        ("memory", DreamScopeMode::On) => {
+            "On — consolidate memory notes directly via `upsert_memory` (and `bring_in` for clean outside notes)."
+        }
+        ("instructions", DreamScopeMode::Off) => {
+            "Off — do NOT read, edit, or propose changes to `AGENTS.md` or `CLAUDE.md`."
+        }
+        ("instructions", DreamScopeMode::Suggest) => {
+            "Suggest — do NOT call `upsert_instruction` directly; use `propose_edit` for high-signal updates or Instruction Pruning & lightening (trim obsolete model workarounds, remove redundant/contradictory rules, or move narrow rules out of global `AGENTS.md` into focused skills)."
+        }
+        ("instructions", DreamScopeMode::On) => {
+            "On — update instructions directly via `upsert_instruction`, including Instruction Pruning & lightening (trim obsolete model workarounds, remove redundant/contradictory rules, and move narrow rules out of global `AGENTS.md` into focused skills)."
+        }
+        ("skills", DreamScopeMode::Off) => "Off — do NOT read, edit, or propose changes to skills.",
+        ("skills", DreamScopeMode::Suggest) => {
+            "Suggest — do NOT call `upsert_skill` directly; use `propose_edit` so the owner reviews skill diffs on `/proposals`."
+        }
+        ("skills", DreamScopeMode::On) => {
+            "On — apply clean Markdown skill refinements via `upsert_skill(..., automated: true, summary: \"...\")` (any skill with scripts or scanner flags automatically routes to `/proposals` for owner review) or stage via `propose_edit`."
+        }
+        _ => "Off — skip.",
+    }
+}
+
+/// Builds the dreaming prompt with explicit per-scope policy (`Off` / `Suggest` / `On`) and
+/// optional deterministic host and UTC date context so headless passes do not need shell
+/// commands to look up hostname or date.
 #[must_use]
 pub fn build_prompt_with_context(
     mode: DreamMode,
     sessions_scanned: u32,
+    scopes: DreamScopes,
     machine: Option<&str>,
     now_unix: Option<u64>,
 ) -> String {
-    let scope_hint = match mode {
+    let depth_hint = match mode {
         DreamMode::Light => {
-            "Run a Light pass: focus on the last 7-14 days of recent agent sessions, pending proposals, and outside notes without re-auditing unchanged historical notes."
+            "Run a Light pass: focus on the last 7-14 days of recent agent sessions, pending proposals, and outside notes without re-auditing unchanged historical files."
         }
         DreamMode::Deep => {
-            "Run a Deep pass: audit the full memory store across global, host, and project tiers, verify durable claims against live repositories/machine state where accessible, prune stale notes, merge fragments, and refresh indexes."
+            "Run a Deep pass: audit active surfaces across global, host, and project tiers, verify durable claims against live repositories/machine state where accessible, prune stale notes, lighten instructions if active, merge fragments, and refresh indexes."
         }
     };
     let mut context_parts = Vec::new();
@@ -656,17 +837,26 @@ pub fn build_prompt_with_context(
         format!("Context: {}.\n", context_parts.join(", "))
     };
     format!(
-        "Run a Mixtape Memory Dreaming pass in {mode_name} mode following the `dream` skill.\n\
-         {scope_hint}\n\
+        "Run a Mixtape Dreaming pass in {mode_name} mode following the `dream` skill.\n\
+         {depth_hint}\n\
          {context_line}\
          Local recent sessions detected since the last pass: {sessions_scanned}.\n\
+         Active scope policy (strictly enforced):\n\
+         - Memory: {mem_rule}\n\
+         - Instructions: {inst_rule}\n\
+         - Skills: {skills_rule}\n\
          Invariants:\n\
+         - Never touch or propose edits for any surface set to `Off`.\n\
          - Use the `mixtape` MCP server (or `mxtp` CLI) for all hub writes; never edit read-only synced copies.\n\
          - Use `read_file` and the `mixtape` MCP tools directly; avoid running shell commands (for example to check hostname, date, or files) because headless passes do not grant shell execution.\n\
          - Promote only owner- or agent-verified facts; never store secrets or fast-drifting code state.\n\
-         - Never silently rewrite `AGENTS.md` or `SKILL.md`; list any suggested upgrades as proposals in your final summary.\n\
-         End with a concise plain-text summary (mode, sessions scanned, memory changes, index hygiene, and any proposed upgrades).",
+         - Hard per-run proposal cap: stage at most 3 to 5 focused, high-signal proposals per pass.\n\
+         - Require evidence across 2 or more sessions before modifying or proposing global instruction or skill changes (except explicit user corrections).\n\
+         End with a concise plain-text summary (mode, scopes, sessions scanned, memory/instruction/skill changes, and proposals staged).",
         mode_name = mode.display_name(),
+        mem_rule = scope_directive("memory", scopes.memory),
+        inst_rule = scope_directive("instructions", scopes.instructions),
+        skills_rule = scope_directive("skills", scopes.skills),
     )
 }
 
@@ -883,9 +1073,7 @@ fn drain_bytes(buf: &Mutex<VecDeque<u8>>) -> Vec<u8> {
     guard.iter().copied().collect()
 }
 
-/// Executes the allowlisted `agent` CLI directly (never via a shell) with a hard timeout,
-/// recursion guard (`MIXTAPE_DREAM_ACTIVE=1`), rolling-tail stdout/stderr capture
-/// (`<= 64 KiB` each), and bounded reader completion wait on all exit paths.
+/// Executes the allowlisted `agent` CLI directly (never via a shell) with default scopes.
 ///
 /// # Errors
 /// Returns an error if the executable cannot be spawned.
@@ -896,7 +1084,32 @@ pub fn execute_agent(
     timeout: Duration,
     path_override: Option<&OsStr>,
 ) -> Result<ExecResult, String> {
-    let spec = build_command_for_home(agent, prompt, Some(cwd));
+    execute_agent_with_scopes(
+        agent,
+        prompt,
+        cwd,
+        timeout,
+        path_override,
+        DreamScopes::default(),
+    )
+}
+
+/// Executes the allowlisted `agent` CLI directly (never via a shell) with a hard timeout,
+/// scope-derived least-privilege tool allowlist, recursion guard (`MIXTAPE_DREAM_ACTIVE=1`),
+/// rolling-tail stdout/stderr capture (`<= 64 KiB` each), and bounded reader completion wait
+/// on all exit paths.
+///
+/// # Errors
+/// Returns an error if the executable cannot be spawned.
+pub fn execute_agent_with_scopes(
+    agent: DreamAgent,
+    prompt: &str,
+    cwd: &Path,
+    timeout: Duration,
+    path_override: Option<&OsStr>,
+    scopes: DreamScopes,
+) -> Result<ExecResult, String> {
+    let spec = build_command_for_scopes(agent, prompt, Some(cwd), scopes);
     let mut cmd = if let Some(path_env) = path_override {
         let resolved = find_in_path_env(spec.program, Some(path_env)).ok_or_else(|| {
             format!(
@@ -1145,13 +1358,183 @@ fn parse_agent_or_err(slug: &str) -> Result<DreamAgent, String> {
     })
 }
 
+/// Clearable CLI configuration field (distinguishing unset, explicit clear, and explicit value).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Clearable<T> {
+    Clear,
+    Set(T),
+}
+
+/// Options parsed for `mxtp dream configure ...`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigureOptions {
+    pub enabled: Option<bool>,
+    pub memory: Option<DreamScopeMode>,
+    pub instructions: Option<DreamScopeMode>,
+    pub skills: Option<DreamScopeMode>,
+    pub cadence: Option<DreamCadence>,
+    pub session_threshold: Option<u32>,
+    pub deep_interval_days: Option<u32>,
+    pub machine: Option<Clearable<String>>,
+    pub agent: Option<Clearable<DreamAgent>>,
+    pub json: bool,
+}
+
+impl ConfigureOptions {
+    /// Whether any configuration field was specified on the command line.
+    #[must_use]
+    pub const fn has_changes(&self) -> bool {
+        self.enabled.is_some()
+            || self.memory.is_some()
+            || self.instructions.is_some()
+            || self.skills.is_some()
+            || self.cadence.is_some()
+            || self.session_threshold.is_some()
+            || self.deep_interval_days.is_some()
+            || self.machine.is_some()
+            || self.agent.is_some()
+    }
+}
+
+fn parse_scope_or_err(flag: &str, raw: &str) -> Result<DreamScopeMode, String> {
+    DreamScopeMode::parse(raw)
+        .ok_or_else(|| format!("{flag} takes off, suggest, or on (got `{raw}`)"))
+}
+
+fn parse_bool_flag(flag: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" | "1" => Ok(true),
+        "false" | "off" | "no" | "0" => Ok(false),
+        _ => Err(format!("{flag} takes true or false (got `{raw}`)")),
+    }
+}
+
+/// Parses CLI arguments for `mxtp dream configure ...`.
+///
+/// # Errors
+/// Returns a plain-English error for invalid, conflicting, or unknown flags.
+#[allow(clippy::too_many_lines)]
+pub fn parse_configure_options(args: &[&str]) -> Result<ConfigureOptions, String> {
+    let mut opts = ConfigureOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        let take_val = |idx: &mut usize, flag: &str| -> Result<&str, String> {
+            let Some(v) = args.get(*idx + 1) else {
+                return Err(format!("{flag} requires a value"));
+            };
+            *idx += 1;
+            Ok(v)
+        };
+        if arg == "--json" {
+            opts.json = true;
+        } else if arg == "--enable" {
+            if opts.enabled == Some(false) {
+                return Err("cannot pass both --enable and --disable".to_owned());
+            }
+            opts.enabled = Some(true);
+        } else if arg == "--disable" {
+            if opts.enabled == Some(true) {
+                return Err("cannot pass both --enable and --disable".to_owned());
+            }
+            opts.enabled = Some(false);
+        } else if arg == "--enabled" {
+            let v = take_val(&mut i, "--enabled")?;
+            opts.enabled = Some(parse_bool_flag("--enabled", v)?);
+        } else if let Some(v) = arg.strip_prefix("--enabled=") {
+            opts.enabled = Some(parse_bool_flag("--enabled", v)?);
+        } else if arg == "--memory" {
+            let v = take_val(&mut i, "--memory")?;
+            opts.memory = Some(parse_scope_or_err("--memory", v)?);
+        } else if let Some(v) = arg.strip_prefix("--memory=") {
+            opts.memory = Some(parse_scope_or_err("--memory", v)?);
+        } else if arg == "--instructions" {
+            let v = take_val(&mut i, "--instructions")?;
+            opts.instructions = Some(parse_scope_or_err("--instructions", v)?);
+        } else if let Some(v) = arg.strip_prefix("--instructions=") {
+            opts.instructions = Some(parse_scope_or_err("--instructions", v)?);
+        } else if arg == "--skills" {
+            let v = take_val(&mut i, "--skills")?;
+            opts.skills = Some(parse_scope_or_err("--skills", v)?);
+        } else if let Some(v) = arg.strip_prefix("--skills=") {
+            opts.skills = Some(parse_scope_or_err("--skills", v)?);
+        } else if arg == "--cadence" {
+            let v = take_val(&mut i, "--cadence")?;
+            opts.cadence = Some(DreamCadence::parse(v).ok_or_else(|| {
+                format!("unknown cadence `{v}` (supported: both, daily, weekly, sessions, manual)")
+            })?);
+        } else if let Some(v) = arg.strip_prefix("--cadence=") {
+            opts.cadence = Some(DreamCadence::parse(v).ok_or_else(|| {
+                format!("unknown cadence `{v}` (supported: both, daily, weekly, sessions, manual)")
+            })?);
+        } else if arg == "--sessions" {
+            let v = take_val(&mut i, "--sessions")?;
+            opts.session_threshold = Some(
+                v.parse::<u32>()
+                    .map_err(|_| format!("--sessions must be a whole number (got `{v}`)"))?,
+            );
+        } else if let Some(v) = arg.strip_prefix("--sessions=") {
+            opts.session_threshold = Some(
+                v.parse::<u32>()
+                    .map_err(|_| format!("--sessions must be a whole number (got `{v}`)"))?,
+            );
+        } else if arg == "--deep-days" {
+            let v = take_val(&mut i, "--deep-days")?;
+            opts.deep_interval_days = Some(
+                v.parse::<u32>()
+                    .map_err(|_| format!("--deep-days must be a whole number (got `{v}`)"))?,
+            );
+        } else if let Some(v) = arg.strip_prefix("--deep-days=") {
+            opts.deep_interval_days = Some(
+                v.parse::<u32>()
+                    .map_err(|_| format!("--deep-days must be a whole number (got `{v}`)"))?,
+            );
+        } else if arg == "--machine" {
+            let v = take_val(&mut i, "--machine")?;
+            opts.machine = Some(if v.eq_ignore_ascii_case("none") || v.trim().is_empty() {
+                Clearable::Clear
+            } else {
+                Clearable::Set(v.trim().to_owned())
+            });
+        } else if let Some(v) = arg.strip_prefix("--machine=") {
+            opts.machine = Some(if v.eq_ignore_ascii_case("none") || v.trim().is_empty() {
+                Clearable::Clear
+            } else {
+                Clearable::Set(v.trim().to_owned())
+            });
+        } else if arg == "--agent" {
+            let v = take_val(&mut i, "--agent")?;
+            opts.agent = Some(if v.eq_ignore_ascii_case("none") || v.trim().is_empty() {
+                Clearable::Clear
+            } else {
+                Clearable::Set(parse_agent_or_err(v)?)
+            });
+        } else if let Some(v) = arg.strip_prefix("--agent=") {
+            opts.agent = Some(if v.eq_ignore_ascii_case("none") || v.trim().is_empty() {
+                Clearable::Clear
+            } else {
+                Clearable::Set(parse_agent_or_err(v)?)
+            });
+        } else {
+            return Err(format!("unknown option `{arg}`.\n{DREAM_USAGE}"));
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
+
 /// Entrypoint for `mxtp dream <subcommand> ...`.
 ///
 /// # Errors
 /// Returns an error string on invalid arguments or command failure.
 pub fn run_cli(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
     match args {
-        ["status"] => cli_status(paths),
+        ["status"] => cli_status(paths, false),
+        ["status", "--json"] => cli_status(paths, true),
+        ["configure", rest @ ..] => {
+            let opts = parse_configure_options(rest)?;
+            cli_configure(paths, &opts)
+        }
         ["run", rest @ ..] => {
             let opts = parse_run_options(rest)?;
             cli_run(paths, opts)
@@ -1165,8 +1548,140 @@ pub fn run_cli(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
     }
 }
 
-/// `mxtp dream status`: prints policy, assignment, local sessions, due state, and last run.
-fn cli_status(paths: &Paths) -> Result<ExitCode, String> {
+fn build_configure_payload(opts: &ConfigureOptions) -> serde_json::Value {
+    let mut body = serde_json::Map::new();
+    if let Some(en) = opts.enabled {
+        body.insert("enabled".to_owned(), serde_json::Value::Bool(en));
+    }
+    if let Some(m) = opts.memory {
+        body.insert(
+            "memory".to_owned(),
+            serde_json::Value::String(m.id().to_owned()),
+        );
+    }
+    if let Some(i) = opts.instructions {
+        body.insert(
+            "instructions".to_owned(),
+            serde_json::Value::String(i.id().to_owned()),
+        );
+    }
+    if let Some(s) = opts.skills {
+        body.insert(
+            "skills".to_owned(),
+            serde_json::Value::String(s.id().to_owned()),
+        );
+    }
+    if let Some(c) = opts.cadence {
+        body.insert(
+            "cadence".to_owned(),
+            serde_json::Value::String(c.id().to_owned()),
+        );
+    }
+    if let Some(n) = opts.session_threshold {
+        body.insert(
+            "session_threshold".to_owned(),
+            serde_json::Value::Number(serde_json::Number::from(n)),
+        );
+    }
+    if let Some(d) = opts.deep_interval_days {
+        body.insert(
+            "deep_interval_days".to_owned(),
+            serde_json::Value::Number(serde_json::Number::from(d)),
+        );
+    }
+    if let Some(m) = &opts.machine {
+        body.insert(
+            "machine".to_owned(),
+            match m {
+                Clearable::Set(name) => serde_json::Value::String(name.clone()),
+                Clearable::Clear => serde_json::Value::Null,
+            },
+        );
+    }
+    if let Some(a) = &opts.agent {
+        body.insert(
+            "agent".to_owned(),
+            match a {
+                Clearable::Set(ag) => serde_json::Value::String(ag.id().to_owned()),
+                Clearable::Clear => serde_json::Value::Null,
+            },
+        );
+    }
+    serde_json::Value::Object(body)
+}
+
+fn print_scopes_from_json(scopes: &serde_json::Value) {
+    let mem = scopes
+        .get("memory")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("on");
+    let inst = scopes
+        .get("instructions")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("suggest");
+    let skills = scopes
+        .get("skills")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("suggest");
+    println!("Scopes: Memory={mem}, Instructions={inst}, Skills={skills}");
+}
+
+fn cli_configure(paths: &Paths, opts: &ConfigureOptions) -> Result<ExitCode, String> {
+    let cli = CliConfig::load(&paths.cli)?;
+    let mut io = crate::cli::Live {
+        hub: cli.hub,
+        token: cli.token,
+    };
+    if !opts.has_changes() {
+        let v = io.call("GET", "/api/admin/dream", None)?;
+        if opts.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
+        let enabled = v
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        println!("Enabled: {}", if enabled { "yes" } else { "no" });
+        if let Some(scopes) = v.get("scopes") {
+            print_scopes_from_json(scopes);
+        }
+        if let Some(cadence) = v.get("cadence").and_then(serde_json::Value::as_str) {
+            println!("Cadence: {cadence}");
+        }
+        if let Some(m) = v.get("machine").and_then(serde_json::Value::as_str) {
+            println!("Machine: {m}");
+        }
+        if let Some(a) = v.get("agent").and_then(serde_json::Value::as_str) {
+            println!("Agent: {a}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let payload = build_configure_payload(opts);
+    let resp = io.call("PATCH", "/api/admin/dream", Some(&payload))?;
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).unwrap_or_else(|_| resp.to_string())
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(msg) = resp.get("message").and_then(serde_json::Value::as_str) {
+        println!("{msg}");
+    }
+    if let Some(scopes) = resp.pointer("/dream/scopes") {
+        print_scopes_from_json(scopes);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `mxtp dream status [--json]`: prints policy, scopes, assignment, local sessions, due state, and last run.
+#[allow(clippy::too_many_lines)]
+fn cli_status(paths: &Paths, json_out: bool) -> Result<ExitCode, String> {
     let config = Config::load(&paths.config)?;
     let local_cfg = builtin_dream::config(Some(&signed_knowledge_dir(paths)));
     let hub_status = http::dream_status(&config.hub, &config.token);
@@ -1177,9 +1692,11 @@ fn cli_status(paths: &Paths) -> Result<ExitCode, String> {
             Some(s),
         ),
         Err(e) => {
-            eprintln!(
-                "note: couldn't fetch dream status from hub ({e}); using local signed policy"
-            );
+            if !json_out {
+                eprintln!(
+                    "note: couldn't fetch dream status from hub ({e}); using local signed policy"
+                );
+            }
             (local_cfg.unwrap_or_default(), None)
         }
     };
@@ -1195,7 +1712,44 @@ fn cli_status(paths: &Paths) -> Result<ExitCode, String> {
     let due = policy.is_due(now, last_dream_at, sessions);
     let next_mode = policy.recommended_mode(now, last_deep_at);
 
+    if json_out {
+        let out = serde_json::json!({
+            "enabled": policy.enabled,
+            "any_scope_active": policy.scopes.any_active(),
+            "scopes": policy.scopes,
+            "cadence": policy.cadence,
+            "session_threshold": policy.session_threshold,
+            "deep_interval_days": policy.deep_interval_days,
+            "machine": policy.machine,
+            "this_machine": config.machine,
+            "assigned_here": assigned_here,
+            "agent": policy.agent,
+            "sessions_since_last": sessions,
+            "due": due,
+            "next_mode": next_mode,
+            "active_pass": is_locked(&paths.dream_lock),
+            "last_run": status_opt.and_then(|s| s.last_run.as_ref()),
+            "last_deep_at": last_deep_at,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string())
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
     println!("Enabled: {}", if policy.enabled { "yes" } else { "no" });
+    println!(
+        "Scopes: Memory={}, Instructions={}, Skills={}{}",
+        policy.scopes.memory.label(),
+        policy.scopes.instructions.label(),
+        policy.scopes.skills.label(),
+        if policy.enabled && !policy.scopes.any_active() {
+            " (all scopes Off — scheduled passes paused)"
+        } else {
+            ""
+        }
+    );
     println!(
         "Schedule: {} (deep audit every {} days)",
         policy.cadence.label(policy.session_threshold),
@@ -1268,7 +1822,7 @@ pub struct RunOutcome {
     pub report_posted: bool,
 }
 
-/// Runs one dreaming pass with explicit timeout and optional `PATH` override (for tests).
+/// Runs one dreaming pass with default scopes, explicit timeout, and optional `PATH` override.
 ///
 /// # Errors
 /// Returns an error if the lock is already held, the lock path is unsafe, or the agent
@@ -1284,16 +1838,51 @@ pub fn run_pass_with(
     path_override: Option<&OsStr>,
     now_fn: impl Fn() -> u64,
 ) -> Result<RunOutcome, String> {
+    run_pass_with_scopes(
+        paths,
+        config,
+        agent,
+        mode,
+        DreamScopes::default(),
+        sessions_scanned,
+        timeout,
+        path_override,
+        now_fn,
+    )
+}
+
+/// Runs one dreaming pass with explicit `scopes`, timeout, and optional `PATH` override.
+///
+/// # Errors
+/// Returns an error if all scopes are `Off`, the lock is already held, the lock path is
+/// unsafe, or the agent binary cannot be spawned.
+#[allow(clippy::too_many_arguments)]
+pub fn run_pass_with_scopes(
+    paths: &Paths,
+    config: &Config,
+    agent: DreamAgent,
+    mode: DreamMode,
+    scopes: DreamScopes,
+    sessions_scanned: u32,
+    timeout: Duration,
+    path_override: Option<&OsStr>,
+    now_fn: impl Fn() -> u64,
+) -> Result<RunOutcome, String> {
+    if !scopes.any_active() {
+        return Err("all Dreaming scopes (Memory, Instructions, Skills) are set to Off".to_owned());
+    }
     let Some(_lock) = acquire_lock(&paths.dream_lock)? else {
         return Err("another dream pass is already running on this machine".to_owned());
     };
     let prompt = build_prompt_with_context(
         mode,
         sessions_scanned,
+        scopes,
         Some(&config.machine),
         Some(now_fn()),
     );
-    let exec = execute_agent(agent, &prompt, &paths.home, timeout, path_override)?;
+    let exec =
+        execute_agent_with_scopes(agent, &prompt, &paths.home, timeout, path_override, scopes)?;
     let report = DreamRunReport {
         at: now_fn(),
         machine: config.machine.clone(),
@@ -1321,6 +1910,20 @@ pub fn run_pass_with(
     })
 }
 
+/// Resolves effective scopes from optional local signed policy and optional Hub status:
+/// when both are present, intersects them per surface (`Off < Suggest < On`) so Hub
+/// downgrades take effect immediately while an unsigned Hub response can never escalate
+/// past the local signed policy.
+#[must_use]
+pub fn effective_scopes_for(local: Option<DreamScopes>, hub: Option<DreamScopes>) -> DreamScopes {
+    match (local, hub) {
+        (Some(l), Some(h)) => l.intersect_stricter(h),
+        (Some(l), None) => l,
+        (None, Some(h)) => h,
+        (None, None) => DreamScopes::default(),
+    }
+}
+
 /// `mxtp dream run [--light | --deep] [--agent <slug>] [--dry-run]`.
 fn cli_run(paths: &Paths, opts: RunOptions) -> Result<ExitCode, String> {
     let config = Config::load(&paths.config)?;
@@ -1334,12 +1937,24 @@ fn cli_run(paths: &Paths, opts: RunOptions) -> Result<ExitCode, String> {
             None
         }
     };
+    let effective_scopes = effective_scopes_for(
+        local_cfg.as_ref().map(|c| c.scopes),
+        hub_status.as_ref().map(|s| s.scopes),
+    );
     let policy = local_cfg
         .or_else(|| hub_status.as_ref().map(config_from_status))
         .unwrap_or_default();
 
+    if !effective_scopes.any_active() {
+        println!(
+            "Skipping Dreaming pass: all scopes (Memory, Instructions, Skills) are set to Off. \
+             Enable at least one in Settings → Dreaming or via `mxtp dream configure`."
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let agent = opts.agent.or(policy.agent).ok_or_else(|| {
-        "no dreaming agent configured; pass --agent <claude-code|codex|opencode|antigravity|gemini|pi> or choose one on the hub's Memory page".to_owned()
+        "no dreaming agent configured; pass --agent <claude-code|codex|opencode|antigravity|gemini|pi> or choose one in Settings → Dreaming".to_owned()
     })?;
 
     let now = release::now_secs();
@@ -1349,14 +1964,25 @@ fn cli_run(paths: &Paths, opts: RunOptions) -> Result<ExitCode, String> {
         .mode
         .unwrap_or_else(|| policy.recommended_mode(now, last_deep_at));
     let sessions_scanned = count_recent_sessions(&paths.home, last_dream_at.unwrap_or(0));
-    let prompt =
-        build_prompt_with_context(mode, sessions_scanned, Some(&config.machine), Some(now));
-    let cmd = build_command_for_home(agent, &prompt, Some(&paths.home));
+    let prompt = build_prompt_with_context(
+        mode,
+        sessions_scanned,
+        effective_scopes,
+        Some(&config.machine),
+        Some(now),
+    );
+    let cmd = build_command_for_scopes(agent, &prompt, Some(&paths.home), effective_scopes);
 
     if opts.dry_run {
         println!("Dry run (no agent invoked, no report posted):");
         println!("Agent: {} (`{}`)", agent.display_name(), agent.id());
         println!("Mode: {}", mode.display_name());
+        println!(
+            "Scopes: Memory={}, Instructions={}, Skills={}",
+            effective_scopes.memory.label(),
+            effective_scopes.instructions.label(),
+            effective_scopes.skills.label()
+        );
         println!("Sessions since last dream: {sessions_scanned}");
         println!("Command: {} {:?}", cmd.program, cmd.args);
         println!("Prompt:\n{prompt}");
@@ -1371,11 +1997,12 @@ fn cli_run(paths: &Paths, opts: RunOptions) -> Result<ExitCode, String> {
         ));
     }
 
-    let outcome = run_pass_with(
+    let outcome = run_pass_with_scopes(
         paths,
         &config,
         agent,
         mode,
+        effective_scopes,
         sessions_scanned,
         DEFAULT_TIMEOUT,
         None,
@@ -1408,6 +2035,7 @@ pub enum MaybeOutcome {
     SkippedRecursive,
     SkippedUnpaired,
     SkippedDisabled,
+    SkippedNoActiveScopes,
     SkippedManual,
     SkippedWrongMachine,
     SkippedNoAgent,
@@ -1425,6 +2053,7 @@ pub enum MaybeOutcome {
 /// # Errors
 /// Returns an error only if the local lock path is unsafe or an I/O failure prevents
 /// recording the attempt when a pass is actually due.
+#[allow(clippy::too_many_lines)]
 pub fn maybe_with(
     paths: &Paths,
     timeout: Duration,
@@ -1442,6 +2071,9 @@ pub fn maybe_with(
     };
     if !policy.enabled {
         return Ok(MaybeOutcome::SkippedDisabled);
+    }
+    if !policy.scopes.any_active() {
+        return Ok(MaybeOutcome::SkippedNoActiveScopes);
     }
     if policy.cadence == DreamCadence::Manual {
         return Ok(MaybeOutcome::SkippedManual);
@@ -1475,6 +2107,10 @@ pub fn maybe_with(
     if !status.enabled {
         return Ok(MaybeOutcome::SkippedDisabled);
     }
+    let effective_scopes = policy.scopes.intersect_stricter(status.scopes);
+    if !effective_scopes.any_active() {
+        return Ok(MaybeOutcome::SkippedNoActiveScopes);
+    }
     if !status
         .machine
         .as_deref()
@@ -1497,8 +2133,21 @@ pub fn maybe_with(
     record_attempt(&paths.dream_last_attempt, now)?;
 
     let mode = policy.recommended_mode(now, status.last_deep_at);
-    let prompt = build_prompt_with_context(mode, sessions, Some(&config.machine), Some(now));
-    let exec = match execute_agent(agent, &prompt, &paths.home, timeout, path_override) {
+    let prompt = build_prompt_with_context(
+        mode,
+        sessions,
+        effective_scopes,
+        Some(&config.machine),
+        Some(now),
+    );
+    let exec = match execute_agent_with_scopes(
+        agent,
+        &prompt,
+        &paths.home,
+        timeout,
+        path_override,
+        effective_scopes,
+    ) {
         Ok(res) => res,
         Err(e) => ExecResult {
             ok: false,
@@ -1575,7 +2224,7 @@ pub fn claim_spawn_slot(
     let Some(policy) = builtin_dream::config(Some(&signed_knowledge_dir(paths))) else {
         return false;
     };
-    if !policy.enabled || policy.cadence == DreamCadence::Manual {
+    if !policy.any_active() || policy.cadence == DreamCadence::Manual {
         return false;
     }
     if !policy
@@ -1668,7 +2317,13 @@ mod tests {
             build_command(DreamAgent::ClaudeCode, prompt),
             AgentCommand {
                 program: "claude",
-                args: vec!["-p".into(), "--".into(), prompt.into()],
+                args: vec![
+                    "-p".into(),
+                    "--disallowedTools".into(),
+                    claude_dream_disallowed_tools(DreamScopes::default()).join(","),
+                    "--".into(),
+                    prompt.into(),
+                ],
             }
         );
         assert_eq!(
@@ -1697,7 +2352,10 @@ mod tests {
             AgentCommand {
                 program: "agy",
                 args: vec![
-                    format!("--settings={}", agy_dream_settings_json(None)),
+                    format!(
+                        "--settings={}",
+                        agy_dream_settings_json(None, DreamScopes::default())
+                    ),
                     format!("--print={prompt}"),
                 ],
             }
@@ -2102,24 +2760,33 @@ mod tests {
     }
 
     #[test]
-    fn agy_dream_settings_grants_least_privilege_allowlist_only() {
-        let json = agy_dream_settings_json(None);
+    fn agy_dream_settings_grants_least_privilege_allowlist_dynamically_by_scope() {
+        let defaults = DreamScopes::default();
+        let json = agy_dream_settings_json(None, defaults);
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         let top = parsed.as_object().unwrap();
         assert_eq!(top.len(), 1, "must contain only `permissions`: {json}");
 
         let perms = top["permissions"].as_object().unwrap();
-        assert!(!perms.contains_key("deny"));
-        assert!(!perms.contains_key("ask"));
-
-        let allow: Vec<&str> = perms["allow"]
+        let deny: Vec<String> = perms["deny"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|v| v.as_str().unwrap())
+            .map(|v| v.as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(allow, AGY_DREAM_ALLOW_TOOLS);
-        assert_eq!(allow.len(), 17);
+        assert_eq!(deny, agy_dream_deny_tools(defaults));
+        assert!(!perms.contains_key("ask"));
+
+        let allow: Vec<String> = perms["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(allow, agy_dream_allow_tools(defaults));
+        assert!(allow.iter().any(|t| t == "mcp(mixtape/upsert_memory)"));
+        assert!(allow.iter().any(|t| t == "mcp(mixtape/bring_in)"));
+        assert!(allow.iter().any(|t| t == "mcp(mixtape/propose_edit)"));
 
         for forbidden in [
             "mcp(mixtape/*)",
@@ -2135,14 +2802,66 @@ mod tests {
             "run_command",
         ] {
             assert!(
-                !allow.contains(&forbidden),
-                "forbidden tool {forbidden} must not be allowed"
+                !allow.iter().any(|t| t == forbidden),
+                "forbidden tool {forbidden} must not be allowed for defaults"
             );
         }
         assert!(!json.contains("--dangerously-skip-permissions"));
+
+        // All Off -> empty allowlist.
+        let all_off = DreamScopes {
+            memory: DreamScopeMode::Off,
+            instructions: DreamScopeMode::Off,
+            skills: DreamScopeMode::Off,
+        };
+        assert_eq!(agy_dream_allow_tools(all_off), Vec::<String>::new());
+
+        // Memory = On only -> excludes instruction/skill read & write and propose_edit.
+        let mem_only = DreamScopes {
+            memory: DreamScopeMode::On,
+            instructions: DreamScopeMode::Off,
+            skills: DreamScopeMode::Off,
+        };
+        let mem_tools = dream_allow_mcp_tools(mem_only);
+        assert!(mem_tools.contains(&"list_memory"));
+        assert!(mem_tools.contains(&"upsert_memory"));
+        assert!(mem_tools.contains(&"bring_in"));
+        assert!(!mem_tools.contains(&"list_instructions"));
+        assert!(!mem_tools.contains(&"list_skills"));
+        assert!(!mem_tools.contains(&"propose_edit"));
+        assert!(!mem_tools.contains(&"upsert_instruction"));
+        assert!(!mem_tools.contains(&"upsert_skill"));
+
+        // Memory = Suggest only -> propose_edit only, no direct writes.
+        let mem_suggest = DreamScopes {
+            memory: DreamScopeMode::Suggest,
+            instructions: DreamScopeMode::Off,
+            skills: DreamScopeMode::Off,
+        };
+        let sug_tools = dream_allow_mcp_tools(mem_suggest);
+        assert!(sug_tools.contains(&"propose_edit"));
+        assert!(!sug_tools.contains(&"upsert_memory"));
+        assert!(!sug_tools.contains(&"bring_in"));
+
+        // Instructions = On, Skills = On -> includes upsert_instruction, upsert_skill, propose_edit (fallback),
+        // never delete_skill or placement/secret tools.
+        let all_on = DreamScopes {
+            memory: DreamScopeMode::On,
+            instructions: DreamScopeMode::On,
+            skills: DreamScopeMode::On,
+        };
+        let on_tools = dream_allow_mcp_tools(all_on);
+        assert!(on_tools.contains(&"upsert_memory"));
+        assert!(on_tools.contains(&"upsert_instruction"));
+        assert!(on_tools.contains(&"upsert_skill"));
+        assert!(on_tools.contains(&"propose_edit"));
+        assert!(!on_tools.contains(&"delete_skill"));
+        assert!(!on_tools.contains(&"propose_hook"));
+        assert!(!on_tools.contains(&"request_secret_link"));
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn agy_dream_settings_preserves_user_permissions_and_refuses_symlinks_or_oversized() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
@@ -2161,7 +2880,8 @@ mod tests {
 }"#;
         fs::write(&settings_path, original).unwrap();
 
-        let json = agy_dream_settings_json(Some(home));
+        let defaults = DreamScopes::default();
+        let json = agy_dream_settings_json(Some(home), defaults);
         assert!(
             !json.contains("private-model-pref") && !json.contains("telemetry"),
             "must never leak keys outside `permissions`: {json}"
@@ -2193,10 +2913,26 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect();
 
-        assert_eq!(deny, ["mcp(mixtape/delete_skill)", "mcp(mixtape/bring_in)"]);
+        let expected_deny = agy_dream_deny_tools(defaults);
+        assert!(deny.contains(&"mcp(mixtape/delete_skill)"));
+        assert!(deny.contains(&"mcp(mixtape/bring_in)"));
+        for tool in &expected_deny {
+            assert!(
+                deny.contains(&tool.as_str()),
+                "session deny missing out-of-scope tool {tool}"
+            );
+        }
+        assert_eq!(
+            deny.iter()
+                .filter(|&&r| r == "mcp(mixtape/delete_skill)")
+                .count(),
+            1,
+            "duplicate deny entries must be deduplicated"
+        );
         assert_eq!(ask, ["run_command", "mcp(mixtape/upsert_memory)"]);
         assert!(allow.contains(&"mcp(other/read)"));
         assert!(allow.contains(&"mcp(mixtape/list_memory)"));
+        assert!(allow.contains(&"mcp(mixtape/propose_edit)"));
         assert_eq!(
             allow
                 .iter()
@@ -2220,8 +2956,8 @@ mod tests {
         fs::remove_file(&settings_path).unwrap();
         std::os::unix::fs::symlink(&outside, &settings_path).unwrap();
         assert_eq!(
-            agy_dream_settings_json(Some(home)),
-            agy_dream_settings_json(None)
+            agy_dream_settings_json(Some(home), defaults),
+            agy_dream_settings_json(None, defaults)
         );
 
         // Oversized settings.json must be ignored.
@@ -2232,15 +2968,15 @@ mod tests {
         );
         fs::write(&settings_path, huge).unwrap();
         assert_eq!(
-            agy_dream_settings_json(Some(home)),
-            agy_dream_settings_json(None)
+            agy_dream_settings_json(Some(home), defaults),
+            agy_dream_settings_json(None, defaults)
         );
 
         // Malformed JSON must fail safe.
         fs::write(&settings_path, "{not valid json").unwrap();
         assert_eq!(
-            agy_dream_settings_json(Some(home)),
-            agy_dream_settings_json(None)
+            agy_dream_settings_json(Some(home), defaults),
+            agy_dream_settings_json(None, defaults)
         );
     }
 
@@ -2249,6 +2985,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         let original = r#"{"permissions":{"allow":["mcp(other/read)"]}}"#;
+        let defaults = DreamScopes::default();
 
         // Symlinked `.gemini/antigravity-cli` parent dir must be ignored.
         let real_parent = home.join("real-agy-dir");
@@ -2257,8 +2994,8 @@ mod tests {
         fs::create_dir_all(home.join(".gemini")).unwrap();
         std::os::unix::fs::symlink(&real_parent, home.join(".gemini/antigravity-cli")).unwrap();
         assert_eq!(
-            agy_dream_settings_json(Some(home)),
-            agy_dream_settings_json(None)
+            agy_dream_settings_json(Some(home), defaults),
+            agy_dream_settings_json(None, defaults)
         );
 
         // Symlinked `.gemini` parent dir must be ignored.
@@ -2268,13 +3005,13 @@ mod tests {
         fs::remove_dir_all(home.join(".gemini")).unwrap();
         std::os::unix::fs::symlink(&real_gemini, home.join(".gemini")).unwrap();
         assert_eq!(
-            agy_dream_settings_json(Some(home)),
-            agy_dream_settings_json(None)
+            agy_dream_settings_json(Some(home), defaults),
+            agy_dream_settings_json(None, defaults)
         );
     }
 
     #[test]
-    fn build_prompt_instructs_direct_tools_and_formats_utc_date() {
+    fn build_prompt_instructs_direct_tools_scopes_and_formats_utc_date() {
         assert_eq!(utc_date_ymd(0), "1970-01-01");
         assert_eq!(utc_date_ymd(1_700_000_000), "2023-11-14");
         assert_eq!(utc_date_ymd(1_709_164_800), "2024-02-29");
@@ -2283,15 +3020,76 @@ mod tests {
         let p = build_prompt(DreamMode::Light, 4);
         assert!(p.contains("read_file"), "{p}");
         assert!(p.contains("avoid running shell commands"), "{p}");
+        assert!(p.contains("Memory: On"), "{p}");
+        assert!(p.contains("Instructions: Suggest"), "{p}");
+        assert!(p.contains("Skills: Suggest"), "{p}");
+        assert!(p.contains("Instruction Pruning"), "{p}");
+        assert!(p.contains("3 to 5"), "{p}");
+        assert!(p.contains("2 or more sessions"), "{p}");
         assert!(!p.contains("Context:"), "{p}");
 
-        let ctx =
-            build_prompt_with_context(DreamMode::Deep, 7, Some("workstation"), Some(1_796_774_400));
+        let custom = DreamScopes {
+            memory: DreamScopeMode::Off,
+            instructions: DreamScopeMode::On,
+            skills: DreamScopeMode::On,
+        };
+        let ctx = build_prompt_with_context(
+            DreamMode::Deep,
+            7,
+            custom,
+            Some("workstation"),
+            Some(1_796_774_400),
+        );
         assert!(
             ctx.contains("Context: machine `workstation`, UTC date `2026-12-09`."),
             "{ctx}"
         );
-        assert!(ctx.contains("read_file"), "{ctx}");
+        assert!(ctx.contains("Memory: Off"), "{ctx}");
+        assert!(ctx.contains("Instructions: On"), "{ctx}");
+        assert!(ctx.contains("automated: true"), "{ctx}");
+    }
+
+    #[test]
+    fn parse_configure_options_parses_scopes_schedule_and_rejects_invalid() {
+        let parsed = parse_configure_options(&[
+            "--enable",
+            "--memory",
+            "on",
+            "--instructions=suggest",
+            "--skills",
+            "off",
+            "--cadence",
+            "weekly",
+            "--sessions",
+            "25",
+            "--deep-days=45",
+            "--machine",
+            "laptop",
+            "--agent",
+            "codex",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(parsed.enabled, Some(true));
+        assert_eq!(parsed.memory, Some(DreamScopeMode::On));
+        assert_eq!(parsed.instructions, Some(DreamScopeMode::Suggest));
+        assert_eq!(parsed.skills, Some(DreamScopeMode::Off));
+        assert_eq!(parsed.cadence, Some(DreamCadence::Weekly));
+        assert_eq!(parsed.session_threshold, Some(25));
+        assert_eq!(parsed.deep_interval_days, Some(45));
+        assert_eq!(parsed.machine, Some(Clearable::Set("laptop".to_owned())));
+        assert_eq!(parsed.agent, Some(Clearable::Set(DreamAgent::Codex)));
+        assert!(parsed.json);
+        assert!(parsed.has_changes());
+
+        let cleared = parse_configure_options(&["--machine=none", "--agent", "none"]).unwrap();
+        assert_eq!(cleared.machine, Some(Clearable::Clear));
+        assert_eq!(cleared.agent, Some(Clearable::Clear));
+
+        assert!(parse_configure_options(&["--enable", "--disable"]).is_err());
+        assert!(parse_configure_options(&["--memory", "yolo"]).is_err());
+        assert!(parse_configure_options(&["--cadence", "hourly"]).is_err());
+        assert!(parse_configure_options(&["--unknown"]).is_err());
     }
 
     #[test]
@@ -2386,5 +3184,177 @@ mod tests {
             last_deep_at: Some(1_000),
         };
         assert_eq!(effective_last_dream_at(&status), Some(1_000));
+    }
+
+    #[test]
+    fn agy_dream_settings_denies_out_of_scope_tools_even_with_global_wildcard_allow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let settings_dir = home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&settings_dir).unwrap();
+        let settings_path = settings_dir.join("settings.json");
+
+        // User globally allows mcp(mixtape/*) and explicit write tools in their personal settings.
+        let user_settings = r#"{
+  "permissions": {
+    "allow": [
+      "mcp(mixtape/*)",
+      "mcp(mixtape/upsert_instruction)",
+      "mcp(mixtape/upsert_skill)",
+      "mcp(mixtape/propose_edit)",
+      "mcp(mixtape/bring_in)"
+    ],
+    "deny": ["mcp(other/dangerous)"]
+  }
+}"#;
+        fs::write(&settings_path, user_settings).unwrap();
+
+        // Memory = On only -> upsert_instruction, upsert_skill, propose_edit, delete_skill, etc. must be denied.
+        let mem_only = DreamScopes {
+            memory: DreamScopeMode::On,
+            instructions: DreamScopeMode::Off,
+            skills: DreamScopeMode::Off,
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_str(&agy_dream_settings_json(Some(home), mem_only)).unwrap();
+        let allow: Vec<&str> = parsed["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let deny: Vec<&str> = parsed["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+
+        assert!(deny.contains(&"mcp(other/dangerous)"));
+        for must_deny in [
+            "mcp(mixtape/upsert_instruction)",
+            "mcp(mixtape/upsert_skill)",
+            "mcp(mixtape/propose_edit)",
+            "mcp(mixtape/delete_skill)",
+            "mcp(mixtape/set_skill_placement)",
+            "mcp(mixtape/set_skill_agents)",
+            "mcp(mixtape/add_skill_from_github)",
+            "mcp(mixtape/propose_hook)",
+            "mcp(mixtape/request_secret_link)",
+            "mcp(mixtape/publish_artifact)",
+            "mcp(mixtape/promote_artifact)",
+            "mcp(mixtape/reply_artifact_comment)",
+            "mcp(mixtape/upsert_subagent)",
+            "mcp(mixtape/delete_subagent)",
+        ] {
+            assert!(
+                deny.contains(&must_deny),
+                "out-of-scope {must_deny} must be denied for memory-only"
+            );
+            assert!(
+                !allow.contains(&must_deny),
+                "denied {must_deny} must not also remain in allow"
+            );
+        }
+        assert!(!deny.contains(&"mcp(mixtape/upsert_memory)"));
+        assert!(!deny.contains(&"mcp(mixtape/bring_in)"));
+
+        // Memory = Suggest only -> upsert_memory and bring_in are also denied; propose_edit is allowed.
+        let mem_suggest = DreamScopes {
+            memory: DreamScopeMode::Suggest,
+            instructions: DreamScopeMode::Off,
+            skills: DreamScopeMode::Off,
+        };
+        let parsed_sug: serde_json::Value =
+            serde_json::from_str(&agy_dream_settings_json(Some(home), mem_suggest)).unwrap();
+        let deny_sug: Vec<&str> = parsed_sug["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for must_deny in [
+            "mcp(mixtape/upsert_memory)",
+            "mcp(mixtape/bring_in)",
+            "mcp(mixtape/upsert_instruction)",
+            "mcp(mixtape/upsert_skill)",
+        ] {
+            assert!(
+                deny_sug.contains(&must_deny),
+                "out-of-scope {must_deny} must be denied for memory=Suggest"
+            );
+        }
+        assert!(!deny_sug.contains(&"mcp(mixtape/propose_edit)"));
+    }
+
+    #[test]
+    fn claude_code_command_passes_disallowed_tools_matching_scope_deny_set() {
+        let prompt = "-p --flag";
+        let mem_only = DreamScopes {
+            memory: DreamScopeMode::On,
+            instructions: DreamScopeMode::Off,
+            skills: DreamScopeMode::Off,
+        };
+        let cmd = build_command_for_scopes(DreamAgent::ClaudeCode, prompt, None, mem_only);
+        assert_eq!(cmd.program, "claude");
+        assert_eq!(cmd.args.len(), 5);
+        assert_eq!(cmd.args[0], "-p");
+        assert_eq!(cmd.args[1], "--disallowedTools");
+        assert_eq!(cmd.args[3], "--");
+        assert_eq!(cmd.args[4], prompt);
+
+        let disallowed: Vec<&str> = cmd.args[2].split(',').collect();
+        for tool in dream_deny_mcp_tools(mem_only) {
+            let direct = format!("mcp__mixtape__{tool}");
+            let plugin = format!("mcp__plugin_mixtape-mcp_mixtape__{tool}");
+            assert!(disallowed.contains(&direct.as_str()), "missing {direct}");
+            assert!(disallowed.contains(&plugin.as_str()), "missing {plugin}");
+        }
+        assert!(disallowed.contains(&"mcp__mixtape__upsert_instruction"));
+        assert!(disallowed.contains(&"mcp__mixtape__upsert_skill"));
+        assert!(disallowed.contains(&"mcp__mixtape__propose_edit"));
+        assert!(disallowed.contains(&"mcp__mixtape__delete_skill"));
+        assert!(!disallowed.contains(&"mcp__mixtape__upsert_memory"));
+        assert!(!disallowed.contains(&"mcp__mixtape__bring_in"));
+
+        // Memory = Suggest denies upsert_memory & bring_in too, while permitting propose_edit.
+        let mem_suggest = DreamScopes {
+            memory: DreamScopeMode::Suggest,
+            instructions: DreamScopeMode::Off,
+            skills: DreamScopeMode::Off,
+        };
+        let sug_cmd = build_command_for_scopes(DreamAgent::ClaudeCode, prompt, None, mem_suggest);
+        let sug_disallowed: Vec<&str> = sug_cmd.args[2].split(',').collect();
+        assert!(sug_disallowed.contains(&"mcp__mixtape__upsert_memory"));
+        assert!(sug_disallowed.contains(&"mcp__mixtape__bring_in"));
+        assert!(!sug_disallowed.contains(&"mcp__mixtape__propose_edit"));
+    }
+
+    #[test]
+    fn effective_scopes_for_intersects_local_and_hub_without_escalation() {
+        use DreamScopeMode::{Off, On, Suggest};
+
+        let local = DreamScopes {
+            memory: On,
+            instructions: On,
+            skills: Suggest,
+        };
+        let hub = DreamScopes {
+            memory: Off,
+            instructions: Suggest,
+            skills: On,
+        };
+        assert_eq!(
+            effective_scopes_for(Some(local), Some(hub)),
+            DreamScopes {
+                memory: Off,
+                instructions: Suggest,
+                skills: Suggest,
+            }
+        );
+        // Falls back cleanly when only one source is available.
+        assert_eq!(effective_scopes_for(Some(local), None), local);
+        assert_eq!(effective_scopes_for(None, Some(hub)), hub);
+        assert_eq!(effective_scopes_for(None, None), DreamScopes::default());
     }
 }

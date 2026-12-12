@@ -445,7 +445,11 @@ async function main() {
             }, body.theme);
           }
           fs.mkdirSync(path.dirname(body.path), { recursive: true });
-          await page.screenshot({ path: body.path, fullPage: body.fullPage !== false });
+          await page.screenshot({
+            path: body.path,
+            fullPage: body.fullPage !== false,
+            animations: "disabled",
+          });
           overflow = await page.evaluate(
             () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
           );

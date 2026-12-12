@@ -111,6 +111,7 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/admin/settings",
             get(settings_get).patch(settings_patch),
         )
+        .route("/api/admin/dream", get(dream_get).patch(dream_patch))
         .route("/api/admin/sync", get(sync_status))
         .route("/api/admin/sync/lock", post(sync_lock))
         .route("/api/admin/sync/pause", post(sync_lock))
@@ -3546,6 +3547,54 @@ async fn settings_patch(
         }
     }
     Json(settings_json(&s, &w)).into_response()
+}
+
+async fn dream_get(State(s): State<AppState>, Cli { w, .. }: Cli) -> Response {
+    let cfg = crate::dream::read_config(&s.sources.knowledge);
+    Json(json!({
+        "enabled": cfg.enabled,
+        "cadence": cfg.cadence,
+        "session_threshold": cfg.session_threshold,
+        "deep_interval_days": cfg.deep_interval_days,
+        "machine": cfg.machine,
+        "agent": cfg.agent,
+        "scopes": cfg.scopes,
+        "last_run": w.dream_runs.last_run(),
+        "last_deep_at": w.dream_runs.last_deep_at(),
+        "recent_runs": w.dream_runs.list(),
+    }))
+    .into_response()
+}
+
+async fn dream_patch(
+    State(s): State<AppState>,
+    Cli { w, auth }: Cli,
+    Json(patch): Json<crate::dream::DreamAdminPatch>,
+) -> Response {
+    let current = crate::dream::read_config(&s.sources.knowledge);
+    let paired = w.clients.list();
+    let next = match crate::dream::apply_admin_patch(&current, &patch, &paired) {
+        Ok(cfg) => cfg,
+        Err(msg) => return error(StatusCode::BAD_REQUEST, &msg),
+    };
+    let result =
+        crate::dream::save_config(&s, Actor::Cli(&auth), next.clone(), current.enabled).await;
+    match result {
+        Ok(outcome) => {
+            let mut body = saved_body(
+                &s,
+                &w,
+                &outcome,
+                vec![mixtape_core::dream::DREAM_FILE.to_owned()],
+            )
+            .await;
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("dream".to_owned(), json!(next));
+            }
+            Json(body).into_response()
+        }
+        Err(e) => change_error(e),
+    }
 }
 
 async fn sync_status(State(s): State<AppState>, Cli { w, .. }: Cli) -> Response {

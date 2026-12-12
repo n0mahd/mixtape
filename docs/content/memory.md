@@ -59,35 +59,45 @@ mxtp proposals approve <id>
 mxtp proposals decline <id>
 ```
 
-## Memory Dreaming
+## Dreaming
 
-Memory Dreaming keeps your shared memory store compact, accurate, and contradiction-free by periodically consolidating recent agent sessions, pending proposals, and outside notes.
+Dreaming keeps your shared Mixtape setup compact, accurate, and contradiction-free by periodically reviewing recent agent sessions, pending proposals, and outside notes across **Memory**, **Instructions**, and **Skills**.
 
-### Enabling and scheduling on the hub
+### Configuring scopes and schedule in Settings
 
-Open **Memory** on the hub and turn on **Dreaming** (requires a verified passkey session; turning it off is 1-click). Mixtape stores the policy in `mixtape/dream.toml` in your knowledge repo and syncs it to paired machines in signed updates.
+Open **Settings → Dreaming** (`/settings#dreaming`, also linked directly from the summary bar on **Memory**) and turn on **Dreaming** (requires a verified passkey session; turning it off is 1-click). Mixtape stores the policy in `mixtape/dream.toml` in your knowledge repo and syncs it to paired machines in signed updates.
 
+- **3-way scopes (`Off` / `Suggest` / `On`):** Choose the autonomy level independently for each area:
+  - **Memory** *(default: `On`)* — merges notes, resolves contradictions, and prunes stale facts.
+  - **Instructions** *(default: `Suggest`)* — updates global rules and performs **Instruction Pruning & lightening**: trimming obsolete model workarounds, removing redundant or contradictory rules, and moving narrow domain rules out of global `AGENTS.md` into focused skills.
+  - **Skills** *(default: `Suggest`)* — refines skill guides from recurring friction. Even when set to `On`, clean Markdown updates apply automatically while any skill with scripts, executables, or scanner flags still routes to **Proposals** for your review.
+  - Setting an area to **Off** skips it completely (excluding its write and proposal tools from headless passes). If all three areas are **Off**, scheduled passes pause cleanly.
+  - Every pass respects a hard **3–5 proposal cap** per run and requires evidence across **2 or more sessions** before modifying or proposing global instruction or skill changes (except explicit user corrections).
 - **Cadences:**
-  - **Weekly or every N sessions** (default: 15 sessions) — runs whenever 7 days have passed *or* at least N new agent sessions occurred since the last dream.
+  - **Weekly or by session count** (default: 15 sessions) — runs whenever 7 days have passed *or* at least N new agent sessions occurred since the last dream.
   - **Daily** — every 24 hours.
   - **Weekly** — every 7 days.
-  - **Every N sessions** — triggers by local session count (`1`–`500`), counting both top-level and subagent transcripts across Claude Code, Codex, Pi, Antigravity CLI, and Antigravity / T3 using file timestamps only (never reading transcript contents).
-  - **Manual only** — disables automatic background runs while keeping the `dream` policy saved for manual `mxtp dream run` passes.
-- **Light vs. Deep passes:** Routine runs execute a **Light** pass (last 7–14 days of agent transcripts, pending proposals, and outside notes). Every 30 days by default (`deep_interval_days`, configurable `1`–`365`), Mixtape automatically recommends a **Deep** pass that audits the full store across global (`memory/*.md`), host (`memory/hosts/<host>/*.md`), and project (`memory/projects/<project>/*.md`) tiers.
+  - **By session count** — triggers by local session count (`1`–`500`), counting both top-level and subagent transcripts across Claude Code, Codex, Pi, Antigravity CLI, and Antigravity / T3 using file timestamps only (never reading transcript contents).
+  - **Manual only** — disables automatic background runs while keeping your policy saved for manual `mxtp dream run` passes.
+- **Light vs. Deep passes:** Routine runs execute a **Light** pass (last 7–14 days of agent transcripts, pending proposals, and outside notes). Every 30 days by default (`deep_interval_days`, configurable `1`–`365`), Mixtape automatically recommends a **Deep** pass that audits active areas broadly across global (`memory/*.md`), host (`memory/hosts/<host>/*.md`), and project (`memory/projects/<project>/*.md`) tiers.
 - **Machine & agent assignment:** Pick one paired machine and one allowlisted headless CLI agent (`claude-code`, `codex`, `opencode`, `antigravity`, `gemini`, or `pi`). After a normal `mxtp` sync pass succeeds on that machine, `mxtp` checks whether a pass is due and spawns a detached background pass protected by an exclusive lock (`dream.lock`) and a 60-minute failure backoff (`dream-last-attempt`). Summaries are secret-masked and posted to `POST /api/dream/report`. Headless runs fail closed (preserving backoff without advancing the last-dream timestamp) if an agent exits `0` without producing a summary or hits a headless permission denial.
-- **Antigravity headless permissions:** When running `antigravity` (`agy`), `mxtp` passes a session-only `--settings` JSON allowlist granting only the read-only `mixtape` MCP tools plus `upsert_memory` and `bring_in` (never `mcp(mixtape/*)` or skill/instruction/secret write tools), preserving any existing `permissions` rules from `~/.gemini/antigravity-cli/settings.json` without modifying it on disk.
+- **Scope-derived headless permissions:** When running `antigravity` (`agy`), `mxtp` computes the session-only `--settings` JSON allowlist dynamically from your active scopes — granting read tools for active areas, direct write tools (`upsert_memory`, `upsert_instruction`, `upsert_skill`) only for areas set to `On`, and `propose_edit` whenever any area is `Suggest` (or `Skills = On` fallback) — while preserving existing `permissions` rules from `~/.gemini/antigravity-cli/settings.json` without modifying it on disk.
 
 ### Built-in `dream` skill (and overriding it)
 
-Every paired machine automatically receives the read-only built-in `dream` skill at `~/.local/share/mixtape/builtin-skills/dream/SKILL.md` (`0444`) alongside the built-in `mixtape` skill, so any agent can run a memory consolidation pass on demand even before automatic background dreaming is turned on in **Memory → Dreaming**.
+Every paired machine automatically receives the read-only built-in `dream` skill at `~/.local/share/mixtape/builtin-skills/dream/SKILL.md` (`0444`) alongside the built-in `mixtape` skill, so any agent can run a consolidation and instruction-pruning pass on demand even before automatic background dreaming is turned on in **Settings → Dreaming**.
 
-If you keep your own `skills/dream/SKILL.md` in your knowledge repo, **your skill always wins** and the built-in copy is not installed; you can also toggle `dream` per agent in `mixtape/placements.toml`. Automatic background dreaming still stays off until you explicitly enable it in **Memory → Dreaming** (`mixtape/dream.toml`).
+If you keep your own `skills/dream/SKILL.md` in your knowledge repo, **your skill always wins** and the built-in copy is not installed; you can also toggle `dream` per agent in `mixtape/placements.toml`. Automatic background dreaming stays off until you explicitly enable it in **Settings → Dreaming** (`mixtape/dream.toml`).
 
-### Running Dreaming from the CLI
+### Running and configuring Dreaming from the CLI
 
 ```sh
-# Inspect policy, local session count since last dream, due state, and last run
-mxtp dream status
+# Inspect policy, 3-way scopes, local session count since last dream, due state, and last run
+mxtp dream status [--json]
+
+# Configure Dreaming scopes and schedule via your hub CLI token (`mxtp login`)
+mxtp dream configure --enable --memory on --instructions suggest --skills suggest
+mxtp dream configure --cadence weekly --machine laptop --agent claude-code
 
 # Run one pass now (auto-picks Light vs. Deep from deep_interval_days)
 mxtp dream run

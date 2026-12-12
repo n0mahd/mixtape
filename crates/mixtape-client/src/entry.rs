@@ -59,9 +59,13 @@ usage:
   mxtp themes apply <herdr-desktop|t3> [--mode auto|light|dark] [--install-only]
                                                   install & activate Mixtape Light & Dark themes
   mxtp themes remove <herdr-desktop|t3>           remove Mixtape themes and clear Mixtape theme keys
-  mxtp dream status                               show Memory Dreaming status and due state
+  mxtp dream status [--json]                      show Dreaming policy, scopes, and due state
+  mxtp dream configure [--enable|--disable] [--memory off|suggest|on]
+                       [--instructions off|suggest|on] [--skills off|suggest|on]
+                       [--cadence C] [--sessions N] [--deep-days N] [--machine M] [--agent A] [--json]
+                                                  configure Dreaming scopes and schedule on the hub
   mxtp dream run [--light|--deep] [--agent A] [--dry-run]
-                                                  run one Memory Dreaming pass now
+                                                  run one Dreaming pass now
   mxtp board status [--local] [--json]            show Live Work Board across machines (or --local)
   mxtp board reply <thread_id> <message> [--machine M] [--json]
                                                   queue a remote reply to a T3 Code thread

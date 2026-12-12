@@ -158,23 +158,43 @@ fn client_get(uri: &str, token: Option<&str>) -> Request<Body> {
 }
 
 #[tokio::test]
-async fn memory_page_renders_dreaming_card_off_by_default_with_zero_plumbing_prose() {
+async fn settings_renders_dreaming_off_by_default_and_memory_shows_summary_link() {
     let (hub, _grant) = setup_hub();
-    let (status, _, body) = send(&hub.app, owner_get("/memory", &hub.writer_cookie)).await;
+    // /settings hosts the primary Dreaming panel (off by default, zero plumbing prose).
+    let (status, _, settings_html) =
+        send(&hub.app, owner_get("/settings", &hub.writer_cookie)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("id=\"dreaming\""), "Dreaming card missing");
-    assert!(body.contains("Dreaming"), "Dreaming title missing");
     assert!(
-        body.contains("Reviews recent sessions in the background to merge notes"),
-        "Dreaming 1-liner missing"
+        settings_html.contains("id=\"dreaming\""),
+        "Settings Dreaming section missing"
     );
     assert!(
-        body.contains(r#"aria-checked="false""#),
+        settings_html.contains(r#"action="/settings/dream""#),
+        "Settings Dreaming form action missing"
+    );
+    assert!(
+        settings_html.contains(r#"aria-checked="false""#),
         "Dreaming should be Off by default"
     );
     assert!(
-        !body.contains("mixtape/dream.toml") && !body.contains("dream-runs.json"),
-        "UI must never mention internal storage plumbing"
+        !settings_html.contains("mixtape/dream.toml") && !settings_html.contains("dream-runs.json"),
+        "Settings UI must never mention internal storage plumbing"
+    );
+
+    // /memory keeps a compact summary/link bar pointing straight to /settings#dreaming.
+    let (status, _, memory_html) = send(&hub.app, owner_get("/memory", &hub.writer_cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        memory_html.contains("id=\"dreaming\""),
+        "Dreaming bar missing"
+    );
+    assert!(
+        memory_html.contains(r#"href="/settings#dreaming""#),
+        "Memory Dreaming summary bar must link to /settings#dreaming"
+    );
+    assert!(
+        !memory_html.contains("mixtape/dream.toml") && !memory_html.contains("dream-runs.json"),
+        "Memory UI must never mention internal storage plumbing"
     );
 }
 
@@ -461,10 +481,14 @@ async fn report_masks_secrets_persists_across_reloads_and_renders_on_memory() {
     let (status, _, _) = send(&hub.app, owner_get("/api/dream/status", &hub.writer_cookie)).await;
     assert_eq!(status, StatusCode::OK);
 
-    // /memory renders On state, non-redundant cadence labels, per-machine availability data,
-    // installed agent status, helper note, and latest run strip.
-    let (status, _, html) = send(&hub.app, owner_get("/memory", &hub.writer_cookie)).await;
+    // /settings renders On state, three 3-way scope controls, non-redundant cadence labels,
+    // per-machine availability data, installed agent status, helper note, and latest run strip.
+    let (status, _, html) = send(&hub.app, owner_get("/settings", &hub.writer_cookie)).await;
     assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"name="scope_memory""#));
+    assert!(html.contains(r#"name="scope_instructions""#));
+    assert!(html.contains(r#"name="scope_skills""#));
+    assert!(html.contains("Skills with scripts always go to Proposals."));
     assert!(html.contains("Weekly or by session count"));
     assert!(html.contains("By session count"));
     assert!(!html.contains("Weekly or every 15 sessions"));
@@ -483,6 +507,13 @@ async fn report_masks_secrets_persists_across_reloads_and_renders_on_memory() {
     assert!(html.contains("Merged 2 notes."));
     assert!(!html.contains("sk_live_secret_value_12345"));
     assert!(!html.contains("mixtape/dream.toml") && !html.contains("dream-runs.json"));
+
+    // /memory summary bar reflects active scopes, last run, and links to /settings#dreaming.
+    let (status, _, mem_html) = send(&hub.app, owner_get("/memory", &hub.writer_cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(mem_html.contains("Memory: On · Instructions: Suggest · Skills: Suggest"));
+    assert!(mem_html.contains("(Deep, laptop)"));
+    assert!(mem_html.contains(r#"href="/settings#dreaming""#));
 
     // Persists across a full hub restart.
     let sources2 = Sources {
@@ -547,8 +578,8 @@ async fn dream_rejects_unpaired_machines_canonicalizes_paired_and_hides_non_sess
     assert_eq!(saved.machine.as_deref(), Some("laptop"));
     assert_eq!(saved.cadence, DreamCadence::Weekly);
 
-    // Non-session cadence renders the session threshold label hidden and input disabled.
-    let (status, _, html) = send(&app, owner_get("/memory", &cookie)).await;
+    // Non-session cadence renders the session threshold label hidden and input disabled on /settings.
+    let (status, _, html) = send(&app, owner_get("/settings", &cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains("data-dream-sessions hidden"));
     assert!(html.contains(r#"name="session_threshold""#));
@@ -658,12 +689,16 @@ async fn dream_renders_machine_availability_and_uninstalled_agent_warning() {
     //    an uninstalled agent) and embeds per-machine agent availability on every machine option.
     let (status, _, _) = send(
         &app,
-        owner_post("/memory/dream", &cookie, &format!("csrf={csrf}&enabled=1")),
+        owner_post(
+            "/settings/dream",
+            &cookie,
+            &format!("csrf={csrf}&enabled=1"),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
 
-    let (status, _, html) = send(&app, owner_get("/memory", &cookie)).await;
+    let (status, _, html) = send(&app, owner_get("/settings", &cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains(r#"<option value="">Choose agent…</option>"#));
     assert!(!html.contains(r#"data-agent-name="Gemini CLI" selected"#));
@@ -680,7 +715,7 @@ async fn dream_renders_machine_availability_and_uninstalled_agent_warning() {
     let (status, _, _) = send(
         &app,
         owner_post(
-            "/memory/dream",
+            "/settings/dream",
             &cookie,
             &format!(
                 "csrf={csrf}&enabled=1&update=1&cadence=both&session_threshold=13&machine=laptop&agent=gemini"
@@ -690,7 +725,7 @@ async fn dream_renders_machine_availability_and_uninstalled_agent_warning() {
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
 
-    let (status, _, html) = send(&app, owner_get("/memory", &cookie)).await;
+    let (status, _, html) = send(&app, owner_get("/settings", &cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains("Weekly or by session count"));
     assert!(!html.contains("Weekly or every 13 sessions"));
@@ -706,7 +741,7 @@ async fn dream_renders_machine_availability_and_uninstalled_agent_warning() {
     let (status, _, _) = send(
         &app,
         owner_post(
-            "/memory/dream",
+            "/settings/dream",
             &cookie,
             &format!(
                 "csrf={csrf}&enabled=1&update=1&cadence=sessions&session_threshold=13&machine=workstation&agent=codex"
@@ -716,7 +751,7 @@ async fn dream_renders_machine_availability_and_uninstalled_agent_warning() {
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
 
-    let (status, _, html) = send(&app, owner_get("/memory", &cookie)).await;
+    let (status, _, html) = send(&app, owner_get("/settings", &cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains("Codex (installed)"));
     assert!(html.contains("OpenCode (installed)"));
@@ -765,7 +800,7 @@ async fn dream_supports_antigravity_agent_availability_and_saving() {
         toml::from_str(&fs::read_to_string(knowledge.join(DREAM_FILE)).unwrap()).unwrap();
     assert_eq!(saved.agent, Some(DreamAgent::Antigravity));
 
-    let (status, _, html) = send(&app, owner_get("/memory", &cookie)).await;
+    let (status, _, html) = send(&app, owner_get("/settings", &cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains(
         r#"value="workstation" data-installed-agents="antigravity" data-missing-agents="gemini""#
@@ -778,7 +813,7 @@ async fn dream_supports_antigravity_agent_availability_and_saving() {
     let (status, _, _) = send(
         &app,
         owner_post(
-            "/memory/dream",
+            "/settings/dream",
             &cookie,
             &format!(
                 "csrf={csrf}&enabled=1&update=1&cadence=both&session_threshold=15&machine=laptop&agent=antigravity"
@@ -788,11 +823,116 @@ async fn dream_supports_antigravity_agent_availability_and_saving() {
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
 
-    let (status, _, html) = send(&app, owner_get("/memory", &cookie)).await;
+    let (status, _, html) = send(&app, owner_get("/settings", &cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains("Antigravity (not installed)"));
     assert!(!html.contains("data-dream-agent-warn hidden"));
     assert!(html.contains(
         r#"data-dream-agent-warn role="status">Antigravity isn&#39;t installed on laptop — pick an installed agent or install it there.</p>"#
     ));
+}
+
+#[tokio::test]
+async fn settings_dream_and_admin_api_persist_three_way_scopes() {
+    use mixtape_core::dream::{DreamScopeMode, DreamScopes};
+
+    let mut cli_token = String::new();
+    let TestHub {
+        tmp: _tmp,
+        app,
+        cookie,
+        csrf,
+        knowledge,
+        ..
+    } = dream_hub(|writer, cookie| {
+        writer.test_verify_session(cookie);
+        let _laptop = writer.clients.pair("laptop", "me", None).unwrap();
+        let (_, raw) = writer.tokens.create("workstation-cli").unwrap();
+        cli_token = raw;
+    });
+
+    // POST /settings/dream updates all three 3-way scopes and redirects to /settings#dreaming.
+    let (status, headers, _) = send(
+        &app,
+        owner_post(
+            "/settings/dream",
+            &cookie,
+            &format!(
+                "csrf={csrf}&enabled=1&update=1&scope_memory=suggest&scope_instructions=on&scope_skills=off&cadence=weekly&machine=laptop&agent=codex"
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let loc = headers.get(header::LOCATION).unwrap().to_str().unwrap();
+    assert!(
+        loc.starts_with("/settings?saved=") && loc.ends_with("#dreaming"),
+        "{loc}"
+    );
+
+    let saved: DreamConfig =
+        toml::from_str(&fs::read_to_string(knowledge.join(DREAM_FILE)).unwrap()).unwrap();
+    assert_eq!(
+        saved.scopes,
+        DreamScopes {
+            memory: DreamScopeMode::Suggest,
+            instructions: DreamScopeMode::On,
+            skills: DreamScopeMode::Off,
+        }
+    );
+
+    // Invalid scope mode is refused with 400.
+    let (status, _, _) = send(
+        &app,
+        owner_post(
+            "/settings/dream",
+            &cookie,
+            &format!("csrf={csrf}&enabled=1&scope_skills=invalid"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // GET /api/admin/dream requires a valid CLI token and returns scopes.
+    let (status, _, _) = send(&app, client_get("/api/admin/dream", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, body) = send(&app, client_get("/api/admin/dream", Some(&cli_token))).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["enabled"], true);
+    assert_eq!(parsed["scopes"]["memory"], "suggest");
+    assert_eq!(parsed["scopes"]["instructions"], "on");
+    assert_eq!(parsed["scopes"]["skills"], "off");
+
+    // PATCH /api/admin/dream updates scopes and persists to mixtape/dream.toml.
+    let patch_req = bearer_req(
+        Method::PATCH,
+        "/api/admin/dream",
+        Some(&cli_token),
+        Some("application/json"),
+        json!({
+            "memory": "on",
+            "instructions": "off",
+            "skills": "on",
+            "session_threshold": 25
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let (status, _, body) = send(&app, patch_req).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let patched: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patched["committed"], true);
+    assert_eq!(patched["dream"]["scopes"]["memory"], "on");
+    assert_eq!(patched["dream"]["scopes"]["instructions"], "off");
+    assert_eq!(patched["dream"]["scopes"]["skills"], "on");
+    assert_eq!(patched["dream"]["session_threshold"], 25);
+
+    let on_disk: DreamConfig =
+        toml::from_str(&fs::read_to_string(knowledge.join(DREAM_FILE)).unwrap()).unwrap();
+    assert_eq!(on_disk.scopes.memory, DreamScopeMode::On);
+    assert_eq!(on_disk.scopes.instructions, DreamScopeMode::Off);
+    assert_eq!(on_disk.scopes.skills, DreamScopeMode::On);
+    assert_eq!(on_disk.session_threshold, 25);
 }

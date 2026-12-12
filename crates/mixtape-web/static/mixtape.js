@@ -1068,17 +1068,116 @@
     }
   }
 
+  function syncDreamAllOff(form) {
+    var note = form.querySelector("[data-dream-all-off]");
+    if (!note) return;
+    var checked = form.querySelectorAll('input[data-dream-scope]:checked');
+    if (!checked.length) return;
+    var anyActive = false;
+    checked.forEach(function (el) {
+      if (el.value !== "off") anyActive = true;
+    });
+    note.hidden = anyActive;
+  }
+
+  var dreamSaveSeq = 0;
+  var dreamSaveInFlight = false;
+  var dreamSaveQueued = null;
+
+  function autosaveDreamForm(form) {
+    if (!window.fetch || !window.URLSearchParams) return;
+    if (dreamSaveInFlight) {
+      dreamSaveQueued = form;
+      return;
+    }
+    dreamSaveInFlight = true;
+    var seq = ++dreamSaveSeq;
+    var statusEl = form.querySelector("[data-dream-status]");
+    var errEl = form.querySelector("[data-error]");
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.hidden = true;
+    }
+    if (statusEl) {
+      statusEl.textContent = "Saving…";
+      statusEl.hidden = false;
+    }
+    var params = new URLSearchParams();
+    var fd = new FormData(form);
+    fd.forEach(function (v, k) {
+      params.append(k, String(v));
+    });
+    fetch(form.action, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Accept": "application/json",
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+      },
+      body: params.toString(),
+    }).then(function (resp) {
+      return resp.json().catch(function () { return {}; }).then(function (data) {
+        return { status: resp.status, ok: resp.ok, data: data };
+      });
+    }).then(function (res) {
+      dreamSaveInFlight = false;
+      if (dreamSaveQueued) {
+        var next = dreamSaveQueued;
+        dreamSaveQueued = null;
+        autosaveDreamForm(next);
+        return;
+      }
+      if (seq !== dreamSaveSeq) return;
+      if (res.status === 403) {
+        if (statusEl) statusEl.hidden = true;
+        if (typeof form.requestSubmit === "function") {
+          form.requestSubmit();
+        }
+        return;
+      }
+      if (!res.ok) {
+        if (statusEl) statusEl.hidden = true;
+        if (errEl) {
+          errEl.textContent = (res.data && res.data.error) || "Couldn't save Dreaming settings.";
+          errEl.hidden = false;
+        }
+        return;
+      }
+      if (statusEl) {
+        statusEl.textContent = res.data && res.data.sent ? "Synced" : "Saved";
+        statusEl.hidden = false;
+      }
+    }).catch(function () {
+      dreamSaveInFlight = false;
+      dreamSaveQueued = null;
+      if (statusEl) statusEl.hidden = true;
+      if (errEl) {
+        errEl.textContent = "Couldn't save right now. Try again.";
+        errEl.hidden = false;
+      }
+    });
+  }
+
   function syncAllDreamForms() {
     document.querySelectorAll("#dreaming form.dream-form").forEach(function (form) {
       var cadenceSel = form.querySelector("[data-dream-cadence]");
       if (cadenceSel) syncDreamCadence(cadenceSel);
       syncDreamAgents(form);
+      syncDreamAllOff(form);
     });
   }
 
   document.addEventListener("change", function (event) {
     var sel = event.target;
     if (!sel || !sel.matches) return;
+    if (sel.matches("[data-dream-scope]")) {
+      var scopeForm = sel.closest("form.dream-form");
+      if (scopeForm) {
+        syncDreamAllOff(scopeForm);
+        autosaveDreamForm(scopeForm);
+      }
+      return;
+    }
     if (sel.matches("[data-dream-cadence]")) {
       syncDreamCadence(sel);
       return;

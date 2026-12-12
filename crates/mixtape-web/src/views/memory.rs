@@ -231,6 +231,16 @@ pub struct DreamAgentChoice {
 }
 
 #[derive(Debug)]
+pub struct DreamScopeRow {
+    pub id: &'static str,
+    pub field: &'static str,
+    pub label: &'static str,
+    pub desc: &'static str,
+    pub mode_label: &'static str,
+    pub options: Vec<Choice>,
+}
+
+#[derive(Debug)]
 pub struct DreamRunView {
     pub date: String,
     pub mode: &'static str,
@@ -243,6 +253,9 @@ pub struct DreamRunView {
 #[derive(Debug)]
 pub struct DreamView {
     pub enabled: bool,
+    pub any_scope_active: bool,
+    pub scopes: Vec<DreamScopeRow>,
+    pub scopes_summary: String,
     pub cadences: Vec<Choice>,
     pub uses_sessions: bool,
     pub session_threshold: u32,
@@ -251,13 +264,14 @@ pub struct DreamView {
     pub agents: Vec<DreamAgentChoice>,
     pub agent_warning: Option<String>,
     pub last_run: Option<DreamRunView>,
+    pub recent_runs: Vec<DreamRunView>,
 }
 
 fn dream_machine_agent_status(
     machine: &str,
     clients: &[crate::clients::Client],
     hub_machine: &str,
-    snap: &Snapshot,
+    hub_harnesses: &[mixtape_core::distribution::HarnessView],
 ) -> Vec<(mixtape_core::dream::DreamAgent, Option<bool>)> {
     use mixtape_core::dream::DreamAgent;
 
@@ -278,7 +292,7 @@ fn dream_machine_agent_status(
                     .find(|h| h.kind == kind)
                     .map(|h| h.present)
             } else if is_hub {
-                snap.harnesses
+                hub_harnesses
                     .iter()
                     .find(|h| h.kind == kind)
                     .map(|h| h.present)
@@ -318,7 +332,7 @@ fn dream_machine_choices(
     cfg: &mixtape_core::dream::DreamConfig,
     clients: &[crate::clients::Client],
     hub_machine: &str,
-    snap: &Snapshot,
+    hub_harnesses: &[mixtape_core::distribution::HarnessView],
 ) -> (
     Vec<DreamMachineChoice>,
     Option<(String, DreamAgentStatuses)>,
@@ -353,7 +367,7 @@ fn dream_machine_choices(
             .machine
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case(&name));
-        let statuses = dream_machine_agent_status(&name, clients, hub_machine, snap);
+        let statuses = dream_machine_agent_status(&name, clients, hub_machine, hub_harnesses);
         let installed_agents = statuses
             .iter()
             .filter_map(|&(agent, installed)| (installed == Some(true)).then_some(agent.id()))
@@ -379,16 +393,84 @@ fn dream_machine_choices(
     (machines, selected)
 }
 
-/// Builds the Dreaming card view for `/memory`.
+fn dream_scope_rows(scopes: mixtape_core::dream::DreamScopes) -> Vec<DreamScopeRow> {
+    use mixtape_core::dream::{DreamScope, DreamScopeMode};
+
+    DreamScope::ALL
+        .into_iter()
+        .map(|scope| {
+            let current = scopes.mode(scope);
+            let (field, desc) = match scope {
+                DreamScope::Memory => (
+                    "scope_memory",
+                    "Merges notes, fixes conflicts, and prunes stale facts.",
+                ),
+                DreamScope::Instructions => (
+                    "scope_instructions",
+                    "Updates global rules and trims outdated workarounds.",
+                ),
+                DreamScope::Skills => (
+                    "scope_skills",
+                    "Refines skill guides. Skills with scripts always go to Proposals.",
+                ),
+            };
+            let options = DreamScopeMode::ALL
+                .into_iter()
+                .map(|m| Choice {
+                    value: m.id().to_owned(),
+                    label: m.label().to_owned(),
+                    checked: m == current,
+                    disabled: false,
+                })
+                .collect();
+            DreamScopeRow {
+                id: scope.id(),
+                field,
+                label: scope.label(),
+                desc,
+                mode_label: current.label(),
+                options,
+            }
+        })
+        .collect()
+}
+
+fn dream_run_view(r: &mixtape_core::dream::DreamRunReport) -> DreamRunView {
+    let notes_delta = match (r.notes_before, r.notes_after) {
+        (Some(before), Some(after)) => format!("{before} → {after} notes"),
+        _ => String::new(),
+    };
+    DreamRunView {
+        date: crate::edit::day(r.at),
+        mode: r.mode.display_name(),
+        machine: r.machine.clone(),
+        ok: r.ok,
+        notes_delta,
+        summary: r.summary.clone(),
+    }
+}
+
+/// Builds the Dreaming view for Settings → Dreaming (and the compact summary bar on `/memory`).
+///
+/// Takes `hub_harnesses` from `s.machine_facts()` (or `snap.harnesses` on `/memory`) so
+/// Settings never reads the catalog.
 #[must_use]
 pub fn dream(
     cfg: &mixtape_core::dream::DreamConfig,
     clients: &[crate::clients::Client],
-    last_run: Option<&mixtape_core::dream::DreamRunReport>,
+    runs: &[mixtape_core::dream::DreamRunReport],
     hub_machine: &str,
-    snap: &Snapshot,
+    hub_harnesses: &[mixtape_core::distribution::HarnessView],
 ) -> DreamView {
     use mixtape_core::dream::{DreamAgent, DreamCadence};
+
+    let scopes = dream_scope_rows(cfg.scopes);
+    let scopes_summary = format!(
+        "Memory: {} · Instructions: {} · Skills: {}",
+        cfg.scopes.memory.label(),
+        cfg.scopes.instructions.label(),
+        cfg.scopes.skills.label(),
+    );
 
     let cadences = DreamCadence::ALL
         .into_iter()
@@ -400,7 +482,7 @@ pub fn dream(
         })
         .collect();
 
-    let (machines, selected) = dream_machine_choices(cfg, clients, hub_machine, snap);
+    let (machines, selected) = dream_machine_choices(cfg, clients, hub_machine, hub_harnesses);
     let (selected_machine_name, active_statuses) = match selected {
         Some((name, statuses)) => (Some(name), statuses),
         None => (
@@ -426,23 +508,14 @@ pub fn dream(
         })
     });
 
-    let last_run = last_run.map(|r| {
-        let notes_delta = match (r.notes_before, r.notes_after) {
-            (Some(before), Some(after)) => format!("{before} → {after} notes"),
-            _ => String::new(),
-        };
-        DreamRunView {
-            date: crate::edit::day(r.at),
-            mode: r.mode.display_name(),
-            machine: r.machine.clone(),
-            ok: r.ok,
-            notes_delta,
-            summary: r.summary.clone(),
-        }
-    });
+    let last_run = runs.first().map(dream_run_view);
+    let recent_runs: Vec<DreamRunView> = runs.iter().skip(1).map(dream_run_view).collect();
 
     DreamView {
         enabled: cfg.enabled,
+        any_scope_active: cfg.scopes.any_active(),
+        scopes,
+        scopes_summary,
         cadences,
         uses_sessions: cfg.cadence.uses_sessions(),
         session_threshold: cfg.session_threshold,
@@ -451,6 +524,7 @@ pub fn dream(
         agents,
         agent_warning,
         last_run,
+        recent_runs,
     }
 }
 

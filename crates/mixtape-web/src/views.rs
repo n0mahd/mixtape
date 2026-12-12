@@ -38,8 +38,8 @@ pub use machines::{
     classify_client_message, machines, reported_lines, t3_overlay_tip,
 };
 pub use memory::{
-    DreamAgentChoice, DreamMachineChoice, DreamRunView, DreamView, LinkRow, MemoryDetail,
-    MemoryImport, MemoryList, MemoryRow, dream, memory, memory_detail,
+    DreamAgentChoice, DreamMachineChoice, DreamRunView, DreamScopeRow, DreamView, LinkRow,
+    MemoryDetail, MemoryImport, MemoryList, MemoryRow, dream, memory, memory_detail,
 };
 pub use overview::{FlaggedItem, Notice, NoticeCategory, Overview, ProblemRow, Tile, overview};
 pub use page::{
