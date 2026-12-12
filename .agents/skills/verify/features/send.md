@@ -8,6 +8,13 @@ list or mxtp build waits. The UI says "update", never "release".
 ## Routes
 - `POST /send/review` (no-JS: builds the pending update and goes to its check page)
 - `GET /send/review/{id}` ("Check before sending", decision 0040)
+- `GET /send/check` (Local Mixtape check-code landing)
+- `GET /api/pending`
+- `GET /api/release`
+- `GET /api/events` (SSE instant wake stream for paired machines)
+- `GET /api/admin/sync`
+- `POST /api/admin/sync/pause`
+- `POST /api/admin/sync/lock`
 - `GET /`
 - `GET /settings`
 - `POST /send/start`
@@ -25,21 +32,15 @@ list or mxtp build waits. The UI says "update", never "release".
 - Background sync (decision 0108): the first passkey's enrolment runs the sign-in tap at
   once (`sign_in_with_sync`), signing a full-scope, never-expiring hybrid post-quantum
   `Ed25519 + ML-DSA-87` delegation (`post_quantum`, with startup keystore PQ upgrade to
-  `ML-KEM-768 + X25519`), so every save after it (pages, CLI, `/gateway/mixtape`, outside
-  commits, hooks, MCP servers, scripts) becomes the next update with no tap. Home shows no
-  Send while sync is on.
-- **I Sync & updates** in Settings (`#sync-and-updates`, showing update history with commit
-  summaries, passkey/auto-sync provenance, and **Send update** when paused or when a new
-  passkey list or mxtp build waits; To review's `Sync` group also surfaces it); one passkey
-  tap signs update N.
+  `ML-KEM-768 + X25519`), awaiting Update #1 inline on a brand-new hub (`latest().is_none()`), and coalescing subsequent saves via `distribute::worker` (pages, CLI, `/gateway/mixtape`, outside commits picked up by the 2s ref watcher, failed-push exponential retry `30s`..`15m`, hooks, MCP servers, scripts) with no tap. Home shows no Send while sync is on.
+- **I Sync & updates** in Settings (`#sync-and-updates`, showing update history 5 rows at a time + `"Show older updates (N remaining)"`, commit summaries, passkey/auto-sync provenance, and **Send update** when paused or when a new passkey list, trusted-key recovery, or mxtp build waits; To review's `Sync` group also surfaces it); one passkey tap signs update N. Newly enrolled passkeys are excluded from `allowCredentials` (`passkeyNote`) and rejected by `/send/finish` until an already-trusted key signs their introduction (`distribute/trust.rs`).
 - Send pushes Knowledge first when it has unpushed commits; public skills are never pushed.
 - Nothing new: no tap, no new update; Settings says "Your machines have every saved change".
   Nothing is new only when the newest update carries the owner's signature: after an
   update background sync's delegation signed, Send signs the same content again as the
   next number (one tap), so a machine that refused the delegated one can catch up.
-- Passkey prompt closed: "The passkey prompt was closed. Try again." on Home; after a save,
-  "Saved. Not on your machines yet" with a **Send** button in the flash; pressing it sends
-  and the flash says "Saved" again, without the button.
+- Passkey prompt closed: closing the passkey prompt on **Send update** (Settings `#updates` or Home `NeedsTap`) sends nothing and shows `"The passkey prompt was closed. Try again."`; closing on **Resume sync** shows `"The passkey prompt was closed, so sync stays paused."`. Under decision 0108, saves while paused commit directly (`?saved=<sha>`, flash `"Saved and committed as <sha>."`) with no passkey prompt until the owner uses **Send update** or **Resume sync**.
+- SSE instant wake (`GET /api/events`): paired machines authenticate with their client Bearer token to hold an SSE stream (`event: release`, `data: {"latest":N}` on connect and every stored update; 25s keepalive; `MAX_PER_CLIENT = 4`, `MAX_OPEN = 64`; closes immediately on unpair/re-pair/shutdown).
 - Public skills with unpushed commits: "Public skills reach your machines after you push
   them." Once the owner pushes by hand, Home counts the change and Send carries it.
 - Check before sending also lists every MCP server in `mcp.toml` that is new ("New server":
@@ -77,37 +78,28 @@ list or mxtp build waits. The UI says "update", never "release".
   **Flagged** section: each file with the red `!`, its path and a few words; its lines
   (where, what, why; never the secret) behind the row's expand. Send still works.
 
-- **Background sync** (signed-in owner): the sync key in the transport bar
+- **Background sync** (signed-in owner): the sync key in the rail footer
   (`a.live-pill[data-sync]`, `synced` | `syncing` | `held` | `paused` | `off`, to
-  `/settings#sync`) reads Synced, Syncing… or Paused; Settings' **Background sync**
-  section (`#sync[data-sync]`) has **Pause sync** while on and **Resume sync** /
-  **Turn on background sync** otherwise, its (i) listing what syncs on its own and what
-  always asks for a passkey. Home's To review shows a sync row only when paused
-  (`data-sync-notice="paused"`, **Resume**), off (`off`), a boundary waits (`needs-tap`,
-  **Send update**) or a push failed (`failed`, calm, no passkey ask). Signed-out visitors
-  see none of it.
+  `/settings#sync`) reads **Synced**, **Syncing…**, **Not synced** (`held`), **Paused**, or **Off**; Settings' `#sync[data-sync]` block inside **I Sync & updates** (`#sync-and-updates`) has **Pause sync** while on and **Resume sync** / **Turn on background sync** otherwise (checking WebAuthn `signCount` against regression on `/delegation/finish`), its (i) listing what syncs on its own and what always asks for a passkey. Home's To review shows a sync row only when paused (`data-sync-notice="paused"`, **Resume**), off (`off`), a boundary waits (`needs-tap`, **Send update**), or a push failed (`failed`, calm, no passkey ask). Signed-out visitors see none of it.
 
 ## How to get to it (owner's view)
-Any edit page → Save (background sync sends it). Settings → Background sync → Pause /
-Resume. While paused, or when background sync holds a change for a tap (the key reads
-Not synced): Settings → Updates → Send update, or Home → To review → Send update.
+Any edit page → Save (background sync sends it). Settings → **I Sync & updates** (`#sync`) → **Pause sync** / **Resume sync** / **Turn on background sync**. While paused, or when background sync holds a change for a tap (the rail key reads **Not synced**): Settings → **I Sync & updates** (`#updates`) → **Send update**, or Home → To review → **Send update**.
 
 ## Journeys
 `e2e/journeys/distribute/send.spec.mjs`:
 - Check before sending gates outside hooks (no challenge from `/send/start` until the page was served) and signs only what the page showed (late hooks wait for their own check)
 - Send (sync paused) pushes Knowledge and signs the next update
+- a save while sync is paused waits, with no tap, until Send update
 - Send with nothing new asks for no tap and adds no update
 - Closing the passkey prompt sends nothing
 - Public skills reach machines only after the owner pushes them
 - the old Releases page leads to Settings → Updates
 
-Every other Send goes through the check page when it lists hooks or passkeys: the owner fixture screenshots it ("check before sending") and confirms (`autoReview` in `e2e/lib/owner.mjs`). Journeys about the page call `manualReview(page)`.
-
-Also used by every other distribute journey (`sendNow` in `e2e/lib/distribute.mjs`).
+Also covered by `e2e/journeys/distribute/first-run.spec.mjs`, `wake.spec.mjs` (SSE `GET /api/events` instant wake), `self-update.spec.mjs`, and every other distribute journey (`sendNow` in `e2e/lib/distribute.mjs`).
 
 ## Evidence
 - Screenshots: home with changes waiting / after sending, settings lists the update,
-  editing a memory note / saved and sent, passkey prompt closed, saved not sent, public
+  editing a memory note / saved, then sent, passkey prompt closed, public
   skills note.
 - Side effects: the Knowledge bare remote's `main` equals the local HEAD after Send; the
   Skills bare remote is unchanged until the owner pushes; the virtual authenticator's

@@ -18,10 +18,10 @@ Proof that Mixtape works is what the owner sees on real screens and what lands o
   1. **Hub web UI (`crates/mixtape-web/`)** — `mxtp hub` on a Unix socket behind a localhost Tailscale-identity proxy, driven with real Chromium + CDP virtual WebAuthn passkey.
   2. **`mxtp` CLI, client sync & security (`crates/mixtape-client/`, `mixtape-core`, `mixtape-fs`, `mixtape-harness`)** — `mxtp pair`, `mxtp run`, `mxtp status`, `mxtp mcp-proxy`, `mxtp hub …` against real git repos, bare remotes, and harness config files.
   3. **MCP gateway (`crates/mixtape-gateway/`)** — `/gateway/{server}`, `/gateway/mixtape`, `/gateway/all`, keystore secret isolation, and bubblewrap sandboxing.
-  4. **Mixtape Desktop (`desktop/`)** — Tauri v2 single-window shell hosting the paired hub in a single `"hub"` webview with the native `/_desktop/this-machine` Hub tab (App themes, Herdr/T3 overlay toggles, macOS & Linux Hub Setup Wizard, local-Hub auto-pair/auto-heal, `1024px` Apple HIG icon, `--features tauri/custom-protocol`), system tray, close-to-tray lifecycle, and single-instance Unix `control.sock`.
-  5. **T3 Code Overlay (`crates/mixtape-client/src/t3_overlay/`, `crates/mixtape-client/assets/t3-overlay/`)** — `mxtp t3-overlay` ML-DSA-44 signed custom-frontend proxy + closed Shadow-DOM docked pill and slide-over drawer inside the real T3 Code desktop app (`t3code://app` origin).
+  4. **Mixtape Desktop (`desktop/`)** — Tauri v2 single-window shell hosting the paired hub in a single `"hub"` webview with the native `/_desktop/this-machine` Hub tab (App themes, Herdr/T3 overlay toggles, Linux Polkit Fingerprint/Touch ID helper, 3-mode Hub Setup Wizard: Tailscale / Cloudflare Tunnel / Local, local-Hub auto-pair/auto-heal, `1024px` Apple HIG icon, `--features tauri/custom-protocol`), system tray (**Home** & **Reload** recovery, close-to-tray lifecycle), automatic stuck-document escape on unhide/`open /`, chromeless keyboard navigation (`Cmd/Ctrl+R`, `F5`, `Alt+ArrowLeft`/`Cmd+[`, `Alt+Home`), and single-instance Unix `control.sock`.
+  5. **T3 Code Overlay (`crates/mixtape-client/src/t3_overlay/`, `crates/mixtape-client/assets/t3-overlay/`)** — `mxtp t3-overlay` ML-DSA-44 signed custom-frontend proxy + three closed Shadow-DOM roots inside the real T3 Code desktop app (`t3code://app` origin): top-left `MIXTAPE` Home brand button (`⌘⇧H`/`Ctrl+⇧H`), main-pane **Home Work Board** stage (Needs You deck, phase workstreams, sandboxed `/__mixtape__/board-preview/~{grant}/{file}` embeds + lightbox), and top-right docked pill + slide-over drawer (`Alt+M`).
   6. **Herdr Desktop Overlay (`crates/mixtape-client/src/herdr_overlay.rs`, `crates/mixtape-client/assets/herdr-overlay/`)** — `mxtp herdr-overlay` standalone GPUI `mods/mixtape-overlay/` mod + Mixtape Look docked `Files | Changes | Mixtape` panel sharing `overlay-session.json` and `overlay-core.js` with T3 Code Overlay.
-  7. **iOS Companion & Native Hub (`ios/`)** — SwiftUI companion app, chromeless native iOS Hub `WKWebView` (`MixtapeIOS/1` UA, Secure Enclave Face ID/Touch ID passkeys, `SFSafariViewController` 1Password bootstrap), `mixtape://pair`/QR pairing, and MV3 Safari Web Extension cookie sync.
+  7. **iOS Companion & Native Hub (`ios/`)** — SwiftUI companion app with 3-tab layout in **Board → Hub → Safari Sync** order (default Board tab), chromeless native iOS Hub `WKWebView` (`MixtapeIOS/1` UA, Secure Enclave Face ID/Touch ID passkeys, `SFSafariViewController` 1Password bootstrap), `mixtape://pair`/QR/manual pairing, and MV3 Safari Web Extension cookie sync.
   8. **Public site (`site/` — `mxtp.dev`)** — static landing page, `/download/`, `/install.sh`, and Cloudflare Worker headers/body.
   9. **Public docs (`docs/` — `docs.mxtp.dev`)** — source Markdown build integrity (`node docs/build.mjs --check`) and Playwright layout/visual checks (`node docs/verify.mjs`).
 - **Additional surfaces:** Local Mixtape (`mxtp ui`).
@@ -34,10 +34,10 @@ Proof that Mixtape works is what the owner sees on real screens and what lands o
 | Surface | Required Real-Target Proof (all mandatory before Ready / Merge) |
 |---|---|
 | **Hub Web UI** (`crates/mixtape-web/`) | `control-mixtape` or Playwright desktop (`1366×900`) + phone (`390×844`) PNGs in **Light & Dark**, visually opened & inspected via `read_file`, zero console/CSP errors, `horizontalOverflow: false`, plus second-view persistence & underlying git/`mxtp` side effect. |
-| **Mixtape Desktop** (`desktop/`) | Build real `mixtape-desktop` binary (with `--features tauri/custom-protocol` when testing bundled assets/onboarding), launch on a real display (local Wayland/Hyprland or macOS, or linked desktop host if headless), capture real window PNGs (`grim -g` on Hyprland/Wayland, `screencapture` on macOS) covering **every affected path** (cold launch, native `/_desktop/this-machine` Hub tab inside the single `"hub"` webview, App themes & Herdr/T3 overlay toggles, Hub Setup Wizard, Light & Dark themes, close-to-tray + reopen via `control.sock`), and visually inspect every PNG via `read_file` for zero clipped borders, wrong active tab states, or console/runtime errors. |
-| **T3 Code Overlay** (`crates/mixtape-client/src/t3_overlay/`) | Verify inside the real T3 Code desktop app (`t3code://app` origin), confirming zero console/CORS/CSP errors, real self-hosted webfont loading (`document.fonts.check('16px "Alfa Slab One"') === true`; `Inter` and `IBM Plex Mono` are CSS fallback stacks only), and visually inspected PNG screenshots via `read_file` of the docked pill & open drawer in **Light & Dark** modes. |
+| **Mixtape Desktop** (`desktop/`) | Build real `mixtape-desktop` binary (with `--features tauri/custom-protocol` when testing bundled assets/onboarding), launch on a real display (local Wayland/Hyprland or macOS, or linked desktop host if headless), capture real window PNGs (`grim -g` on Hyprland/Wayland, `screencapture` on macOS) covering **every affected path** (cold launch, native `/_desktop/this-machine` Hub tab inside the single `"hub"` webview, App themes & Herdr/T3 overlay toggles, 3-mode Hub Setup Wizard, Light & Dark themes, close-to-tray + reopen / stuck-document escape + tray **Home**/**Reload** + keyboard shortcuts `Cmd/Ctrl+R`, `F5`, `Alt+ArrowLeft`/`Cmd+[`, `Alt+Home`), and visually inspect every PNG via `read_file` for zero clipped borders, wrong active tab states, or console/runtime errors. |
+| **T3 Code Overlay** (`crates/mixtape-client/src/t3_overlay/`) | Verify inside the real T3 Code desktop app (`t3code://app` origin), confirming zero console/CORS/CSP errors, real self-hosted webfont loading (`document.fonts.check('16px "Alfa Slab One"') === true`; `Inter` and `IBM Plex Mono` are CSS fallback stacks only), sandboxed `/__mixtape__/board-preview/~{grant}/{file}` embeds (no `allow-same-origin`), and visually inspected PNG screenshots via `read_file` of the top-left `MIXTAPE` brand button, open **Home Work Board** stage (`⌘⇧H`/`Ctrl+⇧H`), docked pill, and open drawer in **Light & Dark** modes. |
 | **Herdr Desktop Overlay** (`crates/mixtape-client/src/herdr_overlay.rs`) | Verify inside the real Herdr Desktop app with `herdr-app check` and Light & Dark `herdr-app shot` PNGs covering the standalone `mods/mixtape-overlay/` mod and (when Mixtape Look is active) the docked `Files \| Changes \| Mixtape` panel, visually inspected via `read_file`. On hosts without Herdr Desktop or a graphical display, report **`UNVERIFIED (no Herdr Desktop / display)`** and keep the PR in draft. |
-| **iOS Companion & Hub** (`ios/`) | Run `xcodebuild test -project ios/Mixtape.xcodeproj -scheme Mixtape`, launch on iOS Simulator or physical device, capture PNGs of Pairing, Safari Sync, and native `WKWebView` Hub screens in Light & Dark, and visually inspect via `read_file`. On Linux / hosts without macOS + Xcode, report **`UNVERIFIED (no macOS/Xcode host)`** and keep the PR in draft. |
+| **iOS Companion & Hub** (`ios/`) | Run `xcodebuild test -project ios/Mixtape.xcodeproj -scheme Mixtape`, launch on iOS Simulator or physical device, capture PNGs of Pairing, **Board** (default tab), **Hub**, and **Safari Sync** screens in Light & Dark, and visually inspect via `read_file`. On Linux / hosts without macOS + Xcode, report **`UNVERIFIED (no macOS/Xcode host)`** and keep the PR in draft. |
 | **Public Site** (`site/` — `mxtp.dev`) | Headless Playwright screenshots across desktop (`1440×900`) and phone (`390×844`) in **both** Dark and Light themes, zero console errors, `horizontalOverflow: false`, visually inspected via `read_file` before merge + live HTTP header/body verification after deploy. |
 | **Public Docs** (`docs/`) | `node docs/build.mjs --check`, plus `node docs/verify.mjs` and visually inspecting PNGs in `target/docs-verify/` via `read_file` when layout/CSS/JS changes. |
 | **CLI / Sync / Harness / Security** (`mixtape-client`, `mixtape-core`, `mixtape-fs`, `mixtape-harness`) | Execute the real `mxtp` commands on an isolated fixture/world, verify real files/symlinks/permissions on disk, plus `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `model` / `feature_map` tests as applicable. |
@@ -80,7 +80,7 @@ Doctor verifies and prints JSON for all 8 checks (exiting non-zero + tailing `hu
 3. `control_health` (supervisor healthy, expected URL and sign-in state)
 4. `browser_errors` (0 console errors / page errors / CSP violations)
 5. `auth_gate_403` (raw Unix socket GET `/` without `Tailscale-User-Login` returns `403`)
-6. `core_screens` (HTTP `200` on `/`, `/skills`, `/skills/updates`, `/skills/add-github`, `/instructions`, `/memory`, `/hooks`, `/mcp`, `/mcp/activity`, `/cookies`, `/machines`, `/settings`)
+6. `core_screens` (HTTP `200` on `/`, `/board`, `/skills`, `/skills/updates`, `/skills/add-github`, `/instructions`, `/memory`, `/hooks`, `/mcp`, `/mcp/activity`, `/subagents`, `/cookies`, `/artifacts`, `/machines`, `/settings`)
 7. `isolated_repos` (`Knowledge` and `Projects/shop` are valid git checkouts inside `target/verify/<run-id>/world/`)
 
 For the Playwright suite's doctor check (both desktop and phone widths, plus horizontal overflow checks):
@@ -108,9 +108,13 @@ Prefer ARIA roles, accessible names, labels, and `data-*` attributes over CSS se
 .agents/skills/verify/bin/control-mixtape browser --run-id <id> fill --label "One-line description" --value "Verify Mixtape end to end."
 .agents/skills/verify/bin/control-mixtape browser --run-id <id> click --role button --name "Create" --exact --wait-nav
 
-# Capture desktop and phone visual proof (reports horizontalOverflow + console errors)
-.agents/skills/verify/bin/control-mixtape browser --run-id <id> screenshot --path skills/after-desktop.png --viewport desktop
-.agents/skills/verify/bin/control-mixtape browser --run-id <id> screenshot --path skills/after-phone.png --viewport phone
+# Capture desktop and phone visual proof in Light & Dark (reports horizontalOverflow + console errors)
+.agents/skills/verify/bin/control-mixtape browser --run-id <id> screenshot --path skills/after-desktop-light.png --viewport desktop --theme light
+.agents/skills/verify/bin/control-mixtape browser --run-id <id> screenshot --path skills/after-desktop-dark.png --viewport desktop --theme dark
+.agents/skills/verify/bin/control-mixtape browser --run-id <id> screenshot --path skills/after-phone-light.png --viewport phone --theme light
+
+# Note: negative 4xx/404 browser checks append a Chromium console error to the session error log;
+# call `browser errors --clear` right after inspecting an intentional 400/404 response.
 
 # Verify git, hub CLI, and real client machine sync side effects
 .agents/skills/verify/bin/control-mixtape git --run-id <id> knowledge -- log -1 --stat
@@ -298,9 +302,10 @@ mxtp t3-overlay status --json | tee "$OUT/status.json"
      await document.fonts.ready;
      document.fonts.check('16px "Alfa Slab One"'); // MUST be true
      ```
-2. **Capture real T3 Code window PNGs** (using `hyprctl clients -j` matching T3 Code + `grim -g` on Linux, or `screencapture -l` on macOS) for all four required states:
-   - `$OUT/pill-dark.png` & `$OUT/pill-light.png` (docked Mixtape pill in Dark & Light modes)
-   - `$OUT/drawer-dark.png` & `$OUT/drawer-light.png` (open slide-over drawer + every affected tab in Dark & Light modes)
+2. **Capture real T3 Code window PNGs** (using `hyprctl clients -j` matching T3 Code + `grim -g` on Linux, or `screencapture -l` on macOS) for all required states:
+   - `$OUT/pill-dark.png` & `$OUT/pill-light.png` (top-left `MIXTAPE` Home brand button + docked Mixtape pill in Dark & Light modes, expanded & collapsed sidebar)
+   - `$OUT/home-board-dark.png` & `$OUT/home-board-light.png` (open **Home Work Board** stage via `⌘⇧H`/`Ctrl+⇧H`, plus inline preview embed / lightbox if present)
+   - `$OUT/drawer-dark.png` & `$OUT/drawer-light.png` (open slide-over drawer via `Alt+M` + every affected tab in Dark & Light modes)
 
 ### 5. Verify Public Site (`site/` — `mxtp.dev`) & Public Docs (`docs/`)
 
