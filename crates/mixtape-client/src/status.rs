@@ -105,6 +105,7 @@ pub fn collect(paths: &Paths) -> MachineStatus {
         cdp_port: c.cookies.cdp_port,
         browsers: c.cookies.browsers.clone(),
     });
+    let board_remote_actions = config.as_ref().is_some_and(|c| c.board_remote_actions);
 
     let t3_overlay =
         onboarding::is_t3_detected(&paths.home).then(|| onboarding::collect_status(paths));
@@ -125,6 +126,7 @@ pub fn collect(paths: &Paths) -> MachineStatus {
         agents: detect_agents(&paths.home),
         mxtp_version: Some(format!("mxtp {}", env!("CARGO_PKG_VERSION"))),
         cookies,
+        board_remote_actions,
         t3_overlay,
         app_themes: Some(app_themes),
         read_error,

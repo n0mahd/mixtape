@@ -2043,6 +2043,7 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 .tm-page[hidden],
 .tm-focus-bar[hidden],
 #tm-back-cookies[hidden],
+#tm-back-board[hidden],
 #tm-fallback[hidden],
 #tm-unpaired-banner[hidden],
 #tm-unpaired-feedback[hidden],
@@ -2053,6 +2054,7 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 #linux-helper[hidden],
 #tm-t3-facts[hidden],
 #tm-cookies-feedback[hidden],
+#tm-board-feedback[hidden],
 #tm-themes-feedback[hidden],
 #tm-t3-hint[hidden],
 #tm-linux-error[hidden],
@@ -2064,6 +2066,7 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 .tm-badge-muted { color: var(--muted); background: var(--well); border-color: var(--hair-strong); }
 .tm-focus-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; margin: 0; }
 .tm-focus-highlight { border-color: var(--accent); box-shadow: var(--sheet-shadow), 0 0 0 2px var(--accent-soft); }
+.tm-page > .section { scroll-margin-top: 76px; }
 .tm-actions-row { gap: 8px 10px; }
 .tm-cli-row { padding-block: 8px 10px; }
 .tm-cli-item { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -2084,6 +2087,7 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 .tm-mark-note { background: var(--well); color: var(--muted); border: 1px solid var(--hair-strong); }
 #tm-problems .problem-line { gap: 8px; }
 #browser-signins > .row,
+#work-board > .row,
 #t3-overlay > .row,
 #sync > .row { border-top: 1px solid var(--hair); }
 @media (max-width: 720px) {
@@ -2307,6 +2311,7 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
   padding: 9px 11px; border-radius: var(--rad-sm);
   background: var(--surface-head); border: 1px solid var(--hair);
 }
+.board-hint-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
 .board-cli-hint { font-size: 12px; color: var(--muted); }
 .board-cli-hint summary { cursor: pointer; font-weight: 600; color: var(--accent); }
 .board-cli-hint code {

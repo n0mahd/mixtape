@@ -1704,13 +1704,16 @@ The **Live Work Board** (`/board`) brings every paired machine's active T3 Code 
 
 By default, every paired machine reports to `/board` in **read-only** mode (`board_remote_actions = false` in `~/.config/mixtape/client.toml`). When read-only, `/board` shows a clear hint rather than active reply buttons, and the machine never executes queued remote actions.
 
-To opt in on a specific machine so you can reply to threads or signal workflow waits from `/board` or `mxtp board reply`:
+To opt in on a machine so you can reply to threads or signal workflow waits from `/board` on your phone or other devices:
+
+- **In Mixtape Desktop (zero-terminal):** Open **Mixtape Desktop → This machine → Work Board remote replies** (`/_desktop/this-machine#work-board`) and switch **Allow remote replies on this machine** on. When viewing `/board` inside Mixtape Desktop for that same machine, read-only cards also show a direct **Enable on this machine** button.
+- **In a terminal (for headless machines or scripts):**
 
 ```sh
 mxtp board remote-actions enable
 ```
 
-To check status or turn remote replies back off at any time:
+To check status or turn remote replies back off at any time (or switch it off in **Mixtape Desktop → This machine**):
 
 ```sh
 mxtp board remote-actions status

@@ -791,6 +791,70 @@ async fn set_herdr_overlay(
     Ok(out)
 }
 
+fn friendly_board_remote_actions_output(out: RunOutput) -> RunOutput {
+    if !out.ok
+        && (out.text.contains("unknown: mxtp board")
+            || out.text.contains("unknown: mixtaped board")
+            || out.text.contains("isn't an mxtp command")
+            || out.text.contains("isn't a mixtaped command")
+            || out.text.contains("usage:\n  mxtp pair"))
+    {
+        return RunOutput::failed(
+            "This machine's mxtp is too old for Work Board remote replies. Send a signed update from the hub's Settings → Updates, then try again.",
+        );
+    }
+    out
+}
+
+fn combine_board_toggle_and_sync(mut toggle: RunOutput, sync: &RunOutput) -> RunOutput {
+    if !toggle.ok {
+        return toggle;
+    }
+    if sync.ok {
+        let sync_line = sync.text.trim();
+        if !sync_line.is_empty() {
+            if toggle.text.trim().is_empty() {
+                sync_line.clone_into(&mut toggle.text);
+            } else {
+                toggle.text = format!("{}\n{sync_line}", toggle.text.trim());
+            }
+        }
+    } else {
+        let note = "Note: saved on this machine, but syncing with the hub didn't finish yet. It will update on the next sync.";
+        if toggle.text.trim().is_empty() {
+            note.clone_into(&mut toggle.text);
+        } else {
+            toggle.text = format!("{}\n{note}", toggle.text.trim());
+        }
+    }
+    toggle
+}
+
+#[tauri::command]
+async fn set_board_remote_actions(
+    app: AppHandle,
+    webview: Webview,
+    shared: State<'_, Handles>,
+    enabled: bool,
+) -> Result<RunOutput, String> {
+    hub_window::verify_this_machine_ipc(&webview).map_err(|e| e.to_string())?;
+    let s = Arc::clone(&shared);
+    let verb = if enabled { "enable" } else { "disable" };
+    let out = blocking(move || {
+        let toggle = friendly_board_remote_actions_output(
+            s.run_mxtp(&["board", "remote-actions", verb], PAIR_LIMIT),
+        );
+        if !toggle.ok {
+            return toggle;
+        }
+        let sync = s.run_mxtp(&["board", "sync"], Duration::from_secs(30));
+        combine_board_toggle_and_sync(toggle, &sync)
+    })
+    .await?;
+    changed(&app);
+    Ok(out)
+}
+
 /// Validates a strictly allowlisted `mxtp themes` app id (`"herdr-desktop"` or `"t3"`).
 ///
 /// # Errors
@@ -2384,6 +2448,7 @@ pub fn run() {
             launch_cookie_browser,
             set_t3_overlay,
             set_herdr_overlay,
+            set_board_remote_actions,
             apply_app_theme,
             remove_app_theme,
             connect_local_hub,
@@ -2842,5 +2907,34 @@ mod tests {
             plan_open_hub_path("/settings"),
             OpenPathAction::NavigatePath("/settings")
         );
+    }
+
+    #[test]
+    fn board_remote_actions_helpers_handle_old_mxtp_and_sync_fallback() {
+        let old = super::friendly_board_remote_actions_output(RunOutput::failed(
+            "unknown: mxtp board remote-actions enable",
+        ));
+        assert!(!old.ok);
+        assert!(old.text.contains("too old for Work Board remote replies"));
+
+        let ok_toggle = RunOutput {
+            ok: true,
+            code: Some(0),
+            text: "Remote Work Board replies enabled on this machine.".to_owned(),
+        };
+        let ok_sync = RunOutput {
+            ok: true,
+            code: Some(0),
+            text: "Work Board synced (updated, 0 previews uploaded, 0 remote actions executed)."
+                .to_owned(),
+        };
+        let combined = super::combine_board_toggle_and_sync(ok_toggle.clone(), &ok_sync);
+        assert!(combined.ok);
+        assert!(combined.text.contains("Work Board synced"));
+
+        let failed_sync = RunOutput::failed("hub unreachable");
+        let kept = super::combine_board_toggle_and_sync(ok_toggle, &failed_sync);
+        assert!(kept.ok);
+        assert!(kept.text.contains("saved on this machine"));
     }
 }

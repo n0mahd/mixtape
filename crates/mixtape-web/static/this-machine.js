@@ -9,6 +9,7 @@
   var refreshing = false;
   var refreshQueued = false;
   var cookieBusy = false;
+  var boardBusy = false;
   var herdrBusy = false;
   var herdrJustEnabled = false;
   var t3Busy = false;
@@ -112,11 +113,29 @@
   }
 
   function applyHashFocus() {
-    var focused = window.location.hash === "#browser-signins";
-    show($("tm-back-cookies"), focused);
-    show($("tm-focus-bar"), focused);
-    var card = $("browser-signins");
-    if (card) card.classList.toggle("tm-focus-highlight", focused);
+    var cookiesFocused = window.location.hash === "#browser-signins";
+    var boardFocused = window.location.hash === "#work-board";
+    show($("tm-back-cookies"), cookiesFocused);
+    show($("tm-focus-bar"), cookiesFocused);
+    show($("tm-back-board"), boardFocused);
+    show($("tm-focus-bar-board"), boardFocused);
+    var cookiesCard = $("browser-signins");
+    if (cookiesCard) cookiesCard.classList.toggle("tm-focus-highlight", cookiesFocused);
+    var boardCard = $("work-board");
+    if (boardCard) boardCard.classList.toggle("tm-focus-highlight", boardFocused);
+    var activeCard = boardFocused ? boardCard : (cookiesFocused ? cookiesCard : null);
+    if (activeCard) {
+      var keepTop = function () {
+        if (activeCard.offsetTop + activeCard.offsetHeight <= window.innerHeight) {
+          window.scrollTo(0, 0);
+        }
+      };
+      if (typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(keepTop);
+      } else {
+        keepTop();
+      }
+    }
   }
 
   function themeStatusBadge(info) {
@@ -510,6 +529,34 @@
       if (!cookieBusy) text(syncCookiesBtn, "Sync sign-ins");
     }
 
+    // 2b. Work Board remote replies
+    var boardOn = !!s.board_remote_actions;
+    var hasBoardIpc = !!(desktop && typeof desktop.setBoardRemoteActions === "function");
+    setBadge($("tm-board-pill"), boardOn ? "On" : "Off", boardOn ? "badge-ok" : "tm-badge-muted");
+    show($("tm-board-pair-hint"), unpaired);
+    var boardToggle = $("tm-board-toggle");
+    if (boardToggle) {
+      boardToggle.setAttribute("aria-checked", boardOn ? "true" : "false");
+      boardToggle.disabled = unpaired || !s.mxtp_found || !hasBoardIpc || boardBusy;
+      boardToggle.title = unpaired
+        ? "Connect this machine first"
+        : (!hasBoardIpc ? "Update Mixtape Desktop to toggle this here" : "");
+    }
+    if (!boardBusy) text($("tm-board-state"), boardOn ? "On" : "Off");
+    var boardCliCmd = boardOn ? "mxtp board remote-actions disable" : "mxtp board remote-actions enable";
+    text($("tm-board-cli-cmd"), boardCliCmd);
+    var boardCliCopy = $("tm-board-cli-copy");
+    if (boardCliCopy) boardCliCopy.setAttribute("data-copy", boardCliCmd);
+    if (!hasBoardIpc && !unpaired) {
+      setFeedback(
+        $("tm-board-feedback"),
+        "Update Mixtape Desktop to toggle this in one click, or run the CLI command below.",
+        false
+      );
+      var boardCliDisc = $("tm-board-cli-disclosure");
+      if (boardCliDisc) boardCliDisc.open = true;
+    }
+
     // 3. App themes
     renderAppThemes(s);
 
@@ -720,6 +767,53 @@
           setFeedback($("tm-cookies-feedback"), errorText(e), true);
         }).then(function () {
           cookieBusy = false;
+          return refresh();
+        });
+      });
+    }
+
+    var boardToggle = $("tm-board-toggle");
+    if (boardToggle) {
+      boardToggle.addEventListener("click", function () {
+        if (boardBusy || !status || status.paired === false) return;
+        if (!desktop || typeof desktop.setBoardRemoteActions !== "function") {
+          setFeedback(
+            $("tm-board-feedback"),
+            "Update Mixtape Desktop to toggle this in one click, or run the CLI command below.",
+            false
+          );
+          var disc = $("tm-board-cli-disclosure");
+          if (disc) disc.open = true;
+          return;
+        }
+        var targetOn = !status.board_remote_actions;
+        boardBusy = true;
+        text($("tm-board-state"), targetOn ? "Enabling…" : "Turning off…");
+        setFeedback($("tm-board-feedback"), null, false);
+        render(status);
+        desktop.setBoardRemoteActions(targetOn).then(function (r) {
+          if (r && r.ok) {
+            setFeedback(
+              $("tm-board-feedback"),
+              targetOn
+                ? "Remote replies enabled for this machine. You can now reply from the Work Board."
+                : "Remote replies turned off on this machine.",
+              false
+            );
+            setOutput("tm-board-output-wrap", "tm-board-output-summary", "tm-board-output", "Details", r);
+            $("tm-board-output-wrap").open = !!(r.text && r.text.indexOf("Note:") !== -1);
+          } else {
+            setFeedback(
+              $("tm-board-feedback"),
+              (r && r.text && r.text.trim()) || "Couldn't update Work Board remote replies.",
+              true
+            );
+            setOutput("tm-board-output-wrap", "tm-board-output-summary", "tm-board-output", "Details", r);
+          }
+        }, function (e) {
+          setFeedback($("tm-board-feedback"), errorText(e), true);
+        }).then(function () {
+          boardBusy = false;
           return refresh();
         });
       });

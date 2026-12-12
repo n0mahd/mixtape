@@ -20,6 +20,7 @@
     "allow-launch-cookie-browser",
     "allow-set-t3-overlay",
     "allow-set-herdr-overlay",
+    "allow-set-board-remote-actions",
     "allow-apply-app-theme",
     "allow-remove-app-theme",
     "allow-connect-local-hub"

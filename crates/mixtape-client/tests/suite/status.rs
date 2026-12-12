@@ -27,6 +27,7 @@ fn unpaired_home_reports_not_paired_agents_and_writes_nothing() {
 
     let status = collect(&Paths::new(home.path()));
     assert!(!status.paired);
+    assert!(!status.board_remote_actions);
     assert_eq!(status.led, Led::NotPaired);
     assert_eq!(status.headline, "Not paired");
     assert_eq!(status.problems, Vec::<Problem>::new());
@@ -51,7 +52,7 @@ fn paired_home_reads_sync_cookies_filters_benign_skips_and_never_leaks_token() {
     write(
         &paths.config,
         &format!(
-            "{CLIENT}\n[cookies]\nsource = true\nsink = false\ncdp-port = 9333\nbrowsers = [\"chrome\"]\n"
+            "{CLIENT}board_remote_actions = true\n\n[cookies]\nsource = true\nsink = false\ncdp-port = 9333\nbrowsers = [\"chrome\"]\n"
         ),
     );
     write(
@@ -83,10 +84,12 @@ fn paired_home_reads_sync_cookies_filters_benign_skips_and_never_leaks_token() {
     assert_eq!(status.problems, Vec::<Problem>::new());
     assert!(status.cookies.source && !status.cookies.sink && status.cookies.cdp_port == 9333);
     assert_eq!(status.cookies.browsers, vec!["chrome".to_owned()]);
+    assert!(status.board_remote_actions);
 
     let json = serde_json::to_string(&status).unwrap();
     assert!(!json.contains("SECRET-MACHINE-TOKEN") && !json.to_lowercase().contains("token"));
     assert!(json.contains("\"cdp_port\":9333") && !json.contains("\"cdp-port\""));
+    assert!(json.contains("\"board_remote_actions\":true"));
 }
 
 #[test]

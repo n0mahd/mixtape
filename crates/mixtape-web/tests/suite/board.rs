@@ -593,6 +593,27 @@ async fn board_err_query_uses_fixed_allowlist_ignores_remote_actions_query_and_a
         .await;
     assert_eq!(pa.text(), String::from_utf8_lossy(html_a));
     assert_eq!(pb.text(), String::from_utf8_lossy(html_b));
+
+    // Collision-safe `is_this_machine` matching: MixtapeClient/<mac_space.0> matches ONLY `my mac`.
+    let space_ua = format!("Mozilla/5.0 MixtapeDesktop/2 MixtapeClient/{}", mac_space.0);
+    let board_space = inner
+        .send(
+            Request::get("/board")
+                .header("tailscale-user-login", LOGIN)
+                .header(header::USER_AGENT, &space_ua)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(board_space.status, StatusCode::OK);
+    let space_html = board_space.text();
+    assert!(space_html.contains("Enable on this machine"));
+    assert!(space_html.contains(
+        "Enable remote replies on <strong>my-mac</strong> in Mixtape Desktop → This machine"
+    ));
+    assert!(
+        !space_html.contains("Enable remote replies on <strong>my mac</strong> in Mixtape Desktop")
+    );
 }
 
 #[tokio::test]
@@ -693,4 +714,95 @@ async fn board_page_hides_actively_snoozed_threads_and_shows_expired_snoozes() {
     assert!(!html.contains("Hidden Snoozed Need"), "{html}");
     assert!(html.contains("Expired Snooze Thread"), "{html}");
     assert!(html.contains("Visible Expired Snooze Need"), "{html}");
+}
+
+#[tokio::test]
+async fn board_page_shows_this_machine_cta_only_for_matching_desktop_client() {
+    let h = hub();
+    let html_preview = b"<!doctype html><h1>Preview</h1>";
+
+    let laptop_report = sample_report("laptop", false, html_preview);
+    let mut desktop_report = sample_report("desktop", false, html_preview);
+    desktop_report.waiting_on_you[0].id = "n-desktop".into();
+    desktop_report.waiting_on_you[0].headline = "Desktop decision waiting".into();
+
+    for (token, report) in [
+        (&h.laptop_token, &laptop_report),
+        (&h.desktop_token, &desktop_report),
+    ] {
+        let post = h
+            .inner
+            .send(
+                Request::post("/api/board/report")
+                    .header("tailscale-user-login", LOGIN)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(report).unwrap()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(post.status, StatusCode::OK);
+    }
+
+    // Regular browser: neither machine gets the local Desktop CTA; both point to Mixtape Desktop -> This machine.
+    let browser = h.inner.get("/board").await;
+    assert_eq!(browser.status, StatusCode::OK);
+    let browser_html = browser.text();
+    assert!(!browser_html.contains("/_desktop/this-machine#work-board"));
+    assert!(browser_html.contains(
+        "Enable remote replies on <strong>laptop</strong> in Mixtape Desktop → This machine"
+    ));
+    assert!(browser_html.contains(
+        "Enable remote replies on <strong>desktop</strong> in Mixtape Desktop → This machine"
+    ));
+
+    // Viewing from Mixtape Desktop on `laptop`: laptop gets the 1-click CTA, desktop stays remote guidance.
+    let desktop_ua = format!("Mozilla/5.0 MixtapeDesktop/2 MixtapeClient/{}", h.laptop_id);
+    let in_app = h
+        .inner
+        .send(
+            Request::get("/board")
+                .header("tailscale-user-login", LOGIN)
+                .header(header::USER_AGENT, &desktop_ua)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(in_app.status, StatusCode::OK);
+    let app_html = in_app.text();
+    assert!(app_html.contains("href=\"/_desktop/this-machine#work-board\""));
+    assert!(app_html.contains("Enable on this machine"));
+    assert!(
+        !app_html.contains("Enable remote replies on <strong>laptop</strong> in Mixtape Desktop")
+    );
+    assert!(app_html.contains(
+        "Enable remote replies on <strong>desktop</strong> in Mixtape Desktop → This machine"
+    ));
+
+    // /_desktop/this-machine renders the Work Board remote replies card in Desktop v2 and CLI fallback in browsers.
+    let tm_app = h
+        .inner
+        .send(
+            Request::get("/_desktop/this-machine")
+                .header("tailscale-user-login", LOGIN)
+                .header(header::USER_AGENT, &desktop_ua)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(tm_app.status, StatusCode::OK);
+    let tm_html = tm_app.text();
+    assert!(tm_html.contains("id=\"work-board\""));
+    assert!(tm_html.contains("id=\"tm-board-toggle\""));
+    assert!(tm_html.contains("id=\"tm-focus-bar-board\""));
+    assert!(tm_html.contains("Back to Board"));
+    assert!(tm_html.contains("mxtp board remote-actions enable"));
+
+    let tm_browser = h.inner.get("/_desktop/this-machine").await;
+    assert_eq!(tm_browser.status, StatusCode::OK);
+    assert!(
+        tm_browser
+            .text()
+            .contains("mxtp board remote-actions enable")
+    );
 }

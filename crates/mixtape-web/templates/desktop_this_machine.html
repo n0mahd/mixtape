@@ -4,7 +4,7 @@
 {% block masthead %}
 <header class="masthead" id="tm-masthead">
   <div class="title-row">
-    {% if in_desktop_app %}<a class="icon-button back-button" id="tm-back-cookies" href="/cookies" title="Back to Cookies" aria-label="Back to Cookies" hidden><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></a>{% endif %}
+    {% if in_desktop_app %}<a class="icon-button back-button" id="tm-back-cookies" href="/cookies" title="Back to Cookies" aria-label="Back to Cookies" hidden><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></a><a class="icon-button back-button" id="tm-back-board" href="/board" title="Back to Board" aria-label="Back to Board" hidden><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></a>{% endif %}
     <h1 id="tm-title">{{ page.title }}</h1>
     {% if in_desktop_app %}<span class="title-totals" id="tm-sub"></span><span class="count sync-pill tm-status-pill" id="tm-status-pill" hidden><span class="led" id="tm-status-led" aria-hidden="true"></span><span id="tm-status-word">Synced</span></span>{% endif %}
   </div>
@@ -15,8 +15,8 @@
   <div class="section-head"><h2 id="this-machine-fallback">Open This machine</h2></div>
   <div class="setting-row">
     <span class="row-main">
-      <span class="row-name plain">Browser sign-in controls live in Mixtape Desktop</span>
-      <span class="row-desc">Click the <strong>Mixtape</strong> icon in your system tray or menu bar and choose <strong>This machine</strong> to approve sharing browser sign-ins, apply Mixtape themes to installed apps, or open a synced browser. (Update Mixtape Desktop if this page didn't load local controls directly.)</span>
+      <span class="row-name plain">Local machine controls live in Mixtape Desktop</span>
+      <span class="row-desc">Click the <strong>Mixtape</strong> icon in your system tray or menu bar and choose <strong>This machine</strong> to approve sharing browser sign-ins, enable Work Board remote replies, apply Mixtape themes to installed apps, or open a synced browser. (Update Mixtape Desktop if this page didn't load local controls directly.)</span>
     </span>
     <a class="button-plain" href="/cookies">Back to Cookies</a>
   </div>
@@ -35,6 +35,11 @@
       <div class="code-row">
         <pre class="ink-block wrap">mxtp cookies launch</pre>
         <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp cookies launch">Copy</button>
+      </div>
+      <p class="editor-note">Enable Work Board remote replies on this machine:</p>
+      <div class="code-row">
+        <pre class="ink-block wrap">mxtp board remote-actions enable</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp board remote-actions enable">Copy</button>
       </div>
       <p class="editor-note">Apply Mixtape Light &amp; Dark themes to Herdr Desktop or T3 Code:</p>
       <div class="code-row">
@@ -56,6 +61,10 @@
   <div class="marginalia tm-focus-bar" id="tm-focus-bar" hidden>
     <span>Managing local browser sign-in controls for this computer.</span>
     <a class="link-cap" href="/cookies">Back to Cookies</a>
+  </div>
+  <div class="marginalia tm-focus-bar" id="tm-focus-bar-board" hidden>
+    <span>Managing Work Board remote replies for this computer.</span>
+    <a class="link-cap" href="/board">Back to Board</a>
   </div>
 
   <section class="section" id="tm-unpaired-banner" aria-labelledby="tm-unpaired-head" hidden>
@@ -117,6 +126,44 @@
       </summary>
       <div class="drawer">
         <pre class="ink-block wrap" id="tm-cookies-output"></pre>
+      </div>
+    </details>
+  </section>
+
+  <section class="section" id="work-board" aria-labelledby="tm-board-head">
+    <div class="section-head">
+      <h2 id="tm-board-head">Work Board remote replies</h2>
+      <span class="badge tm-badge-muted" id="tm-board-pill">Off</span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name">Allow remote replies on this machine</span>
+        <span class="row-desc">Lets you reply to or unblock threads running on this machine from the Work Board on your phone or other devices.</span>
+      </span>
+      <button type="button" class="toggle" id="tm-board-toggle" role="switch" aria-checked="false" aria-label="Allow remote replies on this machine">
+        <span class="switch-track" aria-hidden="true"></span>
+        <span class="toggle-state" id="tm-board-state">Off</span>
+      </button>
+    </div>
+    <p class="marginalia tm-pair-hint" id="tm-board-pair-hint" hidden>Connect this machine first.</p>
+    <p class="marginalia" id="tm-board-feedback" role="status" hidden></p>
+    <div class="setting-row tm-actions-row">
+      <a class="button-plain" href="/board">Open Board</a>
+      <details class="cli-disclosure" id="tm-board-cli-disclosure">
+        <summary>CLI</summary>
+        <span class="cli-disclosure-body">
+          <code class="mono" id="tm-board-cli-cmd">mxtp board remote-actions enable</code>
+          <button class="button-plain button-sm copy-btn" type="button" id="tm-board-cli-copy" data-copy="mxtp board remote-actions enable">Copy</button>
+        </span>
+      </details>
+    </div>
+    <details class="row" id="tm-board-output-wrap" hidden>
+      <summary>
+        <span class="row-main"><span class="row-name" id="tm-board-output-summary">Details</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer">
+        <pre class="ink-block wrap" id="tm-board-output"></pre>
       </div>
     </details>
   </section>
