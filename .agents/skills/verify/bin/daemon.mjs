@@ -350,10 +350,10 @@ async function main() {
             page.waitForEvent("load", { timeout }),
             loc.click({ timeout }),
           ]);
-          await page.waitForLoadState("networkidle").catch(() => {});
+          await page.waitForLoadState("networkidle", { timeout }).catch(() => {});
         } else {
           await loc.click({ timeout });
-          await page.waitForLoadState("networkidle").catch(() => {});
+          await page.waitForLoadState("networkidle", { timeout }).catch(() => {});
         }
         return send(200, { url: page.url(), title: await page.title(), errors: [...errors] });
       }
@@ -393,36 +393,99 @@ async function main() {
         return send(200, { url: page.url(), path: body.path ?? null, aria });
       }
       if (req.url === "/browser/screenshot") {
-        const prev = page.viewportSize();
-        if (body.viewport === "phone") {
-          await page.setViewportSize({ width: 390, height: 844 });
-        } else if (body.viewport === "desktop") {
-          await page.setViewportSize({ width: 1366, height: 900 });
+        const VIEWPORTS = {
+          phone: { width: 390, height: 844 },
+          desktop: { width: 1366, height: 900 },
+        };
+        if (typeof body.path !== "string" || body.path.length === 0) {
+          return send(400, { error: "missing --path" });
         }
-        let prevTheme = null;
-        if (body.theme) {
-          if (!["light", "dark", "system"].includes(body.theme)) {
-            return send(400, { error: `invalid --theme "${body.theme}" (expected light, dark, or system)` });
+        if (
+          body.viewport !== undefined &&
+          (typeof body.viewport !== "string" || !Object.hasOwn(VIEWPORTS, body.viewport))
+        ) {
+          return send(400, {
+            error: `invalid --viewport "${body.viewport}" (expected desktop or phone)`,
+          });
+        }
+        if (
+          body.theme !== undefined &&
+          (typeof body.theme !== "string" || !["light", "dark", "system"].includes(body.theme))
+        ) {
+          return send(400, {
+            error: `invalid --theme "${body.theme}" (expected light, dark, or system)`,
+          });
+        }
+
+        const prevViewport = body.viewport !== undefined ? page.viewportSize() : null;
+        let viewportChanged = false;
+        let prevThemeState = null;
+        let overflow;
+        let succeeded = false;
+        try {
+          if (body.viewport !== undefined) {
+            await page.setViewportSize(VIEWPORTS[body.viewport]);
+            viewportChanged = true;
           }
-          prevTheme = await page.evaluate((next) => {
-            const had = document.documentElement.getAttribute("data-theme");
-            if (next === "system") document.documentElement.removeAttribute("data-theme");
-            else document.documentElement.setAttribute("data-theme", next);
-            return had;
-          }, body.theme);
+          if (body.theme !== undefined) {
+            prevThemeState = await page.evaluate((next) => {
+              const root = document.documentElement;
+              const hadTheme = root.getAttribute("data-theme");
+              const buttons = Array.from(document.querySelectorAll("[data-theme-pick]"));
+              const prevPressed = buttons.map((b) => b.getAttribute("aria-pressed"));
+              if (next === "system") root.removeAttribute("data-theme");
+              else root.setAttribute("data-theme", next);
+              for (const b of buttons) {
+                b.setAttribute(
+                  "aria-pressed",
+                  b.getAttribute("data-theme-pick") === next ? "true" : "false",
+                );
+              }
+              return { hadTheme, prevPressed };
+            }, body.theme);
+          }
+          fs.mkdirSync(path.dirname(body.path), { recursive: true });
+          await page.screenshot({ path: body.path, fullPage: body.fullPage !== false });
+          overflow = await page.evaluate(
+            () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          );
+          succeeded = true;
+        } finally {
+          let restoreErr = null;
+          if (prevThemeState !== null) {
+            try {
+              await page.evaluate(({ hadTheme, prevPressed }) => {
+                const root = document.documentElement;
+                if (hadTheme === null) root.removeAttribute("data-theme");
+                else root.setAttribute("data-theme", hadTheme);
+                const buttons = Array.from(document.querySelectorAll("[data-theme-pick]"));
+                const activeMode =
+                  hadTheme === "light" || hadTheme === "dark" ? hadTheme : "system";
+                buttons.forEach((b, idx) => {
+                  if (idx < prevPressed.length) {
+                    if (prevPressed[idx] === null) b.removeAttribute("aria-pressed");
+                    else b.setAttribute("aria-pressed", prevPressed[idx]);
+                  } else {
+                    b.setAttribute(
+                      "aria-pressed",
+                      b.getAttribute("data-theme-pick") === activeMode ? "true" : "false",
+                    );
+                  }
+                });
+              }, prevThemeState);
+            } catch (err) {
+              restoreErr = err;
+            }
+          }
+          if (viewportChanged && prevViewport) {
+            try {
+              await page.setViewportSize(prevViewport);
+            } catch (err) {
+              if (!restoreErr) restoreErr = err;
+            }
+          }
+          if (succeeded && restoreErr) throw restoreErr;
         }
-        fs.mkdirSync(path.dirname(body.path), { recursive: true });
-        await page.screenshot({ path: body.path, fullPage: body.fullPage !== false });
-        const overflow = await page.evaluate(
-          () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
-        );
-        if (body.theme) {
-          await page.evaluate((had) => {
-            if (had === null) document.documentElement.removeAttribute("data-theme");
-            else document.documentElement.setAttribute("data-theme", had);
-          }, prevTheme);
-        }
-        if (prev && body.viewport) await page.setViewportSize(prev);
         return send(200, {
           url: page.url(),
           path: body.path,
