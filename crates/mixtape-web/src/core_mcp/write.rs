@@ -11,19 +11,24 @@
 //! never carry an execute bit. Hook writes live in [`crate::hook_ops`] for the owner's CLI
 //! alone; the MCP server doesn't offer them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
+use base64::Engine as _;
 use mixtape_core::catalog::edit::RepoKind;
 use mixtape_core::catalog::{PLACEMENTS_FILE, SkillHome};
+use mixtape_core::dream::{SkillAutoApplyBlock, SkillAutoApplyFile, check_skill_auto_apply};
 use mixtape_core::kernel::{HarnessKind, Slug};
+use mixtape_core::proposal::{self, File as ProposalFile, Kind as ProposalKind, NewProposal};
 use mixtape_fs::library;
 use mixtape_fs::skill_files::{self, MAX_FILE_BYTES, SKILL_MD};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use crate::AppState;
 use crate::change::{self, Actor, Apply, ChangeError, Outcome, RepoChange};
+use crate::proposals::{self, AgentStageMeta, EditTarget, Refusal as ProposalRefusal};
 
 use super::ToolOutcome;
 use super::read::parse_skill_home;
@@ -150,7 +155,7 @@ pub(super) fn into_tool(s: &AppState, result: WriteResult) -> ToolOutcome {
 
 // ---------------------------------------------------------------- upsert_skill
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct SkillFileInput {
     path: String,
     content: String,
@@ -164,6 +169,10 @@ struct UpsertSkillArgs {
     content: String,
     #[serde(default)]
     files: Vec<SkillFileInput>,
+    #[serde(default)]
+    automated: bool,
+    #[serde(default)]
+    summary: Option<String>,
 }
 
 type PreparedSkill = (String, Vec<(String, String)>);
@@ -354,6 +363,718 @@ pub(crate) async fn upsert_skill(s: &AppState, actor: Actor<'_>, args: Value) ->
     match change::commit_as(s, actor, repos, apply).await {
         Ok(outcome) => done(outcome, &repo_name, &written_paths),
         Err(e) => Err(change_refusal(e)),
+    }
+}
+
+/// Validates and normalizes `UpsertSkillArgs` without rejecting content-scanner flags yet,
+/// so [`check_skill_auto_apply`] can classify Decision 0109 blocks deterministically.
+fn normalize_automated_skill_files(
+    content: &str,
+    files: &[SkillFileInput],
+) -> Result<Vec<(String, String)>, (&'static str, String)> {
+    let skill_md = mixtape_core::catalog::edit::prepare(content, true)
+        .map_err(|e| ("invalid input", format!("Invalid SKILL.md: {e}.")))?;
+    skill_files::check_text(SKILL_MD, &skill_md).map_err(|e| ("invalid input", format!("{e}.")))?;
+    if files.len() > MAX_SKILL_FILES {
+        return Err((
+            "invalid input",
+            format!("At most {MAX_SKILL_FILES} supporting files can be written at once."),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    seen.insert(SKILL_MD.to_ascii_lowercase());
+    let mut out = Vec::with_capacity(1 + files.len());
+    out.push((SKILL_MD.to_owned(), skill_md));
+    for f in files {
+        let rel = f.path.trim();
+        if rel == SKILL_MD {
+            return Err((
+                "invalid input",
+                "Pass SKILL.md in `content`, not in `files`.".to_owned(),
+            ));
+        }
+        skill_files::check_path(rel).map_err(|e| ("invalid input", format!("{e}.")))?;
+        if !seen.insert(rel.to_ascii_lowercase()) {
+            return Err(("invalid input", format!("Duplicate file path {rel:?}.")));
+        }
+        let text = mixtape_core::catalog::edit::prepare(&f.content, false)
+            .map_err(|e| ("invalid input", format!("Invalid content for {rel}: {e}.")))?;
+        skill_files::check_text(rel, &text).map_err(|e| ("invalid input", format!("{e}.")))?;
+        out.push((rel.to_owned(), text));
+    }
+    Ok(out)
+}
+
+async fn stage_automated_skill_fallback(
+    s: &AppState,
+    machine: &str,
+    slug: &Slug,
+    parsed: UpsertSkillArgs,
+    home: &SkillHome,
+    policy_blocks: &[SkillAutoApplyBlock],
+) -> ToolOutcome {
+    let mut block_reasons = Vec::new();
+    if matches!(home, SkillHome::Public) {
+        block_reasons
+            .push("Public skills always wait for owner review before committing.".to_owned());
+    }
+    block_reasons.extend(policy_blocks.iter().map(SkillAutoApplyBlock::summary));
+    let fallback_summary = parsed
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map_or_else(
+            || format!("Suggested update to skill {slug} (requires owner review)"),
+            str::to_owned,
+        );
+    let propose_args = ProposeEditArgs {
+        target: "skill".to_owned(),
+        name: Some(slug.to_string()),
+        scope: parsed.scope,
+        file: None,
+        content: Some(parsed.content),
+        files: parsed.files,
+        summary: fallback_summary,
+    };
+    let sources = s.sources.clone();
+    let prepared =
+        match tokio::task::spawn_blocking(move || prepare_edit_proposal(&sources, &propose_args))
+            .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(("no changes", _))) => {
+                return ToolOutcome::ok(json!({
+                    "committed": false,
+                    "staged": false,
+                    "next_step": "No files changed, so nothing was committed or staged.",
+                }));
+            }
+            Ok(Err((reason, msg))) => return ToolOutcome::err(reason, msg),
+            Err(_) => {
+                return ToolOutcome::err(
+                    "internal error",
+                    "Preparing the fallback skill proposal stopped unexpectedly.",
+                );
+            }
+        };
+    match stage_prepared_edit_proposal(s, machine, prepared).await {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("committed".into(), json!(false));
+                obj.insert("staged".into(), json!(true));
+                obj.insert(
+                    "fallback_reason".into(),
+                    json!(
+                        "Automated skill writes only auto-apply clean Markdown-only files without scanner warnings (Decision 0109); staged for owner review instead."
+                    ),
+                );
+                obj.insert("blocks".into(), json!(block_reasons));
+            }
+            ToolOutcome::ok(val)
+        }
+        Err((reason, msg)) => ToolOutcome::err(reason, msg),
+    }
+}
+
+/// MCP entrypoint for `upsert_skill`:
+/// - Manual / interactive calls (`automated: false`, default) behave identically to [`upsert_skill`].
+/// - Automated calls (`automated: true`, e.g. Dreaming `Skills = On`) enforce Decision 0109's
+///   clean Markdown-only boundary via [`check_skill_auto_apply`]: clean `.md`-only skills with
+///   zero scanner flags auto-apply directly, while non-Markdown/script files, scanner warnings,
+///   or public skills fall back cleanly to staging an owner-reviewed `Kind::Edit` proposal on
+///   `/proposals`. Secrets and auto-starting files are always hard-refused.
+pub(crate) async fn upsert_skill_tool(s: &AppState, machine: &str, args: Value) -> ToolOutcome {
+    let actor = Actor::Agent { machine };
+    let parsed: UpsertSkillArgs = match serde_json::from_value(args.clone()) {
+        Ok(a) => a,
+        Err(e) => return ToolOutcome::err("invalid arguments", format!("Invalid arguments: {e}")),
+    };
+    if !parsed.automated {
+        return into_tool(s, upsert_skill(s, actor, args).await);
+    }
+    if s.writer.is_none() {
+        return ToolOutcome::err("read-only hub", "This hub is read-only.");
+    }
+    let Ok(slug) = Slug::new(parsed.name.trim()) else {
+        return ToolOutcome::err(
+            "invalid input",
+            "Skill name must be lowercase a-z, 0-9 and single hyphens.",
+        );
+    };
+    if slug.as_str() == mixtape_harness::mcp::CLAUDE_PLUGIN {
+        return ToolOutcome::err(
+            "invalid input",
+            format!(
+                "The skill name {:?} is reserved for Mixtape's MCP plugin in Claude Code.",
+                mixtape_harness::mcp::CLAUDE_PLUGIN
+            ),
+        );
+    }
+    let home = match parse_skill_home(s, parsed.scope.as_deref().unwrap_or("private")) {
+        Ok(h) => h,
+        Err(msg) => return ToolOutcome::err("invalid input", msg),
+    };
+    let normalized = match normalize_automated_skill_files(&parsed.content, &parsed.files) {
+        Ok(v) => v,
+        Err((reason, msg)) => return ToolOutcome::err(reason, msg),
+    };
+    let candidates: Vec<SkillAutoApplyFile<'_>> = normalized
+        .iter()
+        .map(|(path, text)| {
+            let parts: Vec<&str> = path.split('/').collect();
+            SkillAutoApplyFile {
+                path,
+                text,
+                executable: false,
+                starts_by_itself: mixtape_harness::skills::starts_by_itself(&parts),
+            }
+        })
+        .collect();
+    let policy_blocks = match check_skill_auto_apply(&candidates) {
+        Ok(()) if !matches!(home, SkillHome::Public) => {
+            return into_tool(s, upsert_skill(s, actor, args).await);
+        }
+        Ok(()) => Vec::new(),
+        Err(blocks) => {
+            if let Some(hard) = blocks.iter().find(|b| b.is_hard_refusal()) {
+                let reason = match hard {
+                    SkillAutoApplyBlock::Secret { .. } => "secret detected",
+                    _ => "refused",
+                };
+                return ToolOutcome::err(reason, hard.summary());
+            }
+            blocks
+        }
+    };
+    stage_automated_skill_fallback(s, machine, &slug, parsed, &home, &policy_blocks).await
+}
+
+// ---------------------------------------------------------------- propose_edit
+
+const MAX_EDIT_SUMMARY_CHARS: usize = 500;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProposeEditArgs {
+    target: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    files: Vec<SkillFileInput>,
+    summary: String,
+}
+
+pub(crate) struct PreparedEditProposal {
+    proposal: NewProposal,
+    summary: String,
+    edit_target: EditTarget,
+    edit_base: BTreeMap<String, Option<String>>,
+    file_names: Vec<String>,
+    goes_to: String,
+    action: &'static str,
+    scanner_warnings: Vec<Value>,
+}
+
+fn validate_edit_summary(raw: &str) -> Result<String, (&'static str, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err((
+            "invalid input",
+            "Provide a short `summary` explaining what changed and why.".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_EDIT_SUMMARY_CHARS {
+        return Err((
+            "invalid input",
+            format!("Summary must be at most {MAX_EDIT_SUMMARY_CHARS} characters."),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err((
+            "invalid input",
+            "Summary must be single-line plain text without control characters.".to_owned(),
+        ));
+    }
+    check_no_secrets("summary", trimmed)?;
+    Ok(trimmed.to_owned())
+}
+
+struct EditTargetSpec {
+    target: EditTarget,
+    root: PathBuf,
+    title: String,
+    goes_to: String,
+    files: Vec<(String, String)>,
+}
+
+fn prepare_memory_edit(
+    sources: &mixtape_fs::Sources,
+    args: &ProposeEditArgs,
+) -> Result<EditTargetSpec, (&'static str, String)> {
+    if args.file.as_deref().is_some_and(|f| !f.trim().is_empty()) || !args.files.is_empty() {
+        return Err((
+            "invalid input",
+            "For `target: \"memory\"`, pass `name` and `content` (omit `file` and `files`)."
+                .to_owned(),
+        ));
+    }
+    let name = args.name.as_deref().map_or("", str::trim);
+    if name.is_empty() {
+        return Err((
+            "invalid input",
+            "For `target: \"memory\"`, pass the note slug or memory/ path in `name`.".to_owned(),
+        ));
+    }
+    let content_raw = args.content.as_deref().ok_or_else(|| {
+        (
+            "invalid input",
+            "For `target: \"memory\"`, pass the note text in `content`.".to_owned(),
+        )
+    })?;
+    let rel = resolve_memory_path(name).map_err(|m| ("invalid input", m))?;
+    let prepared = mixtape_core::catalog::edit::prepare(content_raw, true)
+        .map_err(|e| ("invalid input", format!("Invalid memory content: {e}.")))?;
+    if prepared.len() as u64 > MAX_FILE_BYTES {
+        return Err(("invalid input", "Memory note exceeds 256 KiB.".to_owned()));
+    }
+    check_no_secrets(&rel, &prepared)?;
+    Ok(EditTargetSpec {
+        target: EditTarget::Knowledge,
+        root: sources.knowledge.clone(),
+        title: rel.clone(),
+        goes_to: rel.clone(),
+        files: vec![(rel, prepared)],
+    })
+}
+
+fn prepare_instruction_edit(
+    sources: &mixtape_fs::Sources,
+    args: &ProposeEditArgs,
+) -> Result<EditTargetSpec, (&'static str, String)> {
+    if !args.files.is_empty() {
+        return Err((
+            "invalid input",
+            "For `target: \"instruction\"`, pass `content` (omit `files`).".to_owned(),
+        ));
+    }
+    let content_raw = args.content.as_deref().ok_or_else(|| {
+        (
+            "invalid input",
+            "For `target: \"instruction\"`, pass the instruction text in `content`.".to_owned(),
+        )
+    })?;
+    let scope_raw = args.scope.as_deref().map_or("global", str::trim);
+    let file = args
+        .file
+        .as_deref()
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .unwrap_or("AGENTS.md");
+    let prepared = mixtape_core::catalog::edit::prepare(content_raw, false)
+        .map_err(|e| ("invalid input", format!("Invalid content: {e}.")))?;
+    if prepared.len() as u64 > MAX_FILE_BYTES {
+        return Err((
+            "invalid input",
+            "Instruction file exceeds 256 KiB.".to_owned(),
+        ));
+    }
+    check_no_secrets(file, &prepared)?;
+    if scope_raw.is_empty() || scope_raw.eq_ignore_ascii_case("global") {
+        if file != "AGENTS.md" {
+            return Err((
+                "invalid input",
+                "Global instructions only support AGENTS.md.".to_owned(),
+            ));
+        }
+        Ok(EditTargetSpec {
+            target: EditTarget::Knowledge,
+            root: sources.knowledge.clone(),
+            title: "Global AGENTS.md".to_owned(),
+            goes_to: "AGENTS.md".to_owned(),
+            files: vec![("AGENTS.md".to_owned(), prepared)],
+        })
+    } else {
+        let slug = Slug::new(scope_raw).map_err(|_| {
+            (
+                "invalid input",
+                "Scope must be \"global\" or a registered project slug.".to_owned(),
+            )
+        })?;
+        if !matches!(file, "AGENTS.md" | "CLAUDE.md") {
+            return Err((
+                "invalid input",
+                "Project instruction file must be AGENTS.md or CLAUDE.md.".to_owned(),
+            ));
+        }
+        let Some(proj) = sources.projects.iter().find(|p| p.name == slug) else {
+            return Err((
+                "not found",
+                format!("Project {slug} is not registered on this hub."),
+            ));
+        };
+        Ok(EditTargetSpec {
+            target: EditTarget::Project(slug.clone()),
+            root: proj.root.clone(),
+            title: format!("{slug} · {file}"),
+            goes_to: format!("{slug}/{file}"),
+            files: vec![(file.to_owned(), prepared)],
+        })
+    }
+}
+
+fn resolve_skill_edit_target(
+    sources: &mixtape_fs::Sources,
+    slug: &Slug,
+    scope_raw: &str,
+) -> Result<(EditTarget, PathBuf, String), (&'static str, String)> {
+    if scope_raw.is_empty()
+        || scope_raw.eq_ignore_ascii_case("private")
+        || scope_raw.eq_ignore_ascii_case("global")
+    {
+        Ok((
+            EditTarget::Knowledge,
+            sources.knowledge.clone(),
+            format!("skills/{slug}"),
+        ))
+    } else if scope_raw.eq_ignore_ascii_case("public") {
+        let Some(pub_root) = sources.public_skills.clone() else {
+            return Err((
+                "not found",
+                "Public skills aren't configured on this hub.".to_owned(),
+            ));
+        };
+        Ok((EditTarget::PublicSkills, pub_root, slug.to_string()))
+    } else {
+        let proj_slug = Slug::new(scope_raw).map_err(|_| {
+            (
+                "invalid input",
+                "Skill scope must be \"private\", \"public\", or a registered project slug."
+                    .to_owned(),
+            )
+        })?;
+        let Some(proj) = sources.projects.iter().find(|p| p.name == proj_slug) else {
+            return Err((
+                "not found",
+                format!("Project {proj_slug} is not registered on this hub."),
+            ));
+        };
+        Ok((
+            EditTarget::Project(proj_slug),
+            proj.root.clone(),
+            format!(".agents/skills/{slug}"),
+        ))
+    }
+}
+
+fn prepare_skill_edit(
+    sources: &mixtape_fs::Sources,
+    args: &ProposeEditArgs,
+) -> Result<EditTargetSpec, (&'static str, String)> {
+    let name_raw = args.name.as_deref().map_or("", str::trim);
+    let slug = Slug::new(name_raw).map_err(|_| {
+        (
+            "invalid input",
+            "Skill name must be lowercase a-z, 0-9 and single hyphens.".to_owned(),
+        )
+    })?;
+    if slug.as_str() == mixtape_harness::mcp::CLAUDE_PLUGIN {
+        return Err((
+            "invalid input",
+            format!(
+                "The skill name {:?} is reserved for Mixtape's MCP plugin in Claude Code.",
+                mixtape_harness::mcp::CLAUDE_PLUGIN
+            ),
+        ));
+    }
+    let scope_raw = args.scope.as_deref().map_or("private", str::trim);
+    let (target, root, folder_on_disk) = resolve_skill_edit_target(sources, &slug, scope_raw)?;
+
+    let mut raw_entries: Vec<(String, String)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut has_skill_md = false;
+    let mut push_file = |rel_raw: &str, body: &str| -> Result<(), (&'static str, String)> {
+        let rel = rel_raw.trim();
+        if rel.eq_ignore_ascii_case(SKILL_MD) && rel != SKILL_MD {
+            return Err((
+                "invalid input",
+                format!("Use exact casing \"{SKILL_MD}\" instead of {rel:?}."),
+            ));
+        }
+        if rel != SKILL_MD {
+            skill_files::check_path(rel).map_err(|e| ("invalid input", format!("{e}.")))?;
+        }
+        let parts: Vec<&str> = rel.split('/').collect();
+        if mixtape_harness::skills::starts_by_itself(&parts) {
+            return Err((
+                "refused",
+                format!(
+                    "{rel} is a file an agent would start by itself, so Mixtape refuses to stage it inside a skill."
+                ),
+            ));
+        }
+        if !seen.insert(rel.to_ascii_lowercase()) {
+            return Err(("invalid input", format!("Duplicate file path {rel:?}.")));
+        }
+        let is_skill_md = rel == SKILL_MD;
+        let prepared = mixtape_core::catalog::edit::prepare(body, is_skill_md)
+            .map_err(|e| ("invalid input", format!("Invalid content for {rel}: {e}.")))?;
+        skill_files::check_text(rel, &prepared).map_err(|e| ("invalid input", format!("{e}.")))?;
+        check_no_secrets(rel, &prepared)?;
+        if is_skill_md {
+            has_skill_md = true;
+        }
+        raw_entries.push((format!("skills/{slug}/{rel}"), prepared));
+        Ok(())
+    };
+
+    if let Some(content) = &args.content {
+        let primary = args
+            .file
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .unwrap_or(SKILL_MD);
+        push_file(primary, content)?;
+    }
+    for f in &args.files {
+        push_file(&f.path, &f.content)?;
+    }
+    if raw_entries.is_empty() {
+        return Err((
+            "invalid input",
+            "Pass `content` and/or `files` for the skill edit.".to_owned(),
+        ));
+    }
+    if raw_entries.len() > MAX_SKILL_FILES {
+        return Err((
+            "invalid input",
+            format!("At most {MAX_SKILL_FILES} files can be staged in one skill proposal."),
+        ));
+    }
+    if !has_skill_md && !root.join(&folder_on_disk).join(SKILL_MD).is_file() {
+        return Err((
+            "invalid input",
+            "A new skill proposal must include SKILL.md.".to_owned(),
+        ));
+    }
+    Ok(EditTargetSpec {
+        target,
+        root,
+        title: slug.to_string(),
+        goes_to: folder_on_disk,
+        files: raw_entries,
+    })
+}
+
+/// Validates and packages a `propose_edit` request (Memory, Instructions, or Skills) into a
+/// staged [`PreparedEditProposal`] with per-file SHA-256 base hashes and scanner warnings.
+/// Pure of axum and `AppState`.
+pub(crate) fn prepare_edit_proposal(
+    sources: &mixtape_fs::Sources,
+    args: &ProposeEditArgs,
+) -> Result<PreparedEditProposal, (&'static str, String)> {
+    let summary = validate_edit_summary(&args.summary)?;
+    let spec = match args.target.trim().to_ascii_lowercase().as_str() {
+        "memory" => prepare_memory_edit(sources, args)?,
+        "instruction" => prepare_instruction_edit(sources, args)?,
+        "skill" => prepare_skill_edit(sources, args)?,
+        _ => {
+            return Err((
+                "invalid input",
+                "target must be \"memory\", \"instruction\", or \"skill\".".to_owned(),
+            ));
+        }
+    };
+    let total_bytes: usize = spec.files.iter().map(|(_, text)| text.len()).sum();
+    if total_bytes > proposal::MAX_BYTES {
+        return Err((
+            "invalid input",
+            "The proposed edit's files come to more than 1 MB.".to_owned(),
+        ));
+    }
+
+    let mut edit_base = BTreeMap::new();
+    let mut proposal_files = Vec::with_capacity(spec.files.len());
+    let mut file_names = Vec::with_capacity(spec.files.len());
+    let mut scanner_warnings = Vec::new();
+    let mut any_changed = false;
+    let mut any_existing = false;
+
+    let mut key_hash = Sha256::new();
+    key_hash.update(b"edit\0");
+    key_hash.update(format!("{:?}\0", spec.target).as_bytes());
+    key_hash.update(spec.title.as_bytes());
+    key_hash.update(b"\0");
+    key_hash.update(summary.as_bytes());
+
+    for (logical_path, text) in spec.files {
+        let repo_rel = proposals::resolve_edit_repo_path(&spec.target, &logical_path)
+            .map_err(|why| ("invalid input", why))?;
+        let base_hash =
+            proposals::file_hash(&spec.root, &repo_rel).map_err(|why| ("refused", why))?;
+        if base_hash.is_some() {
+            any_existing = true;
+        }
+        let new_hash = proposals::sha256_hex(text.as_bytes());
+        if base_hash.as_deref() != Some(new_hash.as_str()) {
+            any_changed = true;
+        }
+        for flag in mixtape_core::scan::scan(&text, mixtape_core::scan::Format::of(&logical_path)) {
+            scanner_warnings.push(json!({
+                "file": logical_path,
+                "line": flag.line,
+                "label": flag.label,
+                "reason": flag.reason,
+            }));
+        }
+        key_hash.update(b"\0");
+        key_hash.update(logical_path.as_bytes());
+        key_hash.update(b"\0");
+        key_hash.update(text.as_bytes());
+        edit_base.insert(logical_path.clone(), base_hash);
+        file_names.push(logical_path.clone());
+        proposal_files.push(ProposalFile {
+            path: logical_path,
+            content: base64::engine::general_purpose::STANDARD.encode(text.as_bytes()),
+            executable: false,
+        });
+    }
+
+    if !any_changed {
+        return Err((
+            "no changes",
+            "No changes to propose: the target file(s) already match Mixtape.".to_owned(),
+        ));
+    }
+
+    let digest = key_hash.finalize();
+    let mut key = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut key, "{b:02x}");
+    }
+
+    let proposal = NewProposal {
+        key,
+        kind: ProposalKind::Edit,
+        name: spec.title,
+        files: proposal_files,
+        base: None,
+        found: "Proposed via MCP propose_edit".to_owned(),
+        project: None,
+    };
+    let action = if any_existing { "edit" } else { "create" };
+    Ok(PreparedEditProposal {
+        proposal,
+        summary,
+        edit_target: spec.target,
+        edit_base,
+        file_names,
+        goes_to: spec.goes_to,
+        action,
+        scanner_warnings,
+    })
+}
+
+async fn stage_prepared_edit_proposal(
+    s: &AppState,
+    machine: &str,
+    prepared: PreparedEditProposal,
+) -> Result<Value, (&'static str, String)> {
+    let Some(w) = s.writer.clone() else {
+        return Err(("read-only hub", "This hub is read-only.".to_owned()));
+    };
+    let now = crate::clients::now();
+    let writer = std::sync::Arc::clone(&w);
+    let caller = machine.to_owned();
+    let summary_out = prepared.summary.clone();
+    let meta = AgentStageMeta {
+        hook_base: None,
+        summary: Some(prepared.summary),
+        edit_target: Some(prepared.edit_target),
+        edit_base: Some(prepared.edit_base),
+    };
+    let proposal = prepared.proposal;
+    let staged = tokio::task::spawn_blocking(move || {
+        writer
+            .proposals
+            .submit_agent_with(&caller, proposal, meta, now)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(ProposalRefusal::Failed(
+            "the hub stopped keeping the proposal".to_owned(),
+        ))
+    });
+    match staged {
+        Ok((stored, is_new)) => {
+            if is_new {
+                s.ui_events.bump();
+            }
+            let origin = w.origin().trim_end_matches('/');
+            let review_url = format!("{origin}/proposals");
+            let next_step = format!(
+                "Staged edit ({}) for owner review — not committed or synced yet. Ask the owner to inspect the diff and approve or dismiss it at {review_url}.",
+                prepared.action
+            );
+            Ok(json!({
+                "proposal_id": stored.id,
+                "status": "pending_owner_review",
+                "action": prepared.action,
+                "duplicate": !is_new,
+                "goes_to": prepared.goes_to,
+                "files": prepared.file_names,
+                "summary": summary_out,
+                "scanner_warnings": prepared.scanner_warnings,
+                "review_url": review_url,
+                "next_step": next_step,
+            }))
+        }
+        Err(ProposalRefusal::Rule(why)) => Err(("invalid input", why)),
+        Err(ProposalRefusal::Full(why)) => Err(("proposal queue full", why)),
+        Err(ProposalRefusal::Failed(why)) => {
+            tracing::warn!("couldn't stage edit proposal: {why}");
+            Err((
+                "failed",
+                "The hub couldn't stage the edit proposal.".to_owned(),
+            ))
+        }
+    }
+}
+
+/// MCP `propose_edit`: stages a reviewable edit/create proposal for Memory, Instructions, or
+/// Skills outside git in `<state_dir>/proposals.json` (mode `0600`) for owner approval on
+/// `/proposals`.
+pub(crate) async fn propose_edit(s: &AppState, machine: &str, args: Value) -> ToolOutcome {
+    if s.writer.is_none() {
+        return ToolOutcome::err("read-only hub", "This hub is read-only.");
+    }
+    let args: ProposeEditArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => return ToolOutcome::err("invalid arguments", format!("Invalid arguments: {e}")),
+    };
+    let sources = s.sources.clone();
+    let prepared =
+        match tokio::task::spawn_blocking(move || prepare_edit_proposal(&sources, &args)).await {
+            Ok(Ok(p)) => p,
+            Ok(Err((reason, msg))) => return ToolOutcome::err(reason, msg),
+            Err(_) => {
+                return ToolOutcome::err(
+                    "internal error",
+                    "Preparing the edit proposal stopped unexpectedly.",
+                );
+            }
+        };
+    match stage_prepared_edit_proposal(s, machine, prepared).await {
+        Ok(val) => ToolOutcome::ok(val),
+        Err((reason, msg)) => ToolOutcome::err(reason, msg),
     }
 }
 

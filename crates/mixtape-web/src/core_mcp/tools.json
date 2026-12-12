@@ -241,6 +241,14 @@
             ],
             "additionalProperties": false
           }
+        },
+        "automated": {
+          "type": "boolean",
+          "description": "Set true during automated background flows (such as Dreaming with Skills = On). Enforces Decision 0109's clean Markdown-only boundary: auto-applies only clean .md files with zero scanner flags, and automatically stages an owner-reviewed proposal on /proposals instead if any script, non-Markdown file, or scanner warning is present."
+        },
+        "summary": {
+          "type": "string",
+          "description": "Optional short rationale used if an automated skill write falls back to staging an owner-reviewed proposal."
         }
       },
       "required": [
@@ -424,6 +432,72 @@
     "inputSchema": {
       "type": "object",
       "properties": {},
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "propose_edit",
+    "description": "Stage a reviewable create or edit proposal for a memory note, instruction file, or skill outside git for owner approval on /proposals (with a unified diff and per-file conflict detection). Never commits or syncs until the owner approves it; agents cannot self-approve staged proposals. Refuses secrets and surfaces any content-scanner warnings for the owner.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string",
+          "enum": [
+            "memory",
+            "instruction",
+            "skill"
+          ],
+          "description": "Kind of item to propose creating or editing: \"memory\", \"instruction\", or \"skill\"."
+        },
+        "name": {
+          "type": "string",
+          "description": "For \"memory\": note slug (e.g. \"deploy-notes\") or relative path under memory/. For \"skill\": skill slug (lowercase a-z, 0-9, single hyphens). Unused for \"instruction\"."
+        },
+        "scope": {
+          "type": "string",
+          "description": "For \"instruction\": \"global\" (default) or a registered project slug. For \"skill\": \"private\" (default), \"public\", or a registered project slug. Ignored for \"memory\"."
+        },
+        "file": {
+          "type": "string",
+          "description": "For \"instruction\": \"AGENTS.md\" (default) or \"CLAUDE.md\" (project scopes only). For \"skill\": optional relative file path inside the skill folder (defaults to \"SKILL.md\")."
+        },
+        "content": {
+          "type": "string",
+          "description": "Full UTF-8 text of the target file (or SKILL.md for a skill)."
+        },
+        "files": {
+          "type": "array",
+          "maxItems": 50,
+          "description": "For \"skill\": optional supporting UTF-8 text files to include in the proposal.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "Plain relative path inside the skill folder (e.g. \"references/guide.md\")."
+              },
+              "content": {
+                "type": "string",
+                "description": "UTF-8 text content (max 256 KiB)."
+              }
+            },
+            "required": [
+              "path",
+              "content"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "summary": {
+          "type": "string",
+          "description": "Short rationale explaining what changed and why, shown to the owner on /proposals."
+        }
+      },
+      "required": [
+        "target",
+        "summary"
+      ],
       "additionalProperties": false
     }
   },

@@ -502,6 +502,7 @@ fn dream_run_enforces_hard_timeout_and_posts_failed_report() {
             deep_interval_days: 30,
             machine: Some("box".to_owned()),
             agent: Some(DreamAgent::Codex),
+            scopes: mixtape_core::dream::DreamScopes::default(),
             last_run: None,
             last_deep_at: None,
         },
@@ -555,6 +556,7 @@ fn dream_maybe_guards_disabled_machine_due_backoff_and_triggers_when_due() {
             deep_interval_days: 30,
             machine: Some("WorkStation".to_owned()),
             agent: Some(DreamAgent::Pi),
+            scopes: mixtape_core::dream::DreamScopes::default(),
             last_run: Some(DreamRunReport {
                 at: now - 3600,
                 machine: "WorkStation".to_owned(),
@@ -862,6 +864,7 @@ fn agy_headless_command_grants_least_privilege_and_preserves_user_permissions() 
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn exit_zero_agy_soft_denial_fails_closed_retains_backoff_and_keeps_last_dream_at() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths::new(tmp.path());
@@ -877,6 +880,7 @@ fn exit_zero_agy_soft_denial_fails_closed_retains_backoff_and_keeps_last_dream_a
             deep_interval_days: 30,
             machine: Some("box".to_owned()),
             agent: Some(DreamAgent::Antigravity),
+            scopes: mixtape_core::dream::DreamScopes::default(),
             last_run: Some(DreamRunReport {
                 at: t_prev,
                 machine: "box".to_owned(),

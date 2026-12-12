@@ -269,6 +269,7 @@ fn parse_enabled_config(
         deep_interval_days,
         machine,
         agent,
+        scopes: current.scopes,
     })
 }
 
@@ -378,6 +379,7 @@ pub(crate) async fn api_status(
         deep_interval_days: cfg.deep_interval_days,
         machine: cfg.machine,
         agent: cfg.agent,
+        scopes: cfg.scopes,
         last_run: w.dream_runs.last_run(),
         last_deep_at: w.dream_runs.last_deep_at(),
     };
@@ -519,5 +521,44 @@ mod tests {
         assert!(store.record_at(report, 1_700_000_100).is_err());
         assert_eq!(store.list().len(), 0);
         assert!(store.last_run().is_none());
+    }
+
+    #[test]
+    fn legacy_dream_toml_without_scopes_deserializes_and_round_trips() {
+        use mixtape_core::dream::{DreamScopeMode, DreamScopes};
+
+        let legacy_toml = r#"
+enabled = true
+cadence = "both"
+session_threshold = 20
+deep_interval_days = 45
+machine = "workstation"
+agent = "claude-code"
+"#;
+        let parsed: DreamConfig = toml::from_str(legacy_toml).unwrap();
+        assert!(parsed.enabled);
+        assert_eq!(parsed.scopes, DreamScopes::default());
+
+        let aliased_toml = r#"
+enabled = true
+[scopes]
+memory = "auto"
+instructions = "propose"
+skills = "off"
+"#;
+        let aliased: DreamConfig = toml::from_str(aliased_toml).unwrap();
+        assert_eq!(aliased.scopes.memory, DreamScopeMode::On);
+        assert_eq!(aliased.scopes.instructions, DreamScopeMode::Suggest);
+        assert_eq!(aliased.scopes.skills, DreamScopeMode::Off);
+
+        let rendered = toml::to_string(&aliased).unwrap();
+        assert!(rendered.contains("memory = \"on\""), "{rendered}");
+        assert!(
+            rendered.contains("instructions = \"suggest\""),
+            "{rendered}"
+        );
+        assert!(rendered.contains("skills = \"off\""), "{rendered}");
+        let reparsed: DreamConfig = toml::from_str(&rendered).unwrap();
+        assert_eq!(reparsed, aliased);
     }
 }

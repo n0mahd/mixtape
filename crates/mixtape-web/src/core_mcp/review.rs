@@ -452,101 +452,93 @@ fn outside_defs(s: &AppState) -> Vec<OutsideAgent> {
     subagents::outside(&s.sources.home, &s.sources.knowledge, &keep)
 }
 
+fn proposal_item_value(s: &AppState, p: &Value) -> Value {
+    let id = p["id"].as_str().unwrap_or_default();
+    let kind = p["kind"].as_str().unwrap_or("item");
+    let agent_proposed = p["agent_proposed"].as_bool().unwrap_or(false);
+    let has_scripts = p["has_scripts"].as_bool().unwrap_or(false);
+    let replaces = p["replaces"].as_bool().unwrap_or(false);
+    let flagged = p["flags"].as_array().is_some_and(|f| !f.is_empty());
+    let blocked = p["blocked"].as_str().filter(|b| !b.is_empty());
+    let title = format!(
+        "{kind} {} from {}, waiting to come into Mixtape",
+        p["title"].as_str().unwrap_or_default(),
+        p["machine"].as_str().unwrap_or("a machine"),
+    );
+    let review_href = match kind {
+        "hook" => link(s, "/hooks#hook-proposals"),
+        "skill" => link(s, "/skills#skill-proposals"),
+        "subagent" => link(s, "/subagents#subagent-proposals"),
+        "instruction" => link(s, "/instructions#instruction-proposals"),
+        _ => link(s, "/proposals"),
+    };
+    let (item_id, fix, how) = if let Some(why) = blocked {
+        (None, OWNER, why.to_owned())
+    } else if kind == "hook" {
+        (
+            None,
+            OWNER,
+            format!(
+                "Hook proposals run executable scripts on paired machines and require owner passkey approval on the hub: {review_href}"
+            ),
+        )
+    } else if agent_proposed {
+        (
+            None,
+            OWNER,
+            format!(
+                "Agent-staged proposals require owner review on the hub before applying: {review_href}"
+            ),
+        )
+    } else if kind == "subagent" {
+        (
+            None,
+            OWNER,
+            format!(
+                "Subagent proposals require owner review on the hub before importing: {review_href}"
+            ),
+        )
+    } else if kind == "skill" && has_scripts {
+        (
+            None,
+            OWNER,
+            format!(
+                "Skill proposals with scripts or executable files require owner passkey review on the hub: {review_href}"
+            ),
+        )
+    } else if kind == "edit" || replaces {
+        (
+            None,
+            OWNER,
+            format!(
+                "It replaces an existing item in Mixtape, so only the owner can approve it on the hub: {review_href}"
+            ),
+        )
+    } else if flagged {
+        (
+            None,
+            OWNER,
+            format!(
+                "The content scanner flags it, so only the owner can bring it in: {review_href}"
+            ),
+        )
+    } else {
+        let how = if kind == "instruction" {
+            "bring_in merges it into Global AGENTS.md.".to_owned()
+        } else {
+            "bring_in brings it into Mixtape.".to_owned()
+        };
+        (Some(format!("proposal:{id}")), BRING_IN, how)
+    };
+    let mut v = item(item_id, "proposal", title, fix, how);
+    v["machine"] = p["machine"].clone();
+    v
+}
+
 fn proposal_items(s: &AppState) -> Vec<Value> {
     crate::proposal_review::listed(s)
-        .into_iter()
-        .map(|p| {
-            let id = p["id"].as_str().unwrap_or_default().to_owned();
-            let kind = p["kind"].as_str().unwrap_or("item");
-            let is_hook = kind == "hook";
-            let is_skill = kind == "skill";
-            let is_subagent = kind == "subagent";
-            let is_edit = kind == "edit";
-            let has_scripts = p["has_scripts"].as_bool().unwrap_or(false);
-            let replaces = p["replaces"].as_bool().unwrap_or(false);
-            let flagged = p["flags"].as_array().is_some_and(|f| !f.is_empty());
-            let blocked = p["blocked"].as_str().filter(|b| !b.is_empty());
-            let title = format!(
-                "{kind} {} from {}, waiting to come into Mixtape",
-                p["title"].as_str().unwrap_or_default(),
-                p["machine"].as_str().unwrap_or("a machine"),
-            );
-            let review_href = if is_skill {
-                link(s, "/skills#skill-proposals")
-            } else {
-                link(s, "/")
-            };
-            let mut v = match (
-                blocked,
-                is_hook,
-                is_subagent,
-                is_skill && has_scripts,
-                is_edit || replaces,
-                flagged,
-            ) {
-                (Some(why), _, _, _, _, _) => item(None, "proposal", title, OWNER, why.to_owned()),
-                (None, true, _, _, _, _) => item(
-                    None,
-                    "proposal",
-                    title,
-                    OWNER,
-                    format!(
-                        "Hook proposals run executable scripts on paired machines and require owner passkey approval on the hub: {}",
-                        link(s, "/hooks#hook-proposals")
-                    ),
-                ),
-                (None, false, true, _, _, _) => item(
-                    None,
-                    "proposal",
-                    title,
-                    OWNER,
-                    format!(
-                        "Subagent proposals require owner review on the hub before importing: {}",
-                        link(s, "/subagents#subagent-proposals")
-                    ),
-                ),
-                (None, false, false, true, _, _) => item(
-                    None,
-                    "proposal",
-                    title,
-                    OWNER,
-                    format!(
-                        "Skill proposals with scripts or executable files require owner passkey review on the hub: {review_href}"
-                    ),
-                ),
-                (None, false, false, false, true, _) => item(
-                    None,
-                    "proposal",
-                    title,
-                    OWNER,
-                    format!(
-                        "It replaces an existing item in Mixtape, so only the owner can approve it on the hub: {review_href}"
-                    ),
-                ),
-                (None, false, false, false, false, true) => item(
-                    None,
-                    "proposal",
-                    title,
-                    OWNER,
-                    format!(
-                        "The content scanner flags it, so only the owner can bring it in: {review_href}"
-                    ),
-                ),
-                (None, false, false, false, false, false) => item(
-                    Some(format!("proposal:{id}")),
-                    "proposal",
-                    title,
-                    BRING_IN,
-                    if kind == "instruction" {
-                        "bring_in merges it into Global AGENTS.md.".to_owned()
-                    } else {
-                        "bring_in brings it into Mixtape.".to_owned()
-                    },
-                ),
-            };
-            v["machine"] = p["machine"].clone();
-            v
-        })
+        .iter()
+        .map(|p| proposal_item_value(s, p))
         .collect()
 }
 

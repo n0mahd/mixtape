@@ -145,6 +145,8 @@ Creates or updates a skill's `SKILL.md` and optional supporting text files in on
 | `content` | `string` | Yes | Full text of `SKILL.md` (frontmatter + markdown body). |
 | `scope` | `string` | No | `"private"` (default) or a registered project name. Public skills are edited by hand. |
 | `files` | `array` | No | Optional supporting UTF-8 text files (`{ "path": "references/guide.md", "content": "..." }`, max 256 KiB each). |
+| `automated` | `boolean` | No | Set `true` in automated background flows (such as Dreaming with **Skills = On**). Enforces Decision 0109's clean Markdown-only boundary: auto-applies only clean `.md` files with zero scanner flags, and automatically falls back to staging an owner-reviewed proposal on `/proposals` when scripts, non-Markdown files, scanner warnings, or public skills are involved. |
+| `summary` | `string` | No | Optional short rationale attached if an automated skill write falls back to staging an owner-reviewed proposal. |
 
 ### `delete_skill`
 
@@ -217,6 +219,22 @@ Folds items from `list_review_items` into Mixtape by id: outside skills, instruc
 | `all` | `boolean` | One of | `true` acts on every item whose `fix` is `"bring_in"`. |
 
 Answers `brought_in` (directly committed ids), `staged_proposals` (hook proposals staged for owner passkey review, with `status: "pending_owner_review"` and `review_url` at the top level whenever hooks were staged), `left` (`{ id, why }` for each item that stayed: gone, flagged by the content scanner, holding a key, a waiting hook proposal, or refused), `commits`, and `syncing`. Agents cannot commit live hooks directly or self-approve hook proposals (decision 0109); use `propose_hook` or `bring_in` to stage a hook for owner passkey review.
+
+### `propose_edit`
+
+Stages a reviewable create or edit proposal for a **memory note** (`memory/...`), **instruction file** (Global `AGENTS.md` or a registered project's `AGENTS.md` / `CLAUDE.md`), or **skill** (`private`, `public`, or registered project) outside git in `<state_dir>/proposals.json` (mode `0600`, capped at 20 open agent proposals) for explicit owner approval on `/proposals`. Never commits or syncs until the owner approves it; agents can never self-approve agent-staged proposals via `bring_in`. Records per-file SHA-256 base hashes so unrelated commits in the same repository (such as automated memory notes) never falsely mark an instruction or skill proposal stale, and renders a unified diff on `/proposals`. Refused under read-only OAuth scope (`mixtape:read`).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `target` | `string` | Yes | `"memory"`, `"instruction"`, or `"skill"`. |
+| `summary` | `string` | Yes | Short single-line rationale explaining what changed and why (max 500 characters, shown on `/proposals`). |
+| `name` | `string` | Conditional | Required for `"memory"` (note slug or path under `memory/`) and `"skill"` (skill slug). Unused for `"instruction"`. |
+| `scope` | `string` | No | For `"instruction"`: `"global"` (default) or a registered project slug. For `"skill"`: `"private"` (default), `"public"`, or a registered project slug. |
+| `file` | `string` | No | For `"instruction"`: `"AGENTS.md"` (default) or `"CLAUDE.md"` (project scopes only). For `"skill"`: relative file path inside the skill folder (defaults to `"SKILL.md"`). |
+| `content` | `string` | Conditional | Full UTF-8 text of the target file (or `SKILL.md` for a skill). |
+| `files` | `array` | No | For `"skill"`: up to 50 supporting UTF-8 text files (`{ "path": "references/guide.md", "content": "..." }`, max 256 KiB each, never executable). |
+
+Secrets in any file or `summary` and auto-starting skill files are hard-refused. Content-scanner warnings are returned in `scanner_warnings` and displayed prominently on `/proposals`. Returns `proposal_id`, `status: "pending_owner_review"`, `action` (`"create"` or `"edit"`), `goes_to`, `files`, `summary`, `scanner_warnings`, and `review_url` (`<hub>/proposals`).
 
 ### `propose_hook`
 

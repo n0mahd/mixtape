@@ -48,12 +48,9 @@ pub(crate) fn known_confirm_action(s: &AppState, w: &Writer, action: &str) -> bo
         || action
             .strip_prefix(crate::proposal_review::CONFIRM_APPROVE_PREFIX)
             .is_some_and(|id| {
-                w.proposals.get_waiting(id).is_some_and(|p| {
-                    matches!(
-                        p.proposal.kind,
-                        mixtape_core::proposal::Kind::Hook | mixtape_core::proposal::Kind::Skill
-                    )
-                })
+                w.proposals
+                    .get_waiting(id)
+                    .is_some_and(|p| crate::proposal_review::needs_confirm_grant(&p))
             })
         || s.gateway.as_ref().is_some_and(|gw| {
             gw.tokens

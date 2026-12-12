@@ -219,6 +219,7 @@ async fn enabling_dreaming_requires_passkey_verification_and_disabling_is_one_cl
             deep_interval_days: 30,
             machine: Some("laptop".to_owned()),
             agent: Some(DreamAgent::ClaudeCode),
+            scopes: mixtape_core::dream::DreamScopes::default(),
         }
     );
 

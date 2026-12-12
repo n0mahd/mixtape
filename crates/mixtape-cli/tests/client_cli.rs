@@ -478,6 +478,7 @@ fn dream_run_locks_masks_secrets_posts_report_and_respects_light_vs_deep() {
             deep_interval_days: 30,
             machine: Some("workstation".to_owned()),
             agent: Some(DreamAgent::ClaudeCode),
+            scopes: mixtape_core::dream::DreamScopes::default(),
             last_run: None,
             last_deep_at: Some(now - 5 * 86_400),
         },
@@ -555,6 +556,7 @@ fn dream_run_locks_masks_secrets_posts_report_and_respects_light_vs_deep() {
         deep_interval_days: 30,
         machine: Some("workstation".to_owned()),
         agent: Some(DreamAgent::ClaudeCode),
+        scopes: mixtape_core::dream::DreamScopes::default(),
         last_run: Some(reports[0].clone()),
         last_deep_at: Some(now - 31 * 86_400),
     });
@@ -619,6 +621,7 @@ fn dream_maybe_skips_recursively_when_dream_active_env_is_set() {
             deep_interval_days: 30,
             machine: Some("box".to_owned()),
             agent: Some(DreamAgent::Pi),
+            scopes: mixtape_core::dream::DreamScopes::default(),
             last_run: None,
             last_deep_at: None,
         },
