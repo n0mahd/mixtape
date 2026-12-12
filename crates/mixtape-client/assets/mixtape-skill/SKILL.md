@@ -29,12 +29,12 @@ and reachable from cloud chat apps at `<hub>/mcp` over OAuth 2.1, with skill pro
 
 Write (each call is one git commit on the hub):
 
-- Skill: `upsert_skill` (`name`, full `SKILL.md` `content`, optional `files`; `scope`
-  `private` [Global, default] or project); `add_skill_from_github` (`repo`, optional
-  `names`, `git_ref`, `target`); `delete_skill`; `set_skill_agents` (`name`, `agent`,
-  `on`); `set_skill_placement` (`only_projects`)
+- Skill: `upsert_skill` (`name`, full `SKILL.md` `content`, optional `files`, `scope`
+  `private`/project, `automated: true` for clean-Markdown-only auto-apply with proposal
+  fallback); `add_skill_from_github`; `delete_skill`; `set_skill_agents`; `set_skill_placement`
 - Memory / instructions: `upsert_memory` (`name`, `content`); `upsert_instruction`
-  (`scope` `global` or project, `file`, `content`)
+  (`scope` `global`/project, `file`, `content`); `propose_edit` (stage owner-reviewed
+  memory, instruction, or skill diffs without committing — agents cannot self-approve)
 - Hooks: use `propose_hook` for new/edited Global hooks (never ask the user to copy-paste
   scripts) and `bring_in` for outside hooks — both stage proposals for passkey approval.
 - Secrets & scanner: the hub refuses writes holding a secret or scanner-flagged text

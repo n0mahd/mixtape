@@ -695,8 +695,12 @@ impl SkillAutoApplyBlock {
     }
 }
 
-/// Whether `path` has a lowercase `.md` file extension with a non-empty file stem.
+/// Whether `path` is a safe plain relative path (no dotfiles, hidden folders, or traversal)
+/// with a lowercase `.md` file extension and a non-empty file stem.
 fn is_plain_markdown_path(path: &str) -> bool {
+    if crate::proposal::check_path(path).is_err() {
+        return false;
+    }
     let file_name = path.rsplit('/').next().unwrap_or(path);
     file_name
         .rsplit_once('.')
@@ -1198,6 +1202,45 @@ mod tests {
         }];
         let err = check_skill_auto_apply(&auto_start).unwrap_err();
         assert!(err.iter().any(SkillAutoApplyBlock::is_hard_refusal));
+    }
+
+    #[test]
+    fn skill_auto_apply_rejects_dotfiles_and_path_traversal() {
+        for unsafe_path in [
+            ".env.md",
+            ".hidden/guide.md",
+            "../escape.md",
+            "guides/../escape.md",
+            "guides/.secret.md",
+        ] {
+            let files = [SkillAutoApplyFile {
+                path: unsafe_path,
+                text: "# Clean text\n",
+                executable: false,
+                starts_by_itself: false,
+            }];
+            let err = check_skill_auto_apply(&files).unwrap_err();
+            assert!(
+                matches!(err.as_slice(), [SkillAutoApplyBlock::NonMarkdown { path }] if path == unsafe_path),
+                "expected NonMarkdown block for {unsafe_path}, got {err:?}"
+            );
+        }
+
+        let safe_nested = [
+            SkillAutoApplyFile {
+                path: "SKILL.md",
+                text: "---\nname: tidy\ndescription: Tidy\n---\n# Tidy\n",
+                executable: false,
+                starts_by_itself: false,
+            },
+            SkillAutoApplyFile {
+                path: "guides/usage.md",
+                text: "# Usage\nPlain instructions.\n",
+                executable: false,
+                starts_by_itself: false,
+            },
+        ];
+        assert!(check_skill_auto_apply(&safe_nested).is_ok());
     }
 
     #[test]

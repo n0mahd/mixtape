@@ -181,8 +181,9 @@ pub fn is_script_path(rel: &str) -> bool {
         .and_then(|name| name.rsplit_once('.').map(|(_, e)| e))
         .map(str::to_ascii_lowercase);
     ext.is_some_and(|e| SCRIPT_EXTENSIONS.contains(&e.as_str()))
-        || rel.starts_with("scripts/")
-        || rel.starts_with("bin/")
+        || rel.split_once('/').is_some_and(|(dir, _)| {
+            dir.eq_ignore_ascii_case("scripts") || dir.eq_ignore_ascii_case("bin")
+        })
 }
 
 /// Maximum character length of metadata path/reason fields on outside instruction/memory summaries.

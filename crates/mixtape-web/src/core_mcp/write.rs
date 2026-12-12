@@ -798,8 +798,15 @@ fn prepare_skill_edit(
 
     let mut raw_entries: Vec<(String, String)> = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut has_skill_md = false;
     let mut push_file = |rel_raw: &str, body: &str| -> Result<(), (&'static str, String)> {
         let rel = rel_raw.trim();
+        if rel.eq_ignore_ascii_case(SKILL_MD) && rel != SKILL_MD {
+            return Err((
+                "invalid input",
+                format!("Use exact casing \"{SKILL_MD}\" instead of {rel:?}."),
+            ));
+        }
         if rel != SKILL_MD {
             skill_files::check_path(rel).map_err(|e| ("invalid input", format!("{e}.")))?;
         }
@@ -815,10 +822,14 @@ fn prepare_skill_edit(
         if !seen.insert(rel.to_ascii_lowercase()) {
             return Err(("invalid input", format!("Duplicate file path {rel:?}.")));
         }
-        let prepared = mixtape_core::catalog::edit::prepare(body, rel == SKILL_MD)
+        let is_skill_md = rel == SKILL_MD;
+        let prepared = mixtape_core::catalog::edit::prepare(body, is_skill_md)
             .map_err(|e| ("invalid input", format!("Invalid content for {rel}: {e}.")))?;
         skill_files::check_text(rel, &prepared).map_err(|e| ("invalid input", format!("{e}.")))?;
         check_no_secrets(rel, &prepared)?;
+        if is_skill_md {
+            has_skill_md = true;
+        }
         raw_entries.push((format!("skills/{slug}/{rel}"), prepared));
         Ok(())
     };
@@ -847,7 +858,6 @@ fn prepare_skill_edit(
             format!("At most {MAX_SKILL_FILES} files can be staged in one skill proposal."),
         ));
     }
-    let has_skill_md = seen.contains(&SKILL_MD.to_ascii_lowercase());
     if !has_skill_md && !root.join(&folder_on_disk).join(SKILL_MD).is_file() {
         return Err((
             "invalid input",
@@ -858,7 +868,7 @@ fn prepare_skill_edit(
         target,
         root,
         title: slug.to_string(),
-        goes_to: format!("skills/{slug}"),
+        goes_to: folder_on_disk,
         files: raw_entries,
     })
 }

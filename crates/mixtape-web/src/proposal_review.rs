@@ -239,28 +239,51 @@ fn resolve_edit_target_root(
     }
 }
 
+/// Extracts the skill-relative inner path for any skill file targeted by a [`Kind::Edit`]
+/// proposal (logical `skills/<slug>/<inner>`, project `.agents/skills/<slug>/<inner>`, or
+/// public-skills `<slug>/<inner>`).
+fn edit_skill_inner_path<'a>(target: &EditTarget, path: &'a str) -> Option<&'a str> {
+    if let Some(rest) = path
+        .strip_prefix("skills/")
+        .or_else(|| path.strip_prefix(".agents/skills/"))
+    {
+        return rest.split_once('/').map(|(_, inner)| inner);
+    }
+    if matches!(target, EditTarget::PublicSkills) {
+        return path.split_once('/').map(|(_, inner)| inner);
+    }
+    None
+}
+
 /// Whether a [`Kind::Edit`] proposal carries any executable, script, auto-starting, or hook file.
 pub(crate) fn edit_has_scripts(stored: &Stored) -> bool {
     if stored.proposal.kind != Kind::Edit {
         return false;
     }
+    let target = stored.target_repo();
     stored.proposal.files.iter().any(|f| {
         if f.executable
             || f.path.starts_with("hooks/")
+            || f.path.starts_with(".agents/hooks/")
             || mixtape_core::distribution::is_script_path(&f.path)
         {
             return true;
         }
-        if let Some(rest) = f.path.strip_prefix("skills/")
-            && let Some((_, inner)) = rest.split_once('/')
-        {
+        if let Some(inner) = edit_skill_inner_path(&target, &f.path) {
             let parts: Vec<&str> = inner.split('/').collect();
-            if mixtape_harness::skills::starts_by_itself(&parts) {
+            if mixtape_core::distribution::is_script_path(inner)
+                || mixtape_harness::skills::starts_by_itself(&parts)
+            {
                 return true;
             }
         }
         false
     })
+}
+
+/// Whether approving `stored` requires a passkey confirmation grant (`approve_proposal:<id>`).
+pub(crate) fn needs_confirm_grant(stored: &Stored) -> bool {
+    matches!(stored.proposal.kind, Kind::Hook | Kind::Skill) || edit_has_scripts(stored)
 }
 
 /// Verifies per-file base hashes for a [`Kind::Edit`] proposal against `root`.
@@ -692,8 +715,7 @@ fn row(s: &AppState, stored: &Stored) -> Row {
             || is_hook_edit
             || (p.kind == Kind::Edit && edit_any_existing && !same),
         blocked: blocked(s, stored).unwrap_or_default(),
-        needs_tap: matches!(p.kind, Kind::Hook | Kind::Skill)
-            || (p.kind == Kind::Edit && has_scripts),
+        needs_tap: needs_confirm_grant(stored),
         has_scripts,
         is_agent: stored.is_agent(),
         diffs,
@@ -1639,8 +1661,7 @@ pub(crate) async fn approve(
                 .into_response(&headers);
         }
     };
-    if (matches!(stored.proposal.kind, Kind::Hook | Kind::Skill)
-        || (stored.proposal.kind == Kind::Edit && edit_has_scripts(&stored)))
+    if needs_confirm_grant(&stored)
         && let Err(e) = owner.require_grant(&headers, &f.grant, &confirm_approve_proposal(&id))
     {
         return change::form_error(&headers, e);
@@ -2164,6 +2185,142 @@ mod tests {
         for item in prop_items {
             assert_eq!(item["fix"], "owner", "{item}");
             assert!(item["id"].is_null(), "{item}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn edit_has_scripts_detects_extensionless_scripts_and_bin_across_all_skill_prefixes() {
+        let make_stored = |target: Option<EditTarget>, paths: &[&str]| Stored {
+            id: hex(77),
+            client_id: "agent:laptop".to_owned(),
+            machine: "laptop".to_owned(),
+            user: "agent".to_owned(),
+            received_at: 100,
+            state: Stage::Waiting,
+            decided_at: None,
+            note: String::new(),
+            agent_proposed: true,
+            hook_base: None,
+            summary: Some("Add helper".to_owned()),
+            edit_target: target,
+            edit_base: None,
+            proposal: proposal::NewProposal {
+                key: hex(78),
+                kind: Kind::Edit,
+                name: "helper".to_owned(),
+                files: paths
+                    .iter()
+                    .map(|p| proposal::File {
+                        path: (*p).to_owned(),
+                        content: B64.encode("#!/bin/sh\necho ok\n"),
+                        executable: false,
+                    })
+                    .collect(),
+                base: None,
+                found: "Proposed via MCP propose_edit".to_owned(),
+                project: None,
+            },
+        };
+
+        let shop = Slug::new("shop").unwrap();
+        let script_cases: &[(&str, Option<EditTarget>, &str)] = &[
+            (
+                "private scripts/run",
+                Some(EditTarget::Knowledge),
+                "skills/pdf/scripts/run",
+            ),
+            (
+                "private bin/helper",
+                Some(EditTarget::Knowledge),
+                "skills/pdf/bin/helper",
+            ),
+            (
+                "private Scripts/run uppercase",
+                Some(EditTarget::Knowledge),
+                "skills/pdf/Scripts/run",
+            ),
+            (
+                "public logical skills/<slug>/scripts/run",
+                Some(EditTarget::PublicSkills),
+                "skills/pub/scripts/run",
+            ),
+            (
+                "public logical skills/<slug>/bin/helper",
+                Some(EditTarget::PublicSkills),
+                "skills/pub/bin/helper",
+            ),
+            (
+                "public bare <slug>/scripts/run",
+                Some(EditTarget::PublicSkills),
+                "pub/scripts/run",
+            ),
+            (
+                "public bare <slug>/bin/helper",
+                Some(EditTarget::PublicSkills),
+                "pub/bin/helper",
+            ),
+            (
+                "project logical skills/<slug>/scripts/run",
+                Some(EditTarget::Project(shop.clone())),
+                "skills/checkout/scripts/run",
+            ),
+            (
+                "project logical skills/<slug>/bin/helper",
+                Some(EditTarget::Project(shop.clone())),
+                "skills/checkout/bin/helper",
+            ),
+            (
+                "project .agents/skills/<slug>/scripts/run",
+                Some(EditTarget::Project(shop.clone())),
+                ".agents/skills/checkout/scripts/run",
+            ),
+            (
+                "project .agents/skills/<slug>/bin/helper",
+                Some(EditTarget::Project(shop.clone())),
+                ".agents/skills/checkout/bin/helper",
+            ),
+        ];
+
+        for (label, target, path) in script_cases {
+            let s = make_stored(target.clone(), &[path]);
+            assert!(
+                edit_has_scripts(&s),
+                "expected edit_has_scripts=true for {label} ({path})"
+            );
+            assert!(
+                needs_confirm_grant(&s),
+                "expected needs_confirm_grant=true for {label} ({path})"
+            );
+        }
+
+        // Plain Markdown edits in private, public, and project skills must NOT trigger script tap.
+        for (label, target, path) in [
+            (
+                "private guide",
+                Some(EditTarget::Knowledge),
+                "skills/pdf/guides/usage.md",
+            ),
+            (
+                "public guide",
+                Some(EditTarget::PublicSkills),
+                "skills/pub/guides/usage.md",
+            ),
+            (
+                "project guide",
+                Some(EditTarget::Project(shop)),
+                "skills/checkout/guides/usage.md",
+            ),
+        ] {
+            let s = make_stored(target, &[path]);
+            assert!(
+                !edit_has_scripts(&s),
+                "expected edit_has_scripts=false for {label} ({path})"
+            );
+            assert!(
+                !needs_confirm_grant(&s),
+                "expected needs_confirm_grant=false for {label} ({path})"
+            );
         }
     }
 }
