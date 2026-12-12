@@ -108,6 +108,10 @@ fn t3_overlay_js_enforces_zero_inner_html_and_strict_iframe_sandbox() {
         "homeToastSlot",
         "findActiveNeedChoiceButton",
         "clearPreviewGrantErrors",
+        "flex: 0 1 var(--mx-home-brand-w, 80px) !important;",
+        "min-width: 0 !important;",
+        "max-width: 100% !important;",
+        "--mx-brand-max-w",
     ] {
         assert!(
             T3_OVERLAY_JS.contains(required),
