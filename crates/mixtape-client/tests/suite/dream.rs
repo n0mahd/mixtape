@@ -15,9 +15,10 @@ use mixtape_client::builtin_dream::{self, NAME};
 use mixtape_client::config::{ArtifactsConfig, Config, CookiesConfig, Paths};
 use mixtape_client::dream::{
     self, CHECK_THROTTLE_SECS, FAILURE_BACKOFF_SECS, MAX_SCAN_ENTRIES_PER_ROOT, MaybeOutcome,
-    agy_dream_allow_tools, agy_dream_settings_json, build_command, build_command_for_home,
-    build_command_for_scopes, claim_spawn_slot, count_recent_sessions, execute_agent, in_backoff,
-    maybe_with, record_attempt, run_pass_with, run_pass_with_scopes,
+    agy_dream_allow_tools, agy_dream_deny_tools, agy_dream_settings_json, build_command,
+    build_command_for_home, build_command_for_scopes, claim_spawn_slot,
+    claude_dream_disallowed_tools, count_recent_sessions, execute_agent, in_backoff, maybe_with,
+    record_attempt, run_pass_with, run_pass_with_scopes,
 };
 use mixtape_core::dream::{
     DREAM_FILE, DreamAgent, DreamCadence, DreamMode, DreamRunReport, DreamScopeMode, DreamScopes,
@@ -453,7 +454,13 @@ fn allowlisted_agent_commands_have_exact_argv_and_no_shell() {
     assert_eq!(build_command(DreamAgent::ClaudeCode, p).program, "claude");
     assert_eq!(
         build_command(DreamAgent::ClaudeCode, p).args,
-        ["-p", "--", p]
+        [
+            "-p",
+            "--disallowedTools",
+            &claude_dream_disallowed_tools(DreamScopes::default()).join(","),
+            "--",
+            p,
+        ]
     );
 
     assert_eq!(build_command(DreamAgent::Codex, p).program, "codex");
@@ -816,7 +823,14 @@ fn agy_headless_command_grants_least_privilege_and_preserves_user_permissions() 
             "{forbidden} must not be allowed"
         );
     }
-    assert_eq!(deny, ["mcp(mixtape/delete_skill)", "mcp(mixtape/bring_in)"]);
+    assert!(deny.contains(&"mcp(mixtape/delete_skill)"));
+    assert!(deny.contains(&"mcp(mixtape/bring_in)"));
+    for tool in agy_dream_deny_tools(DreamScopes::default()) {
+        assert!(
+            deny.contains(&tool.as_str()),
+            "session deny must include out-of-scope {tool}"
+        );
+    }
     assert_eq!(ask, ["run_command"]);
 
     // Verify execute_agent passes that exact --settings arg to `agy` and never mutates disk.
@@ -1214,5 +1228,175 @@ fn ansi_and_control_output_cannot_bypass_empty_or_denial_checks() {
         ansi_err.summary.contains("stdout failure reason"),
         "ANSI-only stderr must not hide stdout failure diagnostics: {}",
         ansi_err.summary
+    );
+}
+
+#[test]
+fn maybe_with_intersects_hub_status_for_immediate_revocation_without_escalation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    let now = 1_700_400_000u64;
+
+    // Signed local policy: Memory = On, Instructions = On, Skills = Suggest.
+    write_signed_dream_toml(
+        &paths,
+        "enabled = true\ncadence = \"daily\"\nmachine = \"box\"\nagent = \"antigravity\"\n\n\
+         [scopes]\nmemory = \"on\"\ninstructions = \"on\"\nskills = \"suggest\"\n",
+    );
+
+    // Hub status downgrades Memory (On -> Off) and Instructions (On -> Suggest),
+    // and attempts to escalate Skills (Suggest -> On).
+    // Expected effective scopes: Memory = Off, Instructions = Suggest, Skills = Suggest.
+    let hub = MockHub::start(
+        "tok-intersect",
+        DreamStatus {
+            enabled: true,
+            cadence: DreamCadence::Daily,
+            session_threshold: 1,
+            deep_interval_days: 30,
+            machine: Some("box".to_owned()),
+            agent: Some(DreamAgent::Antigravity),
+            scopes: DreamScopes {
+                memory: DreamScopeMode::Off,
+                instructions: DreamScopeMode::Suggest,
+                skills: DreamScopeMode::On,
+            },
+            last_run: None,
+            last_deep_at: None,
+        },
+    );
+    save_paired_config(&paths, &hub, "box");
+
+    let bin_dir = tmp.path().join("fake-bin");
+    let captured = tmp.path().join("captured-args.txt");
+    write_fake_bin(
+        &bin_dir,
+        "agy",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\necho \"Intersected ok\"\n",
+            captured.display()
+        ),
+    );
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let MaybeOutcome::Ran(out) = maybe_with(
+        &paths,
+        Duration::from_secs(10),
+        Some(OsStr::new(&path_env)),
+        || now,
+    )
+    .unwrap() else {
+        panic!("expected intersected pass to run");
+    };
+    assert!(out.report.ok);
+
+    let argv = fs::read_to_string(&captured).unwrap();
+    let mut lines = argv.lines();
+    let settings_arg = lines
+        .next()
+        .expect("settings arg")
+        .strip_prefix("--settings=")
+        .expect("--settings=");
+    let parsed: serde_json::Value = serde_json::from_str(settings_arg).unwrap();
+    let allow: Vec<&str> = parsed["permissions"]["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let deny: Vec<&str> = parsed["permissions"]["deny"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+
+    // Downgraded Memory = Off and Instructions = Suggest, and non-escalated Skills = Suggest:
+    // ONLY propose_edit is allowed; upsert_memory, bring_in, upsert_instruction, upsert_skill are all denied!
+    assert!(allow.contains(&"mcp(mixtape/propose_edit)"));
+    for must_deny in [
+        "mcp(mixtape/upsert_memory)",
+        "mcp(mixtape/bring_in)",
+        "mcp(mixtape/upsert_instruction)",
+        "mcp(mixtape/upsert_skill)",
+    ] {
+        assert!(
+            deny.contains(&must_deny),
+            "{must_deny} must be denied after scope intersection"
+        );
+        assert!(
+            !allow.contains(&must_deny),
+            "{must_deny} must not be allowed after scope intersection"
+        );
+    }
+
+    // Prompt must reflect the intersected effective scopes, not raw local or raw hub scopes.
+    assert!(argv.contains("Memory: Off"), "{argv}");
+    assert!(argv.contains("Instructions: Suggest"), "{argv}");
+    assert!(argv.contains("Skills: Suggest"), "{argv}");
+}
+
+#[test]
+fn disjoint_local_and_hub_scopes_intersect_to_all_off_and_skip_without_spawning() {
+    let now = 1_700_400_000u64;
+    // Disjoint active scopes (local: Memory = On only; hub: Skills = On only) intersect to all Off
+    // and must skip cleanly without spawning the agent.
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    write_signed_dream_toml(
+        &paths,
+        "enabled = true\ncadence = \"daily\"\nmachine = \"box\"\nagent = \"antigravity\"\n\n\
+         [scopes]\nmemory = \"on\"\ninstructions = \"off\"\nskills = \"off\"\n",
+    );
+    let hub_disjoint = MockHub::start(
+        "tok-disjoint",
+        DreamStatus {
+            enabled: true,
+            cadence: DreamCadence::Daily,
+            session_threshold: 1,
+            deep_interval_days: 30,
+            machine: Some("box".to_owned()),
+            agent: Some(DreamAgent::Antigravity),
+            scopes: DreamScopes {
+                memory: DreamScopeMode::Off,
+                instructions: DreamScopeMode::Off,
+                skills: DreamScopeMode::On,
+            },
+            last_run: None,
+            last_deep_at: None,
+        },
+    );
+    save_paired_config(&paths, &hub_disjoint, "box");
+    let marker = tmp.path().join("must-not-run");
+    let bin_dir = tmp.path().join("fake-bin");
+    write_fake_bin(
+        &bin_dir,
+        "agy",
+        &format!("#!/bin/sh\ntouch \"{}\"\necho oops\n", marker.display()),
+    );
+    let outcome = maybe_with(
+        &paths,
+        Duration::from_secs(5),
+        Some(OsStr::new(&bin_dir)),
+        || now,
+    )
+    .unwrap();
+    assert_eq!(outcome, MaybeOutcome::SkippedNoActiveScopes);
+    assert!(
+        !marker.exists(),
+        "agent must never be spawned when intersected scopes are all Off"
+    );
+    assert_eq!(hub_disjoint.reports(), Vec::<DreamRunReport>::new());
+
+    // `mxtp dream run` must also skip cleanly without spawning when local + Hub intersect to all Off.
+    let cli_exit = dream::run_cli(&paths, &["run", "--agent", "antigravity"]).unwrap();
+    assert_eq!(cli_exit, std::process::ExitCode::SUCCESS);
+    assert!(
+        !marker.exists(),
+        "cli_run must never spawn agent when intersected scopes are all Off"
     );
 }

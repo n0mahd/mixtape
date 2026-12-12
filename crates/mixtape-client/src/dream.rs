@@ -436,6 +436,41 @@ pub fn dream_allow_mcp_tools(scopes: DreamScopes) -> Vec<&'static str> {
     tools
 }
 
+/// Every write, propose, or destructive tool exposed by the built-in Mixtape MCP server
+/// (`crates/mixtape-web/src/core_mcp/{tools,artifact_tools,subagent_tools}.json`).
+/// Any tool here not allowed by [`dream_allow_mcp_tools`] for the effective scopes is
+/// explicitly session-denied so global user allowlists (such as `mcp(mixtape/*)`) cannot
+/// bypass Dreaming scope limits.
+const ALL_MIXTAPE_WRITE_TOOLS: [&str; 16] = [
+    "upsert_memory",
+    "bring_in",
+    "upsert_instruction",
+    "upsert_skill",
+    "propose_edit",
+    "delete_skill",
+    "set_skill_placement",
+    "set_skill_agents",
+    "add_skill_from_github",
+    "propose_hook",
+    "request_secret_link",
+    "publish_artifact",
+    "promote_artifact",
+    "reply_artifact_comment",
+    "upsert_subagent",
+    "delete_subagent",
+];
+
+/// Computes every Mixtape MCP write/propose/destructive tool NOT permitted by `scopes`.
+#[must_use]
+pub fn dream_deny_mcp_tools(scopes: DreamScopes) -> Vec<&'static str> {
+    let allowed = dream_allow_mcp_tools(scopes);
+    ALL_MIXTAPE_WRITE_TOOLS
+        .iter()
+        .copied()
+        .filter(|tool| !allowed.contains(tool))
+        .collect()
+}
+
 /// Computes Antigravity (`agy`) `permissions.allow` MCP tool entries dynamically from `scopes`.
 #[must_use]
 pub fn agy_dream_allow_tools(scopes: DreamScopes) -> Vec<String> {
@@ -443,6 +478,31 @@ pub fn agy_dream_allow_tools(scopes: DreamScopes) -> Vec<String> {
         .into_iter()
         .map(|tool| format!("mcp(mixtape/{tool})"))
         .collect()
+}
+
+/// Computes Antigravity (`agy`) `permissions.deny` MCP tool entries for every Mixtape
+/// write/propose/destructive tool outside `scopes`.
+#[must_use]
+pub fn agy_dream_deny_tools(scopes: DreamScopes) -> Vec<String> {
+    dream_deny_mcp_tools(scopes)
+        .into_iter()
+        .map(|tool| format!("mcp(mixtape/{tool})"))
+        .collect()
+}
+
+/// Computes Claude Code (`claude -p --disallowedTools`) entries for every Mixtape
+/// write/propose/destructive tool outside `scopes`, covering both direct
+/// (`mcp__mixtape__<tool>`) and Mixtape plugin (`mcp__plugin_mixtape-mcp_mixtape__<tool>`)
+/// tool names.
+#[must_use]
+pub fn claude_dream_disallowed_tools(scopes: DreamScopes) -> Vec<String> {
+    let denied = dream_deny_mcp_tools(scopes);
+    let mut out = Vec::with_capacity(denied.len() * 2);
+    for tool in denied {
+        out.push(format!("mcp__mixtape__{tool}"));
+        out.push(format!("mcp__plugin_mixtape-mcp_mixtape__{tool}"));
+    }
+    out
 }
 
 #[derive(Default)]
@@ -546,14 +606,30 @@ fn read_user_agy_permissions(home: &Path) -> UserAgyPermissions {
 }
 
 /// Builds the session-only `--settings` JSON payload for headless Antigravity (`agy`),
-/// unioning [`agy_dream_allow_tools`] for `scopes` into `permissions.allow` while preserving any
-/// existing user `permissions.{allow,deny,ask}` from `<home>/.gemini/antigravity-cli/settings.json`
-/// without weakening `deny` or `ask` and without leaking any settings outside `permissions`.
+/// unioning [`agy_dream_allow_tools`] into `permissions.allow` and [`agy_dream_deny_tools`]
+/// into `permissions.deny` while preserving any existing user `permissions.{allow,deny,ask}`
+/// from `<home>/.gemini/antigravity-cli/settings.json` without weakening `deny` or `ask`,
+/// strictly blocking out-of-scope Mixtape write/propose/destructive tools even when the user
+/// has `mcp(mixtape/*)` allowed globally, and never leaking settings outside `permissions`.
 #[must_use]
 pub fn agy_dream_settings_json(home: Option<&Path>, scopes: DreamScopes) -> String {
     let user = home.map_or_default(read_user_agy_permissions);
-    let blocked: HashSet<&str> = user
-        .deny
+    let session_deny = agy_dream_deny_tools(scopes);
+
+    let mut deny = Vec::with_capacity(user.deny.len() + session_deny.len());
+    let mut deny_seen = HashSet::with_capacity(user.deny.len() + session_deny.len());
+    for entry in user.deny {
+        if deny_seen.insert(entry.clone()) {
+            deny.push(entry);
+        }
+    }
+    for tool in session_deny {
+        if deny_seen.insert(tool.clone()) {
+            deny.push(tool);
+        }
+    }
+
+    let blocked: HashSet<&str> = deny
         .iter()
         .chain(user.ask.iter())
         .map(String::as_str)
@@ -563,7 +639,7 @@ pub fn agy_dream_settings_json(home: Option<&Path>, scopes: DreamScopes) -> Stri
     let mut allow = Vec::with_capacity(user.allow.len() + dynamic_tools.len());
     let mut seen = HashSet::with_capacity(user.allow.len() + dynamic_tools.len());
     for entry in user.allow {
-        if seen.insert(entry.clone()) {
+        if !deny_seen.contains(&entry) && seen.insert(entry.clone()) {
             allow.push(entry);
         }
     }
@@ -576,7 +652,7 @@ pub fn agy_dream_settings_json(home: Option<&Path>, scopes: DreamScopes) -> Stri
     let settings = AgySessionSettings {
         permissions: AgySessionPermissions {
             allow,
-            deny: user.deny,
+            deny,
             ask: user.ask,
         },
     };
@@ -613,10 +689,20 @@ pub fn build_command_for_scopes(
     scopes: DreamScopes,
 ) -> AgentCommand {
     match agent {
-        DreamAgent::ClaudeCode => AgentCommand {
-            program: "claude",
-            args: vec!["-p".to_owned(), "--".to_owned(), prompt.to_owned()],
-        },
+        DreamAgent::ClaudeCode => {
+            let disallowed = claude_dream_disallowed_tools(scopes);
+            let mut args = vec!["-p".to_owned()];
+            if !disallowed.is_empty() {
+                args.push("--disallowedTools".to_owned());
+                args.push(disallowed.join(","));
+            }
+            args.push("--".to_owned());
+            args.push(prompt.to_owned());
+            AgentCommand {
+                program: "claude",
+                args,
+            }
+        }
         DreamAgent::Codex => AgentCommand {
             program: "codex",
             args: vec![
@@ -1824,6 +1910,20 @@ pub fn run_pass_with_scopes(
     })
 }
 
+/// Resolves effective scopes from optional local signed policy and optional Hub status:
+/// when both are present, intersects them per surface (`Off < Suggest < On`) so Hub
+/// downgrades take effect immediately while an unsigned Hub response can never escalate
+/// past the local signed policy.
+#[must_use]
+pub fn effective_scopes_for(local: Option<DreamScopes>, hub: Option<DreamScopes>) -> DreamScopes {
+    match (local, hub) {
+        (Some(l), Some(h)) => l.intersect_stricter(h),
+        (Some(l), None) => l,
+        (None, Some(h)) => h,
+        (None, None) => DreamScopes::default(),
+    }
+}
+
 /// `mxtp dream run [--light | --deep] [--agent <slug>] [--dry-run]`.
 fn cli_run(paths: &Paths, opts: RunOptions) -> Result<ExitCode, String> {
     let config = Config::load(&paths.config)?;
@@ -1837,11 +1937,15 @@ fn cli_run(paths: &Paths, opts: RunOptions) -> Result<ExitCode, String> {
             None
         }
     };
+    let effective_scopes = effective_scopes_for(
+        local_cfg.as_ref().map(|c| c.scopes),
+        hub_status.as_ref().map(|s| s.scopes),
+    );
     let policy = local_cfg
         .or_else(|| hub_status.as_ref().map(config_from_status))
         .unwrap_or_default();
 
-    if !policy.scopes.any_active() {
+    if !effective_scopes.any_active() {
         println!(
             "Skipping Dreaming pass: all scopes (Memory, Instructions, Skills) are set to Off. \
              Enable at least one in Settings → Dreaming or via `mxtp dream configure`."
@@ -1863,11 +1967,11 @@ fn cli_run(paths: &Paths, opts: RunOptions) -> Result<ExitCode, String> {
     let prompt = build_prompt_with_context(
         mode,
         sessions_scanned,
-        policy.scopes,
+        effective_scopes,
         Some(&config.machine),
         Some(now),
     );
-    let cmd = build_command_for_scopes(agent, &prompt, Some(&paths.home), policy.scopes);
+    let cmd = build_command_for_scopes(agent, &prompt, Some(&paths.home), effective_scopes);
 
     if opts.dry_run {
         println!("Dry run (no agent invoked, no report posted):");
@@ -1875,9 +1979,9 @@ fn cli_run(paths: &Paths, opts: RunOptions) -> Result<ExitCode, String> {
         println!("Mode: {}", mode.display_name());
         println!(
             "Scopes: Memory={}, Instructions={}, Skills={}",
-            policy.scopes.memory.label(),
-            policy.scopes.instructions.label(),
-            policy.scopes.skills.label()
+            effective_scopes.memory.label(),
+            effective_scopes.instructions.label(),
+            effective_scopes.skills.label()
         );
         println!("Sessions since last dream: {sessions_scanned}");
         println!("Command: {} {:?}", cmd.program, cmd.args);
@@ -1898,7 +2002,7 @@ fn cli_run(paths: &Paths, opts: RunOptions) -> Result<ExitCode, String> {
         &config,
         agent,
         mode,
-        policy.scopes,
+        effective_scopes,
         sessions_scanned,
         DEFAULT_TIMEOUT,
         None,
@@ -2003,7 +2107,8 @@ pub fn maybe_with(
     if !status.enabled {
         return Ok(MaybeOutcome::SkippedDisabled);
     }
-    if !status.scopes.any_active() {
+    let effective_scopes = policy.scopes.intersect_stricter(status.scopes);
+    if !effective_scopes.any_active() {
         return Ok(MaybeOutcome::SkippedNoActiveScopes);
     }
     if !status
@@ -2031,7 +2136,7 @@ pub fn maybe_with(
     let prompt = build_prompt_with_context(
         mode,
         sessions,
-        policy.scopes,
+        effective_scopes,
         Some(&config.machine),
         Some(now),
     );
@@ -2041,7 +2146,7 @@ pub fn maybe_with(
         &paths.home,
         timeout,
         path_override,
-        policy.scopes,
+        effective_scopes,
     ) {
         Ok(res) => res,
         Err(e) => ExecResult {
@@ -2212,7 +2317,13 @@ mod tests {
             build_command(DreamAgent::ClaudeCode, prompt),
             AgentCommand {
                 program: "claude",
-                args: vec!["-p".into(), "--".into(), prompt.into()],
+                args: vec![
+                    "-p".into(),
+                    "--disallowedTools".into(),
+                    claude_dream_disallowed_tools(DreamScopes::default()).join(","),
+                    "--".into(),
+                    prompt.into(),
+                ],
             }
         );
         assert_eq!(
@@ -2657,7 +2768,13 @@ mod tests {
         assert_eq!(top.len(), 1, "must contain only `permissions`: {json}");
 
         let perms = top["permissions"].as_object().unwrap();
-        assert!(!perms.contains_key("deny"));
+        let deny: Vec<String> = perms["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(deny, agy_dream_deny_tools(defaults));
         assert!(!perms.contains_key("ask"));
 
         let allow: Vec<String> = perms["allow"]
@@ -2744,6 +2861,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn agy_dream_settings_preserves_user_permissions_and_refuses_symlinks_or_oversized() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
@@ -2795,7 +2913,22 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect();
 
-        assert_eq!(deny, ["mcp(mixtape/delete_skill)", "mcp(mixtape/bring_in)"]);
+        let expected_deny = agy_dream_deny_tools(defaults);
+        assert!(deny.contains(&"mcp(mixtape/delete_skill)"));
+        assert!(deny.contains(&"mcp(mixtape/bring_in)"));
+        for tool in &expected_deny {
+            assert!(
+                deny.contains(&tool.as_str()),
+                "session deny missing out-of-scope tool {tool}"
+            );
+        }
+        assert_eq!(
+            deny.iter()
+                .filter(|&&r| r == "mcp(mixtape/delete_skill)")
+                .count(),
+            1,
+            "duplicate deny entries must be deduplicated"
+        );
         assert_eq!(ask, ["run_command", "mcp(mixtape/upsert_memory)"]);
         assert!(allow.contains(&"mcp(other/read)"));
         assert!(allow.contains(&"mcp(mixtape/list_memory)"));
@@ -3051,5 +3184,177 @@ mod tests {
             last_deep_at: Some(1_000),
         };
         assert_eq!(effective_last_dream_at(&status), Some(1_000));
+    }
+
+    #[test]
+    fn agy_dream_settings_denies_out_of_scope_tools_even_with_global_wildcard_allow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let settings_dir = home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&settings_dir).unwrap();
+        let settings_path = settings_dir.join("settings.json");
+
+        // User globally allows mcp(mixtape/*) and explicit write tools in their personal settings.
+        let user_settings = r#"{
+  "permissions": {
+    "allow": [
+      "mcp(mixtape/*)",
+      "mcp(mixtape/upsert_instruction)",
+      "mcp(mixtape/upsert_skill)",
+      "mcp(mixtape/propose_edit)",
+      "mcp(mixtape/bring_in)"
+    ],
+    "deny": ["mcp(other/dangerous)"]
+  }
+}"#;
+        fs::write(&settings_path, user_settings).unwrap();
+
+        // Memory = On only -> upsert_instruction, upsert_skill, propose_edit, delete_skill, etc. must be denied.
+        let mem_only = DreamScopes {
+            memory: DreamScopeMode::On,
+            instructions: DreamScopeMode::Off,
+            skills: DreamScopeMode::Off,
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_str(&agy_dream_settings_json(Some(home), mem_only)).unwrap();
+        let allow: Vec<&str> = parsed["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let deny: Vec<&str> = parsed["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+
+        assert!(deny.contains(&"mcp(other/dangerous)"));
+        for must_deny in [
+            "mcp(mixtape/upsert_instruction)",
+            "mcp(mixtape/upsert_skill)",
+            "mcp(mixtape/propose_edit)",
+            "mcp(mixtape/delete_skill)",
+            "mcp(mixtape/set_skill_placement)",
+            "mcp(mixtape/set_skill_agents)",
+            "mcp(mixtape/add_skill_from_github)",
+            "mcp(mixtape/propose_hook)",
+            "mcp(mixtape/request_secret_link)",
+            "mcp(mixtape/publish_artifact)",
+            "mcp(mixtape/promote_artifact)",
+            "mcp(mixtape/reply_artifact_comment)",
+            "mcp(mixtape/upsert_subagent)",
+            "mcp(mixtape/delete_subagent)",
+        ] {
+            assert!(
+                deny.contains(&must_deny),
+                "out-of-scope {must_deny} must be denied for memory-only"
+            );
+            assert!(
+                !allow.contains(&must_deny),
+                "denied {must_deny} must not also remain in allow"
+            );
+        }
+        assert!(!deny.contains(&"mcp(mixtape/upsert_memory)"));
+        assert!(!deny.contains(&"mcp(mixtape/bring_in)"));
+
+        // Memory = Suggest only -> upsert_memory and bring_in are also denied; propose_edit is allowed.
+        let mem_suggest = DreamScopes {
+            memory: DreamScopeMode::Suggest,
+            instructions: DreamScopeMode::Off,
+            skills: DreamScopeMode::Off,
+        };
+        let parsed_sug: serde_json::Value =
+            serde_json::from_str(&agy_dream_settings_json(Some(home), mem_suggest)).unwrap();
+        let deny_sug: Vec<&str> = parsed_sug["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for must_deny in [
+            "mcp(mixtape/upsert_memory)",
+            "mcp(mixtape/bring_in)",
+            "mcp(mixtape/upsert_instruction)",
+            "mcp(mixtape/upsert_skill)",
+        ] {
+            assert!(
+                deny_sug.contains(&must_deny),
+                "out-of-scope {must_deny} must be denied for memory=Suggest"
+            );
+        }
+        assert!(!deny_sug.contains(&"mcp(mixtape/propose_edit)"));
+    }
+
+    #[test]
+    fn claude_code_command_passes_disallowed_tools_matching_scope_deny_set() {
+        let prompt = "-p --flag";
+        let mem_only = DreamScopes {
+            memory: DreamScopeMode::On,
+            instructions: DreamScopeMode::Off,
+            skills: DreamScopeMode::Off,
+        };
+        let cmd = build_command_for_scopes(DreamAgent::ClaudeCode, prompt, None, mem_only);
+        assert_eq!(cmd.program, "claude");
+        assert_eq!(cmd.args.len(), 5);
+        assert_eq!(cmd.args[0], "-p");
+        assert_eq!(cmd.args[1], "--disallowedTools");
+        assert_eq!(cmd.args[3], "--");
+        assert_eq!(cmd.args[4], prompt);
+
+        let disallowed: Vec<&str> = cmd.args[2].split(',').collect();
+        for tool in dream_deny_mcp_tools(mem_only) {
+            let direct = format!("mcp__mixtape__{tool}");
+            let plugin = format!("mcp__plugin_mixtape-mcp_mixtape__{tool}");
+            assert!(disallowed.contains(&direct.as_str()), "missing {direct}");
+            assert!(disallowed.contains(&plugin.as_str()), "missing {plugin}");
+        }
+        assert!(disallowed.contains(&"mcp__mixtape__upsert_instruction"));
+        assert!(disallowed.contains(&"mcp__mixtape__upsert_skill"));
+        assert!(disallowed.contains(&"mcp__mixtape__propose_edit"));
+        assert!(disallowed.contains(&"mcp__mixtape__delete_skill"));
+        assert!(!disallowed.contains(&"mcp__mixtape__upsert_memory"));
+        assert!(!disallowed.contains(&"mcp__mixtape__bring_in"));
+
+        // Memory = Suggest denies upsert_memory & bring_in too, while permitting propose_edit.
+        let mem_suggest = DreamScopes {
+            memory: DreamScopeMode::Suggest,
+            instructions: DreamScopeMode::Off,
+            skills: DreamScopeMode::Off,
+        };
+        let sug_cmd = build_command_for_scopes(DreamAgent::ClaudeCode, prompt, None, mem_suggest);
+        let sug_disallowed: Vec<&str> = sug_cmd.args[2].split(',').collect();
+        assert!(sug_disallowed.contains(&"mcp__mixtape__upsert_memory"));
+        assert!(sug_disallowed.contains(&"mcp__mixtape__bring_in"));
+        assert!(!sug_disallowed.contains(&"mcp__mixtape__propose_edit"));
+    }
+
+    #[test]
+    fn effective_scopes_for_intersects_local_and_hub_without_escalation() {
+        use DreamScopeMode::{Off, On, Suggest};
+
+        let local = DreamScopes {
+            memory: On,
+            instructions: On,
+            skills: Suggest,
+        };
+        let hub = DreamScopes {
+            memory: Off,
+            instructions: Suggest,
+            skills: On,
+        };
+        assert_eq!(
+            effective_scopes_for(Some(local), Some(hub)),
+            DreamScopes {
+                memory: Off,
+                instructions: Suggest,
+                skills: Suggest,
+            }
+        );
+        // Falls back cleanly when only one source is available.
+        assert_eq!(effective_scopes_for(Some(local), None), local);
+        assert_eq!(effective_scopes_for(None, Some(hub)), hub);
+        assert_eq!(effective_scopes_for(None, None), DreamScopes::default());
     }
 }

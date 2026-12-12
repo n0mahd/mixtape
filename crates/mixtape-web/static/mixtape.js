@@ -1151,6 +1151,10 @@
       dreamSaveInFlight = false;
       dreamSaveQueued = null;
       if (statusEl) statusEl.hidden = true;
+      if (errEl) {
+        errEl.textContent = "Couldn't save right now. Try again.";
+        errEl.hidden = false;
+      }
     });
   }
 
