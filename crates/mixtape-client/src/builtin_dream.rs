@@ -121,16 +121,25 @@ mod tests {
         for needle in [
             "Light",
             "Deep",
+            "Off",
+            "Suggest",
+            "On",
             "mixtape_status",
             "list_review_items",
             "list_proposals",
-            "list_memory",
             "upsert_memory",
+            "upsert_instruction",
+            "upsert_skill",
+            "propose_edit",
+            "automated: true",
             "memory/hosts/",
             "memory/projects/",
             "YYYY-MM-DD",
             "AGENTS.md",
             "SKILL.md",
+            "Instructions Pruning",
+            "2 or more sessions",
+            "3 to 5",
         ] {
             assert!(SKILL_MD.contains(needle), "missing {needle}");
         }

@@ -14,13 +14,14 @@ use crate::common::{Key, World, exists, link, snapshot};
 use mixtape_client::builtin_dream::{self, NAME};
 use mixtape_client::config::{ArtifactsConfig, Config, CookiesConfig, Paths};
 use mixtape_client::dream::{
-    self, AGY_DREAM_ALLOW_TOOLS, CHECK_THROTTLE_SECS, FAILURE_BACKOFF_SECS,
-    MAX_SCAN_ENTRIES_PER_ROOT, MaybeOutcome, agy_dream_settings_json, build_command,
-    build_command_for_home, claim_spawn_slot, count_recent_sessions, execute_agent, in_backoff,
-    maybe_with, record_attempt, run_pass_with,
+    self, CHECK_THROTTLE_SECS, FAILURE_BACKOFF_SECS, MAX_SCAN_ENTRIES_PER_ROOT, MaybeOutcome,
+    agy_dream_allow_tools, agy_dream_settings_json, build_command, build_command_for_home,
+    build_command_for_scopes, claim_spawn_slot, count_recent_sessions, execute_agent, in_backoff,
+    maybe_with, record_attempt, run_pass_with, run_pass_with_scopes,
 };
 use mixtape_core::dream::{
-    DREAM_FILE, DreamAgent, DreamCadence, DreamMode, DreamRunReport, DreamStatus,
+    DREAM_FILE, DreamAgent, DreamCadence, DreamMode, DreamRunReport, DreamScopeMode, DreamScopes,
+    DreamStatus,
 };
 
 // ---------------------------------------------------------------- mock hub server
@@ -471,7 +472,10 @@ fn allowlisted_agent_commands_have_exact_argv_and_no_shell() {
     assert_eq!(
         build_command(DreamAgent::Antigravity, p).args,
         [
-            format!("--settings={}", agy_dream_settings_json(None)),
+            format!(
+                "--settings={}",
+                agy_dream_settings_json(None, DreamScopes::default())
+            ),
             format!("--print={p}"),
         ]
     );
@@ -852,15 +856,104 @@ fn agy_headless_command_grants_least_privilege_and_preserves_user_permissions() 
         "settings.json must remain untouched on disk"
     );
 
-    // Base (no user settings) includes every tool in AGY_DREAM_ALLOW_TOOLS.
-    let base: serde_json::Value = serde_json::from_str(&agy_dream_settings_json(None)).unwrap();
-    let base_allow: Vec<&str> = base["permissions"]["allow"]
+    // Base (no user settings) includes every tool computed for default scopes.
+    let defaults = DreamScopes::default();
+    let base: serde_json::Value =
+        serde_json::from_str(&agy_dream_settings_json(None, defaults)).unwrap();
+    let base_allow: Vec<String> = base["permissions"]["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(base_allow, agy_dream_allow_tools(defaults));
+
+    // Dynamic scopes: Instructions = On, Skills = Off grants upsert_instruction and drops skills/propose_edit.
+    let inst_only = DreamScopes {
+        memory: DreamScopeMode::Off,
+        instructions: DreamScopeMode::On,
+        skills: DreamScopeMode::Off,
+    };
+    let inst_cmd = build_command_for_scopes(DreamAgent::Antigravity, "dream", None, inst_only);
+    let inst_json: serde_json::Value = serde_json::from_str(
+        inst_cmd.args[0]
+            .strip_prefix("--settings=")
+            .expect("settings flag"),
+    )
+    .unwrap();
+    let inst_allow: Vec<&str> = inst_json["permissions"]["allow"]
         .as_array()
         .unwrap()
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(base_allow, AGY_DREAM_ALLOW_TOOLS);
+    assert!(inst_allow.contains(&"mcp(mixtape/upsert_instruction)"));
+    assert!(inst_allow.contains(&"mcp(mixtape/list_instructions)"));
+    assert!(!inst_allow.contains(&"mcp(mixtape/upsert_memory)"));
+    assert!(!inst_allow.contains(&"mcp(mixtape/upsert_skill)"));
+    assert!(!inst_allow.contains(&"mcp(mixtape/propose_edit)"));
+}
+
+#[test]
+fn all_scopes_off_skips_scheduled_and_manual_passes_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    let now = 1_700_300_000u64;
+    let all_off = DreamScopes {
+        memory: DreamScopeMode::Off,
+        instructions: DreamScopeMode::Off,
+        skills: DreamScopeMode::Off,
+    };
+    let hub = MockHub::start(
+        "tok-all-off",
+        DreamStatus {
+            enabled: true,
+            cadence: DreamCadence::Daily,
+            session_threshold: 1,
+            deep_interval_days: 30,
+            machine: Some("box".to_owned()),
+            agent: Some(DreamAgent::Pi),
+            scopes: all_off,
+            last_run: None,
+            last_deep_at: None,
+        },
+    );
+    let cfg = save_paired_config(&paths, &hub, "box");
+    write_signed_dream_toml(
+        &paths,
+        "enabled = true\ncadence = \"daily\"\nmachine = \"box\"\nagent = \"pi\"\n\n[scopes]\nmemory = \"off\"\ninstructions = \"off\"\nskills = \"off\"\n",
+    );
+    let bin_dir = tmp.path().join("fake-bin");
+    write_fake_bin(&bin_dir, "pi", "#!/bin/sh\necho should-not-run\n");
+
+    assert!(!claim_spawn_slot(
+        &paths,
+        &cfg,
+        now,
+        Some(OsStr::new(&bin_dir))
+    ));
+    let outcome = maybe_with(
+        &paths,
+        Duration::from_secs(5),
+        Some(OsStr::new(&bin_dir)),
+        || now,
+    )
+    .unwrap();
+    assert_eq!(outcome, MaybeOutcome::SkippedNoActiveScopes);
+    assert_eq!(hub.reports(), Vec::<DreamRunReport>::new());
+
+    let manual = run_pass_with_scopes(
+        &paths,
+        &cfg,
+        DreamAgent::Pi,
+        DreamMode::Light,
+        all_off,
+        0,
+        Duration::from_secs(5),
+        Some(OsStr::new(&bin_dir)),
+        || now,
+    );
+    assert!(manual.is_err());
 }
 
 #[test]

@@ -3,6 +3,9 @@
 ## Routes
 - `GET /memory`
 - `POST /memory/dream`
+- `POST /settings/dream`
+- `GET /api/admin/dream`
+- `PATCH /api/admin/dream`
 - `GET /memory/confirm`
 - `POST /memory/bulk`
 - `GET /memory/{name}`
@@ -34,17 +37,22 @@
 - `POST /send/finish`
 
 ## Sub-features
-- **Dreaming** (`#dreaming`): background memory consolidation policy (`mixtape/dream.toml`)
-  controlled from `/memory#dreaming`. Off by default; enabling or changing schedule,
-  machine, or allowlisted agent (`DreamAgent`) requires passkey session verification
-  (24-hour window or confirmation grant), while turning it off is 1-click without
-  re-verification. Paired machines run via `mxtp dream status|run|maybe` (cross-harness
-  `symlink_metadata` session counter including Claude subagent sessions, strict allowlisted
-  argv runner — including Antigravity `agy` `--settings=` least-privilege allowlist and
-  fail-closed detection of empty exit-0 / soft-denial runs — `dream.lock`, and 60-minute
-  backoff), report finished runs via `POST /api/dream/report` (client bearer token matching
-  the reported machine; secrets masked before saving to 0600 `dream-runs.json`, capped at
-  10), and query fleet status via `GET /api/dream/status` (client token or passkey session).
+- **Dreaming** (`#dreaming`): background consolidation and instruction-pruning policy
+  (`mixtape/dream.toml`) with independent 3-way scopes (`Off` / `Suggest` / `On`) for
+  **Memory** (default `On`), **Instructions** (default `Suggest`), and **Skills** (default
+  `Suggest`). Primary controls live under **Settings → Dreaming** (`/settings#dreaming`,
+  `POST /settings/dream`, loading hub harness facts via `s.machine_facts()`, never
+  `s.snapshot()`); `/memory#dreaming` shows a compact status summary bar linking to
+  `/settings#dreaming` while keeping `POST /memory/dream` compatible. Off by default;
+  enabling or changing scopes, schedule, machine, or allowlisted agent (`DreamAgent`)
+  requires passkey session verification (24-hour window or confirmation grant), while
+  turning it off is 1-click without re-verification. CLI & Admin API parity via
+  `GET`/`PATCH /api/admin/dream` and `mxtp dream status [--json]|configure|run|maybe`.
+  Paired machines compute Antigravity's `--settings=` MCP tool allowlist dynamically from
+  active scopes (skipping cleanly when all 3 scopes are `Off`), enforce `dream.lock` and
+  60-minute failure backoff, report finished runs via `POST /api/dream/report` (client
+  bearer token matching the reported machine; secrets masked before saving to 0600
+  `dream-runs.json`, capped at 10), and query fleet status via `GET /api/dream/status`.
 - Content scanner (decision "Content scanner flags risky text without blocking"): a flagged note shows the red `!` and
   a few words on its row, and its page has the flag at the top of the margin with its lines
   behind an expand, plus owner-only SHA-256-pinned **Dismiss** / **Restore** controls
@@ -137,6 +145,10 @@ decline drops it, signed out and read-only refused), `crates/mixtape-client/test
 (once per content, idle run writes and sends nothing, keys, `[keep]` and links stay), and
 `crates/mixtape-client/src/dream.rs` / `crates/mixtape-web/src/dream.rs` (Dreaming policy,
 Antigravity `--settings=` allowlist, fail-closed soft-denial, Claude subagent session counting).
+
+`e2e/journeys/catalog/dream.spec.mjs`:
+- `/memory#dreaming` compact summary bar links to `/settings#dreaming`
+- Settings → Dreaming 3-way scopes (`Off` / `Suggest` / `On`) for Memory, Instructions, and Skills autosave, persist across reload, commit `mixtape/dream.toml`, reflect on `/memory`, warn when all 3 scopes are Off, and turn Off in 1 click
 
 `e2e/journeys/catalog/memory.spec.mjs`:
 - the list filters by text, host and kind

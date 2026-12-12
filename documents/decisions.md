@@ -4694,3 +4694,40 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Consequences.** T3-launched Antigravity sessions receive Mixtape hooks, global instructions,
   and MCP updates cleanly across standalone and T3-only installs, hand-authored per-profile configs
   and private auth/DB files stay completely untouched, and Hub `/machines` counts stay accurate.
+
+## 00XX · 2026-12-12 · Dreaming 3-way scopes (`Off` / `Suggest` / `On`), Settings placement, dynamic runner allowlist, and Instruction Pruning
+- **Context.** Dreaming originally lived on `/memory#dreaming` as a single binary switch limited
+  to Memory consolidation, using a static Antigravity tool allowlist. Owners wanted Dreaming to
+  maintain **Memory**, **Instructions**, and **Skills** independently — with explicit autonomy
+  levels (`Off`, `Suggest`, `On`), lightweight pruning of bloated global instructions, and a single
+  configuration home in **Settings** without violating Settings' no-catalog-read invariant.
+- **Decision.**
+  - **Settings → Dreaming placement (`crates/mixtape-web/src/{edit/settings.rs,dream.rs,views/memory.rs}`).**
+    Move the full Dreaming panel (`#dreaming`, `POST /settings/dream`, preserving `POST /memory/dream`
+    compatibility) to `/settings`, while keeping a compact status summary bar on `/memory` linking
+    straight to `/settings#dreaming`. Render three plain-English 3-way segmented controls
+    (`Off` | `Suggest` | `On`) for **Memory** (default `On`), **Instructions** (default `Suggest`),
+    and **Skills** (default `Suggest`) using zero-JS radio inputs inside `<form>` plus progressive-enhancement
+    autosave. `render_settings` loads hub harness availability strictly via `s.machine_facts()`
+    (never `s.snapshot()`), preserving `the_light_pages_never_read_the_catalog`.
+  - **CLI & Admin API parity (`crates/mixtape-web/src/admin_api.rs`, `crates/mixtape-client/src/dream.rs`).**
+    Expose `GET`/`PATCH /api/admin/dream` (backed by pure `dream::apply_admin_patch` with `Actor::Cli`),
+    `mxtp dream status [--json]` showing all three scopes, and `mxtp dream configure --memory|--instructions|--skills ...`.
+  - **Dynamic least-privilege runner (`crates/mixtape-client/src/dream.rs`).**
+    Replace the static `AGY_DREAM_ALLOW_TOOLS` list with `dream_allow_mcp_tools(scopes)` /
+    `agy_dream_allow_tools(scopes)`: allow read tools only for active scopes, direct writes
+    (`upsert_memory` + `bring_in`, `upsert_instruction`, `upsert_skill`) only when that surface is
+    `On`, and `propose_edit` whenever any surface is `Suggest` (or `Skills = On` fallback). Inject
+    explicit per-scope directives into `build_prompt_with_context` and skip cleanly when all three
+    scopes are `Off` (`MaybeOutcome::SkippedNoActiveScopes`).
+  - **Instructions-only pruning & Decision 0109 / `is_agent()` boundaries (`assets/dream-skill/SKILL.md`).**
+    Update the built-in `dream` skill with a hard 3–5 per-run proposal cap, a 2+ session evidence
+    bar for global instruction/skill edits, and **Instructions-only pruning & lightening** (trimming
+    obsolete model workarounds, removing redundant/contradictory rules, and moving narrow rules into
+    focused skills). Preserve the T-107a security boundaries: agents never self-approve proposals
+    (`Actor::is_agent()`), and `Skills = On` uses `upsert_skill(..., automated: true, summary)` so
+    Decision 0109 automatically routes any script, executable, or scanner-flagged skill to `/proposals`.
+- **Consequences.** Owners control Dreaming autonomy per surface from one calm Settings section or
+  CLI command, headless agents receive only the exact MCP tools their configured scopes allow,
+  `/settings` stays catalog-free, and global `AGENTS.md` files stay lean without risking unreviewed
+  script execution or proposal spam.

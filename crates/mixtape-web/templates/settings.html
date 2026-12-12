@@ -231,6 +231,102 @@
     {% endif %}
     {% endif %}
   </section>
+  <section class="section" id="dreaming">
+    <div class="section-head">
+      <h2>Dreaming</h2>
+      <span class="count">{% if dream.enabled %}On{% else %}Off{% endif %}</span>
+    </div>
+    <form method="post" action="/settings/dream" class="setting-row"{% if !dream.enabled %} data-confirm="dream_config"{% endif %}>
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="grant" value="">
+      <input type="hidden" name="enabled" value="{% if dream.enabled %}0{% else %}1{% endif %}">
+      <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{ dream.enabled }}" aria-describedby="info-dreaming"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Dreaming</span><span class="toggle-state">{% if dream.enabled %}On{% else %}Off{% endif %}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Dreaming" aria-expanded="false" aria-controls="info-dreaming">i</button><span class="info-pop" role="tooltip" id="info-dreaming">Reviews recent agent sessions in the background to keep memory, instructions, and skills tidy. Choose Off (skipped), Suggest (sent to Proposals for your review), or On (applied automatically; skills with scripts still go to Proposals) for each area.</span></span></span>
+      <span class="row-main"><span class="row-desc">Reviews recent sessions in the background to tidy memory, instructions, and skills.</span></span>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {% if dream.enabled %}
+    <form method="post" action="/settings/dream" class="dream-form" data-confirm="dream_config">
+      <input type="hidden" name="csrf" value="{{ page.csrf }}">
+      <input type="hidden" name="grant" value="">
+      <input type="hidden" name="enabled" value="1">
+      <input type="hidden" name="update" value="1">
+      <div class="dream-scopes" role="group" aria-label="Dreaming scopes">
+        {% for sc in dream.scopes %}
+        <div class="setting-row dream-scope-row">
+          <span class="row-main">
+            <span class="row-name" id="dream-scope-{{ sc.id }}">{{ sc.label }}</span>
+            <span class="row-desc">{{ sc.desc }}</span>
+          </span>
+          <div class="segmented dream-seg" role="radiogroup" aria-labelledby="dream-scope-{{ sc.id }}">
+            {% for opt in sc.options %}
+            <label class="dream-seg-opt">
+              <input type="radio" name="{{ sc.field }}" value="{{ opt.value }}"{% if opt.checked %} checked{% endif %} data-dream-scope>
+              <span>{{ opt.label }}</span>
+            </label>
+            {% endfor %}
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      <p class="marginalia dream-scope-legend"><strong>Off</strong> skips that area · <strong>Suggest</strong> sends changes to <a href="/proposals">Proposals</a> for your review · <strong>On</strong> applies clean changes automatically.</p>
+      <p class="marginalia warn-note" data-dream-all-off{% if dream.any_scope_active %} hidden{% endif %} role="status">All three areas are Off — background passes pause until at least one is set to Suggest or On.</p>
+      <div class="setting-row dream-schedule-row">
+        <label class="inline-form">
+          <span class="field-inline">Schedule</span>
+          <select class="select" name="cadence" data-dream-cadence>
+            {% for c in dream.cadences %}<option value="{{ c.value }}"{% if c.checked %} selected{% endif %}>{{ c.label }}</option>{% endfor %}
+          </select>
+        </label>
+        <label class="inline-form" data-dream-sessions{% if !dream.uses_sessions %} hidden{% endif %}>
+          <span class="field-inline">Every</span>
+          <input class="input-small dream-sessions-input" type="number" name="session_threshold" min="1" max="500" value="{{ dream.session_threshold }}" aria-label="Sessions between runs"{% if !dream.uses_sessions %} disabled{% endif %}>
+          <span class="field-inline">sessions</span>
+        </label>
+        <label class="inline-form">
+          <span class="field-inline">Run on</span>
+          <select class="select" name="machine" data-dream-machine>
+            {% for m in dream.machines %}<option value="{{ m.value }}"{% if !m.installed_agents.is_empty() %} data-installed-agents="{{ m.installed_agents }}"{% endif %}{% if !m.missing_agents.is_empty() %} data-missing-agents="{{ m.missing_agents }}"{% endif %}{% if m.checked %} selected{% endif %}>{{ m.label }}</option>{% endfor %}
+          </select>
+        </label>
+        <label class="inline-form">
+          <span class="field-inline">Agent</span>
+          <select class="select" name="agent" data-dream-agent>
+            <option value="">Choose agent…</option>
+            {% for a in dream.agents %}<option value="{{ a.value }}" data-agent-name="{{ a.name }}"{% if a.checked %} selected{% endif %}>{{ a.label }}</option>{% endfor %}
+          </select>
+        </label>
+        <button class="button-plain" type="submit">Save</button>
+        <span class="muted dream-save-status" data-dream-status role="status" aria-live="polite" hidden></span>
+        <p class="marginalia warn-note" data-dream-agent-warn{% if dream.agent_warning.is_none() %} hidden{% endif %} role="status">{% if let Some(w) = dream.agent_warning %}{{ w }}{% endif %}</p>
+        <p class="marginalia warn-note" data-error hidden role="alert"></p>
+      </div>
+    </form>
+    <p class="marginalia">Automatic passes run Light consolidation and a Deep audit every {{ dream.deep_interval_days }} days. Uses your signed-in agent CLI on the chosen machine.</p>
+    {% endif %}
+    {% if let Some(run) = dream.last_run %}
+    <div class="setting-row dream-history-row">
+      <span class="row-main">
+        <span class="row-desc">Last dreamed: {{ run.date }} ({{ run.mode }}, {{ run.machine }}){% if !run.ok %} · failed{% endif %}{% if !run.notes_delta.is_empty() %} · {{ run.notes_delta }}{% endif %}</span>
+        {% if !run.summary.is_empty() %}
+        <details class="others">
+          <summary>Latest run summary</summary>
+          <p class="row-desc">{{ run.summary }}</p>
+        </details>
+        {% endif %}
+        {% if !dream.recent_runs.is_empty() %}
+        <details class="others">
+          <summary>Earlier runs ({{ dream.recent_runs.len() }})</summary>
+          <ul class="dream-runs-list">
+            {% for prev in dream.recent_runs %}
+            <li class="row-desc">{{ prev.date }} ({{ prev.mode }}, {{ prev.machine }}){% if !prev.ok %} · failed{% endif %}{% if !prev.notes_delta.is_empty() %} · {{ prev.notes_delta }}{% endif %}{% if !prev.summary.is_empty() %} — {{ prev.summary }}{% endif %}</li>
+            {% endfor %}
+          </ul>
+        </details>
+        {% endif %}
+      </span>
+    </div>
+    {% endif %}
+  </section>
   <section class="section" id="subagents">
     <div class="section-head"><h2>Subagents</h2><span class="count">{% if subagents %}On{% else %}Off{% endif %}</span></div>
     <form method="post" action="/settings/subagents" class="setting-row">

@@ -2018,20 +2018,53 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
 .art-public-head { display: flex; flex-wrap: wrap; gap: 6px 12px; justify-content: space-between; align-items: baseline; }
 .art-sheet-flush { margin: 12px 0 4px; }
 
-/* ------------------------------------------------------------ dreaming (/memory#dreaming) */
+/* ------------------------------------------------------------ dreaming (/settings#dreaming & /memory) */
 #dreaming .setting-row { min-width: 0; }
 #dreaming .setting-row .row-desc { overflow: visible; text-overflow: clip; }
 #dreaming .marginalia { min-width: 0; overflow-wrap: anywhere; }
 #dreaming > .marginalia + .setting-row { border-top: 1px solid var(--hair); }
-#dreaming .dream-form { align-items: center; gap: 10px 14px; }
-#dreaming .dream-form .inline-form { min-width: 0; max-width: 100%; }
-#dreaming .dream-form .select { min-width: 0; max-width: 100%; }
+#dreaming .dream-summary-bar { align-items: center; gap: 10px 14px; }
+#dreaming .dream-pill { margin-left: 6px; vertical-align: middle; }
+#dreaming .dream-scopes { border-top: 1px solid var(--hair); }
+#dreaming .dream-scope-row { align-items: center; justify-content: space-between; gap: 10px 16px; }
+#dreaming .dream-scope-row + .dream-scope-row { border-top: 1px solid var(--hair); }
+#dreaming .dream-scope-legend { margin: 8px 14px 10px; }
+#dreaming .dream-scope-legend a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+#dreaming [data-dream-all-off] { margin: 0 14px 10px; }
+#dreaming [data-dream-all-off][hidden] { display: none; }
+#dreaming .segmented.dream-seg { grid-template-columns: repeat(3, minmax(64px, 1fr)); flex-shrink: 0; }
+#dreaming .dream-seg-opt { position: relative; display: inline-flex; align-items: center; justify-content: center; margin: 0; cursor: pointer; }
+#dreaming .dream-seg-opt input[type="radio"] { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+#dreaming .dream-seg-opt > span {
+  display: inline-flex; align-items: center; justify-content: center; width: 100%;
+  min-height: 32px; padding: 0 12px; border-radius: var(--rad-xs);
+  color: var(--ink-soft); font-size: 13.5px; white-space: nowrap;
+}
+#dreaming .dream-seg-opt input[type="radio"]:checked + span {
+  background: var(--track-on); color: var(--ink); font-weight: 600;
+  box-shadow: inset 0 1px 0 var(--bevel), 0 1px 2px rgba(0, 0, 0, 0.15);
+}
+#dreaming .dream-seg-opt input[type="radio"]:focus-visible + span {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
+#dreaming .dream-schedule-row { align-items: center; gap: 10px 14px; border-top: 1px solid var(--hair); }
+#dreaming .dream-schedule-row .inline-form { min-width: 0; max-width: 100%; }
+#dreaming .dream-schedule-row .inline-form[hidden] { display: none; }
+#dreaming .dream-schedule-row .select { min-width: 0; max-width: 100%; }
 #dreaming .dream-sessions-input { width: 5em; height: 34px; text-align: center; }
-#dreaming .dream-form > [data-dream-agent-warn] { flex-basis: 100%; margin: 0; }
-#dreaming .dream-form > [data-dream-agent-warn][hidden] { display: none; }
+#dreaming .dream-save-status { font-size: 13px; }
+#dreaming .dream-save-status[hidden] { display: none; }
+#dreaming .dream-schedule-row > [data-dream-agent-warn] { flex-basis: 100%; margin: 0; }
+#dreaming .dream-schedule-row > [data-dream-agent-warn][hidden] { display: none; }
+#dreaming .dream-schedule-row > [data-error][hidden] { display: none; }
+#dreaming .dream-runs-list { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
 @media (max-width: 720px) {
-  #dreaming .dream-form .inline-form:not([data-dream-sessions]) { flex: 1 1 100%; }
-  #dreaming .dream-form .inline-form:not([data-dream-sessions]) .select { flex: 1 1 auto; }
+  #dreaming .dream-scope-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  #dreaming .dream-scope-row .row-main { flex: 0 0 auto; }
+  #dreaming .segmented.dream-seg { width: 100%; grid-template-columns: repeat(3, 1fr); }
+  #dreaming .dream-seg-opt > span { padding: 0 8px; }
+  #dreaming .dream-schedule-row .inline-form:not([data-dream-sessions]) { flex: 1 1 100%; }
+  #dreaming .dream-schedule-row .inline-form:not([data-dream-sessions]) .select { flex: 1 1 auto; }
   #dreaming .dream-sessions-input { width: 5em; }
 }
 

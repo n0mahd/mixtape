@@ -1046,6 +1046,7 @@ fn auth_settings_routes() -> Router<AppState> {
             "/settings",
             get(edit::settings_page).post(edit::settings_save),
         )
+        .route("/settings/dream", post(dream::save_settings))
         .route("/settings/sync/pause", post(delegation::revoke))
         .route("/settings/keys/{id}/remove", post(edit::remove_key))
         .route("/settings/tokens", post(edit::create_token))
@@ -1070,7 +1071,7 @@ pub fn router(mut state: AppState, access: Access) -> Router {
         .route("/ui/events", get(ui_events::ui_events))
         .merge(catalog_routes())
         .route("/memory", get(memory))
-        .route("/memory/dream", post(dream::save))
+        .route("/memory/dream", post(dream::save_memory))
         .route("/memory/confirm", get(memory_ops::confirm))
         .route("/memory/bulk", post(memory_ops::bulk))
         .route("/memory/{name}", get(memory_detail))
@@ -2188,8 +2189,11 @@ async fn memory(
         .writer
         .as_ref()
         .map_or_else(Vec::new, |w| w.clients.list());
-    let last_dream = s.writer.as_ref().and_then(|w| w.dream_runs.last_run());
-    let dream = views::dream(&dream_cfg, &clients, last_dream.as_ref(), &s.hub, &snap);
+    let dream_runs = s
+        .writer
+        .as_ref()
+        .map_or_else(Vec::new, |w| w.dream_runs.list());
+    let dream = views::dream(&dream_cfg, &clients, &dream_runs, &s.hub, &snap.harnesses);
     Ok(Html(
         MemoryPage {
             page,

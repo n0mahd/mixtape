@@ -23,6 +23,7 @@
 - `POST /auth/app/confirm/{id}`
 - `GET /settings`
 - `POST /settings`
+- `POST /settings/dream`
 - `POST /settings/keys/{id}/remove`
 - `POST /settings/tokens`
 - `POST /settings/tokens/{id}/remove`
