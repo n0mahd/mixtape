@@ -123,10 +123,45 @@ pub struct BuiltInRow {
     /// Optional quiet hint shown in the drawer.
     pub note: String,
     pub path: String,
-    /// An outside item's key, which Leave it outside takes; populated only for `blocked` errors.
+    /// An outside item's key, which Leave it outside / Copy into Mixtape takes; populated for
+    /// `blocked` errors and external `tool` skills (never Mixtape/agent built-ins or `same`).
     pub key: String,
+    /// True for local `Origin::Tool` skills that have a valid `SKILL.md` and can be explicitly
+    /// copied into Mixtape via passkey confirmation.
+    pub can_copy: bool,
     /// `"mixtape"`, `"builtin"`, `"tool"`, `"same"`, or `"blocked"` (true errors only).
     pub state: &'static str,
+}
+
+/// One outside skill reported by a paired remote machine (`Report::outside`), shown on
+/// `/skills#outside` with calm machine pills, status badges, and passkey-confirmed import
+/// or machine-qualified Leave it outside.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RemoteSkillRow {
+    pub machine: String,
+    pub key: String,
+    /// Machine-qualified key recorded in `[keep]` (`skill:<machine_lower>:<path>`).
+    pub keep_key: String,
+    pub name: String,
+    pub path: String,
+    pub target: String,
+    pub description: String,
+    pub marks: Vec<AgentMark>,
+    pub all: bool,
+    pub agents: Vec<&'static str>,
+    /// Calm advisory tool label (`"Installed by Omarchy"`, `"Installed by a tool"`), empty for owner skills.
+    pub tool_label: String,
+    /// Raw formatted tool name (`"Omarchy"`, `"a tool"`), empty for owner skills.
+    pub tool_owner: String,
+    /// `"ready"`, `"pending"`, `"blocked"`, `"differs"`, `"same"`, or `"tool"`.
+    pub state: &'static str,
+    pub note: String,
+    pub has_secret: bool,
+    pub has_scripts: bool,
+    pub has_flags: bool,
+    /// Waiting `Kind::Skill` proposal id on the hub, when staged.
+    pub proposal_id: String,
 }
 
 /// The Outside Mixtape and Agent & tool skills parts of the Skills page.
@@ -136,11 +171,13 @@ pub struct SkillsOutside {
     pub show: bool,
     /// What the owner can bring in or compare ([`actionable`]).
     pub rows: Vec<SkillRow>,
+    /// Outside skills reported by paired remote machines (`Report::outside`).
+    pub remote: Vec<RemoteSkillRow>,
     pub built_in: Vec<BuiltInRow>,
     /// Active built-in Mixtape skills (`mixtape`, `dream`, and `mixtape-artifacts` when enabled)
     /// not overridden by a Global skill of the same name.
     pub mixtape_builtins: usize,
-    /// Rows Bring all in would copy.
+    /// Rows Bring all in would copy (local plain + ready non-tool remote proposals).
     pub importable: usize,
     pub kept: usize,
     /// Tidy up's offer ([`crate::tidy::offer`]); the link shows when there is one.
@@ -253,15 +290,23 @@ fn matches_any(q: &str, fields: &[&str]) -> bool {
 fn built_in_outside_row(snap: &Snapshot, s: &OutsideSkill) -> BuiltInRow {
     let (marks, all) = views::agent_marks(snap, &s.kinds);
     let (source, source_title) = skill_source(s);
-    let (state, flag, key, note) = if let Some(label) = s.tool_label() {
-        ("tool", label, String::new(), String::new())
+    let (state, flag, key, can_copy, note) = if let Some(label) = s.tool_label() {
+        let can_copy = s.can_copy_tool();
+        let note = if can_copy {
+            "Managed by an external tool. Copy into Mixtape creates your own editable copy synced across your machines."
+                .to_owned()
+        } else {
+            String::new()
+        };
+        ("tool", label, s.key.clone(), can_copy, note)
     } else if let Some(reason) = s.blocked() {
-        ("blocked", reason, s.key.clone(), String::new())
+        ("blocked", reason, s.key.clone(), false, String::new())
     } else {
         (
             "same",
             "Already in Mixtape".to_owned(),
             String::new(),
+            false,
             "Mixtape has the same skill; the next update swaps in Mixtape's copy on each machine."
                 .to_owned(),
         )
@@ -276,6 +321,7 @@ fn built_in_outside_row(snap: &Snapshot, s: &OutsideSkill) -> BuiltInRow {
         note,
         path: s.entries.join(", "),
         key,
+        can_copy,
         state,
     }
 }
@@ -323,6 +369,7 @@ pub(crate) fn skills_outside(
                         .to_owned(),
                     path: format!("~/.local/share/mixtape/builtin-skills/{name}/SKILL.md"),
                     key: String::new(),
+                    can_copy: false,
                     state: "mixtape",
                 }
             })
@@ -339,6 +386,7 @@ pub(crate) fn skills_outside(
                 note: String::new(),
                 path: b.path.clone(),
                 key: String::new(),
+                can_copy: false,
                 state: "builtin",
             }))
             .chain(
@@ -359,12 +407,306 @@ pub(crate) fn skills_outside(
             .filter(|s| actionable(s) && matches_any(&q, &[&s.name]))
             .map(|s| skill_row(snap, s))
             .collect(),
+        remote: Vec::new(),
         built_in,
         mixtape_builtins,
         importable: o.skills.iter().filter(|s| plain_import(s)).count(),
         kept: o.skills.iter().filter(|s| s.kept).count(),
         tidy: crate::tidy::offer(snap),
     }
+}
+
+/// Collects remote outside skills reported by paired machines other than the hub, matched
+/// against waiting/approved `Kind::Skill` proposals and machine-qualified `[keep]` entries
+/// (`skill:<machine_lower>:<path>`). Returns `(rows, kept_count)`.
+///
+/// Hard-blocked, secret-bearing, and flagged entries are evaluated BEFORE prior-approval
+/// suppression so a newly broken/leaky copy on a machine is never silently hidden.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn remote_skill_rows(s: &AppState, snap: &Snapshot) -> (Vec<RemoteSkillRow>, usize) {
+    use mixtape_core::catalog::{Keep, KeepKind};
+    use mixtape_core::proposal::{Kind as ProposalKind, State as ProposalStage};
+
+    let Some(w) = &s.writer else {
+        return (Vec::new(), 0);
+    };
+    let keep = &snap.catalog.placements.keep;
+    let clients = w.clients.list();
+    let waiting = crate::proposal_review::waiting_skills(s);
+    let global_skills: std::collections::BTreeMap<&str, &mixtape_core::catalog::Skill> = snap
+        .catalog
+        .skills
+        .iter()
+        .filter(|sk| sk.home.scope() == Scope::Global)
+        .map(|sk| (sk.name.as_str(), sk))
+        .collect();
+    let mut rows = Vec::new();
+    let mut kept_count = 0usize;
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for client in &clients {
+        if client.machine.eq_ignore_ascii_case(&s.hub) {
+            continue;
+        }
+        let Some(report) = client.report.as_ref() else {
+            continue;
+        };
+        let approved_names: BTreeSet<String> = w
+            .proposals
+            .of_client(&client.id)
+            .into_iter()
+            .filter(|st| st.kind == ProposalKind::Skill && st.state == ProposalStage::Approved)
+            .map(|st| st.name)
+            .collect();
+        let machine_lower = client.machine.to_ascii_lowercase();
+        for skill in &report.outside {
+            let keep_key = Keep::remote_key(KeepKind::Skill, &client.machine, &skill.path);
+            if keep.items.contains(&keep_key) {
+                kept_count += 1;
+                continue;
+            }
+            if !seen.insert((machine_lower.clone(), skill.path.clone())) {
+                continue;
+            }
+            let matched_proposal = waiting
+                .iter()
+                .find(|p| p.client_id == client.id && p.proposal.found == skill.path)
+                .or_else(|| {
+                    waiting.iter().find(|p| {
+                        p.client_id == client.id
+                            && p.proposal.found.is_empty()
+                            && p.proposal.name == skill.name
+                    })
+                });
+            let existing = global_skills.get(skill.name.as_str()).copied();
+            let same_digest = existing.is_some_and(|sk| {
+                skill.digest.as_deref().is_some_and(|remote_d| {
+                    outside::skill_folder(&s.sources, &sk.home, sk.name.as_str())
+                        .and_then(|dir| library::read_tree(&dir).ok())
+                        .and_then(|t| t.exact_digest())
+                        .as_deref()
+                        == Some(remote_d)
+                })
+            });
+            let tool_owner = skill
+                .tool_owner
+                .as_deref()
+                .map(outside::format_tool_name)
+                .filter(|t| !t.is_empty())
+                .unwrap_or_default();
+            let tool_label = if tool_owner.is_empty() {
+                String::new()
+            } else {
+                format!("Installed by {tool_owner}")
+            };
+
+            // 1. Hard blocks and secrets ALWAYS surface first (never suppressed by prior approvals).
+            let (state, note, proposal_id) = if skill.has_secret || skill.blocked.is_some() {
+                let msg = skill.blocked.clone().unwrap_or_else(|| {
+                    "Holds what looks like a secret; secrets never go in git. Remove the secret first"
+                        .to_owned()
+                });
+                (
+                    "blocked",
+                    format!("{msg}.").replace("..", "."),
+                    String::new(),
+                )
+            } else if !tool_owner.is_empty() {
+                // 2. Calm advisory tool provenance (never red).
+                if let Some(prop) = matched_proposal {
+                    if existing.is_some() {
+                        (
+                            "differs",
+                            format!(
+                                "Mixtape already has a skill named {}. Review the staged copy from {} above.",
+                                skill.name, client.machine
+                            ),
+                            prop.id.clone(),
+                        )
+                    } else {
+                        (
+                            "tool",
+                            format!(
+                                "Staged from {} for opt-in copy. Copy into Mixtape creates your own editable copy synced across your machines.",
+                                client.machine
+                            ),
+                            prop.id.clone(),
+                        )
+                    }
+                } else if existing.is_some()
+                    && (same_digest || approved_names.contains(&skill.name))
+                {
+                    continue;
+                } else {
+                    (
+                        "tool",
+                        format!(
+                            "Managed by {tool_owner} on {}. Stays outside Mixtape by default; stage it from that machine if you want your own copy in Mixtape.",
+                            client.machine
+                        ),
+                        String::new(),
+                    )
+                }
+            } else if let Some(prop) = matched_proposal {
+                // 3. Staged proposal ready for review/import.
+                if same_digest {
+                    continue;
+                }
+                if existing.is_some() {
+                    (
+                        "differs",
+                        format!(
+                            "Mixtape has another copy of {}. Review the staged proposal from {} above.",
+                            skill.name, client.machine
+                        ),
+                        prop.id.clone(),
+                    )
+                } else if skill.has_flags {
+                    (
+                        "ready",
+                        format!(
+                            "Staged from {} (flagged by content scanner). Review before importing.",
+                            client.machine
+                        ),
+                        prop.id.clone(),
+                    )
+                } else {
+                    (
+                        "ready",
+                        format!(
+                            "Staged from {}. Import copies it into Mixtape and syncs it to your machines.",
+                            client.machine
+                        ),
+                        prop.id.clone(),
+                    )
+                }
+            } else if skill.has_flags {
+                // 4. Content scanner flagged on machine (never suppressed by prior approvals).
+                (
+                    "blocked",
+                    format!(
+                        "Flagged by the content scanner on {}, so it wasn't uploaded automatically.",
+                        client.machine
+                    ),
+                    String::new(),
+                )
+            } else if existing.is_some() {
+                // 5. Already in Mixtape (or just approved on a previous check-in).
+                if same_digest || approved_names.contains(&skill.name) {
+                    continue;
+                }
+                (
+                    "differs",
+                    format!(
+                        "Mixtape already has a skill named {} with different files.",
+                        skill.name
+                    ),
+                    String::new(),
+                )
+            } else {
+                // 6. Discovered, waiting for next check-in or manual stage.
+                (
+                    "pending",
+                    format!(
+                        "Waiting for {} to upload this skill on its next check-in.",
+                        client.machine
+                    ),
+                    String::new(),
+                )
+            };
+
+            let (marks, all) = views::agent_marks(snap, &skill.agents);
+            let agents: Vec<&'static str> = skill.agents.iter().map(|k| k.id()).collect();
+            let key = if skill.key.is_empty() {
+                Keep::key(KeepKind::Skill, &skill.path)
+            } else {
+                skill.key.clone()
+            };
+            rows.push(RemoteSkillRow {
+                machine: client.machine.clone(),
+                key,
+                keep_key,
+                name: skill.name.clone(),
+                path: skill.path.clone(),
+                target: skill.target.clone().unwrap_or_default(),
+                description: skill.description.clone(),
+                marks,
+                all,
+                agents,
+                tool_label,
+                tool_owner,
+                state,
+                note,
+                has_secret: skill.has_secret,
+                has_scripts: skill.has_scripts,
+                has_flags: skill.has_flags,
+                proposal_id,
+            });
+        }
+    }
+    rows.sort_by(|a, b| {
+        (
+            a.machine.to_ascii_lowercase(),
+            a.name.as_str(),
+            a.path.as_str(),
+        )
+            .cmp(&(
+                b.machine.to_ascii_lowercase(),
+                b.name.as_str(),
+                b.path.as_str(),
+            ))
+    });
+    (rows, kept_count)
+}
+
+/// Full Outside Mixtape view for `/skills`, combining hub-local outside skills,
+/// Agent & tool skills (`#built-in`), and remote paired machines' reported outside skills.
+#[must_use]
+pub(crate) fn skills_outside_page(
+    s: &AppState,
+    snap: &Snapshot,
+    scope: &views::ViewScope,
+    q: &str,
+    attention: bool,
+    artifacts_active: bool,
+) -> SkillsOutside {
+    let mut out = skills_outside(snap, scope, q, attention, artifacts_active);
+    if !out.show {
+        return out;
+    }
+    let q_lower = q.trim().to_lowercase();
+    let (all_remote, kept_remote) = remote_skill_rows(s, snap);
+    let remote_importable = all_remote
+        .iter()
+        .filter(|r| {
+            r.state == "ready"
+                && !r.proposal_id.is_empty()
+                && r.tool_owner.is_empty()
+                && !r.has_flags
+                && !r.has_secret
+        })
+        .count();
+    let remote: Vec<RemoteSkillRow> = all_remote
+        .into_iter()
+        .filter(|r| !attention || matches!(r.state, "blocked" | "differs" | "ready"))
+        .filter(|r| {
+            matches_any(
+                &q_lower,
+                &[
+                    &r.name,
+                    &r.machine,
+                    &r.path,
+                    &r.description,
+                    &r.tool_label,
+                    r.state,
+                ],
+            )
+        })
+        .collect();
+    out.importable += remote_importable;
+    out.kept += kept_remote;
+    out.remote = remote;
+    out
 }
 
 /// One of Claude Code's notes on the Memory page.
@@ -1078,14 +1420,26 @@ pub(crate) fn knowledge(s: &AppState, writes: Vec<Write>, message: String) -> Pl
     }
 }
 
+/// Reads an outside skill's real folder, refusing secrets and honoring `allow_tool`.
+pub(crate) fn read_source_with(
+    s: &AppState,
+    item: &OutsideSkill,
+    allow_tool: bool,
+) -> Result<Tree, String> {
+    let tree = outside::read_skill_tree_safe(&s.sources.home, item, allow_tool)?;
+    let insp = outside::inspect_skill_tree(&tree);
+    if insp.has_secret {
+        return Err(insp.secret_detail.unwrap_or_else(|| {
+            "Holds what looks like a secret; secrets never go in git. Remove the secret first."
+                .to_owned()
+        }));
+    }
+    Ok(tree)
+}
+
 /// Reads an outside skill's real folder, which must be in the login's home.
 pub(crate) fn read_source(s: &AppState, item: &OutsideSkill) -> Result<Tree, String> {
-    let real = item.real.as_ref().ok_or_else(|| GONE.to_owned())?;
-    let home = std::fs::canonicalize(&s.sources.home).unwrap_or_else(|_| s.sources.home.clone());
-    if !real.starts_with(&home) {
-        return Err("Mixtape copies skills only from your home folder.".to_owned());
-    }
-    library::read_tree(real).map_err(|e| format!("{} can't be copied: {e}.", item.shown_real))
+    read_source_with(s, item, false)
 }
 
 /// Where an imported skill goes: Global (private), or the project it was found in.
@@ -1140,9 +1494,12 @@ pub(crate) struct ItemForm {
     /// For a note whose name Mixtape has: use this machine's copy.
     #[serde(default)]
     replace: Option<String>,
-    /// For a tool-owned hook: explicit owner opt-in (`"1"` / `"true"` / `"on"`).
+    /// For a tool-owned hook or skill: explicit owner opt-in (`"1"` / `"true"` / `"on"`).
     #[serde(default)]
     allow_tool: Option<String>,
+    /// Single-use passkey confirmation grant when required (e.g. copying a tool skill).
+    #[serde(default)]
+    grant: String,
 }
 
 change::csrf_form! {
@@ -1194,12 +1551,21 @@ fn with_done(path: &str, done: &str) -> String {
     format!("{path}{sep}done={done}")
 }
 
-/// Brings one outside skill into Mixtape.
+/// Brings one outside skill into Mixtape (owner skills directly, or tool-managed skills
+/// when `allow_tool=1` with a passkey confirmation grant).
 pub(crate) async fn bring_skill(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
+    owner: Owner<Form<ItemForm>>,
 ) -> Response {
+    let f = &owner.body.0;
+    let allow_tool = matches!(f.allow_tool.as_deref(), Some("1" | "true" | "on"));
+    if allow_tool
+        && let Err(e) =
+            owner.require_grant(&headers, &f.grant, crate::edit::CONFIRM_IMPORT_TOOL_SKILL)
+    {
+        return change::form_error(&headers, e);
+    }
     let snap = match fresh(&s).await {
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
@@ -1207,7 +1573,12 @@ pub(crate) async fn bring_skill(
     let Some(item) = snap.outside.skills.iter().find(|x| x.key == f.key) else {
         return refuse(&headers, GONE);
     };
-    if let Some(reason) = item.blocked() {
+    let blocked = if allow_tool {
+        item.hard_blocked()
+    } else {
+        item.blocked()
+    };
+    if let Some(reason) = blocked {
         return refuse(&headers, format!("{reason}; Mixtape doesn't bring it in."));
     }
     match &item.clash {
@@ -1233,7 +1604,7 @@ pub(crate) async fn bring_skill(
         Ok(d) => d,
         Err(m) => return refuse(&headers, m),
     };
-    let tree = match read_source(&s, item) {
+    let tree = match read_source_with(&s, item, allow_tool) {
         Ok(t) => t,
         Err(m) => return refuse(&headers, m),
     };
@@ -1321,27 +1692,118 @@ pub(crate) async fn take_theirs(
     .await
 }
 
-/// Brings every plain outside skill into Global, as one commit.
+/// Brings every plain outside skill into Global (hub-local owner skills + ready non-tool,
+/// non-flagged, secret-clean remote skill proposals), as one atomic commit.
+/// Never touches tool-managed skills unless explicitly chosen individually.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn bring_all_skills(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Owner { body: Form(f), .. }: Owner<Form<ItemForm>>,
+    Owner {
+        w, body: Form(f), ..
+    }: Owner<Form<ItemForm>>,
 ) -> Response {
     let snap = match fresh(&s).await {
         Ok(snap) => snap,
         Err(e) => return e.into_response(),
     };
-    match plan_bring_skills(&s, &snap, None) {
-        Err(m) => refuse(&headers, m),
-        Ok(None) => change::respond(&s, &headers, &Outcome::Unchanged, "/skills").await,
-        Ok(Some((plan, skipped))) => {
-            let next = if skipped > 0 {
-                with_done("/skills", &format!("skipped-{skipped}"))
-            } else {
-                "/skills".to_owned()
-            };
-            commit(&s, &headers, &f.csrf, vec![plan], &next).await
+    let mut names = BTreeSet::new();
+    let mut writes = Vec::new();
+    let mut skipped = 0usize;
+    let mut approved_ids = Vec::new();
+
+    for item in snap.outside.skills.iter().filter(|x| plain_import(x)) {
+        if !names.insert(item.name.clone()) {
+            continue;
         }
+        let Ok(tree) = read_source(&s, item) else {
+            continue;
+        };
+        skipped += tree.skipped.len();
+        writes.push(Write::Tree {
+            rel: format!("skills/{}", item.name),
+            tree,
+            replace: false,
+        });
+    }
+
+    let (remote, _) = remote_skill_rows(&s, &snap);
+    for r in remote {
+        if r.state != "ready"
+            || r.proposal_id.is_empty()
+            || !r.tool_owner.is_empty()
+            || r.has_flags
+            || r.has_secret
+        {
+            continue;
+        }
+        let Some(stored) = w.proposals.get_waiting(&r.proposal_id) else {
+            continue;
+        };
+        if crate::proposals::validate(&stored.proposal).is_err() {
+            continue;
+        }
+        let dest = mixtape_core::proposal::destination(&stored.proposal);
+        if std::fs::symlink_metadata(s.sources.knowledge.join(&dest)).is_ok() {
+            continue;
+        }
+        if !names.insert(stored.proposal.name.clone()) {
+            continue;
+        }
+        let Ok(files) = stored.files() else {
+            continue;
+        };
+        let tree = Tree {
+            files: files
+                .into_iter()
+                .map(|(path, bytes, executable)| library::TreeFile {
+                    rel: path.into(),
+                    bytes,
+                    executable,
+                })
+                .collect(),
+            skipped: Vec::new(),
+        };
+        if outside::inspect_skill_tree(&tree).has_secret {
+            continue;
+        }
+        writes.push(Write::Tree {
+            rel: dest,
+            tree,
+            replace: false,
+        });
+        approved_ids.push(stored.id);
+    }
+
+    if writes.is_empty() {
+        return change::respond(&s, &headers, &Outcome::Unchanged, "/skills").await;
+    }
+    let message = format!(
+        "Bring {} into Mixtape",
+        plural(writes.len(), "skill", "skills")
+    );
+    let next = if skipped > 0 {
+        with_done("/skills", &format!("skipped-{skipped}"))
+    } else {
+        with_done("/skills", "imported")
+    };
+    let (repos, apply) = to_change(vec![knowledge(&s, writes, message)]);
+    match change::commit_change(&s, &headers, &f.csrf, repos, apply).await {
+        Ok(outcome) => {
+            for id in approved_ids {
+                let _ = w.proposals.decide(
+                    &id,
+                    mixtape_core::proposal::State::Approved,
+                    "Brought into Mixtape.",
+                    crate::clients::now(),
+                );
+            }
+            if !s.sources.knowledge.as_os_str().is_empty() {
+                s.ui_events.bump();
+            }
+            change::respond(&s, &headers, &outcome, &next).await
+        }
+        Err(e) => e.into_response(&headers),
     }
 }
 
@@ -1354,19 +1816,31 @@ pub(crate) fn plan_bring_skills(
     snap: &Snapshot,
     name: Option<&str>,
 ) -> Result<Option<(Plan, usize)>, String> {
+    plan_bring_skills_with(s, snap, name, false)
+}
+
+/// Like [`plan_bring_skills`], optionally allowing explicit opt-in for `Origin::Tool` skills.
+pub(crate) fn plan_bring_skills_with(
+    s: &AppState,
+    snap: &Snapshot,
+    name: Option<&str>,
+    allow_tool: bool,
+) -> Result<Option<(Plan, usize)>, String> {
     let mut names = BTreeSet::new();
     let mut writes = Vec::new();
     let mut skipped = 0;
-    for item in snap
-        .outside
-        .skills
-        .iter()
-        .filter(|x| plain_import(x) && name.is_none_or(|n| x.name == n))
-    {
+    for item in snap.outside.skills.iter().filter(|x| {
+        let ok = if allow_tool {
+            !x.kept && x.hard_blocked().is_none() && x.clash.is_none()
+        } else {
+            plain_import(x)
+        };
+        ok && name.is_none_or(|n| x.name == n || x.key == n)
+    }) {
         if !names.insert(item.name.clone()) {
             continue;
         }
-        let tree = read_source(s, item)?;
+        let tree = read_source_with(s, item, allow_tool)?;
         skipped += tree.skipped.len();
         writes.push(Write::Tree {
             rel: format!("skills/{}", item.name),
@@ -2364,6 +2838,26 @@ pub(crate) fn known_key(snap: &Snapshot, key: &str) -> bool {
             .any(|g| g.items.iter().any(|n| n.key == key))
 }
 
+/// Whether `key` names a skill reported outside Mixtape by another paired machine
+/// (`skill:<machine_lower>:<path>`).
+fn known_remote_skill_key(hub: &str, clients: &[crate::clients::Client], key: &str) -> bool {
+    if key.is_empty() || !key.starts_with("skill:") {
+        return false;
+    }
+    clients.iter().any(|c| {
+        !c.machine.eq_ignore_ascii_case(hub)
+            && c.report.as_ref().is_some_and(|r| {
+                r.outside.iter().any(|sk| {
+                    mixtape_core::catalog::Keep::remote_key(
+                        mixtape_core::catalog::KeepKind::Skill,
+                        &c.machine,
+                        &sk.path,
+                    ) == key
+                })
+            })
+    })
+}
+
 /// Whether `key` names a memory note reported outside Mixtape by another paired machine
 /// (`memory:<machine_lower>:<shown>`).
 fn known_remote_memory_key(hub: &str, clients: &[crate::clients::Client], key: &str) -> bool {
@@ -2492,6 +2986,7 @@ pub(crate) async fn keep(
     };
     let clients = w.clients.list();
     if !known_key(&snap, &f.key)
+        && !known_remote_skill_key(&s.hub, &clients, &f.key)
         && !known_remote_hook_key(&s.hub, &clients, &f.key)
         && !known_remote_memory_key(&s.hub, &clients, &f.key)
         && !known_instruction_key(&s, &clients, &f.key)

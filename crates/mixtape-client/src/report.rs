@@ -10,7 +10,8 @@ use mixtape_core::distribution::{
     MAX_OUTSIDE_SUBAGENTS_PER_HARNESS, OutsideHookSummary, OutsideInstructionSummary, OutsideKind,
     OutsideMcpReport, OutsideMemorySummary, OutsideSkill, OutsideSubagentSummary,
     command_holds_secret, redact_hook_command, sanitize_outside_hook, sanitize_outside_instruction,
-    sanitize_outside_mcp, sanitize_outside_memory, sanitize_outside_subagent,
+    sanitize_outside_mcp, sanitize_outside_memory, sanitize_outside_skill,
+    sanitize_outside_subagent,
 };
 use mixtape_core::kernel::HarnessKind;
 use mixtape_fs::Sources;
@@ -706,21 +707,77 @@ pub fn outside(home: &Path, managed: &[std::path::PathBuf]) -> Vec<OutsideSkill>
     outside_with(home, managed, &mut crate::warm::Warm::cold())
 }
 
-/// [`outside`], taking each folder's digest from `warm` while nothing in the folder has
-/// changed since it was read ([`crate::warm::Warm`]), so `mxtp daemon` reads a big
-/// folder of the owner's own skills once rather than every minute.
+/// Inspects an outside skill folder bounded and symlink-free (via `library::read_tree`),
+/// returning zero-secret metadata and digest for [`crate::warm::Warm`].
+fn inspect_outside_folder(name: &str, dir: &Path) -> crate::warm::OutsideSkillCache {
+    use mixtape_core::kernel::Slug;
+    use mixtape_fs::library::{LibraryError, has_skill_md, read_tree};
+
+    let mut blocked = if Slug::new(name).is_err() {
+        Some("Its name isn't lowercase-with-hyphens; rename it first".to_owned())
+    } else if !has_skill_md(dir) {
+        Some("No SKILL.md".to_owned())
+    } else {
+        None
+    };
+
+    match read_tree(dir) {
+        Ok(tree) => {
+            let digest = tree.exact_digest();
+            let insp = mixtape_fs::outside::inspect_skill_tree(&tree);
+            if insp.has_secret {
+                blocked = insp.secret_detail.or_else(|| {
+                    Some(
+                        "Holds what looks like a secret; secrets never go in git. Remove the secret first"
+                            .to_owned(),
+                    )
+                });
+            } else if blocked.is_none()
+                && let Some(auto_start) = insp.starts_by_itself
+            {
+                blocked = Some(format!(
+                    "Holds {auto_start}, which an agent would start by itself"
+                ));
+            }
+            crate::warm::OutsideSkillCache {
+                digest,
+                description: insp.description,
+                has_secret: insp.has_secret,
+                has_scripts: insp.has_scripts,
+                has_flags: insp.has_flags,
+                blocked,
+            }
+        }
+        Err(LibraryError::TooBig) => crate::warm::OutsideSkillCache {
+            blocked: Some("Skill folder is larger than 1 MB or has too many files".to_owned()),
+            ..crate::warm::OutsideSkillCache::default()
+        },
+        Err(_) => crate::warm::OutsideSkillCache {
+            blocked: blocked.or_else(|| Some("Skill folder couldn't be read safely".to_owned())),
+            ..crate::warm::OutsideSkillCache::default()
+        },
+    }
+}
+
+/// [`outside`], taking each folder's digest and zero-secret metadata from `warm` while
+/// nothing in the folder has changed since it was read ([`crate::warm::Warm`]), so
+/// `mxtp daemon` reads a big folder of the owner's own skills once rather than every minute.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn outside_with(
     home: &Path,
     managed: &[std::path::PathBuf],
     warm: &mut crate::warm::Warm,
 ) -> Vec<OutsideSkill> {
     let mut seen = Vec::new();
+    let canon_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let rules = mixtape_fs::outside::Rules::default();
     let managed: Vec<std::path::PathBuf> = managed
         .iter()
         .filter_map(|r| fs::canonicalize(r).ok())
         .collect();
-    let mut dirs: Vec<&str> = mixtape_harness::layouts()
+    let layouts = mixtape_harness::layouts();
+    let mut dirs: Vec<&str> = layouts
         .iter()
         .flat_map(|l| l.skill_dirs.iter().copied())
         .collect();
@@ -735,6 +792,18 @@ pub fn outside_with(
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
+        let mut agents: Vec<HarnessKind> = layouts
+            .iter()
+            .filter(|l| l.skill_dirs.contains(&rel) && home.join(l.marker).exists())
+            .map(|l| l.kind)
+            .collect();
+        if agents.is_empty() {
+            agents = layouts
+                .iter()
+                .filter(|l| l.skill_dirs.contains(&rel))
+                .map(|l| l.kind)
+                .collect();
+        }
         let mut names: Vec<String> = entries
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
@@ -757,7 +826,9 @@ pub fn outside_with(
                 continue;
             }
             let shown = crate::display(home, &path);
-            let item = if meta.file_type().is_symlink() {
+            let key =
+                mixtape_core::catalog::Keep::key(mixtape_core::catalog::KeepKind::Skill, &shown);
+            let raw_item = if meta.file_type().is_symlink() {
                 let target = fs::read_link(&path).ok().map(|t| crate::display(home, &t));
                 match fs::canonicalize(&path) {
                     Err(_) => OutsideSkill {
@@ -766,37 +837,87 @@ pub fn outside_with(
                         kind: OutsideKind::Broken,
                         target,
                         digest: None,
+                        key,
+                        description: String::new(),
+                        agents: agents.clone(),
+                        tool_owner: None,
+                        has_secret: false,
+                        has_scripts: false,
+                        has_flags: false,
+                        blocked: Some("Broken link".to_owned()),
                     },
                     Ok(resolved) if managed.iter().any(|r| resolved.starts_with(r)) => continue,
+                    Ok(resolved) if !resolved.is_dir() => continue,
                     Ok(resolved) => {
+                        let tool_owner =
+                            match mixtape_fs::outside::place_of(&canon_home, &rules, &resolved) {
+                                mixtape_fs::outside::Place::ClaudePlugin
+                                | mixtape_fs::outside::Place::CodexSystem => continue,
+                                mixtape_fs::outside::Place::Tool(t) => Some(
+                                    t.as_deref()
+                                        .map(mixtape_fs::outside::format_tool_name)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| "a tool".to_owned()),
+                                ),
+                                mixtape_fs::outside::Place::Owner => None,
+                            };
                         seen.push(resolved.clone());
+                        let cached = warm
+                            .outside_skill(&resolved, || inspect_outside_folder(&name, &resolved));
                         OutsideSkill {
                             name,
                             path: shown,
                             kind: OutsideKind::Link,
                             target,
-                            digest: warm.outside_digest(&resolved, || {
-                                mixtape_fs::library::read_tree(&resolved)
-                                    .ok()
-                                    .and_then(|t| t.exact_digest())
-                            }),
+                            digest: cached.digest,
+                            key,
+                            description: cached.description,
+                            agents: agents.clone(),
+                            tool_owner,
+                            has_secret: cached.has_secret,
+                            has_scripts: cached.has_scripts,
+                            has_flags: cached.has_flags,
+                            blocked: cached.blocked,
                         }
                     }
                 }
             } else if meta.is_dir() {
-                seen.push(path.clone());
+                let ancestor_safe =
+                    mixtape_fs::safe_path::check_no_symlinks_along(home, &path, true)
+                        .is_ok_and(|ok| ok);
+                let cached = if ancestor_safe {
+                    seen.push(path.clone());
+                    warm.outside_skill(&path, || inspect_outside_folder(&name, &path))
+                } else {
+                    crate::warm::OutsideSkillCache {
+                        blocked: Some(
+                            "It sits behind a symlink; Mixtape only reads regular folders"
+                                .to_owned(),
+                        ),
+                        ..crate::warm::OutsideSkillCache::default()
+                    }
+                };
                 OutsideSkill {
                     name,
                     path: shown,
                     kind: OutsideKind::Folder,
                     target: None,
-                    digest: warm
-                        .outside_digest(&path, || crate::tree::exact(&path).map(|(_, d)| d)),
+                    digest: cached.digest,
+                    key,
+                    description: cached.description,
+                    agents: agents.clone(),
+                    tool_owner: None,
+                    has_secret: cached.has_secret,
+                    has_scripts: cached.has_scripts,
+                    has_flags: cached.has_flags,
+                    blocked: cached.blocked,
                 }
             } else {
                 continue;
             };
-            out.push(item);
+            if let Some(clean) = sanitize_outside_skill(raw_item) {
+                out.push(clean);
+            }
         }
     }
     warm.keep_outside(&seen);

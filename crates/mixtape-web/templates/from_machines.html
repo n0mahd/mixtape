@@ -47,12 +47,22 @@
             {% if page.signed_in %}
             <div class="drawer-foot">
               {% if r.blocked.is_empty() %}
+              {% if r.kind == "skill" %}
+              <form class="inline-form" method="post" action="/proposals/{{ r.id }}/approve" data-confirm="approve_proposal:{{ r.id }}">
+                <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                <input type="hidden" name="back" value="{{ from.back }}">
+                <input type="hidden" name="grant" value="">
+                <button class="button-ink button-small" type="submit" aria-label="Import {{ r.title }} from {{ r.machine }}">Import</button>
+                <p class="marginalia warn-note" data-error hidden role="alert"></p>
+              </form>
+              {% else %}
               <form class="inline-form" method="post" action="/proposals/{{ r.id }}/approve" data-send-on-save>
                 <input type="hidden" name="csrf" value="{{ page.csrf }}">
                 <input type="hidden" name="back" value="{{ from.back }}">
                 <button class="button-ink button-small" type="submit" aria-label="{% if r.replaces %}Use this copy of{% else %}Import{% endif %} {{ r.title }} from {{ r.machine }}">{% if r.replaces %}Use this copy{% else %}Import{% endif %}</button>
                 <p class="marginalia warn-note" data-error hidden role="alert"></p>
               </form>
+              {% endif %}
               {% endif %}
               <form class="inline-form" method="post" action="/proposals/{{ r.id }}/decline">
                 <input type="hidden" name="csrf" value="{{ page.csrf }}">

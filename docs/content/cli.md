@@ -35,6 +35,7 @@ These commands operate on the local machine using `~/.config/mixtape/client.toml
 | `mxtp themes remove <herdr-desktop\|t3>` | Switch Herdr Desktop back to `main` first and remove Mixtape's Look, mod, layout state, and theme files (or remove T3 Code's `mixtape.json` while leaving user-customized legacy split files untouched), clearing Mixtape theme and layout settings. |
 | `mxtp dream status` | Show Memory Dreaming policy, assigned machine and agent, local sessions since the last dream, due state, and latest run summary. |
 | `mxtp dream run [--light \| --deep] [--agent <agent>] [--dry-run]` | Run one Memory Dreaming pass with an allowlisted headless agent (`claude-code`, `codex`, `opencode`, `antigravity`, `gemini`, `pi`), auto-selecting Light vs. Deep unless overridden, and post a secret-masked report to the hub. |
+| `mxtp skills propose [name \| --all] [--allow-tool] [--dry-run] [--json]` | List local outside skills on this paired machine or stage one or all secret-clean outside skills as `Kind::Skill` proposals on the hub (`POST /api/proposals`) while refreshing the machine's full report. Pass `--allow-tool` to opt in to staging tool-managed skills. |
 | `mxtp hooks propose [key \| --all] [--allow-tool] [--dry-run] [--json]` | List local outside hooks on this paired machine or stage one (`<key>` / `<name>`) or all importable, secret-clean local outside hooks as non-executable proposals on the hub (`POST /api/proposals`) and print the hub review URL (`/hooks#hook-proposals`). Pass `--allow-tool` to opt in to proposing tool-owned hooks. |
 | `mxtp mcp propose [name \| --all] [--dry-run] [--json]` | List local outside MCP servers on this paired machine (secret-free: URLs strip credentials/queries, secrets report key names only) or publish fresh outside MCP metadata immediately to the paired hub and print `/mcp#outside-mixtape`. |
 | `mxtp sandbox-paths` | Print `ReadWritePaths=` lines needed by `mxtp.service` for `project_roots` or `memory_store` paths outside `$HOME`. |
@@ -73,10 +74,14 @@ mxtp skills edit <name> --file <path|-> [--project P]
 mxtp skills toggle <name> --agent <agent|all> --on|--off [--project P]
 mxtp skills machines <name> [--project P] [--off M | --on M | --auto M | --reset] [--json]
 mxtp skills scope <name> --global | --projects a,b
-mxtp skills import [name | --all]
+mxtp skills outside [--machine M] [--json]
+mxtp skills import [name | --all] [--machine M] [--allow-tool] [--dry-run] [--json]
+mxtp skills propose [name | --all] [--allow-tool] [--dry-run] [--json]
 mxtp skills updates [check | apply <name|--all> [--overwrite-conflicts]] [--json]
 mxtp skills remove <name> [--project P]
 ```
+
+`mxtp skills outside` (and `mxtp skills import` without a target) lists zero-secret outside skill metadata across the hub and paired remote machines. Pass a name or `--all` (with optional `--machine M`, `--allow-tool`, or `--dry-run`) to import clean local skills and staged remote proposals in one atomic commit. `mxtp skills propose` runs locally on any paired machine using `client.toml` to list or stage local outside skills as `Kind::Skill` proposals on `/skills#skill-proposals` (pass `--allow-tool` to stage tool-managed skills) while refreshing the machine's full report.
 
 ### Instructions (`mxtp instructions`)
 

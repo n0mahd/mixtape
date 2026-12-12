@@ -157,6 +157,31 @@ pub const MAX_OUTSIDE_INSTRUCTIONS_PER_HARNESS: usize = 16;
 /// At most this many outside memory notes are reported per machine.
 pub const MAX_OUTSIDE_MEMORY: usize = 100;
 
+/// At most this many outside skills are reported per machine.
+pub const MAX_OUTSIDE_SKILLS: usize = 300;
+
+/// Maximum character length of a reported outside skill's one-line description.
+const MAX_OUTSIDE_SKILL_DESC_CHARS: usize = 240;
+
+/// File extensions considered script-bearing inside a skill folder.
+const SCRIPT_EXTENSIONS: [&str; 16] = [
+    "sh", "bash", "zsh", "fish", "py", "js", "mjs", "cjs", "ts", "rb", "pl", "php", "ps1", "bat",
+    "cmd", "exe",
+];
+
+/// Whether a skill-relative file path looks like a script (by extension or `scripts/` / `bin/`).
+#[must_use]
+pub fn is_script_path(rel: &str) -> bool {
+    let ext = rel
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.').map(|(_, e)| e))
+        .map(str::to_ascii_lowercase);
+    ext.is_some_and(|e| SCRIPT_EXTENSIONS.contains(&e.as_str()))
+        || rel.starts_with("scripts/")
+        || rel.starts_with("bin/")
+}
+
 /// Maximum character length of metadata path/reason fields on outside instruction/memory summaries.
 const MAX_OUTSIDE_FIELD_CHARS: usize = 300;
 
@@ -1049,7 +1074,8 @@ pub enum OutsideKind {
 }
 
 /// A skill in an agent's folder on a machine that isn't Mixtape's, so the hub can show
-/// what each machine has outside Mixtape (decision 0027).
+/// what each machine has outside Mixtape (decision 0027). Never carries raw file bodies or
+/// secrets.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OutsideSkill {
     pub name: String,
@@ -1063,6 +1089,116 @@ pub struct OutsideSkill {
     /// files and folders within the limits: equal digests are the same skill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+    /// Canonical item key (`skill:<path>`), always re-derived on the hub. Absent from older clients.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    /// Secret-free one-line description from `SKILL.md` frontmatter, if any. Absent from older clients.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Agents set up on that machine that read this entry. Absent from older clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<HarnessKind>,
+    /// Advisory external-tool provenance (e.g. `"Omarchy"`, `"Homebrew"`, `"a tool"`) when the
+    /// skill points into a tool's install. Never treated as an error. Absent for owner skills or
+    /// older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_owner: Option<String>,
+    /// True when any file inside the skill holds a secret-shaped line (never transmitted).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_secret: bool,
+    /// True when the skill folder contains executable or script files.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_scripts: bool,
+    /// True when the content scanner flagged text inside the skill folder.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_flags: bool,
+    /// Hard reason this skill cannot be brought in automatically (broken link, missing SKILL.md,
+    /// invalid slug, secret, symlink escape, oversized). Tool provenance lives in `tool_owner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
+/// Sanitizes and bounds every field of an [`OutsideSkill`], guaranteeing no skill bodies,
+/// raw secrets, control characters, or path traversals enter `clients.json` or UI.
+/// Always re-derives `key` canonically from `path`. Returns `None` if `name` or `path` is
+/// empty, malformed, or looks like a secret.
+#[must_use]
+pub fn sanitize_outside_skill(item: OutsideSkill) -> Option<OutsideSkill> {
+    use crate::catalog::secret::{key_like_name, looks_secret, secret_line};
+
+    let name = clean_bounded(&item.name, 120);
+    if name.is_empty() || looks_secret(&name) || key_like_name(&name) {
+        return None;
+    }
+    let path = sanitize_home_shown(&item.path)?;
+    let key = crate::catalog::Keep::key(crate::catalog::KeepKind::Skill, &path);
+
+    let target = item
+        .target
+        .map(|t| clean_bounded(&t, MAX_OUTSIDE_FIELD_CHARS))
+        .filter(|t| {
+            !t.is_empty()
+                && !looks_secret(t)
+                && secret_line(t).is_none()
+                && !command_holds_secret(t)
+        });
+
+    let digest = item.digest.and_then(|d| {
+        let trimmed = d.trim();
+        let valid = !trimmed.is_empty()
+            && trimmed.len() <= 128
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        valid.then(|| trimmed.to_owned())
+    });
+
+    let mut has_secret = item.has_secret;
+    let raw_desc = clean_bounded(&item.description, MAX_OUTSIDE_SKILL_DESC_CHARS);
+    let description = if has_secret
+        || looks_secret(&raw_desc)
+        || secret_line(&raw_desc).is_some()
+        || command_holds_secret(&raw_desc)
+    {
+        if !raw_desc.is_empty() && !has_secret {
+            has_secret = true;
+        }
+        String::new()
+    } else {
+        raw_desc
+    };
+
+    let mut agents = Vec::new();
+    for kind in item.agents {
+        if !agents.contains(&kind) && agents.len() < HarnessKind::ALL.len() {
+            agents.push(kind);
+        }
+    }
+
+    let tool_owner = item.tool_owner.map(|t| clean_bounded(&t, 80)).filter(|t| {
+        !t.is_empty() && !looks_secret(t) && secret_line(t).is_none() && !command_holds_secret(t)
+    });
+
+    let mut blocked = sanitize_blocked_reason(item.blocked, has_secret);
+    if item.kind == OutsideKind::Broken && blocked.is_none() {
+        blocked = Some("Broken link".to_owned());
+    }
+
+    Some(OutsideSkill {
+        name,
+        path,
+        kind: item.kind,
+        target,
+        digest,
+        key,
+        description,
+        agents,
+        tool_owner,
+        has_secret,
+        has_scripts: item.has_scripts,
+        has_flags: item.has_flags,
+        blocked,
+    })
 }
 
 /// A copy mxtp kept of a file or folder before it replaced or removed it, because
@@ -1998,5 +2134,112 @@ mod tests {
             serde_json::from_value::<HarnessReport>(round).unwrap(),
             parsed
         );
+    }
+
+    #[test]
+    fn sanitize_outside_skill_scrubs_secrets_re_derives_key_and_keeps_legacy_wire_compat() {
+        let fake = format!("{}{}", "sk_live_", "Q7xK2mP9vR4tY8wZ3nB6cF1h");
+
+        // Legacy OutsideSkill JSON without new metadata fields deserializes cleanly.
+        let legacy_json = r#"{"name":"pdf-tools","path":"~/.claude/skills/pdf-tools","kind":"folder","digest":"0123456789abcdef"}"#;
+        let legacy: OutsideSkill = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.key, "");
+        assert_eq!(legacy.tool_owner, None);
+        assert!(!legacy.has_secret && !legacy.has_scripts && !legacy.has_flags);
+        let cleaned_legacy = sanitize_outside_skill(legacy).unwrap();
+        assert_eq!(cleaned_legacy.key, "skill:~/.claude/skills/pdf-tools");
+        assert_eq!(cleaned_legacy.digest.as_deref(), Some("0123456789abcdef"));
+
+        // Spoofed key is always overwritten with canonical `Keep::key(KeepKind::Skill, &path)`.
+        let spoofed = sanitize_outside_skill(OutsideSkill {
+            name: "review".to_owned(),
+            path: "~/.codex/skills/review".to_owned(),
+            kind: OutsideKind::Folder,
+            target: None,
+            digest: Some("NOT-HEX!".to_owned()),
+            key: "hook:~/.claude/settings.json#evil".to_owned(),
+            description: "Reviews\tcode\nfor bugs".to_owned(),
+            agents: vec![HarnessKind::Codex, HarnessKind::Codex],
+            tool_owner: Some("Omarchy".to_owned()),
+            has_secret: false,
+            has_scripts: true,
+            has_flags: false,
+            blocked: None,
+        })
+        .unwrap();
+        assert_eq!(spoofed.key, "skill:~/.codex/skills/review");
+        assert_eq!(spoofed.digest, None);
+        assert_eq!(spoofed.description, "Reviews code for bugs");
+        assert_eq!(spoofed.agents, vec![HarnessKind::Codex]);
+        assert_eq!(spoofed.tool_owner.as_deref(), Some("Omarchy"));
+        assert!(spoofed.has_scripts);
+
+        // Secrets in description, target, or blocked are scrubbed without leaking.
+        let leaky = sanitize_outside_skill(OutsideSkill {
+            name: "leaky".to_owned(),
+            path: "~/.claude/skills/leaky".to_owned(),
+            kind: OutsideKind::Link,
+            target: Some(format!("~/secrets/{fake}")),
+            digest: None,
+            key: String::new(),
+            description: format!("Uses {fake}"),
+            agents: vec![HarnessKind::ClaudeCode],
+            tool_owner: Some(fake.clone()),
+            has_secret: false,
+            has_scripts: false,
+            has_flags: false,
+            blocked: Some(format!("leaked {fake}")),
+        })
+        .unwrap();
+        assert!(leaky.has_secret);
+        assert_eq!(leaky.description, "");
+        assert_eq!(leaky.target, None);
+        assert_eq!(leaky.tool_owner, None);
+        assert!(leaky.blocked.as_deref().unwrap().contains("secret"));
+        assert!(!format!("{leaky:?}").contains(&fake));
+
+        // Bad paths and secret-shaped names are dropped outright.
+        assert!(
+            sanitize_outside_skill(OutsideSkill {
+                name: fake.clone(),
+                ..spoofed.clone()
+            })
+            .is_none()
+        );
+        for bad_path in [
+            "/etc/passwd",
+            "~/.claude/skills/../evil",
+            "~/.claude/skills/a:b",
+            "~/.claude\\skills\\x",
+            "~/.claude/skills/bad\nname",
+        ] {
+            assert!(
+                sanitize_outside_skill(OutsideSkill {
+                    path: bad_path.to_owned(),
+                    ..spoofed.clone()
+                })
+                .is_none(),
+                "expected {bad_path:?} to be rejected"
+            );
+        }
+
+        // Broken links always carry a blocked reason.
+        let broken = sanitize_outside_skill(OutsideSkill {
+            name: "gone".to_owned(),
+            path: "~/.claude/skills/gone".to_owned(),
+            kind: OutsideKind::Broken,
+            target: Some("~/missing".to_owned()),
+            digest: None,
+            key: String::new(),
+            description: String::new(),
+            agents: Vec::new(),
+            tool_owner: None,
+            has_secret: false,
+            has_scripts: false,
+            has_flags: false,
+            blocked: None,
+        })
+        .unwrap();
+        assert_eq!(broken.blocked.as_deref(), Some("Broken link"));
     }
 }

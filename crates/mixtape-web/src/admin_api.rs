@@ -49,6 +49,7 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/admin/skills", get(skills_list))
         .route("/api/admin/skills/github", post(skills_github))
+        .route("/api/admin/skills/outside", get(skills_outside))
         .route("/api/admin/skills/import", post(skills_import))
         .route("/api/admin/skills/updates/check", post(updates_check))
         .route("/api/admin/skills/updates/apply", post(updates_apply))
@@ -669,10 +670,18 @@ struct ImportBody {
     allow_tool: bool,
 }
 
-async fn skills_import(
+#[derive(Deserialize, Default)]
+struct SkillsOutsideQuery {
+    #[serde(default)]
+    machine: Option<String>,
+}
+
+/// Lists zero-secret outside skill metadata across the hub and paired remote machines.
+#[allow(clippy::too_many_lines)]
+async fn skills_outside(
     State(s): State<AppState>,
-    Cli { w, auth }: Cli,
-    Json(body): Json<ImportBody>,
+    Cli { .. }: Cli,
+    axum::extract::Query(q): axum::extract::Query<SkillsOutsideQuery>,
 ) -> Response {
     let Ok(snap) = import::fresh(&s).await else {
         return error(
@@ -680,10 +689,428 @@ async fn skills_import(
             "Couldn't read the store.",
         );
     };
-    match import::plan_bring_skills(&s, &snap, body.name.as_deref()) {
-        Err(m) => error(StatusCode::CONFLICT, &m),
-        Ok(None) => nothing_outside(&s, &w, body.name.as_deref(), "skill").await,
-        Ok(Some((plan, _))) => commit_plans(&s, &w, &auth, vec![plan]).await,
+    let filter_machine = q
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let mut out = Vec::new();
+
+    if filter_machine.is_none_or(|m| m.eq_ignore_ascii_case(&s.hub)) {
+        for o in &snap.outside.skills {
+            if o.kept || o.clash.as_ref().is_some_and(|c| c.same) {
+                continue;
+            }
+            let shown = o
+                .entries
+                .first()
+                .cloned()
+                .unwrap_or_else(|| o.shown_real.clone());
+            let tool_owner = o.tool_name().unwrap_or_default();
+            let insp = o
+                .real
+                .as_deref()
+                .or(o.tool_real.as_deref())
+                .and_then(|dir| mixtape_fs::library::read_tree(dir).ok())
+                .map(|t| mixtape_fs::outside::inspect_skill_tree(&t));
+            let has_secret = insp.as_ref().is_some_and(|i| i.has_secret);
+            let has_scripts = insp.as_ref().is_some_and(|i| i.has_scripts);
+            let has_flags = insp.as_ref().is_some_and(|i| i.has_flags);
+            let description = insp.map_or_default(|i| i.description);
+            let hard_blocked = o.hard_blocked().or_else(|| {
+                has_secret.then(|| {
+                    "Holds what looks like a secret; secrets never go in git. Remove the secret first"
+                        .to_owned()
+                })
+            });
+            let (state, importable) = if hard_blocked.is_some() {
+                ("blocked", false)
+            } else if !tool_owner.is_empty() {
+                ("tool", o.can_copy_tool())
+            } else if o.clash.is_some() {
+                ("differs", false)
+            } else {
+                ("ready", true)
+            };
+            let agents: Vec<&'static str> = o.kinds.iter().map(|k| k.id()).collect();
+            out.push(json!({
+                "key": o.key,
+                "keep_key": o.key,
+                "name": o.name,
+                "machine": s.hub.as_ref(),
+                "shown": shown,
+                "agents": agents,
+                "description": description,
+                "tool_owner": if tool_owner.is_empty() { Value::Null } else { json!(tool_owner) },
+                "state": state,
+                "has_secret": has_secret,
+                "has_scripts": has_scripts,
+                "has_flags": has_flags,
+                "importable": importable,
+                "allow_tool_required": !tool_owner.is_empty(),
+                "blocked": hard_blocked,
+                "proposal_id": null,
+            }));
+        }
+    }
+
+    let (remote, _) = import::remote_skill_rows(&s, &snap);
+    for r in remote {
+        if filter_machine.is_some_and(|m| !r.machine.eq_ignore_ascii_case(m)) {
+            continue;
+        }
+        let blocked = if r.state == "blocked" {
+            Some(r.note.clone())
+        } else {
+            None
+        };
+        let proposal_id = if r.proposal_id.is_empty() {
+            None
+        } else {
+            Some(r.proposal_id.clone())
+        };
+        let importable = proposal_id.is_some() && matches!(r.state, "ready" | "tool");
+        out.push(json!({
+            "key": r.key,
+            "keep_key": r.keep_key,
+            "name": r.name,
+            "machine": r.machine,
+            "shown": r.path,
+            "agents": r.agents,
+            "description": r.description,
+            "tool_owner": if r.tool_owner.is_empty() { Value::Null } else { json!(r.tool_owner) },
+            "state": r.state,
+            "has_secret": r.has_secret,
+            "has_scripts": r.has_scripts,
+            "has_flags": r.has_flags,
+            "importable": importable,
+            "allow_tool_required": !r.tool_owner.is_empty(),
+            "blocked": blocked,
+            "proposal_id": proposal_id,
+        }));
+    }
+
+    Json(json!({ "count": out.len(), "skills": out })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct ImportSkillsBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    machine: Option<String>,
+    #[serde(default)]
+    allow_tool: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Imports clean outside skills (hub-local skills and staged remote proposals from paired
+/// machines) in one atomic commit. Tool-managed skills require explicit `allow_tool: true`.
+#[allow(clippy::too_many_lines)]
+async fn skills_import(
+    State(s): State<AppState>,
+    Cli { w, auth }: Cli,
+    body: Option<Json<ImportSkillsBody>>,
+) -> Response {
+    let body = body.map_or_default(|Json(b)| b);
+    let Ok(snap) = import::fresh(&s).await else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Couldn't read the store.",
+        );
+    };
+    let target_name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let target_machine = body
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+
+    let include_local = target_machine.is_none_or(|m| m.eq_ignore_ascii_case(&s.hub));
+    let include_remote = target_machine.is_none_or(|m| !m.eq_ignore_ascii_case(&s.hub));
+
+    let mut existing: std::collections::BTreeSet<String> = snap
+        .catalog
+        .skills
+        .iter()
+        .filter(|sk| sk.home.scope() == mixtape_core::kernel::Scope::Global)
+        .map(|sk| sk.name.to_string())
+        .collect();
+    let mut writes: Vec<import::Write> = Vec::new();
+    let mut planned_meta: Vec<Value> = Vec::new();
+    let mut approved_ids: Vec<String> = Vec::new();
+    let mut skipped: Vec<Value> = Vec::new();
+    let mut matched_any = false;
+
+    if include_local {
+        for item in &snap.outside.skills {
+            if item.kept {
+                continue;
+            }
+            if target_name.is_some_and(|n| {
+                item.name != n && item.key != n && !item.entries.iter().any(|e| e == n)
+            }) {
+                continue;
+            }
+            matched_any = true;
+            if item.clash.as_ref().is_some_and(|c| c.same) {
+                skipped.push(json!({
+                    "name": item.name,
+                    "machine": s.hub.as_ref(),
+                    "reason": "already in Mixtape",
+                }));
+                continue;
+            }
+            if item.clash.is_some() || existing.contains(&item.name) {
+                skipped.push(json!({
+                    "name": item.name,
+                    "machine": s.hub.as_ref(),
+                    "reason": "Mixtape already has a skill of that name; compare on the hub",
+                }));
+                continue;
+            }
+            if item.is_tool() && !body.allow_tool {
+                if target_name.is_some() {
+                    skipped.push(json!({
+                        "name": item.name,
+                        "machine": s.hub.as_ref(),
+                        "reason": format!(
+                            "{}; pass --allow-tool to copy it into Mixtape",
+                            item.tool_label().unwrap_or_else(|| "Installed by a tool".to_owned())
+                        ),
+                    }));
+                }
+                continue;
+            }
+            if let Some(why) = item.hard_blocked() {
+                skipped.push(json!({
+                    "name": item.name,
+                    "machine": s.hub.as_ref(),
+                    "reason": why,
+                }));
+                continue;
+            }
+            match import::read_source_with(&s, item, body.allow_tool) {
+                Ok(tree) => {
+                    existing.insert(item.name.clone());
+                    planned_meta.push(json!({
+                        "name": item.name,
+                        "machine": s.hub.as_ref(),
+                        "files": tree.files.len(),
+                        "tool_owner": item.tool_name(),
+                    }));
+                    writes.push(import::Write::Tree {
+                        rel: format!("skills/{}", item.name),
+                        tree,
+                        replace: false,
+                    });
+                }
+                Err(why) => {
+                    skipped.push(json!({
+                        "name": item.name,
+                        "machine": s.hub.as_ref(),
+                        "reason": why,
+                    }));
+                }
+            }
+        }
+    }
+
+    if include_remote {
+        let (remote, _) = import::remote_skill_rows(&s, &snap);
+        for r in remote {
+            if target_machine.is_some_and(|m| !r.machine.eq_ignore_ascii_case(m)) {
+                continue;
+            }
+            if target_name
+                .is_some_and(|n| r.name != n && r.key != n && r.keep_key != n && r.path != n)
+            {
+                continue;
+            }
+            matched_any = true;
+            if r.state == "blocked" || r.has_secret {
+                skipped.push(json!({
+                    "name": r.name,
+                    "machine": r.machine,
+                    "reason": r.note,
+                }));
+                continue;
+            }
+            if !r.tool_owner.is_empty() && !body.allow_tool {
+                if target_name.is_some() {
+                    skipped.push(json!({
+                        "name": r.name,
+                        "machine": r.machine,
+                        "reason": format!(
+                            "{}; pass --allow-tool to copy it into Mixtape",
+                            r.tool_label
+                        ),
+                    }));
+                }
+                continue;
+            }
+            if r.proposal_id.is_empty() {
+                let hint = if r.tool_owner.is_empty() {
+                    format!(
+                        "waiting to upload — run mxtp skills propose {} on {}",
+                        r.name, r.machine
+                    )
+                } else {
+                    format!(
+                        "not staged yet — run mxtp skills propose {} --allow-tool on {}",
+                        r.name, r.machine
+                    )
+                };
+                skipped.push(json!({
+                    "name": r.name,
+                    "machine": r.machine,
+                    "reason": hint,
+                }));
+                continue;
+            }
+            if existing.contains(&r.name) || r.state == "differs" {
+                skipped.push(json!({
+                    "name": r.name,
+                    "machine": r.machine,
+                    "reason": "Mixtape already has a skill of that name; review on the hub",
+                }));
+                continue;
+            }
+            let Some(stored) = w.proposals.get_waiting(&r.proposal_id) else {
+                skipped.push(json!({
+                    "name": r.name,
+                    "machine": r.machine,
+                    "reason": "proposal is no longer waiting",
+                }));
+                continue;
+            };
+            if let Err(why) = crate::proposals::validate(&stored.proposal) {
+                skipped.push(json!({
+                    "name": r.name,
+                    "machine": r.machine,
+                    "reason": why,
+                }));
+                continue;
+            }
+            let dest = mixtape_core::proposal::destination(&stored.proposal);
+            if std::fs::symlink_metadata(s.sources.knowledge.join(&dest)).is_ok() {
+                skipped.push(json!({
+                    "name": r.name,
+                    "machine": r.machine,
+                    "reason": "Mixtape already has a skill of that name",
+                }));
+                continue;
+            }
+            let Ok(files) = stored.files() else {
+                skipped.push(json!({
+                    "name": r.name,
+                    "machine": r.machine,
+                    "reason": "proposal files could not be decoded",
+                }));
+                continue;
+            };
+            let tree = mixtape_fs::library::Tree {
+                files: files
+                    .into_iter()
+                    .map(|(path, bytes, executable)| mixtape_fs::library::TreeFile {
+                        rel: path.into(),
+                        bytes,
+                        executable,
+                    })
+                    .collect(),
+                skipped: Vec::new(),
+            };
+            let insp = mixtape_fs::outside::inspect_skill_tree(&tree);
+            if insp.has_secret {
+                skipped.push(json!({
+                    "name": r.name,
+                    "machine": r.machine,
+                    "reason": insp.secret_detail.unwrap_or_else(|| "holds what looks like a secret".to_owned()),
+                }));
+                continue;
+            }
+            existing.insert(r.name.clone());
+            planned_meta.push(json!({
+                "name": r.name,
+                "machine": r.machine,
+                "files": tree.files.len(),
+                "tool_owner": if r.tool_owner.is_empty() { Value::Null } else { json!(r.tool_owner) },
+            }));
+            writes.push(import::Write::Tree {
+                rel: dest,
+                tree,
+                replace: false,
+            });
+            approved_ids.push(stored.id);
+        }
+    }
+
+    if body.dry_run {
+        return Json(json!({
+            "dry_run": true,
+            "would_import": planned_meta,
+            "skipped": skipped,
+        }))
+        .into_response();
+    }
+
+    if writes.is_empty() {
+        if let Some(n) = target_name {
+            if let Some(skip) = skipped.first() {
+                return error(
+                    StatusCode::CONFLICT,
+                    skip["reason"].as_str().unwrap_or("Could not import skill."),
+                );
+            }
+            if !matched_any {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    &format!("No skill named {n} can be brought in directly; see the hub."),
+                );
+            }
+        }
+        let mut resp = saved_body(&s, &w, &Outcome::Unchanged, Vec::new()).await;
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert("imported".to_owned(), json!([]));
+            obj.insert("skipped".to_owned(), json!(skipped));
+        }
+        return Json(resp).into_response();
+    }
+
+    let files: Vec<String> = writes.iter().map(|wr| wr.rel().to_owned()).collect();
+    let msg = if writes.len() == 1 {
+        format!(
+            "Bring {} into Mixtape",
+            planned_meta[0]["name"].as_str().unwrap_or("skill")
+        )
+    } else {
+        format!("Bring {} skills into Mixtape", writes.len())
+    };
+    let (repos, apply) = import::to_change(vec![import::knowledge(&s, writes, msg)]);
+    match change::commit_as(&s, Actor::Cli(&auth), repos, apply).await {
+        Ok(outcome) => {
+            for id in approved_ids {
+                let _ = w.proposals.decide(
+                    &id,
+                    mixtape_core::proposal::State::Approved,
+                    "Brought into Mixtape.",
+                    crate::clients::now(),
+                );
+            }
+            s.ui_events.bump();
+            let mut resp = saved_body(&s, &w, &outcome, files).await;
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("imported".to_owned(), json!(planned_meta));
+                obj.insert("skipped".to_owned(), json!(skipped));
+            }
+            Json(resp).into_response()
+        }
+        Err(e) => change_error(e),
     }
 }
 

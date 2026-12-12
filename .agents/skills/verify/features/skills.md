@@ -3,6 +3,13 @@
 ## Routes
 - `GET /`
 - `GET /skills`
+- `POST /import/skill`
+- `POST /import/skills`
+- `POST /import/keep`
+- `POST /proposals/{id}/approve`
+- `POST /proposals/{id}/decline`
+- `GET /api/admin/skills/outside`
+- `POST /api/admin/skills/import`
 - `GET /skills/{home}/{name}`
 - `POST /skills/{home}/{name}/duplicate`
 - `GET /skills/{home}/{name}/edit`
@@ -27,12 +34,7 @@
 - `GET /static/{*path}`
 
 ## Sub-features
-- List: Global section (private `~/Knowledge/skills` and public `~/Skills` together), a
-  unified collapsible **Agent & tool skills** section (`#built-in`) grouping Mixtape's
-  always-on built-ins (`$mixtape`, `$dream`), conditional `$mixtape-artifacts` (when
-  Artifacts is enabled), and tool/vendor-bundled skills with calm `tool_tag` provenance
-  badges, an "Outside Mixtape" section for skills agents have that Mixtape doesn't, and a
-  row drawer with the file path, file count, per-agent states, and "Read the skill".
+- List: Global section (private `~/Knowledge/skills` and public `~/Skills` together), **Pending skill proposals** (`#skill-proposals`, surfacing staged `Kind::Skill` proposals from paired machines with passkey-confirmed Approve, Decline, and Review), a unified collapsible **Agent & tool skills** section (`#built-in`) grouping Mixtape's always-on built-ins (`$mixtape`, `$dream`), conditional `$mixtape-artifacts` (when Artifacts is enabled), and tool/vendor-bundled skills with calm `tool_tag` provenance badges (plus opt-in passkey-confirmed **Copy into Mixtape** and **Leave it outside** for external tool-managed skills), an **Outside Mixtape** section (`#outside`) for both hub-local and paired remote-machine outside skills with calm machine pills, status badges (`Ready to import`, `Waiting to upload`, `Blocked`, calm neutral `Installed by <tool>`), 1-click passkey-confirmed **Import** / **Copy into Mixtape**, **Import all**, machine-qualified **Leave it outside**, and **Sign in to import** when signed out, and a row drawer with the file path, file count, per-agent states, and "Read the skill".
 - Filter box (`data-live`, matches name, description, and `tool_tag` / provenance fields;
   "No skill here matches.").
 - **Showing** scope picker: `All`, Global, or a project; a project adds "This project"
@@ -88,7 +90,7 @@
 - Left side banner → **Skills** (or the red-striped Skills tile on Home).
 - Expand a skill row → **Read the skill** → pencil (**Edit <name>**) → edit → **Save**.
 - Toolbar → **New skill** (`/skills/new`), **Select** (bulk bar), **Updates** (`/skills/updates`), or **Add from GitHub** (`/skills/add-github`).
-- Terminal: `mxtp skills list|show|add|delete`.
+- Terminal: `mxtp skills list|show|add|outside|import|propose|remove`.
 
 ## Driving it with control-mixtape
 

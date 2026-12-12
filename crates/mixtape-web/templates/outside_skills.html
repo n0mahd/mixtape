@@ -1,14 +1,14 @@
-{# Outside Mixtape and Built in parts of the Skills page (import::skills_outside). Outside Mixtape
-   lists only what can be brought in or compared (import::actionable); the rest is folded below. #}
+{# Outside Mixtape and Built in parts of the Skills page (import::skills_outside_page). Outside Mixtape
+   lists hub-local actionable skills and remote machine outside skills; built-in and local tool skills sit below. #}
 {% if outside.show %}
-{% if !outside.rows.is_empty() %}
+{% if !outside.rows.is_empty() || !outside.remote.is_empty() %}
 <section class="section" id="outside" data-fold="skills-outside">
   <div class="section-head is-collapsible">
     <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
-      <span class="num" aria-hidden="true">§</span><h2>Outside Mixtape</h2><span class="count"{% if outside.kept > 0 %} title="{{ outside.kept }} more you chose to leave outside"{% endif %}>{{ outside.rows.len() }}</span>
+      <span class="num" aria-hidden="true">§</span><h2>Outside Mixtape</h2><span class="count"{% if outside.kept > 0 %} title="{{ outside.kept }} more you chose to leave outside"{% endif %}>{{ outside.rows.len() + outside.remote.len() }}</span>
     </button>
     <details class="info"><summary aria-label="What Import does">i</summary><p id="bring-why">Import copies the skill into Mixtape. Each machine then swaps its old folder for Mixtape's identical copy.</p></details>
-    {% if page.signed_in && outside.importable > 1 %}
+    {% if page.signed_in && (outside.importable > 1 || (outside.importable > 0 && !outside.remote.is_empty())) %}
     <form class="head-action" method="post" action="/import/skills" data-send-on-save>
       <input type="hidden" name="csrf" value="{{ page.csrf }}">
       <button class="button-plain button-small" type="submit" aria-describedby="bring-why" aria-label="Import all skills">Import all</button>
@@ -54,7 +54,97 @@
             </form>
           </div>
           {% else if page.can_sign_in %}
-          <a class="link-cap" href="/signin?next=/skills">Sign in to import</a>
+          <a class="link-cap" href="/signin?next=/skills%23outside">Sign in to import</a>
+          {% endif %}
+        </div>
+      </details>
+    </li>
+    {% endfor %}
+    {% for r in outside.remote %}
+    <li>
+      <details class="row" data-state="{{ r.state }}" data-remote="{{ r.machine }}">
+        <summary>
+          <span class="row-main">
+            <span class="row-title-line">
+              <span class="row-name">{{ r.name }}</span>
+              <span class="badge badge-muted">{{ r.machine }}</span>
+              {% if !r.tool_label.is_empty() %}<span class="badge badge-muted">{{ r.tool_label }}</span>{% endif %}
+            </span>
+            {% if !r.description.is_empty() %}<span class="row-desc">{{ r.description }}</span>{% endif %}
+          </span>
+          {% if r.state == "ready" || (r.state == "tool" && !r.proposal_id.is_empty()) %}
+          <span class="badge badge-ok">Ready to import</span>
+          {% else if r.state == "pending" %}
+          <span class="row-meta">Waiting to upload</span>
+          {% else if r.state == "blocked" %}
+          <span class="row-flag">Blocked</span>
+          {% else if r.state == "differs" %}
+          <span class="row-flag">Differs</span>
+          {% endif %}
+          {% if !r.marks.is_empty() %}
+          <span class="marks{% if r.all %} all{% endif %}">{% for m in r.marks %}<span class="mark" role="img" aria-label="{{ m.label }}" title="{{ m.label }}">{{ m.icon|safe }}</span>{% endfor %}</span>
+          {% endif %}
+          <span class="chev" aria-hidden="true"></span>
+        </summary>
+        <div class="drawer">
+          <dl class="facts">
+            <dt>Machine</dt><dd>{{ r.machine }}</dd>
+            <dt>Path</dt><dd class="mono">{{ crate::views::breakable(r.path)|safe }}</dd>
+            {% if !r.target.is_empty() %}<dt>Points to</dt><dd class="mono">{{ crate::views::breakable(r.target)|safe }}</dd>{% endif %}
+            {% if r.has_scripts %}<dt>Scripts</dt><dd>Contains executable or script files</dd>{% endif %}
+          </dl>
+          {% if r.state == "blocked" %}
+          <p class="problem-line">{% include "problem_icon.html" %}<span>{{ r.note }}</span></p>
+          {% if r.has_flags && !r.has_secret %}
+          <details class="cli-disclosure">
+            <summary>Stage manually from CLI</summary>
+            <span class="cli-disclosure-body"><code class="mono">mxtp skills propose {{ r.name }}</code></span>
+          </details>
+          {% endif %}
+          {% else if !r.note.is_empty() %}
+          <p class="drawer-note">{{ r.note }}</p>
+          {% if r.state == "pending" %}
+          <details class="cli-disclosure">
+            <summary>Stage now from CLI</summary>
+            <span class="cli-disclosure-body"><code class="mono">mxtp skills propose {{ r.name }}</code></span>
+          </details>
+          {% else if r.state == "tool" && r.proposal_id.is_empty() %}
+          <details class="cli-disclosure">
+            <summary>Stage copy from CLI</summary>
+            <span class="cli-disclosure-body"><code class="mono">mxtp skills propose {{ r.name }} --allow-tool</code></span>
+          </details>
+          {% endif %}
+          {% endif %}
+          {% if page.signed_in %}
+          <div class="row-actions">
+            {% if r.state == "ready" && !r.proposal_id.is_empty() %}
+            <form class="inline-form" method="post" action="/proposals/{{ r.proposal_id }}/approve" data-confirm="approve_proposal:{{ r.proposal_id }}">
+              <input type="hidden" name="csrf" value="{{ page.csrf }}">
+              <input type="hidden" name="back" value="/skills#outside">
+              <input type="hidden" name="grant" value="">
+              <button class="button-ink button-small" type="submit" aria-describedby="bring-why" aria-label="Import {{ r.name }} from {{ r.machine }}">Import</button>
+              <p class="marginalia warn-note" data-error hidden role="alert"></p>
+            </form>
+            <a class="link-cap" href="#skill-proposals">Review</a>
+            {% else if r.state == "tool" && !r.proposal_id.is_empty() %}
+            <form class="inline-form" method="post" action="/proposals/{{ r.proposal_id }}/approve" data-confirm="approve_proposal:{{ r.proposal_id }}">
+              <input type="hidden" name="csrf" value="{{ page.csrf }}">
+              <input type="hidden" name="back" value="/skills#outside">
+              <input type="hidden" name="grant" value="">
+              <button class="button-ink button-small" type="submit" aria-label="Copy {{ r.name }} from {{ r.machine }} into Mixtape">Copy into Mixtape</button>
+              <p class="marginalia warn-note" data-error hidden role="alert"></p>
+            </form>
+            {% else if r.state == "differs" && !r.proposal_id.is_empty() %}
+            <a class="button-ink button-small" href="#skill-proposals">Review proposal</a>
+            {% endif %}
+            <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+              <input type="hidden" name="csrf" value="{{ page.csrf }}">
+              <input type="hidden" name="key" value="{{ r.keep_key }}">
+              <button class="button-plain button-small" type="submit">Leave it outside</button>
+            </form>
+          </div>
+          {% else if page.can_sign_in && (r.state == "ready" || r.state == "pending" || r.state == "differs" || r.state == "tool") %}
+          <a class="link-cap" href="/signin?next=/skills%23outside">Sign in to import</a>
           {% endif %}
         </div>
       </details>
@@ -91,12 +181,26 @@
             <p class="drawer-desc"{% if !b.source_title.is_empty() %} title="{{ b.source_title }}"{% endif %}>{{ b.source }}</p>
             {% if !b.note.is_empty() %}<p class="drawer-note">{{ b.note }}</p>{% endif %}
             {% if !b.path.is_empty() %}<span class="mono muted">{{ crate::views::breakable(b.path)|safe }}</span>{% endif %}
-            {% if page.signed_in && b.state == "blocked" && !b.key.is_empty() %}
-            <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
-              <input type="hidden" name="csrf" value="{{ page.csrf }}">
-              <input type="hidden" name="key" value="{{ b.key }}">
-              <button class="button-plain button-small" type="submit">Leave it outside</button>
-            </form>
+            {% if page.signed_in && (b.state == "blocked" || b.state == "tool") && !b.key.is_empty() %}
+            <div class="row-actions">
+              {% if b.state == "tool" && b.can_copy %}
+              <form class="inline-form" method="post" action="/import/skill" data-confirm="import_tool_skill">
+                <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                <input type="hidden" name="key" value="{{ b.key }}">
+                <input type="hidden" name="allow_tool" value="1">
+                <input type="hidden" name="grant" value="">
+                <button class="button-ink button-small" type="submit" aria-label="Copy {{ b.name }} into Mixtape">Copy into Mixtape</button>
+                <p class="marginalia warn-note" data-error hidden role="alert"></p>
+              </form>
+              {% endif %}
+              <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{ page.csrf }}">
+                <input type="hidden" name="key" value="{{ b.key }}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
+            </div>
+            {% else if !page.signed_in && page.can_sign_in && b.state == "tool" && b.can_copy %}
+            <a class="link-cap" href="/signin?next=/skills%23built-in">Sign in to import</a>
             {% endif %}
           </div>
         </details>

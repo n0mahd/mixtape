@@ -64,7 +64,7 @@ outside Mixtape: call `list_review_items`, act on each item's `fix`, report, lis
 
 For terminal commands or scripts, after `mxtp login <hub-url>` once (`--json` to parse):
 
-    mxtp skills list --json
+    mxtp skills list --json                # also: mxtp skills outside|import|propose [--allow-tool]
     mxtp skills add ./my-skill            # or: mxtp skills add owner/repo --name pdf
     mxtp skills toggle pdf --agent codex --off    # or: mxtp skills machines pdf --off laptop
     mxtp hooks disable block-force-push   # pause/enable hooks without deleting

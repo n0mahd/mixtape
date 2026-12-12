@@ -51,6 +51,7 @@ pub mod release;
 pub mod report;
 pub mod scope;
 pub mod self_update;
+pub mod skill_return;
 pub mod sources;
 pub mod ssh;
 pub mod status;

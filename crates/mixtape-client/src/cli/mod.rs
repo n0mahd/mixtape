@@ -47,7 +47,11 @@ pub const USAGE: &str = "\
   mxtp skills toggle <name> --agent <agent|all> --on|--off [--project P]
   mxtp skills machines <name> [--project P] [--off M | --on M | --auto M | --reset] [--json]
   mxtp skills scope <name> --global | --projects a,b
-  mxtp skills import [name | --all]             bring skills found outside Mixtape in
+  mxtp skills outside [--machine M] [--json]    outside skills across hub and paired machines
+  mxtp skills import [name | --all] [--machine M] [--allow-tool] [--dry-run] [--json]
+                                                  bring skills found outside Mixtape in
+  mxtp skills propose [name | --all] [--allow-tool] [--dry-run] [--json]
+                                                  list or stage local outside skills as hub proposals
   mxtp skills updates [check | apply <name|--all> [--overwrite-conflicts]] [--json]
   mxtp skills remove <name> [--project P]
   mxtp instructions list [--json]
@@ -262,7 +266,12 @@ pub fn run(io: &mut dyn Io, noun: &str, raw: &[&str]) -> Result<ExitCode, String
         ("skills", "edit") => skills_edit(io, &a),
         ("skills", "toggle") => skills_toggle(io, &a),
         ("skills", "scope") => skills_scope(io, &a),
-        ("skills", "import") => import(io, &a, "skills"),
+        ("skills", "outside") => skills_outside(io, &a),
+        ("skills", "import") => skills_import(io, &a),
+        ("skills", "propose") => Err(
+            "`mxtp skills propose` runs locally against this paired machine's config (client.toml)."
+                .to_owned(),
+        ),
         ("skills", "updates") => skills_updates(io, &a),
         ("skills", "remove") => skills_remove(io, &a),
         ("instructions", "list" | "") => instructions_list(io, &a),
@@ -981,21 +990,128 @@ fn hooks_import(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
     change(io, a, "POST", "/api/admin/hooks/import", Some(&body))
 }
 
-/// `skills|memory import [name | --all]`.
-fn import(io: &mut dyn Io, a: &Args, what: &str) -> Result<ExitCode, String> {
-    a.only(&["--all"])?;
-    let body = match (a.word(1), a.flag("--all")) {
-        (Some(n), false) => json!({ "name": n }),
-        (None, true) => json!({}),
-        _ => return Err("name one to bring in, or --all".to_owned()),
+fn render_outside_skills(io: &mut dyn Io, v: &Value) {
+    let rows = arr(v, "skills");
+    if rows.is_empty() {
+        io.say("No outside skills found.");
+        return;
+    }
+    for s in rows {
+        let state = text(s, "state");
+        let tool = text(s, "tool_owner");
+        let tag = if is_true(s, "has_secret") {
+            "holds secret".to_owned()
+        } else if !tool.is_empty() {
+            if is_true(s, "importable") {
+                format!("Installed by {tool}; copy with --allow-tool")
+            } else {
+                format!("Installed by {tool}")
+            }
+        } else if is_true(s, "importable") {
+            "ready to import".to_owned()
+        } else {
+            let blocked = text(s, "blocked");
+            if !blocked.is_empty() {
+                format!("blocked: {blocked}")
+            } else if !state.is_empty() {
+                state.to_owned()
+            } else {
+                "waiting to upload".to_owned()
+            }
+        };
+        io.say(&format!(
+            "{}  ({})  {}  [{tag}]",
+            text(s, "name"),
+            text(s, "machine"),
+            text(s, "shown"),
+        ));
+    }
+}
+
+fn skills_outside(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
+    a.only(&["--machine"])?;
+    let path = match a.value("--machine") {
+        Some(m) => format!("/api/admin/skills/outside?machine={}", pct_encode(m)),
+        None => "/api/admin/skills/outside".to_owned(),
     };
-    change(
-        io,
-        a,
-        "POST",
-        &format!("/api/admin/{what}/import"),
-        Some(&body),
-    )
+    get_render(io, a, &path, render_outside_skills)
+}
+
+/// `skills import [name | --all] [--machine M] [--allow-tool] [--dry-run] [--json]`.
+fn skills_import(io: &mut dyn Io, a: &Args) -> Result<ExitCode, String> {
+    a.only(&["--all", "--allow-tool", "--dry-run", "--machine"])?;
+    let name = a.word(1);
+    let all = a.flag("--all");
+    if name.is_some() && all {
+        return Err("name one skill to import, or --all, not both".to_owned());
+    }
+    if name.is_none() && !all {
+        let path = match a.value("--machine") {
+            Some(m) => format!("/api/admin/skills/outside?machine={}", pct_encode(m)),
+            None => "/api/admin/skills/outside".to_owned(),
+        };
+        return get_render(io, a, &path, render_outside_skills);
+    }
+    let mut body = json!({});
+    if let Some(n) = name {
+        body["name"] = json!(n);
+    }
+    if a.flag("--allow-tool") {
+        body["allow_tool"] = json!(true);
+    }
+    if a.flag("--dry-run") {
+        body["dry_run"] = json!(true);
+    }
+    if let Some(m) = a.value("--machine") {
+        body["machine"] = json!(m);
+    }
+    let v = io.call("POST", "/api/admin/skills/import", Some(&body))?;
+    if a.json() {
+        io.say(&serde_json::to_string_pretty(&v).unwrap_or_default());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if is_true(&v, "dry_run") {
+        let items = arr(&v, "would_import");
+        if items.is_empty() {
+            io.say("Nothing would be imported.");
+        } else {
+            for item in items {
+                io.say(&format!(
+                    "Would import {} ({})",
+                    text(item, "name"),
+                    text(item, "machine")
+                ));
+            }
+        }
+        for skip in arr(&v, "skipped") {
+            io.say(&format!(
+                "Skipped {}: {}",
+                text(skip, "name"),
+                text(skip, "reason")
+            ));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let imported = arr(&v, "imported");
+    for item in imported {
+        io.say(&format!(
+            "Imported {} ({}).",
+            text(item, "name"),
+            text(item, "machine")
+        ));
+    }
+    for skip in arr(&v, "skipped") {
+        io.say(&format!(
+            "Skipped {}: {}",
+            text(skip, "name"),
+            text(skip, "reason")
+        ));
+    }
+    if imported.is_empty() && !is_true(&v, "committed") {
+        io.say("No outside skills were imported.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    done(io, a, &v, "Saved.")
 }
 
 // ---------------------------------------------------------------- instructions and memory
@@ -2046,11 +2162,39 @@ mod tests {
             ),
             (
                 "skills",
+                vec!["outside", "--machine", "laptop"],
+                vec![],
+                "GET",
+                "/api/admin/skills/outside?machine=laptop",
+                None,
+            ),
+            (
+                "skills",
                 vec!["import", "--all"],
                 vec![],
                 "POST",
                 "/api/admin/skills/import",
                 Some(json!({})),
+            ),
+            (
+                "skills",
+                vec![
+                    "import",
+                    "omarchy-theme",
+                    "--machine",
+                    "laptop",
+                    "--allow-tool",
+                    "--dry-run",
+                ],
+                vec![],
+                "POST",
+                "/api/admin/skills/import",
+                Some(json!({
+                    "name": "omarchy-theme",
+                    "machine": "laptop",
+                    "allow_tool": true,
+                    "dry_run": true
+                })),
             ),
             (
                 "memory",
