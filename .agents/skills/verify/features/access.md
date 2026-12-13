@@ -5,7 +5,7 @@
 - `POST /auth/confirm/start` (single-use sensitive-action grant; reuses active verification window unless locked/expired/Always ask — `app_signin:*` always requires a fresh tap; decision 0038)
 - `POST /auth/confirm/finish`
 - `POST /settings/signout-everywhere`
-- `POST /settings/passkey-window` (configure sensitive-action passkey verification window: Always ask, 1h, 8h, 24h, 7d)
+- `POST /settings/passkey-window` (configure sensitive-action passkey verification window: `Always ask`, `1 hour`, `8 hours`, `24 hours`, `7 days`)
 - `POST /settings/passkey-lock` (immediately lock sensitive-action verification across browser & Desktop)
 - `GET /setup/{token}`
 - `POST /auth/enrol/start`
@@ -56,7 +56,7 @@
   nothing.
 - Read-only hub (no `public_url`): no sign-in control, no pencils; `/signin`, `/settings`
   and the edit routes are 404.
-- Settings: `#appearance` (phone Appearance switcher + PWA Install app), **Sync & updates** (`#sync-and-updates`, background sync pause/resume, push project repos toggle, skill auto-update default; the pre-0108 "Send on save" switch is retired), passkey list (name, added, by, last used), add a passkey (another authenticator), remove one (not the last: no button, plus a nudge to add a second; removing a passkey ends its sessions, calls `lock_verification()`, and revokes background sync delegation), sensitive-action verification window (`Always ask` / `1h` / `8h` / `24h` default / `7d`; shortening applies immediately, lengthening needs `settings:passkey-window` grant) & **Lock now** / **Sign out all**, **Connected apps** (`#connected-apps`, Remote MCP OAuth 2.1 clients with 1-click revoke via `POST` `/settings/connected-apps/{id}/revoke`), Cookies/Subagents/Artifacts feature switches, `#gateway-log` (**Gateway use**), and CLI tokens.
+- Settings (in page order): `#appearance` (**App**, phone Appearance switcher + PWA Install app), **Sync & updates** (`#sync-and-updates`, background sync pause/resume, push project repos toggle, skill auto-update default; the pre-0108 "Send on save" switch is retired), **Passkeys** (`#passkeys`: name, added, by, last used; add a passkey; remove one — not the last: no button, plus a nudge to add a second; removing a passkey ends its sessions, calls `lock_verification()`, and revokes background sync delegation; sensitive-action verification window `Always ask` / `1 hour` / `8 hours` / `24 hours` default / `7 days` — shortening applies immediately, lengthening needs `settings:passkey-window` grant; **Lock now** / **Sign out all**), **CLI tokens** (`#cli-tokens`), **Connected apps (Remote MCP)** (`#connected-apps`, Remote MCP OAuth 2.1 clients with 1-click revoke via `POST` `/settings/connected-apps/{id}/revoke`), **Dreaming** (`#dreaming`, T-107b: master `role="switch"` with `data-confirm="dream_config"` on enable and 1-click disable, 3-way `Off`/`Suggest`/`On` segmented radios for Memory/Instructions/Skills with progressive-enhancement autosave, `[data-dream-all-off]` pause notice, schedule/session-threshold/machine/agent selectors with `(installed)`/`(not installed)` annotations loaded via `s.machine_facts()` rather than `s.snapshot()`, explicit **Save**, and recent run history; CLI/API parity via `GET`/`PATCH` `/api/admin/dream` and `mxtp dream configure`, see `memory.md`), **Subagents** (`#subagents`), **Cookies** (`#browser-signins`), **Artifacts** (`#artifacts`), and **Gateway use** (`#gateway-log`).
 - Desktop & iOS app auth: `passkey.js` detects both `MixtapeDesktop/` and `MixtapeIOS/` user agents. Newer builds injecting `window.__MIXTAPE_NATIVE_PASSKEY__` complete passkey sign-in, enrolment, and confirmations natively in-app (with an in-Settings `[data-desktop-passkey]` prompt/status/upgrade row). Without a local native passkey, Sign in uses the 6-digit browser hand-off (`/auth/app/start` → `/auth/app/approve/{id}`, 5-min TTL, single-use, always requiring a fresh tap), while `form[data-confirm]` actions either receive an immediate grant during the shared verification window or use the inline `/auth/app/confirm/*` 6-digit hand-off.
 - CLI tokens: create in Settings (shown once as `mxtp login <hub>` and the token beside it, each with a Copy button; the token is pasted at the hidden prompt, never put on a command line) or on host via `mxtp hub token <name>` + `mxtp login <hub-url> [token]`; listed after reload without the secret, works on `/api/admin/machines`, inline `<details>` **Revoke** → **Confirm revoke `<name>`** → `401`; a blank name is refused with a reason. Sessions persist across hub restarts in `<state>/sessions.json` (mode `0600`).
 
@@ -90,9 +90,9 @@ Preconditions:
 - a CLI token is shown once, works, and stops working when revoked
 - the desktop app signs in with a code the browser approves with a tap
 
-`e2e/journeys/security/enrolment.spec.mjs`: a closed first run points to `mxtp hub setup`,
+`e2e/journeys/security/enrolment.spec.mjs`: a closed first run (including clock-advanced expiry) points to `mxtp hub setup`,
 and its link works. `e2e/journeys/access/readonly.spec.mjs`: a read-only hub shows everything
-and offers no way to change it.
+and offers no way to change it. `e2e/journeys/catalog/dream.spec.mjs`: Settings → Dreaming 3-way scopes autosave, persistence across reload, all-3-Off notice, and 1-click disable. `e2e/journeys/cookies/cookies.spec.mjs`: exercises `#passkey-lock` (**Lock now**).
 
 ## Evidence
 Screenshots of each state (first run, closed, setup link, cancelled prompt, settings with
@@ -101,10 +101,11 @@ credential counts; HTTP status of the CLI token before and after revoking; 403 b
 
 ## Gaps
 - Removing the last passkey through the UI is impossible by design (no button); the
-  server's "That's your only passkey" refusal isn't driven.
-- Browser E2E journeys do not yet drive `POST /settings/passkey-window`, `POST /settings/passkey-lock`, `POST /auth/app/confirm/start`, standalone `Access::PasskeyOnly` browser flows, or `429` auth rate limits (all covered in Rust tests `passkey_only_tests.rs`, `edit/tests/confirm.rs`, and `edit/tests/local_http.rs`); first-run expiry while open can use `restartHubWithClock` / `advanceClock` in `e2e/lib/security.mjs`.
+  server's `"That's your only passkey, so it stays."` refusal isn't driven in Playwright.
+- Browser E2E journeys do not yet drive `POST /settings/passkey-window`, `POST /auth/app/confirm/start`, standalone `Access::PasskeyOnly` browser flows, `429` auth rate limits, or Remote MCP OAuth `/oauth/authorize` + Connected apps revoke (all covered in Rust tests `passkey_only_tests.rs`, `edit/tests/confirm.rs`, `edit/tests/local_http.rs`, and `tests/suite/mcp_oauth.rs`).
 
 ## Gotchas
+- On `#dreaming`, changing a scope radio posts JSON to `/settings/dream`; if the verification window is locked, expired, or set to `Always ask`, the `403` answer falls back to `form.requestSubmit()` so `passkey.js` runs `dream_config` confirmation. Turning Dreaming **Off** is always 1-click without passkey re-verification.
 - When the verification window is locked, expired, or set to `Always ask`, adding a passkey is two ceremonies (confirm with an enrolled passkey, then register the new one); within an active verification window `/auth/confirm/start` returns `{ grant }` immediately. Chrome won't choose between two virtual authenticators, so `swapAuthenticator` swaps devices at `/auth/enrol/start`.
 - A credential copied into a second authenticator keeps its own signature counter; sync the counter back after using it (as a synced passkey does), or the hub refuses the older count as a clone.
 - "Sign out" also matches Settings' "Sign out all": use `exact: true`.

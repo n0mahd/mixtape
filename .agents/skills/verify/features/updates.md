@@ -83,7 +83,7 @@ Driven by HTTP tests through the router against a stand-in GitHub API with real 
 ## Evidence
 Commits in the owning repo, the lock file at `HEAD`, and the stand-in's request log. In
 the browser journeys: no request before the check, one tree listing per check, no
-refused proxy target, `check.sh` still 100755, Knowledge's remote at the update, the
+refused proxy target outside the expected `raw.githubusercontent.com` → `api.github.com` fallback, `check.sh` still 100755, Knowledge's remote at the update, the
 global `.skill-lock.json` updated atomically on disk, and shop's `computedHash` matching.
 
 `e2e/journeys/distribute/background-sync.spec.mjs`:
@@ -100,11 +100,11 @@ global `.skill-lock.json` updated atomically on disk, and shop's `computedHash` 
 tracked skills: three clean, one merged, two clashing on the owner's edited line, one
 gaining a 0755 script; acme/extras for Add from GitHub):
 - a check sorts the day's updates (clean, "you edited it")
-- Update all: `"4 ready to apply · 2 with conflicts (opt-in) · 1 flagged for review (skipped)."` — conflict rows enabled & unticked by default (with **Select conflicts**, selective overwrite, and 1-click **Overwrite all conflicts (N)**); flagged rows disabled with **Review** links; the first
+- Update all: `"4 ready to apply · 2 with conflicts (opt-in) · 1 flagged for review (skipped)."` — conflict rows enabled & unticked by default (with **Select conflicts** and selective overwrite when applicable rows also exist; 1-click **Overwrite all conflicts (N)** renders in conflicts-only mode when `applicable == 0`); flagged rows disabled with **Review** links; the first
   applicable row unticked; one commit holding exactly the other three; their lock
   records at the new tree, every skipped skill's file and record untouched
 - a preview whose skill is changed and committed by hand before **Update** is refused in
-  place ("changed since the preview … nothing changed"): no commit, the hand edit kept, a
+  place (`"The skill or its source changed since the preview. Open it again; nothing was updated."` / `"The skill changed since the preview. Open it again."`): no commit, the hand edit kept, a
   clean tree, the lock untouched
 - a clash shows both sides (`-alpha (mine)` / `+alpha (theirs)`, one line each) with
   neither choice made; **Keep my edits** commits nothing, keeps the file and records the
@@ -122,5 +122,5 @@ gaining a 0755 script; acme/extras for Add from GitHub):
 ## Gotchas
 - Keep-my-edits / merged global skills advance their tree hash in `.skill-lock.json` on
   disk so subsequent checks report `"Current, with your edits"` instead of looping on the
-  same upstream commit; if the global lock file is missing or symlinked, updates refuse or
-  leave it unchanged rather than following a symlink.
+  same upstream commit; a missing global lock file is created fresh as a v3 lock on write,
+  while a symlinked global lock file is refused on write and left untouched with a warning.

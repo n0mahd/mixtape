@@ -20,6 +20,7 @@ const DOCTOR_SCREENS = [
   "/skills",
   "/instructions",
   "/memory",
+  "/proposals",
   "/hooks",
   "/mcp",
   "/mcp/activity",

@@ -11,6 +11,7 @@ This feature has no hub routes of its own; it drives Send and the client API.
 
 - `GET /`
 - `GET /settings`
+- `POST /send/review`
 - `GET /send/review/{id}`
 - `POST /send/start`
 - `POST /send/finish`
@@ -33,6 +34,7 @@ This feature has no hub routes of its own; it drives Send and the client API.
 - A project checkout (`~/Projects/shop`, cloned from its remote) gets its own `stock` skill
   in every harness run inside it.
 - Offline MCP config probes (`e2e/lib/mcp-probe.mjs`) verify Claude Code plugin MCP, Codex TOML `# mixtape:` markers (surviving `codex mcp add`), Pi `mcp.json`, and Antigravity `mcp_config.json`; unified gateway mode (`mxtp mcp-proxy`) also wires Codex, Antigravity, and T3 Code.
+- **T3 Code isolated Antigravity profiles (T-113)**: `mixtape-fs::harness::t3_antigravity_config_dirs` discovers up to 32 sorted symlink-free `~/.t3/userdata/providers/antigravity/<64-hex>/config/` dirs (marking Antigravity present even on T3-only installs without `~/.gemini/config`). `mxtp` reconciles per-profile `AGENTS.md` (honoring `global-off`, never creating root `<hash>/AGENTS.md`), `hooks.json` (`0600` on creation, preserving user hooks via `Keeper`), and existing regular `mcp_config.json` (leaving absent ones untouched for T3 to symlink), guarded by `apply::verify_t3_antigravity_target` so private T3 state (`antigravity-acp/`, `usage-home/`, `t3-runtime-modes.json`, `config/config.json`, `config/projects/`) is never touched. Covered by `crates/mixtape-client/tests/suite/t3_antigravity.rs`.
 
 ## How to get to it (user POV)
 
@@ -80,7 +82,7 @@ fresh git folder outside the repo and the real HOME.
 | Amp | skills; switch via `amp permissions test skill` | `amp skill list --json`, `amp permissions test skill --json --name <skill>` (dummy `AMP_API_KEY`) |
 | Muse | skills with `activation`, `~/.config/muse/AGENTS.md` | `muse skills list --json`; `muse exec --provider echo --json hi` then the session's `session.jsonl` `<rules-file …>` |
 | Grok Build | skills with `disabled`, `.grok/AGENTS.md` (and `.claude/CLAUDE.md`), the `no-rm` hook via Claude's settings, subagent `reviewer` | `grok inspect --json` |
-| Antigravity | skills | `agy acp` JSON-RPC `initialize`, `authenticate` (`gemini-api-key`, dummy key), `session/new`; `available_commands_update` |
+| Antigravity | skills (standalone `~/.gemini/config` + T3 isolated `<64-hex>/config` profiles tested in `t3_antigravity.rs`) | `agy acp` JSON-RPC `initialize`, `authenticate` (`gemini-api-key`, dummy key), `session/new`; `available_commands_update` |
 | Gemini CLI | skills with `[Disabled]` | `gemini skills list` (`GEMINI_CLI_TRUST_WORKSPACE=true` for a project run) |
 | Copilot CLI | skills with `enabled`, `~/.copilot/copilot-instructions.md` | `copilot skill list --json`, `copilot instruction list` |
 | Cursor, Kiro | nothing: recorded as a gap | `cursor-agent` has no offline listing; `kiro-cli` lists only after a sign-in |
@@ -98,6 +100,7 @@ fresh git folder outside the repo and the real HOME.
 ## Gaps
 
 - Codex (`.codex/agents/*.toml`) and OpenCode (`.config/opencode/agents/*.md`) subagents are rendered by `mxtp` and tested in Rust (`tests/suite/commands.rs`), but `e2e/lib/harnesses.mjs` currently still returns `agents: null` for Codex and OpenCode.
+- T3 Code isolated Antigravity profiles (`T-113`) are verified in `crates/mixtape-client/tests/suite/t3_antigravity.rs`, not yet in `e2e/journeys/harnesses/harnesses.spec.mjs`.
 
 - Instruction files: OpenCode, Amp, Antigravity and Gemini CLI have no offline way to say
   which they loaded. Codex shows the text, not the path.

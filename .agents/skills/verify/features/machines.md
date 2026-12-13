@@ -42,9 +42,9 @@ workstation CLI (decisions 0019, 0031).
   is removed); stopped part way after pairing (Ctrl-C, a hang-up), it starts an earlier timer or
   agent again and says so (or that it couldn't), and names a plist that would start mxtp
   at the next login; without a terminal (SSH, the journeys) it applies
-  as before. The hub's address and each build's SHA-256 are filled in;
-  `/install/mxtp-linux-<arch>` (GET) serves `<state>/dist/mxtp-linux-<arch>`; no build
-  yet → "No mxtp builds on this hub yet."; other names 404. Paired machines
+  as before. The hub's address and each build's SHA-256 are filled in (when `<state>/dist/`
+  has no builds, `GET /install` returns a `200 text/x-shellscript` that prints `"No mxtp builds on this hub yet."` and exits `1`);
+  `/install/mxtp-{linux,macos}-{x86_64,aarch64}` (`GET /install/{name}`) serves `<state>/dist/<name>`, returning `404` when missing or for unknown names. Paired machines
   download the same file to self-update, only when its SHA-256 is the one an owner-signed
   update names (see mxtp.md).
   Beside the timer it writes `~/.config/systemd/user/mxtp-wake.service` (the file as in
@@ -59,7 +59,7 @@ workstation CLI (decisions 0019, 0031).
   the login shell), then a check with the hub that a new client paired; bad addresses never
   reach ssh. The old `/machines/pair/ssh` route is gone (404) and `mxtp hub add-machine`
   only says where the command went.
-- **CLI**: Settings → CLI tokens (shown once; revocable) or `mxtp hub token <name>`;
+- **CLI**: Settings → CLI tokens (requires a fresh passkey confirmation grant `CONFIRM_CREATE_TOKEN`, shown once, revocable) or `mxtp hub token <name>`;
   `mxtp login` (`mxtp auth <hub> <token>` deprecated), `mxtp machines [list|track|remove|add]`,
   `mxtp pair-code`, `mxtp hub pair-code`, `mxtp hub pair-local`.
 

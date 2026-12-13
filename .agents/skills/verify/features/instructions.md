@@ -6,6 +6,10 @@
 - `GET /instructions/{scope}/{file}/edit`
 - `POST /instructions/{scope}/{file}/edit`
 - `POST /instructions/{scope}/{file}/agents`
+- `GET /api/admin/instructions`
+- `POST /api/admin/instructions/claude-mode`
+- `GET /api/admin/instructions/{scope}`
+- `PUT /api/admin/instructions/{scope}`
 - `POST /api/admin/instructions/{scope}/{file}/agents`
 - `GET /api/admin/instructions/outside`
 - `POST /api/admin/instructions/import`
@@ -24,8 +28,9 @@
   (`POST /flags/dismiss`, `POST /flags/restore` in `security.md`). Clean ones show nothing.
 - List: Global section (`~/Knowledge/AGENTS.md`, compact byte size readout with exact
   bytes/lines tooltip and amber warn emphasis at `>= 16 KB` / Codex's `32 KB` cap,
-  marks for agents reading it, expandable row drawer with per-agent toggle switches and
-  per-agent **Ignore** button, and once the hub's machine has applied every update a
+  marks for agents reading it, expandable row drawer with per-agent toggle switches (the
+  per-agent **Ignore** button renders only on **Project** instruction files; Global uses
+  the toggle switch itself via `global-off`), and once the hub's machine has applied every update a
   "Not read by <agents>" flag for installed agents that aren't opted out or bridged);
   supports `?scope=all` (Global + all projects) as well as Global or a single project
   ("This project" first with the repo's `AGENTS.md` / `CLAUDE.md` / `CLAUDE.local.md` /
@@ -46,7 +51,9 @@
   `mxtp instructions outside [--machine M] [--json]`,
   `mxtp instructions import [agent|key|--all] [--machine M] [--dry-run] [--json]`, and
   `mxtp instructions propose [agent|key|--all] [--dry-run] [--json]`.
-- **Universal outside instruction discovery & merge** (`#instruction-proposals`, `#outside`, `POST /import/instructions`, `POST /import/keep`): paired machines report zero-secret bounded home instruction metadata (`HarnessReport::instructions_outside`) and `mxtp run` automatically stages clean, non-kept files via `instruction_return` (`instructions-returned.json` ledger, up to 10/pass) as `Kind::Instruction` proposals. `#instruction-proposals` shows preview, risk flags, `Already in Global` badge, **Merge into Global** (`POST /proposals/{id}/approve`), and **Decline** (`POST /proposals/{id}/decline`). `#outside` surfaces hub-local own files (`use-global`) and paired remote files with calm machine pills, 1-click **Merge into Global**, **Import all** (rendered when `importable > 1 || (importable > 0 && !remote_own.is_empty())`; local + clean waiting remote proposals in one atomic commit), machine-qualified **Leave it outside** on remote rows (`instruction:<machine>:<shown>` so hub-local keeps never cross-hide remote files), collapsible CLI disclosure (`mxtp instructions propose <agent>`), and **Sign in to import** when signed out. Built-in MCP exposes `list_instructions`, `read_instruction`, `upsert_instruction`, `mixtape://instructions/global`, plus `list_review_items` / `bring_in` for clean local `instruction:<agent>` items and clean non-flagged `Kind::Instruction` proposals.
+- **Universal outside instruction discovery & merge** (`#instruction-proposals`, `#outside`, `POST /import/instructions`, `POST /import/keep`): paired machines report zero-secret bounded home instruction metadata (`HarnessReport::instructions_outside`) and `mxtp run` automatically stages clean, non-kept files via `instruction_return` (`instructions-returned.json` ledger, up to 10/pass) as `Kind::Instruction` proposals. `#instruction-proposals` shows preview, risk flags, `Already in Global` badge, **Merge into Global** (`POST /proposals/{id}/approve`), and **Decline** (`POST /proposals/{id}/decline`). `#outside` surfaces hub-local own files (`use-global`) and paired remote files with calm machine pills, 1-click **Merge into Global**, **Import all** (rendered when `importable > 1 || (importable > 0 && !remote_own.is_empty())`; local + clean waiting remote proposals in one atomic commit), machine-qualified **Leave it outside** on remote rows (`instruction:<machine>:<shown>` so hub-local keeps never cross-hide remote files), collapsible CLI disclosure (`mxtp instructions propose <agent>`), and **Sign in to import** when signed out. Built-in MCP exposes `list_instructions`, `read_instruction`, `upsert_instruction`, `propose_edit` (`target: "instruction"`, `scope: "global"|<project>`, `file: "AGENTS.md"|"CLAUDE.md"` — stages `Kind::Edit` proposals with unified diffs and per-file `edit_base` conflict checks on `/proposals`, not `/instructions#instruction-proposals`, with agent self-approval refused), `mixtape://instructions/global` (and embeds bounded Global `AGENTS.md` up to `7 KiB` in `initialize` `instructions`), plus `list_review_items` / `bring_in` for clean local `instruction:<agent>` items and clean non-flagged `Kind::Instruction` proposals.
+- **Dreaming `Instructions` scope (T-107b)**: **Settings → Dreaming** (`mixtape/dream.toml` `scopes.instructions`: `Off` / `Suggest` / `On`) governs built-in `$dream` Phase 4 instruction pruning & lightening (`Suggest` → `propose_edit`, `On` → `upsert_instruction`, `Off` → excluded from headless MCP permissions).
+- **T3 Code isolated Antigravity profiles (T-113)**: `mxtp` reconciles symlink-free `~/.t3/userdata/providers/antigravity/<64-hex>/config/AGENTS.md` (up to 32 profiles, honoring `[instructions] global-off`, preserving user-authored files, skipping symlinks to `~/.gemini/config/AGENTS.md`, and never creating root `<hash>/AGENTS.md`); `outside_instructions::scan` and `/api/admin/instructions/outside` also surface non-managed profile files.
 - Edit and Save: tracked git files (`Global AGENTS.md`, project `AGENTS.md` / `CLAUDE.md`) commit in one commit (`Edit global AGENTS.md in Mixtape` / `Edit shop AGENTS.md in Mixtape`); global saves send via background sync. `CLAUDE.local.md` and `GEMINI.md` are view-only (`GEMINI.md` is listed and bridgeable but excluded from `edit`, `to-global`, and `create`).
 - Changes, each confirmed on its own page (`GET …/{action}`) and made as one change (`POST …/{action}`): `use-global` (an agent's own home file's text goes into Global and the agent reads Global), `to-agents` (a project's CLAUDE.md becomes or merges into its AGENTS.md, cleanly unlinking an active Mixtape `AGENTS.md` bridge and pruning stale `CLAUDE.md` bridge rules), `to-global` (move a project file's text into Global), `from-global` (copy Global into this project), `create` (with Edit/Preview tabs; `CLAUDE.local.md` goes to `.git/info/exclude`). Unknown actions are 404; no file is read before the session is checked.
 - Claude's option (`POST /instructions/claude-agents-md`): Claude Code reads AGENTS.md, stored as `[instructions] claude-reads-agents-md` in `placements.toml` for every machine (surfaced under **More settings** on Global, All, and Project list views when Claude Code is present, plus project `AGENTS.md`/`CLAUDE.md` detail asides); turning it on autosaves and ships via background sync while Live.
@@ -54,7 +61,7 @@
 ## How to get to it (user POV)
 - Rail **Instructions** → filter/scope (`All`, Global, or project) → **More settings** (Claude Code option), `#instruction-proposals`, `#outside`, or a row → per-agent switches / **Ignore** → detail page (**Copy raw markdown**, pencil → **Save**).
 - Terminal: `mxtp instructions list|show|set|agents|claude-mode|claude-reads-agents-md|outside|import|propose` (`import` with no args lists outside files).
-- Built-in MCP: `list_instructions`, `read_instruction`, `upsert_instruction`, resource `mixtape://instructions/global`, and `list_review_items` / `bring_in`.
+- Built-in MCP: `list_instructions`, `read_instruction`, `upsert_instruction`, `propose_edit` (`target: "instruction"`), resource `mixtape://instructions/global`, and `list_review_items` / `bring_in`.
 
 ## Driving it with control-mixtape
 
@@ -98,3 +105,4 @@ the hub's own Codex file left for mxtp.
 - Containment is checked on the whole text: a file with one new line is appended in full.
   Confirmations name an agent's file by path (`~/.codex/AGENTS.md's text …`).
 - `instructions.spec.mjs` runs in its own isolated `tag: "instructions"` world and seeds `~/.claude` and `~/.codex` on the hub for the serial tests in that file.
+- Known hub-side read asymmetry on T3-only Antigravity installs: `instructions_manage::read_facts_for` / `views::instructions::own_rows` inspect `~/.gemini/config/AGENTS.md` rather than `t3_antigravity_config_dirs`, whereas `outside_instructions::scan`, `/api/admin/instructions/outside`, `POST /import/instructions`, and `list_review_items` do scan T3 isolated profiles.

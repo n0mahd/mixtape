@@ -55,7 +55,7 @@ Preconditions:
 
 - Isolated world launched (`.agents/skills/verify/bin/control-mixtape launch --run-id place-check`) and `.agents/skills/verify/bin/control-mixtape doctor --run-id place-check` passed.
 
-- **Toggle a skill switch optimistically.** Run `.agents/skills/verify/bin/control-mixtape browser --run-id place-check goto /skills`, toggle a row's switch (`click --role switch --nth 0`), reload `/skills` (`goto /skills`), and confirm the new switch state persists and `git --run-id place-check knowledge -- log -1 --stat` shows `mixtape/placements.toml`.
+- **Toggle a skill switch optimistically.** Seed at least one hub agent marker dir so per-agent and row switches render (`mkdir -p target/verify/place-check/world/home/.claude target/verify/place-check/world/home/.codex`, waiting ~2.5 s for the store snapshot watcher), then run `.agents/skills/verify/bin/control-mixtape browser --run-id place-check goto /skills`, toggle a row's switch (`click --role switch --nth 0`), reload `/skills` (`goto /skills`), and confirm the new switch state persists and `git --run-id place-check knowledge -- log -1 --stat` shows `mixtape/placements.toml`.
 - **Pair two machines & test T-106 per-machine controls.** Pair `laptop` and `mini` (`pair --run-id place-check laptop`, `pair --run-id place-check mini`), open `/skills/private/deploy?open=machines#machines`, click `--role switch --name "Use deploy on mini"`, confirm `mixtape/placements.toml` records `machines-off = ["mini"]`, run `mxtp --run-id place-check mini -- run`, and capture desktop/phone PNGs in Light & Dark (`horizontalOverflow: false`, `errors: []`).
 
 ## Journeys
@@ -96,7 +96,7 @@ second project, notes):
 
 ## Gaps
 - Browser journeys drive the skill page's switches, `details#machines`, the list row's all-agents switch, a
-  drawer's per-agent switch, Use in… (global skill), and `All off` (`perf/big-store.spec.mjs`). Not driven in a browser (HTTP/unit tests in `crates/mixtape-web/tests/suite/placement.rs`, `library.rs`, and `admin_api.rs`): locked switches (needs OpenCode on the hub), Only these projects on a project's own skill, project-skill `project_claude_gap` unlinked/blocked UX, project-skill `machines-off` enforcement, `mxtp skills machines` CLI/API, and an unreadable placements.toml. Built-in MCP `set_skill_placement` does not yet write `machines_off`/`machines_on`.
+  drawer's per-agent switch, Use in… (global skill), and `All off` (`perf/big-store.spec.mjs`). Not driven in a browser (HTTP/unit tests in `crates/mixtape-web/tests/suite/placement.rs`, `library.rs`, and inline tests in `crates/mixtape-web/src/admin_api.rs`): locked switches (e.g. Grok on a project skill — OpenCode now has native home switch-off and locks only at project scope), Only these projects on a project's own skill, project-skill `project_claude_gap` unlinked/blocked UX, project-skill `machines-off` enforcement, `mxtp skills machines` CLI/API, and an unreadable placements.toml. Built-in MCP `set_skill_placement` does not yet write `machines_off`/`machines_on`.
 
 ## Gotchas
 - The solver usually needs no switch in the home folders (an off agent just gets no link);

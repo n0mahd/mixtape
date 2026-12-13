@@ -48,7 +48,7 @@ For non-Hub visual gates (all equally mandatory before marking a PR Ready or mer
 - Mobile top bar + collapsible left drawer (`<= 720px`, PR #81): collapsed by default on narrow
   viewports, full labels and theme switch inside the drawer when opened (plus Settings' phone-only `.segmented` Appearance switcher).
 - The System / Light / Dark switch: uses CSS `light-dark()` tokens alongside paired `@media (prefers-color-scheme: dark)` + `:root[data-theme="dark"]` overrides for `--ground` and `--*-shadow` tokens; each press sets `data-theme` on `<html>` (System removes it) and `aria-pressed`, the ground really changes (`#F5F2EB` ↔ `#0D0C10`), and the choice survives a reload and other pages (`localStorage` `mixtape.theme`). Dark picked and a dark device give identical colour tokens.
-- Structure: the Tactile Studio design's fixed points (204px brushed-plate left side banner with persistent cassette mark + `Alfa Slab One` wordmark, 3px five-colour top trim, 8 spectral nav stripe tokens `--stripe-{board,skills,instructions,memory,hooks,mcp,subagents,cookies}`, warm paper `#F5F2EB` / dark `#0D0C10` ground, `24px` uppercase `Alfa Slab One` mastheads / `24px` calm `Inter` `h1.detail-title`, beveled `linear-gradient` hardware-key buttons, 8px sheets, pill switches, segmented filters, red `!`) as computed styles at 1280px, plus zero machine-identity leaks.
+- Structure: the Tactile Studio design's fixed points (204px brushed-plate left side banner with persistent cassette mark + `Alfa Slab One` wordmark, 3px five-colour top trim, 8 spectral nav stripe tokens `--stripe-{board,skills,instructions,memory,hooks,mcp,subagents,cookies}`, warm paper `#F5F2EB` / dark `#0D0C10` ground, `24px` uppercase `Alfa Slab One` mastheads / `24px` calm `Inter` `h1.detail-title`, beveled `linear-gradient` hardware-key buttons, 8px sheets, pill switches, segmented filters, red `!`) as computed styles at 1280px (`structure.spec.mjs` samples `.nav .stripe-skills`, `.tile .stripe-bar`, and `.title-stripe`, while `theme.spec.mjs` compares all `:root` `--*` tokens for dark-picked vs dark-device parity), plus zero machine-identity leaks.
 
 ## How to get to it (user POV)
 The 204px left side banner (desktop) or collapsible left drawer opened from the mobile top bar (phone) for each section; Add a machine on Machines; `/signin` signed out; the setup link the hub prints; any unmatched browser URL for styled 404.
@@ -62,15 +62,16 @@ The 204px left side banner (desktop) or collapsible left drawer opened from the 
 ## Evidence
 - Pixels: `toHaveScreenshot` with `maxDiffPixelRatio: 0` (`e2e/playwright.config.mjs`). Exact comparison is stable over repeated runs with 4 workers.
 - Words: each screen's text in light (`<screen>.txt`, port and dates normalised, masked parts as `[masked]`), so any wording change fails with the exact line in the diff.
-Baselines live in `e2e/baselines/{desktop,phone}/journeys/visual/screens.spec.mjs/*.png` (75 active files per project; desktop currently also has 4 orphaned `rail-collapsed-*.png` files to clean up in a product/e2e PR). A failing comparison attaches expected, actual and diff to the report.
+Baselines live in `e2e/baselines/{desktop,phone}/journeys/visual/screens.spec.mjs/` (`75` active files per project = `54` `.png` + `21` `.txt`; `desktop` currently also has 4 orphaned `rail-collapsed-*.png` files = `79` total to clean up in a product/e2e PR). A failing comparison attaches expected, actual and diff to the report.
 
 ## Gaps
 - Real devices and Safari/Firefox rendering: Chromium only.
 - Hover states aren't captured.
 - Baselines are taken in the device's scheme (System); Light and Dark picked by hand are checked by `theme.spec.mjs` through tokens and the ground colour, not pixels.
-- Newer Hub UI screens (`/board`, styled `not_found.html` 404, `/artifacts`, `/cookies`, `/_desktop/this-machine`, `/oauth/authorize`, `/memory#dreaming`) are not yet in `SCREENS` / `e2e/baselines/` (note: if `/board` is added to `SCREENS`, `board.html`'s uppercase `<h2 class="board-sec-label">` will need handling in `structure.spec.mjs`).
+- Newer Hub UI screens (`/board`, `/proposals`, styled `not_found.html` 404, `/artifacts`, `/cookies`, `/_desktop/this-machine`, `/oauth/authorize`, `/memory#dreaming`) are not yet in `SCREENS` / `e2e/baselines/` (note: if `/board` is added to `SCREENS`, `board.html`'s uppercase `<h2 class="board-sec-label">` will need handling in `structure.spec.mjs`).
 
 ## Gotchas
+- `--stripe-board` and `--stripe-mcp` currently both alias `var(--brand-5)` (`#3EC6E0`) in `mixtape.css`.
 - Don't use `toHaveScreenshot({ stylePath })`: Playwright injects it as an inline `<style>`, the hub's CSP blocks it, and the owner fixture fails on the CSP violation. `animations: "disabled"` in the config already stops transitions, and masks work.
 - Masked per run: dates on Settings (`.row-desc.mono`), `[data-endpoint-url]` on `/mcp`, pairing values (`[data-pair-hub]`, `[data-pair-code]`, `.pair-qr-frame`) on `/machines`, and `.editor-note` on first-run/closed `/signin`. Paths are shown `~/`-relative, so they don't need a mask.
 - When testing styled `404` interactively with `control-mixtape`, Chromium logs a `404 (Not Found)` console error; call `browser errors --clear` afterward before continuing the session.

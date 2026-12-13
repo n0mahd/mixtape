@@ -16,6 +16,10 @@ is gone (decision 0030, documents/skills.md).
 - `POST /import/remote-hook`
 - `POST /import/hooks`
 - `POST /import/keep`
+- `POST /import/subagent`
+- `POST /import/subagents`
+- `POST /import/subagent/keep`
+- `GET /import/subagent/compare`
 - `GET /import/compare`
 - `GET /import/compare-copies`
 - `GET /skills/tidy`
@@ -31,7 +35,7 @@ is gone (decision 0030, documents/skills.md).
   outside copy, keeping a copy of anything not byte-identical under
   `~/.local/state/mixtape-client/replaced/<date>/`.
 - **Universal Import Parity (T-108a–f)**:
-  - **Skills (`skills.md`)**: hub-local & remote paired-machine outside skills on `/skills#outside` & `#skill-proposals`, passkey-confirmed **Copy into Mixtape** (`allow_tool=1`, grant `import_tool_skill`) for local/remote tool-managed skills under `#built-in` / `#outside`, and passkey-confirmed **Import all** (`POST /import/skills`, grant `import_all_skills` when staged remote proposals are included; excludes tool-managed, flagged, secret, and script-bearing skills).
+  - **Skills (`skills.md`)**: hub-local & remote paired-machine outside skills on `/skills#outside` & `#skill-proposals`, passkey-confirmed **Copy into Mixtape** (`POST /import/skill` with `allow_tool=1` and grant `import_tool_skill` for hub-local tool-managed skills under `#built-in`; `POST /proposals/{id}/approve` with grant `approve_proposal:<id>` for remote tool-managed skills under `#outside`), and passkey-confirmed **Import all** (`POST /import/skills`, grant `import_all_skills` when staged remote proposals are included; excludes tool-managed, flagged, secret, and script-bearing skills).
   - **Memory & Instructions (`memory.md`, `instructions.md`)**: hub-local stray Claude Code notes into Global `memory/<slug>.md` (`POST /import/stray-note`), remote paired-machine outside memory (`On other machines`) + atomic `/import/notes`, and atomic `/import/instructions` merging local + remote home instruction files into Global `AGENTS.md`.
   - **Hooks (`hooks.md`)**: hub-local outside hooks (with `done=hook-manual` cleanup notices for Grok/Copilot/`settings.local.json`, project-repo scope badge & hard-block, explicit `allow_tool=1` for tool-owned hooks, and `~/.local/bin/*` owner recognition) plus remote outside hooks with calm neutral tool pills, **Review proposal** when staged, shortened/redacted fallback to `mxtp hooks propose` / **New hook**, or passkey-confirmed direct **Import** (`POST /import/remote-hook`, grant `import_remote_hook`, defaulting to **Only on `<machine>`**).
   - **MCP, Subagents, Cookies & Artifacts**: remote/keyed MCP import (`mcp.md`, `gateway.md`), multi-harness/Codex TOML subagent import (`subagents.md`), zero-decryption browser cookie domain discovery (`cookies.md`), and `mxtp artifacts import` + signed-out `/artifacts` CTA (`artifacts.md`).
@@ -51,8 +55,8 @@ is gone (decision 0030, documents/skills.md).
 
 ## How to get to it (user POV)
 - Skills, Instructions, Memory, Hooks, MCP, and Subagents → **Outside Mixtape** (`#outside`) → **Import** / **Import all** / **Compare** / **Leave it outside**; Skills → **Tidy up**; Cookies → **From your browsers** (`#signin-discovered`); Artifacts → **Publish** / **Upload new version**.
-- Terminal: `mxtp {skills,instructions,memory,mcp,subagents} outside|import`, `mxtp hooks import [--allow-tool]`, `mxtp {skills,hooks,instructions,memory,mcp,subagents} propose`, `mxtp cookies discover`, and `mxtp artifacts import`.
-- Built-in MCP: `list_review_items` and `bring_in` (supports `skill:`, `instruction:`, `stray-note:`, `hook:`, `hook-script:`, `subagent:`, `mcp:`, and `proposal:` ids; stages hooks/hook-scripts as non-executable proposals and refuses to self-approve hook, subagent, script-bearing skill, replacing, or scanner-flagged proposals).
+- Terminal: `mxtp {skills,instructions,memory,subagents} outside|import`, `mxtp mcp import` (lists outside when given no args), `mxtp hooks import [--allow-tool]`, `mxtp {skills,hooks,instructions,memory,mcp,subagents} propose`, `mxtp cookies discover`, and `mxtp artifacts import`.
+- Built-in MCP: `list_review_items` and `bring_in` (supports `skill:`, `instruction:`, `note:`, `stray-note:`, `hook:`, `hook-script:`, `subagent:`, `mcp:`, and `proposal:` ids; stages hooks/hook-scripts as non-executable proposals and unconditionally refuses to self-approve **any** agent-staged proposal (`stored.is_agent()`, T-107a) as well as hook, subagent, `Kind::Edit`, script/executable-bearing skill, replacing, secret-bearing, or scanner-flagged proposals; `Actor::Cli` is also unconditionally refused on `Kind::Hook` proposals).
 
 ## Driving it with control-mixtape
 
@@ -136,7 +140,8 @@ Knowledge, so nothing is sent ("Tidied and committed.").
   only opens when sync is paused or when explicitly driving an owner-signed Send with
   `manualReview(owner)`.
 - Passkey confirmation grants (`edit/confirm.rs`) are required for `import_remote_hook`,
-  `import_tool_skill`, and `import_all_skills` (when `remote_importable > 0`).
+  `import_tool_skill` (hub-local tool skills), `import_all_skills` (when `remote_importable > 0`),
+  and `approve_proposal:<id>` (for `Kind::Hook`, `Kind::Skill` incl. remote tool copies, and script-bearing `Kind::Edit` proposals).
 - Hand-made outside items written on disk during a journey are picked up by the hub's sliced
   3 s snapshot cache / 2 s `WATCH_EVERY` disk watcher (`crates/mixtape-web/src/snapshot.rs`);
   poll with `expect.poll(...)` rather than assuming instant visibility.

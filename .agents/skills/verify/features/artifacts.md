@@ -71,14 +71,13 @@ rendering `artifacts_off.html` ("Artifacts are off" with an **Open Settings** li
 - **Artifact page**: **Upload new version**, Open, Copy link, Export .zip, Delete; tabs Preview (sandboxed iframe `sandbox="allow-scripts allow-forms allow-downloads"` pointing at `/a/~<grant>/<site>/`, version picker, phone/tablet/desktop widths), Versions (Promote / Roll back, newest 50), Files (raw links), Comments (by version and optional file; Add, Resolve, Reopen), Sharing (Private/Public toggle, share links, plus inline **Add a custom domain for this artifact** and **Attach an existing domain** forms).
 - **Preview** (`/a/[~<grant>/]<slug>[--v<n>]/…`): `Content-Security-Policy: sandbox allow-scripts
   allow-forms allow-popups allow-downloads; frame-ancestors 'self'` and never
-  `allow-same-origin`; only the artifact page's CSP adds `frame-src 'self'`. Every other
-  hub page keeps its CSP exactly. A 12-hour HMAC preview grant (`/a/~<grant>/<site>/`) lets the opaque sandbox load its own subresources while refusing cross-site/hub subresource fetches (`403`) and failing closed (`403`) in standalone `PasskeyOnly` mode without session or grant. Hub `security_headers` omits HSTS on `http://localhost` and sends it on HTTPS.
+  `allow-same-origin`; only the artifact viewer page and `/board` add `frame-src 'self'` to their hub CSP (and `/oauth/authorize` customizes `form-action`); every other hub page keeps the base CSP. A 12-hour HMAC preview grant (`/a/~<grant>/<site>/`) lets the opaque sandbox load its own subresources while refusing cross-site/hub subresource fetches (`403`) and failing closed (`403`) in standalone `PasskeyOnly` mode without session or grant (ungranted `/a/<site>/` without a session redirects to `/signin` via `require_login`). Hub `security_headers` omits HSTS on `http://localhost` and sends it on HTTPS.
 - **Sharing**: Private / Public (Public and links need `artifact_bind`); share links with
   label, version (live or pinned), expiry and optional password. The URL is shown once on
   an uncompressed page; Revoke stops it at once.
 - **Public listener** (`artifact_bind`): a separate router with none of the hub's routes
   and no cookies. Public artifacts on attached exact domains and `<slug>[--v<n>].<base>`
-  under an active wildcard; share links at `/s/<token>/` on `artifact_public_url`, with a
+  under a verified or active wildcard (`DomainStatus::serves()`); share links at `/s/<token>/` on `artifact_public_url`, with a
   password page and a signed 12-hour path grant redirecting `303` to **`/s/<token>/~<grant>/`** (no
   cookie); 5 tries per link per 15 minutes. Serves `/.well-known/mixtape-artifacts/<challenge>` and `/.well-known/mixtape-artifacts/ask` (Caddy on-demand TLS).
 - **Domains** (`/artifacts/domains`): inline **Turn on the public listener** (**Enable public listener**) setup when off (or collapsible **Public listener settings** when on), add (exact or `*.base`) → DNS records (TXT `_mixtape-challenge.<base>`) and proxy snippets (Caddy, cloudflared, Nginx, Funnel) → **Check now** (TXT, then an HTTPS probe through the proxy) → status labels (`Waiting for DNS`, `Verified, not reaching this hub yet`, `Live`, `Check failed`); attach an exact domain to one artifact or every public one, plus collapsed **Advanced / CLI** disclosure.
@@ -131,5 +130,5 @@ Screenshots of Settings toggle, `/artifacts`, sandboxed preview (phone/tablet/de
 - Browser `.zip`/folder upload, `/artifacts/{slug}` **Upload new version** panel, signed-out `/artifacts` **Sign in to publish** CTA, and live UI public-listener enable/rebind/disable are currently verified in Rust router tests (`crates/mixtape-web/tests/suite/artifacts.rs`) rather than Playwright.
 
 ## Gotchas
-- Only the artifact viewer page adds `frame-src 'self'` to its CSP; `/a/<site>/*` must never include `allow-same-origin` in its sandbox CSP.
+- Only the artifact viewer page and `/board` add `frame-src 'self'` to their hub CSP; `/a/<site>/*` must never include `allow-same-origin` in its sandbox CSP.
 - While Artifacts is off, `GET /artifacts` answers **`200`** (`artifacts_off.html`, linking to **Open Settings** `/settings#artifacts`) while `/artifacts/*` subroutes and `/a/*` answer `404` without deleting stored versions on disk.

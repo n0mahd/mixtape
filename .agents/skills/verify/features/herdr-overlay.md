@@ -56,7 +56,7 @@ herdr-app do mod.open --name mixtape-overlay
 herdr-app shot "$OUT/overlay-dark.png"
 herdr-app do app.theme --name mixtape-light
 herdr-app shot "$OUT/overlay-light.png"
-# When Mixtape Look is active, also open and capture the docked Files | Changes | Mixtape panel:
+# When Mixtape Look is active, close the standalone modal first (e.g. Escape), then open and capture the docked Files | Changes | Mixtape panel:
 herdr-app do layout.switch --name mixtape
 herdr-app do layout.select --stack panel-body --child mixtape
 herdr-app do layout.show --id panel
@@ -83,7 +83,7 @@ If Herdr Desktop (`herdr-app`) is not installed or no active graphical display i
 - `crates/mixtape-client/src/herdr_overlay.rs` (`mod tests`) — enable/disable file set, symlink rejection, shared-service coexistence with T3 overlay, and Look panel sync.
 - `crates/mixtape-client/tests/suite/herdr_overlay.rs` — live `serve_with_session`, `overlay-session.json` discovery, Bearer auth without T3, Look panel toggling, and `status --json` schema.
 - `crates/mixtape-client/src/themes.rs` (`mod tests`) — Herdr theme schema/WCAG AA contrast, Look layout/mod schema, `image()` mark rendering, matte surface parity across `mods/mixtape/*` and `mods/mixtape-overlay/main.js`, apply/remove + typing cleanup, and symlink refusal (plus T3 custom `mixtape.json` backup).
-- `crates/mixtape-client/tests/suite/themes.rs` — live `herdr-app.sock` `layout.switch`/`app.theme` ordering and Look panel toggling.
+- `crates/mixtape-client/tests/suite/themes.rs` — live `herdr-app.sock` `layout.switch`/`app.theme` ordering and static `render_herdr_layout_json` / initial-omission checks (dynamic Look panel add/remove toggling is tested in `herdr_overlay.rs` and `tests/suite/herdr_overlay.rs`).
 
 ## Evidence
 
@@ -98,3 +98,4 @@ If Herdr Desktop (`herdr-app`) is not installed or no active graphical display i
 
 - `mxtp herdr-overlay` shares the exact same background loopback service (`mxtp-t3-overlay.service` / `dev.mxtp.t3-overlay.plist`) and `overlay-session.json` file as `mxtp t3-overlay`. Always verify both coexistence (disabling one keeps the service running for the other) and full teardown (disabling both stops and removes the service).
 - Symlinks anywhere along `~/.config/herdr-app/mods/mixtape-overlay/` are refused fail-closed by `reject_symlinks_along`.
+- `activate_herdr_live` sends `app.theme --name mixtape-light` then `mixtape-dark` unconditionally on live apply; when capturing Light screenshots, explicitly run `herdr-app do app.theme --name mixtape-light` after `mxtp themes apply`.

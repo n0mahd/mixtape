@@ -17,6 +17,14 @@
 - `POST /import/keep` (local & machine-qualified remote **Leave it outside**)
 - `POST /proposals/{id}/approve`
 - `POST /proposals/{id}/decline`
+- `GET /api/admin/hooks`
+- `POST /api/admin/hooks/import`
+- `GET /api/admin/hooks/{scope}/{name}`
+- `PUT /api/admin/hooks/{scope}/{name}`
+- `DELETE /api/admin/hooks/{scope}/{name}`
+- `POST /api/admin/hooks/{scope}/{name}/enabled`
+- `POST /api/admin/proposals/{id}/approve`
+- `POST /api/admin/proposals/{id}/decline`
 
 ## Sub-features
 - Content scanner (decision "Content scanner flags risky text without blocking"): a flagged
@@ -25,7 +33,7 @@
   **Dismiss** / **Restore** controls (`POST /flags/dismiss`, `POST /flags/restore` in
   `security.md`). Clean ones show nothing.
 - **Pending hook proposals** (`#hook-proposals`): staged hook proposals from agents (`propose_hook`),
-  agent `bring_in` on outside hooks (stages a non-executable hook proposal for owner passkey
+  agent `bring_in` on outside hooks (`hook:*`) and hook script repairs (`hook-script:*`, both script-copy and machine-only edits — staging a non-executable hook proposal for owner passkey
   review rather than committing directly; only approval is refused to agents/CLI), and paired
   machines (`hook_return` / `mxtp hooks propose`), rendered above **In Mixtape** when waiting.
   Shows New / Edit badge, description, scanner flags, provenance, full metadata (`event`,
@@ -44,7 +52,7 @@
   and inline **Delete hook** confirmation (when signed in, removes the hook's folder in one
   commit and sends an update).
 - **Outside Mixtape (`#outside`, T-108a universal parity)**:
-  - **Hub-local outside hooks**: discovered across Claude Code (`~/.claude/settings.json`), Codex, Gemini CLI, Copilot CLI, Grok Build, and Antigravity. `~/.local/bin/*` is recognized as `Place::Owner` (`HookOwner::Owner`), not a tool. Tool-owned hooks (e.g. `~/.local/share/omarchy/*`, Herdr, Claude plugins, Codex system) render a calm neutral `.badge-muted` pill (`Added by <tool>`, zero red `.row-flag`), stay excluded from bulk **Import all** (`POST /import/hooks`) and auto-return, and allow explicit single-hook import (`POST /import/hook` with hidden `allow_tool=1`). Project-repo hooks show a project scope badge and are hard-blocked.
+  - **Hub-local outside hooks**: discovered across Claude Code (`~/.claude/settings.json` and `~/.claude/settings.local.json`), Codex, Gemini CLI, Copilot CLI, Grok Build, and Antigravity (standalone `~/.gemini/config/hooks.json` plus up to 32 symlink-free T3 Code isolated profiles `~/.t3/userdata/providers/antigravity/<64-hex>/config/hooks.json`, skipping symlinks to global; reconciled with mode `0600` and deduplicated in `report.rs` per T-113, tested in `crates/mixtape-client/tests/suite/t3_antigravity.rs`). `~/.local/bin/*` is recognized as `Place::Owner` (`HookOwner::Owner`), not a tool. Tool-owned hooks (e.g. `~/.local/share/omarchy/*`, Herdr, Claude plugins, Codex system) render a calm neutral `.badge-muted` pill (`Added by <tool>`, zero red `.row-flag`), stay excluded from bulk **Import all** (`POST /import/hooks`) and auto-return, and allow explicit single-hook import (`POST /import/hook` with hidden `allow_tool=1`). Grok, Copilot, non-default Claude/Codex configs, and project-repo hooks show post-import **Manual cleanup** notices (project-repo hooks also show a project scope badge and are hard-blocked).
   - **Remote outside hooks**: populated from paired machines' sync reports (`report.harnesses[].hooks_outside`, excluding `[keep]` and already-replaced hooks). Signed out shows **Sign in to import** (`/signin?next=/hooks%23outside`). Signed in shows **Review proposal** (`#hook-proposals`) if a matching pending proposal exists; if shortened (`…`) or redacted (`[redacted]`), directs to `mxtp hooks propose` or **New hook**; otherwise offers inline **Name** + **Only on `<machine>`** (checked by default) + passkey-confirmed **Import** (`POST /import/remote-hook`, `data-confirm="import_remote_hook"`, committing `hook.toml` + `0755` `run.sh`), plus **Leave it outside** (`POST /import/keep`).
 - **Hooks carry their scripts**: a drawer shows **Machines** ("<name> only") for a hook
   limited to machines, **Also names** for other local paths its command names, and a red
@@ -58,7 +66,7 @@
   A `machines` limit naming no paired machine, or an empty one, shows as a problem on Home
   and in the hook's drawer; with the hub's machine not paired under the hub's name, Bring
   in and **This machine only** refuse to add a limit.
-- Both sections fold from their header and stay folded for the visit.
+- All three sections (`#hook-proposals`, **In Mixtape**, and **Outside Mixtape**) fold from their header and stay folded for the visit.
 - **New hook** (signed in, the toolbar) and **Edit hook** (a Global hook's drawer): one form
   in sheets: optional collapsible **Import from JSON or command** panel on `/hooks/new`
   (`POST /hooks/new/import`, works with and without JS: pastes Claude Code, Codex, Gemini CLI,
@@ -140,3 +148,4 @@ that commit (sent), the flash "Removed from Mixtape…" and "0 in Mixtape".
   `:scope > summary`, not the first summary inside.
 - The outside-hook journey writes `~/.claude/settings.json` in the hub's sandbox home and
   removes it; wait 3 s for the hub's cache either side.
+- Known UI link nuance: the signed-out `"Sign in to review"` link under `#hook-proposals` currently emits an unencoded `#` (`/signin?next=/hooks#hook-proposals`), so browsers drop the fragment from `next` (unlike `#outside`'s `%23outside`).

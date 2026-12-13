@@ -6,16 +6,29 @@
 - `POST /import/skill`
 - `POST /import/skills`
 - `POST /import/keep`
+- `GET /proposals`
 - `POST /proposals/{id}/approve`
 - `POST /proposals/{id}/decline`
+- `GET /api/admin/proposals`
+- `POST /api/admin/proposals/{id}/approve`
+- `POST /api/admin/proposals/{id}/decline`
+- `GET /api/admin/skills`
 - `GET /api/admin/skills/outside`
 - `POST /api/admin/skills/import`
+- `POST /api/admin/skills/github`
+- `GET /api/admin/skills/{home}/{name}`
+- `PUT /api/admin/skills/{home}/{name}`
+- `DELETE /api/admin/skills/{home}/{name}`
+- `POST /api/admin/skills/{home}/{name}/agents`
+- `GET /api/admin/skills/{home}/{name}/machines`
+- `POST /api/admin/skills/{home}/{name}/machines`
+- `POST /api/admin/skills/{home}/{name}/scope`
+- `POST /api/admin/skills/updates/check`
+- `POST /api/admin/skills/updates/apply`
 - `GET /skills/{home}/{name}`
 - `GET /skills/{home}/{name}/drawer`
 - `POST /skills/{home}/{name}/machines`
 - `POST /skills/{home}/{name}/duplicate`
-- `GET /api/admin/skills/{home}/{name}/machines`
-- `POST /api/admin/skills/{home}/{name}/machines`
 - `GET /skills/{home}/{name}/edit`
 - `POST /skills/{home}/{name}/edit`
 - `GET /skills/new`
@@ -38,7 +51,7 @@
 - `GET /static/{*path}`
 
 ## Sub-features
-- List: Global section (private `~/Knowledge/skills` and public `~/Skills` together), **Pending skill proposals** (`#skill-proposals`, surfacing staged `Kind::Skill` proposals from paired machines with passkey-confirmed Approve, Decline, and Review), a unified collapsible **Agent & tool skills** section (`#built-in`) grouping Mixtape's always-on built-ins (`$mixtape`, `$dream`), conditional `$mixtape-artifacts` (when Artifacts is enabled), and tool/vendor-bundled skills with calm `tool_tag` provenance badges (plus opt-in passkey-confirmed **Copy into Mixtape** via `POST /import/skill` `allow_tool=1` and **Leave it outside** for external tool-managed skills), an **Outside Mixtape** section (`#outside`) for both hub-local and paired remote-machine outside skills with calm machine pills, status badges (`Ready to import`, `Differs` with **Review proposal**, `Waiting to upload`, `Blocked`, calm neutral `Installed by <tool>`), collapsible CLI disclosures (`mxtp skills propose <name> [--allow-tool]`), 1-click passkey-confirmed **Import** / **Copy into Mixtape**, **Import all** (atomic commit excluding tool-managed, flagged, secret, and script-bearing remote proposals), machine-qualified **Leave it outside** (`skill:<machine>:<path>`), and **Sign in to import** when signed out, and a lazy row drawer (`GET /skills/{home}/{name}/drawer`) with provenance (`Tool`/`Source`/`Author`/`Homepage`), `.drawer-machines` (**Manage machines** link), file path, file count, per-agent states, **Open on GitHub** / **Copy URL**, and "Read the skill".
+- List: Global section (private `~/Knowledge/skills` and public `~/Skills` together), **Pending skill proposals** (`#skill-proposals`, surfacing staged `Kind::Skill` proposals from paired machines with passkey-confirmed Approve, Decline, and Review; note agent-staged `Kind::Edit` skill proposals from `propose_edit` and `upsert_skill(..., automated: true)` fallback live on `/proposals` with unified diffs, per-file `edit_base` staleness checks, agent self-approval refusal, and `approve_proposal:<id>` passkey confirmation for script-bearing edits), a unified collapsible **Agent & tool skills** section (`#built-in`, auto-expanded with `<n> built-in skills` masthead copy when custom skills = 0) grouping Mixtape's always-on built-ins (`$mixtape`, `$dream` — creating or duplicating a Global skill named `dream` or `mixtape` shadows and hides the built-in row), conditional `$mixtape-artifacts` (when Artifacts is enabled), and tool/vendor-bundled skills with calm `tool_tag` provenance badges (plus opt-in passkey-confirmed **Copy into Mixtape** via `POST /import/skill` `allow_tool=1` and **Leave it outside** for external tool-managed skills), an **Outside Mixtape** section (`#outside`) for both hub-local and paired remote-machine outside skills with calm machine pills, status badges (`Ready to import`, `Differs` with **Review proposal**, `Waiting to upload`, `Blocked`, calm neutral `Installed by <tool>`), collapsible CLI disclosures (`mxtp skills propose <name> [--allow-tool]`), 1-click passkey-confirmed **Import** / **Copy into Mixtape**, **Import all** (atomic commit excluding tool-managed, flagged, secret, and script-bearing remote proposals), machine-qualified **Leave it outside** (`skill:<machine>:<path>`), and **Sign in to import** when signed out, and a lazy row drawer (`GET /skills/{home}/{name}/drawer`) with provenance (`Tool`/`Source`/`Author`/`Homepage`), `.drawer-machines` (**Manage machines** link), file path, file count, per-agent states, **Open on GitHub** / **Copy URL**, and "Read the skill".
 - Filter box (`data-live`, matches name, description, and `tool_tag` / provenance fields;
   "No skill here matches.").
 - **Showing** scope picker: `All`, Global, or a project; a project adds "This project"
@@ -92,7 +105,7 @@
 - Expand a skill row → **Read the skill** → pencil (**Edit <name>**) → edit → **Save**, or **Manage machines** (`#machines`).
 - Toolbar → **New skill** (`/skills/new`), **Select** (bulk bar), **Updates** (`/skills/updates`), or **Add from GitHub** (`/skills/add-github`).
 - Terminal: `mxtp skills list|show|add|edit|toggle|machines|scope|outside|import|propose|updates|remove`.
-- Built-in MCP: `list_skills` (including `machines_off`/`machines_on`), `read_skill`, `upsert_skill`, `delete_skill`, `set_skill_placement`, `set_skill_agents`, `add_skill_from_github`.
+- Built-in MCP: `list_skills` (including `machines_off`/`machines_on`), `read_skill`, `upsert_skill` (including `automated: true` / `summary` Decision 0109 fallback to `/proposals` when non-Markdown/script/flagged/public), `propose_edit` (`target: "skill"` across `private`, `public`, and project scopes), `delete_skill`, `set_skill_placement`, `set_skill_agents`, `add_skill_from_github`.
 
 ## Driving it with control-mixtape
 
@@ -161,6 +174,7 @@ without the file's text.
   `placements.md`; Import and Tidy up in `import.md`; Check for updates in
   `updates.md`.
 - Saving on a project repo that isn't on `main` (refused) is covered by unit tests only.
+- T-107a/b `propose_edit` (`target: "skill"`), `upsert_skill(automated: true)` Decision 0109 fallback, unified diffs on `/proposals`, and script-bearing skill edit approval are covered in Rust integration tests (`crates/mixtape-web/tests/suite/core_mcp.rs`) rather than a Playwright spec yet.
 
 ## Gotchas
 - One world per worker, shared by every spec file on it: assert membership, not totals

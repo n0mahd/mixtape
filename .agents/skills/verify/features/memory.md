@@ -45,13 +45,17 @@
   `s.snapshot()`); `/memory#dreaming` shows a compact status summary bar linking to
   `/settings#dreaming` while keeping `POST /memory/dream` compatible. Off by default;
   enabling or changing scopes, schedule, machine, or allowlisted agent (`DreamAgent`)
-  requires passkey session verification (24-hour window or confirmation grant), while
-  turning it off is 1-click without re-verification. CLI & Admin API parity via
+  requires passkey session verification (using the owner's configurable verification window
+  — `Always ask`, `1 hour`, `8 hours`, `24 hours` default, or `7 days` — or a confirmation
+  grant), while turning it off is 1-click without re-verification. CLI & Admin API parity via
   `GET`/`PATCH /api/admin/dream` and `mxtp dream status [--json]|configure|run|maybe`.
-  Paired machines compute Antigravity's `--settings=` MCP tool allowlist dynamically from
-  active scopes (skipping cleanly when all 3 scopes are `Off`), enforce `dream.lock` and
-  60-minute failure backoff, report finished runs via `POST /api/dream/report` (client
-  bearer token matching the reported machine; secrets masked before saving to 0600
+  Paired machines intersect local signed `mixtape/dream.toml` scopes with Hub status via
+  `intersect_stricter` (`Off < Suggest < On`, so Hub downgrades take effect immediately while
+  unsigned Hub responses cannot escalate), enforce scopes via Antigravity dynamic
+  `permissions.allow` + explicit session `permissions.deny` across all 16 Mixtape write tools
+  and Claude Code `--disallowedTools` (skipping cleanly when all 3 scopes are `Off`), enforce
+  `dream.lock` and 60-minute failure backoff, report finished runs via `POST /api/dream/report`
+  (client bearer token matching the reported machine; secrets masked before saving to 0600
   `dream-runs.json`, capped at 10), and query fleet status via `GET /api/dream/status`.
 - Content scanner (decision "Content scanner flags risky text without blocking"): a flagged note shows the red `!` and
   a few words on its row, and its page has the flag at the top of the margin with its lines
@@ -104,20 +108,32 @@
   `mxtp memory propose [name|key|--all] [--dry-run] [--json]`. Built-in MCP `bring_in`
   supports clean `stray-note:<folder>/<file>` items and refuses flagged or replacing proposals.
 - `/proposals` lists every kind a machine or agent sent (notes, skills, subagents, hooks,
-  instructions, edits). Hook proposals render full hook metadata, unified diff when editing an existing
-  hook, full script + carried files, scanner flags, and passkey-guarded **Approve & Enable**,
-  **Approve Paused**, and **Reject** actions (same partial as `/hooks#hook-proposals`). A skill
-  whose name Mixtape has, a new-hook proposal colliding with an existing hook, a stale hook
-  edit whose live hook changed meanwhile, or an edit made on an older Knowledge says why and
-  offers only Decline / Reject. Both `Kind::Hook` and `Kind::Skill` proposals require owner
-  passkey confirmation (`approve_proposal:<id>`) in the browser; `Kind::Hook` refuses
-  `Actor::Agent` and `Actor::Cli`, and `Actor::Agent` is also refused for subagent, edit,
-  replacing, flagged, secret-bearing, and scripted-skill proposals.
+  instructions, edits). Agent-staged `Kind::Edit` proposals come from MCP `propose_edit`
+  (`target: "memory"|"instruction"|"skill"`, with per-file SHA-256 `edit_base` conflict
+  detection and `summary`) and `upsert_skill(..., automated: true)` Decision 0109 fallback
+  (clean `.md`-only private/project skills auto-apply; secrets and auto-starting files
+  hard-refuse; non-Markdown/script files, scanner warnings, or `public` scope stage on
+  `/proposals`). Each `Kind::Edit` row is a collapsible `<details>` disclosure showing
+  `Edit`/`New` + `Suggested edit` badges, per-file unified diff hunks (`+N`/`-N` and
+  `New file ·`), and **Approve** / **Dismiss** buttons (accessible names
+  `"Approve <label> from <source>"` / `"Dismiss <label> from <source>"`). Hook proposals
+  render full hook metadata, unified diff when editing an existing hook, full script +
+  carried files, scanner flags, and passkey-guarded **Approve & Enable**, **Approve Paused**,
+  and **Reject** actions (same partial as `/hooks#hook-proposals`). A skill whose name Mixtape
+  has, a new-hook proposal colliding with an existing hook, a stale hook edit whose live hook
+  changed meanwhile, or an edit whose per-file `edit_base` (or legacy git `base`) changed says
+  why and offers only Decline / Dismiss / Reject. `Kind::Hook`, `Kind::Skill`, and
+  script/executable/auto-start/hook-path `Kind::Edit` proposals all require owner passkey
+  confirmation (`approve_proposal:<id>`) in the browser; `Kind::Hook` refuses `Actor::Agent`
+  and `Actor::Cli`, and **any** agent-staged proposal (`stored.is_agent()`) unconditionally
+  refuses `Actor::Agent` self-approval (`list_review_items` emits `fix: "owner"`, `id: null`;
+  `Actor::Agent` is also refused for subagent, edit, replacing, flagged, secret-bearing, and
+  scripted-skill proposals).
 
 ## How to get to it (user POV)
-- Rail **Memory** → `#dreaming` controls, filters, **Show more** → a row → wiki links / aside links → **Duplicate note** / **Copy raw markdown** / pencil → **Save**.
+- Rail **Memory** → `#dreaming` compact status summary bar (links to **Settings → Dreaming** `/settings#dreaming` for controls), filters, **Show more** → a row → wiki links / aside links → **Duplicate note** / **Copy raw markdown** / pencil → **Save**.
 - A note's page → **Delete note** → **Delete**. Memory → **Select** → tick notes → **Delete** → the confirm page → **Delete N notes**. A section's header folds it.
-- Terminal: `mxtp memory list|show|set|outside|import|propose|remove`, `mxtp proposals list|approve|decline`, `mxtp dream status|run|maybe`.
+- Terminal: `mxtp memory list|show|set|outside|import|propose|remove`, `mxtp proposals list|approve|decline`, `mxtp dream status|configure|run|maybe`.
 
 ## Driving it with control-mixtape
 
@@ -141,10 +157,13 @@ Preconditions:
 
 Unit tests: `proposals.rs` and `proposal_review.rs` in `mixtape-web` (auth, body limit,
 keys refused, per-login limit, one proposal per key, approve commits and drops the text,
-decline drops it, signed out and read-only refused), `crates/mixtape-client/tests/suite/memory_return.rs`
+decline drops it, signed out and read-only refused, agent self-approval guard, `edit_has_scripts`),
+`crates/mixtape-web/tests/suite/core_mcp.rs` (`propose_edit`, `upsert_skill(automated: true)` fallback),
+`crates/mixtape-core/src/dream.rs` (`check_skill_auto_apply`, `intersect_stricter`),
+`crates/mixtape-client/tests/suite/memory_return.rs`
 (once per content, idle run writes and sends nothing, keys, `[keep]` and links stay), and
 `crates/mixtape-client/src/dream.rs` / `crates/mixtape-web/src/dream.rs` (Dreaming policy,
-Antigravity `--settings=` allowlist, fail-closed soft-denial, Claude subagent session counting).
+Antigravity `--settings=` allow+deny, Claude `--disallowedTools`, fail-closed soft-denial, Claude subagent session counting).
 
 `e2e/journeys/catalog/dream.spec.mjs`:
 - `/memory#dreaming` compact summary bar links to `/settings#dreaming`
@@ -187,3 +206,4 @@ Visual baselines for Memory with Select on and the confirm page.
   labels ("Choose scratch-b"). The confirm page's button names the count ("Delete 2 notes").
 - A folded section stays folded for the browser tab (sessionStorage `mixtape.fold.<id>`),
   and the owner's page is shared by every journey on a worker: clear it after folding.
+- On `/settings#dreaming`, scope radio buttons sit inside `label.dream-seg-opt` and autosave via JSON POST; on `/proposals`, each proposal row is a collapsed `<details>` disclosure — click its summary before clicking the **Approve** / **Dismiss** buttons inside.

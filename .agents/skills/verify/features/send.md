@@ -33,7 +33,7 @@ list or mxtp build waits. The UI says "update", never "release".
   once (`sign_in_with_sync`), signing a full-scope, never-expiring hybrid post-quantum
   `Ed25519 + ML-DSA-87` delegation (`post_quantum`, with startup keystore PQ upgrade to
   `ML-KEM-768 + X25519`), awaiting Update #1 inline on a brand-new hub (`latest().is_none()`), and coalescing subsequent saves via `distribute::worker` (pages, CLI, `/gateway/mixtape`, outside commits picked up by the 2s ref watcher, failed-push exponential retry `30s`..`15m`, hooks, MCP servers, scripts) with no tap. Home shows no Send while sync is on.
-- **I Sync & updates** in Settings (`#sync-and-updates`, showing update history 5 rows at a time + `"Show older updates (N remaining)"`, commit summaries, passkey/auto-sync provenance, and **Send update** when paused or when a new passkey list, trusted-key recovery, or mxtp build waits; To review's `Sync` group also surfaces it); one passkey tap signs update N. Newly enrolled passkeys are excluded from `allowCredentials` (`passkeyNote`) and rejected by `/send/finish` until an already-trusted key signs their introduction (`distribute/trust.rs`).
+- **I Sync & updates** in Settings (`#sync-and-updates`, showing update history 5 rows initially + `"Show older updates (N remaining)"` revealing 10 more rows at a time, commit summaries, passkey/auto-sync provenance, and **Send update** when paused or when a new passkey list, trusted-key recovery, or mxtp build waits; To review's `Sync` group also surfaces it); one passkey tap signs update N. Newly enrolled passkeys are excluded from `allowCredentials` (`passkeyNote`) and rejected by `/send/finish` until an already-trusted key signs their introduction (`distribute/trust.rs`).
 - Send pushes Knowledge first when it has unpushed commits; public skills are never pushed.
 - Nothing new: no tap, no new update; Settings says "Your machines have every saved change".
   Nothing is new only when the newest update carries the owner's signature: after an
@@ -80,7 +80,7 @@ list or mxtp build waits. The UI says "update", never "release".
 
 - **Background sync** (signed-in owner): the sync key in the rail footer
   (`a.live-pill[data-sync]`, `synced` | `syncing` | `held` | `paused` | `off`, to
-  `/settings#sync`) reads **Synced**, **Syncing…**, **Not synced** (`held`), **Paused**, or **Off**; Settings' `#sync[data-sync]` block inside **I Sync & updates** (`#sync-and-updates`) has **Pause sync** while on and **Resume sync** / **Turn on background sync** otherwise (checking WebAuthn `signCount` against regression on `/delegation/finish`), its (i) listing what syncs on its own and what always asks for a passkey. Home's To review shows a sync row only when paused (`data-sync-notice="paused"`, **Resume**), off (`off`), a boundary waits (`needs-tap`, **Send update**), or a push failed (`failed`, calm, no passkey ask). Signed-out visitors see none of it.
+  `/settings#sync`) reads **Synced**, **Syncing…**, **Not synced** (`held`), or **Paused** (used for both `paused` and `off` states; `data-sync` distinguishes `"paused"` vs `"off"`); Settings' `#sync[data-sync]` block inside **I Sync & updates** (`#sync-and-updates`) has **Pause sync** while on and **Resume sync** / **Turn on background sync** otherwise (checking WebAuthn `signCount` against regression on `/delegation/finish`), its (i) listing what syncs on its own and what always asks for a passkey. Send/sync mutations bump `UiEvents` (`GET /ui/events`) to refresh idle Home/Settings pages while explicitly excluding `/send/check` and `/send/review/{id}` so review ceremonies are never interrupted. Home's To review shows a sync row only when paused (`data-sync-notice="paused"`, **Resume**), off (`off`), a boundary waits (`needs-tap`, **Send update**), or a push failed (`failed`, calm, no passkey ask). Signed-out visitors see none of it.
 
 ## How to get to it (owner's view)
 Any edit page → Save (background sync sends it). Settings → **I Sync & updates** (`#sync`) → **Pause sync** / **Resume sync** / **Turn on background sync**. While paused, or when background sync holds a change for a tap (the rail key reads **Not synced**): Settings → **I Sync & updates** (`#updates`) → **Send update**, or Home → To review → **Send update**.
@@ -145,8 +145,8 @@ mxtp, sign counts checked at every step):
 - A first owner-signed update lists every hook, so after a worker restarts (a failed test gives a fresh world) the next Send update shows the check page again.
 - Hook scripts must be committed executable (`git update-index --chmod=+x`), or mxtp skips them and the page flags them; `seed.mjs` commits `*.sh` as 0755.
 - With nothing new, Send update answers "Your machines already have everything." in place, with no navigation.
-- The hub reuses a read of the store for 3 s; after a commit made by hand outside Mixtape,
-  wait 3 s before expecting Home's "N changes" count to move (Send itself invalidates).
+- Store snapshots reuse reads for 3 s (`WATCH_EVERY = 2s`) and `waiting()` memoizes by `(generation, releases.stat_key, git_fingerprint)`; after a commit made by hand outside Mixtape,
+  wait ~2–3 s before expecting Home's "N changes" count to move (Send itself invalidates).
 - `auth.refuse()` must be undone in a `finally`, or every later tap in the worker fails.
 - Update numbers are shared by every test in a file (one world per worker): read the count
   from Settings first instead of assuming update 1.

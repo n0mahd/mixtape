@@ -74,6 +74,7 @@ Per-step screenshots (`results/<test>/NN-*.png`): focus states (skip link, nav l
 - 200% zoom is emulated as half the CSS width, not real browser zoom. On a phone, 200% is ~206px, below WCAG's 320px floor, so it's skipped there.
 - No known axe violations are marked (`KNOWN` in `axe.spec.mjs` is empty; `<span class="num" aria-hidden="true">` elements remain hidden via CSS `display: none`).
 - Hover colours aren't checked (axe reads the resting state).
+- Focus-ring nuance: `.art-drop:focus-visible`, `.search:focus`, `.script-text:focus`, and `.inline-reply input[type="text"]:focus` set `outline: none` and rely on border/background cues rather than the global `2px solid var(--accent)` outline (not caught yet because `/artifacts` and `/board` are not in `SCREENS` and `keyboard.spec.mjs` does not assert `.ring` on filter inputs).
 
 ## Gotchas
 - Chromium lays out the content of a closed `<details>` when asked for its box, so the reflow check skips controls whose `checkVisibility()` is false. Otherwise the Machines page's hidden Remove confirmation reads as cut off at 320 px. The check opens one Remove confirmation on Machines and measures it open instead. The same goes for screenshot masks: mask only the visible element, or the hidden one's box covers the page.

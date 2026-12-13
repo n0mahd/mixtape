@@ -24,6 +24,7 @@ and apply.
 - `GET /subagents/{name}`
 - `GET /subagents/new`
 - `GET /machines`
+- `GET /machines/list`
 - `GET /settings`
 - `POST /settings`
 - `POST /send/start`
@@ -33,9 +34,11 @@ and apply.
 - `GET /api/source/{key}/{commit}`
 - `POST /api/report`
 - `GET /static/{*path}`
+- `GET /sw.js`
 
 ## Sub-features
-- Time to first render (first contentful paint) and load (Navigation Timing) across all **20** `SCREENS` (`e2e/lib/screens.mjs`, recorded to `perf.json`; **12** are asserted against `e2e/perf-baseline.json`, while the 8 newer screens are recorded without a baseline entry yet). Note: `big-store.spec.mjs` waits `3100 ms` (`CACHE_MS`) between screens, but because `Slices` (`crates/mixtape-web/src/snapshot.rs`) is stale-while-revalidate (3 s `TTL`, 2 s `WATCH_EVERY` watcher, 60 s `Memo` for `waiting`/`unsent`), only the first read of each slice is cold and subsequent screens read from cache while refreshing asynchronously.
+- Time to first render (first contentful paint) and load (Navigation Timing; `ttfb` is also recorded in `perf.json`, while soft-asserts check `fcp` and `load`) across all **20** `SCREENS` (`e2e/lib/screens.mjs`, recorded to `perf.json`; **12** are asserted against `e2e/perf-baseline.json`, while the 8 newer screens are recorded without a baseline entry yet). Note: `big-store.spec.mjs` waits `3100 ms` (`CACHE_MS`) between screens, but because `Slices` (`crates/mixtape-web/src/snapshot.rs`) is stale-while-revalidate (3 s `TTL`, 2 s `WATCH_EVERY` watcher, 60 s `Memo` for `waiting`/`unsent`), only the first read of each slice is cold and subsequent screens read from cache while refreshing asynchronously.
+- Light-page catalog-isolation invariant (`crates/mixtape-web/src/snapshot.rs::the_light_pages_never_read_the_catalog`): `/settings` (including **Settings → Dreaming** at `edit/settings.rs` loading harness facts via `s.machine_facts()`, never `s.snapshot()`) and `/machines` never trigger a full catalog read.
 - `/skills` wire payload and DOM node telemetry (`numbers.skills_page`: `sent`, `html`, `nodes`, recorded to `perf.json` without a baseline assertion; lazy drawers keep collapsed rows light) plus optimistic **All off** toggle latency (`all_off.ms < 16` soft-assert via `optimistic.js`).
 - Enforced Rust hot-path budgets & caches:
   - Git subprocess fork budgets (`crates/mixtape-web/src/fork_budget.rs`): `<= 18` forks for a Live placement toggle + delegated release (`TOGGLE_BUDGET = 18`), `<= 20` for an owner-signed Send (`SEND_BUDGET = 20`), plus coalesced Live release worker (`crates/mixtape-web/src/distribute/worker.rs`).
@@ -65,6 +68,6 @@ First recorded numbers (desktop): pages 88–363 ms to load, Save 175 ms, Send 3
 
 ## Gotchas
 - `big-store.spec.mjs` uses `mxtpAsync` from `e2e/lib/screens.mjs` to capture exact execution `ms` (`machine().mxtp()` in `e2e/lib/world.mjs` is already async `spawn`).
-- Run it alone with `npm run perf` (one worker, desktop): beside other workers a 300-skill page took 1.2 s against 0.2 s alone.
+- Run it alone from `e2e/` (`npm --prefix e2e run perf` — one worker, desktop): beside other workers a 300-skill page took 1.2 s against 0.2 s alone. `e2e/perf-baseline.json` also carries a `"phone"` baseline, which requires running `--project phone` explicitly (`MIXTAPE_VERIFY_PERF=1 MIXTAPE_VERIFY_WORKERS=1 npx --prefix e2e playwright test --project phone`).
 - Re-record with `MIXTAPE_PERF_RECORD=1` and say why in the commit.
 - The journey creates `~/.claude` on the machine so Claude Code counts as installed and the skills have somewhere to go.
