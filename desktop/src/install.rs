@@ -40,10 +40,20 @@ pub const MAX_TEXT_BYTES: u64 = 256 * 1024;
 const META_TIMEOUT: Duration = Duration::from_secs(20);
 /// Timeout for downloading the `mxtp` binary.
 const BINARY_TIMEOUT: Duration = Duration::from_secs(120);
-/// Official GitHub releases endpoint for Hub self-setup when `mxtp` isn't installed yet.
-const GITHUB_RELEASES_LATEST: &str = "https://github.com/n0mahd/mixtape/releases/latest";
-const GITHUB_RELEASE_TAG_PREFIX: &str = "https://github.com/n0mahd/mixtape/releases/tag/";
-const GITHUB_RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/n0mahd/mixtape/releases/download/";
+/// Official GitHub releases endpoint for Hub self-setup and Desktop updates.
+pub(crate) const GITHUB_RELEASES_LATEST: &str = "https://github.com/n0mahd/mixtape/releases/latest";
+pub(crate) const GITHUB_RELEASE_TAG_PREFIX: &str =
+    "https://github.com/n0mahd/mixtape/releases/tag/";
+pub(crate) const GITHUB_RELEASE_DOWNLOAD_PREFIX: &str =
+    "https://github.com/n0mahd/mixtape/releases/download/";
+
+/// Resolved Mixtape release metadata (tag, asset download base URL, and release page URL).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedRelease {
+    pub tag: String,
+    pub download_base: String,
+    pub release_url: String,
+}
 
 #[cfg(target_os = "linux")]
 const MXTP_SERVICE: &str = include_str!("../../deploy/mxtp.service");
@@ -322,7 +332,11 @@ where
 }
 
 /// Downloads a small UTF-8 text resource with strict URL and byte-size bounds.
-fn download_text(raw_url: &str, max_bytes: u64, timeout: Duration) -> Result<String, String> {
+pub(crate) fn download_text(
+    raw_url: &str,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<String, String> {
     let url = validate_download_url(raw_url)?;
     let mut bytes = Vec::new();
     match run_curl_stream(&url, max_bytes, timeout, |chunk| {
@@ -349,13 +363,14 @@ fn download_text(raw_url: &str, max_bytes: u64, timeout: Duration) -> Result<Str
     }
 }
 
-/// Streams a binary download directly to `tmp_path` while hashing with SHA-256 and enforcing
-/// `max_bytes`. Deletes `tmp_path` on any failure.
-fn download_binary_to_file(
+/// Streams a binary/archive download directly to `tmp_path` while hashing with SHA-256 and
+/// enforcing `max_bytes`. Deletes `tmp_path` on any failure.
+pub(crate) fn download_file_to_path(
     raw_url: &str,
     tmp_path: &Path,
     max_bytes: u64,
     timeout: Duration,
+    label: &str,
 ) -> Result<(u64, String), String> {
     let url = validate_download_url(raw_url)?;
     let mut file = fs_util::open_new_temp(tmp_path, 0o600)
@@ -365,27 +380,30 @@ fn download_binary_to_file(
     let streamed = run_curl_stream(&url, max_bytes, timeout, |chunk| {
         hasher.update(chunk);
         file.write_all(chunk)
-            .map_err(|e| format!("Couldn't write downloaded binary: {e}"))
+            .map_err(|e| format!("Couldn't write downloaded {label}: {e}"))
     });
     let result = match streamed {
-        Ok(0) => Err("The downloaded mxtp binary was empty.".to_owned()),
+        Ok(0) => Err(format!("The downloaded {label} was empty.")),
         Ok(total) => file
             .sync_all()
             .map(|()| (total, hex_digest(&hasher.finalize())))
-            .map_err(|e| format!("Couldn't sync downloaded binary to disk: {e}")),
+            .map_err(|e| format!("Couldn't sync downloaded {label} to disk: {e}")),
         Err(CurlStreamErr::Io(msg)) => Err(msg),
         Err(CurlStreamErr::Overflow) => Err(format!(
-            "The downloaded mxtp binary exceeded the {} MiB safety limit.",
+            "The downloaded {label} exceeded the {} MiB safety limit.",
             max_bytes / (1024 * 1024)
         )),
         Err(CurlStreamErr::TimedOut) => Err(format!(
-            "Downloading mxtp timed out after {} seconds.",
+            "Downloading {label} timed out after {} seconds.",
             timeout.as_secs()
         )),
         Err(CurlStreamErr::Failed(err_msg)) => Err(if err_msg.is_empty() {
-            format!("Couldn't download mxtp from {url}.")
+            format!("Couldn't download {label} from {url}.")
         } else {
-            format!("Couldn't download mxtp: {}", process::clean(&err_msg, &[]))
+            format!(
+                "Couldn't download {label}: {}",
+                process::clean(&err_msg, &[])
+            )
         }),
     };
 
@@ -394,6 +412,17 @@ fn download_binary_to_file(
         let _ = fs::remove_file(tmp_path);
     }
     result
+}
+
+/// Streams a binary download directly to `tmp_path` while hashing with SHA-256 and enforcing
+/// `max_bytes`. Deletes `tmp_path` on any failure.
+fn download_binary_to_file(
+    raw_url: &str,
+    tmp_path: &Path,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<(u64, String), String> {
+    download_file_to_path(raw_url, tmp_path, max_bytes, timeout, "mxtp binary")
 }
 
 /// Lexically normalizes `.` and `..` components without following symlinks on disk.
@@ -570,17 +599,105 @@ pub fn install_mxtp_from_release_base(
     install_verified_binary(home, &binary_url, target, &expected, max_bytes)
 }
 
-fn resolve_github_release_base() -> Result<String, String> {
-    if let Ok(override_url) = std::env::var("MIXTAPE_RELEASE_URL") {
-        let trimmed = override_url.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
-            let parsed = validate_download_url(trimmed)?;
-            if parsed.scheme() != "https" {
-                return Err("MIXTAPE_RELEASE_URL must use https://.".to_owned());
-            }
-            return Ok(trimmed.to_owned());
-        }
+fn is_safe_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag != "."
+        && tag != ".."
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn is_allowed_override_redirect_base(url: &Url) -> bool {
+    if url.query().is_some() {
+        return false;
     }
+    if url.scheme() == "https" {
+        return true;
+    }
+    #[cfg(test)]
+    if url.scheme() == "http"
+        && url
+            .host_str()
+            .is_some_and(|h| h == "127.0.0.1" || h.eq_ignore_ascii_case("localhost"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Extracts a release from a `/releases/latest` redirect's effective URL, strictly pinned to
+/// the production GitHub repository (`https://github.com/n0mahd/mixtape/releases/tag/<tag>`).
+pub(crate) fn extract_release_from_effective_url(effective: &str) -> Option<ResolvedRelease> {
+    let trimmed = effective.trim();
+    let rest = trimmed.strip_prefix(GITHUB_RELEASE_TAG_PREFIX)?;
+    let tag = rest.split(['?', '/', '#']).next().unwrap_or("");
+    if !is_safe_release_tag(tag) {
+        return None;
+    }
+    Some(ResolvedRelease {
+        tag: tag.to_owned(),
+        download_base: format!("{GITHUB_RELEASE_DOWNLOAD_PREFIX}{tag}"),
+        release_url: format!("{GITHUB_RELEASE_TAG_PREFIX}{tag}"),
+    })
+}
+
+/// Extracts a release from a `/releases/latest` redirect's effective URL, strictly pinned to
+/// `<allowed_override_base>/releases/tag/<tag>` when `MIXTAPE_RELEASE_URL` is explicitly set.
+pub(crate) fn extract_release_from_effective_url_for_override(
+    effective: &str,
+    raw_base: &str,
+) -> Option<ResolvedRelease> {
+    let trimmed = effective.trim();
+    let base = raw_base.trim().trim_end_matches('/');
+    let parsed_base = validate_download_url(base).ok()?;
+    if !is_allowed_override_redirect_base(&parsed_base) {
+        return None;
+    }
+    let tag_prefix = format!("{base}/releases/tag/");
+    let rest = trimmed.strip_prefix(&tag_prefix)?;
+    let tag = rest.split(['?', '/', '#']).next().unwrap_or("");
+    if !is_safe_release_tag(tag) {
+        return None;
+    }
+    Some(ResolvedRelease {
+        tag: tag.to_owned(),
+        download_base: format!("{base}/releases/download/{tag}"),
+        release_url: format!("{tag_prefix}{tag}"),
+    })
+}
+
+pub(crate) fn parse_release_override_url(raw: &str) -> Result<ResolvedRelease, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = validate_download_url(trimmed)?;
+    if parsed.scheme() != "https" {
+        return Err("MIXTAPE_RELEASE_URL must use https://.".to_owned());
+    }
+    let last_segment = parsed
+        .path_segments()
+        .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+        .unwrap_or("");
+    let tag = if is_safe_release_tag(last_segment) {
+        last_segment.to_owned()
+    } else {
+        String::new()
+    };
+    let release_url = if trimmed.starts_with(GITHUB_RELEASE_DOWNLOAD_PREFIX) && !tag.is_empty() {
+        format!("{GITHUB_RELEASE_TAG_PREFIX}{tag}")
+    } else {
+        trimmed.to_owned()
+    };
+    Ok(ResolvedRelease {
+        tag,
+        download_base: trimmed.to_owned(),
+        release_url,
+    })
+}
+
+fn resolve_release_via_redirect(
+    latest_url: &str,
+    allowed_override_base: Option<&str>,
+) -> Result<ResolvedRelease, String> {
     let curl = curl_path()?;
     let out = process::run(
         &curl,
@@ -602,7 +719,7 @@ fn resolve_github_release_base() -> Result<String, String> {
             "-w",
             "%{url_effective}",
             "--",
-            GITHUB_RELEASES_LATEST,
+            latest_url,
         ],
         Duration::from_secs(35),
         &[],
@@ -613,23 +730,44 @@ fn resolve_github_release_base() -> Result<String, String> {
                 .to_owned(),
         );
     }
-    let effective = out.text.trim();
-    let tag = effective
-        .strip_prefix(GITHUB_RELEASE_TAG_PREFIX)
-        .map_or("", |rest| rest.split(['?', '/', '#']).next().unwrap_or(""));
-    if tag.is_empty()
-        || tag == "."
-        || tag == ".."
-        || !tag
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    {
-        return Err(
-            "No published Mixtape GitHub release was found yet. Install mxtp from source or check the release page."
-                .to_owned(),
-        );
+    let resolved = match allowed_override_base {
+        Some(base) => extract_release_from_effective_url_for_override(&out.text, base),
+        None => extract_release_from_effective_url(&out.text),
+    };
+    resolved.ok_or_else(|| {
+        "No published Mixtape GitHub release was found yet. Install mxtp from source or check the release page."
+            .to_owned()
+    })
+}
+
+/// Resolves the latest Mixtape GitHub release tag, download base URL, and release page URL
+/// (honoring an HTTPS-only `MIXTAPE_RELEASE_URL` test/mirror override).
+pub(crate) fn resolve_github_release() -> Result<ResolvedRelease, String> {
+    if let Ok(override_url) = std::env::var("MIXTAPE_RELEASE_URL") {
+        let trimmed = override_url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            let parsed = validate_download_url(trimmed)?;
+            if parsed.scheme() != "https" {
+                return Err("MIXTAPE_RELEASE_URL must use https://.".to_owned());
+            }
+            if let Some(override_base) = trimmed.strip_suffix("/releases/latest") {
+                let parsed_base = validate_download_url(override_base)?;
+                if parsed_base.scheme() != "https" || parsed_base.query().is_some() {
+                    return Err(
+                        "MIXTAPE_RELEASE_URL must use https:// without query parameters."
+                            .to_owned(),
+                    );
+                }
+                return resolve_release_via_redirect(trimmed, Some(override_base));
+            }
+            return parse_release_override_url(trimmed);
+        }
     }
-    Ok(format!("{GITHUB_RELEASE_DOWNLOAD_PREFIX}{tag}"))
+    resolve_release_via_redirect(GITHUB_RELEASES_LATEST, None)
+}
+
+fn resolve_github_release_base() -> Result<String, String> {
+    resolve_github_release().map(|r| r.download_base)
 }
 
 fn install_verified_binary(
@@ -1699,5 +1837,97 @@ mod tests {
         fs::create_dir(logs4.join("mixtape-hub.log")).unwrap();
         let err5 = write_macos_hub_plist(home4.path(), &mxtp, &cfg).unwrap_err();
         assert!(err5.contains("non-regular"), "{err5}");
+    }
+
+    #[test]
+    fn production_release_redirect_pins_strictly_to_official_github_https_prefix() {
+        // Official GitHub HTTPS tag URL is accepted.
+        let ok = extract_release_from_effective_url(
+            "https://github.com/n0mahd/mixtape/releases/tag/v0.2.3",
+        )
+        .unwrap();
+        assert_eq!(ok.tag, "v0.2.3");
+        assert_eq!(
+            ok.download_base,
+            "https://github.com/n0mahd/mixtape/releases/download/v0.2.3"
+        );
+        assert_eq!(
+            ok.release_url,
+            "https://github.com/n0mahd/mixtape/releases/tag/v0.2.3"
+        );
+
+        // Arbitrary third-party hosts, plain HTTP, other GitHub repos, and unsafe tags MUST fail.
+        for bad in [
+            "https://evil.example/foo/releases/tag/v9.9.9",
+            "http://github.com/n0mahd/mixtape/releases/tag/v9.9.9",
+            "https://github.com/other/mixtape/releases/tag/v9.9.9",
+            "https://github.com/n0mahd/mixtape/releases/latest",
+            "https://github.com/n0mahd/mixtape/releases/tag/..",
+            "http://127.0.0.1:8080/releases/tag/v9.9.9",
+        ] {
+            assert_eq!(
+                extract_release_from_effective_url(bad),
+                None,
+                "production redirect parser unexpectedly accepted {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn override_release_redirect_pins_strictly_to_validated_override_base() {
+        let base = "https://mirror.example/mixtape";
+        let ok = extract_release_from_effective_url_for_override(
+            "https://mirror.example/mixtape/releases/tag/v1.2.3",
+            base,
+        )
+        .unwrap();
+        assert_eq!(ok.tag, "v1.2.3");
+        assert_eq!(
+            ok.download_base,
+            "https://mirror.example/mixtape/releases/download/v1.2.3"
+        );
+        assert_eq!(
+            ok.release_url,
+            "https://mirror.example/mixtape/releases/tag/v1.2.3"
+        );
+
+        // Redirect escaping the configured override base or downgrading to HTTP is rejected.
+        for bad in [
+            "https://evil.example/mixtape/releases/tag/v9.9.9",
+            "http://mirror.example/mixtape/releases/tag/v1.2.3",
+            "https://mirror.example/other/releases/tag/v1.2.3",
+            "https://github.com/n0mahd/mixtape/releases/tag/v1.2.3",
+        ] {
+            assert_eq!(
+                extract_release_from_effective_url_for_override(bad, base),
+                None,
+                "override redirect parser unexpectedly accepted {bad}"
+            );
+        }
+
+        // Non-HTTPS non-loopback override base is rejected even if effective matches it.
+        assert_eq!(
+            extract_release_from_effective_url_for_override(
+                "http://evil.example/foo/releases/tag/v9.9.9",
+                "http://evil.example/foo",
+            ),
+            None
+        );
+
+        // In tests, loopback HTTP mock override base stays pinned to that exact host:port/path.
+        let local_base = "http://127.0.0.1:18080/mock";
+        let local_ok = extract_release_from_effective_url_for_override(
+            "http://127.0.0.1:18080/mock/releases/tag/v0.9.0",
+            local_base,
+        )
+        .unwrap();
+        assert_eq!(local_ok.tag, "v0.9.0");
+        assert_eq!(
+            extract_release_from_effective_url_for_override(
+                "http://127.0.0.1:18081/mock/releases/tag/v0.9.0",
+                local_base,
+            ),
+            None
+        );
     }
 }

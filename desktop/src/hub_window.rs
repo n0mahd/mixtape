@@ -138,7 +138,8 @@ pub fn present_existing(app: &AppHandle) -> bool {
 /// explicit navigation target (`target.is_none()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExistingHubRecovery {
-    /// Leave the current document untouched (for example `/setup/<token>` or `/a/...`).
+    /// Leave the current document untouched (for example `/setup/<token>`, `/a/...`, `/s/...`,
+    /// or `/board/preview/...`).
     Preserve,
     /// The webview is missing a URL or drifted off the paired hub origin (e.g. `about:blank`):
     /// navigate directly back to `/`.
@@ -210,10 +211,16 @@ pub fn verify_ipc_origin(
     Ok(expected.to_owned())
 }
 
-/// Returns true for user/agent-authored artifact serving paths (`/a`, `/a/...`,
-/// `/s`, `/s/...`) that must never be allowed to invoke Desktop passkey IPC.
+/// Returns true for user/agent-authored artifact and preview serving paths (`/a`, `/a/...`,
+/// `/s`, `/s/...`, `/board/preview`, `/board/preview/...`) that must never be allowed to
+/// invoke Desktop IPC.
 fn is_untrusted_artifact_path(path: &str) -> bool {
-    path == "/a" || path.starts_with("/a/") || path == "/s" || path.starts_with("/s/")
+    path == "/a"
+        || path.starts_with("/a/")
+        || path == "/s"
+        || path.starts_with("/s/")
+        || path == "/board/preview"
+        || path.starts_with("/board/preview/")
 }
 
 /// Verifies a live Tauri [`Webview`] before servicing any `passkey_*` IPC command.
@@ -272,6 +279,44 @@ pub fn verify_this_machine_ipc(webview: &Webview) -> Result<(), PasskeyError> {
     })?;
     let expected = active_origin();
     verify_this_machine_origin(webview.label(), &url, expected.as_deref())
+}
+
+/// Pure origin and webview-label gate for read-only `get_update_status` IPC.
+///
+/// Fails closed unless:
+/// 1. `label == "main"` (unpaired/offline local webview), OR
+/// 2. `label == "hub"` on the exact paired `expected_origin` and NOT on an untrusted
+///    user/agent artifact or preview page (`/a`, `/a/...`, `/s`, `/s/...`, `/board/preview`,
+///    `/board/preview/...`).
+///
+/// # Errors
+/// Returns [`PasskeyError::Security`] for any other webview, origin, or artifact path.
+pub fn verify_update_status_origin(
+    label: &str,
+    url: &Url,
+    expected_origin: Option<&str>,
+) -> Result<(), PasskeyError> {
+    if label == crate::app::MAIN_LABEL {
+        return Ok(());
+    }
+    let _ = verify_ipc_origin(label, url, expected_origin)?;
+    Ok(())
+}
+
+/// Verifies a live Tauri [`Webview`] before servicing read-only `get_update_status`.
+///
+/// # Errors
+/// Fails closed with [`PasskeyError::Security`] unless called from `"main"` or from `"hub"`
+/// on the exact paired hub origin (excluding untrusted artifact paths).
+pub fn verify_update_status_ipc(webview: &Webview) -> Result<(), PasskeyError> {
+    if webview.label() == crate::app::MAIN_LABEL {
+        return Ok(());
+    }
+    let url = webview.url().map_err(|_| {
+        PasskeyError::Security("Couldn't verify the webview's current origin.".to_owned())
+    })?;
+    let expected = active_origin();
+    verify_update_status_origin(webview.label(), &url, expected.as_deref())
 }
 
 /// Pure origin, path, and webview-label gate for `install_linux_passkey_helper`: allowed
@@ -415,6 +460,32 @@ pub fn show_path(
         .map_err(|e| format!("Couldn't open the hub view: {e}"))
 }
 
+/// Navigates the `"hub"` child webview to `/_desktop/this-machine` (optionally focusing a
+/// validated fragment such as `"browser-signins"` or `"app-updates"`) inside `"shell"`.
+///
+/// # Errors
+/// When the hub webview cannot be created or navigated, or the fragment is invalid.
+pub fn show_this_machine_section(
+    app: &AppHandle,
+    origin: &str,
+    client_id: Option<&str>,
+    section: Option<&str>,
+) -> Result<(), String> {
+    let mut url = hub_path_url(origin, THIS_MACHINE_PATH)?;
+    if let Some(frag) = section {
+        if frag.is_empty()
+            || !frag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("Invalid section fragment.".to_owned());
+        }
+        url.set_fragment(Some(frag));
+    }
+    show_url(app, origin, client_id, Some(url))
+        .map_err(|e| format!("Couldn't open the hub view: {e}"))
+}
+
 /// Navigates the `"hub"` child webview to `/_desktop/this-machine` (or
 /// `/_desktop/this-machine#browser-signins` when `focus_cookies` is set) inside `"shell"`.
 ///
@@ -426,12 +497,12 @@ pub fn show_this_machine(
     client_id: Option<&str>,
     focus_cookies: bool,
 ) -> Result<(), String> {
-    let mut url = hub_path_url(origin, THIS_MACHINE_PATH)?;
-    if focus_cookies {
-        url.set_fragment(Some("browser-signins"));
-    }
-    show_url(app, origin, client_id, Some(url))
-        .map_err(|e| format!("Couldn't open the hub view: {e}"))
+    show_this_machine_section(
+        app,
+        origin,
+        client_id,
+        focus_cookies.then_some("browser-signins"),
+    )
 }
 
 /// Reloads the active `"hub"` child webview (or navigates back to `origin` if it drifted
@@ -631,8 +702,8 @@ pub fn build_passkey_init_script(
 
 /// Builds a tiny, safe top-frame JS check evaluated when unhiding `"hub"` without an explicit
 /// target path. Healthy Hub pages (`.frame`, `.signin`, `main`), `/setup/<token>`, `/a/...`,
-/// `/s/...`, in-progress loads, and active passkey ceremonies stay untouched; stuck non-HTML
-/// or empty/minimal error documents recover cleanly to `/`.
+/// `/s/...`, `/board/preview/...`, in-progress loads, and active passkey ceremonies stay
+/// untouched; stuck non-HTML or empty/minimal error documents recover cleanly to `/`.
 #[must_use]
 pub fn build_stuck_document_recovery_script(hub_origin: &str) -> String {
     let origin_js = serde_json::to_string(hub_origin).unwrap_or_else(|_| "\"\"".to_owned());
@@ -642,7 +713,7 @@ pub fn build_stuck_document_recovery_script(hub_origin: &str) -> String {
   if (window !== window.top || window.location.origin !== HUB_ORIGIN) return;
   if (document.readyState === "loading") return;
   var p = window.location.pathname || "";
-  if ((p.indexOf("/setup/") === 0 && p.length > 7) || p === "/a" || p.indexOf("/a/") === 0 || p === "/s" || p.indexOf("/s/") === 0) return;
+  if ((p.indexOf("/setup/") === 0 && p.length > 7) || p === "/a" || p.indexOf("/a/") === 0 || p === "/s" || p.indexOf("/s/") === 0 || p === "/board/preview" || p.indexOf("/board/preview/") === 0) return;
   if (window.__MIXTAPE_PASSKEY_BUSY__) return;
   var nonHtml = document.contentType !== "text/html";
   var brokenHtml = !document.querySelector(".frame, .signin, main") && (!document.body || document.body.children.length <= 1);
@@ -730,12 +801,15 @@ mod tests {
                 "accepted {bad}"
             );
         }
-        // User/agent-authored artifact paths (`/a`, `/a/...`, `/s`, `/s/...`) must fail closed.
+        // User/agent-authored artifact and board preview paths (`/a`, `/a/...`, `/s`, `/s/...`,
+        // `/board/preview`, `/board/preview/...`) must fail closed.
         for artifact in [
             "https://hub.example.ts.net:7443/a",
             "https://hub.example.ts.net:7443/a/demo/index.html",
             "https://hub.example.ts.net:7443/s",
             "https://hub.example.ts.net:7443/s/token/index.html",
+            "https://hub.example.ts.net:7443/board/preview",
+            "https://hub.example.ts.net:7443/board/preview/abc/index.html",
         ] {
             assert!(
                 matches!(
@@ -745,15 +819,17 @@ mod tests {
                 "accepted artifact path {artifact}"
             );
         }
-        // Hub's own `/artifacts` management UI remains allowed.
-        assert_eq!(
-            verify_ipc_origin(
-                "hub",
-                &at("https://hub.example.ts.net:7443/artifacts"),
-                Some(hub)
-            ),
-            Ok(hub.to_owned())
-        );
+        // Hub's own `/artifacts` and `/board` management UIs remain allowed.
+        for allowed in [
+            "https://hub.example.ts.net:7443/artifacts",
+            "https://hub.example.ts.net:7443/board",
+        ] {
+            assert_eq!(
+                verify_ipc_origin("hub", &at(allowed), Some(hub)),
+                Ok(hub.to_owned()),
+                "rejected valid hub path {allowed}"
+            );
+        }
     }
 
     #[test]
@@ -789,6 +865,8 @@ mod tests {
             "https://hub.example.ts.net:7443/skills",
             "https://hub.example.ts.net:7443/cookies",
             "https://hub.example.ts.net:7443/settings",
+            "https://hub.example.ts.net:7443/board/preview",
+            "https://hub.example.ts.net:7443/board/preview/abc/index.html",
             "https://hub.example.ts.net:7443/_desktop/this-machine/",
             "https://hub.example.ts.net:7443/_desktop/this-machine/extra",
         ] {
@@ -833,6 +911,84 @@ mod tests {
     }
 
     #[test]
+    fn verify_update_status_origin_allows_main_and_paired_hub_while_blocking_artifacts_and_foreign()
+    {
+        let hub = "https://hub.example.ts.net:7443";
+        let at = |s: &str| Url::parse(s).unwrap();
+
+        // Local unpaired/offline fallback webview `"main"` is allowed.
+        assert_eq!(
+            verify_update_status_origin("main", &at("tauri://localhost/index.html"), None),
+            Ok(())
+        );
+        // Paired `"hub"` pages (including `/` and `/skills` for the sidebar rail dot,
+        // and `/_desktop/this-machine`) are allowed for read-only `get_update_status`.
+        for ok in [
+            "https://hub.example.ts.net:7443/",
+            "https://hub.example.ts.net:7443/skills",
+            "https://hub.example.ts.net:7443/settings",
+            "https://hub.example.ts.net:7443/board",
+            "https://hub.example.ts.net:7443/_desktop/this-machine",
+            "https://hub.example.ts.net:7443/_desktop/this-machine#app-updates",
+        ] {
+            assert_eq!(
+                verify_update_status_origin("hub", &at(ok), Some(hub)),
+                Ok(()),
+                "rejected valid hub path {ok}"
+            );
+        }
+        // Untrusted artifact/preview paths, foreign origins, wrong ports/schemes, missing origin,
+        // and prompt window MUST fail closed.
+        for bad in [
+            "https://hub.example.ts.net:7443/a",
+            "https://hub.example.ts.net:7443/a/demo/index.html",
+            "https://hub.example.ts.net:7443/s",
+            "https://hub.example.ts.net:7443/s/token/index.html",
+            "https://hub.example.ts.net:7443/board/preview",
+            "https://hub.example.ts.net:7443/board/preview/abc/index.html",
+            "https://evil.example/",
+            "https://hub.example.ts.net/",
+            "http://hub.example.ts.net:7443/",
+        ] {
+            assert!(
+                matches!(
+                    verify_update_status_origin("hub", &at(bad), Some(hub)),
+                    Err(PasskeyError::Security(_))
+                ),
+                "accepted {bad}"
+            );
+        }
+        assert!(matches!(
+            verify_update_status_origin("hub", &at("https://hub.example.ts.net:7443/"), None),
+            Err(PasskeyError::Security(_))
+        ));
+        assert!(matches!(
+            verify_update_status_origin(
+                "passkey-prompt",
+                &at("https://hub.example.ts.net:7443/"),
+                Some(hub)
+            ),
+            Err(PasskeyError::Security(_))
+        ));
+
+        // Meanwhile write/update actions (`check_for_updates`, `install_app_update`,
+        // `restart_to_update`) go through `verify_this_machine_origin` and stay strictly
+        // blocked off `/_desktop/this-machine`.
+        assert!(matches!(
+            verify_this_machine_origin("hub", &at("https://hub.example.ts.net:7443/"), Some(hub)),
+            Err(PasskeyError::Security(_))
+        ));
+        assert!(matches!(
+            verify_this_machine_origin(
+                "hub",
+                &at("https://hub.example.ts.net:7443/skills"),
+                Some(hub)
+            ),
+            Err(PasskeyError::Security(_))
+        ));
+    }
+
+    #[test]
     fn verify_linux_helper_origin_allows_main_this_machine_and_settings_only() {
         let hub = "https://hub.example.ts.net:7443";
         let at = |s: &str| Url::parse(s).unwrap();
@@ -861,6 +1017,8 @@ mod tests {
             "https://hub.example.ts.net:7443/skills",
             "https://hub.example.ts.net:7443/cookies",
             "https://hub.example.ts.net:7443/a/demo/index.html",
+            "https://hub.example.ts.net:7443/board/preview",
+            "https://hub.example.ts.net:7443/board/preview/abc/index.html",
             "https://evil.example/settings",
         ] {
             assert!(
@@ -895,6 +1053,16 @@ mod tests {
         assert!(script.contains("apply_app_theme"));
         assert!(script.contains("remove_app_theme"));
         assert!(script.contains("connect_local_hub"));
+        assert!(script.contains("get_update_status"));
+        assert!(script.contains("check_for_updates"));
+        assert!(script.contains("install_app_update"));
+        assert!(script.contains("restart_to_update"));
+        assert!(script.contains("getUpdateStatus"));
+        assert!(script.contains("checkForUpdates"));
+        assert!(script.contains("installAppUpdate"));
+        assert!(script.contains("restartToUpdate"));
+        assert!(script.contains("currentPath === \"/board/preview\""));
+        assert!(script.contains("currentPath.indexOf(\"/board/preview/\") === 0"));
         assert!(!script.contains("sync_hub_theme"));
         assert!(!script.contains("__MIXTAPE_DESKTOP_THEME__"));
         assert!(script.contains("mixtapeNoLocalPasskey = true"));
@@ -1092,6 +1260,8 @@ mod tests {
             "https://hub.example.ts.net:7443/a/demo/index.html",
             "https://hub.example.ts.net:7443/s",
             "https://hub.example.ts.net:7443/s/token/index.html",
+            "https://hub.example.ts.net:7443/board/preview",
+            "https://hub.example.ts.net:7443/board/preview/abc/index.html",
         ] {
             assert_eq!(
                 plan_existing_hub_recovery(Some(&at(preserve)), hub),
@@ -1150,6 +1320,7 @@ mod tests {
         assert!(script.contains("p.indexOf(\"/setup/\") === 0"));
         assert!(script.contains("p.indexOf(\"/a/\") === 0"));
         assert!(script.contains("p.indexOf(\"/s/\") === 0"));
+        assert!(script.contains("p.indexOf(\"/board/preview/\") === 0"));
         assert!(script.contains("__MIXTAPE_PASSKEY_BUSY__"));
         assert!(script.contains("document.contentType !== \"text/html\""));
         assert!(script.contains("document.querySelector(\".frame, .signin, main\")"));

@@ -184,39 +184,60 @@
     });
   }
 
-  // Expose the strictly path-scoped desktop bridge ONLY on `/_desktop/this-machine`.
-  if (window.location.pathname === "/_desktop/this-machine" && !window.__MIXTAPE_DESKTOP__) {
-    var desktopApi = ObjectFreeze({
-      getStatus: function () { return callDesktopIpc("get_status", {}); },
-      syncNow: function () { return callDesktopIpc("sync_now", {}); },
-      cliStatus: function () { return callDesktopIpc("cli_status", {}); },
-      setCookieConsent: function (role, enabled) {
-        return callDesktopIpc("set_cookie_consent", { role: role, enabled: !!enabled });
-      },
-      syncCookiesNow: function () { return callDesktopIpc("sync_cookies_now", {}); },
-      launchCookieBrowser: function () { return callDesktopIpc("launch_cookie_browser", {}); },
-      setT3Overlay: function (enabled) {
-        return callDesktopIpc("set_t3_overlay", { enabled: !!enabled });
-      },
-      setHerdrOverlay: function (enabled) {
-        return callDesktopIpc("set_herdr_overlay", { enabled: !!enabled });
-      },
-      setBoardRemoteActions: function (enabled) {
-        return callDesktopIpc("set_board_remote_actions", { enabled: !!enabled });
-      },
-      applyAppTheme: function (appId, mode, installOnly) {
-        return callDesktopIpc("apply_app_theme", {
-          appId: appId,
-          mode: mode,
-          installOnly: !!installOnly
-        });
-      },
-      removeAppTheme: function (appId) {
-        return callDesktopIpc("remove_app_theme", { appId: appId });
-      },
-      connectLocalHub: function () { return callDesktopIpc("connect_local_hub", {}); },
-      installLinuxHelper: function () { return callIpc("install_linux_passkey_helper", {}); }
-    });
+  // Expose the strictly path-scoped desktop bridge on `/_desktop/this-machine`,
+  // and expose ONLY read-only `getUpdateStatus` on other non-artifact paired Hub pages
+  // (so the sidebar rail dot in `base.html` can query update status without widening writes).
+  // Untrusted user/agent artifact and Work Board preview pages never receive Desktop or passkey IPC bridges.
+  var currentPath = window.location.pathname || "";
+  var isArtifactPath =
+    currentPath === "/a" ||
+    currentPath.indexOf("/a/") === 0 ||
+    currentPath === "/s" ||
+    currentPath.indexOf("/s/") === 0 ||
+    currentPath === "/board/preview" ||
+    currentPath.indexOf("/board/preview/") === 0;
+  if (isArtifactPath) return;
+  if (!window.__MIXTAPE_DESKTOP__) {
+    var desktopApi =
+      window.location.pathname === "/_desktop/this-machine"
+        ? ObjectFreeze({
+            getStatus: function () { return callDesktopIpc("get_status", {}); },
+            syncNow: function () { return callDesktopIpc("sync_now", {}); },
+            cliStatus: function () { return callDesktopIpc("cli_status", {}); },
+            setCookieConsent: function (role, enabled) {
+              return callDesktopIpc("set_cookie_consent", { role: role, enabled: !!enabled });
+            },
+            syncCookiesNow: function () { return callDesktopIpc("sync_cookies_now", {}); },
+            launchCookieBrowser: function () { return callDesktopIpc("launch_cookie_browser", {}); },
+            setT3Overlay: function (enabled) {
+              return callDesktopIpc("set_t3_overlay", { enabled: !!enabled });
+            },
+            setHerdrOverlay: function (enabled) {
+              return callDesktopIpc("set_herdr_overlay", { enabled: !!enabled });
+            },
+            setBoardRemoteActions: function (enabled) {
+              return callDesktopIpc("set_board_remote_actions", { enabled: !!enabled });
+            },
+            applyAppTheme: function (appId, mode, installOnly) {
+              return callDesktopIpc("apply_app_theme", {
+                appId: appId,
+                mode: mode,
+                installOnly: !!installOnly
+              });
+            },
+            removeAppTheme: function (appId) {
+              return callDesktopIpc("remove_app_theme", { appId: appId });
+            },
+            connectLocalHub: function () { return callDesktopIpc("connect_local_hub", {}); },
+            installLinuxHelper: function () { return callIpc("install_linux_passkey_helper", {}); },
+            getUpdateStatus: function () { return callDesktopIpc("get_update_status", {}); },
+            checkForUpdates: function () { return callDesktopIpc("check_for_updates", {}); },
+            installAppUpdate: function () { return callDesktopIpc("install_app_update", {}); },
+            restartToUpdate: function () { return callDesktopIpc("restart_to_update", {}); }
+          })
+        : ObjectFreeze({
+            getUpdateStatus: function () { return callDesktopIpc("get_update_status", {}); }
+          });
     try {
       ObjectDefineProperty(window, "__MIXTAPE_DESKTOP__", {
         value: desktopApi,

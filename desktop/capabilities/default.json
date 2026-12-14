@@ -26,6 +26,10 @@
     "allow-hub-setup-checks",
     "allow-open-hub-first-run",
     "allow-setup-local-hub",
-    "allow-install-linux-passkey-helper"
+    "allow-install-linux-passkey-helper",
+    "allow-get-update-status",
+    "allow-check-for-updates",
+    "allow-install-app-update",
+    "allow-restart-to-update"
   ]
 }

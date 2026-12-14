@@ -402,6 +402,10 @@ project_roots = ["~/Projects"]
                 "allow-apply-app-theme",
                 "allow-remove-app-theme",
                 "allow-connect-local-hub",
+                "allow-get-update-status",
+                "allow-check-for-updates",
+                "allow-install-app-update",
+                "allow-restart-to-update",
             ]
         );
         for forbidden in [

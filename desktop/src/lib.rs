@@ -22,3 +22,4 @@ pub mod process;
 pub mod services;
 pub mod setup;
 pub mod status;
+pub mod updater;
