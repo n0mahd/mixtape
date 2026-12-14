@@ -396,12 +396,22 @@ em { font-style: normal; font-weight: 400; }
   content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
   background: var(--live); margin-right: 5px; vertical-align: 1px;
 }
+.pill.pill-warn { color: var(--ink); font-weight: 600; }
+.pill.pill-warn::before {
+  content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--locked); margin-right: 5px; vertical-align: 1px;
+}
+.pill.pill-bad { color: var(--problem); font-weight: 600; }
+.pill.pill-bad::before {
+  content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--problem); margin-right: 5px; vertical-align: 1px;
+}
 
 /* Keys: a lit top rim, a 2px bottom edge, a 1px press. */
 .key {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   min-height: 34px; padding: 0 14px;
-  font: 500 13px/1 var(--ui); color: var(--ink);
+  font: 500 13px/1 var(--ui); color: var(--ink); text-decoration: none;
   background: var(--surface); border: 1px solid var(--hair); border-radius: var(--rad-sm);
   box-shadow: inset 0 1px 0 var(--bevel), 0 2px 0 var(--plain-edge);
   cursor: pointer; transition: background-color .12s, transform .08s, box-shadow .08s;
@@ -641,6 +651,33 @@ em { font-style: normal; font-weight: 400; }
 }
 .agents li .where { color: var(--muted); font: 400 11px var(--mono); margin-left: 6px; }
 .agents li.host { color: var(--muted); }
+
+/* Compact Mixtape Desktop update strip (unpaired onboarding & offline fallback). */
+.update-bar {
+  display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px;
+  padding: 11px 14px; border-radius: var(--rad);
+  background: var(--surface-head); border: 1px solid var(--hair);
+  box-shadow: inset 0 1px 0 var(--bevel);
+  transition: border-color .15s, background-color .15s, box-shadow .15s;
+}
+.update-bar[data-state="available"],
+.update-bar[data-state="downloading"],
+.update-bar[data-state="installing"] {
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--locked) 52%, var(--hair));
+  box-shadow: var(--sheet-shadow);
+}
+.update-bar[data-state="ready_to_restart"] {
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--live) 52%, var(--hair));
+  box-shadow: var(--sheet-shadow);
+}
+.update-bar-main { display: flex; flex-direction: column; gap: 4px; flex: 1 1 220px; min-width: 0; }
+.update-bar-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.update-bar-name { font-size: 13px; font-weight: 600; color: var(--ink); }
+.update-bar-desc { overflow-wrap: anywhere; }
+.update-bar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none; }
+.update-bar .notice { margin-top: 2px; padding: 7px 10px; }
 
 /* ------------------------------------------------------------ responsive (matches Hub mixtape.css) */
 @media (max-width: 1000px) {

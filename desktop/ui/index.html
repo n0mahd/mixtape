@@ -509,6 +509,31 @@
               <button type="button" class="link" id="reconfigure">Pair again or switch hubs</button>
             </p>
           </section>
+
+          <!-- Compact Mixtape Desktop update strip (shown on both unpaired onboarding & offline dashboard). -->
+          <section class="update-bar" id="app-updates-bar" aria-label="Mixtape Desktop updates" hidden>
+            <div class="update-bar-main">
+              <div class="update-bar-title">
+                <span class="update-bar-name">Mixtape Desktop</span>
+                <span class="pill mono" id="app-updates-version" hidden></span>
+                <span class="pill" id="app-updates-pill" hidden></span>
+              </div>
+              <p class="update-bar-desc muted small" id="app-updates-desc"></p>
+              <p class="notice problem" id="app-updates-error" role="alert" hidden></p>
+            </div>
+            <div class="update-bar-actions">
+              <button type="button" class="key small" id="app-updates-check">
+                <span class="spinner" aria-hidden="true"></span><span class="label-text">Check for updates</span>
+              </button>
+              <button type="button" class="key primary small" id="app-updates-install" hidden>
+                <span class="spinner" aria-hidden="true"></span><span class="label-text">Update</span>
+              </button>
+              <button type="button" class="key primary small" id="app-updates-restart" hidden>
+                <span class="spinner" aria-hidden="true"></span><span class="label-text">Restart Mixtape</span>
+              </button>
+              <a class="key small" id="app-updates-release-link" href="https://github.com/n0mahd/mixtape/releases/latest" target="_blank" rel="noopener noreferrer" hidden>Release notes</a>
+            </div>
+          </section>
         </div>
       </main>
     </div>

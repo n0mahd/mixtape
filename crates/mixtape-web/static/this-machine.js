@@ -18,6 +18,10 @@
   var syncBusy = false;
   var connectBusy = false;
   var themeBusy = {};
+  var updateStatus = null;
+  var updateBusy = false;
+  var updatePollTimer = 0;
+  var RELEASES_FALLBACK_URL = "https://github.com/n0mahd/mixtape/releases/latest";
 
   function $(id) { return document.getElementById(id); }
   function show(el, on) { if (el) el.hidden = !on; }
@@ -112,9 +116,293 @@
     show(el, true);
   }
 
+  function formatVersion(raw) {
+    if (typeof raw !== "string") return "";
+    var clean = raw.trim().replace(/^[vV]/, "");
+    return clean ? "v" + clean : "";
+  }
+
+  function safeReleaseUrl(raw) {
+    if (typeof raw !== "string") return null;
+    var trimmed = raw.trim();
+    if (trimmed.indexOf("https://") !== 0) return null;
+    try {
+      var u = new URL(trimmed);
+      if (u.protocol !== "https:" || u.hostname !== "github.com") return null;
+      return u.href;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function dispatchUpdateStatus(st) {
+    try {
+      document.dispatchEvent(new CustomEvent("mixtape:desktop-update", { detail: st || null }));
+    } catch (_) { /* ignore */ }
+  }
+
+  function stopUpdateFastPoll() {
+    if (updatePollTimer) {
+      clearInterval(updatePollTimer);
+      updatePollTimer = 0;
+    }
+  }
+
+  function startUpdateFastPoll() {
+    if (updatePollTimer || !desktop || typeof desktop.getUpdateStatus !== "function") return;
+    updatePollTimer = setInterval(function () {
+      if (document.visibilityState !== "visible") return;
+      desktop.getUpdateStatus().then(function (st) {
+        if (st) renderAppUpdates(st);
+        var active = st && (st.state === "checking" || st.state === "downloading" || st.state === "installing");
+        if (!active && !updateBusy) stopUpdateFastPoll();
+      }, function () { /* ignore transient poll errors */ });
+    }, 600);
+  }
+
+  function renderAppUpdates(st) {
+    var hasIpc = !!(desktop && typeof desktop.getUpdateStatus === "function");
+    var pill = $("tm-updates-pill");
+    var titleEl = $("tm-updates-title");
+    var descEl = $("tm-updates-desc");
+    var versionEl = $("tm-updates-version");
+    var feedbackEl = $("tm-updates-feedback");
+    var checkBtn = $("tm-updates-check");
+    var installBtn = $("tm-updates-install");
+    var restartBtn = $("tm-updates-restart");
+    var releaseLink = $("tm-updates-release-link");
+    var cliDisc = $("tm-updates-cli-disclosure");
+
+    if (!hasIpc) {
+      setBadge(pill, "Manual update", "tm-badge-muted");
+      text(titleEl, "Mixtape Desktop");
+      text(descEl, "Update Mixtape Desktop to check for and install new releases in one click.");
+      show(versionEl, false);
+      setFeedback(feedbackEl, null, false);
+      show(checkBtn, false);
+      show(installBtn, false);
+      show(restartBtn, false);
+      if (releaseLink) {
+        releaseLink.setAttribute("href", RELEASES_FALLBACK_URL);
+        text(releaseLink, "GitHub Releases");
+        show(releaseLink, true);
+      }
+      show(cliDisc, true);
+      return;
+    }
+
+    if (!st || typeof st !== "object") return;
+    updateStatus = st;
+    dispatchUpdateStatus(st);
+
+    var state = String(st.state || "idle");
+    var curVer = formatVersion(st.current_version);
+    var latestVer = formatVersion(st.latest_version);
+    var safeUrl = safeReleaseUrl(st.release_url);
+    var canInstall = !!(st.can_self_update && typeof desktop.installAppUpdate === "function");
+    var canRestart = !!(st.can_restart !== false && typeof desktop.restartToUpdate === "function");
+    var canCheck = typeof desktop.checkForUpdates === "function";
+
+    text(titleEl, "Mixtape Desktop");
+    text(versionEl, curVer);
+    show(versionEl, !!curVer);
+
+    show(checkBtn, false);
+    show(installBtn, false);
+    show(restartBtn, false);
+    show(releaseLink, false);
+    show(cliDisc, false);
+    setFeedback(feedbackEl, null, false);
+
+    if (state === "checking") {
+      setBadge(pill, "Checking…", "badge-warn");
+      text(descEl, "Checking for Mixtape Desktop updates…");
+      if (checkBtn) {
+        text(checkBtn, "Checking…");
+        checkBtn.disabled = true;
+        show(checkBtn, true);
+      }
+      startUpdateFastPoll();
+      return;
+    }
+
+    if (state === "downloading" || state === "installing") {
+      var label = state === "downloading" ? "Downloading…" : "Installing…";
+      setBadge(pill, label, "badge-warn");
+      text(
+        descEl,
+        st.message || (state === "downloading"
+          ? "Downloading and verifying the update…"
+          : "Installing the update…")
+      );
+      if (installBtn) {
+        text(installBtn, label);
+        installBtn.disabled = true;
+        show(installBtn, true);
+      }
+      startUpdateFastPoll();
+      return;
+    }
+
+    if (!updateBusy) stopUpdateFastPoll();
+
+    if (state === "ready_to_restart") {
+      setBadge(pill, "Ready to restart", "badge-ok");
+      text(
+        descEl,
+        st.message || (latestVer
+          ? "Version " + latestVer + " is installed. Restart Mixtape Desktop to finish updating."
+          : "The update is installed. Restart Mixtape Desktop to finish updating.")
+      );
+      if (restartBtn && canRestart) {
+        if (!updateBusy) text(restartBtn, "Restart Mixtape");
+        restartBtn.disabled = updateBusy;
+        show(restartBtn, true);
+      }
+      if (releaseLink && safeUrl) {
+        releaseLink.setAttribute("href", safeUrl);
+        text(releaseLink, "Release notes");
+        show(releaseLink, true);
+      }
+      return;
+    }
+
+    if (state === "available") {
+      setBadge(pill, latestVer ? "Update available · " + latestVer : "Update available", "badge-warn");
+      if (canInstall) {
+        text(
+          descEl,
+          latestVer
+            ? "Version " + latestVer + " is ready to download, verify, and install."
+            : "A newer version of Mixtape Desktop is ready to install."
+        );
+        if (installBtn) {
+          text(installBtn, latestVer ? "Update to " + latestVer : "Update");
+          installBtn.disabled = updateBusy;
+          show(installBtn, true);
+        }
+        if (releaseLink && safeUrl) {
+          releaseLink.setAttribute("href", safeUrl);
+          text(releaseLink, "Release notes");
+          show(releaseLink, true);
+        }
+      } else {
+        text(
+          descEl,
+          st.unsupported_reason || st.message || "A newer version is available. Download the latest release or run the installer to update."
+        );
+        if (checkBtn && canCheck) {
+          text(checkBtn, "Check for updates");
+          checkBtn.disabled = updateBusy;
+          show(checkBtn, true);
+        }
+        if (releaseLink) {
+          releaseLink.setAttribute("href", safeUrl || RELEASES_FALLBACK_URL);
+          text(releaseLink, safeUrl ? "Release notes" : "GitHub Releases");
+          show(releaseLink, true);
+        }
+        show(cliDisc, true);
+      }
+      return;
+    }
+
+    if (state === "unsupported") {
+      setBadge(pill, "Manual update", "tm-badge-muted");
+      text(
+        descEl,
+        st.unsupported_reason || st.message || "In-app updates aren't available for this install. Download the latest release from GitHub."
+      );
+      if (releaseLink) {
+        releaseLink.setAttribute("href", safeUrl || RELEASES_FALLBACK_URL);
+        text(releaseLink, "GitHub Releases");
+        show(releaseLink, true);
+      }
+      show(cliDisc, true);
+      return;
+    }
+
+    if (state === "error") {
+      setBadge(pill, "Check failed", "badge-problem");
+      text(
+        descEl,
+        st.checked_at_unix
+          ? "Last checked " + ago(st.checked_at_unix).toLowerCase() + "."
+          : "Check for new Mixtape Desktop releases."
+      );
+      setFeedback(feedbackEl, st.error || "Couldn't check for updates.", true);
+      if (checkBtn && canCheck) {
+        text(checkBtn, "Check for updates");
+        checkBtn.disabled = updateBusy;
+        show(checkBtn, true);
+      }
+      if (st.can_self_update === false) {
+        if (releaseLink) {
+          releaseLink.setAttribute("href", safeUrl || RELEASES_FALLBACK_URL);
+          text(releaseLink, "GitHub Releases");
+          show(releaseLink, true);
+        }
+        show(cliDisc, true);
+      }
+      return;
+    }
+
+    if (state === "up_to_date") {
+      setBadge(pill, "Up to date", "badge-ok");
+      var checkedText = st.checked_at_unix ? ago(st.checked_at_unix) : "";
+      text(
+        descEl,
+        checkedText
+          ? "You're on the latest version. Checked " + checkedText.toLowerCase() + "."
+          : "You're on the latest version."
+      );
+      if (checkBtn && canCheck) {
+        text(checkBtn, "Check for updates");
+        checkBtn.disabled = updateBusy;
+        show(checkBtn, true);
+      }
+      if (st.can_self_update === false && st.unsupported_reason) {
+        if (releaseLink) {
+          releaseLink.setAttribute("href", safeUrl || RELEASES_FALLBACK_URL);
+          text(releaseLink, "GitHub Releases");
+          show(releaseLink, true);
+        }
+        show(cliDisc, true);
+      }
+      return;
+    }
+
+    // Default: idle
+    setBadge(pill, "Not checked", "tm-badge-muted");
+    text(descEl, "Check for new Mixtape Desktop releases and install them in one click.");
+    if (checkBtn && canCheck) {
+      text(checkBtn, "Check for updates");
+      checkBtn.disabled = updateBusy;
+      show(checkBtn, true);
+    }
+    if (st.can_self_update === false && st.unsupported_reason) {
+      if (releaseLink) {
+        releaseLink.setAttribute("href", safeUrl || RELEASES_FALLBACK_URL);
+        text(releaseLink, "GitHub Releases");
+        show(releaseLink, true);
+      }
+      show(cliDisc, true);
+    }
+  }
+
+  function refreshUpdateStatus() {
+    if (!desktop || typeof desktop.getUpdateStatus !== "function") {
+      renderAppUpdates(null);
+      return Promise.resolve();
+    }
+    return desktop.getUpdateStatus().then(function (st) {
+      if (st) renderAppUpdates(st);
+    }, function () { /* keep last known state on transient poll error */ });
+  }
+
   function applyHashFocus() {
     var cookiesFocused = window.location.hash === "#browser-signins";
     var boardFocused = window.location.hash === "#work-board";
+    var updatesFocused = window.location.hash === "#app-updates";
     show($("tm-back-cookies"), cookiesFocused);
     show($("tm-focus-bar"), cookiesFocused);
     show($("tm-back-board"), boardFocused);
@@ -123,11 +411,17 @@
     if (cookiesCard) cookiesCard.classList.toggle("tm-focus-highlight", cookiesFocused);
     var boardCard = $("work-board");
     if (boardCard) boardCard.classList.toggle("tm-focus-highlight", boardFocused);
-    var activeCard = boardFocused ? boardCard : (cookiesFocused ? cookiesCard : null);
+    var updatesCard = $("app-updates");
+    if (updatesCard) updatesCard.classList.toggle("tm-focus-highlight", updatesFocused);
+    var activeCard = updatesFocused
+      ? updatesCard
+      : (boardFocused ? boardCard : (cookiesFocused ? cookiesCard : null));
     if (activeCard) {
       var keepTop = function () {
         if (activeCard.offsetTop + activeCard.offsetHeight <= window.innerHeight) {
           window.scrollTo(0, 0);
+        } else if (updatesFocused && typeof activeCard.scrollIntoView === "function") {
+          activeCard.scrollIntoView({ block: "start" });
         }
       };
       if (typeof window.requestAnimationFrame === "function") {
@@ -637,9 +931,12 @@
         return refresh();
       }
     };
-    return desktop.getStatus().then(render, function (e) {
-      showToast(errorText(e));
-    }).then(finish, finish);
+    return Promise.all([
+      desktop.getStatus().then(render, function (e) {
+        showToast(errorText(e));
+      }),
+      refreshUpdateStatus()
+    ]).then(finish, finish);
   }
 
   function wireActions() {
@@ -929,6 +1226,78 @@
         });
       });
     }
+
+    var checkUpdatesBtn = $("tm-updates-check");
+    if (checkUpdatesBtn) {
+      checkUpdatesBtn.addEventListener("click", function () {
+        if (updateBusy || !desktop || typeof desktop.checkForUpdates !== "function") return;
+        updateBusy = true;
+        setFeedback($("tm-updates-feedback"), null, false);
+        setBadge($("tm-updates-pill"), "Checking…", "badge-warn");
+        text($("tm-updates-desc"), "Checking for Mixtape Desktop updates…");
+        checkUpdatesBtn.disabled = true;
+        text(checkUpdatesBtn, "Checking…");
+        startUpdateFastPoll();
+        desktop.checkForUpdates().then(function (st) {
+          updateBusy = false;
+          stopUpdateFastPoll();
+          if (st) renderAppUpdates(st);
+          else refreshUpdateStatus();
+        }, function (e) {
+          updateBusy = false;
+          stopUpdateFastPoll();
+          if (updateStatus) renderAppUpdates(updateStatus);
+          else setBadge($("tm-updates-pill"), "Check failed", "badge-problem");
+          setFeedback($("tm-updates-feedback"), errorText(e), true);
+          checkUpdatesBtn.disabled = false;
+          text(checkUpdatesBtn, "Check for updates");
+        });
+      });
+    }
+
+    var installUpdateBtn = $("tm-updates-install");
+    if (installUpdateBtn) {
+      installUpdateBtn.addEventListener("click", function () {
+        if (updateBusy || !desktop || typeof desktop.installAppUpdate !== "function") return;
+        updateBusy = true;
+        setFeedback($("tm-updates-feedback"), null, false);
+        setBadge($("tm-updates-pill"), "Downloading…", "badge-warn");
+        text($("tm-updates-desc"), "Downloading and verifying the update…");
+        installUpdateBtn.disabled = true;
+        text(installUpdateBtn, "Downloading…");
+        startUpdateFastPoll();
+        desktop.installAppUpdate().then(function (st) {
+          updateBusy = false;
+          stopUpdateFastPoll();
+          if (st) renderAppUpdates(st);
+          else refreshUpdateStatus();
+        }, function (e) {
+          updateBusy = false;
+          stopUpdateFastPoll();
+          if (updateStatus) renderAppUpdates(updateStatus);
+          setFeedback($("tm-updates-feedback"), errorText(e), true);
+        });
+      });
+    }
+
+    var restartUpdateBtn = $("tm-updates-restart");
+    if (restartUpdateBtn) {
+      restartUpdateBtn.addEventListener("click", function () {
+        if (updateBusy || !desktop || typeof desktop.restartToUpdate !== "function") return;
+        updateBusy = true;
+        setFeedback($("tm-updates-feedback"), null, false);
+        restartUpdateBtn.disabled = true;
+        text(restartUpdateBtn, "Restarting…");
+        desktop.restartToUpdate().then(function () {
+          // Process exits cleanly on relaunch; keep busy text until terminated.
+        }, function (e) {
+          updateBusy = false;
+          restartUpdateBtn.disabled = false;
+          text(restartUpdateBtn, "Restart Mixtape");
+          setFeedback($("tm-updates-feedback"), errorText(e), true);
+        });
+      });
+    }
   }
 
   function init() {
@@ -949,7 +1318,9 @@
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", function () {
       if (document.visibilityState === "visible") refresh();
+      else stopUpdateFastPoll();
     });
+    window.addEventListener("pagehide", stopUpdateFastPoll);
     setInterval(function () {
       if (document.visibilityState === "visible") refresh();
     }, POLL_MS);

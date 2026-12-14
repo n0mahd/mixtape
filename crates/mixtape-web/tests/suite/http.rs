@@ -383,8 +383,13 @@ async fn desktop_this_machine_renders_native_tab_for_desktop_v2_and_fallback_for
     assert!(
         body.contains(r#"id="app-themes""#)
             && body.contains(r#"id="browser-signins""#)
-            && body.contains(r#"id="work-board""#),
+            && body.contains(r#"id="work-board""#)
+            && body.contains(r#"id="app-updates""#),
         "native sections missing for desktop v2:\n{body}"
+    );
+    assert!(
+        body.contains(r#"data-desktop-update-dot hidden aria-hidden="true""#),
+        "hidden desktop update dot missing from rail:\n{body}"
     );
     assert!(
         body.contains(r#"id="tm-fallback" aria-labelledby="this-machine-fallback" hidden"#),

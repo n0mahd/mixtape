@@ -16,6 +16,9 @@
   var hubInfo = null;
   var hubMode = "tailscale";
   var hubWizardBusy = false;
+  var updateStatus = null;
+  var updateBusy = false;
+  var RELEASES_FALLBACK_URL = "https://github.com/n0mahd/mixtape/releases/latest";
 
   function $(id) { return document.getElementById(id); }
   function show(el, on) { if (el) el.hidden = !on; }
@@ -139,6 +142,7 @@
     var focused = !!(cookiesFocused && s && s.paired && !onboardingForced);
     dash.classList.toggle("cookies-focus", focused);
     show($("cookies-focus-footer"), focused);
+    if (updateStatus) show($("app-updates-bar"), !focused);
     text($("dash-title"), focused ? "Browser sign-ins" : "This machine");
     text($("cookies-heading"), focused
       ? (s.machine_name ? "Browser sign-ins on " + s.machine_name : "Browser sign-ins on this machine")
@@ -817,6 +821,249 @@
     }, function (e) { toast(errorText(e)); }).then(function () { b.disabled = false; });
   }
 
+  // ---------------------------------------------------------------- app updates
+  function formatVersion(raw) {
+    if (typeof raw !== "string") return "";
+    var clean = raw.trim().replace(/^[vV]/, "");
+    return clean ? "v" + clean : "";
+  }
+
+  function safeReleaseUrl(raw) {
+    if (typeof raw !== "string") return null;
+    var trimmed = raw.trim();
+    if (trimmed.indexOf("https://") !== 0) return null;
+    try {
+      var u = new URL(trimmed);
+      if (u.protocol !== "https:" || u.hostname !== "github.com") return null;
+      return u.href;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function setUpdatePill(label, cls) {
+    var pill = $("app-updates-pill");
+    if (!pill) return;
+    if (!label) {
+      show(pill, false);
+      return;
+    }
+    text(pill, label);
+    pill.className = "pill" + (cls ? " " + cls : "");
+    show(pill, true);
+  }
+
+  function renderAppUpdates(st) {
+    var bar = $("app-updates-bar");
+    if (!bar || !st || typeof st !== "object") return;
+    updateStatus = st;
+    var state = String(st.state || "idle");
+    bar.setAttribute("data-state", state);
+    show(bar, !cookiesFocused);
+
+    var curVer = formatVersion(st.current_version);
+    var latestVer = formatVersion(st.latest_version);
+    var safeUrl = safeReleaseUrl(st.release_url);
+
+    var verEl = $("app-updates-version");
+    text(verEl, curVer);
+    show(verEl, !!curVer);
+
+    var descEl = $("app-updates-desc");
+    var errEl = $("app-updates-error");
+    var checkBtn = $("app-updates-check");
+    var installBtn = $("app-updates-install");
+    var restartBtn = $("app-updates-restart");
+    var releaseLink = $("app-updates-release-link");
+
+    show(errEl, false);
+    show(checkBtn, false);
+    show(installBtn, false);
+    show(restartBtn, false);
+    show(releaseLink, false);
+    busy(checkBtn, false, "Check for updates");
+    busy(installBtn, false, latestVer ? "Update to " + latestVer : "Update");
+    busy(restartBtn, false, "Restart Mixtape");
+
+    if (state === "checking") {
+      setUpdatePill("Checking…", "pill-warn");
+      text(descEl, "Checking for Mixtape Desktop updates…");
+      busy(checkBtn, true, "Checking…");
+      show(checkBtn, true);
+      return;
+    }
+
+    if (state === "downloading" || state === "installing") {
+      var progressLabel = state === "downloading" ? "Downloading…" : "Installing…";
+      setUpdatePill(progressLabel, "pill-warn");
+      text(
+        descEl,
+        st.message || (state === "downloading"
+          ? "Downloading and verifying update…"
+          : "Installing update…")
+      );
+      busy(installBtn, true, progressLabel);
+      show(installBtn, true);
+      return;
+    }
+
+    if (state === "ready_to_restart") {
+      setUpdatePill("Ready to restart", "pill-on");
+      text(
+        descEl,
+        st.message || (latestVer
+          ? "Version " + latestVer + " is installed. Restart Mixtape Desktop to finish."
+          : "Update installed. Restart Mixtape Desktop to finish.")
+      );
+      if (st.can_restart !== false) {
+        busy(restartBtn, updateBusy, updateBusy ? "Restarting…" : "Restart Mixtape");
+        show(restartBtn, true);
+      }
+      if (safeUrl) {
+        releaseLink.setAttribute("href", safeUrl);
+        text(releaseLink, "Release notes");
+        show(releaseLink, true);
+      }
+      return;
+    }
+
+    if (state === "available") {
+      setUpdatePill(latestVer ? "Update available · " + latestVer : "Update available", "pill-warn");
+      if (st.can_self_update) {
+        text(
+          descEl,
+          latestVer
+            ? "Version " + latestVer + " is ready to download, verify, and install."
+            : "A newer version of Mixtape Desktop is ready to install."
+        );
+        busy(installBtn, updateBusy, latestVer ? "Update to " + latestVer : "Update");
+        show(installBtn, true);
+        if (safeUrl) {
+          releaseLink.setAttribute("href", safeUrl);
+          text(releaseLink, "Release notes");
+          show(releaseLink, true);
+        }
+      } else {
+        text(
+          descEl,
+          st.unsupported_reason || st.message || "A newer version is available. Download the latest release from GitHub."
+        );
+        busy(checkBtn, updateBusy, "Check for updates");
+        show(checkBtn, true);
+        releaseLink.setAttribute("href", safeUrl || RELEASES_FALLBACK_URL);
+        text(releaseLink, safeUrl ? "Release notes" : "GitHub Releases");
+        show(releaseLink, true);
+      }
+      return;
+    }
+
+    if (state === "unsupported") {
+      setUpdatePill("Manual update", "");
+      text(
+        descEl,
+        st.unsupported_reason || st.message || "In-app updates aren't available for this install. Download the latest release from GitHub."
+      );
+      releaseLink.setAttribute("href", safeUrl || RELEASES_FALLBACK_URL);
+      text(releaseLink, "GitHub Releases");
+      show(releaseLink, true);
+      return;
+    }
+
+    if (state === "error") {
+      setUpdatePill("Check failed", "pill-bad");
+      text(descEl, st.checked_at_unix ? "Last checked " + ago(st.checked_at_unix).toLowerCase() + "." : "Check for new Mixtape Desktop releases.");
+      text(errEl, st.error || "Couldn't check for updates.");
+      show(errEl, true);
+      busy(checkBtn, updateBusy, "Check for updates");
+      show(checkBtn, true);
+      return;
+    }
+
+    if (state === "up_to_date") {
+      setUpdatePill("Up to date", "pill-on");
+      var checkedText = st.checked_at_unix ? ago(st.checked_at_unix) : "";
+      text(descEl, checkedText ? "Checked " + checkedText.toLowerCase() + "." : "You're on the latest version.");
+      busy(checkBtn, updateBusy, "Check for updates");
+      show(checkBtn, true);
+      return;
+    }
+
+    // Default: idle
+    setUpdatePill(null, "");
+    text(descEl, "Check for new releases anytime.");
+    busy(checkBtn, updateBusy, "Check for updates");
+    show(checkBtn, true);
+  }
+
+  function refreshAppUpdates() {
+    return invoke("get_update_status").then(function (st) {
+      if (st) renderAppUpdates(st);
+    }, function () { /* ignore if backend unavailable */ });
+  }
+
+  function checkAppUpdates() {
+    if (updateBusy) return;
+    updateBusy = true;
+    setUpdatePill("Checking…", "pill-warn");
+    busy($("app-updates-check"), true, "Checking…");
+    show($("app-updates-error"), false);
+    invoke("check_for_updates").then(function (st) {
+      updateBusy = false;
+      if (st) renderAppUpdates(st);
+      else refreshAppUpdates();
+    }, function (e) {
+      updateBusy = false;
+      if (updateStatus) renderAppUpdates(updateStatus);
+      text($("app-updates-error"), errorText(e));
+      show($("app-updates-error"), true);
+    });
+  }
+
+  function installAppUpdate() {
+    if (updateBusy) return;
+    updateBusy = true;
+    setUpdatePill("Downloading…", "pill-warn");
+    busy($("app-updates-install"), true, "Downloading…");
+    show($("app-updates-error"), false);
+    invoke("install_app_update").then(function (st) {
+      updateBusy = false;
+      if (st) renderAppUpdates(st);
+      else refreshAppUpdates();
+    }, function (e) {
+      updateBusy = false;
+      if (updateStatus) renderAppUpdates(updateStatus);
+      text($("app-updates-error"), errorText(e));
+      show($("app-updates-error"), true);
+    });
+  }
+
+  function restartToUpdate() {
+    if (updateBusy) return;
+    updateBusy = true;
+    busy($("app-updates-restart"), true, "Restarting…");
+    show($("app-updates-error"), false);
+    invoke("restart_to_update").then(function () {
+      // Process exits cleanly once the updated app is spawned.
+    }, function (e) {
+      updateBusy = false;
+      busy($("app-updates-restart"), false, "Restart Mixtape");
+      text($("app-updates-error"), errorText(e));
+      show($("app-updates-error"), true);
+    });
+  }
+
+  function focusAppUpdates() {
+    if (cookiesFocused) setCookiesFocus(false);
+    var bar = $("app-updates-bar");
+    if (!bar) return;
+    show(bar, true);
+    if (bar.scrollIntoView) bar.scrollIntoView({ behavior: "smooth", block: "center" });
+    bar.classList.remove("focus-pulse");
+    void bar.offsetWidth;
+    bar.classList.add("focus-pulse");
+    refreshAppUpdates();
+  }
+
   // ---------------------------------------------------------------- wiring
   function init() {
     initTheme();
@@ -890,6 +1137,9 @@
     });
     $("t3-overlay-toggle").addEventListener("click", toggleT3Overlay);
     $("linux-helper-enable").addEventListener("click", enableLinuxPasskeyHelper);
+    $("app-updates-check").addEventListener("click", checkAppUpdates);
+    $("app-updates-install").addEventListener("click", installAppUpdate);
+    $("app-updates-restart").addEventListener("click", restartToUpdate);
     $("to-dashboard").addEventListener("click", function () {
       onboardingForced = false;
       choosePath(null);
@@ -930,13 +1180,24 @@
       var r = event.payload;
       output($("sync-output-wrap"), $("sync-output"), r.ok ? "Last sync" : "Last sync failed", r);
     });
+    listen("update-status-changed", function (event) {
+      if (event && event.payload) renderAppUpdates(event.payload);
+    });
+    listen("focus-app-updates", focusAppUpdates);
 
     setInterval(function () { if (document.visibilityState === "visible") refresh(); }, POLL_MS);
     document.addEventListener("visibilitychange", function () {
-      if (document.visibilityState === "visible") refresh();
+      if (document.visibilityState === "visible") {
+        refresh();
+        refreshAppUpdates();
+      }
     });
-    window.addEventListener("focus", refresh);
+    window.addEventListener("focus", function () {
+      refresh();
+      refreshAppUpdates();
+    });
 
+    refreshAppUpdates();
     refresh().then(function () {
       return invoke("take_pending_pair").then(function (pending) {
         if (pending) applyPrefillPair(pending);

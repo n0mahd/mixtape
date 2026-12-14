@@ -1684,3 +1684,58 @@
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
   else init();
 })();
+
+// Mixtape Desktop sidebar update indicator: quietly queries read-only getUpdateStatus()
+// once on load on paired Desktop pages and reveals a calm dot on "This machine" ONLY when
+// an update is available or ready to restart. Invisible in browsers and when up to date.
+(function () {
+  var DEFAULT_HREF = "/_desktop/this-machine";
+  var DEFAULT_TITLE = "This machine's local sync and browser sign-ins";
+  var DEFAULT_LABEL = "This machine";
+
+  function applyDesktopUpdateIndicator(st) {
+    var link = document.querySelector('.rail-foot a.foot-link[href^="/_desktop/this-machine"]');
+    if (!link) return;
+    var dot = link.querySelector("[data-desktop-update-dot]");
+    if (!dot) return;
+    var state = st && typeof st.state === "string" ? st.state : "";
+    var ready = state === "ready_to_restart";
+    var showDot = state === "available" || ready;
+    dot.hidden = !showDot;
+    dot.classList.toggle("is-ready", ready);
+    if (!showDot) {
+      link.setAttribute("href", DEFAULT_HREF);
+      link.setAttribute("title", DEFAULT_TITLE);
+      link.setAttribute("aria-label", DEFAULT_LABEL);
+      return;
+    }
+    link.setAttribute("href", "/_desktop/this-machine#app-updates");
+    var rawVer = st && typeof st.latest_version === "string" ? st.latest_version.trim().replace(/^[vV]/, "") : "";
+    var ver = rawVer ? "v" + rawVer : "";
+    if (ready) {
+      link.setAttribute("title", ver ? "Mixtape Desktop " + ver + " ready — click to restart" : "Mixtape Desktop update ready — click to restart");
+      link.setAttribute("aria-label", ver ? "This machine — Mixtape Desktop " + ver + " ready to restart" : "This machine — Mixtape Desktop update ready to restart");
+    } else {
+      link.setAttribute("title", ver ? "Mixtape Desktop " + ver + " available" : "Mixtape Desktop update available");
+      link.setAttribute("aria-label", ver ? "This machine — Mixtape Desktop " + ver + " available" : "This machine — Mixtape Desktop update available");
+    }
+  }
+
+  function queryDesktopUpdate() {
+    var bridge = window.__MIXTAPE_DESKTOP__;
+    if (!bridge || typeof bridge.getUpdateStatus !== "function") return;
+    try {
+      Promise.resolve(bridge.getUpdateStatus()).then(applyDesktopUpdateIndicator, function () {});
+    } catch (_) { /* ignore */ }
+  }
+
+  document.addEventListener("mixtape:desktop-update", function (event) {
+    applyDesktopUpdateIndicator(event && event.detail);
+  });
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", queryDesktopUpdate);
+  } else {
+    queryDesktopUpdate();
+  }
+})();
