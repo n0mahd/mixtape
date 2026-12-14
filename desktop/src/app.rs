@@ -1357,8 +1357,7 @@ async fn install_app_update(
 }
 
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)] // Tauri hands commands owned values.
-fn restart_to_update(
+async fn restart_to_update(
     app: AppHandle,
     webview: Webview,
     updater: State<'_, Arc<UpdaterManager>>,
@@ -1366,12 +1365,40 @@ fn restart_to_update(
 ) -> Result<(), String> {
     hub_window::verify_this_machine_ipc(&webview).map_err(|e| e.to_string())?;
     let target = updater.begin_restart()?;
-    // Release the single-instance Unix control socket BEFORE spawning the updated binary
-    // so the new instance binds the socket cleanly instead of activating this exiting process.
-    control.release();
-    if let Err(err) = updater::spawn_relaunch(&target) {
-        updater.cancel_restart();
-        return Err(err);
+    let mgr = Arc::clone(&updater);
+    let ctrl = Arc::clone(&control);
+    let app_for_relaunch = app.clone();
+    let relaunch_res = blocking(move || {
+        // Release the single-instance Unix control socket BEFORE spawning the updated binary
+        // so the new instance binds the socket cleanly instead of activating this exiting process.
+        ctrl.release();
+        if let Err(err) = updater::spawn_relaunch(&target) {
+            #[cfg(unix)]
+            {
+                let control_handle = app_for_relaunch;
+                if let Err(rebind_err) = ctrl.rebind(move |cmd| {
+                    handle_control_command(&control_handle, cmd);
+                }) {
+                    eprintln!(
+                        "mixtape: failed to restore control socket after relaunch failure: {rebind_err}"
+                    );
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = app_for_relaunch;
+            mgr.cancel_restart();
+            return Err(err);
+        }
+        Ok(())
+    })
+    .await;
+    match relaunch_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err),
+        Err(join_err) => {
+            updater.cancel_restart();
+            return Err(join_err);
+        }
     }
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(150));

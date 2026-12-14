@@ -608,28 +608,62 @@ fn is_safe_release_tag(tag: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
+fn is_allowed_override_redirect_base(url: &Url) -> bool {
+    if url.query().is_some() {
+        return false;
+    }
+    if url.scheme() == "https" {
+        return true;
+    }
+    #[cfg(test)]
+    if url.scheme() == "http"
+        && url
+            .host_str()
+            .is_some_and(|h| h == "127.0.0.1" || h.eq_ignore_ascii_case("localhost"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Extracts a release from a `/releases/latest` redirect's effective URL, strictly pinned to
+/// the production GitHub repository (`https://github.com/n0mahd/mixtape/releases/tag/<tag>`).
 pub(crate) fn extract_release_from_effective_url(effective: &str) -> Option<ResolvedRelease> {
     let trimmed = effective.trim();
-    if let Some(rest) = trimmed.strip_prefix(GITHUB_RELEASE_TAG_PREFIX) {
-        let tag = rest.split(['?', '/', '#']).next().unwrap_or("");
-        if is_safe_release_tag(tag) {
-            return Some(ResolvedRelease {
-                tag: tag.to_owned(),
-                download_base: format!("{GITHUB_RELEASE_DOWNLOAD_PREFIX}{tag}"),
-                release_url: format!("{GITHUB_RELEASE_TAG_PREFIX}{tag}"),
-            });
-        }
-        return None;
-    }
-    let (prefix, rest) = trimmed.split_once("/releases/tag/")?;
+    let rest = trimmed.strip_prefix(GITHUB_RELEASE_TAG_PREFIX)?;
     let tag = rest.split(['?', '/', '#']).next().unwrap_or("");
     if !is_safe_release_tag(tag) {
         return None;
     }
     Some(ResolvedRelease {
         tag: tag.to_owned(),
-        download_base: format!("{prefix}/releases/download/{tag}"),
-        release_url: format!("{prefix}/releases/tag/{tag}"),
+        download_base: format!("{GITHUB_RELEASE_DOWNLOAD_PREFIX}{tag}"),
+        release_url: format!("{GITHUB_RELEASE_TAG_PREFIX}{tag}"),
+    })
+}
+
+/// Extracts a release from a `/releases/latest` redirect's effective URL, strictly pinned to
+/// `<allowed_override_base>/releases/tag/<tag>` when `MIXTAPE_RELEASE_URL` is explicitly set.
+pub(crate) fn extract_release_from_effective_url_for_override(
+    effective: &str,
+    raw_base: &str,
+) -> Option<ResolvedRelease> {
+    let trimmed = effective.trim();
+    let base = raw_base.trim().trim_end_matches('/');
+    let parsed_base = validate_download_url(base).ok()?;
+    if !is_allowed_override_redirect_base(&parsed_base) {
+        return None;
+    }
+    let tag_prefix = format!("{base}/releases/tag/");
+    let rest = trimmed.strip_prefix(&tag_prefix)?;
+    let tag = rest.split(['?', '/', '#']).next().unwrap_or("");
+    if !is_safe_release_tag(tag) {
+        return None;
+    }
+    Some(ResolvedRelease {
+        tag: tag.to_owned(),
+        download_base: format!("{base}/releases/download/{tag}"),
+        release_url: format!("{tag_prefix}{tag}"),
     })
 }
 
@@ -660,7 +694,10 @@ pub(crate) fn parse_release_override_url(raw: &str) -> Result<ResolvedRelease, S
     })
 }
 
-fn resolve_release_via_redirect(latest_url: &str) -> Result<ResolvedRelease, String> {
+fn resolve_release_via_redirect(
+    latest_url: &str,
+    allowed_override_base: Option<&str>,
+) -> Result<ResolvedRelease, String> {
     let curl = curl_path()?;
     let out = process::run(
         &curl,
@@ -693,7 +730,11 @@ fn resolve_release_via_redirect(latest_url: &str) -> Result<ResolvedRelease, Str
                 .to_owned(),
         );
     }
-    extract_release_from_effective_url(&out.text).ok_or_else(|| {
+    let resolved = match allowed_override_base {
+        Some(base) => extract_release_from_effective_url_for_override(&out.text, base),
+        None => extract_release_from_effective_url(&out.text),
+    };
+    resolved.ok_or_else(|| {
         "No published Mixtape GitHub release was found yet. Install mxtp from source or check the release page."
             .to_owned()
     })
@@ -709,13 +750,20 @@ pub(crate) fn resolve_github_release() -> Result<ResolvedRelease, String> {
             if parsed.scheme() != "https" {
                 return Err("MIXTAPE_RELEASE_URL must use https://.".to_owned());
             }
-            if trimmed.ends_with("/releases/latest") {
-                return resolve_release_via_redirect(trimmed);
+            if let Some(override_base) = trimmed.strip_suffix("/releases/latest") {
+                let parsed_base = validate_download_url(override_base)?;
+                if parsed_base.scheme() != "https" || parsed_base.query().is_some() {
+                    return Err(
+                        "MIXTAPE_RELEASE_URL must use https:// without query parameters."
+                            .to_owned(),
+                    );
+                }
+                return resolve_release_via_redirect(trimmed, Some(override_base));
             }
             return parse_release_override_url(trimmed);
         }
     }
-    resolve_release_via_redirect(GITHUB_RELEASES_LATEST)
+    resolve_release_via_redirect(GITHUB_RELEASES_LATEST, None)
 }
 
 fn resolve_github_release_base() -> Result<String, String> {
@@ -1789,5 +1837,97 @@ mod tests {
         fs::create_dir(logs4.join("mixtape-hub.log")).unwrap();
         let err5 = write_macos_hub_plist(home4.path(), &mxtp, &cfg).unwrap_err();
         assert!(err5.contains("non-regular"), "{err5}");
+    }
+
+    #[test]
+    fn production_release_redirect_pins_strictly_to_official_github_https_prefix() {
+        // Official GitHub HTTPS tag URL is accepted.
+        let ok = extract_release_from_effective_url(
+            "https://github.com/n0mahd/mixtape/releases/tag/v0.2.3",
+        )
+        .unwrap();
+        assert_eq!(ok.tag, "v0.2.3");
+        assert_eq!(
+            ok.download_base,
+            "https://github.com/n0mahd/mixtape/releases/download/v0.2.3"
+        );
+        assert_eq!(
+            ok.release_url,
+            "https://github.com/n0mahd/mixtape/releases/tag/v0.2.3"
+        );
+
+        // Arbitrary third-party hosts, plain HTTP, other GitHub repos, and unsafe tags MUST fail.
+        for bad in [
+            "https://evil.example/foo/releases/tag/v9.9.9",
+            "http://github.com/n0mahd/mixtape/releases/tag/v9.9.9",
+            "https://github.com/other/mixtape/releases/tag/v9.9.9",
+            "https://github.com/n0mahd/mixtape/releases/latest",
+            "https://github.com/n0mahd/mixtape/releases/tag/..",
+            "http://127.0.0.1:8080/releases/tag/v9.9.9",
+        ] {
+            assert_eq!(
+                extract_release_from_effective_url(bad),
+                None,
+                "production redirect parser unexpectedly accepted {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn override_release_redirect_pins_strictly_to_validated_override_base() {
+        let base = "https://mirror.example/mixtape";
+        let ok = extract_release_from_effective_url_for_override(
+            "https://mirror.example/mixtape/releases/tag/v1.2.3",
+            base,
+        )
+        .unwrap();
+        assert_eq!(ok.tag, "v1.2.3");
+        assert_eq!(
+            ok.download_base,
+            "https://mirror.example/mixtape/releases/download/v1.2.3"
+        );
+        assert_eq!(
+            ok.release_url,
+            "https://mirror.example/mixtape/releases/tag/v1.2.3"
+        );
+
+        // Redirect escaping the configured override base or downgrading to HTTP is rejected.
+        for bad in [
+            "https://evil.example/mixtape/releases/tag/v9.9.9",
+            "http://mirror.example/mixtape/releases/tag/v1.2.3",
+            "https://mirror.example/other/releases/tag/v1.2.3",
+            "https://github.com/n0mahd/mixtape/releases/tag/v1.2.3",
+        ] {
+            assert_eq!(
+                extract_release_from_effective_url_for_override(bad, base),
+                None,
+                "override redirect parser unexpectedly accepted {bad}"
+            );
+        }
+
+        // Non-HTTPS non-loopback override base is rejected even if effective matches it.
+        assert_eq!(
+            extract_release_from_effective_url_for_override(
+                "http://evil.example/foo/releases/tag/v9.9.9",
+                "http://evil.example/foo",
+            ),
+            None
+        );
+
+        // In tests, loopback HTTP mock override base stays pinned to that exact host:port/path.
+        let local_base = "http://127.0.0.1:18080/mock";
+        let local_ok = extract_release_from_effective_url_for_override(
+            "http://127.0.0.1:18080/mock/releases/tag/v0.9.0",
+            local_base,
+        )
+        .unwrap();
+        assert_eq!(local_ok.tag, "v0.9.0");
+        assert_eq!(
+            extract_release_from_effective_url_for_override(
+                "http://127.0.0.1:18081/mock/releases/tag/v0.9.0",
+                local_base,
+            ),
+            None
+        );
     }
 }

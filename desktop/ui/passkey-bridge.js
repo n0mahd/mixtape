@@ -187,13 +187,17 @@
   // Expose the strictly path-scoped desktop bridge on `/_desktop/this-machine`,
   // and expose ONLY read-only `getUpdateStatus` on other non-artifact paired Hub pages
   // (so the sidebar rail dot in `base.html` can query update status without widening writes).
+  // Untrusted user/agent artifact and Work Board preview pages never receive Desktop or passkey IPC bridges.
   var currentPath = window.location.pathname || "";
   var isArtifactPath =
     currentPath === "/a" ||
     currentPath.indexOf("/a/") === 0 ||
     currentPath === "/s" ||
-    currentPath.indexOf("/s/") === 0;
-  if (!isArtifactPath && !window.__MIXTAPE_DESKTOP__) {
+    currentPath.indexOf("/s/") === 0 ||
+    currentPath === "/board/preview" ||
+    currentPath.indexOf("/board/preview/") === 0;
+  if (isArtifactPath) return;
+  if (!window.__MIXTAPE_DESKTOP__) {
     var desktopApi =
       window.location.pathname === "/_desktop/this-machine"
         ? ObjectFreeze({

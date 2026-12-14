@@ -339,6 +339,32 @@ pub enum RelaunchTarget {
     MacosAppBundle(PathBuf),
 }
 
+/// Launches a macOS `.app` bundle via `/usr/bin/open -n` synchronously and verifies exit
+/// status `0` before the caller exits the running process. `open -n` returns immediately
+/// once `LaunchServices` accepts or rejects the launch.
+fn run_macos_open(open_bin: &Path, bundle: &Path) -> Result<(), String> {
+    let out = Command::new(open_bin)
+        .arg("-n")
+        .arg(bundle)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Couldn't relaunch {}: {e}", bundle.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!(
+                "Couldn't relaunch {} (open exited with {}).",
+                bundle.display(),
+                out.status
+            )
+        } else {
+            format!("Couldn't relaunch {}: {detail}", bundle.display())
+        });
+    }
+    Ok(())
+}
+
 /// Spawns the newly installed Mixtape Desktop detached with clean stdio and no arguments.
 ///
 /// Callers MUST call `control_socket::ControlSocketGuard::release()` BEFORE invoking this
@@ -355,15 +381,9 @@ pub fn spawn_relaunch(target: &RelaunchTarget) -> Result<(), String> {
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("Couldn't relaunch {}: {e}", exe.display())),
-        RelaunchTarget::MacosAppBundle(bundle) => Command::new("/usr/bin/open")
-            .arg("-n")
-            .arg(bundle)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Couldn't relaunch {}: {e}", bundle.display())),
+        RelaunchTarget::MacosAppBundle(bundle) => {
+            run_macos_open(Path::new("/usr/bin/open"), bundle)
+        }
     }
 }
 
@@ -1956,9 +1976,21 @@ impl UpdaterManager {
         }
         let _flight = SingleFlightGuard(&self.in_flight);
 
+        // Re-check `ReadyToRestart` AFTER acquiring `in_flight` to close the TOCTOU window
+        // where an in-flight install staged an update right before our CAS succeeded.
+        let prev = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.status.state == UpdateState::ReadyToRestart {
+                return Ok(guard.status.clone());
+            }
+            guard.status.clone()
+        };
+
         let cur = current_version();
         let cap = LocalCapability::detect(Some(self.home.clone()));
-        let prev = self.status();
 
         if !quiet && cap.platform.is_some() {
             let mut checking = prev.clone();
@@ -2056,14 +2088,21 @@ impl UpdaterManager {
         }
         let _flight = SingleFlightGuard(&self.in_flight);
 
+        // Re-check `ReadyToRestart` AFTER acquiring `in_flight` to close the TOCTOU window
+        // where a concurrent install finished staging right before our CAS succeeded.
+        let cached_release = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.status.state == UpdateState::ReadyToRestart {
+                return Ok(guard.status.clone());
+            }
+            guard.resolved_release.clone()
+        };
+
         let cur = current_version();
         let cap = LocalCapability::detect(Some(self.home.clone()));
-        let cached_release = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .resolved_release
-            .clone();
 
         let (Some(platform), Some(target)) = (cap.platform, cap.target.clone()) else {
             let next = Self::build_unsupported_status(cur, &cap, cached_release.as_ref());
@@ -2902,10 +2941,23 @@ mod tests {
             let mut inner = mgr.inner.lock().unwrap();
             inner.status.state = UpdateState::ReadyToRestart;
             inner.status.can_restart = true;
+            inner.status.latest_version = Some("9.9.9".to_owned());
             inner.relaunch_target = Some(RelaunchTarget::LinuxExecutable(PathBuf::from(
                 "/tmp/mixtape-desktop",
             )));
         }
+
+        // Neither manual/quiet checks nor install_update may overwrite a staged ReadyToRestart.
+        let mut callbacks = 0_usize;
+        let st_check = mgr.check_for_updates(false, |_| callbacks += 1).unwrap();
+        assert_eq!(st_check.state, UpdateState::ReadyToRestart);
+        let st_quiet = mgr.check_for_updates(true, |_| callbacks += 1).unwrap();
+        assert_eq!(st_quiet.state, UpdateState::ReadyToRestart);
+        let st_install = mgr.install_update(|_| callbacks += 1).unwrap();
+        assert_eq!(st_install.state, UpdateState::ReadyToRestart);
+        assert_eq!(callbacks, 0);
+        assert!(!mgr.in_flight.load(AtomicOrdering::SeqCst));
+
         let target = mgr.begin_restart().unwrap();
         assert_eq!(
             target,
@@ -2914,6 +2966,31 @@ mod tests {
         assert!(mgr.begin_restart().is_err());
         mgr.cancel_restart();
         assert!(mgr.begin_restart().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_open_relaunch_checks_exit_status_and_reports_stderr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ok_open = tmp.path().join("open-ok");
+        fs::write(&ok_open, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&ok_open, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fail_open = tmp.path().join("open-fail");
+        fs::write(
+            &fail_open,
+            "#!/bin/sh\necho 'LSOpenURLsWithRole() failed with error -10810' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fail_open, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bundle = tmp.path().join("Mixtape.app");
+        assert!(run_macos_open(&ok_open, &bundle).is_ok());
+        let err = run_macos_open(&fail_open, &bundle).unwrap_err();
+        assert!(
+            err.contains("LSOpenURLsWithRole() failed with error -10810"),
+            "{err}"
+        );
     }
 
     #[cfg(unix)]

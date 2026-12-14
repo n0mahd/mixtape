@@ -138,7 +138,8 @@ pub fn present_existing(app: &AppHandle) -> bool {
 /// explicit navigation target (`target.is_none()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExistingHubRecovery {
-    /// Leave the current document untouched (for example `/setup/<token>` or `/a/...`).
+    /// Leave the current document untouched (for example `/setup/<token>`, `/a/...`, `/s/...`,
+    /// or `/board/preview/...`).
     Preserve,
     /// The webview is missing a URL or drifted off the paired hub origin (e.g. `about:blank`):
     /// navigate directly back to `/`.
@@ -210,10 +211,16 @@ pub fn verify_ipc_origin(
     Ok(expected.to_owned())
 }
 
-/// Returns true for user/agent-authored artifact serving paths (`/a`, `/a/...`,
-/// `/s`, `/s/...`) that must never be allowed to invoke Desktop passkey IPC.
+/// Returns true for user/agent-authored artifact and preview serving paths (`/a`, `/a/...`,
+/// `/s`, `/s/...`, `/board/preview`, `/board/preview/...`) that must never be allowed to
+/// invoke Desktop IPC.
 fn is_untrusted_artifact_path(path: &str) -> bool {
-    path == "/a" || path.starts_with("/a/") || path == "/s" || path.starts_with("/s/")
+    path == "/a"
+        || path.starts_with("/a/")
+        || path == "/s"
+        || path.starts_with("/s/")
+        || path == "/board/preview"
+        || path.starts_with("/board/preview/")
 }
 
 /// Verifies a live Tauri [`Webview`] before servicing any `passkey_*` IPC command.
@@ -279,7 +286,8 @@ pub fn verify_this_machine_ipc(webview: &Webview) -> Result<(), PasskeyError> {
 /// Fails closed unless:
 /// 1. `label == "main"` (unpaired/offline local webview), OR
 /// 2. `label == "hub"` on the exact paired `expected_origin` and NOT on an untrusted
-///    user/agent artifact page (`/a`, `/a/...`, `/s`, `/s/...`).
+///    user/agent artifact or preview page (`/a`, `/a/...`, `/s`, `/s/...`, `/board/preview`,
+///    `/board/preview/...`).
 ///
 /// # Errors
 /// Returns [`PasskeyError::Security`] for any other webview, origin, or artifact path.
@@ -694,8 +702,8 @@ pub fn build_passkey_init_script(
 
 /// Builds a tiny, safe top-frame JS check evaluated when unhiding `"hub"` without an explicit
 /// target path. Healthy Hub pages (`.frame`, `.signin`, `main`), `/setup/<token>`, `/a/...`,
-/// `/s/...`, in-progress loads, and active passkey ceremonies stay untouched; stuck non-HTML
-/// or empty/minimal error documents recover cleanly to `/`.
+/// `/s/...`, `/board/preview/...`, in-progress loads, and active passkey ceremonies stay
+/// untouched; stuck non-HTML or empty/minimal error documents recover cleanly to `/`.
 #[must_use]
 pub fn build_stuck_document_recovery_script(hub_origin: &str) -> String {
     let origin_js = serde_json::to_string(hub_origin).unwrap_or_else(|_| "\"\"".to_owned());
@@ -705,7 +713,7 @@ pub fn build_stuck_document_recovery_script(hub_origin: &str) -> String {
   if (window !== window.top || window.location.origin !== HUB_ORIGIN) return;
   if (document.readyState === "loading") return;
   var p = window.location.pathname || "";
-  if ((p.indexOf("/setup/") === 0 && p.length > 7) || p === "/a" || p.indexOf("/a/") === 0 || p === "/s" || p.indexOf("/s/") === 0) return;
+  if ((p.indexOf("/setup/") === 0 && p.length > 7) || p === "/a" || p.indexOf("/a/") === 0 || p === "/s" || p.indexOf("/s/") === 0 || p === "/board/preview" || p.indexOf("/board/preview/") === 0) return;
   if (window.__MIXTAPE_PASSKEY_BUSY__) return;
   var nonHtml = document.contentType !== "text/html";
   var brokenHtml = !document.querySelector(".frame, .signin, main") && (!document.body || document.body.children.length <= 1);
@@ -793,12 +801,15 @@ mod tests {
                 "accepted {bad}"
             );
         }
-        // User/agent-authored artifact paths (`/a`, `/a/...`, `/s`, `/s/...`) must fail closed.
+        // User/agent-authored artifact and board preview paths (`/a`, `/a/...`, `/s`, `/s/...`,
+        // `/board/preview`, `/board/preview/...`) must fail closed.
         for artifact in [
             "https://hub.example.ts.net:7443/a",
             "https://hub.example.ts.net:7443/a/demo/index.html",
             "https://hub.example.ts.net:7443/s",
             "https://hub.example.ts.net:7443/s/token/index.html",
+            "https://hub.example.ts.net:7443/board/preview",
+            "https://hub.example.ts.net:7443/board/preview/abc/index.html",
         ] {
             assert!(
                 matches!(
@@ -808,15 +819,17 @@ mod tests {
                 "accepted artifact path {artifact}"
             );
         }
-        // Hub's own `/artifacts` management UI remains allowed.
-        assert_eq!(
-            verify_ipc_origin(
-                "hub",
-                &at("https://hub.example.ts.net:7443/artifacts"),
-                Some(hub)
-            ),
-            Ok(hub.to_owned())
-        );
+        // Hub's own `/artifacts` and `/board` management UIs remain allowed.
+        for allowed in [
+            "https://hub.example.ts.net:7443/artifacts",
+            "https://hub.example.ts.net:7443/board",
+        ] {
+            assert_eq!(
+                verify_ipc_origin("hub", &at(allowed), Some(hub)),
+                Ok(hub.to_owned()),
+                "rejected valid hub path {allowed}"
+            );
+        }
     }
 
     #[test]
@@ -852,6 +865,8 @@ mod tests {
             "https://hub.example.ts.net:7443/skills",
             "https://hub.example.ts.net:7443/cookies",
             "https://hub.example.ts.net:7443/settings",
+            "https://hub.example.ts.net:7443/board/preview",
+            "https://hub.example.ts.net:7443/board/preview/abc/index.html",
             "https://hub.example.ts.net:7443/_desktop/this-machine/",
             "https://hub.example.ts.net:7443/_desktop/this-machine/extra",
         ] {
@@ -912,6 +927,7 @@ mod tests {
             "https://hub.example.ts.net:7443/",
             "https://hub.example.ts.net:7443/skills",
             "https://hub.example.ts.net:7443/settings",
+            "https://hub.example.ts.net:7443/board",
             "https://hub.example.ts.net:7443/_desktop/this-machine",
             "https://hub.example.ts.net:7443/_desktop/this-machine#app-updates",
         ] {
@@ -921,13 +937,15 @@ mod tests {
                 "rejected valid hub path {ok}"
             );
         }
-        // Untrusted artifact paths, foreign origins, wrong ports/schemes, missing origin,
+        // Untrusted artifact/preview paths, foreign origins, wrong ports/schemes, missing origin,
         // and prompt window MUST fail closed.
         for bad in [
             "https://hub.example.ts.net:7443/a",
             "https://hub.example.ts.net:7443/a/demo/index.html",
             "https://hub.example.ts.net:7443/s",
             "https://hub.example.ts.net:7443/s/token/index.html",
+            "https://hub.example.ts.net:7443/board/preview",
+            "https://hub.example.ts.net:7443/board/preview/abc/index.html",
             "https://evil.example/",
             "https://hub.example.ts.net/",
             "http://hub.example.ts.net:7443/",
@@ -999,6 +1017,8 @@ mod tests {
             "https://hub.example.ts.net:7443/skills",
             "https://hub.example.ts.net:7443/cookies",
             "https://hub.example.ts.net:7443/a/demo/index.html",
+            "https://hub.example.ts.net:7443/board/preview",
+            "https://hub.example.ts.net:7443/board/preview/abc/index.html",
             "https://evil.example/settings",
         ] {
             assert!(
@@ -1041,6 +1061,8 @@ mod tests {
         assert!(script.contains("checkForUpdates"));
         assert!(script.contains("installAppUpdate"));
         assert!(script.contains("restartToUpdate"));
+        assert!(script.contains("currentPath === \"/board/preview\""));
+        assert!(script.contains("currentPath.indexOf(\"/board/preview/\") === 0"));
         assert!(!script.contains("sync_hub_theme"));
         assert!(!script.contains("__MIXTAPE_DESKTOP_THEME__"));
         assert!(script.contains("mixtapeNoLocalPasskey = true"));
@@ -1238,6 +1260,8 @@ mod tests {
             "https://hub.example.ts.net:7443/a/demo/index.html",
             "https://hub.example.ts.net:7443/s",
             "https://hub.example.ts.net:7443/s/token/index.html",
+            "https://hub.example.ts.net:7443/board/preview",
+            "https://hub.example.ts.net:7443/board/preview/abc/index.html",
         ] {
             assert_eq!(
                 plan_existing_hub_recovery(Some(&at(preserve)), hub),
@@ -1296,6 +1320,7 @@ mod tests {
         assert!(script.contains("p.indexOf(\"/setup/\") === 0"));
         assert!(script.contains("p.indexOf(\"/a/\") === 0"));
         assert!(script.contains("p.indexOf(\"/s/\") === 0"));
+        assert!(script.contains("p.indexOf(\"/board/preview/\") === 0"));
         assert!(script.contains("__MIXTAPE_PASSKEY_BUSY__"));
         assert!(script.contains("document.contentType !== \"text/html\""));
         assert!(script.contains("document.querySelector(\".frame, .signin, main\")"));
