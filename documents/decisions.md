@@ -4731,3 +4731,37 @@ machine fault at all: a global skill whose only project has its own skill of tha
   CLI command, headless agents receive only the exact MCP tools their configured scopes allow,
   `/settings` stays catalog-free, and global `AGENTS.md` files stay lean without risking unreviewed
   script execution or proposal spam.
+
+## 00XX · 2026-12-14 · Mixtape Desktop in-app self-updater
+- **Context.** `mxtp` already self-updates from passkey-signed digests, but upgrading Mixtape
+  Desktop (`Mixtape.app` on macOS, `~/.local/bin/mixtape-desktop` on Linux) required opening a
+  terminal and re-running `install.sh` or manually downloading archives from GitHub Releases.
+  Users needed a zero-terminal, verified 1-click update experience both when paired (inside the
+  Hub UI) and when unpaired/offline.
+- **Decision.**
+  - **Engine, verification & socket-safe relaunch (`desktop/src/updater.rs`, `desktop/src/control_socket.rs`, `desktop/src/app.rs`).**
+    Implement an HTTPS-only GitHub Releases checker and single-flight downloader/installer that
+    validates redirect hosts, verifies `SHA256SUMS` digests before touching installed files,
+    atomically replaces `Mixtape.app` (macOS) or user-writable `mixtape-desktop` binaries (Linux),
+    and stamps `CARGO_PKG_VERSION` / release tags at build time. Before spawning the updated
+    binary on `restart_to_update`, explicitly release the single-instance Unix control socket
+    (rebinding it on spawn failure) so the relaunched process binds cleanly instead of forwarding
+    back to the exiting instance. Surface tray actions (**Check for updates…**, **Update available**,
+    **Restart to finish update**) routing to `/_desktop/this-machine#app-updates` (paired) or
+    emitting `focus-app-updates` to `"main"` (unpaired).
+  - **Strictly path-scoped IPC bridge (`desktop/src/hub_window.rs`, `desktop/ui/passkey-bridge.js`).**
+    Expose only read-only `getUpdateStatus()` on ordinary non-artifact paired Hub pages (so the
+    rail dot works without widening write privileges); restrict `checkForUpdates()`,
+    `installAppUpdate()`, and `restartToUpdate()` to `/_desktop/this-machine` (and `"main"`);
+    and expose no Desktop bridge on `/a/*`, `/s/*`, or `/board/preview/*`.
+  - **Zero-terminal Tactile Studio UI (`crates/mixtape-web/templates/{desktop_this_machine.html,base.html}`, `static/{this-machine.js,mixtape.js,mixtape.css}`, `desktop/ui/{index.html,app.js,app.css}`).**
+    Add the `#app-updates` card in **This machine** with 1-click **Check for updates**,
+    **Update to vX.Y.Z**, **Restart Mixtape**, HTTPS-validated GitHub release notes links, and
+    graceful manual-update / older-Desktop fallback (with a collapsed CLI `install.sh` disclosure
+    never auto-reopened on poll). Add a subtle, hidden-by-default dot on the **This machine**
+    rail link (visible only on `available` / `ready_to_restart`) and a compact update strip in
+    `desktop/ui/` listening to `update-status-changed` and `focus-app-updates`.
+- **Consequences.** Owners update Mixtape Desktop in one click from either the paired Hub or the
+  unpaired Desktop window with SHA-256 verification and clean socket hand-off; web browsers and
+  up-to-date Desktop windows see zero visual clutter; and artifact/preview origins remain
+  completely isolated from Desktop IPCs.

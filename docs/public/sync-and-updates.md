@@ -44,6 +44,19 @@ When you place newer `mxtp` builds in `<state_dir>/dist/` on the hub and send an
 > [!NOTE]
 > Self-update applies to machines where `~/.local/bin/mxtp` was installed by Mixtape's installer. Machines installed from a system package or build folder are upgraded manually.
 
+## Mixtape Desktop in-app updates
+
+Mixtape Desktop checks GitHub Releases quietly in the background and lets you install newer versions in one click without opening a terminal:
+
+1. **Where updates appear:**
+   - **Sidebar indicator:** when an update is available (amber dot) or installed and waiting to restart (emerald dot), the **This machine** key in the Hub rail shows a subtle status dot linking straight to **This machine → App updates** (`/_desktop/this-machine#app-updates`). When up to date, the dot is hidden.
+   - **System tray:** click **Check for updates…** (or **Update available · vX.Y.Z** / **Restart to finish update**) in the tray menu to jump directly to **App updates** (or the compact update strip in the unpaired/offline window).
+   - **One-click install & restart:** click **Update to vX.Y.Z** to download and install the release, then click **Restart Mixtape** to relaunch into the new version cleanly.
+2. **Verification & atomic swap:**
+   - Mixtape Desktop resolves releases over HTTPS from GitHub Releases only, verifies the matching `SHA256SUMS` digest before touching any installed file, and swaps the app atomically (`Mixtape.app` on macOS, `~/.local/bin/mixtape-desktop` on Linux).
+   - Before spawning the updated app on **Restart Mixtape**, Mixtape Desktop releases its single-instance control socket so the new version takes over immediately.
+3. **Manual fallback:** on platforms or system-managed installs (such as Windows or root-owned `/usr/bin` packages) that cannot self-update in place, **App updates** explains why and links directly to GitHub Releases with a collapsible `install.sh` CLI fallback.
+
 ## Working offline
 
 Every paired machine keeps read-only local copies of its synced trees under `~/.local/share/mixtape/sources/`. If the hub is unreachable or your laptop is offline:
