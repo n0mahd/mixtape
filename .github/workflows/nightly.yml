@@ -1,11 +1,12 @@
-# The slow levels, unattended: every journey at desktop and phone width, the timings
+# Manual dispatch only. Mixtape runs CI and slower verification suites locally
+# on maintainer hardware to avoid GitHub Actions runner and artifact storage
+# usage (0.5 GB account quota).
+# The slow levels: every journey at desktop and phone width, the timings
 # (npm run perf, alone), and real stock Linux machines under KVM (npm run verify:vm).
-# Runs on a schedule or by hand; never on push. Actions are pinned by commit.
+# Actions are pinned by commit; no failure artifacts are uploaded.
 name: nightly
 
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -68,15 +69,6 @@ jobs:
         env:
           MIXTAPE_SKIP_BUILD: "1"
         run: npm run perf
-      - name: Report
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-journeys
-          path: |
-            target/verify/
-            !target/verify/latest
-          retention-days: 14
 
   vms:
     # Stock Ubuntu 24.04, Debian 12 and Arch Linux under KVM (e2e/vm). The runner exposes
@@ -139,13 +131,3 @@ jobs:
       - name: VM journeys
         working-directory: e2e
         run: npm run verify:vm
-      - name: Report
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-vms
-          path: |
-            target/verify/
-            !target/verify/latest
-            !target/verify/**/*.qcow2
-          retention-days: 14

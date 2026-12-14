@@ -1,14 +1,24 @@
-# Builds static Linux musl `mxtp` binaries (client + hub), macOS `mxtp` binaries,
-# Mixtape Desktop bundles (`Mixtape.app` on macOS, `mixtape-desktop` on Linux),
-# writes SHA256SUMS and build-provenance attestations, and attaches them to a draft
-# GitHub release on v* tags. Actions are pinned by commit.
+# Manual dispatch only. Mixtape's primary release path is building locally on
+# maintainer hardware and publishing via `gh release create`, avoiding GitHub
+# Actions runner and artifact storage usage (0.5 GB account quota). Pushing a
+# `v*` tag does NOT trigger this workflow automatically.
+#
+# When invoked manually via `workflow_dispatch`, builds static Linux musl `mxtp`
+# binaries (client + hub), macOS `mxtp` binaries, and Mixtape Desktop bundles
+# (`Mixtape.app` on macOS, `mixtape-desktop` on Linux), writes SHA256SUMS and
+# build-provenance attestations, and attaches them to a draft GitHub release
+# when a `v*` tag is given (via the `tag` input or `--ref vX.Y.Z`). Internal
+# cross-runner handoff artifacts expire after 1 day. Actions are pinned by commit.
 name: release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional v* release tag (e.g. v0.1.4) to check out, stamp version, and create a draft GitHub release"
+        required: false
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -33,6 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
       - name: Install musl toolchain
         run: |
@@ -56,6 +67,7 @@ jobs:
           name: bin-linux-${{ matrix.arch }}
           path: out/
           if-no-files-found: error
+          retention-days: 1
 
   build-macos:
     permissions:
@@ -75,6 +87,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
       - name: Toolchain
         run: |
@@ -84,10 +97,17 @@ jobs:
         run: cargo build --release --locked -p mixtape-cli --target "${{ matrix.target }}"
       - name: Build mixtape-desktop
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-            app_version="${GITHUB_REF_NAME#v}"
+          tag="${RELEASE_TAG:-}"
+          if [[ -z "$tag" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [[ -n "$tag" ]]; then
+            [[ "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]
+            app_version="${tag#v}"
           else
             app_version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' desktop/Cargo.toml)"
           fi
@@ -96,14 +116,21 @@ jobs:
             cargo build --release --locked --manifest-path desktop/Cargo.toml --bin mixtape-desktop --features tauri/custom-protocol --target "${{ matrix.target }}"
       - name: Stage mxtp binary and Mixtape.app bundle
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p out
           cp "target/${{ matrix.target }}/release/mxtp" "out/mxtp-macos-${{ matrix.arch }}"
           chmod 755 "out/mxtp-macos-${{ matrix.arch }}"
 
-          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-            app_version="${GITHUB_REF_NAME#v}"
+          tag="${RELEASE_TAG:-}"
+          if [[ -z "$tag" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [[ -n "$tag" ]]; then
+            [[ "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]
+            app_version="${tag#v}"
           else
             app_version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' desktop/Cargo.toml)"
           fi
@@ -195,6 +222,7 @@ jobs:
           name: bin-macos-${{ matrix.arch }}
           path: out/
           if-no-files-found: error
+          retention-days: 1
 
   build-desktop-linux:
     permissions:
@@ -216,6 +244,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
       - name: Install Linux Desktop build dependencies
         run: |
@@ -233,6 +262,8 @@ jobs:
           rustup target add "${{ matrix.target }}"
       - name: Build mixtape-passkey-helper and pinned mixtape-desktop
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           cargo build --release --locked --manifest-path desktop/Cargo.toml \
@@ -248,8 +279,13 @@ jobs:
           echo "Pinned MIXTAPE_PASSKEY_HELPER_SHA256=$helper_sha"
           [[ "$helper_sha" =~ ^[0-9a-f]{64}$ ]]
 
-          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-            app_version="${GITHUB_REF_NAME#v}"
+          tag="${RELEASE_TAG:-}"
+          if [[ -z "$tag" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [[ -n "$tag" ]]; then
+            [[ "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]
+            app_version="${tag#v}"
           else
             app_version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' desktop/Cargo.toml)"
           fi
@@ -300,6 +336,7 @@ jobs:
           name: bin-desktop-linux-${{ matrix.arch }}
           path: out/
           if-no-files-found: error
+          retention-days: 1
 
   package:
     needs: [build-linux, build-macos, build-desktop-linux]
@@ -310,6 +347,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
       - name: Download built binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -349,15 +387,17 @@ jobs:
           )
           cat dist/SHA256SUMS
       - name: Upload release artifact
+        if: startsWith(inputs.tag, 'v') || startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mixtape-release
           path: dist/
           if-no-files-found: error
+          retention-days: 1
 
   release:
     needs: [package]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(inputs.tag, 'v') || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -377,15 +417,22 @@ jobs:
       - name: Create draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG:-}"
+          if [[ -z "$tag" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          fi
+          [[ "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]
           prerelease=""
-          case "$GITHUB_REF_NAME" in
+          case "$tag" in
             *-rc*|*-beta*|*-alpha*) prerelease="--prerelease" ;;
           esac
-          gh release create "$GITHUB_REF_NAME" \
+          gh release create "$tag" \
             --repo "$GITHUB_REPOSITORY" \
             --draft \
             ${prerelease:+"$prerelease"} \
             --generate-notes \
-            --title "$GITHUB_REF_NAME" \
+            --title "$tag" \
             dist/*

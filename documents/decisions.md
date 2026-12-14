@@ -4765,3 +4765,26 @@ machine fault at all: a global skill whose only project has its own skill of tha
   unpaired Desktop window with SHA-256 verification and clean socket hand-off; web browsers and
   up-to-date Desktop windows see zero visual clutter; and artifact/preview origins remain
   completely isolated from Desktop IPCs.
+
+## 00XX · 2026-12-14 · Manual-only GitHub Actions workflows and zero CI artifact bloat
+- **Context.** Mixtape runs CI checks, E2E suites, and release builds locally on maintainer
+  hardware (publishing releases via `gh release create`) to avoid GitHub Actions hosted-runner
+  minutes and the 0.5 GB account Actions artifact storage cap. Keeping automatic `push`,
+  `pull_request`, `schedule`, and `push: tags` triggers or multi-week Playwright/binary artifact
+  uploads in `.github/workflows/` meant re-enabling GitHub Actions on the repo would immediately
+  consume runner quota and refill artifact storage.
+- **Decision.**
+  - Restrict `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`, and
+    `.github/workflows/release.yml` strictly to `on: workflow_dispatch:` (with an optional
+    validated `tag` input on `release.yml`), removing all `push`, `pull_request`, `schedule`, and
+    `push: tags` triggers.
+  - Remove all `actions/upload-artifact` and `actions/download-artifact` steps from `ci.yml`
+    (building `mxtp` and `mixtape-hub` inline in `e2e` instead of uploading `e2e-binaries`, and
+    dropping `playwright-report-*`) and `nightly.yml` (dropping `nightly-journeys` and
+    `nightly-vms`).
+  - Keep `release.yml` documented as a manual fallback behind local maintainer publishing, with
+    `retention-days: 1` on its internal cross-runner handoff artifacts and gating the aggregated
+    `mixtape-release` upload to tagged runs only.
+- **Consequences.** Pushing branches, opening PRs, running nightly clocks, or pushing `v*` tags
+  never fires GitHub-hosted runners automatically, and CI/nightly manual runs upload zero Actions
+  artifacts.
