@@ -26,6 +26,7 @@ use crate::passkey_prompt::{self, TauriPinProvider};
 use crate::process::{self, RunOutput};
 use crate::setup::{self, HubInitRequest, HubInitResult, HubSetup};
 use crate::status::{self, Files, LinuxPasskeyHelperStatus, PairingSnapshot, Status, TraySummary};
+use crate::updater::{self, UpdateState, UpdateStatus, UpdaterManager};
 use crate::{agents, control_socket, install, services};
 use crate::{browser, hub_window};
 
@@ -73,6 +74,12 @@ const RUN_LIMIT: Duration = Duration::from_secs(300);
 const STATUS_LIMIT: Duration = Duration::from_secs(120);
 /// How often the tray rereads mxtp's files (a few small reads, no processes).
 const TRAY_POLL: Duration = Duration::from_secs(15);
+/// Initial delay before the quiet background desktop update check runs after startup.
+const UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(10);
+/// Interval between periodic quiet background desktop update checks (6 hours).
+const UPDATE_POLL_INTERVAL: Duration = Duration::from_hours(6);
+/// Event emitted to `"main"` whenever desktop updater status changes.
+const UPDATE_STATUS_CHANGED: &str = "update-status-changed";
 /// How often the post-passkey local Hub watcher checks `<state_dir>/passkeys.json`.
 const LOCAL_HUB_WATCH_POLL: Duration = Duration::from_millis(1500);
 /// Maximum lifetime of a post-passkey local Hub watcher thread.
@@ -158,7 +165,7 @@ pub fn plan_startup_state(
 #[derive(Clone, Debug)]
 enum HubTarget {
     Default,
-    ThisMachine { focus_cookies: bool },
+    ThisMachine { section: Option<&'static str> },
     Path(String),
 }
 
@@ -331,7 +338,40 @@ const TRAY_ID_RELOAD: &str = "reload";
 const TRAY_ID_MACHINE: &str = "machine";
 const TRAY_ID_HUB: &str = "hub";
 const TRAY_ID_SYNC: &str = "sync";
+const TRAY_ID_UPDATES: &str = "updates";
 const TRAY_ID_QUIT: &str = "quit";
+
+/// Pure tray menu label for the Desktop self-updater item.
+#[must_use]
+pub(crate) fn tray_update_label(status: &UpdateStatus) -> String {
+    match status.state {
+        UpdateState::ReadyToRestart => match status.latest_version.as_deref() {
+            Some(v) if !v.trim().is_empty() => {
+                format!(
+                    "Restart to update (v{})",
+                    updater::normalize_version_display(v)
+                )
+            }
+            _ => "Restart to update".to_owned(),
+        },
+        UpdateState::Available => match status.latest_version.as_deref() {
+            Some(v) if !v.trim().is_empty() => {
+                format!(
+                    "Update available (v{})",
+                    updater::normalize_version_display(v)
+                )
+            }
+            _ => "Update available".to_owned(),
+        },
+        UpdateState::Checking => "Checking for updates…".to_owned(),
+        UpdateState::Downloading => "Downloading update…".to_owned(),
+        UpdateState::Installing => "Installing update…".to_owned(),
+        UpdateState::Idle
+        | UpdateState::UpToDate
+        | UpdateState::Unsupported
+        | UpdateState::Error => "Check for updates…".to_owned(),
+    }
+}
 
 /// Pure enabled/label state for the dynamic tray menu items.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -396,6 +436,7 @@ struct TrayItems {
     reload: MenuItem<Wry>,
     hub: MenuItem<Wry>,
     sync: MenuItem<Wry>,
+    updates: MenuItem<Wry>,
     last: Mutex<String>,
 }
 
@@ -1268,6 +1309,77 @@ fn passkey_prompt_cancel(webview: Webview) -> Result<(), String> {
     Ok(())
 }
 
+fn notify_update_changed(app: &AppHandle, status: &UpdateStatus) {
+    refresh_tray(app);
+    let _ = app.emit_to(MAIN_LABEL, UPDATE_STATUS_CHANGED, status);
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri hands commands owned Webview values.
+fn get_update_status(
+    webview: Webview,
+    updater: State<'_, Arc<UpdaterManager>>,
+) -> Result<UpdateStatus, String> {
+    hub_window::verify_update_status_ipc(&webview).map_err(|e| e.to_string())?;
+    Ok(updater.status())
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: AppHandle,
+    webview: Webview,
+    updater: State<'_, Arc<UpdaterManager>>,
+) -> Result<UpdateStatus, String> {
+    hub_window::verify_this_machine_ipc(&webview).map_err(|e| e.to_string())?;
+    let mgr = Arc::clone(&updater);
+    blocking(move || {
+        mgr.check_for_updates(false, |st| {
+            notify_update_changed(&app, st);
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: AppHandle,
+    webview: Webview,
+    updater: State<'_, Arc<UpdaterManager>>,
+) -> Result<UpdateStatus, String> {
+    hub_window::verify_this_machine_ipc(&webview).map_err(|e| e.to_string())?;
+    let mgr = Arc::clone(&updater);
+    blocking(move || {
+        mgr.install_update(|st| {
+            notify_update_changed(&app, st);
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri hands commands owned values.
+fn restart_to_update(
+    app: AppHandle,
+    webview: Webview,
+    updater: State<'_, Arc<UpdaterManager>>,
+    control: State<'_, Arc<control_socket::ControlSocketGuard>>,
+) -> Result<(), String> {
+    hub_window::verify_this_machine_ipc(&webview).map_err(|e| e.to_string())?;
+    let target = updater.begin_restart()?;
+    // Release the single-instance Unix control socket BEFORE spawning the updated binary
+    // so the new instance binds the socket cleanly instead of activating this exiting process.
+    control.release();
+    if let Err(err) = updater::spawn_relaunch(&target) {
+        updater.cancel_restart();
+        return Err(err);
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        app.exit(0);
+    });
+    Ok(())
+}
+
 /// Tells the `"main"` dashboard webview and the tray that something changed.
 fn changed(app: &AppHandle) {
     refresh_tray(app);
@@ -1448,7 +1560,7 @@ pub(crate) fn hide_main_webview(app: &AppHandle) {
 
 /// Reveals `"main"` across the full window strictly for unpaired onboarding, deep-link
 /// pairing (`mixtape://pair`), or offline fallback when `"hub"` cannot open.
-fn show_main_full(app: &AppHandle, focus_cookies: bool) {
+fn show_main_full(app: &AppHandle, section: Option<&str>) {
     let Some(shell) = present_shell(app) else {
         return;
     };
@@ -1462,10 +1574,16 @@ fn show_main_full(app: &AppHandle, focus_cookies: bool) {
     };
 
     let _ = main_wv.set_background_color(Some(current_ground_color(app)));
-    if focus_cookies {
-        let _ = app.emit_to(MAIN_LABEL, "focus-cookies", ());
-    } else {
-        let _ = app.emit_to(MAIN_LABEL, "show-dashboard", ());
+    match section {
+        Some("browser-signins") => {
+            let _ = app.emit_to(MAIN_LABEL, "focus-cookies", ());
+        }
+        Some("app-updates") => {
+            let _ = app.emit_to(MAIN_LABEL, "focus-app-updates", ());
+        }
+        _ => {
+            let _ = app.emit_to(MAIN_LABEL, "show-dashboard", ());
+        }
     }
     show_main_webview_widget(&main_wv);
     let _ = main_wv.set_focus();
@@ -1479,8 +1597,8 @@ fn open_hub_target(
 ) -> bool {
     match target {
         HubTarget::Default => hub_window::show(app, origin, client_id).is_ok(),
-        HubTarget::ThisMachine { focus_cookies } => {
-            hub_window::show_this_machine(app, origin, client_id, *focus_cookies).is_ok()
+        HubTarget::ThisMachine { section } => {
+            hub_window::show_this_machine_section(app, origin, client_id, *section).is_ok()
         }
         HubTarget::Path(path) => hub_window::show_path(app, origin, client_id, path).is_ok(),
     }
@@ -1790,13 +1908,11 @@ fn heal_local_hub_ready_to_pair(
                 return;
             }
             if !open_hub_target(&app_ui, &origin, client_id.as_deref(), &target) {
-                let focus_cookies = matches!(
-                    target,
-                    HubTarget::ThisMachine {
-                        focus_cookies: true
-                    }
-                );
-                show_main_full(&app_ui, focus_cookies);
+                let section = match target {
+                    HubTarget::ThisMachine { section } => section,
+                    _ => None,
+                };
+                show_main_full(&app_ui, section);
             }
         });
     }
@@ -1859,7 +1975,7 @@ fn heal_local_hub_needs_passkey(app: AppHandle, shared: &Shared, info: &setup::L
                     return;
                 }
                 if hub_window::show(&app_ui, &origin, None).is_err() {
-                    show_main_full(&app_ui, false);
+                    show_main_full(&app_ui, None);
                 }
             });
             spawn_local_hub_auto_pair_watcher(app);
@@ -1937,40 +2053,43 @@ fn preserve_busy_hub_webview(app: &AppHandle, shared: &Shared, origin: &str) -> 
 }
 
 /// Opens `"This machine"` natively inside the single `"hub"` webview when paired (or heals
-/// an existing local Hub), falling back to full-window `"main"` only when unpaired with no
-/// local Hub or when `"hub"` cannot open.
-pub(crate) fn show_this_machine(app: &AppHandle, focus_cookies: bool) {
+/// an existing local Hub), optionally focusing a section fragment (`"browser-signins"` or
+/// `"app-updates"`), falling back to full-window `"main"` when unpaired with no local Hub.
+pub(crate) fn show_this_machine_section(app: &AppHandle, section: Option<&'static str>) {
     let shared = app.state::<Handles>();
     match shared.startup_plan() {
         StartupPlan::Paired { origin, client_id } => {
             if preserve_busy_hub_webview(app, &shared, &origin) {
                 return;
             }
-            if hub_window::show_this_machine(app, &origin, client_id.as_deref(), focus_cookies)
+            if hub_window::show_this_machine_section(app, &origin, client_id.as_deref(), section)
                 .is_ok()
             {
                 return;
             }
-            show_main_full(app, focus_cookies);
+            show_main_full(app, section);
         }
         StartupPlan::UnpairedLocalHubReadyToPair(info) => {
-            spawn_local_hub_heal(
-                app.clone(),
-                info,
-                true,
-                HubTarget::ThisMachine { focus_cookies },
-            );
+            spawn_local_hub_heal(app.clone(), info, true, HubTarget::ThisMachine { section });
         }
         StartupPlan::UnpairedLocalHubNeedsPasskey(info) => {
-            spawn_local_hub_heal(
-                app.clone(),
-                info,
-                false,
-                HubTarget::ThisMachine { focus_cookies },
-            );
+            spawn_local_hub_heal(app.clone(), info, false, HubTarget::ThisMachine { section });
         }
-        StartupPlan::UnpairedNoHub => show_main_full(app, focus_cookies),
+        StartupPlan::UnpairedNoHub => show_main_full(app, section),
     }
+}
+
+/// Opens `"This machine"` natively inside the single `"hub"` webview when paired (or heals
+/// an existing local Hub), falling back to full-window `"main"` only when unpaired with no
+/// local Hub or when `"hub"` cannot open.
+pub(crate) fn show_this_machine(app: &AppHandle, focus_cookies: bool) {
+    show_this_machine_section(app, focus_cookies.then_some("browser-signins"));
+}
+
+/// Opens `/_desktop/this-machine#app-updates` (or native `"main"` window if unpaired) and
+/// brings the window to front.
+fn show_app_updates(app: &AppHandle) {
+    show_this_machine_section(app, Some("app-updates"));
 }
 
 fn canonical_origin(raw: &str) -> Option<String> {
@@ -2029,7 +2148,7 @@ fn reset_hub_if_unpaired(app: &AppHandle, hub_url: Option<&str>) {
             .get_window(SHELL_LABEL)
             .is_some_and(|shell| shell.is_visible().unwrap_or(false))
         {
-            show_main_full(app, false);
+            show_main_full(app, None);
         }
     }
 }
@@ -2067,7 +2186,7 @@ fn show_hub(app: &AppHandle) -> bool {
 /// Shows the hub once paired (or heals an existing local Hub), else the local onboarding webview.
 fn show_mixtape(app: &AppHandle) {
     if !show_hub(app) {
-        show_main_full(app, false);
+        show_main_full(app, None);
     }
 }
 
@@ -2081,7 +2200,7 @@ fn show_hub_home(app: &AppHandle) {
             }
             if let Err(e) = hub_window::show_path(app, &origin, client_id.as_deref(), "/") {
                 eprintln!("mixtape: couldn't open hub home: {e}");
-                show_main_full(app, false);
+                show_main_full(app, None);
             }
         }
         StartupPlan::UnpairedLocalHubReadyToPair(info) => {
@@ -2092,7 +2211,7 @@ fn show_hub_home(app: &AppHandle) {
         }
         StartupPlan::UnpairedNoHub => {
             reset_hub_if_unpaired(app, None);
-            show_main_full(app, false);
+            show_main_full(app, None);
         }
     }
 }
@@ -2107,7 +2226,7 @@ fn reload_hub(app: &AppHandle) {
             }
             if let Err(e) = hub_window::reload(app, &origin, client_id.as_deref()) {
                 eprintln!("mixtape: couldn't reload the hub view: {e}");
-                show_main_full(app, false);
+                show_main_full(app, None);
             }
         }
         StartupPlan::UnpairedLocalHubReadyToPair(info) => {
@@ -2118,7 +2237,7 @@ fn reload_hub(app: &AppHandle) {
         }
         StartupPlan::UnpairedNoHub => {
             reset_hub_if_unpaired(app, None);
-            show_main_full(app, false);
+            show_main_full(app, None);
         }
     }
 }
@@ -2162,7 +2281,7 @@ fn open_hub_path_or_default(app: &AppHandle, path: &str) {
         }
         StartupPlan::UnpairedNoHub => {
             reset_hub_if_unpaired(app, None);
-            show_main_full(app, false);
+            show_main_full(app, None);
         }
     }
 }
@@ -2176,8 +2295,12 @@ fn refresh_tray(app: &AppHandle) {
     let (Some(items), Some(tray)) = (app.try_state::<TrayItems>(), app.tray_by_id("main")) else {
         return;
     };
+    let update_label = app.try_state::<Arc<UpdaterManager>>().map_or_else(
+        || "Check for updates…".to_owned(),
+        |u| tray_update_label(&u.status()),
+    );
     let key = format!(
-        "{}|{:?}|{:?}|{syncing}|{}|{}",
+        "{}|{:?}|{:?}|{syncing}|{}|{}|{update_label}",
         summary.headline,
         summary.hub_host,
         summary.machine_name,
@@ -2199,6 +2322,7 @@ fn refresh_tray(app: &AppHandle) {
     let _ = items.hub.set_enabled(state.hub_browser_enabled);
     let _ = items.sync.set_enabled(state.sync_enabled);
     let _ = items.sync.set_text(state.sync_label);
+    let _ = items.updates.set_text(&update_label);
     let _ = tray.set_tooltip(Some(status::tooltip(
         &summary.headline,
         summary.machine_name.as_deref(),
@@ -2220,6 +2344,13 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let sync = MenuItem::with_id(app, TRAY_ID_SYNC, "Sync now", false, None::<&str>)?;
+    let updates = MenuItem::with_id(
+        app,
+        TRAY_ID_UPDATES,
+        "Check for updates…",
+        true,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, TRAY_ID_QUIT, "Quit Mixtape", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
@@ -2232,6 +2363,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             &machine,
             &hub,
             &sync,
+            &updates,
             &PredefinedMenuItem::separator(app)?,
             &quit,
         ],
@@ -2263,6 +2395,24 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                     let _ = run_sync(&app);
                 });
             }
+            TRAY_ID_UPDATES => {
+                show_app_updates(app);
+                if !updater::is_background_check_disabled()
+                    && let Some(mgr) = app.try_state::<Arc<UpdaterManager>>()
+                    && matches!(
+                        mgr.status().state,
+                        UpdateState::Idle | UpdateState::UpToDate | UpdateState::Error
+                    )
+                {
+                    let mgr = Arc::clone(mgr.inner());
+                    let handle = app.clone();
+                    std::thread::spawn(move || {
+                        let _ = mgr.check_for_updates(false, |st| {
+                            notify_update_changed(&handle, st);
+                        });
+                    });
+                }
+            }
             TRAY_ID_QUIT => app.exit(0),
             _ => {}
         })
@@ -2273,6 +2423,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         reload,
         hub,
         sync,
+        updates,
         last: Mutex::new(String::new()),
     });
     refresh_tray(app);
@@ -2310,7 +2461,7 @@ fn handle_control_command(app: &AppHandle, cmd: control_socket::ControlCommand) 
             if let Some(hub_wv) = app.get_webview(hub_window::LABEL) {
                 hide_child_webview_widget(&hub_wv);
             }
-            show_main_full(app, false);
+            show_main_full(app, None);
             if let Some(hub_wv) = app.get_webview(hub_window::LABEL) {
                 hide_child_webview_widget(&hub_wv);
             }
@@ -2385,10 +2536,65 @@ fn spawn_tray_poller(handle: AppHandle) {
     });
 }
 
+fn spawn_update_checker(handle: AppHandle) {
+    if updater::is_background_check_disabled() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("app-update-checker".to_owned())
+        .spawn(move || {
+            std::thread::sleep(UPDATE_INITIAL_DELAY);
+            loop {
+                if let Some(mgr) = handle.try_state::<Arc<UpdaterManager>>() {
+                    let mgr = Arc::clone(mgr.inner());
+                    let _ = mgr.check_for_updates(true, |st| {
+                        notify_update_changed(&handle, st);
+                    });
+                }
+                std::thread::sleep(UPDATE_POLL_INTERVAL);
+            }
+        });
+}
+
 /// Builds the embedded Tauri application context once so both [`run`] and unit tests
 /// inspect the exact compiled bundle metadata and `default_window_icon`.
 fn app_context() -> tauri::Context {
     tauri::generate_context!()
+}
+
+fn finish_app_setup(
+    app: &tauri::App,
+    startup_cmd: Option<control_socket::ControlCommand>,
+    #[cfg(unix)] listener_slot: &Mutex<Option<std::os::unix::net::UnixListener>>,
+    #[cfg(unix)] control_shutdown: Arc<AtomicBool>,
+) -> tauri::Result<()> {
+    build_shell_window(app)?;
+    build_tray(app.handle())?;
+    if let Some(cmd) = startup_cmd {
+        handle_control_command(app.handle(), cmd);
+    } else {
+        show_mixtape(app.handle());
+    }
+
+    #[cfg(unix)]
+    if let Some(listener) = listener_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        let control_handle = app.handle().clone();
+        let _ = control_socket::spawn_command_listener_with_shutdown(
+            listener,
+            control_shutdown,
+            move |cmd| {
+                handle_control_command(&control_handle, cmd);
+            },
+        );
+    }
+
+    spawn_tray_poller(app.handle().clone());
+    spawn_update_checker(app.handle().clone());
+    Ok(())
 }
 
 /// Starts the app.
@@ -2426,14 +2632,21 @@ pub fn run() {
         _ => None,
     };
 
+    let control_guard = Arc::new(control_guard);
+    let updater_mgr = Arc::new(UpdaterManager::new(home.clone()));
     let shared: Handles = Arc::new(Shared::new(home, initial_pending_pair));
     let startup_cmd = requested_cmd;
 
     #[cfg(unix)]
     let listener_slot = Mutex::new(control_listener);
+    #[cfg(unix)]
+    let control_shutdown = control_guard.shutdown_flag();
+    let exit_control_guard = Arc::clone(&control_guard);
 
     let app = tauri::Builder::default()
         .manage(shared)
+        .manage(updater_mgr)
+        .manage(control_guard)
         .invoke_handler(tauri::generate_handler![
             get_status,
             take_pending_pair,
@@ -2462,29 +2675,20 @@ pub fn run() {
             passkey_prompt_info,
             passkey_prompt_submit,
             passkey_prompt_cancel,
+            get_update_status,
+            check_for_updates,
+            install_app_update,
+            restart_to_update,
         ])
         .setup(move |app| {
-            build_shell_window(app)?;
-            build_tray(app.handle())?;
-            if let Some(cmd) = startup_cmd {
-                handle_control_command(app.handle(), cmd);
-            } else {
-                show_mixtape(app.handle());
-            }
-
-            #[cfg(unix)]
-            if let Some(listener) = listener_slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
-                let control_handle = app.handle().clone();
-                control_socket::spawn_command_listener(listener, move |cmd| {
-                    handle_control_command(&control_handle, cmd);
-                });
-            }
-
-            spawn_tray_poller(app.handle().clone());
+            finish_app_setup(
+                app,
+                startup_cmd,
+                #[cfg(unix)]
+                &listener_slot,
+                #[cfg(unix)]
+                control_shutdown,
+            )?;
             Ok(())
         })
         .on_window_event(handle_window_event)
@@ -2492,7 +2696,7 @@ pub fn run() {
         .expect("Mixtape's window to start");
 
     app.run(move |app_handle, event| match event {
-        RunEvent::Exit => control_guard.cleanup(),
+        RunEvent::Exit => exit_control_guard.cleanup(),
         #[cfg(target_os = "macos")]
         RunEvent::Reopen {
             has_visible_windows: false,
@@ -2936,5 +3140,66 @@ mod tests {
         let kept = super::combine_board_toggle_and_sync(ok_toggle, &failed_sync);
         assert!(kept.ok);
         assert!(kept.text.contains("saved on this machine"));
+    }
+
+    #[test]
+    fn tray_update_label_reflects_available_staged_and_progress_states() {
+        use crate::updater::{UpdateState, UpdateStatus};
+
+        let make = |state: UpdateState, latest: Option<&str>| UpdateStatus {
+            state,
+            current_version: "0.1.0".to_owned(),
+            latest_version: latest.map(str::to_owned),
+            release_url: None,
+            asset_name: None,
+            checked_at_unix: None,
+            message: None,
+            error: None,
+            can_self_update: true,
+            can_restart: state == UpdateState::ReadyToRestart,
+            unsupported_reason: None,
+        };
+
+        assert_eq!(super::TRAY_ID_UPDATES, "updates");
+        assert_eq!(
+            super::tray_update_label(&make(UpdateState::Idle, None)),
+            "Check for updates…"
+        );
+        assert_eq!(
+            super::tray_update_label(&make(UpdateState::UpToDate, Some("0.1.0"))),
+            "Check for updates…"
+        );
+        assert_eq!(
+            super::tray_update_label(&make(UpdateState::Checking, None)),
+            "Checking for updates…"
+        );
+        assert_eq!(
+            super::tray_update_label(&make(UpdateState::Available, Some("0.1.5"))),
+            "Update available (v0.1.5)"
+        );
+        assert_eq!(
+            super::tray_update_label(&make(UpdateState::Available, Some("v0.1.5"))),
+            "Update available (v0.1.5)"
+        );
+        assert_eq!(
+            super::tray_update_label(&make(UpdateState::Downloading, Some("0.1.5"))),
+            "Downloading update…"
+        );
+        assert_eq!(
+            super::tray_update_label(&make(UpdateState::Installing, Some("0.1.5"))),
+            "Installing update…"
+        );
+        assert_eq!(
+            super::tray_update_label(&make(UpdateState::ReadyToRestart, Some("0.1.5"))),
+            "Restart to update (v0.1.5)"
+        );
+        assert_eq!(
+            super::tray_update_label(&make(UpdateState::Unsupported, None)),
+            "Check for updates…"
+        );
+        assert_eq!(
+            super::tray_update_label(&make(UpdateState::Error, None)),
+            "Check for updates…"
+        );
     }
 }

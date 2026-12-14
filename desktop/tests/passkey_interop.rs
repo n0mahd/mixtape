@@ -530,7 +530,11 @@ fn scoped_tauri_capabilities_and_hub_origin_gate_are_strictly_isolated() {
             "allow-set-board-remote-actions",
             "allow-apply-app-theme",
             "allow-remove-app-theme",
-            "allow-connect-local-hub"
+            "allow-connect-local-hub",
+            "allow-get-update-status",
+            "allow-check-for-updates",
+            "allow-install-app-update",
+            "allow-restart-to-update"
         ])
     );
     let remote_urls = hub_cap["remote"]["urls"].as_array().unwrap();
@@ -554,6 +558,32 @@ fn scoped_tauri_capabilities_and_hub_origin_gate_are_strictly_isolated() {
         hub_window::verify_ipc_origin(
             "main",
             &Url::parse("https://hub.example.ts.net:7443/send").unwrap(),
+            Some(HUB_ORIGIN),
+        )
+        .is_err()
+    );
+    // Read-only `get_update_status` is allowed on paired hub pages (e.g. `/` for the rail dot)
+    // and on `main`, while write/update IPCs stay strictly gated to `/_desktop/this-machine`.
+    assert_eq!(
+        hub_window::verify_update_status_origin(
+            "hub",
+            &Url::parse("https://hub.example.ts.net:7443/").unwrap(),
+            Some(HUB_ORIGIN),
+        ),
+        Ok(())
+    );
+    assert!(
+        hub_window::verify_update_status_origin(
+            "hub",
+            &Url::parse("https://hub.example.ts.net:7443/a/demo/index.html").unwrap(),
+            Some(HUB_ORIGIN),
+        )
+        .is_err()
+    );
+    assert!(
+        hub_window::verify_this_machine_origin(
+            "hub",
+            &Url::parse("https://hub.example.ts.net:7443/").unwrap(),
             Some(HUB_ORIGIN),
         )
         .is_err()

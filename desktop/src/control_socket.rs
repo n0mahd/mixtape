@@ -21,7 +21,8 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -209,30 +210,57 @@ pub fn parse_open_path_arg<S: AsRef<str>>(args: &[S]) -> Result<Option<String>, 
     Ok(None)
 }
 
-/// Guard that removes the bound Unix control socket file on clean exit.
-#[derive(Debug, Default)]
+/// Guard that stops the Unix control socket listener and removes the socket file on
+/// clean exit or right before an in-app update relaunch.
+#[derive(Debug)]
 pub struct ControlSocketGuard {
     path: Mutex<Option<PathBuf>>,
+    shutting_down: Arc<AtomicBool>,
+}
+
+impl Default for ControlSocketGuard {
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl ControlSocketGuard {
     /// Creates an empty no-op guard (used when socket binding was skipped or failed).
     #[must_use]
-    pub const fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             path: Mutex::new(None),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
     }
 
     #[cfg(unix)]
-    const fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf) -> Self {
         Self {
             path: Mutex::new(Some(path)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Removes the bound socket file if still present and owned as a socket.
-    pub fn cleanup(&self) {
+    /// Returns the shared shutdown flag checked by the control-socket accept loop.
+    #[must_use]
+    pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutting_down)
+    }
+
+    /// Whether [`release`](Self::release) has been called on this guard.
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Explicitly shuts down the control-socket listener, wakes any blocked `accept()` so
+    /// the listener thread exits promptly, and unlinks the socket path so a newly spawned
+    /// updated instance can bind the exact same socket path immediately.
+    ///
+    /// Idempotent: calling `release` or [`cleanup`](Self::cleanup) more than once is a no-op.
+    pub fn release(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let path = self
             .path
             .lock()
@@ -241,15 +269,27 @@ impl ControlSocketGuard {
         #[cfg(unix)]
         if let Some(path) = path {
             use std::os::unix::fs::FileTypeExt as _;
-            if let Ok(meta) = std::fs::symlink_metadata(&path)
-                && !meta.file_type().is_symlink()
-                && meta.file_type().is_socket()
-            {
-                let _ = std::fs::remove_file(&path);
+            use std::os::unix::net::UnixStream;
+            let is_socket = std::fs::symlink_metadata(&path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_socket());
+            if is_socket {
+                // Wake the blocking accept() loop so it observes `shutting_down == true`
+                // and drops its UnixListener without replying `ok\n`.
+                let _ = UnixStream::connect(&path);
+                if std::fs::symlink_metadata(&path).is_ok_and(|meta| {
+                    !meta.file_type().is_symlink() && meta.file_type().is_socket()
+                }) {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         }
         #[cfg(not(unix))]
         let _ = path;
+    }
+
+    /// Removes the bound socket file if still present and owned as a socket.
+    pub fn cleanup(&self) {
+        self.release();
     }
 }
 
@@ -506,19 +546,46 @@ mod unix_impl {
         });
     }
 
+    /// Spawns a background listener thread that serves validated control commands until
+    /// `shutting_down` is set or the process exits.
+    pub fn spawn_command_listener_with_shutdown<F>(
+        listener: UnixListener,
+        shutting_down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        on_cmd: F,
+    ) -> std::thread::JoinHandle<()>
+    where
+        F: Fn(ControlCommand) + Send + Sync + 'static,
+    {
+        use std::sync::atomic::Ordering;
+        std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = incoming else {
+                    if shutting_down.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    continue;
+                };
+                if shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                handle_connection_command(stream, &on_cmd);
+            }
+        })
+    }
+
     /// Spawns a background listener thread that serves validated control commands until exit.
     pub fn spawn_command_listener<F>(listener: UnixListener, on_cmd: F)
     where
         F: Fn(ControlCommand) + Send + Sync + 'static,
     {
-        std::thread::spawn(move || {
-            for incoming in listener.incoming() {
-                let Ok(stream) = incoming else {
-                    continue;
-                };
-                handle_connection_command(stream, &on_cmd);
-            }
-        });
+        let _ = spawn_command_listener_with_shutdown(
+            listener,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            on_cmd,
+        );
     }
 
     /// Spawns a background listener thread that serves `open` commands until the process exits.
@@ -537,7 +604,8 @@ mod unix_impl {
 #[cfg(unix)]
 pub use unix_impl::{
     bind_listener, handle_connection, handle_connection_command, spawn_command_listener,
-    spawn_listener, try_activate_existing, try_activate_existing_command,
+    spawn_command_listener_with_shutdown, spawn_listener, try_activate_existing,
+    try_activate_existing_command,
 };
 
 #[cfg(not(unix))]
@@ -774,5 +842,66 @@ mod tests {
             parse_control_command("pair mixtape://pair?hub=http://evil.com&code=AB12CD\n").is_err()
         );
         assert!(parse_startup_arg(&["mixtape-desktop", "mixtape://evil?hub=x"]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_stops_listener_unlinks_socket_and_allows_immediate_rebind() {
+        use std::sync::{Arc, mpsc};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("mixtape-desktop").join("control.sock");
+
+        // 1. Start first instance listening on `sock`.
+        let (listener1, guard1) = bind_listener(&sock).unwrap();
+        let (tx1, rx1) = mpsc::channel();
+        let tx1 = Arc::new(Mutex::new(tx1));
+        let handle1 =
+            spawn_command_listener_with_shutdown(listener1, guard1.shutdown_flag(), move |cmd| {
+                let _ = tx1.lock().unwrap().send(cmd);
+            });
+        assert!(try_activate_existing(&sock, "/skills"));
+        assert_eq!(
+            rx1.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ControlCommand::Open("/skills".to_owned())
+        );
+        assert!(
+            bind_listener(&sock).is_err(),
+            "second instance must not bind while first holds socket"
+        );
+
+        // 2. Explicitly release before relaunch: socket unlinks and listener thread exits.
+        guard1.release();
+        assert!(guard1.is_shutting_down());
+        assert!(!sock.exists());
+        assert!(!try_activate_existing(&sock, "/"));
+        handle1
+            .join()
+            .expect("old listener thread exits cleanly after release");
+
+        // 3. Releasing a second time is a safe idempotent no-op.
+        guard1.release();
+
+        // 4. A new instance can immediately bind the exact same socket path and receive commands.
+        let (listener2, guard2) = bind_listener(&sock).expect("immediate re-bind after release");
+        let (tx2, rx2) = mpsc::channel();
+        let tx2 = Arc::new(Mutex::new(tx2));
+        let handle2 =
+            spawn_command_listener_with_shutdown(listener2, guard2.shutdown_flag(), move |cmd| {
+                let _ = tx2.lock().unwrap().send(cmd);
+            });
+        assert!(try_activate_existing(&sock, "/_desktop/this-machine"));
+        assert_eq!(
+            rx2.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ControlCommand::Open("/_desktop/this-machine".to_owned())
+        );
+        assert!(
+            rx1.try_recv().is_err(),
+            "old listener must not receive commands"
+        );
+
+        guard2.release();
+        handle2.join().expect("second listener exits cleanly");
+        assert!(!sock.exists());
     }
 }

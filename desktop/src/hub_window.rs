@@ -274,6 +274,43 @@ pub fn verify_this_machine_ipc(webview: &Webview) -> Result<(), PasskeyError> {
     verify_this_machine_origin(webview.label(), &url, expected.as_deref())
 }
 
+/// Pure origin and webview-label gate for read-only `get_update_status` IPC.
+///
+/// Fails closed unless:
+/// 1. `label == "main"` (unpaired/offline local webview), OR
+/// 2. `label == "hub"` on the exact paired `expected_origin` and NOT on an untrusted
+///    user/agent artifact page (`/a`, `/a/...`, `/s`, `/s/...`).
+///
+/// # Errors
+/// Returns [`PasskeyError::Security`] for any other webview, origin, or artifact path.
+pub fn verify_update_status_origin(
+    label: &str,
+    url: &Url,
+    expected_origin: Option<&str>,
+) -> Result<(), PasskeyError> {
+    if label == crate::app::MAIN_LABEL {
+        return Ok(());
+    }
+    let _ = verify_ipc_origin(label, url, expected_origin)?;
+    Ok(())
+}
+
+/// Verifies a live Tauri [`Webview`] before servicing read-only `get_update_status`.
+///
+/// # Errors
+/// Fails closed with [`PasskeyError::Security`] unless called from `"main"` or from `"hub"`
+/// on the exact paired hub origin (excluding untrusted artifact paths).
+pub fn verify_update_status_ipc(webview: &Webview) -> Result<(), PasskeyError> {
+    if webview.label() == crate::app::MAIN_LABEL {
+        return Ok(());
+    }
+    let url = webview.url().map_err(|_| {
+        PasskeyError::Security("Couldn't verify the webview's current origin.".to_owned())
+    })?;
+    let expected = active_origin();
+    verify_update_status_origin(webview.label(), &url, expected.as_deref())
+}
+
 /// Pure origin, path, and webview-label gate for `install_linux_passkey_helper`: allowed
 /// from `"main"`, or from `"hub"` on the exact paired origin at `/_desktop/this-machine`
 /// or `/settings`.
@@ -415,6 +452,32 @@ pub fn show_path(
         .map_err(|e| format!("Couldn't open the hub view: {e}"))
 }
 
+/// Navigates the `"hub"` child webview to `/_desktop/this-machine` (optionally focusing a
+/// validated fragment such as `"browser-signins"` or `"app-updates"`) inside `"shell"`.
+///
+/// # Errors
+/// When the hub webview cannot be created or navigated, or the fragment is invalid.
+pub fn show_this_machine_section(
+    app: &AppHandle,
+    origin: &str,
+    client_id: Option<&str>,
+    section: Option<&str>,
+) -> Result<(), String> {
+    let mut url = hub_path_url(origin, THIS_MACHINE_PATH)?;
+    if let Some(frag) = section {
+        if frag.is_empty()
+            || !frag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("Invalid section fragment.".to_owned());
+        }
+        url.set_fragment(Some(frag));
+    }
+    show_url(app, origin, client_id, Some(url))
+        .map_err(|e| format!("Couldn't open the hub view: {e}"))
+}
+
 /// Navigates the `"hub"` child webview to `/_desktop/this-machine` (or
 /// `/_desktop/this-machine#browser-signins` when `focus_cookies` is set) inside `"shell"`.
 ///
@@ -426,12 +489,12 @@ pub fn show_this_machine(
     client_id: Option<&str>,
     focus_cookies: bool,
 ) -> Result<(), String> {
-    let mut url = hub_path_url(origin, THIS_MACHINE_PATH)?;
-    if focus_cookies {
-        url.set_fragment(Some("browser-signins"));
-    }
-    show_url(app, origin, client_id, Some(url))
-        .map_err(|e| format!("Couldn't open the hub view: {e}"))
+    show_this_machine_section(
+        app,
+        origin,
+        client_id,
+        focus_cookies.then_some("browser-signins"),
+    )
 }
 
 /// Reloads the active `"hub"` child webview (or navigates back to `origin` if it drifted
@@ -833,6 +896,81 @@ mod tests {
     }
 
     #[test]
+    fn verify_update_status_origin_allows_main_and_paired_hub_while_blocking_artifacts_and_foreign()
+    {
+        let hub = "https://hub.example.ts.net:7443";
+        let at = |s: &str| Url::parse(s).unwrap();
+
+        // Local unpaired/offline fallback webview `"main"` is allowed.
+        assert_eq!(
+            verify_update_status_origin("main", &at("tauri://localhost/index.html"), None),
+            Ok(())
+        );
+        // Paired `"hub"` pages (including `/` and `/skills` for the sidebar rail dot,
+        // and `/_desktop/this-machine`) are allowed for read-only `get_update_status`.
+        for ok in [
+            "https://hub.example.ts.net:7443/",
+            "https://hub.example.ts.net:7443/skills",
+            "https://hub.example.ts.net:7443/settings",
+            "https://hub.example.ts.net:7443/_desktop/this-machine",
+            "https://hub.example.ts.net:7443/_desktop/this-machine#app-updates",
+        ] {
+            assert_eq!(
+                verify_update_status_origin("hub", &at(ok), Some(hub)),
+                Ok(()),
+                "rejected valid hub path {ok}"
+            );
+        }
+        // Untrusted artifact paths, foreign origins, wrong ports/schemes, missing origin,
+        // and prompt window MUST fail closed.
+        for bad in [
+            "https://hub.example.ts.net:7443/a",
+            "https://hub.example.ts.net:7443/a/demo/index.html",
+            "https://hub.example.ts.net:7443/s",
+            "https://hub.example.ts.net:7443/s/token/index.html",
+            "https://evil.example/",
+            "https://hub.example.ts.net/",
+            "http://hub.example.ts.net:7443/",
+        ] {
+            assert!(
+                matches!(
+                    verify_update_status_origin("hub", &at(bad), Some(hub)),
+                    Err(PasskeyError::Security(_))
+                ),
+                "accepted {bad}"
+            );
+        }
+        assert!(matches!(
+            verify_update_status_origin("hub", &at("https://hub.example.ts.net:7443/"), None),
+            Err(PasskeyError::Security(_))
+        ));
+        assert!(matches!(
+            verify_update_status_origin(
+                "passkey-prompt",
+                &at("https://hub.example.ts.net:7443/"),
+                Some(hub)
+            ),
+            Err(PasskeyError::Security(_))
+        ));
+
+        // Meanwhile write/update actions (`check_for_updates`, `install_app_update`,
+        // `restart_to_update`) go through `verify_this_machine_origin` and stay strictly
+        // blocked off `/_desktop/this-machine`.
+        assert!(matches!(
+            verify_this_machine_origin("hub", &at("https://hub.example.ts.net:7443/"), Some(hub)),
+            Err(PasskeyError::Security(_))
+        ));
+        assert!(matches!(
+            verify_this_machine_origin(
+                "hub",
+                &at("https://hub.example.ts.net:7443/skills"),
+                Some(hub)
+            ),
+            Err(PasskeyError::Security(_))
+        ));
+    }
+
+    #[test]
     fn verify_linux_helper_origin_allows_main_this_machine_and_settings_only() {
         let hub = "https://hub.example.ts.net:7443";
         let at = |s: &str| Url::parse(s).unwrap();
@@ -895,6 +1033,14 @@ mod tests {
         assert!(script.contains("apply_app_theme"));
         assert!(script.contains("remove_app_theme"));
         assert!(script.contains("connect_local_hub"));
+        assert!(script.contains("get_update_status"));
+        assert!(script.contains("check_for_updates"));
+        assert!(script.contains("install_app_update"));
+        assert!(script.contains("restart_to_update"));
+        assert!(script.contains("getUpdateStatus"));
+        assert!(script.contains("checkForUpdates"));
+        assert!(script.contains("installAppUpdate"));
+        assert!(script.contains("restartToUpdate"));
         assert!(!script.contains("sync_hub_theme"));
         assert!(!script.contains("__MIXTAPE_DESKTOP_THEME__"));
         assert!(script.contains("mixtapeNoLocalPasskey = true"));

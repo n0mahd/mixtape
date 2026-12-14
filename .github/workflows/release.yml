@@ -83,7 +83,17 @@ jobs:
       - name: Build mxtp
         run: cargo build --release --locked -p mixtape-cli --target "${{ matrix.target }}"
       - name: Build mixtape-desktop
-        run: cargo build --release --locked --manifest-path desktop/Cargo.toml --bin mixtape-desktop --features tauri/custom-protocol --target "${{ matrix.target }}"
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            app_version="${GITHUB_REF_NAME#v}"
+          else
+            app_version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' desktop/Cargo.toml)"
+          fi
+          echo "Stamped MIXTAPE_DESKTOP_VERSION=$app_version"
+          MIXTAPE_DESKTOP_VERSION="$app_version" \
+            cargo build --release --locked --manifest-path desktop/Cargo.toml --bin mixtape-desktop --features tauri/custom-protocol --target "${{ matrix.target }}"
       - name: Stage mxtp binary and Mixtape.app bundle
         shell: bash
         run: |
@@ -238,7 +248,15 @@ jobs:
           echo "Pinned MIXTAPE_PASSKEY_HELPER_SHA256=$helper_sha"
           [[ "$helper_sha" =~ ^[0-9a-f]{64}$ ]]
 
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            app_version="${GITHUB_REF_NAME#v}"
+          else
+            app_version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' desktop/Cargo.toml)"
+          fi
+          echo "Stamped MIXTAPE_DESKTOP_VERSION=$app_version"
+
           MIXTAPE_PASSKEY_HELPER_SHA256="$helper_sha" \
+            MIXTAPE_DESKTOP_VERSION="$app_version" \
             cargo build --release --locked --manifest-path desktop/Cargo.toml \
             --bin mixtape-desktop --features tauri/custom-protocol --target "${{ matrix.target }}"
 
