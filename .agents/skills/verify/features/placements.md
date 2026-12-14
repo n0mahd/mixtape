@@ -96,7 +96,7 @@ second project, notes):
 
 ## Gaps
 - Browser journeys drive the skill page's switches, `details#machines`, the list row's all-agents switch, a
-  drawer's per-agent switch, Use in… (global skill), and `All off` (`perf/big-store.spec.mjs`). Not driven in a browser (HTTP/unit tests in `crates/mixtape-web/tests/suite/placement.rs`, `library.rs`, and inline tests in `crates/mixtape-web/src/admin_api.rs`): locked switches (e.g. Grok on a project skill — OpenCode now has native home switch-off and locks only at project scope), Only these projects on a project's own skill, project-skill `project_claude_gap` unlinked/blocked UX, project-skill `machines-off` enforcement, `mxtp skills machines` CLI/API, and an unreadable placements.toml. Built-in MCP `set_skill_placement` does not yet write `machines_off`/`machines_on`.
+  drawer's per-agent switch, Use in… (global skill), and `All off` (`perf/big-store.spec.mjs`). Not driven in a browser (covered in `crates/mixtape-web/tests/suite/placement.rs`, `crates/mixtape-web/src/views/tests/library.rs`, `crates/mixtape-web/src/admin_api.rs`, `crates/mixtape-client/src/project.rs`, and `crates/mixtape-client/src/cli/mod.rs`): locked switches (e.g. Grok on a project skill — OpenCode now has native home switch-off and locks only at project scope), Only these projects on a project's own skill, project-skill `project_claude_gap` unlinked/blocked UX, project-skill `machines-off` enforcement, `mxtp skills machines` CLI/API, and an unreadable placements.toml. Built-in MCP `set_skill_placement` does not yet write `machines_off`/`machines_on`.
 
 ## Gotchas
 - The solver usually needs no switch in the home folders (an off agent just gets no link);

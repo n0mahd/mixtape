@@ -11,7 +11,7 @@ None (native iOS app; talks to the paired Hub over HTTPS, including `POST` `/api
 - **Chromeless native iOS Board & Hub tabs (`ContentView.swift`, `AppState.swift`, `HubWebView.swift`)**:
   - Three-tab bar in exact order: **Board** (`square.grid.2x2`, default on launch & after pairing, opens `<hubURL>/board`), **Hub** (`rectangle.stack`, opens `<hubURL>/`), and **Safari Sync** (`safari`).
   - Hosts the paired HTTPS Hub inside full-bleed `WKWebView`s sharing `WKWebsiteDataStore.default()` (zero double sign-in across Board and Hub; `AppState.authSessionGeneration` / `WebViewController.syncAuthSessionIfNeeded` reloads the sibling tab on `.onAppear` after sign-in/passkey completion) with custom User-Agent token `MixtapeIOS/1` (locked to the canonical paired HTTPS origin via `PasskeySecurityGate`).
-  - Allows paired-origin `/board/preview/...`, `/a/~grant/...`, and `about:` subframes inside `WKWebView` (cancelling external/file subframes), blocks passkey IPC on `/board/preview/*`, `/a/*`, and `/s/*`, restricts programmatic `window.open` popups to paired-origin `/auth/app`, `/send`, and `/signin`, and routes external top-level `http(s)` links out to `SFSafariViewController` (`mailto:`/`tel:` via `UIApplication.shared.open`).
+  - Allows paired-origin HTTPS subframes (including `/board/preview/...` and `/a/~grant/...`) and `about:` subframes inside `WKWebView` (cancelling external, file, and non-HTTPS subframes), blocks passkey IPC on `/board/preview/*`, `/a/*`, and `/s/*`, restricts programmatic `window.open` popups to paired-origin `/auth/app`, `/send`, and `/signin`, and routes external top-level `http(s)` links out to `SFSafariViewController` (`mailto:`/`tel:` via `UIApplication.shared.open`).
   - Safe-area background matches Tactile Studio (`StudioColor.ground`), and in-app `AppState.openHub(path:)` / `targetTab(forHubPath:)` routes exact `/board` (plus slash/query/fragment) to Board and other Hub paths (including `/board/preview/*`) to Hub.
 - **Native Secure Enclave Face ID / Touch ID WebAuthn passkeys (`ios/Mixtape/Passkey/`)**:
   - `NativePasskeyAuthenticator.swift`, `PasskeyBridgeScript.swift`, and `WebAuthnCodec.swift` bridge WebAuthn ceremonies inside `WKWebView` to hardware-backed Secure Enclave ES256 keys isolated to the `<TEAM_ID>.<bundleId>.passkeys` Keychain access group (strictly separate from the shared extension Keychain group).
@@ -35,10 +35,11 @@ None (native iOS app; talks to the paired Hub over HTTPS, including `POST` `/api
 ### 1. Run the XCTest unit suite (macOS + Xcode required)
 
 ```sh
+# Pick an available simulator name from `xcrun simctl list devices available`
 xcodebuild test \
   -project ios/Mixtape.xcodeproj \
   -scheme Mixtape \
-  -destination 'platform=iOS Simulator,name=iPhone 16 Pro'
+  -destination 'platform=iOS Simulator,name=<Installed iPhone Simulator>'
 ```
 
 Covers `PairingParserTests`, `CookieFilterTests`, `HubClientTests`, `NativePasskeyTests`, and `BoardTabTests` (tab order & default `.board` routing, `unpair()` reset, `/board/preview/...` subframe navigation policy, and Secure Enclave WebAuthn CBOR/COSE codec / origin binding).

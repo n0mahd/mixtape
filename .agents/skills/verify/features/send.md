@@ -12,6 +12,7 @@ list or mxtp build waits. The UI says "update", never "release".
 - `GET /api/pending`
 - `GET /api/release`
 - `GET /api/events` (SSE instant wake stream for paired machines)
+- `GET /ui/events` (owner-only SSE live-refresh stream; excludes `/send/check` and `/send/review/{id}`)
 - `GET /api/admin/sync`
 - `POST /api/admin/sync/pause`
 - `POST /api/admin/sync/lock`
@@ -45,8 +46,7 @@ list or mxtp build waits. The UI says "update", never "release".
   them." Once the owner pushes by hand, Home counts the change and Send carries it.
 - Check before sending also lists every MCP server in `mcp.toml` that is new ("New server":
   runs, env with key-like values as `••••`, agents) or changed (a diff); a removed server
-  needs no look. A linked `mcp.toml`, or a command reaching the knowledge repo through a
-  link, is flagged ("…so your machines will refuse it"). Rust:
+  needs no look. A linked `mcp.toml`, or any command/arg/env path inside the knowledge repo (directly or through a link), is flagged (hub servers: `"It runs files from the knowledge repo, which the hub doesn't run, so it stays off."`; local servers: `"Machines can't run MCP servers from the knowledge repo yet, so they'll refuse it."`). Rust:
   `crates/mixtape-web/src/distribute/tests/check.rs`
   (`first_send_lists_every_mcp_server_without_its_keys`, `a_changed_mcp_server_shows_its_diff`,
   `an_unchanged_mcp_toml_is_one_tap_and_a_removed_server_needs_no_look`,
@@ -56,9 +56,7 @@ list or mxtp build waits. The UI says "update", never "release".
   does a history git can't read. Rust: `crates/mixtape-web/src/distribute/tests/check.rs`
   (`an_mcp_toml_holding_a_key_is_never_pushed_or_sent`,
   `a_knowledge_history_that_cant_be_read_is_never_pushed_or_sent`).
-- A server whose command is a shell or interpreter given inline code (`sh -c`, `node -e`,
-  `python -c`, `perl -e`, `deno eval`, `env -C`) gets the problem mark and "Runs shell
-  code: check it yourself" (Mixtape doesn't read that code). Removing `MCP.toml` in another
+- A server whose command is a shell or interpreter given inline code gets the problem mark and a tailored check note (`sh -c` → `"Runs shell code: check it yourself"`; `node -e`, `bun`, `python -c`, `perl -e`, `ruby`, `deno eval` → `"Runs inline code: check it yourself"`; `env -C`/`--chdir` → `"Changes folder before it runs: check it yourself"` — Mixtape doesn't read that code; on `kind = "hub"` servers, the row flag is `HUB_REACH` and the note renders below). Removing `MCP.toml` in another
   case needs a look. Rust: `crates/mixtape-web/src/distribute/tests/check.rs`
   (`inline_code_is_left_to_the_owner`, `removing_a_case_variant_mcp_toml_needs_a_look`).
 - Settings → **I Sync & updates** lists "Update N · date · passkey name" with commit
@@ -142,7 +140,7 @@ mxtp, sign counts checked at every step):
   Read update numbers from Settings; never assume "Update 1".
 - Background sync picks up a commit made outside the hub within a few seconds (the
   watcher polls the refs every 2 s); `sendNow` waits for it rather than pressing anything.
-- A first owner-signed update lists every hook, so after a worker restarts (a failed test gives a fresh world) the next Send update shows the check page again.
+- Only the **first update overall** (`previous == None`, e.g., worlds with background sync off) lists every hook on the check page; when background sync already sent Update #1, the first owner-signed Update #2 (for the world's `mxtp` build) diffs against Update #1 and lists `mxtp builds` rather than every hook.
 - Hook scripts must be committed executable (`git update-index --chmod=+x`), or mxtp skips them and the page flags them; `seed.mjs` commits `*.sh` as 0755.
 - With nothing new, Send update answers "Your machines already have everything." in place, with no navigation.
 - Store snapshots reuse reads for 3 s (`WATCH_EVERY = 2s`) and `waiting()` memoizes by `(generation, releases.stat_key, git_fingerprint)`; after a commit made by hand outside Mixtape,

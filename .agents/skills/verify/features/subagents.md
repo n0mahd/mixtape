@@ -60,9 +60,9 @@
 
 Preconditions:
 
-- Isolated world launched (`control-mixtape launch --run-id sub-check`) and `control-mixtape doctor --run-id sub-check` passed.
+- Isolated world launched (`.agents/skills/verify/bin/control-mixtape launch --run-id sub-check`) and `.agents/skills/verify/bin/control-mixtape doctor --run-id sub-check` passed.
 
-- **Inspect Subagents off-state and enable.** Run `control-mixtape browser --run-id sub-check goto /subagents`, `control-mixtape browser --run-id sub-check snapshot --aria --path subagents/off.aria.txt`, and `control-mixtape browser --run-id sub-check screenshot --path subagents/off-desktop.png --viewport desktop` (`horizontalOverflow: false`, `errors: []`). Click **Turn on Subagents** to enable the primary rail section and inspect collapsible **In Mixtape** / **Outside Mixtape** sections.
+- **Inspect Subagents off-state and enable.** Run `.agents/skills/verify/bin/control-mixtape browser --run-id sub-check goto /subagents`, `.agents/skills/verify/bin/control-mixtape browser --run-id sub-check snapshot --aria --path subagents/off.aria.txt`, and `.agents/skills/verify/bin/control-mixtape browser --run-id sub-check screenshot --path subagents/off-desktop.png --viewport desktop --theme light` (`horizontalOverflow: false`, `errors: []`). Click **Turn on Subagents** (`--wait-nav`) to enable the primary rail section and inspect collapsible **In Mixtape** / **Outside Mixtape** sections.
 
 ## Journeys
 - `e2e/journeys/catalog/subagents.spec.mjs`: local Claude Code subagent list, live filter, create, view, edit + Preview tab, delete, local import, compare + take theirs, and local leave outside.
@@ -82,4 +82,4 @@ Screenshots of the list (In Mixtape, `#subagent-proposals`, `#outside`), a defin
 ## Gotchas
 - `/subagents/new` shadows a definition named `new`, so New subagent refuses that name.
 - The list reads the store directly (not the 3-second snapshot), so a change shows at once.
-- Only `GET /subagents` gates on `Settings → Subagents`; direct routes (`/subagents/new`, `/subagents/{name}`, `/subagents/{name}/edit`, `/import/subagent*`) do not check `enabled(&s)`.
+- Only `GET /subagents` gates on `Settings → Subagents`; direct routes (`/subagents/new`, `/subagents/{name}`, `/subagents/{name}/edit`, `/subagents/{name}/delete`, `/import/subagent*`, and `/api/admin/subagents*`) do not gate on `enabled(&s)`.

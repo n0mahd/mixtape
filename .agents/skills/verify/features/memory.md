@@ -103,7 +103,7 @@
   calm machine pills, 1-click **Import**, **Import all** (local project + stray + clean
   staged non-replacing remote note proposals in one commit), machine-qualified
   **Leave it outside** (`memory:<machine>:<shown>`), collapsible CLI disclosure, and
-  **Sign in to import** when signed out. CLI supports `mxtp memory outside [--machine M]`,
+  **Sign in to import** when signed out. CLI supports `mxtp memory outside [--machine M] [--json]`,
   `mxtp memory import [name|key|--all] [--machine M] [--dry-run] [--json]`, and
   `mxtp memory propose [name|key|--all] [--dry-run] [--json]`. Built-in MCP `bring_in`
   supports clean `stray-note:<folder>/<file>` items and refuses flagged or replacing proposals.
@@ -139,10 +139,10 @@
 
 Preconditions:
 
-- Isolated world launched (`control-mixtape launch --run-id mem-check`) and `control-mixtape doctor --run-id mem-check` passed.
+- Isolated world launched (`.agents/skills/verify/bin/control-mixtape launch --run-id mem-check`) and `.agents/skills/verify/bin/control-mixtape doctor --run-id mem-check` passed.
 
-- **Inspect Memory list and `#dreaming` off by default.** Run `control-mixtape browser --run-id mem-check goto /memory`, `control-mixtape browser --run-id mem-check snapshot --aria --path memory/list.aria.txt`, and `control-mixtape browser --run-id mem-check screenshot --path memory/list-desktop.png --viewport desktop` + `--path memory/list-phone.png --viewport phone` (`horizontalOverflow: false`, `errors: []`). Confirm `#dreaming` shows off by default.
-- **Verify CLI dreaming status.** On a paired machine run `control-mixtape mxtp --run-id mem-check laptop -- dream status`.
+- **Inspect Memory list and `#dreaming` off by default.** Run `.agents/skills/verify/bin/control-mixtape browser --run-id mem-check goto /memory`, `.agents/skills/verify/bin/control-mixtape browser --run-id mem-check snapshot --aria --path memory/list.aria.txt`, and `.agents/skills/verify/bin/control-mixtape browser --run-id mem-check screenshot --path memory/list-desktop.png --viewport desktop --theme light` + `--path memory/list-phone.png --viewport phone --theme dark` (`horizontalOverflow: false`, `errors: []`). Confirm `#dreaming` shows off by default.
+- **Verify CLI dreaming status.** Pair a machine first (`.agents/skills/verify/bin/control-mixtape pair --run-id mem-check laptop`), then run `.agents/skills/verify/bin/control-mixtape mxtp --run-id mem-check laptop -- dream status --json`.
 
 ## Journeys
 `e2e/journeys/day-in-the-life/memory-return.spec.mjs`:
@@ -180,7 +180,7 @@ Antigravity `--settings=` allow+deny, Claude `--disallowedTools`, fail-closed so
 - Delete note, bulk Select + confirm page, and Cancel on confirm (single consolidated test)
 
 `e2e/journeys/catalog/hooks.spec.mjs`:
-- Memory: In Mixtape folds, and filtering opens it again
+- Hooks and Memory sections fold on their own, stay folded, and filtering opens Memory
 
 ## Evidence
 Screenshots; git commit subject and path (`memory/verify-outcomes.md`,
@@ -206,4 +206,4 @@ Visual baselines for Memory with Select on and the confirm page.
   labels ("Choose scratch-b"). The confirm page's button names the count ("Delete 2 notes").
 - A folded section stays folded for the browser tab (sessionStorage `mixtape.fold.<id>`),
   and the owner's page is shared by every journey on a worker: clear it after folding.
-- On `/settings#dreaming`, scope radio buttons sit inside `label.dream-seg-opt` and autosave via JSON POST; on `/proposals`, each proposal row is a collapsed `<details>` disclosure — click its summary before clicking the **Approve** / **Dismiss** buttons inside.
+- On `/settings#dreaming`, scope radio buttons sit inside `label.dream-seg-opt` and autosave via `application/x-www-form-urlencoded` POST (`Accept: application/json`); on `/proposals`, each proposal row is a collapsed `<details>` disclosure — click its summary before clicking the **Approve** / **Dismiss** buttons inside.

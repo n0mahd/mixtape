@@ -14,7 +14,7 @@
 - `POST /import/hook` (local outside hook import, incl. explicit `allow_tool=1`)
 - `POST /import/remote-hook` (T-108a passkey-confirmed direct remote outside hook import)
 - `POST /import/hooks` (bulk local clean outside hook import; excludes tool-owned)
-- `POST /import/keep` (local & machine-qualified remote **Leave it outside**)
+- `POST /import/keep` (local & remote **Leave it outside** using plain `hook:<config>#<fingerprint>` keys)
 - `POST /proposals/{id}/approve`
 - `POST /proposals/{id}/decline`
 - `GET /api/admin/hooks`
@@ -131,7 +131,7 @@ Claude Code, Codex and Gemini CLI):
 Screenshots of both sections and the open drawers; the title counts
 (`"1 in Mixtape · 1 outside"`, or `"1 in Mixtape · N pending · 1 outside"` when proposals wait). Delete hook: one Knowledge commit "Delete hook no-rm in Mixtape"
 removing `hooks/no-rm/hook.toml` and `check.sh`, the folder gone, Knowledge's remote at
-that commit (sent), the flash "Removed from Mixtape…" and "0 in Mixtape".
+that commit (sent), the flash "Removed from Mixtape…" and `"1 in Mixtape"` in `hooks.spec.mjs` when `no-force-push` remains (`"0 in Mixtape"` when deleting the sole seeded `no-rm`).
 
 ## Gaps
 - **This machine only** from Home, the refused shapes (a missing file, a folder, a link,

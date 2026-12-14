@@ -41,7 +41,7 @@ is gone (decision 0030, documents/skills.md).
   - **MCP, Subagents, Cookies & Artifacts**: remote/keyed MCP import (`mcp.md`, `gateway.md`), multi-harness/Codex TOML subagent import (`subagents.md`), zero-decryption browser cookie domain discovery (`cookies.md`), and `mxtp artifacts import` + signed-out `/artifacts` CTA (`artifacts.md`).
 - A clash with an identical item in Mixtape copies nothing; a different one shows
   **Compare** (`/import/compare`) and can take theirs (`/import/skill/theirs`).
-- **Leave it outside** (`POST /import/keep`): validates and records local and machine-qualified remote `[keep]` keys in `placements.toml` across all six domains (`skill:`, `memory:`, `hook:`, `instruction:`, `mcp:`, `subagent:`) so items are not offered again.
+- **Leave it outside** (`POST /import/keep`, and `POST /import/subagent/keep` from the Subagents UI which also declines matching waiting remote `Kind::Subagent` proposals): validates and records `[keep]` keys in `placements.toml` across all six domains (`skill:`, `memory:`, `hook:`, `instruction:`, `mcp:`, `subagent:` — remote keys are machine-qualified except remote hooks, which use plain `hook:<config>#<fingerprint>` keys) so items are not offered again.
 - **Tidy up** (`/skills/tidy`): duplicate copies across homes and repos, compared side by
   side (`/import/compare-copies`), fixed in one change with one commit per repo. Skills
   offers it in one line ("Tidy up: 2 outside skills, 1 project skill"), and Home lists it
@@ -54,8 +54,8 @@ is gone (decision 0030, documents/skills.md).
 - Refusals: a dirty store, an unknown item, no session. Nothing is changed.
 
 ## How to get to it (user POV)
-- Skills, Instructions, Memory, Hooks, MCP, and Subagents → **Outside Mixtape** (`#outside`) → **Import** / **Import all** / **Compare** / **Leave it outside**; Skills → **Tidy up**; Cookies → **From your browsers** (`#signin-discovered`); Artifacts → **Publish** / **Upload new version**.
-- Terminal: `mxtp {skills,instructions,memory,subagents} outside|import`, `mxtp mcp import` (lists outside when given no args), `mxtp hooks import [--allow-tool]`, `mxtp {skills,hooks,instructions,memory,mcp,subagents} propose`, `mxtp cookies discover`, and `mxtp artifacts import`.
+- Skills, Instructions, Memory, Hooks, and Subagents → **Outside Mixtape** (`#outside`), and MCP → **Outside Mixtape** (`#outside-mixtape`) → **Import** / **Import all** / **Compare** / **Leave it outside**; Skills → **Tidy up**; Cookies → **From your browsers** (`#signin-discovered`); Artifacts → **Publish** / **Upload new version**.
+- Terminal: `mxtp {skills,instructions,memory,subagents} outside|import` (invoking `import` with no target lists outside items; `skills import` also supports `--allow-tool`), `mxtp mcp import` (lists outside when given no args), `mxtp hooks import [--allow-tool]`, `mxtp {skills,hooks,instructions,memory,mcp,subagents} propose`, `mxtp cookies discover`, and `mxtp artifacts import`.
 - Built-in MCP: `list_review_items` and `bring_in` (supports `skill:`, `instruction:`, `note:`, `stray-note:`, `hook:`, `hook-script:`, `subagent:`, `mcp:`, and `proposal:` ids; stages hooks/hook-scripts as non-executable proposals and unconditionally refuses to self-approve **any** agent-staged proposal (`stored.is_agent()`, T-107a) as well as hook, subagent, `Kind::Edit`, script/executable-bearing skill, replacing, secret-bearing, or scanner-flagged proposals; `Actor::Cli` is also unconditionally refused on `Kind::Hook` proposals).
 
 ## Driving it with control-mixtape

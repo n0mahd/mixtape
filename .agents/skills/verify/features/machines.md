@@ -32,7 +32,7 @@ workstation CLI (decisions 0019, 0031).
 - **Local Hub pairing & native macOS Hub**: `mxtp hub pair-local` pairs the local machine directly to a local hub without a manual pair-code flow; native macOS hubs run via `dev.mxtp.hub.plist` and resolve hostnames via cross-platform `machine_hostname`.
 - **Forget / remove**: removing a machine from its row opens a plain form confirmation (`confirm=1`) before forgetting the machine and unpairing its clients. Tracking a machine before pairing remains available through the CLI (`mxtp machines track` / `POST /api/admin/machines`).
 - **Unpair & Gateway token**: **Unpair** a client (with confirmation): its token stops working; its files stay. Each paired client also renders `.gateway-row` showing MCP gateway token status + passkey-confirmed **Revoke** (`POST /machines/{id}/gateway/revoke`, redirecting to `?flash=revoked` or `?flash=unconfirmed`).
-- **Status & quick actions**: the title count shows `"{count} · {reporting} reporting"` (pluralising `"1 machine"` vs `"N machines"`), with **Refresh status**; per machine `"N paired"`, per client `"Update N, up to date · seen just now"` / `"Update N, N behind"`, `.client-version.muted` (`mxtp X.Y.Z`), 5-min quiet state (calm `asleep or offline` vs `warn` `can't reach the hub (<cause>)`), conditional **Copy sync command** (`mxtp run`, shown per client only when behind, quiet >= 5 min / never seen, or faulted), expandable genuine machine faults only (decision 0089; non-faults and notes route to Home or their own tabs), `"Kept N local edits"` (for a week), a dismissible T3 Code overlay discovery tip (signed in, T3 present without overlay, linking to `/_desktop/this-machine` + `mxtp t3-overlay enable`), and one row per agent harness present (`skills`, `instructions`, `hooks · subagents · MCP`). Only agent harnesses are listed: T3 Code, Herdr, and Claude Desktop (`HarnessKind::is_host()`) never show as harness rows or under "Not set up here". Outside skills ("N outside") are always in normal ink; before a machine has applied its first update, broken links and separate/missing instructions are in normal ink too, not warn.
+- **Status & quick actions**: the title count shows `"{count} · {reporting} reporting"` (pluralising `"1 machine"` vs `"N machines"`), with **Refresh status**; per machine `"N paired"`, per client `"Update N, up to date · seen just now"` / `"Update N, N behind"`, `.client-version.muted` (`mxtp X.Y.Z`, `mxtp X.Y.Z (older)`, or `mxtp (older build)` via `User-Agent` + `X-Mixtape-Protocol`), 5-min quiet state (calm `asleep or offline` vs `warn` `can't reach the hub (<cause>)`), conditional **Copy sync command** (`mxtp run`, shown per client only when behind, quiet >= 5 min / never seen, or faulted), expandable genuine machine faults only (decision 0089; non-faults and notes route to Home or their own tabs, and `ProblemKind::BuildRefused` is suppressed into calm `"Gets the new mxtp build with your next passkey-signed update"` copy while `unsigned_builds` is true), `"Kept N local edits"` (for a week), a dismissible T3 Code overlay discovery tip (signed in, T3 present without overlay, linking to `/_desktop/this-machine` + `mxtp t3-overlay enable`), and one row per agent harness present (`skills`, `instructions`, `hooks · subagents · MCP`). Only agent harnesses are listed: T3 Code, Herdr, and Claude Desktop (`HarnessKind::is_host()`) never show as harness rows or under "Not set up here". Outside skills ("N outside") are always in normal ink; before a machine has applied its first update, broken links and separate/missing instructions are in normal ink too, not warn.
 - **Install script** `GET /install`: once pairing succeeded it stops an earlier install's
   timer or launchd agent (a failed download or pairing leaves it running); then it prints the first run's plan (`mxtp run --dry-run`);
   when `/dev/tty` can be opened it asks "Apply this now, and keep this machine up
@@ -74,7 +74,8 @@ CLI tokens: left side banner → **Settings** → **CLI tokens**.
   own tabs; decision 0089; unit test
   `machines_page_shows_only_machine_faults_never_imports_or_skipped_hooks` in
   `crates/mixtape-web/src/views/tests/machines.rs`).
-- `e2e/journeys/distribute/machines.spec.mjs`: `The open Machines page picks up a newly paired machine without a reload` · Add a machine shows Desktop / iPhone QR / `details.pair-terminal` and sibling `details.other-ways` (SSH & `mxtp machines add`, no form) · Removing a machine asks first, then forgets it · Unpair a client: its token stops working (after its confirmation) · T3 Code and Herdr aren't listed as harness rows and T3 discovery tip dismisses cleanly · Removing a paired machine also unpairs its clients.
+- `e2e/journeys/distribute/machines.spec.mjs`: `The open Machines page picks up a newly paired machine without a reload` · Add a machine shows the install command, copy button, and sibling `details.other-ways` (SSH & `mxtp machines add`, no form; Mixtape Desktop fields, `mixtape://pair`, and `svg.pair-qr` are verified by Rust `distribute::tests::pair` and `qr::tests`) · Removing a machine asks first, then forgets it · Unpair a client: its token stops working (after its confirmation) · T3 Code and Herdr aren't listed as harness rows and T3 discovery tip dismisses cleanly · Removing a paired machine also unpairs its clients.
+- `e2e/journeys/security/pairing.spec.mjs`: single-use pairing codes, 5/min rate limit, 20-wrong void, wrong hub address without spending the code, and 15-minute expiry.
 - `e2e/journeys/distribute/install.spec.mjs`: with no build, `GET /install` refuses while pairing codes / Desktop / QR / `mxtp pair` still issue cleanly · with only another architecture's build, refuses without installing or spending the code · a tampered `mxtp-linux-<arch>` download is refused by SHA-256 without running or spending the code · the script carries the hub's address and build checksum · running the script installs, pairs, runs the first pass, and sets up systemd timer and wake.
 - `e2e/journeys/distribute/cli.spec.mjs`: a CLI token from Settings drives `mxtp machines`
   and `pair-code` and revoking locks it out · The Machines page offers SSH commands and the hub
@@ -90,10 +91,7 @@ CLI tokens: left side banner → **Settings** → **CLI tokens**.
   report; pairing one again replaces only its own entry and keeps its applied update.
 - Status and drift: `e2e/journeys/distribute/mxtp.spec.mjs` (laptop one update behind, then up to date).
 - `e2e/journeys/day-in-the-life/multi-machine-day.spec.mjs`: two machines' agents and
-  "Update N, up to date"; laptop "Update 1, 4 behind" while off; "Kept 1 local edit" (its
-  title names `~/.local/state/mixtape-client/replaced`) after it catches up; machines that
-  missed an owner-signed hook change are handed it first and take it and the delegated
-  update after it in one run, with no tap.
+  "Update N, up to date"; laptop `"Update N, 5 behind · seen"` while off during 5 delegated changes (including a new hook under decision 0108), then catching up across six missed delegated updates in one run and recording `"Kept 1 local edit"` (whose title names `~/.local/state/mixtape-client/replaced`).
 
 - VM level (`npm run verify:vm`, real machines under KVM):
   `e2e/vm/journeys/linux-install-and-timer.spec.mjs`: the one-liner on stock Ubuntu 24.04
@@ -117,7 +115,7 @@ CLI tokens: left side banner → **Settings** → **CLI tokens**.
   the genuine build.
 - Files on the fake machine: `~/.local/bin/mxtp` (mode 755, same SHA-256 as the build),
   `~/.config/mixtape/client.toml` (mode 600, `machine`, `hub`, `adopt`),
-  `~/.config/systemd/user/mxtp.{service,timer}` equal to `deploy/`, the shim logs
+  `~/.config/systemd/user/mxtp.{service,timer}` and `mxtp-wake.service` equal to `deploy/`, the shim logs
   `.fake-systemctl.log` / `.fake-loginctl.log`; `<world>/ssh.log` with the exact ssh argv.
 
 ## Gaps

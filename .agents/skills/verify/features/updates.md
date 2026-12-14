@@ -31,11 +31,11 @@ GitHub source and updated in place (documents/skills.md).
   under the git lock.
 - **Auto-update & held review-item pruning (T-111)** (`POST /skills/updates/auto` + 6h hub background loop): settings live in
   `mixtape/placements.toml` (`[updates] auto-update-all` and per-skill `auto-update`),
-  surfaced as inline **Auto-update** switches directly on `/skills/updates` as well as each
-  tracked skill's drawer and Settings. Strictly commits only unedited, clean, unflagged,
+  surfaced as the top **Auto-update** global switch and per-row **Auto** (`aria-label="Auto-update <name>"`) switches on `/skills/updates` as well as each
+  tracked skill's drawer and Settings (**Auto-update tracked skills**). Strictly commits only unedited, clean, unflagged,
   non-executable, non-auto-starting updates with trailer `Mixtape-Change: auto-update`; edited, clashing,
   flagged or executable updates persist in `<state>/auto-review.json` across restarts and surface in Home's **To review**. Stale held entries (deleted, moved, or unlocked skills) are proactively cleared on skill delete/move (`skill_ops.rs`), filtered and pruned on Home render (`Updates::review_items_for`), and pruned on every auto-update tick (`Updates::prune_review_items`), removing `auto-review.json` when empty.
-- **Add from GitHub** (`/skills/add-github`): parses `owner/repo`, `https://github.com/owner/repo`, subfolder URLs (`/tree/<ref>/<folder>`), and direct `SKILL.md` links (`/blob/<ref>/<folder>/SKILL.md`), preserving any subfolder when **Branch or tag** is filled in and falling back cleanly for slash-containing branch names (`release/v1`). Discovers skills via `GitHub::list_tree`, fetches public file blobs from `raw.githubusercontent.com` verified against each file's exact `git_blob_sha` (with REST blob API fallback so large repos use 1 REST API request), refuses symlinks, submodules, unsafe slugs and oversized folders in `#refused`, runs the content scanner before adding, offers **Select all** / **Select none** + live `N selected` counter + `#add-github-filter` (when >5 discovered skills) + per-row **Open on GitHub** / **Copy URL** in Step 2 (skipping disabled "Already in Mixtape" rows; flagged skills start unticked), and installs into Global or a registered project in one atomic commit with v1.7.0 lock records.
+- **Add from GitHub** (`/skills/add-github`): parses `owner/repo`, `https://github.com/owner/repo`, subfolder URLs (`/tree/<ref>/<folder>`), and direct `SKILL.md` links (`/blob/<ref>/<folder>/SKILL.md`), preserving any subfolder when **Branch or tag** is filled in and falling back cleanly for slash-containing branch names (`release/v1`). Discovers skills via `GitHub::list_tree`, fetches public file blobs from `raw.githubusercontent.com` verified against each file's exact `git_blob_sha` (with REST blob API fallback so large repos use 1 REST API request), refuses symlinks, submodules, unsafe slugs, oversized folders, and auto-starting files (`hooks/hooks.json`, `.mcp.json`) in `#refused`, runs the content scanner before adding, offers **Select all** / **Select none** + live `N selected` counter + `#add-github-filter` (when >5 discovered skills) + per-row **Open on GitHub** / **Copy URL** in Step 2 (skipping disabled "Already in Mixtape" rows; flagged skills start unticked), and installs into Global or a registered project in one atomic commit with v1.7.0 lock records.
 - Project locks are written in the same project commit; the hub's global `.skill-lock.json`
   is updated atomically on disk after commit (creating parent `0700` dir, refusing symlinks)
   so updated or kept-mine global skills advance to the new tree hash and show
@@ -53,7 +53,7 @@ GitHub source and updated in place (documents/skills.md).
 ## How to get to it (user POV)
 - Left side banner → **Skills** → **Updates** (`/skills/updates`) → **Check for updates** → a skill with an update → **Preview** → **Update** (or **Update all (N)**).
 - Left side banner → **Skills** → **Add from GitHub** (`/skills/add-github`) → paste `owner/repo`, a `/tree/<ref>/<folder>` URL, or a `/blob/<ref>/<folder>/SKILL.md` URL → **Discover skills** → **Select all** / **Select none** or tick rows → **Add selected**.
-- Terminal: `mxtp skills add <owner/repo-or-url>`, `mxtp skills updates check`, `mxtp skills updates apply [<name> | --all] [--overwrite-conflicts]`.
+- Terminal: `mxtp skills add <owner/repo-or-url>`, `mxtp skills updates check`, `mxtp skills updates apply <name|--all> [--overwrite-conflicts]`.
 - Built-in MCP: `add_skill_from_github`.
 
 ## Driving it with control-mixtape

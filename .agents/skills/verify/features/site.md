@@ -18,7 +18,7 @@ Static HTML/CSS inspection NEVER satisfies `$verify` for `site/`. Before marking
 3. Capture full-page PNGs across **desktop (`1440×900`)** and **phone (`390×844`)** in **both Dark and Light themes** (using `?theme=dark` / `?theme=light` or clicking `#theme-toggle`) for every affected page (`/` and `/download/`), asserting zero console errors, zero page errors, all 3 webfonts loaded (`Inter`, `Alfa Slab One`, `IBM Plex Mono`), and `horizontalOverflow: false`.
 4. Open and visually inspect **every** captured PNG with `read_file` for layout integrity, contrast in both themes, legible webfonts, mobile nav wrap, `/download/` artifact parity, and zero clipped elements.
 5. Stop the local static server strictly by its saved PID file.
-6. **After deploy:** verify live HTTP `301` canonical redirects on `www.mxtp.dev`, `mixtapeai.dev`, and `www.mixtapeai.dev`, plus HTTP status, `Content-Type`/`Cache-Control`/`X-Content-Type-Options` headers, and body on `https://mxtp.dev/`, `/download/`, `/install.sh`, `/site.css`, and `/site.js`.
+6. **After deploy:** verify live HTTP `301` canonical redirects on `www.mxtp.dev`, `mixtapeai.dev`, and `www.mixtapeai.dev`, HTTP `200` & body on `https://mxtp.dev/` and `/download/`, and `Content-Type`/`Cache-Control: public, max-age=300`/`X-Content-Type-Options: nosniff` headers + body on `/install.sh`, `/site.css`, and `/site.js`.
 
 ## Gaps
 - No automated Playwright site spec or Cloudflare Worker test runs in CI yet (`.github/workflows/ci.yml` runs `deploy/test-install.sh` only); local static HTTP serving bypasses `site/worker.js` (use `wrangler dev` or post-deploy checks for Worker redirects/headers).

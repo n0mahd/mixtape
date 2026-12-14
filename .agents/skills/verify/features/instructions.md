@@ -80,8 +80,8 @@ Preconditions:
 - saving a project's file commits it to the project's main
 - the file's page says how each agent reads the global file, and the list marks them (Claude Code linked to the store, Codex installed without it, then both linked)
 - Use Global instead adds an agent's own file to Global, once
-- project CLAUDE.md merges into AGENTS.md, renames when alone, and Claude's AGENTS.md option saves in one commit
-- Move to Global, Copy to this project, and new CLAUDE.local.md (git-excluded)
+- project CLAUDE.md merges into AGENTS.md, and a solo CLAUDE.md becomes AGENTS.md
+- Move to Global, Copy to this project, new CLAUDE.local.md (git-excluded), and Claude Code's `AGENTS.md` option (saved in one commit)
 - per-agent switches toggle Global opt-out, project bridges, and refresh project rows live (including `"Not read by <agents>"` on project rows)
 
 `e2e/journeys/catalog/instructions-memory-outside-import.spec.mjs`:
@@ -97,7 +97,7 @@ the hub's own Codex file left for mxtp.
 
 ## Gaps
 - Not driven in a browser (HTTP tests in `crates/mixtape-web/tests/suite/instructions.rs`): the
-  confirmation's "Also let Claude read AGENTS.md" box, Use Global instead for Claude Code
+  confirmation's "Also let Claude read AGENTS.md beside CLAUDE.md" box, Use Global instead for Claude Code
   (its CLAUDE.md becomes the import), and Move to Global of a CLAUDE.local.md.
 - On **Global** `AGENTS.md`, the `"Not read by <agents>"` flag shows only once the hub's own machine has applied every update (`snap.delivered`); no world runs `mxtp` on the hub's machine, so Global's flag isn't driven (project rows pass `delivered = true` and ARE driven in `instructions.spec.mjs`).
 
