@@ -128,7 +128,8 @@
     if (trimmed.indexOf("https://") !== 0) return null;
     try {
       var u = new URL(trimmed);
-      if (u.protocol !== "https:" || u.hostname !== "github.com") return null;
+      if (u.protocol !== "https:" || u.hostname !== "github.com" || u.port || u.username || u.password) return null;
+      if (u.pathname.indexOf("/n0mahd/mixtape/") !== 0) return null;
       return u.href;
     } catch (_) {
       return null;
@@ -1246,8 +1247,13 @@
         }, function (e) {
           updateBusy = false;
           stopUpdateFastPoll();
-          if (updateStatus) renderAppUpdates(updateStatus);
-          else setBadge($("tm-updates-pill"), "Check failed", "badge-problem");
+          if (updateStatus && updateStatus.state !== "checking") {
+            renderAppUpdates(updateStatus);
+          } else {
+            setBadge($("tm-updates-pill"), "Check failed", "badge-problem");
+            text($("tm-updates-desc"), "Check for new Mixtape Desktop releases.");
+            show(checkUpdatesBtn, true);
+          }
           setFeedback($("tm-updates-feedback"), errorText(e), true);
           checkUpdatesBtn.disabled = false;
           text(checkUpdatesBtn, "Check for updates");
@@ -1274,7 +1280,14 @@
         }, function (e) {
           updateBusy = false;
           stopUpdateFastPoll();
-          if (updateStatus) renderAppUpdates(updateStatus);
+          if (updateStatus && updateStatus.state !== "downloading" && updateStatus.state !== "installing") {
+            renderAppUpdates(updateStatus);
+          } else {
+            setBadge($("tm-updates-pill"), "Update failed", "badge-problem");
+            text($("tm-updates-desc"), "Check for new Mixtape Desktop releases.");
+            installUpdateBtn.disabled = false;
+            text(installUpdateBtn, "Update");
+          }
           setFeedback($("tm-updates-feedback"), errorText(e), true);
         });
       });

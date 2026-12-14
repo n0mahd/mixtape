@@ -834,7 +834,8 @@
     if (trimmed.indexOf("https://") !== 0) return null;
     try {
       var u = new URL(trimmed);
-      if (u.protocol !== "https:" || u.hostname !== "github.com") return null;
+      if (u.protocol !== "https:" || u.hostname !== "github.com" || u.port || u.username || u.password) return null;
+      if (u.pathname.indexOf("/n0mahd/mixtape/") !== 0) return null;
       return u.href;
     } catch (_) {
       return null;
@@ -1013,7 +1014,14 @@
       else refreshAppUpdates();
     }, function (e) {
       updateBusy = false;
-      if (updateStatus) renderAppUpdates(updateStatus);
+      if (updateStatus && updateStatus.state !== "checking") {
+        renderAppUpdates(updateStatus);
+      } else {
+        setUpdatePill("Check failed", "pill-bad");
+        text($("app-updates-desc"), "Check for new Mixtape Desktop releases.");
+        busy($("app-updates-check"), false, "Check for updates");
+        show($("app-updates-check"), true);
+      }
       text($("app-updates-error"), errorText(e));
       show($("app-updates-error"), true);
     });
@@ -1031,7 +1039,14 @@
       else refreshAppUpdates();
     }, function (e) {
       updateBusy = false;
-      if (updateStatus) renderAppUpdates(updateStatus);
+      if (updateStatus && updateStatus.state !== "downloading" && updateStatus.state !== "installing") {
+        renderAppUpdates(updateStatus);
+      } else {
+        setUpdatePill("Update failed", "pill-bad");
+        text($("app-updates-desc"), "Check for new Mixtape Desktop releases.");
+        busy($("app-updates-install"), false, "Update");
+        show($("app-updates-install"), true);
+      }
       text($("app-updates-error"), errorText(e));
       show($("app-updates-error"), true);
     });

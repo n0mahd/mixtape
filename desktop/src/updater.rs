@@ -3015,6 +3015,7 @@ mod tests {
 
         let linux_tar = tmp.path().join("linux.tar.gz");
         let status = Command::new(&tar_bin)
+            .env("COPYFILE_DISABLE", "1")
             .args([
                 "-C",
                 stage_linux.to_str().unwrap(),
@@ -3053,6 +3054,7 @@ mod tests {
 
         let mac_tar = tmp.path().join("macos.app.tar.gz");
         let status = Command::new(&tar_bin)
+            .env("COPYFILE_DISABLE", "1")
             .args([
                 "-C",
                 stage_mac.to_str().unwrap(),
