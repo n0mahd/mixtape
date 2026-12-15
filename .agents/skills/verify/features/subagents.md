@@ -47,7 +47,7 @@
 - **Detail, New, Edit, Delete**: rendered sanitised prompt + facts panel; New creates a
   starter file; Edit provides **Edit / Preview** sanitized-Markdown tabs, checks frontmatter (`name` + `description`, <= 256 KB, UTF-8), and
   refuses stale saves (409); every change is one Knowledge commit through `mixtape-web::change`.
-- **Built-in MCP subagent tools (`/gateway/mixtape`, `/mcp`)**: conditionally listed and callable **only while `Settings → Subagents` is on** (returns `"subagents off"` when off): `list_subagents`, `read_subagent`, `upsert_subagent` (enforces `agent_scan` + `check_no_secrets` + frontmatter), and `delete_subagent`, plus `mixtape_status` (`subagents_enabled`, `counts.subagents`). Separately, `list_review_items` and `bring_in` discover and import clean hub-local outside subagents regardless of the `Settings → Subagents` toggle (agents cannot approve `Kind::Subagent` proposals).
+- **Built-in MCP subagent tools (`/gateway/mixtape`, `/mcp`)**: conditionally listed and callable **only while `Settings → Subagents` is on** (when off, JSON-RPC returns `"Subagents is off on this hub; the owner can turn it on in Settings."` and logs `"subagents off"`): `list_subagents`, `read_subagent`, `upsert_subagent` (enforces `agent_scan` + `check_no_secrets` + frontmatter), and `delete_subagent`, plus `mixtape_status` (`subagents_enabled`, `counts.subagents`). Separately, `list_review_items` and `bring_in` discover and import clean hub-local outside subagents regardless of the `Settings → Subagents` toggle (agents cannot approve `Kind::Subagent` proposals). Note `GET`/`PATCH /api/admin/settings` also reads/toggles `subagents: bool` (not yet exposed as a `mxtp settings` CLI flag).
 
 ## How to get to it (user POV)
 - Enable **Settings → Subagents** (or visit `/subagents` and press **Turn on Subagents**),
@@ -74,8 +74,7 @@ Screenshots of the list (In Mixtape, `#subagent-proposals`, `#outside`), a defin
 
 ## Gaps
 - No hub UI yet for slash commands (`commands/*.md`) or per-agent switches for commands/subagents.
-- The check before sending does not yet list commands/subagents that can run something by
-  itself (`Definition::runs_by_itself` is ready).
+- The check before sending does not yet list commands/subagents via `Definition::runs_by_itself` (frontmatter `hooks:` inside `agents/<name>.md` are already surfaced on the check page).
 - End-to-end journeys for rendered Codex/OpenCode subagents and Pi/OpenCode commands are
   not yet in `e2e/journeys/harnesses/`.
 

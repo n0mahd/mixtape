@@ -27,6 +27,7 @@
 - `POST /settings/keys/{id}/remove`
 - `POST /settings/tokens`
 - `POST /settings/tokens/{id}/remove`
+- `POST` `/settings/connected-apps/{id}/revoke` (mounted in `mcp_oauth.rs`, not yet scanned by `feature_map.rs`)
 - `GET /api/admin/machines`
 - `GET /skills/{home}/{name}/edit`
 - `POST /skills/{home}/{name}/edit`
@@ -37,14 +38,13 @@
 ## Sub-features
 - First run: with no passkey and the window open (`first_run_minutes`), the signed-in
   Tailscale login (or standalone `Access::PasskeyOnly` bootstrap setup link) creates the
-  first passkey; `sign_in_with_sync` runs inline on enrolment/sign-in so Update #1 is sent
-  and awaited before landing signed in. Afterwards `/signin` is the usual sign-in.
+  first passkey; `POST /auth/enrol/finish` sets the session cookie and returns `verify: true`, triggering a follow-up `SignInSync` tap whose `sign_in_with_sync` awaits Update #1 inline (when `releases.latest().is_none()`) before landing signed in on `/settings`. Afterwards `/signin` is the usual sign-in.
 - First run closed: the page points to `mxtp hub setup`; enrol/start is refused (403).
 - Setup link (`mxtp hub setup`): enrols a passkey on another device, works once (404
   after), lands on Settings signed in.
 - **Standalone `Access::PasskeyOnly` mode**: hubs initialized with `auth = "passkey"`
-  (`mxtp hub init`) run fail-closed without Tailscale headers, gating every route behind a
-  passkey session (`GET`/`HEAD` redirects to `/signin?next=...`, `/ui/events` and non-GET return `401`, HTML 404 renders minimal fail-closed frame without store reads, `first_run_minutes` is ignored so `/signin` shows `SetupRequired`, signed-out rail reads **Sign in**, and `POST /auth/signout` redirects to `/signin`). Unauthenticated `/auth/*` and `/setup/*` endpoints enforce sliding-window rate limits (`429` + `Retry-After: 60`), and `privileged_flows` (`Enrol`/`Confirm`) are stored separately from `signin_flows`.
+  (`mxtp hub init`) run fail-closed without Tailscale headers, gating browser routes behind a
+  passkey session (exempting self-authenticated/public endpoints such as `/static/*`, `/sw.js`, `/favicon.ico`, `/manifest.webmanifest`, `/signin`, `/setup/*`, `/auth/*`, `/api/*`, `/gateway/*`, `/install*`, `/a/~*`, and public OAuth/Remote MCP endpoints; non-exempt `GET`/`HEAD` redirects to `/signin?next=...`, `/ui/events` and non-GET return `401`, HTML 404 renders minimal fail-closed frame without store reads, `first_run_minutes` is ignored so `/signin` shows `SetupRequired`, signed-out rail reads **Sign in**, and `POST /auth/signout` redirects to `/signin`). `/setup/{token}`, `/auth/signin/*`, `/auth/app/{start,poll}`, and unauthenticated `/auth/enrol/*` enforce sliding-window rate limits (`429` + `Retry-After: 60`), and `privileged_flows` (`Enrol`/`Confirm`) are stored separately from `signin_flows`.
 - **Localhost vs HTTPS session cookie & HSTS**: over `http://localhost[:port]`
   the hub issues a non-`Secure` `mixtape=` (`HttpOnly; SameSite=Strict`) session cookie and omits
   `Strict-Transport-Security` so local macOS/Linux hubs work cleanly in Safari/WebKit/WKWebView;

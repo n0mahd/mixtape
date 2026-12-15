@@ -60,6 +60,21 @@ Only the secrets journey looks at files on disk, because leaked files are its su
 - `POST /instructions/{scope}/{file}/edit`
 - `POST /flags/dismiss`
 - `POST /flags/restore`
+- `GET /_desktop/this-machine`
+- `POST /auth/confirm/start`
+- `POST /auth/confirm/finish`
+- `POST /auth/app/start`
+- `POST /auth/app/poll`
+- `GET /auth/app/approve/{id}`
+- `POST /auth/app/approve/{id}`
+- `POST /auth/app/confirm/start`
+- `POST /auth/app/confirm/poll`
+- `GET /auth/app/confirm/{id}`
+- `POST /auth/app/confirm/{id}`
+- `POST /settings/signout-everywhere`
+- `POST /settings/passkey-window`
+- `POST /settings/passkey-lock`
+- `GET /board/preview/{machine_id}/{file}`
 - `GET /static/{*path}`
 - `GET /sw.js` (the installable app's service worker: no fetch handler, caches nothing)
 
@@ -70,7 +85,7 @@ Threat table rows and the tests that prove them (all under `e2e/journeys/securit
 |---|---|
 | Hub compromise: the hub can't sign | `updates.spec.mjs`: edited update bytes refused; update signed by a key the machine never enrolled refused (with a control signed by the owner's key, accepted); `send.spec.mjs`: a stolen session can't finish a send without the passkey, and an old owner assertion can't sign a new update. Background sync's delegation (`POST /delegation/start`, `POST /delegation/finish`, Pause via `POST /settings/sync/pause` or `POST /delegation/revoke`, `GET /delegation/status`; also signed by the sign-in tap) uses hybrid `Ed25519 + ML-DSA-87`, requires a passkey tap, ends everywhere with Pause's revocation epoch, and can never change the trusted passkeys or mxtp builds on any client (`crates/mixtape-verify/tests/verify.rs`, `crates/mixtape-client/tests/suite/full_delegation.rs`, `crates/mixtape-client/tests/suite/delegation.rs`, `crates/mixtape-web/src/delegation.rs`); keystore startup automatically upgrades legacy X25519 files to hybrid `ML-KEM-768 + X25519` (`crates/mixtape-keystore/tests/{keystore,secret,vault}.rs`) |
 | Standalone `Access::PasskeyOnly`, rate limits & zero-leak 404 | `crates/mixtape-web/src/passkey_only_tests.rs` & `crates/mixtape-web/tests/suite/http.rs`: fail-closed redirect/401 across all browser/API routes ignoring spoofed `Tailscale-User-Login`/`X-Forwarded-User`, one-time setup link required for enrolment, unauthenticated `/auth/*` & `/setup/*` `429` rate limits + isolated `privileged_flows`, and fail-closed minimal HTML 404 without store reads (plain-text 404 on API/gateway/static/install/preview/OAuth paths) |
-| Passkey confirmation gates & verification window | `crates/mixtape-web/src/edit/tests/confirm.rs` & `crates/mixtape-web/src/auth.rs`: single-use session/action-bound grants (`POST /auth/confirm/start`, `POST /auth/confirm/finish`, `POST /auth/app/confirm/start`, `POST /auth/app/confirm/{id}`), lockable verification window (`POST /settings/passkey-window`, `POST /settings/passkey-lock`, `POST /settings/signout-everywhere`), `app_signin:*` always fresh tap |
+| Passkey confirmation gates & verification window | `crates/mixtape-web/src/edit/tests/confirm.rs` & `crates/mixtape-web/src/auth.rs`: single-use session/action-bound grants (`POST /auth/confirm/start`, `POST /auth/confirm/finish`, `POST /auth/app/confirm/start`, `POST /auth/app/confirm/poll`, `GET`/`POST /auth/app/confirm/{id}`), Desktop/iOS sign-in hand-offs (`POST /auth/app/start`, `POST /auth/app/poll`, `GET`/`POST /auth/app/approve/{id}`), lockable verification window (`POST /settings/passkey-window`, `POST /settings/passkey-lock`, `POST /settings/signout-everywhere`), `app_signin:*` always fresh tap |
 | Passkey enrolment | `enrolment.spec.mjs`: first-run window closes after 30m (`mxtp hub setup`), setup link expires after 15m; first run claimed once; enrol needs a session and its CSRF token once a passkey exists; setup link works once; RP/origin derivation verified by `origin_and_rp` |
 | Another tailnet device | `socket.spec.mjs` (no login, near-miss logins, stranger login, forged header replaced by the proxy, no first-run enrolment, socket 0600 in a 0700 folder); `sessions.spec.mjs`; `secrets.spec.mjs` (API tokens) |
 | A taken-over hub reaching machines over SSH | The hub runs no SSH: `distribute/cli.spec.mjs` (the old `/machines/pair/ssh` route answers 404, `mxtp hub add-machine` gone, nothing reaches ssh); installs over SSH run only from the owner's computer with `mxtp machines add` |
@@ -98,6 +113,7 @@ Threat table rows and the tests that prove them (all under `e2e/journeys/securit
 | Another process on the hub machine | `socket.spec.mjs`: with the default `serve_uid` (root), the owner's login sent straight to the socket by a process of the hub's user is refused on pages, `/install`, the API and sign-in, and so is the proxy; the hub logs the refused user id; the same bytes get in when `serve_uid` is that user (control) |
 | Links in the store (debt register) | `paths.spec.mjs`: links out of the repo and to hidden files skipped and flagged; a link to a plain file inside the repo followed |
 | Path traversal | `paths.spec.mjs`: 25 encoded and plain traversals across every parameterised route read nothing; saves to traversal paths write nothing |
+| Mixtape Desktop in-app updater, IPC scoping & control socket (T-119a/b) | `desktop/Cargo.toml` (`unsafe_code = "forbid"`), `desktop/tauri.conf.json` (CSP + `freezePrototype`), `desktop/capabilities/{default,hub-passkey,passkey-prompt}.json`, `desktop/src/{updater,hub_window,app,control_socket,install}.rs`, `desktop/ui/passkey-bridge.js`, and `desktop/tests/passkey_interop.rs`: `SHA256SUMS` exact named-asset verification *before* pure-Rust POSIX/PAX tar validation (rejecting leading `/`, `..`, symlinks, hardlinks, FIFOs, devices, PAX `linkpath`, `._*`, duplicates, non-allowlisted paths), `0700` same-FS staging + `symlink_metadata` audit + atomic swap with rollback; strict origin/path IPC isolation (`"hub"` requires exact paired origin and blocks `/a/*`, `/s/*`, `/board/preview/*`; mutating `this-machine`/updater commands restricted to `"main"` or `"hub"` on `/_desktop/this-machine`; ordinary non-artifact paired Hub pages get only read-only `getUpdateStatus()`); single-instance Unix `control.sock` enforces UID-owned `0700` dir, `0600` socket, symlink/non-socket/other-UID refusal, 512 B / 2 s limits (`open`/`pair` only), and `release()`/`rebind()` around relaunch |
 | A compromised MCP package run on the hub | Rust: `crates/mixtape-gateway/src/sandbox.rs` tests (`only_narrow_unhidden_paths_are_read`: `~`, `/`, `~/.ssh`, credential and agent stores, `~/.bash_history`, the state folder, a parent of it or a link into it, sockets, `/run`, `/dev`, `/proc`, `/sys` are never shown; `a_home_behind_a_link_is_walled_off_the_same`; `only_a_bubblewrap_root_alone_can_change_is_used`), `crates/mixtape-gateway/tests/suite/sandbox.rs` `a_home_behind_a_link_hides_the_keystore_the_same`, `crates/mixtape-gateway/tests/suite/hub_run.rs` (`each_start_gets_its_own_work_folder`, `a_changed_command_starts_with_an_empty_home`); `hub-sandbox.spec.mjs`: a hub server reads none of the keystore, its identity, `hub.toml`, the repos or `~/.ssh`, sees only its own folder of the state, and still answers a tool call with its key; `hub-sandbox-refused.spec.mjs`: without bubblewrap none starts; Rust: `crates/mixtape-gateway/tests/suite/sandbox.rs` (its `/tmp` and work folder are its own, the network works, a daemon dies with its server); `crates/mixtape-hub/tests/suite/service_unit.rs`: the hub's systemd unit keeps its hardening and none of the settings that would stop bubblewrap (any mount-namespace setting makes bwrap look not root's) |
 
 ## How to get to it (owner's view)
@@ -166,9 +182,7 @@ says why, so a green run isn't read as proof of them.
 ## Gaps
 - mxtp's own tree-hash comparison is not reached: an object stored under the pinned id
   is refused earlier by git's object hash check. Reaching it needs a SHA-1 collision.
-- Install builds aren't signed yet (debt register): the checksum arrives in the script
-  over the same connection as the binary, so the journey covers a swapped download, not a
-  swapped script.
+- Install builds and Desktop in-app updates aren't signed with a separate detached key yet (debt register): `SHA256SUMS` arrives over HTTPS from GitHub Releases (or `MIXTAPE_RELEASE_URL` / hub script) alongside the binary, so tests cover tampered downloads and archives, not a compromised release host.
 - Expiry is driven through sign-in, adding a passkey from Settings and Send; first-run and
   setup-link enrolment finish through the same ceremony timer but aren't expired
   separately.

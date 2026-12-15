@@ -59,7 +59,7 @@
   `dream-runs.json`, capped at 10), and query fleet status via `GET /api/dream/status`.
 - Content scanner (decision "Content scanner flags risky text without blocking"): a flagged note shows the red `!` and
   a few words on its row, and its page has the flag at the top of the margin with its lines
-  behind an expand, plus owner-only SHA-256-pinned **Dismiss** / **Restore** controls
+  behind an expand, plus owner-only SHA-256-pinned **Dismiss alert** / **Restore alert** controls
   (`POST /flags/dismiss`, `POST /flags/restore` in `security.md`). Clean notes show nothing.
 - List with live filters (`data-live`, a plain GET without script): text (name, description), Host (All Hosts / Shared / each host
   named in `metadata.host`), Kind tabs (all, user, feedback, project, reference, untyped);
@@ -102,7 +102,7 @@
   outside notes (`Report::memory_outside`, zero-secret bounded metadata) all surface with
   calm machine pills, 1-click **Import**, **Import all** (local project + stray + clean
   staged non-replacing remote note proposals in one commit), machine-qualified
-  **Leave it outside** (`memory:<machine>:<shown>`), collapsible CLI disclosure, and
+  **Leave it outside** (`memory:<machine_lower>:<shown>`), collapsible CLI disclosure, and
   **Sign in to import** when signed out. CLI supports `mxtp memory outside [--machine M] [--json]`,
   `mxtp memory import [name|key|--all] [--machine M] [--dry-run] [--json]`, and
   `mxtp memory propose [name|key|--all] [--dry-run] [--json]`. Built-in MCP `bring_in`
@@ -114,7 +114,7 @@
   (clean `.md`-only private/project skills auto-apply; secrets and auto-starting files
   hard-refuse; non-Markdown/script files, scanner warnings, or `public` scope stage on
   `/proposals`). Each `Kind::Edit` row is a collapsible `<details>` disclosure showing
-  `Edit`/`New` + `Suggested edit` badges, per-file unified diff hunks (`+N`/`-N` and
+  `Edit`/`New` (or `In Mixtape` when unchanged) plus `Suggested edit` on agent-staged non-identical proposals (or `edit` on machine-sent edits), per-file unified diff hunks (`+N`/`-N` and
   `New file ·`), and **Approve** / **Dismiss** buttons (accessible names
   `"Approve <label> from <source>"` / `"Dismiss <label> from <source>"`). Hook proposals
   render full hook metadata, unified diff when editing an existing hook, full script +
@@ -162,8 +162,8 @@ decline drops it, signed out and read-only refused, agent self-approval guard, `
 `crates/mixtape-core/src/dream.rs` (`check_skill_auto_apply`, `intersect_stricter`),
 `crates/mixtape-client/tests/suite/memory_return.rs`
 (once per content, idle run writes and sends nothing, keys, `[keep]` and links stay), and
-`crates/mixtape-client/src/dream.rs` / `crates/mixtape-web/src/dream.rs` (Dreaming policy,
-Antigravity `--settings=` allow+deny, Claude `--disallowedTools`, fail-closed soft-denial, Claude subagent session counting).
+`crates/mixtape-client/src/dream.rs` / `crates/mixtape-web/src/dream.rs` (plus integration suites `crates/mixtape-client/tests/suite/dream.rs`, `crates/mixtape-web/tests/suite/dream.rs`, `crates/mixtape-web/tests/suite/memory_delete.rs`, and `crates/mixtape-web/tests/suite/flag_acks.rs` covering Dreaming policy,
+Antigravity `--settings=` allow+deny, Claude `--disallowedTools`, fail-closed soft-denial, Claude subagent session counting, memory delete, and flag dismissals).
 
 `e2e/journeys/catalog/dream.spec.mjs`:
 - `/memory#dreaming` compact summary bar links to `/settings#dreaming`

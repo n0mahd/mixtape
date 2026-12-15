@@ -9,6 +9,7 @@ and apply.
 - `POST /skills/bulk`
 - `GET /skills/tidy`
 - `GET /skills/{home}/{name}`
+- `GET /skills/{home}/{name}/drawer`
 - `GET /skills/{home}/{name}/edit`
 - `POST /skills/{home}/{name}/edit`
 - `GET /instructions`
@@ -43,11 +44,11 @@ and apply.
 - Enforced Rust hot-path budgets & caches:
   - Git subprocess fork budgets (`crates/mixtape-web/src/fork_budget.rs`): `<= 18` forks for a Live placement toggle + delegated release (`TOGGLE_BUDGET = 18`), `<= 20` for an owner-signed Send (`SEND_BUDGET = 20`), plus coalesced Live release worker (`crates/mixtape-web/src/distribute/worker.rs`).
   - Cached & delta tree packs (`crates/mixtape-web/src/trees.rs`, `distribute/tests/trees.rs`): `?have=<tree>` delta packs, `PackCache` (`<= 16` packs, `<= 16 MiB` total/per-pack), `MAX_CONCURRENT_PACKS = 4` (503 on saturation), `4 × 64 KiB` streaming chunks.
-  - Build-time asset minification & pre-compression (`crates/mixtape-web/build.rs`, `crates/mixtape-web/tests/suite/minify.rs`, `tests/suite/wire.rs`) and hub service memory/malloc tuning (`deploy/mixtape-hub.service`: `MemoryMax=2G`, `TasksMax=512`, `MALLOC_ARENA_MAX=2`, `GLIBC_TUNABLES`, `MemoryTHP=disable`, enforced by `crates/mixtape-hub/tests/suite/service_unit.rs`).
+  - Build-time asset minification & pre-compression (`crates/mixtape-web/build.rs`, `crates/mixtape-web/src/compress.rs`, `crates/mixtape-web/src/fragments.rs`, `crates/mixtape-fs/src/read_cache.rs`, `crates/mixtape-web/tests/suite/minify.rs`, `tests/suite/wire.rs`) and hub runtime/memory tuning (`crates/mixtape-hub/src/lib.rs` `.worker_threads(4)`, `deploy/mixtape-hub.service`: `MemoryMax=2G`, `TasksMax=512`, `MALLOC_ARENA_MAX=2`, `GLIBC_TUNABLES`, `MemoryTHP=disable`, enforced by `crates/mixtape-hub/tests/suite/service_unit.rs`).
 - `mxtp pair` with a code from `mixtape-hub pair-code` (or `mxtp hub pair-code`), then one timed `mxtp run` that places all 300 bulk skills in `~/.claude/skills`.
 
 ## How to get to it (user POV)
-Skills → a skill → Edit → Save; **Settings → I Sync & updates** (`/settings#updates`) → **Send update**. On the machine: the install command's code, then `mxtp`.
+Skills → a skill → Edit → Save; **Settings → I Sync & updates** (`/settings#updates`) → **Send update**. On the machine: the install command's code, then `mxtp run`. After deploy on the hub host: inspect live RSS (`ps -o rss= -p "$(systemctl --user show -p MainPID --value mixtape-hub)"`), `systemctl --user show mixtape-hub -p MemoryCurrent -p MemoryPeak`, and `systemctl --user cat mixtape-hub`.
 
 ## Journeys
 - `e2e/journeys/perf/big-store.spec.mjs`: `a big store stays quick to read, save, send and apply` (records all 20 screens, asserts the 12 baselined screens, records `/skills` wire/DOM size, soft-asserts optimistic `All off` `<16ms`, and asserts Save, Send, and 300-skill `mxtp run`).
@@ -62,7 +63,7 @@ First recorded numbers (desktop): pages 88–363 ms to load, Save 175 ms, Send 3
 `mxtp run` 284 ms.
 
 ## Gaps
-- 8 of the 20 `SCREENS` (`/memory?select=1`, `/memory/confirm`, `/hooks/new`, `/hooks/global/no-rm/edit`, `/subagents`, `/subagents/reviewer`, `/subagents/new`, `/skills/tidy`), plus `skills_page` wire/DOM size, are recorded to `perf.json` without entries in `e2e/perf-baseline.json`.
+- 8 of the 20 `SCREENS` (`/memory?select=1`, `/memory/confirm?f=…`, `/hooks/new`, `/hooks/global/no-rm/edit`, `/subagents` — measured in default Off state, `/subagents/reviewer`, `/subagents/new`, `/skills/tidy`), plus `skills_page` wire/DOM size and `all_off` (hardcoded `< 16 ms` soft-assert), are recorded to `perf.json` without entries in `e2e/perf-baseline.json`.
 - Current performance debt in `documents/strategy.md` (periodic `git gc`/`maintenance` with `maintenance.auto=false`, per-project `remote_url` git forks on each update, uncached Subagents reads) is not directly measured by `big-store.spec.mjs`.
 - One machine and one login. Timings come from a dev build on a busy shared machine, hence the wide tolerance.
 

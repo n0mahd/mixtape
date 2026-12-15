@@ -19,10 +19,8 @@ GitHub source and updated in place (documents/skills.md).
 - `POST /api/admin/skills/updates/apply`
 
 ## Sub-features
-- **Check for updates**: one check at a time over every source; a page after a check asks
-  GitHub nothing.
-- Per skill: unedited skills update; edited ones merge; a clash is shown and nothing is
-  written. The lock entry moves to the new folder hash; an execute-bit change counts.
+- **Check for updates**: checks up to 20 tracked repos per run (`MAX_REPOS = 20`, 4 concurrent, oldest/unchecked first; remaining repos wait for the next check); cached listings mean subsequent page loads ask GitHub nothing.
+- Per skill: unedited skills update; edited global skills (v3 `.skill-lock.json` `skillFolderHash`) 3-way merge (`diffy::merge`), while edited project skills (v1 `skills-lock.json` SHA-256 `computedHash` only) or clashing lines require per-file **Keep my edits** / **Use the new version** and write nothing on preview. The lock entry advances to the new folder/content hash; an execute-bit change counts.
 - **Update all** (`/skills/updates/all`): batch preview classifying every updatable skill
   as Clean, Merged, Conflict (enabled & unticked by default, with explicit opt-in overwrite controls:
   **Select all** / **Select none** when applicable + conflicts exist, **Select conflicts** / **Deselect conflicts**, live `N selected` counter, dynamic submit labels `Update & overwrite N conflict(s)` / `Overwrite N conflict(s)`, **Overwrite all conflicts (N)**, plus CLI parity
@@ -60,11 +58,11 @@ GitHub source and updated in place (documents/skills.md).
 
 Preconditions:
 
-- Isolated world launched (`control-mixtape launch --run-id updates-check`) and `control-mixtape doctor --run-id updates-check` passed.
+- Isolated world launched (`.agents/skills/verify/bin/control-mixtape launch --run-id updates-check`) and `.agents/skills/verify/bin/control-mixtape doctor --run-id updates-check` passed.
 
-- **Open Add from GitHub and verify invalid URL rejection.** Run `control-mixtape browser --run-id updates-check goto /skills/add-github`, `control-mixtape browser --run-id updates-check fill --label "Repository" --value "https://gitlab.com/acme/extras"`, and `control-mixtape browser --run-id updates-check click --role button --name "Discover skills" --exact --wait-nav`. An alert reading `Only https://github.com/owner/repo URLs (or owner/repo) are supported.` appears without making any network request (then run `browser errors --clear` to clear the expected `400` console error).
+- **Open Add from GitHub and verify invalid URL rejection.** Run `.agents/skills/verify/bin/control-mixtape browser --run-id updates-check goto /skills/add-github`, `fill --label "Repository" --value "https://gitlab.com/acme/extras"`, and `click --role button --name "Discover skills" --exact --wait-nav`. An alert reading `Only https://github.com/owner/repo URLs (or owner/repo) are supported.` appears without making any network request (then run `browser errors --clear` to clear the expected `400` console error).
 - **Verify T-111 404-before-signin.** Without a session cookie in Tailscale mode, request `GET` `/skills/missing-home/missing-skill/update` via `curl -i` and confirm HTTP `404` directly (no `303 /signin` redirect).
-- **Inspect Updates page.** Run `control-mixtape browser --run-id updates-check goto /skills/updates`, `control-mixtape browser --run-id updates-check snapshot --aria --path updates/list.aria.txt`, and `control-mixtape browser --run-id updates-check screenshot --path updates/list-desktop.png --viewport desktop`.
+- **Inspect Updates page.** Run `.agents/skills/verify/bin/control-mixtape browser --run-id updates-check goto /skills/updates`, `snapshot --aria --path updates/list.aria.txt`, and `screenshot --path updates/list-desktop-light.png --viewport desktop --theme light`.
 - **Full GitHub stand-in verification.** Run `cd e2e && npx playwright test journeys/catalog/updates.spec.mjs journeys/day-in-the-life/updates-fringe-cases.spec.mjs` to exercise Check for updates, Update all, conflict opt-in overwrite, clashes, Select all/none, and stale-pin refusal against the sandboxed fake GitHub server (`e2e/lib/github.mjs`).
 
 ## Journeys
@@ -87,7 +85,7 @@ refused proxy target outside the expected `raw.githubusercontent.com` → `api.g
 global `.skill-lock.json` updated atomically on disk, and shop's `computedHash` matching.
 
 `e2e/journeys/distribute/background-sync.spec.mjs`:
-- Auto-update: the default switch in Settings' Background sync commits
+- Auto-update: the default switch in Settings' **Sync & updates** (`#sync-and-updates`) commits
   `auto-update-all = true`; tone's drawer on Skills shows "On · follows the default", turns
   off as its own setting ("Off (override)") and goes back with **Use the default**
 - Update all after a check: tone ticked with a Clean pill and background-sync footer (`"Background sync sends these updates to your machines on its own."`); Update

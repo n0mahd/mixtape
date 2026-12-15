@@ -12,6 +12,7 @@ and mxtp applies it, also in each project checkout (documents/skills.md, decisio
 - `POST /skills/{home}/{name}/machines`
 - `POST /skills/{home}/{name}/use`
 - `POST /skills/bulk`
+- `GET /skills/confirm`
 - `POST /api/admin/skills/{home}/{name}/agents`
 - `GET /api/admin/skills/{home}/{name}/machines`
 - `POST /api/admin/skills/{home}/{name}/machines`
@@ -25,8 +26,8 @@ and mxtp applies it, also in each project checkout (documents/skills.md, decisio
   agent in its drawer and on its page. Every switch toggles in place: one press is one
   commit (sent by background sync with no tap), back on the same list or page with the
   row left open; there is no "Turn X off?" page any more. An agent that reads the same folder as another and has no setting of its own shows a
-  locked switch with the reason behind an ⓘ. On project skills, if Claude Code is wanted in `placements.toml` but `<project>/.claude/skills/<name>` is not linked locally (`project_claude_gap`), Claude and all-agents render OFF with an inline `.toggle-why.warn` gap/block note and flipping ON links locally.
-- Per-machine controls (`machines-off`, `machines-on`, T-106 Smart Hybrid): skill detail pages render `<div id="machines-slot"><details id="machines">` whenever ≥2 machines are paired or 1 machine has a `requires` skip/override (collapsed `All N` on normal skills; auto-expanded on exceptions or `?open=machines`). Each machine switch is a reversible 1-click optimistic toggle (`Auto` ↔ `Off`, or `Auto`-missing-`requires` ↔ `On` using `data-on-value`/`data-off-value`), with a 1-click `Reset to automatic` / `Use on all machines` button and zero-JS POST-Redirect-GET fallback. `/skills` shows calm `.row-meta` (`X of N machines`, `Off on all machines`, `Missing <tool>`, `Turned off`) only when not active on all machines, plus `.drawer-machines` and a **Manage machines** link (`/skills/{home}/{name}?open=machines#machines`). When the hub itself does not receive a skill (`machines-off` or missing `requires`), bogus local missing-agent flags, `.marks`, and `#machine-diff-slot` are suppressed.
+  locked switch with the reason behind an `(i)` (`<details class="info end"><summary>i</summary>`). On project skills, if Claude Code is wanted in `placements.toml` but `<project>/.claude/skills/<name>` is not linked locally (`project_claude_gap`), Claude and all-agents render OFF with an inline `.toggle-why.warn` gap/block note and flipping ON links locally.
+- Per-machine controls (`machines-off`, `machines-on`, T-106 Smart Hybrid): skill detail pages render `<div id="machines-slot"><details id="machines">` whenever ≥2 machines are paired or 1 machine has a `requires` skip/override (collapsed `All N` on normal skills; auto-expanded on exceptions or `?open=machines`; `requires` is ignored for project skills' machine status). Each machine switch is a reversible 1-click optimistic toggle (`Auto` ↔ `Off`, or `Auto`-missing-`requires` ↔ `On` using `data-on-value`/`data-off-value`), with a 1-click `Reset to automatic` / `Use on all machines` button and zero-JS POST-Redirect-GET fallback. `/skills` shows calm `.row-meta` (`X of N machines`, `Off on all machines`, `Missing <tool>`, `Missing <M> tools`, `Turned off`) only when not active on all machines, plus conditional `.drawer-machines` (omitted when all machines are active and `requires` is empty; **Manage machines** link `/skills/{home}/{name}?open=machines#machines` shown when machines differ or overrides exist). When the hub itself does not receive a skill (`machines-off` or missing `requires`), bogus local missing-agent flags, `.marks`, and `#machine-diff-slot` are suppressed.
 - mxtp: an agent a skill is off for gets no link, or, when it reads a folder that must
   hold the skill for others, its own setting across **6 native switch-off harnesses**: Claude Code `skillOverrides` (`~/.claude/settings.json` and repo `.claude/settings.local.json`), Codex `[[skills.config]] enabled = false` (home and project skills, keyed by path), OpenCode `permission.skill.<name> = "deny"` (comments kept), Pi `-skills/<name>/SKILL.md`, Gemini CLI `skills.disabled` (`~/.gemini/settings.json`), and Copilot CLI `disabledSkills` (`~/.copilot/settings.json`). The owner's entries stay. During `mxtp run`, `Desired::keep_what_runs_here` enforces `MachineMode::{Off,On,Auto}` (recording `Report::missing_requires` even when forced `On`), `project::place` disables project skills with `MachineMode::Off`, and `unlink_unused_skill_dir` prunes stale symlinks in unused skill folders pointing into Mixtape's store or `<adopt_root>/skills/...` for any excluded skill.
 - A closed row on the Skills list carries only its summary, its row switch and a link to
@@ -39,15 +40,17 @@ and mxtp applies it, also in each project checkout (documents/skills.md, decisio
   **Move to Global** appears beside **Use in…** (carrying any lock entry to global
   `.skill-lock.json`).
 - Project checkouts under `project_roots` (`~/Projects`): project skills are linked into
-  `.claude/skills` as relative symlinks listed in `.git/info/exclude`; hub-side saves and
-  moves apply `.claude/skills` symlinking and `.git/info/exclude` updates immediately on
-  the hub machine as well as via `mxtp` on paired machines.
+  `.claude/skills` as relative symlinks listed in `.git/info/exclude`; hub-side per-agent
+  switches (`skills_place::set_agents_with_local`, including MCP `set_skill_agents`) apply
+  `.claude/skills` symlinking and `.git/info/exclude` updates immediately on the hub
+  machine, while skill folder moves (`skill_ops::move_skills`) and MCP `set_skill_placement`
+  leave local `.claude/skills` linking to the next `mxtp run`.
 - Refusals (session ended, dirty file, locked index) show their reason in place; the form
   posts once; nothing is left changed on disk.
 
 ## How to get to it (user POV)
 - Skills → open a row (or the skill's page) → per-agent switches, **Use in…**, **Move to Global** (on project skills), and **Machines** (`details#machines`, or **Manage machines** from the drawer). Each change saves, commits `mixtape/placements.toml` (and repo moves when moving scopes), and ships automatically through background sync while Live (no per-save passkey tap).
-- Terminal: `mxtp skills toggle`, `mxtp skills machines <name> [--off M|--on M|--auto M|--reset]`, `mxtp skills scope`.
+- Terminal: `mxtp skills toggle`, `mxtp skills machines <name> [--off M|--on M|--auto M|--reset]`, `mxtp skills scope` (sets/clears `only-projects` on Global skills; moving skill folders between Global and a project is web-UI-only via **Use in…** / **Move to Global**).
 
 ## Driving it with control-mixtape
 

@@ -35,7 +35,7 @@ is gone (decision 0030, documents/skills.md).
   outside copy, keeping a copy of anything not byte-identical under
   `~/.local/state/mixtape-client/replaced/<date>/`.
 - **Universal Import Parity (T-108a–f)**:
-  - **Skills (`skills.md`)**: hub-local & remote paired-machine outside skills on `/skills#outside` & `#skill-proposals`, passkey-confirmed **Copy into Mixtape** (`POST /import/skill` with `allow_tool=1` and grant `import_tool_skill` for hub-local tool-managed skills under `#built-in`; `POST /proposals/{id}/approve` with grant `approve_proposal:<id>` for remote tool-managed skills under `#outside`), and passkey-confirmed **Import all** (`POST /import/skills`, grant `import_all_skills` when staged remote proposals are included; excludes tool-managed, flagged, secret, and script-bearing skills).
+  - **Skills (`skills.md`)**: hub-local & remote paired-machine outside skills on `/skills#outside` & `#skill-proposals`, passkey-confirmed **Copy into Mixtape** (`POST /import/skill` with `allow_tool=1` and grant `import_tool_skill` for hub-local tool-managed skills under `#built-in`; `POST /proposals/{id}/approve` with grant `approve_proposal:<id>` for remote tool-managed skills under `#outside`), and passkey-confirmed **Import all** (`POST /import/skills`, grant `import_all_skills` when staged remote proposals are included; excludes tool-managed, broken/clash/secret/`starts_by_itself` local skills and flagged/script-bearing remote proposals).
   - **Memory & Instructions (`memory.md`, `instructions.md`)**: hub-local stray Claude Code notes into Global `memory/<slug>.md` (`POST /import/stray-note`), remote paired-machine outside memory (`On other machines`) + atomic `/import/notes`, and atomic `/import/instructions` merging local + remote home instruction files into Global `AGENTS.md`.
   - **Hooks (`hooks.md`)**: hub-local outside hooks (with `done=hook-manual` cleanup notices for Grok/Copilot/`settings.local.json`, project-repo scope badge & hard-block, explicit `allow_tool=1` for tool-owned hooks, and `~/.local/bin/*` owner recognition) plus remote outside hooks with calm neutral tool pills, **Review proposal** when staged, shortened/redacted fallback to `mxtp hooks propose` / **New hook**, or passkey-confirmed direct **Import** (`POST /import/remote-hook`, grant `import_remote_hook`, defaulting to **Only on `<machine>`**).
   - **MCP, Subagents, Cookies & Artifacts**: remote/keyed MCP import (`mcp.md`, `gateway.md`), multi-harness/Codex TOML subagent import (`subagents.md`), zero-decryption browser cookie domain discovery (`cookies.md`), and `mxtp artifacts import` + signed-out `/artifacts` CTA (`artifacts.md`).
@@ -49,12 +49,12 @@ is gone (decision 0030, documents/skills.md).
   <project>** (deletes Global's or the public repo's copy), **Keep in Global** (deletes
   the project's copy), **Keep both** (the default, changes nothing). A choice that would
   drop both copies of one skill is refused.
-- Hooks brought into Mixtape are no longer listed under Outside Mixtape, nor counted for
-  Import all.
+- Auto-replaced hooks brought into Mixtape are no longer listed under Outside Mixtape, nor counted for
+  Import all (manual-cleanup hooks such as `~/.claude/settings.local.json`, Grok, and Copilot stay listed until removed by hand or left outside via `[keep]`).
 - Refusals: a dirty store, an unknown item, no session. Nothing is changed.
 
 ## How to get to it (user POV)
-- Skills, Instructions, Memory, Hooks, and Subagents → **Outside Mixtape** (`#outside`), and MCP → **Outside Mixtape** (`#outside-mixtape`) → **Import** / **Import all** / **Compare** / **Leave it outside**; Skills → **Tidy up**; Cookies → **From your browsers** (`#signin-discovered`); Artifacts → **Publish** / **Upload new version**.
+- Skills, Memory, Hooks, and Subagents → **Outside Mixtape** (`#outside`), Instructions → **Agents' own files** (`#outside`), and MCP → **Outside Mixtape** (`#outside-mixtape`) → **Import** / **Import all** / **Compare** / **Leave it outside**; Skills → **Tidy up**; Cookies → **From your browsers** (`#signin-discovered`); Artifacts → **Publish** / **Upload new version**.
 - Terminal: `mxtp {skills,instructions,memory,subagents} outside|import` (invoking `import` with no target lists outside items; `skills import` also supports `--allow-tool`), `mxtp mcp import` (lists outside when given no args), `mxtp hooks import [--allow-tool]`, `mxtp {skills,hooks,instructions,memory,mcp,subagents} propose`, `mxtp cookies discover`, and `mxtp artifacts import`.
 - Built-in MCP: `list_review_items` and `bring_in` (supports `skill:`, `instruction:`, `note:`, `stray-note:`, `hook:`, `hook-script:`, `subagent:`, `mcp:`, and `proposal:` ids; stages hooks/hook-scripts as non-executable proposals and unconditionally refuses to self-approve **any** agent-staged proposal (`stored.is_agent()`, T-107a) as well as hook, subagent, `Kind::Edit`, script/executable-bearing skill, replacing, secret-bearing, or scanner-flagged proposals; `Actor::Cli` is also unconditionally refused on `Kind::Hook` proposals).
 
@@ -62,9 +62,9 @@ is gone (decision 0030, documents/skills.md).
 
 Preconditions:
 
-- Isolated world launched (`control-mixtape launch --run-id import-check`) and `control-mixtape doctor --run-id import-check` passed.
+- Isolated world launched (`.agents/skills/verify/bin/control-mixtape launch --run-id import-check`) and `.agents/skills/verify/bin/control-mixtape doctor --run-id import-check` passed.
 
-- **Inspect Tidy up and Outside Mixtape sections.** Run `control-mixtape browser --run-id import-check goto /skills/tidy`, `control-mixtape browser --run-id import-check snapshot --aria --path import/tidy.aria.txt`, and `control-mixtape browser --run-id import-check screenshot --path import/tidy-desktop.png --viewport desktop` (`horizontalOverflow: false`, `errors: []`).
+- **Inspect Tidy up and Outside Mixtape sections.** Run `.agents/skills/verify/bin/control-mixtape browser --run-id import-check goto /skills/tidy`, `snapshot --aria --path import/tidy.aria.txt`, and `screenshot --path import/tidy-desktop-light.png --viewport desktop --theme light` (`horizontalOverflow: false`, `errors: []`).
 
 ## Journeys
 Driven by HTTP tests through the router with real git (`crates/mixtape-web/tests/suite/import.rs`):

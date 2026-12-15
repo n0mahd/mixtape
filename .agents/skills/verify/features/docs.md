@@ -18,6 +18,6 @@ User and agent documentation built from `docs/content/` into `docs/public/` (hum
 - `docs/verify.mjs` does not exercise `.copy-btn`, `#copy-md-btn`, TOC scroll-spy, `/` or `Cmd/Ctrl+K` search shortcuts, `404.html`, raw `.md` / `llms*.txt` HTTP serving, or `docs/worker.js` redirects.
 
 ## Gotchas
-- CI enforces `node docs/build.mjs --check` on every push; never edit `docs/public/` by hand without updating `docs/content/`, `docs/assets/`, or `site/public/` and rebuilding.
+- Run `node docs/build.mjs --check` locally before every merge/push (`.github/workflows/ci.yml` is manual `workflow_dispatch`-only); never edit `docs/public/` by hand without updating `docs/content/`, `docs/assets/`, or `site/public/` and rebuilding.
 - `node docs/verify.mjs` resolves Playwright from `e2e/node_modules`; install `e2e/` dependencies first if running in a fresh checkout.
 - Passing `node docs/verify.mjs` alone does not replace visually inspecting the 9 generated PNGs in `target/docs-verify/` with `read_file`.
