@@ -76,11 +76,11 @@ rendering `artifacts_off.html` ("Artifacts are off" with an **Open Settings** li
   label, version (live or pinned), expiry and optional password. The URL is shown once on
   an uncompressed page; Revoke stops it at once.
 - **Public listener** (`artifact_bind`): a separate router with none of the hub's routes
-  and no cookies. Public artifacts on attached exact domains and `<slug>[--v<n>].<base>`
+  and no cookies. Public artifacts on attached exact domains (including path-based `/<slug>[--v<n>]/` on `AllPublic` domains) and `<slug>[--v<n>].<base>`
   under a verified or active wildcard (`DomainStatus::serves()`); share links at `/s/<token>/` on `artifact_public_url`, with a
-  password page and a signed 12-hour path grant redirecting `303` to **`/s/<token>/~<grant>/`** (no
+  password page (`POST` `/s/<token>/__unlock`) and a signed 12-hour path grant redirecting `303` to **`/s/<token>/~<grant>/`** (no
   cookie); 5 tries per link per 15 minutes. Serves `/.well-known/mixtape-artifacts/<challenge>` and `/.well-known/mixtape-artifacts/ask` (Caddy on-demand TLS).
-- **Domains** (`/artifacts/domains`): inline **Turn on the public listener** (**Enable public listener**) setup when off (or collapsible **Public listener settings** when on), add (exact or `*.base`) → DNS records (TXT `_mixtape-challenge.<base>`) and proxy snippets (Caddy, cloudflared, Nginx, Funnel) → **Check now** (TXT, then an HTTPS probe through the proxy) → status labels (`Waiting for DNS`, `Verified, not reaching this hub yet`, `Live`, `Check failed`); attach an exact domain to one artifact or every public one, plus collapsed **Advanced / CLI** disclosure.
+- **Domains** (`/artifacts/domains`): inline **Turn on the public listener** (**Enable public listener**) setup when off (or collapsible **Public listener settings** when on), add (exact or `*.base`) → DNS records (TXT `_mixtape-challenge.<base>`) and proxy snippets (Caddy, cloudflared, Nginx, **Tailscale Funnel**) → **Check now** (TXT, then an HTTPS probe through the proxy) → status labels (`Waiting for DNS`, `Verified, not reaching this hub yet`, `Live`, `Check failed`); attach an exact domain to one artifact or every public one, plus collapsed **Advanced / CLI** disclosure.
 - **API and CLI** (`/api/artifacts/*`, `mxtp artifacts …`): the CLI token acts as the
   owner; a paired machine's client token acts as an agent (unless `--as-owner` is passed from an interactive TTY; agents can publish, promote a private unshared artifact — promotion is refused whenever `seen_by_others` is true, i.e. public or has live share links — read manifests, blobs and comments, reply). An agent's publish to a public or
   shared artifact lands in preview. `/api/admin/artifacts/*` refuses a machine token
@@ -89,10 +89,10 @@ rendering `artifacts_off.html` ("Artifacts are off" with an **Open Settings** li
   `list`, `show`, `versions`, `promote`, `rollback`, `pull`, `visibility`, `share`, `shares`, `unshare`, `comments`,
   `reply`, `delete`, `restore`, `export`, `domains`, and `nudge`; `mxtp settings artifacts
   on|off` flips the switch.
-- **MCP tools** (`/gateway/mixtape`, while on): `list_artifacts`, `read_artifact`,
+- **MCP tools** (`/gateway/mixtape` and Remote MCP `/mcp`, while on): `list_artifacts`, `read_artifact`,
   `read_artifact_file`, `publish_artifact`, `promote_artifact`, `list_artifact_comments`,
-  `reply_artifact_comment`. None changes visibility, share links, domains or deletes. Off,
-  they're not listed and a call answers "artifacts off".
+  `reply_artifact_comment` (under `mixtape:read` OAuth scope on `/mcp`, only the 4 read tools are exposed and the 3 write tools are denied). None changes visibility, share links, domains or deletes. Off,
+  they're not listed and a call returns `"Artifacts is off on this hub; the owner can turn it on in Settings."` (audit log reason `"artifacts off"`).
 - **Machines** (while on): the built-in `mixtape-artifacts` skill and its `PostToolUse`
   hook (`mxtp artifacts nudge`: a hint after writing an `.html`/`.htm`/`.svg` outside
   a git work tree or in a temp folder; never blocks, always exits 0), and a read-only
@@ -107,7 +107,7 @@ rendering `artifacts_off.html` ("Artifacts are off" with an **Open Settings** li
 ## How to get to it (user POV)
 - Left side banner → **Settings** → **Artifacts** switch (turns on `mixtape/artifacts.toml`).
 - Once enabled: left side banner → **Artifacts** (unstriped, below Machines) or the unstriped **Artifacts** tile on Home.
-- Terminal: `mxtp settings artifacts on|off`, `mxtp artifacts publish <dir>`, `mxtp artifacts list`.
+- Terminal: `mxtp settings artifacts on|off`, `mxtp artifacts publish <dir> --slug <name> [--title <title>]`, `mxtp artifacts list`.
 
 ## Driving it with control-mixtape
 
@@ -115,7 +115,7 @@ Preconditions:
 
 - Isolated world launched (`.agents/skills/verify/bin/control-mixtape launch --run-id artifacts-check`) and `.agents/skills/verify/bin/control-mixtape doctor --run-id artifacts-check` passed.
 
-- **Confirm off-by-default screen.** Run `.agents/skills/verify/bin/control-mixtape browser --run-id artifacts-check goto /artifacts` and `snapshot --aria --path artifacts/off.aria.txt`. `GET /artifacts` answers **`200`** rendering `artifacts_off.html` ("Artifacts are off" with **Open Settings**), NOT `404` (only `/artifacts/*` subroutes answer `404` while off; when signed out in `PasskeyOnly` mode, `GET /artifacts` redirects `303` to `/signin?next=/artifacts`).
+- **Confirm off-by-default screen & publish smoke test.** Run `.agents/skills/verify/bin/control-mixtape browser --run-id artifacts-check goto /artifacts` and `snapshot --path artifacts/off.aria.txt`. `GET /artifacts` answers **`200`** rendering `artifacts_off.html` ("Artifacts are off" with **Open Settings**), NOT `404` (only `/artifacts/*` subroutes answer `404` while off; when signed out in `PasskeyOnly` mode, `GET /artifacts` redirects `303` to `/signin?next=/artifacts`). Enable via `/settings#artifacts`, pair a machine (`pair --run-id artifacts-check laptop`), publish an absolute directory path (`mxtp --run-id artifacts-check laptop -- artifacts publish /abs/path/to/dir --slug smoke-site --title "Smoke Site"` — relative paths resolve against the machine's `HOME`), and inspect `/artifacts/smoke-site` in desktop light and phone dark.
 - **Full end-to-end Artifacts verification.** Run `cd e2e && npx playwright test journeys/artifacts/artifacts.spec.mjs` to exercise enabling in Settings, single-HTML browser upload, CLI folder publish, `Export .zip`, sandboxed preview CSP (`sandbox` without `allow-same-origin`), versions/promote, comments, password-protected share links (`/s/<token>/~<grant>/`), custom domains, and client machine mirror.
 
 ## Journeys
@@ -123,11 +123,11 @@ Preconditions:
 - `artifacts: off by default, on in Settings, sandboxed preview, versions, comments, share link, domains, mirror`
 
 ## Evidence
-Screenshots of Settings toggle, `/artifacts`, sandboxed preview (phone/tablet/desktop widths), versions, comments, share links, and domains; HTTP CSP header assertions on `/a/<slug>` and non-artifact routes; read-only mirror permissions (`0444`/`0555`) under `world/machines/<name>/.local/share/mixtape/artifacts/`.
+Screenshots of Settings toggle, `/artifacts`, sandboxed preview (phone/tablet/desktop widths), versions, comments, share links, and domains; HTTP CSP header assertions on `/a/<slug>` (non-artifact route CSP is asserted in `crates/mixtape-web/tests/suite/artifacts.rs`); read-only mirror permissions (`0444`/`0555`) under `world/machines/<name>/.local/share/mixtape/artifacts/`.
 
 ## Gaps
-- Real public DNS TXT propagation and Caddy on-demand TLS against external networks are mocked at the DNS/probe boundary in `artifacts.spec.mjs`.
-- Browser `.zip`/folder upload, `/artifacts/{slug}` **Upload new version** panel, signed-out `/artifacts` **Sign in to publish** CTA, and live UI public-listener enable/rebind/disable are currently verified in Rust router tests (`crates/mixtape-web/tests/suite/artifacts.rs`) rather than Playwright.
+- Real public DNS TXT propagation is mocked with a local UDP DNS stand-in in `artifacts.spec.mjs`, which does not mock the HTTPS probe (stopping at `Verified, not reaching this hub yet`) or call `/.well-known/mixtape-artifacts/ask` (tested in `crates/mixtape-web/tests/suite/artifacts.rs`).
+- Browser `.zip`/folder upload, `/artifacts` list filters, Delete/Restore, `/artifacts/{slug}` **Upload new version** panel and inline Sharing domain forms, signed-out `/artifacts` **Sign in to publish** CTA, and live UI public-listener enable/rebind/disable are currently verified in Rust router tests (`crates/mixtape-web/tests/suite/artifacts.rs`) rather than Playwright.
 
 ## Gotchas
 - Only the artifact viewer page and `/board` add `frame-src 'self'` to their hub CSP; `/a/<site>/*` must never include `allow-same-origin` in its sandbox CSP.

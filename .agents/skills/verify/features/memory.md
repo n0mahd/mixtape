@@ -44,7 +44,7 @@
   `POST /settings/dream`, loading hub harness facts via `s.machine_facts()`, never
   `s.snapshot()`); `/memory#dreaming` shows a compact status summary bar linking to
   `/settings#dreaming` while keeping `POST /memory/dream` compatible. Off by default;
-  enabling or changing scopes, schedule, machine, or allowlisted agent (`DreamAgent`)
+  enabling or changing scopes, schedule, machine, or allowlisted agent (`DreamAgent`: `claude-code`, `codex`, `opencode`, `antigravity`, `gemini`, `pi`)
   requires passkey session verification (using the owner's configurable verification window
   — `Always ask`, `1 hour`, `8 hours`, `24 hours` default, or `7 days` — or a confirmation
   grant), while turning it off is 1-click without re-verification. CLI & Admin API parity via
@@ -62,17 +62,16 @@
   behind an expand, plus owner-only SHA-256-pinned **Dismiss alert** / **Restore alert** controls
   (`POST /flags/dismiss`, `POST /flags/restore` in `security.md`). Clean notes show nothing.
 - List with live filters (`data-live`, a plain GET without script): text (name, description), Host (All Hosts / Shared / each host
-  named in `metadata.host`), Kind tabs (all, user, feedback, project, reference, untyped);
+  named in `metadata.host`), Kind tabs (`All`, `user`, `feedback`, `project`, `reference`, `untyped`);
   host-scoped notes show their host; "No note matches."; collapsible **In Mixtape**
-  (initial 15-row window with **Show more** pagination) and **Outside Mixtape** sections.
+  (initial 15-row window with `Show more (<N> remaining)` pagination) and **Outside Mixtape** sections (local/stray groups also use `Show more (<N> remaining)`).
 - Select mode on the global Memory list (`/memory?select=1`, **Select** in the toolbar,
   **Done** to leave): checkboxes, **Select all** (then **Clear**), a live "N selected",
   and **Delete**, which posts `/memory/bulk` and lands on `/memory/confirm` listing the
   exact notes ("Delete 2 notes?", name and file each). Its **Delete 2 notes** posts with
   `confirmed=1`: one Knowledge commit "Delete 2 memory notes in Mixtape", sent; **Cancel**
   deletes nothing. A note git ignores is refused (its deletion couldn't be undone).
-- A project scope lists Claude Code's per-repo notes ("No memory for this project yet."),
-  without a host picker.
+- A project scope lists imported project store notes (`memory/projects/<project>/…`) and Claude Code's per-repo notes (`"No memory for this project yet."`; `"No memory for this scope yet."` on empty Global), switching the heading to `<agent>'s notes` when all listed notes are local and hiding the host picker, `#dreaming`, and **Select** mode.
 - Note page: description, kind, host, file, "Links to" (with "(no page yet)" for missing
   targets) and "Linked from"; `[[name]]` in the text becomes a link only when that note
   exists; **Duplicate note** (`POST /memory/{name}/duplicate`), **Copy raw markdown**,
@@ -100,13 +99,12 @@
   hub-local registered project notes, hub-local unregistered (`stray_memory`) Claude Code
   notes (importable directly into Global `memory/<slug>.md`), and paired remote machines'
   outside notes (`Report::memory_outside`, zero-secret bounded metadata) all surface with
-  calm machine pills, 1-click **Import**, **Import all** (local project + stray + clean
+  calm machine pills, remote row actions (1-click **Import** for staged `new`, **Review proposal** `#from-machines` for `differs`, `Pending` + `Stage now from CLI` `mxtp memory propose --all` for `pending`), **Import all** (local project + stray + clean
   staged non-replacing remote note proposals in one commit), machine-qualified
-  **Leave it outside** (`memory:<machine_lower>:<shown>`), collapsible CLI disclosure, and
+  **Leave it outside** (`memory:<machine_lower>:<shown>`), and
   **Sign in to import** when signed out. CLI supports `mxtp memory outside [--machine M] [--json]`,
   `mxtp memory import [name|key|--all] [--machine M] [--dry-run] [--json]`, and
-  `mxtp memory propose [name|key|--all] [--dry-run] [--json]`. Built-in MCP `bring_in`
-  supports clean `stray-note:<folder>/<file>` items and refuses flagged or replacing proposals.
+  `mxtp memory propose [name|key|--all] [--dry-run] [--json]`. Built-in MCP exposes `list_memory`, `read_memory`, `upsert_memory`, `list_proposals`, `list_review_items`, and `bring_in` (supports clean `note:`, `stray-note:<folder>/<file>`, and `proposal:` items; refuses flagged or replacing proposals).
 - `/proposals` lists every kind a machine or agent sent (notes, skills, subagents, hooks,
   instructions, edits). Agent-staged `Kind::Edit` proposals come from MCP `propose_edit`
   (`target: "memory"|"instruction"|"skill"`, with per-file SHA-256 `edit_base` conflict
@@ -160,8 +158,8 @@ keys refused, per-login limit, one proposal per key, approve commits and drops t
 decline drops it, signed out and read-only refused, agent self-approval guard, `edit_has_scripts`),
 `crates/mixtape-web/tests/suite/core_mcp.rs` (`propose_edit`, `upsert_skill(automated: true)` fallback),
 `crates/mixtape-core/src/dream.rs` (`check_skill_auto_apply`, `intersect_stricter`),
-`crates/mixtape-client/tests/suite/memory_return.rs`
-(once per content, idle run writes and sends nothing, keys, `[keep]` and links stay), and
+`crates/mixtape-client/tests/suite/memory_return.rs`, `crates/mixtape-client/tests/suite/memory.rs`
+(once per content, idle run writes and sends nothing, per-repo links, keys, `[keep]` and links stay), and
 `crates/mixtape-client/src/dream.rs` / `crates/mixtape-web/src/dream.rs` (plus integration suites `crates/mixtape-client/tests/suite/dream.rs`, `crates/mixtape-web/tests/suite/dream.rs`, `crates/mixtape-web/tests/suite/memory_delete.rs`, and `crates/mixtape-web/tests/suite/flag_acks.rs` covering Dreaming policy,
 Antigravity `--settings=` allow+deny, Claude `--disallowedTools`, fail-closed soft-denial, Claude subagent session counting, memory delete, and flag dismissals).
 

@@ -24,20 +24,20 @@
 - Content scanner (decision "Content scanner flags risky text without blocking"): a flagged
   instruction file shows the red `!` and a few words on its row in place of
   the reach flag, and its page has the flag at the top of the margin with its lines behind
-  an expand, plus owner-only SHA-256-pinned **Dismiss** / **Restore** controls
+  an expand, plus owner-only SHA-256-pinned **Dismiss alert** / **Restore alert** controls
   (`POST /flags/dismiss`, `POST /flags/restore` in `security.md`). Clean ones show nothing.
 - List: Global section (`~/Knowledge/AGENTS.md`, compact byte size readout with exact
-  bytes/lines tooltip and amber warn emphasis at `>= 16 KB` / Codex's `32 KB` cap,
-  marks for agents reading it, expandable row drawer with per-agent toggle switches (the
+  bytes/lines tooltip and amber warn emphasis at `>= 16 KB` / `24 KB` Codex approach tier / `32 KB` cap,
+  marks for agents reading it, expandable row drawer with **Open `<file>`** / **Edit** links and per-agent toggle switches — the
   per-agent **Ignore** button renders only on **Project** instruction files; Global uses
-  the toggle switch itself via `global-off`), and once the hub's machine has applied every update a
-  "Not read by <agents>" flag for installed agents that aren't opted out or bridged);
+  the toggle switch itself via `global-off`, and once the hub's machine has applied every update a
+  "Not read by <agents>" or "No agent reads it" flag for installed agents that aren't opted out or bridged);
   supports `?scope=all` (Global + all projects) as well as Global or a single project
   ("This project" first with the repo's `AGENTS.md` / `CLAUDE.md` / `CLAUDE.local.md` /
   `GEMINI.md`, filtering out Mixtape-generated local bridge symlinks and
   `<!-- mixtape-instruction-bridge -->` import files).
 - File page: rendered text, **Copy raw markdown**, file path, `Size` fact row
-  (`2.4 KB · 2,418 bytes · 54 lines`), interactive per-agent switches
+  (`2.4 KB · 2,418 bytes · 54 lines`; `< 1 KB` omits the duplicate byte count), interactive per-agent switches
   (`POST /instructions/{scope}/{file}/agents` for Global `global-off` opt-outs and Project
   local git-excluded bridges or per-agent **Ignore** / warning silence `off`, plus locked
   `(i)` explanations for native readers, shared bridges, and Cursor on Global),
@@ -46,8 +46,11 @@
   Claude read AGENTS.md" control). 404 for unknown scopes or files.
 - CLI parity (`POST /api/admin/instructions/{scope}/{file}/agents`,
   `GET /api/admin/instructions/outside`, `POST /api/admin/instructions/import`):
-  `mxtp instructions agents <global|<project>> [file] [--on <agent>...] [--off <agent>...] [--clear <agent>...]`,
-  `mxtp instructions claude-mode` / `claude-reads-agents-md`,
+  `mxtp instructions list [--json]`,
+  `mxtp instructions show [global|<project>] [--claude] [--json]`,
+  `mxtp instructions set [global|<project>] --file <path|-> [--claude]`,
+  `mxtp instructions agents <global|<project>> [file] [--on <agent>...] [--off <agent>...] [--clear <agent>...] [--json]`,
+  `mxtp instructions claude-mode <when-no-claude-md|alongside|never>` (`claude-reads-agents-md` alias),
   `mxtp instructions outside [--machine M] [--json]`,
   `mxtp instructions import [agent|key|--all] [--machine M] [--dry-run] [--json]`, and
   `mxtp instructions propose [agent|key|--all] [--dry-run] [--json]`.
