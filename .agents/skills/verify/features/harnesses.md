@@ -11,6 +11,7 @@ This feature has no hub routes of its own; it drives Send and the client API.
 
 - `GET /`
 - `GET /settings`
+- `POST /send/review`
 - `GET /send/review/{id}`
 - `POST /send/start`
 - `POST /send/finish`
@@ -32,7 +33,8 @@ This feature has no hub routes of its own; it drives Send and the client API.
   for those agents only, after the next Send and `mxtp run`.
 - A project checkout (`~/Projects/shop`, cloned from its remote) gets its own `stock` skill
   in every harness run inside it.
-- Offline MCP config probes (`e2e/lib/mcp-probe.mjs`) verify Claude Code plugin MCP, Codex TOML `# mixtape:` markers (surviving `codex mcp add`), Pi `mcp.json`, and Antigravity `mcp_config.json`; unified gateway mode (`mxtp mcp-proxy`) also wires Codex, Antigravity, and T3 Code.
+- Offline MCP config probes (`e2e/lib/mcp-probe.mjs`) verify Claude Code plugin MCP, Codex TOML table survival across `codex mcp add` (which historically dropped `# mixtape:` comments, hence `codex-mcp.json` ownership tracking), Pi `mcp.json`, and Antigravity `mcp_config.json`; OpenCode MCP (`~/.config/opencode/opencode.jsonc`, local stdio + `{file:<token>}` HTTP gateway) is written by `mixtape-harness::mcp::opencode` but not yet probed in `e2e/lib/mcp-probe.mjs`; unified gateway mode (`mxtp mcp-proxy`) also wires Codex, Antigravity, and T3 Code.
+- **T3 Code isolated Antigravity profiles (T-113)**: `mixtape_fs::harness::t3_antigravity_config_dirs` discovers up to 32 sorted symlink-free `~/.t3/userdata/providers/antigravity/<64-hex>/config/` dirs (marking Antigravity present even on T3-only installs without `~/.gemini/config`). `mxtp` reconciles per-profile `AGENTS.md` (honoring `global-off`, never creating root `<hash>/AGENTS.md`), `hooks.json` (`0600` on creation, preserving user hooks via `Keeper`), and existing `mcp_config.json` (skipping symlinks to `~/.gemini/config/mcp_config.json`, reporting conflicts on foreign symlinks, and leaving absent files untouched for T3 to symlink), guarded by `apply::verify_t3_antigravity_target` so private T3 state (`antigravity-acp/`, `usage-home/`, `t3-runtime-modes.json`, `config/config.json`, `config/projects/`) is never touched. Covered by `crates/mixtape-client/tests/suite/t3_antigravity.rs`.
 
 ## How to get to it (user POV)
 
@@ -80,12 +82,13 @@ fresh git folder outside the repo and the real HOME.
 | Amp | skills; switch via `amp permissions test skill` | `amp skill list --json`, `amp permissions test skill --json --name <skill>` (dummy `AMP_API_KEY`) |
 | Muse | skills with `activation`, `~/.config/muse/AGENTS.md` | `muse skills list --json`; `muse exec --provider echo --json hi` then the session's `session.jsonl` `<rules-file …>` |
 | Grok Build | skills with `disabled`, `.grok/AGENTS.md` (and `.claude/CLAUDE.md`), the `no-rm` hook via Claude's settings, subagent `reviewer` | `grok inspect --json` |
-| Antigravity | skills | `agy acp` JSON-RPC `initialize`, `authenticate` (`gemini-api-key`, dummy key), `session/new`; `available_commands_update` |
+| Antigravity | skills (standalone `~/.gemini/config` + T3 isolated `<64-hex>/config` profiles tested in `t3_antigravity.rs`) | `agy acp` JSON-RPC `initialize`, `authenticate` (`gemini-api-key`, dummy key), `session/new`; `available_commands_update` |
 | Gemini CLI | skills with `[Disabled]` | `gemini skills list` (`GEMINI_CLI_TRUST_WORKSPACE=true` for a project run) |
 | Copilot CLI | skills with `enabled`, `~/.copilot/copilot-instructions.md` | `copilot skill list --json`, `copilot instruction list` |
 | Cursor, Kiro | nothing: recorded as a gap | `cursor-agent` has no offline listing; `kiro-cli` lists only after a sign-in |
-| Claude Desktop (MCP host) | wired via `mxtp mcp-stdio` in `claude_desktop_config.json` (tracked in `claude-desktop-mcp.json`) | verified by `crates/mixtape-harness/src/mcp/` and `crates/mixtape-client/src/mcp_proxy.rs` (consumes skills/memory/instructions via MCP rather than harness folders) |
-| T3 Code (host) | `mcpServers` in `~/.t3/userdata/settings.json` (`t3-mcp.json`), regular-file themes in `~/.t3/userdata/themes/*.json` (`t3-themes.json`), optional `keybindings.json` | verified by `crates/mixtape-harness/src/mcp/t3.rs`, `crates/mixtape-client/src/plan/t3.rs`, and `crates/mixtape-client/tests/suite/t3.rs` |
+| Claude Desktop (MCP host) | local stdio servers + `mxtp mcp-stdio` gateway bridges (per-server and unified) in `claude_desktop_config.json` (tracked in `claude-desktop-mcp.json`) | verified by `crates/mixtape-harness/src/mcp/claude_desktop.rs`, `crates/mixtape-client/src/plan/mcp.rs`, and `crates/mixtape-client/src/mcp_proxy.rs` (consumes skills/memory/instructions via MCP rather than harness folders) |
+| T3 Code (host) | `mcpServers` in `~/.t3/userdata/settings.json` (`t3-mcp.json`), regular-file themes in `~/.t3/userdata/themes/*.json` (`t3-themes.json`), optional `keybindings.json` | verified by `crates/mixtape-harness/src/mcp/t3.rs`, `crates/mixtape-harness/src/t3.rs`, `crates/mixtape-client/src/plan/t3.rs`, and `crates/mixtape-client/tests/suite/t3.rs` |
+| Herdr (host) | host marker `.config/herdr` (no skill/instruction/hook folders); Mixtape Look + themes + GPUI overlay | verified by `crates/mixtape-client/tests/suite/herdr_overlay.rs`, `crates/mixtape-client/tests/suite/themes.rs`, and `herdr-overlay.md` |
 
 ## Evidence
 
@@ -97,7 +100,10 @@ fresh git folder outside the repo and the real HOME.
 
 ## Gaps
 
-- Codex (`.codex/agents/*.toml`) and OpenCode (`.config/opencode/agents/*.md`) subagents are rendered by `mxtp` and tested in Rust (`tests/suite/commands.rs`), but `e2e/lib/harnesses.mjs` currently still returns `agents: null` for Codex and OpenCode.
+- **Known E2E / probe drift (outside `.agents/skills/verify/`)**: `e2e/lib/mcp-probe.mjs:162` fails `codex-markers` on `codex-cli 0.177.4` because modern `codex mcp add` preserves `# mixtape:probe` inline comments (`commentsKept: true`), which breaks the probe's literal `[mcp_servers.probe]\n` string check; `e2e/journeys/harnesses/harnesses.spec.mjs:136-144,171-177` also carries stale `type: "bug"` annotations claiming `placements.toml` switches and project checkouts aren't built yet.
+- Codex (`.codex/agents/*.toml`) and OpenCode (`.config/opencode/agents/*.md`) subagents are rendered by `mxtp` and tested in Rust (`crates/mixtape-client/tests/suite/commands.rs`, `crates/mixtape-harness/tests/suite/commands.rs`), but `e2e/lib/harnesses.mjs` currently still returns `agents: null` for Codex and OpenCode.
+- OpenCode MCP (`~/.config/opencode/opencode.jsonc`) is covered by `crates/mixtape-harness/src/mcp/opencode.rs` unit/golden tests rather than `e2e/lib/mcp-probe.mjs`.
+- T3 Code isolated Antigravity profiles (`T-113`) are verified in `crates/mixtape-client/tests/suite/t3_antigravity.rs`, not yet in `e2e/journeys/harnesses/harnesses.spec.mjs`.
 
 - Instruction files: OpenCode, Amp, Antigravity and Gemini CLI have no offline way to say
   which they loaded. Codex shows the text, not the path.
@@ -124,16 +130,15 @@ fresh git folder outside the repo and the real HOME.
 
 ## Gotchas
 
-- `machine().mxtp` is synchronous and blocks the in-process proxy, so `mxtp pair` fails
-  with "error sending request"; use `mxtp(m, …)` from `e2e/lib/harnesses.mjs`.
+- `machine().mxtp` in `e2e/lib/world.mjs` is now async (`spawn`); `mxtp(m, …)` in `e2e/lib/harnesses.mjs` additionally sets `USER: "verify"`.
 - mise shims re-download under a sandbox HOME; binaries are resolved with the real HOME
-  first. OpenCode and Amp are node scripts, so `node` is linked too.
+  first. OpenCode, Amp, and Gemini CLI are node scripts, so `node` is linked too.
 - Worlds live under the real HOME, and harnesses walk up from the cwd: Amp picked up the real
   `~/.claude/skills`, Claude Code the real `~/.claude/CLAUDE.md`, Pi the repo's `AGENTS.md`.
   Home-level probes therefore run in a fresh git folder under `$XDG_RUNTIME_DIR`.
-- Pi, Muse and Grok Build load a project's skills only once the folder is trusted. Project
+- Pi, Muse, Grok Build, and Gemini CLI load a project's skills only once the folder is trusted. Project
   probes trust it for that run only (`pi --approve`, `muse --trust-workspace`,
-  `GROK_FOLDER_TRUST=0`), as the owner would at the trust prompt.
+  `GROK_FOLDER_TRUST=0`, `GEMINI_CLI_TRUST_WORKSPACE=true`), as the owner would at the trust prompt.
 - OpenCode's `/api/skill` shows only built-ins for the first seconds; the probe polls until
   the list stops changing. `opencode debug agents` also needs loopback.
 - Without `AMP_API_KEY` Amp starts a sign-in flow and hangs; a dummy key is never used offline.

@@ -4,24 +4,25 @@ Native SwiftUI companion app (`ios/Mixtape/`), MV3 Safari Web Extension (`ios/Mi
 
 ## Routes
 
-None (native iOS app; talks to the paired Hub over HTTPS, including `POST` `/api/pair`, `GET` `/api/cookies/policy`, and `POST` `/api/cookies/sync`, and renders the Hub UI in a chromeless `WKWebView`).
+None (native iOS app; talks to the paired Hub over HTTPS, including `POST` `/api/pair`, `GET` `/api/cookies/policy`, `POST` `/api/cookies/sync`, and the `/auth/app/*` browser hand-off endpoints in `access.md`, and renders the Hub UI in a chromeless `WKWebView`).
 
 ## Sub-features
 
 - **Chromeless native iOS Board & Hub tabs (`ContentView.swift`, `AppState.swift`, `HubWebView.swift`)**:
   - Three-tab bar in exact order: **Board** (`square.grid.2x2`, default on launch & after pairing, opens `<hubURL>/board`), **Hub** (`rectangle.stack`, opens `<hubURL>/`), and **Safari Sync** (`safari`).
   - Hosts the paired HTTPS Hub inside full-bleed `WKWebView`s sharing `WKWebsiteDataStore.default()` (zero double sign-in across Board and Hub; `AppState.authSessionGeneration` / `WebViewController.syncAuthSessionIfNeeded` reloads the sibling tab on `.onAppear` after sign-in/passkey completion) with custom User-Agent token `MixtapeIOS/1` (locked to the canonical paired HTTPS origin via `PasskeySecurityGate`).
-  - Allows paired-origin `/board/preview/...`, `/a/~grant/...`, and `about:` subframes inside `WKWebView` (cancelling external/file subframes), blocks passkey IPC on `/board/preview/*`, `/a/*`, and `/s/*`, restricts programmatic `window.open` popups to paired-origin `/auth/app`, `/send`, and `/signin`, and routes external top-level `http(s)` links out to `SFSafariViewController` (`mailto:`/`tel:` via `UIApplication.shared.open`).
+  - Allows paired-origin HTTPS subframes (including `/board/preview/...` and `/a/~grant/...`) and `about:` subframes inside `WKWebView` (cancelling external, file, and non-HTTPS subframes), blocks passkey IPC on `/board/preview/*`, `/a/*`, and `/s/*`, restricts programmatic `window.open` popups to paired-origin `/auth/app`, `/send`, and `/signin`, and routes external top-level `http(s)` links out to `SFSafariViewController` (`mailto:`/`tel:` via `UIApplication.shared.open`).
   - Safe-area background matches Tactile Studio (`StudioColor.ground`), and in-app `AppState.openHub(path:)` / `targetTab(forHubPath:)` routes exact `/board` (plus slash/query/fragment) to Board and other Hub paths (including `/board/preview/*`) to Hub.
 - **Native Secure Enclave Face ID / Touch ID WebAuthn passkeys (`ios/Mixtape/Passkey/`)**:
   - `NativePasskeyAuthenticator.swift`, `PasskeyBridgeScript.swift`, and `WebAuthnCodec.swift` bridge WebAuthn ceremonies inside `WKWebView` to hardware-backed Secure Enclave ES256 keys isolated to the `<TEAM_ID>.<bundleId>.passkeys` Keychain access group (strictly separate from the shared extension Keychain group).
   - Supports **1Password / system-browser bootstrap** via an in-app `SFSafariViewController` sheet when signing in with an existing passkey before enrolling the iPhone's Secure Enclave passkey.
 - **Pairing (`PairingView.swift`, `QRScannerView.swift`, `PairingParser.swift`)**:
-  - Pairs via `mixtape://pair?...` custom URL-scheme hand-off (only `mixtape://pair` is accepted; no Universal Links associated-domains entitlement), camera QR scan of the Hub's Machines → Add a machine iPhone QR code, pasted `mxtp pair` command, or **Manual** Hub URL + 6-character code entry; re-pairing while already paired shows a confirmation alert and passes `replaces` for token rotation.
+  - Pairs via `mixtape://pair?...` custom URL-scheme hand-off (only `mixtape://pair` is accepted; no Universal Links associated-domains entitlement), camera QR scan of the Hub's Machines → Add a machine iPhone QR code, pasted `mxtp pair` command, or **Manual** Hub URL + 6-character code entry; re-pairing while already paired shows a confirmation alert and passes `replaces` for token rotation when re-pairing against the same hub URL.
   - Stores the hub machine token exclusively in the shared iOS Keychain Access Group (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) — never in `UserDefaults` or extension JavaScript.
 - **MV3 Safari Web Extension cookie sync (`ios/MixtapeExtension/`, `SafariSyncView.swift`, `CookieFilter.swift`)**:
+  - `AppState.performPair` / `refreshStatus` advertise Safari on `/cookies` via `HubClient.registerSafariSource` (`POST /api/cookies/sync` with `cookies: nil`, `consent: {source: true, sink: false}`).
   - Reads active-tab cookies (including `HttpOnly`) in iOS Safari and pushes kept domains from `SafariWebExtensionHandler.swift` via an ephemeral `URLSession` (`Cache-Control: no-store`, no disk cache) with `partial: true` and `browsers: ["safari"]`.
-  - Applies on-device allowlist/blocklist policy and hard-blocks the hub's own host and `__Host-mixtape` before any network request leaves the phone.
+  - Applies on-device allowlist/blocklist policy (`CookieFilter.shouldReportSeen` suppresses network reporting for unlisted domains in Allowlist mode) and hard-blocks the hub's own host and `__Host-mixtape` before any network request leaves the phone.
 
 ## How to get to it (user POV)
 
@@ -35,10 +36,11 @@ None (native iOS app; talks to the paired Hub over HTTPS, including `POST` `/api
 ### 1. Run the XCTest unit suite (macOS + Xcode required)
 
 ```sh
+# Pick an available simulator name from `xcrun simctl list devices available`
 xcodebuild test \
   -project ios/Mixtape.xcodeproj \
   -scheme Mixtape \
-  -destination 'platform=iOS Simulator,name=iPhone 16 Pro'
+  -destination 'platform=iOS Simulator,name=<Installed iPhone Simulator>'
 ```
 
 Covers `PairingParserTests`, `CookieFilterTests`, `HubClientTests`, `NativePasskeyTests`, and `BoardTabTests` (tab order & default `.board` routing, `unpair()` reset, `/board/preview/...` subframe navigation policy, and Secure Enclave WebAuthn CBOR/COSE codec / origin binding).
@@ -55,7 +57,7 @@ mkdir -p "$OUT"
 2. Capture PNG screenshots in **both Light & Dark** appearances covering every affected screen:
    - `$OUT/pairing-light.png` & `$OUT/pairing-dark.png` (unpaired screen + QR scanner / paste flow)
    - `$OUT/board-tab-light.png` & `$OUT/board-tab-dark.png` (default `Board` tab with `Board` → `Hub` → `Safari Sync` tab bar, `/board` content & sandboxed preview/Lightbox when paired)
-   - `$OUT/hub-webview-light.png` & `$OUT/hub-webview-dark.png` (chromeless `WKWebView` `Hub` tab UI with `MixtapeIOS/1` layout, safe-area inset, and mobile drawer)
+   - `$OUT/hub-webview-light.png` & `$OUT/hub-webview-dark.png` (chromeless `WKWebView` `Hub` tab UI with standard responsive mobile layout, `StudioColor.ground` safe-area inset, and mobile drawer; note `MixtapeIOS/1` is matched only by `passkey.js` for passkey hand-offs/labels, not by Hub layout CSS)
    - `$OUT/safari-sync-light.png` & `$OUT/safari-sync-dark.png` (Safari Sync status & paired state)
    - When touching passkey or bootstrap flows, also capture the `SFSafariViewController` 1Password bootstrap sheet and confirm native passkey enrolment/sign-in completes on the Hub.
 3. Open **every** captured PNG via `read_file` and verify Tactile Studio colors, crisp safe-area margins, zero clipped labels, and zero layout regressions.
@@ -87,5 +89,6 @@ On Linux or any host without macOS and Xcode (`xcodebuild` / iOS Simulator unava
 ## Gotchas
 
 - `ios/Config/Local.xcconfig` is gitignored and holds local signing team / bundle ID; never commit real Apple Team IDs or personal bundle IDs.
-- Passkeys are intentionally isolated in `<TEAM_ID>.<bundleId>.passkeys`, separate from the shared App/Extension Keychain Access Group so the Safari extension can never touch WebAuthn private keys.
+- Passkeys are intentionally isolated in `<TEAM_ID>.<bundleId>.passkeys`, separate from the shared App/Extension Keychain Access Group so the Safari extension can never touch WebAuthn private keys (`Info.plist` stores unprefixed `$(MIXTAPE_BUNDLE_ID).passkeys` and `NativePasskeyAuthenticator.probeAppIdentifierPrefix()` resolves `<TEAM_ID>` at runtime on physical devices).
+- On iOS Simulator, `NativePasskeyAuthenticator` falls back to software Keychain P-256 keys and bypasses `LAContext` when no passcode/biometry is enrolled, so Simulator runs cannot prove hardware Secure Enclave or Face ID / Touch ID behavior.
 - `HubWebView` strictly enforces HTTPS domain-origin equality against the paired hub URL (`PasskeySecurityGate.parseHTTPSOrigin`, rejecting plain `http://` and IP literals with `"Hub address unavailable"`), even though `PairingParser.normalizeHubOrigin` accepts `http://` for pairing/cookie sync.
