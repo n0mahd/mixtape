@@ -1309,6 +1309,16 @@ fn passkey_prompt_cancel(webview: Webview) -> Result<(), String> {
     Ok(())
 }
 
+fn json_for_script<T: Serialize + ?Sized>(value: &T) -> Option<String> {
+    Some(
+        serde_json::to_string(value)
+            .ok()?
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029")
+            .replace("</", "<\\/"),
+    )
+}
+
 /// Builds a top-frame, origin- and path-checked script that delivers a Desktop `UpdateStatus`
 /// snapshot to the paired Hub webview (`hub_window::LABEL`) without granting `core:event:*`
 /// permissions to remote Hub pages.
@@ -1316,12 +1326,8 @@ pub(crate) fn build_hub_update_status_push_script(
     hub_origin: &str,
     status: &UpdateStatus,
 ) -> Option<String> {
-    let origin_js = serde_json::to_string(hub_origin).ok()?;
-    let payload_js = serde_json::to_string(status)
-        .ok()?
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-        .replace("</", "<\\/");
+    let origin_js = json_for_script(hub_origin)?;
+    let payload_js = json_for_script(status)?;
     Some(format!(
         r#"(function () {{
   var HUB_ORIGIN = {origin_js};
@@ -3306,5 +3312,14 @@ mod tests {
         assert!(script.contains("\"latest_version\":\"0.2.0\""));
         assert!(!script.contains("</script>"));
         assert!(!script.contains('\u{2028}'));
+
+        let escaped_origin_script = super::build_hub_update_status_push_script(
+            "https://hub.example.ts.net/</script>\u{2028}\u{2029}",
+            &status,
+        )
+        .expect("push script with special origin chars");
+        assert!(!escaped_origin_script.contains("</script>"));
+        assert!(!escaped_origin_script.contains('\u{2028}'));
+        assert!(!escaped_origin_script.contains('\u{2029}'));
     }
 }

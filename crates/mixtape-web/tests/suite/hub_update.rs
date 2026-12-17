@@ -501,3 +501,78 @@ async fn hub_update_confirm_and_app_handoff_require_fresh_passkey_tap_even_when_
         "expected WebAuthn challenge for app_confirm:<id>: {aj}"
     );
 }
+
+#[tokio::test]
+async fn unknown_or_expired_app_confirm_never_shortcuts_to_grant() {
+    let hub = verified_hub_with_passkey();
+
+    // Start a real `app_confirm:<id>` hand-off so we can also test post-eviction rejection.
+    let handoff = hub
+        .send(owner_post_json(
+            &hub,
+            "/auth/app/confirm/start",
+            &json!({ "action": "hub_update" }),
+        ))
+        .await;
+    assert_eq!(handoff.status, StatusCode::OK, "{}", handoff.text());
+    let id = handoff.json()["approve"]
+        .as_str()
+        .and_then(|url| url.rsplit_once("/auth/app/confirm/"))
+        .map(|(_, id)| id.to_owned())
+        .expect("approve URL must end with /auth/app/confirm/<id>");
+
+    // Unknown `app_confirm:<id>` must NEVER shortcut to a grant even on an actively verified
+    // session, and must be rejected as 400 Bad Request.
+    for stale_action in ["app_confirm:does-not-exist", "app_confirm:"] {
+        let stale = hub
+            .send(owner_post_json(
+                &hub,
+                "/auth/confirm/start",
+                &json!({ "action": stale_action }),
+            ))
+            .await;
+        assert_eq!(
+            stale.status,
+            StatusCode::BAD_REQUEST,
+            "{stale_action}: {}",
+            stale.text()
+        );
+        assert!(
+            !stale.text().contains("\"grant\""),
+            "{stale_action} must never shortcut to a grant: {}",
+            stale.text()
+        );
+    }
+
+    // Evicting the original hand-off (filling the 16-entry bounded table) while the session
+    // stays actively verified also causes `/auth/confirm/start` for the evicted
+    // `app_confirm:<id>` to fail closed with 400 and no grant.
+    for _ in 0..16 {
+        let next = hub
+            .send(owner_post_json(
+                &hub,
+                "/auth/app/confirm/start",
+                &json!({ "action": "hub_update" }),
+            ))
+            .await;
+        assert_eq!(next.status, StatusCode::OK, "{}", next.text());
+    }
+    let expired = hub
+        .send(owner_post_json(
+            &hub,
+            "/auth/confirm/start",
+            &json!({ "action": format!("app_confirm:{id}") }),
+        ))
+        .await;
+    assert_eq!(
+        expired.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        expired.text()
+    );
+    assert!(
+        !expired.text().contains("\"grant\""),
+        "evicted/expired app_confirm:<id> must never shortcut to a grant: {}",
+        expired.text()
+    );
+}
