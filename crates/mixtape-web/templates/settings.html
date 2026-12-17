@@ -66,6 +66,28 @@
     </div>
     <div class="settings-sub" id="updates" data-passkey data-next="/settings?flash=sent#updates" data-back="/settings#updates">
       <div class="section-head sub-head"><h3>Updates</h3><span class="count">{{ updates.len() }}</span></div>
+      <div class="hub-updates-box" data-hub-updates data-current-version="{{ hub_version }}">
+        <div class="setting-row">
+          <span class="row-main">
+            <span class="row-name hub-update-title">Mixtape Hub <span class="count mono">v{{ hub_version }}</span></span>
+            <span class="row-desc" data-hub-update-status>{{ hub_update_status }}</span>
+          </span>
+          <span class="hub-update-actions" data-js-only>
+            <button type="button" class="button-plain button-small" data-hub-update-check>Check now</button>
+            <button type="button" class="button-ink button-small" data-hub-update-apply{% if !hub_update_available %} hidden{% endif %}>{{ hub_update_action_label }}</button>
+          </span>
+        </div>
+        <p class="marginalia warn-note" data-hub-update-error hidden role="alert"></p>
+        <div class="hub-update-advanced">
+          <details class="cli-disclosure">
+            <summary>Advanced</summary>
+            <span class="cli-disclosure-body">
+              <code class="mono">curl -fsSL https://mxtp.dev/install.sh | sh</code>
+              <button class="button-plain button-sm copy-btn" type="button" data-copy="curl -fsSL https://mxtp.dev/install.sh | sh">Copy</button>
+            </span>
+          </details>
+        </div>
+      </div>
       {% if offers_send %}
       <form method="post" action="/send/review" class="setting-row" data-send-update>
         <input type="hidden" name="csrf" value="{{ page.csrf }}">

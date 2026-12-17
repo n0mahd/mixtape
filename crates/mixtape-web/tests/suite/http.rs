@@ -388,8 +388,10 @@ async fn desktop_this_machine_renders_native_tab_for_desktop_v2_and_fallback_for
         "native sections missing for desktop v2:\n{body}"
     );
     assert!(
-        body.contains(r#"data-desktop-update-dot hidden aria-hidden="true""#),
-        "hidden desktop update dot missing from rail:\n{body}"
+        body.contains(r#"id="rail-update" data-update-wrap hidden"#)
+            && body.contains("data-update-trigger")
+            && !body.contains("data-desktop-update-dot"),
+        "hidden bottom-left update trigger missing (or legacy dot still present):\n{body}"
     );
     assert!(
         body.contains(r#"id="tm-fallback" aria-labelledby="this-machine-fallback" hidden"#),

@@ -21,7 +21,6 @@
   var updateStatus = null;
   var updateBusy = false;
   var updatePollTimer = 0;
-  var RELEASES_FALLBACK_URL = "https://github.com/n0mahd/mixtape/releases/latest";
 
   function $(id) { return document.getElementById(id); }
   function show(el, on) { if (el) el.hidden = !on; }
@@ -122,18 +121,12 @@
     return clean ? "v" + clean : "";
   }
 
-  function safeReleaseUrl(raw) {
-    if (typeof raw !== "string") return null;
-    var trimmed = raw.trim();
-    if (trimmed.indexOf("https://") !== 0) return null;
-    try {
-      var u = new URL(trimmed);
-      if (u.protocol !== "https:" || u.hostname !== "github.com" || u.port || u.username || u.password) return null;
-      if (u.pathname.indexOf("/n0mahd/mixtape/") !== 0) return null;
-      return u.href;
-    } catch (_) {
-      return null;
+  function plainUpdateError(err, fallback) {
+    var msg = errorText(err);
+    if (!msg || /github|sha-?256|release server|http \d{3}/i.test(msg)) {
+      return fallback || "Couldn't complete the update. Try again.";
     }
+    return msg;
   }
 
   function dispatchUpdateStatus(st) {
@@ -171,23 +164,17 @@
     var checkBtn = $("tm-updates-check");
     var installBtn = $("tm-updates-install");
     var restartBtn = $("tm-updates-restart");
-    var releaseLink = $("tm-updates-release-link");
     var cliDisc = $("tm-updates-cli-disclosure");
 
     if (!hasIpc) {
-      setBadge(pill, "Manual update", "tm-badge-muted");
+      setBadge(pill, "Managed externally", "tm-badge-muted");
       text(titleEl, "Mixtape Desktop");
-      text(descEl, "Update Mixtape Desktop to check for and install new releases in one click.");
+      text(descEl, "Update Mixtape Desktop to install future updates automatically.");
       show(versionEl, false);
       setFeedback(feedbackEl, null, false);
       show(checkBtn, false);
       show(installBtn, false);
       show(restartBtn, false);
-      if (releaseLink) {
-        releaseLink.setAttribute("href", RELEASES_FALLBACK_URL);
-        text(releaseLink, "GitHub Releases");
-        show(releaseLink, true);
-      }
       show(cliDisc, true);
       return;
     }
@@ -199,25 +186,23 @@
     var state = String(st.state || "idle");
     var curVer = formatVersion(st.current_version);
     var latestVer = formatVersion(st.latest_version);
-    var safeUrl = safeReleaseUrl(st.release_url);
     var canInstall = !!(st.can_self_update && typeof desktop.installAppUpdate === "function");
     var canRestart = !!(st.can_restart !== false && typeof desktop.restartToUpdate === "function");
     var canCheck = typeof desktop.checkForUpdates === "function";
 
-    text(titleEl, "Mixtape Desktop");
+    text(titleEl, curVer ? "Mixtape Desktop " + curVer : "Mixtape Desktop");
     text(versionEl, curVer);
-    show(versionEl, !!curVer);
+    show(versionEl, false);
 
     show(checkBtn, false);
     show(installBtn, false);
     show(restartBtn, false);
-    show(releaseLink, false);
     show(cliDisc, false);
     setFeedback(feedbackEl, null, false);
 
     if (state === "checking") {
       setBadge(pill, "Checking…", "badge-warn");
-      text(descEl, "Checking for Mixtape Desktop updates…");
+      text(descEl, "Checking for updates…");
       if (checkBtn) {
         text(checkBtn, "Checking…");
         checkBtn.disabled = true;
@@ -228,16 +213,10 @@
     }
 
     if (state === "downloading" || state === "installing") {
-      var label = state === "downloading" ? "Downloading…" : "Installing…";
-      setBadge(pill, label, "badge-warn");
-      text(
-        descEl,
-        st.message || (state === "downloading"
-          ? "Downloading and verifying the update…"
-          : "Installing the update…")
-      );
+      setBadge(pill, "Updating…", "badge-warn");
+      text(descEl, state === "installing" ? "Installing update…" : "Downloading update…");
       if (installBtn) {
-        text(installBtn, label);
+        text(installBtn, "Updating…");
         installBtn.disabled = true;
         show(installBtn, true);
       }
@@ -248,59 +227,46 @@
     if (!updateBusy) stopUpdateFastPoll();
 
     if (state === "ready_to_restart") {
-      setBadge(pill, "Ready to restart", "badge-ok");
+      setBadge(pill, "Restart to update", "badge-ok");
       text(
         descEl,
-        st.message || (latestVer
-          ? "Version " + latestVer + " is installed. Restart Mixtape Desktop to finish updating."
-          : "The update is installed. Restart Mixtape Desktop to finish updating.")
+        latestVer
+          ? "Mixtape Desktop " + latestVer + " is ready. Restart to finish updating."
+          : "Update installed. Restart to finish updating."
       );
       if (restartBtn && canRestart) {
-        if (!updateBusy) text(restartBtn, "Restart Mixtape");
+        if (!updateBusy) text(restartBtn, "Restart to update");
         restartBtn.disabled = updateBusy;
         show(restartBtn, true);
-      }
-      if (releaseLink && safeUrl) {
-        releaseLink.setAttribute("href", safeUrl);
-        text(releaseLink, "Release notes");
-        show(releaseLink, true);
       }
       return;
     }
 
     if (state === "available") {
-      setBadge(pill, latestVer ? "Update available · " + latestVer : "Update available", "badge-warn");
+      setBadge(pill, latestVer ? "Update ready · " + latestVer : "Update ready", "badge-warn");
       if (canInstall) {
         text(
           descEl,
           latestVer
-            ? "Version " + latestVer + " is ready to download, verify, and install."
-            : "A newer version of Mixtape Desktop is ready to install."
+            ? "Mixtape Desktop " + latestVer + " is ready to install."
+            : "A newer version of Mixtape Desktop is ready."
         );
         if (installBtn) {
-          text(installBtn, latestVer ? "Update to " + latestVer : "Update");
+          text(installBtn, "Update");
           installBtn.disabled = updateBusy;
           show(installBtn, true);
         }
-        if (releaseLink && safeUrl) {
-          releaseLink.setAttribute("href", safeUrl);
-          text(releaseLink, "Release notes");
-          show(releaseLink, true);
-        }
-      } else {
-        text(
-          descEl,
-          st.unsupported_reason || st.message || "A newer version is available. Download the latest release or run the installer to update."
-        );
         if (checkBtn && canCheck) {
-          text(checkBtn, "Check for updates");
+          text(checkBtn, "Check now");
           checkBtn.disabled = updateBusy;
           show(checkBtn, true);
         }
-        if (releaseLink) {
-          releaseLink.setAttribute("href", safeUrl || RELEASES_FALLBACK_URL);
-          text(releaseLink, safeUrl ? "Release notes" : "GitHub Releases");
-          show(releaseLink, true);
+      } else {
+        text(descEl, "This install is managed externally.");
+        if (checkBtn && canCheck) {
+          text(checkBtn, "Check now");
+          checkBtn.disabled = updateBusy;
+          show(checkBtn, true);
         }
         show(cliDisc, true);
       }
@@ -308,16 +274,8 @@
     }
 
     if (state === "unsupported") {
-      setBadge(pill, "Manual update", "tm-badge-muted");
-      text(
-        descEl,
-        st.unsupported_reason || st.message || "In-app updates aren't available for this install. Download the latest release from GitHub."
-      );
-      if (releaseLink) {
-        releaseLink.setAttribute("href", safeUrl || RELEASES_FALLBACK_URL);
-        text(releaseLink, "GitHub Releases");
-        show(releaseLink, true);
-      }
+      setBadge(pill, "Managed externally", "tm-badge-muted");
+      text(descEl, "This install is managed externally.");
       show(cliDisc, true);
       return;
     }
@@ -328,22 +286,15 @@
         descEl,
         st.checked_at_unix
           ? "Last checked " + ago(st.checked_at_unix).toLowerCase() + "."
-          : "Check for new Mixtape Desktop releases."
+          : "Checks quietly in the background."
       );
-      setFeedback(feedbackEl, st.error || "Couldn't check for updates.", true);
+      setFeedback(feedbackEl, plainUpdateError(st.error, "Couldn't check for updates. Try again."), true);
       if (checkBtn && canCheck) {
-        text(checkBtn, "Check for updates");
+        text(checkBtn, "Check now");
         checkBtn.disabled = updateBusy;
         show(checkBtn, true);
       }
-      if (st.can_self_update === false) {
-        if (releaseLink) {
-          releaseLink.setAttribute("href", safeUrl || RELEASES_FALLBACK_URL);
-          text(releaseLink, "GitHub Releases");
-          show(releaseLink, true);
-        }
-        show(cliDisc, true);
-      }
+      if (st.can_self_update === false) show(cliDisc, true);
       return;
     }
 
@@ -353,41 +304,27 @@
       text(
         descEl,
         checkedText
-          ? "You're on the latest version. Checked " + checkedText.toLowerCase() + "."
-          : "You're on the latest version."
+          ? "Up to date · checked " + checkedText.toLowerCase() + "."
+          : "Up to date."
       );
       if (checkBtn && canCheck) {
-        text(checkBtn, "Check for updates");
+        text(checkBtn, "Check now");
         checkBtn.disabled = updateBusy;
         show(checkBtn, true);
       }
-      if (st.can_self_update === false && st.unsupported_reason) {
-        if (releaseLink) {
-          releaseLink.setAttribute("href", safeUrl || RELEASES_FALLBACK_URL);
-          text(releaseLink, "GitHub Releases");
-          show(releaseLink, true);
-        }
-        show(cliDisc, true);
-      }
+      if (st.can_self_update === false && st.unsupported_reason) show(cliDisc, true);
       return;
     }
 
     // Default: idle
-    setBadge(pill, "Not checked", "tm-badge-muted");
-    text(descEl, "Check for new Mixtape Desktop releases and install them in one click.");
+    setBadge(pill, "Up to date", "tm-badge-muted");
+    text(descEl, "Checks quietly in the background.");
     if (checkBtn && canCheck) {
-      text(checkBtn, "Check for updates");
+      text(checkBtn, "Check now");
       checkBtn.disabled = updateBusy;
       show(checkBtn, true);
     }
-    if (st.can_self_update === false && st.unsupported_reason) {
-      if (releaseLink) {
-        releaseLink.setAttribute("href", safeUrl || RELEASES_FALLBACK_URL);
-        text(releaseLink, "GitHub Releases");
-        show(releaseLink, true);
-      }
-      show(cliDisc, true);
-    }
+    if (st.can_self_update === false && st.unsupported_reason) show(cliDisc, true);
   }
 
   function refreshUpdateStatus() {
@@ -1235,7 +1172,7 @@
         updateBusy = true;
         setFeedback($("tm-updates-feedback"), null, false);
         setBadge($("tm-updates-pill"), "Checking…", "badge-warn");
-        text($("tm-updates-desc"), "Checking for Mixtape Desktop updates…");
+        text($("tm-updates-desc"), "Checking for updates…");
         checkUpdatesBtn.disabled = true;
         text(checkUpdatesBtn, "Checking…");
         startUpdateFastPoll();
@@ -1251,12 +1188,12 @@
             renderAppUpdates(updateStatus);
           } else {
             setBadge($("tm-updates-pill"), "Check failed", "badge-problem");
-            text($("tm-updates-desc"), "Check for new Mixtape Desktop releases.");
+            text($("tm-updates-desc"), "Checks quietly in the background.");
             show(checkUpdatesBtn, true);
           }
-          setFeedback($("tm-updates-feedback"), errorText(e), true);
+          setFeedback($("tm-updates-feedback"), plainUpdateError(e, "Couldn't check for updates. Try again."), true);
           checkUpdatesBtn.disabled = false;
-          text(checkUpdatesBtn, "Check for updates");
+          text(checkUpdatesBtn, "Check now");
         });
       });
     }
@@ -1267,10 +1204,10 @@
         if (updateBusy || !desktop || typeof desktop.installAppUpdate !== "function") return;
         updateBusy = true;
         setFeedback($("tm-updates-feedback"), null, false);
-        setBadge($("tm-updates-pill"), "Downloading…", "badge-warn");
-        text($("tm-updates-desc"), "Downloading and verifying the update…");
+        setBadge($("tm-updates-pill"), "Updating…", "badge-warn");
+        text($("tm-updates-desc"), "Downloading update…");
         installUpdateBtn.disabled = true;
-        text(installUpdateBtn, "Downloading…");
+        text(installUpdateBtn, "Updating…");
         startUpdateFastPoll();
         desktop.installAppUpdate().then(function (st) {
           updateBusy = false;
@@ -1284,11 +1221,11 @@
             renderAppUpdates(updateStatus);
           } else {
             setBadge($("tm-updates-pill"), "Update failed", "badge-problem");
-            text($("tm-updates-desc"), "Check for new Mixtape Desktop releases.");
+            text($("tm-updates-desc"), "Checks quietly in the background.");
             installUpdateBtn.disabled = false;
             text(installUpdateBtn, "Update");
           }
-          setFeedback($("tm-updates-feedback"), errorText(e), true);
+          setFeedback($("tm-updates-feedback"), plainUpdateError(e, "Couldn't install the update. Try again."), true);
         });
       });
     }
@@ -1306,8 +1243,8 @@
         }, function (e) {
           updateBusy = false;
           restartUpdateBtn.disabled = false;
-          text(restartUpdateBtn, "Restart Mixtape");
-          setFeedback($("tm-updates-feedback"), errorText(e), true);
+          text(restartUpdateBtn, "Restart to update");
+          setFeedback($("tm-updates-feedback"), plainUpdateError(e, "Couldn't restart Mixtape Desktop. Try again."), true);
         });
       });
     }
