@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use mixtape_core::cookies::{CookieKey, CookieMeta, SameSite};
+use mixtape_core::cookies::{CookieKey, CookieMeta, SameSite, SourceScheme};
 
 use super::chromium::Kind;
 use super::sqlite::Db;
@@ -81,6 +81,7 @@ pub fn read_matching(path: &Path, allow_domain: impl Fn(&str) -> bool) -> Result
             same_site,
             expires: mixtape_core::cookies::firefox_expiry(row.at(expiry).int().unwrap_or(0)),
             bound_hint: false,
+            source_scheme: SourceScheme::Unspecified,
         };
         *out.kinds.entry(Kind::Plain).or_default() += 1;
         match Cookie::new(meta, row.at(value).bytes()) {

@@ -17,7 +17,7 @@ use std::path::Path;
 
 use aws_lc_rs::cipher::{AES_128, DecryptionContext, PaddedBlockDecryptingKey, UnboundCipherKey};
 use aws_lc_rs::iv::FixedLength;
-use mixtape_core::cookies::{Browser, CookieMeta, KeyringIssue, SameSite};
+use mixtape_core::cookies::{Browser, CookieMeta, KeyringIssue, SameSite, SourceScheme};
 use mixtape_keystore::Secret;
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
@@ -303,6 +303,23 @@ fn flag(row: &Row, c: Option<usize>) -> bool {
     row.at(c).int().is_some_and(|v| v != 0)
 }
 
+const fn same_site_of(raw: Option<i64>) -> SameSite {
+    match raw {
+        Some(0) => SameSite::None,
+        Some(1) => SameSite::Lax,
+        Some(2) => SameSite::Strict,
+        _ => SameSite::Unspecified,
+    }
+}
+
+const fn source_scheme_of(raw: Option<i64>) -> SourceScheme {
+    match raw {
+        Some(1) => SourceScheme::NonSecure,
+        Some(2) => SourceScheme::Secure,
+        _ => SourceScheme::Unspecified,
+    }
+}
+
 /// Every cookie in the Chromium store at `path`. Partitioned cookies are left out, and
 /// so is a value that can't be decrypted (counted).
 ///
@@ -334,13 +351,14 @@ pub fn read_matching(
         c(&["encrypted_value"]),
         c(&["path"]),
     );
-    let (expires, has_expires, secure, http_only, same_site, top_frame) = (
+    let (expires, has_expires, secure, http_only, same_site, top_frame, source_scheme_col) = (
         c(&["expires_utc"]),
         c(&["has_expires", "is_persistent", "persistent"]),
         c(&["is_secure", "secure"]),
         c(&["is_httponly", "httponly"]),
         c(&["samesite"]),
         c(&["top_frame_site_key"]),
+        c(&["source_scheme"]),
     );
     // A Device Bound Session Credentials column, where a build keeps one.
     let bound: Vec<usize> = t
@@ -385,12 +403,6 @@ pub fn read_matching(
             out.undecryptable += 1;
             continue;
         };
-        let same_site = match row.at(same_site).int() {
-            Some(0) => SameSite::None,
-            Some(1) => SameSite::Lax,
-            Some(2) => SameSite::Strict,
-            _ => SameSite::Unspecified,
-        };
         let has_expires = has_expires.is_none_or(|_| flag(row, has_expires));
         let name_text = row.at(name).text().unwrap_or_default().to_owned();
         let meta = CookieMeta {
@@ -402,13 +414,14 @@ pub fn read_matching(
             host_only: !host_key.starts_with('.'),
             secure: flag(row, secure),
             http_only: flag(row, http_only),
-            same_site,
+            same_site: same_site_of(row.at(same_site).int()),
             expires: mixtape_core::cookies::chromium_expiry(
                 row.at(expires).int().unwrap_or(0),
                 has_expires,
             ),
             bound_hint: mixtape_core::cookies::may_be_device_bound(&domain, &name_text)
                 || bound.iter().any(|&i| flag(row, Some(i))),
+            source_scheme: source_scheme_of(row.at(source_scheme_col).int()),
         };
         match Cookie::new(meta, &plain) {
             Some(c) => out.cookies.push(c),
@@ -475,5 +488,49 @@ INSERT INTO cookies VALUES ('.private-bank.example', '', 'vault', '', X'76313100
         );
         assert!(!h.kinds.contains_key(&Kind::V11));
         assert_eq!(h.skipped, 1);
+        assert_eq!(
+            h.cookies[0].meta.source_scheme,
+            SourceScheme::Unspecified,
+            "tables without a source_scheme column default to Unspecified"
+        );
+    }
+
+    #[test]
+    fn reads_source_scheme_column_when_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("Cookies");
+        let sql = "\
+CREATE TABLE meta (key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);\n\
+INSERT INTO meta VALUES ('version', '24');\n\
+CREATE TABLE cookies (host_key TEXT, top_frame_site_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT, expires_utc INTEGER, has_expires INTEGER, is_secure INTEGER, is_httponly INTEGER, samesite INTEGER, source_scheme INTEGER);\n\
+INSERT INTO cookies VALUES ('.google.com', '', 'SID', 'v1', X'', '/', 13411699200000000, 1, 0, 0, -1, 2);\n\
+INSERT INTO cookies VALUES ('plain.example', '', 'http_id', 'v2', X'', '/', 13411699200000000, 1, 0, 0, -1, 1);\n\
+INSERT INTO cookies VALUES ('legacy.example', '', 'old', 'v3', X'', '/', 13411699200000000, 1, 0, 0, -1, 0);";
+        let Ok(out) = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(sql)
+            .output()
+        else {
+            return;
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut keys = Keys::fixed(Os::Linux, None, None);
+        let h = read(&db, &mut keys).unwrap();
+        assert_eq!(h.cookies.len(), 3);
+        let by_name = |n: &str| {
+            h.cookies
+                .iter()
+                .find(|c| c.meta.key.name == n)
+                .unwrap()
+                .meta
+                .source_scheme
+        };
+        assert_eq!(by_name("SID"), SourceScheme::Secure);
+        assert_eq!(by_name("http_id"), SourceScheme::NonSecure);
+        assert_eq!(by_name("old"), SourceScheme::Unspecified);
     }
 }

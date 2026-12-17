@@ -54,7 +54,7 @@ mxtp cookies launch                         # opens Chrome/Chromium/Brave/Edge o
 mxtp cookies launch --browser chromium --port 9300
 ```
 
-`mxtp cookies launch` (or **Open synced browser** in the Mixtape desktop app) starts an installed Chromium browser bound to `127.0.0.1` with a dedicated `--user-data-dir` under Mixtape's state folder (required by Chrome/Chromium 136+, which ignores `--remote-debugging-port` on the default profile) and injects kept cookies immediately. To save a custom default DevTools port in `client.toml`, you can run `mxtp cookies enable --sink --cdp-port 9300`.
+`mxtp cookies launch` (or **Open synced browser** in the Mixtape desktop app) starts an installed Chromium browser bound to `127.0.0.1` with a dedicated `--user-data-dir` under Mixtape's state folder (required by Chrome/Chromium 136+, which ignores `--remote-debugging-port` on the default profile) and injects kept cookies immediately. Fresh browser launches always run a full reconciliation so session cookies and anything lost while the browser was closed are restored right away. While the browser stays open, `mxtp` verifies injected cookies against Chrome's live cookie jar (metadata only — never reading values back) and automatically heals missing non-expired, non-device-bound cookies if Chrome drops them after a crash or clear. To save a custom default DevTools port in `client.toml`, you can run `mxtp cookies enable --sink --cdp-port 9300`.
 
 Before sending any cookie, `mxtp` checks that the browser listening on `127.0.0.1:<port>` runs as your own OS user. It never connects to any other address.
 
@@ -127,7 +127,8 @@ Whatever the policy says, the hub's own address and its sign-in cookie `__Host-m
 mxtp cookies status        # this machine's consent, its hub role, what was injected
 mxtp cookies discover      # list local browser domains read-only (zero decryption; supports --json)
 mxtp cookies doctor        # browsers found, whether they decrypt, the DevTools port
-mxtp cookies sync          # run one sync now
+mxtp cookies sync          # run one sync now (auto-heals missing live-jar cookies)
+mxtp cookies sync --force  # force a full sink reconciliation from the hub
 ```
 
 `mxtp cookies doctor` prints counts only, never a cookie's name or value. It shows this machine's consent, the hub's role for it, each browser profile found and how many of its cookies decrypt, and whether a browser answers on the DevTools port. See [Troubleshooting](/troubleshooting/#cookie-sync) for what its lines mean.
