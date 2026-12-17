@@ -24,6 +24,14 @@ signed update's `mcp.toml`.
 - `GET /mcp/{name}/tools`
 - `POST /mcp/{name}/probe`
 - `POST /mcp/{name}/try`
+- `GET /.well-known/oauth-protected-resource`
+- `GET /.well-known/oauth-protected-resource/mcp`
+- `GET /.well-known/oauth-authorization-server`
+- `POST /oauth/register`
+- `GET /oauth/authorize`
+- `POST /oauth/authorize`
+- `POST /oauth/token`
+- `POST /settings/connected-apps/{id}/revoke`
 
 ## Sub-features
 - **Tokens**: mxtp asks `POST /api/gateway/token` with its client token and gets an
@@ -85,7 +93,6 @@ Screenshots of Machines with a gateway line and the revoke tap, and of Settings'
 
 ## Gaps
 - Browser E2E journeys for `/mcp/approve/{id}` passkey approval resume, `/mcp/{name}/tools` Try tool, OAuth2 `/mcp/connect/{id}`, and Remote MCP OAuth 2.1 `/oauth/authorize` + Settings → Connected apps currently rely on Rust integration tests (`crates/mixtape-gateway/tests/suite/executor_features.rs`, `crates/mixtape-web/tests/suite/core_mcp.rs`, and `crates/mixtape-web/tests/suite/mcp_oauth.rs`) rather than Playwright specs.
-- `crates/mixtape-web/tests/suite/feature_map.rs` currently scans only `{src/lib.rs, src/admin_api.rs, src/artifacts/pages.rs, src/artifacts_api.rs}` and does not yet scan `src/mcp_oauth.rs` (the 8 OAuth 2.1 / Connected apps routes are therefore documented here in prose without backticked `METHOD /path` spans until `feature_map.rs` adds `src/mcp_oauth.rs`).
 
 ## Gotchas
 - The gateway serves nothing until an update is signed after `mcp.toml` gains a hub or

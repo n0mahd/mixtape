@@ -10,6 +10,8 @@
 //! `mixtape-fs/zip`, which `mixtape-client` disables).
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// serde and thiserror, plus what they pull in. Add a hashing crate here when one is
@@ -212,5 +214,94 @@ fn fs_does_not_depend_on_keystore() {
     assert!(
         !deps.contains("mixtape-keystore"),
         "mixtape-fs must not depend on mixtape-keystore (Secret<T> lives in mixtape-core)"
+    );
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("workspace root")
+}
+
+/// Strip a trailing `#` comment outside single- or double-quoted strings.
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Look up a simple `key = "value"` entry inside an exact `[section]` header.
+fn toml_section_value(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut current: Option<&str> = None;
+    for raw in text.lines() {
+        let line = strip_toml_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && !line.starts_with("[[") && line.ends_with(']') {
+            current = Some(line[1..line.len() - 1].trim());
+            continue;
+        }
+        if current == Some(section)
+            && let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == key
+        {
+            let val = rhs.trim();
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(val);
+            return Some(unquoted.to_owned());
+        }
+    }
+    None
+}
+
+#[test]
+fn root_release_profile_unwinds_and_forbids_unsafe() {
+    let root = workspace_root();
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+
+    // `mixtape_fs::change` rolls back via `catch_unwind`, `distribute/worker.rs` survives
+    // panicking `spawn_blocking` jobs, and axum isolates request tasks.
+    let panic_mode = toml_section_value(&manifest, "profile.release", "panic");
+    assert!(
+        panic_mode.as_deref().is_none_or(|v| v == "unwind"),
+        "root Cargo.toml [profile.release] must leave panic unset or set to \"unwind\" (got {panic_mode:?})"
+    );
+
+    let unsafe_code = toml_section_value(&manifest, "workspace.lints.rust", "unsafe_code");
+    assert_eq!(
+        unsafe_code.as_deref(),
+        Some("forbid"),
+        "root Cargo.toml [workspace.lints.rust] must keep unsafe_code = \"forbid\""
+    );
+
+    // `desktop/Cargo.toml` is a separate workspace (Tauri v2 template keeps `panic = "abort"`
+    // there because `desktop/` has no runtime `mixtape-fs` or `catch_unwind` use), but it must
+    // still forbid unsafe code.
+    let desktop =
+        fs::read_to_string(root.join("desktop/Cargo.toml")).expect("read desktop/Cargo.toml");
+    let desktop_unsafe = toml_section_value(&desktop, "lints.rust", "unsafe_code");
+    assert_eq!(
+        desktop_unsafe.as_deref(),
+        Some("forbid"),
+        "desktop/Cargo.toml [lints.rust] must keep unsafe_code = \"forbid\""
     );
 }

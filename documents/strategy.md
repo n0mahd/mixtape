@@ -175,12 +175,14 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   check and each request's task is isolated. Their size comes from LTO, one codegen unit,
   `opt-level = "s"` and stripping instead, with the scanner, signatures, TLS (`aws-lc-rs`,
   for post-quantum key exchange), JSON and compression kept at `opt-level = 3` (root
-  `Cargo.toml`). Convention; `readelf -S` on a release hub still shows
-  `.gcc_except_table`.
+  `Cargo.toml`). Enforced for root `Cargo.toml` by
+  `crates/mixtape-core/tests/suite/dependency_allowlist.rs`; `readelf -S` on a release hub
+  still shows `.gcc_except_table`.
 - The docs describe the code. `crates/mixtape-core/tests/suite/architecture_map.rs` checks the
   crate tables and every repo path the living docs name; `node docs/build.mjs --check`
   checks internal links, MCP tool and CLI noun coverage, and that `docs/public/` matches
-  `docs/content/` and `docs/assets/` (enforced in `.github/workflows/ci.yml`); the rest is
+  `docs/content/` and `docs/assets/` (enforced locally by `scripts/check.sh` and via manual
+  `workflow_dispatch` in `.github/workflows/ci.yml`); the rest is
   convention.
 
 - No secret is compressed beside text another site can make the page reflect (BREACH):
@@ -706,4 +708,5 @@ moves a crate, a boundary or an invariant, and update `docs/content/` (rebuildin
 `node docs/build.mjs`) and `crates/mixtape-client/assets/mixtape-skill/SKILL.md` in the
 same commit as any user- or agent-facing change.
 `cargo test -p mixtape-core` runs the map test, `node docs/build.mjs --check` verifies
-the public docs, and CI (`.github/workflows/ci.yml`) runs both on every push.
+the public docs, `scripts/check.sh` runs both locally, and `.github/workflows/ci.yml`
+remains available for manual `workflow_dispatch` runs.

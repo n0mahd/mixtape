@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 const LIVING_DOCS: &[&str] = &[
     "AGENTS.md",
     "README.md",
+    "REVIEW.md",
     "documents/architecture.md",
     "documents/strategy.md",
 ];
@@ -23,6 +24,8 @@ const ROOTS: &[&str] = &[
     "docs/",
     "documents/",
     ".github/",
+    ".githooks/",
+    "scripts/",
     "site/",
     "assets/",
     "e2e/",
