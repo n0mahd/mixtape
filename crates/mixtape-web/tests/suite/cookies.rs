@@ -780,13 +780,66 @@ mod client_end_to_end {
         s.write_all(&f).unwrap();
     }
 
-    /// A stand-in Chromium on a loopback port: every CDP call it gets is recorded.
+    fn cdp_reply(msg: &Value, jar: &mut Vec<Value>) -> Value {
+        match msg["method"].as_str() {
+            Some("Target.getTargets") => {
+                json!({ "targetInfos": [{ "targetId": "P", "type": "page" }] })
+            }
+            Some("Target.attachToTarget") => json!({ "sessionId": "S" }),
+            Some("Storage.getCookies") => json!({ "cookies": jar }),
+            Some("Storage.setCookies") => {
+                if let Some(cookies) = msg["params"]["cookies"].as_array() {
+                    for c in cookies {
+                        let name = c["name"].as_str().unwrap_or_default();
+                        let domain = c
+                            .get("domain")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                c.get("url")
+                                    .and_then(Value::as_str)
+                                    .and_then(|u| u.split("://").nth(1))
+                                    .and_then(|rest| rest.split('/').next())
+                            })
+                            .unwrap_or_default();
+                        let path = c["path"].as_str().unwrap_or("/");
+                        jar.retain(|e| {
+                            !(e["domain"] == domain && e["name"] == name && e["path"] == path)
+                        });
+                        jar.push(json!({
+                            "domain": domain,
+                            "name": name,
+                            "path": path,
+                        }));
+                    }
+                }
+                json!({})
+            }
+            Some("Network.deleteCookies") => {
+                let params = &msg["params"];
+                let name = params["name"].as_str().unwrap_or_default();
+                let domain = params.get("domain").and_then(Value::as_str);
+                let path = params.get("path").and_then(Value::as_str);
+                jar.retain(|e| {
+                    !(e["name"] == name
+                        && domain.is_none_or(|d| e["domain"] == d)
+                        && path.is_none_or(|p| e["path"] == p))
+                });
+                json!({})
+            }
+            _ => json!({}),
+        }
+    }
+
+    /// A stand-in Chromium on a loopback port: every CDP call it gets is recorded, and an
+    /// in-memory cookie jar backs `Storage.setCookies`, `Storage.getCookies`, and
+    /// `Network.deleteCookies` across connections.
     fn browser() -> (u16, Arc<Mutex<Vec<Value>>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&calls);
         std::thread::spawn(move || {
+            let mut jar: Vec<Value> = Vec::new();
             for conn in l.incoming() {
                 let Ok(mut s) = conn else { return };
                 let mut r = BufReader::new(s.try_clone().unwrap());
@@ -823,13 +876,7 @@ mod client_end_to_end {
                     }
                     let msg: Value = serde_json::from_slice(&p).unwrap();
                     seen.lock().unwrap().push(msg.clone());
-                    let result = match msg["method"].as_str() {
-                        Some("Target.getTargets") => {
-                            json!({ "targetInfos": [{ "targetId": "P", "type": "page" }] })
-                        }
-                        Some("Target.attachToTarget") => json!({ "sessionId": "S" }),
-                        _ => json!({}),
-                    };
+                    let result = cdp_reply(&msg, &mut jar);
                     frame_out(
                         &mut s,
                         json!({ "id": msg["id"], "result": result })
