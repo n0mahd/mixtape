@@ -1,0 +1,13 @@
+# Gate and high-risk paths owned by the maintainer.
+/.github/ @n0mahd
+/scripts/check.sh @n0mahd
+/REVIEW.md @n0mahd
+/.githooks/ @n0mahd
+/.claude/settings.json @n0mahd
+/Cargo.toml @n0mahd
+/deny.toml @n0mahd
+/crates/mixtape-core/tests/suite/ @n0mahd
+/crates/mixtape-gateway/tests/suite/expose_sites.rs @n0mahd
+/crates/mixtape-web/tests/suite/feature_map.rs @n0mahd
+/crates/mixtape-web/src/auth.rs @n0mahd
+/crates/mixtape-verify/ @n0mahd

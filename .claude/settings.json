@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(/.env)",
+      "Read(/.env.*)",
+      "Read(**.pem)",
+      "Read(**.key)",
+      "Read(/hub.toml)",
+      "Read(/ios/Config/Local.xcconfig)",
+      "Bash(git * --hard*)",
+      "Bash(git checkout -- *)",
+      "Bash(git clean *)",
+      "Bash(git stash drop *)",
+      "Bash(git restore *)"
+    ]
+  }
+}

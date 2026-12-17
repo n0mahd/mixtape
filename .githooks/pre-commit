@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Opt-in local pre-commit guardrail for Mixtape (enable with:
+#   git config core.hooksPath .githooks
+# ). Blocks sensitive files, accidental secret additions, and non-noreply emails
+# when committing as n0mahd.
+
+set -euo pipefail
+
+errors=0
+
+fail() {
+  echo "pre-commit: $1" >&2
+  errors=$((errors + 1))
+}
+
+# 1. Guard n0mahd identity against accidental real-email commits (does not block
+# outside contributors using their own user.name).
+default_name="$(git config --get user.name 2>/dev/null || true)"
+default_email="$(git config --get user.email 2>/dev/null || true)"
+
+check_identity() {
+  local role="$1"
+  local name="$2"
+  local email="$3"
+  if [ "$name" = "n0mahd" ]; then
+    case "$email" in
+      *@users.noreply.github.com) ;;
+      *)
+        fail "$role name is 'n0mahd' but email '$email' does not end with @users.noreply.github.com"
+        ;;
+    esac
+  fi
+}
+
+check_identity "author" "${GIT_AUTHOR_NAME:-$default_name}" "${GIT_AUTHOR_EMAIL:-$default_email}"
+check_identity "committer" "${GIT_COMMITTER_NAME:-$default_name}" "${GIT_COMMITTER_EMAIL:-$default_email}"
+
+# 2. Block staging local-only workspace state or secret files.
+while IFS= read -r -d '' path; do
+  case "$path" in
+    .t3-project|.t3-project/*|*/.t3-project/*)
+      fail "refusing to commit local workspace path: $path"
+      ;;
+    .env|.env.*|*/.env|*/.env.*)
+      fail "refusing to commit env file: $path"
+      ;;
+    *.pem|*.key)
+      fail "refusing to commit key/certificate file: $path"
+      ;;
+    hub.toml|ios/Config/Local.xcconfig)
+      fail "refusing to commit local secret/config file: $path"
+      ;;
+  esac
+done < <(git diff --cached --name-only -z --diff-filter=ACMR)
+
+# 3. Scan added lines in staged diffs for private keys and high-confidence
+# secret token prefixes (excluding this hook file itself).
+secret_regex='(BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,})'
+# Allow clearly synthetic test fixtures already used across the test suite.
+fixture_regex='(pre-commit:allow-secret|000000000000|0123456789|1234567890|abcdefghij|AKIAIOSFODNN7EXAMPLE|ghp_VERIFY|ghp_x{20,})'
+
+current_file=""
+while IFS= read -r line; do
+  case "$line" in
+    "+++ b/"*)
+      current_file="${line#+++ b/}"
+      ;;
+    "+"*)
+      case "$line" in
+        "+++"*) continue ;;
+      esac
+      added="${line#+}"
+      if printf '%s\n' "$added" | grep -Eq "$secret_regex"; then
+        if printf '%s\n' "$added" | grep -Eq "$fixture_regex"; then
+          continue
+        fi
+        fail "possible secret or private key added in $current_file (never commit real secrets; if this is a synthetic test fixture, mark the line with 'pre-commit:allow-secret')"
+      fi
+      ;;
+  esac
+done < <(git -c core.quotePath=false diff --cached -U0 --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ --diff-filter=ACMR -- . ':!.githooks/pre-commit')
+
+if [ "$errors" -gt 0 ]; then
+  echo "pre-commit: blocked commit ($errors issue(s) found)." >&2
+  exit 1
+fi

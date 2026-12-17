@@ -119,8 +119,8 @@ Build, Cursor, Gemini CLI, Copilot CLI and Kiro. T3 Code and Herdr are hosts tha
 query the store directly instead of going through use cases.
 
 ## Rules to keep
-- `mixtape-core` and `mixtape-harness` do no I/O. The first is enforced by the allowlist
-  test; the second is convention (debt register).
+- `mixtape-core` and `mixtape-harness` do no I/O. Both are enforced by
+  `crates/mixtape-core/tests/suite/dependency_allowlist.rs`.
 - Production code runs `git` only through `mixtape-git`.
 - Only `mixtape-hub` and `mxtp` read configuration and the environment. The desktop
   app (`desktop/`) reads mxtp's files read-only and never its token.
@@ -510,8 +510,9 @@ Machines without a built-in passkey sign with a phone (hybrid QR) or a hardware 
 Enrol at least two authenticators.
 
 ## Supply chain
-Built: a committed `Cargo.lock`, a pinned toolchain (`rust-toolchain.toml`), CI
-(`.github/workflows/ci.yml`) that runs fmt, clippy and the tests on every push on x86_64
+Built: a committed `Cargo.lock`, a pinned toolchain (`rust-toolchain.toml`), a local CI gate
+(`scripts/check.sh`) plus manual `workflow_dispatch` CI workflows
+(`.github/workflows/ci.yml`) covering fmt, clippy and the tests on x86_64
 and arm64 Linux, the Mac crates' tests on Apple Silicon macOS, and the desktop journeys in
 two shards (`.github/workflows/nightly.yml` adds phone width, perf and real VMs), and a
 release workflow (`.github/workflows/release.yml`) that builds static Linux musl and macOS
@@ -550,7 +551,7 @@ signatures/attestations automatically in the installers.
 | Tampering in transit, at the hub's file server or at GitHub | Signature and tree-hash checks in mxtp; packs from the hub are unpacked with `--strict` in an isolated staging repo and checked against the signed tree hash and tree safety limits before moving into the live copy. |
 | Cookie values (decision 0110, amended) | Source capture needs both the hub's role and the machine's own local consent (`[cookies] source = true`); receiving as a sink is hub-controlled while Cookie Sync is enabled and injects only into Mixtape's dedicated UID-checked CDP browser; in Allowlist mode, non-allowlisted domains and counts never leave a source or enter hub state (and empty allowlists skip opening browser DBs); the hub's host and `__Host-mixtape` are hard-blocked; values are `Secret`s, sealed per domain in the vault, read only in the `.expose()` sites the test lists, and `/api/cookies/sync` is never compressed or stored. Not solved: a taken-over hub holds live sessions for every kept domain until the owner signs out there. |
 | A hostile artifact (decision 0111) | The hub's preview runs it in an opaque origin (`sandbox` without `allow-same-origin`) behind a fetch-metadata gate; the public listener holds none of the hub's routes and no cookie; share passwords unlock a signed path grant, not a cookie; an agent's publish to what others see lands in preview. Residual: previews share the hub's origin by URL, and siblings under one wildcard base can toss cookies at each other. |
-| Supply chain | Locked dependencies, pinned toolchain, CI with pinned actions, cargo-deny on every push, and release builds with `SHA256SUMS` and tag-only GitHub build-provenance attestations. Planned: a separate owner signing key checked by the installers. |
+| Supply chain | Locked dependencies, pinned toolchain, local `scripts/check.sh` + manual `workflow_dispatch` CI with pinned actions, cargo-deny (`scripts/check.sh --full` / `ci.yml`), and release builds with `SHA256SUMS` and tag-only GitHub build-provenance attestations. Planned: a separate owner signing key checked by the installers. |
 
 ## Verification
 `e2e/` (Playwright, dev-only) runs the real hub and mxtp in throwaway worlds and drives
