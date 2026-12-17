@@ -245,22 +245,45 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
-/// Look up a simple `key = "value"` entry inside an exact `[section]` header.
+fn normalize_dotted(path: &str) -> String {
+    path.split('.').map(str::trim).collect::<Vec<_>>().join(".")
+}
+
+/// Look up a simple `key = "value"` entry by exact `[section]` header or dotted key path.
+/// Resets table scope on `[[...]]` array-of-tables headers so subsequent array entries are
+/// never attributed to the preceding `[section]`.
 fn toml_section_value(text: &str, section: &str, key: &str) -> Option<String> {
-    let mut current: Option<&str> = None;
+    enum Scope {
+        Root,
+        Table(String),
+        ArrayOfTables,
+    }
+
+    let target = format!("{}.{key}", normalize_dotted(section));
+    let mut scope = Scope::Root;
     for raw in text.lines() {
         let line = strip_toml_comment(raw).trim();
         if line.is_empty() {
             continue;
         }
-        if line.starts_with('[') && !line.starts_with("[[") && line.ends_with(']') {
-            current = Some(line[1..line.len() - 1].trim());
+        if line.starts_with("[[") && line.ends_with("]]") {
+            scope = Scope::ArrayOfTables;
             continue;
         }
-        if current == Some(section)
-            && let Some((lhs, rhs)) = line.split_once('=')
-            && lhs.trim() == key
-        {
+        if line.starts_with('[') && line.ends_with(']') {
+            scope = Scope::Table(normalize_dotted(&line[1..line.len() - 1]));
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let lhs_path = normalize_dotted(lhs);
+        let full_path = match &scope {
+            Scope::Root => lhs_path,
+            Scope::Table(sec) => format!("{sec}.{lhs_path}"),
+            Scope::ArrayOfTables => continue,
+        };
+        if full_path == target {
             let val = rhs.trim();
             let unquoted = val
                 .strip_prefix('"')
@@ -271,6 +294,46 @@ fn toml_section_value(text: &str, section: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[test]
+fn toml_section_value_handles_array_tables_and_dotted_keys() {
+    let after_array = "\
+[profile.release]
+opt-level = \"s\"
+
+[[bin]]
+name = \"mxtp\"
+panic = \"abort\"
+";
+    assert_eq!(
+        toml_section_value(after_array, "profile.release", "panic"),
+        None
+    );
+
+    let top_level_dotted = "profile.release.panic = \"abort\"\n";
+    assert_eq!(
+        toml_section_value(top_level_dotted, "profile.release", "panic").as_deref(),
+        Some("abort")
+    );
+
+    let nested_dotted = "\
+[profile]
+release.panic = \"abort\"
+";
+    assert_eq!(
+        toml_section_value(nested_dotted, "profile.release", "panic").as_deref(),
+        Some("abort")
+    );
+
+    let explicit_section = "\
+[profile.release]
+panic = \"unwind\"
+";
+    assert_eq!(
+        toml_section_value(explicit_section, "profile.release", "panic").as_deref(),
+        Some("unwind")
+    );
 }
 
 #[test]

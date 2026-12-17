@@ -87,6 +87,11 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 repo_root="$(cd "$script_dir/.." && pwd)"
 cd "$repo_root"
 
+tmp_runtime="$(mktemp -d "${TMPDIR:-/tmp}/mixtape-check-runtime.XXXXXX")"
+chmod 700 "$tmp_runtime"
+trap 'rm -rf "$tmp_runtime"' EXIT
+export XDG_RUNTIME_DIR="$tmp_runtime"
+
 check_names=()
 check_statuses=()
 check_durations=()
@@ -142,7 +147,18 @@ case "$mode" in
   --touched)
     run_check "fmt" cargo fmt --all --check
     run_check "docs" node docs/build.mjs --check
-    run_check "test-core" cargo test -p mixtape-core --locked
+    core_in_touched=0
+    if [ "${#touched_crates[@]}" -gt 0 ]; then
+      for crate in "${touched_crates[@]}"; do
+        if [ "$crate" = "mixtape-core" ]; then
+          core_in_touched=1
+          break
+        fi
+      done
+    fi
+    if [ "$core_in_touched" -eq 0 ]; then
+      run_check "test-core" cargo test -p mixtape-core --locked
+    fi
     if [ "${#touched_crates[@]}" -gt 0 ]; then
       pkg_args=()
       for crate in "${touched_crates[@]}"; do
@@ -167,7 +183,7 @@ case "$mode" in
     fi
     run_check "test-doc" cargo test --doc --workspace --locked
     if cargo deny --version >/dev/null 2>&1; then
-      run_check "deny" cargo deny check --all-features --locked
+      run_check "deny" cargo deny --all-features --locked check
     else
       skip_check "deny" "cargo-deny not installed"
     fi
