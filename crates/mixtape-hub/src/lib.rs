@@ -734,6 +734,70 @@ fn announce_startup_auth(
     }
 }
 
+/// Maximum time graceful HTTP shutdown waits for active keep-alive or in-flight
+/// connections to drain after shutdown/restart is signaled so a stalled socket can never
+/// hang in-place `exec_updated_binary` indefinitely.
+const SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Drives `server` until it exits on its own or until `shutdown_started` becomes `true`,
+/// allowing at most `drain_timeout` for in-flight/keep-alive connections to close once
+/// shutdown begins.
+async fn drive_with_bounded_drain<F>(
+    server: F,
+    mut shutdown_started: tokio::sync::watch::Receiver<bool>,
+    drain_timeout: std::time::Duration,
+) -> std::io::Result<()>
+where
+    F: std::future::IntoFuture<Output = std::io::Result<()>>,
+{
+    let server = server.into_future();
+    tokio::pin!(server);
+    let stopped = tokio::select! {
+        res = &mut server => return res,
+        () = async {
+            let _ = shutdown_started.wait_for(|v| *v).await;
+        } => true,
+    };
+    if stopped {
+        if let Ok(res) = tokio::time::timeout(drain_timeout, &mut server).await {
+            return res;
+        }
+        tracing::warn!(
+            "graceful shutdown drain timed out after {}s; proceeding with shutdown",
+            drain_timeout.as_secs()
+        );
+    }
+    Ok(())
+}
+
+async fn serve_tailscale(
+    home: &Path,
+    state: AppState,
+    allowed_logins: Vec<String>,
+    socket: Option<&str>,
+    serve_uid: u32,
+    restart_rx: tokio::sync::watch::Receiver<Option<PathBuf>>,
+) {
+    let events = state.clone();
+    let serve = Serve::new(serve_uid);
+    let app = mixtape_web::router(state, Access::new(allowed_logins, serve));
+    let listener = bind_socket(home, socket, serve.uid());
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut srv_rx = stop_rx.clone();
+    let stop_task = tokio::spawn(async move {
+        shutdown_signal(events, restart_rx).await;
+        let _ = stop_tx.send(true);
+    });
+    let srv = axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
+        .with_graceful_shutdown(async move {
+            let _ = srv_rx.wait_for(|v| *v).await;
+        });
+    drive_with_bounded_drain(srv, stop_rx, SHUTDOWN_DRAIN_TIMEOUT)
+        .await
+        .unwrap_or_else(|e| fail(e));
+    stop_task.abort();
+}
+
 async fn serve_passkey(
     home: &Path,
     state: AppState,
@@ -778,6 +842,7 @@ async fn serve_passkey(
         let _ = stop_tx.send(true);
     });
 
+    let drain_rx = stop_rx.clone();
     match (tcp_listener, unix_listener) {
         (Some(tcp_l), Some(unix_l)) => {
             let mut rx_tcp = stop_rx.clone();
@@ -788,23 +853,32 @@ async fn serve_passkey(
             let unix_srv = axum::serve(unix_l, app).with_graceful_shutdown(async move {
                 let _ = rx_unix.wait_for(|v| *v).await;
             });
-            tokio::try_join!(tcp_srv, unix_srv).unwrap_or_else(|e| fail(e));
+            drive_with_bounded_drain(
+                async move {
+                    tokio::try_join!(tcp_srv, unix_srv)?;
+                    Ok(())
+                },
+                drain_rx,
+                SHUTDOWN_DRAIN_TIMEOUT,
+            )
+            .await
+            .unwrap_or_else(|e| fail(e));
         }
         (Some(tcp_l), None) => {
             let mut rx = stop_rx;
-            axum::serve(tcp_l, app)
-                .with_graceful_shutdown(async move {
-                    let _ = rx.wait_for(|v| *v).await;
-                })
+            let tcp_srv = axum::serve(tcp_l, app).with_graceful_shutdown(async move {
+                let _ = rx.wait_for(|v| *v).await;
+            });
+            drive_with_bounded_drain(tcp_srv, drain_rx, SHUTDOWN_DRAIN_TIMEOUT)
                 .await
                 .unwrap_or_else(|e| fail(e));
         }
         (None, Some(unix_l)) => {
             let mut rx = stop_rx;
-            axum::serve(unix_l, app)
-                .with_graceful_shutdown(async move {
-                    let _ = rx.wait_for(|v| *v).await;
-                })
+            let unix_srv = axum::serve(unix_l, app).with_graceful_shutdown(async move {
+                let _ = rx.wait_for(|v| *v).await;
+            });
+            drive_with_bounded_drain(unix_srv, drain_rx, SHUTDOWN_DRAIN_TIMEOUT)
                 .await
                 .unwrap_or_else(|e| fail(e));
         }
@@ -895,14 +969,15 @@ async fn run_async(home: &Path) -> Option<PathBuf> {
 
     match listen_plan {
         ListenPlan::TailscaleSocket { serve_uid } => {
-            let events = state.clone();
-            let serve = Serve::new(serve_uid);
-            let app = mixtape_web::router(state, Access::new(config.allowed_logins, serve));
-            let listener = bind_socket(home, config.socket.as_deref(), serve.uid());
-            axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
-                .with_graceful_shutdown(shutdown_signal(events, restart_rx.clone()))
-                .await
-                .unwrap_or_else(|e| fail(e));
+            serve_tailscale(
+                home,
+                state,
+                config.allowed_logins,
+                config.socket.as_deref(),
+                serve_uid,
+                restart_rx.clone(),
+            )
+            .await;
         }
         ListenPlan::Passkey { tcp, socket } => {
             serve_passkey(
@@ -1611,5 +1686,49 @@ mod tests {
         let link_state = tmp.path().join("link-state");
         symlink(&state, &link_state).unwrap();
         assert!(!client_is_active(&link_state, "c1"));
+    }
+
+    #[tokio::test]
+    async fn drive_with_bounded_drain_does_not_hang_on_stalled_connection() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/hang",
+            axum::routing::get(|| async {
+                std::future::pending::<()>().await;
+                "never"
+            }),
+        );
+
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let mut srv_rx = stop_rx.clone();
+        let srv = axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = srv_rx.wait_for(|v| *v).await;
+        });
+
+        let server_task = tokio::spawn(drive_with_bounded_drain(
+            srv,
+            stop_rx,
+            std::time::Duration::from_millis(150),
+        ));
+
+        // Open a connection and start an in-flight request that never completes.
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /hang HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // Signal graceful shutdown; drain must finish within the bounded timeout instead of hanging.
+        let _ = stop_tx.send(true);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), server_task)
+            .await
+            .expect("bounded drain must finish instead of hanging")
+            .unwrap();
+        assert!(res.is_ok(), "unexpected server error: {res:?}");
+        drop(stream);
     }
 }

@@ -621,12 +621,40 @@ impl Drop for TempDirGuard {
     }
 }
 
-struct ApplyingGuard<'a>(&'a AtomicBool);
+struct ApplyingGuard<'a> {
+    flag: &'a AtomicBool,
+    disarmed: bool,
+}
+
+impl<'a> ApplyingGuard<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        Self {
+            flag,
+            disarmed: false,
+        }
+    }
+
+    /// Keeps `applying` latched as `true` on drop (used once an in-place restart has been
+    /// committed so no concurrent `apply_update` or `check_latest` can run during the flush
+    /// and shutdown window).
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
 
 impl Drop for ApplyingGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        if !self.disarmed {
+            self.flag.store(false, Ordering::SeqCst);
+        }
     }
+}
+
+const fn is_apply_or_restart_state(state: HubUpdateState) -> bool {
+    matches!(
+        state,
+        HubUpdateState::Downloading | HubUpdateState::Applying | HubUpdateState::Restarting
+    )
 }
 
 fn now_unix() -> u64 {
@@ -845,20 +873,35 @@ async fn download_binary_verified(
 
 /// Probes `<staged> --version` with a bounded timeout before replacing anything.
 async fn probe_staged_binary(staged: &Path) -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new(staged);
-    cmd.arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| {
-            "Downloaded binary timed out during --version check; nothing was replaced.".to_owned()
-        })?
-        .map_err(|e| {
-            format!("Downloaded binary couldn't run --version ({e}); nothing was replaced.")
-        })?;
+    let mut attempts = 0_u8;
+    let out = loop {
+        let mut cmd = tokio::process::Command::new(staged);
+        cmd.arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        match tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await {
+            Ok(Ok(out)) => break out,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
+                // On Linux, a concurrent fork() in another thread can momentarily inherit
+                // the writable staging fd before its execve() closes O_CLOEXEC fds (ETXTBSY).
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Ok(Err(e)) => {
+                return Err(format!(
+                    "Downloaded binary couldn't run --version ({e}); nothing was replaced."
+                ));
+            }
+            Err(_) => {
+                return Err(
+                    "Downloaded binary timed out during --version check; nothing was replaced."
+                        .to_owned(),
+                );
+            }
+        }
+    };
     if !out.status.success() {
         return Err(format!(
             "Downloaded binary failed --version (exit {}); nothing was replaced.",
@@ -869,9 +912,10 @@ async fn probe_staged_binary(staged: &Path) -> Result<String, String> {
         "Downloaded binary returned non-UTF-8 --version output; nothing was replaced.".to_owned()
     })?;
     let trimmed = stdout.trim();
-    if trimmed.is_empty() {
+    if !trimmed.starts_with("mxtp ") {
         return Err(
-            "Downloaded binary returned empty --version output; nothing was replaced.".to_owned(),
+            "Downloaded binary returned unexpected --version output; nothing was replaced."
+                .to_owned(),
         );
     }
     Ok(trimmed.to_owned())
@@ -1121,6 +1165,13 @@ impl HubUpdater {
         st.hub_managed_reason = swap.managed_reason();
     }
 
+    fn has_restart_sender(&self) -> bool {
+        self.restart_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
     /// Checks for a newer Mixtape release.
     ///
     /// When `quiet` is `true` (background timer), a transient network failure is logged
@@ -1128,16 +1179,24 @@ impl HubUpdater {
     /// available version is discovered, bumps `ui_events` so open tabs display the update
     /// button immediately without reloading.
     pub async fn check_latest(&self, quiet: bool) -> HubUpdateStatus {
-        if self.applying.load(Ordering::SeqCst) {
-            return self.status();
-        }
         let prev = self.status();
+        if self.applying.load(Ordering::SeqCst) || is_apply_or_restart_state(prev.state) {
+            return prev;
+        }
         if !quiet {
-            self.update_status(|st| {
+            let mut skipped = false;
+            let st = self.update_status(|st| {
+                if self.applying.load(Ordering::SeqCst) || is_apply_or_restart_state(st.state) {
+                    skipped = true;
+                    return;
+                }
                 self.refresh_capabilities(st);
                 st.state = HubUpdateState::Checking;
                 st.error = None;
             });
+            if skipped {
+                return st;
+            }
         }
 
         let resolved = match &self.source {
@@ -1160,14 +1219,19 @@ impl HubUpdater {
                 let became_available = newer
                     && (prev.state != HubUpdateState::Available
                         || prev.latest_version.as_deref() != Some(rel.version.as_str()));
+                let mut updated = false;
                 let st = self.update_status(|st| {
+                    if self.applying.load(Ordering::SeqCst) || is_apply_or_restart_state(st.state) {
+                        return;
+                    }
                     self.refresh_capabilities(st);
                     st.state = next_state;
-                    st.latest_version = Some(rel.version);
+                    st.latest_version = Some(rel.version.clone());
                     st.checked_at_unix = Some(checked_at);
                     st.error = None;
+                    updated = true;
                 });
-                if became_available {
+                if updated && became_available {
                     self.ui_events.bump();
                 }
                 st
@@ -1175,15 +1239,23 @@ impl HubUpdater {
             Err(err) => {
                 if quiet {
                     tracing::debug!("background hub update check failed: {err}");
-                    if prev.state == HubUpdateState::Available {
-                        return prev;
-                    }
                     self.update_status(|st| {
+                        if self.applying.load(Ordering::SeqCst)
+                            || is_apply_or_restart_state(st.state)
+                            || st.state == HubUpdateState::Available
+                        {
+                            return;
+                        }
                         self.refresh_capabilities(st);
                         st.checked_at_unix = Some(checked_at);
                     })
                 } else {
                     self.update_status(|st| {
+                        if self.applying.load(Ordering::SeqCst)
+                            || is_apply_or_restart_state(st.state)
+                        {
+                            return;
+                        }
                         self.refresh_capabilities(st);
                         st.state = HubUpdateState::Error;
                         st.checked_at_unix = Some(checked_at);
@@ -1211,11 +1283,14 @@ impl HubUpdater {
                 "An update is already in progress.".to_owned(),
             ));
         }
-        let _guard = ApplyingGuard(&self.applying);
+        let mut guard = ApplyingGuard::new(&self.applying);
 
         let result = self.run_apply_inner().await;
         match result {
             Ok(outcome) => {
+                if outcome.restarting {
+                    guard.disarm();
+                }
                 self.ui_events.bump();
                 Ok(outcome)
             }
@@ -1308,19 +1383,23 @@ impl HubUpdater {
                 resolved.tag
             ));
         };
-        if let Some(cur_ver) = parse_semver(&self.current_version) {
-            if cand_ver < cur_ver {
-                return Err(format!(
-                    "Release v{} is older than this hub (v{}); refusing to downgrade.",
-                    resolved.version, self.current_version
-                ));
-            }
-            if cand_ver == cur_ver {
-                return Err(format!(
-                    "Mixtape Hub is already on v{}.",
-                    self.current_version
-                ));
-            }
+        let Some(cur_ver) = parse_semver(&self.current_version) else {
+            return Err(format!(
+                "Current hub version {:?} isn't a valid semantic version; refusing to apply update.",
+                self.current_version
+            ));
+        };
+        if cand_ver < cur_ver {
+            return Err(format!(
+                "Release v{} is older than this hub (v{}); refusing to downgrade.",
+                resolved.version, self.current_version
+            ));
+        }
+        if cand_ver == cur_ver {
+            return Err(format!(
+                "Mixtape Hub is already on v{}.",
+                self.current_version
+            ));
         }
 
         let dist_dir = ensure_dist_dir(state_dir)?;
@@ -1352,13 +1431,19 @@ impl HubUpdater {
             staged_targets.push((*target).to_owned());
         }
 
-        let exec_path = if let Some((ref host_path, ref host_sha)) = host_staged {
+        let installed_exe = if let Some((ref host_path, ref host_sha)) = host_staged {
             install_hub_binary(&swap_mode, host_path, host_sha)?
         } else {
             None
         };
-        let restarting = exec_path.is_some();
-        let hub_managed_reason = swap_mode.managed_reason();
+        let installed = installed_exe.is_some();
+        let restarting = installed && self.has_restart_sender();
+        let exec_path = if restarting { installed_exe } else { None };
+        let hub_managed_reason = swap_mode.managed_reason().or_else(|| {
+            (installed && !restarting).then(|| {
+                "Updated Hub binary was installed on disk, but automatic restart isn't configured; restart Mixtape Hub to switch versions.".to_owned()
+            })
+        });
 
         self.update_status(|st| {
             st.state = if restarting {
@@ -1573,7 +1658,9 @@ pub(crate) async fn post_apply(
     match s.hub_updater.apply_update().await {
         Ok(outcome) => {
             let builds_waiting = builds_waiting_count(&s).await;
-            if let Some(exec_path) = outcome.exec_path {
+            if outcome.restarting
+                && let Some(exec_path) = outcome.exec_path
+            {
                 s.hub_updater.schedule_restart(exec_path);
             }
             Ok(Json(ApplyResponse {
@@ -1907,6 +1994,8 @@ mod tests {
             ReleaseSource::parse_override(&base, true).unwrap(),
             ui_events.clone(),
         );
+        let (restart_tx, _restart_rx) = tokio::sync::watch::channel(None::<PathBuf>);
+        updater.set_restart_sender(restart_tx);
 
         // Background check transitions to Available and bumps ui_events.
         let checked = updater.check_latest(true).await;
@@ -2070,6 +2159,8 @@ mod tests {
             ReleaseSource::parse_override(&base, true).unwrap(),
             UiEvents::new(),
         );
+        let (restart_tx, _restart_rx) = tokio::sync::watch::channel(None::<PathBuf>);
+        updater.set_restart_sender(restart_tx);
 
         let outcome = updater.apply_update().await.unwrap();
         assert!(outcome.restarting);
@@ -2082,6 +2173,294 @@ mod tests {
             PathBuf::from("versions/aaaaaaaaaaaaaaaa/mxtp")
         );
         assert_eq!(fs::read(&current_link).unwrap(), new_bin);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn restarting_latches_applying_and_unwired_restart_sender_does_not_wedge() {
+        let host = this_target().unwrap();
+        let new_bin = make_script("echo 'mxtp 0.1.5'");
+        let sums = format!("{}  mxtp-{host}\n", sha256_hex(&new_bin));
+
+        let new_clone = new_bin.clone();
+        let app = Router::new()
+            .route(
+                "/releases/latest",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/releases/tag/v0.1.5")],
+                    )
+                }),
+            )
+            .route(
+                "/releases/download/v0.1.5/SHA256SUMS",
+                get(move || {
+                    let s = sums.clone();
+                    async move { s }
+                }),
+            )
+            .route(
+                &format!("/releases/download/v0.1.5/mxtp-{host}"),
+                get(move || {
+                    let b = new_clone.clone();
+                    async move { b }
+                }),
+            );
+        let (base, server) = spawn_mock_server(app).await;
+
+        // Case 1: With `restart_tx` wired, `apply_update` transitions to `Restarting` and
+        // latches `applying == true` so a second `apply_update` returns `ApplyError::Busy`.
+        let tmp1 = tempfile::tempdir().unwrap();
+        let state1 = tmp1.path().join("state");
+        fs::create_dir_all(&state1).unwrap();
+        let exe1 = tmp1.path().join("mxtp");
+        fs::write(&exe1, make_script("echo 'mxtp 0.1.4'")).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&exe1, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wired = HubUpdater::for_testing(
+            "0.1.4",
+            Some(host),
+            Some(state1),
+            Some(exe1),
+            ReleaseSource::parse_override(&base, true).unwrap(),
+            UiEvents::new(),
+        );
+        let (tx, _rx) = tokio::sync::watch::channel(None::<PathBuf>);
+        wired.set_restart_sender(tx);
+
+        let outcome = wired.apply_update().await.unwrap();
+        assert!(outcome.restarting);
+        assert_eq!(wired.status().state, HubUpdateState::Restarting);
+        assert!(matches!(
+            wired.apply_update().await,
+            Err(ApplyError::Busy(_))
+        ));
+
+        // Case 2: Without `restart_tx` wired, `outcome.restarting` is `false`, `exec_path` is
+        // `None`, and `applying` is NOT permanently wedged.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let state2 = tmp2.path().join("state");
+        fs::create_dir_all(&state2).unwrap();
+        let exe2 = tmp2.path().join("mxtp");
+        fs::write(&exe2, make_script("echo 'mxtp 0.1.4'")).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&exe2, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let unwired = HubUpdater::for_testing(
+            "0.1.4",
+            Some(host),
+            Some(state2),
+            Some(exe2),
+            ReleaseSource::parse_override(&base, true).unwrap(),
+            UiEvents::new(),
+        );
+        let outcome2 = unwired.apply_update().await.unwrap();
+        assert!(!outcome2.restarting);
+        assert!(outcome2.exec_path.is_none());
+        assert!(outcome2.hub_managed_reason.is_some());
+        assert_ne!(unwired.status().state, HubUpdateState::Restarting);
+        // Not wedged: a second call proceeds instead of returning Busy.
+        assert!(unwired.apply_update().await.is_ok());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn in_flight_check_latest_does_not_clobber_restarting_state_on_success_or_error() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Notify;
+
+        let host = this_target().unwrap();
+        let new_bin = make_script("echo 'mxtp 0.1.5'");
+        let sums = format!("{}  mxtp-{host}\n", sha256_hex(&new_bin));
+
+        let check_entered = Arc::new(Notify::new());
+        let check_release = Arc::new(Notify::new());
+        let err_entered = Arc::new(Notify::new());
+        let err_release = Arc::new(Notify::new());
+        let req_count = Arc::new(AtomicUsize::new(0));
+
+        let ce = Arc::clone(&check_entered);
+        let cr = Arc::clone(&check_release);
+        let ee = Arc::clone(&err_entered);
+        let er = Arc::clone(&err_release);
+        let rc = Arc::clone(&req_count);
+        let new_clone = new_bin.clone();
+        let app = Router::new()
+            .route(
+                "/releases/latest",
+                get(move || {
+                    let ce = Arc::clone(&ce);
+                    let cr = Arc::clone(&cr);
+                    let ee = Arc::clone(&ee);
+                    let er = Arc::clone(&er);
+                    let n = rc.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n == 0 {
+                            // First check_latest: pause in-flight until apply finishes, then succeed.
+                            ce.notify_one();
+                            cr.notified().await;
+                            (
+                                StatusCode::FOUND,
+                                [(header::LOCATION, "/releases/tag/v0.1.5")],
+                            )
+                        } else if n == 1 {
+                            // Second check_latest: pause in-flight until apply finishes, then fail.
+                            ee.notify_one();
+                            er.notified().await;
+                            (StatusCode::INTERNAL_SERVER_ERROR, [(header::LOCATION, "")])
+                        } else {
+                            // apply_update's own resolve succeeds immediately.
+                            (
+                                StatusCode::FOUND,
+                                [(header::LOCATION, "/releases/tag/v0.1.5")],
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/releases/download/v0.1.5/SHA256SUMS",
+                get(move || {
+                    let s = sums.clone();
+                    async move { s }
+                }),
+            )
+            .route(
+                &format!("/releases/download/v0.1.5/mxtp-{host}"),
+                get(move || {
+                    let b = new_clone.clone();
+                    async move { b }
+                }),
+            );
+        let (base, server) = spawn_mock_server(app).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let fake_exe = tmp.path().join("mxtp");
+        fs::write(&fake_exe, make_script("echo 'mxtp 0.1.4'")).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&fake_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let updater = Arc::new(HubUpdater::for_testing(
+            "0.1.4",
+            Some(host),
+            Some(state),
+            Some(fake_exe),
+            ReleaseSource::parse_override(&base, true).unwrap(),
+            UiEvents::new(),
+        ));
+        let (tx, _rx) = tokio::sync::watch::channel(None::<PathBuf>);
+        updater.set_restart_sender(tx);
+
+        // Start two in-flight `check_latest` calls (one that will succeed, one that will error).
+        let u1 = Arc::clone(&updater);
+        let ok_check = tokio::spawn(async move { u1.check_latest(false).await });
+        check_entered.notified().await;
+
+        let u2 = Arc::clone(&updater);
+        let err_check = tokio::spawn(async move { u2.check_latest(false).await });
+        err_entered.notified().await;
+
+        // While both checks are in-flight, run `apply_update` to `Restarting`.
+        let outcome = updater.apply_update().await.unwrap();
+        assert!(outcome.restarting);
+        assert_eq!(updater.status().state, HubUpdateState::Restarting);
+
+        // Release both in-flight checks and verify neither clobbers `Restarting` or `error`.
+        check_release.notify_one();
+        err_release.notify_one();
+        let st_ok = ok_check.await.unwrap();
+        let st_err = err_check.await.unwrap();
+        assert_eq!(st_ok.state, HubUpdateState::Restarting);
+        assert!(st_ok.error.is_none());
+        assert_eq!(st_err.state, HubUpdateState::Restarting);
+        assert!(st_err.error.is_none());
+        assert_eq!(updater.status().state, HubUpdateState::Restarting);
+        assert!(updater.status().error.is_none());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_staged_binary_rejects_unexpected_version_prefix_and_invalid_current_version_fails_closed()
+     {
+        let host = this_target().unwrap();
+        let wrong_probe_bin = make_script("echo 'not-mixtape 0.1.5'");
+        let sums = format!("{}  mxtp-{host}\n", sha256_hex(&wrong_probe_bin));
+
+        let app = Router::new()
+            .route(
+                "/releases/latest",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/releases/tag/v0.1.5")],
+                    )
+                }),
+            )
+            .route(
+                "/releases/download/v0.1.5/SHA256SUMS",
+                get(move || {
+                    let s = sums.clone();
+                    async move { s }
+                }),
+            )
+            .route(
+                &format!("/releases/download/v0.1.5/mxtp-{host}"),
+                get(move || {
+                    let b = wrong_probe_bin.clone();
+                    async move { b }
+                }),
+            );
+        let (base, server) = spawn_mock_server(app).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let fake_exe = tmp.path().join("mxtp");
+        let original = make_script("echo 'mxtp 0.1.4'");
+        fs::write(&fake_exe, &original).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&fake_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Wrong `--version` prefix must fail closed without installing anything.
+        let updater = HubUpdater::for_testing(
+            "0.1.4",
+            Some(host),
+            Some(state.clone()),
+            Some(fake_exe.clone()),
+            ReleaseSource::parse_override(&base, true).unwrap(),
+            UiEvents::new(),
+        );
+        let err = updater.apply_update().await.unwrap_err();
+        assert!(
+            err.message().contains("unexpected --version output"),
+            "{err:?}"
+        );
+        assert!(!state.join("dist").join(format!("mxtp-{host}")).exists());
+        assert_eq!(fs::read(&fake_exe).unwrap(), original);
+
+        // Unparseable `current_version` must fail closed before downloading anything.
+        let bad_ver_updater = HubUpdater::for_testing(
+            "not-a-semver",
+            Some(host),
+            Some(state.clone()),
+            Some(fake_exe.clone()),
+            ReleaseSource::parse_override(&base, true).unwrap(),
+            UiEvents::new(),
+        );
+        let err = bad_ver_updater.apply_update().await.unwrap_err();
+        assert!(
+            err.message().contains("isn't a valid semantic version"),
+            "{err:?}"
+        );
+        assert!(!state.join("dist").join(format!("mxtp-{host}")).exists());
+        assert_eq!(fs::read(&fake_exe).unwrap(), original);
+
         server.abort();
     }
 }

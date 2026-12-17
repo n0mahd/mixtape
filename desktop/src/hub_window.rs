@@ -216,16 +216,82 @@ pub fn verify_ipc_origin(
     Ok(expected.to_owned())
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strictly percent-decodes `input`, returning `None` on malformed `%` escapes, NUL bytes,
+/// backslashes, or invalid UTF-8 so callers can fail closed.
+fn percent_decode_strict(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 || b == b'\\' {
+            return None;
+        }
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 || decoded == b'\\' {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Returns true for user/agent-authored artifact and preview serving paths (`/a`, `/a/...`,
-/// `/s`, `/s/...`, `/board/preview`, `/board/preview/...`) that must never be allowed to
-/// invoke Desktop IPC.
+/// `/s`, `/s/...`, `/board/preview`, `/board/preview/...`) — including percent-encoded,
+/// uppercase, double-slash, or malformed/dot-segment variants — that must never be allowed
+/// to invoke Desktop IPC. Fails closed on invalid percent-encoding, NUL, backslash, or dot
+/// segments.
 fn is_untrusted_artifact_path(path: &str) -> bool {
-    path == "/a"
-        || path.starts_with("/a/")
-        || path == "/s"
-        || path.starts_with("/s/")
-        || path == "/board/preview"
-        || path.starts_with("/board/preview/")
+    let raw = path.split(['?', '#']).next().unwrap_or(path);
+    if raw.contains('\0') || raw.contains('\\') {
+        return true;
+    }
+    let mut current = raw.to_owned();
+    for _ in 0..2 {
+        let Some(next) = percent_decode_strict(&current) else {
+            return true;
+        };
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    if current.contains('\0') || current.contains('\\') || current.contains('%') {
+        return true;
+    }
+
+    let mut segments: Vec<String> = Vec::new();
+    for seg in current.split('/').filter(|s| !s.is_empty()) {
+        if seg == "." || seg == ".." {
+            return true;
+        }
+        segments.push(seg.to_ascii_lowercase());
+    }
+    match segments.first().map(String::as_str) {
+        Some("a" | "s") => true,
+        Some("board") => segments.get(1).map(String::as_str) == Some("preview"),
+        _ => false,
+    }
 }
 
 /// Verifies a live Tauri [`Webview`] before servicing any `passkey_*` IPC command.
@@ -1168,8 +1234,11 @@ mod tests {
         assert!(script.contains("checkForUpdates"));
         assert!(script.contains("installAppUpdate"));
         assert!(script.contains("restartToUpdate"));
-        assert!(script.contains("currentPath === \"/board/preview\""));
-        assert!(script.contains("currentPath.indexOf(\"/board/preview/\") === 0"));
+        assert!(script.contains("function isUntrustedArtifactPath(rawPath)"));
+        assert!(script.contains(
+            "segments[0] === \"board\" && segments.length >= 2 && segments[1] === \"preview\""
+        ));
+        assert!(script.contains("var isArtifactPath = isUntrustedArtifactPath(currentPath);"));
         assert!(!script.contains("sync_hub_theme"));
         assert!(!script.contains("__MIXTAPE_DESKTOP_THEME__"));
         assert!(script.contains("mixtapeNoLocalPasskey = true"));
@@ -1434,6 +1503,113 @@ mod tests {
         assert!(script.contains("document.body.children.length <= 1"));
         assert!(script.contains("window.location.assign(\"/\")"));
         assert!(script.contains("window.location.reload()"));
+    }
+
+    #[test]
+    fn is_untrusted_artifact_path_normalizes_and_fails_closed() {
+        let hub = "https://hub.example.ts.net:7443";
+        let at = |s: &str| Url::parse(s).unwrap();
+
+        // Untrusted artifact/preview paths (including uppercase, single/double percent-encoded,
+        // repeated slashes, query/fragment, dot segments, NUL, backslash, malformed escapes).
+        for untrusted in [
+            "/a",
+            "/a/demo",
+            "/a/",
+            "/A/demo",
+            "/%61/demo",
+            "/%2561/demo",
+            "/%252561/demo",
+            "//a/demo",
+            "/s/token",
+            "/%73/token",
+            "/S/token",
+            "/board/preview/m1/shot.png",
+            "/Board/Preview/m1/shot.png",
+            "/board/%70review/m1/shot.png",
+            "//board//preview/m1/shot.png",
+            "/board/preview?x=1#y",
+            "/%ZZ/demo",
+            "/a%",
+            "/%00/demo",
+            "/a%00",
+            "/\\a/demo",
+            "/%5ca/demo",
+            "/%5Ca/demo",
+            "/foo/../a/demo",
+            "/./a/demo",
+            "/%2e%2e/a/demo",
+        ] {
+            assert!(
+                is_untrusted_artifact_path(untrusted),
+                "expected untrusted path to fail closed: {untrusted:?}"
+            );
+        }
+
+        // URL-level enforcement on verify_update_action_origin and verify_update_status_origin.
+        for bad_url in [
+            "https://hub.example.ts.net:7443/a",
+            "https://hub.example.ts.net:7443/a/demo",
+            "https://hub.example.ts.net:7443/a/",
+            "https://hub.example.ts.net:7443/A/demo",
+            "https://hub.example.ts.net:7443/%61/demo",
+            "https://hub.example.ts.net:7443/%2561/demo",
+            "https://hub.example.ts.net:7443//a/demo",
+            "https://hub.example.ts.net:7443/s/token",
+            "https://hub.example.ts.net:7443/%73/token",
+            "https://hub.example.ts.net:7443/S/token",
+            "https://hub.example.ts.net:7443/board/preview/m1/shot.png",
+            "https://hub.example.ts.net:7443/Board/Preview/m1/shot.png",
+            "https://hub.example.ts.net:7443/board/%70review/m1/shot.png",
+            "https://hub.example.ts.net:7443//board//preview/m1/shot.png",
+            "https://hub.example.ts.net:7443/board/preview?x=1#y",
+            "https://hub.example.ts.net:7443/%ZZ/demo",
+            "https://hub.example.ts.net:7443/%00/demo",
+            "https://hub.example.ts.net:7443/%5ca/demo",
+        ] {
+            assert!(
+                matches!(
+                    verify_update_action_origin("hub", &at(bad_url), Some(hub)),
+                    Err(PasskeyError::Security(_))
+                ),
+                "verify_update_action_origin accepted {bad_url}"
+            );
+            assert!(
+                matches!(
+                    verify_update_status_origin("hub", &at(bad_url), Some(hub)),
+                    Err(PasskeyError::Security(_))
+                ),
+                "verify_update_status_origin accepted {bad_url}"
+            );
+        }
+
+        // Legitimate Hub pages remain allowed.
+        for allowed in [
+            "/",
+            "/board",
+            "/board?filter=1",
+            "/settings",
+            "/settings#updates",
+            "/_desktop/this-machine",
+            "/skills",
+            "/artifacts",
+        ] {
+            assert!(
+                !is_untrusted_artifact_path(allowed),
+                "legitimate Hub path falsely flagged untrusted: {allowed:?}"
+            );
+            let url = at(&format!("{hub}{allowed}"));
+            assert_eq!(
+                verify_update_action_origin("hub", &url, Some(hub)),
+                Ok(()),
+                "verify_update_action_origin rejected legitimate Hub URL {url}"
+            );
+            assert_eq!(
+                verify_update_status_origin("hub", &url, Some(hub)),
+                Ok(()),
+                "verify_update_status_origin rejected legitimate Hub URL {url}"
+            );
+        }
     }
 
     #[test]

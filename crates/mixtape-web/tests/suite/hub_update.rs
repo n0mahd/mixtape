@@ -71,6 +71,7 @@ struct UpdateFixture {
     original_bin: Vec<u8>,
     new_bin: Vec<u8>,
     valid_grant: String,
+    second_valid_grant: String,
     wrong_grant: String,
     cli_token: String,
     restart_rx: tokio::sync::watch::Receiver<Option<PathBuf>>,
@@ -84,6 +85,7 @@ impl UpdateFixture {
         let (mock_base, server) = spawn_mock_release_server(host, new_bin.clone()).await;
 
         let grant_cell = RefCell::new(String::new());
+        let second_grant_cell = RefCell::new(String::new());
         let wrong_cell = RefCell::new(String::new());
         let cli_cell = RefCell::new(String::new());
 
@@ -107,6 +109,7 @@ impl UpdateFixture {
         let hub = builder.build_with(
             |w, cookie| {
                 *grant_cell.borrow_mut() = w.test_grant(cookie, "hub_update");
+                *second_grant_cell.borrow_mut() = w.test_grant(cookie, "hub_update");
                 *wrong_cell.borrow_mut() = w.test_grant(cookie, "create_token");
                 let (_, raw_cli) = w.tokens.create("workstation").unwrap();
                 *cli_cell.borrow_mut() = raw_cli;
@@ -124,6 +127,7 @@ impl UpdateFixture {
             original_bin,
             new_bin,
             valid_grant: grant_cell.into_inner(),
+            second_valid_grant: second_grant_cell.into_inner(),
             wrong_grant: wrong_cell.into_inner(),
             cli_token: cli_cell.into_inner(),
             restart_rx,
@@ -298,6 +302,37 @@ async fn updates_apply_requires_fresh_hub_update_grant_stages_dist_and_triggers_
         ))
         .await;
     assert_eq!(replay.status, StatusCode::FORBIDDEN);
+
+    // Second apply with a brand-new valid grant while `Restarting` returns 409 Conflict.
+    let busy = f
+        .hub
+        .send(f.post_json(
+            "/updates/apply",
+            json!({ "grant": f.second_valid_grant }).to_string(),
+        ))
+        .await;
+    assert_eq!(busy.status, StatusCode::CONFLICT, "{}", busy.text());
+
+    // On-demand `POST /updates/check` while `Restarting` preserves `restarting` state.
+    let check_while_restarting = f
+        .hub
+        .send(
+            Request::post("/updates/check")
+                .header("tailscale-user-login", &f.hub.login)
+                .header(header::ORIGIN, &f.hub.origin)
+                .header(header::COOKIE, &f.hub.cookie)
+                .header("x-mixtape-csrf", &f.hub.csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        check_while_restarting.status,
+        StatusCode::OK,
+        "{}",
+        check_while_restarting.text()
+    );
+    assert_eq!(check_while_restarting.json()["state"], "restarting");
 
     // Restart watch channel fires with the updated executable path after the flush delay.
     tokio::time::timeout(

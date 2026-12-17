@@ -62,7 +62,8 @@ impl fmt::Display for SemVer {
 /// optional single leading `v` or `V`.
 ///
 /// Rejects whitespace, control characters, missing or extra core components, empty
-/// identifiers, and invalid pre-release/build characters.
+/// identifiers, leading zeros on multi-digit numeric core or numeric pre-release
+/// identifiers (per `SemVer` 2.0), and invalid pre-release/build characters.
 #[must_use]
 pub fn parse_semver(raw: &str) -> Option<SemVer> {
     if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -89,10 +90,7 @@ pub fn parse_semver(raw: &str) -> Option<SemVer> {
         None => (without_build, None),
     };
     if let Some(p) = pre
-        && (p.is_empty()
-            || !p.split('.').all(|id| {
-                !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            }))
+        && (p.is_empty() || !p.split('.').all(is_valid_prerelease_id))
     {
         return None;
     }
@@ -111,8 +109,21 @@ pub fn parse_semver(raw: &str) -> Option<SemVer> {
     })
 }
 
+fn is_valid_prerelease_id(id: &str) -> bool {
+    if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+        return false;
+    }
+    if id.bytes().all(|b| b.is_ascii_digit()) {
+        return !(id.len() > 1 && id.starts_with('0'));
+    }
+    true
+}
+
 fn parse_numeric_part(part: &str) -> Option<u64> {
     if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if part.len() > 1 && part.starts_with('0') {
         return None;
     }
     part.parse::<u64>().ok()
@@ -226,5 +237,80 @@ mod tests {
         assert_eq!(v.to_string(), "1.2.3-rc.1");
         assert_eq!(normalize_version_display(" v0.1.5 "), "0.1.5");
         assert_eq!(normalize_version_display("V0.1.5"), "0.1.5");
+    }
+
+    #[test]
+    fn semver_rejects_leading_zeros_per_semver_2() {
+        // Multi-digit numeric core components with leading zeros are invalid.
+        for bad in [
+            "01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "00.0.0",
+            "v01.2.3",
+            "1.0.0-01",
+            "1.0.0-00",
+            "1.0.0-rc.01",
+            "1.0.0-alpha.007",
+        ] {
+            assert!(
+                parse_semver(bad).is_none(),
+                "expected leading-zero semver {bad:?} to be rejected"
+            );
+        }
+
+        // Single-digit zero, alphanumeric pre-release IDs starting with 0, and build metadata
+        // with leading zeros remain valid per SemVer 2.0.
+        assert_eq!(
+            parse_semver("0.0.0"),
+            Some(SemVer {
+                major: 0,
+                minor: 0,
+                patch: 0,
+                pre: None,
+            })
+        );
+        assert_eq!(
+            parse_semver("1.0.0-0"),
+            Some(SemVer {
+                major: 1,
+                minor: 0,
+                patch: 0,
+                pre: Some("0".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_semver("1.0.0-rc.0"),
+            Some(SemVer {
+                major: 1,
+                minor: 0,
+                patch: 0,
+                pre: Some("rc.0".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_semver("1.0.0-01a"),
+            Some(SemVer {
+                major: 1,
+                minor: 0,
+                patch: 0,
+                pre: Some("01a".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_semver("1.0.0+001"),
+            Some(SemVer {
+                major: 1,
+                minor: 0,
+                patch: 0,
+                pre: None,
+            })
+        );
+
+        // Eq and Ord agree for every valid parsed pair.
+        let a = parse_semver("1.0.0-1").unwrap();
+        let b = parse_semver("1.0.0-01a").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.cmp(&b), Ordering::Less);
     }
 }
