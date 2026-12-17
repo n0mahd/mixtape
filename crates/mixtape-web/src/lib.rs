@@ -33,6 +33,7 @@ mod home;
 mod hook_ops;
 mod hook_pages;
 mod hook_repair;
+pub mod hub_update;
 mod icons;
 mod import;
 pub mod install;
@@ -189,6 +190,8 @@ pub struct AppState {
     passkey_only: bool,
     /// Monotonic generation counter and broadcast channel for owner `/ui/events` SSE streams.
     pub(crate) ui_events: ui_events::UiEvents,
+    /// Quiet background release checker and fail-closed Hub/`dist/` self-updater.
+    pub(crate) hub_updater: Arc<hub_update::HubUpdater>,
 }
 
 impl AppState {
@@ -225,6 +228,10 @@ impl AppState {
                 .ok()
                 .map(|b| Arc::new(b.with_ui_events(ui_events.clone())))
         });
+        let hub_updater = Arc::new(hub_update::HubUpdater::new(
+            writer.as_ref().map(|w| w.state_dir.clone()),
+            ui_events.clone(),
+        ));
         Self {
             cookies,
             board,
@@ -240,6 +247,7 @@ impl AppState {
             artifact_rt: Arc::new(artifacts::Runtime::new(ArtifactConfig::default())),
             passkey_only: false,
             ui_events,
+            hub_updater,
         }
     }
 
@@ -328,6 +336,34 @@ impl AppState {
     #[must_use]
     pub fn spawn_artifact_upkeep(&self) -> Option<tokio::task::JoinHandle<()>> {
         self.artifacts.clone().map(artifacts::spawn_upkeep)
+    }
+
+    /// Attaches the in-place restart signal channel from `mixtape-hub` so a successful Hub
+    /// self-update triggers graceful shutdown and `CommandExt::exec` into the new binary.
+    #[must_use]
+    pub fn with_restart_sender(
+        self,
+        tx: tokio::sync::watch::Sender<Option<std::path::PathBuf>>,
+    ) -> Self {
+        self.hub_updater.set_restart_sender(tx);
+        self
+    }
+
+    /// Starts the quiet background Hub update check loop (15s startup delay + 6h cadence),
+    /// returning `None` when `MIXTAPE_DISABLE_UPDATE_CHECK` is enabled.
+    #[must_use]
+    pub fn spawn_hub_update_loop(&self) -> Option<tokio::task::JoinHandle<()>> {
+        hub_update::spawn_background_check(Arc::clone(&self.hub_updater))
+    }
+
+    /// For tests only: replaces the [`hub_update::HubUpdater`] with a test instance pointing
+    /// at a local mock release server.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_hub_updater(mut self, updater: Arc<hub_update::HubUpdater>) -> Self {
+        self.hub_updater = updater;
+        self
     }
 
     /// How the hub walls off the MCP servers it runs, found once by the binary at start.
@@ -1069,6 +1105,10 @@ pub fn router(mut state: AppState, access: Access) -> Router {
     Router::new()
         .route("/", get(overview))
         .route("/ui/events", get(ui_events::ui_events))
+        .route("/updates/status", get(hub_update::get_status))
+        .route("/updates/version", get(hub_update::get_version))
+        .route("/updates/check", post(hub_update::post_check))
+        .route("/updates/apply", post(hub_update::post_apply))
         .merge(catalog_routes())
         .route("/memory", get(memory))
         .route("/memory/dream", post(dream::save_memory))
@@ -1250,6 +1290,7 @@ async fn require_login(State(gate): State<Arc<Gate>>, mut req: Request, next: Ne
                 *req.method(),
                 axum::http::Method::GET | axum::http::Method::HEAD
             ) && req.uri().path() != "/ui/events"
+                && !req.uri().path().starts_with("/updates/")
             {
                 let target = req
                     .uri()
@@ -1446,6 +1487,7 @@ fn is_non_html_path(path: &str) -> bool {
         || path.starts_with("/a/")
         || path.starts_with("/board/preview/")
         || path.starts_with("/oauth/")
+        || path.starts_with("/updates/")
         || path.starts_with("/.well-known/")
 }
 

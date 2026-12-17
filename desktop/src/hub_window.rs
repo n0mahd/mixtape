@@ -8,9 +8,14 @@
 //!   dashboard commands — zero `core:*`, shell, fs, opener, or onboarding permissions).
 //! - Every passkey IPC call fails closed in Rust unless `webview.label() == "hub"` AND
 //!   `webview.url()` matches the exact paired hub origin (`scheme + host + port`).
-//! - Every `this-machine` dashboard IPC call fails closed in Rust unless
-//!   `webview.label() == "main"` (unpaired/offline fallback) OR `webview.label() == "hub"`
-//!   on the exact paired hub origin AND `url.path() == "/_desktop/this-machine"`.
+//! - Every `this-machine` dashboard IPC call (`set_cookie_consent`, `set_board_remote_actions`,
+//!   `set_t3_overlay`, etc.) fails closed in Rust unless `webview.label() == "main"`
+//!   (unpaired/offline fallback) OR `webview.label() == "hub"` on the exact paired hub origin
+//!   AND `url.path() == "/_desktop/this-machine"`.
+//! - Desktop self-updater IPC calls (`get_update_status`, `check_for_updates`,
+//!   `install_app_update`, `restart_to_update`) fail closed in Rust unless called from
+//!   `"main"` OR from `"hub"` on the exact paired hub origin excluding untrusted artifact and
+//!   preview paths (`/a`, `/s`, `/board/preview`).
 //! - The webview stays on the paired hub's origin: any link elsewhere, or one opening a
 //!   new window, goes to the system browser instead.
 //! - Native WebAuthn passkeys run through the scoped Tauri IPC shim injected into the
@@ -211,16 +216,82 @@ pub fn verify_ipc_origin(
     Ok(expected.to_owned())
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strictly percent-decodes `input`, returning `None` on malformed `%` escapes, NUL bytes,
+/// backslashes, or invalid UTF-8 so callers can fail closed.
+fn percent_decode_strict(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 || b == b'\\' {
+            return None;
+        }
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 || decoded == b'\\' {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Returns true for user/agent-authored artifact and preview serving paths (`/a`, `/a/...`,
-/// `/s`, `/s/...`, `/board/preview`, `/board/preview/...`) that must never be allowed to
-/// invoke Desktop IPC.
+/// `/s`, `/s/...`, `/board/preview`, `/board/preview/...`) — including percent-encoded,
+/// uppercase, double-slash, or malformed/dot-segment variants — that must never be allowed
+/// to invoke Desktop IPC. Fails closed on invalid percent-encoding, NUL, backslash, or dot
+/// segments.
 fn is_untrusted_artifact_path(path: &str) -> bool {
-    path == "/a"
-        || path.starts_with("/a/")
-        || path == "/s"
-        || path.starts_with("/s/")
-        || path == "/board/preview"
-        || path.starts_with("/board/preview/")
+    let raw = path.split(['?', '#']).next().unwrap_or(path);
+    if raw.contains('\0') || raw.contains('\\') {
+        return true;
+    }
+    let mut current = raw.to_owned();
+    for _ in 0..2 {
+        let Some(next) = percent_decode_strict(&current) else {
+            return true;
+        };
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    if current.contains('\0') || current.contains('\\') || current.contains('%') {
+        return true;
+    }
+
+    let mut segments: Vec<String> = Vec::new();
+    for seg in current.split('/').filter(|s| !s.is_empty()) {
+        if seg == "." || seg == ".." {
+            return true;
+        }
+        segments.push(seg.to_ascii_lowercase());
+    }
+    match segments.first().map(String::as_str) {
+        Some("a" | "s") => true,
+        Some("board") => segments.get(1).map(String::as_str) == Some("preview"),
+        _ => false,
+    }
 }
 
 /// Verifies a live Tauri [`Webview`] before servicing any `passkey_*` IPC command.
@@ -317,6 +388,45 @@ pub fn verify_update_status_ipc(webview: &Webview) -> Result<(), PasskeyError> {
     })?;
     let expected = active_origin();
     verify_update_status_origin(webview.label(), &url, expected.as_deref())
+}
+
+/// Pure origin and webview-label gate for Desktop self-updater action IPC commands
+/// (`check_for_updates`, `install_app_update`, `restart_to_update`).
+///
+/// Allows the single bottom-left sidebar update control to install and restart Mixtape Desktop
+/// in one click from any paired Hub page while failing closed on untrusted user/agent artifact
+/// and preview paths (`/a`, `/a/...`, `/s`, `/s/...`, `/board/preview`, `/board/preview/...`),
+/// foreign origins, or any other webview label.
+///
+/// # Errors
+/// Returns [`PasskeyError::Security`] for any other webview, origin, or artifact/preview path.
+pub fn verify_update_action_origin(
+    label: &str,
+    url: &Url,
+    expected_origin: Option<&str>,
+) -> Result<(), PasskeyError> {
+    if label == crate::app::MAIN_LABEL {
+        return Ok(());
+    }
+    let _ = verify_ipc_origin(label, url, expected_origin)?;
+    Ok(())
+}
+
+/// Verifies a live Tauri [`Webview`] before servicing `check_for_updates`,
+/// `install_app_update`, or `restart_to_update`.
+///
+/// # Errors
+/// Fails closed with [`PasskeyError::Security`] unless called from `"main"` or from `"hub"`
+/// on the exact paired hub origin (excluding untrusted artifact/preview paths).
+pub fn verify_update_action_ipc(webview: &Webview) -> Result<(), PasskeyError> {
+    if webview.label() == crate::app::MAIN_LABEL {
+        return Ok(());
+    }
+    let url = webview.url().map_err(|_| {
+        PasskeyError::Security("Couldn't verify the webview's current origin.".to_owned())
+    })?;
+    let expected = active_origin();
+    verify_update_action_origin(webview.label(), &url, expected.as_deref())
 }
 
 /// Pure origin, path, and webview-label gate for `install_linux_passkey_helper`: allowed
@@ -971,9 +1081,9 @@ mod tests {
             Err(PasskeyError::Security(_))
         ));
 
-        // Meanwhile write/update actions (`check_for_updates`, `install_app_update`,
-        // `restart_to_update`) go through `verify_this_machine_origin` and stay strictly
-        // blocked off `/_desktop/this-machine`.
+        // Meanwhile `this-machine` settings actions (`set_cookie_consent`,
+        // `set_board_remote_actions`, `set_t3_overlay`, etc.) stay strictly gated by
+        // `verify_this_machine_origin` to `/_desktop/this-machine` only.
         assert!(matches!(
             verify_this_machine_origin("hub", &at("https://hub.example.ts.net:7443/"), Some(hub)),
             Err(PasskeyError::Security(_))
@@ -981,7 +1091,70 @@ mod tests {
         assert!(matches!(
             verify_this_machine_origin(
                 "hub",
+                &at("https://hub.example.ts.net:7443/board"),
+                Some(hub)
+            ),
+            Err(PasskeyError::Security(_))
+        ));
+        assert!(matches!(
+            verify_this_machine_origin(
+                "hub",
                 &at("https://hub.example.ts.net:7443/skills"),
+                Some(hub)
+            ),
+            Err(PasskeyError::Security(_))
+        ));
+    }
+
+    #[test]
+    fn verify_update_action_origin_allows_paired_hub_pages_and_blocks_artifacts_and_foreign() {
+        let hub = "https://hub.example.ts.net:7443";
+        let at = |s: &str| Url::parse(s).unwrap();
+
+        assert_eq!(
+            verify_update_action_origin("main", &at("tauri://localhost/index.html"), None),
+            Ok(())
+        );
+        for ok in [
+            "https://hub.example.ts.net:7443/",
+            "https://hub.example.ts.net:7443/board",
+            "https://hub.example.ts.net:7443/skills",
+            "https://hub.example.ts.net:7443/settings",
+            "https://hub.example.ts.net:7443/_desktop/this-machine",
+        ] {
+            assert_eq!(
+                verify_update_action_origin("hub", &at(ok), Some(hub)),
+                Ok(()),
+                "rejected valid paired hub page {ok}"
+            );
+        }
+        for bad in [
+            "https://hub.example.ts.net:7443/a",
+            "https://hub.example.ts.net:7443/a/demo/index.html",
+            "https://hub.example.ts.net:7443/s",
+            "https://hub.example.ts.net:7443/s/token/index.html",
+            "https://hub.example.ts.net:7443/board/preview",
+            "https://hub.example.ts.net:7443/board/preview/m1/shot.png",
+            "https://evil.example/",
+            "https://hub.example.ts.net/",
+            "http://hub.example.ts.net:7443/",
+        ] {
+            assert!(
+                matches!(
+                    verify_update_action_origin("hub", &at(bad), Some(hub)),
+                    Err(PasskeyError::Security(_))
+                ),
+                "accepted untrusted or foreign URL {bad}"
+            );
+        }
+        assert!(matches!(
+            verify_update_action_origin("hub", &at("https://hub.example.ts.net:7443/"), None),
+            Err(PasskeyError::Security(_))
+        ));
+        assert!(matches!(
+            verify_update_action_origin(
+                "passkey-prompt",
+                &at("https://hub.example.ts.net:7443/"),
                 Some(hub)
             ),
             Err(PasskeyError::Security(_))
@@ -1061,8 +1234,11 @@ mod tests {
         assert!(script.contains("checkForUpdates"));
         assert!(script.contains("installAppUpdate"));
         assert!(script.contains("restartToUpdate"));
-        assert!(script.contains("currentPath === \"/board/preview\""));
-        assert!(script.contains("currentPath.indexOf(\"/board/preview/\") === 0"));
+        assert!(script.contains("function isUntrustedArtifactPath(rawPath)"));
+        assert!(script.contains(
+            "segments[0] === \"board\" && segments.length >= 2 && segments[1] === \"preview\""
+        ));
+        assert!(script.contains("var isArtifactPath = isUntrustedArtifactPath(currentPath);"));
         assert!(!script.contains("sync_hub_theme"));
         assert!(!script.contains("__MIXTAPE_DESKTOP_THEME__"));
         assert!(script.contains("mixtapeNoLocalPasskey = true"));
@@ -1327,6 +1503,113 @@ mod tests {
         assert!(script.contains("document.body.children.length <= 1"));
         assert!(script.contains("window.location.assign(\"/\")"));
         assert!(script.contains("window.location.reload()"));
+    }
+
+    #[test]
+    fn is_untrusted_artifact_path_normalizes_and_fails_closed() {
+        let hub = "https://hub.example.ts.net:7443";
+        let at = |s: &str| Url::parse(s).unwrap();
+
+        // Untrusted artifact/preview paths (including uppercase, single/double percent-encoded,
+        // repeated slashes, query/fragment, dot segments, NUL, backslash, malformed escapes).
+        for untrusted in [
+            "/a",
+            "/a/demo",
+            "/a/",
+            "/A/demo",
+            "/%61/demo",
+            "/%2561/demo",
+            "/%252561/demo",
+            "//a/demo",
+            "/s/token",
+            "/%73/token",
+            "/S/token",
+            "/board/preview/m1/shot.png",
+            "/Board/Preview/m1/shot.png",
+            "/board/%70review/m1/shot.png",
+            "//board//preview/m1/shot.png",
+            "/board/preview?x=1#y",
+            "/%ZZ/demo",
+            "/a%",
+            "/%00/demo",
+            "/a%00",
+            "/\\a/demo",
+            "/%5ca/demo",
+            "/%5Ca/demo",
+            "/foo/../a/demo",
+            "/./a/demo",
+            "/%2e%2e/a/demo",
+        ] {
+            assert!(
+                is_untrusted_artifact_path(untrusted),
+                "expected untrusted path to fail closed: {untrusted:?}"
+            );
+        }
+
+        // URL-level enforcement on verify_update_action_origin and verify_update_status_origin.
+        for bad_url in [
+            "https://hub.example.ts.net:7443/a",
+            "https://hub.example.ts.net:7443/a/demo",
+            "https://hub.example.ts.net:7443/a/",
+            "https://hub.example.ts.net:7443/A/demo",
+            "https://hub.example.ts.net:7443/%61/demo",
+            "https://hub.example.ts.net:7443/%2561/demo",
+            "https://hub.example.ts.net:7443//a/demo",
+            "https://hub.example.ts.net:7443/s/token",
+            "https://hub.example.ts.net:7443/%73/token",
+            "https://hub.example.ts.net:7443/S/token",
+            "https://hub.example.ts.net:7443/board/preview/m1/shot.png",
+            "https://hub.example.ts.net:7443/Board/Preview/m1/shot.png",
+            "https://hub.example.ts.net:7443/board/%70review/m1/shot.png",
+            "https://hub.example.ts.net:7443//board//preview/m1/shot.png",
+            "https://hub.example.ts.net:7443/board/preview?x=1#y",
+            "https://hub.example.ts.net:7443/%ZZ/demo",
+            "https://hub.example.ts.net:7443/%00/demo",
+            "https://hub.example.ts.net:7443/%5ca/demo",
+        ] {
+            assert!(
+                matches!(
+                    verify_update_action_origin("hub", &at(bad_url), Some(hub)),
+                    Err(PasskeyError::Security(_))
+                ),
+                "verify_update_action_origin accepted {bad_url}"
+            );
+            assert!(
+                matches!(
+                    verify_update_status_origin("hub", &at(bad_url), Some(hub)),
+                    Err(PasskeyError::Security(_))
+                ),
+                "verify_update_status_origin accepted {bad_url}"
+            );
+        }
+
+        // Legitimate Hub pages remain allowed.
+        for allowed in [
+            "/",
+            "/board",
+            "/board?filter=1",
+            "/settings",
+            "/settings#updates",
+            "/_desktop/this-machine",
+            "/skills",
+            "/artifacts",
+        ] {
+            assert!(
+                !is_untrusted_artifact_path(allowed),
+                "legitimate Hub path falsely flagged untrusted: {allowed:?}"
+            );
+            let url = at(&format!("{hub}{allowed}"));
+            assert_eq!(
+                verify_update_action_origin("hub", &url, Some(hub)),
+                Ok(()),
+                "verify_update_action_origin rejected legitimate Hub URL {url}"
+            );
+            assert_eq!(
+                verify_update_status_origin("hub", &url, Some(hub)),
+                Ok(()),
+                "verify_update_status_origin rejected legitimate Hub URL {url}"
+            );
+        }
     }
 
     #[test]

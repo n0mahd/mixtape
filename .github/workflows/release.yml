@@ -54,7 +54,24 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup target add "${{ matrix.target }}"
       - name: Build mxtp
-        run: cargo build --release --locked -p mixtape-cli --target "${{ matrix.target }}"
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG:-}"
+          if [[ -z "$tag" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [[ -n "$tag" ]]; then
+            [[ "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]
+            mxtp_version="${tag#v}"
+          else
+            mxtp_version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+          fi
+          echo "Stamped MIXTAPE_VERSION=$mxtp_version"
+          MIXTAPE_VERSION="$mxtp_version" \
+            cargo build --release --locked -p mixtape-cli --target "${{ matrix.target }}"
       - name: Stage binary
         run: |
           mkdir -p out
@@ -94,7 +111,24 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup target add "${{ matrix.target }}"
       - name: Build mxtp
-        run: cargo build --release --locked -p mixtape-cli --target "${{ matrix.target }}"
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG:-}"
+          if [[ -z "$tag" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [[ -n "$tag" ]]; then
+            [[ "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]
+            mxtp_version="${tag#v}"
+          else
+            mxtp_version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+          fi
+          echo "Stamped MIXTAPE_VERSION=$mxtp_version"
+          MIXTAPE_VERSION="$mxtp_version" \
+            cargo build --release --locked -p mixtape-cli --target "${{ matrix.target }}"
       - name: Build mixtape-desktop
         shell: bash
         env:

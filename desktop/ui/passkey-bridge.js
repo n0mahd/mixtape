@@ -92,6 +92,7 @@
   var atobFn = window.atob.bind(window);
   var btoaFn = window.btoa.bind(window);
   var StringFromCharCode = String.fromCharCode;
+  var decodeURIComponentFn = window.decodeURIComponent;
 
   function toB64(input) {
     if (typeof input === "string") return input;
@@ -184,18 +185,75 @@
     });
   }
 
+  function hasInvalidPercentEscape(s) {
+    for (var i = 0; i < s.length; i++) {
+      if (s.charCodeAt(i) === 37) {
+        if (i + 2 >= s.length) return true;
+        var h1 = s.charCodeAt(i + 1);
+        var h2 = s.charCodeAt(i + 2);
+        var hex1 = (h1 >= 48 && h1 <= 57) || (h1 >= 65 && h1 <= 70) || (h1 >= 97 && h1 <= 102);
+        var hex2 = (h2 >= 48 && h2 <= 57) || (h2 >= 65 && h2 <= 70) || (h2 >= 97 && h2 <= 102);
+        if (!hex1 || !hex2) return true;
+        i += 2;
+      }
+    }
+    return false;
+  }
+
+  function asciiLower(s) {
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      var code = s.charCodeAt(i);
+      out += (code >= 65 && code <= 90) ? StringFromCharCode(code + 32) : s.charAt(i);
+    }
+    return out;
+  }
+
+  function isUntrustedArtifactPath(rawPath) {
+    var p = typeof rawPath === "string" ? rawPath : "";
+    var qIdx = p.indexOf("?");
+    if (qIdx !== -1) p = p.slice(0, qIdx);
+    var hIdx = p.indexOf("#");
+    if (hIdx !== -1) p = p.slice(0, hIdx);
+    if (p.indexOf("\\") !== -1 || p.indexOf("\u0000") !== -1) return true;
+    var current = p;
+    for (var pass = 0; pass < 2; pass++) {
+      if (hasInvalidPercentEscape(current)) return true;
+      if (current.indexOf("%") === -1) break;
+      var next;
+      try {
+        next = decodeURIComponentFn(current);
+      } catch (_) {
+        return true;
+      }
+      if (next.indexOf("\\") !== -1 || next.indexOf("\u0000") !== -1) return true;
+      if (next === current) break;
+      current = next;
+    }
+    if (current.indexOf("\\") !== -1 || current.indexOf("\u0000") !== -1 || current.indexOf("%") !== -1) {
+      return true;
+    }
+    var parts = current.split("/");
+    var segments = [];
+    for (var i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      var seg = asciiLower(parts[i]);
+      if (seg === "." || seg === "..") return true;
+      segments.push(seg);
+    }
+    if (segments.length === 0) return false;
+    if (segments[0] === "a" || segments[0] === "s") return true;
+    if (segments[0] === "board" && segments.length >= 2 && segments[1] === "preview") return true;
+    return false;
+  }
+
   // Expose the strictly path-scoped desktop bridge on `/_desktop/this-machine`,
-  // and expose ONLY read-only `getUpdateStatus` on other non-artifact paired Hub pages
-  // (so the sidebar rail dot in `base.html` can query update status without widening writes).
+  // and expose ONLY the 4 Desktop self-updater methods on other non-artifact paired Hub pages
+  // (so the bottom-left sidebar update control works in 1 click from any page without widening
+  // `this-machine` settings IPCs like `set_cookie_consent`, `set_board_remote_actions`, or `set_t3_overlay`).
   // Untrusted user/agent artifact and Work Board preview pages never receive Desktop or passkey IPC bridges.
   var currentPath = window.location.pathname || "";
-  var isArtifactPath =
-    currentPath === "/a" ||
-    currentPath.indexOf("/a/") === 0 ||
-    currentPath === "/s" ||
-    currentPath.indexOf("/s/") === 0 ||
-    currentPath === "/board/preview" ||
-    currentPath.indexOf("/board/preview/") === 0;
+  var isArtifactPath = isUntrustedArtifactPath(currentPath);
   if (isArtifactPath) return;
   if (!window.__MIXTAPE_DESKTOP__) {
     var desktopApi =
@@ -236,7 +294,10 @@
             restartToUpdate: function () { return callDesktopIpc("restart_to_update", {}); }
           })
         : ObjectFreeze({
-            getUpdateStatus: function () { return callDesktopIpc("get_update_status", {}); }
+            getUpdateStatus: function () { return callDesktopIpc("get_update_status", {}); },
+            checkForUpdates: function () { return callDesktopIpc("check_for_updates", {}); },
+            installAppUpdate: function () { return callDesktopIpc("install_app_update", {}); },
+            restartToUpdate: function () { return callDesktopIpc("restart_to_update", {}); }
           });
     try {
       ObjectDefineProperty(window, "__MIXTAPE_DESKTOP__", {

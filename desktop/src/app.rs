@@ -1330,7 +1330,7 @@ async fn check_for_updates(
     webview: Webview,
     updater: State<'_, Arc<UpdaterManager>>,
 ) -> Result<UpdateStatus, String> {
-    hub_window::verify_this_machine_ipc(&webview).map_err(|e| e.to_string())?;
+    hub_window::verify_update_action_ipc(&webview).map_err(|e| e.to_string())?;
     let mgr = Arc::clone(&updater);
     blocking(move || {
         mgr.check_for_updates(false, |st| {
@@ -1346,7 +1346,7 @@ async fn install_app_update(
     webview: Webview,
     updater: State<'_, Arc<UpdaterManager>>,
 ) -> Result<UpdateStatus, String> {
-    hub_window::verify_this_machine_ipc(&webview).map_err(|e| e.to_string())?;
+    hub_window::verify_update_action_ipc(&webview).map_err(|e| e.to_string())?;
     let mgr = Arc::clone(&updater);
     blocking(move || {
         mgr.install_update(|st| {
@@ -1363,7 +1363,7 @@ async fn restart_to_update(
     updater: State<'_, Arc<UpdaterManager>>,
     control: State<'_, Arc<control_socket::ControlSocketGuard>>,
 ) -> Result<(), String> {
-    hub_window::verify_this_machine_ipc(&webview).map_err(|e| e.to_string())?;
+    hub_window::verify_update_action_ipc(&webview).map_err(|e| e.to_string())?;
     let target = updater.begin_restart()?;
     let mgr = Arc::clone(&updater);
     let ctrl = Arc::clone(&control);

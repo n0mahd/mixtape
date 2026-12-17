@@ -17,6 +17,7 @@ pub(crate) const CONFIRM_PASSKEY_WINDOW: &str = "settings:passkey-window";
 pub(crate) const CONFIRM_IMPORT_REMOTE_HOOK: &str = "import_remote_hook";
 pub(crate) const CONFIRM_IMPORT_TOOL_SKILL: &str = "import_tool_skill";
 pub(crate) const CONFIRM_IMPORT_ALL_SKILLS: &str = "import_all_skills";
+pub(crate) const CONFIRM_HUB_UPDATE: &str = "hub_update";
 
 pub(super) fn confirm_remove_key(id: &str) -> String {
     format!("remove_key:{id}")
@@ -35,6 +36,7 @@ pub(crate) fn known_confirm_action(s: &AppState, w: &Writer, action: &str) -> bo
         || action == CONFIRM_IMPORT_REMOTE_HOOK
         || action == CONFIRM_IMPORT_TOOL_SKILL
         || action == CONFIRM_IMPORT_ALL_SKILLS
+        || action == CONFIRM_HUB_UPDATE
         || action == crate::dream::CONFIRM_DREAM
         || (s.cookies.is_some()
             && (action == crate::cookies::pages::CONFIRM_COOKIES_ON
@@ -60,10 +62,11 @@ pub(crate) fn known_confirm_action(s: &AppState, w: &Writer, action: &str) -> bo
         })
 }
 
-/// Signing a brand-new unauthenticated desktop app into the hub always requires a fresh
-/// browser passkey tap, even when the browser session is already unlocked.
+/// Signing a brand-new unauthenticated desktop app into the hub, or applying a Mixtape Hub
+/// binary self-update, always requires a fresh passkey tap even when the browser session is
+/// already unlocked.
 fn requires_fresh_tap(action: &str) -> bool {
-    action.starts_with("app_signin:")
+    action.starts_with("app_signin:") || action == CONFIRM_HUB_UPDATE
 }
 
 /// Starts a confirmation for one sensitive action, by the signed-in owner. If the owner

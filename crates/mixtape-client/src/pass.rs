@@ -663,7 +663,7 @@ fn make_report(
         problems,
         problem_items,
         protocol_version: Some(PROTOCOL_VERSION),
-        client_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        client_version: Some(mixtape_core::version::current_version().to_owned()),
         last_hub_ok_at: state.last_hub_ok_at,
         last_contact_error: state.last_contact_error,
         outside: report::outside_with(&paths.home, &managed, warm),
