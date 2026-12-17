@@ -427,6 +427,20 @@ pub struct CookieKey {
     pub path: String,
 }
 
+/// Which scheme originally set a cookie (Chromium's `source_scheme` column).
+///
+/// Preserved across sync so `secure = false` cookies originally set over HTTPS (such as
+/// `.google.com` `SID`/`HSID`/`APISID`/`SIDCC`) retain `sourceScheme = "Secure"` when
+/// injected over CDP instead of being downgraded by Schemeful `SameSite`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceScheme {
+    #[default]
+    Unspecified,
+    NonSecure,
+    Secure,
+}
+
 /// Everything about a cookie but its value. Its flags are the browser's own, one bool
 /// each, as every cookie store keeps them.
 #[allow(clippy::struct_excessive_bools)]
@@ -450,6 +464,10 @@ pub struct CookieMeta {
     /// may not work anywhere else.
     #[serde(default)]
     pub bound_hint: bool,
+    /// Which scheme originally created the cookie (for Schemeful `SameSite` on
+    /// `secure = false` cookies).
+    #[serde(default)]
+    pub source_scheme: SourceScheme,
 }
 
 /// One rule: `"github.com"` matches `github.com` and every `*.github.com`.
@@ -969,6 +987,7 @@ mod tests {
             same_site: SameSite::Lax,
             expires: Some(2_000_000_000),
             bound_hint: false,
+            source_scheme: SourceScheme::Unspecified,
         }
     }
 
@@ -1272,6 +1291,35 @@ mod tests {
         }
         assert_eq!(Browser::Zen.family(), BrowserFamily::Firefox);
         assert_eq!(Browser::Ardia.family(), BrowserFamily::Chromium);
+    }
+
+    #[test]
+    fn source_scheme_defaults_and_round_trips() {
+        assert_eq!(SourceScheme::default(), SourceScheme::Unspecified);
+        for (scheme, wire) in [
+            (SourceScheme::Unspecified, "unspecified"),
+            (SourceScheme::NonSecure, "non_secure"),
+            (SourceScheme::Secure, "secure"),
+        ] {
+            let v = serde_json::to_value(scheme).unwrap();
+            assert_eq!(v, serde_json::json!(wire));
+            assert_eq!(serde_json::from_value::<SourceScheme>(v).unwrap(), scheme);
+        }
+        // Backwards compatibility: CookieMeta JSON from older hubs/sources without
+        // `source_scheme` deserializes to `SourceScheme::Unspecified`.
+        let legacy = serde_json::json!({
+            "domain": "google.com",
+            "name": "SID",
+            "path": "/",
+            "host_only": false,
+            "secure": false,
+            "http_only": false,
+            "same_site": "unspecified",
+            "expires": 2_000_000_000,
+            "bound_hint": false
+        });
+        let back: CookieMeta = serde_json::from_value(legacy).unwrap();
+        assert_eq!(back.source_scheme, SourceScheme::Unspecified);
     }
 
     #[test]

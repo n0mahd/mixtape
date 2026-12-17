@@ -719,6 +719,7 @@ mod tests {
             same_site: SameSite::Lax,
             expires: Some(2_000_000),
             bound_hint: false,
+            source_scheme: crate::cookies::SourceScheme::Unspecified,
         }
     }
 

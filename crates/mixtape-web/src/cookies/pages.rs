@@ -1320,6 +1320,7 @@ mod tests {
             same_site: SameSite::Lax,
             expires: None,
             bound_hint: false,
+            source_scheme: mixtape_core::cookies::SourceScheme::Unspecified,
         };
         assert_eq!(expiry(&m, 0), ("Session".to_owned(), false));
         m.expires = Some(13 * 86_400 + 10);

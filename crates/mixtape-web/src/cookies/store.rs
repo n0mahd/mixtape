@@ -784,6 +784,7 @@ mod tests {
                 same_site: SameSite::Lax,
                 expires: Some(2_000_000),
                 bound_hint: false,
+                source_scheme: core::SourceScheme::Unspecified,
             },
             value: Secret::new(value.to_owned()),
         }

@@ -183,7 +183,7 @@ mxtp cookies disable [--source | --sink]    # turn off local source consent; --s
 mxtp cookies status [--json]                # source consent, hub role, CDP port, injected count
 mxtp cookies discover [--json]              # list local browser domains read-only (zero decryption)
 mxtp cookies doctor                         # browsers, decryption, DevTools port (counts only)
-mxtp cookies sync                           # run one sync now
+mxtp cookies sync [--force]                 # run one sync now (--force pulls a full sink snapshot)
 mxtp cookies launch [--browser B] [--port N] [--url U]  # open a dedicated Chromium browser for sink injection
 ```
 

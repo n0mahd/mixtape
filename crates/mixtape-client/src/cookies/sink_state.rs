@@ -17,6 +17,12 @@ pub struct InjectedCookie {
     /// Set without a domain: it lives in the browser under the bare host.
     #[serde(default)]
     pub host_only: bool,
+    /// Unix seconds when this cookie expires; `None` for a session cookie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
+    /// True when the site may bind this cookie to its source device (DBSC).
+    #[serde(default)]
+    pub bound_hint: bool,
 }
 
 /// `cookies.json`.

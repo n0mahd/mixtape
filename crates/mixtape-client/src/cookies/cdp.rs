@@ -10,14 +10,16 @@
 //! call gives up after [`ws::DEADLINE`] or [`MAX_SKIPPED`] unrelated messages, so a
 //! listener that floods or drips can't hold the sync up.
 
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::time::{Duration, Instant};
 
-use mixtape_core::cookies::{CookieKey, CookieMeta, SameSite};
+use mixtape_core::cookies::{CookieKey, CookieMeta, SameSite, SourceScheme};
 use mixtape_keystore::Secret;
-use serde::Serialize;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::ser::{SerializeMap as _, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -249,6 +251,9 @@ impl Serialize for Param<'_> {
         let value: &str = self.value.map_or("", |v| v.expose().as_str());
         map.serialize_entry("value", value)?;
         if m.host_only {
+            // Keep http:// when !secure: passing https:// with secure=false makes
+            // Chromium silently force secure=true. sourceScheme/sourcePort below
+            // preserve Schemeful SameSite without altering the Secure flag.
             let scheme = if m.secure { "https" } else { "http" };
             map.serialize_entry("url", &format!("{scheme}://{}{}", k.domain, k.path))?;
         } else {
@@ -257,6 +262,13 @@ impl Serialize for Param<'_> {
         map.serialize_entry("path", &k.path)?;
         map.serialize_entry("secure", &m.secure)?;
         map.serialize_entry("httpOnly", &m.http_only)?;
+        if !m.secure && m.source_scheme == SourceScheme::NonSecure {
+            map.serialize_entry("sourceScheme", "NonSecure")?;
+            map.serialize_entry("sourcePort", &80)?;
+        } else {
+            map.serialize_entry("sourceScheme", "Secure")?;
+            map.serialize_entry("sourcePort", &443)?;
+        }
         if m.same_site != SameSite::Unspecified {
             map.serialize_entry("sameSite", m.same_site.label())?;
         }
@@ -281,6 +293,90 @@ struct Call<'a, P: Serialize> {
 #[derive(Serialize)]
 struct SetCookies<'a> {
     cookies: &'a [Param<'a>],
+}
+
+/// One cookie Chromium refused during `Storage.setCookies` (metadata and error only;
+/// never carries a cookie value).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RejectedCookie {
+    pub key: CookieKey,
+    pub host_only: bool,
+    pub reason: String,
+}
+
+#[derive(Deserialize)]
+struct RpcId {
+    #[serde(default)]
+    id: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RpcError {
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RpcResponse<R> {
+    #[serde(default)]
+    result: Option<R>,
+    #[serde(default)]
+    error: Option<RpcError>,
+}
+
+/// Metadata-only projection of a CDP `Network.Cookie`. Cookie values are ignored during
+/// JSON parsing and never allocated or retained in memory.
+#[derive(Deserialize)]
+struct CookieMetaWire {
+    domain: String,
+    name: String,
+    path: String,
+    #[serde(default, rename = "partitionKey")]
+    partition_key: Option<IgnoredAny>,
+}
+
+#[derive(Default, Deserialize)]
+struct GetCookiesResult {
+    #[serde(default)]
+    cookies: Vec<CookieMetaWire>,
+}
+
+/// Distinguishes a browser JSON-RPC `error` reply (e.g. `-32602 Invalid cookie fields`)
+/// from transport, framing, or flooding failures.
+enum RpcCallError {
+    Cdp(CdpError),
+    Rejected(String),
+}
+
+impl From<RpcCallError> for CdpError {
+    fn from(e: RpcCallError) -> Self {
+        match e {
+            RpcCallError::Cdp(c) => c,
+            RpcCallError::Rejected(msg) => Self::Protocol(msg),
+        }
+    }
+}
+
+fn parse_cookie_keys(raw: Vec<CookieMetaWire>) -> BTreeSet<(CookieKey, bool)> {
+    let mut out = BTreeSet::new();
+    for c in raw {
+        if c.partition_key.is_some() {
+            continue;
+        }
+        let host_only = !c.domain.starts_with('.');
+        let Ok(domain) = mixtape_core::cookies::normalize_domain(&c.domain) else {
+            continue;
+        };
+        out.insert((
+            CookieKey {
+                domain,
+                name: c.name,
+                path: c.path,
+            },
+            host_only,
+        ));
+    }
+    out
 }
 
 /// A `DevTools` session with the browser target.
@@ -311,47 +407,58 @@ impl Cdp {
 
     /// Sends one call's bytes and reads past events to its answer's `result`, within
     /// [`ws::DEADLINE`] and [`MAX_SKIPPED`] other messages.
-    fn round_trip(&mut self, id: u64, message: &[u8]) -> Result<Value, CdpError> {
+    fn round_trip_typed<R: DeserializeOwned + Default>(
+        &mut self,
+        id: u64,
+        message: &[u8],
+    ) -> Result<R, RpcCallError> {
         self.ws.set_deadline(Some(Instant::now() + ws::DEADLINE));
-        let answer = self.answer(id, message);
+        let answer = self.answer_typed(id, message);
         self.ws.set_deadline(None);
         answer
     }
 
-    fn answer(&mut self, id: u64, message: &[u8]) -> Result<Value, CdpError> {
-        let io = |e: std::io::Error| CdpError::Unreachable(e.to_string());
+    fn answer_typed<R: DeserializeOwned + Default>(
+        &mut self,
+        id: u64,
+        message: &[u8],
+    ) -> Result<R, RpcCallError> {
+        let io = |e: std::io::Error| RpcCallError::Cdp(CdpError::Unreachable(e.to_string()));
         self.ws.send_text(message).map_err(io)?;
         for _ in 0..=MAX_SKIPPED {
             let raw = self.ws.recv().map_err(io)?;
-            let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+            let Ok(head) = serde_json::from_slice::<RpcId>(&raw) else {
                 continue;
             };
-            if v.get("id").and_then(Value::as_u64) != Some(id) {
+            if head.id != Some(id) {
                 continue;
             }
-            if let Some(err) = v.get("error") {
+            let resp: RpcResponse<R> = serde_json::from_slice(&raw).map_err(|_| {
+                RpcCallError::Cdp(CdpError::Protocol("an unexpected DevTools answer".into()))
+            })?;
+            if let Some(err) = resp.error {
                 let said = err
-                    .get("message")
-                    .and_then(Value::as_str)
+                    .message
+                    .as_deref()
                     .unwrap_or("an error")
                     .chars()
                     .take(200)
                     .collect();
-                return Err(CdpError::Protocol(said));
+                return Err(RpcCallError::Rejected(said));
             }
-            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+            return Ok(resp.result.unwrap_or_default());
         }
-        Err(CdpError::Protocol(format!(
+        Err(RpcCallError::Cdp(CdpError::Protocol(format!(
             "no answer among {MAX_SKIPPED} other messages"
-        )))
+        ))))
     }
 
-    fn call<P: Serialize>(
+    fn call_rpc<P: Serialize, R: DeserializeOwned + Default>(
         &mut self,
         method: &str,
         params: P,
         session: Option<&str>,
-    ) -> Result<Value, CdpError> {
+    ) -> Result<R, RpcCallError> {
         self.next += 1;
         let id = self.next;
         let mut buf = Zeroizing::new(Vec::with_capacity(1024));
@@ -364,22 +471,83 @@ impl Cdp {
                 session,
             },
         )
-        .map_err(|_| CdpError::Protocol("a call couldn't be written".into()))?;
-        self.round_trip(id, &buf)
+        .map_err(|_| RpcCallError::Cdp(CdpError::Protocol("a call couldn't be written".into())))?;
+        self.round_trip_typed(id, &buf)
     }
 
-    fn set(&mut self, params: &[Param<'_>]) -> Result<(), CdpError> {
-        for chunk in params.chunks(BATCH) {
-            self.call("Storage.setCookies", SetCookies { cookies: chunk }, None)?;
-        }
-        Ok(())
+    fn call<P: Serialize>(
+        &mut self,
+        method: &str,
+        params: P,
+        session: Option<&str>,
+    ) -> Result<Value, CdpError> {
+        self.call_rpc(method, params, session).map_err(Into::into)
     }
 
-    /// Sets `cookies` in the browser's default context.
+    /// Reads the keys (and host-only flags) of non-partitioned cookies currently in the
+    /// browser's default context via `Storage.getCookies`. Cookie values are discarded
+    /// during JSON parsing and never retained in memory.
     ///
     /// # Errors
-    /// The browser couldn't be reached or refused them.
-    pub fn set_cookies(&mut self, cookies: &[&InCookie]) -> Result<(), CdpError> {
+    /// The browser couldn't be reached or refused the call.
+    pub fn get_cookie_keys(&mut self) -> Result<BTreeSet<(CookieKey, bool)>, CdpError> {
+        let res: GetCookiesResult = self
+            .call_rpc("Storage.getCookies", json!({}), None)
+            .map_err(CdpError::from)?;
+        Ok(parse_cookie_keys(res.cookies))
+    }
+
+    fn set(&mut self, params: &[Param<'_>]) -> Result<Vec<RejectedCookie>, CdpError> {
+        let mut rejected = Vec::new();
+        for chunk in params.chunks(BATCH) {
+            match self.call_rpc::<_, Value>(
+                "Storage.setCookies",
+                SetCookies { cookies: chunk },
+                None,
+            ) {
+                Ok(_) => {}
+                Err(RpcCallError::Rejected(reason)) => {
+                    if chunk.len() == 1 {
+                        rejected.push(RejectedCookie {
+                            key: chunk[0].meta.key.clone(),
+                            host_only: chunk[0].meta.host_only,
+                            reason,
+                        });
+                    } else {
+                        for single in chunk {
+                            match self.call_rpc::<_, Value>(
+                                "Storage.setCookies",
+                                SetCookies {
+                                    cookies: std::slice::from_ref(single),
+                                },
+                                None,
+                            ) {
+                                Ok(_) => {}
+                                Err(RpcCallError::Rejected(single_reason)) => {
+                                    rejected.push(RejectedCookie {
+                                        key: single.meta.key.clone(),
+                                        host_only: single.meta.host_only,
+                                        reason: single_reason,
+                                    });
+                                }
+                                Err(RpcCallError::Cdp(e)) => return Err(e),
+                            }
+                        }
+                    }
+                }
+                Err(RpcCallError::Cdp(e)) => return Err(e),
+            }
+        }
+        Ok(rejected)
+    }
+
+    /// Sets `cookies` in the browser's default context in batches of up to 200, falling
+    /// back to per-cookie calls if Chromium rejects a batch so one bad cookie cannot
+    /// poison the rest. Returns any cookies Chromium refused (metadata only).
+    ///
+    /// # Errors
+    /// The browser couldn't be reached or broke the protocol.
+    pub fn set_cookies(&mut self, cookies: &[&InCookie]) -> Result<Vec<RejectedCookie>, CdpError> {
         let params: Vec<Param<'_>> = cookies
             .iter()
             .map(|c| Param {
@@ -435,13 +603,18 @@ impl Cdp {
                 same_site: SameSite::Unspecified,
                 expires: None,
                 bound_hint: false,
+                source_scheme: SourceScheme::Secure,
             })
             .collect();
         let params: Vec<Param<'_>> = metas
             .iter()
             .map(|meta| Param { meta, value: None })
             .collect();
-        self.set(&params)
+        let rejected = self.set(&params)?;
+        if let Some(first) = rejected.first() {
+            return Err(CdpError::Protocol(first.reason.clone()));
+        }
+        Ok(())
     }
 
     /// A flattened session attached to a page target, and the target when one was opened
@@ -595,6 +768,7 @@ mod tests {
             same_site: SameSite::Unspecified,
             expires: None,
             bound_hint: false,
+            source_scheme: SourceScheme::Unspecified,
         };
         let v = Secret::new("not-a-real-value".to_owned());
         let p = serde_json::to_value(Param {
@@ -605,7 +779,8 @@ mod tests {
         assert_eq!(
             p,
             json!({ "name": "sid", "value": "not-a-real-value", "url": "https://example.com/",
-                    "path": "/", "secure": true, "httpOnly": true })
+                    "path": "/", "secure": true, "httpOnly": true,
+                    "sourceScheme": "Secure", "sourcePort": 443 })
         );
         meta.host_only = false;
         meta.same_site = SameSite::Lax;
@@ -620,5 +795,130 @@ mod tests {
         assert_eq!(p["value"], "");
         assert_eq!(p["expires"], 1, "a removal is set expired");
         assert!(p.get("url").is_none());
+    }
+
+    #[test]
+    fn params_preserve_source_scheme_and_port_without_forcing_secure() {
+        let v = Secret::new("not-a-real-value".to_owned());
+        // Case 1: domain cookie with secure=false & source_scheme=Secure (.google.com SID)
+        let google_sid = CookieMeta {
+            key: CookieKey {
+                domain: "google.com".into(),
+                name: "SID".into(),
+                path: "/".into(),
+            },
+            host_only: false,
+            secure: false,
+            http_only: false,
+            same_site: SameSite::Unspecified,
+            expires: Some(2_000_000_000),
+            bound_hint: false,
+            source_scheme: SourceScheme::Secure,
+        };
+        let p = serde_json::to_value(Param {
+            meta: &google_sid,
+            value: Some(&v),
+        })
+        .unwrap();
+        assert_eq!(p["domain"], ".google.com");
+        assert!(p.get("url").is_none());
+        assert_eq!(p["secure"], false);
+        assert_eq!(p["sourceScheme"], "Secure");
+        assert_eq!(p["sourcePort"], 443);
+
+        // Case 2: host-only cookie with secure=false & source_scheme=Secure (must keep http://
+        // url so Chromium does not silently force secure=true, while setting sourceScheme=Secure).
+        let host_secure_origin = CookieMeta {
+            key: CookieKey {
+                domain: "flow.google.com".into(),
+                name: "pref".into(),
+                path: "/".into(),
+            },
+            host_only: true,
+            secure: false,
+            http_only: false,
+            same_site: SameSite::Lax,
+            expires: None,
+            bound_hint: false,
+            source_scheme: SourceScheme::Secure,
+        };
+        let p = serde_json::to_value(Param {
+            meta: &host_secure_origin,
+            value: Some(&v),
+        })
+        .unwrap();
+        assert_eq!(p["url"], "http://flow.google.com/");
+        assert!(p.get("domain").is_none());
+        assert_eq!(p["secure"], false);
+        assert_eq!(p["sourceScheme"], "Secure");
+        assert_eq!(p["sourcePort"], 443);
+
+        // Case 3: legacy/Unspecified source_scheme with secure=false defaults to Secure/443.
+        let mut unspecified = host_secure_origin.clone();
+        unspecified.source_scheme = SourceScheme::Unspecified;
+        let p = serde_json::to_value(Param {
+            meta: &unspecified,
+            value: Some(&v),
+        })
+        .unwrap();
+        assert_eq!(p["url"], "http://flow.google.com/");
+        assert_eq!(p["sourceScheme"], "Secure");
+        assert_eq!(p["sourcePort"], 443);
+
+        // Case 4: explicitly NonSecure cookie with secure=false emits NonSecure/80.
+        let mut non_secure = host_secure_origin;
+        non_secure.source_scheme = SourceScheme::NonSecure;
+        let p = serde_json::to_value(Param {
+            meta: &non_secure,
+            value: Some(&v),
+        })
+        .unwrap();
+        assert_eq!(p["url"], "http://flow.google.com/");
+        assert_eq!(p["secure"], false);
+        assert_eq!(p["sourceScheme"], "NonSecure");
+        assert_eq!(p["sourcePort"], 80);
+
+        // Case 5: secure=true always emits Secure/443 even if source_scheme were NonSecure.
+        let mut always_secure = non_secure;
+        always_secure.secure = true;
+        let p = serde_json::to_value(Param {
+            meta: &always_secure,
+            value: Some(&v),
+        })
+        .unwrap();
+        assert_eq!(p["url"], "https://flow.google.com/");
+        assert_eq!(p["sourceScheme"], "Secure");
+        assert_eq!(p["sourcePort"], 443);
+    }
+
+    #[test]
+    fn get_cookies_parses_metadata_only_and_skips_partitioned_and_invalid() {
+        let payload = json!({
+            "cookies": [
+                { "domain": ".Google.com", "name": "SID", "path": "/", "value": "secret-1", "secure": false },
+                { "domain": "flow.google.com", "name": "host_sid", "path": "/app", "value": "secret-2", "secure": true },
+                { "domain": ".example.com", "name": "part", "path": "/", "value": "secret-3", "partitionKey": { "topLevelSite": "https://a.example", "hasCrossSiteAncestor": false } },
+                { "domain": "127.0.0.1", "name": "local", "path": "/", "value": "secret-4" }
+            ]
+        });
+        let res: GetCookiesResult = serde_json::from_value(payload).unwrap();
+        let keys = parse_cookie_keys(res.cookies);
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&(
+            CookieKey {
+                domain: "google.com".into(),
+                name: "SID".into(),
+                path: "/".into(),
+            },
+            false
+        )));
+        assert!(keys.contains(&(
+            CookieKey {
+                domain: "flow.google.com".into(),
+                name: "host_sid".into(),
+                path: "/app".into(),
+            },
+            true
+        )));
     }
 }

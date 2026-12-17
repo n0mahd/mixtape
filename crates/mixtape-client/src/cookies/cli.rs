@@ -86,9 +86,13 @@ pub fn run(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "sync" => {
-            only(rest, &[])?;
+            only(rest, &["--force"])?;
             let config = Config::load(&paths.config)?;
-            let t = super::tick_explicit(paths, &config, &mut super::Engine::default());
+            let t = if rest.contains(&"--force") {
+                super::tick_force(paths, &config, &mut super::Engine::default(), true)
+            } else {
+                super::tick_explicit(paths, &config, &mut super::Engine::default())
+            };
             for l in &t.lines {
                 println!("{l}");
             }
@@ -326,7 +330,11 @@ fn launch(paths: &Paths, args: &[&str]) -> Result<ExitCode, String> {
     }
     if let Some(mut cfg) = config {
         cfg.cookies.cdp_port = opened.port;
-        let t = super::tick(paths, &cfg, &mut super::Engine::default());
+        let t = if opened.already_running {
+            super::tick(paths, &cfg, &mut super::Engine::default())
+        } else {
+            super::tick_force(paths, &cfg, &mut super::Engine::default(), false)
+        };
         for l in &t.lines {
             println!("{l}");
         }
@@ -479,6 +487,12 @@ mod tests {
             ExitCode::FAILURE,
             "sync reports failure when hub is unreachable even without local consent"
         );
+        assert_eq!(
+            run(&paths, &["sync", "--force"]).unwrap(),
+            ExitCode::FAILURE,
+            "sync --force is accepted and fails cleanly when hub is unreachable"
+        );
+        assert!(run(&paths, &["sync", "--unknown"]).is_err());
         assert!(
             is_local(&["status"])
                 && is_local(&[])
