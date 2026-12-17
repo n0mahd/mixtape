@@ -62,11 +62,17 @@ pub(crate) fn known_confirm_action(s: &AppState, w: &Writer, action: &str) -> bo
         })
 }
 
-/// Signing a brand-new unauthenticated desktop app into the hub, or applying a Mixtape Hub
-/// binary self-update, always requires a fresh passkey tap even when the browser session is
-/// already unlocked.
-fn requires_fresh_tap(action: &str) -> bool {
-    action.starts_with("app_signin:") || action == CONFIRM_HUB_UPDATE
+/// Signing a brand-new unauthenticated desktop app into the hub, applying a Mixtape Hub
+/// binary self-update, or approving a browser hand-off for any such action always requires
+/// a fresh passkey tap even when the browser session is already unlocked.
+fn requires_fresh_tap(w: &Writer, action: &str) -> bool {
+    if crate::app_signin::action_requires_fresh_tap(action) {
+        return true;
+    }
+    action
+        .strip_prefix("app_confirm:")
+        .and_then(|id| w.auth.confirm_handoffs.pending_action(id))
+        .is_some_and(|inner| crate::app_signin::action_requires_fresh_tap(&inner))
 }
 
 /// Starts a confirmation for one sensitive action, by the signed-in owner. If the owner
@@ -100,7 +106,7 @@ pub(crate) async fn confirm_start(
             "That confirmation expired or was already used. Start the action again.".into(),
         ));
     }
-    if !requires_fresh_tap(&req.action) && w.auth.is_verified(&session) {
+    if !requires_fresh_tap(w, &req.action) && w.auth.is_verified(&session) {
         return Ok(Json(Granted {
             grant: w.auth.grant(&session, &req.action),
         })

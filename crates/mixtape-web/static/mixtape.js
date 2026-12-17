@@ -1716,10 +1716,9 @@
   var restartStartVersion = "";
   var restartDeadline = 0;
   var activeAction = ""; // "" | "desktop_install" | "desktop_restart" | "hub_apply" | "hub_check"
-  var explicitError = null; // { target: "desktop"|"hub", message: string }
+  var explicitError = null; // { target: "desktop"|"hub", action: "hub_check"|"hub_apply"|"desktop_install"|"desktop_restart", message: string }
   var handoffState = null; // { code: string, approve: string, cancel: fn }
 
-  var isIOSApp = /\bMixtapeIOS\//.test(navigator.userAgent);
   var inApp = /\bMixtape(?:Desktop|IOS)\//.test(navigator.userAgent);
 
   function csrfToken() {
@@ -1945,7 +1944,7 @@
         if (hubState && hubState.state === "restarting") {
           hubState = Object.assign({}, hubState, { state: "available" });
         }
-        explicitError = { target: "hub", message: "Hub is taking longer than expected to restart. Reload to check." };
+        explicitError = { target: "hub", action: "hub_apply", message: "Hub is taking longer than expected to restart. Reload to check." };
         activeAction = "";
         renderAll();
         return;
@@ -2052,7 +2051,7 @@
       if (st && typeof st === "object") applyDesktopStatus(st);
       else fetchDesktopStatus();
       if (st && st.state === "error") {
-        explicitError = { target: "desktop", message: plainError(st.error, "Couldn't install the Desktop update. Try again.") };
+        explicitError = { target: "desktop", action: "desktop_install", message: plainError(st.error, "Couldn't install the Desktop update. Try again.") };
         renderAll();
       }
       try {
@@ -2061,7 +2060,7 @@
     }, function (err) {
       activeAction = "";
       stopDesktopPoll();
-      explicitError = { target: "desktop", message: plainError(err, "Couldn't install the Desktop update. Try again.") };
+      explicitError = { target: "desktop", action: "desktop_install", message: plainError(err, "Couldn't install the Desktop update. Try again.") };
       fetchDesktopStatus().then(renderAll);
     });
   }
@@ -2076,7 +2075,7 @@
       // App exits cleanly as updated binary takes over.
     }, function (err) {
       activeAction = "";
-      explicitError = { target: "desktop", message: plainError(err, "Couldn't restart Mixtape Desktop. Try again.") };
+      explicitError = { target: "desktop", action: "desktop_restart", message: plainError(err, "Couldn't restart Mixtape Desktop. Try again.") };
       setPopoverOpen(true);
       renderAll();
     });
@@ -2119,7 +2118,7 @@
       });
     }).catch(function (err) {
       activeAction = "";
-      explicitError = { target: "hub", message: plainError(err, "Couldn't update Mixtape Hub. Try again.") };
+      explicitError = { target: "hub", action: "hub_apply", message: plainError(err, "Couldn't update Mixtape Hub. Try again.") };
       if (hubState && (hubState.state === "downloading" || hubState.state === "applying")) {
         hubState = Object.assign({}, hubState, { state: "available" });
       }
@@ -2136,7 +2135,7 @@
       activeAction = "";
       if (data && typeof data === "object") {
         if (data.state === "error") {
-          explicitError = { target: "hub", message: plainError(data.error, "Couldn't check for updates. Try again.") };
+          explicitError = { target: "hub", action: "hub_check", message: plainError(data.error, "Couldn't check for updates. Try again.") };
         }
         applyHubStatus(data);
       } else {
@@ -2144,7 +2143,7 @@
       }
     }, function (err) {
       activeAction = "";
-      explicitError = { target: "hub", message: plainError(err, "Couldn't check for updates. Try again.") };
+      explicitError = { target: "hub", action: "hub_check", message: plainError(err, "Couldn't check for updates. Try again.") };
       renderAll();
     });
   }
@@ -2172,7 +2171,8 @@
   }
 
   function shouldShowTrigger() {
-    return hasDesktopUpdate() || hasHubUpdate() || hubBuildsWaiting() > 0 || !!explicitError;
+    var showErr = !!(explicitError && explicitError.action !== "hub_check");
+    return hasDesktopUpdate() || hasHubUpdate() || hubBuildsWaiting() > 0 || showErr;
   }
 
   function computeButtonView() {
@@ -2268,6 +2268,34 @@
     return btn;
   }
 
+  function buildHandoffBox(extraCls) {
+    var hf = document.createElement("div");
+    hf.className = extraCls ? "rail-update-handoff " + extraCls : "rail-update-handoff";
+    hf.setAttribute("role", "status");
+    hf.setAttribute("data-handoff", "");
+    var hfText = document.createElement("span");
+    hfText.textContent = "Confirm with your passkey in the browser (code ";
+    var codeEl = document.createElement("code");
+    codeEl.className = "mono";
+    codeEl.textContent = handoffState.code;
+    hfText.appendChild(codeEl);
+    hfText.appendChild(document.createTextNode(")."));
+    var hfActions = document.createElement("div");
+    hfActions.className = "rail-update-handoff-actions";
+    var openLink = document.createElement("a");
+    openLink.href = handoffState.approve;
+    openLink.target = "_blank";
+    openLink.rel = "noopener";
+    openLink.className = "button-ink button-small";
+    openLink.textContent = "Confirm in browser";
+    var cancelBtn = makeButton("Cancel", "button-plain button-small", false, handoffState.cancel);
+    hfActions.appendChild(openLink);
+    hfActions.appendChild(cancelBtn);
+    hf.appendChild(hfText);
+    hf.appendChild(hfActions);
+    return hf;
+  }
+
   function renderPopover() {
     var pop = document.querySelector("[data-update-pop]");
     if (!pop) return;
@@ -2330,9 +2358,12 @@
           null
         ));
       } else if (hState === "downloading" || hState === "applying" || activeAction === "hub_apply") {
+        var hubSub = handoffState
+          ? "Confirm with your passkey in the browser…"
+          : (hState === "applying" ? "Installing update…" : "Downloading update…");
         pop.appendChild(buildPopoverRow(
           "Updating Mixtape Hub…",
-          hState === "applying" ? "Installing update…" : "Downloading update…",
+          hubSub,
           null
         ));
       } else if (hState === "available") {
@@ -2396,30 +2427,7 @@
 
     // 4. Desktop passkey browser hand-off (when confirming Hub update without a local Desktop passkey)
     if (handoffState) {
-      var hf = document.createElement("div");
-      hf.className = "rail-update-handoff";
-      hf.setAttribute("role", "status");
-      var hfText = document.createElement("span");
-      hfText.textContent = "Confirm with your passkey in the browser (code ";
-      var codeEl = document.createElement("code");
-      codeEl.className = "mono";
-      codeEl.textContent = handoffState.code;
-      hfText.appendChild(codeEl);
-      hfText.appendChild(document.createTextNode(")."));
-      var hfActions = document.createElement("div");
-      hfActions.className = "rail-update-handoff-actions";
-      var openLink = document.createElement("a");
-      openLink.href = handoffState.approve;
-      openLink.target = "_blank";
-      openLink.rel = "noopener";
-      openLink.className = "button-ink button-small";
-      openLink.textContent = "Confirm in browser";
-      var cancelBtn = makeButton("Cancel", "button-plain button-small", false, handoffState.cancel);
-      hfActions.appendChild(openLink);
-      hfActions.appendChild(cancelBtn);
-      hf.appendChild(hfText);
-      hf.appendChild(hfActions);
-      pop.appendChild(hf);
+      pop.appendChild(buildHandoffBox(""));
     }
 
     // 5. Explicit error row (only after an explicit user click failed)
@@ -2431,14 +2439,12 @@
       errMsg.className = "rail-update-err-msg";
       errMsg.textContent = explicitError.message;
       var retryBtn = makeButton("Try again", "button-plain button-small", !!activeAction, function () {
-        var target = explicitError ? explicitError.target : "hub";
+        var action = explicitError ? explicitError.action : "";
         explicitError = null;
-        if (target === "desktop") {
-          if (desktopActiveState() === "ready_to_restart") runDesktopRestart();
-          else runDesktopInstall();
-        } else {
-          runHubApply();
-        }
+        if (action === "desktop_restart") runDesktopRestart();
+        else if (action === "desktop_install") runDesktopInstall();
+        else if (action === "hub_check") runHubCheck();
+        else if (action === "hub_apply") runHubApply();
       });
       errBox.appendChild(errMsg);
       errBox.appendChild(retryBtn);
@@ -2456,6 +2462,8 @@
     wrap.hidden = !show;
     if (!show) {
       if (popoverOpen) setPopoverOpen(false, false);
+      var pop = document.querySelector("[data-update-pop]");
+      if (pop) pop.replaceChildren();
       return;
     }
 
@@ -2472,6 +2480,7 @@
   function renderSettingsHubUpdates() {
     var box = document.querySelector("[data-hub-updates]");
     if (!box) return;
+    if (!hubState && !activeAction && !explicitError && !handoffState) return;
     var statusEl = box.querySelector("[data-hub-update-status]");
     var checkBtn = box.querySelector("[data-hub-update-check]");
     var applyBtn = box.querySelector("[data-hub-update-apply]");
@@ -2481,6 +2490,20 @@
     var hVer = formatVer(hubState && hubState.latest_version);
     var canSelfHub = !!(hubState && hubState.can_self_update_hub);
     var canStage = !!(hubState && hubState.can_stage_clients);
+
+    var existingHf = box.querySelector(".hub-update-handoff");
+    if (handoffState) {
+      var nextHf = buildHandoffBox("hub-update-handoff");
+      if (existingHf) {
+        existingHf.replaceWith(nextHf);
+      } else {
+        var adv = box.querySelector(".hub-update-advanced");
+        if (adv) box.insertBefore(nextHf, adv);
+        else box.appendChild(nextHf);
+      }
+    } else if (existingHf) {
+      existingHf.remove();
+    }
 
     if (errEl) {
       if (explicitError && explicitError.target === "hub") {
@@ -2515,7 +2538,11 @@
     }
 
     if (hState === "downloading" || hState === "applying" || activeAction === "hub_apply") {
-      if (statusEl) statusEl.textContent = hState === "applying" ? "Installing update…" : "Downloading update…";
+      if (statusEl) {
+        statusEl.textContent = handoffState
+          ? "Confirm with your passkey in the browser…"
+          : (hState === "applying" ? "Installing update…" : "Downloading update…");
+      }
       if (checkBtn) checkBtn.hidden = true;
       if (applyBtn) {
         applyBtn.disabled = true;

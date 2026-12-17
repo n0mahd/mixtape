@@ -359,6 +359,7 @@ body::before {
 .hub-update-title { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .hub-update-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; flex: none; }
 .hub-update-actions [hidden] { display: none; }
+.hub-update-handoff { padding: 10px 14px; font-size: 13px; }
 .hub-update-advanced { padding: 8px 14px 12px; border-top: 1px solid var(--hair); }
 
 /* Collapsed icon-only desktop rail support (html[data-rail-collapsed="true"]). */

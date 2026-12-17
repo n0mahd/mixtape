@@ -1309,9 +1309,55 @@ fn passkey_prompt_cancel(webview: Webview) -> Result<(), String> {
     Ok(())
 }
 
+/// Builds a top-frame, origin- and path-checked script that delivers a Desktop `UpdateStatus`
+/// snapshot to the paired Hub webview (`hub_window::LABEL`) without granting `core:event:*`
+/// permissions to remote Hub pages.
+pub(crate) fn build_hub_update_status_push_script(
+    hub_origin: &str,
+    status: &UpdateStatus,
+) -> Option<String> {
+    let origin_js = serde_json::to_string(hub_origin).ok()?;
+    let payload_js = serde_json::to_string(status)
+        .ok()?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+        .replace("</", "<\\/");
+    Some(format!(
+        r#"(function () {{
+  var HUB_ORIGIN = {origin_js};
+  if (window !== window.top || window.location.origin !== HUB_ORIGIN) return;
+  var p = (window.location.pathname || "").toLowerCase();
+  if (p === "/a" || p.indexOf("/a/") === 0 || p === "/s" || p.indexOf("/s/") === 0 || p === "/board/preview" || p.indexOf("/board/preview/") === 0) return;
+  if (!window.__MIXTAPE_DESKTOP__) return;
+  try {{
+    document.dispatchEvent(new CustomEvent("mixtape:desktop-update", {{ detail: {payload_js} }}));
+  }} catch (_) {{}}
+}})();"#
+    ))
+}
+
+fn notify_hub_update_changed(app: &AppHandle, status: &UpdateStatus) {
+    let Some(wv) = app.get_webview(hub_window::LABEL) else {
+        return;
+    };
+    let Ok(url) = wv.url() else {
+        return;
+    };
+    let Some(origin) = hub_window::active_origin() else {
+        return;
+    };
+    if hub_window::verify_update_status_origin(hub_window::LABEL, &url, Some(&origin)).is_err() {
+        return;
+    }
+    if let Some(script) = build_hub_update_status_push_script(&origin, status) {
+        let _ = wv.eval(script);
+    }
+}
+
 fn notify_update_changed(app: &AppHandle, status: &UpdateStatus) {
     refresh_tray(app);
     let _ = app.emit_to(MAIN_LABEL, UPDATE_STATUS_CHANGED, status);
+    notify_hub_update_changed(app, status);
 }
 
 #[tauri::command]
@@ -3228,5 +3274,37 @@ mod tests {
             super::tray_update_label(&make(UpdateState::Error, None)),
             "Check for updates…"
         );
+    }
+
+    #[test]
+    fn hub_update_status_push_script_guards_origin_paths_and_escapes_payload() {
+        use crate::updater::{UpdateState, UpdateStatus};
+
+        let status = UpdateStatus {
+            state: UpdateState::Available,
+            current_version: "0.1.4".to_owned(),
+            latest_version: Some("0.2.0".to_owned()),
+            release_url: None,
+            asset_name: None,
+            checked_at_unix: Some(1_700_000_000),
+            message: Some("Ready</script>\u{2028}now".to_owned()),
+            error: None,
+            can_self_update: true,
+            can_restart: false,
+            unsupported_reason: None,
+        };
+        let script =
+            super::build_hub_update_status_push_script("https://hub.example.ts.net:7443", &status)
+                .expect("push script");
+        assert!(script.contains("var HUB_ORIGIN = \"https://hub.example.ts.net:7443\";"));
+        assert!(script.contains("window !== window.top || window.location.origin !== HUB_ORIGIN"));
+        assert!(script.contains("p.indexOf(\"/a/\") === 0"));
+        assert!(script.contains("p.indexOf(\"/s/\") === 0"));
+        assert!(script.contains("p.indexOf(\"/board/preview/\") === 0"));
+        assert!(script.contains("if (!window.__MIXTAPE_DESKTOP__) return;"));
+        assert!(script.contains("mixtape:desktop-update"));
+        assert!(script.contains("\"latest_version\":\"0.2.0\""));
+        assert!(!script.contains("</script>"));
+        assert!(!script.contains('\u{2028}'));
     }
 }

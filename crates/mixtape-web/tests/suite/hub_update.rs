@@ -355,3 +355,149 @@ async fn updates_apply_requires_fresh_hub_update_grant_stages_dist_and_triggers_
         f.new_bin
     );
 }
+
+fn enrol_test_passkey(state_dir: &std::path::Path) {
+    use p256::ecdsa::SigningKey;
+
+    let signing_key = SigningKey::from_slice(&[7_u8; 32]).unwrap();
+    let point = signing_key.verifying_key().to_sec1_point(false);
+    let raw = point.as_bytes();
+    let b64 = mixtape_signer::b64url;
+    let cred_id = b"hub-update-passkey-1";
+    let passkey = format!(
+        r#"{{"cred":{{"cred_id":"{}","cred":{{"type_":"ES256","key":{{"EC_EC2":{{"curve":"SECP256R1","x":"{}","y":"{}"}}}}}},"counter":0,"transports":null,"user_verified":true,"backup_eligible":false,"backup_state":false,"registration_policy":"required","extensions":{{"cred_protect":"NotRequested","hmac_create_secret":"NotRequested","appid":"NotRequested","cred_props":"NotRequested"}},"attestation":{{"data":"None","metadata":"None"}},"attestation_format":"none"}}}}"#,
+        b64(cred_id),
+        b64(&raw[1..33]),
+        b64(&raw[33..65])
+    );
+    let store = format!(
+        r#"{{"user_id":"00000000-0000-4000-8000-000000000001","keys":[{{"name":"Laptop","added":0,"last_used":null,"passkey":{passkey}}}]}}"#
+    );
+    fs::create_dir_all(state_dir).unwrap();
+    fs::write(state_dir.join("passkeys.json"), store).unwrap();
+}
+
+fn verified_hub_with_passkey() -> TestHub {
+    let builder = TestHub::builder().applied_update();
+    enrol_test_passkey(builder.state_dir());
+    builder.build_with(
+        |w, cookie| {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(header::COOKIE, cookie.parse().unwrap());
+            let session_key = w.auth.session_key(&h).expect("test session key");
+            w.auth.mark_verified(&session_key);
+            assert!(
+                w.auth.is_verified(&session_key),
+                "session must be actively verified for this test"
+            );
+            assert!(w.signer.has_keys(), "test passkey must be enrolled");
+        },
+        |s| s,
+    )
+}
+
+fn owner_post_json(hub: &TestHub, path: &str, body: &serde_json::Value) -> Request<Body> {
+    Request::post(path)
+        .header("tailscale-user-login", &hub.login)
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &hub.cookie)
+        .header("x-mixtape-csrf", &hub.csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn hub_update_confirm_and_app_handoff_require_fresh_passkey_tap_even_when_session_verified() {
+    let hub = verified_hub_with_passkey();
+
+    // Sanity check: an ordinary sensitive action on the verified session shortcuts to a grant.
+    let cached = hub
+        .send(owner_post_json(
+            &hub,
+            "/auth/app/confirm/start",
+            &json!({ "action": "create_token" }),
+        ))
+        .await;
+    assert_eq!(cached.status, StatusCode::OK, "{}", cached.text());
+    assert!(
+        cached.json()["grant"].as_str().is_some(),
+        "verified session should still shortcut non-fresh-tap actions"
+    );
+
+    // Direct `/auth/confirm/start` for `hub_update` must demand a fresh WebAuthn challenge.
+    let direct = hub
+        .send(owner_post_json(
+            &hub,
+            "/auth/confirm/start",
+            &json!({ "action": "hub_update" }),
+        ))
+        .await;
+    assert_eq!(direct.status, StatusCode::OK, "{}", direct.text());
+    let dj = direct.json();
+    assert!(
+        dj.get("grant").is_none(),
+        "direct hub_update must never shortcut from verified session: {dj}"
+    );
+    assert!(
+        dj["flow"].as_str().is_some(),
+        "expected WebAuthn flow: {dj}"
+    );
+    assert!(
+        dj["options"]["publicKey"]["challenge"].as_str().is_some(),
+        "expected WebAuthn challenge: {dj}"
+    );
+
+    // Desktop/app hand-off `POST /auth/app/confirm/start` for `hub_update` must NOT shortcut-mint
+    // a grant even while `is_verified == true`, and must return the Hub update description.
+    let handoff = hub
+        .send(owner_post_json(
+            &hub,
+            "/auth/app/confirm/start",
+            &json!({ "action": "hub_update" }),
+        ))
+        .await;
+    assert_eq!(handoff.status, StatusCode::OK, "{}", handoff.text());
+    let hj = handoff.json();
+    assert!(
+        hj.get("grant").is_none(),
+        "app confirm start for hub_update must never shortcut from verified session: {hj}"
+    );
+    assert_eq!(hj["summary"], "Confirm updating Mixtape Hub.");
+    assert!(hj["poll"].as_str().is_some(), "expected poll secret: {hj}");
+    assert!(hj["code"].as_str().is_some(), "expected 6-digit code: {hj}");
+    let approve_url = hj["approve"].as_str().expect("approve URL");
+    let id = approve_url
+        .rsplit_once("/auth/app/confirm/")
+        .map(|(_, id)| id)
+        .expect("approve URL must end with /auth/app/confirm/<id>");
+
+    // Approving that `app_confirm:<id>` hand-off via `/auth/confirm/start` must ALSO require
+    // a fresh WebAuthn passkey tap (never satisfied by the active verification window).
+    let approve_start = hub
+        .send(owner_post_json(
+            &hub,
+            "/auth/confirm/start",
+            &json!({ "action": format!("app_confirm:{id}") }),
+        ))
+        .await;
+    assert_eq!(
+        approve_start.status,
+        StatusCode::OK,
+        "{}",
+        approve_start.text()
+    );
+    let aj = approve_start.json();
+    assert!(
+        aj.get("grant").is_none(),
+        "app_confirm:<id> for hub_update must never shortcut from verified session: {aj}"
+    );
+    assert!(
+        aj["flow"].as_str().is_some(),
+        "expected WebAuthn flow for app_confirm:<id>: {aj}"
+    );
+    assert!(
+        aj["options"]["publicKey"]["challenge"].as_str().is_some(),
+        "expected WebAuthn challenge for app_confirm:<id>: {aj}"
+    );
+}

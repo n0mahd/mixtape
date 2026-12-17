@@ -93,6 +93,8 @@
   var btoaFn = window.btoa.bind(window);
   var StringFromCharCode = String.fromCharCode;
   var decodeURIComponentFn = window.decodeURIComponent;
+  var addDocListener = document.addEventListener.bind(document);
+  var removeDocListener = document.removeEventListener.bind(document);
 
   function toB64(input) {
     if (typeof input === "string") return input;
@@ -247,8 +249,23 @@
     return false;
   }
 
+  function onUpdateStatusChanged(cb) {
+    if (typeof cb !== "function") return function () {};
+    var handler = function (ev) {
+      if (window !== window.top || window.location.origin !== HUB_ORIGIN) return;
+      if (isUntrustedArtifactPath(window.location.pathname || "")) return;
+      if (ev && ev.detail && typeof ev.detail === "object") {
+        try { cb(ev.detail); } catch (_) {}
+      }
+    };
+    addDocListener("mixtape:desktop-update", handler);
+    return function () {
+      removeDocListener("mixtape:desktop-update", handler);
+    };
+  }
+
   // Expose the strictly path-scoped desktop bridge on `/_desktop/this-machine`,
-  // and expose ONLY the 4 Desktop self-updater methods on other non-artifact paired Hub pages
+  // and expose ONLY the Desktop self-updater methods on other non-artifact paired Hub pages
   // (so the bottom-left sidebar update control works in 1 click from any page without widening
   // `this-machine` settings IPCs like `set_cookie_consent`, `set_board_remote_actions`, or `set_t3_overlay`).
   // Untrusted user/agent artifact and Work Board preview pages never receive Desktop or passkey IPC bridges.
@@ -291,13 +308,15 @@
             getUpdateStatus: function () { return callDesktopIpc("get_update_status", {}); },
             checkForUpdates: function () { return callDesktopIpc("check_for_updates", {}); },
             installAppUpdate: function () { return callDesktopIpc("install_app_update", {}); },
-            restartToUpdate: function () { return callDesktopIpc("restart_to_update", {}); }
+            restartToUpdate: function () { return callDesktopIpc("restart_to_update", {}); },
+            onUpdateStatusChanged: onUpdateStatusChanged
           })
         : ObjectFreeze({
             getUpdateStatus: function () { return callDesktopIpc("get_update_status", {}); },
             checkForUpdates: function () { return callDesktopIpc("check_for_updates", {}); },
             installAppUpdate: function () { return callDesktopIpc("install_app_update", {}); },
-            restartToUpdate: function () { return callDesktopIpc("restart_to_update", {}); }
+            restartToUpdate: function () { return callDesktopIpc("restart_to_update", {}); },
+            onUpdateStatusChanged: onUpdateStatusChanged
           });
     try {
       ObjectDefineProperty(window, "__MIXTAPE_DESKTOP__", {

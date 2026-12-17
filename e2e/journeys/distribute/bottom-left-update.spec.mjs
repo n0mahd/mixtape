@@ -362,3 +362,164 @@ test("Desktop bridge flows through available -> downloading -> ready_to_restart 
     },
   );
 });
+
+test("failed Check now in Settings keeps error inline without revealing bottom-left Update button", async ({ owner, world }) => {
+  const restoreCheck = overrideResponse(
+    world,
+    "/updates/check",
+    jsonResponder({
+      state: "error",
+      current_version: "0.1.4",
+      latest_version: null,
+      checked_at_unix: Math.floor(Date.now() / 1000),
+      can_self_update_hub: true,
+      can_stage_clients: true,
+      hub_managed_reason: null,
+      staged_targets: [],
+      error: "No internet connection right now.",
+      builds_waiting: 0,
+    }),
+  );
+
+  try {
+    await owner.goto("/settings#updates");
+    await expect(owner.locator("#rail-update")).toBeHidden();
+    const updatesBox = owner.locator("#updates");
+    await updatesBox.getByRole("button", { name: "Check now" }).click();
+
+    await expect(updatesBox.locator("[data-hub-update-error]")).toBeVisible();
+    await expect(updatesBox.locator("[data-hub-update-error]")).toContainText("No internet connection right now.");
+    await openNav(owner);
+    await expect(owner.locator("#rail-update")).toBeHidden();
+    await closeNav(owner);
+  } finally {
+    restoreCheck();
+  }
+});
+
+test("live mixtape:desktop-update event reveals bottom-left update button while idle on Home", async ({ owner, browser, world }) => {
+  const storageState = await owner.context().storageState();
+  await withContext(
+    browser,
+    {
+      baseURL: world.url,
+      viewport: { width: 1280, height: 800 },
+      storageState,
+    },
+    async ({ page }) => {
+      const problems = watchConsole(page);
+      await page.addInitScript(() => {
+        window.__MIXTAPE_DESKTOP__ = {
+          getUpdateStatus: () => Promise.resolve({
+            state: "idle",
+            current_version: "0.1.4",
+            latest_version: null,
+            can_self_update: true,
+            can_restart: false,
+          }),
+          installAppUpdate: () => Promise.resolve({ state: "downloading" }),
+          restartToUpdate: () => Promise.resolve(),
+        };
+      });
+
+      await page.goto("/");
+      await expect(page.locator("#rail-update")).toBeHidden();
+
+      await page.evaluate(() => {
+        document.dispatchEvent(new CustomEvent("mixtape:desktop-update", {
+          detail: {
+            state: "available",
+            current_version: "0.1.4",
+            latest_version: "0.2.1",
+            can_self_update: true,
+            can_restart: false,
+          },
+        }));
+      });
+
+      const trigger = page.locator("#rail-update-btn");
+      await expect(trigger).toBeVisible();
+      await expect(trigger).toHaveAttribute("data-state", "available");
+      await expect(trigger).toContainText("Update");
+
+      await trigger.click();
+      await expect(page.locator("#rail-update-pop")).toContainText("Mixtape Desktop v0.2.1 is ready");
+      expect(problems, "no console errors during live desktop update push").toEqual([]);
+    },
+  );
+});
+
+test("in-app browser passkey hand-off renders inline in Settings #updates with data-handoff", async ({ owner, browser, world }) => {
+  const restoreStatus = overrideResponse(
+    world,
+    "/updates/status",
+    jsonResponder({
+      state: "available",
+      current_version: "0.1.4",
+      latest_version: "0.1.5",
+      checked_at_unix: Math.floor(Date.now() / 1000),
+      can_self_update_hub: true,
+      can_stage_clients: true,
+      hub_managed_reason: null,
+      staged_targets: [],
+      error: null,
+      builds_waiting: 0,
+    }),
+  );
+  const restoreStart = overrideResponse(
+    world,
+    "/auth/app/confirm/start",
+    jsonResponder({
+      poll: "test-poll-secret",
+      approve: `${world.url}/auth/app/confirm/test-handoff-id`,
+      code: "123 456",
+      summary: "Confirm updating Mixtape Hub.",
+    }),
+  );
+  const restorePoll = overrideResponse(
+    world,
+    "/auth/app/confirm/poll",
+    jsonResponder({ waiting: true }),
+  );
+
+  try {
+    const storageState = await owner.context().storageState();
+    await withContext(
+      browser,
+      {
+        baseURL: world.url,
+        viewport: { width: 1280, height: 800 },
+        userAgent: "Mozilla/5.0 AppleWebKit/605.1.15 MixtapeDesktop/2",
+        storageState,
+      },
+      async ({ page }) => {
+        const problems = watchConsole(page);
+        await page.goto("/settings#updates");
+        const box = page.locator("[data-hub-updates]");
+        await expect(box.getByRole("button", { name: "Update Hub to v0.1.5" })).toBeVisible();
+        await box.getByRole("button", { name: "Update Hub to v0.1.5" }).click();
+
+        const handoff = box.locator("[data-handoff]");
+        await expect(handoff).toBeVisible();
+        await expect(handoff).toContainText("123 456");
+        await expect(handoff.getByRole("link", { name: "Confirm in browser" })).toBeVisible();
+        await expect(box.locator("[data-hub-update-status]")).toHaveText("Confirm with your passkey in the browser…");
+
+        // Popover also shows the hand-off message instead of Downloading update...
+        await page.locator("#rail-update-btn").click();
+        const pop = page.locator("#rail-update-pop");
+        await expect(pop).toContainText("Confirm with your passkey in the browser…");
+        await expect(pop.locator("[data-handoff]")).toBeVisible();
+        await page.keyboard.press("Escape");
+
+        await handoff.getByRole("button", { name: "Cancel" }).click();
+        await expect(box.locator("[data-handoff]")).toHaveCount(0);
+        expect(problems, "no console errors during inline hand-off").toEqual([]);
+      },
+    );
+  } finally {
+    restorePoll();
+    restoreStart();
+    restoreStatus();
+  }
+});
