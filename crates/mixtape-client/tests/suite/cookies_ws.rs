@@ -275,6 +275,18 @@ fn browser(ws_url: Option<String>, open_pages: bool) -> Browser {
                     "Network.deleteCookies" if msg["params"]["name"] == "stuck" => {
                         json!({ "id": id, "error": { "code": -32000, "message": "nope" } })
                     }
+                    "Storage.getCookies" => json!({ "id": id, "result": { "cookies": [
+                        { "domain": ".google.com", "name": "SID", "path": "/", "value": "never-retained-1", "secure": false },
+                        { "domain": "flow.google.com", "name": "host_cookie", "path": "/", "value": "never-retained-2", "secure": true },
+                        { "domain": ".example.com", "name": "partitioned", "path": "/", "value": "never-retained-3", "partitionKey": { "topLevelSite": "https://a.example", "hasCrossSiteAncestor": false } }
+                    ] } }),
+                    "Storage.setCookies"
+                        if msg["params"]["cookies"]
+                            .as_array()
+                            .is_some_and(|arr| arr.iter().any(|c| c["name"] == "poison")) =>
+                    {
+                        json!({ "id": id, "error": { "code": -32602, "message": "Invalid cookie fields" } })
+                    }
                     _ => json!({ "id": id, "result": {} }),
                 };
                 write_frame(&mut s, true, 1, reply.to_string().as_bytes());
@@ -502,4 +514,463 @@ fn a_dripping_answer_is_given_up_at_the_deadline() {
     let deadline = mixtape_client::cookies::ws::DEADLINE.as_secs_f64();
     assert!(matches!(err, CdpError::Unreachable(_)), "{err:?}");
     assert!(took >= deadline - 1.0 && took < deadline + 3.0, "{took}");
+}
+
+#[test]
+fn get_cookie_keys_reads_live_jar_metadata_without_partitioned_cookies() {
+    let b = browser(None, false);
+    let mut cdp = Cdp::connect(b.port).unwrap();
+    let keys = cdp.get_cookie_keys().unwrap();
+    drop(cdp);
+    assert_eq!(keys.len(), 2);
+    assert!(keys.contains(&(key("google.com", "SID"), false)));
+    assert!(keys.contains(&(key("flow.google.com", "host_cookie"), true)));
+    let calls = b.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["method"], "Storage.getCookies");
+    assert!(calls[0].get("sessionId").is_none());
+}
+
+#[test]
+fn batch_protocol_error_falls_back_to_per_cookie_so_one_bad_cookie_never_poisons_the_batch() {
+    let b = browser(None, false);
+    let mut cdp = Cdp::connect(b.port).unwrap();
+    let good_1 = incoming("google.com", "SID", false, "val-good-1");
+    let bad = incoming("bad.example", "poison", true, "val-bad-secret-never-logged");
+    let good_2 = incoming("flow.google.com", "session", true, "val-good-2");
+    let rejected = cdp.set_cookies(&[&good_1, &bad, &good_2]).unwrap();
+    drop(cdp);
+
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].key, key("bad.example", "poison"));
+    assert!(rejected[0].host_only);
+    assert!(
+        !rejected[0].reason.contains("val-bad-secret"),
+        "rejection reason must never contain a cookie value"
+    );
+
+    let calls = b.calls.lock().unwrap().clone();
+    // 1 initial batch of 3 (fails), then 3 single-cookie retries.
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0]["params"]["cookies"].as_array().unwrap().len(), 3);
+    assert_eq!(calls[1]["params"]["cookies"].as_array().unwrap().len(), 1);
+    assert_eq!(calls[1]["params"]["cookies"][0]["name"], "SID");
+    assert_eq!(calls[2]["params"]["cookies"].as_array().unwrap().len(), 1);
+    assert_eq!(calls[2]["params"]["cookies"][0]["name"], "poison");
+    assert_eq!(calls[3]["params"]["cookies"].as_array().unwrap().len(), 1);
+    assert_eq!(calls[3]["params"]["cookies"][0]["name"], "session");
+}
+
+fn spawn_stateful_cdp_browser(jar: Arc<Mutex<Vec<Value>>>, ws_connects: Arc<Mutex<usize>>) -> u16 {
+    let cdp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdp_port = cdp_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut kept_open = Vec::new();
+        for conn in cdp_listener.incoming() {
+            let Ok(mut s) = conn else { return };
+            let (path, headers) = read_head(&mut s);
+            if path == "/json/version" {
+                let body = json!({
+                    "Browser": "Chrome/155.0.0.0",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{cdp_port}/devtools/browser/drift-1")
+                })
+                .to_string();
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                kept_open.push(s);
+                continue;
+            }
+            *ws_connects.lock().unwrap() += 1;
+            upgrade(&mut s, &headers, false);
+            loop {
+                let mut h = [0u8; 1];
+                if s.peek(&mut h).map_or(true, |n| n == 0) {
+                    break;
+                }
+                let (_, op, p, _) = read_frame(&mut s);
+                if op == 8 {
+                    break;
+                }
+                let msg: Value = serde_json::from_slice(&p).unwrap();
+                let id = msg["id"].clone();
+                let method = msg["method"].as_str().unwrap_or_default();
+                let reply = match method {
+                    "Storage.getCookies" => {
+                        let cookies = jar.lock().unwrap().clone();
+                        json!({ "id": id, "result": { "cookies": cookies } })
+                    }
+                    "Storage.setCookies" => {
+                        let mut j = jar.lock().unwrap();
+                        for c in msg["params"]["cookies"].as_array().unwrap() {
+                            let name = c["name"].as_str().unwrap().to_owned();
+                            if name == "dropme" {
+                                continue;
+                            }
+                            let domain = c.get("domain").and_then(Value::as_str).map_or_else(
+                                || {
+                                    c["url"]
+                                        .as_str()
+                                        .unwrap()
+                                        .split("://")
+                                        .nth(1)
+                                        .unwrap()
+                                        .split('/')
+                                        .next()
+                                        .unwrap()
+                                        .to_owned()
+                                },
+                                str::to_owned,
+                            );
+                            let path = c["path"].as_str().unwrap_or("/").to_owned();
+                            j.retain(|existing| {
+                                !(existing["domain"] == domain
+                                    && existing["name"] == name
+                                    && existing["path"] == path)
+                            });
+                            j.push(json!({
+                                "domain": domain, "name": name, "path": path,
+                                "value": c["value"], "secure": c["secure"],
+                            }));
+                        }
+                        json!({ "id": id, "result": {} })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                write_frame(&mut s, true, 1, reply.to_string().as_bytes());
+            }
+        }
+    });
+    cdp_port
+}
+
+fn spawn_cookie_sync_hub(seen_sinces: Arc<Mutex<Vec<u64>>>) -> u16 {
+    let hub_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub_port = hub_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for conn in hub_listener.incoming() {
+            let Ok(mut s) = conn else { return };
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let trimmed = line.trim_end();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            let policy_json = json!({
+                "protocol": 1, "enabled": true, "role": "sink", "browser": null,
+                "policy": { "mode": "allowlist", "rules": [], "revoked": [], "version": 1 },
+                "hard_block_hosts": ["hub.example.ts.net"],
+                "hard_block_names": ["__Host-mixtape"],
+            });
+            let resp_body = if req_line.starts_with("GET /api/cookies/policy") {
+                policy_json.to_string()
+            } else {
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                let since = req["since"].as_u64().unwrap();
+                seen_sinces.lock().unwrap().push(since);
+                if since == 0 {
+                    json!({
+                        "protocol": 1, "enabled": true, "role": "sink", "browser": null,
+                        "policy": policy_json, "generation": 5, "full": true,
+                        "domains": ["google.com", "flow.google.com"],
+                        "cookies": [
+                            { "domain": "google.com", "name": "SID", "path": "/", "host_only": false,
+                              "secure": false, "http_only": false, "same_site": "unspecified",
+                              "expires": 4_000_000_000_i64, "bound_hint": false, "source_scheme": "secure",
+                              "value": "secret-sid-never-in-problem" },
+                            { "domain": "flow.google.com", "name": "session", "path": "/", "host_only": true,
+                              "secure": true, "http_only": true, "same_site": "lax",
+                              "expires": null, "bound_hint": false, "source_scheme": "secure",
+                              "value": "secret-flow-never-in-problem" },
+                            { "domain": "flow.google.com", "name": "dropme", "path": "/", "host_only": true,
+                              "secure": true, "http_only": true, "same_site": "lax",
+                              "expires": null, "bound_hint": false, "source_scheme": "secure",
+                              "value": "secret-dropme-never-in-problem" }
+                        ],
+                        "delete": []
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "protocol": 1, "enabled": true, "role": "sink", "browser": null,
+                        "policy": policy_json, "generation": 5, "full": false,
+                        "domains": [], "cookies": [], "delete": []
+                    })
+                    .to_string()
+                }
+            };
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            )
+            .unwrap();
+        }
+    });
+    hub_port
+}
+
+#[test]
+fn tick_detects_live_jar_drift_heals_with_single_cdp_connect_and_never_loops() {
+    use mixtape_client::config::{ArtifactsConfig, Config, CookiesConfig, Paths};
+    use mixtape_client::cookies::sink_state::{self, SinkState};
+    use mixtape_client::cookies::{Engine, tick, tick_force};
+
+    let jar: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let ws_connects = Arc::new(Mutex::new(0usize));
+    let cdp_port = spawn_stateful_cdp_browser(Arc::clone(&jar), Arc::clone(&ws_connects));
+
+    let seen_sinces: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let hub_port = spawn_cookie_sync_hub(Arc::clone(&seen_sinces));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    let config = Config {
+        hub: format!("http://127.0.0.1:{hub_port}"),
+        client_id: "c1".into(),
+        token: "tok".into(),
+        machine: "m1".into(),
+        adopt: Vec::new(),
+        project_roots: Vec::new(),
+        memory_store: None,
+        cookies: CookiesConfig {
+            cdp_port,
+            ..CookiesConfig::default()
+        },
+        artifacts: ArtifactsConfig::default(),
+        board_remote_actions: false,
+    };
+    let mut engine = Engine::default();
+
+    // Tick 1: initial full sync. SID and flow.google.com/session land; dropme does not.
+    let t1 = tick(&paths, &config, &mut engine);
+    assert_eq!(
+        t1.lines,
+        ["Cookies: injected 2 into Chrome/155.0.0.0, removed 0."]
+    );
+    assert_eq!(t1.problems.len(), 1, "{:?}", t1.problems);
+    assert!(
+        t1.problems[0].contains("flow.google.com/dropme"),
+        "{:?}",
+        t1.problems
+    );
+    assert!(
+        !t1.problems[0].contains("secret-"),
+        "problem output must never contain cookie values: {:?}",
+        t1.problems
+    );
+    let state1 = SinkState::load(&sink_state::path(&paths));
+    assert_eq!(state1.applied_gen, 5);
+    assert_eq!(
+        state1.injected.len(),
+        2,
+        "dropped cookie must NOT be recorded in cookies.json"
+    );
+    assert_eq!(*ws_connects.lock().unwrap(), 1, "one CDP connect per tick");
+
+    // Tick 2: no drift -> sends since = 5 (no infinite loop despite dropme missing).
+    let t2 = tick(&paths, &config, &mut engine);
+    assert!(t2.lines.is_empty(), "{:?}", t2.lines);
+    assert!(t2.problems.is_empty(), "{:?}", t2.problems);
+    assert_eq!(*seen_sinces.lock().unwrap(), vec![0, 5]);
+    assert_eq!(*ws_connects.lock().unwrap(), 2, "one CDP connect per tick");
+
+    // Tick 3: simulate Chrome crash wiping flow.google.com/session from the live jar.
+    jar.lock()
+        .unwrap()
+        .retain(|c| c["name"].as_str() != Some("session"));
+    let t3 = tick(&paths, &config, &mut engine);
+    assert_eq!(
+        *seen_sinces.lock().unwrap(),
+        vec![0, 5, 0],
+        "live-jar drift must trigger since=0 reconciliation"
+    );
+    assert_eq!(
+        t3.lines,
+        ["Cookies: injected 2 into Chrome/155.0.0.0, removed 0."]
+    );
+    assert_eq!(
+        *ws_connects.lock().unwrap(),
+        3,
+        "drift probe and apply must reuse one CDP connection"
+    );
+    assert!(
+        jar.lock()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "session" && c["domain"] == "flow.google.com"),
+        "missing session cookie must be healed back into Chrome"
+    );
+
+    // Tick 4: explicit --force / fresh launch sends since = 0 even with zero drift.
+    let t4 = tick_force(&paths, &config, &mut engine, true);
+    assert_eq!(*seen_sinces.lock().unwrap(), vec![0, 5, 0, 0]);
+    assert_eq!(
+        t4.lines,
+        ["Cookies: injected 2 into Chrome/155.0.0.0, removed 0."]
+    );
+    assert_eq!(*ws_connects.lock().unwrap(), 4);
+}
+
+fn query_raw_storage_cookies(port: u16, ws_path: &str) -> Vec<Value> {
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let mut ws = Ws::connect(addr, &format!("127.0.0.1:{port}"), ws_path).unwrap();
+    ws.send_text(br#"{"id":1,"method":"Storage.getCookies","params":{}}"#)
+        .unwrap();
+    loop {
+        let msg = ws.recv().unwrap();
+        let v: Value = serde_json::from_slice(&msg).unwrap();
+        if v.get("id").and_then(Value::as_u64) == Some(1) {
+            return v["result"]["cookies"].as_array().unwrap().clone();
+        }
+    }
+}
+
+struct HeadlessChromium {
+    child: std::process::Child,
+    _profile: tempfile::TempDir,
+    port: u16,
+    version: cdp::Version,
+}
+
+impl Drop for HeadlessChromium {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_headless_chromium() -> HeadlessChromium {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let profile = tempfile::tempdir().unwrap();
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let child = Command::new("/usr/bin/chromium")
+        .args([
+            "--headless=new",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--remote-debugging-address=127.0.0.1",
+            &format!("--remote-debugging-port={port}"),
+            &format!("--user-data-dir={}", profile.path().display()),
+            "about:blank",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn /usr/bin/chromium");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let version = loop {
+        match cdp::version(port) {
+            Ok(v) => break v,
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => panic!("chromium CDP never became ready on port {port}: {e}"),
+        }
+    };
+    HeadlessChromium {
+        child,
+        _profile: profile,
+        port,
+        version,
+    }
+}
+
+#[test]
+#[ignore = "spawns real headless /usr/bin/chromium with an isolated temporary profile"]
+fn real_headless_chromium_preserves_source_scheme_and_reads_back_live_jar() {
+    let chrome = spawn_headless_chromium();
+    let make = |v: Value| -> InCookie { serde_json::from_value(v).unwrap() };
+    let future = 2_100_000_000_i64;
+    let samples = [
+        make(json!({
+            "domain": "google.com", "name": "SID", "path": "/", "host_only": false,
+            "secure": false, "http_only": false, "same_site": "unspecified",
+            "expires": future, "bound_hint": false, "source_scheme": "secure", "value": "test-sid-val"
+        })),
+        make(json!({
+            "domain": "google.com", "name": "HSID", "path": "/", "host_only": false,
+            "secure": false, "http_only": true, "same_site": "unspecified",
+            "expires": future, "bound_hint": false, "source_scheme": "secure", "value": "test-hsid-val"
+        })),
+        make(json!({
+            "domain": "flow.google.com", "name": "host_pref", "path": "/", "host_only": true,
+            "secure": false, "http_only": false, "same_site": "lax",
+            "expires": null, "bound_hint": false, "source_scheme": "secure", "value": "test-flow-pref"
+        })),
+        make(json!({
+            "domain": "flow.google.com", "name": "host_sess", "path": "/", "host_only": true,
+            "secure": true, "http_only": true, "same_site": "lax",
+            "expires": future, "bound_hint": false, "source_scheme": "secure", "value": "test-flow-sess"
+        })),
+        make(json!({
+            "domain": "plain.example", "name": "http_id", "path": "/", "host_only": true,
+            "secure": false, "http_only": false, "same_site": "lax",
+            "expires": future, "bound_hint": false, "source_scheme": "non_secure", "value": "test-http-val"
+        })),
+    ];
+    let refs: Vec<&InCookie> = samples.iter().collect();
+
+    let mut cdp = Cdp::connect(chrome.port).unwrap();
+    let rejected = cdp.set_cookies(&refs).unwrap();
+    assert!(rejected.is_empty(), "unexpected rejections: {rejected:?}");
+
+    let keys = cdp.get_cookie_keys().unwrap();
+    for (domain, name, host_only) in [
+        ("google.com", "SID", false),
+        ("google.com", "HSID", false),
+        ("flow.google.com", "host_pref", true),
+        ("flow.google.com", "host_sess", true),
+        ("plain.example", "http_id", true),
+    ] {
+        assert!(keys.contains(&(key(domain, name), host_only)), "{keys:?}");
+    }
+    drop(cdp);
+
+    let raw_cookies = query_raw_storage_cookies(chrome.port, &chrome.version.path);
+    for (domain, name, secure, scheme, sport) in [
+        (".google.com", "SID", false, "Secure", 443),
+        (".google.com", "HSID", false, "Secure", 443),
+        ("flow.google.com", "host_pref", false, "Secure", 443),
+        ("flow.google.com", "host_sess", true, "Secure", 443),
+        ("plain.example", "http_id", false, "NonSecure", 80),
+    ] {
+        let got = raw_cookies
+            .iter()
+            .find(|c| c["domain"] == domain && c["name"] == name)
+            .unwrap();
+        assert_eq!(got["secure"], secure, "{domain}/{name}");
+        assert_eq!(got["sourceScheme"], scheme, "{domain}/{name}");
+        assert_eq!(got["sourcePort"], sport, "{domain}/{name}");
+    }
+    eprintln!(
+        "Headless {} verified: .google.com SID/HSID (secure=false, sourceScheme=Secure, sourcePort=443), flow.google.com host-only cookies, plain.example (NonSecure/80), and get_cookie_keys readback.",
+        chrome.version.browser
+    );
 }

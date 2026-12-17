@@ -4789,6 +4789,46 @@ machine fault at all: a global skill whose only project has its own skill of tha
   never fires GitHub-hosted runners automatically, and CI/nightly manual runs upload zero Actions
   artifacts.
 
+## 00XX · 2026-12-16 · Cookie sink sourceScheme preservation, live-jar verification, and drift self-healing
+- **Context.** On Chromium sinks, two classes of silent sign-in failure occurred on sites like
+  Google (`.google.com` + `flow.google.com`):
+  1. Cookies with `secure = false` originally set over HTTPS (e.g. `.google.com` `SID`, `HSID`,
+     `APISID`, `SIDCC`) were injected over CDP without `sourceScheme`/`sourcePort`, allowing
+     Schemeful SameSite to downgrade them as `NonSecure`. Passing `url: "https://..."` with
+     `secure: false` was not a valid workaround because Chromium silently coerces `secure` to
+     `true`.
+  2. `Storage.setCookies` was sent in unverified 200-cookie batches and `cookies.json` blindly
+     recorded every planned cookie as injected. One bad cookie could poison an entire batch, and
+     cookies dropped by Chrome (or wiped by a crash or restart) stayed missing while `applied_gen`
+     matched the hub.
+- **Decision.**
+  - **Preserve `SourceScheme` end-to-end (`crates/mixtape-core/src/cookies.rs`,
+    `crates/mixtape-client/src/cookies/chromium.rs`, `cdp.rs`).** Add backwards-compatible
+    `SourceScheme` (`Unspecified` | `NonSecure` | `Secure`) to `CookieMeta`, read Chromium's
+    `source_scheme` column (`1 => NonSecure`, `2 => Secure`, absent/other `=> Unspecified`), and
+    in CDP `Param::serialize` keep `url: "http://..."` (for `host_only && !secure`) or
+    `domain: ".<domain>"` while explicitly emitting `sourceScheme: "Secure", sourcePort: 443`
+    unless `!secure && source_scheme == NonSecure` (which emits `NonSecure`/`80`).
+  - **Per-cookie batch fallback and metadata-only live-jar verification (`cdp.rs`, `mod.rs`,
+    `sink_state.rs`).** When a batched `Storage.setCookies` receives a browser JSON-RPC error,
+    fall back to per-cookie `Storage.setCookies(&[single])` (reusing `Param` so `cdp.rs` keeps
+    its single `.expose()` site). Add `Cdp::get_cookie_keys()` calling `Storage.getCookies` and
+    deserializing only `{ domain, name, path }` (discarding values during JSON parsing so values
+    are never retained in memory). Intersect planned injections with the live jar before writing
+    `cookies.json`, persist `expires` and `bound_hint` on `InjectedCookie`, and report any
+    non-expired, non-device-bound cookie that failed to land (domain/name only, zero values).
+  - **Single-connection live-jar drift self-healing & `--force` (`mod.rs`, `cli.rs`).** Reuse one
+    `Cdp` connection per tick to probe the live jar before sending `SyncRequest`. If any
+    non-expired, non-device-bound cookie recorded in `cookies.json` is missing from Chrome, or if
+    `mxtp cookies sync --force` or a fresh `mxtp cookies launch` requested reconciliation, send
+    `since: 0` without wiping `cookies.json` beforehand so the hub sends a full snapshot and
+    `apply()` heals the jar in one pass. Because persistently dropped cookies are excluded from
+    `cookies.json`, background ticks do not enter infinite full-pull loops.
+- **Consequences.** `.google.com` and host-only `secure = false` cookies preserve exact
+  `secure`, `sourceScheme`, and `sourcePort` semantics in Chromium; bad cookies never poison
+  batches; missing or crash-wiped cookies self-heal automatically on the next tick or fresh
+  launch; and zero cookie values are logged or retained by verification.
+
 ## 00XX · 2026-12-16 · Quiet bottom-left update button for Desktop and Hub
 - **Context.** End users should never be sent to GitHub release pages, asked to inspect checksums,
   or required to hunt through **This machine** or **Settings** to keep Mixtape up to date. With

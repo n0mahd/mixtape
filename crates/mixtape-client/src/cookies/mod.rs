@@ -427,18 +427,16 @@ fn request<'a>(
     os: Os,
     sink: &SinkState,
     sinking: bool,
-    has_injected: bool,
+    since: u64,
+    cdp_browser: Option<&str>,
     prepared: Option<&'a Prepared>,
     source_status: Option<SourceStatus>,
 ) -> SyncRequest<'a> {
-    let status = (sinking || local.sink).then(|| {
-        let v = cdp::version(local.cdp_port).ok();
-        SinkStatus {
-            browser: sink_browser(local, v.as_ref().map(|v| v.browser.as_str()), home, os),
-            open: v.is_some(),
-            injected_at: sink.injected_at,
-            cdp_port: Some(local.cdp_port),
-        }
+    let status = (sinking || local.sink).then(|| SinkStatus {
+        browser: sink_browser(local, cdp_browser, home, os),
+        open: cdp_browser.is_some(),
+        injected_at: sink.injected_at,
+        cdp_port: Some(local.cdp_port),
     });
     SyncRequest {
         protocol: mixtape_core::cookies::PROTOCOL,
@@ -447,11 +445,7 @@ fn request<'a>(
             .into_iter()
             .map(|b| b.slug().to_owned())
             .collect(),
-        since: if sinking || has_injected {
-            sink.applied_gen
-        } else {
-            0
-        },
+        since,
         seen: prepared.map_or_default(|p| p.seen.clone()),
         cookies: prepared.map(|p| p.cookies.as_slice()),
         sink: status,
@@ -459,18 +453,92 @@ fn request<'a>(
     }
 }
 
+fn is_bound_cookie(domain: &str, name: &str, bound_hint: bool) -> bool {
+    bound_hint || mixtape_core::cookies::may_be_device_bound(domain, name)
+}
+
+/// Returns `true` if any non-expired, non-device-bound cookie previously verified as
+/// injected is absent from Chrome's live cookie jar.
+fn has_live_jar_drift(sink: &SinkState, live: &BTreeSet<(CookieKey, bool)>, now: i64) -> bool {
+    sink.injected.iter().any(|c| {
+        c.expires.is_none_or(|e| e > now)
+            && !is_bound_cookie(&c.key.domain, &c.key.name, c.bound_hint)
+            && !live.contains(&(c.key.clone(), c.host_only))
+    })
+}
+
+/// Computes the `since` generation to send to the hub: `0` forces a full snapshot when
+/// reconciliation (`--force`, fresh launch, or live-jar drift) is needed, or when the
+/// machine is neither sinking nor holding previously injected cookies.
+const fn compute_since(
+    sinking: bool,
+    has_injected: bool,
+    reconcile: bool,
+    applied_gen: u64,
+) -> u64 {
+    if (sinking && reconcile) || !(sinking || has_injected) {
+        0
+    } else {
+        applied_gen
+    }
+}
+
+/// Connects to Chromium's CDP port once for this tick and checks whether any previously
+/// verified cookie disappeared from the live jar.
+fn probe_sink_cdp(
+    local: &CookiesConfig,
+    sink: &SinkState,
+    hub_sinking: bool,
+    has_injected: bool,
+    force_full: bool,
+    now: i64,
+) -> (Option<cdp::Cdp>, bool) {
+    let mut cdp_conn = if hub_sinking || has_injected || local.sink {
+        cdp::Cdp::connect(local.cdp_port).ok()
+    } else {
+        None
+    };
+    let drift = if hub_sinking && !force_full && sink.applied_gen > 0 && !sink.injected.is_empty() {
+        if let Some(ref mut cdp) = cdp_conn {
+            if let Ok(live) = cdp.get_cookie_keys() {
+                has_live_jar_drift(sink, &live, now)
+            } else {
+                cdp_conn = None;
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    (cdp_conn, drift)
+}
+
 /// One sync with the hub: a source's push (when both keys allow capture and its store or
 /// the policy changed) and a sink's pull and injection (whenever Cookie Sync is enabled
 /// and this machine's hub role includes Sink, or when previously injected cookies must be
 /// removed). Never fails outright: what went wrong is in [`Ticked::problems`].
 pub fn tick(paths: &Paths, config: &Config, engine: &mut Engine) -> Ticked {
-    tick_inner(paths, config, engine, false)
+    tick_inner(paths, config, engine, false, false)
 }
 
 /// Like [`tick`], but reports hub-unreachable errors even when this machine has no local
 /// cookie consent or cached sink role yet (used by explicit `mxtp cookies sync`).
 pub fn tick_explicit(paths: &Paths, config: &Config, engine: &mut Engine) -> Ticked {
-    tick_inner(paths, config, engine, true)
+    tick_inner(paths, config, engine, true, false)
+}
+
+/// Like [`tick`], forcing a full reconciliation (`since = 0`) against the hub without
+/// clearing `cookies.json` before injection succeeds. Used by `mxtp cookies sync --force`
+/// (`report_when_idle = true`) and fresh `mxtp cookies launch` (`report_when_idle = false`).
+pub fn tick_force(
+    paths: &Paths,
+    config: &Config,
+    engine: &mut Engine,
+    report_when_idle: bool,
+) -> Ticked {
+    tick_inner(paths, config, engine, report_when_idle, true)
 }
 
 fn refresh_policy(
@@ -504,11 +572,29 @@ fn refresh_policy(
     }
 }
 
+fn record_push(prepared: Prepared, answer: &SyncAnswer, engine: &mut Engine, t: &mut Ticked) {
+    let n = prepared.cookies.len();
+    if n > 0 || prepared.domains > 0 {
+        t.lines.push(format!(
+            "Cookies: sent {n} for {} site{} (the hub kept {}, dropped {}).",
+            prepared.domains,
+            if prepared.domains == 1 { "" } else { "s" },
+            answer.accepted,
+            answer.dropped
+        ));
+    }
+    engine.sent = prepared.digests;
+    engine.stamps = prepared.stamps;
+    engine.sent_policy = Some(prepared.policy);
+    engine.pushed_once = true;
+}
+
 fn tick_inner(
     paths: &Paths,
     config: &Config,
     engine: &mut Engine,
     report_when_idle: bool,
+    force_full: bool,
 ) -> Ticked {
     let local = &config.cookies;
     let mut t = Ticked::default();
@@ -556,13 +642,23 @@ fn tick_inner(
         }
     }
 
+    let (cdp_conn, drift) =
+        probe_sink_cdp(local, &sink, hub_sinking, has_injected, force_full, now);
+    let since = compute_since(
+        hub_sinking,
+        has_injected,
+        force_full || drift,
+        sink.applied_gen,
+    );
+
     let req = request(
         &paths.home,
         local,
         engine.os,
         &sink,
         hub_sinking,
-        has_injected,
+        since,
+        cdp_conn.as_ref().map(|c| c.browser.as_str()),
         prepared.as_ref(),
         engine.source_status,
     );
@@ -583,20 +679,7 @@ fn tick_inner(
         }
     };
     if let Some(p) = prepared {
-        let n = p.cookies.len();
-        if n > 0 || p.domains > 0 {
-            t.lines.push(format!(
-                "Cookies: sent {n} for {} site{} (the hub kept {}, dropped {}).",
-                p.domains,
-                if p.domains == 1 { "" } else { "s" },
-                answer.accepted,
-                answer.dropped
-            ));
-        }
-        engine.sent = p.digests;
-        engine.stamps = p.stamps;
-        engine.sent_policy = Some(p.policy);
-        engine.pushed_once = true;
+        record_push(p, &answer, engine, &mut t);
     }
     if engine.policy.as_ref().map(|p| p.policy.version) != Some(answer.policy.policy.version) {
         // The policy moved: the next tick reads and sends afresh.
@@ -604,33 +687,41 @@ fn tick_inner(
     }
     engine.policy = Some(answer.policy.clone());
     if (answer.enabled && answer.role.sinks()) || has_injected {
-        apply(config, &answer, &mut sink, &state_path, now, &mut t);
+        apply(
+            config,
+            &answer,
+            &mut sink,
+            &state_path,
+            now,
+            cdp_conn,
+            &mut t,
+        );
     }
     t
 }
 
 /// What a sink must do with an answer: the cookies to remove (key, host-only), those to
-/// set, the injected set after, and the generation to remember.
+/// set, the candidate injected set after, and the generation to remember.
 struct Plan<'a> {
     delete: Vec<(CookieKey, bool)>,
     set: Vec<&'a InCookie>,
-    injected: BTreeSet<(CookieKey, bool)>,
+    injected: BTreeMap<(CookieKey, bool), InjectedCookie>,
     generation: u64,
 }
 
 /// Works out an answer in the protocol's order: with `full` everything injected goes;
 /// then each tombstone; then each listed domain's cookies replace what was injected there.
 fn plan<'a>(answer: &'a SyncAnswer, sink: &SinkState, hub: &str) -> Plan<'a> {
-    let mut injected: BTreeSet<(CookieKey, bool)> = sink
+    let mut injected: BTreeMap<(CookieKey, bool), InjectedCookie> = sink
         .injected
         .iter()
-        .map(|c| (c.key.clone(), c.host_only))
+        .map(|c| ((c.key.clone(), c.host_only), c.clone()))
         .collect();
     let mut delete: BTreeSet<(CookieKey, bool)> = BTreeSet::new();
-    let mut take = |injected: &mut BTreeSet<(CookieKey, bool)>,
+    let mut take = |injected: &mut BTreeMap<(CookieKey, bool), InjectedCookie>,
                     pick: &dyn Fn(&CookieKey) -> bool| {
         let gone: Vec<(CookieKey, bool)> =
-            injected.iter().filter(|(k, _)| pick(k)).cloned().collect();
+            injected.keys().filter(|(k, _)| pick(k)).cloned().collect();
         for g in gone {
             injected.remove(&g);
             delete.insert(g);
@@ -662,9 +753,22 @@ fn plan<'a>(answer: &'a SyncAnswer, sink: &SinkState, hub: &str) -> Plan<'a> {
                         .any(|n| n.eq_ignore_ascii_case(&c.meta.key.name))
             })
             .collect();
-        let now_here: BTreeSet<(CookieKey, bool)> = incoming
+        let now_here: Vec<((CookieKey, bool), InjectedCookie)> = incoming
             .iter()
-            .map(|c| (c.meta.key.clone(), c.meta.host_only))
+            .map(|c| {
+                let id = (c.meta.key.clone(), c.meta.host_only);
+                let rec = InjectedCookie {
+                    key: c.meta.key.clone(),
+                    host_only: c.meta.host_only,
+                    expires: c.meta.expires,
+                    bound_hint: is_bound_cookie(
+                        &c.meta.key.domain,
+                        &c.meta.key.name,
+                        c.meta.bound_hint,
+                    ),
+                };
+                (id, rec)
+            })
             .collect();
         take(&mut injected, &|k| k.domain == *d);
         injected.extend(now_here);
@@ -684,14 +788,61 @@ fn plan<'a>(answer: &'a SyncAnswer, sink: &SinkState, hub: &str) -> Plan<'a> {
     }
 }
 
-/// Applies an answer as a sink: through CDP when there is anything to change, and keeps
-/// the new generation only once the browser took it.
+/// Result of verifying planned injections against Chrome's live cookie jar.
+struct VerifiedApply {
+    /// Cookies to persist in `cookies.json`: strictly those confirmed present in Chrome.
+    injected: Vec<InjectedCookie>,
+    /// How many cookies from `plan.set` landed in Chrome (present and not rejected).
+    landed: usize,
+    /// Non-expired, non-device-bound cookies from `plan.set` that failed to land.
+    missing: Vec<CookieKey>,
+}
+
+fn verify_injection(
+    planned: BTreeMap<(CookieKey, bool), InjectedCookie>,
+    set: &[&InCookie],
+    rejected: &[cdp::RejectedCookie],
+    live: &BTreeSet<(CookieKey, bool)>,
+    now: i64,
+) -> VerifiedApply {
+    let rejected_keys: BTreeSet<(CookieKey, bool)> = rejected
+        .iter()
+        .map(|r| (r.key.clone(), r.host_only))
+        .collect();
+    let injected: Vec<InjectedCookie> = planned
+        .into_iter()
+        .filter(|(k, _)| live.contains(k))
+        .map(|(_, c)| c)
+        .collect();
+    let mut landed = 0usize;
+    let mut missing = Vec::new();
+    for c in set {
+        let key = (c.meta.key.clone(), c.meta.host_only);
+        let present = live.contains(&key) && !rejected_keys.contains(&key);
+        if present {
+            landed += 1;
+        } else if !mixtape_core::cookies::expired(&c.meta, now)
+            && !is_bound_cookie(&c.meta.key.domain, &c.meta.key.name, c.meta.bound_hint)
+        {
+            missing.push(c.meta.key.clone());
+        }
+    }
+    VerifiedApply {
+        injected,
+        landed,
+        missing,
+    }
+}
+
+/// Applies an answer as a sink: through CDP when there is anything to change, verifies
+/// injected cookies against Chrome's live jar, and keeps only verified keys in state.
 fn apply(
     config: &Config,
     answer: &SyncAnswer,
     sink: &mut SinkState,
     state_path: &std::path::Path,
     now: i64,
+    cdp_conn: Option<cdp::Cdp>,
     t: &mut Ticked,
 ) {
     let local = &config.cookies;
@@ -705,28 +856,48 @@ fn apply(
         }
         return;
     }
-    let mut cdp = match cdp::Cdp::connect(local.cdp_port) {
-        Ok(c) => c,
-        Err(e) => {
-            t.problems.push(format!(
-                "cookies weren't injected: {e}. Run `mxtp cookies launch` (or start Chromium with --remote-debugging-port={})",
-                local.cdp_port
-            ));
-            return;
-        }
+    let mut cdp = match cdp_conn {
+        Some(c) => c,
+        None => match cdp::Cdp::connect(local.cdp_port) {
+            Ok(c) => c,
+            Err(e) => {
+                t.problems.push(format!(
+                    "cookies weren't injected: {e}. Run `mxtp cookies launch` (or start Chromium with --remote-debugging-port={})",
+                    local.cdp_port
+                ));
+                return;
+            }
+        },
     };
-    if let Err(e) = cdp
-        .delete_cookies(&p.delete)
-        .and_then(|()| cdp.set_cookies(&p.set))
-    {
+    if let Err(e) = cdp.delete_cookies(&p.delete) {
         t.problems.push(format!("cookies weren't injected: {e}"));
         return;
     }
-    sink.injected = p
-        .injected
-        .into_iter()
-        .map(|(key, host_only)| InjectedCookie { key, host_only })
-        .collect();
+    let rejected = match cdp.set_cookies(&p.set) {
+        Ok(r) => r,
+        Err(e) => {
+            t.problems.push(format!("cookies weren't injected: {e}"));
+            return;
+        }
+    };
+    let verified = if p.injected.is_empty() && p.set.is_empty() {
+        VerifiedApply {
+            injected: Vec::new(),
+            landed: 0,
+            missing: Vec::new(),
+        }
+    } else {
+        let live = match cdp.get_cookie_keys() {
+            Ok(l) => l,
+            Err(e) => {
+                t.problems
+                    .push(format!("cookies couldn't be verified in the browser: {e}"));
+                return;
+            }
+        };
+        verify_injection(p.injected, &p.set, &rejected, &live, now)
+    };
+    sink.injected = verified.injected;
     sink.applied_gen = p.generation;
     sink.injected_at = Some(now);
     if let Err(e) = sink.save(state_path) {
@@ -734,10 +905,31 @@ fn apply(
     }
     t.lines.push(format!(
         "Cookies: injected {} into {}, removed {}.",
-        p.set.len(),
+        verified.landed,
         cdp.browser,
         p.delete.len()
     ));
+    if !verified.missing.is_empty() {
+        let sample: Vec<String> = verified
+            .missing
+            .iter()
+            .take(5)
+            .map(|k| format!("{}/{}", k.domain, k.name))
+            .collect();
+        let more = verified.missing.len().saturating_sub(sample.len());
+        let suffix = if more > 0 {
+            format!(", and {more} more")
+        } else {
+            String::new()
+        };
+        t.problems.push(format!(
+            "{} cookie{} didn't land in {} ({}{suffix})",
+            verified.missing.len(),
+            if verified.missing.len() == 1 { "" } else { "s" },
+            cdp.browser,
+            sample.join(", "),
+        ));
+    }
 }
 
 /// Removes every cookie this machine injected, through CDP, and forgets them.
@@ -807,13 +999,19 @@ pub fn report_consent(paths: &Paths, config: &Config, source_status: Option<Sour
     let local = &config.cookies;
     let sink = SinkState::load(&sink_state::path(paths));
     let has_injected = !sink.injected.is_empty() || sink.applied_gen > 0;
+    let cdp_version = local
+        .sink
+        .then(|| cdp::version(local.cdp_port).ok())
+        .flatten();
+    let since = compute_since(local.sink, has_injected, false, sink.applied_gen);
     let req = request(
         &paths.home,
         local,
         os,
         &sink,
         local.sink,
-        has_injected,
+        since,
+        cdp_version.as_ref().map(|v| v.browser.as_str()),
         None,
         source_status,
     );
@@ -910,6 +1108,8 @@ mod tests {
                 path: "/".into(),
             },
             host_only: false,
+            expires: None,
+            bound_hint: false,
         }
     }
 
@@ -952,7 +1152,7 @@ mod tests {
         );
         let now: Vec<String> = p
             .injected
-            .iter()
+            .keys()
             .map(|(k, _)| format!("{}/{}", k.domain, k.name))
             .collect();
         assert_eq!(now, ["a.com/x", "d.com/n"]);
@@ -1046,6 +1246,7 @@ mod tests {
             same_site: SameSite::Lax,
             expires: None,
             bound_hint: false,
+            source_scheme: mixtape_core::cookies::SourceScheme::Unspecified,
         };
         let c = Cookie::new(meta.clone(), b"abc").unwrap();
         assert_eq!(c.len, 3);
@@ -1169,5 +1370,141 @@ INSERT INTO moz_cookies(name, value, host, path, expiry, isSecure, isHttpOnly, s
             .map(|c| c.meta.key.domain.as_str())
             .collect();
         assert_eq!(cookie_domains, ["github.com"]);
+    }
+
+    #[test]
+    fn drift_detection_heals_missing_live_cookies_without_looping_on_expired_or_bound() {
+        let now = 1_800_000_000;
+        let k = |domain: &str, name: &str| CookieKey {
+            domain: domain.into(),
+            name: name.into(),
+            path: "/".into(),
+        };
+        let sink = SinkState {
+            applied_gen: 12,
+            injected: vec![
+                // Valid future cookie (present in live)
+                InjectedCookie {
+                    key: k("google.com", "SID"),
+                    host_only: false,
+                    expires: Some(now + 3600),
+                    bound_hint: false,
+                },
+                // Session cookie (expires: None)
+                InjectedCookie {
+                    key: k("flow.google.com", "session"),
+                    host_only: true,
+                    expires: None,
+                    bound_hint: false,
+                },
+                // Expired cookie (absent from live — must NOT trigger drift)
+                InjectedCookie {
+                    key: k("example.com", "stale"),
+                    host_only: false,
+                    expires: Some(now - 10),
+                    bound_hint: false,
+                },
+                // DBSC-bound cookie (absent from live — must NOT trigger drift)
+                InjectedCookie {
+                    key: k("google.com", "__Secure-1PSIDTS"),
+                    host_only: false,
+                    expires: Some(now + 3600),
+                    bound_hint: true,
+                },
+                // Legacy state entry without bound_hint flag for known DBSC name
+                InjectedCookie {
+                    key: k("google.com", "__Secure-3PSIDTS"),
+                    host_only: false,
+                    expires: None,
+                    bound_hint: false,
+                },
+            ],
+            injected_at: Some(now - 60),
+        };
+
+        // Both non-expired, non-bound cookies present -> no drift.
+        let mut live = BTreeSet::new();
+        live.insert((k("google.com", "SID"), false));
+        live.insert((k("flow.google.com", "session"), true));
+        assert!(!has_live_jar_drift(&sink, &live, now));
+        assert_eq!(compute_since(true, true, false, 12), 12);
+        // force_full always sends since = 0.
+        assert_eq!(compute_since(true, true, true, 12), 0);
+
+        // Drop session cookie -> drift triggers since = 0.
+        live.remove(&(k("flow.google.com", "session"), true));
+        assert!(has_live_jar_drift(&sink, &live, now));
+        assert_eq!(compute_since(true, true, true, 12), 0);
+
+        // Restore session cookie, drop .google.com SID -> drift triggers since = 0.
+        live.insert((k("flow.google.com", "session"), true));
+        live.remove(&(k("google.com", "SID"), false));
+        assert!(has_live_jar_drift(&sink, &live, now));
+    }
+
+    #[test]
+    fn post_injection_verification_excludes_absent_cookies_and_prevents_loop() {
+        let now = 1_800_000_000;
+        let a = answer(serde_json::json!({
+            "protocol": 1, "enabled": true, "role": "sink", "browser": null,
+            "policy": policy(), "generation": 15, "full": true,
+            "domains": ["google.com", "flow.google.com"],
+            "cookies": [
+                { "domain": "google.com", "name": "SID", "path": "/", "host_only": false,
+                  "secure": false, "http_only": false, "same_site": "unspecified",
+                  "expires": now + 3600, "bound_hint": false, "source_scheme": "secure",
+                  "value": "sid-not-real" },
+                { "domain": "google.com", "name": "__Secure-1PSIDTS", "path": "/", "host_only": false,
+                  "secure": true, "http_only": true, "same_site": "lax",
+                  "expires": now + 3600, "bound_hint": true,
+                  "value": "dbsc-not-real" },
+                { "domain": "google.com", "name": "OLD", "path": "/", "host_only": false,
+                  "secure": true, "http_only": true, "same_site": "lax",
+                  "expires": now - 60, "bound_hint": false,
+                  "value": "expired-not-real" },
+                { "domain": "flow.google.com", "name": "dropped_by_chrome", "path": "/", "host_only": true,
+                  "secure": true, "http_only": true, "same_site": "lax",
+                  "expires": null, "bound_hint": false,
+                  "value": "dropped-not-real" }
+            ],
+            "delete": []
+        }));
+        let p = plan(&a, &SinkState::default(), HUB);
+        assert_eq!(p.set.len(), 4);
+
+        // Simulate Chrome accepting ONLY .google.com/SID (dropping the rest).
+        let mut live = BTreeSet::new();
+        live.insert((
+            CookieKey {
+                domain: "google.com".into(),
+                name: "SID".into(),
+                path: "/".into(),
+            },
+            false,
+        ));
+        let verified = verify_injection(p.injected, &p.set, &[], &live, now);
+
+        // Only SID is recorded in cookies.json; absent cookies are NEVER recorded.
+        assert_eq!(verified.landed, 1);
+        assert_eq!(verified.injected.len(), 1);
+        assert_eq!(verified.injected[0].key.domain, "google.com");
+        assert_eq!(verified.injected[0].key.name, "SID");
+
+        // Only the non-expired, non-bound absent cookie triggers a warning (no false alarms
+        // for __Secure-1PSIDTS or OLD).
+        assert_eq!(verified.missing.len(), 1);
+        assert_eq!(verified.missing[0].domain, "flow.google.com");
+        assert_eq!(verified.missing[0].name, "dropped_by_chrome");
+
+        // Subsequent background tick sees only verified cookies in sink.injected -> no drift loop!
+        let next_sink = SinkState {
+            applied_gen: p.generation,
+            injected: verified.injected,
+            injected_at: Some(now),
+        };
+        assert!(
+            !has_live_jar_drift(&next_sink, &live, now),
+            "persistently dropped cookie excluded from sink.injected must not trigger an infinite full-pull loop"
+        );
     }
 }
