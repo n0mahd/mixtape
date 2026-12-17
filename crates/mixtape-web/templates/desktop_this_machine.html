@@ -314,23 +314,22 @@
   <section class="section" id="app-updates" aria-labelledby="tm-updates-head">
     <div class="section-head">
       <h2 id="tm-updates-head">App updates</h2>
-      <span class="badge tm-badge-muted" id="tm-updates-pill">Not checked</span>
+      <span class="badge tm-badge-muted" id="tm-updates-pill">Up to date</span>
     </div>
     <div class="setting-row">
       <span class="row-main">
         <span class="row-name" id="tm-updates-title">Mixtape Desktop</span>
-        <span class="row-desc" id="tm-updates-desc">Check for new Mixtape Desktop releases and install them in one click.</span>
+        <span class="row-desc" id="tm-updates-desc">Checks quietly in the background.</span>
       </span>
       <span class="count mono" id="tm-updates-version" hidden></span>
     </div>
     <p class="marginalia" id="tm-updates-feedback" role="status" hidden></p>
     <div class="setting-row tm-actions-row" id="tm-updates-actions">
-      <button type="button" class="button-plain" id="tm-updates-check">Check for updates</button>
+      <button type="button" class="button-plain" id="tm-updates-check">Check now</button>
       <button type="button" class="button-ink" id="tm-updates-install" hidden>Update</button>
-      <button type="button" class="button-ink" id="tm-updates-restart" hidden>Restart Mixtape</button>
-      <a class="button-plain" id="tm-updates-release-link" href="https://github.com/n0mahd/mixtape/releases/latest" target="_blank" rel="noopener noreferrer" hidden>Release notes</a>
+      <button type="button" class="button-ink" id="tm-updates-restart" hidden>Restart to update</button>
       <details class="cli-disclosure" id="tm-updates-cli-disclosure" hidden>
-        <summary>CLI</summary>
+        <summary>Advanced</summary>
         <span class="cli-disclosure-body">
           <code class="mono">curl -fsSL https://mxtp.dev/install.sh | sh</code>
           <button class="button-plain button-sm copy-btn" type="button" data-copy="curl -fsSL https://mxtp.dev/install.sh | sh">Copy</button>

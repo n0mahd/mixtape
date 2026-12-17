@@ -62,11 +62,19 @@ pub(crate) fn known_confirm_action(s: &AppState, w: &Writer, action: &str) -> bo
         })
 }
 
-/// Signing a brand-new unauthenticated desktop app into the hub, or applying a Mixtape Hub
-/// binary self-update, always requires a fresh passkey tap even when the browser session is
-/// already unlocked.
-fn requires_fresh_tap(action: &str) -> bool {
-    action.starts_with("app_signin:") || action == CONFIRM_HUB_UPDATE
+/// Signing a brand-new unauthenticated desktop app into the hub, applying a Mixtape Hub
+/// binary self-update, or approving a browser hand-off for any such action always requires
+/// a fresh passkey tap even when the browser session is already unlocked.
+fn requires_fresh_tap(w: &Writer, action: &str) -> bool {
+    if crate::app_signin::action_requires_fresh_tap(action) {
+        return true;
+    }
+    action.strip_prefix("app_confirm:").is_some_and(|id| {
+        w.auth
+            .confirm_handoffs
+            .pending_action(id)
+            .is_none_or(|inner| crate::app_signin::action_requires_fresh_tap(&inner))
+    })
 }
 
 /// Starts a confirmation for one sensitive action, by the signed-in owner. If the owner
@@ -86,21 +94,27 @@ pub(crate) async fn confirm_start(
     else {
         return Ok(forbidden("Sign in again first.\n"));
     };
-    let known = known_confirm_action(&s, w, &req.action)
-        || req
-            .action
-            .strip_prefix("app_signin:")
-            .is_some_and(|id| w.auth.handoffs.waiting(id))
-        || req
-            .action
-            .strip_prefix("app_confirm:")
-            .is_some_and(|id| w.auth.confirm_handoffs.waiting(id));
+    // Resolve `app_confirm:<id>` once under a single lock so both existence and the
+    // fresh-tap decision observe the same hand-off state (no double-lock TOCTOU).
+    let (known, fresh_tap) = if let Some(id) = req.action.strip_prefix("app_confirm:") {
+        match w.auth.confirm_handoffs.pending_action(id) {
+            Some(inner) => (true, crate::app_signin::action_requires_fresh_tap(&inner)),
+            None => (false, true),
+        }
+    } else {
+        let known = known_confirm_action(&s, w, &req.action)
+            || req
+                .action
+                .strip_prefix("app_signin:")
+                .is_some_and(|id| w.auth.handoffs.waiting(id));
+        (known, requires_fresh_tap(w, &req.action))
+    };
     if !known {
         return Err(AppError::Bad(
             "That confirmation expired or was already used. Start the action again.".into(),
         ));
     }
-    if !requires_fresh_tap(&req.action) && w.auth.is_verified(&session) {
+    if !fresh_tap && w.auth.is_verified(&session) {
         return Ok(Json(Granted {
             grant: w.auth.grant(&session, &req.action),
         })
@@ -156,4 +170,25 @@ pub(crate) async fn confirm_finish(
         grant: w.auth.grant(&session, &action),
     })
     .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn requires_fresh_tap_fails_closed_for_missing_app_confirm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = Writer::open("https://hub.test", tmp.path(), Duration::from_mins(30)).unwrap();
+
+        assert!(
+            requires_fresh_tap(&w, "app_confirm:missing-or-expired"),
+            "unknown/expired app_confirm hand-offs must fail closed"
+        );
+        assert!(requires_fresh_tap(&w, CONFIRM_HUB_UPDATE));
+        assert!(requires_fresh_tap(&w, "app_signin:missing"));
+        assert!(!requires_fresh_tap(&w, CONFIRM_CREATE_TOKEN));
+    }
 }

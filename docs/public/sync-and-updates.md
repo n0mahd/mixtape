@@ -44,18 +44,21 @@ When you place newer `mxtp` builds in `<state_dir>/dist/` on the hub and send an
 > [!NOTE]
 > Self-update applies to machines where `~/.local/bin/mxtp` was installed by Mixtape's installer. Machines installed from a system package or build folder are upgraded manually.
 
-## Mixtape Desktop in-app updates
+## Updating Mixtape Desktop, Hub & connected machines
 
-Mixtape Desktop checks GitHub Releases quietly in the background and lets you install newer versions in one click without opening a terminal:
+Mixtape checks quietly in the background for newer versions of Mixtape Desktop and Mixtape Hub and surfaces a single calm button in the **bottom-left corner of the sidebar rail** only when an update is ready — when everything is up to date, it stays completely hidden:
 
-1. **Where updates appear:**
-   - **Sidebar indicator:** when an update is available (amber dot) or installed and waiting to restart (emerald dot), the **This machine** key in the Hub rail shows a subtle status dot linking straight to **This machine → App updates** (`/_desktop/this-machine#app-updates`). When up to date, the dot is hidden.
-   - **System tray:** click **Check for updates…** (or **Update available · vX.Y.Z** / **Restart to finish update**) in the tray menu to jump directly to **App updates** (or the compact update strip in the unpaired/offline window).
-   - **One-click install & restart:** click **Update to vX.Y.Z** to download and install the release, then click **Restart Mixtape** to relaunch into the new version cleanly.
-2. **Verification & atomic swap:**
-   - Mixtape Desktop resolves releases over HTTPS from GitHub Releases only, verifies the matching `SHA256SUMS` digest before touching any installed file, and swaps the app atomically (`Mixtape.app` on macOS, `~/.local/bin/mixtape-desktop` on Linux).
-   - Before spawning the updated app on **Restart Mixtape**, Mixtape Desktop releases its single-instance control socket so the new version takes over immediately.
-3. **Manual fallback:** on platforms or system-managed installs (such as Windows or root-owned `/usr/bin` packages) that cannot self-update in place, **App updates** explains why and links directly to GitHub Releases with a collapsible `install.sh` CLI fallback.
+1. **Bottom-left update button & popover:**
+   - **Hidden when up to date:** zero clutter while you work.
+   - **Update ready:** shows a quiet **Update** pill (compact icon with a subtle dot in a collapsed rail). Click it to open a small anchored popover above the button showing what is ready — **Mixtape Desktop**, **Mixtape Hub**, and/or staged **Machine updates ready** — with one-click **Update** (or **Stage updates** on read-only/container Hubs, and **Send to machines** when staged client builds are waiting for your passkey tap).
+   - **One-click Desktop restart:** once Mixtape Desktop finishes downloading and installing, the bottom-left button becomes **Restart to update**. Clicking it restarts Mixtape Desktop directly from any page.
+   - **One-click Hub update & reload:** clicking **Update** for Mixtape Hub asks for a fresh passkey tap (`hub_update`), downloads and verifies all binaries, stages client builds for connected machines, swaps the Hub binary atomically, restarts in place, and reloads the page automatically once the new version answers.
+2. **Manual checks & settings:**
+   - **Settings → Updates** (`/settings#updates`) displays the current Mixtape Hub version, a quiet **Check now** button, **Update Hub** / **Stage updates** when available, connected-machine rollout (**Send update**), and an optional collapsed **Advanced** section for terminal installs.
+   - **This machine → App updates** (`/_desktop/this-machine#app-updates`) and the system tray menu offer the same calm status and **Check now** / **Update** / **Restart to update** controls for Mixtape Desktop (plus a compact update strip in the unpaired/offline window).
+3. **Verification & atomic swap:**
+   - Both Mixtape Desktop and Mixtape Hub resolve updates strictly over HTTPS, verify exact `SHA256SUMS` digests before replacing any file, probe the host binary, and swap atomically (`Mixtape.app` on macOS, `~/.local/bin/mixtape-desktop` or `~/.local/bin/mxtp` / versioned symlink on Linux).
+   - On read-only or externally managed Hub installs (such as containers or system packages), **Stage updates** still prepares verified client binaries for connected machines without attempting to overwrite the Hub binary.
 
 ## Working offline
 

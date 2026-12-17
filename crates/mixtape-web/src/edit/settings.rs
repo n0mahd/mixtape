@@ -57,6 +57,11 @@ struct SettingsPage {
     connected_apps: Vec<crate::mcp_oauth::ConnectedAppRow>,
     /// Dreaming 3-way scopes, schedule, machine, agent, and recent run history.
     dream: crate::views::DreamView,
+    /// Current Mixtape Hub version and initial updater status (in-memory only, never reads catalog).
+    hub_version: String,
+    hub_update_status: String,
+    hub_update_available: bool,
+    hub_update_action_label: String,
 }
 
 struct PasskeyWindowOption {
@@ -267,6 +272,51 @@ async fn render_settings(
         &s.hub,
         &facts.harnesses,
     );
+    let hub_up = s.hub_updater.status();
+    let hub_version = hub_up.current_version.clone();
+    let latest_disp = hub_up.latest_version.as_deref().map(|v| {
+        let trimmed = v.trim().trim_start_matches(['v', 'V']);
+        format!("v{trimmed}")
+    });
+    let hub_update_available = matches!(hub_up.state, crate::hub_update::HubUpdateState::Available)
+        && (hub_up.can_self_update_hub || hub_up.can_stage_clients);
+    let hub_update_action_label = if hub_up.can_self_update_hub {
+        latest_disp
+            .as_deref()
+            .map_or_else(|| "Update Hub".to_owned(), |v| format!("Update Hub to {v}"))
+    } else {
+        "Stage updates".to_owned()
+    };
+    let hub_update_status = match hub_up.state {
+        crate::hub_update::HubUpdateState::UpToDate => "Up to date.".to_owned(),
+        crate::hub_update::HubUpdateState::Checking => "Checking for updates…".to_owned(),
+        crate::hub_update::HubUpdateState::Downloading => "Downloading update…".to_owned(),
+        crate::hub_update::HubUpdateState::Applying => "Installing update…".to_owned(),
+        crate::hub_update::HubUpdateState::Restarting => {
+            "Restarting Mixtape Hub… This page will reload automatically.".to_owned()
+        }
+        crate::hub_update::HubUpdateState::Available => {
+            if hub_up.can_self_update_hub {
+                latest_disp.as_deref().map_or_else(
+                    || "An update is ready.".to_owned(),
+                    |v| format!("Mixtape Hub {v} is ready."),
+                )
+            } else if hub_up.can_stage_clients {
+                latest_disp.as_deref().map_or_else(
+                    || "An update is ready for your machines. This Hub binary is managed externally.".to_owned(),
+                    |v| format!("Mixtape {v} is ready for your machines. This Hub binary is managed externally."),
+                )
+            } else {
+                latest_disp.as_deref().map_or_else(
+                    || "An update is available (managed externally).".to_owned(),
+                    |v| format!("Mixtape Hub {v} is ready (managed externally)."),
+                )
+            }
+        }
+        crate::hub_update::HubUpdateState::Idle | crate::hub_update::HubUpdateState::Error => {
+            "Checks quietly in the background.".to_owned()
+        }
+    };
     let mut res = Html(
         SettingsPage {
             page,
@@ -299,6 +349,10 @@ async fn render_settings(
             ),
             connected_apps: w.oauth.list_connected_apps(),
             dream,
+            hub_version,
+            hub_update_status,
+            hub_update_available,
+            hub_update_action_label,
         }
         .render()?,
     )

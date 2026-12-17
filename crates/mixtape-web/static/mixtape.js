@@ -1358,6 +1358,7 @@
       if (document.querySelector("[data-handoff], [data-sending], [data-delegation-unlock]:disabled")) return true;
       if (document.querySelector('form[aria-busy="true"], form[data-busy] button[type="submit"]:disabled')) return true;
       if (document.querySelector("details.confirm-remove[open]")) return true;
+      if (document.querySelector('[data-update-pop]:not([hidden]), [data-update-trigger][aria-busy="true"]')) return true;
       // Never lose a shown-once CLI token, share link, or pairing command/QR.
       if (document.querySelector("[data-token], .pair-qr-row")) return true;
       return false;
@@ -1545,7 +1546,12 @@
         try { data = JSON.parse(event.data); } catch (e) { return; }
         var resumed = first && fromResume;
         first = false;
-        if (data && typeof data.gen === "number") onState(data.gen, resumed);
+        if (data && typeof data.gen === "number") {
+          try {
+            document.dispatchEvent(new CustomEvent("mixtape:ui-event", { detail: { gen: data.gen, resumed: resumed } }));
+          } catch (_) {}
+          onState(data.gen, resumed);
+        }
       });
       stream.onerror = function () { handleError(stream); };
     }
@@ -1685,57 +1691,1011 @@
   else init();
 })();
 
-// Mixtape Desktop sidebar update indicator: quietly queries read-only getUpdateStatus()
-// once on load on paired Desktop pages and reveals a calm dot on "This machine" ONLY when
-// an update is available or ready to restart. Invisible in browsers and when up to date.
+// Unified bottom-left sidebar update button, anchored popover, and Settings #updates
+// Hub updater controller. Stays 100% hidden when up to date. Uses createElement + textContent
+// exclusively (zero innerHTML, zero inline styles).
 (function () {
-  var DEFAULT_HREF = "/_desktop/this-machine";
-  var DEFAULT_TITLE = "This machine's local sync and browser sign-ins";
-  var DEFAULT_LABEL = "This machine";
+  var path = window.location.pathname || "/";
+  if (
+    path === "/a" || path.indexOf("/a/") === 0 ||
+    path === "/s" || path.indexOf("/s/") === 0 ||
+    path === "/board/preview" || path.indexOf("/board/preview/") === 0
+  ) {
+    return;
+  }
 
-  function applyDesktopUpdateIndicator(st) {
-    var link = document.querySelector('.rail-foot a.foot-link[href^="/_desktop/this-machine"]');
-    if (!link) return;
-    var dot = link.querySelector("[data-desktop-update-dot]");
-    if (!dot) return;
-    var state = st && typeof st.state === "string" ? st.state : "";
-    var ready = state === "ready_to_restart";
-    var showDot = state === "available" || ready;
-    dot.hidden = !showDot;
-    dot.classList.toggle("is-ready", ready);
-    if (!showDot) {
-      link.setAttribute("href", DEFAULT_HREF);
-      link.setAttribute("title", DEFAULT_TITLE);
-      link.setAttribute("aria-label", DEFAULT_LABEL);
+  var desktopState = null;
+  var hubState = null;
+  var popoverOpen = false;
+  var lastUiGen = -1;
+  var lastHubFetchAt = 0;
+  var hubFetchInFlight = false;
+  var desktopPollTimer = 0;
+  var restartPollTimer = 0;
+  var restartSawDisconnect = false;
+  var restartStartVersion = "";
+  var restartDeadline = 0;
+  var activeAction = ""; // "" | "desktop_install" | "desktop_restart" | "hub_apply" | "hub_check"
+  var explicitError = null; // { target: "desktop"|"hub", action: "hub_check"|"hub_apply"|"desktop_install"|"desktop_restart", message: string }
+  var handoffState = null; // { code: string, approve: string, cancel: fn }
+
+  var inApp = /\bMixtape(?:Desktop|IOS)\//.test(navigator.userAgent);
+
+  function csrfToken() {
+    var m = document.querySelector('meta[name="mixtape-csrf"]');
+    return m ? m.getAttribute("content") || "" : "";
+  }
+
+  function isOwnerPage() {
+    if (!csrfToken()) return false;
+    var p = window.location.pathname || "/";
+    if (p === "/signin" || p.indexOf("/signin/") === 0 || p === "/setup" || p.indexOf("/setup/") === 0) return false;
+    return true;
+  }
+
+  function formatVer(raw) {
+    if (typeof raw !== "string") return "";
+    var clean = raw.trim().replace(/^[vV]/, "");
+    return clean ? "v" + clean : "";
+  }
+
+  function hasNativePasskey() {
+    return !!(window.__MIXTAPE_NATIVE_PASSKEY__ && window.__MIXTAPE_NATIVE_PASSKEY__.available);
+  }
+
+  function canTap() {
+    return !!window.PublicKeyCredential && (!inApp || hasNativePasskey());
+  }
+
+  function isNoLocalPasskey(err) {
+    return !!(err && err.mixtapeNoLocalPasskey === true);
+  }
+
+  function isCancelled(err) {
+    return !!(err && !isNoLocalPasskey(err) && (err.name === "NotAllowedError" || err.name === "AbortError"));
+  }
+
+  function toBuf(b64) {
+    var s = String(b64).replace(/-/g, "+").replace(/_/g, "/");
+    while (s.length % 4) s += "=";
+    var bin = atob(s);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out.buffer;
+  }
+
+  function toB64(buf) {
+    var bytes = new Uint8Array(buf);
+    var s = "";
+    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function plainError(err, fallback) {
+    var msg = "";
+    if (typeof err === "string") msg = err;
+    else if (err && typeof err.error === "string") msg = err.error;
+    else if (err && typeof err.message === "string") msg = err.message;
+    msg = (msg || "").trim();
+    if (!msg) return fallback || "Couldn't complete the update. Try again.";
+    if (/github|sha-?256|release server|http \d{3}/i.test(msg)) {
+      return fallback || "Couldn't complete the update right now. Try again.";
+    }
+    return msg;
+  }
+
+  function postJson(url, body) {
+    return fetch(url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-Mixtape-CSRF": csrfToken()
+      },
+      body: JSON.stringify(body || {})
+    }).then(function (res) {
+      return res.text().then(function (raw) {
+        var data = null;
+        try { data = raw ? JSON.parse(raw) : null; } catch (_) {}
+        if (!res.ok) {
+          var errMsg = (data && data.error) || raw.trim() || "Couldn't complete the request.";
+          throw new Error(errMsg);
+        }
+        return data || {};
+      });
+    });
+  }
+
+  function runAssertion(pk) {
+    var copy = Object.assign({}, pk);
+    copy.challenge = toBuf(pk.challenge);
+    copy.allowCredentials = (pk.allowCredentials || []).map(function (c) {
+      return Object.assign({}, c, { id: toBuf(c.id) });
+    });
+    return navigator.credentials.get({ publicKey: copy }).then(function (cred) {
+      return {
+        id: cred.id,
+        rawId: toB64(cred.rawId),
+        type: cred.type,
+        extensions: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+        response: {
+          authenticatorData: toB64(cred.response.authenticatorData),
+          clientDataJSON: toB64(cred.response.clientDataJSON),
+          signature: toB64(cred.response.signature),
+          userHandle: cred.response.userHandle ? toB64(cred.response.userHandle) : null
+        }
+      };
+    });
+  }
+
+  function confirmHubUpdateHandoff() {
+    return postJson("/auth/app/confirm/start", { action: "hub_update" }).then(function (start) {
+      if (start.grant) return start.grant;
+      return new Promise(function (resolve, reject) {
+        var cancelled = false;
+        var timer = 0;
+        handoffState = {
+          code: start.code || "",
+          approve: start.approve || "/settings#updates",
+          cancel: function () {
+            cancelled = true;
+            if (timer) window.clearTimeout(timer);
+            handoffState = null;
+            renderAll();
+            resolve(null);
+          }
+        };
+        renderAll();
+        var until = Date.now() + 5 * 60 * 1000;
+        function pollOnce() {
+          if (cancelled) return;
+          if (Date.now() >= until) {
+            handoffState = null;
+            renderAll();
+            reject(new Error("Confirmation timed out. Try again."));
+            return;
+          }
+          postJson("/auth/app/confirm/poll", { poll: start.poll }).then(function (polled) {
+            if (cancelled) return;
+            if (polled && polled.grant) {
+              handoffState = null;
+              renderAll();
+              resolve(polled.grant);
+              return;
+            }
+            timer = window.setTimeout(pollOnce, 1500);
+          }, function (err) {
+            if (cancelled) return;
+            handoffState = null;
+            renderAll();
+            reject(err);
+          });
+        }
+        timer = window.setTimeout(pollOnce, 1500);
+      });
+    });
+  }
+
+  function confirmHubUpdate() {
+    if (!canTap()) {
+      if (inApp) return confirmHubUpdateHandoff();
+      return Promise.reject(new Error("This browser can't confirm with a passkey."));
+    }
+    return postJson("/auth/confirm/start", { action: "hub_update" }).then(function (start) {
+      if (start.grant) return start.grant;
+      return runAssertion(start.options.publicKey).then(function (credential) {
+        return postJson("/auth/confirm/finish", { flow: start.flow, credential: credential });
+      }).then(function (done) {
+        return done.grant;
+      });
+    }).catch(function (err) {
+      if (hasNativePasskey() && isNoLocalPasskey(err)) {
+        return confirmHubUpdateHandoff();
+      }
+      if (isCancelled(err)) {
+        throw new Error("Passkey confirmation was closed.");
+      }
+      throw err;
+    });
+  }
+
+  function desktopBridge() {
+    var b = window.__MIXTAPE_DESKTOP__;
+    return b && typeof b.getUpdateStatus === "function" ? b : null;
+  }
+
+  function stopDesktopPoll() {
+    if (desktopPollTimer) {
+      window.clearInterval(desktopPollTimer);
+      desktopPollTimer = 0;
+    }
+  }
+
+  function startDesktopPoll() {
+    var b = desktopBridge();
+    if (desktopPollTimer || !b) return;
+    desktopPollTimer = window.setInterval(function () {
+      if (document.visibilityState !== "visible") return;
+      Promise.resolve(b.getUpdateStatus()).then(function (st) {
+        if (st) applyDesktopStatus(st);
+        var active = st && (st.state === "downloading" || st.state === "installing");
+        if (!active && activeAction !== "desktop_install") stopDesktopPoll();
+      }, function () {});
+    }, 600);
+  }
+
+  function stopRestartPoll() {
+    if (restartPollTimer) {
+      window.clearTimeout(restartPollTimer);
+      restartPollTimer = 0;
+    }
+  }
+
+  function startRestartPoll(prevVersion) {
+    if (restartPollTimer) return;
+    restartStartVersion = typeof prevVersion === "string" ? prevVersion : (hubState && hubState.current_version) || "";
+    restartSawDisconnect = false;
+    restartDeadline = Date.now() + 45000;
+
+    function tick() {
+      restartPollTimer = 0;
+      if (Date.now() > restartDeadline) {
+        if (hubState && hubState.state === "restarting") {
+          hubState = Object.assign({}, hubState, { state: "available" });
+        }
+        explicitError = { target: "hub", action: "hub_apply", message: "Hub is taking longer than expected to restart. Reload to check." };
+        activeAction = "";
+        renderAll();
+        return;
+      }
+      fetch("/updates/version", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Accept": "application/json" }
+      }).then(function (res) {
+        if (!res.ok) {
+          restartSawDisconnect = true;
+          restartPollTimer = window.setTimeout(tick, 1500);
+          return null;
+        }
+        return res.json();
+      }).then(function (data) {
+        if (!data) return;
+        var nextVer = typeof data.version === "string" ? data.version : "";
+        if ((nextVer && restartStartVersion && nextVer !== restartStartVersion) || restartSawDisconnect) {
+          window.location.reload();
+          return;
+        }
+        restartPollTimer = window.setTimeout(tick, 1500);
+      }).catch(function () {
+        restartSawDisconnect = true;
+        restartPollTimer = window.setTimeout(tick, 1500);
+      });
+    }
+
+    restartPollTimer = window.setTimeout(tick, 1500);
+  }
+
+  function applyDesktopStatus(st) {
+    if (!st || typeof st !== "object") return;
+    desktopState = st;
+    if (st.state === "downloading" || st.state === "installing") {
+      startDesktopPoll();
+    } else if (activeAction !== "desktop_install") {
+      stopDesktopPoll();
+    }
+    if (st.state === "ready_to_restart" || st.state === "up_to_date") {
+      if (explicitError && explicitError.target === "desktop") explicitError = null;
+    }
+    renderAll();
+  }
+
+  function applyHubStatus(st) {
+    if (!st || typeof st !== "object") return;
+    hubState = st;
+    if (st.state === "restarting") {
+      startRestartPoll(st.current_version);
+    } else if (st.state === "up_to_date") {
+      if (explicitError && explicitError.target === "hub") explicitError = null;
+    }
+    renderAll();
+  }
+
+  function fetchHubStatus(force) {
+    if (!isOwnerPage() || !window.fetch) return Promise.resolve();
+    var now = Date.now();
+    if (!force && (hubFetchInFlight || now - lastHubFetchAt < 1500)) return Promise.resolve();
+    hubFetchInFlight = true;
+    lastHubFetchAt = now;
+    return fetch("/updates/status", {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "Accept": "application/json" }
+    }).then(function (res) {
+      if (!res.ok) return null;
+      return res.json();
+    }).then(function (data) {
+      hubFetchInFlight = false;
+      if (data && typeof data === "object") applyHubStatus(data);
+    }, function () {
+      hubFetchInFlight = false;
+    });
+  }
+
+  function fetchDesktopStatus() {
+    var b = desktopBridge();
+    if (!b) return Promise.resolve();
+    try {
+      return Promise.resolve(b.getUpdateStatus()).then(function (st) {
+        if (st) applyDesktopStatus(st);
+      }, function () {});
+    } catch (_) {
+      return Promise.resolve();
+    }
+  }
+
+  function runDesktopInstall() {
+    var b = desktopBridge();
+    if (!b || typeof b.installAppUpdate !== "function" || activeAction) return;
+    activeAction = "desktop_install";
+    explicitError = null;
+    desktopState = Object.assign({}, desktopState || {}, { state: "downloading" });
+    startDesktopPoll();
+    renderAll();
+    Promise.resolve(b.installAppUpdate()).then(function (st) {
+      activeAction = "";
+      stopDesktopPoll();
+      if (st && typeof st === "object") applyDesktopStatus(st);
+      else fetchDesktopStatus();
+      if (st && st.state === "error") {
+        explicitError = { target: "desktop", action: "desktop_install", message: plainError(st.error, "Couldn't install the Desktop update. Try again.") };
+        renderAll();
+      }
+      try {
+        document.dispatchEvent(new CustomEvent("mixtape:desktop-update", { detail: desktopState }));
+      } catch (_) {}
+    }, function (err) {
+      activeAction = "";
+      stopDesktopPoll();
+      explicitError = { target: "desktop", action: "desktop_install", message: plainError(err, "Couldn't install the Desktop update. Try again.") };
+      fetchDesktopStatus().then(renderAll);
+    });
+  }
+
+  function runDesktopRestart() {
+    var b = desktopBridge();
+    if (!b || typeof b.restartToUpdate !== "function" || activeAction) return;
+    activeAction = "desktop_restart";
+    explicitError = null;
+    renderAll();
+    Promise.resolve(b.restartToUpdate()).then(function () {
+      // App exits cleanly as updated binary takes over.
+    }, function (err) {
+      activeAction = "";
+      explicitError = { target: "desktop", action: "desktop_restart", message: plainError(err, "Couldn't restart Mixtape Desktop. Try again.") };
+      setPopoverOpen(true);
+      renderAll();
+    });
+  }
+
+  function runHubApply() {
+    if (!isOwnerPage() || !window.fetch || activeAction) return;
+    activeAction = "hub_apply";
+    explicitError = null;
+    renderAll();
+    confirmHubUpdate().then(function (grant) {
+      if (!grant) {
+        activeAction = "";
+        renderAll();
+        return null;
+      }
+      hubState = Object.assign({}, hubState || {}, { state: "downloading" });
+      renderAll();
+      return postJson("/updates/apply", { grant: grant }).then(function (res) {
+        activeAction = "";
+        if (res && res.restarting) {
+          var prevVer = (hubState && hubState.current_version) || "";
+          hubState = Object.assign({}, hubState || {}, {
+            state: "restarting",
+            latest_version: res.target_version || (hubState && hubState.latest_version) || null,
+            builds_waiting: typeof res.builds_waiting === "number" ? res.builds_waiting : 0
+          });
+          renderAll();
+          startRestartPoll(prevVer);
+        } else {
+          hubState = Object.assign({}, hubState || {}, {
+            state: "available",
+            builds_waiting: typeof res.builds_waiting === "number" ? res.builds_waiting : ((hubState && hubState.builds_waiting) || 0),
+            staged_targets: Array.isArray(res.staged_targets) ? res.staged_targets : [],
+            hub_managed_reason: res.hub_managed_reason || (hubState && hubState.hub_managed_reason) || null
+          });
+          renderAll();
+          fetchHubStatus(true);
+        }
+      });
+    }).catch(function (err) {
+      activeAction = "";
+      explicitError = { target: "hub", action: "hub_apply", message: plainError(err, "Couldn't update Mixtape Hub. Try again.") };
+      if (hubState && (hubState.state === "downloading" || hubState.state === "applying")) {
+        hubState = Object.assign({}, hubState, { state: "available" });
+      }
+      renderAll();
+    });
+  }
+
+  function runHubCheck() {
+    if (!isOwnerPage() || !window.fetch || activeAction) return;
+    activeAction = "hub_check";
+    explicitError = null;
+    renderAll();
+    postJson("/updates/check", {}).then(function (data) {
+      activeAction = "";
+      if (data && typeof data === "object") {
+        if (data.state === "error") {
+          explicitError = { target: "hub", action: "hub_check", message: plainError(data.error, "Couldn't check for updates. Try again.") };
+        }
+        applyHubStatus(data);
+      } else {
+        fetchHubStatus(true);
+      }
+    }, function (err) {
+      activeAction = "";
+      explicitError = { target: "hub", action: "hub_check", message: plainError(err, "Couldn't check for updates. Try again.") };
+      renderAll();
+    });
+  }
+
+  function desktopActiveState() {
+    return desktopState && typeof desktopState.state === "string" ? desktopState.state : "";
+  }
+
+  function hubActiveState() {
+    return hubState && typeof hubState.state === "string" ? hubState.state : "";
+  }
+
+  function hubBuildsWaiting() {
+    return hubState && typeof hubState.builds_waiting === "number" ? hubState.builds_waiting : 0;
+  }
+
+  function hasDesktopUpdate() {
+    var st = desktopActiveState();
+    return st === "available" || st === "downloading" || st === "installing" || st === "ready_to_restart";
+  }
+
+  function hasHubUpdate() {
+    var st = hubActiveState();
+    return st === "available" || st === "downloading" || st === "applying" || st === "restarting";
+  }
+
+  function shouldShowTrigger() {
+    var showErr = !!(explicitError && explicitError.action !== "hub_check");
+    return hasDesktopUpdate() || hasHubUpdate() || hubBuildsWaiting() > 0 || showErr;
+  }
+
+  function computeButtonView() {
+    var dState = desktopActiveState();
+    var hState = hubActiveState();
+    if (hState === "restarting" || activeAction === "desktop_restart") {
+      return {
+        state: "restarting",
+        label: "Restarting…",
+        title: "Restarting…",
+        ariaLabel: "Restarting to finish update",
+        busy: true,
+        directRestart: false
+      };
+    }
+    if (dState === "ready_to_restart") {
+      return {
+        state: "ready_to_restart",
+        label: "Restart to update",
+        title: "Restart to update",
+        ariaLabel: "Restart to update",
+        busy: false,
+        directRestart: true
+      };
+    }
+    if (
+      dState === "downloading" || dState === "installing" ||
+      hState === "downloading" || hState === "applying" ||
+      activeAction === "desktop_install" || activeAction === "hub_apply"
+    ) {
+      return {
+        state: "updating",
+        label: "Updating…",
+        title: "Updating…",
+        ariaLabel: "Updating Mixtape",
+        busy: true,
+        directRestart: false
+      };
+    }
+    return {
+      state: "available",
+      label: "Update",
+      title: "Update available",
+      ariaLabel: "Update available",
+      busy: false,
+      directRestart: false
+    };
+  }
+
+  function setPopoverOpen(open, restoreFocus) {
+    popoverOpen = !!open;
+    var pop = document.querySelector("[data-update-pop]");
+    var btn = document.querySelector("[data-update-trigger]");
+    if (pop) pop.hidden = !popoverOpen;
+    if (btn) {
+      btn.setAttribute("aria-expanded", popoverOpen ? "true" : "false");
+      if (!popoverOpen && restoreFocus) btn.focus();
+    }
+  }
+
+  function buildPopoverRow(titleText, subText, actionNode) {
+    var row = document.createElement("div");
+    row.className = "rail-update-row";
+    var main = document.createElement("div");
+    main.className = "rail-update-row-main";
+    var title = document.createElement("span");
+    title.className = "rail-update-title";
+    title.textContent = titleText;
+    main.appendChild(title);
+    if (subText) {
+      var sub = document.createElement("span");
+      sub.className = "rail-update-sub";
+      sub.textContent = subText;
+      main.appendChild(sub);
+    }
+    row.appendChild(main);
+    if (actionNode) {
+      var actions = document.createElement("div");
+      actions.className = "rail-update-actions";
+      actions.appendChild(actionNode);
+      row.appendChild(actions);
+    }
+    return row;
+  }
+
+  function makeButton(label, cls, disabled, onClick) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = cls;
+    btn.disabled = !!disabled;
+    btn.textContent = label;
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  function buildHandoffBox(extraCls) {
+    var hf = document.createElement("div");
+    hf.className = extraCls ? "rail-update-handoff " + extraCls : "rail-update-handoff";
+    hf.setAttribute("role", "status");
+    hf.setAttribute("data-handoff", "");
+    var hfText = document.createElement("span");
+    hfText.textContent = "Confirm with your passkey in the browser (code ";
+    var codeEl = document.createElement("code");
+    codeEl.className = "mono";
+    codeEl.textContent = handoffState.code;
+    hfText.appendChild(codeEl);
+    hfText.appendChild(document.createTextNode(")."));
+    var hfActions = document.createElement("div");
+    hfActions.className = "rail-update-handoff-actions";
+    var openLink = document.createElement("a");
+    openLink.href = handoffState.approve;
+    openLink.target = "_blank";
+    openLink.rel = "noopener";
+    openLink.className = "button-ink button-small";
+    openLink.textContent = "Confirm in browser";
+    var cancelBtn = makeButton("Cancel", "button-plain button-small", false, handoffState.cancel);
+    hfActions.appendChild(openLink);
+    hfActions.appendChild(cancelBtn);
+    hf.appendChild(hfText);
+    hf.appendChild(hfActions);
+    return hf;
+  }
+
+  function renderPopover() {
+    var pop = document.querySelector("[data-update-pop]");
+    if (!pop) return;
+    pop.replaceChildren();
+
+    var dState = desktopActiveState();
+    var hState = hubActiveState();
+    var builds = hubBuildsWaiting();
+    var dVer = formatVer(desktopState && desktopState.latest_version);
+    var hVer = formatVer(hubState && hubState.latest_version);
+    var rowCount = 0;
+
+    // 1. Desktop update row
+    if (hasDesktopUpdate()) {
+      rowCount += 1;
+      if (dState === "ready_to_restart") {
+        var rBtn = makeButton(
+          activeAction === "desktop_restart" ? "Restarting…" : "Restart to update",
+          "button-ink button-small",
+          !!activeAction,
+          runDesktopRestart
+        );
+        pop.appendChild(buildPopoverRow(
+          dVer ? "Mixtape Desktop " + dVer + " is ready" : "Mixtape Desktop is ready",
+          "Restart to finish updating.",
+          rBtn
+        ));
+      } else if (dState === "downloading" || dState === "installing" || activeAction === "desktop_install") {
+        pop.appendChild(buildPopoverRow(
+          "Updating Mixtape Desktop…",
+          dState === "installing" ? "Installing update…" : "Downloading update…",
+          null
+        ));
+      } else if (dState === "available") {
+        var canDesktopSelfUpdate = !!(desktopState && desktopState.can_self_update && desktopBridge() && typeof desktopBridge().installAppUpdate === "function");
+        if (canDesktopSelfUpdate) {
+          var dBtn = makeButton("Update", "button-ink button-small", !!activeAction, runDesktopInstall);
+          pop.appendChild(buildPopoverRow(
+            dVer ? "Mixtape Desktop " + dVer + " is ready" : "Mixtape Desktop update is ready",
+            null,
+            dBtn
+          ));
+        } else {
+          pop.appendChild(buildPopoverRow(
+            dVer ? "Mixtape Desktop " + dVer + " is ready" : "Mixtape Desktop update is ready",
+            "This install is managed externally.",
+            null
+          ));
+        }
+      }
+    }
+
+    // 2. Hub update row
+    if (hasHubUpdate()) {
+      rowCount += 1;
+      if (hState === "restarting") {
+        pop.appendChild(buildPopoverRow(
+          "Restarting Mixtape Hub…",
+          "This page will reload automatically.",
+          null
+        ));
+      } else if (hState === "downloading" || hState === "applying" || activeAction === "hub_apply") {
+        var hubSub = handoffState
+          ? "Confirm with your passkey in the browser…"
+          : (hState === "applying" ? "Installing update…" : "Downloading update…");
+        pop.appendChild(buildPopoverRow(
+          "Updating Mixtape Hub…",
+          hubSub,
+          null
+        ));
+      } else if (hState === "available") {
+        var canSelfHub = !!(hubState && hubState.can_self_update_hub);
+        var canStage = !!(hubState && hubState.can_stage_clients);
+        if (canSelfHub) {
+          var hBtn = makeButton("Update", "button-ink button-small", !!activeAction, runHubApply);
+          pop.appendChild(buildPopoverRow(
+            hVer ? "Mixtape Hub " + hVer + " is ready" : "Mixtape Hub update is ready",
+            null,
+            hBtn
+          ));
+        } else if (canStage) {
+          var sBtn = makeButton("Stage updates", "button-ink button-small", !!activeAction, runHubApply);
+          var stageRow = buildPopoverRow(
+            hVer ? "Mixtape " + hVer + " is ready for your machines" : "Updates are ready for your machines",
+            "This Hub is managed externally; staging prepares updates for your machines.",
+            sBtn
+          );
+          stageRow.classList.add("rail-update-row-stack");
+          pop.appendChild(stageRow);
+        } else {
+          pop.appendChild(buildPopoverRow(
+            hVer ? "Mixtape Hub " + hVer + " is ready" : "Mixtape Hub update is ready",
+            "This Hub is managed externally.",
+            null
+          ));
+        }
+      }
+    }
+
+    // 3. Staged machine updates row (builds_waiting > 0)
+    if (builds > 0) {
+      rowCount += 1;
+      var form = document.createElement("form");
+      form.method = "post";
+      form.action = "/send/review";
+      form.className = "rail-update-form";
+      var csrfInput = document.createElement("input");
+      csrfInput.type = "hidden";
+      csrfInput.name = "csrf";
+      csrfInput.value = csrfToken();
+      var nextInput = document.createElement("input");
+      nextInput.type = "hidden";
+      nextInput.name = "next";
+      nextInput.value = "/settings?flash=sent#updates";
+      var backInput = document.createElement("input");
+      backInput.type = "hidden";
+      backInput.name = "back";
+      backInput.value = window.location.pathname || "/";
+      var sendBtn = document.createElement("button");
+      sendBtn.type = "submit";
+      sendBtn.className = rowCount === 1 ? "button-ink button-small" : "button-plain button-small";
+      sendBtn.textContent = "Send to machines";
+      form.appendChild(csrfInput);
+      form.appendChild(nextInput);
+      form.appendChild(backInput);
+      form.appendChild(sendBtn);
+      pop.appendChild(buildPopoverRow("Machine updates ready", null, form));
+    }
+
+    // 4. Desktop passkey browser hand-off (when confirming Hub update without a local Desktop passkey)
+    if (handoffState) {
+      pop.appendChild(buildHandoffBox(""));
+    }
+
+    // 5. Explicit error row (only after an explicit user click failed)
+    if (explicitError) {
+      var errBox = document.createElement("div");
+      errBox.className = "rail-update-err";
+      errBox.setAttribute("role", "alert");
+      var errMsg = document.createElement("span");
+      errMsg.className = "rail-update-err-msg";
+      errMsg.textContent = explicitError.message;
+      var retryBtn = makeButton("Try again", "button-plain button-small", !!activeAction, function () {
+        var action = explicitError ? explicitError.action : "";
+        explicitError = null;
+        if (action === "desktop_restart") runDesktopRestart();
+        else if (action === "desktop_install") runDesktopInstall();
+        else if (action === "hub_check") runHubCheck();
+        else if (action === "hub_apply") runHubApply();
+      });
+      errBox.appendChild(errMsg);
+      errBox.appendChild(retryBtn);
+      pop.appendChild(errBox);
+    }
+  }
+
+  function renderRailButton() {
+    var wrap = document.querySelector("[data-update-wrap]");
+    var btn = document.querySelector("[data-update-trigger]");
+    var labelEl = document.querySelector("[data-update-label]");
+    if (!wrap || !btn) return;
+
+    var show = shouldShowTrigger();
+    wrap.hidden = !show;
+    if (!show) {
+      if (popoverOpen) setPopoverOpen(false, false);
+      var pop = document.querySelector("[data-update-pop]");
+      if (pop) pop.replaceChildren();
       return;
     }
-    link.setAttribute("href", "/_desktop/this-machine#app-updates");
-    var rawVer = st && typeof st.latest_version === "string" ? st.latest_version.trim().replace(/^[vV]/, "") : "";
-    var ver = rawVer ? "v" + rawVer : "";
-    if (ready) {
-      link.setAttribute("title", ver ? "Mixtape Desktop " + ver + " ready — click to restart" : "Mixtape Desktop update ready — click to restart");
-      link.setAttribute("aria-label", ver ? "This machine — Mixtape Desktop " + ver + " ready to restart" : "This machine — Mixtape Desktop update ready to restart");
-    } else {
-      link.setAttribute("title", ver ? "Mixtape Desktop " + ver + " available" : "Mixtape Desktop update available");
-      link.setAttribute("aria-label", ver ? "This machine — Mixtape Desktop " + ver + " available" : "This machine — Mixtape Desktop update available");
+
+    var view = computeButtonView();
+    btn.setAttribute("data-state", view.state);
+    btn.setAttribute("title", view.title);
+    btn.setAttribute("aria-label", view.ariaLabel);
+    btn.setAttribute("aria-busy", view.busy ? "true" : "false");
+    btn.setAttribute("aria-haspopup", view.directRestart ? "false" : "dialog");
+    if (labelEl) labelEl.textContent = view.label;
+    renderPopover();
+  }
+
+  function renderSettingsHubUpdates() {
+    var box = document.querySelector("[data-hub-updates]");
+    if (!box) return;
+    if (!hubState && !activeAction && !explicitError && !handoffState) return;
+    var statusEl = box.querySelector("[data-hub-update-status]");
+    var checkBtn = box.querySelector("[data-hub-update-check]");
+    var applyBtn = box.querySelector("[data-hub-update-apply]");
+    var errEl = box.querySelector("[data-hub-update-error]");
+
+    var hState = hubActiveState();
+    var hVer = formatVer(hubState && hubState.latest_version);
+    var canSelfHub = !!(hubState && hubState.can_self_update_hub);
+    var canStage = !!(hubState && hubState.can_stage_clients);
+
+    var existingHf = box.querySelector(".hub-update-handoff");
+    if (handoffState) {
+      var nextHf = buildHandoffBox("hub-update-handoff");
+      if (existingHf) {
+        existingHf.replaceWith(nextHf);
+      } else {
+        var adv = box.querySelector(".hub-update-advanced");
+        if (adv) box.insertBefore(nextHf, adv);
+        else box.appendChild(nextHf);
+      }
+    } else if (existingHf) {
+      existingHf.remove();
     }
+
+    if (errEl) {
+      if (explicitError && explicitError.target === "hub") {
+        errEl.textContent = explicitError.message;
+        errEl.hidden = false;
+      } else {
+        errEl.textContent = "";
+        errEl.hidden = true;
+      }
+    }
+
+    if (activeAction === "hub_check" || hState === "checking") {
+      if (statusEl) statusEl.textContent = "Checking for updates…";
+      if (checkBtn) {
+        checkBtn.disabled = true;
+        checkBtn.textContent = "Checking…";
+        checkBtn.hidden = false;
+      }
+      if (applyBtn) applyBtn.hidden = true;
+      return;
+    }
+
+    if (hState === "restarting") {
+      if (statusEl) statusEl.textContent = "Restarting Mixtape Hub… This page will reload automatically.";
+      if (checkBtn) checkBtn.hidden = true;
+      if (applyBtn) {
+        applyBtn.disabled = true;
+        applyBtn.textContent = "Restarting…";
+        applyBtn.hidden = false;
+      }
+      return;
+    }
+
+    if (hState === "downloading" || hState === "applying" || activeAction === "hub_apply") {
+      if (statusEl) {
+        statusEl.textContent = handoffState
+          ? "Confirm with your passkey in the browser…"
+          : (hState === "applying" ? "Installing update…" : "Downloading update…");
+      }
+      if (checkBtn) checkBtn.hidden = true;
+      if (applyBtn) {
+        applyBtn.disabled = true;
+        applyBtn.textContent = "Updating…";
+        applyBtn.hidden = false;
+      }
+      return;
+    }
+
+    if (checkBtn) {
+      checkBtn.disabled = !!activeAction;
+      checkBtn.textContent = "Check now";
+      checkBtn.hidden = false;
+    }
+
+    if (hState === "available") {
+      if (canSelfHub) {
+        if (statusEl) statusEl.textContent = hVer ? "Mixtape Hub " + hVer + " is ready." : "An update is ready.";
+        if (applyBtn) {
+          applyBtn.disabled = !!activeAction;
+          applyBtn.textContent = hVer ? "Update Hub to " + hVer : "Update Hub";
+          applyBtn.hidden = false;
+        }
+      } else if (canStage) {
+        if (statusEl) {
+          statusEl.textContent = hVer
+            ? "Mixtape " + hVer + " is ready for your machines. This Hub binary is managed externally."
+            : "An update is ready for your machines. This Hub binary is managed externally.";
+        }
+        if (applyBtn) {
+          applyBtn.disabled = !!activeAction;
+          applyBtn.textContent = "Stage updates";
+          applyBtn.hidden = false;
+        }
+      } else {
+        if (statusEl) statusEl.textContent = hVer ? "Mixtape Hub " + hVer + " is ready (managed externally)." : "An update is available (managed externally).";
+        if (applyBtn) applyBtn.hidden = true;
+      }
+      return;
+    }
+
+    if (hState === "up_to_date") {
+      if (statusEl) statusEl.textContent = "Up to date.";
+      if (applyBtn) applyBtn.hidden = true;
+      return;
+    }
+
+    if (statusEl) statusEl.textContent = "Checks quietly in the background.";
+    if (applyBtn) applyBtn.hidden = true;
   }
 
-  function queryDesktopUpdate() {
-    var bridge = window.__MIXTAPE_DESKTOP__;
-    if (!bridge || typeof bridge.getUpdateStatus !== "function") return;
-    try {
-      Promise.resolve(bridge.getUpdateStatus()).then(applyDesktopUpdateIndicator, function () {});
-    } catch (_) { /* ignore */ }
+  function renderAll() {
+    renderRailButton();
+    renderSettingsHubUpdates();
   }
 
-  document.addEventListener("mixtape:desktop-update", function (event) {
-    applyDesktopUpdateIndicator(event && event.detail);
-  });
+  function wireEvents() {
+    document.addEventListener("click", function (event) {
+      var trigger = event.target.closest("[data-update-trigger]");
+      if (trigger) {
+        event.preventDefault();
+        var view = computeButtonView();
+        if (view.directRestart && !popoverOpen) {
+          runDesktopRestart();
+          return;
+        }
+        setPopoverOpen(!popoverOpen, false);
+        renderPopover();
+        return;
+      }
+
+      var checkBtn = event.target.closest("[data-hub-update-check]");
+      if (checkBtn) {
+        event.preventDefault();
+        runHubCheck();
+        return;
+      }
+
+      var applyBtn = event.target.closest("[data-hub-update-apply]");
+      if (applyBtn) {
+        event.preventDefault();
+        runHubApply();
+        return;
+      }
+
+      if (popoverOpen && !event.target.closest("[data-update-wrap]")) {
+        setPopoverOpen(false, false);
+      }
+    });
+
+    // Close the update popover first on Escape (capture phase so mobile drawer stays open underneath).
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && popoverOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        setPopoverOpen(false, true);
+      }
+    }, true);
+
+    document.addEventListener("mixtape:nav-close", function () {
+      if (popoverOpen) setPopoverOpen(false, false);
+    });
+
+    document.addEventListener("mixtape:ui-event", function (event) {
+      var gen = event && event.detail && typeof event.detail.gen === "number" ? event.detail.gen : -1;
+      if (gen !== -1 && gen === lastUiGen) return;
+      lastUiGen = gen;
+      fetchHubStatus(false);
+    });
+
+    document.addEventListener("mixtape:desktop-update", function (event) {
+      if (event && event.detail) applyDesktopStatus(event.detail);
+    });
+
+    var onRawDesktopEvent = function (event) {
+      var payload = event && (event.detail || event.payload);
+      if (payload && typeof payload === "object") applyDesktopStatus(payload);
+    };
+    window.addEventListener("update-status-changed", onRawDesktopEvent);
+    document.addEventListener("update-status-changed", onRawDesktopEvent);
+
+    var bridge = desktopBridge();
+    if (bridge && typeof bridge.onUpdateStatusChanged === "function") {
+      try {
+        bridge.onUpdateStatusChanged(function (st) {
+          if (st) applyDesktopStatus(st);
+        });
+      } catch (_) {}
+    }
+
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        stopDesktopPoll();
+      } else {
+        fetchDesktopStatus();
+      }
+    });
+    window.addEventListener("pagehide", function () {
+      stopDesktopPoll();
+      stopRestartPoll();
+    });
+  }
+
+  function initUpdates() {
+    wireEvents();
+    fetchDesktopStatus();
+    fetchHubStatus(true);
+    renderAll();
+  }
 
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", queryDesktopUpdate);
+    document.addEventListener("DOMContentLoaded", initUpdates);
   } else {
-    queryDesktopUpdate();
+    initUpdates();
   }
 })();

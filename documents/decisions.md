@@ -4828,3 +4828,37 @@ machine fault at all: a global skill whose only project has its own skill of tha
   `secure`, `sourceScheme`, and `sourcePort` semantics in Chromium; bad cookies never poison
   batches; missing or crash-wiped cookies self-heal automatically on the next tick or fresh
   launch; and zero cookie values are logged or retained by verification.
+
+## 00XX · 2026-12-16 · Quiet bottom-left update button for Desktop and Hub
+- **Context.** End users should never be sent to GitHub release pages, asked to inspect checksums,
+  or required to hunt through **This machine** or **Settings** to keep Mixtape up to date. With
+  `T-121a` adding the Hub self-updater (`GET /updates/status`, `GET /updates/version`,
+  `POST /updates/check`, `POST /updates/apply`) and broadening Desktop updater IPC across paired
+  non-artifact Hub pages, both Desktop and Hub updates can live behind a single calm bottom-left
+  control matching T3 Code's update UX.
+- **Decision.**
+  - **Single bottom-left rail button & anchored popover (`crates/mixtape-web/templates/base.html`, `static/mixtape.css`, `static/mixtape.js`).**
+    Remove the competing `This machine` rail dot (`data-desktop-update-dot`) and add a single
+    bottom-left `#rail-update` control in `.rail-foot` that stays 100% `hidden` when Desktop, Hub,
+    and staged machine builds are up to date. On owner Hub pages (never on `/a`, `/s`,
+    `/board/preview`, or unauthenticated views), read `GET /updates/status` once on load and on
+    throttled `/ui/events` ticks, and read Desktop status via `window.__MIXTAPE_DESKTOP__`
+    (`getUpdateStatus`, `onUpdateStatusChanged`, `update-status-changed`, and
+    `mixtape:desktop-update`). Surface calm states: `[↑] Update` (opens anchored popover),
+    `[↑] Updating…` (`aria-busy`), `[↻] Restart to update` (accent button calling
+    `restartToUpdate()` directly from any page), and `[↻] Restarting…` (polling
+    `GET /updates/version` until the updated Hub answers, then reloading cleanly). Render all
+    popover DOM strictly via `document.createElement` + `textContent` with zero inline styles
+    (preserving `style-src 'self'` CSP), supporting expanded rail, collapsed icon-only rail
+    (`html[data-rail-collapsed="true"]`), and mobile drawer (`<= 720px`) cleanly.
+  - **Passkey-confirmed Hub updates & calm fallback copy (`crates/mixtape-web/src/edit/settings.rs`, `templates/{settings.html,desktop_this_machine.html}`, `static/this-machine.js`, `desktop/ui/{index.html,app.js}`).**
+    Run fresh-tap passkey confirmation (`action: "hub_update"`, with Desktop browser hand-off
+    fallback when no local passkey is enrolled) before `POST /updates/apply`. Surface
+    `Mixtape Hub vX.Y.Z` + quiet **Check now** + **Update Hub** / **Stage updates** in
+    **Settings → Updates** using only in-memory `s.hub_updater.status()` (keeping
+    `the_light_pages_never_read_the_catalog` intact). Strip all "GitHub Releases" / "Release notes"
+    links and plumbing jargon from **This machine → App updates**, **Settings → Updates**, and the
+    unpaired Desktop strip, tucking CLI instructions inside collapsed `Advanced` disclosures.
+- **Consequences.** Up-to-date users see zero update chrome anywhere in the sidebar; when an update
+  is ready, Desktop, Hub, and staged machine rollouts share one quiet, zero-terminal, passkey-safe
+  flow from the bottom-left corner across light/dark themes, collapsed rails, and phones.

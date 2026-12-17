@@ -196,6 +196,19 @@ impl std::fmt::Debug for ConfirmPayload {
 /// Desktop app sensitive-action confirmations waiting for a browser passkey tap.
 pub type ConfirmHandoffs = HandoffStore<ConfirmPayload, ()>;
 
+impl ConfirmHandoffs {
+    /// Returns the inner sensitive action for a live, unapproved desktop confirmation hand-off.
+    pub(crate) fn pending_action(&self, id: &str) -> Option<String> {
+        self.pending_map(id, |_, p| p.action.clone())
+    }
+}
+
+/// Whether confirming `action` always requires a fresh passkey tap (never satisfied by an
+/// existing unlocked session verification window).
+pub(crate) fn action_requires_fresh_tap(action: &str) -> bool {
+    action.starts_with("app_signin:") || action == crate::edit::CONFIRM_HUB_UPDATE
+}
+
 fn refused(status: StatusCode, message: &str) -> Response {
     json_error(status, message)
 }
@@ -400,6 +413,7 @@ fn describe_action(w: &crate::edit::Writer, action: &str) -> String {
         crate::edit::CONFIRM_PASSKEY_WINDOW => {
             "Change the sensitive-action passkey verification window.".to_owned()
         }
+        crate::edit::CONFIRM_HUB_UPDATE => "Confirm updating Mixtape Hub.".to_owned(),
         "create_token" => "Create a new CLI token.".to_owned(),
         "enrol" => "Add a new passkey to this hub.".to_owned(),
         "set_key" => "Save an MCP secret key in the hub keystore.".to_owned(),
@@ -457,7 +471,7 @@ pub(crate) async fn confirm_start(
     if !w.signer.has_keys() {
         return Ok(refused(StatusCode::FORBIDDEN, "No passkey yet."));
     }
-    if w.auth.is_verified(&session) {
+    if !action_requires_fresh_tap(&body.action) && w.auth.is_verified(&session) {
         let grant = w.auth.grant(&session, &body.action);
         return Ok(Json(serde_json::json!({ "grant": grant })).into_response());
     }
