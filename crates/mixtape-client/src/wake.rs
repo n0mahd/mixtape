@@ -419,7 +419,7 @@ fn http_client() -> Result<reqwest::Client, String> {
     // No total timeout: the stream stays open. A connect timeout, and a read timeout the
     // hub's 25-second comments keep from firing while the connection lives.
     reqwest::Client::builder()
-        .user_agent(concat!("mxtp/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("mxtp/{}", mixtape_core::version::current_version()))
         .default_headers(headers)
         .connect_timeout(CONNECT)
         .read_timeout(IDLE)
@@ -837,7 +837,10 @@ mod tests {
         assert!(request.starts_with("get /api/events "), "{request}");
         assert!(request.contains("authorization: bearer tok"), "{request}");
         assert!(
-            request.contains(&format!("user-agent: mxtp/{}", env!("CARGO_PKG_VERSION"))),
+            request.contains(&format!(
+                "user-agent: mxtp/{}",
+                mixtape_core::version::current_version()
+            )),
             "{request}"
         );
     }

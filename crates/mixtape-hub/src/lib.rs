@@ -629,7 +629,37 @@ pub fn run(args: &[String]) {
         .enable_all()
         .build()
         .unwrap_or_else(|e| fail(format!("can't start async runtime: {e}")));
-    rt.block_on(run_async(&home));
+    let restart_exe = rt.block_on(run_async(&home));
+    // Drain and drop the runtime (and all bound sockets/tasks) before re-execing in place.
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    if let Some(exec_path) = restart_exe {
+        exec_updated_binary(&exec_path);
+    }
+}
+
+/// Replaces this running process in place with the newly installed Hub binary, preserving
+/// PID (so systemd `Restart=on-failure` keeps tracking the service), command-line arguments,
+/// and environment variables without any `unsafe` code.
+///
+/// If `exec` fails, exits non-zero (`1`) so systemd restarts the unit cleanly.
+fn exec_updated_binary(exec_path: &Path) -> ! {
+    use std::os::unix::process::CommandExt as _;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    tracing::info!(
+        "re-executing updated hub binary {} with {} arg(s)",
+        exec_path.display(),
+        args.len()
+    );
+    let err = std::process::Command::new(exec_path).args(&args).exec();
+    tracing::error!(
+        "failed to re-exec updated hub binary {}: {err}",
+        exec_path.display()
+    );
+    eprintln!(
+        "mixtape-hub: failed to re-exec updated binary {}: {err}",
+        exec_path.display()
+    );
+    std::process::exit(1);
 }
 
 /// Runs the self-hostable reverse-tunnel relay server (`mxtp relay`).
@@ -710,6 +740,7 @@ async fn serve_passkey(
     tcp: Option<SocketAddr>,
     socket: Option<String>,
     prepared_tunnel: Option<tunnel::PreparedTunnel>,
+    restart_rx: tokio::sync::watch::Receiver<Option<PathBuf>>,
 ) {
     let events = state.clone();
     let app = mixtape_web::router(state, Access::passkey_only());
@@ -743,7 +774,7 @@ async fn serve_passkey(
     };
 
     let stop_task = tokio::spawn(async move {
-        shutdown_signal(events).await;
+        shutdown_signal(events, restart_rx).await;
         let _ = stop_tx.send(true);
     });
 
@@ -787,7 +818,7 @@ async fn serve_passkey(
 
 // Four workers serve the hub's pages and streams; blocking work (git, packs, the scanner)
 // runs on tokio's separate blocking pool, which is not capped by this.
-async fn run_async(home: &Path) {
+async fn run_async(home: &Path) -> Option<PathBuf> {
     init_logging();
     let config = load_config(home);
     let listen_plan = validate_config(&config).unwrap_or_else(|e| fail(e));
@@ -842,9 +873,11 @@ async fn run_async(home: &Path) {
     let bind_from_file = config.artifact_bind.is_some();
     let public_url_from_file = config.artifact_public_url.is_some();
     let public_listener = std::sync::Arc::new(PublicListenerManager::default());
+    let (restart_tx, restart_rx) = tokio::sync::watch::channel(None::<PathBuf>);
     let mut state = AppState::new(sources, &hub_name, config.machines.clone(), writer)
         .with_skills_lock(skills_lock)
-        .with_hub_walls(walls);
+        .with_hub_walls(walls)
+        .with_restart_sender(restart_tx);
     if let Some((store, artifact_config)) = artifacts {
         state = state
             .with_artifacts(store, artifact_config)
@@ -857,6 +890,7 @@ async fn run_async(home: &Path) {
 
     state.load_gateway().await;
     let _auto_update = state.spawn_auto_update_loop(mixtape_web::DEFAULT_AUTO_UPDATE_INTERVAL);
+    let _hub_update = state.spawn_hub_update_loop();
     let _background_sync = state.spawn_background_sync();
 
     match listen_plan {
@@ -866,14 +900,23 @@ async fn run_async(home: &Path) {
             let app = mixtape_web::router(state, Access::new(config.allowed_logins, serve));
             let listener = bind_socket(home, config.socket.as_deref(), serve.uid());
             axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
-                .with_graceful_shutdown(shutdown_signal(events))
+                .with_graceful_shutdown(shutdown_signal(events, restart_rx.clone()))
                 .await
                 .unwrap_or_else(|e| fail(e));
         }
         ListenPlan::Passkey { tcp, socket } => {
-            serve_passkey(home, state, tcp, socket, prepared_tunnel).await;
+            serve_passkey(
+                home,
+                state,
+                tcp,
+                socket,
+                prepared_tunnel,
+                restart_rx.clone(),
+            )
+            .await;
         }
     }
+    restart_rx.borrow().clone()
 }
 
 /// Manages the live isolated public artifact TCP listener (`public_router`), supporting
@@ -1000,13 +1043,18 @@ async fn spawn_public_artifacts(
     }
 }
 
-async fn shutdown_signal(events: AppState) {
-    // systemd stops services with SIGTERM; Ctrl-C covers running by hand.
+async fn shutdown_signal(
+    events: AppState,
+    mut restart_rx: tokio::sync::watch::Receiver<Option<PathBuf>>,
+) {
+    // systemd stops services with SIGTERM; Ctrl-C covers running by hand; a Hub self-update
+    // sends `Some(exec_path)` on `restart_rx` after returning HTTP 200 JSON to the browser.
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .unwrap_or_else(|e| fail(format!("can't watch for SIGTERM: {e}")));
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
+        _ = restart_rx.wait_for(Option::is_some) => {}
     }
     // Machines' wake streams never finish on their own; end them so the shutdown
     // doesn't wait on them.

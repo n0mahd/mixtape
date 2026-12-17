@@ -17,8 +17,13 @@ GitHub source and updated in place (documents/skills.md).
 - `POST /api/admin/skills/github`
 - `POST /api/admin/skills/updates/check`
 - `POST /api/admin/skills/updates/apply`
+- `GET /updates/status`
+- `GET /updates/version`
+- `POST /updates/check`
+- `POST /updates/apply`
 
 ## Sub-features
+- **Hub & `dist/` self-updater (`T-121a`)** (`GET /updates/status`, `GET /updates/version`, `POST /updates/check`, `POST /updates/apply`): quiet background release check (15s startup delay + 6h cadence, skipped when `MIXTAPE_DISABLE_UPDATE_CHECK=1`, bumps `/ui/events` when a newer version is available), strict HTTPS allowlist (`github.com/n0mahd/mixtape/releases/...`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), fail-closed `SHA256SUMS` + `--version` probe inside a `0700` staging directory, atomic `<state_dir>/dist/mxtp-*` staging + writable Hub binary swap (`versions/<sha16>` symlink or atomic sibling rename; read-only/Docker hubs still stage `dist/` cleanly), safe in-place `CommandExt::exec` restart preserving PID under `Restart=on-failure`, and mandatory fresh-tap `CONFIRM_HUB_UPDATE` (`hub_update`) passkey grant (never callable via CLI or MCP tokens).
 - **Check for updates**: one check at a time over every source; a page after a check asks
   GitHub nothing.
 - Per skill: unedited skills update; edited ones merge; a clash is shown and nothing is

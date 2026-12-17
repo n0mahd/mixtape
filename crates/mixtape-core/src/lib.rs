@@ -18,5 +18,6 @@ pub mod secret;
 pub mod status;
 pub mod time;
 pub mod untrusted;
+pub mod version;
 
 pub use secret::Secret;

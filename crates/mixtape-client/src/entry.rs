@@ -95,6 +95,10 @@ pub fn run_cli(args: &[String]) -> ExitCode {
         crate::builtin_artifacts::nudge_stdin();
         return ExitCode::SUCCESS;
     }
+    if args == ["--version"] || args == ["-V"] {
+        println!("mxtp {}", mixtape_core::version::current_version());
+        return ExitCode::SUCCESS;
+    }
     let result = home().and_then(|home| {
         let paths = Paths::new(&home);
         match args
@@ -120,10 +124,6 @@ pub fn run_cli(args: &[String]) -> ExitCode {
                 Some(t) => crate::wake::run(&paths, t),
                 None => Err(USAGE.to_owned()),
             },
-            ["--version" | "-V"] => {
-                println!("mxtp {}", env!("CARGO_PKG_VERSION"));
-                Ok(ExitCode::SUCCESS)
-            }
             ["status"] => status(&paths),
             ["status", "--json"] => status_json(&paths),
             ["mcp-stdio", rest @ ..] => crate::mcp_proxy::run_stdio(&paths, rest),
@@ -540,7 +540,7 @@ fn run_daemon(paths: &Paths) -> Result<ExitCode, String> {
     let started_as = build();
     println!(
         "mxtp {} runs passes every minute{}.",
-        env!("CARGO_PKG_VERSION"),
+        mixtape_core::version::current_version(),
         if listener.is_some() {
             format!(" and when poked at {}", socket.display())
         } else {

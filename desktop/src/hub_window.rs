@@ -8,9 +8,14 @@
 //!   dashboard commands — zero `core:*`, shell, fs, opener, or onboarding permissions).
 //! - Every passkey IPC call fails closed in Rust unless `webview.label() == "hub"` AND
 //!   `webview.url()` matches the exact paired hub origin (`scheme + host + port`).
-//! - Every `this-machine` dashboard IPC call fails closed in Rust unless
-//!   `webview.label() == "main"` (unpaired/offline fallback) OR `webview.label() == "hub"`
-//!   on the exact paired hub origin AND `url.path() == "/_desktop/this-machine"`.
+//! - Every `this-machine` dashboard IPC call (`set_cookie_consent`, `set_board_remote_actions`,
+//!   `set_t3_overlay`, etc.) fails closed in Rust unless `webview.label() == "main"`
+//!   (unpaired/offline fallback) OR `webview.label() == "hub"` on the exact paired hub origin
+//!   AND `url.path() == "/_desktop/this-machine"`.
+//! - Desktop self-updater IPC calls (`get_update_status`, `check_for_updates`,
+//!   `install_app_update`, `restart_to_update`) fail closed in Rust unless called from
+//!   `"main"` OR from `"hub"` on the exact paired hub origin excluding untrusted artifact and
+//!   preview paths (`/a`, `/s`, `/board/preview`).
 //! - The webview stays on the paired hub's origin: any link elsewhere, or one opening a
 //!   new window, goes to the system browser instead.
 //! - Native WebAuthn passkeys run through the scoped Tauri IPC shim injected into the
@@ -317,6 +322,45 @@ pub fn verify_update_status_ipc(webview: &Webview) -> Result<(), PasskeyError> {
     })?;
     let expected = active_origin();
     verify_update_status_origin(webview.label(), &url, expected.as_deref())
+}
+
+/// Pure origin and webview-label gate for Desktop self-updater action IPC commands
+/// (`check_for_updates`, `install_app_update`, `restart_to_update`).
+///
+/// Allows the single bottom-left sidebar update control to install and restart Mixtape Desktop
+/// in one click from any paired Hub page while failing closed on untrusted user/agent artifact
+/// and preview paths (`/a`, `/a/...`, `/s`, `/s/...`, `/board/preview`, `/board/preview/...`),
+/// foreign origins, or any other webview label.
+///
+/// # Errors
+/// Returns [`PasskeyError::Security`] for any other webview, origin, or artifact/preview path.
+pub fn verify_update_action_origin(
+    label: &str,
+    url: &Url,
+    expected_origin: Option<&str>,
+) -> Result<(), PasskeyError> {
+    if label == crate::app::MAIN_LABEL {
+        return Ok(());
+    }
+    let _ = verify_ipc_origin(label, url, expected_origin)?;
+    Ok(())
+}
+
+/// Verifies a live Tauri [`Webview`] before servicing `check_for_updates`,
+/// `install_app_update`, or `restart_to_update`.
+///
+/// # Errors
+/// Fails closed with [`PasskeyError::Security`] unless called from `"main"` or from `"hub"`
+/// on the exact paired hub origin (excluding untrusted artifact/preview paths).
+pub fn verify_update_action_ipc(webview: &Webview) -> Result<(), PasskeyError> {
+    if webview.label() == crate::app::MAIN_LABEL {
+        return Ok(());
+    }
+    let url = webview.url().map_err(|_| {
+        PasskeyError::Security("Couldn't verify the webview's current origin.".to_owned())
+    })?;
+    let expected = active_origin();
+    verify_update_action_origin(webview.label(), &url, expected.as_deref())
 }
 
 /// Pure origin, path, and webview-label gate for `install_linux_passkey_helper`: allowed
@@ -971,9 +1015,9 @@ mod tests {
             Err(PasskeyError::Security(_))
         ));
 
-        // Meanwhile write/update actions (`check_for_updates`, `install_app_update`,
-        // `restart_to_update`) go through `verify_this_machine_origin` and stay strictly
-        // blocked off `/_desktop/this-machine`.
+        // Meanwhile `this-machine` settings actions (`set_cookie_consent`,
+        // `set_board_remote_actions`, `set_t3_overlay`, etc.) stay strictly gated by
+        // `verify_this_machine_origin` to `/_desktop/this-machine` only.
         assert!(matches!(
             verify_this_machine_origin("hub", &at("https://hub.example.ts.net:7443/"), Some(hub)),
             Err(PasskeyError::Security(_))
@@ -981,7 +1025,70 @@ mod tests {
         assert!(matches!(
             verify_this_machine_origin(
                 "hub",
+                &at("https://hub.example.ts.net:7443/board"),
+                Some(hub)
+            ),
+            Err(PasskeyError::Security(_))
+        ));
+        assert!(matches!(
+            verify_this_machine_origin(
+                "hub",
                 &at("https://hub.example.ts.net:7443/skills"),
+                Some(hub)
+            ),
+            Err(PasskeyError::Security(_))
+        ));
+    }
+
+    #[test]
+    fn verify_update_action_origin_allows_paired_hub_pages_and_blocks_artifacts_and_foreign() {
+        let hub = "https://hub.example.ts.net:7443";
+        let at = |s: &str| Url::parse(s).unwrap();
+
+        assert_eq!(
+            verify_update_action_origin("main", &at("tauri://localhost/index.html"), None),
+            Ok(())
+        );
+        for ok in [
+            "https://hub.example.ts.net:7443/",
+            "https://hub.example.ts.net:7443/board",
+            "https://hub.example.ts.net:7443/skills",
+            "https://hub.example.ts.net:7443/settings",
+            "https://hub.example.ts.net:7443/_desktop/this-machine",
+        ] {
+            assert_eq!(
+                verify_update_action_origin("hub", &at(ok), Some(hub)),
+                Ok(()),
+                "rejected valid paired hub page {ok}"
+            );
+        }
+        for bad in [
+            "https://hub.example.ts.net:7443/a",
+            "https://hub.example.ts.net:7443/a/demo/index.html",
+            "https://hub.example.ts.net:7443/s",
+            "https://hub.example.ts.net:7443/s/token/index.html",
+            "https://hub.example.ts.net:7443/board/preview",
+            "https://hub.example.ts.net:7443/board/preview/m1/shot.png",
+            "https://evil.example/",
+            "https://hub.example.ts.net/",
+            "http://hub.example.ts.net:7443/",
+        ] {
+            assert!(
+                matches!(
+                    verify_update_action_origin("hub", &at(bad), Some(hub)),
+                    Err(PasskeyError::Security(_))
+                ),
+                "accepted untrusted or foreign URL {bad}"
+            );
+        }
+        assert!(matches!(
+            verify_update_action_origin("hub", &at("https://hub.example.ts.net:7443/"), None),
+            Err(PasskeyError::Security(_))
+        ));
+        assert!(matches!(
+            verify_update_action_origin(
+                "passkey-prompt",
+                &at("https://hub.example.ts.net:7443/"),
                 Some(hub)
             ),
             Err(PasskeyError::Security(_))

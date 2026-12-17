@@ -10,6 +10,7 @@ mod flag_acks;
 mod hook_scripts;
 mod hooks_subagents;
 mod http;
+mod hub_update;
 mod import;
 mod instructions;
 mod library;

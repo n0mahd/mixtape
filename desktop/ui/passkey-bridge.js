@@ -185,8 +185,9 @@
   }
 
   // Expose the strictly path-scoped desktop bridge on `/_desktop/this-machine`,
-  // and expose ONLY read-only `getUpdateStatus` on other non-artifact paired Hub pages
-  // (so the sidebar rail dot in `base.html` can query update status without widening writes).
+  // and expose ONLY the 4 Desktop self-updater methods on other non-artifact paired Hub pages
+  // (so the bottom-left sidebar update control works in 1 click from any page without widening
+  // `this-machine` settings IPCs like `set_cookie_consent`, `set_board_remote_actions`, or `set_t3_overlay`).
   // Untrusted user/agent artifact and Work Board preview pages never receive Desktop or passkey IPC bridges.
   var currentPath = window.location.pathname || "";
   var isArtifactPath =
@@ -236,7 +237,10 @@
             restartToUpdate: function () { return callDesktopIpc("restart_to_update", {}); }
           })
         : ObjectFreeze({
-            getUpdateStatus: function () { return callDesktopIpc("get_update_status", {}); }
+            getUpdateStatus: function () { return callDesktopIpc("get_update_status", {}); },
+            checkForUpdates: function () { return callDesktopIpc("check_for_updates", {}); },
+            installAppUpdate: function () { return callDesktopIpc("install_app_update", {}); },
+            restartToUpdate: function () { return callDesktopIpc("restart_to_update", {}); }
           });
     try {
       ObjectDefineProperty(window, "__MIXTAPE_DESKTOP__", {

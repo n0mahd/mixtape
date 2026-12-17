@@ -124,7 +124,7 @@ pub fn collect(paths: &Paths) -> MachineStatus {
         last_change_at: (last.at > 0).then_some(last.at),
         problems,
         agents: detect_agents(&paths.home),
-        mxtp_version: Some(format!("mxtp {}", env!("CARGO_PKG_VERSION"))),
+        mxtp_version: Some(format!("mxtp {}", mixtape_core::version::current_version())),
         cookies,
         board_remote_actions,
         t3_overlay,

@@ -16,7 +16,7 @@ fn builder() -> ClientBuilder {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(PROTOCOL_HEADER, PROTOCOL_VERSION.into());
     Client::builder()
-        .user_agent(concat!("mxtp/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("mxtp/{}", mixtape_core::version::current_version()))
         .default_headers(headers)
 }
 

@@ -30,7 +30,7 @@ fn mxtp_says_its_version() {
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        format!("mxtp {}\n", env!("CARGO_PKG_VERSION"))
+        format!("mxtp {}\n", mixtape_core::version::current_version())
     );
 }
 
