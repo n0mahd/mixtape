@@ -281,6 +281,7 @@ func acceptsEncoding(h http.Header, want string) bool {
 }
 
 func serveAsset(w http.ResponseWriter, r *http.Request, a *Asset, cacheControl string) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", cacheControl)
 	w.Header().Set("ETag", a.ETag())
 	if len(a.Gzip) > 0 {

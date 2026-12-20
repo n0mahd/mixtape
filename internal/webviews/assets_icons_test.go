@@ -170,6 +170,9 @@ func TestAssetURLsETagGzipAndHTTPServing(t *testing.T) {
 	if etag := rec.Header().Get("ETag"); etag != css.ETag() {
 		t.Errorf("ETag = %q, want %q", etag, css.ETag())
 	}
+	if nosniff := rec.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", nosniff)
+	}
 
 	// 2. Font fetched under mixtape.css's version -> immutable!
 	fontURL := "/static/" + css.Version + "/fonts/inter.woff2"
@@ -201,6 +204,9 @@ func TestAssetURLsETagGzipAndHTTPServing(t *testing.T) {
 		if rec.Code != http.StatusNotModified {
 			t.Errorf("If-None-Match %q: got %d, want 304", inm, rec.Code)
 		}
+		if nosniff := rec.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
+			t.Errorf("304 X-Content-Type-Options = %q, want nosniff", nosniff)
+		}
 	}
 
 	// 5. Missing file -> 404.
@@ -218,6 +224,9 @@ func TestAssetURLsETagGzipAndHTTPServing(t *testing.T) {
 	ServeServiceWorker(rec, req)
 	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != CacheNoCache || rec.Header().Get("ETag") == "" {
 		t.Errorf("/sw.js unexpected response: code=%d cache=%q etag=%q", rec.Code, rec.Header().Get("Cache-Control"), rec.Header().Get("ETag"))
+	}
+	if nosniff := rec.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
+		t.Errorf("/sw.js X-Content-Type-Options = %q, want nosniff", nosniff)
 	}
 }
 

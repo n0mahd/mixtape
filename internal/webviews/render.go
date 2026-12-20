@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"io/fs"
 	"net/url"
 	"sort"
 	"strings"
 	"sync"
+	"text/template/parse"
 
 	"github.com/n0mahd/mixtape/internal/core/secret"
 )
@@ -99,13 +101,28 @@ var pageTemplates = []string{
 	"updates_all.html",
 }
 
-// Engine holds all 74 precompiled html/template instances. Pages are compiled once
-// via base.Clone() at startup; zero runtime parsing occurs per request.
+const defaultPageCacheCap = 6
+
+type cachedPage struct {
+	name string
+	tmpl *template.Template
+}
+
+// Engine renders all 74 embedded html/template views with minimal retained heap.
+// base.html and the 21 partials are parsed once for RenderPartial; full-page
+// templates are compiled on demand with only their transitively referenced
+// partials and retained in a small bounded LRU cache.
 type Engine struct {
-	base     *template.Template
-	pages    map[string]*template.Template
-	partials map[string]struct{}
-	allNames []string
+	base         *template.Template
+	pages        map[string]struct{}
+	partials     map[string]struct{}
+	partialFiles map[string]string
+	partialRefs  map[string][]string
+	allNames     []string
+
+	cacheMu   sync.Mutex
+	pageCache []cachedPage
+	cacheCap  int
 }
 
 var getDefaultEngine = sync.OnceValue(func() *Engine {
@@ -116,7 +133,7 @@ var getDefaultEngine = sync.OnceValue(func() *Engine {
 	return eng
 })
 
-// DefaultEngine returns the process-wide precompiled Engine singleton.
+// DefaultEngine returns the process-wide Engine singleton.
 func DefaultEngine() *Engine {
 	eng := getDefaultEngine()
 	if eng == nil {
@@ -125,8 +142,8 @@ func DefaultEngine() *Engine {
 	return eng
 }
 
-// NewEngine compiles base.html, all 21 partials, and all 52 page templates (via
-// base.Clone()) once with missingkey=error enabled.
+// NewEngine parses base.html and all 21 partials once with missingkey=error
+// enabled and indexes the 52 page templates for lazy minimal-partial compilation.
 func NewEngine() (*Engine, error) {
 	base := template.New("base.html").Funcs(templateFuncs()).Option("missingkey=error")
 
@@ -138,7 +155,14 @@ func NewEngine() (*Engine, error) {
 		return nil, fmt.Errorf("parse base.html: %w", err)
 	}
 
+	knownDefined := make(map[string]struct{}, len(partialTemplates)+8)
+	for _, t := range base.Templates() {
+		knownDefined[t.Name()] = struct{}{}
+	}
+
 	partials := make(map[string]struct{}, len(partialTemplates))
+	partialFiles := make(map[string]string, len(partialTemplates)+4)
+	partialRefs := make(map[string][]string, len(partialTemplates))
 	for _, name := range partialTemplates {
 		raw, err := embeddedTemplates.ReadFile("templates/" + name)
 		if err != nil {
@@ -148,22 +172,24 @@ func NewEngine() (*Engine, error) {
 			return nil, fmt.Errorf("parse partial %s: %w", name, err)
 		}
 		partials[name] = struct{}{}
+		for _, t := range base.Templates() {
+			tName := t.Name()
+			if _, seen := knownDefined[tName]; !seen {
+				knownDefined[tName] = struct{}{}
+				partialFiles[tName] = name
+				if t.Tree != nil && t.Tree.Root != nil {
+					partialRefs[name] = appendTemplateRefs(partialRefs[name], t.Tree.Root)
+				}
+			}
+		}
 	}
 
-	pages := make(map[string]*template.Template, len(pageTemplates))
+	pages := make(map[string]struct{}, len(pageTemplates))
 	for _, name := range pageTemplates {
-		cloned, err := base.Clone()
-		if err != nil {
-			return nil, fmt.Errorf("clone base for %s: %w", name, err)
+		if _, err := fs.Stat(embeddedTemplates, "templates/"+name); err != nil {
+			return nil, fmt.Errorf("stat page %s: %w", name, err)
 		}
-		raw, err := embeddedTemplates.ReadFile("templates/" + name)
-		if err != nil {
-			return nil, fmt.Errorf("read page %s: %w", name, err)
-		}
-		if _, err := cloned.Parse(string(raw)); err != nil {
-			return nil, fmt.Errorf("parse page %s: %w", name, err)
-		}
-		pages[name] = cloned
+		pages[name] = struct{}{}
 	}
 
 	allNames := make([]string, 0, 1+len(partialTemplates)+len(pageTemplates))
@@ -173,11 +199,27 @@ func NewEngine() (*Engine, error) {
 	sort.Strings(allNames)
 
 	return &Engine{
-		base:     base,
-		pages:    pages,
-		partials: partials,
-		allNames: allNames,
+		base:         base,
+		pages:        pages,
+		partials:     partials,
+		partialFiles: partialFiles,
+		partialRefs:  partialRefs,
+		allNames:     allNames,
+		pageCache:    make([]cachedPage, 0, defaultPageCacheCap),
+		cacheCap:     defaultPageCacheCap,
 	}, nil
+}
+
+// ValidateAllTemplates compiles all 52 page templates (plus verifies base.html
+// and all 21 partials) with missingkey=error enabled, discarding temporary ASTs
+// so they do not remain pinned in the page cache.
+func (e *Engine) ValidateAllTemplates() error {
+	for _, name := range pageTemplates {
+		if _, err := e.compilePage(name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // TemplateNames returns the sorted list of all 74 registered template filenames.
@@ -189,11 +231,169 @@ func (e *Engine) TemplateNames() []string {
 
 // RenderPage executes a full-page template (extending base.html) into w.
 func (e *Engine) RenderPage(w io.Writer, name string, data any) error {
-	tmpl, ok := e.pages[name]
-	if !ok {
+	if _, ok := e.pages[name]; !ok {
 		return fmt.Errorf("webviews: unknown page template %q", name)
 	}
+	tmpl, err := e.getOrCompilePage(name)
+	if err != nil {
+		return err
+	}
 	return tmpl.ExecuteTemplate(w, "base.html", data)
+}
+
+func (e *Engine) getOrCompilePage(name string) (*template.Template, error) {
+	if tmpl := e.getCachedPage(name); tmpl != nil {
+		return tmpl, nil
+	}
+	compiled, err := e.compilePage(name)
+	if err != nil {
+		return nil, err
+	}
+	return e.putCachedPage(name, compiled), nil
+}
+
+func (e *Engine) getCachedPage(name string) *template.Template {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	for i := range e.pageCache {
+		if e.pageCache[i].name == name {
+			entry := e.pageCache[i]
+			if i > 0 {
+				copy(e.pageCache[1:i+1], e.pageCache[:i])
+				e.pageCache[0] = entry
+			}
+			return entry.tmpl
+		}
+	}
+	return nil
+}
+
+func (e *Engine) putCachedPage(name string, tmpl *template.Template) *template.Template {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	for i := range e.pageCache {
+		if e.pageCache[i].name == name {
+			entry := e.pageCache[i]
+			if i > 0 {
+				copy(e.pageCache[1:i+1], e.pageCache[:i])
+				e.pageCache[0] = entry
+			}
+			return entry.tmpl
+		}
+	}
+	if e.cacheCap <= 0 {
+		return tmpl
+	}
+	if len(e.pageCache) < e.cacheCap {
+		e.pageCache = append(e.pageCache, cachedPage{})
+	}
+	copy(e.pageCache[1:], e.pageCache[:len(e.pageCache)-1])
+	e.pageCache[0] = cachedPage{name: name, tmpl: tmpl}
+	return tmpl
+}
+
+func (e *Engine) compilePage(name string) (*template.Template, error) {
+	tmpl := template.New("base.html").Funcs(templateFuncs()).Option("missingkey=error")
+
+	baseBytes, err := embeddedTemplates.ReadFile("templates/base.html")
+	if err != nil {
+		return nil, fmt.Errorf("read base.html: %w", err)
+	}
+	if _, err = tmpl.Parse(string(baseBytes)); err != nil {
+		return nil, fmt.Errorf("parse base.html: %w", err)
+	}
+
+	raw, err := embeddedTemplates.ReadFile("templates/" + name)
+	if err != nil {
+		return nil, fmt.Errorf("read page %s: %w", name, err)
+	}
+	if _, err = tmpl.Parse(string(raw)); err != nil {
+		return nil, fmt.Errorf("parse page %s: %w", name, err)
+	}
+
+	var refs []string
+	for _, t := range tmpl.Templates() {
+		if t.Tree != nil && t.Tree.Root != nil {
+			refs = appendTemplateRefs(refs, t.Tree.Root)
+		}
+	}
+
+	for _, partialName := range e.neededPartials(refs) {
+		pRaw, readErr := embeddedTemplates.ReadFile("templates/" + partialName)
+		if readErr != nil {
+			return nil, fmt.Errorf("read partial %s for %s: %w", partialName, name, readErr)
+		}
+		if _, parseErr := tmpl.Parse(string(pRaw)); parseErr != nil {
+			return nil, fmt.Errorf("parse partial %s for %s: %w", partialName, name, parseErr)
+		}
+	}
+
+	return tmpl, nil
+}
+
+func (e *Engine) neededPartials(refs []string) []string {
+	seenFiles := make(map[string]struct{})
+	var queue []string
+	for _, ref := range refs {
+		if file, ok := e.partialFiles[ref]; ok {
+			if _, exists := seenFiles[file]; !exists {
+				seenFiles[file] = struct{}{}
+				queue = append(queue, file)
+			}
+		}
+	}
+	for i := 0; i < len(queue); i++ {
+		for _, ref := range e.partialRefs[queue[i]] {
+			if file, ok := e.partialFiles[ref]; ok {
+				if _, exists := seenFiles[file]; !exists {
+					seenFiles[file] = struct{}{}
+					queue = append(queue, file)
+				}
+			}
+		}
+	}
+	sort.Strings(queue)
+	return queue
+}
+
+func appendTemplateRefs(dst []string, node parse.Node) []string {
+	if node == nil {
+		return dst
+	}
+	switch n := node.(type) {
+	case *parse.ListNode:
+		if n == nil {
+			return dst
+		}
+		for _, child := range n.Nodes {
+			dst = appendTemplateRefs(dst, child)
+		}
+	case *parse.TemplateNode:
+		if n != nil {
+			dst = append(dst, n.Name)
+		}
+	case *parse.IfNode:
+		if n != nil {
+			dst = appendTemplateRefs(dst, n.List)
+			dst = appendTemplateRefs(dst, n.ElseList)
+		}
+	case *parse.RangeNode:
+		if n != nil {
+			dst = appendTemplateRefs(dst, n.List)
+			dst = appendTemplateRefs(dst, n.ElseList)
+		}
+	case *parse.WithNode:
+		if n != nil {
+			dst = appendTemplateRefs(dst, n.List)
+			dst = appendTemplateRefs(dst, n.ElseList)
+		}
+	case *parse.BranchNode:
+		if n != nil {
+			dst = appendTemplateRefs(dst, n.List)
+			dst = appendTemplateRefs(dst, n.ElseList)
+		}
+	}
+	return dst
 }
 
 // RenderPartial executes a standalone partial/fragment template (or base.html) into w.

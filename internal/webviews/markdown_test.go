@@ -195,4 +195,31 @@ func TestMarkdownSanitizer(t *testing.T) {
 			t.Fatalf("RenderMarkdown on unclosed brackets took too long: %v", elapsed)
 		}
 	})
+
+	t.Run("nested brackets before closing delimiter stay linear time", func(t *testing.T) {
+		t.Parallel()
+		names := map[string]struct{}{"known": {}}
+
+		hostileEmpty := strings.Repeat("[[", 100_000) + "]]"
+		start := time.Now()
+		gotEmpty := linkWikiNames(hostileEmpty, names)
+		if gotEmpty != hostileEmpty {
+			t.Fatalf("unexpected output length %d != %d", len(gotEmpty), len(hostileEmpty))
+		}
+		if elapsed := time.Since(start); elapsed > 1*time.Second {
+			t.Fatalf("linkWikiNames on nested [[ + ]] took too long: %v", elapsed)
+		}
+
+		prefix := strings.Repeat("[[", 100_000)
+		hostileMatch := prefix + "known]]"
+		start = time.Now()
+		gotMatch := linkWikiNames(hostileMatch, names)
+		wantMatch := prefix[:len(prefix)-2] + "[known](/memory/known)"
+		if gotMatch != wantMatch {
+			t.Fatalf("nested [[ before valid wiki link did not resolve cleanly")
+		}
+		if elapsed := time.Since(start); elapsed > 1*time.Second {
+			t.Fatalf("linkWikiNames on nested [[ + known]] took too long: %v", elapsed)
+		}
+	})
 }
