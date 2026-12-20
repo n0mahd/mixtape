@@ -113,6 +113,21 @@ func findSkill(cat *catalog.StoreCatalog, home catalog.SkillHome, name kernel.Sl
 	return nil, false
 }
 
+func isOutsideSkillKept(snap *hubapi.Snapshot, osItem store.OutsideSkill, shortPath string) bool {
+	if osItem.Kept {
+		return true
+	}
+	keep := snap.Catalog.Placements.Keep
+	altKey := catalog.KeepKey(catalog.KeepSkill, shortPath)
+	if slices.Contains(keep.Items, altKey) || keep.Keeps(catalog.KeepSkill, shortPath) {
+		return true
+	}
+	if osItem.Key != "" && slices.Contains(keep.Items, osItem.Key) {
+		return true
+	}
+	return false
+}
+
 func (s *Server) buildSkillPlace(page webviews.Page, sk catalog.Skill, cat *catalog.StoreCatalog, back string) webviews.SkillPlace {
 	homeStr := skillHomeKey(sk.Home)
 	key := homeStr + "/" + sk.Name.String()
@@ -779,11 +794,11 @@ func (s *Server) handleSkillsPage(w http.ResponseWriter, r *http.Request) {
 	keptOutside := 0
 	importableOutside := 0
 	for _, osItem := range snap.Outside.Skills {
-		if osItem.Kept {
+		shortPath := s.shortenHome(osItem.Path)
+		if isOutsideSkillKept(snap, osItem, shortPath) {
 			keptOutside++
 			continue
 		}
-		shortPath := s.shortenHome(osItem.Path)
 		keepKey := osItem.Key
 		if keepKey == "" {
 			keepKey = catalog.KeepKey(catalog.KeepSkill, shortPath)
@@ -2703,10 +2718,10 @@ func (s *Server) handleTidyPage(w http.ResponseWriter, r *http.Request) {
 	var outsideRows []webviews.TidyOutsideRow
 	var differsRows []webviews.TidyLinkRow
 	for _, o := range snap.Outside.Skills {
-		if o.Kept {
+		shortPath := s.shortenHome(o.Path)
+		if isOutsideSkillKept(snap, o, shortPath) {
 			continue
 		}
-		shortPath := s.shortenHome(o.Path)
 		keepKey := o.Key
 		if keepKey == "" {
 			keepKey = catalog.KeepKey(catalog.KeepSkill, shortPath)
@@ -3394,7 +3409,8 @@ func (s *Server) handleImportAllSkills(w http.ResponseWriter, r *http.Request) {
 	var allPaths []string
 	importedNames := make(map[string]bool)
 	for _, osItem := range snap.Outside.Skills {
-		if osItem.Kept || osItem.Place.Kind == store.PlaceTool || osItem.Blocked != "" || existing[osItem.Name] || importedNames[osItem.Name] {
+		shortPath := s.shortenHome(osItem.Path)
+		if isOutsideSkillKept(snap, osItem, shortPath) || osItem.Place.Kind == store.PlaceTool || osItem.Blocked != "" || existing[osItem.Name] || importedNames[osItem.Name] {
 			continue
 		}
 		slug, sErr := kernel.NewSlug(osItem.Name)
@@ -3554,11 +3570,20 @@ func (s *Server) handleImportKeep(w http.ResponseWriter, r *http.Request) {
 	}
 	back := form.Get("back")
 	if back == "" {
-		if strings.HasPrefix(key, "mcp:") {
+		switch {
+		case strings.HasPrefix(key, "mcp:"):
 			back = "/mcp?done=kept"
-		} else if strings.HasPrefix(key, "hook:") {
+		case strings.HasPrefix(key, "hook:"):
 			back = "/hooks?done=kept"
-		} else {
+		case strings.HasPrefix(key, "memory:"):
+			if scope := strings.TrimSpace(form.Get("scope")); scope != "" {
+				back = "/memory?project=" + url.QueryEscape(scope) + "&done=kept"
+			} else {
+				back = "/memory?done=kept"
+			}
+		case strings.HasPrefix(key, "instruction:"):
+			back = "/instructions?done=kept"
+		default:
 			back = "/skills?done=kept"
 		}
 	}

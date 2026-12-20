@@ -1,6 +1,9 @@
 package web
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -20,6 +23,31 @@ import (
 	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
+
+// canonicalHookKeepKey returns the Rust-compatible hook keep key (`hook:<config>#<hex12>`).
+// If rawKey already uses the canonical `hook:<config>#<fingerprint>` format it is kept as-is.
+func canonicalHookKeepKey(kind kernel.HarnessKind, config, event string, matcher *string, command string, timeout *uint64, rawKey string) string {
+	if strings.HasPrefix(rawKey, "hook:") && strings.Contains(rawKey, "#") {
+		return rawKey
+	}
+	matcherStr := ""
+	if matcher != nil {
+		matcherStr = *matcher
+	}
+	timeoutStr := ""
+	if timeout != nil {
+		timeoutStr = strconv.FormatUint(*timeout, 10)
+	}
+	h := sha256.New()
+	var lenBuf [8]byte
+	for _, part := range []string{kind.ID(), event, matcherStr, command, timeoutStr} {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(part)))
+		h.Write(lenBuf[:])
+		h.Write([]byte(part))
+	}
+	sum := h.Sum(nil)
+	return fmt.Sprintf("hook:%s#%s", config, hex.EncodeToString(sum[:6]))
+}
 
 // ---------------------------------------------------------------- Hooks
 
@@ -153,8 +181,11 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 			existingReplaces[*h.Manifest.Replaces] = true
 		}
 	}
+	keepItems := snap.Catalog.Placements.Keep.Items
 	for _, oh := range snap.Outside.Hooks {
-		if oh.Kept || existingReplaces[oh.Command] {
+		cfgShown := s.shortenHome(oh.Config)
+		kKey := canonicalHookKeepKey(oh.Kind, cfgShown, oh.Event, oh.Matcher, oh.Command, oh.Timeout, oh.Key)
+		if oh.Kept || existingReplaces[oh.Command] || slices.Contains(keepItems, kKey) || (oh.Key != "" && slices.Contains(keepItems, oh.Key)) {
 			continue
 		}
 		ev := oh.Event
@@ -185,11 +216,11 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 			Harness:     webviews.ShortHarnessName(oh.Kind),
 			Icon:        webviews.Icon(oh.Kind),
 			Event:       ev,
-			Config:      s.shortenHome(oh.Config),
+			Config:      cfgShown,
 			Timeout:     timeout,
 			ToolOwner:   toolOwner,
 			AllowTool:   allowTool,
-			Key:         oh.Key,
+			Key:         kKey,
 			Importable:  oh.MixtapeEvent != nil,
 			Carries:     carries,
 			MachineOnly: machineOnly,
@@ -198,7 +229,6 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 
 	var remoteHooks []webviews.RemoteOutsideHookRow
 	if s.state.Writer != nil {
-		keepItems := snap.Catalog.Placements.Keep.Items
 		waitingHooks := s.state.Writer.Proposals.Waiting()
 		for _, cl := range s.state.Writer.Clients.List() {
 			if cl.Report == nil || strings.EqualFold(cl.Machine, s.state.HubName) {
@@ -209,11 +239,8 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 					if existingReplaces[rh.Command] {
 						continue
 					}
-					kKey := rh.Key
-					if kKey == "" {
-						kKey = fmt.Sprintf("hook:%s#%s", rh.Config, rh.Command)
-					}
-					if slices.Contains(keepItems, kKey) {
+					kKey := canonicalHookKeepKey(hv.Kind, rh.Config, rh.Event, rh.Matcher, rh.Command, rh.Timeout, rh.Key)
+					if slices.Contains(keepItems, kKey) || (rh.Key != "" && slices.Contains(keepItems, rh.Key)) {
 						continue
 					}
 					ev := rh.Event
@@ -1045,8 +1072,10 @@ func (s *Server) handleImportHook(w http.ResponseWriter, r *http.Request) {
 	}
 	var chosen *store.OutsideHook
 	for i := range snap.Outside.Hooks {
-		if snap.Outside.Hooks[i].Key == key {
-			chosen = &snap.Outside.Hooks[i]
+		oh := &snap.Outside.Hooks[i]
+		kKey := canonicalHookKeepKey(oh.Kind, s.shortenHome(oh.Config), oh.Event, oh.Matcher, oh.Command, oh.Timeout, oh.Key)
+		if oh.Key == key || kKey == key {
+			chosen = oh
 			break
 		}
 	}
@@ -1172,11 +1201,8 @@ func (s *Server) handleImportRemoteHook(w http.ResponseWriter, r *http.Request) 
 			}
 			for i := range hv.HooksOutside {
 				rh := &hv.HooksOutside[i]
-				rhKey := rh.Key
-				if rhKey == "" {
-					rhKey = fmt.Sprintf("hook:%s#%s", rh.Config, rh.Command)
-				}
-				if rhKey == key || rh.Name == key {
+				rhKey := canonicalHookKeepKey(hv.Kind, rh.Config, rh.Event, rh.Matcher, rh.Command, rh.Timeout, rh.Key)
+				if rhKey == key || rh.Key == key || rh.Name == key {
 					found = rh
 					foundMachine = cl.Machine
 					foundKind = hv.Kind
@@ -1279,8 +1305,10 @@ func (s *Server) handleImportAllHooks(w http.ResponseWriter, r *http.Request) {
 			existingReplaces[*h.Manifest.Replaces] = true
 		}
 	}
+	keepItems := snap.Catalog.Placements.Keep.Items
 	for _, oh := range snap.Outside.Hooks {
-		if oh.Kept || oh.MixtapeEvent == nil || existingReplaces[oh.Command] {
+		kKey := canonicalHookKeepKey(oh.Kind, s.shortenHome(oh.Config), oh.Event, oh.Matcher, oh.Command, oh.Timeout, oh.Key)
+		if oh.Kept || oh.MixtapeEvent == nil || existingReplaces[oh.Command] || slices.Contains(keepItems, kKey) || (oh.Key != "" && slices.Contains(keepItems, oh.Key)) {
 			continue
 		}
 		baseName := oh.Name

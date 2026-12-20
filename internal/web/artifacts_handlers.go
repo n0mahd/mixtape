@@ -857,6 +857,31 @@ func handlePublicWellKnown(w http.ResponseWriter, r *http.Request, st artifacts.
 		writePlain(w, http.StatusNotFound, "Not found.\n")
 		return
 	}
+	host := normalizedHost(r.Host)
+	if domains, err := st.Domains(); err == nil {
+		for _, d := range domains {
+			if d.Challenge != rest {
+				continue
+			}
+			matched := false
+			switch v := d.Name.Value.(type) {
+			case artifacts.DomainExact:
+				matched = strings.EqualFold(v.Name, host)
+			case artifacts.DomainWildcard:
+				if prefix, ok := strings.CutSuffix(host, "."+v.Base); ok && prefix != "" && !strings.Contains(prefix, ".") {
+					matched = true
+				}
+			}
+			if matched {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusOK)
+				_, wErr := w.Write([]byte(d.Challenge))
+				ignoreErr(wErr)
+				return
+			}
+		}
+	}
 	writePlain(w, http.StatusNotFound, "Not found.\n")
 }
 

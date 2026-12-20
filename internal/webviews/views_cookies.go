@@ -96,7 +96,7 @@ func (s CookieDomainStatus) Slug() string {
 func (s CookieDomainStatus) Label() string {
 	switch s {
 	case CookieStatusKept:
-		return "Allowed"
+		return "Synced"
 	case CookieStatusRevoked:
 		return "Blocked"
 	case CookieStatusUnset:

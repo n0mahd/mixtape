@@ -187,9 +187,12 @@ func (h *CookieHub) Keep(domain string, cookie *cookies.CookieTarget) error {
 // Revoke revokes a domain or specific cookie, deleting its encrypted vault entry
 // and emitting a tombstone so sinks remove it.
 func (h *CookieHub) Revoke(domain string, cookie *cookies.CookieTarget) error {
-	norm, err := cookies.NormalizeDomain(domain)
+	norm, err := cookies.NormalizeSiteInput(domain)
 	if err != nil {
 		return err
+	}
+	if cookie == nil {
+		norm = cookies.StripWWW(norm)
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -197,10 +200,12 @@ func (h *CookieHub) Revoke(domain string, cookie *cookies.CookieTarget) error {
 	now := time.Now().Unix()
 	if cookie == nil {
 		h.index.SetRule(norm, cookies.VerdictRevoke)
+		h.index.BumpPolicy()
 		delete(h.index.Domains, norm)
 		delete(h.index.Seen, norm)
 		_, delErr := h.vault.Delete(domainVaultKey(norm))
 		ignoreErr(delErr)
+		h.index.BumpGeneration()
 		h.index.PushTombstone(now, cookies.NewTombstoneDomain(norm))
 	} else {
 		key := cookies.CookieKey{Domain: norm, Name: cookie.Name, Path: cookie.Path}
@@ -233,6 +238,7 @@ func (h *CookieHub) Revoke(domain string, cookie *cookies.CookieTarget) error {
 				h.pruneVaultEntryLocked(norm, key)
 			}
 		}
+		h.index.BumpGeneration()
 		h.index.PushTombstone(now, cookies.NewTombstoneCookie(key))
 	}
 	if err := h.saveIndexLocked(); err != nil {
@@ -275,10 +281,11 @@ func (h *CookieHub) pruneVaultEntryLocked(domain string, remove cookies.CookieKe
 
 // Remove removes a domain from policy and vault.
 func (h *CookieHub) Remove(domain string) (bool, error) {
-	norm, err := cookies.NormalizeDomain(domain)
+	norm, err := cookies.NormalizeSiteInput(domain)
 	if err != nil {
 		return false, err
 	}
+	norm = cookies.StripWWW(norm)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	existed := false
@@ -303,6 +310,7 @@ func (h *CookieHub) Remove(domain string) (bool, error) {
 	ignoreErr(delErr)
 	if existed {
 		h.index.BumpPolicy()
+		h.index.BumpGeneration()
 		h.index.PushTombstone(time.Now().Unix(), cookies.NewTombstoneDomain(norm))
 		if err := h.saveIndexLocked(); err != nil {
 			return false, err
@@ -312,16 +320,25 @@ func (h *CookieHub) Remove(domain string) (bool, error) {
 	return existed, nil
 }
 
-// RevokeAll empties the vault and emits a global wipe tombstone.
+// RevokeAll empties the vault, marks every synced site as blocked, and emits a global wipe tombstone.
 func (h *CookieHub) RevokeAll() (int, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	count := len(h.index.Domains)
+	for dom := range h.index.Domains {
+		h.index.SetRule(dom, cookies.VerdictRevoke)
+	}
+	for i := range h.index.Policy.Rules {
+		if h.index.Policy.Rules[i].Verdict == cookies.VerdictKeep {
+			h.index.Policy.Rules[i].Verdict = cookies.VerdictRevoke
+		}
+	}
 	h.index.Domains = map[string]cookies.DomainEntry{}
 	h.index.Seen = map[string]cookies.Seen{}
 	if _, err := h.vault.Clear(); err != nil {
 		return 0, err
 	}
+	h.index.BumpGeneration()
 	h.index.PushTombstone(time.Now().Unix(), cookies.NewTombstoneAll())
 	h.index.Floor = h.index.Generation
 	h.index.BumpPolicy()

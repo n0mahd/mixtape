@@ -321,8 +321,13 @@ func (s *Server) handleMCPPage(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, hv := range cl.Report.Harnesses {
 				for _, rm := range hv.MCPOutside {
-					keepKey := fmt.Sprintf("mcp:%s:%s:%s#%s", strings.ToLower(cl.Machine), hv.Kind.ID(), rm.Config, rm.Name)
-					if slices.Contains(keepItems, keepKey) {
+					cfg := rm.Config
+					if cfg != "" && !strings.HasPrefix(cfg, "~/") && !strings.HasPrefix(cfg, "/") {
+						cfg = "~/" + strings.TrimPrefix(cfg, "./")
+					}
+					keepKey := fmt.Sprintf("mcp:%s:%s:%s#%s", strings.ToLower(cl.Machine), hv.Kind.ID(), cfg, rm.Name)
+					legacyKey := fmt.Sprintf("mcp:%s:%s:%s#%s", strings.ToLower(cl.Machine), hv.Kind.ID(), rm.Config, rm.Name)
+					if slices.Contains(keepItems, keepKey) || slices.Contains(keepItems, legacyKey) {
 						continue
 					}
 					_, also := mixtapeMCPNames[rm.Name]
