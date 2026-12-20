@@ -311,30 +311,65 @@ func notModified(h http.Header, a *Asset) bool {
 	return false
 }
 
-func acceptsEncoding(h http.Header, want string) bool {
+// preferredEncoding picks between real precomputed gzip and RFC 7932 Brotli
+// meta-blocks according to the client's Accept-Encoding q-values and preference
+// order. Real browsers sending "gzip, deflate, br" receive real compressed gzip
+// (much smaller on the wire), while clients explicitly requesting "br" first
+// (e.g. "br, gzip" or "br") receive Brotli.
+func preferredEncoding(h http.Header, hasGzip, hasBrotli bool) string {
+	type pref struct {
+		ok  bool
+		q   float64
+		pos int
+	}
+	var gz, br pref
+	pos := 0
 	for _, raw := range h.Values("Accept-Encoding") {
 		for _, part := range strings.Split(raw, ",") {
 			segs := strings.Split(part, ";")
-			coding := strings.TrimSpace(segs[0])
-			if !strings.EqualFold(coding, want) {
+			coding := strings.ToLower(strings.TrimSpace(segs[0]))
+			if coding != "gzip" && coding != "br" {
+				pos++
 				continue
 			}
-			refused := false
+			q := 1.0
 			for _, p := range segs[1:] {
 				p = strings.TrimSpace(p)
 				if qStr, ok := strings.CutPrefix(p, "q="); ok {
-					if q, err := strconv.ParseFloat(strings.TrimSpace(qStr), 64); err == nil && q <= 0 {
-						refused = true
-						break
+					if parsed, err := strconv.ParseFloat(strings.TrimSpace(qStr), 64); err == nil {
+						q = parsed
 					}
 				}
 			}
-			if !refused {
-				return true
+			if coding == "gzip" && hasGzip {
+				if q <= 0 {
+					gz = pref{}
+				} else if !gz.ok || q > gz.q {
+					gz = pref{ok: true, q: q, pos: pos}
+				}
+			} else if coding == "br" && hasBrotli {
+				if q <= 0 {
+					br = pref{}
+				} else if !br.ok || q > br.q {
+					br = pref{ok: true, q: q, pos: pos}
+				}
 			}
+			pos++
 		}
 	}
-	return false
+	switch {
+	case gz.ok && br.ok:
+		if gz.q > br.q || (gz.q == br.q && gz.pos < br.pos) {
+			return "gzip"
+		}
+		return "br"
+	case gz.ok:
+		return "gzip"
+	case br.ok:
+		return "br"
+	default:
+		return ""
+	}
 }
 
 func serveAsset(w http.ResponseWriter, r *http.Request, a *Asset, cacheControl string) {
@@ -350,12 +385,13 @@ func serveAsset(w http.ResponseWriter, r *http.Request, a *Asset, cacheControl s
 	}
 	w.Header().Set("Content-Type", a.MIME)
 	body := a.Raw
-	if len(a.Brotli) > 0 && acceptsEncoding(r.Header, "br") {
-		w.Header().Set("Content-Encoding", "br")
-		body = a.Brotli
-	} else if len(a.Gzip) > 0 && acceptsEncoding(r.Header, "gzip") {
+	switch preferredEncoding(r.Header, len(a.Gzip) > 0, len(a.Brotli) > 0) {
+	case "gzip":
 		w.Header().Set("Content-Encoding", "gzip")
 		body = a.Gzip
+	case "br":
+		w.Header().Set("Content-Encoding", "br")
+		body = a.Brotli
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)

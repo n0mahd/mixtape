@@ -715,18 +715,25 @@ func (s *Server) handleSendStart(w http.ResponseWriter, r *http.Request) {
 	if req.Pending != "" {
 		s.pendingMu.Lock()
 		existing, found := s.sendReview[req.Pending]
+		var valid, needsReview bool
+		var existingID string
+		if found && existing != nil && now.Sub(existing.createdAt) <= 10*time.Minute && webauth.SameSecret(existing.sessionKey, sessKey) {
+			valid = true
+			needsReview = existing.review.NeedsLook() && !existing.shown
+			existingID = existing.id
+			pr = existing
+		}
 		s.pendingMu.Unlock()
-		if !found || now.Sub(existing.createdAt) > 10*time.Minute || !webauth.SameSecret(existing.sessionKey, sessKey) {
+		if !valid || pr == nil {
 			writeJSONError(w, http.StatusForbidden, "That request expired. Send again.")
 			return
 		}
-		if existing.review.NeedsLook() && !existing.shown {
+		if needsReview {
 			writeJSONNoCompress(w, http.StatusOK, map[string]any{
-				"review": "/send/review/" + existing.id,
+				"review": "/send/review/" + existingID,
 			})
 			return
 		}
-		pr = existing
 	} else {
 		var err error
 		pr, err = s.buildPendingSend(sessKey, req.Next, req.Back)
@@ -797,14 +804,24 @@ func (s *Server) handleSendFinish(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		id = req.ID
 	}
+	now := webauth.Now()
 	s.pendingMu.Lock()
 	pr, found := s.sendReview[id]
-	if found {
-		delete(s.sendReview, id)
+	var valid, unshownReview bool
+	if found && pr != nil && now.Sub(pr.createdAt) <= 10*time.Minute && webauth.SameSecret(pr.sessionKey, sessKey) {
+		valid = true
+		unshownReview = pr.review.NeedsLook() && !pr.shown
+		if !unshownReview {
+			delete(s.sendReview, id)
+		}
 	}
 	s.pendingMu.Unlock()
-	if !found || webauth.Now().Sub(pr.createdAt) > 10*time.Minute || !webauth.SameSecret(pr.sessionKey, sessKey) {
+	if !valid || pr == nil {
 		writeJSONError(w, http.StatusForbidden, "That request expired. Send again.")
+		return
+	}
+	if unshownReview {
+		writeJSONError(w, http.StatusForbidden, "Review the changes before sending.")
 		return
 	}
 	sig := req.Credential
@@ -890,13 +907,16 @@ func (s *Server) handleSendReviewPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	now := webauth.Now()
 	s.pendingMu.Lock()
 	pr, found := s.sendReview[id]
-	if found {
+	valid := false
+	if found && pr != nil && now.Sub(pr.createdAt) <= 10*time.Minute && webauth.SameSecret(pr.sessionKey, sessKey) {
+		valid = true
 		pr.shown = true
 	}
 	s.pendingMu.Unlock()
-	if !found || webauth.Now().Sub(pr.createdAt) > 10*time.Minute || !webauth.SameSecret(pr.sessionKey, sessKey) {
+	if !valid || pr == nil {
 		http.Redirect(w, r, "/settings#updates", http.StatusSeeOther)
 		return
 	}

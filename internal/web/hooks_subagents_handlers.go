@@ -674,6 +674,14 @@ func (s *Server) handleImportHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scriptText := fmt.Sprintf("#!/bin/sh\n# Brought into Mixtape from %s (%s).\n%s\n", s.shortenHome(chosen.Config), chosen.Event, chosen.Command)
+	if sErr := hubapi.NoSecret(slug.String()+"/hook.toml", manifestText); sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+		return
+	}
+	if sErr := hubapi.NoSecret(slug.String()+"/run.sh", scriptText); sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+		return
+	}
 	folderRel := store.HookFolderRel(slug)
 	folderFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(folderRel))
 	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
@@ -771,11 +779,20 @@ func (s *Server) handleImportAllHooks(w http.ResponseWriter, r *http.Request) {
 		if mErr != nil {
 			continue
 		}
+		scriptText := "#!/bin/sh\nset -e\n" + oh.Command + "\n"
+		if sErr := hubapi.NoSecret(slug.String()+"/hook.toml", manifestText); sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+			return
+		}
+		if sErr := hubapi.NoSecret(slug.String()+"/run.sh", scriptText); sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+			return
+		}
 		folderRel := store.HookFolderRel(slug)
 		batch = append(batch, hookToWrite{
 			folderRel: folderRel,
 			manifest:  manifestText,
-			script:    "#!/bin/sh\nset -e\n" + oh.Command + "\n",
+			script:    scriptText,
 		})
 		paths = append(paths, folderRel+"/hook.toml", folderRel+"/run.sh")
 	}
@@ -893,6 +910,13 @@ func (s *Server) handleSubagentsPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSubagentNewForm(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireOwnerPage(w, r); !ok {
+		return
+	}
+	if !s.state.SubagentsEnabled() {
+		s.handleNotFound(w, r)
+		return
+	}
 	frame := s.frameOrEmpty()
 	page := s.buildFramePage(r.Header, "/subagents", "New subagent", frame)
 	page.BackHref = "/subagents"
@@ -1144,6 +1168,10 @@ func (s *Server) handleImportSubagent(w http.ResponseWriter, r *http.Request) {
 		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid subagent name.")
 		return
 	}
+	if sErr := hubapi.NoSecret(slug.String()+".md", text); sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+		return
+	}
 	rel := store.SubagentRel(slug)
 	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
 	shown := s.shortenHome(chosen.Shown)
@@ -1182,8 +1210,16 @@ func (s *Server) handleImportAllSubagents(w http.ResponseWriter, r *http.Request
 	outside := store.OutsideSubagents(s.state.Sources.Home, s.state.Sources.Knowledge, snap.Catalog.Placements.Keep)
 	var paths []string
 	toWrite := map[string]string{}
+	hadSecret := false
 	for _, oa := range outside {
-		if oa.Kept || oa.State.Kind != store.SubagentStateNew {
+		if oa.Kept {
+			continue
+		}
+		if oa.HasSecret {
+			hadSecret = true
+			continue
+		}
+		if oa.State.Kind != store.SubagentStateNew {
 			continue
 		}
 		slug, sErr := kernel.NewSlug(oa.Name)
@@ -1194,12 +1230,20 @@ func (s *Server) handleImportAllSubagents(w http.ResponseWriter, r *http.Request
 		if tErr != nil {
 			continue
 		}
+		if sErr := hubapi.NoSecret(slug.String()+".md", text); sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+			return
+		}
 		rel := store.SubagentRel(slug)
 		if _, dup := toWrite[rel]; dup {
 			continue
 		}
 		toWrite[rel] = text
 		paths = append(paths, rel)
+	}
+	if len(paths) == 0 && hadSecret {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "Outside subagent contains a secret and cannot be imported.")
+		return
 	}
 	if len(paths) > 0 {
 		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{

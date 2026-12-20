@@ -468,10 +468,17 @@ func newGitHubHTTPClient(baseURL string) *http.Client {
 	}
 }
 
-func (s *State) githubFetchClient() *http.Client {
+// GitHubFetchClient returns an HTTP client configured with the allowlisted
+// GitHub API redirect policy (defaulting to https://api.github.com when
+// GitHubAPIBase is empty).
+func (s *State) GitHubFetchClient() *http.Client {
+	base := strings.TrimRight(strings.TrimSpace(s.GitHubAPIBase), "/")
+	if base == "" {
+		base = "https://api.github.com"
+	}
 	client := &http.Client{
 		Timeout:       30 * time.Second,
-		CheckRedirect: githubCheckRedirect(s.GitHubAPIBase),
+		CheckRedirect: githubCheckRedirect(base),
 	}
 	if s.HTTPClient != nil {
 		client.Transport = s.HTTPClient.Transport
@@ -480,6 +487,10 @@ func (s *State) githubFetchClient() *http.Client {
 		}
 	}
 	return client
+}
+
+func (s *State) githubFetchClient() *http.Client {
+	return s.GitHubFetchClient()
 }
 
 // WithArtifacts attaches an ArtifactStore implementation to the Hub state.

@@ -859,6 +859,15 @@ func (s *Server) handleInstructionAgents(w http.ResponseWriter, r *http.Request)
 	s.finishSave(w, r, back)
 }
 
+func isKnownProjectInstructionFile(file string) bool {
+	switch file {
+	case "AGENTS.md", "CLAUDE.md", "CLAUDE.local.md":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handleInstructionConfirm(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireOwnerPage(w, r); !ok {
 		return
@@ -866,13 +875,21 @@ func (s *Server) handleInstructionConfirm(w http.ResponseWriter, r *http.Request
 	scopeStr := r.PathValue("scope")
 	file := r.PathValue("file")
 	action := r.PathValue("action")
+	if file == "" || strings.Contains(file, "/") || strings.Contains(file, "\\") || strings.Contains(file, "..") {
+		s.handleNotFound(w, r)
+		return
+	}
 	snap, err := s.state.Snapshot()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
 	href := fmt.Sprintf("/instructions/%s/%s", scopeStr, file)
-	if scopeStr == "global" && action == "use-global" {
+	if scopeStr == "global" {
+		if action != "use-global" {
+			s.handleNotFound(w, r)
+			return
+		}
 		var foundPath string
 		var foundKind kernel.HarnessKind
 		for i := range snap.Outside.Instructions {
@@ -932,123 +949,124 @@ func (s *Server) handleInstructionConfirm(w http.ResponseWriter, r *http.Request
 		return
 	}
 	projRoot := s.projectRootBySlug(scopeStr)
-	if scopeStr != "global" && projRoot != "" {
-		switch action {
-		case "to-agents":
-			claudeRaw, rErr := safefs.ReadBoundedRegular(filepath.Join(projRoot, "CLAUDE.md"), 1024*1024)
-			if rErr != nil {
-				s.handleNotFound(w, r)
-				return
-			}
-			hasRealAgents := false
-			if !isLocalBridgeAgentsMD(projRoot, "AGENTS.md") {
-				if fi, stErr := os.Lstat(filepath.Join(projRoot, "AGENTS.md")); stErr == nil && fi.Mode().IsRegular() {
-					hasRealAgents = true
-				}
-			}
-			line := "CLAUDE.md becomes AGENTS.md, so every agent reads it."
-			btn := "Make it AGENTS.md"
-			title := "Make CLAUDE.md into AGENTS.md"
-			if hasRealAgents {
-				line = "CLAUDE.md's text is added to the end of AGENTS.md, then CLAUDE.md is deleted."
-				btn = "Merge into AGENTS.md"
-				title = "Merge CLAUDE.md into AGENTS.md"
-			}
-			page := s.buildPage(r.Header, "/instructions", title, snap, "global", false)
-			page.BackHref = href
-			s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
-				Page: page,
-				C: webviews.InstructionConfirm{
-					Action:  fmt.Sprintf("/instructions/%s/%s/to-agents", scopeStr, file),
-					Lines:   []string{line},
-					Preview: strings.TrimSpace(string(claudeRaw)),
-					Undo:    fmt.Sprintf("One commit in %s; git can undo it.", scopeStr),
-					Back:    href,
-					Button:  btn,
-				},
-				SendOnSave: false,
-			})
-			return
-		case "to-global":
-			srcRaw, rErr := safefs.ReadBoundedRegular(filepath.Join(projRoot, file), 1024*1024)
-			if rErr != nil {
-				s.handleNotFound(w, r)
-				return
-			}
-			undo := fmt.Sprintf("Two commits, Global first, then %s; git can undo both.", scopeStr)
-			if file == "CLAUDE.local.md" {
-				undo = "Global's change is one commit git can undo. CLAUDE.local.md isn't in git, so deleting it can't be undone; its text stays in Global."
-			}
-			page := s.buildPage(r.Header, "/instructions", "Move "+file+" to Global", snap, "global", false)
-			page.BackHref = href
-			s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
-				Page: page,
-				C: webviews.InstructionConfirm{
-					Action:  fmt.Sprintf("/instructions/%s/%s/to-global", scopeStr, file),
-					Lines:   []string{fmt.Sprintf("%s's text is added to the end of Global, then %s is deleted from %s.", file, file, scopeStr)},
-					Preview: strings.TrimSpace(string(srcRaw)),
-					Undo:    undo,
-					Back:    href,
-					Button:  "Move to Global",
-				},
-				SendOnSave: page.Sync != nil && page.Sync.On(),
-			})
-			return
-		case "from-global":
-			globalRaw, rErr := safefs.ReadBoundedRegular(filepath.Join(s.state.Sources.Knowledge, "AGENTS.md"), 1024*1024)
-			if rErr != nil {
-				s.handleNotFound(w, r)
-				return
-			}
-			page := s.buildPage(r.Header, "/instructions", "Copy Global to "+scopeStr, snap, "global", false)
-			page.BackHref = "/instructions?scope=" + url.QueryEscape(scopeStr)
-			s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
-				Page: page,
-				C: webviews.InstructionConfirm{
-					Action:  fmt.Sprintf("/instructions/%s/%s/from-global", scopeStr, file),
-					Lines:   []string{fmt.Sprintf("Global's text is added to the end of %s's AGENTS.md. Global stays as it is.", scopeStr)},
-					Preview: strings.TrimSpace(string(globalRaw)),
-					Undo:    fmt.Sprintf("One commit in %s; git can undo it.", scopeStr),
-					Back:    page.BackHref,
-					Button:  "Copy to this project",
-				},
-				SendOnSave: false,
-			})
-			return
-		case "create":
-			page := s.buildPage(r.Header, "/instructions", "New "+file, snap, "global", false)
-			page.BackHref = "/instructions?scope=" + url.QueryEscape(scopeStr)
-			undo := fmt.Sprintf("One commit in %s; git can undo it.", scopeStr)
-			if file == "CLAUDE.local.md" {
-				undo = "CLAUDE.local.md stays out of git (added to .git/info/exclude), so git can't undo it; delete the file to undo."
-			}
-			s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
-				Page: page,
-				C: webviews.InstructionConfirm{
-					Action: fmt.Sprintf("/instructions/%s/%s/create", scopeStr, file),
-					Lines:  []string{fmt.Sprintf("Create %s in %s.", file, scopeStr)},
-					Create: true,
-					Undo:   undo,
-					Back:   page.BackHref,
-					Button: "Create",
-				},
-				SendOnSave: false,
-			})
+	if projRoot == "" || !isKnownProjectInstructionFile(file) {
+		s.handleNotFound(w, r)
+		return
+	}
+	switch action {
+	case "to-agents":
+		if file != "CLAUDE.md" {
+			s.handleNotFound(w, r)
 			return
 		}
+		claudeRaw, rErr := safefs.ReadBoundedRegular(filepath.Join(projRoot, "CLAUDE.md"), 1024*1024)
+		if rErr != nil {
+			s.handleNotFound(w, r)
+			return
+		}
+		hasRealAgents := false
+		if !isLocalBridgeAgentsMD(projRoot, "AGENTS.md") {
+			if fi, stErr := os.Lstat(filepath.Join(projRoot, "AGENTS.md")); stErr == nil && fi.Mode().IsRegular() {
+				hasRealAgents = true
+			}
+		}
+		line := "CLAUDE.md becomes AGENTS.md, so every agent reads it."
+		btn := "Make it AGENTS.md"
+		title := "Make CLAUDE.md into AGENTS.md"
+		if hasRealAgents {
+			line = "CLAUDE.md's text is added to the end of AGENTS.md, then CLAUDE.md is deleted."
+			btn = "Merge into AGENTS.md"
+			title = "Merge CLAUDE.md into AGENTS.md"
+		}
+		page := s.buildPage(r.Header, "/instructions", title, snap, "global", false)
+		page.BackHref = href
+		s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
+			Page: page,
+			C: webviews.InstructionConfirm{
+				Action:  fmt.Sprintf("/instructions/%s/%s/to-agents", scopeStr, file),
+				Lines:   []string{line},
+				Preview: strings.TrimSpace(string(claudeRaw)),
+				Undo:    fmt.Sprintf("One commit in %s; git can undo it.", scopeStr),
+				Back:    href,
+				Button:  btn,
+			},
+			SendOnSave: false,
+		})
+		return
+	case "to-global":
+		srcRaw, rErr := safefs.ReadBoundedRegular(filepath.Join(projRoot, file), 1024*1024)
+		if rErr != nil {
+			s.handleNotFound(w, r)
+			return
+		}
+		undo := fmt.Sprintf("Two commits, Global first, then %s; git can undo both.", scopeStr)
+		if file == "CLAUDE.local.md" {
+			undo = "Global's change is one commit git can undo. CLAUDE.local.md isn't in git, so deleting it can't be undone; its text stays in Global."
+		}
+		page := s.buildPage(r.Header, "/instructions", "Move "+file+" to Global", snap, "global", false)
+		page.BackHref = href
+		s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
+			Page: page,
+			C: webviews.InstructionConfirm{
+				Action:  fmt.Sprintf("/instructions/%s/%s/to-global", scopeStr, file),
+				Lines:   []string{fmt.Sprintf("%s's text is added to the end of Global, then %s is deleted from %s.", file, file, scopeStr)},
+				Preview: strings.TrimSpace(string(srcRaw)),
+				Undo:    undo,
+				Back:    href,
+				Button:  "Move to Global",
+			},
+			SendOnSave: page.Sync != nil && page.Sync.On(),
+		})
+		return
+	case "from-global":
+		if file != "AGENTS.md" {
+			s.handleNotFound(w, r)
+			return
+		}
+		globalRaw, rErr := safefs.ReadBoundedRegular(filepath.Join(s.state.Sources.Knowledge, "AGENTS.md"), 1024*1024)
+		if rErr != nil {
+			s.handleNotFound(w, r)
+			return
+		}
+		page := s.buildPage(r.Header, "/instructions", "Copy Global to "+scopeStr, snap, "global", false)
+		page.BackHref = "/instructions?scope=" + url.QueryEscape(scopeStr)
+		s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
+			Page: page,
+			C: webviews.InstructionConfirm{
+				Action:  fmt.Sprintf("/instructions/%s/%s/from-global", scopeStr, file),
+				Lines:   []string{fmt.Sprintf("Global's text is added to the end of %s's AGENTS.md. Global stays as it is.", scopeStr)},
+				Preview: strings.TrimSpace(string(globalRaw)),
+				Undo:    fmt.Sprintf("One commit in %s; git can undo it.", scopeStr),
+				Back:    page.BackHref,
+				Button:  "Copy to this project",
+			},
+			SendOnSave: false,
+		})
+		return
+	case "create":
+		page := s.buildPage(r.Header, "/instructions", "New "+file, snap, "global", false)
+		page.BackHref = "/instructions?scope=" + url.QueryEscape(scopeStr)
+		undo := fmt.Sprintf("One commit in %s; git can undo it.", scopeStr)
+		if file == "CLAUDE.local.md" {
+			undo = "CLAUDE.local.md stays out of git (added to .git/info/exclude), so git can't undo it; delete the file to undo."
+		}
+		s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
+			Page: page,
+			C: webviews.InstructionConfirm{
+				Action: fmt.Sprintf("/instructions/%s/%s/create", scopeStr, file),
+				Lines:  []string{fmt.Sprintf("Create %s in %s.", file, scopeStr)},
+				Create: true,
+				Undo:   undo,
+				Back:   page.BackHref,
+				Button: "Create",
+			},
+			SendOnSave: false,
+		})
+		return
+	default:
+		s.handleNotFound(w, r)
+		return
 	}
-	frame := s.frameOrEmpty()
-	page := s.buildFramePage(r.Header, "/instructions", "Confirm instruction change", frame)
-	page.BackHref = href
-	s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
-		Page: page,
-		C: webviews.InstructionConfirm{
-			Action: fmt.Sprintf("/instructions/%s/%s/%s", scopeStr, file, action),
-			Back:   href,
-			Button: "Confirm",
-		},
-		SendOnSave: page.Sync != nil && page.Sync.On(),
-	})
 }
 
 func (s *Server) handleInstructionAction(w http.ResponseWriter, r *http.Request) {
@@ -1059,7 +1077,15 @@ func (s *Server) handleInstructionAction(w http.ResponseWriter, r *http.Request)
 	scopeStr := r.PathValue("scope")
 	file := r.PathValue("file")
 	action := r.PathValue("action")
-	if scopeStr == "global" && action == "use-global" {
+	if file == "" || strings.Contains(file, "/") || strings.Contains(file, "\\") || strings.Contains(file, "..") {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Instruction file not found.")
+		return
+	}
+	if scopeStr == "global" {
+		if action != "use-global" {
+			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Instruction action not found.")
+			return
+		}
 		snap, err := s.state.Snapshot()
 		if err != nil {
 			s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
@@ -1118,174 +1144,202 @@ func (s *Server) handleInstructionAction(w http.ResponseWriter, r *http.Request)
 	}
 
 	projRoot := s.projectRootBySlug(scopeStr)
-	if scopeStr != "global" && projRoot != "" {
-		projSlug, sErr := kernel.NewSlug(scopeStr)
-		if sErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Project not found.")
+	if projRoot == "" || !isKnownProjectInstructionFile(file) {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Instruction file not found.")
+		return
+	}
+	projSlug, sErr := kernel.NewSlug(scopeStr)
+	if sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Project not found.")
+		return
+	}
+	repoKind := catalog.RepoProject{Slug: projSlug}
+	switch action {
+	case "to-agents":
+		if file != "CLAUDE.md" {
+			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Instruction file not found.")
 			return
 		}
-		repoKind := catalog.RepoProject{Slug: projSlug}
-		switch action {
-		case "to-agents":
-			claudePath := filepath.Join(projRoot, "CLAUDE.md")
-			agentsPath := filepath.Join(projRoot, "AGENTS.md")
-			claudeRaw, rErr := safefs.ReadBoundedRegular(claudePath, 1024*1024)
-			if rErr != nil {
-				s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "CLAUDE.md not found.")
-				return
-			}
-			agentsIsBridge := isLocalBridgeAgentsMD(projRoot, "AGENTS.md")
-			hasRealAgents := false
-			var curAgents []byte
-			if !agentsIsBridge {
-				if raw, aErr := safefs.ReadBoundedRegular(agentsPath, 1024*1024); aErr == nil {
-					hasRealAgents = true
-					curAgents = raw
-				}
-			}
-			var finalAgents string
-			var msg string
-			if hasRealAgents {
-				finalAgents = appendInstructionSection(string(curAgents), "CLAUDE.md", string(claudeRaw))
-				msg = "Merge CLAUDE.md into AGENTS.md in Mixtape"
-			} else {
-				finalAgents = string(claudeRaw)
-				msg = "Rename CLAUDE.md to AGENTS.md in Mixtape"
-			}
-			if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-				Kind:    repoKind,
-				Root:    projRoot,
-				Paths:   []string{"AGENTS.md", "CLAUDE.md"},
-				Message: msg,
-			}}, func() error {
-				if agentsIsBridge {
-					ignoreErr(os.Remove(agentsPath))
-				}
-				if wErr := safefs.WriteAtomicPath(agentsPath, []byte(finalAgents), 0o644); wErr != nil {
-					return wErr
-				}
-				return os.Remove(claudePath) // #nosec G703 -- validated project root
-			}); cErr != nil {
-				hubapi.WriteChangeError(w, r, cErr)
-				return
-			}
-			s.finishSave(w, r, fmt.Sprintf("/instructions/%s/AGENTS.md", scopeStr))
+		claudePath := filepath.Join(projRoot, "CLAUDE.md")
+		agentsPath := filepath.Join(projRoot, "AGENTS.md")
+		claudeRaw, rErr := safefs.ReadBoundedRegular(claudePath, 1024*1024)
+		if rErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "CLAUDE.md not found.")
 			return
-		case "to-global":
-			srcPath := filepath.Join(projRoot, file)
-			srcRaw, rErr := safefs.ReadBoundedRegular(srcPath, 1024*1024)
-			if rErr != nil {
-				s.writeForbiddenOrJSON(w, r, http.StatusNotFound, file+" not found.")
-				return
-			}
-			globalPath := filepath.Join(s.state.Sources.Knowledge, "AGENTS.md")
-			curGlobal, cgErr := safefs.ReadBoundedRegular(globalPath, 1024*1024)
-			ignoreErr(cgErr)
-			from := scopeStr + "/" + file
-			joined := appendInstructionSection(string(curGlobal), from, string(srcRaw))
-			// 1. Commit Global FIRST so nothing is lost on failure.
-			if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-				Kind:    catalog.RepoKnowledge{},
-				Root:    s.state.Sources.Knowledge,
-				Paths:   []string{"AGENTS.md"},
-				Message: fmt.Sprintf("Add %s to Global", from),
-			}}, func() error {
-				return safefs.WriteAtomicPath(globalPath, []byte(joined), 0o644)
-			}); cErr != nil {
-				hubapi.WriteChangeError(w, r, cErr)
-				return
-			}
-			// 2. Delete from project (commit unless CLAUDE.local.md).
-			if file == "CLAUDE.local.md" {
-				ignoreErr(os.Remove(srcPath))
-			} else {
-				if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-					Kind:    repoKind,
-					Root:    projRoot,
-					Paths:   []string{file},
-					Message: fmt.Sprintf("Move %s to Global in Mixtape", file),
-				}}, func() error {
-					return os.Remove(srcPath) // #nosec G703 -- validated file under project root
-				}); cErr != nil {
-					hubapi.WriteChangeError(w, r, cErr)
-					return
-				}
-			}
-			s.finishSave(w, r, "/instructions/global/AGENTS.md")
+		}
+		if sErr := hubapi.NoSecret("CLAUDE.md", string(claudeRaw)); sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
 			return
-		case "from-global":
-			globalRaw, rErr := safefs.ReadBoundedRegular(filepath.Join(s.state.Sources.Knowledge, "AGENTS.md"), 1024*1024)
-			if rErr != nil {
-				s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Global AGENTS.md not found.")
-				return
+		}
+		agentsIsBridge := isLocalBridgeAgentsMD(projRoot, "AGENTS.md")
+		hasRealAgents := false
+		var curAgents []byte
+		if !agentsIsBridge {
+			if raw, aErr := safefs.ReadBoundedRegular(agentsPath, 1024*1024); aErr == nil {
+				hasRealAgents = true
+				curAgents = raw
 			}
-			agentsPath := filepath.Join(projRoot, "AGENTS.md")
-			curAgents, caErr := safefs.ReadBoundedRegular(agentsPath, 1024*1024)
-			ignoreErr(caErr)
-			joined := appendInstructionSection(string(curAgents), "Global AGENTS.md", string(globalRaw))
-			if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-				Kind:    repoKind,
-				Root:    projRoot,
-				Paths:   []string{"AGENTS.md"},
-				Message: "Copy Global's instructions into AGENTS.md in Mixtape",
-			}}, func() error {
-				return safefs.WriteAtomicPath(agentsPath, []byte(joined), 0o644)
-			}); cErr != nil {
-				hubapi.WriteChangeError(w, r, cErr)
-				return
-			}
-			s.finishSave(w, r, fmt.Sprintf("/instructions/%s/AGENTS.md", scopeStr))
+		}
+		var finalAgents string
+		var msg string
+		if hasRealAgents {
+			finalAgents = appendInstructionSection(string(curAgents), "CLAUDE.md", string(claudeRaw))
+			msg = "Merge CLAUDE.md into AGENTS.md in Mixtape"
+		} else {
+			finalAgents = string(claudeRaw)
+			msg = "Rename CLAUDE.md to AGENTS.md in Mixtape"
+		}
+		if sErr := hubapi.NoSecret("AGENTS.md", finalAgents); sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
 			return
-		case "create":
-			text := form.Get("text")
-			if sErr := hubapi.NoSecret(file, text); sErr != nil {
-				s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
-				return
+		}
+		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+			Kind:    repoKind,
+			Root:    projRoot,
+			Paths:   []string{"AGENTS.md", "CLAUDE.md"},
+			Message: msg,
+		}}, func() error {
+			if agentsIsBridge {
+				ignoreErr(os.Remove(agentsPath))
 			}
-			dstPath := filepath.Join(projRoot, file)
-			if _, stErr := os.Lstat(dstPath); stErr == nil {
-				s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("%s already has %s.", scopeStr, file))
-				return
+			if wErr := safefs.WriteAtomicPath(agentsPath, []byte(finalAgents), 0o644); wErr != nil {
+				return wErr
 			}
-			if file == "CLAUDE.local.md" {
-				if exErr := ensureGitInfoExclude(projRoot, "/CLAUDE.local.md"); exErr != nil {
-					s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, exErr.Error())
-					return
-				}
-				if wErr := safefs.WriteAtomicPath(dstPath, []byte(text), 0o644); wErr != nil {
-					s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, wErr.Error())
-					return
-				}
-				s.state.Invalidate()
-				s.state.UIEvents.Bump()
-				target := fmt.Sprintf("/instructions/%s/%s?local=1", scopeStr, file)
-				if wantsJSON(r.Header) {
-					writeJSON(w, http.StatusOK, hubapi.NewDone(target, false, nil))
-					return
-				}
-				http.Redirect(w, r, target, http.StatusSeeOther) // #nosec G710 -- internal relative route
-				return
-			}
+			return os.Remove(claudePath) // #nosec G703 -- validated project root
+		}); cErr != nil {
+			hubapi.WriteChangeError(w, r, cErr)
+			return
+		}
+		s.finishSave(w, r, fmt.Sprintf("/instructions/%s/AGENTS.md", scopeStr))
+		return
+	case "to-global":
+		srcPath := filepath.Join(projRoot, file)
+		srcRaw, rErr := safefs.ReadBoundedRegular(srcPath, 1024*1024)
+		if rErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, file+" not found.")
+			return
+		}
+		if sErr := hubapi.NoSecret(file, string(srcRaw)); sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+			return
+		}
+		globalPath := filepath.Join(s.state.Sources.Knowledge, "AGENTS.md")
+		curGlobal, cgErr := safefs.ReadBoundedRegular(globalPath, 1024*1024)
+		ignoreErr(cgErr)
+		from := scopeStr + "/" + file
+		joined := appendInstructionSection(string(curGlobal), from, string(srcRaw))
+		if sErr := hubapi.NoSecret("AGENTS.md", joined); sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+			return
+		}
+		// 1. Commit Global FIRST so nothing is lost on failure.
+		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+			Kind:    catalog.RepoKnowledge{},
+			Root:    s.state.Sources.Knowledge,
+			Paths:   []string{"AGENTS.md"},
+			Message: fmt.Sprintf("Add %s to Global", from),
+		}}, func() error {
+			return safefs.WriteAtomicPath(globalPath, []byte(joined), 0o644)
+		}); cErr != nil {
+			hubapi.WriteChangeError(w, r, cErr)
+			return
+		}
+		// 2. Delete from project (commit unless CLAUDE.local.md).
+		if file == "CLAUDE.local.md" {
+			ignoreErr(os.Remove(srcPath))
+		} else {
 			if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
 				Kind:    repoKind,
 				Root:    projRoot,
 				Paths:   []string{file},
-				Message: fmt.Sprintf("Create %s in Mixtape", file),
+				Message: fmt.Sprintf("Move %s to Global in Mixtape", file),
 			}}, func() error {
-				return safefs.WriteAtomicPath(dstPath, []byte(text), 0o644)
+				return os.Remove(srcPath) // #nosec G703 -- validated file under project root
 			}); cErr != nil {
 				hubapi.WriteChangeError(w, r, cErr)
 				return
 			}
-			s.finishSave(w, r, fmt.Sprintf("/instructions/%s/%s", scopeStr, file))
+		}
+		s.finishSave(w, r, "/instructions/global/AGENTS.md")
+		return
+	case "from-global":
+		if file != "AGENTS.md" {
+			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Instruction file not found.")
 			return
 		}
+		globalRaw, rErr := safefs.ReadBoundedRegular(filepath.Join(s.state.Sources.Knowledge, "AGENTS.md"), 1024*1024)
+		if rErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Global AGENTS.md not found.")
+			return
+		}
+		if sErr := hubapi.NoSecret("AGENTS.md", string(globalRaw)); sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+			return
+		}
+		agentsPath := filepath.Join(projRoot, "AGENTS.md")
+		curAgents, caErr := safefs.ReadBoundedRegular(agentsPath, 1024*1024)
+		ignoreErr(caErr)
+		joined := appendInstructionSection(string(curAgents), "Global AGENTS.md", string(globalRaw))
+		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+			Kind:    repoKind,
+			Root:    projRoot,
+			Paths:   []string{"AGENTS.md"},
+			Message: "Copy Global's instructions into AGENTS.md in Mixtape",
+		}}, func() error {
+			return safefs.WriteAtomicPath(agentsPath, []byte(joined), 0o644)
+		}); cErr != nil {
+			hubapi.WriteChangeError(w, r, cErr)
+			return
+		}
+		s.finishSave(w, r, fmt.Sprintf("/instructions/%s/AGENTS.md", scopeStr))
+		return
+	case "create":
+		text := form.Get("text")
+		if sErr := hubapi.NoSecret(file, text); sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+			return
+		}
+		dstPath := filepath.Join(projRoot, file)
+		if _, stErr := os.Lstat(dstPath); stErr == nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("%s already has %s.", scopeStr, file))
+			return
+		}
+		if file == "CLAUDE.local.md" {
+			if exErr := ensureGitInfoExclude(projRoot, "/CLAUDE.local.md"); exErr != nil {
+				s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, exErr.Error())
+				return
+			}
+			if wErr := safefs.WriteAtomicPath(dstPath, []byte(text), 0o644); wErr != nil {
+				s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, wErr.Error())
+				return
+			}
+			s.state.Invalidate()
+			s.state.UIEvents.Bump()
+			target := fmt.Sprintf("/instructions/%s/%s?local=1", scopeStr, file)
+			if wantsJSON(r.Header) {
+				writeJSON(w, http.StatusOK, hubapi.NewDone(target, false, nil))
+				return
+			}
+			http.Redirect(w, r, target, http.StatusSeeOther) // #nosec G710 -- internal relative route
+			return
+		}
+		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+			Kind:    repoKind,
+			Root:    projRoot,
+			Paths:   []string{file},
+			Message: fmt.Sprintf("Create %s in Mixtape", file),
+		}}, func() error {
+			return safefs.WriteAtomicPath(dstPath, []byte(text), 0o644)
+		}); cErr != nil {
+			hubapi.WriteChangeError(w, r, cErr)
+			return
+		}
+		s.finishSave(w, r, fmt.Sprintf("/instructions/%s/%s", scopeStr, file))
+		return
+	default:
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Instruction action not found.")
+		return
 	}
-	back := form.Get("back")
-	if back == "" {
-		back = "/instructions"
-	}
-	s.finishSave(w, r, back)
 }
 
 func (s *Server) handleClaudeAgentsMD(w http.ResponseWriter, r *http.Request) {

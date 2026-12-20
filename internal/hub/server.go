@@ -631,6 +631,12 @@ func Serve(ctx context.Context, cfg Config, opts ServeOptions) (string, error) {
 				closeBound()
 				return "", lErr
 			}
+			if _, pErr := checkSocketDirPrivate(sockPath); pErr != nil {
+				ignoreErr(ln.Close())
+				ignoreErr(os.Remove(sockPath))
+				closeBound()
+				return "", pErr
+			}
 			cleanupSck = sockPath
 			srv := newHubHTTPServer(webSrv.Handler(), false)
 			bound = append(bound, boundServer{srv: srv, ln: ln})

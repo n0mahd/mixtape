@@ -174,6 +174,36 @@ func TestAssetURLsETagGzipAndHTTPServing(t *testing.T) {
 		t.Errorf("X-Content-Type-Options = %q, want nosniff", nosniff)
 	}
 
+	// 1b. Browser Accept-Encoding ("gzip, deflate, br") prefers real precomputed
+	// gzip over uncompressed Brotli meta-blocks; explicit "br, gzip" or "br"
+	// serves Brotli (keeping E2E headers.spec.mjs green).
+	req = httptest.NewRequestWithContext(context.Background(), http.MethodGet, css.URL, http.NoBody)
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	rec = httptest.NewRecorder()
+	ServeStatic(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Errorf("browser Accept-Encoding gzip, deflate, br: code=%d ce=%q, want gzip", rec.Code, rec.Header().Get("Content-Encoding"))
+	}
+	if rec.Body.Len() >= len(css.Raw) {
+		t.Errorf("expected real gzip compression smaller than raw (%d >= %d)", rec.Body.Len(), len(css.Raw))
+	}
+
+	req = httptest.NewRequestWithContext(context.Background(), http.MethodGet, css.URL, http.NoBody)
+	req.Header.Set("Accept-Encoding", "br, gzip")
+	rec = httptest.NewRecorder()
+	ServeStatic(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "br" {
+		t.Errorf("Accept-Encoding br, gzip: code=%d ce=%q, want br", rec.Code, rec.Header().Get("Content-Encoding"))
+	}
+
+	req = httptest.NewRequestWithContext(context.Background(), http.MethodGet, css.URL, http.NoBody)
+	req.Header.Set("Accept-Encoding", "br;q=0.5, gzip;q=0.9")
+	rec = httptest.NewRecorder()
+	ServeStatic(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Errorf("Accept-Encoding br;q=0.5, gzip;q=0.9: code=%d ce=%q, want gzip", rec.Code, rec.Header().Get("Content-Encoding"))
+	}
+
 	// 2. Font fetched under mixtape.css's version -> immutable!
 	fontURL := "/static/" + css.Version + "/fonts/inter.woff2"
 	req = httptest.NewRequestWithContext(context.Background(), http.MethodGet, fontURL, http.NoBody)

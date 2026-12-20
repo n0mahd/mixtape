@@ -601,11 +601,14 @@ func passkeyOnlyExempt(method, path string) bool {
 func hasPathTraversal(r *http.Request) bool {
 	check := func(p string) bool {
 		low := strings.ToLower(p)
-		if strings.Contains(low, "%2e%2e") {
+		if strings.Contains(low, "%2e%2e") || strings.Contains(low, "%2e.") || strings.Contains(low, ".%2e") {
 			return true
 		}
-		for _, seg := range strings.Split(p, "/") {
+		for _, seg := range strings.Split(low, "/") {
 			if seg == ".." {
+				return true
+			}
+			if decoded, err := url.PathUnescape(seg); err == nil && decoded == ".." {
 				return true
 			}
 		}
