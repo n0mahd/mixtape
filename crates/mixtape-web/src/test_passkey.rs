@@ -226,3 +226,189 @@ impl Authenticator {
         b64url(&self.cred_id)
     }
 }
+
+#[cfg(test)]
+mod go_parity_tests {
+    use std::path::{Path, PathBuf};
+
+    use mixtape_core::release::Signature as Assertion;
+    use mixtape_signer::{RegisterPublicKeyCredential, Signer, Url};
+    use mixtape_verify::{Expected, verify};
+    use serde::{Deserialize, Serialize};
+    use serde_json::json;
+
+    use super::{Authenticator, Kind, b64url};
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct PasskeysExpected {
+        schema_version: u32,
+        synthetic_only: bool,
+        origin: String,
+        rp_id: String,
+        user_id: String,
+        keys: Vec<ExpectedPasskey>,
+        sample_assertion: SampleAssertion,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct ExpectedPasskey {
+        cred_id_b64url: String,
+        cred_id_hex: String,
+        name: String,
+        alg: String,
+        public_key_sec1_b64url: String,
+        public_key_sec1_hex: String,
+        sign_count: u32,
+        added: u64,
+        last_used: Option<u64>,
+        added_by: Option<String>,
+        announced: bool,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct SampleAssertion {
+        challenge_hex: String,
+        assertion: Assertion,
+    }
+
+    fn fixture_path(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/go-parity")
+            .join(name)
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    fn from_hex(s: &str) -> Vec<u8> {
+        assert!(s.len().is_multiple_of(2));
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "run explicitly to regenerate testdata/go-parity/passkeys_store.json and passkeys_expected.json"]
+    fn generate_passkeys_store_golden_vector() {
+        let origin_str = "https://hub.example.ts.net:7443";
+        let rp_id = "hub.example.ts.net";
+        let origin = Url::parse(origin_str).unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let signer = Signer::open(&origin, tmp.path()).unwrap();
+        let (options, state) = signer.start_enrol().unwrap();
+        let options_val = serde_json::to_value(&options).unwrap();
+
+        let mut auth = Authenticator::new(0x11, Kind::Es256, origin_str);
+        let reg_val = auth.register(&options_val);
+        let reg: RegisterPublicKeyCredential = serde_json::from_value(reg_val).unwrap();
+        let info = signer
+            .finish_enrol(&reg, &state, "Synthetic Test Passkey", "setup link")
+            .unwrap();
+        signer.record_assertion_use(&info.id, 7).unwrap();
+
+        let store_bytes = std::fs::read(tmp.path().join("passkeys.json")).unwrap();
+        let store_json: serde_json::Value = serde_json::from_slice(&store_bytes).unwrap();
+        let user_id = store_json["user_id"].as_str().unwrap().to_owned();
+        let announced = store_json["keys"][0]["announced"].as_bool().unwrap();
+
+        let owner_keys = signer.owner_keys();
+        assert_eq!(owner_keys.len(), 1);
+        let key_infos = signer.keys();
+        assert_eq!(key_infos.len(), 1);
+
+        let sec1_bytes = crate::distribute::decode_b64(&owner_keys[0].public_key).unwrap();
+        assert_eq!(sec1_bytes.len(), 65);
+        assert_eq!(sec1_bytes[0], 0x04);
+
+        // Produce one real assertion from this exact enrolled passkey (counter = 8).
+        auth.counter = 7;
+        let challenge = b"mixtape-go-parity-passkey-chal01".to_vec();
+        let assert_opts = json!({ "publicKey": { "challenge": b64url(&challenge) } });
+        let raw_assert = auth.assert(&assert_opts);
+        let resp = &raw_assert["response"];
+        let assertion = Assertion {
+            credential_id: raw_assert["id"].as_str().unwrap().to_owned(),
+            authenticator_data: resp["authenticatorData"].as_str().unwrap().to_owned(),
+            client_data_json: resp["clientDataJSON"].as_str().unwrap().to_owned(),
+            signature: resp["signature"].as_str().unwrap().to_owned(),
+        };
+
+        let expected = PasskeysExpected {
+            schema_version: 1,
+            synthetic_only: true,
+            origin: origin_str.to_owned(),
+            rp_id: rp_id.to_owned(),
+            user_id,
+            keys: vec![ExpectedPasskey {
+                cred_id_b64url: owner_keys[0].credential_id.clone(),
+                cred_id_hex: to_hex(&auth.cred_id),
+                name: owner_keys[0].name.clone(),
+                alg: owner_keys[0].alg.clone(),
+                public_key_sec1_b64url: owner_keys[0].public_key.clone(),
+                public_key_sec1_hex: to_hex(&sec1_bytes),
+                sign_count: 7,
+                added: key_infos[0].added,
+                last_used: key_infos[0].last_used,
+                added_by: key_infos[0].added_by.clone(),
+                announced,
+            }],
+            sample_assertion: SampleAssertion {
+                challenge_hex: to_hex(&challenge),
+                assertion,
+            },
+        };
+
+        let store_path = fixture_path("passkeys_store.json");
+        std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+        let mut store_out = store_bytes;
+        if !store_out.ends_with(b"\n") {
+            store_out.push(b'\n');
+        }
+        std::fs::write(&store_path, store_out).unwrap();
+
+        let mut exp_json = serde_json::to_string_pretty(&expected).unwrap();
+        exp_json.push('\n');
+        std::fs::write(fixture_path("passkeys_expected.json"), exp_json).unwrap();
+    }
+
+    #[test]
+    fn committed_passkeys_store_sample_assertion_verifies() {
+        let store_bytes = std::fs::read(fixture_path("passkeys_store.json"))
+            .expect("read testdata/go-parity/passkeys_store.json");
+        let exp_raw = std::fs::read_to_string(fixture_path("passkeys_expected.json"))
+            .expect("read testdata/go-parity/passkeys_expected.json");
+        let expected: PasskeysExpected =
+            serde_json::from_str(&exp_raw).expect("parse passkeys_expected.json");
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("passkeys.json"), &store_bytes).unwrap();
+        let signer = Signer::open(&Url::parse(&expected.origin).unwrap(), tmp.path()).unwrap();
+        let owner_keys = signer.owner_keys();
+        assert_eq!(owner_keys.len(), 1);
+        assert_eq!(owner_keys[0].credential_id, expected.keys[0].cred_id_b64url);
+        assert_eq!(
+            owner_keys[0].public_key,
+            expected.keys[0].public_key_sec1_b64url
+        );
+
+        let challenge = from_hex(&expected.sample_assertion.challenge_hex);
+        verify(
+            &expected.sample_assertion.assertion,
+            &owner_keys,
+            &Expected {
+                rp_id: &expected.rp_id,
+                origin: &expected.origin,
+                challenge: &challenge,
+            },
+        )
+        .expect("enrolled passkey assertion must verify");
+    }
+}

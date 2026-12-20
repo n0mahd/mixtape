@@ -1,0 +1,45 @@
+{
+  "user_id": "a5907b3f-1807-44e6-8953-4783629dc069",
+  "keys": [
+    {
+      "name": "Synthetic Test Passkey",
+      "added": 1797743613,
+      "last_used": 1797743613,
+      "added_by": "setup link",
+      "announced": true,
+      "sign_count": 7,
+      "passkey": {
+        "cred": {
+          "cred_id": "EREREREREREREREREREREQ",
+          "cred": {
+            "type_": "ES256",
+            "key": {
+              "EC_EC2": {
+                "curve": "SECP256R1",
+                "x": "AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0",
+                "y": "GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"
+              }
+            }
+          },
+          "counter": 0,
+          "transports": null,
+          "user_verified": true,
+          "backup_eligible": false,
+          "backup_state": false,
+          "registration_policy": "required",
+          "extensions": {
+            "cred_protect": "Ignored",
+            "hmac_create_secret": "NotRequested",
+            "appid": "NotRequested",
+            "cred_props": "Ignored"
+          },
+          "attestation": {
+            "data": "None",
+            "metadata": "None"
+          },
+          "attestation_format": "none"
+        }
+      }
+    }
+  ]
+}

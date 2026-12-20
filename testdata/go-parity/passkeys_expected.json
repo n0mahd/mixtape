@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "synthetic_only": true,
+  "origin": "https://hub.example.ts.net:7443",
+  "rp_id": "hub.example.ts.net",
+  "user_id": "a5907b3f-1807-44e6-8953-4783629dc069",
+  "keys": [
+    {
+      "cred_id_b64url": "EREREREREREREREREREREQ",
+      "cred_id_hex": "11111111111111111111111111111111",
+      "name": "Synthetic Test Passkey",
+      "alg": "es256",
+      "public_key_sec1_b64url": "BAIX5hfwtkQ5KCePlpmeaaI6TywVK99tbN9m5bgCgtTtGUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q",
+      "public_key_sec1_hex": "040217e617f0b6443928278f96999e69a23a4f2c152bdf6d6cdf66e5b80282d4ed194a7debcb97712d2dda3ca85aa8765a56f45fc758599652f2897c65306e5794",
+      "sign_count": 7,
+      "added": 1797743613,
+      "last_used": 1797743613,
+      "added_by": "setup link",
+      "announced": true
+    }
+  ],
+  "sample_assertion": {
+    "challenge_hex": "6d6978746170652d676f2d7061726974792d706173736b65792d6368616c3031",
+    "assertion": {
+      "credential_id": "EREREREREREREREREREREQ",
+      "authenticator_data": "juYeNNLcfHuxf2XW-ArxyyD8QCec9iCW4crK79_KkVMFAAAACA",
+      "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiYldsNGRHRndaUzFuYnkxd1lYSnBkSGt0Y0dGemMydGxlUzFqYUdGc01ERSIsIm9yaWdpbiI6Imh0dHBzOi8vaHViLmV4YW1wbGUudHMubmV0Ojc0NDMiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "signature": "MEUCIGqXPgMUyvjJ5sLNoml7GgoZJuPNEsALIQ8z5ncoVGGhAiEA_MHds24RSn-wxG7vJZ7LOIsH1diwC-pYSooPvPBWR2Q"
+    }
+  }
+}
