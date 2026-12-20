@@ -256,15 +256,42 @@ func ReadSkillTreeSafe(home string, item OutsideSkill, allowLinked bool) (Tree, 
 
 // FormatToolName formats a discovered tool owner slug for display.
 func FormatToolName(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	switch strings.ToLower(trimmed) {
+	case "omarchy":
+		return "Omarchy"
+	case "homebrew", "brew":
+		return "Homebrew"
+	case "nix":
+		return "Nix"
+	case "mixtape":
+		return "Mixtape"
+	case "codex":
+		return "Codex"
+	case "claude":
+		return "Claude"
+	case "cua":
+		return "Cua"
 	case "herdr":
 		return "Herdr"
 	case "cua-driver":
 		return "cua-driver"
-	case "omarchy":
-		return "omarchy"
 	default:
-		return strings.TrimSpace(raw)
+		allASCIIAlpha := true
+		for i := 0; i < len(trimmed); i++ {
+			c := trimmed[i]
+			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+				allASCIIAlpha = false
+				break
+			}
+		}
+		if allASCIIAlpha {
+			return strings.ToUpper(trimmed[:1]) + trimmed[1:]
+		}
+		return trimmed
 	}
 }
 
@@ -319,23 +346,38 @@ func HookOwnerOf(home string, rules Rules, command string) HookOwner {
 		default:
 			continue
 		}
-		// Standard system binaries/temp paths as command arguments are not tool installs.
-		if isSystemUtilityPath(abs) {
+		// Standard system binaries/temp paths outside home as command arguments are not tool installs.
+		homeSlash := strings.TrimRight(filepath.ToSlash(filepath.Clean(home)), "/")
+		absSlash := filepath.ToSlash(filepath.Clean(abs))
+		inHome := homeSlash != "" && strings.HasPrefix(absSlash, homeSlash+"/")
+		if !inHome && isSystemUtilityPath(abs) {
 			continue
 		}
 		place := PlaceOf(home, rules, abs)
 		if place.Kind == PlaceTool && place.Tool != "" {
-			return HookOwner{Kind: HookOwnerTool, Name: FormatToolName(place.Tool)}
+			return HookOwner{Kind: HookOwnerTool, Name: place.Tool}
 		}
 	}
 	return HookOwner{Kind: HookOwnerUser}
 }
 
-func isSystemUtilityPath(abs string) bool {
+func isSystemBinPath(abs string) bool {
 	if abs == "/" {
 		return true
 	}
-	for _, prefix := range []string{"/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/", "/dev/", "/tmp/", "/etc/", "/var/tmp/"} {
+	for _, prefix := range []string{"/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/", "/dev/", "/etc/"} {
+		if strings.HasPrefix(abs, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSystemUtilityPath(abs string) bool {
+	if isSystemBinPath(abs) {
+		return true
+	}
+	for _, prefix := range []string{"/tmp/", "/var/tmp/"} {
 		if strings.HasPrefix(abs, prefix) {
 			return true
 		}
@@ -380,7 +422,7 @@ func SuggestHookName(kind kernel.HarnessKind, event, command string) string {
 		case catalog.PathAtOwn:
 			p = v.File
 		}
-		if p == "" || isSystemUtilityPath(p) {
+		if p == "" || isSystemBinPath(p) {
 			continue
 		}
 		base := filepath.Base(p)
@@ -776,9 +818,11 @@ func ScanSkillsForMachine(srcs Sources, _ *catalog.StoreCatalog, rules Rules, ke
 				}
 
 				shown := srcs.Display(full)
-				kept := keep.Keeps(catalog.KeepSkill, shown)
-				if !kept && machine != "" {
+				var kept bool
+				if machine != "" {
 					kept = keep.KeepsRemote(catalog.KeepSkill, machine, shown)
+				} else {
+					kept = keep.Keeps(catalog.KeepSkill, shown)
 				}
 				var desc, blocked string
 				var fileCount int

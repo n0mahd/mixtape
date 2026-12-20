@@ -234,6 +234,24 @@ func dispatchClient(ctx context.Context, paths Paths, args []string, stdin io.Re
 			return 1, err
 		}
 		return 0, RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "cookies", rest, stdin, stdout, stderr)
+	case "skills":
+		if len(rest) > 0 && rest[0] == "propose" {
+			return 0, RunSkillsProposeCLI(ctx, paths, rest[1:], stdout, stderr)
+		}
+		cli, err := LoadCLIConfig(paths.CLI)
+		if err != nil {
+			return 1, err
+		}
+		return 0, RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "skills", rest, stdin, stdout, stderr)
+	case "subagents":
+		if len(rest) > 0 && rest[0] == "propose" {
+			return 0, RunSubagentsProposeCLI(ctx, paths, rest[1:], stdout, stderr)
+		}
+		cli, err := LoadCLIConfig(paths.CLI)
+		if err != nil {
+			return 1, err
+		}
+		return 0, RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "subagents", rest, stdin, stdout, stderr)
 	case "artifacts":
 		return 0, runArtifactsCmd(ctx, paths, rest, stdin, stdout, stderr)
 	default:
@@ -569,6 +587,14 @@ func runInSession(ctx context.Context, paths Paths, mode runMode, afterSelfUpdat
 			}
 			instReturned := QueueNewInstructions(paths, cfg, pass.State, NowSecs())
 			for _, held := range instReturned.Held {
+				writeFmt(stderr, "problem: %s\n", held)
+			}
+			skillReturned := QueueNewSkills(paths, cfg, pass.State, NowSecs())
+			for _, held := range skillReturned.Held {
+				writeFmt(stderr, "problem: %s\n", held)
+			}
+			subagentReturned := QueueNewSubagents(paths, cfg, pass.State, NowSecs())
+			for _, held := range subagentReturned.Held {
 				writeFmt(stderr, "problem: %s\n", held)
 			}
 			flushed := FlushOutbox(ctx, paths.Outbox, cfg, defaultHubHTTP, &sess.backoff, time.Now())

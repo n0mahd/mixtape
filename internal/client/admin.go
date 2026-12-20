@@ -1286,93 +1286,651 @@ func (r *adminRunner) runArtifacts(ctx context.Context, a parsedAdminArgs, verb 
 	case "publish", "import":
 		return r.runArtifactsPublish(ctx, a)
 	case "", "list":
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/admin/artifacts", nil)
-		if err != nil {
-			return err
-		}
-		return r.printResp(a, v, "")
+		return r.runArtifactsList(ctx, a)
 	case "show":
-		slug, err := safeSeg(a.word(1), "artifact")
-		if err != nil {
-			return err
-		}
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/admin/artifacts/"+slug, nil)
-		if err != nil {
-			return err
-		}
-		return r.printResp(a, v, "")
+		return r.runArtifactsShow(ctx, a, false)
 	case "versions":
-		slug, err := safeSeg(a.word(1), "artifact")
-		if err != nil {
-			return err
-		}
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/admin/artifacts/"+slug+"/versions", nil)
-		if err != nil {
-			return err
-		}
-		return r.printResp(a, v, "")
+		return r.runArtifactsShow(ctx, a, true)
 	case "promote":
-		slug, err := safeSeg(a.word(1), "artifact")
+		slug, err := artifactSlugArg(a.word(1))
 		if err != nil {
 			return err
 		}
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/artifacts/"+slug+"/promote", map[string]any{"version": a.word(2)})
+		vNum, err := parseArtifactVersion(a.word(2))
 		if err != nil {
 			return err
 		}
-		return r.printResp(a, v, "Promoted "+slug+".")
+		return r.runArtifactsPromote(ctx, a, slug, vNum)
 	case "rollback":
-		slug, err := safeSeg(a.word(1), "artifact")
+		return r.runArtifactsRollback(ctx, a)
+	case "export":
+		return r.runArtifactsExport(ctx, a)
+	case "pull":
+		return r.runArtifactsPull(ctx, a)
+	case "comments":
+		return r.runArtifactsComments(ctx, a)
+	case "reply":
+		return r.runArtifactsReply(ctx, a)
+	case "share":
+		return r.runArtifactsShare(ctx, a)
+	case "shares":
+		return r.runArtifactsShares(ctx, a)
+	case "unshare":
+		slug, err := artifactSlugArg(a.word(1))
 		if err != nil {
 			return err
 		}
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/artifacts/"+slug+"/rollback", map[string]any{"version": a.word(2)})
+		id, err := safeSeg(a.word(2), "share")
 		if err != nil {
 			return err
 		}
-		return r.printResp(a, v, "Rolled back "+slug+".")
-	case "delete":
-		slug, err := safeSeg(a.word(1), "artifact")
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", fmt.Sprintf("/api/admin/artifacts/%s/shares/%s/revoke", slug, id), nil)
 		if err != nil {
 			return err
 		}
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "DELETE", "/api/admin/artifacts/"+slug, nil)
+		return r.printResp(a, v, fmt.Sprintf("Revoked share link %s of %s.", id, slug))
+	case "delete", "restore":
+		slug, err := artifactSlugArg(a.word(1))
 		if err != nil {
 			return err
 		}
-		return r.printResp(a, v, "Deleted "+slug+".")
-	case "restore":
-		slug, err := safeSeg(a.word(1), "artifact")
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", fmt.Sprintf("/api/admin/artifacts/%s/%s", slug, verb), nil)
 		if err != nil {
 			return err
 		}
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/artifacts/"+slug+"/restore", nil)
-		if err != nil {
-			return err
+		label := "Restored"
+		if verb == "delete" {
+			label = "Deleted"
 		}
-		return r.printResp(a, v, "Restored "+slug+".")
+		return r.printResp(a, v, fmt.Sprintf("%s %s.", label, slug))
 	case "visibility":
-		slug, err := safeSeg(a.word(1), "artifact")
+		slug, err := artifactSlugArg(a.word(1))
 		if err != nil {
 			return err
 		}
 		vis := a.word(2)
 		if vis != "private" && vis != "public" {
-			return errors.New("visibility must be private or public")
+			return fmt.Errorf("%q isn't private or public", vis)
 		}
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/artifacts/"+slug+"/visibility", map[string]any{"visibility": vis})
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", fmt.Sprintf("/api/admin/artifacts/%s/visibility", slug), map[string]any{"visibility": vis})
 		if err != nil {
 			return err
 		}
-		return r.printResp(a, v, "Updated visibility of "+slug+".")
+		return r.printResp(a, v, fmt.Sprintf("%s is now %s.", slug, vis))
 	case "domains":
+		return r.runArtifactsDomains(ctx, a)
+	default:
+		return fmt.Errorf("unknown command: mxtp artifacts %s\nusage:\n%s", verb, AdminUsage)
+	}
+}
+
+func artifactSlugArg(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("missing artifact (its slug)")
+	}
+	slug, err := artifacts.NewSiteSlug(raw)
+	if err != nil {
+		return "", fmt.Errorf("%q: %w", raw, err)
+	}
+	return slug.String(), nil
+}
+
+func parseArtifactVersion(raw string) (uint32, error) {
+	trimmed := strings.TrimPrefix(raw, "v")
+	n, err := strconv.ParseUint(trimmed, 10, 32)
+	if err != nil || n == 0 {
+		return 0, fmt.Errorf("%q isn't a version number", raw)
+	}
+	return uint32(n), nil
+}
+
+func artifactVersionFlag(a parsedAdminArgs) (uint32, bool, error) {
+	raw := a.values["--version"]
+	if raw == "" {
+		return 0, false, nil
+	}
+	n, err := parseArtifactVersion(raw)
+	if err != nil {
+		return 0, false, err
+	}
+	return n, true, nil
+}
+
+func (r *adminRunner) runArtifactsList(ctx context.Context, a parsedAdminArgs) error {
+	v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/artifacts/index", nil)
+	if err != nil {
+		return err
+	}
+	if a.isJSON() {
+		return writePrettyJSON(r.stdout, v)
+	}
+	items, okItems := v["artifacts"].([]any)
+	if !okItems || len(items) == 0 {
+		writeLine(r.stdout, "No artifacts yet. Publish one: mxtp artifacts publish <folder> --slug <name>")
+		return nil
+	}
+	slotStr := func(m map[string]any, key string) string {
+		if n, ok := jsonUint64(m[key]); ok {
+			return fmt.Sprintf("v%d", n)
+		}
+		return "-"
+	}
+	for _, it := range items {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		writeFmt(r.stdout, "%s  %s  live %s  preview %s  %s\n",
+			jsonStr(m["slug"]),
+			jsonStr(m["visibility"]),
+			slotStr(m, "live"),
+			slotStr(m, "preview"),
+			jsonStr(m["title"]),
+		)
+	}
+	return nil
+}
+
+func (r *adminRunner) runArtifactsShow(ctx context.Context, a parsedAdminArgs, versionsOnly bool) error {
+	slug, err := artifactSlugArg(a.word(1))
+	if err != nil {
+		return err
+	}
+	v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", fmt.Sprintf("/api/artifacts/%s", slug), nil)
+	if err != nil {
+		return err
+	}
+	if a.isJSON() {
+		return writePrettyJSON(r.stdout, v)
+	}
+	art, okArt := v["artifact"].(map[string]any)
+	if !versionsOnly && okArt && art != nil {
+		slotStr := func(key string) string {
+			if n, ok := jsonUint64(art[key]); ok {
+				return fmt.Sprintf("v%d", n)
+			}
+			return "none"
+		}
+		sharesCount, _ := jsonUint64(v["shares"])
+		writeFmt(r.stdout, "%s: %s\n", slug, jsonStr(art["title"]))
+		writeFmt(r.stdout, "Who sees it: %s; share links: %d\n", jsonStr(art["visibility"]), sharesCount)
+		writeFmt(r.stdout, "Live: %s  Preview: %s\n", slotStr("live"), slotStr("preview"))
+		writeFmt(r.stdout, "Page: %s/artifacts/%s\n", strings.TrimRight(r.hub, "/"), slug)
+	}
+	versions, okVer := v["versions"].([]any)
+	if !okVer {
+		return nil
+	}
+	for _, it := range versions {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		by := ""
+		switch bv := m["by"].(type) {
+		case string:
+			by = bv
+		case map[string]any:
+			if ag, okA := bv["agent"].(map[string]any); okA {
+				if mach, okM := ag["machine"].(string); okM && mach != "" {
+					by = "agent on " + mach
+				} else {
+					by = "agent"
+				}
+			}
+		}
+		verNum, _ := jsonUint64(m["version"])
+		fileCount, _ := jsonUint64(m["files"])
+		totalBytes, _ := jsonUint64(m["total_bytes"])
+		writeFmt(r.stdout, "v%d  %d files  %s  by %s  %s\n",
+			verNum, fileCount, formatArtifactSize(totalBytes), by, jsonStr(m["message"]))
+	}
+	return nil
+}
+
+func (r *adminRunner) runArtifactsPromote(ctx context.Context, a parsedAdminArgs, slug string, vNum uint32) error {
+	v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", fmt.Sprintf("/api/artifacts/%s/promote", slug), map[string]any{"version": vNum})
+	if err != nil {
+		return err
+	}
+	hub := strings.TrimRight(r.hub, "/")
+	return r.printResp(a, v, fmt.Sprintf("%s v%d is live: %s/a/%s/", slug, vNum, hub, slug))
+}
+
+func (r *adminRunner) runArtifactsRollback(ctx context.Context, a parsedAdminArgs) error {
+	slug, err := artifactSlugArg(a.word(1))
+	if err != nil {
+		return err
+	}
+	var to uint32
+	if raw := a.word(2); raw != "" {
+		vNum, pErr := parseArtifactVersion(raw)
+		if pErr != nil {
+			return pErr
+		}
+		to = vNum
+	} else {
+		v, gErr := r.http.AdminCall(ctx, r.hub, r.token, "GET", fmt.Sprintf("/api/artifacts/%s", slug), nil)
+		if gErr != nil {
+			return gErr
+		}
+		art, okArt := v["artifact"].(map[string]any)
+		if !okArt {
+			return fmt.Errorf("%s has no live version to roll back", slug)
+		}
+		live, hasLive := jsonUint64(art["live"])
+		if !hasLive {
+			return fmt.Errorf("%s has no live version to roll back", slug)
+		}
+		var best uint64
+		if versions, okVer := v["versions"].([]any); okVer {
+			for _, it := range versions {
+				m, ok := it.(map[string]any)
+				if !ok {
+					continue
+				}
+				if n, okN := jsonUint64(m["version"]); okN && n < live && n > best {
+					best = n
+				}
+			}
+		}
+		if best == 0 || best > uint64(^uint32(0)) {
+			return fmt.Errorf("%s has no version before v%d", slug, live)
+		}
+		to = uint32(best)
+	}
+	return r.runArtifactsPromote(ctx, a, slug, to)
+}
+
+func (r *adminRunner) runArtifactsExport(ctx context.Context, a parsedAdminArgs) error {
+	slug, err := artifactSlugArg(a.word(1))
+	if err != nil {
+		return err
+	}
+	vNum, hasV, err := artifactVersionFlag(a)
+	if err != nil {
+		return err
+	}
+	q := ""
+	outPath := a.values["--out"]
+	if hasV {
+		q = fmt.Sprintf("?v=%d", vNum)
+		if outPath == "" {
+			outPath = fmt.Sprintf("%s-v%d.zip", slug, vNum)
+		}
+	} else if outPath == "" {
+		outPath = slug + ".zip"
+	}
+	if _, statErr := os.Stat(outPath); statErr == nil {
+		return fmt.Errorf("%s is already there", outPath)
+	}
+	const maxDownload = int64(artifacts.MaxVersionBytes) + (8 << 20)
+	data, err := r.http.BytesCall(ctx, r.hub, r.token, "GET", fmt.Sprintf("/api/artifacts/%s/export.zip%s", slug, q), "", nil, maxDownload)
+	if err != nil {
+		return err
+	}
+	if wErr := os.WriteFile(outPath, data, 0o600); wErr != nil {
+		return fmt.Errorf("%s: %w", outPath, wErr)
+	}
+	writeFmt(r.stdout, "Saved %s (%s)\n", outPath, formatArtifactSize(uint64(len(data))))
+	return nil
+}
+
+func (r *adminRunner) runArtifactsPull(ctx context.Context, a parsedAdminArgs) error {
+	slug, err := artifactSlugArg(a.word(1))
+	if err != nil {
+		return err
+	}
+	vNum, hasV, err := artifactVersionFlag(a)
+	if err != nil {
+		return err
+	}
+	if !hasV {
+		s, gErr := r.http.AdminCall(ctx, r.hub, r.token, "GET", fmt.Sprintf("/api/artifacts/%s", slug), nil)
+		if gErr != nil {
+			return gErr
+		}
+		art, okArt := s["artifact"].(map[string]any)
+		if !okArt {
+			return fmt.Errorf("%s has no live or preview version", slug)
+		}
+		n, ok := jsonUint64(art["live"])
+		if !ok {
+			n, ok = jsonUint64(art["preview"])
+		}
+		if !ok || n == 0 || n > uint64(^uint32(0)) {
+			return fmt.Errorf("%s has no live or preview version", slug)
+		}
+		vNum = uint32(n)
+	}
+	dir := defaultOrValue(a.values["--out"], slug)
+	if entries, rErr := os.ReadDir(dir); rErr == nil && len(entries) > 0 {
+		return fmt.Errorf("%s is already there and not empty", dir)
+	}
+	manifestMap, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", fmt.Sprintf("/api/artifacts/%s/v/%d", slug, vNum), nil)
+	if err != nil {
+		return err
+	}
+	filesMap, ok := manifestMap["files"].(map[string]any)
+	if !ok {
+		return errors.New("the hub's manifest isn't valid")
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	if mkErr := os.MkdirAll(absDir, 0o750); mkErr != nil {
+		return fmt.Errorf("%s: %w", dir, mkErr)
+	}
+	count := 0
+	for k, rawEntry := range filesMap {
+		entry, okE := rawEntry.(map[string]any)
+		if !okE {
+			continue
+		}
+		rel := jsonStr(entry["path"])
+		if rel == "" {
+			rel = k
+		}
+		cleanRel := filepath.Clean(filepath.FromSlash(rel))
+		if filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("unsafe path in manifest: %q", rel)
+		}
+		blobHex := jsonStr(entry["blob"])
+		if len(blobHex) != 64 {
+			return fmt.Errorf("invalid blob hash for %s", rel)
+		}
+		data, bErr := r.http.BytesCall(ctx, r.hub, r.token, "GET", fmt.Sprintf("/api/artifacts/blob/%s", blobHex), "", nil, int64(artifacts.MaxFileBytes))
+		if bErr != nil {
+			return bErr
+		}
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != strings.ToLower(blobHex) {
+			return fmt.Errorf("%s came back with other bytes than its hash", rel)
+		}
+		dest := filepath.Join(absDir, cleanRel)
+		if mkErr := os.MkdirAll(filepath.Dir(dest), 0o750); mkErr != nil {
+			return fmt.Errorf("%s: %w", filepath.Dir(dest), mkErr)
+		}
+		if wErr := os.WriteFile(dest, data, 0o600); wErr != nil {
+			return fmt.Errorf("%s: %w", dest, wErr)
+		}
+		count++
+	}
+	writeFmt(r.stdout, "Pulled %s v%d into %s (%d files)\n", slug, vNum, dir, count)
+	return nil
+}
+
+func (r *adminRunner) runArtifactsComments(ctx context.Context, a parsedAdminArgs) error {
+	slug, err := artifactSlugArg(a.word(1))
+	if err != nil {
+		return err
+	}
+	vNum, hasV, err := artifactVersionFlag(a)
+	if err != nil {
+		return err
+	}
+	var q []string
+	if hasV {
+		q = append(q, fmt.Sprintf("version=%d", vNum))
+	}
+	if a.flags["--unresolved"] {
+		q = append(q, "unresolved=true")
+	}
+	path := fmt.Sprintf("/api/artifacts/%s/comments", slug)
+	if len(q) > 0 {
+		path += "?" + strings.Join(q, "&")
+	}
+	v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", path, nil)
+	if err != nil {
+		return err
+	}
+	if a.isJSON() {
+		return writePrettyJSON(r.stdout, v)
+	}
+	items, okItems := v["comments"].([]any)
+	if !okItems || len(items) == 0 {
+		writeLine(r.stdout, "No comments.")
+		return nil
+	}
+	for _, it := range items {
+		c, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		at := ""
+		if p := jsonStr(c["path"]); p != "" {
+			at = " on " + p
+		}
+		re := ""
+		if rt := jsonStr(c["reply_to"]); rt != "" {
+			re = " (reply to " + rt + ")"
+		}
+		resolved := ""
+		if b, okB := c["resolved"].(bool); okB && b {
+			resolved = " [resolved]"
+		}
+		verNum, _ := jsonUint64(c["version"])
+		writeFmt(r.stdout, "%s  v%d%s%s%s: %s\n", jsonStr(c["id"]), verNum, at, re, resolved, jsonStr(c["body"]))
+	}
+	return nil
+}
+
+func (r *adminRunner) runArtifactsReply(ctx context.Context, a parsedAdminArgs) error {
+	slug, err := artifactSlugArg(a.word(1))
+	if err != nil {
+		return err
+	}
+	id, err := safeSeg(a.word(2), "comment")
+	if err != nil {
+		return err
+	}
+	body := ""
+	if len(a.words) > 3 {
+		body = strings.Join(a.words[3:], " ")
+	}
+	resolve := a.flags["--resolve"]
+	if strings.TrimSpace(body) == "" && !resolve {
+		return errors.New("say the reply: mxtp artifacts reply <slug> <comment-id> <text>")
+	}
+	path := fmt.Sprintf("/api/artifacts/%s/comments", slug)
+	var last map[string]any
+	if strings.TrimSpace(body) != "" {
+		last, err = r.http.AdminCall(ctx, r.hub, r.token, "POST", path, map[string]any{
+			"reply_to": id,
+			"body":     body,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if resolve {
+		last, err = r.http.AdminCall(ctx, r.hub, r.token, "POST", path, map[string]any{
+			"resolve":  id,
+			"resolved": true,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if a.isJSON() {
+		return writePrettyJSON(r.stdout, last)
+	}
+	writeFmt(r.stdout, "Answered %s on %s.\n", id, slug)
+	return nil
+}
+
+func (r *adminRunner) runArtifactsShare(ctx context.Context, a parsedAdminArgs) error {
+	slug, err := artifactSlugArg(a.word(1))
+	if err != nil {
+		return err
+	}
+	vNum, hasV, err := artifactVersionFlag(a)
+	if err != nil {
+		return err
+	}
+	var password any
+	if a.flags["--password"] {
+		writeFmt(r.stderr, "Password for the link (not shown): ")
+		line, rErr := bufio.NewReader(r.stdin).ReadString('\n')
+		if rErr != nil && !errors.Is(rErr, io.EOF) {
+			return rErr
+		}
+		password = strings.TrimRight(line, "\r\n")
+	}
+	var verVal any
+	if hasV {
+		verVal = vNum
+	}
+	v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", fmt.Sprintf("/api/admin/artifacts/%s/shares", slug), map[string]any{
+		"label":    a.values["--label"],
+		"version":  verVal,
+		"expires":  defaultOrValue(a.values["--expires"], "never"),
+		"password": password,
+	})
+	if err != nil {
+		return err
+	}
+	shareID := ""
+	if shareObj, okS := v["share"].(map[string]any); okS {
+		shareID = jsonStr(shareObj["id"])
+	}
+	return r.printResp(a, v, fmt.Sprintf("Share link %s: %s", shareID, jsonStr(v["url"])))
+}
+
+func (r *adminRunner) runArtifactsShares(ctx context.Context, a parsedAdminArgs) error {
+	slug, err := artifactSlugArg(a.word(1))
+	if err != nil {
+		return err
+	}
+	v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", fmt.Sprintf("/api/admin/artifacts/%s/shares", slug), nil)
+	if err != nil {
+		return err
+	}
+	if a.isJSON() {
+		return writePrettyJSON(r.stdout, v)
+	}
+	items, okItems := v["shares"].([]any)
+	if !okItems || len(items) == 0 {
+		writeLine(r.stdout, "No share links.")
+		return nil
+	}
+	for _, it := range items {
+		s, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		state := "expired"
+		if b, okB := s["live"].(bool); okB && b {
+			state = "live"
+		} else if b, okB := s["revoked"].(bool); okB && b {
+			state = "revoked"
+		}
+		writeFmt(r.stdout, "%s  %s  %s\n", jsonStr(s["id"]), state, jsonStr(s["label"]))
+	}
+	return nil
+}
+
+func (r *adminRunner) runArtifactsDomains(ctx context.Context, a parsedAdminArgs) error {
+	verb := defaultOrValue(a.word(1), "list")
+	if verb == "list" {
 		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/admin/artifacts/domains", nil)
 		if err != nil {
 			return err
 		}
-		return r.printResp(a, v, "")
+		if a.isJSON() {
+			return writePrettyJSON(r.stdout, v)
+		}
+		items, okItems := v["domains"].([]any)
+		if !okItems || len(items) == 0 {
+			writeLine(r.stdout, "No domains.")
+			return nil
+		}
+		for _, it := range items {
+			d, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			writeFmt(r.stdout, "%s  %v\n", jsonStr(d["name"]), d["status"])
+		}
+		return nil
+	}
+	name := a.word(2)
+	if name == "" {
+		return fmt.Errorf("name the domain: mxtp artifacts domains %s <name>", verb)
+	}
+	target := a.values["--target"]
+	var path string
+	switch verb {
+	case "add":
+		path = "/api/admin/artifacts/domains"
+	case "check":
+		path = "/api/admin/artifacts/domains/check"
+	case "attach":
+		path = "/api/admin/artifacts/domains/attach"
+	case "remove":
+		path = "/api/admin/artifacts/domains/remove"
 	default:
-		return fmt.Errorf("unknown command: mxtp artifacts %s", verb)
+		return fmt.Errorf("unknown command: mxtp artifacts domains %s", verb)
+	}
+	v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", path, map[string]any{
+		"name":   name,
+		"target": target,
+	})
+	if err != nil {
+		return err
+	}
+	if a.isJSON() {
+		return writePrettyJSON(r.stdout, v)
+	}
+	switch verb {
+	case "add", "check":
+		writeFmt(r.stdout, "%s: %v\n", name, v["status"])
+		if records, okRec := v["records"].([]any); okRec {
+			for _, it := range records {
+				rec, ok := it.(map[string]any)
+				if !ok {
+					continue
+				}
+				writeFmt(r.stdout, "  %s %s %s\n", jsonStr(rec["type"]), jsonStr(rec["name"]), jsonStr(rec["value"]))
+			}
+		}
+	case "attach":
+		writeFmt(r.stdout, "%s now serves %s.\n", name, target)
+	default:
+		writeFmt(r.stdout, "Removed %s.\n", name)
+	}
+	return nil
+}
+
+func jsonStr(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+func jsonUint64(v any) (uint64, bool) {
+	switch n := v.(type) {
+	case float64:
+		if n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
+	case int:
+		if n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
+	case int64:
+		if n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
+	case uint64:
+		return n, true
+	default:
+		return 0, false
 	}
 }
 
