@@ -119,7 +119,7 @@ func readReturnLedgerStrict(paths Paths, path string) (map[string]struct{}, erro
 	return out, nil
 }
 
-func isOutsideSkillSameAsStore(knowledgeDir string, item store.OutsideSkill) bool {
+func isOutsideSkillSameAsStore(home, knowledgeDir string, item store.OutsideSkill) bool {
 	slug, err := kernel.NewSlug(item.Name)
 	if err != nil {
 		return false
@@ -129,11 +129,7 @@ func isOutsideSkillSameAsStore(knowledgeDir string, item store.OutsideSkill) boo
 	if err != nil {
 		return false
 	}
-	targetDir := item.Path
-	if item.Origin.Kind == store.OriginLinked && item.Origin.Target != "" {
-		targetDir = item.Origin.Target
-	}
-	localTree, err := store.ReadTree(targetDir)
+	localTree, err := store.ReadSkillTreeSafe(home, item, false)
 	if err != nil {
 		return false
 	}
@@ -248,7 +244,7 @@ func QueueNewSkills(paths Paths, cfg Config, state State, now uint64) SkillRetur
 		if item.Kept || item.Place.Kind == store.PlaceTool || item.Place.Kind == store.PlaceClaudePlugin || item.Place.Kind == store.PlaceCodexSystem {
 			continue
 		}
-		if isOutsideSkillSameAsStore(knowledge, item) {
+		if isOutsideSkillSameAsStore(paths.Home, knowledge, item) {
 			continue
 		}
 		prop, hold := ProposalForSkill(paths.Home, item, false)

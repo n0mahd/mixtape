@@ -1561,19 +1561,46 @@ func (r *adminRunner) runArtifactsExport(ctx context.Context, a parsedAdminArgs)
 	} else if outPath == "" {
 		outPath = slug + ".zip"
 	}
-	if _, statErr := os.Stat(outPath); statErr == nil {
+	if symErr := safefs.CheckNoSymlinksAlong(outPath); symErr != nil {
+		return fmt.Errorf("%s: %w", outPath, symErr)
+	}
+	if _, lstatErr := os.Lstat(outPath); lstatErr == nil {
 		return fmt.Errorf("%s is already there", outPath)
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return fmt.Errorf("%s: %w", outPath, lstatErr)
 	}
 	const maxDownload = int64(artifacts.MaxVersionBytes) + (8 << 20)
 	data, err := r.http.BytesCall(ctx, r.hub, r.token, "GET", fmt.Sprintf("/api/artifacts/%s/export.zip%s", slug, q), "", nil, maxDownload)
 	if err != nil {
 		return err
 	}
-	if wErr := os.WriteFile(outPath, data, 0o600); wErr != nil {
+	if symErr := safefs.CheckNoSymlinksAlong(outPath); symErr != nil {
+		return fmt.Errorf("%s: %w", outPath, symErr)
+	}
+	if _, lstatErr := os.Lstat(outPath); lstatErr == nil {
+		return fmt.Errorf("%s is already there", outPath)
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return fmt.Errorf("%s: %w", outPath, lstatErr)
+	}
+	if wErr := safefs.WriteAtomicPath(outPath, data, 0o600); wErr != nil {
 		return fmt.Errorf("%s: %w", outPath, wErr)
 	}
 	writeFmt(r.stdout, "Saved %s (%s)\n", outPath, formatArtifactSize(uint64(len(data))))
 	return nil
+}
+
+func isValidLowerHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
 }
 
 func (r *adminRunner) runArtifactsPull(ctx context.Context, a parsedAdminArgs) error {
@@ -1584,6 +1611,29 @@ func (r *adminRunner) runArtifactsPull(ctx context.Context, a parsedAdminArgs) e
 	vNum, hasV, err := artifactVersionFlag(a)
 	if err != nil {
 		return err
+	}
+	dir := defaultOrValue(a.values["--out"], slug)
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	if symErr := safefs.CheckNoSymlinksAlong(absDir); symErr != nil {
+		return fmt.Errorf("%s: %w", dir, symErr)
+	}
+	if info, lstatErr := os.Lstat(absDir); lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s: %w", dir, safefs.ErrSymlink)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%s is already there and is not a directory", dir)
+		}
+		if entries, rErr := os.ReadDir(absDir); rErr != nil {
+			return fmt.Errorf("%s: %w", dir, rErr)
+		} else if len(entries) > 0 {
+			return fmt.Errorf("%s is already there and not empty", dir)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return fmt.Errorf("%s: %w", dir, lstatErr)
 	}
 	if !hasV {
 		s, gErr := r.http.AdminCall(ctx, r.hub, r.token, "GET", fmt.Sprintf("/api/artifacts/%s", slug), nil)
@@ -1603,10 +1653,6 @@ func (r *adminRunner) runArtifactsPull(ctx context.Context, a parsedAdminArgs) e
 		}
 		vNum = uint32(n)
 	}
-	dir := defaultOrValue(a.values["--out"], slug)
-	if entries, rErr := os.ReadDir(dir); rErr == nil && len(entries) > 0 {
-		return fmt.Errorf("%s is already there and not empty", dir)
-	}
 	manifestMap, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", fmt.Sprintf("/api/artifacts/%s/v/%d", slug, vNum), nil)
 	if err != nil {
 		return err
@@ -1615,14 +1661,20 @@ func (r *adminRunner) runArtifactsPull(ctx context.Context, a parsedAdminArgs) e
 	if !ok {
 		return errors.New("the hub's manifest isn't valid")
 	}
-	absDir, err := filepath.Abs(dir)
-	if err != nil {
-		return err
+	if len(filesMap) > artifacts.MaxFilesPerVersion {
+		return fmt.Errorf("manifest has %d files; a version holds at most %d", len(filesMap), artifacts.MaxFilesPerVersion)
 	}
-	if mkErr := os.MkdirAll(absDir, 0o750); mkErr != nil {
-		return fmt.Errorf("%s: %w", dir, mkErr)
+	if declaredTotal, hasTotal := jsonUint64(manifestMap["total_bytes"]); hasTotal && declaredTotal > artifacts.MaxVersionBytes {
+		return fmt.Errorf("manifest declares %s; a version holds at most %s", formatArtifactSize(declaredTotal), formatArtifactSize(artifacts.MaxVersionBytes))
 	}
-	count := 0
+
+	type pullEntry struct {
+		rel      string
+		cleanRel string
+		blobHex  string
+	}
+	plan := make([]pullEntry, 0, len(filesMap))
+	var declaredBytes uint64
 	for k, rawEntry := range filesMap {
 		entry, okE := rawEntry.(map[string]any)
 		if !okE {
@@ -1632,27 +1684,82 @@ func (r *adminRunner) runArtifactsPull(ctx context.Context, a parsedAdminArgs) e
 		if rel == "" {
 			rel = k
 		}
+		if rel == "" || strings.ContainsRune(rel, 0) || strings.HasPrefix(rel, "/") {
+			return fmt.Errorf("unsafe path in manifest: %q", rel)
+		}
 		cleanRel := filepath.Clean(filepath.FromSlash(rel))
-		if filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+		if filepath.IsAbs(cleanRel) || cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("unsafe path in manifest: %q", rel)
 		}
 		blobHex := jsonStr(entry["blob"])
-		if len(blobHex) != 64 {
+		if !isValidLowerHexSHA256(blobHex) {
 			return fmt.Errorf("invalid blob hash for %s", rel)
 		}
-		data, bErr := r.http.BytesCall(ctx, r.hub, r.token, "GET", fmt.Sprintf("/api/artifacts/blob/%s", blobHex), "", nil, int64(artifacts.MaxFileBytes))
+		if sz, hasSz := jsonUint64(entry["size"]); hasSz {
+			if sz > artifacts.MaxVersionBytes-declaredBytes {
+				return fmt.Errorf("manifest exceeds maximum version size of %s", formatArtifactSize(artifacts.MaxVersionBytes))
+			}
+			declaredBytes += sz
+		}
+		plan = append(plan, pullEntry{
+			rel:      rel,
+			cleanRel: cleanRel,
+			blobHex:  blobHex,
+		})
+	}
+	if symErr := safefs.CheckNoSymlinksAlong(absDir); symErr != nil {
+		return fmt.Errorf("%s: %w", dir, symErr)
+	}
+	if info, lstatErr := os.Lstat(absDir); lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s: %w", dir, safefs.ErrSymlink)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return fmt.Errorf("%s: %w", dir, lstatErr)
+	}
+	if mkErr := os.MkdirAll(absDir, 0o750); mkErr != nil {
+		return fmt.Errorf("%s: %w", dir, mkErr)
+	}
+	const (
+		maxPullBytes     = int64(artifacts.MaxVersionBytes)
+		maxPullFileBytes = int64(artifacts.MaxFileBytes)
+	)
+	var totalBytes int64
+	count := 0
+	for _, item := range plan {
+		remaining := maxPullBytes - totalBytes
+		limit := min(maxPullFileBytes, remaining)
+		data, bErr := r.http.BytesCall(ctx, r.hub, r.token, "GET", fmt.Sprintf("/api/artifacts/blob/%s", item.blobHex), "", nil, limit)
 		if bErr != nil {
 			return bErr
 		}
+		if int64(len(data)) > maxPullBytes-totalBytes {
+			return fmt.Errorf("artifact exceeds maximum version size of %s", formatArtifactSize(artifacts.MaxVersionBytes))
+		}
+		totalBytes += int64(len(data))
 		sum := sha256.Sum256(data)
-		if hex.EncodeToString(sum[:]) != strings.ToLower(blobHex) {
-			return fmt.Errorf("%s came back with other bytes than its hash", rel)
+		if hex.EncodeToString(sum[:]) != item.blobHex {
+			return fmt.Errorf("%s came back with other bytes than its hash", item.rel)
 		}
-		dest := filepath.Join(absDir, cleanRel)
-		if mkErr := os.MkdirAll(filepath.Dir(dest), 0o750); mkErr != nil {
-			return fmt.Errorf("%s: %w", filepath.Dir(dest), mkErr)
+		dest := filepath.Join(absDir, item.cleanRel)
+		parentDir := filepath.Dir(dest)
+		if symErr := safefs.CheckNoSymlinksAlong(parentDir); symErr != nil {
+			return fmt.Errorf("%s: %w", parentDir, symErr)
 		}
-		if wErr := os.WriteFile(dest, data, 0o600); wErr != nil {
+		if mkErr := os.MkdirAll(parentDir, 0o750); mkErr != nil {
+			return fmt.Errorf("%s: %w", parentDir, mkErr)
+		}
+		if symErr := safefs.CheckNoSymlinksAlong(dest); symErr != nil {
+			return fmt.Errorf("%s: %w", dest, symErr)
+		}
+		if info, lstatErr := os.Lstat(dest); lstatErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%s: %w", dest, safefs.ErrSymlink)
+			}
+		} else if !errors.Is(lstatErr, os.ErrNotExist) {
+			return fmt.Errorf("%s: %w", dest, lstatErr)
+		}
+		if wErr := safefs.WriteAtomicPath(dest, data, 0o600); wErr != nil {
 			return fmt.Errorf("%s: %w", dest, wErr)
 		}
 		count++

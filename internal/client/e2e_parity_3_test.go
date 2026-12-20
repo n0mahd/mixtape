@@ -3,14 +3,19 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/store"
@@ -573,4 +578,285 @@ func TestHooksAndMCPReport(t *testing.T) {
 	if !foundMCP {
 		t.Fatalf("expected remote-local MCP in %+v", claudeRep.MCPOutside)
 	}
+}
+
+func TestArtifactsPullAndExportSecurityRegressions(t *testing.T) {
+	hc := NewHubHTTPClient()
+	tok := NewSecretString("tok")
+
+	t.Run("runArtifactsPull refuses symlinked --out directory", func(t *testing.T) {
+		tmp := t.TempDir()
+		realTarget := filepath.Join(tmp, "outside")
+		if err := os.MkdirAll(realTarget, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		linkOut := filepath.Join(tmp, "out-link")
+		if err := os.Symlink(realTarget, linkOut); err != nil {
+			t.Fatal(err)
+		}
+
+		var httpHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			httpHits.Add(1)
+			http.NotFound(w, nil)
+		}))
+		defer srv.Close()
+
+		var out, errBuf bytes.Buffer
+		err := RunAdminNoun(context.Background(), hc, srv.URL, tok, "artifacts",
+			[]string{"pull", "demo", "--version", "1", "--out", linkOut}, strings.NewReader(""), &out, &errBuf)
+		if err == nil {
+			t.Fatal("expected error for symlinked --out directory, got nil")
+		}
+		if httpHits.Load() != 0 {
+			t.Fatalf("expected 0 HTTP requests for symlinked --out, got %d", httpHits.Load())
+		}
+	})
+
+	t.Run("runArtifactsExport refuses dangling symlink --out", func(t *testing.T) {
+		tmp := t.TempDir()
+		danglingTarget := filepath.Join(tmp, "nonexistent-target.zip")
+		danglingLink := filepath.Join(tmp, "export-link.zip")
+		if err := os.Symlink(danglingTarget, danglingLink); err != nil {
+			t.Fatal(err)
+		}
+
+		var httpHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			httpHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			if _, wErr := w.Write([]byte("PK\x03\x04fakezip")); wErr != nil {
+				t.Errorf("write: %v", wErr)
+			}
+		}))
+		defer srv.Close()
+
+		var out, errBuf bytes.Buffer
+		err := RunAdminNoun(context.Background(), hc, srv.URL, tok, "artifacts",
+			[]string{"export", "demo", "--out", danglingLink}, strings.NewReader(""), &out, &errBuf)
+		if err == nil {
+			t.Fatal("expected error for dangling symlink --out, got nil")
+		}
+		if httpHits.Load() != 0 {
+			t.Fatalf("expected 0 HTTP requests for dangling symlink --out, got %d", httpHits.Load())
+		}
+		if _, statErr := os.Lstat(danglingTarget); !os.IsNotExist(statErr) {
+			t.Fatalf("expected dangling symlink target not to be created, err=%v", statErr)
+		}
+	})
+
+	t.Run("runArtifactsPull refuses dot manifest path", func(t *testing.T) {
+		tmp := t.TempDir()
+		outDir := filepath.Join(tmp, "pulled")
+		validHex := strings.Repeat("a", 64)
+		var blobHits atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/artifacts/demo/v/1" {
+				w.Header().Set("Content-Type", "application/json")
+				if _, wErr := fmt.Fprintf(w, `{"files":{".":{"path":".","blob":%q}}}`, validHex); wErr != nil {
+					t.Errorf("write: %v", wErr)
+				}
+				return
+			}
+			blobHits.Add(1)
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		var out, errBuf bytes.Buffer
+		err := RunAdminNoun(context.Background(), hc, srv.URL, tok, "artifacts",
+			[]string{"pull", "demo", "--version", "1", "--out", outDir}, strings.NewReader(""), &out, &errBuf)
+		if err == nil || !strings.Contains(err.Error(), "unsafe path") {
+			t.Fatalf("expected unsafe path error for '.' manifest entry, got %v", err)
+		}
+		if blobHits.Load() != 0 {
+			t.Fatalf("expected 0 blob HTTP requests for '.' manifest path, got %d", blobHits.Load())
+		}
+	})
+
+	t.Run("runArtifactsPull refuses 64-byte non-hex blobHex before any blob HTTP call", func(t *testing.T) {
+		badHashes := []string{
+			"../admin/secrets?x=" + strings.Repeat("a", 64-len("../admin/secrets?x=")),
+			strings.Repeat("A", 64), // uppercase hex must be rejected
+			strings.Repeat("g", 64), // non-hex ASCII
+		}
+		for _, badHex := range badHashes {
+			if len(badHex) != 64 {
+				t.Fatalf("test setup: expected 64-byte string, got %d", len(badHex))
+			}
+			tmp := t.TempDir()
+			outDir := filepath.Join(tmp, "pulled")
+			var blobHits atomic.Int32
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/artifacts/demo/v/1" {
+					w.Header().Set("Content-Type", "application/json")
+					if _, wErr := fmt.Fprintf(w, `{"files":{"index.html":{"path":"index.html","blob":%q}}}`, badHex); wErr != nil {
+						t.Errorf("write: %v", wErr)
+					}
+					return
+				}
+				blobHits.Add(1)
+				http.NotFound(w, r)
+			}))
+
+			var out, errBuf bytes.Buffer
+			err := RunAdminNoun(context.Background(), hc, srv.URL, tok, "artifacts",
+				[]string{"pull", "demo", "--version", "1", "--out", outDir}, strings.NewReader(""), &out, &errBuf)
+			srv.Close()
+
+			if err == nil || !strings.Contains(err.Error(), "invalid blob hash") {
+				t.Fatalf("blobHex=%q: expected invalid blob hash error, got %v", badHex, err)
+			}
+			if blobHits.Load() != 0 {
+				t.Fatalf("blobHex=%q: expected 0 blob HTTP calls, got %d", badHex, blobHits.Load())
+			}
+		}
+	})
+
+	t.Run("runArtifactsPull refuses file count exceeding MaxFilesPerVersion", func(t *testing.T) {
+		tmp := t.TempDir()
+		outDir := filepath.Join(tmp, "pulled")
+		validHex := strings.Repeat("b", 64)
+		var blobHits atomic.Int32
+
+		files := make(map[string]map[string]any, artifacts.MaxFilesPerVersion+1)
+		for i := range artifacts.MaxFilesPerVersion + 1 {
+			name := fmt.Sprintf("f%05d.txt", i)
+			files[name] = map[string]any{"path": name, "blob": validHex}
+		}
+		manifestBody, mErr := json.Marshal(map[string]any{"files": files})
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/artifacts/demo/v/1" {
+				w.Header().Set("Content-Type", "application/json")
+				if _, wErr := w.Write(manifestBody); wErr != nil {
+					t.Errorf("write: %v", wErr)
+				}
+				return
+			}
+			blobHits.Add(1)
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		var out, errBuf bytes.Buffer
+		err := RunAdminNoun(context.Background(), hc, srv.URL, tok, "artifacts",
+			[]string{"pull", "demo", "--version", "1", "--out", outDir}, strings.NewReader(""), &out, &errBuf)
+		if err == nil || !strings.Contains(err.Error(), "at most") {
+			t.Fatalf("expected file count cap error, got %v", err)
+		}
+		if blobHits.Load() != 0 {
+			t.Fatalf("expected 0 blob HTTP calls when file count exceeds cap, got %d", blobHits.Load())
+		}
+	})
+
+	t.Run("runArtifactsPull refuses aggregate byte count exceeding MaxVersionBytes", func(t *testing.T) {
+		// 5 files x 25 MiB = 125 MiB > 100 MiB MaxVersionBytes, with no declared sizes in manifest.
+		chunk := bytes.Repeat([]byte("z"), int(artifacts.MaxFileBytes))
+		sum := sha256.Sum256(chunk)
+		chunkHex := hex.EncodeToString(sum[:])
+
+		tmp := t.TempDir()
+		outDir := filepath.Join(tmp, "pulled")
+		var blobHits atomic.Int32
+
+		files := map[string]map[string]any{
+			"p1.bin": {"path": "p1.bin", "blob": chunkHex},
+			"p2.bin": {"path": "p2.bin", "blob": chunkHex},
+			"p3.bin": {"path": "p3.bin", "blob": chunkHex},
+			"p4.bin": {"path": "p4.bin", "blob": chunkHex},
+			"p5.bin": {"path": "p5.bin", "blob": chunkHex},
+		}
+		manifestBody, mErr := json.Marshal(map[string]any{"files": files})
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/artifacts/demo/v/1":
+				w.Header().Set("Content-Type", "application/json")
+				if _, wErr := w.Write(manifestBody); wErr != nil {
+					t.Errorf("write: %v", wErr)
+				}
+			case "/api/artifacts/blob/" + chunkHex:
+				blobHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				if _, wErr := w.Write(chunk); wErr != nil {
+					_ = wErr // client intentionally closes early on the 5th blob when limit=0
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		var out, errBuf bytes.Buffer
+		err := RunAdminNoun(context.Background(), hc, srv.URL, tok, "artifacts",
+			[]string{"pull", "demo", "--version", "1", "--out", outDir}, strings.NewReader(""), &out, &errBuf)
+		if err == nil || (!strings.Contains(err.Error(), "more than") && !strings.Contains(err.Error(), "maximum version size")) {
+			t.Fatalf("expected byte limit error when aggregate downloaded bytes exceed MaxVersionBytes, got %v", err)
+		}
+		if blobHits.Load() != 5 {
+			t.Fatalf("expected 5 blob hits (4x25MiB + 5th aborted on byte 1), got %d", blobHits.Load())
+		}
+	})
+
+	t.Run("runArtifactsPull and runArtifactsExport happy path atomic writes", func(t *testing.T) {
+		body := []byte("<h1>hello</h1>")
+		sum := sha256.Sum256(body)
+		bodyHex := hex.EncodeToString(sum[:])
+		zipBytes := []byte("PK\x03\x04testzip")
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/artifacts/demo/v/1":
+				w.Header().Set("Content-Type", "application/json")
+				if _, wErr := fmt.Fprintf(w, `{"files":{"sub/index.html":{"path":"sub/index.html","blob":%q,"size":%d}}}`, bodyHex, len(body)); wErr != nil {
+					t.Errorf("write: %v", wErr)
+				}
+			case "/api/artifacts/blob/" + bodyHex:
+				w.WriteHeader(http.StatusOK)
+				if _, wErr := w.Write(body); wErr != nil {
+					t.Errorf("write: %v", wErr)
+				}
+			case "/api/artifacts/demo/export.zip":
+				w.WriteHeader(http.StatusOK)
+				if _, wErr := w.Write(zipBytes); wErr != nil {
+					t.Errorf("write: %v", wErr)
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		tmp := t.TempDir()
+		pullDir := filepath.Join(tmp, "pulled")
+		var out, errBuf bytes.Buffer
+		if err := RunAdminNoun(context.Background(), hc, srv.URL, tok, "artifacts",
+			[]string{"pull", "demo", "--version", "1", "--out", pullDir}, strings.NewReader(""), &out, &errBuf); err != nil {
+			t.Fatalf("artifacts pull happy path: %v", err)
+		}
+		got, rErr := os.ReadFile(filepath.Join(pullDir, "sub", "index.html")) //nolint:gosec // test path inside TempDir
+		if rErr != nil || !bytes.Equal(got, body) {
+			t.Fatalf("pulled file mismatch: got=%q err=%v", got, rErr)
+		}
+
+		exportPath := filepath.Join(tmp, "demo.zip")
+		out.Reset()
+		if err := RunAdminNoun(context.Background(), hc, srv.URL, tok, "artifacts",
+			[]string{"export", "demo", "--out", exportPath}, strings.NewReader(""), &out, &errBuf); err != nil {
+			t.Fatalf("artifacts export happy path: %v", err)
+		}
+		gotZip, zErr := os.ReadFile(exportPath) //nolint:gosec // test path inside TempDir
+		if zErr != nil || !bytes.Equal(gotZip, zipBytes) {
+			t.Fatalf("exported zip mismatch: got=%q err=%v", gotZip, zErr)
+		}
+	})
 }
