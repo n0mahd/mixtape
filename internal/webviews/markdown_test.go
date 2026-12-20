@@ -223,3 +223,217 @@ func TestMarkdownSanitizer(t *testing.T) {
 		}
 	})
 }
+
+func TestRenderBoardMarkdown(t *testing.T) {
+	t.Parallel()
+
+	t.Run("strips XSS, external images, active tags, handlers, inline styles, and unsafe URIs", func(t *testing.T) {
+		t.Parallel()
+		src := strings.Join([]string{
+			"## Summary",
+			"",
+			"![tracking pixel](https://evil.example/pixel.png)",
+			`<img src="https://evil.example/img.png" alt="tracker" onerror="alert(1)">`,
+			`<script>alert("xss")</script>`,
+			`<iframe src="https://evil.example/frame"></iframe>`,
+			`<svg onload="alert(2)"><circle r="10"/></svg>`,
+			`<style>body{display:none}</style>`,
+			`<form action="https://evil.example/steal"><input name="pw"><button>Go</button></form>`,
+			`<object data="https://evil.example/obj"></object>`,
+			`<embed src="https://evil.example/emb">`,
+			`<p style="color:red" onclick="alert(3)">Safe text here</p>`,
+			`<a href="javascript:alert(7)">raw-js</a>`,
+			`<a href="data:text/html,hi">raw-data</a>`,
+			`<a href="vbscript:msgbox(8)">raw-vb</a>`,
+			`<a href="/auth/signout">raw-rel</a>`,
+			"",
+			`[js](javascript:alert(4))`,
+			`[data](data:text/html;base64,PHNjcmlwdD4=)`,
+			`[vb](vbscript:msgbox(6))`,
+			`[rel](/auth/signout)`,
+		}, "\n")
+
+		got := string(RenderBoardMarkdown(src))
+		if !strings.Contains(got, "<h2>Summary</h2>") {
+			t.Fatalf("expected heading preserved, got:\n%s", got)
+		}
+		if !strings.Contains(got, "Safe text here") {
+			t.Fatalf("expected safe paragraph text preserved, got:\n%s", got)
+		}
+
+		forbidden := []string{
+			"<img",
+			"evil.example/pixel.png",
+			"evil.example/img.png",
+			"<script",
+			"<iframe",
+			"<svg",
+			"<style",
+			"<form",
+			"<input",
+			"<object",
+			"<embed",
+			"onerror",
+			"onload",
+			"onclick",
+			`style="`,
+			"javascript:",
+			"data:text/html",
+			"vbscript:",
+			`/auth/signout`,
+			`alert("xss")`,
+			"display:none",
+		}
+		lower := strings.ToLower(got)
+		for _, bad := range forbidden {
+			if strings.Contains(lower, strings.ToLower(bad)) {
+				t.Errorf("RenderBoardMarkdown leaked forbidden substring %q:\n%s", bad, got)
+			}
+		}
+	})
+
+	t.Run("preserves semantic reading elements and enforces target=_blank rel=noopener noreferrer", func(t *testing.T) {
+		t.Parallel()
+		src := strings.Join([]string{
+			"# H1",
+			"### H3",
+			"",
+			"Paragraph with **bold**, *italic*, ~~strike~~, `code`, <kbd>⌘↵</kbd>, H<sub>2</sub>O, x<sup>2</sup>.",
+			"",
+			"> Quoted recommendation",
+			"",
+			"- bullet one",
+			"- bullet two",
+			"",
+			"1. step one",
+			"2. step two",
+			"",
+			"```go",
+			"fmt.Println(\"ok\")",
+			"```",
+			"",
+			"| Metric | Value |",
+			"| --- | --- |",
+			"| p99 | 14ms |",
+			"",
+			"<details><summary>More</summary><p>Detail line</p></details>",
+			"",
+			"Links: [HTTPS](https://example.com/pr/1), [HTTP](http://example.org/info), [Mail](mailto:dev@example.com)",
+		}, "\n")
+
+		got := string(RenderBoardMarkdown(src))
+		wantParts := []string{
+			"<h1>H1</h1>",
+			"<h3>H3</h3>",
+			"<strong>bold</strong>",
+			"<em>italic</em>",
+			"<del>strike</del>",
+			"<code>code</code>",
+			"<kbd>⌘↵</kbd>",
+			"<sub>2</sub>",
+			"<sup>2</sup>",
+			"<blockquote>",
+			"<ul>",
+			"<ol>",
+			"<pre><code>",
+			`<div class="board-md-table-wrap"><table>`,
+			"<thead>",
+			"<tbody>",
+			"<th>Metric</th>",
+			"<td>14ms</td>",
+			"</table></div>",
+			"<details><summary>More</summary>",
+			`<a href="https://example.com/pr/1" target="_blank" rel="noopener noreferrer">HTTPS</a>`,
+			`<a href="http://example.org/info" target="_blank" rel="noopener noreferrer">HTTP</a>`,
+			`<a href="mailto:dev@example.com" target="_blank" rel="noopener noreferrer">Mail</a>`,
+		}
+		for _, want := range wantParts {
+			if !strings.Contains(got, want) {
+				t.Errorf("RenderBoardMarkdown missing %q in:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("empty or whitespace input returns empty HTML", func(t *testing.T) {
+		t.Parallel()
+		if got := RenderBoardMarkdown("   \n\t  "); got != "" {
+			t.Fatalf("expected empty HTML, got %q", got)
+		}
+	})
+
+	t.Run("stays linear time on hostile repeated links and brackets", func(t *testing.T) {
+		t.Parallel()
+		hostile := strings.Repeat("[x](https://example.com) ", 5_000) + strings.Repeat("[[", 50_000)
+		start := time.Now()
+		got := string(RenderBoardMarkdown(hostile))
+		if !strings.Contains(got, `target="_blank" rel="noopener noreferrer"`) {
+			t.Fatalf("expected rendered links in hostile input")
+		}
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
+			t.Fatalf("RenderBoardMarkdown took too long on hostile input: %v", elapsed)
+		}
+	})
+}
+
+func TestWrapBoardTables(t *testing.T) {
+	t.Parallel()
+
+	t.Run("normal markdown table wrapped in .board-md-table-wrap", func(t *testing.T) {
+		t.Parallel()
+		src := "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |"
+		got := string(RenderBoardMarkdown(src))
+		wantOpen := `<div class="board-md-table-wrap"><table>`
+		wantClose := `</table></div>`
+		if strings.Count(got, wantOpen) != 1 {
+			t.Fatalf("expected 1 %q, got:\n%s", wantOpen, got)
+		}
+		if strings.Count(got, wantClose) != 1 {
+			t.Fatalf("expected 1 %q, got:\n%s", wantClose, got)
+		}
+	})
+
+	t.Run("extra stray closing tags are dropped with balanced wrapper divs", func(t *testing.T) {
+		t.Parallel()
+		got := wrapBoardTables("<table></table></table>")
+		want := `<div class="board-md-table-wrap"><table></table></div>`
+		if got != want {
+			t.Fatalf("wrapBoardTables stray close mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+		if strings.Count(got, `<div class="board-md-table-wrap">`) != strings.Count(got, "</div>") {
+			t.Fatalf("unbalanced wrapper divs in %q", got)
+		}
+	})
+
+	t.Run("unclosed table is balanced at EOF", func(t *testing.T) {
+		t.Parallel()
+		got := wrapBoardTables("<table><tr><td>x")
+		want := `<div class="board-md-table-wrap"><table><tr><td>x</table></div>`
+		if got != want {
+			t.Fatalf("wrapBoardTables unclosed mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+		if strings.Count(got, `<div class="board-md-table-wrap">`) != strings.Count(got, "</div>") {
+			t.Fatalf("unbalanced wrapper divs in %q", got)
+		}
+	})
+
+	t.Run("nested tables wrap only the outer table with zero wrapper div inside table", func(t *testing.T) {
+		t.Parallel()
+		got := wrapBoardTables("<table><tr><td><table><tr><td>inner</td></tr></table></td></tr></table>")
+		want := `<div class="board-md-table-wrap"><table><tr><td><table><tr><td>inner</td></tr></table></td></tr></table></div>`
+		if got != want {
+			t.Fatalf("wrapBoardTables nested mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+		if strings.Count(got, `<div class="board-md-table-wrap">`) != 1 || strings.Count(got, "</div>") != 1 {
+			t.Fatalf("expected exactly one outer wrapper div, got %q", got)
+		}
+	})
+
+	t.Run("matches case-insensitively and ignores non-table tags like <tablet>", func(t *testing.T) {
+		t.Parallel()
+		got := wrapBoardTables(`<tablet>x</tablet><TABLE border="1"><tr><td>a</td></tr></TABLE></TABLE>`)
+		want := `<tablet>x</tablet><div class="board-md-table-wrap"><TABLE border="1"><tr><td>a</td></tr></TABLE></div>`
+		if got != want {
+			t.Fatalf("wrapBoardTables case/boundary mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+	})
+}

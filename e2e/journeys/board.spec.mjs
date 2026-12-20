@@ -1,9 +1,13 @@
-// Live Work Board (/board & / Needs-you banner):
-// Exercises calm state, multi-machine paired report ingest + sandboxed html_render preview
-// upload, / Needs-you banner & nav badge, stacked Needs you deck (< > & Show all),
-// full-size sandboxed Lightbox, read-only remote-actions hint vs opted-in inline reply
-// queueing, Merged — awaiting deploy (Merged != Done) vs collapsible Done (recent),
-// and captures 4 real visual proof PNGs (Desktop/Phone × Light/Dark) with zero overflow.
+// Live Work Board (/board & / Needs-you banner — Full-Page Thread Reader & Reply Deck):
+// Exercises calm state, multi-machine paired report + preview + content-addressed thread
+// context upload (with XSS/external-img stripping), / Needs-you banner & nav badge,
+// Full-Page Reader card (collapsible Earlier in thread, sanitized Markdown, inline sandboxed
+// html_render iframe + Expand Lightbox, vertical body scroll with pinned reply dock),
+// Send -> auto-advance to All clear, Running tab (Merged != Done + opening a live thread's
+// full-page reader sheet), Done tab (Done recent, Recent replies, Machines), read-only
+// consent & local-only approval gates, zero innerHTML in board.js, live /ui/events SSE
+// in-place patching (0 iframe reloads, draft & focus preservation), zero overflow & zero
+// top-strip overlap at 1280px, 728px, and 390px, plus Light & Dark visual proof PNGs.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -23,15 +27,15 @@ const SAMPLE_HTML_PREVIEW = `<!doctype html>
 <meta charset="utf-8">
 <style>
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 14px 16px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #141318; color: #EDEAE4; }
-  .grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 14px; align-items: center; }
-  .label { font-size: 11px; color: #A29DAA; display: flex; justify-content: space-between; margin-bottom: 8px; }
+  body { margin: 0; padding: 16px 18px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #141318; color: #EDEAE4; }
+  .grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; align-items: center; }
+  .label { font-size: 12px; color: #A29DAA; display: flex; justify-content: space-between; margin-bottom: 10px; }
   .ok { color: #6CDCA0; font-weight: 700; }
-  .bars { display: flex; align-items: flex-end; gap: 6px; height: 92px; padding-top: 8px; }
+  .bars { display: flex; align-items: flex-end; gap: 7px; height: 140px; padding-top: 8px; }
   .bar { flex: 1; border-radius: 4px 4px 1px 1px; }
   .old { background: #FFB800; opacity: 0.72; }
   .new { background: #3DBE7A; }
-  .stats { display: flex; flex-direction: column; gap: 8px; border-left: 1px solid #2B2930; padding-left: 14px; font-size: 12px; }
+  .stats { display: flex; flex-direction: column; gap: 10px; border-left: 1px solid #2B2930; padding-left: 16px; font-size: 13px; }
   .stat { display: flex; justify-content: space-between; }
   .k { color: #A29DAA; }
   .v { font-family: ui-monospace, Menlo, monospace; font-weight: 700; }
@@ -80,30 +84,165 @@ async function pairMachine(owner, world, name) {
   return { machine: m, token: readClientToken(m.home) };
 }
 
-test("Live Work Board: calm state, multi-machine sync, sandboxed preview & lightbox, replies, Merged != Done, and visual proof", async ({
+async function assertTopStripNoOverlap(page, label) {
+  const overlaps = await page.evaluate(() => {
+    const strip = document.querySelector(".board-top-strip");
+    if (!strip) return ["missing .board-top-strip"];
+    const els = Array.from(
+      strip.querySelectorAll(".board-seg-well, .board-filter-select, .board-queue-nav > button"),
+    ).filter((el) => {
+      const style = window.getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    const issues = [];
+    const stripRect = strip.getBoundingClientRect();
+    for (let i = 0; i < els.length; i++) {
+      const a = els[i].getBoundingClientRect();
+      if (a.right > stripRect.right + 2 || a.left < stripRect.left - 2) {
+        issues.push(`control ${i} (${els[i].className}) overflows top strip`);
+      }
+      for (let j = i + 1; j < els.length; j++) {
+        const b = els[j].getBoundingClientRect();
+        const xOverlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const yOverlap = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        if (xOverlap > 1 && yOverlap > 1) {
+          issues.push(`overlap between ${els[i].className} and ${els[j].className}`);
+        }
+      }
+    }
+    return issues;
+  });
+  expect(overlaps, `${label}: top strip control overlap`).toEqual([]);
+}
+
+test("Live Work Board: Full-Page Thread Reader, sanitized Markdown, auto-advance, Running/Done tabs, SSE patching, and visual proof", async ({
   owner,
   browser,
   world,
 }, testInfo) => {
   fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
 
-  // 1. Calm state: / has no Needs-you banner, /board shows calm banner, nav badge hidden.
+  // 1. Calm state: / has no Needs-you banner, /board shows calm card, nav badge hidden.
   await gotoPage(owner, "/");
   await expect(owner.locator("[data-board-overview-banner]")).toHaveCount(0);
   await expect(owner.locator('#nav-rail a[href="/board"] .nav-badge')).toHaveCount(0);
 
   await gotoPage(owner, "/board");
   await expect(owner.locator("[data-board-calm]")).toBeVisible();
-  await expect(owner.locator("[data-board-calm]")).toContainText("All clear");
+  await expect(owner.locator("[data-board-calm]")).toContainText("All clear — nothing waiting on you.");
   await noSideScroll(owner);
 
-  // 2. Pair machines (studio-mac with remote replies ON, build-box read-only, edge-node reports later over SSE).
+  // 2. Pair machines (studio-mac opted-in, build-box read-only, edge-node reports later over SSE).
   const studio = await pairMachine(owner, world, "studio-mac");
   const builder = await pairMachine(owner, world, "build-box");
   const edge = await pairMachine(owner, world, "edge-node");
 
   const now = Math.floor(Date.now() / 1000);
   const previewHash = sha256Hex(SAMPLE_HTML_PREVIEW);
+
+  // Rich multi-turn ThreadContext for Card 1 (includes headings, table, code block, long body for scroll test,
+  // external tracking pixel & XSS script to prove strict sanitization).
+  const card1ContextObj = {
+    thread_id: "thread-board-01",
+    total_turns: 4,
+    truncated: true,
+    messages: [
+      {
+        id: "m-1",
+        role: "user",
+        text: "Compare WAL sync batching strategies and include a benchmark table plus an interactive HTML render before we roll out.",
+        created_at: "14m ago",
+      },
+      {
+        id: "m-2",
+        role: "assistant",
+        text: "Audited `statev2.sqlite-wal` writes across 40 burst edits and drafted two debounce windows.",
+        created_at: "9m ago",
+      },
+      {
+        id: "m-3",
+        role: "assistant",
+        text: [
+          "### WAL Sync Latency Benchmark",
+          "",
+          "Switching to a **2-second debounced reader** cuts peak WAL lag from `54ms` to `14ms` with zero missed updates.",
+          "",
+          "| Metric | Previous | Proposed | Delta | Notes |",
+          "| --- | --- | --- | --- | --- |",
+          "| Peak WAL lag | 54 ms | 14 ms | -74% | Read-only SQLite snapshot |",
+          "| Hub payload | 48 KB | 6 KB | -87% | Content-addressed contexts |",
+          "| E2E suites | 12/12 | 12/12 | 0 regressions | Desktop & phone verified |",
+          "",
+          "```go",
+          "func (s *Syncer) ScheduleDebounce(d time.Duration) {",
+          "    s.timer.Reset(d)",
+          "}",
+          "```",
+          "",
+          "> **Recommendation:** Ship the 2-second WAL debounce now and enable content-addressed context uploads.",
+          "",
+          "![tracking-pixel](https://evil.example/pixel.png)",
+          '<script>window.__boardXSS = true;</script>',
+          '<img src="https://evil.example/raw.png" onerror="window.__boardXSS=true">',
+          "",
+          "See [design notes](https://example.com/wal-debounce) for full traces.",
+          "",
+          "### Verification checklist",
+          "- Zero `allow-same-origin` on preview iframes",
+          "- External images stripped from agent Markdown",
+          "- Pinned reply dock stays reachable while scrolling long threads",
+          "- Safe-area and narrow-desktop `728px` layout verified with zero overlap",
+        ].join("\n"),
+        created_at: "2m ago",
+      },
+    ],
+  };
+  const card1ContextRaw = JSON.stringify(card1ContextObj);
+  const card1ContextSHA = sha256Hex(card1ContextRaw);
+
+  const card2ContextObj = {
+    thread_id: "thread-pricing-02",
+    total_turns: 2,
+    messages: [
+      {
+        id: "p-1",
+        role: "user",
+        text: "Tighten the annual billing copy for mobile fold clearance.",
+        created_at: "12m ago",
+      },
+      {
+        id: "p-2",
+        role: "assistant",
+        text: "Reduced the banner height from `116px` to **84px** so Starter and Pro cards stay visible above the fold on `390px` phones. Ready to ship?",
+        created_at: "3m ago",
+      },
+    ],
+  };
+  const card2ContextRaw = JSON.stringify(card2ContextObj);
+  const card2ContextSHA = sha256Hex(card2ContextRaw);
+
+  const runningThreadCtxObj = {
+    thread_id: "thread-search-running",
+    total_turns: 2,
+    messages: [
+      {
+        id: "rs-1",
+        role: "user",
+        text: "Rebuild catalog synonyms and run the Playwright search suite.",
+        created_at: "8m ago",
+      },
+      {
+        id: "rs-2",
+        role: "assistant",
+        text: "### Active progress\n\nRebuilt **420 SKU synonym entries** and running the Playwright search suite (`14/18` passed).",
+        created_at: "1m ago",
+      },
+    ],
+  };
+  const runningThreadCtxRaw = JSON.stringify(runningThreadCtxObj);
+  const runningThreadCtxSHA = sha256Hex(runningThreadCtxRaw);
 
   const studioReport = {
     schema_version: 1,
@@ -113,9 +252,65 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
     remote_actions_enabled: true,
     projects: [
       { project_id: "p-mixtape", title: "mixtape", repo_name: "mixtape", has_board_md: true },
+      { project_id: "p-store", title: "storefront-web", repo_name: "storefront-web", has_board_md: true },
       { project_id: "p-docs", title: "docs-site", repo_name: "docs-site", has_board_md: true },
     ],
-    threads: [],
+    threads: [
+      {
+        thread_id: "thread-board-01",
+        project_id: "p-mixtape",
+        title: "Ship WAL sync debounce and full-page reader?",
+        status: "waiting_on_you",
+        branch: "feat/t116b-board-full-page-reader-ui",
+        updated_at: "2m ago",
+        subagent_counts: { running: 0, completed: 2, failed: 0, total: 2 },
+        pull_requests: [
+          {
+            repository: "n0mahd/mixtape",
+            number: 206,
+            url: "https://github.com/n0mahd/mixtape/pull/206",
+            title: "feat(board): full-page reader UI",
+            state: "open",
+            is_draft: true,
+            checks_state: "passing",
+          },
+        ],
+        blockers: [],
+        previews: [],
+        context_ref: {
+          sha256: card1ContextSHA,
+          message_count: card1ContextObj.messages.length,
+          byte_len: Buffer.byteLength(card1ContextRaw, "utf8"),
+        },
+      },
+      {
+        thread_id: "thread-search-running",
+        project_id: "p-store",
+        title: "Indexing catalog synonyms & running search suite",
+        status: "active",
+        branch: "feat/fuzzy-search",
+        updated_at: "1m ago",
+        subagent_counts: { running: 1, completed: 0, failed: 0, total: 1 },
+        pull_requests: [
+          {
+            repository: "n0mahd/storefront-web",
+            number: 415,
+            url: "https://github.com/n0mahd/storefront-web/pull/415",
+            title: "feat: fuzzy search synonyms",
+            state: "open",
+            is_draft: false,
+            checks_state: "pending",
+          },
+        ],
+        blockers: [],
+        previews: [],
+        context_ref: {
+          sha256: runningThreadCtxSHA,
+          message_count: runningThreadCtxObj.messages.length,
+          byte_len: Buffer.byteLength(runningThreadCtxRaw, "utf8"),
+        },
+      },
+    ],
     waiting_on_you: [
       {
         id: "need-preview-1",
@@ -123,8 +318,8 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
         machine_name: "studio-mac",
         project_title: "mixtape",
         thread_id: "thread-board-01",
-        headline: "Ship Live Work Board Phase 2A and enable WAL sync?",
-        context_snippet: "Desktop & mobile screenshots passed with strict sandbox CSP.",
+        headline: "Ship WAL sync debounce and full-page reader?",
+        context_snippet: "Fallback snippet (replaced by full context).",
         kind: "assistant_question",
         choices: ["Ship it", "Hold for review"],
         can_reply_via_cli: true,
@@ -134,20 +329,45 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
             kind: "html_render",
             title: "WAL sync latency (before vs. after)",
             mime_type: "text/html",
-            height: 220,
+            height: 340,
             sha256: previewHash,
             size_bytes: Buffer.byteLength(SAMPLE_HTML_PREVIEW, "utf8"),
           },
         ],
+        context_ref: {
+          sha256: card1ContextSHA,
+          message_count: card1ContextObj.messages.length,
+          byte_len: Buffer.byteLength(card1ContextRaw, "utf8"),
+        },
         updated_at: "2m ago",
+        source_priority: 10,
+      },
+      {
+        id: "need-reply-2",
+        machine_id: "studio-mac",
+        machine_name: "studio-mac",
+        project_title: "storefront-web",
+        thread_id: "thread-pricing-02",
+        headline: "Ship annual pricing banner copy update?",
+        context_snippet: "Banner height reduced to 84px.",
+        kind: "assistant_question",
+        choices: ["Ship annual banner", "Keep monthly default"],
+        can_reply_via_cli: true,
+        previews: [],
+        context_ref: {
+          sha256: card2ContextSHA,
+          message_count: card2ContextObj.messages.length,
+          byte_len: Buffer.byteLength(card2ContextRaw, "utf8"),
+        },
+        updated_at: "3m ago",
         source_priority: 20,
       },
       {
-        id: "need-approval-2",
+        id: "need-approval-3",
         machine_id: "studio-mac",
         machine_name: "studio-mac",
         project_title: "docs-site",
-        thread_id: "thread-docs-02",
+        thread_id: "thread-docs-03",
         headline: "Approve production deploy credentials check",
         context_snippet: "Requires local confirmation inside T3 Code.",
         kind: "approval_request",
@@ -155,38 +375,38 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
         can_reply_via_cli: false,
         previews: [],
         updated_at: "5m ago",
-        source_priority: 10,
+        source_priority: 30,
       },
     ],
     workstreams: [
       {
-        id: "T-109d",
+        id: "T-116b",
         project_id: "p-mixtape",
-        title: "Multi-machine Hub /board & WAL daemon sync",
+        title: "Full-Page Thread Reader & Reply Deck",
         phase: "working",
-        branch: "feat/work-board-hub-and-sync",
-        pr_number: 143,
-        pr_url: "https://github.com/n0mahd/mixtape/pull/143",
-        verification: "Playwright E2E + 4 PNGs",
-        notes: "Active implementation with zero-pill expandable rows.",
+        branch: "feat/t116b-board-full-page-reader-ui",
+        pr_number: 206,
+        pr_url: "https://github.com/n0mahd/mixtape/pull/206",
+        verification: "Playwright E2E + 6 PNGs",
+        notes: "Full-page reader with sanitized Markdown and SSE patching.",
       },
       {
-        id: "T-108c",
+        id: "T-115",
         project_id: "p-mixtape",
         title: "Universal subagent outside-import parity",
         phase: "ready_for_review",
         branch: "feat/subagents-import",
-        pr_number: 142,
-        pr_url: "https://github.com/n0mahd/mixtape/pull/142",
+        pr_number: 199,
+        pr_url: "https://github.com/n0mahd/mixtape/pull/199",
         review_status: "Ready for review",
       },
       {
-        id: "T-109c",
+        id: "T-116a",
         project_id: "p-mixtape",
-        title: "T3 Code Home Tab UI in overlay",
+        title: "Content-addressed multi-turn thread contexts",
         phase: "merged_awaiting_deploy",
-        pr_number: 141,
-        pr_url: "https://github.com/n0mahd/mixtape/pull/141",
+        pr_number: 205,
+        pr_url: "https://github.com/n0mahd/mixtape/pull/205",
         notes: "Merged to main; awaiting live rollout.",
       },
     ],
@@ -214,19 +434,19 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
     threads: [],
     waiting_on_you: [
       {
-        id: "need-ro-3",
+        id: "need-ro-4",
         machine_id: "build-box",
         machine_name: "build-box",
         project_title: "mixtape",
-        thread_id: "thread-build-03",
+        thread_id: "thread-build-04",
         headline: "Should release workflow publish musl tarballs?",
         context_snippet: "Read-only machine — remote replies not enabled yet.",
         kind: "assistant_question",
         choices: ["Yes", "Skip"],
         can_reply_via_cli: true,
         previews: [],
-        updated_at: "4m ago",
-        source_priority: 30,
+        updated_at: "6m ago",
+        source_priority: 40,
       },
     ],
     workstreams: [
@@ -249,7 +469,11 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
   const r1Json = await r1.json();
   expect(r1Json.changed).toBe(true);
   expect(r1Json.missing_previews).toEqual(["att_wal_latency.html"]);
+  expect(r1Json.missing_contexts).toEqual(
+    expect.arrayContaining([card1ContextSHA, card2ContextSHA, runningThreadCtxSHA]),
+  );
 
+  // Upload preview + all three content-addressed thread contexts.
   const putPrev = await owner.request.put("/api/board/previews/att_wal_latency.html", {
     headers: {
       Authorization: `Bearer ${studio.token}`,
@@ -258,6 +482,21 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
     data: Buffer.from(SAMPLE_HTML_PREVIEW, "utf8"),
   });
   expect(putPrev.status()).toBe(200);
+
+  for (const [sha, raw] of [
+    [card1ContextSHA, card1ContextRaw],
+    [card2ContextSHA, card2ContextRaw],
+    [runningThreadCtxSHA, runningThreadCtxRaw],
+  ]) {
+    const putCtx = await owner.request.put(`/api/board/contexts/${sha}`, {
+      headers: {
+        Authorization: `Bearer ${studio.token}`,
+        "Content-Type": "application/json",
+      },
+      data: Buffer.from(raw, "utf8"),
+    });
+    expect(putCtx.status(), `PUT /api/board/contexts/${sha}`).toBe(200);
+  }
 
   const r2 = await owner.request.post("/api/board/report", {
     headers: { Authorization: `Bearer ${builder.token}` },
@@ -274,71 +513,114 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
   expect(prevRes.headers()["x-content-type-options"]).toBe("nosniff");
   expect(prevRes.headers()["referrer-policy"]).toBe("no-referrer");
 
-  // 4. Verify `/` Overview banner and left-rail nav badge appear with count 3.
+  // 4. Verify `/` Overview banner and left-rail nav badge appear with count 4.
   await gotoPage(owner, "/");
   const banner = owner.locator("[data-board-overview-banner]");
   await expect(banner).toBeVisible();
-  await expect(banner).toContainText("3 items need you");
-  await expect(owner.locator('#nav-rail a[href="/board"] .nav-badge')).toHaveText("3");
+  await expect(banner).toContainText("4 items need you");
+  await expect(owner.locator('#nav-rail a[href="/board"] .nav-badge')).toHaveText("4");
 
-  // Capture overview banner proof too.
-  await owner.setViewportSize({ width: 1280, height: 800 });
-  await owner.screenshot({ path: path.join(EVIDENCE_DIR, "overview-banner-desktop-light.png"), fullPage: true });
+  if (testInfo.project.name === "desktop") {
+    await owner.setViewportSize({ width: 1280, height: 800 });
+    await owner.screenshot({ path: path.join(EVIDENCE_DIR, "overview-banner-desktop-light.png"), fullPage: true });
+  }
 
-  // 5. Navigate to `/board` via the Overview banner link.
+  // 5. Navigate to `/board` via Overview banner link.
   await banner.getByRole("link", { name: "Open board" }).click();
   await expect(owner).toHaveURL(/\/board$/);
 
-  // Stacked deck shows 1 of 3 initially.
-  await expect(owner.locator("[data-deck-heading]")).toHaveText("Needs you · 1 of 3");
-  await expect(owner.locator("[data-need-card]:not(.hidden-in-stack)")).toHaveCount(1);
+  // Card 1 is active (`1 of 4`): verify rendered Markdown, stripped XSS/external img, collapsible Earlier in thread,
+  // inline sandboxed html_render iframe + Expand Lightbox, and vertical scroll with pinned reply dock.
+  await expect(owner.locator("[data-queue-toggle]")).toHaveText("1 of 4");
+  const card1 = owner.locator('article[data-need-card][data-need-id="need-preview-1"]');
+  await expect(card1).toBeVisible();
+  await expect(card1.locator(".board-md[data-need-body] h3").first()).toHaveText("WAL Sync Latency Benchmark");
+  await expect(card1.locator(".board-md[data-need-body] strong").first()).toHaveText("2-second debounced reader");
+  await expect(card1.locator(".board-md[data-need-body] table")).toBeVisible();
+  await expect(card1.locator(".board-md[data-need-body] pre code")).toContainText("ScheduleDebounce");
+  await expect(card1.locator(".board-md[data-need-body]")).not.toContainText("**");
+  await expect(card1.locator('.board-md[data-need-body] a[href="https://example.com/wal-debounce"]')).toHaveAttribute("target", "_blank");
+  await expect(card1.locator('.board-md[data-need-body] a[href="https://example.com/wal-debounce"]')).toHaveAttribute("rel", "noopener noreferrer");
+  await expect(card1.locator(".board-md img")).toHaveCount(0);
+  expect(await owner.evaluate(() => Boolean(window.__boardXSS))).toBe(false);
 
-  // Advance to card 2 (which has the sandboxed html_render preview!) and test Lightbox.
-  await owner.locator("[data-deck-next]").click();
-  await expect(owner.locator("[data-deck-heading]")).toHaveText("Needs you · 2 of 3");
-  const iframe = owner.locator('iframe.board-preview-frame[src="/board/preview/studio-mac/att_wal_latency.html"]');
+  // Collapsible Earlier in thread fold expands cleanly.
+  const earlierFold = card1.locator("details.board-earlier-fold");
+  await expect(earlierFold).toBeVisible();
+  await expect(earlierFold).toContainText("Earlier in thread (2 messages)");
+  await earlierFold.locator("summary").click();
+  await expect(earlierFold).toContainText("Compare WAL sync batching strategies");
+
+  // Inline sandboxed HTML Render iframe + Expand Lightbox.
+  const iframe = card1.locator('iframe.board-preview-frame[src="/board/preview/studio-mac/att_wal_latency.html"]');
   await expect(iframe).toBeVisible();
   await expect(iframe).toHaveAttribute("sandbox", "allow-scripts allow-forms");
-
-  await owner.locator("[data-open-lightbox]").first().click();
+  await card1.locator("[data-open-lightbox]").first().click();
   const lightbox = owner.locator("#board-lightbox");
   await expect(lightbox).toBeVisible();
   await expect(lightbox.locator("iframe.board-lb-iframe")).toHaveAttribute("sandbox", "allow-scripts allow-forms");
   await lightbox.locator("[data-close-lightbox]").click();
   await expect(lightbox).toBeHidden();
 
-  // Spread all 3 cards: verify read-only machine shows plain-English CLI hint (never a dead button).
-  await owner.locator("[data-deck-spread]").click();
-  await expect(owner.locator("[data-need-card]:not(.hidden-in-stack)")).toHaveCount(3);
-  await expect(owner.locator(".board-consent-hint")).toContainText("Enable remote replies on build-box");
-  await expect(owner.locator(".board-consent-hint")).toContainText("mxtp board remote-actions enable");
+  // Verify vertical scroll inside .board-card-body while .board-reply-dock stays pinned at bottom!
+  const scrollCheck = await card1.evaluate((el) => {
+    const body = el.querySelector(".board-card-body");
+    const dock = el.querySelector(".board-reply-dock");
+    const dockBefore = dock.getBoundingClientRect();
+    const canScroll = body.scrollHeight > body.clientHeight;
+    body.scrollTop = body.scrollHeight;
+    const scrolled = body.scrollTop;
+    const dockAfter = dock.getBoundingClientRect();
+    body.scrollTop = 0;
+    return {
+      canScroll,
+      scrolled,
+      dockTopDelta: Math.abs(dockAfter.top - dockBefore.top),
+      dockBottomDelta: Math.abs(dockAfter.bottom - dockBefore.bottom),
+    };
+  });
+  expect(scrollCheck.canScroll, "card body should be vertically scrollable").toBe(true);
+  expect(scrollCheck.scrolled, "card body should scroll vertically").toBeGreaterThan(20);
+  expect(scrollCheck.dockTopDelta, "reply dock must remain pinned during body scroll").toBeLessThanOrEqual(1);
+  expect(scrollCheck.dockBottomDelta, "reply dock bottom must remain pinned during body scroll").toBeLessThanOrEqual(1);
 
-  // Verify Merged — awaiting deploy is separate from collapsible Done (recent).
-  await expect(owner.locator('[data-ws-group="merged"]')).toContainText("Merged — awaiting deploy");
-  await expect(owner.locator('[data-ws-group="merged"]')).toContainText("T3 Code Home Tab UI in overlay");
-  const doneFold = owner.locator("details[data-ws-done]");
-  await expect(doneFold).toBeVisible();
-  await expect(doneFold).not.toHaveAttribute("open", "");
-  await doneFold.locator("summary").click();
-  await expect(doneFold).toContainText("Core BoardStore port");
+  // Close earlier fold back up so visual proof matches clean initial state.
+  await earlierFold.locator("summary").click();
 
-  // Verify board.js uses zero innerHTML reads or writes.
+  // Check queue jump popover, local-only approval card (Card 3), and read-only machine card (Card 4).
+  await owner.locator("[data-queue-toggle]").click();
+  const pop = owner.locator("[data-queue-popover]");
+  await expect(pop).toBeVisible();
+  await pop.locator('[data-jump-need="need-approval-3"]').click();
+  await expect(owner.locator('article[data-need-card][data-need-id="need-approval-3"] [data-board-local-hint]')).toContainText("tool approvals stay local");
+
+  await owner.locator("[data-deck-next]").click();
+  const roCard = owner.locator('article[data-need-card][data-need-id="need-ro-4"]');
+  await expect(roCard).toBeVisible();
+  await expect(roCard.locator(".board-consent-hint")).toContainText("Enable remote replies on build-box");
+  await roCard.locator(".board-cli-hint summary").click();
+  await expect(roCard.locator(".board-cli-hint code")).toContainText("mxtp board remote-actions enable");
+
+  // Jump back to Card 1.
+  await owner.locator("[data-queue-toggle]").click();
+  await owner.locator('[data-jump-need="need-preview-1"]').click();
+  await expect(card1).toBeVisible();
+
+  // Verify board.js has strictly ZERO innerHTML.
   const boardJsSource = fs.readFileSync(
     path.join(REPO_ROOT, "internal/webviews/static/board.js"),
     "utf8",
   );
   expect(boardJsSource).not.toContain("innerHTML");
 
-  // 5b. Verify real ui_events SSE refresh:
-  //   - Never detaches or reloads an already-mounted preview <iframe>
-  //   - Preserves a blurred non-empty reply draft keyed by data-need-id
-  //   - Refreshes .board-filters when a new machine reports
-  //   - Defers refresh while focused inside a reply input and runs smoothly on blur
-  const replyCard = owner.locator('[data-need-id="need-preview-1"]');
-  const replyInput = replyCard.locator('input[type="text"][name="message"]');
+  // 6. Live /ui/events SSE in-place patching:
+  //    - 0 iframe reloads & intact DOM element + contentWindow identity
+  //    - Preserves blurred non-empty textarea draft
+  //    - Updates filter selects & Running tab in place
+  //    - Defers refresh while focused in textarea and flushes smoothly on blur
+  const replyTextarea = card1.locator('textarea.board-reply-input[name="message"]');
   const previewSelector = 'iframe.board-preview-frame[data-preview-src="/board/preview/studio-mac/att_wal_latency.html"]';
 
-  // Wait briefly for the initial iframe load and mixtape.js's 1s deferred EventSource(/ui/events) connect.
   await owner.waitForTimeout(1300);
   await owner.evaluate((sel) => {
     const el = document.querySelector(sel);
@@ -351,11 +633,9 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
     });
   }, previewSelector);
 
-  // Type a non-empty reply draft and blur the input before triggering an SSE update.
-  await replyInput.fill("Draft reply before SSE");
-  await replyInput.blur();
+  await replyTextarea.fill("Draft reply before SSE");
+  await replyTextarea.blur();
 
-  // Submit edge-node's first board report to trigger a real ui_events SSE tick while staying on /board.
   const edgeReport = {
     schema_version: 1,
     machine_id: "edge-node",
@@ -384,13 +664,10 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
   });
   expect(rEdge.status()).toBe(200);
 
-  // Confirm the real SSE refresh patched workstreams AND .board-filters in place.
+  await expect(owner.locator('select[data-board-filter="machine"]')).toContainText("edge-node");
+  await expect(owner.locator('select[data-board-filter="project"]')).toContainText("edge-service");
   await expect(owner.locator("#board-workstreams-section")).toContainText("Updated via SSE tick");
-  await expect(owner.locator(".board-filters")).toContainText("edge-node");
-  await expect(owner.locator(".board-filters")).toContainText("edge-service");
 
-  // Confirm mounted preview iframe NEVER reloaded and kept exact DOM identity & contentWindow,
-  // AND the blurred non-empty reply draft survived intact!
   const sseState = await owner.evaluate((sel) => {
     const el = document.querySelector(sel);
     return {
@@ -400,13 +677,12 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
     };
   }, previewSelector);
   expect(sseState.loads, "mounted preview iframe must not reload on SSE tick").toBe(0);
-  expect(sseState.sameElement, "mounted preview iframe element identity must stay intact").toBe(true);
+  expect(sseState.sameElement, "mounted preview iframe DOM identity must stay intact").toBe(true);
   expect(sseState.sameWindow, "mounted preview iframe contentWindow must stay intact").toBe(true);
-  await expect(replyInput).toHaveValue("Draft reply before SSE");
+  await expect(replyTextarea).toHaveValue("Draft reply before SSE");
 
-  // Confirm an SSE tick arriving while focused inside a reply input is queued (not dropped)
-  // and applies smoothly right after blur without reloading the iframe or losing the draft.
-  await replyInput.focus();
+  // SSE tick while focused in textarea defers until blur, still 0 iframe reloads.
+  await replyTextarea.focus();
   edgeReport.collected_at += 5;
   edgeReport.workstreams[0].title = "Updated after reply blur";
   const rEdge2 = await owner.request.post("/api/board/report", {
@@ -416,17 +692,142 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
   expect(rEdge2.status()).toBe(200);
   await owner.waitForTimeout(400);
   await expect(owner.locator("#board-workstreams-section")).not.toContainText("Updated after reply blur");
-  await replyInput.blur();
+  await replyTextarea.blur();
   await expect(owner.locator("#board-workstreams-section")).toContainText("Updated after reply blur");
-  await expect(replyInput).toHaveValue("Draft reply before SSE");
-  const loadsAfterBlur = await owner.evaluate(() => window.__boardIframeLoads);
-  expect(loadsAfterBlur, "iframe must still have 0 reloads after blur-flushed SSE refresh").toBe(0);
+  await expect(replyTextarea).toHaveValue("Draft reply before SSE");
+  expect(await owner.evaluate(() => window.__boardIframeLoads)).toBe(0);
+  await replyTextarea.fill("");
 
-  // 6. Queue an inline reply on studio-mac and verify machine claims it on next report.
-  await replyInput.fill("Proceed with release");
-  await replyCard.getByRole("button", { name: "Send" }).click();
-  await expect(owner.locator("[data-board-toast]")).toContainText("Queued action for studio-mac");
+  // 7. Capture 6 real Light & Dark visual proof PNGs: Desktop 1280px, Split-screen 728px, Phone 390px!
+  //    Verify zero horizontal overflow AND zero top-strip control overlap at every single viewport!
+  if (testInfo.project.name === "desktop") {
+    const prevDesktopSize = owner.viewportSize();
+    try {
+      for (const [label, size] of [
+        ["desktop", { width: 1280, height: 800 }],
+        ["split728", { width: 728, height: 800 }],
+      ]) {
+        await owner.setViewportSize(size);
+        for (const scheme of ["light", "dark"]) {
+          await owner.emulateMedia({ colorScheme: scheme });
+          await owner.goto("/board");
+          await owner.evaluate(() => document.fonts.ready);
+          await owner.waitForTimeout(200);
+          const file = path.join(EVIDENCE_DIR, `board-${label}-${scheme}.png`);
+          await owner.screenshot({ path: file, fullPage: true });
+          await testInfo.attach(`board ${label} ${scheme}`, { path: file, contentType: "image/png" });
+          const overflow = await owner.evaluate(
+            () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          );
+          expect(overflow, `board ${label} ${scheme}: horizontal overflow`).toBeLessThanOrEqual(0);
+          await assertTopStripNoOverlap(owner, `${label} ${scheme}`);
+        }
+        await owner.emulateMedia({ colorScheme: null });
+      }
 
+      await withContext(
+        browser,
+        {
+          ...devices["Pixel 7"],
+          baseURL: world.url,
+          viewport: { width: 390, height: 844 },
+          storageState: await owner.context().storageState(),
+        },
+        async ({ page: phonePage }) => {
+          const phoneProblems = watchConsole(phonePage);
+          for (const scheme of ["light", "dark"]) {
+            await phonePage.emulateMedia({ colorScheme: scheme });
+            await phonePage.goto("/board");
+            await phonePage.evaluate(() => document.fonts.ready);
+            await phonePage.waitForTimeout(200);
+            const file = path.join(EVIDENCE_DIR, `board-phone-${scheme}.png`);
+            await phonePage.screenshot({ path: file, fullPage: true });
+            await testInfo.attach(`board phone ${scheme}`, { path: file, contentType: "image/png" });
+            const overflow = await phonePage.evaluate(
+              () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            );
+            expect(overflow, `board phone ${scheme}: horizontal overflow`).toBeLessThanOrEqual(0);
+            await assertTopStripNoOverlap(phonePage, `phone ${scheme}`);
+          }
+          await phonePage.emulateMedia({ colorScheme: null });
+          expect(phoneProblems, "no console errors on phone").toEqual([]);
+        },
+      );
+    } finally {
+      if (prevDesktopSize) await owner.setViewportSize(prevDesktopSize);
+      await owner.emulateMedia({ colorScheme: null });
+    }
+  } else {
+    const overflow = await owner.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow, "phone project: horizontal overflow").toBeLessThanOrEqual(0);
+    await assertTopStripNoOverlap(owner, "phone project");
+  }
+
+  // 8. Exercise Running tab (`Merged — awaiting deploy` separation + opening a running thread's reader sheet)
+  //    and Done tab (`Done (recent)`, `Recent replies`, `Machines`).
+  await owner.goto("/board");
+  await owner.locator('[data-board-tab="running"]').click();
+  await expect(owner.locator('[data-ws-group="merged"]')).toContainText("Merged — awaiting deploy");
+  await expect(owner.locator('[data-ws-group="merged"]')).toContainText("Content-addressed multi-turn thread contexts");
+  await expect(owner.locator('[data-ws-group="threads"]')).toContainText("Indexing catalog synonyms");
+
+  // Open the running live thread's full-page reader sheet.
+  await owner.locator('[data-open-reader="thr:studio-mac:thread-search-running"]').click();
+  const runningReader = owner.locator('[data-reader-sheet="thr:studio-mac:thread-search-running"]');
+  await expect(runningReader).toBeVisible();
+  await expect(runningReader.locator(".board-md h3")).toHaveText("Active progress");
+  await expect(runningReader.locator(".board-md strong")).toHaveText("420 SKU synonym entries");
+  await runningReader.locator("details.board-earlier-fold summary").click();
+  await expect(runningReader.locator("details.board-earlier-fold")).toContainText("Rebuild catalog synonyms");
+  await runningReader.locator("[data-close-reader]").click();
+  await expect(runningReader).toBeHidden();
+
+  // Done tab holds Done (recent), Recent replies, and Machines.
+  await owner.locator('[data-board-tab="done"]').click();
+  await expect(owner.locator("[data-ws-done]")).toContainText("Core BoardStore port & secret redaction");
+  await expect(owner.locator("#board-activity-section")).toBeVisible();
+  await expect(owner.locator("#board-machines-section")).toContainText("studio-mac");
+  await expect(owner.locator("#board-machines-section")).toContainText("Remote replies on");
+  await expect(owner.locator("#board-machines-section")).toContainText("build-box");
+  await expect(owner.locator("#board-machines-section")).toContainText("Read-only");
+
+  // 9. Optimistic Send -> Auto-Advance: Card 1 -> Card 2 -> All clear!
+  //    Trim non-replyable cards from reports so only the 2 replyable studio-mac cards remain in the queue.
+  studioReport.collected_at += 15;
+  studioReport.waiting_on_you = studioReport.waiting_on_you.slice(0, 2);
+  builderReport.collected_at += 15;
+  builderReport.waiting_on_you = [];
+  expect((await owner.request.post("/api/board/report", {
+    headers: { Authorization: `Bearer ${studio.token}` },
+    data: studioReport,
+  })).status()).toBe(200);
+  expect((await owner.request.post("/api/board/report", {
+    headers: { Authorization: `Bearer ${builder.token}` },
+    data: builderReport,
+  })).status()).toBe(200);
+
+  await owner.goto("/board");
+  await expect(owner.locator("[data-queue-toggle]")).toHaveText("1 of 2");
+  await expect(owner.locator('article[data-need-card][data-need-id="need-preview-1"]')).toBeVisible();
+
+  // Send typed reply on Card 1 -> toast + immediate auto-advance to Card 2!
+  await owner.locator('article[data-need-card][data-need-id="need-preview-1"] textarea.board-reply-input').fill("Proceed with WAL debounce release");
+  await owner.locator('article[data-need-card][data-need-id="need-preview-1"] button.board-send-btn').click();
+  await expect(owner.locator("[data-board-toast]")).toContainText("Sent to mixtape · studio-mac — opening next");
+  await expect(owner.locator('article[data-need-card][data-need-id="need-reply-2"]')).toBeVisible();
+  await expect(owner.locator("[data-queue-toggle]")).toHaveText("1 of 1");
+
+  // Send quick-choice reply on Card 2 -> toast + immediate auto-advance to All clear!
+  await owner.locator('article[data-need-card][data-need-id="need-reply-2"] [data-choice-index="1"]').click();
+  await expect(owner.locator("[data-board-toast]")).toContainText("Sent to storefront-web · studio-mac — queue clear");
+  await expect(owner.locator("[data-board-calm]")).toBeVisible();
+  await expect(owner.locator("[data-board-calm]")).toContainText("All clear — nothing waiting on you.");
+  await expect(owner.locator("[data-session-sent-log]")).toContainText("Proceed with WAL debounce release");
+  await expect(owner.locator("[data-session-sent-log]")).toContainText("Ship annual banner");
+
+  // Confirm studio-mac claims both queued actions on its next report.
   studioReport.collected_at += 10;
   const claimRes = await owner.request.post("/api/board/report", {
     headers: { Authorization: `Bearer ${studio.token}` },
@@ -434,51 +835,143 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
   });
   expect(claimRes.status()).toBe(200);
   const claimJson = await claimRes.json();
-  expect(claimJson.actions.length).toBe(1);
-  expect(claimJson.actions[0].action.message).toBe("Proceed with release");
+  expect(claimJson.actions.length).toBe(2);
+  expect(claimJson.actions.map((a) => a.action.message)).toEqual([
+    "Proceed with WAL debounce release",
+    "Ship annual banner",
+  ]);
+});
 
-  // 7. Capture 4 mandatory visual proof PNGs: Desktop (1280x800) & Phone (390x844) × Light & Dark!
-  // Re-stack deck with card 2 (preview card) active so screenshots showcase the Tactile Studio
-  // stacked deck + sandboxed html_render preview + workstreams + machines!
-  const prevDesktopSize = owner.viewportSize();
-  await owner.setViewportSize({ width: 1280, height: 800 });
-  try {
-    await withContext(
-      browser,
+async function clickRailLink(page, href) {
+  const toggle = page.locator(".rail-toggle");
+  if (await toggle.isVisible()) {
+    const expanded = await toggle.getAttribute("aria-expanded");
+    if (expanded !== "true") {
+      await toggle.click();
+      await expect(page.locator("#nav-rail")).toBeVisible();
+    }
+  }
+  await page.locator(`#nav-rail a[href="${href}"]`).first().click();
+}
+
+test("PJAX navigation away from /board neutralizes detached board.js listeners and filtered reply preserves global rail badge", async ({
+  owner,
+  world,
+}) => {
+  const studio = await pairMachine(owner, world, "studio-pjax");
+  const now = Math.floor(Date.now() / 1000);
+
+  const report = {
+    schema_version: 1,
+    machine_id: "studio-pjax",
+    machine_name: "studio-pjax",
+    collected_at: now,
+    remote_actions_enabled: true,
+    projects: [
+      { project_id: "p-alpha", title: "alpha-app", repo_name: "alpha-app", has_board_md: true },
+      { project_id: "p-beta", title: "beta-app", repo_name: "beta-app", has_board_md: true },
+    ],
+    threads: [],
+    waiting_on_you: [
       {
-        ...devices["Pixel 7"],
-        baseURL: world.url,
-        viewport: { width: 390, height: 844 },
-        storageState: await owner.context().storageState(),
+        id: "need-alpha-1",
+        machine_id: "studio-pjax",
+        machine_name: "studio-pjax",
+        project_title: "alpha-app",
+        thread_id: "thread-alpha-1",
+        headline: "Ship alpha release?",
+        context_snippet: "Alpha waiting on approval.",
+        kind: "assistant_question",
+        choices: ["Ship alpha", "Hold alpha"],
+        can_reply_via_cli: true,
+        previews: [],
+        updated_at: "1m ago",
+        source_priority: 10,
       },
-      async ({ page: phonePage }) => {
-        const phoneProblems = watchConsole(phonePage);
-        for (const [label, page] of [
-          ["desktop", owner],
-          ["phone", phonePage],
-        ]) {
-          for (const scheme of ["light", "dark"]) {
-            await page.emulateMedia({ colorScheme: scheme });
-            await page.goto("/board");
-            await page.evaluate(() => document.fonts.ready);
-            // Move to the card with the embedded HTML Render preview so visual proof shows it clearly.
-            const next = page.locator("[data-deck-next]");
-            if (await next.isVisible()) await next.click();
-            await page.waitForTimeout(200);
-            const file = path.join(EVIDENCE_DIR, `board-${label}-${scheme}.png`);
-            await page.screenshot({ path: file, fullPage: true });
-            await testInfo.attach(`board ${label} ${scheme}`, { path: file, contentType: "image/png" });
-            const overflow = await page.evaluate(
-              () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-            );
-            expect(overflow, `board ${label} ${scheme}: horizontal overflow`).toBeLessThanOrEqual(0);
-          }
-          await page.emulateMedia({ colorScheme: null });
-        }
-        expect(phoneProblems, "no console errors on the phone").toEqual([]);
+      {
+        id: "need-beta-2",
+        machine_id: "studio-pjax",
+        machine_name: "studio-pjax",
+        project_title: "beta-app",
+        thread_id: "thread-beta-2",
+        headline: "Ship beta release?",
+        context_snippet: "Beta still waiting.",
+        kind: "assistant_question",
+        choices: ["Ship beta", "Hold beta"],
+        can_reply_via_cli: true,
+        previews: [],
+        updated_at: "2m ago",
+        source_priority: 20,
       },
-    );
+    ],
+    workstreams: [],
+    recent_done: [],
+  };
+
+  const r = await owner.request.post("/api/board/report", {
+    headers: { Authorization: `Bearer ${studio.token}` },
+    data: report,
+  });
+  expect(r.status()).toBe(200);
+
+  // 1. Filtered /board?project=alpha-app: sending a reply must NOT zero out the global rail badge
+  //    when beta-app still has an open waiting item.
+  await owner.goto("/board?project=alpha-app");
+  await expect(owner.locator("[data-queue-toggle]")).toHaveText("1 of 1");
+  const railBadge = owner.locator('#nav-rail a[href="/board"] .nav-badge');
+  await expect(railBadge).toHaveCount(1);
+  const initialGlobalCount = Number((await railBadge.textContent())?.trim());
+  expect(initialGlobalCount).toBeGreaterThanOrEqual(2);
+
+  await owner.locator('article[data-need-card][data-need-id="need-alpha-1"] [data-choice-index="1"]').click();
+  await expect(owner.locator("[data-board-calm]")).toBeVisible();
+  await expect(railBadge).toHaveCount(1);
+  await expect(railBadge).toHaveText(String(initialGlobalCount));
+
+  // 2. PJAX navigation away from /board: keyboard shortcuts (ArrowLeft/ArrowRight/1) stay
+  //    un-intercepted and board.js does not fire refreshes against the detached #board-root.
+  await owner.goto("/board");
+  await expect(owner.locator("[data-queue-toggle]")).toBeVisible();
+  await owner.evaluate(() => {
+    window.__pjaxAlive = "yes";
+  });
+
+  await clickRailLink(owner, "/skills");
+  await expect(owner).toHaveURL(/\/skills$/);
+  await expect(owner.locator("#main h1")).toHaveText(/Skills/i);
+  expect(await owner.evaluate(() => window.__pjaxAlive), "expected PJAX swap without reload").toBe("yes");
+  expect(await owner.locator("#board-root").count()).toBe(0);
+
+  const strayRequests = [];
+  const onRequest = (req) => {
+    const pathname = new URL(req.url()).pathname;
+    if (pathname === "/skills" || pathname === "/board" || pathname.startsWith("/board/")) {
+      strayRequests.push(`${req.method()} ${pathname}`);
+    }
+  };
+  owner.on("request", onRequest);
+
+  try {
+    const prevented = await owner.evaluate(() => {
+      const results = {};
+      for (const key of ["ArrowLeft", "ArrowRight", "1"]) {
+        const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+        document.body.dispatchEvent(ev);
+        results[key] = ev.defaultPrevented;
+      }
+      document.dispatchEvent(new CustomEvent("mixtape:board-refresh"));
+      document.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      return results;
+    });
+    expect(prevented, "detached board.js must not intercept keys after PJAX navigation").toEqual({
+      ArrowLeft: false,
+      ArrowRight: false,
+      1: false,
+    });
+
+    await owner.waitForTimeout(250);
+    expect(strayRequests, "detached board.js must not fetch or submit after PJAX navigation").toEqual([]);
   } finally {
-    if (prevDesktopSize) await owner.setViewportSize(prevDesktopSize);
+    owner.off("request", onRequest);
   }
 });

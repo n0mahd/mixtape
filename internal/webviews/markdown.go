@@ -15,8 +15,9 @@ import (
 )
 
 type markdownBundle struct {
-	engine    goldmark.Markdown
-	sanitizer *bluemonday.Policy
+	engine         goldmark.Markdown
+	sanitizer      *bluemonday.Policy
+	boardSanitizer *bluemonday.Policy
 }
 
 var getMarkdown = sync.OnceValue(func() markdownBundle {
@@ -34,9 +35,51 @@ var getMarkdown = sync.OnceValue(func() markdownBundle {
 				gmhtml.WithUnsafe(),
 			),
 		),
-		sanitizer: buildSanitizerPolicy(),
+		sanitizer:      buildSanitizerPolicy(),
+		boardSanitizer: buildBoardSanitizerPolicy(),
 	}
 })
+
+// buildBoardSanitizerPolicy builds a dedicated strict allowlist policy for
+// untrusted agent/thread Markdown rendered on the Live Work Board (/board).
+// Strictly forbids <img>, <script>, <iframe>, <svg>, <style>, <form>, <object>,
+// <embed>, on* handlers, style=, and non-http/https/mailto URIs so agent-quoted
+// text can never trigger external image fetches or tracking pixels.
+func buildBoardSanitizerPolicy() *bluemonday.Policy {
+	p := bluemonday.NewPolicy()
+
+	p.AllowStandardURLs()
+	p.RequireNoFollowOnLinks(false)
+	p.RequireParseableURLs(true)
+	p.AllowRelativeURLs(false)
+	p.AllowURLSchemes("http", "https", "mailto")
+	p.RequireNoReferrerOnLinks(true)
+
+	p.AllowElements(
+		"h1", "h2", "h3", "h4", "h5", "h6",
+		"p", "br", "hr",
+		"ul", "ol", "li",
+		"blockquote", "pre", "code",
+		"strong", "em", "del", "s",
+		"table", "thead", "tbody", "tr", "th", "td",
+		"details", "summary",
+		"kbd", "sub", "sup",
+		"a",
+	)
+
+	p.AllowAttrs("href").OnElements("a")
+	p.AllowAttrs("start").OnElements("ol")
+	p.AllowAttrs("colspan", "rowspan").OnElements("td", "th")
+	p.AllowAttrs("open").OnElements("details")
+
+	p.SkipElementsContent(
+		"script", "style", "iframe", "svg",
+		"noembed", "noframes", "noscript",
+		"object", "applet", "form",
+	)
+
+	return p
+}
 
 // buildSanitizerPolicy mirrors ammonia::Builder::default() with
 // url_relative(PassThrough) and safe URL schemes (http, https, mailto).
@@ -109,6 +152,144 @@ func RenderMarkdown(source string, memoryNames map[string]struct{}) template.HTM
 // keeping relative links intact and sanitizing all HTML.
 func RenderArtifactMarkdown(text string) template.HTML {
 	return toCleanHTML(text)
+}
+
+// RenderBoardMarkdown converts untrusted agent/thread Markdown for the Live Work Board
+// using a dedicated strict Bluemonday policy that strips <img> and all active/embedded
+// elements, enforces target="_blank" rel="noopener noreferrer" on http/https/mailto
+// links, and wraps tables in a horizontally scrollable container for narrow viewports.
+func RenderBoardMarkdown(text string) template.HTML {
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	md := getMarkdown()
+	var buf bytes.Buffer
+	buf.Grow(len(text) * 3 / 2)
+	if err := md.engine.Convert([]byte(text), &buf); err != nil {
+		return template.HTML(template.HTMLEscapeString(text)) //nolint:gosec // G203: explicitly HTML-escaped fallback.
+	}
+	clean := md.boardSanitizer.Sanitize(buf.String())
+	clean = enforceBoardLinkAttrs(clean)
+	clean = wrapBoardTables(clean)
+	// Safe: clean has just passed through the strict board Bluemonday allowlist sanitizer.
+	return template.HTML(clean) //nolint:gosec // G203: output of strict board bluemonday sanitizer; covered by XSS tests.
+}
+
+// enforceBoardLinkAttrs ensures every sanitized <a> tag with an href carries
+// target="_blank" rel="noopener noreferrer" in O(N) time.
+func enforceBoardLinkAttrs(cleanHTML string) string {
+	if !strings.Contains(cleanHTML, "<a ") {
+		return cleanHTML
+	}
+	var out strings.Builder
+	out.Grow(len(cleanHTML) + 64)
+	rest := cleanHTML
+	for {
+		idx := strings.Index(rest, "<a ")
+		if idx < 0 {
+			out.WriteString(rest)
+			break
+		}
+		out.WriteString(rest[:idx])
+		tagRest := rest[idx:]
+		end := strings.IndexByte(tagRest, '>')
+		if end < 0 {
+			out.WriteString(tagRest)
+			break
+		}
+		tag := tagRest[:end+1]
+		if strings.Contains(tag, ` href="`) {
+			if strings.Contains(tag, ` rel="noreferrer"`) {
+				tag = strings.Replace(tag, ` rel="noreferrer"`, ` target="_blank" rel="noopener noreferrer"`, 1)
+			} else if !strings.Contains(tag, ` rel="`) {
+				tag = tag[:len(tag)-1] + ` target="_blank" rel="noopener noreferrer">`
+			} else if !strings.Contains(tag, ` target="`) {
+				tag = tag[:len(tag)-1] + ` target="_blank">`
+			}
+		}
+		out.WriteString(tag)
+		rest = tagRest[end+1:]
+	}
+	return out.String()
+}
+
+// wrapBoardTables wraps top-level sanitized <table> elements in a scrollable
+// container in a single O(N) pass so wide markdown tables never cause horizontal
+// overflow on narrow viewports while keeping wrapper divs strictly balanced.
+func wrapBoardTables(cleanHTML string) string {
+	if !strings.Contains(cleanHTML, "<") {
+		return cleanHTML
+	}
+	var out strings.Builder
+	out.Grow(len(cleanHTML) + 64)
+	depth := 0
+	i := 0
+	n := len(cleanHTML)
+	for i < n {
+		rel := strings.IndexByte(cleanHTML[i:], '<')
+		if rel < 0 {
+			out.WriteString(cleanHTML[i:])
+			break
+		}
+		out.WriteString(cleanHTML[i : i+rel])
+		i += rel
+
+		// Opening <table followed by '>' or ASCII whitespace (case-insensitive).
+		if i+6 < n && strings.EqualFold(cleanHTML[i:i+6], "<table") && isHTMLTagBoundary(cleanHTML[i+6]) {
+			endRel := strings.IndexByte(cleanHTML[i:], '>')
+			if endRel < 0 {
+				out.WriteString(cleanHTML[i:])
+				break
+			}
+			tag := cleanHTML[i : i+endRel+1]
+			if depth == 0 {
+				out.WriteString(`<div class="board-md-table-wrap">`)
+			}
+			depth++
+			out.WriteString(tag)
+			i += endRel + 1
+			continue
+		}
+
+		// Closing </table followed by '>' or ASCII whitespace (case-insensitive).
+		if i+7 < n && strings.EqualFold(cleanHTML[i:i+7], "</table") && isHTMLTagBoundary(cleanHTML[i+7]) {
+			endRel := strings.IndexByte(cleanHTML[i:], '>')
+			if endRel < 0 {
+				if depth > 0 {
+					out.WriteString(cleanHTML[i:])
+				}
+				break
+			}
+			tag := cleanHTML[i : i+endRel+1]
+			switch {
+			case depth > 1:
+				depth--
+				out.WriteString(tag)
+			case depth == 1:
+				depth = 0
+				out.WriteString(tag)
+				out.WriteString(`</div>`)
+			default:
+				// Stray </table> at depth 0: drop it so no unmatched </div> or stray tag is emitted.
+			}
+			i += endRel + 1
+			continue
+		}
+
+		out.WriteByte('<')
+		i++
+	}
+	if depth > 0 {
+		for range depth {
+			out.WriteString("</table>")
+		}
+		out.WriteString("</div>")
+	}
+	return out.String()
+}
+
+func isHTMLTagBoundary(b byte) bool {
+	return b == '>' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
 }
 
 // RenderPreviewMarkdown strips a valid YAML frontmatter block (`---\n...\n---\n`)

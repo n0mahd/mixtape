@@ -43,6 +43,21 @@ func boardBlockerKindLabel(kind board.BlockerKind) string {
 	}
 }
 
+func boardBlockerKindClass(kind board.BlockerKind) string {
+	switch kind {
+	case board.BlockerApprovalRequest, board.BlockerSecretRequest, board.BlockerLinkRequest:
+		return "kind-warn"
+	case board.BlockerWorkflowWait:
+		return "kind-workflow"
+	case board.BlockerBoardMdWaiting:
+		return "kind-arch"
+	case board.BlockerUserInputRequest, board.BlockerAssistantQuestion:
+		return "kind-review"
+	default:
+		return "kind-review"
+	}
+}
+
 func boardLocalOnlyReason(kind board.BlockerKind) string {
 	switch kind {
 	case board.BlockerApprovalRequest:
@@ -58,6 +73,202 @@ func boardLocalOnlyReason(kind board.BlockerKind) string {
 	}
 }
 
+func boardMachineFreshness(collectedAt uint64) (class, label string) {
+	if collectedAt == 0 {
+		return "idle", "Offline"
+	}
+	now := nowUnix()
+	if now > collectedAt {
+		age := now - collectedAt
+		if age > 900 {
+			return "idle", "Offline"
+		}
+		if age > 180 {
+			return "warn", "Quiet"
+		}
+	}
+	return "live", "Live"
+}
+
+func formatBoardTimestamp(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+		u := ts.Unix()
+		if u > 0 {
+			return formatRelTime(uint64(u))
+		}
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		u := ts.Unix()
+		if u > 0 {
+			return formatRelTime(uint64(u))
+		}
+	}
+	return s
+}
+
+func formatBoardSubagents(counts board.SubagentCounts) string {
+	if counts.Total == 0 {
+		return ""
+	}
+	if counts.Running > 0 {
+		return fmt.Sprintf("%d running · %s", counts.Running, webviews.Plural(int(counts.Total), "subagent", "subagents"))
+	}
+	return webviews.Plural(int(counts.Total), "subagent", "subagents")
+}
+
+func (s *Server) desktopBoardMachineID(h http.Header) string {
+	ua := h.Get("User-Agent")
+	idxD := strings.Index(ua, "MixtapeDesktop/")
+	if idxD < 0 {
+		return ""
+	}
+	rest := ua[idxD+len("MixtapeDesktop/"):]
+	if sp := strings.IndexAny(rest, " \t;"); sp >= 0 {
+		rest = rest[:sp]
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(rest))
+	if err != nil || v < 2 {
+		return ""
+	}
+	idxC := strings.Index(ua, "MixtapeClient/")
+	if idxC < 0 {
+		return ""
+	}
+	cRest := ua[idxC+len("MixtapeClient/"):]
+	if sp := strings.IndexAny(cRest, " \t;"); sp >= 0 {
+		cRest = cRest[:sp]
+	}
+	clientID := strings.TrimSpace(cRest)
+	if clientID == "" || s.state.Writer == nil {
+		return ""
+	}
+	clients := s.state.Writer.Clients.List()
+	for _, cl := range clients {
+		if cl.ID == clientID {
+			return hubapi.CanonicalMachineID(clients, cl)
+		}
+	}
+	return ""
+}
+
+func (s *Server) hydrateBoardContext(machineID string, ctxRef *board.ThreadContextRef, fallbackText string) (template.HTML, []webviews.BoardThreadTurn, int, bool) {
+	if s.state.Board != nil && ctxRef != nil && board.IsValidSHA256Hex(ctxRef.SHA256) {
+		ctx, err := s.state.Board.ReadContext(machineID, ctxRef.SHA256)
+		if err == nil && ctx != nil && len(ctx.Messages) > 0 {
+			latestIdx := len(ctx.Messages) - 1
+			for i := len(ctx.Messages) - 1; i >= 0; i-- {
+				if ctx.Messages[i].Role == "assistant" {
+					latestIdx = i
+					break
+				}
+			}
+			latestHTML := webviews.RenderBoardMarkdown(ctx.Messages[latestIdx].Text)
+			var earlier []webviews.BoardThreadTurn
+			for i, msg := range ctx.Messages {
+				if i == latestIdx {
+					continue
+				}
+				roleLabel := "Agent"
+				roleClass := "agent"
+				if msg.Role == "user" {
+					roleLabel = "You"
+					roleClass = "user"
+				}
+				earlier = append(earlier, webviews.BoardThreadTurn{
+					RoleLabel: roleLabel,
+					RoleClass: roleClass,
+					TimeLabel: formatBoardTimestamp(msg.CreatedAt),
+					BodyHTML:  webviews.RenderBoardMarkdown(msg.Text),
+				})
+			}
+			totalTurns := ctx.TotalTurns
+			if totalTurns < len(ctx.Messages) {
+				totalTurns = len(ctx.Messages)
+			}
+			return latestHTML, earlier, totalTurns, ctx.Truncated
+		}
+	}
+	return webviews.RenderBoardMarkdown(fallbackText), nil, 0, false
+}
+
+func (s *Server) buildBoardPreviews(machineID string, refs []board.PreviewRef) []webviews.BoardPreviewCard {
+	if s.state.Board == nil || len(refs) == 0 {
+		return nil
+	}
+	var out []webviews.BoardPreviewCard
+	for _, prev := range refs {
+		fn, ok := prev.Filename()
+		if !ok || !s.state.Board.HasPreview(machineID, fn) {
+			continue
+		}
+		isHTML := prev.Kind == board.PreviewHTMLRender
+		kindLbl := "Visual Preview"
+		if isHTML {
+			kindLbl = "HTML Render"
+		}
+		title := prev.Title
+		if title == "" {
+			title = "Preview"
+		}
+		out = append(out, webviews.BoardPreviewCard{
+			KindLabel: kindLbl,
+			Title:     title,
+			URL:       fmt.Sprintf("/board/preview/%s/%s", machineID, fn),
+			IsHTML:    isHTML,
+		})
+	}
+	return out
+}
+
+func boardMatchesProject(selected, projectTitle, projectID string) bool {
+	if selected == "" {
+		return true
+	}
+	return strings.EqualFold(selected, projectTitle) || strings.EqualFold(selected, projectID)
+}
+
+func boardMatchesMachine(selected, machineID string) bool {
+	if selected == "" {
+		return true
+	}
+	return strings.EqualFold(selected, machineID)
+}
+
+func boardThreadStatusMeta(status board.ThreadStatus) (statusClass, ledClass, tone, label string) {
+	switch status {
+	case board.ThreadActive:
+		return "working", "pulse", "ok", "Running"
+	case board.ThreadWaitingOnYou:
+		return "waiting", "warn", "warn", "Waiting on you"
+	case board.ThreadFailed:
+		return "failed", "err", "err", "Failed"
+	case board.ThreadCompleted:
+		return "completed", "live", "ok", "Completed"
+	case board.ThreadIdle, board.ThreadArchived:
+		return "idle", "idle", "quiet", "Idle"
+	default:
+		return "idle", "idle", "quiet", string(status)
+	}
+}
+
+func boardFirstPR(prs []board.PR) (prURL string, prNum *int) {
+	for _, pr := range prs {
+		if board.IsSafeHTTPURL(pr.URL) {
+			prURL = pr.URL
+			if pr.Number > 0 && pr.Number <= 1_000_000_000 {
+				n := int(pr.Number) // #nosec G115 -- bounded above
+				prNum = &n
+			}
+			return prURL, prNum
+		}
+	}
+	return "", nil
+}
+
 // ---------------------------------------------------------------- Live Work Board
 
 func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
@@ -68,20 +279,42 @@ func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 	}
 	page := s.buildFramePage(r.Header, "/board", "Work Board", frame)
 
+	activeTab := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("tab")))
+	if activeTab != "running" && activeTab != "done" {
+		activeTab = "needs"
+	}
+	selectedProj := strings.TrimSpace(r.URL.Query().Get("project"))
+	if strings.EqualFold(selectedProj, "all") {
+		selectedProj = ""
+	}
+	selectedMach := strings.TrimSpace(r.URL.Query().Get("machine"))
+	if strings.EqualFold(selectedMach, "all") {
+		selectedMach = ""
+	}
+
+	desktopMachineID := s.desktopBoardMachineID(r.Header)
+
+	type needSortable struct {
+		priority uint8
+		item     webviews.BoardNeedItem
+	}
+
 	var (
-		needs        []webviews.BoardNeedItem
-		groups       []webviews.BoardWorkstreamGroup
-		done         []webviews.BoardDoneItem
-		machineRows  []webviews.BoardMachineRow
-		blockedRows  []webviews.BoardWorkstreamRow
-		workingRows  []webviews.BoardWorkstreamRow
-		reviewRows   []webviews.BoardWorkstreamRow
-		mergedRows   []webviews.BoardWorkstreamRow
-		projFilters  []webviews.BoardFilterChip
-		machFilters  []webviews.BoardFilterChip
-		selectedProj = r.URL.Query().Get("project")
-		selectedMach = r.URL.Query().Get("machine")
-		seenProj     = map[string]struct{}{}
+		needItems       []needSortable
+		groups          []webviews.BoardWorkstreamGroup
+		runningThreads  []webviews.BoardThreadItem
+		done            []webviews.BoardDoneItem
+		machineRows     []webviews.BoardMachineRow
+		recentResults   []webviews.BoardReplyResult
+		blockedRows     []webviews.BoardWorkstreamRow
+		workingRows     []webviews.BoardWorkstreamRow
+		reviewRows      []webviews.BoardWorkstreamRow
+		mergedRows      []webviews.BoardWorkstreamRow
+		projNames       []string
+		seenProj        = map[string]struct{}{}
+		machOptions     = []webviews.BoardFilterOption{{Value: "", Label: "All machines", Selected: selectedMach == ""}}
+		totalNeedsCount int
+		liveMachines    int
 	)
 
 	if s.state.Board != nil {
@@ -90,58 +323,148 @@ func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 			return strings.ToLower(reports[i].MachineName) < strings.ToLower(reports[j].MachineName)
 		})
 		for _, rep := range reports {
-			machFilters = append(machFilters, webviews.BoardFilterChip{
-				Value:     rep.MachineID,
-				Label:     rep.MachineName,
-				Href:      "/board?machine=" + rep.MachineID,
-				Active:    selectedMach == rep.MachineID,
-				Freshness: "live",
+			freshClass, freshLabel := boardMachineFreshness(rep.CollectedAt)
+			if freshClass == "live" {
+				liveMachines++
+			}
+			isThisMachine := desktopMachineID != "" && desktopMachineID == rep.MachineID
+			machOptions = append(machOptions, webviews.BoardFilterOption{
+				Value:    rep.MachineID,
+				Label:    rep.MachineName,
+				Selected: strings.EqualFold(selectedMach, rep.MachineID),
 			})
 			machineRows = append(machineRows, webviews.BoardMachineRow{
+				MachineID:            rep.MachineID,
 				MachineName:          rep.MachineName,
-				FreshnessClass:       "live",
-				FreshnessLabel:       "Live",
+				FreshnessClass:       freshClass,
+				FreshnessLabel:       freshLabel,
 				LastSeen:             formatRelTime(rep.CollectedAt),
 				ProjectsCount:        len(rep.Projects),
 				ThreadsCount:         len(rep.Threads),
 				RemoteActionsEnabled: rep.RemoteActionsEnabled,
-				IsThisMachine:        strings.EqualFold(rep.MachineName, s.state.HubName),
+				IsThisMachine:        isThisMachine,
 			})
+
 			projTitle := map[string]string{}
 			for _, p := range rep.Projects {
-				projTitle[p.ProjectID] = p.Title
-				if _, ok := seenProj[p.ProjectID]; !ok {
-					seenProj[p.ProjectID] = struct{}{}
-					projFilters = append(projFilters, webviews.BoardFilterChip{
-						Value:  p.ProjectID,
-						Label:  p.Title,
-						Href:   "/board?project=" + p.ProjectID,
-						Active: selectedProj == p.ProjectID,
-					})
+				title := strings.TrimSpace(p.Title)
+				if title == "" {
+					title = p.ProjectID
+				}
+				projTitle[p.ProjectID] = title
+				key := strings.ToLower(title)
+				if _, ok := seenProj[key]; !ok {
+					seenProj[key] = struct{}{}
+					projNames = append(projNames, title)
 				}
 			}
+
+			threadByID := make(map[string]board.Thread, len(rep.Threads))
+			for _, th := range rep.Threads {
+				threadByID[th.ThreadID] = th
+			}
+
+			machOK := boardMatchesMachine(selectedMach, rep.MachineID)
+
+			linkedThreads := map[string]struct{}{}
 			for _, ws := range rep.Workstreams {
+				pTitle := projTitle[ws.ProjectID]
+				if pTitle == "" {
+					pTitle = ws.ProjectID
+				}
+				if ws.ThreadRef != nil && *ws.ThreadRef != "" {
+					linkedThreads[*ws.ThreadRef] = struct{}{}
+				}
+				if !machOK || !boardMatchesProject(selectedProj, pTitle, ws.ProjectID) {
+					continue
+				}
 				branch := ""
 				if ws.Branch != nil {
 					branch = *ws.Branch
+				}
+				ownedPaths := ""
+				if ws.OwnedPaths != nil {
+					ownedPaths = *ws.OwnedPaths
+				}
+				verification := ""
+				if ws.Verification != nil {
+					verification = *ws.Verification
 				}
 				notes := ""
 				if ws.Notes != nil {
 					notes = *ws.Notes
 				}
+				var prURL string
+				var prNum *int
+				if ws.PRURL != nil && board.IsSafeHTTPURL(*ws.PRURL) {
+					prURL = *ws.PRURL
+				}
+				if ws.PRNumber != nil && *ws.PRNumber > 0 && *ws.PRNumber <= 1_000_000_000 {
+					n := int(*ws.PRNumber) // #nosec G115 -- bounded above
+					prNum = &n
+				}
+
+				var (
+					threadID     string
+					subagentsLbl string
+					updatedLbl   string
+					latestHTML   template.HTML
+					earlier      []webviews.BoardThreadTurn
+					totalTurns   int
+					truncated    bool
+					previews     []webviews.BoardPreviewCard
+				)
+				if ws.ThreadRef != nil {
+					if th, ok := threadByID[*ws.ThreadRef]; ok {
+						threadID = th.ThreadID
+						subagentsLbl = formatBoardSubagents(th.SubagentCounts)
+						updatedLbl = formatBoardTimestamp(th.UpdatedAt)
+						if branch == "" && th.Branch != nil {
+							branch = *th.Branch
+						}
+						if prURL == "" {
+							prURL, prNum = boardFirstPR(th.PullRequests)
+						}
+						fallback := notes
+						if th.LastAssistantSnippet != nil && strings.TrimSpace(*th.LastAssistantSnippet) != "" {
+							fallback = *th.LastAssistantSnippet
+						}
+						latestHTML, earlier, totalTurns, truncated = s.hydrateBoardContext(rep.MachineID, th.ContextRef, fallback)
+						previews = s.buildBoardPreviews(rep.MachineID, th.Previews)
+					}
+				}
+				if latestHTML == "" && notes != "" {
+					latestHTML = webviews.RenderBoardMarkdown(notes)
+				}
+
 				row := webviews.BoardWorkstreamRow{
-					ID:           ws.ID,
-					MachineID:    rep.MachineID,
-					MachineName:  rep.MachineName,
-					ProjectSlug:  ws.ProjectID,
-					ProjectTitle: projTitle[ws.ProjectID],
-					Title:        ws.Title,
-					PhaseClass:   string(ws.Phase),
-					LEDClass:     "live",
-					StatusTone:   "ok",
-					StatusLabel:  string(ws.Phase),
-					Branch:       branch,
-					Notes:        notes,
+					ReaderKey:            fmt.Sprintf("ws:%s:%s", rep.MachineID, ws.ID),
+					ID:                   ws.ID,
+					MachineID:            rep.MachineID,
+					MachineName:          rep.MachineName,
+					ProjectSlug:          pTitle,
+					ProjectTitle:         pTitle,
+					Title:                ws.Title,
+					PhaseClass:           string(ws.Phase),
+					LEDClass:             "live",
+					StatusTone:           "ok",
+					StatusLabel:          string(ws.Phase),
+					Branch:               branch,
+					OwnedPaths:           ownedPaths,
+					Verification:         verification,
+					Notes:                notes,
+					PRURL:                prURL,
+					PRNumber:             prNum,
+					SubagentsLabel:       subagentsLbl,
+					UpdatedLabel:         updatedLbl,
+					ThreadID:             threadID,
+					LatestMessageHTML:    latestHTML,
+					EarlierMessages:      earlier,
+					TotalTurns:           totalTurns,
+					Truncated:            truncated,
+					Previews:             previews,
+					RemoteActionsEnabled: rep.RemoteActionsEnabled,
+					IsThisMachine:        isThisMachine,
 				}
 				switch ws.Phase {
 				case board.WorkstreamBlocked:
@@ -173,43 +496,141 @@ func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 					workingRows = append(workingRows, row)
 				}
 			}
+
+			for _, th := range rep.Threads {
+				if th.Status == board.ThreadArchived {
+					continue
+				}
+				if _, alreadyInWS := linkedThreads[th.ThreadID]; alreadyInWS {
+					continue
+				}
+				pTitle := projTitle[th.ProjectID]
+				if pTitle == "" {
+					pTitle = th.ProjectID
+				}
+				if !machOK || !boardMatchesProject(selectedProj, pTitle, th.ProjectID) {
+					continue
+				}
+				branch := ""
+				if th.Branch != nil {
+					branch = *th.Branch
+				}
+				prURL, prNum := boardFirstPR(th.PullRequests)
+				fallback := ""
+				if th.LastAssistantSnippet != nil {
+					fallback = *th.LastAssistantSnippet
+				}
+				latestHTML, earlier, totalTurns, truncated := s.hydrateBoardContext(rep.MachineID, th.ContextRef, fallback)
+				previews := s.buildBoardPreviews(rep.MachineID, th.Previews)
+				statusClass, ledClass, tone, statusLabel := boardThreadStatusMeta(th.Status)
+				runningThreads = append(runningThreads, webviews.BoardThreadItem{
+					ReaderKey:            fmt.Sprintf("thr:%s:%s", rep.MachineID, th.ThreadID),
+					ThreadID:             th.ThreadID,
+					MachineID:            rep.MachineID,
+					MachineName:          rep.MachineName,
+					ProjectSlug:          pTitle,
+					ProjectTitle:         pTitle,
+					Title:                th.Title,
+					StatusClass:          statusClass,
+					LEDClass:             ledClass,
+					StatusTone:           tone,
+					StatusLabel:          statusLabel,
+					Branch:               branch,
+					UpdatedLabel:         formatBoardTimestamp(th.UpdatedAt),
+					PRURL:                prURL,
+					PRNumber:             prNum,
+					SubagentsLabel:       formatBoardSubagents(th.SubagentCounts),
+					LatestMessageHTML:    latestHTML,
+					EarlierMessages:      earlier,
+					TotalTurns:           totalTurns,
+					Truncated:            truncated,
+					Previews:             previews,
+					RemoteActionsEnabled: rep.RemoteActionsEnabled,
+					IsThisMachine:        isThisMachine,
+				})
+			}
+
 			for _, d := range rep.RecentDone {
+				pTitle := projTitle[d.ProjectID]
+				if pTitle == "" {
+					pTitle = d.ProjectID
+				}
+				if !machOK || !boardMatchesProject(selectedProj, pTitle, d.ProjectID) {
+					continue
+				}
 				completedAt := ""
 				if d.CompletedAt != nil {
 					completedAt = *d.CompletedAt
 				}
+				prOrCommit := ""
+				if d.PROrCommit != nil {
+					prOrCommit = *d.PROrCommit
+				} else if d.PRNumber != nil && *d.PRNumber > 0 {
+					prOrCommit = fmt.Sprintf("#%d", *d.PRNumber)
+				}
+				prURL := ""
+				if d.PRURL != nil && board.IsSafeHTTPURL(*d.PRURL) {
+					prURL = *d.PRURL
+				}
 				done = append(done, webviews.BoardDoneItem{
-					ProjectSlug:  d.ProjectID,
-					ProjectTitle: projTitle[d.ProjectID],
+					ProjectSlug:  pTitle,
+					ProjectTitle: pTitle,
 					MachineID:    rep.MachineID,
+					MachineName:  rep.MachineName,
 					Title:        d.Title,
+					PRURL:        prURL,
+					PROrCommit:   prOrCommit,
 					CompletedAt:  completedAt,
 				})
 			}
+
 			for _, item := range rep.WaitingOnYou {
-				var previews []webviews.BoardPreviewCard
-				for _, prev := range item.Previews {
-					fn, ok := prev.Filename()
-					if !ok || !s.state.Board.HasPreview(rep.MachineID, fn) {
-						continue
+				totalNeedsCount++
+				pTitle := strings.TrimSpace(item.ProjectTitle)
+				if pTitle != "" {
+					key := strings.ToLower(pTitle)
+					if _, ok := seenProj[key]; !ok {
+						seenProj[key] = struct{}{}
+						projNames = append(projNames, pTitle)
 					}
-					isHTML := prev.Kind == board.PreviewHTMLRender
-					kindLbl := "Image"
-					if isHTML {
-						kindLbl = "HTML"
-					}
-					title := prev.Title
-					if title == "" {
-						title = "Preview"
-					}
-					previews = append(previews, webviews.BoardPreviewCard{
-						KindLabel: kindLbl,
-						Title:     title,
-						URL:       fmt.Sprintf("/board/preview/%s/%s", rep.MachineID, fn),
-						IsHTML:    isHTML,
-					})
 				}
+				if !machOK || !boardMatchesProject(selectedProj, pTitle, "") {
+					continue
+				}
+
+				var (
+					branch         string
+					prURL          string
+					prNum          *int
+					subagentsLbl   string
+					ctxRef         = item.ContextRef
+					linkedPreviews []board.PreviewRef
+				)
+				if item.ThreadID != "" {
+					if th, ok := threadByID[item.ThreadID]; ok {
+						if th.Branch != nil {
+							branch = *th.Branch
+						}
+						prURL, prNum = boardFirstPR(th.PullRequests)
+						subagentsLbl = formatBoardSubagents(th.SubagentCounts)
+						if ctxRef == nil && th.ContextRef != nil {
+							ctxRef = th.ContextRef
+						}
+						linkedPreviews = th.Previews
+					}
+				}
+
+				previewRefs := item.Previews
+				if len(previewRefs) == 0 && len(linkedPreviews) > 0 {
+					previewRefs = linkedPreviews
+				}
+				previews := s.buildBoardPreviews(rep.MachineID, previewRefs)
+				latestHTML, earlier, totalTurns, truncated := s.hydrateBoardContext(rep.MachineID, ctxRef, item.ContextSnippet)
+
 				localOnly := boardLocalOnlyReason(item.Kind)
+				if localOnly == "" && !item.CanReplyViaCLI && item.Kind != board.BlockerWorkflowWait {
+					localOnly = fmt.Sprintf("Open in T3 Code on %s to respond to this item.", rep.MachineName)
+				}
 				wfRun := ""
 				if item.WorkflowRunID != nil {
 					wfRun = *item.WorkflowRunID
@@ -218,29 +639,89 @@ func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 				if item.WorkflowWaitName != nil {
 					wfWait = *item.WorkflowWaitName
 				}
-				needs = append(needs, webviews.BoardNeedItem{
-					ID:                   item.ID,
-					ProjectSlug:          item.ProjectTitle,
-					ProjectTitle:         item.ProjectTitle,
-					MachineID:            rep.MachineID,
-					MachineName:          rep.MachineName,
-					KindLabel:            boardBlockerKindLabel(item.Kind),
-					UpdatedLabel:         item.UpdatedAt,
-					Headline:             item.Headline,
-					ContextSnippet:       item.ContextSnippet,
-					Previews:             previews,
-					IsLocalOnlyKind:      localOnly != "",
-					LocalOnlyReason:      localOnly,
-					IsWorkflowWait:       item.Kind == board.BlockerWorkflowWait,
-					WorkflowRunID:        wfRun,
-					WorkflowWaitName:     wfWait,
-					RemoteActionsEnabled: rep.RemoteActionsEnabled,
-					IsThisMachine:        strings.EqualFold(rep.MachineName, s.state.HubName),
-					ThreadID:             item.ThreadID,
-					Choices:              item.Choices,
+
+				needItems = append(needItems, needSortable{
+					priority: item.SourcePriority,
+					item: webviews.BoardNeedItem{
+						ID:                   item.ID,
+						ProjectSlug:          pTitle,
+						ProjectTitle:         pTitle,
+						MachineID:            rep.MachineID,
+						MachineName:          rep.MachineName,
+						KindLabel:            boardBlockerKindLabel(item.Kind),
+						KindClass:            boardBlockerKindClass(item.Kind),
+						UpdatedLabel:         formatBoardTimestamp(item.UpdatedAt),
+						Headline:             item.Headline,
+						ContextSnippet:       item.ContextSnippet,
+						LatestMessageHTML:    latestHTML,
+						EarlierMessages:      earlier,
+						TotalTurns:           totalTurns,
+						Truncated:            truncated,
+						Branch:               branch,
+						PRURL:                prURL,
+						PRNumber:             prNum,
+						SubagentsLabel:       subagentsLbl,
+						Previews:             previews,
+						IsLocalOnlyKind:      localOnly != "",
+						LocalOnlyReason:      localOnly,
+						IsWorkflowWait:       item.Kind == board.BlockerWorkflowWait,
+						WorkflowRunID:        wfRun,
+						WorkflowWaitName:     wfWait,
+						RemoteActionsEnabled: rep.RemoteActionsEnabled,
+						IsThisMachine:        isThisMachine,
+						ThreadID:             item.ThreadID,
+						Choices:              item.Choices,
+					},
 				})
 			}
 		}
+
+		for _, res := range s.state.Board.ListRecentResults(20) {
+			msg := strings.TrimSpace(res.Message)
+			if msg == "" {
+				if res.OK {
+					msg = "Reply delivered (" + res.ID + ")"
+				} else {
+					msg = "Action failed (" + res.ID + ")"
+				}
+			}
+			recentResults = append(recentResults, webviews.BoardReplyResult{
+				OK:      res.OK,
+				Message: msg,
+				When:    formatRelTime(res.FinishedAt),
+			})
+		}
+	}
+
+	sort.SliceStable(needItems, func(i, j int) bool {
+		if needItems[i].priority != needItems[j].priority {
+			return needItems[i].priority < needItems[j].priority
+		}
+		if needItems[i].item.MachineName != needItems[j].item.MachineName {
+			return strings.ToLower(needItems[i].item.MachineName) < strings.ToLower(needItems[j].item.MachineName)
+		}
+		return needItems[i].item.ID < needItems[j].item.ID
+	})
+	needs := make([]webviews.BoardNeedItem, 0, len(needItems))
+	for _, n := range needItems {
+		needs = append(needs, n.item)
+	}
+
+	sort.Slice(projNames, func(i, j int) bool {
+		return strings.ToLower(projNames[i]) < strings.ToLower(projNames[j])
+	})
+	projOptions := make([]webviews.BoardFilterOption, 0, len(projNames)+1)
+	projOptions = append(projOptions, webviews.BoardFilterOption{
+		Value:    "",
+		Label:    "All projects",
+		Selected: selectedProj == "",
+	})
+	for _, name := range projNames {
+		projOptions = append(projOptions, webviews.BoardFilterOption{
+			Value:    name,
+			Label:    name,
+			Selected: strings.EqualFold(selectedProj, name),
+		})
 	}
 
 	if len(blockedRows) > 0 {
@@ -280,21 +761,29 @@ func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 	if len(machineRows) == 0 {
 		page.Totals = "No machines reporting yet"
 	} else {
-		page.Totals = fmt.Sprintf("%s · %d live", webviews.Plural(len(machineRows), "machine", "machines"), len(machineRows))
+		page.Totals = fmt.Sprintf("%s · %d live", webviews.Plural(len(machineRows), "machine", "machines"), liveMachines)
 	}
 	markFramesSelf(w)
 	s.renderPage(w, "board.html", webviews.BoardPage{
-		Page:                 page,
-		ProjectFilters:       projFilters,
-		MachineFilters:       machFilters,
-		SelectedProject:      selectedProj,
-		MultiMachine:         len(machineRows) > 1,
-		HasActiveWorkstreams: len(groups) > 0,
-		Needs:                needs,
-		Groups:               groups,
-		Done:                 done,
-		Machines:             machineRows,
+		Page:            page,
+		ActiveTab:       activeTab,
+		ProjectOptions:  projOptions,
+		MachineOptions:  machOptions,
+		SelectedProject: selectedProj,
+		SelectedMachine: selectedMach,
+		MultiMachine:    len(machineRows) > 1,
+		TotalNeedsCount: totalNeedsCount,
+		Needs:           needs,
+		Groups:          groups,
+		RunningThreads:  runningThreads,
+		Done:            done,
+		Machines:        machineRows,
+		RecentResults:   recentResults,
 	})
+}
+
+func boardWantsJSON(h http.Header) bool {
+	return wantsJSON(h) || strings.TrimSpace(h.Get("X-Requested-With")) != ""
 }
 
 func (s *Server) handleBoardAction(w http.ResponseWriter, r *http.Request) {
@@ -342,11 +831,15 @@ func (s *Server) handleBoardAction(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, status, err := hubapi.EnqueueBoardAction(s.state, machineID, act)
 	if err != nil {
+		if boardWantsJSON(r.Header) {
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
 		s.writeForbiddenOrJSON(w, r, status, err.Error())
 		return
 	}
 	s.state.UIEvents.BumpTopic(webauth.UITopicBoard)
-	if wantsJSON(r.Header) {
+	if boardWantsJSON(r.Header) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
