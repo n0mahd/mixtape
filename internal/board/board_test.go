@@ -647,8 +647,8 @@ func TestSyncOnceFailClosedRemoteActionsGateAndHubRoundTrip(t *testing.T) {
 				resp.MissingPreviews = nil
 			}
 			w.Header().Set("Content-Type", "application/json")
-			if err := json.NewEncoder(w).Encode(resp); err != nil {
-				t.Errorf("encode response: %v", err)
+			if encErr := json.NewEncoder(w).Encode(resp); encErr != nil {
+				t.Errorf("encode response: %v", encErr)
 			}
 		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/board/previews/"):
 			if _, err := io.ReadAll(r.Body); err != nil {
@@ -847,5 +847,490 @@ func TestClientSettingsAndReplyToThread(t *testing.T) {
 	}
 	if !resp.OK || resp.TargetMachineID != "devbox" || resp.ID != "act-queued-1" {
 		t.Fatalf("unexpected ReplyToThread response: %+v", resp)
+	}
+}
+
+func TestCollectMultiTurnContextsPreviewsAndSyncUpload(t *testing.T) {
+	sqlite3Bin := FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 binary not on PATH")
+	}
+
+	tmp := t.TempDir()
+	userdata := filepath.Join(tmp, ".t3", "userdata")
+	attDir := filepath.Join(userdata, "attachments")
+	ws := filepath.Join(tmp, "projects", "mixtape")
+	if err := os.MkdirAll(attDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, ".t3-project"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(attDir, "att-coord.html"), []byte("<h1>Chart</h1>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(attDir, "img-early.png"), []byte("PNG-EARLY"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	boardMd := "## Waiting on You\n" +
+		"- **Approve deploy:** Coordinator waiting on rollout sign-off [choices: Ship | Hold]\n"
+	if err := os.WriteFile(filepath.Join(ws, ".t3-project", "board.md"), []byte(boardMd), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	earlyBody := strings.Repeat("a", 16*1024)
+	newestTrimBody := strings.Repeat("b", 24*1024) + " Newest reply must remain intact."
+	dbPath := filepath.Join(userdata, "statev2.sqlite")
+	schemaAndData := fmt.Sprintf(`
+CREATE TABLE projection_projects (
+  project_id TEXT PRIMARY KEY,
+  title TEXT,
+  workspace_root TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT
+);
+CREATE TABLE orchestration_v2_projection_threads (
+  thread_id TEXT PRIMARY KEY,
+  project_id TEXT,
+  title TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT,
+  payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_runs (
+  run_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  status TEXT,
+  ordinal INTEGER,
+  completed_at TEXT
+);
+CREATE TABLE orchestration_v2_projection_turn_items (
+  turn_item_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  type TEXT,
+  status TEXT,
+  updated_at TEXT,
+  payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_messages (
+  message_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  role TEXT,
+  created_at TEXT,
+  payload_json TEXT
+);
+
+INSERT INTO projection_projects VALUES ('proj-1', 'Mixtape', '%s', '2026-12-20T01:00:00.000Z', NULL, NULL);
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-coord', 'proj-1', 'Mixtape Coordinator', '2026-12-20T01:30:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:20:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-trim', 'proj-1', 'Large Thread', '2026-12-20T01:25:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:20:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-1', 'thr-coord', 'completed', 1, '2026-12-20T01:30:00.000Z');
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-2', 'thr-trim', 'completed', 1, '2026-12-20T01:25:00.000Z');
+INSERT INTO orchestration_v2_projection_turn_items VALUES (
+  'ti-1', 'thr-coord', 'dynamic_tool', 'completed', '2026-12-20T01:29:00.000Z',
+  '{"toolName":"t3-code.html_render","output":"{\"htmlRender\":{\"attachmentId\":\"att-coord\",\"title\":\"Chart\",\"height\":320}}"}'
+);
+
+-- Coordinator multi-turn: earlier assistant message has image, streaming message must be excluded, secret redacted.
+INSERT INTO orchestration_v2_projection_messages VALUES (
+  'm1', 'thr-coord', 'user', '2026-12-20T01:01:00.000Z',
+  '{"text":"Build the chart"}'
+);
+INSERT INTO orchestration_v2_projection_messages VALUES (
+  'm2', 'thr-coord', 'assistant', '2026-12-20T01:02:00.000Z',
+  '{"text":"Attached early mockup with key ghp_1234567890abcdef1234567890abcdef","attachments":[{"type":"image","id":"img-early","mimeType":"image/png","name":"Early Mockup"}]}'
+);
+INSERT INTO orchestration_v2_projection_messages VALUES (
+  'm3', 'thr-coord', 'assistant', '2026-12-20T01:03:00.000Z',
+  '{"text":"Final status update ready for review."}'
+);
+INSERT INTO orchestration_v2_projection_messages VALUES (
+  'm4', 'thr-coord', 'assistant', '2026-12-20T01:04:00.000Z',
+  '{"text":"Partial streaming token...","streaming":true}'
+);
+
+-- Large thread exceeding 128 KiB total (7 earlier 16 KiB turns + 24 KiB newest turn = 136 KiB):
+-- oldest turns dropped, newest assistant reply preserved.
+INSERT INTO orchestration_v2_projection_messages VALUES ('t1', 'thr-trim', 'user', '2026-12-20T01:01:00.000Z', '{"text":"%s"}');
+INSERT INTO orchestration_v2_projection_messages VALUES ('t2', 'thr-trim', 'assistant', '2026-12-20T01:02:00.000Z', '{"text":"%s"}');
+INSERT INTO orchestration_v2_projection_messages VALUES ('t3', 'thr-trim', 'user', '2026-12-20T01:03:00.000Z', '{"text":"%s"}');
+INSERT INTO orchestration_v2_projection_messages VALUES ('t4', 'thr-trim', 'assistant', '2026-12-20T01:04:00.000Z', '{"text":"%s"}');
+INSERT INTO orchestration_v2_projection_messages VALUES ('t5', 'thr-trim', 'user', '2026-12-20T01:05:00.000Z', '{"text":"%s"}');
+INSERT INTO orchestration_v2_projection_messages VALUES ('t6', 'thr-trim', 'assistant', '2026-12-20T01:06:00.000Z', '{"text":"%s"}');
+INSERT INTO orchestration_v2_projection_messages VALUES ('t7', 'thr-trim', 'user', '2026-12-20T01:07:00.000Z', '{"text":"%s"}');
+INSERT INTO orchestration_v2_projection_messages VALUES ('t8', 'thr-trim', 'assistant', '2026-12-20T01:08:00.000Z', '{"text":"%s"}');
+`, strings.ReplaceAll(ws, "'", "''"), earlyBody, earlyBody, earlyBody, earlyBody, earlyBody, earlyBody, earlyBody, newestTrimBody) // pre-commit:allow-secret
+
+	ctx := context.Background()
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	initCmd := exec.CommandContext(ctx, sqlite3Bin, dbPath)
+	initCmd.Stdin = strings.NewReader(schemaAndData)
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 seed failed: %v: %s", err, string(out))
+	}
+
+	colCfg := CollectorConfig{
+		T3UserdataDir: userdata,
+		MachineID:     "devbox",
+		MachineName:   "Devbox",
+		SQLite3Bin:    sqlite3Bin,
+		SQLiteTimeout: DefaultSQLiteTimeout,
+	}
+	collected, err := CollectMachineBoardWithContexts(ctx, colCfg)
+	if err != nil {
+		t.Fatalf("CollectMachineBoardWithContexts: %v", err)
+	}
+
+	// Verify coordinator thread context (chronological, streaming excluded, secret redacted, multi-message image preview).
+	var coordThread, trimThread *coreboard.Thread
+	for i := range collected.Report.Threads {
+		switch collected.Report.Threads[i].ThreadID {
+		case "thr-coord":
+			coordThread = &collected.Report.Threads[i]
+		case "thr-trim":
+			trimThread = &collected.Report.Threads[i]
+		}
+	}
+	if coordThread == nil || coordThread.ContextRef == nil {
+		t.Fatalf("expected thr-coord with ContextRef, got %+v", coordThread)
+	}
+	coordBlob := collected.Contexts[coordThread.ContextRef.SHA256]
+	var coordCtx coreboard.ThreadContext
+	if decErr := json.Unmarshal(coordBlob, &coordCtx); decErr != nil {
+		t.Fatalf("decode coord context: %v", decErr)
+	}
+	if len(coordCtx.Messages) != 3 {
+		t.Fatalf("expected 3 non-streaming messages, got %d: %+v", len(coordCtx.Messages), coordCtx.Messages)
+	}
+	if coordCtx.Messages[0].ID != "m1" || coordCtx.Messages[1].ID != "m2" || coordCtx.Messages[2].ID != "m3" {
+		t.Fatalf("expected chronological order [m1,m2,m3], got %+v", coordCtx.Messages)
+	}
+	if strings.Contains(coordCtx.Messages[1].Text, "ghp_") {
+		t.Fatalf("expected secret in m2 to be redacted: %q", coordCtx.Messages[1].Text)
+	}
+
+	// Earlier assistant message's image + html_render both present on thread AND propagated to board_md_waiting need.
+	var sawHTML, sawEarlyImg bool
+	for _, p := range coordThread.Previews {
+		if p.AttachmentID == "att-coord" {
+			sawHTML = true
+		}
+		if p.AttachmentID == "img-early" {
+			sawEarlyImg = true
+		}
+	}
+	if !sawHTML || !sawEarlyImg {
+		t.Fatalf("expected both html_render (%v) and earlier message image (%v) in previews: %+v", sawHTML, sawEarlyImg, coordThread.Previews)
+	}
+
+	if len(collected.Report.WaitingOnYou) != 1 {
+		t.Fatalf("expected 1 board_md_waiting need, got %+v", collected.Report.WaitingOnYou)
+	}
+	need := collected.Report.WaitingOnYou[0]
+	if need.ContextRef == nil || need.ContextRef.SHA256 != coordThread.ContextRef.SHA256 {
+		t.Fatalf("board_md_waiting did not inherit coordinator ContextRef: %+v", need.ContextRef)
+	}
+	if len(need.Previews) != 2 {
+		t.Fatalf("board_md_waiting did not inherit coordinator Previews: %+v", need.Previews)
+	}
+
+	// Verify trimmed large thread dropped oldest turns, kept newest reply, and stayed <= 128 KiB.
+	if trimThread == nil || trimThread.ContextRef == nil {
+		t.Fatalf("expected thr-trim with ContextRef")
+	}
+	trimBlob := collected.Contexts[trimThread.ContextRef.SHA256]
+	if len(trimBlob) > coreboard.MaxThreadContextBytes {
+		t.Fatalf("trimBlob exceeded 128 KiB: %d", len(trimBlob))
+	}
+	var trimCtx coreboard.ThreadContext
+	if decErr := json.Unmarshal(trimBlob, &trimCtx); decErr != nil {
+		t.Fatalf("decode trim context: %v", decErr)
+	}
+	if !trimCtx.Truncated || trimCtx.Messages[len(trimCtx.Messages)-1].ID != "t8" {
+		t.Fatalf("expected truncated context preserving newest turn t8, got %+v", trimCtx)
+	}
+
+	// Verify SyncOnce uploads MissingContexts & MissingPreviews ONLY when requested.
+	var mu sync.Mutex
+	var uploadedContexts []string
+	var uploadedPreviews []string
+	wantMissing := true
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/board/report":
+			resp := coreboard.ReportResponse{Changed: true}
+			if wantMissing {
+				resp.MissingPreviews = []string{"att-coord.html", "img-early.png"}
+				resp.MissingContexts = []string{coordThread.ContextRef.SHA256}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if encErr := json.NewEncoder(w).Encode(resp); encErr != nil {
+				t.Errorf("encode response: %v", encErr)
+			}
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/board/previews/"):
+			uploadedPreviews = append(uploadedPreviews, strings.TrimPrefix(r.URL.Path, "/api/board/previews/"))
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/board/contexts/"):
+			uploadedContexts = append(uploadedContexts, strings.TrimPrefix(r.URL.Path, "/api/board/contexts/"))
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewHubClient(srv.URL, NewSecretToken("tok"), srv.Client())
+	var st SyncState
+	out1, err := SyncOnce(ctx, SyncConfig{}, client, &st, colCfg, ActionRunnerConfig{Home: tmp}, true)
+	if err != nil {
+		t.Fatalf("SyncOnce #1: %v", err)
+	}
+	if out1.PreviewsUploaded != 2 || out1.ContextsUploaded != 1 {
+		t.Fatalf("SyncOnce #1 unexpected counts: %+v", out1)
+	}
+	if len(uploadedContexts) != 1 || uploadedContexts[0] != coordThread.ContextRef.SHA256 {
+		t.Fatalf("uploadedContexts = %v", uploadedContexts)
+	}
+
+	// Second sync when hub asks for nothing: 0 uploads.
+	mu.Lock()
+	wantMissing = false
+	mu.Unlock()
+	out2, err := SyncOnce(ctx, SyncConfig{}, client, &st, colCfg, ActionRunnerConfig{Home: tmp}, true)
+	if err != nil {
+		t.Fatalf("SyncOnce #2: %v", err)
+	}
+	if out2.PreviewsUploaded != 0 || out2.ContextsUploaded != 0 {
+		t.Fatalf("SyncOnce #2 expected 0 uploads, got %+v", out2)
+	}
+}
+
+func TestThreadMessagesIsolationBoundsPriorityAndImageOnlyTurns(t *testing.T) {
+	sqlite3Bin := FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 binary not on PATH")
+	}
+
+	tmp := t.TempDir()
+	userdata := filepath.Join(tmp, ".t3", "userdata")
+	attDir := filepath.Join(userdata, "attachments")
+	ws := filepath.Join(tmp, "projects", "mixtape")
+	if err := os.MkdirAll(attDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(attDir, "img-only.png"), []byte("PNG-ONLY"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var sqlBuf strings.Builder
+	fmt.Fprintf(&sqlBuf, `
+CREATE TABLE projection_projects (
+  project_id TEXT PRIMARY KEY,
+  title TEXT,
+  workspace_root TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT
+);
+CREATE TABLE orchestration_v2_projection_threads (
+  thread_id TEXT PRIMARY KEY,
+  project_id TEXT,
+  title TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT,
+  payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_messages (
+  message_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  role TEXT,
+  created_at TEXT,
+  payload_json TEXT
+);
+INSERT INTO projection_projects VALUES ('proj-1', 'Mixtape', '%s', '2026-12-20T01:00:00.000Z', NULL, NULL);
+`, strings.ReplaceAll(ws, "'", "''"))
+
+	// Seed 26 active threads without unsettledAt (newer updated_at), PLUS 1 older explicitly unsettled thread.
+	// Unsettled thread must be prioritized into the maxContextThreads (24) window ahead of newer non-unsettled threads.
+	for i := 1; i <= maxContextThreads+2; i++ {
+		tid := fmt.Sprintf("thr-idle-%02d", i)
+		updated := fmt.Sprintf("2026-12-20T02:%02d:00.000Z", i)
+		fmt.Fprintf(&sqlBuf,
+			"INSERT INTO orchestration_v2_projection_threads VALUES ('%s', 'proj-1', 'Idle %d', '%s', NULL, NULL, '{}');\n"+
+				"INSERT INTO orchestration_v2_projection_messages VALUES ('m-%s', '%s', 'assistant', '%s', '{\"text\":\"idle reply %d\"}');\n",
+			tid, i, updated, tid, tid, updated, i,
+		)
+	}
+	// Older unsettled thread with:
+	// - m1: earlier text turn > 16 KiB (must be capped at 16 KiB in SQL) + oversized attachments (> 16 KiB, must be NULLed)
+	// - m2: image-only turn with empty text (must be collected for previews, omitted from ThreadContext.Messages, not counted in TotalTurns)
+	// - m3: newest text turn > 16 KiB (must keep up to 48 KiB)
+	hugeAttachments := fmt.Sprintf(`[{"type":"image","id":"img-huge","mimeType":"image/png","name":"%s"}]`, strings.Repeat("x", maxContextAttachmentsJSONBytes+256))
+	earlierLong := strings.Repeat("e", 24*1024)
+	newestLong := strings.Repeat("n", 30*1024)
+	fmt.Fprintf(&sqlBuf, `
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-unsettled-old', 'proj-1', 'Old Unsettled', '2026-12-20T00:10:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T00:09:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_messages VALUES (
+  'u1', 'thr-unsettled-old', 'user', '2026-12-20T00:01:00.000Z',
+  '{"text":"%s","attachments":%s}'
+);
+INSERT INTO orchestration_v2_projection_messages VALUES (
+  'u2', 'thr-unsettled-old', 'assistant', '2026-12-20T00:02:00.000Z',
+  '{"text":"","attachments":[{"type":"image","id":"img-only","mimeType":"image/png","name":"Image Only"}]}'
+);
+INSERT INTO orchestration_v2_projection_messages VALUES (
+  'u3', 'thr-unsettled-old', 'assistant', '2026-12-20T00:03:00.000Z',
+  '{"text":"%s"}'
+);
+`, earlierLong, hugeAttachments, newestLong)
+
+	dbPath := filepath.Join(userdata, "statev2.sqlite")
+	ctx := context.Background()
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	initCmd := exec.CommandContext(ctx, sqlite3Bin, dbPath)
+	initCmd.Stdin = strings.NewReader(sqlBuf.String())
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 seed failed: %v: %s", err, string(out))
+	}
+
+	// 1. Verify priority, bounds, and image-only turn handling in ReadT3Snapshot + CollectMachineBoardWithContexts.
+	snap, found, err := ReadT3Snapshot(ctx, userdata, sqlite3Bin, DefaultSQLiteTimeout)
+	if err != nil || !found {
+		t.Fatalf("ReadT3Snapshot = (%v, %v)", found, err)
+	}
+	queriedThreads := make(map[string]bool)
+	var u1, u2, u3 *RawThreadMessage
+	for i := range snap.ThreadMessages {
+		m := &snap.ThreadMessages[i]
+		queriedThreads[m.ThreadID] = true
+		switch m.MessageID {
+		case "u1":
+			u1 = m
+		case "u2":
+			u2 = m
+		case "u3":
+			u3 = m
+		}
+	}
+	if len(queriedThreads) != maxContextThreads {
+		t.Fatalf("expected %d context threads, got %d", maxContextThreads, len(queriedThreads))
+	}
+	if !queriedThreads["thr-unsettled-old"] {
+		t.Fatalf("expected unsettled thread thr-unsettled-old to be prioritized into context window")
+	}
+	if u1 == nil || u2 == nil || u3 == nil {
+		t.Fatalf("expected u1, u2, u3 in ThreadMessages, got u1=%v u2=%v u3=%v", u1 != nil, u2 != nil, u3 != nil)
+	}
+	if len(u1.Text) != maxEarlierContextMessageBytes {
+		t.Fatalf("expected earlier turn u1 capped at %d bytes, got %d", maxEarlierContextMessageBytes, len(u1.Text))
+	}
+	if u1.AttachmentsJSON != nil {
+		t.Fatalf("expected oversized attachments_json (> %d bytes) to be NULLed, got len=%d", maxContextAttachmentsJSONBytes, len(*u1.AttachmentsJSON))
+	}
+	if len(u3.Text) != len(newestLong) {
+		t.Fatalf("expected newest turn u3 to preserve %d bytes (up to 48 KiB), got %d", len(newestLong), len(u3.Text))
+	}
+	if u1.TotalTurns != 2 || u2.TotalTurns != 2 || u3.TotalTurns != 2 {
+		t.Fatalf("expected TotalTurns=2 (text turns only), got u1=%d u2=%d u3=%d", u1.TotalTurns, u2.TotalTurns, u3.TotalTurns)
+	}
+
+	collected, err := CollectMachineBoardWithContexts(ctx, CollectorConfig{
+		T3UserdataDir: userdata,
+		MachineID:     "devbox",
+		MachineName:   "Devbox",
+		SQLite3Bin:    sqlite3Bin,
+		SQLiteTimeout: DefaultSQLiteTimeout,
+	})
+	if err != nil {
+		t.Fatalf("CollectMachineBoardWithContexts: %v", err)
+	}
+	var unsettledThread *coreboard.Thread
+	for i := range collected.Report.Threads {
+		if collected.Report.Threads[i].ThreadID == "thr-unsettled-old" {
+			unsettledThread = &collected.Report.Threads[i]
+			break
+		}
+	}
+	if unsettledThread == nil || unsettledThread.ContextRef == nil {
+		t.Fatalf("expected thr-unsettled-old with ContextRef, got %+v", unsettledThread)
+	}
+	var sawImgOnly bool
+	for _, p := range unsettledThread.Previews {
+		if p.AttachmentID == "img-only" && p.Kind == coreboard.PreviewImage {
+			sawImgOnly = true
+		}
+	}
+	if !sawImgOnly {
+		t.Fatalf("expected image-only earlier turn attachment img-only in previews: %+v", unsettledThread.Previews)
+	}
+	var tc coreboard.ThreadContext
+	if decErr := json.Unmarshal(collected.Contexts[unsettledThread.ContextRef.SHA256], &tc); decErr != nil {
+		t.Fatalf("decode thread context: %v", decErr)
+	}
+	if len(tc.Messages) != 2 || tc.Messages[0].ID != "u1" || tc.Messages[1].ID != "u3" {
+		t.Fatalf("expected only text turns [u1, u3] in ThreadContext, got %+v", tc.Messages)
+	}
+	if tc.TotalTurns != 2 || tc.Truncated {
+		t.Fatalf("expected TotalTurns=2 and Truncated=false, got TotalTurns=%d Truncated=%v", tc.TotalTurns, tc.Truncated)
+	}
+
+	// 2. Verify clean degradation when the isolated thread_message query errors or exceeds MaxSQLiteStdoutBytes.
+	for _, tcMode := range []struct {
+		name   string
+		branch string
+	}{
+		{
+			name:   "query_error",
+			branch: `echo "simulated thread_message error" >&2; exit 1`,
+		},
+		{
+			name:   "stdout_overflow",
+			branch: `dd if=/dev/zero bs=1048576 count=9 2>/dev/null | tr '\0' 'a'`,
+		},
+	} {
+		t.Run(tcMode.name, func(t *testing.T) {
+			wrapper := filepath.Join(tmp, "sqlite3-"+tcMode.name)
+			script := fmt.Sprintf("#!/bin/sh\n"+
+				"sql=\"$(cat)\"\n"+
+				"case \"$sql\" in\n"+
+				"  *\"'thread_message'\"*)\n"+
+				"    %s\n"+
+				"    ;;\n"+
+				"  *)\n"+
+				"    printf '%%s' \"$sql\" | exec %q \"$@\"\n"+
+				"    ;;\n"+
+				"esac\n", tcMode.branch, sqlite3Bin)
+			//nolint:gosec // G306: test helper executable script inside t.TempDir().
+			if writeErr := os.WriteFile(wrapper, []byte(script), 0o700); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			degraded, ok, readErr := ReadT3Snapshot(ctx, userdata, wrapper, DefaultSQLiteTimeout)
+			if readErr != nil || !ok {
+				t.Fatalf("expected clean degradation without error, got found=%v err=%v", ok, readErr)
+			}
+			if len(degraded.Projects) != 1 || len(degraded.Threads) != maxContextThreads+3 {
+				t.Fatalf("expected valid core projects/threads, got projects=%d threads=%d", len(degraded.Projects), len(degraded.Threads))
+			}
+			if len(degraded.ThreadMessages) != 0 {
+				t.Fatalf("expected empty ThreadMessages on degradation, got %d", len(degraded.ThreadMessages))
+			}
+		})
 	}
 }

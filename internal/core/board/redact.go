@@ -1,6 +1,7 @@
 package board
 
 import (
+	"encoding/json"
 	"strings"
 
 	"github.com/n0mahd/mixtape/internal/core/secret"
@@ -361,7 +362,18 @@ func sanitizeThread(t *Thread) {
 		sanitizeBlocker(&t.Blockers[i])
 	}
 	t.Previews = sanitizePreviews(t.Previews)
+	sanitizeContextRef(t.ContextRef)
 	t.LastAssistantSnippet = redactOptAndCap(t.LastAssistantSnippet, MaxSnippetBytes)
+}
+
+func sanitizeContextRef(ref *ThreadContextRef) {
+	if ref == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(ref.SHA256)
+	if IsValidSHA256Hex(trimmed) {
+		ref.SHA256 = strings.ToLower(trimmed)
+	}
 }
 
 func sanitizeNeed(n *NeedItem, reportMachineID string) {
@@ -385,6 +397,7 @@ func sanitizeNeed(n *NeedItem, reportMachineID string) {
 		n.WorkflowWaitName = nil
 	}
 	n.Previews = sanitizePreviews(n.Previews)
+	sanitizeContextRef(n.ContextRef)
 	n.UpdatedAt = redactAndCap(n.UpdatedAt, MaxHeadlineBytes)
 }
 
@@ -450,4 +463,79 @@ func (r *MachineReport) Sanitize() {
 // Sanitize redacts secrets from Message and caps it at MaxActionMessageBytes.
 func (r *ActionResult) Sanitize() {
 	r.Message = redactAndCap(r.Message, MaxActionMessageBytes)
+}
+
+// Sanitize redacts secrets from every message's Text, enforces strict role allowlist
+// and per-message byte caps, and drops oldest turns first so the canonical marshaled
+// JSON fits within MaxThreadContextBytes while preserving the newest reply.
+func (c *ThreadContext) Sanitize() {
+	if c == nil {
+		return
+	}
+	kept := make([]ThreadContextMessage, 0, len(c.Messages))
+	for _, m := range c.Messages {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role != "user" && role != "assistant" {
+			continue
+		}
+		text := strings.ReplaceAll(m.Text, "\x00", "")
+		text = redactAndCap(text, MaxContextMessageBodyBytes)
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		kept = append(kept, ThreadContextMessage{
+			ID:        strings.TrimSpace(m.ID),
+			Role:      role,
+			Text:      text,
+			CreatedAt: redactAndCap(m.CreatedAt, MaxHeadlineBytes),
+		})
+	}
+	if len(kept) > MaxContextMessages {
+		kept = kept[len(kept)-MaxContextMessages:]
+		c.Truncated = true
+	}
+	if c.TotalTurns < len(kept) {
+		c.TotalTurns = len(kept)
+	}
+	if c.TotalTurns > len(kept) {
+		c.Truncated = true
+	}
+	c.Messages = kept
+
+	for len(c.Messages) > 0 {
+		raw, err := json.Marshal(c)
+		if err == nil && len(raw) <= MaxThreadContextBytes {
+			return
+		}
+		if len(c.Messages) > 1 {
+			c.Messages = c.Messages[1:]
+			c.Truncated = true
+			continue
+		}
+		// Single newest message still exceeds MaxThreadContextBytes (e.g. heavy JSON escaping):
+		// scale its Text proportionally so heavily escaped payloads retain most of the budget
+		// instead of collapsing to 1 byte.
+		c.Truncated = true
+		curLen := len(c.Messages[0].Text)
+		if len(raw) <= MaxThreadContextBytes || curLen <= 1 {
+			break
+		}
+		budget := max(MaxThreadContextBytes-256, 1)
+		target := int((int64(curLen) * int64(budget)) / int64(len(raw)))
+		if target >= curLen {
+			target = curLen - 1
+		}
+		if target < 1 {
+			target = 1
+		}
+		trimmed := TruncateUTF8(c.Messages[0].Text, target)
+		if textHasSecret(trimmed) {
+			trimmed = secret.Hidden
+		}
+		if strings.TrimSpace(trimmed) == "" {
+			c.Messages = nil
+			return
+		}
+		c.Messages[0].Text = trimmed
+	}
 }

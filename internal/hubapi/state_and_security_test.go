@@ -2,6 +2,8 @@ package hubapi
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -256,5 +258,176 @@ func TestBoardPreviewRequiresAuthInPasskeyOnly(t *testing.T) {
 		strings.Contains(fmt.Sprintf("%v", entry), "super-secret-cookie-value") ||
 		strings.Contains(fmt.Sprintf("%#v", entry), "super-secret-cookie-value") {
 		t.Fatalf("CookieVaultEntry/SecretBytes leaked raw cookie value in formatting")
+	}
+}
+
+func TestBoardThreadContextsAndThreadPreviewsLifecycle(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	paired, err := th.state.Writer.Clients.Pair("workstation-ctx", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	machineBearer := "Bearer " + paired.Token
+	clients := th.state.Writer.Clients.List()
+	canonicalID := CanonicalMachineID(clients, clients[0])
+
+	ctxPayload := board.ThreadContext{
+		ThreadID: "thr-only",
+		Messages: []board.ThreadContextMessage{
+			{ID: "m1", Role: "user", Text: "Run the check", CreatedAt: "2026-12-20T01:00:00Z"},
+			{ID: "m2", Role: "assistant", Text: "All checks green.", CreatedAt: "2026-12-20T01:01:00Z"},
+		},
+		TotalTurns: 2,
+	}
+	ctxBytes := mustMarshalJSON(t, ctxPayload)
+	ctxSum := sha256.Sum256(ctxBytes)
+	ctxSHA := hex.EncodeToString(ctxSum[:])
+
+	needCtxPayload := board.ThreadContext{
+		ThreadID: "thr-need",
+		Messages: []board.ThreadContextMessage{
+			{ID: "m1", Role: "assistant", Text: "Ready to deploy?", CreatedAt: "2026-12-20T01:02:00Z"},
+		},
+		TotalTurns: 1,
+	}
+	needCtxBytes := mustMarshalJSON(t, needCtxPayload)
+	needCtxSum := sha256.Sum256(needCtxBytes)
+	needCtxSHA := hex.EncodeToString(needCtxSum[:])
+
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3, 4}
+	pngSum := sha256.Sum256(pngBytes)
+	pngSHA := hex.EncodeToString(pngSum[:])
+	pngMime := "image/png"
+
+	// 1. Report with preview + context ONLY on Threads AND another context on WaitingOnYou.
+	rep := board.MachineReport{
+		SchemaVersion: board.SchemaVersion,
+		MachineID:     canonicalID,
+		MachineName:   "workstation-ctx",
+		CollectedAt:   nowUnix(),
+		Projects:      []board.Project{},
+		Threads: []board.Thread{{
+			ThreadID:  "thr-only",
+			ProjectID: "p1",
+			Status:    board.ThreadCompleted,
+			Previews: []board.PreviewRef{{
+				AttachmentID: "thr-shot-1",
+				Kind:         board.PreviewImage,
+				Title:        "Thread Shot",
+				MIMEType:     &pngMime,
+				SHA256:       &pngSHA,
+			}},
+			ContextRef: &board.ThreadContextRef{
+				SHA256:       ctxSHA,
+				MessageCount: 2,
+				ByteLen:      len(ctxBytes),
+			},
+		}},
+		WaitingOnYou: []board.NeedItem{{
+			ID:        "need-1",
+			MachineID: canonicalID,
+			ThreadID:  "thr-need",
+			Headline:  "Ready to deploy?",
+			Kind:      board.BlockerAssistantQuestion,
+			ContextRef: &board.ThreadContextRef{
+				SHA256:       needCtxSHA,
+				MessageCount: 1,
+				ByteLen:      len(needCtxBytes),
+			},
+		}},
+		Workstreams: []board.Workstream{},
+		RecentDone:  []board.DoneItem{},
+	}
+
+	postReport := func(r board.MachineReport) board.ReportResponse {
+		t.Helper()
+		req := newReq(http.MethodPost, "/api/board/report", bytes.NewReader(mustMarshalJSON(t, r)))
+		req.Header.Set("Authorization", machineBearer)
+		rec := th.do(req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/board/report status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out board.ReportResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode ReportResponse: %v", err)
+		}
+		return out
+	}
+
+	resp1 := postReport(rep)
+	if len(resp1.MissingPreviews) != 1 || resp1.MissingPreviews[0] != "thr-shot-1.png" {
+		t.Fatalf("expected thread preview in MissingPreviews, got %v", resp1.MissingPreviews)
+	}
+	if len(resp1.MissingContexts) != 2 {
+		t.Fatalf("expected 2 MissingContexts (WaitingOnYou + Threads), got %v", resp1.MissingContexts)
+	}
+
+	// 2. PUT /api/board/contexts/{sha256} auth & validation gates.
+	// Unauthenticated -> 401.
+	if rec := th.do(newReq(http.MethodPut, "/api/board/contexts/"+ctxSHA, bytes.NewReader(ctxBytes))); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated PUT context, got %d", rec.Code)
+	}
+	// Unreferenced SHA -> 400.
+	unreferencedSHA := strings.Repeat("f", 64)
+	unrefReq := newReq(http.MethodPut, "/api/board/contexts/"+unreferencedSHA, bytes.NewReader(ctxBytes))
+	unrefReq.Header.Set("Authorization", machineBearer)
+	if rec := th.do(unrefReq); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unreferenced SHA, got %d", rec.Code)
+	}
+	// SHA mismatch -> 400.
+	mismatchReq := newReq(http.MethodPut, "/api/board/contexts/"+ctxSHA, bytes.NewReader(needCtxBytes))
+	mismatchReq.Header.Set("Authorization", machineBearer)
+	if rec := th.do(mismatchReq); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for SHA mismatch, got %d", rec.Code)
+	}
+	// Oversized body (> 128 KiB) -> 413.
+	oversized := bytes.Repeat([]byte("a"), board.MaxThreadContextBytes+1)
+	overReq := newReq(http.MethodPut, "/api/board/contexts/"+ctxSHA, bytes.NewReader(oversized))
+	overReq.Header.Set("Authorization", machineBearer)
+	if rec := th.do(overReq); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized context, got %d", rec.Code)
+	}
+
+	// 3. Valid upload -> 200 + UIEvents bumped.
+	genBefore := th.state.UIEvents.Current()
+	putCtxReq := newReq(http.MethodPut, "/api/board/contexts/"+ctxSHA, bytes.NewReader(ctxBytes))
+	putCtxReq.Header.Set("Authorization", machineBearer)
+	if rec := th.do(putCtxReq); rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/board/contexts/%s status=%d body=%s", ctxSHA, rec.Code, rec.Body.String())
+	}
+	if genAfter := th.state.UIEvents.Current(); genAfter <= genBefore {
+		t.Fatalf("expected UIEvents bumped after context upload (before=%d after=%d)", genBefore, genAfter)
+	}
+
+	// Thread-only preview upload verifies expectedSHA from rep.Threads.
+	badPrevReq := newReq(http.MethodPut, "/api/board/previews/thr-shot-1.png", bytes.NewReader([]byte("wrong-bytes")))
+	badPrevReq.Header.Set("Authorization", machineBearer)
+	if rec := th.do(badPrevReq); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for thread preview SHA mismatch, got %d", rec.Code)
+	}
+	goodPrevReq := newReq(http.MethodPut, "/api/board/previews/thr-shot-1.png", bytes.NewReader(pngBytes))
+	goodPrevReq.Header.Set("Authorization", machineBearer)
+	if rec := th.do(goodPrevReq); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid thread preview upload, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Repeat report omits uploaded SHA & preview from missing lists.
+	rep.CollectedAt++
+	resp2 := postReport(rep)
+	if len(resp2.MissingPreviews) != 0 {
+		t.Fatalf("expected 0 MissingPreviews after upload, got %v", resp2.MissingPreviews)
+	}
+	if len(resp2.MissingContexts) != 1 || resp2.MissingContexts[0] != needCtxSHA {
+		t.Fatalf("expected only %s in MissingContexts, got %v", needCtxSHA, resp2.MissingContexts)
+	}
+
+	// 5. Unpair purges contexts immediately.
+	if err := th.state.Writer.Clients.Remove(clients[0].ID); err != nil {
+		t.Fatalf("remove client: %v", err)
+	}
+	ForgetUnpairedBoard(th.state)
+	if th.state.Board.HasContext(canonicalID, ctxSHA) {
+		t.Fatalf("expected context blob purged on unpair")
 	}
 }
