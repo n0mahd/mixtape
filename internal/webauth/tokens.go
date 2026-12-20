@@ -2,7 +2,9 @@ package webauth
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,6 +18,27 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/safefs"
 )
+
+// SHA256Hex16 returns the lowercase 32-character hex prefix of the SHA-256
+// digest of s (first 16 bytes), matching Rust's mixtape_fs::edit::content_hash.
+func SHA256Hex16(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:16])
+}
+
+// matchTokenHash compares storedHash against both the 32-char Rust content_hash
+// and legacy 64-char full SHA-256 hex digest in constant time, failing closed
+// for empty or unexpected lengths.
+func matchTokenHash(storedHash, hash32, hash64 string) bool {
+	switch len(storedHash) {
+	case 32:
+		return SameSecret(storedHash, hash32)
+	case 64:
+		return SameSecret(storedHash, hash64)
+	default:
+		return false
+	}
+}
 
 const (
 	// CLITokenLastUsedEvery throttles last_used disk writes on busy CLI usage.
@@ -232,7 +255,7 @@ func (t *CLITokens) Create(name string) (CLIToken, SecretString, error) {
 	rec := diskCLIToken{
 		ID:        Token()[:16],
 		Name:      clean,
-		TokenHash: SHA256Hex(raw),
+		TokenHash: SHA256Hex16(raw),
 		Created:   t.nowUnix(),
 		LastUsed:  nil,
 	}
@@ -253,7 +276,8 @@ func (t *CLITokens) Authenticate(h http.Header) (CLIToken, bool) {
 	if !ok {
 		return CLIToken{}, false
 	}
-	hash := SHA256Hex(raw)
+	hash32 := SHA256Hex16(raw)
+	hash64 := SHA256Hex(raw)
 
 	t.mu.Lock()
 	if err := t.ensureFreshLocked(); err != nil {
@@ -262,7 +286,7 @@ func (t *CLITokens) Authenticate(h http.Header) (CLIToken, bool) {
 	}
 	var found *diskCLIToken
 	for i := range t.list {
-		if SameSecret(t.list[i].TokenHash, hash) {
+		if matchTokenHash(t.list[i].TokenHash, hash32, hash64) {
 			cp := t.list[i]
 			found = &cp
 		}
@@ -277,15 +301,14 @@ func (t *CLITokens) Authenticate(h http.Header) (CLIToken, bool) {
 		var updated *diskCLIToken
 		err := t.mutate(func(list *[]diskCLIToken) (bool, error) {
 			for i := range *list {
-				if SameSecret((*list)[i].TokenHash, hash) {
+				if matchTokenHash((*list)[i].TokenHash, hash32, hash64) {
 					v := now
 					(*list)[i].LastUsed = &v
 					cp := (*list)[i]
 					updated = &cp
-					return true, nil
 				}
 			}
-			return false, nil
+			return updated != nil, nil
 		})
 		if err == nil {
 			if updated == nil {
@@ -731,13 +754,14 @@ func (s *MachineTokenStore) Pair(machine, user, replacesToken string) (PairedMac
 	s.mu.Lock()
 	candidate := make([]diskMachineToken, 0, len(s.list)+1)
 	var gone []string
-	var oldHash string
+	var oldHash32, oldHash64 string
 	hasReplace := IsHex64(replacesToken)
 	if hasReplace {
-		oldHash = SHA256Hex(replacesToken)
+		oldHash32 = SHA256Hex16(replacesToken)
+		oldHash64 = SHA256Hex(replacesToken)
 	}
 	for _, item := range s.list {
-		if hasReplace && SameSecret(item.TokenHash, oldHash) {
+		if hasReplace && matchTokenHash(item.TokenHash, oldHash32, oldHash64) {
 			gone = append(gone, item.ID)
 			continue
 		}
@@ -748,7 +772,7 @@ func (s *MachineTokenStore) Pair(machine, user, replacesToken string) (PairedMac
 		ID:        id,
 		Machine:   assignedName,
 		User:      u,
-		TokenHash: SHA256Hex(rawTok),
+		TokenHash: SHA256Hex16(rawTok),
 		Paired:    s.nowUnix(),
 	})
 	if err := s.file.Save(candidate); err != nil {
@@ -777,13 +801,14 @@ func (s *MachineTokenStore) Authenticate(h http.Header) (MachineToken, bool) {
 	if !ok {
 		return MachineToken{}, false
 	}
-	hash := SHA256Hex(raw)
+	hash32 := SHA256Hex16(raw)
+	hash64 := SHA256Hex(raw)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var matched *diskMachineToken
 	for i := range s.list {
-		if SameSecret(s.list[i].TokenHash, hash) {
+		if matchTokenHash(s.list[i].TokenHash, hash32, hash64) {
 			cp := s.list[i]
 			matched = &cp
 		}

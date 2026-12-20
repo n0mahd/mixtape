@@ -12,7 +12,7 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/board"
-	"github.com/n0mahd/mixtape/internal/core/cookies"
+	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 )
 
 func TestFlagAcksSHA256InvalidatesOnEdit(t *testing.T) {
@@ -243,13 +243,18 @@ func TestBoardPreviewRequiresAuthInPasskeyOnly(t *testing.T) {
 		t.Fatalf("machine token GET %s failed: status=%d len=%d", previewPath, machineRec.Code, machineRec.Body.Len())
 	}
 
-	// Verify sealedCookieEntry redacts Value in both %s and %#v formatting.
-	entry := sealedCookieEntry{
-		Key:   cookies.CookieKey{Domain: "example.test", Name: "sid", Path: "/"},
-		Value: "super-secret-cookie-value",
+	// Verify CookieVaultEntry / SecretBytes redacts Value in %s, %v, and %#v formatting.
+	val := mcrypto.NewSecretBytes([]byte("super-secret-cookie-value"))
+	defer val.Zero()
+	entry := mcrypto.CookieVaultEntry{
+		Name:  "sid",
+		Path:  "/",
+		Value: val,
 	}
-	if strings.Contains(entry.String(), "super-secret-cookie-value") ||
+	if strings.Contains(val.String(), "super-secret-cookie-value") ||
+		strings.Contains(val.GoString(), "super-secret-cookie-value") ||
+		strings.Contains(fmt.Sprintf("%v", entry), "super-secret-cookie-value") ||
 		strings.Contains(fmt.Sprintf("%#v", entry), "super-secret-cookie-value") {
-		t.Fatalf("sealedCookieEntry leaked raw cookie value in String/GoString")
+		t.Fatalf("CookieVaultEntry/SecretBytes leaked raw cookie value in formatting")
 	}
 }

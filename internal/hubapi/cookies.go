@@ -1,14 +1,13 @@
 package hubapi
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,17 +28,20 @@ const (
 // Compile-time check that *CookieHub implements cookies.CookieStore.
 var _ cookies.CookieStore = (*CookieHub)(nil)
 
-type sealedCookieEntry struct {
-	Key   cookies.CookieKey `json:"key"`
-	Value string            `json:"value"`
+func zeroCookieVaultEntries(entries []mcrypto.CookieVaultEntry) {
+	for i := range entries {
+		if entries[i].Value != nil {
+			entries[i].Value.Zero()
+		}
+	}
 }
 
-func (e sealedCookieEntry) String() string {
-	return fmt.Sprintf("sealedCookieEntry{Key:%+v, Value:[REDACTED]}", e.Key)
-}
-
-func (e sealedCookieEntry) GoString() string {
-	return fmt.Sprintf("hubapi.sealedCookieEntry{Key:%#v, Value:\"[REDACTED]\"}", e.Key)
+func sameSealedBundle(a, b *mcrypto.SecretBytes) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ab, bb := a.Bytes(), b.Bytes()
+	return len(ab) == len(bb) && subtle.ConstantTimeCompare(ab, bb) == 1
 }
 
 // CookieHub implements cookies.CookieStore with metadata persisted in
@@ -110,8 +112,7 @@ func hostFromOrigin(origin string) string {
 }
 
 func domainVaultKey(domain string) string {
-	sum := sha256.Sum256([]byte("mixtape:cookie-domain:v1\x00" + strings.ToLower(domain)))
-	return hex.EncodeToString(sum[:16])
+	return mcrypto.CookieVaultEntryName(strings.ToLower(domain))
 }
 
 func (h *CookieHub) saveIndexLocked() error {
@@ -255,26 +256,27 @@ func (h *CookieHub) pruneVaultEntryLocked(domain string, remove cookies.CookieKe
 		return
 	}
 	defer sec.Zero()
-	var entries []sealedCookieEntry
-	if uerr := json.Unmarshal(sec.Bytes(), &entries); uerr != nil {
+	entries, derr := mcrypto.DecodeCookieVault(domain, sec.Bytes())
+	if derr != nil {
 		return
 	}
-	kept := entries[:0]
+	defer zeroCookieVaultEntries(entries)
+	kept := make([]mcrypto.CookieVaultEntry, 0, len(entries))
 	for _, e := range entries {
-		if e.Key != remove {
-			kept = append(kept, e)
+		if e.Name == remove.Name && e.Path == remove.Path {
+			continue
 		}
+		kept = append(kept, e)
 	}
 	if len(kept) == 0 {
 		_, delErr := h.vault.Delete(vkey)
 		ignoreErr(delErr)
 		return
 	}
-	raw, merr := json.Marshal(kept)
-	if merr != nil {
+	sb, eerr := mcrypto.EncodeCookieVault(domain, kept)
+	if eerr != nil {
 		return
 	}
-	sb := mcrypto.NewSecretBytes(raw)
 	defer sb.Zero()
 	ignoreErr(h.vault.Put(vkey, sb))
 }
@@ -477,26 +479,65 @@ func (h *CookieHub) Sync(clientID string, enabled bool, req cookies.SyncRequest)
 				byDomain[norm] = append(byDomain[norm], wc)
 				accepted++
 			}
-			for domain, list := range byDomain {
-				metas := make([]cookies.CookieMeta, 0, len(list))
-				sealed := make([]sealedCookieEntry, 0, len(list))
+			pushDomains := make([]string, 0, len(byDomain))
+			for domain := range byDomain {
+				pushDomains = append(pushDomains, domain)
+			}
+			sort.Strings(pushDomains)
+			for _, domain := range pushDomains {
+				list := byDomain[domain]
+				dedup := make(map[cookies.CookieKey]cookies.WireCookie, len(list))
 				for _, wc := range list {
+					dedup[wc.Meta.CookieKey] = wc
+				}
+				ordered := make([]cookies.WireCookie, 0, len(dedup))
+				for _, wc := range dedup {
+					ordered = append(ordered, wc)
+				}
+				sort.Slice(ordered, func(i, j int) bool {
+					if ordered[i].Meta.Name != ordered[j].Meta.Name {
+						return ordered[i].Meta.Name < ordered[j].Meta.Name
+					}
+					return ordered[i].Meta.Path < ordered[j].Meta.Path
+				})
+				metas := make([]cookies.CookieMeta, 0, len(ordered))
+				sealed := make([]mcrypto.CookieVaultEntry, 0, len(ordered))
+				for _, wc := range ordered {
 					metas = append(metas, wc.Meta)
 					val := ""
 					if wc.Value != nil {
 						val = wc.Value.Expose()
 					}
-					sealed = append(sealed, sealedCookieEntry{Key: wc.Meta.CookieKey, Value: val})
+					sealed = append(sealed, mcrypto.CookieVaultEntry{
+						Name:  wc.Meta.Name,
+						Path:  wc.Meta.Path,
+						Value: mcrypto.NewSecretBytes([]byte(val)),
+					})
 				}
-				raw, merr := json.Marshal(sealed)
-				if merr != nil {
-					return cookies.SyncAnswer{}, merr
+				sb, eerr := mcrypto.EncodeCookieVault(domain, sealed)
+				zeroCookieVaultEntries(sealed)
+				if eerr != nil {
+					return cookies.SyncAnswer{}, eerr
 				}
-				sb := mcrypto.NewSecretBytes(raw)
-				perr := h.vault.Put(domainVaultKey(domain), sb)
-				sb.Zero()
-				if perr != nil {
-					return cookies.SyncAnswer{}, perr
+				vkey := domainVaultKey(domain)
+				sameBundle := false
+				if existing, ok, gerr := h.vault.Get(vkey); gerr == nil && ok && existing != nil {
+					sameBundle = sameSealedBundle(existing, sb)
+					existing.Zero()
+				}
+				if !sameBundle {
+					perr := h.vault.Put(vkey, sb)
+					sb.Zero()
+					if perr != nil {
+						return cookies.SyncAnswer{}, perr
+					}
+				} else {
+					sb.Zero()
+				}
+				existingEntry, hasExisting := h.index.Domains[domain]
+				sameMeta := hasExisting && reflect.DeepEqual(existingEntry.Cookies, metas)
+				if sameBundle && sameMeta {
+					continue
 				}
 				gen := h.index.BumpGeneration()
 				h.index.Domains[domain] = cookies.DomainEntry{
@@ -562,25 +603,25 @@ func (h *CookieHub) Sync(clientID string, enabled bool, req cookies.SyncRequest)
 			if verr != nil || !ok || sec == nil {
 				continue
 			}
-			var sealed []sealedCookieEntry
-			uerr := json.Unmarshal(sec.Bytes(), &sealed)
+			decoded, derr := mcrypto.DecodeCookieVault(d, sec.Bytes())
 			sec.Zero()
-			if uerr != nil {
+			if derr != nil {
 				continue
 			}
-			valByKey := make(map[cookies.CookieKey]string, len(sealed))
-			for _, se := range sealed {
-				valByKey[se.Key] = se.Value
+			valByKey := make(map[cookies.CookieKey]*mcrypto.SecretBytes, len(decoded))
+			for _, se := range decoded {
+				valByKey[cookies.CookieKey{Domain: d, Name: se.Name, Path: se.Path}] = se.Value
 			}
 			ans.Domains = append(ans.Domains, d)
 			for _, meta := range entry.Cookies {
-				if val, exists := valByKey[meta.CookieKey]; exists {
+				if val, exists := valByKey[meta.CookieKey]; exists && val != nil {
 					ans.Cookies = append(ans.Cookies, cookies.WireCookie{
 						Meta:  meta,
-						Value: kernel.NewSecretString(val),
+						Value: kernel.NewSecretString(string(val.Bytes())),
 					})
 				}
 			}
+			zeroCookieVaultEntries(decoded)
 		}
 	}
 	return ans, nil
