@@ -175,7 +175,7 @@ func findReturnableMemoryNotes(paths Paths, cfg Config, state State, known []Che
 		Knowledge: knowledge,
 		Projects:  projects,
 	}
-	projGroups, _ := store.OutsideMemoryForMachine(srcs, placements.Keep, cfg.Machine)
+	projGroups, strayGroups := store.OutsideMemoryForMachine(srcs, placements.Keep, cfg.Machine)
 	var out []foundMemoryNote
 	for _, group := range projGroups {
 		if group.Kept {
@@ -202,6 +202,38 @@ func findReturnableMemoryNotes(paths Paths, cfg Config, state State, known []Che
 			}
 			out = append(out, foundMemoryNote{
 				project:   group.Project,
+				folderKey: folderKey,
+				file:      file,
+				bytes:     raw,
+				shown:     noteShown,
+			})
+		}
+	}
+	for _, stray := range strayGroups {
+		if stray.Kept {
+			continue
+		}
+		folderKey := filepath.Base(filepath.Dir(stray.Dir))
+		for _, file := range stray.Files {
+			noteShown := stray.Shown + "/" + file
+			if placements.Keep.Keeps(catalog.KeepMemory, noteShown) || placements.Keep.KeepsRemote(catalog.KeepMemory, cfg.Machine, noteShown) {
+				continue
+			}
+			full := filepath.Join(stray.Dir, file)
+			if err := safefs.CheckNoSymlinksAlong(full); err != nil {
+				continue
+			}
+			raw, rErr := safefs.ReadBoundedRegular(full, maxMemoryNoteBytes)
+			if rErr != nil {
+				continue
+			}
+			// Skip notes Mixtape already holds byte-for-byte in global memory.
+			inStore := filepath.Join(knowledge, "memory", file)
+			if existing, eErr := safefs.ReadBoundedRegular(inStore, maxMemoryNoteBytes); eErr == nil && bytes.Equal(existing, raw) {
+				continue
+			}
+			out = append(out, foundMemoryNote{
+				project:   "",
 				folderKey: folderKey,
 				file:      file,
 				bytes:     raw,

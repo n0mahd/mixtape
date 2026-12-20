@@ -431,13 +431,56 @@ func BuildProposalForKey(paths Paths, key string) (catalog.NewProposal, error) {
 	return catalog.NewProposal{}, fmt.Errorf("no outside item matching %q was found", key)
 }
 
+func resolveExistingPrefix(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, filepath.Clean(resolved))
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+	}
+}
+
+func hasCaseFoldedPathPrefix(path, prefix string) bool {
+	cp := strings.ToLower(filepath.Clean(path))
+	cpre := strings.ToLower(filepath.Clean(prefix))
+	if cp == cpre {
+		return true
+	}
+	if cpre == string(filepath.Separator) {
+		return strings.HasPrefix(cp, cpre)
+	}
+	return strings.HasPrefix(cp, cpre+string(filepath.Separator))
+}
+
 func isUnderAnyRoot(path string, roots []string) bool {
 	clean := filepath.Clean(path)
+	resolved := resolveExistingPrefix(clean)
 	for _, r := range roots {
 		if r == "" {
 			continue
 		}
-		if hasPathPrefix(clean, r) {
+		cleanRoot := filepath.Clean(r)
+		resolvedRoot := resolveExistingPrefix(cleanRoot)
+		if hasCaseFoldedPathPrefix(clean, cleanRoot) ||
+			hasCaseFoldedPathPrefix(resolved, cleanRoot) ||
+			hasCaseFoldedPathPrefix(clean, resolvedRoot) ||
+			hasCaseFoldedPathPrefix(resolved, resolvedRoot) {
 			return true
 		}
 	}

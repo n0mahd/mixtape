@@ -98,13 +98,20 @@ func PreviewManifest(ctx context.Context, paths Paths, cfg Config, manifest cryp
 func checkoutPreviewSources(ctx context.Context, paths Paths, manifest crypto.Manifest, hub SourceHub) (map[string]string, error) {
 	dirs := make(map[string]string)
 	for _, src := range manifest.Sources {
-		if src.ID.Kind == "project" {
+		if !feedsHome(src.ID) {
 			continue
 		}
 		key := SourceKey(src.ID)
 		what := previewSourceLabel(src.ID)
 		realDir := filepath.Join(paths.Sources, key)
 		prevDir := filepath.Join(paths.Preview, key)
+
+		if err := safefs.CheckNoSymlinksAlong(paths.Preview); err != nil {
+			return nil, fmt.Errorf("refusing to use preview directory %s: %w", paths.Preview, err)
+		}
+		if err := safefs.CheckNoSymlinksAlong(prevDir); err != nil {
+			return nil, fmt.Errorf("refusing to use preview directory %s: %w", prevDir, err)
+		}
 
 		repo, err := git.InitOrOpen(prevDir)
 		if err != nil {
@@ -170,6 +177,12 @@ func checkoutPreviewSources(ctx context.Context, paths Paths, manifest crypto.Ma
 			}
 		}
 
+		if err := safefs.CheckNoSymlinksAlong(paths.Preview); err != nil {
+			return nil, fmt.Errorf("refusing to use preview directory %s: %w", paths.Preview, err)
+		}
+		if err := safefs.CheckNoSymlinksAlong(prevDir); err != nil {
+			return nil, fmt.Errorf("refusing to use preview directory %s: %w", prevDir, err)
+		}
 		if err := repo.CheckoutDetached(commit, func([]git.LocalChange) error { return nil }); err != nil {
 			return nil, fmt.Errorf("couldn't fetch %s: %w", what, err)
 		}
@@ -245,12 +258,6 @@ func rebasePreviewAction(home string, act Action, from, to string) (Action, bool
 	case ActionSymlink:
 		if cur, err := os.Readlink(out.Path); err == nil && filepath.Clean(cur) == filepath.Clean(out.Target) {
 			return Action{}, false
-		}
-		// Refresh description cleanly in case a ReplaceLink became a no-op or stayed a link.
-		if strings.HasPrefix(out.Description, "repoint ") {
-			if cur, err := os.Readlink(out.Path); err == nil && filepath.Clean(cur) == filepath.Clean(out.Target) {
-				return Action{}, false
-			}
 		}
 		return out, true
 	case ActionWriteFile:

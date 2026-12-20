@@ -101,7 +101,12 @@ func GatewayPresent(home string) bool {
 	dir := filepath.Join(home, GatewayDir)
 	for _, name := range []string{"token", "auth", "headers.json"} {
 		data, err := safefs.ReadBoundedRegular(filepath.Join(dir, name), 8192)
-		if err != nil || len(strings.TrimSpace(string(data))) == 0 {
+		if err != nil {
+			return false
+		}
+		empty := len(strings.TrimSpace(string(data))) == 0
+		clear(data)
+		if empty {
 			return false
 		}
 	}
@@ -115,6 +120,7 @@ func ReadGatewayToken(home string) (SecretString, error) {
 	if err != nil {
 		return SecretString{}, fmt.Errorf("no gateway token on this machine yet; run `mxtp run` after pairing")
 	}
+	defer clear(data)
 	tok := NewSecretString(string(data))
 	if tok.IsEmpty() {
 		return SecretString{}, fmt.Errorf("gateway token file is empty; run `mxtp run`")
@@ -152,6 +158,7 @@ func StoreGatewayToken(home string, token SecretString) error {
 	if err != nil {
 		return err
 	}
+	defer clear(headersBytes)
 	files := [3]struct {
 		name string
 		data []byte
@@ -160,6 +167,11 @@ func StoreGatewayToken(home string, token SecretString) error {
 		{name: "auth", data: []byte("Bearer " + raw)},
 		{name: "headers.json", data: headersBytes},
 	}
+	defer func() {
+		for _, f := range files {
+			clear(f.data)
+		}
+	}()
 	for _, f := range files {
 		if err := safefs.WriteAtomicPath(filepath.Join(dir, f.name), f.data, 0o600); err != nil {
 			return fmt.Errorf("can't write the gateway token: %w", err)
@@ -200,7 +212,9 @@ func CheckGatewayVerdict(home, header string) GatewayVerdict {
 	if err != nil {
 		return GatewayReplace
 	}
-	sum := sha256.Sum256([]byte(tok.Expose()))
+	rawBytes := []byte(tok.Expose())
+	defer clear(rawBytes)
+	sum := sha256.Sum256(rawBytes)
 	if hex.EncodeToString(sum[:]) == strings.ToLower(wantHex) {
 		return GatewayFine
 	}

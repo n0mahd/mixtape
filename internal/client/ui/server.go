@@ -685,11 +685,21 @@ func waitForHolderAddress(addrPath string) (string, error) {
 }
 
 func ensurePrivateDir(dir string) error {
+	if err := safefs.CheckNoSymlinksAlong(dir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	if err := safefs.CheckNoSymlinksAlong(dir); err != nil {
 		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%s is not a real directory", dir)
 	}
 	return os.Chmod(dir, 0o700) //nolint:gosec // G302: private directory requires execute bit 0700
 }

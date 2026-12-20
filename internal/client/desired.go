@@ -224,7 +224,14 @@ func ReadDesired(knowledgeDir, publicDir string) Desired {
 				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
 				continue
 			}
-			if links, linkErr := store.LinksIn(hookDir); linkErr == nil && len(links) > 0 {
+			links, linkErr := store.LinksIn(hookDir)
+			if linkErr != nil {
+				msg := fmt.Sprintf("hook %s skipped: couldn't check its folder for links (%v)", hookName, linkErr)
+				out.Problems = append(out.Problems, msg)
+				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
+				continue
+			}
+			if len(links) > 0 {
 				msg := fmt.Sprintf("hook %s skipped: its folder holds a link (%s), so machines will skip this hook", hookName, links[0])
 				out.Problems = append(out.Problems, msg)
 				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
@@ -236,16 +243,19 @@ func ReadDesired(knowledgeDir, publicDir string) Desired {
 				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
 				continue
 			}
-			var needs hookNeeds
-			if rawScript, rErr := safefs.ReadBoundedRegular(script, 2*1024*1024); rErr == nil {
-				var ownMissing string
-				needs, ownMissing = readHookWrapperNeeds(hookDir, rawScript)
-				if ownMissing != "" {
-					msg := fmt.Sprintf("hook %s skipped: its %s calls %s, which isn't in its folder", hookName, runFile, ownMissing)
-					out.Problems = append(out.Problems, msg)
-					out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
-					continue
-				}
+			rawScript, rErr := safefs.ReadBoundedRegular(script, 2*1024*1024)
+			if rErr != nil {
+				msg := fmt.Sprintf("hook %s skipped: couldn't read its script %s (%v)", hookName, runFile, rErr)
+				out.Problems = append(out.Problems, msg)
+				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
+				continue
+			}
+			needs, ownMissing := readHookWrapperNeeds(hookDir, rawScript)
+			if ownMissing != "" {
+				msg := fmt.Sprintf("hook %s skipped: its %s calls %s, which isn't in its folder", hookName, runFile, ownMissing)
+				out.Problems = append(out.Problems, msg)
+				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
+				continue
 			}
 			if hk.Manifest.Machines != nil && len(hk.Manifest.Machines) == 0 {
 				msg := fmt.Sprintf("hook %s skipped: its machines list is empty, so it would run on no machine", hookName)

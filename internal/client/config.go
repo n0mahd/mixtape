@@ -608,7 +608,13 @@ func writePrivateConfig(path string, data []byte) error {
 }
 
 func ensurePrivateDir(dir string) error {
+	if err := safefs.CheckNoSymlinksAlong(dir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := safefs.CheckNoSymlinksAlong(dir); err != nil {
 		return err
 	}
 	info, err := os.Lstat(dir)

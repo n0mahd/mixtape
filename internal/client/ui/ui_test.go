@@ -380,3 +380,40 @@ func TestRunCreatesFreshNonexistentStateAndRuntimeDirs(t *testing.T) {
 		t.Fatalf("expected opener HTML to be removed on shutdown, got err=%v", err)
 	}
 }
+
+func TestEnsurePrivateDirRefusesSymlinkParentAndLeaf(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := os.MkdirAll(target, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o750); err != nil { //nolint:gosec // test non-0700 target mode
+		t.Fatal(err)
+	}
+
+	parentLink := filepath.Join(base, "parent-link")
+	if err := os.Symlink(target, parentLink); err != nil {
+		t.Fatal(err)
+	}
+	childUnderLink := filepath.Join(parentLink, "nested")
+	if err := ensurePrivateDir(childUnderLink); err == nil {
+		t.Fatalf("expected ensurePrivateDir to refuse symlinked parent %s", childUnderLink)
+	}
+	if _, err := os.Lstat(filepath.Join(target, "nested")); !os.IsNotExist(err) {
+		t.Fatalf("expected no directory created inside symlink target, got err=%v", err)
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o750 {
+		t.Fatalf("expected symlink target mode to remain 0750, got err=%v mode=%o", err, info.Mode().Perm())
+	}
+
+	leafLink := filepath.Join(base, "leaf-link")
+	if err := os.Symlink(target, leafLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateDir(leafLink); err == nil {
+		t.Fatalf("expected ensurePrivateDir to refuse symlinked leaf %s", leafLink)
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o750 {
+		t.Fatalf("expected symlink target mode to remain 0750 after leaf refusal, got err=%v mode=%o", err, info.Mode().Perm())
+	}
+}

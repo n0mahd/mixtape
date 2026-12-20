@@ -196,6 +196,11 @@ func (c *configComposer) applyToPlan(home string, plan *Plan) {
 		working := orig
 		existsNow := hasOrig
 		var changedWhats []string
+		type pendingAfter struct {
+			fn      func(changed bool)
+			changed bool
+		}
+		var afters []pendingAfter
 		failed := false
 		for _, s := range steps {
 			var in []byte
@@ -224,7 +229,7 @@ func (c *configComposer) applyToPlan(home string, plan *Plan) {
 				stepChanged = true
 			}
 			if s.after != nil {
-				s.after(stepChanged)
+				afters = append(afters, pendingAfter{fn: s.after, changed: stepChanged})
 			}
 		}
 		if failed || len(changedWhats) == 0 {
@@ -240,6 +245,9 @@ func (c *configComposer) applyToPlan(home string, plan *Plan) {
 					KeepBefore:  true,
 					Description: fmt.Sprintf("remove %s (Mixtape's entries were all it held)", shown),
 				})
+				for _, a := range afters {
+					a.fn(a.changed)
+				}
 			}
 			continue
 		}
@@ -257,6 +265,9 @@ func (c *configComposer) applyToPlan(home string, plan *Plan) {
 			KeepBefore:  hasOrig,
 			Description: fmt.Sprintf("write %s (%s)", shown, why),
 		})
+		for _, a := range afters {
+			a.fn(a.changed)
+		}
 	}
 }
 

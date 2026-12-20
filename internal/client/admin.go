@@ -986,6 +986,14 @@ func (r *adminRunner) runMCPSecrets(ctx context.Context, a parsedAdminArgs) erro
 		}
 		return nil
 	case "set":
+		for k := range a.flags {
+			if k != "--json" {
+				return errors.New("a key never goes on the command line; pipe it in or type it at the prompt")
+			}
+		}
+		if len(a.values) > 0 {
+			return errors.New("a key never goes on the command line; pipe it in or type it at the prompt")
+		}
 		name, err := safeSeg(a.word(2), "secret")
 		if err != nil {
 			return err
