@@ -6,7 +6,6 @@ import (
 	"go/token"
 	"math/bits"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -526,22 +525,124 @@ func TestProductionCodeHasZeroIOImports(t *testing.T) {
 	}
 }
 
-// TestAll50GoldenFixturesVerified asserts every single file in
-// crates/mixtape-harness/tests/fixtures/ (all 50) is exercised by our Go test suite.
-func TestZAll50GoldenFixturesVerified(t *testing.T) {
-	all := collectAllFixtures(t)
-	if len(all) != 50 {
-		t.Fatalf("expected 50 fixture files under %s, found %d", fixturesRoot, len(all))
+func TestTOMLDepthCapAndSpaceDatetime(t *testing.T) {
+	// Deeply nested arrays (>128) must return a clean parse error.
+	deepArr := "a = " + strings.Repeat("[", maxTOMLDepth+5) + strings.Repeat("]", maxTOMLDepth+5) + "\n"
+	if _, err := parseTOMLDoc(deepArr); err == nil {
+		t.Fatalf("expected depth error for deeply nested TOML array")
 	}
-	usedFixturesMu.Lock()
-	defer usedFixturesMu.Unlock()
-	var missing []string
-	for _, rel := range all {
-		if _, ok := usedFixtures[filepath.ToSlash(rel)]; !ok {
-			missing = append(missing, rel)
+
+	// Deeply nested inline tables (>128) must return a clean parse error.
+	deepTbl := "t = " + strings.Repeat("{a = ", maxTOMLDepth+5) + "1" + strings.Repeat("}", maxTOMLDepth+5) + "\n"
+	if _, err := parseTOMLDoc(deepTbl); err == nil {
+		t.Fatalf("expected depth error for deeply nested TOML inline table")
+	}
+
+	// Nesting within the cap must still parse cleanly.
+	okArr := "a = " + strings.Repeat("[", 32) + "1" + strings.Repeat("]", 32) + "\n"
+	if _, err := parseTOMLDoc(okArr); err != nil {
+		t.Fatalf("unexpected error for moderately nested TOML array: %v", err)
+	}
+
+	// Space-separated RFC 3339 TOML datetimes.
+	src := strings.Join([]string{
+		"dt1 = 1979-05-27 07:32:00Z",
+		"dt2 = 1979-05-27 00:32:00.999999-07:00 # comment",
+		"d = 1979-05-27 # date only",
+		"arr = [1979-05-27 07:32:00Z, 1979-05-28 12:00:00+02:00]",
+		"",
+	}, "\n")
+	doc, err := parseTOMLDoc(src)
+	if err != nil {
+		t.Fatalf("parseTOMLDoc space-separated datetime failed: %v", err)
+	}
+	if v, ok := doc.rootGet("dt1"); !ok || v.kind != tomlDatetime || v.raw != "1979-05-27 07:32:00Z" {
+		t.Fatalf("dt1 = %+v (ok=%v)", v, ok)
+	}
+	if v, ok := doc.rootGet("dt2"); !ok || v.kind != tomlDatetime || v.raw != "1979-05-27 00:32:00.999999-07:00" {
+		t.Fatalf("dt2 = %+v (ok=%v)", v, ok)
+	}
+	if v, ok := doc.rootGet("d"); !ok || v.kind != tomlDatetime || v.raw != "1979-05-27" {
+		t.Fatalf("d = %+v (ok=%v)", v, ok)
+	}
+	arrVal, ok := doc.rootGet("arr")
+	if !ok {
+		t.Fatalf("missing arr")
+	}
+	elems, ok := arrVal.asArray()
+	if !ok || len(elems) != 2 || elems[0].raw != "1979-05-27 07:32:00Z" || elems[1].raw != "1979-05-28 12:00:00+02:00" {
+		t.Fatalf("arr = %+v", elems)
+	}
+
+	// Double-space or trailing non-time token after a date must still be rejected.
+	for _, bad := range []string{
+		"dt = 1979-05-27  07:32:00Z\n",
+		"dt = 1979-05-27 foo\n",
+	} {
+		if _, err := parseTOMLDoc(bad); err == nil {
+			t.Fatalf("expected parse error for %q", bad)
 		}
 	}
-	if len(missing) > 0 {
-		t.Fatalf("unexercised golden fixtures (%d of %d): %v", len(missing), len(all), missing)
+}
+
+func TestYAMLDepthCapAndFlowQuotedHash(t *testing.T) {
+	// Deeply nested block mappings (>128).
+	var blockMap strings.Builder
+	for i := range maxYAMLDepth + 5 {
+		blockMap.WriteString(strings.Repeat("  ", i))
+		blockMap.WriteString("k:\n")
+	}
+	if _, err := parseYAMLMapping(blockMap.String()); err == nil {
+		t.Fatalf("expected depth error for deeply nested YAML block mapping")
+	}
+
+	// Deeply nested block sequences (>128).
+	var blockSeq strings.Builder
+	blockSeq.WriteString("items:\n")
+	for i := range maxYAMLDepth + 5 {
+		blockSeq.WriteString(strings.Repeat("  ", i+1))
+		blockSeq.WriteString("-\n")
+	}
+	if _, err := parseYAMLMapping(blockSeq.String()); err == nil {
+		t.Fatalf("expected depth error for deeply nested YAML block sequence")
+	}
+
+	// Deeply nested flow sequence (>128).
+	deepFlowSeq := "a: " + strings.Repeat("[", maxYAMLDepth+5) + strings.Repeat("]", maxYAMLDepth+5) + "\n"
+	if _, err := parseYAMLMapping(deepFlowSeq); err == nil {
+		t.Fatalf("expected depth error for deeply nested YAML flow sequence")
+	}
+
+	// Deeply nested flow mapping (>128).
+	deepFlowMap := "a: " + strings.Repeat("{k: ", maxYAMLDepth+5) + "1" + strings.Repeat("}", maxYAMLDepth+5) + "\n"
+	if _, err := parseYAMLMapping(deepFlowMap); err == nil {
+		t.Fatalf("expected depth error for deeply nested YAML flow mapping")
+	}
+
+	// Quote-aware inline comment stripping in flow sequences and mappings.
+	quoted := strings.Join([]string{
+		`seq: ["foo # bar", 'it''s # fine', "a \" # b"] # trailing comment`,
+		`map: {a: "foo # bar", b: 'baz # qux'} # trailing comment`,
+	}, "\n")
+	m, err := parseYAMLMapping(quoted)
+	if err != nil {
+		t.Fatalf("parseYAMLMapping flow quoted hash failed: %v", err)
+	}
+	seqVal, ok := m.vals["seq"]
+	if !ok || seqVal.kind != yamlSeq || len(seqVal.seq) != 3 {
+		t.Fatalf("seq = %+v (ok=%v)", seqVal, ok)
+	}
+	wantSeq := []string{"foo # bar", "it's # fine", `a " # b`}
+	for i, want := range wantSeq {
+		if seqVal.seq[i].kind != yamlString || seqVal.seq[i].str != want {
+			t.Fatalf("seq[%d] = %+v, want %q", i, seqVal.seq[i], want)
+		}
+	}
+	mapVal, ok := m.vals["map"]
+	if !ok || mapVal.kind != yamlMap {
+		t.Fatalf("map = %+v (ok=%v)", mapVal, ok)
+	}
+	if mapVal.vals["a"].str != "foo # bar" || mapVal.vals["b"].str != "baz # qux" {
+		t.Fatalf("map vals = %+v", mapVal.vals)
 	}
 }

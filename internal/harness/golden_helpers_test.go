@@ -2,6 +2,8 @@ package harness
 
 import (
 	"bytes"
+	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,8 +99,7 @@ func harnessSet(kinds ...Kind) map[Kind]struct{} {
 	return m
 }
 
-func collectAllFixtures(t *testing.T) []string {
-	t.Helper()
+func collectAllFixtures() ([]string, error) {
 	var list []string
 	err := filepath.WalkDir(fixturesRoot, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -115,9 +116,50 @@ func collectAllFixtures(t *testing.T) []string {
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("walk fixtures: %v", err)
+		return nil, fmt.Errorf("walk fixtures: %w", err)
 	}
-	return list
+	return list, nil
+}
+
+func verifyAll50GoldenFixtures() error {
+	all, err := collectAllFixtures()
+	if err != nil {
+		return err
+	}
+	if len(all) != 50 {
+		return fmt.Errorf("expected 50 fixture files under %s, found %d", fixturesRoot, len(all))
+	}
+	usedFixturesMu.Lock()
+	defer usedFixturesMu.Unlock()
+	var missing []string
+	for _, rel := range all {
+		if _, ok := usedFixtures[filepath.ToSlash(rel)]; !ok {
+			missing = append(missing, rel)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("unexercised golden fixtures (%d of %d): %v", len(missing), len(all), missing)
+	}
+	return nil
+}
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	code := m.Run()
+	if code != 0 {
+		os.Exit(code)
+	}
+	// Enforce 50/50 golden fixture coverage only when the full package suite ran
+	// (i.e. -test.run is empty), so -shuffle=on passes deterministically while
+	// targeted `go test -run Foo` invocations still work.
+	if runFlag := flag.Lookup("test.run"); runFlag != nil && runFlag.Value.String() != "" {
+		os.Exit(0)
+	}
+	if err := verifyAll50GoldenFixtures(); err != nil {
+		fmt.Fprintf(os.Stderr, "FAIL: %v\n", err)
+		os.Exit(1)
+	}
+	os.Exit(0)
 }
 
 func containsSubstring(list []string, sub string) bool {

@@ -53,9 +53,14 @@ func parseYAMLMapping(src string) (*yamlValue, error) {
 	return m, nil
 }
 
+// maxYAMLDepth caps YAML block and flow nesting depth so hostile inputs cannot
+// exhaust the stack.
+const maxYAMLDepth = 128
+
 type yamlParser struct {
 	lines []string
 	pos   int
+	depth int
 }
 
 func (p *yamlParser) skipBlankAndComments() {
@@ -70,6 +75,11 @@ func (p *yamlParser) skipBlankAndComments() {
 }
 
 func (p *yamlParser) parseMapping(baseIndent int) (*yamlValue, error) {
+	p.depth++
+	defer func() { p.depth-- }()
+	if p.depth > maxYAMLDepth {
+		return nil, fmt.Errorf("yaml nesting exceeds maximum depth of %d", maxYAMLDepth)
+	}
 	out := &yamlValue{
 		kind: yamlMap,
 		vals: make(map[string]yamlValue),
@@ -109,6 +119,11 @@ func (p *yamlParser) parseMapping(baseIndent int) (*yamlValue, error) {
 }
 
 func (p *yamlParser) parseSequence(baseIndent int) (yamlValue, error) {
+	p.depth++
+	defer func() { p.depth-- }()
+	if p.depth > maxYAMLDepth {
+		return yamlValue{}, fmt.Errorf("yaml nesting exceeds maximum depth of %d", maxYAMLDepth)
+	}
 	var items []yamlValue
 	for {
 		p.skipBlankAndComments()
@@ -168,7 +183,7 @@ func (p *yamlParser) parseSequence(baseIndent int) (yamlValue, error) {
 			items = append(items, *m)
 			continue
 		}
-		v, err := parseYAMLScalarOrFlow(restTrim)
+		v, err := parseYAMLScalarOrFlow(restTrim, p.depth)
 		if err != nil {
 			return yamlValue{}, err
 		}
@@ -185,10 +200,13 @@ func (p *yamlParser) parseValueAfterKey(rest string, parentIndent int) (yamlValu
 	if trimmed == "|" || trimmed == "|-" || trimmed == ">" || trimmed == ">-" {
 		return p.parseBlockScalar(parentIndent, trimmed), nil
 	}
-	return parseYAMLScalarOrFlow(trimmed)
+	return parseYAMLScalarOrFlow(trimmed, p.depth)
 }
 
 func (p *yamlParser) parseNested(parentIndent int) (yamlValue, error) {
+	if p.depth >= maxYAMLDepth {
+		return yamlValue{}, fmt.Errorf("yaml nesting exceeds maximum depth of %d", maxYAMLDepth)
+	}
 	p.skipBlankAndComments()
 	if p.pos >= len(p.lines) {
 		return yamlValue{kind: yamlNull}, nil
@@ -300,15 +318,18 @@ func splitYAMLKeyValue(line string) (key, rest string, ok bool) {
 	return "", "", false
 }
 
-func parseYAMLScalarOrFlow(s string) (yamlValue, error) {
+func parseYAMLScalarOrFlow(s string, depth int) (yamlValue, error) {
+	if depth > maxYAMLDepth {
+		return yamlValue{}, fmt.Errorf("yaml nesting exceeds maximum depth of %d", maxYAMLDepth)
+	}
 	if s == "" {
 		return yamlValue{kind: yamlNull}, nil
 	}
 	switch s[0] {
 	case '[':
-		return parseYAMLFlowSeq(s)
+		return parseYAMLFlowSeq(s, depth+1)
 	case '{':
-		return parseYAMLFlowMap(s)
+		return parseYAMLFlowMap(s, depth+1)
 	case '"':
 		str, err := parseYAMLDoubleQuoted(s)
 		if err != nil {
@@ -445,8 +466,44 @@ func parseYAMLSingleQuoted(s string) (string, error) {
 	return out.String(), nil
 }
 
-func parseYAMLFlowSeq(s string) (yamlValue, error) {
-	trimmed := stripYAMLInlineComment(s)
+func stripYAMLFlowInlineComment(s string) string {
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if quote == '\'' && c == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				quote = 0
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == '#' && i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
+			return strings.TrimSpace(s[:i])
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func parseYAMLFlowSeq(s string, depth int) (yamlValue, error) {
+	if depth > maxYAMLDepth {
+		return yamlValue{}, fmt.Errorf("yaml nesting exceeds maximum depth of %d", maxYAMLDepth)
+	}
+	trimmed := stripYAMLFlowInlineComment(s)
 	if !strings.HasSuffix(trimmed, "]") {
 		return yamlValue{}, fmt.Errorf("unclosed flow sequence")
 	}
@@ -460,7 +517,7 @@ func parseYAMLFlowSeq(s string) (yamlValue, error) {
 	}
 	items := make([]yamlValue, 0, len(parts))
 	for _, part := range parts {
-		v, err := parseYAMLScalarOrFlow(strings.TrimSpace(part))
+		v, err := parseYAMLScalarOrFlow(strings.TrimSpace(part), depth)
 		if err != nil {
 			return yamlValue{}, err
 		}
@@ -469,8 +526,11 @@ func parseYAMLFlowSeq(s string) (yamlValue, error) {
 	return yamlValue{kind: yamlSeq, seq: items}, nil
 }
 
-func parseYAMLFlowMap(s string) (yamlValue, error) {
-	trimmed := stripYAMLInlineComment(s)
+func parseYAMLFlowMap(s string, depth int) (yamlValue, error) {
+	if depth > maxYAMLDepth {
+		return yamlValue{}, fmt.Errorf("yaml nesting exceeds maximum depth of %d", maxYAMLDepth)
+	}
+	trimmed := stripYAMLFlowInlineComment(s)
 	if !strings.HasSuffix(trimmed, "}") {
 		return yamlValue{}, fmt.Errorf("unclosed flow mapping")
 	}
@@ -488,7 +548,7 @@ func parseYAMLFlowMap(s string) (yamlValue, error) {
 		if !ok {
 			return yamlValue{}, fmt.Errorf("invalid flow mapping entry")
 		}
-		v, err := parseYAMLScalarOrFlow(strings.TrimSpace(rest))
+		v, err := parseYAMLScalarOrFlow(strings.TrimSpace(rest), depth)
 		if err != nil {
 			return yamlValue{}, err
 		}

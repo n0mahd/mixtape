@@ -401,14 +401,19 @@ func formatTOMLVal(v tomlVal) string {
 	return v.raw
 }
 
+// maxTOMLDepth caps TOML array and inline-table nesting depth so hostile inputs
+// cannot exhaust the stack.
+const maxTOMLDepth = 128
+
 func parseTOMLDoc(text string) (*tomlDoc, error) {
 	p := &tomlParser{text: text}
 	return p.parseDocument()
 }
 
 type tomlParser struct {
-	text string
-	i    int
+	text  string
+	i     int
+	depth int
 }
 
 func (p *tomlParser) errAt(pos int) *FormatError {
@@ -864,6 +869,11 @@ func (p *tomlParser) parseMultilineLiteralString() (string, error) {
 }
 
 func (p *tomlParser) parseArray() (tomlVal, error) {
+	p.depth++
+	defer func() { p.depth-- }()
+	if p.depth > maxTOMLDepth {
+		return tomlVal{}, p.errHere()
+	}
 	start := p.i
 	p.i++ // '['
 	var items []tomlVal
@@ -900,6 +910,11 @@ func (p *tomlParser) parseArray() (tomlVal, error) {
 }
 
 func (p *tomlParser) parseInlineTable() (tomlVal, error) {
+	p.depth++
+	defer func() { p.depth-- }()
+	if p.depth > maxTOMLDepth {
+		return tomlVal{}, p.errHere()
+	}
 	start := p.i
 	p.i++ // '{'
 	var entries []tomlKV
@@ -961,7 +976,22 @@ func (p *tomlParser) parseBareValue() (tomlVal, error) {
 	if tok == "false" {
 		return tomlVal{kind: tomlBool, boolV: false, raw: tok}, nil
 	}
-	// Check date/time (e.g. 1979-05-27, 1979-05-27T07:32:00Z, 07:32:00).
+	// Check date/time (e.g. 1979-05-27, 1979-05-27T07:32:00Z, 1979-05-27 07:32:00Z, 07:32:00).
+	if len(tok) == 10 && looksLikeTOMLDate(tok) && p.i < len(p.text) && p.text[p.i] == ' ' {
+		timeStart := p.i + 1
+		timeEnd := timeStart
+		for timeEnd < len(p.text) {
+			c := p.text[timeEnd]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '#' || c == ',' || c == ']' || c == '}' {
+				break
+			}
+			timeEnd++
+		}
+		if looksLikeTOMLTime(p.text[timeStart:timeEnd]) {
+			p.i = timeEnd
+			tok = p.text[start:p.i]
+		}
+	}
 	if looksLikeTOMLDatetime(tok) {
 		return tomlVal{kind: tomlDatetime, raw: tok}, nil
 	}
@@ -974,14 +1004,18 @@ func (p *tomlParser) parseBareValue() (tomlVal, error) {
 	return tomlVal{}, p.errAt(start)
 }
 
+func looksLikeTOMLDate(tok string) bool {
+	return len(tok) >= 10 && tok[4] == '-' && tok[7] == '-' &&
+		isAllDigits(tok[:4]) && isAllDigits(tok[5:7]) && isAllDigits(tok[8:10])
+}
+
+func looksLikeTOMLTime(tok string) bool {
+	return len(tok) >= 8 && tok[2] == ':' && tok[5] == ':' &&
+		isAllDigits(tok[:2]) && isAllDigits(tok[3:5]) && isAllDigits(tok[6:8])
+}
+
 func looksLikeTOMLDatetime(tok string) bool {
-	if len(tok) >= 10 && tok[4] == '-' && tok[7] == '-' {
-		return isAllDigits(tok[:4]) && isAllDigits(tok[5:7]) && isAllDigits(tok[8:10])
-	}
-	if len(tok) >= 8 && tok[2] == ':' && tok[5] == ':' {
-		return isAllDigits(tok[:2]) && isAllDigits(tok[3:5]) && isAllDigits(tok[6:8])
-	}
-	return false
+	return looksLikeTOMLDate(tok) || looksLikeTOMLTime(tok)
 }
 
 func isAllDigits(s string) bool {
