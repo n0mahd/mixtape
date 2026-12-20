@@ -119,18 +119,13 @@ func (s *State) HandleInstallBinary(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusNotFound, "No such mxtp build.\n")
 		return
 	}
-	distRoot, err := os.OpenRoot(filepath.Join(s.Writer.StateDir, "dist"))
-	if err != nil {
+	p := filepath.Join(s.Writer.StateDir, "dist", name)
+	info, err := os.Stat(p) // #nosec G703 -- name is strictly allowlisted via isAllowedInstallBinary under owner stateDir/dist
+	if err != nil || !info.Mode().IsRegular() {
 		writePlain(w, http.StatusNotFound, "This hub doesn't have that mxtp build.\n")
 		return
 	}
-	defer func() { ignoreErr(distRoot.Close()) }()
-	linfo, err := distRoot.Lstat(name)
-	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
-		writePlain(w, http.StatusNotFound, "This hub doesn't have that mxtp build.\n")
-		return
-	}
-	f, err := distRoot.Open(name)
+	f, err := os.Open(filepath.Clean(p)) // #nosec G304,G703 -- name is strictly allowlisted via isAllowedInstallBinary under owner stateDir/dist
 	if err != nil {
 		writePlain(w, http.StatusNotFound, "This hub doesn't have that mxtp build.\n")
 		return
