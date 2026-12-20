@@ -718,6 +718,7 @@
   // Optional per-page Auto-refresh toggle (e.g. /mcp/activity): off by default, polls
   // same-origin current URL via get() + fragment() (strips <script>).
   var autoTimers = typeof WeakMap === "function" ? new WeakMap() : null;
+  var autoTimerIds = [];
   function preserveCapped(oldScope, freshScope) {
     var oldList = oldScope && oldScope.querySelector("[data-capped]");
     var freshList = freshScope && freshScope.querySelector("[data-capped]");
@@ -794,6 +795,7 @@
     var ms = parseInt(btn.getAttribute("data-refresh-interval"), 10) || 5000;
     runAutoRefresh(btn);
     var id = window.setInterval(function () { runAutoRefresh(btn); }, ms);
+    autoTimerIds.push(id);
     if (autoTimers) autoTimers.set(btn, id);
   }
 
@@ -810,6 +812,30 @@
       }, true);
     });
   }
+
+  function rememberAutosave(scope) {
+    (scope || document).querySelectorAll('form[data-optimistic="autosave"]').forEach(function (form) {
+      form.querySelectorAll("input[type=checkbox], select").forEach(function (f) {
+        f.setAttribute("data-saved-value", f.type === "checkbox" ? String(f.checked) : f.value);
+      });
+    });
+  }
+
+  document.addEventListener("mixtape:pjax", function () {
+    window.clearTimeout(live.timer);
+    live.timer = 0;
+    Object.keys(live.pending).forEach(function (k) {
+      try { live.pending[k].abort(); } catch (_) {}
+      delete live.pending[k];
+    });
+    live.last = {};
+    while (autoTimerIds.length) window.clearInterval(autoTimerIds.pop());
+    if (navIsOpen()) setNavOpen(false, false);
+    else syncNavInert();
+    var main = document.getElementById("main") || document;
+    settle(main);
+    rememberAutosave(main);
+  });
 
   document.addEventListener("DOMContentLoaded", function () {
     applyTheme(currentTheme());
@@ -831,13 +857,16 @@
 // un-hides hidden Copy buttons when clipboard writeText is available.
 (function () {
   var canCopy = !!(navigator.clipboard && navigator.clipboard.writeText);
-  document.addEventListener("DOMContentLoaded", function () {
+  function syncCopyButtons(scope) {
+    var rootEl = scope || document;
     if (!canCopy) {
-      document.querySelectorAll("[data-home-tip-copy]").forEach(function (b) { b.hidden = true; });
+      rootEl.querySelectorAll("[data-home-tip-copy]").forEach(function (b) { b.hidden = true; });
       return;
     }
-    document.querySelectorAll("button[data-copy], button[data-copy-href]").forEach(function (b) { b.hidden = false; });
-  });
+    rootEl.querySelectorAll("button[data-copy], button[data-copy-href]").forEach(function (b) { b.hidden = false; });
+  }
+  document.addEventListener("DOMContentLoaded", function () { syncCopyButtons(document); });
+  document.addEventListener("mixtape:pjax", function () { syncCopyButtons(document.getElementById("main") || document); });
   if (!canCopy) return;
   var saved = typeof WeakMap === "function" ? new WeakMap() : null;
   document.addEventListener("click", function (event) {
@@ -973,6 +1002,10 @@
     pending.prompt();
   });
   document.addEventListener("DOMContentLoaded", note);
+  document.addEventListener("mixtape:pjax", function () {
+    note();
+    if (offer && !installed()) show(true);
+  });
 })();
 
 // Drawers that wait until opened (decision "Immutable static assets, BREACH-gated
@@ -1194,6 +1227,7 @@
     syncAllDreamForms();
   }
   window.addEventListener("pageshow", syncAllDreamForms);
+  document.addEventListener("mixtape:pjax", syncAllDreamForms);
 })();
 
 // MCP server form: progressive enhancement showing Local / Remote / Hub sections,
@@ -1274,6 +1308,7 @@
     syncAllMcpForms();
   }
   window.addEventListener("pageshow", syncAllMcpForms);
+  document.addEventListener("mixtape:pjax", syncAllMcpForms);
 })();
 
 // Owner live refresh: zero-polling push via GET /ui/events (generation tick only).
@@ -1285,23 +1320,27 @@
 (function () {
   if (!window.EventSource) return;
 
-  function init() {
-    var body = document.body;
-    if (!body || !body.hasAttribute("data-ui-gen")) return;
-    var currentGen = parseInt(body.getAttribute("data-ui-gen"), 10);
-    if (!Number.isFinite(currentGen)) return;
-
-    // Defense-in-depth alongside server-side Page::ui_gen gating: never auto-reload
-    // editors, wizards, review/approval ceremonies, or POST-rendered pair pages.
-    var path = window.location.pathname || "/";
-    if (
+  function isLiveRefreshPath(path) {
+    return !(
       /\/(edit|new|add|confirm|tidy|compare|compare-copies|update)(\/|$)/.test(path) ||
       /^\/(skills\/add-github|skills\/updates\/all|mcp\/bring-in\/key|send\/(review|check)|mcp\/(approve|connect)|machines\/pair|auth|setup|signin)(\/|$)/.test(path) ||
       /\/(rename|delete)\//.test(path) ||
       /^\/instructions\/[^/]+\/[^/]+\//.test(path)
-    ) {
-      return;
-    }
+    );
+  }
+
+  function init() {
+    var body = document.body;
+    if (!body) return;
+    var hasUIGen = body.hasAttribute("data-ui-gen");
+    var hasCSRF = !!document.querySelector('meta[name="mixtape-csrf"]');
+    if (!hasUIGen && !hasCSRF) return;
+    var currentGen = hasUIGen ? parseInt(body.getAttribute("data-ui-gen"), 10) : 0;
+    if (!Number.isFinite(currentGen)) currentGen = 0;
+
+    // Defense-in-depth alongside server-side Page::ui_gen gating: never auto-reload
+    // editors, wizards, review/approval ceremonies, or POST-rendered pair pages.
+    var pageAllowsLiveRefresh = hasUIGen && isLiveRefreshPath(window.location.pathname || "/");
 
     var es = null;
     var dirty = false;
@@ -1419,6 +1458,12 @@
       if (gen === currentGen) return;
       // Hub restarted and reset its monotonic counter: adopt the new baseline without reloading.
       if (gen < currentGen) {
+        currentGen = gen;
+        pendingRefresh = false;
+        cancelReload();
+        return;
+      }
+      if (!pageAllowsLiveRefresh) {
         currentGen = gen;
         pendingRefresh = false;
         cancelReload();
@@ -1676,10 +1721,28 @@
       }
     });
 
+    // Keep the SSE stream alive across PJAX <main> swaps while updating per-page live
+    // refresh eligibility, generation baseline, and dirty/flash guards.
+    document.addEventListener("mixtape:pjax", function (event) {
+      var detail = (event && event.detail) || {};
+      dirty = false;
+      pendingRefresh = false;
+      cancelReload();
+      loadedAt = Date.now();
+      hasInitialFlash = !!document.querySelector(".flash");
+      if (typeof detail.uiGen === "number" && Number.isFinite(detail.uiGen) && detail.uiGen > currentGen) {
+        currentGen = detail.uiGen;
+      }
+      pageAllowsLiveRefresh = !!(detail.hasUIGen && isLiveRefreshPath(window.location.pathname || "/"));
+      if (pageAllowsLiveRefresh && !es && !connectTimer && !retryTimer && !document.hidden && !authFailed && !navigating) {
+        connect(false);
+      }
+    });
+
     // Defer initial SSE connection briefly (1s) so rapid navigations and immediate
     // post-load restarts don't churn streams; visibilitychange and focus resume still
     // connect immediately.
-    if (document.visibilityState === "visible") {
+    if (pageAllowsLiveRefresh && document.visibilityState === "visible") {
       connectTimer = window.setTimeout(function () {
         connectTimer = 0;
         connect(false);
@@ -2646,6 +2709,11 @@
       if (popoverOpen) setPopoverOpen(false, false);
     });
 
+    document.addEventListener("mixtape:pjax", function () {
+      if (popoverOpen) setPopoverOpen(false, false);
+      renderSettingsHubUpdates();
+    });
+
     document.addEventListener("mixtape:ui-event", function (event) {
       var gen = event && event.detail && typeof event.detail.gen === "number" ? event.detail.gen : -1;
       if (gen !== -1 && gen === lastUiGen) return;
@@ -2698,4 +2766,492 @@
   } else {
     initUpdates();
   }
+})();
+
+// Zero-reload <main> navigation (PJAX) with in-memory hover/pointerdown prefetch.
+// Keeps the persistent left rail, /ui/events SSE stream, and #rail-update widget alive
+// across clicks. Strictly in-memory (Map max 6, 10s TTL; never persisted to storage,
+// preserving Cache-Control: no-store and Sec-Fetch-Site: same-origin). Falls back cleanly
+// to full browser navigation for any ineligible route, unloaded/page-bound script,
+// redirect to /signin, non-200/non-HTML answer, or error.
+(function () {
+  if (!window.fetch || !window.DOMParser || !window.history || typeof window.history.pushState !== "function" || typeof window.Map !== "function") {
+    return;
+  }
+
+  var PREFETCH_MAX = 6;
+  var PREFETCH_TTL_MS = 10000;
+  var HOVER_DEBOUNCE_MS = 60;
+
+  // Routes that must always use a full browser navigation (auth, ceremonies, untrusted
+  // preview/share frames, native desktop bridge, setup/install, APIs, static assets).
+  var SKIP_PREFIXES = [
+    "/signin", "/signout", "/auth", "/confirm", "/send",
+    "/a", "/s", "/board/preview", "/_desktop", "/oauth",
+    "/setup", "/install", "/api", "/gateway",
+    "/mcp/approve", "/mcp/connect",
+    "/static", "/updates", "/ui/events", "/sw.js"
+  ];
+
+  // Page-specific scripts that bind directly to <main> DOM nodes on initial load and
+  // cannot be safely re-initialized by swapping <main>.
+  var PAGE_BOUND_SCRIPTS = {
+    "board.js": true,
+    "artifacts.js": true,
+    "this-machine.js": true
+  };
+
+  var cache = new Map();
+  var hoverTimer = 0;
+  var hoveredLink = null;
+  var navSeq = 0;
+  var currentPathSearch = window.location.pathname + window.location.search;
+
+  function hasShell() {
+    return !!(document.getElementById("nav-rail") && document.getElementById("main"));
+  }
+
+  function sameOriginURL(href) {
+    if (!href) return null;
+    try {
+      var u = new URL(href, window.location.href);
+      if (u.origin !== window.location.origin) return null;
+      if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+      return u;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function isEligiblePath(pathname) {
+    if (!pathname || pathname.charAt(0) !== "/") return false;
+    for (var i = 0; i < SKIP_PREFIXES.length; i++) {
+      var p = SKIP_PREFIXES[i];
+      if (pathname === p || pathname.indexOf(p + "/") === 0) return false;
+    }
+    // Inside Desktop/iOS with native passkeys, /settings initializes native passkey rows
+    // in passkey.js on initial load.
+    if (pathname === "/settings" && window.__MIXTAPE_NATIVE_PASSKEY__ && window.__MIXTAPE_NATIVE_PASSKEY__.available) {
+      return false;
+    }
+    return true;
+  }
+
+  function eligibleLink(a) {
+    if (!a || a.tagName !== "A") return null;
+    var rawHref = a.getAttribute("href");
+    if (!rawHref || rawHref.charAt(0) === "#") return null;
+    if (a.hasAttribute("download") || a.hasAttribute("data-no-pjax")) return null;
+    var target = (a.getAttribute("target") || "").trim().toLowerCase();
+    if (target && target !== "_self") return null;
+    var rel = (a.getAttribute("rel") || "").toLowerCase();
+    if (rel && /\bexternal\b/.test(rel)) return null;
+    var u = sameOriginURL(a.href);
+    if (!u) return null;
+    if (!isEligiblePath(u.pathname)) return null;
+    // Hash-only navigation on the current document: let the browser scroll natively.
+    if (u.pathname === window.location.pathname && u.search === window.location.search && u.hash !== "") {
+      return null;
+    }
+    return u;
+  }
+
+  function clearCache() {
+    cache.clear();
+  }
+
+  function cacheKey(u) {
+    return u.pathname + u.search;
+  }
+
+  function fetchPage(u, useCache) {
+    var key = cacheKey(u);
+    var now = Date.now();
+    if (useCache && cache.has(key)) {
+      var existing = cache.get(key);
+      if (now - existing.ts <= PREFETCH_TTL_MS) {
+        return existing.promise;
+      }
+      cache.delete(key);
+    }
+    if (useCache && cache.size >= PREFETCH_MAX) {
+      var oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    var reqUrl = u.origin + u.pathname + u.search;
+    var promise = fetch(reqUrl, {
+      method: "GET",
+      credentials: "same-origin",
+      redirect: "follow",
+      headers: { "Accept": "text/html" }
+    }).then(function (res) {
+      if (res.status !== 200) {
+        cache.delete(key);
+        return { fallback: res.url || u.href };
+      }
+      var finalU = sameOriginURL(res.url || reqUrl);
+      if (!finalU || !isEligiblePath(finalU.pathname)) {
+        cache.delete(key);
+        return { fallback: res.url || u.href };
+      }
+      var ct = (res.headers.get("Content-Type") || "").toLowerCase();
+      if (ct.indexOf("text/html") !== 0) {
+        cache.delete(key);
+        return { fallback: res.url || u.href };
+      }
+      return res.text().then(function (html) {
+        return {
+          html: html,
+          finalUrl: finalU.pathname + finalU.search + (u.hash || finalU.hash || "")
+        };
+      });
+    }, function () {
+      cache.delete(key);
+      return null;
+    });
+    if (useCache) {
+      cache.set(key, { ts: now, promise: promise });
+    }
+    return promise;
+  }
+
+  function assetPathname(raw) {
+    var u = sameOriginURL(raw);
+    return u ? u.pathname : null;
+  }
+
+  function isCompatibleDocument(freshDoc) {
+    if (!freshDoc || !freshDoc.getElementById("main")) return false;
+    // Signed-in state must match so passkey.js / optimistic.js and rail controls stay in sync.
+    var curSignedIn = !!document.querySelector('meta[name="mixtape-csrf"]');
+    var freshSignedIn = !!freshDoc.querySelector('meta[name="mixtape-csrf"]');
+    if (curSignedIn !== freshSignedIn) return false;
+
+    // Never swap a page containing an inline script.
+    if (freshDoc.querySelector("script:not([src])")) return false;
+
+    var loadedScripts = Object.create(null);
+    document.querySelectorAll("script[src]").forEach(function (s) {
+      var p = assetPathname(s.getAttribute("src"));
+      if (p) loadedScripts[p] = true;
+    });
+    var freshScripts = freshDoc.querySelectorAll("script[src]");
+    for (var i = 0; i < freshScripts.length; i++) {
+      var sp = assetPathname(freshScripts[i].getAttribute("src"));
+      if (!sp) return false;
+      var base = sp.split("/").pop();
+      if (PAGE_BOUND_SCRIPTS[base]) return false;
+      if (!loadedScripts[sp]) return false;
+    }
+
+    var loadedStyles = Object.create(null);
+    document.querySelectorAll('link[rel="stylesheet"][href]').forEach(function (l) {
+      var p = assetPathname(l.getAttribute("href"));
+      if (p) loadedStyles[p] = true;
+    });
+    var freshStyles = freshDoc.querySelectorAll('link[rel="stylesheet"][href]');
+    for (var j = 0; j < freshStyles.length; j++) {
+      var lp = assetPathname(freshStyles[j].getAttribute("href"));
+      if (!lp || !loadedStyles[lp]) return false;
+    }
+    return true;
+  }
+
+  function syncActiveAttrs(curEl, freshEl) {
+    if (!curEl || !freshEl) return;
+    if (freshEl.classList.contains("active")) curEl.classList.add("active");
+    else curEl.classList.remove("active");
+    if (freshEl.hasAttribute("aria-current")) curEl.setAttribute("aria-current", freshEl.getAttribute("aria-current"));
+    else curEl.removeAttribute("aria-current");
+  }
+
+  function syncSyncPill(curEl, freshEl) {
+    if (!curEl || !freshEl) return;
+    ["data-sync", "aria-label", "title"].forEach(function (attr) {
+      if (freshEl.hasAttribute(attr)) curEl.setAttribute(attr, freshEl.getAttribute(attr));
+      else curEl.removeAttribute(attr);
+    });
+    var curLed = curEl.querySelector(".led");
+    var freshLed = freshEl.querySelector(".led");
+    if (curLed && freshLed) curLed.className = freshLed.className;
+    var curWord = curEl.querySelector(".label") || curEl.querySelector("span:last-child");
+    var freshWord = freshEl.querySelector(".label") || freshEl.querySelector("span:last-child");
+    if (curWord && freshWord && curWord !== curLed) curWord.textContent = freshWord.textContent;
+  }
+
+  function syncShell(freshDoc) {
+    // Title
+    if (typeof freshDoc.title === "string" && freshDoc.title) {
+      document.title = freshDoc.title;
+    }
+
+    // Fresh CSRF token for meta tag and persistent rail sign-out form.
+    var freshCsrfMeta = freshDoc.querySelector('meta[name="mixtape-csrf"]');
+    var curCsrfMeta = document.querySelector('meta[name="mixtape-csrf"]');
+    if (freshCsrfMeta && curCsrfMeta) {
+      var token = freshCsrfMeta.getAttribute("content") || "";
+      curCsrfMeta.setAttribute("content", token);
+      document.querySelectorAll('#nav-rail form.foot-form input[name="csrf"]').forEach(function (inp) {
+        inp.value = token;
+      });
+    }
+
+    // Body data-ui-gen attribute.
+    if (freshDoc.body && freshDoc.body.hasAttribute("data-ui-gen")) {
+      document.body.setAttribute("data-ui-gen", freshDoc.body.getAttribute("data-ui-gen"));
+    } else {
+      document.body.removeAttribute("data-ui-gen");
+    }
+
+    // Mobile bar and rail head brand active state.
+    syncActiveAttrs(document.querySelector(".mobile-bar a.brand"), freshDoc.querySelector(".mobile-bar a.brand"));
+    syncActiveAttrs(document.querySelector("#nav-rail .rail-head a.brand"), freshDoc.querySelector("#nav-rail .rail-head a.brand"));
+
+    // Sync LED pills.
+    syncSyncPill(document.querySelector(".mobile-bar a.mobile-sync"), freshDoc.querySelector(".mobile-bar a.mobile-sync"));
+    syncSyncPill(document.querySelector("#nav-rail .rail-foot a.live-pill"), freshDoc.querySelector("#nav-rail .rail-foot a.live-pill"));
+
+    // Hub problem dot.
+    var curDot = document.querySelector("#nav-rail .hub-line .dot");
+    var freshDot = freshDoc.querySelector("#nav-rail .hub-line .dot");
+    if (curDot && freshDot) curDot.className = freshDot.className;
+
+    // Nav list active states & badges (preserve existing DOM nodes when section list matches).
+    var curNav = document.querySelector("#nav-rail ul.nav");
+    var freshNav = freshDoc.querySelector("#nav-rail ul.nav");
+    if (curNav && freshNav) {
+      var curLinks = curNav.querySelectorAll("a[href]");
+      var freshLinks = freshNav.querySelectorAll("a[href]");
+      var sameStructure = curLinks.length === freshLinks.length;
+      if (sameStructure) {
+        for (var i = 0; i < curLinks.length; i++) {
+          if (curLinks[i].getAttribute("href") !== freshLinks[i].getAttribute("href")) {
+            sameStructure = false;
+            break;
+          }
+        }
+      }
+      if (sameStructure) {
+        for (var k = 0; k < curLinks.length; k++) {
+          syncActiveAttrs(curLinks[k], freshLinks[k]);
+          var curBadge = curLinks[k].querySelector(".nav-badge");
+          var freshBadge = freshLinks[k].querySelector(".nav-badge");
+          if (freshBadge) {
+            if (curBadge) {
+              curBadge.textContent = freshBadge.textContent;
+              if (freshBadge.hasAttribute("aria-label")) curBadge.setAttribute("aria-label", freshBadge.getAttribute("aria-label"));
+            } else {
+              curLinks[k].appendChild(document.importNode(freshBadge, true));
+            }
+          } else if (curBadge) {
+            curBadge.remove();
+          }
+        }
+      } else {
+        curNav.replaceWith(document.importNode(freshNav, true));
+      }
+    }
+
+    // Rail footer links (/settings, /_desktop/this-machine, etc.).
+    var freshFootByHref = Object.create(null);
+    freshDoc.querySelectorAll("#nav-rail .rail-foot a.foot-link[href]").forEach(function (a) {
+      freshFootByHref[a.getAttribute("href")] = a;
+    });
+    document.querySelectorAll("#nav-rail .rail-foot a.foot-link[href]").forEach(function (a) {
+      var match = freshFootByHref[a.getAttribute("href")];
+      if (match) syncActiveAttrs(a, match);
+    });
+  }
+
+  function wireDismissTips(scope) {
+    if (!scope) return;
+    function setup(el, key, btnSelector) {
+      if (!el || !key) return;
+      var dismissed = false;
+      try { dismissed = window.localStorage.getItem(key) === "1"; } catch (_) {}
+      if (dismissed) {
+        el.hidden = true;
+        return;
+      }
+      el.hidden = false;
+      var btn = el.querySelector(btnSelector);
+      if (btn && !btn.hasAttribute("data-tip-bound")) {
+        btn.setAttribute("data-tip-bound", "1");
+        btn.addEventListener("click", function () {
+          try { window.localStorage.setItem(key, "1"); } catch (_) {}
+          el.hidden = true;
+        });
+      }
+    }
+    scope.querySelectorAll("[data-dismiss-tip]").forEach(function (el) {
+      setup(el, el.getAttribute("data-dismiss-tip"), "[data-tip-dismiss]");
+    });
+    setup(scope.querySelector("[data-home-tip]"), "mixtape.homeAgentTipDismissed", "[data-home-tip-dismiss]");
+  }
+
+  function scrollForURL(urlStr) {
+    var u = sameOriginURL(urlStr);
+    if (u && u.hash && u.hash.length > 1) {
+      var id = u.hash.slice(1);
+      try { id = decodeURIComponent(id); } catch (_) {}
+      var target = document.getElementById(id);
+      if (target && typeof target.scrollIntoView === "function") {
+        target.scrollIntoView();
+        return;
+      }
+    }
+    window.scrollTo(0, 0);
+  }
+
+  function navigate(u, isPopstate) {
+    var seq = ++navSeq;
+    var fallback = function (url) {
+      if (isPopstate) window.location.reload();
+      else window.location.assign(url || u.href);
+    };
+
+    fetchPage(u, true).then(function (result) {
+      if (seq !== navSeq) return;
+      if (!result || result.fallback) {
+        fallback(result && result.fallback ? result.fallback : u.href);
+        return;
+      }
+      var freshDoc = new DOMParser().parseFromString(result.html, "text/html");
+      if (!isCompatibleDocument(freshDoc)) {
+        fallback(result.finalUrl || u.href);
+        return;
+      }
+      var curMain = document.getElementById("main");
+      var freshMain = freshDoc.getElementById("main");
+      if (!curMain || !freshMain) {
+        fallback(result.finalUrl || u.href);
+        return;
+      }
+
+      var importedMain = document.importNode(freshMain, true);
+      importedMain.querySelectorAll("script").forEach(function (s) { s.remove(); });
+
+      if (!isPopstate) {
+        if (!history.state || (!history.state.mixtapePjax && !history.state.mixtapeLive)) {
+          history.replaceState({ mixtapePjax: true, url: window.location.href }, "", window.location.href);
+        }
+        if (result.finalUrl !== window.location.pathname + window.location.search + window.location.hash) {
+          history.pushState({ mixtapePjax: true, url: result.finalUrl }, "", result.finalUrl);
+        }
+      }
+
+      syncShell(freshDoc);
+      curMain.replaceWith(importedMain);
+      currentPathSearch = window.location.pathname + window.location.search;
+      wireDismissTips(importedMain);
+      scrollForURL(window.location.href);
+
+      var hasUIGen = document.body.hasAttribute("data-ui-gen");
+      var uiGen = hasUIGen ? parseInt(document.body.getAttribute("data-ui-gen"), 10) : NaN;
+      document.dispatchEvent(new CustomEvent("mixtape:pjax", {
+        detail: {
+          url: window.location.href,
+          hasUIGen: hasUIGen,
+          uiGen: Number.isFinite(uiGen) ? uiGen : null
+        }
+      }));
+    }, function () {
+      if (seq === navSeq) fallback(u.href);
+    });
+  }
+
+  // Hover prefetch (debounced ~60ms) on same-origin eligible Hub links.
+  document.addEventListener("pointerover", function (event) {
+    if (event.pointerType === "touch") return;
+    if (navigator.connection && navigator.connection.saveData) return;
+    if (!hasShell() || document.documentElement.hasAttribute("data-saving")) return;
+    var a = event.target && event.target.closest ? event.target.closest("a[href]") : null;
+    if (!a || a === hoveredLink) return;
+    if (hoverTimer) {
+      window.clearTimeout(hoverTimer);
+      hoverTimer = 0;
+    }
+    hoveredLink = a;
+    var u = eligibleLink(a);
+    if (!u || cacheKey(u) === currentPathSearch) return;
+    hoverTimer = window.setTimeout(function () {
+      hoverTimer = 0;
+      if (hoveredLink === a && !document.documentElement.hasAttribute("data-saving")) {
+        fetchPage(u, true);
+      }
+    }, HOVER_DEBOUNCE_MS);
+  });
+
+  document.addEventListener("pointerout", function (event) {
+    if (!hoveredLink) return;
+    if (event.relatedTarget && hoveredLink.contains(event.relatedTarget)) return;
+    if (hoverTimer) {
+      window.clearTimeout(hoverTimer);
+      hoverTimer = 0;
+    }
+    hoveredLink = null;
+  });
+
+  // Immediate prefetch on pointerdown / touchstart.
+  function prefetchNow(event) {
+    if (event.type === "pointerdown" && (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) return;
+    if (!hasShell() || document.documentElement.hasAttribute("data-saving")) return;
+    var a = event.target && event.target.closest ? event.target.closest("a[href]") : null;
+    var u = eligibleLink(a);
+    if (!u || cacheKey(u) === currentPathSearch) return;
+    if (hoverTimer) {
+      window.clearTimeout(hoverTimer);
+      hoverTimer = 0;
+    }
+    fetchPage(u, true);
+  }
+  document.addEventListener("pointerdown", prefetchNow, { passive: true });
+  document.addEventListener("touchstart", prefetchNow, { passive: true });
+
+  // Intercept unmodified primary-button clicks on eligible same-origin Hub links.
+  document.addEventListener("click", function (event) {
+    if (event.defaultPrevented) return;
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (!hasShell() || document.documentElement.hasAttribute("data-saving")) return;
+    var a = event.target && event.target.closest ? event.target.closest("a[href]") : null;
+    var u = eligibleLink(a);
+    if (!u) return;
+    event.preventDefault();
+    navigate(u, false);
+  });
+
+  // Browser Back / Forward over PJAX history entries.
+  window.addEventListener("popstate", function (event) {
+    if (event.state && event.state.mixtapeLive) return;
+    var nextPathSearch = window.location.pathname + window.location.search;
+    if (nextPathSearch === currentPathSearch) return;
+    if (event.state && event.state.mixtapePjax) {
+      var u = sameOriginURL(window.location.href);
+      if (u && hasShell() && isEligiblePath(u.pathname) && !document.documentElement.hasAttribute("data-saving")) {
+        navigate(u, true);
+      } else {
+        window.location.reload();
+      }
+    }
+  });
+
+  // Invalidate in-memory prefetch cache immediately on any mutation or live event.
+  document.addEventListener("submit", clearCache, true);
+  document.addEventListener("change", function (event) {
+    var el = event.target;
+    if (!el || !el.closest) return;
+    if (el.closest("form[data-optimistic]") || (el.matches && el.matches("[data-dream-scope]"))) {
+      clearCache();
+    }
+  }, true);
+  if (window.MutationObserver) {
+    new MutationObserver(clearCache).observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-saving"]
+    });
+  }
+  document.addEventListener("mixtape:ui-event", clearCache);
+  window.addEventListener("pageshow", function (event) {
+    if (event.persisted) clearCache();
+  });
 })();
