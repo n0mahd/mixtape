@@ -1,0 +1,269 @@
+package store
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/core/kernel"
+)
+
+func mustGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.CommandContext(context.Background(), "git", args...) // #nosec G204 -- test helper invoking git
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=n0mahd",
+		"GIT_AUTHOR_EMAIL=n0mahd@example.invalid",
+		"GIT_COMMITTER_NAME=n0mahd",
+		"GIT_COMMITTER_EMAIL=n0mahd@example.invalid",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func initTestRepo(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	mustGit(t, dir, "init", "-q", "-b", "main")
+	mustGit(t, dir, "config", "user.name", "n0mahd")
+	mustGit(t, dir, "config", "user.email", "n0mahd@example.invalid")
+}
+
+func mustWriteTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatalf("mkdir parent of %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil { // #nosec G703 -- test helper writes inside TempDir
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func TestLoadCatalogThreeHomesAndSymlinkSafety(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	knowledge := filepath.Join(home, "Knowledge")
+	pub := filepath.Join(home, "Skills")
+	proj := filepath.Join(home, "Projects", "shop")
+
+	if err := os.MkdirAll(knowledge, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(pub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(proj, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	// Global instructions, private skill, memory note, hook, mcp.toml, placements.
+	mustWriteTestFile(t, filepath.Join(knowledge, "AGENTS.md"), "# Global Rules\nBe careful.\n")
+	mustWriteTestFile(t, filepath.Join(knowledge, "skills", "deploy", "SKILL.md"),
+		"---\nname: deploy\ndescription: Ship safely\n---\n\nRun checks first.\n")
+	mustWriteTestFile(t, filepath.Join(knowledge, "memory", "index.md"),
+		"---\ndescription: Memory index\n---\n\nSee [[deploy-notes]].\n")
+	mustWriteTestFile(t, filepath.Join(knowledge, "memory", "deploy-notes.md"),
+		"---\ndescription: Deploy notes\n---\n\nAlways tag releases.\n")
+	mustWriteTestFile(t, filepath.Join(knowledge, "hooks", "guard", "hook.toml"),
+		"description = \"Guard\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash\"\nrun = \"run.sh\"\n")
+	mustWriteTestFile(t, filepath.Join(knowledge, "hooks", "guard", "run.sh"),
+		"#!/bin/sh\nexit 0\n")
+	mustWriteTestFile(t, filepath.Join(knowledge, "mcp.toml"),
+		"[servers.notes]\ncommand = \"npx\"\nargs = [\"-y\", \"@example/notes-mcp\"]\n")
+	mustWriteTestFile(t, filepath.Join(knowledge, "mixtape", "placements.toml"),
+		"[global.deploy]\noff = [\"codex\"]\n")
+
+	// Public skill.
+	mustWriteTestFile(t, filepath.Join(pub, "tdd", "SKILL.md"),
+		"---\nname: tdd\ndescription: Red green refactor\n---\n\nWrite tests first.\n")
+
+	// Project skill & instructions.
+	mustWriteTestFile(t, filepath.Join(proj, "AGENTS.md"), "# Shop Rules\n")
+	mustWriteTestFile(t, filepath.Join(proj, ".agents", "skills", "checkout", "SKILL.md"),
+		"---\nname: checkout\ndescription: Checkout flow\n---\n\nKeep cart consistent.\n")
+
+	// Symlink escape attempt inside Knowledge: must be skipped, never read!
+	secretOutside := filepath.Join(tmp, "outside-secret.md")
+	mustWriteTestFile(t, secretOutside, "TOP_SECRET_OUTSIDE_CONTENT")
+	if err := os.Symlink(secretOutside, filepath.Join(knowledge, "memory", "leak.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(knowledge, "skills", "sneaky"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretOutside, filepath.Join(knowledge, "skills", "sneaky", "SKILL.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	projSlug, err := kernel.NewSlug("shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcs := Sources{
+		Home:         home,
+		Knowledge:    knowledge,
+		PublicSkills: pub,
+		Projects:     []Project{{Name: projSlug, Root: proj}},
+	}
+
+	cache := NewReadCache()
+	cat := LoadCatalogWith(srcs, cache)
+
+	// Verify all three skill homes loaded and sneaky symlinked skill was NOT loaded.
+	gotSkills := make(map[string]catalog.SkillHomeKind)
+	for _, s := range cat.Skills {
+		gotSkills[s.Name.String()] = s.Home.Kind
+	}
+	if gotSkills["deploy"] != catalog.SkillHomePrivate {
+		t.Fatalf("expected deploy as private skill, got %+v", gotSkills)
+	}
+	if gotSkills["tdd"] != catalog.SkillHomePublic {
+		t.Fatalf("expected tdd as public skill, got %+v", gotSkills)
+	}
+	if gotSkills["checkout"] != catalog.SkillHomeProject {
+		t.Fatalf("expected checkout as project skill, got %+v", gotSkills)
+	}
+	if _, leaked := gotSkills["sneaky"]; leaked {
+		t.Fatalf("symlinked skill sneaky must not be loaded")
+	}
+
+	// Verify symlinked memory file did not leak.
+	for _, m := range cat.Memory {
+		if strings.Contains(string(m.Body.Raw()), "TOP_SECRET_OUTSIDE_CONTENT") || strings.Contains(m.Path, "leak.md") {
+			t.Fatalf("symlinked memory note leaked into catalog: %+v", m)
+		}
+	}
+	if len(cat.Memory) != 1 {
+		t.Fatalf("expected 1 memory note, got %d", len(cat.Memory))
+	}
+	if len(cat.Hooks) != 1 || cat.Hooks[0].Name.String() != "guard" {
+		t.Fatalf("expected guard hook, got %+v", cat.Hooks)
+	}
+	if len(cat.MCPServers) != 1 || cat.MCPServers[0].Name.String() != "notes" {
+		t.Fatalf("expected notes MCP server, got %+v", cat.MCPServers)
+	}
+	if len(cat.Instructions) < 2 {
+		t.Fatalf("expected global + project instructions, got %d", len(cat.Instructions))
+	}
+
+	// Second load with the same ReadCache must return identical catalog.
+	cat2 := LoadCatalogWith(srcs, cache)
+	if len(cat2.Skills) != len(cat.Skills) || len(cat2.Memory) != len(cat.Memory) {
+		t.Fatalf("cached LoadCatalogWith mismatch: %d vs %d", len(cat2.Skills), len(cat.Skills))
+	}
+	counts := cache.Counts()
+	if counts.Scanned == 0 && counts.TreesRead == 0 {
+		t.Fatalf("expected ReadCache to record activity: %+v", counts)
+	}
+}
+
+func TestSkillFilesAndEditOptimisticLocking(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	knowledge := filepath.Join(home, "Knowledge")
+	skillDir := filepath.Join(knowledge, "skills", "helper")
+	mustWriteTestFile(t, filepath.Join(skillDir, "SKILL.md"), "---\ndescription: Helper\n---\n\nInitial.\n")
+
+	srcs := Sources{Home: home, Knowledge: knowledge}
+	slug, err := kernel.NewSlug("helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Add, read, save, rename, delete a bundled skill file.
+	skillFolder := "skills/helper"
+	if addErr := AddSkillFile(knowledge, skillFolder, "references/guide.md", "Guide v1\n"); addErr != nil {
+		t.Fatalf("AddSkillFile: %v", addErr)
+	}
+	opened, err := ReadSkillFileText(knowledge, skillFolder, "references/guide.md")
+	if err != nil || opened.Text != "Guide v1\n" {
+		t.Fatalf("ReadSkillFileText = (%+v, %v)", opened, err)
+	}
+	if saveErr := SaveSkillFile(knowledge, skillFolder, "references/guide.md", "Guide v2\n", opened.Hash); saveErr != nil {
+		t.Fatalf("SaveSkillFile: %v", saveErr)
+	}
+	if renErr := RenameSkillFile(knowledge, skillFolder, "references/guide.md", "references/handbook.md"); renErr != nil {
+		t.Fatalf("RenameSkillFile: %v", renErr)
+	}
+	if delErr := DeleteSkillFile(knowledge, skillFolder, "references/handbook.md"); delErr != nil {
+		t.Fatalf("DeleteSkillFile: %v", delErr)
+	}
+
+	// Traversal must be rejected.
+	if chkErr := CheckSkillFilePath("../escape.md"); chkErr == nil {
+		t.Fatalf("expected traversal path to be rejected")
+	}
+
+	// Edit optimistic hash check.
+	loc, ok := LocateEdit(srcs, catalog.EditSkill{Home: catalog.PrivateHome(), Name: slug})
+	if !ok {
+		t.Fatalf("LocateEdit returned false")
+	}
+	raw, err := ReadEditRaw(loc)
+	if err != nil {
+		t.Fatalf("ReadEditRaw: %v", err)
+	}
+	oldHash := ContentHash(raw)
+	if err := WriteEditIfUnchanged(loc, oldHash, "---\ndescription: Helper\n---\n\nUpdated.\n"); err != nil {
+		t.Fatalf("WriteEditIfUnchanged with matching hash failed: %v", err)
+	}
+	// Stale hash must fail with conflict.
+	if err := WriteEditIfUnchanged(loc, oldHash, "---\ndescription: Helper\n---\n\nStale.\n"); err == nil {
+		t.Fatalf("expected WriteEditIfUnchanged to reject stale hash")
+	}
+}
+
+func TestLockFileHashesMatchCLIAndGit(t *testing.T) {
+	skillFile := "---\nname: db-migrations\ndescription: Plan and run database migrations.\n---\n\n# Migrations\n"
+	files := []LockFileInput{
+		{Path: "SKILL.md", Bytes: []byte(skillFile)},
+		{Path: "references/x.md", Bytes: []byte("Read this first.\n")},
+		{Path: "scripts/run.sh", Bytes: []byte("#!/bin/sh\necho migrate\n")},
+	}
+	gotHash := ComputedHash(files)
+	wantHash := "a7f77818fb1962dfbb40da69550e2c9c0c035e97a11012946465db99bad816c0"
+	if gotHash != wantHash {
+		t.Fatalf("ComputedHash = %s, want %s", gotHash, wantHash)
+	}
+	withIgnored := append(append([]LockFileInput(nil), files...), LockFileInput{
+		Path:  "node_modules/ignored.js",
+		Bytes: []byte("ignored\n"),
+	})
+	if ComputedHash(withIgnored) != wantHash {
+		t.Fatalf("ComputedHash did not ignore node_modules")
+	}
+
+	items := []TreeItem{
+		{Path: "SKILL.md", Mode: "100644", SHA: GitBlobSHA([]byte(skillFile))},
+		{Path: "references/x.md", Mode: "100644", SHA: GitBlobSHA([]byte("Read this first.\n"))},
+		{Path: "scripts/run.sh", Mode: "100755", SHA: GitBlobSHA([]byte("#!/bin/sh\necho migrate\n"))},
+	}
+	if gotTree := GitTreeSHA(items); gotTree != "18071366eef226103eef569e462d6a3e8e11fac7" {
+		t.Fatalf("GitTreeSHA = %s, want 18071366eef226103eef569e462d6a3e8e11fac7", gotTree)
+	}
+	if gotEmpty := GitBlobSHA(nil); gotEmpty != "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391" {
+		t.Fatalf("GitBlobSHA(empty) = %s", gotEmpty)
+	}
+
+	// Symlinked global lock must be refused by WriteGlobalLock.
+	tmp := t.TempDir()
+	target := filepath.Join(tmp, "target.json")
+	mustWriteTestFile(t, target, "{}")
+	linkLock := filepath.Join(tmp, "link.json")
+	if err := os.Symlink(target, linkLock); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteGlobalLock(linkLock, `{"version":3,"skills":{}}`); err == nil {
+		t.Fatalf("expected WriteGlobalLock to refuse symlink target")
+	}
+}
