@@ -161,4 +161,268 @@ mod tests {
         assert!(!value_ok(&Secret::new("a;b".to_owned())));
         assert!(!value_ok(&Secret::new("a\0".to_owned())));
     }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct AgeKeystoreFixture {
+        schema_version: u32,
+        synthetic_only: bool,
+        // Hybrid ML-KEM-768 + X25519 identity & single keystore secret
+        pq_identity: String,
+        pq_recipient: String,
+        pq_identity_file_text: String,
+        pq_key_name: String,
+        pq_plaintext: String,
+        pq_ciphertext_b64: String,
+        // Legacy X25519 identity & single keystore secret
+        legacy_identity: String,
+        legacy_recipient: String,
+        legacy_identity_file_text: String,
+        legacy_key_name: String,
+        legacy_plaintext: String,
+        legacy_ciphertext_b64: String,
+        // Scrypt passphrase backup bundle (`mixtape-keystore-bundle 1\n`)
+        scrypt_passphrase: String,
+        bundle_entry_1_name: String,
+        bundle_entry_1_value: String,
+        bundle_entry_2_name: String,
+        bundle_entry_2_value: String,
+        scrypt_bundle_plaintext_b64: String,
+        scrypt_bundle_ciphertext_b64: String,
+        // Cookie vault (`mixtape-cookies 1\n`) encrypted to PQ identity
+        cookie_vault_domain: String,
+        cookie_vault_entry_name: String,
+        cookie_vault_cookies: Vec<FixtureCookie>,
+        cookie_vault_plaintext_b64: String,
+        cookie_vault_ciphertext_b64: String,
+    }
+
+    #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct FixtureCookie {
+        name: String,
+        path: String,
+        value: String,
+    }
+
+    fn age_keystore_fixture_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/go-parity/age_keystore.json")
+    }
+
+    #[test]
+    #[ignore = "run explicitly to regenerate testdata/go-parity/age_keystore.json"]
+    #[allow(clippy::too_many_lines)]
+    fn generate_age_keystore_golden_vector() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use mixtape_keystore::{BackupTo, Keystore};
+
+        // Standard age spec test vector X25519 identity (synthetic, never used in prod).
+        const LEGACY_SK: &str =
+            "AGE-SECRET-KEY-1GQ9778VQXMMJVE8SK7J6VT8UJ4HDQAJUVSFCWCM02D8GEWQ72PVQ2Y5J33";
+        const LEGACY_PK: &str = "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa";
+
+        // 1. Generate synthetic PQ keystore & encrypt one secret.
+        let pq_tmp = tempfile::tempdir().unwrap();
+        let pq_ks = Keystore::open(pq_tmp.path()).unwrap();
+        let pq_key_name = "demo.api_token".to_owned();
+        let pq_plaintext = "mixtape-test-secret-value-001".to_owned();
+        pq_ks
+            .set(&pq_key_name, &Secret::new(pq_plaintext.clone()))
+            .unwrap();
+        let pq_id_text = std::fs::read_to_string(pq_ks.dir().join("identity.txt")).unwrap();
+        let pq_recipient = pq_id_text
+            .lines()
+            .find_map(|l| l.strip_prefix("# public key: "))
+            .unwrap()
+            .to_owned();
+        let pq_identity = pq_id_text
+            .lines()
+            .find(|l| l.starts_with("AGE-SECRET-KEY-PQ-1"))
+            .unwrap()
+            .to_owned();
+        let pq_ct = std::fs::read(pq_ks.dir().join(format!("{pq_key_name}.age"))).unwrap();
+
+        // 2. Legacy X25519 keystore & encrypt one secret.
+        let legacy_tmp = tempfile::tempdir().unwrap();
+        let legacy_ks = Keystore::open(legacy_tmp.path()).unwrap();
+        let legacy_id_text =
+            format!("# synthetic legacy test identity\n# public key: {LEGACY_PK}\n{LEGACY_SK}\n");
+        let legacy_id_path = legacy_ks.dir().join("identity.txt");
+        std::fs::write(&legacy_id_path, &legacy_id_text).unwrap();
+        std::fs::set_permissions(&legacy_id_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let legacy_key_name = "legacy.token".to_owned();
+        let legacy_plaintext = "mixtape-test-legacy-secret-002".to_owned();
+        legacy_ks
+            .set(&legacy_key_name, &Secret::new(legacy_plaintext.clone()))
+            .unwrap();
+        let legacy_ct =
+            std::fs::read(legacy_ks.dir().join(format!("{legacy_key_name}.age"))).unwrap();
+
+        // 3. Scrypt passphrase backup bundle (`mixtape-keystore-bundle 1\n` framing).
+        let bundle_tmp = tempfile::tempdir().unwrap();
+        let bundle_ks = Keystore::open(bundle_tmp.path()).unwrap();
+        let b1_name = "alpha.service".to_owned();
+        let b1_val = "mixtape-test-bundle-secret-alpha".to_owned();
+        let b2_name = "beta.service".to_owned();
+        let b2_val = "mixtape-test-bundle-secret-beta".to_owned();
+        bundle_ks
+            .set(&b1_name, &Secret::new(b1_val.clone()))
+            .unwrap();
+        bundle_ks
+            .set(&b2_name, &Secret::new(b2_val.clone()))
+            .unwrap();
+        let passphrase = "mixtape-test-passphrase-vector".to_owned();
+        let (scrypt_ct, count) = bundle_ks
+            .export(&BackupTo::Passphrase(Secret::new(passphrase.clone())))
+            .unwrap();
+        assert_eq!(count, 2);
+
+        let mut bundle_plain = b"mixtape-keystore-bundle 1\n".to_vec();
+        for (name, val) in [(&b1_name, &b1_val), (&b2_name, &b2_val)] {
+            bundle_plain.extend_from_slice(&u16::try_from(name.len()).unwrap().to_be_bytes());
+            bundle_plain.extend_from_slice(name.as_bytes());
+            bundle_plain.extend_from_slice(&u32::try_from(val.len()).unwrap().to_be_bytes());
+            bundle_plain.extend_from_slice(val.as_bytes());
+        }
+
+        // 4. Cookie vault (`mixtape-cookies 1\n` framing) encrypted under the PQ identity.
+        let domain = "example.test".to_owned();
+        let entry_name = crate::cookies::entry_name(&domain);
+        let cookies = vec![
+            FixtureCookie {
+                name: "session_id".to_owned(),
+                path: "/".to_owned(),
+                value: "mixtape-test-cookie-val-1".to_owned(),
+            },
+            FixtureCookie {
+                name: "prefs".to_owned(),
+                path: "/app".to_owned(),
+                value: "theme=studio-ü".to_owned(),
+            },
+        ];
+        let pairs: Vec<(CookieKey, Secret<String>)> = cookies
+            .iter()
+            .map(|c| {
+                (
+                    CookieKey {
+                        domain: domain.clone(),
+                        name: c.name.clone(),
+                        path: c.path.clone(),
+                    },
+                    Secret::new(c.value.clone()),
+                )
+            })
+            .collect();
+        let sealed = encode(&domain, &pairs);
+        let vault = pq_ks
+            .vault(&pq_tmp.path().join("cookies/vault"), 1 << 20)
+            .unwrap();
+        vault.put(&entry_name, &sealed).unwrap();
+        let vault_ct = std::fs::read(vault.dir().join(format!("{entry_name}.age"))).unwrap();
+
+        let fixture = AgeKeystoreFixture {
+            schema_version: 1,
+            synthetic_only: true,
+            pq_identity,
+            pq_recipient,
+            pq_identity_file_text: pq_id_text,
+            pq_key_name,
+            pq_plaintext,
+            pq_ciphertext_b64: STANDARD.encode(&pq_ct),
+            legacy_identity: LEGACY_SK.to_owned(),
+            legacy_recipient: LEGACY_PK.to_owned(),
+            legacy_identity_file_text: legacy_id_text,
+            legacy_key_name,
+            legacy_plaintext,
+            legacy_ciphertext_b64: STANDARD.encode(&legacy_ct),
+            scrypt_passphrase: passphrase,
+            bundle_entry_1_name: b1_name,
+            bundle_entry_1_value: b1_val,
+            bundle_entry_2_name: b2_name,
+            bundle_entry_2_value: b2_val,
+            scrypt_bundle_plaintext_b64: STANDARD.encode(&bundle_plain),
+            scrypt_bundle_ciphertext_b64: STANDARD.encode(&scrypt_ct),
+            cookie_vault_domain: domain,
+            cookie_vault_entry_name: entry_name,
+            cookie_vault_cookies: cookies,
+            cookie_vault_plaintext_b64: STANDARD.encode(sealed.expose()),
+            cookie_vault_ciphertext_b64: STANDARD.encode(&vault_ct),
+        };
+
+        let path = age_keystore_fixture_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut json = serde_json::to_string_pretty(&fixture).unwrap();
+        json.push('\n');
+        std::fs::write(&path, json).unwrap();
+    }
+
+    #[test]
+    fn committed_cookie_vault_golden_vector_round_trips_exact_bytes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use mixtape_keystore::Keystore;
+
+        let raw = std::fs::read_to_string(age_keystore_fixture_path())
+            .expect("read testdata/go-parity/age_keystore.json");
+        let f: AgeKeystoreFixture = serde_json::from_str(&raw).expect("parse age_keystore.json");
+        assert_eq!(f.schema_version, 1);
+        assert!(f.synthetic_only);
+        assert_eq!(
+            crate::cookies::entry_name(&f.cookie_vault_domain),
+            f.cookie_vault_entry_name
+        );
+
+        let expected_plain = STANDARD.decode(&f.cookie_vault_plaintext_b64).unwrap();
+        let pairs: Vec<(CookieKey, Secret<String>)> = f
+            .cookie_vault_cookies
+            .iter()
+            .map(|c| {
+                (
+                    CookieKey {
+                        domain: f.cookie_vault_domain.clone(),
+                        name: c.name.clone(),
+                        path: c.path.clone(),
+                    },
+                    Secret::new(c.value.clone()),
+                )
+            })
+            .collect();
+        let reencoded = encode(&f.cookie_vault_domain, &pairs);
+        assert_eq!(reencoded.expose().as_slice(), expected_plain.as_slice());
+
+        // Decrypt PQ ciphertext via Keystore::vault and decode via cookies::seal::decode.
+        let tmp = tempfile::tempdir().unwrap();
+        let ks = Keystore::open(tmp.path()).unwrap();
+        let id_path = ks.dir().join("identity.txt");
+        std::fs::write(&id_path, &f.pq_identity_file_text).unwrap();
+        std::fs::set_permissions(&id_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let vault = ks
+            .vault(&tmp.path().join("cookies/vault"), 1 << 20)
+            .unwrap();
+        let ct = STANDARD.decode(&f.cookie_vault_ciphertext_b64).unwrap();
+        let entry_path = vault
+            .dir()
+            .join(format!("{}.age", f.cookie_vault_entry_name));
+        std::fs::write(&entry_path, &ct).unwrap();
+        std::fs::set_permissions(&entry_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let decrypted = vault.get(&f.cookie_vault_entry_name).unwrap().unwrap();
+        assert_eq!(decrypted.expose().as_slice(), expected_plain.as_slice());
+
+        let decoded = decode(&f.cookie_vault_domain, &decrypted).unwrap();
+        let got: Vec<FixtureCookie> = decoded
+            .iter()
+            .map(|(k, v)| FixtureCookie {
+                name: k.name.clone(),
+                path: k.path.clone(),
+                value: v.expose().to_owned(),
+            })
+            .collect();
+        assert_eq!(got, f.cookie_vault_cookies);
+        assert!(decode("other.example.test", &decrypted).is_none());
+    }
 }

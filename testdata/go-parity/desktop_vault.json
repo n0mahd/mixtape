@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "synthetic_only": true,
+  "pin": "mixtape-test-pin-2026",
+  "wrong_pin": "mixtape-wrong-pin-9999",
+  "kdf": {
+    "m_cost_kib": 65536,
+    "t_cost": 3,
+    "p_cost": 1
+  },
+  "pin_check_canary_utf8": "mixtape-desktop-passkey-pin-v2!!",
+  "pin_check_aad_utf8": "mixtape-passkey-v2-pin-check",
+  "credential_aad_hex": "6d6978746170652d706173736b65792d7632006875622e6578616d706c652e74732e6e6574007570544d4a567a62422d7834754c6a596b6b5254314c754d47496c3644457079796d4d4c39506f6d56796f",
+  "vault_file": {
+    "version": 2,
+    "pin_check": {
+      "salt": "sLxoGjnNPSZ7q0b9tcnkVQ",
+      "nonce": "KiEUapH_814sHLub",
+      "ciphertext": "5w9jC1_mQrtG4nvgnWh-8HEwnXXMt-ebW2irNoX6iy4wW4xOZgBMwOh9VUyW-1tO",
+      "m_cost_kib": 65536,
+      "t_cost": 3,
+      "p_cost": 1
+    },
+    "credentials": [
+      {
+        "rp_id": "hub.example.ts.net",
+        "credential_id": "upTMJVzbB-x4uLjYkkRT1LuMGIl6DEpyymML9PomVyo",
+        "user_id": "c3ludGhldGljLW93bmVyLXVzZXItMDE",
+        "public_key_cose": "pQECAyYgASFYIK4nTNKgsqjSTjixV3DFdhdu2BTBz0EjgvKMAxa2QG8TIlggJFPUnmvpvbnGVZa-7ZtF2-ESjnsCJEZqUfeUm4yrHEA",
+        "sign_count": 3,
+        "created_at": 1700000000,
+        "storage": "encrypted",
+        "salt": "VvTkproWODIrMwc-vke2Xg",
+        "nonce": "4fH2oFt6BIszjLrz",
+        "ciphertext": "nEQQl6DipbzlRdFmt48Ofgmk0QE22YkawlpgRlC-DCKLDZ1w4xg7-REl1efpOBk_OFBLS3maskQlZEALrRIyYAuE93fqdC7KKPheoTFymh9SobWP7OCh0NiqS1HomRes1EEVJV7E1p85QDDASClgkH4aocqzfHb8f43oah_A7xzCsJX0s8-PFQVKQ7MPgwJCcW8rN045fZ246A",
+        "m_cost_kib": 65536,
+        "t_cost": 3,
+        "p_cost": 1
+      }
+    ]
+  },
+  "expected": {
+    "rp_id": "hub.example.ts.net",
+    "credential_id": "upTMJVzbB-x4uLjYkkRT1LuMGIl6DEpyymML9PomVyo",
+    "user_id": "c3ludGhldGljLW93bmVyLXVzZXItMDE",
+    "sign_count": 3,
+    "created_at": 1700000000,
+    "public_key_cose_b64url": "pQECAyYgASFYIK4nTNKgsqjSTjixV3DFdhdu2BTBz0EjgvKMAxa2QG8TIlggJFPUnmvpvbnGVZa-7ZtF2-ESjnsCJEZqUfeUm4yrHEA",
+    "public_key_sec1_b64url": "BK4nTNKgsqjSTjixV3DFdhdu2BTBz0EjgvKMAxa2QG8TJFPUnmvpvbnGVZa-7ZtF2-ESjnsCJEZqUfeUm4yrHEA",
+    "public_key_sec1_hex": "04ae274cd2a0b2a8d24e38b15770c576176ed814c1cf412382f28c0316b6406f132453d49e6be9bdb9c65596beed9b45dbe1128e7b0224466a51f7949b8cab1c40",
+    "p256_scalar_hex": "85c0da2034439a1695291dfc9f7fa6e3a6d59d1635283346afaad5a806d73979",
+    "pkcs8_der_b64url": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQghcDaIDRDmhaVKR38n3-m46bVnRY1KDNGr6rVqAbXOXmhRANCAASuJ0zSoLKo0k44sVdwxXYXbtgUwc9BI4LyjAMWtkBvEyRT1J5r6b25xlWWvu2bRdvhEo57AiRGalH3lJuMqxxA"
+  },
+  "sample_assertion": {
+    "origin": "https://hub.example.ts.net:7443",
+    "challenge_hex": "6d6978746170652d6465736b746f702d7661756c742d6368616c2d3030303031",
+    "assertion": {
+      "credential_id": "upTMJVzbB-x4uLjYkkRT1LuMGIl6DEpyymML9PomVyo",
+      "authenticator_data": "juYeNNLcfHuxf2XW-ArxyyD8QCec9iCW4crK79_KkVMFAAAABA",
+      "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiYldsNGRHRndaUzFrWlhOcmRHOXdMWFpoZFd4MExXTm9ZV3d0TURBd01ERSIsIm9yaWdpbiI6Imh0dHBzOi8vaHViLmV4YW1wbGUudHMubmV0Ojc0NDMiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "signature": "MEYCIQCBwA6JXXFw8PUrqgMkMTXL8qTPPnTB3QnYagdqKfUf0wIhAIDmXeNiDttwcYwP3hdt8hij-111MKr1_YrfbnFoM3GA"
+    }
+  }
+}

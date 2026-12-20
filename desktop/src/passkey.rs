@@ -2429,4 +2429,241 @@ mod tests {
             BackendKind::MacosTouchId | BackendKind::EncryptedVault
         ));
     }
+
+    #[derive(Serialize, Deserialize)]
+    struct DesktopVaultFixture {
+        schema_version: u32,
+        synthetic_only: bool,
+        pin: String,
+        wrong_pin: String,
+        kdf: KdfParams,
+        pin_check_canary_utf8: String,
+        pin_check_aad_utf8: String,
+        credential_aad_hex: String,
+        vault_file: StoreFile,
+        expected: DesktopVaultExpected,
+        sample_assertion: DesktopVaultAssertion,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct DesktopVaultExpected {
+        rp_id: String,
+        credential_id: String,
+        user_id: String,
+        sign_count: u32,
+        created_at: u64,
+        public_key_cose_b64url: String,
+        public_key_sec1_b64url: String,
+        public_key_sec1_hex: String,
+        p256_scalar_hex: String,
+        pkcs8_der_b64url: String,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct DesktopVaultAssertion {
+        origin: String,
+        challenge_hex: String,
+        assertion: mixtape_core::release::Signature,
+    }
+
+    fn desktop_vault_fixture_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/go-parity/desktop_vault.json")
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    #[test]
+    #[ignore = "run explicitly to regenerate testdata/go-parity/desktop_vault.json"]
+    fn generate_desktop_vault_golden_vector() {
+        let pin = "mixtape-test-pin-2026";
+        let wrong_pin = "mixtape-wrong-pin-9999";
+        let origin = "https://hub.example.ts.net:7443";
+        let rp_id = "hub.example.ts.net";
+        let user_id = b64url_encode(b"synthetic-owner-user-01");
+        let cred_id_raw: [u8; CREDENTIAL_ID_LEN] =
+            Sha256::digest(b"mixtape-go-parity-desktop-cred-id-v1").into();
+        let cred_id = b64url_encode(&cred_id_raw);
+        let scalar: [u8; 32] = Sha256::digest(b"mixtape-go-parity-desktop-vault-p256-v1").into();
+        let signing_key = SigningKey::from_bytes((&scalar).into()).expect("valid P-256 scalar");
+        let pkcs8_doc = signing_key.to_pkcs8_der().expect("encode pkcs8");
+        let pkcs8_der = Zeroizing::new(pkcs8_doc.as_bytes().to_vec());
+        drop(pkcs8_doc);
+        let sec1 = signing_key
+            .verifying_key()
+            .to_sec1_point(false)
+            .as_bytes()
+            .to_vec();
+        let cose_key = cose_key_from_signing_key(&signing_key).expect("COSE key");
+        let cose_b64 = b64url_encode(&cose_key);
+        let created_at = 1_700_000_000u64;
+
+        let aad = credential_aad(rp_id, &cred_id);
+        let kdf = KdfParams::PRODUCTION;
+        let encrypted_key = encrypt_blob(&pkcs8_der, pin, &aad, kdf).expect("encrypt key");
+        let pin_check =
+            encrypt_blob(PIN_CHECK_CANARY, pin, PIN_CHECK_AAD, kdf).expect("encrypt pin_check");
+
+        let vault_file = StoreFile {
+            version: STORE_VERSION,
+            pin_check: Some(pin_check),
+            credentials: vec![StoredCredential {
+                rp_id: rp_id.to_owned(),
+                credential_id: cred_id.clone(),
+                user_id: Some(user_id.clone()),
+                public_key_cose: cose_b64.clone(),
+                sign_count: 3,
+                created_at,
+                key: StoredKeyMaterial::Encrypted(encrypted_key),
+            }],
+        };
+
+        // Sign a sample WebAuthn assertion via the real PasskeyStore::get flow.
+        let tmp = tempfile::tempdir().unwrap();
+        let store_path = tmp.path().join("passkeys.json");
+        save_store_file(&store_path, &vault_file).unwrap();
+        let store = PasskeyStore::open_vault_only(store_path, kdf).unwrap();
+        let challenge = b"mixtape-desktop-vault-chal-00001".to_vec();
+        let pin_provider = StaticPinProvider::pin(pin);
+        let resp = store
+            .get(
+                origin,
+                &GetOptions {
+                    challenge: b64url_encode(&challenge),
+                    rp_id: Some(rp_id.to_owned()),
+                    allow_credentials: vec![CredentialDescriptor {
+                        id: cred_id.clone(),
+                        kind: Some("public-key".to_owned()),
+                    }],
+                    user_verification: Some("required".to_owned()),
+                    timeout: Some(60_000),
+                },
+                &pin_provider,
+            )
+            .expect("sign assertion from Tier B vault");
+
+        let assertion = mixtape_core::release::Signature {
+            credential_id: resp.id,
+            authenticator_data: resp.response.authenticator_data,
+            client_data_json: resp.response.client_data_json,
+            signature: resp.response.signature,
+        };
+
+        let fixture = DesktopVaultFixture {
+            schema_version: 1,
+            synthetic_only: true,
+            pin: pin.to_owned(),
+            wrong_pin: wrong_pin.to_owned(),
+            kdf,
+            pin_check_canary_utf8: String::from_utf8(PIN_CHECK_CANARY.to_vec()).unwrap(),
+            pin_check_aad_utf8: String::from_utf8(PIN_CHECK_AAD.to_vec()).unwrap(),
+            credential_aad_hex: to_hex(&aad),
+            vault_file,
+            expected: DesktopVaultExpected {
+                rp_id: rp_id.to_owned(),
+                credential_id: cred_id,
+                user_id,
+                sign_count: 3,
+                created_at,
+                public_key_cose_b64url: cose_b64,
+                public_key_sec1_b64url: b64url_encode(&sec1),
+                public_key_sec1_hex: to_hex(&sec1),
+                p256_scalar_hex: to_hex(&scalar),
+                pkcs8_der_b64url: b64url_encode(&pkcs8_der),
+            },
+            sample_assertion: DesktopVaultAssertion {
+                origin: origin.to_owned(),
+                challenge_hex: to_hex(&challenge),
+                assertion,
+            },
+        };
+
+        let path = desktop_vault_fixture_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut json = serde_json::to_string_pretty(&fixture).unwrap();
+        json.push('\n');
+        fs::write(&path, json).unwrap();
+    }
+
+    #[test]
+    fn committed_desktop_vault_golden_vector_decrypts_and_signs() {
+        let raw = fs::read_to_string(desktop_vault_fixture_path())
+            .expect("read testdata/go-parity/desktop_vault.json");
+        let f: DesktopVaultFixture = serde_json::from_str(&raw).expect("parse desktop_vault.json");
+        assert_eq!(f.schema_version, 1);
+        assert!(f.synthetic_only);
+        assert_eq!(f.kdf, KdfParams::PRODUCTION);
+        assert_eq!(f.vault_file.version, STORE_VERSION);
+        assert_eq!(f.vault_file.credentials.len(), 1);
+
+        // 1. Verify pin_check canary with right PIN and reject wrong PIN.
+        let pin_check = f.vault_file.pin_check.as_ref().expect("pin_check present");
+        verify_pin_check(pin_check, &f.pin).expect("right PIN must pass pin_check");
+        assert!(verify_pin_check(pin_check, &f.wrong_pin).is_err());
+
+        // 2. Decrypt Tier B encrypted credential blob and verify exact PKCS#8 DER & P-256 scalar.
+        let cred = &f.vault_file.credentials[0];
+        assert_eq!(cred.rp_id, f.expected.rp_id);
+        assert_eq!(cred.credential_id, f.expected.credential_id);
+        assert_eq!(cred.sign_count, f.expected.sign_count);
+        let StoredKeyMaterial::Encrypted(ref blob) = cred.key else {
+            panic!("expected Tier B encrypted credential");
+        };
+        let aad = credential_aad(&cred.rp_id, &cred.credential_id);
+        assert_eq!(to_hex(&aad), f.credential_aad_hex);
+        assert!(decrypt_blob(blob, &f.wrong_pin, &aad).is_err());
+
+        let pkcs8 = decrypt_blob(blob, &f.pin, &aad).expect("decrypt PKCS#8 DER");
+        assert_eq!(b64url_encode(&pkcs8), f.expected.pkcs8_der_b64url);
+        let sk = SigningKey::from_pkcs8_der(&pkcs8).expect("parse PKCS#8 DER");
+        assert_eq!(to_hex(sk.to_bytes().as_slice()), f.expected.p256_scalar_hex);
+        let sec1 = sk.verifying_key().to_sec1_point(false).as_bytes().to_vec();
+        assert_eq!(to_hex(&sec1), f.expected.public_key_sec1_hex);
+        assert_eq!(b64url_encode(&sec1), f.expected.public_key_sec1_b64url);
+
+        // 3. Load vault_file through PasskeyStore::open_vault_only and verify signing works.
+        let tmp = tempfile::tempdir().unwrap();
+        let store_path = tmp.path().join("passkeys.json");
+        save_store_file(&store_path, &f.vault_file).unwrap();
+        let store = PasskeyStore::open_vault_only(store_path, KdfParams::PRODUCTION).unwrap();
+        let challenge = b"live-verify-chal-0123456789abcde";
+        let resp = store
+            .get(
+                &f.sample_assertion.origin,
+                &GetOptions {
+                    challenge: b64url_encode(challenge),
+                    rp_id: Some(f.expected.rp_id.clone()),
+                    allow_credentials: Vec::new(),
+                    user_verification: Some("required".to_owned()),
+                    timeout: Some(60_000),
+                },
+                &StaticPinProvider::pin(&f.pin),
+            )
+            .expect("live get must succeed");
+        let cose_bytes = b64url_decode(&f.expected.public_key_cose_b64url, "cose").unwrap();
+        let owner_key =
+            mixtape_verify::owner_key_from_cose(&f.expected.credential_id, &cose_bytes, "Desktop")
+                .unwrap();
+        mixtape_verify::verify(
+            &mixtape_core::release::Signature {
+                credential_id: resp.id,
+                authenticator_data: resp.response.authenticator_data,
+                client_data_json: resp.response.client_data_json,
+                signature: resp.response.signature,
+            },
+            &[owner_key],
+            &mixtape_verify::Expected {
+                rp_id: &f.expected.rp_id,
+                origin: &f.sample_assertion.origin,
+                challenge,
+            },
+        )
+        .expect("live Tier B assertion must verify with mixtape-verify");
+    }
 }
