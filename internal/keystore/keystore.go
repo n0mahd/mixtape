@@ -32,7 +32,7 @@ const (
 	keyCiphertextCap       = MaxValue + vaultOverhead
 	defaultVaultUpgradeCap = (16 * 1024 * 1024) + vaultOverhead
 
-	identityHeader        = "# Mixtape hub keystore identity. Back it up with `mixtape-hub keystore export`.\n# public key: "
+	identityHeader        = "# Mixtape hub keystore identity. Back it up with `mxtp hub keystore export`.\n# public key: "
 	legacyFallbackComment = "# legacy fallback retained during post-quantum upgrade\n"
 )
 

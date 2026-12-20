@@ -197,9 +197,9 @@ export async function createCliToken(owner, name) {
   return { command, token };
 }
 
-/** `mixtape-hub keystore set <name>`, the key typed on standard input. */
+/** `mxtp hub keystore set <name>`, the key typed on standard input. */
 export function storeKey(world, name, key) {
-  return run(path.join(BIN, "mixtape-hub"), ["keystore", "set", name], {
+  return run(path.join(BIN, "mxtp"), ["hub", "keystore", "set", name], {
     env: sandboxEnv(world.home, { ...world.env, MIXTAPE_HUB_CONFIG: world.config }),
     input: `${key}\n`,
   });
@@ -329,9 +329,9 @@ export function mxtp(m, args, { path: extra, input } = {}) {
 /** Runs a shell command as machine `m` (its HOME, its hostname, systemctl shimmed). */
 export const runAsMachine = (fake, m, command) => run(fake.runAs, [m.name, m.home, command]);
 
-/** `mixtape-hub ...args` as the hub's user, with the world's extra environment. */
+/** `mxtp hub ...args` as the hub's user, with the world's extra environment. */
 export const hubCommand = (world, ...args) =>
-  run(path.join(BIN, "mixtape-hub"), args, {
+  run(path.join(BIN, "mxtp"), ["hub", ...args], {
     env: sandboxEnv(world.home, { ...world.env, MIXTAPE_HUB_CONFIG: world.config }),
     timeout: 240000,
   });

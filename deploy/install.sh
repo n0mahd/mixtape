@@ -345,7 +345,7 @@ if ((use_download)); then
       install -m755 "$tmp/$name" "$state/dist/$name"
     done
   fi
-elif [[ -n "$built_mxtp" ]]; then
+elif [[ -n "$built_mxtp" && -n "$dist" ]]; then
   # The service wants its state folder closed to others (StateDirectoryMode=0700).
   install -d -m700 "$state" "$state/dist"
   rm -f "$state/dist"/mixtaped-*

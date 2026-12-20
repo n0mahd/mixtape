@@ -126,7 +126,7 @@ jobs:
 
           (
             cd desktop
-            GOOS=darwin GOARCH="${{ matrix.goarch }}" CGO_ENABLED=0 \
+            GOOS=darwin GOARCH="${{ matrix.goarch }}" CGO_ENABLED=1 \
               go build -trimpath \
                 -ldflags="-s -w -X github.com/n0mahd/mixtape/desktop/internal/updater.AppVersion=${app_version}" \
                 -o "$bundle/Contents/MacOS/mixtape-desktop" ./cmd/mixtape-desktop

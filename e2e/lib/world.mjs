@@ -18,10 +18,8 @@ export const OWNER = "owner@github";
 /** Builds the pure-Go binary once per run (globalSetup), unless CI already prebuilt it. */
 export function buildBinaries() {
   const mxtp = path.join(BIN, "mxtp");
-  const hubLink = path.join(BIN, "mixtape-hub");
   if (process.env.MIXTAPE_SKIP_BUILD === "1") {
     if (!fs.existsSync(mxtp)) throw new Error(`MIXTAPE_SKIP_BUILD=1 but ${mxtp} is missing`);
-    if (!fs.existsSync(hubLink)) fs.symlinkSync("mxtp", hubLink);
     return;
   }
   fs.mkdirSync(BIN, { recursive: true });
@@ -30,8 +28,6 @@ export function buildBinaries() {
     env: { ...process.env, CGO_ENABLED: "0" },
     stdio: "inherit",
   });
-  fs.rmSync(hubLink, { force: true });
-  fs.symlinkSync("mxtp", hubLink);
 }
 
 export function freePort() {
