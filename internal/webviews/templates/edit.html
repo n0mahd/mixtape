@@ -1,0 +1,27 @@
+{{define "content"}}
+<form class="editor" method="post"{{if .SendOnSave}} data-send-on-save{{end}}{{if .Preview}} data-md-editor="/preview/markdown"{{end}}>
+  <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+  <input type="hidden" name="base" value="{{.Base}}">
+  <div class="editor-bar">
+    <span class="mono muted">{{breakable .Shown}}</span>
+    <div class="editor-actions">
+      {{if .Preview}}
+      <div class="segmented two editor-tabs" role="tablist" aria-label="Editor mode" data-js-only>
+        <button type="button" role="tab" id="tab-edit" aria-selected="true" aria-controls="editor-text" data-md-tab="edit">Edit</button>
+        <button type="button" role="tab" id="tab-preview" aria-selected="false" aria-controls="editor-preview" data-md-tab="preview">Preview</button>
+      </div>
+      {{end}}
+      <button type="button" class="button-plain button-small" data-copy-from="#editor-text" data-js-only>Copy raw markdown</button>
+      <a class="link-cap" href="{{.Back}}">Cancel</a>
+      <button class="button-ink" type="submit" title="Save (Ctrl+S / ⌘S)">Save</button>
+    </div>
+  </div>
+  {{if .Error}}<p class="marginalia warn-note" role="alert">{{.Error}}</p>{{end}}
+  <label class="sr" for="editor-text">File text</label>
+  <textarea id="editor-text" name="text" spellcheck="false" autocapitalize="off" autocomplete="off">{{.Text}}</textarea>
+  {{if .Preview}}
+  <div id="editor-preview" class="prose editor-preview" role="tabpanel" aria-labelledby="tab-preview" hidden data-md-preview></div>
+  {{end}}
+  <p class="editor-note">{{.Note}}</p>
+</form>
+{{end}}

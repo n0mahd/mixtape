@@ -1,0 +1,96 @@
+{{define "content"}}
+<form class="toolbar" method="get" action="/memory" role="search" data-live="#results">
+  <input type="hidden" name="scope" value="{{.Page.Scope}}">
+  {{if .V.Select}}<input type="hidden" name="select" value="1">{{end}}
+  <label class="sr" for="memory-search">Filter memory</label>
+  <input id="memory-search" class="search" type="search" name="q" value="{{.V.Q}}" placeholder="Filter notes…" autocomplete="off">
+  {{if not .V.Project}}
+  <label class="sr" for="memory-host">Host</label>
+  <select id="memory-host" class="select" name="host">
+    {{range .V.Hosts}}<option value="{{.Value}}"{{if .Checked}} selected{{end}}>{{.Label}}</option>{{end}}
+  </select>
+  {{end}}
+  <fieldset class="tabs">
+    <legend class="sr">Kind</legend>
+    {{range .V.Kinds}}<label class="tab"><input type="radio" name="kind" value="{{.Value}}"{{if .Checked}} checked{{end}}><span>{{.Label}}</span></label>{{end}}
+  </fieldset>
+  {{if and .Page.SignedIn (not .V.Project) (gt .V.Total 0)}}
+  <span class="tools">
+    <a class="tool{{if .V.Select}} on{{end}}" href="{{.V.SelectHref}}"{{if .V.Select}} aria-current="true"{{end}}>{{if .V.Select}}Done{{else}}Select{{end}}</a>
+  </span>
+  {{end}}
+  <noscript><button type="submit">Apply</button></noscript>
+</form>
+
+{{if and .V.Select .Page.SignedIn (not .V.Project)}}
+<form id="bulk" class="bulk-bar" method="post" action="/memory/bulk" data-send-on-save aria-label="Delete chosen notes">
+  <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+  <input type="hidden" name="back" value="{{.V.Back}}">
+  <button class="button-plain" type="button" data-select-all="bulk">Select all</button>
+  <span class="muted mono bulk-count" data-select-count="bulk">0 selected</span>
+  <button class="button-plain danger" type="submit" name="action" value="delete">Delete</button>
+  <p class="marginalia warn-note" data-error hidden role="alert"></p>
+</form>
+{{end}}
+
+<div class="sections">
+  {{if not .V.Project}}
+  <section class="section" id="dreaming">
+    <div class="setting-row dream-summary-bar">
+      <span class="row-main">
+        <span class="row-name">Dreaming <span class="count dream-pill">{{if .Dream.Enabled}}On{{else}}Off{{end}}</span></span>
+        {{if .Dream.Enabled}}
+        <span class="row-desc">{{.Dream.ScopesSummary}}{{with .Dream.LastRun}} · Last dreamed {{.Date}} ({{.Mode}}, {{.Machine}}){{if not .OK}} · failed{{end}}{{end}}</span>
+        {{else}}
+        <span class="row-desc">Reviews recent sessions in the background to tidy memory, instructions, and skills.</span>
+        {{end}}
+      </span>
+      <a class="button-plain button-small" href="/settings#dreaming">{{if .Dream.Enabled}}Manage in Settings →{{else}}Configure in Settings →{{end}}</a>
+    </div>
+  </section>
+  {{end}}
+  <div id="results" class="sections">
+    {{template "from_machines.html" .}}
+    <section class="section" id="in-mixtape" data-fold="memory-mixtape">
+      <div class="section-head is-collapsible">
+        <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+          {{if .V.KeptBy}}
+          <span class="mark" aria-hidden="true">{{.V.KeptBy.Icon}}</span><h2>{{.V.KeptBy.Label}}</h2>
+          {{else}}
+          <h2>In Mixtape</h2>
+          {{end}}
+          <span class="count">{{len .V.Rows}}</span>
+        </button>
+        <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand notes"><span class="chev" aria-hidden="true"></span></button>
+      </div>
+      <div class="section-body">
+        {{if not .V.Rows}}
+        <p class="empty">{{if eq .V.Total 0}}No memory for this {{if .V.Project}}project{{else}}scope{{end}} yet.{{else}}No note matches.{{end}}</p>
+        {{else}}
+        <ul class="rows"{{if and (not .V.Filtered) (gt (len .V.Rows) 15)}} data-capped="15"{{end}}>
+          {{range $idx, $r := .V.Rows}}
+          <li{{if and $.V.Select $.Page.SignedIn (not $.V.Project)}} class="pick"{{end}}{{if and (not $.V.Filtered) (ge $idx 15)}} hidden{{end}}>
+            {{if and $.V.Select $.Page.SignedIn (not $.V.Project)}}<input class="pick-box" type="checkbox" form="bulk" name="f" value="{{$r.File}}" id="pick-{{add $idx 1}}"><label class="sr" for="pick-{{add $idx 1}}">Choose {{$r.Name}}</label>{{end}}
+            <a class="row" href="{{$r.Href}}"{{if $r.Description}} title="{{$r.Description}}"{{end}}>
+              <span class="row-main">
+                <span class="row-name">{{$r.Name}}</span>
+              </span>
+              {{with $r.Source}}<span class="mark" title="{{.Label}}" aria-label="{{.Label}}" role="img">{{.Icon}}</span>{{end}}
+              {{if not $r.Risk.IsEmpty}}<span class="row-flag risk-flag" title="{{$r.Risk.Summary}}">{{template "flag_icon.html" $}}<span class="risk-text">{{$r.Risk.Summary}}</span></span>{{end}}
+              {{if $r.Host}}<span class="row-meta">{{$r.Host}}</span>{{end}}
+              <span class="row-kind {{$r.KindClass}}">{{$r.Kind}}</span>
+              <span class="chev right" aria-hidden="true"></span>
+            </a>
+          </li>
+          {{end}}
+        </ul>
+        {{if and (not .V.Filtered) (gt (len .V.Rows) 15)}}
+        <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="30">Show more ({{sub (len .V.Rows) 15}} remaining)</button></div>
+        {{end}}
+        {{end}}
+      </div>
+    </section>
+    {{template "outside_memory.html" .}}
+  </div>
+</div>
+{{end}}

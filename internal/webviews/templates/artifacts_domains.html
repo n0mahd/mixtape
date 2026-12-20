@@ -1,0 +1,136 @@
+{{define "scripts"}}<script src="{{assetURL "artifacts.js"}}" defer></script>
+{{end}}
+{{define "content"}}
+{{if .Flash}}<p class="marginalia flash" role="status">{{.Flash}}</p>{{end}}
+<div class="sections">
+  {{if not .Listener}}
+  <section class="section" id="listener-setup">
+    <div class="section-head"><span class="num" aria-hidden="true">1</span><h2>Turn on the public listener</h2></div>
+    {{if .Page.SignedIn}}
+    <form method="post" action="/settings/artifacts/public" class="art-sheet" data-art-ajax>
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="next" value="{{.ListenerNext}}">
+      <input type="hidden" name="action" value="enable">
+      <p class="row-desc wrap">Custom domains and share links are served by a separate local listener (127.0.0.1) behind your reverse proxy or tunnel — it never serves your hub pages or login cookies.</p>
+      <div class="art-row">
+        <label class="field"><span class="row-name">Listener address</span><input class="search mono" name="bind" value="{{.BindInput}}" placeholder="127.0.0.1:8787" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        {{if .PublicURLFromFile}}
+        <span class="field grow"><span class="row-name">Share-link address</span><span class="row-desc"><span class="mono">{{.ShareURL}}</span> · Managed by server config</span></span>
+        {{else}}
+        <label class="field grow"><span class="row-name">Share-link address (optional)</span><input class="search mono" name="public_url" value="{{.ShareURL}}" placeholder="https://share.example.org" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        {{end}}
+      </div>
+      <div class="art-actions"><button class="button-ink" type="submit">Enable public listener</button></div>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {{else}}
+    <p class="row-desc wrap art-pad"><a href="/signin?next=/artifacts/domains">Sign in</a> to turn on the public listener.</p>
+    {{end}}
+  </section>
+  {{else}}
+  <section class="section" id="add">
+    <div class="section-head"><span class="num" aria-hidden="true">1</span><h2>Add a domain</h2></div>
+    {{if .Page.SignedIn}}
+    <form method="post" action="/artifacts/domains" class="art-sheet" data-art-ajax>
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <div class="art-row">
+        <label class="field grow"><span class="row-name">Domain</span><input class="search mono" name="name" required maxlength="253" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="docs.example.org or *.sites.example.org"></label>
+        <label class="field"><span class="row-name">Serves</span><select class="select" name="target">{{range .Targets}}<option value="{{.Value}}"{{if eq .Value $.SelectedTarget}} selected{{end}}>{{.Label}}</option>{{end}}</select></label>
+      </div>
+      <p class="row-desc wrap">A wildcard (*.base) serves every public artifact at its own name, such as notes.sites.example.org.</p>
+      <div class="art-actions"><button class="button-ink" type="submit">Add</button></div>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {{else}}<p class="row-desc art-pad">Sign in to add a domain.</p>{{end}}
+  </section>
+  {{end}}
+  {{range .Rows}}
+  {{$d := .}}
+  <section class="section art-domain" id="d-{{.Name}}">
+    <div class="section-head"><h2 class="mono">{{.Name}}</h2><span class="count{{if .OK}} ok{{end}}">{{.Status}}</span></div>
+    <p class="row-desc wrap art-pad">Serves {{.Target}}{{if .Checked}} · checked {{.Checked}}{{end}}</p>
+    {{if .VerifiedPendingProxy}}<p class="row-desc wrap art-pad">DNS is verified — finish proxy setup below so visitors reach this hub.</p>{{end}}
+    {{if .Points}}<p class="row-desc wrap mono art-pad">Points at: {{join .Points ", "}}</p>{{end}}
+    {{if .Problem}}<p class="marginalia warn-note" role="status">{{.Problem}}</p>{{end}}
+    <details class="art-steps"{{if .Open}} open{{end}}>
+      <summary>Set up</summary>
+      <h3><span class="num" aria-hidden="true">2</span> Add these DNS records</h3>
+      <p class="row-desc wrap">Add the TXT record to prove ownership, and point an A, AAAA, or CNAME record at your reverse proxy or tunnel.</p>
+      <div class="table-wrap">
+        <table class="ledger-table">
+          <thead><tr><th scope="col">Type</th><th scope="col">Name</th><th scope="col">Value</th></tr></thead>
+          <tbody>{{range .Records}}<tr><td class="mono">{{.Type}}</td><td class="mono wrap">{{.Name}}</td><td class="mono wrap">{{.Value}}</td></tr>{{end}}</tbody>
+        </table>
+      </div>
+      <h3>Point a proxy at the listener</h3>
+      {{range .Snippets}}
+      <details class="art-snippet" id="snip-{{$d.Name}}-{{.ID}}"><summary>{{.Label}}</summary>
+        <div class="code-row"><pre class="ink-block">{{.Text}}</pre><button class="button-plain button-sm copy-btn" type="button" data-copy="{{.Text}}">Copy</button></div>
+      </details>
+      {{end}}
+      <h3><span class="num" aria-hidden="true">3</span> Check it</h3>
+      <p class="row-desc wrap">The check looks for the TXT record, then fetches a small file over HTTPS through your proxy.</p>
+    </details>
+    {{if $.Page.SignedIn}}
+    <div class="art-bar">
+      <form method="post" action="/artifacts/domains/check" class="art-inline"><input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><input type="hidden" name="name" value="{{.Name}}"><button class="button-plain button-sm" type="submit">Check now</button></form>
+      {{if not .Wildcard}}
+      <form method="post" action="/artifacts/domains/attach" class="art-inline"><input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><input type="hidden" name="name" value="{{.Name}}"><label class="sr" for="t-{{.Name}}">Serves</label><select id="t-{{.Name}}" class="select" name="target">{{range $.Targets}}<option value="{{.Value}}"{{if eq .Value $d.TargetValue}} selected{{end}}>{{.Label}}</option>{{end}}</select> <button class="button-plain button-sm" type="submit">Save</button></form>
+      {{end}}
+      <form method="post" action="/artifacts/domains/remove" class="art-inline" data-art-confirm="Remove {{.Name}}? It stops serving at once."><input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><input type="hidden" name="name" value="{{.Name}}"><button class="button-plain button-sm" type="submit">Remove</button></form>
+    </div>
+    {{end}}
+  </section>
+  {{end}}
+  {{if .Listener}}
+  <section class="section" id="listener-settings">
+    <details class="art-steps">
+      <summary>Public listener settings · <span class="mono">{{.Bind}}</span>{{if .ShareURL}} · <span class="mono">{{.ShareURL}}</span>{{end}}</summary>
+      {{if and .BindFromFile .PublicURLFromFile}}
+      <p class="row-desc wrap">Listener (<span class="mono">{{.Bind}}</span>) and share-link address (<span class="mono">{{.ShareURL}}</span>) are managed by server config.</p>
+      {{else if .Page.SignedIn}}
+      <form method="post" action="/settings/artifacts/public" class="art-sheet art-sheet-flush" data-art-ajax>
+        <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+        <input type="hidden" name="next" value="{{.ListenerNext}}">
+        <div class="art-row">
+          {{if .BindFromFile}}
+          <span class="field"><span class="row-name">Listener address</span><span class="row-desc"><span class="mono">{{.Bind}}</span> · Managed by server config</span></span>
+          {{else}}
+          <label class="field"><span class="row-name">Listener address</span><input class="search mono" name="bind" value="{{.BindInput}}" placeholder="127.0.0.1:8787" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          {{end}}
+          {{if .PublicURLFromFile}}
+          <span class="field grow"><span class="row-name">Share-link address</span><span class="row-desc"><span class="mono">{{.ShareURL}}</span> · Managed by server config</span></span>
+          {{else}}
+          <label class="field grow"><span class="row-name">Share-link address (optional)</span><input class="search mono" name="public_url" value="{{.ShareURL}}" placeholder="https://share.example.org" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          {{end}}
+        </div>
+        <div class="art-actions">
+          <button class="button-plain button-sm" type="submit" name="action" value="save">Save</button>
+          {{if not .BindFromFile}}
+          <button class="button-plain button-sm warn-btn" type="submit" name="action" value="disable" formnovalidate>Turn off listener</button>
+          {{end}}
+        </div>
+        <p class="marginalia warn-note" data-error hidden role="alert"></p>
+      </form>
+      {{else}}
+      <p class="row-desc wrap">Sign in to change public listener settings.</p>
+      {{end}}
+    </details>
+  </section>
+  {{end}}
+  <details class="row other-ways">
+    <summary>
+      <span class="row-main"><span class="row-name">Advanced / CLI</span><span class="row-desc">Configure via server config or manage domains from a terminal.</span></span>
+      <span class="chev" aria-hidden="true"></span>
+    </summary>
+    <div class="drawer">
+      <p class="drawer-desc">You can pin the public listener and share-link address in <code class="mono">hub.toml</code> (<code class="mono">artifact_bind</code> and <code class="mono">artifact_public_url</code>) so they are managed by server config.</p>
+      <p class="drawer-desc">Manage custom domains from a terminal:</p>
+      <div class="code-row">
+        <pre class="ink-block wrap">mxtp artifacts domains</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp artifacts domains">Copy</button>
+      </div>
+    </div>
+  </details>
+</div>
+{{end}}

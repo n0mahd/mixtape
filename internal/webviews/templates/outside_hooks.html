@@ -1,0 +1,160 @@
+{{define "outside_hooks.html"}}<section class="section" id="outside" data-fold="hooks-outside">
+  <div class="section-head is-collapsible">
+    <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+      <span class="num" aria-hidden="true">II</span><h2>Outside Mixtape</h2><span class="count">{{add (len .Outside.Rows) (len .Page.RemoteOutsideHooks)}}</span>
+    </button>
+    {{if and .Page.SignedIn (gt .Outside.Importable 1)}}
+    <form class="head-action" method="post" action="/import/hooks" data-send-on-save>
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <button class="button-plain button-small" type="submit" aria-label="Import all hooks">Import all</button>
+    </form>
+    {{end}}
+    <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Outside Mixtape"><span class="chev" aria-hidden="true"></span></button>
+  </div>
+  <div class="section-body">
+  {{if and (not .Outside.Rows) (not .Page.RemoteOutsideHooks)}}
+  <p class="empty">No agent on this machine has hooks of its own.</p>
+  {{else}}
+  <ul class="rows" data-filterable>
+    {{range $idx, $f := .Outside.Rows}}
+    <li data-filter-text="{{$f.Name}} {{$f.Command}} {{$f.Harness}} {{$f.Event}} {{$f.Config}}{{if $f.Project}} {{$f.Project}}{{end}}{{if $f.ToolOwner}} {{$f.ToolOwner}}{{end}}">
+      <details class="row">
+        <summary>
+          <span class="mark lead" role="img" aria-label="{{$f.Harness}}" title="{{$f.Harness}}">{{$f.Icon}}</span>
+          <span class="row-main">
+            <span class="row-title-line">
+              <span class="row-name mono-name">{{$f.Command}}</span>
+              {{if $f.Project}}<span class="badge scope-badge">{{$f.Project}}</span>{{end}}
+              {{if $f.ToolOwner}}<span class="badge badge-muted">{{$f.ToolOwner}}</span>{{end}}
+            </span>
+          </span>
+          <span class="row-meta">{{$f.Event}}</span>
+          {{if $f.Flag}}<span class="row-flag">{{$f.Flag}}</span>{{end}}
+          <span class="chev" aria-hidden="true"></span>
+        </summary>
+        <div class="drawer">
+          <span class="mono muted">{{breakable $f.Config}}{{if $f.Timeout}} · times out after {{$f.Timeout}}{{end}}</span>
+          {{if $f.ToolOwner}}
+          <p class="drawer-note">{{$f.ToolOwner}} — you can still import a copy into Mixtape.</p>
+          {{end}}
+          {{if $f.Flag}}
+          <p class="problem-line">{{template "problem_icon.html" $}}<span>{{$f.Flag}}</span></p>
+          {{end}}
+          {{if $f.Importable}}
+          <pre class="ink-block wrap">{{$f.Command}}</pre>
+          {{if not $f.CleanupNotice}}
+          <p class="drawer-note">Once imported, Mixtape's copy replaces this one and runs for {{$f.Harness}} only, from an update you sign.</p>
+          {{else}}
+          <p class="drawer-note">Once imported, Mixtape installs its own copy for {{$f.Harness}} only, from an update you sign.</p>
+          <p class="drawer-note"><strong>Manual cleanup:</strong> {{breakable $f.CleanupNotice}}.</p>
+          {{end}}
+          {{if $f.Carries}}<p class="drawer-note">Its script <span class="mono">{{breakable $f.Carries}}</span> comes along.</p>{{end}}
+          {{if $f.MachineOnly}}<p class="problem-line">{{template "problem_icon.html" $}}<span>This machine only: {{$f.MachineOnly}}.</span></p>{{end}}
+          {{end}}
+          {{if $.Page.SignedIn}}
+          <div class="row-actions">
+            {{if $f.Importable}}
+            <form class="inline-form" method="post" action="/import/hook" data-send-on-save>
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="key" value="{{$f.Key}}">
+              {{if $f.AllowTool}}<input type="hidden" name="allow_tool" value="1">{{end}}
+              <label class="field-inline" for="hook-name-{{add $idx 1}}">Name</label>
+              <input id="hook-name-{{add $idx 1}}" class="input-small mono" type="text" name="name" value="{{$f.Name}}" pattern="[a-z0-9]+(-[a-z0-9]+)*" required autocomplete="off" spellcheck="false">
+              <button class="button-ink button-small" type="submit" aria-label="Import {{$f.Command}}">Import</button>
+            </form>
+            {{end}}
+            <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="key" value="{{$f.Key}}">
+              <button class="button-plain button-small" type="submit">Leave it outside</button>
+            </form>
+          </div>
+          {{else if and $.Page.CanSignIn $f.Importable}}
+          <a class="link-cap" href="/signin?next=/hooks%23outside">Sign in to import</a>
+          {{end}}
+        </div>
+      </details>
+    </li>
+    {{end}}
+    {{range $idx, $r := .Page.RemoteOutsideHooks}}
+    <li data-filter-text="{{$r.Name}} {{$r.Command}} {{$r.Harness}} {{$r.Event}} {{$r.Config}} {{$r.Machine}}{{if $r.ToolOwner}} {{$r.ToolOwner}}{{end}}">
+      <details class="row">
+        <summary>
+          <span class="mark lead" role="img" aria-label="{{$r.Harness}}" title="{{$r.Harness}}">{{$r.Icon}}</span>
+          <span class="row-main">
+            <span class="row-title-line">
+              <span class="row-name mono-name">{{$r.Command}}</span>
+              <span class="badge badge-muted">{{$r.Machine}}</span>
+              {{if $r.ToolOwner}}<span class="badge badge-muted">{{$r.ToolOwner}}</span>{{end}}
+            </span>
+          </span>
+          <span class="row-meta">{{$r.Event}}</span>
+          {{if $r.Flag}}<span class="row-flag">{{$r.Flag}}</span>{{end}}
+          <span class="chev" aria-hidden="true"></span>
+        </summary>
+        <div class="drawer">
+          <dl class="facts">
+            <dt>Machine</dt><dd>{{$r.Machine}}</dd>
+            <dt>Agent</dt><dd>{{$r.Harness}}</dd>
+            {{if $r.Config}}<dt>Config</dt><dd class="mono">{{breakable $r.Config}}</dd>{{end}}
+            {{if $r.Timeout}}<dt>Timeout</dt><dd class="mono">{{$r.Timeout}}</dd>{{end}}
+          </dl>
+          <pre class="ink-block wrap">{{$r.Command}}</pre>
+          {{if $r.ToolOwner}}
+          <p class="drawer-note">{{$r.ToolOwner}} — you can still import a copy into Mixtape.</p>
+          {{end}}
+          {{if $r.Flag}}
+          <p class="problem-line">{{template "problem_icon.html" $}}<span>{{$r.Flag}}</span></p>
+          {{end}}
+          {{if $r.ShortenedOrRedacted}}
+          <p class="drawer-note">Command was shortened or contains a secret — run <span class="mono">mxtp hooks propose</span> on {{$r.Machine}} or paste it in <a href="/hooks/new">New hook</a>.</p>
+          {{else if and $r.Importable $r.HasPendingProposal}}
+          <p class="drawer-note">A full proposal from {{$r.Machine}} with any carried script is waiting in Pending hook proposals above.</p>
+          {{else if $r.Importable}}
+          {{if not $r.CleanupNotice}}
+          <p class="drawer-note">Once imported, Mixtape's copy replaces this one and runs for {{$r.Harness}} only.</p>
+          {{else}}
+          <p class="drawer-note">Once imported, Mixtape installs its own copy for {{$r.Harness}} only.</p>
+          <p class="drawer-note"><strong>Manual cleanup:</strong> {{breakable $r.CleanupNotice}}.</p>
+          {{end}}
+          {{end}}
+          {{if $.Page.SignedIn}}
+          <div class="row-actions">
+            {{if and $r.Importable $r.HasPendingProposal}}
+            <a class="button-ink button-small" href="#hook-proposals">Review proposal</a>
+            {{else if and $r.Importable $r.Key}}
+            <form class="inline-form" method="post" action="/import/remote-hook" data-confirm="import_remote_hook">
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="grant" value="">
+              <input type="hidden" name="machine" value="{{$r.Machine}}">
+              <input type="hidden" name="harness" value="{{$r.HarnessID}}">
+              <input type="hidden" name="key" value="{{$r.Key}}">
+              <input type="hidden" name="has_machine_only" value="1">
+              <label class="field-inline" for="remote-hook-name-{{add $idx 1}}">Name</label>
+              <input id="remote-hook-name-{{add $idx 1}}" class="input-small mono" type="text" name="name" value="{{$r.Name}}" pattern="[a-z0-9]+(-[a-z0-9]+)*" required autocomplete="off" spellcheck="false">
+              <label class="choice"><input type="checkbox" name="machine_only" value="1" checked>Only on {{$r.Machine}}</label>
+              <button class="button-ink button-small" type="submit" aria-label="Import {{$r.Command}} from {{$r.Machine}}">Import</button>
+              <p class="marginalia warn-note" data-error hidden role="alert"></p>
+            </form>
+            {{else if $r.ShortenedOrRedacted}}
+            <a class="button-plain button-small" href="/hooks/new">New hook</a>
+            {{end}}
+            {{if $r.Key}}
+            <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="key" value="{{$r.Key}}">
+              <button class="button-plain button-small" type="submit">Leave it outside</button>
+            </form>
+            {{end}}
+          </div>
+          {{else if and $.Page.CanSignIn $r.Importable}}
+          <a class="link-cap" href="/signin?next=/hooks%23outside">Sign in to import</a>
+          {{end}}
+        </div>
+      </details>
+    </li>
+    {{end}}
+  </ul>
+  {{end}}
+  </div>
+</section>{{end}}

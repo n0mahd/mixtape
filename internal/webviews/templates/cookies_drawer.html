@@ -1,0 +1,30 @@
+{{define "cookies_drawer.html"}}<div class="drawer" id="{{.D.ID}}">
+  {{if .D.Locked}}<p class="drawer-note">This is the hub's own address. Its cookies never sync.</p>{{end}}
+  {{if not .D.Rows}}
+  <p class="drawer-note">{{if .D.SeenLine}}{{.D.SeenLine}}.{{if ne .D.Status "kept"}} Allow it to sync them.{{end}}{{else}}Nothing is synced for this domain.{{end}}</p>
+  {{else}}
+  <div class="table-wrap">
+    <table class="ledger-table signin-table">
+      <caption class="sr">Cookies synced for {{.D.Domain}}: names, flags and expiry, never values</caption>
+      <thead><tr><th scope="col">Name</th><th scope="col">Flags</th><th scope="col">Expires</th>{{if .Page.SignedIn}}<th scope="col"><span class="sr">Action</span></th>{{end}}</tr></thead>
+      <tbody>
+        {{range .D.Rows}}
+        <tr>
+          <td class="mono">{{.Name}}{{if ne .Path "/"}} <span class="muted">{{.Path}}</span>{{end}}</td>
+          <td><span class="chips">{{range .Chips}}<span class="chip"><span class="chip-name">{{.}}</span></span>{{end}}</span></td>
+          <td{{if .Expired}} class="muted"{{end}}>{{.Expiry}}</td>
+          {{if $.Page.SignedIn}}<td><form method="post" action="/browser-signins/revoke" data-optimistic data-refresh="page-totals signin-tabs signin-domains"><input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><input type="hidden" name="domain" value="{{$.D.Domain}}"><input type="hidden" name="name" value="{{.Name}}"><input type="hidden" name="path" value="{{.Path}}"><button class="button-plain button-small warn-btn" type="submit" aria-label="Block {{.Name}} on {{$.D.Domain}}" title="Removes it from Mixtape and your agent machines' browsers. The session stays valid at {{$.D.Domain}} until you sign out there.">Block</button><p class="marginalia warn-note" data-error hidden role="alert"></p></form></td>{{end}}
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{end}}
+  {{if .D.Revoked}}
+  <ul class="rows">
+    {{range .D.Revoked}}
+    <li><div class="row static"><span class="row-main"><span class="row-name mono">{{.Name}}{{if ne .Path "/"}} <span class="muted">{{.Path}}</span>{{end}}</span><span class="row-desc">Blocked</span></span>{{if $.Page.SignedIn}}<form method="post" action="/browser-signins/keep" data-optimistic data-refresh="page-totals signin-tabs signin-domains"><input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><input type="hidden" name="domain" value="{{$.D.Domain}}"><input type="hidden" name="name" value="{{.Name}}"><input type="hidden" name="path" value="{{.Path}}"><button class="button-plain button-small" type="submit" aria-label="Allow {{.Name}} on {{$.D.Domain}}">Allow</button><p class="marginalia warn-note" data-error hidden role="alert"></p></form>{{end}}</div></li>
+    {{end}}
+  </ul>
+  {{end}}
+</div>{{end}}

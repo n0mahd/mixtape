@@ -1,0 +1,24 @@
+{{define "content"}}
+<div class="split">
+  <article class="{{if not .HTML}}file-body{{else}}prose{{end}}">
+    {{if .Script}}<p class="marginalia warn-note">A script. An agent using this skill may run it; Mixtape never does.</p>{{end}}
+    {{if .Notice}}<p class="marginalia">{{.Notice}}</p>{{end}}
+    {{if .HTML}}{{.HTML}}{{end}}
+    {{if .Text}}<pre class="ink-block file-text">{{.Text}}</pre>{{end}}
+  </article>
+  <aside class="aside">
+    <dl class="facts">
+      <dt>Skill</dt><dd><a href="{{.SkillHref}}">{{.Skill}}</a></dd>
+      <dt>File</dt><dd class="mono">{{breakable .Shown}}</dd>
+    </dl>
+    <button class="button-plain copy" type="button" data-copy="{{.Shown}}" hidden>Copy path</button>
+    {{if or .RenameHref .DeleteHref}}
+    <div class="skill-menu file-actions">
+      {{if .RenameHref}}<a class="link-cap" href="{{.RenameHref}}">Rename…</a>{{end}}
+      {{if .DeleteHref}}<a class="link-cap warn" href="{{.DeleteHref}}">Delete…</a>{{end}}
+    </div>
+    {{end}}
+    <a class="link-cap" href="{{.SkillHref}}">Back to the skill</a>
+  </aside>
+</div>
+{{end}}

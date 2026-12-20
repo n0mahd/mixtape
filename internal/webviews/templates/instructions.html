@@ -1,0 +1,218 @@
+{{define "content"}}
+<div class="sections" id="instructions-sections">
+  {{if .V.Proposals.Rows}}
+  <section class="section" id="instruction-proposals" data-fold="instruction-proposals">
+    <div class="section-head is-collapsible">
+      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+        <span class="num" aria-hidden="true">§</span><h2>Pending instruction proposals</h2><span class="count">{{len .V.Proposals.Rows}}</span>
+      </button>
+      <details class="info"><summary aria-label="About pending instruction proposals">i</summary><p>Paired machines staged these home instruction files. Merging appends their text to Global AGENTS.md without overwriting existing rules.</p></details>
+      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Pending instruction proposals"><span class="chev" aria-hidden="true"></span></button>
+    </div>
+    <div class="section-body">
+      <ul class="rows">
+        {{range .V.Proposals.Rows}}
+        <li>
+          <details class="row proposal" data-proposal="{{.Title}}">
+            <summary>
+              <span class="row-main">
+                <span class="row-title-line">
+                  <span class="row-name mono-name">{{.Title}}</span>
+                  <span class="badge badge-muted">{{.Machine}}</span>
+                </span>
+                <span class="row-desc mono">{{.Found}}</span>
+              </span>
+              {{if not .Risk.IsEmpty}}<span class="row-flag risk-flag" title="{{.Risk.Summary}}">{{template "flag_icon.html" $}}<span class="risk-text">{{.Risk.Summary}}</span></span>{{end}}
+              {{if .Same}}<span class="row-kind">Already in Global</span>{{end}}
+              <span class="chev" aria-hidden="true"></span>
+            </summary>
+            <div class="drawer">
+              {{if not .Risk.IsEmpty}}<ul class="risk-lines">{{range .Risk.Items}}<li><span class="risk-place">{{.Place}}</span><span class="risk-label">{{.Label}}</span><span class="risk-why">{{.Reason}}</span></li>{{end}}</ul>{{end}}
+              {{if .PreviewHTML}}<div class="prose proposal-preview">{{.PreviewHTML}}</div>{{end}}
+              <dl class="facts">
+                <dt>From</dt><dd>{{.Machine}}</dd>
+                <dt>Found</dt><dd class="mono">{{breakable .Found}}</dd>
+                <dt>Goes to</dt><dd class="mono">{{breakable .Dest}}</dd>
+              </dl>
+              {{if .Blocked}}<p class="problem-line">{{template "problem_icon.html" $}}<span>{{.Blocked}}</span></p>{{end}}
+              {{if $.Page.SignedIn}}
+              <div class="drawer-foot">
+                {{if not .Blocked}}
+                <form class="inline-form" method="post" action="/proposals/{{.ID}}/approve" data-send-on-save>
+                  <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                  <input type="hidden" name="back" value="{{$.V.Proposals.Back}}">
+                  <button class="button-ink button-small" type="submit" aria-label="Merge {{.Title}} from {{.Machine}} into Global">Merge into Global</button>
+                  <p class="marginalia warn-note" data-error hidden role="alert"></p>
+                </form>
+                {{end}}
+                <form class="inline-form" method="post" action="/proposals/{{.ID}}/decline">
+                  <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                  <input type="hidden" name="back" value="{{$.V.Proposals.Back}}">
+                  <button class="button-plain button-small" type="submit" aria-label="Decline {{.Title}} from {{.Machine}}">Decline</button>
+                </form>
+              </div>
+              {{else if $.Page.CanSignIn}}
+              <a class="link-cap" href="/signin?next=/instructions%23instruction-proposals">Sign in to import</a>
+              {{end}}
+            </div>
+          </details>
+        </li>
+        {{end}}
+      </ul>
+    </div>
+  </section>
+  {{end}}
+
+  {{range .V.Sections}}
+  <section class="section">
+    <div class="section-head"><span class="num" aria-hidden="true">{{.Num}}</span><h2>{{.Title}}</h2></div>
+    {{if not .Rows}}
+    <p class="empty">{{.Empty}}</p>
+    {{else}}
+    <ul class="rows">
+      {{range .Rows}}
+      <li data-row="{{.DOM}}">
+        <details class="row">
+          <summary>
+            <span class="row-main">
+              <span class="row-title-line"><span class="row-name">{{.Name}}</span>{{if .ScopeLabel}}<span class="badge scope-badge">{{.ScopeLabel}}</span>{{end}}</span>
+            </span>
+            <span class="row-flag-slot" id="flag-{{.DOM}}">{{if not .Risk.IsEmpty}}<span class="row-flag risk-flag" title="{{.Risk.Summary}}">{{template "flag_icon.html" $}}<span class="risk-text">{{.Risk.Summary}}</span></span>{{else if .Flag}}<span class="row-flag">{{.Flag}}</span>{{end}}</span>
+            <span class="instr-size mono{{if .SizeWarn}} warn{{end}}" title="{{.SizeTitle}}">{{.SizeLabel}}</span>
+            <span class="marks" id="marks-{{.DOM}}">{{range .Marks}}<span class="mark" role="img" aria-label="{{.Label}}" title="{{.Label}}">{{.Icon}}</span>{{end}}</span>
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer" id="drawer-{{.DOM}}">
+            {{template "instruction_place.html" (instructionPlaceData $.Page .Place)}}
+            <div class="drawer-foot">
+              <span class="mono muted">{{.SizeTitle}}</span>
+              <span class="drawer-links">
+                <a class="link-cap" href="{{.Href}}">Open {{.Name}}</a>
+                {{if and $.Page.SignedIn .Editable}}<a class="link-cap" href="{{.Href}}/edit">Edit</a>{{end}}
+              </span>
+            </div>
+          </div>
+        </details>
+      </li>
+      {{end}}
+    </ul>
+    {{end}}
+    {{if .Actions}}
+    <p class="instr-actions">{{range .Actions}}<a class="link-cap" href="{{.Href}}">{{.Label}}</a>{{end}}</p>
+    {{end}}
+  </section>
+  {{end}}
+
+  {{if or .V.Own .V.RemoteOwn (gt .V.Kept 0)}}
+  <section class="section" id="outside" data-fold="instructions-outside">
+    <div class="section-head is-collapsible">
+      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+        <span class="num" aria-hidden="true">{{.V.OwnNum}}</span><h2>Agents' own files</h2><span class="count">{{add (len .V.Own) (len .V.RemoteOwn)}}</span>
+      </button>
+      {{if and .Page.SignedIn (or (gt .V.Importable 1) (and (gt .V.Importable 0) .V.RemoteOwn))}}
+      <form class="head-action" method="post" action="/import/instructions" data-send-on-save>
+        <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+        <button class="button-plain button-small" type="submit" aria-label="Import all instruction files">Import all</button>
+      </form>
+      {{end}}
+      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Agents' own files"><span class="chev" aria-hidden="true"></span></button>
+    </div>
+    <div class="section-body">
+    {{if and (not .V.Own) (not .V.RemoteOwn)}}
+    <p class="empty">No separate home instruction files waiting.{{if gt .V.Kept 0}} {{.V.Kept}} left outside by choice.{{end}}</p>
+    {{else}}
+    <ul class="rows">
+      {{range .V.Own}}
+      <li>
+        <a class="row" href="{{.Href}}" title="{{.Shown}}">
+          <span class="row-main">
+            <span class="row-name">{{.Agent}}</span>
+          </span>
+          <span class="row-flag">{{.Note}}</span>
+          <span class="marks"><span class="mark" role="img" aria-label="{{.Agent}}" title="{{.Agent}}">{{.Icon}}</span></span>
+          <span class="instr-go link-cap">{{if $.Page.SignedIn}}Use Global instead{{else}}Sign in to import{{end}}</span>
+          <span class="chev right" aria-hidden="true"></span>
+        </a>
+      </li>
+      {{end}}
+      {{range .V.RemoteOwn}}
+      <li>
+        <details class="row" data-state="{{.State}}" data-remote="{{.Machine}}">
+          <summary>
+            <span class="mark lead" role="img" aria-label="{{.Agent}}" title="{{.Agent}}">{{.Icon}}</span>
+            <span class="row-main">
+              <span class="row-title-line">
+                <span class="row-name">{{.Agent}}</span>
+                <span class="badge badge-muted">{{.Machine}}</span>
+              </span>
+              <span class="row-desc mono">{{.Shown}}</span>
+            </span>
+            {{if eq .State "same"}}<span class="row-flag quiet">Already in Global</span>{{else if eq .State "blocked"}}{{template "problem_icon.html" $}}{{else if eq .State "pending"}}<span class="row-meta">Pending</span>{{end}}
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer">
+            <dl class="facts">
+              <dt>Machine</dt><dd>{{.Machine}}</dd>
+              <dt>Agent</dt><dd>{{.Agent}}</dd>
+              <dt>File</dt><dd class="mono">{{breakable .Shown}}</dd>
+              {{if .SizeLabel}}<dt>Size</dt><dd class="mono">{{.SizeLabel}}</dd>{{end}}
+            </dl>
+            {{if eq .State "blocked"}}
+            <p class="problem-line">{{template "problem_icon.html" $}}<span>{{.Note}}</span></p>
+            {{else if .Note}}
+            <p class="drawer-note">{{.Note}}</p>
+            {{if eq .State "pending"}}
+            <details class="cli-disclosure">
+              <summary>Stage now from CLI</summary>
+              <span class="cli-disclosure-body"><code class="mono">mxtp instructions propose {{.AgentID}}</code></span>
+            </details>
+            {{end}}
+            {{end}}
+            {{if $.Page.SignedIn}}
+            <div class="row-actions">
+              {{if and (eq .State "new") .ProposalID}}
+              <form class="inline-form" method="post" action="/proposals/{{.ProposalID}}/approve" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="back" value="/instructions">
+                <button class="button-ink button-small" type="submit" aria-label="Merge {{.Agent}} from {{.Machine}} into Global">Merge into Global</button>
+              </form>
+              {{end}}
+              <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="key" value="{{.KeepKey}}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
+            </div>
+            {{else if and $.Page.CanSignIn (or (eq .State "new") (eq .State "pending"))}}
+            <a class="link-cap" href="/signin?next=/instructions%23outside">Sign in to import</a>
+            {{end}}
+          </div>
+        </details>
+      </li>
+      {{end}}
+    </ul>
+    {{if gt .V.Kept 0}}<p class="marginalia">{{.V.Kept}} more left outside by choice.</p>{{end}}
+    {{end}}
+    </div>
+  </section>
+  {{end}}
+
+  {{with .V.Claude}}
+  <section class="section" id="claude-agents-md-section">
+    <div class="section-head"><span class="num" aria-hidden="true">{{.Num}}</span><h2>More settings</h2></div>
+    <form method="post" action="/instructions/claude-agents-md" class="setting-row"{{if $.Page.SignedIn}} data-send-on-save data-optimistic="autosave" data-refresh="instructions-sections"{{end}}>
+      <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+      <input type="hidden" name="next" value="{{.Back}}">
+      <label class="row-main" for="claude-agents-md"><span class="row-name">Claude Code reads a project's AGENTS.md</span></label>
+      <details class="info"><summary aria-label="About Claude Code AGENTS.md setting">i</summary><p>Global Claude Code setting (applies to all projects on Claude Code &gt;= 2.1.277). Use a project file's Claude switch for a per-project local git-excluded @AGENTS.md bridge instead.</p></details>
+      <select id="claude-agents-md" class="select instr-select" name="value"{{if not $.Page.SignedIn}} disabled title="Sign in to change it"{{end}}>
+        {{range .Choices}}<option value="{{.Value}}"{{if .Checked}} selected{{end}}>{{.Label}}</option>{{end}}
+      </select>
+      {{if $.Page.SignedIn}}<noscript><button class="button-plain" type="submit">Save</button></noscript>{{end}}
+      <p class="marginalia warn-note instr-error" data-error hidden role="alert"></p>
+    </form>
+    {{if .Note}}<p class="marginalia">{{.Note}}</p>{{end}}
+  </section>
+  {{end}}
+</div>
+{{end}}

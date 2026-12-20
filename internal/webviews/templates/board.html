@@ -1,0 +1,369 @@
+{{define "scripts"}}<script src="{{assetURL "board.js"}}" defer></script>
+{{end}}
+{{define "content"}}
+<div id="board-root" class="board-root" data-board-live>
+  {{if .ErrorBanner}}
+  <p class="marginalia flash warn-note" role="alert">{{.ErrorBanner}}</p>
+  {{end}}
+
+  {{if or (gt (len .ProjectFilters) 1) (gt (len .MachineFilters) 1)}}
+  <div class="board-filters" aria-label="Filter work board">
+    {{if gt (len .ProjectFilters) 1}}
+    <div class="filter-bar" role="group" aria-label="Projects" data-board-filter-group="project">
+      {{range .ProjectFilters}}
+      <a class="filter-btn{{if .Active}} active{{end}}" href="{{.Href}}" data-filter-project="{{.Value}}"{{if .Active}} aria-current="true"{{end}}>{{.Label}}</a>
+      {{end}}
+    </div>
+    {{end}}
+    {{if gt (len .MachineFilters) 1}}
+    <div class="filter-bar" role="group" aria-label="Machines" data-board-filter-group="machine">
+      {{range .MachineFilters}}
+      <a class="filter-btn{{if .Active}} active{{end}}" href="{{.Href}}" data-filter-machine="{{.Value}}"{{if .Active}} aria-current="true"{{end}}>{{if .Freshness}}<span class="board-led {{.Freshness}}" aria-hidden="true"></span>{{end}}{{.Label}}</a>
+      {{end}}
+    </div>
+    {{end}}
+  </div>
+  {{end}}
+
+  <section id="board-needs-section" class="board-sec" aria-labelledby="board-needs-heading">
+    <div class="board-sec-head">
+      <h2 id="board-needs-heading" class="board-sec-label">
+        <span class="board-led {{if gt .NeedsCount 0}}warn{{else}}live{{end}}" aria-hidden="true"></span>
+        <span data-deck-heading>{{if eq .NeedsCount 0}}Needs you · 0{{else if eq .NeedsCount 1}}Needs you · 1{{else}}Needs you · 1 of {{.NeedsCount}}{{end}}</span>
+      </h2>
+      {{if gt .NeedsCount 1}}
+      <div class="board-deck-controls">
+        <button type="button" class="board-sec-action" data-deck-prev aria-label="Previous item" title="Previous">‹</button>
+        <button type="button" class="board-sec-action" data-deck-next aria-label="Next item" title="Next">›</button>
+        <button type="button" class="board-sec-action" data-deck-spread data-total="{{.NeedsCount}}">Show all {{.NeedsCount}}</button>
+      </div>
+      {{end}}
+    </div>
+
+    {{if not .Needs}}
+    <div class="board-calm-banner" data-board-calm>
+      <div class="board-calm-left">
+        <span class="board-led live" aria-hidden="true"></span>
+        <span>All clear — nothing waiting on you.</span>
+      </div>
+      {{if not .Machines}}
+      <span class="board-meta-quiet">Paired machines with T3 Code report automatically.</span>
+      {{end}}
+    </div>
+    {{else}}
+    <div class="{{.DeckClass}}" data-deck-wrap>
+      <div class="needs-stack" data-needs-stack>
+        {{range $idx, $item := .Needs}}
+        <article class="need-card{{if gt $idx 0}} hidden-in-stack{{end}}" data-need-card data-need-id="{{$item.ID}}" data-project="{{$item.ProjectSlug}}" data-machine="{{$item.MachineID}}">
+          <div class="need-meta">
+            <span class="need-meta-left">
+              <strong>{{$item.ProjectTitle}}</strong>
+              <span aria-hidden="true">·</span>
+              <span>{{$item.KindLabel}}</span>
+              {{if $item.UpdatedLabel}}
+              <span aria-hidden="true">·</span>
+              <span>{{$item.UpdatedLabel}}</span>
+              {{end}}
+            </span>
+            <span class="meta-host">{{$item.MachineName}}</span>
+          </div>
+
+          <div class="need-title">{{$item.Headline}}</div>
+          {{if $item.ContextSnippet}}
+          <p class="need-note">{{$item.ContextSnippet}}</p>
+          {{end}}
+
+          {{range $item.Previews}}
+          <div class="render-preview" data-preview-card>
+            <div class="render-bar">
+              <span class="r-left">{{.KindLabel}} · {{.Title}}</span>
+              <button type="button" class="r-expand" data-open-lightbox data-lb-url="{{.URL}}" data-lb-title="{{.KindLabel}} · {{.Title}}" data-lb-kind="{{if .IsHTML}}html{{else}}image{{end}}">Expand ⤢</button>
+            </div>
+            <div class="render-frame-wrap">
+              {{if .IsHTML}}
+              <iframe class="board-preview-frame" src="{{.URL}}" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" loading="lazy" title="{{.Title}}" data-preview-src="{{.URL}}"></iframe>
+              {{else}}
+              <img class="board-preview-img" src="{{.URL}}" alt="{{.Title}}" loading="lazy">
+              {{end}}
+            </div>
+          </div>
+          {{end}}
+
+          {{if $item.IsLocalOnlyKind}}
+          <div class="board-hint-row">
+            <span class="board-meta-quiet">{{$item.LocalOnlyReason}}</span>
+          </div>
+          {{else if not $item.RemoteActionsEnabled}}
+          <div class="board-hint-row board-consent-hint">
+            {{if $item.IsThisMachine}}
+            <span class="board-meta-quiet">Remote replies are off on this machine.</span>
+            <span class="board-hint-actions">
+              <a class="button-ink button-small" href="/_desktop/this-machine#work-board">Enable on this machine</a>
+              <details class="board-cli-hint">
+                <summary>CLI command</summary>
+                <code class="mono">mxtp board remote-actions enable</code>
+              </details>
+            </span>
+            {{else}}
+            <span class="board-meta-quiet">Enable remote replies on <strong>{{$item.MachineName}}</strong> in Mixtape Desktop → This machine to reply from here.</span>
+            <details class="board-cli-hint">
+              <summary>CLI command</summary>
+              <code class="mono">mxtp board remote-actions enable</code>
+            </details>
+            {{end}}
+          </div>
+          {{else if not $.Page.SignedIn}}
+          <div class="board-hint-row">
+            <a class="button-plain button-small" href="/signin?next=/board">Sign in to reply</a>
+          </div>
+          {{else}}
+          <div class="need-actions">
+            {{range $ci, $choice := $item.Choices}}
+            <form method="post" action="/board/action" class="board-inline-form" data-board-action>
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="machine" value="{{$item.MachineID}}">
+              {{if $item.IsWorkflowWait}}
+              <input type="hidden" name="action_type" value="signal_workflow">
+              <input type="hidden" name="run_id" value="{{$item.WorkflowRunID}}">
+              <input type="hidden" name="wait_name" value="{{$item.WorkflowWaitName}}">
+              <input type="hidden" name="message" value="{{$choice}}">
+              {{else}}
+              <input type="hidden" name="action_type" value="reply_thread">
+              <input type="hidden" name="thread_id" value="{{$item.ThreadID}}">
+              <input type="hidden" name="message" value="{{$choice}}">
+              {{end}}
+              <button type="submit" class="{{if eq $ci 0}}button-ink{{else}}button-plain{{end}} button-small">
+                <span class="board-kbd" aria-hidden="true">{{add $ci 1}}</span>
+                <span>{{$choice}}</span>
+              </button>
+            </form>
+            {{end}}
+
+            {{if $item.IsWorkflowWait}}
+            <form method="post" action="/board/action" class="board-inline-form" data-board-action>
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="machine" value="{{$item.MachineID}}">
+              <input type="hidden" name="action_type" value="resume_workflow">
+              <input type="hidden" name="run_id" value="{{$item.WorkflowRunID}}">
+              <button type="submit" class="button-plain button-small">Resume</button>
+            </form>
+            <form method="post" action="/board/action" class="board-inline-form" data-board-action>
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="machine" value="{{$item.MachineID}}">
+              <input type="hidden" name="action_type" value="withdraw_workflow">
+              <input type="hidden" name="run_id" value="{{$item.WorkflowRunID}}">
+              <input type="hidden" name="wait_name" value="{{$item.WorkflowWaitName}}">
+              <button type="submit" class="button-plain button-small">Withdraw</button>
+            </form>
+            {{end}}
+
+            {{if $item.ThreadID}}
+            <form method="post" action="/board/action" class="inline-reply" data-board-action>
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="machine" value="{{$item.MachineID}}">
+              {{if $item.IsWorkflowWait}}
+              <input type="hidden" name="action_type" value="signal_workflow">
+              <input type="hidden" name="run_id" value="{{$item.WorkflowRunID}}">
+              <input type="hidden" name="wait_name" value="{{$item.WorkflowWaitName}}">
+              {{else}}
+              <input type="hidden" name="action_type" value="reply_thread">
+              <input type="hidden" name="thread_id" value="{{$item.ThreadID}}">
+              {{end}}
+              <label class="sr" for="reply-{{$item.ID}}">Reply to {{$item.ProjectTitle}}</label>
+              <input id="reply-{{$item.ID}}" type="text" name="message" placeholder="Reply to {{$item.ProjectTitle}}…" required autocomplete="off">
+              <button type="submit" class="button-ink button-small">Send</button>
+            </form>
+            {{end}}
+          </div>
+          {{end}}
+        </article>
+        {{end}}
+      </div>
+      <div class="deck-peek-1" aria-hidden="true"></div>
+      <div class="deck-peek-2" aria-hidden="true"></div>
+    </div>
+    {{end}}
+  </section>
+
+  <section id="board-workstreams-section" class="board-sec" aria-labelledby="board-ws-heading">
+    <div class="board-sec-head">
+      <h2 id="board-ws-heading" class="board-sec-label">
+        <span class="board-led pulse" aria-hidden="true"></span>
+        <span>Workstreams</span>
+      </h2>
+      {{if .HasActiveWorkstreams}}
+      <span class="board-meta-quiet">Click any row for PR &amp; details</span>
+      {{end}}
+    </div>
+
+    {{if not .Groups}}
+    <div class="board-calm-banner">
+      <div class="board-calm-left">
+        <span class="board-led idle" aria-hidden="true"></span>
+        <span>No active workstreams reported right now.</span>
+      </div>
+    </div>
+    {{else}}
+    <div class="proj-stack">
+      {{range .Groups}}
+      <section class="proj-card" data-ws-group="{{.Key}}">
+        <div class="proj-head">
+          <div class="proj-head-left">
+            <span class="board-led {{.LEDClass}}" aria-hidden="true"></span>
+            <span class="proj-name">{{.Label}}</span>
+            {{if .Subtitle}}
+            <span class="proj-sub">{{.Subtitle}}</span>
+            {{end}}
+          </div>
+          <span class="count">{{len .Rows}}</span>
+        </div>
+        {{range .Rows}}
+        <details class="ws-row-wrap" data-ws-id="{{.MachineID}}:{{.ID}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+          <summary class="ws-row {{.PhaseClass}}">
+            <span class="board-led {{.LEDClass}}" aria-hidden="true"></span>
+            <span class="ws-title">{{.Title}}</span>
+            <span class="ws-right">
+              {{if eq $.SelectedProject "all"}}
+              <span class="board-meta-quiet">{{.ProjectTitle}}</span>
+              {{end}}
+              {{if $.MultiMachine}}
+              <span class="meta-host">{{.MachineName}}</span>
+              {{end}}
+              {{with .Preview}}
+              <button type="button" class="meta-preview" data-open-lightbox data-lb-url="{{.URL}}" data-lb-title="{{.KindLabel}} · {{.Title}}" data-lb-kind="{{if .IsHTML}}html{{else}}image{{end}}">Preview</button>
+              {{end}}
+              <span class="board-meta-{{.StatusTone}}">{{.StatusLabel}}</span>
+            </span>
+          </summary>
+          <div class="ws-detail">
+            <div class="ws-detail-meta">
+              <span class="mono">{{.ID}}</span>
+              <span>{{.ProjectTitle}}</span>
+              <span>{{.MachineName}}</span>
+              {{if .Branch}}
+              <span class="mono">{{.Branch}}</span>
+              {{end}}
+              {{if .OwnedPaths}}
+              <span class="mono">{{.OwnedPaths}}</span>
+              {{end}}
+            </div>
+            {{if .Verification}}
+            <p class="ws-detail-line"><strong>Verification:</strong> {{.Verification}}</p>
+            {{end}}
+            {{if .Notes}}
+            <p class="ws-detail-line">{{.Notes}}</p>
+            {{end}}
+            {{if .PRURL}}
+            <div class="ws-detail-actions">
+              <a class="button-plain button-small" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if .PRNumber}}View PR #{{.PRNumber}}{{else}}View PR{{end}} ↗</a>
+            </div>
+            {{end}}
+          </div>
+        </details>
+        {{end}}
+      </section>
+      {{end}}
+    </div>
+    {{end}}
+
+    {{if .Done}}
+    <details class="board-done-fold" data-ws-done{{if not .HasActiveWorkstreams}} open{{end}}>
+      <summary class="board-done-summary">
+        <span class="board-sec-label">
+          <span class="board-led live" aria-hidden="true"></span>
+          <span>Done (recent)</span>
+        </span>
+        <span class="count">{{len .Done}}</span>
+      </summary>
+      <div class="board-done-list">
+        {{range .Done}}
+        <div class="done-row" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+          <span class="done-ck" aria-hidden="true">✓</span>
+          <span class="done-title"><strong>{{.ProjectTitle}}</strong> · {{.Title}}</span>
+          {{if .PRURL}}
+          <a class="mono done-link" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if not .PROrCommit}}PR{{else}}{{.PROrCommit}}{{end}}</a>
+          {{else if .PROrCommit}}
+          <span class="mono board-meta-quiet">{{.PROrCommit}}</span>
+          {{end}}
+          {{if .CompletedAt}}
+          <span class="board-meta-quiet">{{.CompletedAt}}</span>
+          {{end}}
+        </div>
+        {{end}}
+      </div>
+    </details>
+    {{end}}
+  </section>
+
+  <div id="board-machines-section" class="board-bottom-grid">
+    <section class="quiet-sheet" aria-labelledby="board-machines-heading">
+      <div class="board-sec-head board-sec-head-tight">
+        <h2 id="board-machines-heading" class="board-sec-label">Machines</h2>
+        <span class="board-meta-quiet">{{len .Machines}} reporting</span>
+      </div>
+      {{if not .Machines}}
+      <p class="board-meta-quiet">No paired machines have sent a Work Board report yet.</p>
+      {{else}}
+      <ul class="board-machine-list">
+        {{range .Machines}}
+        <li class="board-machine-row">
+          <span class="board-machine-left">
+            <span class="board-led {{.FreshnessClass}}" aria-hidden="true"></span>
+            <strong class="mono">{{.MachineName}}</strong>
+            <span class="board-meta-quiet">{{.FreshnessLabel}} · {{.LastSeen}}</span>
+          </span>
+          <span class="board-machine-right">
+            <span class="board-meta-quiet">{{.ProjectsCount}} proj · {{.ThreadsCount}} threads</span>
+            {{if .RemoteActionsEnabled}}
+            <span class="board-meta-ok">Remote replies on</span>
+            {{else if .IsThisMachine}}
+            <span class="board-meta-quiet">Read-only</span>
+            <a class="link-cap" href="/_desktop/this-machine#work-board">Enable</a>
+            {{else}}
+            <span class="board-meta-quiet">Read-only</span>
+            {{end}}
+            {{if gt .PendingActions 0}}
+            <span class="board-meta-warn">{{.PendingActions}} queued</span>
+            {{end}}
+          </span>
+        </li>
+        {{end}}
+      </ul>
+      {{end}}
+    </section>
+
+    <section class="quiet-sheet" aria-labelledby="board-activity-heading">
+      <div class="board-sec-head board-sec-head-tight">
+        <h2 id="board-activity-heading" class="board-sec-label">Recent replies</h2>
+      </div>
+      {{if not .RecentResults}}
+      <p class="board-meta-quiet">Remote replies you send from this board appear here once executed on the target machine.</p>
+      {{else}}
+      <ul class="board-machine-list">
+        {{range .RecentResults}}
+        <li class="done-row">
+          <span class="{{if .OK}}done-ck{{else}}board-meta-err{{end}}" aria-hidden="true">{{if .OK}}✓{{else}}!{{end}}</span>
+          <span class="done-title">{{.Message}}</span>
+          <span class="board-meta-quiet">{{.When}}</span>
+        </li>
+        {{end}}
+      </ul>
+      {{end}}
+    </section>
+  </div>
+
+  <div class="board-toast" data-board-toast role="status" aria-live="polite" hidden>
+    <span data-board-toast-text></span>
+  </div>
+
+  <dialog class="board-lightbox" id="board-lightbox" aria-labelledby="board-lb-title">
+    <div class="board-lb-sheet">
+      <div class="board-lb-head">
+        <span id="board-lb-title" class="board-lb-title">Preview</span>
+        <button type="button" class="button-plain button-small" data-close-lightbox>Close</button>
+      </div>
+      <div class="board-lb-body" data-lb-body></div>
+    </div>
+  </dialog>
+</div>
+{{end}}

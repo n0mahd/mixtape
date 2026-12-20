@@ -1,0 +1,128 @@
+{{define "content"}}
+{{if or .Page.SignedIn .V.Mixtape .Outside.Rows .Page.RemoteOutsideHooks .PendingHooks.Rows}}
+<div class="toolbar toolbar-end">
+  {{if or .V.Mixtape .Outside.Rows .Page.RemoteOutsideHooks .PendingHooks.Rows}}
+  <div class="filter-wrap" role="search" data-js-only>
+    <label class="sr" for="hooks-filter">Filter hooks</label>
+    <input id="hooks-filter" class="search" type="search" data-filter-list="#hooks-sections ul.rows[data-filterable]" placeholder="Filter hooks…" autocomplete="off">
+    <button type="button" class="button-plain button-small filter-clear" data-filter-clear="hooks-filter" hidden>Clear</button>
+  </div>
+  {{end}}
+  {{if .Page.SignedIn}}<span class="tools"><a class="tool tool-primary" href="/hooks/new">New hook</a></span>{{end}}
+</div>
+{{end}}
+{{if .Page.SignedIn}}
+<p class="toolbar-note page-note">Global hooks run for every project. A project's own live in its repo.</p>
+{{end}}
+<div id="hooks-sections" class="sections">
+  {{if .PendingHooks.Rows}}
+  <section class="section" id="hook-proposals" data-fold="hook-proposals">
+    <div class="section-head is-collapsible">
+      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+        <span class="num" aria-hidden="true">§</span><h2>Pending hook proposals</h2><span class="count">{{len .PendingHooks.Rows}}</span>
+      </button>
+      <details class="info"><summary aria-label="About pending hook proposals">i</summary><p>Proposed hooks stay inactive until you approve them with your passkey. Approve Paused adds the hook disabled until you turn it on.</p></details>
+      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Pending hook proposals"><span class="chev" aria-hidden="true"></span></button>
+    </div>
+    <div class="section-body">
+      <ul class="rows" data-filterable>
+        {{range .PendingHooks.Rows}}
+        <li data-filter-text="{{.Title}} {{.Description}} {{.Machine}} proposal">
+          {{if .Hook}}
+          {{template "_hook_proposal_row.html" (hookProposalRowData $.Page . .Hook $.PendingHooks.Back)}}
+          {{end}}
+        </li>
+        {{end}}
+      </ul>
+      {{if and (not .Page.SignedIn) .Page.CanSignIn}}<p><a class="link-cap" href="/signin?next=/hooks#hook-proposals">Sign in to review</a></p>{{end}}
+    </div>
+  </section>
+  {{end}}
+  <section class="section" data-fold="hooks-mixtape">
+    <div class="section-head is-collapsible">
+      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+        <span class="num" aria-hidden="true">I</span><h2>In Mixtape</h2><span class="count">{{len .V.Mixtape}}</span>
+      </button>
+      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand In Mixtape"><span class="chev" aria-hidden="true"></span></button>
+    </div>
+    <div class="section-body">
+    {{if not .V.Mixtape}}
+    <div class="empty-stack">
+      <p class="empty">No hooks in Mixtape yet.{{if .Page.SignedIn}} Add a hook using the button above, or import one from Outside Mixtape below.{{end}}</p>
+      <details class="row help">
+        <summary><span class="row-main"><span class="row-name">Advanced: file format (hook.toml)</span><span class="row-desc">Add a hook folder directly in your repository</span></span><span class="chev" aria-hidden="true"></span></summary>
+        <div class="drawer">
+          <pre class="ink-block">hooks/no-worktrees/hook.toml
+description = "Keep git worktrees out of project folders"
+event = "pre-tool-use"   # session-start, user-prompt, pre-tool-use, post-tool-use, stop
+matcher = "Bash"
+run = "check.py"          # a file in this folder
+timeout = 10
+harnesses = ["claude-code"]</pre>
+        </div>
+      </details>
+    </div>
+    {{else}}
+    <ul class="rows" data-filterable>
+      {{range .V.Mixtape}}
+      <li id="hook-{{.ScopeKey}}-{{.Name}}" data-row="{{.ScopeKey}}/{{.Name}}" class="{{if $.Page.SignedIn}}has-switch{{end}}{{if not .Enabled}}{{if $.Page.SignedIn}} {{end}}is-paused{{end}}" data-filter-text="{{.Name}} {{.Description}} {{.Event}} {{.ScopeLabel}} {{.Matcher}} {{.Harnesses}} {{.Run}}{{if not .Enabled}} paused{{end}}">
+        <details class="row"{{if $.V.IsOpen .ScopeKey .Name}} open{{end}}>
+          <summary>
+            <span class="row-main">
+              <span class="row-title-line">
+                <span class="row-name">{{.Name}}</span>
+                {{if not .Enabled}}<span class="badge badge-muted">Paused</span>{{end}}
+              </span>
+            </span>
+            {{if not .Risk.IsEmpty}}<span class="row-flag risk-flag" title="{{.Risk.Summary}}">{{template "flag_icon.html" $}}<span class="risk-text">{{.Risk.Summary}}</span></span>{{else if not .OK}}<span class="row-flag">Script missing</span>{{else if or .CallsOutside .MachinesProblem}}{{template "problem_icon.html" $}}{{end}}
+            <span class="row-switch-slot" aria-hidden="true"></span>
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer">
+            {{if not .Enabled}}<p class="drawer-note">Paused — kept in Mixtape, not installed on machines.</p>{{end}}
+            {{if .Description}}<p class="drawer-desc">{{.Description}}</p>{{end}}
+            {{template "_risk_ack.html" (riskAck $.Page .Risk .Risk.AckBack false)}}
+            <dl class="facts">
+              <dt>When</dt><dd>{{.Event}}</dd>
+              <dt>Scope</dt><dd>{{.ScopeLabel}}</dd>
+              <dt>Tools</dt><dd>{{.Matcher}}</dd>
+              <dt>Runs</dt><dd class="mono">{{.Run}} · {{.Timeout}}</dd>
+              <dt>Agents</dt><dd>{{.Harnesses}}</dd>
+              {{if .Machines}}<dt>Machines</dt><dd>{{.Machines}}</dd>{{end}}
+              {{if .Also}}<dt>Also names</dt><dd class="mono">{{breakable .Also}}</dd>{{end}}
+              <dt>File</dt><dd class="mono">{{breakable .Path}}</dd>
+            </dl>
+            {{if .ScriptPreview}}
+            <div class="hook-preview">
+              <div class="hook-preview-head"><span class="mono">{{.Run}}</span></div>
+              <pre class="ink-block wrap hook-script-body">{{.ScriptPreview}}</pre>
+            </div>
+            {{end}}
+            {{if .MachinesProblem}}<p class="problem-line">{{template "problem_icon.html" $}}<span>It {{.MachinesProblem}}.</span></p>{{end}}
+            {{if .CallsOutside}}<p class="problem-line">{{template "problem_icon.html" $}}<span>Calls <span class="mono">{{breakable .CallsOutside}}</span>, outside Mixtape; see To review on Home.</span></p>{{end}}
+            {{if $.Page.SignedIn}}
+            <div class="drawer-foot">
+              {{if eq .ScopeKey "global"}}<a class="button-plain button-small" href="/hooks/global/{{.Name}}/edit">Edit hook</a>{{end}}
+              {{template "confirm_send_remove" (sendRemove "Delete hook" (printf "/hooks/%s/%s/delete" .ScopeKey .Name) $.Page.CSRF "Delete " .Name "? Git keeps the history, and Mixtape removes it from your machines." "Delete" "" "" "")}}
+            </div>
+            {{end}}
+          </div>
+        </details>
+        {{if $.Page.SignedIn}}
+        <form method="post" action="/hooks/{{.ScopeKey}}/{{.Name}}/enabled" class="row-switch" id="hook-switch-{{.ScopeKey}}-{{.Name}}" data-send-on-save data-optimistic data-refresh="hook-{{.ScopeKey}}-{{.Name}}">
+          <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+          <input type="hidden" name="on" value="{{if .Enabled}}0{{else}}1{{end}}" data-flip>
+          <input type="hidden" name="back" value="/hooks#hook-{{.ScopeKey}}-{{.Name}}">
+          <button type="submit" class="toggle toggle-row" role="switch" aria-checked="{{.Enabled}}" aria-label="Enable hook {{.Name}}" title="{{if .Enabled}}Enabled — click to pause{{else}}Paused — click to enable{{end}}"><span class="switch-track" aria-hidden="true"></span></button>
+        </form>
+        {{end}}
+      </li>
+      {{end}}
+    </ul>
+    {{end}}
+    </div>
+  </section>
+
+  {{template "outside_hooks.html" .}}
+</div>
+{{end}}

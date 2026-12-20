@@ -1,0 +1,121 @@
+{{define "scripts"}}{{if and .Page.SignedIn (gt .ReviewCount 0)}}<script src="{{assetURL "home-tip.js"}}" defer></script>
+{{end}}{{end}}
+{{define "content"}}
+<h1 class="sr">Mixtape</h1>
+
+{{with .BoardNeeds}}
+<section class="board-overview-banner" aria-label="Work Board needs you" data-board-overview-banner>
+  <div class="board-overview-copy">
+    <span class="board-led warn" aria-hidden="true"></span>
+    <span class="board-overview-main">
+      <strong class="board-overview-count">{{.Heading}}</strong>
+      {{if .TopHeadline}}
+      <span class="board-overview-title">{{.TopHeadline}}</span>
+      {{end}}
+      {{if .TopContext}}
+      <span class="board-overview-ctx">{{.TopContext}}</span>
+      {{end}}
+    </span>
+  </div>
+  <a class="button-ink button-small" href="/board">Open board</a>
+</section>
+{{end}}
+
+{{with .Start}}
+<section class="section get-started" aria-labelledby="get-started"{{if .Verifies}} data-delegation{{end}}>
+  <div class="section-head"><h2 id="get-started">Get started</h2><span class="count">{{.Done}} of {{len .Steps}}</span></div>
+  <ol class="rows steps">
+    {{range .Steps}}
+    <li><div class="row static step{{if .Done}} done{{end}}">
+      <span class="step-mark">{{if .Done}}<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Done"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>{{else}}<span aria-hidden="true">{{.Num}}</span>{{end}}</span>
+      <span class="row-main"><span class="row-name plain">{{.Title}}</span><span class="row-desc wrap{{if .Warn}} warn{{end}}">{{.Detail}}</span></span>
+      {{if eq .OfferKind "link"}}<a class="{{if .Primary}}button-ink{{else}}button-plain{{end}} button-small" href="{{.OfferHref}}">{{.OfferLbl}}</a>
+      {{else if eq .OfferKind "verify"}}<button class="{{if .Primary}}button-ink{{else}}button-plain{{end}} button-small" type="button" data-delegation-unlock>Turn on sync</button>
+      {{end}}
+    </div></li>
+    {{end}}
+  </ol>
+  {{if .Verifies}}<p class="marginalia warn-note sync-error" data-error hidden role="alert"></p>{{end}}
+</section>
+{{end}}
+
+{{if .V.Tiles}}
+<section class="tiles" aria-label="What Mixtape holds">
+  {{range .V.Tiles}}
+  <a class="tile{{if not .Stripe}} unstriped{{end}}" href="{{.Href}}">{{if .Stripe}}<span class="stripe-bar stripe-{{.Stripe}}" aria-hidden="true"></span>{{end}}<span class="count">{{.Count}}</span><span class="label">{{.Label}}</span><span class="detail">{{.Detail}}</span></a>
+  {{end}}
+</section>
+{{end}}
+
+{{if gt .ReviewCount 0}}
+{{$grouped := .ShowReviewGroups}}
+<section class="section"{{if and .SyncNotice .SyncNotice.Sends}} data-passkey data-next="/?sent=1" data-back="/"{{end}}>
+  <div class="section-head"><span class="num" aria-hidden="true">§</span><h2>To review</h2><span class="count">{{.ReviewCount}}</span></div>
+  {{if .Page.SignedIn}}
+  <div class="agent-tip" data-home-tip hidden>
+    <div class="agent-tip-head">
+      <div class="agent-tip-copy">
+        <p class="agent-tip-title">Let your coding agent clean this up</p>
+        <p class="agent-tip-desc">Ask any connected agent (Claude Code, Codex, T3 Code, Cursor, etc.) to import outside skills, notes, hooks, and MCPs and fix flagged issues for you.</p>
+      </div>
+      <button type="button" class="button-plain button-small agent-tip-dismiss" data-home-tip-dismiss aria-label="Dismiss tip">Dismiss</button>
+    </div>
+    <div class="agent-tip-bar">
+      <code class="agent-tip-prompt" data-home-tip-prompt>Use $mixtape to import my outside skills, notes, hooks, and MCPs and clean up anything flagged on my hub.</code>
+      <button type="button" class="button-plain button-small agent-tip-copy-btn" data-home-tip-copy data-copy-from="[data-home-tip-prompt]">Copy prompt</button>
+    </div>
+  </div>
+  {{end}}
+  {{if .HasSync}}
+  <div class="review-group" data-review-group="sync">
+    {{if $grouped}}<h3 class="review-group-head">Sync</h3>{{end}}
+    <ul class="rows">
+      {{with .SyncNotice}}
+      <li data-sync-notice="{{.Kind}}">{{if eq .Kind "paused"}}<div class="row static" data-delegation><span class="led locked" aria-hidden="true"></span><span class="row-main"><span class="row-name plain">Background sync is paused</span><span class="row-desc wrap">{{.Text}}</span></span><button class="button-ink button-small" type="button" data-delegation-unlock>Resume</button><p class="marginalia warn-note sync-error" data-error hidden role="alert"></p></div>
+      {{else if eq .Kind "off"}}<div class="row static" data-delegation><span class="led locked" aria-hidden="true"></span><span class="row-main"><span class="row-name plain">Background sync needs one passkey check</span><span class="row-desc wrap">{{.Text}}</span></span><button class="button-ink button-small" type="button" data-delegation-unlock>Turn on</button><p class="marginalia warn-note sync-error" data-error hidden role="alert"></p></div>
+      {{else if eq .Kind "needs-tap"}}<form class="row static" method="post" action="/send/review"><input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><input type="hidden" name="next" value="/?sent=1"><input type="hidden" name="back" value="/">{{template "problem_icon.html" $}}<span class="row-main"><span class="row-name plain">{{.Text}}</span></span><button class="button-ink button-small" type="submit" data-action="send">Send update</button></form>
+      {{else}}<div class="row static" role="status"><span class="led locked" aria-hidden="true"></span><span class="row-main"><span class="row-name plain">Not synced yet</span><span class="row-desc wrap">{{.Text}}</span></span></div>
+      {{end}}</li>
+      {{end}}
+      {{range .V.NoticesIn "sync"}}
+      <li><a class="row" href="{{.Href}}"><span class="row-main"><span class="row-name plain">{{.Text}}</span></span><span class="link-cap">{{.Action}}</span></a></li>
+      {{end}}
+    </ul>
+  </div>
+  {{end}}
+  {{if .HasAttention}}
+  <div class="review-group" data-review-group="attention">
+    {{if $grouped}}<h3 class="review-group-head">Flags &amp; problems</h3>{{end}}
+    <ul class="rows">
+      {{range .V.Flagged}}
+      <li><a class="row" href="{{.Href}}" data-flagged>{{template "flag_icon.html" $}}<span class="row-main"><span class="row-name plain">{{.What}} {{.Name}}</span><span class="row-desc">{{.Summary}}</span></span><span class="link-cap">Review</span></a></li>
+      {{end}}
+      {{range .V.Repairs}}
+      <li>{{if and $.Page.SignedIn (ne .Action "pair")}}<form class="row static" method="post" action="/hooks/global/{{.Name}}/{{.Action}}" data-send-on-save data-repair="{{.Name}}"><input type="hidden" name="csrf" value="{{$.Page.CSRF}}">{{else}}<div class="row static" data-repair="{{.Name}}">{{end}}{{template "problem_icon.html" $}}<span class="row-main"><span class="row-name plain">{{if eq .Action "script"}}{{.Name}} calls a script outside Mixtape{{else}}{{.Name}} needs a file outside Mixtape{{end}}</span><span class="row-desc{{if ne .Action "pair"}} mono{{end}}">{{if not .Why}}{{breakable .Script}}{{else}}{{breakable .Why}}{{end}}</span></span>{{if and $.Page.SignedIn (ne .Action "pair")}}{{if eq .Action "script"}}<button class="button-ink button-small" type="submit" aria-label="Import the script {{.Name}} calls">Import</button>{{else}}<button class="button-plain button-small" type="submit">This machine only</button>{{end}}<p class="marginalia warn-note" data-error hidden role="alert"></p></form>{{else}}</div>{{end}}</li>
+      {{end}}
+      {{range .V.NoticesIn "attention"}}
+      <li><a class="row" href="{{.Href}}"><span class="row-main"><span class="row-name plain">{{.Text}}</span></span><span class="link-cap">{{.Action}}</span></a></li>
+      {{end}}
+      {{range .V.Problems}}
+      <li><div class="row static"><span class="row-flag-icon" role="img" aria-label="Problem" title="Problem"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span><span class="row-main"><span class="row-name plain">{{.Message}}</span><span class="row-desc mono">{{breakable .Path}}</span></span></div></li>
+      {{end}}
+    </ul>
+  </div>
+  {{end}}
+  {{if .HasIncoming}}
+  <div class="review-group" data-review-group="incoming">
+    {{if $grouped}}<h3 class="review-group-head">Incoming &amp; updates</h3>{{end}}
+    <ul class="rows">
+      {{range .Held}}
+      <li><a class="row" href="{{.Href}}" data-held="{{.Name}}">{{if not .Flags}}{{template "problem_icon.html" $}}{{else}}{{template "flag_icon.html" $}}{{end}}<span class="row-main"><span class="row-name plain">Skill update {{.Name}} waits for you</span><span class="row-desc">{{.Reason}} · not synced on its own · <span class="mono">{{.Source}}</span></span></span><span class="link-cap">Review</span></a></li>
+      {{end}}
+      {{range .V.NoticesIn "incoming"}}
+      <li><a class="row" href="{{.Href}}"><span class="row-main"><span class="row-name plain">{{.Text}}</span></span><span class="link-cap">{{.Action}}</span></a></li>
+      {{end}}
+    </ul>
+  </div>
+  {{end}}
+  {{if and .SyncNotice .SyncNotice.Sends}}<p class="marginalia warn-note" data-error hidden role="alert"></p>{{end}}
+</section>
+{{end}}
+{{end}}

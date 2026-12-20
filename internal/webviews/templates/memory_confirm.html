@@ -1,0 +1,23 @@
+{{define "content"}}
+<div class="confirm">
+  {{if .Error}}
+  <p class="marginalia warn-note" role="alert">{{.Error}}</p>
+  <p><a class="link-cap" href="{{.Back}}">Back to memory</a></p>
+  {{else}}
+  <ul class="confirm-list">
+    {{range .Targets}}<li><strong>{{.Name}}</strong> <span class="mono muted">{{.File}}</span></li>{{end}}
+  </ul>
+  <form class="confirm-actions" method="post" action="/memory/bulk" data-send-on-save>
+    <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+    <input type="hidden" name="action" value="delete">
+    {{range .Targets}}<input type="hidden" name="f" value="{{.File}}">{{end}}
+    <input type="hidden" name="back" value="{{.Back}}">
+    <input type="hidden" name="confirmed" value="1">
+    <button class="button-ink danger" type="submit">{{.Button}}</button>
+    <a class="link-cap" href="{{.Back}}">Cancel</a>
+    <p class="marginalia warn-note" data-error hidden role="alert"></p>
+  </form>
+  <p class="editor-note">One git commit, so git can undo it.</p>
+  {{end}}
+</div>
+{{end}}

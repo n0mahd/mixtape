@@ -1,0 +1,186 @@
+{{define "content"}}
+<form class="toolbar" method="get" action="/skills" role="search" data-live="#results">
+  <input type="hidden" name="scope" value="{{.Page.Scope}}">
+  {{if .V.Attention}}<input type="hidden" name="attention" value="1">{{end}}
+  {{if .V.Select}}<input type="hidden" name="select" value="1">{{end}}
+  <label class="sr" for="skill-search">Filter skills</label>
+  <input id="skill-search" class="search" type="search" name="q" value="{{.V.Q}}" placeholder="Filter skills…" autocomplete="off">
+  <span class="tools">
+    <a class="tool{{if .V.Attention}} on{{end}}" href="{{.V.AttentionHref}}"{{if .V.Attention}} aria-current="true"{{end}}>Needs attention <span class="tool-count{{if gt .V.AttentionCount 0}} warn{{end}}">{{.V.AttentionCount}}</span></a>
+    {{if .Page.SignedIn}}
+    <a class="tool" href="/skills/updates">Updates</a>
+    <a class="tool{{if .V.Select}} on{{end}}" href="{{.V.SelectHref}}"{{if .V.Select}} aria-current="true"{{end}}>{{if .V.Select}}Done{{else}}Select{{end}}</a>
+    <a class="tool" href="{{.AddGitHubHref}}">Add from GitHub</a>
+    <a class="tool tool-primary" href="{{.V.NewHref}}">New skill</a>
+    {{end}}
+  </span>
+</form>
+
+{{if and .V.Select .Page.SignedIn}}
+<form id="bulk" class="bulk-bar" method="post" action="/skills/bulk" data-send-on-save aria-label="Change the chosen skills">
+  <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+  <input type="hidden" name="back" value="{{.V.Back}}">
+  <button class="button-plain" type="button" data-select-all="bulk">Select all</button>
+  <span class="muted mono bulk-count" data-select-count="bulk">0 selected</span>
+  <span class="bulk-group">
+    <label class="sr" for="bulk-agent">Agent</label>
+    <select id="bulk-agent" class="select" name="agent">{{range .V.Agents}}<option value="{{.Value}}"{{if .Checked}} selected{{end}}>{{.Label}}</option>{{end}}</select>
+    <button class="button-plain" type="submit" name="action" value="on">Turn on</button>
+    <button class="button-plain" type="submit" name="action" value="off">Turn off</button>
+  </span>
+  <span class="bulk-group">
+    <label class="sr" for="bulk-to">Move to</label>
+    <select id="bulk-to" class="select" name="to">{{range .V.Destinations}}<option value="{{.Value}}">{{.Label}}</option>{{end}}</select>
+    <button class="button-plain" type="submit" name="action" value="move">Move</button>
+  </span>
+  <button class="button-plain danger" type="submit" name="action" value="delete">Delete</button>
+  <p class="marginalia warn-note" data-error hidden role="alert"></p>
+</form>
+{{end}}
+
+<div id="results" class="sections">
+  {{if .Proposals.Rows}}
+  <section class="section" id="skill-proposals" data-fold="skill-proposals">
+    <div class="section-head is-collapsible">
+      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+        <span class="num" aria-hidden="true">§</span><h2>Pending skill proposals</h2><span class="count">{{len .Proposals.Rows}}</span>
+      </button>
+      <details class="info"><summary aria-label="About pending skill proposals">i</summary><p>Paired machines staged these skills for review. They stay out of Mixtape until you approve them with your passkey or decline them.</p></details>
+      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Pending skill proposals"><span class="chev" aria-hidden="true"></span></button>
+    </div>
+    <div class="section-body">
+      <ul class="rows">
+        {{range .Proposals.Rows}}
+        <li>
+          <details class="row proposal" data-proposal="{{.Title}}" data-proposal-id="{{.ID}}">
+            <summary>
+              <span class="row-main">
+                <span class="row-title-line">
+                  <span class="row-name mono-name">{{.Title}}</span>
+                  <span class="badge badge-muted">{{.Machine}}</span>
+                  {{if .HasScripts}}<span class="badge badge-muted">Has scripts</span>{{end}}
+                </span>
+                {{if .Description}}<span class="row-desc">{{.Description}}</span>{{end}}
+              </span>
+              {{if not .Risk.IsEmpty}}<span class="row-flag risk-flag" title="{{.Risk.Summary}}">{{template "flag_icon.html" $}}<span class="risk-text">{{.Risk.Summary}}</span></span>{{end}}
+              <span class="chev" aria-hidden="true"></span>
+            </summary>
+            <div class="drawer">
+              {{if not .Risk.IsEmpty}}<ul class="risk-lines">{{range .Risk.Items}}<li><span class="risk-place">{{.Place}}</span><span class="risk-label">{{.Label}}</span><span class="risk-why">{{.Reason}}</span></li>{{end}}</ul>{{end}}
+              {{if .PreviewHTML}}<div class="prose proposal-preview">{{.PreviewHTML}}</div>{{end}}
+              {{range .Code}}
+              <p class="drawer-note mono">{{breakable .Path}}</p>
+              <pre class="ink-block wrap proposal-code">{{.Text}}</pre>
+              {{end}}
+              <dl class="facts">
+                <dt>From</dt><dd>{{.Machine}}</dd>
+                <dt>Found</dt><dd class="mono">{{breakable .Found}}</dd>
+                <dt>Goes to</dt><dd class="mono">{{breakable .Dest}}</dd>
+                {{if .Binary}}<dt>Not text</dt><dd class="mono">{{join .Binary ", "}}</dd>{{end}}
+              </dl>
+              {{if .Blocked}}<p class="problem-line">{{template "problem_icon.html" $}}<span>{{.Blocked}}</span></p>{{end}}
+              {{if $.Page.SignedIn}}
+              <div class="drawer-foot">
+                <div class="row-actions">
+                  {{if not .Blocked}}
+                  <form class="inline-form" method="post" action="/proposals/{{.ID}}/approve" data-confirm="approve_proposal:{{.ID}}">
+                    <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                    <input type="hidden" name="back" value="{{$.Proposals.Back}}">
+                    <input type="hidden" name="grant" value="">
+                    <button class="button-ink button-small" type="submit" aria-label="Approve skill {{.Title}} from {{.Machine}}">Approve</button>
+                    <p class="marginalia warn-note" data-error hidden role="alert"></p>
+                  </form>
+                  {{end}}
+                  <a class="link-cap" href="/proposals">Review</a>
+                </div>
+                <form class="inline-form" method="post" action="/proposals/{{.ID}}/decline">
+                  <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                  <input type="hidden" name="back" value="{{$.Proposals.Back}}">
+                  <button class="button-plain button-small" type="submit" aria-label="Decline skill {{.Title}} from {{.Machine}}">Decline</button>
+                </form>
+              </div>
+              {{else if $.Page.CanSignIn}}
+              <a class="link-cap" href="/signin?next=/skills%23skill-proposals">Sign in to import</a>
+              {{end}}
+            </div>
+          </details>
+        </li>
+        {{end}}
+      </ul>
+    </div>
+  </section>
+  {{end}}
+  {{if .Outside.Tidy}}<p class="marginalia tidy-offer"><a class="link-cap" href="/skills/tidy">Tidy up</a>: {{.Outside.Tidy}}</p>{{end}}
+  {{range .V.Sections}}
+  {{$sec := .}}
+  <section class="section" id="{{.ID}}" data-fold="skills-{{.ID}}">
+    <div class="section-head is-collapsible">
+      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+        <span class="num" aria-hidden="true">{{.Num}}</span><h2>{{.Title}}</h2><span class="count">{{.Shown}}</span>
+      </button>
+      {{if and $.Page.SignedIn .InMixtape (gt .Shown 0) (not .Groups)}}
+      <form class="switches" method="post" action="/skills/bulk" data-send-on-save data-optimistic data-optimistic-scope="{{.ID}}" data-refresh="{{.ID}}">
+        <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+        <input type="hidden" name="back" value="{{$.V.Back}}">
+        {{range .AllRows}}<input type="hidden" name="s" value="{{.Key}}">{{end}}
+        <button class="mini" type="submit" name="action" value="on" aria-label="All on: every skill in {{.Title}}">All on</button>
+        <button class="mini" type="submit" name="action" value="off" aria-label="All off: every skill in {{.Title}}">All off</button>
+        <span class="warn-note switches-error" data-error hidden role="alert"></span>
+      </form>
+      {{end}}
+      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand {{.Title}}"><span class="chev" aria-hidden="true"></span></button>
+    </div>
+    <div class="section-body">
+    {{if .Notice}}<p class="marginalia">{{.Notice}}</p>{{end}}
+    {{if eq .Shown 0}}
+    <p class="empty">{{if $.V.Attention}}Nothing here needs attention.{{else if not $.V.Q}}{{if and (eq .ID "global") (gt $.Outside.MixtapeBuiltins 0)}}No custom skills yet. Mixtape's built-in skills are listed in Agent &amp; tool skills below and sync automatically.{{else}}None here.{{end}}{{else}}No skill here matches.{{end}}</p>
+    {{else}}
+    {{if .Rows}}
+    <ul class="rows">
+      {{range .Rows}}{{template "skill_row.html" (skillRowData $.Page $.V $.Place $.Auto .)}}{{end}}
+    </ul>
+    {{end}}
+    {{range .Groups}}
+    <div class="group" id="{{.ID}}">
+      <div class="group-head">
+        <span class="group-name">From {{.Source}}</span><span class="count">{{len .Rows}}</span>
+        {{if and $.Page.SignedIn $sec.InMixtape}}
+        <form class="switches" method="post" action="/skills/bulk" data-send-on-save data-optimistic data-optimistic-scope="{{.ID}}" data-refresh="{{.ID}}">
+          <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+          <input type="hidden" name="back" value="{{$.V.Back}}">
+          {{range .Rows}}<input type="hidden" name="s" value="{{.Key}}">{{end}}
+          <button class="mini" type="submit" name="action" value="on" aria-label="All on: every skill from {{.Source}}">All on</button>
+          <button class="mini" type="submit" name="action" value="off" aria-label="All off: every skill from {{.Source}}">All off</button>
+          <span class="warn-note switches-error" data-error hidden role="alert"></span>
+        </form>
+        {{if $sec.IsProject}}
+        <form class="switches" method="post" action="/skills/bulk">
+          <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+          <input type="hidden" name="back" value="{{$.V.Back}}">
+          <input type="hidden" name="action" value="move">
+          <input type="hidden" name="to" value="private">
+          {{range .Rows}}<input type="hidden" name="s" value="{{.Key}}">{{end}}
+          <button class="mini" type="submit" aria-label="Move every skill from {{.Source}} to Global">Move to Global</button>
+        </form>
+        {{end}}
+        {{end}}
+        {{if $.Page.SignedIn}}
+        <form class="switches" method="post" action="/skills/updates/check">
+          <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+          <button class="mini" type="submit" title="Checking asks GitHub once per source, without signing in." aria-describedby="check-why">Check for updates</button>
+        </form>
+        {{end}}
+      </div>
+      <ul class="rows">
+        {{range .Rows}}{{template "skill_row.html" (skillRowData $.Page $.V $.Place $.Auto .)}}{{end}}
+      </ul>
+    </div>
+    {{end}}
+    {{end}}
+    </div>
+  </section>
+  {{end}}
+  {{template "outside_skills.html" .}}
+</div>
+{{if .Page.SignedIn}}<p class="sr" id="check-why">Checking asks GitHub once per source, without signing in.</p>{{end}}
+{{end}}

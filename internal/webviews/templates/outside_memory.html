@@ -1,0 +1,169 @@
+{{define "outside_memory.html"}}{{if or .Outside.Groups .Outside.Stray .Outside.Remote (gt .Outside.Kept 0)}}
+<section class="section" id="outside" data-fold="memory-outside">
+  <div class="section-head is-collapsible">
+    <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+      <span class="num" aria-hidden="true">§</span><h2>Outside Mixtape</h2><span class="count">{{.Outside.Importable}}</span>
+    </button>
+    {{if and .Page.SignedIn (gt .Outside.Importable 0)}}
+    <form class="head-action" method="post" action="/import/notes" data-send-on-save>
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="scope" value="{{.Outside.Project}}">
+      <button class="button-plain button-small" type="submit" aria-label="Import all notes">Import all</button>
+    </form>
+    {{end}}
+    <details class="info"><summary aria-label="About these notes">i</summary><p>Claude Code keeps these notes beside each project. Once Mixtape has every one, Claude Code's new notes go straight into Mixtape. Notes from unregistered repos can be imported straight into Global memory.</p></details>
+    <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Outside Mixtape"><span class="chev" aria-hidden="true"></span></button>
+  </div>
+  <div class="section-body">
+  {{if and (not .Outside.Groups) (not .Outside.Stray) (not .Outside.Remote)}}
+  <p class="empty">No notes waiting outside Mixtape.{{if gt .Outside.Kept 0}} {{.Outside.Kept}} left outside by choice.{{end}}</p>
+  {{else}}
+  {{range .Outside.Groups}}
+  {{$grp := .}}
+  <h3 class="sub-head" title="{{.Folder}}">{{.Project}} <span class="muted">· Claude Code</span></h3>
+  {{if .Problem}}<p class="marginalia warn-note">{{.Problem}}</p>{{end}}
+  <ul class="rows"{{if gt (len .Rows) 15}} data-capped="15"{{end}}>
+    {{range $idx, $n := .Rows}}
+    <li{{if ge $idx 15}} hidden{{end}}><div class="row static">
+      <span class="row-main"><span class="row-title-line"><span class="row-name mono-name">{{$n.File}}</span>{{if eq $n.File "MEMORY.md"}}<span class="badge proposal-scope">{{$grp.Project}}</span>{{end}}</span></span>
+      {{if $n.Label}}<span class="row-kind{{if eq $n.State "differs"}} warn{{end}}">{{$n.Label}}</span>{{end}}
+      {{if and $.Page.SignedIn (ne $n.State "same")}}
+      <form class="inline-form" method="post" action="/import/note" data-send-on-save>
+        <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+        <input type="hidden" name="key" value="{{$n.Key}}">
+        <input type="hidden" name="scope" value="{{$.Outside.Project}}">
+        {{if eq $n.State "differs"}}<input type="hidden" name="replace" value="1">
+        <button class="button-plain button-small" type="submit" aria-label="Use this machine's {{$n.File}}">Use this copy</button>
+        {{else}}
+        <button class="button-ink button-small" type="submit" aria-label="Import {{$n.File}}">Import</button>
+        {{end}}
+      </form>
+      <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+        <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+        <input type="hidden" name="key" value="{{$n.Key}}">
+        <input type="hidden" name="scope" value="{{$.Outside.Project}}">
+        <button class="icon-button" type="submit" title="Leave it outside" aria-label="Leave {{$n.File}} outside">×</button>
+      </form>
+      {{end}}
+    </div></li>
+    {{end}}
+  </ul>
+  {{if gt (len .Rows) 15}}
+  <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="30">Show more ({{sub (len .Rows) 15}} remaining)</button></div>
+  {{end}}
+  {{end}}
+
+  {{if .Outside.Stray}}
+  {{range .Outside.Stray}}
+  {{$sg := .}}
+  <h3 class="sub-head" title="{{.Folder}}">{{.Name}} <span class="muted">· Global</span></h3>
+  <ul class="rows"{{if gt (len .Rows) 15}} data-capped="15"{{end}}>
+    {{range $idx, $n := .Rows}}
+    <li{{if ge $idx 15}} hidden{{end}}><div class="row static" data-stray="{{$sg.Key}}" data-state="{{$n.State}}">
+      <span class="row-main">
+        <span class="row-title-line">
+          <span class="row-name mono-name">{{$n.File}}</span>
+          <span class="badge badge-muted">→ {{$n.Slug}}.md</span>
+        </span>
+      </span>
+      {{if eq $n.State "blocked"}}
+      <span class="row-flag" title="{{$n.Blocked}}">{{template "problem_icon.html" $}}</span>
+      {{else if $n.Label}}
+      <span class="row-kind{{if eq $n.State "differs"}} warn{{end}}">{{$n.Label}}</span>
+      {{end}}
+      {{if and $.Page.SignedIn (ne $n.State "same")}}
+      {{if ne $n.State "blocked"}}
+      <form class="inline-form" method="post" action="/import/stray-note" data-send-on-save>
+        <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+        <input type="hidden" name="key" value="{{$n.Key}}">
+        {{if eq $n.State "differs"}}<input type="hidden" name="replace" value="1">
+        <button class="button-plain button-small" type="submit" aria-label="Use this machine's {{$n.File}} from {{$sg.Name}}">Use this copy</button>
+        {{else}}
+        <button class="button-ink button-small" type="submit" aria-label="Import {{$n.File}} from {{$sg.Name}}">Import</button>
+        {{end}}
+      </form>
+      {{end}}
+      <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+        <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+        <input type="hidden" name="key" value="{{$n.Key}}">
+        <input type="hidden" name="scope" value="{{$.Outside.Project}}">
+        <button class="icon-button" type="submit" title="Leave it outside" aria-label="Leave {{$n.File}} outside">×</button>
+      </form>
+      {{end}}
+    </div></li>
+    {{end}}
+  </ul>
+  {{if gt (len .Rows) 15}}
+  <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="30">Show more ({{sub (len .Rows) 15}} remaining)</button></div>
+  {{end}}
+  {{end}}
+  {{end}}
+
+  {{if .Outside.Remote}}
+  <h3 class="sub-head">On other machines</h3>
+  <ul class="rows">
+    {{range .Outside.Remote}}
+    <li>
+      <details class="row" data-state="{{.State}}" data-remote="{{.Machine}}">
+        <summary>
+          <span class="row-main">
+            <span class="row-title-line">
+              <span class="row-name mono-name">{{.File}}</span>
+              <span class="badge badge-muted">{{.Machine}}</span>
+              <span class="badge proposal-scope">{{.ScopeLabel}}</span>
+            </span>
+            <span class="row-desc mono">{{.Shown}}</span>
+          </span>
+          {{if eq .State "differs"}}<span class="row-flag">Differs</span>{{else if eq .State "same"}}<span class="row-flag quiet">In Mixtape</span>{{else if eq .State "blocked"}}{{template "problem_icon.html" $}}{{else if eq .State "pending"}}<span class="row-meta">Pending</span>{{end}}
+          <span class="chev" aria-hidden="true"></span>
+        </summary>
+        <div class="drawer">
+          <dl class="facts">
+            <dt>Machine</dt><dd>{{.Machine}}</dd>
+            <dt>Scope</dt><dd>{{.ScopeLabel}}</dd>
+            <dt>File</dt><dd class="mono">{{breakable .Shown}}</dd>
+          </dl>
+          {{if eq .State "blocked"}}
+          <p class="problem-line">{{template "problem_icon.html" $}}<span>{{.Note}}</span></p>
+          {{else if .Note}}
+          <p class="drawer-note">{{.Note}}</p>
+          {{if eq .State "pending"}}
+          <details class="cli-disclosure">
+            <summary>Stage now from CLI</summary>
+            <span class="cli-disclosure-body"><code class="mono">mxtp memory propose --all</code></span>
+          </details>
+          {{end}}
+          {{end}}
+          {{if $.Page.SignedIn}}
+          <div class="row-actions">
+            {{if and (eq .State "new") .ProposalID}}
+            <form class="inline-form" method="post" action="/proposals/{{.ProposalID}}/approve" data-send-on-save>
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="back" value="/memory">
+              <button class="button-ink button-small" type="submit" aria-label="Import {{.File}} from {{.Machine}}">Import</button>
+            </form>
+            {{else if and (eq .State "differs") .ProposalID}}
+            <a class="button-ink button-small" href="#from-machines">Review proposal</a>
+            {{end}}
+            <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="key" value="{{.KeepKey}}">
+              <input type="hidden" name="scope" value="{{$.Outside.Project}}">
+              <button class="button-plain button-small" type="submit">Leave it outside</button>
+            </form>
+          </div>
+          {{else if and $.Page.CanSignIn (or (eq .State "new") (eq .State "differs") (eq .State "pending"))}}
+          <a class="link-cap" href="/signin?next=/memory%23outside">Sign in to import</a>
+          {{end}}
+        </div>
+      </details>
+    </li>
+    {{end}}
+  </ul>
+  {{end}}
+  {{if gt .Outside.Kept 0}}<p class="marginalia">{{.Outside.Kept}} more left outside by choice.</p>{{end}}
+  {{end}}
+  {{if and (not .Page.SignedIn) .Page.CanSignIn (or (gt .Outside.Importable 0) .Outside.Groups .Outside.Stray .Outside.Remote)}}<p><a class="link-cap" href="/signin?next=/memory%23outside">Sign in to import</a></p>{{end}}
+  </div>
+</section>
+{{end}}{{end}}

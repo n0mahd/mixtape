@@ -1,0 +1,79 @@
+{{define "skill_place.html"}}<div class="place" id="place-{{.P.DOM}}">
+  {{if .P.Problem}}<p class="marginalia warn-note" role="alert">{{.P.Problem}}</p>{{end}}
+  {{if not .P.Switches}}
+  <p class="place-none">No agent set up on this machine reads skill folders.</p>
+  {{else}}
+  {{if ne .P.Back "list"}}
+  <form method="post" action="{{.P.Action}}/agents" class="place-form place-all"{{if .P.Send}} data-send-on-save{{end}} data-optimistic data-optimistic-group="{{.P.DOM}}" data-optimistic-all data-refresh="place-{{.P.DOM}} row-switch-{{.P.DOM}} marks-{{.P.DOM}} flag-{{.P.DOM}} drawer-{{.P.DOM}}">
+    <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+    <input type="hidden" name="agent" value="all">
+    <input type="hidden" name="on" value="{{if .P.AllOn}}0{{else}}1{{end}}" data-flip>
+    <input type="hidden" name="back" value="{{.P.Back}}">
+    <input type="hidden" name="scope" value="{{.P.Scope}}">
+    <button type="submit" class="toggle toggle-all" role="switch" aria-checked="{{.P.AllOn}}" aria-label="Every agent uses {{.P.Name}}"{{if not .P.CanChange}} disabled{{end}}{{if .P.Focus}} autofocus{{end}}>
+      <span class="switch-track" aria-hidden="true"></span>
+      <span class="toggle-label">All agents</span>
+      <span class="toggle-state">{{.P.Summary}}</span>
+    </button>
+  </form>
+  {{end}}
+  <ul class="toggles">
+    {{range .P.Switches}}
+    <li class="toggle-item{{if .Locked}} locked{{end}}">
+      <form method="post" action="{{$.P.Action}}/agents" class="place-form"{{if $.P.Send}} data-send-on-save{{end}} data-optimistic data-optimistic-group="{{$.P.DOM}}" data-refresh="place-{{$.P.DOM}} row-switch-{{$.P.DOM}} marks-{{$.P.DOM}} flag-{{$.P.DOM}} drawer-{{$.P.DOM}}">
+        <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+        <input type="hidden" name="agent" value="{{.ID}}">
+        <input type="hidden" name="on" value="{{if .On}}0{{else}}1{{end}}" data-flip>
+        <input type="hidden" name="back" value="{{$.P.Back}}">
+        <input type="hidden" name="scope" value="{{$.P.Scope}}">
+        <button type="submit" class="toggle" role="switch" aria-checked="{{.On}}" aria-label="{{.Name}} uses {{$.P.Name}}"{{if .Locked}} disabled title="{{.Locked}}" aria-describedby="why-{{$.P.DOM}}-{{.ID}}"{{else if not $.P.CanChange}} disabled{{end}}>
+          {{.Icon}}<span class="toggle-label">{{.Name}}</span><span class="switch-track" aria-hidden="true"></span>
+        </button>
+      </form>
+      {{if .Locked}}<span class="sr" id="why-{{$.P.DOM}}-{{.ID}}">{{.Locked}}</span><details class="info end"><summary aria-label="Why {{.Name}} can't be turned off">i</summary><p>{{.Locked}}</p></details>{{end}}
+      {{if .Note}}<p class="toggle-why warn">{{.Note}}</p>{{end}}
+    </li>
+    {{end}}
+  </ul>
+  {{end}}
+  <div class="place-actions">
+    <details class="use-in">
+      <summary class="button-plain">Use in…</summary>
+      <form method="post" action="{{.P.Action}}/use" class="use-form"{{if .P.Send}} data-send-on-save{{end}} data-optimistic data-refresh="place-{{.P.DOM}} foot-{{.P.DOM}}"{{if eq .P.UseMode "project"}} data-follow{{end}}>
+        <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+        <input type="hidden" name="back" value="{{.P.Back}}">
+        <input type="hidden" name="scope" value="{{.P.Scope}}">
+        <fieldset{{if not .P.CanChange}} disabled{{end}}>
+          <legend>Use {{.P.Name}}</legend>
+          {{if .P.Current}}
+          <label class="use-choice"><input type="radio" name="use" value="project" data-follow{{if eq .P.UseMode "project"}} checked{{end}}> This project only <span class="mono muted">{{.P.Current}}</span></label>
+          <input type="hidden" name="project" value="{{.P.Current}}">
+          {{else if .P.Projects}}
+          <span class="use-choice"><label><input type="radio" name="use" value="project" data-follow> One project only</label>
+            <label class="sr" for="use-project-{{.P.DOM}}">Which project</label>
+            <select id="use-project-{{.P.DOM}}" name="project">{{range .P.Projects}}<option value="{{.Name}}">{{.Name}}</option>{{end}}</select></span>
+          {{end}}
+          <label class="use-choice"><input type="radio" name="use" value="global"{{if eq .P.UseMode "global"}} checked{{end}}> Globally</label>
+          {{if .P.Projects}}
+          <label class="use-choice"><input type="radio" name="use" value="only"{{if eq .P.UseMode "only"}} checked{{end}}> Only these projects</label>
+          <ul class="use-projects">
+            {{range .P.Projects}}<li><label><input type="checkbox" name="projects" value="{{.Name}}"{{if .Checked}} checked{{end}}> {{.Name}}</label></li>{{end}}
+          </ul>
+          {{end}}
+        </fieldset>
+        <button class="button-ink" type="submit"{{if not .P.CanChange}} disabled{{end}}>Apply</button>
+      </form>
+    </details>
+    {{if and (eq .P.UseMode "project") .P.CanChange}}
+    <form method="post" action="/skills/bulk" class="place-move">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="back" value="{{.P.MoveBack}}">
+      <input type="hidden" name="action" value="move">
+      <input type="hidden" name="to" value="private">
+      <input type="hidden" name="s" value="{{.P.Key}}">
+      <button class="button-plain" type="submit">Move to Global</button>
+    </form>
+    {{end}}
+  </div>
+  {{if .P.CanSignIn}}<p class="place-none"><a href="{{.P.Signin}}">Sign in</a> to change who gets it.</p>{{end}}
+</div>{{end}}

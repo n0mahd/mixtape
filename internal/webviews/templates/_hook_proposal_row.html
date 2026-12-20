@@ -1,0 +1,71 @@
+{{define "_hook_proposal_row.html"}}<details class="row proposal hook-proposal" data-proposal="{{.R.Title}}" data-proposal-id="{{.R.ID}}">
+  <summary>
+    <span class="row-main">
+      <span class="row-title-line">
+        <span class="row-name mono-name">{{.R.Title}}</span>
+        {{if .H.IsEdit}}<span class="badge badge-warn proposal-scope">Edit</span>{{else}}<span class="badge badge-ok proposal-scope">New</span>{{end}}
+      </span>
+      {{if .R.Description}}<span class="row-desc">{{.R.Description}}</span>{{end}}
+    </span>
+    {{if not .R.Risk.IsEmpty}}<span class="row-flag risk-flag" title="{{.R.Risk.Summary}}">{{template "flag_icon.html" .}}<span class="risk-text">{{.R.Risk.Summary}}</span></span>{{end}}
+    <span class="row-meta">{{.H.Provenance}}</span>
+    <span class="chev" aria-hidden="true"></span>
+  </summary>
+  <div class="drawer">
+    {{if not .R.Risk.IsEmpty}}<ul class="risk-lines">{{range .R.Risk.Items}}<li><span class="risk-place">{{.Place}}</span><span class="risk-label">{{.Label}}</span><span class="risk-why">{{.Reason}}</span></li>{{end}}</ul>{{end}}
+    <dl class="facts">
+      <dt>Change</dt><dd>{{if .H.IsEdit}}Edit existing hook{{else}}New hook{{end}}</dd>
+      <dt>When</dt><dd>{{.H.Event}} <span class="mono muted">({{.H.EventID}})</span></dd>
+      {{if .H.Matcher}}<dt>Tools</dt><dd class="mono">{{.H.Matcher}}</dd>{{end}}
+      <dt>Runs</dt><dd class="mono">{{.H.Run}} · {{.H.Timeout}}</dd>
+      <dt>Agents</dt><dd>{{.H.Harnesses}}</dd>
+      {{if .H.Machines}}<dt>Machines</dt><dd>{{.H.Machines}}</dd>{{end}}
+      <dt>From</dt><dd>{{.H.Provenance}}</dd>
+      <dt>Goes to</dt><dd class="mono">{{breakable .R.Dest}}</dd>
+      {{if .R.Binary}}<dt>Not text</dt><dd class="mono">{{join .R.Binary ", "}}</dd>{{end}}
+    </dl>
+    {{if and .H.IsEdit .H.Diffs}}
+    <div class="proposal-diff-group">
+      <p class="drawer-note"><strong>Changes against live hook</strong></p>
+      {{range .H.Diffs}}
+      <p class="drawer-note mono">{{breakable .Path}}</p>
+      <pre class="ink-block wrap diff">{{range .Lines}}<span class="d-{{.Class}} {{.Class}}">{{.Text}}</span>{{end}}</pre>
+      {{end}}
+    </div>
+    {{end}}
+    {{range .R.Code}}
+    <p class="drawer-note mono">{{breakable .Path}}</p>
+    <pre class="ink-block wrap proposal-code">{{.Text}}</pre>
+    {{end}}
+    {{if .R.Blocked}}<p class="problem-line">{{template "problem_icon.html" .}}<span>{{.R.Blocked}}</span></p>{{end}}
+    {{if .Page.SignedIn}}
+    <div class="drawer-foot proposal-actions">
+      <div class="row-actions">
+        {{if not .R.Blocked}}
+        <form class="inline-form" method="post" action="/proposals/{{.R.ID}}/approve" data-confirm="approve_proposal:{{.R.ID}}">
+          <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+          <input type="hidden" name="back" value="{{.ProposalBack}}">
+          <input type="hidden" name="grant" value="">
+          <input type="hidden" name="mode" value="enable">
+          <button class="button-ink button-small" type="submit" aria-label="Approve and enable hook {{.R.Title}}">Approve &amp; Enable</button>
+          <p class="marginalia warn-note" data-error hidden role="alert"></p>
+        </form>
+        <form class="inline-form" method="post" action="/proposals/{{.R.ID}}/approve" data-confirm="approve_proposal:{{.R.ID}}">
+          <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+          <input type="hidden" name="back" value="{{.ProposalBack}}">
+          <input type="hidden" name="grant" value="">
+          <input type="hidden" name="mode" value="paused">
+          <button class="button-plain button-small" type="submit" aria-label="Approve hook {{.R.Title}} paused">Approve Paused</button>
+          <p class="marginalia warn-note" data-error hidden role="alert"></p>
+        </form>
+        {{end}}
+      </div>
+      <form class="inline-form" method="post" action="/proposals/{{.R.ID}}/decline">
+        <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+        <input type="hidden" name="back" value="{{.ProposalBack}}">
+        <button class="button-plain button-small danger" type="submit" aria-label="Reject hook {{.R.Title}}">Reject</button>
+      </form>
+    </div>
+    {{end}}
+  </div>
+</details>{{end}}

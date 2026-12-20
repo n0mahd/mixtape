@@ -1,0 +1,65 @@
+{{define "content"}}
+<div class="split">
+  <article class="prose">
+    {{if .V.Description}}<p class="lede">{{.V.Description}}</p>{{end}}
+    {{.V.BodyHTML}}
+  </article>
+  <aside class="aside">
+    {{template "risk.html" (riskPartial .Page .V.Risk)}}
+    <dl class="facts">
+      {{with .V.Source}}<dt>Source</dt><dd class="agent-fact"><span class="mark" aria-hidden="true">{{.Icon}}</span><span>{{.Label}}</span></dd>{{end}}
+      <dt>Kind</dt><dd class="{{.V.KindClass}}">{{.V.Kind}}</dd>
+      <dt>Host</dt><dd class="mono">{{.V.Host}}</dd>
+      <dt>File</dt><dd class="mono">{{breakable .V.Path}}</dd>
+    </dl>
+    <div class="aside-tools">
+      {{with .V.Import}}
+      {{if $.Page.SignedIn}}
+      <form method="post" action="/import/note" class="inline-form import-inline" data-send-on-save>
+        <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+        <input type="hidden" name="key" value="{{.Key}}">
+        <input type="hidden" name="scope" value="{{.Scope}}">
+        <input type="hidden" name="to" value="detail">
+        {{if .Differs}}<input type="hidden" name="replace" value="1">{{end}}
+        <button type="submit" class="button-ink button-small" aria-label="Import {{$.V.Name}}">Import</button>
+        <span class="info-wrap"><button type="button" class="info-btn" aria-label="About importing {{$.V.Name}}" aria-expanded="false" aria-controls="info-import-note">i</button><span class="info-pop" role="tooltip" id="info-import-note">Copies this note into Mixtape so you can edit, delete, and sync it across machines.</span></span>
+      </form>
+      {{else if $.Page.CanSignIn}}
+      <a class="button-plain button-small" href="{{.SigninHref}}">Sign in</a>
+      {{end}}
+      {{end}}
+      <textarea id="raw-markdown" hidden readonly>{{.V.RawMarkdown}}</textarea>
+      <button type="button" class="button-plain button-small" data-copy-from="#raw-markdown" data-js-only>Copy raw markdown</button>
+      {{if and .Page.SignedIn .V.CanDelete}}
+      <details class="confirm-remove aside-action" data-key="duplicate-memory">
+        <summary class="button-plain button-small">Duplicate note</summary>
+        <form method="post" action="/memory/{{.V.Name}}/duplicate" class="confirm-box duplicate-box" data-send-on-save>
+          <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+          <input type="hidden" name="file" value="{{.V.File}}">
+          <label class="field" for="dup-memory-name">New note name
+            <input id="dup-memory-name" class="input-small mono" name="new_name" value="{{.V.CopySlug}}" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*" title="Use lowercase letters, digits, and hyphens" autocomplete="off" autocapitalize="off" spellcheck="false">
+          </label>
+          <div class="confirm-actions">
+            <button class="button-plain button-sm" type="button" data-close-details>Cancel</button>
+            <button class="button-ink button-sm" type="submit">Duplicate</button>
+          </div>
+          <p class="marginalia dup-error" data-error hidden role="alert"></p>
+        </form>
+      </details>
+      {{end}}
+    </div>
+    {{if .V.Links}}
+    <h2 class="aside-head">Links to</h2>
+    <ul class="list-plain">{{range .V.Links}}<li>{{if .Exists}}<a href="/memory/{{.Name}}">{{.Name}}</a>{{else}}<span class="muted">{{.Name}} (no page yet)</span>{{end}}</li>{{end}}</ul>
+    {{end}}
+    {{if .V.Backlinks}}
+    <h2 class="aside-head">Linked from</h2>
+    <ul class="list-plain">{{range .V.Backlinks}}<li><a href="/memory/{{.}}">{{.}}</a></li>{{end}}</ul>
+    {{end}}
+    {{if and .Page.SignedIn .V.CanDelete}}
+    {{template "confirm_send_remove" (sendRemove "Delete note" (printf "/memory/%s/delete" .V.Name) .Page.CSRF "Delete " .V.Name "? Git keeps history." "Delete" "aside-remove" "file" .V.File)}}
+    {{end}}
+    <a class="link-cap" href="/memory">All memory</a>
+  </aside>
+</div>
+{{end}}

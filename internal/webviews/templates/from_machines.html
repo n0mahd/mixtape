@@ -1,0 +1,93 @@
+{{define "from_machines.html"}}{{if or .From.Rows .From.All}}
+<section class="section" id="from-machines" data-fold="from-machines">
+  <div class="section-head is-collapsible">
+    <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+      <span class="num" aria-hidden="true">§</span><h2>From your machines</h2><span class="count">{{len .From.Rows}}</span>
+    </button>
+    <details class="info"><summary aria-label="About these">i</summary><p>Your machines sent these. They stay out of Mixtape, and off your other machines, until you bring them in. A declined one isn't offered again unless it changes.</p></details>
+    <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand From your machines"><span class="chev" aria-hidden="true"></span></button>
+  </div>
+  <div class="section-body">
+    {{if not .From.Rows}}
+    <p class="empty">Nothing from your machines is waiting.</p>
+    {{else}}
+    <ul class="rows">
+      {{range .From.Rows}}
+      <li>
+        {{if .Hook}}
+        {{template "_hook_proposal_row.html" (hookProposalRowData $.Page . .Hook $.From.Back)}}
+        {{else}}
+        <details class="row proposal{{if eq .Kind "edit"}} edit-proposal{{end}}" data-proposal="{{.Title}}" data-proposal-id="{{.ID}}">
+          <summary>
+            <span class="row-main"><span class="row-title-line"><span class="row-name mono-name">{{.Title}}</span>{{if .ScopeLabel}}<span class="badge proposal-scope">{{.ScopeLabel}}</span>{{end}}{{if eq .Kind "edit"}}{{if .Replaces}}<span class="badge badge-warn proposal-scope">Edit</span>{{else if not .Same}}<span class="badge badge-ok proposal-scope">New</span>{{end}}{{end}}</span>{{if .Description}}<span class="row-desc">{{.Description}}</span>{{end}}</span>
+            {{if not .Risk.IsEmpty}}<span class="row-flag risk-flag" title="{{.Risk.Summary}}">{{template "flag_icon.html" $}}<span class="risk-text">{{.Risk.Summary}}</span></span>{{end}}
+            <span class="row-meta">{{.Machine}}</span>
+            {{if or $.From.All .Replaces .Same}}<span class="row-kind{{if and .Replaces (ne .Kind "edit")}} warn{{end}}">{{if .Same}}In Mixtape{{else if eq .Kind "edit"}}{{if .IsAgent}}Suggested edit{{else}}edit{{end}}{{else if .Replaces}}Replaces Mixtape's{{else}}{{.Kind}}{{end}}</span>{{end}}
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer">
+            {{if not .Risk.IsEmpty}}<ul class="risk-lines">{{range .Risk.Items}}<li><span class="risk-place">{{.Place}}</span><span class="risk-label">{{.Label}}</span><span class="risk-why">{{.Reason}}</span></li>{{end}}</ul>{{end}}
+            {{if .PreviewHTML}}<div class="prose proposal-preview">{{.PreviewHTML}}</div>{{end}}
+            {{if .Diffs}}
+            <div class="proposal-diff-group">
+              {{range .Diffs}}
+              <div class="proposal-diff-head">
+                <span class="drawer-note mono">{{breakable .Path}}</span>
+                <span class="proposal-diff-stats mono">{{if .IsNew}}<span class="muted">New file · </span>{{end}}{{if gt .Added 0}}<span class="diff-stat-add">+{{.Added}}</span>{{end}}{{if and (gt .Added 0) (gt .Removed 0)}} {{end}}{{if gt .Removed 0}}<span class="diff-stat-del">-{{.Removed}}</span>{{end}}</span>
+              </div>
+              <pre class="ink-block wrap diff">{{range .Lines}}<span class="d-{{.Class}} {{.Class}}">{{.Text}}</span>{{end}}</pre>
+              {{end}}
+            </div>
+            {{end}}
+            {{range .Code}}
+            <p class="drawer-note mono">{{breakable .Path}}</p>
+            <pre class="ink-block wrap proposal-code">{{.Text}}</pre>
+            {{end}}
+            <dl class="facts">
+              <dt>From</dt><dd>{{.Machine}}</dd>
+              {{if .Project}}<dt>Project</dt><dd>{{.Project}}</dd>{{else if .ScopeLabel}}<dt>{{if or (eq .ScopeLabel "Global") (eq .ScopeLabel "Public")}}Scope{{else}}Project{{end}}</dt><dd>{{.ScopeLabel}}</dd>{{end}}
+              {{if and (not .IsAgent) .Found}}<dt>Found</dt><dd class="mono">{{breakable .Found}}</dd>{{end}}
+              <dt>Goes to</dt><dd class="mono">{{breakable .Dest}}</dd>
+              {{if .Binary}}<dt>Not text</dt><dd class="mono">{{join .Binary ", "}}</dd>{{end}}
+            </dl>
+            {{if and .Replaces (ne .Kind "edit")}}<p class="drawer-note warn">Mixtape has another {{.Title}}{{if .Project}} for {{.Project}}{{end}}. Import replaces it; git keeps the old one.</p>{{end}}
+            {{if .Blocked}}<p class="problem-line">{{template "problem_icon.html" $}}<span>{{.Blocked}}</span></p>{{end}}
+            {{if .NeedsTap}}<p class="drawer-note">{{if eq .Kind "edit"}}Approving an edit with scripts always asks for your passkey.{{else}}Importing a {{.Kind}} from a machine always asks for your passkey.{{end}}</p>{{end}}
+            {{if $.Page.SignedIn}}
+            <div class="drawer-foot">
+              {{if not .Blocked}}
+              {{if or (eq .Kind "skill") (and (eq .Kind "edit") .NeedsTap)}}
+              <form class="inline-form" method="post" action="/proposals/{{.ID}}/approve" data-confirm="approve_proposal:{{.ID}}">
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="back" value="{{$.From.Back}}">
+                <input type="hidden" name="grant" value="">
+                <button class="button-ink button-small" type="submit" aria-label="{{if eq .Kind "edit"}}Approve{{else}}Import{{end}} {{.Title}} from {{.Machine}}">{{if eq .Kind "edit"}}Approve{{else}}Import{{end}}</button>
+                <p class="marginalia warn-note" data-error hidden role="alert"></p>
+              </form>
+              {{else}}
+              <form class="inline-form" method="post" action="/proposals/{{.ID}}/approve" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="back" value="{{$.From.Back}}">
+                <button class="button-ink button-small" type="submit" aria-label="{{if eq .Kind "edit"}}Approve{{else if .Replaces}}Use this copy of{{else}}Import{{end}} {{.Title}} from {{.Machine}}">{{if eq .Kind "edit"}}Approve{{else if .Replaces}}Use this copy{{else}}Import{{end}}</button>
+                <p class="marginalia warn-note" data-error hidden role="alert"></p>
+              </form>
+              {{end}}
+              {{end}}
+              <form class="inline-form" method="post" action="/proposals/{{.ID}}/decline">
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="back" value="{{$.From.Back}}">
+                <button class="button-plain button-small" type="submit" aria-label="{{if eq .Kind "edit"}}Dismiss{{else}}Decline{{end}} {{.Title}} from {{.Machine}}">{{if eq .Kind "edit"}}Dismiss{{else}}Decline{{end}}</button>
+              </form>
+            </div>
+            {{end}}
+          </div>
+        </details>
+        {{end}}
+      </li>
+      {{end}}
+    </ul>
+    {{if and (not .Page.SignedIn) .Page.CanSignIn}}<p><a class="link-cap" href="/signin?next={{if .From.All}}/proposals{{else}}/memory{{end}}">Sign in to import</a></p>{{end}}
+    {{end}}
+  </div>
+</section>
+{{end}}{{end}}

@@ -1,0 +1,94 @@
+{{define "content"}}
+<div class="split">
+  <article class="prose">
+    {{if .V.Description}}<p class="lede">{{.V.Description}}</p>{{end}}
+    {{.V.BodyHTML}}
+  </article>
+  <aside class="aside">
+    {{template "risk.html" (riskPartial .Page .V.Risk)}}
+    <dl class="facts">
+      <dt>Lives in</dt><dd>{{.V.LivesIn}}</dd>
+      <dt>File</dt><dd class="mono">{{breakable .V.Path}}</dd>
+      {{if and .V.ToolTag (ne .V.Source .V.ToolTag)}}<dt>Tool</dt><dd class="mono">{{.V.ToolTag}}</dd>{{end}}
+      {{if .V.Source}}<dt>Source</dt><dd class="mono">{{.V.Source}}</dd>{{end}}
+      {{if .V.Author}}<dt>Author</dt><dd>{{.V.Author}}</dd>{{end}}
+      {{if .V.Homepage}}<dt>Homepage</dt><dd><a class="link-cap" href="{{.V.Homepage}}" target="_blank" rel="noopener noreferrer">{{breakable .V.Homepage}}</a></dd>{{end}}
+      {{if .V.Requires}}<dt>Needs</dt><dd class="mono">{{join .V.Requires ", "}}</dd>{{end}}
+      {{if .V.DeclaredName}}<dt>Named</dt><dd class="warn">“{{.V.DeclaredName}}” in the skill's header</dd>{{end}}
+    </dl>
+    <div class="aside-tools">
+      <textarea id="raw-markdown" hidden readonly>{{.V.RawMarkdown}}</textarea>
+      <button type="button" class="button-plain button-small" data-copy-from="#raw-markdown" data-js-only>Copy raw markdown</button>
+      {{if .Page.SignedIn}}
+      <details class="confirm-remove aside-action" data-key="duplicate-skill">
+        <summary class="button-plain button-small">Duplicate skill</summary>
+        <form method="post" action="/skills/{{.V.Home}}/{{.V.Name}}/duplicate" class="confirm-box duplicate-box" data-send-on-save>
+          <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+          <label class="field" for="dup-skill-name">New skill name
+            <input id="dup-skill-name" class="input-small mono" name="name" value="{{.V.CopySlug}}" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*" title="Use lowercase letters, digits, and hyphens" autocomplete="off" autocapitalize="off" spellcheck="false">
+          </label>
+          <div class="confirm-actions">
+            <button class="button-plain button-sm" type="button" data-close-details>Cancel</button>
+            <button class="button-ink button-sm" type="submit">Duplicate</button>
+          </div>
+          <p class="marginalia dup-error" data-error hidden role="alert"></p>
+        </form>
+      </details>
+      {{end}}
+    </div>
+    {{if .V.GitHubURL}}
+    <div class="aside-links">
+      <a class="link-cap" href="{{.V.GitHubURL}}" target="_blank" rel="noopener noreferrer">Open on GitHub</a>
+      <button type="button" class="link-cap link-button" data-copy="{{.V.GitHubURL}}" data-js-only>Copy URL</button>
+    </div>
+    {{end}}
+    <h2 class="aside-head">Who gets it</h2>
+    {{template "skill_place.html" (skillPlaceData .Page .P)}}
+    <div id="machine-diff-slot">{{if .Differs}}<details class="machine-diff">
+      <summary>On this machine: {{join .Differs "; "}}</summary>
+      <ul class="agent-states">
+        {{range .V.Agents}}<li class="agent-state {{.Class}}"><span class="agent-state-mark" role="img" aria-label="{{.Name}}: {{.State}}" title="{{.Name}}: {{.State}}">{{.Icon}}{{.Badge}}</span></li>{{end}}
+      </ul>
+    </details>{{end}}</div>
+    <div id="machines-slot">{{if .V.Machines.Show}}<details id="machines" class="aside-machines"{{if .V.Machines.Open}} open{{end}}>
+      <summary class="aside-machines-head">
+        <span class="aside-machines-title">Machines</span>
+        <span class="aside-machines-right"><span class="aside-machines-count">{{.V.Machines.Summary}}</span><span class="chev" aria-hidden="true"></span></span>
+      </summary>
+      <ul class="aside-machine-list">
+        {{range $idx, $m := .V.Machines.Rows}}
+        <li class="machine-item">
+          <form method="post" action="/skills/{{$.V.Home}}/{{$.V.Name}}/machines" class="place-form"{{if $.P.Send}} data-send-on-save{{end}} data-optimistic data-refresh="machines-slot machine-diff-slot">
+            <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+            <input type="hidden" name="machine" value="{{$m.Name}}">
+            <input type="hidden" name="mode" value="{{$m.NextMode}}" data-flip data-on-value="{{$m.FlipOnValue}}" data-off-value="{{$m.FlipOffValue}}">
+            <input type="hidden" name="scope" value="{{$.P.Scope}}">
+            <button type="submit" class="toggle machine-toggle" role="switch" aria-checked="{{$m.Active}}" aria-label="Use {{$.V.Name}} on {{$m.Name}}"{{if $m.Subtitle}} aria-describedby="machine-sub-{{$idx}}"{{end}}{{if not $.P.CanChange}} disabled{{end}}>
+              <span class="machine-info">
+                <span class="machine-name-line"><span class="machine-name">{{$m.Name}}</span>{{if $m.Hub}}<span class="badge">Hub</span>{{end}}</span>
+                {{if $m.Subtitle}}<span id="machine-sub-{{$idx}}" class="machine-sub">{{$m.Subtitle}}</span>{{end}}
+              </span>
+              <span class="switch-track" aria-hidden="true"></span>
+            </button>
+          </form>
+        </li>
+        {{end}}
+      </ul>
+      <div class="aside-machines-foot">
+        <p class="aside-machines-helper">{{.V.Machines.Helper}}</p>
+        {{if and .P.CanChange .V.Machines.ResetLabel}}
+        <form method="post" action="/skills/{{.V.Home}}/{{.V.Name}}/machines" class="place-form"{{if .P.Send}} data-send-on-save{{end}} data-optimistic data-refresh="machines-slot machine-diff-slot">
+          <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+          <input type="hidden" name="reset" value="1">
+          <input type="hidden" name="scope" value="{{.P.Scope}}">
+          <button type="submit" class="link-cap link-button" aria-label="{{.V.Machines.ResetLabel}} for {{.V.Name}}">{{.V.Machines.ResetLabel}}</button>
+        </form>
+        {{end}}
+      </div>
+    </details>{{end}}</div>
+    {{template "skill_files.html" .Files}}
+    {{if and .Page.SignedIn .UpdateHref}}<a class="link-cap" href="{{.UpdateHref}}">Check for updates</a>{{end}}
+    <a class="link-cap" href="/skills">All skills</a>
+  </aside>
+</div>
+{{end}}

@@ -1,0 +1,119 @@
+{{define "content"}}
+<div class="sections browser-signins">
+  <section class="section" id="machines" aria-labelledby="signin-machines">
+    <div class="section-head"><h2 id="signin-machines">Machines<span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser sign-in roles" aria-expanded="false" aria-controls="info-signin-roles">i</button><span class="info-pop" role="tooltip" id="info-signin-roles">A machine set to <strong>Shares sign-ins</strong> starts sharing once you approve it on that machine in Mixtape Desktop → This machine. A machine set to <strong>Receives sign-ins</strong> gets synced sign-ins automatically — open its synced browser from Mixtape Desktop → This machine. (CLI fallback: <span class="mono">mxtp cookies enable --source</span> and <span class="mono">mxtp cookies launch</span>.)</span></span></h2><span class="count">{{len .V.Machines}}</span></div>
+    {{if not .V.Machines}}
+    <p class="empty">No machines paired yet. <a href="/machines">Pair one</a> first.</p>
+    {{else}}
+    <ul class="rows">
+      {{range .V.Machines}}
+      <li id="signin-machine-{{.ID}}">
+        {{if $.Page.SignedIn}}<form class="row static signin-machine" method="post" action="/browser-signins/machines/{{.ID}}/role" data-optimistic data-refresh="page-totals machines signin-tabs signin-domains signin-discovered">
+        <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+        <input type="hidden" name="current" value="{{.Role}}">{{else}}<div class="row static signin-machine">{{end}}
+        <span class="row-main"><span class="row-name plain">{{.Name}}</span>{{if or .IsSource .IsSink}}<span class="row-desc consent">{{if .IsSource}}<span class="consent-mark" title="{{if .ConsentSource}}Agreed on this machine to share sign-ins{{else}}Hasn't agreed on this machine to share sign-ins{{end}}">Shares sign-ins {{if .ConsentSource}}✓{{else}}—{{end}}</span>{{end}}{{if .IsSink}}{{if .IsSource}} {{end}}<span class="consent-mark" title="Hub-controlled: receives synced sign-ins when a synced Chromium browser is open">Receiving sign-ins</span>{{if .SinkLine}} · <span data-sink-status>{{.SinkLine}}</span>{{end}}{{end}}</span>{{end}}</span>
+        {{if $.Page.SignedIn}}
+        <span class="segmented four" role="group" aria-label="Sync role for {{.Name}}">{{range .Roles}}<button type="submit" name="role" value="{{.Value}}" aria-pressed="{{.Pressed}}">{{.Label}}</button>{{end}}</span>
+        {{if and .IsSource (gt (len .Browsers) 1)}}
+        <label class="sr" for="signin-browser-{{.ID}}">Browser to read on {{.Name}}</label>
+        <select id="signin-browser-{{.ID}}" class="select" name="browser" data-autosubmit>{{range .Browsers}}<option value="{{.Value}}"{{if .Checked}} selected{{end}}>{{.Label}}</option>{{end}}</select>
+        {{else}}
+        <input type="hidden" name="browser" value="{{.SelectedBrowser}}">
+        {{if .IsSource}}<span class="row-meta">Any browser</span>{{end}}
+        {{end}}
+        {{with .Hint}}<div class="signin-hint{{if .Warn}} warn{{end}}"><span>{{.Text}}</span>{{if .DesktopAction}} <a class="button-ink button-sm desktop-only" href="/_desktop/this-machine#browser-signins">{{.DesktopAction}}</a>{{end}} <details class="cli-disclosure"><summary>CLI</summary><span class="cli-disclosure-body"><code class="mono">{{.Command}}</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="{{.Command}}">Copy</button></span></details></div>{{end}}
+        <p class="marginalia warn-note" data-error hidden role="alert"></p>
+        </form>{{else}}<span class="chip"><span class="chip-name">{{.RoleLabel}}</span></span>{{with .Hint}}<div class="signin-hint{{if .Warn}} warn{{end}}"><span>{{.Text}}</span>{{if .DesktopAction}} <a class="button-ink button-sm desktop-only" href="/_desktop/this-machine#browser-signins">{{.DesktopAction}}</a>{{end}} <details class="cli-disclosure"><summary>CLI</summary><span class="cli-disclosure-body"><code class="mono">{{.Command}}</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="{{.Command}}">Copy</button></span></details></div>{{end}}</div>{{end}}
+      </li>
+      {{end}}
+    </ul>
+    <div id="signin-shared-hints">{{range .V.SharedHints}}<div class="setting-row"><div class="signin-hint{{if .Warn}} warn{{end}}"><span>{{.Text}}</span> <details class="cli-disclosure"><summary>CLI</summary><span class="cli-disclosure-body"><code class="mono">{{.Command}}</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="{{.Command}}">Copy</button></span></details></div></div>{{end}}</div>
+    {{end}}
+  </section>
+
+  <section class="section" id="policy" aria-labelledby="signin-policy">
+    <div class="section-head"><h2 id="signin-policy">Policy</h2></div>
+    {{if not .Page.SignedIn}}<div class="setting-row">{{else if .V.Blocklist}}<form class="setting-row" method="post" action="/browser-signins/policy" data-optimistic data-refresh="page-totals policy signin-tabs signin-domains signin-discovered">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">{{else}}<form class="setting-row" method="post" action="/browser-signins/policy" data-confirm="cookies_blocklist">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="mode" value="blocklist">
+      <input type="hidden" name="grant" value="">{{end}}
+      <span class="row-main"><span class="row-name">Sites that sync<span class="info-wrap"><button type="button" class="info-btn" aria-label="About which sites sync" aria-expanded="false" aria-controls="info-signin-mode">i</button><span class="info-pop" role="tooltip" id="info-signin-mode">Only allowed sites: only the websites you add here are read or synced; browsers aren't scanned for other sites. All except blocked: every site syncs except those you block.</span></span></span></span>
+      {{if and .Page.SignedIn (not .V.Blocklist)}}<span class="segmented two" role="group" aria-label="Which sites sync"><button type="button" aria-pressed="true">Only allowed sites</button><button type="submit" aria-pressed="false" title="Syncs every site except blocked ones: confirm with your passkey">All except blocked</button></span>{{else}}<span class="segmented two" role="group" aria-label="Which sites sync"><button type="submit" name="mode" value="allowlist" aria-pressed="{{not .V.Blocklist}}"{{if not .Page.SignedIn}} disabled{{end}}>Only allowed sites</button><button type="submit" name="mode" value="blocklist" aria-pressed="{{.V.Blocklist}}"{{if not .Page.SignedIn}} disabled{{end}}>All except blocked</button></span>{{end}}
+      {{if .Page.SignedIn}}<p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>{{else}}</div>{{end}}
+    {{if .V.HubHost}}
+    <div class="setting-row">
+      <span class="row-main"><span class="row-name">Never synced<span class="info-wrap"><button type="button" class="info-btn" aria-label="About what never syncs" aria-expanded="false" aria-controls="info-signin-locked">i</button><span class="info-pop" role="tooltip" id="info-signin-locked">This hub's own address and its sign-in cookie never sync, in either mode, so no machine can carry your hub session.</span></span></span></span>
+      <span class="chip locked" title="Locked"><svg class="chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span class="chip-name">{{.V.HubHost}}</span></span>
+    </div>
+    {{end}}
+    {{if .Page.SignedIn}}
+    <form class="setting-row" method="post" action="/browser-signins/revoke-all" data-confirm="cookies_revoke_all">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="grant" value="">
+      <span class="row-main"><span class="row-name">Revoke all<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Revoke all" aria-expanded="false" aria-controls="info-signin-revoke-all">i</button><span class="info-pop" role="tooltip" id="info-signin-revoke-all">Empties the hub's cookie vault, marks every synced site as blocked, and tells your agent machines to remove every cookie they were given. Sessions stay valid at each site until you sign out there.</span></span></span></span>
+      <button class="button-plain danger" type="submit">Revoke all…</button>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {{end}}
+  </section>
+
+  <form class="toolbar" method="get" action="/cookies" role="search" data-live="#signin-domains">
+    <label class="sr" for="signin-search">Filter domains and cookie names</label>
+    <input id="signin-search" class="search" type="search" name="q" value="{{.V.Q}}" placeholder="Filter domains or cookie names…" autocomplete="off" spellcheck="false">
+    <fieldset class="tabs" id="signin-tabs">
+      <legend class="sr">Show</legend>
+      {{range .V.Shows}}<label class="tab"><input type="radio" name="show" value="{{.Value}}"{{if .Checked}} checked{{end}}><span>{{.Label}}</span></label>{{end}}
+    </fieldset>
+    <noscript><button class="button-plain" type="submit">Filter</button></noscript>
+  </form>
+
+  {{template "cookies_domains.html" .}}
+
+  <div id="signin-discovered"{{if not .V.Discovered}} hidden{{end}}>
+    {{if .V.Discovered}}
+    <section class="section" data-fold="cookies-discovered" aria-labelledby="signin-discovered-head">
+      <div class="section-head is-collapsible">
+        <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+          <h2 id="signin-discovered-head">From your browsers</h2><span class="count">{{len .V.Discovered}}</span>
+        </button>
+        <span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser domain discovery" aria-expanded="false" aria-controls="info-signin-discovered">i</button><span class="info-pop" role="tooltip" id="info-signin-discovered">Domain names read read-only from sharing machines' browsers without decrypting cookies or touching your OS keychain. Banking, password-manager, government, and blocked sites are excluded.</span></span>
+        <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand From your browsers"><span class="chev" aria-hidden="true"></span></button>
+      </div>
+      <div class="section-body">
+        <ul class="rows">
+          {{range .V.Discovered}}
+          <li data-discovered-row="{{.Domain}}">
+            <div class="row static signin-discovered-row">
+              <span class="row-main">
+                <span class="row-name mono">{{.Domain}}</span>
+                <span class="signin-discovered-pills">
+                  {{range .Machines}}<span class="badge badge-muted">{{.}}</span>{{end}}
+                  {{range .Browsers}}<span class="chip"><span class="chip-name">{{.}}</span></span>{{end}}
+                </span>
+              </span>
+              {{if $.Page.SignedIn}}
+              <form class="inline-form" method="post" action="/browser-signins/keep" data-optimistic data-refresh="page-totals signin-tabs signin-domains signin-discovered">
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="domain" value="{{.Domain}}">
+                <input type="hidden" name="next" value="/cookies?show={{$.Show}}">
+                <button class="button-ink button-small" type="submit" aria-label="Add {{.Domain}}">Add</button>
+                <p class="marginalia warn-note" data-error hidden role="alert"></p>
+              </form>
+              {{else if $.Page.CanSignIn}}
+              <a class="link-cap" href="/signin?next=/cookies%23signin-discovered">Sign in to add</a>
+              {{end}}
+            </div>
+          </li>
+          {{end}}
+        </ul>
+        <div class="setting-row signin-discovered-foot">
+          <details class="cli-disclosure"><summary>CLI</summary><span class="cli-disclosure-body"><code class="mono">mxtp cookies discover</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp cookies discover">Copy</button></span></details>
+        </div>
+      </div>
+    </section>
+    {{end}}
+  </div>
+</div>
+{{end}}
