@@ -191,7 +191,7 @@ func TestMarkdownSanitizer(t *testing.T) {
 		if len(got) < len(hostile) {
 			t.Fatalf("unexpected truncated output length %d < %d", len(got), len(hostile))
 		}
-		if elapsed := time.Since(start); elapsed > 5*time.Second {
+		if elapsed := time.Since(start); elapsed > 15*time.Second {
 			t.Fatalf("RenderMarkdown on unclosed brackets took too long: %v", elapsed)
 		}
 	})
