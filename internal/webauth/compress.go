@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -158,10 +160,22 @@ type NoCompressMarker interface {
 }
 
 // MarkNoCompress marks w as never compressible (equivalent to Rust's
-// NoCompress response extension). Safe to call on any http.ResponseWriter.
+// NoCompress response extension). Safe to call on any http.ResponseWriter,
+// including wrappers implementing Unwrap() http.ResponseWriter.
 func MarkNoCompress(w http.ResponseWriter) {
-	if m, ok := w.(NoCompressMarker); ok {
-		m.SetNoCompress()
+	for range 32 {
+		if w == nil {
+			return
+		}
+		if m, ok := w.(NoCompressMarker); ok {
+			m.SetNoCompress()
+			return
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return
+		}
+		w = u.Unwrap()
 	}
 }
 
@@ -169,18 +183,39 @@ func MarkNoCompress(w http.ResponseWriter) {
 func acceptsEncoding(h http.Header, encoding string) bool {
 	for _, headerVal := range h.Values("Accept-Encoding") {
 		for item := range strings.SplitSeq(headerVal, ",") {
-			token, params, _ := strings.Cut(strings.TrimSpace(item), ";")
+			token, params, hasParams := strings.Cut(strings.TrimSpace(item), ";")
 			if !strings.EqualFold(strings.TrimSpace(token), encoding) {
 				continue
 			}
-			if strings.Contains(strings.ToLower(params), "q=0") &&
-				!strings.Contains(strings.ToLower(params), "q=0.") {
-				return false
+			if !hasParams {
+				return true
 			}
-			return true
+			return qualityAllows(params)
 		}
 	}
 	return false
+}
+
+// qualityAllows parses RFC 9110 q= parameters and reports whether the resulting
+// quality value is strictly positive (and valid, <= 1). Absent q= defaults to 1.
+func qualityAllows(params string) bool {
+	allowed := true
+	for param := range strings.SplitSeq(params, ";") {
+		param = strings.TrimSpace(param)
+		if param == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(param, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
+			continue
+		}
+		q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil || math.IsNaN(q) || q <= 0 || q > 1 {
+			return false
+		}
+		allowed = true
+	}
+	return allowed
 }
 
 // CompressMiddleware applies Mixtape's BREACH-safe compression gate and

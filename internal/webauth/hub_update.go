@@ -566,6 +566,19 @@ func ParseSHA256Sums(text string) map[string]string {
 // transient ETXTBSY), requiring exit status 0, valid UTF-8, and output
 // starting with "mxtp ".
 func ProbeStagedBinary(ctx context.Context, stagedPath string) (string, error) {
+	if !filepath.IsAbs(stagedPath) {
+		return "", fmt.Errorf("%w: %w: staged binary path must be absolute", ErrUpdateProbe, ErrUnsafePath)
+	}
+	if err := safefs.CheckNoSymlinksAlong(stagedPath); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrUpdateProbe, wrapSafeFSError(err))
+	}
+	info, err := os.Lstat(stagedPath)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrUpdateProbe, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: %w: staged binary is not a regular file", ErrUpdateProbe, ErrUnsafePath)
+	}
 	var stdout []byte
 	var runErr error
 	for attempt := range 6 {

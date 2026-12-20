@@ -147,6 +147,56 @@ func TestBREACHCompressionGateAndMiddleware(t *testing.T) {
 	if enc := recEv.Header().Get("Content-Encoding"); enc != "" {
 		t.Fatalf("/api/events compressed with %q", enc)
 	}
+
+	// 7. RFC 9110 q= parameter parsing in acceptsEncoding.
+	for _, tc := range []struct {
+		header string
+		want   bool
+	}{
+		{"gzip", true},
+		{"gzip;q=1", true},
+		{"gzip;q=1.000", true},
+		{"gzip;q=0.5", true},
+		{"gzip;q=0.01", true},
+		{"br, gzip; q=0.5", true},
+		{"gzip;q=0", false},
+		{"gzip;q=0.0", false},
+		{"gzip;q=0.000", false},
+		{"br, gzip; q=0.000", false},
+		{"gzip;q=invalid", false},
+		{"gzip;q=1.5", false},
+	} {
+		got := acceptsEncoding(http.Header{"Accept-Encoding": []string{tc.header}}, "gzip")
+		if got != tc.want {
+			t.Errorf("acceptsEncoding(%q, gzip) = %v, want %v", tc.header, got, tc.want)
+		}
+	}
+
+	// 8. MarkNoCompress unwraps outer ResponseWriter wrappers.
+	recWrapped := httptest.NewRecorder()
+	wrappedHandler := CompressMiddleware(DefaultGzipEncoder())(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		outer := &unwrapTestResponseWriter{ResponseWriter: w}
+		MarkNoCompress(outer)
+		outer.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if _, wErr := outer.Write([]byte(bigBody)); wErr != nil {
+			t.Errorf("write wrapped body: %v", wErr)
+		}
+	}))
+	wrappedHandler.ServeHTTP(recWrapped, req)
+	if enc := recWrapped.Header().Get("Content-Encoding"); enc != "" {
+		t.Fatalf("MarkNoCompress through Unwrap wrapper still compressed with %q", enc)
+	}
+	if recWrapped.Body.String() != bigBody {
+		t.Fatal("wrapped MarkNoCompress body mismatch")
+	}
+}
+
+type unwrapTestResponseWriter struct {
+	http.ResponseWriter
+}
+
+func (u *unwrapTestResponseWriter) Unwrap() http.ResponseWriter {
+	return u.ResponseWriter
 }
 
 func TestSecurityHeadersMiddlewareAndOptions(t *testing.T) {

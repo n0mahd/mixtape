@@ -385,3 +385,30 @@ func TestHubUpdaterVersionedSymlinkAndReadOnlyManagedMode(t *testing.T) {
 		t.Fatalf("dist binary not staged in ManagedReadOnly mode: %v", statErr)
 	}
 }
+
+func TestProbeStagedBinaryRejectsUnsafePaths(t *testing.T) {
+	dir := t.TempDir()
+
+	// Relative path rejected.
+	if _, err := ProbeStagedBinary(context.Background(), "relative/mxtp"); !errors.Is(err, ErrUpdateProbe) || !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("relative path err = %v, want ErrUpdateProbe + ErrUnsafePath", err)
+	}
+
+	// Directory rejected.
+	if _, err := ProbeStagedBinary(context.Background(), dir); !errors.Is(err, ErrUpdateProbe) || !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("directory path err = %v, want ErrUpdateProbe + ErrUnsafePath", err)
+	}
+
+	// Symlink rejected.
+	realBin := filepath.Join(dir, "real-mxtp")
+	if err := os.WriteFile(realBin, []byte("#!/bin/sh\necho mxtp 1.0.0\n"), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	linkBin := filepath.Join(dir, "link-mxtp")
+	if err := os.Symlink(realBin, linkBin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProbeStagedBinary(context.Background(), linkBin); !errors.Is(err, ErrUpdateProbe) || !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("symlink path err = %v, want ErrUpdateProbe + ErrUnsafePath", err)
+	}
+}

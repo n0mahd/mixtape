@@ -343,4 +343,27 @@ func TestPasskeyStoreFailsClosedOnCorruptFileAndRedactsStates(t *testing.T) {
 	if _, err := json.Marshal(&as); !errors.Is(err, ErrSecretSerialization) {
 		t.Fatalf("json.Marshal(&AuthenticationState) = %v, want ErrSecretSerialization", err)
 	}
+
+	// Symlinked stateDir is refused with ErrUnsafePath without modifying target permissions.
+	target := filepath.Join(dir, "real-state")
+	if mkErr := os.Mkdir(target, 0o755); mkErr != nil { // #nosec G301 -- deliberate 0755 target to verify symlink refusal does not chmod it
+		t.Fatal(mkErr)
+	}
+	if chErr := os.Chmod(target, 0o755); chErr != nil { // #nosec G302 -- deliberate 0755 target to verify symlink refusal does not chmod it
+		t.Fatal(chErr)
+	}
+	linkDir := filepath.Join(dir, "symlink-state")
+	if symErr := os.Symlink(target, linkDir); symErr != nil {
+		t.Fatal(symErr)
+	}
+	if _, err := OpenPasskeyStore("https://hub.example.ts.net", linkDir); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("OpenPasskeyStore(symlink) = %v, want ErrUnsafePath", err)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o755 {
+		t.Fatalf("target dir permissions mutated to %04o, want 0755", got)
+	}
 }

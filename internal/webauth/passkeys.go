@@ -20,6 +20,7 @@ import (
 	"github.com/fxamacker/cbor/v2"
 
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
+	"github.com/n0mahd/mixtape/internal/safefs"
 )
 
 const (
@@ -1160,10 +1161,33 @@ func cleanPasskeyName(raw string) string {
 }
 
 func ensurePrivateDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+	if dir == "" {
+		return fmt.Errorf("%w: empty state directory", ErrUnsafePath)
 	}
-	return os.Chmod(dir, 0o700) // #nosec G302 -- 0700 private directory permissions required for state dir
+	if err := safefs.CheckNoSymlinksAlong(dir); err != nil {
+		return wrapSafeFSError(err)
+	}
+	cleanDir := filepath.Clean(dir)
+	info, err := os.Lstat(cleanDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if mkErr := os.MkdirAll(cleanDir, 0o700); mkErr != nil {
+			return mkErr
+		}
+		if checkErr := safefs.CheckNoSymlinksAlong(cleanDir); checkErr != nil {
+			return wrapSafeFSError(checkErr)
+		}
+		info, err = os.Lstat(cleanDir)
+		if err != nil {
+			return err
+		}
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%w: %s is a symlink or not a directory", ErrUnsafePath, cleanDir)
+	}
+	return os.Chmod(cleanDir, 0o700) // #nosec G302 -- 0700 private directory permissions required for state dir
 }
 
 func newUUIDv4() string {

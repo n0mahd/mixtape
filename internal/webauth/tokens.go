@@ -187,7 +187,7 @@ func (t *CLITokens) mutate(fn func(list *[]diskCLIToken) (save bool, err error))
 
 	fl, err := safefs.OpenFileLock(t.lockPath)
 	if err != nil {
-		return err
+		return wrapSafeFSError(err)
 	}
 	defer func() {
 		if closeErr := fl.Close(); closeErr != nil {
@@ -273,7 +273,7 @@ func (t *CLITokens) Authenticate(h http.Header) (CLIToken, bool) {
 		return CLIToken{}, false
 	}
 	now := t.nowUnix()
-	if found.LastUsed == nil || now-*found.LastUsed >= CLITokenLastUsedEvery {
+	if found.LastUsed == nil || (now >= *found.LastUsed && now-*found.LastUsed >= CLITokenLastUsedEvery) {
 		var updated *diskCLIToken
 		err := t.mutate(func(list *[]diskCLIToken) (bool, error) {
 			for i := range *list {
@@ -293,6 +293,9 @@ func (t *CLITokens) Authenticate(h http.Header) (CLIToken, bool) {
 				return CLIToken{}, false
 			}
 			return updated.toPublic(), true
+		}
+		if errors.Is(err, ErrCorruptJSON) || errors.Is(err, ErrUnsafePath) {
+			return CLIToken{}, false
 		}
 		v := now
 		found.LastUsed = &v
