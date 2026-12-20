@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1068,14 +1069,12 @@ func (s *State) toolUpsertSkill(machine string, args map[string]any) ToolOutcome
 		return toolErr("read-only hub", "This hub is read-only.")
 	}
 	cfg := ReadDreamConfig(s.Sources.Knowledge)
-	if cfg.Enabled {
-		mode := cfg.EffectiveMode(dream.ScopeSkills)
-		if mode == dream.ScopeOff {
-			return toolErr("dream scope off", "Dreaming Skills scope is Off; refusing automated skill write.")
-		}
-		if mode == dream.ScopeSuggest {
-			return s.stageSkillAsProposal(machine, args, []string{"Dreaming Skills scope is Suggest; staged for owner review."})
-		}
+	mode := cfg.EffectiveMode(dream.ScopeSkills)
+	if mode == dream.ScopeOff {
+		return toolErr("dream scope off", "Dreaming Skills scope is Off; refusing automated skill write.")
+	}
+	if mode == dream.ScopeSuggest {
+		return s.stageSkillAsProposal(machine, args, []string{"Dreaming Skills scope is Suggest; staged for owner review."})
 	}
 
 	contentRaw := strArg(args, "content")
@@ -1512,6 +1511,9 @@ func (s *State) opAddSkillFromGitHub(ctx context.Context, actor Actor, args map[
 	if gitRef == "" {
 		gitRef = "HEAD"
 	}
+	if verr := validateGitHubRef(gitRef); verr != nil {
+		return writeOpResult{}, &writeOpRefusal{reason: "invalid input", message: "git_ref contains invalid characters or path segments."}
+	}
 	targetHome, err := s.parseSkillHomeArg(strArg(args, "target"))
 	if err != nil {
 		return writeOpResult{}, &writeOpRefusal{reason: "invalid input", message: err.Error()}
@@ -1526,14 +1528,29 @@ func (s *State) opAddSkillFromGitHub(ctx context.Context, actor Actor, args map[
 	}
 
 	// Fetch repository tree from GitHub API (or configured test stand-in).
-	treeURL := fmt.Sprintf("%s/repos/%s/%s/git/trees/%s?recursive=1", s.GitHubAPIBase, owner, repo, gitRef)
+	base := strings.TrimRight(strings.TrimSpace(s.GitHubAPIBase), "/")
+	baseURL, berr := url.Parse(base)
+	if berr != nil || baseURL == nil || baseURL.Host == "" || (baseURL.Scheme != "https" && baseURL.Scheme != "http") {
+		return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: "Invalid GitHub API base URL."}
+	}
+	refSegs := strings.Split(gitRef, "/")
+	for i, seg := range refSegs {
+		refSegs[i] = url.PathEscape(seg)
+	}
+	treeURL := fmt.Sprintf("%s/repos/%s/%s/git/trees/%s?recursive=1",
+		base,
+		url.PathEscape(owner),
+		url.PathEscape(repo),
+		strings.Join(refSegs, "/"),
+	)
+	httpClient := s.githubFetchClient()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, treeURL, nil)
 	if err != nil {
 		return writeOpResult{}, &writeOpRefusal{reason: "invalid input", message: err.Error()}
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "mixtape-hub")
-	resp, err := s.HTTPClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: fmt.Sprintf("Couldn't reach GitHub: %v.", err)}
 	}
@@ -1584,18 +1601,29 @@ func (s *State) opAddSkillFromGitHub(ctx context.Context, actor Actor, args map[
 	if skillMDPath == "" {
 		return writeOpResult{}, &writeOpRefusal{reason: "not found", message: "No matching SKILL.md found in that repository."}
 	}
-	blobURL := fmt.Sprintf("%s/repos/%s/%s/git/blobs/%s", s.GitHubAPIBase, owner, repo, blobSHA)
+	if !isValidGitSHA1(blobSHA) {
+		return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: "Invalid blob SHA returned by GitHub."}
+	}
+	blobURL := fmt.Sprintf("%s/repos/%s/%s/git/blobs/%s",
+		base,
+		url.PathEscape(owner),
+		url.PathEscape(repo),
+		url.PathEscape(blobSHA),
+	)
 	breq, err := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
 	if err != nil {
 		return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: err.Error()}
 	}
 	breq.Header.Set("Accept", "application/vnd.github+json")
 	breq.Header.Set("User-Agent", "mixtape-hub")
-	bresp, err := s.HTTPClient.Do(breq)
+	bresp, err := httpClient.Do(breq)
 	if err != nil {
 		return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: err.Error()}
 	}
 	defer func() { ignoreErr(bresp.Body.Close()) }()
+	if bresp.StatusCode != http.StatusOK {
+		return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: fmt.Sprintf("GitHub returned HTTP %d fetching blob for %s/%s.", bresp.StatusCode, owner, repo)}
+	}
 	var blobBody struct {
 		Content  string `json:"content"`
 		Encoding string `json:"encoding"`
@@ -1620,6 +1648,52 @@ func (s *State) opAddSkillFromGitHub(ctx context.Context, actor Actor, args map[
 	})
 }
 
+func isValidGitHubName(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		valid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !valid {
+			return false
+		}
+	}
+	return true
+}
+
+func validateGitHubRef(ref string) error {
+	if ref == "" || strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") || strings.Contains(ref, "..") {
+		return errors.New("invalid git_ref")
+	}
+	for i := 0; i < len(ref); i++ {
+		c := ref[i]
+		if c <= 0x20 || c == 0x7f || c == '?' || c == '#' || c == '\\' {
+			return errors.New("invalid git_ref")
+		}
+	}
+	for _, seg := range strings.Split(ref, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return errors.New("invalid git_ref")
+		}
+	}
+	return nil
+}
+
+func isValidGitSHA1(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
 func parseGitHubRepoSpec(raw string) (string, string, error) {
 	trimmed := strings.TrimSpace(raw)
 	trimmed = strings.TrimPrefix(trimmed, "https://github.com/")
@@ -1627,7 +1701,7 @@ func parseGitHubRepoSpec(raw string) (string, string, error) {
 	trimmed = strings.TrimSuffix(trimmed, ".git")
 	trimmed = strings.Trim(trimmed, "/")
 	parts := strings.Split(trimmed, "/")
-	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+	if len(parts) != 2 || !isValidGitHubName(parts[0]) || !isValidGitHubName(parts[1]) {
 		return "", "", errors.New("pass owner/repo or a github.com URL")
 	}
 	return parts[0], parts[1], nil

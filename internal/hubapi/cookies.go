@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -31,6 +32,14 @@ var _ cookies.CookieStore = (*CookieHub)(nil)
 type sealedCookieEntry struct {
 	Key   cookies.CookieKey `json:"key"`
 	Value string            `json:"value"`
+}
+
+func (e sealedCookieEntry) String() string {
+	return fmt.Sprintf("sealedCookieEntry{Key:%+v, Value:[REDACTED]}", e.Key)
+}
+
+func (e sealedCookieEntry) GoString() string {
+	return fmt.Sprintf("hubapi.sealedCookieEntry{Key:%#v, Value:\"[REDACTED]\"}", e.Key)
 }
 
 // CookieHub implements cookies.CookieStore with metadata persisted in

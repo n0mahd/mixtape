@@ -344,8 +344,48 @@ func NewState(sources store.Sources, hubName string, others []string, writer *Wr
 		UIEvents:      uiEvents,
 		HubUpdater:    hubUpdater,
 		GitHubAPIBase: "https://api.github.com",
-		HTTPClient:    &http.Client{Timeout: 30 * time.Second},
+		HTTPClient:    newGitHubHTTPClient("https://api.github.com"),
 	}
+}
+
+func githubCheckRedirect(baseURL string) func(*http.Request, []*http.Request) error {
+	base, err := url.Parse(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		if err != nil || base == nil || base.Host == "" || (base.Scheme != "https" && base.Scheme != "http") {
+			return errors.New("invalid GitHub API base URL")
+		}
+		if req == nil || req.URL == nil {
+			return errors.New("invalid redirect target")
+		}
+		if !strings.EqualFold(req.URL.Scheme, base.Scheme) || !strings.EqualFold(req.URL.Host, base.Host) {
+			return fmt.Errorf("refusing redirect to non-allowlisted target %s://%s", req.URL.Scheme, req.URL.Host)
+		}
+		return nil
+	}
+}
+
+func newGitHubHTTPClient(baseURL string) *http.Client {
+	return &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: githubCheckRedirect(baseURL),
+	}
+}
+
+func (s *State) githubFetchClient() *http.Client {
+	client := &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: githubCheckRedirect(s.GitHubAPIBase),
+	}
+	if s.HTTPClient != nil {
+		client.Transport = s.HTTPClient.Transport
+		if s.HTTPClient.Timeout > 0 {
+			client.Timeout = s.HTTPClient.Timeout
+		}
+	}
+	return client
 }
 
 // WithArtifacts attaches an ArtifactStore implementation to the Hub state.
@@ -365,6 +405,11 @@ func (s *State) WithHubWalls(walls gateway.Walls) *State {
 // WithGitHubAPIBase overrides the GitHub API endpoint (for local test stand-ins).
 func (s *State) WithGitHubAPIBase(base string) *State {
 	s.GitHubAPIBase = strings.TrimRight(base, "/")
+	if s.HTTPClient == nil {
+		s.HTTPClient = newGitHubHTTPClient(s.GitHubAPIBase)
+	} else {
+		s.HTTPClient.CheckRedirect = githubCheckRedirect(s.GitHubAPIBase)
+	}
 	return s
 }
 

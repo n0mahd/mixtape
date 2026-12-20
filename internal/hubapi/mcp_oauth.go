@@ -986,6 +986,11 @@ func (s *State) HandleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !oauthResourceMatches(s.Writer.Origin, params["resource"]) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_target", "Requested resource does not match this hub's Remote MCP endpoint.")
+		return
+	}
+
 	grantType := params["grant_type"]
 	switch grantType {
 	case "authorization_code":

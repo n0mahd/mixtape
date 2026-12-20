@@ -130,15 +130,6 @@ func writePlain(w http.ResponseWriter, status int, text string) {
 	ignoreErr(wErr)
 }
 
-// requestHost extracts the host cleanly from r.Host (Go's net/http promotes the
-// Host header to r.Host and removes it from r.Header).
-func requestHost(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	return strings.TrimSpace(r.Host)
-}
-
 // bearerFromHeader parses an "Authorization: Bearer <token>" header.
 func bearerFromHeader(h http.Header) (string, bool) {
 	raw := strings.TrimSpace(h.Get("Authorization"))

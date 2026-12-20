@@ -3,13 +3,16 @@ package hubapi
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/board"
+	"github.com/n0mahd/mixtape/internal/core/cookies"
 )
 
 func TestFlagAcksSHA256InvalidatesOnEdit(t *testing.T) {
@@ -183,5 +186,70 @@ func TestArtifactsMCPAndBoardActionLifecycle(t *testing.T) {
 	recent := th.state.Board.ListRecentResults(5)
 	if len(recent) == 0 || recent[0].FinishedAt < 1_700_000_000 {
 		t.Fatalf("expected hub server-clock finished_at, got %+v", recent)
+	}
+}
+
+func TestBoardPreviewRequiresAuthInPasskeyOnly(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	paired, err := th.state.Writer.Clients.Pair("workstation-preview", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	clients := th.state.Writer.Clients.List()
+	if len(clients) == 0 {
+		t.Fatalf("expected paired client in list")
+	}
+	machineID := CanonicalMachineID(clients, clients[0])
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}
+	previewFile := "att-preview1.png"
+
+	// Upload preview as paired machine.
+	putReq := newReq(http.MethodPut, "/api/board/previews/"+previewFile, bytes.NewReader(pngBytes))
+	putReq.Header.Set("Authorization", "Bearer "+paired.Token)
+	if rec := th.do(putReq); rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/board/previews/%s status=%d body=%s", previewFile, rec.Code, rec.Body.String())
+	}
+
+	previewPath := "/api/board/preview/" + machineID + "/" + previewFile
+
+	// 1. Unauthenticated request MUST be rejected with 401/403 under AccessModePasskeyOnly.
+	unauthRec := th.do(newReq(http.MethodGet, previewPath, nil))
+	if unauthRec.Code != http.StatusUnauthorized && unauthRec.Code != http.StatusForbidden {
+		t.Fatalf("SECURITY VIOLATION: unauthenticated GET %s returned %d (expected 401/403)", previewPath, unauthRec.Code)
+	}
+
+	// 2. Authenticated owner passkey session MUST succeed.
+	sessReq := newReq(http.MethodGet, previewPath, nil)
+	sessReq.Header.Set("Cookie", th.session)
+	sessRec := th.do(sessReq)
+	if sessRec.Code != http.StatusOK || !bytes.Equal(sessRec.Body.Bytes(), pngBytes) {
+		t.Fatalf("owner session GET %s failed: status=%d len=%d", previewPath, sessRec.Code, sessRec.Body.Len())
+	}
+
+	// 3. Valid CLI Bearer token MUST succeed.
+	cliReq := newReq(http.MethodGet, previewPath, nil)
+	cliReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	cliRec := th.do(cliReq)
+	if cliRec.Code != http.StatusOK || !bytes.Equal(cliRec.Body.Bytes(), pngBytes) {
+		t.Fatalf("CLI token GET %s failed: status=%d len=%d", previewPath, cliRec.Code, cliRec.Body.Len())
+	}
+
+	// 4. Valid paired machine Bearer token MUST succeed.
+	machineReq := newReq(http.MethodGet, previewPath, nil)
+	machineReq.Header.Set("Authorization", "Bearer "+paired.Token)
+	machineRec := th.do(machineReq)
+	if machineRec.Code != http.StatusOK || !bytes.Equal(machineRec.Body.Bytes(), pngBytes) {
+		t.Fatalf("machine token GET %s failed: status=%d len=%d", previewPath, machineRec.Code, machineRec.Body.Len())
+	}
+
+	// Verify sealedCookieEntry redacts Value in both %s and %#v formatting.
+	entry := sealedCookieEntry{
+		Key:   cookies.CookieKey{Domain: "example.test", Name: "sid", Path: "/"},
+		Value: "super-secret-cookie-value",
+	}
+	if strings.Contains(entry.String(), "super-secret-cookie-value") ||
+		strings.Contains(fmt.Sprintf("%#v", entry), "super-secret-cookie-value") {
+		t.Fatalf("sealedCookieEntry leaked raw cookie value in String/GoString")
 	}
 }

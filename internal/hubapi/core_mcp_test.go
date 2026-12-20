@@ -1,10 +1,14 @@
 package hubapi
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
@@ -295,4 +299,196 @@ func extractToolJSON(t *testing.T, rpcResp map[string]any) map[string]any {
 		t.Fatalf("unmarshal tool JSON text %q: %v", text, err)
 	}
 	return out
+}
+
+func TestCoreMCPAddSkillFromGitHubRejectsInjectionAndCrossHostRedirects(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+	paired, err := th.state.Writer.Clients.Pair("laptop", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	gwTok, err := th.state.Gateway.Tokens.Issue(paired.ID, paired.Machine, "dev")
+	if err != nil {
+		t.Fatalf("issue gateway token: %v", err)
+	}
+
+	var evilHits atomic.Int32
+	evilServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		evilHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, wErr := w.Write([]byte(`{"tree":[]}`))
+		ignoreErr(wErr)
+	}))
+	defer evilServer.Close()
+
+	const validSHA = "0123456789abcdef0123456789abcdef01234567"
+	skillBody := "---\nname: gh-clean\ndescription: Imported from mock GitHub\n---\n# Clean\n"
+	var mockHits atomic.Int32
+	mockGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mockHits.Add(1)
+		switch {
+		case strings.Contains(r.URL.Path, "/repos/acme/redirect-repo/git/trees/"):
+			http.Redirect(w, r, evilServer.URL+"/steal", http.StatusFound)
+			return
+		case strings.Contains(r.URL.Path, "/repos/acme/bad-sha-repo/git/trees/"):
+			w.Header().Set("Content-Type", "application/json")
+			_, wErr := w.Write([]byte(`{"tree":[{"path":"gh-bad/SKILL.md","type":"blob","mode":"100644","sha":"../../secrets"}]}`))
+			ignoreErr(wErr)
+			return
+		case strings.HasPrefix(r.URL.Path, "/repos/acme/good-repo/git/trees/"):
+			w.Header().Set("Content-Type", "application/json")
+			_, wErr := w.Write([]byte(`{"tree":[{"path":"gh-clean/SKILL.md","type":"blob","mode":"100644","sha":"` + validSHA + `"}]}`))
+			ignoreErr(wErr)
+			return
+		case r.URL.Path == "/repos/acme/good-repo/git/blobs/"+validSHA:
+			w.Header().Set("Content-Type", "application/json")
+			encoded := base64.StdEncoding.EncodeToString([]byte(skillBody))
+			_, wErr := w.Write([]byte(`{"encoding":"base64","content":"` + encoded + `"}`))
+			ignoreErr(wErr)
+			return
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockGH.Close()
+
+	th.state.WithGitHubAPIBase(mockGH.URL)
+
+	// 1. Path/query injection in `repo` MUST fail closed before making any HTTP call.
+	for _, badRepo := range []string{
+		"acme/repo?foo=bar",
+		"acme/..",
+		"../repo",
+		"acme/repo#frag",
+		"acme/repo/extra",
+		"acme/@evil",
+		"acme/bad repo",
+	} {
+		_, resp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+			"name": "add_skill_from_github",
+			"arguments": map[string]any{
+				"repo": badRepo,
+			},
+		})
+		resMap := mustMap(t, resp["result"], "badRepo result")
+		if resMap["isError"] != true {
+			t.Fatalf("expected repo %q to be rejected, got %+v", badRepo, resp)
+		}
+	}
+
+	// 2. Path/query injection in `git_ref` MUST fail closed before making any HTTP call.
+	for _, badRef := range []string{
+		"../../admin",
+		"main?injected=1",
+		"main#frag",
+		"/leading",
+		"trailing/",
+		"bad ref",
+	} {
+		_, resp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+			"name": "add_skill_from_github",
+			"arguments": map[string]any{
+				"repo":    "acme/good-repo",
+				"git_ref": badRef,
+			},
+		})
+		resMap := mustMap(t, resp["result"], "badRef result")
+		if resMap["isError"] != true {
+			t.Fatalf("expected git_ref %q to be rejected, got %+v", badRef, resp)
+		}
+	}
+	if mockHits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests for invalid repo/git_ref inputs, got %d", mockHits.Load())
+	}
+
+	// 3. Non-40-hex blobSHA returned from remote JSON MUST fail closed without requesting the blob URL.
+	hitsBeforeBadSHA := mockHits.Load()
+	_, badSHAResp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+		"name": "add_skill_from_github",
+		"arguments": map[string]any{
+			"repo": "acme/bad-sha-repo",
+		},
+	})
+	badSHARes := mustMap(t, badSHAResp["result"], "badSHA result")
+	if badSHARes["isError"] != true {
+		t.Fatalf("expected non-hex blobSHA to be rejected, got %+v", badSHAResp)
+	}
+	if mockHits.Load() != hitsBeforeBadSHA+1 {
+		t.Fatalf("expected only 1 tree request (0 blob requests) for bad blobSHA, got %d requests", mockHits.Load()-hitsBeforeBadSHA)
+	}
+
+	// 4. Cross-host redirect MUST be refused fail-closed without ever contacting evilServer.
+	_, redirResp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+		"name": "add_skill_from_github",
+		"arguments": map[string]any{
+			"repo": "acme/redirect-repo",
+		},
+	})
+	redirRes := mustMap(t, redirResp["result"], "redirect result")
+	if redirRes["isError"] != true {
+		t.Fatalf("expected cross-host redirect to be rejected, got %+v", redirResp)
+	}
+	if evilHits.Load() != 0 {
+		t.Fatalf("SECURITY VIOLATION: cross-host redirect contacted evil server %d time(s)", evilHits.Load())
+	}
+
+	// 5. Valid owner/repo, valid multi-segment git_ref, and valid 40-hex blobSHA MUST succeed.
+	_, okResp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+		"name": "add_skill_from_github",
+		"arguments": map[string]any{
+			"repo":    "acme/good-repo",
+			"git_ref": "refs/heads/main",
+		},
+	})
+	okPayload := extractToolJSON(t, okResp)
+	if okPayload["committed"] != true {
+		t.Fatalf("expected valid GitHub import to commit skill, got %+v", okPayload)
+	}
+}
+
+func TestCoreMCPUpsertSkillAutomatedFailsClosedWhenDreamingDisabled(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+	paired, err := th.state.Writer.Clients.Pair("laptop", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	gwTok, err := th.state.Gateway.Tokens.Issue(paired.ID, paired.Machine, "dev")
+	if err != nil {
+		t.Fatalf("issue gateway token: %v", err)
+	}
+
+	// Explicitly persist Dreaming config with Enabled=false even with Skills=On.
+	cfg := dream.DefaultConfig()
+	cfg.Enabled = false
+	cfg.Scopes = dream.Scopes{
+		Memory:       dream.ScopeOn,
+		Instructions: dream.ScopeOn,
+		Skills:       dream.ScopeOn,
+	}
+	cliAuth, ok := th.state.Writer.Tokens.Check(http.Header{"Authorization": {"Bearer " + th.cliToken}})
+	if !ok {
+		t.Fatalf("cli auth failed")
+	}
+	if _, serr := SaveDreamConfig(th.state, CLIActor(cliAuth), cfg, false); serr != nil {
+		t.Fatalf("SaveDreamConfig: %v", serr)
+	}
+
+	_, resp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+		"name": "upsert_skill",
+		"arguments": map[string]any{
+			"name":      "dream-disabled-skill",
+			"content":   "---\nname: dream-disabled-skill\ndescription: Should fail closed\n---\n# Blocked\n",
+			"automated": true,
+		},
+	})
+	resMap := mustMap(t, resp["result"], "upsert_skill disabled result")
+	if resMap["isError"] != true {
+		t.Fatalf("SECURITY VIOLATION: upsert_skill with automated=true succeeded while Dreaming is disabled: %+v", resp)
+	}
+	if _, serr := os.Stat(filepath.Join(th.knowledge, "skills", "dream-disabled-skill", "SKILL.md")); !os.IsNotExist(serr) {
+		t.Fatalf("skill must not be committed when Dreaming is disabled")
+	}
+	if len(th.state.Writer.Proposals.Waiting()) != 0 {
+		t.Fatalf("expected 0 proposals staged when Dreaming is disabled")
+	}
 }

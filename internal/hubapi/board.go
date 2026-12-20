@@ -326,6 +326,22 @@ func (s *State) HandleBoardPreview(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusNotFound, "Not in the mixtape.\n")
 		return
 	}
+	if s.PasskeyOnly {
+		_, hasSession := s.Writer.Auth.Session(r.Header)
+		if !hasSession {
+			if strings.HasPrefix(r.URL.Path, "/api/board/preview/") {
+				_, hasCLI := s.Writer.Tokens.Check(r.Header)
+				_, hasClient := s.Writer.Clients.Authenticate(r.Header)
+				if !hasCLI && !hasClient {
+					writePlain(w, http.StatusUnauthorized, "Authentication required.\n")
+					return
+				}
+			} else {
+				writePlain(w, http.StatusUnauthorized, "Sign in with a passkey first.\n")
+				return
+			}
+		}
+	}
 	machineID := r.PathValue("machine_id")
 	file := r.PathValue("file")
 	_, ext, ok := board.ParsePreviewFilename(file)

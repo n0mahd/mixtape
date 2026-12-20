@@ -189,7 +189,6 @@ func passkeyOnlyExempt(method, path string) bool {
 func RequireLoginMiddleware(s *State, access Access) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_ = requestHost(r)
 			if IsPublicOAuthEndpoint(r.Method, r.URL.Path, r.Header) {
 				next.ServeHTTP(w, r)
 				return
