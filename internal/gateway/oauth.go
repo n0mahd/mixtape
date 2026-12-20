@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -28,6 +29,10 @@ const (
 	ConnectLinkTTLSecs uint64 = 30 * 60
 	// maxOAuthResponseBytes bounds OAuth discovery, registration, and token HTTP responses.
 	maxOAuthResponseBytes = 512 * 1024
+	// maxPendingOAuth caps in-memory PKCE authorization flows so callers cannot exhaust RAM.
+	maxPendingOAuth = 256
+	// maxConnectLinks caps in-memory one-time browser connection links.
+	maxConnectLinks = 256
 )
 
 // OAuthTokenBundle is the sealed JSON persisted in the hub's keystore under spec.TokenKey.
@@ -42,6 +47,11 @@ type OAuthTokenBundle struct {
 // String formats OAuthTokenBundle without exposing access or refresh tokens.
 func (b OAuthTokenBundle) String() string {
 	return fmt.Sprintf("OAuthTokenBundle(token_url=%s, has_refresh=%t, expires_at=%v)", b.TokenURL, b.RefreshToken != nil, b.ExpiresAt)
+}
+
+// GoString formats OAuthTokenBundle safely for %#v without exposing access or refresh tokens.
+func (b OAuthTokenBundle) GoString() string {
+	return b.String()
 }
 
 // DiscoveredOAuth holds RFC 9728 / RFC 8414 discovered OAuth2 endpoints.
@@ -68,6 +78,23 @@ type PendingOAuth struct {
 // String formats PendingOAuth without exposing the PKCE verifier.
 func (p PendingOAuth) String() string {
 	return fmt.Sprintf("PendingOAuth(server=%s, expires_at=%d)", p.Server, p.ExpiresAt)
+}
+
+// GoString formats PendingOAuth safely for %#v without exposing the PKCE verifier.
+func (p PendingOAuth) GoString() string {
+	return p.String()
+}
+
+// MarshalJSON always returns crypto.ErrSecretSerialization so in-flight PKCE
+// state containing a secret verifier can never be accidentally serialized.
+func (p PendingOAuth) MarshalJSON() ([]byte, error) {
+	return nil, crypto.ErrSecretSerialization
+}
+
+// MarshalText always returns crypto.ErrSecretSerialization so in-flight PKCE
+// state containing a secret verifier can never be accidentally serialized.
+func (p PendingOAuth) MarshalText() ([]byte, error) {
+	return nil, crypto.ErrSecretSerialization
 }
 
 // ConnectKindType distinguishes secret-entry vs OAuth browser connection links.
@@ -151,6 +178,31 @@ func (m *OAuthManager) SavePending(flow PendingOAuth) {
 			delete(m.pending, k)
 		}
 	}
+	if existing, ok := m.pending[flow.State]; ok {
+		if existing.Verifier != nil {
+			existing.Verifier.Zero()
+		}
+		delete(m.pending, flow.State)
+	}
+	for len(m.pending) >= maxPendingOAuth {
+		var oldestKey string
+		var oldestExp uint64
+		first := true
+		for k, v := range m.pending {
+			if first || v.ExpiresAt < oldestExp || (v.ExpiresAt == oldestExp && k < oldestKey) {
+				oldestKey = k
+				oldestExp = v.ExpiresAt
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		if evicted := m.pending[oldestKey]; evicted.Verifier != nil {
+			evicted.Verifier.Zero()
+		}
+		delete(m.pending, oldestKey)
+	}
 	m.pending[flow.State] = flow
 }
 
@@ -159,19 +211,27 @@ func (m *OAuthManager) TakePending(state string) (PendingOAuth, bool) {
 	now := nowUnix()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var matchedKey string
+	var matchedFlow PendingOAuth
+	found := false
 	for k, v := range m.pending {
 		if v.ExpiresAt <= now {
 			if v.Verifier != nil {
 				v.Verifier.Zero()
 			}
 			delete(m.pending, k)
+			continue
+		}
+		if constantTimeEqualStr(k, state) {
+			matchedKey = k
+			matchedFlow = v
+			found = true
 		}
 	}
-	flow, ok := m.pending[state]
-	if ok {
-		delete(m.pending, state)
+	if found {
+		delete(m.pending, matchedKey)
 	}
-	return flow, ok
+	return matchedFlow, found
 }
 
 // CreateConnectLink mints a 30-minute one-time browser connection link.
@@ -195,6 +255,22 @@ func (m *OAuthManager) CreateConnectLink(kind ConnectKind, requestedBy, note str
 		if v.ExpiresAt <= now || v.Used {
 			delete(m.links, k)
 		}
+	}
+	for len(m.links) >= maxConnectLinks {
+		var oldestKey string
+		var oldestCreated uint64
+		first := true
+		for k, v := range m.links {
+			if first || v.CreatedAt < oldestCreated || (v.CreatedAt == oldestCreated && k < oldestKey) {
+				oldestKey = k
+				oldestCreated = v.CreatedAt
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(m.links, oldestKey)
 	}
 	m.links[link.ID] = link
 	return link
@@ -325,6 +401,13 @@ func refreshTokenBundle(
 	old OAuthTokenBundle,
 	refreshTok string,
 ) (OAuthTokenBundle, error) {
+	if spec != nil && spec.TokenURL != "" && old.TokenURL == spec.TokenURL {
+		if _, err := CheckedURL(old.TokenURL); err != nil {
+			return OAuthTokenBundle{}, fmt.Errorf("invalid OAuth token endpoint: %w", err)
+		}
+	} else if err := validateOAuthURL(old.TokenURL, true); err != nil {
+		return OAuthTokenBundle{}, fmt.Errorf("invalid OAuth token endpoint: %w", err)
+	}
 	pairs := [][2]string{
 		{"grant_type", "refresh_token"},
 		{"refresh_token", refreshTok},
@@ -363,16 +446,26 @@ func refreshTokenBundle(
 // metadata and RFC 8414 authorization-server metadata, honoring spec overrides.
 func DiscoverOAuth(ctx context.Context, httpClient *http.Client, serverURL string, spec *OAuthSpec) (DiscoveredOAuth, error) {
 	if spec != nil && spec.AuthorizeURL != "" && spec.TokenURL != "" {
+		if _, err := CheckedURL(spec.AuthorizeURL); err != nil {
+			return DiscoveredOAuth{}, fmt.Errorf("invalid OAuth authorize_url: %w", err)
+		}
+		if _, err := CheckedURL(spec.TokenURL); err != nil {
+			return DiscoveredOAuth{}, fmt.Errorf("invalid OAuth token_url: %w", err)
+		}
 		return DiscoveredOAuth{
 			AuthorizeURL: spec.AuthorizeURL,
 			TokenURL:     spec.TokenURL,
 			Scopes:       append([]string(nil), spec.Scopes...),
 		}, nil
 	}
+	if _, err := CheckedURL(serverURL); err != nil {
+		return DiscoveredOAuth{}, fmt.Errorf("invalid server URL: %w", err)
+	}
 	origin, ok := urlOrigin(serverURL)
 	if !ok {
 		return DiscoveredOAuth{}, errors.New("server URL has no valid origin")
 	}
+	allowLoopback := isLoopbackURL(serverURL)
 	issuer := origin
 	var scopes []string
 	if spec != nil {
@@ -383,13 +476,19 @@ func DiscoverOAuth(ctx context.Context, httpClient *http.Client, serverURL strin
 	prmURL := origin + "/.well-known/oauth-protected-resource"
 	if prmReq, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, prmURL, nil); reqErr == nil {
 		if prmResp, doErr := httpClient.Do(prmReq); doErr == nil {
+			var invalidAS error
 			if prmResp.StatusCode >= 200 && prmResp.StatusCode < 300 {
 				if prmBody, rErr := io.ReadAll(io.LimitReader(prmResp.Body, maxOAuthResponseBytes)); rErr == nil {
 					var prm map[string]any
 					if json.Unmarshal(prmBody, &prm) == nil && prm != nil {
 						if authServers, okArr := prm["authorization_servers"].([]any); okArr && len(authServers) > 0 {
 							if firstAS, okStr := authServers[0].(string); okStr && firstAS != "" {
-								issuer = strings.TrimRight(firstAS, "/")
+								trimmedAS := strings.TrimRight(firstAS, "/")
+								if err := validateOAuthURL(trimmedAS, allowLoopback); err != nil {
+									invalidAS = fmt.Errorf("oauth discovery returned disallowed authorization_server: %w", err)
+								} else {
+									issuer = trimmedAS
+								}
 							}
 						}
 						if len(scopes) == 0 {
@@ -408,11 +507,17 @@ func DiscoverOAuth(ctx context.Context, httpClient *http.Client, serverURL strin
 				}
 			}
 			ignoreErr(prmResp.Body.Close())
+			if invalidAS != nil {
+				return DiscoveredOAuth{}, invalidAS
+			}
 		}
 	}
 
 	// RFC 8414 authorization server metadata.
 	metaURL := issuer + "/.well-known/oauth-authorization-server"
+	if err := validateOAuthURL(metaURL, allowLoopback); err != nil {
+		return DiscoveredOAuth{}, fmt.Errorf("oauth discovery metadata URL is disallowed: %w", err)
+	}
 	metaReq, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
 	if err != nil {
 		return DiscoveredOAuth{}, fmt.Errorf("couldn't reach OAuth discovery (%s): %w", metaURL, err)
@@ -436,8 +541,14 @@ func DiscoverOAuth(ctx context.Context, httpClient *http.Client, serverURL strin
 
 	var authorizeURL string
 	if spec != nil && spec.AuthorizeURL != "" {
+		if _, cErr := CheckedURL(spec.AuthorizeURL); cErr != nil {
+			return DiscoveredOAuth{}, fmt.Errorf("invalid OAuth authorize_url: %w", cErr)
+		}
 		authorizeURL = spec.AuthorizeURL
 	} else if s, okStr := meta["authorization_endpoint"].(string); okStr {
+		if vErr := validateOAuthURL(s, allowLoopback); vErr != nil {
+			return DiscoveredOAuth{}, fmt.Errorf("oauth discovery returned disallowed authorization_endpoint: %w", vErr)
+		}
 		authorizeURL = s
 	}
 	if authorizeURL == "" {
@@ -446,8 +557,14 @@ func DiscoverOAuth(ctx context.Context, httpClient *http.Client, serverURL strin
 
 	var tokenURL string
 	if spec != nil && spec.TokenURL != "" {
+		if _, cErr := CheckedURL(spec.TokenURL); cErr != nil {
+			return DiscoveredOAuth{}, fmt.Errorf("invalid OAuth token_url: %w", cErr)
+		}
 		tokenURL = spec.TokenURL
 	} else if s, okStr := meta["token_endpoint"].(string); okStr {
+		if vErr := validateOAuthURL(s, allowLoopback); vErr != nil {
+			return DiscoveredOAuth{}, fmt.Errorf("oauth discovery returned disallowed token_endpoint: %w", vErr)
+		}
 		tokenURL = s
 	}
 	if tokenURL == "" {
@@ -457,6 +574,10 @@ func DiscoverOAuth(ctx context.Context, httpClient *http.Client, serverURL strin
 	regURL, okReg := meta["registration_endpoint"].(string)
 	if !okReg {
 		regURL = ""
+	} else if regURL != "" {
+		if vErr := validateOAuthURL(regURL, allowLoopback); vErr != nil {
+			return DiscoveredOAuth{}, fmt.Errorf("oauth discovery returned disallowed registration_endpoint: %w", vErr)
+		}
 	}
 	return DiscoveredOAuth{
 		AuthorizeURL:    authorizeURL,
@@ -468,6 +589,12 @@ func DiscoverOAuth(ctx context.Context, httpClient *http.Client, serverURL strin
 
 // RegisterDynamicClient performs RFC 7591 dynamic public PKCE client registration.
 func RegisterDynamicClient(ctx context.Context, httpClient *http.Client, registrationURL, redirectURI string) (string, error) {
+	if err := validateOAuthURL(registrationURL, true); err != nil {
+		return "", fmt.Errorf("invalid OAuth registration endpoint: %w", err)
+	}
+	if _, err := CheckedURL(redirectURI); err != nil {
+		return "", fmt.Errorf("invalid OAuth redirect_uri: %w", err)
+	}
 	payload, err := json.Marshal(map[string]any{
 		"client_name":                "Mixtape Hub",
 		"redirect_uris":              []string{redirectURI},
@@ -514,6 +641,12 @@ func ExchangeCode(
 	pending PendingOAuth,
 	code string,
 ) (OAuthTokenBundle, error) {
+	if err := validateOAuthURL(pending.TokenURL, true); err != nil {
+		return OAuthTokenBundle{}, fmt.Errorf("invalid OAuth token endpoint: %w", err)
+	}
+	if _, err := CheckedURL(pending.RedirectURI); err != nil {
+		return OAuthTokenBundle{}, fmt.Errorf("invalid OAuth redirect_uri: %w", err)
+	}
 	var verifier string
 	if pending.Verifier != nil {
 		verifier = string(pending.Verifier.Bytes())
@@ -598,6 +731,40 @@ func parseTokenResponse(v map[string]any, tokenURL, clientID, fallbackRefresh st
 		TokenURL:     tokenURL,
 		ClientID:     clientID,
 	}, nil
+}
+
+func isLoopbackURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	return host == "127.0.0.1" || host == "::1"
+}
+
+func validateOAuthURL(rawURL string, allowLoopback bool) error {
+	if _, err := CheckedURL(rawURL); err != nil {
+		return err
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return errors.New("invalid OAuth URL")
+	}
+	host := u.Hostname()
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if IsInwardIP(ip) {
+			if allowLoopback && (host == "127.0.0.1" || host == "::1") {
+				return nil
+			}
+			return ErrInwardHost
+		}
+		return nil
+	}
+	low := strings.ToLower(host)
+	if !allowLoopback && (low == "localhost" || strings.HasSuffix(low, ".localhost")) {
+		return ErrInwardHost
+	}
+	return nil
 }
 
 func urlOrigin(rawURL string) (string, bool) {

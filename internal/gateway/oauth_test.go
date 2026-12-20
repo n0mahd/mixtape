@@ -3,10 +3,14 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -259,5 +263,278 @@ func TestOAuthDiscoveryRegistrationExchangeAndRefreshEndToEnd(t *testing.T) {
 	}
 	if refreshCount.Load() != 1 {
 		t.Fatalf("expected still 1 refresh call, got %d", refreshCount.Load())
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func jsonResponse(status int, v any) *http.Response {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(b)),
+	}
+}
+
+func TestDiscoverOAuthRejectsMaliciousURLs(t *testing.T) {
+	ctx := context.Background()
+	serverURL := "https://mcp.example.com/mcp"
+
+	t.Run("disallowed authorization_servers rejected before dial", func(t *testing.T) {
+		badASList := []string{
+			"http://169.254.169.254",
+			"https://169.254.169.254",
+			"http://127.0.0.1:8080",
+			"https://127.0.0.1:8080",
+			"http://10.0.0.1",
+			"https://10.0.0.1",
+			"https://100.64.0.1",
+			"http://auth.example.com",
+			"javascript:alert(1)",
+		}
+		for _, badAS := range badASList {
+			var dialed []string
+			client := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					dialed = append(dialed, r.URL.String())
+					if r.URL.String() == "https://mcp.example.com/.well-known/oauth-protected-resource" {
+						return jsonResponse(http.StatusOK, map[string]any{
+							"authorization_servers": []string{badAS},
+						}), nil
+					}
+					return nil, fmt.Errorf("unexpected outbound dial to %s", r.URL.String())
+				}),
+			}
+			_, err := DiscoverOAuth(ctx, client, serverURL, nil)
+			if err == nil {
+				t.Fatalf("expected error for authorization_servers=%q, got nil", badAS)
+			}
+			if len(dialed) != 1 {
+				t.Fatalf("authorization_servers=%q triggered unexpected extra dials: %v", badAS, dialed)
+			}
+		}
+	})
+
+	t.Run("disallowed discovered endpoints rejected", func(t *testing.T) {
+		cases := []struct {
+			name string
+			meta map[string]any
+		}{
+			{
+				name: "javascript authorization_endpoint",
+				meta: map[string]any{ // #nosec G101 -- synthetic OAuth discovery metadata URLs
+					"authorization_endpoint": "javascript:alert(1)",
+					"token_endpoint":         "https://auth.example.com/token",
+				},
+			},
+			{
+				name: "cleartext http token_endpoint",
+				meta: map[string]any{ // #nosec G101 -- synthetic OAuth discovery metadata URLs
+					"authorization_endpoint": "https://auth.example.com/authorize",
+					"token_endpoint":         "http://auth.example.com/token",
+				},
+			},
+			{
+				name: "metadata IP token_endpoint",
+				meta: map[string]any{ // #nosec G101 -- synthetic OAuth discovery metadata URLs
+					"authorization_endpoint": "https://auth.example.com/authorize",
+					"token_endpoint":         "http://169.254.169.254/latest/meta-data/",
+				},
+			},
+			{
+				name: "https metadata IP token_endpoint",
+				meta: map[string]any{ // #nosec G101 -- synthetic OAuth discovery metadata URLs
+					"authorization_endpoint": "https://auth.example.com/authorize",
+					"token_endpoint":         "https://169.254.169.254/latest/meta-data/",
+				},
+			},
+			{
+				name: "loopback token_endpoint from non-loopback server",
+				meta: map[string]any{ // #nosec G101 -- synthetic OAuth discovery metadata URLs
+					"authorization_endpoint": "https://auth.example.com/authorize",
+					"token_endpoint":         "http://127.0.0.1:9999/token",
+				},
+			},
+			{
+				name: "rfc1918 registration_endpoint",
+				meta: map[string]any{ // #nosec G101 -- synthetic OAuth discovery metadata URLs
+					"authorization_endpoint": "https://auth.example.com/authorize",
+					"token_endpoint":         "https://auth.example.com/token",
+					"registration_endpoint":  "http://10.0.0.1/register",
+				},
+			},
+			{
+				name: "https rfc1918 registration_endpoint",
+				meta: map[string]any{ // #nosec G101 -- synthetic OAuth discovery metadata URLs
+					"authorization_endpoint": "https://auth.example.com/authorize",
+					"token_endpoint":         "https://auth.example.com/token",
+					"registration_endpoint":  "https://10.0.0.1/register",
+				},
+			},
+		}
+		for _, tc := range cases {
+			client := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/.well-known/oauth-protected-resource":
+						return jsonResponse(http.StatusNotFound, map[string]any{}), nil
+					case "/.well-known/oauth-authorization-server":
+						return jsonResponse(http.StatusOK, tc.meta), nil
+					default:
+						return nil, fmt.Errorf("unexpected dial: %s", r.URL.String())
+					}
+				}),
+			}
+			if _, err := DiscoverOAuth(ctx, client, serverURL, nil); err == nil {
+				t.Fatalf("%s: expected error, got nil", tc.name)
+			}
+		}
+	})
+
+	t.Run("RegisterDynamicClient and ExchangeCode reject bad URLs before dial", func(t *testing.T) {
+		var dialCount atomic.Int32
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				dialCount.Add(1)
+				return nil, fmt.Errorf("should not dial %s", r.URL.String())
+			}),
+		}
+		for _, badURL := range []string{
+			"http://169.254.169.254/register",
+			"https://169.254.169.254/register",
+			"http://10.0.0.1/register",
+			"https://10.0.0.1/register",
+			"http://auth.example.com/register",
+			"javascript:alert(1)",
+		} {
+			if _, err := RegisterDynamicClient(ctx, client, badURL, "https://hub.example/cb"); err == nil {
+				t.Fatalf("RegisterDynamicClient(%q): expected error", badURL)
+			}
+			if _, err := ExchangeCode(ctx, client, nil, PendingOAuth{
+				TokenURL:    badURL,
+				RedirectURI: "https://hub.example/cb",
+				ClientID:    "cid",
+			}, "code"); err == nil {
+				t.Fatalf("ExchangeCode(TokenURL=%q): expected error", badURL)
+			}
+		}
+		if _, err := ExchangeCode(ctx, client, nil, PendingOAuth{ // #nosec G101 -- synthetic test URL
+			TokenURL:    "https://auth.example.com/token",
+			RedirectURI: "javascript:alert(1)",
+			ClientID:    "cid",
+		}, "code"); err == nil {
+			t.Fatalf("ExchangeCode(bad RedirectURI): expected error")
+		}
+		if dialCount.Load() != 0 {
+			t.Fatalf("expected 0 outbound dials for rejected URLs, got %d", dialCount.Load())
+		}
+	})
+}
+
+func TestOAuthSecretsFormattingAndMarshaling(t *testing.T) {
+	refresh := "rt_super_secret_refresh_999"
+	bundle := OAuthTokenBundle{ // #nosec G101 -- synthetic test tokens
+		AccessToken:  "at_super_secret_access_111",
+		RefreshToken: &refresh,
+		TokenURL:     "https://auth.example.com/token",
+		ClientID:     "cid",
+	}
+	for _, s := range []string{
+		fmt.Sprintf("%v", bundle),
+		fmt.Sprintf("%#v", bundle),
+		fmt.Sprintf("%v", &bundle),
+		fmt.Sprintf("%#v", &bundle),
+	} {
+		if strings.Contains(s, bundle.AccessToken) || strings.Contains(s, refresh) {
+			t.Fatalf("OAuthTokenBundle formatting leaked token: %s", s)
+		}
+	}
+
+	// Verify OAuthTokenBundle JSON persistence into keystore still works.
+	ks, err := keystore.OpenOrInit(t.TempDir())
+	if err != nil {
+		t.Fatalf("keystore.OpenOrInit: %v", err)
+	}
+	if saveErr := SaveTokenBundle(ks, "oauth.fmt", bundle); saveErr != nil {
+		t.Fatalf("SaveTokenBundle: %v", saveErr)
+	}
+	loaded, err := loadTokenBundle(ks, "oauth.fmt")
+	if err != nil || loaded.AccessToken != bundle.AccessToken {
+		t.Fatalf("loadTokenBundle round-trip failed: err=%v loaded=%v", err, loaded)
+	}
+
+	verifier := crypto.NewSecretBytes([]byte("pkce_super_secret_verifier_value_1234567890"))
+	defer verifier.Zero()
+	pending := PendingOAuth{ // #nosec G101 -- synthetic test PKCE state
+		State:       "oau_state_secret",
+		Server:      "demo",
+		TokenKey:    "oauth.demo",
+		Verifier:    verifier,
+		TokenURL:    "https://auth.example.com/token",
+		ClientID:    "cid",
+		RedirectURI: "https://hub.example/cb",
+		ExpiresAt:   nowUnix() + 60,
+	}
+	for _, s := range []string{
+		fmt.Sprintf("%v", pending),
+		fmt.Sprintf("%#v", pending),
+		fmt.Sprintf("%v", &pending),
+		fmt.Sprintf("%#v", &pending),
+	} {
+		if strings.Contains(s, "pkce_super_secret_verifier") || strings.Contains(s, "oau_state_secret") {
+			t.Fatalf("PendingOAuth formatting leaked secret/state: %s", s)
+		}
+	}
+	if _, err := json.Marshal(pending); !errors.Is(err, crypto.ErrSecretSerialization) {
+		t.Fatalf("json.Marshal(PendingOAuth) err = %v, want ErrSecretSerialization", err)
+	}
+	if _, err := pending.MarshalText(); !errors.Is(err, crypto.ErrSecretSerialization) {
+		t.Fatalf("PendingOAuth.MarshalText() err = %v, want ErrSecretSerialization", err)
+	}
+}
+
+func TestOAuthManagerCapsPendingAndLinks(t *testing.T) {
+	mgr := NewOAuthManager()
+	now := nowUnix()
+
+	firstVerifier := crypto.NewSecretBytes([]byte("first_verifier_secret_value_123456789012345"))
+	mgr.SavePending(PendingOAuth{
+		State:     "oau_oldest",
+		Server:    "demo",
+		Verifier:  firstVerifier,
+		ExpiresAt: now + 10,
+	})
+	for i := range maxPendingOAuth {
+		v := crypto.NewSecretBytes([]byte(fmt.Sprintf("verifier_%03d_secret_value_123456789012345", i)))
+		mgr.SavePending(PendingOAuth{
+			State:     fmt.Sprintf("oau_%03d", i),
+			Server:    "demo",
+			Verifier:  v,
+			ExpiresAt: now + 100 + uint64(i), // #nosec G115 -- loop index is non-negative and bounded by 256
+		})
+	}
+	if len(mgr.pending) != maxPendingOAuth {
+		t.Fatalf("expected pending capped at %d, got %d", maxPendingOAuth, len(mgr.pending))
+	}
+	if _, ok := mgr.TakePending("oau_oldest"); ok {
+		t.Fatalf("expected oldest pending entry to be evicted")
+	}
+	if firstVerifier.Len() != 0 {
+		t.Fatalf("expected evicted verifier to be zeroed")
+	}
+
+	for range maxConnectLinks + 10 {
+		mgr.CreateConnectLink(ConnectKind{Kind: ConnectKindSecret, KeyName: "k"}, "laptop", "note")
+	}
+	if len(mgr.links) != maxConnectLinks {
+		t.Fatalf("expected links capped at %d, got %d", maxConnectLinks, len(mgr.links))
 	}
 }

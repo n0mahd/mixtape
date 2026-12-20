@@ -5,6 +5,8 @@ package gateway
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -93,5 +95,41 @@ func TestMaskSetScrubErrorTextUsesCoreSecretDetector(t *testing.T) {
 	}
 	if strings.Contains(out, ghToken) {
 		t.Fatalf("heuristic secret leaked: %s", out)
+	}
+}
+
+func TestMaskSetValueAndPointerFormattingAndMarshaling(t *testing.T) {
+	raw := "sk_live_value_and_pointer_secret_42"
+	sec := crypto.NewSecretBytes([]byte(raw))
+	defer sec.Zero()
+
+	mask := NewMaskSet([]*crypto.SecretBytes{sec})
+	defer mask.Zero()
+
+	var nilMask *MaskSet
+	for _, s := range []string{
+		fmt.Sprintf("%v", mask),
+		fmt.Sprintf("%#v", mask),
+		fmt.Sprintf("%v", *mask),
+		fmt.Sprintf("%#v", *mask),
+		fmt.Sprintf("%v", nilMask),
+		fmt.Sprintf("%#v", nilMask),
+	} {
+		if strings.Contains(s, raw) || strings.Contains(s, "sk_live_") {
+			t.Fatalf("MaskSet formatting leaked secret: %s", s)
+		}
+	}
+
+	if _, err := json.Marshal(mask); !errors.Is(err, crypto.ErrSecretSerialization) {
+		t.Fatalf("json.Marshal(*MaskSet) err = %v, want ErrSecretSerialization", err)
+	}
+	if _, err := json.Marshal(*mask); !errors.Is(err, crypto.ErrSecretSerialization) {
+		t.Fatalf("json.Marshal(MaskSet) err = %v, want ErrSecretSerialization", err)
+	}
+	if _, err := mask.MarshalText(); !errors.Is(err, crypto.ErrSecretSerialization) {
+		t.Fatalf("(*MaskSet).MarshalText() err = %v, want ErrSecretSerialization", err)
+	}
+	if _, err := (*mask).MarshalText(); !errors.Is(err, crypto.ErrSecretSerialization) {
+		t.Fatalf("MaskSet.MarshalText() err = %v, want ErrSecretSerialization", err)
 	}
 }

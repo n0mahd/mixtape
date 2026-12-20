@@ -762,6 +762,9 @@ func runSandboxedChild(
 		return
 	}
 
+	childCtx, childCancel := context.WithCancel(ctx)
+	defer childCancel()
+
 	lineCh := make(chan lineEvent, 16)
 	readerDone := make(chan struct{})
 	go func() {
@@ -772,26 +775,27 @@ func runSandboxedChild(
 			if errors.Is(rErr, io.EOF) {
 				select {
 				case lineCh <- lineEvent{eof: true}:
-				case <-ctx.Done():
+				case <-childCtx.Done():
 				}
 				return
 			}
 			if rErr != nil {
 				select {
 				case lineCh <- lineEvent{err: rErr}:
-				case <-ctx.Done():
+				case <-childCtx.Done():
 				}
 				return
 			}
 			select {
 			case lineCh <- lineEvent{data: data, tooLong: tooLong}:
-			case <-ctx.Done():
+			case <-childCtx.Done():
 				return
 			}
 		}
 	}()
 
 	cleanup := func(pending *pendingTable) {
+		childCancel()
 		closeIgnoreErr(stdin)
 		if cmd.Process != nil {
 			ignoreErr(cmd.Process.Kill())

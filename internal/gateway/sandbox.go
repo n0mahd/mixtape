@@ -146,21 +146,43 @@ func DetectIsolation(chosen string) Isolation {
 	return Isolation{Kind: IsolationMissing}
 }
 
-// rootsAlone reports whether p and every canonicalized ancestor component up to /
-// are owned by root (uid 0) and not group- or world-writable (mode & 0o022 == 0).
-func rootsAlone(p string) bool {
-	realPath, err := filepath.EvalSymlinks(p)
+// rootsAlone verifies that p, every symlink/directory ancestor along p, and
+// every component of its canonicalized realPath up to / are owned by root
+// (uid 0) and not group- or world-writable (mode & 0o022 == 0). It returns the
+// canonical realPath to eliminate symlink swap TOCTOU.
+func rootsAlone(p string) (string, bool) {
+	absInput, err := filepath.Abs(p)
 	if err != nil {
-		return false
+		return "", false
 	}
-	absPath, err := filepath.Abs(realPath)
+	if !ancestorsRootOwned(filepath.Clean(absInput), true) {
+		return "", false
+	}
+	realPath, err := filepath.EvalSymlinks(absInput)
 	if err != nil {
-		return false
+		return "", false
 	}
-	cur := filepath.Clean(absPath)
+	absReal, err := filepath.Abs(realPath)
+	if err != nil {
+		return "", false
+	}
+	absReal = filepath.Clean(absReal)
+	// #nosec G703 -- absReal is canonicalized and checked for root ownership below.
+	fi, statErr := os.Lstat(absReal)
+	if statErr != nil || !fi.Mode().IsRegular() {
+		return "", false
+	}
+	if !ancestorsRootOwned(absReal, false) {
+		return "", false
+	}
+	return absReal, true
+}
+
+func ancestorsRootOwned(cleanAbs string, allowSymlink bool) bool {
+	cur := cleanAbs
 	for {
-		// #nosec G703 -- cur walks canonicalized ancestors of bwrap path to verify root-only ownership.
-		fi, statErr := os.Stat(cur)
+		// #nosec G703 -- cur walks ancestors of bwrap path to verify root-only ownership.
+		fi, statErr := os.Lstat(cur)
 		if statErr != nil {
 			return false
 		}
@@ -168,7 +190,14 @@ func rootsAlone(p string) bool {
 		if !ok {
 			return false
 		}
-		if st.Uid != 0 || (st.Mode&0o022) != 0 {
+		if st.Uid != 0 {
+			return false
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if !allowSymlink {
+				return false
+			}
+		} else if (st.Mode & 0o022) != 0 {
 			return false
 		}
 		if cur == "/" {
@@ -183,15 +212,17 @@ func rootsAlone(p string) bool {
 }
 
 // CheckIsolation verifies that bwrapPath is a regular file owned exclusively by
-// root on every canonicalized ancestor and can launch a trial sandbox with all
-// required namespaces.
+// root on every ancestor (both input and canonicalized) and can launch a trial
+// sandbox with all required namespaces. The canonical realPath is executed and
+// stored in Isolation.Path.
 func CheckIsolation(bwrapPath string) Isolation {
 	// #nosec G703 -- bwrapPath is probed from trusted system paths or explicit MIXTAPE_HUB_BWRAP config and verified root-owned below.
 	fi, err := os.Stat(bwrapPath)
 	if err != nil || !fi.Mode().IsRegular() {
 		return Isolation{Kind: IsolationMissing}
 	}
-	if !rootsAlone(bwrapPath) {
+	realPath, ok := rootsAlone(bwrapPath)
+	if !ok {
 		return Isolation{
 			Kind:   IsolationBroken,
 			Reason: fmt.Sprintf("%s isn't root's alone (it, or a folder above it, can be changed by another user)", bwrapPath),
@@ -212,14 +243,14 @@ func CheckIsolation(bwrapPath string) Isolation {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	// #nosec G204,G702 -- bwrapPath is verified root-owned on every canonicalized ancestor above.
-	cmd := exec.CommandContext(ctx, bwrapPath, args...)
+	// #nosec G204,G702 -- realPath is canonicalized and verified root-owned on every ancestor above.
+	cmd := exec.CommandContext(ctx, realPath, args...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
 	if runErr == nil {
-		return Isolation{Kind: IsolationBwrap, Path: bwrapPath}
+		return Isolation{Kind: IsolationBwrap, Path: realPath}
 	}
 	if strings.TrimSpace(stderr.String()) != "" {
 		return Isolation{
@@ -236,7 +267,7 @@ func CheckIsolation(bwrapPath string) Isolation {
 	}
 	return Isolation{
 		Kind:   IsolationBroken,
-		Reason: fmt.Sprintf("can't run %s: %v", bwrapPath, runErr),
+		Reason: fmt.Sprintf("can't run %s: %v", realPath, runErr),
 	}
 }
 

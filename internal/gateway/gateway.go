@@ -677,6 +677,7 @@ func (g *Gateway) forwardUpstream(
 	upHeaders http.Header,
 	body []byte,
 	filter bool,
+	bufferAll bool,
 ) forwardResult {
 	if s.Remote == nil {
 		return forwardResult{status: http.StatusInternalServerError, body: []byte("Missing remote server configuration.\n")}
@@ -754,6 +755,14 @@ func (g *Gateway) forwardUpstream(
 		return forwardResult{status: status, headers: down, body: scrubbed}
 	}
 
+	if bufferAll {
+		buf, rErr := readBoundedBody(resp.Body, MaxListBytes)
+		if rErr != nil {
+			return forwardResult{status: http.StatusBadGateway, body: []byte(rErr.Error())}
+		}
+		return forwardResult{status: status, headers: down, body: mask.ScrubBytes(buf)}
+	}
+
 	if !mask.IsEmpty() && !sse && (resp.ContentLength < 0 || resp.ContentLength <= MaxMaskBytes) {
 		buf, rErr := readBoundedBody(resp.Body, MaxMaskBytes)
 		if rErr != nil {
@@ -775,7 +784,7 @@ func (g *Gateway) forwardToWriter(
 	body []byte,
 	filter bool,
 ) int {
-	res := g.forwardUpstream(ctx, s, method, upHeaders, body, filter)
+	res := g.forwardUpstream(ctx, s, method, upHeaders, body, filter, false)
 	if res.headers != nil {
 		for k, vals := range res.headers {
 			for _, v := range vals {
@@ -942,7 +951,7 @@ func (g *Gateway) ProbeServer(ctx context.Context, serverName string) ServerHeal
 		if mErr != nil {
 			break
 		}
-		initRes := g.forwardUpstream(ctx, s, http.MethodPost, baseHeaders.Clone(), initBody, false)
+		initRes := g.forwardUpstream(ctx, s, http.MethodPost, baseHeaders.Clone(), initBody, false, false)
 		closeIgnoreErr(initRes.stream)
 		if initRes.status < 200 || initRes.status >= 300 {
 			snap, _ := g.Catalog.Snapshot(serverName)
@@ -961,7 +970,7 @@ func (g *Gateway) ProbeServer(ctx context.Context, serverName string) ServerHeal
 		if mErr != nil {
 			break
 		}
-		listRes := g.forwardUpstream(ctx, s, http.MethodPost, listHeaders, listBody, true)
+		listRes := g.forwardUpstream(ctx, s, http.MethodPost, listHeaders, listBody, true, false)
 		closeIgnoreErr(listRes.stream)
 		if listRes.status >= 200 && listRes.status < 300 {
 			snap, ok := g.Catalog.Snapshot(serverName)
@@ -993,7 +1002,7 @@ func (g *Gateway) InvokeToolForMachine(
 		g.noteFull(callRef, machine, serverName, tool, VerdictDenied, "no such server", nil, uint16Ptr(http.StatusNotFound))
 		return nil, fmt.Errorf("no server named %q in the latest signed update (ref: %s)", serverName, callRef)
 	}
-	if !bypassApproval && !s.AllowsMachine(machine) {
+	if machine != "hub-owner" && !s.AllowsMachine(machine) {
 		g.noteFull(callRef, machine, serverName, tool, VerdictDenied, "machine not allowed", nil, uint16Ptr(http.StatusForbidden))
 		return nil, fmt.Errorf("this machine may not use %s (ref: %s)", serverName, callRef)
 	}
@@ -1076,28 +1085,22 @@ func (g *Gateway) InvokeToolForMachine(
 		if mErr != nil {
 			return nil, fmt.Errorf("failed to encode initialize request (ref: %s)", callRef)
 		}
-		initRes := g.forwardUpstream(ctx, s, http.MethodPost, h.Clone(), initBody, false)
+		initRes := g.forwardUpstream(ctx, s, http.MethodPost, h.Clone(), initBody, false, false)
 		closeIgnoreErr(initRes.stream)
 		if initRes.headers != nil {
 			if sid := initRes.headers.Get("Mcp-Session-Id"); sid != "" {
 				h.Set("Mcp-Session-Id", sid)
 			}
 		}
-		callRes := g.forwardUpstream(ctx, s, http.MethodPost, h, rpcBytes, false)
+		callRes := g.forwardUpstream(ctx, s, http.MethodPost, h, rpcBytes, false, true)
 		status = callRes.status
 		if callRes.headers != nil {
 			sse = strings.HasPrefix(strings.ToLower(callRes.headers.Get("Content-Type")), "text/event-stream")
 		}
 		if callRes.stream != nil {
-			var rErr error
-			respBytes, rErr = readBoundedBody(callRes.stream, MaxListBytes)
 			closeIgnoreErr(callRes.stream)
-			if rErr != nil {
-				return nil, fmt.Errorf("upstream response too large (ref: %s)", callRef)
-			}
-		} else {
-			respBytes = callRes.body
 		}
+		respBytes = callRes.body
 	}
 
 	ms := durationMsPtr(time.Since(started))

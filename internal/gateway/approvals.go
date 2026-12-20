@@ -199,6 +199,7 @@ func (s *ApprovalStore) Decide(id string, approve bool) (PendingApproval, error)
 // originating machine so each approval can be executed at most once.
 func (s *ApprovalStore) ConsumeForMachine(id, machine string) (PendingApproval, error) {
 	now := nowUnix()
+	machine = CleanText(machine, 64)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	item, ok := s.items[id]

@@ -1175,3 +1175,46 @@ func TestRealBwrapSymlinkedHomeHidesKeystore(t *testing.T) {
 		t.Fatalf("command binary %s should be visible: %+v", probes[3], one)
 	}
 }
+
+func TestCheckIsolationSymlinkTOCTOU(t *testing.T) {
+	// 1. A symlink in a user-writable directory pointing to a root-owned binary
+	// must fail closed so MIXTAPE_HUB_BWRAP cannot be swapped via symlink TOCTOU.
+	target := "/usr/bin/bwrap"
+	if _, err := os.Stat(target); err != nil {
+		target = "/usr/bin/true"
+	}
+	userLink := filepath.Join(t.TempDir(), "bwrap-link")
+	if err := os.Symlink(target, userLink); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if realPath, ok := rootsAlone(userLink); ok {
+		t.Fatalf("rootsAlone(%s) unexpectedly succeeded with %q", userLink, realPath)
+	}
+	iso := CheckIsolation(userLink)
+	if iso.Kind != IsolationBroken {
+		t.Fatalf("expected IsolationBroken for user-writable symlink, got %+v", iso)
+	}
+
+	// 2. When /bin/bwrap exists and resolves to a different canonical realPath
+	// (e.g. /bin -> usr/bin on merged-usr Linux), CheckIsolation must store and
+	// execute the canonical realPath, never the uncanonicalized symlink path.
+	if _, err := os.Stat("/bin/bwrap"); err == nil {
+		wantReal, err := filepath.EvalSymlinks("/bin/bwrap")
+		if err != nil {
+			t.Fatalf("EvalSymlinks(/bin/bwrap): %v", err)
+		}
+		gotReal, ok := rootsAlone("/bin/bwrap")
+		if !ok {
+			t.Fatalf("expected rootsAlone(/bin/bwrap) to succeed")
+		}
+		if gotReal != wantReal {
+			t.Fatalf("rootsAlone(/bin/bwrap) = %q, want canonical %q", gotReal, wantReal)
+		}
+		if runtime.GOOS == "linux" {
+			checked := CheckIsolation("/bin/bwrap")
+			if checked.Kind == IsolationBwrap && checked.Path != wantReal {
+				t.Fatalf("CheckIsolation(/bin/bwrap).Path = %q, want canonical %q", checked.Path, wantReal)
+			}
+		}
+	}
+}

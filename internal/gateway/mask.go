@@ -74,16 +74,25 @@ func NewMaskSet(secrets []*crypto.SecretBytes) *MaskSet {
 }
 
 // String formats MaskSet without exposing any secret needles.
-func (m *MaskSet) String() string {
-	if m == nil {
-		return "MaskSet(0 needles)"
-	}
+func (m MaskSet) String() string {
 	return fmt.Sprintf("MaskSet(%d needles)", len(m.needles))
 }
 
 // GoString formats MaskSet safely for %#v without exposing any secret needles.
-func (m *MaskSet) GoString() string {
+func (m MaskSet) GoString() string {
 	return m.String()
+}
+
+// MarshalJSON always returns crypto.ErrSecretSerialization so secret needles
+// can never be accidentally serialized to JSON.
+func (m MaskSet) MarshalJSON() ([]byte, error) {
+	return nil, crypto.ErrSecretSerialization
+}
+
+// MarshalText always returns crypto.ErrSecretSerialization so secret needles
+// can never be accidentally serialized as text.
+func (m MaskSet) MarshalText() ([]byte, error) {
+	return nil, crypto.ErrSecretSerialization
 }
 
 // IsEmpty reports whether the MaskSet holds no needles.

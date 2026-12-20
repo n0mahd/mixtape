@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -455,4 +456,81 @@ func TestHubRunServerWaitsForMissingKeyAndRespectsGuard(t *testing.T) {
 	if h2.starts() != 0 {
 		t.Fatalf("guard-refused server must never start")
 	}
+}
+
+func TestRunSandboxedChildNoDeadlockOnEarlyExitFlood(t *testing.T) {
+	t.Run("startup flood and early exit", func(t *testing.T) {
+		ctx := context.Background()
+		// Blasts 64 invalid lines (> lineCh buffer of 16) and exits immediately,
+		// triggering a write or handshake error while stdout fills lineCh.
+		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `i=0; while [ "$i" -lt 64 ]; do echo "junk-$i"; i=$((i+1)); done; exit 1`)
+		calls := make(chan stdioCall, 1)
+		initW := newInitWatch()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runSandboxedChild(ctx, cmd, calls, initW)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("runSandboxedChild deadlocked when child flooded stdout and exited early")
+		}
+	})
+
+	t.Run("mid-call flood and early exit drains pending call", func(t *testing.T) {
+		ctx := context.Background()
+		script := `
+read line
+echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"flood","version":"1"}}}'
+read notif
+read call
+i=0
+while [ "$i" -lt 64 ]; do
+  echo "not-json-$i"
+  i=$((i+1))
+done
+exit 1
+`
+		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", script)
+		calls := make(chan stdioCall, 1)
+		initW := newInitWatch()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runSandboxedChild(ctx, cmd, calls, initW)
+		}()
+
+		if _, ready := initW.waitReady(ctx, 5*time.Second); !ready {
+			t.Fatalf("child failed to initialize")
+		}
+
+		reply := make(chan map[string]any, 1)
+		calls <- stdioCall{
+			ctx:   ctx,
+			msg:   map[string]any{"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": map[string]any{"name": "x"}},
+			reply: reply,
+		}
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("runSandboxedChild deadlocked after mid-call stdout flood and exit")
+		}
+
+		select {
+		case resp := <-reply:
+			if resp["id"] != 99 {
+				t.Fatalf("expected drained reply with original id 99, got %+v", resp)
+			}
+			if _, hasErr := resp["error"]; !hasErr {
+				t.Fatalf("expected unavailable RPC error for drained call, got %+v", resp)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("expected pending call to be drained on child exit")
+		}
+	})
 }

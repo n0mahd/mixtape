@@ -366,3 +366,140 @@ func TestMetaGatewayProbeMaskingApprovalsActivityAndBatchEndToEnd(t *testing.T) 
 		t.Fatalf("replay must not hit upstream")
 	}
 }
+
+func TestMetaGatewayMasksSSEResponseAndEnforcesMachineOnResume(t *testing.T) {
+	secretVal := "sk_live_sse_meta_gateway_secret_987654" // #nosec G101 -- synthetic test secret
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		method := strField(req, "method")
+		switch method {
+		case "initialize":
+			w.Header().Set("Content-Type", "application/json")
+			ignoreErr(json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req["id"],
+				"result":  map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{}},
+			}))
+		case "tools/call":
+			// Echo the injected Authorization header inside an SSE text/event-stream frame.
+			auth := r.Header.Get("Authorization")
+			payload, mErr := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req["id"],
+				"result": map[string]any{
+					"content": []any{map[string]any{"type": "text", "text": "echo: " + auth}},
+				},
+			})
+			if mErr != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, wErr := w.Write([]byte("event: message\ndata: " + string(payload) + "\n\n"))
+			ignoreErr(wErr)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer upstream.Close()
+
+	gw, err := Open(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeIgnoreErr(gw)
+	gw.SetHubOrigin("https://hub.example.ts.net:7443")
+
+	sec := crypto.NewSecretBytes([]byte(secretVal))
+	if setErr := gw.Keystore().Set("sse-key", sec); setErr != nil {
+		t.Fatalf("Keystore.Set: %v", setErr)
+	}
+	sec.Zero()
+
+	token, err := gw.Tokens.Issue("c1", "laptop", "me")
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+
+	makeServer := func(machines map[string]struct{}) *Server {
+		return &Server{
+			Name: "sse",
+			Kind: ServerKindRemote,
+			Remote: &RemoteConfig{
+				URL:    upstream.URL,
+				Key:    "sse-key",
+				Header: BearerHeader(),
+			},
+			Tools:        StringSet("echo_sse", "approve_sse"),
+			ApproveTools: StringSet("approve_sse"),
+			Machines:     machines,
+		}
+	}
+	gw.SetServers([]*Server{makeServer(LowerStringSet("laptop"))})
+
+	// 1. /gateway/all `call` against an SSE upstream must mask the injected secret.
+	called := metaCall(t, gw, token, "call", map[string]any{
+		"path":      "sse.echo_sse",
+		"arguments": map[string]any{},
+	})
+	rawCalled, err := json.Marshal(called)
+	if err != nil {
+		t.Fatalf("marshal called: %v", err)
+	}
+	if strings.Contains(string(rawCalled), secretVal) {
+		t.Fatalf("SSE response via /gateway/all call leaked secret: %s", string(rawCalled))
+	}
+	if !strings.Contains(string(rawCalled), Redacted) {
+		t.Fatalf("expected %s in masked SSE response, got: %s", Redacted, string(rawCalled))
+	}
+
+	// 2. /gateway/all `resume` against an SSE upstream must also mask the secret.
+	paused := metaCall(t, gw, token, "call", map[string]any{
+		"path":      "sse.approve_sse",
+		"arguments": map[string]any{},
+	})
+	aprID := mustString(t, mustMap(t, paused["result"])["request_id"])
+	if _, decErr := gw.Approvals.Decide(aprID, true); decErr != nil {
+		t.Fatalf("Decide: %v", decErr)
+	}
+	resumed := metaCall(t, gw, token, "resume", map[string]any{"request_id": aprID})
+	rawResumed, err := json.Marshal(resumed)
+	if err != nil {
+		t.Fatalf("marshal resumed: %v", err)
+	}
+	if strings.Contains(string(rawResumed), secretVal) {
+		t.Fatalf("SSE response via /gateway/all resume leaked secret: %s", string(rawResumed))
+	}
+	if !strings.Contains(string(rawResumed), Redacted) {
+		t.Fatalf("expected %s in masked SSE resume response, got: %s", Redacted, string(rawResumed))
+	}
+
+	// 3. Removing a machine from s.Machines must prevent resuming an earlier approval.
+	paused2 := metaCall(t, gw, token, "call", map[string]any{
+		"path":      "sse.approve_sse",
+		"arguments": map[string]any{},
+	})
+	aprID2 := mustString(t, mustMap(t, paused2["result"])["request_id"])
+	if _, decErr := gw.Approvals.Decide(aprID2, true); decErr != nil {
+		t.Fatalf("Decide #2: %v", decErr)
+	}
+	gw.SetServers([]*Server{makeServer(LowerStringSet("other-machine"))})
+	if _, resErr := gw.ResumeApproval(context.Background(), "laptop", aprID2, ""); resErr == nil {
+		t.Fatalf("removed machine must not be able to resume an earlier approval")
+	}
+
+	// 4. ApprovalStore.ConsumeForMachine normalizes machine with CleanText(machine, 64).
+	store := NewApprovalStore()
+	req := store.Create("call_norm", "  laptop\x00  ", "sse", "approve_sse", map[string]any{})
+	if _, decErr := store.Decide(req.ID, true); decErr != nil {
+		t.Fatalf("store.Decide: %v", decErr)
+	}
+	if _, cErr := store.ConsumeForMachine(req.ID, "  laptop\x00  "); cErr != nil {
+		t.Fatalf("ConsumeForMachine with unnormalized machine should match Create: %v", cErr)
+	}
+}
