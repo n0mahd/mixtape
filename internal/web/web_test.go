@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -535,5 +537,211 @@ func TestHubAuthPagesSecurityCSRFUpdatesAndArtifactsSandbox(t *testing.T) {
 	}
 	if pubRec.Header().Get("Access-Control-Allow-Origin") != "null" {
 		t.Fatalf("expected ACAO: null for sandboxed Origin: null, got %q", pubRec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// Invalid site ref on /a/<bad>/ must return 404 and never mint a preview grant redirect.
+	resp, _ = env.do(http.MethodGet, "/a/INVALID_SITE!/", nil, map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Sec-Fetch-Dest": "iframe",
+	})
+	if resp.StatusCode != http.StatusNotFound || strings.HasPrefix(resp.Header.Get("Location"), "/a/~") {
+		t.Fatalf("invalid site ref should return 404 without grant, got status=%d loc=%q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+}
+
+func TestOAuthAuthorizeRejectsUnregisteredAndMismatchedRedirectURI(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	challenge := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ" // 43 valid base64url chars
+	evilQuery := url.Values{
+		"client_id":             {"mxtp_cli_unregistered"},
+		"redirect_uri":          {"https://evil.example/cb"},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"scope":                 {hubapi.OAuthScopeRead},
+	}
+
+	// 1. Unregistered client + evil redirect_uri -> 400 Bad Request, CSP must NOT include evil.example.
+	resp, body := env.do(http.MethodGet, "/oauth/authorize?"+evilQuery.Encode(), nil, map[string]string{
+		"Accept": "text/html",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unregistered GET /oauth/authorize: got %d, want 400 (body=%q)", resp.StatusCode, body)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); strings.Contains(csp, "evil.example") {
+		t.Fatalf("CSP leaked unvalidated redirect_uri origin: %q", csp)
+	}
+	if strings.Contains(body, `action="/oauth/authorize"`) {
+		t.Fatalf("unregistered client must not render oauth_authorize consent form")
+	}
+
+	// 2. Register a valid OAuth client via POST /oauth/register.
+	regBody := `{"client_name":"Trusted MCP Client","redirect_uris":["https://trusted.example/cb"]}`
+	resp, body = env.do(http.MethodPost, "/oauth/register", strings.NewReader(regBody), map[string]string{
+		"Content-Type": "application/json",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /oauth/register: got %d, body=%q", resp.StatusCode, body)
+	}
+	var regResp struct {
+		ClientID string `json:"client_id"`
+	}
+	if err := json.Unmarshal([]byte(body), &regResp); err != nil || regResp.ClientID == "" {
+		t.Fatalf("decode register response: err=%v body=%q", err, body)
+	}
+
+	// 3. Registered client with MISMATCHED redirect_uri -> 400 Bad Request, CSP must NOT include evil.example.
+	mismatchQuery := url.Values{
+		"client_id":             {regResp.ClientID},
+		"redirect_uri":          {"https://evil.example/cb"},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"scope":                 {hubapi.OAuthScopeRead},
+	}
+	resp, body = env.do(http.MethodGet, "/oauth/authorize?"+mismatchQuery.Encode(), nil, map[string]string{
+		"Accept": "text/html",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("mismatched redirect_uri GET /oauth/authorize: got %d, want 400 (body=%q)", resp.StatusCode, body)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); strings.Contains(csp, "evil.example") {
+		t.Fatalf("CSP leaked mismatched redirect_uri origin: %q", csp)
+	}
+
+	// 4. Registered client with matching redirect_uri -> 200 OK, CSP allows trusted.example, renders ClientName.
+	goodQuery := url.Values{
+		"client_id":             {regResp.ClientID},
+		"redirect_uri":          {"https://trusted.example/cb"},
+		"response_type":         {"code"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"scope":                 {hubapi.OAuthScopeRead},
+	}
+	resp, body = env.do(http.MethodGet, "/oauth/authorize?"+goodQuery.Encode(), nil, map[string]string{
+		"Accept": "text/html",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid GET /oauth/authorize: got %d, want 200 (body=%q)", resp.StatusCode, body)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "https://trusted.example") {
+		t.Fatalf("valid GET /oauth/authorize CSP missing trusted.example: %q", csp)
+	}
+	if !strings.Contains(body, "Trusted MCP Client") {
+		t.Fatalf("expected rendered consent page to display registered ClientName, got body=%q", body)
+	}
+}
+
+func TestUpdatesRestartSchedulesCallbackAndRefusesWhenNotReady(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	hostTarget, ok := webauth.ThisTarget()
+	if !ok {
+		t.Skip("unsupported host target for hub self-update test")
+	}
+
+	// Wire a HubUpdater pointing at a fake loopback release server and a writable temp binary.
+	exePath := filepath.Join(env.root, "mxtp-live")
+	if err := os.WriteFile(exePath, []byte("#!/bin/sh\necho 'mxtp 0.1.4'\n"), 0o700); err != nil { // #nosec G306 -- test executable script
+		t.Fatalf("write exePath: %v", err)
+	}
+	newBin := []byte("#!/bin/sh\necho 'mxtp 9.9.9'\n")
+	sum := sha256.Sum256(newBin)
+	sumsTxt := fmt.Sprintf("%s  mxtp-%s\n", hex.EncodeToString(sum[:]), hostTarget)
+
+	relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			http.Redirect(w, r, "/releases/tag/v9.9.9", http.StatusFound)
+		case "/releases/download/v9.9.9/SHA256SUMS":
+			if _, wErr := io.WriteString(w, sumsTxt); wErr != nil {
+				t.Errorf("write SHA256SUMS: %v", wErr)
+			}
+		case "/releases/download/v9.9.9/mxtp-" + hostTarget:
+			if _, wErr := w.Write(newBin); wErr != nil {
+				t.Errorf("write binary: %v", wErr)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(relSrv.Close)
+
+	src, err := webauth.ParseReleaseOverride(relSrv.URL, true)
+	if err != nil {
+		t.Fatalf("ParseReleaseOverride: %v", err)
+	}
+	updater := webauth.NewHubUpdater(webauth.HubUpdaterConfig{
+		CurrentVersion:    "0.1.4",
+		HostTarget:        hostTarget,
+		StateDir:          env.stateDir,
+		CurrentExe:        exePath,
+		Source:            src,
+		UIEvents:          env.state.UIEvents,
+		RestartFlushDelay: 5 * time.Millisecond,
+	})
+	restartedCh := make(chan string, 2)
+	updater.SetRestartHandler(func(path string) {
+		restartedCh <- path
+	})
+	env.state.HubUpdater = updater
+
+	sessKey, ok := env.state.Writer.Auth.SessionKey(http.Header{"Cookie": []string{env.cookie}})
+	if !ok {
+		t.Fatalf("failed to resolve session key")
+	}
+	grant := env.state.Writer.Auth.Grant(sessKey, webauth.ConfirmHubUpdate).Expose()
+
+	// 1. Before any update is staged/latched: POST /updates/restart must fail cleanly (409)
+	// without invoking the restart callback AND without burning the fresh-tap grant.
+	formBody := url.Values{
+		"csrf":  {env.csrf},
+		"grant": {grant},
+	}.Encode()
+	resp, body := env.do(http.MethodPost, "/updates/restart", strings.NewReader(formBody), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /updates/restart when not ready: got %d, want 409 (body=%q)", resp.StatusCode, body)
+	}
+	select {
+	case p := <-restartedCh:
+		t.Fatalf("unexpected restart callback when not ready: %q", p)
+	default:
+	}
+
+	// 2. Latch an update via ApplyUpdate so HubUpdateRestarting is active.
+	outcome, applyErr := updater.ApplyUpdate(context.Background())
+	if applyErr != nil || !outcome.Restarting {
+		t.Fatalf("ApplyUpdate: outcome=%+v err=%v", outcome, applyErr)
+	}
+
+	// 3. Reusing the SAME grant (proving step 1 did NOT burn it!) with form CSRF now succeeds
+	// and schedules the restart callback.
+	resp, body = env.do(http.MethodPost, "/updates/restart", strings.NewReader(formBody), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /updates/restart when ready: got %d, want 200 (body=%q)", resp.StatusCode, body)
+	}
+	var restartResp struct {
+		OK         bool `json:"ok"`
+		Restarting bool `json:"restarting"`
+	}
+	if err := json.Unmarshal([]byte(body), &restartResp); err != nil || !restartResp.OK || !restartResp.Restarting {
+		t.Fatalf("unexpected restart response: err=%v body=%q", err, body)
+	}
+	select {
+	case gotPath := <-restartedCh:
+		if gotPath == "" {
+			t.Fatalf("expected non-empty exec path in restart callback")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for ScheduleRestart callback")
 	}
 }

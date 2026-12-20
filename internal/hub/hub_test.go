@@ -216,3 +216,51 @@ func TestHubInitKeystoreAndServeLifecycle(t *testing.T) {
 		t.Fatalf("timed out waiting for graceful shutdown")
 	}
 }
+
+func TestValidateExecBinaryRejectsUnsafePaths(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+
+	// 1. Valid regular executable file passes.
+	goodBin := filepath.Join(base, "mxtp-good")
+	if wErr := os.WriteFile(goodBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); wErr != nil { // #nosec G306 -- test executable script
+		t.Fatalf("write goodBin: %v", wErr)
+	}
+	if err := hub.ValidateExecBinary(goodBin); err != nil {
+		t.Fatalf("ValidateExecBinary(goodBin) = %v, want nil", err)
+	}
+
+	// 2. Relative path rejected.
+	if err := hub.ValidateExecBinary("relative/mxtp"); err == nil {
+		t.Fatalf("expected error for relative path")
+	}
+
+	// 3. Symlink to valid executable rejected.
+	symBin := filepath.Join(base, "mxtp-link")
+	if sErr := os.Symlink(goodBin, symBin); sErr != nil {
+		t.Fatalf("Symlink: %v", sErr)
+	}
+	if err := hub.ValidateExecBinary(symBin); err == nil {
+		t.Fatalf("expected error for symlink path")
+	}
+
+	// 4. Directory rejected.
+	subDir := filepath.Join(base, "subdir")
+	if mkErr := os.Mkdir(subDir, 0o750); mkErr != nil {
+		t.Fatalf("Mkdir: %v", mkErr)
+	}
+	if err := hub.ValidateExecBinary(subDir); err == nil {
+		t.Fatalf("expected error for directory path")
+	}
+
+	// 5. Non-executable regular file rejected.
+	nonExec := filepath.Join(base, "mxtp-noexec")
+	if wErr := os.WriteFile(nonExec, []byte("not executable"), 0o600); wErr != nil {
+		t.Fatalf("write nonExec: %v", wErr)
+	}
+	if err := hub.ValidateExecBinary(nonExec); err == nil {
+		t.Fatalf("expected error for non-executable file")
+	}
+}

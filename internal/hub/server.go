@@ -20,6 +20,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/keystore"
 	"github.com/n0mahd/mixtape/internal/relay"
+	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/signer"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/tailscale"
@@ -660,7 +661,7 @@ func Serve(ctx context.Context, cfg Config, opts ServeOptions) (string, error) {
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), ShutdownDrainTimeout)
 	defer drainCancel()
 	for _, b := range bound {
-		if shErr := b.srv.Shutdown(drainCtx); shErr != nil && !errors.Is(shErr, context.DeadlineExceeded) {
+		if shErr := b.srv.Shutdown(drainCtx); shErr != nil {
 			ignoreErr(b.srv.Close())
 		}
 	}
@@ -857,4 +858,26 @@ func writeLine(w io.Writer, msg string) {
 
 func ignoreErr(err error) {
 	_ = err
+}
+
+// ValidateExecBinary verifies that execPath is an absolute, symlink-free,
+// regular, executable file before re-execing an updated Hub binary.
+func ValidateExecBinary(execPath string) error {
+	if !filepath.IsAbs(execPath) {
+		return fmt.Errorf("hub exec path must be absolute: %q", execPath)
+	}
+	if err := safefs.CheckNoSymlinksAlong(execPath); err != nil {
+		return fmt.Errorf("hub exec path contains symlink or traversal: %w", err)
+	}
+	info, err := os.Lstat(execPath)
+	if err != nil {
+		return fmt.Errorf("stat hub exec path: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("hub exec path is not a regular file: %q", execPath)
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("hub exec path is not executable: %q", execPath)
+	}
+	return nil
 }

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -682,19 +683,76 @@ func (s *Server) handleMCPActivityPage(w http.ResponseWriter, r *http.Request) {
 
 // ---------------------------------------------------------------- OAuth 2.1 HTML Consent Page
 
+type oauthCaptureWriter struct {
+	header http.Header
+	body   bytes.Buffer
+	status int
+}
+
+func (c *oauthCaptureWriter) Header() http.Header {
+	if c.header == nil {
+		c.header = make(http.Header)
+	}
+	return c.header
+}
+
+func (c *oauthCaptureWriter) WriteHeader(code int) {
+	if c.status == 0 {
+		c.status = code
+	}
+}
+
+func (c *oauthCaptureWriter) Write(p []byte) (int, error) {
+	if c.status == 0 {
+		c.status = http.StatusOK
+	}
+	return c.body.Write(p)
+}
+
 func (s *Server) handleOAuthAuthorizePage(w http.ResponseWriter, r *http.Request) {
 	if s.state == nil || s.state.Writer == nil {
 		writePlain(w, http.StatusNotFound, "Not in the mixtape.\n")
 		return
 	}
-	if _, signedIn := s.state.Writer.Auth.Session(r.Header); !signedIn {
-		http.Redirect(w, r, webauth.SignInHref(r.URL.RequestURI()), http.StatusSeeOther) // #nosec G710 -- SignInHref returns validated relative path
+	rec := &oauthCaptureWriter{}
+	s.state.HandleOAuthAuthorizeGet(rec, r)
+	if rec.status == http.StatusSeeOther {
+		if loc := rec.Header().Get("Location"); loc != "" {
+			http.Redirect(w, r, loc, http.StatusSeeOther) // #nosec G710 -- SignInHref returns validated relative path
+			return
+		}
+	}
+	if rec.status != http.StatusOK {
+		status := rec.status
+		if status == 0 {
+			status = http.StatusBadRequest
+		}
+		var errPayload struct {
+			ErrorDescription string `json:"error_description"`
+		}
+		desc := "Invalid OAuth authorization request."
+		if err := json.Unmarshal(rec.body.Bytes(), &errPayload); err == nil && errPayload.ErrorDescription != "" {
+			desc = errPayload.ErrorDescription
+		}
+		webauth.MarkNoCompress(w)
+		writePlain(w, status, desc+"\n")
 		return
 	}
-	q := r.URL.Query()
-	redirectURI := q.Get("redirect_uri")
+	var validated struct {
+		ClientID            string `json:"client_id"`
+		ClientName          string `json:"client_name"`
+		RedirectURI         string `json:"redirect_uri"`
+		Scope               string `json:"scope"`
+		CodeChallenge       string `json:"code_challenge"`
+		CodeChallengeMethod string `json:"code_challenge_method"`
+		State               string `json:"state"`
+	}
+	if err := json.Unmarshal(rec.body.Bytes(), &validated); err != nil {
+		writePlain(w, http.StatusInternalServerError, "Invalid OAuth authorization state.\n")
+		return
+	}
 	redirectOrigin := ""
-	if u, err := url.Parse(redirectURI); err == nil && u.Scheme != "" && u.Host != "" {
+	if u, err := url.Parse(validated.RedirectURI); err == nil && u.Scheme != "" && u.Host != "" {
 		origin := u.Scheme + "://" + u.Host
 		if webauth.IsSafeCSPOrigin(origin) {
 			redirectOrigin = origin
@@ -706,15 +764,15 @@ func (s *Server) handleOAuthAuthorizePage(w http.ResponseWriter, r *http.Request
 	webauth.MarkNoCompress(w)
 	s.renderPage(w, "oauth_authorize.html", webviews.OAuthAuthorizePage{
 		Page:                page,
-		ClientName:          q.Get("client_id"),
+		ClientName:          validated.ClientName,
 		RedirectOrigin:      redirectOrigin,
-		ClientID:            q.Get("client_id"),
-		RedirectURI:         redirectURI,
-		CodeChallenge:       q.Get("code_challenge"),
-		CodeChallengeMethod: q.Get("code_challenge_method"),
-		RequestedScope:      q.Get("scope"),
-		Resource:            q.Get("resource"),
-		State:               q.Get("state"),
-		AllowWrite:          strings.Contains(q.Get("scope"), "write") || q.Get("scope") == "",
+		ClientID:            validated.ClientID,
+		RedirectURI:         validated.RedirectURI,
+		CodeChallenge:       validated.CodeChallenge,
+		CodeChallengeMethod: validated.CodeChallengeMethod,
+		RequestedScope:      validated.Scope,
+		Resource:            r.URL.Query().Get("resource"),
+		State:               validated.State,
+		AllowWrite:          strings.Contains(validated.Scope, hubapi.OAuthScopeWrite),
 	})
 }

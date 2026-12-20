@@ -148,6 +148,13 @@ func (rt *ArtifactRuntime) SetFileLocks(bindFromFile, publicURLFromFile bool) {
 	rt.publicURLFromFile = publicURLFromFile
 }
 
+// FileLocks reports whether bind and/or public_url are locked by hub.toml.
+func (rt *ArtifactRuntime) FileLocks() (bindFromFile, publicURLFromFile bool) {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	return rt.bindFromFile, rt.publicURLFromFile
+}
+
 // SetListenerControl wires live start/rebind/stop control.
 func (rt *ArtifactRuntime) SetListenerControl(ctrl PublicListenerControl) {
 	rt.mu.Lock()
@@ -669,6 +676,14 @@ func (s *Server) handleArtifactPreviewPath(w http.ResponseWriter, r *http.Reques
 		subPath = "/" + rest
 	}
 
+	ref, err := artifacts.ParseSiteRef(siteStr)
+	if err != nil {
+		markArtifactPassthrough(w)
+		applyArtifactHeaders(SurfaceHub, w.Header())
+		writePlain(w, http.StatusNotFound, "Not found.\n")
+		return
+	}
+
 	admit := evaluateHubRequest(r.Header, granted, r.Host)
 	switch admit {
 	case admitRefuse:
@@ -689,13 +704,6 @@ func (s *Server) handleArtifactPreviewPath(w http.ResponseWriter, r *http.Reques
 	case admitServe, admitServeToSandbox:
 	}
 
-	ref, err := artifacts.ParseSiteRef(siteStr)
-	if err != nil {
-		markArtifactPassthrough(w)
-		applyArtifactHeaders(SurfaceHub, w.Header())
-		writePlain(w, http.StatusNotFound, "Not found.\n")
-		return
-	}
 	art, err := st.Get(ref.Slug())
 	if err != nil || art == nil || art.DeletedAt != nil {
 		markArtifactPassthrough(w)
@@ -734,13 +742,37 @@ func (s *Server) handleShareOnHubNotFound(w http.ResponseWriter, _ *http.Request
 
 // ---------------------------------------------------------------- Isolated Public Listener Handler
 
+type noCookieResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *noCookieResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *noCookieResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.ResponseWriter.Header().Del("Set-Cookie")
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *noCookieResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
 // PublicHandler returns an isolated http.Handler for the public artifact listener
 // (`artifact_bind` in hub.toml). It exposes ZERO Hub routes, never reads or sets
 // session cookies, and serves only public custom domains, wildcard domains,
 // `/s/<token>` share links, and `/.well-known/mixtape-artifacts/*`.
 func PublicHandler(s *hubapi.State, rt *ArtifactRuntime) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer w.Header().Del("Set-Cookie")
+	return http.HandlerFunc(func(rawW http.ResponseWriter, r *http.Request) {
+		w := &noCookieResponseWriter{ResponseWriter: rawW}
 		st := s.ArtifactsActive()
 		if st == nil {
 			w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -1048,13 +1080,21 @@ func (s *Server) handleArtifactsPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleArtifactDetailPage(w http.ResponseWriter, r *http.Request) {
-	st := s.state.ArtifactsActive()
-	if st == nil {
+	slug, err := artifacts.NewSiteSlug(r.PathValue("slug"))
+	if err != nil {
 		s.handleNotFound(w, r)
 		return
 	}
-	slug, err := artifacts.NewSiteSlug(r.PathValue("slug"))
-	if err != nil {
+	tab := r.URL.Query().Get("tab")
+	if tab == "" {
+		tab = "preview"
+	}
+	s.renderArtifactDetail(w, r, slug, tab, "")
+}
+
+func (s *Server) renderArtifactDetail(w http.ResponseWriter, r *http.Request, slug artifacts.SiteSlug, tab, newLink string) {
+	st := s.state.ArtifactsActive()
+	if st == nil {
 		s.handleNotFound(w, r)
 		return
 	}
@@ -1176,7 +1216,6 @@ func (s *Server) handleArtifactDetailPage(w http.ResponseWriter, r *http.Request
 			Resolved: c.Resolved,
 		})
 	}
-	tab := r.URL.Query().Get("tab")
 	if tab == "" {
 		tab = "preview"
 	}
@@ -1205,6 +1244,7 @@ func (s *Server) handleArtifactDetailPage(w http.ResponseWriter, r *http.Request
 		Listener:    cfg.Listener(),
 		Shares:      shareRows,
 		SharesReady: cfg.Listener() && cfg.PublicOrigin() != "",
+		NewLink:     newLink,
 	})
 }
 
@@ -1421,7 +1461,20 @@ func (s *Server) handleArtifactShareCreate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.state.UIEvents.Bump()
-	s.finishSave(w, r, "/artifacts/"+slug.String()+"?tab=sharing")
+	shareURL := "/s/" + tokStr
+	if pubOrigin := s.artifacts.Config().PublicOrigin(); pubOrigin != "" {
+		shareURL = strings.TrimRight(pubOrigin, "/") + "/s/" + tokStr
+	}
+	webauth.MarkNoCompress(w)
+	if wantsJSON(r.Header) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    true,
+			"url":   shareURL,
+			"token": tokStr,
+		})
+		return
+	}
+	s.renderArtifactDetail(w, r, slug, "sharing", shareURL)
 }
 
 func (s *Server) handleArtifactShareRevoke(w http.ResponseWriter, r *http.Request) {
@@ -1509,29 +1562,41 @@ func (s *Server) handleSettingsArtifactsPublic(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
+	bindLocked, pubLocked := s.artifacts.FileLocks()
 	cfg := s.artifacts.Config()
-	if bind := strings.TrimSpace(form.Get("bind")); bind != "" {
-		if ap, err := netip.ParseAddrPort(bind); err == nil {
-			cfg.Bind = ap.String()
-			if ctrl := s.artifacts.ListenerControl(); ctrl != nil {
-				if err := ctrl.Apply(r.Context(), &ap); err != nil {
-					s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
-					return
+	if !bindLocked {
+		if bind := strings.TrimSpace(form.Get("bind")); bind != "" {
+			if ap, err := netip.ParseAddrPort(bind); err == nil {
+				cfg.Bind = ap.String()
+				if ctrl := s.artifacts.ListenerControl(); ctrl != nil {
+					if err := ctrl.Apply(r.Context(), &ap); err != nil {
+						s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
+						return
+					}
 				}
 			}
-		}
-	} else if form.Get("listener") == "off" {
-		cfg.Bind = ""
-		if ctrl := s.artifacts.ListenerControl(); ctrl != nil {
-			ignoreErr(ctrl.Apply(r.Context(), nil))
+		} else if form.Get("listener") == "off" {
+			cfg.Bind = ""
+			if ctrl := s.artifacts.ListenerControl(); ctrl != nil {
+				ignoreErr(ctrl.Apply(r.Context(), nil))
+			}
 		}
 	}
-	if pub := strings.TrimSpace(form.Get("public_url")); pub != "" {
-		cfg.PublicURL = pub
+	if !pubLocked {
+		if pub := strings.TrimSpace(form.Get("public_url")); pub != "" {
+			cfg.PublicURL = pub
+		}
 	}
 	s.artifacts.SetConfig(cfg)
 	if s.state.Writer != nil {
-		raw, mErr := json.Marshal(persistedArtifactPublic{Bind: cfg.Bind, PublicURL: cfg.PublicURL})
+		saved := persistedArtifactPublic{}
+		if !bindLocked {
+			saved.Bind = cfg.Bind
+		}
+		if !pubLocked {
+			saved.PublicURL = cfg.PublicURL
+		}
+		raw, mErr := json.Marshal(saved)
 		if mErr == nil {
 			p := filepath.Join(s.state.Writer.StateDir, "artifacts", "public.json")
 			ignoreErr(safefs.WriteAtomicPath(p, raw, 0o600))

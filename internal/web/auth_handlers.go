@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -1080,6 +1081,7 @@ func (s *Server) handleUpdatesApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if outcome.Restarting && outcome.ExecPath != "" {
+		s.setStagedRestartExec(outcome.ExecPath)
 		s.state.HubUpdater.ScheduleRestart(outcome.ExecPath)
 	}
 	var managed *string
@@ -1097,9 +1099,42 @@ func (s *Server) handleUpdatesApply(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) setStagedRestartExec(execPath string) {
+	s.restartMu.Lock()
+	defer s.restartMu.Unlock()
+	s.restartExecPath = execPath
+}
+
+func (s *Server) pendingRestartExecPath() string {
+	s.restartMu.Lock()
+	p := s.restartExecPath
+	s.restartMu.Unlock()
+	if p != "" {
+		return p
+	}
+	if s.state == nil || s.state.HubUpdater == nil {
+		return ""
+	}
+	if s.state.HubUpdater.Status().State != webauth.HubUpdateRestarting {
+		return ""
+	}
+	exe, err := os.Executable()
+	if err != nil || !filepath.IsAbs(exe) {
+		return ""
+	}
+	if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && filepath.IsAbs(resolved) {
+		exe = resolved
+	}
+	info, lErr := os.Lstat(exe)
+	if lErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		return ""
+	}
+	return exe
+}
+
 func (s *Server) handleUpdatesRestart(w http.ResponseWriter, r *http.Request) {
-	sessKey, ok := s.requireOwnerHeader(w, r)
-	if !ok {
+	if s.state == nil || s.state.Writer == nil || s.state.HubUpdater == nil {
+		writeJSONError(w, http.StatusNotFound, "This hub is read-only.")
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSmallJSONBytes+1))
@@ -1107,13 +1142,30 @@ func (s *Server) handleUpdatesRestart(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "Invalid restart request.")
 		return
 	}
+	csrf := csrfHeader(r.Header)
+	if csrf == "" {
+		if vals, pErr := url.ParseQuery(string(raw)); pErr == nil {
+			csrf = vals.Get("csrf")
+		}
+	}
+	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.Origin, csrf)
+	if !ok {
+		writeJSONError(w, http.StatusForbidden, "Your session ended. Sign in again; nothing changed.")
+		return
+	}
+	execPath := s.pendingRestartExecPath()
+	if execPath == "" {
+		writeJSONError(w, http.StatusConflict, "No Hub update is ready to restart.")
+		return
+	}
 	grant := extractUpdateGrant(raw, r.Header)
 	if grant == "" || !s.state.Writer.Auth.UseGrant(grant, sessKey, webauth.ConfirmHubUpdate) {
 		writeJSONError(w, http.StatusForbidden, "Confirm with a fresh passkey tap to restart Mixtape Hub.")
 		return
 	}
+	s.state.HubUpdater.ScheduleRestart(execPath)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
-		"restarting": s.state.HubUpdater.IsApplyingOrLatched(),
+		"restarting": true,
 	})
 }

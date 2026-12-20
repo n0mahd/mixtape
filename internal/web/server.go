@@ -42,11 +42,13 @@ type Server struct {
 	hubVersion  string
 	devTestMode bool
 
-	flowMu     sync.Mutex
-	regFlows   map[string]regFlowState
-	authFlows  map[string]authFlowState
-	pendingMu  sync.Mutex
-	sendReview map[string]*pendingSendReview
+	flowMu          sync.Mutex
+	regFlows        map[string]regFlowState
+	authFlows       map[string]authFlowState
+	pendingMu       sync.Mutex
+	sendReview      map[string]*pendingSendReview
+	restartMu       sync.Mutex
+	restartExecPath string
 }
 
 type regFlowState struct {

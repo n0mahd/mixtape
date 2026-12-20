@@ -2,6 +2,7 @@ package web
 
 import (
 	"fmt"
+	"html/template"
 	"net/http"
 	"net/url"
 	"os"
@@ -774,13 +775,13 @@ func (s *Server) handleSkillFileView(w http.ResponseWriter, r *http.Request) {
 	if page.SignedIn {
 		page.EditHref = skillHref + "/edit/" + fileRel
 	}
-	var htmlBody string
+	var htmlBody template.HTML
 	if strings.HasSuffix(strings.ToLower(fileRel), ".md") {
-		htmlBody = string(webviews.RenderMarkdown(opened.Text, nil))
+		htmlBody = webviews.RenderMarkdown(opened.Text, nil)
 	}
 	s.renderPage(w, "skill_file.html", webviews.SkillFilePage{
 		Page:       page,
-		HTML:       webviews.RenderMarkdown(htmlBody, nil),
+		HTML:       htmlBody,
 		Text:       opened.Text,
 		Script:     strings.HasSuffix(fileRel, ".sh") || strings.HasSuffix(fileRel, ".py"),
 		Skill:      name.String(),
