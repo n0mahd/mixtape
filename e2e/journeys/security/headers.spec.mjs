@@ -140,7 +140,7 @@ test("built-in files: versioned addresses are cached for good, plain ones revali
     expect(res.status, u).toBe(200);
     expect(res.headers["cache-control"], u).toBe(IMMUTABLE);
     if (/\.(css|js)$/.test(u)) {
-      expect(res.headers["content-encoding"], u).toBe("br");
+      expect(res.headers["content-encoding"], u).toBe("gzip");
       expect(res.headers.vary, u).toBe("Accept-Encoding");
     }
   }
@@ -166,7 +166,7 @@ test("pages are compressed only for the hub's own pages, never with a secret or 
   const session = sessionCookieHeader(cookie);
   const enc = { "accept-encoding": "br, gzip", cookie: session };
   const same = await request(world, { path: "/skills", headers: { ...enc, "sec-fetch-site": "same-origin" } });
-  // Dynamic answers are gzip only; built-in files above still come as Brotli.
+  // Dynamic answers and precompressed built-in files both come as gzip.
   expect(same.headers["content-encoding"]).toBe("gzip");
   expect(same.headers["cache-control"]).toBe("no-store");
   const typed = await request(world, { path: "/skills", headers: { ...enc, "sec-fetch-site": "none" } });

@@ -532,6 +532,31 @@ func (s *Server) unsentChangeCount() int {
 	if latest == nil {
 		return 1
 	}
+
+	roots := make([]string, 0, 2)
+	if s.state.Sources.Knowledge != "" {
+		roots = append(roots, s.state.Sources.Knowledge)
+	}
+	if s.state.Sources.PublicSkills != "" {
+		roots = append(roots, s.state.Sources.PublicSkills)
+	}
+	var gen uint64
+	if s.state.Slices != nil {
+		gen = s.state.Slices.Generation.Load()
+	}
+	key := unsentCountKey{
+		generation: gen,
+		latestNum:  latest.Number,
+		repoFP:     store.RepoMetaFingerprint(roots),
+	}
+	s.unsentMu.Lock()
+	if s.unsentSet && s.unsentKey == key && time.Since(s.unsentAt) < hubapi.MemoMaxAge {
+		cached := s.unsentVal
+		s.unsentMu.Unlock()
+		return cached
+	}
+	s.unsentMu.Unlock()
+
 	manifest, _, err := hubapi.BuildManifest(s.state.Sources, wr.Repo, latest.Number+1, wr.Origin, wr.Signer.OwnerKeys(), nowUnix())
 	if err != nil {
 		return 0
@@ -575,6 +600,12 @@ func (s *Server) unsentChangeCount() int {
 		}
 		total++
 	}
+	s.unsentMu.Lock()
+	s.unsentSet = true
+	s.unsentKey = key
+	s.unsentVal = total
+	s.unsentAt = time.Now()
+	s.unsentMu.Unlock()
 	return total
 }
 

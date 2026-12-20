@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -41,8 +43,14 @@ func TestBREACHCompressionGateAndMiddleware(t *testing.T) {
 	}
 
 	sameOrigin := http.Header{"Sec-Fetch-Site": []string{"same-origin"}}
+	if !MayCompress("/mcp", sameOrigin) {
+		t.Errorf("MayCompress(\"/mcp\", same-origin) = false, want true (HTML /mcp compresses; Remote MCP calls MarkNoCompress)")
+	}
+	if MayCompress("/mcp", http.Header{"Sec-Fetch-Site": []string{"cross-site"}}) {
+		t.Errorf("MayCompress(\"/mcp\", cross-site) = true, want false")
+	}
 	for _, path := range []string{
-		"/gateway/mixtape", "/gateway", "/mcp", "/oauth/token",
+		"/gateway/mixtape", "/gateway", "/oauth/token",
 		"/api/events", "/ui/events", "/api/source/knowledge/abc",
 		"/install", "/install/mxtp-linux-x86_64",
 		"/api/pair", "/api/cookies/sync", "/api/gateway/token",
@@ -496,5 +504,178 @@ func verifyQRCodeSyndromes(t *testing.T, qr *QRCode) {
 				t.Fatalf("block %d failed Reed-Solomon syndrome check: %x", b, rem)
 			}
 		}
+	}
+}
+
+func TestPooledGzipWriterDoubleCloseAndConcurrentRace(t *testing.T) {
+	enc := DefaultGzipEncoder()
+
+	// Double-Close must be a safe no-op and must never double-put to sync.Pool.
+	var buf bytes.Buffer
+	zw, err := enc.NewWriter(&buf)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	payload := strings.Repeat("pooled gzip writer double-close safety check ", 80)
+	if _, wErr := zw.Write([]byte(payload)); wErr != nil {
+		t.Fatalf("Write: %v", wErr)
+	}
+	if cErr := zw.Close(); cErr != nil {
+		t.Fatalf("first Close: %v", cErr)
+	}
+	if cErr := zw.Close(); cErr != nil {
+		t.Fatalf("second Close: %v", cErr)
+	}
+	if _, wErr := zw.Write([]byte("after-close")); wErr == nil {
+		t.Fatal("expected Write after Close to fail")
+	}
+
+	zr, err := gzip.NewReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	got, err := io.ReadAll(zr)
+	if cErr := zr.Close(); cErr != nil {
+		t.Fatalf("gzip.Reader Close: %v", cErr)
+	}
+	if err != nil || string(got) != payload {
+		t.Fatalf("round-trip mismatch after double-close: err=%v len=%d", err, len(got))
+	}
+
+	// Concurrent CompressMiddleware requests under -race.
+	mw := CompressMiddleware(enc)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		n, convErr := strconv.Atoi(r.URL.Query().Get("id"))
+		if convErr != nil {
+			t.Errorf("Atoi: %v", convErr)
+			return
+		}
+		if _, wErr := w.Write([]byte(strings.Repeat("worker-"+strconv.Itoa(n)+"-payload-data ", 90))); wErr != nil {
+			t.Errorf("handler Write: %v", wErr)
+		}
+	}))
+
+	var wg sync.WaitGroup
+	errs := make(chan string, 32)
+	for i := range 24 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			idStr := strconv.Itoa(id)
+			want := strings.Repeat("worker-"+idStr+"-payload-data ", 90)
+			for range 10 {
+				req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/skills?id="+idStr, nil)
+				req.Header.Set("Sec-Fetch-Site", "same-origin")
+				req.Header.Set("Accept-Encoding", "gzip")
+				rec := httptest.NewRecorder()
+				mw.ServeHTTP(rec, req)
+				if rec.Header().Get("Content-Encoding") != "gzip" {
+					errs <- "missing gzip Content-Encoding"
+					return
+				}
+				r, rErr := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+				if rErr != nil {
+					errs <- "gzip.NewReader: " + rErr.Error()
+					return
+				}
+				dec, dErr := io.ReadAll(r)
+				if cErr := r.Close(); cErr != nil {
+					errs <- "gzip.Reader Close: " + cErr.Error()
+					return
+				}
+				if dErr != nil || string(dec) != want {
+					errs <- "decompressed body mismatch for worker " + idStr
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatal(msg)
+	}
+}
+
+type failNthWriter struct {
+	failAt int
+	calls  int
+	err    error
+}
+
+func (f *failNthWriter) Write(p []byte) (int, error) {
+	f.calls++
+	if f.calls == f.failAt {
+		return 0, f.err
+	}
+	return len(p), nil
+}
+
+func TestPooledGzipWriterNotReturnedOnError(t *testing.T) {
+	sentinel := errors.New("injected write failure")
+
+	// 1. Write error (first underlying write fails, subsequent writes would succeed):
+	//    Close must NOT return the writer to the pool.
+	pool1 := &sync.Pool{}
+	zw1, err := gzip.NewWriterLevel(&failNthWriter{failAt: 1, err: sentinel}, 5)
+	if err != nil {
+		t.Fatalf("NewWriterLevel: %v", err)
+	}
+	pw1 := &pooledGzipWriter{zw: zw1, pool: pool1}
+	if _, wErr := pw1.Write([]byte("trigger gzip header write")); !errors.Is(wErr, sentinel) {
+		t.Fatalf("Write err = %v, want %v", wErr, sentinel)
+	}
+	if !pw1.failed.Load() {
+		t.Fatal("expected failed flag to be set after Write error")
+	}
+	if cErr := pw1.Close(); !errors.Is(cErr, sentinel) {
+		t.Fatalf("Close err = %v, want %v", cErr, sentinel)
+	}
+	if got := pool1.Get(); got != nil {
+		t.Fatalf("errored pooledGzipWriter was returned to pool on Write failure: %v", got)
+	}
+
+	// 2. Write succeeds (header only), Close fails flushing compressed payload/trailer:
+	//    Close must NOT return the writer to the pool.
+	pool2 := &sync.Pool{}
+	zw2, err := gzip.NewWriterLevel(&failNthWriter{failAt: 2, err: sentinel}, 5)
+	if err != nil {
+		t.Fatalf("NewWriterLevel: %v", err)
+	}
+	pw2 := &pooledGzipWriter{zw: zw2, pool: pool2}
+	if _, wErr := pw2.Write([]byte("small payload")); wErr != nil {
+		t.Fatalf("unexpected Write err: %v", wErr)
+	}
+	if cErr := pw2.Close(); !errors.Is(cErr, sentinel) {
+		t.Fatalf("Close err = %v, want %v", cErr, sentinel)
+	}
+	if got := pool2.Get(); got != nil {
+		t.Fatalf("errored pooledGzipWriter was returned to pool on Close failure: %v", got)
+	}
+
+	// 3. Control: clean Write + Close returns the writer to the pool.
+	// Retry up to 64 times because under -race, sync.Pool.Put intentionally drops
+	// ~25% of entries at random.
+	returned := false
+	for range 64 {
+		pool3 := &sync.Pool{}
+		zw3, err := gzip.NewWriterLevel(io.Discard, 5)
+		if err != nil {
+			t.Fatalf("NewWriterLevel: %v", err)
+		}
+		pw3 := &pooledGzipWriter{zw: zw3, pool: pool3}
+		if _, wErr := pw3.Write([]byte("clean payload")); wErr != nil {
+			t.Fatalf("clean Write err: %v", wErr)
+		}
+		if cErr := pw3.Close(); cErr != nil {
+			t.Fatalf("clean Close err: %v", cErr)
+		}
+		if got := pool3.Get(); got == zw3 {
+			returned = true
+			break
+		}
+	}
+	if !returned {
+		t.Fatal("clean pooledGzipWriter was never returned to pool across 64 attempts")
 	}
 }

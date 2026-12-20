@@ -650,7 +650,7 @@ func IsRemoteMCPRequest(method string, h http.Header) bool {
 	if method != http.MethodGet && method != http.MethodHead {
 		return true
 	}
-	if h.Get("Authorization") != "" {
+	if h.Get("Authorization") != "" || h.Get("Mcp-Session-Id") != "" {
 		return true
 	}
 	accept := strings.ToLower(h.Get("Accept"))
@@ -1076,11 +1076,11 @@ func (s *State) HandleOAuthRevokeApp(w http.ResponseWriter, r *http.Request) {
 // HandleRemoteMCP serves `/mcp` authenticated via OAuth 2.1 Bearer access tokens
 // (or returns RFC 9728 `401 WWW-Authenticate` when missing/invalid).
 func (s *State) HandleRemoteMCP(w http.ResponseWriter, r *http.Request) {
+	webauth.MarkNoCompress(w)
 	if s.Writer == nil || s.Gateway == nil {
 		writePlain(w, http.StatusNotFound, "Not in the mixtape.\n")
 		return
 	}
-	webauth.MarkNoCompress(w)
 	origin := strings.TrimRight(s.Writer.Origin, "/")
 	wwwAuth := fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource/mcp"`, origin)
 

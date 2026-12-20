@@ -12,14 +12,17 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/git"
+	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webauth"
+	"golang.org/x/sys/unix"
 )
 
 // ClientTargets lists the supported mxtp release binary target triples.
@@ -75,6 +78,18 @@ func ParseApplied(raw string) Applied {
 type ReleaseStore struct {
 	dir  string
 	wake *webauth.Wake
+
+	mu          sync.Mutex
+	cacheValid  bool
+	cacheGen    uint64
+	dirMtime    time.Time
+	dirSize     int64
+	numbers     []uint64
+	byNumber    map[uint64]*mcrypto.SignedRelease
+	latest      *mcrypto.SignedRelease
+	latestSet   bool
+	latestOwner *mcrypto.SignedRelease
+	ownerSet    bool
 }
 
 // NewReleaseStore creates a ReleaseStore rooted at `<stateDir>/releases`.
@@ -92,13 +107,38 @@ func (s *ReleaseStore) path(number uint64) string {
 	return filepath.Join(s.dir, fmt.Sprintf("%08d.json", number))
 }
 
-// Numbers returns all release numbers present on disk, sorted ascending.
-func (s *ReleaseStore) Numbers() []uint64 {
-	out := []uint64{}
+func (s *ReleaseStore) syncCacheLocked() bool {
+	info, err := os.Stat(s.dir)
+	if err != nil {
+		s.cacheValid = false
+		s.cacheGen++
+		s.numbers = nil
+		s.byNumber = nil
+		s.latest = nil
+		s.latestSet = false
+		s.latestOwner = nil
+		s.ownerSet = false
+		return false
+	}
+	mt := info.ModTime()
+	sz := info.Size()
+	if s.cacheValid && s.dirMtime.Equal(mt) && s.dirSize == sz {
+		return true
+	}
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
-		return out
+		s.cacheValid = false
+		s.cacheGen++
+		s.numbers = nil
+		s.byNumber = nil
+		s.latest = nil
+		s.latestSet = false
+		s.latestOwner = nil
+		s.ownerSet = false
+		return false
 	}
+	nums := make([]uint64, 0, len(entries))
+	present := make(map[uint64]struct{}, len(entries))
 	for _, e := range entries {
 		name := e.Name()
 		if !strings.HasSuffix(name, ".json") || strings.HasPrefix(name, ".") {
@@ -106,10 +146,50 @@ func (s *ReleaseStore) Numbers() []uint64 {
 		}
 		numStr := strings.TrimSuffix(name, ".json")
 		if n, perr := strconv.ParseUint(numStr, 10, 64); perr == nil {
-			out = append(out, n)
+			nums = append(nums, n)
+			present[n] = struct{}{}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
+	nextByNum := make(map[uint64]*mcrypto.SignedRelease, len(nums))
+	for n, rel := range s.byNumber {
+		if _, ok := present[n]; ok {
+			nextByNum[n] = rel
+		}
+	}
+	s.cacheValid = true
+	s.cacheGen++
+	s.dirMtime = mt
+	s.dirSize = sz
+	s.numbers = nums
+	s.byNumber = nextByNum
+	s.latest = nil
+	s.latestSet = false
+	s.latestOwner = nil
+	s.ownerSet = false
+	return true
+}
+
+func (s *ReleaseStore) invalidateCache() {
+	s.mu.Lock()
+	s.cacheValid = false
+	s.cacheGen++
+	s.latest = nil
+	s.latestSet = false
+	s.latestOwner = nil
+	s.ownerSet = false
+	s.mu.Unlock()
+}
+
+// Numbers returns all release numbers present on disk, sorted ascending.
+func (s *ReleaseStore) Numbers() []uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.syncCacheLocked() {
+		return []uint64{}
+	}
+	out := make([]uint64, len(s.numbers))
+	copy(out, s.numbers)
 	return out
 }
 
@@ -147,8 +227,20 @@ func DecodeCatalogManifest(rel *mcrypto.SignedRelease) (catalog.Manifest, bool) 
 	return m, true
 }
 
-// Get reads a single SignedRelease by number.
+// Get reads a single SignedRelease by number, serving parsed immutable
+// releases from the in-memory cache when the releases directory is unchanged.
 func (s *ReleaseStore) Get(number uint64) (*mcrypto.SignedRelease, bool) {
+	s.mu.Lock()
+	if s.syncCacheLocked() {
+		if cached, ok := s.byNumber[number]; ok {
+			s.mu.Unlock()
+			return cached, true
+		}
+	}
+	valid := s.cacheValid
+	gen := s.cacheGen
+	s.mu.Unlock()
+
 	data, err := os.ReadFile(s.path(number))
 	if err != nil {
 		return nil, false
@@ -157,7 +249,16 @@ func (s *ReleaseStore) Get(number uint64) (*mcrypto.SignedRelease, bool) {
 	if err := json.Unmarshal(data, &rel); err != nil {
 		return nil, false
 	}
-	return &rel, true
+	res := &rel
+	s.mu.Lock()
+	if valid && s.cacheValid && s.cacheGen == gen {
+		if s.byNumber == nil {
+			s.byNumber = map[uint64]*mcrypto.SignedRelease{}
+		}
+		s.byNumber[number] = res
+	}
+	s.mu.Unlock()
+	return res, true
 }
 
 func (s *ReleaseStore) newest(match func(*mcrypto.SignedRelease) bool) *mcrypto.SignedRelease {
@@ -176,12 +277,46 @@ func (s *ReleaseStore) newest(match func(*mcrypto.SignedRelease) bool) *mcrypto.
 
 // Latest returns the newest readable SignedRelease (owner or delegated).
 func (s *ReleaseStore) Latest() *mcrypto.SignedRelease {
-	return s.newest(func(_ *mcrypto.SignedRelease) bool { return true })
+	s.mu.Lock()
+	if s.syncCacheLocked() && s.latestSet {
+		res := s.latest
+		s.mu.Unlock()
+		return res
+	}
+	valid := s.cacheValid
+	gen := s.cacheGen
+	s.mu.Unlock()
+
+	res := s.newest(func(_ *mcrypto.SignedRelease) bool { return true })
+	s.mu.Lock()
+	if valid && s.cacheValid && s.cacheGen == gen {
+		s.latest = res
+		s.latestSet = true
+	}
+	s.mu.Unlock()
+	return res
 }
 
 // LatestOwner returns the newest readable owner-signed release.
 func (s *ReleaseStore) LatestOwner() *mcrypto.SignedRelease {
-	return s.newest(func(r *mcrypto.SignedRelease) bool { return r.Signature != nil })
+	s.mu.Lock()
+	if s.syncCacheLocked() && s.ownerSet {
+		res := s.latestOwner
+		s.mu.Unlock()
+		return res
+	}
+	valid := s.cacheValid
+	gen := s.cacheGen
+	s.mu.Unlock()
+
+	res := s.newest(func(r *mcrypto.SignedRelease) bool { return r.Signature != nil })
+	s.mu.Lock()
+	if valid && s.cacheValid && s.cacheGen == gen {
+		s.latestOwner = res
+		s.ownerSet = true
+	}
+	s.mu.Unlock()
+	return res
 }
 
 // ForMachine selects the update to hand a machine reporting applied: a new or
@@ -257,6 +392,7 @@ func (s *ReleaseStore) Save(verified *mcrypto.VerifiedRelease) error {
 	if linkErr != nil {
 		return fmt.Errorf("release %d can't be saved: %w", signed.Number, linkErr)
 	}
+	s.invalidateCache()
 	if s.wake != nil {
 		s.wake.Release(signed.Number)
 	}
@@ -453,26 +589,59 @@ func BuildManifestFrom(
 	}, skipped, nil
 }
 
-// DistBuildPath returns the path to `mxtp-<target>` inside distDir if it is a regular file.
+// DistBuildPath returns the path to `mxtp-<target>` inside distDir if it is a
+// regular file with no symlink ancestors or terminal symlink.
 func DistBuildPath(distDir, target string) (string, bool) {
 	p := filepath.Join(distDir, "mxtp-"+target)
-	info, err := os.Stat(p)
+	if err := safefs.CheckNoSymlinksAlong(p); err != nil {
+		return "", false
+	}
+	info, err := os.Lstat(p)
 	if err != nil || !info.Mode().IsRegular() {
 		return "", false
 	}
 	return p, true
 }
 
-// ClientBuilds hashes every `mxtp-<target>` binary present in distDir afresh.
+func openRegularNoFollow(path string) (*os.File, error) {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	root, err := safefs.OpenRootNoSymlinkAncestors(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { ignoreErr(root.Close()) }()
+	linfo, err := root.Lstat(base)
+	if err != nil {
+		return nil, err
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file: %s", base)
+	}
+	f, err := root.OpenFile(base, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil || !finfo.Mode().IsRegular() {
+		ignoreErr(f.Close())
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("not a regular file: %s", base)
+	}
+	return f, nil
+}
+
+// ClientBuilds returns the SHA-256 digest of every `mxtp-<target>` binary
+// present in distDir, caching digests by (mtime, size) so unchanged binaries
+// are not re-hashed on every request.
 func ClientBuilds(distDir string) map[string]mcrypto.ClientBuild {
 	out := map[string]mcrypto.ClientBuild{}
 	for _, target := range ClientTargets {
-		p, ok := DistBuildPath(distDir, target)
+		p := filepath.Join(distDir, "mxtp-"+target)
+		sum, ok := cachedSHA256(p)
 		if !ok {
-			continue
-		}
-		sum, err := sha256FileHex(p)
-		if err != nil {
 			continue
 		}
 		out[target] = mcrypto.ClientBuild{SHA256: sum}
@@ -481,11 +650,7 @@ func ClientBuilds(distDir string) map[string]mcrypto.ClientBuild {
 }
 
 func sha256FileHex(path string) (string, error) {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return "", fmt.Errorf("not a regular file: %w", err)
-	}
-	f, err := os.Open(filepath.Clean(path)) // #nosec G304 -- allowlisted mxtp-<os>-<arch> build under owner stateDir/dist
+	f, err := openRegularNoFollow(path)
 	if err != nil {
 		return "", err
 	}

@@ -52,6 +52,17 @@ type Server struct {
 	restartMu       sync.Mutex
 	restartExecPath string
 	skillUpdates    *skillUpdatesCache
+	unsentMu        sync.Mutex
+	unsentSet       bool
+	unsentKey       unsentCountKey
+	unsentVal       int
+	unsentAt        time.Time
+}
+
+type unsentCountKey struct {
+	generation uint64
+	latestNum  uint64
+	repoFP     uint64
 }
 
 type regFlowState struct {
@@ -166,6 +177,7 @@ func NewServer(state *hubapi.State, access hubapi.Access, opts ...Option) *Serve
 		// /mcp serves HTML to browsers and OAuth Remote MCP JSON-RPC to MCP clients.
 		if r.URL.Path == "/mcp" {
 			if hubapi.IsRemoteMCPRequest(r.Method, r.Header) {
+				webauth.MarkNoCompress(w)
 				apiMux.ServeHTTP(w, r)
 				return
 			}

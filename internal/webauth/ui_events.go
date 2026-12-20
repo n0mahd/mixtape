@@ -101,6 +101,12 @@ func (u *UIEvents) SubscriberCount() int {
 	return u.hub.SubscriberCount()
 }
 
+// SetOnFirstSubscriber registers a callback invoked when active UI subscriber
+// count transitions from 0 to 1.
+func (u *UIEvents) SetOnFirstSubscriber(fn func()) {
+	u.hub.SetOnFirstSubscriber(fn)
+}
+
 // StateFrame formats the wire SSE frame for /ui/events.
 // For generic state ticks, emits exact Rust-compatible:
 //
