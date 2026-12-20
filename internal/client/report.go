@@ -1,9 +1,11 @@
 package client
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/n0mahd/mixtape/internal/cookies"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
@@ -32,6 +35,7 @@ func BuildHarnessReports(home, sourcesDir string, managedRoots []string, mcpNote
 
 	outsideSubagents := store.OutsideSubagents(home, knowledgeDir, keep)
 	outsideInsts := store.ScanOutsideInstructions(store.Sources{Home: home, Knowledge: knowledgeDir}, keep)
+	outsideHooks := store.ScanOutsideHooks(store.Sources{Home: home, Knowledge: knowledgeDir}, keep, "")
 	outsideMCP := store.ScanOutsideMCP(home, unpinned, keep)
 
 	layouts := harness.Layouts()
@@ -39,10 +43,14 @@ func BuildHarnessReports(home, sourcesDir string, managedRoots []string, mcpNote
 	for _, l := range layouts {
 		coreKind := toCoreHarness(l.Kind)
 		present := isHarnessPresent(home, l)
+		instStatus := "missing"
+		if len(l.InstructionFiles) == 0 {
+			instStatus = "none"
+		}
 		rep := catalog.HarnessReport{
 			Kind:         coreKind,
 			Present:      present,
-			Instructions: "missing",
+			Instructions: instStatus,
 		}
 		if !present {
 			reports = append(reports, rep)
@@ -103,7 +111,36 @@ func BuildHarnessReports(home, sourcesDir string, managedRoots []string, mcpNote
 
 		if l.HasHookConfig {
 			hookPath := HookFileFor(l.Kind, filepath.Join(home, filepath.FromSlash(l.HookConfig)))
-			rep.HooksManaged = countManagedHooks(l.Kind, hookPath)
+			rep.HooksManaged = countManagedHooks(home, l.Kind, hookPath)
+		}
+		for _, oh := range outsideHooks {
+			if oh.Kind != coreKind || oh.Kept {
+				continue
+			}
+			if len(rep.HooksOutside) >= catalog.MaxOutsideHooksPerHarness {
+				break
+			}
+			var toolOwner *string
+			if oh.Owner.Kind == store.HookOwnerTool && oh.Owner.Name != "" {
+				t := store.FormatToolName(oh.Owner.Name)
+				toolOwner = &t
+			}
+			var blocked *string
+			if catalog.CommandHoldsSecret(oh.Command) {
+				b := "Holds what looks like a secret; secrets never go in git. Move it to an environment variable first"
+				blocked = &b
+			}
+			rep.HooksOutside = append(rep.HooksOutside, catalog.SanitizeOutsideHook(catalog.OutsideHookSummary{
+				Key:       oh.Key,
+				Event:     oh.Event,
+				Matcher:   oh.Matcher,
+				Command:   catalog.RedactHookCommand(oh.Command),
+				Config:    oh.Config,
+				Name:      oh.Name,
+				Timeout:   oh.Timeout,
+				ToolOwner: toolOwner,
+				Blocked:   blocked,
+			}))
 		}
 		for _, relDir := range l.AgentDirs {
 			rep.AgentsFromMixtape += countLinkedAgents(filepath.Join(home, filepath.FromSlash(relDir)), sourcesDir)
@@ -146,14 +183,19 @@ func BuildHarnessReports(home, sourcesDir string, managedRoots []string, mcpNote
 			if len(rep.InstructionsOutside) >= catalog.MaxOutsideInstructionsPerHarness {
 				break
 			}
-			lines := uint32(strings.Count(oi.OwnText, "\n")) //nolint:gosec // bounded
-			if oi.OwnText != "" {
-				lines++
+			var blockedPtr *string
+			if oi.Blocked != "" {
+				b := oi.Blocked
+				blockedPtr = &b
 			}
 			if clean, ok := catalog.SanitizeOutsideInstruction(catalog.OutsideInstructionSummary{
-				Shown: oi.Shown,
-				Lines: lines,
-				Bytes: uint32(oi.Size), //nolint:gosec // bounded
+				Key:           oi.Key,
+				Shown:         oi.Shown,
+				ImportsGlobal: oi.ImportsGlobal,
+				Lines:         oi.Lines,
+				Bytes:         uint32(oi.Size), //nolint:gosec // bounded
+				HasSecret:     oi.HasSecret,
+				Blocked:       blockedPtr,
 			}); ok {
 				rep.InstructionsOutside = append(rep.InstructionsOutside, clean)
 			}
@@ -161,18 +203,25 @@ func BuildHarnessReports(home, sourcesDir string, managedRoots []string, mcpNote
 
 		// Outside subagents for this harness.
 		for _, oa := range outsideSubagents {
-			if oa.Kind != coreKind {
+			if oa.Kind != coreKind || oa.State.Kind == store.SubagentStateSame {
 				continue
 			}
 			if len(rep.SubagentsOutside) >= catalog.MaxOutsideSubagentsPerHarness {
 				break
 			}
+			var blockedPtr *string
+			if oa.State.Kind == store.SubagentStateBlocked && oa.State.Reason != "" {
+				b := oa.State.Reason
+				blockedPtr = &b
+			}
 			if clean, ok := catalog.SanitizeOutsideSubagent(catalog.OutsideSubagentSummary{
+				Key:         oa.Key,
 				Name:        oa.Name,
 				Shown:       oa.Shown,
 				Description: oa.Description,
 				Format:      defFormatName(oa.Format),
 				HasSecret:   oa.HasSecret,
+				Blocked:     blockedPtr,
 			}); ok {
 				rep.SubagentsOutside = append(rep.SubagentsOutside, clean)
 			}
@@ -198,6 +247,34 @@ func BuildHarnessReports(home, sourcesDir string, managedRoots []string, mcpNote
 				u := om.URL
 				urlPtr = &u
 			}
+			target := ""
+			if om.Remote {
+				target = om.URL
+			} else {
+				parts := strings.Split(om.Shown, " ")
+				for i, p := range parts {
+					parts[i] = homeRelativeValue(p, home)
+				}
+				target = strings.Join(parts, " ")
+			}
+			var cmd string
+			var args []string
+			var env map[string]string
+			if !om.KeyHeld && !om.Remote {
+				cmd = homeRelativeValue(om.Command, home)
+				if len(om.Args) > 0 {
+					args = make([]string, len(om.Args))
+					for i, a := range om.Args {
+						args[i] = homeRelativeValue(a, home)
+					}
+				}
+				if len(om.Env) > 0 {
+					env = make(map[string]string, len(om.Env))
+					for k, v := range om.Env {
+						env[k] = homeRelativeValue(v, home)
+					}
+				}
+			}
 			notice := store.OutsideMCPCleanupNotice(om.Kind, om.File)
 			var noticePtr *string
 			if notice != "" {
@@ -207,13 +284,14 @@ func BuildHarnessReports(home, sourcesDir string, managedRoots []string, mcpNote
 				Key:           om.Key,
 				Name:          om.Name,
 				Transport:     om.Transport,
-				Command:       om.Command,
-				Args:          om.Args,
-				Env:           om.Env,
+				Target:        target,
+				Command:       cmd,
+				Args:          args,
+				Env:           env,
 				URL:           urlPtr,
 				HasSecrets:    om.KeyHeld,
 				SecretEnvKeys: om.SecretKeys,
-				Config:        om.Shown,
+				Config:        om.File,
 				CleanupNotice: noticePtr,
 			}); ok {
 				rep.MCPOutside = append(rep.MCPOutside, clean)
@@ -487,7 +565,15 @@ func isUnderAnyRoot(path string, roots []string) bool {
 	return false
 }
 
-func countManagedHooks(kind harness.Kind, hookPath string) uint32 {
+func countManagedHooks(home string, kind harness.Kind, hookPath string) uint32 {
+	if kind == harness.HarnessAntigravity {
+		names := make(map[string]struct{})
+		collectAntigravityHooks(hookPath, names)
+		for _, cfgDir := range store.T3AntigravityConfigDirs(home) {
+			collectAntigravityHooks(filepath.Join(cfgDir, "hooks.json"), names)
+		}
+		return uint32(len(names)) //nolint:gosec // bounded
+	}
 	raw, err := safefs.ReadBoundedRegular(hookPath, 1024*1024)
 	if err != nil {
 		return 0
@@ -499,15 +585,6 @@ func countManagedHooks(kind harness.Kind, hookPath string) uint32 {
 	obj, ok := val.AsObject()
 	if !ok {
 		return 0
-	}
-	if kind == harness.HarnessAntigravity {
-		var n uint32
-		for _, m := range obj.Members {
-			if strings.HasPrefix(m.Key, harness.AntigravityPrefix) {
-				n++
-			}
-		}
-		return n
 	}
 	hooksObj, ok := obj.Get("hooks").AsObject()
 	if !ok {
@@ -542,6 +619,160 @@ func countManagedHooks(kind harness.Kind, hookPath string) uint32 {
 		}
 	}
 	return n
+}
+
+func collectAntigravityHooks(hookPath string, out map[string]struct{}) {
+	raw, err := safefs.ReadBoundedRegular(hookPath, 1024*1024)
+	if err != nil {
+		return
+	}
+	val, err := harness.JSONCToValue(string(raw))
+	if err != nil || val == nil {
+		return
+	}
+	obj, ok := val.AsObject()
+	if !ok {
+		return
+	}
+	for _, m := range obj.Members {
+		if strings.HasPrefix(m.Key, harness.AntigravityPrefix) {
+			out[m.Key] = struct{}{}
+		}
+	}
+}
+
+func homeRelativeValue(val, home string) string {
+	h := strings.TrimRight(home, "/")
+	if h == "" {
+		return val
+	}
+	parts := strings.Split(val, "=")
+	for i, v := range parts {
+		if v == h {
+			parts[i] = "~"
+		} else if rest, ok := strings.CutPrefix(v, h+"/"); ok {
+			parts[i] = "~/" + rest
+		}
+	}
+	return strings.Join(parts, "=")
+}
+
+// BuildOutsideMemorySummaries scans unmanaged Claude Code memory notes (registered
+// projects and stray ~/.claude/projects/*/memory folders) on this machine, returning
+// zero-secret bounded summaries matching Rust report.rs:outside_memory_summaries.
+func BuildOutsideMemorySummaries(paths Paths, cfg Config, state State) []catalog.OutsideMemorySummary {
+	knowledgeDir := filepath.Join(paths.Sources, "knowledge")
+	if info, err := os.Stat(knowledgeDir); err != nil || !info.IsDir() {
+		return nil
+	}
+	var checkouts []Checkout
+	if len(state.LastProjects) > 0 {
+		checkouts = DiscoverCheckouts(cfg.ProjectRootPaths(paths.Home), state.LastProjects)
+	}
+	projects := make([]store.Project, 0, len(checkouts))
+	for _, co := range checkouts {
+		slug, err := kernel.NewSlug(co.Name)
+		if err != nil {
+			continue
+		}
+		projects = append(projects, store.Project{Name: slug, Root: co.Dir})
+	}
+	srcs := store.Sources{
+		Home:      paths.Home,
+		Knowledge: knowledgeDir,
+		Projects:  projects,
+	}
+	// Empty keep: the hub filters remote rows by machine-qualified Keep::remote_key.
+	projGroups, strayGroups := store.OutsideMemoryForMachine(srcs, catalog.Keep{}, cfg.Machine)
+	var out []catalog.OutsideMemorySummary
+
+	inspectNote := func(filePath, storePath string) (same, hasSecret bool, blocked *string) {
+		if symErr := safefs.CheckNoSymlinksAlong(filePath); symErr != nil {
+			b := "It sits behind a symlink; Mixtape only reads regular files"
+			return false, false, &b
+		}
+		raw, rErr := safefs.ReadBoundedRegular(filePath, maxMemoryNoteBytes)
+		if rErr != nil {
+			if errors.Is(rErr, safefs.ErrTooLarge) {
+				b := "It is larger than 1 MB"
+				return false, false, &b
+			}
+			b := "It couldn't be read safely"
+			return false, false, &b
+		}
+		if storeBytes, sErr := safefs.ReadBoundedRegular(storePath, maxMemoryNoteBytes); sErr == nil && bytes.Equal(storeBytes, raw) {
+			return true, false, nil
+		}
+		if !utf8.Valid(raw) {
+			b := "It isn't valid UTF-8 text"
+			return false, false, &b
+		}
+		if _, found := secret.FirstLine(string(raw)); found {
+			b := "Holds what looks like a secret; secrets never go in git. Remove the secret first"
+			return false, true, &b
+		}
+		return false, false, nil
+	}
+
+	for _, group := range projGroups {
+		folderKey := filepath.Base(filepath.Dir(group.Dir))
+		projSlug, slugErr := kernel.NewSlug(group.Project)
+		if slugErr != nil {
+			continue
+		}
+		for _, file := range group.Files {
+			if len(out) >= catalog.MaxOutsideMemory {
+				return out
+			}
+			shown := group.Shown + "/" + file
+			filePath := filepath.Join(group.Dir, file)
+			storePath := filepath.Join(knowledgeDir, "memory", "projects", group.Project, file)
+			same, hasSec, blocked := inspectNote(filePath, storePath)
+			if same {
+				continue
+			}
+			pCopy := projSlug
+			if clean, ok := catalog.SanitizeOutsideMemory(catalog.OutsideMemorySummary{
+				Key:       catalog.KeepKey(catalog.KeepMemory, shown),
+				File:      file,
+				Shown:     shown,
+				Project:   &pCopy,
+				FolderKey: folderKey,
+				HasSecret: hasSec,
+				Blocked:   blocked,
+			}); ok {
+				out = append(out, clean)
+			}
+		}
+	}
+
+	for _, stray := range strayGroups {
+		folderKey := filepath.Base(filepath.Dir(stray.Dir))
+		for _, file := range stray.Files {
+			if len(out) >= catalog.MaxOutsideMemory {
+				return out
+			}
+			shown := stray.Shown + "/" + file
+			filePath := filepath.Join(stray.Dir, file)
+			storePath := filepath.Join(knowledgeDir, "memory", file)
+			same, hasSec, blocked := inspectNote(filePath, storePath)
+			if same {
+				continue
+			}
+			if clean, ok := catalog.SanitizeOutsideMemory(catalog.OutsideMemorySummary{
+				Key:       catalog.KeepKey(catalog.KeepMemory, shown),
+				File:      file,
+				Shown:     shown,
+				Project:   nil,
+				FolderKey: folderKey,
+				HasSecret: hasSec,
+				Blocked:   blocked,
+			}); ok {
+				out = append(out, clean)
+			}
+		}
+	}
+	return out
 }
 
 func countLinkedAgents(dir, sourcesDir string) uint32 {

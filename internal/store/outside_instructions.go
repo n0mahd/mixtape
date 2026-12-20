@@ -18,15 +18,18 @@ import (
 // OutsideInstruction describes an unmanaged global instruction file discovered in a
 // harness directory (including T3 Code isolated Antigravity profiles).
 type OutsideInstruction struct {
-	Key       string
-	Kind      kernel.HarnessKind
-	Path      string
-	Shown     string
-	IsSymlink bool
-	Kept      bool
-	Blocked   string
-	OwnText   string
-	Size      uint64
+	Key           string
+	Kind          kernel.HarnessKind
+	Path          string
+	Shown         string
+	IsSymlink     bool
+	ImportsGlobal bool
+	HasSecret     bool
+	Kept          bool
+	Blocked       string
+	OwnText       string
+	Lines         uint32
+	Size          uint64
 }
 
 // ScanOutsideInstructions scans every harness's global instruction files under
@@ -72,7 +75,7 @@ func ScanOutsideInstructionsForMachine(srcs Sources, keep catalog.Keep, machine 
 			return
 		}
 
-		ownText, blocked, size := inspectOutsideInstruction(srcs.Home, full, globalAgents, globalText, isLink)
+		ownText, blocked, importsGlobal, hasSecret, lines, size := inspectOutsideInstruction(srcs.Home, full, globalAgents, globalText, isLink)
 		if blocked == "" && strings.TrimSpace(ownText) == "" {
 			// File only imports or matches global AGENTS.md; nothing outside to bring in.
 			return
@@ -82,15 +85,18 @@ func ScanOutsideInstructionsForMachine(srcs Sources, keep catalog.Keep, machine 
 			kept = keep.KeepsRemote(catalog.KeepInstruction, machine, shown)
 		}
 		out = append(out, OutsideInstruction{
-			Key:       catalog.KeepKey(catalog.KeepInstruction, shown),
-			Kind:      kind,
-			Path:      full,
-			Shown:     shown,
-			IsSymlink: isLink,
-			Kept:      kept,
-			Blocked:   blocked,
-			OwnText:   ownText,
-			Size:      size,
+			Key:           catalog.KeepKey(catalog.KeepInstruction, shown),
+			Kind:          kind,
+			Path:          full,
+			Shown:         shown,
+			IsSymlink:     isLink,
+			ImportsGlobal: importsGlobal,
+			HasSecret:     hasSecret,
+			Kept:          kept,
+			Blocked:       blocked,
+			OwnText:       ownText,
+			Lines:         lines,
+			Size:          size,
 		})
 	}
 
@@ -140,44 +146,65 @@ func ReadOutsideInstructionOwnText(srcs Sources, fullPath string) (string, error
 	return own, nil
 }
 
-func inspectOutsideInstruction(home, full, globalAgents, globalText string, isLink bool) (ownText, blocked string, size uint64) {
+func countTextLines(s string) uint32 {
+	if s == "" {
+		return 0
+	}
+	n := strings.Count(s, "\n") + 1
+	if strings.HasSuffix(s, "\n") {
+		n--
+	}
+	if n < 0 {
+		return 0
+	}
+	return uint32(n) // #nosec G115 -- bounded by MaxEditBytes
+}
+
+func inspectOutsideInstruction(home, full, globalAgents, globalText string, isLink bool) (ownText, blocked string, importsGlobal, hasSecret bool, lines uint32, size uint64) {
 	ok, err := checkNoSymlinksUnder(home, full, false)
 	if err != nil || isLink {
 		// Symlinked ancestor or symlink target: surface it as blocked rather than silently following.
-		return "", "Symlinked instruction file; resolve it manually before bringing in", 0
+		return "", "Symlinked instruction file; resolve it manually before bringing in", false, false, 0, 0
 	}
 	if !ok {
-		return "", "", 0
+		return "", "", false, false, 0, 0
 	}
 	fi, err := os.Lstat(full)
 	if err != nil || !fi.Mode().IsRegular() {
-		return "", "", 0
+		return "", "", false, false, 0, 0
 	}
 	if fi.Size() > catalog.MaxEditBytes {
-		return "", "File is larger than Mixtape's 512 KiB instruction limit", uint64(fi.Size()) // #nosec G115 -- > MaxEditBytes implies positive
+		return "", "File is larger than Mixtape's 512 KiB instruction limit", false, false, 0, uint64(fi.Size()) // #nosec G115 -- > MaxEditBytes implies positive
 	}
 	data, err := safefs.ReadBoundedRegular(full, catalog.MaxEditBytes)
 	if err != nil {
-		return "", "Could not read file", 0
+		return "", "Could not read file", false, false, 0, 0
 	}
 	if !utf8.Valid(data) {
-		return "", "File is not valid UTF-8 text", uint64(len(data))
+		return "", "File is not valid UTF-8 text", false, false, 0, uint64(len(data))
 	}
 	raw := string(data)
 	dir := filepath.Dir(full)
+	for _, line := range strings.Split(raw, "\n") {
+		if harness.IsMixtapeImport(line, globalAgents, nil, dir, home) {
+			importsGlobal = true
+			break
+		}
+	}
 	own := stripMixtapeImports(raw, globalAgents, dir, home)
 	if strings.TrimSpace(own) == "" {
-		return "", "", uint64(len(data))
+		return "", "", importsGlobal, false, 0, uint64(len(data))
 	}
+	lines = countTextLines(own)
 	if globalText != "" && harness.Contained(own, globalText, func(line string) bool {
 		return harness.IsMixtapeImport(line, globalAgents, nil, dir, home)
 	}) {
-		return "", "", uint64(len(data))
+		return "", "", importsGlobal, false, 0, uint64(len(data))
 	}
-	if secret.InScript(own) {
-		return "", "Looks like it holds a key or token", uint64(len(data))
+	if _, found := secret.FirstLine(own); found || secret.InScript(own) {
+		return "", secretBlockedMsg, importsGlobal, true, lines, uint64(len(data))
 	}
-	return own, "", uint64(len(data))
+	return own, "", importsGlobal, false, lines, uint64(len(data))
 }
 
 func stripMixtapeImports(text, globalAgents, dir, home string) string {

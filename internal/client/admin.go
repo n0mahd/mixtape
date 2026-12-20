@@ -973,6 +973,11 @@ func (r *adminRunner) runMCPSecrets(ctx context.Context, a parsedAdminArgs) erro
 		if err != nil {
 			return err
 		}
+		if _, hasSecrets := v["secrets"]; !hasSecrets {
+			if keys, hasKeys := v["keys"]; hasKeys {
+				v["secrets"] = keys
+			}
+		}
 		if a.isJSON() {
 			return r.printResp(a, v, "")
 		}
@@ -1183,6 +1188,9 @@ func (r *adminRunner) runSync(ctx context.Context, a parsedAdminArgs, verb strin
 			return r.printResp(a, v, "")
 		}
 		live, okLive := v["live"].(bool)
+		if !okLive {
+			live, okLive = v["active"].(bool)
+		}
 		live = okLive && live
 		paused, okPaused := v["paused"].(bool)
 		paused = okPaused && paused
@@ -1208,6 +1216,8 @@ func (r *adminRunner) runSync(ctx context.Context, a parsedAdminArgs, verb strin
 			writeFmt(r.stdout, "Background sync: on, about %d hours left\n", left)
 		}
 		if f, ok := v["latest_update"].(float64); ok {
+			writeFmt(r.stdout, "Latest update: %d\n", uint64(f))
+		} else if f, ok := v["latest_release"].(float64); ok {
 			writeFmt(r.stdout, "Latest update: %d\n", uint64(f))
 		} else {
 			writeLine(r.stdout, "Latest update: none yet")
@@ -1704,11 +1714,59 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 		if err != nil {
 			return err
 		}
+		sink := cookies.LoadSinkState(paths.CookiesState)
+		pol, _, polErr := NewCookieTransport().FetchPolicy(ctx, cfg.Hub, cfg.Token.Expose(), nil)
 		if slices.Contains(args[1:], "--json") {
-			return writePrettyJSON(stdout, cfg.Cookies)
+			var hubJSON any
+			if polErr != nil {
+				hubJSON = map[string]any{"error": polErr.Error()}
+			} else if pol != nil {
+				hubJSON = map[string]any{
+					"enabled":        pol.Enabled,
+					"role":           pol.Role,
+					"browser":        pol.Browser,
+					"policy_version": pol.Policy.Version,
+				}
+			}
+			browsers := cfg.Cookies.Browsers
+			if browsers == nil {
+				browsers = []string{}
+			}
+			return writePrettyJSON(stdout, map[string]any{
+				"consent": map[string]any{
+					"source": cfg.Cookies.Source,
+					"sink":   cfg.Cookies.Sink,
+				},
+				"cdp_port": cfg.Cookies.EffectiveCDPPort(),
+				"browsers": browsers,
+				"sink": map[string]any{
+					"applied_gen": sink.AppliedGen,
+					"injected":    len(sink.Injected),
+					"injected_at": sink.InjectedAt,
+				},
+				"hub": hubJSON,
+			})
 		}
-		writeFmt(stdout, "Cookie sync local consent: source=%v, sink=%v, cdp-port=%d\n",
-			cfg.Cookies.Source, cfg.Cookies.Sink, cfg.Cookies.EffectiveCDPPort())
+		srcWord := "off"
+		if cfg.Cookies.Source {
+			srcWord = "on"
+		}
+		writeFmt(stdout, "This machine: source consent %s, sink controlled by hub (CDP port %d).\n",
+			srcWord, cfg.Cookies.EffectiveCDPPort())
+		if len(cfg.Cookies.Browsers) > 0 {
+			writeFmt(stdout, "Reads: %s\n", strings.Join(cfg.Cookies.Browsers, ", "))
+		}
+		switch {
+		case polErr != nil:
+			writeFmt(stdout, "The hub couldn't be asked: %v\n", polErr)
+		case pol != nil && !pol.Enabled:
+			writeLine(stdout, "The hub: cookie sync off.")
+		case pol != nil:
+			writeFmt(stdout, "The hub: this machine's role is %s.\n", pol.Role.Slug())
+		}
+		if len(sink.Injected) > 0 || sink.AppliedGen > 0 {
+			writeFmt(stdout, "Injected: %d cookies, generation %d.\n", len(sink.Injected), sink.AppliedGen)
+		}
 		return nil
 	case "discover":
 		var blocked []string
@@ -1805,53 +1863,118 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 		if err != nil {
 			return err
 		}
-		for i := 1; i < len(args); i++ {
-			switch args[i] {
+		var enableSource, enableSink bool
+		var browsers []string
+		rest := args[1:]
+		for len(rest) > 0 {
+			arg := rest[0]
+			rest = rest[1:]
+			switch arg {
 			case "--source":
-				cfg.Cookies.Source = true
+				enableSource = true
 			case "--sink":
-				cfg.Cookies.Sink = true
+				enableSink = true
 			case "--cdp-port":
-				if i+1 >= len(args) {
+				if len(rest) == 0 {
 					return errors.New("--cdp-port requires a port")
 				}
-				p, pErr := strconv.ParseUint(args[i+1], 10, 16)
+				val := rest[0]
+				rest = rest[1:]
+				p, pErr := strconv.ParseUint(val, 10, 16)
 				if pErr != nil || p == 0 {
 					return errors.New("invalid --cdp-port")
 				}
 				cfg.Cookies.CDPPort = uint16(p)
-				i++
 			case "--browser":
-				if i+1 >= len(args) {
+				if len(rest) == 0 {
 					return errors.New("--browser requires a browser spec")
 				}
-				cfg.Cookies.Browsers = append(cfg.Cookies.Browsers, args[i+1])
-				i++
+				spec := rest[0]
+				rest = rest[1:]
+				slug, _, _ := strings.Cut(spec, ":")
+				if _, ok := cookies.BrowserFromSlug(strings.ToLower(slug)); !ok {
+					return fmt.Errorf("%q isn't a browser mxtp knows", spec)
+				}
+				browsers = append(browsers, spec)
 			}
+		}
+		if !enableSource && !enableSink {
+			return errors.New("pass --source, --sink, or both")
+		}
+		cfg.Cookies.Source = cfg.Cookies.Source || enableSource
+		cfg.Cookies.Sink = cfg.Cookies.Sink || enableSink
+		if len(browsers) > 0 {
+			cfg.Cookies.Browsers = browsers
 		}
 		if err := cfg.Save(paths.Config); err != nil {
 			return err
 		}
-		writeLine(stdout, "Updated local cookie sync consent in client.toml.")
+		cookies.ReportConsent(ctx, cookies.SyncConfig{
+			Home:      paths.Home,
+			StatePath: paths.CookiesState,
+			HubURL:    cfg.Hub,
+			Token:     cfg.Token.Expose(),
+			Local: cookies.LocalConfig{
+				Source:   cfg.Cookies.Source,
+				Sink:     cfg.Cookies.Sink,
+				Browsers: cfg.Cookies.Browsers,
+				CDPPort:  cfg.Cookies.EffectiveCDPPort(),
+			},
+		}, NewCookieTransport())
+		if enableSource {
+			writeLine(stdout, "This machine may now send its browser's cookies to the hub, once the owner makes it a source there; only cookies the owner's policy keeps leave it.")
+		}
+		if enableSink {
+			writeFmt(stdout, "Sinks are controlled from the hub (set this machine's role to Sink or Both there). Saved CDP port %d; run `mxtp cookies launch` to open a synced Chromium browser.\n", cfg.Cookies.EffectiveCDPPort())
+		}
 		return nil
 	case "disable":
 		cfg, err := LoadConfig(paths.Config)
 		if err != nil {
 			return err
 		}
-		if slices.Contains(args[1:], "--source") {
+		disableSource := slices.Contains(args[1:], "--source")
+		disableSink := slices.Contains(args[1:], "--sink")
+		if !disableSource && !disableSink {
+			disableSource = true
+			disableSink = true
+		}
+		var rmErr error
+		if disableSink {
+			n, err := cookies.RemoveInjected(ctx, paths.CookiesState, cfg.Cookies.EffectiveCDPPort())
+			if err != nil {
+				rmErr = err
+			} else if n > 0 {
+				writeFmt(stdout, "Removed the %d cookies mxtp injected into the browser.\n", n)
+			}
+		}
+		if disableSource {
 			cfg.Cookies.Source = false
-		} else if slices.Contains(args[1:], "--sink") {
-			cfg.Cookies.Sink = false
-		} else {
-			cfg.Cookies.Source = false
+		}
+		if disableSink {
 			cfg.Cookies.Sink = false
 		}
 		if err := cfg.Save(paths.Config); err != nil {
 			return err
 		}
-		writeLine(stdout, "Withdrew local cookie sync consent.")
-		return nil
+		cookies.ReportConsent(ctx, cookies.SyncConfig{
+			Home:      paths.Home,
+			StatePath: paths.CookiesState,
+			HubURL:    cfg.Hub,
+			Token:     cfg.Token.Expose(),
+			Local: cookies.LocalConfig{
+				Source:   cfg.Cookies.Source,
+				Sink:     cfg.Cookies.Sink,
+				Browsers: cfg.Cookies.Browsers,
+				CDPPort:  cfg.Cookies.EffectiveCDPPort(),
+			},
+		}, NewCookieTransport())
+		srcWord := "off"
+		if cfg.Cookies.Source {
+			srcWord = "on"
+		}
+		writeFmt(stdout, "This machine's source consent: %s (sinks are controlled from the hub).\n", srcWord)
+		return rmErr
 	case "sync":
 		cfg, err := LoadConfig(paths.Config)
 		if err != nil {
@@ -1863,11 +1986,12 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 			Browsers: cfg.Cookies.Browsers,
 			CDPPort:  cfg.Cookies.EffectiveCDPPort(),
 		}
-		if err := runCookieSyncOnce(ctx, paths, cfg, localCfg, NewCookieTransport(), nil); err != nil {
-			return err
+		force := slices.Contains(args[1:], "--force")
+		ticked, err := runCookieSyncDetailed(ctx, paths, cfg, localCfg, NewCookieTransport(), nil, force)
+		for _, line := range ticked.Lines {
+			writeLine(stdout, line)
 		}
-		writeLine(stdout, "Cookie sync pass completed.")
-		return nil
+		return err
 	case "doctor":
 		osKind := cookies.OSLinux
 		if runtime.GOOS == "darwin" {

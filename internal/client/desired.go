@@ -74,6 +74,7 @@ type DesiredT3Theme struct {
 type Desired struct {
 	Skills            []DesiredSkill
 	ExcludedSkills    map[string]struct{}
+	Machine           string
 	Placements        catalog.Placements
 	PlacementsInvalid bool
 	Instructions      string
@@ -91,6 +92,66 @@ type Desired struct {
 	Problems          []string
 	Typed             []catalog.ReportedProblem
 	MissingRequires   map[string][]string
+}
+
+// skillsIn scans dir (inside repo) for skill folders, validating each with
+// store.InstallableFolder and reporting skipped skills with ProblemSkillSkipped.
+func skillsIn(dir, repo string, problems *[]string, typed *[]catalog.ReportedProblem) map[string]string {
+	skip := func(name, text string) {
+		*problems = append(*problems, text)
+		*typed = append(*typed, catalog.ReportedProblem{
+			Kind: catalog.ProblemSkillSkipped{Name: name},
+			Text: text,
+		})
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]string)
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		meta, lerr := os.Lstat(path)
+		if lerr != nil {
+			continue
+		}
+		isLink := meta.Mode()&os.ModeSymlink != 0
+		_, mdErr := os.Lstat(filepath.Join(path, "SKILL.md"))
+		hasEntry := mdErr == nil
+		if !isLink && (!meta.IsDir() || !hasEntry) {
+			continue
+		}
+		if instErr := store.InstallableFolder(path, "SKILL.md", repo); instErr != nil {
+			skip(name, fmt.Sprintf("skill %s skipped: %v", name, instErr))
+			continue
+		}
+		if _, slugErr := kernel.NewSlug(name); slugErr != nil {
+			skip(name, fmt.Sprintf("skill folder %q skipped: its name isn't lowercase-with-hyphens", name))
+			continue
+		}
+		if name == harness.ClaudePluginName {
+			skip(name, fmt.Sprintf("skill %s skipped: the name is kept for Mixtape's MCP plugin in Claude Code", name))
+			continue
+		}
+		out[name] = path
+	}
+	return out
+}
+
+func skillRequires(skillDir string) []string {
+	raw, err := safefs.ReadBoundedRegular(filepath.Join(skillDir, "SKILL.md"), 256*1024)
+	if err != nil {
+		return nil
+	}
+	fm, err := store.ParseSkillFrontmatter(string(raw))
+	if err != nil {
+		return nil
+	}
+	return slices.Clone(fm.Requires)
 }
 
 // ReadDesired loads skills, placements, instructions, hooks, commands, subagents,
@@ -113,56 +174,45 @@ func ReadDesired(knowledgeDir, publicDir string) Desired {
 	out.Placements = cat.Placements
 	if cat.PlacementsError != nil {
 		out.PlacementsInvalid = true
-	}
-	for _, p := range cat.Problems {
-		out.Problems = append(out.Problems, fmt.Sprintf("%s: %s", p.Path, p.Message))
+		out.Problems = append(out.Problems, fmt.Sprintf("%s: %s", filepath.Join(knowledgeDir, filepath.FromSlash(catalog.PlacementsFile)), *cat.PlacementsError))
 	}
 
-	seenSkills := make(map[string]int)
-	for _, sk := range cat.Skills {
-		var baseDir, repoDir string
-		switch sk.Home.Kind {
-		case catalog.SkillHomePrivate:
-			baseDir = filepath.Join(knowledgeDir, "skills", sk.Name.String())
-			repoDir = knowledgeDir
-		case catalog.SkillHomePublic:
-			baseDir = filepath.Join(publicDir, sk.Name.String())
-			repoDir = publicDir
-		case catalog.SkillHomeProject:
-			continue
-		default:
-			continue
+	seenSkills := make(map[string]struct{})
+	addScanned := func(scanned map[string]string, home catalog.SkillHome, dupCheck bool) {
+		names := make([]string, 0, len(scanned))
+		for n := range scanned {
+			names = append(names, n)
 		}
-		if _, statErr := os.Lstat(filepath.Join(baseDir, "SKILL.md")); statErr != nil {
-			continue
+		slices.Sort(names)
+		for _, name := range names {
+			baseDir := scanned[name]
+			if dupCheck {
+				if _, dup := seenSkills[name]; dup {
+					msg := fmt.Sprintf("skill %s is in both the knowledge repo and the public skills repo; using the knowledge copy", name)
+					out.Problems = append(out.Problems, msg)
+					out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemSkillSkipped{Name: name}, Text: msg})
+					continue
+				}
+			}
+			slug, err := kernel.NewSlug(name)
+			if err != nil {
+				continue
+			}
+			placement := cat.Placements.Of(home, slug)
+			seenSkills[name] = struct{}{}
+			out.Skills = append(out.Skills, DesiredSkill{
+				Name:      name,
+				SourceDir: baseDir,
+				Placement: placement,
+				Requires:  skillRequires(baseDir),
+			})
 		}
-		name := sk.Name.String()
-		if instErr := store.InstallableFolder(baseDir, "SKILL.md", repoDir); instErr != nil {
-			msg := fmt.Sprintf("skill %s skipped: %v", name, instErr)
-			out.Problems = append(out.Problems, msg)
-			out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemSkillSkipped{Name: name}, Text: msg})
-			continue
-		}
-		if name == harness.ClaudePluginName {
-			msg := fmt.Sprintf("skill %s skipped: the name is kept for Mixtape's MCP plugin in Claude Code", name)
-			out.Problems = append(out.Problems, msg)
-			out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemSkillSkipped{Name: name}, Text: msg})
-			continue
-		}
-		if _, dup := seenSkills[name]; dup {
-			msg := fmt.Sprintf("skill %s is in both the knowledge repo and the public skills repo; using the knowledge copy", name)
-			out.Problems = append(out.Problems, msg)
-			out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemSkillSkipped{Name: name}, Text: msg})
-			continue
-		}
-		placement := cat.Placements.Of(sk.Home, sk.Name)
-		seenSkills[name] = len(out.Skills)
-		out.Skills = append(out.Skills, DesiredSkill{
-			Name:      name,
-			SourceDir: baseDir,
-			Placement: placement,
-			Requires:  slices.Clone(sk.Requires),
-		})
+	}
+	if knowledgeDir != "" {
+		addScanned(skillsIn(filepath.Join(knowledgeDir, "skills"), knowledgeDir, &out.Problems, &out.Typed), catalog.PrivateHome(), false)
+	}
+	if publicDir != "" {
+		addScanned(skillsIn(publicDir, publicDir, &out.Problems, &out.Typed), catalog.PublicHome(), true)
 	}
 
 	if knowledgeDir != "" {
@@ -463,6 +513,7 @@ func AddBuiltins(paths Paths, desired *Desired, writeFiles bool) []string {
 // placement rules (`machines-on`/`machines-off`) and `requires` binaries/paths.
 // Returns human-readable skip notes.
 func (d *Desired) KeepWhatRunsHere(home, machine string) []string {
+	d.Machine = machine
 	var skipped []string
 	if d.ExcludedSkills == nil {
 		d.ExcludedSkills = make(map[string]struct{})
@@ -580,17 +631,17 @@ func resolvePathAt(home string, p catalog.PathAt) (string, bool) {
 func checkPathNeed(absPath string, needFile, needRunnable bool) string {
 	info, err := os.Stat(absPath)
 	if err != nil {
-		return "isn't on this machine"
+		return "is not on this machine"
 	}
 	if needFile && !info.Mode().IsRegular() {
-		return "isn't a file on this machine"
+		return "is not a file on this machine"
 	}
 	if needRunnable {
 		if !info.Mode().IsRegular() {
-			return "isn't a file on this machine"
+			return "is not a file on this machine"
 		}
 		if info.Mode().Perm()&0o111 == 0 {
-			return "isn't executable on this machine"
+			return "is not runnable on this machine"
 		}
 	}
 	return ""

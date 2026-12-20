@@ -567,6 +567,10 @@ func runInSession(ctx context.Context, paths Paths, mode runMode, afterSelfUpdat
 			for _, held := range returned.Held {
 				writeFmt(stderr, "problem: %s\n", held)
 			}
+			instReturned := QueueNewInstructions(paths, cfg, pass.State, NowSecs())
+			for _, held := range instReturned.Held {
+				writeFmt(stderr, "problem: %s\n", held)
+			}
 			flushed := FlushOutbox(ctx, paths.Outbox, cfg, defaultHubHTTP, &sess.backoff, time.Now())
 			for _, s := range flushed.Sent {
 				writeFmt(stdout, "Sent the proposal %s %s to the hub.\n", s.Kind.Word(), s.Name)

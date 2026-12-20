@@ -99,11 +99,16 @@ func (e ViewError) Error() string {
 }
 
 // ReadSkillViewFile reads file inside folderRel of root up to maxBytes, refusing
-// links anywhere along the path and non-regular files.
+// links anywhere along the path and non-regular files. folderRel may be "." to
+// read a validated repo-relative file directly under root.
 func ReadSkillViewFile(root, folderRel, file string, maxBytes int64) ([]byte, error) {
-	fParts, err := checkRepoRel(folderRel)
-	if err != nil {
-		return nil, ViewError{Kind: ViewErrMissing}
+	var fParts []string
+	if folderRel != "." {
+		var err error
+		fParts, err = checkRepoRel(folderRel)
+		if err != nil {
+			return nil, ViewError{Kind: ViewErrMissing}
+		}
 	}
 	fileParts, err := checkRepoRel(file)
 	if err != nil {

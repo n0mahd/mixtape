@@ -405,6 +405,11 @@ func runCookieSyncLoop(ctx context.Context, paths Paths) {
 }
 
 func runCookieSyncOnce(ctx context.Context, paths Paths, cfg Config, localCfg cookies.LocalConfig, transport *cookies.HTTPHubTransport, engine *cookies.Engine) error {
+	_, err := runCookieSyncDetailed(ctx, paths, cfg, localCfg, transport, engine, false)
+	return err
+}
+
+func runCookieSyncDetailed(ctx context.Context, paths Paths, cfg Config, localCfg cookies.LocalConfig, transport *cookies.HTTPHubTransport, engine *cookies.Engine, force bool) (cookies.Ticked, error) {
 	explicit := engine == nil
 	if engine == nil {
 		engine = cookies.NewEngine(cookies.CurrentOS())
@@ -418,15 +423,18 @@ func runCookieSyncOnce(ctx context.Context, paths Paths, cfg Config, localCfg co
 		Local:     localCfg,
 	}
 	var ticked cookies.Ticked
-	if explicit {
+	switch {
+	case force:
+		ticked = cookies.TickForce(ctx, syncCfg, transport, engine, true)
+	case explicit:
 		ticked = cookies.TickExplicit(ctx, syncCfg, transport, engine)
-	} else {
+	default:
 		ticked = cookies.Tick(ctx, syncCfg, transport, engine)
 	}
 	if len(ticked.Problems) > 0 {
-		return errors.New(strings.Join(ticked.Problems, "; "))
+		return ticked, errors.New(strings.Join(ticked.Problems, "; "))
 	}
-	return nil
+	return ticked, nil
 }
 
 func runBoardSyncLoop(ctx context.Context, paths Paths) {

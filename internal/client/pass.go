@@ -310,7 +310,7 @@ func applyReleaseCopies(
 	skipped := desired.KeepWhatRunsHere(paths.Home, cfg.Machine)
 	out.missingRequires = desired.MissingRequires
 	out.typed = append(out.typed, desired.Typed...)
-	out.standing = append(out.standing, skipped...)
+	saidOnce(paths, skipped, dryRun, out)
 
 	if desired.MCP != nil {
 		desired.MCP.Machine = cfg.Machine
@@ -350,8 +350,17 @@ func applyReleaseCopies(
 	checkouts := DiscoverCheckouts(cfg.ProjectRootPaths(paths.Home), manifest.Projects)
 	out.checkouts = checkouts
 
+	knowledgeRemote := ""
+	for _, s := range manifest.Sources {
+		if s.ID.Kind == "knowledge" && s.Remote != nil {
+			knowledgeRemote = *s.Remote
+			break
+		}
+	}
+	memStore := ResolveMemoryStore(cfg.MemoryStore, cfg.AdoptRoots(paths.Home), paths.Home, paths.Sources, knowledgeRemote)
+
 	stateDir := filepath.Dir(paths.State)
-	plan := PlanMachine(paths.Home, desired, managedRoots, checkouts, stateDir)
+	plan := PlanMachineWithMemory(paths.Home, desired, managedRoots, checkouts, stateDir, memStore)
 	out.problems = append(out.problems, plan.Conflicts...)
 	out.leftAlone = append(out.leftAlone, plan.LeftAlone...)
 	out.typed = append(out.typed, plan.Typed...)
@@ -561,6 +570,52 @@ func clearBusyCounter(paths Paths) {
 	}
 }
 
+// saidOnce matches Rust pass.rs:said_once: skipped hooks/skills stay in the
+// hub report every pass (standing) and are printed to stdout the first time
+// (or on every dry run / status) using hooks-skipped beside state.json.
+func saidOnce(paths Paths, lines []string, dryRun bool, out *passOutcome) {
+	file := filepath.Join(filepath.Dir(paths.State), "hooks-skipped")
+	before := make(map[string]struct{})
+	if raw, err := safefs.ReadBoundedRegular(file, 256*1024); err == nil {
+		for _, l := range strings.Split(string(raw), "\n") {
+			if l != "" {
+				before[l] = struct{}{}
+			}
+		}
+	}
+	now := make(map[string]struct{}, len(lines))
+	for _, l := range lines {
+		if l == "" {
+			continue
+		}
+		now[l] = struct{}{}
+		if dryRun {
+			out.lines = append(out.lines, l)
+		} else if _, seen := before[l]; !seen {
+			out.lines = append(out.lines, l)
+		}
+	}
+	out.standing = append(out.standing, lines...)
+	if dryRun || equalKeySets(now, before) {
+		return
+	}
+	if len(now) == 0 {
+		if rmErr := os.Remove(file); rmErr != nil && !os.IsNotExist(rmErr) {
+			_ = rmErr
+		}
+		return
+	}
+	sorted := make([]string, 0, len(now))
+	for l := range now {
+		sorted = append(sorted, l)
+	}
+	slices.Sort(sorted)
+	data := []byte(strings.Join(sorted, "\n") + "\n")
+	if wErr := writePrivateConfig(file, data); wErr != nil {
+		_ = wErr
+	}
+}
+
 func finishBusyPass(paths Paths, cfg Config, state State, now uint64, keeper Keeper, out *passOutcome) PassResult {
 	out.lines = append(out.lines, "another mxtp run is busy with this login's files, so this one changed nothing")
 	return finishPass(paths, cfg, state.Clone(), false, nil, now, keeper, out)
@@ -622,6 +677,7 @@ func finishPass(paths Paths, cfg Config, next State, failed bool, changed *uint6
 		Overrides:               ovPtr,
 		T3OverlayEnabled:        IsT3OverlayEnabledReport(paths),
 		MissingRequires:         catalog.SanitizeMissingRequires(out.missingRequires),
+		MemoryOutside:           BuildOutsideMemorySummaries(paths, cfg, next),
 		CookieDomainsDiscovered: BuildDiscoveredCookieDomains(paths.Home, cfg),
 	}
 

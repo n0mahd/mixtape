@@ -15,6 +15,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/harness"
 	"github.com/n0mahd/mixtape/internal/overlay"
 	"github.com/n0mahd/mixtape/internal/safefs"
+	"github.com/n0mahd/mixtape/internal/store"
 )
 
 // ActionKind identifies one atomic filesystem operation in a sync plan.
@@ -65,6 +66,12 @@ type Plan struct {
 // PlanMachine computes the complete reconciliation plan for all present harnesses
 // on home using desired items, managed roots, and discovered project checkouts.
 func PlanMachine(home string, desired Desired, managedRoots []string, checkouts []Checkout, stateDir string) Plan {
+	return PlanMachineWithMemory(home, desired, managedRoots, checkouts, stateDir, MemoryStore{})
+}
+
+// PlanMachineWithMemory is PlanMachine with an optional writable MemoryStore for
+// linking Claude Code's per-project memory folders.
+func PlanMachineWithMemory(home string, desired Desired, managedRoots []string, checkouts []Checkout, stateDir string, memStore MemoryStore) Plan {
 	plan := Plan{
 		MCP: MCPNotes{
 			Written: make(map[kernel.HarnessKind][]string),
@@ -113,7 +120,7 @@ func PlanMachine(home string, desired Desired, managedRoots []string, checkouts 
 		planT3Themes(home, desired, &plan)
 	}
 	if !desired.PlacementsInvalid {
-		planProjectCheckouts(home, checkouts, desired, &plan)
+		planProjectCheckouts(home, present, checkouts, desired, managedRoots, memStore, &plan)
 	}
 
 	return plan
@@ -1151,33 +1158,229 @@ func planT3Themes(home string, desired Desired, plan *Plan) {
 	}
 }
 
-func planProjectCheckouts(home string, checkouts []Checkout, desired Desired, plan *Plan) {
+const projectOwnSkillsDir = ".agents/skills"
+
+func projectHolders(present []harness.Layout, co Checkout, name string) []string {
+	holders := []string{projectOwnSkillsDir}
+	for _, l := range present {
+		for _, d := range l.ProjectSkillDirs {
+			if !slices.Contains(holders, d) && co.Covers(d+"/"+name) {
+				holders = append(holders, d)
+			}
+		}
+	}
+	return holders
+}
+
+func relativeLinkTarget(dir, target, coRoot string) string {
+	cleanRoot := filepath.Clean(coRoot)
+	cleanTarget := filepath.Clean(target)
+	if cleanTarget == cleanRoot || strings.HasPrefix(cleanTarget, cleanRoot+string(filepath.Separator)) {
+		if rel, err := filepath.Rel(dir, cleanTarget); err == nil {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return target
+}
+
+func planProjectCheckouts(home string, present []harness.Layout, checkouts []Checkout, desired Desired, managedRoots []string, memStore MemoryStore, plan *Plan) {
+	allProjectSkillDirs := make(map[string]struct{})
+	for _, l := range harness.Layouts() {
+		for _, d := range l.ProjectSkillDirs {
+			allProjectSkillDirs[d] = struct{}{}
+		}
+	}
+
 	for _, co := range checkouts {
 		coSlug, slugErr := kernel.NewSlug(co.Name)
 		if slugErr != nil {
 			continue
 		}
-		var addExclude []string
+		shownCo := DisplayPath(home, co.Dir)
+		if co.TrackedErr != "" {
+			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("%s was left alone: %s", shownCo, co.TrackedErr))
+			continue
+		}
+
+		ownSkills := skillsIn(filepath.Join(co.Dir, filepath.FromSlash(projectOwnSkillsDir)), co.Dir, &plan.Conflicts, &plan.Typed)
+		dirDesired := make(map[string]map[string]string)
+		addWanted := func(relDir, name, src string) {
+			if _, ok := dirDesired[relDir]; !ok {
+				dirDesired[relDir] = make(map[string]string)
+			}
+			dirDesired[relDir][name] = src
+		}
+
+		// 1. Project's own skills in .agents/skills/.
+		ownNames := make([]string, 0, len(ownSkills))
+		for n := range ownSkills {
+			ownNames = append(ownNames, n)
+		}
+		slices.Sort(ownNames)
+		projHome := catalog.ProjectHome(coSlug)
+		for _, name := range ownNames {
+			src := ownSkills[name]
+			wantSet := make(map[harness.Kind]struct{}, len(present))
+			var pl catalog.Placement
+			if skSlug, sErr := kernel.NewSlug(name); sErr == nil {
+				pl = desired.Placements.Of(projHome, skSlug)
+			}
+			machineOff := desired.Machine != "" && pl.MachineModeFor(desired.Machine) == catalog.MachineModeOff
+			if !machineOff {
+				for _, l := range present {
+					if l.Kind.IsHost() {
+						continue
+					}
+					if pl.Wants(toCoreHarness(l.Kind)) {
+						wantSet[l.Kind] = struct{}{}
+					}
+				}
+			}
+			holders := projectHolders(present, co, name)
+			solved := harness.SolvePlacement(present, wantSet, harness.ReachProject, holders, func(k harness.Kind) bool {
+				return harness.CanSwitchOff(k, harness.ReachProject)
+			})
+			for _, relDir := range solved.Folders {
+				addWanted(relDir, name, src)
+			}
+		}
+
+		// 2. Global skills restricted to this project (only-projects).
 		for _, sk := range desired.Skills {
 			if sk.Placement.OnlyProjects == nil || !sk.Placement.LinkedInto(coSlug) {
 				continue
 			}
-			linkPath := filepath.Join(co.Dir, ".agents", "skills", sk.Name)
-			curTarget, err := os.Readlink(linkPath)
-			if err != nil || curTarget != sk.SourceDir {
-				plan.Actions = append(plan.Actions, Action{
-					Kind:        ActionSymlink,
-					Path:        linkPath,
-					Target:      sk.SourceDir,
-					Description: fmt.Sprintf("link %s → %s", DisplayPath(home, linkPath), DisplayPath(home, sk.SourceDir)),
+			if _, shadowed := ownSkills[sk.Name]; shadowed {
+				msg := fmt.Sprintf("%s has its own skill %s, so the global skill of that name isn't linked there", co.Dir, sk.Name)
+				plan.Conflicts = append(plan.Conflicts, msg)
+				plan.Typed = append(plan.Typed, catalog.ReportedProblem{
+					Kind: catalog.ProblemSkillShadowed{Name: sk.Name, Project: coSlug.String()},
+					Text: msg,
 				})
+				continue
 			}
-			addExclude = append(addExclude, ".agents/skills/"+sk.Name)
+			wantSet := make(map[harness.Kind]struct{}, len(present))
+			for _, l := range present {
+				if l.Kind.IsHost() {
+					continue
+				}
+				if sk.Placement.Wants(toCoreHarness(l.Kind)) {
+					wantSet[l.Kind] = struct{}{}
+				}
+			}
+			solved := harness.SolvePlacement(present, wantSet, harness.ReachProject, nil, func(k harness.Kind) bool {
+				return harness.CanSwitchOff(k, harness.ReachProject)
+			})
+			for _, relDir := range solved.Folders {
+				addWanted(relDir, sk.Name, sk.SourceDir)
+			}
 		}
-		if len(addExclude) > 0 {
-			excludePath := filepath.Join(co.Dir, ".git", "info", "exclude")
-			curBytes, readErr := safefs.ReadBoundedRegular(excludePath, 512*1024)
-			nextText := harness.ExcludeWith(string(curBytes), addExclude)
+
+		excludePath := filepath.Join(co.Dir, ".git", "info", "exclude")
+		curBytes, readErr := safefs.ReadBoundedRegular(excludePath, 1024*1024)
+		listed := listedExclude(string(curBytes))
+
+		// Ensure stale Mixtape-managed links in previously used folders are also cleaned up.
+		for rel := range listed {
+			if idx := strings.LastIndexByte(rel, '/'); idx > 0 {
+				folder := rel[:idx]
+				if _, knownDir := allProjectSkillDirs[folder]; knownDir {
+					if _, ok := dirDesired[folder]; !ok {
+						dirDesired[folder] = map[string]string{}
+					}
+				}
+			}
+		}
+
+		folders := make([]string, 0, len(dirDesired))
+		for f := range dirDesired {
+			folders = append(folders, f)
+		}
+		slices.Sort(folders)
+
+		var keepExclude []string
+		var linkActions []Action
+		for _, folder := range folders {
+			wanted := dirDesired[folder]
+			dir := filepath.Join(co.Dir, filepath.FromSlash(folder))
+			roots := slices.Clone(managedRoots)
+			if folder != projectOwnSkillsDir {
+				roots = append(roots, filepath.Join(co.Dir, filepath.FromSlash(projectOwnSkillsDir)))
+			}
+			current := readSkillEntries(dir)
+			sp := harness.PlanSkillLinksAdopting(dir, current, wanted, nil, roots)
+			refused := make(map[string]struct{})
+			dirShown := DisplayPath(home, dir)
+			for _, c := range sp.Conflicts {
+				refused[c.Name] = struct{}{}
+				var msg string
+				switch c.Kind {
+				case harness.SkillConflictNotALink:
+					msg = fmt.Sprintf("%s/%s is your own folder or file, so Mixtape left it alone", dirShown, c.Name)
+				case harness.SkillConflictForeignLink:
+					msg = fmt.Sprintf("%s/%s links to %s, which Mixtape doesn't manage, so it was left alone", dirShown, c.Name, DisplayPath(home, c.Target))
+				case harness.SkillConflictSourceOutsideRoots:
+					msg = fmt.Sprintf("skill %s's source %s is outside Mixtape's copies, so it wasn't linked", c.Name, DisplayPath(home, c.Source))
+				}
+				if msg != "" {
+					plan.Conflicts = append(plan.Conflicts, msg)
+					plan.LeftAlone = append(plan.LeftAlone, msg)
+				}
+			}
+			for _, op := range sp.Ops {
+				relEntry := folder + "/" + op.Name
+				if co.Covers(relEntry) {
+					if op.Kind != harness.SkillOpRemoveLink {
+						plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("%s/%s is tracked by git, so Mixtape left it alone", dirShown, op.Name))
+						refused[op.Name] = struct{}{}
+					}
+					continue
+				}
+				linkPath := filepath.Join(dir, op.Name)
+				switch op.Kind {
+				case harness.SkillOpRemoveLink:
+					if _, wasListed := listed[relEntry]; wasListed {
+						linkActions = append(linkActions, Action{
+							Kind:        ActionRemoveLink,
+							Path:        linkPath,
+							Description: fmt.Sprintf("remove link %s (it pointed at %s)", DisplayPath(home, linkPath), DisplayPath(home, op.Target)),
+						})
+					}
+				case harness.SkillOpCreateLink:
+					target := relativeLinkTarget(dir, op.Target, co.Dir)
+					linkActions = append(linkActions, Action{
+						Kind:        ActionSymlink,
+						Path:        linkPath,
+						Target:      target,
+						Description: fmt.Sprintf("link %s → %s", DisplayPath(home, linkPath), DisplayPath(home, op.Target)),
+					})
+				case harness.SkillOpReplaceLink:
+					target := relativeLinkTarget(dir, op.To, co.Dir)
+					linkActions = append(linkActions, Action{
+						Kind:        ActionSymlink,
+						Path:        linkPath,
+						Target:      target,
+						Description: fmt.Sprintf("repoint %s from %s to %s", DisplayPath(home, linkPath), DisplayPath(home, op.From), DisplayPath(home, op.To)),
+					})
+				case harness.SkillOpAdoptDir:
+					// Leave existing unmanaged directory alone in checkout.
+				}
+			}
+			wantedNames := make([]string, 0, len(wanted))
+			for n := range wanted {
+				if _, isRef := refused[n]; !isRef {
+					wantedNames = append(wantedNames, n)
+				}
+			}
+			slices.Sort(wantedNames)
+			for _, n := range wantedNames {
+				keepExclude = append(keepExclude, "/"+folder+"/"+n)
+			}
+		}
+
+		// Write .git/info/exclude BEFORE creating links so git status stays clean.
+		if len(keepExclude) > 0 {
+			nextText := harness.ExcludeWith(string(curBytes), keepExclude)
 			if nextText != string(curBytes) {
 				plan.Actions = append(plan.Actions, Action{
 					Kind:        ActionWriteFile,
@@ -1186,10 +1389,111 @@ func planProjectCheckouts(home string, checkouts []Checkout, desired Desired, pl
 					Expected:    curBytes,
 					HasExpected: readErr == nil,
 					Mode:        0o644,
-					Description: fmt.Sprintf("update %s", DisplayPath(home, excludePath)),
+					Description: fmt.Sprintf("write %s (keep Mixtape's links out of git status)", DisplayPath(home, excludePath)),
 				})
 			}
 		}
+		plan.Actions = append(plan.Actions, linkActions...)
+
+		// 3. Project memory folder linking when memory_store is configured.
+		planProjectMemory(home, co, managedRoots, memStore, plan)
+	}
+}
+
+func planProjectMemory(home string, co Checkout, managedRoots []string, memStore MemoryStore, plan *Plan) {
+	if memStore.Dir == "" {
+		return
+	}
+	link := harness.ClaudeProjectMemory(home, co.Dir)
+	target := filepath.Join(memStore.Dir, "memory", "projects", co.Name)
+	shown := DisplayPath(home, link)
+	targetInfo, tErr := os.Lstat(target)
+	targetOK := tErr == nil && targetInfo != nil && targetInfo.IsDir()
+
+	info, lerr := os.Lstat(link)
+	if os.IsNotExist(lerr) {
+		if targetOK {
+			plan.Actions = append(plan.Actions, Action{
+				Kind:        ActionSymlink,
+				Path:        link,
+				Target:      target,
+				Description: fmt.Sprintf("link %s → %s", shown, DisplayPath(home, target)),
+			})
+		}
+		return
+	}
+	if lerr != nil {
+		plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("can't read %s: %v", shown, lerr))
+		return
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		raw, rlErr := os.Readlink(link)
+		if rlErr != nil {
+			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("can't read %s", shown))
+			return
+		}
+		at := raw
+		if !filepath.IsAbs(at) {
+			at = filepath.Join(filepath.Dir(link), raw)
+		}
+		if filepath.Clean(at) == filepath.Clean(target) {
+			return
+		}
+		roots := append(slices.Clone(managedRoots), memStore.Dir)
+		if !isUnderAnyRoot(at, roots) {
+			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("%s links to %s, which Mixtape doesn't manage, so it was left alone", shown, DisplayPath(home, at)))
+		} else if targetOK {
+			plan.Actions = append(plan.Actions, Action{
+				Kind:        ActionSymlink,
+				Path:        link,
+				Target:      target,
+				Description: fmt.Sprintf("repoint %s from %s to %s", shown, DisplayPath(home, at), DisplayPath(home, target)),
+			})
+		}
+		return
+	}
+	if !info.IsDir() {
+		plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("%s isn't a folder, so Mixtape left it alone", shown))
+		return
+	}
+
+	tree, treeErr := store.ReadTree(link)
+	if treeErr != nil || len(tree.Skipped) > 0 {
+		plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("%s holds links or other things besides notes, so Mixtape left it alone", shown))
+		return
+	}
+	for _, f := range tree.Files {
+		if strings.Contains(f.Rel, "/") || !strings.HasSuffix(f.Rel, ".md") {
+			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("%s holds files that aren't notes, so Mixtape left it alone", shown))
+			return
+		}
+	}
+	theirs := make(map[string][]byte)
+	if targetOK {
+		if tTree, err := store.ReadTree(target); err == nil {
+			for _, f := range tTree.Files {
+				theirs[f.Rel] = f.Bytes
+			}
+		}
+	}
+	missing := 0
+	for _, f := range tree.Files {
+		if tb, ok := theirs[f.Rel]; !ok || !bytes.Equal(tb, f.Bytes) {
+			missing++
+		}
+	}
+	if missing > 0 {
+		var text string
+		if missing == 1 {
+			text = fmt.Sprintf("1 note in %s isn't in Mixtape yet, so the folder stays; bring it in from the hub's Memory page", shown)
+		} else {
+			text = fmt.Sprintf("%d notes in %s aren't in Mixtape yet, so the folder stays; bring them in from the hub's Memory page", missing, shown)
+		}
+		plan.Typed = append(plan.Typed, catalog.ReportedProblem{
+			Kind: catalog.ProblemNotesToBringIn{Count: missing, Folders: 1},
+			Text: text,
+		})
+		plan.Conflicts = append(plan.Conflicts, text)
 	}
 }
 

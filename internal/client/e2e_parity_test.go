@@ -1,0 +1,283 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/crypto"
+)
+
+func TestHookMissingHereWordingAndSaidOnce(t *testing.T) {
+	home := t.TempDir()
+	knowledge := filepath.Join(home, "knowledge")
+	hookDir := filepath.Join(knowledge, "hooks", "legacy")
+	if err := os.MkdirAll(hookDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hookDir, "hook.toml"), []byte("description = \"Legacy\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash\"\nrun = \"run.sh\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hookDir, "run.sh"), []byte("#!/bin/sh\nbash ~/.claude/hooks/legacy.sh\n"), 0o700); err != nil { //nolint:gosec // executable test hook script
+		t.Fatal(err)
+	}
+
+	desired := ReadDesired(knowledge, "")
+	skipped := desired.KeepWhatRunsHere(home, "laptop")
+	want := "hook legacy skipped here: ~/.claude/hooks/legacy.sh is not on this machine"
+	if len(skipped) != 1 || skipped[0] != want {
+		t.Fatalf("got skipped=%v, want [%q]", skipped, want)
+	}
+
+	paths := NewPaths(home)
+	out1 := &passOutcome{}
+	saidOnce(paths, skipped, false, out1)
+	if len(out1.lines) != 1 || out1.lines[0] != want {
+		t.Fatalf("first pass should print skipped line, got %v", out1.lines)
+	}
+	if len(out1.standing) != 1 || out1.standing[0] != want {
+		t.Fatalf("first pass should keep standing line, got %v", out1.standing)
+	}
+
+	out2 := &passOutcome{}
+	saidOnce(paths, skipped, false, out2)
+	if len(out2.lines) != 0 {
+		t.Fatalf("second idle pass should stay quiet, got %v", out2.lines)
+	}
+	if len(out2.standing) != 1 || out2.standing[0] != want {
+		t.Fatalf("second pass should still report standing line, got %v", out2.standing)
+	}
+
+	outDry := &passOutcome{}
+	saidOnce(paths, skipped, true, outDry)
+	if len(outDry.lines) != 1 || outDry.lines[0] != want {
+		t.Fatalf("dry run should always show skipped line, got %v", outDry.lines)
+	}
+}
+
+func TestReadDesiredReportsExternalSymlinkSkillSkip(t *testing.T) {
+	knowledge := t.TempDir()
+	if err := os.WriteFile(filepath.Join(knowledge, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dotenvDir := filepath.Join(knowledge, "skills", "dotenv")
+	if err := os.MkdirAll(dotenvDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../.env", filepath.Join(dotenvDir, "SKILL.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	desired := ReadDesired(knowledge, "")
+	found := false
+	for _, p := range desired.Problems {
+		if strings.Contains(p, "skill dotenv skipped: SKILL.md (external symlink)") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected dotenv external symlink skip in Problems, got %v", desired.Problems)
+	}
+	if len(desired.Skills) != 0 {
+		t.Fatalf("expected dotenv not to be installed, got %v", desired.Skills)
+	}
+}
+
+func TestFormatVerifyReleaseErrorMatchesRustWording(t *testing.T) {
+	manifestBytes, err := json.Marshal(map[string]any{"number": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := crypto.SignedRelease{
+		Number:   3,
+		Manifest: crypto.EncodeBase64URL(manifestBytes),
+	}
+
+	sigErr := formatVerifyReleaseError(signed, State{}, crypto.ErrWrongChallenge)
+	if got := sigErr.Error(); got != "its signature was refused: the assertion was made for a different challenge" {
+		t.Fatalf("unexpected signature error: %q", got)
+	}
+
+	labelErr := formatVerifyReleaseError(signed, State{}, crypto.ErrLabelMismatch)
+	if got := labelErr.Error(); got != "it is labelled 3 but its manifest says 1" {
+		t.Fatalf("unexpected label mismatch error: %q", got)
+	}
+}
+
+func TestPlanProjectCheckoutsLinksOwnSkillsAndExcludesFromGit(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	shop := filepath.Join(home, "Projects", "shop")
+	if err := os.MkdirAll(filepath.Join(shop, ".git", "info"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	stockDir := filepath.Join(shop, ".agents", "skills", "stock")
+	if err := os.MkdirAll(stockDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stockDir, "SKILL.md"), []byte("---\nname: stock\ndescription: Stock\n---\n# stock\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	plan := PlanMachine(home, Desired{}, []string{filepath.Join(home, ".local", "share", "mixtape", "sources")}, []Checkout{
+		{Name: "shop", Dir: shop},
+	}, filepath.Join(home, ".local", "state", "mixtape-client"))
+
+	res := ApplyPlan(plan, NewKeeper(filepath.Join(home, ".local", "state", "mixtape-client", "replaced"), home, 1700000000))
+	if res.Failed {
+		t.Fatalf("ApplyPlan failed: %v", res.Problems)
+	}
+
+	linkTarget, err := os.Readlink(filepath.Join(shop, ".claude", "skills", "stock"))
+	if err != nil {
+		t.Fatalf("expected .claude/skills/stock symlink: %v", err)
+	}
+	if linkTarget != "../../.agents/skills/stock" {
+		t.Fatalf("got symlink target %q, want ../../.agents/skills/stock", linkTarget)
+	}
+	excludeRaw, err := os.ReadFile(filepath.Join(shop, ".git", "info", "exclude")) //nolint:gosec // test path inside TempDir
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(excludeRaw), "/.claude/skills/stock") {
+		t.Fatalf("expected /.claude/skills/stock in exclude, got:\n%s", string(excludeRaw))
+	}
+}
+
+func TestBuildReportAndQueueNewInstructionsParity(t *testing.T) {
+	home := t.TempDir()
+	paths := NewPaths(home)
+	knowledge := filepath.Join(paths.Sources, "knowledge")
+	if err := os.MkdirAll(knowledge, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(knowledge, "AGENTS.md"), []byte("# Global\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".cursor"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".codex", "AGENTS.md"), []byte("# Codex\nPrefer small commits.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	strayMemDir := filepath.Join(home, ".claude", "projects", "-tmp-remote", "memory")
+	if err := os.MkdirAll(strayMemDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(strayMemDir, "deploy.md"), []byte("# Deploy\nTag releases.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeSecret := "ghp_" + strings.Repeat("0", 36)
+	if err := os.WriteFile(filepath.Join(strayMemDir, "secret.md"), []byte("TOKEN="+fakeSecret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reports := BuildHarnessReports(home, paths.Sources, []string{paths.Sources}, MCPNotes{})
+	var cursorInst string
+	for _, r := range reports {
+		if r.Kind == kernel.HarnessCursor {
+			cursorInst = r.Instructions
+		}
+	}
+	if cursorInst != "none" {
+		t.Fatalf("expected cursor instructions=\"none\", got %q", cursorInst)
+	}
+
+	applied := uint64(1)
+	state := State{LastApplied: &applied}
+	cfg := Config{Machine: "laptop"}
+	memOut := BuildOutsideMemorySummaries(paths, cfg, state)
+	var sawDeploy, sawSecretBlocked bool
+	for _, m := range memOut {
+		if m.File == "deploy.md" && !m.HasSecret {
+			sawDeploy = true
+		}
+		if m.File == "secret.md" && m.HasSecret && m.Blocked != nil {
+			sawSecretBlocked = true
+		}
+	}
+	if !sawDeploy || !sawSecretBlocked {
+		t.Fatalf("unexpected MemoryOutside: %+v", memOut)
+	}
+	rawJSON, err := json.Marshal(memOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawJSON), fakeSecret) {
+		t.Fatalf("secret leaked into MemoryOutside JSON")
+	}
+
+	instRes := QueueNewInstructions(paths, cfg, state, 1700000000)
+	if len(instRes.Queued) != 1 || instRes.Queued[0] != "codex" {
+		t.Fatalf("expected codex instruction queued, got %+v", instRes)
+	}
+	// Second pass is idempotent via ledger.
+	instRes2 := QueueNewInstructions(paths, cfg, state, 1700000001)
+	if len(instRes2.Queued) != 0 {
+		t.Fatalf("expected second pass to queue nothing, got %+v", instRes2)
+	}
+}
+
+func TestCookiesEnableAndStatusJSONOutput(t *testing.T) {
+	home := t.TempDir()
+	paths := NewPaths(home)
+	cfg := Config{
+		Hub:      "http://127.0.0.1:1",
+		ClientID: "c1",
+		Token:    NewSecretString("tok"),
+		Machine:  "box",
+	}
+	if err := cfg.Save(paths.Config); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := runLocalCookiesCLI(context.Background(), paths, []string{"enable", "--source", "--browser", "firefox"}, &out); err != nil {
+		t.Fatalf("cookies enable failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "may now send its browser's cookies") {
+		t.Fatalf("unexpected enable output: %q", out.String())
+	}
+
+	out.Reset()
+	if err := runLocalCookiesCLI(context.Background(), paths, []string{"status", "--json"}, &out); err != nil {
+		t.Fatalf("cookies status --json failed: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+		t.Fatalf("status --json invalid JSON: %v\n%s", err, out.String())
+	}
+	if _, ok := payload["consent"]; !ok {
+		t.Fatalf("missing consent in status JSON: %v", payload)
+	}
+	if _, ok := payload["sink"]; !ok {
+		t.Fatalf("missing sink in status JSON: %v", payload)
+	}
+	if _, ok := payload["hub"]; !ok {
+		t.Fatalf("missing hub in status JSON: %v", payload)
+	}
+
+	// Ensure ProblemBuildRolledBack marshals to "build-rolled-back".
+	rawProb, err := json.Marshal(catalog.ReportedProblem{Kind: catalog.ProblemBuildRolledBack{}, Text: "rolled back"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawProb), `"build-rolled-back"`) {
+		t.Fatalf("unexpected ProblemBuildRolledBack JSON: %s", string(rawProb))
+	}
+}
