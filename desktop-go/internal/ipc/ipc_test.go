@@ -5,15 +5,30 @@ package ipc
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "mt-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() {
+		if rmErr := os.RemoveAll(dir); rmErr != nil {
+			t.Logf("remove temp dir: %v", rmErr)
+		}
+	})
+	return dir
+}
+
 func TestIPCBootstrapPipeAuthAndOriginEnforcement(t *testing.T) {
 	const hub = "https://hub.example.ts.net:7443"
-	tmp := t.TempDir()
+	tmp := shortTempDir(t)
 	ipcDir := filepath.Join(tmp, "ipc")
 
 	srv, token, err := NewServer(ipcDir, hub, func(method, _ string, _ json.RawMessage) (any, error) {
@@ -110,10 +125,94 @@ func TestIPCBootstrapPipeAuthAndOriginEnforcement(t *testing.T) {
 	}
 
 	// 5. Close unlinks private IPC socket cleanly.
+	client.Close()
 	if err := srv.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if _, err := os.Lstat(srv.SocketPath()); !os.IsNotExist(err) {
 		t.Errorf("ipc socket still present after Close: %v", err)
+	}
+}
+
+func TestIPCTokenRedactionAndZeroing(t *testing.T) {
+	const (
+		hub         = "https://hub.example.ts.net:7443"
+		secretToken = "deadbeef0123456789abcdefdeadbeef0123456789abcdefdeadbeef01234567"
+	)
+
+	tmp := shortTempDir(t)
+	ipcDir := filepath.Join(tmp, "ipc")
+	srv, srvToken, err := NewServer(ipcDir, hub, func(_, _ string, _ json.RawMessage) (any, error) {
+		return map[string]bool{"ok": true}, nil
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer closeQuiet(srv)
+
+	boot := Bootstrap{
+		IPCSocket:   srv.SocketPath(),
+		Token:       secretToken,
+		HubOrigin:   hub,
+		InitialURL:  hub + "/",
+		BackendName: "encrypted-vault",
+	}
+	req := Request{
+		Token:  secretToken,
+		Method: "get_status",
+		URL:    hub + "/_desktop/this-machine",
+	}
+	client := NewClient(boot)
+
+	checkRedacted := func(label, secret string, val any) {
+		t.Helper()
+		for _, verb := range []string{"%v", "%+v", "%#v"} {
+			out := fmt.Sprintf(verb, val)
+			if strings.Contains(out, secret) {
+				t.Errorf("%s formatted with %s leaked secret token: %s", label, verb, out)
+			}
+			if !strings.Contains(out, "[REDACTED]") {
+				t.Errorf("%s formatted with %s missing [REDACTED]: %s", label, verb, out)
+			}
+		}
+	}
+
+	// Verify both value AND pointer forms for Bootstrap, Request, Client, and Server.
+	checkRedacted("Bootstrap", secretToken, boot)
+	checkRedacted("*Bootstrap", secretToken, &boot)
+	checkRedacted("Request", secretToken, req)
+	checkRedacted("*Request", secretToken, &req)
+	checkRedacted("Client", secretToken, *client)
+	checkRedacted("*Client", secretToken, client)
+	checkRedacted("Server", srvToken, *srv)
+	checkRedacted("*Server", srvToken, srv)
+
+	// Verify Client.Close() zeros the underlying token slice.
+	tokenSlice := client.token
+	client.Close()
+	for i, b := range tokenSlice {
+		if b != 0 {
+			t.Fatalf("Client.Close did not zero token byte %d (got %d)", i, b)
+		}
+	}
+	if client.token != nil {
+		t.Error("Client.Close did not nil client.token")
+	}
+}
+
+func TestNewServerRejectsPermissiveSocketDir(t *testing.T) {
+	const hub = "https://hub.example.ts.net:7443"
+	tmp := shortTempDir(t)
+	badDir := filepath.Join(tmp, "wide")
+	if err := os.Mkdir(badDir, 0o755); err != nil { // #nosec G301 -- intentionally testing refusal of 0755 dir
+		t.Fatal(err)
+	}
+	if err := os.Chmod(badDir, 0o755); err != nil { // #nosec G302 -- intentionally testing refusal of 0755 dir
+		t.Fatal(err)
+	}
+	if _, _, err := NewServer(badDir, hub, func(_, _ string, _ json.RawMessage) (any, error) {
+		return map[string]bool{"ok": true}, nil
+	}); err == nil {
+		t.Fatal("NewServer accepted 0755 socketDir, want refusal")
 	}
 }

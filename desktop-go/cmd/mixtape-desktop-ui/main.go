@@ -27,8 +27,15 @@ func main() {
 		os.Exit(2)
 	}
 
+	bridgeNonce, err := ipc.GenerateToken()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: generate bridge nonce: %v\n", err)
+		os.Exit(2)
+	}
+
 	client := ipc.NewClient(cfg)
-	initScript := policy.BuildInitScript(cfg.HubOrigin, cfg.BackendName, "")
+	defer client.Close()
+	initScript := policy.BuildInitScript(cfg.HubOrigin, cfg.BackendName, "", bridgeNonce)
 	ua := policy.UserAgent(cfg.ClientID)
 
 	err = webview.Run(webview.Config{
@@ -37,6 +44,7 @@ func main() {
 		InitialURL:      cfg.InitialURL,
 		UserAgent:       ua,
 		InitScript:      initScript,
+		BridgeNonce:     bridgeNonce,
 		Width:           policy.DefaultWindowWidth,
 		Height:          policy.DefaultWindowHeight,
 		MinWidth:        policy.MinWindowWidth,

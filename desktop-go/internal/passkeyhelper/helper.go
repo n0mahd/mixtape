@@ -277,7 +277,18 @@ func ValidateAndPrepareVault(vaultRoot string, uid uint32, expectedOwner [2]uint
 }
 
 func readPrivateVaultFile(path string, expectedOwner [2]uint32) (*helperVaultFile, *HelperError) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0) // #nosec G304
+	userDir := filepath.Dir(path)
+	root, err := safefs.OpenRootNoSymlinkAncestors(userDir)
+	if err != nil {
+		return nil, errStore(fmt.Sprintf("open helper vault dir: %v", err))
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+
+	f, err := root.OpenFile(filepath.Base(path), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return &helperVaultFile{Version: vaultVersion, Credentials: []helperCredential{}}, nil

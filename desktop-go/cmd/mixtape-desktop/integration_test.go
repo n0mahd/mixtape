@@ -29,15 +29,15 @@ func TestDaemonTwoProcessControlSocketAndIPC(t *testing.T) {
 		return
 	}
 
-	tmp, err := os.MkdirTemp("", "mxtp-")
+	tmp, err := os.MkdirTemp("/tmp", "mt-*")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		if rmErr := os.RemoveAll(tmp); rmErr != nil {
 			t.Logf("remove temp dir: %v", rmErr)
 		}
-	}()
+	})
 	ctx := context.Background()
 	daemonBin := filepath.Join(tmp, "mixtape-desktop")
 	build := exec.CommandContext(ctx, "go", "build", "-o", daemonBin, ".") // #nosec G204 -- test binary build

@@ -61,8 +61,22 @@ func TestParseCommandSecurity(t *testing.T) {
 	}
 }
 
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "mt-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() {
+		if rmErr := os.RemoveAll(dir); rmErr != nil {
+			t.Logf("remove temp dir: %v", rmErr)
+		}
+	})
+	return dir
+}
+
 func TestControlServerRoundTripPermissionsAndSymlinkRefusal(t *testing.T) {
-	tmp := t.TempDir()
+	tmp := shortTempDir(t)
 	sockDir := filepath.Join(tmp, "rt")
 	sockPath := filepath.Join(sockDir, "mixtape-desktop.sock")
 

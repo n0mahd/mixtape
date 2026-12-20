@@ -2,7 +2,9 @@
   var HUB_ORIGIN = __HUB_ORIGIN__;
   var BACKEND_NAME = __BACKEND_NAME__;
   var CREDENTIAL_BACKEND = __CREDENTIAL_BACKEND__;
+  var BRIDGE_NONCE = __BRIDGE_NONCE__;
   if (window !== window.top || window.location.origin !== HUB_ORIGIN) return;
+  if (!BRIDGE_NONCE || typeof BRIDGE_NONCE !== "string") return;
 
   // Standard chromeless WebView keyboard shortcuts (top-frame paired hub origin only).
   if (!window.__MIXTAPE_DESKTOP_KEYS__) {
@@ -98,6 +100,71 @@
   var addDocListener = document.addEventListener.bind(document);
   var removeDocListener = document.removeEventListener.bind(document);
 
+  function hasInvalidPercentEscape(s) {
+    for (var i = 0; i < s.length; i++) {
+      if (s.charCodeAt(i) === 37) {
+        if (i + 2 >= s.length) return true;
+        var h1 = s.charCodeAt(i + 1);
+        var h2 = s.charCodeAt(i + 2);
+        var hex1 = (h1 >= 48 && h1 <= 57) || (h1 >= 65 && h1 <= 70) || (h1 >= 97 && h1 <= 102);
+        var hex2 = (h2 >= 48 && h2 <= 57) || (h2 >= 65 && h2 <= 70) || (h2 >= 97 && h2 <= 102);
+        if (!hex1 || !hex2) return true;
+        i += 2;
+      }
+    }
+    return false;
+  }
+
+  function asciiLower(s) {
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      var code = s.charCodeAt(i);
+      out += (code >= 65 && code <= 90) ? StringFromCharCode(code + 32) : s.charAt(i);
+    }
+    return out;
+  }
+
+  function isUntrustedArtifactPath(rawPath) {
+    var p = typeof rawPath === "string" ? rawPath : "";
+    var qIdx = p.indexOf("?");
+    if (qIdx !== -1) p = p.slice(0, qIdx);
+    var hIdx = p.indexOf("#");
+    if (hIdx !== -1) p = p.slice(0, hIdx);
+    if (p.indexOf("\\") !== -1 || p.indexOf("\u0000") !== -1) return true;
+    var current = p;
+    for (var pass = 0; pass < 2; pass++) {
+      if (hasInvalidPercentEscape(current)) return true;
+      if (current.indexOf("%") === -1) break;
+      var next;
+      try {
+        next = decodeURIComponentFn(current);
+      } catch (_) {
+        return true;
+      }
+      if (next.indexOf("\\") !== -1 || next.indexOf("\u0000") !== -1) return true;
+      if (next === current) break;
+      current = next;
+    }
+    if (current.indexOf("\\") !== -1 || current.indexOf("\u0000") !== -1 || current.indexOf("%") !== -1) {
+      return true;
+    }
+    var parts = current.split("/");
+    var segments = [];
+    for (var i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      var seg = asciiLower(parts[i]);
+      if (seg === "." || seg === "..") return true;
+      segments.push(seg);
+    }
+    if (segments.length === 0) return false;
+    if (segments[0] === "a" || segments[0] === "s") return true;
+    if (segments[0] === "board" && segments.length >= 2 && segments[1] === "preview") return true;
+    return false;
+  }
+
+  // Fail closed before registering ANY IPC globals on untrusted artifact/preview pages.
+  if (isUntrustedArtifactPath(window.location.pathname || "")) return;
+
   var nextReqId = 1;
   var pending = ObjectCreate(null);
 
@@ -127,7 +194,7 @@
       var id = String(nextReqId++);
       pending[id] = { resolve: resolve, reject: reject };
       try {
-        postNative(JsonStringify({ id: id, method: method, params: params || {} }));
+        postNative(JsonStringify({ id: id, nonce: BRIDGE_NONCE, method: method, params: params || {} }));
       } catch (e) {
         delete pending[id];
         reject(e);
@@ -226,68 +293,6 @@
     });
   }
 
-  function hasInvalidPercentEscape(s) {
-    for (var i = 0; i < s.length; i++) {
-      if (s.charCodeAt(i) === 37) {
-        if (i + 2 >= s.length) return true;
-        var h1 = s.charCodeAt(i + 1);
-        var h2 = s.charCodeAt(i + 2);
-        var hex1 = (h1 >= 48 && h1 <= 57) || (h1 >= 65 && h1 <= 70) || (h1 >= 97 && h1 <= 102);
-        var hex2 = (h2 >= 48 && h2 <= 57) || (h2 >= 65 && h2 <= 70) || (h2 >= 97 && h2 <= 102);
-        if (!hex1 || !hex2) return true;
-        i += 2;
-      }
-    }
-    return false;
-  }
-
-  function asciiLower(s) {
-    var out = "";
-    for (var i = 0; i < s.length; i++) {
-      var code = s.charCodeAt(i);
-      out += (code >= 65 && code <= 90) ? StringFromCharCode(code + 32) : s.charAt(i);
-    }
-    return out;
-  }
-
-  function isUntrustedArtifactPath(rawPath) {
-    var p = typeof rawPath === "string" ? rawPath : "";
-    var qIdx = p.indexOf("?");
-    if (qIdx !== -1) p = p.slice(0, qIdx);
-    var hIdx = p.indexOf("#");
-    if (hIdx !== -1) p = p.slice(0, hIdx);
-    if (p.indexOf("\\") !== -1 || p.indexOf("\u0000") !== -1) return true;
-    var current = p;
-    for (var pass = 0; pass < 2; pass++) {
-      if (hasInvalidPercentEscape(current)) return true;
-      if (current.indexOf("%") === -1) break;
-      var next;
-      try {
-        next = decodeURIComponentFn(current);
-      } catch (_) {
-        return true;
-      }
-      if (next.indexOf("\\") !== -1 || next.indexOf("\u0000") !== -1) return true;
-      if (next === current) break;
-      current = next;
-    }
-    if (current.indexOf("\\") !== -1 || current.indexOf("\u0000") !== -1 || current.indexOf("%") !== -1) {
-      return true;
-    }
-    var parts = current.split("/");
-    var segments = [];
-    for (var i = 0; i < parts.length; i++) {
-      if (!parts[i]) continue;
-      var seg = asciiLower(parts[i]);
-      if (seg === "." || seg === "..") return true;
-      segments.push(seg);
-    }
-    if (segments.length === 0) return false;
-    if (segments[0] === "a" || segments[0] === "s") return true;
-    if (segments[0] === "board" && segments.length >= 2 && segments[1] === "preview") return true;
-    return false;
-  }
-
   function onUpdateStatusChanged(cb) {
     if (typeof cb !== "function") return function () {};
     var handler = function (ev) {
@@ -302,10 +307,6 @@
       removeDocListener("mixtape:desktop-update", handler);
     };
   }
-
-  var currentPath = window.location.pathname || "";
-  var isArtifactPath = isUntrustedArtifactPath(currentPath);
-  if (isArtifactPath) return;
 
   if (!window.__MIXTAPE_DESKTOP__) {
     var desktopApi =

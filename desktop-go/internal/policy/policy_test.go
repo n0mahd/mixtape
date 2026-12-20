@@ -214,13 +214,16 @@ func TestParsePairURI(t *testing.T) {
 }
 
 func TestBuildInitScriptContainsGuards(t *testing.T) {
-	script := BuildInitScript("https://hub.example.ts.net:7443", "linux-polkit-helper", "encrypted-vault")
+	const testNonce = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	script := BuildInitScript("https://hub.example.ts.net:7443", "linux-polkit-helper", "encrypted-vault", testNonce)
 	required := []string{
 		`var HUB_ORIGIN = "https://hub.example.ts.net:7443";`,
 		`var BACKEND_NAME = "linux-polkit-helper";`,
 		`var CREDENTIAL_BACKEND = "encrypted-vault";`,
+		`var BRIDGE_NONCE = "` + testNonce + `";`,
 		`window !== window.top || window.location.origin !== HUB_ORIGIN`,
 		`function isUntrustedArtifactPath(rawPath)`,
+		`nonce: BRIDGE_NONCE`,
 		`window.webkit`,
 		`__MIXTAPE_DESKTOP__`,
 		`__MIXTAPE_NATIVE_PASSKEY__`,
@@ -231,5 +234,15 @@ func TestBuildInitScriptContainsGuards(t *testing.T) {
 		if !strings.Contains(script, needle) {
 			t.Errorf("BuildInitScript missing %q", needle)
 		}
+	}
+	// Ensure untrusted artifact early return runs BEFORE __MIXTAPE_IPC_RESOLVE__ registration.
+	earlyReturnIdx := strings.Index(script, `if (isUntrustedArtifactPath(window.location.pathname || "")) return;`)
+	resolveIdx := strings.Index(script, `ObjectDefineProperty(window, "__MIXTAPE_IPC_RESOLVE__"`)
+	if earlyReturnIdx == -1 || resolveIdx == -1 || earlyReturnIdx >= resolveIdx {
+		t.Errorf("isUntrustedArtifactPath early return (%d) must precede __MIXTAPE_IPC_RESOLVE__ (%d)", earlyReturnIdx, resolveIdx)
+	}
+	// Ensure BRIDGE_NONCE is never attached to window.
+	if strings.Contains(script, "window.__MIXTAPE_BRIDGE_NONCE__") || strings.Contains(script, "window.BRIDGE_NONCE") {
+		t.Error("BRIDGE_NONCE must stay closed inside IIFE and never attach to window")
 	}
 }

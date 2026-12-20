@@ -8,6 +8,7 @@ package webview
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,8 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+
+	"github.com/n0mahd/mixtape/desktop-go/internal/policy"
 )
 
 // Config controls the single native WebView window and its security callbacks.
@@ -24,6 +27,7 @@ type Config struct {
 	InitialURL      string
 	UserAgent       string
 	InitScript      string
+	BridgeNonce     string
 	Width           int
 	Height          int
 	MinWidth        int
@@ -41,8 +45,81 @@ type Config struct {
 
 type ipcEnvelope struct {
 	ID     string          `json:"id"`
+	Nonce  string          `json:"nonce"`
 	Method string          `json:"method"`
 	Params json.RawMessage `json:"params"`
+}
+
+// dispatchIPC verifies the per-window 256-bit bridge nonce in constant time and enforces
+// policy.VerifyMethodOrigin fail-closed before dispatching to cfg.OnIPC asynchronously.
+// When checkFrameURI is true (macOS WKWebView), both webViewURI and frameURI must pass
+// VerifyMethodOrigin to eliminate navigation-race mismatches.
+func dispatchIPC(cfg *Config, rawMsg, webViewURI, frameURI string, checkFrameURI bool, eval func(string)) {
+	if cfg == nil || cfg.BridgeNonce == "" {
+		return
+	}
+
+	var env ipcEnvelope
+	if err := json.Unmarshal([]byte(rawMsg), &env); err != nil || env.ID == "" {
+		return
+	}
+
+	if subtle.ConstantTimeCompare([]byte(env.Nonce), []byte(cfg.BridgeNonce)) != 1 {
+		return
+	}
+
+	go func(id, method, pageURL, msgFrameURL string, params json.RawMessage) {
+		if err := policy.VerifyMethodOrigin(method, pageURL, cfg.HubOrigin); err != nil {
+			eval(formatResolveJS(id, false, map[string]string{
+				"error":   err.Error(),
+				"code":    "security_error",
+				"domName": "SecurityError",
+			}))
+			return
+		}
+		if checkFrameURI {
+			if msgFrameURL == "" {
+				eval(formatResolveJS(id, false, map[string]string{
+					"error":   policy.ErrSecurity.Error() + ": missing frame URL",
+					"code":    "security_error",
+					"domName": "SecurityError",
+				}))
+				return
+			}
+			if err := policy.VerifyMethodOrigin(method, msgFrameURL, cfg.HubOrigin); err != nil {
+				eval(formatResolveJS(id, false, map[string]string{
+					"error":   err.Error(),
+					"code":    "security_error",
+					"domName": "SecurityError",
+				}))
+				return
+			}
+		}
+		if cfg.OnIPC == nil {
+			eval(formatResolveJS(id, false, map[string]string{
+				"error":   "IPC handler unavailable",
+				"code":    "not_allowed",
+				"domName": "NotAllowedError",
+			}))
+			return
+		}
+		res, err := cfg.OnIPC(method, pageURL, params)
+		if err != nil {
+			code := "not_allowed"
+			domName := "NotAllowedError"
+			if errors.Is(err, policy.ErrSecurity) {
+				code = "security_error"
+				domName = "SecurityError"
+			}
+			eval(formatResolveJS(id, false, map[string]string{
+				"error":   err.Error(),
+				"code":    code,
+				"domName": domName,
+			}))
+			return
+		}
+		eval(formatResolveJS(id, true, res))
+	}(env.ID, env.Method, webViewURI, frameURI, env.Params)
 }
 
 // OpenExternalURL opens an http(s) URL in the OS system browser without a shell.
@@ -55,6 +132,9 @@ func OpenExternalURL(rawURL string) error {
 	if scheme != "https" && scheme != "http" {
 		return fmt.Errorf("refusing non-http(s) external URL scheme %q", u.Scheme)
 	}
+	if u.Host == "" {
+		return errors.New("refusing external URL with empty host")
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "linux":
@@ -64,7 +144,15 @@ func OpenExternalURL(rawURL string) error {
 	default:
 		return errors.New("unsupported platform for OpenExternalURL")
 	}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		if waitErr := cmd.Wait(); waitErr != nil {
+			_ = waitErr
+		}
+	}()
+	return nil
 }
 
 func formatResolveJS(id string, ok bool, payload any) string {

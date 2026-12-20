@@ -3,6 +3,7 @@
 package tray
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync"
@@ -303,4 +304,9 @@ func Start(cb Callbacks) (Handle, error) {
 		conn:   conn,
 		active: registered,
 	}, nil
+}
+
+// Run blocks until ctx is canceled. On Linux, D-Bus tray callbacks run on godbus goroutines.
+func Run(ctx context.Context) {
+	<-ctx.Done()
 }

@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && cgo
 
 package webview
 
@@ -230,7 +230,6 @@ static int mixtape_run_gtk(const char *wm_class,
 import "C"
 
 import (
-	"encoding/json"
 	"errors"
 	"net/url"
 	"runtime"
@@ -255,50 +254,7 @@ func goWebViewOnIPC(msgJSON *C.char, nativeURI *C.char) {
 	activeMu.RLock()
 	cfg := activeCfg
 	activeMu.RUnlock()
-	if cfg == nil {
-		return
-	}
-
-	var env ipcEnvelope
-	if err := json.Unmarshal([]byte(rawMsg), &env); err != nil || env.ID == "" {
-		return
-	}
-
-	// Execute IPC asynchronously so the GTK main loop never blocks.
-	go func(id, method, pageURL string, params json.RawMessage) {
-		if err := policy.VerifyMethodOrigin(method, pageURL, cfg.HubOrigin); err != nil {
-			evalJS(formatResolveJS(id, false, map[string]string{
-				"error":   err.Error(),
-				"code":    "security_error",
-				"domName": "SecurityError",
-			}))
-			return
-		}
-		if cfg.OnIPC == nil {
-			evalJS(formatResolveJS(id, false, map[string]string{
-				"error":   "IPC handler unavailable",
-				"code":    "not_allowed",
-				"domName": "NotAllowedError",
-			}))
-			return
-		}
-		res, err := cfg.OnIPC(method, pageURL, params)
-		if err != nil {
-			code := "not_allowed"
-			domName := "NotAllowedError"
-			if errors.Is(err, policy.ErrSecurity) {
-				code = "security_error"
-				domName = "SecurityError"
-			}
-			evalJS(formatResolveJS(id, false, map[string]string{
-				"error":   err.Error(),
-				"code":    code,
-				"domName": domName,
-			}))
-			return
-		}
-		evalJS(formatResolveJS(id, true, res))
-	}(env.ID, env.Method, uri, env.Params)
+	dispatchIPC(cfg, rawMsg, uri, "", false, evalJS)
 }
 
 //export goWebViewDecideNavigation

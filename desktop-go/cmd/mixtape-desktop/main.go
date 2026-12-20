@@ -39,6 +39,12 @@ const (
 	appVersion      = "0.0.0-prototype"
 )
 
+func init() {
+	// Lock the main goroutine to OS thread 0 so macOS AppKit / NSApplication run loop
+	// executes on the main OS thread as required by Cocoa.
+	runtime.LockOSThread()
+}
+
 type daemon struct {
 	hubOrigin       string
 	clientID        string
@@ -50,7 +56,7 @@ type daemon struct {
 	mu        sync.Mutex
 	activeCmd *exec.Cmd
 	activeIPC *ipc.Server
-	quitCh    chan struct{}
+	cancel    context.CancelFunc
 	quitOnce  sync.Once
 }
 
@@ -62,7 +68,9 @@ func closeQuiet(c io.Closer) {
 
 func (d *daemon) requestQuit() {
 	d.quitOnce.Do(func() {
-		close(d.quitCh)
+		if d.cancel != nil {
+			d.cancel()
+		}
 	})
 }
 
@@ -198,15 +206,32 @@ func (d *daemon) stopUI() {
 		if sigErr := cmd.Process.Signal(syscall.SIGTERM); sigErr != nil {
 			_ = sigErr
 		}
+		exited := false
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
 			d.mu.Lock()
 			done := d.activeCmd != cmd
 			d.mu.Unlock()
 			if done {
+				exited = true
 				break
 			}
 			time.Sleep(25 * time.Millisecond)
+		}
+		if !exited {
+			if killErr := cmd.Process.Signal(syscall.SIGKILL); killErr != nil {
+				_ = killErr
+			}
+			killDeadline := time.Now().Add(1 * time.Second)
+			for time.Now().Before(killDeadline) {
+				d.mu.Lock()
+				done := d.activeCmd != cmd
+				d.mu.Unlock()
+				if done {
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
 		}
 	}
 	if srv != nil {
@@ -308,6 +333,9 @@ func main() {
 		os.Exit(1)
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	d := &daemon{
 		hubOrigin:       hubOrigin,
 		clientID:        *clientIDFlag,
@@ -315,7 +343,7 @@ func main() {
 		ipcDir:          ipcDir,
 		darkMode:        *darkModeFlag,
 		autoCloseTestMS: *autoCloseTestMS,
-		quitCh:          make(chan struct{}),
+		cancel:          cancel,
 	}
 
 	ctrlSrv, err := control.Listen(socketPath, func(cmd control.Command) {
@@ -360,10 +388,19 @@ func main() {
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	go func() {
+		select {
+		case <-sigCh:
+			d.requestQuit()
+		case <-ctx.Done():
+		}
+	}()
 
-	select {
-	case <-sigCh:
-	case <-d.quitCh:
+	if !*noTrayFlag {
+		tray.Run(ctx)
+	} else {
+		<-ctx.Done()
 	}
 
 	d.stopUI()

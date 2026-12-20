@@ -564,8 +564,8 @@ func ParsePairURI(raw string) (PairInput, error) {
 }
 
 // BuildInitScript constructs the top-frame origin-checked initialization script injected
-// into the hub webview.
-func BuildInitScript(hubOrigin, backendName, credBackend string) string {
+// into the hub webview, closing over a per-window 256-bit bridgeNonce inside the IIFE.
+func BuildInitScript(hubOrigin, backendName, credBackend, bridgeNonce string) string {
 	originJS, err := json.Marshal(hubOrigin)
 	if err != nil {
 		originJS = []byte(`""`)
@@ -579,12 +579,17 @@ func BuildInitScript(hubOrigin, backendName, credBackend string) string {
 	}
 	credJS := "null"
 	if credBackend != "" {
-		if b, err := json.Marshal(credBackend); err == nil {
+		if b, marshalErr := json.Marshal(credBackend); marshalErr == nil {
 			credJS = string(b)
 		}
+	}
+	nonceJS, err := json.Marshal(bridgeNonce)
+	if err != nil {
+		nonceJS = []byte(`""`)
 	}
 	s := strings.ReplaceAll(bridgeScriptTemplate, "__CREDENTIAL_BACKEND__", credJS)
 	s = strings.ReplaceAll(s, "__BACKEND_NAME__", string(backendJS))
 	s = strings.ReplaceAll(s, "__HUB_ORIGIN__", string(originJS))
+	s = strings.ReplaceAll(s, "__BRIDGE_NONCE__", string(nonceJS))
 	return s
 }

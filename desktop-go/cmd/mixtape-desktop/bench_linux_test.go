@@ -234,7 +234,7 @@ func TestRealWebKitOpenCloseCycles(t *testing.T) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			if _, wErr := w.Write([]byte(`<!doctype html><html><body><h1>Untrusted Artifact</h1><script>
 (function () {
-  var rep = { path: location.pathname, ua: navigator.userAgent, hasBridge: !!window.__MIXTAPE_DESKTOP__ || !!window.__MIXTAPE_NATIVE_PASSKEY__ };
+  var rep = { path: location.pathname, ua: navigator.userAgent, hasBridge: !!window.__MIXTAPE_DESKTOP__ || !!window.__MIXTAPE_NATIVE_PASSKEY__ || !!window.__MIXTAPE_IPC_RESOLVE__ || !!window.__MIXTAPE_PASSKEY_BUSY__ };
   try {
     // Even if an untrusted artifact tries to call the raw native handler directly,
     // __MIXTAPE_IPC_RESOLVE__ is NOT installed and the native Go handler MUST refuse /a/untrusted!

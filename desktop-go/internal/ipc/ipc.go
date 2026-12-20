@@ -56,12 +56,34 @@ type Bootstrap struct {
 	AutoCloseTestMS int    `json:"autoCloseTestMs,omitempty"`
 }
 
+// String formats Bootstrap with Token redacted.
+func (b Bootstrap) String() string {
+	return fmt.Sprintf("{IPCSocket:%s Token:[REDACTED] HubOrigin:%s InitialURL:%s ClientID:%s BackendName:%s DarkMode:%t AutoCloseTestMS:%d}",
+		b.IPCSocket, b.HubOrigin, b.InitialURL, b.ClientID, b.BackendName, b.DarkMode, b.AutoCloseTestMS)
+}
+
+// GoString formats Bootstrap for %#v with Token redacted.
+func (b Bootstrap) GoString() string {
+	return fmt.Sprintf("ipc.Bootstrap{IPCSocket:%q, Token:\"[REDACTED]\", HubOrigin:%q, InitialURL:%q, ClientID:%q, BackendName:%q, DarkMode:%t, AutoCloseTestMS:%d}",
+		b.IPCSocket, b.HubOrigin, b.InitialURL, b.ClientID, b.BackendName, b.DarkMode, b.AutoCloseTestMS)
+}
+
 // Request is one newline-delimited JSON RPC frame from UI child to resident daemon.
 type Request struct {
 	Token  string          `json:"token"`
 	Method string          `json:"method"`
 	URL    string          `json:"url"`
 	Params json.RawMessage `json:"params,omitempty"`
+}
+
+// String formats Request with Token redacted.
+func (r Request) String() string {
+	return fmt.Sprintf("{Token:[REDACTED] Method:%s URL:%s Params:%s}", r.Method, r.URL, string(r.Params))
+}
+
+// GoString formats Request for %#v with Token redacted.
+func (r Request) GoString() string {
+	return fmt.Sprintf("ipc.Request{Token:\"[REDACTED]\", Method:%q, URL:%q, Params:%q}", r.Method, r.URL, string(r.Params))
 }
 
 // Response is one newline-delimited JSON RPC reply from resident daemon to UI child.
@@ -95,6 +117,7 @@ func NewBootstrapPipe(cfg Bootstrap) (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal bootstrap: %w", err)
 	}
+	defer clear(payload)
 	if len(payload) > MaxBootstrapBytes {
 		return nil, errors.New("bootstrap payload exceeds safety cap")
 	}
@@ -127,6 +150,7 @@ func ReadBootstrapFD(fdNum uintptr) (Bootstrap, error) {
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("read bootstrap fd: %w", err)
 	}
+	defer clear(data)
 	if len(data) == 0 || len(data) > MaxBootstrapBytes {
 		return Bootstrap{}, errors.New("bootstrap payload missing or oversized")
 	}
@@ -143,6 +167,11 @@ func ReadBootstrapFD(fdNum uintptr) (Bootstrap, error) {
 // Handler services an authenticated, origin-verified IPC method call on the daemon.
 type Handler func(method string, pageURL string, params json.RawMessage) (any, error)
 
+type serverState struct {
+	closed atomic.Bool
+	wg     sync.WaitGroup
+}
+
 // Server serves authenticated per-child IPC calls over a private 0600 Unix socket.
 type Server struct {
 	socketPath string
@@ -150,8 +179,31 @@ type Server struct {
 	hubOrigin  string
 	listener   *net.UnixListener
 	handler    Handler
-	closed     atomic.Bool
-	wg         sync.WaitGroup
+	state      *serverState
+}
+
+// String formats Server with its ephemeral bearer token redacted.
+func (s Server) String() string {
+	return fmt.Sprintf("{socketPath:%s token:[REDACTED] hubOrigin:%s}", s.socketPath, s.hubOrigin)
+}
+
+// GoString formats Server for %#v with its ephemeral bearer token redacted.
+func (s Server) GoString() string {
+	return fmt.Sprintf("ipc.Server{socketPath:%q, token:\"[REDACTED]\", hubOrigin:%q}", s.socketPath, s.hubOrigin)
+}
+
+func verifyPrivateSocketDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("inspect IPC socket dir %s: %w", dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("refusing IPC socket in non-directory or symlink %s", dir)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("refusing IPC socket dir %s with overly permissive mode %04o (require 0700-only)", dir, perm)
+	}
+	return nil
 }
 
 // NewServer creates a fresh 256-bit token and private 0600 Unix socket inside socketDir
@@ -164,6 +216,15 @@ func NewServer(socketDir, hubOrigin string, handler Handler) (*Server, string, e
 	if !ok {
 		return nil, "", fmt.Errorf("invalid hub origin %q", hubOrigin)
 	}
+	// If socketDir already exists, verify strict 0700-only permissions before creating a socket.
+	if _, lstatErr := os.Lstat(socketDir); lstatErr == nil {
+		if err := verifyPrivateSocketDir(socketDir); err != nil {
+			return nil, "", err
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return nil, "", fmt.Errorf("inspect IPC socket dir %s: %w", socketDir, lstatErr)
+	}
+
 	token, err := GenerateToken()
 	if err != nil {
 		return nil, "", err
@@ -177,14 +238,22 @@ func NewServer(socketDir, hubOrigin string, handler Handler) (*Server, string, e
 	if err != nil {
 		return nil, "", err
 	}
+	if err := verifyPrivateSocketDir(socketDir); err != nil {
+		closeQuiet(ln)
+		if rmErr := os.Remove(sockPath); rmErr != nil {
+			_ = rmErr
+		}
+		return nil, "", err
+	}
 	s := &Server{
 		socketPath: sockPath,
 		token:      []byte(token),
 		hubOrigin:  canonicalOrigin,
 		listener:   ln,
 		handler:    handler,
+		state:      &serverState{},
 	}
-	s.wg.Add(1)
+	s.state.wg.Add(1)
 	go s.acceptLoop()
 	return s, token, nil
 }
@@ -196,11 +265,11 @@ func (s *Server) SocketPath() string {
 
 // Close shuts down the IPC socket, clears the ephemeral bearer token, and unlinks the socket.
 func (s *Server) Close() error {
-	if !s.closed.CompareAndSwap(false, true) {
+	if s == nil || s.state == nil || !s.state.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 	err := s.listener.Close()
-	s.wg.Wait()
+	s.state.wg.Wait()
 	clear(s.token)
 	if info, lstatErr := os.Lstat(s.socketPath); lstatErr == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode()&os.ModeSocket != 0 {
 		if rmErr := os.Remove(s.socketPath); rmErr != nil {
@@ -211,22 +280,22 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) acceptLoop() {
-	defer s.wg.Done()
+	defer s.state.wg.Done()
 	for {
 		conn, err := s.listener.AcceptUnix()
 		if err != nil {
-			if s.closed.Load() || errors.Is(err, net.ErrClosed) {
+			if s.state.closed.Load() || errors.Is(err, net.ErrClosed) {
 				return
 			}
 			continue
 		}
-		if s.closed.Load() {
+		if s.state.closed.Load() {
 			closeQuiet(conn)
 			return
 		}
-		s.wg.Add(1)
+		s.state.wg.Add(1)
 		go func(c *net.UnixConn) {
-			defer s.wg.Done()
+			defer s.state.wg.Done()
 			s.handleConn(c)
 		}(conn)
 	}
@@ -323,16 +392,34 @@ func writeResponse(conn net.Conn, resp Response) {
 // Client is used by mixtape-desktop-ui to issue authenticated RPC calls to the resident daemon.
 type Client struct {
 	socketPath string
-	token      string
+	token      []byte
 	hubOrigin  string
+}
+
+// String formats Client with its ephemeral bearer token redacted.
+func (c Client) String() string {
+	return fmt.Sprintf("{socketPath:%s token:[REDACTED] hubOrigin:%s}", c.socketPath, c.hubOrigin)
+}
+
+// GoString formats Client for %#v with its ephemeral bearer token redacted.
+func (c Client) GoString() string {
+	return fmt.Sprintf("ipc.Client{socketPath:%q, token:\"[REDACTED]\", hubOrigin:%q}", c.socketPath, c.hubOrigin)
 }
 
 // NewClient constructs an IPC client from the child's inherited Bootstrap config.
 func NewClient(cfg Bootstrap) *Client {
 	return &Client{
 		socketPath: cfg.IPCSocket,
-		token:      cfg.Token,
+		token:      []byte(cfg.Token),
 		hubOrigin:  cfg.HubOrigin,
+	}
+}
+
+// Close zeros the ephemeral bearer token held by the client.
+func (c *Client) Close() {
+	if c != nil {
+		clear(c.token)
+		c.token = nil
 	}
 }
 
@@ -354,7 +441,7 @@ func (c *Client) Call(method, nativePageURL string, params json.RawMessage) (Res
 // daemon enforces the exact same origin/path checks fail-closed).
 func (c *Client) CallRaw(method, pageURL string, params json.RawMessage) (Response, error) {
 	req := Request{
-		Token:  c.token,
+		Token:  string(c.token),
 		Method: method,
 		URL:    pageURL,
 		Params: params,
@@ -363,6 +450,7 @@ func (c *Client) CallRaw(method, pageURL string, params json.RawMessage) (Respon
 	if err != nil {
 		return Response{}, fmt.Errorf("marshal IPC request: %w", err)
 	}
+	defer clear(wire)
 	wire = append(wire, '\n')
 	if len(wire) > MaxMessageBytes {
 		return Response{}, errors.New("IPC request exceeds 64 KiB cap")
