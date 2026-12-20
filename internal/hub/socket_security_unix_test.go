@@ -16,11 +16,25 @@ func TestCheckSocketDirPrivateRefusesSymlinkAndPasskeyOpenDir(t *testing.T) {
 	t.Parallel()
 
 	tmp := t.TempDir()
-	realDir := filepath.Join(tmp, "real-private")
+	rawSockBase, tmpErr := os.MkdirTemp("/tmp", "mxtp-sock-*")
+	if tmpErr != nil {
+		t.Fatalf("mkdirtemp sockBase: %v", tmpErr)
+	}
+	t.Cleanup(func() {
+		if rmErr := os.RemoveAll(rawSockBase); rmErr != nil {
+			t.Errorf("remove sockBase %s: %v", rawSockBase, rmErr)
+		}
+	})
+	sockBase, evalErr := filepath.EvalSymlinks(rawSockBase)
+	if evalErr != nil {
+		t.Fatalf("evalsymlinks sockBase: %v", evalErr)
+	}
+
+	realDir := filepath.Join(sockBase, "real-private")
 	if err := os.MkdirAll(realDir, 0o700); err != nil {
 		t.Fatalf("mkdir real-private: %v", err)
 	}
-	linkDir := filepath.Join(tmp, "link-dir")
+	linkDir := filepath.Join(sockBase, "link-dir")
 	if err := os.Symlink(realDir, linkDir); err != nil {
 		t.Fatalf("symlink link-dir: %v", err)
 	}
@@ -42,7 +56,7 @@ func TestCheckSocketDirPrivateRefusesSymlinkAndPasskeyOpenDir(t *testing.T) {
 	}
 
 	// Passkey-only mode with an open (0755) Unix socket directory must refuse to start.
-	openDir := filepath.Join(tmp, "open-sock-dir")
+	openDir := filepath.Join(sockBase, "open-sock-dir")
 	if mkErr := os.MkdirAll(openDir, 0o755); mkErr != nil { // #nosec G301 -- intentionally testing refusal of 0755 dir
 		t.Fatalf("mkdir open-sock-dir: %v", mkErr)
 	}
