@@ -1183,3 +1183,209 @@ func TestRustGoldenParityVectors(t *testing.T) {
 		t.Fatalf("vault plaintext mismatch: got %x, want %x", gotVault.Bytes(), vaultPlain)
 	}
 }
+
+func TestConcurrentOpenOrInitAgreesOnIdentity(t *testing.T) {
+	const workers = 16
+
+	for round := range 3 {
+		stateDir := t.TempDir()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers)
+
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+
+				var (
+					ks  *keystore.Keystore
+					err error
+				)
+				if idx%2 == 0 {
+					ks, err = keystore.OpenOrInit(stateDir)
+				} else {
+					ks, err = keystore.Open(stateDir)
+				}
+				if err != nil {
+					errCh <- fmt.Errorf("round %d worker %d open: %w", round, idx, err)
+					return
+				}
+				keyName := fmt.Sprintf("k%d", idx)
+				keyVal := fmt.Sprintf("concurrent-val-%d-%d", round, idx)
+				if setErr := ks.Set(keyName, secretStr(keyVal)); setErr != nil {
+					errCh <- fmt.Errorf("round %d worker %d Set(%s): %w", round, idx, keyName, setErr)
+				}
+			}(i)
+		}
+
+		close(start)
+		wg.Wait()
+		close(errCh)
+
+		for err := range errCh {
+			t.Fatal(err)
+		}
+
+		ks, err := keystore.Open(stateDir)
+		if err != nil {
+			t.Fatalf("round %d Open: %v", round, err)
+		}
+		isPQ, err := ks.IsPostQuantum()
+		if err != nil || !isPQ {
+			t.Fatalf("round %d IsPostQuantum = (%v, %v), want (true, nil)", round, isPQ, err)
+		}
+
+		idPath := filepath.Join(ks.Dir(), "identity.txt")
+		if gotMode := fileMode(t, idPath); gotMode != 0o600 {
+			t.Fatalf("round %d identity.txt mode = %o, want 0600", round, gotMode)
+		}
+		rawID := readTestFile(t, idPath)
+		ids, err := age.ParseIdentities(bytes.NewReader(rawID))
+		if err != nil {
+			t.Fatalf("round %d age.ParseIdentities: %v", round, err)
+		}
+		if len(ids) != 1 {
+			t.Fatalf("round %d len(ids) = %d, want 1", round, len(ids))
+		}
+		if _, ok := ids[0].(*age.HybridIdentity); !ok {
+			t.Fatalf("round %d identity type = %T, want *age.HybridIdentity", round, ids[0])
+		}
+
+		// Ensure no temporary identity files remain on disk.
+		dirEntries, err := os.ReadDir(ks.Dir())
+		if err != nil {
+			t.Fatalf("round %d ReadDir: %v", round, err)
+		}
+		for _, entry := range dirEntries {
+			if _, isTemp := safefs.IsTempName(entry.Name()); isTemp {
+				t.Fatalf("round %d leftover temp file %q", round, entry.Name())
+			}
+		}
+
+		// Every worker's key must decrypt under the single agreed PQ identity.
+		for i := range workers {
+			keyName := fmt.Sprintf("k%d", i)
+			wantVal := fmt.Sprintf("concurrent-val-%d-%d", round, i)
+			if got := mustGetKey(t, ks, keyName); got != wantVal {
+				t.Fatalf("round %d Get(%s) = %q, want %q", round, keyName, got, wantVal)
+			}
+		}
+	}
+}
+
+func TestUpgradeOnStartupZeroWriteOnReadOnlyPQDir(t *testing.T) {
+	stateDir := t.TempDir()
+	ks, err := keystore.OpenOrInit(stateDir)
+	if err != nil {
+		t.Fatalf("OpenOrInit: %v", err)
+	}
+	lockPath := filepath.Join(ks.Dir(), ".lock")
+	if rmErr := os.Remove(lockPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		t.Fatalf("Remove(.lock): %v", rmErr)
+	}
+
+	idPath := filepath.Join(ks.Dir(), "identity.txt")
+	t.Cleanup(func() {
+		//nolint:gosec // G302: directories require owner search/execute bit (0700) for cleanup.
+		if chErr := os.Chmod(ks.Dir(), 0o700); chErr != nil {
+			t.Logf("cleanup chmod dir: %v", chErr)
+		}
+		if chErr := os.Chmod(idPath, 0o600); chErr != nil {
+			t.Logf("cleanup chmod identity: %v", chErr)
+		}
+	})
+
+	if chErr := os.Chmod(idPath, 0o400); chErr != nil {
+		t.Fatalf("Chmod(identity.txt, 0400): %v", chErr)
+	}
+	//nolint:gosec // G302: read-only directory requires owner search/execute bit (0500).
+	if chErr := os.Chmod(ks.Dir(), 0o500); chErr != nil {
+		t.Fatalf("Chmod(dir, 0500): %v", chErr)
+	}
+
+	upgraded, err := keystore.UpgradeOnStartup(stateDir)
+	if err != nil || upgraded {
+		t.Fatalf("UpgradeOnStartup(read-only PQ dir) = (%v, %v), want (false, nil)", upgraded, err)
+	}
+
+	// Verify zero files created (specifically no .lock) and modes untouched.
+	entries, err := os.ReadDir(ks.Dir())
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if !slices.Equal(names, []string{"identity.txt"}) {
+		t.Fatalf("dir entries after UpgradeOnStartup = %v, want [identity.txt]", names)
+	}
+	if got := fileMode(t, ks.Dir()); got != 0o500 {
+		t.Fatalf("dir mode changed to %o, want 0500", got)
+	}
+	if got := fileMode(t, idPath); got != 0o400 {
+		t.Fatalf("identity.txt mode changed to %o, want 0400", got)
+	}
+
+	// Symlinked keystore directory must be refused.
+	symState := t.TempDir()
+	outside := t.TempDir()
+	if symErr := os.Symlink(outside, filepath.Join(symState, "keystore")); symErr != nil {
+		t.Fatalf("Symlink(keystore): %v", symErr)
+	}
+	if _, symUpErr := keystore.UpgradeOnStartup(symState); !errors.Is(symUpErr, safefs.ErrSymlink) {
+		t.Fatalf("UpgradeOnStartup(symlink keystore) err = %v, want safefs.ErrSymlink", symUpErr)
+	}
+}
+
+func TestBackupAndRestorePointerForms(t *testing.T) {
+	_, from := openTestKS(t)
+	if err := from.Set("search", secretStr(testKey)); err != nil {
+		t.Fatalf("Set(search): %v", err)
+	}
+
+	// Pointer forms for passphrase backup and restore.
+	pwBundle, count, err := from.Export(&keystore.BackupToPassphrase{Passphrase: secretStr("ptr-pw")})
+	if err != nil || count != 1 {
+		t.Fatalf("Export(&BackupToPassphrase) = (%d, %v), want (1, nil)", count, err)
+	}
+	_, toPW := openTestKS(t)
+	restored, err := toPW.Restore(pwBundle, &keystore.RestoreWithPassphrase{Passphrase: secretStr("ptr-pw")})
+	if err != nil || !slices.Equal(restored, []string{"search"}) {
+		t.Fatalf("Restore(&RestoreWithPassphrase) = (%v, %v), want ([search], nil)", restored, err)
+	}
+	if got := mustGetKey(t, toPW, "search"); got != testKey {
+		t.Fatalf("toPW.Get(search) = %q, want %q", got, testKey)
+	}
+
+	// Pointer forms for recipient backup and identity restore.
+	pqIDText, pqRecipient := generateOfflinePQIdentity(t)
+	recBundle, count, err := from.Export(&keystore.BackupToRecipient{Recipient: pqRecipient})
+	if err != nil || count != 1 {
+		t.Fatalf("Export(&BackupToRecipient) = (%d, %v), want (1, nil)", count, err)
+	}
+	_, toRec := openTestKS(t)
+	restored, err = toRec.Restore(recBundle, &keystore.RestoreWithIdentity{Identity: secretStr(pqIDText)})
+	if err != nil || !slices.Equal(restored, []string{"search"}) {
+		t.Fatalf("Restore(&RestoreWithIdentity) = (%v, %v), want ([search], nil)", restored, err)
+	}
+	if got := mustGetKey(t, toRec, "search"); got != testKey {
+		t.Fatalf("toRec.Get(search) = %q, want %q", got, testKey)
+	}
+
+	// Typed nil pointers fail closed without panicking.
+	if _, _, err := from.Export((*keystore.BackupToPassphrase)(nil)); !errors.Is(err, keystore.ErrEmptyPassphrase) {
+		t.Fatalf("Export(nil *BackupToPassphrase) err = %v, want ErrEmptyPassphrase", err)
+	}
+	if _, _, err := from.Export((*keystore.BackupToRecipient)(nil)); !errors.Is(err, keystore.ErrBadRecipient) {
+		t.Fatalf("Export(nil *BackupToRecipient) err = %v, want ErrBadRecipient", err)
+	}
+	if _, err := toPW.Restore(pwBundle, (*keystore.RestoreWithPassphrase)(nil)); !errors.Is(err, keystore.ErrWrongBackupKey) {
+		t.Fatalf("Restore(nil *RestoreWithPassphrase) err = %v, want ErrWrongBackupKey", err)
+	}
+	if _, err := toRec.Restore(recBundle, (*keystore.RestoreWithIdentity)(nil)); !errors.Is(err, keystore.ErrWrongBackupKey) {
+		t.Fatalf("Restore(nil *RestoreWithIdentity) err = %v, want ErrWrongBackupKey", err)
+	}
+}

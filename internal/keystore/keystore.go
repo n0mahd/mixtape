@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"filippo.io/age"
@@ -32,6 +33,8 @@ const (
 	identityHeader        = "# Mixtape hub keystore identity. Back it up with `mixtape-hub keystore export`.\n# public key: "
 	legacyFallbackComment = "# legacy fallback retained during post-quantum upgrade\n"
 )
+
+var identityTempSeq atomic.Uint64
 
 // Keystore manages age-encrypted MCP secrets under <state>/keystore/.
 type Keystore struct {
@@ -187,23 +190,34 @@ func UpgradeOnStartup(stateDir string) (bool, error) {
 	if stateDir == "" {
 		return false, fmt.Errorf("%w: empty state directory", safefs.ErrInvalidPath)
 	}
-	identityPath := filepath.Join(stateDir, "keystore", identityFileName)
-	if _, err := os.Lstat(identityPath); err != nil {
+	ksDir := filepath.Join(stateDir, "keystore")
+	root, err := safefs.OpenRootNoSymlinkAncestors(ksDir)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
 		return false, err
 	}
+	raw, readErr := root.ReadFileCapped(identityFileName, identityCap)
+	closeIgnoreErr(root)
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, readErr
+	}
+	ids, parseErr := parseStrictIdentities(raw)
+	clear(raw)
+	if parseErr != nil {
+		return false, parseErr
+	}
+	if ids.isPurePQ() {
+		return false, nil
+	}
+
 	ks, err := Open(stateDir)
 	if err != nil {
 		return false, err
-	}
-	isPQ, err := ks.IsPostQuantum()
-	if err != nil {
-		return false, err
-	}
-	if isPQ {
-		return false, nil
 	}
 	return ks.UpgradeToPQ()
 }
@@ -251,6 +265,11 @@ func (k *Keystore) identity(root *safefs.Root) (hubIdentities, error) {
 		return hubIdentities{}, err
 	}
 
+	rawRoot := root.Raw()
+	if rawRoot == nil {
+		return hubIdentities{}, safefs.ErrInvalidPath
+	}
+
 	pq, err := crypto.GenerateAgePQIdentity()
 	if err != nil {
 		return hubIdentities{}, err
@@ -258,10 +277,26 @@ func (k *Keystore) identity(root *safefs.Root) (hubIdentities, error) {
 	text := formatPQIdentity(pq)
 	defer clear(text)
 
-	f, createErr := root.OpenFile(identityFileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o600)
+	tmpName := fmt.Sprintf(".%s.mixtape-%d-%d", identityFileName, os.Getpid(), identityTempSeq.Add(1)-1)
+	f, createErr := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o600)
 	if createErr != nil {
-		if errors.Is(createErr, os.ErrExist) {
-			// Another process created identity.txt first; use theirs.
+		return hubIdentities{}, createErr
+	}
+	defer func() {
+		if rmErr := root.Remove(tmpName); rmErr != nil {
+			_ = rmErr
+		}
+	}()
+
+	if writeErr := writeAndSyncTempIdentity(f, text); writeErr != nil {
+		return hubIdentities{}, writeErr
+	}
+
+	if linkErr := rawRoot.Link(tmpName, identityFileName); linkErr != nil {
+		if errors.Is(linkErr, os.ErrExist) {
+			// Another process or goroutine published identity.txt first;
+			// because it was written, synced, and closed before linking,
+			// identity.txt is already complete.
 			existing, readErr := root.ReadFileCapped(identityFileName, identityCap)
 			if readErr != nil {
 				return hubIdentities{}, readErr
@@ -269,42 +304,27 @@ func (k *Keystore) identity(root *safefs.Root) (hubIdentities, error) {
 			defer clear(existing)
 			return parseStrictIdentities(existing)
 		}
-		return hubIdentities{}, createErr
+		return hubIdentities{}, linkErr
 	}
 
-	if writeErr := writeAndSyncExclusiveIdentity(root, f, text); writeErr != nil {
-		return hubIdentities{}, writeErr
-	}
+	syncRootDirBestEffort(root)
 	return hubIdentities{ids: []age.Identity{pq}}, nil
 }
 
-func writeAndSyncExclusiveIdentity(root *safefs.Root, f *os.File, text []byte) error {
-	cleanup := func() {
-		if rmErr := root.Remove(identityFileName); rmErr != nil {
-			_ = rmErr
-		}
-	}
+func writeAndSyncTempIdentity(f *os.File, text []byte) error {
 	if err := f.Chmod(0o600); err != nil {
 		closeIgnoreErr(f)
-		cleanup()
 		return err
 	}
 	if _, err := f.Write(text); err != nil {
 		closeIgnoreErr(f)
-		cleanup()
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		closeIgnoreErr(f)
-		cleanup()
 		return err
 	}
-	if err := f.Close(); err != nil {
-		cleanup()
-		return err
-	}
-	syncRootDirBestEffort(root)
-	return nil
+	return f.Close()
 }
 
 // IsPostQuantum reports whether this keystore uses a pure hybrid post-quantum
@@ -464,11 +484,11 @@ func (k *Keystore) List() ([]string, error) {
 	}
 	defer closeIgnoreErr(lock)
 
-	return k.listUnlocked()
+	return k.listUnlocked(root)
 }
 
-func (k *Keystore) listUnlocked() ([]string, error) {
-	entries, err := os.ReadDir(k.dir)
+func (k *Keystore) listUnlocked(root *safefs.Root) ([]string, error) {
+	entries, err := readRootDir(root)
 	if err != nil {
 		return nil, err
 	}
@@ -528,7 +548,22 @@ func (k *Keystore) Export(to BackupTo) ([]byte, int, error) {
 		}
 		passphrase = string(target.Passphrase.Bytes())
 		useScrypt = true
+	case *BackupToPassphrase:
+		if target == nil || target.Passphrase == nil || target.Passphrase.Len() == 0 {
+			return nil, 0, ErrEmptyPassphrase
+		}
+		passphrase = string(target.Passphrase.Bytes())
+		useScrypt = true
 	case BackupToRecipient:
+		rec, err := crypto.ParseAgeRecipient(target.Recipient)
+		if err != nil {
+			return nil, 0, ErrBadRecipient
+		}
+		recipient = rec
+	case *BackupToRecipient:
+		if target == nil {
+			return nil, 0, ErrBadRecipient
+		}
 		rec, err := crypto.ParseAgeRecipient(target.Recipient)
 		if err != nil {
 			return nil, 0, ErrBadRecipient
@@ -550,12 +585,14 @@ func (k *Keystore) Export(to BackupTo) ([]byte, int, error) {
 	}
 	defer closeIgnoreErr(lock)
 
-	names, err := k.listUnlocked()
+	names, err := k.listUnlocked(root)
 	if err != nil {
 		return nil, 0, err
 	}
 	entries := make([]crypto.BundleEntry, 0, len(names))
-	defer zeroBundleEntries(entries)
+	defer func() {
+		zeroBundleEntries(entries)
+	}()
 
 	for _, name := range names {
 		val, found, getErr := k.getUnlocked(root, name)
@@ -604,8 +641,28 @@ func (k *Keystore) Restore(bundle []byte, with RestoreWith) ([]string, error) {
 		if err != nil {
 			return nil, ErrWrongBackupKey
 		}
+	case *RestoreWithPassphrase:
+		if cred == nil || cred.Passphrase == nil || cred.Passphrase.Len() == 0 {
+			return nil, ErrWrongBackupKey
+		}
+		plain, err = crypto.AgeDecryptPassphrase(bundle, string(cred.Passphrase.Bytes()))
+		if err != nil {
+			return nil, ErrWrongBackupKey
+		}
 	case RestoreWithIdentity:
 		if cred.Identity == nil {
+			return nil, ErrWrongBackupKey
+		}
+		ids, parseErr := parseRestoreIdentities(cred.Identity.Bytes())
+		if parseErr != nil {
+			return nil, ErrWrongBackupKey
+		}
+		plain, err = ids.decrypt(bundle)
+		if err != nil {
+			return nil, ErrWrongBackupKey
+		}
+	case *RestoreWithIdentity:
+		if cred == nil || cred.Identity == nil {
 			return nil, ErrWrongBackupKey
 		}
 		ids, parseErr := parseRestoreIdentities(cred.Identity.Bytes())
@@ -726,7 +783,7 @@ func (k *Keystore) UpgradeToPQWithVaults(vaults ...*Vault) (bool, error) {
 
 	// Phase 2a: atomically re-encrypt every regular keystore .age file to the
 	// PQ recipient, failing closed on directory enumeration or decrypt errors.
-	names, err := k.listUnlocked()
+	names, err := k.listUnlocked(root)
 	if err != nil {
 		return false, err
 	}
@@ -948,6 +1005,15 @@ func zeroBundleEntries(entries []crypto.BundleEntry) {
 	for i := range entries {
 		entries[i].Value.Zero()
 	}
+}
+
+func readRootDir(root *safefs.Root) ([]os.DirEntry, error) {
+	d, err := root.OpenFile(".", os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer closeIgnoreErr(d)
+	return d.ReadDir(-1)
 }
 
 func syncRootDirBestEffort(root *safefs.Root) {

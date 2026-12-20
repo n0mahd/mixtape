@@ -168,7 +168,8 @@ func (s Serve) LoginWithPeer(r *http.Request, peer Peer) (string, error) {
 //   - Trusts Tailscale-User-Login ONLY when hasPeerUID && peerUID == serveUID.
 //   - Rejects ANY request containing Tailscale-Funnel-Request (even if empty).
 //   - Rejects multiple Tailscale-User-Login headers.
-//   - Rejects missing, empty, whitespace-only, or non-visible-ASCII logins.
+//   - Rejects missing, empty, whitespace-only, or non-ASCII/control-byte logins
+//     (allowing only 0x09, 0x20, and 0x21..=0x7E, matching Rust HeaderValue::to_str()).
 func ExtractLogin(r *http.Request, peerUID uint32, hasPeerUID bool, serveUID uint32) (string, error) {
 	if !hasPeerUID || peerUID != serveUID {
 		return "", &NotTailscaledError{UID: peerUID, HasUID: hasPeerUID}

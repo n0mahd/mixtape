@@ -5,6 +5,7 @@ package keystore
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -63,11 +64,15 @@ func (v *Vault) Dir() string {
 }
 
 func (v *Vault) readCap() int64 {
-	return int64(v.max) + vaultOverhead
+	maxVal := int64(v.max)
+	if maxVal >= math.MaxInt64-vaultOverhead {
+		return math.MaxInt64
+	}
+	return maxVal + vaultOverhead
 }
 
-func listVaultEntryNames(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
+func listVaultEntryNames(root *safefs.Root) ([]string, error) {
+	entries, err := readRootDir(root)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +105,16 @@ func (v *Vault) List() ([]string, error) {
 	}
 	defer closeIgnoreErr(lock)
 
-	return listVaultEntryNames(v.dir)
+	vRoot, err := safefs.OpenRootNoSymlinkAncestors(v.dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []string{}, nil
+		}
+		return nil, err
+	}
+	defer closeIgnoreErr(vRoot)
+
+	return listVaultEntryNames(vRoot)
 }
 
 // Put encrypts plain to the hub's primary identity and writes it atomically to
@@ -250,7 +264,7 @@ func (v *Vault) Clear() (int, error) {
 	}
 	defer closeIgnoreErr(vRoot)
 
-	dirEntries, err := os.ReadDir(v.dir)
+	dirEntries, err := readRootDir(vRoot)
 	if err != nil {
 		return 0, err
 	}
@@ -262,7 +276,7 @@ func (v *Vault) Clear() (int, error) {
 		fname := e.Name()
 		stem, hasSuffix := strings.CutSuffix(fname, ageSuffix)
 		isEntry := hasSuffix && ValidVaultEntryName(stem)
-		isTemp := strings.HasPrefix(fname, ".") && strings.Contains(fname, ".mixtape-")
+		_, isTemp := safefs.IsTempName(fname)
 		if !isEntry && !isTemp {
 			continue
 		}
@@ -304,17 +318,6 @@ func (v *Vault) ReencryptAll() (int, error) {
 }
 
 func reencryptVaultDir(dir string, readCap int64, decryptSet hubIdentities, recipient age.Recipient) (int, error) {
-	entries, err := listVaultEntryNames(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	if len(entries) == 0 {
-		return 0, nil
-	}
-
 	vRoot, err := safefs.OpenRootNoSymlinkAncestors(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -323,6 +326,14 @@ func reencryptVaultDir(dir string, readCap int64, decryptSet hubIdentities, reci
 		return 0, err
 	}
 	defer closeIgnoreErr(vRoot)
+
+	entries, err := listVaultEntryNames(vRoot)
+	if err != nil {
+		return 0, err
+	}
+	if len(entries) == 0 {
+		return 0, nil
+	}
 
 	count := 0
 	for _, entry := range entries {

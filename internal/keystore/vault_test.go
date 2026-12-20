@@ -5,6 +5,7 @@ package keystore_test
 import (
 	"bytes"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/keystore"
+	"github.com/n0mahd/mixtape/internal/safefs"
 )
 
 const (
@@ -175,8 +177,10 @@ func TestVaultSizeCapDeleteClearAndTempCleanup(t *testing.T) {
 	}
 
 	unrelated := filepath.Join(dir, "unrelated.txt")
+	unrelatedDot := filepath.Join(dir, ".unrelated.mixtape-note")
 	leftoverTemp := filepath.Join(dir, "."+vaultEntryB+".age.mixtape-999-0")
 	writePrivateTestFile(t, unrelated, []byte("kept"))
+	writePrivateTestFile(t, unrelatedDot, []byte("kept-dot"))
 	writePrivateTestFile(t, leftoverTemp, []byte("partial"))
 
 	deleted, err := v.Delete(vaultEntryA)
@@ -197,6 +201,9 @@ func TestVaultSizeCapDeleteClearAndTempCleanup(t *testing.T) {
 	}
 	if _, statErr := os.Stat(unrelated); statErr != nil {
 		t.Fatalf("unrelated file should remain after Clear: %v", statErr)
+	}
+	if _, statErr := os.Stat(unrelatedDot); statErr != nil {
+		t.Fatalf("non-temp dotfile should remain after Clear: %v", statErr)
 	}
 	if _, statErr := os.Stat(leftoverTemp); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("leftover temp file should be removed by Clear: %v", statErr)
@@ -283,4 +290,64 @@ func TestVaultUpgradeAutoDiscoveryExplicitAndReencryptAll(t *testing.T) {
 		t.Fatalf("v2.Get after ReencryptAll = (found=%v, err=%v)", found2, err)
 	}
 	got2.Zero()
+}
+
+func TestVaultListAndReencryptRefuseSymlinkDir(t *testing.T) {
+	stateDir, ks := openTestKS(t)
+	vaultDir := filepath.Join(stateDir, "cookies", "vault")
+	v, err := ks.Vault(vaultDir, 1<<20)
+	if err != nil {
+		t.Fatalf("Vault: %v", err)
+	}
+
+	// Replace vaultDir with a symlink pointing to an EMPTY outside directory.
+	emptyTarget := filepath.Join(t.TempDir(), "empty-outside")
+	if mkErr := os.MkdirAll(emptyTarget, 0o700); mkErr != nil {
+		t.Fatalf("MkdirAll(emptyTarget): %v", mkErr)
+	}
+	if rmErr := os.Remove(vaultDir); rmErr != nil {
+		t.Fatalf("Remove(vaultDir): %v", rmErr)
+	}
+	if symErr := os.Symlink(emptyTarget, vaultDir); symErr != nil {
+		t.Fatalf("Symlink(vaultDir): %v", symErr)
+	}
+
+	if _, listErr := v.List(); !errors.Is(listErr, safefs.ErrSymlink) {
+		t.Fatalf("Vault.List(symlink empty dir) err = %v, want safefs.ErrSymlink", listErr)
+	}
+	if _, reencErr := v.ReencryptAll(); !errors.Is(reencErr, safefs.ErrSymlink) {
+		t.Fatalf("Vault.ReencryptAll(symlink empty dir) err = %v, want safefs.ErrSymlink", reencErr)
+	}
+	if _, clearErr := v.Clear(); !errors.Is(clearErr, safefs.ErrSymlink) {
+		t.Fatalf("Vault.Clear(symlink empty dir) err = %v, want safefs.ErrSymlink", clearErr)
+	}
+
+	// Removing the symlink leaves a missing directory; List and ReencryptAll return empty/0 cleanly.
+	if rmErr := os.Remove(vaultDir); rmErr != nil {
+		t.Fatalf("Remove(symlink): %v", rmErr)
+	}
+	names, listErr := v.List()
+	if listErr != nil || len(names) != 0 {
+		t.Fatalf("Vault.List(missing dir) = (%v, %v), want ([], nil)", names, listErr)
+	}
+	reencCount, reencErr := v.ReencryptAll()
+	if reencErr != nil || reencCount != 0 {
+		t.Fatalf("Vault.ReencryptAll(missing dir) = (%d, %v), want (0, nil)", reencCount, reencErr)
+	}
+}
+
+func TestVaultReadCapOverflowSaturates(t *testing.T) {
+	stateDir, ks := openTestKS(t)
+	v, err := ks.Vault(filepath.Join(stateDir, "max-vault"), math.MaxInt)
+	if err != nil {
+		t.Fatalf("Vault(MaxInt): %v", err)
+	}
+	if putErr := v.Put(vaultEntryA, blob(vaultCanary)); putErr != nil {
+		t.Fatalf("Put: %v", putErr)
+	}
+	got, found, err := v.Get(vaultEntryA)
+	if err != nil || !found || !bytes.Equal(got.Bytes(), vaultCanary) {
+		t.Fatalf("Get(MaxInt vault) = (found=%v, err=%v), want (true, nil)", found, err)
+	}
+	got.Zero()
 }
