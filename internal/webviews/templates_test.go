@@ -5,8 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/n0mahd/mixtape/internal/core/kernel"
@@ -1261,6 +1263,15 @@ func TestAllTemplatesCompileAndRender(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEngine() failed: %v", err)
 	}
+	if validateErr := eng.ValidateAllTemplates(); validateErr != nil {
+		t.Fatalf("ValidateAllTemplates() failed: %v", validateErr)
+	}
+	eng.cacheMu.Lock()
+	cachedAfterValidate := len(eng.pageCache)
+	eng.cacheMu.Unlock()
+	if cachedAfterValidate != 0 {
+		t.Fatalf("ValidateAllTemplates() should not retain cached pages, got %d", cachedAfterValidate)
+	}
 	goNames := eng.TemplateNames()
 	if len(rustNames) != 74 {
 		t.Fatalf("expected 74 Rust templates, found %d", len(rustNames))
@@ -1399,5 +1410,198 @@ func TestTemplateAutoEscapingBlocksXSS(t *testing.T) {
 	}
 	if !strings.Contains(b, "/<wbr>") {
 		t.Fatalf("Breakable missing <wbr>: %s", b)
+	}
+}
+
+func measureHeapAlloc() uint64 {
+	runtime.GC()
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return ms.HeapAlloc
+}
+
+func heapDelta(after, before uint64) uint64 {
+	if after <= before {
+		return 0
+	}
+	return after - before
+}
+
+func TestEngineRetainedHeapBudget(t *testing.T) {
+	// Not t.Parallel(): measures process HeapAlloc deltas cleanly without concurrent noise.
+	const maxRetainedBytes = 6 * 1024 * 1024 // 6 MiB budget (down from 36 MiB).
+
+	fixtures := allTemplateFixtures()
+	// Warm up one-time package singletons (assets/markdown) outside the Engine measurement.
+	_ = AssetURL("mixtape.css")
+
+	baseline := measureHeapAlloc()
+
+	eng, err := NewEngine()
+	if err != nil {
+		t.Fatalf("NewEngine() failed: %v", err)
+	}
+	afterInit := measureHeapAlloc()
+	initDelta := heapDelta(afterInit, baseline)
+
+	if _, err := eng.RenderString("signin.html", fixtures["signin.html"]); err != nil {
+		t.Fatalf("render signin.html: %v", err)
+	}
+	afterSignin := measureHeapAlloc()
+	signinDelta := heapDelta(afterSignin, baseline)
+
+	for _, name := range eng.TemplateNames() {
+		if _, err := eng.RenderString(name, fixtures[name]); err != nil {
+			t.Fatalf("render %s: %v", name, err)
+		}
+	}
+	afterAll := measureHeapAlloc()
+	allDelta := heapDelta(afterAll, baseline)
+
+	eng.cacheMu.Lock()
+	cacheLen := len(eng.pageCache)
+	eng.cacheMu.Unlock()
+	runtime.KeepAlive(eng)
+	runtime.KeepAlive(fixtures)
+
+	t.Logf("Engine retained HeapAlloc delta: init=%.2f MiB, after_signin=%.2f MiB, after_all_74=%.2f MiB (cached_pages=%d)",
+		float64(initDelta)/(1024*1024),
+		float64(signinDelta)/(1024*1024),
+		float64(allDelta)/(1024*1024),
+		cacheLen,
+	)
+
+	if cacheLen > defaultPageCacheCap {
+		t.Errorf("page cache exceeded bound: got %d, want <= %d", cacheLen, defaultPageCacheCap)
+	}
+	if initDelta > maxRetainedBytes {
+		t.Errorf("NewEngine() retained heap %.2f MiB exceeds %.2f MiB budget",
+			float64(initDelta)/(1024*1024), float64(maxRetainedBytes)/(1024*1024))
+	}
+	if signinDelta > maxRetainedBytes {
+		t.Errorf("Engine after signin.html retained heap %.2f MiB exceeds %.2f MiB budget",
+			float64(signinDelta)/(1024*1024), float64(maxRetainedBytes)/(1024*1024))
+	}
+	if allDelta > maxRetainedBytes {
+		t.Errorf("Engine after rendering all 74 templates retained heap %.2f MiB exceeds %.2f MiB budget",
+			float64(allDelta)/(1024*1024), float64(maxRetainedBytes)/(1024*1024))
+	}
+}
+
+func TestEngineConcurrentRenderRace(t *testing.T) {
+	t.Parallel()
+
+	eng, err := NewEngine()
+	if err != nil {
+		t.Fatalf("NewEngine() failed: %v", err)
+	}
+	fixtures := allTemplateFixtures()
+	names := eng.TemplateNames()
+
+	// Reference outputs for a subset of pages & partials to verify deterministic HTML under contention.
+	checkNames := []string{"signin.html", "overview.html", "skills.html", "settings.html", "risk.html", "base.html"}
+	want := make(map[string]string, len(checkNames))
+	for _, name := range checkNames {
+		html, err := eng.RenderString(name, fixtures[name])
+		if err != nil {
+			t.Fatalf("reference render %s: %v", name, err)
+		}
+		want[name] = html
+	}
+
+	const workers = 12
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for g := range workers {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for i := range len(names) {
+				name := names[(i+workerID*7)%len(names)]
+				got, renderErr := eng.RenderString(name, fixtures[name])
+				if renderErr != nil {
+					errCh <- renderErr
+					return
+				}
+				if strings.TrimSpace(got) == "" {
+					errCh <- os.ErrInvalid
+					return
+				}
+				if expected, ok := want[name]; ok && got != expected {
+					errCh <- os.ErrInvalid
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for renderErr := range errCh {
+		t.Fatalf("concurrent render failed: %v", renderErr)
+	}
+}
+
+func BenchmarkRenderSigninCached(b *testing.B) {
+	eng, err := NewEngine()
+	if err != nil {
+		b.Fatalf("NewEngine: %v", err)
+	}
+	data := allTemplateFixtures()["signin.html"]
+	if _, err := eng.RenderString("signin.html", data); err != nil {
+		b.Fatalf("warmup: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := eng.RenderString("signin.html", data); err != nil {
+			b.Fatalf("render: %v", err)
+		}
+	}
+}
+
+func BenchmarkRenderOverviewCached(b *testing.B) {
+	eng, err := NewEngine()
+	if err != nil {
+		b.Fatalf("NewEngine: %v", err)
+	}
+	data := allTemplateFixtures()["overview.html"]
+	if _, err := eng.RenderString("overview.html", data); err != nil {
+		b.Fatalf("warmup: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := eng.RenderString("overview.html", data); err != nil {
+			b.Fatalf("render: %v", err)
+		}
+	}
+}
+
+func BenchmarkCompilePageSignin(b *testing.B) {
+	eng, err := NewEngine()
+	if err != nil {
+		b.Fatalf("NewEngine: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := eng.compilePage("signin.html"); err != nil {
+			b.Fatalf("compilePage: %v", err)
+		}
+	}
+}
+
+func BenchmarkCompilePageSkills(b *testing.B) {
+	eng, err := NewEngine()
+	if err != nil {
+		b.Fatalf("NewEngine: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := eng.compilePage("skills.html"); err != nil {
+			b.Fatalf("compilePage: %v", err)
+		}
 	}
 }

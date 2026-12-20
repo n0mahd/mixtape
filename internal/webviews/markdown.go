@@ -200,6 +200,14 @@ func linkWikiNames(text string, names map[string]struct{}) string {
 			out.WriteString(after)
 			return out.String()
 		}
+		// Advance past any nested "[[" inside after[:end] so inputs like
+		// strings.Repeat("[[", 100_000) + "]]" stay strictly O(N).
+		if nested := strings.LastIndex(after[:end], "[["); nested >= 0 {
+			out.WriteString("[[")
+			out.WriteString(after[:nested])
+			rest = after[nested:]
+			continue
+		}
 		name := strings.TrimSpace(after[:end])
 		if isLinkableWikiName(name, names) {
 			out.WriteByte('[')
@@ -209,8 +217,10 @@ func linkWikiNames(text string, names map[string]struct{}) string {
 			out.WriteByte(')')
 			rest = after[end+2:]
 		} else {
+			// after[:end] contains no "[[", so nothing before end+2 can open a new link.
 			out.WriteString("[[")
-			rest = after
+			out.WriteString(after[:end+2])
+			rest = after[end+2:]
 		}
 	}
 }
