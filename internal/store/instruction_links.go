@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/safefs"
@@ -147,13 +148,18 @@ func SyncProjectInstructionBridges(repoRoot string, desired []BridgeSpec) (Bridg
 	}
 	// Validate info/ and info/exclude are free of symlinks inside commonDir.
 	infoDir := filepath.Join(commonDir, "info")
-	infoOK, infoErr := checkNoSymlinksUnder(commonDir, infoDir, true)
+	infoOK, infoErr := checkNoSymlinksUnder(commonDir, infoDir, false)
 	if infoErr != nil {
 		return res, infoErr
 	}
 	if !infoOK {
 		if mkErr := os.MkdirAll(infoDir, 0o755); mkErr != nil { // #nosec G301 -- git info dir
 			return res, mkErr
+		}
+		if okAfter, afterErr := checkNoSymlinksUnder(commonDir, infoDir, false); afterErr != nil {
+			return res, afterErr
+		} else if !okAfter {
+			return res, errors.New("git info directory missing after creation")
 		}
 	}
 	excludePath := filepath.Join(infoDir, "exclude")
@@ -359,8 +365,11 @@ func atomicReplacePathWithFile(dir, name string, data []byte) error {
 	return root.WriteAtomic(name, data, 0o644)
 }
 
+var bridgeSymlinkSeq atomic.Uint64
+
 func atomicReplacePathWithSymlink(dir, name, target string) error {
-	tmpName := fmt.Sprintf(".%s.mixtape-bridge-%d", name, os.Getpid())
+	seq := bridgeSymlinkSeq.Add(1)
+	tmpName := fmt.Sprintf(".%s.mixtape-bridge-%d-%d", name, os.Getpid(), seq)
 	tmpPath := filepath.Join(dir, tmpName)
 	removeQuiet(tmpPath)
 	if err := os.Symlink(target, tmpPath); err != nil {

@@ -489,3 +489,37 @@ func TestConcurrentRaceAccessStoresAndCache(t *testing.T) {
 		t.Fatalf("concurrent error: %v", err)
 	}
 }
+
+func TestImportArtifactZipRefusesExcessiveEntryCount(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for i := range maxZipRawEntries + 1 {
+		hdr := &zip.FileHeader{
+			Name:   fmt.Sprintf("d%05d/", i),
+			Method: zip.Store,
+		}
+		hdr.SetMode(os.ModeDir | 0o755)
+		if _, err := zw.CreateHeader(hdr); err != nil {
+			t.Fatalf("CreateHeader %d: %v", i, err)
+		}
+	}
+	w, err := zw.Create("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, writeErr := w.Write([]byte("<h1>hi</h1>")); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if closeErr := zw.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+
+	_, err = ImportArtifactZip(buf.Bytes())
+	if err == nil {
+		t.Fatalf("expected ImportArtifactZip to reject ZIP with %d entries", maxZipRawEntries+2)
+	}
+	var storeErr artifacts.StoreError
+	if !errors.As(err, &storeErr) || storeErr.Kind != artifacts.StoreErrInvalid {
+		t.Fatalf("expected StoreErrInvalid, got %T: %v", err, err)
+	}
+}

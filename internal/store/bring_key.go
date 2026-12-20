@@ -299,6 +299,12 @@ func extractFromGenericMap(srv map[string]any) (*extractedSecret, error) {
 			break
 		}
 	}
+	if remoteURL != "" {
+		redacted := catalog.RedactMCPURL(remoteURL)
+		if secret.LooksLikeSecret(remoteURL) || redacted.HadSecret {
+			return nil, &RefusedError{Reason: "server URL holds a credential; move it manually"}
+		}
+	}
 
 	type candidate struct {
 		val        string
@@ -486,17 +492,48 @@ func redactMapSecrets(srv map[string]any) bool {
 	return changed
 }
 
+func parseTOMLTableHeaderLine(line string) ([]string, bool) {
+	p := &tomlParser{text: line}
+	p.skipSpaces()
+	if p.pos >= len(p.text) || p.text[p.pos] != '[' {
+		return nil, false
+	}
+	isArray := false
+	p.pos++
+	if p.pos < len(p.text) && p.text[p.pos] == '[' {
+		isArray = true
+		p.pos++
+	}
+	path, err := p.parseKeyPath()
+	if err != nil || len(path) == 0 {
+		return nil, false
+	}
+	p.skipSpaces()
+	if isArray {
+		if p.pos+1 >= len(p.text) || p.text[p.pos] != ']' || p.text[p.pos+1] != ']' {
+			return nil, false
+		}
+		p.pos += 2
+	} else {
+		if p.pos >= len(p.text) || p.text[p.pos] != ']' {
+			return nil, false
+		}
+		p.pos++
+	}
+	if err := p.consumeEOL(); err != nil {
+		return nil, false
+	}
+	return path, true
+}
+
 func withoutTOMLMCPEntry(data []byte, serverName string) ([]byte, bool, error) {
-	text := string(data)
-	headerPrefix := "[mcp_servers." + formatTOMLKey(serverName)
-	lines := strings.Split(text, "\n")
+	lines := strings.Split(string(data), "\n")
 	var out []string
 	skipping := false
 	changed := false
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-			if trimmed == headerPrefix+"]" || strings.HasPrefix(trimmed, headerPrefix+".") {
+		if path, isHeader := parseTOMLTableHeaderLine(line); isHeader {
+			if len(path) >= 2 && path[0] == "mcp_servers" && path[1] == serverName {
 				skipping = true
 				changed = true
 				continue

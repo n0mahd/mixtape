@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -230,5 +231,113 @@ func TestReviewUpdateDiffsHooksMCPBuildsAndBidiEscaping(t *testing.T) {
 	escaped := Escaped(bidi)
 	if !strings.Contains(escaped, `\u{202E}`) {
 		t.Fatalf("Escaped did not escape bidi rune: %q", escaped)
+	}
+}
+
+func TestBringKeyRefusesCredentialInRemoteURL(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+
+	// Construct fake credentials dynamically so static scanners don't flag literal tokens.
+	querySecret := strings.Join([]string{"sk", "live", "AbCdEfGhIjKlMnOpQrStUvWxYz123456"}, "_")
+	userToken := strings.Join([]string{"tok", "secret", "9876543210abcdef9876543210"}, "_")
+	headerToken := strings.Join([]string{"ghp", "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"}, "_")
+
+	cfgPath := filepath.Join(home, ".pi", "agent", "mcp.json")
+	mustWriteTestFile(t, cfgPath, `{
+  "mcpServers": {
+    "query-secret": {
+      "url": "https://api.example.com/mcp?api_key=`+querySecret+`",
+      "headers": {
+        "Authorization": "Bearer `+headerToken+`"
+      }
+    },
+    "userinfo-secret": {
+      "url": "https://user:`+userToken+`@api.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer `+headerToken+`"
+      }
+    },
+    "clean-remote": {
+      "url": "https://api.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer `+headerToken+`"
+      }
+    }
+  }
+}`)
+
+	for _, tc := range []struct {
+		name   string
+		secret string
+	}{
+		{name: "query-secret", secret: querySecret},
+		{name: "userinfo-secret", secret: userToken},
+	} {
+		plan, err := PlanBringKey(home, kernel.HarnessPi, ".pi/agent/mcp.json", tc.name, "remote-key")
+		if err == nil || plan != nil {
+			t.Fatalf("%s: expected PlanBringKey refusal, got plan=%+v err=%v", tc.name, plan, err)
+		}
+		var refused *RefusedError
+		if !errors.As(err, &refused) {
+			t.Fatalf("%s: expected *RefusedError, got %T: %v", tc.name, err, err)
+		}
+		if strings.Contains(err.Error(), tc.secret) {
+			t.Fatalf("%s: refusal error leaked URL credential", tc.name)
+		}
+
+		takePlan, sec, takeErr := TakeBringKey(home, kernel.HarnessPi, ".pi/agent/mcp.json", tc.name)
+		if takeErr == nil || takePlan != nil || sec != nil {
+			if sec != nil {
+				sec.Zero()
+			}
+			t.Fatalf("%s: expected TakeBringKey refusal, got plan=%+v err=%v", tc.name, takePlan, takeErr)
+		}
+	}
+
+	// Clean remote URL with Bearer header continues to work.
+	cleanPlan, err := PlanBringKey(home, kernel.HarnessPi, ".pi/agent/mcp.json", "clean-remote", "remote-key")
+	if err != nil {
+		t.Fatalf("clean-remote PlanBringKey: %v", err)
+	}
+	if cleanPlan.RemoteURL != "https://api.example.com/mcp" || !cleanPlan.IsHeader {
+		t.Fatalf("unexpected clean-remote plan: %+v", cleanPlan)
+	}
+}
+
+func TestWithoutTOMLMCPEntryHandlesCommentsAndQuotedKeys(t *testing.T) {
+	input := strings.Join([]string{
+		`[mcp_servers.foo] # trailing comment`,
+		`command = "npx"`,
+		`args = ["-y", "@example/foo"]`,
+		``,
+		`[mcp_servers."foo".env] # env subtable comment`,
+		`API_KEY = "placeholder"`,
+		``,
+		`[mcp_servers.keep] # keep this section`,
+		`command = "echo"`,
+		`args = ["ok"]`,
+		``,
+	}, "\n")
+
+	out, changed, err := withoutTOMLMCPEntry([]byte(input), "foo")
+	if err != nil || !changed {
+		t.Fatalf("withoutTOMLMCPEntry(foo) = (changed=%v, err=%v)", changed, err)
+	}
+	got := string(out)
+	if strings.Contains(got, "mcp_servers.foo") || strings.Contains(got, `mcp_servers."foo"`) || strings.Contains(got, "API_KEY") {
+		t.Fatalf("withoutTOMLMCPEntry did not strip foo entry:\n%s", got)
+	}
+	if !strings.Contains(got, "[mcp_servers.keep] # keep this section") || !strings.Contains(got, `command = "echo"`) {
+		t.Fatalf("withoutTOMLMCPEntry dropped keep entry:\n%s", got)
+	}
+
+	quotedOnly := "[mcp_servers.\"bar\"]\ncommand = \"npx\"\n\n[mcp_servers.other]\ncommand = \"echo\"\n"
+	out2, changed2, err2 := withoutTOMLMCPEntry([]byte(quotedOnly), "bar")
+	if err2 != nil || !changed2 {
+		t.Fatalf("withoutTOMLMCPEntry(bar) = (changed=%v, err=%v)", changed2, err2)
+	}
+	if strings.Contains(string(out2), "bar") || !strings.Contains(string(out2), "[mcp_servers.other]") {
+		t.Fatalf("withoutTOMLMCPEntry(bar) unexpected output:\n%s", string(out2))
 	}
 }

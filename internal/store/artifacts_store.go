@@ -1486,6 +1486,8 @@ type ExtractedZip struct {
 	Config *string
 }
 
+const maxZipRawEntries = artifacts.MaxFilesPerVersion * 4
+
 // ImportArtifactZip safely unpacks a ZIP archive for Artifacts, refusing:
 //   - ZIP64 / encrypted entries / symlinks / non-Stored-or-Deflate methods
 //   - Zip bombs (compression ratio > artifacts.MaxZipRatio or total > MaxVersionBytes)
@@ -1501,6 +1503,9 @@ func ImportArtifactZip(zipBytes []byte) (ExtractedZip, error) {
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	if err != nil {
 		return ExtractedZip{}, artifacts.StoreError{Kind: artifacts.StoreErrInvalid, Message: "Not a valid ZIP archive."}
+	}
+	if len(zr.File) > maxZipRawEntries {
+		return ExtractedZip{}, artifacts.StoreError{Kind: artifacts.StoreErrInvalid, Message: "ZIP contains too many entries."}
 	}
 
 	files := make(map[artifacts.FilePath][]byte)
@@ -1599,6 +1604,10 @@ func checkZipRawHeaders(data []byte) error {
 	if eocd < 0 || eocd+22 > len(data) {
 		return artifacts.StoreError{Kind: artifacts.StoreErrInvalid, Message: "ZIP end-of-central-directory missing."}
 	}
+	totalEntries := int(binary.LittleEndian.Uint16(data[eocd+10 : eocd+12]))
+	if totalEntries > maxZipRawEntries {
+		return artifacts.StoreError{Kind: artifacts.StoreErrInvalid, Message: "ZIP contains too many entries."}
+	}
 	cdSize := binary.LittleEndian.Uint32(data[eocd+12 : eocd+16])
 	cdOffset := binary.LittleEndian.Uint32(data[eocd+16 : eocd+20])
 	if uint64(cdOffset)+uint64(cdSize) > uint64(eocd) {
@@ -1606,7 +1615,12 @@ func checkZipRawHeaders(data []byte) error {
 	}
 	pos := int(cdOffset)
 	end := int(cdOffset + cdSize)
+	entries := 0
 	for pos < end {
+		entries++
+		if entries > maxZipRawEntries {
+			return artifacts.StoreError{Kind: artifacts.StoreErrInvalid, Message: "ZIP contains too many entries."}
+		}
 		if pos+46 > end || !bytes.Equal(data[pos:pos+4], []byte{0x50, 0x4b, 0x01, 0x02}) {
 			return artifacts.StoreError{Kind: artifacts.StoreErrInvalid, Message: "Corrupt ZIP central directory entry."}
 		}

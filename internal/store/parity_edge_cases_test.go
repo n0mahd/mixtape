@@ -204,3 +204,77 @@ func TestBoardStorePreviewCapSymlinkRefusalAndWorktreeBridgeSafety(t *testing.T)
 		t.Fatalf("DiscoverProjects = %+v", discovered)
 	}
 }
+
+func TestLinkProjectSkillAndInstructionBridgesCreateMissingLeafDirs(t *testing.T) {
+	tmp := t.TempDir()
+
+	// Scenario 1: repo/.claude exists without .claude/skills/ -> LinkProjectSkillForClaude succeeds.
+	repo1 := filepath.Join(tmp, "repo-claude")
+	initTestRepo(t, repo1)
+	if err := os.MkdirAll(filepath.Join(repo1, ".claude"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteTestFile(t, filepath.Join(repo1, ".agents", "skills", "demo-skill", "SKILL.md"), "---\nname: demo-skill\n---\n")
+
+	slug, err := kernel.NewSlug("demo-skill")
+	if err != nil {
+		t.Fatal(err)
+	}
+	linked, err := LinkProjectSkillForClaude(repo1, slug)
+	if err != nil || !linked {
+		t.Fatalf("LinkProjectSkillForClaude with existing .claude/ and missing skills/ = (%v, %v)", linked, err)
+	}
+	if state := ProjectClaudeLinkState(repo1, slug); state != ClaudeLinkLinked {
+		t.Fatalf("ProjectClaudeLinkState = %v, want ClaudeLinkLinked", state)
+	}
+
+	// Symlinked .claude/ must still be refused.
+	repoSym := filepath.Join(tmp, "repo-sym")
+	initTestRepo(t, repoSym)
+	outsideDir := filepath.Join(tmp, "outside-claude")
+	if mkErr := os.MkdirAll(outsideDir, 0o750); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	if linkErr := os.Symlink(outsideDir, filepath.Join(repoSym, ".claude")); linkErr != nil {
+		t.Fatal(linkErr)
+	}
+	if _, symErr := LinkProjectSkillForClaude(repoSym, slug); symErr == nil {
+		t.Fatalf("expected LinkProjectSkillForClaude to refuse symlinked .claude/")
+	}
+
+	// Scenario 2: commonDir (.git) exists without info/ -> SyncProjectInstructionBridges succeeds.
+	repo2 := filepath.Join(tmp, "repo-no-info")
+	initTestRepo(t, repo2)
+	if rmErr := os.RemoveAll(filepath.Join(repo2, ".git", "info")); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	mustWriteTestFile(t, filepath.Join(repo2, "AGENTS.md"), "# Rules\n")
+
+	res, err := SyncProjectInstructionBridges(repo2, []BridgeSpec{
+		{Name: "CLAUDE.md", Target: "AGENTS.md", Kind: catalog.BridgeClaudeImport{}},
+	})
+	if err != nil {
+		t.Fatalf("SyncProjectInstructionBridges with missing .git/info/ failed: %v", err)
+	}
+	if len(res.Created) != 1 || res.Created[0] != "CLAUDE.md" {
+		t.Fatalf("unexpected BridgeSyncResult: %+v", res)
+	}
+	if _, statErr := os.Lstat(filepath.Join(repo2, ".git", "info", "exclude")); statErr != nil {
+		t.Fatalf("expected .git/info/exclude to be created: %v", statErr)
+	}
+}
+
+func TestParseTOMLRefusesDeepDottedKeyPath(t *testing.T) {
+	deepKey := strings.Repeat("a.", maxTOMLDepth) + "leaf"
+	if _, err := parseTOML(deepKey + " = 1\n"); err == nil {
+		t.Fatalf("expected parseTOML to reject dotted key with %d segments", maxTOMLDepth+1)
+	}
+	if _, err := parseTOML("[" + deepKey + "]\nk = 1\n"); err == nil {
+		t.Fatalf("expected parseTOML to reject table header with %d segments", maxTOMLDepth+1)
+	}
+
+	okKey := strings.Repeat("a.", maxTOMLDepth-1) + "leaf"
+	if _, err := parseTOML(okKey + " = 1\n"); err != nil {
+		t.Fatalf("expected parseTOML to accept dotted key with %d segments: %v", maxTOMLDepth, err)
+	}
+}

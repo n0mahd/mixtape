@@ -362,11 +362,16 @@ func LinkProjectSkillForClaude(repoRoot string, skillName kernel.Slug) (bool, er
 	}
 	claudeDir := filepath.Join(repoRoot, ".claude")
 	skillsDir := filepath.Join(claudeDir, "skills")
-	if ok, err := checkNoSymlinksUnder(repoRoot, skillsDir, true); err != nil {
+	if ok, err := checkNoSymlinksUnder(repoRoot, skillsDir, false); err != nil {
 		return false, err
 	} else if !ok {
 		if err := os.MkdirAll(skillsDir, 0o755); err != nil { // #nosec G301 -- project dir
 			return false, err
+		}
+		if okAfter, err := checkNoSymlinksUnder(repoRoot, skillsDir, false); err != nil {
+			return false, err
+		} else if !okAfter {
+			return false, errors.New("skills directory missing after creation")
 		}
 	}
 	linkPath := filepath.Join(skillsDir, skillName.String())

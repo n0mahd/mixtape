@@ -446,6 +446,9 @@ func (p *tomlParser) parseKeyPath() ([]string, error) {
 			return nil, err
 		}
 		parts = append(parts, seg)
+		if len(parts) > maxTOMLDepth {
+			return nil, p.syntaxErr(p.pos, "TOML nesting too deep")
+		}
 		p.skipSpaces()
 		if p.pos < len(p.text) && p.text[p.pos] == '.' {
 			p.pos++
