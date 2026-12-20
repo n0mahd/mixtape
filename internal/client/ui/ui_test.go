@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -339,6 +340,11 @@ func TestRunCreatesFreshNonexistentStateAndRuntimeDirs(t *testing.T) {
 		errCh <- Run(ctx, backend, OpenPrint, runtimeDir, &out)
 	}()
 
+	expectedOpenerPath := filepath.Join(runtimeDir, "mixtape-open.html")
+	if runtime.GOOS == "darwin" {
+		expectedOpenerPath = filepath.Join(uiDir, "mixtape-open.html")
+	}
+
 	addrPath := filepath.Join(uiDir, "address")
 	var addr string
 	deadline := time.Now().Add(5 * time.Second)
@@ -346,8 +352,10 @@ func TestRunCreatesFreshNonexistentStateAndRuntimeDirs(t *testing.T) {
 		if raw, err := os.ReadFile(addrPath); err == nil { //nolint:gosec // test file in temp dir
 			cand := strings.TrimSpace(string(raw))
 			if WellFormedLocalAddress(cand) {
-				addr = cand
-				break
+				if _, statErr := os.Stat(expectedOpenerPath); statErr == nil {
+					addr = cand
+					break
+				}
 			}
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -356,15 +364,28 @@ func TestRunCreatesFreshNonexistentStateAndRuntimeDirs(t *testing.T) {
 		t.Fatalf("timed out waiting for fresh ui server to start; out=%q", out.String())
 	}
 
-	if info, err := os.Stat(uiDir); err != nil || info.Mode().Perm() != 0o700 {
-		t.Fatalf("expected 0700 uiDir, got err=%v mode=%v", err, info.Mode().Perm())
+	uiInfo, err := os.Stat(uiDir)
+	if err != nil {
+		t.Fatalf("stat uiDir %s: %v", uiDir, err)
 	}
-	if info, err := os.Stat(runtimeDir); err != nil || info.Mode().Perm() != 0o700 {
-		t.Fatalf("expected 0700 runtimeDir, got err=%v mode=%v", err, info.Mode().Perm())
+	if uiInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("expected 0700 uiDir, got mode=%o", uiInfo.Mode().Perm())
 	}
-	openerPath := filepath.Join(runtimeDir, "mixtape-open.html")
-	if info, err := os.Stat(openerPath); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected 0600 opener HTML at %s, got err=%v", openerPath, err)
+	if runtime.GOOS != "darwin" {
+		rtInfo, rtErr := os.Stat(runtimeDir)
+		if rtErr != nil {
+			t.Fatalf("stat runtimeDir %s: %v", runtimeDir, rtErr)
+		}
+		if rtInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("expected 0700 runtimeDir, got mode=%o", rtInfo.Mode().Perm())
+		}
+	}
+	openerInfo, err := os.Stat(expectedOpenerPath)
+	if err != nil {
+		t.Fatalf("stat opener HTML %s: %v", expectedOpenerPath, err)
+	}
+	if openerInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 opener HTML at %s, got mode=%o", expectedOpenerPath, openerInfo.Mode().Perm())
 	}
 
 	cancel()
@@ -376,7 +397,7 @@ func TestRunCreatesFreshNonexistentStateAndRuntimeDirs(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for Run shutdown")
 	}
-	if _, err := os.Stat(openerPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(expectedOpenerPath); !os.IsNotExist(err) {
 		t.Fatalf("expected opener HTML to be removed on shutdown, got err=%v", err)
 	}
 }
