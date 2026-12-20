@@ -125,7 +125,7 @@ func TestLocalUIRoutesSecurityHeadersCSRFHostAndXSS(t *testing.T) {
 	}
 
 	// 2. GET all read routes and verify strict CSP/security headers + XSS escaping + zero innerHTML.
-	for _, sub := range []string{"", "next", "proposals", "proposals/hub", "off", "projects", "projects/demo/deploy", "alive", "static/local.css", "static/local.js"} {
+	for _, sub := range []string{"", "next", "proposals", "proposals/hub", "off", "projects", "projects/demo/deploy", "alive", "static/local.css", "static/local.js", "static/favicon.png"} {
 		rec := doReq("GET", gate.Host(), gate.Base()+sub, nil, "", "")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s returned %d: %s", sub, rec.Code, rec.Body.String())
@@ -436,5 +436,56 @@ func TestEnsurePrivateDirRefusesSymlinkParentAndLeaf(t *testing.T) {
 	}
 	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o750 {
 		t.Fatalf("expected symlink target mode to remain 0750 after leaf refusal, got err=%v mode=%o", err, info.Mode().Perm())
+	}
+}
+
+func TestLocalUIFaviconLinkAndStaticAsset(t *testing.T) {
+	gate, err := NewGate(45125)
+	if err != nil {
+		t.Fatalf("NewGate: %v", err)
+	}
+	srv, err := NewServer(gate, &fakeBackend{uiDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	doGet := func(reqPath string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+gate.Host()+reqPath, nil)
+		req.Host = gate.Host()
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Base layout must declare the secret-prefixed favicon link so browsers never fall back to /favicon.ico.
+	pageRec := doGet(gate.Base())
+	if pageRec.Code != http.StatusOK {
+		t.Fatalf("GET %s returned %d", gate.Base(), pageRec.Code)
+	}
+	wantLink := `<link rel="icon" href="` + gate.Base() + `static/favicon.png" type="image/png" sizes="64x64">`
+	if !strings.Contains(pageRec.Body.String(), wantLink) {
+		t.Fatalf("page HTML missing secret-prefixed favicon link %q", wantLink)
+	}
+
+	// Authenticated /<secret>/static/favicon.png must serve a valid PNG with security headers.
+	iconRec := doGet(gate.Base() + "static/favicon.png")
+	if iconRec.Code != http.StatusOK {
+		t.Fatalf("GET static/favicon.png returned %d", iconRec.Code)
+	}
+	if got := iconRec.Header().Get("Content-Type"); got != "image/png" {
+		t.Fatalf("expected Content-Type image/png, got %q", got)
+	}
+	if got := iconRec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("expected Cache-Control no-cache, got %q", got)
+	}
+	if !bytes.HasPrefix(iconRec.Body.Bytes(), []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		t.Fatalf("static/favicon.png does not start with PNG signature (len=%d)", iconRec.Body.Len())
+	}
+
+	// Unauthenticated /favicon.ico and /static/favicon.png must still return 404.
+	for _, unauth := range []string{"/favicon.ico", "/static/favicon.png"} {
+		if rec := doGet(unauth); rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for unauthenticated %s, got %d", unauth, rec.Code)
+		}
 	}
 }

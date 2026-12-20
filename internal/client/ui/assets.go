@@ -11,6 +11,9 @@ import (
 //go:embed templates/*.html
 var templateFS embed.FS
 
+//go:embed favicon.png
+var faviconPNG []byte
+
 // ViewTemplates holds the 10 embedded html/template views for Local Mixtape.
 var ViewTemplates = []string{
 	"base.html",
@@ -105,6 +108,11 @@ func serveStatic(w http.ResponseWriter, r *http.Request) {
 	case "local.js":
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		if _, err := w.Write([]byte(localJS)); err != nil {
+			_ = err
+		}
+	case "favicon.png":
+		w.Header().Set("Content-Type", "image/png")
+		if _, err := w.Write(faviconPNG); err != nil {
 			_ = err
 		}
 	default:
