@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -358,4 +359,237 @@ func TestQueueNewMemoryNotesHandlesStrayNotes(t *testing.T) {
 	if len(res.Queued) != 1 || res.Queued[0] != "global/notes.md" {
 		t.Fatalf("expected stray note queued as global/notes.md, got queued=%v held=%v", res.Queued, res.Held)
 	}
+}
+
+func TestParseGitIndexV4VarintOverflowNoPanic(t *testing.T) {
+	t.Run("first entry 12 continuation bytes", func(t *testing.T) {
+		buf := []byte("DIRC")
+		buf = binary.BigEndian.AppendUint32(buf, 4)
+		buf = binary.BigEndian.AppendUint32(buf, 1)
+		buf = append(buf, make([]byte, 40+20+2)...)
+		buf = append(buf, bytes.Repeat([]byte{0xff}, 12)...)
+		buf = append(buf, 0x00)
+		buf = append(buf, "a\x00"...)
+
+		if _, err := parseGitIndex(buf, 20); err == nil {
+			t.Fatal("expected error for malformed v4 varint with 12 continuation bytes")
+		}
+	})
+
+	t.Run("second entry 12 continuation bytes with non-empty prev", func(t *testing.T) {
+		buf := []byte("DIRC")
+		buf = binary.BigEndian.AppendUint32(buf, 4)
+		buf = binary.BigEndian.AppendUint32(buf, 2)
+		// Entry 1: drop=0, name="hello/world"
+		buf = append(buf, make([]byte, 40+20+2)...)
+		buf = append(buf, 0x00)
+		buf = append(buf, "hello/world\x00"...)
+		// Entry 2: 12 continuation bytes (0xff) then 0x00
+		buf = append(buf, make([]byte, 40+20+2)...)
+		buf = append(buf, bytes.Repeat([]byte{0xff}, 12)...)
+		buf = append(buf, 0x00)
+		buf = append(buf, "x\x00"...)
+
+		if _, err := parseGitIndex(buf, 20); err == nil {
+			t.Fatal("expected error for second entry v4 varint overflow")
+		}
+	})
+
+	t.Run("huge entry count rejected before allocation", func(t *testing.T) {
+		buf := []byte("DIRC")
+		buf = binary.BigEndian.AppendUint32(buf, 4)
+		buf = binary.BigEndian.AppendUint32(buf, 0xffffffff)
+
+		if _, err := parseGitIndex(buf, 20); err == nil {
+			t.Fatal("expected error for entry count exceeding buffer size")
+		}
+	})
+}
+
+func TestReadGitIndexPathsRefusesSymlinkAndNonDirGit(t *testing.T) {
+	t.Run("symlinked .git dir without index", func(t *testing.T) {
+		base := t.TempDir()
+		realGit := filepath.Join(base, "real-git")
+		if err := os.MkdirAll(realGit, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(base, "repo")
+		if err := os.MkdirAll(repo, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realGit, filepath.Join(repo, ".git")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readGitIndexPaths(repo); err == nil {
+			t.Fatal("expected error when .git is a symlink even if index is absent")
+		}
+	})
+
+	t.Run("regular file .git", func(t *testing.T) {
+		repo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repo, ".git"), []byte("gitdir: ../real\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readGitIndexPaths(repo); err == nil {
+			t.Fatal("expected error when .git is a regular file")
+		}
+	})
+
+	t.Run("dangling symlink .git/index", func(t *testing.T) {
+		repo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(repo, "missing-index"), filepath.Join(repo, ".git", "index")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readGitIndexPaths(repo); err == nil {
+			t.Fatal("expected error when .git/index is a dangling symlink")
+		}
+	})
+
+	t.Run("real .git dir with no index returns nil", func(t *testing.T) {
+		repo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		paths, err := readGitIndexPaths(repo)
+		if err != nil {
+			t.Fatalf("unexpected error for empty real .git dir: %v", err)
+		}
+		if len(paths) != 0 {
+			t.Fatalf("expected no tracked paths, got %v", paths)
+		}
+	})
+}
+
+func TestPlanProjectCheckoutsRefusesSymlinkAndOversizedExclude(t *testing.T) {
+	setupCheckout := func(t *testing.T) (home, shop string) {
+		t.Helper()
+		home = t.TempDir()
+		if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		shop = filepath.Join(home, "Projects", "shop")
+		if err := os.MkdirAll(filepath.Join(shop, ".git", "info"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		stockDir := filepath.Join(shop, ".agents", "skills", "stock")
+		if err := os.MkdirAll(stockDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stockDir, "SKILL.md"), []byte("---\nname: stock\ndescription: Stock\n---\n# stock\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return home, shop
+	}
+
+	t.Run("symlinked .git/info/exclude", func(t *testing.T) {
+		home, shop := setupCheckout(t)
+		outside := filepath.Join(home, "outside-exclude")
+		if err := os.WriteFile(outside, []byte("keep-me\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		excludePath := filepath.Join(shop, ".git", "info", "exclude")
+		if err := os.Symlink(outside, excludePath); err != nil {
+			t.Fatal(err)
+		}
+
+		plan := PlanMachine(home, Desired{}, []string{filepath.Join(home, ".local", "share", "mixtape", "sources")}, []Checkout{
+			{Name: "shop", Dir: shop},
+		}, filepath.Join(home, ".local", "state", "mixtape-client"))
+
+		if len(plan.Conflicts) == 0 {
+			t.Fatal("expected conflict for symlinked .git/info/exclude")
+		}
+		for _, act := range plan.Actions {
+			if act.Path == excludePath {
+				t.Fatalf("must not emit write action for symlinked exclude: %+v", act)
+			}
+			if strings.HasPrefix(act.Path, shop+string(os.PathSeparator)) {
+				t.Fatalf("must not emit unexcluded project skill action: %+v", act)
+			}
+		}
+
+		res := ApplyPlan(plan, NewKeeper(filepath.Join(home, ".local", "state", "mixtape-client", "replaced"), home, 1700000000))
+		if res.Failed {
+			t.Fatalf("ApplyPlan failed: %v", res.Problems)
+		}
+		info, err := os.Lstat(excludePath)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected symlinked exclude to remain untouched, err=%v mode=%v", err, info)
+		}
+		raw, err := os.ReadFile(outside) //nolint:gosec // test path inside TempDir
+		if err != nil || string(raw) != "keep-me\n" {
+			t.Fatalf("expected outside target to remain intact, got %q err=%v", string(raw), err)
+		}
+		if _, err := os.Lstat(filepath.Join(shop, ".claude", "skills", "stock")); !os.IsNotExist(err) {
+			t.Fatalf("expected unexcluded skill link not to be created, err=%v", err)
+		}
+	})
+
+	t.Run("oversized .git/info/exclude", func(t *testing.T) {
+		home, shop := setupCheckout(t)
+		excludePath := filepath.Join(shop, ".git", "info", "exclude")
+		big := bytes.Repeat([]byte("x"), 1024*1024+64)
+		if err := os.WriteFile(excludePath, big, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		plan := PlanMachine(home, Desired{}, []string{filepath.Join(home, ".local", "share", "mixtape", "sources")}, []Checkout{
+			{Name: "shop", Dir: shop},
+		}, filepath.Join(home, ".local", "state", "mixtape-client"))
+
+		if len(plan.Conflicts) == 0 {
+			t.Fatal("expected conflict for oversized .git/info/exclude")
+		}
+		for _, act := range plan.Actions {
+			if act.Path == excludePath {
+				t.Fatalf("must not emit write action for oversized exclude: %+v", act)
+			}
+			if strings.HasPrefix(act.Path, shop+string(os.PathSeparator)) {
+				t.Fatalf("must not emit unexcluded project skill action: %+v", act)
+			}
+		}
+
+		res := ApplyPlan(plan, NewKeeper(filepath.Join(home, ".local", "state", "mixtape-client", "replaced"), home, 1700000000))
+		if res.Failed {
+			t.Fatalf("ApplyPlan failed: %v", res.Problems)
+		}
+		info, err := os.Stat(excludePath)
+		if err != nil || info.Size() != int64(len(big)) {
+			t.Fatalf("expected oversized exclude not to be clobbered, err=%v size=%d", err, info.Size())
+		}
+		if _, err := os.Lstat(filepath.Join(shop, ".claude", "skills", "stock")); !os.IsNotExist(err) {
+			t.Fatalf("expected unexcluded skill link not to be created, err=%v", err)
+		}
+	})
+
+	t.Run("unreadable non-regular .git/info/exclude", func(t *testing.T) {
+		home, shop := setupCheckout(t)
+		excludePath := filepath.Join(shop, ".git", "info", "exclude")
+		if err := os.MkdirAll(excludePath, 0o750); err != nil {
+			t.Fatal(err)
+		}
+
+		plan := PlanMachine(home, Desired{}, []string{filepath.Join(home, ".local", "share", "mixtape", "sources")}, []Checkout{
+			{Name: "shop", Dir: shop},
+		}, filepath.Join(home, ".local", "state", "mixtape-client"))
+
+		if len(plan.Conflicts) == 0 {
+			t.Fatal("expected conflict for non-regular .git/info/exclude")
+		}
+		for _, act := range plan.Actions {
+			if act.Path == excludePath {
+				t.Fatalf("must not emit write action for non-regular exclude: %+v", act)
+			}
+		}
+		info, err := os.Lstat(excludePath)
+		if err != nil || !info.IsDir() {
+			t.Fatalf("expected directory exclude to remain untouched, err=%v", err)
+		}
+	})
 }

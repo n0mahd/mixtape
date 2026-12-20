@@ -186,7 +186,7 @@ func CheckReleaseAt(signed crypto.SignedRelease, state State, hub string, now ui
 				var m crypto.Manifest
 				if jsonErr := json.Unmarshal(rawBytes, &m); jsonErr == nil {
 					if m.Number != signed.Number {
-						return CheckedRelease{}, crypto.ErrLabelMismatch
+						return CheckedRelease{}, fmt.Errorf("it is labelled %d but its manifest says %d", signed.Number, m.Number)
 					}
 					if chkErr := m.Check(origin, nil); chkErr != nil {
 						return CheckedRelease{}, chkErr
@@ -208,13 +208,7 @@ func CheckReleaseAt(signed crypto.SignedRelease, state State, hub string, now ui
 
 	verified, err := crypto.VerifyReleaseAt(signed, origin, state.OwnerKeys, state.LastApplied, now, state.DelegationsNotBefore)
 	if err != nil {
-		if errors.Is(err, crypto.ErrNotNewer) && state.LastApplied != nil {
-			if signed.Number < *state.LastApplied {
-				return CheckedRelease{}, fmt.Errorf("it is older than update %d, which is already applied (no rollbacks)", *state.LastApplied)
-			}
-			return CheckedRelease{}, fmt.Errorf("it reuses the number %d with different contents", *state.LastApplied)
-		}
-		return CheckedRelease{}, err
+		return CheckedRelease{}, formatVerifyReleaseError(signed, state, err)
 	}
 	return CheckedRelease{
 		Release: ApplicableRelease{
@@ -225,6 +219,46 @@ func CheckReleaseAt(signed crypto.SignedRelease, state State, hub string, now ui
 		},
 		Newer: true,
 	}, nil
+}
+
+func formatVerifyReleaseError(signed crypto.SignedRelease, state State, err error) error {
+	if errors.Is(err, crypto.ErrNotNewer) && state.LastApplied != nil {
+		if signed.Number < *state.LastApplied {
+			return fmt.Errorf("it is older than update %d, which is already applied (no rollbacks)", *state.LastApplied)
+		}
+		return fmt.Errorf("it reuses the number %d with different contents", *state.LastApplied)
+	}
+	if errors.Is(err, crypto.ErrLabelMismatch) {
+		if rawBytes, decErr := crypto.DecodeBase64URL(signed.Manifest); decErr == nil {
+			var header struct {
+				Number uint64 `json:"number"`
+			}
+			if json.Unmarshal(rawBytes, &header) == nil {
+				return fmt.Errorf("it is labelled %d but its manifest says %d", signed.Number, header.Number)
+			}
+		}
+	}
+	if isSignatureVerifyError(err) {
+		return fmt.Errorf("its signature was refused: %w", err)
+	}
+	return err
+}
+
+func isSignatureVerifyError(err error) bool {
+	return errors.Is(err, crypto.ErrNoHub) ||
+		errors.Is(err, crypto.ErrUnknownKey) ||
+		errors.Is(err, crypto.ErrMalformed) ||
+		errors.Is(err, crypto.ErrWrongType) ||
+		errors.Is(err, crypto.ErrWrongChallenge) ||
+		errors.Is(err, crypto.ErrWrongOrigin) ||
+		errors.Is(err, crypto.ErrWrongRP) ||
+		errors.Is(err, crypto.ErrNotPresent) ||
+		errors.Is(err, crypto.ErrNotVerified) ||
+		errors.Is(err, crypto.ErrBadSignature) ||
+		errors.Is(err, crypto.ErrDelegationExpired) ||
+		errors.Is(err, crypto.ErrDelegationRevoked) ||
+		errors.Is(err, crypto.ErrDelegationInvalid) ||
+		errors.Is(err, crypto.ErrSignCountReplay)
 }
 
 // ScopeCheckManifest enforces Decision 0108 client-side invariants on a

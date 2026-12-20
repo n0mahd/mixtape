@@ -831,6 +831,11 @@ func containsHarnessKind(list []kernel.HarnessKind, k kernel.HarnessKind) bool {
 	return false
 }
 
+// ScanOutsideHooks discovers unmanaged hooks in harness config files under srcs.Home.
+func ScanOutsideHooks(srcs Sources, keep catalog.Keep, machine string) []OutsideHook {
+	return scanOutsideHooks(srcs, DefaultRules(), keep, machine)
+}
+
 func scanOutsideHooks(srcs Sources, rules Rules, keep catalog.Keep, machine string) []OutsideHook {
 	var out []OutsideHook
 	for _, layout := range harness.Layouts() {

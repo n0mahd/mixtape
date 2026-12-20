@@ -1098,6 +1098,27 @@ func tickInner(
 	return t
 }
 
+// ReportConsent sends this machine's updated local consent and installed browser
+// list to POST /api/cookies/sync without pushing any cookies, so the hub UI
+// reflects `mxtp cookies enable` / `disable` immediately.
+func ReportConsent(ctx context.Context, cfg SyncConfig, transport HubTransport) {
+	if transport == nil || cfg.HubURL == "" || cfg.Token == "" {
+		return
+	}
+	sink := LoadSinkState(cfg.StatePath)
+	req := buildSyncRequest(
+		cfg.Home, cfg.Local, CurrentOS(), &sink, false, sink.AppliedGen, "", nil, nil,
+	)
+	body, err := req.ToJSON()
+	if err != nil {
+		return
+	}
+	defer body.Zero()
+	if ans, pErr := transport.PostSync(ctx, cfg.HubURL, cfg.Token, body); pErr == nil {
+		ans.Zero()
+	}
+}
+
 // RemoveInjected deletes every cookie recorded in statePath through CDP and clears the state file.
 func RemoveInjected(ctx context.Context, statePath string, port uint16) (int, error) {
 	sink := LoadSinkState(statePath)

@@ -278,3 +278,26 @@ func TestParseTOMLRefusesDeepDottedKeyPath(t *testing.T) {
 		t.Fatalf("expected parseTOML to accept dotted key with %d segments: %v", maxTOMLDepth, err)
 	}
 }
+
+func TestReadSkillViewFileAllowsDotFolderRelAndRefusesTraversalAndSymlinks(t *testing.T) {
+	root := t.TempDir()
+	mustWriteTestFile(t, filepath.Join(root, "memory", "deploy-notes.md"), "# Deploy\nRun the tests first.\n")
+	mustWriteTestFile(t, filepath.Join(root, ".env"), "SECRET=1\n")
+	if err := os.Symlink(filepath.Join(root, ".env"), filepath.Join(root, "memory", "leak.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := ReadSkillViewFile(root, ".", "memory/deploy-notes.md", 1<<20)
+	if err != nil {
+		t.Fatalf("ReadSkillViewFile with dot folderRel failed: %v", err)
+	}
+	if !strings.Contains(string(got), "Run the tests first.") {
+		t.Fatalf("unexpected content: %q", string(got))
+	}
+
+	for _, bad := range []string{"../etc/passwd", ".git/config", "memory/leak.md", "", "."} {
+		if _, bErr := ReadSkillViewFile(root, ".", bad, 1<<20); bErr == nil {
+			t.Fatalf("expected ReadSkillViewFile(., %q) to fail", bad)
+		}
+	}
+}
