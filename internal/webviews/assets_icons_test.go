@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"io"
 	"io/fs"
 	"net/http"
@@ -12,37 +13,42 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 )
 
-func TestStaticAssetParityWithRustCrate(t *testing.T) {
+func TestStaticAssetsIntegrity(t *testing.T) {
 	t.Parallel()
 
-	rustFS := os.DirFS(filepath.Join("..", "..", "crates", "mixtape-web", "static"))
-	goFS := os.DirFS("static")
-
-	rustFiles := make(map[string][]byte)
-	err := fs.WalkDir(rustFS, ".", func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			return nil
-		}
-		data, readErr := fs.ReadFile(rustFS, path)
-		if readErr != nil {
-			return readErr
-		}
-		rustFiles[path] = data
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("walk rust static dir: %v", err)
+	expected := []string{
+		"artifacts.js",
+		"board.js",
+		"emblem.svg",
+		"favicon.png",
+		"fonts/LICENSES.md",
+		"fonts/alfa-slab-one.woff2",
+		"fonts/ibm-plex-mono-400.woff2",
+		"fonts/ibm-plex-mono-500.woff2",
+		"fonts/inter.woff2",
+		"home-tip.js",
+		"icon-192.png",
+		"icon-512.png",
+		"logo.png",
+		"manifest.webmanifest",
+		"mark.svg",
+		"mixtape.css",
+		"mixtape.js",
+		"optimistic.css",
+		"optimistic.js",
+		"passkey.js",
+		"sw.js",
+		"this-machine.js",
 	}
 
+	goFS := os.DirFS("static")
 	goFiles := make(map[string][]byte)
-	err = fs.WalkDir(goFS, ".", func(path string, d fs.DirEntry, walkErr error) error {
+	err := fs.WalkDir(goFS, ".", func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -57,29 +63,52 @@ func TestStaticAssetParityWithRustCrate(t *testing.T) {
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("walk go static dir: %v", err)
+		t.Fatalf("walk static dir: %v", err)
 	}
 
-	if len(rustFiles) != len(goFiles) {
-		t.Fatalf("static file count mismatch: rust=%d go=%d", len(rustFiles), len(goFiles))
+	if len(goFiles) != len(expected) {
+		t.Fatalf("static file count = %d, want %d", len(goFiles), len(expected))
 	}
-	for rel, rustBytes := range rustFiles {
-		goBytes, ok := goFiles[rel]
+	pngMagic := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	for _, rel := range expected {
+		diskBytes, ok := goFiles[rel]
 		if !ok {
-			t.Errorf("missing static file in Go package: %s", rel)
+			t.Errorf("missing expected static file: %s", rel)
 			continue
 		}
-		if !bytes.Equal(rustBytes, goBytes) {
-			t.Errorf("byte-for-byte mismatch for static/%s (rust=%d bytes, go=%d bytes)", rel, len(rustBytes), len(goBytes))
-		}
-		// Verify embedded FS matches disk byte-for-byte as well.
-		embBytes, err := embeddedStatic.ReadFile("static/" + rel)
-		if err != nil {
-			t.Errorf("missing from //go:embed: static/%s: %v", rel, err)
+		if len(diskBytes) == 0 {
+			t.Errorf("static/%s is empty", rel)
 			continue
 		}
-		if !bytes.Equal(rustBytes, embBytes) {
-			t.Errorf("embedded static/%s differs from crates/mixtape-web/static/%s", rel, rel)
+		embBytes, embErr := embeddedStatic.ReadFile("static/" + rel)
+		if embErr != nil {
+			t.Errorf("missing from //go:embed: static/%s: %v", rel, embErr)
+			continue
+		}
+		if !bytes.Equal(diskBytes, embBytes) {
+			t.Errorf("embedded static/%s differs from disk (%d vs %d bytes)", rel, len(embBytes), len(diskBytes))
+		}
+		switch filepath.Ext(rel) {
+		case ".png":
+			if !bytes.HasPrefix(embBytes, pngMagic) {
+				t.Errorf("static/%s missing PNG signature", rel)
+			}
+		case ".woff2":
+			if !bytes.HasPrefix(embBytes, []byte("wOF2")) {
+				t.Errorf("static/%s missing wOF2 signature", rel)
+			}
+		case ".webmanifest":
+			if !json.Valid(embBytes) {
+				t.Errorf("static/%s is not valid JSON", rel)
+			}
+		case ".svg":
+			if !strings.Contains(string(embBytes), "<svg") {
+				t.Errorf("static/%s missing <svg", rel)
+			}
+		case ".js", ".css", ".md":
+			if !utf8.Valid(embBytes) {
+				t.Errorf("static/%s is not valid UTF-8", rel)
+			}
 		}
 	}
 }

@@ -12,7 +12,7 @@ sizes and weights in use:
   lowercase reference letters FreeType's auto-hinter measures the font by (`fijkdbh`,
   `xzroesc`, `pqgjy`; uppercase `THEZOCQSLU` are already in `A–Z`), with kerning and
   hinting kept. Covers the `MIXTAPE` wordmark and uppercase slab page masthead headers
-  (decision 0105). `crates/mixtape-web/tests/wordmark.rs` keeps every wordmark `MIXTAPE`.
+  (decision 0105). Every wordmark in the hub templates stays `MIXTAPE`.
 - `ibm-plex-mono-*.woff2`: hinting kept; only the off-by-default fraction features go.
 
 None keeps glyph names. The recipe, with fonttools 4 (`pip install fonttools[woff]`):
@@ -36,7 +36,7 @@ same files.
 ## Agent marks
 
 The Claude, OpenAI (Codex) and OpenCode paths in
-`src/icons.rs` come from T3 Code (MIT, © T3 Tools Inc., `apps/web/src/components/Icons.tsx`
+`internal/webviews/icons.go` come from T3 Code (MIT, © T3 Tools Inc., `apps/web/src/components/Icons.tsx`
 and `apps/marketing/public/harnesses/`); the T3 Code mark is from the same repo
 (`apps/mobile/assets/widget/T3Mark.svg`). The Pi, Antigravity, Amp, Muse and Grok Build paths are their icons
 in the Agent Client Protocol registry (`https://cdn.agentclientprotocol.com/registry/v1/latest/`

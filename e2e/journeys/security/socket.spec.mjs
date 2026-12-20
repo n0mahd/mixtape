@@ -82,7 +82,7 @@ test("an open socket folder stops the hub from starting", async ({ world }) => {
       fs.chmodSync(dir, mode);
       const alt = path.join(world.root, `hub-${mode.toString(8)}.toml`);
       fs.writeFileSync(alt, config.replace(/^socket = .*$/m, `socket = "${dir}/hub.sock"`));
-      const r = spawnSync(path.join(BIN, "mixtape-hub"), [], {
+      const r = spawnSync(path.join(BIN, "mxtp"), ["hub"], {
         env: sandboxEnv(world.home, { MIXTAPE_HUB_CONFIG: alt }),
         encoding: "utf8",
         timeout: 15000,

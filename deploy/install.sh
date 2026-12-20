@@ -3,10 +3,10 @@
 #
 #   deploy/install.sh [--download | --build] https://<this-machine>.<tailnet>.ts.net:<port>
 #
-# Linux only. From a git clone (Cargo.toml present), builds from source by default and
+# Linux only. From a git clone (go.mod present), builds from source by default and
 # downloads prebuilt binaries only with --download or when the checkout sits on the exact
 # tag of the latest GitHub release. Without a source checkout (such as via deploy/get.sh),
-# always downloads prebuilt binaries (no Rust toolchain needed). Needs git, systemd user
+# always downloads prebuilt binaries (no Go toolchain needed). Needs git, systemd user
 # services, and Tailscale signed in with HTTPS certificates turned on. Checks all of that
 # before downloading or building, lists what it will create, and never changes an existing
 # hub.toml or knowledge repo.
@@ -19,9 +19,7 @@ die() {
 }
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-# rustup picks the toolchain pinned in rust-toolchain.toml from the working folder.
 cd "$repo"
-target="${CARGO_TARGET_DIR:-$repo/target}"
 user="${USER:-$(id -un)}"
 releases_latest="https://github.com/n0mahd/mixtape/releases/latest"
 release_url=""
@@ -202,11 +200,11 @@ hub_asset="mxtp-linux-$arch"
 client_assets=()
 
 if [[ "$mode" == build ]]; then
-  [[ -f "$repo/Cargo.toml" ]] ||
-    die "This folder isn't a source checkout (no Cargo.toml), so --build can't run here."
-  command -v cargo >/dev/null ||
-    die "cargo isn't installed. Install the Rust toolchain from https://rustup.rs and run this again."
-elif [[ "$mode" == download || ! -f "$repo/Cargo.toml" ]]; then
+  [[ -f "$repo/go.mod" ]] ||
+    die "This folder isn't a source checkout (no go.mod), so --build can't run here."
+  command -v go >/dev/null ||
+    die "go isn't installed. Install Go from https://go.dev/dl/ and run this again."
+elif [[ "$mode" == download || ! -f "$repo/go.mod" ]]; then
   [[ "$arch" == x86_64 || "$arch" == aarch64 ]] ||
     die "Prebuilt hub builds are available for x86_64 and aarch64 only, not $arch. Run with --build on a checkout instead."
   command -v curl >/dev/null ||
@@ -254,13 +252,13 @@ else
       fi
     fi
     if ((!use_download)); then
-      command -v cargo >/dev/null ||
-        die "No published release matches tag $checkout_tag and cargo isn't installed. Install the Rust toolchain from https://rustup.rs, or pass --download to install the latest GitHub release."
+      command -v go >/dev/null ||
+        die "No published release matches tag $checkout_tag and go isn't installed. Install Go from https://go.dev/dl/, or pass --download to install the latest GitHub release."
       say "$fallback_reason"
     fi
   else
-    command -v cargo >/dev/null ||
-      die "cargo isn't installed. Install the Rust toolchain from https://rustup.rs, or pass --download to install the latest GitHub release."
+    command -v go >/dev/null ||
+      die "go isn't installed. Install Go from https://go.dev/dl/, or pass --download to install the latest GitHub release."
   fi
 fi
 
@@ -328,27 +326,10 @@ if ((use_download)); then
     done
   fi
 else
-  # Prefers a static musl build, which runs on any Linux machine of that CPU.
-  musl="$arch-unknown-linux-musl"
-  targets="$(rustup target list --installed 2>/dev/null)" || true
-  if [[ -n "$dist" ]] && grep -qx "$musl" <<<"$targets"; then
-    say "Building mxtp (static, $musl)…"
-    if command -v cargo-zigbuild >/dev/null && command -v zig >/dev/null; then
-      cargo zigbuild --release -p mixtape-cli --target "$musl" && hub_bin="$target/$musl/release/mxtp"
-    elif cargo build --release -p mixtape-cli --target "$musl"; then
-      hub_bin="$target/$musl/release/mxtp"
-    fi
-    [[ -n "$hub_bin" ]] || say "The static build didn't link, so mxtp is built for this system instead."
-  fi
-  if [[ -z "$hub_bin" ]]; then
-    if [[ -n "$dist" ]]; then
-      say "Building mxtp for this system. It will suit only $arch machines with a similar or newer Linux; see the guide for builds that run anywhere."
-    else
-      say "Building mxtp (this takes a few minutes the first time)…"
-    fi
-    cargo build --release -p mixtape-cli
-    hub_bin="$target/release/mxtp"
-  fi
+  [[ -n "$tmp" ]] || tmp="$(mktemp -d)"
+  say "Building mxtp (static, pure Go)…"
+  CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$tmp/mxtp" ./cmd/mxtp
+  hub_bin="$tmp/mxtp"
   built_mxtp="$hub_bin"
 fi
 
@@ -364,7 +345,7 @@ if ((use_download)); then
       install -m755 "$tmp/$name" "$state/dist/$name"
     done
   fi
-elif [[ -n "$built_mxtp" ]]; then
+elif [[ -n "$built_mxtp" && -n "$dist" ]]; then
   # The service wants its state folder closed to others (StateDirectoryMode=0700).
   install -d -m700 "$state" "$state/dist"
   rm -f "$state/dist"/mixtaped-*

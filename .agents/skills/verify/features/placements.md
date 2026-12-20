@@ -96,7 +96,7 @@ second project, notes):
 
 ## Gaps
 - Browser journeys drive the skill page's switches, `details#machines`, the list row's all-agents switch, a
-  drawer's per-agent switch, Use in… (global skill), and `All off` (`perf/big-store.spec.mjs`). Not driven in a browser (HTTP/unit tests in `crates/mixtape-web/tests/suite/placement.rs`, `library.rs`, and `admin_api.rs`): locked switches (needs OpenCode on the hub), Only these projects on a project's own skill, project-skill `project_claude_gap` unlinked/blocked UX, project-skill `machines-off` enforcement, `mxtp skills machines` CLI/API, and an unreadable placements.toml. Built-in MCP `set_skill_placement` does not yet write `machines_off`/`machines_on`.
+  drawer's per-agent switch, Use in… (global skill), and `All off` (`perf/big-store.spec.mjs`). Not driven in a browser (HTTP/unit tests in `internal/web/skills_handlers.go`, `library.rs`, and `admin_api.rs`): locked switches (needs OpenCode on the hub), Only these projects on a project's own skill, project-skill `project_claude_gap` unlinked/blocked UX, project-skill `machines-off` enforcement, `mxtp skills machines` CLI/API, and an unreadable placements.toml. Built-in MCP `set_skill_placement` does not yet write `machines_off`/`machines_on`.
 
 ## Gotchas
 - The solver usually needs no switch in the home folders (an off agent just gets no link);

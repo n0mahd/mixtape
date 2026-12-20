@@ -3,7 +3,6 @@ package webviews
 import (
 	"html/template"
 	"os"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -1245,19 +1244,18 @@ func allTemplateFixtures() map[string]any {
 func TestAllTemplatesCompileAndRender(t *testing.T) {
 	t.Parallel()
 
-	// 1. Verify exact 74/74 template filename parity with crates/mixtape-web/templates/.
-	rustDir := filepath.Join("..", "..", "crates", "mixtape-web", "templates")
-	rustEntries, err := os.ReadDir(rustDir)
+	// 1. Verify exact 74/74 template filename parity between templates/ on disk and embedded engine.
+	diskEntries, err := os.ReadDir("templates")
 	if err != nil {
-		t.Fatalf("read rust templates dir: %v", err)
+		t.Fatalf("read templates dir: %v", err)
 	}
-	var rustNames []string
-	for _, e := range rustEntries {
+	var diskNames []string
+	for _, e := range diskEntries {
 		if !e.IsDir() && strings.HasSuffix(e.Name(), ".html") {
-			rustNames = append(rustNames, e.Name())
+			diskNames = append(diskNames, e.Name())
 		}
 	}
-	sort.Strings(rustNames)
+	sort.Strings(diskNames)
 
 	eng, err := NewEngine()
 	if err != nil {
@@ -1273,15 +1271,15 @@ func TestAllTemplatesCompileAndRender(t *testing.T) {
 		t.Fatalf("ValidateAllTemplates() should not retain cached pages, got %d", cachedAfterValidate)
 	}
 	goNames := eng.TemplateNames()
-	if len(rustNames) != 74 {
-		t.Fatalf("expected 74 Rust templates, found %d", len(rustNames))
+	if len(diskNames) != 74 {
+		t.Fatalf("expected 74 HTML templates on disk, found %d", len(diskNames))
 	}
-	if len(goNames) != len(rustNames) {
-		t.Fatalf("template count mismatch: rust=%d go=%d", len(rustNames), len(goNames))
+	if len(goNames) != len(diskNames) {
+		t.Fatalf("template count mismatch: disk=%d embedded=%d", len(diskNames), len(goNames))
 	}
-	for i := range rustNames {
-		if rustNames[i] != goNames[i] {
-			t.Fatalf("template mismatch at %d: rust=%q go=%q", i, rustNames[i], goNames[i])
+	for i := range diskNames {
+		if diskNames[i] != goNames[i] {
+			t.Fatalf("template mismatch at %d: disk=%q embedded=%q", i, diskNames[i], goNames[i])
 		}
 	}
 

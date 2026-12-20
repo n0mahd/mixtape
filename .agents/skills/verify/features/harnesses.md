@@ -84,8 +84,8 @@ fresh git folder outside the repo and the real HOME.
 | Gemini CLI | skills with `[Disabled]` | `gemini skills list` (`GEMINI_CLI_TRUST_WORKSPACE=true` for a project run) |
 | Copilot CLI | skills with `enabled`, `~/.copilot/copilot-instructions.md` | `copilot skill list --json`, `copilot instruction list` |
 | Cursor, Kiro | nothing: recorded as a gap | `cursor-agent` has no offline listing; `kiro-cli` lists only after a sign-in |
-| Claude Desktop (MCP host) | wired via `mxtp mcp-stdio` in `claude_desktop_config.json` (tracked in `claude-desktop-mcp.json`) | verified by `crates/mixtape-harness/src/mcp/` and `crates/mixtape-client/src/mcp_proxy.rs` (consumes skills/memory/instructions via MCP rather than harness folders) |
-| T3 Code (host) | `mcpServers` in `~/.t3/userdata/settings.json` (`t3-mcp.json`), regular-file themes in `~/.t3/userdata/themes/*.json` (`t3-themes.json`), optional `keybindings.json` | verified by `crates/mixtape-harness/src/mcp/t3.rs`, `crates/mixtape-client/src/plan/t3.rs`, and `crates/mixtape-client/tests/suite/t3.rs` |
+| Claude Desktop (MCP host) | wired via `mxtp mcp-stdio` in `claude_desktop_config.json` (tracked in `claude-desktop-mcp.json`) | verified by `internal/harness/` and `internal/client/mcp_proxy.go` (consumes skills/memory/instructions via MCP rather than harness folders) |
+| T3 Code (host) | `mcpServers` in `~/.t3/userdata/settings.json` (`t3-mcp.json`), regular-file themes in `~/.t3/userdata/themes/*.json` (`t3-themes.json`), optional `keybindings.json` | verified by `internal/harness/`, `internal/overlay/themes.go`, and `internal/overlay/overlay_test.go` |
 
 ## Evidence
 
@@ -102,7 +102,7 @@ fresh git folder outside the repo and the real HOME.
 - Instruction files: OpenCode, Amp, Antigravity and Gemini CLI have no offline way to say
   which they loaded. Codex shows the text, not the path.
 - Cursor and Kiro can't be asked offline at all, so what mxtp writes for them is checked
-  only by `crates/mixtape-client/tests/suite/run.rs` and the facts in `HARNESSES.md`.
+  only by `internal/client/e2e_sync_test.go` and the facts in `HARNESSES.md`.
 - Gemini CLI's and Copilot CLI's hooks show only in a signed-in session, so the hooks Mixtape
   writes there are checked against the formats, not seen by the agents. Gemini CLI and
   Copilot CLI are usually not installed under mise: put their `node_modules/.bin` on PATH

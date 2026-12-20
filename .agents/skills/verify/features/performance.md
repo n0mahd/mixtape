@@ -35,12 +35,12 @@ and apply.
 - `GET /static/{*path}`
 
 ## Sub-features
-- Time to first render (first contentful paint) and load (Navigation Timing) across all **20** `SCREENS` (`e2e/lib/screens.mjs`, recorded to `perf.json`; **12** are asserted against `e2e/perf-baseline.json`, while the 8 newer screens are recorded without a baseline entry yet). Note: `big-store.spec.mjs` waits `3100 ms` (`CACHE_MS`) between screens, but because `Slices` (`crates/mixtape-web/src/snapshot.rs`) is stale-while-revalidate (3 s `TTL`, 2 s `WATCH_EVERY` watcher, 60 s `Memo` for `waiting`/`unsent`), only the first read of each slice is cold and subsequent screens read from cache while refreshing asynchronously.
+- Time to first render (first contentful paint) and load (Navigation Timing) across all **20** `SCREENS` (`e2e/lib/screens.mjs`, recorded to `perf.json`; **12** are asserted against `e2e/perf-baseline.json`, while the 8 newer screens are recorded without a baseline entry yet). Note: `big-store.spec.mjs` waits `3100 ms` (`CACHE_MS`) between screens, but because `Slices` (`internal/hubapi/snapshot.go`) is stale-while-revalidate (3 s `TTL`, 2 s `WATCH_EVERY` watcher, 60 s `Memo` for `waiting`/`unsent`), only the first read of each slice is cold and subsequent screens read from cache while refreshing asynchronously.
 - `/skills` wire payload and DOM node telemetry (`numbers.skills_page`: `sent`, `html`, `nodes`, recorded to `perf.json` without a baseline assertion; lazy drawers keep collapsed rows light) plus optimistic **All off** toggle latency (`all_off.ms < 16` soft-assert via `optimistic.js`).
 - Enforced Rust hot-path budgets & caches:
-  - Git subprocess fork budgets (`crates/mixtape-web/src/fork_budget.rs`): `<= 18` forks for a Live placement toggle + delegated release (`TOGGLE_BUDGET = 18`), `<= 20` for an owner-signed Send (`SEND_BUDGET = 20`), plus coalesced Live release worker (`crates/mixtape-web/src/distribute/worker.rs`).
-  - Cached & delta tree packs (`crates/mixtape-web/src/trees.rs`, `distribute/tests/trees.rs`): `?have=<tree>` delta packs, `PackCache` (`<= 16` packs, `<= 16 MiB` total/per-pack), `MAX_CONCURRENT_PACKS = 4` (503 on saturation), `4 × 64 KiB` streaming chunks.
-  - Build-time asset minification & pre-compression (`crates/mixtape-web/build.rs`, `crates/mixtape-web/tests/suite/minify.rs`, `tests/suite/wire.rs`) and hub service memory/malloc tuning (`deploy/mixtape-hub.service`: `MemoryMax=2G`, `TasksMax=512`, `MALLOC_ARENA_MAX=2`, `GLIBC_TUNABLES`, `MemoryTHP=disable`, enforced by `crates/mixtape-hub/tests/suite/service_unit.rs`).
+  - Git subprocess fork budgets (`internal/hubapi/fork_budget.go`): `<= 18` forks for a Live placement toggle + delegated release (`TOGGLE_BUDGET = 18`), `<= 20` for an owner-signed Send (`SEND_BUDGET = 20`), plus coalesced Live release worker (`internal/hubapi/distribute.go`).
+  - Cached & delta tree packs (`internal/hubapi/trees.go`, `distribute/tests/trees.rs`): `?have=<tree>` delta packs, `PackCache` (`<= 16` packs, `<= 16 MiB` total/per-pack), `MAX_CONCURRENT_PACKS = 4` (503 on saturation), `4 × 64 KiB` streaming chunks.
+  - Build-time asset minification & pre-compression (`internal/webviews/`, `internal/webviews/assets_icons_test.go`, `tests/suite/wire.rs`) and hub service memory/malloc tuning (`deploy/mixtape-hub.service`: `MemoryMax=2G`, `TasksMax=512`, `MALLOC_ARENA_MAX=2`, `GLIBC_TUNABLES`, `MemoryTHP=disable`, enforced by `internal/hub/`).
 - `mxtp pair` with a code from `mixtape-hub pair-code` (or `mxtp hub pair-code`), then one timed `mxtp run` that places all 300 bulk skills in `~/.claude/skills`.
 
 ## How to get to it (user POV)
@@ -48,7 +48,7 @@ Skills → a skill → Edit → Save; **Settings → I Sync & updates** (`/setti
 
 ## Journeys
 - `e2e/journeys/perf/big-store.spec.mjs`: `a big store stays quick to read, save, send and apply` (records all 20 screens, asserts the 12 baselined screens, records `/skills` wire/DOM size, soft-asserts optimistic `All off` `<16ms`, and asserts Save, Send, and 300-skill `mxtp run`).
-- Rust tests: `crates/mixtape-web/src/snapshot.rs`, `crates/mixtape-web/src/fork_budget.rs`, `crates/mixtape-web/src/distribute/tests/trees.rs`, `crates/mixtape-web/tests/suite/minify.rs`, `crates/mixtape-web/tests/suite/wire.rs`, `crates/mixtape-hub/tests/suite/service_unit.rs`.
+- Go tests: `internal/hubapi/snapshot.go`, `internal/hubapi/fork_budget.go`, `internal/hubapi/`, `internal/webviews/assets_icons_test.go`, `internal/web/`, `internal/hub/`.
 
 ## Evidence
 `target/verify/<run>/perf.json` (per project), compared with `e2e/perf-baseline.json`:

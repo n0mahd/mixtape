@@ -1,8 +1,0 @@
-<li><form method="post" action="{{ page.base }}off" class="row static">
-  <input type="hidden" name="csrf" value="{{ page.csrf }}">
-  <input type="hidden" name="kind" value="{{ s.kind }}">
-  <input type="hidden" name="name" value="{{ s.name }}">
-  <input type="hidden" name="on" value="{% if s.on %}0{% else %}1{% endif %}">
-  <span class="row-main"><span class="row-name">{{ s.name }}</span>{% if !s.on %}<span class="row-desc warn">Off on this machine</span>{% endif %}</span>
-  <button type="submit" class="toggle toggle-row" role="switch" aria-checked="{{ s.on }}" aria-label="{{ s.name }} on this machine" title="{% if s.on %}Turn off on this machine{% else %}Turn on again{% endif %}"><span class="switch-track" aria-hidden="true"></span></button>
-</form></li>

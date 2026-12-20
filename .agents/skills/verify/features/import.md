@@ -63,7 +63,7 @@ Preconditions:
 - **Inspect Tidy up and Outside Mixtape sections.** Run `control-mixtape browser --run-id import-check goto /skills/tidy`, `control-mixtape browser --run-id import-check snapshot --aria --path import/tidy.aria.txt`, and `control-mixtape browser --run-id import-check screenshot --path import/tidy-desktop.png --viewport desktop` (`horizontalOverflow: false`, `errors: []`).
 
 ## Journeys
-Driven by HTTP tests through the router with real git (`crates/mixtape-web/tests/suite/import.rs`):
+Driven by HTTP tests through the router with real git (`internal/store/outside.go`):
 - a skill is copied and committed without the links inside
 - home skills and Tidy count outside Mixtape the same way
 - an identical clash copies nothing; a different clash is compared and theirs can replace
@@ -128,7 +128,7 @@ Knowledge, so nothing is sent ("Tidied and committed.").
   leaves out …"); a hub-local secret hook (secret stray/remote notes, instructions, skills,
   and subagents ARE driven in the T-108 specs); Tidy up's Turn back on, Leave outside and
   Later, and its refusal when an item has gone or when two projects' choices would drop both
-  copies of one skill (HTTP-tested in `crates/mixtape-web/tests/suite/import.rs`).
+  copies of one skill (HTTP-tested in `internal/store/outside.go`).
 
 ## Gotchas
 - Under decision 0108 (full-scope background sync), bringing a hook in commits and queues
@@ -138,7 +138,7 @@ Knowledge, so nothing is sent ("Tidied and committed.").
 - Passkey confirmation grants (`edit/confirm.rs`) are required for `import_remote_hook`,
   `import_tool_skill`, and `import_all_skills` (when `remote_importable > 0`).
 - Hand-made outside items written on disk during a journey are picked up by the hub's sliced
-  3 s snapshot cache / 2 s `WATCH_EVERY` disk watcher (`crates/mixtape-web/src/snapshot.rs`);
+  3 s snapshot cache / 2 s `WATCH_EVERY` disk watcher (`internal/hubapi/snapshot.go`);
   poll with `expect.poll(...)` rather than assuming instant visibility.
 - The hub never deletes the outside copy itself; mxtp replaces it on the machine after
   the update arrives.

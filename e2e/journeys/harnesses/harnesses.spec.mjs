@@ -136,7 +136,7 @@ test("a skill switched off for some agents is gone for them only", async ({ owne
   test.info().annotations.push({
     type: "bug",
     description:
-      "mxtp (crates/mixtape-client) never reads mixtape/placements.toml or writes any per-agent switch: it links every " +
+      "mxtp (internal/client) never reads mixtape/placements.toml or writes any per-agent switch: it links every " +
       "skill into the first folder of each present harness, so a skill switched off for claude-code, codex and pi is " +
       "still listed and enabled by all of them (documents/skills.md, decision 0027).",
   });
@@ -196,8 +196,8 @@ test("a project checkout's own skill shows inside it", async ({ world }) => {
 });
 
 test("every harness mxtp knows is probed", () => {
-  // Keeps this journey in step with crates/mixtape-harness: a new layout needs a probe here.
-  const src = fs.readFileSync(path.resolve(import.meta.dirname, "../../../crates/mixtape-harness/src/lib.rs"), "utf8");
-  const markers = [...src.matchAll(/marker: "([^"]+)"/g)].map((m) => m[1]).filter((m) => m !== ".t3" && m !== ".config/herdr");
+  // Keeps this journey in step with internal/harness: a new layout needs a probe here.
+  const src = fs.readFileSync(path.resolve(import.meta.dirname, "../../../internal/harness/layout.go"), "utf8");
+  const markers = [...src.matchAll(/Marker:\s*"([^"]+)"/g)].map((m) => m[1]).filter((m) => m !== ".t3" && m !== ".config/herdr");
   expect(markers.sort()).toEqual(Object.values(HARNESSES).map((h) => h.marker).sort());
 });

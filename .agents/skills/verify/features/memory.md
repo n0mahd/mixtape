@@ -141,9 +141,9 @@ Preconditions:
 
 Unit tests: `proposals.rs` and `proposal_review.rs` in `mixtape-web` (auth, body limit,
 keys refused, per-login limit, one proposal per key, approve commits and drops the text,
-decline drops it, signed out and read-only refused), `crates/mixtape-client/tests/suite/memory_return.rs`
+decline drops it, signed out and read-only refused), `internal/client/e2e_sync_test.go`
 (once per content, idle run writes and sends nothing, keys, `[keep]` and links stay), and
-`crates/mixtape-client/src/dream.rs` / `crates/mixtape-web/src/dream.rs` (Dreaming policy,
+`internal/client/dream.go` / `internal/hubapi/dream.go` (Dreaming policy,
 Antigravity `--settings=` allowlist, fail-closed soft-denial, Claude subagent session counting).
 
 `e2e/journeys/catalog/dream.spec.mjs`:

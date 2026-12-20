@@ -1,6 +1,6 @@
 # Herdr Desktop Overlay (`herdr_overlay.rs`)
 
-Zero-fork native GPUI Mixtape overlay for **Herdr Desktop** (`crates/mixtape-client/src/herdr_overlay.rs`, `crates/mixtape-client/assets/herdr-overlay/`), reusing the shared `overlay-core.js` client and `0600` `overlay-session.json` local loopback service with T3 Code Overlay.
+Zero-fork native GPUI Mixtape overlay for **Herdr Desktop** (`internal/overlay/herdr.go`, `internal/overlay/assets/herdr-overlay/`), reusing the shared `overlay-core.js` client and `0600` `overlay-session.json` local loopback service with T3 Code Overlay.
 
 ## Routes
 
@@ -14,7 +14,7 @@ None (client-side GPUI mod in `~/.config/herdr-app/mods/mixtape-overlay/` talkin
   - `mxtp herdr-overlay status [--json]` — strictly read-only; reports `herdr_detected`, `enabled`, `mod_installed`, `service`, `service_installed`, `listening`, `session_present`, `port`, `url`, and `look_integrated`.
 - **Shared runtime, tabs & security (`overlay-session.json` + `overlay-core.js`)**:
   - Reads the shared `0600` session file `~/.local/state/mixtape-client/run/overlay-session.json` (port + bearer token, retrying once on 401/network rotation) rather than storing any hub token in Herdr config.
-  - Shares `crates/mixtape-client/assets/overlay-core.js` (single source of truth with T3 Code's `/__mixtape__/overlay-core.js`) and exposes up to **8 tabs** (`Skills` with per-agent and per-project `only_projects` toggles, `Instructions`, `Memory` with kind pills, `Hooks`, `MCP` with OAuth/secret connect links, feature-gated `Subagents` & `Artifacts` with `Promote vN`, and `Review` single/batch import), Markdown detail views, header `Sync` / `Hub ↗`, and an offline **"Start Mixtape overlay"** recovery action.
+  - Shares `internal/overlay/assets/overlay-core.js` (single source of truth with T3 Code's `/__mixtape__/overlay-core.js`) and exposes up to **8 tabs** (`Skills` with per-agent and per-project `only_projects` toggles, `Instructions`, `Memory` with kind pills, `Hooks`, `MCP` with OAuth/secret connect links, feature-gated `Subagents` & `Artifacts` with `Promote vN`, and `Review` single/batch import), Markdown detail views, header `Sync` / `Hub ↗`, and an offline **"Start Mixtape overlay"** recovery action.
   - Never modifies `~/.config/herdr-app/keys.json` or `~/.t3/userdata/desktop-settings.json`.
 - **Standalone vs Mixtape Look docked panel**:
   - Standalone (`mods/mixtape-overlay/`): opens on any Herdr layout from the Command Palette (`"Mixtape"`) or `herdr-app do mod.open --name mixtape-overlay`.
@@ -33,8 +33,8 @@ None (client-side GPUI mod in `~/.config/herdr-app/mods/mixtape-overlay/` talkin
 ### 1. Rust unit & CLI tests (always run, including headless hosts)
 
 ```sh
-cargo test -p mixtape-client herdr_overlay
-cargo test -p mixtape-client themes
+go test -race -count=1 ./internal/overlay/...
+go test -race -count=1 ./internal/overlay/...
 ```
 
 Also exercise `mxtp herdr-overlay status --json` against an isolated `HOME` (or `control-mixtape mxtp ... -- herdr-overlay status --json`) to confirm clean JSON output and exit code `0`.
@@ -80,10 +80,10 @@ If Herdr Desktop (`herdr-app`) is not installed or no active graphical display i
 
 ## Journeys
 
-- `crates/mixtape-client/src/herdr_overlay.rs` (`mod tests`) — enable/disable file set, symlink rejection, shared-service coexistence with T3 overlay, and Look panel sync.
-- `crates/mixtape-client/tests/suite/herdr_overlay.rs` — live `serve_with_session`, `overlay-session.json` discovery, Bearer auth without T3, Look panel toggling, and `status --json` schema.
-- `crates/mixtape-client/src/themes.rs` (`mod tests`) — Herdr theme schema/WCAG AA contrast, Look layout/mod schema, `image()` mark rendering, matte surface parity across `mods/mixtape/*` and `mods/mixtape-overlay/main.js`, apply/remove + typing cleanup, and symlink refusal (plus T3 custom `mixtape.json` backup).
-- `crates/mixtape-client/tests/suite/themes.rs` — live `herdr-app.sock` `layout.switch`/`app.theme` ordering and Look panel toggling.
+- `internal/overlay/herdr.go` (`mod tests`) — enable/disable file set, symlink rejection, shared-service coexistence with T3 overlay, and Look panel sync.
+- `internal/overlay/overlay_test.go` — live `serve_with_session`, `overlay-session.json` discovery, Bearer auth without T3, Look panel toggling, and `status --json` schema.
+- `internal/overlay/themes.go` (`mod tests`) — Herdr theme schema/WCAG AA contrast, Look layout/mod schema, `image()` mark rendering, matte surface parity across `mods/mixtape/*` and `mods/mixtape-overlay/main.js`, apply/remove + typing cleanup, and symlink refusal (plus T3 custom `mixtape.json` backup).
+- `internal/overlay/overlay_test.go` — live `herdr-app.sock` `layout.switch`/`app.theme` ordering and Look panel toggling.
 
 ## Evidence
 

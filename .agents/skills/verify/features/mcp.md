@@ -38,7 +38,7 @@ Preconditions:
 ## Journeys
 - `e2e/journeys/catalog/mcp.spec.mjs` (desktop; screenshots at 1280 and 390 in light and dark, and 320 in light): adding an MCP server syncs via background sync to `/mcp?sent` (decision 0108, no check page); servers outside Mixtape: one brought in, one with a key left on its machine, and a paired laptop grid check.
 - `e2e/journeys/catalog/mcp-outside-import.spec.mjs` (desktop & phone): T-108b remote `mcp_outside` discovery, signed-out remote visibility & machine pills, 1-click Cursor URL / remote URL / remote stdio `Only on <machine>` import, guided remote keyed URL → `#key-<name>`, hub-local `~/.claude.json` keyed import without editing `~/.claude.json`, and machine-scoped **Leave it outside**.
-- Rust suites: `crates/mixtape-web/src/mcp.rs` (`mcp::tests`), `crates/mixtape-web/src/mcp_bring_key.rs` (`mcp_bring_key::tests`), `crates/mixtape-web/src/mcp_keys.rs` (`mcp_keys::tests`), `crates/mixtape-web/src/admin_api.rs` (`mcp_outside_and_import_*`), and `crates/mixtape-web/src/distribute/tests/`.
+- Rust suites: `internal/web/mcp_handlers.go` (`mcp::tests`), `internal/store/bring_key.go` (`mcp_bring_key::tests`), `internal/web/mcp_handlers.go` (`mcp_keys::tests`), `internal/hubapi/admin_api.go` (`mcp_outside_and_import_*`), and `internal/hubapi/`.
 
 ## Evidence
 Screenshots at 1280 and 390 in light and dark, and 320 in light: the list with a grid, the add/edit form, Outside Mixtape (local & remote rows, keyed & keyless), and the refusal message. Side effects: a commit of `mcp.toml` in Knowledge per change.

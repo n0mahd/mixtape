@@ -20,7 +20,7 @@
 ## Sub-features
 - Store: `<knowledge>/commands/<name>.md` and `<knowledge>/agents/<name>.md` in Claude
   Code's format (decisions 0028, 0078, 0079).
-- Placement by mxtp (`crates/mixtape-client/src/defs.rs`, `crates/mixtape-harness/src/commands.rs`):
+- Placement by mxtp (`internal/client/desired.go`, `internal/harness/`):
   - Slash commands: Claude Code (`~/.claude/commands`, shared by Grok Build), Grok Build
     (`~/.grok/commands` when Claude Code is off/absent), Pi (`~/.pi/agent/prompts`), and
     OpenCode (`~/.config/opencode/commands`, rendered into
@@ -67,7 +67,7 @@ Preconditions:
 ## Journeys
 - `e2e/journeys/catalog/subagents.spec.mjs`: local Claude Code subagent list, live filter, create, view, edit + Preview tab, delete, local import, compare + take theirs, and local leave outside.
 - `e2e/journeys/catalog/subagents-outside-import.spec.mjs`: T-108c Codex `.toml` + remote outside discovery, zero-secret `clients.json` / zero `/machines` faults, signed-out **Sign in to import**, `#subagent-proposals`, 1-click remote **Import**, **Import all**, and machine-qualified **Leave it outside**.
-- Rust tests: `crates/mixtape-web/tests/suite/hooks_subagents.rs`, `crates/mixtape-web/tests/suite/core_mcp.rs`, `crates/mixtape-web/src/subagent_ops.rs`, `crates/mixtape-web/src/admin_api.rs`, `crates/mixtape-fs/src/subagents.rs`, `crates/mixtape-client/src/subagent_return.rs`, `crates/mixtape-client/src/cli/mod.rs`, `crates/mixtape-client/tests/suite/commands.rs`, `crates/mixtape-client/tests/suite/run.rs`.
+- Go tests: `internal/web/hooks_subagents_handlers.go`, `internal/hubapi/core_mcp_test.go`, `internal/web/hooks_subagents_handlers.go`, `internal/hubapi/admin_api.go`, `internal/store/subagents.go`, `internal/client/subagent_return.go`, `internal/client/admin.go`, `internal/client/e2e_sync_test.go`, `internal/client/e2e_sync_test.go`.
 
 ## Evidence
 Screenshots of the list (In Mixtape, `#subagent-proposals`, `#outside`), a definition's page, New subagent, and the editor, light and dark, desktop and phone. Commits `"Create subagent <name> in Mixtape"`, `"Edit subagent …"`, `"Delete subagent …"`, `"Bring subagent <name> into Mixtape from <shown>"`, `"Take <shown>'s copy of subagent <name> into Mixtape"`, `"Bring <N> subagents into Mixtape"`, `"Leave <shown> [on <machine>] outside Mixtape"`, and MCP `"Create/Update subagent <name> via MCP"`.

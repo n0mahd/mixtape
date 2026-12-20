@@ -42,7 +42,7 @@ async function fingerprint(world, owner) {
   };
 }
 
-/** Every POST route in crates/mixtape-web/src/lib.rs that needs a session. */
+/** Every POST route in internal/web/ that needs a session. */
 function writes() {
   const cred = { credential_id: "x", authenticator_data: "x", client_data_json: "x", signature: "x" };
   return [

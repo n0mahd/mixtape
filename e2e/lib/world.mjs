@@ -15,17 +15,17 @@ export const RUN_DIR = process.env.MIXTAPE_VERIFY_RUN ?? path.join(REPO, "target
 export const BIN = path.join(REPO, "target/debug");
 export const OWNER = "owner@github";
 
-/** Builds the binaries once per run (globalSetup), unless CI already prebuilt them. */
+/** Builds the pure-Go binary once per run (globalSetup), unless CI already prebuilt it. */
 export function buildBinaries() {
+  const mxtp = path.join(BIN, "mxtp");
   if (process.env.MIXTAPE_SKIP_BUILD === "1") {
-    for (const name of ["mixtape-hub", "mxtp"]) {
-      const p = path.join(BIN, name);
-      if (!fs.existsSync(p)) throw new Error(`MIXTAPE_SKIP_BUILD=1 but ${p} is missing`);
-    }
+    if (!fs.existsSync(mxtp)) throw new Error(`MIXTAPE_SKIP_BUILD=1 but ${mxtp} is missing`);
     return;
   }
-  execFileSync("cargo", ["build", "-q", "-p", "mixtape-cli", "-p", "mixtape-hub"], {
+  fs.mkdirSync(BIN, { recursive: true });
+  execFileSync("go", ["build", "-trimpath", "-o", mxtp, "./cmd/mxtp"], {
     cwd: REPO,
+    env: { ...process.env, CGO_ENABLED: "0" },
     stdio: "inherit",
   });
 }
@@ -183,11 +183,10 @@ export async function startHub(world) {
   // A stopped hub leaves its socket file behind; waiting for it would pass at once.
   fs.rmSync(world.socket, { force: true });
   const log = fs.openSync(world.hubLog, "a");
-  const hub = spawn(path.join(BIN, "mixtape-hub"), [], {
+  const hub = spawn(path.join(BIN, "mxtp"), ["hub"], {
     env: sandboxEnv(world.home, {
       ...world.env,
       MIXTAPE_HUB_CONFIG: world.config,
-      RUST_LOG: "info",
     }),
     stdio: ["ignore", log, log],
   });
@@ -283,9 +282,9 @@ export function rawRequest(world, { method = "GET", path: p = "/", headers = {},
   });
 }
 
-/** Runs a `mixtape-hub` subcommand (setup, pair-code, token) as the hub's user. */
+/** Runs a `mxtp hub` subcommand (setup, pair-code, token) as the hub's user. */
 export function hubCli(world, ...args) {
-  return execFileSync(path.join(BIN, "mixtape-hub"), args, {
+  return execFileSync(path.join(BIN, "mxtp"), ["hub", ...args], {
     env: sandboxEnv(world.home, { ...world.env, MIXTAPE_HUB_CONFIG: world.config }),
     encoding: "utf8",
   });

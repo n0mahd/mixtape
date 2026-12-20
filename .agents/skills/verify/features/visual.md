@@ -42,7 +42,7 @@ For non-Hub visual gates (all equally mandatory before marking a PR Ready or mer
   instructions list and detail, memory list, memory with Select on, the memory confirm page
   (two notes), memory detail, hooks, `hook-new`, `hook-edit`, MCP, `subagents`,
   `subagent-detail`, `subagent-new`, machines, machines with a pairing command, settings,
-  the edit page, Tidy up (shop's copy of pdf-tools), plus `/board` + `/` `.board-overview-banner` (`e2e/journeys/board.spec.mjs`) and the styled Tactile Studio **Not found** (`404`, `templates/not_found.html`) page (`crates/mixtape-web/tests/suite/http.rs` + `control-mixtape` Light/Dark inspection).
+  the edit page, Tidy up (shop's copy of pdf-tools), plus `/board` + `/` `.board-overview-banner` (`e2e/journeys/board.spec.mjs`) and the styled Tactile Studio **Not found** (`404`, `templates/not_found.html`) page (`internal/web/` + `control-mixtape` Light/Dark inspection).
 - Sign-in in each mode: passkey sign-in, setup link (`mxtp hub setup`), first run (no
   passkey, window open), closed (no passkey, window over).
 - Mobile top bar + collapsible left drawer (`<= 720px`, PR #81): collapsed by default on narrow

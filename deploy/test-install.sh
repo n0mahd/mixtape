@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016 # the stubs are single-quoted on purpose: they expand when run
 # Runs deploy/install.sh in throwaway homes, with stand-ins for tailscale, systemctl,
-# loginctl, journalctl, sudo, rustup and cargo first (and only) on PATH, so nothing
-# touches this machine's services, Tailscale or Rust builds. Takes about half a minute.
+# loginctl, journalctl, sudo, and go first (and only) on PATH, so nothing
+# touches this machine's services, Tailscale or Go builds. Takes about half a minute.
 #
 #   deploy/test-install.sh
 set -euo pipefail
@@ -138,18 +138,19 @@ esac'
   stub journalctl 'echo "mixtape-hub: allowed_logins is empty, so nobody could get in"'
   stub loginctl 'echo "loginctl $*" >>"$STUB_LOG"; [[ -z "${STUB_NO_LINGER:-}" ]]'
   stub sudo 'echo "sudo $*" >>"$STUB_LOG"; exec "$@"'
-  stub rustup '[[ -n "${STUB_MUSL:-}" ]] && echo "$(uname -m)-unknown-linux-musl"; echo "$(uname -m)-unknown-linux-gnu"'
-  # Writes a stand-in binary where cargo would; the hub's `setup` prints a link.
-  stub cargo 'echo "cargo $*" >>"$STUB_LOG"
-t=""; p=""; while (($#)); do case "$1" in --target) t="$2/"; shift ;; -p) p="$2" ;; esac; shift; done
-[[ -n "$t" && -n "${STUB_MUSL_FAILS:-}" ]] && { echo "error: linking with cc failed" >&2; exit 101; }
-d="$CARGO_TARGET_DIR/${t}release"; mkdir -p "$d"
-if [[ "$p" == mixtape-cli ]]; then
-  printf "#!/usr/bin/env bash\n# mxtp %s\necho \"Open this link to add a passkey (works once, for 15 minutes):\"\necho\necho \"  https://hub.example.ts.net:7443/setup/0123abcd\"\n" "${t:-native}" >"$d/mxtp"
-elif [[ "$p" == mixtape-hub ]]; then
-  printf "#!/usr/bin/env bash\necho \"Open this link to add a passkey (works once, for 15 minutes):\"\necho\necho \"  https://hub.example.ts.net:7443/setup/0123abcd\"\n" >"$d/mixtape-hub"
-fi
-chmod +x "$d/mxtp" "$d/mixtape-hub" 2>/dev/null || true'
+  # Writes a stand-in binary where `go build -o <path>` would; `mxtp hub setup` prints a link.
+  stub go 'echo "go $*" >>"$STUB_LOG"
+out=""
+while (($#)); do
+  case "$1" in
+    -o) out="$2"; shift ;;
+  esac
+  shift
+done
+[[ -n "$out" ]] || { echo "stub go: missing -o" >&2; exit 2; }
+mkdir -p "$(dirname "$out")"
+printf "#!/usr/bin/env bash\n# mxtp static cgo=%s\necho \"Open this link to add a passkey (works once, for 15 minutes):\"\necho\necho \"  https://hub.example.ts.net:7443/setup/0123abcd\"\n" "${CGO_ENABLED:-}" >"$out"
+chmod +x "$out"'
   for t in "$@"; do rm -f "$bin/$t"; done
 }
 
@@ -176,7 +177,7 @@ check() { # description command...
 says() { grep -qF -- "$1" <<<"$out"; }
 not() { ! "$@"; }
 failed() { ((status != 0)); }
-no_build() { ! grep -q '^cargo' "$log"; }
+no_build() { ! grep -q '^go ' "$log"; }
 
 refuses() { # case, phrase, world args, -- env args
   case_name="$1"
@@ -193,7 +194,7 @@ refuses() { # case, phrase, world args, -- env args
 }
 
 refuses not-linux "runs on Linux only" -- STUB_OS=Darwin
-refuses no-cargo "cargo isn't installed" cargo
+refuses no-go "go isn't installed" go
 refuses no-git "git isn't installed" git
 refuses no-tailscale "tailscale isn't installed" tailscale
 refuses tailscale-signed-out "Tailscale isn't signed in" -- STUB_LOGGED_OUT=1
@@ -223,7 +224,7 @@ check "config has no public_skills" bash -c "! grep -q public_skills '$home/.con
 check "config has no projects_dir" bash -c "! grep -q projects_dir '$home/.config/mixtape/hub.toml'"
 check "unit is a copy, not a link" test -f "$home/.config/systemd/user/mixtape-hub.service" -a ! -L "$home/.config/systemd/user/mixtape-hub.service"
 check "mxtp build is where the hub serves it" test -x "$w/state/mixtape-hub/dist/mxtp-linux-$(uname -m)"
-check "says a native mxtp suits similar systems" says "similar or newer Linux"
+check "builds static pure-Go mxtp" says "Building mxtp (static, pure Go)"
 check "shows tailscale serve's output" says "Available within your tailnet"
 check "prints the setup link" says "/setup/0123abcd"
 check "no Skills or Projects folders made" test ! -e "$home/Skills" -a ! -e "$home/Projects"
@@ -292,19 +293,12 @@ run STUB_NO_LINGER=1
 check "still succeeds" test "$status" -eq 0
 check "warns the hub stops at log out" says "the hub stops when you do"
 
-case_name=musl-fails
+case_name=static-go-build
 world "$case_name"
-run STUB_MUSL=1 STUB_MUSL_FAILS=1
+run
 check "succeeds" test "$status" -eq 0
-check "tried the static build" grep -q -- '--target .*-unknown-linux-musl' "$log"
-check "falls back to a native build" says "static build didn't link"
-check "native build is served" grep -q native "$w/state/mixtape-hub/dist/mxtp-linux-$(uname -m)"
-
-case_name=musl-works
-world "$case_name"
-run STUB_MUSL=1
-check "succeeds" test "$status" -eq 0
-check "static build is served" grep -q musl "$w/state/mixtape-hub/dist/mxtp-linux-$(uname -m)"
+check "builds static mxtp via go build" grep -q '^go build -trimpath ' "$log"
+check "static build is served" grep -q 'static cgo=0' "$w/state/mixtape-hub/dist/mxtp-linux-$(uname -m)"
 
 case_name=bad-url
 world "$case_name"
@@ -351,7 +345,7 @@ all_curl_https() {
 make_tagged_clone() {
   local dir="$1" tag="$2"
   mkdir -p "$dir/deploy"
-  touch "$dir/Cargo.toml"
+  touch "$dir/go.mod"
   cp "$repo/deploy/install.sh" "$repo/deploy/mixtape-hub.service" "$repo/deploy/hub.example.toml" "$dir/deploy/"
   "$real_git" -C "$dir" init -q -b main
   "$real_git" -C "$dir" add -A
@@ -365,11 +359,11 @@ rel="$w/release"
 make_release "$rel"
 run STUB_RELEASE_DIR="$rel"
 check "succeeds" test "$status" -eq 0
-check "builds from source by default in a clone" grep -q '^cargo' "$log"
+check "builds from source by default in a clone" grep -q '^go build' "$log"
 check "did not curl" bash -c "! grep -q '^curl' '$log'"
 
 case_name=clone-matching-tag-downloads
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 clone="$w/clone"
@@ -379,7 +373,7 @@ out="$(env -i HOME="$home" PATH="$bin" USER=tester STUB_LOG="$log" \
   XDG_STATE_HOME="$w/state" XDG_RUNTIME_DIR="$w/run" XDG_CONFIG_HOME="$home/.config" \
   GIT_CONFIG_NOSYSTEM=1 CARGO_TARGET_DIR="$w/target" STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0 \
   bash "$clone/deploy/install.sh" https://hub.example.ts.net:7443 </dev/null 2>&1)" || status=$?
-check "succeeds on matching tag without cargo" test "$status" -eq 0
+check "succeeds on matching tag without go" test "$status" -eq 0
 check "did not build" no_build
 check "hub binary installed" test -x "$home/.local/bin/mxtp"
 check "all four mxtp builds installed" test \
@@ -399,14 +393,14 @@ out="$(env -i HOME="$home" PATH="$bin" USER=tester STUB_LOG="$log" \
   bash "$clone/deploy/install.sh" https://hub.example.ts.net:7443 </dev/null 2>&1)" || status=$?
 check "falls back to build when tag has no release" test "$status" -eq 0
 check "explains why it fell back" says "No published release matches tag v0.1.0"
-check "ran cargo" grep -q '^cargo' "$log"
+check "ran go build" grep -q '^go build' "$log"
 
-case_name=download-without-cargo
-world "$case_name" cargo
+case_name=download-without-go
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 run_install STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0 -- --download
-check "succeeds without cargo" test "$status" -eq 0
+check "succeeds without go" test "$status" -eq 0
 check "did not build" no_build
 check "resolves latest tag once" test "$(grep -c '/releases/latest' "$log")" -eq 1
 check "uses resolved tag URL for downloads" grep -q '/releases/download/v0.1.0/SHA256SUMS' "$log"
@@ -425,11 +419,11 @@ rel="$w/release"
 make_release "$rel"
 run_install STUB_RELEASE_DIR="$rel" -- --build
 check "succeeds" test "$status" -eq 0
-check "ran cargo" grep -q '^cargo' "$log"
+check "ran go build" grep -q '^go build' "$log"
 check "did not curl" bash -c "! grep -q '^curl' '$log'"
 
 case_name=download-bad-hub-checksum
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 printf 'tampered\n' >>"$rel/mxtp-linux-$(uname -m)"
@@ -443,7 +437,7 @@ check "dist not populated" test ! -e "$w/state/mixtape-hub/dist"
 check "tailscale serve not called" bash -c "! grep -q '^tailscale serve' '$log'"
 
 case_name=download-bad-client-checksum
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 printf 'tampered\n' >>"$rel/mxtp-macos-aarch64"
@@ -455,7 +449,7 @@ check "dist not populated" test ! -e "$w/state/mixtape-hub/dist"
 check "service not written" test ! -e "$home/.config/systemd/user/mixtape-hub.service"
 
 case_name=removes-legacy-mixtaped-dist-builds
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 mkdir -p "$w/state/mixtape-hub/dist"
@@ -466,7 +460,7 @@ check "removes legacy mixtaped dist builds" test ! -e "$w/state/mixtape-hub/dist
 check "installs mxtp builds" test -x "$w/state/mixtape-hub/dist/mxtp-linux-x86_64" -a -x "$w/state/mixtape-hub/dist/mxtp-macos-aarch64"
 
 case_name=empty-sha256sums-install
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 : >"$rel/SHA256SUMS"
@@ -476,7 +470,7 @@ check "says SHA256SUMS has no entry" says "SHA256SUMS has no entry"
 check "hub not installed" test ! -e "$home/.local/bin/mxtp"
 
 case_name=missing-hub-line-sha256sums
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 grep -v "mxtp-linux-$(uname -m)" "$rel/SHA256SUMS" >"$rel/SHA256SUMS.new"
@@ -487,18 +481,18 @@ check "says SHA256SUMS has no entry for hub" says "SHA256SUMS has no entry for m
 check "hub not installed" test ! -e "$home/.local/bin/mxtp"
 
 case_name=non-https-release-url-install
-world "$case_name" cargo
+world "$case_name" go
 run_install MIXTAPE_RELEASE_URL="http://example.com/rel" -- --download
 check "exits non-zero" failed
 check "refuses non-https URL" says "must start with https://"
 check "did not curl" bash -c "! grep -q '^curl' '$log'"
 
 case_name=get-sh-install
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 run_get STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0
-check "succeeds without a clone or cargo" test "$status" -eq 0
+check "succeeds without a clone or go" test "$status" -eq 0
 check "resolves latest release only once across get.sh and install.sh" test "$(grep -c '/releases/latest' "$log")" -eq 1
 check "uses resolved tag URL for archive and binaries" grep -q '/releases/download/v0.1.0/mixtape-deploy.tar.gz' "$log"
 check "all curl calls enforce https/tls1.2" all_curl_https
@@ -512,7 +506,7 @@ check "unit installed" test -f "$home/.config/systemd/user/mixtape-hub.service"
 check "prints the setup link" says "/setup/0123abcd"
 
 case_name=get-sh-no-release-yet
-world "$case_name" cargo
+world "$case_name" go
 run_get
 check "exits non-zero" failed
 check "says no release published yet" says "No Mixtape release has been published yet"
@@ -520,7 +514,7 @@ check "tells user to run deploy/install.sh --build" says "deploy/install.sh --bu
 check "hub not installed" test ! -e "$home/.local/bin/mxtp"
 
 case_name=get-sh-bad-checksum
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 printf 'tampered\n' >>"$rel/mixtape-deploy.tar.gz"
@@ -531,7 +525,7 @@ check "hub not installed" test ! -e "$home/.local/bin/mxtp"
 check "config not written" test ! -e "$home/.config/mixtape/hub.toml"
 
 case_name=get-sh-empty-sha256sums
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 : >"$rel/SHA256SUMS"
@@ -541,7 +535,7 @@ check "says SHA256SUMS has no entry" says "SHA256SUMS has no entry for mixtape-d
 check "hub not installed" test ! -e "$home/.local/bin/mxtp"
 
 case_name=get-sh-missing-archive-line
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 grep -v 'mixtape-deploy.tar.gz' "$rel/SHA256SUMS" >"$rel/SHA256SUMS.new"
@@ -552,7 +546,7 @@ check "says SHA256SUMS has no entry" says "SHA256SUMS has no entry for mixtape-d
 check "hub not installed" test ! -e "$home/.local/bin/mxtp"
 
 case_name=non-https-release-url-get
-world "$case_name" cargo
+world "$case_name" go
 run_get MIXTAPE_RELEASE_URL="http://example.com/rel"
 check "exits non-zero" failed
 check "refuses non-https URL" says "must start with https://"
@@ -576,7 +570,7 @@ out="$(sh -n "$repo/site/public/install.sh" 2>&1)" && status=0 || status=$?
 check "passes sh -n syntax check" test "$status" -eq 0
 
 case_name=site-install-linux-x86_64
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
@@ -592,7 +586,7 @@ check "prints Linux hub init next step" says "mxtp hub init"
 check "prints Linux pair next step" says "mxtp pair <hub-url> <code>"
 
 case_name=site-install-linux-amd64-alias
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 run_site_install STUB_OS=Linux STUB_ARCH=amd64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
@@ -600,7 +594,7 @@ check "maps amd64 to x86_64" test "$status" -eq 0
 check "installed binary is linux x86_64" grep -q '# prebuilt mxtp-linux-x86_64' "$home/.local/bin/mxtp"
 
 case_name=site-install-linux-aarch64
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 run_site_install STUB_OS=Linux STUB_ARCH=aarch64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
@@ -608,7 +602,7 @@ check "succeeds on Linux aarch64" test "$status" -eq 0
 check "installed binary is linux aarch64" grep -q '# prebuilt mxtp-linux-aarch64' "$home/.local/bin/mxtp"
 
 case_name=site-install-macos-arm64
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0
@@ -620,7 +614,7 @@ check "prints macOS hub init next step" says "mxtp hub init"
 check "prints macOS pair next step" says "mxtp pair <hub-url> <code>"
 
 case_name=site-install-macos-x86_64
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 run_site_install STUB_OS=Darwin STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0
@@ -628,7 +622,7 @@ check "maps Darwin/x86_64 to macos-x86_64" test "$status" -eq 0
 check "installed binary is macos x86_64" grep -q '# prebuilt mxtp-macos-x86_64' "$home/.local/bin/mxtp"
 
 case_name=site-install-macos-app-arm64
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
@@ -645,7 +639,7 @@ check "prints macOS hub init next step" says "mxtp hub init"
 check "prints macOS pair next step" says "mxtp pair <hub-url> <code>"
 
 case_name=site-install-macos-app-replace-custom-dir
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 custom_apps="$w/custom-apps"
@@ -657,7 +651,7 @@ check "replaced binary is new x86_64 build" grep -q '# prebuilt mixtape-desktop-
 check "no leftover temp or backup entries" bash -c "test -z \"\$(ls -A '$custom_apps' | grep -v '^Mixtape\.app\$')\""
 
 case_name=site-install-macos-cli-only
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 MIXTAPE_CLI_ONLY=1
@@ -667,7 +661,7 @@ check "does not download Mixtape.app archive" bash -c "! grep -q 'Mixtape-macos-
 check "does not install Mixtape.app" test ! -e "$home/Applications/Mixtape.app"
 
 case_name=site-install-macos-app-bad-checksum
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 printf 'tampered\n' >>"$rel/Mixtape-macos-aarch64.app.tar.gz"
@@ -677,7 +671,7 @@ check "reports checksum mismatch" says "Checksum mismatch for Mixtape-macos-aarc
 check "installs neither mxtp nor Mixtape.app" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/Applications/Mixtape.app"
 
 case_name=site-install-macos-app-traversal-rejected
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 evil_stage="$w/evil-stage"
@@ -691,7 +685,7 @@ check "reports unsafe archive" says "Refusing to extract unsafe archive"
 check "installs nothing on traversal attempt" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/Applications/Mixtape.app"
 
 case_name=site-install-macos-app-symlink-rejected
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 sym_stage="$w/sym-stage"
@@ -706,7 +700,7 @@ check "reports unsafe archive refusal" says "Refusing to extract unsafe archive"
 check "installs nothing on symlink archive" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/Applications/Mixtape.app"
 
 case_name=site-install-macos-app-symlink-before-file-rejected
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 escape_dir="$w/escape-target"
@@ -727,7 +721,7 @@ check "did not write through symlink before rejection" test ! -e "$escape_dir/pw
 check "installs nothing on symlink-before-file archive" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/Applications/Mixtape.app"
 
 case_name=site-install-macos-app-hardlink-rejected
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 hl_stage="$w/hl-stage"
@@ -742,7 +736,7 @@ check "reports unsafe archive on hardlink" says "Refusing to extract unsafe arch
 check "installs nothing on hardlink archive" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/Applications/Mixtape.app"
 
 case_name=site-install-macos-app-rollback-on-replace-failure
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 custom_apps="$w/custom-apps"
@@ -761,7 +755,7 @@ check "restored previous Mixtape.app intact" grep -q '^old-app$' "$custom_apps/M
 check "no leftover temp or backup entries after rollback" bash -c "test -z \"\$(ls -A '$custom_apps' | grep -v '^Mixtape\.app\$')\""
 
 case_name=site-install-macos-app-preserve-backup-on-restore-failure
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 custom_apps="$w/custom-apps"
@@ -786,7 +780,7 @@ check "preserved backup still contains previous Mixtape.app" grep -q '^old-app$'
 check "staging directory cleaned up" bash -c "test -z \"\$(find '$custom_apps' -maxdepth 1 -name '.Mixtape.app.tmp.*')\""
 
 case_name=site-install-linux-headless-skips-desktop
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
@@ -796,7 +790,7 @@ check "does not download Linux desktop archive when headless" bash -c "! grep -q
 check "does not install mixtape-desktop when headless" test ! -e "$home/.local/bin/mixtape-desktop"
 
 case_name=site-install-linux-x11-desktop
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
@@ -809,7 +803,7 @@ check "installs desktop entry with quoted full Exec path" grep -qF "Exec=\"$home
 check "installs desktop icon" test -f "$home/.local/share/icons/hicolor/512x512/apps/mixtape.png"
 
 case_name=site-install-linux-desktop-spaces-in-path
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 spaced_dir="$w/my apps/a\\b \$c 100%"
@@ -823,7 +817,7 @@ if command -v desktop-file-validate >/dev/null 2>&1; then
 fi
 
 case_name=site-install-linux-desktop-umask-0002
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 old_umask="$(umask)"
@@ -837,7 +831,7 @@ check "fresh install dir has no group/world write bits under umask 0002" test $(
 check "passkey helper mode is 755 under umask 0002" test "$helper_mode" = "755"
 
 case_name=site-install-linux-wayland-desktop-aarch64
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 run_site_install STUB_OS=Linux STUB_ARCH=aarch64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 WAYLAND_DISPLAY=wayland-1
@@ -845,7 +839,7 @@ check "succeeds on Wayland Linux aarch64" test "$status" -eq 0
 check "installs mixtape-desktop aarch64" grep -q '# prebuilt mixtape-desktop-linux-aarch64' "$home/.local/bin/mixtape-desktop"
 
 case_name=site-install-linux-desktop-cli-only
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0 MIXTAPE_CLI_ONLY=1
@@ -855,7 +849,7 @@ check "skips Linux desktop download when MIXTAPE_CLI_ONLY=1" bash -c "! grep -q 
 check "does not install mixtape-desktop" test ! -e "$home/.local/bin/mixtape-desktop"
 
 case_name=site-install-linux-desktop-bad-checksum
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release_with_desktop "$rel"
 printf 'tampered\n' >>"$rel/mixtape-desktop-linux-x86_64.tar.gz"
@@ -865,7 +859,7 @@ check "reports checksum mismatch" says "Checksum mismatch for mixtape-desktop-li
 check "installs nothing on Linux desktop checksum mismatch" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/.local/bin/mixtape-desktop"
 
 case_name=site-install-custom-dir-on-path
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 MIXTAPE_INSTALL_DIR="$bin/"
@@ -874,7 +868,7 @@ check "installs to custom dir" test -x "$bin/mxtp"
 check "omits PATH note when install dir is already on PATH" not says "is not on your PATH"
 
 case_name=site-install-custom-https-url
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" MIXTAPE_RELEASE_URL="https://mirror.example/rel/"
@@ -885,7 +879,7 @@ check "all curl calls enforce https/tls1.2" all_curl_https
 check "installs binary" grep -q '# prebuilt mxtp-linux-x86_64' "$home/.local/bin/mxtp"
 
 case_name=site-install-non-https-url
-world "$case_name" cargo
+world "$case_name" go
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 MIXTAPE_RELEASE_URL="http://example.com/rel"
 check "exits non-zero" failed
 check "refuses non-https URL" says "must start with https://"
@@ -893,7 +887,7 @@ check "did not curl" bash -c "! grep -q '^curl' '$log'"
 check "nothing installed" test ! -e "$home/.local/bin/mxtp"
 
 case_name=site-install-bad-checksum
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 printf 'tampered\n' >>"$rel/mxtp-linux-x86_64"
@@ -903,7 +897,7 @@ check "reports checksum mismatch" says "Checksum mismatch"
 check "refuses install" test ! -e "$home/.local/bin/mxtp"
 
 case_name=site-install-missing-checksum-entry
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 grep -v 'mxtp-linux-x86_64' "$rel/SHA256SUMS" >"$rel/SHA256SUMS.new"
@@ -914,7 +908,7 @@ check "reports missing entry" says "SHA256SUMS has no entry for mxtp-linux-x86_6
 check "refuses install" test ! -e "$home/.local/bin/mxtp"
 
 case_name=site-install-malformed-checksum
-world "$case_name" cargo
+world "$case_name" go
 rel="$w/release"
 make_release "$rel"
 printf 'not-a-valid-sha256  mxtp-linux-x86_64\n' >"$rel/SHA256SUMS"
@@ -924,21 +918,21 @@ check "reports missing valid entry" says "SHA256SUMS has no entry for mxtp-linux
 check "refuses install" test ! -e "$home/.local/bin/mxtp"
 
 case_name=site-install-windows-unsupported
-world "$case_name" cargo
+world "$case_name" go
 run_site_install STUB_OS=MINGW64_NT-10.0 STUB_ARCH=x86_64
 check "exits non-zero on native Windows" failed
 check "points Windows users to WSL 2" says "WSL 2"
 check "did not curl" bash -c "! grep -q '^curl' '$log'"
 
 case_name=site-install-unsupported-arch
-world "$case_name" cargo
+world "$case_name" go
 run_site_install STUB_OS=Linux STUB_ARCH=armv7l
 check "exits non-zero on unsupported arch" failed
 check "reports unsupported architecture" says "Unsupported CPU architecture: armv7l"
 check "did not curl" bash -c "! grep -q '^curl' '$log'"
 
 case_name=site-install-shasum-fallback
-world "$case_name" cargo sha256sum
+world "$case_name" go sha256sum
 stub shasum '[[ "$1" == -a && "$2" == 256 && "$3" == -c ]] || exit 2; exec '"$(command -v sha256sum)"' -c "$4"'
 rel="$w/release"
 make_release "$rel"
@@ -947,7 +941,7 @@ check "succeeds with shasum fallback when sha256sum is absent" test "$status" -e
 check "installed binary via shasum" grep -q '# prebuilt mxtp-macos-aarch64' "$home/.local/bin/mxtp"
 
 case_name=site-install-atomic-replace
-world "$case_name" cargo
+world "$case_name" go
 mkdir -p "$home/.local/bin"
 printf '#!/bin/sh\necho old\n' >"$home/.local/bin/mxtp"
 chmod 755 "$home/.local/bin/mxtp"
@@ -965,7 +959,7 @@ tested_interpreters=("awk=$(command -v awk)" "sh=$(command -v sh)")
 if mawk_path="$(command -v mawk 2>/dev/null)"; then
   tested_interpreters+=("mawk=$mawk_path")
   case_name=mawk-get-and-install
-  world "$case_name" cargo
+  world "$case_name" go
   ln -sf "$mawk_path" "$bin/awk"
   rel="$w/release"
   make_release "$rel"
@@ -982,7 +976,7 @@ fi
 if dash_path="$(command -v dash 2>/dev/null)"; then
   tested_interpreters+=("dash=$dash_path")
   case_name=dash-get-sh
-  world "$case_name" cargo
+  world "$case_name" go
   ln -sf "$dash_path" "$bin/sh"
   rel="$w/release"
   make_release "$rel"
@@ -991,7 +985,7 @@ if dash_path="$(command -v dash 2>/dev/null)"; then
   check "hub installed under dash" test -x "$home/.local/bin/mxtp"
 
   case_name=dash-site-install
-  world "$case_name" cargo
+  world "$case_name" go
   ln -sf "$dash_path" "$bin/sh"
   rel="$w/release"
   make_release_with_desktop "$rel"
@@ -1000,7 +994,7 @@ if dash_path="$(command -v dash 2>/dev/null)"; then
   check "mxtp and mixtape-desktop installed under dash" test -x "$home/.local/bin/mxtp" -a -x "$home/.local/bin/mixtape-desktop"
 
   case_name=dash-site-install-macos-app
-  world "$case_name" cargo
+  world "$case_name" go
   ln -sf "$dash_path" "$bin/sh"
   rel="$w/release"
   make_release_with_desktop "$rel"
@@ -1013,7 +1007,7 @@ if busybox_path="$(command -v busybox 2>/dev/null)"; then
   if "$busybox_path" awk 'BEGIN { exit 0 }' 2>/dev/null; then
     tested_interpreters+=("busybox-awk=$busybox_path")
     case_name=busybox-awk-get-and-install
-    world "$case_name" cargo
+    world "$case_name" go
     stub awk "exec '$busybox_path' awk \"\$@\""
     rel="$w/release"
     make_release "$rel"
@@ -1024,7 +1018,7 @@ if busybox_path="$(command -v busybox 2>/dev/null)"; then
   if "$busybox_path" sh -c 'exit 0' 2>/dev/null; then
     tested_interpreters+=("busybox-sh=$busybox_path")
     case_name=busybox-sh-get
-    world "$case_name" cargo
+    world "$case_name" go
     rel="$w/release"
     make_release "$rel"
     run_get --sh "$busybox_path sh" STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.0

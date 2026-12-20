@@ -75,7 +75,7 @@ Preconditions:
 
 ## Journeys
 Driven by HTTP tests through the router against a stand-in GitHub API with real git
-(`crates/mixtape-web/tests/suite/updates.rs`).
+(`internal/web/skill_updates_handlers.go`).
 
 `e2e/journeys/catalog/updates.spec.mjs` drives the real hub binary against the stand-in in
 `e2e/lib/github.mjs` (the hub's `HTTPS_PROXY` points at it; it answers only

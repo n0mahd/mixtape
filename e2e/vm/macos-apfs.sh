@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Real macOS checks that need no VM, for an Apple Silicon Mac or the macos-15 CI runner:
+# Real macOS checks that need no VM, for an Apple Silicon Mac or macOS CI runner:
 #
 #   1. The install script the hub serves, parsed and run (no code) by macOS's own
 #      /bin/sh, which is bash 3.2.
-#   2. The crates a Mac runs, tested on APFS (case-insensitive by default, so links and
-#      name collisions behave as on the owner's Mac, not as on ext4).
+#   2. The Go packages a Mac runs, tested on APFS (case-insensitive by default, so links
+#      and name collisions behave as on the owner's Mac, not as on ext4).
 #   3. mxtp built here and run against an empty home.
 #
 #   e2e/vm/macos-apfs.sh
@@ -23,10 +23,10 @@ fi
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$repo"
 
-# The real toolchain stays where it is: rustup and cargo find it through these, not HOME.
-export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
+# Keep Go's caches pointing at the real home so module downloads aren't repeated inside $tmp.
+export GOPATH="${GOPATH:-$(go env GOPATH)}"
+export GOCACHE="${GOCACHE:-$(go env GOCACHE)}"
+export GOMODCACHE="${GOMODCACHE:-$(go env GOMODCACHE)}"
 real_agents="$HOME/Library/LaunchAgents"
 agents_before="$(ls -la "$real_agents" 2>/dev/null || echo none)"
 
@@ -58,7 +58,7 @@ rm -f "$tmp/CaseProbe"
 
 step "The install script under macOS's /bin/sh"
 /bin/sh --version 2>&1 | head -n 1
-MIXTAPE_DUMP_INSTALL_SCRIPT="$tmp/install.sh" cargo test --locked -q -p mixtape-web --lib install::
+MIXTAPE_DUMP_INSTALL_SCRIPT="$tmp/install.sh" go test -count=1 -run TestDumpInstallScript ./internal/hubapi
 [ -s "$tmp/install.sh" ] || fail "the install test didn't write the script"
 /bin/sh -n "$tmp/install.sh" || fail "/bin/sh -n refused the install script"
 status=0
@@ -67,16 +67,16 @@ status=0
 grep -q "Give the pairing code" "$tmp/install.out" || fail "the script without a code said: $(cat "$tmp/install.out")"
 echo "parsed and ran under /bin/sh"
 
-if [ "${MIXTAPE_SKIP_CRATE_TESTS:-0}" = "1" ]; then
-  step "Crate tests on APFS (skipped: MIXTAPE_SKIP_CRATE_TESTS=1)"
+if [ "${MIXTAPE_SKIP_GO_TESTS:-0}" = "1" ]; then
+  step "Go package tests on APFS (skipped: MIXTAPE_SKIP_GO_TESTS=1)"
 else
-  step "Crate tests on APFS"
-  cargo test --locked -p mixtape-core -p mixtape-harness -p mixtape-git -p mixtape-verify -p mixtape-fs -p mixtape-client -p mixtape-cli
+  step "Go package tests on APFS"
+  go test -race -count=1 ./...
 fi
 
 step "mxtp against an empty home"
-cargo build --locked -q -p mixtape-cli
-bin="$CARGO_TARGET_DIR/debug/mxtp"
+bin="$tmp/mxtp"
+CGO_ENABLED=0 go build -trimpath -o "$bin" ./cmd/mxtp
 for args in "status" "run --dry-run" "run"; do
   status=0
   # shellcheck disable=SC2086 # the arguments split on purpose

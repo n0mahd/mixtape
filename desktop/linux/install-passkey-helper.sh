@@ -25,11 +25,11 @@ if [ "${1:-}" != "" ]; then
   BIN_SRC="$1"
 elif [ -x "$SCRIPT_DIR/mixtape-passkey-helper" ]; then
   BIN_SRC="$SCRIPT_DIR/mixtape-passkey-helper"
-elif [ -x "$SCRIPT_DIR/../target/release/mixtape-passkey-helper" ]; then
-  BIN_SRC="$SCRIPT_DIR/../target/release/mixtape-passkey-helper"
+elif [ -x "$SCRIPT_DIR/../mixtape-passkey-helper" ]; then
+  BIN_SRC="$SCRIPT_DIR/../mixtape-passkey-helper"
 else
   echo "error: mixtape-passkey-helper binary not found." >&2
-  echo "Build it first with: cargo build --manifest-path desktop/Cargo.toml --release --bin mixtape-passkey-helper" >&2
+  echo "Build it first with: (cd desktop && CGO_ENABLED=0 go build -trimpath -o mixtape-passkey-helper ./cmd/mixtape-passkey-helper)" >&2
   echo "Or pass its path: sudo sh $0 /path/to/mixtape-passkey-helper" >&2
   exit 1
 fi

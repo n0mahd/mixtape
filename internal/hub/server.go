@@ -198,7 +198,7 @@ func runPairCodeCLI(home string, _ []string, stdout, stderr io.Writer) int {
 	origin := strings.TrimRight(cfg.PublicURL, "/")
 	if hubapi.HasBuilds(stateDir) {
 		cmd := hubapi.InstallCommand(origin, code)
-		writeLine(stdout, fmt.Sprintf("On the machine, as the account Mixtape should manage (works once, for 15 minutes):\n\n  %s\n\nOr from another computer:\n\n  ssh you@machine '%s'\n\nOr, from a computer where mxtp has a CLI token (`mixtape-hub token <name>`):\n\n  mxtp machines add you@machine", cmd, cmd))
+		writeLine(stdout, fmt.Sprintf("On the machine, as the account Mixtape should manage (works once, for 15 minutes):\n\n  %s\n\nOr from another computer:\n\n  ssh you@machine '%s'\n\nOr, from a computer where mxtp has a CLI token (`mxtp hub token <name>`):\n\n  mxtp machines add you@machine", cmd, cmd))
 	} else {
 		writeLine(stdout, fmt.Sprintf("Pairing code (works once, for 15 minutes):\n\n  Hub:  %s\n  Code: %s\n\nPaste these into Mixtape Desktop, or run on a machine where mxtp is already installed:\n\n  mxtp pair %s %s\n\nNote: %s (Only needed for `curl %s/install | sh`.)", origin, code, origin, code, hubapi.NoBuildsMessage, origin))
 	}

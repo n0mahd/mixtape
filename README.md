@@ -5,16 +5,19 @@ servers, carried to every machine, harness and login.
 
 **Documentation:** [docs.mxtp.dev](https://docs.mxtp.dev/) (and [`llms.txt`](https://docs.mxtp.dev/llms.txt) / [`llms-full.txt`](https://docs.mxtp.dev/llms-full.txt) for AI agents).
 
-The hub runs on Linux. mxtp, the client, runs on Linux (x86_64 and ARM) and macOS
-(Apple silicon and Intel).
+Mixtape ships as a single static pure-Go binary (`mxtp`): the hub (`mxtp hub`) runs on
+Linux and macOS, and the client (`mxtp`) runs on Linux (`x86_64` and `arm64`) and macOS
+(Apple Silicon and Intel).
 
-- **Hub:** a web app, reached over your Tailscale network, that keeps everything in a git
-  repo of your own. Sign in once with your passkey to turn on background sync; every save
-  commits to git and reaches your machines automatically, while MCP secrets stay encrypted
-  in the hub keystore.
+- **Hub:** a web app, reached over your Tailscale network (or standalone passkey mode),
+  that keeps everything in a git repo of your own. Sign in once with your passkey to turn
+  on background sync; every save commits to git and reaches your machines automatically,
+  while MCP secrets stay encrypted in the hub keystore.
 - **mxtp:** a small service on each machine that applies signed updates to each
   agent's own config (Claude Code, Codex, OpenCode, Pi, Antigravity and others) and
   reports what it applied.
+- **Mixtape Desktop (`desktop/`):** a lightweight two-process Go desktop app (daemon +
+  WebView child) with system tray, native This machine tab, and self-updater.
 
 Two optional features, off until you turn them on in the hub's Settings:
 
@@ -26,16 +29,16 @@ Two optional features, off until you turn them on in the hub's Settings:
   them with a link or on your own domain.
 
 Mixtape is early software by one developer. It works day to day, but expect breaking
-changes between versions. The desktop tray app (`desktop/`) is a first slice: it builds
-from source on Linux and isn't packaged yet.
+changes between versions.
 
 ## You need
 
-- A Linux machine with systemd for the hub, usually on.
-- `git` and `curl` (and the Rust toolchain from [rustup](https://rustup.rs) only if you want
-  to build from source).
-- A [Tailscale](https://tailscale.com) account, with HTTPS certificates turned on (admin
-  console, DNS page). Passkeys only work over HTTPS.
+- A Linux or macOS machine for the hub, usually on.
+- `git` and `curl` (and [Go](https://go.dev/dl/) matching `go.mod` only if you want to
+  build from source).
+- A [Tailscale](https://tailscale.com) account with HTTPS certificates turned on (admin
+  console, DNS page), or any stable HTTPS reverse proxy / tunnel in standalone passkey
+  mode (`mxtp hub init`). Passkeys only work over HTTPS (or `localhost`).
 - A browser that can use passkeys.
 - Optional: a git remote for your knowledge repo, such as a private GitHub repo, as a
   backup. Machines fetch updates from the hub, so they need no git credentials.
@@ -50,11 +53,11 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/m
   | sh -s -- https://hub.example.ts.net:7443
 ```
 
-1. That downloads the latest GitHub release (`mixtape-hub` and all four `mxtp` client
-   builds, checked against `SHA256SUMS`), sets up a starter knowledge repo if you have
-   none, starts the user service, puts it on your tailnet, and prints a link to create
-   your passkey. Adding a remote to the knowledge repo, as the script shows, is
-   recommended as a backup.
+1. That downloads the latest GitHub release (`mxtp` and all four platform client builds,
+   checked against `SHA256SUMS`), sets up a starter knowledge repo if you have none,
+   starts the user service, puts it on your tailnet, and prints a link to create your
+   passkey. Adding a remote to the knowledge repo, as the script shows, is recommended as
+   a backup.
    From a clone, `deploy/install.sh https://hub.example.ts.net:7443` builds from source by
    default (or downloads when the checkout sits on the latest release tag); pass
    `--download` to install the latest release without compiling, or `--build` to always
@@ -69,9 +72,8 @@ The full documentation lives at [docs.mxtp.dev](https://docs.mxtp.dev/) (source 
 (mxtp.dev) is in `site/`.
 
 ```sh
-cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
-node docs/build.mjs --check
-deploy/test-install.sh   # the installer, in throwaway homes with stand-in system tools
+bash scripts/check.sh --fast    # gofmt, go vet, golangci-lint, nilaway, go test -race, desktop, docs
+bash scripts/check.sh --full    # adds deploy/test-install.sh on Linux
 ```
 
 ## Licence, security and issues

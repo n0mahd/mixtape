@@ -1,4 +1,4 @@
-# T3 Code Overlay (`crates/mixtape-client/src/t3_overlay/`)
+# T3 Code Overlay (`internal/overlay/`)
 
 The zero-fork T3 Code Overlay (`mxtp t3-overlay`) runs a loopback ML-DSA-44 signed custom-frontend proxy over T3 Code's live UI (`t3code://app` / `t3code-dev://app`, discovering upstream from `server-runtime.json` including local-interface IPs), injecting three closed Shadow-DOM roots (`/__mixtape__/overlay.js` + shared non-DOM `/__mixtape__/overlay-core.js`) backed by a strict Host/Origin/Bearer loopback API (`/__mixtape__/api/*`), sandboxed HMAC-grant board preview serving (`/__mixtape__/board-preview/{grant}/{file}`), and a shared `0600` `~/.local/state/mixtape-client/run/overlay-session.json` file.
 
@@ -15,9 +15,9 @@ The zero-fork T3 Code Overlay (`mxtp t3-overlay`) runs a loopback ML-DSA-44 sign
 - Click the top-left `MIXTAPE` Home button (or press `⌘⇧H` / `Ctrl+⇧H`) to open the main-pane Live Work Board stage; click the top-right docked Mixtape pill (or press `Alt+M`) to open the slide-over drawer, switch tabs, or open the Reel/Stripes settings popover.
 
 ## Real-target verification (mandatory gate)
-Unit/integration tests (`cargo test -p mixtape-client --test main t3_overlay board`) and standalone HTML mocks NEVER satisfy `$verify` for `t3_overlay/`. Follow `## Desktop & Overlay Visual Verification` in `../SKILL.md`:
+Unit/integration tests (`go test -race -count=1 ./internal/overlay/... ./internal/board/...`) and standalone HTML mocks NEVER satisfy `$verify` for `t3_overlay/`. Follow `## Desktop & Overlay Visual Verification` in `../SKILL.md`:
 
-1. Run `cargo test -p mixtape-client --test main t3_overlay board` (covers `t3_overlay.rs`, `board.rs` routes/grants/cache, and `board_ui.rs` zero-`innerHTML`/iframe-sandbox/Node VM UI suite), confirm `mxtp t3-overlay status --json` reports enabled/running, and open the real T3 Code desktop app (`t3code://app` origin).
+1. Run `go test -race -count=1 ./internal/overlay/... ./internal/board/...` (covers `t3_overlay.rs`, `board.rs` routes/grants/cache, and `board_ui.rs` zero-`innerHTML`/iframe-sandbox/Node VM UI suite), confirm `mxtp t3-overlay status --json` reports enabled/running, and open the real T3 Code desktop app (`t3code://app` origin).
 2. Confirm via T3 Code DevTools / CDP on `t3code://app`:
    - Zero console errors, zero CORS failures (including stripped-origin checks), zero CSP violations.
    - Real self-hosted webfont loading: `document.fonts.check('16px "Alfa Slab One"')` returns `true` (`Inter` and `IBM Plex Mono` are CSS fallback stacks only).

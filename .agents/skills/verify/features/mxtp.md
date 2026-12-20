@@ -18,7 +18,7 @@ the hub can't serve it and the update names one.
 - `GET /api/proposals`
 - `GET /machines`
 - Machine APIs in feature files: Board (`/api/board/*` in `board.md`), Cookies (`/api/cookies/*` in `cookies.md`), Dreaming (`/api/dream/*` in `memory.md`), Artifacts (`/api/artifacts/*` in `artifacts.md`).
-- CLI API (CLI token only, `crates/mixtape-web/src/admin_api.rs` & feature files):
+- CLI API (CLI token only, `internal/hubapi/admin_api.go` & feature files):
   `GET /api/admin/skills`, `POST /api/admin/skills/github`, `GET /api/admin/skills/outside`, `POST /api/admin/skills/import`,
   `POST /api/admin/skills/updates/check`, `POST /api/admin/skills/updates/apply`,
   `GET /api/admin/skills/{home}/{name}`, `PUT /api/admin/skills/{home}/{name}`,
@@ -180,13 +180,13 @@ Machines page after each run.
   the journey only checks `memory/hosts/laptop/` arrives in the pinned knowledge copy.
 - A dry run plans an existing copy as it stands, so it can't preview the files of a new
   update until a real run has checked that update out.
-- Kept edits and the read-only copies are covered by `crates/mixtape-client/tests/suite/`
+- Kept edits and the read-only copies are covered by `internal/client/`
   (`nothing_lost.rs`, `copies.rs`, `kept_before_update.rs`), not yet by a journey.
 - Release refusal paths (bad signature, rollback, tree mismatch, key rotation) are covered
-  by `crates/mixtape-client/tests/suite/run.rs`, not by a journey: they need a forged release.
+  by `internal/client/e2e_sync_test.go`, not by a journey: they need a forged release.
 - Self-update on macOS and a hub serving a real release build over the 64 MiB cap are not
   driven: the journey's builds are small programs that run the debug mxtp. Swap,
-  refusal, probe and rollback edges are in `crates/mixtape-client/tests/self_update.rs`.
+  refusal, probe and rollback edges are in `internal/client/proxy_update_dream_test.go`.
 - `adopt` roots (taking over links an older script made) aren't driven end to end.
 
 ## Gotchas

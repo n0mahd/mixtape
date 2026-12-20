@@ -29,7 +29,7 @@ export const HARNESSES = {
   kiro: { bin: "kiro-cli", marker: ".kiro" },
 };
 
-// The markers are `Layout::marker` in crates/mixtape-harness/src/lib.rs: mxtp treats a
+// The markers are `Layout.Marker` in internal/harness/layout.go: mxtp treats a
 // harness as set up for a login when that path exists.
 export function createMarkers(home) {
   for (const { marker } of Object.values(HARNESSES)) fs.mkdirSync(path.join(home, marker), { recursive: true });

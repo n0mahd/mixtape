@@ -29,7 +29,7 @@ On a paired machine: `mxtp ui` (or the launcher entry once installed).
 - `e2e/journeys/local/machine.spec.mjs`: laptop: This machine shows the agents, what's
   outside Mixtape, the last update and the next (plus the gate, reuse and cleanup); laptop:
   an update the hub has and the laptop hasn't applied is shown from its own commits.
-- `crates/mixtape-client/tests/suite/ui.rs`: the gate, CSRF checks, and `/off` switch POSTs through the router; `tests/suite/bring.rs` and `tests/suite/project_edit.rs` cover outbox/proposals and project skill editing.
+- `internal/client/ui/ui_test.go`: the gate, CSRF checks, and `/off` switch POSTs through the router; `tests/suite/bring.rs` and `tests/suite/project_edit.rs` cover outbox/proposals and project skill editing.
 
 ## Evidence
 `NN-local-mixtape-this-machine.png` and `NN-local-mixtape-the-next-update-before-it-is-applied.png`

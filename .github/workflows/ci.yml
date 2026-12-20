@@ -2,9 +2,8 @@
 # GitHub Actions runner and artifact storage usage (0.5 GB account quota).
 # Runs what AGENTS.md asks for before a merge, on the platforms Mixtape runs on:
 # x86_64 and arm64 Linux (hub and mxtp) and Apple Silicon macOS (mxtp), plus the
-# end-to-end journeys in two shards. The toolchain comes from rust-toolchain.toml;
-# actions are pinned by commit. The slower levels (phone width, perf, real VMs)
-# run in nightly.yml.
+# end-to-end journeys in two shards. Actions are pinned by commit. The slower
+# levels (phone width, perf, real VMs) run in nightly.yml.
 name: ci
 
 on:
@@ -24,25 +23,19 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    env:
-      CARGO_TERM_COLOR: always
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
+        with:
+          go-version-file: go.mod
+          cache: true
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: matrix.os == 'ubuntu-24.04'
         with:
           node-version: 24
-      - name: Toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: check-${{ matrix.os }}
-      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
-        with:
-          tool: nextest
       # Hub-run MCP servers run in a bubblewrap sandbox, and their tests start real ones.
       # Ubuntu's AppArmor stops unprivileged user namespaces unless this is turned off.
       - name: Bubblewrap
@@ -51,41 +44,33 @@ jobs:
           sudo apt-get install -y --no-install-recommends bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --version
-      - name: Format
+      - name: Format and vet
         if: matrix.os == 'ubuntu-24.04'
-        run: cargo fmt --all --check
-      - name: Desktop lockfile
-        if: matrix.os == 'ubuntu-24.04'
-        run: cargo metadata --locked --manifest-path desktop/Cargo.toml --format-version 1 > /dev/null
-      - name: Lint
-        if: matrix.os == 'ubuntu-24.04'
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Test
-        if: runner.os == 'Linux'
-        run: cargo nextest run --workspace --locked
-      - name: Doc tests
-        if: matrix.os == 'ubuntu-24.04'
-        run: cargo test --doc --workspace --locked
+        run: |
+          unformatted="$(gofmt -l cmd internal desktop)"
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted" >&2
+            exit 1
+          fi
+          go vet ./...
+          (cd desktop && go vet ./...)
+      - name: Test (root and desktop)
+        run: |
+          go test -race -count=1 ./...
+          (cd desktop && go test -race -count=1 ./...)
       - name: Hub installer
         if: runner.os == 'Linux'
-        run: deploy/test-install.sh
-      # A Mac runs mxtp only: its crates, on APFS (case-insensitive), under bash 3.2.
-      - name: Test (macOS crates)
-        if: runner.os == 'macOS'
-        run: cargo nextest run --locked -p mixtape-core -p mixtape-harness -p mixtape-git -p mixtape-verify -p mixtape-fs -p mixtape-client -p mixtape-cli
+        run: bash deploy/test-install.sh
       - name: macOS checks
         if: runner.os == 'macOS'
         env:
-          MIXTAPE_SKIP_CRATE_TESTS: "1"
+          MIXTAPE_SKIP_GO_TESTS: "1"
         run: bash e2e/vm/macos-apfs.sh
 
   e2e:
-    # The journeys at desktop width, split two ways. Builds binaries inline (no
+    # The journeys at desktop width, split two ways. Builds mxtp inline (no
     # cross-job artifact upload) and uploads no Playwright reports, keeping
-    # GitHub Actions artifact storage at zero. Pixel baselines are recorded on
-    # the owner's machine and fonts differ here, so screenshot and text
-    # baselines are left to the full local run (--ignore-snapshots); every other
-    # assertion runs.
+    # GitHub Actions artifact storage at zero.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -93,25 +78,26 @@ jobs:
       matrix:
         shard: [1, 2]
     env:
-      CARGO_TERM_COLOR: always
       MIXTAPE_SKIP_BUILD: "1"
       MIXTAPE_VERIFY_WORKERS: 2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
+        with:
+          go-version-file: go.mod
+          cache: true
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: e2e/package-lock.json
-      - name: Toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: e2e
-      - name: Build E2E binaries
-        run: cargo build --locked -p mixtape-cli -p mixtape-hub
+      - name: Build E2E binary
+        run: |
+          mkdir -p target/debug
+          CGO_ENABLED=0 go build -trimpath -o target/debug/mxtp ./cmd/mxtp
+          ln -sf mxtp target/debug/mixtape-hub
       - name: Bubblewrap
         run: |
           sudo apt-get install -y --no-install-recommends bubblewrap
@@ -147,16 +133,3 @@ jobs:
           node-version: 24
       - name: Check docs site
         run: node docs/build.mjs --check
-
-  deny:
-    # Advisories, licences, duplicate versions and sources, as deny.toml sets them.
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2.1.2
-        with:
-          command: check
-          arguments: --all-features --locked

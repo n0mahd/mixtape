@@ -39,8 +39,8 @@ Preconditions:
 
 ## Journeys
 - `e2e/journeys/board.spec.mjs` — populated `/board`, stacked deck, sandboxed `html_render` iframe + Lightbox, inline reply action queueing, `Merged — awaiting deploy` vs `Done (recent)`, Calm state, `/` Needs-you banner, zero-`innerHTML` check, live `/ui/events` SSE in-place patching, and 5 real Light/Dark Desktop/Phone PNGs (`overview-banner-desktop-light.png` + 4 `board-*.png`).
-- `crates/mixtape-web/tests/suite/board.rs` & `crates/mixtape-web/src/passkey_only_tests.rs` — Hub store caps, `REV-135b` server-clock `finished_at`, unpair purge, `PasskeyOnly` fail-closed guards.
-- `crates/mixtape-client/tests/suite/board.rs` & `board_ui.rs` — T3 SQLite collector, allowlisted `t3` runner, T3 Overlay board/preview-grant routes, and Home Tab UI suite.
+- `internal/hubapi/` & `internal/web/` — Hub store caps, `REV-135b` server-clock `finished_at`, unpair purge, `PasskeyOnly` fail-closed guards.
+- `internal/board/board_test.go` & `board_ui.rs` — T3 SQLite collector, allowlisted `t3` runner, T3 Overlay board/preview-grant routes, and Home Tab UI suite.
 - `ios/MixtapeTests/BoardTabTests.swift` — iOS default `.board` tab & `/board/preview/*` security policy.
 
 ## Gotchas

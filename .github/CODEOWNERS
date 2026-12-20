@@ -1,13 +1,15 @@
 # Gate and high-risk paths owned by the maintainer.
 /.github/ @n0mahd
 /scripts/check.sh @n0mahd
+/scripts/check-go.sh @n0mahd
 /REVIEW.md @n0mahd
 /.githooks/ @n0mahd
 /.claude/settings.json @n0mahd
-/Cargo.toml @n0mahd
-/deny.toml @n0mahd
-/crates/mixtape-core/tests/suite/ @n0mahd
-/crates/mixtape-gateway/tests/suite/expose_sites.rs @n0mahd
-/crates/mixtape-web/tests/suite/feature_map.rs @n0mahd
-/crates/mixtape-web/src/auth.rs @n0mahd
-/crates/mixtape-verify/ @n0mahd
+/.golangci.yml @n0mahd
+/go.mod @n0mahd
+/desktop/go.mod @n0mahd
+/internal/core/ @n0mahd
+/internal/crypto/ @n0mahd
+/internal/webauth/ @n0mahd
+/internal/gateway/ @n0mahd
+/internal/keystore/ @n0mahd

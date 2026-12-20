@@ -324,7 +324,7 @@ test("Live Work Board: calm state, multi-machine sync, sandboxed preview & light
 
   // Verify board.js uses zero innerHTML reads or writes.
   const boardJsSource = fs.readFileSync(
-    path.join(REPO_ROOT, "crates/mixtape-web/static/board.js"),
+    path.join(REPO_ROOT, "internal/webviews/static/board.js"),
     "utf8",
   );
   expect(boardJsSource).not.toContain("innerHTML");

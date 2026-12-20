@@ -1,7 +1,7 @@
 // A hub that can't wall off its servers runs none (decision "Hub-run servers run walled
 // off"). This hub finds no bubblewrap, so a hub server in a signed
 // update is never started, and the MCP page marks it "Not started" (an agent's call gets
-// the same words: crates/mixtape-gateway/tests/sandbox.rs). Also the MCP page's Outside
+// the same words: internal/gateway/sandbox_test.go). Also the MCP page's Outside
 // Mixtape notes, in their short form.
 // Screenshots at 1280 and 390 wide, light and dark.
 

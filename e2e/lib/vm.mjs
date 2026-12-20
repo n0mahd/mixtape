@@ -33,8 +33,8 @@ export const GUEST_HOME = `/home/${USER}`;
 const DISTROS = ["ubuntu", "debian", "arch"];
 export const golden = (distro) => path.join(CACHE, `${distro}.golden.qcow2`);
 
-/** The static mxtp the guests run: any glibc, or none, can start it. */
-const MUSL_MIXTAPED = path.join(REPO, "target/x86_64-unknown-linux-musl/release/mxtp");
+/** The static pure-Go mxtp the guests run: any glibc, or none, can start it. */
+const STATIC_MXTP = path.join(REPO, "target/vm/mxtp-linux-x86_64");
 
 const onPath = (cmd, dirs = process.env.PATH.split(":")) =>
   dirs
@@ -81,8 +81,8 @@ function checkVmEnv(distros = DISTROS) {
 }
 
 /**
- * Global setup for the VM config: the hub and debug mxtp as usual, then a static musl
- * mxtp for the guests (cargo zigbuild when installed, else cargo with musl-tools).
+ * Global setup for the VM config: the hub/client mxtp as usual, then a static
+ * linux/amd64 mxtp for the guests built in pure Go (`CGO_ENABLED=0`).
  * `MIXTAPE_VM_MIXTAPED` names a prebuilt one instead.
  */
 export function buildForVms() {
@@ -90,20 +90,22 @@ export function buildForVms() {
   if (!env.ok) throw new Error(env.message);
   buildBinaries();
   if (process.env.MIXTAPE_VM_MIXTAPED) return;
-  const args = ["--release", "-q", "-p", "mixtape-client", "--target", "x86_64-unknown-linux-musl"];
-  const zig = onPath("cargo-zigbuild");
+  fs.mkdirSync(path.dirname(STATIC_MXTP), { recursive: true });
   try {
-    execFileSync("cargo", zig ? ["zigbuild", ...args] : ["build", ...args], { cwd: REPO, stdio: "inherit" });
+    execFileSync("go", ["build", "-trimpath", "-ldflags=-s -w", "-o", STATIC_MXTP, "./cmd/mxtp"], {
+      cwd: REPO,
+      env: { ...process.env, CGO_ENABLED: "0", GOOS: "linux", GOARCH: "amd64" },
+      stdio: "inherit",
+    });
   } catch {
     throw new Error(
-      "Couldn't build the static mxtp the VMs run. Install the target (rustup target add x86_64-unknown-linux-musl) " +
-        "and either musl-tools (Debian/Ubuntu) or cargo-zigbuild with zig, or set MIXTAPE_VM_MIXTAPED to a static build.",
+      "Couldn't build the static linux/amd64 mxtp the VMs run. Ensure Go is installed, or set MIXTAPE_VM_MIXTAPED to a static build.",
     );
   }
 }
 
 /** The mxtp build the guests get. */
-const guestMixtaped = () => process.env.MIXTAPE_VM_MIXTAPED ?? MUSL_MIXTAPED;
+const guestMixtaped = () => process.env.MIXTAPE_VM_MIXTAPED ?? STATIC_MXTP;
 
 /**
  * Puts the guests' mxtp where the hub hands builds out (in place of the debug build

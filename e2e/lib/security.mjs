@@ -246,7 +246,7 @@ export async function restartHubWithClock(world, { keepClock = false } = {}) {
   world.clockFile = path.join(world.root, "clock-offset");
   if (!keepClock || !fs.existsSync(world.clockFile)) fs.writeFileSync(world.clockFile, "0");
   const log = fs.openSync(world.hubLog, "a");
-  const hub = spawn(path.join(BIN, "mixtape-hub"), [], {
+  const hub = spawn(path.join(BIN, "mxtp"), ["hub"], {
     env: sandboxEnv(world.home, { MIXTAPE_HUB_CONFIG: world.config, RUST_LOG: "info", LD_PRELOAD: shim, MIXTAPE_CLOCK_FILE: world.clockFile }),
     stdio: ["ignore", log, log],
   });
@@ -261,9 +261,9 @@ export async function restartHubWithClock(world, { keepClock = false } = {}) {
   }
 }
 
-/** `mixtape-hub <args>` on the hub machine, on the same test clock as the hub. */
+/** `mxtp hub <args>` on the hub machine, on the same test clock as the hub. */
 export function hubCliWithClock(world, ...args) {
-  return execFileSync(path.join(BIN, "mixtape-hub"), args, {
+  return execFileSync(path.join(BIN, "mxtp"), ["hub", ...args], {
     env: sandboxEnv(world.home, { MIXTAPE_HUB_CONFIG: world.config, LD_PRELOAD: buildShim(), MIXTAPE_CLOCK_FILE: world.clockFile }),
     encoding: "utf8",
   });

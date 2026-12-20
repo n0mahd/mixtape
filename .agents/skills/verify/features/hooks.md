@@ -96,7 +96,7 @@ Preconditions:
 - Hooks and Memory sections fold on their own and stay folded (sessionStorage)
 - a hand-made agent hook shows outside Mixtape
 - signed out, a Mixtape hook has no Delete hook
-- New hook (Preview, a key refused, Create) and Edit hook keeping the script's file name (stale edits, project scope 404 and signed-out/CSRF refusals are HTTP-tested in `crates/mixtape-web/tests/suite/hooks_subagents.rs`)
+- New hook (Preview, a key refused, Create) and Edit hook keeping the script's file name (stale edits, project scope 404 and signed-out/CSRF refusals are HTTP-tested in `internal/web/hooks_subagents_handlers.go`)
 - Delete hook in its drawer removes it from Mixtape in one commit (synced automatically under Live background sync, decision 0108)
 
 `e2e/journeys/catalog/hooks-outside-import.spec.mjs`:
@@ -104,7 +104,7 @@ Preconditions:
 
 `e2e/journeys/catalog/hook-scripts.spec.mjs`:
 - a hook brought in before is skipped by mxtp where its script is missing ("hook legacy skipped here: … is not on this machine"), and repaired from Home with **Import** (its script); background sync sends the repair with no tap and the paired machine then runs it
-- bringing in a hook that calls a script carries it, background sync sends it with no tap (decision 0108), and a paired machine without the script runs the hook (`[data-carries]` / `[data-outside]` on manual Check before sending are unit-tested in `crates/mixtape-web/src/distribute/tests/send.rs`)
+- bringing in a hook that calls a script carries it, background sync sends it with no tap (decision 0108), and a paired machine without the script runs the hook (`[data-carries]` / `[data-outside]` on manual Check before sending are unit-tested in `internal/hubapi/`)
 
 `e2e/journeys/day-in-the-life/hooks-and-machines-day.spec.mjs` (two paired machines with
 Claude Code, Codex and Gemini CLI):
@@ -129,7 +129,7 @@ that commit (sent), the flash "Removed from Mixtape…" and "0 in Mixtape".
 - **This machine only** from Home, the refused shapes (a missing file, a folder, a link,
   outside the home, unclear commands, other paths, a secret in the script, key files, files
   beside it) and limits holding no paired machine are driven in
-  `crates/mixtape-web/tests/suite/hook_scripts.rs`, not in a browser journey.
+  `internal/store/hook_files.go`, not in a browser journey.
 - Project hooks (`.agents/hooks`) and the "Script missing" flag aren't driven (no seeded
   broken hook). **Import** and **Import all** are driven in
   `import.md`.
