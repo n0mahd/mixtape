@@ -258,4 +258,25 @@ func TestMCPHTMLCompressesWhileRemoteMCPNeverCompresses(t *testing.T) {
 	if ce := respSSE.Header.Get("Content-Encoding"); ce != "" {
 		t.Fatalf("GET /mcp text/event-stream must never compress, got %q", ce)
 	}
+
+	// 5. Remote MCP GET /mcp with Mcp-Session-Id and Accept: */* MUST NEVER compress.
+	reqSess, err := http.NewRequestWithContext(context.Background(), http.MethodGet, env.origin+"/mcp", http.NoBody)
+	if err != nil {
+		t.Fatalf("NewRequest session /mcp: %v", err)
+	}
+	reqSess.Header.Set("Cookie", env.cookie)
+	reqSess.Header.Set("Mcp-Session-Id", "session-abc-123")
+	reqSess.Header.Set("Accept", "*/*")
+	reqSess.Header.Set("Accept-Encoding", "gzip")
+	reqSess.Header.Set("Sec-Fetch-Site", "same-origin")
+	respSess, err := rawClient.Do(reqSess)
+	if err != nil {
+		t.Fatalf("GET /mcp with Mcp-Session-Id: %v", err)
+	}
+	if cErr := respSess.Body.Close(); cErr != nil {
+		t.Fatalf("close session /mcp body: %v", cErr)
+	}
+	if ce := respSess.Header.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("GET /mcp with Mcp-Session-Id and Accept: */* must never compress, got %q", ce)
+	}
 }

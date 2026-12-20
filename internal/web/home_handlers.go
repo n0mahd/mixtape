@@ -546,7 +546,6 @@ func (s *Server) unsentChangeCount() int {
 	}
 	key := unsentCountKey{
 		generation: gen,
-		hasLatest:  true,
 		latestNum:  latest.Number,
 		repoFP:     store.RepoMetaFingerprint(roots),
 	}

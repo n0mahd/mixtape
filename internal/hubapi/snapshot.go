@@ -199,6 +199,7 @@ type Slices struct {
 
 	watchOnce       sync.Once
 	watchStop       context.CancelFunc
+	watchWake       chan struct{}
 	watchMu         sync.Mutex
 	activeInterval  time.Duration
 	idleInterval    time.Duration
@@ -213,6 +214,7 @@ func NewSlices() *Slices {
 		Projects:       NewSlot[[]catalog.ProjectView](),
 		Machine:        NewSlot[*MachineFacts](),
 		Full:           NewSlot[*Snapshot](),
+		watchWake:      make(chan struct{}, 1),
 		activeInterval: SnapshotWatchInterval,
 		idleInterval:   SnapshotWatchIdleInterval,
 	}
@@ -263,14 +265,28 @@ func (sl *Slices) Invalidate() uint64 {
 	return sl.Generation.Add(1)
 }
 
+// WakeWatch nudges the background watcher to poll and re-evaluate its interval
+// immediately (e.g. when the first /ui/events subscriber connects while idle).
+func (sl *Slices) WakeWatch() {
+	if sl == nil || sl.watchWake == nil {
+		return
+	}
+	select {
+	case sl.watchWake <- struct{}{}:
+	default:
+	}
+}
+
 // Watch starts the background store fingerprint poller once. Calling StopWatch
 // terminates it cleanly. When a subscriber-count callback is wired and reports
-// zero connected /ui/events clients, Watch backs off to the idle interval.
+// zero connected /ui/events clients, Watch backs off to the idle interval and
+// wakes immediately when WakeWatch is called.
 func (sl *Slices) Watch(sources store.Sources, extra []string) {
 	sl.watchOnce.Do(func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		sl.watchStop = cancel
 		extraCopy := append([]string(nil), extra...)
+		wake := sl.watchWake
 		go func() {
 			var (
 				last    uint64
@@ -290,6 +306,13 @@ func (sl *Slices) Watch(sources store.Sources, extra []string) {
 				case <-ctx.Done():
 					return
 				case <-timer.C:
+				case <-wake:
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
 				}
 			}
 		}()

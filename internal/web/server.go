@@ -61,7 +61,6 @@ type Server struct {
 
 type unsentCountKey struct {
 	generation uint64
-	hasLatest  bool
 	latestNum  uint64
 	repoFP     uint64
 }

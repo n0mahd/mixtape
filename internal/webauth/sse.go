@@ -151,11 +151,12 @@ type SSEHub[E any] struct {
 	pool     *SSESlotPool
 	stopping atomic.Bool
 
-	mu      sync.RWMutex
-	nextID  uint64
-	subs    map[uint64]*SSESub[E]
-	stopped chan struct{}
-	stopMu  sync.Once
+	mu         sync.RWMutex
+	nextID     uint64
+	subs       map[uint64]*SSESub[E]
+	onFirstSub func()
+	stopped    chan struct{}
+	stopMu     sync.Once
 }
 
 // NewSSEHub creates an SSEHub with per-subscriber buffer capacity bufCap and
@@ -221,6 +222,14 @@ func (h *SSEHub[E]) SubscriberCount() int {
 	return len(h.subs)
 }
 
+// SetOnFirstSubscriber registers a callback invoked outside the hub lock
+// whenever active subscriber count transitions from 0 to 1.
+func (h *SSEHub[E]) SetOnFirstSubscriber(fn func()) {
+	h.mu.Lock()
+	h.onFirstSub = fn
+	h.mu.Unlock()
+}
+
 // Subscribe registers a new bounded subscriber, returning (nil, false) if the
 // hub is already stopping.
 func (h *SSEHub[E]) Subscribe() (*SSESub[E], bool) {
@@ -228,10 +237,11 @@ func (h *SSEHub[E]) Subscribe() (*SSESub[E], bool) {
 		return nil, false
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.stopping.Load() {
+		h.mu.Unlock()
 		return nil, false
 	}
+	wasEmpty := len(h.subs) == 0
 	h.nextID++
 	id := h.nextID
 	sub := &SSESub[E]{
@@ -242,6 +252,11 @@ func (h *SSEHub[E]) Subscribe() (*SSESub[E], bool) {
 		stopped: h.stopped,
 	}
 	h.subs[id] = sub
+	onFirst := h.onFirstSub
+	h.mu.Unlock()
+	if wasEmpty && onFirst != nil {
+		onFirst()
+	}
 	return sub, true
 }
 

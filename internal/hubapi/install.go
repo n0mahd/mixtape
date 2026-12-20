@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/webauth"
 )
 
@@ -37,7 +38,10 @@ var (
 )
 
 func cachedSHA256(path string) (string, bool) {
-	info, err := os.Stat(path)
+	if err := safefs.CheckNoSymlinksAlong(path); err != nil {
+		return "", false
+	}
+	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
 		return "", false
 	}
@@ -120,12 +124,7 @@ func (s *State) HandleInstallBinary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := filepath.Join(s.Writer.StateDir, "dist", name)
-	info, err := os.Stat(p) // #nosec G703 -- name is strictly allowlisted via isAllowedInstallBinary under owner stateDir/dist
-	if err != nil || !info.Mode().IsRegular() {
-		writePlain(w, http.StatusNotFound, "This hub doesn't have that mxtp build.\n")
-		return
-	}
-	f, err := os.Open(filepath.Clean(p)) // #nosec G304,G703 -- name is strictly allowlisted via isAllowedInstallBinary under owner stateDir/dist
+	f, err := openRegularNoFollow(p)
 	if err != nil {
 		writePlain(w, http.StatusNotFound, "This hub doesn't have that mxtp build.\n")
 		return

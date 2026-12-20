@@ -19,8 +19,10 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/git"
+	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webauth"
+	"golang.org/x/sys/unix"
 )
 
 // ClientTargets lists the supported mxtp release binary target triples.
@@ -79,6 +81,7 @@ type ReleaseStore struct {
 
 	mu          sync.Mutex
 	cacheValid  bool
+	cacheGen    uint64
 	dirMtime    time.Time
 	dirSize     int64
 	numbers     []uint64
@@ -108,6 +111,7 @@ func (s *ReleaseStore) syncCacheLocked() bool {
 	info, err := os.Stat(s.dir)
 	if err != nil {
 		s.cacheValid = false
+		s.cacheGen++
 		s.numbers = nil
 		s.byNumber = nil
 		s.latest = nil
@@ -124,6 +128,7 @@ func (s *ReleaseStore) syncCacheLocked() bool {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		s.cacheValid = false
+		s.cacheGen++
 		s.numbers = nil
 		s.byNumber = nil
 		s.latest = nil
@@ -153,6 +158,7 @@ func (s *ReleaseStore) syncCacheLocked() bool {
 		}
 	}
 	s.cacheValid = true
+	s.cacheGen++
 	s.dirMtime = mt
 	s.dirSize = sz
 	s.numbers = nums
@@ -167,6 +173,7 @@ func (s *ReleaseStore) syncCacheLocked() bool {
 func (s *ReleaseStore) invalidateCache() {
 	s.mu.Lock()
 	s.cacheValid = false
+	s.cacheGen++
 	s.latest = nil
 	s.latestSet = false
 	s.latestOwner = nil
@@ -230,9 +237,8 @@ func (s *ReleaseStore) Get(number uint64) (*mcrypto.SignedRelease, bool) {
 			return cached, true
 		}
 	}
-	dirMtime := s.dirMtime
-	dirSize := s.dirSize
 	valid := s.cacheValid
+	gen := s.cacheGen
 	s.mu.Unlock()
 
 	data, err := os.ReadFile(s.path(number))
@@ -245,7 +251,7 @@ func (s *ReleaseStore) Get(number uint64) (*mcrypto.SignedRelease, bool) {
 	}
 	res := &rel
 	s.mu.Lock()
-	if valid && s.cacheValid && s.dirMtime.Equal(dirMtime) && s.dirSize == dirSize {
+	if valid && s.cacheValid && s.cacheGen == gen {
 		if s.byNumber == nil {
 			s.byNumber = map[uint64]*mcrypto.SignedRelease{}
 		}
@@ -277,14 +283,13 @@ func (s *ReleaseStore) Latest() *mcrypto.SignedRelease {
 		s.mu.Unlock()
 		return res
 	}
-	dirMtime := s.dirMtime
-	dirSize := s.dirSize
 	valid := s.cacheValid
+	gen := s.cacheGen
 	s.mu.Unlock()
 
 	res := s.newest(func(_ *mcrypto.SignedRelease) bool { return true })
 	s.mu.Lock()
-	if valid && s.cacheValid && s.dirMtime.Equal(dirMtime) && s.dirSize == dirSize {
+	if valid && s.cacheValid && s.cacheGen == gen {
 		s.latest = res
 		s.latestSet = true
 	}
@@ -300,14 +305,13 @@ func (s *ReleaseStore) LatestOwner() *mcrypto.SignedRelease {
 		s.mu.Unlock()
 		return res
 	}
-	dirMtime := s.dirMtime
-	dirSize := s.dirSize
 	valid := s.cacheValid
+	gen := s.cacheGen
 	s.mu.Unlock()
 
 	res := s.newest(func(r *mcrypto.SignedRelease) bool { return r.Signature != nil })
 	s.mu.Lock()
-	if valid && s.cacheValid && s.dirMtime.Equal(dirMtime) && s.dirSize == dirSize {
+	if valid && s.cacheValid && s.cacheGen == gen {
 		s.latestOwner = res
 		s.ownerSet = true
 	}
@@ -585,14 +589,48 @@ func BuildManifestFrom(
 	}, skipped, nil
 }
 
-// DistBuildPath returns the path to `mxtp-<target>` inside distDir if it is a regular file.
+// DistBuildPath returns the path to `mxtp-<target>` inside distDir if it is a
+// regular file with no symlink ancestors or terminal symlink.
 func DistBuildPath(distDir, target string) (string, bool) {
 	p := filepath.Join(distDir, "mxtp-"+target)
-	info, err := os.Stat(p)
+	if err := safefs.CheckNoSymlinksAlong(p); err != nil {
+		return "", false
+	}
+	info, err := os.Lstat(p)
 	if err != nil || !info.Mode().IsRegular() {
 		return "", false
 	}
 	return p, true
+}
+
+func openRegularNoFollow(path string) (*os.File, error) {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	root, err := safefs.OpenRootNoSymlinkAncestors(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { ignoreErr(root.Close()) }()
+	linfo, err := root.Lstat(base)
+	if err != nil {
+		return nil, err
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file: %s", base)
+	}
+	f, err := root.OpenFile(base, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil || !finfo.Mode().IsRegular() {
+		ignoreErr(f.Close())
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("not a regular file: %s", base)
+	}
+	return f, nil
 }
 
 // ClientBuilds returns the SHA-256 digest of every `mxtp-<target>` binary
@@ -612,11 +650,7 @@ func ClientBuilds(distDir string) map[string]mcrypto.ClientBuild {
 }
 
 func sha256FileHex(path string) (string, error) {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return "", fmt.Errorf("not a regular file: %w", err)
-	}
-	f, err := os.Open(filepath.Clean(path)) // #nosec G304 -- allowlisted mxtp-<os>-<arch> build under owner stateDir/dist
+	f, err := openRegularNoFollow(path)
 	if err != nil {
 		return "", err
 	}

@@ -427,6 +427,7 @@ func NewState(sources store.Sources, hubName string, others []string, writer *Wr
 	})
 	slices := NewSlices()
 	slices.SetSubscriberCount(uiEvents.SubscriberCount)
+	uiEvents.SetOnFirstSubscriber(slices.WakeWatch)
 	return &State{
 		Sources:       sources,
 		HubName:       hubName,

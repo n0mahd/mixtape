@@ -1,11 +1,16 @@
 package hubapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -211,9 +216,199 @@ func TestSlicesWatchAdaptiveIdleBackoff(t *testing.T) {
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		if sl.Generation.Load() > genBefore {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sl.Generation.Load() <= genBefore {
+		t.Fatalf("expected active Watch to invalidate generation on outside edit (stayed at %d)", genBefore)
+	}
+
+	// Verify WakeWatch wakes an idle watcher promptly on 0 -> 1 subscriber transition.
+	slIdle := NewSlices()
+	var idleSubs atomic.Int32
+	slIdle.SetSubscriberCount(func() int { return int(idleSubs.Load()) })
+	slIdle.SetWatchIntervals(15*time.Millisecond, 5*time.Second)
+	slIdle.Watch(sources, nil)
+	defer slIdle.StopWatch()
+
+	time.Sleep(30 * time.Millisecond)
+	genIdle := slIdle.Generation.Load()
+	if err := os.WriteFile(filepath.Join(knowledge, "note.md"), []byte("v3-wake-test"), 0o600); err != nil {
+		t.Fatalf("update note.md for wake test: %v", err)
+	}
+	idleSubs.Store(1)
+	slIdle.WakeWatch()
+
+	wakeDeadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(wakeDeadline) {
+		if slIdle.Generation.Load() > genIdle {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("expected active Watch to invalidate generation on outside edit (stayed at %d)", genBefore)
+	t.Fatalf("expected WakeWatch to wake idle watcher promptly (stayed at %d)", genIdle)
+}
+
+func TestDistBuildSymlinksRefused(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+	distDir := filepath.Join(th.state.Writer.StateDir, "dist")
+	if err := os.MkdirAll(distDir, 0o700); err != nil {
+		t.Fatalf("mkdir dist: %v", err)
+	}
+
+	outsideSecret := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("TOP-SECRET-OUTSIDE-FILE"), 0o600); err != nil {
+		t.Fatalf("write outside secret: %v", err)
+	}
+
+	binPath := filepath.Join(distDir, "mxtp-linux-x86_64")
+	if err := os.Symlink(outsideSecret, binPath); err != nil {
+		t.Fatalf("symlink build: %v", err)
+	}
+
+	if p, ok := DistBuildPath(distDir, "linux-x86_64"); ok {
+		t.Fatalf("DistBuildPath followed symlink: got %q", p)
+	}
+	if sum, ok := cachedSHA256(binPath); ok {
+		t.Fatalf("cachedSHA256 followed symlink: got %q", sum)
+	}
+	if sum, err := sha256FileHex(binPath); err == nil {
+		t.Fatalf("sha256FileHex followed symlink: got %q", sum)
+	}
+	if builds := ClientBuilds(distDir); len(builds) != 0 {
+		t.Fatalf("ClientBuilds included symlinked build: %+v", builds)
+	}
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/install/mxtp-linux-x86_64", http.NoBody)
+	req.SetPathValue("name", "mxtp-linux-x86_64")
+	rec := httptest.NewRecorder()
+	th.state.HandleInstallBinary(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("HandleInstallBinary status = %d, want 404", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "TOP-SECRET") {
+		t.Fatalf("HandleInstallBinary leaked symlink target content")
+	}
+
+	// Regular file gets cached, then replaced with a symlink -> must immediately refuse.
+	if err := os.Remove(binPath); err != nil {
+		t.Fatalf("remove symlink: %v", err)
+	}
+	if err := os.WriteFile(binPath, []byte("legit-binary"), 0o600); err != nil {
+		t.Fatalf("write legit binary: %v", err)
+	}
+	if _, ok := ClientBuilds(distDir)["linux-x86_64"]; !ok {
+		t.Fatal("expected regular binary to appear in ClientBuilds")
+	}
+	if err := os.Remove(binPath); err != nil {
+		t.Fatalf("remove legit binary: %v", err)
+	}
+	if err := os.Symlink(outsideSecret, binPath); err != nil {
+		t.Fatalf("re-symlink build: %v", err)
+	}
+	if _, ok := ClientBuilds(distDir)["linux-x86_64"]; ok {
+		t.Fatal("expected replaced symlink to be refused even after prior cache hit")
+	}
+	rec2 := httptest.NewRecorder()
+	th.state.HandleInstallBinary(rec2, req)
+	if rec2.Code != http.StatusNotFound {
+		t.Fatalf("HandleInstallBinary after symlink swap status = %d, want 404", rec2.Code)
+	}
+}
+
+func TestReleaseStoreConcurrentSaveAndReadsNoABAStaleness(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+	rs := th.state.Writer.Releases
+
+	const total = 8
+	verified := make([]*mcrypto.VerifiedRelease, 0, total)
+	for num := uint64(1); num <= total; num++ {
+		manifest, _, err := BuildManifest(th.state.Sources, th.state.Writer.Repo, num, testOrigin, th.state.Writer.Signer.OwnerKeys(), nowUnix())
+		if err != nil {
+			t.Fatalf("BuildManifest(%d): %v", num, err)
+		}
+		raw, err := json.Marshal(manifest)
+		if err != nil {
+			t.Fatalf("json.Marshal(%d): %v", num, err)
+		}
+		digest := sha256.Sum256(raw)
+		assertCred, err := th.passkey.AssertChallenge(digest[:])
+		if err != nil {
+			t.Fatalf("AssertChallenge(%d): %v", num, err)
+		}
+		signed := mcrypto.SignedRelease{
+			Number:   num,
+			Manifest: mcrypto.EncodeBase64URL(raw),
+			Signature: &mcrypto.Assertion{
+				CredentialID:      assertCred.ID,
+				AuthenticatorData: assertCred.Response.AuthenticatorData,
+				ClientDataJSON:    assertCred.Response.ClientDataJSON,
+				Signature:         assertCred.Response.Signature,
+			},
+		}
+		v, err := mcrypto.VerifyRelease(signed, th.state.Writer.Signer.OwnerKeys(), testOrigin, th.state.Writer.RPID())
+		if err != nil {
+			t.Fatalf("VerifyRelease(%d): %v", num, err)
+		}
+		verified = append(verified, v)
+	}
+
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	for range 6 {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if rel := rs.Latest(); rel != nil {
+						_, _ = rs.Get(rel.Number)
+					}
+					_ = rs.LatestOwner()
+					_ = rs.Numbers()
+				}
+			}
+		}()
+	}
+
+	for _, v := range verified {
+		if err := rs.Save(v); err != nil {
+			close(stop)
+			readers.Wait()
+			t.Fatalf("Save(%d): %v", v.Signed().Number, err)
+		}
+	}
+	close(stop)
+	readers.Wait()
+
+	if latest := rs.Latest(); latest == nil || latest.Number != total {
+		t.Fatalf("final Latest() = %+v, want %d", latest, total)
+	}
+	if owner := rs.LatestOwner(); owner == nil || owner.Number != total {
+		t.Fatalf("final LatestOwner() = %+v, want %d", owner, total)
+	}
+	if nums := rs.Numbers(); len(nums) != total || nums[len(nums)-1] != total {
+		t.Fatalf("final Numbers() = %v, want 1..%d", nums, total)
+	}
+	if got, ok := rs.Get(total); !ok || got == nil || got.Number != total {
+		t.Fatalf("final Get(%d) = (%v, %+v)", total, ok, got)
+	}
+
+	// Verify invalidateCache + rescan strictly advances cacheGen even when dir mtime/size are unchanged.
+	rs.mu.Lock()
+	genBefore := rs.cacheGen
+	rs.mu.Unlock()
+	rs.invalidateCache()
+	rs.mu.Lock()
+	genAfterInv := rs.cacheGen
+	_ = rs.syncCacheLocked()
+	genAfterSync := rs.cacheGen
+	rs.mu.Unlock()
+	if genAfterInv <= genBefore || genAfterSync <= genAfterInv {
+		t.Fatalf("expected cacheGen to advance on invalidate and rescan: before=%d inv=%d sync=%d", genBefore, genAfterInv, genAfterSync)
+	}
 }

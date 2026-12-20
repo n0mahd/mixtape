@@ -160,13 +160,18 @@ type pooledGzipWriter struct {
 	zw     *gzip.Writer
 	pool   *sync.Pool
 	closed atomic.Bool
+	failed atomic.Bool
 }
 
 func (p *pooledGzipWriter) Write(b []byte) (int, error) {
 	if p.closed.Load() {
 		return 0, io.ErrClosedPipe
 	}
-	return p.zw.Write(b)
+	n, err := p.zw.Write(b)
+	if err != nil {
+		p.failed.Store(true)
+	}
+	return n, err
 }
 
 func (p *pooledGzipWriter) Close() error {
@@ -179,8 +184,10 @@ func (p *pooledGzipWriter) Close() error {
 		return nil
 	}
 	err := zw.Close()
-	zw.Reset(io.Discard)
-	p.pool.Put(zw)
+	if err == nil && !p.failed.Load() {
+		zw.Reset(io.Discard)
+		p.pool.Put(zw)
+	}
 	return err
 }
 
@@ -307,7 +314,7 @@ func CompressMiddleware(enc Compressor) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, "/static/") || r.URL.Path == "/sw.js" {
-				// Static assets handle their own precompressed br/gzip negotiation.
+				// Static assets handle their own precompressed gzip negotiation.
 				next.ServeHTTP(w, r)
 				return
 			}

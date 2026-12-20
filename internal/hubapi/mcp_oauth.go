@@ -650,7 +650,7 @@ func IsRemoteMCPRequest(method string, h http.Header) bool {
 	if method != http.MethodGet && method != http.MethodHead {
 		return true
 	}
-	if h.Get("Authorization") != "" {
+	if h.Get("Authorization") != "" || h.Get("Mcp-Session-Id") != "" {
 		return true
 	}
 	accept := strings.ToLower(h.Get("Accept"))

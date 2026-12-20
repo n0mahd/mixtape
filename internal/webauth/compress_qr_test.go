@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -593,5 +594,88 @@ func TestPooledGzipWriterDoubleCloseAndConcurrentRace(t *testing.T) {
 	close(errs)
 	for msg := range errs {
 		t.Fatal(msg)
+	}
+}
+
+type failNthWriter struct {
+	failAt int
+	calls  int
+	err    error
+}
+
+func (f *failNthWriter) Write(p []byte) (int, error) {
+	f.calls++
+	if f.calls == f.failAt {
+		return 0, f.err
+	}
+	return len(p), nil
+}
+
+func TestPooledGzipWriterNotReturnedOnError(t *testing.T) {
+	sentinel := errors.New("injected write failure")
+
+	// 1. Write error (first underlying write fails, subsequent writes would succeed):
+	//    Close must NOT return the writer to the pool.
+	pool1 := &sync.Pool{}
+	zw1, err := gzip.NewWriterLevel(&failNthWriter{failAt: 1, err: sentinel}, 5)
+	if err != nil {
+		t.Fatalf("NewWriterLevel: %v", err)
+	}
+	pw1 := &pooledGzipWriter{zw: zw1, pool: pool1}
+	if _, wErr := pw1.Write([]byte("trigger gzip header write")); !errors.Is(wErr, sentinel) {
+		t.Fatalf("Write err = %v, want %v", wErr, sentinel)
+	}
+	if !pw1.failed.Load() {
+		t.Fatal("expected failed flag to be set after Write error")
+	}
+	if cErr := pw1.Close(); !errors.Is(cErr, sentinel) {
+		t.Fatalf("Close err = %v, want %v", cErr, sentinel)
+	}
+	if got := pool1.Get(); got != nil {
+		t.Fatalf("errored pooledGzipWriter was returned to pool on Write failure: %v", got)
+	}
+
+	// 2. Write succeeds (header only), Close fails flushing compressed payload/trailer:
+	//    Close must NOT return the writer to the pool.
+	pool2 := &sync.Pool{}
+	zw2, err := gzip.NewWriterLevel(&failNthWriter{failAt: 2, err: sentinel}, 5)
+	if err != nil {
+		t.Fatalf("NewWriterLevel: %v", err)
+	}
+	pw2 := &pooledGzipWriter{zw: zw2, pool: pool2}
+	if _, wErr := pw2.Write([]byte("small payload")); wErr != nil {
+		t.Fatalf("unexpected Write err: %v", wErr)
+	}
+	if cErr := pw2.Close(); !errors.Is(cErr, sentinel) {
+		t.Fatalf("Close err = %v, want %v", cErr, sentinel)
+	}
+	if got := pool2.Get(); got != nil {
+		t.Fatalf("errored pooledGzipWriter was returned to pool on Close failure: %v", got)
+	}
+
+	// 3. Control: clean Write + Close returns the writer to the pool.
+	// Retry up to 64 times because under -race, sync.Pool.Put intentionally drops
+	// ~25% of entries at random.
+	returned := false
+	for range 64 {
+		pool3 := &sync.Pool{}
+		zw3, err := gzip.NewWriterLevel(io.Discard, 5)
+		if err != nil {
+			t.Fatalf("NewWriterLevel: %v", err)
+		}
+		pw3 := &pooledGzipWriter{zw: zw3, pool: pool3}
+		if _, wErr := pw3.Write([]byte("clean payload")); wErr != nil {
+			t.Fatalf("clean Write err: %v", wErr)
+		}
+		if cErr := pw3.Close(); cErr != nil {
+			t.Fatalf("clean Close err: %v", cErr)
+		}
+		if got := pool3.Get(); got == zw3 {
+			returned = true
+			break
+		}
+	}
+	if !returned {
+		t.Fatal("clean pooledGzipWriter was never returned to pool across 64 attempts")
 	}
 }
