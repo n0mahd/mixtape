@@ -137,10 +137,164 @@ test("pages requiring unloaded page-specific scripts fall back cleanly to full n
   // /board requires board.js, which is not loaded on /skills: clicking it must fall back
   // to a full browser navigation so board.js loads and initializes cleanly.
   const boardLink = owner.locator('#nav-rail a[href="/board"]').first();
-  if ((await boardLink.count()) > 0) {
-    await clickRailLink(owner, "/board");
-    await expect(owner).toHaveURL(/\/board$/);
+  await expect(boardLink).toHaveCount(1);
+  await clickRailLink(owner, "/board");
+  await expect(owner).toHaveURL(/\/board$/);
+  expect(await owner.evaluate(() => window.__pjaxAlive)).toBeUndefined();
+});
+
+test("encoded skip-prefix and untrusted paths never PJAX-swap", async ({ owner }) => {
+  // /%73ignin decodes to /signin (skip prefix) and must force a full browser navigation.
+  await owner.goto("/skills");
+  await owner.evaluate(() => {
+    window.__pjaxAlive = "yes";
+    const a = document.createElement("a");
+    a.id = "pjax-encoded-signin";
+    a.href = "/%73ignin";
+    a.textContent = "Encoded signin";
+    document.getElementById("main").appendChild(a);
+  });
+  await Promise.all([
+    owner.waitForNavigation(),
+    owner.locator("#pjax-encoded-signin").click(),
+  ]);
+  expect(await owner.evaluate(() => window.__pjaxAlive)).toBeUndefined();
+
+  // /%61/... decodes to /a/... (untrusted artifact path) and must never PJAX-swap,
+  // even if the response is 200 text/html containing a spoofed Hub shell.
+  await owner.route("**/%61/*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      body: '<!doctype html><html><body><nav id="nav-rail"></nav><main id="main"><h1>Spoofed artifact</h1></main></body></html>',
+    });
+  });
+  try {
+    await owner.goto("/skills");
+    await owner.evaluate(() => {
+      window.__pjaxAlive = "yes";
+      const a = document.createElement("a");
+      a.id = "pjax-encoded-artifact";
+      a.href = "/%61/test-artifact";
+      a.textContent = "Encoded artifact";
+      document.getElementById("main").appendChild(a);
+    });
+    await Promise.all([
+      owner.waitForNavigation(),
+      owner.locator("#pjax-encoded-artifact").click(),
+    ]);
     expect(await owner.evaluate(() => window.__pjaxAlive)).toBeUndefined();
+  } finally {
+    await owner.unroute("**/%61/*");
+  }
+});
+
+test("popstate Back across #anchor + PJAX click (state: null) stays in sync", async ({ owner }) => {
+  await owner.goto("/skills");
+  await owner.evaluate(() => {
+    window.__pjaxAlive = "yes";
+    const target = document.createElement("div");
+    target.id = "pjax-anchor-target";
+    target.textContent = "Anchor target";
+    const link = document.createElement("a");
+    link.id = "pjax-anchor-link";
+    link.href = "#pjax-anchor-target";
+    link.textContent = "Jump to anchor";
+    const main = document.getElementById("main");
+    main.appendChild(link);
+    main.appendChild(target);
+  });
+
+  // Jump to in-page #anchor (pushes state: null hash entry; original /skills entry remains state: null).
+  await owner.locator("#pjax-anchor-link").click();
+  await expect(owner).toHaveURL(/\/skills#pjax-anchor-target$/);
+
+  // PJAX-navigate to /memory.
+  await clickRailLink(owner, "/memory");
+  await expect(owner).toHaveURL(/\/memory$/);
+  await expect(owner.locator("#main h1")).toHaveText(/Memory/i);
+  expect(await owner.evaluate(() => window.__pjaxAlive)).toBe("yes");
+
+  // Jump back 2 entries straight to /skills (state: null): <main> must sync to /skills.
+  await owner.evaluate(() => window.history.go(-2));
+  await expect(owner).toHaveURL(/\/skills$/);
+  await expect(owner.locator("#main h1")).toHaveText(/Skills/i);
+  expect(await owner.evaluate(() => window.__pjaxAlive)).toBe("yes");
+});
+
+test("popstate Back after form[data-live] filtering across two PJAX pages stays in sync", async ({ owner }) => {
+  await owner.goto("/skills");
+  await owner.evaluate(() => { window.__pjaxAlive = "yes"; });
+
+  // Filter /skills via form[data-live].
+  const skillsQuery = owner.locator('#main form[data-live] input[name="q"]');
+  await expect(skillsQuery).toBeVisible();
+  await skillsQuery.fill("pjax-alpha");
+  await expect(owner).toHaveURL(/\/skills\?.*q=pjax-alpha/);
+
+  // PJAX-navigate to /memory (resets live.pushed).
+  await clickRailLink(owner, "/memory");
+  await expect(owner).toHaveURL(/\/memory$/);
+  await expect(owner.locator("#main h1")).toHaveText(/Memory/i);
+  expect(await owner.evaluate(() => window.__pjaxAlive)).toBe("yes");
+
+  // Filter /memory via form[data-live].
+  const memoryQuery = owner.locator('#main form[data-live] input[name="q"]');
+  await expect(memoryQuery).toBeVisible();
+  await memoryQuery.fill("pjax-beta");
+  await expect(owner).toHaveURL(/\/memory\?.*q=pjax-beta/);
+
+  // Back to unfiltered /memory: URL and <main> must both be unfiltered /memory.
+  await owner.goBack();
+  await expect(owner).toHaveURL(/\/memory$/);
+  await expect(owner.locator("#main h1")).toHaveText(/Memory/i);
+  await expect(owner.locator('#main form[data-live] input[name="q"]')).toHaveValue("");
+
+  // Back to filtered /skills?q=pjax-alpha.
+  await owner.goBack();
+  await expect(owner).toHaveURL(/\/skills\?.*q=pjax-alpha/);
+  await expect(owner.locator("#main h1")).toHaveText(/Skills/i);
+  await expect(owner.locator('#main form[data-live] input[name="q"]')).toHaveValue("pjax-alpha");
+
+  // Back to unfiltered /skills.
+  await owner.goBack();
+  await expect(owner).toHaveURL(/\/skills$/);
+  await expect(owner.locator("#main h1")).toHaveText(/Skills/i);
+  await expect(owner.locator('#main form[data-live] input[name="q"]')).toHaveValue("");
+});
+
+test("rapid double-click on two sidebar tabs aborts superseded navigation and settles on last click", async ({ owner }) => {
+  await owner.goto("/skills");
+  await owner.evaluate(() => { window.__pjaxAlive = "yes"; });
+
+  // Hold /memory in flight until after /hooks is clicked and settled.
+  let releaseMemory;
+  const memoryGate = new Promise((resolve) => { releaseMemory = resolve; });
+  let memoryRequests = 0;
+  await owner.route("**/memory", async (route) => {
+    memoryRequests++;
+    await memoryGate;
+    await route.continue().catch(() => {});
+  });
+
+  try {
+    await clickRailLink(owner, "/memory");
+    await expect.poll(() => memoryRequests, { timeout: 3000 }).toBeGreaterThanOrEqual(1);
+    await clickRailLink(owner, "/hooks");
+
+    await expect(owner).toHaveURL(/\/hooks$/);
+    await expect(owner.locator("#main h1")).toHaveText(/Hooks/i);
+
+    // Release the superseded /memory response and verify it does not overwrite /hooks.
+    releaseMemory();
+    await owner.waitForTimeout(200);
+    await expect(owner).toHaveURL(/\/hooks$/);
+    await expect(owner.locator("#main h1")).toHaveText(/Hooks/i);
+    await expect(owner.locator('#nav-rail a[href="/hooks"]').first()).toHaveAttribute("aria-current", "page");
+    expect(await owner.evaluate(() => window.__pjaxAlive)).toBe("yes");
+  } finally {
+    releaseMemory?.();
+    await owner.unroute("**/memory");
   }
 });
 

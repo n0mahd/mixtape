@@ -640,6 +640,7 @@
         live.pushed = true;
       }
       if (u.href !== window.location.href) history.pushState({ mixtapeLive: true }, "", u.href);
+      document.dispatchEvent(new CustomEvent("mixtape:live-url"));
       settle(fresh);
     });
   }
@@ -824,6 +825,7 @@
   document.addEventListener("mixtape:pjax", function () {
     window.clearTimeout(live.timer);
     live.timer = 0;
+    live.pushed = false;
     Object.keys(live.pending).forEach(function (k) {
       try { live.pending[k].abort(); } catch (_) {}
       delete live.pending[k];
@@ -2805,6 +2807,7 @@
   var hoverTimer = 0;
   var hoveredLink = null;
   var navSeq = 0;
+  var navController = null;
   var currentPathSearch = window.location.pathname + window.location.search;
 
   function hasShell() {
@@ -2823,15 +2826,87 @@
     }
   }
 
-  function isEligiblePath(pathname) {
-    if (!pathname || pathname.charAt(0) !== "/") return false;
+  function hasInvalidPercentEscape(s) {
+    for (var i = 0; i < s.length; i++) {
+      if (s.charCodeAt(i) === 37) {
+        if (i + 2 >= s.length) return true;
+        var h1 = s.charCodeAt(i + 1);
+        var h2 = s.charCodeAt(i + 2);
+        var hex1 = (h1 >= 48 && h1 <= 57) || (h1 >= 65 && h1 <= 70) || (h1 >= 97 && h1 <= 102);
+        var hex2 = (h2 >= 48 && h2 <= 57) || (h2 >= 65 && h2 <= 70) || (h2 >= 97 && h2 <= 102);
+        if (!hex1 || !hex2) return true;
+        i += 2;
+      }
+    }
+    return false;
+  }
+
+  function asciiLower(s) {
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      var code = s.charCodeAt(i);
+      out += (code >= 65 && code <= 90) ? String.fromCharCode(code + 32) : s.charAt(i);
+    }
+    return out;
+  }
+
+  function matchesSkipPrefix(path) {
     for (var i = 0; i < SKIP_PREFIXES.length; i++) {
       var p = SKIP_PREFIXES[i];
-      if (pathname === p || pathname.indexOf(p + "/") === 0) return false;
+      if (path === p || path.indexOf(p + "/") === 0) return true;
     }
+    return false;
+  }
+
+  function isEligiblePath(rawPath) {
+    if (typeof rawPath !== "string" || !rawPath || rawPath.charAt(0) !== "/") return false;
+    var p = rawPath;
+    var qIdx = p.indexOf("?");
+    if (qIdx !== -1) p = p.slice(0, qIdx);
+    var hIdx = p.indexOf("#");
+    if (hIdx !== -1) p = p.slice(0, hIdx);
+    if (!p || p.charAt(0) !== "/") return false;
+    if (p.indexOf("\\") !== -1 || p.indexOf("\u0000") !== -1) return false;
+    if (matchesSkipPrefix(p) || matchesSkipPrefix(asciiLower(p))) return false;
+
+    var current = p;
+    for (var pass = 0; pass < 2; pass++) {
+      if (hasInvalidPercentEscape(current)) return false;
+      if (current.indexOf("%") === -1) break;
+      var next;
+      try {
+        next = decodeURIComponent(current);
+      } catch (_) {
+        return false;
+      }
+      if (next.indexOf("\\") !== -1 || next.indexOf("\u0000") !== -1) return false;
+      if (next === current) break;
+      current = next;
+    }
+    if (current.indexOf("\\") !== -1 || current.indexOf("\u0000") !== -1 || current.indexOf("%") !== -1) {
+      return false;
+    }
+
+    var collapsed = current.replace(/\/+/g, "/");
+    var parts = collapsed.split("/");
+    var segments = [];
+    for (var i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      var seg = asciiLower(parts[i]);
+      if (seg === "." || seg === "..") return false;
+      segments.push(seg);
+    }
+    if (segments.length > 0) {
+      if (segments[0] === "a" || segments[0] === "s") return false;
+      if (segments[0] === "board" && segments.length >= 2 && segments[1] === "preview") return false;
+    }
+
+    var normalized = "/" + segments.join("/");
+    if (matchesSkipPrefix(normalized)) return false;
+
     // Inside Desktop/iOS with native passkeys, /settings initializes native passkey rows
     // in passkey.js on initial load.
-    if (pathname === "/settings" && window.__MIXTAPE_NATIVE_PASSKEY__ && window.__MIXTAPE_NATIVE_PASSKEY__.available) {
+    if (normalized === "/settings" && window.__MIXTAPE_NATIVE_PASSKEY__ && window.__MIXTAPE_NATIVE_PASSKEY__.available) {
       return false;
     }
     return true;
@@ -2869,8 +2944,8 @@
     var now = Date.now();
     if (useCache && cache.has(key)) {
       var existing = cache.get(key);
-      if (now - existing.ts <= PREFETCH_TTL_MS) {
-        return existing.promise;
+      if (now - existing.ts <= PREFETCH_TTL_MS && (!existing.controller || !existing.controller.signal.aborted)) {
+        return existing;
       }
       cache.delete(key);
     }
@@ -2879,24 +2954,31 @@
       if (oldest !== undefined) cache.delete(oldest);
     }
     var reqUrl = u.origin + u.pathname + u.search;
-    var promise = fetch(reqUrl, {
+    var controller = typeof window.AbortController === "function" ? new window.AbortController() : null;
+    var entry = { ts: now, promise: null, controller: controller };
+    var dropEntry = function () {
+      if (cache.get(key) === entry) cache.delete(key);
+    };
+    var fetchOpts = {
       method: "GET",
       credentials: "same-origin",
       redirect: "follow",
       headers: { "Accept": "text/html" }
-    }).then(function (res) {
+    };
+    if (controller) fetchOpts.signal = controller.signal;
+    var promise = fetch(reqUrl, fetchOpts).then(function (res) {
       if (res.status !== 200) {
-        cache.delete(key);
+        dropEntry();
         return { fallback: res.url || u.href };
       }
       var finalU = sameOriginURL(res.url || reqUrl);
       if (!finalU || !isEligiblePath(finalU.pathname)) {
-        cache.delete(key);
+        dropEntry();
         return { fallback: res.url || u.href };
       }
       var ct = (res.headers.get("Content-Type") || "").toLowerCase();
       if (ct.indexOf("text/html") !== 0) {
-        cache.delete(key);
+        dropEntry();
         return { fallback: res.url || u.href };
       }
       return res.text().then(function (html) {
@@ -2906,13 +2988,14 @@
         };
       });
     }, function () {
-      cache.delete(key);
+      dropEntry();
       return null;
     });
+    entry.promise = promise;
     if (useCache) {
-      cache.set(key, { ts: now, promise: promise });
+      cache.set(key, entry);
     }
-    return promise;
+    return entry;
   }
 
   function assetPathname(raw) {
@@ -2920,8 +3003,23 @@
     return u ? u.pathname : null;
   }
 
+  function isPageBoundScript(pathname) {
+    if (!pathname) return false;
+    var clean = pathname.split("?")[0].split("#")[0];
+    var base = asciiLower(clean.split("/").pop() || "");
+    if (!base) return false;
+    if (PAGE_BOUND_SCRIPTS[base]) return true;
+    if (base.slice(-3) !== ".js") return false;
+    var keys = Object.keys(PAGE_BOUND_SCRIPTS);
+    for (var i = 0; i < keys.length; i++) {
+      var stem = keys[i].replace(/\.js$/, "");
+      if (base.indexOf(stem + ".") === 0 || base.indexOf(stem + "-") === 0) return true;
+    }
+    return false;
+  }
+
   function isCompatibleDocument(freshDoc) {
-    if (!freshDoc || !freshDoc.getElementById("main")) return false;
+    if (!freshDoc || !freshDoc.getElementById("main") || !freshDoc.getElementById("nav-rail")) return false;
     // Signed-in state must match so passkey.js / optimistic.js and rail controls stay in sync.
     var curSignedIn = !!document.querySelector('meta[name="mixtape-csrf"]');
     var freshSignedIn = !!freshDoc.querySelector('meta[name="mixtape-csrf"]');
@@ -2939,8 +3037,7 @@
     for (var i = 0; i < freshScripts.length; i++) {
       var sp = assetPathname(freshScripts[i].getAttribute("src"));
       if (!sp) return false;
-      var base = sp.split("/").pop();
-      if (PAGE_BOUND_SCRIPTS[base]) return false;
+      if (isPageBoundScript(sp)) return false;
       if (!loadedScripts[sp]) return false;
     }
 
@@ -2965,8 +3062,23 @@
     else curEl.removeAttribute("aria-current");
   }
 
-  function syncSyncPill(curEl, freshEl) {
-    if (!curEl || !freshEl) return;
+  function syncSyncPill(curEl, freshEl, parentEl, insertBeforeEl) {
+    if (!curEl && !freshEl) return;
+    if (curEl && !freshEl) {
+      curEl.remove();
+      return;
+    }
+    if (!curEl && freshEl) {
+      if (!parentEl) return;
+      var imported = document.importNode(freshEl, true);
+      imported.querySelectorAll("script").forEach(function (s) { s.remove(); });
+      if (insertBeforeEl && insertBeforeEl.parentNode === parentEl) {
+        parentEl.insertBefore(imported, insertBeforeEl);
+      } else {
+        parentEl.appendChild(imported);
+      }
+      return;
+    }
     ["data-sync", "aria-label", "title"].forEach(function (attr) {
       if (freshEl.hasAttribute(attr)) curEl.setAttribute(attr, freshEl.getAttribute(attr));
       else curEl.removeAttribute(attr);
@@ -3007,9 +3119,21 @@
     syncActiveAttrs(document.querySelector(".mobile-bar a.brand"), freshDoc.querySelector(".mobile-bar a.brand"));
     syncActiveAttrs(document.querySelector("#nav-rail .rail-head a.brand"), freshDoc.querySelector("#nav-rail .rail-head a.brand"));
 
-    // Sync LED pills.
-    syncSyncPill(document.querySelector(".mobile-bar a.mobile-sync"), freshDoc.querySelector(".mobile-bar a.mobile-sync"));
-    syncSyncPill(document.querySelector("#nav-rail .rail-foot a.live-pill"), freshDoc.querySelector("#nav-rail .rail-foot a.live-pill"));
+    // Sync LED pills (handle appear / disappear / update cleanly).
+    var mobileBar = document.querySelector(".mobile-bar");
+    syncSyncPill(
+      mobileBar ? mobileBar.querySelector("a.mobile-sync") : null,
+      freshDoc.querySelector(".mobile-bar a.mobile-sync"),
+      mobileBar,
+      null
+    );
+    var railFoot = document.querySelector("#nav-rail .rail-foot");
+    syncSyncPill(
+      railFoot ? railFoot.querySelector("a.live-pill") : null,
+      freshDoc.querySelector("#nav-rail .rail-foot a.live-pill"),
+      railFoot,
+      railFoot ? railFoot.firstElementChild : null
+    );
 
     // Hub problem dot.
     var curDot = document.querySelector("#nav-rail .hub-line .dot");
@@ -3020,6 +3144,7 @@
     var curNav = document.querySelector("#nav-rail ul.nav");
     var freshNav = freshDoc.querySelector("#nav-rail ul.nav");
     if (curNav && freshNav) {
+      freshNav.querySelectorAll("script").forEach(function (s) { s.remove(); });
       var curLinks = curNav.querySelectorAll("a[href]");
       var freshLinks = freshNav.querySelectorAll("a[href]");
       var sameStructure = curLinks.length === freshLinks.length;
@@ -3105,12 +3230,21 @@
 
   function navigate(u, isPopstate) {
     var seq = ++navSeq;
+    if (navController) {
+      try { navController.abort(); } catch (_) {}
+      navController = null;
+    }
     var fallback = function (url) {
       if (isPopstate) window.location.reload();
       else window.location.assign(url || u.href);
     };
 
-    fetchPage(u, true).then(function (result) {
+    var entry = fetchPage(u, true);
+    var controller = entry.controller;
+    navController = controller;
+
+    entry.promise.then(function (result) {
+      if (navController === controller) navController = null;
       if (seq !== navSeq) return;
       if (!result || result.fallback) {
         fallback(result && result.fallback ? result.fallback : u.href);
@@ -3156,6 +3290,7 @@
         }
       }));
     }, function () {
+      if (navController === controller) navController = null;
       if (seq === navSeq) fallback(u.href);
     });
   }
@@ -3220,18 +3355,21 @@
     navigate(u, false);
   });
 
-  // Browser Back / Forward over PJAX history entries.
+  // Keep currentPathSearch synced when form[data-live] updates history via pushState/replaceState.
+  document.addEventListener("mixtape:live-url", function () {
+    currentPathSearch = window.location.pathname + window.location.search;
+  });
+
+  // Browser Back / Forward over PJAX, live-filter, and in-page anchor history entries.
   window.addEventListener("popstate", function (event) {
     if (event.state && event.state.mixtapeLive) return;
     var nextPathSearch = window.location.pathname + window.location.search;
     if (nextPathSearch === currentPathSearch) return;
-    if (event.state && event.state.mixtapePjax) {
-      var u = sameOriginURL(window.location.href);
-      if (u && hasShell() && isEligiblePath(u.pathname) && !document.documentElement.hasAttribute("data-saving")) {
-        navigate(u, true);
-      } else {
-        window.location.reload();
-      }
+    var u = sameOriginURL(window.location.href);
+    if (u && hasShell() && isEligiblePath(u.pathname) && !document.documentElement.hasAttribute("data-saving")) {
+      navigate(u, true);
+    } else {
+      window.location.reload();
     }
   });
 
