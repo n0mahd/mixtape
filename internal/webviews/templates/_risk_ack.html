@@ -1,0 +1,27 @@
+{{define "_risk_ack.html"}}{{if not .RiskItem.IsEmpty}}
+{{if .RiskWrap}}<details class="risk">
+  <summary>{{template "flag_icon.html" .}}<span class="risk-text">{{.RiskItem.Summary}}</span><span class="chev" aria-hidden="true"></span></summary>
+{{end}}<ul class="risk-lines">{{range .RiskItem.Items}}<li><span class="risk-place">{{.Place}}</span><span class="risk-label">{{.Label}}</span><span class="risk-why">{{.Reason}}</span></li>{{end}}</ul>
+{{if .RiskWrap}}  <p class="risk-note">Flagged to read, not blocked: saving and sending still work.</p>
+{{end}}{{if and .Page.SignedIn .RiskItem.AckKey}}
+<form method="post" action="/flags/dismiss" class="risk-ack-row">
+  <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+  <input type="hidden" name="key" value="{{.RiskItem.AckKey}}">
+  <input type="hidden" name="back" value="{{.RiskBack}}">
+  <button type="submit" class="button-plain button-small" title="Dismiss this scanner alert for the current file contents. Re-checks automatically if any file changes.">Dismiss alert</button>
+  <span class="risk-ack-hint">Re-checks automatically if the file changes.</span>
+</form>
+{{end}}{{if .RiskWrap}}</details>{{end}}
+{{else if .RiskItem.Dismissed}}
+<div class="{{if .RiskWrap}}risk {{end}}risk-dismissed">
+  <span class="risk-dismissed-text">Scanner alert dismissed for this version</span>
+  {{if and .Page.SignedIn .RiskItem.AckKey}}
+  <form method="post" action="/flags/restore" class="inline-form">
+    <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+    <input type="hidden" name="key" value="{{.RiskItem.AckKey}}">
+    <input type="hidden" name="back" value="{{.RiskBack}}">
+    <button type="submit" class="button-plain button-small">Restore alert</button>
+  </form>
+  {{end}}
+</div>
+{{end}}{{end}}

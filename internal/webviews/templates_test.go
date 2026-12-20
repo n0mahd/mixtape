@@ -1,0 +1,1403 @@
+package webviews
+
+import (
+	"html/template"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/scan"
+)
+
+func samplePage(section, title string) Page {
+	syncState := SyncStateSynced
+	uiGen := uint64(42)
+	return Page{
+		Title:       title,
+		Section:     section,
+		Totals:      "12 total",
+		Hub:         "hub-box",
+		Problems:    1,
+		Scope:       "global",
+		ShowScope:   true,
+		CanSignIn:   true,
+		SignedIn:    true,
+		CSRF:        "test-csrf-token-value",
+		EditHref:    section + "/edit",
+		BackHref:    "/",
+		Flash:       "Saved and committed.",
+		Notice:      "A passkey was added.",
+		FlashAction: "Send now",
+		FlashMore: &OthersView{
+			Line:  "2 notes changed outside Mixtape",
+			Names: []string{"memory/a.md", "memory/b.md"},
+		},
+		Sync:   &syncState,
+		UIGen:  &uiGen,
+		Scopes: []Choice{{Value: "global", Label: "Global", Checked: true}, {Value: "shop", Label: "shop"}},
+		Machines: []Choice{
+			{Value: "hub-box", Label: "hub-box", Checked: true},
+			{Value: "laptop", Label: "laptop"},
+		},
+		Nav: []NavItem{
+			{Stripe: "skills", Icon: SectionIcon("Skills"), Label: "Skills", Href: "/skills", Active: section == "/skills"},
+			{Stripe: "instructions", Icon: SectionIcon("Instructions"), Label: "Instructions", Href: "/instructions", Active: section == "/instructions"},
+			{Stripe: "memory", Icon: SectionIcon("Memory"), Label: "Memory", Href: "/memory", Active: section == "/memory"},
+			{Stripe: "hooks", Icon: SectionIcon("Hooks"), Label: "Hooks", Href: "/hooks", Active: section == "/hooks"},
+			{Stripe: "mcp", Icon: SectionIcon("MCP"), Label: "MCP", Href: "/mcp", Active: section == "/mcp"},
+			{Stripe: "board", Icon: SectionIcon("Board"), Label: "Board", Href: "/board", Active: section == "/board", Badge: 2},
+			{Stripe: "", Icon: SectionIcon("Machines"), Label: "Machines", Href: "/machines", Active: section == "/machines", Sep: true},
+		},
+		RemoteOutsideHooks: []RemoteOutsideHookRow{
+			{
+				Name:       "guard-rm",
+				Command:    "python3 ~/.claude/hooks/guard.py",
+				Harness:    "Claude Code",
+				HarnessID:  "claude-code",
+				Icon:       AgentMarkSVG(kernel.HarnessClaudeCode),
+				Event:      "PreToolUse",
+				Config:     "~/.claude/settings.json",
+				Timeout:    "10s",
+				Machine:    "laptop",
+				Key:        "remote-hook-1",
+				Importable: true,
+			},
+		},
+	}
+}
+
+func sampleRisk() Risk {
+	return RiskForItem(
+		[]scan.Flag{{Line: 4, Label: "Script or HTML", Reason: "Contains embedded tag"}},
+		"skill:private/demo",
+		"/skills/private/demo",
+		nil,
+	)
+}
+
+func sampleProposalRow(withHook bool) ProposalRow {
+	row := ProposalRow{
+		ID:          "prop-1",
+		Title:       "demo-proposal",
+		Description: "Adds a helpful workflow",
+		Kind:        "edit",
+		Machine:     "laptop",
+		Project:     "shop",
+		ScopeLabel:  "shop",
+		Found:       "~/.claude/skills/demo/SKILL.md",
+		Dest:        "skills/demo/SKILL.md",
+		PreviewHTML: RenderMarkdown("# Preview\n\nLooks **good**.", nil),
+		Code:        []ProposalCodeFile{{Path: "scripts/check.sh", Text: "#!/bin/sh\necho ok\n"}},
+		Diffs: []ProposalDiffBlock{{
+			Path:    "SKILL.md",
+			IsNew:   false,
+			Added:   2,
+			Removed: 1,
+			Lines:   []DiffLine{{Class: "add", Text: "+new line\n"}, {Class: "del", Text: "-old line\n"}},
+		}},
+		Binary:     []string{"icon.png"},
+		Risk:       sampleRisk(),
+		HasScripts: true,
+		Replaces:   true,
+		NeedsTap:   true,
+	}
+	if withHook {
+		row.Hook = &HookProposalDetails{
+			IsEdit:     true,
+			Provenance: "laptop · Claude Code",
+			Event:      "Before a tool runs",
+			EventID:    "pre-tool-use",
+			Matcher:    "Bash",
+			Run:        "check.py",
+			Timeout:    "10s",
+			Harnesses:  "Claude Code",
+			Machines:   "laptop",
+			Diffs:      row.Diffs,
+		}
+	}
+	return row
+}
+
+func sampleSkillPlace() SkillPlace {
+	return SkillPlace{
+		DOM:       "private--demo",
+		Name:      "demo",
+		Key:       "private/demo",
+		Action:    "/skills/private/demo",
+		Back:      "detail",
+		MoveBack:  "/skills",
+		Scope:     "global",
+		Send:      true,
+		AllOn:     true,
+		Summary:   "2 of 2 agents",
+		Badge:     "Global",
+		UseMode:   "global",
+		Signin:    "/signin?next=/skills/private/demo",
+		CanEdit:   true,
+		ShowLogin: false,
+		Switches: []PlaceAgentSwitch{
+			{ID: "claude-code", Name: "Claude Code", Icon: AgentMarkSVG(kernel.HarnessClaudeCode), On: true},
+			{ID: "codex", Name: "Codex", Icon: AgentMarkSVG(kernel.HarnessCodex), On: false, Locked: "Managed by project", Note: "Not synced yet"},
+		},
+		Projects: []PlaceProjectChoice{{Name: "shop", Checked: true}},
+	}
+}
+
+func sampleSkillsPage() SkillsPage {
+	place := sampleSkillPlace()
+	row := SkillRow{
+		Name:          "demo",
+		Home:          "private",
+		Href:          "/skills/private/demo",
+		Description:   "A demonstration skill",
+		ScopeLabel:    "Global",
+		ToolTag:       "git",
+		Source:        "n0mahd/skills",
+		DisplaySource: "n0mahd/skills",
+		Author:        "n0mahd",
+		Homepage:      "https://example.com/demo",
+		GitHubURL:     "https://github.com/n0mahd/skills/tree/main/demo",
+		Path:          "skills/demo/SKILL.md",
+		Files:         2,
+		AlsoGlobal:    false,
+		Risk:          sampleRisk(),
+		All:           true,
+		Marks:         []AgentMark{{Icon: AllAgentsMarkSVG(), Label: "Every agent has it"}},
+		Agents: []AgentState{
+			{Icon: AgentMarkSVG(kernel.HarnessClaudeCode), Name: "Claude Code", State: "Linked", Class: "ok"},
+		},
+		MachineMeta:    &SkillMachineMeta{Text: "2 machines", Title: "hub-box, laptop"},
+		DrawerMachines: &SkillDrawerMachines{Headline: "Synced on all machines", Detail: "2 machines", ManageHref: "/skills/private/demo#machines"},
+	}
+	return SkillsPage{
+		Page: samplePage("/skills", "Skills"),
+		V: SkillsList{
+			Total:          1,
+			AttentionCount: 1,
+			AttentionHref:  "/skills?attention=1",
+			Select:         true,
+			SelectHref:     "/skills",
+			NewHref:        "/skills/new",
+			Back:           "/skills",
+			BackEnc:        "%2Fskills",
+			DrawerQuery:    "scope=global",
+			Agents:         []Choice{{Value: "claude-code", Label: "Claude Code", Checked: true}},
+			Destinations:   []Choice{{Value: "private", Label: "Global"}},
+			Sections: []SkillSection{
+				{
+					ID:     "global",
+					Num:    "I",
+					Title:  "Global",
+					Notice: "Synced to every machine.",
+					Rows:   []SkillRow{row},
+					Groups: []SkillGroup{{ID: "grp-gh", Source: "n0mahd/skills", Rows: []SkillRow{row}}},
+				},
+			},
+		},
+		Place: ListPlace{
+			Rows: map[string]*SkillPlace{row.Href: &place},
+			Open: map[string]bool{row.Href: true},
+		},
+		Auto: AutoUpdatesList{
+			Send: true,
+			Rows: map[string]*AutoUpdateRow{row.Key(): {Scope: "private", On: true, Overridden: true}},
+		},
+		Outside: OutsideSkillsView{
+			Show:             true,
+			Tidy:             "1 outside skill to review",
+			MixtapeBuiltins:  1,
+			Kept:             1,
+			Importable:       2,
+			RemoteImportable: 1,
+			Rows: []OutsideSkillRow{{
+				Name:    "local-skill",
+				Key:     "outside:local-skill",
+				State:   "import",
+				Source:  "~/.claude/skills/local-skill",
+				Project: "shop",
+				Compare: "/import/skill/compare?key=local-skill",
+				Marks:   []AgentMark{{Icon: AgentMarkSVG(kernel.HarnessClaudeCode), Label: "Claude has it"}},
+			}},
+			Remote: []RemoteOutsideSkillRow{{
+				Name:        "remote-skill",
+				Machine:     "laptop",
+				Description: "Found on laptop",
+				State:       "ready",
+				Path:        "~/.claude/skills/remote-skill",
+				ProposalID:  "prop-2",
+				KeepKey:     "keep:remote-skill",
+				Marks:       []AgentMark{{Icon: AgentMarkSVG(kernel.HarnessClaudeCode), Label: "Claude has it"}},
+			}},
+			BuiltIn: []BuiltInSkillRow{{
+				Name:    "mixtape",
+				State:   "mixtape",
+				Flag:    "Built-in",
+				Source:  "Managed by mxtp",
+				Path:    "~/.agents/skills/mixtape",
+				Key:     "builtin:mixtape",
+				CanCopy: true,
+				Marks:   []AgentMark{{Icon: AllAgentsMarkSVG(), Label: "Every agent has it"}},
+			}},
+		},
+		Proposals: ProposalsSection{
+			Back: "/skills",
+			Rows: []ProposalRow{sampleProposalRow(false)},
+		},
+		AddGitHubHref: "/skills/add-github",
+	}
+}
+
+func sampleDreamView() DreamView {
+	return DreamView{
+		Enabled:          true,
+		ScopesSummary:    "Memory: On · Instructions: Suggest · Skills: Off",
+		AnyScopeActive:   true,
+		UsesSessions:     true,
+		SessionThreshold: 5,
+		DeepIntervalDays: 7,
+		Scopes: []DreamScopeRow{
+			{
+				ID:    "memory",
+				Label: "Memory",
+				Desc:  "Merge micro-notes and prune obsolete context",
+				Field: "scope_memory",
+				Options: []Choice{
+					{Value: "off", Label: "Off"},
+					{Value: "suggest", Label: "Suggest"},
+					{Value: "on", Label: "On", Checked: true},
+				},
+			},
+		},
+		Cadences: []Choice{{Value: "sessions", Label: "By sessions", Checked: true}},
+		Machines: []DreamMachineChoice{{Value: "hub-box", Label: "hub-box", InstalledAgents: "claude-code", Checked: true}},
+		Agents:   []DreamAgentChoice{{Value: "claude-code", Name: "Claude Code", Label: "Claude Code", Checked: true}},
+		LastRun: &DreamRunView{
+			Date:       "2026-12-20",
+			Mode:       "Light",
+			Machine:    "hub-box",
+			Summary:    "Merged 2 notes",
+			NotesDelta: "+1 / -2 notes",
+			OK:         true,
+		},
+		RecentRuns: []DreamRunView{{
+			Date:    "2026-12-19",
+			Mode:    "Deep",
+			Machine: "hub-box",
+			Summary: "Clean pass",
+			OK:      true,
+		}},
+	}
+}
+
+func sampleCookiesPage() CookiesPage {
+	return CookiesPage{
+		Page: samplePage("/cookies", "Cookies"),
+		Show: "all",
+		V: CookiesView{
+			Blocklist: false,
+			HubHost:   "hub.example.test",
+			Q:         "",
+			Shows:     []Choice{{Value: "all", Label: "All", Checked: true}, {Value: "kept", Label: "Allowed"}},
+			Machines: []CookieMachineRow{
+				{
+					ID:            "m-1",
+					Name:          "laptop",
+					Role:          "both",
+					ConsentSource: true,
+					SinkLine:      "Synced 2m ago",
+					Browsers:      []Choice{{Value: "chrome", Label: "Chrome", Checked: true}, {Value: "firefox", Label: "Firefox"}},
+					Hint:          &CookieHint{Text: "Ready to sync", DesktopAction: "Open This machine", Command: "mxtp cookies sync"},
+				},
+			},
+			SharedHints: []CookieHint{{Text: "Run sync from CLI", Command: "mxtp cookies sync"}},
+			Rows: []CookieDomainRow{
+				{
+					ID:      "dom-github-com",
+					Domain:  "github.com",
+					InVault: true,
+					Source:  "laptop",
+					Sinks:   "agent-box",
+					Synced:  "2m ago",
+					New:     true,
+					Count:   4,
+					Status:  CookieStatusKept,
+					HasRule: true,
+				},
+			},
+			Discovered: []DiscoveredDomainRow{{Domain: "linear.app", Machines: []string{"laptop"}, Browsers: []string{"Chrome"}}},
+		},
+	}
+}
+
+func allTemplateFixtures() map[string]any {
+	skillsPage := sampleSkillsPage()
+	cookiesPage := sampleCookiesPage()
+	cookiesOn := true
+	idx0 := 0
+	prNum := 178
+
+	instrPlace := InstructionPlace{
+		DOM:      "global--AGENTS-md",
+		Action:   "/instructions/global/AGENTS.md/agents",
+		Back:     "/instructions",
+		FileName: "AGENTS.md",
+		Signin:   "/signin?next=/instructions",
+		Switches: []InstructionSwitch{
+			{ID: "claude-code", Name: "Claude Code", Icon: AgentMarkSVG(kernel.HarnessClaudeCode), On: true, NextMode: "off", CanSilence: true, Class: "ok", State: "Reads it", BridgeHint: "Via @AGENTS.md"},
+		},
+		Uninstalled: []InstructionReader{
+			{Icon: AgentMarkSVG(kernel.HarnessKiro), Name: "Kiro", State: "Not installed", Class: "muted"},
+		},
+	}
+	claudeOpt := &ClaudeOption{
+		Num:                "III",
+		Back:               "/instructions",
+		Choices:            []Choice{{Value: "alongside", Label: "Alongside CLAUDE.md", Checked: true}},
+		Note:               "Applies on Claude Code >= 2.1.277",
+		EffectiveAlongside: false,
+	}
+
+	machines := []Machine{
+		{
+			Name:    "laptop",
+			Hub:     false,
+			Summary: "Synced · Update 14",
+			Clients: []PairedClient{
+				{
+					ID:          "cli-1",
+					User:        "dev",
+					Status:      "Synced · Update 14",
+					Class:       "ok",
+					Next:        "Next check in 45s",
+					Version:     "mxtp 0.9.0",
+					KeptEdits:   "1 local edit kept",
+					SuggestRun:  true,
+					Problems:    []ClientNote{{Headline: "Hook script missing", DetailText: "Could not find check.py on disk.", Whole: false}},
+					Gateway:     "Gateway token active",
+					GatewayLive: true,
+				},
+			},
+			Harnesses: []HarnessLine{
+				{
+					Icon:         AgentMarkSVG(kernel.HarnessClaudeCode),
+					Name:         "Claude Code",
+					Skills:       "12 skills",
+					Instructions: "Global AGENTS.md",
+					Hooks:        "2 hooks · 1 paused",
+					Dirs:         []string{"~/.claude/skills"},
+				},
+			},
+			Absent: []string{"Kiro"},
+		},
+	}
+
+	hookProp := sampleProposalRow(true)
+	hookForm := HookForm{
+		New:            true,
+		Action:         "/hooks/new",
+		Base:           "abc123",
+		Name:           "no-rm",
+		Description:    "Block destructive rm commands",
+		MaxDescription: 200,
+		Enabled:        true,
+		Events:         []HookEventOption{{ID: "pre-tool-use", Label: "Before a tool runs", Checked: true}},
+		Matcher:        "Bash",
+		Timeout:        "10",
+		MaxTimeout:     300,
+		Mode:           "only",
+		Agents:         []FormAgentChoice{{Agent: FormAgentInfo{ID: "claude-code", Name: "Claude Code", Icon: AgentMarkSVG(kernel.HarnessClaudeCode)}, Checked: true}},
+		Machines:       "laptop",
+		Replaces:       "python3 guard.py --token=sk-proj-01234567890123456789012345",
+		Run:            "check.py",
+		Script:         "#!/usr/bin/env python3\nprint('ok')\n",
+		Import: HookImportState{
+			Open:    true,
+			Snippet: `{"hooks":{}}`,
+			Choices: []HookImportChoice{{Index: 0, Name: "guard", EventLabel: "PreToolUse", Matcher: "Bash", CommandPreview: "python3 guard.py", HasWarnings: true}},
+			Banner:  &HookImportBanner{Format: "Claude Code JSON", Summary: "Imported 1 hook", Notes: []string{"Normalized event"}, Warnings: []string{"Check path"}},
+		},
+		Preview: &HookFormPreview{Problems: []string{"Example check warning"}, Manifest: "event = \"pre-tool-use\"\n"},
+	}
+
+	mcpPage := MCPPage{
+		Page: samplePage("/mcp", "MCP"),
+		V: MCPView{
+			MetaURL: "https://hub.example.test/gateway/all",
+			PendingApprovals: []MCPPendingApproval{
+				{ID: "apr-1", Server: "github", Tool: "delete_issue", Machine: "laptop", Expires: "in 5m"},
+			},
+			Problems: []string{"One server waiting for secret"},
+			KeyFlash: "Secret saved.",
+			Keys:     []MCPKeyRow{{Name: "search", Set: true, UsedBy: []string{"brave-search"}}},
+			Servers: []MCPLocalServerRow{
+				{
+					Name:                "browser",
+					Description:         "Playwright over CDP",
+					Mode:                "only",
+					Marks:               []FormAgentInfo{{ID: "claude-code", Name: "Claude Code", Icon: AgentMarkSVG(kernel.HarnessClaudeCode)}},
+					Runs:                "npx @playwright/mcp",
+					Env:                 []FactPair{{Key: "PROFILE", Value: "work"}},
+					Needs:               "~/.local/bin/chromium",
+					Machines:            "All machines",
+					Grid:                []MCPGridRow{{Machine: "hub-box", Hub: true, Cells: []MCPGridCell{{Class: "ok", Words: "On", Icon: IconStOK}}}},
+					SuggestMachineScope: true,
+				},
+			},
+			Gateway: []MCPGatewayServerRow{
+				{
+					Name:        "brave-search",
+					Description: "Web search via hub",
+					Kind:        "Remote",
+					KindIcon:    IconKindRemote,
+					Mode:        "all",
+					Runs:        "https://mcp.example.com/search",
+					Keys:        []MCPKeyRef{{Name: "search", Set: true}},
+					Tools:       "search",
+					ToolCount:   3,
+					Approve:     "Destructive tools",
+					HealthClass: "ok",
+					HealthLabel: "Healthy",
+					Machines:    "All machines",
+					Grid:        []MCPGridRow{{Machine: "hub-box", Hub: true, Cells: []MCPGridCell{{Class: "ok", Words: "On", Icon: IconStOK}}}},
+					IsOAuth:     true,
+				},
+			},
+			Outside: []MCPOutsideRow{
+				{
+					Name:              "local-mcp",
+					Agent:             FormAgentInfo{ID: "claude-code", Name: "Claude Code", Icon: AgentMarkSVG(kernel.HarnessClaudeCode)},
+					Machine:           "hub-box",
+					File:              "~/.claude.json",
+					Transport:         "stdio",
+					Shown:             "npx local-mcp",
+					Key:               "outside-mcp-1",
+					ImportableKeyless: true,
+				},
+			},
+			RemoteOutside: []MCPRemoteOutsideRow{
+				{
+					Name:               "remote-mcp",
+					Agent:              FormAgentInfo{ID: "codex", Name: "Codex", Icon: AgentMarkSVG(kernel.HarnessCodex)},
+					Machine:            "laptop",
+					Config:             "~/.codex/config.toml",
+					Transport:          "http",
+					Target:             "https://mcp.example.org/mcp",
+					IsRemoteURL:        true,
+					HasSecrets:         true,
+					SecretEnvKeys:      []string{"API_KEY"},
+					ImportableKeyedURL: true,
+					ReportKey:          "rk-1",
+					KeepKey:            "kk-1",
+				},
+			},
+			Agents:         []FormAgentInfo{{ID: "claude-code", Name: "Claude Code", Icon: AgentMarkSVG(kernel.HarnessClaudeCode)}},
+			Base:           "abc123",
+			Machines:       2,
+			StOK:           IconStOK,
+			StSkipped:      IconStSkipped,
+			StWarn:         IconStWarn,
+			StWait:         IconStWait,
+			StOff:          IconStOff,
+			UnifiedGateway: true,
+			KLocal:         IconKindLocal,
+			HubReach:       "Runs walled off on the hub",
+			Key:            IconKey,
+			AllAgents:      AllAgentsMarkSVG(),
+		},
+	}
+
+	return map[string]any{
+		// Base + partials (22)
+		"base.html": NotFoundPage{Page: samplePage("/missing", "Base")},
+		"_confirm_remove.html": SendRemoveArgs{
+			Summary: "Delete item",
+			Action:  "/items/demo/delete",
+			CSRF:    "test-csrf-token-value",
+			Prefix:  "Delete ",
+			Name:    "demo",
+			Suffix:  "?",
+			Submit:  "Delete",
+		},
+		"_hook_proposal_row.html": HookProposalRowData{
+			Page:         samplePage("/hooks", "Hooks"),
+			R:            hookProp,
+			H:            *hookProp.Hook,
+			ProposalBack: "/hooks",
+		},
+		"_risk_ack.html": RiskAckData{
+			Page:     samplePage("/skills", "Skills"),
+			RiskItem: sampleRisk(),
+			RiskBack: "/skills/private/demo",
+			RiskWrap: true,
+		},
+		"cookies_domains.html": cookiesPage,
+		"cookies_drawer.html": CookiesDrawerFragment{
+			Page: samplePage("/cookies", "Cookies"),
+			D: CookieDrawerView{
+				ID:       "dom-github-com",
+				Domain:   "github.com",
+				Status:   CookieStatusKept,
+				Rows:     []CookieMetaRow{{Name: "session", Path: "/", Chips: []string{"HttpOnly", "Secure"}, Expiry: "2027-01-01"}},
+				Revoked:  []RevokedCookieRow{{Name: "old_tok", Path: "/api"}},
+				SeenLine: "Seen on laptop",
+			},
+		},
+		"flag_icon.html":         struct{}{},
+		"from_machines.html":     ProposalsPage{Page: samplePage("/proposals", "Proposals"), From: ProposalsSection{All: true, Back: "/proposals", Rows: []ProposalRow{sampleProposalRow(false), hookProp}}},
+		"info_live_sync.html":    struct{}{},
+		"instruction_place.html": InstructionPlaceData{Page: samplePage("/instructions", "Instructions"), P: instrPlace},
+		"machines_list.html":     MachinesListFragment{Page: samplePage("/machines", "Machines"), Machines: machines, ConfirmForget: "laptop"},
+		"outside_hooks.html": HooksPage{
+			Page: samplePage("/hooks", "Hooks"),
+			Outside: OutsideHooksView{
+				Importable: 2,
+				Rows: []FoundHookRow{{
+					Name:       "lint-check",
+					Command:    "python3 ~/.claude/hooks/lint.py",
+					Harness:    "Claude Code",
+					Icon:       AgentMarkSVG(kernel.HarnessClaudeCode),
+					Event:      "PreToolUse",
+					Config:     "~/.claude/settings.json",
+					Timeout:    "10s",
+					Key:        "hook-out-1",
+					Importable: true,
+				}},
+			},
+		},
+		"outside_memory.html": MemoryPage{
+			Page: samplePage("/memory", "Memory"),
+			Outside: OutsideMemoryView{
+				Project:    "global",
+				Importable: 2,
+				Kept:       1,
+				Groups:     []OutsideNoteGroup{{Project: "shop", Folder: "~/.claude/projects/shop/memory", Rows: []OutsideNoteRow{{File: "MEMORY.md", State: "new", Label: "New", Key: "m-1"}}}},
+				Stray:      []StrayNoteGroup{{Name: "scratch", Key: "stray-1", Folder: "~/.claude/projects/scratch/memory", Rows: []StrayNoteRow{{File: "notes.md", Slug: "notes", State: "new", Label: "New", Key: "s-1"}}}},
+				Remote:     []RemoteOutsideNoteRow{{File: "deploy.md", Machine: "laptop", ScopeLabel: "shop", Shown: "~/.claude/projects/shop/memory/deploy.md", State: "new", ProposalID: "prop-9", KeepKey: "rk-9"}},
+			},
+		},
+		"outside_skills.html": skillsPage,
+		"problem_icon.html":   struct{}{},
+		"risk.html":           RiskPartialData{Page: samplePage("/skills", "Skills"), Risk: sampleRisk()},
+		"skill_drawer.html": SkillRowData{
+			Page:     skillsPage.Page,
+			V:        skillsPage.V,
+			Place:    skillsPage.Place,
+			PlaceRow: skillsPage.Place.Row("/skills/private/demo"),
+			Auto:     skillsPage.Auto,
+			R:        skillsPage.V.Sections[0].Rows[0],
+		},
+		"skill_drawer_fragment.html": SkillDrawerFragment{
+			Page:  skillsPage.Page,
+			V:     skillsPage.V,
+			Place: skillsPage.Place,
+			Auto:  skillsPage.Auto,
+			R:     skillsPage.V.Sections[0].Rows[0],
+		},
+		"skill_files.html": SkillFilesView{
+			Scripts:    []string{"scripts/run.sh"},
+			Entries:    []SkillFileEntry{{Href: "/skills/private/demo/file?p=scripts/run.sh", Rel: "scripts/run.sh", Dir: "scripts/", Leaf: "run.sh", Script: true}},
+			Folder:     "skills/demo",
+			AddHref:    "/skills/private/demo/file/add",
+			DeleteHref: "/skills/confirm?action=delete&s=private%2Fdemo",
+		},
+		"skill_place.html":    SkillPlaceData{Page: skillsPage.Page, P: sampleSkillPlace()},
+		"skill_row.html":      SkillRowData{Page: skillsPage.Page, V: skillsPage.V, Place: skillsPage.Place, PlaceRow: skillsPage.Place.Row("/skills/private/demo"), Auto: skillsPage.Auto, R: skillsPage.V.Sections[0].Rows[0]},
+		"updates_button.html": UpdatesPage{Page: samplePage("/skills/updates", "Updates")},
+
+		// All 52 full-page templates extending base.html
+		"add_github.html": AddGitHubPage{
+			Page:           samplePage("/skills", "Add from GitHub"),
+			RepoInput:      "n0mahd/skills",
+			Target:         "private",
+			Targets:        []TargetOption{{Value: "private", Label: "Global"}},
+			DiscoveredRepo: "n0mahd/skills",
+			DiscoveredRef:  "main",
+			SendOnSave:     true,
+			Skills: []DiscoveredSkillRow{
+				{Slug: "demo", Folder: "demo", Description: "A clean skill", TreeSHA: "abc123", FileCount: 2, GitHubURL: "https://github.com/n0mahd/skills/tree/main/demo"},
+			},
+			Rejected: []RejectedFolderRow{{Folder: "bad", Reason: "Missing SKILL.md"}},
+		},
+		"app_confirm.html": AppConfirmPage{
+			Page:              samplePage("/signin", "Confirm action"),
+			ID:                "req-1",
+			Pending:           &PendingAppConfirm{Summary: "Enable cookie sync", Code: "482-910"},
+			VerifyWindowLabel: "15 minutes",
+		},
+		"app_signin.html": AppSignInPage{
+			Page: samplePage("/signin", "Approve sign-in"),
+			ID:   "app-1",
+			Code: "123-456",
+		},
+		"artifact.html": ArtifactPage{
+			Page:              samplePage("/artifacts", "Design Report"),
+			Title:             "Design Report",
+			Slug:              "design-report",
+			Description:       "Interactive report",
+			Vis:               "Private",
+			OpenHref:          "/a/design-report/",
+			ExportHref:        "/artifacts/design-report/export.zip",
+			Tab:               "preview",
+			Tabs:              []ArtifactFilterLink{{Href: "/artifacts/design-report?tab=preview", Label: "Preview", Active: true}},
+			Shown:             2,
+			FrameSrc:          "/a/design-report/v/2/",
+			Versions:          []ArtifactVersionRow{{N: 2, Selected: true, Live: true, Href: "/artifacts/design-report?v=2", By: "owner", At: "2m ago", Files: 3, Size: "12 KB"}},
+			Files:             []ArtifactFileRow{{Href: "/a/design-report/v/2/index.html", Path: "index.html", MIME: "text/html", Size: "4 KB"}},
+			Comments:          []ArtifactCommentRow{{ID: "c1", Version: 2, Path: "index.html", By: "owner", At: "1m ago", Body: "Looks crisp"}},
+			Listener:          true,
+			SharesReady:       true,
+			Attached:          []ArtifactAttachedDomain{{Name: "docs.example.org", Status: "Live"}},
+			AttachableDomains: []string{"preview.example.org"},
+		},
+		"artifacts.html": ArtifactsPage{
+			Page:         samplePage("/artifacts", "Artifacts"),
+			Usage:        "4 MB",
+			Quota:        "1 GB",
+			DomainsCount: 1,
+			Filters:      []ArtifactFilterLink{{Href: "/artifacts", Label: "All", Active: true}},
+			EmptyLine:    "No artifacts yet.",
+			Rows:         []ArtifactListRow{{Href: "/artifacts/design-report", Title: "Design Report", Slug: "design-report", Live: "v2", Updated: "2m ago", Vis: "Private", Shares: 1}},
+			Deleted:      []DeletedArtifactRow{{Title: "Old Draft", Slug: "old-draft", Deleted: "1d ago"}},
+		},
+		"artifacts_domains.html": ArtifactsDomainsPage{
+			Page:           samplePage("/artifacts", "Custom domains"),
+			Listener:       true,
+			ListenerNext:   "/artifacts/domains",
+			Bind:           "127.0.0.1:8787",
+			BindInput:      "127.0.0.1:8787",
+			ShareURL:       "https://share.example.org",
+			Targets:        []TargetOption{{Value: "design-report", Label: "Design Report"}},
+			SelectedTarget: "design-report",
+			Rows: []ArtifactDomainRow{{
+				Name:        "docs.example.org",
+				OK:          true,
+				Status:      "Live",
+				Target:      "Design Report",
+				TargetValue: "design-report",
+				Checked:     "1m ago",
+				Points:      []string{"198.51.100.10"},
+				Open:        true,
+				Records:     []DNSRecordRow{{Type: "TXT", Name: "_mixtape.docs.example.org", Value: "verify-123"}},
+				Snippets:    []ProxySnippet{{ID: "caddy", Label: "Caddy", Text: "docs.example.org { reverse_proxy 127.0.0.1:8787 }"}},
+			}},
+		},
+		"artifacts_off.html": ArtifactsOffPage{Page: samplePage("/artifacts", "Artifacts")},
+		"board.html": BoardPage{
+			Page:                 samplePage("/board", "Board"),
+			SelectedProject:      "all",
+			MultiMachine:         true,
+			HasActiveWorkstreams: true,
+			ProjectFilters:       []BoardFilterChip{{Value: "all", Label: "All", Href: "/board", Active: true}, {Value: "mixtape", Label: "Mixtape", Href: "/board?project=mixtape"}},
+			MachineFilters:       []BoardFilterChip{{Value: "all", Label: "All", Href: "/board", Active: true}, {Value: "m-1", Label: "laptop", Href: "/board?machine=m-1", Freshness: "live"}},
+			Needs: []BoardNeedItem{
+				{
+					ID:                   "need-1",
+					ProjectSlug:          "mixtape",
+					ProjectTitle:         "Mixtape",
+					MachineID:            "m-1",
+					MachineName:          "laptop",
+					KindLabel:            "Question",
+					UpdatedLabel:         "1m ago",
+					Headline:             "Approve pure-Go webviews PR?",
+					ContextSnippet:       "All 74 templates ported and verified.",
+					Previews:             []BoardPreviewCard{{KindLabel: "HTML", Title: "preview.html", URL: "/board/preview/m-1/preview.html", IsHTML: true}},
+					RemoteActionsEnabled: true,
+					ThreadID:             "thr-1",
+					Choices:              []string{"Approve", "Request changes"},
+				},
+			},
+			Groups: []BoardWorkstreamGroup{
+				{
+					Key:      "active",
+					Label:    "In progress",
+					Subtitle: "1 active",
+					LEDClass: "pulse",
+					Rows: []BoardWorkstreamRow{{
+						ID:           "T-129d",
+						MachineID:    "m-1",
+						MachineName:  "laptop",
+						ProjectSlug:  "mixtape",
+						ProjectTitle: "Mixtape",
+						Title:        "Pure-Go Hub Templates & Views",
+						PhaseClass:   "active",
+						LEDClass:     "pulse",
+						StatusTone:   "ok",
+						StatusLabel:  "Building",
+						Branch:       "feat/t129d-go-hub-templates-assets-and-views",
+						OwnedPaths:   "internal/webviews/",
+						Verification: "scripts/check-go.sh",
+						PRURL:        "https://github.com/n0mahd/mixtape/pull/178",
+						PRNumber:     &prNum,
+					}},
+				},
+			},
+			Done:          []BoardDoneItem{{ProjectSlug: "mixtape", ProjectTitle: "Mixtape", MachineID: "m-1", Title: "Stage 2B Store", PROrCommit: "#177", CompletedAt: "1h ago"}},
+			Machines:      []BoardMachineRow{{MachineName: "laptop", FreshnessClass: "live", FreshnessLabel: "Online", LastSeen: "10s ago", ProjectsCount: 2, ThreadsCount: 4, RemoteActionsEnabled: true}},
+			RecentResults: []BoardReplyResult{{OK: true, Message: "Replied to Mixtape", When: "30s ago"}},
+		},
+		"compare.html": ComparePage{
+			Page: samplePage("/skills", "Compare"),
+			V: CompareView{
+				Files: []CompareFileRow{{Name: "SKILL.md", State: "differs", Label: "Differs"}},
+				Texts: []CompareTextBlock{{Num: "II", Name: "SKILL.md", Left: "Mixtape version", Right: "Local version"}},
+				Left:  "In Mixtape",
+				Right: "On this machine",
+				Key:   "outside:demo",
+				Take:  "/import/skill",
+				Back:  "/skills",
+			},
+		},
+		"confirm.html": ConfirmPage{
+			Page:   samplePage("/skills", "Confirm delete"),
+			Back:   "/skills",
+			Lines:  []string{"Delete private/demo"},
+			Notes:  []string{"Git keeps the history."},
+			Action: "delete",
+			Skills: []string{"private/demo"},
+			Button: "Delete",
+			Danger: true,
+		},
+		"cookies.html":              cookiesPage,
+		"cookies_off.html":          CookiesOffPage{Page: samplePage("/cookies", "Cookies")},
+		"desktop_this_machine.html": DesktopThisMachinePage{Page: samplePage("/_desktop/this-machine", "This machine"), InDesktopApp: true},
+		"edit.html": EditPage{
+			Page:       samplePage("/skills", "Edit SKILL.md"),
+			Shown:      "skills/demo/SKILL.md",
+			Base:       "abc123",
+			Back:       "/skills/private/demo",
+			Text:       "# Demo\n\nHello world.\n",
+			Note:       "Saves as one git commit.",
+			SendOnSave: true,
+			Preview:    true,
+		},
+		"hook_form.html": HookFormPage{Page: samplePage("/hooks", "New hook"), F: hookForm, SendOnSave: true},
+		"hooks.html": HooksPage{
+			Page: samplePage("/hooks", "Hooks"),
+			V: Hooks{
+				OpenKey: "global/no-rm",
+				Mixtape: []MixtapeHookRow{{
+					Name:          "no-rm",
+					ScopeKey:      "global",
+					ScopeLabel:    "Global",
+					Description:   "Guard destructive rm",
+					Event:         "Before a tool runs",
+					Matcher:       "Bash",
+					Run:           "check.py",
+					Timeout:       "10s",
+					Harnesses:     "Claude Code",
+					Path:          "hooks/no-rm/hook.toml",
+					ScriptPreview: "#!/usr/bin/env python3\n",
+					Enabled:       true,
+					OK:            true,
+					Risk:          sampleRisk(),
+				}},
+			},
+			Outside:      OutsideHooksView{Importable: 1},
+			PendingHooks: ProposalsSection{Back: "/hooks", Rows: []ProposalRow{hookProp}},
+		},
+		"instruction.html": InstructionPage{
+			Page: samplePage("/instructions", "AGENTS.md"),
+			V: InstructionDetail{
+				DOM:         "global--AGENTS-md",
+				Path:        "AGENTS.md",
+				BodyHTML:    RenderMarkdown("# Global rules\n\nKeep it simple.", nil),
+				RawMarkdown: "# Global rules\n\nKeep it simple.",
+				Risk:        sampleRisk(),
+				SizeSummary: "120 B",
+				SizeHint:    "Compact",
+				Place:       instrPlace,
+				Claude:      claudeOpt,
+				Actions:     []ActionLink{{Label: "Edit", Href: "/instructions/global/AGENTS.md/edit"}},
+			},
+		},
+		"instruction_confirm.html": InstructionConfirmPage{
+			Page:       samplePage("/instructions", "Create AGENTS.md"),
+			SendOnSave: true,
+			C: InstructionConfirm{
+				Action:      "/instructions/global/AGENTS.md/create",
+				Base:        "abc123",
+				Lines:       []string{"Creates Global AGENTS.md."},
+				Create:      true,
+				OfferClaude: "Optional bridge",
+				Undo:        "Git keeps history.",
+				Back:        "/instructions",
+				Button:      "Create",
+			},
+		},
+		"instructions.html": InstructionsPage{
+			Page: samplePage("/instructions", "Instructions"),
+			V: InstructionsList{
+				Proposals: ProposalsSection{Back: "/instructions", Rows: []ProposalRow{sampleProposalRow(false)}},
+				Sections: []InstructionSection{
+					{
+						Num:   "I",
+						Title: "Global",
+						Empty: "No files yet.",
+						Rows: []InstructionRow{{
+							DOM:        "global--AGENTS-md",
+							Name:       "AGENTS.md",
+							ScopeLabel: "Global",
+							Href:       "/instructions/global/AGENTS.md",
+							Editable:   true,
+							Risk:       sampleRisk(),
+							SizeLabel:  "120 B",
+							SizeTitle:  "120 bytes",
+							Marks:      []AgentMark{{Icon: AllAgentsMarkSVG(), Label: "Every agent has it"}},
+							Place:      instrPlace,
+						}},
+						Actions: []ActionLink{{Label: "Add file", Href: "/instructions/global/new"}},
+					},
+				},
+				OwnNum:     "II",
+				Own:        []OwnRow{{Agent: "Claude Code", Href: "/instructions/own/claude", Shown: "~/.claude/CLAUDE.md", Note: "Separate file", Icon: AgentMarkSVG(kernel.HarnessClaudeCode)}},
+				RemoteOwn:  []RemoteOwnRow{{Machine: "laptop", Agent: "Codex", AgentID: "codex", Icon: AgentMarkSVG(kernel.HarnessCodex), Shown: "~/.codex/AGENTS.md", SizeLabel: "200 B", State: "new", ProposalID: "prop-8", KeepKey: "kk-8"}},
+				Importable: 2,
+				Kept:       1,
+				Claude:     claudeOpt,
+			},
+		},
+		"machines.html": MachinesPage{
+			Page:         samplePage("/machines", "Machines"),
+			Machines:     machines,
+			PairCode:     "ABCD-1234",
+			PairHubURL:   "https://hub.example.test",
+			PairDeepLink: "mixtape://pair?hub=https://hub.example.test&code=ABCD-1234",
+			// Safe: static minimal test SVG placeholder.
+			PairQRSVG:   template.HTML(`<svg viewBox="0 0 10 10" aria-hidden="true"><rect width="10" height="10"/></svg>`),
+			PairCommand: "curl -fsSL https://hub.example.test/install | sh -s -- ABCD-1234",
+			T3Tip:       &T3OverlayTip{Machines: "laptop"},
+		},
+		"mcp.html":          mcpPage,
+		"mcp_activity.html": MCPActivityPage{Page: samplePage("/mcp", "Gateway activity"), PendingCount: 1, Servers: []string{"brave-search"}, Machines: []string{"laptop"}, Rows: []MCPActivityRow{{When: "2m ago", Server: "brave-search", Tool: "search", Machine: "laptop", VerdictClass: "badge-ok", VerdictLabel: "Allowed", Duration: "42ms", CallRef: "call_123"}}},
+		"mcp_approve.html": MCPApprovePage{
+			Page: samplePage("/mcp", "Review tool request"),
+			Req: &MCPApprovalDetail{
+				ID:              "apr-1",
+				CallRef:         "call_123",
+				Machine:         "laptop",
+				Server:          "github",
+				Tool:            "delete_issue",
+				StateLabel:      "Pending",
+				Expires:         "in 5m",
+				ArgumentsPretty: `{"issue": 42}`,
+				Pending:         true,
+			},
+		},
+		"mcp_bring_key.html": MCPBringKeyPage{
+			Page:            samplePage("/mcp", "Move secret"),
+			KeyField:        "env.API_KEY",
+			File:            "~/.claude.json",
+			Name:            "brave-search",
+			Kind:            "remote",
+			Entry:           "[servers.brave-search]\nkind = \"remote\"\n",
+			RemovesOriginal: true,
+			AgentName:       "Claude Code",
+			CopyAt:          "~/.claude.json.bak",
+			After:           "Your key now lives in the hub keystore.",
+			Agent:           "claude-code",
+			Hash:            "deadbeef",
+			Base:            "abc123",
+		},
+		"mcp_connect.html": MCPConnectPage{
+			Page:        samplePage("/mcp", "Connect credential"),
+			RequestedBy: "laptop",
+			Note:        "Needed for search",
+			SecretName:  "search",
+			LinkID:      "lnk-1",
+		},
+		"mcp_form.html": MCPFormPage{
+			Page:       samplePage("/mcp", "Add MCP server"),
+			SendOnSave: true,
+			F: MCPForm{
+				Base:             "abc123",
+				Kind:             "remote",
+				Name:             "brave-search",
+				Description:      "Web search",
+				URL:              "https://mcp.example.com/mcp",
+				AuthMode:         "key",
+				Secrets:          []MCPSecretChoice{{Name: "search", Set: true}},
+				KeySelect:        "search",
+				HeaderMode:       "bearer",
+				Mode:             "all",
+				Agents:           []FormAgentChoice{{Agent: FormAgentInfo{ID: "claude-code", Name: "Claude Code", Icon: AgentMarkSVG(kernel.HarnessClaudeCode)}, Checked: true}},
+				MachinesMode:     "all",
+				Machines:         []MCPMachineChoice{{Name: "laptop", Checked: true, Paired: true}},
+				HasGatewayPolicy: true,
+			},
+		},
+		"mcp_tools.html": MCPToolsPage{
+			Page:           samplePage("/mcp", "brave-search tools"),
+			Server:         "brave-search",
+			Kind:           "Remote",
+			HealthClass:    "ok",
+			HealthLabel:    "Healthy",
+			CheckedWhen:    "1m ago",
+			IsOAuth:        true,
+			OAuthConnected: true,
+			TryTool:        "search",
+			TryInput:       `{"q":"mixtape"}`,
+			TryOutput:      `{"results":[]}`,
+			Tools:          []MCPToolRow{{Name: "search", Description: "Search the web", EffectLabel: "Read-only", Params: "q: string", SchemaPretty: `{"type":"object"}`, SampleJSON: `{"q":""}`}},
+		},
+		"memory.html": MemoryPage{
+			Page:  samplePage("/memory", "Memory"),
+			Dream: sampleDreamView(),
+			From:  ProposalsSection{Back: "/memory", Rows: []ProposalRow{sampleProposalRow(false)}},
+			V: MemoryList{
+				Select:     true,
+				SelectHref: "/memory",
+				Back:       "/memory",
+				Total:      1,
+				Hosts:      []Choice{{Value: "", Label: "All hosts", Checked: true}},
+				Kinds:      []Choice{{Value: "", Label: "All", Checked: true}},
+				Rows: []MemoryRow{{
+					Name:        "deploy",
+					File:        "memory/deploy.md",
+					Href:        "/memory/deploy",
+					Description: "Deployment checklist",
+					Source:      &AgentMark{Icon: AgentMarkSVG(kernel.HarnessClaudeCode), Label: "Claude Code"},
+					Risk:        sampleRisk(),
+					Host:        "hub-box",
+					Kind:        "Reference",
+					KindClass:   "kind-ref",
+				}},
+			},
+			Outside: OutsideMemoryView{Project: "global", Importable: 1, Groups: []OutsideNoteGroup{{Project: "shop", Folder: "~/.claude/projects/shop/memory", Rows: []OutsideNoteRow{{File: "MEMORY.md", State: "new", Label: "New", Key: "m-1"}}}}},
+		},
+		"memory_confirm.html": MemoryConfirmPage{
+			Page:    samplePage("/memory", "Delete notes"),
+			Back:    "/memory",
+			Targets: []MemoryConfirmTarget{{Name: "deploy", File: "memory/deploy.md"}},
+			Button:  "Delete 1 note",
+		},
+		"memory_page.html": MemoryDetailPage{
+			Page: samplePage("/memory", "deploy"),
+			V: MemoryDetail{
+				Name:        "deploy",
+				File:        "memory/deploy.md",
+				CopySlug:    "deploy-copy",
+				Description: "Deployment notes",
+				BodyHTML:    RenderMarkdown("# Deploy\n\nSee [[index]].", map[string]struct{}{"index": {}}),
+				RawMarkdown: "# Deploy\n\nSee [[index]].",
+				Risk:        sampleRisk(),
+				Source:      &AgentMark{Icon: AgentMarkSVG(kernel.HarnessClaudeCode), Label: "Claude Code"},
+				Kind:        "Reference",
+				KindClass:   "kind-ref",
+				Host:        "hub-box",
+				Path:        "memory/deploy.md",
+				Import:      &MemoryImport{Key: "m-1", Scope: "global", SigninHref: "/signin"},
+				CanDelete:   true,
+				Links:       []LinkRow{{Name: "index", Exists: true}},
+				Backlinks:   []string{"index"},
+			},
+		},
+		"not_found.html": NotFoundPage{Page: samplePage("/missing", "Not found")},
+		"oauth_authorize.html": OAuthAuthorizePage{
+			Page:                samplePage("/oauth", "Connect App"),
+			ClientName:          "Claude Desktop",
+			RedirectOrigin:      "https://claude.ai",
+			ClientID:            "client-123",
+			RedirectURI:         "https://claude.ai/callback",
+			CodeChallenge:       "challenge",
+			CodeChallengeMethod: "S256",
+			RequestedScope:      "read_write",
+			Resource:            "https://hub.example.test/mcp",
+			State:               "state-1",
+			AllowWrite:          true,
+		},
+		"overview.html": OverviewPage{
+			Page:       samplePage("/", "Mixtape"),
+			BoardNeeds: &BoardOverviewBanner{Count: 2, TopHeadline: "Review Go templates", TopContext: "Mixtape · laptop"},
+			Start: &StartGuide{
+				Done: 1,
+				Steps: []StartStep{
+					{Num: 1, Title: "Create passkey", Detail: "Done", Done: true, OfferKind: OfferNone},
+					{Num: 2, Title: "Turn on background sync", Detail: "One passkey tap", Primary: true, OfferKind: OfferVerify},
+					{Num: 3, Title: "Pair a machine", Detail: "Connect your laptop", OfferKind: OfferLink, OfferLbl: "Add a machine", OfferHref: "/machines"},
+				},
+			},
+			SyncNotice: &SyncNotice{Kind: SyncNoticeNeedsTap, Text: "1 new passkey waits to be sent"},
+			Held:       []HeldUpdate{{Name: "demo", Href: "/skills/updates/private/demo", Reason: "Edited locally", Source: "n0mahd/skills", Flags: []string{"Script"}}},
+			V: Overview{
+				Tiles:    []Tile{{Stripe: "skills", Label: "Skills", Count: 12, Detail: "10 global · 2 in projects", Href: "/skills"}},
+				Problems: []ProblemRow{{Path: "hooks/broken/hook.toml", Message: "Missing script"}},
+				Repairs:  []HookRepairRow{{Name: "guard", Action: "script", Script: "~/.local/bin/guard.sh"}},
+				Flagged:  []FlaggedItem{{What: "Skill", Name: "demo", Summary: "Script or HTML", Href: "/skills/private/demo"}},
+				Notices: []Notice{
+					{Text: "Background sync paused", Href: "/settings#sync", Action: "Open", Category: NoticeCategorySync},
+					{Text: "1 skill needs Claude link", Href: "/skills", Action: "Open", Category: NoticeCategoryAttention},
+					{Text: "2 notes on laptop aren't in Mixtape yet", Href: "/memory#outside", Action: "Import", Category: NoticeCategoryIncoming},
+				},
+			},
+		},
+		"proposals.html": ProposalsPage{
+			Page: samplePage("/proposals", "Proposals"),
+			From: ProposalsSection{All: true, Back: "/proposals", Rows: []ProposalRow{sampleProposalRow(false), hookProp}},
+		},
+		"send_check.html": SendCheckPage{Page: samplePage("/send", "Check next update")},
+		"send_review.html": SendReviewPage{
+			Page:       samplePage("/send", "Review update"),
+			ID:         "pend-1",
+			Next:       "/?sent=1",
+			Back:       "/",
+			Code:       "A1B2-C3D4",
+			Keys:       []ReviewKeyRow{{Added: true, Text: "Added Laptop passkey"}},
+			Trusted:    []string{"Laptop"},
+			Builds:     []ReviewBuildRow{{Target: "linux/amd64", Text: "sha256:abcdef"}},
+			BuildsNum:  "II",
+			ShowHooks:  true,
+			HooksNum:   "III",
+			Hooks:      []ReviewHookRow{{New: true, Name: "no-rm", Description: "Guard rm", When: "PreToolUse", Matcher: "Bash", Carries: []string{"check.py"}, Outside: []string{"/usr/local/bin/x"}, Machines: "laptop", Files: []ReviewFileView{{Name: "check.py", Text: "#!/bin/sh\n"}}}},
+			MCPNum:     "IV",
+			MCP:        []ReviewMCPRow{{New: true, Name: "browser", Description: "Playwright", Facts: []FactPair{{Key: "Command", Value: "npx"}}}},
+			FlaggedNum: "V",
+			Flagged:    []ReviewFlaggedFile{{Name: "skills/demo/SKILL.md", Risk: sampleRisk()}},
+			Others:     &OthersView{Line: "1 note changed", Names: []string{"memory/deploy.md"}},
+		},
+		"settings.html": SettingsPage{
+			Page:                 samplePage("/settings", "Settings"),
+			Sync:                 &SettingsSyncView{State: SyncStateSynced, Problem: "", NeedsTap: ""},
+			AutoUpdateAll:        true,
+			PushAfterSave:        false,
+			HubVersion:           "0.9.0",
+			HubUpdateStatus:      "Up to date",
+			HubUpdateAvailable:   true,
+			HubUpdateActionLabel: "Update to v0.9.1",
+			OffersSend:           true,
+			Waiting:              "2 unsent edits",
+			Updates:              []UpdateHistoryRow{{Number: 14, Date: "2026-12-20", Passkey: "Laptop", Summary: "Updated demo skill", AutoSynced: true}},
+			Keys:                 []SettingsKeyRow{{ID: "k1", Name: "Laptop", Added: "2026-12-01", LastUsed: "just now"}, {ID: "k2", Name: "Phone", Added: "2026-12-02", LastUsed: "yesterday"}},
+			PasskeyVerification: PasskeyVerificationView{
+				CurrentSecs:  900,
+				Options:      []PasskeyWindowOption{{Secs: 0, Label: "Every time"}, {Secs: 900, Label: "15 minutes", Selected: true}},
+				UnlockedLeft: "12m",
+			},
+			NewToken:                  &NewCLITokenView{Name: "workstation", Command: "mxtp login https://hub.example.test", Token: "example-cli-output"},
+			Tokens:                    []CLITokenRow{{ID: "t1", Name: "workstation", Created: "2026-12-10", LastUsed: "1h ago"}},
+			RemoteMCPURL:              "https://hub.example.test/mcp",
+			OAuthProtectedResourceURL: "https://hub.example.test/.well-known/oauth-protected-resource",
+			OAuthAuthServerURL:        "https://hub.example.test/.well-known/oauth-authorization-server",
+			ConnectedApps:             []ConnectedAppRow{{ID: "app1", Name: "Claude Desktop", ScopeLabel: "Read & write", Created: "2026-12-15", LastUsed: "5m ago"}},
+			Dream:                     sampleDreamView(),
+			Subagents:                 true,
+			Cookies:                   &cookiesOn,
+			Artifacts:                 &SettingsArtifactsView{Enabled: true, Listener: true, DomainsActive: 1, DomainsTotal: 1, Bind: "127.0.0.1:8787", BindInput: "127.0.0.1:8787", ShareURL: "https://share.example.org", Usage: "4 MB", Quota: "1 GB", Percent: 1},
+			GatewaySummary:            GatewayUseSummary{Total: 10, Allowed: 9, Denied: 1, LatestServer: "brave-search", LatestTool: "search", LatestWhen: "1m ago", LatestAllowed: true},
+		},
+		"signin.html": SignInPage{
+			Page:     samplePage("/signin", "Sign in"),
+			Mode:     SignInModeSignIn,
+			Login:    "owner@example.test",
+			TimeLeft: "14m",
+			Next:     "/",
+		},
+		"skill.html": SkillPage{
+			Page: samplePage("/skills", "demo"),
+			P:    sampleSkillPlace(),
+			V: SkillDetail{
+				Name:        "demo",
+				Home:        "private",
+				Description: "A demonstration skill",
+				BodyHTML:    RenderMarkdown("# Demo\n\nInstructions here.", nil),
+				RawMarkdown: "# Demo\n\nInstructions here.",
+				CopySlug:    "demo-copy",
+				LivesIn:     "Global",
+				Path:        "skills/demo/SKILL.md",
+				Source:      "n0mahd/skills",
+				Author:      "n0mahd",
+				Homepage:    "https://example.com/demo",
+				GitHubURL:   "https://github.com/n0mahd/skills/tree/main/demo",
+				Requires:    []string{"git"},
+				Risk:        sampleRisk(),
+				Agents:      []AgentState{{Icon: AgentMarkSVG(kernel.HarnessClaudeCode), Name: "Claude Code", State: "Linked", Class: "ok"}},
+				Machines: SkillMachines{
+					Show:       true,
+					Open:       true,
+					Summary:    "All machines",
+					Helper:     "Synced to every paired machine.",
+					ResetLabel: "Use on all machines",
+					Rows:       []SkillMachineRow{{Name: "hub-box", Hub: true, Subtitle: "Synced", Active: true, NextMode: "exclude", FlipOnValue: "include", FlipOffValue: "exclude"}},
+				},
+			},
+			Files:      SkillFilesView{Entries: []SkillFileEntry{{Href: "/skills/private/demo/file?p=SKILL.md", Rel: "SKILL.md", Leaf: "SKILL.md"}}, Folder: "skills/demo"},
+			Differs:    []string{"Codex not synced yet"},
+			UpdateHref: "/skills/updates/private/demo",
+		},
+		"skill_file.html": SkillFilePage{
+			Page:       samplePage("/skills", "SKILL.md"),
+			HTML:       RenderMarkdown("# File\n\nBody.", nil),
+			Text:       "# File\n\nBody.",
+			Script:     false,
+			Skill:      "demo",
+			SkillHref:  "/skills/private/demo",
+			Shown:      "skills/demo/SKILL.md",
+			RenameHref: "/skills/private/demo/file/rename?p=SKILL.md",
+			DeleteHref: "/skills/private/demo/file/delete?p=SKILL.md",
+		},
+		"skill_file_change.html": SkillFileChangePage{
+			Page:   samplePage("/skills", "Add file"),
+			Stage:  "form",
+			Action: "/skills/private/demo/file/add",
+			Op:     "add",
+			Path:   "references/notes.md",
+			Folder: "skills/demo",
+			Text:   "Notes",
+			Cancel: "/skills/private/demo",
+		},
+		"skill_new.html": SkillNewPage{
+			Page:        samplePage("/skills", "New skill"),
+			Name:        "pdf-tools",
+			Description: "Inspect and merge PDFs",
+			Max:         200,
+			Place:       "global",
+			Project:     "shop",
+		},
+		"skill_place_step.html": SkillPlaceStepPage{
+			Page:     samplePage("/skills", "Move skill"),
+			Refused:  "A skill with that name already exists.",
+			BackHref: "/skills/private/demo",
+		},
+		"skills.html": skillsPage,
+		"subagent.html": SubagentPage{
+			Page: samplePage("/subagents", "code-reviewer"),
+			V: SubagentDetail{
+				Name:        "code-reviewer",
+				Description: "Reviews diffs for bugs",
+				BodyHTML:    RenderMarkdown("# Reviewer\n\nCheck security first.", nil),
+				Fields:      []FactPair{{Key: "Model", Value: "inherit"}},
+				File:        "agents/code-reviewer.md",
+			},
+		},
+		"subagent_new.html": SubagentNewPage{
+			Page:        samplePage("/subagents", "New subagent"),
+			Name:        "code-reviewer",
+			Description: "Reviews diffs for bugs",
+			Max:         200,
+		},
+		"subagents.html": SubagentsPage{
+			Page: samplePage("/subagents", "Subagents"),
+			V: SubagentsList{
+				Proposals:     ProposalsSection{Back: "/subagents", Rows: []ProposalRow{sampleProposalRow(false)}},
+				Stored:        []StoredSubagentRow{{Name: "code-reviewer", Description: "Reviews diffs"}},
+				Outside:       []OutsideSubagentRow{{Name: "triage", Agent: "Claude Code", Icon: AgentMarkSVG(kernel.HarnessClaudeCode), Shown: "~/.claude/agents/triage.md", State: "new", Key: "sa-1"}},
+				RemoteOutside: []RemoteOutsideSubagentRow{{Name: "qa", Agent: "Codex", Machine: "laptop", Icon: AgentMarkSVG(kernel.HarnessCodex), Shown: "~/.codex/agents/qa.md", State: "new", ProposalID: "prop-10", KeepKey: "kk-10"}},
+				Importable:    2,
+			},
+		},
+		"subagents_off.html": SubagentsOffPage{Page: samplePage("/subagents", "Subagents")},
+		"tidy.html": TidyPage{
+			Page: samplePage("/skills", "Tidy up"),
+			V: TidyView{
+				Outside: []TidyOutsideRow{{Name: "local-skill", Source: "~/.claude/skills/local-skill", Field: "o0", Key: "k0"}},
+				Differs: []TidyLinkRow{{Name: "diff-skill", Href: "/import/skill/compare?key=diff-skill"}},
+				Projects: []TidyProjectSection{{
+					Num:         "II",
+					Name:        "shop",
+					Duplicates:  []TidyDuplicateRow{{Name: "dup", Note: "In both Global and shop", Compare: "/compare", Field: "d0", ID: "dup"}},
+					ClaudeOnly:  []TidyCheckRow{{ID: "c0", Name: "legacy", Note: "Move to .agents/skills"}},
+					SwitchedOff: []TidyCheckRow{{ID: "s0", Name: "paused", Note: "Turn back on"}},
+				}},
+			},
+		},
+		"update.html": UpdatePage{
+			Page:        samplePage("/skills", "Update demo"),
+			Source:      "n0mahd/skills",
+			State:       "Update available",
+			Checked:     true,
+			CanApply:    true,
+			SendOnSave:  true,
+			Action:      "/skills/updates/private/demo",
+			LocalPin:    "aaa",
+			UpstreamPin: "bbb",
+			Files:       []UpdateFileView{{N: 0, Path: "SKILL.md", Change: "Modified", Fate: "Conflict", Clash: true, Lines: []DiffLine{{Class: "add", Text: "+new\n"}}}},
+			LockNote:    "Updates skills-lock.json.",
+		},
+		"updates.html": UpdatesPage{
+			Page:          samplePage("/skills", "Updates"),
+			Updatable:     1,
+			AutoUpdateAll: true,
+			SendOnSave:    true,
+			Checked:       "2026-12-20 02:00",
+			Rows:          []UpdateRow{{Name: "demo", HomeKey: "private", State: "Update available", Source: "n0mahd/skills", AutoUpdates: true, AutoOverride: "default", Href: "/skills/updates/private/demo"}},
+		},
+		"updates_all.html": UpdatesAllPage{
+			Page:       samplePage("/skills", "Update all"),
+			Checked:    true,
+			Applicable: 1,
+			Conflicts:  1,
+			Flagged:    1,
+			SendOnSave: true,
+			SyncActive: true,
+			Rows: []UpdatesAllRow{
+				{Index: &idx0, LocalPin: "aaa", UpstreamPin: "bbb", Key: "private/demo", Name: "demo", ClassLabel: "Clean", Detail: "1 file", Source: "n0mahd/skills", Short: "Clean", Href: "/skills/updates/private/demo"},
+				{Index: nil, Key: "private/flagged", Name: "flagged-skill", ClassLabel: "Flagged", Detail: "Review required", Source: "n0mahd/skills", Short: "Flagged", Href: "/skills/updates/private/flagged", Flags: []string{"Script added"}},
+			},
+		},
+	}
+}
+
+func TestAllTemplatesCompileAndRender(t *testing.T) {
+	t.Parallel()
+
+	// 1. Verify exact 74/74 template filename parity with crates/mixtape-web/templates/.
+	rustDir := filepath.Join("..", "..", "crates", "mixtape-web", "templates")
+	rustEntries, err := os.ReadDir(rustDir)
+	if err != nil {
+		t.Fatalf("read rust templates dir: %v", err)
+	}
+	var rustNames []string
+	for _, e := range rustEntries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".html") {
+			rustNames = append(rustNames, e.Name())
+		}
+	}
+	sort.Strings(rustNames)
+
+	eng, err := NewEngine()
+	if err != nil {
+		t.Fatalf("NewEngine() failed: %v", err)
+	}
+	goNames := eng.TemplateNames()
+	if len(rustNames) != 74 {
+		t.Fatalf("expected 74 Rust templates, found %d", len(rustNames))
+	}
+	if len(goNames) != len(rustNames) {
+		t.Fatalf("template count mismatch: rust=%d go=%d", len(rustNames), len(goNames))
+	}
+	for i := range rustNames {
+		if rustNames[i] != goNames[i] {
+			t.Fatalf("template mismatch at %d: rust=%q go=%q", i, rustNames[i], goNames[i])
+		}
+	}
+
+	// 2. Render EVERY SINGLE ONE of the 74 templates with realistic non-empty structs.
+	fixtures := allTemplateFixtures()
+	if len(fixtures) != 74 {
+		t.Fatalf("expected 74 test fixtures, have %d", len(fixtures))
+	}
+
+	inlineStyleOrHandler := regexp.MustCompile(`(?i)\s(?:style|onclick|onerror|onload|onmouseover)\s*=`)
+
+	for _, name := range goNames {
+		data, ok := fixtures[name]
+		if !ok {
+			t.Fatalf("missing test fixture for template %q", name)
+		}
+		rendered, renderErr := eng.RenderString(name, data)
+		if renderErr != nil {
+			t.Errorf("template %s failed to render: %v", name, renderErr)
+			continue
+		}
+		if strings.TrimSpace(rendered) == "" {
+			t.Errorf("template %s rendered empty HTML", name)
+			continue
+		}
+		if strings.Contains(rendered, "<no value>") {
+			t.Errorf("template %s leaked <no value>", name)
+		}
+		if loc := inlineStyleOrHandler.FindString(rendered); loc != "" {
+			t.Errorf("template %s violated Hub CSP with inline style/handler %q", name, loc)
+		}
+	}
+
+	// 3. Assert critical layout, navigation, update-rail, and E2E landmarks.
+	overviewHTML, err := eng.RenderString("overview.html", fixtures["overview.html"])
+	if err != nil {
+		t.Fatalf("render overview.html: %v", err)
+	}
+	for _, landmark := range []string{
+		`<!doctype html>`,
+		`data-ui-gen="42"`,
+		`<meta name="mixtape-csrf" content="test-csrf-token-value">`,
+		`class="rail-toggle"`,
+		`id="nav-rail"`,
+		`id="rail-update"`,
+		`id="rail-update-btn"`,
+		`id="rail-update-pop"`,
+		`href="/skills"`,
+		`href="/settings"`,
+		`name="csrf" value="test-csrf-token-value"`,
+		`data-board-overview-banner`,
+	} {
+		if !strings.Contains(overviewHTML, landmark) {
+			t.Errorf("overview.html missing landmark %q", landmark)
+		}
+	}
+
+	settingsHTML, err := eng.RenderString("settings.html", fixtures["settings.html"])
+	if err != nil {
+		t.Fatalf("render settings.html: %v", err)
+	}
+	for _, landmark := range []string{
+		`data-hub-updates`,
+		`data-current-version="0.9.0"`,
+		`id="rail-update"`,
+		`id="sync"`,
+		`id="passkeys"`,
+		`id="cli-tokens"`,
+		`id="connected-apps"`,
+		`id="dreaming"`,
+		`id="subagents"`,
+		`id="browser-signins"`,
+		`id="artifacts"`,
+		`id="gateway-log"`,
+		`name="csrf" value="test-csrf-token-value"`,
+	} {
+		if !strings.Contains(settingsHTML, landmark) {
+			t.Errorf("settings.html missing landmark %q", landmark)
+		}
+	}
+}
+
+func TestTemplateAutoEscapingBlocksXSS(t *testing.T) {
+	t.Parallel()
+
+	eng := DefaultEngine()
+	payload := `"><script>alert('xss')</script><img src=x onerror=alert(1)>`
+
+	page := samplePage("/skills", payload)
+	page.Flash = payload
+	page.Hub = payload
+	sp := SkillPage{
+		Page: page,
+		P:    sampleSkillPlace(),
+		V: SkillDetail{
+			Name:        payload,
+			Home:        "private",
+			Description: payload,
+			BodyHTML:    RenderMarkdown(payload, nil),
+			RawMarkdown: payload,
+			Path:        "skills/" + payload + "/SKILL.md",
+		},
+	}
+
+	rendered, err := eng.RenderString("skill.html", sp)
+	if err != nil {
+		t.Fatalf("render skill.html with XSS payload: %v", err)
+	}
+	if strings.Contains(rendered, "<script>alert('xss')</script>") {
+		t.Fatalf("raw <script> payload escaped into skill.html")
+	}
+	if strings.Contains(rendered, "<img src=x onerror=alert(1)>") {
+		t.Fatalf("raw <img> tag escaped into skill.html")
+	}
+	if !strings.Contains(rendered, "&lt;script&gt;") {
+		t.Fatalf("expected auto-escaped script entity in skill.html")
+	}
+	// Verify markdown output itself stripped the onerror attribute completely.
+	if strings.Contains(string(sp.V.BodyHTML), "onerror") || strings.Contains(string(sp.V.BodyHTML), "<script") {
+		t.Fatalf("markdown body retained unsafe markup: %s", sp.V.BodyHTML)
+	}
+	// Verify Breakable escapes hostile path inputs while preserving <wbr>.
+	b := string(Breakable("a/b<script>alert(1)</script>/c"))
+	if strings.Contains(b, "<script>") {
+		t.Fatalf("Breakable failed to escape script tag: %s", b)
+	}
+	if !strings.Contains(b, "/<wbr>") {
+		t.Fatalf("Breakable missing <wbr>: %s", b)
+	}
+}

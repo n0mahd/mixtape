@@ -1,0 +1,41 @@
+{{define "skill_drawer.html"}}      {{if .R.Description}}<p class="drawer-desc">{{.R.Description}}</p>{{end}}
+      {{template "_risk_ack.html" (riskAck .Page .R.Risk (.V.OpenHref .R.Key) false)}}
+      {{if .R.OtherReasons}}<ul class="reasons">{{range .R.OtherReasons}}<li>{{.}}</li>{{end}}</ul>{{end}}
+      {{if .PlaceRow}}
+      {{template "skill_place.html" (skillPlaceData .Page .PlaceRow)}}
+      {{else}}
+      <ul class="agent-states">
+        {{range .R.Agents}}<li class="agent-state {{.Class}}"><span class="agent-state-mark" role="img" aria-label="{{.Name}}: {{.State}}" title="{{.Name}}: {{.State}}">{{.Icon}}{{.Badge}}</span></li>{{end}}
+      </ul>
+      {{end}}
+      {{with (.Auto.Row .R.Key)}}
+      <form class="inherit-line" method="post" action="/skills/updates/auto"{{if $.Auto.Send}} data-send-on-save{{end}} id="auto-{{$.R.Key}}" data-optimistic data-refresh="auto-{{$.R.Key}}">
+        <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+        <input type="hidden" name="scope" value="{{.Scope}}">
+        <input type="hidden" name="name" value="{{$.R.Name}}">
+        <input type="hidden" name="next" value="/skills?scope={{$.Page.Scope}}&amp;open={{$.R.Key}}">
+        <button type="submit" class="toggle" name="mode" value="{{if .On}}off{{else}}on{{end}}" data-flip role="switch" aria-checked="{{.On}}" aria-label="Auto-update {{$.R.Name}}: {{.State}}"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Auto-update</span><span class="toggle-state">{{.State}}</span></button>
+        {{if .Overridden}}<button type="submit" class="link-cap link-button" name="mode" value="default">Use the default</button>{{end}}
+        <span class="warn-note" data-error hidden role="alert"></span>
+      </form>
+      <p class="toggle-why">When on, clean updates from <span class="mono">{{if $.R.Source}}{{$.R.Source}}{{else}}GitHub{{end}}</span> come in on their own. It stops and asks if you edit the skill or an update adds a script.</p>
+      {{end}}
+      {{if .R.HasProvenance}}
+      <dl class="facts drawer-facts">
+        {{if and .R.ToolTag (ne .R.DisplaySource .R.ToolTag)}}<dt>Tool</dt><dd class="mono">{{.R.ToolTag}}</dd>{{end}}
+        {{if .R.DisplaySource}}<dt>Source</dt><dd class="mono">{{.R.DisplaySource}}</dd>{{end}}
+        {{if .R.Author}}<dt>Author</dt><dd>{{.R.Author}}</dd>{{end}}
+        {{if .R.Homepage}}<dt>Homepage</dt><dd><a class="link-cap" href="{{.R.Homepage}}" target="_blank" rel="noopener noreferrer">{{breakable .R.Homepage}}</a></dd>{{end}}
+      </dl>
+      {{end}}
+      {{with .R.DrawerMachines}}
+      <p class="drawer-machines"><span>{{.Headline}}</span>{{if .Detail}} · <span>{{.Detail}}</span>{{end}}{{if .ManageHref}} · <a class="link-cap" href="{{.ManageHref}}">Manage machines</a>{{end}}</p>
+      {{end}}
+      <div class="drawer-foot"{{if .PlaceRow}} id="foot-{{.PlaceRow.DOM}}"{{end}}>
+        <span class="mono muted">{{if .R.Path}}{{breakable .R.Path}}{{if eq .R.Files 1}} · 1 more file{{else if gt .R.Files 1}} · {{.R.Files}} more files{{end}}{{end}}{{if .R.AlsoGlobal}} · also global{{end}}{{if and .PlaceRow .PlaceRow.Badge}} · used in {{lower .PlaceRow.Badge}}{{end}}</span>
+        <span class="drawer-links">
+          {{if .R.Href}}<a class="link-cap" href="{{.R.Href}}">Read the skill</a>{{end}}
+          {{if .R.GitHubURL}}<a class="link-cap" href="{{.R.GitHubURL}}" target="_blank" rel="noopener noreferrer">Open on GitHub</a><button type="button" class="link-cap link-button" data-copy="{{.R.GitHubURL}}" data-js-only>Copy URL</button>{{end}}
+          {{if and .Page.SignedIn .R.Home (ne .R.Home "public")}}<a class="link-cap warn" href="/skills/confirm?action=delete&amp;s={{.R.Home}}%2F{{.R.Name}}&amp;back={{.V.BackEnc}}">Delete…</a>{{end}}
+        </span>
+      </div>{{end}}

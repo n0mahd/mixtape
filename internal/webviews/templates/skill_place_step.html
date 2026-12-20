@@ -1,0 +1,8 @@
+{{define "content"}}
+<section class="place-step">
+  {{if .Refused}}
+  <p class="marginalia warn-note" role="alert">{{.Refused}}</p>
+  <p><a class="link-cap" href="{{.BackHref}}">Back</a></p>
+  {{end}}
+</section>
+{{end}}

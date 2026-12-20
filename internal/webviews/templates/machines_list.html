@@ -1,0 +1,79 @@
+{{define "machines_list.html"}}<div id="machine-list" class="machine-list" data-poll="/machines/list">
+  {{range .Machines}}
+  {{$m := .}}
+  <section class="ledger{{if and (not .Hub) (not .Clients)}} unpaired{{end}}">
+    <div class="ledger-head">
+      <h2>{{.Name}}</h2>
+      {{if .Hub}}<span class="badge">Hub</span>{{end}}
+      <span class="ledger-sum">{{.Summary}}</span>
+      {{if and (not .Hub) $.Page.SignedIn}}
+      <div class="ledger-actions">
+        {{if not .Clients}}
+        <form method="post" action="/machines/pair" class="inline-form">
+          <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+          <button class="button-ink button-sm" type="submit" aria-label="Pair {{.Name}}">Pair</button>
+        </form>
+        {{end}}
+        <details class="confirm-remove" data-key="forget/{{.Name}}"{{if equalFold $.ConfirmForget .Name}} open{{end}}>
+          <summary class="button-plain button-sm" title="Remove {{.Name}}" aria-label="Remove {{.Name}}">Remove</summary>
+          <form method="post" action="/machines/forget" class="confirm-box">
+            <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+            <input type="hidden" name="name" value="{{.Name}}">
+            <input type="hidden" name="confirm" value="1">
+            <span class="confirm-text">Remove <strong>{{.Name}}</strong>?{{if .Clients}} Paired accounts stop working; files on it stay.{{end}}</span>
+            <button class="button-plain button-sm" type="button" data-close-details>Cancel</button>
+            <button class="button-plain button-sm warn-btn" type="submit">Remove</button>
+          </form>
+        </details>
+      </div>
+      {{else if and (not .Hub) (not .Clients) $.Page.CanSignIn}}
+      <div class="ledger-actions">
+        <a class="button-plain button-sm" href="/signin?next=/machines" aria-label="Sign in to pair {{.Name}}">Pair</a>
+      </div>
+      {{end}}
+    </div>
+    {{range .Clients}}
+    {{$c := .}}
+    <div class="row static client-row">
+      <div class="row-main"><span class="row-name">{{.User}}</span><span class="row-desc {{.Class}}">{{.Status}}</span>{{if .Next}}<span class="row-desc muted">{{.Next}}</span>{{end}}{{if .Version}}<span class="row-desc muted client-version">{{.Version}}</span>{{end}}{{if .KeptEdits}}<span class="row-desc" title="In ~/.local/state/mixtape-client/replaced. Make the change in Mixtape to keep it.">{{.KeptEdits}}</span>{{end}}{{if .SuggestRun}}<noscript><span class="row-desc muted">Run <code class="mono">mxtp run</code> on {{$m.Name}} to sync now.</span></noscript>{{end}}{{range $idx, $p := .Problems}}{{if $p.Whole}}<p class="problem-line fault">{{template "problem_icon.html" $}}<span>{{$p.Headline}}</span></p>{{else}}<details class="fault" data-key="fault/{{$c.ID}}/{{add $idx 1}}"><summary class="problem-line">{{template "problem_icon.html" $}}<span>{{$p.Headline}}</span><span class="chev" aria-hidden="true"></span></summary><p class="fault-detail">{{$p.Detail}}</p></details>{{end}}{{end}}</div>
+      {{if or .SuggestRun $.Page.SignedIn}}
+      <div class="client-actions">
+        {{if .SuggestRun}}
+        <button class="button-plain button-sm" type="button" data-copy="mxtp run" data-js-only title="Copy mxtp run to trigger an immediate sync pass on {{$m.Name}}" aria-label="Copy sync command for {{$m.Name}}">Copy sync command</button>
+        {{end}}
+        {{if $.Page.SignedIn}}
+        {{template "confirm_cancel" (confirmCancel (printf "unpair/%s" .ID) "Unpair" (printf "/machines/%s/remove" .ID) $.Page.CSRF "Unpair " .User "? Its token stops working; files stay." "Unpair" "button-plain button-sm" (printf "Unpair %s on %s" .User $m.Name) (printf "Unpair %s on %s" .User $m.Name) "" "button-sm" "button-plain button-sm warn-btn" "" false)}}
+        {{end}}
+      </div>
+      {{end}}
+    </div>
+    <div class="row static gateway-row">
+      <span class="row-main"><span class="row-desc">{{.Gateway}}</span></span>
+      {{if and $.Page.SignedIn .GatewayLive}}
+      {{template "confirm_cancel" (confirmCancel (printf "revoke/%s" .ID) "Revoke" (printf "/machines/%s/gateway/revoke" .ID) $.Page.CSRF "Revoke? Its agents lose hub MCP servers." "" "" "Revoke" "button-plain button-sm" "" (printf "Revoke the gateway token of %s on %s" .User $m.Name) (printf "revoke_gateway:%s" .ID) "button-sm" "button-plain button-sm warn-btn" "" false)}}
+      {{end}}
+    </div>
+    {{end}}
+    {{if .Harnesses}}
+    <ul class="rows">
+      {{range .Harnesses}}
+      <li>
+        <details class="row" data-key="{{$m.Name}}/{{.Name}}">
+          <summary>
+            <span class="mark lead" aria-hidden="true">{{.Icon}}</span>
+            <span class="row-name agent-name">{{.Name}}</span>
+            <span class="cell">{{.Skills}}{{if .SkillsOutside}} · {{.SkillsOutside}}{{end}}{{if .SkillsBroken}} · <span{{if .SkillsBrokenClass}} class="{{.SkillsBrokenClass}}"{{end}}>{{.SkillsBroken}}</span>{{end}}</span>
+            <span class="cell{{if .InstructionsClass}} {{.InstructionsClass}}{{end}}">{{.Instructions}}</span>
+            <span class="cell muted">{{range $i, $part := .HookParts}}{{if gt $i 0}} · {{end}}<span class="cell-part">{{$part}}</span>{{end}}</span>
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer"><ul class="list-plain mono muted">{{range .Dirs}}<li>{{.}}</li>{{end}}</ul></div>
+        </details>
+      </li>
+      {{end}}
+    </ul>
+    {{if .Absent}}<p class="ledger-note">Not set up here: {{join .Absent ", "}}.</p>{{end}}
+    {{end}}
+  </section>
+  {{end}}
+</div>{{end}}

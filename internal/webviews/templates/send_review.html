@@ -1,0 +1,108 @@
+{{define "content"}}
+<div class="sections">
+  <section class="section" data-passkey data-pending="{{.ID}}" data-next="{{.Next}}" data-back="{{.Back}}">
+    {{if or .Keys .Trusted}}
+    <div class="section-head"><span class="num">I</span><h2>Passkeys</h2><span class="count">{{if not .Keys}}{{len .Trusted}}{{else}}{{len .Keys}}{{end}}</span></div>
+    <ul class="rows">
+      {{range .Keys}}
+      <li><div class="row static">{{if .Added}}<span class="mark lead" role="img" aria-label="Added" title="Added"><svg class="agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span>{{else}}<span class="mark lead warn" role="img" aria-label="Removed" title="Removed"><svg class="agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12h8"/></svg></span>{{end}}<span class="row-main"><span class="row-name plain">{{.Text}}</span></span></div></li>
+      {{end}}
+      {{if not .Keys}}
+      <li><div class="row static"><span class="row-main"><span class="row-name plain">{{join .Trusted ", "}}</span><span class="row-desc">Trusted by your machines</span></span></div></li>
+      {{end}}
+    </ul>
+    {{end}}
+    {{if .Builds}}
+    <div class="section-head"><span class="num">{{.BuildsNum}}</span><h2>mxtp builds</h2><span class="count">{{len .Builds}}</span></div>
+    <p class="section-note">Each machine of this kind swaps in the new build after you send, and goes back to the build it runs now if the new one fails.</p>
+    <ul class="rows" data-builds>
+      {{range .Builds}}
+      <li><div class="row static" data-build="{{.Target}}"><span class="row-main"><span class="row-name mono-name">{{.Target}}</span><span class="row-desc mono">{{.Text}}</span></span></div></li>
+      {{end}}
+    </ul>
+    {{end}}
+    {{if .ShowHooks}}
+    <div class="section-head"><span class="num">{{.HooksNum}}</span><h2>Hooks</h2><span class="count">{{len .Hooks}}</span></div>
+    {{if not .Hooks}}<p class="empty">No hooks are new or changed.</p>{{end}}
+    {{end}}
+    <ul class="rows">
+      {{range .Hooks}}
+      <li class="hook-check">
+        <div class="row static">
+          {{if .New}}<span class="mark lead" role="img" aria-label="New hook" title="New hook"><svg class="agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span>{{else}}<span class="mark lead" role="img" aria-label="Changed hook" title="Changed hook"><svg class="agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.17 6.81a1 1 0 0 0-3.98-3.98L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z"/></svg></span>{{end}}
+          <span class="row-main"><span class="row-name">{{if not .Place}}{{.Name}}{{else}}Hooks {{.Place}}{{end}}</span>{{if .Description}}<span class="row-desc">{{.Description}}</span>{{end}}</span>
+          <span class="row-meta">{{.When}}{{if .Matcher}} · {{.Matcher}}{{end}}</span>
+        </div>
+        <div class="hook-body">
+          {{if .Link}}<p class="marginalia warn-note">{{.Link}}</p>{{end}}
+          {{if .NotRunnable}}<p class="marginalia warn-note">Its script isn't marked as runnable, so your machines will skip this hook.</p>{{end}}
+          {{range .Carries}}<p class="problem-line" data-carries>{{template "problem_icon.html" $}}<span>Carries <span class="mono">{{.}}</span>. Read it for keys before sending.</span></p>{{end}}
+          {{if .Outside}}<p class="problem-line" data-outside>{{template "problem_icon.html" $}}<span>Names <span class="mono">{{breakable (join .Outside ", ")}}</span>, outside its folder.</span></p>{{end}}
+          {{if .Machines}}<p class="drawer-note">Runs only on {{.Machines}}.</p>{{end}}
+          {{if not .Diff}}
+          {{range .Files}}
+          <p class="file-name mono">{{.Name}}</p>
+          {{if not .Note}}<pre class="ink-block wrap">{{.Text}}</pre>{{else}}<p class="marginalia warn-note">{{.Note}}</p>{{end}}
+          {{end}}
+          {{else}}
+          <pre class="ink-block wrap diff">{{range .Diff}}<span class="d-{{.Class}}">{{.Text}}</span>{{end}}</pre>
+          {{end}}
+        </div>
+      </li>
+      {{end}}
+    </ul>
+    {{if .MCP}}
+    <div class="section-head"><span class="num">{{.MCPNum}}</span><h2>MCP servers</h2><span class="count">{{len .MCP}}</span></div>
+    <ul class="rows">
+      {{range .MCP}}
+      <li class="hook-check" data-mcp="{{.Name}}">
+        <div class="row static">
+          {{if .New}}<span class="mark lead" role="img" aria-label="New server" title="New server"><svg class="agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span>{{else}}<span class="mark lead" role="img" aria-label="Changed server" title="Changed server"><svg class="agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.17 6.81a1 1 0 0 0-3.98-3.98L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z"/></svg></span>{{end}}
+          <span class="row-main"><span class="row-name">{{.Name}}</span>{{if .Description}}<span class="row-desc">{{.Description}}</span>{{end}}</span>
+          {{if .Flag}}<span class="row-flag-icon" role="img" aria-label="Problem" title="{{.Flag}}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span><span class="row-flag">{{.Flag}}</span>
+          {{else}}<span class="row-meta">Starts with your agents</span>{{end}}
+        </div>
+        <div class="hook-body">
+          {{range .Notes}}<p class="marginalia warn-note">{{.}}</p>{{end}}
+          {{if not .Diff}}
+          {{if .Facts}}
+          <dl class="facts">{{range .Facts}}<dt>{{.Key}}</dt><dd class="mono">{{.Value}}</dd>{{end}}</dl>
+          {{end}}
+          {{else}}
+          <pre class="ink-block wrap diff">{{range .Diff}}<span class="d-{{.Class}}">{{.Text}}</span>{{end}}</pre>
+          {{end}}
+        </div>
+      </li>
+      {{end}}
+    </ul>
+    {{end}}
+    {{if .Flagged}}
+    <div class="section-head"><span class="num">{{.FlaggedNum}}</span><h2>Flagged</h2><span class="count">{{len .Flagged}}</span></div>
+    <p class="section-note">Read these before you send. A flag never stops the update.</p>
+    <ul class="rows flagged">
+      {{range .Flagged}}
+      <li>
+        <details class="row">
+          <summary>{{template "flag_icon.html" $}}<span class="row-main"><span class="row-name mono-name">{{breakable .Name}}</span></span><span class="row-flag">{{.Risk.Summary}}</span><span class="chev" aria-hidden="true"></span></summary>
+          <div class="drawer"><ul class="risk-lines">{{range .Risk.Items}}<li><span class="risk-place">{{.Place}}</span><span class="risk-label">{{.Label}}</span><span class="risk-why">{{.Reason}}</span></li>{{end}}</ul></div>
+        </details>
+      </li>
+      {{end}}
+    </ul>
+    {{end}}
+    {{with .Others}}
+    <details class="row help others">
+      <summary><span class="row-main"><span class="row-name plain">{{.Line}}</span></span><span class="chev" aria-hidden="true"></span></summary>
+      <div class="drawer"><ul class="list-plain mono">{{range .Names}}<li>{{.}}</li>{{end}}</ul></div>
+    </details>
+    {{end}}
+    <p class="mono muted check-code">Check code {{.Code}}</p>
+    <div class="setting-row confirm-bar">
+      <button class="button-ink" type="button" data-action="send"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg>Send</button>
+      <a class="link-cap" href="{{.Back}}">Not now</a>
+    </div>
+    <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    <noscript><p class="marginalia">Sending asks for your passkey, which needs JavaScript.</p></noscript>
+  </section>
+</div>
+{{end}}

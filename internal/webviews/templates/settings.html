@@ -1,0 +1,459 @@
+{{define "scripts"}}{{if .Artifacts}}<script src="{{assetURL "artifacts.js"}}" defer></script>
+{{end}}{{end}}
+{{define "content"}}
+<div class="sections">
+  <section class="section" id="appearance">
+    <div class="section-head"><h2>App</h2></div>
+    <div class="setting-row phone-only">
+      <span class="row-main"><span class="row-name">Appearance</span></span>
+      <div class="segmented" role="group" aria-label="Appearance">
+        <button type="button" data-theme-pick="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-pick="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-pick="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+    <div class="setting-row" id="install">
+      <span class="row-main"><span class="row-name">Install app<span class="info-wrap"><button type="button" class="info-btn" aria-label="About installing Mixtape" aria-expanded="false" aria-controls="info-install">i</button><span class="info-pop" role="tooltip" id="info-install">Opens Mixtape in its own window, from your dock or home screen. In Chrome, Edge or Brave, press Install. In Safari on a Mac, choose <strong>File → Add to Dock</strong>; on an iPhone or iPad, <strong>Share → Add to Home Screen</strong>. Nothing is stored offline: the app always reads your hub live.</span></span></span><span class="row-desc install-state" data-install-state>Your own window for this hub.</span></span>
+      <button type="button" class="button-plain" data-install hidden>Install</button>
+    </div>
+  </section>
+  <section class="section" id="sync-and-updates">
+    <div class="section-head">
+      <span class="num" aria-hidden="true">I</span>
+      <h2>Sync &amp; updates</h2>
+      {{if .Sync}}
+      <span class="count sync-pill"><span class="led {{.Sync.State.LED}}" aria-hidden="true"></span>{{.Sync.State.Word}}</span>
+      {{else}}
+      <span class="count">{{len .Updates}}</span>
+      {{end}}
+    </div>
+    <div class="settings-sub" id="sync"{{if .Sync}} data-sync="{{.Sync.State.Key}}"{{end}}>
+      {{with .Sync}}
+      {{if .State.On}}
+      <form method="post" action="/settings/sync/pause" class="setting-row">
+        <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+        <input type="hidden" name="next" value="/settings#sync">
+        <span class="led {{.State.LED}}" aria-hidden="true"></span>
+        <span class="row-main"><span class="row-name">Syncing automatically{{template "info_live_sync.html" $}}</span><span class="row-desc">Every change you save syncs to your machines in the background.</span></span>
+        <button class="button-plain" type="submit">Pause sync</button>
+      </form>
+      {{else}}
+      <div class="setting-row" data-delegation>
+        <span class="led locked" aria-hidden="true"></span>
+        <span class="row-main"><span class="row-name">{{if eq .State "paused"}}Paused{{else}}Needs one passkey check{{end}}{{template "info_live_sync.html" $}}</span><span class="row-desc">{{if eq .State "paused"}}Changes you save stay on the hub until you resume. One passkey tap turns sync back on.{{else}}One passkey tap turns on background sync for good: every change you save then reaches your machines on its own.{{end}}</span></span>
+        <button class="button-ink" type="button" data-delegation-unlock>{{if eq .State "paused"}}Resume sync{{else}}Turn on background sync{{end}}</button>
+        <p class="marginalia warn-note sync-error" data-error hidden role="alert"></p>
+      </div>
+      {{end}}
+      {{if .Problem}}<p class="marginalia warn-note" role="status" data-sync-problem>{{.Problem}}</p>{{end}}
+      {{if .NeedsTap}}<p class="marginalia warn-note" role="status" data-sync-needs-tap>{{.NeedsTap}} <a class="link-cap" href="#updates">Send update</a></p>{{end}}
+      <form method="post" action="/skills/updates/auto" class="setting-row" data-send-on-save id="auto-update-all" data-optimistic>
+        <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+        <input type="hidden" name="scope" value="all">
+        <input type="hidden" name="mode" value="{{if $.AutoUpdateAll}}off{{else}}on{{end}}" data-flip>
+        <input type="hidden" name="next" value="/settings#sync">
+        <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{$.AutoUpdateAll}}" aria-describedby="auto-update-why"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Auto-update tracked skills</span><span class="toggle-state" data-on-text="On" data-off-text="Off">{{if $.AutoUpdateAll}}On{{else}}Off{{end}}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Auto-update tracked skills" aria-expanded="false" aria-controls="auto-update-why">i</button><span class="info-pop" role="tooltip" id="auto-update-why">Checks GitHub every 6 hours and commits only clean, unedited, unflagged updates. Edited, flagged and script updates wait in Home's To review. Each skill can opt out.</span></span></span>
+        <p class="marginalia warn-note" data-error hidden role="alert"></p>
+      </form>
+      {{end}}
+      <form method="post" action="/settings" class="setting-row" data-optimistic="autosave">
+        <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+        <span class="toggle-line"><label class="toggle"><input type="checkbox" name="push_after_save" value="1" role="switch"{{if .PushAfterSave}} checked{{end}} aria-describedby="info-push"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Push project repos</span><span class="toggle-state" data-on-text="On" data-off-text="Off">{{if .PushAfterSave}}On{{else}}Off{{end}}</span></label><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Push project repos" aria-expanded="false" aria-controls="info-push">i</button><span class="info-pop" role="tooltip" id="info-push">After saving a project's skills or instructions, also push that project repo's main branch to its remote. Pushing main may deploy the project.</span></span></span>
+        <noscript><button class="button-plain" type="submit">Save</button></noscript>
+      </form>
+    </div>
+    <div class="settings-sub" id="updates" data-passkey data-next="/settings?flash=sent#updates" data-back="/settings#updates">
+      <div class="section-head sub-head"><h3>Updates</h3><span class="count">{{len .Updates}}</span></div>
+      <div class="hub-updates-box" data-hub-updates data-current-version="{{.HubVersion}}">
+        <div class="setting-row">
+          <span class="row-main">
+            <span class="row-name hub-update-title">Mixtape Hub <span class="count mono">v{{.HubVersion}}</span></span>
+            <span class="row-desc" data-hub-update-status>{{.HubUpdateStatus}}</span>
+          </span>
+          <span class="hub-update-actions" data-js-only>
+            <button type="button" class="button-plain button-small" data-hub-update-check>Check now</button>
+            <button type="button" class="button-ink button-small" data-hub-update-apply{{if not .HubUpdateAvailable}} hidden{{end}}>{{.HubUpdateActionLabel}}</button>
+          </span>
+        </div>
+        <p class="marginalia warn-note" data-hub-update-error hidden role="alert"></p>
+        <div class="hub-update-advanced">
+          <details class="cli-disclosure">
+            <summary>Advanced</summary>
+            <span class="cli-disclosure-body">
+              <code class="mono">curl -fsSL https://mxtp.dev/install.sh | sh</code>
+              <button class="button-plain button-sm copy-btn" type="button" data-copy="curl -fsSL https://mxtp.dev/install.sh | sh">Copy</button>
+            </span>
+          </details>
+        </div>
+      </div>
+      {{if .OffersSend}}
+      <form method="post" action="/send/review" class="setting-row" data-send-update>
+        <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+        <input type="hidden" name="next" value="/settings?flash=sent#updates">
+        <input type="hidden" name="back" value="/settings#updates">
+        <span class="row-main"><span class="row-name plain">{{if .NeedsTap}}{{.NeedsTap}}{{else if .Waiting}}{{.Waiting}}{{else if .BuildsWaiting}}{{.BuildsWaiting}}{{else}}Your machines have every saved change{{end}}</span></span>
+        <button class="button-ink" type="submit" data-action="send">Send update</button>
+      </form>
+      {{else if .Waiting}}
+      <div class="setting-row"><span class="row-main"><span class="row-name plain">{{.Waiting}}</span><span class="row-desc">Background sync is sending it.</span></span></div>
+      {{end}}
+      {{if and (not .OffersSend) .BuildsWaiting}}<p class="marginalia" data-builds-waiting>{{.BuildsWaiting}}</p>{{end}}
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+      {{if .Updates}}
+      <ul class="rows" data-capped="5">
+        {{range $idx, $u := .Updates}}
+        <li{{if ge $idx 5}} hidden{{end}}><div class="row static"><span class="row-main">{{if $u.Summary}}<span class="row-name wrap">{{$u.Summary}}</span><span class="row-desc">Update {{$u.Number}} · {{$u.Date}} · {{$u.Passkey}}{{if $u.AutoSynced}} · Auto-synced{{end}}</span>{{else}}<span class="row-name plain">Update {{$u.Number}} · {{$u.Date}} · {{$u.Passkey}}{{if $u.AutoSynced}} <span class="muted">· Auto-synced</span>{{end}}</span>{{end}}</span></div></li>
+        {{end}}
+      </ul>
+      {{if gt (len .Updates) 5}}
+      <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="10" data-more-label="Show older updates">Show older updates ({{sub (len .Updates) 5}} remaining)</button></div>
+      {{end}}
+      {{end}}
+    </div>
+  </section>
+  <section class="section" id="passkeys" data-passkey data-confirm="enrol" data-next="/settings">
+    <div class="section-head"><span class="num" aria-hidden="true">II</span><h2>Passkeys</h2><span class="count">{{len .Keys}}</span></div>
+    <ul class="rows" data-capped="10">
+      {{range $idx, $k := .Keys}}
+      <li data-key-id="{{$k.ID}}"{{if ge $idx 10}} hidden{{end}}><div class="row static">
+        <span class="row-main"><span class="row-name wrap">{{$k.Name}}</span><span class="row-desc mono wrap">added {{$k.Added}}{{if $k.AddedBy}} {{$k.AddedBy}}{{end}} · last used {{$k.LastUsed}}</span></span>
+        {{if gt (len $.Keys) 1}}
+        <form method="post" action="/settings/keys/{{$k.ID}}/remove" data-confirm="remove_key:{{$k.ID}}"><input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><input type="hidden" name="grant" value=""><button class="icon-button" type="submit" title="Remove {{$k.Name}}" aria-label="Remove {{$k.Name}}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button></form>
+        {{end}}
+      </div></li>
+      {{end}}
+    </ul>
+    {{if gt (len .Keys) 10}}
+    <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="10">Show more ({{sub (len .Keys) 10}} remaining)</button></div>
+    {{end}}
+    {{if lt (len .Keys) 2}}<p class="marginalia">Add a second passkey, such as your phone or a security key, so losing one doesn't lock you out.</p>{{end}}
+    <div class="setting-row">
+      <span class="row-main"><span class="row-name">Add a passkey<span class="info-wrap"><button type="button" class="info-btn" aria-label="About adding a passkey" aria-expanded="false" aria-controls="info-add-passkey">i</button><span class="info-pop" role="tooltip" id="info-add-passkey">Add a backup passkey on your phone, laptop, or security key so losing one device won't lock you out.</span></span></span><span class="row-desc">Backup device or security key</span></span>
+      <label class="field grow"><span class="sr">Name the new passkey</span><input class="search" name="name" placeholder="Name the new passkey" maxlength="60"></label>
+      <button class="button-plain" type="button" data-action="enrol">Add a passkey</button>
+    </div>
+    <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    <form method="post" action="/settings/passkey-window" class="setting-row" id="passkey-window" data-confirm="settings:passkey-window" data-confirm-above="{{.PasskeyVerification.CurrentSecs}}">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="grant" value="">
+      <span class="row-main">
+        <span class="row-name">Sensitive-action verification<span class="info-wrap"><button type="button" class="info-btn" aria-label="About sensitive-action verification" aria-expanded="false" aria-controls="info-passkey-window">i</button><span class="info-pop" role="tooltip" id="info-passkey-window">How long one passkey tap covers sensitive actions such as adding or removing passkeys, creating CLI tokens, changing MCP secrets, or enabling cookie sync. Shortening takes effect right away; lengthening asks for your passkey.</span></span></span>
+        <span class="row-desc">Applies across your browser and Mixtape Desktop. Signing a new <code>mxtp</code> build or passkey list still uses a hardware passkey signature.</span>
+      </span>
+      <label class="sr" for="passkey-window-select">Sensitive-action verification window</label>
+      <select id="passkey-window-select" class="select" name="window">
+        {{range .PasskeyVerification.Options}}<option value="{{.Secs}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+      </select>
+      <button class="button-plain" type="submit">Save</button>
+    </form>
+    {{if .PasskeyVerification.UnlockedLeft}}
+    <form method="post" action="/settings/passkey-lock" class="setting-row" id="passkey-lock">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <span class="row-main">
+        <span class="row-name plain">Unlocked for sensitive actions ({{.PasskeyVerification.UnlockedLeft}} left)</span>
+      </span>
+      <button class="button-plain button-small" type="submit">Lock now</button>
+    </form>
+    {{else}}
+    <div class="setting-row" id="passkey-lock">
+      <span class="row-main">
+        <span class="row-name plain">Locked — next sensitive action will ask for your passkey</span>
+      </span>
+    </div>
+    {{end}}
+    <form method="post" action="/settings/signout-everywhere" class="setting-row">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <span class="row-main"><span class="row-name">Sign out everywhere<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Sign out everywhere" aria-expanded="false" aria-controls="info-signout">i</button><span class="info-pop" role="tooltip" id="info-signout">Ends every passkey session, this one too. Each browser signs in again with a passkey.</span></span></span></span>
+      <button class="button-plain" type="submit">Sign out all</button>
+    </form>
+  </section>
+  <section class="section" id="cli-tokens">
+    <div class="section-head"><span class="num" aria-hidden="true">III</span><h2>CLI tokens</h2><span class="count">{{len .Tokens}}</span></div>
+    {{with .NewToken}}
+    <p class="marginalia" role="status">Token for <strong>{{.Name}}</strong> (shown once). Run this on that machine and paste the token when it asks, so it stays out of your shell history:</p>
+    <div class="code-row">
+      <pre class="ink-block wrap">{{.Command}}</pre>
+      <button class="button-plain button-sm copy-btn" type="button" data-copy="{{.Command}}">Copy</button>
+    </div>
+    <div class="code-row">
+      <pre class="ink-block wrap" data-token>{{.Token}}</pre>
+      <button class="button-plain button-sm copy-btn" type="button" data-copy="{{.Token}}">Copy token</button>
+    </div>
+    {{end}}
+    {{if .TokenError}}
+    <p class="marginalia warn-note" role="alert">{{.TokenError}}</p>
+    {{end}}
+    {{if .Tokens}}
+    <ul class="rows" data-capped="10">
+      {{range $idx, $t := .Tokens}}
+      <li{{if ge $idx 10}} hidden{{end}}><div class="row static token-row">
+        <span class="row-main"><span class="row-name wrap">{{$t.Name}}</span><span class="row-desc mono wrap">created {{$t.Created}} · last used {{$t.LastUsed}}</span></span>
+        <span class="row-actions">
+          {{template "confirm_cancel" (confirmCancel (printf "revoke-token/%s" $t.ID) "Revoke" (printf "/settings/tokens/%s/remove" $t.ID) $.Page.CSRF "Revoke " $t.Name "? Terminals using it stop working immediately." "Confirm revoke" "" "" (printf "Revoke %s" $t.Name) "" "" "" (printf "Confirm revoke %s" $t.Name) false)}}
+        </span>
+      </div></li>
+      {{end}}
+    </ul>
+    {{if gt (len .Tokens) 10}}
+    <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="10">Show more ({{sub (len .Tokens) 10}} remaining)</button></div>
+    {{end}}
+    {{end}}
+    <form method="post" action="/settings/tokens" class="setting-row" data-confirm="create_token">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}"><input type="hidden" name="grant" value="">
+      <span class="row-main"><span class="row-name">Create a CLI token<span class="info-wrap"><button type="button" class="info-btn" aria-label="About CLI tokens" aria-expanded="false" aria-controls="info-cli-token">i</button><span class="info-pop" role="tooltip" id="info-cli-token">Lets another computer add and remove machines from its terminal. The token is shown once; revoke it here when that computer no longer needs it.</span></span></span></span>
+      <label class="field grow"><span class="sr">Name the CLI token</span><input class="search" name="name" placeholder="Name this workstation" required maxlength="60" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <button class="button-plain" type="submit">Create token</button>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+  </section>
+  <section class="section" id="connected-apps">
+    <div class="section-head"><span class="num" aria-hidden="true">IV</span><h2>Connected apps (Remote MCP)</h2><span class="count">{{len .ConnectedApps}}</span></div>
+    <div class="setting-row connected-apps-intro">
+      <span class="row-main">
+        <span class="row-name">Remote MCP URL<span class="info-wrap"><button type="button" class="info-btn" aria-label="About Remote MCP" aria-expanded="false" aria-controls="info-remote-mcp">i</button><span class="info-pop" role="tooltip" id="info-remote-mcp">Connect ChatGPT Desktop (Work), Claude Desktop (Enterprise), or any OAuth 2.1 MCP client privately to this hub. Every connection requires your Hub passkey approval and can be revoked here with one click.</span></span></span>
+        <span class="row-desc wrap">Add this URL as a Custom MCP / Connector in ChatGPT Desktop or Claude Desktop, then approve with your Hub passkey.</span>
+      </span>
+    </div>
+    <div class="connected-apps-url">
+      <div class="code-row">
+        <pre class="ink-block wrap" id="remote-mcp-url">{{.RemoteMCPURL}}</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="{{.RemoteMCPURL}}">Copy URL</button>
+      </div>
+      <details class="oauth-advanced">
+        <summary>Advanced · OAuth discovery URLs</summary>
+        <dl class="facts oauth-discovery-facts">
+          <dt>Protected resource</dt><dd class="mono wrap">{{.OAuthProtectedResourceURL}}</dd>
+          <dt>Authorization server</dt><dd class="mono wrap">{{.OAuthAuthServerURL}}</dd>
+        </dl>
+      </details>
+    </div>
+    {{if not .ConnectedApps}}
+    <p class="empty connected-apps-empty">No apps connected yet. Paste your Remote MCP URL into ChatGPT or Claude and approve the connection with your passkey.</p>
+    {{else}}
+    <ul class="rows" data-capped="10">
+      {{range $idx, $app := .ConnectedApps}}
+      <li{{if ge $idx 10}} hidden{{end}}><div class="row static connected-app-row">
+        <span class="row-main">
+          <span class="row-name wrap">{{$app.Name}} <span class="count scope-badge">{{$app.ScopeLabel}}</span></span>
+          <span class="row-desc mono wrap">connected {{$app.Created}} · last used {{$app.LastUsed}}</span>
+        </span>
+        <span class="row-actions">
+          <form method="post" action="/settings/connected-apps/{{$app.ID}}/revoke" class="inline-form">
+            <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+            <button class="button-plain button-small warn-btn" type="submit" aria-label="Revoke {{$app.Name}}">Revoke</button>
+          </form>
+        </span>
+      </div></li>
+      {{end}}
+    </ul>
+    {{if gt (len .ConnectedApps) 10}}
+    <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="10">Show more ({{sub (len .ConnectedApps) 10}} remaining)</button></div>
+    {{end}}
+    {{end}}
+  </section>
+  <section class="section" id="dreaming">
+    <div class="section-head">
+      <h2>Dreaming</h2>
+      <span class="count">{{if .Dream.Enabled}}On{{else}}Off{{end}}</span>
+    </div>
+    <form method="post" action="/settings/dream" class="setting-row"{{if not .Dream.Enabled}} data-confirm="dream_config"{{end}}>
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="grant" value="">
+      <input type="hidden" name="enabled" value="{{if .Dream.Enabled}}0{{else}}1{{end}}">
+      <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{.Dream.Enabled}}" aria-describedby="info-dreaming"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Dreaming</span><span class="toggle-state">{{if .Dream.Enabled}}On{{else}}Off{{end}}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Dreaming" aria-expanded="false" aria-controls="info-dreaming">i</button><span class="info-pop" role="tooltip" id="info-dreaming">Reviews recent agent sessions in the background to keep memory, instructions, and skills tidy. Choose Off (skipped), Suggest (sent to Proposals for your review), or On (applied automatically; skills with scripts still go to Proposals) for each area.</span></span></span>
+      <span class="row-main"><span class="row-desc">Reviews recent sessions in the background to tidy memory, instructions, and skills.</span></span>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {{if .Dream.Enabled}}
+    <form method="post" action="/settings/dream" class="dream-form" data-confirm="dream_config">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="grant" value="">
+      <input type="hidden" name="enabled" value="1">
+      <input type="hidden" name="update" value="1">
+      <div class="dream-scopes" role="group" aria-label="Dreaming scopes">
+        {{range .Dream.Scopes}}
+        {{$sc := .}}
+        <div class="setting-row dream-scope-row">
+          <span class="row-main">
+            <span class="row-name" id="dream-scope-{{.ID}}">{{.Label}}</span>
+            <span class="row-desc">{{.Desc}}</span>
+          </span>
+          <div class="segmented dream-seg" role="radiogroup" aria-labelledby="dream-scope-{{.ID}}">
+            {{range .Options}}
+            <label class="dream-seg-opt">
+              <input type="radio" name="{{$sc.Field}}" value="{{.Value}}"{{if .Checked}} checked{{end}} data-dream-scope>
+              <span>{{.Label}}</span>
+            </label>
+            {{end}}
+          </div>
+        </div>
+        {{end}}
+      </div>
+      <p class="marginalia dream-scope-legend"><strong>Off</strong> skips that area · <strong>Suggest</strong> sends changes to <a href="/proposals">Proposals</a> for your review · <strong>On</strong> applies clean changes automatically.</p>
+      <p class="marginalia warn-note" data-dream-all-off{{if .Dream.AnyScopeActive}} hidden{{end}} role="status">All three areas are Off — background passes pause until at least one is set to Suggest or On.</p>
+      <div class="setting-row dream-schedule-row">
+        <label class="inline-form">
+          <span class="field-inline">Schedule</span>
+          <select class="select" name="cadence" data-dream-cadence>
+            {{range .Dream.Cadences}}<option value="{{.Value}}"{{if .Checked}} selected{{end}}>{{.Label}}</option>{{end}}
+          </select>
+        </label>
+        <label class="inline-form" data-dream-sessions{{if not .Dream.UsesSessions}} hidden{{end}}>
+          <span class="field-inline">Every</span>
+          <input class="input-small dream-sessions-input" type="number" name="session_threshold" min="1" max="500" value="{{.Dream.SessionThreshold}}" aria-label="Sessions between runs"{{if not .Dream.UsesSessions}} disabled{{end}}>
+          <span class="field-inline">sessions</span>
+        </label>
+        <label class="inline-form">
+          <span class="field-inline">Run on</span>
+          <select class="select" name="machine" data-dream-machine>
+            {{range .Dream.Machines}}<option value="{{.Value}}"{{if .InstalledAgents}} data-installed-agents="{{.InstalledAgents}}"{{end}}{{if .MissingAgents}} data-missing-agents="{{.MissingAgents}}"{{end}}{{if .Checked}} selected{{end}}>{{.Label}}</option>{{end}}
+          </select>
+        </label>
+        <label class="inline-form">
+          <span class="field-inline">Agent</span>
+          <select class="select" name="agent" data-dream-agent>
+            <option value="">Choose agent…</option>
+            {{range .Dream.Agents}}<option value="{{.Value}}" data-agent-name="{{.Name}}"{{if .Checked}} selected{{end}}>{{.Label}}</option>{{end}}
+          </select>
+        </label>
+        <button class="button-plain" type="submit">Save</button>
+        <span class="muted dream-save-status" data-dream-status role="status" aria-live="polite" hidden></span>
+        <p class="marginalia warn-note" data-dream-agent-warn{{if not .Dream.AgentWarning}} hidden{{end}} role="status">{{.Dream.AgentWarning}}</p>
+        <p class="marginalia warn-note" data-error hidden role="alert"></p>
+      </div>
+    </form>
+    <p class="marginalia">Automatic passes run Light consolidation and a Deep audit every {{.Dream.DeepIntervalDays}} days. Uses your signed-in agent CLI on the chosen machine.</p>
+    {{end}}
+    {{with .Dream.LastRun}}
+    <div class="setting-row dream-history-row">
+      <span class="row-main">
+        <span class="row-desc">Last dreamed: {{.Date}} ({{.Mode}}, {{.Machine}}){{if not .OK}} · failed{{end}}{{if .NotesDelta}} · {{.NotesDelta}}{{end}}</span>
+        {{if .Summary}}
+        <details class="others">
+          <summary>Latest run summary</summary>
+          <p class="row-desc">{{.Summary}}</p>
+        </details>
+        {{end}}
+        {{if $.Dream.RecentRuns}}
+        <details class="others">
+          <summary>Earlier runs ({{len $.Dream.RecentRuns}})</summary>
+          <ul class="dream-runs-list">
+            {{range $.Dream.RecentRuns}}
+            <li class="row-desc">{{.Date}} ({{.Mode}}, {{.Machine}}){{if not .OK}} · failed{{end}}{{if .NotesDelta}} · {{.NotesDelta}}{{end}}{{if .Summary}} — {{.Summary}}{{end}}</li>
+            {{end}}
+          </ul>
+        </details>
+        {{end}}
+      </span>
+    </div>
+    {{end}}
+  </section>
+  <section class="section" id="subagents">
+    <div class="section-head"><h2>Subagents</h2><span class="count">{{if .Subagents}}On{{else}}Off{{end}}</span></div>
+    <form method="post" action="/settings/subagents" class="setting-row">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="mode" value="{{if .Subagents}}off{{else}}on{{end}}">
+      <input type="hidden" name="next" value="/settings#subagents">
+      <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{.Subagents}}" aria-describedby="info-subagents"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Subagents</span><span class="toggle-state" data-on-text="On" data-off-text="Off">{{if .Subagents}}On{{else}}Off{{end}}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Subagents" aria-expanded="false" aria-controls="info-subagents">i</button><span class="info-pop" role="tooltip" id="info-subagents">Sync custom subagent definitions for Claude Code and Codex across your machines. Turning it off hides the Subagents section from the hub; existing definitions stay untouched.</span></span></span>
+      {{if .Subagents}}<a class="button-plain button-small" href="/subagents">Open Subagents</a>{{end}}
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+  </section>
+  {{if .Cookies}}
+  {{$on := derefBool .Cookies}}
+  <section class="section" id="browser-signins">
+    <div class="section-head"><h2>Cookies</h2><span class="count">{{if $on}}On{{else}}Off{{end}}</span></div>
+    <form method="post" action="/settings/browser-signins" class="setting-row"{{if not $on}} data-confirm="cookies_on"{{end}}>
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="grant" value="">
+      <input type="hidden" name="on" value="{{if $on}}0{{else}}1{{end}}">
+      <input type="hidden" name="next" value="/settings#browser-signins">
+      <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{$on}}" aria-describedby="info-browser-signins"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Sync browser sign-ins</span><span class="toggle-state" data-on-text="On" data-off-text="Off">{{if $on}}On{{else}}Off{{end}}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About browser sign-in sync" aria-expanded="false" aria-controls="info-browser-signins">i</button><span class="info-pop" role="tooltip" id="info-browser-signins">Copies the sign-in cookies of sites you allow from a machine that shares sign-ins to your agent machines' browsers, encrypted on the hub. Each sharing machine must also agree on its own. Turning it on needs your passkey; turning it off empties the hub's cookie vault and tells every machine to remove what it injected.</span></span></span>
+      {{if $on}}<a class="button-plain button-small" href="/cookies">Open Cookies</a>{{end}}
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+  </section>
+  {{end}}
+  {{with .Artifacts}}
+  <section class="section" id="artifacts">
+    <div class="section-head"><h2>Artifacts</h2><span class="count">{{if .Enabled}}On{{else}}Off{{end}}</span></div>
+    <form method="post" action="/settings/artifacts" class="setting-row">
+      <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+      <input type="hidden" name="mode" value="{{if .Enabled}}off{{else}}on{{end}}">
+      <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{.Enabled}}" aria-describedby="info-artifacts"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Artifacts</span><span class="toggle-state" data-on-text="On" data-off-text="Off">{{if .Enabled}}On{{else}}Off{{end}}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Artifacts" aria-expanded="false" aria-controls="info-artifacts">i</button><span class="info-pop" role="tooltip" id="info-artifacts">Publish HTML and Markdown pages from the hub, keep their versions, and share them. Off hides every artifact page and stops serving them; nothing is deleted.</span></span></span>
+      {{if .Enabled}}<a class="button-plain button-small" href="/artifacts">Open Artifacts →</a>{{end}}
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {{if .Enabled}}
+    <div class="setting-row" id="artifacts-domains-row">
+      <span class="row-main"><span class="row-name">Custom domains</span><span class="row-desc">{{if eq .DomainsTotal 0}}{{if .Listener}}None yet{{else}}None yet · turn on public serving below to add one{{end}}{{else}}{{.DomainsActive}} live of {{.DomainsTotal}}{{end}}</span></span>
+      <a class="button-plain button-small" href="/artifacts/domains">Manage domains →</a>
+    </div>
+    {{end}}
+    {{if and .BindFromFile .PublicURLFromFile}}
+    <div class="setting-row">
+      <span class="row-main"><span class="row-name">Public listener</span><span class="row-desc mono">{{.Bind}} · <span title="Configured in hub.toml">Set in server config</span></span></span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main"><span class="row-name">Share links</span><span class="row-desc mono">{{.ShareURL}} · <span title="Configured in hub.toml">Set in server config</span></span></span>
+    </div>
+    {{else if $.Page.SignedIn}}
+    <form method="post" action="/settings/artifacts/public" class="art-sheet art-public-form" data-art-ajax>
+      <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+      <input type="hidden" name="next" value="/settings#artifacts">
+      <div class="art-public-head">
+        <span class="row-name">Public serving<span class="info-wrap"><button type="button" class="info-btn" aria-label="About public serving" aria-expanded="false" aria-controls="info-public-serving">i</button><span class="info-pop" role="tooltip" id="info-public-serving">Runs a separate local listener on loopback (127.0.0.1) behind your reverse proxy or tunnel. It serves only public artifacts and share links — never the hub, its pages, or cookies.</span></span></span>
+        <span class="row-desc mono">{{if .Listener}}On · {{.Bind}}{{else}}Off{{end}}</span>
+      </div>
+      <div class="art-row">
+        {{if .BindFromFile}}
+        <span class="field"><span class="row-name">Listener address</span><span class="row-desc mono">{{.Bind}} · <span title="Configured in hub.toml">Set in server config</span></span></span>
+        {{else}}
+        <label class="field"><span class="row-name">Listener address</span><input class="search mono" name="bind" value="{{.BindInput}}" placeholder="127.0.0.1:8787" required autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        {{end}}
+        {{if .PublicURLFromFile}}
+        <span class="field grow"><span class="row-name">Share-link address</span><span class="row-desc mono">{{.ShareURL}} · <span title="Configured in hub.toml">Set in server config</span></span></span>
+        {{else}}
+        <label class="field grow"><span class="row-name">Share-link address (optional)</span><input class="search mono" name="public_url" value="{{.ShareURL}}" placeholder="https://share.example.org" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        {{end}}
+      </div>
+      <p class="row-desc wrap">Stays on loopback (127.0.0.1) behind your reverse proxy or tunnel and never serves the hub or cookies. Custom domains work without a share-link address.</p>
+      <div class="art-actions">
+        {{if not .Listener}}
+        <button class="button-ink button-small" type="submit" name="action" value="enable">Turn on public listener</button>
+        {{else}}
+        <button class="button-plain button-small" type="submit" name="action" value="save">Save</button>
+        {{if not .BindFromFile}}
+        <button class="button-plain button-small warn-btn" type="submit" name="action" value="disable" formnovalidate>Turn off</button>
+        {{end}}
+        {{end}}
+      </div>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {{else}}
+    <div class="setting-row">
+      <span class="row-main"><span class="row-name">Public listener</span><span class="row-desc mono">{{if .Listener}}{{.Bind}}{{else}}Off{{end}}</span></span>
+    </div>
+    {{end}}
+    <div class="setting-row">
+      <span class="row-main"><span class="row-name">Storage</span><span class="row-desc">{{.Usage}} of {{.Quota}} ({{.Percent}}%)</span></span>
+    </div>
+  </section>
+  {{end}}
+  <section class="section" id="gateway-log">
+    <div class="section-head"><span class="num" aria-hidden="true">V</span><h2>Gateway use</h2><span class="count">{{.GatewaySummary.Total}}</span></div>
+    <div class="setting-row">
+      <span class="row-main">
+        {{if eq .GatewaySummary.Total 0}}
+        <span class="row-name plain">No tool calls yet</span>
+        <span class="row-desc">Tool calls through the hub's MCP gateway are logged here, newest first. Never arguments or results.</span>
+        {{else}}
+        <span class="row-name plain">{{.GatewaySummary.Headline}}</span>
+        <span class="row-desc wrap">Latest: <span class="mono">{{.GatewaySummary.LatestServer}}</span> · <span class="mono">{{.GatewaySummary.LatestTool}}</span> · {{.GatewaySummary.LatestWhen}} · {{if .GatewaySummary.LatestAllowed}}<span class="ok">Allowed</span>{{else}}<span class="refused">Denied</span>{{end}}</span>
+        {{end}}
+      </span>
+      <a class="button-plain button-small" href="/mcp/activity">Open activity log →</a>
+    </div>
+  </section>
+</div>
+{{end}}

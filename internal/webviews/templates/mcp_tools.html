@@ -1,0 +1,86 @@
+{{define "content"}}
+<div class="sections">
+  <section class="section">
+    <div class="section-head">
+      <h2>{{.Server}}</h2>
+      <span class="badge">{{.Kind}}</span>
+      <span class="row-flag {{.HealthClass}}">{{.HealthLabel}}</span>
+      <span class="count">{{len .Tools}}</span>
+    </div>
+    <div class="drawer">
+      <dl class="facts">
+        <dt>Last checked</dt><dd>{{.CheckedWhen}}</dd>
+        {{if .HealthError}}<dt>Status detail</dt><dd class="warn-note">{{.HealthError}}</dd>{{end}}
+        {{if .IsOAuth}}<dt>OAuth2</dt><dd>{{if .OAuthConnected}}Connected{{else}}Not signed in yet{{end}}</dd>{{end}}
+      </dl>
+      {{if .Page.SignedIn}}
+      <div class="row-actions">
+        <form method="post" action="/mcp/{{.Server}}/probe" class="inline-form">
+          <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+          <button class="button-ink button-small" type="submit">Test connection &amp; refresh tools</button>
+        </form>
+        {{if .IsOAuth}}
+        <form method="post" action="/mcp/{{.Server}}/oauth/start" class="inline-form">
+          <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+          <button class="button-plain button-small" type="submit">{{if .OAuthConnected}}Reconnect OAuth{{else}}Connect OAuth{{end}}</button>
+        </form>
+        {{end}}
+      </div>
+      {{end}}
+    </div>
+  </section>
+
+  {{if or .TryOutput .TryError}}
+  <section class="section">
+    <div class="section-head"><h2>Tool result · {{.TryTool}}</h2></div>
+    <div class="drawer">
+      {{if .TryError}}<p class="warn-note" role="alert">{{.TryError}}</p>{{end}}
+      {{if .TryOutput}}<pre class="ink-block" tabindex="0">{{.TryOutput}}</pre>{{end}}
+    </div>
+  </section>
+  {{end}}
+
+  <section class="section">
+    <div class="section-head"><h2>Discovered tools</h2><span class="count">{{len .Tools}}</span></div>
+    {{if not .Tools}}
+    <p class="empty">No tools cached yet. Click <strong>Test connection &amp; refresh tools</strong> above to inspect this server.</p>
+    {{else}}
+    <ul class="rows">
+      {{range .Tools}}
+      <li>
+        <details class="row" data-key="tool-{{.Name}}"{{if eq .Name $.TryTool}} open{{end}}>
+          <summary>
+            <span class="row-main">
+              <span class="row-name mono-name">{{.Name}}</span>
+              {{if .Description}}<span class="row-desc">{{.Description}}</span>{{end}}
+            </span>
+            {{if .EffectLabel}}<span class="badge">{{.EffectLabel}}</span>{{end}}
+            {{if .RequiresApproval}}<span class="row-flag warn">Approval required</span>{{end}}
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer">
+            {{if .Params}}<dl class="facts"><dt>Parameters</dt><dd class="mono">{{.Params}}</dd></dl>{{end}}
+            <details class="panel-toggle">
+              <summary class="button-plain button-small">Input schema</summary>
+              <pre class="ink-block" tabindex="0">{{.SchemaPretty}}</pre>
+            </details>
+            {{if $.Page.SignedIn}}
+            <form method="post" action="/mcp/{{$.Server}}/try" class="key-form">
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="tool" value="{{.Name}}">
+              <label class="field">
+                <span>Arguments (JSON)</span>
+                <textarea class="input-small mono" name="arguments" rows="4" spellcheck="false">{{if and (eq .Name $.TryTool) $.TryInput}}{{$.TryInput}}{{else}}{{.SampleJSON}}{{end}}</textarea>
+              </label>
+              <button class="button-ink button-small" type="submit">Run tool</button>
+            </form>
+            {{end}}
+          </div>
+        </details>
+      </li>
+      {{end}}
+    </ul>
+    {{end}}
+  </section>
+</div>
+{{end}}

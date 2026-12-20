@@ -1,0 +1,43 @@
+{{define "content"}}
+<div class="sections">
+  <section class="section">
+    <div class="section-head"><h2>Review tool request</h2></div>
+    <div class="drawer">
+      {{if .Flash}}<p class="key-flash" role="status">{{.Flash}}</p>{{end}}
+      {{if .Error}}<p class="warn-note" role="alert">{{.Error}}</p>{{end}}
+      {{with .Req}}
+      <dl class="facts">
+        <dt>Request</dt><dd class="mono">{{.ID}}</dd>
+        <dt>Call ref</dt><dd class="mono">{{.CallRef}}</dd>
+        <dt>Machine</dt><dd>{{.Machine}}</dd>
+        <dt>Server</dt><dd class="mono">{{.Server}}</dd>
+        <dt>Tool</dt><dd class="mono">{{.Tool}}</dd>
+        <dt>Status</dt><dd>{{.StateLabel}}</dd>
+        <dt>Expires</dt><dd>{{.Expires}}</dd>
+      </dl>
+      <h3>Arguments</h3>
+      <pre class="ink-block" tabindex="0">{{.ArgumentsPretty}}</pre>
+      {{if and .Pending $.Page.SignedIn}}
+      <div class="row-actions">
+        <form method="post" action="/mcp/approve/{{.ID}}" class="inline-form">
+          <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+          <input type="hidden" name="decision" value="approve">
+          <button class="button-ink button-small" type="submit">Approve once</button>
+        </form>
+        <form method="post" action="/mcp/approve/{{.ID}}" class="inline-form">
+          <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+          <input type="hidden" name="decision" value="decline">
+          <button class="button-plain button-small warn-btn" type="submit">Decline</button>
+        </form>
+      </div>
+      {{else if .Pending}}
+      <p class="warn-note">Sign in with your passkey to approve or decline this request.</p>
+      {{end}}
+      {{end}}
+      <div class="drawer-foot">
+        <a class="button-plain button-small" href="/mcp">Back to MCP servers</a>
+      </div>
+    </div>
+  </section>
+</div>
+{{end}}

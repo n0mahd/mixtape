@@ -1,0 +1,47 @@
+{{define "instruction_place.html"}}<div class="instr-place" id="place-{{.P.DOM}}">
+  {{if .P.Problem}}<p class="marginalia warn-note" role="alert">{{.P.Problem}}</p>{{end}}
+  {{if not .P.Switches}}
+  <p class="place-none">No installed agents found on this machine.</p>
+  {{else}}
+  <ul class="instr-toggles">
+    {{range .P.Switches}}
+    <li class="instr-toggle-row{{if .Locked}} locked{{end}}">
+      <div class="instr-toggle-head">
+        <form method="post" action="{{$.P.Action}}" class="place-form"{{if $.Page.SignedIn}} data-send-on-save data-optimistic data-refresh="place-{{$.P.DOM}} marks-{{$.P.DOM}} flag-{{$.P.DOM}}"{{end}}>
+          <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+          <input type="hidden" name="agent" value="{{.ID}}">
+          <input type="hidden" name="mode" value="{{.NextMode}}" data-flip>
+          <input type="hidden" name="back" value="{{$.P.Back}}">
+          <button type="submit" class="toggle" role="switch" aria-checked="{{.On}}" aria-label="{{.Name}} reads {{$.P.FileName}}"{{if .Locked}} disabled title="{{.Locked}}" aria-describedby="why-{{$.P.DOM}}-{{.ID}}"{{else if or (not $.Page.SignedIn) $.P.Problem}} disabled{{end}}>
+            {{.Icon}}<span class="toggle-label">{{.Name}}</span><span class="switch-track" aria-hidden="true"></span>
+          </button>
+        </form>
+        {{if .Locked}}<span class="sr" id="why-{{$.P.DOM}}-{{.ID}}">{{.Locked}}</span><details class="info end"><summary aria-label="Why {{.Name}} is locked">i</summary><p>{{.Locked}}</p></details>{{end}}
+        {{if and .CanSilence $.Page.SignedIn (not $.P.Problem)}}
+        <form method="post" action="{{$.P.Action}}" class="inline-form" data-send-on-save data-optimistic data-refresh="place-{{$.P.DOM}} marks-{{$.P.DOM}} flag-{{$.P.DOM}}">
+          <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+          <input type="hidden" name="agent" value="{{.ID}}">
+          <input type="hidden" name="mode" value="off">
+          <input type="hidden" name="back" value="{{$.P.Back}}">
+          <button type="submit" class="link-cap link-button instr-ignore" aria-label="Ignore {{.Name}} for {{$.P.FileName}}">Ignore</button>
+        </form>
+        {{end}}
+      </div>
+      <div class="instr-toggle-meta">
+        <span class="instr-state {{.Class}}">{{.State}}</span>
+        {{if .BridgeHint}}<span class="instr-hint">{{.BridgeHint}}</span>{{end}}
+      </div>
+    </li>
+    {{end}}
+  </ul>
+  {{end}}
+  {{if .P.Uninstalled}}
+  <details class="instr-uninstalled" data-key="instr-uninstalled-{{.P.DOM}}">
+    <summary>Not installed ({{len .P.Uninstalled}})<span class="chev" aria-hidden="true"></span></summary>
+    <ul class="instr-readers">
+      {{range .P.Uninstalled}}<li class="agent-note {{.Class}}">{{.Icon}}<span><span class="instr-agent">{{.Name}}</span> {{.State}}</span></li>{{end}}
+    </ul>
+  </details>
+  {{end}}
+  {{if and (not .Page.SignedIn) .Page.CanSignIn}}<p class="place-none"><a href="{{.P.Signin}}">Sign in</a> to change which agents read it.</p>{{end}}
+</div>{{end}}

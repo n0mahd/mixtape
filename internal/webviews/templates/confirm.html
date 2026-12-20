@@ -1,0 +1,26 @@
+{{define "content"}}
+<div class="confirm">
+  {{if .Error}}
+  <p class="marginalia warn-note" role="alert">{{.Error}}</p>
+  <p><a class="link-cap" href="{{.Back}}">Back to the skills</a></p>
+  {{else}}
+  <ul class="confirm-list">
+    {{range .Lines}}<li class="mono">{{.}}</li>{{end}}
+  </ul>
+  {{range .Notes}}<p class="marginalia">{{.}}</p>{{end}}
+  <form class="confirm-actions" method="post" action="/skills/bulk" data-send-on-save>
+    <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+    <input type="hidden" name="action" value="{{.Action}}">
+    {{range .Skills}}<input type="hidden" name="s" value="{{.}}">{{end}}
+    <input type="hidden" name="agent" value="{{.Agent}}">
+    <input type="hidden" name="to" value="{{.To}}">
+    <input type="hidden" name="back" value="{{.Back}}">
+    <input type="hidden" name="confirmed" value="1">
+    <button class="button-ink{{if .Danger}} danger{{end}}" type="submit">{{.Button}}</button>
+    <a class="link-cap" href="{{.Back}}">Cancel</a>
+    <p class="marginalia warn-note" data-error hidden role="alert"></p>
+  </form>
+  <p class="editor-note">Each change is one git commit, so git can undo it.</p>
+  {{end}}
+</div>
+{{end}}

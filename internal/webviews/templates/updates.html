@@ -1,0 +1,43 @@
+{{define "content"}}
+<div class="updates-bar">
+  <span class="row-main"><span class="row-name plain">{{if eq .Updatable 0}}No updates to take{{else if eq .Updatable 1}}1 skill has an update{{else}}{{.Updatable}} skills have updates{{end}}</span><span class="row-desc">Auto-update checks GitHub every 6 hours.</span></span>
+  <form class="inline-form" method="post" action="/skills/updates/auto"{{if .SendOnSave}} data-send-on-save{{end}} id="auto-update-all" data-optimistic data-refresh="auto-update-all from-github">
+    <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+    <input type="hidden" name="scope" value="all">
+    <input type="hidden" name="mode" value="{{if .AutoUpdateAll}}off{{else}}on{{end}}" data-flip>
+    <button type="submit" class="toggle" role="switch" aria-checked="{{.AutoUpdateAll}}" aria-label="Auto-update all tracked skills"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Auto-update</span><span class="toggle-state" data-on-text="On" data-off-text="Off">{{if .AutoUpdateAll}}On{{else}}Off{{end}}</span></button>
+    <span class="warn-note" data-error hidden role="alert"></span>
+  </form>
+  {{template "updates_button.html" .}}
+  <a class="button-plain" href="/skills/add-github">Add from GitHub</a>
+  {{if gt .Updatable 0}}<a class="button-ink" href="/skills/updates/all">Update all ({{.Updatable}})</a>{{end}}
+</div>
+<div class="sections">
+  <section class="section" id="from-github">
+    <div class="section-head"><span class="num" aria-hidden="true">I</span><h2>Installed from GitHub</h2><span class="count">{{len .Rows}}</span></div>
+    {{if not .Checked}}<p class="marginalia">Not checked yet.</p>{{else}}<p class="marginalia">Checked at {{.Checked}} UTC.{{if gt .LeftOut 0}} {{.LeftOut}} more sources wait for the next check.{{end}}</p>{{end}}
+    {{if not .Rows}}
+    <p class="empty">No skill here was installed from GitHub. <a class="link-cap" href="/skills/add-github">Add from GitHub</a></p>
+    {{else}}
+    <ul class="rows">
+      {{range .Rows}}
+      <li><div class="row static up-row">
+        <span class="row-main"><span class="row-name">{{.Name}}</span><span class="row-desc update-state{{if .Problem}} warn{{end}}">{{.State}} · <span class="mono">{{.Source}}</span></span></span>
+        <span class="up-actions">
+          <form class="inline-form" method="post" action="/skills/updates/auto"{{if $.SendOnSave}} data-send-on-save{{end}} id="auto-{{.HomeKey}}--{{.Name}}" data-optimistic data-refresh="auto-{{.HomeKey}}--{{.Name}}">
+            <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+            <input type="hidden" name="scope" value="{{.HomeKey}}">
+            <input type="hidden" name="name" value="{{.Name}}">
+            <input type="hidden" name="mode" value="{{if .AutoUpdates}}off{{else}}on{{end}}" data-flip>
+            <button class="toggle" type="submit" role="switch" aria-checked="{{.AutoUpdates}}" aria-label="Auto-update {{.Name}}" title="{{if eq .AutoOverride "default"}}Follows the default{{else}}Its own setting{{end}}" data-auto-override="{{.AutoOverride}}"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Auto</span></button>
+            <span class="warn-note" data-error hidden role="alert"></span>
+          </form>
+          {{if .Href}}<a class="link-cap" href="{{.Href}}" aria-label="Preview the update to {{.Name}}">Preview</a>{{end}}
+        </span>
+      </div></li>
+      {{end}}
+    </ul>
+    {{end}}
+  </section>
+</div>
+{{end}}

@@ -1,0 +1,174 @@
+{{define "content"}}
+<div class="hook-form">
+  {{if .F.New}}
+  <details class="section folded" id="hook-import"{{if .F.Import.Open}} open{{end}}>
+    <summary class="section-head">
+      <h2>Import from JSON or command</h2>
+      <span class="count">{{if .F.Import.Choices}}{{len .F.Import.Choices}} found{{else}}Paste{{end}}</span>
+      <span class="chev" aria-hidden="true"></span>
+    </summary>
+    <form method="post" action="/hooks/new/import">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <div class="form-body">
+        {{if .F.Import.Error}}
+        <p class="marginalia warn-note" role="alert">{{.F.Import.Error}}</p>
+        {{end}}
+        <label class="field" for="hook-import-snippet">JSON or shell command
+          <textarea id="hook-import-snippet" class="script-text" name="snippet" rows="6" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder='{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python3 ~/.claude/hooks/guard.py"}]}]}}' aria-describedby="hook-import-hint">{{.F.Import.Snippet}}</textarea>
+        </label>
+        <span id="hook-import-hint" class="field-hint">Claude Code, Codex, Gemini CLI, Antigravity JSON, or a shell command.</span>
+        <div class="editor-actions form-actions">
+          <button class="button-plain" type="submit">Parse &amp; fill form</button>
+        </div>
+      </div>
+      {{if .F.Import.Choices}}
+      <div class="section-head sub-head">
+        <h3>Parsed hooks</h3>
+        <span class="count">{{len .F.Import.Choices}}</span>
+      </div>
+      <ul class="rows">
+        {{range .F.Import.Choices}}
+        <li class="row static">
+          <span class="row-main">
+            <span class="row-title-line">
+              <span class="row-name">{{.Name}}</span>
+              {{if .HasWarnings}}<span class="row-flag risk-flag">{{template "flag_icon.html" $}}<span class="risk-text">Flagged</span></span>{{end}}
+            </span>
+            <span class="row-desc">{{.EventLabel}}{{if .Matcher}} · {{.Matcher}}{{end}} · <span class="mono">{{.CommandPreview}}</span></span>
+          </span>
+          <button class="button-plain button-small" type="submit" name="pick" value="{{.Index}}" aria-label="Load {{.Name}} into form"{{if .Selected}} disabled{{end}}>{{if .Selected}}Loaded{{else}}Load into form{{end}}</button>
+        </li>
+        {{end}}
+      </ul>
+      {{end}}
+    </form>
+  </details>
+
+  {{with .F.Import.Banner}}
+  <section class="section hook-preview" aria-labelledby="import-banner-head" data-import-banner>
+    <div class="section-head"><h2 id="import-banner-head">Imported</h2><span class="count">{{.Format}}</span></div>
+    <div class="form-body">
+      <p class="ok-line" data-import-status="{{if not .Warnings}}clean{{else}}flagged{{end}}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span>{{.Summary}}</span></p>
+      {{range .Notes}}<p class="field-hint">{{.}}</p>{{end}}
+      {{range .Warnings}}<p class="problem-line" data-import-warning>{{template "problem_icon.html" $}}<span>{{.}}</span></p>{{end}}
+    </div>
+  </section>
+  {{end}}
+  {{end}}
+
+<form class="hook-form" method="post" action="{{.F.Action}}"{{if .SendOnSave}} data-send-on-save{{end}}>
+  <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+  <input type="hidden" name="base" value="{{.F.Base}}">
+  <p class="marginalia warn-note" data-error role="alert"{{if not .F.Error}} hidden{{end}}>{{.F.Error}}</p>
+
+  {{with .F.Preview}}
+  <section class="section hook-preview" aria-labelledby="preview-head">
+    <div class="section-head"><h2 id="preview-head">Preview</h2><span class="count">Nothing saved yet</span></div>
+    <div class="form-body">
+      {{if not .Problems}}
+      <p class="ok-line" data-check="clean"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span>No keys, tokens or passwords found, and the script runs as a file.</span></p>
+      {{else}}
+      {{range .Problems}}<p class="problem-line" data-check="problem">{{template "problem_icon.html" $}}<span>{{.}}</span></p>{{end}}
+      {{end}}
+      {{if .Manifest}}
+      <p class="compare-label">Hook configuration <span class="muted mono">· hooks/{{if not $.F.Name}}&lt;name&gt;{{else}}{{$.F.Name}}{{end}}/hook.toml</span></p>
+      <pre class="ink-block wrap" data-preview="manifest">{{.Manifest}}</pre>
+      {{end}}
+    </div>
+  </section>
+  {{end}}
+
+  <section class="section" aria-labelledby="hook-what">
+    <div class="section-head"><h2 id="hook-what">What it is</h2></div>
+    <div class="form-body">
+      {{if .F.New}}
+      <label class="field" for="hook-name">Name
+        <input id="hook-name" class="search" name="name" value="{{.F.Name}}" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="no-rm" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="hook-name-hint">
+      </label>
+      <span id="hook-name-hint" class="field-hint">Lowercase letters, digits and hyphens. It becomes the folder <span class="mono">hooks/&lt;name&gt;</span>.</span>
+      {{end}}
+      <label class="field" for="hook-description">Description
+        <input id="hook-description" class="search" name="description" value="{{.F.Description}}" required maxlength="{{.F.MaxDescription}}" placeholder="Stop agents deleting files with rm -rf" autocomplete="off">
+      </label>
+      {{if not .F.New}}
+      <input type="hidden" name="has_enabled" value="1">
+      <label class="toggle hook-enabled-toggle">
+        <input type="checkbox" name="enabled" value="1"{{if .F.Enabled}} checked{{end}}>
+        <span class="switch-track" aria-hidden="true"></span>
+        <span class="toggle-label">Enabled on machines</span>
+      </label>
+      {{end}}
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="hook-when">
+    <div class="section-head"><h2 id="hook-when">When it runs</h2></div>
+    <div class="form-body">
+      <fieldset class="field plain-set">
+        <legend>Event</legend>
+        <span class="tabs">
+          {{range .F.Events}}<label class="tab"><input type="radio" name="event" value="{{.ID}}"{{if .Checked}} checked{{end}} required><span>{{.Label}}</span></label>{{end}}
+        </span>
+      </fieldset>
+      <div class="field-row">
+        <div class="field-group matcher-field">
+          <label class="field" for="hook-matcher">Tools
+            <input id="hook-matcher" class="search mono" name="matcher" value="{{.F.Matcher}}" maxlength="200" placeholder="Bash" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="hook-matcher-hint">
+          </label>
+          <span id="hook-matcher-hint" class="field-hint">Empty for every tool; <span class="mono">Edit|Write</span> for several</span>
+        </div>
+        <div class="field-group timeout-field">
+          <label class="field" for="hook-timeout">Timeout in seconds
+            <input id="hook-timeout" class="search mono" name="timeout" value="{{.F.Timeout}}" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="10" autocomplete="off" aria-describedby="hook-timeout-hint">
+          </label>
+          <span id="hook-timeout-hint" class="field-hint">1 to {{.F.MaxTimeout}}; empty for the agent's own</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="hook-agents">
+    <div class="section-head"><h2 id="hook-agents">Agents</h2></div>
+    <div class="form-body">
+      <fieldset class="field agents-pick">
+        <legend class="sr">Which agents run it</legend>
+        <span class="tabs">
+          <label class="tab"><input type="radio" name="mode" value="all"{{if eq .F.Mode "all"}} checked{{end}}><span>Every agent</span></label>
+          <label class="tab"><input type="radio" name="mode" value="only"{{if eq .F.Mode "only"}} checked{{end}}><span>Only</span></label>
+        </span>
+        <span class="agent-picks">
+          {{range .F.Agents}}<label class="choice"><input type="checkbox" name="agent-{{.Agent.ID}}"{{if .Checked}} checked{{end}}><span class="mark" aria-hidden="true">{{.Agent.Icon}}</span>{{.Agent.Name}}</label>{{end}}
+        </span>
+      </fieldset>
+      {{if or .F.Machines .F.Replaces}}
+      <dl class="facts carried">
+        {{if .F.Machines}}<dt>Machines</dt><dd>{{.F.Machines}} only</dd>{{end}}
+        {{if .F.Replaces}}<dt>Replaces</dt><dd class="mono">{{maskSecrets .F.Replaces}}</dd>{{end}}
+      </dl>
+      {{end}}
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="hook-script">
+    <div class="section-head"><h2 id="hook-script">Script</h2>{{if not .F.New}}<span class="count">{{.F.Run}}</span>{{end}}</div>
+    <div class="form-body">
+      {{if .F.New}}
+      <label class="field" for="hook-run">File
+        <input id="hook-run" class="search mono" name="run" value="{{.F.Run}}" required maxlength="64" pattern="[A-Za-z0-9_\-][A-Za-z0-9._\-]*" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </label>
+      {{end}}
+      <label class="field" for="hook-script-text">{{if .F.New}}Text{{else}}<span class="sr">Script text</span>{{end}}
+        <textarea id="hook-script-text" class="script-text" name="script" rows="14" spellcheck="false" autocapitalize="off" autocomplete="off" required aria-describedby="hook-script-hint">{{.F.Script}}</textarea>
+      </label>
+      <span id="hook-script-hint" class="field-hint">Starts with a <span class="mono">#!</span> line; saved executable. No keys: read them from the environment, such as <span class="mono">"$MY_TOKEN"</span>.</span>
+    </div>
+  </section>
+
+  <div class="editor-actions form-actions">
+    <button class="button-ink" type="submit">{{if .F.New}}Create{{else}}Save{{end}}</button>
+    <button class="button-plain" type="submit" name="intent" value="preview" formnovalidate data-no-send>Preview</button>
+    <a class="link-cap" href="/hooks">Cancel</a>
+  </div>
+</form>
+</div>
+{{end}}

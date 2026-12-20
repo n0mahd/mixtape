@@ -1,0 +1,350 @@
+{{define "scripts"}}{{if .InDesktopApp}}<script src="{{assetURL "this-machine.js"}}" defer></script>
+{{end}}{{end}}
+{{define "masthead"}}
+<header class="masthead" id="tm-masthead">
+  <div class="title-row">
+    {{if .InDesktopApp}}<a class="icon-button back-button" id="tm-back-cookies" href="/cookies" title="Back to Cookies" aria-label="Back to Cookies" hidden><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></a><a class="icon-button back-button" id="tm-back-board" href="/board" title="Back to Board" aria-label="Back to Board" hidden><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></a>{{end}}
+    <h1 id="tm-title">{{.Page.Title}}</h1>
+    {{if .InDesktopApp}}<span class="title-totals" id="tm-sub"></span><span class="count sync-pill tm-status-pill" id="tm-status-pill" hidden><span class="led" id="tm-status-led" aria-hidden="true"></span><span id="tm-status-word">Synced</span></span>{{end}}
+  </div>
+</header>
+{{end}}
+{{define "content"}}
+<section class="section" id="tm-fallback" aria-labelledby="this-machine-fallback"{{if .InDesktopApp}} hidden{{end}}>
+  <div class="section-head"><h2 id="this-machine-fallback">Open This machine</h2></div>
+  <div class="setting-row">
+    <span class="row-main">
+      <span class="row-name plain">Local machine controls live in Mixtape Desktop</span>
+      <span class="row-desc">Click the <strong>Mixtape</strong> icon in your system tray or menu bar and choose <strong>This machine</strong> to approve sharing browser sign-ins, enable Work Board remote replies, apply Mixtape themes to installed apps, or open a synced browser. (Update Mixtape Desktop if this page didn't load local controls directly.)</span>
+    </span>
+    <a class="button-plain" href="/cookies">Back to Cookies</a>
+  </div>
+  <details class="row">
+    <summary>
+      <span class="row-main"><span class="row-name">Use the terminal instead</span><span class="row-desc">Commands for headless machines or setups without Mixtape Desktop.</span></span>
+      <span class="chev" aria-hidden="true"></span>
+    </summary>
+    <div class="drawer">
+      <p class="editor-note">Approve sharing browser sign-ins from this machine:</p>
+      <div class="code-row">
+        <pre class="ink-block wrap">mxtp cookies enable --source</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp cookies enable --source">Copy</button>
+      </div>
+      <p class="editor-note">Open a synced browser on a machine that receives sign-ins:</p>
+      <div class="code-row">
+        <pre class="ink-block wrap">mxtp cookies launch</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp cookies launch">Copy</button>
+      </div>
+      <p class="editor-note">Enable Work Board remote replies on this machine:</p>
+      <div class="code-row">
+        <pre class="ink-block wrap">mxtp board remote-actions enable</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp board remote-actions enable">Copy</button>
+      </div>
+      <p class="editor-note">Apply Mixtape Light &amp; Dark themes to Herdr Desktop or T3 Code:</p>
+      <div class="code-row">
+        <pre class="ink-block wrap">mxtp themes apply herdr-desktop</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp themes apply herdr-desktop">Copy</button>
+      </div>
+      <p class="editor-note">Enable the native Mixtape overlay in Herdr Desktop:</p>
+      <div class="code-row">
+        <pre class="ink-block wrap">mxtp herdr-overlay enable</pre>
+        <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp herdr-overlay enable">Copy</button>
+      </div>
+    </div>
+  </details>
+</section>
+{{if .InDesktopApp}}
+<div class="sections tm-page" id="tm-app" hidden>
+  <p class="marginalia warn-note" id="tm-toast" role="alert" hidden></p>
+
+  <div class="marginalia tm-focus-bar" id="tm-focus-bar" hidden>
+    <span>Managing local browser sign-in controls for this computer.</span>
+    <a class="link-cap" href="/cookies">Back to Cookies</a>
+  </div>
+  <div class="marginalia tm-focus-bar" id="tm-focus-bar-board" hidden>
+    <span>Managing Work Board remote replies for this computer.</span>
+    <a class="link-cap" href="/board">Back to Board</a>
+  </div>
+
+  <section class="section" id="tm-unpaired-banner" aria-labelledby="tm-unpaired-head" hidden>
+    <div class="section-head">
+      <h2 id="tm-unpaired-head">Connect this machine</h2>
+      <span class="badge badge-warn">Not connected</span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name">This machine isn't connected to its Mixtape hub yet.</span>
+        <span class="row-desc">Connect it to sync skills, instructions, memory, hooks, browser sign-ins, and T3 Code.</span>
+      </span>
+      <button type="button" class="button-ink" id="tm-connect-local">Connect this machine</button>
+    </div>
+    <p class="marginalia" id="tm-unpaired-feedback" role="status" hidden></p>
+  </section>
+
+  <section class="section" id="tm-attention" aria-labelledby="tm-attention-head" hidden>
+    <div class="section-head">
+      <h2 id="tm-attention-head">Attention</h2>
+      <span class="count" id="tm-attention-count">0</span>
+    </div>
+    <ul class="rows" id="tm-problems"></ul>
+  </section>
+
+  <section class="section" id="browser-signins" aria-labelledby="tm-cookies-head">
+    <div class="section-head">
+      <h2 id="tm-cookies-head">Browser sign-ins</h2>
+      <span class="badge" id="tm-cookies-pill">Off</span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name">Share this browser's sign-ins</span>
+        <span class="row-desc">Lets Mixtape read your kept sites from this computer's browser and sync them encrypted to your Hub.</span>
+      </span>
+      <button type="button" class="toggle" id="tm-cookie-toggle" role="switch" aria-checked="false" aria-label="Share this browser's sign-ins">
+        <span class="switch-track" aria-hidden="true"></span>
+        <span class="toggle-state" id="tm-cookie-state">Off</span>
+      </button>
+    </div>
+    <p class="marginalia tm-pair-hint" id="tm-cookies-pair-hint" hidden>Connect this machine first.</p>
+    <p class="marginalia" id="tm-cookies-feedback" role="status" hidden></p>
+    <div class="setting-row tm-actions-row">
+      <button type="button" class="button-ink" id="tm-cookies-launch">Open synced browser</button>
+      <button type="button" class="button-plain" id="tm-cookies-sync">Sync sign-ins</button>
+      <a class="button-plain" href="/cookies">Manage sites</a>
+      <details class="cli-disclosure">
+        <summary>CLI</summary>
+        <span class="cli-disclosure-body">
+          <code class="mono">mxtp cookies enable --source &amp;&amp; mxtp cookies launch</code>
+          <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp cookies enable --source && mxtp cookies launch">Copy</button>
+        </span>
+      </details>
+    </div>
+    <details class="row" id="tm-cookies-output-wrap" hidden>
+      <summary>
+        <span class="row-main"><span class="row-name" id="tm-cookies-output-summary">Details</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer">
+        <pre class="ink-block wrap" id="tm-cookies-output"></pre>
+      </div>
+    </details>
+  </section>
+
+  <section class="section" id="work-board" aria-labelledby="tm-board-head">
+    <div class="section-head">
+      <h2 id="tm-board-head">Work Board remote replies</h2>
+      <span class="badge tm-badge-muted" id="tm-board-pill">Off</span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name">Allow remote replies on this machine</span>
+        <span class="row-desc">Lets you reply to or unblock threads running on this machine from the Work Board on your phone or other devices.</span>
+      </span>
+      <button type="button" class="toggle" id="tm-board-toggle" role="switch" aria-checked="false" aria-label="Allow remote replies on this machine">
+        <span class="switch-track" aria-hidden="true"></span>
+        <span class="toggle-state" id="tm-board-state">Off</span>
+      </button>
+    </div>
+    <p class="marginalia tm-pair-hint" id="tm-board-pair-hint" hidden>Connect this machine first.</p>
+    <p class="marginalia" id="tm-board-feedback" role="status" hidden></p>
+    <div class="setting-row tm-actions-row">
+      <a class="button-plain" href="/board">Open Board</a>
+      <details class="cli-disclosure" id="tm-board-cli-disclosure">
+        <summary>CLI</summary>
+        <span class="cli-disclosure-body">
+          <code class="mono" id="tm-board-cli-cmd">mxtp board remote-actions enable</code>
+          <button class="button-plain button-sm copy-btn" type="button" id="tm-board-cli-copy" data-copy="mxtp board remote-actions enable">Copy</button>
+        </span>
+      </details>
+    </div>
+    <details class="row" id="tm-board-output-wrap" hidden>
+      <summary>
+        <span class="row-main"><span class="row-name" id="tm-board-output-summary">Details</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer">
+        <pre class="ink-block wrap" id="tm-board-output"></pre>
+      </div>
+    </details>
+  </section>
+
+  <section class="section" id="app-themes" aria-labelledby="tm-themes-head" hidden>
+    <div class="section-head">
+      <h2 id="tm-themes-head">App themes</h2>
+    </div>
+    <p class="section-note">Give your installed apps Mixtape's Light &amp; Dark themes — updates live without restarting.</p>
+    <p class="marginalia" id="tm-themes-feedback" role="status" hidden></p>
+    <ul class="rows" id="tm-themes-list"></ul>
+    <div class="setting-row tm-cli-row">
+      <details class="cli-disclosure">
+        <summary>CLI</summary>
+        <span class="cli-disclosure-body" id="tm-themes-cli-body"></span>
+      </details>
+    </div>
+  </section>
+
+  <section class="section" id="herdr-overlay" aria-labelledby="tm-herdr-head" hidden>
+    <div class="section-head">
+      <h2 id="tm-herdr-head">Herdr Desktop overlay</h2>
+      <span class="badge" id="tm-herdr-pill">Off</span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name" id="tm-herdr-row-title">Add Mixtape to Herdr Desktop</span>
+        <span class="row-desc" id="tm-herdr-desc">Herdr Desktop is installed — add Mixtape as a native panel and Command Palette overlay in one click.</span>
+      </span>
+      <button type="button" class="button-ink" id="tm-herdr-toggle">Add Mixtape to Herdr Desktop</button>
+    </div>
+    <div id="tm-herdr-facts" hidden>
+      <div class="setting-row">
+        <dl class="facts tm-facts">
+          <dt>Service</dt><dd id="tm-herdr-service">—</dd>
+          <dt>Access</dt><dd id="tm-herdr-access">Command Palette</dd>
+        </dl>
+      </div>
+    </div>
+    <p class="marginalia tm-pair-hint" id="tm-herdr-pair-hint" hidden>Connect this machine first.</p>
+    <p class="marginalia" id="tm-herdr-hint" role="status" hidden>Open Mixtape from Herdr's Command Palette or the Mixtape panel tab.</p>
+    <div class="setting-row tm-cli-row">
+      <details class="cli-disclosure">
+        <summary>CLI</summary>
+        <span class="cli-disclosure-body">
+          <code class="mono">mxtp herdr-overlay enable</code>
+          <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp herdr-overlay enable">Copy</button>
+        </span>
+      </details>
+    </div>
+    <details class="row" id="tm-herdr-output-wrap" hidden>
+      <summary>
+        <span class="row-main"><span class="row-name" id="tm-herdr-output-summary">Herdr Desktop overlay</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer">
+        <pre class="ink-block wrap" id="tm-herdr-output"></pre>
+      </div>
+    </details>
+  </section>
+
+  <section class="section" id="t3-overlay" aria-labelledby="tm-t3-head" hidden>
+    <div class="section-head">
+      <h2 id="tm-t3-head">T3 Code overlay</h2>
+      <span class="badge" id="tm-t3-pill">Off</span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name" id="tm-t3-row-title">Add Mixtape to T3 Code</span>
+        <span class="row-desc" id="tm-t3-desc">T3 Code is installed — add Mixtape's sidebar directly inside T3 Code in one click.</span>
+      </span>
+      <button type="button" class="button-ink" id="tm-t3-toggle">Add Mixtape to T3 Code</button>
+    </div>
+    <div class="setting-row" id="tm-t3-facts" hidden>
+      <dl class="facts tm-facts">
+        <dt>Service</dt><dd id="tm-t3-service">—</dd>
+        <dt>Fingerprint</dt><dd class="mono" id="tm-t3-fingerprint">—</dd>
+      </dl>
+    </div>
+    <p class="marginalia tm-pair-hint" id="tm-t3-pair-hint" hidden>Connect this machine first.</p>
+    <p class="marginalia" id="tm-t3-hint" role="status" hidden>Reload T3 Code to see the Mixtape pill.</p>
+    <details class="row" id="tm-t3-output-wrap" hidden>
+      <summary>
+        <span class="row-main"><span class="row-name" id="tm-t3-output-summary">T3 Code overlay</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer">
+        <pre class="ink-block wrap" id="tm-t3-output"></pre>
+      </div>
+    </details>
+  </section>
+
+  <section class="section" id="linux-helper" aria-labelledby="tm-linux-head" hidden>
+    <div class="section-head">
+      <h2 id="tm-linux-head">Fingerprint / Touch ID</h2>
+      <span class="badge" id="tm-linux-pill">Off</span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name">Desktop passkey unlock</span>
+        <span class="row-desc" id="tm-linux-desc">Use Fingerprint / Touch ID or your Linux desktop prompt for Mixtape Desktop passkeys instead of a PIN.</span>
+      </span>
+      <button type="button" class="button-ink" id="tm-linux-enable" hidden>Enable Fingerprint / Touch ID</button>
+    </div>
+    <p class="marginalia warn-note" id="tm-linux-error" role="alert" hidden></p>
+  </section>
+
+  <section class="section" id="sync" aria-labelledby="tm-sync-head">
+    <div class="section-head">
+      <h2 id="tm-sync-head">Sync</h2>
+      <span class="count" id="tm-sync-update">—</span>
+    </div>
+    <div class="setting-row">
+      <dl class="facts tm-facts">
+        <dt>Hub</dt><dd class="mono" id="tm-sync-hub">—</dd>
+        <dt>Last reached the hub</dt><dd id="tm-sync-last-ok">—</dd>
+        <dt>Last change here</dt><dd id="tm-sync-last-change">—</dd>
+        <dt>Background sync</dt><dd id="tm-sync-timer">—</dd>
+        <dt>Instant updates</dt><dd id="tm-sync-wake">—</dd>
+        <dt>mxtp</dt><dd class="mono" id="tm-sync-version">—</dd>
+      </dl>
+    </div>
+    <p class="marginalia tm-pair-hint" id="tm-sync-pair-hint" hidden>Connect this machine first.</p>
+    <div class="setting-row tm-actions-row">
+      <button type="button" class="button-ink" id="tm-sync-now">Sync now</button>
+      <button type="button" class="button-plain" id="tm-cli-status">CLI status</button>
+    </div>
+    <details class="row" id="tm-sync-output-wrap" hidden>
+      <summary>
+        <span class="row-main"><span class="row-name" id="tm-sync-output-summary">Last sync</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer">
+        <pre class="ink-block wrap" id="tm-sync-output"></pre>
+      </div>
+    </details>
+    <details class="row" id="tm-cli-output-wrap" hidden>
+      <summary>
+        <span class="row-main"><span class="row-name">mxtp status</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer">
+        <pre class="ink-block wrap" id="tm-cli-output"></pre>
+      </div>
+    </details>
+  </section>
+
+  <section class="section" id="app-updates" aria-labelledby="tm-updates-head">
+    <div class="section-head">
+      <h2 id="tm-updates-head">App updates</h2>
+      <span class="badge tm-badge-muted" id="tm-updates-pill">Up to date</span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name" id="tm-updates-title">Mixtape Desktop</span>
+        <span class="row-desc" id="tm-updates-desc">Checks quietly in the background.</span>
+      </span>
+      <span class="count mono" id="tm-updates-version" hidden></span>
+    </div>
+    <p class="marginalia" id="tm-updates-feedback" role="status" hidden></p>
+    <div class="setting-row tm-actions-row" id="tm-updates-actions">
+      <button type="button" class="button-plain" id="tm-updates-check">Check now</button>
+      <button type="button" class="button-ink" id="tm-updates-install" hidden>Update</button>
+      <button type="button" class="button-ink" id="tm-updates-restart" hidden>Restart to update</button>
+      <details class="cli-disclosure" id="tm-updates-cli-disclosure" hidden>
+        <summary>Advanced</summary>
+        <span class="cli-disclosure-body">
+          <code class="mono">curl -fsSL https://mxtp.dev/install.sh | sh</code>
+          <button class="button-plain button-sm copy-btn" type="button" data-copy="curl -fsSL https://mxtp.dev/install.sh | sh">Copy</button>
+        </span>
+      </details>
+    </div>
+  </section>
+
+  <section class="section" id="agents" aria-labelledby="tm-agents-head">
+    <div class="section-head">
+      <h2 id="tm-agents-head">Detected agents</h2>
+      <span class="count" id="tm-agents-count">0</span>
+    </div>
+    <ul class="rows" id="tm-agents-list"></ul>
+    <p class="empty" id="tm-agents-empty" hidden>No agents found in this login's home folder yet.</p>
+  </section>
+</div>
+{{end}}
+{{end}}

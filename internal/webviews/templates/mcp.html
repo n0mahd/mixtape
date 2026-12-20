@@ -1,0 +1,396 @@
+{{define "content"}}
+<div class="toolbar mcp-bar">
+  {{if or .V.Keys .V.Servers .V.Gateway .V.Outside .V.RemoteOutside}}
+  <div class="filter-wrap" role="search" data-js-only>
+    <label class="sr" for="mcp-filter">Filter MCP servers</label>
+    <input id="mcp-filter" class="search" type="search" data-filter-list="#mcp-sections ul.rows[data-filterable]" placeholder="Filter servers and secrets…" autocomplete="off">
+    <button type="button" class="button-plain button-small filter-clear" data-filter-clear="mcp-filter" hidden>Clear</button>
+  </div>
+  {{end}}
+  <a class="button-plain button-small" href="/mcp/activity">Activity log</a>
+</div>
+{{if .V.MetaURL}}
+<div class="marginalia mcp-endpoint">
+  <span class="mcp-endpoint-note">Mixtape connects your agents to your MCP tools through one shared hub endpoint while keeping API keys on the hub.</span>
+  <span>Shared hub endpoint: <code class="mono" data-endpoint-url>{{.V.MetaURL}}</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="{{.V.MetaURL}}" aria-label="Copy shared hub MCP endpoint URL" hidden>Copy</button></span>
+  <details class="panel-toggle">
+    <summary class="button-plain button-small">Advanced / CLI</summary>
+    <p class="drawer-note">Terminal proxy command: <code class="mono">mxtp mcp-proxy all</code> <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp mcp-proxy all" aria-label="Copy terminal MCP proxy command" hidden>Copy</button></p>
+  </details>
+</div>
+{{end}}
+{{if .V.PendingApprovals}}
+<section class="section" id="approvals">
+  <div class="section-head"><h2>Pending tool approvals</h2><span class="count">{{len .V.PendingApprovals}}</span></div>
+  <ul class="rows">
+    {{range .V.PendingApprovals}}
+    <li><div class="row static">
+      <span class="row-main"><span class="row-name mono-name">{{.Server}}.{{.Tool}}</span><span class="row-desc">{{.Machine}} · expires {{.Expires}}</span></span>
+      <span class="row-actions"><a class="button-ink button-small" href="/mcp/approve/{{.ID}}">Review</a></span>
+    </div></li>
+    {{end}}
+  </ul>
+</section>
+{{end}}
+{{range .V.Problems}}<p class="marginalia warn-note">{{.}}</p>{{end}}
+<div id="mcp-sections" class="sections">
+  <section class="section" id="keys">
+    <div class="section-head with-panel"><h2>Secrets</h2><span class="info-wrap"><button type="button" class="info-btn" aria-label="About Secrets" aria-expanded="false" aria-controls="info-secrets">i</button><span class="info-pop" role="tooltip" id="info-secrets">Encrypted on the hub and never committed to git. Store API keys, tokens or sensitive env vars here, then reference one as <code>{secret:name}</code>. Plain non-secret env vars go directly in a server's Env field.</span></span><span class="count">{{len .V.Keys}}</span>
+      {{if .Page.SignedIn}}
+      <details class="panel-toggle" data-key="key-add">
+        <summary class="button-ink button-small">Add secret</summary>
+        <form method="post" action="/mcp/keys" class="key-form" data-confirm="set_key">
+          <input type="hidden" name="csrf" value="{{.Page.CSRF}}"><input type="hidden" name="grant" value="">
+          <label class="field"><span>Name</span><input class="input-small" name="name" required maxlength="64" pattern="[a-z0-9][a-z0-9._\-]*" title="Use lowercase letters, digits, dots, hyphens, or underscores" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          <label class="field"><span>Value</span><input class="input-small" name="value" type="password" required autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore></label>
+          <button class="button-ink button-small" type="submit">Save</button>
+          <p class="warn-note" data-error hidden role="alert"></p>
+        </form>
+      </details>
+      {{end}}
+    </div>
+    {{if .V.KeyFlash}}<p class="key-flash" role="status">{{.V.KeyFlash}}</p>{{end}}
+    {{if not .V.Keys}}
+    <p class="empty">No secrets yet.</p>
+    {{else}}
+    <ul class="rows" data-filterable>
+      {{range .V.Keys}}
+      <li data-filter-text="{{.Name}} {{range .UsedBy}}{{.}} {{end}}"><div class="row static key-row" id="key-{{.Name}}">
+        <span class="row-main"><span class="row-name mono-name">{{.Name}}</span>{{$note := .UsageNote}}{{if $note}}<span class="row-desc">{{$note}}</span>{{end}}</span>
+        {{if not .Set}}<span class="row-flag-icon" role="img" aria-label="Not set" title="Not set"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span>{{end}}
+        {{if $.Page.SignedIn}}
+        <span class="row-actions">
+          <details class="confirm-remove" data-key="key-set/{{.Name}}">
+            <summary class="button-plain button-small">{{if .Set}}Replace{{else}}Set{{end}}</summary>
+            <form method="post" action="/mcp/keys" class="confirm-box" data-confirm="set_key">
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><input type="hidden" name="grant" value=""><input type="hidden" name="name" value="{{.Name}}">
+              <label class="field"><span class="sr">New value for {{.Name}}</span><input class="input-small" name="value" type="password" required autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore placeholder="New value"></label>
+              <button class="button-ink button-small" type="submit">Save</button>
+              <p class="warn-note" data-error hidden role="alert"></p>
+            </form>
+          </details>
+          {{if .Set}}
+          {{template "confirm_cancel" (confirmCancel (printf "key-remove/%s" .Name) "Remove" (printf "/mcp/keys/%s/remove" .Name) $.Page.CSRF "Remove " .Name "? Servers using it stop." "Remove" "" "" "" (printf "drop_key:%s" .Name) "" "" "" true)}}
+          {{end}}
+        </span>
+        {{end}}
+      </div></li>
+      {{end}}
+    </ul>
+    {{end}}
+  </section>
+  <section class="section" id="in-mixtape" data-fold="mcp-mixtape">
+    <div class="section-head is-collapsible">
+      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+        <span class="num" aria-hidden="true">I</span><h2>In Mixtape</h2><span class="count">{{add (len .V.Servers) (len .V.Gateway)}}</span>
+      </button>
+      <span class="info-wrap end"><button type="button" class="info-btn" aria-label="About status icons" aria-expanded="false" aria-controls="info-mcp-legend">i</button><span class="info-pop" role="tooltip" id="info-mcp-legend"><span class="legend" aria-label="Status icon key"><span class="st ok">{{.V.StOK}}<span>On</span></span><span class="st wait">{{.V.StWait}}<span>Pending sync</span></span><span class="st skipped">{{.V.StSkipped}}<span>Skipped</span></span><span class="st warn">{{.V.StWarn}}<span>Problem</span></span><span class="st off">{{.V.StOff}}<span>Not for this agent</span></span></span></span></span>
+      {{if .Page.SignedIn}}<a class="head-action button-ink button-small" href="/mcp/new">Add a server</a>{{end}}
+      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand In Mixtape"><span class="chev" aria-hidden="true"></span></button>
+    </div>
+    <div class="section-body">
+    {{if and (not .V.Servers) (not .V.Gateway)}}
+    <details class="row help" open>
+      <summary><span class="row-main"><span class="row-name">No MCP servers in Mixtape yet</span><span class="row-desc">How to add one</span></span><span class="chev" aria-hidden="true"></span></summary>
+      <div class="drawer">
+        <p class="drawer-desc">Add a local, remote, or hub server with <strong>Add a server</strong> above, or import one from your agents below.</p>
+        <details class="panel-toggle">
+          <summary class="button-plain button-small">Config file example</summary>
+          <pre class="ink-block" role="region" tabindex="0" aria-label="An example mcp.toml">mcp.toml
+version = 1
+[servers.browser]
+description = "Playwright over CDP"
+kind = "local"                 # runs on each machine
+command = "npx"
+args = ["@playwright/mcp", "--cdp-endpoint", "http://127.0.0.1:9222"]
+env = { BROWSER_PROFILE = "work" }
+requires = ["~/.local/bin/chromium"]
+harnesses = { except = ["antigravity"] }   # or { only = [...] }
+
+[servers.search]
+kind = "remote"                # reached through the hub
+url = "https://mcp.example.com/mcp"
+key = "search"                 # set it under Secrets
+tools = ["search"]</pre>
+        </details>
+      </div>
+    </details>
+    {{else}}
+    <ul class="rows" data-filterable>
+      {{range .V.Servers}}
+      <li id="server-{{.Name}}" data-filter-text="{{.Name}} {{.Description}} local {{.Runs}}">
+        <details class="row" data-key="{{.Name}}">
+          <summary>
+            <span class="row-main"><span class="row-name">{{.Name}}</span>{{if .Description}}<span class="row-desc">{{.Description}}</span>{{end}}</span>
+            {{if .Meta}}<span class="row-meta">{{.Meta}}</span>{{end}}
+            {{if .Flag}}<span class="row-flag-icon" role="img" aria-label="{{.Flag}}" title="{{.Flag}}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span>{{end}}
+            <span class="kind" title="Runs on each machine">{{$.V.KLocal}}<span>Local</span></span>
+            {{if eq .Mode "only"}}<span class="marks">{{range .Marks}}<span class="mark" role="img" aria-label="{{.Name}}" title="{{.Name}}">{{.Icon}}</span>{{end}}</span>
+            {{else}}<span class="marks all"><span class="mark" role="img" aria-label="{{if eq .Mode "except"}}Every agent but some{{else}}Every agent{{end}}" title="{{if eq .Mode "except"}}Every agent but some{{else}}Every agent{{end}}">{{$.V.AllAgents}}</span></span>{{end}}
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer">
+            {{range .Notes}}<p class="marginalia warn-note">{{.}}</p>{{end}}
+            <dl class="facts">
+              <dt>Runs</dt><dd class="mono">{{.Runs}}</dd>
+              {{if .Env}}<dt>Env</dt><dd><ul class="chips">{{range .Env}}<li class="chip"><span class="chip-name">{{.Key}} = {{.Value}}</span></li>{{end}}</ul></dd>{{end}}
+              {{if .Needs}}<dt>Needs</dt><dd class="mono">{{.Needs}}</dd>{{end}}
+              <dt>Machines</dt><dd>{{.Machines}}</dd>
+              <dt>Agents</dt><dd>{{if eq .Mode "all"}}Every agent{{else}}<span class="except">{{if eq .Mode "only"}}Only{{else}}All except{{end}} {{range .Marks}}<span class="mark" role="img" aria-label="{{.Name}}" title="{{.Name}}">{{.Icon}}</span>{{end}}</span>{{end}}</dd>
+            </dl>
+            {{if .Grid}}
+            <div class="grid-wrap">
+            <table class="mcp-grid"><caption class="sr">Where {{.Name}} is set up</caption>
+              <thead><tr><td></td>{{range $.V.Agents}}<th scope="col"><span class="mark" role="img" aria-label="{{.Name}}" title="{{.Name}}">{{.Icon}}</span></th>{{end}}</tr></thead>
+              <tbody>{{range .Grid}}<tr><th scope="row">{{.Machine}}{{if .Hub}} <span class="badge">Hub</span>{{end}}</th>{{range .Cells}}<td class="st {{.Class}}" title="{{.Words}}">{{.Icon}}<span class="sr">{{.Words}}</span></td>{{end}}</tr>{{end}}</tbody>
+            </table>
+            </div>
+            {{else}}
+            <p class="drawer-note muted">No machine has reported yet.</p>
+            {{end}}
+            {{if .SuggestMachineScope}}
+            <p class="drawer-note">Only installed on some machines? {{if $.Page.SignedIn}}<a class="link-cap" href="/mcp/{{.Name}}/edit#machines">Limit to specific machines</a>{{else}}<a class="link-cap" href="/signin?next=/mcp/{{.Name}}/edit">Sign in to limit to specific machines</a>{{end}}</p>
+            {{end}}
+            {{if $.Page.SignedIn}}
+            <div class="drawer-foot">
+              <a class="button-plain button-small" href="/mcp/{{.Name}}/edit">Edit</a>
+              <details class="panel-toggle">
+                <summary class="button-plain button-small">Config file</summary>
+                <p class="drawer-note mono">mcp.toml · [servers.{{.Name}}]</p>
+              </details>
+              {{template "confirm_send_remove" (sendRemove "Remove" (printf "/mcp/%s/remove" .Name) $.Page.CSRF "Remove " .Name " from Mixtape? Git keeps the history, and Mixtape removes it from your machines." "Remove" "" "base" $.V.Base)}}
+            </div>
+            {{end}}
+          </div>
+        </details>
+      </li>
+      {{end}}
+      {{range .V.Gateway}}
+      <li id="server-{{.Name}}" data-filter-text="{{.Name}} {{.Description}} {{.Kind}} {{.Runs}}">
+        <details class="row" data-key="{{.Name}}">
+          <summary>
+            <span class="row-main"><span class="row-name">{{.Name}}</span>{{if .Description}}<span class="row-desc">{{.Description}}</span>{{end}}</span>
+            {{if .Flag}}<span class="row-flag-icon" role="img" aria-label="{{.Flag}}" title="{{.Flag}}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span>{{end}}
+            <span class="kind" title="{{if eq .Kind "Hub"}}{{$.V.HubReach}}{{else}}Reached through the hub{{end}}">{{.KindIcon}}<span>{{.Kind}}</span></span>
+            {{if eq .Mode "only"}}<span class="marks">{{range .Marks}}<span class="mark" role="img" aria-label="{{.Name}}" title="{{.Name}}">{{.Icon}}</span>{{end}}</span>
+            {{else}}<span class="marks all"><span class="mark" role="img" aria-label="{{if eq .Mode "except"}}Every agent but some{{else}}Every agent{{end}}" title="{{if eq .Mode "except"}}Every agent but some{{else}}Every agent{{end}}">{{$.V.AllAgents}}</span></span>{{end}}
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer">
+            <dl class="facts">
+              <dt>{{if eq .Kind "Hub"}}Runs{{else}}URL{{end}}</dt><dd class="mono">{{.Runs}}</dd>
+              {{if .Env}}<dt>Env</dt><dd><ul class="chips">{{range .Env}}<li class="chip"><span class="chip-name">{{.Key}} = {{.Value}}</span></li>{{end}}</ul></dd>{{end}}
+              {{if .Keys}}<dt>Secrets</dt><dd><ul class="chips">{{range .Keys}}<li class="chip{{if not .Set}} warn{{end}}" title="{{if .Set}}Set{{else}}Not set{{end}}">{{$.V.Key}}<span class="chip-name">{{.Name}}</span>{{if not .Set}}<span class="sr"> (not set)</span>{{end}}</li>{{end}}</ul></dd>{{end}}
+              <dt>Tools</dt><dd>{{.Tools}}{{if gt .ToolCount 0}} ({{.ToolCount}} cached){{end}}</dd>
+              {{if .Approve}}<dt>Approvals</dt><dd>{{.Approve}}</dd>{{end}}
+              <dt>Health</dt><dd><span class="row-flag {{.HealthClass}}">{{.HealthLabel}}</span></dd>
+              <dt>Machines</dt><dd>{{.Machines}}</dd>
+              <dt>Agents</dt><dd>{{if eq .Mode "all"}}{{if $.V.UnifiedGateway}}Every agent{{else}}Claude Code, OpenCode, Pi{{end}}{{else}}<span class="except">{{if eq .Mode "only"}}Only{{else}}All except{{end}} {{range .Marks}}<span class="mark" role="img" aria-label="{{.Name}}" title="{{.Name}}">{{.Icon}}</span>{{end}}</span>{{end}}</dd>
+            </dl>
+            {{if .Grid}}
+            <div class="grid-wrap">
+            <table class="mcp-grid"><caption class="sr">Where {{.Name}} is set up</caption>
+              <thead><tr><td></td>{{range $.V.Agents}}<th scope="col"><span class="mark" role="img" aria-label="{{.Name}}" title="{{.Name}}">{{.Icon}}</span></th>{{end}}</tr></thead>
+              <tbody>{{range .Grid}}<tr><th scope="row">{{.Machine}}{{if .Hub}} <span class="badge">Hub</span>{{end}}</th>{{range .Cells}}<td class="st {{.Class}}" title="{{.Words}}">{{.Icon}}<span class="sr">{{.Words}}</span></td>{{end}}</tr>{{end}}</tbody>
+            </table>
+            </div>
+            {{end}}
+            {{if $.Page.SignedIn}}
+            <div class="drawer-foot">
+              <a class="button-plain button-small" href="/mcp/{{.Name}}/edit">Edit</a>
+              <a class="button-plain button-small" href="/mcp/{{.Name}}/tools">Tools &amp; Try</a>
+              <form method="post" action="/mcp/{{.Name}}/probe" class="inline-form">
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="back" value="mcp">
+                <button class="button-plain button-small" type="submit">Test</button>
+              </form>
+              {{if .IsOAuth}}
+              <form method="post" action="/mcp/{{.Name}}/oauth/start" class="inline-form">
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <button class="button-ink button-small" type="submit">Connect OAuth</button>
+              </form>
+              {{end}}
+              <details class="panel-toggle">
+                <summary class="button-plain button-small">Config file</summary>
+                <p class="drawer-note mono">mcp.toml · [servers.{{.Name}}]</p>
+              </details>
+              {{template "confirm_send_remove" (sendRemove "Remove" (printf "/mcp/%s/remove" .Name) $.Page.CSRF "Remove " .Name " from Mixtape? Its secret stays under Secrets." "Remove" "" "base" $.V.Base)}}
+            </div>
+            {{end}}
+          </div>
+        </details>
+      </li>
+      {{end}}
+    </ul>
+    {{end}}
+    </div>
+  </section>
+  <section class="section" id="outside-mixtape" data-fold="mcp-outside">
+    <div class="section-head is-collapsible">
+      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+        <span class="num" aria-hidden="true">II</span><h2>Outside Mixtape</h2><span class="count">{{add (len .V.Outside) (len .V.RemoteOutside)}}</span>
+      </button>
+      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Outside Mixtape"><span class="chev" aria-hidden="true"></span></button>
+    </div>
+    <div class="section-body">
+    {{if and (not .Page.SignedIn) (not .V.RemoteOutside)}}
+    <p class="empty">Sign in to see the servers agents on {{.Page.Hub}} have of their own.</p>
+    {{else if and .Page.SignedIn (not .V.Outside) (not .V.RemoteOutside)}}
+    <p class="empty">No agent on {{.Page.Hub}} has servers of its own.</p>
+    {{else}}
+    {{if not .Page.SignedIn}}
+    <p class="marginalia">Sign in to see the servers agents on {{.Page.Hub}} have of their own, or to import remote servers below.</p>
+    {{end}}
+    <ul class="rows" data-filterable>
+      {{range .V.Outside}}
+      <li data-filter-text="{{.Name}} {{.Agent.Name}} {{.Machine}} {{.File}} {{.Transport}} {{.Shown}}">
+        <details class="row" data-key="{{.Agent.ID}}/{{.Name}}">
+          <summary>
+            <span class="mark lead" role="img" aria-label="{{.Agent.Name}}" title="{{.Agent.Name}}">{{.Agent.Icon}}</span>
+            <span class="row-main">
+              <span class="row-title-line">
+                <span class="row-name mono-name">{{.Name}}</span>
+                {{if .IsRemote}}<span class="badge badge-muted">Remote</span>{{end}}
+              </span>
+            </span>
+            <span class="row-meta">{{.Machine}}</span>
+            {{if .AlsoInMixtape}}<span class="row-flag quiet">Also in Mixtape</span>{{else if .Stays}}<span class="row-flag quiet">Needs setup</span>{{end}}
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer">
+            <dl class="facts">
+              {{if .Shown}}<dt>{{if .IsRemote}}URL{{else}}Runs{{end}}</dt><dd class="mono">{{.Shown}}</dd>{{end}}
+              {{if .EnvNames}}<dt>{{if .Keyed}}Secrets{{else}}Env{{end}}</dt><dd><ul class="chips">{{range .EnvNames}}<li class="chip" title="Name only"><span class="chip-name">{{.}}</span></li>{{end}}</ul></dd>{{end}}
+              <dt>File</dt><dd class="mono">{{.File}}</dd>
+            </dl>
+            {{if and .Keyed (not .AlsoInMixtape)}}
+            {{if not .ManualCleanup}}
+            <p class="drawer-note">Its key moves to the hub's Secrets, and its entry leaves {{.File}}.</p>
+            {{else}}
+            <p class="drawer-note">Its key moves straight into the hub's encrypted Secrets (never git).</p>
+            <p class="drawer-note"><strong>Manual cleanup:</strong> {{.ManualCleanup}}</p>
+            {{end}}
+            <div class="row-actions">
+              <a class="button-ink button-small" href="/mcp/bring-in/key?agent={{.Agent.ID}}&amp;file={{urlEncode .File}}&amp;name={{urlEncode .Name}}" aria-label="Import {{.Name}} with its key">Import</a>
+              <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="key" value="{{.Key}}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
+            </div>
+            {{else if .AlsoInMixtape}}
+            <p class="drawer-note">A server of this name is already in Mixtape. Remove this copy in {{.Agent.Name}} to avoid duplicates.</p>
+            <div class="row-actions">
+              <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="key" value="{{.Key}}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
+            </div>
+            {{else if and .ImportableKeyless $.Page.SignedIn}}
+            <p class="drawer-note">Goes to every agent in your next signed update; this copy stays.</p>
+            <div class="row-actions">
+              <form class="inline-form" method="post" action="/mcp/bring-in" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><input type="hidden" name="base" value="{{$.V.Base}}">
+                <input type="hidden" name="agent" value="{{.Agent.ID}}"><input type="hidden" name="file" value="{{.File}}"><input type="hidden" name="name" value="{{.Name}}">
+                <button class="button-ink button-small" type="submit" aria-label="Import {{.Name}}">Import</button>
+              </form>
+              <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="key" value="{{.Key}}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
+            </div>
+            {{else}}
+            {{if .Stays}}<p class="drawer-note">{{.Stays}}</p>{{end}}
+            {{if $.Page.SignedIn}}
+            <div class="row-actions">
+              {{if .GuidedURL}}<a class="button-ink button-small" href="{{.GuidedURL}}">Import config &amp; add key</a>{{end}}
+              <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="key" value="{{.Key}}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
+            </div>
+            {{end}}
+            {{end}}
+          </div>
+        </details>
+      </li>
+      {{end}}
+      {{range .V.RemoteOutside}}
+      <li data-filter-text="{{.Name}} {{.Agent.Name}} {{.Machine}} {{.Config}} {{.Transport}} {{.Target}}">
+        <details class="row" data-key="remote/{{.Machine}}/{{.Agent.ID}}/{{.Name}}">
+          <summary>
+            <span class="mark lead" role="img" aria-label="{{.Agent.Name}}" title="{{.Agent.Name}}">{{.Agent.Icon}}</span>
+            <span class="row-main">
+              <span class="row-title-line">
+                <span class="row-name mono-name">{{.Name}}</span>
+                <span class="badge badge-muted">{{.Machine}}</span>
+                {{if .IsRemoteURL}}<span class="badge badge-muted">{{.Transport}}</span>{{end}}
+              </span>
+            </span>
+            {{if .AlsoInMixtape}}<span class="row-flag quiet">Also in Mixtape</span>{{else if .HasSecrets}}<span class="row-flag quiet">Holds secret</span>{{else if .Stays}}<span class="row-flag quiet">Needs setup</span>{{end}}
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer">
+            <dl class="facts">
+              <dt>Machine</dt><dd>{{.Machine}}</dd>
+              <dt>Agent</dt><dd>{{.Agent.Name}}</dd>
+              <dt>Transport</dt><dd>{{.Transport}}</dd>
+              {{if .Target}}<dt>{{if .IsRemoteURL}}URL{{else}}Runs{{end}}</dt><dd class="mono">{{.Target}}</dd>{{end}}
+              {{if .SecretEnvKeys}}<dt>Secrets</dt><dd><ul class="chips">{{$mach := .Machine}}{{range .SecretEnvKeys}}<li class="chip" title="Key name only — values never leave {{$mach}}"><span class="chip-name">{{.}}</span></li>{{end}}</ul></dd>{{end}}
+              {{if .Config}}<dt>Config</dt><dd class="mono">{{.Config}}</dd>{{end}}
+            </dl>
+            {{if .AlsoInMixtape}}
+            <p class="drawer-note">A server of this name is already in Mixtape. {{.CleanupNotice}}</p>
+            {{else if .ImportableKeyless}}
+            <p class="drawer-note">Reported from {{.Machine}} with no secrets. {{.CleanupNotice}}</p>
+            {{else if .ImportableKeyedURL}}
+            <p class="drawer-note">Secrets stay on {{.Machine}} and never enter git. Import this server's URL now, then paste its key into the hub's encrypted Secrets on the next screen.</p>
+            {{if .CleanupNotice}}<p class="drawer-note">{{.CleanupNotice}}</p>{{end}}
+            {{else if .HasSecrets}}
+            <p class="drawer-note">Secrets stay on {{.Machine}} and never leave it. Import the server config below and set its key under Secrets, or run <code class="mono">mxtp mcp import {{.Name}} --machine {{.Machine}} --without-secrets</code>.</p>
+            {{else if .Stays}}
+            <p class="drawer-note">{{.Stays}}</p>
+            {{end}}
+            {{if $.Page.SignedIn}}
+            <div class="row-actions">
+              {{if and (not .AlsoInMixtape) .ImportableKeyless}}
+              <form class="inline-form" method="post" action="/mcp/bring-in/remote" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><input type="hidden" name="base" value="{{$.V.Base}}">
+                <input type="hidden" name="machine" value="{{.Machine}}"><input type="hidden" name="agent" value="{{.Agent.ID}}"><input type="hidden" name="key" value="{{.ReportKey}}">
+                {{if not .IsRemoteURL}}
+                <input type="hidden" name="has_machine_only" value="1">
+                <label class="choice"><input type="checkbox" name="machine_only" value="1" checked>Only on {{.Machine}}</label>
+                {{end}}
+                <button class="button-ink button-small" type="submit" aria-label="Import {{.Name}} from {{.Machine}}">Import</button>
+              </form>
+              {{else if and (not .AlsoInMixtape) .ImportableKeyedURL}}
+              <form class="inline-form" method="post" action="/mcp/bring-in/remote" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><input type="hidden" name="base" value="{{$.V.Base}}">
+                <input type="hidden" name="machine" value="{{.Machine}}"><input type="hidden" name="agent" value="{{.Agent.ID}}"><input type="hidden" name="key" value="{{.ReportKey}}">
+                <button class="button-ink button-small" type="submit" aria-label="Import config for {{.Name}} from {{.Machine}} and add key">Import config &amp; add key</button>
+              </form>
+              {{else if and (not .AlsoInMixtape) .GuidedURL}}
+              <a class="button-ink button-small" href="{{.GuidedURL}}" aria-label="Import config for {{.Name}} from {{.Machine}} and add key">Import config &amp; add key</a>
+              {{end}}
+              <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="key" value="{{.KeepKey}}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
+            </div>
+            {{else if and $.Page.CanSignIn (not .AlsoInMixtape)}}
+            <a class="link-cap" href="/signin?next=/mcp%23outside-mixtape">Sign in to import</a>
+            {{end}}
+          </div>
+        </details>
+      </li>
+      {{end}}
+    </ul>
+    {{end}}
+    </div>
+  </section>
+</div>
+{{end}}

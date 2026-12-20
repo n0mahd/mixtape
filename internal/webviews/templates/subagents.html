@@ -1,0 +1,223 @@
+{{define "content"}}
+{{if or .Page.SignedIn .V.Stored .V.Outside .V.RemoteOutside .V.Proposals.Rows}}
+<div class="toolbar toolbar-end">
+  {{if or .V.Stored .V.Outside .V.RemoteOutside .V.Proposals.Rows}}
+  <div class="filter-wrap" role="search" data-js-only>
+    <label class="sr" for="subagents-filter">Filter subagents</label>
+    <input id="subagents-filter" class="search" type="search" data-filter-list="#subagents-sections ul.rows[data-filterable]" placeholder="Filter subagents…" autocomplete="off">
+    <button type="button" class="button-plain button-small filter-clear" data-filter-clear="subagents-filter" hidden>Clear</button>
+  </div>
+  {{end}}
+  {{if .Page.SignedIn}}<span class="tools"><a class="tool tool-primary" href="/subagents/new">New subagent</a></span>{{end}}
+</div>
+{{end}}
+<p class="toolbar-note page-note">Subagents for Claude Code (<span class="mono">~/.claude/agents</span>), Codex (<span class="mono">~/.codex/agents</span>), OpenCode, and Grok Build, synced across your machines.</p>
+<div id="subagents-sections" class="sections">
+  {{if .V.Proposals.Rows}}
+  <section class="section" id="subagent-proposals" data-fold="subagent-proposals">
+    <div class="section-head is-collapsible">
+      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+        <span class="num" aria-hidden="true">§</span><h2>Pending subagent proposals</h2><span class="count">{{len .V.Proposals.Rows}}</span>
+      </button>
+      <details class="info"><summary aria-label="About pending subagent proposals">i</summary><p>Paired machines staged these subagents for review. They stay out of Mixtape until you import or decline them.</p></details>
+      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Pending subagent proposals"><span class="chev" aria-hidden="true"></span></button>
+    </div>
+    <div class="section-body">
+      <ul class="rows" data-filterable>
+        {{range .V.Proposals.Rows}}
+        <li data-filter-text="{{.Title}} {{.Description}} {{.Machine}} {{.Found}} proposal">
+          <details class="row proposal" data-proposal="{{.Title}}">
+            <summary>
+              <span class="row-main">
+                <span class="row-title-line">
+                  <span class="row-name mono-name">{{.Title}}</span>
+                  <span class="badge badge-muted">{{.Machine}}</span>
+                </span>
+                {{if .Description}}<span class="row-desc">{{.Description}}</span>{{end}}
+              </span>
+              {{if not .Risk.IsEmpty}}<span class="row-flag risk-flag" title="{{.Risk.Summary}}">{{template "flag_icon.html" $}}<span class="risk-text">{{.Risk.Summary}}</span></span>{{end}}
+              {{if or .Replaces .Same}}<span class="row-kind{{if .Replaces}} warn{{end}}">{{if .Same}}In Mixtape{{else}}Replaces Mixtape's{{end}}</span>{{end}}
+              <span class="chev" aria-hidden="true"></span>
+            </summary>
+            <div class="drawer">
+              {{if not .Risk.IsEmpty}}<ul class="risk-lines">{{range .Risk.Items}}<li><span class="risk-place">{{.Place}}</span><span class="risk-label">{{.Label}}</span><span class="risk-why">{{.Reason}}</span></li>{{end}}</ul>{{end}}
+              {{if .PreviewHTML}}<div class="prose proposal-preview">{{.PreviewHTML}}</div>{{end}}
+              <dl class="facts">
+                <dt>From</dt><dd>{{.Machine}}</dd>
+                <dt>Found</dt><dd class="mono">{{breakable .Found}}</dd>
+                <dt>Goes to</dt><dd class="mono">{{breakable .Dest}}</dd>
+              </dl>
+              {{if .Replaces}}<p class="drawer-note warn">Mixtape has another {{.Title}}. Import replaces it; git keeps the old one.</p>{{end}}
+              {{if .Blocked}}<p class="problem-line">{{template "problem_icon.html" $}}<span>{{.Blocked}}</span></p>{{end}}
+              {{if $.Page.SignedIn}}
+              <div class="drawer-foot">
+                {{if not .Blocked}}
+                <form class="inline-form" method="post" action="/proposals/{{.ID}}/approve" data-send-on-save>
+                  <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                  <input type="hidden" name="back" value="{{$.V.Proposals.Back}}">
+                  <button class="button-ink button-small" type="submit" aria-label="{{if .Replaces}}Use this copy of{{else}}Import{{end}} {{.Title}} from {{.Machine}}">{{if .Replaces}}Use this copy{{else}}Import{{end}}</button>
+                  <p class="marginalia warn-note" data-error hidden role="alert"></p>
+                </form>
+                {{end}}
+                <form class="inline-form" method="post" action="/proposals/{{.ID}}/decline">
+                  <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                  <input type="hidden" name="back" value="{{$.V.Proposals.Back}}">
+                  <button class="button-plain button-small" type="submit" aria-label="Decline {{.Title}} from {{.Machine}}">Decline</button>
+                </form>
+              </div>
+              {{else if $.Page.CanSignIn}}
+              <a class="link-cap" href="/signin?next=/subagents%23subagent-proposals">Sign in to import</a>
+              {{end}}
+            </div>
+          </details>
+        </li>
+        {{end}}
+      </ul>
+    </div>
+  </section>
+  {{end}}
+
+  <section class="section" id="in-mixtape" data-fold="subagents-mixtape">
+    <div class="section-head is-collapsible">
+      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+        <span class="num" aria-hidden="true">I</span><h2>In Mixtape</h2><span class="count">{{len .V.Stored}}</span>
+      </button>
+      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand In Mixtape"><span class="chev" aria-hidden="true"></span></button>
+    </div>
+    <div class="section-body">
+    {{if not .V.Stored}}
+    <p class="empty">No subagents in Mixtape yet.{{if .Page.SignedIn}} Start one with New subagent, or import one below.{{end}}</p>
+    {{else}}
+    <ul class="rows" data-filterable>
+      {{range .V.Stored}}
+      <li data-filter-text="{{.Name}} {{.Description}} {{.Problem}}"><a class="row" id="subagent-{{.Name}}" href="/subagents/{{.Name}}">
+        <span class="row-main"><span class="row-name">{{.Name}}</span>{{if not .Problem}}<span class="row-desc">{{.Description}}</span>{{else}}<span class="row-desc warn">{{.Problem}}</span>{{end}}</span>
+        {{if .Problem}}{{template "problem_icon.html" $}}{{end}}
+        <span class="chev right" aria-hidden="true"></span>
+      </a></li>
+      {{end}}
+    </ul>
+    {{end}}
+    </div>
+  </section>
+
+  <section class="section" id="outside" data-fold="subagents-outside">
+    <div class="section-head is-collapsible">
+      <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+        <span class="num" aria-hidden="true">II</span><h2>Outside Mixtape</h2><span class="count">{{add (len .V.Outside) (len .V.RemoteOutside)}}</span>
+      </button>
+      {{if and .Page.SignedIn (gt .V.Importable 1)}}
+      <form class="head-action" method="post" action="/import/subagents" data-send-on-save>
+        <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+        <button class="button-plain button-small" type="submit" aria-label="Import all subagents">Import all</button>
+      </form>
+      {{end}}
+      <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Outside Mixtape"><span class="chev" aria-hidden="true"></span></button>
+    </div>
+    <div class="section-body">
+    {{if and (not .V.Outside) (not .V.RemoteOutside)}}
+    <p class="empty">No agent on your machines has subagents of its own.{{if gt .V.Kept 0}} {{.V.Kept}} left outside by choice.{{end}}</p>
+    {{else}}
+    <ul class="rows" data-filterable>
+      {{range .V.Outside}}
+      <li data-filter-text="{{.Name}} {{.Agent}} {{.Shown}} {{.Description}} {{.State}}">
+        <details class="row" data-state="{{.State}}">
+          <summary>
+            <span class="mark lead" role="img" aria-label="{{.Agent}}" title="{{.Agent}}">{{.Icon}}</span>
+            <span class="row-main"><span class="row-name">{{.Name}}</span><span class="row-desc mono">{{.Shown}}</span></span>
+            {{if eq .State "differs"}}<span class="row-flag">Differs</span>{{else if eq .State "same"}}<span class="row-meta">Same</span>{{else if eq .State "blocked"}}{{template "problem_icon.html" $}}{{end}}
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer">
+            {{if .Description}}<p class="drawer-desc">{{.Description}}</p>{{end}}
+            {{if eq .State "blocked"}}<p class="problem-line">{{template "problem_icon.html" $}}<span>{{.Note}}</span></p>
+            {{else if .Note}}<p class="drawer-note">{{.Note}}</p>
+            {{else}}<p class="drawer-note">Import copies it into Mixtape unchanged; Mixtape keeps it synced across your machines.</p>{{end}}
+            {{if and $.Page.SignedIn (ne .State "same")}}
+            <div class="row-actions">
+              {{if eq .State "new"}}
+              <form class="inline-form" method="post" action="/import/subagent" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="key" value="{{.Key}}">
+                <button class="button-ink button-small" type="submit" aria-label="Import {{.Name}}">Import</button>
+              </form>
+              {{else if eq .State "differs"}}
+              <a class="button-ink button-small" href="/import/subagent/compare?key={{urlEncode .Key}}">Compare</a>
+              {{end}}
+              <form class="inline-form" method="post" action="/import/subagent/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="key" value="{{.Key}}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
+            </div>
+            {{else if and (not $.Page.SignedIn) $.Page.CanSignIn (or (eq .State "new") (eq .State "differs"))}}
+            <a class="link-cap" href="/signin?next=/subagents%23outside">Sign in to import</a>
+            {{end}}
+          </div>
+        </details>
+      </li>
+      {{end}}
+      {{range .V.RemoteOutside}}
+      <li data-filter-text="{{.Name}} {{.Agent}} {{.Machine}} {{.Shown}} {{.Description}} {{.State}}">
+        <details class="row" data-state="{{.State}}" data-remote="{{.Machine}}">
+          <summary>
+            <span class="mark lead" role="img" aria-label="{{.Agent}}" title="{{.Agent}}">{{.Icon}}</span>
+            <span class="row-main">
+              <span class="row-title-line">
+                <span class="row-name">{{.Name}}</span>
+                <span class="badge badge-muted">{{.Machine}}</span>
+              </span>
+              <span class="row-desc mono">{{.Shown}}</span>
+            </span>
+            {{if eq .State "differs"}}<span class="row-flag">Differs</span>{{else if eq .State "same"}}<span class="row-flag quiet">Also in Mixtape</span>{{else if eq .State "blocked"}}{{template "problem_icon.html" $}}{{else if eq .State "pending"}}<span class="row-meta">Pending</span>{{end}}
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer">
+            <dl class="facts">
+              <dt>Machine</dt><dd>{{.Machine}}</dd>
+              <dt>Agent</dt><dd>{{.Agent}}</dd>
+              <dt>File</dt><dd class="mono">{{breakable .Shown}}</dd>
+              {{if .Description}}<dt>Summary</dt><dd>{{.Description}}</dd>{{end}}
+            </dl>
+            {{if eq .State "blocked"}}
+            <p class="problem-line">{{template "problem_icon.html" $}}<span>{{.Note}}</span></p>
+            {{else if .Note}}
+            <p class="drawer-note">{{.Note}}</p>
+            {{if eq .State "pending"}}
+            <details class="cli-disclosure">
+              <summary>Stage now from CLI</summary>
+              <span class="cli-disclosure-body"><code class="mono">mxtp subagents propose {{.Name}}</code></span>
+            </details>
+            {{end}}
+            {{end}}
+            {{if $.Page.SignedIn}}
+            <div class="row-actions">
+              {{if and (eq .State "new") .ProposalID}}
+              <form class="inline-form" method="post" action="/proposals/{{.ProposalID}}/approve" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="back" value="/subagents">
+                <button class="button-ink button-small" type="submit" aria-label="Import {{.Name}} from {{.Machine}}">Import</button>
+              </form>
+              {{else if and (eq .State "differs") .ProposalID}}
+              <a class="button-ink button-small" href="#subagent-proposals">Review proposal</a>
+              {{end}}
+              <form class="inline-form" method="post" action="/import/subagent/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="key" value="{{.KeepKey}}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
+            </div>
+            {{else if and $.Page.CanSignIn (or (eq .State "new") (eq .State "differs"))}}
+            <a class="link-cap" href="/signin?next=/subagents%23outside">Sign in to import</a>
+            {{end}}
+          </div>
+        </details>
+      </li>
+      {{end}}
+    </ul>
+    {{if gt .V.Kept 0}}<p class="marginalia">{{.V.Kept}} more left outside by choice.</p>{{end}}
+    {{end}}
+    </div>
+  </section>
+</div>
+{{end}}

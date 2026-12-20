@@ -1,0 +1,214 @@
+{{define "outside_skills.html"}}{{if .Outside.Show}}
+{{if or .Outside.Rows .Outside.Remote}}
+<section class="section" id="outside" data-fold="skills-outside">
+  <div class="section-head is-collapsible">
+    <button class="section-toggle" type="button" data-fold-toggle aria-expanded="true">
+      <span class="num" aria-hidden="true">§</span><h2>Outside Mixtape</h2><span class="count"{{if gt .Outside.Kept 0}} title="{{.Outside.Kept}} more you chose to leave outside"{{end}}>{{add (len .Outside.Rows) (len .Outside.Remote)}}</span>
+    </button>
+    <details class="info"><summary aria-label="What Import does">i</summary><p id="bring-why">Import copies the skill into Mixtape. Each machine then swaps its old folder for Mixtape's identical copy.</p></details>
+    {{if and .Page.SignedIn (or (gt .Outside.Importable 1) (and (gt .Outside.Importable 0) .Outside.Remote))}}
+    <form class="head-action" method="post" action="/import/skills"{{if gt .Outside.RemoteImportable 0}} data-confirm="import_all_skills"{{else}} data-send-on-save{{end}}>
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      {{if gt .Outside.RemoteImportable 0}}<input type="hidden" name="grant" value="">{{end}}
+      <button class="button-plain button-small" type="submit" aria-describedby="bring-why" aria-label="Import all skills">Import all</button>
+      {{if gt .Outside.RemoteImportable 0}}<p class="marginalia warn-note" data-error hidden role="alert"></p>{{end}}
+    </form>
+    {{end}}
+    <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Outside Mixtape"><span class="chev" aria-hidden="true"></span></button>
+  </div>
+  <div class="section-body">
+  <ul class="rows">
+    {{range $i, $r := .Outside.Rows}}
+    <li>
+      <details class="row">
+        <summary>
+          <span class="row-main"><span class="row-name">{{$r.Name}}</span></span>
+          {{if $r.Flag}}<span class="row-flag">{{$r.Flag}}</span>{{end}}
+          <span class="marks{{if $r.All}} all{{end}}">{{range $r.Marks}}<span class="mark" role="img" aria-label="{{.Label}}" title="{{.Label}}">{{.Icon}}</span>{{end}}</span>
+          <span class="chev" aria-hidden="true"></span>
+        </summary>
+        <div class="drawer">
+          <p class="drawer-desc"{{if $r.SourceTitle}} title="{{$r.SourceTitle}}"{{end}}>{{$r.Source}}</p>
+          {{if $r.LeftOut}}<p class="drawer-note warn">A copy leaves out {{$r.LeftOut}}, so this folder stays; delete it by hand once Mixtape's copy works.</p>{{end}}
+          {{if $.Page.SignedIn}}
+          <div class="row-actions">
+            {{if eq $r.State "import"}}
+            <form class="inline-form" method="post" action="/import/skill" data-send-on-save>
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="key" value="{{$r.Key}}">
+              {{if $r.Project}}
+              <label class="sr" for="to-{{add $i 1}}">Import {{$r.Name}} into</label>
+              <select id="to-{{add $i 1}}" class="select" name="to">
+                <option value="private">Global</option>
+                <option value="{{$r.Project}}">{{$r.Project}}'s .agents/skills</option>
+              </select>
+              {{end}}
+              <button class="button-ink button-small" type="submit" aria-describedby="bring-why" aria-label="Import {{$r.Name}}">Import</button>
+            </form>
+            {{end}}
+            {{if $r.Compare}}<a class="link-cap" href="{{$r.Compare}}">Compare</a>{{end}}
+            <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="key" value="{{$r.Key}}">
+              <button class="button-plain button-small" type="submit">Leave it outside</button>
+            </form>
+          </div>
+          {{else if $.Page.CanSignIn}}
+          <a class="link-cap" href="/signin?next=/skills%23outside">Sign in to import</a>
+          {{end}}
+        </div>
+      </details>
+    </li>
+    {{end}}
+    {{range .Outside.Remote}}
+    <li>
+      <details class="row" data-state="{{.State}}" data-remote="{{.Machine}}">
+        <summary>
+          <span class="row-main">
+            <span class="row-title-line">
+              <span class="row-name">{{.Name}}</span>
+              <span class="badge badge-muted">{{.Machine}}</span>
+              {{if .ToolLabel}}<span class="badge badge-muted">{{.ToolLabel}}</span>{{end}}
+            </span>
+            {{if .Description}}<span class="row-desc">{{.Description}}</span>{{end}}
+          </span>
+          {{if or (eq .State "ready") (and (eq .State "tool") .ProposalID)}}
+          <span class="badge badge-ok">Ready to import</span>
+          {{else if eq .State "pending"}}
+          <span class="row-meta">Waiting to upload</span>
+          {{else if eq .State "blocked"}}
+          <span class="row-flag">Blocked</span>
+          {{else if eq .State "differs"}}
+          <span class="row-flag">Differs</span>
+          {{end}}
+          {{if .Marks}}
+          <span class="marks{{if .All}} all{{end}}">{{range .Marks}}<span class="mark" role="img" aria-label="{{.Label}}" title="{{.Label}}">{{.Icon}}</span>{{end}}</span>
+          {{end}}
+          <span class="chev" aria-hidden="true"></span>
+        </summary>
+        <div class="drawer">
+          <dl class="facts">
+            <dt>Machine</dt><dd>{{.Machine}}</dd>
+            <dt>Path</dt><dd class="mono">{{breakable .Path}}</dd>
+            {{if .Target}}<dt>Points to</dt><dd class="mono">{{breakable .Target}}</dd>{{end}}
+            {{if .HasScripts}}<dt>Scripts</dt><dd>Contains executable or script files</dd>{{end}}
+          </dl>
+          {{if eq .State "blocked"}}
+          <p class="problem-line">{{template "problem_icon.html" $}}<span>{{.Note}}</span></p>
+          {{if and .HasFlags (not .HasSecret)}}
+          <details class="cli-disclosure">
+            <summary>Stage manually from CLI</summary>
+            <span class="cli-disclosure-body"><code class="mono">mxtp skills propose {{.Name}}</code></span>
+          </details>
+          {{end}}
+          {{else if .Note}}
+          <p class="drawer-note">{{.Note}}</p>
+          {{if eq .State "pending"}}
+          <details class="cli-disclosure">
+            <summary>Stage now from CLI</summary>
+            <span class="cli-disclosure-body"><code class="mono">mxtp skills propose {{.Name}}</code></span>
+          </details>
+          {{else if and (eq .State "tool") (not .ProposalID)}}
+          <details class="cli-disclosure">
+            <summary>Stage copy from CLI</summary>
+            <span class="cli-disclosure-body"><code class="mono">mxtp skills propose {{.Name}} --allow-tool</code></span>
+          </details>
+          {{end}}
+          {{end}}
+          {{if $.Page.SignedIn}}
+          <div class="row-actions">
+            {{if and (eq .State "ready") .ProposalID}}
+            <form class="inline-form" method="post" action="/proposals/{{.ProposalID}}/approve" data-confirm="approve_proposal:{{.ProposalID}}">
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="back" value="/skills#outside">
+              <input type="hidden" name="grant" value="">
+              <button class="button-ink button-small" type="submit" aria-describedby="bring-why" aria-label="Import {{.Name}} from {{.Machine}}">Import</button>
+              <p class="marginalia warn-note" data-error hidden role="alert"></p>
+            </form>
+            <a class="link-cap" href="#skill-proposals">Review</a>
+            {{else if and (eq .State "tool") .ProposalID}}
+            <form class="inline-form" method="post" action="/proposals/{{.ProposalID}}/approve" data-confirm="approve_proposal:{{.ProposalID}}">
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="back" value="/skills#outside">
+              <input type="hidden" name="grant" value="">
+              <button class="button-ink button-small" type="submit" aria-label="Copy {{.Name}} from {{.Machine}} into Mixtape">Copy into Mixtape</button>
+              <p class="marginalia warn-note" data-error hidden role="alert"></p>
+            </form>
+            <a class="link-cap" href="#skill-proposals">Review</a>
+            {{else if and (eq .State "differs") .ProposalID}}
+            <a class="button-ink button-small" href="#skill-proposals">Review proposal</a>
+            {{end}}
+            <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="key" value="{{.KeepKey}}">
+              <button class="button-plain button-small" type="submit">Leave it outside</button>
+            </form>
+          </div>
+          {{else if and $.Page.CanSignIn (or (eq .State "ready") (eq .State "pending") (eq .State "differs") (eq .State "tool"))}}
+          <a class="link-cap" href="/signin?next=/skills%23outside">Sign in to import</a>
+          {{end}}
+        </div>
+      </details>
+    </li>
+    {{end}}
+  </ul>
+  </div>
+</section>
+{{end}}
+
+{{if .Outside.BuiltIn}}
+<section class="section" id="built-in">
+  <details class="folded"{{if or (eq .V.Total 0) .V.Q}} open{{end}}>
+    <summary class="section-head"><span class="num" aria-hidden="true">§</span><h2>Agent &amp; tool skills</h2><span class="count">{{len .Outside.BuiltIn}}</span><span class="chev" aria-hidden="true"></span></summary>
+    <ul class="rows">
+      {{range .Outside.BuiltIn}}
+      <li data-filter-text="{{.Name}} {{.Source}} {{.Flag}}">
+        <details class="row" data-state="{{.State}}">
+          <summary>
+            <span class="row-main"><span class="row-name">{{.Name}}</span></span>
+            {{if .Flag}}
+              {{if or (eq .State "mixtape") (eq .State "builtin") (eq .State "tool")}}
+              <span class="badge badge-muted">{{.Flag}}</span>
+              {{else if eq .State "same"}}
+              <span class="row-flag quiet">{{.Flag}}</span>
+              {{else}}
+              <span class="row-flag">{{.Flag}}</span>
+              {{end}}
+            {{end}}
+            <span class="marks{{if .All}} all{{end}}">{{range .Marks}}<span class="mark" role="img" aria-label="{{.Label}}" title="{{.Label}}">{{.Icon}}</span>{{end}}</span>
+            <span class="chev" aria-hidden="true"></span>
+          </summary>
+          <div class="drawer">
+            <p class="drawer-desc"{{if .SourceTitle}} title="{{.SourceTitle}}"{{end}}>{{.Source}}</p>
+            {{if .Note}}<p class="drawer-note">{{.Note}}</p>{{end}}
+            {{if .Path}}<span class="mono muted">{{breakable .Path}}</span>{{end}}
+            {{if and $.Page.SignedIn (or (eq .State "blocked") (eq .State "tool")) .Key}}
+            <div class="row-actions">
+              {{if and (eq .State "tool") .CanCopy}}
+              <form class="inline-form" method="post" action="/import/skill" data-confirm="import_tool_skill">
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="key" value="{{.Key}}">
+                <input type="hidden" name="allow_tool" value="1">
+                <input type="hidden" name="grant" value="">
+                <button class="button-ink button-small" type="submit" aria-label="Copy {{.Name}} into Mixtape">Copy into Mixtape</button>
+                <p class="marginalia warn-note" data-error hidden role="alert"></p>
+              </form>
+              {{end}}
+              <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
+                <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                <input type="hidden" name="key" value="{{.Key}}">
+                <button class="button-plain button-small" type="submit">Leave it outside</button>
+              </form>
+            </div>
+            {{else if and (not $.Page.SignedIn) $.Page.CanSignIn (eq .State "tool") .CanCopy}}
+            <a class="link-cap" href="/signin?next=/skills%23built-in">Sign in to import</a>
+            {{end}}
+          </div>
+        </details>
+      </li>
+      {{end}}
+    </ul>
+  </details>
+</section>
+{{end}}
+{{end}}{{end}}

@@ -1,0 +1,13 @@
+{{define "skill_files.html"}}{{if .Scripts}}<p class="marginalia warn-note">It has scripts ({{join .Scripts ", "}}). An agent using it may run them, so read them first; Mixtape never runs them.</p>{{end}}
+{{if .Entries}}
+<h2 class="aside-head">Files</h2>
+<ul class="file-tree">
+  {{range .Entries}}<li><a href="{{.Href}}" title="{{.Rel}}"><span class="muted">{{.Dir}}</span>{{.Leaf}}</a>{{if .Script}} <span class="row-flag">script</span>{{end}}</li>{{end}}
+</ul>
+{{if .Truncated}}<p class="editor-note">Only the first 200 files are listed.</p>{{end}}
+<div class="skill-menu">
+  <button class="button-plain copy" type="button" data-copy="{{.Folder}}" hidden>Copy path</button>
+  {{if .AddHref}}<a class="link-cap" href="{{.AddHref}}">Add a file…</a>{{end}}
+  {{if .DeleteHref}}<a class="link-cap warn" href="{{.DeleteHref}}">Delete…</a>{{end}}
+</div>
+{{end}}{{end}}

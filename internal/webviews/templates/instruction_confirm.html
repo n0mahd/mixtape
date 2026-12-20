@@ -1,0 +1,30 @@
+{{define "content"}}
+<form class="instr-confirm" method="post" action="{{.C.Action}}"{{if .SendOnSave}} data-send-on-save{{end}}{{if .C.Create}} data-md-editor="/preview/markdown"{{end}}>
+  <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+  <input type="hidden" name="base" value="{{.C.Base}}">
+  {{range .C.Lines}}<p>{{.}}</p>{{end}}
+  {{if .C.Create}}
+  <div class="editor-bar" data-js-only>
+    <div class="segmented two editor-tabs" role="tablist" aria-label="Editor mode">
+      <button type="button" role="tab" id="tab-edit" aria-selected="true" aria-controls="instr-text" data-md-tab="edit">Edit</button>
+      <button type="button" role="tab" id="tab-preview" aria-selected="false" aria-controls="editor-preview" data-md-tab="preview">Preview</button>
+    </div>
+  </div>
+  <label class="sr" for="instr-text">The new file's text</label>
+  <textarea id="instr-text" class="instr-text" name="text" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+  <div id="editor-preview" class="prose editor-preview" role="tabpanel" aria-labelledby="tab-preview" hidden data-md-preview></div>
+  {{else if .C.Preview}}
+  <h2 class="aside-head">The text</h2>
+  <pre class="instr-preview">{{.C.Preview}}</pre>
+  {{end}}
+  {{if .C.OfferClaude}}
+  <label class="switch"><input type="checkbox" name="claude" value="1"><span class="switch-track" aria-hidden="true"></span><span class="row-main"><span class="row-name">Also let Claude read AGENTS.md beside CLAUDE.md</span><span class="row-desc">{{.C.OfferClaude}} This sets Claude's AGENTS.md option on every machine.</span></span></label>
+  {{end}}
+  <p class="marginalia">{{.C.Undo}}</p>
+  <p class="marginalia warn-note" data-error hidden role="alert"></p>
+  <div class="editor-bar">
+    <a class="link-cap" href="{{.C.Back}}">Cancel</a>
+    <button class="button-ink" type="submit">{{.C.Button}}</button>
+  </div>
+</form>
+{{end}}

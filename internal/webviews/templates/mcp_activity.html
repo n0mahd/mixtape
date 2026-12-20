@@ -1,0 +1,87 @@
+{{define "content"}}
+<div class="sections">
+  <section class="section">
+    <div class="section-head">
+      <h2>Gateway activity</h2>
+      <span class="count" id="activity-count">{{len .Rows}}</span>
+      {{if gt .PendingCount 0}}<span class="row-flag warn">{{.PendingCount}} waiting approval</span>{{end}}
+      <button type="button" class="toggle head-action" role="switch" aria-checked="false" data-js-only data-auto-refresh="#activity-results" data-refresh-count="#activity-count">
+        <span class="switch-track" aria-hidden="true"></span>
+        <span class="toggle-label">Auto-refresh</span>
+        <span class="toggle-state" data-on-text="On" data-off-text="Off">Off</span>
+      </button>
+    </div>
+    <div class="activity-filters">
+      <form method="get" action="/mcp/activity" class="key-form" role="search" data-live="#activity-results" data-live-count="#activity-count">
+        <label class="field">
+          <span>Search or paste call_… ref</span>
+          <input class="input-small mono" type="search" name="q" value="{{.Q}}" placeholder="call_… or tool/server name" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Server</span>
+          <select class="input-small" name="server">
+            <option value="">All servers</option>
+            {{range .Servers}}<option value="{{.}}"{{if eq . $.Server}} selected{{end}}>{{.}}</option>{{end}}
+          </select>
+        </label>
+        <label class="field">
+          <span>Machine</span>
+          <select class="input-small" name="machine">
+            <option value="">All machines</option>
+            {{range .Machines}}<option value="{{.}}"{{if eq . $.Machine}} selected{{end}}>{{.}}</option>{{end}}
+          </select>
+        </label>
+        <label class="field">
+          <span>Verdict</span>
+          <select class="input-small" name="verdict">
+            <option value="">All verdicts</option>
+            <option value="allowed"{{if eq .Verdict "allowed"}} selected{{end}}>Allowed</option>
+            <option value="denied"{{if eq .Verdict "denied"}} selected{{end}}>Denied</option>
+            <option value="approval_pending"{{if eq .Verdict "approval_pending"}} selected{{end}}>Needs approval</option>
+            <option value="approved"{{if eq .Verdict "approved"}} selected{{end}}>Approved</option>
+            <option value="declined"{{if eq .Verdict "declined"}} selected{{end}}>Declined</option>
+            <option value="error"{{if eq .Verdict "error"}} selected{{end}}>Error</option>
+          </select>
+        </label>
+        <noscript><button class="button-plain button-small" type="submit">Filter</button></noscript>
+        <a class="button-plain button-small" href="/mcp/activity" data-live-clear{{if not .HasFilters}} hidden{{end}}>Clear filters</a>
+      </form>
+    </div>
+    <div id="activity-results">
+    {{if not .Rows}}
+    <p class="empty">{{if .HasFilters}}No matching gateway calls. <a class="link-cap" href="/mcp/activity">Clear filters</a>{{else}}No gateway calls recorded yet.{{end}}</p>
+    {{else}}
+    <div class="activity-table-wrap">
+      <table class="activity-table">
+        <thead>
+          <tr>
+            <th scope="col" class="col-when">When</th>
+            <th scope="col" class="col-tool">Server · Tool</th>
+            <th scope="col" class="col-machine">Machine</th>
+            <th scope="col" class="col-verdict">Verdict</th>
+            <th scope="col" class="col-duration">Duration</th>
+            <th scope="col" class="col-detail">Detail</th>
+          </tr>
+        </thead>
+        <tbody{{if not .HasFilters}} data-capped="25"{{end}}>
+          {{range $idx, $r := .Rows}}
+          <tr{{if and (not $.HasFilters) (ge $idx 25)}} hidden{{end}}>
+            <td class="col-when mono muted">{{$r.When}}</td>
+            <td class="col-tool"><span class="activity-server mono">{{$r.Server}}</span><span class="activity-sep" aria-hidden="true">·</span><span class="activity-tool mono">{{$r.Tool}}</span></td>
+            <td class="col-machine">{{$r.Machine}}</td>
+            <td class="col-verdict"><span class="badge {{$r.VerdictClass}}">{{$r.VerdictLabel}}</span></td>
+            <td class="col-duration mono muted">{{$r.Duration}}</td>
+            <td class="col-detail{{if and (not $r.Reason) (not $r.CallRef)}} col-detail-empty{{end}}">{{if $r.Reason}}<span class="activity-reason">{{$r.Reason}}</span>{{end}}{{if $r.CallRef}}<span class="activity-ref mono muted">{{$r.CallRef}}</span>{{end}}{{if and (not $r.Reason) (not $r.CallRef)}}<span class="muted">—</span>{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{if and (not .HasFilters) (gt (len .Rows) 25)}}
+    <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="25">Show more ({{sub (len .Rows) 25}} remaining)</button></div>
+    {{end}}
+    {{end}}
+    </div>
+  </section>
+</div>
+{{end}}

@@ -1,0 +1,39 @@
+{{define "content"}}
+<div class="sections">
+  <section class="section">
+    <div class="section-head"><h2>Connect credential</h2></div>
+    <div class="drawer">
+      {{if .Flash}}<p class="key-flash" role="status">{{.Flash}}</p>{{end}}
+      {{if .Error}}<p class="warn-note" role="alert">{{.Error}}</p>{{end}}
+      {{if not .Used}}
+      <dl class="facts">
+        <dt>Requested by</dt><dd>{{.RequestedBy}}</dd>
+        {{if .Note}}<dt>Note</dt><dd>{{.Note}}</dd>{{end}}
+        {{if .SecretName}}<dt>Secret name</dt><dd class="mono">{{.SecretName}}</dd>{{end}}
+        {{if .OAuthServer}}<dt>Server</dt><dd class="mono">{{.OAuthServer}}</dd>{{end}}
+      </dl>
+      {{if not .Page.SignedIn}}
+      <p class="warn-note">Sign in with your passkey on this hub to save this credential.</p>
+      {{else if .SecretName}}
+      <form method="post" action="/mcp/connect/{{.LinkID}}" class="key-form">
+        <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+        <label class="field">
+          <span>Value for {{.SecretName}}</span>
+          <input class="input-small" name="value" type="password" required autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore>
+        </label>
+        <button class="button-ink button-small" type="submit">Save to hub keystore</button>
+      </form>
+      {{else if .OAuthServer}}
+      <form method="post" action="/mcp/{{.OAuthServer}}/oauth/start" class="inline-form">
+        <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+        <button class="button-ink button-small" type="submit">Sign in with OAuth for {{.OAuthServer}}</button>
+      </form>
+      {{end}}
+      {{end}}
+      <div class="drawer-foot">
+        <a class="button-plain button-small" href="/mcp">Back to MCP servers</a>
+      </div>
+    </div>
+  </section>
+</div>
+{{end}}

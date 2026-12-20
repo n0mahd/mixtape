@@ -1,0 +1,50 @@
+{{define "content"}}
+<div class="confirm file-change">
+  {{if .Blocked}}
+  <p class="marginalia warn-note" role="alert">{{.Error}}</p>
+  <p><a class="link-cap" href="{{.Cancel}}">Back</a></p>
+  {{else if eq .Stage "form"}}
+  <form class="new-skill file-form" method="post" action="{{.Action}}">
+    <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+    <input type="hidden" name="op" value="{{.Op}}">
+    <p class="marginalia warn-note" data-error role="alert"{{if not .Error}} hidden{{end}}>{{.Error}}</p>
+    {{if eq .Op "add"}}
+    <label class="field" for="file-path">Path in the skill
+      <input id="file-path" class="search mono" name="path" value="{{.Path}}" required maxlength="512" placeholder="references/notes.md" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="file-path-hint">
+    </label>
+    <span id="file-path-hint" class="field-hint">Inside {{breakable .Folder}}. New files aren't executable.</span>
+    <label class="field" for="file-text">Text
+      <textarea id="file-text" name="text" spellcheck="false" autocapitalize="off" autocomplete="off">{{.Text}}</textarea>
+    </label>
+    {{else}}
+    <input type="hidden" name="path" value="{{.Path}}">
+    <p class="mono file-from">{{breakable .Folder}}/{{.Path}}</p>
+    <label class="field" for="file-to">New path in the skill
+      <input id="file-to" class="search mono" name="to" value="{{.To}}" required maxlength="512" autocomplete="off" autocapitalize="off" spellcheck="false">
+    </label>
+    {{end}}
+    <div class="editor-actions">
+      <button class="button-ink" type="submit">Next</button>
+      <a class="link-cap" href="{{.Cancel}}">Cancel</a>
+    </div>
+  </form>
+  {{else}}
+  <ul class="confirm-list">
+    {{range .Lines}}<li class="mono">{{.}}</li>{{end}}
+  </ul>
+  {{range .Notes}}<p class="marginalia warn-note">{{.}}</p>{{end}}
+  <form class="confirm-actions" method="post" action="{{.Action}}" data-send-on-save>
+    <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+    <input type="hidden" name="op" value="{{.Op}}">
+    <input type="hidden" name="path" value="{{.Path}}">
+    <input type="hidden" name="to" value="{{.To}}">
+    {{if eq .Op "add"}}<input type="hidden" name="text" value="{{.Text}}">{{end}}
+    <input type="hidden" name="confirmed" value="1">
+    <button class="button-ink{{if .Danger}} danger{{end}}" type="submit">{{.Button}}</button>
+    <a class="link-cap" href="{{.Cancel}}">Cancel</a>
+    <p class="marginalia warn-note" data-error role="alert"{{if not .Error}} hidden{{end}}>{{.Error}}</p>
+  </form>
+  <p class="editor-note">{{.Note}} One git commit, so git can undo it.</p>
+  {{end}}
+</div>
+{{end}}

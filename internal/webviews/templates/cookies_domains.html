@@ -1,0 +1,75 @@
+{{define "cookies_domains.html"}}<section class="section" id="signin-domains" aria-labelledby="signin-domains-head">
+  <div class="section-head"><h2 id="signin-domains-head">Domains</h2><span class="count">{{len .V.Rows}}</span></div>
+  {{if .Page.SignedIn}}
+  {{if or .V.Blocklist (eq .Show "revoked")}}
+  <form class="setting-row signin-add" method="post" action="/browser-signins/revoke" data-optimistic data-refresh="page-totals signin-tabs signin-domains signin-discovered">
+    <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+    <input type="hidden" name="next" value="/cookies?show={{.Show}}">
+    <label class="field grow"><span class="sr">Block a website</span><input class="search" name="domain" placeholder="Block a website (e.g. bank.com or https://mail.example.com)" autocomplete="off" spellcheck="false" required></label>
+    <button class="button-ink" type="submit">Block website</button>
+    <p class="marginalia warn-note" data-error hidden role="alert"></p>
+  </form>
+  {{else}}
+  <form class="setting-row signin-add" method="post" action="/browser-signins/keep" data-optimistic data-refresh="page-totals signin-tabs signin-domains signin-discovered">
+    <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+    <input type="hidden" name="next" value="/cookies?show={{.Show}}">
+    <label class="field grow"><span class="sr">Allow or block a website</span><input class="search" name="domain" placeholder="Allow or block a website (e.g. github.com or https://linear.app)" autocomplete="off" spellcheck="false" required></label>
+    <button class="button-ink" type="submit">Allow website</button>
+    <button class="button-plain" type="submit" formaction="/browser-signins/revoke">Block</button>
+    <p class="marginalia warn-note" data-error hidden role="alert"></p>
+  </form>
+  {{end}}
+  {{end}}
+  {{if not .V.Rows}}
+  <p class="empty">{{if and (not .V.Q) (eq .Show "all")}}{{if .V.Blocklist}}{{if .V.SourcesWaiting}}No domains synced yet. Finish the sharing setup step shown under Machines above so signed-in sites sync here.{{else}}No domains synced yet. Once a sharing machine syncs, its signed-in sites appear here.{{end}}{{else if .V.SourcesWaiting}}No domains added yet. Add a website above and finish the sharing setup step shown under Machines above so its cookies can sync.{{else}}No domains added yet. In Only allowed sites mode, nothing is read from your browsers until you add a website above.{{end}}{{else}}No domains match.{{end}}</p>
+  {{else}}
+  <ul class="rows">
+    {{range .V.Rows}}
+    <li data-row="{{.ID}}"><details class="row" data-key="{{.ID}}">
+      <summary>
+        <span class="row-main"><span class="row-name mono">{{.Domain}}</span><span class="row-desc">{{if .InVault}}from {{.Source}}{{if .Sinks}} → {{.Sinks}}{{end}}{{if .Synced}} · synced {{.Synced}}{{end}}{{else if eq .Status "kept"}}Waiting for sharing browser to sync{{if .Sinks}} → {{.Sinks}}{{end}}{{else if .Source}}seen on {{.Source}} · stays on device{{end}}</span></span>
+        {{if .New}}<span class="badge">New</span>{{end}}
+        <span class="count" title="Cookies">{{.Count}}</span>
+        <span class="chip status status-{{.Status.Slug}}"><span class="chip-name">{{.Status.Label}}</span></span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="drawer" id="{{.ID}}" data-drawer-src="/browser-signins/d/{{.Domain}}/drawer"><p class="drawer-later">Opening shows each cookie's name, flags and expiry, never its value.</p></div>
+      {{if $.Page.SignedIn}}
+      <div class="drawer signin-actions">
+        <div class="drawer-foot">
+          {{if ne .Status "kept"}}
+          <form method="post" action="/browser-signins/keep" data-optimistic data-refresh="page-totals signin-tabs signin-domains signin-discovered">
+            <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+            <input type="hidden" name="domain" value="{{.Domain}}">
+            <button class="button-ink button-small" type="submit" aria-label="Allow {{.Domain}}">Allow</button>
+            <p class="marginalia warn-note" data-error hidden role="alert"></p>
+          </form>
+          {{end}}
+          {{if ne .Status "revoked"}}
+          <details class="confirm-remove">
+            <summary class="button-plain button-small warn-btn" aria-label="Block {{.Domain}}">Block</summary>
+            <form method="post" action="/browser-signins/revoke" class="confirm-box" data-optimistic data-refresh="page-totals signin-tabs signin-domains signin-discovered">
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="domain" value="{{.Domain}}">
+              <span class="confirm-text">Removes it from Mixtape and your agent machines' browsers. The session stays valid at <strong class="mono">{{.Domain}}</strong> until you sign out there.</span>
+              <button class="button-ink button-small danger" type="submit">Block</button>
+              <p class="marginalia warn-note" data-error hidden role="alert"></p>
+            </form>
+          </details>
+          {{end}}
+          {{if .HasRule}}
+          <form method="post" action="/browser-signins/remove" data-optimistic data-refresh="page-totals signin-tabs signin-domains signin-discovered">
+            <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+            <input type="hidden" name="domain" value="{{.Domain}}">
+            <button class="button-plain button-small" type="submit" aria-label="Remove {{.Domain}}">Remove</button>
+            <p class="marginalia warn-note" data-error hidden role="alert"></p>
+          </form>
+          {{end}}
+        </div>
+      </div>
+      {{end}}
+    </details></li>
+    {{end}}
+  </ul>
+  {{end}}
+</section>{{end}}

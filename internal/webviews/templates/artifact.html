@@ -1,0 +1,212 @@
+{{define "scripts"}}<script src="{{assetURL "artifacts.js"}}" defer></script>
+{{end}}
+{{define "content"}}
+{{if .Flash}}<p class="marginalia flash" role="status">{{.Flash}}</p>{{end}}
+{{if .Description}}<p class="row-desc">{{.Description}}</p>{{end}}
+<div class="art-bar">
+  <span class="row-flag">{{.Vis}}</span>
+  {{if .Page.SignedIn}}<button class="button-ink button-sm" type="button" data-art-upload-toggle aria-expanded="false" aria-controls="art-upload-panel">Upload new version</button>{{end}}
+  <a class="button-plain button-sm" href="{{.OpenHref}}" target="_blank" rel="noopener noreferrer">Open</a>
+  <button class="button-plain button-sm" type="button" data-copy-href="{{.OpenHref}}" hidden>Copy link</button>
+  <a class="button-plain button-sm" href="{{.ExportHref}}" download>Export .zip</a>
+  {{if .Page.SignedIn}}<form method="post" action="/artifacts/{{.Slug}}/delete" class="art-inline" data-art-confirm="Move {{.Title}} to Recently deleted?"><input type="hidden" name="csrf" value="{{.Page.CSRF}}"><button class="button-plain button-sm" type="submit">Delete</button></form>{{end}}
+</div>
+<nav class="art-tabs" aria-label="Artifact">{{range .Tabs}}<a href="{{.Href}}"{{if .Active}} class="active" aria-current="page"{{end}}>{{.Label}}</a>{{end}}</nav>
+<div class="sections">
+{{if .Page.SignedIn}}
+  <section class="section" id="art-upload-panel" data-art-upload-panel hidden>
+    <div class="section-head"><h2>Upload new version</h2><span class="count mono">{{.Slug}}</span><button class="button-plain button-sm art-head-link" type="button" data-art-upload-close>Close</button></div>
+    <div class="art-drop" data-art-drop tabindex="0" role="region" aria-label="Upload a new version for {{.Title}}. Press Enter or Space to choose files." aria-describedby="art-drop-help">
+      <p class="art-drop-title">Drop updated HTML, files, a folder, or a .zip</p>
+      <p>
+        <button class="button-ink art-pick" type="button" data-art-pick="files">Upload HTML / files</button>
+        <button class="button-plain art-pick" type="button" data-art-pick="folder">Upload folder</button>
+        <input type="file" data-art-files aria-label="Upload HTML or files" multiple hidden>
+        <input type="file" data-art-folder aria-label="Upload folder" webkitdirectory hidden>
+      </p>
+      <p class="row-desc wrap" id="art-drop-help">{{if .SeenByOthers}}Public and shared artifacts default to Preview so you can review changes before promoting them.{{else}}Publishes a new version to <span class="mono">{{.Slug}}</span> while keeping every older version.{{end}}</p>
+    </div>
+    <form class="art-sheet" data-art-sheet data-art-bound-slug="{{.Slug}}" data-art-bound-title="{{.Title}}" data-art-default-target="{{if .SeenByOthers}}preview{{else}}live{{end}}" hidden>
+      <input type="hidden" name="slug" value="{{.Slug}}">
+      <input type="hidden" name="title" value="{{.Title}}">
+      <label class="field"><span class="row-name">What changed (optional)</span><input class="search" name="message" maxlength="500" autocomplete="off" placeholder="Short note about this update"></label>
+      <div class="art-row">
+        <span class="row-main">
+          <span class="row-name" id="art-target-label">Publish as</span>
+          <span class="row-desc wrap">{{if .SeenByOthers}}Public and shared artifacts default to Preview so visitors keep seeing the current live version until you promote this one.{{else}}Live replaces what opens by default. Preview lets you inspect the new version before promoting it.{{end}}</span>
+        </span>
+        <div class="segmented two" role="group" aria-labelledby="art-target-label" data-art-target>
+          <button type="button" data-art-target-opt="live" aria-pressed="{{if not .SeenByOthers}}true{{else}}false{{end}}">Live</button>
+          <button type="button" data-art-target-opt="preview" aria-pressed="{{if .SeenByOthers}}true{{else}}false{{end}}">Preview</button>
+        </div>
+        <input type="hidden" name="target" value="{{if .SeenByOthers}}preview{{else}}live{{end}}">
+      </div>
+      <p class="row-desc" data-art-summary></p>
+      <div class="art-actions"><button class="button-ink" type="submit">Publish new version</button> <button class="button-plain" type="button" data-art-cancel>Cancel</button></div>
+      <p class="marginalia" data-art-progress hidden role="status"></p>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+  </section>
+{{end}}
+{{if eq .Tab "preview"}}
+  <section class="section" id="preview">
+    <div class="art-frame-tools">
+      <form method="get" action="/artifacts/{{.Slug}}" class="art-inline">
+        <input type="hidden" name="tab" value="preview">
+        <label class="sr" for="art-version">Version</label>
+        <select id="art-version" class="select" name="v" data-autosubmit>
+          {{range .Versions}}<option value="{{.N}}"{{if .Selected}} selected{{end}}>v{{.N}}{{if .Live}} · live{{end}}{{if .Preview}} · preview{{end}}</option>{{end}}
+        </select>
+        <noscript><button type="submit" class="button-plain button-sm">Show</button></noscript>
+      </form>
+      <div class="segmented" role="group" aria-label="Preview width" data-art-widths hidden>
+        <button type="button" data-art-width="phone" aria-pressed="false">Phone</button>
+        <button type="button" data-art-width="tablet" aria-pressed="false">Tablet</button>
+        <button type="button" data-art-width="desktop" aria-pressed="true">Desktop</button>
+      </div>
+    </div>
+    <div class="art-frame" data-art-frame data-width="desktop">
+      <iframe src="{{.FrameSrc}}" title="Preview of {{.Title}}, version {{.Shown}}" sandbox="allow-scripts allow-forms allow-downloads" referrerpolicy="same-origin" loading="lazy"></iframe>
+    </div>
+  </section>
+{{else if eq .Tab "versions"}}
+  <section class="section" id="versions">
+    <div class="section-head"><h2>Versions</h2><span class="count">{{len .Versions}}</span></div>
+    <ul class="rows">
+      {{range .Versions}}
+      <li><div class="row static">
+        <span class="row-main"><span class="row-name"><a href="{{.Href}}">v{{.N}}</a>{{if .Live}} <span class="row-flag">Live</span>{{end}}{{if .Preview}} <span class="row-flag">Preview</span>{{end}}</span><span class="row-desc">{{if .Message}}{{.Message}} · {{end}}by {{.By}} · {{.At}} · {{.Files}} file{{if ne .Files 1}}s{{end}}, {{.Size}}</span></span>
+        {{if and $.Page.SignedIn (not .Live)}}<form method="post" action="/artifacts/{{$.Slug}}/promote"><input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><input type="hidden" name="version" value="{{.N}}"><button class="button-plain button-sm" type="submit">{{if lt .N $.Shown}}Roll back{{else}}Promote{{end}}</button></form>{{end}}
+      </div></li>
+      {{end}}
+    </ul>
+    {{if gt .MoreVersions 0}}<p class="row-desc">{{.MoreVersions}} older version{{if ne .MoreVersions 1}}s{{end}} not shown.</p>{{end}}
+  </section>
+{{else if eq .Tab "files"}}
+  <section class="section" id="files">
+    <div class="section-head"><h2>Files in v{{.Shown}}</h2><span class="count">{{len .Files}}</span></div>
+    <ul class="rows art-files">
+      {{range .Files}}
+      <li><div class="row static">
+        <span class="row-main"><span class="row-name mono wrap"><a href="{{.Href}}" target="_blank" rel="noopener noreferrer">{{.Path}}</a></span><span class="row-desc mono">{{.MIME}} · {{.Size}}</span></span>
+      </div></li>
+      {{end}}
+    </ul>
+  </section>
+{{else if eq .Tab "comments"}}
+  <section class="section" id="comments">
+    <div class="section-head"><h2>Comments</h2><span class="count">{{len .Comments}}</span></div>
+    {{if not .Comments}}<p class="empty">No comments yet.</p>{{else}}
+    <ul class="rows">
+      {{range .Comments}}
+      <li><div class="row static{{if .Resolved}} art-resolved{{end}}">
+        <span class="row-main"><span class="row-desc mono">v{{.Version}}{{if .Path}} · {{.Path}}{{end}} · {{.By}} · {{.At}}{{if .Resolved}} · resolved{{end}}</span><span class="row-name wrap art-comment">{{.Body}}</span></span>
+        {{if $.Page.SignedIn}}<form method="post" action="/artifacts/{{$.Slug}}/comments/{{.ID}}/resolve"><input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><input type="hidden" name="resolved" value="{{if .Resolved}}0{{else}}1{{end}}"><button class="button-plain button-sm" type="submit">{{if .Resolved}}Reopen{{else}}Resolve{{end}}</button></form>{{end}}
+      </div></li>
+      {{end}}
+    </ul>
+    {{end}}
+    {{if .Page.SignedIn}}
+    <form method="post" action="/artifacts/{{.Slug}}/comments" class="art-sheet">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <div class="art-row">
+        <label class="field"><span class="row-name">Version</span><select class="select" name="version">{{range .Versions}}<option value="{{.N}}"{{if .Selected}} selected{{end}}>v{{.N}}</option>{{end}}</select></label>
+        <label class="field grow"><span class="row-name">File (optional)</span><input class="search mono" name="path" maxlength="512" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="index.html"></label>
+      </div>
+      <label class="field"><span class="row-name">Comment</span><textarea name="body" rows="3" maxlength="4000" required></textarea></label>
+      <div class="art-actions"><button class="button-plain" type="submit">Add comment</button></div>
+    </form>
+    {{end}}
+  </section>
+{{else}}
+  <section class="section" id="sharing">
+    <div class="section-head"><h2>Who can see it</h2><span class="count">{{.Vis}}</span></div>
+    {{if .Page.SignedIn}}
+    <form method="post" action="/artifacts/{{.Slug}}/visibility" class="setting-row">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <span class="row-main"><span class="row-name">Visibility<span class="info-wrap"><button type="button" class="info-btn" aria-label="About visibility" aria-expanded="false" aria-controls="info-vis">i</button><span class="info-pop" role="tooltip" id="info-vis">{{if .Listener}}Private: only you, here in the hub. Public: anyone, at the domains attached below. Share links work either way.{{else}}Public artifacts and share links need the public listener. Turn it on in Settings → Artifacts or on the Custom domains page.{{end}}</span></span></span></span>
+      <div class="segmented" role="group" aria-label="Visibility">
+        <button type="submit" name="visibility" value="private" aria-pressed="{{not .Public}}">Private</button>
+        <button type="submit" name="visibility" value="public" aria-pressed="{{.Public}}"{{if not .Listener}} disabled{{end}}>Public</button>
+      </div>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {{if not .Listener}}
+    <p class="row-desc art-pad"><a class="link-cap" href="/settings#artifacts">Turn on public listener in Settings →</a></p>
+    {{end}}
+    {{end}}
+    {{if .PublicURLs}}
+    <ul class="list-plain mono art-pad">{{range .PublicURLs}}<li><a href="{{.}}" target="_blank" rel="noopener noreferrer">{{.}}</a></li>{{end}}</ul>
+    {{else if .Public}}
+    <p class="row-desc art-pad">Public, but no active domain serves it yet. <a class="link-cap" href="/artifacts/domains?target={{.Slug}}">Set up a domain</a></p>
+    {{end}}
+  </section>
+  <section class="section" id="links">
+    <div class="section-head"><h2>Share links</h2><span class="count">{{len .Shares}}</span></div>
+    {{if .NewLink}}
+    <p class="marginalia" role="status">Your new link, shown this once. Copy it now: the hub keeps only a fingerprint of it.</p>
+    <div class="code-row">
+      <pre class="ink-block wrap" data-token>{{.NewLink}}</pre>
+      <button class="button-plain button-sm copy-btn" type="button" data-copy="{{.NewLink}}">Copy</button>
+    </div>
+    {{end}}
+    {{if .Shares}}
+    <ul class="rows">
+      {{range .Shares}}
+      <li><div class="row static">
+        <span class="row-main"><span class="row-name">{{.Label}}</span><span class="row-desc">{{.State}} · {{.Version}} · {{.Expires}}{{if .Password}} · password{{end}}</span></span>
+        {{if and $.Page.SignedIn .Live}}<form method="post" action="/artifacts/{{$.Slug}}/shares/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><button class="button-plain button-sm" type="submit">Revoke</button></form>{{end}}
+      </div></li>
+      {{end}}
+    </ul>
+    {{end}}
+    {{if .Page.SignedIn}}
+    {{if .SharesReady}}
+    <form method="post" action="/artifacts/{{.Slug}}/shares" class="art-sheet">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <div class="art-row">
+        <label class="field grow"><span class="row-name">Label</span><input class="search" name="label" maxlength="100" autocomplete="off" placeholder="For the design review"></label>
+        <label class="field"><span class="row-name">Shows</span><select class="select" name="version"><option value="live">The live version</option>{{range .Versions}}<option value="{{.N}}">Only v{{.N}}</option>{{end}}</select></label>
+        <label class="field"><span class="row-name">Expires</span><select class="select" name="expires"><option value="never">Never</option><option value="1">In a day</option><option value="7" selected>In a week</option><option value="30">In 30 days</option></select></label>
+      </div>
+      <label class="field"><span class="row-name">Password (optional)</span><input class="search" type="password" name="password" maxlength="200" autocomplete="new-password"></label>
+      <div class="art-actions"><button class="button-plain" type="submit">Create link</button></div>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {{else}}
+    <p class="row-desc wrap art-pad">Share links need the public listener and a share-link address. <a class="link-cap" href="/settings#artifacts">Configure in Settings →</a> <span class="info-wrap"><button type="button" class="info-btn" aria-label="About share links" aria-expanded="false" aria-controls="info-share">i</button><span class="info-pop" role="tooltip" id="info-share">Turn on the public listener and set a share-link address in Settings → Artifacts, then point a reverse proxy or tunnel at it.</span></span></p>
+    {{end}}
+    {{end}}
+  </section>
+  <section class="section" id="domains">
+    <div class="section-head"><h2>Domains</h2><span class="count">{{len .Attached}}</span></div>
+    {{if not .Attached}}<p class="empty">No domain serves this artifact.</p>{{else}}
+    <ul class="rows">{{range .Attached}}<li><div class="row static"><span class="row-main"><span class="row-name mono">{{.Name}}</span><span class="row-desc">{{.Status}}</span></span></div></li>{{end}}</ul>
+    {{end}}
+    {{if and .Page.SignedIn .Listener}}
+    <form method="post" action="/artifacts/domains" class="art-sheet" id="add-artifact-domain" data-art-ajax>
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="target" value="{{.Slug}}">
+      <div class="art-row">
+        <label class="field grow"><span class="row-name">Add a custom domain for this artifact</span><input class="search mono" name="name" required maxlength="253" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="docs.example.org"></label>
+        <button class="button-plain button-sm" type="submit">Add domain</button>
+      </div>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {{if .AttachableDomains}}
+    <form method="post" action="/artifacts/domains/attach" class="art-sheet" id="attach-artifact-domain">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="target" value="{{.Slug}}">
+      <input type="hidden" name="next" value="/artifacts/{{.Slug}}?tab=sharing&amp;flash=attached">
+      <div class="art-row">
+        <label class="field grow"><span class="row-name">Attach an existing domain</span><select class="select mono" name="name">{{range .AttachableDomains}}<option value="{{.}}">{{.}}</option>{{end}}</select></label>
+        <button class="button-plain button-sm" type="submit">Attach</button>
+      </div>
+    </form>
+    {{end}}
+    {{end}}
+    <p class="art-pad"><a class="link-cap" href="/artifacts/domains?target={{.Slug}}">{{if .Listener}}Manage domains →{{else}}Set up custom domains →{{end}}</a></p>
+  </section>
+{{end}}
+</div>
+{{end}}

@@ -1,0 +1,36 @@
+{{define "content"}}
+<div class="sections">
+  <section class="section">
+    <div class="section-head"><span class="num" aria-hidden="true">I</span><h2>Files</h2><span class="count">{{len .V.Files}}</span></div>
+    <ul class="rows">
+      {{range .V.Files}}
+      <li><div class="row static"><span class="row-main"><span class="row-name mono-name">{{.Name}}</span></span><span class="row-kind{{if ne .State "same"}} warn{{end}}">{{.Label}}</span></div></li>
+      {{end}}
+    </ul>
+  </section>
+  {{range .V.Texts}}
+  <section class="section">
+    <div class="section-head"><span class="num" aria-hidden="true">{{.Num}}</span><h2 class="mono-name">{{.Name}}</h2></div>
+    <div class="compare">
+      <div><p class="compare-label">{{$.V.Left}}</p><pre class="ink-block">{{.Left}}</pre></div>
+      <div><p class="compare-label">{{$.V.Right}}</p><pre class="ink-block">{{.Right}}</pre></div>
+    </div>
+  </section>
+  {{end}}
+  <div class="tidy-bar">
+    {{if .V.Key}}
+    {{if .Page.SignedIn}}
+    <form class="inline-form" method="post" action="{{.V.Take}}" data-send-on-save>
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="key" value="{{.V.Key}}">
+      <input type="hidden" name="theirs" value="1">
+      <button class="button-ink" type="submit">Take this machine's</button>
+    </form>
+    {{end}}
+    <a class="button-plain" href="{{.V.Back}}">Keep Mixtape's</a>
+    {{else}}
+    <a class="button-plain" href="{{.V.Back}}">Back to Tidy up</a>
+    {{end}}
+  </div>
+</div>
+{{end}}

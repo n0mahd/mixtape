@@ -1,0 +1,28 @@
+{{define "skill_row.html"}}<li data-row="{{.R.Key}}" data-filter-text="{{.R.Name}} {{.R.Description}}{{if .R.ToolTag}} {{.R.ToolTag}}{{end}}{{if .R.DisplaySource}} {{.R.DisplaySource}}{{end}}{{if .R.Author}} {{.R.Author}}{{end}}" class="{{if and .V.Select .Page.SignedIn .R.Home}}pick {{end}}{{if and .PlaceRow .PlaceRow.Switches}}has-switch{{end}}">
+  {{if and .V.Select .Page.SignedIn .R.Home}}<input class="pick-box" type="checkbox" form="bulk" name="s" value="{{.R.Key}}" id="pick-{{.R.Home}}-{{.R.Name}}"><label class="sr" for="pick-{{.R.Home}}-{{.R.Name}}">Choose {{.R.Name}}</label>{{end}}
+  <details class="row"{{if .Place.IsOpen .R.Href}} open{{end}}>
+    <summary>
+      <span class="row-main">
+        <span class="row-title-line"><span class="row-name">{{.R.Name}}</span>{{if .R.ToolTag}}<span class="badge badge-muted tool-badge">{{.R.ToolTag}}</span>{{end}}{{if .R.ScopeLabel}}<span class="badge scope-badge">{{.R.ScopeLabel}}</span>{{end}}</span>
+      </span>
+      <span class="row-flag-slot"{{if .PlaceRow}} id="flag-{{.PlaceRow.DOM}}"{{end}}>{{if not .R.Risk.IsEmpty}}<span class="row-flag risk-flag" title="{{.R.Risk.Summary}}">{{template "flag_icon.html" .}}<span class="risk-text">{{.R.Risk.Summary}}</span></span>{{else if .R.Conflict}}<span class="row-flag-icon" role="img" aria-label="Conflict" title="Conflict"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span>{{else if .R.Flag}}<span class="row-flag">{{.R.Flag}}</span>{{else if .R.Reasons}}<span class="row-flag-icon" role="img" aria-label="To review" title="To review"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span>{{end}}</span>
+      {{with .R.MachineMeta}}<span class="row-meta" title="{{.Title}}">{{.Text}}</span>{{end}}
+      <span class="marks{{if .R.All}} all{{end}}"{{if .PlaceRow}} id="marks-{{.PlaceRow.DOM}}"{{end}}>{{range .R.Marks}}<span class="mark" role="img" aria-label="{{.Label}}" title="{{.Label}}">{{.Icon}}</span>{{end}}</span>
+      <span class="row-switch-slot" aria-hidden="true"></span>
+      <span class="chev" aria-hidden="true"></span>
+    </summary>
+    <div class="drawer" id="drawer-{{.R.Home}}--{{.R.Name}}"{{if .Place.Lazy .R}} data-drawer-src="{{.R.Href}}/drawer?{{.V.DrawerQuery}}"{{end}}>
+      {{if .Place.Lazy .R}}<p class="drawer-later"><a class="link-cap" href="{{.R.Href}}">Open {{.R.Name}}</a></p>{{else}}{{template "skill_drawer.html" .}}{{end}}
+    </div>
+  </details>
+  {{if and .PlaceRow .PlaceRow.Switches}}
+  <form method="post" action="{{.PlaceRow.Action}}/agents" class="row-switch place-form"{{if .PlaceRow.Send}} data-send-on-save{{end}} id="row-switch-{{.PlaceRow.DOM}}" data-optimistic data-optimistic-group="{{.PlaceRow.DOM}}" data-optimistic-all data-refresh="place-{{.PlaceRow.DOM}} row-switch-{{.PlaceRow.DOM}} marks-{{.PlaceRow.DOM}} flag-{{.PlaceRow.DOM}} drawer-{{.PlaceRow.DOM}}">
+    <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+    <input type="hidden" name="agent" value="all">
+    <input type="hidden" name="on" value="{{if .PlaceRow.AllOn}}0{{else}}1{{end}}" data-flip>
+    <input type="hidden" name="back" value="{{.PlaceRow.Back}}">
+    <input type="hidden" name="scope" value="{{.PlaceRow.Scope}}">
+    <button type="submit" class="toggle toggle-row" role="switch" aria-checked="{{.PlaceRow.AllOn}}" aria-label="Every agent uses {{.PlaceRow.Name}}" title="{{.PlaceRow.Summary}}"{{if not .PlaceRow.CanChange}} disabled{{end}}{{if .PlaceRow.Focus}} autofocus{{end}}><span class="switch-track" aria-hidden="true"></span></button>
+  </form>
+  {{end}}
+</li>{{end}}

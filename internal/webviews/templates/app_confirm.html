@@ -1,0 +1,22 @@
+{{define "content"}}
+<div class="confirm">
+  {{if .Done}}
+  <p class="signin-lede">Approved. The Mixtape desktop app is completing your action; you can close this tab.</p>
+  {{else if .Pending}}
+  <p class="signin-lede">The Mixtape desktop app asks to confirm this action:</p>
+  <p class="confirm-summary"><strong>{{.Pending.Summary}}</strong></p>
+  <p>Approve only if the app on your computer shows this code and you just asked for this.{{if .VerifyWindowLabel}} Approving also covers sensitive actions across your browser and Mixtape Desktop for {{.VerifyWindowLabel}}.{{end}}</p>
+  <p class="app-code mono" aria-label="Code {{.Pending.Code}}">{{.Pending.Code}}</p>
+  <form class="confirm-actions" method="post" action="/auth/app/confirm/{{.ID}}" data-confirm="app_confirm:{{.ID}}">
+    <input type="hidden" name="csrf" value="{{.Page.CSRF}}"><input type="hidden" name="grant" value="">
+    <button class="button-ink" type="submit">Approve with a passkey</button>
+    <a class="link-cap" href="/">Cancel</a>
+    <p class="marginalia warn-note" data-error hidden role="alert"></p>
+  </form>
+  {{else}}
+  <p class="signin-lede">This confirmation request expired or was already used.</p>
+  <p>Click the action in the Mixtape desktop app again for a new one.</p>
+  {{end}}
+</div>
+<script src="{{assetURL "passkey.js"}}" defer></script>
+{{end}}

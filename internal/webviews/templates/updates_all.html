@@ -1,0 +1,92 @@
+{{define "content"}}
+<div class="sections">
+  <section class="section preview-sheet" id="update-all">
+    <div class="section-head step-head">
+      <span class="num" aria-hidden="true">I</span>
+      <h2>Update all skills</h2>
+      <span class="count">{{len .Rows}}</span>
+      {{if and .Checked (gt (add .Applicable .Conflicts) 0)}}
+      <span class="switches pick-actions" data-js-only>
+        <span class="muted mono pick-count" data-select-count="update-all-form" aria-live="polite">{{.Applicable}} selected</span>
+        {{if gt .Conflicts 0}}
+        <button class="mini" type="button" data-select-conflicts="update-all-form">Select conflicts</button>
+        {{end}}
+        {{if and (gt .Applicable 0) (gt .Conflicts 0)}}
+        <button class="mini" type="button" data-select-set="update-all-form" data-select-value="all">Select all</button>
+        <button class="mini" type="button" data-select-set="update-all-form" data-select-value="none">Select none</button>
+        {{end}}
+      </span>
+      {{end}}
+    </div>
+    {{if not .Checked}}
+    <p class="marginalia">Not checked yet.</p>
+    {{template "updates_button.html" .}}
+    {{else if not .Rows}}
+    <p class="empty">All tracked skills are up to date.</p>
+    {{else}}
+    <p class="marginalia update-summary">{{.Applicable}} ready to apply{{if gt .Conflicts 0}} · {{.Conflicts}} with conflicts (opt-in){{end}}{{if gt .Flagged 0}} · {{.Flagged}} flagged for review (skipped){{end}}{{if gt .Errors 0}} · {{.Errors}} with errors{{end}}.</p>
+    <form id="update-all-form" class="update-form" method="post" action="/skills/updates/all"{{if .SendOnSave}} data-send-on-save{{end}}>
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <ul class="preview-list">
+        {{range .Rows}}
+        {{if .Index}}
+        {{$idx := .Index}}
+        {{if .IsConflict}}
+        <li>
+          <input type="hidden" name="l{{$idx}}" value="{{.LocalPin}}">
+          <input type="hidden" name="u{{$idx}}" value="{{.UpstreamPin}}">
+          <input type="hidden" name="o{{$idx}}" value="{{.Key}}">
+          <input class="preview-check" type="checkbox" id="pick-{{$idx}}" name="s{{$idx}}" value="{{.Key}}" data-pick data-conflict="1">
+          <label class="row-main" for="pick-{{$idx}}"><span class="row-name">{{.Name}}</span><span class="row-desc update-state warn">Conflict · {{.Detail}} · <span class="mono">{{.Source}}</span></span></label>
+          <span class="row-kind warn">{{.Short}}</span>
+          <a class="link-cap warn" href="{{.Href}}" aria-label="Review {{.Name}} on its own">Review</a>
+        </li>
+        {{else}}
+        <li>
+          <input type="hidden" name="l{{$idx}}" value="{{.LocalPin}}">
+          <input type="hidden" name="u{{$idx}}" value="{{.UpstreamPin}}">
+          <input class="preview-check" type="checkbox" id="pick-{{$idx}}" name="s{{$idx}}" value="{{.Key}}" data-pick checked>
+          <label class="row-main" for="pick-{{$idx}}"><span class="row-name">{{.Name}}</span><span class="row-desc update-state">{{.ClassLabel}} · {{.Detail}} · <span class="mono">{{.Source}}</span></span></label>
+          <span class="row-kind{{if eq .Short "Clean"}} ok{{end}}">{{.Short}}</span>
+          <a class="link-cap" href="{{.Href}}" aria-label="Preview the update to {{.Name}}">Preview</a>
+        </li>
+        {{end}}
+        {{else}}
+        <li class="skipped">
+          <input class="preview-check" type="checkbox" disabled aria-label="{{.Name}} is skipped">
+          <span class="row-main"><span class="row-name">{{.Name}}</span><span class="row-desc update-state warn">{{.ClassLabel}} · {{.Detail}} · <span class="mono">{{.Source}}</span></span>
+          {{if .Flags}}
+          <ul class="flags">
+            {{range .Flags}}
+            <li>{{.}}</li>
+            {{end}}
+          </ul>
+          {{end}}
+          </span>
+          <span class="row-kind warn">{{if eq .Short "Flagged"}}<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>{{end}}{{.Short}}</span>
+          <a class="link-cap warn" href="{{.Href}}" aria-label="Review {{.Name}} on its own">Review</a>
+        </li>
+        {{end}}
+        {{end}}
+      </ul>
+      <div class="preview-foot">
+        {{if and (eq .Applicable 0) (eq .Conflicts 0)}}
+        <p class="editor-note">Nothing here can update in one go. Open each skill to review it. Flagged and script updates never update in one go.</p>
+        <a class="button-plain" href="/skills/updates">Cancel</a>
+        {{else if eq .Applicable 0}}
+        <p class="editor-note">Overwriting replaces local edits with upstream (kept in git history). {{if .SyncActive}}Background sync sends these updates to your machines on its own.{{else}}Background sync is paused, so these updates reach your machines once you resume it.{{end}} Flagged and script updates never update in one go.</p>
+        <a class="button-plain" href="/skills/updates">Cancel</a>
+        <button id="update-all-submit" class="button-plain danger" type="submit" data-submit-mode="conflicts-only">Overwrite selected</button>
+        <button class="button-ink danger" type="submit" name="action" value="overwrite_conflicts">Overwrite all conflicts ({{.Conflicts}})</button>
+        {{else}}
+        <p class="editor-note">{{if .SyncActive}}Background sync sends these updates to your machines on its own.{{else}}Background sync is paused, so these updates reach your machines once you resume it.{{end}}{{if gt .Conflicts 0}} Overwriting a conflict replaces local edits with upstream (kept in git history).{{end}} Flagged and script updates never update in one go.</p>
+        <a class="button-plain" href="/skills/updates">Cancel</a>
+        <button id="update-all-submit" class="button-ink" type="submit" data-submit-mode="mixed">Update selected</button>
+        {{end}}
+      </div>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    {{end}}
+  </section>
+</div>
+{{end}}

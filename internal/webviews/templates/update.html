@@ -1,0 +1,36 @@
+{{define "content"}}
+<dl class="facts update-facts">
+  <dt>Source</dt><dd class="mono">{{.Source}}</dd>
+  <dt>Now</dt><dd>{{.State}}</dd>
+</dl>
+{{if not .Checked}}
+<p class="marginalia">Not checked yet.</p>
+{{template "updates_button.html" .}}
+{{else if .CanApply}}
+<form class="update-form" method="post" action="{{.Action}}"{{if .SendOnSave}} data-send-on-save{{end}}>
+  <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+  <input type="hidden" name="local" value="{{.LocalPin}}">
+  <input type="hidden" name="upstream" value="{{.UpstreamPin}}">
+  <ol class="update-files">
+    {{range .Files}}
+    <li class="update-file{{if .Clash}} clash{{end}}">
+      <div class="update-file-head"><span class="mono update-path">{{breakable .Path}}</span><span class="row-meta">{{.Change}}</span><span class="{{if .Clash}}row-flag{{else}}row-meta{{end}}">{{.Fate}}</span></div>
+      {{if .Clash}}
+      <fieldset class="update-choice">
+        <legend class="sr">Choose for {{.Path}}</legend>
+        <input type="hidden" name="p{{.N}}" value="{{.Path}}">
+        <label><input type="radio" name="c{{.N}}" value="mine" required> Keep my edits</label>
+        <label><input type="radio" name="c{{.N}}" value="theirs" required> Use the new version</label>
+      </fieldset>
+      {{end}}
+      {{if .Note}}<p class="empty">{{.Note}}</p>{{end}}
+      {{if .Lines}}<pre class="ink-block diff" role="region" tabindex="0" aria-label="Changes to {{.Path}}">{{range .Lines}}<span class="{{.Class}}">{{.Text}}</span>{{end}}</pre>{{end}}
+    </li>
+    {{end}}
+  </ol>
+  <button class="button-ink" type="submit" aria-describedby="update-why">Update</button>
+  <details class="info"><summary aria-label="What Update does">i</summary><p id="update-why">Nothing is written until you press Update. {{.LockNote}}</p></details>
+</form>
+{{end}}
+<p><a class="link-cap" href="/skills/updates">All updates</a></p>
+{{end}}
