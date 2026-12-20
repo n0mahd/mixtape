@@ -41,6 +41,7 @@ type AgentRow struct {
 	Skills       string
 	Flag         string
 	Instructions string
+	Dirs         []string
 }
 
 // FoundRow describes one outside item shown on the This machine page.
@@ -52,14 +53,32 @@ type FoundRow struct {
 	Blocked string
 }
 
+// LastUpdateView holds the rendered Last update card on This machine.
+type LastUpdateView struct {
+	Title    string
+	Summary  []string
+	Lines    []string
+	Problems []string
+}
+
+// NextView holds the rendered /next fragment on This machine.
+type NextView struct {
+	Title    string
+	Lines    []string
+	Problems []string
+}
+
 // MachineView holds data rendered by machine.html.
 type MachineView struct {
 	Machine     string
 	Hub         string
+	Totals      string
 	Headline    string
 	LastSummary string
+	Applied     string
 	Agents      []AgentRow
 	Found       []FoundRow
+	Last        *LastUpdateView
 }
 
 // SwitchItem holds one skill or hook toggle row for off.html.
@@ -104,7 +123,7 @@ type ProjectCheckoutRow struct {
 type Backend interface {
 	UIDir() string
 	MachineView(ctx context.Context) MachineView
-	NextPreview(ctx context.Context) (lines []string, errMsg string)
+	NextPreview(ctx context.Context) NextView
 	BringOutside(ctx context.Context, key string) (notice string, err error)
 	ListWaitingProposals() []OutboxRow
 	ListHubProposals(ctx context.Context) ([]HubProposalRow, error)
@@ -130,6 +149,7 @@ type Frame struct {
 	CSRF   string
 	Title  string
 	Folio  string
+	Totals string
 	Hub    string
 	Notice string
 	Back   string
@@ -262,30 +282,30 @@ func (s *Server) handleAlive(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleMachine(w http.ResponseWriter, r *http.Request) {
 	mv := s.backend.MachineView(r.Context())
 	notice := noticeFromDone(r.URL.Query().Get("done"))
+	frame := s.frame("machine", "This machine", mv.Machine, mv.Hub, notice, "")
+	frame.Totals = mv.Totals
 	s.render(w, "machine.html", struct {
 		Page        Frame
 		Headline    string
 		LastSummary string
+		Applied     string
 		Agents      []AgentRow
 		Found       []FoundRow
+		Last        *LastUpdateView
 	}{
-		Page:        s.frame("machine", "This machine", mv.Machine, mv.Hub, notice, ""),
+		Page:        frame,
 		Headline:    mv.Headline,
 		LastSummary: mv.LastSummary,
+		Applied:     mv.Applied,
 		Agents:      mv.Agents,
 		Found:       mv.Found,
+		Last:        mv.Last,
 	})
 }
 
 func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
-	lines, errMsg := s.backend.NextPreview(r.Context())
-	s.render(w, "next.html", struct {
-		Lines []string
-		Error string
-	}{
-		Lines: lines,
-		Error: errMsg,
-	})
+	nv := s.backend.NextPreview(r.Context())
+	s.render(w, "next.html", nv)
 }
 
 func (s *Server) handleBring(w http.ResponseWriter, r *http.Request) {
@@ -517,7 +537,7 @@ func isHexStr(s string) bool {
 // writes the 0600 redirect opener page, and serves until idle timeout or ctx cancellation.
 func Run(ctx context.Context, backend Backend, mode OpenMode, runtimeDir string, out io.Writer) error {
 	uiDir := backend.UIDir()
-	if err := os.MkdirAll(uiDir, 0o700); err != nil {
+	if err := ensurePrivateDir(uiDir); err != nil {
 		return fmt.Errorf("can't prepare %s: %w", uiDir, err)
 	}
 	lockPath := filepath.Join(uiDir, "lock")
@@ -664,9 +684,22 @@ func waitForHolderAddress(addrPath string) (string, error) {
 	return "", errors.New("local mixtape is starting or stopping; try again in a moment")
 }
 
+func ensurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := safefs.CheckNoSymlinksAlong(dir); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o700) //nolint:gosec // G302: private directory requires execute bit 0700
+}
+
 func writeOpenerHTML(path, address string) error {
 	if !WellFormedLocalAddress(address) {
 		return errors.New("refusing to write opener for malformed local address")
+	}
+	if err := ensurePrivateDir(filepath.Dir(path)); err != nil {
+		return err
 	}
 	page := fmt.Sprintf("<!doctype html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">"+
 		"<meta http-equiv=\"refresh\" content=\"0;url=%s\"><title>Mixtape</title><p>Opening Mixtape…</p>\n", address)

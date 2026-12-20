@@ -1,0 +1,297 @@
+package client
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/secret"
+	"github.com/n0mahd/mixtape/internal/safefs"
+	"github.com/n0mahd/mixtape/internal/store"
+)
+
+const (
+	memoryReturnLedgerName = "memory-returned.json"
+	maxMemoryLedgerBytes   = 256 * 1024
+	maxMemoryLedgerEntries = 2048
+	maxMemoryNoteBytes     = 1024 * 1024
+)
+
+// MemoryReturnResult reports notes newly queued or held back on this machine.
+type MemoryReturnResult struct {
+	Queued []string
+	Held   []string
+}
+
+type foundMemoryNote struct {
+	project   string
+	folderKey string
+	file      string
+	bytes     []byte
+	shown     string
+}
+
+func (n foundMemoryNote) label() string {
+	if n.project != "" {
+		return n.project + "/" + n.file
+	}
+	return "global/" + n.file
+}
+
+func (n foundMemoryNote) keyScope() string {
+	if n.project != "" {
+		return n.project
+	}
+	return "stray:" + n.folderKey
+}
+
+// MemoryNoteKey returns the 32 lowercase hex character key for a memory note.
+func MemoryNoteKey(scope, file string, content []byte) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(scope))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(file))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(content)
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+func memoryLedgerPath(paths Paths) string {
+	return filepath.Join(filepath.Dir(paths.State), memoryReturnLedgerName)
+}
+
+func isValidMemoryLedgerKey(k string) bool {
+	if len(k) != 32 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func readMemoryLedger(path string) map[string]struct{} {
+	out := make(map[string]struct{})
+	raw, err := safefs.ReadBoundedRegular(path, maxMemoryLedgerBytes)
+	if err != nil {
+		return out
+	}
+	var list []string
+	if json.Unmarshal(raw, &list) != nil {
+		return out
+	}
+	for _, k := range list {
+		if isValidMemoryLedgerKey(k) {
+			out[k] = struct{}{}
+			if len(out) >= maxMemoryLedgerEntries {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func writeMemoryLedger(paths Paths, path string, keys map[string]struct{}) error {
+	parent := filepath.Dir(path)
+	if err := ensurePrivateDir(parent); err != nil {
+		return fmt.Errorf("couldn't keep %s: %w", DisplayPath(paths.Home, path), err)
+	}
+	if err := safefs.CheckNoSymlinksAlong(path); err != nil {
+		return fmt.Errorf("couldn't keep %s: %w", DisplayPath(paths.Home, path), err)
+	}
+	list := make([]string, 0, len(keys))
+	for k := range keys {
+		if isValidMemoryLedgerKey(k) {
+			list = append(list, k)
+		}
+	}
+	slices.Sort(list)
+	if len(list) > maxMemoryLedgerEntries {
+		list = list[:maxMemoryLedgerEntries]
+	}
+	data, err := json.Marshal(list)
+	if err != nil {
+		return err
+	}
+	if err := safefs.WriteAtomicPath(path, data, 0o600); err != nil {
+		return fmt.Errorf("couldn't keep %s: %w", DisplayPath(paths.Home, path), err)
+	}
+	return nil
+}
+
+func equalKeySets(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func findReturnableMemoryNotes(paths Paths, cfg Config, state State, known []Checkout) []foundMemoryNote {
+	knowledge := filepath.Join(paths.Sources, "knowledge")
+	if state.LastApplied == nil {
+		return nil
+	}
+	if info, err := os.Stat(knowledge); err != nil || !info.IsDir() {
+		return nil
+	}
+	placements, _, err := store.ReadPlacements(knowledge)
+	if err != nil {
+		return nil
+	}
+
+	checkouts := known
+	if len(checkouts) == 0 && len(state.LastProjects) > 0 {
+		checkouts = DiscoverCheckouts(cfg.ProjectRootPaths(paths.Home), state.LastProjects)
+	}
+
+	projects := make([]store.Project, 0, len(checkouts))
+	for _, c := range checkouts {
+		slug, slugErr := kernel.NewSlug(c.Name)
+		if slugErr != nil {
+			continue
+		}
+		projects = append(projects, store.Project{Name: slug, Root: c.Dir})
+	}
+	srcs := store.Sources{
+		Home:      paths.Home,
+		Knowledge: knowledge,
+		Projects:  projects,
+	}
+	projGroups, _ := store.OutsideMemoryForMachine(srcs, placements.Keep, cfg.Machine)
+	var out []foundMemoryNote
+	for _, group := range projGroups {
+		if group.Kept {
+			continue
+		}
+		folderKey := filepath.Base(filepath.Dir(group.Dir))
+		for _, file := range group.Files {
+			noteShown := group.Shown + "/" + file
+			if placements.Keep.Keeps(catalog.KeepMemory, noteShown) || placements.Keep.KeepsRemote(catalog.KeepMemory, cfg.Machine, noteShown) {
+				continue
+			}
+			full := filepath.Join(group.Dir, file)
+			if err := safefs.CheckNoSymlinksAlong(full); err != nil {
+				continue
+			}
+			raw, rErr := safefs.ReadBoundedRegular(full, maxMemoryNoteBytes)
+			if rErr != nil {
+				continue
+			}
+			// Skip notes Mixtape already holds byte-for-byte.
+			inStore := filepath.Join(knowledge, "memory", "projects", group.Project, file)
+			if existing, eErr := safefs.ReadBoundedRegular(inStore, maxMemoryNoteBytes); eErr == nil && bytes.Equal(existing, raw) {
+				continue
+			}
+			out = append(out, foundMemoryNote{
+				project:   group.Project,
+				folderKey: folderKey,
+				file:      file,
+				bytes:     raw,
+				shown:     noteShown,
+			})
+		}
+	}
+	return out
+}
+
+func proposalForMemoryNote(note foundMemoryNote) (catalog.NewProposal, error) {
+	at := fmt.Sprintf("Claude Code's note %s", note.file)
+	if note.project != "" {
+		at = fmt.Sprintf("Claude Code's note %s on %s", note.file, note.project)
+	}
+	stem, ok := strings.CutSuffix(note.file, ".md")
+	if !ok {
+		return catalog.NewProposal{}, fmt.Errorf("%s isn't named like a note (.md), so it stays on this machine", at)
+	}
+	if len(note.bytes) > catalog.ProposalMaxBytes {
+		return catalog.NewProposal{}, fmt.Errorf("%s is over 1 MB, so it stays on this machine; bring it in by hand", at)
+	}
+	if !utf8.Valid(note.bytes) {
+		return catalog.NewProposal{}, fmt.Errorf("%s isn't text, so it stays on this machine", at)
+	}
+	if line, found := secret.FirstLine(string(note.bytes)); found {
+		return catalog.NewProposal{}, fmt.Errorf("%s looks like it holds a key (line %d), so it stays on this machine; take the key out and it goes to the hub", at, line)
+	}
+	foundPath := note.shown
+	if len([]rune(foundPath)) > catalog.ProposalMaxFound {
+		foundPath = "~/.claude/projects/…/memory/" + note.file
+	}
+	var projPtr *kernel.Slug
+	if note.project != "" {
+		if slug, err := kernel.NewSlug(note.project); err == nil {
+			projPtr = &slug
+		}
+	}
+	p := catalog.NewProposal{
+		Key:  MemoryNoteKey(note.keyScope(), note.file, note.bytes),
+		Kind: catalog.ProposalNote,
+		Name: stem,
+		Files: []catalog.ProposalFile{
+			{
+				Path:       note.file,
+				Content:    base64.StdEncoding.EncodeToString(note.bytes),
+				Executable: false,
+			},
+		},
+		Found:   foundPath,
+		Project: projPtr,
+	}
+	if err := catalog.CheckProposal(p, []int{len(note.bytes)}); err != nil {
+		return catalog.NewProposal{}, fmt.Errorf("%s can't go to the hub (%w), so it stays on this machine", at, err)
+	}
+	return p, nil
+}
+
+// QueueNewMemoryNotes scans unmanaged Claude Code memory notes on this machine,
+// queues new secret-free notes into paths.Outbox once per content hash, and updates
+// memory-returned.json (0600) only when the handled key set changes.
+func QueueNewMemoryNotes(paths Paths, cfg Config, state State, now uint64, known []Checkout) MemoryReturnResult {
+	ledgerFile := memoryLedgerPath(paths)
+	before := readMemoryLedger(ledgerFile)
+	present := make(map[string]struct{})
+	var out MemoryReturnResult
+
+	for _, note := range findReturnableMemoryNotes(paths, cfg, state, known) {
+		k := MemoryNoteKey(note.keyScope(), note.file, note.bytes)
+		present[k] = struct{}{}
+		if _, seen := before[k]; seen {
+			continue
+		}
+		prop, err := proposalForMemoryNote(note)
+		if err != nil {
+			out.Held = append(out.Held, err.Error())
+			continue
+		}
+		if qErr := QueueOutbox(paths.Outbox, prop, now); qErr != nil {
+			out.Held = append(out.Held, fmt.Sprintf("Claude Code's note %s wasn't queued for the hub: %v", note.label(), qErr))
+			delete(present, k)
+			continue
+		}
+		out.Queued = append(out.Queued, note.label())
+	}
+
+	if !equalKeySets(present, before) {
+		if wErr := writeMemoryLedger(paths, ledgerFile, present); wErr != nil {
+			out.Held = append(out.Held, wErr.Error())
+		}
+	}
+	return out
+}

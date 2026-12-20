@@ -86,8 +86,15 @@ func ApplyOverrides(ov catalog.Overrides, desired *Desired) {
 		return
 	}
 	if len(ov.SkillsOff) > 0 {
+		if desired.ExcludedSkills == nil {
+			desired.ExcludedSkills = make(map[string]struct{})
+		}
 		desired.Skills = slices.DeleteFunc(desired.Skills, func(s DesiredSkill) bool {
-			return slices.Contains(ov.SkillsOff, s.Name)
+			if slices.Contains(ov.SkillsOff, s.Name) {
+				desired.ExcludedSkills[s.Name] = struct{}{}
+				return true
+			}
+			return false
 		})
 	}
 	if len(ov.HooksOff) > 0 {

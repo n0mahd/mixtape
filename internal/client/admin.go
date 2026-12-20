@@ -3,20 +3,25 @@ package client
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/n0mahd/mixtape/internal/board"
 	"github.com/n0mahd/mixtape/internal/cookies"
+	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/overlay"
 	"github.com/n0mahd/mixtape/internal/relay"
 	"github.com/n0mahd/mixtape/internal/safefs"
@@ -68,7 +73,6 @@ var adminValueFlags = []string{
 	"--push-after-save", "--auto-update", "--scope", "--domain", "--path",
 	"--slug", "--title", "--message", "--version", "--out", "--label",
 	"--expires", "--target", "--q", "--server", "--machine", "--verdict",
-	"--off", "--on", "--auto",
 }
 
 type parsedAdminArgs struct {
@@ -213,10 +217,6 @@ func RunAdminNoun(ctx context.Context, httpClient *HubHTTPClient, hub string, to
 	if httpClient == nil {
 		httpClient = defaultHubHTTP
 	}
-	a, err := parseAdminArgs(raw)
-	if err != nil {
-		return err
-	}
 	r := &adminRunner{
 		http:   httpClient,
 		hub:    hub,
@@ -224,6 +224,13 @@ func RunAdminNoun(ctx context.Context, httpClient *HubHTTPClient, hub string, to
 		stdin:  stdin,
 		stdout: stdout,
 		stderr: stderr,
+	}
+	if noun == "skills" && len(raw) > 0 && raw[0] == "machines" {
+		return r.runSkillsMachinesRaw(ctx, raw[1:])
+	}
+	a, err := parseAdminArgs(raw)
+	if err != nil {
+		return err
 	}
 	verb := a.word(0)
 	switch noun {
@@ -294,7 +301,26 @@ func (r *adminRunner) runSkills(ctx context.Context, a parsedAdminArgs, verb str
 			if !ok {
 				continue
 			}
-			writeFmt(r.stdout, "%v  (%v)  %v\n", m["name"], m["scope"], m["description"])
+			var line strings.Builder
+			fmt.Fprintf(&line, "%v  (%v)", m["name"], m["scope"])
+			if pl, okP := m["placement"].(map[string]any); okP {
+				if off := jsonStrList(pl["agents_off"]); len(off) > 0 {
+					fmt.Fprintf(&line, "  off for %s", strings.Join(off, ", "))
+				}
+				if mOff := jsonStrList(pl["machines_off"]); len(mOff) > 0 {
+					fmt.Fprintf(&line, "  off on %s", strings.Join(mOff, ", "))
+				}
+				if mOn := jsonStrList(pl["machines_on"]); len(mOn) > 0 {
+					fmt.Fprintf(&line, "  on for %s", strings.Join(mOn, ", "))
+				}
+				if only := jsonStrList(pl["only_projects"]); len(only) > 0 {
+					fmt.Fprintf(&line, "  only in %s", strings.Join(only, ", "))
+				}
+			}
+			if desc, okD := m["description"].(string); okD && desc != "" {
+				fmt.Fprintf(&line, "  %s", desc)
+			}
+			writeLine(r.stdout, line.String())
 		}
 		return nil
 	case "show":
@@ -462,15 +488,21 @@ func (r *adminRunner) runSkillsAdd(ctx context.Context, a parsedAdminArgs) error
 		}
 		return r.printResp(a, v, "Added skill from GitHub.")
 	}
-	skillFile := src
-	if info, stErr := os.Stat(src); stErr == nil && info.IsDir() {
-		skillFile = filepath.Join(src, "SKILL.md")
-	}
-	content, err := r.readTextSource(skillFile)
+	content, extraFiles, dir, err := readSkillFolderForCLI(src, r.stderr)
 	if err != nil {
 		return err
 	}
-	name := defaultOrValue(a.values["--name"], filepath.Base(filepath.Dir(skillFile)))
+	name := a.values["--name"]
+	if name == "" {
+		canon := dir
+		if abs, absErr := filepath.Abs(dir); absErr == nil {
+			canon = abs
+		}
+		if eval, evalErr := filepath.EvalSymlinks(canon); evalErr == nil {
+			canon = eval
+		}
+		name = filepath.Base(canon)
+	}
 	name, err = safeSeg(name, "skill")
 	if err != nil {
 		return err
@@ -479,31 +511,181 @@ func (r *adminRunner) runSkillsAdd(ctx context.Context, a parsedAdminArgs) error
 	if err != nil {
 		return err
 	}
-	v, err := r.http.AdminCall(ctx, r.hub, r.token, "PUT", fmt.Sprintf("/api/admin/skills/%s/%s", home, name), map[string]any{"content": content})
+	filesPayload := make([]map[string]string, 0, len(extraFiles))
+	for _, ef := range extraFiles {
+		filesPayload = append(filesPayload, map[string]string{
+			"path":    ef.path,
+			"content": ef.content,
+		})
+	}
+	v, err := r.http.AdminCall(ctx, r.hub, r.token, "PUT", fmt.Sprintf("/api/admin/skills/%s/%s", home, name), map[string]any{
+		"content": content,
+		"files":   filesPayload,
+	})
 	if err != nil {
 		return err
 	}
 	return r.printResp(a, v, "Added skill "+name+".")
 }
 
-func (r *adminRunner) runSkillsMachines(ctx context.Context, a parsedAdminArgs) error {
-	name, err := safeSeg(a.word(1), "skill")
+type skillFolderFile struct {
+	path    string
+	content string
+}
+
+func readSkillFolderForCLI(src string, stderr io.Writer) (skillMD string, files []skillFolderFile, dir string, err error) {
+	const maxSkillFiles = 50
+	const maxSkillFileBytes int64 = 256 * 1024
+
+	dir = src
+	if filepath.Base(src) == "SKILL.md" {
+		dir = filepath.Dir(src)
+	}
+	rawMD, rErr := safefs.ReadBoundedRegular(filepath.Join(dir, "SKILL.md"), 2*1024*1024)
+	if rErr != nil {
+		return "", nil, "", fmt.Errorf("%s has no readable SKILL.md: %w", dir, rErr)
+	}
+	if !utf8.Valid(rawMD) {
+		return "", nil, "", fmt.Errorf("%s/SKILL.md isn't valid UTF-8", dir)
+	}
+
+	stack := []string{dir}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		entries, dErr := os.ReadDir(cur)
+		if dErr != nil {
+			return "", nil, "", fmt.Errorf("can't read %s: %w", cur, dErr)
+		}
+		for _, entry := range entries {
+			eName := entry.Name()
+			full := filepath.Join(cur, eName)
+			rel, relErr := filepath.Rel(dir, full)
+			if relErr != nil {
+				continue
+			}
+			rel = filepath.ToSlash(rel)
+			if strings.HasPrefix(eName, ".") || rel == "SKILL.md" {
+				continue
+			}
+			info, lerr := os.Lstat(full)
+			if lerr != nil {
+				continue
+			}
+			switch {
+			case info.Mode()&os.ModeSymlink != 0:
+				writeFmt(stderr, "note: left out %s (a link)\n", rel)
+			case info.IsDir():
+				stack = append(stack, full)
+			case info.Size() > maxSkillFileBytes:
+				writeFmt(stderr, "note: left out %s (over 256 KiB)\n", rel)
+			default:
+				data, fErr := safefs.ReadBoundedRegular(full, maxSkillFileBytes)
+				if fErr != nil || !utf8.Valid(data) {
+					writeFmt(stderr, "note: left out %s (not text)\n", rel)
+					continue
+				}
+				files = append(files, skillFolderFile{path: rel, content: string(data)})
+			}
+		}
+	}
+	if len(files) > maxSkillFiles {
+		return "", nil, "", fmt.Errorf("%s holds %d files besides SKILL.md; the hub takes at most %d at once", dir, len(files), maxSkillFiles)
+	}
+	slices.SortFunc(files, func(a, b skillFolderFile) int {
+		return strings.Compare(a.path, b.path)
+	})
+	return string(rawMD), files, dir, nil
+}
+
+func (r *adminRunner) runSkillsMachinesRaw(ctx context.Context, raw []string) error {
+	var words []string
+	var project string
+	var public, jsonFlag, resetFlag bool
+	var offMachine, onMachine, autoMachine string
+	for i := 0; i < len(raw); i++ {
+		w := raw[i]
+		nextVal := func(flag string) (string, error) {
+			i++
+			if i >= len(raw) {
+				return "", fmt.Errorf("%s needs a value", flag)
+			}
+			return raw[i], nil
+		}
+		switch {
+		case w == "--json":
+			jsonFlag = true
+		case w == "--public":
+			public = true
+		case w == "--reset":
+			resetFlag = true
+		case strings.HasPrefix(w, "--project="):
+			project = strings.TrimPrefix(w, "--project=")
+		case w == "--project":
+			val, vErr := nextVal("--project")
+			if vErr != nil {
+				return vErr
+			}
+			project = val
+		case strings.HasPrefix(w, "--off="):
+			offMachine = strings.TrimPrefix(w, "--off=")
+		case w == "--off":
+			val, vErr := nextVal("--off")
+			if vErr != nil {
+				return errors.New("--off needs a machine name")
+			}
+			offMachine = val
+		case strings.HasPrefix(w, "--on="):
+			onMachine = strings.TrimPrefix(w, "--on=")
+		case w == "--on":
+			val, vErr := nextVal("--on")
+			if vErr != nil {
+				return errors.New("--on needs a machine name")
+			}
+			onMachine = val
+		case strings.HasPrefix(w, "--auto="):
+			autoMachine = strings.TrimPrefix(w, "--auto=")
+		case w == "--auto":
+			val, vErr := nextVal("--auto")
+			if vErr != nil {
+				return errors.New("--auto needs a machine name")
+			}
+			autoMachine = val
+		case strings.HasPrefix(w, "--"):
+			return fmt.Errorf("%s isn't an option here", w)
+		default:
+			words = append(words, w)
+		}
+	}
+	if len(words) == 0 {
+		return errors.New("name the skill")
+	}
+	name, err := safeSeg(words[0], "skill")
 	if err != nil {
 		return err
 	}
-	home := defaultOrValue(a.values["--project"], "private")
+	home := "private"
+	if project != "" {
+		home, err = safeSeg(project, "project")
+		if err != nil {
+			return err
+		}
+	} else if public {
+		home = "public"
+	}
+	a := parsedAdminArgs{flags: map[string]bool{"--json": jsonFlag}}
 	body := map[string]any{}
 	switch {
-	case a.values["--off"] != "":
-		body["machine"] = a.values["--off"]
+	case offMachine != "":
+		body["machine"] = offMachine
 		body["mode"] = "off"
-	case a.values["--on"] != "":
-		body["machine"] = a.values["--on"]
+	case onMachine != "":
+		body["machine"] = onMachine
 		body["mode"] = "on"
-	case a.values["--auto"] != "":
-		body["machine"] = a.values["--auto"]
+	case autoMachine != "":
+		body["machine"] = autoMachine
 		body["mode"] = "auto"
-	case a.flags["--reset"]:
+	case resetFlag:
 		body["reset"] = true
 	default:
 		v, getErr := r.http.AdminCall(ctx, r.hub, r.token, "GET", fmt.Sprintf("/api/admin/skills/%s/%s", home, name), nil)
@@ -517,6 +699,10 @@ func (r *adminRunner) runSkillsMachines(ctx context.Context, a parsedAdminArgs) 
 		return err
 	}
 	return r.printResp(a, v, "Updated per-machine placement.")
+}
+
+func (r *adminRunner) runSkillsMachines(ctx context.Context, a parsedAdminArgs) error {
+	return r.runSkillsMachinesRaw(ctx, a.words[1:])
 }
 
 func (r *adminRunner) runInstructions(ctx context.Context, a parsedAdminArgs, verb string) error {
@@ -600,6 +786,28 @@ func (r *adminRunner) runMemory(ctx context.Context, a parsedAdminArgs, verb str
 		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/admin/memory", nil)
 		if err != nil {
 			return err
+		}
+		if a.isJSON() {
+			return r.printResp(a, v, "")
+		}
+		if items, ok := v["memory"].([]any); ok {
+			for _, it := range items {
+				m, okM := it.(map[string]any)
+				if !okM {
+					continue
+				}
+				file, okF := m["file"].(string)
+				if !okF {
+					continue
+				}
+				desc, okD := m["description"].(string)
+				if okD && desc != "" {
+					writeFmt(r.stdout, "%s  %s\n", file, desc)
+				} else {
+					writeLine(r.stdout, file)
+				}
+			}
+			return nil
 		}
 		return r.printResp(a, v, "")
 	case "show":
@@ -765,11 +973,25 @@ func (r *adminRunner) runMCPSecrets(ctx context.Context, a parsedAdminArgs) erro
 		if err != nil {
 			return err
 		}
-		return r.printResp(a, v, "")
+		if a.isJSON() {
+			return r.printResp(a, v, "")
+		}
+		names := jsonStrList(v["secrets"])
+		if len(names) == 0 {
+			writeLine(r.stdout, "No keys in the hub's keystore.")
+			return nil
+		}
+		for _, n := range names {
+			writeLine(r.stdout, n)
+		}
+		return nil
 	case "set":
 		name, err := safeSeg(a.word(2), "secret")
 		if err != nil {
 			return err
+		}
+		if a.word(3) != "" {
+			return errors.New("a key never goes on the command line; pipe it in or type it at the prompt")
 		}
 		val, err := readSecretFromReader(r.stdin)
 		if err != nil {
@@ -789,7 +1011,7 @@ func (r *adminRunner) runMCPSecrets(ctx context.Context, a parsedAdminArgs) erro
 		if err != nil {
 			return err
 		}
-		return r.printResp(a, v, "Removed MCP secret "+name+".")
+		return r.printResp(a, v, "Removed the key "+name+" from the hub's keystore.")
 	default:
 		return fmt.Errorf("unknown command: mxtp mcp secrets %s", sub)
 	}
@@ -884,6 +1106,21 @@ func (r *adminRunner) runProjects(ctx context.Context, a parsedAdminArgs) error 
 	return r.printResp(a, v, "")
 }
 
+func (r *adminRunner) printSettings(a parsedAdminArgs, v map[string]any) error {
+	if a.isJSON() {
+		return r.printResp(a, v, "")
+	}
+	onOff := func(key string) string {
+		if b, ok := v[key].(bool); ok && b {
+			return "on"
+		}
+		return "off"
+	}
+	writeFmt(r.stdout, "Push after save: %s\n", onOff("push_after_save"))
+	writeFmt(r.stdout, "Auto-update all skills: %s\n", onOff("auto_update_all"))
+	return nil
+}
+
 func (r *adminRunner) runSettings(ctx context.Context, a parsedAdminArgs, verb string) error {
 	switch verb {
 	case "", "show":
@@ -891,30 +1128,37 @@ func (r *adminRunner) runSettings(ctx context.Context, a parsedAdminArgs, verb s
 		if err != nil {
 			return err
 		}
-		return r.printResp(a, v, "")
+		return r.printSettings(a, v)
 	case "set":
 		body := map[string]any{}
 		if val := a.values["--push-after-save"]; val != "" {
-			body["push_after_save"] = val == "true" || val == "on" || val == "1"
+			body["push_after_save"] = val == "true" || val == "on" || val == "yes" || val == "1"
 		}
 		if val := a.values["--auto-update"]; val != "" {
-			body["auto_update"] = val == "true" || val == "on" || val == "1"
+			body["auto_update_all"] = val == "true" || val == "on" || val == "yes" || val == "1"
 		}
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/settings", body)
+		if len(body) == 0 {
+			return errors.New("say what to change, such as --auto-update false")
+		}
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "PATCH", "/api/admin/settings", body)
 		if err != nil {
 			return err
 		}
-		return r.printResp(a, v, "Updated settings.")
+		return r.printSettings(a, v)
 	case "artifacts":
 		choice := a.word(1)
 		if choice != "on" && choice != "off" {
 			return errors.New("usage: mxtp settings artifacts on|off")
 		}
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/artifacts/settings", map[string]any{"enabled": choice == "on"})
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/settings/artifacts", map[string]any{"enabled": choice == "on"})
 		if err != nil {
 			return err
 		}
-		return r.printResp(a, v, "Updated Artifacts setting.")
+		fallback := "Artifacts is off."
+		if choice == "on" {
+			fallback = "Artifacts is on."
+		}
+		return r.printResp(a, v, fallback)
 	default:
 		return fmt.Errorf("unknown command: mxtp settings %s", verb)
 	}
@@ -927,7 +1171,48 @@ func (r *adminRunner) runSync(ctx context.Context, a parsedAdminArgs, verb strin
 		if err != nil {
 			return err
 		}
-		return r.printResp(a, v, "")
+		if a.isJSON() {
+			return r.printResp(a, v, "")
+		}
+		live, okLive := v["live"].(bool)
+		live = okLive && live
+		paused, okPaused := v["paused"].(bool)
+		paused = okPaused && paused
+		neverExpires, okNever := v["never_expires"].(bool)
+		neverExpires = okNever && neverExpires
+		switch {
+		case !live && paused:
+			writeLine(r.stdout, "Background sync: paused")
+		case !live:
+			writeLine(r.stdout, "Background sync: off")
+		case neverExpires:
+			writeLine(r.stdout, "Background sync: on")
+		default:
+			var exp uint64
+			if f, ok := v["expires_at"].(float64); ok && f > 0 {
+				exp = uint64(f)
+			}
+			now := NowSecs()
+			var left uint64
+			if exp > now {
+				left = (exp - now) / 3600
+			}
+			writeFmt(r.stdout, "Background sync: on, about %d hours left\n", left)
+		}
+		if f, ok := v["latest_update"].(float64); ok {
+			writeFmt(r.stdout, "Latest update: %d\n", uint64(f))
+		} else {
+			writeLine(r.stdout, "Latest update: none yet")
+		}
+		if w, ok := v["waiting"].(string); ok && w != "" {
+			writeLine(r.stdout, w)
+		}
+		if !live {
+			if u, ok := v["unlock"].(string); ok && u != "" {
+				writeLine(r.stdout, u)
+			}
+		}
+		return nil
 	case "pause", "lock":
 		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/sync/pause", nil)
 		if err != nil {
@@ -980,6 +1265,8 @@ func (r *adminRunner) runCookies(ctx context.Context, a parsedAdminArgs, verb st
 
 func (r *adminRunner) runArtifacts(ctx context.Context, a parsedAdminArgs, verb string) error {
 	switch verb {
+	case "publish", "import":
+		return r.runArtifactsPublish(ctx, a)
 	case "", "list":
 		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/admin/artifacts", nil)
 		if err != nil {
@@ -1071,6 +1358,270 @@ func (r *adminRunner) runArtifacts(ctx context.Context, a parsedAdminArgs, verb 
 	}
 }
 
+type localArtifactFile struct {
+	path  string
+	bytes []byte
+}
+
+func (r *adminRunner) runArtifactsPublish(ctx context.Context, a parsedAdminArgs) error {
+	src := a.word(1)
+	if src == "" {
+		return errors.New("name the folder or file to publish")
+	}
+	rawSlug := a.values["--slug"]
+	if rawSlug == "" {
+		return errors.New("name the artifact with --slug (lowercase letters, digits and -)")
+	}
+	slug, err := artifacts.NewSiteSlug(rawSlug)
+	if err != nil {
+		return fmt.Errorf("%q: %w", rawSlug, err)
+	}
+	target := "live"
+	if a.flags["--preview"] {
+		target = "preview"
+	}
+	message := defaultOrValue(a.values["--message"], "Published from the CLI")
+	info, err := os.Stat(src)
+	if err != nil {
+		return fmt.Errorf("%s: %w", src, err)
+	}
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(src), "."))
+
+	var published map[string]any
+	if !info.IsDir() && ext == "zip" {
+		const maxDownload = int64(artifacts.MaxVersionBytes) + (8 << 20)
+		data, rErr := safefs.ReadBoundedRegular(src, maxDownload)
+		if rErr != nil {
+			return fmt.Errorf("%s: %w", src, rErr)
+		}
+		q := fmt.Sprintf("?message=%s&target=%s", url.QueryEscape(message), target)
+		if title := a.values["--title"]; title != "" {
+			q += "&title=" + url.QueryEscape(title)
+		}
+		out, bErr := r.http.BytesCall(ctx, r.hub, r.token, "POST", fmt.Sprintf("/api/artifacts/%s/zip%s", slug, q), "application/zip", data, 1<<20)
+		if bErr != nil {
+			return bErr
+		}
+		if jErr := json.Unmarshal(out, &published); jErr != nil {
+			return jErr
+		}
+	} else {
+		var files []localArtifactFile
+		if info.IsDir() {
+			files, err = walkArtifactDir(src, r.stderr)
+			if err != nil {
+				return err
+			}
+		} else {
+			f, sErr := singleArtifactFile(src, ext)
+			if sErr != nil {
+				return sErr
+			}
+			files = []localArtifactFile{f}
+		}
+		published, err = r.uploadArtifactFiles(ctx, string(slug), a.values["--title"], message, target, files)
+		if err != nil {
+			return err
+		}
+	}
+
+	if a.isJSON() {
+		return r.printResp(a, published, "")
+	}
+	var ver uint64
+	if vf, ok := published["version"].(float64); ok {
+		ver = uint64(vf)
+	}
+	landed, okLanded := published["target"].(string)
+	if !okLanded {
+		landed = target
+	}
+	var newBytes, totalBytes uint64
+	if nf, ok := published["new_bytes"].(float64); ok {
+		newBytes = uint64(nf)
+	}
+	if tf, ok := published["total_bytes"].(float64); ok {
+		totalBytes = uint64(tf)
+	}
+	hub := strings.TrimRight(r.hub, "/")
+	writeFmt(r.stdout, "Published %s v%d (%s): %s new of %s\n", slug, ver, landed, formatArtifactSize(newBytes), formatArtifactSize(totalBytes))
+	writeFmt(r.stdout, "Version: %s/a/%s--v%d/\n", hub, slug, ver)
+	if landed == "live" {
+		writeFmt(r.stdout, "Live: %s/a/%s/\n", hub, slug)
+	} else {
+		writeFmt(r.stdout, "Preview: %s/artifacts/%s (promote it to make it live)\n", hub, slug)
+	}
+	for _, w := range jsonStrList(published["warnings"]) {
+		writeFmt(r.stderr, "note: %s\n", w)
+	}
+	return nil
+}
+
+func (r *adminRunner) uploadArtifactFiles(ctx context.Context, slug, title, message, target string, files []localArtifactFile) (map[string]any, error) {
+	if len(files) == 0 {
+		return nil, errors.New("nothing to publish: no files")
+	}
+	if len(files) > artifacts.MaxFilesPerVersion {
+		return nil, fmt.Errorf("%d files; a version holds at most %d", len(files), artifacts.MaxFilesPerVersion)
+	}
+	var total uint64
+	for _, f := range files {
+		total += uint64(len(f.bytes))
+	}
+	if total > artifacts.MaxVersionBytes {
+		return nil, fmt.Errorf("%s in all; a version holds at most %s", formatArtifactSize(total), formatArtifactSize(artifacts.MaxVersionBytes))
+	}
+
+	var configPtr *string
+	byID := make(map[string]localArtifactFile, len(files))
+	wire := make([]map[string]any, 0, len(files))
+	for _, f := range files {
+		if f.path == "artifact.toml" || f.path == "mixtape.toml" {
+			if !utf8.Valid(f.bytes) {
+				return nil, fmt.Errorf("%s isn't text", f.path)
+			}
+			s := string(f.bytes)
+			configPtr = &s
+			continue
+		}
+		sum := sha256.Sum256(f.bytes)
+		id := hex.EncodeToString(sum[:])
+		wire = append(wire, map[string]any{
+			"path":   f.path,
+			"sha256": id,
+			"size":   len(f.bytes),
+		})
+		byID[id] = f
+	}
+	body := map[string]any{
+		"slug":    slug,
+		"files":   wire,
+		"message": message,
+		"target":  target,
+	}
+	if title != "" {
+		body["title"] = title
+	}
+	if configPtr != nil {
+		body["config"] = *configPtr
+	}
+	started, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", fmt.Sprintf("/api/artifacts/%s/publish/start", slug), body)
+	if err != nil {
+		return nil, err
+	}
+	draftRaw, okDraft := started["draft"].(string)
+	if !okDraft {
+		return nil, errors.New("the hub didn't return a draft id")
+	}
+	draft, err := safeSeg(draftRaw, "draft")
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range jsonStrList(started["missing"]) {
+		f, ok := byID[id]
+		if !ok {
+			return nil, fmt.Errorf("the hub asked for a blob it wasn't sent: %s", id)
+		}
+		if _, bErr := r.http.BytesCall(ctx, r.hub, r.token, "PUT", fmt.Sprintf("/api/artifacts/%s/draft/%s/blob/%s", slug, draft, id), "application/octet-stream", f.bytes, 1<<20); bErr != nil {
+			return nil, bErr
+		}
+	}
+	for _, w := range jsonStrList(started["warnings"]) {
+		writeFmt(r.stderr, "note: %s\n", w)
+	}
+	return r.http.AdminCall(ctx, r.hub, r.token, "POST", fmt.Sprintf("/api/artifacts/%s/draft/%s/finish", slug, draft), nil)
+}
+
+func singleArtifactFile(src, ext string) (localArtifactFile, error) {
+	data, err := safefs.ReadBoundedRegular(src, int64(artifacts.MaxFileBytes))
+	if err != nil {
+		return localArtifactFile{}, fmt.Errorf("%s: %w", src, err)
+	}
+	name := filepath.Base(src)
+	switch ext {
+	case "html", "htm":
+		name = "index.html"
+	case "md", "markdown":
+		name = "index.md"
+	}
+	return localArtifactFile{path: name, bytes: data}, nil
+}
+
+func walkArtifactDir(root string, stderr io.Writer) ([]localArtifactFile, error) {
+	var out []localArtifactFile
+	stack := []string{root}
+	var total uint64
+	for len(stack) > 0 {
+		dir := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", dir, err)
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if name == ".git" || name == ".DS_Store" || name == "__MACOSX" {
+				continue
+			}
+			full := filepath.Join(dir, name)
+			info, lerr := os.Lstat(full)
+			if lerr != nil {
+				return nil, lerr
+			}
+			rel, rErr := filepath.Rel(root, full)
+			if rErr != nil {
+				return nil, rErr
+			}
+			rel = filepath.ToSlash(rel)
+			switch {
+			case info.Mode()&os.ModeSymlink != 0:
+				writeFmt(stderr, "note: left out %s (a link)\n", rel)
+			case info.IsDir():
+				stack = append(stack, full)
+			case info.Mode().IsRegular():
+				total += uint64(info.Size()) //nolint:gosec // non-negative file size
+				if total > artifacts.MaxVersionBytes {
+					return nil, fmt.Errorf("%s holds more than %s, the most one version holds", root, formatArtifactSize(artifacts.MaxVersionBytes))
+				}
+				data, rdErr := safefs.ReadBoundedRegular(full, int64(artifacts.MaxFileBytes))
+				if rdErr != nil {
+					return nil, fmt.Errorf("%s: %w", full, rdErr)
+				}
+				out = append(out, localArtifactFile{path: rel, bytes: data})
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b localArtifactFile) int {
+		return strings.Compare(a.path, b.path)
+	})
+	return out, nil
+}
+
+func formatArtifactSize(n uint64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MiB", float64(n)/float64(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(n)/1024.0)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func jsonStrList(raw any) []string {
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	for _, it := range arr {
+		if s, okS := it.(string); okS {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func (r *adminRunner) runBoard(ctx context.Context, a parsedAdminArgs, verb string) error {
 	switch verb {
 	case "", "status":
@@ -1153,25 +1704,92 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 		return nil
 	case "discover":
 		var blocked []string
-		if cfg, err := LoadConfig(paths.Config); err == nil {
+		var hardHosts []string
+		cfg, cfgErr := LoadConfig(paths.Config)
+		var policy *cookies.PolicyAnswer
+		if cfgErr == nil {
 			if host, ok := cookies.HubHost(cfg.Hub); ok {
 				blocked = append(blocked, host)
+				hardHosts = append(hardHosts, host)
+			}
+			if ans, _, pErr := NewCookieTransport().FetchPolicy(ctx, cfg.Hub, cfg.Token.Expose(), nil); pErr == nil && ans != nil {
+				policy = ans
+				for _, h := range ans.HardBlockHosts {
+					blocked = append(blocked, h)
+					hardHosts = append(hardHosts, h)
+				}
+				for _, rule := range ans.Policy.Rules {
+					if rule.Verdict == cookies.VerdictRevoke {
+						blocked = append(blocked, rule.Pattern)
+					}
+				}
 			}
 		}
+		slices.Sort(blocked)
+		blocked = slices.Compact(blocked)
+		slices.Sort(hardHosts)
+		hardHosts = slices.Compact(hardHosts)
+
 		osKind := cookies.OSLinux
 		if runtime.GOOS == "darwin" {
 			osKind = cookies.OSMacOS
 		}
 		found := cookies.DiscoverDomains(paths.Home, osKind, blocked)
+		type discoverRow struct {
+			Domain      string   `json:"domain"`
+			Browsers    []string `json:"browsers"`
+			InAllowlist *bool    `json:"in_allowlist"`
+		}
+		rows := make([]discoverRow, 0, len(found))
+		for _, d := range found {
+			bs := make([]string, 0, len(d.Browsers))
+			for _, b := range d.Browsers {
+				bs = append(bs, b.Slug())
+			}
+			var inAllow *bool
+			if policy != nil {
+				v := policy.Policy.DomainStatus(d.Domain, hardHosts) == cookies.StatusKept
+				inAllow = &v
+			}
+			rows = append(rows, discoverRow{
+				Domain:      d.Domain,
+				Browsers:    bs,
+				InAllowlist: inAllow,
+			})
+		}
 		if slices.Contains(args[1:], "--json") {
-			return writePrettyJSON(stdout, found)
+			return writePrettyJSON(stdout, struct {
+				HubChecked     bool          `json:"hub_checked"`
+				ZeroDecryption bool          `json:"zero_decryption"`
+				Domains        []discoverRow `json:"domains"`
+			}{
+				HubChecked:     policy != nil,
+				ZeroDecryption: true,
+				Domains:        rows,
+			})
 		}
 		if len(found) == 0 {
-			writeLine(stdout, "No browser cookie domains discovered.")
+			writeLine(stdout, "No non-sensitive browser cookie domains found (read-only, zero decryption).")
 			return nil
 		}
-		for _, d := range found {
-			writeFmt(stdout, "%s  (%v)\n", d.Domain, d.Browsers)
+		noun := "domains"
+		if len(found) == 1 {
+			noun = "domain"
+		}
+		writeFmt(stdout, "Discovered %d site %s in local browsers (read-only, zero decryption):\n", len(found), noun)
+		for i, d := range found {
+			names := make([]string, 0, len(d.Browsers))
+			for _, b := range d.Browsers {
+				names = append(names, b.DisplayName())
+			}
+			suffix := ""
+			if rows[i].InAllowlist != nil && *rows[i].InAllowlist {
+				suffix = "  [in allowlist]"
+			}
+			writeFmt(stdout, "  %s  (%s)%s\n", d.Domain, strings.Join(names, ", "), suffix)
+		}
+		if cfgErr == nil {
+			writeFmt(stdout, "Add sites to your allowlist on %s/cookies.\n", strings.TrimRight(cfg.Hub, "/"))
 		}
 		return nil
 	case "enable":

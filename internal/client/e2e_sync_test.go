@@ -495,3 +495,124 @@ func TestSecurityInvariantsSecretsRedirectsScopeAndConfigComments(t *testing.T) 
 		t.Fatal("expected non-loopback http:// to be rejected")
 	}
 }
+
+func TestRunIdempotencySecondPassIsSilentNoOp(t *testing.T) {
+	home := t.TempDir()
+	knowledge := filepath.Join(home, "src-knowledge")
+	publicSkills := filepath.Join(home, "src-public")
+
+	mustWrite := func(path, content string, mode os.FileMode) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite(filepath.Join(knowledge, "AGENTS.md"), "# Global rules\n", 0o644)
+	mustWrite(filepath.Join(knowledge, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy helper\n---\nDeploy.\n", 0o644)
+	mustWrite(filepath.Join(publicSkills, "review", "SKILL.md"), "---\nname: review\ndescription: Review helper\n---\nReview.\n", 0o644)
+	mustWrite(filepath.Join(knowledge, "hooks", "no-rm", "hook.toml"), "description = \"Block rm\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash\"\nrun = \"check.sh\"\ntimeout = 10\nenabled = true\n", 0o644)
+	mustWrite(filepath.Join(knowledge, "hooks", "no-rm", "check.sh"), "#!/bin/sh\nexit 0\n", 0o755)
+	// Non-executable hook must be skipped.
+	mustWrite(filepath.Join(knowledge, "hooks", "loose", "hook.toml"), "description = \"Not exec\"\nevent = \"pre-tool-use\"\nrun = \"check.sh\"\nenabled = true\n", 0o644)
+	mustWrite(filepath.Join(knowledge, "hooks", "loose", "check.sh"), "#!/bin/sh\nexit 0\n", 0o644)
+	// Sneaky skill with plugin manifest must be skipped.
+	mustWrite(filepath.Join(knowledge, "skills", "sneaky", "SKILL.md"), "---\nname: sneaky\ndescription: Sneaky\n---\n", 0o644)
+	mustWrite(filepath.Join(knowledge, "skills", "sneaky", ".claude-plugin", "plugin.json"), `{"name":"sneaky"}`, 0o644)
+	mustWrite(filepath.Join(knowledge, "skills", "sneaky", ".mcp.json"), `{"mcpServers":{}}`, 0o644)
+
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".grok"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	desired := ReadDesired(knowledge, publicSkills)
+	hasProblem := func(substr string) bool {
+		for _, p := range desired.Problems {
+			if strings.Contains(p, substr) {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasProblem("skill sneaky skipped: it holds") {
+		t.Fatalf("expected sneaky skill to be skipped, problems=%v", desired.Problems)
+	}
+	if !hasProblem("hook loose skipped: its script check.sh isn't executable") {
+		t.Fatalf("expected non-exec hook to be skipped, problems=%v", desired.Problems)
+	}
+	if desired.HasClaudeAgentsMD {
+		t.Fatal("expected HasClaudeAgentsMD=false when mixtape/settings.toml does not set it")
+	}
+	foundReview := false
+	for _, sk := range desired.Skills {
+		if sk.Name == "review" && sk.SourceDir == filepath.Join(publicSkills, "review") {
+			foundReview = true
+		}
+	}
+	if !foundReview {
+		t.Fatalf("expected public skill review at %s, got skills=%+v", filepath.Join(publicSkills, "review"), desired.Skills)
+	}
+
+	paths := NewPaths(home)
+	managedRoots := []string{knowledge, publicSkills, paths.BuiltinSkills, paths.BuiltinT3Themes}
+	stateDir := filepath.Dir(paths.State)
+
+	// First plan & apply.
+	plan1 := PlanMachine(home, desired, managedRoots, nil, stateDir)
+	if len(plan1.Actions) == 0 {
+		t.Fatal("expected first plan to have actions")
+	}
+	res1 := ApplyPlan(plan1, NewKeeper(paths.Replaced, home, 1000))
+	if res1.Failed || len(res1.Problems) > 0 {
+		t.Fatalf("first ApplyPlan failed: failed=%v problems=%v", res1.Failed, res1.Problems)
+	}
+	// Verify public skill link was created for Codex (~/.agents/skills/review).
+	if target, err := os.Readlink(filepath.Join(home, ".agents", "skills", "review")); err != nil || target != filepath.Join(publicSkills, "review") {
+		t.Fatalf("expected ~/.agents/skills/review -> %s, got %q err=%v", filepath.Join(publicSkills, "review"), target, err)
+	}
+
+	// Second plan MUST be strictly a silent no-op (zero actions, zero problems).
+	plan2 := PlanMachine(home, desired, managedRoots, nil, stateDir)
+	if len(plan2.Actions) != 0 {
+		descs := make([]string, len(plan2.Actions))
+		for i, a := range plan2.Actions {
+			descs[i] = a.Description
+		}
+		t.Fatalf("expected second plan to be a silent no-op, got %d actions: %v", len(plan2.Actions), descs)
+	}
+	if len(plan2.Conflicts) != 0 {
+		t.Fatalf("expected zero conflicts on second plan, got %v", plan2.Conflicts)
+	}
+}
+
+func TestGatewayTokenStoredUnderStateDir(t *testing.T) {
+	home := t.TempDir()
+	tok := NewSecretString("atg_" + strings.Repeat("a", 64))
+	if err := StoreGatewayToken(home, tok); err != nil {
+		t.Fatalf("StoreGatewayToken: %v", err)
+	}
+	if !GatewayPresent(home) {
+		t.Fatal("expected GatewayPresent=true")
+	}
+	tokenFile := filepath.Join(home, ".local", "state", "mixtape-client", "gateway", "token")
+	info, err := os.Stat(tokenFile)
+	if err != nil {
+		t.Fatalf("stat %s: %v", tokenFile, err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 on gateway token, got %o", info.Mode().Perm())
+	}
+	got, err := ReadGatewayToken(home)
+	if err != nil || got.Expose() != tok.Expose() {
+		t.Fatalf("ReadGatewayToken mismatch: err=%v", err)
+	}
+}

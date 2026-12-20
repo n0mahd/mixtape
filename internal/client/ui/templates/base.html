@@ -19,9 +19,12 @@
       {{if .Page.Hub}}<div>Hub: {{.Page.Hub}}</div>{{end}}
     </div>
   </aside>
-  <main class="main">
-    {{if .Page.Back}}<p><a href="{{.Page.Back}}">← Back</a></p>{{end}}
-    <h1>{{.Page.Title}}</h1>
+  <main class="main" id="main">
+    <header class="masthead">
+      <div class="running"><span>{{.Page.Folio}}</span>{{if .Page.Totals}}<span>{{.Page.Totals}}</span>{{end}}</div>
+      {{if .Page.Back}}<p><a href="{{.Page.Back}}">← Back</a></p>{{end}}
+      <h1>{{.Page.Title}}</h1>
+    </header>
     {{if .Page.Notice}}<div class="notice">{{.Page.Notice}}</div>{{end}}
     {{block "content" .}}{{end}}
   </main>

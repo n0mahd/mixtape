@@ -3,12 +3,14 @@ package client
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/n0mahd/mixtape/internal/client/ui"
+	"github.com/n0mahd/mixtape/internal/harness"
 )
 
 type localUIBackend struct {
@@ -39,8 +41,21 @@ func (b *localUIBackend) MachineView(ctx context.Context) ui.MachineView {
 	if st.HubURL != nil {
 		mv.Hub = *st.HubURL
 	}
-	if last, err := LoadLastUpdate(b.paths.LastUpdate); err == nil && len(last.Summary) > 0 {
-		mv.LastSummary = strings.Join(last.Summary, " ")
+	if st.AppliedUpdate != nil {
+		mv.Applied = fmt.Sprintf("This machine has update %d.", *st.AppliedUpdate)
+	} else {
+		mv.Applied = "This machine hasn't applied an update yet."
+	}
+	if last, err := LoadLastUpdate(b.paths.LastUpdate); err == nil {
+		if len(last.Summary) > 0 {
+			mv.LastSummary = strings.Join(last.Summary, " ")
+		}
+		mv.Last = &ui.LastUpdateView{
+			Title:    fmt.Sprintf("Update %d · %s", last.Number, formatRelativeTime(last.At, NowSecs())),
+			Summary:  slices.Clone(last.Summary),
+			Lines:    slices.Clone(last.Lines),
+			Problems: slices.Clone(last.Problems),
+		}
 	}
 
 	managed := []string{b.paths.Sources, b.paths.BuiltinSkills, b.paths.BuiltinT3Themes}
@@ -48,23 +63,34 @@ func (b *localUIBackend) MachineView(ctx context.Context) ui.MachineView {
 		managed = append(managed, cfg.AdoptRoots(b.paths.Home)...)
 	}
 
+	layouts := harness.Layouts()
 	reports := BuildHarnessReports(b.paths.Home, b.paths.Sources, managed, MCPNotes{})
-	for _, r := range reports {
-		if !r.Present {
+	for i, r := range reports {
+		if !r.Present || r.Kind.IsHost() {
 			continue
 		}
 		var flags []string
-		if r.Broken > 0 {
-			flags = append(flags, fmt.Sprintf("%d broken", r.Broken))
-		}
 		if r.SkillsOutside > 0 {
-			flags = append(flags, fmt.Sprintf("%d outside", r.SkillsOutside))
+			flags = append(flags, fmt.Sprintf("%d outside Mixtape", r.SkillsOutside))
+		}
+		if r.Broken > 0 {
+			flags = append(flags, pluralWord(int(r.Broken), "broken link", "broken links"))
+		}
+		var dirs []string
+		if i < len(layouts) {
+			for _, rel := range layouts[i].SkillDirs {
+				abs := filepath.Join(b.paths.Home, filepath.FromSlash(rel))
+				if _, stErr := os.Stat(abs); stErr == nil {
+					dirs = append(dirs, DisplayPath(b.paths.Home, abs))
+				}
+			}
 		}
 		mv.Agents = append(mv.Agents, ui.AgentRow{
 			Name:         r.Kind.DisplayName(),
-			Skills:       fmt.Sprintf("%d from Mixtape", r.SkillsFromMixtape),
+			Skills:       pluralWord(int(r.SkillsFromMixtape), "skill from Mixtape", "skills from Mixtape"),
 			Flag:         strings.Join(flags, ", "),
-			Instructions: r.Instructions,
+			Instructions: formatInstructionStatus(r.Instructions),
+			Dirs:         dirs,
 		})
 	}
 
@@ -74,32 +100,139 @@ func (b *localUIBackend) MachineView(ctx context.Context) ui.MachineView {
 			blocked = *sk.Blocked
 		}
 		mv.Found = append(mv.Found, ui.FoundRow{
-			Kind:    "skill",
+			Kind:    "Skill",
 			Name:    sk.Name,
 			Detail:  sk.Path,
 			Key:     sk.Key,
 			Blocked: blocked,
 		})
 	}
+	mv.Totals = fmt.Sprintf("%s · %d outside Mixtape", pluralWord(len(mv.Agents), "agent", "agents"), len(mv.Found))
 	return mv
 }
 
-func (b *localUIBackend) NextPreview(ctx context.Context) ([]string, string) {
+func pluralWord(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
+}
+
+func formatInstructionStatus(status string) string {
+	switch status {
+	case "linked":
+		return "Global instructions linked"
+	case "imports":
+		return "Global instructions imported"
+	case "separate":
+		return "Its own instructions file"
+	default:
+		return "No global instructions"
+	}
+}
+
+func formatRelativeTime(at, now uint64) string {
+	if now <= at || now-at < 60 {
+		return "just now"
+	}
+	mins := (now - at) / 60
+	if mins == 1 {
+		return "1 minute ago"
+	}
+	if mins < 60 {
+		return fmt.Sprintf("%d minutes ago", mins)
+	}
+	hours := mins / 60
+	if hours == 1 {
+		return "1 hour ago"
+	}
+	if hours < 24 {
+		return fmt.Sprintf("%d hours ago", hours)
+	}
+	days := hours / 24
+	if days == 1 {
+		return "1 day ago"
+	}
+	return fmt.Sprintf("%d days ago", days)
+}
+
+func (b *localUIBackend) NextPreview(ctx context.Context) ui.NextView {
 	cfg, err := LoadConfig(b.paths.Config)
 	if err != nil {
-		return nil, err.Error()
+		return ui.NextView{Title: "This login isn't paired with a hub."}
 	}
 	st, err := LoadState(b.paths.State)
 	if err != nil {
-		return nil, err.Error()
+		return ui.NextView{Title: "This login isn't paired with a hub."}
 	}
 	fetched, _ := fetchRelease(ctx, b.http, cfg, st)
+	if fetched.Kind == FetchedRelease && fetched.Release != nil && (st.LastApplied == nil || *st.LastApplied != fetched.Release.Number) {
+		checked, chkErr := CheckReleaseAt(*fetched.Release, st, cfg.Hub, NowSecs())
+		if chkErr != nil {
+			return ui.NextView{
+				Title:    fmt.Sprintf("The hub's update %d is refused here.", fetched.Release.Number),
+				Problems: []string{sentenceCase(chkErr.Error())},
+			}
+		}
+		prev, pErr := PreviewManifest(ctx, b.paths, cfg, checked.Release.Manifest(), b.http)
+		if pErr != nil {
+			return ui.NextView{
+				Title:    fmt.Sprintf("The hub has update %d, but it can't be shown yet.", fetched.Release.Number),
+				Problems: []string{sentenceCase(pErr.Error())},
+			}
+		}
+		lines := make([]string, 0, 1+len(prev.Lines))
+		lines = append(lines, "mxtp applies it within a minute.")
+		lines = append(lines, prev.Lines...)
+		probs := make([]string, 0, len(prev.Problems))
+		for _, p := range prev.Problems {
+			probs = append(probs, sentenceCase(p))
+		}
+		return ui.NextView{
+			Title:    prev.Headline,
+			Lines:    lines,
+			Problems: probs,
+		}
+	}
+
+	reachable := fetched.Kind == FetchedRelease || fetched.Kind == FetchedNothing
+	var number *uint64
+	if fetched.Kind == FetchedRelease && fetched.Release != nil {
+		n := fetched.Release.Number
+		number = &n
+	}
 	trees := &HubTrees{Hub: cfg.Hub, Token: cfg.Token, HTTP: b.http}
 	pass := RunPass(ctx, b.paths, cfg, st, fetched, trees, true, SystemClock())
-	if len(pass.Problems) > 0 {
-		return pass.Lines, strings.Join(pass.Problems, "; ")
+
+	var title string
+	switch {
+	case number != nil:
+		title = fmt.Sprintf("This machine has the hub's latest, update %d.", *number)
+	case reachable:
+		title = "The hub has no update yet."
+	default:
+		title = "The hub can't be reached right now."
 	}
-	return pass.Lines, ""
+	var lines []string
+	for _, l := range pass.Lines {
+		if l == "Nothing to change." {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(l, "would "); ok {
+			lines = append(lines, sentenceCase(rest))
+		} else {
+			lines = append(lines, l)
+		}
+	}
+	probs := make([]string, 0, len(pass.Problems))
+	for _, p := range pass.Problems {
+		probs = append(probs, sentenceCase(p))
+	}
+	return ui.NextView{
+		Title:    title,
+		Lines:    lines,
+		Problems: probs,
+	}
 }
 
 func (b *localUIBackend) BringOutside(ctx context.Context, key string) (string, error) {

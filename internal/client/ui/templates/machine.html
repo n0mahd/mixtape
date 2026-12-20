@@ -1,59 +1,96 @@
 {{define "content"}}
-<div class="card">
-  <div class="row">
-    <div><strong>Status</strong></div>
-    <div>{{.Headline}}</div>
-  </div>
-  {{if .LastSummary}}
-  <div class="row">
-    <div class="muted">{{.LastSummary}}</div>
-  </div>
-  {{end}}
-</div>
-
-<h2>Agents on this machine</h2>
-<div class="card">
+<div class="sections">
+<section class="section" id="agents">
+  <div class="section-head"><h2>Agents here</h2><span class="count">{{len .Agents}}</span></div>
   {{if .Agents}}
+  <ul class="rows">
     {{range .Agents}}
-    <div class="row">
-      <div>
-        <strong>{{.Name}}</strong>
-        <div class="muted">{{.Skills}} · Instructions: {{.Instructions}}</div>
-      </div>
-      {{if .Flag}}<div class="flag">{{.Flag}}</div>{{end}}
-    </div>
+    <li>
+      <details class="row">
+        <summary>
+          <span class="row-name agent-name">{{.Name}}</span>
+          <span class="cell">{{.Skills}}{{if .Flag}} · <span class="flag">{{.Flag}}</span>{{end}}</span>
+          <span class="cell muted">{{.Instructions}}</span>
+        </summary>
+        <div class="drawer">
+          {{if .Dirs}}
+          <ul class="list-plain mono muted">{{range .Dirs}}<li>{{.}}</li>{{end}}</ul>
+          {{else}}
+          <p class="muted">It has no skills folder yet.</p>
+          {{end}}
+        </div>
+      </details>
+    </li>
     {{end}}
+  </ul>
   {{else}}
-    <p class="muted">No supported agents detected on this machine yet.</p>
+  <p class="muted">No agents are set up for this login yet. mxtp links them on its next run after you install one.</p>
   {{end}}
-</div>
+</section>
 
-<h2>Outside Mixtape</h2>
-<div class="card">
+<section class="section" id="outside">
+  <div class="section-head"><h2>Found here, not in Mixtape</h2><span class="count">{{len .Found}}</span></div>
   {{if .Found}}
+  <ul class="rows">
     {{range .Found}}
-    <div class="row">
-      <div>
-        <strong>{{.Name}}</strong> <span class="muted">({{.Kind}})</span>
-        <div class="muted">{{.Detail}}</div>
-        {{if .Blocked}}<div class="flag">{{.Blocked}}</div>{{end}}
-      </div>
-      {{if not .Blocked}}
-      <form method="post" action="{{$.Page.Base}}bring">
-        <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
-        <input type="hidden" name="key" value="{{.Key}}">
-        <button type="submit">Bring into Mixtape</button>
-      </form>
+    <li>
+      <details class="row">
+        <summary>
+          <span class="row-main"><span class="row-name">{{.Name}}</span></span>
+          <span class="row-kind muted">{{.Kind}}</span>
+        </summary>
+        <div class="drawer">
+          <p class="mono muted">{{.Detail}}</p>
+          <div class="drawer-foot">
+            {{if .Blocked}}<span class="muted">{{.Blocked}}</span>{{else}}
+            <form method="post" action="{{$.Page.Base}}bring" class="inline-form">
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="key" value="{{.Key}}">
+              <button type="submit" aria-label="Import {{.Name}}">Import</button>
+            </form>
+            {{end}}
+          </div>
+        </div>
+      </details>
+    </li>
+    {{end}}
+  </ul>
+  {{else}}
+  <p class="muted">Nothing. Everything your agents use here comes from Mixtape.</p>
+  {{end}}
+</section>
+
+<section class="section" id="last">
+  <div class="section-head"><h2>Last update</h2></div>
+  {{if .Last}}
+  <details class="row">
+    <summary>
+      <span class="row-main"><span class="row-name">{{.Last.Title}}</span></span>
+      {{if .Last.Problems}}<span class="flag">{{len .Last.Problems}} left alone</span>{{end}}
+    </summary>
+    <div class="drawer">
+      {{range .Last.Summary}}<p>{{.}}</p>{{end}}
+      {{if .Last.Lines}}
+      <details class="others">
+        <summary>Every change · {{len .Last.Lines}}</summary>
+        <ul class="list-plain mono muted">{{range .Last.Lines}}<li>{{.}}</li>{{end}}</ul>
+      </details>
+      {{end}}
+      {{if .Last.Problems}}
+      <ul class="list-plain flag">{{range .Last.Problems}}<li>{{.}}</li>{{end}}</ul>
       {{end}}
     </div>
-    {{end}}
+  </details>
   {{else}}
-    <p class="muted">Everything on this machine is in sync with Mixtape.</p>
+  <p class="muted">{{if .Applied}}{{.Applied}} {{end}}What the next change does will show here.</p>
   {{end}}
-</div>
+</section>
 
-<h2>Next update</h2>
-<div class="card" data-load="{{.Page.Base}}next">
-  <p class="muted">Checking the hub for pending changes…</p>
+<section class="section" id="next">
+  <div class="section-head"><h2>Next update</h2></div>
+  <div data-load="{{.Page.Base}}next">
+    <p class="muted">{{if .Applied}}{{.Applied}} {{end}}Asking the hub what comes next…</p>
+  </div>
+</section>
 </div>
 {{end}}
