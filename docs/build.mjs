@@ -819,37 +819,44 @@ function verifyLinks(pages, generatedFiles) {
 function verifyCodeParity(pages) {
   const errors = [];
 
-  // 1. Every MCP tool in tools.json, artifact_tools.json, and subagent_tools.json must be documented in mcp-tools.md
-  const toolFiles = ["tools.json", "artifact_tools.json", "subagent_tools.json"];
+  // 1. Every MCP tool declared in internal/hubapi/core_mcp_schema.go (base, artifacts, subagents)
+  //    must be documented in mcp-tools.md.
+  const mcpSchemaPath = path.join(REPO_ROOT, "internal/hubapi/core_mcp_schema.go");
   const mcpPage = pages.find((p) => p.slug === "mcp-tools");
   if (!mcpPage) {
     errors.push("Missing docs/content/mcp-tools.md");
+  } else if (!fs.existsSync(mcpSchemaPath)) {
+    errors.push("internal/hubapi/core_mcp_schema.go is missing (update docs/build.mjs)");
   } else {
-    for (const file of toolFiles) {
-      const toolsJsonPath = path.join(REPO_ROOT, "crates/mixtape-web/src/core_mcp", file);
-      if (!fs.existsSync(toolsJsonPath)) {
-        errors.push(`crates/mixtape-web/src/core_mcp/${file} is missing (update docs/build.mjs)`);
-        continue;
-      }
-      const tools = JSON.parse(fs.readFileSync(toolsJsonPath, "utf8"));
-      for (const tool of tools) {
-        if (!mcpPage.body.includes(`\`${tool.name}\``)) {
-          errors.push(`docs/content/mcp-tools.md is missing MCP tool \`${tool.name}\` from ${file}`);
-        }
+    const src = fs.readFileSync(mcpSchemaPath, "utf8");
+    const tools = [...src.matchAll(/^\s*Name:\s*"([a-z0-9_]+)",/gm)].map((m) => m[1]);
+    if (tools.length === 0) {
+      errors.push("internal/hubapi/core_mcp_schema.go yielded 0 MCP tools (check parser in docs/build.mjs)");
+    }
+    for (const toolName of tools) {
+      if (!mcpPage.body.includes(`\`${toolName}\``)) {
+        errors.push(`docs/content/mcp-tools.md is missing MCP tool \`${toolName}\` from internal/hubapi/core_mcp_schema.go`);
       }
     }
   }
 
-  // 2. Every CLI noun in crates/mixtape-client/src/cli/mod.rs must be documented in cli.md
-  const cliModPath = path.join(REPO_ROOT, "crates/mixtape-client/src/cli/mod.rs");
+  // 2. Every CLI noun in internal/client/admin.go (AdminNouns) must be documented in cli.md.
+  const cliAdminPath = path.join(REPO_ROOT, "internal/client/admin.go");
   const cliPage = pages.find((p) => p.slug === "cli");
   if (!cliPage) {
     errors.push("Missing docs/content/cli.md");
-  } else if (fs.existsSync(cliModPath)) {
-    const src = fs.readFileSync(cliModPath, "utf8");
-    const nounsMatch = src.match(/pub const NOUNS:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/);
-    if (nounsMatch) {
+  } else if (!fs.existsSync(cliAdminPath)) {
+    errors.push("internal/client/admin.go is missing (update docs/build.mjs)");
+  } else {
+    const src = fs.readFileSync(cliAdminPath, "utf8");
+    const nounsMatch = src.match(/var\s+AdminNouns\s*=\s*\[\]string\{([\s\S]*?)\}/);
+    if (!nounsMatch) {
+      errors.push("internal/client/admin.go is missing AdminNouns slice (check parser in docs/build.mjs)");
+    } else {
       const nouns = [...nounsMatch[1].matchAll(/"([a-z-]+)"/g)].map((m) => m[1]);
+      if (nouns.length === 0) {
+        errors.push("internal/client/admin.go AdminNouns yielded 0 nouns");
+      }
       for (const noun of nouns) {
         if (!cliPage.body.includes(`mxtp ${noun}`)) {
           errors.push(`docs/content/cli.md is missing CLI command group \`mxtp ${noun}\``);

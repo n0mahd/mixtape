@@ -813,32 +813,54 @@ func TestAPIGateRoutesAndPreviewGrants(t *testing.T) {
 	}
 }
 
-func TestEmbeddedAssetByteParityWithRust(t *testing.T) {
-	pairs := [][2]string{
-		{"overlay-core.js", "../../crates/mixtape-client/assets/overlay-core.js"},
-		{"t3-overlay/overlay.js", "../../crates/mixtape-client/assets/t3-overlay/overlay.js"},
-		{"t3-overlay/alfa-slab-one.woff2", "../../crates/mixtape-client/assets/t3-overlay/alfa-slab-one.woff2"},
-		{"t3-themes/mixtape.json", "../../crates/mixtape-client/assets/t3-themes/mixtape.json"},
-		{"herdr-themes/mixtape-light.json", "../../crates/mixtape-client/assets/herdr-themes/mixtape-light.json"},
-		{"herdr-themes/mixtape-dark.json", "../../crates/mixtape-client/assets/herdr-themes/mixtape-dark.json"},
-		{"herdr-overlay/mod.json", "../../crates/mixtape-client/assets/herdr-overlay/mod.json"},
-		{"herdr-overlay/main.js", "../../crates/mixtape-client/assets/herdr-overlay/main.js"},
-		{"herdr-look/layouts/mixtape.json", "../../crates/mixtape-client/assets/herdr-look/layouts/mixtape.json"},
+func TestEmbeddedAssetsIntegrity(t *testing.T) {
+	expected := []string{
+		"overlay-core.js",
+		"t3-overlay/overlay.js",
+		"t3-overlay/alfa-slab-one.woff2",
+		"t3-themes/mixtape.json",
+		"herdr-themes/mixtape-light.json",
+		"herdr-themes/mixtape-dark.json",
+		"herdr-overlay/mod.json",
+		"herdr-overlay/main.js",
+		"herdr-look/layouts/mixtape.json",
+		"herdr-look/mods/mixtape/kit.js",
+		"herdr-look/mods/mixtape/main.js",
+		"herdr-look/mods/mixtape/mark.svg",
+		"herdr-look/mods/mixtape/mod.json",
+		"herdr-look/mods/mixtape/pane.js",
+		"herdr-look/mods/mixtape/preview.svg",
+		"herdr-look/mods/mixtape/side.js",
+		"herdr-look/mods/mixtape/sidebar.js",
+		"herdr-look/mods/mixtape/tabs.js",
 	}
-	for _, p := range pairs {
-		goPath := filepath.Join("assets", filepath.FromSlash(p[0]))
-		//nolint:gosec // G304: test reads static relative asset paths for byte-parity verification.
+	for _, rel := range expected {
+		goPath := filepath.Join("assets", filepath.FromSlash(rel))
+		//nolint:gosec // G304: test reads checked-in relative asset paths for integrity verification.
 		goBytes, err := os.ReadFile(goPath)
 		if err != nil {
 			t.Fatalf("read Go asset %s: %v", goPath, err)
 		}
-		//nolint:gosec // G304: test reads static relative Rust asset path for byte-parity verification.
-		rustBytes, err := os.ReadFile(p[1])
-		if err != nil {
-			t.Fatalf("read Rust asset %s: %v", p[1], err)
+		if len(goBytes) == 0 {
+			t.Fatalf("asset %s is empty", rel)
 		}
-		if !bytes.Equal(goBytes, rustBytes) {
-			t.Fatalf("asset byte mismatch for %s (go=%d rust=%d)", p[0], len(goBytes), len(rustBytes))
+		switch filepath.Ext(rel) {
+		case ".woff2":
+			if !bytes.HasPrefix(goBytes, []byte("wOF2")) {
+				t.Fatalf("font %s missing wOF2 header", rel)
+			}
+		case ".json":
+			if !json.Valid(goBytes) {
+				t.Fatalf("json asset %s is not valid JSON", rel)
+			}
+		case ".js":
+			if !utf8.Valid(goBytes) {
+				t.Fatalf("js asset %s is not valid UTF-8", rel)
+			}
+		case ".svg":
+			if !strings.Contains(string(goBytes), "<svg") {
+				t.Fatalf("svg asset %s missing <svg", rel)
+			}
 		}
 	}
 

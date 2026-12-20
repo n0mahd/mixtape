@@ -154,7 +154,7 @@ without the file's text.
 ## Gaps
 - Library browser journeys cover new, delete, confirm, bulk (off/on, move, delete) and
   the file viewer. Not driven in a browser (HTTP tests in
-  `crates/mixtape-web/tests/suite/library.rs` only): moves Project → Global or to the public repo,
+  `internal/web/skills_handlers.go` only): moves Project → Global or to the public repo,
   carrying a `skills` CLI record between locks, the Conflict mark, groups other than
   From owner/repo (`updates.md`), and Copy path. Needs attention is driven only for a
   skill machines skip (`security/paths.spec.mjs`). Switches and "Use in…" are in
@@ -165,7 +165,7 @@ without the file's text.
 ## Gotchas
 - One world per worker, shared by every spec file on it: assert membership, not totals
   that other files may change, and undo hand edits (`git checkout`).
-- The hub uses a sliced 3 s stale-while-revalidate snapshot cache plus a 2 s filesystem watcher (`WATCH_EVERY` in `crates/mixtape-web/src/snapshot.rs`); after an out-of-band hand edit on disk, poll (`expect.poll(...)`) rather than asserting immediately. The editor itself reads the file fresh.
+- The hub uses a sliced 3 s stale-while-revalidate snapshot cache plus a 2 s filesystem watcher (`WATCH_EVERY` in `internal/hubapi/snapshot.go`); after an out-of-band hand edit on disk, poll (`expect.poll(...)`) rather than asserting immediately. The editor itself reads the file fresh.
 - A refused save answers 409, which Chrome logs as a console error: use
   `allowConsole(owner, /409/)`. With the page script it answers JSON `{error}` and the
   reason shows in place (posted once); a plain form post gets the HTML page.

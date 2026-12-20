@@ -60,7 +60,7 @@ place, the all-agents switch included; only the Skills page's bulk Turn off of s
 skills asks first.
 
 Agents with a setting (`mixtape_harness::switches`; formats and sources in
-`crates/mixtape-harness/HARNESSES.md`): Claude Code `skillOverrides` (`~/.claude/settings.json`;
+`internal/harness/HARNESSES.md`): Claude Code `skillOverrides` (`~/.claude/settings.json`;
 in a repo `.claude/settings.local.json`), Codex `[[skills.config]]` in `~/.codex/config.toml`
 for home and project skills alike (keyed by the skill's path), OpenCode `permission.skill`
 in the home `opencode.jsonc`, else `opencode.json` (`.jsonc` is edited when both exist and
@@ -259,8 +259,8 @@ in byte for byte, an identical one needs nothing (mxtp swaps it for Mixtape's li
 the next update), a different one is compared first and the owner keeps Mixtape's or takes
 this machine's, and Leave it outside records `subagent:~/.claude/agents/<file>` in
 `[keep]`. A file is offered only when its frontmatter would pass the hub's check (name
-equals the file's name, a description). Code: `crates/mixtape-web/src/subagent_ops.rs` (the
-changes) and `crates/mixtape-web/src/subagent_pages.rs` (the pages).
+equals the file's name, a description). Code: `internal/store/` and `internal/web/` (the
+changes and pages).
 
 ### Tidy up
 

@@ -8,7 +8,7 @@ issue for it. You'll get a reply there, and a fix and an advisory once it's unde
 
 ## In scope
 
-- The hub (`mixtape-hub`, `mixtape-web`): getting in without an allowed Tailscale login,
+- The hub (`mxtp hub`, `internal/web/`, `internal/hubapi/`): getting in without an allowed Tailscale login,
   making changes without a passkey, cross-site requests, unsafe rendering.
 - Updates and mxtp: getting a machine to apply something you didn't sign, replaying an
   old update, mxtp writing outside the entries it manages or running what it receives.

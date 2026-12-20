@@ -73,7 +73,7 @@ CLI tokens: left side banner → **Settings** → **CLI tokens**.
   never turn a Machines card red (notes and skill conflicts route to Home's To review / their
   own tabs; decision 0089; unit test
   `machines_page_shows_only_machine_faults_never_imports_or_skipped_hooks` in
-  `crates/mixtape-web/src/views/tests/machines.rs`).
+  `internal/web/`).
 - `e2e/journeys/distribute/machines.spec.mjs`: `The open Machines page picks up a newly paired machine without a reload` · Add a machine shows Desktop / iPhone QR / `details.pair-terminal` and sibling `details.other-ways` (SSH & `mxtp machines add`, no form) · Removing a machine asks first, then forgets it · Unpair a client: its token stops working (after its confirmation) · T3 Code and Herdr aren't listed as harness rows and T3 discovery tip dismisses cleanly · Removing a paired machine also unpairs its clients.
 - `e2e/journeys/distribute/install.spec.mjs`: with no build, `GET /install` refuses while pairing codes / Desktop / QR / `mxtp pair` still issue cleanly · with only another architecture's build, refuses without installing or spending the code · a tampered `mxtp-linux-<arch>` download is refused by SHA-256 without running or spending the code · the script carries the hub's address and build checksum · running the script installs, pairs, runs the first pass, and sets up systemd timer and wake.
 - `e2e/journeys/distribute/cli.spec.mjs`: a CLI token from Settings drives `mxtp machines`

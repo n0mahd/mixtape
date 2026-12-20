@@ -7,10 +7,9 @@ last piece (decision "Local Mixtape is `mxtp ui`").
 ## What it is
 `mxtp ui`: the mxtp every machine already has serves a small web UI for this login and
 opens it in the system browser. Same look as the hub (its stylesheet, fonts, scripts and
-agent marks are built into mxtp from `crates/mixtape-web/`, the stylesheet and script
-minified by `crates/mixtape-client/build.rs`), server-rendered with askama and the hub's
-small script (its `data-load` parts fetch the slow sections after the page), under the
-hub's strict CSP. The code is `crates/mixtape-client/src/ui/`.
+agent marks are embedded from `internal/webviews/static/`), server-rendered with Go
+`html/template` and the hub's small script (its `data-load` parts fetch the slow sections
+after the page), under the hub's strict CSP. The code is `internal/client/ui/`.
 
 - **This machine**: each agent and what it gets from Mixtape; what was found here outside
   Mixtape; what was edited here in Mixtape's own files; the last update and what it changed;
@@ -18,11 +17,9 @@ hub's strict CSP. The code is `crates/mixtape-client/src/ui/`.
 - **Proposals**: things on their way to the hub, and what the owner decided.
 
 No second front-end stack and no window wrapper. The system browser does the passkey tap
-well (WebKitGTK, which a Tauri window uses on Linux, does it badly), and the tap happens
-on the hub's page anyway. The desktop app shows the hub's own pages in its main window
-(decision "The desktop app shows the hub itself and signs in through the browser"), but
-its passkey taps still happen in the system browser: it signs in through a browser
-hand-off, and opens there any page that needs a tap.
+well, and the tap happens on the hub's page anyway. The desktop app (`desktop/`) shows the
+hub's own pages in its WebView child process, while passkey taps use native OS passkeys or
+the system browser hand-off.
 
 ## Who can reach it
 - It listens on `127.0.0.1`, on a port the OS picks, and nowhere else. Browsers can't open
@@ -62,9 +59,9 @@ passkey session; approving is an ordinary Mixtape change (one commit, and Save s
 
 ## Proposals
 - **Import**: a skill folder, a subagent, a hook from an agent's config or a memory note
-  found here. Local Mixtape reads it with the hub's own rules (`mixtape_fs::outside`,
-  `mixtape_fs::library::read_tree`: bounded, plain files only, links and `.git` left out
-  and named) and sends the files.
+  found here. Local Mixtape reads it with the hub's own rules (`internal/store/`,
+  `internal/safefs/`: bounded, plain files only, links and `.git` left out and named) and
+  sends the files.
 - **Edited here**: a change to something global, made on this machine. Today that is a
   file in Mixtape's copy that differs from the update it came with: an agent edited a skill
   through mxtp's link. mxtp keeps such edits instead of resetting them; Local Mixtape
@@ -102,8 +99,8 @@ leaves them out when it plans, and its report lists them for the hub's Machines 
 Edited in this machine's checkout (found under `project_roots`) and committed there, on
 `main`, under the hub's save rules: unchanged since opened, no other uncommitted change
 in the path, written atomically and never through a link, exactly those paths
-committed, everything put back if the commit fails. One commit pipeline serves both: the
-hub's `change::run` lives in `mixtape-fs::change` rather than being copied.
+committed, everything put back if the commit fails. One commit pipeline serves both:
+`internal/store/change.go` rather than being copied.
 
 ## The signing view
 The hub exposes `GET /send/check` and `GET /api/pending` with check codes today; wiring

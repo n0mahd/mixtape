@@ -8,28 +8,16 @@ run the hub, so some of its safety is yours to provide (see "What you provide").
 ## Your keys and tokens
 
 - **MCP keys live only in the hub's keystore.** Each key is its own [age](https://age-encryption.org)
-  file, encrypted to the hub's own X25519 identity (`keystore/identity.txt`, mode 0600, in
-  a 0700 folder). In the hub's memory a key is a `Secret<T>`: it can't be printed, logged,
-  serialised or copied by accident, and its memory is zeroed when it is dropped. Only
-  eleven files may read a secret's value, 23 calls in all, and a test
-  (`crates/mixtape-gateway/tests/suite/expose_sites.rs`) fails when a call or a file is added:
-
-  | File | Calls | What for |
-  |---|---|---|
-  | `crates/mixtape-keystore/src/store.rs` | 8 | validate, encrypt, bundle a backup, passphrase |
-  | `crates/mixtape-keystore/src/vault.rs` | 1 | encrypt a cookie vault entry |
-  | `crates/mixtape-gateway/src/lib.rs` | 3 | the upstream request header |
-  | `crates/mixtape-gateway/src/stdio.rs` | 1 | a hub-run server's environment |
-  | `crates/mixtape-fs/src/bring_key.rs` | 1 | Bring in: a copy without the key |
-  | `crates/mixtape-hub/src/keystore_cmd.rs` | 2 | typing a backup passphrase twice |
-  | `crates/mixtape-web/src/cookies/seal.rs` | 2 | sealing a domain's cookies |
-  | `crates/mixtape-web/src/cookies/wire.rs` | 1 | a kept cookie in a sink's answer |
-  | `crates/mixtape-client/src/cookies/chromium.rs` | 2 | decrypting a Chromium cookie |
-  | `crates/mixtape-client/src/cookies/wire.rs` | 1 | a cookie in a source's push |
-  | `crates/mixtape-client/src/cookies/cdp.rs` | 1 | a cookie handed to the browser |
+  file, encrypted to the hub's hybrid post-quantum `ML-KEM-768 + X25519` identity
+  (`keystore/identity.txt`, mode 0600, in a 0700 folder; legacy X25519 files decrypt
+  transparently and upgrade crash-safely). In memory, secrets live in `[]byte` buffers
+  (never immutable Go `string` values), are masked in formatting/JSON, and are wiped with
+  `defer clear(buf)` + `runtime.KeepAlive`. Exposure sites stay tightly audited across
+  `internal/keystore/`, `internal/gateway/`, `internal/store/bring_key.go`,
+  `internal/hub/`, `internal/hubapi/`, and `internal/cookies/`.
 - **Backups are encrypted.** `mixtape-hub keystore export <file>` writes one age file, to a
   passphrase (scrypt) or to an age recipient you hold elsewhere. Restoring needs that.
-- **No key goes in git.** One detector (`mixtape_core::catalog::secret`) checks every value
+- **No key goes in git.** One detector (`internal/core/secret/`) checks every value
   and every file Mixtape is asked to commit: `mcp.toml`, hooks and their scripts, skills
   and their files, instruction files, memory notes and subagents, whether they come from
   the hub's pages, the `mxtp` CLI, the built-in MCP server or a machine's proposal. A
@@ -64,8 +52,8 @@ run the hub, so some of its safety is yours to provide (see "What you provide").
 - **Only you reach it.** The hub listens on a Unix socket readable by its own user, behind
   `tailscale serve`. It believes the `Tailscale-User-Login` header only on a connection
   the kernel says comes from tailscaled (`SO_PEERCRED`), and only for your login.
-- **TLS** to outside services uses `aws-lc-rs` with post-quantum key exchange
-  (`X25519MLKEM768`).
+- **TLS** to outside services uses Go's standard `crypto/tls` with post-quantum key
+  exchange (`X25519MLKEM768`).
 - **The pages are locked down**: a strict Content Security Policy (no inline script or
   style), `Strict-Transport-Security`, `Cross-Origin-Resource-Policy` and
   `Cross-Origin-Opener-Policy: same-origin`, no framing, `no-store` caching for pages,
@@ -75,7 +63,9 @@ run the hub, so some of its safety is yours to provide (see "What you provide").
   compressed.
 - **Memory stays bounded**: waiting passkey ceremonies and taps are capped, and a new CLI
   token waits in memory at most five minutes to be shown.
-- **No `unsafe` Rust** anywhere in the workspace (`unsafe_code = "forbid"`).
+- **Static safety gates** enforced across the Go workspace (`scripts/check-go.sh`:
+  `golangci-lint` with `gosec`/`depguard`/`exhaustive`/`gochecksumtype`, `nilaway`, and
+  `go test -race`).
 
 ## MCP servers the hub runs
 
@@ -137,8 +127,8 @@ source) to agent machines' Chromium (a sink). It is the most sensitive thing Mix
 - **What it costs.** Whoever takes over the hub holds live sessions for every kept site.
   Revoke removes a cookie from Mixtape and from your agent machines' browsers, but the
   session stays valid at the site until you sign out there; do that after a suspected
-  compromise. Request and TLS buffers (axum's `Bytes`, the TLS stack) hold values briefly
-  without zeroing; only Mixtape's own buffers are zeroed.
+  compromise. Request and TLS buffers hold values briefly without zeroing; only Mixtape's
+  own `[]byte` buffers are wiped.
 
 ## Artifacts (off by default)
 

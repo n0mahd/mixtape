@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/n0mahd/mixtape/internal/client"
@@ -42,8 +43,19 @@ func currentVersion() string {
 	return client.DefaultVersion
 }
 
+func dispatchArgv(argv0 string, args []string) (routeKind, []string) {
+	if filepath.Base(argv0) == "mixtape-hub" {
+		return routeHub, args
+	}
+	return dispatch(args)
+}
+
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	kind, sub := dispatch(args)
+	return runArgv(ctx, "mxtp", args, stdin, stdout, stderr)
+}
+
+func runArgv(ctx context.Context, argv0 string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	kind, sub := dispatchArgv(argv0, args)
 	switch kind {
 	case routeHub:
 		return hub.RunCLI(ctx, sub, stdin, stdout, stderr, hub.CLIOptions{
@@ -66,7 +78,11 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	argv0 := "mxtp"
+	if len(os.Args) > 0 {
+		argv0 = os.Args[0]
+	}
+	code := runArgv(ctx, argv0, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
 }

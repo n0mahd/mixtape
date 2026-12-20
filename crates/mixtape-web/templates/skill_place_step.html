@@ -1,9 +1,0 @@
-{% extends "base.html" %}
-{% block content %}
-<section class="place-step">
-  {% if !refused.is_empty() %}
-  <p class="marginalia warn-note" role="alert">{{ refused }}</p>
-  <p><a class="link-cap" href="{{ back_href }}">Back</a></p>
-  {% endif %}
-</section>
-{% endblock %}

@@ -23,6 +23,10 @@ func TestDispatchRouting(t *testing.T) {
 	if kind != routeRelay || len(sub) != 2 || sub[0] != "--domain" {
 		t.Fatalf("unexpected relay route: kind=%v sub=%v", kind, sub)
 	}
+	kind, sub = dispatchArgv("/usr/local/bin/mixtape-hub", []string{"setup"})
+	if kind != routeHub || len(sub) != 1 || sub[0] != "setup" {
+		t.Fatalf("unexpected mixtape-hub argv0 route: kind=%v sub=%v", kind, sub)
+	}
 }
 
 func TestVersionAndHubCommands(t *testing.T) {

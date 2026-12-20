@@ -4954,3 +4954,21 @@ machine fault at all: a global skill whose only project has its own skill of tha
   incremental feedback, zero per-worktree build bloat, enforced static null/sumtype/boundary
   safety gates, and a clear staged path to ~12–22 MiB background Desktop RSS while preserving
   existing live state, passkeys, PQ crypto, and iOS clients.
+
+## 00XX · 2026-12-20 · Retire legacy Rust workspace after pure-Go cutover
+
+- **Context.** With the pure-Go implementation of `mxtp` (client, hub, relay, MCP gateway,
+  cookie sync, artifacts, live work board, and overlays in `cmd/mxtp/` + `internal/`) and
+  the two-process Go desktop app (`desktop-go/`) at full functional, live-state, crypto,
+  and E2E parity with the legacy Rust/Tauri workspace, maintaining two parallel stacks
+  duplicated every fix, slowed local CI, and kept Cargo build artifacts on disk.
+- **Decision.** Retire the legacy Rust workspace (`crates/`, `Cargo.toml`, `Cargo.lock`,
+  `deny.toml`, `rust-toolchain.toml`, and Rust/Tauri files under `desktop/`), promote
+  `desktop-go/` to `desktop/` (`github.com/n0mahd/mixtape/desktop`) while preserving
+  `desktop/icons/` and `desktop/linux/`, migrate harness golden fixtures and `HARNESSES.md`
+  into `internal/harness/`, and cut `scripts/check.sh`, `docs/build.mjs`, `deploy/`, `e2e/`,
+  `.github/workflows/`, and the architecture map test (`internal/core/architecture_map_test.go`)
+  over to pure Go (`CGO_ENABLED=0` static binaries for `mxtp`).
+- **Consequences.** Full Rust history remains preserved in git at commit `bd4120a7` and
+  release tag `v0.1.4`. Every local check (`scripts/check.sh --full`), E2E journey, installer
+  test, and cross-platform `mxtp` build now runs on pure Go without Rust or `cargo`.

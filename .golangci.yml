@@ -25,6 +25,7 @@ linters:
         core-purity:
           files:
             - "**/internal/core/**"
+            - "!**/internal/core/architecture_map_test.go"
           list-mode: original
           allow:
             - "$gostd"

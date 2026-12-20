@@ -89,7 +89,7 @@ nothing committed and the repo clean, the `[instructions]` table in placements.t
 the hub's own Codex file left for mxtp.
 
 ## Gaps
-- Not driven in a browser (HTTP tests in `crates/mixtape-web/tests/suite/instructions.rs`): the
+- Not driven in a browser (HTTP tests in `internal/web/instructions_memory_handlers.go`): the
   confirmation's "Also let Claude read AGENTS.md" box, Use Global instead for Claude Code
   (its CLAUDE.md becomes the import), and Move to Global of a CLAUDE.local.md.
 - On **Global** `AGENTS.md`, the `"Not read by <agents>"` flag shows only once the hub's own machine has applied every update (`snap.delivered`); no world runs `mxtp` on the hub's machine, so Global's flag isn't driven (project rows pass `delivered = true` and ARE driven in `instructions.spec.mjs`).

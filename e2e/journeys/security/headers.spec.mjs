@@ -1,5 +1,5 @@
 // Headers: every response carries the hub's strict CSP and the other headers
-// security_headers() in crates/mixtape-web/src/lib.rs promises, and no served HTML holds
+// security headers in internal/web/ promise, and no served HTML holds
 // inline script, inline handlers or inline style that the CSP would have to allow. Built-in
 // files are versioned and cached for good; pages are compressed only for the hub's own
 // pages, never where a one-time secret or a stream is, and their CSRF token is masked

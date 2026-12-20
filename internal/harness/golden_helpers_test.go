@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-const fixturesRoot = "../../crates/mixtape-harness/tests/fixtures"
+const fixturesRoot = "testdata/fixtures"
 
 var (
 	usedFixturesMu sync.Mutex
@@ -68,7 +68,7 @@ func mustParseJSON(t *testing.T, data []byte) *JSONValue {
 
 func mustReadHarnessesDoc(t *testing.T) string {
 	t.Helper()
-	data, err := os.ReadFile("../../crates/mixtape-harness/HARNESSES.md") // #nosec G304 -- reading checked-in docs
+	data, err := os.ReadFile("HARNESSES.md") // #nosec G304 -- reading checked-in docs
 	if err != nil {
 		t.Fatalf("read HARNESSES.md: %v", err)
 	}

@@ -128,7 +128,7 @@ Screenshots of Settings toggle, `/artifacts`, sandboxed preview (phone/tablet/de
 
 ## Gaps
 - Real public DNS TXT propagation and Caddy on-demand TLS against external networks are mocked at the DNS/probe boundary in `artifacts.spec.mjs`.
-- Browser `.zip`/folder upload, `/artifacts/{slug}` **Upload new version** panel, signed-out `/artifacts` **Sign in to publish** CTA, and live UI public-listener enable/rebind/disable are currently verified in Rust router tests (`crates/mixtape-web/tests/suite/artifacts.rs`) rather than Playwright.
+- Browser `.zip`/folder upload, `/artifacts/{slug}` **Upload new version** panel, signed-out `/artifacts` **Sign in to publish** CTA, and live UI public-listener enable/rebind/disable are currently verified in Go router tests (`internal/hubapi/`) rather than Playwright.
 
 ## Gotchas
 - Only the artifact viewer page adds `frame-src 'self'` to its CSP; `/a/<site>/*` must never include `allow-same-origin` in its sandbox CSP.

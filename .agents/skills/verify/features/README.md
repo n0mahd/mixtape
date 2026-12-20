@@ -2,7 +2,7 @@
 
 This directory is the maintained source for verifying every user-facing behavior of Mixtape. Read this index before driving the app, then open the matching feature file for the routes, user entry points, driving recipes, automated journeys, and gotchas.
 
-`crates/mixtape-web/tests/suite/feature_map.rs` fails whenever the hub serves a route that no file here lists (as `` `METHOD /path` ``) or whenever a file lists a route the hub no longer serves.
+`internal/web/server.go` fails whenever the hub serves a route that no file here lists (as `` `METHOD /path` ``) or whenever a file lists a route the hub no longer serves.
 
 ## Baseline preconditions
 
@@ -32,7 +32,7 @@ This directory is the maintained source for verifying every user-facing behavior
 
 ## Feature entry contract
 
-Each feature file starts with an H1 title and a short user-facing summary, keeps `## Routes` for `feature_map.rs` parity (every hub route as `` `METHOD /path` `` matching `crates/mixtape-web/src/lib.rs`, `admin_api.rs`, `artifacts/pages.rs`, and `artifacts_api.rs`), and uses these core sections:
+Each feature file starts with an H1 title and a short user-facing summary, keeps `## Routes` for `feature_map.rs` parity (every hub route as `` `METHOD /path` `` matching `internal/web/server.go`, `admin_api.rs`, `artifacts/pages.rs`, and `artifacts_api.rs`), and uses these core sections:
 
 1. `Sub-features` — user-visible behaviors, including error and edge states.
 2. `How to get to it (user POV)` — every user entry point (UI navigation, CLI, MCP).
@@ -66,7 +66,7 @@ Each feature file starts with an H1 title and a short user-facing summary, keeps
 - [Real harnesses](./harnesses.md) — Offline verification against real installed agent binaries (Claude Code, Codex, OpenCode, Pi, Antigravity, etc.).
 
 ### Desktop, Overlay, Site & Docs
-- [Mixtape Desktop (`desktop/`)](./desktop.md) — Tauri v2 single-window shell, native `/_desktop/this-machine` Hub tab inside the single `"hub"` webview, App themes, Herdr/T3 overlay toggles, 3-mode Hub Setup Wizard, local-Hub auto-pair/auto-heal, tray **Home**/**Reload** & stuck-document recovery, chromeless keyboard navigation, `control.sock`, and real-display PNG proof.
+- [Mixtape Desktop (`desktop/`)](./desktop.md) — two-process Go desktop app (`mixtape-desktop` daemon + `mixtape-desktop-ui` WebView child), native `/_desktop/this-machine` Hub tab inside the single `"hub"` webview, App themes, Herdr/T3 overlay toggles, 3-mode Hub Setup Wizard, local-Hub auto-pair/auto-heal, tray **Home**/**Reload** & stuck-document recovery, chromeless keyboard navigation, `control.sock`, and real-display PNG proof.
 - [T3 Code Overlay (`t3_overlay/`)](./t3-overlay.md) — Real T3 Code desktop app (`t3code://app`), 3 closed Shadow-DOM roots (top-left `MIXTAPE` brand button, **Home Work Board** stage + sandboxed `/__mixtape__/board-preview/~{grant}/{file}` embeds/lightbox, docked pill + drawer), console/CORS/CSP cleanliness, `Alfa Slab One` webfont check, shared `overlay-core.js`/`overlay-session.json`, and Light & Dark PNG proof.
 - [Herdr Desktop Overlay (`herdr_overlay.rs`)](./herdr-overlay.md) — Standalone GPUI `mods/mixtape-overlay/` mod (8 tabs), Mixtape Look (`mxtp themes apply herdr-desktop`) docked `Files | Changes | Mixtape` panel, shared `overlay-session.json`/`overlay-core.js`, and `herdr-app check`/`shot` Light & Dark PNG proof.
 - [iOS Companion & Native Hub (`ios/`)](./ios.md) — 3-tab **Board → Hub → Safari Sync** layout (default Board tab), chromeless native iOS Hub `WKWebView` (`MixtapeIOS/1`), Secure Enclave Face ID/Touch ID passkeys, `SFSafariViewController` 1Password bootstrap, `mixtape://pair`/QR/manual pairing, and MV3 Safari Web Extension cookie sync.

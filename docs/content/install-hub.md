@@ -15,7 +15,7 @@ The hub (`mxtp hub` / `mixtape-hub`) is the single machine that holds your git-b
   - **Tailscale mode (`auth = "tailscale"`, default):** Tailscale signed in on your tailnet with **HTTPS Certificates** enabled in the Tailscale admin console (DNS page).
   - **Standalone passkey mode (`auth = "passkey"`):** no Tailscale required — run `mxtp hub init` to generate `hub.toml` and a starter `~/Knowledge` repo in one command, then front the hub's loopback TCP listener (`bind = "127.0.0.1:7443"`) with a reverse proxy (Caddy, nginx), a named Cloudflare Tunnel (`provider = "cloudflare"`), a self-hosted `mxtp relay` (`provider = "relay"`), or `http://localhost:<port>` for local testing. Passkeys require a **stable** HTTPS domain (or `localhost`).
 - **`git`** with `user.name` and `user.email` configured (`git config --global user.name …` and `user.email`), because every save creates a commit.
-- **`curl`, `tar`, and `sha256sum`** (or `shasum` on macOS) for prebuilt releases (or Rust via [rustup](https://rustup.rs) matching `rust-toolchain.toml` if building from source).
+- **`curl`, `tar`, and `sha256sum`** (or `shasum` on macOS) for prebuilt releases (or [Go](https://go.dev/dl/) matching `go.mod` / `mise.toml` if building from source).
 - **`bubblewrap` (`bwrap`)** on Linux if you plan to run `kind = "hub"` MCP servers on the hub. Mixtape looks for root-owned `/usr/bin/bwrap` or `/bin/bwrap` (override with `MIXTAPE_HUB_BWRAP`). Without bubblewrap (including on macOS), the hub starts no hub-run MCP servers; `remote` and `local` MCP servers work everywhere.
 
 ## The knowledge repo layout
@@ -78,8 +78,8 @@ deploy/install.sh https://hub.example.ts.net:7443
 ### 1. Build and install the binary
 
 ```sh
-cargo build --release -p mixtape-hub
-install -Dm755 target/release/mixtape-hub ~/.local/bin/mixtape-hub
+CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o mxtp ./cmd/mxtp
+install -Dm755 mxtp ~/.local/bin/mxtp
 ```
 
 ### 2. Write `~/.config/mixtape/hub.toml`
@@ -240,23 +240,15 @@ Machines download `mxtp` directly from your hub during pairing and self-updates.
 
 When installing via `deploy/get.sh` or `deploy/install.sh --download`, all four builds are downloaded and checksum-verified automatically.
 
-To cross-build static Linux builds from source using [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild):
+To cross-build static Linux and macOS builds from source in pure Go (no cross-compiler needed):
 
 ```sh
-cargo install cargo-zigbuild
-rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-for arch in x86_64 aarch64; do
-  cargo zigbuild --release -p mixtape-cli --target "$arch-unknown-linux-musl"
-  install -Dm755 "target/$arch-unknown-linux-musl/release/mxtp" \
-    "$HOME/.local/state/mixtape-hub/dist/mxtp-linux-$arch"
+for pair in linux/amd64:linux-x86_64 linux/arm64:linux-aarch64 darwin/amd64:macos-x86_64 darwin/arm64:macos-aarch64; do
+  go_target="${pair%%:*}"
+  asset="mxtp-${pair##*:}"
+  GOOS="${go_target%/*}" GOARCH="${go_target#*/}" CGO_ENABLED=0 \
+    go build -trimpath -ldflags='-s -w' -o "$HOME/.local/state/mixtape-hub/dist/$asset" ./cmd/mxtp
 done
-```
-
-macOS builds link Apple's Security framework and must be built on macOS (`x86_64` or `aarch64`) and copied to `<state_dir>/dist/` on the hub:
-
-```sh
-cargo build --release -p mixtape-cli
-scp target/release/mxtp <hub>:.local/state/mixtape-hub/dist/mxtp-macos-aarch64
 ```
 
 When you drop newer builds into `dist/`, an owner-signed update carries their SHA-256 digests so paired machines self-update safely with automatic rollback. See [Background Sync & Updates](/sync-and-updates/#signed-self-updating-mxtp).

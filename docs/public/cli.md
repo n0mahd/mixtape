@@ -154,12 +154,15 @@ mxtp subagents propose [key|name | --all] [--dry-run] [--json]
 
 `mxtp subagents list` lists subagent definitions stored in Mixtape (`<knowledge>/agents/*.md`). `mxtp subagents outside` (and `mxtp subagents import` without a target) lists zero-secret outside subagent metadata across the hub and paired machines (Claude Code `.md`, Codex `.toml`, OpenCode `.md`, and Grok Build `.md`). Pass a name or `--all` (plus optional `--machine M` or `--dry-run`) to import clean local subagents and staged remote proposals in one atomic commit. `mxtp subagents propose` runs locally on any paired machine using `client.toml` to list or stage local outside subagents as `Kind::Subagent` proposals on `/subagents#subagent-proposals` while refreshing the machine's full report.
 
-### Proposals (`mxtp proposals`)
+### Proposals, Review & Projects (`mxtp proposals`, `mxtp review`, `mxtp projects`)
 
 ```sh
 mxtp proposals list [--json]
 mxtp proposals approve <id>
 mxtp proposals decline <id>
+mxtp review list [--json]
+mxtp review bring-in <id>
+mxtp projects [list] [--json]
 ```
 
 ### Settings & background sync (`mxtp settings`, `mxtp sync`)

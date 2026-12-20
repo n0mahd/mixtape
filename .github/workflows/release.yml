@@ -3,19 +3,20 @@
 # Actions runner and artifact storage usage (0.5 GB account quota). Pushing a
 # `v*` tag does NOT trigger this workflow automatically.
 #
-# When invoked manually via `workflow_dispatch`, builds static Linux musl `mxtp`
-# binaries (client + hub), macOS `mxtp` binaries, and Mixtape Desktop bundles
-# (`Mixtape.app` on macOS, `mixtape-desktop` on Linux), writes SHA256SUMS and
-# build-provenance attestations, and attaches them to a draft GitHub release
-# when a `v*` tag is given (via the `tag` input or `--ref vX.Y.Z`). Internal
-# cross-runner handoff artifacts expire after 1 day. Actions are pinned by commit.
+# When invoked manually via `workflow_dispatch`, builds static pure-Go `mxtp`
+# binaries (client + hub for Linux and macOS) and Mixtape Desktop bundles
+# (`Mixtape.app` on macOS, `mixtape-desktop` + `mixtape-desktop-ui` +
+# `mixtape-passkey-helper` on Linux), writes SHA256SUMS and build-provenance
+# attestations, and attaches them to a draft GitHub release when a `v*` tag is
+# given (via the `tag` input or `--ref vX.Y.Z`). Internal cross-runner handoff
+# artifacts expire after 1 day. Actions are pinned by commit.
 name: release
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional v* release tag (e.g. v0.1.4) to check out, stamp version, and create a draft GitHub release"
+        description: "Optional v* release tag (e.g. v0.2.0) to check out, stamp version, and create a draft GitHub release"
         required: false
         type: string
         default: ""
@@ -23,37 +24,21 @@ on:
 permissions: {}
 
 jobs:
-  build-linux:
+  build-mxtp:
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            target: x86_64-unknown-linux-musl
-            runner: ubuntu-24.04
-          - arch: aarch64
-            target: aarch64-unknown-linux-musl
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    env:
-      CARGO_TERM_COLOR: always
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
-      - name: Install musl toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
-      - name: Toolchain
-        run: |
-          rustup show active-toolchain || rustup toolchain install
-          rustup target add "${{ matrix.target }}"
-      - name: Build mxtp
+      - uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Cross-build static mxtp binaries
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.tag }}
@@ -67,26 +52,33 @@ jobs:
             [[ "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]
             mxtp_version="${tag#v}"
           else
-            mxtp_version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+            mxtp_version="$(awk -F'"' '/DefaultVersion[[:space:]]*=/ { print $2; exit }' internal/client/version.go)"
           fi
-          echo "Stamped MIXTAPE_VERSION=$mxtp_version"
-          MIXTAPE_VERSION="$mxtp_version" \
-            cargo build --release --locked -p mixtape-cli --target "${{ matrix.target }}"
-      - name: Stage binary
-        run: |
+          echo "Stamped Version=$mxtp_version"
           mkdir -p out
-          cp "target/${{ matrix.target }}/release/mxtp" "out/mxtp-linux-${{ matrix.arch }}"
+          for pair in \
+            linux/amd64:linux-x86_64 \
+            linux/arm64:linux-aarch64 \
+            darwin/amd64:macos-x86_64 \
+            darwin/arm64:macos-aarch64; do
+            go_target="${pair%%:*}"
+            asset="mxtp-${pair##*:}"
+            GOOS="${go_target%/*}" GOARCH="${go_target#*/}" CGO_ENABLED=0 \
+              go build -trimpath \
+                -ldflags="-s -w -X github.com/n0mahd/mixtape/internal/client.Version=${mxtp_version}" \
+                -o "out/${asset}" ./cmd/mxtp
+          done
           chmod 755 out/*
           file out/*
-      - name: Upload binaries
+      - name: Upload mxtp binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bin-linux-${{ matrix.arch }}
+          name: bin-mxtp
           path: out/
           if-no-files-found: error
           retention-days: 1
 
-  build-macos:
+  build-desktop-macos:
     permissions:
       contents: read
     strategy:
@@ -94,42 +86,21 @@ jobs:
       matrix:
         include:
           - arch: aarch64
-            target: aarch64-apple-darwin
+            goarch: arm64
           - arch: x86_64
-            target: x86_64-apple-darwin
+            goarch: amd64
     runs-on: macos-15
-    timeout-minutes: 60
-    env:
-      CARGO_TERM_COLOR: always
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
-      - name: Toolchain
-        run: |
-          rustup show active-toolchain || rustup toolchain install
-          rustup target add "${{ matrix.target }}"
-      - name: Build mxtp
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          tag="${RELEASE_TAG:-}"
-          if [[ -z "$tag" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-            tag="${GITHUB_REF_NAME}"
-          fi
-          if [[ -n "$tag" ]]; then
-            [[ "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]
-            mxtp_version="${tag#v}"
-          else
-            mxtp_version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
-          fi
-          echo "Stamped MIXTAPE_VERSION=$mxtp_version"
-          MIXTAPE_VERSION="$mxtp_version" \
-            cargo build --release --locked -p mixtape-cli --target "${{ matrix.target }}"
-      - name: Build mixtape-desktop
+      - uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build and stage Mixtape.app bundle
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.tag }}
@@ -143,41 +114,28 @@ jobs:
             [[ "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]
             app_version="${tag#v}"
           else
-            app_version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' desktop/Cargo.toml)"
-          fi
-          echo "Stamped MIXTAPE_DESKTOP_VERSION=$app_version"
-          MIXTAPE_DESKTOP_VERSION="$app_version" \
-            cargo build --release --locked --manifest-path desktop/Cargo.toml --bin mixtape-desktop --features tauri/custom-protocol --target "${{ matrix.target }}"
-      - name: Stage mxtp binary and Mixtape.app bundle
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          mkdir -p out
-          cp "target/${{ matrix.target }}/release/mxtp" "out/mxtp-macos-${{ matrix.arch }}"
-          chmod 755 "out/mxtp-macos-${{ matrix.arch }}"
-
-          tag="${RELEASE_TAG:-}"
-          if [[ -z "$tag" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-            tag="${GITHUB_REF_NAME}"
-          fi
-          if [[ -n "$tag" ]]; then
-            [[ "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]
-            app_version="${tag#v}"
-          else
-            app_version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' desktop/Cargo.toml)"
+            app_version="$(awk -F'"' '/DefaultVersion[[:space:]]*=/ { print $2; exit }' internal/client/version.go)"
           fi
           bundle_version="${app_version%%-*}"
+          echo "Stamped AppVersion=$app_version"
 
           stage="$(mktemp -d)"
           trap 'rm -rf "$stage"' EXIT
           bundle="$stage/Mixtape.app"
-          mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+          mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" out
 
-          cp "desktop/target/${{ matrix.target }}/release/mixtape-desktop" \
-            "$bundle/Contents/MacOS/mixtape-desktop"
-          chmod 755 "$bundle/Contents/MacOS/mixtape-desktop"
+          (
+            cd desktop
+            GOOS=darwin GOARCH="${{ matrix.goarch }}" CGO_ENABLED=0 \
+              go build -trimpath \
+                -ldflags="-s -w -X github.com/n0mahd/mixtape/desktop/internal/updater.AppVersion=${app_version}" \
+                -o "$bundle/Contents/MacOS/mixtape-desktop" ./cmd/mixtape-desktop
+            GOOS=darwin GOARCH="${{ matrix.goarch }}" CGO_ENABLED=1 \
+              go build -trimpath \
+                -ldflags="-s -w" \
+                -o "$bundle/Contents/MacOS/mixtape-desktop-ui" ./cmd/mixtape-desktop-ui
+          )
+          chmod 755 "$bundle/Contents/MacOS/mixtape-desktop" "$bundle/Contents/MacOS/mixtape-desktop-ui"
 
           iconset="$stage/icon.iconset"
           mkdir -p "$iconset"
@@ -249,11 +207,11 @@ jobs:
           tar -tzf "$archive"
           tar -tzf "$archive" | grep -Fx 'Mixtape.app/Contents/MacOS/mixtape-desktop'
           ! tar -tzf "$archive" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$|(^|/)\._)'
-          file "out/mxtp-macos-${{ matrix.arch }}" "$bundle/Contents/MacOS/mixtape-desktop"
-      - name: Upload binaries
+          file "$bundle/Contents/MacOS/mixtape-desktop" "$bundle/Contents/MacOS/mixtape-desktop-ui"
+      - name: Upload macOS Desktop bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bin-macos-${{ matrix.arch }}
+          name: bin-desktop-macos-${{ matrix.arch }}
           path: out/
           if-no-files-found: error
           retention-days: 1
@@ -266,51 +224,45 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
           - arch: aarch64
-            target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    env:
-      CARGO_TERM_COLOR: always
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
+      - uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
+        with:
+          go-version-file: go.mod
+          cache: true
       - name: Install Linux Desktop build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            pkg-config \
-            libssl-dev
-      - name: Toolchain
-        run: |
-          rustup show active-toolchain || rustup toolchain install
-          rustup target add "${{ matrix.target }}"
-      - name: Build mixtape-passkey-helper and pinned mixtape-desktop
+            pkg-config
+      - name: Build Linux Desktop binaries with pinned passkey helper
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          cargo build --release --locked --manifest-path desktop/Cargo.toml \
-            --bin mixtape-passkey-helper --target "${{ matrix.target }}"
-
           stage="$(mktemp -d)"
           trap 'rm -rf "$stage"' EXIT
-          cp "desktop/target/${{ matrix.target }}/release/mixtape-passkey-helper" \
-            "$stage/mixtape-passkey-helper"
+
+          (
+            cd desktop
+            CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
+              -o "$stage/mixtape-passkey-helper" ./cmd/mixtape-passkey-helper
+          )
           chmod 755 "$stage/mixtape-passkey-helper"
 
           helper_sha="$(sha256sum "$stage/mixtape-passkey-helper" | awk '{print $1}')"
-          echo "Pinned MIXTAPE_PASSKEY_HELPER_SHA256=$helper_sha"
+          echo "Pinned pinnedHelperSHA256=$helper_sha"
           [[ "$helper_sha" =~ ^[0-9a-f]{64}$ ]]
 
           tag="${RELEASE_TAG:-}"
@@ -321,19 +273,20 @@ jobs:
             [[ "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]
             app_version="${tag#v}"
           else
-            app_version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' desktop/Cargo.toml)"
+            app_version="$(awk -F'"' '/DefaultVersion[[:space:]]*=/ { print $2; exit }' internal/client/version.go)"
           fi
-          echo "Stamped MIXTAPE_DESKTOP_VERSION=$app_version"
+          echo "Stamped AppVersion=$app_version"
 
-          MIXTAPE_PASSKEY_HELPER_SHA256="$helper_sha" \
-            MIXTAPE_DESKTOP_VERSION="$app_version" \
-            cargo build --release --locked --manifest-path desktop/Cargo.toml \
-            --bin mixtape-desktop --features tauri/custom-protocol --target "${{ matrix.target }}"
-
-          cp "desktop/target/${{ matrix.target }}/release/mixtape-desktop" \
-            "$stage/mixtape-desktop"
-          chmod 755 "$stage/mixtape-desktop"
-          cp crates/mixtape-web/static/icon-512.png "$stage/icon-512.png"
+          (
+            cd desktop
+            CGO_ENABLED=0 go build -trimpath \
+              -ldflags="-s -w -X github.com/n0mahd/mixtape/desktop/internal/passkey.pinnedHelperSHA256=${helper_sha} -X github.com/n0mahd/mixtape/desktop/internal/updater.AppVersion=${app_version}" \
+              -o "$stage/mixtape-desktop" ./cmd/mixtape-desktop
+            CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" \
+              -o "$stage/mixtape-desktop-ui" ./cmd/mixtape-desktop-ui
+          )
+          chmod 755 "$stage/mixtape-desktop" "$stage/mixtape-desktop-ui"
+          cp internal/webviews/static/icon-512.png "$stage/icon-512.png"
           chmod 644 "$stage/icon-512.png"
 
           cat > "$stage/mixtape.desktop" <<'DESKTOP'
@@ -358,12 +311,12 @@ jobs:
           archive="out/mixtape-desktop-linux-${{ matrix.arch }}.tar.gz"
           tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
             -C "$stage" -cf - \
-            icon-512.png mixtape-desktop mixtape-passkey-helper mixtape.desktop \
+            icon-512.png mixtape-desktop mixtape-desktop-ui mixtape-passkey-helper mixtape.desktop \
             | gzip -n > "$archive"
           chmod 644 "$archive"
 
           tar -tzf "$archive"
-          file "$stage/mixtape-desktop" "$stage/mixtape-passkey-helper"
+          file "$stage/mixtape-desktop" "$stage/mixtape-desktop-ui" "$stage/mixtape-passkey-helper"
       - name: Upload Linux Desktop archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -373,7 +326,7 @@ jobs:
           retention-days: 1
 
   package:
-    needs: [build-linux, build-macos, build-desktop-linux]
+    needs: [build-mxtp, build-desktop-macos, build-desktop-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

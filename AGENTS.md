@@ -4,15 +4,16 @@ Orient first: scan `documents/architecture.md`'s "Start here" table to locate th
 module and read only the relevant sections of `documents/strategy.md` (what must not break,
 where it is heading, the debt) before changing anything. Name the module that owns the
 change before you edit. If a
-change moves a crate, a boundary or an invariant, update both pages in the same commit;
-`cargo test -p mixtape-core` fails when they name a crate or path that isn't there.
+change moves a package, a boundary or an invariant, update both pages in the same commit;
+`go test ./internal/core/...` fails when they name a package or path that isn't there.
 Decisions live in `documents/decisions.md`; add an entry when you make one, headed
 `## 00XX · <date> · <title>` while other branches are open: the number is assigned at
 merge, so two branches never claim the same one.
 
-- Rust workspace. Run `bash scripts/check.sh` (`--fast` default, `--touched <crate...>`, or
-  `--full`) before finishing; see `REVIEW.md` (pinned from `origin/main`) for the PR review
-  rubric, and enable local pre-commit checks with `git config core.hooksPath .githooks`.
+- Pure-Go workspace (`go.mod` + `desktop/go.mod`). Run `bash scripts/check.sh` (`--fast`
+  default, `--go`, `--touched <pkg...>`, or `--full`) before finishing; see `REVIEW.md`
+  (pinned from `origin/main`) for the PR review rubric, and enable local pre-commit checks
+  with `git config core.hooksPath .githooks`.
 - Commits use the repo's n0mahd identity. Never commit real names, emails, hostnames
   or secrets: this repo is public (`github.com/n0mahd/mixtape`, MIT).
 - Mixtape never patches a harness (Claude Code, Codex, OpenCode, Pi, Antigravity, Amp, Muse,
@@ -29,15 +30,16 @@ merge, so two branches never claim the same one.
   alongside any CLI command (tuck CLI commands and `.toml` details into collapsible Advanced / CLI
   disclosures rather than making them the primary path).
 - User & agent documentation (`docs/`, published at `https://docs.mxtp.dev/`) and the
-  built-in `mixtape` agent skill (`crates/mixtape-client/assets/mixtape-skill/SKILL.md`):
+  built-in `mixtape` agent skill (`BuiltinMixtapeSkillMD` in `internal/client/builtins.go`):
   always keep both maintained and up to date in the same commit as any change that affects
   setup/install steps, hub UI workflows, background sync, security/trust rules,
   configuration options (`hub.toml`, `client.toml`, `mcp.toml`, `hook.toml`), supported
-  harnesses, `mxtp`/`mixtape-hub` CLI commands, or built-in MCP server tools. Edit
+  harnesses, `mxtp`/`mxtp hub` CLI commands, or built-in MCP server tools. Edit
   the source Markdown in `docs/content/`, rebuild `docs/public/` with `node docs/build.mjs`,
   verify with `node docs/build.mjs --check` (which checks internal links, MCP tool
   coverage, CLI noun coverage, and that `docs/public/` is fresh; checked locally by
-  `scripts/check.sh` and in manual `workflow_dispatch` CI workflows), and keep `SKILL.md` concise (`<= 90` lines, checked by `cargo test -p mixtape-client`).
+  `scripts/check.sh` and in manual `workflow_dispatch` CI workflows), and keep
+  `BuiltinMixtapeSkillMD` concise (`<= 90` lines, checked by `go test ./internal/client/...`).
   After any docs layout, CSS, or script change (or before publishing), also run
   `node docs/verify.mjs` (Playwright layout, overflow, drawer/search checks across phone,
   tablet, and desktop) and visually inspect the screenshots in `target/docs-verify/`.

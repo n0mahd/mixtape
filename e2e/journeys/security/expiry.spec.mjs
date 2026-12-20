@@ -1,4 +1,4 @@
-// Everything the owner starts runs out: a session after 24 hours (crates/mixtape-web/src/auth.rs,
+// Everything the owner starts runs out: a session after 24 hours (internal/webauth/auth.go,
 // SESSION_TTL), a passkey ceremony after 5 minutes (FLOW_TTL) and a Send that was started
 // but not signed after 10 minutes (distribute.rs, PENDING_TTL). The hub runs on a test
 // clock (lib/clock-shim.c), so time passes without waiting; a ceremony is paused between

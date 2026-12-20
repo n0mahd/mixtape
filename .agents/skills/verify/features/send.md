@@ -47,19 +47,19 @@ list or mxtp build waits. The UI says "update", never "release".
   runs, env with key-like values as `••••`, agents) or changed (a diff); a removed server
   needs no look. A linked `mcp.toml`, or a command reaching the knowledge repo through a
   link, is flagged ("…so your machines will refuse it"). Rust:
-  `crates/mixtape-web/src/distribute/tests/check.rs`
+  `internal/hubapi/`
   (`first_send_lists_every_mcp_server_without_its_keys`, `a_changed_mcp_server_shows_its_diff`,
   `an_unchanged_mcp_toml_is_one_tap_and_a_removed_server_needs_no_look`,
   `links_in_mcp_are_flagged`).
 - A key in `mcp.toml`, at HEAD or in any commit not yet pushed, stops the send before the
   push ("…so Mixtape won't push or send it"; an earlier commit asks for a rewrite), and so
-  does a history git can't read. Rust: `crates/mixtape-web/src/distribute/tests/check.rs`
+  does a history git can't read. Rust: `internal/hubapi/`
   (`an_mcp_toml_holding_a_key_is_never_pushed_or_sent`,
   `a_knowledge_history_that_cant_be_read_is_never_pushed_or_sent`).
 - A server whose command is a shell or interpreter given inline code (`sh -c`, `node -e`,
   `python -c`, `perl -e`, `deno eval`, `env -C`) gets the problem mark and "Runs shell
   code: check it yourself" (Mixtape doesn't read that code). Removing `MCP.toml` in another
-  case needs a look. Rust: `crates/mixtape-web/src/distribute/tests/check.rs`
+  case needs a look. Rust: `internal/hubapi/`
   (`inline_code_is_left_to_the_owner`, `removing_a_case_variant_mcp_toml_needs_a_look`).
 - Settings → **I Sync & updates** lists "Update N · date · passkey name" with commit
   summaries, newest first (auto-synced background updates show "· Auto-synced").
@@ -69,8 +69,8 @@ list or mxtp build waits. The UI says "update", never "release".
   `never_expires`, `paused`, and `post_quantum`): full-scope hybrid `Ed25519 + ML-DSA-87`
   delegation (`mixtape-verify`), so machines take every content and config change and refuse
   only a changed passkey list or mxtp build
-  (`crates/mixtape-client/tests/suite/full_delegation.rs`, `crates/mixtape-client/tests/suite/delegation.rs`,
-  `crates/mixtape-web/src/delegation.rs`). Legacy pre-0108 routine-only delegations are
+  (`internal/client/security_regression_test.go`, `internal/client/security_regression_test.go`,
+  `internal/signer/delegation.go`). Legacy pre-0108 routine-only delegations are
   retired and refused cleanly.
 - `/releases` redirects to Settings → Updates.
 - The check page also opens when the update carries a new or changed file the content
@@ -129,7 +129,7 @@ mxtp, sign counts checked at every step):
 - a machine paired during background sync takes the owner's update, then the newest, in
   one run (`e2e/journeys/distribute/catch-up.spec.mjs`). The "Needs an update signed with
   your passkey" note and Send signing the same content again (decision 0083) are covered
-  by `crates/mixtape-web/src/views/machines.rs` (`paired`) and `distribute/tests/` unit
+  by `internal/web/board_cookies_machines_settings.go` (`paired`) and `distribute/tests/` unit
   tests, not a journey
 
 ## Gaps

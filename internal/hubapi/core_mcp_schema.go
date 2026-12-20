@@ -90,7 +90,7 @@ func intProp(desc string, minVal int) map[string]any {
 }
 
 // AllCoreMCPTools returns the complete catalog of all 35 built-in Core MCP
-// tools (24 base + 7 artifacts + 4 subagents), matching crates/mixtape-web/src/core_mcp/*.json.
+// tools (24 base + 7 artifacts + 4 subagents).
 func AllCoreMCPTools() []CoreMCPToolDef {
 	tools := make([]CoreMCPToolDef, 0, 35)
 	tools = append(tools, baseCoreMCPTools()...)
