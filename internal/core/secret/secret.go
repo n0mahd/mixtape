@@ -1012,6 +1012,11 @@ func privateKeyBlock(line, next string, hasNext bool) bool {
 	return false
 }
 
+type wsRun struct {
+	start int
+	end   int
+}
+
 func forEachLogicalLine(text string, visit func(n int, line string)) {
 	joints := [4]string{`" + "`, `' + '`, `"+"`, `'+'`}
 	emit := func(n int, l string) {
@@ -1027,8 +1032,23 @@ func forEachLogicalLine(text string, visit func(n int, line string)) {
 
 	hasCurrent := false
 	currentN := 0
-	currentLine := ""
+	currentStr := ""
+	usingBuf := false
+	var buf []byte
+	var wsRuns []wsRun
+	trimmedLen := 0
+	hasOpenParen := false
+	hasCloseParen := false
 	open := false
+
+	emitCurrent := func() {
+		if usingBuf {
+			emit(currentN, string(buf))
+			usingBuf = false
+		} else {
+			emit(currentN, currentStr)
+		}
+	}
 
 	rest := text
 	i := 0
@@ -1042,33 +1062,77 @@ func forEachLogicalLine(text string, visit func(n int, line string)) {
 		t := strings.TrimLeftFunc(line, unicode.IsSpace)
 		continues := open && len(t) > 0 && (t[0] == '"' || t[0] == '\'')
 		if continues && hasCurrent {
-			q := t[0]
-			if len(currentLine) > 0 && currentLine[len(currentLine)-1] == q {
-				currentLine = currentLine[:len(currentLine)-1] + t[1:]
-			} else {
-				currentLine += t
+			if !usingBuf {
+				buf = append(buf[:0], currentStr...)
+				usingBuf = true
 			}
+			q := t[0]
+			seg := t
+			if len(buf) > 0 && buf[len(buf)-1] == q {
+				buf = buf[:len(buf)-1]
+				pos := len(buf)
+				for pos > 0 {
+					if len(wsRuns) > 0 && wsRuns[len(wsRuns)-1].end == pos {
+						pos = wsRuns[len(wsRuns)-1].start
+						wsRuns = wsRuns[:len(wsRuns)-1]
+						continue
+					}
+					r, size := utf8.DecodeLastRune(buf[:pos])
+					if !unicode.IsSpace(r) {
+						break
+					}
+					pos -= size
+				}
+				if pos < len(buf) {
+					wsRuns = append(wsRuns, wsRun{start: pos, end: len(buf)})
+				}
+				trimmedLen = pos
+				seg = t[1:]
+			}
+			oldLen := len(buf)
+			buf = append(buf, seg...)
+			segTrimmed := len(strings.TrimRightFunc(seg, unicode.IsSpace))
+			if segTrimmed > 0 {
+				trimmedLen = oldLen + segTrimmed
+				if segTrimmed < len(seg) {
+					wsRuns = append(wsRuns, wsRun{start: trimmedLen, end: len(buf)})
+				}
+			} else if len(seg) > 0 {
+				if len(wsRuns) > 0 && wsRuns[len(wsRuns)-1].end == oldLen {
+					wsRuns[len(wsRuns)-1].end = len(buf)
+				} else {
+					wsRuns = append(wsRuns, wsRun{start: oldLen, end: len(buf)})
+				}
+			}
+			if strings.IndexByte(seg, ')') >= 0 {
+				hasCloseParen = true
+			}
+			open = trimmedLen > 0 &&
+				(buf[trimmedLen-1] == '"' || buf[trimmedLen-1] == '\'') &&
+				hasOpenParen && !hasCloseParen
 		} else {
 			if hasCurrent {
-				emit(currentN, currentLine)
+				emitCurrent()
 			}
 			hasCurrent = true
 			currentN = i + 1
-			currentLine = line
-		}
-		if hasCurrent {
-			trimmed := strings.TrimRightFunc(currentLine, unicode.IsSpace)
-			open = len(trimmed) > 0 &&
-				(trimmed[len(trimmed)-1] == '"' || trimmed[len(trimmed)-1] == '\'') &&
-				strings.IndexByte(trimmed, '(') >= 0 &&
-				strings.IndexByte(trimmed, ')') < 0
-		} else {
-			open = false
+			currentStr = line
+			usingBuf = false
+			trimmedLen = len(strings.TrimRightFunc(line, unicode.IsSpace))
+			wsRuns = wsRuns[:0]
+			if trimmedLen < len(line) {
+				wsRuns = append(wsRuns, wsRun{start: trimmedLen, end: len(line)})
+			}
+			hasOpenParen = strings.IndexByte(line, '(') >= 0
+			hasCloseParen = strings.IndexByte(line, ')') >= 0
+			open = trimmedLen > 0 &&
+				(line[trimmedLen-1] == '"' || line[trimmedLen-1] == '\'') &&
+				hasOpenParen && !hasCloseParen
 		}
 		i++
 	}
 	if hasCurrent {
-		emit(currentN, currentLine)
+		emitCurrent()
 	}
 }
 
@@ -1130,7 +1194,6 @@ func webhookURL(line string) bool {
 			break
 		}
 		pos := off + idx
-		off = pos + len(needle)
 
 		url := line[pos:]
 		end := strings.IndexFunc(url, func(c rune) bool {
@@ -1139,16 +1202,28 @@ func webhookURL(line string) bool {
 		if end < 0 {
 			end = len(url)
 		}
-		parts := strings.Split(url[:end], "/")
-		for k, p := range parts {
-			if !strings.Contains(asciiLower(p), "webhook") {
-				continue
+		off = pos + end
+
+		seenWebhook := false
+		for segStart := pos; segStart < pos+end; {
+			slash := strings.IndexByte(lower[segStart:pos+end], '/')
+			var segEnd int
+			if slash < 0 {
+				segEnd = pos + end
+			} else {
+				segEnd = segStart + slash
 			}
-			for _, tok := range parts[k+1:] {
-				if len(tok) >= 8 && hasASCIIDigit(tok) && hasASCIIAlpha(tok) {
-					return true
-				}
+			segLower := lower[segStart:segEnd]
+			if seenWebhook && len(segLower) >= 8 && hasASCIIDigit(segLower) && hasASCIIAlpha(segLower) {
+				return true
 			}
+			if !seenWebhook && strings.Contains(segLower, "webhook") {
+				seenWebhook = true
+			}
+			if slash < 0 {
+				break
+			}
+			segStart = segEnd + 1
 		}
 	}
 	return false
@@ -1358,6 +1433,57 @@ func isEnvName(v string) bool {
 	return true
 }
 
+// firstHeaderFlagEnd returns the earliest byte offset pos in line at which
+// strings.Fields(line[:pos]) contains a curl-style -H or --header token
+// (matching exact boundary semantics for any valid bearer match position),
+// or -1 if no such token exists.
+func firstHeaderFlagEnd(line string) int {
+	for i := 0; i < len(line); {
+		b := line[i]
+		if b < utf8.RuneSelf {
+			if b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r' {
+				i++
+				continue
+			}
+		} else {
+			r, size := utf8.DecodeRuneInString(line[i:])
+			if unicode.IsSpace(r) {
+				i += size
+				continue
+			}
+		}
+
+		start := i
+		for i < len(line) {
+			b := line[i]
+			if b < utf8.RuneSelf {
+				if b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r' {
+					break
+				}
+				i++
+			} else {
+				r, size := utf8.DecodeRuneInString(line[i:])
+				if unicode.IsSpace(r) {
+					break
+				}
+				i += size
+			}
+		}
+		tok := line[start:i]
+		switch {
+		case tok == "-H":
+			return i
+		case strings.HasPrefix(tok, `-H"`), strings.HasPrefix(tok, `-H'`):
+			return start + 3
+		case equalASCIIFold(tok, "--header"):
+			return i
+		case len(tok) >= 9 && equalASCIIFold(tok[:9], "--header="):
+			return start + 9
+		}
+	}
+	return -1
+}
+
 func schemeLiteral(line string) bool {
 	lower := asciiLower(line)
 	valueAt := func(at int) string {
@@ -1380,6 +1506,8 @@ func schemeLiteral(line string) bool {
 	}
 
 	const bearerNeedle = "bearer "
+	authIdx := -2
+	headerIdx := -2
 	for off := 0; off <= len(lower)-len(bearerNeedle); {
 		idx := strings.Index(lower[off:], bearerNeedle)
 		if idx < 0 {
@@ -1401,26 +1529,18 @@ func schemeLiteral(line string) bool {
 		if len(v) < 6 || !usable(v) || isEnvName(v) || isPlaceholder(v) {
 			continue
 		}
-		prefixLower := lower[:pos]
-		prefixRaw := line[:pos]
-		headerFlag := false
-		for _, tok := range strings.Fields(prefixRaw) {
-			if tok == "-H" ||
-				strings.HasPrefix(tok, `-H"`) ||
-				strings.HasPrefix(tok, `-H'`) ||
-				equalASCIIFold(tok, "--header") ||
-				(len(tok) >= 9 && equalASCIIFold(tok[:9], "--header=")) {
-				headerFlag = true
-				break
-			}
+		if authIdx == -2 {
+			authIdx = strings.Index(lower, "authorization:")
+			headerIdx = firstHeaderFlagEnd(line)
 		}
+		headerFlag := headerIdx >= 0 && headerIdx <= pos
 		closeIdx := pos + len(bearerNeedle) + len(raw)
 		quotedAuth := hasBefore &&
 			(before == '"' || before == '\'') &&
 			strings.HasPrefix(line[pos:], "Bearer ") &&
 			closeIdx < len(line) &&
 			line[closeIdx] == before
-		authContext := strings.Contains(prefixLower, "authorization:") || headerFlag || quotedAuth
+		authContext := (authIdx >= 0 && authIdx+len("authorization:") <= pos) || headerFlag || quotedAuth
 
 		hasDigit := hasASCIIDigit(v)
 		hasLower := false

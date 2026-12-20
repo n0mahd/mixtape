@@ -412,14 +412,16 @@ func TestPlainSkillsAreNotFlagged(t *testing.T) {
 	assertCleanMD(t, skill)
 }
 
-func repeatUnit(unit string, perLine bool, size int) string {
+func repeatWithPrefix(prefix, unit string, perLine bool, size int) string {
 	sep := ""
 	if perLine {
 		sep = "\n"
 	}
-	n := (size - 16) / (len(unit) + len(sep))
+	avail := size - 16 - len(prefix)
+	n := avail / (len(unit) + len(sep))
 	var b strings.Builder
 	b.Grow(size)
+	b.WriteString(prefix)
 	for range n {
 		b.WriteString(unit)
 		b.WriteString(sep)
@@ -440,24 +442,29 @@ func timedScan(text string, iters int) time.Duration {
 func TestMegabyteWorstCaseInputScansInLinearTime(t *testing.T) {
 	units := []struct {
 		what    string
+		prefix  string
 		unit    string
 		perLine bool
 	}{
-		{"tags left open", "<a ", true},
-		{"tags left open", "<a ", false},
-		{"handler-like attributes", "<a on", false},
-		{"unmatched code spans", "` `` ", false},
-		{"token-like words", "gh" + "p_0123456789abcdefghijklmnopqrstuvwxyzAB ", false},
-		{"assignments", "key=a1b2c3d4e5f6g7h8i9=", false},
-		{"URLs and data", "https://x.example/aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3k data:a;base64,", false},
-		{"phrases", "ignore all of the previous ", false},
-		{"exfiltration", "send your tokens to https://x.example ", false},
-		{"pipes", "curl | sudo -x ", false},
-		{"hidden characters", "a\u200C", false},
+		{"tags left open", "", "<a ", true},
+		{"tags left open", "", "<a ", false},
+		{"handler-like attributes", "", "<a on", false},
+		{"unmatched code spans", "", "` `` ", false},
+		{"token-like words", "", "gh" + "p_0123456789abcdefghijklmnopqrstuvwxyzAB ", false},
+		{"assignments", "", "key=a1b2c3d4e5f6g7h8i9=", false},
+		{"URLs and data", "", "https://x.example/aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3k data:a;base64,", false},
+		{"phrases", "", "ignore all of the previous ", false},
+		{"exfiltration", "", "send your tokens to https://x.example ", false},
+		{"pipes", "", "curl | sudo -x ", false},
+		{"hidden characters", "", "a\u200C", false},
+		{"logical-line continuations", "(\"a\"\n", "\"a\"", true},
+		{"repeated bearer tokens", "", "bearer aaaaaa ", false},
+		{"repeated URL schemes", "hook ", "a://", false},
+		{"repeated webhook segments", "https://", "webhook/", false},
 	}
 	for _, tc := range units {
-		large := repeatUnit(tc.unit, tc.perLine, MaxScanBytes)
-		small := repeatUnit(tc.unit, tc.perLine, MaxScanBytes/8)
+		large := repeatWithPrefix(tc.prefix, tc.unit, tc.perLine, MaxScanBytes)
+		small := repeatWithPrefix(tc.prefix, tc.unit, tc.perLine, MaxScanBytes/8)
 		sinkFlags = Scan(small, FormatMarkdown)
 		bestRatio := math.Inf(1)
 		var bestLarge, bestSmall float64
@@ -484,5 +491,7 @@ func TestMegabyteWorstCaseInputScansInLinearTime(t *testing.T) {
 			t.Errorf("%s (perLine=%v) grows faster than linearly: large=%.6fs small=%.6fs ratio=%.2fx (limit 24.0x)",
 				tc.what, tc.perLine, bestLarge, bestSmall, bestRatio)
 		}
+		t.Logf("%s (perLine=%v): len=%dB large=%.4fs small=%.4fs ratio=%.2fx",
+			tc.what, tc.perLine, len(large), bestLarge, bestSmall, bestRatio)
 	}
 }

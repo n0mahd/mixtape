@@ -1,9 +1,11 @@
 package secret
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func assertScript(t *testing.T, flagged, clean []string) {
@@ -563,5 +565,219 @@ func TestIsNameAndMaskSecrets(t *testing.T) {
 	want := "API_KEY=" + Hidden + " Bearer " + Hidden + " " + Hidden + " /usr/local/bin/server12345678"
 	if got != want {
 		t.Errorf("MaskSecrets = %q, want %q", got, want)
+	}
+}
+
+func TestFirstHeaderFlagEndMatchesFieldsPrefix(t *testing.T) {
+	naiveHasHeaderFlag := func(prefixRaw string) bool {
+		for _, tok := range strings.Fields(prefixRaw) {
+			if tok == "-H" ||
+				strings.HasPrefix(tok, `-H"`) ||
+				strings.HasPrefix(tok, `-H'`) ||
+				equalASCIIFold(tok, "--header") ||
+				(len(tok) >= 9 && equalASCIIFold(tok[:9], "--header=")) {
+				return true
+			}
+		}
+		return false
+	}
+
+	cases := []string{
+		`-H"Bearer abcdef"`,
+		`-H'Bearer abcdef'`,
+		`--header=Bearer abcdef`,
+		`--HEADER=Bearer abcdef`,
+		`-H Bearer abcdef`,
+		`--header Bearer abcdef`,
+		`--Header Bearer abcdef`,
+		`curl -H"Authorization: Bearer abcdef"`,
+		`curl -H 'Bearer abcdef'`,
+		`-H-Bearer abcdef`,
+		`-H:Bearer abcdef`,
+		`--header-Bearer abcdef`,
+		`--header"Bearer abcdef"`,
+		`Bearer abcdef -H`,
+		`Bearer abcdef --header`,
+		`Bearer aaaaaa -H Bearer bbbbbb`,
+		`Bearer aaaaaa -H"Bearer bbbbbb"`,
+		`-H-foo -H Bearer abcdef`,
+		"\u3000-H\u3000Bearer abcdef",
+		"\u00A0--header=Bearer abcdef",
+		"authorization:bearer abcdef",
+		"Authorization: Bearer abcdef",
+		"Bearer abcdef Authorization:",
+	}
+	const bearerNeedle = "bearer "
+	for _, line := range cases {
+		lower := asciiLower(line)
+		authIdx := strings.Index(lower, "authorization:")
+		headerIdx := firstHeaderFlagEnd(line)
+		for off := 0; off <= len(lower)-len(bearerNeedle); {
+			idx := strings.Index(lower[off:], bearerNeedle)
+			if idx < 0 {
+				break
+			}
+			pos := off + idx
+			off = pos + len(bearerNeedle)
+			if pos > 0 && (isASCIIAlnum(line[pos-1]) || line[pos-1] == '_') {
+				continue
+			}
+			gotHeader := headerIdx >= 0 && headerIdx <= pos
+			wantHeader := naiveHasHeaderFlag(line[:pos])
+			if gotHeader != wantHeader {
+				t.Errorf("line %q pos %d: headerFlag=%v (headerIdx=%d), want %v", line, pos, gotHeader, headerIdx, wantHeader)
+			}
+			gotAuth := authIdx >= 0 && authIdx+len("authorization:") <= pos
+			wantAuth := strings.Contains(lower[:pos], "authorization:")
+			if gotAuth != wantAuth {
+				t.Errorf("line %q pos %d: authPrefix=%v (authIdx=%d), want %v", line, pos, gotAuth, authIdx, wantAuth)
+			}
+		}
+	}
+}
+
+func TestForEachLogicalLineWhitespaceContinuationsMatchOracle(t *testing.T) {
+	cases := []string{
+		"(\"a\"\n\"b\"\n\"c\"\n",
+		"(\"   \"\n\"\n\"\n\"x\"\n",
+		"(\"\u3000\u00A0   \"\"\n\"\n\"\n\"\"\n\"\n\"\n\"end\"\n",
+		"(\"a\"   \n\"b\"   \n\"c\")\n\"d\"\n",
+		"(\"a\"\n\"   \n\"b\"\n",
+		"(\"a\"\n\"b)\"\n\"c\"\n",
+		"('a'\n'b'\n\"c\"\n",
+	}
+	for _, text := range cases {
+		var fast []logicalLine
+		forEachLogicalLine(text, func(n int, line string) {
+			fast = append(fast, logicalLine{num: n, line: line})
+		})
+		var rawLines []string
+		rest := text
+		for {
+			l, rem, ok := nextLine(rest)
+			if !ok {
+				break
+			}
+			rawLines = append(rawLines, l)
+			rest = rem
+		}
+		want := oracleLogicalLines(rawLines)
+		if !slices.Equal(fast, want) {
+			t.Errorf("logical lines mismatch for %q:\n  fast: %+v\n  want: %+v", text, fast, want)
+		}
+	}
+}
+
+var sinkSecretLines []int
+
+func TestMegabyteWorstCaseSecretInputsAreLinear(t *testing.T) {
+	const maxBytes = 1024 * 1024
+	cases := []struct {
+		name      string
+		build     func(scale int) string
+		runOracle bool
+	}{
+		{
+			name: "continuation_250k_lines",
+			build: func(scale int) string {
+				return "(\"a\"\n" + strings.Repeat("\"a\"\n", 250_000/scale)
+			},
+			runOracle: true,
+		},
+		{
+			name: "continuation_whitespace_pop",
+			build: func(scale int) string {
+				return "(\"" + strings.Repeat(" ", 400_000/scale) + "\"\n" + strings.Repeat("\"\n", 100_000/scale)
+			},
+		},
+		{
+			name: "bearer_70k_repeats",
+			build: func(scale int) string {
+				return strings.Repeat("bearer aaaaaa ", 70_000/scale)
+			},
+		},
+		{
+			name: "scheme_100k_repeats",
+			build: func(scale int) string {
+				return "hook " + strings.Repeat("a://", 100_000/scale)
+			},
+		},
+		{
+			name: "webhook_100k_segments",
+			build: func(scale int) string {
+				return "https://" + strings.Repeat("webhook/", 100_000/scale)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			large := tc.build(1)
+			small := tc.build(8)
+			if len(large) > maxBytes {
+				t.Fatalf("input %s is %d bytes, exceeds 1 MiB", tc.name, len(large))
+			}
+
+			// Warm up once.
+			sinkSecretLines = Lines(small)
+
+			bestRatio := math.Inf(1)
+			var bestLarge, bestSmall time.Duration
+			for iter := range 5 {
+				var smallDur, largeDur time.Duration
+				if iter%2 == 0 {
+					s0 := time.Now()
+					for range 4 {
+						sinkSecretLines = Lines(small)
+					}
+					smallDur = time.Since(s0) / 4
+					l0 := time.Now()
+					sinkSecretLines = Lines(large)
+					largeDur = time.Since(l0)
+				} else {
+					l0 := time.Now()
+					sinkSecretLines = Lines(large)
+					largeDur = time.Since(l0)
+					s0 := time.Now()
+					for range 4 {
+						sinkSecretLines = Lines(small)
+					}
+					smallDur = time.Since(s0) / 4
+				}
+				ratio := largeDur.Seconds() / max(smallDur.Seconds(), 1e-6)
+				if ratio < bestRatio {
+					bestRatio = ratio
+					bestLarge = largeDur
+					bestSmall = smallDur
+				}
+				if ratio < 24.0 {
+					break
+				}
+			}
+			if len(sinkSecretLines) != 0 {
+				t.Errorf("%s: expected 0 secret lines, got %v", tc.name, sinkSecretLines)
+			}
+			if bestRatio >= 24.0 {
+				t.Errorf("%s grows faster than linearly: large=%v small=%v ratio=%.2fx (limit 24.0x)",
+					tc.name, bestLarge, bestSmall, bestRatio)
+			}
+			if bestLarge > 2*time.Second {
+				t.Errorf("%s took too long on <=1 MiB input: %v (limit 2s)", tc.name, bestLarge)
+			}
+			t.Logf("%s: len=%dB large=%v small=%v ratio=%.2fx", tc.name, len(large), bestLarge, bestSmall, bestRatio)
+
+			if tc.runOracle {
+				o0 := time.Now()
+				oracleGot := OracleLines(large)
+				oracleDur := time.Since(o0)
+				if !slices.Equal(oracleGot, sinkSecretLines) {
+					t.Errorf("%s: OracleLines=%v != Lines=%v", tc.name, oracleGot, sinkSecretLines)
+				}
+				if oracleDur > 2*time.Second {
+					t.Errorf("%s: OracleLines took too long: %v (limit 2s)", tc.name, oracleDur)
+				}
+				t.Logf("%s (oracle): len=%dB elapsed=%v", tc.name, len(large), oracleDur)
+			}
+		})
 	}
 }

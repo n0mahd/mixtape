@@ -1,6 +1,7 @@
 package secret
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 	"unicode"
@@ -50,32 +51,49 @@ type logicalLine struct {
 
 func oracleLogicalLines(lines []string) []logicalLine {
 	out := make([]logicalLine, 0, len(lines))
+	var buf []byte
+	hasCurrent := false
+	currentN := 0
+	hasOpenParen := false
+	hasCloseParen := false
 	open := false
+
+	flush := func() {
+		if hasCurrent {
+			out = append(out, logicalLine{num: currentN, line: string(buf)})
+			hasCurrent = false
+		}
+	}
+
 	for i, raw := range lines {
 		line := strings.TrimRight(raw, "\r")
 		t := strings.TrimLeftFunc(line, unicode.IsSpace)
 		continues := open && len(t) > 0 && (t[0] == '"' || t[0] == '\'')
-		if continues && len(out) > 0 {
-			last := &out[len(out)-1]
+		if continues && hasCurrent {
 			q := t[0]
-			if len(last.line) > 0 && last.line[len(last.line)-1] == q {
-				last.line = last.line[:len(last.line)-1] + t[1:]
-			} else {
-				last.line += t
+			seg := t
+			if len(buf) > 0 && buf[len(buf)-1] == q {
+				buf = buf[:len(buf)-1]
+				seg = t[1:]
+			}
+			buf = append(buf, seg...)
+			if strings.IndexByte(seg, ')') >= 0 {
+				hasCloseParen = true
 			}
 		} else {
-			out = append(out, logicalLine{num: i + 1, line: line})
+			flush()
+			hasCurrent = true
+			currentN = i + 1
+			buf = append(buf[:0], line...)
+			hasOpenParen = strings.IndexByte(line, '(') >= 0
+			hasCloseParen = strings.IndexByte(line, ')') >= 0
 		}
-		if len(out) > 0 {
-			trimmed := strings.TrimRightFunc(out[len(out)-1].line, unicode.IsSpace)
-			open = len(trimmed) > 0 &&
-				(trimmed[len(trimmed)-1] == '"' || trimmed[len(trimmed)-1] == '\'') &&
-				strings.IndexByte(trimmed, '(') >= 0 &&
-				strings.IndexByte(trimmed, ')') < 0
-		} else {
-			open = false
-		}
+		trimmed := bytes.TrimRightFunc(buf, unicode.IsSpace)
+		open = len(trimmed) > 0 &&
+			(trimmed[len(trimmed)-1] == '"' || trimmed[len(trimmed)-1] == '\'') &&
+			hasOpenParen && !hasCloseParen
 	}
+	flush()
 	joints := [4]string{`" + "`, `' + '`, `"+"`, `'+'`}
 	for i := range out {
 		for _, joint := range joints {
