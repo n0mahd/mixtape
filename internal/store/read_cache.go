@@ -505,7 +505,7 @@ func (p *statPrinter) tree(path string, depth int) {
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		if name != ".git" {
+		if name != ".git" && name != "node_modules" {
 			p.tree(filepath.Join(path, name), depth-1)
 		}
 	}
@@ -528,8 +528,19 @@ func (p *statPrinter) commits(root string) {
 }
 
 func (p *statPrinter) repo(root string) {
-	p.tree(root, 32)
+	p.tree(root, 12)
 	p.gitDir(root)
+}
+
+// RepoMetaFingerprint hashes each repo's .git metadata (HEAD, index, config,
+// packed-refs, FETCH_HEAD, logs/HEAD, and refs/) without blocking on RacyWindow.
+func RepoMetaFingerprint(roots []string) uint64 {
+	p := newStatPrinter()
+	for _, root := range roots {
+		p.gitDir(root)
+		p.entry(filepath.Join(root, ".git", "config"))
+	}
+	return p.h.Sum64()
 }
 
 // CommitFingerprint hashes each repo's local commit refs (HEAD, packed-refs,
@@ -597,7 +608,19 @@ func Fingerprint(sources Sources, extra []string) uint64 {
 		}
 	}
 	p.entry(filepath.Join(home, ".claude", "settings.local.json"))
-	p.tree(filepath.Join(home, ".claude", "projects"), 3)
+	claudeProjects := filepath.Join(home, ".claude", "projects")
+	if p.entry(claudeProjects) != nil {
+		if entries, err := os.ReadDir(claudeProjects); err == nil {
+			names := make([]string, len(entries))
+			for i, e := range entries {
+				names[i] = e.Name()
+			}
+			slices.Sort(names)
+			for _, name := range names {
+				p.tree(filepath.Join(claudeProjects, name, "memory"), 2)
+			}
+		}
+	}
 	p.entry(filepath.Join(home, ".claude", "plugins", "installed_plugins.json"))
 	p.entry(filepath.Join(home, T3AntigravityProvidersRel))
 	for _, cfgDir := range T3AntigravityConfigDirs(home) {

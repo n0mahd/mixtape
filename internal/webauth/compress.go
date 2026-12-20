@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // MinCompressSize is the minimum response payload size eligible for dynamic
@@ -50,7 +52,6 @@ var neverCompressPrefixes = []string{
 
 var neverCompressExact = map[string]struct{}{
 	"/gateway":             {},
-	"/mcp":                 {},
 	"/oauth/authorize":     {},
 	"/oauth/register":      {},
 	"/oauth/token":         {},
@@ -145,11 +146,57 @@ func DefaultGzipEncoder() GzipEncoder {
 // Encoding returns "gzip".
 func (GzipEncoder) Encoding() string { return "gzip" }
 
-// NewWriter creates a new gzip writer wrapping w.
+var gzipLevel5Pool = sync.Pool{
+	New: func() any {
+		zw, err := gzip.NewWriterLevel(io.Discard, 5)
+		if err != nil {
+			return nil
+		}
+		return zw
+	},
+}
+
+type pooledGzipWriter struct {
+	zw     *gzip.Writer
+	pool   *sync.Pool
+	closed atomic.Bool
+}
+
+func (p *pooledGzipWriter) Write(b []byte) (int, error) {
+	if p.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	return p.zw.Write(b)
+}
+
+func (p *pooledGzipWriter) Close() error {
+	if !p.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	zw := p.zw
+	p.zw = nil
+	if zw == nil {
+		return nil
+	}
+	err := zw.Close()
+	zw.Reset(io.Discard)
+	p.pool.Put(zw)
+	return err
+}
+
+// NewWriter creates or reuses a pooled gzip writer wrapping w.
 func (g GzipEncoder) NewWriter(w io.Writer) (io.WriteCloser, error) {
 	level := g.Level
 	if level == 0 {
 		level = 5
+	}
+	if level == 5 {
+		if v := gzipLevel5Pool.Get(); v != nil {
+			if zw, ok := v.(*gzip.Writer); ok && zw != nil {
+				zw.Reset(w)
+				return &pooledGzipWriter{zw: zw, pool: &gzipLevel5Pool}, nil
+			}
+		}
 	}
 	return gzip.NewWriterLevel(w, level)
 }
@@ -344,7 +391,7 @@ func (w *compressResponseWriter) Write(p []byte) (int, error) {
 	}
 	if !w.shouldCompressNow() {
 		w.startPlain()
-		if _, err := w.ResponseWriter.Write(w.buf.Bytes()); err != nil {
+		if _, err := w.ResponseWriter.Write(w.buf.Bytes()); err != nil { // #nosec G705 -- transparent compression middleware passthrough
 			return 0, err
 		}
 		w.buf.Reset()
@@ -353,7 +400,7 @@ func (w *compressResponseWriter) Write(p []byte) (int, error) {
 	if err := w.startCompressed(); err != nil {
 		// Fall back to identity if compressor init fails.
 		w.startPlain()
-		if _, wErr := w.ResponseWriter.Write(w.buf.Bytes()); wErr != nil {
+		if _, wErr := w.ResponseWriter.Write(w.buf.Bytes()); wErr != nil { // #nosec G705 -- transparent compression middleware passthrough
 			return 0, wErr
 		}
 		w.buf.Reset()

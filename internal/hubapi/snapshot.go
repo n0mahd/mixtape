@@ -15,8 +15,11 @@ const (
 	// a background refresh begins.
 	SnapshotTTL = 3 * time.Second
 	// SnapshotWatchInterval is how often the background store watcher polls for
-	// outside filesystem edits.
+	// outside filesystem edits while at least one /ui/events SSE client is connected.
 	SnapshotWatchInterval = 2 * time.Second
+	// SnapshotWatchIdleInterval is how often the background store watcher polls
+	// when no /ui/events SSE clients are connected.
+	SnapshotWatchIdleInterval = 30 * time.Second
 	// MemoMaxAge caps how long a keyed Memo entry is retained even if its key matches.
 	MemoMaxAge = 60 * time.Second
 )
@@ -194,19 +197,64 @@ type Slices struct {
 	Machine    *Slot[*MachineFacts]
 	Full       *Slot[*Snapshot]
 
-	watchOnce sync.Once
-	watchStop context.CancelFunc
+	watchOnce       sync.Once
+	watchStop       context.CancelFunc
+	watchMu         sync.Mutex
+	activeInterval  time.Duration
+	idleInterval    time.Duration
+	subscriberCount func() int
 }
 
 // NewSlices initializes a fresh Slices container.
 func NewSlices() *Slices {
 	return &Slices{
-		Cache:    store.NewReadCache(),
-		Catalog:  NewSlot[*catalog.StoreCatalog](),
-		Projects: NewSlot[[]catalog.ProjectView](),
-		Machine:  NewSlot[*MachineFacts](),
-		Full:     NewSlot[*Snapshot](),
+		Cache:          store.NewReadCache(),
+		Catalog:        NewSlot[*catalog.StoreCatalog](),
+		Projects:       NewSlot[[]catalog.ProjectView](),
+		Machine:        NewSlot[*MachineFacts](),
+		Full:           NewSlot[*Snapshot](),
+		activeInterval: SnapshotWatchInterval,
+		idleInterval:   SnapshotWatchIdleInterval,
 	}
+}
+
+// SetSubscriberCount configures a callback reporting the number of live
+// /ui/events SSE subscribers so Watch can back off when idle.
+func (sl *Slices) SetSubscriberCount(fn func() int) {
+	sl.watchMu.Lock()
+	sl.subscriberCount = fn
+	sl.watchMu.Unlock()
+}
+
+// SetWatchIntervals overrides the active and idle polling intervals (used by
+// tests for deterministic timing).
+func (sl *Slices) SetWatchIntervals(active, idle time.Duration) {
+	sl.watchMu.Lock()
+	if active > 0 {
+		sl.activeInterval = active
+	}
+	if idle > 0 {
+		sl.idleInterval = idle
+	}
+	sl.watchMu.Unlock()
+}
+
+func (sl *Slices) nextWatchInterval() time.Duration {
+	sl.watchMu.Lock()
+	active := sl.activeInterval
+	idle := sl.idleInterval
+	subFn := sl.subscriberCount
+	sl.watchMu.Unlock()
+	if active <= 0 {
+		active = SnapshotWatchInterval
+	}
+	if idle <= 0 {
+		idle = SnapshotWatchIdleInterval
+	}
+	if subFn != nil && subFn() == 0 {
+		return idle
+	}
+	return active
 }
 
 // Invalidate bumps the generation counter without blocking so the very next
@@ -216,19 +264,20 @@ func (sl *Slices) Invalidate() uint64 {
 }
 
 // Watch starts the background store fingerprint poller once. Calling StopWatch
-// terminates it cleanly.
+// terminates it cleanly. When a subscriber-count callback is wired and reports
+// zero connected /ui/events clients, Watch backs off to the idle interval.
 func (sl *Slices) Watch(sources store.Sources, extra []string) {
 	sl.watchOnce.Do(func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		sl.watchStop = cancel
 		extraCopy := append([]string(nil), extra...)
 		go func() {
-			ticker := time.NewTicker(SnapshotWatchInterval)
-			defer ticker.Stop()
 			var (
 				last    uint64
 				hasLast bool
 			)
+			timer := time.NewTimer(sl.nextWatchInterval())
+			defer timer.Stop()
 			for {
 				fp := store.Fingerprint(sources, extraCopy)
 				if hasLast && fp != last {
@@ -236,10 +285,11 @@ func (sl *Slices) Watch(sources store.Sources, extra []string) {
 				}
 				last = fp
 				hasLast = true
+				timer.Reset(sl.nextWatchInterval())
 				select {
 				case <-ctx.Done():
 					return
-				case <-ticker.C:
+				case <-timer.C:
 				}
 			}
 		}()

@@ -101,7 +101,7 @@ var pageTemplates = []string{
 	"updates_all.html",
 }
 
-const defaultPageCacheCap = 6
+const defaultPageCacheCap = 24
 
 type cachedPage struct {
 	name string

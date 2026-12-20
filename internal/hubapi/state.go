@@ -425,12 +425,14 @@ func NewState(sources store.Sources, hubName string, others []string, writer *Wr
 		StateDir: stateDir,
 		UIEvents: uiEvents,
 	})
+	slices := NewSlices()
+	slices.SetSubscriberCount(uiEvents.SubscriberCount)
 	return &State{
 		Sources:       sources,
 		HubName:       hubName,
 		Others:        append([]string(nil), others...),
 		Writer:        writer,
-		Slices:        NewSlices(),
+		Slices:        slices,
 		Gateway:       gw,
 		TreePacks:     make(chan struct{}, MaxConcurrentPacks),
 		Cookies:       cookieHub,

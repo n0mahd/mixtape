@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -41,8 +42,14 @@ func TestBREACHCompressionGateAndMiddleware(t *testing.T) {
 	}
 
 	sameOrigin := http.Header{"Sec-Fetch-Site": []string{"same-origin"}}
+	if !MayCompress("/mcp", sameOrigin) {
+		t.Errorf("MayCompress(\"/mcp\", same-origin) = false, want true (HTML /mcp compresses; Remote MCP calls MarkNoCompress)")
+	}
+	if MayCompress("/mcp", http.Header{"Sec-Fetch-Site": []string{"cross-site"}}) {
+		t.Errorf("MayCompress(\"/mcp\", cross-site) = true, want false")
+	}
 	for _, path := range []string{
-		"/gateway/mixtape", "/gateway", "/mcp", "/oauth/token",
+		"/gateway/mixtape", "/gateway", "/oauth/token",
 		"/api/events", "/ui/events", "/api/source/knowledge/abc",
 		"/install", "/install/mxtp-linux-x86_64",
 		"/api/pair", "/api/cookies/sync", "/api/gateway/token",
@@ -496,5 +503,95 @@ func verifyQRCodeSyndromes(t *testing.T, qr *QRCode) {
 				t.Fatalf("block %d failed Reed-Solomon syndrome check: %x", b, rem)
 			}
 		}
+	}
+}
+
+func TestPooledGzipWriterDoubleCloseAndConcurrentRace(t *testing.T) {
+	enc := DefaultGzipEncoder()
+
+	// Double-Close must be a safe no-op and must never double-put to sync.Pool.
+	var buf bytes.Buffer
+	zw, err := enc.NewWriter(&buf)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	payload := strings.Repeat("pooled gzip writer double-close safety check ", 80)
+	if _, wErr := zw.Write([]byte(payload)); wErr != nil {
+		t.Fatalf("Write: %v", wErr)
+	}
+	if cErr := zw.Close(); cErr != nil {
+		t.Fatalf("first Close: %v", cErr)
+	}
+	if cErr := zw.Close(); cErr != nil {
+		t.Fatalf("second Close: %v", cErr)
+	}
+	if _, wErr := zw.Write([]byte("after-close")); wErr == nil {
+		t.Fatal("expected Write after Close to fail")
+	}
+
+	zr, err := gzip.NewReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	got, err := io.ReadAll(zr)
+	if cErr := zr.Close(); cErr != nil {
+		t.Fatalf("gzip.Reader Close: %v", cErr)
+	}
+	if err != nil || string(got) != payload {
+		t.Fatalf("round-trip mismatch after double-close: err=%v len=%d", err, len(got))
+	}
+
+	// Concurrent CompressMiddleware requests under -race.
+	mw := CompressMiddleware(enc)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		n, convErr := strconv.Atoi(r.URL.Query().Get("id"))
+		if convErr != nil {
+			t.Errorf("Atoi: %v", convErr)
+			return
+		}
+		if _, wErr := w.Write([]byte(strings.Repeat("worker-"+strconv.Itoa(n)+"-payload-data ", 90))); wErr != nil {
+			t.Errorf("handler Write: %v", wErr)
+		}
+	}))
+
+	var wg sync.WaitGroup
+	errs := make(chan string, 32)
+	for i := range 24 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			idStr := strconv.Itoa(id)
+			want := strings.Repeat("worker-"+idStr+"-payload-data ", 90)
+			for range 10 {
+				req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/skills?id="+idStr, nil)
+				req.Header.Set("Sec-Fetch-Site", "same-origin")
+				req.Header.Set("Accept-Encoding", "gzip")
+				rec := httptest.NewRecorder()
+				mw.ServeHTTP(rec, req)
+				if rec.Header().Get("Content-Encoding") != "gzip" {
+					errs <- "missing gzip Content-Encoding"
+					return
+				}
+				r, rErr := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+				if rErr != nil {
+					errs <- "gzip.NewReader: " + rErr.Error()
+					return
+				}
+				dec, dErr := io.ReadAll(r)
+				if cErr := r.Close(); cErr != nil {
+					errs <- "gzip.Reader Close: " + cErr.Error()
+					return
+				}
+				if dErr != nil || string(dec) != want {
+					errs <- "decompressed body mismatch for worker " + idStr
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatal(msg)
 	}
 }
