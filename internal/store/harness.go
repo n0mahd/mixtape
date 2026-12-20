@@ -498,6 +498,9 @@ func parseHooksJSON(kind harness.Kind, data []byte) []catalog.FoundHook {
 	if err := json.Unmarshal(trimmed, &root); err != nil {
 		return nil
 	}
+	if kind == harness.HarnessAntigravity {
+		return parseAntigravityHooksJSON(root)
+	}
 	hooksObj, ok := root["hooks"].(map[string]any)
 	if !ok {
 		return nil
@@ -515,43 +518,82 @@ func parseHooksJSON(kind harness.Kind, data []byte) []catalog.FoundHook {
 		if !ok {
 			continue
 		}
-		for _, item := range rawList {
-			entry, ok := item.(map[string]any)
-			if !ok {
-				continue
+		out = append(out, parseHookEventArray(kind, event, rawList)...)
+	}
+	return out
+}
+
+func parseAntigravityHooksJSON(root map[string]any) []catalog.FoundHook {
+	keys := make([]string, 0, len(root))
+	for k := range root {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var out []catalog.FoundHook
+	for _, k := range keys {
+		if strings.HasPrefix(k, harness.AntigravityPrefix) {
+			continue
+		}
+		switch v := root[k].(type) {
+		case []any:
+			out = append(out, parseHookEventArray(harness.HarnessAntigravity, k, v)...)
+		case map[string]any:
+			subKeys := make([]string, 0, len(v))
+			for sk := range v {
+				subKeys = append(subKeys, sk)
 			}
-			// Direct handler format (Antigravity, Copilot, or flat entries).
-			if cmd := extractHookCommand(kind, entry); cmd != "" {
-				out = append(out, catalog.FoundHook{
-					Event:   event,
-					Matcher: extractMatcher(entry),
-					Command: cmd,
-					Timeout: extractTimeout(kind, entry),
-				})
-				continue
-			}
-			// Nested matcher group format (Claude Code, Codex, Gemini, Grok).
-			matcher := extractMatcher(entry)
-			nested, ok := entry["hooks"].([]any)
-			if !ok {
-				continue
-			}
-			for _, sub := range nested {
-				handler, ok := sub.(map[string]any)
+			sort.Strings(subKeys)
+			for _, sk := range subKeys {
+				rawList, ok := v[sk].([]any)
 				if !ok {
 					continue
 				}
-				cmd := extractHookCommand(kind, handler)
-				if cmd == "" {
-					continue
-				}
-				out = append(out, catalog.FoundHook{
-					Event:   event,
-					Matcher: matcher,
-					Command: cmd,
-					Timeout: extractTimeout(kind, handler),
-				})
+				out = append(out, parseHookEventArray(harness.HarnessAntigravity, sk, rawList)...)
 			}
+		}
+	}
+	return out
+}
+
+func parseHookEventArray(kind harness.Kind, event string, rawList []any) []catalog.FoundHook {
+	var out []catalog.FoundHook
+	for _, item := range rawList {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		// Direct handler format (Antigravity, Copilot, or flat entries).
+		if cmd := extractHookCommand(kind, entry); cmd != "" {
+			out = append(out, catalog.FoundHook{
+				Event:   event,
+				Matcher: extractMatcher(entry),
+				Command: cmd,
+				Timeout: extractTimeout(kind, entry),
+			})
+			continue
+		}
+		// Nested matcher group format (Claude Code, Codex, Gemini, Grok, Antigravity tool events).
+		matcher := extractMatcher(entry)
+		nested, ok := entry["hooks"].([]any)
+		if !ok {
+			continue
+		}
+		for _, sub := range nested {
+			handler, ok := sub.(map[string]any)
+			if !ok {
+				continue
+			}
+			cmd := extractHookCommand(kind, handler)
+			if cmd == "" {
+				continue
+			}
+			out = append(out, catalog.FoundHook{
+				Event:   event,
+				Matcher: matcher,
+				Command: cmd,
+				Timeout: extractTimeout(kind, handler),
+			})
 		}
 	}
 	return out

@@ -137,10 +137,11 @@ func HookFileFor(kind harness.Kind, configPath string) string {
 }
 
 type configStep struct {
-	what   string
-	wanted bool
-	render func(cur []byte) (harness.Change, error)
-	after  func(changed bool)
+	what       string
+	wanted     bool
+	createMode fs.FileMode
+	render     func(cur []byte) (harness.Change, error)
+	after      func(changed bool)
 }
 
 type configComposer struct {
@@ -262,13 +263,22 @@ func (c *configComposer) applyToPlan(home string, plan *Plan) {
 			continue
 		}
 		why := formatConfigWhy(changedWhats)
+		mode := fs.FileMode(0o644)
+		for _, s := range steps {
+			if s.createMode != 0 {
+				mode = s.createMode
+			}
+		}
+		if hasOrig && info != nil {
+			mode = info.Mode().Perm()
+		}
 		plan.Actions = append(plan.Actions, Action{
 			Kind:        ActionWriteFile,
 			Path:        absPath,
 			Bytes:       working,
 			Expected:    orig,
 			HasExpected: hasOrig,
-			Mode:        0o644,
+			Mode:        mode,
 			KeepBefore:  hasOrig,
 			Description: fmt.Sprintf("write %s (%s)", shown, why),
 		})
@@ -306,11 +316,7 @@ func formatConfigWhy(changed []string) string {
 }
 
 func isHarnessPresent(home string, l harness.Layout) bool {
-	if l.Marker == "" {
-		return false
-	}
-	_, err := os.Stat(filepath.Join(home, filepath.FromSlash(l.Marker)))
-	return err == nil
+	return store.IsHarnessPresent(home, l)
 }
 
 func planHomeSkills(home string, present []harness.Layout, desired Desired, managedRoots []string, cfgEdits *configComposer, plan *Plan) {
@@ -672,6 +678,23 @@ func planHooksAndClaudeSettings(home string, present []harness.Layout, desired D
 				wanted: len(wanted) > 0,
 				render: renderFn,
 			})
+			if kind == harness.HarnessAntigravity {
+				for _, cfgDir := range store.T3AntigravityConfigDirs(home) {
+					if !store.VerifyT3AntigravityConfigDir(home, cfgDir) {
+						continue
+					}
+					profileHooks := filepath.Join(cfgDir, "hooks.json")
+					if store.SymlinkPointsToGlobal(profileHooks, absPath) {
+						continue
+					}
+					cfgEdits.add(profileHooks, configStep{
+						what:       "hooks",
+						wanted:     len(wanted) > 0,
+						createMode: 0o600,
+						render:     renderFn,
+					})
+				}
+			}
 		}
 		if kind == harness.HarnessClaudeCode && desired.HasClaudeAgentsMD {
 			choice := desired.ClaudeAgentsMD

@@ -24,6 +24,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/git"
+	"github.com/n0mahd/mixtape/internal/harness"
 	"github.com/n0mahd/mixtape/internal/safefs"
 )
 
@@ -614,5 +615,115 @@ func TestGatewayTokenStoredUnderStateDir(t *testing.T) {
 	got, err := ReadGatewayToken(home)
 	if err != nil || got.Expose() != tok.Expose() {
 		t.Fatalf("ReadGatewayToken mismatch: err=%v", err)
+	}
+}
+
+func TestSyncAntigravityUserPromptHookAndT3Profile(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	knowledge := filepath.Join(tmp, "store", "knowledge")
+
+	// Prepare a user-prompt hook targeting Antigravity only.
+	hookDir := filepath.Join(knowledge, "hooks", "prompt-reminder")
+	if err := os.MkdirAll(hookDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	manifest := "description = \"Inject turn reminder\"\nevent = \"user-prompt\"\nrun = \"run.sh\"\ntimeout = 5\nharnesses = [\"antigravity\"]\n"
+	if err := os.WriteFile(filepath.Join(hookDir, "hook.toml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(hookDir, "run.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil { //nolint:gosec // executable hook script in test
+		t.Fatal(err)
+	}
+
+	// Standalone Antigravity config with an existing hand-edited hook.
+	agCfgDir := filepath.Join(home, ".gemini", "config")
+	if err := os.MkdirAll(agCfgDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	agHooksPath := filepath.Join(agCfgDir, "hooks.json")
+	if err := os.WriteFile(agHooksPath, []byte("{\n  \"hand-edit\": {\n    \"Stop\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"echo bye\"\n      }\n    ]\n  }\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// T3 isolated Antigravity profile (regular dir, no hooks.json yet).
+	t3ProfileA := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", strings.Repeat("a", 64), "config")
+	if err := os.MkdirAll(t3ProfileA, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// T3 isolated Antigravity profile whose hooks.json symlinks to ~/.gemini/config/hooks.json (must be skipped).
+	t3ProfileB := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", strings.Repeat("b", 64), "config")
+	if err := os.MkdirAll(t3ProfileB, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(agHooksPath, filepath.Join(t3ProfileB, "hooks.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	desired := ReadDesired(knowledge, "")
+	if len(desired.Hooks) != 1 || desired.Hooks[0].Hook.Event != harness.HookUserPrompt {
+		t.Fatalf("expected 1 user-prompt desired hook, got %+v", desired.Hooks)
+	}
+
+	paths := NewPaths(home)
+	managedRoots := []string{knowledge, paths.BuiltinSkills, paths.BuiltinT3Themes}
+	stateDir := filepath.Dir(paths.State)
+
+	plan1 := PlanMachine(home, desired, managedRoots, nil, stateDir)
+	if len(plan1.Conflicts) > 0 {
+		t.Fatalf("unexpected conflicts: %v", plan1.Conflicts)
+	}
+	res1 := ApplyPlan(plan1, NewKeeper(paths.Replaced, home, 1000))
+	if res1.Failed || len(res1.Problems) > 0 {
+		t.Fatalf("ApplyPlan failed: failed=%v problems=%v", res1.Failed, res1.Problems)
+	}
+
+	checkPreInvocation := func(path string, expectHandEdit bool) {
+		t.Helper()
+		raw, err := os.ReadFile(path) //nolint:gosec // test path under t.TempDir()
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("parse %s: %v\n%s", path, err, raw)
+		}
+		if expectHandEdit {
+			if _, ok := doc["hand-edit"]; !ok {
+				t.Fatalf("%s lost hand-edit hook: %s", path, raw)
+			}
+		}
+		entry, ok := doc["mixtape:prompt-reminder"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s missing mixtape:prompt-reminder: %s", path, raw)
+		}
+		arr, ok := entry["PreInvocation"].([]any)
+		if !ok || len(arr) != 1 {
+			t.Fatalf("%s expected flat PreInvocation array of len 1, got %s", path, raw)
+		}
+		handler, ok := arr[0].(map[string]any)
+		if !ok {
+			t.Fatalf("%s handler not an object: %s", path, raw)
+		}
+		if _, hasMatcher := handler["matcher"]; hasMatcher {
+			t.Fatalf("%s PreInvocation handler must not have matcher wrapper: %s", path, raw)
+		}
+		if handler["type"] != "command" || handler["command"] != scriptPath || handler["timeout"] != float64(5) {
+			t.Fatalf("%s unexpected handler: %+v", path, handler)
+		}
+	}
+
+	checkPreInvocation(agHooksPath, true)
+	t3HooksA := filepath.Join(t3ProfileA, "hooks.json")
+	checkPreInvocation(t3HooksA, false)
+	if info, err := os.Stat(t3HooksA); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 on new T3 profile hooks.json, got mode=%v err=%v", info.Mode().Perm(), err)
+	}
+
+	// Second pass must be a silent no-op.
+	plan2 := PlanMachine(home, desired, managedRoots, nil, stateDir)
+	if len(plan2.Actions) != 0 || len(plan2.Conflicts) != 0 {
+		t.Fatalf("expected no-op second pass, got actions=%d conflicts=%v", len(plan2.Actions), plan2.Conflicts)
 	}
 }

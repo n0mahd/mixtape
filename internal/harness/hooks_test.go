@@ -299,9 +299,31 @@ func TestHooksCodexAndAntigravity(t *testing.T) {
 		"safety-gate",
 		"mixtape:guard",
 		"mixtape:session-note",
+		"mixtape:prompt-log",
 	}
 	if !slices.Equal(obj.Keys(), wantKeys) {
 		t.Fatalf("antigravity keys: %v vs %v", obj.Keys(), wantKeys)
+	}
+	pl, okPL := obj.Get("mixtape:prompt-log").AsObject()
+	if !okPL {
+		t.Fatalf("missing mixtape:prompt-log object")
+	}
+	preInv, okPI := pl.Get("PreInvocation").AsArray()
+	if !okPI || len(preInv) != 1 {
+		t.Fatalf("expected flat PreInvocation array of length 1, got %v", pl.Get("PreInvocation"))
+	}
+	piHandler, okPIH := preInv[0].AsObject()
+	if !okPIH || piHandler.Has("matcher") || piHandler.Has("hooks") {
+		t.Fatalf("expected flat handler without matcher wrapper, got %v", preInv[0])
+	}
+	if typ, _ := piHandler.Get("type").AsString(); typ != "command" {
+		t.Fatalf("PreInvocation type=%q", typ)
+	}
+	if cmd, _ := piHandler.Get("command").AsString(); cmd != "/opt/mixtape/store/hooks/prompt-log/run.sh" {
+		t.Fatalf("PreInvocation command=%q", cmd)
+	}
+	if to, _ := piHandler.Get("timeout").AsUint64(); to != 5 {
+		t.Fatalf("PreInvocation timeout=%d", to)
 	}
 	sg, _ := obj.Get("safety-gate").AsObject()
 	if en, ok := sg.Get("enabled").AsBool(); !ok || en {
@@ -563,15 +585,57 @@ func TestHooksAntigravityAndGeminiReplacesGolden(t *testing.T) {
 		t.Fatalf("antigravity leftovers: %v", left)
 	}
 
-	// Unsupported UserPrompt event skipped by Antigravity.
-	upBefore := []byte("{\n  \"pre_user_prompt\": [\n    {\n      \"command\": \"python3 ~/.gemini/hooks/prompt.py\"\n    }\n  ]\n}\n")
+	// UserPrompt maps to flat-array PreInvocation in Antigravity, replacing legacy
+	// pre_user_prompt / PreInvocation hand-edited entries while preserving other hand edits.
+	upBefore := []byte("{\n  \"keep-hand\": {\n    \"PreInvocation\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"echo keep-me\"\n      }\n    ]\n  },\n  \"pre_user_prompt\": [\n    {\n      \"command\": \"python3 ~/.gemini/hooks/prompt.py\"\n    }\n  ]\n}\n")
 	upHook := testHook("prompt-log", HookUserPrompt, "", false, 0, false)
 	upHook.Replaces, upHook.HasReplaces = "python3 ~/.gemini/hooks/prompt.py", true
-	if got := ReplacedAntigravityHandlers(upBefore, []ManagedHook{upHook}); len(got) != 0 {
-		t.Fatalf("expected empty replaced for user-prompt, got %v", got)
+	if got := ReplacedAntigravityHandlers(upBefore, []ManagedHook{upHook}); !slices.Equal(got, []string{"prompt-log"}) {
+		t.Fatalf("expected prompt-log replaced for user-prompt, got %v", got)
 	}
-	if chUP, errUP := AntigravityHooks(upBefore, []ManagedHook{upHook}); errUP != nil || chUP.Kind != ChangeUnchanged {
-		t.Fatalf("expected Unchanged for user-prompt: %v %v", chUP.Kind, errUP)
+	chUP, errUP := AntigravityHooks(upBefore, []ManagedHook{upHook})
+	if errUP != nil {
+		t.Fatal(errUP)
+	}
+	upOut := requireWrite(t, chUP)
+	upObj, _ := mustParseJSON(t, upOut).AsObject()
+	if !slices.Equal(upObj.Keys(), []string{"keep-hand", "mixtape:prompt-log"}) {
+		t.Fatalf("unexpected keys after user-prompt replace: %v", upObj.Keys())
+	}
+	plObj, _ := upObj.Get("mixtape:prompt-log").AsObject()
+	plArr, okPLArr := plObj.Get("PreInvocation").AsArray()
+	if !okPLArr || len(plArr) != 1 {
+		t.Fatalf("expected flat PreInvocation array, got %v", plObj.Get("PreInvocation"))
+	}
+	plH, _ := plArr[0].AsObject()
+	if plH.Has("matcher") || plH.Has("hooks") {
+		t.Fatalf("expected flat handler without matcher wrapper")
+	}
+	if cmd, _ := plH.Get("command").AsString(); cmd != "/opt/mixtape/store/hooks/prompt-log/run.sh" {
+		t.Fatalf("unexpected PreInvocation command: %q", cmd)
+	}
+	if againUP, errA := AntigravityHooks(upOut, []ManagedHook{upHook}); errA != nil || againUP.Kind != ChangeUnchanged {
+		t.Fatalf("antigravity user-prompt not idempotent: %v %v", againUP.Kind, errA)
+	}
+	if leftUP := ReplacedAntigravityHandlers(upOut, []ManagedHook{upHook}); len(leftUP) != 0 {
+		t.Fatalf("antigravity user-prompt leftovers: %v", leftUP)
+	}
+	// Removing the managed user-prompt hook leaves hand-edited PreInvocation intact.
+	chUPRm, errUPRm := AntigravityHooks(upOut, nil)
+	if errUPRm != nil {
+		t.Fatal(errUPRm)
+	}
+	upRmObj, _ := mustParseJSON(t, requireWrite(t, chUPRm)).AsObject()
+	if !slices.Equal(upRmObj.Keys(), []string{"keep-hand"}) {
+		t.Fatalf("unexpected keys after user-prompt remove: %v", upRmObj.Keys())
+	}
+
+	// Replacing a named PreInvocation hook also matches PreInvocation event name.
+	upNamedBefore := []byte("{\n  \"custom-prompt\": {\n    \"PreInvocation\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"python3 ~/.gemini/hooks/prompt.py\",\n        \"timeout\": 5\n      }\n    ]\n  }\n}\n")
+	upNamedHook := testHook("prompt-log", HookUserPrompt, "", false, 5, true)
+	upNamedHook.Replaces, upNamedHook.HasReplaces = "python3 ~/.gemini/hooks/prompt.py", true
+	if got := ReplacedAntigravityHandlers(upNamedBefore, []ManagedHook{upNamedHook}); !slices.Equal(got, []string{"prompt-log"}) {
+		t.Fatalf("expected prompt-log replaced for named PreInvocation, got %v", got)
 	}
 
 	// Gemini replaces golden.

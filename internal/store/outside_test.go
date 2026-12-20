@@ -222,3 +222,63 @@ func TestOutsideSkillsHooksSubagentsAndT3Antigravity(t *testing.T) {
 		t.Fatalf("expected ClaudeLinkMissing, got %v", st)
 	}
 }
+
+func TestOutsideAntigravityPreInvocationHook(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	knowledge := filepath.Join(home, "Knowledge")
+	if err := os.MkdirAll(knowledge, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hand-edited PreInvocation hook alongside a Mixtape-managed hook in ~/.gemini/config/hooks.json.
+	agHooksPath := filepath.Join(home, ".gemini", "config", "hooks.json")
+	mustWriteTestFile(t, agHooksPath, `{
+  "turn-reminder": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ~/.gemini/hooks/remind.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "mixtape:managed-prompt": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/opt/mixtape/store/hooks/managed-prompt/run.sh",
+        "timeout": 5
+      }
+    ]
+  }
+}`)
+
+	// Isolated T3 Antigravity profile with its own hand-edited pre_invocation hook.
+	t3Cfg := filepath.Join(home, filepath.FromSlash(T3AntigravityProvidersRel), strings.Repeat("a", 64), "config")
+	mustWriteTestFile(t, filepath.Join(t3Cfg, "hooks.json"), `{
+  "pre_invocation": [
+    {
+      "type": "command",
+      "command": "bash ~/.gemini/hooks/t3-remind.sh"
+    }
+  ]
+}`)
+
+	srcs := Sources{Home: home, Knowledge: knowledge}
+	hooks := ScanOutsideHooks(srcs, catalog.Keep{}, "")
+	if len(hooks) != 2 {
+		t.Fatalf("expected 2 outside Antigravity hooks (excluding mixtape:*), got %d: %+v", len(hooks), hooks)
+	}
+	for _, h := range hooks {
+		if h.Kind != kernel.HarnessAntigravity {
+			t.Fatalf("expected Antigravity kind, got %v", h.Kind)
+		}
+		if h.MixtapeEvent == nil || *h.MixtapeEvent != catalog.HookUserPrompt {
+			t.Fatalf("expected MixtapeEvent=user-prompt for %+v, got %v", h, h.MixtapeEvent)
+		}
+		if hard := h.HardBlocked(); hard != "" {
+			t.Fatalf("expected PreInvocation hook not hard-blocked, got %q", hard)
+		}
+	}
+}
