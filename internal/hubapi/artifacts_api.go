@@ -424,7 +424,7 @@ func (s *State) HandleAPIArtifactPromote(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, art)
 }
 
-// HandleAPIArtifactCommentsGet serves `GET /api/artifacts/{slug}/comments`.
+// HandleAPIArtifactCommentsGet serves `GET /api/artifacts/{slug}/comments[?version=N&unresolved=true]`.
 func (s *State) HandleAPIArtifactCommentsGet(w http.ResponseWriter, r *http.Request) {
 	by, ok := s.artifactCaller(w, r)
 	if !ok {
@@ -438,6 +438,25 @@ func (s *State) HandleAPIArtifactCommentsGet(w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
+	}
+	var wantVersion *uint32
+	if rawV := strings.TrimSpace(r.URL.Query().Get("version")); rawV != "" {
+		n, perr := strconv.ParseUint(rawV, 10, 32)
+		if perr != nil || n == 0 {
+			writeJSONError(w, http.StatusBadRequest, "Invalid version filter.")
+			return
+		}
+		v := uint32(n)
+		wantVersion = &v
+	}
+	unresolvedOnly := false
+	if rawU := strings.TrimSpace(r.URL.Query().Get("unresolved")); rawU != "" {
+		if strings.EqualFold(rawU, "true") || rawU == "1" {
+			unresolvedOnly = true
+		} else if !strings.EqualFold(rawU, "false") && rawU != "0" {
+			writeJSONError(w, http.StatusBadRequest, "Invalid unresolved filter.")
+			return
+		}
 	}
 	art, err := st.Get(slug)
 	if err != nil {
@@ -453,7 +472,17 @@ func (s *State) HandleAPIArtifactCommentsGet(w http.ResponseWriter, r *http.Requ
 		writeArtifactStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"comments": list})
+	filtered := make([]artifacts.Comment, 0, len(list))
+	for _, c := range list {
+		if wantVersion != nil && uint32(c.Version) != *wantVersion {
+			continue
+		}
+		if unresolvedOnly && c.Resolved {
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"comments": filtered})
 }
 
 type apiCommentPostReq struct {

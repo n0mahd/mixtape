@@ -540,9 +540,6 @@ func (s *Server) unsentChangeCount() int {
 		v := *rev
 		manifest.DelegationsNotBefore = &v
 	}
-	if builds := hubapi.ClientBuilds(filepath.Join(wr.StateDir, "dist")); len(builds) > 0 {
-		manifest.ClientBuilds = builds
-	}
 	rawPrev, decErr := mcrypto.DecodeBase64URL(latest.Manifest)
 	if decErr != nil {
 		return 1
@@ -550,9 +547,6 @@ func (s *Server) unsentChangeCount() int {
 	var prevM mcrypto.Manifest
 	if json.Unmarshal(rawPrev, &prevM) != nil {
 		return 1
-	}
-	if hubapi.ManifestEqualContent(prevM, manifest) {
-		return 0
 	}
 	total := 0
 	prevByKind := make(map[string]string, len(prevM.Sources))
@@ -580,9 +574,6 @@ func (s *Server) unsentChangeCount() int {
 			}
 		}
 		total++
-	}
-	if total == 0 {
-		return 1
 	}
 	return total
 }

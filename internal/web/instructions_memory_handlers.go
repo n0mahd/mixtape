@@ -1538,10 +1538,112 @@ func (s *Server) handleClaudeAgentsMD(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleImportAllInstructions(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireOwnerForm(w, r); !ok {
+	form, _, ok := s.requireOwnerForm(w, r)
+	if !ok {
 		return
 	}
-	s.finishSave(w, r, "/instructions")
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	keepItems := snap.Catalog.Placements.Keep.Items
+	globalPath := filepath.Join(s.state.Sources.Knowledge, "AGENTS.md")
+	curBytes, rErr := safefs.ReadBoundedRegular(globalPath, 1024*1024)
+	curText := ""
+	if rErr == nil {
+		curText = string(curBytes)
+	}
+
+	type appendEntry struct {
+		label string
+		text  string
+	}
+	var entries []appendEntry
+	var approvedIDs []string
+
+	for _, oi := range snap.Outside.Instructions {
+		if oi.Kept {
+			continue
+		}
+		shown := s.shortenHome(oi.Path)
+		keepKey := catalog.KeepKey(catalog.KeepInstruction, shown)
+		if slices.Contains(keepItems, keepKey) || snap.Catalog.Placements.Keep.Keeps(catalog.KeepInstruction, shown) {
+			continue
+		}
+		raw, oErr := safefs.ReadBoundedRegular(oi.Path, 1024*1024)
+		if oErr != nil || !utf8.Valid(raw) {
+			continue
+		}
+		text := strings.TrimSpace(string(raw))
+		if text == "" || hubapi.NoSecret(shown, text) != nil {
+			continue
+		}
+		if strings.Contains(curText, text) {
+			continue
+		}
+		entries = append(entries, appendEntry{label: shown, text: text})
+	}
+
+	if s.state.Writer != nil {
+		for _, p := range s.state.Writer.Proposals.Waiting() {
+			if p.Proposal.Kind != catalog.ProposalInstruction {
+				continue
+			}
+			keepKey := catalog.RemoteKeepKey(catalog.KeepInstruction, p.Machine, p.Proposal.Found)
+			if slices.Contains(keepItems, keepKey) {
+				continue
+			}
+			files, fErr := p.DecodeFiles()
+			if fErr != nil || len(files) == 0 || !utf8.Valid(files[0].Data) {
+				continue
+			}
+			text := strings.TrimSpace(string(files[0].Data))
+			if text == "" || hubapi.NoSecret(p.Proposal.Found, text) != nil {
+				continue
+			}
+			entries = append(entries, appendEntry{
+				label: fmt.Sprintf("%s on %s", p.Proposal.Found, p.Machine),
+				text:  text,
+			})
+			approvedIDs = append(approvedIDs, p.ID)
+		}
+	}
+
+	next := "/instructions?done=instruction-merged"
+	if len(entries) == 0 {
+		s.finishSave(w, r, next)
+		return
+	}
+
+	var merged strings.Builder
+	merged.WriteString(strings.TrimRight(curText, "\n"))
+	for _, e := range entries {
+		if merged.Len() > 0 {
+			merged.WriteString("\n\n")
+		}
+		fmt.Fprintf(&merged, "<!-- Merged from %s -->\n%s", e.label, e.text)
+	}
+	merged.WriteByte('\n')
+
+	msg := fmt.Sprintf("Merge %s into Global AGENTS.md", webviews.Plural(len(entries), "instruction file", "instruction files"))
+	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.state.Sources.Knowledge,
+		Paths:   []string{"AGENTS.md"},
+		Message: msg,
+	}}, func() error {
+		return safefs.WriteAtomicPath(globalPath, []byte(merged.String()), 0o644)
+	}); cErr != nil {
+		hubapi.WriteChangeError(w, r, cErr)
+		return
+	}
+	if s.state.Writer != nil {
+		for _, id := range approvedIDs {
+			ignoreErr(s.state.Writer.Proposals.MarkDecided(id, catalog.ProposalApproved, "Merged into Global AGENTS.md.", nowUnix()))
+		}
+	}
+	s.finishSave(w, r, next)
 }
 
 // ---------------------------------------------------------------- Memory & Dreaming
@@ -1760,9 +1862,12 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var outGroups []webviews.OutsideNoteGroup
+	keepItems := snap.Catalog.Placements.Keep.Items
+	keptCount := 0
 	importableNotes := 0
 	for _, pn := range snap.Outside.ProjectNotes {
 		if pn.Kept {
+			keptCount += len(pn.Files)
 			continue
 		}
 		if projectSlug != "" && pn.Project != projectSlug {
@@ -1773,6 +1878,11 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 			srcPath := filepath.Join(pn.Dir, fName)
 			dstPath := filepath.Join(s.state.Sources.Knowledge, "memory", "projects", pn.Project, fName)
 			noteKey := pn.Project + ":" + fName
+			keepKey := catalog.KeepKey(catalog.KeepMemory, s.shortenHome(srcPath))
+			if slices.Contains(keepItems, keepKey) || slices.Contains(keepItems, noteKey) {
+				keptCount++
+				continue
+			}
 			state := "new"
 			lbl := ""
 			if dstRaw, dErr := safefs.ReadBoundedRegular(dstPath, 1024*1024); dErr == nil {
@@ -1805,6 +1915,74 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var strayGroups []webviews.StrayNoteGroup
+	if projectSlug == "" {
+		for _, sn := range snap.Outside.StrayNotes {
+			if sn.Kept {
+				keptCount += len(sn.Files)
+				continue
+			}
+			folderKey := filepath.Base(filepath.Dir(sn.Dir))
+			if folderKey == "" || folderKey == "." || folderKey == "/" {
+				folderKey = sn.Key
+			}
+			var sRows []webviews.StrayNoteRow
+			for _, fName := range sn.Files {
+				srcPath := filepath.Join(sn.Dir, fName)
+				shown := s.shortenHome(srcPath)
+				keepKey := catalog.KeepKey(catalog.KeepMemory, shown)
+				if slices.Contains(keepItems, keepKey) || snap.Catalog.Placements.Keep.Keeps(catalog.KeepMemory, shown) {
+					keptCount++
+					continue
+				}
+				slug := strayNoteSlug(folderKey, fName, s.state.Sources.Home)
+				dstPath := filepath.Join(s.state.Sources.Knowledge, "memory", slug+".md")
+				state := "new"
+				lbl := ""
+				blocked := ""
+				srcRaw, sErr := safefs.ReadBoundedRegular(srcPath, 1024*1024)
+				if sErr != nil {
+					state = "blocked"
+					blocked = "Could not read note."
+				} else if secErr := hubapi.NoSecret(fName, string(srcRaw)); secErr != nil {
+					state = "blocked"
+					blocked = secErr.Error()
+				} else if dstRaw, dErr := safefs.ReadBoundedRegular(dstPath, 1024*1024); dErr == nil {
+					if string(srcRaw) == string(dstRaw) {
+						state = "same"
+						lbl = "Same"
+					} else {
+						state = "differs"
+						lbl = "Differs"
+						importableNotes++
+					}
+				} else {
+					importableNotes++
+				}
+				sRows = append(sRows, webviews.StrayNoteRow{
+					File:    fName,
+					Slug:    slug,
+					State:   state,
+					Label:   lbl,
+					Blocked: blocked,
+					Key:     keepKey,
+				})
+			}
+			if len(sRows) > 0 {
+				strayGroups = append(strayGroups, webviews.StrayNoteGroup{
+					Name:   claudeProjectLabel(folderKey, s.state.Sources.Home),
+					Key:    folderKey,
+					Folder: s.shortenHome(sn.Dir),
+					Rows:   sRows,
+				})
+			}
+		}
+	}
+
+	remoteRows, keptRemote, importableRemote := s.buildRemoteOutsideNotes(snap, projectSlug)
+	keptCount += keptRemote
+	importableNotes += importableRemote
+
 	if r.URL.Query().Get("done") == "declined" {
 		page.Flash = "Declined."
 	}
@@ -1828,9 +2006,236 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 		Outside: webviews.OutsideMemoryView{
 			Project:    projectSlug,
 			Importable: importableNotes,
+			Kept:       keptCount,
 			Groups:     outGroups,
+			Stray:      strayGroups,
+			Remote:     remoteRows,
 		},
 	})
+}
+
+func claudeProjectLabel(folderKey, home string) string {
+	for _, marker := range []string{
+		"-Projects-", "-projects-", "-Code-", "-code-",
+		"-Repos-", "-repos-", "-Workspaces-", "-workspaces-",
+		"-workspace-", "-src-", "-dev-",
+	} {
+		if idx := strings.LastIndex(folderKey, marker); idx >= 0 {
+			if rest := folderKey[idx+len(marker):]; rest != "" {
+				return rest
+			}
+		}
+	}
+	var prefix strings.Builder
+	for _, r := range home {
+		if r == '/' || r == '.' {
+			prefix.WriteByte('-')
+		} else {
+			prefix.WriteRune(r)
+		}
+	}
+	if p := prefix.String() + "-"; strings.HasPrefix(folderKey, p) {
+		if rest := strings.TrimPrefix(folderKey, p); rest != "" {
+			return rest
+		}
+	}
+	for _, root := range []string{"-home-", "-Users-"} {
+		if strings.HasPrefix(folderKey, root) {
+			after := strings.TrimPrefix(folderKey, root)
+			if _, rest, ok := strings.Cut(after, "-"); ok && rest != "" {
+				return rest
+			}
+		}
+	}
+	return folderKey
+}
+
+func slugifyNotePart(raw string) string {
+	var b strings.Builder
+	lastDash := true
+	for _, r := range strings.ToLower(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			lastDash = false
+		} else if !lastDash {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func strayNoteSlug(folderKey, file, home string) string {
+	label := claudeProjectLabel(folderKey, home)
+	labelSlug := slugifyNotePart(label)
+	stem := strings.TrimSuffix(file, ".md")
+	stemSlug := slugifyNotePart(stem)
+	var combined string
+	switch {
+	case labelSlug != "" && stemSlug != "":
+		if stemSlug == labelSlug || strings.HasPrefix(stemSlug, labelSlug+"-") {
+			combined = stemSlug
+		} else {
+			combined = labelSlug + "-" + stemSlug
+		}
+	case labelSlug != "":
+		combined = labelSlug
+	case stemSlug != "":
+		combined = stemSlug
+	default:
+		combined = "stray-note"
+	}
+	if len(combined) > 64 {
+		combined = combined[:64]
+	}
+	combined = strings.TrimRight(combined, "-")
+	if sl, err := kernel.NewSlug(combined); err == nil {
+		return sl.String()
+	}
+	return "stray-note"
+}
+
+func (s *Server) buildRemoteOutsideNotes(snap *hubapi.Snapshot, projectSlug string) ([]webviews.RemoteOutsideNoteRow, int, int) {
+	if s.state == nil || s.state.Writer == nil {
+		return nil, 0, 0
+	}
+	keepItems := snap.Catalog.Placements.Keep.Items
+	waiting := s.state.Writer.Proposals.Waiting()
+	type seenKey struct {
+		machine string
+		shown   string
+	}
+	seen := make(map[seenKey]bool)
+	var rows []webviews.RemoteOutsideNoteRow
+	keptCount := 0
+	importable := 0
+
+	for _, cl := range s.state.Writer.Clients.List() {
+		if cl.Report == nil || strings.EqualFold(cl.Machine, s.state.HubName) {
+			continue
+		}
+		machineLower := strings.ToLower(cl.Machine)
+		for _, note := range cl.Report.MemoryOutside {
+			noteProj := ""
+			if note.Project != nil {
+				noteProj = note.Project.String()
+			}
+			if projectSlug != "" && noteProj != projectSlug {
+				continue
+			}
+			keepKey := catalog.RemoteKeepKey(catalog.KeepMemory, cl.Machine, note.Shown)
+			if slices.Contains(keepItems, keepKey) {
+				keptCount++
+				continue
+			}
+			sk := seenKey{machine: machineLower, shown: note.Shown}
+			if seen[sk] {
+				continue
+			}
+			seen[sk] = true
+
+			var matchedProp *hubapi.StoredProposal
+			for i := range waiting {
+				p := &waiting[i]
+				if p.Proposal.Kind != catalog.ProposalNote || p.ClientID != cl.ID {
+					continue
+				}
+				if p.Proposal.Found == note.Shown {
+					matchedProp = p
+					break
+				}
+			}
+			if matchedProp == nil {
+				for i := range waiting {
+					p := &waiting[i]
+					if p.Proposal.Kind != catalog.ProposalNote || p.ClientID != cl.ID {
+						continue
+					}
+					pProj := ""
+					if p.Proposal.Project != nil {
+						pProj = p.Proposal.Project.String()
+					}
+					if pProj == noteProj && len(p.Proposal.Files) > 0 && p.Proposal.Files[0].Path == note.File {
+						matchedProp = p
+						break
+					}
+				}
+			}
+
+			var destRel string
+			if noteProj != "" {
+				destRel = fmt.Sprintf("memory/projects/%s/%s", noteProj, note.File)
+			} else {
+				slug := strayNoteSlug(note.FolderKey, note.File, s.state.Sources.Home)
+				destRel = fmt.Sprintf("memory/%s.md", slug)
+			}
+			storeBytes, sErr := safefs.ReadBoundedRegular(filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(destRel)), 1024*1024)
+			hasStore := sErr == nil
+
+			var state, noteMsg, propID string
+			if note.HasSecret || (note.Blocked != nil && *note.Blocked != "") {
+				msg := "Holds what looks like a secret; secrets never go in git. Remove the secret first"
+				if note.Blocked != nil && *note.Blocked != "" {
+					msg = *note.Blocked
+				}
+				state = "blocked"
+				noteMsg = strings.ReplaceAll(msg+".", "..", ".")
+			} else if matchedProp != nil {
+				var incoming []byte
+				if dec, dErr := matchedProp.DecodeFiles(); dErr == nil && len(dec) > 0 {
+					incoming = dec[0].Data
+				}
+				if hasStore && incoming != nil {
+					if string(storeBytes) == string(incoming) {
+						continue
+					}
+					state = "differs"
+					noteMsg = fmt.Sprintf("Mixtape has another copy at %s. Review the proposal from %s above.", destRel, cl.Machine)
+					propID = matchedProp.ID
+				} else {
+					state = "new"
+					noteMsg = fmt.Sprintf("Staged from %s. Import copies it into %s and syncs it to your machines.", cl.Machine, destRel)
+					propID = matchedProp.ID
+					importable++
+				}
+			} else if hasStore {
+				state = "same"
+				noteMsg = fmt.Sprintf("Mixtape already has a note at %s.", destRel)
+			} else {
+				state = "pending"
+				noteMsg = fmt.Sprintf("Waiting for %s to stage this note on its next check-in.", cl.Machine)
+			}
+
+			scopeLabel := "Global"
+			if noteProj != "" {
+				scopeLabel = noteProj
+			} else if note.FolderKey != "" {
+				scopeLabel = claudeProjectLabel(note.FolderKey, s.state.Sources.Home) + " → Global"
+			}
+			rows = append(rows, webviews.RemoteOutsideNoteRow{
+				File:       note.File,
+				Machine:    cl.Machine,
+				ScopeLabel: scopeLabel,
+				Shown:      note.Shown,
+				State:      state,
+				Note:       noteMsg,
+				ProposalID: propID,
+				KeepKey:    keepKey,
+			})
+		}
+	}
+
+	sort.Slice(rows, func(i, j int) bool {
+		mi, mj := strings.ToLower(rows[i].Machine), strings.ToLower(rows[j].Machine)
+		if mi != mj {
+			return mi < mj
+		}
+		if rows[i].File != rows[j].File {
+			return rows[i].File < rows[j].File
+		}
+		return rows[i].Shown < rows[j].Shown
+	})
+	return rows, keptCount, importable
 }
 
 func (s *Server) handleMemoryDetail(w http.ResponseWriter, r *http.Request) {
@@ -2428,7 +2833,71 @@ func (s *Server) handleImportNote(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleImportStrayNote(w http.ResponseWriter, r *http.Request) {
-	s.handleImportNote(w, r)
+	form, _, ok := s.requireOwnerForm(w, r)
+	if !ok {
+		return
+	}
+	key := strings.TrimSpace(form.Get("key"))
+	if key == "" {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid stray note key.")
+		return
+	}
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	var srcPath, folderKey, fName string
+	for _, sn := range snap.Outside.StrayNotes {
+		fk := filepath.Base(filepath.Dir(sn.Dir))
+		if fk == "" || fk == "." || fk == "/" {
+			fk = sn.Key
+		}
+		for _, candidate := range sn.Files {
+			p := filepath.Join(sn.Dir, candidate)
+			kKey := catalog.KeepKey(catalog.KeepMemory, s.shortenHome(p))
+			if key == kKey || key == fk+":"+candidate {
+				srcPath = p
+				folderKey = fk
+				fName = candidate
+				break
+			}
+		}
+		if srcPath != "" {
+			break
+		}
+	}
+	if srcPath == "" {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Outside note not found.")
+		return
+	}
+	raw, rErr := safefs.ReadBoundedRegular(srcPath, 1024*1024)
+	if rErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Could not read note.")
+		return
+	}
+	if sErr := hubapi.NoSecret(fName, string(raw)); sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+		return
+	}
+	slug := strayNoteSlug(folderKey, fName, s.state.Sources.Home)
+	dstRel := fmt.Sprintf("memory/%s.md", slug)
+	dstFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(dstRel))
+	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.state.Sources.Knowledge,
+		Paths:   []string{dstRel},
+		Message: fmt.Sprintf("Bring stray note %s into Global memory", fName),
+	}}, func() error {
+		if mkErr := os.MkdirAll(filepath.Dir(dstFull), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree memory dir
+			return mkErr
+		}
+		return safefs.WriteAtomicPath(dstFull, raw, 0o644)
+	}); cErr != nil {
+		hubapi.WriteChangeError(w, r, cErr)
+		return
+	}
+	s.finishSave(w, r, "/memory?done=imported")
 }
 
 func (s *Server) handleImportAllNotes(w http.ResponseWriter, r *http.Request) {
@@ -2441,14 +2910,22 @@ func (s *Server) handleImportAllNotes(w http.ResponseWriter, r *http.Request) {
 		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
 		return
 	}
+	scopeProj := strings.TrimSpace(form.Get("scope"))
+	keepItems := snap.Catalog.Placements.Keep.Items
 	type noteWrite struct {
 		rel  string
 		data []byte
 	}
 	var batch []noteWrite
 	var paths []string
+	planned := make(map[string]bool)
+	var approvedPropIDs []string
+
 	for _, pn := range snap.Outside.ProjectNotes {
 		if pn.Kept {
+			continue
+		}
+		if scopeProj != "" && pn.Project != scopeProj {
 			continue
 		}
 		ownIndex := slices.Contains(pn.Files, "index.md")
@@ -2458,6 +2935,10 @@ func (s *Server) handleImportAllNotes(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			srcPath := filepath.Join(pn.Dir, fName)
+			keepKey := catalog.KeepKey(catalog.KeepMemory, s.shortenHome(srcPath))
+			if slices.Contains(keepItems, keepKey) {
+				continue
+			}
 			raw, rErr := safefs.ReadBoundedRegular(srcPath, 1024*1024)
 			if rErr != nil {
 				continue
@@ -2470,6 +2951,10 @@ func (s *Server) handleImportAllNotes(w http.ResponseWriter, r *http.Request) {
 			if cur, cErr := safefs.ReadBoundedRegular(dstFull, 1024*1024); cErr == nil && string(cur) == string(raw) {
 				continue
 			}
+			if planned[dstRel] {
+				continue
+			}
+			planned[dstRel] = true
 			batch = append(batch, noteWrite{rel: dstRel, data: raw})
 			paths = append(paths, dstRel)
 			importedForProj = append(importedForProj, fName)
@@ -2489,12 +2974,110 @@ func (s *Server) handleImportAllNotes(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+
+	if scopeProj == "" {
+		for _, sn := range snap.Outside.StrayNotes {
+			if sn.Kept {
+				continue
+			}
+			folderKey := filepath.Base(filepath.Dir(sn.Dir))
+			if folderKey == "" || folderKey == "." || folderKey == "/" {
+				folderKey = sn.Key
+			}
+			for _, fName := range sn.Files {
+				if strings.Contains(fName, "/") || strings.Contains(fName, "..") {
+					continue
+				}
+				srcPath := filepath.Join(sn.Dir, fName)
+				shown := s.shortenHome(srcPath)
+				keepKey := catalog.KeepKey(catalog.KeepMemory, shown)
+				if slices.Contains(keepItems, keepKey) || snap.Catalog.Placements.Keep.Keeps(catalog.KeepMemory, shown) {
+					continue
+				}
+				raw, rErr := safefs.ReadBoundedRegular(srcPath, 1024*1024)
+				if rErr != nil {
+					continue
+				}
+				if hubapi.NoSecret(fName, string(raw)) != nil {
+					continue
+				}
+				slug := strayNoteSlug(folderKey, fName, s.state.Sources.Home)
+				dstRel := fmt.Sprintf("memory/%s.md", slug)
+				dstFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(dstRel))
+				if _, dErr := safefs.ReadBoundedRegular(dstFull, 1024*1024); dErr == nil {
+					continue
+				}
+				if planned[dstRel] {
+					continue
+				}
+				planned[dstRel] = true
+				batch = append(batch, noteWrite{rel: dstRel, data: raw})
+				paths = append(paths, dstRel)
+			}
+		}
+	}
+
+	if s.state.Writer != nil {
+		remoteRows, _, _ := s.buildRemoteOutsideNotes(snap, scopeProj)
+		waiting := s.state.Writer.Proposals.Waiting()
+		byID := make(map[string]hubapi.StoredProposal, len(waiting))
+		for _, p := range waiting {
+			byID[p.ID] = p
+		}
+		for _, rr := range remoteRows {
+			if rr.State != "new" || rr.ProposalID == "" {
+				continue
+			}
+			prop, okP := byID[rr.ProposalID]
+			if !okP {
+				continue
+			}
+			files, fErr := prop.DecodeFiles()
+			if fErr != nil || len(files) == 0 {
+				continue
+			}
+			data := files[0].Data
+			if hubapi.NoSecret(rr.File, string(data)) != nil {
+				continue
+			}
+			var dstRel string
+			if prop.Proposal.Project != nil {
+				dstRel = fmt.Sprintf("memory/projects/%s/%s", prop.Proposal.Project.String(), rr.File)
+			} else {
+				folderKey := ""
+				if parts := strings.Split(strings.TrimPrefix(rr.Shown, "~/"), "/"); len(parts) >= 4 && parts[0] == ".claude" && parts[1] == "projects" {
+					folderKey = parts[2]
+				}
+				if folderKey != "" {
+					dstRel = fmt.Sprintf("memory/%s.md", strayNoteSlug(folderKey, rr.File, s.state.Sources.Home))
+				} else {
+					name := prop.Proposal.Name
+					if !strings.HasSuffix(name, ".md") {
+						name += ".md"
+					}
+					dstRel = "memory/" + name
+				}
+			}
+			dstFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(dstRel))
+			if _, dErr := safefs.ReadBoundedRegular(dstFull, 1024*1024); dErr == nil {
+				continue
+			}
+			if planned[dstRel] {
+				continue
+			}
+			planned[dstRel] = true
+			batch = append(batch, noteWrite{rel: dstRel, data: data})
+			paths = append(paths, dstRel)
+			approvedPropIDs = append(approvedPropIDs, prop.ID)
+		}
+	}
+
 	if len(batch) > 0 {
 		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
 			Kind:    catalog.RepoKnowledge{},
 			Root:    s.state.Sources.Knowledge,
 			Paths:   paths,
-			Message: "Import project memory notes into Mixtape",
+			Message: "Import memory notes into Mixtape",
 		}}, func() error {
 			for _, nw := range batch {
 				dstFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(nw.rel))
@@ -2510,8 +3093,17 @@ func (s *Server) handleImportAllNotes(w http.ResponseWriter, r *http.Request) {
 			hubapi.WriteChangeError(w, r, cErr)
 			return
 		}
+		if s.state.Writer != nil {
+			for _, pid := range approvedPropIDs {
+				ignoreErr(s.state.Writer.Proposals.MarkDecided(pid, catalog.ProposalApproved, "Approved", nowUnix()))
+			}
+		}
 	}
-	s.finishSave(w, r, "/memory")
+	back := "/memory?done=notes"
+	if scopeProj != "" {
+		back = "/memory?project=" + url.QueryEscape(scopeProj) + "&done=notes"
+	}
+	s.finishSave(w, r, back)
 }
 
 // ---------------------------------------------------------------- Proposals
