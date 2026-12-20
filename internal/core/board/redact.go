@@ -1,0 +1,453 @@
+package board
+
+import (
+	"strings"
+
+	"github.com/n0mahd/mixtape/internal/core/secret"
+)
+
+// RedactText redacts secrets from arbitrary free text while keeping safe surrounding
+// prose intact, guaranteeing secret.FirstLine(RedactText(input)) returns (_, false).
+func RedactText(input string) string {
+	if input == "" {
+		return ""
+	}
+	bounded := input
+	if len(bounded) > MaxReportBytes {
+		bounded = TruncateUTF8(bounded, MaxReportBytes)
+	}
+
+	var outLines []string
+	inPrivateKey := false
+	for _, rawLine := range splitLines(bounded) {
+		if inPrivateKey {
+			if endIdx := strings.Index(rawLine, "-----END "); endIdx >= 0 && strings.Contains(rawLine[endIdx:], "PRIVATE KEY") {
+				inPrivateKey = false
+				afterEnd := rawLine[endIdx+len("-----END "):]
+				if beginIdx := strings.Index(afterEnd, "-----BEGIN "); beginIdx >= 0 && strings.Contains(afterEnd[beginIdx:], "PRIVATE KEY") {
+					inPrivateKey = true
+				}
+			}
+			continue
+		}
+		if beginIdx := strings.Index(rawLine, "-----BEGIN "); beginIdx >= 0 && strings.Contains(rawLine[beginIdx:], "PRIVATE KEY") {
+			endIdx := strings.Index(rawLine[beginIdx:], "-----END ")
+			if endIdx < 0 || !strings.Contains(rawLine[beginIdx+endIdx:], "PRIVATE KEY") {
+				inPrivateKey = true
+			}
+			outLines = append(outLines, secret.Hidden)
+			continue
+		}
+		outLines = append(outLines, redactLine(rawLine))
+	}
+
+	joined := strings.Join(outLines, "\n")
+	if textHasSecret(joined) {
+		lines := splitLines(joined)
+		for i, l := range lines {
+			if lineHasSecret(l) {
+				lines[i] = secret.Hidden
+			}
+		}
+		joined = strings.Join(lines, "\n")
+		if textHasSecret(joined) {
+			return secret.Hidden
+		}
+	}
+	return joined
+}
+
+func stripCommentAndMDPrefixes(line string) string {
+	s := strings.TrimLeft(line, " \t")
+	for {
+		if rest, ok := strings.CutPrefix(s, ">"); ok {
+			s = strings.TrimLeft(rest, " \t")
+		} else if strings.HasPrefix(s, "#") && !strings.HasPrefix(s, "#!") {
+			s = strings.TrimLeft(strings.TrimLeft(s, "#"), " \t")
+		} else if rest, ok := cutAnyPrefix(s, "//", "/*", "* ", "-- ", "- "); ok {
+			s = strings.TrimLeft(rest, " \t")
+		} else {
+			break
+		}
+	}
+	return s
+}
+
+func cutAnyPrefix(s string, prefixes ...string) (string, bool) {
+	for _, p := range prefixes {
+		if rest, ok := strings.CutPrefix(s, p); ok {
+			return rest, true
+		}
+	}
+	return s, false
+}
+
+func lineHasSecret(line string) bool {
+	if _, ok := secret.FirstLine(line); ok {
+		return true
+	}
+	_, ok := secret.FirstLine(stripCommentAndMDPrefixes(line))
+	return ok
+}
+
+func textHasSecret(text string) bool {
+	if _, ok := secret.FirstLine(text); ok {
+		return true
+	}
+	for _, l := range splitLines(text) {
+		if lineHasSecret(l) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCredentialFlagCandidate(trimmed string, lineFlagged bool) bool {
+	if strings.HasPrefix(trimmed, "--") && len(trimmed) > 2 {
+		flagName := trimmed
+		if left, _, ok := strings.Cut(trimmed, "="); ok {
+			flagName = left
+		}
+		return flagName == "--user" || secret.IsName(flagName)
+	}
+	if strings.HasPrefix(trimmed, "-k") || strings.HasPrefix(trimmed, "-u") {
+		return true
+	}
+	return lineFlagged && strings.HasPrefix(trimmed, "-p")
+}
+
+func redactFlagToken(tok, trimmed string, nextRaw string, hasNext, lineFlagged bool, tokens *[]string) int {
+	if !isCredentialFlagCandidate(trimmed, lineFlagged) {
+		return 0
+	}
+	single := []string{trimmed}
+	if secret.InArgs(single) {
+		masked := secret.MaskArgs(single)
+		if len(masked) > 0 {
+			*tokens = append(*tokens, masked[0])
+		} else {
+			*tokens = append(*tokens, secret.Hidden)
+		}
+		return 1
+	}
+	if hasNext {
+		nextTrimmed := strings.Trim(nextRaw, "\"'`()[]{}<>,;")
+		if nextTrimmed != "" {
+			pair := []string{trimmed, nextTrimmed}
+			if secret.InArgs(pair) {
+				masked := secret.MaskArgs(pair)
+				*tokens = append(*tokens, tok)
+				if len(masked) > 1 {
+					*tokens = append(*tokens, masked[1])
+				} else {
+					*tokens = append(*tokens, secret.Hidden)
+				}
+				return 2
+			}
+		}
+	}
+	return 0
+}
+
+func redactLine(rawLine string) string {
+	normalized := strings.ReplaceAll(rawLine, "\t", " ")
+	line := secret.MaskSecrets(normalized)
+	lineFlagged := lineHasSecret(line)
+
+	rawTokens := strings.Split(line, " ")
+	tokens := make([]string, 0, len(rawTokens))
+	afterScheme := false
+	for i := 0; i < len(rawTokens); {
+		tok := rawTokens[i]
+		trimmed := strings.Trim(tok, "\"'`()[]{}<>,;")
+		lower := strings.ToLower(trimmed)
+
+		if afterScheme && trimmed != "" {
+			tokens = append(tokens, secret.Hidden)
+			afterScheme = false
+			i++
+			continue
+		}
+
+		nextRaw := ""
+		hasNext := i+1 < len(rawTokens)
+		if hasNext {
+			nextRaw = rawTokens[i+1]
+		}
+		if consumed := redactFlagToken(tok, trimmed, nextRaw, hasNext, lineFlagged, &tokens); consumed > 0 {
+			afterScheme = false
+			i += consumed
+			continue
+		}
+
+		isSecretURL := strings.Contains(trimmed, "://") &&
+			(strings.Contains(lower, "webhook") || strings.Contains(lower, "://hooks.") || secret.LooksLikeSecret(trimmed))
+		_, trimmedSecretLine := secret.FirstLine(trimmed)
+
+		var replaced string
+		if isSecretURL {
+			replaced = secret.Hidden
+		} else if name, val, hasEq := strings.Cut(trimmed, "="); hasEq && name != "" && val != "" &&
+			(secret.LooksLikeSecret(trimmed) || trimmedSecretLine) {
+			replaced = name + "=" + secret.Hidden
+		} else if trimmed != "" && (trimmedSecretLine || (!strings.Contains(lower, "webhook") && secret.LooksLikeSecret(trimmed))) {
+			replaced = secret.Hidden
+		} else {
+			replaced = tok
+		}
+
+		schemeWord := strings.ToLower(strings.TrimRight(trimmed, ":"))
+		afterScheme = lineFlagged && (schemeWord == "bearer" || schemeWord == "basic" || schemeWord == "token")
+		tokens = append(tokens, replaced)
+		i++
+	}
+	line = strings.Join(tokens, " ")
+	if lineHasSecret(line) {
+		return redactLineFallback(line)
+	}
+	return line
+}
+
+func redactLineFallback(line string) string {
+	if left, _, ok := strings.Cut(line, ":"); ok && !lineHasSecret(left) && strings.TrimSpace(left) != "" && !strings.Contains(left, "/") {
+		cand := left + ": " + secret.Hidden
+		if !lineHasSecret(cand) {
+			return cand
+		}
+	}
+	if left, _, ok := strings.Cut(line, "="); ok && !lineHasSecret(left) && strings.TrimSpace(left) != "" {
+		cand := left + "= " + secret.Hidden
+		if !lineHasSecret(cand) {
+			return cand
+		}
+	}
+	return secret.Hidden
+}
+
+func redactAndCap(s string, maxBytes int) string {
+	if s == "" {
+		return ""
+	}
+	out := TruncateUTF8(RedactText(s), maxBytes)
+	if textHasSecret(out) {
+		return TruncateUTF8(secret.Hidden, maxBytes)
+	}
+	return out
+}
+
+func redactOptAndCap(opt *string, maxBytes int) *string {
+	if opt == nil {
+		return nil
+	}
+	v := redactAndCap(*opt, maxBytes)
+	return &v
+}
+
+func sanitizeURL(url string) string {
+	if url == "" {
+		return ""
+	}
+	redacted := RedactText(url)
+	if redacted != url || !IsSafeHTTPURL(redacted) {
+		return ""
+	}
+	return url
+}
+
+func sanitizeOptURL(opt *string) *string {
+	if opt == nil {
+		return nil
+	}
+	clean := sanitizeURL(*opt)
+	if clean == "" {
+		return nil
+	}
+	return &clean
+}
+
+func sanitizeChoices(choices []string) []string {
+	if len(choices) > MaxChoices {
+		choices = choices[:MaxChoices]
+	}
+	kept := choices[:0]
+	for _, c := range choices {
+		c = redactAndCap(c, MaxChoiceBytes)
+		if strings.TrimSpace(c) != "" {
+			kept = append(kept, c)
+		}
+	}
+	return kept
+}
+
+func sanitizePreviews(previews []PreviewRef) []PreviewRef {
+	kept := previews[:0]
+	for _, p := range previews {
+		if !IsValidAttachmentID(p.AttachmentID) {
+			continue
+		}
+		if len(kept) >= MaxPreviewsPerItem {
+			break
+		}
+		p.Title = redactAndCap(p.Title, MaxHeadlineBytes)
+		p.MIMEType = redactOptAndCap(p.MIMEType, MaxHeadlineBytes)
+		if p.SHA256 != nil {
+			trimmed := strings.TrimSpace(*p.SHA256)
+			if IsValidSHA256Hex(trimmed) {
+				lower := strings.ToLower(trimmed)
+				p.SHA256 = &lower
+			} else {
+				p.SHA256 = nil
+			}
+		}
+		kept = append(kept, p)
+	}
+	return kept
+}
+
+func sanitizeProject(p *Project) {
+	p.ProjectID = redactAndCap(p.ProjectID, MaxHeadlineBytes)
+	p.Title = redactAndCap(p.Title, MaxHeadlineBytes)
+	p.RepoName = redactAndCap(p.RepoName, MaxHeadlineBytes)
+}
+
+func sanitizePR(pr *PR) {
+	pr.Repository = redactAndCap(pr.Repository, MaxHeadlineBytes)
+	pr.URL = sanitizeURL(pr.URL)
+	pr.Title = redactAndCap(pr.Title, MaxHeadlineBytes)
+	pr.ReviewDecision = redactOptAndCap(pr.ReviewDecision, MaxHeadlineBytes)
+	pr.HeadBranch = redactOptAndCap(pr.HeadBranch, MaxHeadlineBytes)
+}
+
+func sanitizeBlocker(b *Blocker) {
+	if b.RequestID != nil && !IsValidT3ID(*b.RequestID) {
+		b.RequestID = nil
+	}
+	if b.WorkflowRunID != nil && !IsValidT3ID(*b.WorkflowRunID) {
+		b.WorkflowRunID = nil
+	}
+	if b.WorkflowWaitName != nil && !IsValidT3ID(*b.WorkflowWaitName) {
+		b.WorkflowWaitName = nil
+	}
+	b.Headline = redactAndCap(b.Headline, MaxHeadlineBytes)
+	b.Detail = redactOptAndCap(b.Detail, MaxSnippetBytes)
+	b.Choices = sanitizeChoices(b.Choices)
+}
+
+func sanitizeThread(t *Thread) {
+	t.ProjectID = redactAndCap(t.ProjectID, MaxHeadlineBytes)
+	t.Title = redactAndCap(t.Title, MaxHeadlineBytes)
+	if t.ParentThreadID != nil && !IsValidT3ID(*t.ParentThreadID) {
+		t.ParentThreadID = nil
+	}
+	if t.RootThreadID != nil && !IsValidT3ID(*t.RootThreadID) {
+		t.RootThreadID = nil
+	}
+	if t.Relationship != nil && *t.Relationship != "subagent" && *t.Relationship != "fork" {
+		t.Relationship = nil
+	}
+	t.Branch = redactOptAndCap(t.Branch, MaxHeadlineBytes)
+	t.UpdatedAt = redactAndCap(t.UpdatedAt, MaxHeadlineBytes)
+	t.SnoozedUntil = redactOptAndCap(t.SnoozedUntil, MaxHeadlineBytes)
+	if len(t.PullRequests) > MaxPRsPerThread {
+		t.PullRequests = t.PullRequests[:MaxPRsPerThread]
+	}
+	for i := range t.PullRequests {
+		sanitizePR(&t.PullRequests[i])
+	}
+	if len(t.Blockers) > MaxBlockersPerThread {
+		t.Blockers = t.Blockers[:MaxBlockersPerThread]
+	}
+	for i := range t.Blockers {
+		sanitizeBlocker(&t.Blockers[i])
+	}
+	t.Previews = sanitizePreviews(t.Previews)
+	t.LastAssistantSnippet = redactOptAndCap(t.LastAssistantSnippet, MaxSnippetBytes)
+}
+
+func sanitizeNeed(n *NeedItem, reportMachineID string) {
+	n.ID = redactAndCap(n.ID, MaxHeadlineBytes)
+	n.MachineID = reportMachineID
+	n.MachineName = redactAndCap(n.MachineName, MaxHeadlineBytes)
+	n.ProjectTitle = redactAndCap(n.ProjectTitle, MaxHeadlineBytes)
+	if n.EnvironmentID != nil && !IsValidT3ID(*n.EnvironmentID) {
+		n.EnvironmentID = nil
+	}
+	n.Headline = redactAndCap(n.Headline, MaxHeadlineBytes)
+	n.ContextSnippet = redactAndCap(n.ContextSnippet, MaxSnippetBytes)
+	n.Choices = sanitizeChoices(n.Choices)
+	if n.CanReplyViaCLI && !IsValidT3ID(n.ThreadID) {
+		n.CanReplyViaCLI = false
+	}
+	if n.WorkflowRunID != nil && !IsValidT3ID(*n.WorkflowRunID) {
+		n.WorkflowRunID = nil
+	}
+	if n.WorkflowWaitName != nil && !IsValidT3ID(*n.WorkflowWaitName) {
+		n.WorkflowWaitName = nil
+	}
+	n.Previews = sanitizePreviews(n.Previews)
+	n.UpdatedAt = redactAndCap(n.UpdatedAt, MaxHeadlineBytes)
+}
+
+func sanitizeWorkstream(ws *Workstream) {
+	ws.ID = redactAndCap(ws.ID, MaxHeadlineBytes)
+	ws.ProjectID = redactAndCap(ws.ProjectID, MaxHeadlineBytes)
+	ws.Title = redactAndCap(ws.Title, MaxHeadlineBytes)
+	ws.OwnedPaths = redactOptAndCap(ws.OwnedPaths, MaxHeadlineBytes)
+	ws.Branch = redactOptAndCap(ws.Branch, MaxHeadlineBytes)
+	ws.ThreadRef = redactOptAndCap(ws.ThreadRef, MaxHeadlineBytes)
+	ws.PRURL = sanitizeOptURL(ws.PRURL)
+	ws.Verification = redactOptAndCap(ws.Verification, MaxHeadlineBytes)
+	ws.ReviewStatus = redactOptAndCap(ws.ReviewStatus, MaxHeadlineBytes)
+	ws.Notes = redactOptAndCap(ws.Notes, MaxSnippetBytes)
+}
+
+func sanitizeDoneItem(d *DoneItem) {
+	d.ID = redactAndCap(d.ID, MaxHeadlineBytes)
+	d.ProjectID = redactAndCap(d.ProjectID, MaxHeadlineBytes)
+	d.Title = redactAndCap(d.Title, MaxHeadlineBytes)
+	d.PROrCommit = redactOptAndCap(d.PROrCommit, MaxHeadlineBytes)
+	d.PRURL = sanitizeOptURL(d.PRURL)
+	d.Notes = redactOptAndCap(d.Notes, MaxSnippetBytes)
+	d.CompletedAt = redactOptAndCap(d.CompletedAt, MaxHeadlineBytes)
+}
+
+// Sanitize redacts secrets from every free-text field and enforces strict list
+// cardinality and UTF-8 byte bounds across the entire report.
+func (r *MachineReport) Sanitize() {
+	r.MachineName = redactAndCap(r.MachineName, MaxHeadlineBytes)
+	if len(r.Projects) > MaxProjects {
+		r.Projects = r.Projects[:MaxProjects]
+	}
+	for i := range r.Projects {
+		sanitizeProject(&r.Projects[i])
+	}
+	if len(r.Threads) > MaxThreads {
+		r.Threads = r.Threads[:MaxThreads]
+	}
+	for i := range r.Threads {
+		sanitizeThread(&r.Threads[i])
+	}
+	if len(r.WaitingOnYou) > MaxNeeds {
+		r.WaitingOnYou = r.WaitingOnYou[:MaxNeeds]
+	}
+	for i := range r.WaitingOnYou {
+		sanitizeNeed(&r.WaitingOnYou[i], r.MachineID)
+	}
+	if len(r.Workstreams) > MaxWorkstreams {
+		r.Workstreams = r.Workstreams[:MaxWorkstreams]
+	}
+	for i := range r.Workstreams {
+		sanitizeWorkstream(&r.Workstreams[i])
+	}
+	if len(r.RecentDone) > MaxRecentDone {
+		r.RecentDone = r.RecentDone[:MaxRecentDone]
+	}
+	for i := range r.RecentDone {
+		sanitizeDoneItem(&r.RecentDone[i])
+	}
+}
+
+// Sanitize redacts secrets from Message and caps it at MaxActionMessageBytes.
+func (r *ActionResult) Sanitize() {
+	r.Message = redactAndCap(r.Message, MaxActionMessageBytes)
+}
