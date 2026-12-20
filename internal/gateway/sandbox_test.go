@@ -385,7 +385,16 @@ func TestBroadFoldersAreNeverShown(t *testing.T) {
 }
 
 func TestOnlyNarrowUnhiddenPathsAreRead(t *testing.T) {
-	tmp := t.TempDir()
+	// Keep Unix socket path well under macOS's 104-byte sun_path limit.
+	tmp, err := os.MkdirTemp("/tmp", "mt-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() {
+		if rmErr := os.RemoveAll(tmp); rmErr != nil {
+			t.Errorf("RemoveAll(%q): %v", tmp, rmErr)
+		}
+	})
 	root, err := filepath.EvalSymlinks(tmp)
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)

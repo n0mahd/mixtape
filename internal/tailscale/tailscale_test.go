@@ -113,7 +113,17 @@ func TestExtractLoginDirectCases(t *testing.T) {
 
 func TestUnixSocketRealPeerUIDAndHTTPServerConnContext(t *testing.T) {
 	ctx := context.Background()
-	sockPath := filepath.Join(t.TempDir(), "hub.sock")
+	// Keep Unix socket path well under macOS's 104-byte sun_path limit.
+	sockDir, err := os.MkdirTemp("/tmp", "mt-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() {
+		if rmErr := os.RemoveAll(sockDir); rmErr != nil {
+			t.Errorf("RemoveAll(%q): %v", sockDir, rmErr)
+		}
+	})
+	sockPath := filepath.Join(sockDir, "hub.sock")
 	lc := net.ListenConfig{}
 	ln, err := lc.Listen(ctx, "unix", sockPath)
 	if err != nil {

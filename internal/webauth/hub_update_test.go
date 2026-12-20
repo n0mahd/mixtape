@@ -190,6 +190,10 @@ func TestHubUpdaterEndToEndVerifyProbeSwapConfirmAndRestartLatch(t *testing.T) {
 	if wErr := os.WriteFile(exePath, origExe, 0o755); wErr != nil { // #nosec G306 -- test executable script
 		t.Fatal(wErr)
 	}
+	wantExePath, err := filepath.EvalSymlinks(exePath)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", exePath, err)
+	}
 
 	ui := NewUIEvents()
 	updater := NewHubUpdater(HubUpdaterConfig{
@@ -257,8 +261,8 @@ func TestHubUpdaterEndToEndVerifyProbeSwapConfirmAndRestartLatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ConfirmApply valid: %v", err)
 	}
-	if !outcome.Restarting || outcome.TargetVersion != "9.9.9" || outcome.ExecPath != exePath {
-		t.Fatalf("unexpected outcome: %+v", outcome)
+	if !outcome.Restarting || outcome.TargetVersion != "9.9.9" || outcome.ExecPath != wantExePath {
+		t.Fatalf("unexpected outcome: %+v (want ExecPath=%q)", outcome, wantExePath)
 	}
 
 	// Verify both dist/mxtp-<target> and exePath were swapped atomically with 0755.
@@ -287,8 +291,8 @@ func TestHubUpdaterEndToEndVerifyProbeSwapConfirmAndRestartLatch(t *testing.T) {
 	updater.ScheduleRestart(outcome.ExecPath)
 	select {
 	case p := <-restartedCh:
-		if p != exePath {
-			t.Fatalf("restart callback path = %q, want %q", p, exePath)
+		if p != wantExePath {
+			t.Fatalf("restart callback path = %q, want %q", p, wantExePath)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for ScheduleRestart callback")
@@ -339,6 +343,11 @@ func TestHubUpdaterVersionedSymlinkAndReadOnlyManagedMode(t *testing.T) {
 	if sErr := os.Symlink(filepath.Join("versions", "0000000000000000", "mxtp"), curLink); sErr != nil {
 		t.Fatal(sErr)
 	}
+	wantLibDir, err := filepath.EvalSymlinks(libDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", libDir, err)
+	}
+	wantCurLink := filepath.Join(wantLibDir, "current")
 
 	state1 := t.TempDir()
 	upSym := NewHubUpdater(HubUpdaterConfig{
@@ -353,8 +362,8 @@ func TestHubUpdaterVersionedSymlinkAndReadOnlyManagedMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VersionedSymlink ApplyUpdate: %v", err)
 	}
-	if !outSym.Restarting || outSym.ExecPath != curLink {
-		t.Fatalf("unexpected symlink outcome: %+v", outSym)
+	if !outSym.Restarting || outSym.ExecPath != wantCurLink {
+		t.Fatalf("unexpected symlink outcome: %+v (want ExecPath=%q)", outSym, wantCurLink)
 	}
 	newTarget, err := os.Readlink(curLink)
 	if err != nil || newTarget != filepath.Join("versions", newSHA[:16], "mxtp") {

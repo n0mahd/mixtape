@@ -16,7 +16,16 @@ import (
 )
 
 func TestDaemonSocketPermissionsPokeAndZeroGoroutineLeak(t *testing.T) {
-	tmp := t.TempDir()
+	// Keep Unix socket path well under macOS's 104-byte sun_path limit.
+	tmp, tmpErr := os.MkdirTemp("/tmp", "mt-*")
+	if tmpErr != nil {
+		t.Fatal(tmpErr)
+	}
+	t.Cleanup(func() {
+		if rmErr := os.RemoveAll(tmp); rmErr != nil {
+			t.Errorf("RemoveAll(%q): %v", tmp, rmErr)
+		}
+	})
 	sockDir := filepath.Join(tmp, "mixtape")
 	if err := os.MkdirAll(sockDir, 0o750); err != nil {
 		t.Fatal(err)
