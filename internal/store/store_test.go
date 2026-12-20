@@ -300,6 +300,51 @@ harnesses = ["gemini"]
 		t.Fatalf("gemini-only hook = (harnesses=%v, enabled=%v), want ([], false)", hkOnlyGem.Harnesses, hkOnlyGem.Enabled)
 	}
 
+	// Retired-only harnesses must stay disabled regardless of explicit `enabled = true` key order.
+	for _, tc := range []struct {
+		name string
+		toml string
+	}{
+		{
+			name: "harnesses_gemini_then_enabled_true",
+			toml: `
+description = "Old Gemini only hook"
+event = "pre-tool-use"
+run = "run.sh"
+harnesses = ["gemini"]
+enabled = true
+`,
+		},
+		{
+			name: "harnesses_gemini_and_alias_then_enabled_true",
+			toml: `
+description = "Old Gemini alias hook"
+event = "pre-tool-use"
+run = "run.sh"
+harnesses = ["gemini", "gemini-cli"]
+enabled = true
+`,
+		},
+		{
+			name: "enabled_true_then_harnesses_gemini",
+			toml: `
+description = "Old Gemini only hook enabled first"
+event = "pre-tool-use"
+run = "run.sh"
+enabled = true
+harnesses = ["gemini"]
+`,
+		},
+	} {
+		got, gotErr := ParseHookManifest(tc.toml)
+		if gotErr != nil {
+			t.Fatalf("ParseHookManifest(%s): %v", tc.name, gotErr)
+		}
+		if got.Enabled || len(got.Harnesses) != 0 {
+			t.Fatalf("%s = (harnesses=%v, enabled=%v), want ([], false)", tc.name, got.Harnesses, got.Enabled)
+		}
+	}
+
 	// Truly unknown harness in hook.toml must still fail.
 	if _, badErr := ParseHookManifest(`
 description = "Bad harness"
