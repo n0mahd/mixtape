@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Mixtape</title>
+  <rect x="4" y="12" width="56" height="40" rx="6" fill="#FFF4DC"/>
+  <rect x="4" y="15.5" width="56" height="2.8" fill="#FF4436"/>
+  <rect x="4" y="18.9" width="56" height="2.8" fill="#FF8A1F"/>
+  <rect x="4" y="22.3" width="56" height="2.8" fill="#FFB800"/>
+  <rect x="4" y="25.7" width="56" height="2.8" fill="#3DBE7A"/>
+  <rect x="4" y="29.1" width="56" height="2.8" fill="#3EC6E0"/>
+  <rect x="16" y="35" width="32" height="11" rx="5.5" fill="#0A0A0C"/>
+  <circle cx="24" cy="40.5" r="3.4" fill="#FFF4DC"/>
+  <circle cx="40" cy="40.5" r="3.4" fill="#FFF4DC"/>
+</svg>
