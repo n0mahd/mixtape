@@ -213,15 +213,83 @@ func enforceBoardLinkAttrs(cleanHTML string) string {
 	return out.String()
 }
 
-// wrapBoardTables wraps sanitized <table> elements in a scrollable container so wide
-// markdown tables never cause horizontal overflow on phone viewports.
+// wrapBoardTables wraps top-level sanitized <table> elements in a scrollable
+// container in a single O(N) pass so wide markdown tables never cause horizontal
+// overflow on narrow viewports while keeping wrapper divs strictly balanced.
 func wrapBoardTables(cleanHTML string) string {
-	if !strings.Contains(cleanHTML, "<table>") {
+	if !strings.Contains(cleanHTML, "<") {
 		return cleanHTML
 	}
-	wrapped := strings.ReplaceAll(cleanHTML, "<table>", `<div class="board-md-table-wrap"><table>`)
-	wrapped = strings.ReplaceAll(wrapped, "</table>", `</table></div>`)
-	return wrapped
+	var out strings.Builder
+	out.Grow(len(cleanHTML) + 64)
+	depth := 0
+	i := 0
+	n := len(cleanHTML)
+	for i < n {
+		rel := strings.IndexByte(cleanHTML[i:], '<')
+		if rel < 0 {
+			out.WriteString(cleanHTML[i:])
+			break
+		}
+		out.WriteString(cleanHTML[i : i+rel])
+		i += rel
+
+		// Opening <table followed by '>' or ASCII whitespace (case-insensitive).
+		if i+6 < n && strings.EqualFold(cleanHTML[i:i+6], "<table") && isHTMLTagBoundary(cleanHTML[i+6]) {
+			endRel := strings.IndexByte(cleanHTML[i:], '>')
+			if endRel < 0 {
+				out.WriteString(cleanHTML[i:])
+				break
+			}
+			tag := cleanHTML[i : i+endRel+1]
+			if depth == 0 {
+				out.WriteString(`<div class="board-md-table-wrap">`)
+			}
+			depth++
+			out.WriteString(tag)
+			i += endRel + 1
+			continue
+		}
+
+		// Closing </table followed by '>' or ASCII whitespace (case-insensitive).
+		if i+7 < n && strings.EqualFold(cleanHTML[i:i+7], "</table") && isHTMLTagBoundary(cleanHTML[i+7]) {
+			endRel := strings.IndexByte(cleanHTML[i:], '>')
+			if endRel < 0 {
+				if depth > 0 {
+					out.WriteString(cleanHTML[i:])
+				}
+				break
+			}
+			tag := cleanHTML[i : i+endRel+1]
+			switch {
+			case depth > 1:
+				depth--
+				out.WriteString(tag)
+			case depth == 1:
+				depth = 0
+				out.WriteString(tag)
+				out.WriteString(`</div>`)
+			default:
+				// Stray </table> at depth 0: drop it so no unmatched </div> or stray tag is emitted.
+			}
+			i += endRel + 1
+			continue
+		}
+
+		out.WriteByte('<')
+		i++
+	}
+	if depth > 0 {
+		for range depth {
+			out.WriteString("</table>")
+		}
+		out.WriteString("</div>")
+	}
+	return out.String()
+}
+
+func isHTMLTagBoundary(b byte) bool {
+	return b == '>' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
 }
 
 // RenderPreviewMarkdown strips a valid YAML frontmatter block (`---\n...\n---\n`)

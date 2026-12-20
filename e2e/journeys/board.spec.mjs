@@ -841,3 +841,137 @@ test("Live Work Board: Full-Page Thread Reader, sanitized Markdown, auto-advance
     "Ship annual banner",
   ]);
 });
+
+async function clickRailLink(page, href) {
+  const toggle = page.locator(".rail-toggle");
+  if (await toggle.isVisible()) {
+    const expanded = await toggle.getAttribute("aria-expanded");
+    if (expanded !== "true") {
+      await toggle.click();
+      await expect(page.locator("#nav-rail")).toBeVisible();
+    }
+  }
+  await page.locator(`#nav-rail a[href="${href}"]`).first().click();
+}
+
+test("PJAX navigation away from /board neutralizes detached board.js listeners and filtered reply preserves global rail badge", async ({
+  owner,
+  world,
+}) => {
+  const studio = await pairMachine(owner, world, "studio-pjax");
+  const now = Math.floor(Date.now() / 1000);
+
+  const report = {
+    schema_version: 1,
+    machine_id: "studio-pjax",
+    machine_name: "studio-pjax",
+    collected_at: now,
+    remote_actions_enabled: true,
+    projects: [
+      { project_id: "p-alpha", title: "alpha-app", repo_name: "alpha-app", has_board_md: true },
+      { project_id: "p-beta", title: "beta-app", repo_name: "beta-app", has_board_md: true },
+    ],
+    threads: [],
+    waiting_on_you: [
+      {
+        id: "need-alpha-1",
+        machine_id: "studio-pjax",
+        machine_name: "studio-pjax",
+        project_title: "alpha-app",
+        thread_id: "thread-alpha-1",
+        headline: "Ship alpha release?",
+        context_snippet: "Alpha waiting on approval.",
+        kind: "assistant_question",
+        choices: ["Ship alpha", "Hold alpha"],
+        can_reply_via_cli: true,
+        previews: [],
+        updated_at: "1m ago",
+        source_priority: 10,
+      },
+      {
+        id: "need-beta-2",
+        machine_id: "studio-pjax",
+        machine_name: "studio-pjax",
+        project_title: "beta-app",
+        thread_id: "thread-beta-2",
+        headline: "Ship beta release?",
+        context_snippet: "Beta still waiting.",
+        kind: "assistant_question",
+        choices: ["Ship beta", "Hold beta"],
+        can_reply_via_cli: true,
+        previews: [],
+        updated_at: "2m ago",
+        source_priority: 20,
+      },
+    ],
+    workstreams: [],
+    recent_done: [],
+  };
+
+  const r = await owner.request.post("/api/board/report", {
+    headers: { Authorization: `Bearer ${studio.token}` },
+    data: report,
+  });
+  expect(r.status()).toBe(200);
+
+  // 1. Filtered /board?project=alpha-app: sending a reply must NOT zero out the global rail badge
+  //    when beta-app still has an open waiting item.
+  await owner.goto("/board?project=alpha-app");
+  await expect(owner.locator("[data-queue-toggle]")).toHaveText("1 of 1");
+  const railBadge = owner.locator('#nav-rail a[href="/board"] .nav-badge');
+  await expect(railBadge).toHaveCount(1);
+  const initialGlobalCount = Number((await railBadge.textContent())?.trim());
+  expect(initialGlobalCount).toBeGreaterThanOrEqual(2);
+
+  await owner.locator('article[data-need-card][data-need-id="need-alpha-1"] [data-choice-index="1"]').click();
+  await expect(owner.locator("[data-board-calm]")).toBeVisible();
+  await expect(railBadge).toHaveCount(1);
+  await expect(railBadge).toHaveText(String(initialGlobalCount));
+
+  // 2. PJAX navigation away from /board: keyboard shortcuts (ArrowLeft/ArrowRight/1) stay
+  //    un-intercepted and board.js does not fire refreshes against the detached #board-root.
+  await owner.goto("/board");
+  await expect(owner.locator("[data-queue-toggle]")).toBeVisible();
+  await owner.evaluate(() => {
+    window.__pjaxAlive = "yes";
+  });
+
+  await clickRailLink(owner, "/skills");
+  await expect(owner).toHaveURL(/\/skills$/);
+  await expect(owner.locator("#main h1")).toHaveText(/Skills/i);
+  expect(await owner.evaluate(() => window.__pjaxAlive), "expected PJAX swap without reload").toBe("yes");
+  expect(await owner.locator("#board-root").count()).toBe(0);
+
+  const strayRequests = [];
+  const onRequest = (req) => {
+    const pathname = new URL(req.url()).pathname;
+    if (pathname === "/skills" || pathname === "/board" || pathname.startsWith("/board/")) {
+      strayRequests.push(`${req.method()} ${pathname}`);
+    }
+  };
+  owner.on("request", onRequest);
+
+  try {
+    const prevented = await owner.evaluate(() => {
+      const results = {};
+      for (const key of ["ArrowLeft", "ArrowRight", "1"]) {
+        const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+        document.body.dispatchEvent(ev);
+        results[key] = ev.defaultPrevented;
+      }
+      document.dispatchEvent(new CustomEvent("mixtape:board-refresh"));
+      document.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      return results;
+    });
+    expect(prevented, "detached board.js must not intercept keys after PJAX navigation").toEqual({
+      ArrowLeft: false,
+      ArrowRight: false,
+      1: false,
+    });
+
+    await owner.waitForTimeout(250);
+    expect(strayRequests, "detached board.js must not fetch or submit after PJAX navigation").toEqual([]);
+  } finally {
+    owner.off("request", onRequest);
+  }
+});

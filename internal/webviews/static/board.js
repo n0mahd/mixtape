@@ -152,6 +152,20 @@
     log.hidden = false;
   }
 
+  function isBoardFiltered() {
+    var projSel = root.querySelector('select[data-board-filter="project"]');
+    if (projSel && projSel.value && projSel.value !== "all") return true;
+    var machSel = root.querySelector('select[data-board-filter="machine"]');
+    if (machSel && machSel.value && machSel.value !== "all") return true;
+    try {
+      var u = new URL(window.location.href);
+      var p = u.searchParams.get("project") || "";
+      var m = u.searchParams.get("machine") || "";
+      if ((p && p !== "all") || (m && m !== "all")) return true;
+    } catch (_) {}
+    return false;
+  }
+
   function updateRailBadgeCount(count) {
     var navLink = document.querySelector('#nav-rail a[href="/board"]');
     if (!navLink) return;
@@ -246,7 +260,7 @@
     if (countNeeds) countNeeds.textContent = String(total);
 
     var answeredCount = Object.keys(answeredIds).length;
-    if (answeredCount > 0) {
+    if (answeredCount > 0 && !isBoardFiltered()) {
       updateRailBadgeCount(total);
     }
 
@@ -330,8 +344,26 @@
     if (body) body.scrollTop = 0;
   }
 
+  function isValidPreviewURL(url) {
+    if (typeof url !== "string") return false;
+    if (!/^\/board\/preview\/[^/?#\\]+\/[^/?#\\]+$/.test(url)) return false;
+    if (/%2e|%2f|%5c/i.test(url)) return false;
+    var parts = url.split("/");
+    for (var i = 3; i < parts.length; i++) {
+      var seg = parts[i];
+      if (seg === "." || seg === "..") return false;
+      try {
+        var decoded = decodeURIComponent(seg);
+        if (decoded === "." || decoded === ".." || /[/?#\\]/.test(decoded)) return false;
+      } catch (_) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function openLightbox(url, title, kind) {
-    if (!url || url.indexOf("/board/preview/") !== 0) return;
+    if (!isValidPreviewURL(url)) return;
     var dlg = document.getElementById("board-lightbox");
     var titleEl = document.getElementById("board-lb-title");
     var body = dlg && dlg.querySelector("[data-lb-body]");
@@ -361,8 +393,10 @@
   }
 
   function flushPendingRefresh() {
+    if (!root.isConnected) { pendingRefresh = false; return; }
     if (!pendingRefresh) return;
     window.setTimeout(function () {
+      if (!root.isConnected) { pendingRefresh = false; return; }
       if (pendingRefresh) refreshBoardInPlace();
     }, 0);
   }
@@ -379,6 +413,7 @@
 
   // Click delegation
   document.addEventListener("click", function (event) {
+    if (!root.isConnected) { pendingRefresh = false; return; }
     var target = event.target;
     if (!target || !target.closest) return;
 
@@ -465,7 +500,16 @@
       event.preventDefault();
       openReaderKey = openReaderBtn.getAttribute("data-open-reader") || null;
       syncReaderState();
-      var sheet = openReaderKey && root.querySelector('[data-reader-sheet="' + openReaderKey.replace(/"/g, '\\"') + '"]');
+      var sheet = null;
+      if (openReaderKey) {
+        var sheets = root.querySelectorAll("[data-reader-sheet]");
+        for (var i = 0; i < sheets.length; i++) {
+          if (sheets[i].getAttribute("data-reader-sheet") === openReaderKey) {
+            sheet = sheets[i];
+            break;
+          }
+        }
+      }
       var sBody = sheet && sheet.querySelector(".board-card-body");
       if (sBody) sBody.scrollTop = 0;
       return;
@@ -499,6 +543,7 @@
 
   // Keyboard shortcuts
   document.addEventListener("keydown", function (event) {
+    if (!root.isConnected) { pendingRefresh = false; return; }
     var dlg = document.getElementById("board-lightbox");
     var lightboxOpen = !!(dlg && dlg.open);
 
@@ -1088,6 +1133,7 @@
   }
 
   function refreshBoardInPlace(forceEvenIfFocused) {
+    if (!root.isConnected) { pendingRefresh = false; return; }
     if (!window.fetch || !window.DOMParser) return;
     if (refreshing || document.hidden) {
       pendingRefresh = true;
@@ -1117,11 +1163,13 @@
       return res.text();
     }).then(function (html) {
       refreshing = false;
+      if (!root.isConnected) { pendingRefresh = false; return; }
       if (!html) {
         flushPendingRefresh();
         return;
       }
       var doc = new DOMParser().parseFromString(html, "text/html");
+      doc.querySelectorAll("script").forEach(function (s) { s.remove(); });
       var saved = saveDraftsAndFolds();
 
       patchFilters(doc);
@@ -1135,21 +1183,25 @@
       flushPendingRefresh();
     }).catch(function () {
       refreshing = false;
+      if (!root.isConnected) { pendingRefresh = false; return; }
       flushPendingRefresh();
     });
   }
 
   document.addEventListener("focusout", function () {
+    if (!root.isConnected) { pendingRefresh = false; return; }
     flushPendingRefresh();
   });
 
   document.addEventListener("visibilitychange", function () {
+    if (!root.isConnected) { pendingRefresh = false; return; }
     if (!document.hidden && pendingRefresh) {
       refreshBoardInPlace(false);
     }
   });
 
   document.addEventListener("mixtape:board-refresh", function () {
+    if (!root.isConnected) { pendingRefresh = false; return; }
     refreshBoardInPlace(false);
   });
 

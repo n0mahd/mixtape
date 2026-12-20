@@ -374,3 +374,66 @@ func TestRenderBoardMarkdown(t *testing.T) {
 		}
 	})
 }
+
+func TestWrapBoardTables(t *testing.T) {
+	t.Parallel()
+
+	t.Run("normal markdown table wrapped in .board-md-table-wrap", func(t *testing.T) {
+		t.Parallel()
+		src := "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |"
+		got := string(RenderBoardMarkdown(src))
+		wantOpen := `<div class="board-md-table-wrap"><table>`
+		wantClose := `</table></div>`
+		if strings.Count(got, wantOpen) != 1 {
+			t.Fatalf("expected 1 %q, got:\n%s", wantOpen, got)
+		}
+		if strings.Count(got, wantClose) != 1 {
+			t.Fatalf("expected 1 %q, got:\n%s", wantClose, got)
+		}
+	})
+
+	t.Run("extra stray closing tags are dropped with balanced wrapper divs", func(t *testing.T) {
+		t.Parallel()
+		got := wrapBoardTables("<table></table></table>")
+		want := `<div class="board-md-table-wrap"><table></table></div>`
+		if got != want {
+			t.Fatalf("wrapBoardTables stray close mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+		if strings.Count(got, `<div class="board-md-table-wrap">`) != strings.Count(got, "</div>") {
+			t.Fatalf("unbalanced wrapper divs in %q", got)
+		}
+	})
+
+	t.Run("unclosed table is balanced at EOF", func(t *testing.T) {
+		t.Parallel()
+		got := wrapBoardTables("<table><tr><td>x")
+		want := `<div class="board-md-table-wrap"><table><tr><td>x</table></div>`
+		if got != want {
+			t.Fatalf("wrapBoardTables unclosed mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+		if strings.Count(got, `<div class="board-md-table-wrap">`) != strings.Count(got, "</div>") {
+			t.Fatalf("unbalanced wrapper divs in %q", got)
+		}
+	})
+
+	t.Run("nested tables wrap only the outer table with zero wrapper div inside table", func(t *testing.T) {
+		t.Parallel()
+		got := wrapBoardTables("<table><tr><td><table><tr><td>inner</td></tr></table></td></tr></table>")
+		want := `<div class="board-md-table-wrap"><table><tr><td><table><tr><td>inner</td></tr></table></td></tr></table></div>`
+		if got != want {
+			t.Fatalf("wrapBoardTables nested mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+		if strings.Count(got, `<div class="board-md-table-wrap">`) != 1 || strings.Count(got, "</div>") != 1 {
+			t.Fatalf("expected exactly one outer wrapper div, got %q", got)
+		}
+	})
+
+	t.Run("matches case-insensitively and ignores non-table tags like <tablet>", func(t *testing.T) {
+		t.Parallel()
+		got := wrapBoardTables(`<tablet>x</tablet><TABLE border="1"><tr><td>a</td></tr></TABLE></TABLE>`)
+		want := `<tablet>x</tablet><div class="board-md-table-wrap"><TABLE border="1"><tr><td>a</td></tr></TABLE></div>`
+		if got != want {
+			t.Fatalf("wrapBoardTables case/boundary mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+	})
+}
