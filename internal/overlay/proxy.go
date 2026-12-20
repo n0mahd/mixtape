@@ -563,7 +563,7 @@ func (s *State) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	if status == http.StatusOK && isHTMLContentType(contentType) {
 		html := string(body)
-		if strings.Contains(strings.ToLower(html), "</body>") {
+		if lastIndexASCIIFold(html, "</body>") >= 0 {
 			body = []byte(InjectOverlayScript(html, upstreamCSP))
 		}
 	}
@@ -785,6 +785,36 @@ func validCSPNonce(n string) bool {
 	return true
 }
 
+// lastIndexASCIIFold finds the byte offset of the last case-insensitive ASCII
+// occurrence of lowerNeedle (which must be lowercase ASCII) in s without
+// allocating or performing Unicode case folding that can shift byte offsets.
+func lastIndexASCIIFold(s, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return len(s)
+	}
+	if n > len(s) {
+		return -1
+	}
+	for i := len(s) - n; i >= 0; i-- {
+		match := true
+		for j := range n {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
 // InjectOverlayScript injects a single <script type="module" src="/__mixtape__/overlay.js"></script>
 // tag before the closing </body> tag (case-insensitive), carrying a matching nonce attribute
 // if upstreamCSP specifies a valid script-src/default-src nonce. Never weakens CSP or uses innerHTML.
@@ -796,8 +826,7 @@ func InjectOverlayScript(html, upstreamCSP string) string {
 	if nonce, ok := extractScriptNonce(upstreamCSP); ok {
 		tag = fmt.Sprintf(`<script type="module" nonce="%s" src="/__mixtape__/overlay.js"></script>`, nonce)
 	}
-	lower := strings.ToLower(html)
-	if pos := strings.LastIndex(lower, "</body>"); pos >= 0 {
+	if pos := lastIndexASCIIFold(html, "</body>"); pos >= 0 {
 		var b strings.Builder
 		b.Grow(len(html) + len(tag) + 1)
 		b.WriteString(html[:pos])
@@ -835,7 +864,7 @@ func (s *State) writeSignedResponse(w http.ResponseWriter, challenge string, has
 // to the live loopback/local-interface upstream origin, closing both halves cleanly on EOF,
 // error, or server shutdown without goroutine leaks.
 func (s *State) handleWebSocketUpgrade(w http.ResponseWriter, r *http.Request) {
-	if orig := r.Header.Get("Origin"); orig != "" {
+	if len(r.Header.Values("Origin")) > 0 {
 		if _, ok := allowedOrigin(r.Header, s.Port()); !ok {
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -969,6 +998,9 @@ var wsForwardHeaders = [...]string{
 }
 
 func writeWebSocketUpgradeRequest(w io.Writer, r *http.Request, upstreamHost, reqURI string) error {
+	if reqURI == "" || strings.ContainsAny(reqURI, "\r\n ") {
+		return errors.New("invalid WebSocket request URI")
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "GET %s HTTP/1.1\r\nHost: %s\r\n", reqURI, upstreamHost)
 	for _, name := range wsForwardHeaders {
@@ -1034,11 +1066,14 @@ func proxyBidirectional(
 	wg.Add(2)
 
 	// Client -> Upstream
+	// Note: http.Hijacker's bufio.Reader wraps net/http's internal connReader whose
+	// read limit may be 0 after a bodyless GET, so only drain its buffered bytes
+	// before reading the remaining stream directly from clientConn.
 	go func() {
 		defer wg.Done()
 		var src io.Reader = clientConn
 		if clientBuffered != nil && clientBuffered.Buffered() > 0 {
-			src = io.MultiReader(clientBuffered, clientConn)
+			src = io.MultiReader(io.LimitReader(clientBuffered, int64(clientBuffered.Buffered())), clientConn)
 		}
 		if _, err := io.Copy(upConn, src); err != nil {
 			_ = err
@@ -1047,11 +1082,13 @@ func proxyBidirectional(
 	}()
 
 	// Upstream -> Client
+	// upBuffered wraps upConn directly (created via bufio.NewReaderSize(upConn, ...)),
+	// so reading from upBuffered drains buffered bytes and continues streaming from upConn.
 	go func() {
 		defer wg.Done()
 		var src io.Reader = upConn
-		if upBuffered != nil && upBuffered.Buffered() > 0 {
-			src = io.MultiReader(upBuffered, upConn)
+		if upBuffered != nil {
+			src = upBuffered
 		}
 		if _, err := io.Copy(clientConn, src); err != nil {
 			_ = err

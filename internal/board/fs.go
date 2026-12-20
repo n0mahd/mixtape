@@ -277,11 +277,12 @@ func validateRegularFileForCLI(dir, filename string) (string, bool, error) {
 	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
 		return "", false, fmt.Errorf("refusing to open non-regular or symlinked %s", filename)
 	}
-	// Verify via safefs.CheckNoSymlinksAlong as defense-in-depth on the target file itself,
-	// plus O_NOFOLLOW|O_NONBLOCK open check via ReadFileCapped(0 bytes is too small; open via root).
 	dbPath := filepath.Join(normDir, filename)
 	if strings.HasPrefix(dbPath, "-") {
 		return "", false, fmt.Errorf("%w: refusing db path starting with '-'", safefs.ErrInvalidPath)
+	}
+	if err := safefs.CheckNoSymlinksAlong(dbPath); err != nil {
+		return "", false, fmt.Errorf("refusing to open %s along symlinked or unsafe path: %w", filename, err)
 	}
 	return dbPath, true, nil
 }

@@ -98,7 +98,7 @@ func (s *State) apiGate(w http.ResponseWriter, r *http.Request, next http.Handle
 
 	var corsOrigin string
 	switch {
-	case r.Header.Get("Origin") != "":
+	case len(r.Header.Values("Origin")) > 0:
 		allowed, ok := allowedOrigin(r.Header, port)
 		if !ok {
 			writeJSONError(w, http.StatusForbidden, "Origin not allowed.")
@@ -166,7 +166,11 @@ func requestsPrivateNetwork(h http.Header) bool {
 }
 
 func allowedOrigin(h http.Header, port uint16) (string, bool) {
-	origin := h.Get("Origin")
+	origins := h.Values("Origin")
+	if len(origins) != 1 {
+		return "", false
+	}
+	origin := origins[0]
 	if origin == T3DesktopOrigin ||
 		origin == T3DesktopDevOrigin ||
 		origin == fmt.Sprintf("http://127.0.0.1:%d", port) ||

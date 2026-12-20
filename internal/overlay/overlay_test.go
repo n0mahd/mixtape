@@ -22,6 +22,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/harness"
@@ -875,5 +876,94 @@ func TestSecretRedactionValueReceivers(t *testing.T) {
 	}
 	if _, err := json.Marshal(id.APIToken()); !errors.Is(err, crypto.ErrSecretSerialization) {
 		t.Fatalf("SecretToken MarshalJSON expected ErrSecretSerialization, got %v", err)
+	}
+}
+
+func TestInjectOverlayScriptUnicodeCaseFolding(t *testing.T) {
+	const wantTag = `<script type="module" src="/__mixtape__/overlay.js"></script>`
+
+	// U+023A (Ⱥ, 2 UTF-8 bytes) expands to U+2C65 (ⱥ, 3 UTF-8 bytes) under Unicode
+	// strings.ToLower, which previously panicked with slice-bounds out of range.
+	expanding := strings.Repeat("\u023a", 15)
+	for _, closing := range []string{"</body>", "</BODY>", "</BoDy>"} {
+		in := "<!doctype html><html><body><p>" + expanding + "</p>" + closing + "</html>"
+		got := InjectOverlayScript(in, "")
+		want := "<!doctype html><html><body><p>" + expanding + "</p>" + wantTag + "\n" + closing + "</html>"
+		if !utf8.ValidString(got) {
+			t.Fatalf("output for %s is not valid UTF-8", closing)
+		}
+		if got != want {
+			t.Fatalf("InjectOverlayScript(U+023A, %s) mismatch:\ngot:  %q\nwant: %q", closing, got, want)
+		}
+	}
+
+	// U+212A (K, 3 UTF-8 bytes) shrinks to 'k' (1 byte) under Unicode strings.ToLower,
+	// which previously shifted byte offsets and corrupted surrounding UTF-8/HTML.
+	shrinking := strings.Repeat("\u212a", 12)
+	inShrink := "<!doctype html><html><body><p>" + shrinking + "Ω</p></body></html>"
+	gotShrink := InjectOverlayScript(inShrink, "script-src 'nonce-abc123'")
+	wantShrink := "<!doctype html><html><body><p>" + shrinking + `Ω</p><script type="module" nonce="abc123" src="/__mixtape__/overlay.js"></script>` + "\n</body></html>"
+	if !utf8.ValidString(gotShrink) {
+		t.Fatal("output for U+212A is not valid UTF-8")
+	}
+	if gotShrink != wantShrink {
+		t.Fatalf("InjectOverlayScript(U+212A) mismatch:\ngot:  %q\nwant: %q", gotShrink, wantShrink)
+	}
+}
+
+func TestDuplicateOriginAndWebSocketURIValidation(t *testing.T) {
+	const port uint16 = 47391
+
+	// Duplicate Origin headers must always be rejected even when every value is allowlisted.
+	dupHdr := http.Header{"Origin": []string{T3DesktopOrigin, T3DesktopOrigin}}
+	if _, ok := allowedOrigin(dupHdr, port); ok {
+		t.Fatal("allowedOrigin must reject duplicate Origin headers")
+	}
+	smuggledHdr := http.Header{"Origin": []string{"", T3DesktopOrigin}}
+	if _, ok := allowedOrigin(smuggledHdr, port); ok {
+		t.Fatal("allowedOrigin must reject empty+valid duplicate Origin headers")
+	}
+
+	// Verify both API gate and WebSocket upgrade reject duplicate Origin headers with 403.
+	tmp := t.TempDir()
+	paths := NewPaths(tmp)
+	id, err := LoadOrCreateIdentity(paths.T3OverlayKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer id.Zero()
+
+	state := NewStateWithParts(paths, id, NewFixedUpstream("http://127.0.0.1:1", port), port)
+	handler := state.Handler()
+
+	apiReq := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "http://127.0.0.1:47391/__mixtape__/api/status", nil)
+	apiReq.Host = "127.0.0.1:47391"
+	apiReq.Header.Add("Origin", T3DesktopOrigin)
+	apiReq.Header.Add("Origin", "https://evil.example")
+	apiReq.Header.Set("Authorization", "Bearer "+id.APIToken().Expose())
+	apiRec := httptest.NewRecorder()
+	handler.ServeHTTP(apiRec, apiReq)
+	if apiRec.Code != http.StatusForbidden {
+		t.Fatalf("API duplicate Origin expected 403, got %d", apiRec.Code)
+	}
+
+	wsReq := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "http://127.0.0.1:47391/ws/live", nil)
+	wsReq.Host = "127.0.0.1:47391"
+	wsReq.Header.Set("Upgrade", "websocket")
+	wsReq.Header.Set("Connection", "Upgrade")
+	wsReq.Header.Add("Origin", T3DesktopOrigin)
+	wsReq.Header.Add("Origin", T3DesktopOrigin)
+	wsRec := httptest.NewRecorder()
+	handler.ServeHTTP(wsRec, wsReq)
+	if wsRec.Code != http.StatusForbidden {
+		t.Fatalf("WS duplicate Origin expected 403, got %d", wsRec.Code)
+	}
+
+	// writeWebSocketUpgradeRequest must reject CR, LF, or space in reqURI.
+	for _, badURI := range []string{"", "/ws HTTP/1.1", "/ws\r\nX-Injected: 1", "/ws\nX-Injected: 1"} {
+		var buf bytes.Buffer
+		if err := writeWebSocketUpgradeRequest(&buf, wsReq, "127.0.0.1:3773", badURI); err == nil {
+			t.Fatalf("writeWebSocketUpgradeRequest(%q) expected error, got nil", badURI)
+		}
 	}
 }
