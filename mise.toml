@@ -1,0 +1,4 @@
+[tools]
+go = "1.27.5"
+golangci-lint = "2.16.0"
+"go:go.uber.org/nilaway/cmd/nilaway" = "v0.0.0-20261219224529-b6c9e6a8ff7a"

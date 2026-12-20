@@ -4862,3 +4862,95 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Consequences.** Up-to-date users see zero update chrome anywhere in the sidebar; when an update
   is ready, Desktop, Hub, and staged machine rollouts share one quiet, zero-terminal, passkey-safe
   flow from the bottom-left corner across light/dark themes, collapsed rails, and phones.
+
+## 00XX · 2026-12-20 · Phased Go stack modernization, safety gates, and two-process desktop
+- **Context.** Phase 0 baseline measurements across Mixtape's Rust stack (~322k Rust LOC across 13
+  workspace crates plus `desktop/`) showed severe local build, disk, and Desktop memory costs:
+  - **Build & disk overhead:** ~32.9 GB of Rust `target/` directories across root + 11 worktrees on
+    the Linux x86_64 dev/hub host and ~30.3 GB on the Linux ARM64 laptop (plus separate native CI and
+    release builds on the macOS ARM64 host). Local `bash scripts/check.sh --fast` took **167.9 s**.
+    Because each git worktree owns an isolated `target/`, parallel agent worktrees multiply disk
+    and cold-compile costs.
+  - **Live runtime footprint (baseline to preserve or beat):** `mxtp hub` ~22 MiB RSS, `mxtp wake`
+    ~1.8 MiB RSS, and 6 running client processes totaling ~15.7 MiB PSS (`mxtp mcp-proxy` ~1.25 MiB
+    PSS). By contrast, the single-process Tauri v2 Desktop app keeps WebView renderer, GPU, and
+    network processes resident on hide-to-tray (~150–300+ MiB background RSS).
+  - **Go 1.27 readiness:** Go's content-addressed `GOCACHE` and `GOMODCACHE` are shared safely
+    across unlimited git worktrees (~0 MB per-worktree build artifacts, 0.5–3 s incremental checks),
+    and Go `1.27.5` provides stdlib `crypto/mldsa` (FIPS 204), `crypto/mlkem`, `crypto/tls`
+    `X25519MLKEM768` by default, completed `os.Root`, Green Tea GC, and the `goroutineleak`
+    profiler.
+- **Decision.** Modernize Mixtape incrementally from Rust to Go behind strict compile-time safety
+  gates and golden wire/crypto compatibility suites, without disturbing existing Rust binaries,
+  tests, or live installations until cutover:
+  - **Pinned toolchain & compile-time safety gates (`mise.toml`, `go.mod`, `.golangci.yml`, `scripts/check-go.sh`, `scripts/check.sh`).**
+    Pin `go = "1.27.5"`, `golangci-lint = "2.16.0"`, and
+    `go:go.uber.org/nilaway/cmd/nilaway = "v0.0.0-20261219224529-b6c9e6a8ff7a"` in `mise.toml` with
+    module `github.com/n0mahd/mixtape`. Enforce `gochecksumtype` (`default-signifies-exhaustive:
+    false`, `//sumtype:decl`), `exhaustive` (`default-signifies-exhaustive: false`), `depguard`
+    (blocking I/O, syscalls, and adapter imports from `internal/core`, mirroring
+    `crates/mixtape-core/tests/suite/dependency_allowlist.rs`), `errcheck`, `errorlint`, `nilerr`,
+    `nilnil`, `bodyclose`, `noctx`, `gosec`, `govet` (`shadow`), `staticcheck`, `revive`,
+    `nilaway -include-pkgs=github.com/n0mahd/mixtape ./...`, and `go test -race -count=1 ./...`
+    via `scripts/check-go.sh` (wired into `scripts/check.sh --go`, `--fast`, and `--full`).
+  - **Phased migration plan (rollback via single-binary swap at every stage):**
+    1. **Stage 0/1 — Toolchain, Safety Gates & `internal/safefs`/`internal/crypto` Golden Parity:**
+       Land toolchain, linters, `internal/safefs`, and bidirectional Rust ↔ Go crypto/wire golden
+       vectors.
+    2. **Stage 2 — Pure Domain Core, Verifier, Harness Engine & Git Adapter:** Port `mixtape-core`,
+       `mixtape-verify`, `mixtape-harness` (all 50 golden fixtures), and `mixtape-git` (`git` CLI
+       + `cat-file --batch`), keeping `internal/core` strictly pure under `depguard`.
+    3. **Stage 3 — `mxtp` Client, Daemon, Cookies, Overlays & Work Board:** Port `mixtape-client`
+       to static `CGO_ENABLED=0` binaries cross-compiled for Linux/macOS x86_64 and ARM64, meeting
+       <= 25 MiB idle daemon RSS.
+    4. **Stage 4 — Hub, MCP Gateway & Web UI:** Port `mixtape-keystore`, `mixtape-signer`,
+       `mixtape-tailscale` (`SO_PEERCRED`), `mixtape-gateway` (`bubblewrap` sandbox), `mixtape-web`
+       (74 `html/template` views + build-time Brotli/gzip assets + BREACH gate), and `mixtape-hub`
+       (tunnels/relay), passing the full Playwright E2E suite against real production-shape state
+       at <= 45 MiB idle RSS.
+    5. **Stage 5 — Two-Process Ultra-Light Desktop & `mixtape-passkey-helper`:** Adopt Option B
+       (two-process split): a ~12–22 MiB resident pure-Go tray/daemon (`mixtape-desktop`,
+       `CGO_ENABLED=0` D-Bus SNI on Linux and minimal `NSStatusItem` + `LocalAuthentication` /
+       `Security` shim on macOS owning the control socket, pollers, updater checks, and passkey
+       vault/Touch ID/Polkit) plus an on-demand WebView UI child (`mixtape-desktop-ui`) that exits
+       completely to 0 MiB RSS on window close while preserving origin checks, `passkey-bridge.js`,
+       and `/a`, `/s`, `/board/preview` IPC blocklists; rewrite Linux `mixtape-passkey-helper` as a
+       static `CGO_ENABLED=0` Go binary with identical `PKEXEC_UID` + Polkit wire contracts.
+    6. **Stage 6 — Live Cutover & Rust Retirement:** Only after multi-host live dogfooding and full
+       E2E/visual verification, retire `crates/` and `desktop/Cargo.toml` and update living docs.
+  - **Non-negotiable compatibility & security contracts:**
+    - **Four live post-quantum cryptographic surfaces:** (1) hybrid `Ed25519 + FIPS 204 ML-DSA-87`
+      delegated release signing (2624 B pubkey, 4691 B sig, context `mixtape-release-v1`) alongside
+      classical `eddsa`; (2) pure `FIPS 204 ML-DSA-44` T3 overlay signing (empty context, 1334 B
+      RFC 9881 DER SPKI wire format: 22 B prefix + 1312 B key); (3) `age` hybrid
+      `ML-KEM-768 + X25519` (`age1pq1…` / `AGE-SECRET-KEY-PQ-1…`) for keystore and cookie vault
+      with transparent legacy X25519 decryption, crash-safe upgrade, and `scrypt` backup bundles
+      (while `mxtp` client never pulls in `age`, `scrypt`, or ML-KEM); and (4) post-quantum TLS
+      `X25519MLKEM768`.
+    - **Zero-reenrollment `passkeys.json` legacy adapter:** Hub reads existing `webauthn-rs 0.6`
+      `passkeys.json` credentials cleanly so live hubs upgrade without re-enrolling passkeys.
+    - **Signature & CBOR strictness parity:** Reject small-order Ed25519 public keys/points and
+      non-canonical encodings (matching `ed25519-dalek` `verify_strict`), continue accepting high-S
+      DER P-256 ECDSA assertions, and reject duplicate keys and trailing bytes in `COSE_Key` CBOR.
+    - **Canonical JSON & config preservation:** Always encode hashed/signed manifests, delegations,
+      and T3 overlay proof payloads with `SetEscapeHTML(false)` (matching `serde_json`), and
+      preserve key order and comments when editing harness configs.
+    - **Zero-CGO SQLite & WAL parity:** Never link CGO SQLite (`mattn/go-sqlite3`). Port the
+      read-only pure B-tree + WAL parser for Chromium/Firefox cookie databases (zero write locks,
+      zero `-shm` files) and keep invoking `sqlite3 -init /dev/null -bail -readonly -json` for
+      multi-GiB T3 `statev2.sqlite`.
+    - **`os.Root` + `internal/safefs` four containment invariants:** Encapsulate (1) intra-root
+      symlink refusal (`Lstat` + `O_NOFOLLOW|O_NONBLOCK` + `(dev, ino)` equality + bounded reads),
+      (2) atomic write-and-rename (`O_CREATE|O_EXCL` + `Sync` + `Rename`, keeping
+      `.{name}.mixtape-{pid}-{n}` temp naming and macOS APFS rename-before-`0555`-seal order), (3)
+      ancestor symlink checks above root directories, and (4) advisory `flock` locking.
+    - **Explicit secret-handling policy:** Store all secret values in `[]byte` (never `string`),
+      wipe promptly with `defer clear(buf)` + `runtime.KeepAlive`, mask formatting/serialization,
+      and keep exposure sites tightly audited.
+    - **Native Swift `ios/` wire parity:** Keep `ios/` in native SwiftUI + Safari Web Extension and
+      preserve exact wire parity for `/api/pair`, `/api/cookies/policy`, `/api/cookies/sync`,
+      `mixtape://pair`, Hub `/board` and `/` `WKWebView` routes, and the native passkey bridge.
+- **Consequences.** New Go work runs alongside the intact Rust workspace with sub-second
+  incremental feedback, zero per-worktree build bloat, enforced static null/sumtype/boundary
+  safety gates, and a clear staged path to ~12–22 MiB background Desktop RSS while preserving
+  existing live state, passkeys, PQ crypto, and iOS clients.
