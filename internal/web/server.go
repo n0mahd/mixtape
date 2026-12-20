@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/signer"
+	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/tailscale"
 	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
@@ -49,6 +51,7 @@ type Server struct {
 	sendReview      map[string]*pendingSendReview
 	restartMu       sync.Mutex
 	restartExecPath string
+	skillUpdates    *skillUpdatesCache
 }
 
 type regFlowState struct {
@@ -65,6 +68,8 @@ type pendingSendReview struct {
 	id            string
 	number        uint64
 	manifestBytes []byte
+	review        store.Review
+	shown         bool
 	next          string
 	back          string
 	sessionKey    string
@@ -127,13 +132,14 @@ func NewServer(state *hubapi.State, access hubapi.Access, opts ...Option) *Serve
 		ver = state.HubUpdater.CurrentVersion()
 	}
 	srv := &Server{
-		state:      state,
-		access:     access,
-		artifacts:  NewArtifactRuntime(ArtifactConfig{}),
-		hubVersion: ver,
-		regFlows:   make(map[string]regFlowState),
-		authFlows:  make(map[string]authFlowState),
-		sendReview: make(map[string]*pendingSendReview),
+		state:        state,
+		access:       access,
+		artifacts:    NewArtifactRuntime(ArtifactConfig{}),
+		hubVersion:   ver,
+		regFlows:     make(map[string]regFlowState),
+		authFlows:    make(map[string]authFlowState),
+		sendReview:   make(map[string]*pendingSendReview),
+		skillUpdates: newSkillUpdatesCache(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -386,13 +392,17 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /mcp/{a}/{b}/{c}", s.handleMCPThreeSegGet)
 	mux.HandleFunc("POST /mcp/{a}/{b}/{c}", s.handleMCPThreeSegPost)
 
-	// Artifacts pages, sandboxed previews (/a/*), and hub-local share fallback (/s/*)
+	// Artifacts pages, browser upload, sandboxed previews (/a/*), and hub-local share fallback (/s/*)
 	mux.HandleFunc("GET /artifacts", s.handleArtifactsPage)
 	mux.HandleFunc("GET /artifacts/domains", s.handleArtifactsDomainsPage)
 	mux.HandleFunc("POST /artifacts/domains", s.handleArtifactsDomainAdd)
 	mux.HandleFunc("POST /artifacts/domains/{name}/check", s.handleArtifactsDomainCheck)
 	mux.HandleFunc("POST /artifacts/domains/{name}/remove", s.handleArtifactsDomainRemove)
 	mux.HandleFunc("POST /artifacts/upload", s.handleArtifactsUpload)
+	mux.HandleFunc("POST /artifacts/upload/start", s.handleArtifactsUploadStart)
+	mux.HandleFunc("PUT /artifacts/upload/blob/{sha}", s.handleArtifactsUploadBlob)
+	mux.HandleFunc("POST /artifacts/upload/finish", s.handleArtifactsUploadFinish)
+	mux.HandleFunc("POST /artifacts/upload/zip", s.handleArtifactsUploadZip)
 	mux.HandleFunc("GET /artifacts/{slug}", s.handleArtifactDetailPage)
 	mux.HandleFunc("GET /artifacts/{slug}/export", s.handleArtifactExport)
 	mux.HandleFunc("POST /artifacts/{slug}/visibility", s.handleArtifactVisibility)
@@ -472,6 +482,10 @@ type secRespWriter struct {
 
 func (w *secRespWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
+}
+
+func (w *secRespWriter) SetArtifactPassthrough() {
+	w.override.artifactPassthrough = true
 }
 
 func (w *secRespWriter) Flush() {
@@ -584,8 +598,28 @@ func passkeyOnlyExempt(method, path string) bool {
 	return false
 }
 
+func hasPathTraversal(r *http.Request) bool {
+	check := func(p string) bool {
+		low := strings.ToLower(p)
+		if strings.Contains(low, "%2e%2e") {
+			return true
+		}
+		for _, seg := range strings.Split(p, "/") {
+			if seg == ".." {
+				return true
+			}
+		}
+		return false
+	}
+	return check(r.URL.Path) || (r.URL.RawPath != "" && check(r.URL.RawPath))
+}
+
 func (s *Server) requireLoginMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hasPathTraversal(r) {
+			writePlain(w, http.StatusNotFound, "Not in the mixtape.\n")
+			return
+		}
 		// Strip untrusted client-supplied live-refresh marker before deciding.
 		r.Header.Del(webauth.AllowLiveRefreshHeader)
 		if r.Method == http.MethodGet && webauth.AllowLiveRefresh(r.URL.Path) {
@@ -601,6 +635,9 @@ func (s *Server) requireLoginMiddleware(next http.Handler) http.Handler {
 			if err != nil {
 				var notTS *tailscale.NotTailscaledError
 				if errors.As(err, &notTS) {
+					if notTS.HasUID {
+						fmt.Fprintf(os.Stderr, "refused a request from user id %d: only tailscaled (user id %d) can say who a request is from\n", notTS.UID, s.access.Serve.UID())
+					}
 					writePlain(w, http.StatusForbidden, "Mixtape answers only requests that come through tailscale serve.\n")
 					return
 				}
@@ -787,6 +824,22 @@ func decodeBoundedJSON(r *http.Request, limit int64, dst any) error {
 	return json.Unmarshal(raw, dst)
 }
 
+// requireOwnerPage enforces that the hub is writable (else 404) and the
+// browser has a live passkey session (else 303 redirect to /signin?next=...).
+// Matches Rust's edit::require_session / writer() on owner-only HTML pages.
+func (s *Server) requireOwnerPage(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if s.state == nil || s.state.Writer == nil {
+		writePlain(w, http.StatusNotFound, "This hub is read-only.\n")
+		return "", false
+	}
+	sessKey, ok := s.state.Writer.Auth.SessionKey(r.Header)
+	if !ok {
+		http.Redirect(w, r, webauth.SignInHref(r.URL.RequestURI()), http.StatusSeeOther) // #nosec G710 -- SignInHref returns validated relative path
+		return "", false
+	}
+	return sessKey, true
+}
+
 // requireOwnerForm parses a bounded form body and verifies the hub is writable,
 // the browser holds a live passkey session, Origin/Referer matches, and the
 // masked CSRF token matches (from form field "csrf" or X-Mixtape-CSRF header).
@@ -807,6 +860,28 @@ func (s *Server) requireOwnerForm(w http.ResponseWriter, r *http.Request) (url.V
 	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.Origin, csrf)
 	if !ok {
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Your session ended. Sign in again; nothing changed.")
+		return nil, "", false
+	}
+	return form, sessKey, true
+}
+
+func (s *Server) requireOwnerEditForm(w http.ResponseWriter, r *http.Request) (url.Values, string, bool) {
+	if s.state == nil || s.state.Writer == nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "This hub is read-only.")
+		return nil, "", false
+	}
+	form, err := readBoundedForm(r, maxFormBodyBytes)
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid form submission.")
+		return nil, "", false
+	}
+	csrf := form.Get("csrf")
+	if csrf == "" {
+		csrf = csrfHeader(r.Header)
+	}
+	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.Origin, csrf)
+	if !ok {
+		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Sign in again; your text wasn't saved.")
 		return nil, "", false
 	}
 	return form, sessKey, true
@@ -833,17 +908,117 @@ func (s *Server) writeForbiddenOrJSON(w http.ResponseWriter, r *http.Request, st
 	writePlain(w, status, msg+"\n")
 }
 
+// finishEditSave responds to a saved file edit with ?saved=<sha>[&sent=1] or
+// ?flash=unchanged, matching Rust's edit::save_file semantics (returning Done JSON
+// for fetch/Accept: application/json so passkey.js navigates instead of double-posting).
+func (s *Server) finishEditSave(w http.ResponseWriter, r *http.Request, baseURL, sha string, repoKind catalog.RepoKind) {
+	if sha == "" {
+		target := baseURL + "?flash=unchanged"
+		if wantsJSON(r.Header) {
+			writeJSON(w, http.StatusOK, hubapi.NewDone(target, false, nil))
+			return
+		}
+		http.Redirect(w, r, target, http.StatusSeeOther) // #nosec G710 -- baseURL is an internal relative route
+		return
+	}
+	sent := false
+	if s.state != nil && s.state.Writer != nil {
+		if _, isKnowledge := repoKind.(catalog.RepoKnowledge); isKnowledge && s.state.Writer.Delegation.IsActive(nowUnix()) {
+			sent = true
+		}
+		hubapi.NudgeSync(s.state)
+	}
+	target := baseURL + "?saved=" + url.QueryEscape(sha)
+	if sent {
+		target += "&sent=1"
+	} else if _, isPublic := repoKind.(catalog.RepoPublicSkills); isPublic {
+		target += "&public=1"
+	}
+	if wantsJSON(r.Header) {
+		writeJSON(w, http.StatusOK, hubapi.NewDone(target, sent, nil))
+		return
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther) // #nosec G710 -- baseURL is an internal relative route
+}
+
+func editFlashFromQuery(q url.Values) string {
+	if q.Get("flash") == "unchanged" {
+		return "Nothing changed, so nothing was committed."
+	}
+	if sha := q.Get("saved"); sha != "" {
+		if q.Get("public") == "1" {
+			return "Saved. Public skills reach your machines after you push them"
+		}
+		if q.Get("sent") == "1" {
+			return "Saved"
+		}
+		short := sha
+		if len(short) > 10 {
+			short = short[:10]
+		}
+		return "Saved and committed as " + short + "."
+	}
+	if q.Get("sent") == "1" {
+		return "Saved"
+	}
+	return ""
+}
+
+func (s *Server) editorNoteForRepo(repoKind catalog.RepoKind, syncOn bool) string {
+	switch k := repoKind.(type) {
+	case catalog.RepoKnowledge:
+		if syncOn {
+			return "Saving commits to the knowledge repo and syncs it to your machines."
+		}
+		return "Saving commits to the knowledge repo."
+	case catalog.RepoPublicSkills:
+		if syncOn {
+			return "Saving commits to the public skills repo and syncs it to your machines. Mixtape never pushes it."
+		}
+		return "Saving commits to the public skills repo. Mixtape never pushes it."
+	case catalog.RepoProject:
+		if s.state != nil && s.state.Writer != nil && s.state.Writer.Settings().PushAfterSave {
+			return fmt.Sprintf("Saving commits to %s's main branch and pushes it, which may deploy it.", k.Slug.String())
+		}
+		return fmt.Sprintf("Saving commits to %s's main branch.", k.Slug.String())
+	default:
+		return ""
+	}
+}
+
+func appendSentParam(next string) string {
+	path, frag, hasFrag := strings.Cut(next, "#")
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	out := path + sep + "sent=1"
+	if hasFrag {
+		out += "#" + frag
+	}
+	return out
+}
+
 // finishSave responds to a completed mutation, nudging background sync and
 // returning optimistic JSON (with requested fragments via webviews.RenderFragments)
 // or a 303 redirect to next.
 func (s *Server) finishSave(w http.ResponseWriter, r *http.Request, next string) {
 	safeNext := webauth.SafeNext(next)
+	sent := false
 	if s.state != nil && s.state.Writer != nil {
+		sent = s.state.Writer.Delegation.IsActive(nowUnix())
 		hubapi.NudgeSync(s.state)
 	}
+	isLocal := strings.HasPrefix(safeNext, "/settings") ||
+		strings.HasPrefix(safeNext, "/machines") ||
+		strings.HasPrefix(safeNext, "/cookies") ||
+		strings.HasPrefix(safeNext, "/board") ||
+		strings.HasPrefix(safeNext, "/artifacts")
+	if sent && !isLocal && !strings.Contains(safeNext, "sent=") {
+		safeNext = appendSentParam(safeNext)
+	}
 	if wantsJSON(r.Header) {
-		sent := s.state != nil && s.state.Writer != nil && s.state.Writer.Delegation.IsActive(nowUnix())
-		done := hubapi.NewDone(safeNext, sent, nil)
+		done := hubapi.NewDone(safeNext, sent && !isLocal, nil)
 		// REV-180 Nit #3: Go net/http puts Host in r.Host rather than r.Header,
 		// so propagate r.Host onto the header clone passed to RenderFragments.
 		hdr := r.Header.Clone()
@@ -890,10 +1065,17 @@ func (s *Server) syncState() *webviews.SyncState {
 	return &st
 }
 
-func (s *Server) buildNav(section string) []webviews.NavItem {
-	items := []webviews.NavItem{
-		{Stripe: "", Icon: webviews.SectionIcon("Home"), Label: "Home", Href: "/", Active: section == "/"},
+func (s *Server) buildNav(section, scope string) []webviews.NavItem {
+	supportsAll := func(href string) bool {
+		return href == "/skills" || href == "/instructions"
 	}
+	carry := func(href string, scopedPage bool) string {
+		if !scopedPage || scope == "" || scope == "global" || (scope == "all" && !supportsAll(href)) {
+			return href
+		}
+		return href + "?scope=" + url.QueryEscape(scope)
+	}
+	var items []webviews.NavItem
 	if s.state != nil && s.state.Board != nil {
 		needs := 0
 		for _, rep := range s.state.Board.ListReports() {
@@ -909,9 +1091,9 @@ func (s *Server) buildNav(section string) []webviews.NavItem {
 		})
 	}
 	items = append(items,
-		webviews.NavItem{Stripe: webviews.Stripe("/skills"), Icon: webviews.SectionIcon("Skills"), Label: "Skills", Href: "/skills", Active: section == "/skills", Sep: true},
-		webviews.NavItem{Stripe: webviews.Stripe("/instructions"), Icon: webviews.SectionIcon("Instructions"), Label: "Instructions", Href: "/instructions", Active: section == "/instructions"},
-		webviews.NavItem{Stripe: webviews.Stripe("/memory"), Icon: webviews.SectionIcon("Memory"), Label: "Memory", Href: "/memory", Active: section == "/memory"},
+		webviews.NavItem{Stripe: webviews.Stripe("/skills"), Icon: webviews.SectionIcon("Skills"), Label: "Skills", Href: carry("/skills", true), Active: section == "/skills", Sep: len(items) > 0},
+		webviews.NavItem{Stripe: webviews.Stripe("/instructions"), Icon: webviews.SectionIcon("Instructions"), Label: "Instructions", Href: carry("/instructions", true), Active: section == "/instructions"},
+		webviews.NavItem{Stripe: webviews.Stripe("/memory"), Icon: webviews.SectionIcon("Memory"), Label: "Memory", Href: carry("/memory", true), Active: section == "/memory"},
 		webviews.NavItem{Stripe: webviews.Stripe("/hooks"), Icon: webviews.SectionIcon("Hooks"), Label: "Hooks", Href: "/hooks", Active: section == "/hooks"},
 		webviews.NavItem{Stripe: webviews.Stripe("/mcp"), Icon: webviews.SectionIcon("MCP"), Label: "MCP", Href: "/mcp", Active: section == "/mcp"},
 	)
@@ -933,6 +1115,14 @@ func (s *Server) buildNav(section string) []webviews.NavItem {
 			Active: section == "/cookies",
 		})
 	}
+	items = append(items, webviews.NavItem{
+		Stripe: "",
+		Icon:   webviews.SectionIcon("Machines"),
+		Label:  "Machines",
+		Href:   "/machines",
+		Active: section == "/machines",
+		Sep:    true,
+	})
 	if s.state != nil && s.state.ArtifactsActive() != nil {
 		items = append(items, webviews.NavItem{
 			Stripe: "",
@@ -942,14 +1132,6 @@ func (s *Server) buildNav(section string) []webviews.NavItem {
 			Active: section == "/artifacts",
 		})
 	}
-	items = append(items, webviews.NavItem{
-		Stripe: "",
-		Icon:   webviews.SectionIcon("Machines"),
-		Label:  "Machines",
-		Href:   "/machines",
-		Active: section == "/machines",
-		Sep:    true,
-	})
 	return items
 }
 
@@ -977,15 +1159,44 @@ func (s *Server) decoratePage(page *webviews.Page, h http.Header) {
 	}
 }
 
-func (s *Server) buildScopeChoices(projects []catalog.ProjectView, activeScope string) []webviews.Choice {
-	choices := []webviews.Choice{
-		{Value: "global", Label: "Global", Checked: activeScope == "" || activeScope == "global"},
+func normalizeScope(section string, projects []catalog.ProjectView, raw string) string {
+	raw = strings.TrimSpace(raw)
+	raw = strings.TrimPrefix(raw, "project:")
+	supportsAll := section == "/skills" || section == "/instructions"
+	if raw == "all" && supportsAll && len(projects) > 0 {
+		return "all"
+	}
+	if raw == "" || raw == "global" {
+		return "global"
 	}
 	for _, p := range projects {
-		val := "project:" + p.Project.String()
+		if p.Project.String() == raw {
+			return raw
+		}
+	}
+	return "global"
+}
+
+func (s *Server) buildScopeChoices(section string, projects []catalog.ProjectView, activeScope string) []webviews.Choice {
+	supportsAll := section == "/skills" || section == "/instructions"
+	var choices []webviews.Choice
+	if len(projects) > 0 && supportsAll {
+		choices = append(choices, webviews.Choice{
+			Value:   "all",
+			Label:   "All",
+			Checked: activeScope == "all",
+		})
+	}
+	choices = append(choices, webviews.Choice{
+		Value:   "global",
+		Label:   "Global",
+		Checked: activeScope == "" || activeScope == "global",
+	})
+	for _, p := range projects {
+		val := p.Project.String()
 		choices = append(choices, webviews.Choice{
 			Value:   val,
-			Label:   p.Project.String(),
+			Label:   val,
 			Checked: activeScope == val,
 		})
 	}
@@ -998,11 +1209,7 @@ func (s *Server) buildMachineChoices(activeMachine string) []webviews.Choice {
 	}
 	hub := s.state.HubName
 	choices := []webviews.Choice{
-		{Value: hub, Label: hub + " (hub)", Checked: activeMachine == "" || strings.EqualFold(activeMachine, hub)},
-	}
-	pairedSet := make(map[string]struct{})
-	for _, pm := range s.state.PairedMachines() {
-		pairedSet[strings.ToLower(pm)] = struct{}{}
+		{Value: hub, Label: hub, Checked: activeMachine == "" || strings.EqualFold(activeMachine, hub)},
 	}
 	seen := map[string]struct{}{strings.ToLower(hub): {}}
 	for _, m := range s.state.KnownMachines() {
@@ -1011,12 +1218,11 @@ func (s *Server) buildMachineChoices(activeMachine string) []webviews.Choice {
 			continue
 		}
 		seen[low] = struct{}{}
-		_, isPaired := pairedSet[low]
 		choices = append(choices, webviews.Choice{
 			Value:    m,
 			Label:    m,
-			Checked:  strings.EqualFold(activeMachine, m),
-			Disabled: !isPaired,
+			Checked:  false,
+			Disabled: true,
 		})
 	}
 	return choices
@@ -1031,14 +1237,15 @@ func (s *Server) buildPage(h http.Header, section, title string, snap *hubapi.Sn
 			problems = len(snap.Catalog.Problems)
 		}
 	}
+	normScope := normalizeScope(section, projects, scope)
 	page := webviews.Page{
 		Title:     title,
 		Section:   section,
 		Hub:       s.state.HubName,
-		Nav:       s.buildNav(section),
+		Nav:       s.buildNav(section, normScope),
 		Problems:  problems,
-		Scope:     scope,
-		Scopes:    s.buildScopeChoices(projects, scope),
+		Scope:     normScope,
+		Scopes:    s.buildScopeChoices(section, projects, normScope),
 		ShowScope: showScope,
 		Machines:  s.buildMachineChoices(""),
 	}
@@ -1051,10 +1258,10 @@ func (s *Server) buildFramePage(h http.Header, section, title string, frame huba
 		Title:     title,
 		Section:   section,
 		Hub:       s.state.HubName,
-		Nav:       s.buildNav(section),
+		Nav:       s.buildNav(section, "global"),
 		Problems:  frame.Problems,
 		Scope:     "global",
-		Scopes:    s.buildScopeChoices(frame.Projects, "global"),
+		Scopes:    s.buildScopeChoices(section, frame.Projects, "global"),
 		ShowScope: false,
 		Machines:  s.buildMachineChoices(""),
 	}
@@ -1064,12 +1271,23 @@ func (s *Server) buildFramePage(h http.Header, section, title string, frame huba
 
 // ---------------------------------------------------------------- Misc Formatting Helpers
 
-func nowUnix() uint64 {
-	t := time.Now().Unix()
-	if t < 0 {
-		return 0
+func (s *Server) shortenHome(p string) string {
+	if s == nil || s.state == nil || s.state.Sources.Home == "" || p == "" {
+		return p
 	}
-	return uint64(t)
+	home := filepath.Clean(s.state.Sources.Home)
+	cleaned := filepath.Clean(p)
+	if cleaned == home {
+		return "~"
+	}
+	if strings.HasPrefix(cleaned, home+string(filepath.Separator)) {
+		return "~/" + filepath.ToSlash(strings.TrimPrefix(cleaned, home+string(filepath.Separator)))
+	}
+	return filepath.ToSlash(p)
+}
+
+func nowUnix() uint64 {
+	return webauth.NowUnix()
 }
 
 func formatDay(ts uint64) string {
@@ -1178,7 +1396,7 @@ func agentMarksFor(kinds []kernel.HarnessKind) []webviews.AgentMark {
 func formAgentInfo(k kernel.HarnessKind) webviews.FormAgentInfo {
 	return webviews.FormAgentInfo{
 		ID:   k.ID(),
-		Name: webviews.ShortHarnessName(k),
+		Name: k.DisplayName(),
 		Icon: webviews.Icon(k),
 	}
 }

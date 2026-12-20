@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -8,13 +9,16 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -623,6 +627,10 @@ func serveArtifactBlob(w http.ResponseWriter, r *http.Request, st artifacts.Arti
 // ---------------------------------------------------------------- Hub Preview Handlers (/a/*)
 
 func (s *Server) handleArtifactPreviewRoot(w http.ResponseWriter, r *http.Request) {
+	if s.state == nil || s.state.ArtifactsActive() == nil {
+		s.handleNotFound(w, r)
+		return
+	}
 	site := r.PathValue("site")
 	markArtifactPassthrough(w)
 	applyArtifactHeaders(SurfaceHub, w.Header())
@@ -1073,7 +1081,7 @@ func (s *Server) handleArtifactsPage(w http.ResponseWriter, r *http.Request) {
 		Filters: []webviews.ArtifactFilterLink{
 			{Href: "/artifacts", Label: "All", Active: true},
 		},
-		EmptyLine: "No artifacts published yet.",
+		EmptyLine: "Nothing published yet.",
 		Rows:      rows,
 		Deleted:   deleted,
 	})
@@ -1115,16 +1123,38 @@ func (s *Server) renderArtifactDetail(w http.ResponseWriter, r *http.Request, sl
 	page := s.buildFramePage(r.Header, "/artifacts", title, frame)
 	page.BackHref = "/artifacts"
 	page.IsDetail = true
+	switch r.URL.Query().Get("flash") {
+	case "published":
+		page.Flash = "Published."
+	case "published_preview":
+		page.Flash = "Published as a preview."
+	case "promoted":
+		page.Flash = "Promoted to live."
+	case "deleted":
+		page.Flash = "Deleted."
+	case "restored":
+		page.Flash = "Restored."
+	}
 	markFramesSelf(w)
 
 	shown := 0
 	var shownVer artifacts.VersionNo
-	if art.Live != nil {
-		shownVer = *art.Live
-		shown = int(shownVer)
-	} else if art.Latest > 0 {
-		shownVer, _ = artifacts.NewVersionNo(art.Latest)
-		shown = int(shownVer)
+	if rawV := strings.TrimSpace(r.URL.Query().Get("v")); rawV != "" {
+		if n, pErr := strconv.ParseUint(rawV, 10, 32); pErr == nil && n > 0 {
+			if vn, okV := artifacts.NewVersionNo(uint32(n)); okV {
+				shownVer = vn
+				shown = int(vn)
+			}
+		}
+	}
+	if shownVer == 0 {
+		if art.Live != nil {
+			shownVer = *art.Live
+			shown = int(shownVer)
+		} else if art.Latest > 0 {
+			shownVer, _ = artifacts.NewVersionNo(art.Latest)
+			shown = int(shownVer)
+		}
 	}
 	var versions []webviews.ArtifactVersionRow
 	for n := art.Latest; n >= 1; n-- {
@@ -1220,13 +1250,19 @@ func (s *Server) renderArtifactDetail(w http.ResponseWriter, r *http.Request, sl
 		tab = "preview"
 	}
 	cfg := s.artifacts.Config()
+	siteRef := slug.String()
+	if shownVer != 0 && (art.Live == nil || shownVer != *art.Live) {
+		siteRef = fmt.Sprintf("%s--v%d", slug.String(), shownVer)
+	}
+	previewGrant := MakePreviewGrant(st.GrantKey(), siteRef, nowUnix())
+	frameSrc := fmt.Sprintf("/a/~%s/%s/", previewGrant, siteRef)
 	s.renderPage(w, "artifact.html", webviews.ArtifactPage{
 		Page:        page,
 		Description: art.Description,
 		Title:       title,
 		Slug:        slug.String(),
 		Vis:         string(art.Visibility.Effective()),
-		OpenHref:    "/a/" + slug.String() + "/",
+		OpenHref:    "/a/" + siteRef + "/",
 		ExportHref:  "/artifacts/" + slug.String() + "/export",
 		Tab:         tab,
 		Tabs: []webviews.ArtifactFilterLink{
@@ -1236,7 +1272,7 @@ func (s *Server) renderArtifactDetail(w http.ResponseWriter, r *http.Request, sl
 			{Href: "/artifacts/" + slug.String() + "?tab=sharing", Label: "Sharing", Active: tab == "sharing"},
 		},
 		Shown:       shown,
-		FrameSrc:    "/a/" + slug.String() + "/",
+		FrameSrc:    frameSrc,
 		Versions:    versions,
 		Files:       files,
 		Comments:    commentRows,
@@ -1249,6 +1285,11 @@ func (s *Server) renderArtifactDetail(w http.ResponseWriter, r *http.Request, sl
 }
 
 func (s *Server) handleArtifactsDomainsPage(w http.ResponseWriter, r *http.Request) {
+	st := s.state.ArtifactsActive()
+	if st == nil {
+		s.handleNotFound(w, r)
+		return
+	}
 	frame, fErr := s.state.Frame()
 	if fErr != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
@@ -1258,17 +1299,15 @@ func (s *Server) handleArtifactsDomainsPage(w http.ResponseWriter, r *http.Reque
 	page.BackHref = "/artifacts"
 	cfg := s.artifacts.Config()
 	var rows []webviews.ArtifactDomainRow
-	if st := s.state.ArtifactsActive(); st != nil {
-		if domains, err := st.Domains(); err == nil {
-			for _, d := range domains {
-				_, isWild := d.Name.Value.(artifacts.DomainWildcard)
-				rows = append(rows, webviews.ArtifactDomainRow{
-					Name:     d.Name.Display(),
-					OK:       d.Status.Serves(),
-					Status:   fmt.Sprintf("%T", d.Status.Value),
-					Wildcard: isWild,
-				})
-			}
+	if domains, err := st.Domains(); err == nil {
+		for _, d := range domains {
+			_, isWild := d.Name.Value.(artifacts.DomainWildcard)
+			rows = append(rows, webviews.ArtifactDomainRow{
+				Name:     d.Name.Display(),
+				OK:       d.Status.Serves(),
+				Status:   fmt.Sprintf("%T", d.Status.Value),
+				Wildcard: isWild,
+			})
 		}
 	}
 	s.renderPage(w, "artifacts_domains.html", webviews.ArtifactsDomainsPage{
@@ -1282,6 +1321,10 @@ func (s *Server) handleArtifactsDomainsPage(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleArtifactsDomainAdd(w http.ResponseWriter, r *http.Request) {
+	if s.state == nil || s.state.ArtifactsActive() == nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Not in the mixtape.")
+		return
+	}
 	if _, _, ok := s.requireOwnerForm(w, r); !ok {
 		return
 	}
@@ -1289,6 +1332,10 @@ func (s *Server) handleArtifactsDomainAdd(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleArtifactsDomainCheck(w http.ResponseWriter, r *http.Request) {
+	if s.state == nil || s.state.ArtifactsActive() == nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Not in the mixtape.")
+		return
+	}
 	if _, _, ok := s.requireOwnerForm(w, r); !ok {
 		return
 	}
@@ -1296,21 +1343,261 @@ func (s *Server) handleArtifactsDomainCheck(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleArtifactsDomainRemove(w http.ResponseWriter, r *http.Request) {
+	if s.state == nil || s.state.ArtifactsActive() == nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Not in the mixtape.")
+		return
+	}
 	if _, _, ok := s.requireOwnerForm(w, r); !ok {
 		return
 	}
 	s.finishSave(w, r, "/artifacts/domains")
 }
 
+func writeArtifactWebErr(w http.ResponseWriter, err error) {
+	var se artifacts.StoreError
+	if errors.As(err, &se) {
+		status := http.StatusBadRequest
+		switch se.Kind {
+		case artifacts.StoreErrInvalid:
+			status = http.StatusBadRequest
+		case artifacts.StoreErrNotFound:
+			status = http.StatusNotFound
+		case artifacts.StoreErrRefused:
+			status = http.StatusForbidden
+		case artifacts.StoreErrQuota:
+			status = http.StatusRequestEntityTooLarge
+		case artifacts.StoreErrSecret:
+			status = http.StatusUnprocessableEntity
+		case artifacts.StoreErrConflict:
+			status = http.StatusConflict
+		case artifacts.StoreErrIO:
+			status = http.StatusInternalServerError
+		}
+		writeJSONError(w, status, se.Error())
+		return
+	}
+	writeJSONError(w, http.StatusInternalServerError, err.Error())
+}
+
 func (s *Server) handleArtifactsUpload(w http.ResponseWriter, r *http.Request) {
+	if s.state == nil || s.state.ArtifactsActive() == nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Not in the mixtape.")
+		return
+	}
 	if _, _, ok := s.requireOwnerForm(w, r); !ok {
 		return
 	}
 	s.finishSave(w, r, "/artifacts")
 }
 
-func (s *Server) handleArtifactExport(w http.ResponseWriter, _ *http.Request) {
-	writePlain(w, http.StatusNotImplemented, "Use mxtp artifacts export for archive downloads.\n")
+func (s *Server) handleArtifactsUploadStart(w http.ResponseWriter, r *http.Request) {
+	st := s.state.ArtifactsActive()
+	if st == nil {
+		writeJSONError(w, http.StatusNotFound, "Artifacts is off.")
+		return
+	}
+	if _, ok := s.requireOwnerHeader(w, r); !ok {
+		return
+	}
+	var req artifacts.PublishStart
+	if err := decodeBoundedJSON(r, maxSmallJSONBytes*8, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid upload request.")
+		return
+	}
+	res, err := st.Start(artifacts.OwnerPublisher(), req)
+	if err != nil {
+		writeArtifactWebErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleArtifactsUploadBlob(w http.ResponseWriter, r *http.Request) {
+	st := s.state.ArtifactsActive()
+	if st == nil {
+		writeJSONError(w, http.StatusNotFound, "Artifacts is off.")
+		return
+	}
+	if _, ok := s.requireOwnerHeader(w, r); !ok {
+		return
+	}
+	expected, err := artifacts.ParseBlobID(r.PathValue("sha"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "That isn't a SHA-256.")
+		return
+	}
+	defer func() { ignoreErr(r.Body.Close()) }()
+	lr := io.LimitReader(r.Body, int64(artifacts.MaxFileBytes)+1)
+	data, rErr := io.ReadAll(lr)
+	if rErr != nil {
+		writeJSONError(w, http.StatusBadRequest, "Couldn't read blob.")
+		return
+	}
+	if uint64(len(data)) > artifacts.MaxFileBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "File exceeds size cap.")
+		return
+	}
+	id, pErr := st.PutBlob(artifacts.OwnerPublisher(), &expected, artifacts.MaxFileBytes, bytes.NewReader(data))
+	if pErr != nil {
+		writeArtifactWebErr(w, pErr)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sha256": id.Hex()})
+}
+
+func (s *Server) handleArtifactsUploadFinish(w http.ResponseWriter, r *http.Request) {
+	st := s.state.ArtifactsActive()
+	if st == nil {
+		writeJSONError(w, http.StatusNotFound, "Artifacts is off.")
+		return
+	}
+	if _, ok := s.requireOwnerHeader(w, r); !ok {
+		return
+	}
+	var req artifacts.PublishFinish
+	if err := decodeBoundedJSON(r, maxSmallJSONBytes, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid finish request.")
+		return
+	}
+	pub, err := st.Finish(artifacts.OwnerPublisher(), req)
+	if err != nil {
+		writeArtifactWebErr(w, err)
+		return
+	}
+	s.state.UIEvents.Bump()
+	writeJSON(w, http.StatusOK, pub)
+}
+
+func (s *Server) handleArtifactsUploadZip(w http.ResponseWriter, r *http.Request) {
+	st := s.state.ArtifactsActive()
+	if st == nil {
+		writeJSONError(w, http.StatusNotFound, "Artifacts is off.")
+		return
+	}
+	if _, ok := s.requireOwnerHeader(w, r); !ok {
+		return
+	}
+	defer func() { ignoreErr(r.Body.Close()) }()
+	lr := io.LimitReader(r.Body, int64(artifacts.MaxVersionBytes)+1)
+	zipBytes, rErr := io.ReadAll(lr)
+	if rErr != nil {
+		writeJSONError(w, http.StatusBadRequest, "Couldn't read ZIP archive.")
+		return
+	}
+	if uint64(len(zipBytes)) > artifacts.MaxVersionBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "ZIP archive exceeds size cap.")
+		return
+	}
+	extracted, zErr := store.ImportArtifactZip(zipBytes)
+	if zErr != nil {
+		writeArtifactWebErr(w, zErr)
+		return
+	}
+	q := r.URL.Query()
+	slug := strings.TrimSpace(q.Get("slug"))
+	title := strings.TrimSpace(q.Get("title"))
+	msg := strings.TrimSpace(q.Get("message"))
+	target := artifacts.TargetLive
+	if q.Get("preview") == "1" {
+		target = artifacts.TargetPreview
+	}
+	var titlePtr *string
+	if title != "" {
+		titlePtr = &title
+	}
+	var msgPtr *string
+	if msg != "" {
+		msgPtr = &msg
+	}
+	var files []artifacts.WireFile
+	byHash := make(map[artifacts.BlobID][]byte, len(extracted.Files))
+	for fp, data := range extracted.Files {
+		sum := sha256.Sum256(data)
+		bid, bErr := artifacts.ParseBlobID(hex.EncodeToString(sum[:]))
+		if bErr != nil {
+			writeArtifactWebErr(w, bErr)
+			return
+		}
+		files = append(files, artifacts.WireFile{
+			Path:   fp.String(),
+			SHA256: bid,
+			Size:   uint64(len(data)),
+		})
+		byHash[bid] = data
+	}
+	started, sErr := st.Start(artifacts.OwnerPublisher(), artifacts.PublishStart{
+		Slug:    slug,
+		Title:   titlePtr,
+		Message: msgPtr,
+		Target:  target,
+		Config:  extracted.Config,
+		Files:   files,
+	})
+	if sErr != nil {
+		writeArtifactWebErr(w, sErr)
+		return
+	}
+	for _, miss := range started.Missing {
+		data := byHash[miss]
+		if _, pErr := st.PutBlob(artifacts.OwnerPublisher(), &miss, artifacts.MaxFileBytes, bytes.NewReader(data)); pErr != nil {
+			writeArtifactWebErr(w, pErr)
+			return
+		}
+	}
+	pub, fErr := st.Finish(artifacts.OwnerPublisher(), artifacts.PublishFinish{Draft: started.Draft})
+	if fErr != nil {
+		writeArtifactWebErr(w, fErr)
+		return
+	}
+	s.state.UIEvents.Bump()
+	writeJSON(w, http.StatusOK, pub)
+}
+
+func (s *Server) handleArtifactExport(w http.ResponseWriter, r *http.Request) {
+	if s.state == nil || s.state.ArtifactsActive() == nil {
+		s.handleNotFound(w, r)
+		return
+	}
+	st := s.state.ArtifactsActive()
+	fsStore, okFS := st.(*store.FSArtifactStore)
+	if !okFS {
+		writePlain(w, http.StatusNotImplemented, "Export unavailable.\n")
+		return
+	}
+	slug, err := artifacts.NewSiteSlug(r.PathValue("slug"))
+	if err != nil {
+		s.handleNotFound(w, r)
+		return
+	}
+	art, err := st.Get(slug)
+	if err != nil || art == nil {
+		s.handleNotFound(w, r)
+		return
+	}
+	var ver artifacts.VersionNo
+	if rawV := strings.TrimSpace(r.URL.Query().Get("v")); rawV != "" {
+		if n, pErr := strconv.ParseUint(rawV, 10, 32); pErr == nil && n > 0 {
+			ver, _ = artifacts.NewVersionNo(uint32(n))
+		}
+	}
+	if ver == 0 {
+		if art.Live != nil {
+			ver = *art.Live
+		} else {
+			ver, _ = artifacts.NewVersionNo(art.Latest)
+		}
+	}
+	zipBytes, zErr := store.ExportArtifactZip(fsStore, slug, ver)
+	if zErr != nil {
+		s.handleNotFound(w, r)
+		return
+	}
+	webauth.MarkNoCompress(w)
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-v%d.zip"`, slug.String(), ver))
+	w.WriteHeader(http.StatusOK)
+	_, wErr := w.Write(zipBytes) // #nosec G705 -- binary application/zip download with explicit Content-Type and Content-Disposition
+	ignoreErr(wErr)
 }
 
 func (s *Server) handleArtifactVisibility(w http.ResponseWriter, r *http.Request) {
@@ -1539,7 +1826,11 @@ func (s *Server) handleSettingsArtifacts(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	enabled := form.Get("enabled") == "1" || form.Get("enabled") == "on" || form.Get("enabled") == "true"
+	raw := strings.TrimSpace(form.Get("mode"))
+	if raw == "" {
+		raw = strings.TrimSpace(form.Get("enabled"))
+	}
+	enabled := raw == "1" || raw == "on" || raw == "true"
 	rel := artifacts.ArtifactsFile
 	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
 	tomlText := store.ArtifactConfigTOML(artifacts.Settings{Enabled: enabled})
@@ -1549,6 +1840,9 @@ func (s *Server) handleSettingsArtifacts(w http.ResponseWriter, r *http.Request)
 		Paths:   []string{rel},
 		Message: "Toggle Artifacts setting",
 	}}, func() error {
+		if mkErr := os.MkdirAll(filepath.Dir(full), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree mixtape dir
+			return mkErr
+		}
 		return safefs.WriteAtomicPath(full, []byte(tomlText), 0o644)
 	}); err != nil {
 		hubapi.WriteChangeError(w, r, err)

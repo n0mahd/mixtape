@@ -95,9 +95,9 @@ type GatewayUseSummary struct {
 // Headline formats the total/allowed/denied count summary.
 func (g GatewayUseSummary) Headline() string {
 	if g.Denied > 0 {
-		return fmt.Sprintf("%d calls · %d allowed · %d denied", g.Total, g.Allowed, g.Denied)
+		return fmt.Sprintf("%s · %d allowed, %d denied", Plural(g.Total, "recent call", "recent calls"), g.Allowed, g.Denied)
 	}
-	return Plural(g.Total, "call", "calls") + " · all allowed"
+	return Plural(g.Total, "recent call", "recent calls") + " · all allowed"
 }
 
 // SettingsPage is the view model for settings.html.

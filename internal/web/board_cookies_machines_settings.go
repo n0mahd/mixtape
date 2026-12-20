@@ -4,18 +4,55 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/n0mahd/mixtape/internal/core/board"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
+	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
-	"github.com/n0mahd/mixtape/internal/signer"
 	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
+
+func boardBlockerKindLabel(kind board.BlockerKind) string {
+	switch kind {
+	case board.BlockerApprovalRequest:
+		return "Approval"
+	case board.BlockerUserInputRequest:
+		return "Input needed"
+	case board.BlockerSecretRequest:
+		return "Secret"
+	case board.BlockerLinkRequest:
+		return "Link needed"
+	case board.BlockerWorkflowWait:
+		return "Workflow wait"
+	case board.BlockerAssistantQuestion:
+		return "Asked"
+	case board.BlockerBoardMdWaiting:
+		return "Waiting"
+	default:
+		return string(kind)
+	}
+}
+
+func boardLocalOnlyReason(kind board.BlockerKind) string {
+	switch kind {
+	case board.BlockerApprovalRequest:
+		return "Open in T3 Code to approve — tool approvals stay local on that machine."
+	case board.BlockerSecretRequest:
+		return "Open in T3 Code to enter this secret — secrets never transit the Work Board."
+	case board.BlockerLinkRequest:
+		return "Open in T3 Code to link or authenticate this account locally."
+	case board.BlockerUserInputRequest, board.BlockerWorkflowWait, board.BlockerAssistantQuestion, board.BlockerBoardMdWaiting:
+		return ""
+	default:
+		return ""
+	}
+}
 
 // ---------------------------------------------------------------- Live Work Board
 
@@ -32,7 +69,10 @@ func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 		groups       []webviews.BoardWorkstreamGroup
 		done         []webviews.BoardDoneItem
 		machineRows  []webviews.BoardMachineRow
-		activeWS     []webviews.BoardWorkstreamRow
+		blockedRows  []webviews.BoardWorkstreamRow
+		workingRows  []webviews.BoardWorkstreamRow
+		reviewRows   []webviews.BoardWorkstreamRow
+		mergedRows   []webviews.BoardWorkstreamRow
 		projFilters  []webviews.BoardFilterChip
 		machFilters  []webviews.BoardFilterChip
 		selectedProj = r.URL.Query().Get("project")
@@ -41,16 +81,21 @@ func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 	)
 
 	if s.state.Board != nil {
-		for _, rep := range s.state.Board.ListReports() {
+		reports := s.state.Board.ListReports()
+		sort.Slice(reports, func(i, j int) bool {
+			return strings.ToLower(reports[i].MachineName) < strings.ToLower(reports[j].MachineName)
+		})
+		for _, rep := range reports {
 			machFilters = append(machFilters, webviews.BoardFilterChip{
-				Value:  rep.MachineID,
-				Label:  rep.MachineName,
-				Href:   "/board?machine=" + rep.MachineID,
-				Active: selectedMach == rep.MachineID,
+				Value:     rep.MachineID,
+				Label:     rep.MachineName,
+				Href:      "/board?machine=" + rep.MachineID,
+				Active:    selectedMach == rep.MachineID,
+				Freshness: "live",
 			})
 			machineRows = append(machineRows, webviews.BoardMachineRow{
 				MachineName:          rep.MachineName,
-				FreshnessClass:       "ok",
+				FreshnessClass:       "live",
 				FreshnessLabel:       "Live",
 				LastSeen:             formatRelTime(rep.CollectedAt),
 				ProjectsCount:        len(rep.Projects),
@@ -80,7 +125,7 @@ func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 				if ws.Notes != nil {
 					notes = *ws.Notes
 				}
-				activeWS = append(activeWS, webviews.BoardWorkstreamRow{
+				row := webviews.BoardWorkstreamRow{
 					ID:           ws.ID,
 					MachineID:    rep.MachineID,
 					MachineName:  rep.MachineName,
@@ -93,7 +138,36 @@ func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 					StatusLabel:  string(ws.Phase),
 					Branch:       branch,
 					Notes:        notes,
-				})
+				}
+				switch ws.Phase {
+				case board.WorkstreamBlocked:
+					row.LEDClass = "err"
+					row.StatusTone = "warn"
+					row.StatusLabel = "Blocked"
+					blockedRows = append(blockedRows, row)
+				case board.WorkstreamReadyForReview:
+					row.LEDClass = "warn"
+					row.StatusTone = "warn"
+					row.StatusLabel = "Ready for review"
+					reviewRows = append(reviewRows, row)
+				case board.WorkstreamMergedAwaitingDeploy:
+					row.LEDClass = "merged"
+					row.StatusTone = "merged"
+					row.StatusLabel = "Merged — awaiting deploy"
+					mergedRows = append(mergedRows, row)
+				case board.WorkstreamDone:
+					// Completed workstreams belong in RecentDone.
+				case board.WorkstreamWorking:
+					row.LEDClass = "pulse"
+					row.StatusTone = "ok"
+					row.StatusLabel = "Working"
+					workingRows = append(workingRows, row)
+				default:
+					row.LEDClass = "pulse"
+					row.StatusTone = "ok"
+					row.StatusLabel = "Working"
+					workingRows = append(workingRows, row)
+				}
 			}
 			for _, d := range rep.RecentDone {
 				completedAt := ""
@@ -109,16 +183,53 @@ func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 			for _, item := range rep.WaitingOnYou {
+				var previews []webviews.BoardPreviewCard
+				for _, prev := range item.Previews {
+					fn, ok := prev.Filename()
+					if !ok || !s.state.Board.HasPreview(rep.MachineID, fn) {
+						continue
+					}
+					isHTML := prev.Kind == board.PreviewHTMLRender
+					kindLbl := "Image"
+					if isHTML {
+						kindLbl = "HTML"
+					}
+					title := prev.Title
+					if title == "" {
+						title = "Preview"
+					}
+					previews = append(previews, webviews.BoardPreviewCard{
+						KindLabel: kindLbl,
+						Title:     title,
+						URL:       fmt.Sprintf("/board/preview/%s/%s", rep.MachineID, fn),
+						IsHTML:    isHTML,
+					})
+				}
+				localOnly := boardLocalOnlyReason(item.Kind)
+				wfRun := ""
+				if item.WorkflowRunID != nil {
+					wfRun = *item.WorkflowRunID
+				}
+				wfWait := ""
+				if item.WorkflowWaitName != nil {
+					wfWait = *item.WorkflowWaitName
+				}
 				needs = append(needs, webviews.BoardNeedItem{
 					ID:                   item.ID,
 					ProjectSlug:          item.ProjectTitle,
 					ProjectTitle:         item.ProjectTitle,
 					MachineID:            rep.MachineID,
 					MachineName:          rep.MachineName,
-					KindLabel:            string(item.Kind),
+					KindLabel:            boardBlockerKindLabel(item.Kind),
 					UpdatedLabel:         item.UpdatedAt,
 					Headline:             item.Headline,
 					ContextSnippet:       item.ContextSnippet,
+					Previews:             previews,
+					IsLocalOnlyKind:      localOnly != "",
+					LocalOnlyReason:      localOnly,
+					IsWorkflowWait:       item.Kind == board.BlockerWorkflowWait,
+					WorkflowRunID:        wfRun,
+					WorkflowWaitName:     wfWait,
 					RemoteActionsEnabled: rep.RemoteActionsEnabled,
 					IsThisMachine:        strings.EqualFold(rep.MachineName, s.state.HubName),
 					ThreadID:             item.ThreadID,
@@ -128,21 +239,53 @@ func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if len(activeWS) > 0 {
+	if len(blockedRows) > 0 {
 		groups = append(groups, webviews.BoardWorkstreamGroup{
-			Key:      "active",
-			Label:    "Active",
-			LEDClass: "live",
-			Rows:     activeWS,
+			Key:      "blocked",
+			Label:    "Blocked",
+			LEDClass: "err",
+			Rows:     blockedRows,
 		})
 	}
+	if len(workingRows) > 0 {
+		groups = append(groups, webviews.BoardWorkstreamGroup{
+			Key:      "working",
+			Label:    "Working",
+			LEDClass: "pulse",
+			Rows:     workingRows,
+		})
+	}
+	if len(reviewRows) > 0 {
+		groups = append(groups, webviews.BoardWorkstreamGroup{
+			Key:      "review",
+			Label:    "Ready for review",
+			LEDClass: "warn",
+			Rows:     reviewRows,
+		})
+	}
+	if len(mergedRows) > 0 {
+		groups = append(groups, webviews.BoardWorkstreamGroup{
+			Key:      "merged",
+			Label:    "Merged — awaiting deploy",
+			Subtitle: "Merged ≠ Done — awaiting live deploy & verification",
+			LEDClass: "merged",
+			Rows:     mergedRows,
+		})
+	}
+
+	if len(machineRows) == 0 {
+		page.Totals = "No machines reporting yet"
+	} else {
+		page.Totals = fmt.Sprintf("%s · %d live", webviews.Plural(len(machineRows), "machine", "machines"), len(machineRows))
+	}
+	markFramesSelf(w)
 	s.renderPage(w, "board.html", webviews.BoardPage{
 		Page:                 page,
 		ProjectFilters:       projFilters,
 		MachineFilters:       machFilters,
 		SelectedProject:      selectedProj,
 		MultiMachine:         len(machineRows) > 1,
-		HasActiveWorkstreams: len(activeWS) > 0,
+		HasActiveWorkstreams: len(groups) > 0,
 		Needs:                needs,
 		Groups:               groups,
 		Done:                 done,
@@ -155,27 +298,55 @@ func (s *Server) handleBoardAction(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if s.state.Board != nil {
-		now := nowUnix()
-		req := board.ActionRequest{
-			ID:              "act_" + webauth.Token()[:16],
-			TargetMachineID: strings.TrimSpace(form.Get("machine_id")),
-			Action: board.Action{
-				Value: board.ActionReplyThread{
-					ThreadID: strings.TrimSpace(form.Get("thread_id")),
-					Message:  strings.TrimSpace(form.Get("message")),
-				},
-			},
-			CreatedAt: now,
-			ExpiresAt: now + 300,
-		}
-		if err := s.state.Board.EnqueueAction(req); err != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
-			return
-		}
-		s.state.UIEvents.BumpTopic(webauth.UITopicBoard)
+	machineID := strings.TrimSpace(form.Get("machine"))
+	if machineID == "" {
+		machineID = strings.TrimSpace(form.Get("machine_id"))
 	}
-	s.finishSave(w, r, "/board")
+	actionType := strings.TrimSpace(form.Get("action_type"))
+	var act board.Action
+	switch actionType {
+	case "signal_workflow":
+		valJSON := strings.TrimSpace(form.Get("value_json"))
+		if valJSON == "" {
+			msg := strings.TrimSpace(form.Get("message"))
+			valJSON = fmt.Sprintf("%q", msg)
+		}
+		act.Value = board.ActionSignalWorkflow{
+			RunID:     strings.TrimSpace(form.Get("run_id")),
+			WaitName:  strings.TrimSpace(form.Get("wait_name")),
+			ValueJSON: valJSON,
+		}
+	case "resume_workflow":
+		act.Value = board.ActionResumeWorkflow{
+			RunID: strings.TrimSpace(form.Get("run_id")),
+		}
+	case "withdraw_workflow":
+		var reason *string
+		if rStr := strings.TrimSpace(form.Get("reason")); rStr != "" {
+			reason = &rStr
+		}
+		act.Value = board.ActionWithdrawWorkflow{
+			RunID:    strings.TrimSpace(form.Get("run_id")),
+			WaitName: strings.TrimSpace(form.Get("wait_name")),
+			Reason:   reason,
+		}
+	default:
+		act.Value = board.ActionReplyThread{
+			ThreadID: strings.TrimSpace(form.Get("thread_id")),
+			Message:  strings.TrimSpace(form.Get("message")),
+		}
+	}
+	resp, status, err := hubapi.EnqueueBoardAction(s.state, machineID, act)
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, status, err.Error())
+		return
+	}
+	s.state.UIEvents.BumpTopic(webauth.UITopicBoard)
+	if wantsJSON(r.Header) {
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	http.Redirect(w, r, "/board?queued=1", http.StatusSeeOther)
 }
 
 // ---------------------------------------------------------------- Cookies
@@ -199,16 +370,63 @@ func (s *Server) handleCookiesPage(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	show := r.URL.Query().Get("show")
 
+	ua := r.Header.Get("User-Agent")
+	desktopV2 := false
+	if idxD := strings.Index(ua, "MixtapeDesktop/"); idxD >= 0 {
+		rest := ua[idxD+len("MixtapeDesktop/"):]
+		if sp := strings.IndexAny(rest, " \t;"); sp >= 0 {
+			rest = rest[:sp]
+		}
+		if v, pErr := strconv.Atoi(strings.TrimSpace(rest)); pErr == nil && v >= 2 {
+			desktopV2 = true
+		}
+	}
+	desktopClientID := ""
+	if idxC := strings.Index(ua, "MixtapeClient/"); idxC >= 0 {
+		rest := ua[idxC+len("MixtapeClient/"):]
+		if sp := strings.IndexAny(rest, " \t;"); sp >= 0 {
+			rest = rest[:sp]
+		}
+		desktopClientID = strings.TrimSpace(rest)
+	}
 	var machRows []webviews.CookieMachineRow
 	for _, cl := range s.state.Writer.Clients.List() {
 		role := "off"
+		consentSource := false
 		if rCfg, ok := idx.Machines[cl.ID]; ok {
 			role = string(rCfg.Role)
+			consentSource = rCfg.Consent.Source
+		}
+		var hint *webviews.CookieHint
+		isThisDesktop := desktopV2 && desktopClientID != "" && desktopClientID == cl.ID
+		switch {
+		case (role == "source" || role == "both") && !consentSource:
+			act := ""
+			if isThisDesktop {
+				act = "Share sign-ins from this machine"
+			}
+			hint = &webviews.CookieHint{
+				Text:          fmt.Sprintf("Open Mixtape Desktop on %s → This machine → Share this browser.", cl.Machine),
+				DesktopAction: act,
+				Command:       "mxtp cookies enable --source",
+			}
+		case role == "sink" || role == "both":
+			act := ""
+			if isThisDesktop {
+				act = "Open synced browser"
+			}
+			hint = &webviews.CookieHint{
+				Text:          fmt.Sprintf("Open Mixtape Desktop on %s → This machine → Open synced browser.", cl.Machine),
+				DesktopAction: act,
+				Command:       "mxtp cookies launch",
+			}
 		}
 		machRows = append(machRows, webviews.CookieMachineRow{
-			ID:   cl.ID,
-			Name: cl.Machine,
-			Role: role,
+			ID:            cl.ID,
+			Name:          cl.Machine,
+			Role:          role,
+			ConsentSource: consentSource,
+			Hint:          hint,
 		})
 	}
 
@@ -280,7 +498,11 @@ func (s *Server) handleCookiesToggle(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	enable := form.Get("enabled") == "1" || form.Get("enabled") == "on" || form.Get("enabled") == "true"
+	rawToggle := form.Get("on")
+	if rawToggle == "" {
+		rawToggle = form.Get("enabled")
+	}
+	enable := rawToggle == "1" || rawToggle == "on" || rawToggle == "true"
 	if enable {
 		if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, confirmCookiesOn) {
 			s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to turn on browser sign-in sync.")
@@ -299,7 +521,11 @@ func (s *Server) handleCookiesToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.state.Invalidate()
-	s.finishSave(w, r, "/settings#cookies")
+	next := "/settings#cookies"
+	if rawNext := strings.TrimSpace(form.Get("next")); rawNext != "" {
+		next = webauth.SafeNext(rawNext)
+	}
+	s.finishSave(w, r, next)
 }
 
 func (s *Server) handleCookiesKeep(w http.ResponseWriter, r *http.Request) {
@@ -411,34 +637,110 @@ func (s *Server) handleCookiesRole(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) buildMachinesList() []webviews.Machine {
 	clientsByMachine := make(map[string][]webviews.PairedClient)
+	var latestNum uint64
 	if s.state.Writer != nil {
+		nums := s.state.Writer.Releases.Numbers()
+		if len(nums) > 0 {
+			latestNum = nums[len(nums)-1]
+		}
 		for _, cl := range s.state.Writer.Clients.List() {
 			gwLive := false
-			gwState := "Not connected"
+			gwState := ""
 			if s.state.Gateway != nil {
-				if held, ok := s.state.Gateway.Tokens.Held(cl.ID); ok && held.Kind == gateway.HeldActive {
-					gwLive = true
-					gwState = "Active"
+				if held, ok := s.state.Gateway.Tokens.Held(cl.ID); ok {
+					switch held.Kind {
+					case gateway.HeldNothing:
+					case gateway.HeldActive:
+						gwLive = true
+						gwState = "Gateway token · active"
+						for _, rec := range s.state.Gateway.Tokens.List() {
+							if rec.Client == cl.ID {
+								if rec.LastUsed != nil {
+									gwState = "Gateway token · used " + formatDay(*rec.LastUsed)
+								} else if rec.Issued > 0 {
+									gwState = "Gateway token · " + formatDay(rec.Issued)
+								}
+								break
+							}
+						}
+					case gateway.HeldRevoked:
+						gwState = "Gateway token revoked"
+						for _, rec := range s.state.Gateway.Tokens.List() {
+							if rec.Client == cl.ID && rec.Revoked != nil {
+								gwState = "Gateway token revoked " + formatDay(*rec.Revoked)
+								break
+							}
+						}
+					}
 				}
 			}
-			status := "Paired"
-			cls := "ok"
-			if cl.LastSeen == nil {
-				status = "Waiting for first sync"
+			var applied uint64
+			hasApplied := false
+			if cl.Report != nil && cl.Report.Release != nil {
+				applied = *cl.Report.Release
+				hasApplied = true
+			}
+			now := nowUnix()
+			var status, cls string
+			switch {
+			case latestNum == 0:
+				status = "No update yet"
 				cls = "muted"
+			case hasApplied && applied >= latestNum:
+				status = fmt.Sprintf("Update %d, up to date", applied)
+				cls = "ok"
+			case hasApplied:
+				status = fmt.Sprintf("Update %d, %d behind", applied, latestNum-applied)
+				cls = "warn"
+			default:
+				status = "Hasn't applied an update"
+				cls = "warn"
+			}
+			var seen string
+			const quietAfter uint64 = 5 * 60
+			if cl.LastSeen == nil {
+				seen = "never seen"
+			} else {
+				var quiet uint64
+				if now > *cl.LastSeen {
+					quiet = now - *cl.LastSeen
+				}
+				if quiet >= quietAfter {
+					if cl.Report != nil && cl.Report.LastContactError != nil {
+						seen = fmt.Sprintf("can't reach the hub (%s) · last seen %s", cl.Report.LastContactError.Kind.Label(), formatRelTime(*cl.LastSeen))
+						cls = "warn"
+					} else {
+						seen = fmt.Sprintf("asleep or offline for %s", formatForHowLong(quiet))
+						cls = "muted"
+					}
+				} else {
+					seen = "seen " + formatRelTime(*cl.LastSeen)
+				}
+			}
+			behind := latestNum > 0 && (!hasApplied || applied < latestNum)
+			checking := cl.LastSeen != nil && now >= *cl.LastSeen && now-*cl.LastSeen < quietAfter
+			var nextLine string
+			if behind {
+				if checking {
+					nextLine = "Applies at the next check, within a minute"
+				} else {
+					nextLine = "Applies when this machine next checks in"
+				}
 			}
 			ver := ""
-			if cl.ClientVersion != nil {
-				ver = *cl.ClientVersion
+			if cl.ClientVersion != nil && *cl.ClientVersion != "" {
+				ver = "mxtp " + *cl.ClientVersion
 			}
 			pc := webviews.PairedClient{
 				ID:          cl.ID,
 				User:        cl.User,
-				Status:      status,
+				Status:      status + " · " + seen,
+				Next:        nextLine,
 				Class:       cls,
 				Version:     ver,
 				Gateway:     gwState,
 				GatewayLive: gwLive,
+				SuggestRun:  behind || !checking,
 			}
 			key := strings.ToLower(cl.Machine)
 			clientsByMachine[key] = append(clientsByMachine[key], pc)
@@ -449,7 +751,7 @@ func (s *Server) buildMachinesList() []webviews.Machine {
 	hubHarnesses := make([]webviews.HarnessLine, 0)
 	if mf, err := s.state.MachineFacts(); err == nil && mf != nil {
 		for _, hv := range mf.Harnesses {
-			if !hv.Present {
+			if !hv.Present || hv.Kind.IsHost() {
 				continue
 			}
 			skillCount := 0
@@ -466,30 +768,135 @@ func (s *Server) buildMachinesList() []webviews.Machine {
 	machines = append(machines, webviews.Machine{
 		Name:      s.state.HubName,
 		Hub:       true,
-		Summary:   "Hub machine",
+		Summary:   webviews.Plural(len(hubHarnesses), "agent", "agents"),
 		Clients:   clientsByMachine[strings.ToLower(s.state.HubName)],
 		Harnesses: hubHarnesses,
 	})
 
 	seen := map[string]struct{}{strings.ToLower(s.state.HubName): {}}
-	for _, name := range s.state.KnownMachines() {
-		low := strings.ToLower(name)
-		if _, ok := seen[low]; ok {
-			continue
+	machineNames := make([]string, 0)
+	addName := func(n string) {
+		low := strings.ToLower(n)
+		if _, ok := seen[low]; ok || n == "" {
+			return
 		}
 		seen[low] = struct{}{}
+		machineNames = append(machineNames, n)
+	}
+	for _, name := range s.state.KnownMachines() {
+		addName(name)
+	}
+	if s.state.Writer != nil {
+		for _, cl := range s.state.Writer.Clients.List() {
+			addName(cl.Machine)
+		}
+	}
+	for _, name := range machineNames {
+		low := strings.ToLower(name)
 		cls := clientsByMachine[low]
 		summary := "Not paired yet"
 		if len(cls) > 0 {
-			summary = webviews.Plural(len(cls), "paired account", "paired accounts")
+			summary = fmt.Sprintf("%d paired", len(cls))
+		}
+		var machHarnesses []webviews.HarnessLine
+		if s.state.Writer != nil {
+			for _, cl := range s.state.Writer.Clients.List() {
+				if !strings.EqualFold(cl.Machine, name) || cl.Report == nil {
+					continue
+				}
+				for _, hv := range cl.Report.Harnesses {
+					if !hv.Present || hv.Kind.IsHost() {
+						continue
+					}
+					machHarnesses = append(machHarnesses, webviews.HarnessLine{
+						Icon:   webviews.Icon(hv.Kind),
+						Name:   webviews.ShortHarnessName(hv.Kind),
+						Skills: webviews.Plural(int(hv.SkillsFromMixtape), "skill", "skills"),
+					})
+				}
+				break
+			}
 		}
 		machines = append(machines, webviews.Machine{
-			Name:    name,
-			Summary: summary,
-			Clients: cls,
+			Name:      name,
+			Summary:   summary,
+			Clients:   cls,
+			Harnesses: machHarnesses,
 		})
 	}
 	return machines
+}
+
+func formatForHowLong(secs uint64) string {
+	switch {
+	case secs < 90*60:
+		m := secs / 60
+		if m < 1 {
+			m = 1
+		}
+		return fmt.Sprintf("%d min", m)
+	case secs < 36*3600:
+		return fmt.Sprintf("%d h", secs/3600)
+	default:
+		return fmt.Sprintf("%d days", secs/86400)
+	}
+}
+
+func (s *Server) t3OverlayTip() *webviews.T3OverlayTip {
+	if s.state == nil || s.state.Writer == nil {
+		return nil
+	}
+	type machT3 struct {
+		name    string
+		hasT3   bool
+		enabled bool
+	}
+	byMachine := map[string]*machT3{}
+	for _, cl := range s.state.Writer.Clients.List() {
+		if cl.Report == nil {
+			continue
+		}
+		hasT3 := false
+		for _, h := range cl.Report.Harnesses {
+			if h.Kind == kernel.HarnessT3 && h.Present {
+				hasT3 = true
+				break
+			}
+		}
+		if !hasT3 {
+			continue
+		}
+		key := strings.ToLower(cl.Machine)
+		entry, ok := byMachine[key]
+		if !ok {
+			entry = &machT3{name: cl.Machine}
+			byMachine[key] = entry
+		}
+		entry.hasT3 = true
+		if cl.Report.T3OverlayEnabled {
+			entry.enabled = true
+		}
+	}
+	var names []string
+	for _, entry := range byMachine {
+		if entry.hasT3 && !entry.enabled {
+			names = append(names, entry.name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Strings(names)
+	var joined string
+	switch len(names) {
+	case 1:
+		joined = names[0]
+	case 2:
+		joined = names[0] + " and " + names[1]
+	default:
+		joined = strings.Join(names[:len(names)-1], ", ") + ", and " + names[len(names)-1]
+	}
+	return &webviews.T3OverlayTip{Machines: joined}
 }
 
 func (s *Server) handleMachinesPage(w http.ResponseWriter, r *http.Request) {
@@ -499,11 +906,15 @@ func (s *Server) handleMachinesPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page := s.buildFramePage(r.Header, "/machines", "Machines", frame)
+	if r.URL.Query().Get("flash") == "revoked" {
+		page.Flash = "Gateway token revoked."
+	}
 	machines := s.buildMachinesList()
 	page.Totals = webviews.Plural(len(machines), "machine", "machines")
 	s.renderPage(w, "machines.html", webviews.MachinesPage{
 		Page:     page,
 		Machines: machines,
+		T3Tip:    s.t3OverlayTip(),
 	})
 }
 
@@ -525,14 +936,14 @@ func (s *Server) handleMachinesPairCode(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	wr := s.state.Writer
-	codeTok, err := signer.IssuePairingCode(wr.StateDir, hubapi.PairingTTL)
+	codeTok, err := hubapi.IssuePairingCode(wr.StateDir, hubapi.PairingTTL)
 	if err != nil {
 		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
 	code := codeTok.Expose()
 	origin := wr.Origin
-	cmd := fmt.Sprintf("mxtp pair %s %s", origin, code)
+	cmd := ""
 	if hubapi.HasBuilds(wr.StateDir) {
 		cmd = hubapi.InstallCommand(origin, code)
 	}
@@ -560,7 +971,10 @@ func (s *Server) handleMachinesForget(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	name := strings.TrimSpace(form.Get("machine"))
+	name := strings.TrimSpace(form.Get("name"))
+	if name == "" {
+		name = strings.TrimSpace(form.Get("machine"))
+	}
 	if name != "" && !strings.EqualFold(name, s.state.HubName) {
 		_, mErr := s.state.Writer.Machines.Remove(name)
 		ignoreErr(mErr)
@@ -570,7 +984,7 @@ func (s *Server) handleMachinesForget(w http.ResponseWriter, r *http.Request) {
 		hubapi.ForgetUnpairedBoard(s.state)
 		s.state.UIEvents.Bump()
 	}
-	s.finishSave(w, r, "/machines")
+	s.finishSave(w, r, "/machines?flash=revoked")
 }
 
 func (s *Server) handleMachineUnpair(w http.ResponseWriter, r *http.Request) {
@@ -584,7 +998,7 @@ func (s *Server) handleMachineUnpair(w http.ResponseWriter, r *http.Request) {
 	hubapi.ForgetUnpairedGateway(s.state)
 	hubapi.ForgetUnpairedBoard(s.state)
 	s.state.UIEvents.Bump()
-	s.finishSave(w, r, "/machines")
+	s.finishSave(w, r, "/machines?flash=revoked")
 }
 
 func (s *Server) handleMachineGatewayRevoke(w http.ResponseWriter, r *http.Request) {
@@ -604,34 +1018,82 @@ func (s *Server) handleMachineGatewayRevoke(w http.ResponseWriter, r *http.Reque
 		}
 		s.state.UIEvents.Bump()
 	}
-	s.finishSave(w, r, "/machines")
+	s.finishSave(w, r, "/machines?flash=revoked")
 }
 
 // ---------------------------------------------------------------- Settings
 
-func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, newTok *webviews.NewCLITokenView, tokErr string) {
+func howAddedPasskey(addedBy string) string {
+	switch addedBy {
+	case "":
+		return ""
+	case "signed in":
+		return "while signed in"
+	case "setup link":
+		return "from a setup link"
+	default:
+		return "at first run, by " + addedBy
+	}
+}
+
+func settingsFlashMessage(code string) (flash, tokenErr string) {
+	switch code {
+	case "saved":
+		return "Settings saved.", ""
+	case "window_saved":
+		return "Verification window updated.", ""
+	case "locked":
+		return "Sensitive actions locked.", ""
+	case "removed":
+		return "Passkey removed.", ""
+	case "last":
+		return "That's your only passkey, so it stays.", ""
+	case "unconfirmed_key":
+		return "Confirm with your passkey to remove one.", ""
+	case "sent":
+		return "Sent", ""
+	case "nothing":
+		return "Your machines already have everything.", ""
+	case "token_removed":
+		return "CLI token revoked.", ""
+	case "app_revoked":
+		return "Connected app revoked.", ""
+	case "token_name":
+		return "", "Name the token first, such as laptop."
+	case "token_failed":
+		return "", "The token couldn't be saved. Try again."
+	case "unconfirmed":
+		return "", "Confirm with your passkey to do that."
+	default:
+		return "", ""
+	}
+}
+
+func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash string, newTok *webviews.NewCLITokenView, tokErr string) {
 	frame, err := s.state.Frame()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
 	page := s.buildFramePage(r.Header, "/settings", "Settings", frame)
+	page.Flash = flash
 
 	var (
-		settingsSync *webviews.SettingsSyncView
-		pushAfter    bool
-		subagents    bool
-		cookiesPtr   *bool
-		keys         []webviews.SettingsKeyRow
-		updates      []webviews.UpdateHistoryRow
-		tokens       []webviews.CLITokenRow
-		connApps     []webviews.ConnectedAppRow
-		remoteMCPURL string
-		oauthPRURL   string
-		oauthASURL   string
-		pvView       webviews.PasskeyVerificationView
-		artView      *webviews.SettingsArtifactsView
-		gwSummary    webviews.GatewayUseSummary
+		settingsSync  *webviews.SettingsSyncView
+		pushAfter     bool
+		subagents     bool
+		cookiesPtr    *bool
+		keys          []webviews.SettingsKeyRow
+		updates       []webviews.UpdateHistoryRow
+		tokens        []webviews.CLITokenRow
+		connApps      []webviews.ConnectedAppRow
+		remoteMCPURL  string
+		oauthPRURL    string
+		oauthASURL    string
+		pvView        webviews.PasskeyVerificationView
+		artView       *webviews.SettingsArtifactsView
+		gwSummary     webviews.GatewayUseSummary
+		buildsWaiting string
 	)
 
 	if s.state.Writer != nil {
@@ -646,10 +1108,14 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, newTok *
 		if page.Sync != nil {
 			settingsSync = &webviews.SettingsSyncView{State: *page.Sync}
 		}
+		keyNames := make(map[string]string)
+		for _, okKey := range wr.Signer.OwnerKeys() {
+			keyNames[okKey.CredentialID] = okKey.Name
+		}
 		for _, k := range wr.Signer.Keys() {
 			addedBy := ""
 			if k.AddedBy != nil {
-				addedBy = *k.AddedBy
+				addedBy = howAddedPasskey(*k.AddedBy)
 			}
 			lastUsed := "never"
 			if k.LastUsed != nil {
@@ -714,14 +1180,40 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, newTok *
 
 		nums := wr.Releases.Numbers()
 		for i := len(nums) - 1; i >= 0 && len(updates) < 20; i-- {
+			num := nums[i]
+			dateStr := "unknown"
+			passkeyName := "passkey"
+			autoSynced := false
+			if rel, okRel := wr.Releases.Get(num); okRel {
+				if m, okM := hubapi.DecodeManifest(rel); okM {
+					dateStr = formatDay(m.Created)
+				}
+				if rel.Signature != nil {
+					if name, okN := keyNames[rel.Signature.CredentialID]; okN && name != "" {
+						passkeyName = name
+					}
+				} else if rel.Delegated != nil {
+					autoSynced = true
+					if name, okN := keyNames[rel.Delegated.Delegation.Signature.CredentialID]; okN && name != "" {
+						passkeyName = name
+					} else {
+						passkeyName = "background sync"
+					}
+				}
+			}
 			updates = append(updates, webviews.UpdateHistoryRow{
-				Number: nums[i],
+				Number:     num,
+				Date:       dateStr,
+				Passkey:    passkeyName,
+				AutoSynced: autoSynced,
 			})
 		}
+		buildsWaiting = s.buildsWaitingLine()
 	}
 
 	if s.state.Artifacts != nil {
 		cfg := s.artifacts.Config()
+		bindFromFile, pubURLFromFile := s.artifacts.FileLocks()
 		enabled := s.state.ArtifactsActive() != nil
 		usage := s.state.Artifacts.UsageBytes()
 		quota := s.state.Artifacts.QuotaBytes()
@@ -729,15 +1221,30 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, newTok *
 		if quota > 0 {
 			pct = int((usage * 100) / quota) // #nosec G115 -- bounded percentage
 		}
+		domTotal, domActive := 0, 0
+		if enabled {
+			if doms, dErr := s.state.Artifacts.Domains(); dErr == nil {
+				domTotal = len(doms)
+				for _, d := range doms {
+					if d.Status.Serves() {
+						domActive++
+					}
+				}
+			}
+		}
 		artView = &webviews.SettingsArtifactsView{
-			Enabled:   enabled,
-			Listener:  cfg.Listener(),
-			Bind:      cfg.Bind,
-			BindInput: cfg.Bind,
-			ShareURL:  cfg.PublicURL,
-			Usage:     humanBytes(usage),
-			Quota:     humanBytes(quota),
-			Percent:   pct,
+			Enabled:           enabled,
+			Listener:          cfg.Listener(),
+			Bind:              cfg.Bind,
+			BindInput:         cfg.Bind,
+			ShareURL:          cfg.PublicURL,
+			BindFromFile:      bindFromFile,
+			PublicURLFromFile: pubURLFromFile,
+			DomainsTotal:      domTotal,
+			DomainsActive:     domActive,
+			Usage:             humanBytes(usage),
+			Quota:             humanBytes(quota),
+			Percent:           pct,
 		}
 	}
 
@@ -772,15 +1279,24 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, newTok *
 		}
 	}
 
+	autoUpdateAll := false
+	if cat, cErr := s.state.Catalog(); cErr == nil && cat != nil {
+		autoUpdateAll = cat.Placements.Updates.AutoUpdateAll
+	}
+	if newTok != nil {
+		webauth.MarkNoCompress(w)
+	}
 	s.renderPage(w, "settings.html", webviews.SettingsPage{
 		Page:                      page,
 		Sync:                      settingsSync,
+		AutoUpdateAll:             autoUpdateAll,
 		PushAfterSave:             pushAfter,
 		HubVersion:                s.hubVersion,
 		HubUpdateStatus:           hubUpdStatus,
 		HubUpdateAvailable:        hubUpdAvail,
 		HubUpdateActionLabel:      hubUpdLabel,
 		OffersSend:                page.SignedIn,
+		BuildsWaiting:             buildsWaiting,
 		Updates:                   updates,
 		Keys:                      keys,
 		PasskeyVerification:       pvView,
@@ -799,8 +1315,55 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, newTok *
 	})
 }
 
+func (s *Server) buildsWaitingLine() string {
+	if s.state == nil || s.state.Writer == nil {
+		return ""
+	}
+	wr := s.state.Writer
+	latest := wr.Releases.Latest()
+	if latest == nil {
+		return ""
+	}
+	m, okM := hubapi.DecodeManifest(latest)
+	if !okM {
+		return ""
+	}
+	staged := hubapi.ClientBuilds(filepath.Join(wr.StateDir, "dist"))
+	if len(staged) == 0 {
+		return ""
+	}
+	var waiting []string
+	for target, sha := range staged {
+		if m.ClientBuilds[target] != sha {
+			waiting = append(waiting, target)
+		}
+	}
+	sort.Strings(waiting)
+	switch len(waiting) {
+	case 0:
+		return ""
+	case 1:
+		return fmt.Sprintf("A new mxtp build for %s is ready. It goes out with your next passkey-signed update.", waiting[0])
+	default:
+		return fmt.Sprintf("New mxtp builds for %s are ready. They go out with your next passkey-signed update.", strings.Join(waiting, ", "))
+	}
+}
+
 func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {
-	s.renderSettings(w, r, nil, "")
+	sessKey, ok := s.requireOwnerPage(w, r)
+	if !ok {
+		return
+	}
+	flash, tokErr := settingsFlashMessage(r.URL.Query().Get("flash"))
+	var newTok *webviews.NewCLITokenView
+	if tok, has := s.state.Writer.TakeNewToken(sessKey); has {
+		newTok = &webviews.NewCLITokenView{
+			Name:    tok.Name,
+			Command: tok.Command,
+			Token:   tok.Token,
+		}
+	}
+	s.renderSettings(w, r, flash, newTok, tokErr)
 }
 
 func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
@@ -814,7 +1377,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.finishSave(w, r, "/settings")
+	s.finishSave(w, r, "/settings?flash=saved")
 }
 
 func (s *Server) handleSignOutEverywhere(w http.ResponseWriter, r *http.Request) {
@@ -871,7 +1434,7 @@ func (s *Server) handleRemoveKey(w http.ResponseWriter, r *http.Request) {
 	}
 	s.state.Writer.Auth.EndSessionsOf(keyID)
 	s.state.UIEvents.Bump()
-	s.finishSave(w, r, "/settings#passkeys")
+	s.finishSave(w, r, "/settings?flash=removed#passkeys")
 }
 
 func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
@@ -884,18 +1447,18 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimSpace(form.Get("name"))
-	rec, rawTok, err := s.state.Writer.Tokens.Create(name)
-	if err != nil {
-		s.renderSettings(w, r, nil, err.Error())
+	if name == "" {
+		http.Redirect(w, r, "/settings?flash=token_name#cli-tokens", http.StatusSeeOther)
 		return
 	}
-	webauth.MarkNoCompress(w)
+	rec, rawTok, err := s.state.Writer.Tokens.Create(name)
+	if err != nil {
+		http.Redirect(w, r, "/settings?flash=token_failed#cli-tokens", http.StatusSeeOther)
+		return
+	}
+	s.state.Writer.StoreNewToken(sessKey, rec.Name, "mxtp login "+s.state.Writer.Origin, rawTok.Expose())
 	s.state.UIEvents.Bump()
-	s.renderSettings(w, r, &webviews.NewCLITokenView{
-		Name:    rec.Name,
-		Command: "mxtp login " + s.state.Writer.Origin,
-		Token:   rawTok.Expose(),
-	}, "")
+	http.Redirect(w, r, "/settings#cli-tokens", http.StatusSeeOther)
 }
 
 func (s *Server) handleRemoveToken(w http.ResponseWriter, r *http.Request) {
@@ -907,7 +1470,7 @@ func (s *Server) handleRemoveToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.state.UIEvents.Bump()
-	s.finishSave(w, r, "/settings#tokens")
+	s.finishSave(w, r, "/settings?flash=token_removed#cli-tokens")
 }
 
 func (s *Server) handleRevokeConnectedApp(w http.ResponseWriter, r *http.Request) {

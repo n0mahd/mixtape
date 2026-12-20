@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
@@ -25,7 +24,7 @@ const (
 	confirmCookiesOn        = "cookies_on"
 	confirmCookiesBlocklist = "cookies_blocklist"
 	confirmCookiesRevokeAll = "cookies_revoke_all"
-	confirmDream            = "dream"
+	confirmDream            = "dream_config"
 	confirmSetKey           = "set_key"
 	confirmBringInKey       = "bring_in_key"
 	confirmDropKeyPrefix    = "drop_key:"
@@ -36,7 +35,7 @@ const (
 func (s *Server) storeRegFlow(flowID string, reg *signer.PasskeyRegistration) {
 	s.flowMu.Lock()
 	defer s.flowMu.Unlock()
-	now := time.Now()
+	now := webauth.Now()
 	for k, v := range s.regFlows {
 		if !v.expires.After(now) {
 			delete(s.regFlows, k)
@@ -52,7 +51,7 @@ func (s *Server) takeRegFlow(flowID string) (*signer.PasskeyRegistration, bool) 
 	if ok {
 		delete(s.regFlows, flowID)
 	}
-	if !ok || !entry.expires.After(time.Now()) || entry.reg == nil {
+	if !ok || !entry.expires.After(webauth.Now()) || entry.reg == nil {
 		return nil, false
 	}
 	return entry.reg, true
@@ -61,7 +60,7 @@ func (s *Server) takeRegFlow(flowID string) (*signer.PasskeyRegistration, bool) 
 func (s *Server) storeAuthFlow(flowID string, auth *signer.PasskeyAuthentication) {
 	s.flowMu.Lock()
 	defer s.flowMu.Unlock()
-	now := time.Now()
+	now := webauth.Now()
 	for k, v := range s.authFlows {
 		if !v.expires.After(now) {
 			delete(s.authFlows, k)
@@ -77,7 +76,7 @@ func (s *Server) takeAuthFlow(flowID string) (*signer.PasskeyAuthentication, boo
 	if ok {
 		delete(s.authFlows, flowID)
 	}
-	if !ok || !entry.expires.After(time.Now()) || entry.auth == nil {
+	if !ok || !entry.expires.After(webauth.Now()) || entry.auth == nil {
 		return nil, false
 	}
 	return entry.auth, true
@@ -142,7 +141,7 @@ func (s *Server) renderSignIn(w http.ResponseWriter, r *http.Request, mode webvi
 		Page:     page,
 		Mode:     mode,
 		Login:    login,
-		TimeLeft: "30 min",
+		TimeLeft: hubapi.HoursMinutes(wr.FirstRunMinutesLeft()),
 		Token:    token,
 		Next:     next,
 	})
@@ -159,7 +158,7 @@ func (s *Server) handleSetupLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := r.PathValue("token")
-	if !signer.IsSetupLinkValid(wr.StateDir, token) {
+	if !hubapi.IsSetupLinkValid(wr.StateDir, token) {
 		writePlain(w, http.StatusNotFound, "This setup link has expired or was already used. On the hub, run: mxtp hub setup\n")
 		return
 	}
@@ -200,7 +199,7 @@ func (s *Server) handleEnrolStart(w http.ResponseWriter, r *http.Request) {
 	)
 	switch {
 	case req.Token != "":
-		if !signer.IsSetupLinkValid(wr.StateDir, req.Token) {
+		if !hubapi.IsSetupLinkValid(wr.StateDir, req.Token) {
 			writeJSONError(w, http.StatusForbidden, "This setup link has expired or was already used. Run mxtp hub setup for a new one.")
 			return
 		}
@@ -286,7 +285,7 @@ func (s *Server) handleEnrolFinish(w http.ResponseWriter, r *http.Request) {
 	case webauth.AuthorityFirstRun:
 		stillAllowed = !s.state.PasskeyOnly && wr.FirstRunOpen()
 	case webauth.AuthoritySetupLink:
-		redeemed, rErr := signer.RedeemSetupLink(wr.StateDir, flow.Authority.Token.Expose())
+		redeemed, rErr := hubapi.RedeemSetupLink(wr.StateDir, flow.Authority.Token.Expose())
 		if rErr != nil {
 			writeJSONError(w, http.StatusBadRequest, rErr.Error())
 			return

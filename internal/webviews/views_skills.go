@@ -259,12 +259,18 @@ type AutoUpdateRow struct {
 	Overridden bool
 }
 
-// State returns "On" or "Off".
+// State returns the human-readable auto-update switch label matching Rust.
 func (a AutoUpdateRow) State() string {
-	if a.On {
-		return "On"
+	if a.Overridden {
+		if a.On {
+			return "On (override)"
+		}
+		return "Off (override)"
 	}
-	return "Off"
+	if a.On {
+		return "On · follows the default"
+	}
+	return "Off · follows the default"
 }
 
 // AutoUpdatesList maps skill keys to their auto-update switch state.

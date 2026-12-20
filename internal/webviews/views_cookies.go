@@ -42,8 +42,8 @@ func (m CookieMachineRow) IsSink() bool {
 func (m CookieMachineRow) Roles() []CookieRoleOption {
 	return []CookieRoleOption{
 		{Value: "off", Label: "Off", Pressed: m.Role == "off"},
-		{Value: "source", Label: "Shares", Pressed: m.Role == "source"},
-		{Value: "sink", Label: "Receives", Pressed: m.Role == "sink"},
+		{Value: "source", Label: "Shares sign-ins", Pressed: m.Role == "source"},
+		{Value: "sink", Label: "Receives sign-ins", Pressed: m.Role == "sink"},
 		{Value: "both", Label: "Both", Pressed: m.Role == "both"},
 	}
 }

@@ -7,6 +7,16 @@ import (
 	"strings"
 
 	"github.com/n0mahd/mixtape/internal/core/board"
+	"github.com/n0mahd/mixtape/internal/webauth"
+)
+
+const (
+	// BoardPreviewCSPHTML enforces opaque-origin sandboxing for Work Board HTML
+	// previews (matching crates/mixtape-web/src/board/pages.rs).
+	BoardPreviewCSPHTML = "sandbox allow-scripts allow-forms; default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; frame-ancestors 'self'"
+	// BoardPreviewCSPImage enforces opaque-origin sandboxing for Work Board
+	// image previews.
+	BoardPreviewCSPImage = "sandbox; default-src 'none'; img-src 'self' data:; frame-ancestors 'self'"
 )
 
 const (
@@ -172,7 +182,7 @@ func (s *State) HandleAPIBoardReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if changed {
-		s.UIEvents.Bump()
+		s.UIEvents.BumpTopic(webauth.UITopicBoard)
 	}
 
 	var missing []string
@@ -355,7 +365,11 @@ func (s *State) HandleBoardPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	contentType := "application/octet-stream"
+	csp := BoardPreviewCSPImage
 	switch ext {
+	case "html":
+		contentType = "text/html; charset=utf-8"
+		csp = BoardPreviewCSPHTML
 	case "png":
 		contentType = "image/png"
 	case "jpg", "jpeg":
@@ -365,12 +379,20 @@ func (s *State) HandleBoardPreview(w http.ResponseWriter, r *http.Request) {
 	case "gif":
 		contentType = "image/gif"
 	}
+	webauth.MarkArtifactPassthrough(w)
+	webauth.MarkNoCompress(w)
 	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self'")
+	w.Header().Set("Content-Security-Policy", csp)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	w.Header().Set("Permissions-Policy", webauth.DefaultPermissionsPolicy)
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 	w.WriteHeader(http.StatusOK)
-	_, wErr := w.Write(data) // #nosec G705 -- sandboxed image response with nosniff and strict CSP
+	_, wErr := w.Write(data) // #nosec G705 -- sandboxed preview response with opaque-origin CSP and nosniff
 	ignoreErr(wErr)
 }
 

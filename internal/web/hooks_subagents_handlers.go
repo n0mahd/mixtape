@@ -3,6 +3,7 @@ package web
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,10 +14,26 @@ import (
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
+	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
 // ---------------------------------------------------------------- Hooks
+
+func hookEventFormLabel(ev catalog.HookEvent) string {
+	switch ev {
+	case catalog.HookPreToolUse:
+		return "Before a tool"
+	case catalog.HookPostToolUse:
+		return "After a tool"
+	case catalog.HookStop:
+		return "Agent stops"
+	case catalog.HookSessionStart, catalog.HookUserPrompt:
+		return ev.Label()
+	default:
+		return ev.Label()
+	}
+}
 
 func (s *Server) hookEventOptions(selected catalog.HookEvent) []webviews.HookEventOption {
 	events := catalog.AllHookEvents()
@@ -24,7 +41,7 @@ func (s *Server) hookEventOptions(selected catalog.HookEvent) []webviews.HookEve
 	for _, ev := range events {
 		out = append(out, webviews.HookEventOption{
 			ID:      ev.ID(),
-			Label:   ev.Label(),
+			Label:   hookEventFormLabel(ev),
 			Checked: ev == selected,
 		})
 	}
@@ -40,9 +57,6 @@ func (s *Server) hookAgentChoices(selected []kernel.HarnessKind) []webviews.Form
 	out := make([]webviews.FormAgentChoice, 0, len(harnesses))
 	for _, k := range harnesses {
 		_, checked := set[k]
-		if len(selected) == 0 {
-			checked = true
-		}
 		out = append(out, webviews.FormAgentChoice{
 			Agent:   formAgentInfo(k),
 			Checked: checked,
@@ -62,11 +76,14 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 		scope = "global"
 	}
 	page := s.buildPage(r.Header, "/hooks", "Hooks", snap, scope, true)
-	page.Totals = webviews.Plural(len(snap.Catalog.Hooks), "hook", "hooks")
 
 	rows := make([]webviews.MixtapeHookRow, 0, len(snap.Catalog.Hooks))
 	for _, h := range snap.Catalog.Hooks {
 		sKey := scopeURLKey(h.Scope)
+		scopeLbl := sKey
+		if h.Scope.IsGlobal() {
+			scopeLbl = "Global"
+		}
 		href := fmt.Sprintf("/hooks#%s/%s", sKey, h.Name.String())
 		ackKey := "hook:" + sKey + ":" + h.Name.String()
 		risk := webviews.RiskForItem(h.Flags, ackKey, href, snap.DismissedFlags)
@@ -78,26 +95,30 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 		if h.ScriptPreview != nil {
 			scriptPreview = *h.ScriptPreview
 		}
-		run := ""
-		if h.ScriptLine != nil {
+		run := h.Manifest.Run
+		if run == "" && h.ScriptLine != nil {
 			run = *h.ScriptLine
 		}
 		matcher := ""
 		if h.Manifest.Matcher != nil {
 			matcher = *h.Manifest.Matcher
 		}
+		harnessesLbl := "every agent with this event"
+		if len(h.Manifest.Harnesses) > 0 {
+			harnessesLbl = webviews.JoinNames(h.Manifest.Harnesses)
+		}
 		rows = append(rows, webviews.MixtapeHookRow{
 			Name:          h.Name.String(),
 			ScopeKey:      sKey,
-			ScopeLabel:    sKey,
+			ScopeLabel:    scopeLbl,
 			Description:   h.Manifest.Description,
 			Event:         h.Manifest.Event.Label(),
 			Matcher:       matcher,
 			Run:           run,
 			Timeout:       timeout,
-			Harnesses:     "All supported agents",
+			Harnesses:     harnessesLbl,
 			Machines:      "All machines",
-			Path:          h.Path,
+			Path:          s.shortenHome(h.Path),
 			ScriptPreview: scriptPreview,
 			Enabled:       h.Manifest.Enabled,
 			OK:            h.ScriptPresent,
@@ -106,17 +127,99 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var outsideRows []webviews.FoundHookRow
+	existingReplaces := make(map[string]bool)
+	for _, h := range snap.Catalog.Hooks {
+		if h.Manifest.Replaces != nil && *h.Manifest.Replaces != "" {
+			existingReplaces[*h.Manifest.Replaces] = true
+		}
+	}
 	for _, oh := range snap.Outside.Hooks {
+		if oh.Kept || existingReplaces[oh.Command] {
+			continue
+		}
+		ev := oh.Event
+		if oh.Matcher != nil && *oh.Matcher != "" {
+			ev += " · " + *oh.Matcher
+		}
+		timeout := ""
+		if oh.Timeout != nil && *oh.Timeout > 0 {
+			timeout = fmt.Sprintf("%ds", *oh.Timeout)
+		}
 		outsideRows = append(outsideRows, webviews.FoundHookRow{
 			Name:       oh.Name,
 			Command:    oh.Command,
 			Harness:    webviews.ShortHarnessName(oh.Kind),
 			Icon:       webviews.Icon(oh.Kind),
-			Event:      oh.Event,
-			Config:     oh.Config,
+			Event:      ev,
+			Config:     s.shortenHome(oh.Config),
+			Timeout:    timeout,
 			Key:        oh.Key,
-			Importable: true,
+			Importable: oh.MixtapeEvent != nil,
 		})
+	}
+
+	var remoteHooks []webviews.RemoteOutsideHookRow
+	if s.state.Writer != nil {
+		keepItems := snap.Catalog.Placements.Keep.Items
+		for _, cl := range s.state.Writer.Clients.List() {
+			if cl.Report == nil || strings.EqualFold(cl.Machine, s.state.HubName) {
+				continue
+			}
+			for _, hv := range cl.Report.Harnesses {
+				for _, rh := range hv.HooksOutside {
+					kKey := rh.Key
+					if kKey == "" {
+						kKey = fmt.Sprintf("hook:%s:%s:%s", cl.Machine, hv.Kind.ID(), rh.Name)
+					}
+					skip := false
+					for _, ki := range keepItems {
+						if ki == kKey {
+							skip = true
+							break
+						}
+					}
+					if skip {
+						continue
+					}
+					ev := rh.Event
+					if rh.Matcher != nil && *rh.Matcher != "" {
+						ev += " · " + *rh.Matcher
+					}
+					timeout := ""
+					if rh.Timeout != nil && *rh.Timeout > 0 {
+						timeout = fmt.Sprintf("%ds", *rh.Timeout)
+					}
+					toolOwner := ""
+					if to, okTO := rh.EffectiveToolOwner(); okTO && to != "" {
+						toolOwner = "Added by " + to
+					}
+					name := rh.Name
+					if name == "" {
+						name = store.SuggestMCPSlug(rh.Command)
+					}
+					remoteHooks = append(remoteHooks, webviews.RemoteOutsideHookRow{
+						Name:       name,
+						Command:    rh.Command,
+						Harness:    webviews.ShortHarnessName(hv.Kind),
+						HarnessID:  hv.Kind.ID(),
+						Icon:       webviews.Icon(hv.Kind),
+						Event:      ev,
+						Config:     rh.Config,
+						Timeout:    timeout,
+						Machine:    cl.Machine,
+						ToolOwner:  toolOwner,
+						Key:        kKey,
+						Importable: rh.Blocked == nil || *rh.Blocked == "",
+					})
+				}
+			}
+		}
+	}
+	page.RemoteOutsideHooks = remoteHooks
+
+	page.Totals = fmt.Sprintf("%d in Mixtape · %d outside", len(rows), len(outsideRows)+len(remoteHooks))
+	if r.URL.Query().Get("flash") == "removed" {
+		page.Flash = "Removed from Mixtape."
 	}
 
 	s.renderPage(w, "hooks.html", webviews.HooksPage{
@@ -134,6 +237,9 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHookNewForm(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireOwnerPage(w, r); !ok {
+		return
+	}
 	frame := s.frameOrEmpty()
 	page := s.buildFramePage(r.Header, "/hooks", "New hook", frame)
 	page.BackHref = "/hooks"
@@ -143,6 +249,7 @@ func (s *Server) handleHookNewForm(w http.ResponseWriter, r *http.Request) {
 			New:            true,
 			Action:         "/hooks/new",
 			Enabled:        true,
+			Run:            "run.sh",
 			Events:         s.hookEventOptions(catalog.HookPreToolUse),
 			MaxDescription: 200,
 			MaxTimeout:     300,
@@ -158,8 +265,13 @@ func (s *Server) handleHookCreate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	slug, err := kernel.NewSlug(strings.TrimSpace(form.Get("name")))
+	rawName := strings.TrimSpace(form.Get("name"))
+	slug, err := kernel.NewSlug(rawName)
 	if err != nil {
+		if form.Get("intent") == "preview" {
+			s.saveHookFromForm(w, r, form, kernel.Slug(""), true)
+			return
+		}
 		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Hook name must be a lowercase slug.")
 		return
 	}
@@ -195,6 +307,9 @@ func (s *Server) handleHookImportSnippet(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleHookEditForm(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireOwnerPage(w, r); !ok {
+		return
+	}
 	scopeStr := r.PathValue("scope")
 	slug, err := kernel.NewSlug(r.PathValue("name"))
 	if err != nil {
@@ -217,6 +332,10 @@ func (s *Server) handleHookEditForm(w http.ResponseWriter, r *http.Request) {
 	if loaded.Manifest.Matcher != nil {
 		matcherStr = *loaded.Manifest.Matcher
 	}
+	mode := "all"
+	if len(loaded.Manifest.Harnesses) > 0 {
+		mode = "only"
+	}
 	s.renderPage(w, "hook_form.html", webviews.HookFormPage{
 		Page: page,
 		F: webviews.HookForm{
@@ -231,8 +350,9 @@ func (s *Server) handleHookEditForm(w http.ResponseWriter, r *http.Request) {
 			Matcher:        matcherStr,
 			Timeout:        timeoutStr,
 			MaxTimeout:     300,
-			Mode:           "all",
+			Mode:           mode,
 			Agents:         s.hookAgentChoices(loaded.Manifest.Harnesses),
+			Run:            loaded.Manifest.Run,
 			Script:         loaded.Script,
 		},
 		SendOnSave: page.Sync != nil && page.Sync.On(),
@@ -274,48 +394,140 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 	if m := strings.TrimSpace(get("matcher")); m != "" {
 		matcherPtr = &m
 	}
+	mode := strings.TrimSpace(get("mode"))
+	if mode == "" {
+		mode = "all"
+	}
+	var chosenHarnesses []kernel.HarnessKind
+	if mode == "only" {
+		seenH := map[kernel.HarnessKind]struct{}{}
+		for _, hk := range store.HookHarnesses() {
+			if get("agent-"+hk.ID()) != "" {
+				seenH[hk] = struct{}{}
+				chosenHarnesses = append(chosenHarnesses, hk)
+			}
+		}
+		for _, rawA := range form["agent"] {
+			if hk, kErr := kernel.ParseHarnessKind(rawA); kErr == nil {
+				if _, dup := seenH[hk]; !dup {
+					seenH[hk] = struct{}{}
+					chosenHarnesses = append(chosenHarnesses, hk)
+				}
+			}
+		}
+	}
+	runFile := strings.TrimSpace(get("run"))
+	if runFile == "" && !isNew {
+		if existing, rErr := store.ReadHook(s.state.Sources.Knowledge, slug); rErr == nil && existing.Manifest.Run != "" {
+			runFile = existing.Manifest.Run
+		}
+	}
+	if runFile == "" {
+		runFile = "run.sh"
+	}
 	fields := store.HookFields{
 		Description: strings.TrimSpace(get("description")),
 		Event:       ev,
 		Matcher:     matcherPtr,
 		Timeout:     timeoutPtr,
+		Harnesses:   chosenHarnesses,
+		Run:         runFile,
 		Enabled:     get("enabled") == "" || get("enabled") == "1" || get("enabled") == "on" || get("enabled") == "true",
 	}
-	manifestText, err := store.HookManifestText(fields)
-	if err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
-		return
-	}
+	manifestText, mErr := store.HookManifestText(fields)
 	script := get("script")
-	if script == "" && get("run") != "" {
-		script = "#!/bin/sh\n" + get("run") + "\n"
+	capitalizeFirst := func(s string) string {
+		if s == "" {
+			return s
+		}
+		return strings.ToUpper(s[:1]) + s[1:]
 	}
-	if err := store.CheckHookScript(script); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
-		return
+	var problems []string
+	if isNew && slug.String() == "" {
+		problems = append(problems, "Name the hook with lowercase letters, digits and hyphens.")
 	}
-	if err := hubapi.NoSecret("hook.toml", manifestText); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
-		return
+	if mErr != nil {
+		problems = append(problems, capitalizeFirst(mErr.Error()))
 	}
-	if err := hubapi.NoSecret("run.sh", script); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
+	if sErr := store.CheckHookScript(script); sErr != nil {
+		problems = append(problems, capitalizeFirst(sErr.Error()))
+	}
+	if sErr := hubapi.NoSecret("hook.toml", manifestText); sErr != nil {
+		problems = append(problems, capitalizeFirst(sErr.Error()))
+	}
+	if sErr := hubapi.NoSecret("the script", script); sErr != nil {
+		problems = append(problems, capitalizeFirst(sErr.Error()))
+	}
+
+	if get("intent") == "preview" || len(problems) > 0 {
+		firstProblem := ""
+		if len(problems) > 0 {
+			firstProblem = problems[0]
+		}
+		if get("intent") != "preview" && wantsJSON(r.Header) {
+			writeJSONError(w, http.StatusConflict, firstProblem)
+			return
+		}
+		frame := s.frameOrEmpty()
+		action := "/hooks/new"
+		title := "New hook"
+		if !isNew {
+			action = fmt.Sprintf("/hooks/global/%s/edit", slug.String())
+			title = "Edit " + slug.String()
+		}
+		page := s.buildFramePage(r.Header, "/hooks", title, frame)
+		page.BackHref = "/hooks"
+		status := http.StatusOK
+		errLine := ""
+		var prev *webviews.HookFormPreview
+		if get("intent") == "preview" {
+			prev = &webviews.HookFormPreview{
+				Problems: problems,
+				Manifest: manifestText,
+			}
+		} else {
+			status = http.StatusConflict
+			errLine = firstProblem
+		}
+		s.renderPageStatus(w, status, "hook_form.html", webviews.HookFormPage{
+			Page: page,
+			F: webviews.HookForm{
+				New:            isNew,
+				Action:         action,
+				Base:           get("base"),
+				Name:           strings.TrimSpace(get("name")),
+				Description:    fields.Description,
+				MaxDescription: 200,
+				Enabled:        fields.Enabled,
+				Events:         s.hookEventOptions(ev),
+				Matcher:        strings.TrimSpace(get("matcher")),
+				Timeout:        strings.TrimSpace(get("timeout")),
+				MaxTimeout:     300,
+				Mode:           mode,
+				Agents:         s.hookAgentChoices(chosenHarnesses),
+				Run:            runFile,
+				Script:         script,
+				Error:          errLine,
+				Preview:        prev,
+			},
+			SendOnSave: page.Sync != nil && page.Sync.On(),
+		})
 		return
 	}
 
 	folderRel := store.HookFolderRel(slug)
 	manifestRel := folderRel + "/hook.toml"
-	scriptRel := folderRel + "/run.sh"
+	scriptRel := folderRel + "/" + runFile
 	folderFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(folderRel))
 	actionWord := "Edit"
 	if isNew {
-		actionWord = "Add"
+		actionWord = "Create"
 	}
 	if _, cErr := hubapi.CommitChange(s.state, r.Header, get("csrf"), []store.RepoChange{{
 		Kind:    catalog.RepoKnowledge{},
 		Root:    s.state.Sources.Knowledge,
 		Paths:   []string{manifestRel, scriptRel},
-		Message: fmt.Sprintf("%s hook %s", actionWord, slug.String()),
+		Message: fmt.Sprintf("%s hook %s in Mixtape", actionWord, slug.String()),
 	}}, func() error {
 		if mkErr := os.MkdirAll(folderFull, 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree hook folder constrained by validated kernel.Slug
 			return mkErr
@@ -323,7 +535,7 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 		if wErr := safefs.WriteAtomicPath(filepath.Join(folderFull, "hook.toml"), []byte(manifestText), 0o644); wErr != nil {
 			return wErr
 		}
-		return safefs.WriteAtomicPath(filepath.Join(folderFull, "run.sh"), []byte(script), 0o755)
+		return safefs.WriteAtomicPath(filepath.Join(folderFull, runFile), []byte(script), 0o755)
 	}); cErr != nil {
 		hubapi.WriteChangeError(w, r, cErr)
 		return
@@ -385,14 +597,14 @@ func (s *Server) handleHookDelete(w http.ResponseWriter, r *http.Request) {
 		Kind:    catalog.RepoKnowledge{},
 		Root:    s.state.Sources.Knowledge,
 		Paths:   []string{folderRel},
-		Message: "Delete hook " + slug.String(),
+		Message: "Delete hook " + slug.String() + " in Mixtape",
 	}}, func() error {
 		return os.RemoveAll(full) // #nosec G703 -- path constrained by validated kernel.Slug under Knowledge root
 	}); cErr != nil {
 		hubapi.WriteChangeError(w, r, cErr)
 		return
 	}
-	s.finishSave(w, r, "/hooks")
+	s.finishSave(w, r, "/hooks?flash=removed")
 }
 
 func (s *Server) handleHookRepairScript(w http.ResponseWriter, r *http.Request) {
@@ -410,10 +622,78 @@ func (s *Server) handleHookRepairMachine(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleImportHook(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireOwnerForm(w, r); !ok {
+	form, _, ok := s.requireOwnerForm(w, r)
+	if !ok {
 		return
 	}
-	s.finishSave(w, r, "/hooks")
+	key := strings.TrimSpace(form.Get("key"))
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	var chosen *store.OutsideHook
+	for i := range snap.Outside.Hooks {
+		if snap.Outside.Hooks[i].Key == key {
+			chosen = &snap.Outside.Hooks[i]
+			break
+		}
+	}
+	if chosen == nil || chosen.MixtapeEvent == nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Outside hook not found.")
+		return
+	}
+	rawName := strings.TrimSpace(form.Get("name"))
+	if rawName == "" {
+		rawName = chosen.Name
+	}
+	slug, sErr := kernel.NewSlug(rawName)
+	if sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Hook name must be a lowercase slug.")
+		return
+	}
+	var timeoutPtr *uint32
+	if chosen.Timeout != nil && *chosen.Timeout > 0 && *chosen.Timeout <= 300 {
+		v := uint32(*chosen.Timeout)
+		timeoutPtr = &v
+	}
+	replaces := chosen.Command
+	fields := store.HookFields{
+		Description: fmt.Sprintf("Brought in from %s's %s", webviews.ShortHarnessName(chosen.Kind), s.shortenHome(chosen.Config)),
+		Event:       *chosen.MixtapeEvent,
+		Matcher:     chosen.Matcher,
+		Timeout:     timeoutPtr,
+		Harnesses:   []kernel.HarnessKind{chosen.Kind},
+		Run:         "run.sh",
+		Enabled:     true,
+		Replaces:    &replaces,
+	}
+	manifestText, mErr := store.HookManifestText(fields)
+	if mErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, mErr.Error())
+		return
+	}
+	scriptText := fmt.Sprintf("#!/bin/sh\n# Brought into Mixtape from %s (%s).\n%s\n", s.shortenHome(chosen.Config), chosen.Event, chosen.Command)
+	folderRel := store.HookFolderRel(slug)
+	folderFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(folderRel))
+	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.state.Sources.Knowledge,
+		Paths:   []string{folderRel + "/hook.toml", folderRel + "/run.sh"},
+		Message: fmt.Sprintf("Bring the hook %s into Mixtape from %s", slug.String(), s.shortenHome(chosen.Config)),
+	}}, func() error {
+		if mkErr := os.MkdirAll(folderFull, 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree hook folder
+			return mkErr
+		}
+		if wErr := safefs.WriteAtomicPath(filepath.Join(folderFull, "hook.toml"), []byte(manifestText), 0o644); wErr != nil {
+			return wErr
+		}
+		return safefs.WriteAtomicPath(filepath.Join(folderFull, "run.sh"), []byte(scriptText), 0o755)
+	}); cErr != nil {
+		hubapi.WriteChangeError(w, r, cErr)
+		return
+	}
+	s.finishSave(w, r, "/hooks?done=hook")
 }
 
 func (s *Server) handleImportRemoteHook(w http.ResponseWriter, r *http.Request) {
@@ -429,8 +709,100 @@ func (s *Server) handleImportRemoteHook(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleImportAllHooks(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireOwnerForm(w, r); !ok {
+	form, _, ok := s.requireOwnerForm(w, r)
+	if !ok {
 		return
+	}
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	type hookToWrite struct {
+		folderRel string
+		manifest  string
+		script    string
+	}
+	var batch []hookToWrite
+	var paths []string
+	used := map[string]bool{}
+	existingReplaces := map[string]bool{}
+	for _, h := range snap.Catalog.Hooks {
+		used[h.Name.String()] = true
+		if h.Manifest.Replaces != nil && *h.Manifest.Replaces != "" {
+			existingReplaces[*h.Manifest.Replaces] = true
+		}
+	}
+	for _, oh := range snap.Outside.Hooks {
+		if oh.Kept || oh.MixtapeEvent == nil || existingReplaces[oh.Command] {
+			continue
+		}
+		baseName := oh.Name
+		if _, sErr := kernel.NewSlug(baseName); sErr != nil {
+			baseName = "hook"
+		}
+		cand := baseName
+		for n := 2; used[cand]; n++ {
+			cand = fmt.Sprintf("%s-%d", baseName, n)
+		}
+		slug, sErr := kernel.NewSlug(cand)
+		if sErr != nil {
+			continue
+		}
+		used[slug.String()] = true
+		existingReplaces[oh.Command] = true
+		var timeoutPtr *uint32
+		if oh.Timeout != nil && *oh.Timeout > 0 && *oh.Timeout <= 300 {
+			v := uint32(*oh.Timeout)
+			timeoutPtr = &v
+		}
+		replaces := oh.Command
+		fields := store.HookFields{
+			Description: fmt.Sprintf("Brought in from %s's %s", webviews.ShortHarnessName(oh.Kind), s.shortenHome(oh.Config)),
+			Event:       *oh.MixtapeEvent,
+			Matcher:     oh.Matcher,
+			Timeout:     timeoutPtr,
+			Harnesses:   []kernel.HarnessKind{oh.Kind},
+			Run:         "run.sh",
+			Enabled:     true,
+			Replaces:    &replaces,
+		}
+		manifestText, mErr := store.HookManifestText(fields)
+		if mErr != nil {
+			continue
+		}
+		folderRel := store.HookFolderRel(slug)
+		batch = append(batch, hookToWrite{
+			folderRel: folderRel,
+			manifest:  manifestText,
+			script:    "#!/bin/sh\nset -e\n" + oh.Command + "\n",
+		})
+		paths = append(paths, folderRel+"/hook.toml", folderRel+"/run.sh")
+	}
+	if len(batch) > 0 {
+		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+			Kind:    catalog.RepoKnowledge{},
+			Root:    s.state.Sources.Knowledge,
+			Paths:   paths,
+			Message: "Import hooks into Mixtape",
+		}}, func() error {
+			for _, item := range batch {
+				full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(item.folderRel))
+				if mkErr := os.MkdirAll(full, 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree hook folder
+					return mkErr
+				}
+				if wErr := safefs.WriteAtomicPath(filepath.Join(full, "hook.toml"), []byte(item.manifest), 0o644); wErr != nil {
+					return wErr
+				}
+				if wErr := safefs.WriteAtomicPath(filepath.Join(full, "run.sh"), []byte(item.script), 0o755); wErr != nil {
+					return wErr
+				}
+			}
+			return nil
+		}); cErr != nil {
+			hubapi.WriteChangeError(w, r, cErr)
+			return
+		}
 	}
 	s.finishSave(w, r, "/hooks")
 }
@@ -438,12 +810,12 @@ func (s *Server) handleImportAllHooks(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------- Subagents
 
 func (s *Server) handleSubagentsPage(w http.ResponseWriter, r *http.Request) {
-	frame, err := s.state.Frame()
+	snap, err := s.state.Snapshot()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
-	page := s.buildFramePage(r.Header, "/subagents", "Subagents", frame)
+	page := s.buildPage(r.Header, "/subagents", "Subagents", snap, "global", false)
 	if !s.state.SubagentsEnabled() {
 		s.renderPage(w, "subagents_off.html", webviews.SubagentsOffPage{Page: page})
 		return
@@ -465,12 +837,57 @@ func (s *Server) handleSubagentsPage(w http.ResponseWriter, r *http.Request) {
 			Problem:     prob,
 		})
 	}
-	page.Totals = webviews.Plural(len(rows), "subagent", "subagents")
+	outsideAgents := store.OutsideSubagents(s.state.Sources.Home, s.state.Sources.Knowledge, snap.Catalog.Placements.Keep)
+	outsideRows := make([]webviews.OutsideSubagentRow, 0, len(outsideAgents))
+	keptCount := 0
+	importableCount := 0
+	for _, oa := range outsideAgents {
+		if oa.Kept {
+			keptCount++
+			continue
+		}
+		stStr := "new"
+		note := ""
+		switch oa.State.Kind {
+		case store.SubagentStateNew:
+			stStr = "new"
+			importableCount++
+		case store.SubagentStateSame:
+			stStr = "same"
+			note = "Same as Mixtape's; the next update links Mixtape's copy in its place."
+		case store.SubagentStateDiffers:
+			stStr = "differs"
+			note = "Mixtape already holds a subagent with this name; compare before replacing it."
+		case store.SubagentStateBlocked:
+			stStr = "blocked"
+			note = oa.State.Reason
+		}
+		outsideRows = append(outsideRows, webviews.OutsideSubagentRow{
+			Name:        oa.Name,
+			Agent:       webviews.ShortHarnessName(oa.Kind),
+			Icon:        webviews.Icon(oa.Kind),
+			Shown:       s.shortenHome(oa.Shown),
+			Description: oa.Description,
+			State:       stStr,
+			Note:        note,
+			Key:         oa.Key,
+		})
+	}
+	page.Totals = fmt.Sprintf("%d in Mixtape · %d outside", len(rows), len(outsideRows))
+	switch {
+	case r.URL.Query().Get("done") == "kept":
+		page.Flash = "It stays outside Mixtape."
+	case r.URL.Query().Get("flash") == "removed":
+		page.Flash = "Removed from Mixtape."
+	}
 	s.renderPage(w, "subagents.html", webviews.SubagentsPage{
 		Page: page,
 		V: webviews.SubagentsList{
-			Proposals: s.proposalsSectionFor(r.Header, "subagent", "/subagents"),
-			Stored:    rows,
+			Proposals:  s.proposalsSectionFor(r.Header, "subagent", "/subagents"),
+			Stored:     rows,
+			Outside:    outsideRows,
+			Kept:       keptCount,
+			Importable: importableCount,
 		},
 	})
 }
@@ -513,21 +930,22 @@ func (s *Server) handleSubagentCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	rel := store.SubagentRel(slug)
 	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+	outcome, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
 		Kind:    catalog.RepoKnowledge{},
 		Root:    s.state.Sources.Knowledge,
 		Paths:   []string{rel},
-		Message: "Add subagent " + slug.String(),
+		Message: "Create subagent " + slug.String() + " in Mixtape",
 	}}, func() error {
 		if mkErr := os.MkdirAll(filepath.Dir(full), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree agents folder constrained by validated kernel.Slug
 			return mkErr
 		}
 		return safefs.WriteAtomicPath(full, []byte(content), 0o644)
-	}); cErr != nil {
+	})
+	if cErr != nil {
 		hubapi.WriteChangeError(w, r, cErr)
 		return
 	}
-	s.finishSave(w, r, "/subagents/"+slug.String())
+	s.finishEditSave(w, r, "/subagents/"+slug.String(), outcome.SHA, catalog.RepoKnowledge{})
 }
 
 func (s *Server) handleSubagentDetail(w http.ResponseWriter, r *http.Request) {
@@ -553,6 +971,10 @@ func (s *Server) handleSubagentDetail(w http.ResponseWriter, r *http.Request) {
 	if page.SignedIn {
 		page.EditHref = "/subagents/" + slug.String() + "/edit"
 	}
+	var fields []webviews.FactPair
+	for _, f := range hdr.Fields {
+		fields = append(fields, webviews.FactPair{Key: f[0], Value: f[1]})
+	}
 	s.renderPage(w, "subagent.html", webviews.SubagentPage{
 		Page: page,
 		V: webviews.SubagentDetail{
@@ -561,12 +983,16 @@ func (s *Server) handleSubagentDetail(w http.ResponseWriter, r *http.Request) {
 			Problem:     prob,
 			Raw:         raw,
 			BodyHTML:    webviews.RenderMarkdown(raw, nil),
+			Fields:      fields,
 			File:        store.SubagentRel(slug),
 		},
 	})
 }
 
 func (s *Server) handleSubagentEditForm(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireOwnerPage(w, r); !ok {
+		return
+	}
 	slug, err := kernel.NewSlug(r.PathValue("name"))
 	if err != nil {
 		s.handleNotFound(w, r)
@@ -615,18 +1041,19 @@ func (s *Server) handleSubagentSave(w http.ResponseWriter, r *http.Request) {
 	}
 	rel := store.SubagentRel(slug)
 	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+	outcome, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
 		Kind:    catalog.RepoKnowledge{},
 		Root:    s.state.Sources.Knowledge,
 		Paths:   []string{rel},
-		Message: "Edit subagent " + slug.String(),
+		Message: "Edit subagent " + slug.String() + " in Mixtape",
 	}}, func() error {
 		return safefs.WriteAtomicPath(full, []byte(text), 0o644)
-	}); cErr != nil {
+	})
+	if cErr != nil {
 		hubapi.WriteChangeError(w, r, cErr)
 		return
 	}
-	s.finishSave(w, r, "/subagents/"+slug.String())
+	s.finishEditSave(w, r, "/subagents/"+slug.String(), outcome.SHA, catalog.RepoKnowledge{})
 }
 
 func (s *Server) handleSubagentDelete(w http.ResponseWriter, r *http.Request) {
@@ -645,14 +1072,14 @@ func (s *Server) handleSubagentDelete(w http.ResponseWriter, r *http.Request) {
 		Kind:    catalog.RepoKnowledge{},
 		Root:    s.state.Sources.Knowledge,
 		Paths:   []string{rel},
-		Message: "Delete subagent " + slug.String(),
+		Message: "Delete subagent " + slug.String() + " in Mixtape",
 	}}, func() error {
 		return os.Remove(full) // #nosec G703 -- path constrained by validated kernel.Slug under Knowledge root
 	}); cErr != nil {
 		hubapi.WriteChangeError(w, r, cErr)
 		return
 	}
-	s.finishSave(w, r, "/subagents")
+	s.finishSave(w, r, "/subagents?flash=removed")
 }
 
 func (s *Server) handleSettingsSubagents(w http.ResponseWriter, r *http.Request) {
@@ -660,35 +1087,228 @@ func (s *Server) handleSettingsSubagents(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	rawMode := form.Get("mode")
+	if rawMode == "" {
+		rawMode = form.Get("enabled")
+	}
 	st := s.state.Writer.Settings()
-	st.Subagents = form.Get("enabled") == "1" || form.Get("enabled") == "on" || form.Get("enabled") == "true"
+	st.Subagents = rawMode == "1" || rawMode == "on" || rawMode == "true"
 	if err := s.state.Writer.SaveSettings(st); err != nil {
 		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.state.Invalidate()
-	next := "/settings"
-	if st.Subagents && form.Get("back") != "" {
-		next = form.Get("back")
+	next := "/settings#subagents"
+	if rawNext := strings.TrimSpace(form.Get("next")); rawNext != "" {
+		next = webauth.SafeNext(rawNext)
+	} else if st.Subagents {
+		next = "/subagents"
 	}
-	s.finishSave(w, r, next)
+	if wantsJSON(r.Header) {
+		writeJSON(w, http.StatusOK, hubapi.NewDone(next, false, nil))
+		return
+	}
+	http.Redirect(w, r, next, http.StatusSeeOther) // #nosec G710 -- next validated via webauth.SafeNext
 }
 
 func (s *Server) handleImportSubagent(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireOwnerForm(w, r); !ok {
+	form, _, ok := s.requireOwnerForm(w, r)
+	if !ok {
 		return
+	}
+	key := strings.TrimSpace(form.Get("key"))
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	outside := store.OutsideSubagents(s.state.Sources.Home, s.state.Sources.Knowledge, snap.Catalog.Placements.Keep)
+	var chosen *store.OutsideAgent
+	for i := range outside {
+		if outside[i].Key == key {
+			chosen = &outside[i]
+			break
+		}
+	}
+	if chosen == nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Outside subagent not found.")
+		return
+	}
+	text, tErr := store.OutsideSubagentText(*chosen)
+	if tErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, tErr.Error())
+		return
+	}
+	slug, sErr := kernel.NewSlug(chosen.Name)
+	if sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid subagent name.")
+		return
+	}
+	rel := store.SubagentRel(slug)
+	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
+	shown := s.shortenHome(chosen.Shown)
+	msg := fmt.Sprintf("Bring subagent %s into Mixtape from %s", slug.String(), shown)
+	if chosen.State.Kind == store.SubagentStateDiffers {
+		msg = fmt.Sprintf("Take %s's copy of subagent %s into Mixtape", shown, slug.String())
+	}
+	outcome, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.state.Sources.Knowledge,
+		Paths:   []string{rel},
+		Message: msg,
+	}}, func() error {
+		if mkErr := os.MkdirAll(filepath.Dir(full), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree agents dir
+			return mkErr
+		}
+		return safefs.WriteAtomicPath(full, []byte(text), 0o644)
+	})
+	if cErr != nil {
+		hubapi.WriteChangeError(w, r, cErr)
+		return
+	}
+	s.finishEditSave(w, r, "/subagents/"+slug.String(), outcome.SHA, catalog.RepoKnowledge{})
+}
+
+func (s *Server) handleImportAllSubagents(w http.ResponseWriter, r *http.Request) {
+	form, _, ok := s.requireOwnerForm(w, r)
+	if !ok {
+		return
+	}
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	outside := store.OutsideSubagents(s.state.Sources.Home, s.state.Sources.Knowledge, snap.Catalog.Placements.Keep)
+	var paths []string
+	toWrite := map[string]string{}
+	for _, oa := range outside {
+		if oa.Kept || oa.State.Kind != store.SubagentStateNew {
+			continue
+		}
+		slug, sErr := kernel.NewSlug(oa.Name)
+		if sErr != nil {
+			continue
+		}
+		text, tErr := store.OutsideSubagentText(oa)
+		if tErr != nil {
+			continue
+		}
+		rel := store.SubagentRel(slug)
+		if _, dup := toWrite[rel]; dup {
+			continue
+		}
+		toWrite[rel] = text
+		paths = append(paths, rel)
+	}
+	if len(paths) > 0 {
+		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+			Kind:    catalog.RepoKnowledge{},
+			Root:    s.state.Sources.Knowledge,
+			Paths:   paths,
+			Message: "Import subagents into Mixtape",
+		}}, func() error {
+			for rel, text := range toWrite {
+				full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
+				if mkErr := os.MkdirAll(filepath.Dir(full), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree agents dir
+					return mkErr
+				}
+				if wErr := safefs.WriteAtomicPath(full, []byte(text), 0o644); wErr != nil {
+					return wErr
+				}
+			}
+			return nil
+		}); cErr != nil {
+			hubapi.WriteChangeError(w, r, cErr)
+			return
+		}
 	}
 	s.finishSave(w, r, "/subagents")
 }
 
-func (s *Server) handleImportAllSubagents(w http.ResponseWriter, r *http.Request) {
-	s.handleImportSubagent(w, r)
-}
-
 func (s *Server) handleImportSubagentKeep(w http.ResponseWriter, r *http.Request) {
-	s.handleImportSubagent(w, r)
+	form, _, ok := s.requireOwnerForm(w, r)
+	if !ok {
+		return
+	}
+	key := strings.TrimSpace(form.Get("key"))
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	outside := store.OutsideSubagents(s.state.Sources.Home, s.state.Sources.Knowledge, snap.Catalog.Placements.Keep)
+	var chosen *store.OutsideAgent
+	for i := range outside {
+		if outside[i].Key == key {
+			chosen = &outside[i]
+			break
+		}
+	}
+	if chosen != nil {
+		keepEntry := catalog.KeepKey(catalog.KeepSubagent, chosen.Shown)
+		if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), "Leave subagent "+chosen.Name+" outside Mixtape", func(pl *catalog.Placements) error {
+			for _, existing := range pl.Keep.Items {
+				if existing == keepEntry {
+					return nil
+				}
+			}
+			pl.Keep.Items = append(pl.Keep.Items, keepEntry)
+			return nil
+		}); cErr != nil {
+			hubapi.WriteChangeError(w, r, cErr)
+			return
+		}
+	}
+	s.finishSave(w, r, "/subagents?done=kept")
 }
 
 func (s *Server) handleImportSubagentCompare(w http.ResponseWriter, r *http.Request) {
-	s.handleImportCompare(w, r)
+	key := strings.TrimSpace(r.URL.Query().Get("key"))
+	unesc, uErr := url.QueryUnescape(key)
+	if uErr != nil {
+		unesc = ""
+	}
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
+		return
+	}
+	outside := store.OutsideSubagents(s.state.Sources.Home, s.state.Sources.Knowledge, snap.Catalog.Placements.Keep)
+	var chosen *store.OutsideAgent
+	for i := range outside {
+		if outside[i].Key == key || (unesc != "" && outside[i].Key == unesc) {
+			chosen = &outside[i]
+			break
+		}
+	}
+	if chosen == nil {
+		s.handleNotFound(w, r)
+		return
+	}
+	theirs, tErr := store.OutsideSubagentText(*chosen)
+	if tErr != nil {
+		theirs = ""
+	}
+	ours := ""
+	if slug, sErr := kernel.NewSlug(chosen.Name); sErr == nil {
+		if raw, rErr := store.ReadSubagent(s.state.Sources.Knowledge, slug); rErr == nil {
+			ours = raw
+		}
+	}
+	page := s.buildPage(r.Header, "/subagents", "Compare "+chosen.Name, snap, "global", false)
+	page.BackHref = "/subagents"
+	fileName := chosen.Name + ".md"
+	s.renderPage(w, "compare.html", webviews.ComparePage{
+		Page: page,
+		V: webviews.CompareView{
+			Left:  "In Mixtape",
+			Right: s.shortenHome(chosen.Shown),
+			Files: []webviews.CompareFileRow{{Name: fileName, State: "differs", Label: "Differs"}},
+			Texts: []webviews.CompareTextBlock{{Num: "II", Name: fileName, Left: ours, Right: theirs}},
+			Key:   chosen.Key,
+			Take:  "/import/subagent",
+			Back:  "/subagents",
+		},
+	})
 }

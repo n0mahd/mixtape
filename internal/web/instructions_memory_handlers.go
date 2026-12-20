@@ -3,13 +3,18 @@ package web
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/dream"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/scan"
+	"github.com/n0mahd/mixtape/internal/harness"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
@@ -20,7 +25,11 @@ import (
 // ---------------------------------------------------------------- Instructions
 
 func (s *Server) resolveInstructionPath(scopeStr, file string) (string, string, catalog.RepoKind, bool) {
-	if strings.Contains(file, "/") || strings.Contains(file, "\\") || strings.Contains(file, "..") || file == "" {
+	if strings.Contains(file, "/") || strings.Contains(file, "\\") || strings.Contains(file, "..") || file == "" || strings.HasPrefix(file, ".") {
+		return "", "", nil, false
+	}
+	low := strings.ToLower(file)
+	if !strings.HasSuffix(low, ".md") && !strings.HasSuffix(low, ".mdc") {
 		return "", "", nil, false
 	}
 	if scopeStr == "global" {
@@ -45,6 +54,337 @@ func scopeURLKey(sc kernel.Scope) string {
 	return sc.Project.String()
 }
 
+func humanDecimalBytes(n uint64) string {
+	if n < 1000 {
+		return fmt.Sprintf("%d B", n)
+	}
+	v := float64(n) / 1000.0
+	units := []string{"KB", "MB", "GB", "TB"}
+	u := 0
+	for v >= 1000.0 && u < len(units)-1 {
+		v /= 1000.0
+		u++
+	}
+	if v < 10.0 {
+		return fmt.Sprintf("%.1f %s", v, units[u])
+	}
+	return fmt.Sprintf("%.0f %s", v, units[u])
+}
+
+func instructionDOM(scopeKey, fileName string) string {
+	return scopeKey + "--" + strings.ReplaceAll(fileName, ".", "-")
+}
+
+func (s *Server) buildInstructionPlace(snap *hubapi.Snapshot, scopeStr, file, back string) (webviews.InstructionPlace, []webviews.AgentMark) {
+	dom := instructionDOM(scopeStr, file)
+	action := fmt.Sprintf("/instructions/%s/%s/agents", scopeStr, file)
+	hvByKind := make(map[kernel.HarnessKind]catalog.HarnessView, len(snap.Harnesses))
+	for _, hv := range snap.Harnesses {
+		hvByKind[hv.Kind] = hv
+	}
+	var switches []webviews.InstructionSwitch
+	var uninstalled []webviews.InstructionReader
+	var marks []webviews.AgentMark
+	eligibleGlobal := 0
+	for _, k := range kernel.AllHarnesses() {
+		if k.IsHost() {
+			continue
+		}
+		hv, ok := hvByKind[k]
+		if !ok || !hv.Present {
+			uninstalled = append(uninstalled, webviews.InstructionReader{
+				Icon:  webviews.AgentMarkSVG(k),
+				Name:  webviews.ShortHarnessName(k),
+				State: "not set up here",
+				Class: "muted",
+			})
+			continue
+		}
+		if scopeStr == "global" {
+			var readers *harness.Readers
+			if hk, kErr := harness.ParseKind(k.ID()); kErr == nil {
+				readers = harness.ReadersOf(hk)
+			}
+			if readers == nil || readers.Home == nil {
+				switches = append(switches, webviews.InstructionSwitch{
+					ID:       k.ID(),
+					Name:     webviews.ShortHarnessName(k),
+					Icon:     webviews.AgentMarkSVG(k),
+					On:       false,
+					NextMode: "on",
+					Locked:   fmt.Sprintf("%s has no global instructions file (uses editor settings).", webviews.ShortHarnessName(k)),
+					State:    "has no global instructions file (uses editor settings)",
+					Class:    "muted",
+				})
+				continue
+			}
+			eligibleGlobal++
+			optedOut := snap.Catalog.Placements.Instructions.InstructionGlobalOff(k)
+			if optedOut {
+				switches = append(switches, webviews.InstructionSwitch{
+					ID:       k.ID(),
+					Name:     webviews.ShortHarnessName(k),
+					Icon:     webviews.AgentMarkSVG(k),
+					On:       false,
+					NextMode: "on",
+					State:    "off (opted out of Global)",
+					Class:    "muted",
+				})
+				continue
+			}
+			shown := ""
+			var state string
+			cls := "warn"
+			reads := false
+			if len(hv.Instructions) > 0 {
+				iv := hv.Instructions[0]
+				shown = s.shortenHome(iv.Path)
+				switch iv.Link {
+				case catalog.InstructionLinked:
+					state = fmt.Sprintf("reads it through %s, a link to it", shown)
+					cls = "ok"
+					reads = true
+				case catalog.InstructionImports:
+					state = fmt.Sprintf("reads it through %s's import", shown)
+					cls = "ok"
+					reads = true
+				case catalog.InstructionSeparate:
+					state = fmt.Sprintf("uses its own %s", shown)
+				case catalog.InstructionMissing:
+					state = fmt.Sprintf("no %s yet; mxtp links it", shown)
+				default:
+					state = fmt.Sprintf("no %s yet; mxtp links it", shown)
+				}
+			} else if len(readers.Home.Files) > 0 {
+				shown = "~/" + readers.Home.Files[0]
+				state = fmt.Sprintf("no %s yet; mxtp links it", shown)
+			}
+			if reads {
+				marks = append(marks, webviews.AgentMark{
+					Icon:  webviews.AgentMarkSVG(k),
+					Label: webviews.ShortHarnessName(k),
+				})
+			}
+			switches = append(switches, webviews.InstructionSwitch{
+				ID:       k.ID(),
+				Name:     webviews.ShortHarnessName(k),
+				Icon:     webviews.AgentMarkSVG(k),
+				On:       true,
+				NextMode: "off",
+				State:    state,
+				Class:    cls,
+			})
+		} else {
+			// Project scope instruction file
+			projRoot := s.projectRootBySlug(scopeStr)
+			hasClaudeMD := false
+			hasRealAgentsMD := false
+			agentsIsBridge := false
+			if projRoot != "" {
+				if fi, stErr := os.Lstat(filepath.Join(projRoot, "CLAUDE.md")); stErr == nil && fi.Mode().IsRegular() {
+					hasClaudeMD = true
+				}
+				if fi, stErr := os.Lstat(filepath.Join(projRoot, "AGENTS.md")); stErr == nil {
+					if fi.Mode()&os.ModeSymlink != 0 {
+						if target, rlErr := os.Readlink(filepath.Join(projRoot, "AGENTS.md")); rlErr == nil && target == "CLAUDE.md" {
+							agentsIsBridge = true
+						}
+					} else if fi.Mode().IsRegular() {
+						hasRealAgentsMD = true
+					}
+				}
+			}
+			_ = hasRealAgentsMD
+			rule, _ := snap.Catalog.Placements.Instructions.ProjectInstructionRule(scopeStr, file)
+			isOff := rule != nil && slices.Contains(rule.Off, k)
+			isBridged := (rule != nil && slices.Contains(rule.Bridge, k)) || (file == "CLAUDE.md" && agentsIsBridge)
+
+			claudePref := catalog.ClaudeAgentsMdWhenNoClaudeMd
+			if snap.Catalog.Placements.Instructions.ClaudeReadsAgentsMd != nil {
+				claudePref = *snap.Catalog.Placements.Instructions.ClaudeReadsAgentsMd
+			}
+
+			switch file {
+			case "CLAUDE.md":
+				if k == kernel.HarnessClaudeCode {
+					marks = append(marks, webviews.AgentMark{Icon: webviews.AgentMarkSVG(k), Label: webviews.ShortHarnessName(k)})
+					switches = append(switches, webviews.InstructionSwitch{
+						ID:       k.ID(),
+						Name:     webviews.ShortHarnessName(k),
+						Icon:     webviews.AgentMarkSVG(k),
+						On:       true,
+						NextMode: "off",
+						Locked:   "Claude Code always reads CLAUDE.md directly.",
+						State:    "reads it directly",
+						Class:    "ok",
+					})
+				} else if isBridged {
+					marks = append(marks, webviews.AgentMark{Icon: webviews.AgentMarkSVG(k), Label: webviews.ShortHarnessName(k)})
+					switches = append(switches, webviews.InstructionSwitch{
+						ID:       k.ID(),
+						Name:     webviews.ShortHarnessName(k),
+						Icon:     webviews.AgentMarkSVG(k),
+						On:       true,
+						NextMode: "off",
+						State:    "reads via Mixtape's local git-excluded AGENTS.md bridge",
+						Class:    "ok",
+					})
+				} else if isOff {
+					switches = append(switches, webviews.InstructionSwitch{
+						ID:       k.ID(),
+						Name:     webviews.ShortHarnessName(k),
+						Icon:     webviews.AgentMarkSVG(k),
+						On:       false,
+						NextMode: "on",
+						State:    "off (ignored)",
+						Class:    "muted",
+					})
+				} else {
+					switches = append(switches, webviews.InstructionSwitch{
+						ID:         k.ID(),
+						Name:       webviews.ShortHarnessName(k),
+						Icon:       webviews.AgentMarkSVG(k),
+						On:         false,
+						NextMode:   "on",
+						CanSilence: true,
+						State:      "doesn't read CLAUDE.md",
+						Class:      "warn",
+					})
+				}
+			case "AGENTS.md":
+				if k == kernel.HarnessClaudeCode {
+					reads := claudePref == catalog.ClaudeAgentsMdAlongside || (claudePref == catalog.ClaudeAgentsMdWhenNoClaudeMd && !hasClaudeMD)
+					if reads {
+						marks = append(marks, webviews.AgentMark{Icon: webviews.AgentMarkSVG(k), Label: webviews.ShortHarnessName(k)})
+						switches = append(switches, webviews.InstructionSwitch{
+							ID:       k.ID(),
+							Name:     webviews.ShortHarnessName(k),
+							Icon:     webviews.AgentMarkSVG(k),
+							On:       true,
+							NextMode: "off",
+							State:    "reads it via Claude Code setting",
+							Class:    "ok",
+						})
+					} else if isOff {
+						switches = append(switches, webviews.InstructionSwitch{
+							ID:       k.ID(),
+							Name:     webviews.ShortHarnessName(k),
+							Icon:     webviews.AgentMarkSVG(k),
+							On:       false,
+							NextMode: "on",
+							State:    "off (ignored)",
+							Class:    "muted",
+						})
+					} else {
+						switches = append(switches, webviews.InstructionSwitch{
+							ID:         k.ID(),
+							Name:       webviews.ShortHarnessName(k),
+							Icon:       webviews.AgentMarkSVG(k),
+							On:         false,
+							NextMode:   "on",
+							CanSilence: true,
+							State:      "doesn't read AGENTS.md",
+							Class:      "warn",
+						})
+					}
+				} else {
+					marks = append(marks, webviews.AgentMark{Icon: webviews.AgentMarkSVG(k), Label: webviews.ShortHarnessName(k)})
+					switches = append(switches, webviews.InstructionSwitch{
+						ID:       k.ID(),
+						Name:     webviews.ShortHarnessName(k),
+						Icon:     webviews.AgentMarkSVG(k),
+						On:       true,
+						NextMode: "off",
+						Locked:   fmt.Sprintf("%s always reads AGENTS.md directly.", webviews.ShortHarnessName(k)),
+						State:    "reads it directly",
+						Class:    "ok",
+					})
+				}
+			default:
+				if k == kernel.HarnessClaudeCode {
+					marks = append(marks, webviews.AgentMark{Icon: webviews.AgentMarkSVG(k), Label: webviews.ShortHarnessName(k)})
+					switches = append(switches, webviews.InstructionSwitch{
+						ID:       k.ID(),
+						Name:     webviews.ShortHarnessName(k),
+						Icon:     webviews.AgentMarkSVG(k),
+						On:       true,
+						NextMode: "off",
+						Locked:   "Claude Code reads CLAUDE.local.md directly.",
+						State:    "reads it directly",
+						Class:    "ok",
+					})
+				}
+			}
+		}
+	}
+	if scopeStr == "global" && eligibleGlobal > 0 && len(marks) == eligibleGlobal {
+		marks = []webviews.AgentMark{{
+			Icon:  webviews.IconAllAgents,
+			Label: "Every agent has it",
+		}}
+	}
+	return webviews.InstructionPlace{
+		DOM:         dom,
+		Action:      action,
+		Back:        back,
+		FileName:    file,
+		Signin:      webauth.SignInHref(back),
+		Switches:    switches,
+		Uninstalled: uninstalled,
+	}, marks
+}
+
+func (s *Server) projectRootBySlug(slug string) string {
+	for _, p := range s.state.Sources.Projects {
+		if p.Name.String() == slug {
+			return p.Root
+		}
+	}
+	return ""
+}
+
+func instructionUnreadFlag(place webviews.InstructionPlace) string {
+	var unread []string
+	for _, sw := range place.Switches {
+		if !sw.On && sw.Class == "warn" {
+			unread = append(unread, sw.Name)
+		}
+	}
+	if len(unread) == 0 {
+		return ""
+	}
+	return "Not read by " + strings.Join(unread, ", ")
+}
+
+func buildClaudeOption(snap *hubapi.Snapshot, num, back string) *webviews.ClaudeOption {
+	cur := catalog.ClaudeAgentsMdWhenNoClaudeMd
+	if snap.Catalog.Placements.Instructions.ClaudeReadsAgentsMd != nil {
+		cur = *snap.Catalog.Placements.Instructions.ClaudeReadsAgentsMd
+	}
+	return &webviews.ClaudeOption{
+		Num:  num,
+		Back: back,
+		Choices: []webviews.Choice{
+			{Value: "when-no-claude-md", Label: "When there's no CLAUDE.md", Checked: cur == catalog.ClaudeAgentsMdWhenNoClaudeMd},
+			{Value: "alongside", Label: "Alongside CLAUDE.md", Checked: cur == catalog.ClaudeAgentsMdAlongside},
+			{Value: "never", Label: "Never", Checked: cur == catalog.ClaudeAgentsMdNever},
+		},
+		EffectiveAlongside: cur == catalog.ClaudeAgentsMdAlongside,
+	}
+}
+
+func isLocalBridgeAgentsMD(projRoot, fileName string) bool {
+	if fileName != "AGENTS.md" || projRoot == "" {
+		return false
+	}
+	fi, err := os.Lstat(filepath.Join(projRoot, "AGENTS.md"))
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	target, err := os.Readlink(filepath.Join(projRoot, "AGENTS.md"))
+	return err == nil && target == "CLAUDE.md"
+}
+
 func (s *Server) handleInstructionsPage(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.state.Snapshot()
 	if err != nil {
@@ -52,30 +392,49 @@ func (s *Server) handleInstructionsPage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	scope := r.URL.Query().Get("scope")
-	if scope == "" {
-		scope = "global"
-	}
 	page := s.buildPage(r.Header, "/instructions", "Instructions", snap, scope, true)
-	page.Totals = webviews.Plural(len(snap.Catalog.Instructions), "file", "files")
+	activeScope := page.Scope
 
 	var globalRows []webviews.InstructionRow
 	projMap := make(map[string][]webviews.InstructionRow)
+	shownCount := 0
 	for _, inst := range snap.Catalog.Instructions {
+		inScope := activeScope == "all" ||
+			inst.Scope.IsGlobal() ||
+			(activeScope != "global" && inst.Scope.Project.String() == activeScope)
+		if !inScope {
+			continue
+		}
 		sKey := scopeURLKey(inst.Scope)
+		if !inst.Scope.IsGlobal() && isLocalBridgeAgentsMD(s.projectRootBySlug(sKey), inst.FileName) {
+			continue
+		}
+		shownCount++
 		href := fmt.Sprintf("/instructions/%s/%s", sKey, inst.FileName)
 		ackKey := "instruction:" + sKey + ":" + inst.FileName
 		risk := webviews.RiskForItem(inst.Flags, ackKey, href, snap.DismissedFlags)
 		sizeBytes := len(inst.Body.Raw())
+		backURL := "/instructions"
+		if activeScope != "global" {
+			backURL = "/instructions?scope=" + url.QueryEscape(activeScope)
+		}
+		place, marks := s.buildInstructionPlace(snap, sKey, inst.FileName, backURL)
+		rowFlag := risk.Summary
+		if rowFlag == "" && !inst.Scope.IsGlobal() {
+			rowFlag = instructionUnreadFlag(place)
+		}
 		row := webviews.InstructionRow{
-			DOM:        "inst-" + sKey + "-" + inst.FileName,
+			DOM:        instructionDOM(sKey, inst.FileName),
 			Name:       inst.FileName,
 			ScopeLabel: sKey,
 			Href:       href,
 			Editable:   true,
-			Flag:       risk.Summary,
+			Flag:       rowFlag,
 			Risk:       risk,
-			SizeLabel:  humanBytes(uint64(sizeBytes)), // #nosec G115 -- non-negative slice length
+			SizeLabel:  humanDecimalBytes(uint64(sizeBytes)), // #nosec G115 -- non-negative slice length
 			SizeWarn:   sizeBytes > 32*1024,
+			Marks:      marks,
+			Place:      place,
 		}
 		if inst.Scope.IsGlobal() {
 			globalRows = append(globalRows, row)
@@ -83,39 +442,100 @@ func (s *Server) handleInstructionsPage(w http.ResponseWriter, r *http.Request) 
 			projMap[inst.Scope.Project.String()] = append(projMap[inst.Scope.Project.String()], row)
 		}
 	}
-	sections := []webviews.InstructionSection{{
-		Num:   "01",
-		Title: "Global",
-		Empty: "No global instruction files yet.",
-		Rows:  globalRows,
-	}}
-	idx := 2
-	for pname, rows := range projMap {
+	page.Totals = webviews.Plural(shownCount, "file", "files")
+
+	var sections []webviews.InstructionSection
+	secIdx := 0
+	nextSec := func() string {
+		secIdx++
+		return romanNum(secIdx)
+	}
+	switch activeScope {
+	case "global":
 		sections = append(sections, webviews.InstructionSection{
-			Num:   fmt.Sprintf("%02d", idx),
-			Title: pname,
-			Rows:  rows,
+			Num:   nextSec(),
+			Title: "Global",
+			Empty: "No global instruction files yet.",
+			Rows:  globalRows,
 		})
-		idx++
+	case "all":
+		sections = append(sections, webviews.InstructionSection{
+			Num:   nextSec(),
+			Title: "Global",
+			Empty: "No global instruction files yet.",
+			Rows:  globalRows,
+		})
+		for pname, rows := range projMap {
+			sections = append(sections, webviews.InstructionSection{
+				Num:   nextSec(),
+				Title: pname,
+				Rows:  rows,
+			})
+		}
+	default:
+		var projActions []webviews.ActionLink
+		if page.SignedIn {
+			projRoot := s.projectRootBySlug(activeScope)
+			if projRoot != "" {
+				if _, stErr := os.Lstat(filepath.Join(projRoot, "CLAUDE.local.md")); stErr != nil {
+					projActions = append(projActions, webviews.ActionLink{
+						Label: "New CLAUDE.local.md",
+						Href:  fmt.Sprintf("/instructions/%s/CLAUDE.local.md/create", activeScope),
+					})
+				}
+			}
+		}
+		var globalActions []webviews.ActionLink
+		if page.SignedIn && len(globalRows) > 0 {
+			globalActions = append(globalActions, webviews.ActionLink{
+				Label: "Copy to this project",
+				Href:  fmt.Sprintf("/instructions/%s/AGENTS.md/from-global", activeScope),
+			})
+		}
+		sections = append(sections, webviews.InstructionSection{
+			Num:     nextSec(),
+			Title:   "This project",
+			Empty:   "No instruction files in this project yet.",
+			Rows:    projMap[activeScope],
+			Actions: projActions,
+		})
+		sections = append(sections, webviews.InstructionSection{
+			Num:     nextSec(),
+			Title:   "Global",
+			Empty:   "No global instruction files yet.",
+			Rows:    globalRows,
+			Actions: globalActions,
+		})
 	}
 
 	var ownRows []webviews.OwnRow
 	for _, oi := range snap.Outside.Instructions {
 		ownRows = append(ownRows, webviews.OwnRow{
 			Agent: webviews.ShortHarnessName(oi.Kind),
-			Shown: oi.Path,
+			Shown: s.shortenHome(oi.Path),
 			Icon:  webviews.Icon(oi.Kind),
+			Href:  fmt.Sprintf("/instructions/global/%s/use-global", oi.Kind.ID()),
 		})
 	}
+	ownNum := ""
+	if len(ownRows) > 0 {
+		ownNum = nextSec()
+	}
+	backURL := "/instructions"
+	if activeScope != "global" {
+		backURL = "/instructions?scope=" + url.QueryEscape(activeScope)
+	}
+	claudeOpt := buildClaudeOption(snap, nextSec(), backURL)
 
 	s.renderPage(w, "instructions.html", webviews.InstructionsPage{
 		Page: page,
 		V: webviews.InstructionsList{
 			Proposals:  s.proposalsSectionFor(r.Header, "instruction", "/instructions"),
 			Sections:   sections,
-			OwnNum:     fmt.Sprintf("%02d", idx),
+			OwnNum:     ownNum,
 			Own:        ownRows,
 			Importable: len(ownRows),
+			Claude:     claudeOpt,
 		},
 	})
 }
@@ -135,38 +555,93 @@ func (s *Server) handleInstructionDetail(w http.ResponseWriter, r *http.Request)
 			break
 		}
 	}
-	if found == nil {
+	var raw string
+	var filePath string
+	var flags []scan.Flag
+	if found != nil {
+		raw = string(found.Body.Raw())
+		filePath = found.Path
+		flags = found.Flags
+	} else if scopeStr != "global" && file == "CLAUDE.local.md" {
+		if projRoot := s.projectRootBySlug(scopeStr); projRoot != "" {
+			full := filepath.Join(projRoot, file)
+			if data, rErr := safefs.ReadBoundedRegular(full, 1024*1024); rErr == nil {
+				raw = string(data)
+				filePath = full
+				flags = scan.Scan(raw, scan.FormatMarkdown)
+			}
+		}
+	}
+	if filePath == "" {
 		s.handleNotFound(w, r)
 		return
 	}
 	href := fmt.Sprintf("/instructions/%s/%s", scopeStr, file)
-	page := s.buildPage(r.Header, "/instructions", file, snap, "global", false)
+	title := "Global " + file
+	if scopeStr != "global" {
+		title = scopeStr + " · " + file
+	}
+	page := s.buildPage(r.Header, "/instructions", title, snap, "global", false)
 	page.BackHref = "/instructions"
 	page.IsDetail = true
+	page.Flash = editFlashFromQuery(r.URL.Query())
+	if page.Flash == "" && r.URL.Query().Get("local") == "1" {
+		page.Flash = "Created locally (kept out of git)."
+	}
 	if page.SignedIn {
 		page.EditHref = href + "/edit"
 	}
-	raw := string(found.Body.Raw())
 	ackKey := "instruction:" + scopeStr + ":" + file
-	risk := webviews.RiskForItem(found.Flags, ackKey, href, snap.DismissedFlags)
+	risk := webviews.RiskForItem(flags, ackKey, href, snap.DismissedFlags)
+	place, _ := s.buildInstructionPlace(snap, scopeStr, file, href)
+	var actions []webviews.ActionLink
+	var claudeOpt *webviews.ClaudeOption
+	if page.SignedIn && scopeStr != "global" {
+		projRoot := s.projectRootBySlug(scopeStr)
+		if file == "CLAUDE.md" {
+			hasRealAgents := false
+			if projRoot != "" && !isLocalBridgeAgentsMD(projRoot, "AGENTS.md") {
+				if fi, stErr := os.Lstat(filepath.Join(projRoot, "AGENTS.md")); stErr == nil && fi.Mode().IsRegular() {
+					hasRealAgents = true
+				}
+			}
+			lbl := "Make it AGENTS.md"
+			if hasRealAgents {
+				lbl = "Merge into AGENTS.md"
+			}
+			actions = append(actions, webviews.ActionLink{Label: lbl, Href: href + "/to-agents"})
+		}
+		if file == "AGENTS.md" || file == "CLAUDE.md" || file == "CLAUDE.local.md" {
+			actions = append(actions, webviews.ActionLink{Label: "Move to Global", Href: href + "/to-global"})
+		}
+		if file == "AGENTS.md" {
+			claudeOpt = buildClaudeOption(snap, "", href)
+		}
+	}
 	s.renderPage(w, "instruction.html", webviews.InstructionPage{
 		Page: page,
 		V: webviews.InstructionDetail{
-			DOM:         "inst-" + scopeStr + "-" + file,
-			Path:        found.Path,
+			DOM:         instructionDOM(scopeStr, file),
+			Path:        s.shortenHome(filePath),
 			BodyHTML:    webviews.RenderMarkdown(raw, nil),
 			RawMarkdown: raw,
 			Risk:        risk,
-			SizeSummary: humanBytes(uint64(len(raw))), // #nosec G115 -- non-negative string length
+			SizeSummary: humanDecimalBytes(uint64(len(raw))), // #nosec G115 -- non-negative string length
 			SizeWarn:    len(raw) > 32*1024,
+			Place:       place,
+			Claude:      claudeOpt,
+			Actions:     actions,
 		},
 	})
 }
 
 func (s *Server) handleEditInstructionPage(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireOwnerPage(w, r); !ok {
+		return
+	}
 	scopeStr := r.PathValue("scope")
 	file := r.PathValue("file")
-	root, rel, _, ok := s.resolveInstructionPath(scopeStr, file)
+	root, rel, repoKind, ok := s.resolveInstructionPath(scopeStr, file)
 	if !ok {
 		s.handleNotFound(w, r)
 		return
@@ -181,21 +656,27 @@ func (s *Server) handleEditInstructionPage(w http.ResponseWriter, r *http.Reques
 	ignoreErr(hashErr)
 	frame := s.frameOrEmpty()
 	href := fmt.Sprintf("/instructions/%s/%s", scopeStr, file)
-	page := s.buildFramePage(r.Header, "/instructions", "Edit "+file, frame)
+	title := "Edit Global " + file
+	if scopeStr != "global" {
+		title = "Edit " + scopeStr + " · " + file
+	}
+	page := s.buildFramePage(r.Header, "/instructions", title, frame)
 	page.BackHref = href
+	syncOn := page.Sync != nil && page.Sync.On()
 	s.renderPage(w, "edit.html", webviews.EditPage{
 		Page:       page,
-		Shown:      rel,
+		Shown:      s.shortenHome(full),
 		Base:       base,
 		Back:       href,
 		Text:       string(raw),
-		SendOnSave: page.Sync != nil && page.Sync.On(),
+		Note:       s.editorNoteForRepo(repoKind, syncOn),
+		SendOnSave: syncOn,
 		Preview:    true,
 	})
 }
 
 func (s *Server) handleSaveInstructionPage(w http.ResponseWriter, r *http.Request) {
-	form, _, ok := s.requireOwnerForm(w, r)
+	form, _, ok := s.requireOwnerEditForm(w, r)
 	if !ok {
 		return
 	}
@@ -207,23 +688,88 @@ func (s *Server) handleSaveInstructionPage(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	text := form.Get("text")
+	base := form.Get("base")
+	href := fmt.Sprintf("/instructions/%s/%s", scopeStr, file)
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if curRaw, rErr := safefs.ReadBoundedRegular(full, 1024*1024); rErr == nil {
+		curHash, _, hErr := hubapi.FileSHA256Hash(root, rel)
+		ignoreErr(hErr)
+		if base != "" && curHash != "" && base != curHash {
+			frame := s.frameOrEmpty()
+			page := s.buildFramePage(r.Header, "/instructions", "Edit "+file, frame)
+			page.BackHref = href
+			syncOn := page.Sync != nil && page.Sync.On()
+			s.renderPageStatus(w, http.StatusConflict, "edit.html", webviews.EditPage{
+				Page:       page,
+				Shown:      s.shortenHome(full),
+				Base:       curHash,
+				Back:       href,
+				Text:       text,
+				Error:      "The file changed since you opened it. Your text is below; copy what you need and reload. Nothing changed.",
+				Note:       s.editorNoteForRepo(repoKind, syncOn),
+				SendOnSave: syncOn,
+				Preview:    true,
+			})
+			return
+		}
+		if text == string(curRaw) {
+			s.finishEditSave(w, r, href, "", repoKind)
+			return
+		}
+	}
 	if sErr := hubapi.NoSecret(file, text); sErr != nil {
 		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, sErr.Error())
 		return
 	}
-	full := filepath.Join(root, filepath.FromSlash(rel))
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+	commitMsg := fmt.Sprintf("Edit %s %s in Mixtape", scopeStr, file)
+	outcome, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
 		Kind:    repoKind,
 		Root:    root,
 		Paths:   []string{rel},
-		Message: "Edit " + rel,
+		Message: commitMsg,
 	}}, func() error {
 		return safefs.WriteAtomicPath(full, []byte(text), 0o644)
-	}); cErr != nil {
+	})
+	if cErr != nil {
 		hubapi.WriteChangeError(w, r, cErr)
 		return
 	}
-	s.finishSave(w, r, fmt.Sprintf("/instructions/%s/%s", scopeStr, file))
+	s.finishEditSave(w, r, href, outcome.SHA, repoKind)
+}
+
+func ensureGitInfoExclude(repoRoot, pattern string) error {
+	excludePath := filepath.Join(repoRoot, ".git", "info", "exclude")
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil { // #nosec G301,G703 -- git info dir under registered project root
+		return err
+	}
+	cur, rErr := os.ReadFile(excludePath) // #nosec G304,G703 -- git info/exclude under registered project root
+	ignoreErr(rErr)
+	text := string(cur)
+	for _, line := range strings.Split(text, "\n") {
+		if strings.TrimSpace(line) == pattern {
+			return nil
+		}
+	}
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	text += pattern + "\n"
+	return safefs.WriteAtomicPath(excludePath, []byte(text), 0o644)
+}
+
+func appendInstructionSection(current, from, addition string) string {
+	own := strings.TrimSpace(addition)
+	if own == "" || strings.Contains(current, own) {
+		return current
+	}
+	joined := current
+	if joined != "" && !strings.HasSuffix(joined, "\n") {
+		joined += "\n"
+	}
+	if joined != "" {
+		joined += "\n"
+	}
+	return joined + fmt.Sprintf("<!-- mixtape: from %s -->\n\n%s\n", from, own)
 }
 
 func (s *Server) handleInstructionAgents(w http.ResponseWriter, r *http.Request) {
@@ -231,19 +777,267 @@ func (s *Server) handleInstructionAgents(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	scopeStr := r.PathValue("scope")
+	file := r.PathValue("file")
+	agentID := strings.TrimSpace(form.Get("agent"))
+	mode := strings.TrimSpace(form.Get("mode"))
 	back := form.Get("back")
 	if back == "" {
 		back = "/instructions"
+	}
+	target, kErr := kernel.ParseHarnessKind(agentID)
+	if kErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Unknown agent.")
+		return
+	}
+	wantOn := mode == "on" || mode == "1" || mode == "true"
+
+	if scopeStr == "global" {
+		stateWord := "off"
+		if wantOn {
+			stateWord = "on"
+		}
+		msg := fmt.Sprintf("Turn Global AGENTS.md %s for %s in Mixtape", stateWord, webviews.ShortHarnessName(target))
+		if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), msg, func(pl *catalog.Placements) error {
+			pl.Instructions.SetInstructionGlobalOff(target, !wantOn)
+			return nil
+		}); cErr != nil {
+			hubapi.WriteChangeError(w, r, cErr)
+			return
+		}
+		s.finishSave(w, r, back)
+		return
+	}
+
+	projRoot := s.projectRootBySlug(scopeStr)
+	if file == "CLAUDE.md" && target != kernel.HarnessClaudeCode && projRoot != "" {
+		bridgePath := filepath.Join(projRoot, "AGENTS.md")
+		if wantOn {
+			if err := ensureGitInfoExclude(projRoot, "/AGENTS.md"); err != nil {
+				s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if _, stErr := os.Lstat(bridgePath); stErr != nil {
+				if symErr := os.Symlink("CLAUDE.md", bridgePath); symErr != nil {
+					s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, symErr.Error())
+					return
+				}
+			}
+			msg := fmt.Sprintf("Bridge %s/CLAUDE.md for %s in Mixtape", scopeStr, webviews.ShortHarnessName(target))
+			if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), msg, func(pl *catalog.Placements) error {
+				pl.Instructions.SetProjectInstructionBridge(scopeStr, file, target, true)
+				return nil
+			}); cErr != nil {
+				hubapi.WriteChangeError(w, r, cErr)
+				return
+			}
+		} else {
+			if isLocalBridgeAgentsMD(projRoot, "AGENTS.md") {
+				ignoreErr(os.Remove(bridgePath))
+			}
+			msg := fmt.Sprintf("Turn %s/CLAUDE.md off for %s in Mixtape", scopeStr, webviews.ShortHarnessName(target))
+			if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), msg, func(pl *catalog.Placements) error {
+				pl.Instructions.SetProjectInstructionOff(scopeStr, file, target, true)
+				return nil
+			}); cErr != nil {
+				hubapi.WriteChangeError(w, r, cErr)
+				return
+			}
+		}
+		s.finishSave(w, r, back)
+		return
+	}
+
+	msg := fmt.Sprintf("Update %s/%s for %s in Mixtape", scopeStr, file, webviews.ShortHarnessName(target))
+	if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), msg, func(pl *catalog.Placements) error {
+		pl.Instructions.SetProjectInstructionOff(scopeStr, file, target, !wantOn)
+		return nil
+	}); cErr != nil {
+		hubapi.WriteChangeError(w, r, cErr)
+		return
 	}
 	s.finishSave(w, r, back)
 }
 
 func (s *Server) handleInstructionConfirm(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireOwnerPage(w, r); !ok {
+		return
+	}
 	scopeStr := r.PathValue("scope")
 	file := r.PathValue("file")
 	action := r.PathValue("action")
-	frame := s.frameOrEmpty()
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
+		return
+	}
 	href := fmt.Sprintf("/instructions/%s/%s", scopeStr, file)
+	if scopeStr == "global" && action == "use-global" {
+		var foundPath string
+		var foundKind kernel.HarnessKind
+		for i := range snap.Outside.Instructions {
+			if snap.Outside.Instructions[i].Kind.ID() == file {
+				foundPath = snap.Outside.Instructions[i].Path
+				foundKind = snap.Outside.Instructions[i].Kind
+				break
+			}
+		}
+		if foundPath == "" {
+			for _, hv := range snap.Harnesses {
+				if hv.Kind.ID() == file && len(hv.Instructions) > 0 && hv.Instructions[0].Link == catalog.InstructionSeparate {
+					foundPath = hv.Instructions[0].Path
+					foundKind = hv.Kind
+					break
+				}
+			}
+		}
+		if foundPath == "" {
+			s.handleNotFound(w, r)
+			return
+		}
+		shown := s.shortenHome(foundPath)
+		ownRaw, ownErr := safefs.ReadBoundedRegular(foundPath, 512*1024)
+		ignoreErr(ownErr)
+		ownText := strings.TrimSpace(string(ownRaw))
+		globalRaw, gErr := safefs.ReadBoundedRegular(filepath.Join(s.state.Sources.Knowledge, "AGENTS.md"), 1024*1024)
+		ignoreErr(gErr)
+		base, _, bErr := hubapi.FileSHA256Hash(s.state.Sources.Knowledge, "AGENTS.md")
+		ignoreErr(bErr)
+		joins := "link"
+		if foundKind == kernel.HarnessClaudeCode {
+			joins = "import"
+		}
+		firstLine := fmt.Sprintf("%s's text is added to the end of Global.", shown)
+		if ownText == "" || strings.Contains(string(globalRaw), ownText) {
+			firstLine = fmt.Sprintf("Every line of %s is already in Global, so Global stays as it is.", shown)
+		}
+		page := s.buildPage(r.Header, "/instructions", "Use Global instead for "+webviews.ShortHarnessName(foundKind), snap, "global", false)
+		page.BackHref = "/instructions"
+		s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
+			Page: page,
+			C: webviews.InstructionConfirm{
+				Action: fmt.Sprintf("/instructions/global/%s/use-global", file),
+				Base:   base,
+				Back:   "/instructions",
+				Lines: []string{
+					firstLine,
+					fmt.Sprintf("Then on each machine mxtp replaces %s with Global's %s, but only where every line of that machine's file is in Global. Any other file stays and is reported.", shown, joins),
+				},
+				Preview: ownText,
+				Undo:    "One commit in the knowledge repo; git can undo it.",
+				Button:  "Use Global instead",
+			},
+			SendOnSave: page.Sync != nil && page.Sync.On(),
+		})
+		return
+	}
+	projRoot := s.projectRootBySlug(scopeStr)
+	if scopeStr != "global" && projRoot != "" {
+		switch action {
+		case "to-agents":
+			claudeRaw, rErr := safefs.ReadBoundedRegular(filepath.Join(projRoot, "CLAUDE.md"), 1024*1024)
+			if rErr != nil {
+				s.handleNotFound(w, r)
+				return
+			}
+			hasRealAgents := false
+			if !isLocalBridgeAgentsMD(projRoot, "AGENTS.md") {
+				if fi, stErr := os.Lstat(filepath.Join(projRoot, "AGENTS.md")); stErr == nil && fi.Mode().IsRegular() {
+					hasRealAgents = true
+				}
+			}
+			line := "CLAUDE.md becomes AGENTS.md, so every agent reads it."
+			btn := "Make it AGENTS.md"
+			title := "Make CLAUDE.md into AGENTS.md"
+			if hasRealAgents {
+				line = "CLAUDE.md's text is added to the end of AGENTS.md, then CLAUDE.md is deleted."
+				btn = "Merge into AGENTS.md"
+				title = "Merge CLAUDE.md into AGENTS.md"
+			}
+			page := s.buildPage(r.Header, "/instructions", title, snap, "global", false)
+			page.BackHref = href
+			s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
+				Page: page,
+				C: webviews.InstructionConfirm{
+					Action:  fmt.Sprintf("/instructions/%s/%s/to-agents", scopeStr, file),
+					Lines:   []string{line},
+					Preview: strings.TrimSpace(string(claudeRaw)),
+					Undo:    fmt.Sprintf("One commit in %s; git can undo it.", scopeStr),
+					Back:    href,
+					Button:  btn,
+				},
+				SendOnSave: false,
+			})
+			return
+		case "to-global":
+			srcRaw, rErr := safefs.ReadBoundedRegular(filepath.Join(projRoot, file), 1024*1024)
+			if rErr != nil {
+				s.handleNotFound(w, r)
+				return
+			}
+			undo := fmt.Sprintf("Two commits, Global first, then %s; git can undo both.", scopeStr)
+			if file == "CLAUDE.local.md" {
+				undo = "Global's change is one commit git can undo. CLAUDE.local.md isn't in git, so deleting it can't be undone; its text stays in Global."
+			}
+			page := s.buildPage(r.Header, "/instructions", "Move "+file+" to Global", snap, "global", false)
+			page.BackHref = href
+			s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
+				Page: page,
+				C: webviews.InstructionConfirm{
+					Action:  fmt.Sprintf("/instructions/%s/%s/to-global", scopeStr, file),
+					Lines:   []string{fmt.Sprintf("%s's text is added to the end of Global, then %s is deleted from %s.", file, file, scopeStr)},
+					Preview: strings.TrimSpace(string(srcRaw)),
+					Undo:    undo,
+					Back:    href,
+					Button:  "Move to Global",
+				},
+				SendOnSave: page.Sync != nil && page.Sync.On(),
+			})
+			return
+		case "from-global":
+			globalRaw, rErr := safefs.ReadBoundedRegular(filepath.Join(s.state.Sources.Knowledge, "AGENTS.md"), 1024*1024)
+			if rErr != nil {
+				s.handleNotFound(w, r)
+				return
+			}
+			page := s.buildPage(r.Header, "/instructions", "Copy Global to "+scopeStr, snap, "global", false)
+			page.BackHref = "/instructions?scope=" + url.QueryEscape(scopeStr)
+			s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
+				Page: page,
+				C: webviews.InstructionConfirm{
+					Action:  fmt.Sprintf("/instructions/%s/%s/from-global", scopeStr, file),
+					Lines:   []string{fmt.Sprintf("Global's text is added to the end of %s's AGENTS.md. Global stays as it is.", scopeStr)},
+					Preview: strings.TrimSpace(string(globalRaw)),
+					Undo:    fmt.Sprintf("One commit in %s; git can undo it.", scopeStr),
+					Back:    page.BackHref,
+					Button:  "Copy to this project",
+				},
+				SendOnSave: false,
+			})
+			return
+		case "create":
+			page := s.buildPage(r.Header, "/instructions", "New "+file, snap, "global", false)
+			page.BackHref = "/instructions?scope=" + url.QueryEscape(scopeStr)
+			undo := fmt.Sprintf("One commit in %s; git can undo it.", scopeStr)
+			if file == "CLAUDE.local.md" {
+				undo = "CLAUDE.local.md stays out of git (added to .git/info/exclude), so git can't undo it; delete the file to undo."
+			}
+			s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
+				Page: page,
+				C: webviews.InstructionConfirm{
+					Action: fmt.Sprintf("/instructions/%s/%s/create", scopeStr, file),
+					Lines:  []string{fmt.Sprintf("Create %s in %s.", file, scopeStr)},
+					Create: true,
+					Undo:   undo,
+					Back:   page.BackHref,
+					Button: "Create",
+				},
+				SendOnSave: false,
+			})
+			return
+		}
+	}
+	frame := s.frameOrEmpty()
 	page := s.buildFramePage(r.Header, "/instructions", "Confirm instruction change", frame)
 	page.BackHref = href
 	s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
@@ -262,6 +1056,231 @@ func (s *Server) handleInstructionAction(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	scopeStr := r.PathValue("scope")
+	file := r.PathValue("file")
+	action := r.PathValue("action")
+	if scopeStr == "global" && action == "use-global" {
+		snap, err := s.state.Snapshot()
+		if err != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
+			return
+		}
+		var found *store.OutsideInstruction
+		for i := range snap.Outside.Instructions {
+			if snap.Outside.Instructions[i].Kind.ID() == file {
+				found = &snap.Outside.Instructions[i]
+				break
+			}
+		}
+		if found == nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Agent file not found.")
+			return
+		}
+		ownRaw, rErr := safefs.ReadBoundedRegular(found.Path, 512*1024)
+		if rErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Agent file could not be read.")
+			return
+		}
+		ownText := strings.TrimSpace(string(ownRaw))
+		if sErr := hubapi.NoSecret(s.shortenHome(found.Path), ownText); sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+			return
+		}
+		globalPath := filepath.Join(s.state.Sources.Knowledge, "AGENTS.md")
+		curRaw, cErr := safefs.ReadBoundedRegular(globalPath, 1024*1024)
+		ignoreErr(cErr)
+		curText := string(curRaw)
+		joined := curText
+		if ownText != "" && !strings.Contains(curText, ownText) {
+			if joined != "" && !strings.HasSuffix(joined, "\n") {
+				joined += "\n"
+			}
+			if joined != "" {
+				joined += "\n"
+			}
+			joined += fmt.Sprintf("<!-- mixtape: from %s -->\n\n%s\n", s.shortenHome(found.Path), ownText)
+		}
+		if joined != curText {
+			if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+				Kind:    catalog.RepoKnowledge{},
+				Root:    s.state.Sources.Knowledge,
+				Paths:   []string{"AGENTS.md"},
+				Message: fmt.Sprintf("Add %s's instructions to Global", s.shortenHome(found.Path)),
+			}}, func() error {
+				return safefs.WriteAtomicPath(globalPath, []byte(joined), 0o644)
+			}); cErr != nil {
+				hubapi.WriteChangeError(w, r, cErr)
+				return
+			}
+		}
+		s.finishSave(w, r, "/instructions/global/AGENTS.md")
+		return
+	}
+
+	projRoot := s.projectRootBySlug(scopeStr)
+	if scopeStr != "global" && projRoot != "" {
+		projSlug, sErr := kernel.NewSlug(scopeStr)
+		if sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Project not found.")
+			return
+		}
+		repoKind := catalog.RepoProject{Slug: projSlug}
+		switch action {
+		case "to-agents":
+			claudePath := filepath.Join(projRoot, "CLAUDE.md")
+			agentsPath := filepath.Join(projRoot, "AGENTS.md")
+			claudeRaw, rErr := safefs.ReadBoundedRegular(claudePath, 1024*1024)
+			if rErr != nil {
+				s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "CLAUDE.md not found.")
+				return
+			}
+			agentsIsBridge := isLocalBridgeAgentsMD(projRoot, "AGENTS.md")
+			hasRealAgents := false
+			var curAgents []byte
+			if !agentsIsBridge {
+				if raw, aErr := safefs.ReadBoundedRegular(agentsPath, 1024*1024); aErr == nil {
+					hasRealAgents = true
+					curAgents = raw
+				}
+			}
+			var finalAgents string
+			var msg string
+			if hasRealAgents {
+				finalAgents = appendInstructionSection(string(curAgents), "CLAUDE.md", string(claudeRaw))
+				msg = "Merge CLAUDE.md into AGENTS.md in Mixtape"
+			} else {
+				finalAgents = string(claudeRaw)
+				msg = "Rename CLAUDE.md to AGENTS.md in Mixtape"
+			}
+			if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+				Kind:    repoKind,
+				Root:    projRoot,
+				Paths:   []string{"AGENTS.md", "CLAUDE.md"},
+				Message: msg,
+			}}, func() error {
+				if agentsIsBridge {
+					ignoreErr(os.Remove(agentsPath))
+				}
+				if wErr := safefs.WriteAtomicPath(agentsPath, []byte(finalAgents), 0o644); wErr != nil {
+					return wErr
+				}
+				return os.Remove(claudePath) // #nosec G703 -- validated project root
+			}); cErr != nil {
+				hubapi.WriteChangeError(w, r, cErr)
+				return
+			}
+			s.finishSave(w, r, fmt.Sprintf("/instructions/%s/AGENTS.md", scopeStr))
+			return
+		case "to-global":
+			srcPath := filepath.Join(projRoot, file)
+			srcRaw, rErr := safefs.ReadBoundedRegular(srcPath, 1024*1024)
+			if rErr != nil {
+				s.writeForbiddenOrJSON(w, r, http.StatusNotFound, file+" not found.")
+				return
+			}
+			globalPath := filepath.Join(s.state.Sources.Knowledge, "AGENTS.md")
+			curGlobal, cgErr := safefs.ReadBoundedRegular(globalPath, 1024*1024)
+			ignoreErr(cgErr)
+			from := scopeStr + "/" + file
+			joined := appendInstructionSection(string(curGlobal), from, string(srcRaw))
+			// 1. Commit Global FIRST so nothing is lost on failure.
+			if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+				Kind:    catalog.RepoKnowledge{},
+				Root:    s.state.Sources.Knowledge,
+				Paths:   []string{"AGENTS.md"},
+				Message: fmt.Sprintf("Add %s to Global", from),
+			}}, func() error {
+				return safefs.WriteAtomicPath(globalPath, []byte(joined), 0o644)
+			}); cErr != nil {
+				hubapi.WriteChangeError(w, r, cErr)
+				return
+			}
+			// 2. Delete from project (commit unless CLAUDE.local.md).
+			if file == "CLAUDE.local.md" {
+				ignoreErr(os.Remove(srcPath))
+			} else {
+				if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+					Kind:    repoKind,
+					Root:    projRoot,
+					Paths:   []string{file},
+					Message: fmt.Sprintf("Move %s to Global in Mixtape", file),
+				}}, func() error {
+					return os.Remove(srcPath) // #nosec G703 -- validated file under project root
+				}); cErr != nil {
+					hubapi.WriteChangeError(w, r, cErr)
+					return
+				}
+			}
+			s.finishSave(w, r, "/instructions/global/AGENTS.md")
+			return
+		case "from-global":
+			globalRaw, rErr := safefs.ReadBoundedRegular(filepath.Join(s.state.Sources.Knowledge, "AGENTS.md"), 1024*1024)
+			if rErr != nil {
+				s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Global AGENTS.md not found.")
+				return
+			}
+			agentsPath := filepath.Join(projRoot, "AGENTS.md")
+			curAgents, caErr := safefs.ReadBoundedRegular(agentsPath, 1024*1024)
+			ignoreErr(caErr)
+			joined := appendInstructionSection(string(curAgents), "Global AGENTS.md", string(globalRaw))
+			if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+				Kind:    repoKind,
+				Root:    projRoot,
+				Paths:   []string{"AGENTS.md"},
+				Message: "Copy Global's instructions into AGENTS.md in Mixtape",
+			}}, func() error {
+				return safefs.WriteAtomicPath(agentsPath, []byte(joined), 0o644)
+			}); cErr != nil {
+				hubapi.WriteChangeError(w, r, cErr)
+				return
+			}
+			s.finishSave(w, r, fmt.Sprintf("/instructions/%s/AGENTS.md", scopeStr))
+			return
+		case "create":
+			text := form.Get("text")
+			if sErr := hubapi.NoSecret(file, text); sErr != nil {
+				s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+				return
+			}
+			dstPath := filepath.Join(projRoot, file)
+			if _, stErr := os.Lstat(dstPath); stErr == nil {
+				s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("%s already has %s.", scopeStr, file))
+				return
+			}
+			if file == "CLAUDE.local.md" {
+				if exErr := ensureGitInfoExclude(projRoot, "/CLAUDE.local.md"); exErr != nil {
+					s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, exErr.Error())
+					return
+				}
+				if wErr := safefs.WriteAtomicPath(dstPath, []byte(text), 0o644); wErr != nil {
+					s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, wErr.Error())
+					return
+				}
+				s.state.Invalidate()
+				s.state.UIEvents.Bump()
+				target := fmt.Sprintf("/instructions/%s/%s?local=1", scopeStr, file)
+				if wantsJSON(r.Header) {
+					writeJSON(w, http.StatusOK, hubapi.NewDone(target, false, nil))
+					return
+				}
+				http.Redirect(w, r, target, http.StatusSeeOther) // #nosec G710 -- internal relative route
+				return
+			}
+			if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+				Kind:    repoKind,
+				Root:    projRoot,
+				Paths:   []string{file},
+				Message: fmt.Sprintf("Create %s in Mixtape", file),
+			}}, func() error {
+				return safefs.WriteAtomicPath(dstPath, []byte(text), 0o644)
+			}); cErr != nil {
+				hubapi.WriteChangeError(w, r, cErr)
+				return
+			}
+			s.finishSave(w, r, fmt.Sprintf("/instructions/%s/%s", scopeStr, file))
+			return
+		}
+	}
 	back := form.Get("back")
 	if back == "" {
 		back = "/instructions"
@@ -274,25 +1293,34 @@ func (s *Server) handleClaudeAgentsMD(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	mode := form.Get("mode")
-	if _, err := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), "Update Claude Code AGENTS.md option", func(pl *catalog.Placements) error {
-		switch mode {
-		case "always", "alongside", "on":
-			v := catalog.ClaudeAgentsMdAlongside
-			pl.Instructions.ClaudeReadsAgentsMd = &v
-		case "off", "never":
-			v := catalog.ClaudeAgentsMdNever
-			pl.Instructions.ClaudeReadsAgentsMd = &v
+	raw := strings.TrimSpace(form.Get("value"))
+	if raw == "" {
+		raw = strings.TrimSpace(form.Get("mode"))
+	}
+	val, valid := catalog.ParseClaudeAgentsMd(raw)
+	if !valid {
+		switch raw {
+		case "always", "on":
+			val = catalog.ClaudeAgentsMdAlongside
+		case "off":
+			val = catalog.ClaudeAgentsMdNever
 		default:
-			v := catalog.ClaudeAgentsMdWhenNoClaudeMd
-			pl.Instructions.ClaudeReadsAgentsMd = &v
+			val = catalog.ClaudeAgentsMdWhenNoClaudeMd
 		}
+	}
+	msg := "Claude Code reads AGENTS.md: " + val.ID()
+	if _, err := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), msg, func(pl *catalog.Placements) error {
+		v := val
+		pl.Instructions.ClaudeReadsAgentsMd = &v
 		return nil
 	}); err != nil {
 		hubapi.WriteChangeError(w, r, err)
 		return
 	}
-	back := form.Get("back")
+	back := strings.TrimSpace(form.Get("next"))
+	if back == "" {
+		back = strings.TrimSpace(form.Get("back"))
+	}
 	if back == "" {
 		back = "/instructions"
 	}
@@ -369,10 +1397,22 @@ func (s *Server) buildDreamView() webviews.DreamView {
 			lastRun = &cp
 		}
 	}
+	dreamModeLabel := func(m dream.ScopeMode) string {
+		switch m {
+		case dream.ScopeOn:
+			return "On"
+		case dream.ScopeSuggest:
+			return "Suggest"
+		case dream.ScopeOff:
+			return "Off"
+		default:
+			return "Off"
+		}
+	}
 	summaryParts := []string{
-		fmt.Sprintf("Memory: %s", cfg.Scopes.Memory),
-		fmt.Sprintf("Instructions: %s", cfg.Scopes.Instructions),
-		fmt.Sprintf("Skills: %s", cfg.Scopes.Skills),
+		fmt.Sprintf("Memory: %s", dreamModeLabel(cfg.Scopes.Memory)),
+		fmt.Sprintf("Instructions: %s", dreamModeLabel(cfg.Scopes.Instructions)),
+		fmt.Sprintf("Skills: %s", dreamModeLabel(cfg.Scopes.Skills)),
 	}
 	return webviews.DreamView{
 		Enabled:          cfg.Enabled,
@@ -398,16 +1438,89 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	scope := r.URL.Query().Get("scope")
-	if scope == "" {
-		scope = "global"
+	hostFilter := strings.TrimSpace(r.URL.Query().Get("host"))
+	if hostFilter == "" {
+		hostFilter = "all"
+	}
+	kindFilter := strings.TrimSpace(r.URL.Query().Get("kind"))
+	if kindFilter == "" {
+		kindFilter = "all"
 	}
 	selectMode := r.URL.Query().Get("select") == "1"
 	page := s.buildPage(r.Header, "/memory", "Memory", snap, scope, true)
-	page.Totals = webviews.Plural(len(snap.Catalog.Memory), "note", "notes")
+	if fl := editFlashFromQuery(r.URL.Query()); fl != "" {
+		page.Flash = fl
+	} else if r.URL.Query().Get("sent") == "1" {
+		page.Flash = "Saved"
+	}
+	activeScope := page.Scope
 
-	rows := make([]webviews.MemoryRow, 0, len(snap.Catalog.Memory))
-	for _, n := range snap.Catalog.Memory {
+	isProject := activeScope != "global"
+	projectSlug := ""
+	if isProject {
+		projectSlug = activeScope
+	}
+
+	var (
+		allNotes []catalog.MemoryPage
+		hostSet  = map[string]struct{}{}
+		kindSet  = map[string]struct{}{}
+	)
+	if !isProject {
+		allNotes = snap.Catalog.Memory
+		for _, n := range allNotes {
+			if n.Host != "" && n.Host != "all" {
+				hostSet[n.Host] = struct{}{}
+			}
+			if lbl := n.Kind.Label(); lbl != "" {
+				kindSet[lbl] = struct{}{}
+			}
+		}
+	}
+
+	var hosts []webviews.Choice
+	if !isProject && len(hostSet) > 0 {
+		hosts = append(hosts,
+			webviews.Choice{Value: "all", Label: "All hosts", Checked: hostFilter == "all"},
+			webviews.Choice{Value: "shared", Label: "Shared", Checked: hostFilter == "shared"},
+		)
+		hostNames := make([]string, 0, len(hostSet))
+		for h := range hostSet {
+			hostNames = append(hostNames, h)
+		}
+		sort.Strings(hostNames)
+		for _, h := range hostNames {
+			hosts = append(hosts, webviews.Choice{Value: h, Label: h, Checked: hostFilter == h})
+		}
+	}
+
+	var kinds []webviews.Choice
+	if !isProject && len(kindSet) > 0 {
+		kinds = append(kinds, webviews.Choice{Value: "all", Label: "All", Checked: kindFilter == "all"})
+		kindNames := make([]string, 0, len(kindSet))
+		for k := range kindSet {
+			kindNames = append(kindNames, k)
+		}
+		sort.Strings(kindNames)
+		for _, k := range kindNames {
+			kinds = append(kinds, webviews.Choice{Value: k, Label: k, Checked: kindFilter == k})
+		}
+	}
+
+	page.Totals = webviews.Plural(len(allNotes), "note", "notes")
+	rows := make([]webviews.MemoryRow, 0, len(allNotes))
+	for _, n := range allNotes {
 		if q != "" && !strings.Contains(strings.ToLower(n.Name+" "+n.Description), strings.ToLower(q)) {
+			continue
+		}
+		if hostFilter == "shared" && n.Host != "" && n.Host != "all" {
+			continue
+		}
+		if hostFilter != "all" && hostFilter != "shared" && n.Host != hostFilter {
+			continue
+		}
+		kLbl := n.Kind.Label()
+		if kindFilter != "all" && !strings.EqualFold(kLbl, kindFilter) {
 			continue
 		}
 		href := "/memory/" + n.Name
@@ -420,6 +1533,10 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 				Label: webviews.ShortHarnessName(*n.KeptBy),
 			}
 		}
+		displayHost := ""
+		if n.Host != "" && n.Host != "all" {
+			displayHost = n.Host
+		}
 		rows = append(rows, webviews.MemoryRow{
 			Name:        n.Name,
 			File:        n.File,
@@ -427,11 +1544,58 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 			Description: n.Description,
 			Source:      srcMark,
 			Risk:        risk,
-			Host:        n.Host,
-			Kind:        n.Kind.Label(),
+			Host:        displayHost,
+			Kind:        kLbl,
 		})
 	}
 
+	var outGroups []webviews.OutsideNoteGroup
+	importableNotes := 0
+	for _, pn := range snap.Outside.ProjectNotes {
+		if pn.Kept {
+			continue
+		}
+		if projectSlug != "" && pn.Project != projectSlug {
+			continue
+		}
+		var nRows []webviews.OutsideNoteRow
+		for _, fName := range pn.Files {
+			srcPath := filepath.Join(pn.Dir, fName)
+			dstPath := filepath.Join(s.state.Sources.Knowledge, "memory", "projects", pn.Project, fName)
+			noteKey := pn.Project + ":" + fName
+			state := "new"
+			lbl := ""
+			if dstRaw, dErr := safefs.ReadBoundedRegular(dstPath, 1024*1024); dErr == nil {
+				srcRaw, sErr := safefs.ReadBoundedRegular(srcPath, 1024*1024)
+				ignoreErr(sErr)
+				if string(srcRaw) == string(dstRaw) {
+					state = "same"
+					lbl = "Same"
+				} else {
+					state = "differs"
+					lbl = "Differs"
+					importableNotes++
+				}
+			} else {
+				importableNotes++
+			}
+			nRows = append(nRows, webviews.OutsideNoteRow{
+				File:  fName,
+				State: state,
+				Label: lbl,
+				Key:   noteKey,
+			})
+		}
+		if len(nRows) > 0 {
+			outGroups = append(outGroups, webviews.OutsideNoteGroup{
+				Project: pn.Project,
+				Folder:  s.shortenHome(pn.Dir),
+				Rows:    nRows,
+			})
+		}
+	}
+
+	isFiltered := q != "" || hostFilter != "all" || kindFilter != "all"
 	s.renderPage(w, "memory.html", webviews.MemoryPage{
 		Page: page,
 		V: webviews.MemoryList{
@@ -439,14 +1603,19 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 			Select:     selectMode,
 			SelectHref: "/memory?select=1",
 			Back:       "/memory",
-			Total:      len(snap.Catalog.Memory),
+			Project:    projectSlug,
+			Total:      len(allNotes),
+			Hosts:      hosts,
+			Kinds:      kinds,
 			Rows:       rows,
-			IsFiltered: q != "",
+			IsFiltered: isFiltered,
 		},
 		Dream: s.buildDreamView(),
 		From:  s.proposalsSectionFor(r.Header, "memory", "/memory"),
 		Outside: webviews.OutsideMemoryView{
-			Importable: len(snap.Outside.ProjectNotes) + len(snap.Outside.StrayNotes),
+			Project:    projectSlug,
+			Importable: importableNotes,
+			Groups:     outGroups,
 		},
 	})
 }
@@ -458,14 +1627,27 @@ func (s *Server) handleMemoryDetail(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
+	scopeParam := strings.TrimSpace(r.URL.Query().Get("scope"))
 	var note *catalog.MemoryPage
 	memSet := make(map[string]struct{}, len(snap.Catalog.Memory))
+	var backlinks []string
 	for i := range snap.Catalog.Memory {
-		memSet[snap.Catalog.Memory[i].Name] = struct{}{}
-		if snap.Catalog.Memory[i].Name == name {
-			note = &snap.Catalog.Memory[i]
+		m := &snap.Catalog.Memory[i]
+		memSet[m.Name] = struct{}{}
+		if m.Name == name {
+			if note == nil || (scopeParam != "" && !m.Scope.IsGlobal() && m.Scope.Project.String() == scopeParam) {
+				note = m
+			}
+		} else {
+			for _, l := range m.Links {
+				if l == name {
+					backlinks = append(backlinks, m.Name)
+					break
+				}
+			}
 		}
 	}
+	sort.Strings(backlinks)
 	if note == nil {
 		s.handleNotFound(w, r)
 		return
@@ -474,8 +1656,27 @@ func (s *Server) handleMemoryDetail(w http.ResponseWriter, r *http.Request) {
 	page := s.buildPage(r.Header, "/memory", name, snap, "global", false)
 	page.BackHref = "/memory"
 	page.IsDetail = true
-	if page.SignedIn {
+	page.Flash = editFlashFromQuery(r.URL.Query())
+	isOutsideNote := note.KeptBy != nil
+	if page.SignedIn && !isOutsideNote {
 		page.EditHref = href + "/edit"
+	}
+	var importAction *webviews.MemoryImport
+	var srcMark *webviews.AgentMark
+	if isOutsideNote {
+		sc := scopeParam
+		if sc == "" && !note.Scope.IsGlobal() {
+			sc = note.Scope.Project.String()
+		}
+		importAction = &webviews.MemoryImport{
+			Key:        note.File,
+			Scope:      sc,
+			SigninHref: webauth.SignInHref(r.URL.RequestURI()),
+		}
+		srcMark = &webviews.AgentMark{
+			Icon:  webviews.AgentMarkSVG(*note.KeptBy),
+			Label: webviews.ShortHarnessName(*note.KeptBy),
+		}
 	}
 	raw := string(note.Body.Raw())
 	ackKey := "memory:" + name
@@ -495,23 +1696,50 @@ func (s *Server) handleMemoryDetail(w http.ResponseWriter, r *http.Request) {
 			BodyHTML:    webviews.RenderMarkdown(raw, memSet),
 			RawMarkdown: raw,
 			Risk:        risk,
+			Source:      srcMark,
 			Kind:        note.Kind.Label(),
 			Host:        note.Host,
-			Path:        note.Path,
-			CanDelete:   true,
+			Path:        s.shortenHome(note.Path),
+			Import:      importAction,
+			CanDelete:   !isOutsideNote,
 			Links:       links,
+			Backlinks:   backlinks,
 		},
 	})
 }
 
-func (s *Server) handleEditMemoryPage(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") {
-		s.handleNotFound(w, r)
-		return
+func (s *Server) resolveMemoryRelPath(name string) (string, string, bool) {
+	if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") || name == "" {
+		return "", "", false
+	}
+	if cat, err := s.state.Catalog(); err == nil && cat != nil {
+		for _, n := range cat.Memory {
+			if n.Name == name && n.File != "" {
+				rel := filepath.ToSlash(filepath.Clean(n.File))
+				if !strings.HasPrefix(rel, "..") && !strings.HasPrefix(rel, "/") {
+					return rel, filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel)), true
+				}
+			}
+		}
 	}
 	rel := "memory/" + name + ".md"
 	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
+	if _, err := os.Stat(full); err == nil { // #nosec G703 -- name validated under Knowledge/memory
+		return rel, full, true
+	}
+	return "", "", false
+}
+
+func (s *Server) handleEditMemoryPage(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireOwnerPage(w, r); !ok {
+		return
+	}
+	name := r.PathValue("name")
+	rel, full, ok := s.resolveMemoryRelPath(name)
+	if !ok {
+		s.handleNotFound(w, r)
+		return
+	}
 	raw, err := safefs.ReadBoundedRegular(full, 1024*1024)
 	if err != nil {
 		s.handleNotFound(w, r)
@@ -523,46 +1751,76 @@ func (s *Server) handleEditMemoryPage(w http.ResponseWriter, r *http.Request) {
 	href := "/memory/" + name
 	page := s.buildFramePage(r.Header, "/memory", "Edit "+name, frame)
 	page.BackHref = href
+	syncOn := page.Sync != nil && page.Sync.On()
 	s.renderPage(w, "edit.html", webviews.EditPage{
 		Page:       page,
-		Shown:      rel,
+		Shown:      s.shortenHome(full),
 		Base:       base,
 		Back:       href,
 		Text:       string(raw),
-		SendOnSave: page.Sync != nil && page.Sync.On(),
+		Note:       s.editorNoteForRepo(catalog.RepoKnowledge{}, syncOn),
+		SendOnSave: syncOn,
 		Preview:    true,
 	})
 }
 
 func (s *Server) handleSaveMemoryPage(w http.ResponseWriter, r *http.Request) {
-	form, _, ok := s.requireOwnerForm(w, r)
+	form, _, ok := s.requireOwnerEditForm(w, r)
 	if !ok {
 		return
 	}
 	name := r.PathValue("name")
-	if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid memory note name.")
+	rel, full, okRel := s.resolveMemoryRelPath(name)
+	if !okRel {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Memory note not found.")
 		return
 	}
 	text := form.Get("text")
+	base := form.Get("base")
+	href := "/memory/" + name
+	if curRaw, rErr := safefs.ReadBoundedRegular(full, 1024*1024); rErr == nil {
+		curHash, _, hErr := hubapi.FileSHA256Hash(s.state.Sources.Knowledge, rel)
+		ignoreErr(hErr)
+		if base != "" && curHash != "" && base != curHash {
+			frame := s.frameOrEmpty()
+			page := s.buildFramePage(r.Header, "/memory", "Edit "+name, frame)
+			page.BackHref = href
+			syncOn := page.Sync != nil && page.Sync.On()
+			s.renderPageStatus(w, http.StatusConflict, "edit.html", webviews.EditPage{
+				Page:       page,
+				Shown:      s.shortenHome(full),
+				Base:       curHash,
+				Back:       href,
+				Text:       text,
+				Error:      "The file changed since you opened it. Your text is below; copy what you need and reload. Nothing changed.",
+				Note:       s.editorNoteForRepo(catalog.RepoKnowledge{}, syncOn),
+				SendOnSave: syncOn,
+				Preview:    true,
+			})
+			return
+		}
+		if text == string(curRaw) {
+			s.finishEditSave(w, r, href, "", catalog.RepoKnowledge{})
+			return
+		}
+	}
 	if sErr := hubapi.NoSecret(name+".md", text); sErr != nil {
 		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, sErr.Error())
 		return
 	}
-	rel := "memory/" + name + ".md"
-	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+	outcome, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
 		Kind:    catalog.RepoKnowledge{},
 		Root:    s.state.Sources.Knowledge,
 		Paths:   []string{rel},
-		Message: "Edit memory note " + name,
+		Message: "Edit memory " + name + " in Mixtape",
 	}}, func() error {
 		return safefs.WriteAtomicPath(full, []byte(text), 0o644)
-	}); cErr != nil {
+	})
+	if cErr != nil {
 		hubapi.WriteChangeError(w, r, cErr)
 		return
 	}
-	s.finishSave(w, r, "/memory/"+name)
+	s.finishEditSave(w, r, href, outcome.SHA, catalog.RepoKnowledge{})
 }
 
 func (s *Server) handleMemoryDuplicate(w http.ResponseWriter, r *http.Request) {
@@ -571,26 +1829,53 @@ func (s *Server) handleMemoryDuplicate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid memory note name.")
+	rel, src, okRel := s.resolveMemoryRelPath(name)
+	if !okRel {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Memory note not found.")
 		return
 	}
-	src := filepath.Join(s.state.Sources.Knowledge, "memory", name+".md")
 	raw, err := safefs.ReadBoundedRegular(src, 1024*1024)
 	if err != nil {
 		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Memory note not found.")
 		return
 	}
-	dstName := name + "-copy"
-	rel := "memory/" + dstName + ".md"
-	dst := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
+	dstName := strings.TrimSpace(form.Get("new_name"))
+	if dstName == "" {
+		dstName = name + "-copy"
+	}
+	if _, sErr := kernel.NewSlug(dstName); sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Memory note name must be a lowercase slug.")
+		return
+	}
+	dstDir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rel)))
+	dstRel := dstDir + "/" + dstName + ".md"
+	dst := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(dstRel))
+	if _, statErr := os.Stat(dst); statErr == nil { // #nosec G703 -- dstName validated as slug under Knowledge/memory
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "A memory note with that name already exists.")
+		return
+	}
+	body := string(raw)
+	if strings.HasPrefix(body, "---\n") {
+		if endIdx := strings.Index(body[4:], "\n---"); endIdx >= 0 {
+			fm := body[4 : 4+endIdx]
+			rest := body[4+endIdx:]
+			lines := strings.Split(fm, "\n")
+			for i, l := range lines {
+				if strings.HasPrefix(strings.TrimSpace(l), "name:") {
+					lines[i] = "name: " + dstName
+					break
+				}
+			}
+			body = "---\n" + strings.Join(lines, "\n") + rest
+		}
+	}
 	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
 		Kind:    catalog.RepoKnowledge{},
 		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{rel},
-		Message: "Duplicate memory note " + name,
+		Paths:   []string{dstRel},
+		Message: fmt.Sprintf("Duplicate memory %s as %s in Mixtape", name, dstName),
 	}}, func() error {
-		return safefs.WriteAtomicPath(dst, raw, 0o644)
+		return safefs.WriteAtomicPath(dst, []byte(body), 0o644)
 	}); cErr != nil {
 		hubapi.WriteChangeError(w, r, cErr)
 		return
@@ -604,19 +1889,18 @@ func (s *Server) handleMemoryDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid memory note name.")
+	rel, full, okRel := s.resolveMemoryRelPath(name)
+	if !okRel {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Memory note not found.")
 		return
 	}
-	rel := "memory/" + name + ".md"
-	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
 	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
 		Kind:    catalog.RepoKnowledge{},
 		Root:    s.state.Sources.Knowledge,
 		Paths:   []string{rel},
-		Message: "Delete memory note " + name,
+		Message: "Delete memory " + name + " in Mixtape",
 	}}, func() error {
-		return os.Remove(full) // #nosec G703 -- name validated against path separators and '..' under Knowledge/memory
+		return os.Remove(full) // #nosec G703 -- rel validated under Knowledge
 	}); cErr != nil {
 		hubapi.WriteChangeError(w, r, cErr)
 		return
@@ -625,18 +1909,66 @@ func (s *Server) handleMemoryDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMemoryConfirm(w http.ResponseWriter, r *http.Request) {
-	frame := s.frameOrEmpty()
-	page := s.buildFramePage(r.Header, "/memory", "Confirm memory delete", frame)
-	page.BackHref = "/memory"
+	if _, ok := s.requireOwnerPage(w, r); !ok {
+		return
+	}
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
+		return
+	}
+	back := r.URL.Query().Get("back")
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = "/memory"
+	}
+	files := r.URL.Query()["f"]
+	if len(files) == 0 {
+		for _, n := range r.URL.Query()["note"] {
+			if n != "" {
+				files = append(files, "memory/"+n+".md")
+			}
+		}
+	}
+	noteNameByFile := make(map[string]string, len(snap.Catalog.Memory))
+	for _, n := range snap.Catalog.Memory {
+		if n.File != "" {
+			noteNameByFile[filepath.ToSlash(filepath.Clean(n.File))] = n.Name
+		}
+	}
 	var targets []webviews.MemoryConfirmTarget
-	for _, n := range r.URL.Query()["note"] {
-		targets = append(targets, webviews.MemoryConfirmTarget{Name: n, File: n + ".md"})
+	seen := make(map[string]struct{})
+	for _, rawF := range files {
+		rel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rawF)))
+		if rel == "" || strings.HasPrefix(rel, "..") || strings.HasPrefix(rel, "/") || !strings.HasPrefix(rel, "memory/") {
+			continue
+		}
+		if _, dup := seen[rel]; dup {
+			continue
+		}
+		seen[rel] = struct{}{}
+		full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
+		if _, statErr := os.Stat(full); statErr != nil { // #nosec G703 -- rel validated under Knowledge/memory
+			continue
+		}
+		name := noteNameByFile[rel]
+		if name == "" {
+			name = strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
+		}
+		targets = append(targets, webviews.MemoryConfirmTarget{Name: name, File: rel})
+	}
+	countLabel := webviews.Plural(len(targets), "note", "notes")
+	page := s.buildPage(r.Header, "/memory", "Delete "+countLabel+"?", snap, "global", false)
+	page.BackHref = back
+	errMsg := ""
+	if len(targets) == 0 {
+		errMsg = "No memory notes chosen."
 	}
 	s.renderPage(w, "memory_confirm.html", webviews.MemoryConfirmPage{
 		Page:    page,
-		Back:    "/memory",
+		Back:    back,
 		Targets: targets,
-		Button:  "Delete notes",
+		Button:  "Delete " + countLabel,
+		Error:   errMsg,
 	})
 }
 
@@ -645,25 +1977,82 @@ func (s *Server) handleMemoryBulk(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	for _, name := range form["note"] {
-		if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") || name == "" {
-			continue
-		}
-		rel := "memory/" + name + ".md"
-		full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
-		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-			Kind:    catalog.RepoKnowledge{},
-			Root:    s.state.Sources.Knowledge,
-			Paths:   []string{rel},
-			Message: "Delete memory note " + name,
-		}}, func() error {
-			return os.Remove(full) // #nosec G703 -- name validated against path separators and '..' under Knowledge/memory
-		}); cErr != nil {
-			hubapi.WriteChangeError(w, r, cErr)
-			return
+	back := form.Get("back")
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = "/memory"
+	}
+	files := form["f"]
+	if len(files) == 0 {
+		for _, n := range form["note"] {
+			if n != "" {
+				files = append(files, "memory/"+n+".md")
+			}
 		}
 	}
-	s.finishSave(w, r, "/memory")
+	var rels []string
+	var fulls []string
+	var names []string
+	seen := make(map[string]struct{})
+	for _, rawF := range files {
+		rel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rawF)))
+		if rel == "" || strings.HasPrefix(rel, "..") || strings.HasPrefix(rel, "/") || !strings.HasPrefix(rel, "memory/") {
+			continue
+		}
+		if _, dup := seen[rel]; dup {
+			continue
+		}
+		full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
+		if _, statErr := os.Stat(full); statErr != nil { // #nosec G703 -- rel validated under Knowledge/memory
+			continue
+		}
+		seen[rel] = struct{}{}
+		rels = append(rels, rel)
+		fulls = append(fulls, full)
+		names = append(names, strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel)))
+	}
+	if len(rels) == 0 {
+		if wantsJSON(r.Header) {
+			writeJSONError(w, http.StatusBadRequest, "Choose at least one note first.")
+			return
+		}
+		http.Redirect(w, r, back, http.StatusSeeOther) // #nosec G710 -- safeBackPath enforces relative internal path
+		return
+	}
+	if form.Get("confirmed") != "1" {
+		q := url.Values{}
+		for _, rel := range rels {
+			q.Add("f", rel)
+		}
+		q.Set("back", back)
+		confirmURL := "/memory/confirm?" + q.Encode()
+		if wantsJSON(r.Header) {
+			writeJSON(w, http.StatusOK, hubapi.NewDone(confirmURL, false, nil))
+			return
+		}
+		http.Redirect(w, r, confirmURL, http.StatusSeeOther) // #nosec G710 -- internal relative route with url.Values encoding
+		return
+	}
+	msg := fmt.Sprintf("Delete %d memory notes in Mixtape", len(rels))
+	if len(rels) == 1 && len(names) == 1 {
+		msg = "Delete memory " + names[0] + " in Mixtape"
+	}
+	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.state.Sources.Knowledge,
+		Paths:   rels,
+		Message: msg,
+	}}, func() error {
+		for _, full := range fulls {
+			if err := os.Remove(full); err != nil && !os.IsNotExist(err) { // #nosec G703 -- rel validated under Knowledge/memory
+				return err
+			}
+		}
+		return nil
+	}); cErr != nil {
+		hubapi.WriteChangeError(w, r, cErr)
+		return
+	}
+	s.finishSave(w, r, back)
 }
 
 func (s *Server) handleSaveDreamMemory(w http.ResponseWriter, r *http.Request) {
@@ -744,7 +2133,82 @@ func (s *Server) saveDreamForm(w http.ResponseWriter, r *http.Request, defaultNe
 }
 
 func (s *Server) handleImportNote(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireOwnerForm(w, r); !ok {
+	form, _, ok := s.requireOwnerForm(w, r)
+	if !ok {
+		return
+	}
+	key := strings.TrimSpace(form.Get("key"))
+	proj, fName, has := strings.Cut(key, ":")
+	if !has || proj == "" || fName == "" || strings.Contains(fName, "/") || strings.Contains(fName, "..") {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid note key.")
+		return
+	}
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	var srcPath string
+	ownIndex := false
+	for _, pn := range snap.Outside.ProjectNotes {
+		if pn.Project == proj && slices.Contains(pn.Files, fName) {
+			srcPath = filepath.Join(pn.Dir, fName)
+			ownIndex = slices.Contains(pn.Files, "index.md")
+			break
+		}
+	}
+	if srcPath == "" {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Outside note not found.")
+		return
+	}
+	raw, rErr := safefs.ReadBoundedRegular(srcPath, 1024*1024)
+	if rErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Could not read note.")
+		return
+	}
+	if sErr := hubapi.NoSecret(fName, string(raw)); sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+		return
+	}
+	dstRel := fmt.Sprintf("memory/projects/%s/%s", proj, fName)
+	dstFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(dstRel))
+	paths := []string{dstRel}
+	var indexRel string
+	var indexData []byte
+	if !ownIndex {
+		idxRel := fmt.Sprintf("memory/projects/%s/%s", proj, "index.md")
+		idxFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(idxRel))
+		var existing *string
+		if cur, cErr := safefs.ReadBoundedRegular(idxFull, 1024*1024); cErr == nil {
+			sCur := string(cur)
+			existing = &sCur
+		}
+		updated := store.NotesIndex(existing, proj, s.state.HubName, []string{fName})
+		if existing == nil || *existing != updated {
+			indexRel = idxRel
+			indexData = []byte(updated)
+			paths = append(paths, idxRel)
+		}
+	}
+	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.state.Sources.Knowledge,
+		Paths:   paths,
+		Message: fmt.Sprintf("Bring %s's note %s into Mixtape", proj, fName),
+	}}, func() error {
+		if mkErr := os.MkdirAll(filepath.Dir(dstFull), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree memory dir
+			return mkErr
+		}
+		if wErr := safefs.WriteAtomicPath(dstFull, raw, 0o644); wErr != nil {
+			return wErr
+		}
+		if indexRel != "" {
+			idxFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(indexRel))
+			return safefs.WriteAtomicPath(idxFull, indexData, 0o644)
+		}
+		return nil
+	}); cErr != nil {
+		hubapi.WriteChangeError(w, r, cErr)
 		return
 	}
 	s.finishSave(w, r, "/memory")
@@ -755,7 +2219,86 @@ func (s *Server) handleImportStrayNote(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleImportAllNotes(w http.ResponseWriter, r *http.Request) {
-	s.handleImportNote(w, r)
+	form, _, ok := s.requireOwnerForm(w, r)
+	if !ok {
+		return
+	}
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	type noteWrite struct {
+		rel  string
+		data []byte
+	}
+	var batch []noteWrite
+	var paths []string
+	for _, pn := range snap.Outside.ProjectNotes {
+		if pn.Kept {
+			continue
+		}
+		ownIndex := slices.Contains(pn.Files, "index.md")
+		var importedForProj []string
+		for _, fName := range pn.Files {
+			if strings.Contains(fName, "/") || strings.Contains(fName, "..") {
+				continue
+			}
+			srcPath := filepath.Join(pn.Dir, fName)
+			raw, rErr := safefs.ReadBoundedRegular(srcPath, 1024*1024)
+			if rErr != nil {
+				continue
+			}
+			if hubapi.NoSecret(fName, string(raw)) != nil {
+				continue
+			}
+			dstRel := fmt.Sprintf("memory/projects/%s/%s", pn.Project, fName)
+			dstFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(dstRel))
+			if cur, cErr := safefs.ReadBoundedRegular(dstFull, 1024*1024); cErr == nil && string(cur) == string(raw) {
+				continue
+			}
+			batch = append(batch, noteWrite{rel: dstRel, data: raw})
+			paths = append(paths, dstRel)
+			importedForProj = append(importedForProj, fName)
+		}
+		if len(importedForProj) > 0 && !ownIndex {
+			idxRel := fmt.Sprintf("memory/projects/%s/%s", pn.Project, "index.md")
+			idxFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(idxRel))
+			var existing *string
+			if cur, cErr := safefs.ReadBoundedRegular(idxFull, 1024*1024); cErr == nil {
+				sCur := string(cur)
+				existing = &sCur
+			}
+			updated := store.NotesIndex(existing, pn.Project, s.state.HubName, importedForProj)
+			if existing == nil || *existing != updated {
+				batch = append(batch, noteWrite{rel: idxRel, data: []byte(updated)})
+				paths = append(paths, idxRel)
+			}
+		}
+	}
+	if len(batch) > 0 {
+		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+			Kind:    catalog.RepoKnowledge{},
+			Root:    s.state.Sources.Knowledge,
+			Paths:   paths,
+			Message: "Import project memory notes into Mixtape",
+		}}, func() error {
+			for _, nw := range batch {
+				dstFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(nw.rel))
+				if mkErr := os.MkdirAll(filepath.Dir(dstFull), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree memory dir
+					return mkErr
+				}
+				if wErr := safefs.WriteAtomicPath(dstFull, nw.data, 0o644); wErr != nil {
+					return wErr
+				}
+			}
+			return nil
+		}); cErr != nil {
+			hubapi.WriteChangeError(w, r, cErr)
+			return
+		}
+	}
+	s.finishSave(w, r, "/memory")
 }
 
 // ---------------------------------------------------------------- Proposals

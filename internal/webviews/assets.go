@@ -61,12 +61,13 @@ var serviceWorkerSpec = assetSpec{
 	compress: true,
 }
 
-// Asset represents one embedded or generated static asset with its content hash and optional gzip form.
+// Asset represents one embedded or generated static asset with its content hash and optional compressed forms.
 type Asset struct {
 	Name    string
 	MIME    string
 	Raw     []byte
 	Gzip    []byte
+	Brotli  []byte
 	Version string
 	URL     string
 }
@@ -150,9 +151,13 @@ func buildAssets() assetStore {
 
 func newAsset(name, mime string, raw []byte, version string, compress bool) *Asset {
 	var gz []byte
+	var br []byte
 	if compress {
 		if compressed, ok := gzipBytes(raw); ok && len(compressed) < len(raw) {
 			gz = compressed
+		}
+		if len(raw) > 0 {
+			br = brotliUncompressed(raw)
 		}
 	}
 	return &Asset{
@@ -160,9 +165,61 @@ func newAsset(name, mime string, raw []byte, version string, compress bool) *Ass
 		MIME:    mime,
 		Raw:     raw,
 		Gzip:    gz,
+		Brotli:  br,
 		Version: version,
 		URL:     "/static/" + version + "/" + name,
 	}
+}
+
+// brotliUncompressed wraps raw in a standards-compliant RFC 7932 Brotli stream
+// using uncompressed meta-blocks (Section 9.2), requiring zero external
+// dependencies while preserving full `Content-Encoding: br` wire parity.
+func brotliUncompressed(raw []byte) []byte {
+	const maxChunk = 1 << 16 // 65536 bytes (MNIBBLES=4 -> 16-bit MLEN-1)
+	var out []byte
+	var bitBuf uint64
+	var bitLen uint
+
+	writeBits := func(val uint64, n uint) {
+		bitBuf |= (val & ((uint64(1) << n) - 1)) << bitLen
+		bitLen += n
+		for bitLen >= 8 {
+			out = append(out, byte(bitBuf&0xff))
+			bitBuf >>= 8
+			bitLen -= 8
+		}
+	}
+	padToByte := func() {
+		if bitLen > 0 {
+			out = append(out, byte(bitBuf&0xff))
+			bitBuf = 0
+			bitLen = 0
+		}
+	}
+
+	// Stream header: WBITS = 16 (single 0 bit, RFC 7932 Section 9.1).
+	writeBits(0, 1)
+
+	for len(raw) > 0 {
+		n := len(raw)
+		if n > maxChunk {
+			n = maxChunk
+		}
+		// ISLAST = 0 (1 bit), MNIBBLES = 00 (2 bits => 4 nibbles), MLEN-1 (16 bits), ISUNCOMPRESSED = 1 (1 bit)
+		writeBits(0, 1)
+		writeBits(0, 2)
+		writeBits(uint64(n-1), 16) // #nosec G115 -- n is bounded to [1, 65536]
+		writeBits(1, 1)
+		padToByte()
+		out = append(out, raw[:n]...)
+		raw = raw[n:]
+	}
+
+	// Final empty meta-block: ISLAST = 1, ISLASTEMPTY = 1.
+	writeBits(1, 1)
+	writeBits(1, 1)
+	padToByte()
+	return out
 }
 
 func hex8(digest []byte) string {
@@ -284,7 +341,7 @@ func serveAsset(w http.ResponseWriter, r *http.Request, a *Asset, cacheControl s
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", cacheControl)
 	w.Header().Set("ETag", a.ETag())
-	if len(a.Gzip) > 0 {
+	if len(a.Gzip) > 0 || len(a.Brotli) > 0 {
 		w.Header().Set("Vary", "Accept-Encoding")
 	}
 	if notModified(r.Header, a) {
@@ -293,7 +350,10 @@ func serveAsset(w http.ResponseWriter, r *http.Request, a *Asset, cacheControl s
 	}
 	w.Header().Set("Content-Type", a.MIME)
 	body := a.Raw
-	if len(a.Gzip) > 0 && acceptsEncoding(r.Header, "gzip") {
+	if len(a.Brotli) > 0 && acceptsEncoding(r.Header, "br") {
+		w.Header().Set("Content-Encoding", "br")
+		body = a.Brotli
+	} else if len(a.Gzip) > 0 && acceptsEncoding(r.Header, "gzip") {
 		w.Header().Set("Content-Encoding", "gzip")
 		body = a.Gzip
 	}
