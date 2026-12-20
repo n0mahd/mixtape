@@ -208,6 +208,10 @@ func (s *Server) frame(section, title, machine, hub, notice, back string) Frame 
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, data any) {
+	s.renderStatus(w, http.StatusOK, name, data)
+}
+
+func (s *Server) renderStatus(w http.ResponseWriter, status int, name string, data any) {
 	t, ok := s.templates[name]
 	if !ok {
 		http.Error(w, "Something went wrong.", http.StatusInternalServerError)
@@ -219,14 +223,14 @@ func (s *Server) render(w http.ResponseWriter, name string, data any) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
 	if _, err := w.Write(buf.Bytes()); err != nil {
 		_ = err
 	}
 }
 
 func (s *Server) renderMessage(w http.ResponseWriter, status int, title, message string) {
-	w.WriteHeader(status)
-	s.render(w, "message.html", struct {
+	s.renderStatus(w, status, "message.html", struct {
 		Page    Frame
 		Message string
 	}{
@@ -517,6 +521,7 @@ func Run(ctx context.Context, backend Backend, mode OpenMode, runtimeDir string,
 		return fmt.Errorf("can't prepare %s: %w", uiDir, err)
 	}
 	lockPath := filepath.Join(uiDir, "lock")
+	addrPath := filepath.Join(uiDir, "address")
 	openerPath := filepath.Join(uiDir, "mixtape-open.html")
 	if runtime.GOOS != "darwin" && runtimeDir != "" && filepath.IsAbs(runtimeDir) {
 		openerPath = filepath.Join(runtimeDir, "mixtape-open.html")
@@ -536,7 +541,7 @@ func Run(ctx context.Context, backend Backend, mode OpenMode, runtimeDir string,
 		return fmt.Errorf("can't lock %s: %w", lockPath, err)
 	}
 	if !acquired {
-		addr, rErr := waitForHolderAddress(lockPath)
+		addr, rErr := waitForHolderAddress(addrPath)
 		if rErr != nil {
 			return rErr
 		}
@@ -575,13 +580,16 @@ func Run(ctx context.Context, backend Backend, mode OpenMode, runtimeDir string,
 	}
 
 	addr := gate.Address()
-	if wErr := safefs.WriteAtomicPath(lockPath, []byte(addr+"\n"), 0o600); wErr != nil {
+	if wErr := safefs.WriteAtomicPath(addrPath, []byte(addr+"\n"), 0o600); wErr != nil {
 		if closeErr := ln.Close(); closeErr != nil {
 			_ = closeErr
 		}
 		return wErr
 	}
 	if wErr := writeOpenerHTML(openerPath, addr); wErr != nil {
+		if rmErr := os.Remove(addrPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			_ = rmErr
+		}
 		if closeErr := ln.Close(); closeErr != nil {
 			_ = closeErr
 		}
@@ -591,8 +599,8 @@ func Run(ctx context.Context, backend Backend, mode OpenMode, runtimeDir string,
 		if rmErr := os.Remove(openerPath); rmErr != nil && !os.IsNotExist(rmErr) {
 			_ = rmErr
 		}
-		if truncErr := safefs.WriteAtomicPath(lockPath, nil, 0o600); truncErr != nil {
-			_ = truncErr
+		if rmErr := os.Remove(addrPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			_ = rmErr
 		}
 	}()
 
@@ -642,9 +650,9 @@ func Run(ctx context.Context, backend Backend, mode OpenMode, runtimeDir string,
 	}
 }
 
-func waitForHolderAddress(lockPath string) (string, error) {
+func waitForHolderAddress(addrPath string) (string, error) {
 	for range 30 {
-		raw, err := safefs.ReadBoundedRegular(lockPath, 1024)
+		raw, err := safefs.ReadBoundedRegular(addrPath, 1024)
 		if err == nil {
 			addr := strings.TrimSpace(string(raw))
 			if WellFormedLocalAddress(addr) {
@@ -657,6 +665,9 @@ func waitForHolderAddress(lockPath string) (string, error) {
 }
 
 func writeOpenerHTML(path, address string) error {
+	if !WellFormedLocalAddress(address) {
+		return errors.New("refusing to write opener for malformed local address")
+	}
 	page := fmt.Sprintf("<!doctype html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">"+
 		"<meta http-equiv=\"refresh\" content=\"0;url=%s\"><title>Mixtape</title><p>Opening Mixtape…</p>\n", address)
 	return safefs.WriteAtomicPath(path, []byte(page), 0o600)

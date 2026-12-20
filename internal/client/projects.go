@@ -2,7 +2,6 @@ package client
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -67,7 +66,7 @@ func SaveProjectSkill(paths Paths, cfg Config, projectName, skillName, newConten
 	}
 	sha, cErr := repo.CommitFile(relPath, git.WithMixtapeTrailer(fmt.Sprintf("Update skill %s", skillName)), "")
 	if cErr != nil {
-		if restoreErr := os.WriteFile(full, []byte(current), 0o644); restoreErr != nil { //nolint:gosec // rollback
+		if restoreErr := safefs.WriteAtomicPath(full, []byte(current), 0o644); restoreErr != nil {
 			_ = restoreErr
 		}
 		return SaveProjectSkillResult{}, cErr

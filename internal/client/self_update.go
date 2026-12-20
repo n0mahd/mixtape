@@ -284,6 +284,9 @@ func ApplySelfUpdate(ctx context.Context, req UpdateRequest, source BuildSource,
 		}
 	}
 
+	if symErr := safefs.CheckNoSymlinksAlong(layout.VersionsDir()); symErr != nil {
+		return updateFault(fmt.Sprintf("refusing symlinked versions dir %s: %v", layout.VersionsDir(), symErr))
+	}
 	if mkErr := os.MkdirAll(layout.VersionsDir(), 0o755); mkErr != nil { //nolint:gosec // standard lib dir
 		return updateFault(fmt.Sprintf("couldn't prepare %s: %v", layout.Lib, mkErr))
 	}
@@ -375,6 +378,9 @@ func swapSelfUpdate(ctx context.Context, req UpdateRequest, source BuildSource, 
 }
 
 func installVerifiedBuild(ctx context.Context, layout UpdateLayout, source BuildSource, target, expectedSHA string) (binPath, mismatchSHA string, err error) {
+	if symErr := safefs.CheckNoSymlinksAlong(layout.VersionsDir()); symErr != nil {
+		return "", "", symErr
+	}
 	pref := shortHex(expectedSHA, 16)
 	binPath = layout.BinaryPath(pref)
 	if buildComplete(layout, expectedSHA) {
@@ -444,16 +450,43 @@ func placeCheckedBuild(layout UpdateLayout, tmpFile, dir, sha string) error {
 	return safefs.WriteAtomicPath(filepath.Join(dir, installCompleteTag), []byte(sha+"\n"), 0o644)
 }
 
+func checkRegularNonSymlink(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	return nil
+}
+
 func buildComplete(layout UpdateLayout, sha string) bool {
-	dir := filepath.Join(layout.VersionsDir(), shortHex(sha, 16))
-	if _, err := os.Stat(filepath.Join(dir, installCompleteTag)); err != nil {
+	if err := safefs.CheckNoSymlinksAlong(layout.VersionsDir()); err != nil {
 		return false
 	}
-	got, err := sha256File(filepath.Join(dir, "mxtp"))
+	dir := filepath.Join(layout.VersionsDir(), shortHex(sha, 16))
+	if err := safefs.CheckNoSymlinksAlong(dir); err != nil {
+		return false
+	}
+	if err := checkRegularNonSymlink(filepath.Join(dir, installCompleteTag)); err != nil {
+		return false
+	}
+	bin := filepath.Join(dir, "mxtp")
+	if err := checkRegularNonSymlink(bin); err != nil {
+		return false
+	}
+	got, err := sha256File(bin)
 	return err == nil && got == sha
 }
 
 func probeBinary(ctx context.Context, bin string) error {
+	if err := safefs.CheckNoSymlinksAlong(bin); err != nil {
+		return err
+	}
+	if err := checkRegularNonSymlink(bin); err != nil {
+		return err
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, bin, "--version") //nolint:gosec // SHA-256 verified binary

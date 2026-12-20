@@ -195,7 +195,7 @@ func ServeDaemon(ctx context.Context, listener net.Listener, timing DaemonTiming
 				if closeErr := conn.Close(); closeErr != nil {
 					_ = closeErr
 				}
-				if ok && peerUID != myUID {
+				if !ok || peerUID != myUID {
 					continue
 				}
 				select {
@@ -372,6 +372,8 @@ func RunDaemon(ctx context.Context, paths Paths, out, errOut writerPair) (int, e
 
 func runCookieSyncLoop(ctx context.Context, paths Paths) {
 	transport := NewCookieTransport()
+	engine := cookies.NewEngine(cookies.CurrentOS())
+	defer engine.Zero()
 	ticker := time.NewTicker(cookies.TickInterval)
 	defer ticker.Stop()
 
@@ -386,7 +388,7 @@ func runCookieSyncLoop(ctx context.Context, paths Paths) {
 			Browsers: cfg.Cookies.Browsers,
 			CDPPort:  cfg.Cookies.EffectiveCDPPort(),
 		}
-		if syncErr := runCookieSyncOnce(ctx, paths, cfg, localCfg, transport); syncErr != nil {
+		if syncErr := runCookieSyncOnce(ctx, paths, cfg, localCfg, transport, engine); syncErr != nil {
 			_ = syncErr
 		}
 		ReleaseIdleMemory()
@@ -402,16 +404,28 @@ func runCookieSyncLoop(ctx context.Context, paths Paths) {
 	}
 }
 
-func runCookieSyncOnce(ctx context.Context, paths Paths, cfg Config, localCfg cookies.LocalConfig, transport *cookies.HTTPHubTransport) error {
-	pol, _, err := transport.FetchPolicy(ctx, cfg.Hub, cfg.Token.Expose(), nil)
-	if err != nil || pol == nil || !pol.Enabled {
-		return err
+func runCookieSyncOnce(ctx context.Context, paths Paths, cfg Config, localCfg cookies.LocalConfig, transport *cookies.HTTPHubTransport, engine *cookies.Engine) error {
+	explicit := engine == nil
+	if engine == nil {
+		engine = cookies.NewEngine(cookies.CurrentOS())
+		defer engine.Zero()
 	}
-	st := cookies.LoadSinkState(paths.CookiesState)
-	if err := st.Save(paths.CookiesState); err != nil {
-		return err
+	syncCfg := cookies.SyncConfig{
+		Home:      paths.Home,
+		StatePath: paths.CookiesState,
+		HubURL:    cfg.Hub,
+		Token:     cfg.Token.Expose(),
+		Local:     localCfg,
 	}
-	_ = localCfg
+	var ticked cookies.Ticked
+	if explicit {
+		ticked = cookies.TickExplicit(ctx, syncCfg, transport, engine)
+	} else {
+		ticked = cookies.Tick(ctx, syncCfg, transport, engine)
+	}
+	if len(ticked.Problems) > 0 {
+		return errors.New(strings.Join(ticked.Problems, "; "))
+	}
 	return nil
 }
 

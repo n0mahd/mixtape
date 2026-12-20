@@ -1,13 +1,19 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/n0mahd/mixtape/internal/safefs"
 )
 
 type fakeBackend struct {
@@ -164,11 +170,153 @@ func TestLocalUIRoutesSecurityHeadersCSRFHostAndXSS(t *testing.T) {
 		t.Fatalf("POST /projects/demo/deploy failed: code=%d saved=%q", rec.Code, backend.saved)
 	}
 
-	// 6. WellFormedLocalAddress validator.
+	// 6. WellFormedLocalAddress validator & writeOpenerHTML guard.
 	if !WellFormedLocalAddress(gate.Address()) {
 		t.Fatalf("expected valid gate address: %s", gate.Address())
 	}
 	if WellFormedLocalAddress("http://evil.example:45123/" + strings.Repeat("a", 64) + "/") {
 		t.Fatal("expected non-loopback address to be rejected")
+	}
+	if err := writeOpenerHTML(filepath.Join(t.TempDir(), "opener.html"), "http://evil.example:45123/bad/"); err == nil {
+		t.Fatal("expected writeOpenerHTML to reject malformed local address")
+	}
+}
+
+func TestRenderMessageSetsHTMLContentTypeOnWire(t *testing.T) {
+	gate, err := NewGate(45124)
+	if err != nil {
+		t.Fatalf("NewGate: %v", err)
+	}
+	backend := &fakeBackend{uiDir: t.TempDir()}
+	srv, err := NewServer(gate, backend)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// Test over a real httptest.Server so net/http freezes headers on WriteHeader.
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	form := url.Values{"csrf": {gate.CSRF()}} // missing "key" triggers renderMessage(400)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+gate.Base()+"bring", strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Host = gate.Host()
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", gate.Origin())
+
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /bring: %v", err)
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request, got %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "text/html; charset=utf-8" {
+		t.Fatalf("expected Content-Type text/html; charset=utf-8 on wire, got %q", got)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options nosniff, got %q", got)
+	}
+}
+
+func TestRunConcurrentSecondAttemptPreservesLockAndAddress(t *testing.T) {
+	uiDir := t.TempDir()
+	backend := &fakeBackend{uiDir: uiDir}
+	lockPath := filepath.Join(uiDir, "lock")
+	addrPath := filepath.Join(uiDir, "address")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out1 bytes.Buffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Run(ctx, backend, OpenPrint, "", &out1)
+	}()
+
+	// Wait until the first server writes a valid address file while holding lock.
+	var firstAddr string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(addrPath) //nolint:gosec // test file in temp dir
+		if err == nil {
+			cand := strings.TrimSpace(string(raw))
+			if WellFormedLocalAddress(cand) {
+				firstAddr = cand
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if firstAddr == "" {
+		t.Fatalf("timed out waiting for first server address file %s", addrPath)
+	}
+
+	// Verify lock is held exclusively by the first server.
+	probeLock, err := safefs.OpenFileLock(lockPath)
+	if err != nil {
+		t.Fatalf("OpenFileLock: %v", err)
+	}
+	acquired, err := probeLock.TryLockExclusive()
+	if closeErr := probeLock.Close(); closeErr != nil {
+		_ = closeErr
+	}
+	if err != nil {
+		t.Fatalf("TryLockExclusive: %v", err)
+	}
+	if acquired {
+		t.Fatal("expected first server to hold exclusive flock on lock file")
+	}
+
+	// Second concurrent Run must detect the existing instance cleanly and return immediately.
+	var out2 bytes.Buffer
+	if runErr := Run(ctx, backend, OpenPrint, "", &out2); runErr != nil {
+		t.Fatalf("second concurrent Run returned error: %v", runErr)
+	}
+	if !strings.Contains(out2.String(), firstAddr) {
+		t.Fatalf("expected second Run output to contain %q, got %q", firstAddr, out2.String())
+	}
+
+	// Lock must STILL be held and address file must NOT be truncated.
+	probeLock2, err := safefs.OpenFileLock(lockPath)
+	if err != nil {
+		t.Fatalf("OpenFileLock after second Run: %v", err)
+	}
+	acquired2, err := probeLock2.TryLockExclusive()
+	if closeErr := probeLock2.Close(); closeErr != nil {
+		_ = closeErr
+	}
+	if err != nil {
+		t.Fatalf("TryLockExclusive after second Run: %v", err)
+	}
+	if acquired2 {
+		t.Fatal("second Run broke exclusive flock on lock file")
+	}
+
+	rawAfter, err := os.ReadFile(addrPath) //nolint:gosec // test file in temp dir
+	if err != nil {
+		t.Fatalf("ReadFile(%s) after second Run: %v", addrPath, err)
+	}
+	if got := strings.TrimSpace(string(rawAfter)); got != firstAddr {
+		t.Fatalf("address file mutated/truncated by second Run: got %q, want %q", got, firstAddr)
+	}
+
+	// Shut down first server cleanly and ensure it exits without error.
+	cancel()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("first Run returned error on shutdown: %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first server shutdown")
 	}
 }

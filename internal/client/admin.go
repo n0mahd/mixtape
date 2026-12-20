@@ -115,15 +115,27 @@ func (a parsedAdminArgs) word(i int) string {
 func (a parsedAdminArgs) isJSON() bool { return a.flags["--json"] }
 
 func safeSeg(raw, what string) (string, error) {
-	if raw == "" || len(raw) > 256 || strings.Contains(raw, "..") {
+	if raw == "" || raw == "." || len(raw) > 256 || strings.Contains(raw, "..") {
 		return "", fmt.Errorf("%q isn't a %s name", raw, what)
 	}
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
 		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '-' || c == '_' || c == '.' || c == '/'
+			c == '-' || c == '_' || c == '.'
 		if !ok {
 			return "", fmt.Errorf("%q isn't a %s name", raw, what)
+		}
+	}
+	return raw, nil
+}
+
+func safePath(raw, what string) (string, error) {
+	if raw == "" || len(raw) > 256 {
+		return "", fmt.Errorf("%q isn't a %s path", raw, what)
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if _, err := safeSeg(seg, what); err != nil {
+			return "", fmt.Errorf("%q isn't a %s path", raw, what)
 		}
 	}
 	return raw, nil
@@ -301,7 +313,7 @@ func (r *adminRunner) runSkills(ctx context.Context, a parsedAdminArgs, verb str
 		}
 		path := fmt.Sprintf("/api/admin/skills/%s/%s", home, name)
 		if f := a.values["--file"]; f != "" {
-			fs, fErr := safeSeg(f, "file")
+			fs, fErr := safePath(f, "file")
 			if fErr != nil {
 				return fErr
 			}
@@ -591,7 +603,7 @@ func (r *adminRunner) runMemory(ctx context.Context, a parsedAdminArgs, verb str
 		}
 		return r.printResp(a, v, "")
 	case "show":
-		name, err := safeSeg(a.word(1), "note")
+		name, err := safePath(a.word(1), "note")
 		if err != nil {
 			return err
 		}
@@ -607,7 +619,7 @@ func (r *adminRunner) runMemory(ctx context.Context, a parsedAdminArgs, verb str
 		}
 		return nil
 	case "set":
-		name, err := safeSeg(a.word(1), "note")
+		name, err := safePath(a.word(1), "note")
 		if err != nil {
 			return err
 		}
@@ -639,7 +651,7 @@ func (r *adminRunner) runMemory(ctx context.Context, a parsedAdminArgs, verb str
 		}
 		return r.printResp(a, v, "Imported memory notes.")
 	case "remove":
-		name, err := safeSeg(a.word(1), "note")
+		name, err := safePath(a.word(1), "note")
 		if err != nil {
 			return err
 		}
@@ -1225,7 +1237,7 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 			Browsers: cfg.Cookies.Browsers,
 			CDPPort:  cfg.Cookies.EffectiveCDPPort(),
 		}
-		if err := runCookieSyncOnce(ctx, paths, cfg, localCfg, NewCookieTransport()); err != nil {
+		if err := runCookieSyncOnce(ctx, paths, cfg, localCfg, NewCookieTransport(), nil); err != nil {
 			return err
 		}
 		writeLine(stdout, "Cookie sync pass completed.")
