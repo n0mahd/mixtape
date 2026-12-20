@@ -27,6 +27,9 @@ const (
 	maxSQLiteStderrBytes           = 16 * 1024
 	maxHTMLRenderThreads           = 48
 	maxHTMLRenderRows              = 64
+	maxContextThreads              = 24
+	maxEarlierContextMessageBytes  = 16 * 1024
+	maxContextAttachmentsJSONBytes = 16 * 1024
 	maxQuestionCandidateThreads    = 48
 	maxQuestionAssistantTailChars  = 8 * 1024
 	maxOtherAssistantTailChars     = 1024
@@ -241,6 +244,20 @@ func ReadT3Snapshot(ctx context.Context, t3UserdataDir, sqlite3Bin string, timeo
 		}
 	}
 
+	// Best-effort multi-turn thread message lookup: isolated so any timeout or
+	// MaxSQLiteStdoutBytes truncation degrades cleanly to empty ThreadMessages
+	// (falling back to LastAssistantSnippet) and never fails ReadT3Snapshot.
+	if tables["orchestration_v2_projection_threads"] && tables["orchestration_v2_projection_messages"] {
+		msgSQL := buildThreadMessagesSQL()
+		if msgRows, msgErr := runSQLite3JSON(ctx, resolvedBin, dbPath, msgSQL, timeout); msgErr == nil {
+			for _, row := range msgRows {
+				if mapStr(row, "_k") == "thread_message" {
+					pushThreadMessageRow(row, &snap.ThreadMessages)
+				}
+			}
+		}
+	}
+
 	return snap, true, nil
 }
 
@@ -448,33 +465,45 @@ func appendThreadQueries(sql *strings.Builder, tables map[string]bool) {
 
 	if tables["orchestration_v2_projection_messages"] {
 		appendAssistantMessageQuery(sql, tables["orchestration_v2_projection_runs"])
-		appendThreadMessagesQuery(sql)
 	}
 }
 
-func appendThreadMessagesQuery(sql *strings.Builder) {
+func buildThreadMessagesSQL() string {
 	activeWhere := sqlActiveThreadWhere()
-	maxRows := coreboard.MaxThreads * coreboard.MaxContextMessages
-	fmt.Fprintf(sql,
-		"WITH active_threads AS (SELECT thread_id FROM orchestration_v2_projection_threads WHERE %s ORDER BY updated_at DESC LIMIT %d), "+
+	explicitlyUnsettled := sqlThreadExplicitlyUnsettled("payload_json")
+	maxRows := maxContextThreads * coreboard.MaxContextMessages
+	return fmt.Sprintf(
+		"WITH active_threads AS ("+
+			"SELECT thread_id, updated_at, CASE WHEN json_valid(payload_json) AND %s THEN 1 ELSE 0 END AS is_unsettled "+
+			"FROM orchestration_v2_projection_threads WHERE %s ORDER BY updated_at DESC LIMIT %d), "+
+			"context_threads AS (SELECT thread_id FROM active_threads ORDER BY is_unsettled DESC, updated_at DESC LIMIT %d), "+
 			"ranked_messages AS ("+
 			"SELECT m.thread_id, m.message_id, lower(m.role) AS role, COALESCE(m.created_at, '') AS created_at, "+
-			"substr(COALESCE(json_extract(m.payload_json, '$.text'), ''), 1, %d) AS text, "+
-			"json_extract(m.payload_json, '$.attachments') AS attachments_json, "+
+			"substr(COALESCE(json_extract(m.payload_json, '$.text'), ''), 1, %d) AS raw_text, "+
+			"CASE WHEN length(COALESCE(json_extract(m.payload_json, '$.attachments'), '')) <= %d "+
+			"THEN json_extract(m.payload_json, '$.attachments') ELSE NULL END AS attachments_json, "+
 			"ROW_NUMBER() OVER (PARTITION BY m.thread_id ORDER BY m.created_at DESC, m.message_id DESC) AS rn, "+
-			"COUNT(*) OVER (PARTITION BY m.thread_id) AS total_turns "+
+			"SUM(CASE WHEN length(trim(COALESCE(json_extract(m.payload_json, '$.text'), ''))) > 0 THEN 1 ELSE 0 END) OVER (PARTITION BY m.thread_id) AS total_turns "+
 			"FROM orchestration_v2_projection_messages m "+
-			"WHERE m.thread_id IN (SELECT thread_id FROM active_threads) "+
+			"WHERE m.thread_id IN (SELECT thread_id FROM context_threads) "+
 			"AND lower(m.role) IN ('user', 'assistant') "+
 			"AND json_valid(m.payload_json) "+
 			"AND COALESCE(json_extract(m.payload_json, '$.streaming'), 0) NOT IN (1, 'true') "+
-			"AND length(trim(COALESCE(json_extract(m.payload_json, '$.text'), ''))) > 0"+
+			"AND ("+
+			"length(trim(COALESCE(json_extract(m.payload_json, '$.text'), ''))) > 0 "+
+			"OR (json_type(m.payload_json, '$.attachments') = 'array' AND json_array_length(m.payload_json, '$.attachments') > 0)"+
+			")"+
 			") "+
-			"SELECT 'thread_message' AS _k, thread_id, message_id, role, created_at, text, attachments_json, total_turns "+
+			"SELECT 'thread_message' AS _k, thread_id, message_id, role, created_at, "+
+			"CASE WHEN rn = 1 THEN raw_text ELSE substr(raw_text, 1, %d) END AS text, "+
+			"attachments_json, total_turns "+
 			"FROM ranked_messages WHERE rn <= %d "+
 			"ORDER BY thread_id, created_at ASC, message_id ASC LIMIT %d;\n",
-		activeWhere, coreboard.MaxThreads,
+		explicitlyUnsettled, activeWhere, coreboard.MaxThreads,
+		maxContextThreads,
 		coreboard.MaxContextMessageBodyBytes,
+		maxContextAttachmentsJSONBytes,
+		maxEarlierContextMessageBytes,
 		coreboard.MaxContextMessages,
 		maxRows,
 	)
@@ -886,20 +915,25 @@ func pushThreadMessageRow(row map[string]any, out *[]RawThreadMessage) {
 	tid := mapNonEmptyPtr(row, "thread_id")
 	mid := mapNonEmptyPtr(row, "message_id")
 	text := mapNonEmptyPtr(row, "text")
-	if tid == nil || mid == nil || text == nil {
+	attachments := mapNonEmptyPtr(row, "attachments_json")
+	if tid == nil || mid == nil || (text == nil && attachments == nil) {
 		return
 	}
 	role := strings.ToLower(strings.TrimSpace(mapStr(row, "role")))
 	if role != "user" && role != "assistant" {
 		return
 	}
+	textVal := ""
+	if text != nil {
+		textVal = *text
+	}
 	*out = append(*out, RawThreadMessage{
 		ThreadID:        *tid,
 		MessageID:       *mid,
 		Role:            role,
 		CreatedAt:       mapStr(row, "created_at"),
-		Text:            *text,
-		AttachmentsJSON: mapNonEmptyPtr(row, "attachments_json"),
+		Text:            textVal,
+		AttachmentsJSON: attachments,
 		TotalTurns:      int(mapUint32(row, "total_turns")),
 	})
 }

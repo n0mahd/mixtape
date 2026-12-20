@@ -513,15 +513,21 @@ func (c *ThreadContext) Sanitize() {
 			continue
 		}
 		// Single newest message still exceeds MaxThreadContextBytes (e.g. heavy JSON escaping):
-		// trim its Text until the marshaled payload fits.
+		// scale its Text proportionally so heavily escaped payloads retain most of the budget
+		// instead of collapsing to 1 byte.
 		c.Truncated = true
-		excess := len(raw) - MaxThreadContextBytes
 		curLen := len(c.Messages[0].Text)
-		if excess <= 0 || curLen <= 1 {
+		if len(raw) <= MaxThreadContextBytes || curLen <= 1 {
 			break
 		}
-		step := max(excess, 64)
-		target := max(curLen-step, 1)
+		budget := max(MaxThreadContextBytes-256, 1)
+		target := int((int64(curLen) * int64(budget)) / int64(len(raw)))
+		if target >= curLen {
+			target = curLen - 1
+		}
+		if target < 1 {
+			target = 1
+		}
 		trimmed := TruncateUTF8(c.Messages[0].Text, target)
 		if textHasSecret(trimmed) {
 			trimmed = secret.Hidden

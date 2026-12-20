@@ -424,8 +424,8 @@ func TestThreadContextValidationSanitizeAndContentEq(t *testing.T) {
 		Threads:       []Thread{{ThreadID: "thr-1", ProjectID: "p1", Status: ThreadIdle}},
 		WaitingOnYou:  []NeedItem{{ID: "n1", MachineID: "devbox", ThreadID: "thr-1", Kind: BlockerAssistantQuestion}},
 	}
-	if err := repA.Validate(); err != nil {
-		t.Fatalf("backward-compatible report without ContextRef failed Validate: %v", err)
+	if valErr := repA.Validate(); valErr != nil {
+		t.Fatalf("backward-compatible report without ContextRef failed Validate: %v", valErr)
 	}
 	repB := cloneReport(repA)
 	repB.Threads[0].ContextRef = &ThreadContextRef{SHA256: validSHA, MessageCount: 2, ByteLen: 256}
@@ -439,5 +439,32 @@ func TestThreadContextValidationSanitizeAndContentEq(t *testing.T) {
 	}
 	if repB.ContentEq(repC) {
 		t.Fatalf("ContentEq failed to detect ContextRef digest change")
+	}
+
+	// Heavily JSON-escaped single message (each '<' expands to '\u003c' = 6 bytes in JSON):
+	// proportional scaling must keep > 10 KiB of content while fitting <= MaxThreadContextBytes.
+	escapedCtx := ThreadContext{
+		ThreadID: "thr-escaped",
+		Messages: []ThreadContextMessage{{
+			ID:        "m1",
+			Role:      "assistant",
+			Text:      strings.Repeat("<", MaxContextMessageBodyBytes),
+			CreatedAt: "2026-12-20T01:00:00Z",
+		}},
+		TotalTurns: 1,
+	}
+	escapedCtx.Sanitize()
+	if valErr := escapedCtx.Validate(); valErr != nil {
+		t.Fatalf("sanitized escapedCtx.Validate() = %v", valErr)
+	}
+	if !escapedCtx.Truncated || len(escapedCtx.Messages) != 1 {
+		t.Fatalf("expected 1 truncated message, got Truncated=%v len=%d", escapedCtx.Truncated, len(escapedCtx.Messages))
+	}
+	escapedRaw, err := json.Marshal(escapedCtx)
+	if err != nil || len(escapedRaw) > MaxThreadContextBytes {
+		t.Fatalf("escapedCtx JSON len=%d err=%v (max %d)", len(escapedRaw), err, MaxThreadContextBytes)
+	}
+	if len(escapedCtx.Messages[0].Text) <= 10*1024 {
+		t.Fatalf("proportional trim collapsed escaped payload too aggressively: got %d bytes, want > 10 KiB", len(escapedCtx.Messages[0].Text))
 	}
 }

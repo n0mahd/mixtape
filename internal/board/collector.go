@@ -399,10 +399,13 @@ func buildThreadContextRef(threadID string, rawMsgs []*RawThreadMessage, context
 		return cmp.Compare(a.MessageID, b.MessageID)
 	})
 	msgs := make([]coreboard.ThreadContextMessage, 0, len(ordered))
-	totalTurns := len(ordered)
+	totalTurns := 0
 	for i, m := range ordered {
 		if m.TotalTurns > totalTurns {
 			totalTurns = m.TotalTurns
+		}
+		if strings.TrimSpace(m.Text) == "" {
+			continue
 		}
 		id := strings.TrimSpace(m.MessageID)
 		if !coreboard.IsValidT3ID(id) {
@@ -414,6 +417,12 @@ func buildThreadContextRef(threadID string, rawMsgs []*RawThreadMessage, context
 			Text:      m.Text,
 			CreatedAt: m.CreatedAt,
 		})
+	}
+	if len(msgs) == 0 {
+		return nil
+	}
+	if totalTurns < len(msgs) {
+		totalTurns = len(msgs)
 	}
 	return encodeThreadContext(coreboard.ThreadContext{
 		ThreadID:   threadID,
