@@ -1,0 +1,59 @@
+{{define "content"}}
+<div class="card">
+  <div class="row">
+    <div><strong>Status</strong></div>
+    <div>{{.Headline}}</div>
+  </div>
+  {{if .LastSummary}}
+  <div class="row">
+    <div class="muted">{{.LastSummary}}</div>
+  </div>
+  {{end}}
+</div>
+
+<h2>Agents on this machine</h2>
+<div class="card">
+  {{if .Agents}}
+    {{range .Agents}}
+    <div class="row">
+      <div>
+        <strong>{{.Name}}</strong>
+        <div class="muted">{{.Skills}} · Instructions: {{.Instructions}}</div>
+      </div>
+      {{if .Flag}}<div class="flag">{{.Flag}}</div>{{end}}
+    </div>
+    {{end}}
+  {{else}}
+    <p class="muted">No supported agents detected on this machine yet.</p>
+  {{end}}
+</div>
+
+<h2>Outside Mixtape</h2>
+<div class="card">
+  {{if .Found}}
+    {{range .Found}}
+    <div class="row">
+      <div>
+        <strong>{{.Name}}</strong> <span class="muted">({{.Kind}})</span>
+        <div class="muted">{{.Detail}}</div>
+        {{if .Blocked}}<div class="flag">{{.Blocked}}</div>{{end}}
+      </div>
+      {{if not .Blocked}}
+      <form method="post" action="{{$.Page.Base}}bring">
+        <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+        <input type="hidden" name="key" value="{{.Key}}">
+        <button type="submit">Bring into Mixtape</button>
+      </form>
+      {{end}}
+    </div>
+    {{end}}
+  {{else}}
+    <p class="muted">Everything on this machine is in sync with Mixtape.</p>
+  {{end}}
+</div>
+
+<h2>Next update</h2>
+<div class="card" data-load="{{.Page.Base}}next">
+  <p class="muted">Checking the hub for pending changes…</p>
+</div>
+{{end}}

@@ -1,0 +1,14 @@
+{{define "switch_row"}}
+<div class="row">
+  <div>
+    <strong>{{.Name}}</strong> <span class="muted">({{.Kind}})</span>
+  </div>
+  <form method="post" action="{{.Base}}off">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="kind" value="{{.Kind}}">
+    <input type="hidden" name="name" value="{{.Name}}">
+    <input type="hidden" name="off" value="{{if .IsOff}}0{{else}}1{{end}}">
+    <button type="submit"{{if not .IsOff}} class="secondary"{{end}}>{{if .IsOff}}Turn back on{{else}}Turn off here{{end}}</button>
+  </form>
+</div>
+{{end}}

@@ -1,0 +1,9 @@
+<div>
+  {{if .Error}}
+    <p class="flag">{{.Error}}</p>
+  {{else if .Lines}}
+    {{range .Lines}}<div class="row">{{.}}</div>{{end}}
+  {{else}}
+    <p class="muted">Up to date with the hub.</p>
+  {{end}}
+</div>

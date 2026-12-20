@@ -1,0 +1,26 @@
+{{define "content"}}
+<p class="muted">Project checkouts searched under: {{.Roots}}</p>
+{{if .Checkouts}}
+  {{range .Checkouts}}
+  {{$co := .}}
+  <div class="card">
+    <strong>{{$co.Name}}</strong> <span class="muted">{{$co.Shown}}</span>
+    {{if $co.Skills}}
+      {{range $co.Skills}}
+      <div class="row">
+        <div>
+          <strong>{{.Name}}</strong>
+          {{if .Description}}<div class="muted">{{.Description}}</div>{{end}}
+        </div>
+        <a class="btn" href="{{$.Page.Base}}projects/{{$co.Name}}/{{.Name}}">Edit</a>
+      </div>
+      {{end}}
+    {{else}}
+      <p class="muted">No project skills in this checkout.</p>
+    {{end}}
+  </div>
+  {{end}}
+{{else}}
+  <div class="card"><p class="muted">No registered project checkouts found on this machine.</p></div>
+{{end}}
+{{end}}
