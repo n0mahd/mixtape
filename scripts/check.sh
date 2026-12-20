@@ -11,15 +11,19 @@ Usage: bash scripts/check.sh [MODE]
 
 Modes:
   --fast                 Default (<2 min). Runs fmt, desktop lockfile metadata,
-                         workspace clippy, docs freshness/link check, and
-                         mixtape-core + mixtape-client tests.
+                         workspace clippy, docs freshness/link check,
+                         mixtape-core + mixtape-client tests, and Go checks
+                         (when go.mod and go are present).
+  --go                   Runs only the Go safety gates (scripts/check-go.sh):
+                         gofmt, go vet, golangci-lint, nilaway, and go test -race.
   --touched <crate...>   Runs fmt, docs check, mixtape-core tests, plus clippy
                          and tests for each listed crate. Pass "desktop" to run
                          desktop/ clippy and tests instead of -p desktop.
   --full                 Runs all --fast checks (with full workspace tests
                          replacing the core+client subset), doc tests,
                          cargo-deny (if installed), deploy/test-install.sh (on
-                         Linux), and desktop/ clippy and tests.
+                         Linux), desktop/ clippy and tests, and Go checks
+                         (when go.mod and go are present).
   -h, --help             Show this help message and exit.
 EOF
 }
@@ -30,7 +34,7 @@ include_desktop=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --fast|--full)
+    --fast|--full|--go)
       if [ -n "$mode" ]; then
         echo "error: specify only one mode" >&2
         usage >&2
@@ -136,13 +140,27 @@ run_desktop_checks() {
   run_check "test-desktop" cargo test --manifest-path desktop/Cargo.toml --locked
 }
 
+run_go_checks_if_present() {
+  if [ -f go.mod ]; then
+    if command -v go >/dev/null 2>&1; then
+      run_check "go" bash "$script_dir/check-go.sh"
+    else
+      skip_check "go" "go not installed"
+    fi
+  fi
+}
+
 case "$mode" in
+  --go)
+    run_check "go" bash "$script_dir/check-go.sh"
+    ;;
   --fast)
     run_check "fmt" cargo fmt --all --check
     run_check "desktop-metadata" check_desktop_metadata
     run_check "clippy-workspace" cargo clippy --workspace --all-targets --locked -- -D warnings
     run_check "docs" node docs/build.mjs --check
     run_check "test-core-client" cargo test -p mixtape-core -p mixtape-client --locked
+    run_go_checks_if_present
     ;;
   --touched)
     run_check "fmt" cargo fmt --all --check
@@ -193,6 +211,7 @@ case "$mode" in
       skip_check "test-install" "Linux only"
     fi
     run_desktop_checks
+    run_go_checks_if_present
     ;;
 esac
 

@@ -1,0 +1,90 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - depguard
+    - errcheck
+    - errorlint
+    - exhaustive
+    - gochecksumtype
+    - gosec
+    - govet
+    - nilerr
+    - nilnil
+    - noctx
+    - revive
+    - staticcheck
+  settings:
+    depguard:
+      rules:
+        core-purity:
+          files:
+            - "**/internal/core/**"
+          list-mode: original
+          allow:
+            - "$gostd"
+            - "github.com/n0mahd/mixtape/internal/core"
+          deny:
+            - pkg: "os"
+              desc: "internal/core must stay pure: no filesystem, env, or process I/O (define a port instead)"
+            - pkg: "os/exec"
+              desc: "internal/core must stay pure: no subprocess execution"
+            - pkg: "net"
+              desc: "internal/core must stay pure: no network I/O"
+            - pkg: "net/http"
+              desc: "internal/core must stay pure: no HTTP client or server"
+            - pkg: "syscall"
+              desc: "internal/core must stay pure: no raw syscalls"
+            - pkg: "golang.org/x/sys"
+              desc: "internal/core must stay pure: no OS syscall bindings"
+            - pkg: "github.com/n0mahd/mixtape/internal/safefs"
+              desc: "internal/core must not import filesystem adapters"
+            - pkg: "github.com/n0mahd/mixtape/internal/git"
+              desc: "internal/core must not import git adapters"
+            - pkg: "github.com/n0mahd/mixtape/internal/harness"
+              desc: "internal/core must not import harness adapters"
+            - pkg: "github.com/n0mahd/mixtape/internal/hub"
+              desc: "internal/core must not import hub adapters"
+            - pkg: "github.com/n0mahd/mixtape/internal/client"
+              desc: "internal/core must not import client adapters"
+            - pkg: "github.com/n0mahd/mixtape/internal/web"
+              desc: "internal/core must not import web adapters"
+            - pkg: "github.com/n0mahd/mixtape/internal/gateway"
+              desc: "internal/core must not import gateway adapters"
+            - pkg: "github.com/n0mahd/mixtape/internal/keystore"
+              desc: "internal/core must not import keystore adapters"
+            - pkg: "github.com/n0mahd/mixtape/internal/desktop"
+              desc: "internal/core must not import desktop adapters"
+            - pkg: "github.com/n0mahd/mixtape/cmd"
+              desc: "internal/core must not import command entrypoints"
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+    exhaustive:
+      default-signifies-exhaustive: false
+    gochecksumtype:
+      default-signifies-exhaustive: false
+    govet:
+      enable:
+        - shadow
+    revive:
+      severity: error
+      rules:
+        - name: exported
+        - name: var-naming
+        - name: error-return
+        - name: error-strings
+        - name: receiver-naming
+        - name: increment-decrement
+        - name: range
+        - name: superfluous-else
+        - name: unreachable-code
+        - name: unused-parameter
+    staticcheck:
+      checks:
+        - "all"
