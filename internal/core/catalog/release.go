@@ -3,7 +3,9 @@ package catalog
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 
@@ -209,16 +211,76 @@ type Delegation struct {
 	Scope             DelegationScope `json:"scope"`
 }
 
-// UnmarshalJSON strictly rejects unknown fields (matching Rust's `#[serde(deny_unknown_fields)]`).
-func (d *Delegation) UnmarshalJSON(data []byte) error {
+func marshalCanonicalJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// MarshalCanonicalJSON encodes Delegation as compact canonical JSON without HTML escaping
+// (`<`, `>`, `&` stay literal, matching Rust's serde_json::to_vec).
+func (d Delegation) MarshalCanonicalJSON() ([]byte, error) {
 	type alias Delegation
-	var aux alias
+	return marshalCanonicalJSON(alias(d))
+}
+
+// MarshalJSON encodes Delegation using canonical non-HTML-escaped JSON.
+func (d Delegation) MarshalJSON() ([]byte, error) {
+	return d.MarshalCanonicalJSON()
+}
+
+// UnmarshalJSON strictly rejects unknown fields, omitted/null required fields,
+// and trailing tokens (matching Rust's `#[serde(deny_unknown_fields)]`).
+func (d *Delegation) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Format            *uint32          `json:"format"`
+		Hub               *string          `json:"hub"`
+		DelegatePublicKey *string          `json:"delegate_public_key"`
+		DelegateAlg       *string          `json:"delegate_alg,omitempty"`
+		IssuedAt          *uint64          `json:"issued_at"`
+		ExpiresAt         *uint64          `json:"expires_at,omitempty"`
+		Scope             *DelegationScope `json:"scope"`
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&aux); err != nil {
+	if err := dec.Decode(&wire); err != nil {
 		return err
 	}
-	*d = Delegation(aux)
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("unexpected trailing JSON data in delegation")
+		}
+		return err
+	}
+	if wire.Format == nil {
+		return errors.New("missing required delegation field \"format\"")
+	}
+	if wire.Hub == nil {
+		return errors.New("missing required delegation field \"hub\"")
+	}
+	if wire.DelegatePublicKey == nil {
+		return errors.New("missing required delegation field \"delegate_public_key\"")
+	}
+	if wire.IssuedAt == nil {
+		return errors.New("missing required delegation field \"issued_at\"")
+	}
+	if wire.Scope == nil {
+		return errors.New("missing required delegation field \"scope\"")
+	}
+	*d = Delegation{
+		Format:            *wire.Format,
+		Hub:               *wire.Hub,
+		DelegatePublicKey: *wire.DelegatePublicKey,
+		DelegateAlg:       wire.DelegateAlg,
+		IssuedAt:          *wire.IssuedAt,
+		ExpiresAt:         wire.ExpiresAt,
+		Scope:             *wire.Scope,
+	}
 	return nil
 }
 
@@ -367,6 +429,25 @@ type Manifest struct {
 	Projects             []ProjectRef           `json:"projects,omitempty"`
 	DelegationsNotBefore *uint64                `json:"delegations_not_before,omitempty"`
 	ClientBuilds         map[string]ClientBuild `json:"client_builds,omitempty"`
+}
+
+// MarshalCanonicalJSON encodes Manifest as compact canonical JSON without HTML escaping
+// (`<`, `>`, `&` stay literal) and with nil Sources/OwnerKeys normalized to `[]`.
+func (m Manifest) MarshalCanonicalJSON() ([]byte, error) {
+	type alias Manifest
+	cp := alias(m)
+	if cp.Sources == nil {
+		cp.Sources = []Source{}
+	}
+	if cp.OwnerKeys == nil {
+		cp.OwnerKeys = []OwnerKey{}
+	}
+	return marshalCanonicalJSON(cp)
+}
+
+// MarshalJSON normalizes nil Sources/OwnerKeys to `[]` and encodes without HTML escaping.
+func (m Manifest) MarshalJSON() ([]byte, error) {
+	return m.MarshalCanonicalJSON()
 }
 
 // ReleaseRejectedKind categorizes why Manifest.Check rejected a release.

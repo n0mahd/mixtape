@@ -597,3 +597,114 @@ func TestIntersectStricterEnforcesDowngradesAndBlocksEscalation(t *testing.T) {
 		t.Fatalf("disjoint active surfaces must intersect to all Off")
 	}
 }
+
+func TestScopeModeFailClosedZeroAndUnknownValues(t *testing.T) {
+	if ScopeMode("").IsActive() {
+		t.Fatalf("empty ScopeMode must not be active")
+	}
+	if ScopeMode("bogus").IsActive() {
+		t.Fatalf("unknown ScopeMode must not be active")
+	}
+	if ScopeOff.IsActive() {
+		t.Fatalf("ScopeOff must not be active")
+	}
+	if !ScopeSuggest.IsActive() || !ScopeOn.IsActive() {
+		t.Fatalf("ScopeSuggest and ScopeOn must be active")
+	}
+
+	var zero Scopes
+	if zero.AnyActive() {
+		t.Fatalf("zero-value Scopes{}.AnyActive() must be false")
+	}
+	for _, sc := range AllScopes() {
+		if got := zero.Mode(sc); got != ScopeOff {
+			t.Errorf("Scopes{}.Mode(%v) = %q, want %q", sc, got, ScopeOff)
+		}
+		if zero.IsActive(sc) {
+			t.Errorf("Scopes{}.IsActive(%v) = true, want false", sc)
+		}
+	}
+
+	bogusScopes := Scopes{Memory: ScopeMode("auto"), Instructions: ScopeMode("invalid"), Skills: ScopeMode("")}
+	if bogusScopes.AnyActive() {
+		t.Fatalf("unknown Scopes must fail closed")
+	}
+	if bogusScopes.Mode(ScopeMemory) != ScopeOff || bogusScopes.Mode(ScopeInstructions) != ScopeOff || bogusScopes.Mode(ScopeSkills) != ScopeOff {
+		t.Fatalf("unknown Scopes.Mode must normalize to ScopeOff: %+v", bogusScopes)
+	}
+
+	if got := ScopeMode("").Stricter(ScopeOn); got != ScopeOff {
+		t.Fatalf("ScopeMode(\"\").Stricter(ScopeOn) = %q, want %q", got, ScopeOff)
+	}
+	if got := ScopeOn.Stricter(ScopeMode("")); got != ScopeOff {
+		t.Fatalf("ScopeOn.Stricter(ScopeMode(\"\")) = %q, want %q", got, ScopeOff)
+	}
+	if got := ScopeMode("bogus").Stricter(ScopeSuggest); got != ScopeOff {
+		t.Fatalf("ScopeMode(\"bogus\").Stricter(ScopeSuggest) = %q, want %q", got, ScopeOff)
+	}
+	if got := ScopeMode("").Stricter(ScopeMode("bogus")); got != ScopeOff {
+		t.Fatalf("ScopeMode(\"\").Stricter(ScopeMode(\"bogus\")) = %q, want %q", got, ScopeOff)
+	}
+}
+
+func TestRunReportRequiredFieldsAndStrictEOF(t *testing.T) {
+	// Missing or null required fields ("agent", "mode") must fail UnmarshalJSON.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"missing_agent", `{"at":1,"machine":"box","mode":"light","ok":true,"summary":"ok","sessions_scanned":1}`},
+		{"null_agent", `{"at":1,"machine":"box","agent":null,"mode":"light","ok":true,"summary":"ok","sessions_scanned":1}`},
+		{"empty_agent", `{"at":1,"machine":"box","agent":"","mode":"light","ok":true,"summary":"ok","sessions_scanned":1}`},
+		{"missing_mode", `{"at":1,"machine":"box","agent":"claude-code","ok":true,"summary":"ok","sessions_scanned":1}`},
+		{"null_mode", `{"at":1,"machine":"box","agent":"claude-code","mode":null,"ok":true,"summary":"ok","sessions_scanned":1}`},
+		{"empty_mode", `{"at":1,"machine":"box","agent":"claude-code","mode":"","ok":true,"summary":"ok","sessions_scanned":1}`},
+		{"top_null", `null`},
+		{"trailing_tokens", `{"at":1,"machine":"box","agent":"claude-code","mode":"light","ok":true,"summary":"ok","sessions_scanned":1} {"extra":true}`},
+	} {
+		var rep RunReport
+		if err := rep.UnmarshalJSON([]byte(tc.raw)); err == nil {
+			t.Errorf("RunReport.UnmarshalJSON(%s) expected error, got %+v", tc.name, rep)
+		}
+	}
+
+	// Validate must also reject empty or unknown Agent and Mode.
+	for _, tc := range []struct {
+		name string
+		rep  RunReport
+	}{
+		{"empty_agent", RunReport{Machine: "box", Agent: "", Mode: ModeLight}},
+		{"unknown_agent", RunReport{Machine: "box", Agent: Agent("bash"), Mode: ModeLight}},
+		{"empty_mode", RunReport{Machine: "box", Agent: AgentClaudeCode, Mode: ""}},
+		{"unknown_mode", RunReport{Machine: "box", Agent: AgentClaudeCode, Mode: Mode("ultra")}},
+	} {
+		if err := tc.rep.Validate(); err == nil {
+			t.Errorf("RunReport.Validate(%s) expected error", tc.name)
+		}
+	}
+
+	// Trailing tokens must be rejected by Scopes.UnmarshalJSON and Config.UnmarshalJSON.
+	var sc Scopes
+	if err := sc.UnmarshalJSON([]byte(`{"memory":"on"} {"memory":"off"}`)); err == nil {
+		t.Errorf("Scopes.UnmarshalJSON trailing tokens expected error")
+	}
+	var cfg Config
+	if err := cfg.UnmarshalJSON([]byte(`{"enabled":true} 123`)); err == nil {
+		t.Errorf("Config.UnmarshalJSON trailing tokens expected error")
+	}
+}
+
+func TestTruncateUTF8NonPositiveMaxBytes(t *testing.T) {
+	if got := truncateUTF8("hello", 0); got != "" {
+		t.Fatalf("truncateUTF8(0) = %q, want empty", got)
+	}
+	if got := truncateUTF8("hello", -10); got != "" {
+		t.Fatalf("truncateUTF8(-10) = %q, want empty", got)
+	}
+	if got := SanitizeSummary("hello", 0); got != "" {
+		t.Fatalf("SanitizeSummary(0) = %q, want empty", got)
+	}
+	if got := SanitizeSummary("hello", -1); got != "" {
+		t.Fatalf("SanitizeSummary(-1) = %q, want empty", got)
+	}
+}

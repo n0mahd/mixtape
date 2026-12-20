@@ -266,6 +266,9 @@ func ParseAnswer(bytes []byte, id uint16, name string) ([]Record, error) {
 	if qname != want {
 		return nil, DNSError{Kind: DNSErrMismatch}
 	}
+	if _, err = r.slice(pos, 4); err != nil {
+		return nil, err
+	}
 	pos += 4
 	owners := []string{want}
 	var out []Record

@@ -531,6 +531,94 @@ func TestReleaseManifestAndHelpers(t *testing.T) {
 		t.Fatalf("expected unknown field rejection on Delegation")
 	}
 
+	// Delegation JSON rejects omitted or null required fields and trailing tokens.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"missing_format", `{"hub":"https://hub.example","delegate_public_key":"k","issued_at":100,"scope":"full"}`},
+		{"null_format", `{"format":null,"hub":"https://hub.example","delegate_public_key":"k","issued_at":100,"scope":"full"}`},
+		{"missing_hub", `{"format":1,"delegate_public_key":"k","issued_at":100,"scope":"full"}`},
+		{"null_hub", `{"format":1,"hub":null,"delegate_public_key":"k","issued_at":100,"scope":"full"}`},
+		{"missing_delegate_public_key", `{"format":1,"hub":"https://hub.example","issued_at":100,"scope":"full"}`},
+		{"null_delegate_public_key", `{"format":1,"hub":"https://hub.example","delegate_public_key":null,"issued_at":100,"scope":"full"}`},
+		{"missing_issued_at", `{"format":1,"hub":"https://hub.example","delegate_public_key":"k","scope":"full"}`},
+		{"null_issued_at", `{"format":1,"hub":"https://hub.example","delegate_public_key":"k","issued_at":null,"scope":"full"}`},
+		{"missing_scope", `{"format":1,"hub":"https://hub.example","delegate_public_key":"k","issued_at":100}`},
+		{"null_scope", `{"format":1,"hub":"https://hub.example","delegate_public_key":"k","issued_at":100,"scope":null}`},
+		{"top_null", `null`},
+		{"trailing_tokens", `{"format":1,"hub":"https://hub.example","delegate_public_key":"k","issued_at":100,"scope":"full"} {}`},
+	} {
+		var bad Delegation
+		if err := bad.UnmarshalJSON([]byte(tc.raw)); err == nil {
+			t.Errorf("Delegation.UnmarshalJSON(%s) expected error, got %+v", tc.name, bad)
+		}
+	}
+
+	// Valid Delegation round-trip + canonical JSON keeps <, >, & unescaped.
+	validDel := Delegation{
+		Format:            ReleaseFormat,
+		Hub:               "https://hub.example/?a=1&b=<2>",
+		DelegatePublicKey: "pubkey-abc",
+		IssuedAt:          1_700_000_000,
+		Scope:             DelegationScopeFull,
+	}
+	delCanon, err := validDel.MarshalCanonicalJSON()
+	if err != nil {
+		t.Fatalf("Delegation.MarshalCanonicalJSON: %v", err)
+	}
+	if strings.HasSuffix(string(delCanon), "\n") {
+		t.Fatalf("Delegation.MarshalCanonicalJSON must not include trailing newline: %q", delCanon)
+	}
+	if !strings.Contains(string(delCanon), `"https://hub.example/?a=1&b=<2>"`) ||
+		strings.Contains(string(delCanon), `\u003c`) ||
+		strings.Contains(string(delCanon), `\u003e`) ||
+		strings.Contains(string(delCanon), `\u0026`) {
+		t.Fatalf("Delegation.MarshalCanonicalJSON escaped HTML chars: %s", delCanon)
+	}
+	var delBack Delegation
+	if err = delBack.UnmarshalJSON(delCanon); err != nil {
+		t.Fatalf("Delegation round-trip failed: %v", err)
+	}
+	if delBack != validDel {
+		t.Fatalf("Delegation round-trip mismatch: got %+v want %+v", delBack, validDel)
+	}
+
+	// Manifest canonical JSON normalizes nil Sources/OwnerKeys to [] and keeps <, >, & unescaped.
+	nilSliceManifest := Manifest{
+		Format:    ReleaseFormat,
+		Number:    1,
+		Created:   100,
+		Hub:       "https://hub.example/?x=1&y=<tag>",
+		Sources:   nil,
+		OwnerKeys: nil,
+	}
+	canonBytes, err := nilSliceManifest.MarshalCanonicalJSON()
+	if err != nil {
+		t.Fatalf("Manifest.MarshalCanonicalJSON: %v", err)
+	}
+	canonStr := string(canonBytes)
+	if strings.HasSuffix(canonStr, "\n") {
+		t.Fatalf("Manifest.MarshalCanonicalJSON must not include trailing newline: %q", canonStr)
+	}
+	if !strings.Contains(canonStr, `"sources":[]`) || !strings.Contains(canonStr, `"owner_keys":[]`) {
+		t.Fatalf("Manifest.MarshalCanonicalJSON must normalize nil slices to []: %s", canonStr)
+	}
+	if !strings.Contains(canonStr, `"https://hub.example/?x=1&y=<tag>"`) ||
+		strings.Contains(canonStr, `\u003c`) ||
+		strings.Contains(canonStr, `\u003e`) ||
+		strings.Contains(canonStr, `\u0026`) {
+		t.Fatalf("Manifest.MarshalCanonicalJSON escaped HTML chars: %s", canonStr)
+	}
+	// Standard json.Marshal also normalizes nil Sources/OwnerKeys to [] (not null).
+	stdBytes, err := json.Marshal(nilSliceManifest)
+	if err != nil {
+		t.Fatalf("json.Marshal(Manifest): %v", err)
+	}
+	if !strings.Contains(string(stdBytes), `"sources":[]`) || !strings.Contains(string(stdBytes), `"owner_keys":[]`) {
+		t.Fatalf("json.Marshal(Manifest) must normalize nil slices to []: %s", stdBytes)
+	}
+
 	if got, ok := WithoutCredentials("https://user:pass@github.com/o/r.git"); ok || got != "" {
 		t.Fatalf("expected credential drop, got %v %q", ok, got)
 	}

@@ -259,6 +259,28 @@ func TestConfigJSONCMIMEAndRouting(t *testing.T) {
 		t.Fatalf("StripJSONC = %q", got)
 	}
 
+	// Non-object top-level JSON (including null) and trailing tokens must be rejected.
+	for _, bad := range []string{`null`, "// comment\nnull", `[]`, `123`, `"hi"`, `true`, ``, `{} {}`} {
+		if _, _, err = ParseSiteConfigJSONC(bad); err == nil {
+			t.Errorf("ParseSiteConfigJSONC(%q) expected error", bad)
+		}
+	}
+
+	// Nesting depth cap: 128 containers allowed, 129 rejected (even inside unknown keys).
+	depth128 := `{"unknown":` + strings.Repeat(`[`, 127) + `1` + strings.Repeat(`]`, 127) + `}`
+	if _, _, err = ParseSiteConfigJSONC(depth128); err != nil {
+		t.Fatalf("ParseSiteConfigJSONC depth 128 unexpected error: %v", err)
+	}
+	depth129 := `{"unknown":` + strings.Repeat(`[`, 128) + `1` + strings.Repeat(`]`, 128) + `}`
+	if _, _, err = ParseSiteConfigJSONC(depth129); err == nil {
+		t.Fatalf("ParseSiteConfigJSONC depth 129 expected error")
+	}
+	// Braces inside a string literal must not trip the nesting depth cap.
+	deepString := `{"meta":{"title":"` + strings.Repeat("{", 200) + `"}}`
+	if _, _, err = ParseSiteConfigJSONC(deepString); err != nil {
+		t.Fatalf("ParseSiteConfigJSONC braces in string unexpected error: %v", err)
+	}
+
 	// MIME types.
 	if MIMEForPath("a/index.HTML") != "text/html; charset=utf-8" ||
 		MIMEForPath("x.js") != "text/javascript; charset=utf-8" ||
@@ -461,5 +483,16 @@ func TestDNSCodec(t *testing.T) {
 	servfail[3] = 0x82
 	if _, err = ParseAnswer(servfail, 7, "x.example.org"); !errors.As(err, &de) || de.Kind != DNSErrRcode || de.Rcode != 2 {
 		t.Fatalf("expected Rcode(2), got %v", err)
+	}
+
+	// Truncated question footer (QTYPE/QCLASS) with an == 0 must return DNSErrTruncated.
+	emptyResp := buildResp(7, "x.example.org", QTypeA, nil)
+	if recs, emptyErr := ParseAnswer(emptyResp, 7, "x.example.org"); emptyErr != nil || len(recs) != 0 {
+		t.Fatalf("valid an==0 response = (%#v, %v)", recs, emptyErr)
+	}
+	for drop := 1; drop <= 4; drop++ {
+		if _, err = ParseAnswer(emptyResp[:len(emptyResp)-drop], 7, "x.example.org"); !errors.As(err, &de) || de.Kind != DNSErrTruncated {
+			t.Fatalf("truncated question footer (-%d bytes): expected DNSErrTruncated, got %v", drop, err)
+		}
 	}
 }

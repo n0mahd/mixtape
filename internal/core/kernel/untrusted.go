@@ -2,7 +2,7 @@ package kernel
 
 import "errors"
 
-// ErrSecretMarshal is returned if a SecretValue or SecretBytes is marshaled to JSON.
+// ErrSecretMarshal is returned if a SecretBytes or SecretString is marshaled to JSON or text.
 var ErrSecretMarshal = errors.New("secret values cannot be serialized")
 
 // Untrusted wraps text read from a file someone else can edit (skill bodies, memory
@@ -81,17 +81,22 @@ func (s *SecretBytes) Clear() {
 }
 
 // String never reveals the secret bytes.
-func (*SecretBytes) String() string {
+func (s SecretBytes) String() string {
 	return "[REDACTED]"
 }
 
 // GoString never reveals the secret bytes.
-func (*SecretBytes) GoString() string {
+func (s SecretBytes) GoString() string {
 	return "SecretBytes([REDACTED])"
 }
 
 // MarshalJSON always fails so a SecretBytes can never be serialized by accident.
-func (*SecretBytes) MarshalJSON() ([]byte, error) {
+func (s SecretBytes) MarshalJSON() ([]byte, error) {
+	return nil, ErrSecretMarshal
+}
+
+// MarshalText always fails so a SecretBytes can never be serialized by accident.
+func (s SecretBytes) MarshalText() ([]byte, error) {
 	return nil, ErrSecretMarshal
 }
 
@@ -133,16 +138,21 @@ func (s *SecretString) Clear() {
 }
 
 // String never reveals the secret.
-func (*SecretString) String() string {
+func (s SecretString) String() string {
 	return "[REDACTED]"
 }
 
 // GoString never reveals the secret.
-func (*SecretString) GoString() string {
+func (s SecretString) GoString() string {
 	return "SecretString([REDACTED])"
 }
 
 // MarshalJSON always fails so a SecretString cannot be serialized by accident.
-func (*SecretString) MarshalJSON() ([]byte, error) {
+func (s SecretString) MarshalJSON() ([]byte, error) {
+	return nil, ErrSecretMarshal
+}
+
+// MarshalText always fails so a SecretString cannot be serialized by accident.
+func (s SecretString) MarshalText() ([]byte, error) {
 	return nil, ErrSecretMarshal
 }

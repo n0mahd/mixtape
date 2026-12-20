@@ -579,3 +579,33 @@ func TestMemoryCookieStoreContractAndPurges(t *testing.T) {
 		t.Fatalf("CookieIndex JSON roundtrip failed: (%+v, %v)", back, err)
 	}
 }
+
+func TestAnswerNilSlicesMarshalAsEmptyArrays(t *testing.T) {
+	paBytes, err := json.Marshal(PolicyAnswer{Protocol: Protocol})
+	if err != nil {
+		t.Fatalf("marshal PolicyAnswer: %v", err)
+	}
+	paJSON := string(paBytes)
+	for _, want := range []string{`"hard_block_hosts":[]`, `"hard_block_names":[]`} {
+		if !strings.Contains(paJSON, want) {
+			t.Errorf("PolicyAnswer JSON missing %s: %s", want, paJSON)
+		}
+	}
+
+	saBytes, err := json.Marshal(SyncAnswer{Protocol: Protocol})
+	if err != nil {
+		t.Fatalf("marshal SyncAnswer: %v", err)
+	}
+	saJSON := string(saBytes)
+	for _, want := range []string{
+		`"domains":[]`,
+		`"cookies":[]`,
+		`"delete":[]`,
+		`"hard_block_hosts":[]`,
+		`"hard_block_names":[]`,
+	} {
+		if !strings.Contains(saJSON, want) {
+			t.Errorf("SyncAnswer JSON missing %s: %s", want, saJSON)
+		}
+	}
+}

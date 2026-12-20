@@ -1,9 +1,12 @@
 package artifacts
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"unicode"
@@ -354,13 +357,58 @@ type rawMeta struct {
 	Favicon     *string `json:"favicon"`
 }
 
+const maxConfigJSONDepth = 128
+
+func checkJSONObjectAndDepth(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	first, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := first.(json.Delim)
+	if !ok || delim != '{' {
+		return errors.New("site config must be a JSON object")
+	}
+	depth := 1
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if depth == 0 {
+			return errors.New("unexpected trailing JSON data in site config")
+		}
+		if d, isDelim := tok.(json.Delim); isDelim {
+			switch d {
+			case '{', '[':
+				depth++
+				if depth > maxConfigJSONDepth {
+					return fmt.Errorf("site config exceeds maximum JSON nesting depth of %d", maxConfigJSONDepth)
+				}
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+}
+
 // ParseSiteConfigJSONC parses a mixtape-artifact.json or sf.jsonc document (supporting
 // both Mixtape and Spacefast key names) into a validated SiteConfig plus non-fatal warnings.
 func ParseSiteConfigJSONC(text string) (SiteConfig, []string, error) {
 	cleaned := StripJSONC(text)
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(cleaned), &top); err != nil {
+	cleanedBytes := []byte(cleaned)
+	if err := checkJSONObjectAndDepth(cleanedBytes); err != nil {
 		return SiteConfig{}, nil, err
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(cleanedBytes, &top); err != nil {
+		return SiteConfig{}, nil, err
+	}
+	if top == nil {
+		return SiteConfig{}, nil, errors.New("site config must be a JSON object")
 	}
 
 	cfg := DefaultSiteConfig()

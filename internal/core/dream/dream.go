@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -104,9 +105,37 @@ func (m ScopeMode) Label() string {
 	return ""
 }
 
+func decodeStrictJSON(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("unexpected trailing JSON data")
+		}
+		return err
+	}
+	return nil
+}
+
+func (m ScopeMode) normalize() ScopeMode {
+	switch m {
+	case ScopeOff:
+		return ScopeOff
+	case ScopeSuggest:
+		return ScopeSuggest
+	case ScopeOn:
+		return ScopeOn
+	}
+	return ScopeOff
+}
+
 // IsActive reports whether this scope participates in a Dreaming pass (Suggest or On).
 func (m ScopeMode) IsActive() bool {
-	return m != ScopeOff
+	return m == ScopeSuggest || m == ScopeOn
 }
 
 func (m ScopeMode) rank() uint8 {
@@ -122,11 +151,14 @@ func (m ScopeMode) rank() uint8 {
 }
 
 // Stricter returns the stricter (less permissive) of m and other (Off < Suggest < On).
+// Unknown or empty ScopeMode values normalize to ScopeOff (fail-closed).
 func (m ScopeMode) Stricter(other ScopeMode) ScopeMode {
-	if m.rank() <= other.rank() {
-		return m
+	a := m.normalize()
+	b := other.normalize()
+	if a.rank() <= b.rank() {
+		return a
 	}
-	return other
+	return b
 }
 
 // UnmarshalJSON parses a canonical ScopeMode or its serde aliases ("propose", "auto").
@@ -207,13 +239,11 @@ func DefaultScopes() Scopes {
 	}
 }
 
-// UnmarshalJSON enforces strict unknown-field rejection and applies per-field defaults.
+// UnmarshalJSON enforces strict unknown-field rejection, EOF verification, and per-field defaults.
 func (s *Scopes) UnmarshalJSON(data []byte) error {
 	out := DefaultScopes()
 	type alias Scopes
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode((*alias)(&out)); err != nil {
+	if err := decodeStrictJSON(data, (*alias)(&out)); err != nil {
 		return err
 	}
 	*s = out
@@ -225,15 +255,15 @@ func (s Scopes) AnyActive() bool {
 	return s.Memory.IsActive() || s.Instructions.IsActive() || s.Skills.IsActive()
 }
 
-// Mode returns the configured mode for scope.
+// Mode returns the configured mode for scope, normalizing unknown/empty modes to ScopeOff.
 func (s Scopes) Mode(scope Scope) ScopeMode {
 	switch scope {
 	case ScopeMemory:
-		return s.Memory
+		return s.Memory.normalize()
 	case ScopeInstructions:
-		return s.Instructions
+		return s.Instructions.normalize()
 	case ScopeSkills:
-		return s.Skills
+		return s.Skills.normalize()
 	}
 	return ScopeOff
 }
@@ -571,13 +601,12 @@ func DefaultConfig() Config {
 	}
 }
 
-// UnmarshalJSON rejects unknown fields (such as arbitrary shell commands) and applies defaults.
+// UnmarshalJSON rejects unknown fields (such as arbitrary shell commands),
+// verifies EOF, and applies defaults.
 func (c *Config) UnmarshalJSON(data []byte) error {
 	out := DefaultConfig()
 	type alias Config
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode((*alias)(&out)); err != nil {
+	if err := decodeStrictJSON(data, (*alias)(&out)); err != nil {
 		return err
 	}
 	*c = out
@@ -684,23 +713,53 @@ type RunReport struct {
 	NotesAfter      *uint32 `json:"notes_after,omitempty"`
 }
 
-// UnmarshalJSON enforces strict unknown-field rejection on RunReport.
+// UnmarshalJSON enforces strict unknown-field rejection, required agent/mode fields,
+// and EOF verification on RunReport.
 func (r *RunReport) UnmarshalJSON(data []byte) error {
-	var out RunReport
-	type alias RunReport
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode((*alias)(&out)); err != nil {
+	var wire struct {
+		At              uint64  `json:"at"`
+		Machine         string  `json:"machine"`
+		Agent           *Agent  `json:"agent"`
+		Mode            *Mode   `json:"mode"`
+		OK              bool    `json:"ok"`
+		Summary         string  `json:"summary"`
+		SessionsScanned uint32  `json:"sessions_scanned"`
+		NotesBefore     *uint32 `json:"notes_before,omitempty"`
+		NotesAfter      *uint32 `json:"notes_after,omitempty"`
+	}
+	if err := decodeStrictJSON(data, &wire); err != nil {
 		return err
 	}
-	*r = out
+	if wire.Agent == nil || *wire.Agent == "" {
+		return errors.New("missing required dream run report field \"agent\"")
+	}
+	if wire.Mode == nil || *wire.Mode == "" {
+		return errors.New("missing required dream run report field \"mode\"")
+	}
+	*r = RunReport{
+		At:              wire.At,
+		Machine:         wire.Machine,
+		Agent:           *wire.Agent,
+		Mode:            *wire.Mode,
+		OK:              wire.OK,
+		Summary:         wire.Summary,
+		SessionsScanned: wire.SessionsScanned,
+		NotesBefore:     wire.NotesBefore,
+		NotesAfter:      wire.NotesAfter,
+	}
 	return nil
 }
 
-// Validate checks report bounds before persisting.
+// Validate checks report bounds and required fields before persisting.
 func (r RunReport) Validate() error {
 	if err := validateMachineName(r.Machine); err != nil {
 		return err
+	}
+	if r.Agent.ID() == "" {
+		return fmt.Errorf("unknown dream agent %q", r.Agent)
+	}
+	if r.Mode.ID() == "" {
+		return fmt.Errorf("unknown dream mode %q", r.Mode)
 	}
 	if len(r.Summary) > MaxSummaryBytes {
 		return fmt.Errorf("summary must be at most %d bytes", MaxSummaryBytes)
@@ -878,6 +937,9 @@ func CheckSkillAutoApply(files []SkillAutoApplyFile) []SkillAutoApplyBlock {
 }
 
 func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
 	if len(s) <= maxBytes {
 		return s
 	}

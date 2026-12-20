@@ -838,6 +838,19 @@ type PolicyAnswer struct {
 	HardBlockNames []string `json:"hard_block_names"`
 }
 
+// MarshalJSON ensures nil hard-block slices serialize as [] rather than null.
+func (p PolicyAnswer) MarshalJSON() ([]byte, error) {
+	type alias PolicyAnswer
+	cp := alias(p)
+	if cp.HardBlockHosts == nil {
+		cp.HardBlockHosts = []string{}
+	}
+	if cp.HardBlockNames == nil {
+		cp.HardBlockNames = []string{}
+	}
+	return json.Marshal(cp)
+}
+
 // ErrorKind categorizes why a cookie or domain was refused.
 type ErrorKind uint8
 

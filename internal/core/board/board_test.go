@@ -316,3 +316,22 @@ func TestRedactTextAndMemoryStoreContract(t *testing.T) {
 		t.Fatalf("expected QueueFull, got %v", err)
 	}
 }
+
+func TestRedactTextSingleLinePEMPreservesSubsequentLines(t *testing.T) {
+	input := "Intro line\n" +
+		"-----BEGIN RSA PRIVATE KEY-----MIIEowIBAAKCAQEA0123456789-----END RSA PRIVATE KEY-----\n" + // pre-commit:allow-secret
+		"Safe follow-up line that must remain visible."
+	got := RedactText(input)
+	if !strings.Contains(got, "Intro line") {
+		t.Errorf("missing intro line in %q", got)
+	}
+	if !strings.Contains(got, "Safe follow-up line that must remain visible.") {
+		t.Errorf("single-line PEM swallowed subsequent line: %q", got)
+	}
+	if strings.Contains(got, "MIIEowIBAAKCAQEA") || strings.Contains(got, "BEGIN RSA") {
+		t.Errorf("single-line PEM leaked key material: %q", got)
+	}
+	if !strings.Contains(got, secret.Hidden) {
+		t.Errorf("missing redaction marker in %q", got)
+	}
+}

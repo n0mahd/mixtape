@@ -149,3 +149,19 @@ type SyncAnswer struct {
 	Cookies    []WireCookie `json:"cookies"`
 	Delete     []Tombstone  `json:"delete"`
 }
+
+// MarshalJSON ensures nil slices serialize as [] rather than null.
+func (a SyncAnswer) MarshalJSON() ([]byte, error) {
+	type alias SyncAnswer
+	cp := alias(a)
+	if cp.Domains == nil {
+		cp.Domains = []string{}
+	}
+	if cp.Cookies == nil {
+		cp.Cookies = []WireCookie{}
+	}
+	if cp.Delete == nil {
+		cp.Delete = []Tombstone{}
+	}
+	return json.Marshal(cp)
+}

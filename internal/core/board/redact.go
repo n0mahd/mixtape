@@ -21,13 +21,20 @@ func RedactText(input string) string {
 	inPrivateKey := false
 	for _, rawLine := range splitLines(bounded) {
 		if inPrivateKey {
-			if strings.Contains(rawLine, "-----END ") && strings.Contains(rawLine, "PRIVATE KEY") {
+			if endIdx := strings.Index(rawLine, "-----END "); endIdx >= 0 && strings.Contains(rawLine[endIdx:], "PRIVATE KEY") {
 				inPrivateKey = false
+				afterEnd := rawLine[endIdx+len("-----END "):]
+				if beginIdx := strings.Index(afterEnd, "-----BEGIN "); beginIdx >= 0 && strings.Contains(afterEnd[beginIdx:], "PRIVATE KEY") {
+					inPrivateKey = true
+				}
 			}
 			continue
 		}
-		if strings.Contains(rawLine, "-----BEGIN ") && strings.Contains(rawLine, "PRIVATE KEY") {
-			inPrivateKey = true
+		if beginIdx := strings.Index(rawLine, "-----BEGIN "); beginIdx >= 0 && strings.Contains(rawLine[beginIdx:], "PRIVATE KEY") {
+			endIdx := strings.Index(rawLine[beginIdx:], "-----END ")
+			if endIdx < 0 || !strings.Contains(rawLine[beginIdx+endIdx:], "PRIVATE KEY") {
+				inPrivateKey = true
+			}
 			outLines = append(outLines, secret.Hidden)
 			continue
 		}

@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -376,4 +377,113 @@ func TestHexAndTimeAndWrappers(t *testing.T) {
 	if sec.Len() != 0 || sec.Expose() != "" {
 		t.Fatalf("SecretString Clear failed")
 	}
+}
+
+func TestSecretValueAndPointerRedactionAndMarshalRefusal(t *testing.T) {
+	// Compile-time interface checks for both value and pointer types.
+	var (
+		_ fmt.Stringer           = SecretBytes{}
+		_ fmt.GoStringer         = SecretBytes{}
+		_ json.Marshaler         = SecretBytes{}
+		_ encoding.TextMarshaler = SecretBytes{}
+		_ fmt.Stringer           = (*SecretBytes)(nil)
+		_ fmt.GoStringer         = (*SecretBytes)(nil)
+		_ json.Marshaler         = (*SecretBytes)(nil)
+		_ encoding.TextMarshaler = (*SecretBytes)(nil)
+
+		_ fmt.Stringer           = SecretString{}
+		_ fmt.GoStringer         = SecretString{}
+		_ json.Marshaler         = SecretString{}
+		_ encoding.TextMarshaler = SecretString{}
+		_ fmt.Stringer           = (*SecretString)(nil)
+		_ fmt.GoStringer         = (*SecretString)(nil)
+		_ json.Marshaler         = (*SecretString)(nil)
+		_ encoding.TextMarshaler = (*SecretString)(nil)
+	)
+
+	const rawText = "super-sensitive-token-value"
+	sb := NewSecretBytes([]byte(rawText))
+	ss := NewSecretString(rawText)
+
+	// Pointer and by-value fmt formatting must never leak raw bytes or string.
+	for _, tc := range []struct {
+		name string
+		got  string
+		want string
+	}{
+		{
+			name: "SecretBytes pointer",
+			got:  fmt.Sprintf("%v %+v %#v", sb, sb, sb),
+			want: "[REDACTED] [REDACTED] SecretBytes([REDACTED])",
+		},
+		{
+			name: "SecretBytes value",
+			got:  fmt.Sprintf("%v %+v %#v", *sb, *sb, *sb),
+			want: "[REDACTED] [REDACTED] SecretBytes([REDACTED])",
+		},
+		{
+			name: "SecretString pointer",
+			got:  fmt.Sprintf("%v %+v %#v", ss, ss, ss),
+			want: "[REDACTED] [REDACTED] SecretString([REDACTED])",
+		},
+		{
+			name: "SecretString value",
+			got:  fmt.Sprintf("%v %+v %#v", *ss, *ss, *ss),
+			want: "[REDACTED] [REDACTED] SecretString([REDACTED])",
+		},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, tc.got, tc.want)
+		}
+		if strings.Contains(tc.got, rawText) {
+			t.Errorf("%s leaked secret: %q", tc.name, tc.got)
+		}
+	}
+
+	// json.Marshal and MarshalText must refuse both pointer and by-value receivers.
+	if _, err := json.Marshal(sb); !errors.Is(err, ErrSecretMarshal) {
+		t.Errorf("json.Marshal(sb) = %v, want ErrSecretMarshal", err)
+	}
+	if _, err := json.Marshal(*sb); !errors.Is(err, ErrSecretMarshal) {
+		t.Errorf("json.Marshal(*sb) = %v, want ErrSecretMarshal", err)
+	}
+	if _, err := sb.MarshalText(); !errors.Is(err, ErrSecretMarshal) {
+		t.Errorf("sb.MarshalText() = %v, want ErrSecretMarshal", err)
+	}
+	if _, err := (*sb).MarshalText(); !errors.Is(err, ErrSecretMarshal) {
+		t.Errorf("(*sb).MarshalText() = %v, want ErrSecretMarshal", err)
+	}
+
+	if _, err := json.Marshal(ss); !errors.Is(err, ErrSecretMarshal) {
+		t.Errorf("json.Marshal(ss) = %v, want ErrSecretMarshal", err)
+	}
+	if _, err := json.Marshal(*ss); !errors.Is(err, ErrSecretMarshal) {
+		t.Errorf("json.Marshal(*ss) = %v, want ErrSecretMarshal", err)
+	}
+	if _, err := ss.MarshalText(); !errors.Is(err, ErrSecretMarshal) {
+		t.Errorf("ss.MarshalText() = %v, want ErrSecretMarshal", err)
+	}
+	if _, err := (*ss).MarshalText(); !errors.Is(err, ErrSecretMarshal) {
+		t.Errorf("(*ss).MarshalText() = %v, want ErrSecretMarshal", err)
+	}
+
+	// Typed-nil pointers must format cleanly without panicking.
+	var nilSB *SecretBytes
+	var nilSS *SecretString
+	gotNilSB := fmt.Sprintf("%v %+v %#v", nilSB, nilSB, nilSB)
+	if gotNilSB != "<nil> <nil> <nil>" {
+		t.Errorf("typed-nil *SecretBytes fmt = %q, want %q", gotNilSB, "<nil> <nil> <nil>")
+	}
+	gotNilSS := fmt.Sprintf("%v %+v %#v", nilSS, nilSS, nilSS)
+	if gotNilSS != "<nil> <nil> <nil>" {
+		t.Errorf("typed-nil *SecretString fmt = %q, want %q", gotNilSS, "<nil> <nil> <nil>")
+	}
+	if nilSB.Len() != 0 || nilSB.Expose() != nil {
+		t.Errorf("typed-nil *SecretBytes Len/Expose mismatch")
+	}
+	if nilSS.Len() != 0 || nilSS.Expose() != "" {
+		t.Errorf("typed-nil *SecretString Len/Expose mismatch")
+	}
+	nilSB.Clear()
+	nilSS.Clear()
 }
