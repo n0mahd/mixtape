@@ -131,12 +131,15 @@ func fetchMxtpText(ctx context.Context, rawURL string, maxBytes int64) (string, 
 	if err != nil {
 		return "", err
 	}
-	client := newMxtpHTTPClient(u.Scheme, 20*time.Second)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	return fetchMxtpTextWithClient(ctx, newMxtpHTTPClient(u.Scheme, 20*time.Second), u, maxBytes)
+}
+
+func fetchMxtpTextWithClient(ctx context.Context, client *http.Client, u *url.URL, maxBytes int64) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil) // #nosec G704 -- URL validated by validateMxtpDownloadURL or updater.ValidateReleaseURL
 	if err != nil {
 		return "", err
 	}
-	resp, err := client.Do(req)
+	resp, err := client.Do(req) // #nosec G704 -- strict per-hop redirect validation enforced by client
 	if err != nil {
 		return "", err
 	}
@@ -254,12 +257,16 @@ func prepareMxtpDestination(home string) (string, error) {
 }
 
 func installVerifiedMxtp(ctx context.Context, home, binaryURL, target, expectedSHA string) (InstallOutcome, error) {
-	if !isHex64(expectedSHA) {
-		return InstallOutcome{}, fmt.Errorf("invalid SHA-256 checksum for mxtp-%s. Nothing was installed", target)
-	}
 	u, err := validateMxtpDownloadURL(binaryURL)
 	if err != nil {
 		return InstallOutcome{}, err
+	}
+	return installVerifiedMxtpWithClient(ctx, newMxtpHTTPClient(u.Scheme, 120*time.Second), home, u, target, expectedSHA)
+}
+
+func installVerifiedMxtpWithClient(ctx context.Context, client *http.Client, home string, u *url.URL, target, expectedSHA string) (InstallOutcome, error) {
+	if !isHex64(expectedSHA) {
+		return InstallOutcome{}, fmt.Errorf("invalid SHA-256 checksum for mxtp-%s. Nothing was installed", target)
 	}
 	dest, err := prepareMxtpDestination(home)
 	if err != nil {
@@ -272,12 +279,11 @@ func installVerifiedMxtp(ctx context.Context, home, binaryURL, target, expectedS
 	}
 	tmpPath := filepath.Join(binDir, ".mxtp.tmp."+hex.EncodeToString(rnd[:]))
 
-	client := newMxtpHTTPClient(u.Scheme, 120*time.Second)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil) // #nosec G704 -- URL validated by validateMxtpDownloadURL or updater.ValidateReleaseURL
 	if err != nil {
 		return InstallOutcome{}, err
 	}
-	resp, err := client.Do(req)
+	resp, err := client.Do(req) // #nosec G704 -- strict per-hop redirect validation enforced by client
 	if err != nil {
 		return InstallOutcome{}, fmt.Errorf("download mxtp binary: %w", err)
 	}
@@ -379,13 +385,25 @@ func InstallMxtpFromGitHub(ctx context.Context, home string) (InstallOutcome, er
 	if err != nil {
 		return InstallOutcome{}, err
 	}
-	rel, err := updater.ResolveRelease(ctx, nil, os.Getenv("MIXTAPE_RELEASE_URL"))
+	overrideURL := strings.TrimSpace(os.Getenv("MIXTAPE_RELEASE_URL"))
+	rel, err := updater.ResolveRelease(ctx, nil, overrideURL)
 	if err != nil {
 		return InstallOutcome{}, err
 	}
+	overrideAuthority := ""
+	if overrideURL != "" {
+		if u, uErr := updater.ValidateHTTPSURL(overrideURL); uErr == nil {
+			overrideAuthority = updater.CanonicalHTTPSAuthority(u)
+		}
+	}
 	base := strings.TrimRight(rel.DownloadBase, "/")
 	filename := "mxtp-" + target
-	sumsText, err := fetchMxtpText(ctx, base+"/SHA256SUMS", maxMxtpTextBytes)
+	sumsURL, err := updater.ValidateReleaseURL(base+"/SHA256SUMS", overrideAuthority)
+	if err != nil {
+		return InstallOutcome{}, fmt.Errorf("download release checksums (SHA256SUMS): %w", err)
+	}
+	metaClient := updater.NewStrictHTTPClient(nil, overrideAuthority, 20*time.Second)
+	sumsText, err := fetchMxtpTextWithClient(ctx, metaClient, sumsURL, maxMxtpTextBytes)
 	if err != nil {
 		return InstallOutcome{}, fmt.Errorf("download release checksums (SHA256SUMS): %w", err)
 	}
@@ -393,7 +411,12 @@ func InstallMxtpFromGitHub(ctx context.Context, home string) (InstallOutcome, er
 	if !ok {
 		return InstallOutcome{}, fmt.Errorf("the release SHA256SUMS file has no checksum for %s. Nothing was installed", filename)
 	}
-	return installVerifiedMxtp(ctx, home, base+"/"+filename, target, expectedSHA)
+	binURL, err := updater.ValidateReleaseURL(base+"/"+filename, overrideAuthority)
+	if err != nil {
+		return InstallOutcome{}, fmt.Errorf("download mxtp binary: %w", err)
+	}
+	binClient := updater.NewStrictHTTPClient(nil, overrideAuthority, 120*time.Second)
+	return installVerifiedMxtpWithClient(ctx, binClient, home, binURL, target, expectedSHA)
 }
 
 func isSafeSandboxPathLine(line string) bool {

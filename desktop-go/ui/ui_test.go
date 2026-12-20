@@ -52,3 +52,53 @@ func TestEmbeddedUIServerHeadersAndIsolation(t *testing.T) {
 		t.Fatalf("promptOnly GET /passkey-prompt.html = %d, want 200", rec.Code)
 	}
 }
+
+func TestEmbeddedUIServerHostPinning(t *testing.T) {
+	ctx := context.Background()
+	srv, err := Start(false)
+	if err != nil {
+		t.Fatalf("Start(false) failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := srv.Close(); closeErr != nil {
+			t.Logf("close ui server: %v", closeErr)
+		}
+	})
+
+	client := &http.Client{}
+
+	// Matching Host header succeeds.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL("/index.html"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET matching host failed: %v", err)
+	}
+	if closeErr := resp.Body.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET matching host = %d, want 200", resp.StatusCode)
+	}
+
+	// Mismatched Host headers (DNS rebinding / wrong port) are rejected with 421.
+	for _, badHost := range []string{"evil.example:80", "localhost:8080", "127.0.0.1:1"} {
+		badReq, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL("/index.html"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badReq.Host = badHost
+		badResp, err := client.Do(badReq)
+		if err != nil {
+			t.Fatalf("GET with Host=%q failed: %v", badHost, err)
+		}
+		if closeErr := badResp.Body.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if badResp.StatusCode != http.StatusMisdirectedRequest {
+			t.Fatalf("GET with Host=%q = %d, want 421", badHost, badResp.StatusCode)
+		}
+	}
+}

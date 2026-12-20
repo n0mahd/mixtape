@@ -1165,6 +1165,7 @@ func (d *Daemon) newPromptPinProvider() passkey.PinProvider {
 
 // HandlePromptIPC services the 3 isolated passkey-prompt modal IPC methods.
 func (d *Daemon) HandlePromptIPC(method, _ string, params json.RawMessage) (any, error) {
+	defer clear(params)
 	switch method {
 	case "passkey_prompt_info":
 		return d.promptMgr.CurrentInfo()

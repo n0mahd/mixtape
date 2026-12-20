@@ -48,7 +48,18 @@ type Server struct {
 // NewHandler returns an http.Handler serving the allowlisted embedded UI files with strict CSP.
 // When promptOnly is true, only passkey-prompt assets are served (isolating the PIN modal).
 func NewHandler(promptOnly bool) http.Handler {
+	return NewHandlerWithHost(promptOnly, "")
+}
+
+// NewHandlerWithHost returns an http.Handler like NewHandler that also pins r.Host
+// to expectedHost (e.g. "127.0.0.1:<port>") when non-empty, rejecting mismatched
+// Host headers with 421 Misdirected Request to defend against DNS rebinding.
+func NewHandlerWithHost(promptOnly bool, expectedHost string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if expectedHost != "" && r.Host != expectedHost {
+			http.Error(w, "misdirected host", http.StatusMisdirectedRequest)
+			return
+		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -90,9 +101,10 @@ func Start(promptOnly bool) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("bind local UI server: %w", err)
 	}
-	origin := "http://" + ln.Addr().String()
+	boundHost := ln.Addr().String()
+	origin := "http://" + boundHost
 	srv := &http.Server{
-		Handler:           NewHandler(promptOnly),
+		Handler:           NewHandlerWithHost(promptOnly, boundHost),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	s := &Server{

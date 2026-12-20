@@ -154,6 +154,12 @@ func TestStrictHTTPSAllowlistAndRedirectRefusal(t *testing.T) {
 	}))
 	defer plainSrv.Close()
 
+	// Second TLS server on a different port to test cross-port redirect refusal.
+	otherPortSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otherPortSrv.Close()
+
 	// Disallowed HTTPS host simulated via second TLS server (different host check).
 	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -161,6 +167,10 @@ func TestStrictHTTPSAllowlistAndRedirectRefusal(t *testing.T) {
 			http.Redirect(w, r, plainSrv.URL+"/releases/tag/v9.9.9", http.StatusFound)
 		case "/evil-host/releases/latest":
 			http.Redirect(w, r, "https://evil.example/releases/tag/v9.9.9", http.StatusFound)
+		case "/cross-port/releases/latest":
+			http.Redirect(w, r, otherPortSrv.URL+"/cross-port/releases/tag/v9.9.9", http.StatusFound)
+		case "/cross-port-dl":
+			http.Redirect(w, r, otherPortSrv.URL+"/dl/SHA256SUMS", http.StatusFound)
 		case "/loop/releases/latest":
 			http.Redirect(w, r, "/loop/releases/latest", http.StatusFound)
 		case "/good/releases/latest":
@@ -191,18 +201,85 @@ func TestStrictHTTPSAllowlistAndRedirectRefusal(t *testing.T) {
 		t.Fatal("expected redirect to evil.example to be refused")
 	}
 
-	// 4. Redirect loop (>5 hops) refused.
-	if _, err := ResolveRelease(ctx, tr, tlsSrv.URL+"/loop/releases/latest"); err == nil {
+	// 4. Cross-port redirect on same host from override URL refused fail-closed.
+	if _, err := ResolveRelease(ctx, tr, tlsSrv.URL+"/cross-port/releases/latest"); err == nil {
+		t.Fatal("expected cross-port redirect from override URL to be refused")
+	}
+
+	// 5. Cross-port redirect during downloadText refused fail-closed.
+	overrideURL, parseErr := ValidateHTTPSURL(tlsSrv.URL)
+	if parseErr != nil {
+		t.Fatal(parseErr)
+	}
+	if _, dlErr := downloadText(ctx, tr, tlsSrv.URL+"/cross-port-dl", CanonicalHTTPSAuthority(overrideURL), MaxTextBytes); dlErr == nil {
+		t.Fatal("expected cross-port redirect in downloadText to be refused")
+	}
+
+	// 6. Redirect loop (>5 hops) refused.
+	if _, loopErr := ResolveRelease(ctx, tr, tlsSrv.URL+"/loop/releases/latest"); loopErr == nil {
 		t.Fatal("expected redirect loop to be refused")
 	}
 
-	// 5. Valid same-host HTTPS redirect accepted and pinned to tag v2.4.0.
+	// 7. Valid same-host/same-port HTTPS redirect accepted and pinned to tag v2.4.0.
 	rel, err := ResolveRelease(ctx, tr, tlsSrv.URL+"/good/releases/latest")
 	if err != nil {
 		t.Fatalf("expected valid TLS redirect to succeed, got: %v", err)
 	}
 	if rel.Tag != "v2.4.0" || rel.DownloadBase != tlsSrv.URL+"/good/releases/download/v2.4.0" {
 		t.Fatalf("unexpected resolved release: %+v", rel)
+	}
+}
+
+func TestValidateReleaseURLPortPinning(t *testing.T) {
+	// Allowed GitHub release hosts on default or explicit port 443.
+	for _, okURL := range []string{
+		"https://github.com/n0mahd/mixtape/releases/latest",
+		"https://github.com:443/n0mahd/mixtape/releases/latest",
+		"https://objects.githubusercontent.com/github-production-release-asset/123",
+		"https://objects.githubusercontent.com:443/github-production-release-asset/123",
+		"https://release-assets.githubusercontent.com/asset.tar.gz",
+		"https://github-releases.githubusercontent.com/asset.tar.gz",
+	} {
+		if _, err := ValidateReleaseURL(okURL, ""); err != nil {
+			t.Fatalf("ValidateReleaseURL(%q, \"\") unexpected error: %v", okURL, err)
+		}
+	}
+
+	// Non-443 ports on allowlisted GitHub hosts MUST be rejected fail-closed.
+	for _, badURL := range []string{
+		"https://github.com:8443/n0mahd/mixtape/releases/latest",
+		"https://objects.githubusercontent.com:8443/asset.tar.gz",
+		"https://release-assets.githubusercontent.com:8080/asset.tar.gz",
+		"https://github-releases.githubusercontent.com:9443/asset.tar.gz",
+		"http://github.com/n0mahd/mixtape/releases/latest",
+		"https://evil.example/n0mahd/mixtape/releases/latest",
+	} {
+		if _, err := ValidateReleaseURL(badURL, ""); err == nil {
+			t.Fatalf("ValidateReleaseURL(%q, \"\") should have failed", badURL)
+		}
+	}
+
+	// Override authority enforces exact canonical host:port matching.
+	if _, err := ValidateReleaseURL("https://127.0.0.1:12345/releases/tag/v1.0.0", "127.0.0.1:12345"); err != nil {
+		t.Fatalf("expected exact override host:port match to succeed: %v", err)
+	}
+	if _, err := ValidateReleaseURL("https://127.0.0.1:9999/releases/tag/v1.0.0", "127.0.0.1:12345"); err == nil {
+		t.Fatal("expected cross-port override URL (127.0.0.1:12345 -> 127.0.0.1:9999) to be rejected")
+	}
+	if _, err := ValidateReleaseURL("https://mirror.example.com:443/releases/tag/v1.0.0", "mirror.example.com"); err != nil {
+		t.Fatalf("expected canonical default port 443 match to succeed: %v", err)
+	}
+	if _, err := ValidateReleaseURL("https://mirror.example.com:8443/releases/tag/v1.0.0", "mirror.example.com"); err == nil {
+		t.Fatal("expected non-443 port against default-443 override to be rejected")
+	}
+
+	// Initial non-443 GitHub URL rejected by downloadText & downloadFileWithSHA256.
+	ctx := context.Background()
+	if _, err := downloadText(ctx, nil, "https://github.com:8443/n0mahd/mixtape/releases/download/v1.0.0/SHA256SUMS", "", MaxTextBytes); err == nil {
+		t.Fatal("expected downloadText to reject https://github.com:8443")
+	}
+	if _, _, err := downloadFileWithSHA256(ctx, nil, "https://objects.githubusercontent.com:8443/asset.tar.gz", "", filepath.Join(t.TempDir(), "out"), MaxArchiveBytes); err == nil {
+		t.Fatal("expected downloadFileWithSHA256 to reject https://objects.githubusercontent.com:8443")
 	}
 }
 
@@ -422,7 +499,7 @@ func TestDownloadVerifyAtomicSwapAndRollback(t *testing.T) {
 	}
 
 	// 1. Bad SHA256SUMS MUST fail closed and leave existing binaries untouched.
-	_, err = DownloadAndApplyFromRelease(context.Background(), tlsSrv.Client().Transport, u.Hostname(), rel, PlatformLinuxX8664, target, MaxArchiveBytes, nil)
+	_, err = DownloadAndApplyFromRelease(context.Background(), tlsSrv.Client().Transport, CanonicalHTTPSAuthority(u), rel, PlatformLinuxX8664, target, MaxArchiveBytes, nil)
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "sha-256 verification failed") {
 		t.Fatalf("expected SHA-256 failure, got %v", err)
 	}
@@ -434,7 +511,7 @@ func TestDownloadVerifyAtomicSwapAndRollback(t *testing.T) {
 	// 2. Valid SHA256SUMS swaps all three binaries atomically!
 	serveBadSums = false
 	var stages []UpdateState
-	outcome, err := DownloadAndApplyFromRelease(context.Background(), tlsSrv.Client().Transport, u.Hostname(), rel, PlatformLinuxX8664, target, MaxArchiveBytes, func(st UpdateState) {
+	outcome, err := DownloadAndApplyFromRelease(context.Background(), tlsSrv.Client().Transport, CanonicalHTTPSAuthority(u), rel, PlatformLinuxX8664, target, MaxArchiveBytes, func(st UpdateState) {
 		stages = append(stages, st)
 	})
 	if err != nil {

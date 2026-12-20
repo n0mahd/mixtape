@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -576,6 +577,33 @@ func ValidateHTTPSURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// CanonicalHTTPSAuthority returns the canonical lowercase "host:port" for an HTTPS URL,
+// defaulting an omitted port to "443".
+func CanonicalHTTPSAuthority(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	return net.JoinHostPort(strings.ToLower(u.Hostname()), port)
+}
+
+func normalizeOverrideAuthority(overrideAuthority string) (string, bool) {
+	trimmed := strings.TrimSpace(overrideAuthority)
+	if trimmed == "" {
+		return "", false
+	}
+	if host, port, err := net.SplitHostPort(trimmed); err == nil {
+		if host == "" || port == "" {
+			return "", false
+		}
+		return net.JoinHostPort(strings.ToLower(host), port), true
+	}
+	if strings.Contains(trimmed, ":") {
+		return "", false
+	}
+	return net.JoinHostPort(strings.ToLower(trimmed), "443"), true
+}
+
 // IsAllowedReleaseHost checks whether host is an allowed GitHub release host or matches overrideHost.
 func IsAllowedReleaseHost(host, overrideHost string) bool {
 	h := strings.ToLower(host)
@@ -591,6 +619,34 @@ func IsAllowedReleaseHost(host, overrideHost string) bool {
 	default:
 		return false
 	}
+}
+
+// ValidateReleaseURL enforces strict HTTPS-only URLs and pins either:
+//   - allowlisted GitHub release hosts on port 443 (empty or "443") when overrideAuthority is empty, or
+//   - exact canonical host:port matching when overrideAuthority is configured.
+func ValidateReleaseURL(rawURL, overrideAuthority string) (*url.URL, error) {
+	u, err := ValidateHTTPSURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if overrideAuthority != "" {
+		expected, ok := normalizeOverrideAuthority(overrideAuthority)
+		if !ok {
+			return nil, fmt.Errorf("invalid release override authority %q", overrideAuthority)
+		}
+		got := CanonicalHTTPSAuthority(u)
+		if got != expected {
+			return nil, fmt.Errorf("refusing disallowed release host/port %q (expected %q)", got, expected)
+		}
+		return u, nil
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return nil, fmt.Errorf("refusing non-443 port %q on GitHub release host %q", port, u.Hostname())
+	}
+	if !IsAllowedReleaseHost(u.Hostname(), "") {
+		return nil, fmt.Errorf("refusing disallowed host %q", u.Hostname())
+	}
+	return u, nil
 }
 
 // ExtractReleaseFromEffectiveURL extracts release metadata strictly pinned to
@@ -641,8 +697,9 @@ func ExtractReleaseFromEffectiveURL(effective, overrideBase string) (ResolvedRel
 }
 
 // NewStrictHTTPClient constructs an HTTPS-only TLS 1.2+ HTTP client that validates EVERY
-// redirect hop against ValidateHTTPSURL and IsAllowedReleaseHost (max 5 redirects).
-func NewStrictHTTPClient(baseTransport http.RoundTripper, overrideHost string, timeout time.Duration) *http.Client {
+// redirect hop against ValidateReleaseURL (port-443 GitHub allowlist or exact override host:port,
+// max 5 redirects).
+func NewStrictHTTPClient(baseTransport http.RoundTripper, overrideAuthority string, timeout time.Duration) *http.Client {
 	tr := baseTransport
 	if tr == nil {
 		tr = &http.Transport{
@@ -659,12 +716,8 @@ func NewStrictHTTPClient(baseTransport http.RoundTripper, overrideHost string, t
 			if len(via) > maxRedirects {
 				return errors.New("too many redirects while fetching update")
 			}
-			u, err := ValidateHTTPSURL(req.URL.String())
-			if err != nil {
+			if _, err := ValidateReleaseURL(req.URL.String(), overrideAuthority); err != nil {
 				return fmt.Errorf("refusing redirect to %q: %w", req.URL.String(), err)
-			}
-			if !IsAllowedReleaseHost(u.Hostname(), overrideHost) {
-				return fmt.Errorf("refusing redirect to disallowed host %q", u.Hostname())
 			}
 			return nil
 		},
@@ -684,7 +737,7 @@ func ResolveRelease(ctx context.Context, transport http.RoundTripper, overrideUR
 			if bErr != nil || bu.RawQuery != "" {
 				return ResolvedRelease{}, errors.New("release URL override (MIXTAPE_RELEASE_URL) must use https:// without query parameters")
 			}
-			return resolveViaRedirect(ctx, transport, trimmed, base, bu.Hostname())
+			return resolveViaRedirect(ctx, transport, trimmed, base, CanonicalHTTPSAuthority(bu))
 		}
 		segs := strings.Split(strings.Trim(u.Path, "/"), "/")
 		last := ""
@@ -708,14 +761,18 @@ func ResolveRelease(ctx context.Context, transport http.RoundTripper, overrideUR
 	return resolveViaRedirect(ctx, transport, GitHubReleasesLatest, "", "")
 }
 
-func resolveViaRedirect(ctx context.Context, transport http.RoundTripper, latestURL, overrideBase, overrideHost string) (ResolvedRelease, error) {
-	client := NewStrictHTTPClient(transport, overrideHost, 30*time.Second)
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, latestURL, nil) // #nosec G704 -- validated HTTPS allowlisted release URL
+func resolveViaRedirect(ctx context.Context, transport http.RoundTripper, latestURL, overrideBase, overrideAuthority string) (ResolvedRelease, error) {
+	u, err := ValidateReleaseURL(latestURL, overrideAuthority)
+	if err != nil {
+		return ResolvedRelease{}, err
+	}
+	client := NewStrictHTTPClient(transport, overrideAuthority, 30*time.Second)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u.String(), nil) // #nosec G704 -- validated HTTPS allowlisted release URL
 	if err != nil {
 		return ResolvedRelease{}, fmt.Errorf("build release check request: %w", err)
 	}
 	req.Header.Set("User-Agent", "MixtapeDesktop-Updater")
-	resp, err := client.Do(req) // #nosec G704 -- per-hop strict HTTPS/host allowlist enforced by CheckRedirect
+	resp, err := client.Do(req) // #nosec G704 -- per-hop strict HTTPS/host/port allowlist enforced by CheckRedirect
 	if err != nil {
 		return ResolvedRelease{}, fmt.Errorf("couldn't reach GitHub to find the latest Mixtape release: %w", err)
 	}
@@ -735,15 +792,12 @@ func resolveViaRedirect(ctx context.Context, transport http.RoundTripper, latest
 	return resolved, nil
 }
 
-func downloadText(ctx context.Context, transport http.RoundTripper, rawURL, overrideHost string, maxBytes int64) (string, error) {
-	u, err := ValidateHTTPSURL(rawURL)
+func downloadText(ctx context.Context, transport http.RoundTripper, rawURL, overrideAuthority string, maxBytes int64) (string, error) {
+	u, err := ValidateReleaseURL(rawURL, overrideAuthority)
 	if err != nil {
 		return "", err
 	}
-	if !IsAllowedReleaseHost(u.Hostname(), overrideHost) {
-		return "", fmt.Errorf("refusing download from disallowed host %q", u.Hostname())
-	}
-	client := NewStrictHTTPClient(transport, overrideHost, metaTimeout)
+	client := NewStrictHTTPClient(transport, overrideAuthority, metaTimeout)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return "", err
@@ -770,15 +824,12 @@ func downloadText(ctx context.Context, transport http.RoundTripper, rawURL, over
 	return string(data), nil
 }
 
-func downloadFileWithSHA256(ctx context.Context, transport http.RoundTripper, rawURL, overrideHost, destPath string, maxBytes int64) (int64, string, error) {
-	u, err := ValidateHTTPSURL(rawURL)
+func downloadFileWithSHA256(ctx context.Context, transport http.RoundTripper, rawURL, overrideAuthority, destPath string, maxBytes int64) (int64, string, error) {
+	u, err := ValidateReleaseURL(rawURL, overrideAuthority)
 	if err != nil {
 		return 0, "", err
 	}
-	if !IsAllowedReleaseHost(u.Hostname(), overrideHost) {
-		return 0, "", fmt.Errorf("refusing download from disallowed host %q", u.Hostname())
-	}
-	client := NewStrictHTTPClient(transport, overrideHost, archiveTimeout)
+	client := NewStrictHTTPClient(transport, overrideAuthority, archiveTimeout)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return 0, "", err
@@ -846,7 +897,7 @@ type ApplyOutcome struct {
 func DownloadAndApplyFromRelease(
 	ctx context.Context,
 	transport http.RoundTripper,
-	overrideHost string,
+	overrideAuthority string,
 	release ResolvedRelease,
 	platform DesktopPlatform,
 	target InstallTarget,
@@ -858,7 +909,7 @@ func DownloadAndApplyFromRelease(
 	}
 	assetName := platform.AssetName()
 	base := strings.TrimRight(strings.TrimSpace(release.DownloadBase), "/")
-	if _, err := ValidateHTTPSURL(base); err != nil {
+	if _, err := ValidateReleaseURL(base, overrideAuthority); err != nil {
 		return ApplyOutcome{}, err
 	}
 
@@ -867,7 +918,7 @@ func DownloadAndApplyFromRelease(
 	}
 
 	sumsURL := base + "/SHA256SUMS"
-	sumsText, err := downloadText(ctx, transport, sumsURL, overrideHost, MaxTextBytes)
+	sumsText, err := downloadText(ctx, transport, sumsURL, overrideAuthority, MaxTextBytes)
 	if err != nil {
 		return ApplyOutcome{}, fmt.Errorf("couldn't download release checksums (SHA256SUMS): %w", err)
 	}
@@ -888,7 +939,7 @@ func DownloadAndApplyFromRelease(
 
 	archivePath := filepath.Join(stageDir, assetName)
 	assetURL := base + "/" + assetName
-	nBytes, actualSHA, err := downloadFileWithSHA256(ctx, transport, assetURL, overrideHost, archivePath, maxBytes)
+	nBytes, actualSHA, err := downloadFileWithSHA256(ctx, transport, assetURL, overrideAuthority, archivePath, maxBytes)
 	if err != nil {
 		return ApplyOutcome{}, fmt.Errorf("couldn't download Mixtape Desktop update: %w", err)
 	}
@@ -1467,10 +1518,10 @@ func (m *Manager) InstallUpdate(ctx context.Context, onChange func(UpdateStatus)
 		return checked, nil
 	}
 
-	overrideHost := ""
+	overrideAuthority := ""
 	if ov := strings.TrimSpace(os.Getenv("MIXTAPE_RELEASE_URL")); ov != "" {
 		if u, err := ValidateHTTPSURL(ov); err == nil {
-			overrideHost = u.Hostname()
+			overrideAuthority = CanonicalHTTPSAuthority(u)
 		}
 	}
 
@@ -1478,7 +1529,7 @@ func (m *Manager) InstallUpdate(ctx context.Context, onChange func(UpdateStatus)
 	outcome, applyErr := DownloadAndApplyFromRelease(
 		ctx,
 		m.transport,
-		overrideHost,
+		overrideAuthority,
 		release,
 		cap.platform,
 		cap.target,
