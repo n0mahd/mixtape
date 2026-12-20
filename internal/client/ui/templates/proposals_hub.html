@@ -1,0 +1,14 @@
+<div>
+  {{if .Error}}
+    <p class="muted">{{.Error}}</p>
+  {{else if .Items}}
+    {{range .Items}}
+    <div class="row">
+      <div><strong>{{.Name}}</strong> <span class="muted">({{.Kind}})</span></div>
+      <div>{{.State}}{{if .Note}} · <span class="muted">{{.Note}}</span>{{end}}</div>
+    </div>
+    {{end}}
+  {{else}}
+    <p class="muted">No proposals from this machine on the hub.</p>
+  {{end}}
+</div>

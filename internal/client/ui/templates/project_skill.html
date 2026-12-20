@@ -1,0 +1,10 @@
+{{define "content"}}
+<div class="card">
+  <p class="muted">{{.Shown}} · {{.RelPath}}</p>
+  <form method="post" action="{{.Page.Base}}projects/{{.Project}}/{{.Skill}}">
+    <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+    <p><textarea name="content" aria-label="SKILL.md content">{{.Content}}</textarea></p>
+    <p><button type="submit">Save &amp; commit locally</button></p>
+  </form>
+</div>
+{{end}}

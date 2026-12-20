@@ -1,0 +1,32 @@
+{{define "content"}}
+<h2>Waiting in outbox</h2>
+<div class="card">
+  {{if .Waiting}}
+    {{range .Waiting}}
+    <div class="row">
+      <div>
+        <strong>{{.Name}}</strong> <span class="muted">({{.Kind}} · {{.Found}})</span>
+      </div>
+      <form method="post" action="{{$.Page.Base}}proposals/remove">
+        <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+        <input type="hidden" name="key" value="{{.Key}}">
+        <button type="submit" class="secondary">Remove</button>
+      </form>
+    </div>
+    {{end}}
+    <p>
+      <form method="post" action="{{.Page.Base}}proposals/send">
+        <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+        <button type="submit">Send now</button>
+      </form>
+    </p>
+  {{else}}
+    <p class="muted">No proposals waiting in this machine's outbox.</p>
+  {{end}}
+</div>
+
+<h2>On the hub</h2>
+<div class="card" data-load="{{.Page.Base}}proposals/hub">
+  <p class="muted">Loading hub proposal statuses…</p>
+</div>
+{{end}}

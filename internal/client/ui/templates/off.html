@@ -1,0 +1,10 @@
+{{define "content"}}
+<p class="muted">Items turned off here stay off on this machine only (~/.config/mixtape/overrides.toml).</p>
+<div class="card">
+  {{if .Rows}}
+    {{range .Rows}}{{template "switch_row" .}}{{end}}
+  {{else}}
+    <p class="muted">No synced skills or hooks found on this machine yet.</p>
+  {{end}}
+</div>
+{{end}}
