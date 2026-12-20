@@ -101,48 +101,7 @@ func (s *State) HandleInstallScript(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	origin := s.Writer.Origin
-	body := fmt.Sprintf(`#!/bin/sh
-# Installs mxtp for this account and pairs it with the Mixtape hub at %s.
-# Usage: curl -fsSL %s/install | sh -s -- <pairing code>
-set -eu
-if [ -z "${1:-}" ]; then
-  echo "Give the pairing code from the hub's Machines page." >&2
-  exit 1
-fi
-code="$*"
-hub="%s"
-case "$(uname -s)" in
-  Linux) os=linux ;;
-  Darwin) os=macos ;;
-  *) echo "mxtp isn't available for $(uname -s) yet." >&2; exit 1 ;;
-esac
-case "$(uname -m)" in
-  x86_64|amd64) arch=x86_64 ;;
-  aarch64|arm64) arch=aarch64 ;;
-  *) echo "mxtp isn't available for $(uname -m) yet." >&2; exit 1 ;;
-esac
-case "$os-$arch" in
-%s  *) echo "This hub has no mxtp build for $os on $arch." >&2; exit 1 ;;
-esac
-tmp="$(mktemp)"
-trap 'rm -f "$tmp"' EXIT
-status="$(curl -sSL -w '%%{http_code}' -o "$tmp" "$hub/install/mxtp-$os-$arch")" || {
-  echo "Couldn't download mxtp from $hub. Nothing was installed or paired." >&2
-  exit 1
-}
-if [ "$status" != 200 ]; then
-  echo "The hub refused the download (HTTP $status)." >&2
-  exit 1
-fi
-if command -v sha256sum >/dev/null 2>&1; then
-  echo "$sum  $tmp" | sha256sum -c --quiet -
-else
-  echo "$sum  $tmp" | shasum -a 256 -c --quiet -
-fi
-mkdir -p "$HOME/.local/bin"
-install -m 755 "$tmp" "$HOME/.local/bin/mxtp"
-"$HOME/.local/bin/mxtp" pair "$hub" "$code"
-`, origin, origin, origin, sums.String())
+	body := installScriptText(origin, sums.String())
 	w.WriteHeader(http.StatusOK)
 	_, wErr := io.WriteString(w, body)
 	ignoreErr(wErr)

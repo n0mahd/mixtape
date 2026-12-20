@@ -113,6 +113,40 @@ func (s *ReleaseStore) Numbers() []uint64 {
 	return out
 }
 
+// DecodeManifest decodes the base64url (or standard base64) manifest payload
+// inside a SignedRelease.
+func DecodeManifest(rel *mcrypto.SignedRelease) (mcrypto.Manifest, bool) {
+	if rel == nil || rel.Manifest == "" {
+		return mcrypto.Manifest{}, false
+	}
+	raw, err := mcrypto.DecodeBase64URL(rel.Manifest)
+	if err != nil {
+		return mcrypto.Manifest{}, false
+	}
+	var m mcrypto.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return mcrypto.Manifest{}, false
+	}
+	return m, true
+}
+
+// DecodeCatalogManifest decodes rel's manifest into a catalog.Manifest for
+// store.ReviewUpdate.
+func DecodeCatalogManifest(rel *mcrypto.SignedRelease) (catalog.Manifest, bool) {
+	if rel == nil || rel.Manifest == "" {
+		return catalog.Manifest{}, false
+	}
+	raw, err := mcrypto.DecodeBase64URL(rel.Manifest)
+	if err != nil {
+		return catalog.Manifest{}, false
+	}
+	var m catalog.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return catalog.Manifest{}, false
+	}
+	return m, true
+}
+
 // Get reads a single SignedRelease by number.
 func (s *ReleaseStore) Get(number uint64) (*mcrypto.SignedRelease, bool) {
 	data, err := os.ReadFile(s.path(number))

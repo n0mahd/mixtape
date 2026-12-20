@@ -302,7 +302,7 @@ type RateLimits struct {
 func NewRateLimits() *RateLimits {
 	return &RateLimits{
 		buckets: make(map[string][]time.Time),
-		now:     time.Now,
+		now:     Now,
 	}
 }
 
@@ -406,8 +406,8 @@ func NewAuth() *Auth {
 		ConfirmHandoffs: NewConfirmHandoffs(),
 		secureCookie:    true,
 		sameSite:        http.SameSiteStrictMode,
-		nowUnix:         unixNow,
-		nowMono:         time.Now,
+		nowUnix:         NowUnix,
+		nowMono:         Now,
 	}
 }
 

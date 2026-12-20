@@ -44,6 +44,8 @@ var neverCompressPrefixes = []string{
 	"/setup/",
 	"/mcp/approve/",
 	"/mcp/connect/",
+	"/board/preview/",
+	"/api/board/preview/",
 }
 
 var neverCompressExact = map[string]struct{}{
@@ -152,6 +154,32 @@ func (g GzipEncoder) NewWriter(w io.Writer) (io.WriteCloser, error) {
 	return gzip.NewWriterLevel(w, level)
 }
 
+// ArtifactPassthroughMarker is implemented by security-header response writers
+// so sandboxed artifact and Work Board preview handlers can keep their own CSP
+// and security headers untouched.
+type ArtifactPassthroughMarker interface {
+	SetArtifactPassthrough()
+}
+
+// MarkArtifactPassthrough marks w so the hub's security-headers middleware
+// preserves handler-set sandbox headers (stripping HSTS only on localhost).
+func MarkArtifactPassthrough(w http.ResponseWriter) {
+	for range 32 {
+		if w == nil {
+			return
+		}
+		if m, ok := w.(ArtifactPassthroughMarker); ok {
+			m.SetArtifactPassthrough()
+			return
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return
+		}
+		w = u.Unwrap()
+	}
+}
+
 // NoCompressMarker is implemented by response writers wrapped with
 // CompressMiddleware so handlers showing one-time secrets or streaming bodies
 // can opt out of compression dynamically.
@@ -231,6 +259,11 @@ func CompressMiddleware(enc Compressor) func(http.Handler) http.Handler {
 	encoding := enc.Encoding()
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/static/") || r.URL.Path == "/sw.js" {
+				// Static assets handle their own precompressed br/gzip negotiation.
+				next.ServeHTTP(w, r)
+				return
+			}
 			if !MayCompress(r.URL.Path, r.Header) || !acceptsEncoding(r.Header, encoding) {
 				// Strip Accept-Encoding downstream so nothing else compresses.
 				rCopy := r.Clone(r.Context())

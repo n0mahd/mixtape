@@ -84,9 +84,9 @@ type BoardOverviewBanner struct {
 // Heading formats the banner count heading.
 func (b BoardOverviewBanner) Heading() string {
 	if b.Count == 1 {
-		return "1 workstream needs you"
+		return "1 item needs you"
 	}
-	return fmt.Sprintf("%d workstreams need you", b.Count)
+	return fmt.Sprintf("%d items need you", b.Count)
 }
 
 // OfferKind selects the CTA rendered on a Get started step.

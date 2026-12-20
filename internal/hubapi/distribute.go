@@ -124,7 +124,9 @@ func TryAutoRelease(ctx context.Context, s *State) AutoReleaseOutcome {
 	return outcome
 }
 
-func manifestEqualContent(a, b mcrypto.Manifest) bool {
+// ManifestEqualContent reports whether two manifests pin identical sources,
+// owner keys, projects, delegation revocation floor, and client builds.
+func ManifestEqualContent(a, b mcrypto.Manifest) bool {
 	if len(a.Sources) != len(b.Sources) || len(a.Projects) != len(b.Projects) ||
 		len(a.OwnerKeys) != len(b.OwnerKeys) || len(a.ClientBuilds) != len(b.ClientBuilds) {
 		return false
@@ -253,7 +255,7 @@ func runAutoReleaseRound(ctx context.Context, s *State, w *Writer) AutoReleaseOu
 					}
 				}
 			}
-			if manifestEqualContent(pm, manifest) {
+			if ManifestEqualContent(pm, manifest) {
 				w.GitLock.Unlock()
 				return AutoReleaseOutcome{Status: AutoReleaseUpToDate, Number: prevNum}
 			}
@@ -350,7 +352,7 @@ func (s *State) HandleAPIPair(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusBadRequest, fmt.Sprintf("This hub's address is %s; pair using that.\n", s.Writer.Origin))
 		return
 	}
-	outcome, err := signer.RedeemPairingCode(s.Writer.StateDir, req.Code)
+	outcome, err := RedeemPairingCode(s.Writer.StateDir, req.Code)
 	if err != nil {
 		writePlain(w, http.StatusBadRequest, err.Error()+"\n")
 		return
@@ -621,7 +623,7 @@ func (s *State) HandleAdminPairCode(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireCLI(w, r); !ok {
 		return
 	}
-	tok, err := signer.IssuePairingCode(s.Writer.StateDir, PairingTTL)
+	tok, err := IssuePairingCode(s.Writer.StateDir, PairingTTL)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -870,7 +872,7 @@ func (s *State) HandleSendStart(w http.ResponseWriter, r *http.Request) {
 		ManifestBytes: manifestBytes,
 		Manifest:      manifest,
 		Session:       sessID,
-		ExpiresAt:     time.Now().Add(5 * time.Minute),
+		ExpiresAt:     webauth.Now().Add(10 * time.Minute),
 	}
 	s.Writer.pendingMu.Unlock()
 
@@ -915,7 +917,7 @@ func (s *State) HandleSendFinish(w http.ResponseWriter, r *http.Request) {
 		delete(s.Writer.pending, req.ID)
 	}
 	s.Writer.pendingMu.Unlock()
-	if !exists || time.Now().After(pending.ExpiresAt) || !webauth.SameSecret(pending.Session, sessID) {
+	if !exists || webauth.Now().After(pending.ExpiresAt) || !webauth.SameSecret(pending.Session, sessID) {
 		writeJSONError(w, http.StatusBadRequest, "Pending update expired or not found.")
 		return
 	}

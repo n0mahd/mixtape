@@ -573,7 +573,7 @@ func ClientIsActive(stateDir, clientID string) bool {
 
 // IssueLocalPairingCode mints a 15-minute single-use pairing code in stateDir.
 func IssueLocalPairingCode(stateDir string) (string, error) {
-	tok, err := signer.IssuePairingCode(stateDir, hubapi.PairingTTL)
+	tok, err := hubapi.IssuePairingCode(stateDir, hubapi.PairingTTL)
 	if err != nil {
 		return "", fmt.Errorf("can't write the pairing code: %w", err)
 	}

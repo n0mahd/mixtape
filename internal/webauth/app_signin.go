@@ -94,7 +94,7 @@ func NewHandoffStore[P any, A any]() *HandoffStore[P, A] {
 		entries: make(map[string]*handoffEntry[P, A]),
 		ttl:     HandoffTTL,
 		maxWait: MaxWaitingHandoffs,
-		now:     time.Now,
+		now:     Now,
 	}
 }
 

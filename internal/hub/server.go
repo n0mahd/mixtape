@@ -21,7 +21,6 @@ import (
 	"github.com/n0mahd/mixtape/internal/keystore"
 	"github.com/n0mahd/mixtape/internal/relay"
 	"github.com/n0mahd/mixtape/internal/safefs"
-	"github.com/n0mahd/mixtape/internal/signer"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/tailscale"
 	"github.com/n0mahd/mixtape/internal/web"
@@ -133,8 +132,9 @@ func runSetupCLI(home string, _ []string, stdout, stderr io.Writer) int {
 		writeLine(stderr, "mxtp hub: public_url isn't set in the config, so Mixtape is read-only and has no passkeys")
 		return 1
 	}
+	webauth.EnableTestClockForOrigin(cfg.PublicURL)
 	stateDir := ResolveStateDir(home, cfg)
-	tok, err := signer.IssueSetupLink(stateDir, 15*time.Minute)
+	tok, err := hubapi.IssueSetupLink(stateDir, 15*time.Minute)
 	if err != nil {
 		writeLine(stderr, "mxtp hub: can't write the setup link: "+err.Error())
 		return 1
@@ -200,7 +200,7 @@ func runPairCodeCLI(home string, _ []string, stdout, stderr io.Writer) int {
 		cmd := hubapi.InstallCommand(origin, code)
 		writeLine(stdout, fmt.Sprintf("On the machine, as the account Mixtape should manage (works once, for 15 minutes):\n\n  %s\n\nOr from another computer:\n\n  ssh you@machine '%s'", cmd, cmd))
 	} else {
-		writeLine(stdout, fmt.Sprintf("Pairing code (works once, for 15 minutes):\n\n  Hub:  %s\n  Code: %s\n\nPaste these into Mixtape Desktop, or run on a machine where mxtp is already installed:\n\n  mxtp pair %s %s", origin, code, origin, code))
+		writeLine(stdout, fmt.Sprintf("Pairing code (works once, for 15 minutes):\n\n  Hub:  %s\n  Code: %s\n\nPaste these into Mixtape Desktop, or run on a machine where mxtp is already installed:\n\n  mxtp pair %s %s\n\nNote: %s (Only needed for `curl %s/install | sh`.)", origin, code, origin, code, hubapi.NoBuildsMessage, origin))
 	}
 	return 0
 }
@@ -472,7 +472,7 @@ func Serve(ctx context.Context, cfg Config, opts ServeOptions) (string, error) {
 	}
 
 	if plan.Mode == AuthModePasskey && writer != nil && !writer.Signer.HasKeys() {
-		tok, tErr := signer.IssueSetupLink(stateDir, 15*time.Minute)
+		tok, tErr := hubapi.IssueSetupLink(stateDir, 15*time.Minute)
 		if tErr == nil {
 			link := strings.TrimRight(writer.Origin, "/") + "/setup/" + tok.Expose()
 			writeLine(opts.Stderr, fmt.Sprintf("\nOpen this one-time link to register your first passkey: %s\n(Works once, for 15 minutes. Run `mxtp hub setup` anytime for a new link.)\n", link))
@@ -482,9 +482,11 @@ func Serve(ctx context.Context, cfg Config, opts ServeOptions) (string, error) {
 	state := hubapi.NewState(sources, hubName, cfg.Machines, writer)
 	defer state.Close()
 
-	// Configure bubblewrap isolation walls on MCP gateway.
+	// Configure bubblewrap isolation walls on MCP gateway and log status on startup.
+	iso := gateway.DetectIsolationFromEnv()
+	writeLine(opts.Stderr, iso.Describe())
 	walls := gateway.Walls{
-		Isolation: gateway.DetectIsolationFromEnv(),
+		Isolation: iso,
 		Hidden:    collectHiddenPaths(opts.Home, cfg, stateDir, projects),
 	}
 	state.WithHubWalls(walls)
@@ -583,6 +585,19 @@ func Serve(ctx context.Context, cfg Config, opts ServeOptions) (string, error) {
 		if lErr != nil {
 			return "", lErr
 		}
+		ownUID, pErr := checkSocketDirPrivate(sockPath)
+		if pErr != nil {
+			ignoreErr(ln.Close())
+			ignoreErr(os.Remove(sockPath))
+			return "", pErr
+		}
+		if warn, uErr := serveUIDCheck(plan.ServeUID, ownUID); uErr != nil {
+			ignoreErr(ln.Close())
+			ignoreErr(os.Remove(sockPath))
+			return "", uErr
+		} else if warn != "" {
+			writeLine(opts.Stderr, "mxtp hub: "+warn)
+		}
 		cleanupSck = sockPath
 		srv := newHubHTTPServer(webSrv.Handler(), true)
 		bound = append(bound, boundServer{srv: srv, ln: ln})
@@ -615,6 +630,12 @@ func Serve(ctx context.Context, cfg Config, opts ServeOptions) (string, error) {
 			if lErr != nil {
 				closeBound()
 				return "", lErr
+			}
+			if _, pErr := checkSocketDirPrivate(sockPath); pErr != nil {
+				ignoreErr(ln.Close())
+				ignoreErr(os.Remove(sockPath))
+				closeBound()
+				return "", pErr
 			}
 			cleanupSck = sockPath
 			srv := newHubHTTPServer(webSrv.Handler(), false)
@@ -704,6 +725,16 @@ func resolveTailscaleSocket(home, configured string) string {
 	return filepath.Join(home, ".local", "state", "mixtape-hub", "hub.sock")
 }
 
+func serveUIDCheck(serveUID, ownUID uint32) (string, error) {
+	if serveUID == ownUID {
+		return fmt.Sprintf("serve_uid is this hub's own user id (%d), so any process running as this user can claim a Tailscale login", ownUID), nil
+	}
+	if serveUID == tailscale.DefaultServeUID {
+		return "", nil
+	}
+	return "", fmt.Errorf("serve_uid = %d can't work: only root (0) and this hub's own user (%d) can open the hub's socket, so tailscaled must run as one of them; set serve_uid to 0, or leave it out", serveUID, ownUID)
+}
+
 func bindPrivateUnixSocket(ctx context.Context, sockPath string) (net.Listener, error) {
 	dir := filepath.Dir(sockPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -756,7 +787,7 @@ func collectHiddenPaths(home string, cfg Config, stateDir string, projects []sto
 }
 
 func runBackgroundSyncLoop(ctx context.Context, state *hubapi.State) {
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	var lastFP uint64
 	hasFP := false
@@ -765,11 +796,19 @@ func runBackgroundSyncLoop(ctx context.Context, state *hubapi.State) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if state.Writer == nil || !state.Writer.Delegation.IsActive(uint64(time.Now().Unix())) { // #nosec G115 -- valid unix timestamp
+			if state.Writer == nil || !state.Writer.Delegation.IsActive(webauth.NowUnix()) {
 				continue
 			}
 			fp := store.Fingerprint(state.Sources, nil)
-			if hasFP && fp != lastFP {
+			shouldNudge := hasFP && fp != lastFP
+			if !shouldNudge {
+				if repo, err := state.Writer.Repo(state.Sources.Knowledge); err == nil {
+					if info, iErr := repo.RemoteInfo(); iErr == nil && info.Ahead != nil && *info.Ahead > 0 {
+						shouldNudge = true
+					}
+				}
+			}
+			if shouldNudge {
 				hubapi.NudgeSync(state)
 			}
 			lastFP = fp

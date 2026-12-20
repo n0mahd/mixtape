@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 	"unicode"
 
 	"github.com/fxamacker/cbor/v2"
@@ -1202,9 +1201,5 @@ func newUUIDv4() string {
 }
 
 func unixNow() uint64 {
-	n := time.Now().Unix()
-	if n < 0 {
-		return 0
-	}
-	return uint64(n)
+	return NowUnix()
 }

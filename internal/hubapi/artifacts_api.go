@@ -22,6 +22,10 @@ const (
 )
 
 func (s *State) artifactCaller(w http.ResponseWriter, r *http.Request) (artifacts.Publisher, bool) {
+	if s.ArtifactsActive() == nil {
+		writeJSONError(w, http.StatusNotFound, "Artifacts is off.")
+		return artifacts.Publisher{}, false
+	}
 	if s.Writer == nil {
 		writeJSONError(w, http.StatusForbidden, "This hub is read-only, so it takes no tokens.")
 		return artifacts.Publisher{}, false

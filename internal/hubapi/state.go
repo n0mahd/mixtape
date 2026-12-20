@@ -116,8 +116,65 @@ type Writer struct {
 	pendingMu sync.Mutex
 	pending   map[string]*PendingRelease
 
+	newTokensMu sync.Mutex
+	newTokens   map[string]PendingNewToken
+
 	reposMu sync.Mutex
 	repos   map[string]*git.Repo
+}
+
+// PendingNewToken holds a newly created CLI token in memory for one page view
+// on /settings (matching Rust's Writer::new_tokens, 5-minute TTL).
+type PendingNewToken struct {
+	Name    string
+	Command string
+	Token   string
+	Made    time.Time
+}
+
+const newTokenTTL = 5 * time.Minute
+
+// StoreNewToken saves a one-shot CLI token for sessKey to be shown once on
+// the next GET /settings response.
+func (w *Writer) StoreNewToken(sessKey, name, command, token string) {
+	if w == nil {
+		return
+	}
+	w.newTokensMu.Lock()
+	defer w.newTokensMu.Unlock()
+	now := webauth.Now()
+	for k, v := range w.newTokens {
+		if now.Sub(v.Made) >= newTokenTTL {
+			delete(w.newTokens, k)
+		}
+	}
+	w.newTokens[sessKey] = PendingNewToken{
+		Name:    name,
+		Command: command,
+		Token:   token,
+		Made:    now,
+	}
+}
+
+// TakeNewToken removes and returns any fresh one-shot CLI token queued for
+// sessKey.
+func (w *Writer) TakeNewToken(sessKey string) (PendingNewToken, bool) {
+	if w == nil || sessKey == "" {
+		return PendingNewToken{}, false
+	}
+	w.newTokensMu.Lock()
+	defer w.newTokensMu.Unlock()
+	now := webauth.Now()
+	for k, v := range w.newTokens {
+		if now.Sub(v.Made) >= newTokenTTL {
+			delete(w.newTokens, k)
+		}
+	}
+	tok, ok := w.newTokens[sessKey]
+	if ok {
+		delete(w.newTokens, sessKey)
+	}
+	return tok, ok
 }
 
 // OpenWriter opens all persistent hub state under stateDir for a hub served at
@@ -136,6 +193,7 @@ func OpenWriter(publicURL, stateDir string, firstRun time.Duration) (*Writer, er
 		return nil, errors.New("public_url must be https (or http://localhost:<port> for local testing)")
 	}
 	origin := fmt.Sprintf("%s://%s", strings.ToLower(u.Scheme), u.Host)
+	webauth.EnableTestClockForOrigin(origin)
 
 	sig, err := signer.Open(origin, stateDir)
 	if err != nil {
@@ -165,7 +223,7 @@ func OpenWriter(publicURL, stateDir string, firstRun time.Duration) (*Writer, er
 		Origin:     origin,
 		StateDir:   stateDir,
 		settings:   settingsStore,
-		started:    time.Now(),
+		started:    webauth.Now(),
 		firstRun:   firstRun,
 		Clients:    OpenClients(stateDir).WithWake(wake),
 		Machines:   OpenMachines(stateDir),
@@ -180,6 +238,7 @@ func OpenWriter(publicURL, stateDir string, firstRun time.Duration) (*Writer, er
 		Sync:       NewSyncWorker(),
 		Packs:      NewPackCache(),
 		pending:    map[string]*PendingRelease{},
+		newTokens:  map[string]PendingNewToken{},
 		repos:      map[string]*git.Repo{},
 	}
 	return w, nil
@@ -239,7 +298,42 @@ func (w *Writer) SaveSettings(next Settings) error {
 // FirstRunOpen reports whether the first passkey can still be enrolled without
 // a setup link.
 func (w *Writer) FirstRunOpen() bool {
-	return w != nil && w.Signer != nil && !w.Signer.HasKeys() && time.Since(w.started) < w.firstRun
+	if w == nil || w.Signer == nil || w.Signer.HasKeys() || w.firstRun <= 0 {
+		return false
+	}
+	elapsed := webauth.Now().Sub(w.started)
+	return elapsed < w.firstRun
+}
+
+// FirstRunMinutesLeft returns whole minutes remaining in the first-run window,
+// rounded up (matching Rust's Writer::first_run_minutes_left).
+func (w *Writer) FirstRunMinutesLeft() uint64 {
+	if w == nil || w.firstRun <= 0 {
+		return 0
+	}
+	rem := w.firstRun - webauth.Now().Sub(w.started)
+	if rem <= 0 {
+		return 0
+	}
+	secs := uint64(rem / time.Second)
+	if rem%time.Second != 0 {
+		secs++
+	}
+	return (secs + 59) / 60
+}
+
+// HoursMinutes formats minutes as "N min", "H h", or "H h M min" (matching
+// Rust's edit::hours_minutes).
+func HoursMinutes(minutes uint64) string {
+	h, m := minutes/60, minutes%60
+	switch {
+	case h == 0:
+		return fmt.Sprintf("%d min", m)
+	case m == 0:
+		return fmt.Sprintf("%d h", h)
+	default:
+		return fmt.Sprintf("%d h %d min", h, m)
+	}
 }
 
 // Authorised reports whether h carries a live passkey session and a valid
@@ -374,10 +468,17 @@ func newGitHubHTTPClient(baseURL string) *http.Client {
 	}
 }
 
-func (s *State) githubFetchClient() *http.Client {
+// GitHubFetchClient returns an HTTP client configured with the allowlisted
+// GitHub API redirect policy (defaulting to https://api.github.com when
+// GitHubAPIBase is empty).
+func (s *State) GitHubFetchClient() *http.Client {
+	base := strings.TrimRight(strings.TrimSpace(s.GitHubAPIBase), "/")
+	if base == "" {
+		base = "https://api.github.com"
+	}
 	client := &http.Client{
 		Timeout:       30 * time.Second,
-		CheckRedirect: githubCheckRedirect(s.GitHubAPIBase),
+		CheckRedirect: githubCheckRedirect(base),
 	}
 	if s.HTTPClient != nil {
 		client.Transport = s.HTTPClient.Transport
@@ -386,6 +487,10 @@ func (s *State) githubFetchClient() *http.Client {
 		}
 	}
 	return client
+}
+
+func (s *State) githubFetchClient() *http.Client {
+	return s.GitHubFetchClient()
 }
 
 // WithArtifacts attaches an ArtifactStore implementation to the Hub state.

@@ -2,19 +2,21 @@ package web
 
 import (
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/n0mahd/mixtape/internal/core/catalog"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/signer"
+	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
@@ -65,6 +67,45 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			Href:   "/mcp",
 		},
 	}
+	if s.state.SubagentsEnabled() {
+		tiles = append(tiles, webviews.Tile{
+			Stripe: webviews.Stripe("/subagents"),
+			Label:  "Subagents",
+			Count:  len(store.ListSubagents(s.state.Sources.Knowledge)),
+			Detail: "Specialized helpers",
+			Href:   "/subagents",
+		})
+	}
+	if s.state.Writer != nil && s.state.Writer.Settings().Cookies && s.state.Cookies != nil {
+		cookieCount := 0
+		if idx, iErr := s.state.Cookies.Index(); iErr == nil {
+			cookieCount = len(idx.Domains)
+		}
+		tiles = append(tiles, webviews.Tile{
+			Stripe: webviews.Stripe("/cookies"),
+			Label:  "Cookies",
+			Count:  cookieCount,
+			Detail: "Synced browser sign-ins",
+			Href:   "/cookies",
+		})
+	}
+	if st := s.state.ArtifactsActive(); st != nil {
+		artCount := 0
+		if list, lErr := st.List(false); lErr == nil {
+			artCount = len(list)
+		}
+		artDetail := "None yet"
+		if artCount > 0 {
+			artDetail = webviews.Plural(artCount, "page", "pages")
+		}
+		tiles = append(tiles, webviews.Tile{
+			Stripe: "",
+			Label:  "Artifacts",
+			Count:  artCount,
+			Detail: artDetail,
+			Href:   "/artifacts",
+		})
+	}
 
 	problems := make([]webviews.ProblemRow, 0, len(cat.Problems))
 	for _, p := range cat.Problems {
@@ -96,7 +137,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		risk := webviews.RiskOf(n.Flags)
 		flagged = append(flagged, webviews.FlaggedItem{
-			What:    "Memory",
+			What:    "Memory note",
 			Name:    n.Name,
 			Summary: risk.Summary,
 			Href:    "/memory/" + n.Name,
@@ -133,23 +174,170 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	var startGuide *webviews.StartGuide
+	if s.state.Writer != nil {
+		wr := s.state.Writer
+		hasKey := wr.Signer.HasKeys()
+		syncSettled := wr.Delegation.IsActive(nowUnix()) || wr.Delegation.IsPaused()
+		paired := s.state.PairedMachines()
+
+		var step1 webviews.StartStep
+		switch {
+		case !hasKey:
+			step1 = webviews.StartStep{
+				Num:       1,
+				Title:     "Add your passkey",
+				Detail:    "Check it once and everything syncs on its own",
+				OfferKind: webviews.OfferLink,
+				OfferLbl:  "Create passkey",
+				OfferHref: "/signin?next=/",
+			}
+		case syncSettled:
+			step1 = webviews.StartStep{
+				Num:    1,
+				Title:  "Add your passkey",
+				Detail: "Added · syncing in the background",
+				Done:   true,
+			}
+		case !page.SignedIn:
+			step1 = webviews.StartStep{
+				Num:       1,
+				Title:     "Add your passkey",
+				Detail:    "Sign in once to turn on background sync",
+				OfferKind: webviews.OfferLink,
+				OfferLbl:  "Sign in",
+				OfferHref: "/signin?next=/",
+			}
+		default:
+			step1 = webviews.StartStep{
+				Num:       1,
+				Title:     "Add your passkey",
+				Detail:    "Added · one passkey check turns on background sync",
+				OfferKind: webviews.OfferVerify,
+				OfferLbl:  "Turn on sync",
+			}
+		}
+
+		held := countedHomeItems(len(cat.Skills), len(cat.Memory), len(cat.Hooks))
+		var step2 webviews.StartStep
+		outsideNotes := len(snap.Outside.ProjectNotes) + len(snap.Outside.StrayNotes)
+		switch {
+		case held != "":
+			step2 = webviews.StartStep{
+				Num:    2,
+				Title:  "Import what's here",
+				Detail: held + " in Mixtape",
+				Done:   true,
+			}
+		case len(snap.Outside.Skills)+outsideNotes+len(snap.Outside.Hooks) > 0:
+			foundHref := "/hooks#outside"
+			if len(snap.Outside.Skills) > 0 {
+				foundHref = "/skills/tidy"
+			} else if outsideNotes > 0 {
+				foundHref = "/memory#outside"
+			}
+			words := countedHomeItems(len(snap.Outside.Skills), outsideNotes, len(snap.Outside.Hooks))
+			step2 = webviews.StartStep{
+				Num:       2,
+				Title:     "Import what's here",
+				Detail:    words + " on this machine",
+				OfferKind: webviews.OfferLink,
+				OfferLbl:  "Import",
+				OfferHref: foundHref,
+			}
+		default:
+			newHref := "/skills/new"
+			if !page.SignedIn {
+				newHref = "/signin?next=/skills/new"
+			}
+			step2 = webviews.StartStep{
+				Num:       2,
+				Title:     "Import what's here",
+				Detail:    "Nothing found on this machine",
+				OfferKind: webviews.OfferLink,
+				OfferLbl:  "New skill",
+				OfferHref: newHref,
+			}
+		}
+
+		var step3 webviews.StartStep
+		switch len(paired) {
+		case 0:
+			step3 = webviews.StartStep{
+				Num:       3,
+				Title:     "Add a machine",
+				Detail:    "Each one takes every update you send",
+				OfferKind: webviews.OfferLink,
+				OfferLbl:  "Add",
+				OfferHref: "/machines",
+			}
+		case 1:
+			step3 = webviews.StartStep{
+				Num:    3,
+				Title:  "Add a machine",
+				Detail: paired[0] + " paired",
+				Done:   true,
+			}
+		default:
+			step3 = webviews.StartStep{
+				Num:    3,
+				Title:  "Add a machine",
+				Detail: fmt.Sprintf("%d machines paired", len(paired)),
+				Done:   true,
+			}
+		}
+
+		steps := []webviews.StartStep{step1, step2, step3}
+		done := 0
+		for _, st := range steps {
+			if st.Done {
+				done++
+			}
+		}
+		if done < len(steps) {
+			for i := range steps {
+				if !steps[i].Done && steps[i].OfferKind != webviews.OfferNone {
+					steps[i].Primary = true
+					break
+				}
+			}
+			startGuide = &webviews.StartGuide{Done: done, Steps: steps}
+		}
+	}
+
+	if bw := s.buildsWaitingLine(); bw != "" {
+		notices = append(notices, webviews.Notice{
+			Text:     bw,
+			Href:     "/settings#updates",
+			Action:   "Send update",
+			Category: webviews.NoticeCategorySync,
+		})
+	}
+
 	var syncNotice *webviews.SyncNotice
-	if page.Sync != nil {
+	if page.SignedIn && page.Sync != nil {
+		asksSync := startGuide != nil && startGuide.Verifies()
 		switch *page.Sync {
 		case webviews.SyncStatePaused:
+			pausedText := "Changes you save stay on the hub until you resume."
+			if s.hasUnsentChanges() {
+				pausedText = "What you saved isn't on your machines yet."
+			}
 			syncNotice = &webviews.SyncNotice{
 				Kind: webviews.SyncNoticePaused,
-				Text: "Background sync is paused. Resume it in Settings when you want saves to reach your machines automatically.",
+				Text: pausedText,
 			}
 		case webviews.SyncStateOff:
-			syncNotice = &webviews.SyncNotice{
-				Kind: webviews.SyncNoticeOff,
-				Text: "Background sync needs one passkey check before saves reach your machines automatically.",
+			if !asksSync {
+				syncNotice = &webviews.SyncNotice{
+					Kind: webviews.SyncNoticeOff,
+					Text: "Check your passkey once and every change syncs on its own.",
+				}
 			}
 		case webviews.SyncStateHeld:
 			syncNotice = &webviews.SyncNotice{
 				Kind: webviews.SyncNoticeNeedsTap,
-				Text: "Changes are waiting for a passkey tap before they can be sent to your machines.",
+				Text: "Some changes need your passkey before they reach your machines.",
 			}
 		case webviews.SyncStateSynced, webviews.SyncStateSyncing:
 		}
@@ -165,7 +353,13 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 				count++
 				if topHeadline == "" {
 					topHeadline = item.Headline
-					topContext = rep.MachineName
+					if item.ProjectTitle != "" && rep.MachineName != "" {
+						topContext = item.ProjectTitle + " · " + rep.MachineName
+					} else if item.ProjectTitle != "" {
+						topContext = item.ProjectTitle
+					} else {
+						topContext = rep.MachineName
+					}
 				}
 			}
 		}
@@ -176,55 +370,6 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 				TopContext:  topContext,
 			}
 		}
-	}
-
-	var startGuide *webviews.StartGuide
-	if s.state.Writer != nil && !snap.Delivered {
-		hasKey := s.state.Writer.Signer.HasKeys()
-		syncOn := s.state.Writer.Delegation.IsActive(nowUnix())
-		paired := len(s.state.PairedMachines()) > 0
-		done := 0
-		if hasKey {
-			done++
-		}
-		if syncOn {
-			done++
-		}
-		if paired {
-			done++
-		}
-		steps := []webviews.StartStep{
-			{
-				Num:       1,
-				Title:     "Set up a passkey",
-				Detail:    "Your passkey signs updates sent to your machines.",
-				Done:      hasKey,
-				Primary:   !hasKey,
-				OfferKind: offerLinkIf(!hasKey),
-				OfferLbl:  "Sign in",
-				OfferHref: "/signin",
-			},
-			{
-				Num:       2,
-				Title:     "Turn on background sync",
-				Detail:    "One tap lets saved changes reach your machines automatically.",
-				Done:      syncOn,
-				Primary:   hasKey && !syncOn,
-				OfferKind: offerVerifyIf(hasKey && !syncOn),
-				OfferLbl:  "Turn on sync",
-			},
-			{
-				Num:       3,
-				Title:     "Pair a machine",
-				Detail:    "Connect a laptop or workstation to receive updates.",
-				Done:      paired,
-				Primary:   hasKey && syncOn && !paired,
-				OfferKind: offerLinkIf(!paired),
-				OfferLbl:  "Pair a machine",
-				OfferHref: "/machines",
-			},
-		}
-		startGuide = &webviews.StartGuide{Done: done, Steps: steps}
 	}
 
 	s.renderPage(w, "overview.html", webviews.OverviewPage{
@@ -241,18 +386,56 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func offerLinkIf(cond bool) webviews.OfferKind {
-	if cond {
-		return webviews.OfferLink
+func (s *Server) hasUnsentChanges() bool {
+	if s.state == nil || s.state.Writer == nil {
+		return false
 	}
-	return webviews.OfferNone
+	wr := s.state.Writer
+	latest := wr.Releases.Latest()
+	if latest == nil {
+		return true
+	}
+	manifest, _, err := hubapi.BuildManifest(s.state.Sources, wr.Repo, latest.Number+1, wr.Origin, wr.Signer.OwnerKeys(), nowUnix())
+	if err != nil {
+		return false
+	}
+	if rev := wr.Delegation.RevokedBefore(); rev != nil {
+		v := *rev
+		manifest.DelegationsNotBefore = &v
+	}
+	if builds := hubapi.ClientBuilds(filepath.Join(wr.StateDir, "dist")); len(builds) > 0 {
+		manifest.ClientBuilds = builds
+	}
+	rawPrev, decErr := mcrypto.DecodeBase64URL(latest.Manifest)
+	if decErr != nil {
+		return true
+	}
+	var prevM mcrypto.Manifest
+	if json.Unmarshal(rawPrev, &prevM) != nil {
+		return true
+	}
+	return !hubapi.ManifestEqualContent(prevM, manifest)
 }
 
-func offerVerifyIf(cond bool) webviews.OfferKind {
-	if cond {
-		return webviews.OfferVerify
+func countedHomeItems(skills, notes, hooks int) string {
+	var parts []string
+	if skills > 0 {
+		parts = append(parts, webviews.Plural(skills, "skill", "skills"))
 	}
-	return webviews.OfferNone
+	if notes > 0 {
+		parts = append(parts, webviews.Plural(notes, "note", "notes"))
+	}
+	if hooks > 0 {
+		parts = append(parts, webviews.Plural(hooks, "hook", "hooks"))
+	}
+	switch len(parts) {
+	case 0:
+		return ""
+	case 1:
+		return parts[0]
+	default:
+		return strings.Join(parts[:len(parts)-1], ", ") + " and " + parts[len(parts)-1]
+	}
 }
 
 func (s *Server) handleLibraryRedirect(w http.ResponseWriter, r *http.Request) {
@@ -271,7 +454,16 @@ func (s *Server) handleDesktopThisMachine(w http.ResponseWriter, r *http.Request
 	}
 	page := s.buildFramePage(r.Header, "/_desktop/this-machine", "This machine", frame)
 	ua := r.Header.Get("User-Agent")
-	inDesktop := strings.Contains(ua, "MixtapeDesktop/")
+	inDesktop := false
+	if idxD := strings.Index(ua, "MixtapeDesktop/"); idxD >= 0 {
+		rest := ua[idxD+len("MixtapeDesktop/"):]
+		if sp := strings.IndexAny(rest, " \t;"); sp >= 0 {
+			rest = rest[:sp]
+		}
+		if v, pErr := strconv.Atoi(strings.TrimSpace(rest)); pErr == nil && v >= 2 {
+			inDesktop = true
+		}
+	}
 	s.renderPage(w, "desktop_this_machine.html", webviews.DesktopThisMachinePage{
 		Page:         page,
 		InDesktopApp: inDesktop,
@@ -328,11 +520,12 @@ func (s *Server) handleFlagRestore(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePreviewMarkdown(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireOwnerHeader(w, r); !ok {
+	form, _, ok := s.requireOwnerForm(w, r)
+	if !ok {
 		return
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxMarkdownBytes+1))
-	if err != nil || int64(len(raw)) > maxMarkdownBytes {
+	text := form.Get("text")
+	if int64(len(text)) > maxMarkdownBytes {
 		writePlain(w, http.StatusRequestEntityTooLarge, "Markdown preview is too large.\n")
 		return
 	}
@@ -343,7 +536,10 @@ func (s *Server) handlePreviewMarkdown(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	webauth.MarkNoCompress(w)
-	rendered := webviews.RenderPreviewMarkdown(string(raw), memNames)
+	rendered := string(webviews.RenderPreviewMarkdown(text, memNames))
+	if strings.TrimSpace(rendered) == "" {
+		rendered = `<p class="empty">Nothing to preview yet.</p>`
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	ignoreErr(writeAll(w, []byte(rendered)))
@@ -448,8 +644,14 @@ func (s *Server) buildPendingSend(sessKey, next, back string) (*pendingSendRevie
 	wr := s.state.Writer
 	nums := wr.Releases.Numbers()
 	var nextNum uint64 = 1
+	var prevManifest *catalog.Manifest
 	if len(nums) > 0 {
 		nextNum = nums[len(nums)-1] + 1
+		if latest := wr.Releases.Latest(); latest != nil {
+			if m, okM := hubapi.DecodeCatalogManifest(latest); okM {
+				prevManifest = &m
+			}
+		}
 	}
 	manifest, _, err := hubapi.BuildManifest(s.state.Sources, wr.Repo, nextNum, wr.Origin, wr.Signer.OwnerKeys(), nowUnix())
 	if err != nil {
@@ -467,19 +669,27 @@ func (s *Server) buildPendingSend(sessKey, next, back string) (*pendingSendRevie
 	if err != nil {
 		return nil, err
 	}
+	var catManifest catalog.Manifest
+	ignoreErr(json.Unmarshal(manifestBytes, &catManifest))
+	review := store.ReviewUpdate(s.state.Sources, prevManifest, catManifest)
+	summary := fmt.Sprintf("Update %d", nextNum)
+	if line := review.Others.Line(); line != "" {
+		summary = fmt.Sprintf("Update %d · %s", nextNum, line)
+	}
 	id := webauth.Token()
+	now := webauth.Now()
 	pr := &pendingSendReview{
 		id:            id,
 		number:        nextNum,
 		manifestBytes: manifestBytes,
+		review:        review,
 		next:          webauth.SafeNext(next),
 		back:          webauth.SafeNext(back),
 		sessionKey:    sessKey,
-		summary:       fmt.Sprintf("Update #%d", nextNum),
-		createdAt:     time.Now(),
+		summary:       summary,
+		createdAt:     now,
 	}
 	s.pendingMu.Lock()
-	now := time.Now()
 	for k, v := range s.sendReview {
 		if now.Sub(v.createdAt) > 10*time.Minute {
 			delete(s.sendReview, k)
@@ -500,20 +710,58 @@ func (s *Server) handleSendStart(w http.ResponseWriter, r *http.Request) {
 	if err := decodeBoundedJSON(r, maxSmallJSONBytes, &req); err != nil {
 		req = sendStartBody{}
 	}
+	now := webauth.Now()
 	var pr *pendingSendReview
 	if req.Pending != "" {
 		s.pendingMu.Lock()
 		existing, found := s.sendReview[req.Pending]
-		s.pendingMu.Unlock()
-		if found && time.Since(existing.createdAt) <= 10*time.Minute && webauth.SameSecret(existing.sessionKey, sessKey) {
+		var valid, needsReview bool
+		var existingID string
+		if found && existing != nil && now.Sub(existing.createdAt) <= 10*time.Minute && webauth.SameSecret(existing.sessionKey, sessKey) {
+			valid = true
+			needsReview = existing.review.NeedsLook() && !existing.shown
+			existingID = existing.id
 			pr = existing
 		}
-	}
-	if pr == nil {
+		s.pendingMu.Unlock()
+		if !valid || pr == nil {
+			writeJSONError(w, http.StatusForbidden, "That request expired. Send again.")
+			return
+		}
+		if needsReview {
+			writeJSONNoCompress(w, http.StatusOK, map[string]any{
+				"review": "/send/review/" + existingID,
+			})
+			return
+		}
+	} else {
 		var err error
 		pr, err = s.buildPendingSend(sessKey, req.Next, req.Back)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if latest := wr.Releases.Latest(); latest != nil {
+			var prevM, nextM mcrypto.Manifest
+			if rawPrev, decErr := mcrypto.DecodeBase64URL(latest.Manifest); decErr == nil &&
+				json.Unmarshal(rawPrev, &prevM) == nil &&
+				json.Unmarshal(pr.manifestBytes, &nextM) == nil &&
+				hubapi.ManifestEqualContent(prevM, nextM) {
+				s.pendingMu.Lock()
+				delete(s.sendReview, pr.id)
+				s.pendingMu.Unlock()
+				writeJSONNoCompress(w, http.StatusOK, map[string]any{
+					"nothing": true,
+					"next":    pr.next,
+					"message": "Your machines already have everything.",
+				})
+				return
+			}
+		}
+		if pr.review.NeedsLook() {
+			writeJSONNoCompress(w, http.StatusOK, map[string]any{
+				"review": "/send/review/" + pr.id,
+			})
 			return
 		}
 	}
@@ -556,14 +804,24 @@ func (s *Server) handleSendFinish(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		id = req.ID
 	}
+	now := webauth.Now()
 	s.pendingMu.Lock()
 	pr, found := s.sendReview[id]
-	if found {
-		delete(s.sendReview, id)
+	var valid, unshownReview bool
+	if found && pr != nil && now.Sub(pr.createdAt) <= 10*time.Minute && webauth.SameSecret(pr.sessionKey, sessKey) {
+		valid = true
+		unshownReview = pr.review.NeedsLook() && !pr.shown
+		if !unshownReview {
+			delete(s.sendReview, id)
+		}
 	}
 	s.pendingMu.Unlock()
-	if !found || time.Since(pr.createdAt) > 10*time.Minute || !webauth.SameSecret(pr.sessionKey, sessKey) {
-		writeJSONError(w, http.StatusBadRequest, "Pending update expired or not found.")
+	if !valid || pr == nil {
+		writeJSONError(w, http.StatusForbidden, "That request expired. Send again.")
+		return
+	}
+	if unshownReview {
+		writeJSONError(w, http.StatusForbidden, "Review the changes before sending.")
 		return
 	}
 	sig := req.Credential
@@ -572,18 +830,43 @@ func (s *Server) handleSendFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	signed := mcrypto.SignedRelease{
 		Number:    pr.number,
-		Manifest:  base64.StdEncoding.EncodeToString(pr.manifestBytes),
+		Manifest:  mcrypto.EncodeBase64URL(pr.manifestBytes),
 		Signature: &sig,
 	}
 	verified, err := signer.VerifyRelease(signed, wr.Signer.OwnerKeys(), wr.Origin, wr.RPID())
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Signature verification failed: %v", err))
+		writeJSONError(w, http.StatusForbidden, "That signature didn't check out, so nothing was sent.")
 		return
+	}
+	if repo, rErr := wr.Repo(s.state.Sources.Knowledge); rErr == nil {
+		if info, iErr := repo.RemoteInfo(); iErr == nil && info.URL != "" {
+			var parsedManifest mcrypto.Manifest
+			pinnedCommit := ""
+			if json.Unmarshal(pr.manifestBytes, &parsedManifest) == nil {
+				for _, src := range parsedManifest.Sources {
+					if src.ID.Kind == "knowledge" && src.Commit != "" {
+						pinnedCommit = src.Commit
+						break
+					}
+				}
+			}
+			var pErr error
+			if pinnedCommit != "" {
+				pErr = repo.PushCommit(pinnedCommit)
+			} else {
+				pErr = repo.Push()
+			}
+			if pErr != nil {
+				writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("Update %d couldn't be pushed: %v", pr.number, pErr))
+				return
+			}
+		}
 	}
 	if err := wr.Releases.Save(verified); err != nil {
 		writeJSONError(w, http.StatusConflict, err.Error())
 		return
 	}
+	fmt.Fprintf(os.Stderr, "mixtape-hub: update %d signed and sent\n", pr.number)
 	s.state.Invalidate()
 	s.state.LoadGateway(r.Context())
 	next := req.Next
@@ -610,21 +893,30 @@ func (s *Server) handleSendReviewBuild(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/send/review/"+pr.id, http.StatusSeeOther)
 }
 
+func romanNum(n int) string {
+	numerals := []string{"", "I", "II", "III", "IV", "V", "VI", "VII", "VIII"}
+	if n > 0 && n < len(numerals) {
+		return numerals[n]
+	}
+	return fmt.Sprintf("%d", n)
+}
+
 func (s *Server) handleSendReviewPage(w http.ResponseWriter, r *http.Request) {
-	if s.state == nil || s.state.Writer == nil {
-		writePlain(w, http.StatusNotFound, "This hub is read-only.\n")
+	sessKey, ok := s.requireOwnerPage(w, r)
+	if !ok {
 		return
 	}
 	id := r.PathValue("id")
-	sessKey, hasSess := s.state.Writer.Auth.SessionKey(r.Header)
-	if !hasSess {
-		http.Redirect(w, r, webauth.SignInHref(r.URL.RequestURI()), http.StatusSeeOther) // #nosec G710 -- SignInHref returns validated relative path
-		return
-	}
+	now := webauth.Now()
 	s.pendingMu.Lock()
 	pr, found := s.sendReview[id]
+	valid := false
+	if found && pr != nil && now.Sub(pr.createdAt) <= 10*time.Minute && webauth.SameSecret(pr.sessionKey, sessKey) {
+		valid = true
+		pr.shown = true
+	}
 	s.pendingMu.Unlock()
-	if !found || time.Since(pr.createdAt) > 10*time.Minute || !webauth.SameSecret(pr.sessionKey, sessKey) {
+	if !valid || pr == nil {
 		http.Redirect(w, r, "/settings#updates", http.StatusSeeOther)
 		return
 	}
@@ -633,7 +925,7 @@ func (s *Server) handleSendReviewPage(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
-	page := s.buildFramePage(r.Header, "/settings", "Review before sending", frame)
+	page := s.buildFramePage(r.Header, "/settings", "Check before sending", frame)
 	page.BackHref = pr.back
 	digest := sha256.Sum256(pr.manifestBytes)
 	trusted := make([]string, 0)
@@ -641,13 +933,145 @@ func (s *Server) handleSendReviewPage(w http.ResponseWriter, r *http.Request) {
 		trusted = append(trusted, k.Name)
 	}
 	sort.Strings(trusted)
+
+	secNum := 0
+	nextSec := func() string {
+		secNum++
+		return romanNum(secNum)
+	}
+
+	var keys []webviews.ReviewKeyRow
+	for _, kc := range pr.review.Keys {
+		keys = append(keys, webviews.ReviewKeyRow{
+			Added: kc.Kind == "added",
+			Text:  kc.Text,
+		})
+	}
+	if len(keys) > 0 {
+		_ = nextSec()
+	}
+
+	var builds []webviews.ReviewBuildRow
+	var buildsNum string
+	for _, bc := range pr.review.Builds {
+		builds = append(builds, webviews.ReviewBuildRow{
+			Target: bc.Target,
+			Text:   bc.Text(),
+		})
+	}
+	if len(builds) > 0 {
+		buildsNum = nextSec()
+	}
+
+	var hooks []webviews.ReviewHookRow
+	var hooksNum string
+	for _, hc := range pr.review.Hooks {
+		var files []webviews.ReviewFileView
+		for _, f := range hc.Files {
+			files = append(files, webviews.ReviewFileView{Name: f.Name, Text: f.Text, Note: f.Note})
+		}
+		var diff []webviews.DiffLine
+		for _, dl := range hc.Diff {
+			diff = append(diff, webviews.DiffLine{Class: dl.Class, Text: dl.Text})
+		}
+		hooks = append(hooks, webviews.ReviewHookRow{
+			New:   hc.New,
+			Name:  hc.Name,
+			Place: hc.Place,
+			When:  hc.When,
+			Link:  hc.Link,
+			Files: files,
+			Diff:  diff,
+		})
+	}
+	if len(hooks) > 0 {
+		hooksNum = nextSec()
+	}
+
+	var mcpRows []webviews.ReviewMCPRow
+	var mcpNum string
+	for _, mc := range pr.review.MCP {
+		var diff []webviews.DiffLine
+		for _, dl := range mc.Diff {
+			diff = append(diff, webviews.DiffLine{Class: dl.Class, Text: dl.Text})
+		}
+		var flag string
+		if mc.Kind == "hub" {
+			flag = "Runs on the hub. Can use the network, read what Mixtape shows, and reach other services on this machine."
+		}
+		var facts []webviews.FactPair
+		if mc.Action == "added" && (mc.Kind == "remote" || mc.Kind == "hub") {
+			if mc.Kind == "hub" {
+				facts = append(facts, webviews.FactPair{Key: "Kind", Value: "hub: runs on the hub, reached through its gateway"})
+			} else {
+				facts = append(facts, webviews.FactPair{Key: "Kind", Value: "remote: reached through the hub's gateway"})
+			}
+			for _, dl := range mc.Diff {
+				line := strings.TrimPrefix(dl.Text, "+")
+				if k, v, hasEq := strings.Cut(line, " = "); hasEq {
+					k = strings.TrimSpace(k)
+					v = strings.TrimSpace(v)
+					switch k {
+					case "url":
+						facts = append(facts, webviews.FactPair{Key: "URL", Value: fmt.Sprintf("%q", v)})
+					case "command":
+						facts = append(facts, webviews.FactPair{Key: "Runs", Value: v})
+					case "key":
+						facts = append(facts, webviews.FactPair{Key: "Key", Value: v + " from the hub's keystore, sent as Authorization: Bearer"})
+					}
+				}
+			}
+			facts = append(facts, webviews.FactPair{Key: "Agents get", Value: "Gateway address and token file (Claude Code, OpenCode, Pi); never a key"})
+			diff = nil
+		}
+		mcpRows = append(mcpRows, webviews.ReviewMCPRow{
+			New:         mc.Action == "added",
+			Name:        mc.Name,
+			Description: mc.Summary,
+			Flag:        flag,
+			Facts:       facts,
+			Diff:        diff,
+		})
+	}
+	if len(mcpRows) > 0 {
+		mcpNum = nextSec()
+	}
+
+	var flagged []webviews.ReviewFlaggedFile
+	var flaggedNum string
+	for _, ff := range pr.review.Flagged {
+		flagged = append(flagged, webviews.ReviewFlaggedFile{
+			Name: ff.Path,
+			Risk: webviews.RiskOf(ff.Flags),
+		})
+	}
+	if len(flagged) > 0 {
+		flaggedNum = nextSec()
+	}
+
+	var others *webviews.OthersView
+	if line := pr.review.Others.Line(); line != "" {
+		others = &webviews.OthersView{Line: line}
+	}
+
 	s.renderPage(w, "send_review.html", webviews.SendReviewPage{
-		Page:    page,
-		ID:      pr.id,
-		Next:    pr.next,
-		Back:    pr.back,
-		Code:    fmt.Sprintf("%x", digest[:4]),
-		Trusted: trusted,
+		Page:       page,
+		ID:         pr.id,
+		Next:       pr.next,
+		Back:       pr.back,
+		Code:       fmt.Sprintf("%x", digest[:4]),
+		Keys:       keys,
+		Trusted:    trusted,
+		Builds:     builds,
+		BuildsNum:  buildsNum,
+		Hooks:      hooks,
+		HooksNum:   hooksNum,
+		ShowHooks:  len(hooks) > 0,
+		MCP:        mcpRows,
+		MCPNum:     mcpNum,
+		Flagged:    flagged,
+		FlaggedNum: flaggedNum,
+		Others:     others,
 	})
 }
 
