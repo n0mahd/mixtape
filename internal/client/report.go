@@ -121,12 +121,13 @@ func BuildHarnessReports(home, sourcesDir string, managedRoots []string, mcpNote
 				break
 			}
 			var toolOwner *string
-			if oh.Owner.Kind == store.HookOwnerTool && oh.Owner.Name != "" {
-				t := store.FormatToolName(oh.Owner.Name)
-				toolOwner = &t
+			if tool, ok := oh.ToolOwner(); ok {
+				toolOwner = &tool
 			}
 			var blocked *string
-			if catalog.CommandHoldsSecret(oh.Command) {
+			if hard := oh.HardBlocked(); hard != "" {
+				blocked = &hard
+			} else if catalog.CommandHoldsSecret(oh.Command) {
 				b := "Holds what looks like a secret; secrets never go in git. Move it to an environment variable first"
 				blocked = &b
 			}
@@ -305,8 +306,13 @@ func BuildHarnessReports(home, sourcesDir string, managedRoots []string, mcpNote
 
 // BuildOutsideSkills scans unmanaged skills across home and returns sanitized summaries.
 func BuildOutsideSkills(home string, managedRoots []string) []catalog.OutsideSkill {
-	var out []catalog.OutsideSkill
-	seen := make(map[string]struct{})
+	out := make([]catalog.OutsideSkill, 0)
+	seen := make(map[string]int)
+	canonHome := home
+	if resolvedHome, err := filepath.EvalSymlinks(home); err == nil {
+		canonHome = resolvedHome
+	}
+	rules := store.DefaultRules()
 	for _, l := range harness.Layouts() {
 		if !isHarnessPresent(home, l) {
 			continue
@@ -323,66 +329,107 @@ func BuildOutsideSkills(home string, managedRoots []string) []catalog.OutsideSki
 				if strings.HasPrefix(name, ".") {
 					continue
 				}
+				if relDir == ".claude/skills" && (name == harness.ClaudePluginName || store.IsClaudeNonSkillDir(name)) {
+					continue
+				}
 				full := filepath.Join(absDir, name)
 				shown := DisplayPath(home, full)
-				if _, dup := seen[shown]; dup {
+				if idx, dup := seen[shown]; dup {
+					if !slices.Contains(out[idx].Agents, coreKind) {
+						out[idx].Agents = append(out[idx].Agents, coreKind)
+					}
 					continue
 				}
 				info, lerr := os.Lstat(full)
 				if lerr != nil {
 					continue
 				}
+				key := catalog.KeepKey(catalog.KeepSkill, shown)
 				var kind catalog.OutsideKind
 				var targetPtr *string
+				var toolOwnerPtr *string
+				var digestPtr *string
+				var blockedPtr *string
+				desc := ""
+				hasSecret := false
 				if info.Mode()&fs.ModeSymlink != 0 {
 					target, rlErr := os.Readlink(full)
 					if rlErr != nil {
 						continue
 					}
+					t := DisplayPath(home, target)
+					targetPtr = &t
 					resolved := target
 					if !filepath.IsAbs(resolved) {
 						resolved = filepath.Join(absDir, target)
 					}
-					if isUnderAnyRoot(resolved, managedRoots) {
-						continue
-					}
-					if _, statErr := os.Stat(resolved); statErr != nil {
+					canon, evalErr := filepath.EvalSymlinks(resolved)
+					if evalErr != nil {
 						kind = catalog.OutsideBroken
+						b := "Broken link"
+						blockedPtr = &b
+					} else if isUnderAnyRoot(canon, managedRoots) {
+						continue
+					} else if st, statErr := os.Stat(canon); statErr != nil || !st.IsDir() {
+						continue
 					} else {
 						kind = catalog.OutsideLink
-					}
-					t := target
-					targetPtr = &t
-				} else if info.IsDir() {
-					if name == harness.ClaudePluginName && relDir == ".claude/skills" {
-						continue
-					}
-					kind = catalog.OutsideFolder
-				} else {
-					continue
-				}
-				seen[shown] = struct{}{}
-				desc := ""
-				hasSecret := false
-				if kind != catalog.OutsideBroken {
-					if raw, rErr := safefs.ReadBoundedRegular(filepath.Join(full, "SKILL.md"), 256*1024); rErr == nil {
-						text := string(raw)
-						if _, found := secret.FirstLine(text); found {
-							hasSecret = true
-						} else if fm, fmErr := store.ParseSkillFrontmatter(text); fmErr == nil {
-							desc = fm.Description
+						place := store.PlaceOf(canonHome, rules, canon)
+						if place.Kind == store.PlaceClaudePlugin || place.Kind == store.PlaceCodexSystem {
+							continue
+						}
+						if place.Kind == store.PlaceTool {
+							tName := store.FormatToolName(place.Tool)
+							if tName == "" {
+								tName = "a tool"
+							}
+							toolOwnerPtr = &tName
+						}
+						if insp, iErr := store.InspectSkillTree(canon); iErr == nil {
+							desc = insp.Description
+							hasSecret = insp.HasSecret
+							if d := insp.Tree.Digest(); d != "" {
+								digestPtr = &d
+							}
+							if insp.Blocked != "" {
+								b := insp.Blocked
+								blockedPtr = &b
+							}
 						}
 					}
+				} else if info.IsDir() {
+					kind = catalog.OutsideFolder
+					if symErr := safefs.CheckNoSymlinksAlong(full); symErr != nil {
+						b := "It sits behind a symlink; Mixtape only reads regular folders"
+						blockedPtr = &b
+					} else if insp, iErr := store.InspectSkillTree(full); iErr == nil {
+						desc = insp.Description
+						hasSecret = insp.HasSecret
+						if d := insp.Tree.Digest(); d != "" {
+							digestPtr = &d
+						}
+						if insp.Blocked != "" {
+							b := insp.Blocked
+							blockedPtr = &b
+						}
+					}
+				} else {
+					continue
 				}
 				if clean, ok := catalog.SanitizeOutsideSkill(catalog.OutsideSkill{
 					Name:        name,
 					Path:        shown,
 					Kind:        kind,
 					Target:      targetPtr,
+					Digest:      digestPtr,
+					Key:         key,
 					Description: desc,
 					Agents:      []kernel.HarnessKind{coreKind},
+					ToolOwner:   toolOwnerPtr,
 					HasSecret:   hasSecret,
+					Blocked:     blockedPtr,
 				}); ok {
+					seen[shown] = len(out)
 					out = append(out, clean)
 					if len(out) >= catalog.MaxOutsideSkills {
 						return out
