@@ -61,5 +61,14 @@
         "command": "/opt/mixtape/store/hooks/session-note/run.sh"
       }
     ]
+  },
+  "mixtape:prompt-log": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/opt/mixtape/store/hooks/prompt-log/run.sh",
+        "timeout": 5
+      }
+    ]
   }
 }

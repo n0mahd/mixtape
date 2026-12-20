@@ -14,7 +14,7 @@ func AntigravityEvent(event HookEvent) (string, bool) {
 	case HookSessionStart:
 		return "SessionStart", true
 	case HookUserPrompt:
-		return "", false
+		return "PreInvocation", true
 	case HookPreToolUse:
 		return "PreToolUse", true
 	case HookPostToolUse:
@@ -30,7 +30,7 @@ func AntigravityEventFromName(event string) (HookEvent, bool) {
 	switch event {
 	case "SessionStart", "session_start":
 		return HookSessionStart, true
-	case "pre_user_prompt":
+	case "PreInvocation", "pre_invocation", "pre_user_prompt":
 		return HookUserPrompt, true
 	case "PreToolUse", "pre_run_command", "pre_write_code", "pre_read_code", "pre_mcp_tool_use":
 		return HookPreToolUse, true

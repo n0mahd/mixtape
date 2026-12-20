@@ -37,16 +37,16 @@ enabled = false                                     # optional; defaults to true
 
 | Mixtape event | Tool matcher allowed? | Claude Code / Codex / Muse / Grok Build / Copilot CLI | Antigravity | Gemini CLI |
 |---|---|---|---|---|
-| `session-start` | No | `SessionStart` | `session-start` | `SessionStart` |
-| `user-prompt` | No | `UserPromptSubmit` | *(skipped)* | `BeforeAgent` |
-| `pre-tool-use` | Yes | `PreToolUse` | `pre-tool-use` | `BeforeTool` |
-| `post-tool-use` | Yes | `PostToolUse` | `post-tool-use` | `AfterTool` |
-| `stop` | No | `Stop` | `stop` | `AfterAgent` |
+| `session-start` | No | `SessionStart` | `SessionStart` | `SessionStart` |
+| `user-prompt` | No | `UserPromptSubmit` | `PreInvocation` | `BeforeAgent` |
+| `pre-tool-use` | Yes | `PreToolUse` | `PreToolUse` | `BeforeTool` |
+| `post-tool-use` | Yes | `PostToolUse` | `PostToolUse` | `AfterTool` |
+| `stop` | No | `Stop` | `Stop` | `AfterAgent` |
 
 OpenCode, Pi, and Amp use TypeScript/JavaScript plugins rather than JSON hook entries, and Cursor and Kiro hooks are not yet written by Mixtape. See [Supported Agents & File Paths](/harnesses/#hook-formats) for details and tool-name mapping notes.
 
 > [!IMPORTANT]
-> Different harnesses use different tool names and JSON payloads (for example, Antigravity uses `run_command` instead of `Bash` and camelCase protojson payloads). Use `harnesses = [...]` in `hook.toml` to scope a hook to the harnesses its script understands.
+> Different harnesses use different tool names and JSON payloads (for example, Antigravity uses `run_command` instead of `Bash` and camelCase protojson payloads). Antigravity's `PreInvocation` also fires before each model invocation in a turn (`invocationNum` is `0` on the first model call of a turn and `1..N` after tool calls), so scripts should gate turn-level reminders on `invocationNum == 0`. Use `harnesses = [...]` in `hook.toml` to scope a hook to the harnesses its script understands.
 
 ## Editing and pausing hooks
 

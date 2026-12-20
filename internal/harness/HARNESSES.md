@@ -204,7 +204,7 @@ Notes behind the table:
 | Codex | same as Claude Code | same as Claude Code | same names as Claude Code |
 | Muse | same as Claude Code | same as Claude Code | same names as Claude Code |
 | Grok Build | same as Claude Code, one or more files per folder; `type` may also be `http` with a `url` | `.grok/hooks/mixtape.json`, holding only hooks Claude Code's copy doesn't already bring (decision 0026) | Claude Code's names plus `SessionEnd`, `PostToolUseFailure`, `PermissionDenied`, `StopFailure`, `Notification`, `SubagentStart`/`Stop`, `PreCompact`/`PostCompact` |
-| Antigravity | `{"<hook name>": {Event: [...]}}`; tool events use matcher groups, others list handlers directly | top-level key `mixtape:<name>` | session-start, pre-tool-use, post-tool-use, stop; user-prompt has no equivalent and is skipped |
+| Antigravity | `{"<hook name>": {Event: [...]}}`; tool events use matcher groups, others list handlers directly | top-level key `mixtape:<name>` | session-start → `SessionStart`, user-prompt → `PreInvocation`, pre-tool-use → `PreToolUse`, post-tool-use → `PostToolUse`, stop → `Stop` |
 | Gemini CLI | Claude Code's shape under `hooks` in `settings.json`, which allows comments; `timeout` in milliseconds | same marker as Claude Code; the file is edited in place, so the owner's comments stay | session-start → `SessionStart`, user-prompt → `BeforeAgent`, pre-tool-use → `BeforeTool`, post-tool-use → `AfterTool`, stop → `AfterAgent` |
 | Copilot CLI | `{"version": 1, "hooks": {Event: [{type, command, matcher, timeoutSec}]}}`, one or more files per folder | `.copilot/hooks/mixtape.json`, Mixtape's own file, with Claude Code's marker | Claude Code's names, which Copilot accepts as aliases of its own (`preToolUse`, …) |
 | Cursor, Kiro | see the notes | none: Mixtape writes no hooks for them yet | — |
@@ -224,8 +224,11 @@ Notes behind the table:
 - Antigravity runs `command` via `sh -c`, with timeout in seconds (default 30). Its
   hook stdin/stdout payloads are camelCase protojson, not Claude Code's, so a script
   written for one harness doesn't necessarily work in the other. Its tool names differ
-  too (`run_command`, not `Bash`), so a Claude-style matcher won't match there. Source:
-  the docs embedded in the 1.5.18 binary.
+  too (`run_command`, not `Bash`), so a Claude-style matcher won't match there.
+  `PreInvocation` fires before each model invocation in a turn (`invocationNum` is `0`
+  on the first model call of a turn and `1..N` after tool calls), so scripts should gate
+  turn-level reminders on `invocationNum == 0`. Source: the docs embedded in the 1.5.18
+  binary.
 - Grok Build: every path above is from `grok inspect --json` on 1.0.92 with a throwaway
   home holding probe files (linked skill folders and a linked `AGENTS.md` included), plus
   the user guide it unpacks into `~/.grok/docs/` and docs.x.ai/build. It reads no

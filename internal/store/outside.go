@@ -390,7 +390,7 @@ func MixtapeEvent(event string) (catalog.HookEvent, bool) {
 	switch event {
 	case "SessionStart", "sessionStart":
 		return catalog.HookSessionStart, true
-	case "UserPromptSubmit", "UserPrompt", "pre_user_prompt", "userPromptSubmitted", "BeforeAgent":
+	case "UserPromptSubmit", "UserPrompt", "PreInvocation", "pre_invocation", "pre_user_prompt", "userPromptSubmitted", "BeforeAgent":
 		return catalog.HookUserPrompt, true
 	case "PreToolUse", "preToolUse", "BeforeTool", "pre_run_command", "pre_write_code", "pre_read_code", "pre_mcp_tool_use":
 		return catalog.HookPreToolUse, true
@@ -882,14 +882,9 @@ func ScanOutsideHooks(srcs Sources, keep catalog.Keep, machine string) []Outside
 
 func scanOutsideHooks(srcs Sources, rules Rules, keep catalog.Keep, machine string) []OutsideHook {
 	var out []OutsideHook
-	for _, layout := range harness.Layouts() {
-		if !layout.HasHookConfig {
-			continue
-		}
-		kKind := harnessKindToKernel(layout.Kind)
-		cfgPath := filepath.Join(srcs.Home, filepath.FromSlash(layout.HookConfig))
-		found := scanHarnessHooks(layout.Kind, cfgPath)
-		cfgShown := srcs.Display(cfgPath)
+	addFromFile := func(kind harness.Kind, kKind kernel.HarnessKind, path string) {
+		found := scanHarnessHooks(kind, path)
+		cfgShown := srcs.Display(path)
 		for _, fh := range found {
 			owner := HookOwnerOf(srcs.Home, rules, fh.Command)
 			if owner.Kind == HookOwnerMixtape {
@@ -919,6 +914,24 @@ func scanOutsideHooks(srcs Sources, rules Rules, keep catalog.Keep, machine stri
 				Kept:         kept,
 				Carry:        CarryHook(srcs.Home, fh.Command),
 			})
+		}
+	}
+
+	for _, layout := range harness.Layouts() {
+		if !layout.HasHookConfig {
+			continue
+		}
+		kKind := harnessKindToKernel(layout.Kind)
+		cfgPath := filepath.Join(srcs.Home, filepath.FromSlash(layout.HookConfig))
+		addFromFile(layout.Kind, kKind, cfgPath)
+		if layout.Kind == harness.HarnessAntigravity {
+			for _, cfgDir := range T3AntigravityConfigDirs(srcs.Home) {
+				profileHooks := filepath.Join(cfgDir, "hooks.json")
+				if SymlinkPointsToGlobal(profileHooks, cfgPath) {
+					continue
+				}
+				addFromFile(layout.Kind, kKind, profileHooks)
+			}
 		}
 	}
 	return out
