@@ -1277,7 +1277,17 @@ func planProjectCheckouts(home string, present []harness.Layout, checkouts []Che
 		}
 
 		excludePath := filepath.Join(co.Dir, ".git", "info", "exclude")
+		if err := safefs.CheckNoSymlinksAlong(excludePath); err != nil {
+			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("can't read %s: %v", DisplayPath(home, excludePath), err))
+			planProjectMemory(home, co, managedRoots, memStore, plan)
+			continue
+		}
 		curBytes, readErr := safefs.ReadBoundedRegular(excludePath, 1024*1024)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("can't read %s: %v", DisplayPath(home, excludePath), readErr))
+			planProjectMemory(home, co, managedRoots, memStore, plan)
+			continue
+		}
 		listed := listedExclude(string(curBytes))
 
 		// Ensure stale Mixtape-managed links in previously used folders are also cleaned up.
@@ -1379,8 +1389,8 @@ func planProjectCheckouts(home string, present []harness.Layout, checkouts []Che
 		}
 
 		// Write .git/info/exclude BEFORE creating links so git status stays clean.
-		if len(keepExclude) > 0 {
-			nextText := harness.ExcludeWith(string(curBytes), keepExclude)
+		if len(keepExclude) > 0 || len(listed) > 0 {
+			nextText := reconcileProjectExclude(string(curBytes), keepExclude, allProjectSkillDirs)
 			if nextText != string(curBytes) {
 				plan.Actions = append(plan.Actions, Action{
 					Kind:        ActionWriteFile,

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -107,8 +108,16 @@ func DiscoverCheckouts(roots []string, projects []crypto.ProjectRef) []Checkout 
 // readGitIndexPaths reads tracked repo-relative paths directly from .git/index
 // (versions 2..4), matching crates/mixtape-client/src/checkout.rs without running git.
 func readGitIndexPaths(repoDir string) ([]string, error) {
-	indexPath := filepath.Join(repoDir, ".git", "index")
-	if _, err := os.Lstat(indexPath); os.IsNotExist(err) {
+	gitDir := filepath.Join(repoDir, ".git")
+	indexPath := filepath.Join(gitDir, "index")
+	if err := safefs.CheckNoSymlinksAlong(indexPath); err != nil {
+		return nil, errors.New("its git index can't be read")
+	}
+	gitInfo, err := os.Lstat(gitDir)
+	if err != nil || !gitInfo.IsDir() {
+		return nil, errors.New("its git index can't be read")
+	}
+	if _, statErr := os.Lstat(indexPath); os.IsNotExist(statErr) {
 		return nil, nil
 	}
 	raw, err := safefs.ReadBoundedRegular(indexPath, 64*1024*1024)
@@ -116,7 +125,7 @@ func readGitIndexPaths(repoDir string) ([]string, error) {
 		return nil, errors.New("its git index can't be read")
 	}
 	hashLen := 20
-	if cfgRaw, cErr := safefs.ReadBoundedRegular(filepath.Join(repoDir, ".git", "config"), 64*1024); cErr == nil {
+	if cfgRaw, cErr := safefs.ReadBoundedRegular(filepath.Join(gitDir, "config"), 64*1024); cErr == nil {
 		if strings.Contains(strings.ToLower(string(cfgRaw)), "objectformat = sha256") {
 			hashLen = 32
 		}
@@ -126,17 +135,29 @@ func readGitIndexPaths(repoDir string) ([]string, error) {
 
 func parseGitIndex(b []byte, hashLen int) ([]string, error) {
 	bad := errors.New("its git index isn't one Mixtape can read")
-	if len(b) < 12 || !bytes.Equal(b[:4], []byte("DIRC")) {
+	if hashLen <= 0 || len(b) < 12 || !bytes.Equal(b[:4], []byte("DIRC")) {
 		return nil, bad
 	}
 	ver := binary.BigEndian.Uint32(b[4:8])
 	if ver < 2 || ver > 4 {
 		return nil, bad
 	}
-	count := int(binary.BigEndian.Uint32(b[8:12]))
+	count := uint64(binary.BigEndian.Uint32(b[8:12]))
+	// Every entry has at least 40 + hashLen + 2 fixed header bytes plus a NUL terminator.
+	//nolint:gosec // G115: hashLen > 0 and len(b) >= 12 are checked above.
+	minEntrySize := uint64(40 + hashLen + 3)
+	//nolint:gosec // G115: len(b) >= 12 is checked above.
+	if count > uint64(len(b)-12)/minEntrySize {
+		return nil, bad
+	}
 	at := 12
 	var prev []byte
-	out := make([]string, 0, min(count, 1024))
+	capHint := 1024
+	if count < uint64(capHint) {
+		//nolint:gosec // G115: count < 1024.
+		capHint = int(count)
+	}
+	out := make([]string, 0, capHint)
 	for range count {
 		start := at
 		if at+40+hashLen+2 > len(b) {
@@ -158,23 +179,30 @@ func parseGitIndex(b []byte, hashLen int) ([]string, error) {
 			}
 			c := b[at]
 			at++
-			drop := int(c & 0x7f)
+			drop := uint64(c & 0x7f)
 			for c&0x80 != 0 {
 				if at >= len(b) {
 					return nil, bad
 				}
 				c = b[at]
 				at++
-				drop = (drop+1)*128 | int(c&0x7f)
+				if drop >= math.MaxUint64/128 {
+					return nil, bad
+				}
+				drop = (drop+1)*128 | uint64(c&0x7f)
+				if drop > uint64(len(prev)) {
+					return nil, bad
+				}
 			}
-			if drop > len(prev) {
+			if drop > uint64(len(prev)) {
 				return nil, bad
 			}
 			nul := bytes.IndexByte(b[at:], 0)
 			if nul < 0 {
 				return nil, bad
 			}
-			name = append(append([]byte(nil), prev[:len(prev)-drop]...), b[at:at+nul]...)
+			keep := len(prev) - int(drop)
+			name = append(append([]byte(nil), prev[:keep]...), b[at:at+nul]...)
 			at += nul + 1
 		} else {
 			nul := bytes.IndexByte(b[at:], 0)
@@ -191,6 +219,83 @@ func parseGitIndex(b []byte, hashLen int) ([]string, error) {
 	}
 	slices.Sort(out)
 	return slices.Compact(out), nil
+}
+
+// reconcileProjectExclude updates Mixtape's managed block in .git/info/exclude:
+// it removes stale project-skill entries under skillDirs that are not in keepExclude,
+// adds any missing keepExclude entries, and removes the managed block when empty.
+func reconcileProjectExclude(current string, keepExclude []string, skillDirs map[string]struct{}) string {
+	keepSet := make(map[string]struct{}, len(keepExclude))
+	for _, k := range keepExclude {
+		keepSet[k] = struct{}{}
+	}
+	trimmed := strings.TrimSuffix(current, "\n")
+	lines := []string{}
+	if trimmed != "" {
+		lines = strings.Split(trimmed, "\n")
+	}
+	begin := -1
+	for i, l := range lines {
+		if strings.TrimRight(l, "\r \t") == harness.ExcludeBegin {
+			begin = i
+			break
+		}
+	}
+	if begin < 0 {
+		if len(keepExclude) == 0 {
+			return current
+		}
+		return harness.ExcludeWith(current, keepExclude)
+	}
+	end := len(lines)
+	for i := begin + 1; i < len(lines); i++ {
+		if strings.TrimRight(lines[i], "\r \t") == harness.ExcludeEnd {
+			end = i
+			break
+		}
+	}
+	var after []string
+	if end+1 < len(lines) {
+		after = lines[end+1:]
+	}
+	var block []string
+	for _, raw := range lines[begin+1 : end] {
+		line := strings.TrimRight(raw, "\r \t")
+		if rel, ok := strings.CutPrefix(line, "/"); ok {
+			if idx := strings.LastIndexByte(rel, '/'); idx > 0 {
+				if _, knownDir := skillDirs[rel[:idx]]; knownDir {
+					if _, keep := keepSet[line]; !keep {
+						continue
+					}
+				}
+			}
+		}
+		block = append(block, raw)
+	}
+	for _, k := range keepExclude {
+		found := false
+		for _, raw := range block {
+			if strings.TrimRight(raw, "\r \t") == k {
+				found = true
+				break
+			}
+		}
+		if !found {
+			block = append(block, k)
+		}
+	}
+	out := make([]string, 0, len(lines)+len(keepExclude))
+	out = append(out, lines[:begin]...)
+	if len(block) > 0 {
+		out = append(out, harness.ExcludeBegin)
+		out = append(out, block...)
+		out = append(out, harness.ExcludeEnd)
+	}
+	out = append(out, after...)
+	if len(out) == 0 {
+		return ""
+	}
+	return strings.Join(out, "\n") + "\n"
 }
 
 // listedExclude returns every path (without leading "/") inside Mixtape's managed

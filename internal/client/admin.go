@@ -1896,6 +1896,8 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 					return fmt.Errorf("%q isn't a browser mxtp knows", spec)
 				}
 				browsers = append(browsers, spec)
+			default:
+				return fmt.Errorf("unknown flag %q", arg)
 			}
 		}
 		if !enableSource && !enableSink {

@@ -281,3 +281,98 @@ func TestCookiesEnableAndStatusJSONOutput(t *testing.T) {
 		t.Fatalf("unexpected ProblemBuildRolledBack JSON: %s", string(rawProb))
 	}
 }
+
+func TestCookiesEnableRejectsUnknownFlags(t *testing.T) {
+	home := t.TempDir()
+	paths := NewPaths(home)
+	cfg := Config{
+		Hub:      "http://127.0.0.1:1",
+		ClientID: "c1",
+		Token:    NewSecretString("tok"),
+		Machine:  "box",
+	}
+	if err := cfg.Save(paths.Config); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	err := runLocalCookiesCLI(context.Background(), paths, []string{"enable", "--source", "--bogus-flag"}, &out)
+	if err == nil {
+		t.Fatal("expected error for unrecognized flag in cookies enable")
+	}
+	if !strings.Contains(err.Error(), "--bogus-flag") {
+		t.Fatalf("expected error to mention --bogus-flag, got %v", err)
+	}
+	loaded, lErr := LoadConfig(paths.Config)
+	if lErr != nil {
+		t.Fatal(lErr)
+	}
+	if loaded.Cookies.Source {
+		t.Fatal("expected config not to be modified when unknown flag is rejected")
+	}
+}
+
+func TestPlanProjectCheckoutsRemovesEmptyExcludeBlockOnLastSkillRemoval(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	shop := filepath.Join(home, "Projects", "shop")
+	excludePath := filepath.Join(shop, ".git", "info", "exclude")
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(excludePath, []byte("# user\n*.tmp\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stockDir := filepath.Join(shop, ".agents", "skills", "stock")
+	if err := os.MkdirAll(stockDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stockDir, "SKILL.md"), []byte("---\nname: stock\ndescription: Stock\n---\n# stock\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sources := []string{filepath.Join(home, ".local", "share", "mixtape", "sources")}
+	stateDir := filepath.Join(home, ".local", "state", "mixtape-client")
+	checkouts := []Checkout{{Name: "shop", Dir: shop}}
+
+	// Pass 1: link stock skill and add managed exclude block.
+	plan1 := PlanMachine(home, Desired{}, sources, checkouts, stateDir)
+	res1 := ApplyPlan(plan1, NewKeeper(filepath.Join(stateDir, "replaced"), home, 1700000000))
+	if res1.Failed {
+		t.Fatalf("pass 1 ApplyPlan failed: %v", res1.Problems)
+	}
+	afterAdd, err := os.ReadFile(excludePath) //nolint:gosec // test path inside TempDir
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(afterAdd), "/.claude/skills/stock") {
+		t.Fatalf("expected /.claude/skills/stock in exclude after pass 1, got:\n%s", string(afterAdd))
+	}
+
+	// Remove the last Mixtape-managed project skill.
+	if rmErr := os.RemoveAll(stockDir); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+
+	// Pass 2: remove stale link AND clean up the now-empty managed block in .git/info/exclude.
+	plan2 := PlanMachine(home, Desired{}, sources, checkouts, stateDir)
+	res2 := ApplyPlan(plan2, NewKeeper(filepath.Join(stateDir, "replaced"), home, 1700000001))
+	if res2.Failed {
+		t.Fatalf("pass 2 ApplyPlan failed: %v", res2.Problems)
+	}
+	if _, lErr := os.Lstat(filepath.Join(shop, ".claude", "skills", "stock")); !os.IsNotExist(lErr) {
+		t.Fatalf("expected stale skill symlink to be removed, err=%v", lErr)
+	}
+	afterRemove, err := os.ReadFile(excludePath) //nolint:gosec // test path inside TempDir
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterRemove) != "# user\n*.tmp\n" {
+		t.Fatalf("expected empty managed block to be removed, got:\n%q", string(afterRemove))
+	}
+}
