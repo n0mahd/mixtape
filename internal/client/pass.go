@@ -392,6 +392,8 @@ func applyReleaseCopies(
 	return !applied.Failed
 }
 
+const maxMirrorBlobBytes uint64 = 64 << 20
+
 func syncArtifactMirror(ctx context.Context, mirrorDir string, src ArtifactSource, maxBytes uint64) {
 	etag := store.MirrorEtagAt(mirrorDir)
 	idx, nextEtag, notMod, err := src.ArtifactIndex(ctx, etag)
@@ -402,52 +404,98 @@ func syncArtifactMirror(ctx context.Context, mirrorDir string, src ArtifactSourc
 	if err != nil {
 		return
 	}
+	rows := make([]artifacts.ArtifactSummary, 0, len(idx.Artifacts))
+	for _, site := range idx.Artifacts {
+		if !site.Deleted {
+			rows = append(rows, site)
+		}
+	}
+	// Newest first: past the cap, the oldest are left out.
+	slices.SortFunc(rows, func(a, b artifacts.ArtifactSummary) int {
+		if a.UpdatedAt != b.UpdatedAt {
+			if b.UpdatedAt > a.UpdatedAt {
+				return 1
+			}
+			return -1
+		}
+		return strings.Compare(a.Slug, b.Slug)
+	})
+
 	var wants []store.MirrorWant
 	var used uint64
-	for _, site := range idx.Artifacts {
+	seen := make(map[artifacts.BlobID]struct{})
+	for _, site := range rows {
 		slug, slugErr := artifacts.NewSiteSlug(site.Slug)
 		if slugErr != nil {
 			continue
 		}
-		want := store.MirrorWant{Slug: slug}
-		fetchVer := func(ver artifacts.VersionNo) *artifacts.VersionManifest {
+		var vers []artifacts.VersionNo
+		if site.Live != nil {
+			vers = append(vers, *site.Live)
+		}
+		if site.Preview != nil && (site.Live == nil || *site.Preview != *site.Live) {
+			vers = append(vers, *site.Preview)
+		}
+		if len(vers) == 0 {
+			continue
+		}
+
+		manifests := make(map[artifacts.VersionNo]*artifacts.VersionManifest, len(vers))
+		fresh := make(map[artifacts.BlobID]struct{})
+		var add uint64
+		for _, ver := range vers {
 			m, mErr := mirror.Manifest(slug, ver)
-			if mErr != nil {
+			if mErr != nil || m == nil || m.Site != slug || m.Version != ver {
 				fetched, fErr := src.ArtifactManifest(ctx, slug, ver)
-				if fErr != nil {
-					return nil
+				if fErr != nil || fetched.Site != slug || fetched.Version != ver {
+					return
 				}
 				m = &fetched
 			}
-			var verBytes uint64
 			for _, f := range m.Files {
-				verBytes += f.Size
+				if _, ok := seen[f.Blob]; ok {
+					continue
+				}
+				if _, ok := fresh[f.Blob]; ok {
+					continue
+				}
+				fresh[f.Blob] = struct{}{}
+				add += f.Size
 			}
-			if used+verBytes > maxBytes {
-				return nil
+			manifests[ver] = m
+		}
+		if add > maxBytes || used > maxBytes-add {
+			continue
+		}
+		for _, ver := range vers {
+			m := manifests[ver]
+			if m == nil || mirror.HasVersion(slug, ver) {
+				continue
 			}
 			for _, f := range m.Files {
 				if mirror.HasBlob(f.Blob) {
 					continue
 				}
-				data, bErr := src.ArtifactBlob(ctx, f.Blob, f.Size+1024)
-				if bErr != nil || mirror.PutBlob(f.Blob, data) != nil {
-					return nil
+				data, bErr := src.ArtifactBlob(ctx, f.Blob, maxMirrorBlobBytes)
+				if bErr != nil || uint64(len(data)) != f.Size {
+					return
+				}
+				if mirror.PutBlob(f.Blob, data) != nil {
+					return
 				}
 			}
-			used += verBytes
-			return m
 		}
+		used += add
+		for blob := range fresh {
+			seen[blob] = struct{}{}
+		}
+		want := store.MirrorWant{Slug: slug}
 		if site.Live != nil {
-			want.Live = fetchVer(*site.Live)
+			want.Live = manifests[*site.Live]
 			want.KeepLive = want.Live != nil
 		}
 		if site.Preview != nil {
-			if site.Live != nil && *site.Preview == *site.Live {
-				want.Preview = want.Live
-			} else {
-				want.Preview = fetchVer(*site.Preview)
-			}
+			want.Preview = manifests[*site.Preview]
 		}
 		if want.Live != nil || want.Preview != nil {
 			wants = append(wants, want)

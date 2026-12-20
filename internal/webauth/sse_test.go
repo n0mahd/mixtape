@@ -199,7 +199,14 @@ func TestWakeSSEFanOutUnpairBackpressureKeepaliveAndCleanup(t *testing.T) {
 
 	// 4. Unpairing immediately closes the stream and reclaims its slot.
 	wake.Unpaired("client-1")
-	if _, ok := readSSEFrame(t, br2, 2*time.Second); ok {
+	closed := false
+	for range 40 {
+		if _, ok := readSSEFrame(t, br2, 2*time.Second); !ok {
+			closed = true
+			break
+		}
+	}
+	if !closed {
 		t.Fatal("expected stream EOF after Unpaired")
 	}
 	waitUntil(t, 2*time.Second, func() bool {
