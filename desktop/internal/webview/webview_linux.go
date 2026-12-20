@@ -235,6 +235,11 @@ static int mixtape_run_gtk(const char *wm_class,
         g_object_unref(provider);
     }
 
+    WebKitWebContext *web_ctx = webkit_web_context_get_default();
+    if (web_ctx != NULL) {
+        webkit_web_context_set_cache_model(web_ctx, WEBKIT_CACHE_MODEL_WEB_BROWSER);
+    }
+
     WebKitUserContentManager *ucm = webkit_user_content_manager_new();
     if (init_script != NULL && init_script[0] != '\0') {
         WebKitUserScript *script = webkit_user_script_new(

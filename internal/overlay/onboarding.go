@@ -154,6 +154,11 @@ func DisableT3OverlayWith(paths Paths, stopService func(home string) error) (Dis
 
 	keptShared := IsHerdrOverlayEnabled(paths)
 	if !keptShared {
+		if stopService == nil {
+			stopService = func(home string) error {
+				return StopAndRemoveService(context.Background(), home)
+			}
+		}
 		if stopErr := stopService(paths.Home); stopErr != nil {
 			return DisableT3Outcome{}, stopErr
 		}
@@ -646,4 +651,202 @@ func allASCIIDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+func withForegroundHint(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w (you can also run `mxtp t3-overlay` in the foreground)", err)
+}
+
+func runServiceCmd(ctx context.Context, run CmdRunner, program string, args ...string) (string, error) {
+	code, stdout, stderr, err := run(ctx, program, args...)
+	if err != nil {
+		return "", fmt.Errorf("%s %s: %w", program, strings.Join(args, " "), err)
+	}
+	if code != 0 {
+		detail := stderr
+		if detail == "" {
+			detail = stdout
+		}
+		if detail == "" {
+			detail = fmt.Sprintf("exit %d", code)
+		}
+		return "", fmt.Errorf("%s %s failed: %s", program, strings.Join(args, " "), detail)
+	}
+	return stdout, nil
+}
+
+// EnsureSharedServiceRunning ensures the shared local overlay service
+// (`mxtp-t3-overlay.service` / `dev.mxtp.t3-overlay.plist`) is installed and active.
+// When restartIfActive is false and the service is already installed and active, it leaves
+// the running daemon undisturbed.
+func EnsureSharedServiceRunning(ctx context.Context, home string, restartIfActive bool) error {
+	return EnsureSharedServiceRunningWith(ctx, home, restartIfActive, defaultCmdRunner)
+}
+
+// EnsureSharedServiceRunningWith is the testable form of EnsureSharedServiceRunning.
+func EnsureSharedServiceRunningWith(ctx context.Context, home string, restartIfActive bool, run CmdRunner) error {
+	if !restartIfActive {
+		if installed, st := probeOverlayServiceWith(ctx, home, run); installed && st == catalog.OverlayActive {
+			return nil
+		}
+	}
+	return InstallAndStartServiceWith(ctx, home, run)
+}
+
+// InstallAndStartService writes the OS user service definition and enables/starts it.
+func InstallAndStartService(ctx context.Context, home string) error {
+	return InstallAndStartServiceWith(ctx, home, defaultCmdRunner)
+}
+
+// InstallAndStartServiceWith is the testable form of InstallAndStartService.
+func InstallAndStartServiceWith(ctx context.Context, home string, run CmdRunner) error {
+	if runtime.GOOS == "darwin" {
+		plistPath := LaunchdPlistPath(home)
+		plist, err := RenderLaunchdPlist(home)
+		if err != nil {
+			return err
+		}
+		if mkErr := os.MkdirAll(filepath.Dir(plistPath), 0o750); mkErr != nil {
+			return fmt.Errorf("couldn't create %s: %w", filepath.Dir(plistPath), mkErr)
+		}
+		if mkErr := os.MkdirAll(filepath.Join(home, "Library", "Logs"), 0o750); mkErr != nil {
+			_ = mkErr
+		}
+		if _, symErr := rejectSymlinkFile(plistPath); symErr != nil {
+			return symErr
+		}
+		if writeErr := safefs.WriteAtomicPath(plistPath, []byte(plist), 0o644); writeErr != nil {
+			return fmt.Errorf("couldn't write %s: %w", plistPath, writeErr)
+		}
+		uid, err := runServiceCmd(ctx, run, "id", "-u")
+		if err != nil || !allASCIIDigits(uid) {
+			return withForegroundHint(fmt.Errorf("couldn't determine user id: %w", err))
+		}
+		for _, domain := range []string{"gui", "user"} {
+			target := fmt.Sprintf("%s/%s/%s", domain, uid, LaunchdLabel)
+			if _, _, _, bErr := run(ctx, "launchctl", "bootout", target); bErr != nil {
+				_ = bErr
+			}
+		}
+		guiDomain := "gui/" + uid
+		userDomain := "user/" + uid
+		bootstrapped := guiDomain
+		if _, err := runServiceCmd(ctx, run, "launchctl", "bootstrap", guiDomain, plistPath); err != nil {
+			if _, err2 := runServiceCmd(ctx, run, "launchctl", "bootstrap", userDomain, plistPath); err2 != nil {
+				return withForegroundHint(err2)
+			}
+			bootstrapped = userDomain
+		}
+		if _, _, _, kErr := run(ctx, "launchctl", "kickstart", "-k", bootstrapped+"/"+LaunchdLabel); kErr != nil {
+			_ = kErr
+		}
+		return nil
+	}
+
+	unitPath := SystemdUnitPath(home)
+	code, out, _, activeErr := run(ctx, "systemctl", "--user", "is-active", SystemdUnitName)
+	wasActive := activeErr == nil && code == 0 && (out == "active" || out == "activating" || out == "reloading")
+
+	if mkErr := os.MkdirAll(filepath.Dir(unitPath), 0o750); mkErr != nil {
+		return fmt.Errorf("couldn't create %s: %w", filepath.Dir(unitPath), mkErr)
+	}
+	if _, symErr := rejectSymlinkFile(unitPath); symErr != nil {
+		return symErr
+	}
+	if writeErr := safefs.WriteAtomicPath(unitPath, []byte(RenderSystemdUnit()), 0o644); writeErr != nil {
+		return fmt.Errorf("couldn't write %s: %w", unitPath, writeErr)
+	}
+	if _, err := runServiceCmd(ctx, run, "systemctl", "--user", "daemon-reload"); err != nil {
+		return withForegroundHint(err)
+	}
+	if _, err := runServiceCmd(ctx, run, "systemctl", "--user", "enable", "--now", SystemdUnitName); err != nil {
+		return withForegroundHint(err)
+	}
+	if wasActive {
+		if _, err := runServiceCmd(ctx, run, "systemctl", "--user", "restart", SystemdUnitName); err != nil {
+			return withForegroundHint(err)
+		}
+	}
+	return nil
+}
+
+// StopAndRemoveService stops and removes the OS user service definition for home.
+func StopAndRemoveService(ctx context.Context, home string) error {
+	return StopAndRemoveServiceWith(ctx, home, defaultCmdRunner)
+}
+
+// StopAndRemoveServiceWith is the testable form of StopAndRemoveService.
+func StopAndRemoveServiceWith(ctx context.Context, home string, run CmdRunner) error {
+	if runtime.GOOS == "darwin" {
+		if uid, err := runServiceCmd(ctx, run, "id", "-u"); err == nil && allASCIIDigits(uid) {
+			for _, domain := range []string{"gui", "user"} {
+				target := fmt.Sprintf("%s/%s/%s", domain, uid, LaunchdLabel)
+				if _, _, _, bErr := run(ctx, "launchctl", "bootout", target); bErr != nil {
+					_ = bErr
+				}
+			}
+		}
+		plistPath := LaunchdPlistPath(home)
+		existed, err := rejectSymlinkFile(plistPath)
+		if err != nil {
+			return err
+		}
+		if existed {
+			if rmErr := os.Remove(plistPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return fmt.Errorf("couldn't remove %s: %w", plistPath, rmErr)
+			}
+		}
+		return nil
+	}
+
+	if _, _, _, dErr := run(ctx, "systemctl", "--user", "disable", "--now", SystemdUnitName); dErr != nil {
+		_ = dErr
+	}
+	unitPath := SystemdUnitPath(home)
+	existed, err := rejectSymlinkFile(unitPath)
+	if err != nil {
+		return err
+	}
+	if existed {
+		if rmErr := os.Remove(unitPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("couldn't remove %s: %w", unitPath, rmErr)
+		}
+	}
+	if _, _, _, rErr := run(ctx, "systemctl", "--user", "daemon-reload"); rErr != nil {
+		_ = rErr
+	}
+	return nil
+}
+
+func probeOverlayServiceWith(ctx context.Context, home string, run CmdRunner) (bool, catalog.OverlayServiceStatus) {
+	if runtime.GOOS == "darwin" {
+		if _, err := os.Stat(LaunchdPlistPath(home)); err != nil {
+			return false, catalog.OverlayStopped
+		}
+		code, uid, _, err := run(ctx, "id", "-u")
+		if err != nil || code != 0 || uid == "" {
+			return true, catalog.OverlayStopped
+		}
+		for _, domain := range []string{"gui", "user"} {
+			target := fmt.Sprintf("%s/%s/%s", domain, uid, LaunchdLabel)
+			if c, out, _, rErr := run(ctx, "launchctl", "print", target); rErr == nil && c == 0 && strings.Contains(out, "state = running") {
+				return true, catalog.OverlayActive
+			}
+		}
+		return true, catalog.OverlayStopped
+	}
+	if _, err := os.Stat(SystemdUnitPath(home)); err != nil {
+		return false, catalog.OverlayStopped
+	}
+	code, out, _, err := run(ctx, "systemctl", "--user", "is-active", SystemdUnitName)
+	if err == nil && code == 0 {
+		switch out {
+		case "active", "activating", "reloading", "refreshing":
+			return true, catalog.OverlayActive
+		}
+	}
+	return true, catalog.OverlayStopped
 }

@@ -3,10 +3,13 @@
 package app
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 )
 
 const (
@@ -62,32 +65,65 @@ type Services struct {
 
 // CheckHub checks whether the local Mixtape Hub service is installed and running.
 func CheckHub(home string) ServiceState {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	if runtime.GOOS == "darwin" {
-		return checkLaunchd(home, MacosHubPlist, MacosHubLabel)
+		return checkLaunchd(ctx, home, MacosHubPlist, MacosHubLabel)
 	}
 	if runtime.GOOS == "linux" {
-		return checkSystemd(systemdUnitsDir(home), LinuxHubUnit)
+		return checkSystemd(ctx, systemdUnitsDir(home), LinuxHubUnit)
 	}
 	return ServiceUnknown
 }
 
 // CheckServices checks timer, wake, and hub user services without mutating anything.
 func CheckServices(home string) Services {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return CheckServicesContext(ctx, home)
+}
+
+// CheckServicesContext checks timer, wake, and hub user services concurrently under ctx.
+func CheckServicesContext(ctx context.Context, home string) Services {
 	if runtime.GOOS == "darwin" {
-		return Services{
-			Timer:   checkLaunchdOrLegacy(home, "mxtp.plist", "dev.mxtp.mxtp", "mixtaped.plist", "dev.mixtapeai.mixtaped"),
-			Wake:    checkLaunchdOrLegacy(home, "mxtp-wake.plist", "dev.mxtp.mxtp-wake", "mixtaped-wake.plist", "dev.mixtapeai.mixtaped-wake"),
-			Hub:     checkLaunchd(home, MacosHubPlist, MacosHubLabel),
-			Manager: "launchd",
-		}
+		var svcs Services
+		svcs.Manager = "launchd"
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			svcs.Timer = checkLaunchdOrLegacy(ctx, home, "mxtp.plist", "dev.mxtp.mxtp", "mixtaped.plist", "dev.mixtapeai.mixtaped")
+		}()
+		go func() {
+			defer wg.Done()
+			svcs.Wake = checkLaunchdOrLegacy(ctx, home, "mxtp-wake.plist", "dev.mxtp.mxtp-wake", "mixtaped-wake.plist", "dev.mixtapeai.mixtaped-wake")
+		}()
+		go func() {
+			defer wg.Done()
+			svcs.Hub = checkLaunchd(ctx, home, MacosHubPlist, MacosHubLabel)
+		}()
+		wg.Wait()
+		return svcs
 	}
 	units := systemdUnitsDir(home)
-	return Services{
-		Timer:   checkSystemdOrLegacy(units, "mxtp.timer", "mixtaped.timer"),
-		Wake:    checkSystemdOrLegacy(units, "mxtp-wake.service", "mixtaped-wake.service"),
-		Hub:     checkSystemd(units, LinuxHubUnit),
-		Manager: "systemd",
-	}
+	var svcs Services
+	svcs.Manager = "systemd"
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		svcs.Timer = checkSystemdOrLegacy(ctx, units, "mxtp.timer", "mixtaped.timer")
+	}()
+	go func() {
+		defer wg.Done()
+		svcs.Wake = checkSystemdOrLegacy(ctx, units, "mxtp-wake.service", "mixtaped-wake.service")
+	}()
+	go func() {
+		defer wg.Done()
+		svcs.Hub = checkSystemd(ctx, units, LinuxHubUnit)
+	}()
+	wg.Wait()
+	return svcs
 }
 
 func systemdUnitsDir(home string) string {
@@ -100,45 +136,45 @@ func systemdUnitsDir(home string) string {
 	return filepath.Join(cfgRoot, "systemd", "user")
 }
 
-func checkSystemdOrLegacy(units, current, legacy string) ServiceState {
-	st := checkSystemd(units, current)
+func checkSystemdOrLegacy(ctx context.Context, units, current, legacy string) ServiceState {
+	st := checkSystemd(ctx, units, current)
 	if st == ServiceMissing {
-		return checkSystemd(units, legacy)
+		return checkSystemd(ctx, units, legacy)
 	}
 	return st
 }
 
-func checkLaunchdOrLegacy(home, plist, label, legacyPlist, legacyLabel string) ServiceState {
-	st := checkLaunchd(home, plist, label)
+func checkLaunchdOrLegacy(ctx context.Context, home, plist, label, legacyPlist, legacyLabel string) ServiceState {
+	st := checkLaunchd(ctx, home, plist, label)
 	if st == ServiceMissing {
-		return checkLaunchd(home, legacyPlist, legacyLabel)
+		return checkLaunchd(ctx, home, legacyPlist, legacyLabel)
 	}
 	return st
 }
 
-func checkSystemd(units, unit string) ServiceState {
+func checkSystemd(ctx context.Context, units, unit string) ServiceState {
 	if _, err := os.Stat(filepath.Join(units, unit)); err != nil {
 		return ServiceMissing
 	}
-	out, ok := Output("systemctl", []string{"--user", "is-active", unit})
+	out, ok := OutputContext(ctx, "systemctl", []string{"--user", "is-active", unit})
 	if !ok {
 		return ServiceUnknown
 	}
 	return ServiceStateFromSystemctl(out)
 }
 
-func checkLaunchd(home, plist, label string) ServiceState {
+func checkLaunchd(ctx context.Context, home, plist, label string) ServiceState {
 	if _, err := os.Stat(filepath.Join(home, "Library", "LaunchAgents", plist)); err != nil {
 		return ServiceMissing
 	}
-	uidOut, ok := Output("id", []string{"-u"})
+	uidOut, ok := OutputContext(ctx, "id", []string{"-u"})
 	if !ok {
 		return ServiceUnknown
 	}
 	uid := strings.TrimSpace(uidOut)
 	for _, domain := range []string{"gui", "user"} {
 		target := domain + "/" + uid + "/" + label
-		if out, ok := Output("launchctl", []string{"print", target}); ok && ServiceStateFromLaunchctlPrint(out) == ServiceActive {
+		if out, ok := OutputContext(ctx, "launchctl", []string{"print", target}); ok && ServiceStateFromLaunchctlPrint(out) == ServiceActive {
 			return ServiceActive
 		}
 	}

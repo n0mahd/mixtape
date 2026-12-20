@@ -33,6 +33,9 @@ const (
 	runLimit    = 300 * time.Second
 	statusLimit = 120 * time.Second
 
+	defaultStatusCacheTTL = 2500 * time.Millisecond
+	statusQueryTimeout    = queryTimeout
+
 	trayPollInterval      = 15 * time.Second
 	updateInitialDelay    = 10 * time.Second
 	updatePollInterval    = 6 * time.Hour
@@ -306,6 +309,20 @@ type Daemon struct {
 	activeMode     policy.WindowMode
 	activeOrigin   string
 	activeClientID string
+
+	statusMu           sync.Mutex
+	statusCache        Status
+	statusCacheAt      time.Time
+	statusCacheSyncing bool
+	statusCacheValid   bool
+	statusGen          uint64
+	statusCacheTTL     time.Duration
+	statusTimeout      time.Duration
+	nowFn              func() time.Time
+	mxtpBinFn          func() string
+	queryMxtpFn        func(ctx context.Context, bin string) (MachineStatus, bool)
+	queryHerdrFn       func(ctx context.Context, bin string) *HerdrOverlayStatus
+	checkServicesFn    func(ctx context.Context, home string) Services
 }
 
 // NewDaemon initializes a Daemon with its updater manager and isolated PIN prompt manager.
@@ -314,13 +331,21 @@ func NewDaemon(cfg Config) *Daemon {
 	if upd == nil {
 		upd = updater.NewManager(cfg.Home)
 	}
-	return &Daemon{
-		cfg:          cfg,
-		updater:      upd,
-		promptMgr:    passkey.NewPromptManager(),
-		passkeyStore: cfg.PasskeyStore,
-		pendingPair:  cfg.PendingPair,
+	d := &Daemon{
+		cfg:             cfg,
+		updater:         upd,
+		promptMgr:       passkey.NewPromptManager(),
+		passkeyStore:    cfg.PasskeyStore,
+		pendingPair:     cfg.PendingPair,
+		statusCacheTTL:  defaultStatusCacheTTL,
+		statusTimeout:   statusQueryTimeout,
+		nowFn:           time.Now,
+		queryMxtpFn:     QueryMxtpContext,
+		queryHerdrFn:    QueryHerdrOverlayContext,
+		checkServicesFn: CheckServicesContext,
 	}
+	d.mxtpBinFn = func() string { return FindTool(d.cfg.Home, "mxtp") }
+	return d
 }
 
 // SetTray attaches the active system tray Handle and performs an initial menu refresh.
@@ -410,7 +435,17 @@ func (d *Daemon) StartupPlan() StartupPlan {
 }
 
 func (d *Daemon) mxtpBin() string {
+	if d.mxtpBinFn != nil {
+		return d.mxtpBinFn()
+	}
 	return FindTool(d.cfg.Home, "mxtp")
+}
+
+func (d *Daemon) invalidateStatusCache() {
+	d.statusMu.Lock()
+	d.statusGen++
+	d.statusCacheValid = false
+	d.statusMu.Unlock()
 }
 
 func (d *Daemon) traySummary(syncing bool) TraySummary {
@@ -423,33 +458,94 @@ func (d *Daemon) traySummary(syncing bool) TraySummary {
 }
 
 // Status computes the full Status JSON response (never contains any token).
+// Results are cached for defaultStatusCacheTTL (2.5s) and immediately invalidated on any
+// mutating IPC; cache misses run QueryMxtp, QueryHerdrOverlay, and CheckServices concurrently
+// under a bounded context timeout.
 func (d *Daemon) Status() Status {
 	syncing := d.syncing.Load()
+	now := d.nowFn()
+
+	d.statusMu.Lock()
+	if d.statusCacheValid && d.statusCacheSyncing == syncing && now.Sub(d.statusCacheAt) < d.statusCacheTTL {
+		cached := d.statusCache
+		d.statusMu.Unlock()
+		return cached
+	}
+	gen := d.statusGen
+	timeout := d.statusTimeout
+	d.statusMu.Unlock()
+
+	if timeout <= 0 {
+		timeout = statusQueryTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
 	bin := d.mxtpBin()
-	svcs := CheckServices(d.cfg.Home)
-	var linuxHelper *LinuxPasskeyHelperStatus
+
+	var (
+		svcs        Services
+		herdr       *HerdrOverlayStatus
+		machine     MachineStatus
+		machineOK   bool
+		linuxHelper *LinuxPasskeyHelperStatus
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		svcs = d.checkServicesFn(ctx, d.cfg.Home)
+	}()
+
+	if bin != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			herdr = d.queryHerdrFn(ctx, bin)
+		}()
+	}
+
+	if bin != "" && d.cfg.HubOriginOverride == "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			machine, machineOK = d.queryMxtpFn(ctx, bin)
+		}()
+	}
+
 	installed := passkey.IsHelperInstalled()
 	canInstall := passkey.CanInstallLinuxHelper()
 	if installed || canInstall {
 		linuxHelper = &LinuxPasskeyHelperStatus{Installed: installed, CanInstall: canInstall}
 	}
-	var herdr *HerdrOverlayStatus
-	if bin != "" {
-		herdr = QueryHerdrOverlay(bin)
-	}
-	if bin != "" && d.cfg.HubOriginOverride == "" {
-		if machine, ok := QueryMxtp(bin); ok {
-			return StatusFromMachine(machine, true, syncing, svcs, herdr, linuxHelper)
+
+	wg.Wait()
+
+	var st Status
+	if machineOK {
+		st = StatusFromMachine(machine, true, syncing, svcs, herdr, linuxHelper)
+	} else {
+		snap := d.pairingSnapshot()
+		var version string
+		if bin != "" {
+			if out, ok := RunStdoutContext(ctx, bin, []string{"--version"}); ok {
+				version = strings.TrimSpace(out)
+			}
 		}
+		st = snap.FallbackStatus(syncing, DetectAgents(d.cfg.Home), version, bin != "", svcs, herdr, linuxHelper)
 	}
-	snap := d.pairingSnapshot()
-	var version string
-	if bin != "" {
-		if out, ok := RunStdout(bin, []string{"--version"}, 5*time.Second); ok {
-			version = strings.TrimSpace(out)
-		}
+
+	d.statusMu.Lock()
+	if d.statusGen == gen {
+		d.statusCache = st
+		d.statusCacheAt = d.nowFn()
+		d.statusCacheSyncing = syncing
+		d.statusCacheValid = true
 	}
-	return snap.FallbackStatus(syncing, DetectAgents(d.cfg.Home), version, bin != "", svcs, herdr, linuxHelper)
+	d.statusMu.Unlock()
+
+	return st
 }
 
 func (d *Daemon) runMxtp(args []string, limit time.Duration) RunOutput {
@@ -496,6 +592,7 @@ func (d *Daemon) RefreshTray() {
 }
 
 func (d *Daemon) notifyChanged() {
+	d.invalidateStatusCache()
 	d.RefreshTray()
 	d.emitMainEvent("status-changed", nil)
 }
@@ -1471,6 +1568,7 @@ func (d *Daemon) handleConnectLocalHub() (Status, error) {
 		return Status{}, err
 	}
 	d.setLocalSetupOrigin("")
+	d.invalidateStatusCache()
 	st := d.Status()
 	d.notifyChanged()
 	return st, nil
@@ -1610,6 +1708,7 @@ func (d *Daemon) handlePairMachine(params json.RawMessage) (PairResult, error) {
 	if !d.syncing.CompareAndSwap(false, true) {
 		return PairResult{}, errors.New("a sync is running. Try again when it finishes")
 	}
+	d.invalidateStatusCache()
 	defer func() {
 		d.syncing.Store(false)
 		d.notifyChanged()

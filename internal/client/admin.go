@@ -2750,43 +2750,123 @@ func runLocalBoardCLI(ctx context.Context, paths Paths, args []string, stdout, s
 	}
 }
 
+const t3OverlayUsage = "usage: mxtp t3-overlay [serve] [--port N] | enable [--configure-t3-desktop] [--port N] | disable | status [--json]"
+
+func parseOverlayServePort(paths Paths, args []string) (uint16, error) {
+	port := DefaultT3OverlayPort
+	if t3, err := LoadT3Config(paths.Config); err == nil && t3.OverlayPort > 0 {
+		port = t3.OverlayPort
+	}
+	switch {
+	case len(args) == 0:
+		return port, nil
+	case len(args) == 2 && args[0] == "--port":
+		return overlay.ParseOverlayPort(args[1])
+	case len(args) == 1 && strings.HasPrefix(args[0], "--port="):
+		return overlay.ParseOverlayPort(strings.TrimPrefix(args[0], "--port="))
+	default:
+		return 0, errors.New(t3OverlayUsage)
+	}
+}
+
+func runT3OverlayServe(ctx context.Context, paths Paths, args []string, stdout io.Writer) error {
+	port, err := parseOverlayServePort(paths, args)
+	if err != nil {
+		return err
+	}
+	ovState, err := overlay.NewState(paths.OverlayPaths(), port)
+	if err != nil {
+		return err
+	}
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return err
+	}
+	writeFmt(stdout, "Serving T3 overlay at %s\n", overlay.LoopbackURL(port))
+	return ovState.ServeWithSession(ctx, ln)
+}
+
 func runT3OverlayCLI(ctx context.Context, paths Paths, args []string, stdout io.Writer) error {
 	ovPaths := paths.OverlayPaths()
-	sub := "status"
-	if len(args) > 0 {
-		sub = args[0]
+	if len(args) == 0 {
+		return runT3OverlayServe(ctx, paths, nil, stdout)
 	}
+	sub := args[0]
+	rest := args[1:]
 	switch sub {
+	case "-h", "--help", "help":
+		writeLine(stdout, t3OverlayUsage)
+		return nil
 	case "status":
+		asJSON := false
+		switch {
+		case len(rest) == 0:
+		case len(rest) == 1 && rest[0] == "--json":
+			asJSON = true
+		default:
+			return errors.New("usage: mxtp t3-overlay status [--json]")
+		}
 		st := overlay.CollectT3Status(ctx, ovPaths)
-		if slices.Contains(args[1:], "--json") {
+		if asJSON {
 			return writePrettyJSON(stdout, st)
 		}
 		writeFmt(stdout, "T3 overlay: enabled=%v service=%s listening=%v url=%s\n", st.Enabled, st.Service, st.Listening, st.URL)
 		return nil
 	case "enable":
-		port := DefaultT3OverlayPort
-		for i := 1; i < len(args); i++ {
-			if args[i] == "--port" && i+1 < len(args) {
-				p, err := overlay.ParseOverlayPort(args[i+1])
+		configureDesktop := false
+		var explicitPort *uint16
+		for len(rest) > 0 {
+			arg := rest[0]
+			rest = rest[1:]
+			switch {
+			case arg == "--configure-t3-desktop":
+				configureDesktop = true
+			case arg == "--port":
+				if len(rest) == 0 {
+					return errors.New("--port requires a port number between 1 and 65535")
+				}
+				p, err := overlay.ParseOverlayPort(rest[0])
 				if err != nil {
 					return err
 				}
-				port = p
-				i++
+				explicitPort = &p
+				rest = rest[1:]
+			case strings.HasPrefix(arg, "--port="):
+				p, err := overlay.ParseOverlayPort(strings.TrimPrefix(arg, "--port="))
+				if err != nil {
+					return err
+				}
+				explicitPort = &p
+			default:
+				return fmt.Errorf("unknown option %q for `mxtp t3-overlay enable`\n%s", arg, t3OverlayUsage)
 			}
 		}
-		if _, err := UpdateT3Config(paths.Config, func(c *T3Config) {
+		if _, statErr := os.Lstat(paths.Config); statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return errors.New("pair this machine with Mixtape first (mxtp pair) before turning on the T3 Code overlay")
+			}
+			return fmt.Errorf("can't inspect %s: %w", paths.Config, statErr)
+		}
+		updated, err := UpdateT3Config(paths.Config, func(c *T3Config) {
 			c.Overlay = true
-			c.OverlayPort = port
-		}); err != nil {
+			if explicitPort != nil {
+				c.OverlayPort = *explicitPort
+			}
+		})
+		if err != nil {
 			return err
 		}
+		port := updated.OverlayPort
 		id, err := overlay.LoadOrCreateIdentity(paths.T3OverlayKey)
 		if err != nil {
 			return err
 		}
-		if slices.Contains(args[1:], "--configure-t3-desktop") {
+		defer id.Zero()
+		if svcErr := overlay.InstallAndStartService(ctx, paths.Home); svcErr != nil {
+			return svcErr
+		}
+		if configureDesktop {
 			if _, cfgErr := overlay.ConfigureT3Desktop(paths.Home, port, id.PublicKeyB64URL()); cfgErr != nil {
 				return cfgErr
 			}
@@ -2794,96 +2874,117 @@ func runT3OverlayCLI(ctx context.Context, paths Paths, args []string, stdout io.
 		writeFmt(stdout, "Enabled T3 overlay on %s.\n", overlay.LoopbackURL(port))
 		return nil
 	case "disable":
-		if _, err := overlay.DisableT3OverlayWith(ovPaths, nil); err != nil {
+		if len(rest) > 0 {
+			return errors.New("usage: mxtp t3-overlay disable")
+		}
+		if _, err := overlay.DisableT3OverlayWith(ovPaths, func(home string) error {
+			return overlay.StopAndRemoveService(ctx, home)
+		}); err != nil {
 			return err
 		}
 		writeLine(stdout, "Disabled T3 overlay.")
 		return nil
 	case "serve":
-		port := DefaultT3OverlayPort
-		if t3, err := LoadT3Config(paths.Config); err == nil && t3.OverlayPort > 0 {
-			port = t3.OverlayPort
-		}
-		for i := 1; i < len(args); i++ {
-			if args[i] == "--port" && i+1 < len(args) {
-				p, err := overlay.ParseOverlayPort(args[i+1])
-				if err != nil {
-					return err
-				}
-				port = p
-				i++
-			}
-		}
-		ovState, err := overlay.NewState(ovPaths, port)
-		if err != nil {
-			return err
-		}
-		lc := net.ListenConfig{}
-		ln, err := lc.Listen(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err != nil {
-			return err
-		}
-		writeFmt(stdout, "Serving T3 overlay at %s\n", overlay.LoopbackURL(port))
-		return ovState.ServeWithSession(ctx, ln)
+		return runT3OverlayServe(ctx, paths, rest, stdout)
 	default:
-		return errors.New("usage: mxtp t3-overlay [enable [--configure-t3-desktop] [--port N] | disable | status [--json] | serve [--port N]]")
+		if sub == "--port" || strings.HasPrefix(sub, "--port=") {
+			return runT3OverlayServe(ctx, paths, args, stdout)
+		}
+		return errors.New(t3OverlayUsage)
 	}
 }
 
 func runHerdrOverlayCLI(ctx context.Context, paths Paths, args []string, stdout io.Writer) error {
+	const usage = "usage: mxtp herdr-overlay [enable [--port N] | disable | status [--json]]"
 	ovPaths := paths.OverlayPaths()
 	env := overlay.ThemeEnvFromPaths(ovPaths)
 	sub := "status"
+	var rest []string
 	if len(args) > 0 {
 		sub = args[0]
+		rest = args[1:]
 	}
 	switch sub {
+	case "-h", "--help", "help":
+		writeLine(stdout, usage)
+		return nil
 	case "status":
+		asJSON := false
+		switch {
+		case len(rest) == 0:
+		case len(rest) == 1 && rest[0] == "--json":
+			asJSON = true
+		default:
+			return errors.New("usage: mxtp herdr-overlay status [--json]")
+		}
 		st := overlay.CollectHerdrStatus(ctx, ovPaths)
-		if slices.Contains(args[1:], "--json") {
+		if asJSON {
 			return writePrettyJSON(stdout, st)
 		}
 		writeFmt(stdout, "Herdr overlay: installed=%v listening=%v url=%s\n", st.ModInstalled, st.Listening, st.URL)
 		return nil
 	case "enable":
 		var portPtr *uint16
-		for i := 1; i < len(args); i++ {
-			if args[i] == "--port" && i+1 < len(args) {
-				p, err := overlay.ParseOverlayPort(args[i+1])
+		for len(rest) > 0 {
+			arg := rest[0]
+			rest = rest[1:]
+			switch {
+			case arg == "--port":
+				if len(rest) == 0 {
+					return errors.New("--port requires a port number between 1 and 65535")
+				}
+				p, err := overlay.ParseOverlayPort(rest[0])
 				if err != nil {
 					return err
 				}
 				portPtr = &p
-				i++
+				rest = rest[1:]
+			case strings.HasPrefix(arg, "--port="):
+				p, err := overlay.ParseOverlayPort(strings.TrimPrefix(arg, "--port="))
+				if err != nil {
+					return err
+				}
+				portPtr = &p
+			default:
+				return fmt.Errorf("unknown option %q for `mxtp herdr-overlay enable`\n%s", arg, usage)
 			}
 		}
-		res, err := overlay.EnableHerdrWith(ovPaths, env, portPtr, nil)
+		res, err := overlay.EnableHerdrWith(ovPaths, env, portPtr, func(home string, restartIfActive bool) error {
+			return overlay.EnsureSharedServiceRunning(ctx, home, restartIfActive)
+		})
 		if err != nil {
 			return err
 		}
 		writeFmt(stdout, "Enabled Herdr overlay on %s.\n", overlay.LoopbackURL(res.Port))
 		return nil
 	case "disable":
-		if _, err := overlay.DisableHerdrWith(ovPaths, env, nil); err != nil {
+		if len(rest) > 0 {
+			return errors.New("usage: mxtp herdr-overlay disable")
+		}
+		if _, err := overlay.DisableHerdrWith(ovPaths, env, func(home string) error {
+			return overlay.StopAndRemoveService(ctx, home)
+		}); err != nil {
 			return err
 		}
 		writeLine(stdout, "Disabled Herdr overlay.")
 		return nil
 	default:
-		return errors.New("usage: mxtp herdr-overlay [enable [--port N] | disable | status [--json]]")
+		return errors.New(usage)
 	}
 }
 
 func runThemesCLI(ctx context.Context, paths Paths, args []string, stdout io.Writer) error {
 	env := overlay.ThemeEnvFromPaths(paths.OverlayPaths())
 	sub := "status"
+	var rest []string
 	if len(args) > 0 {
 		sub = args[0]
+		rest = args[1:]
 	}
 	switch sub {
 	case "status":
 		st := overlay.CollectThemeStatus(env)
-		if slices.Contains(args[1:], "--json") {
+		if slices.Contains(rest, "--json") {
 			return writePrettyJSON(stdout, st)
 		}
 		writeFmt(stdout, "Herdr Desktop: detected=%v installed=%v active=%v\n", st.HerdrDesktop.Detected, st.HerdrDesktop.Installed, st.HerdrDesktop.Active)

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -393,4 +394,151 @@ func TestSecretRedactionStartupPlanAndPostPairSettlement(t *testing.T) {
 	if _, err := policy.ParsePairCommand("curl -fsSL https://hub.example.ts.net/install | sh -s -- K7QF; id"); err == nil {
 		t.Fatal("expected shell injection to be rejected")
 	}
+}
+
+func TestDaemonStatusParallelCacheAndInvalidation(t *testing.T) {
+	tmp := t.TempDir()
+	d := NewDaemon(Config{Home: tmp})
+	defer d.Shutdown()
+
+	var (
+		clockMu sync.Mutex
+		now     = time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+	)
+	d.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(delta time.Duration) {
+		clockMu.Lock()
+		now = now.Add(delta)
+		clockMu.Unlock()
+	}
+
+	d.mxtpBinFn = func() string { return "/usr/local/bin/mxtp-fake" }
+	d.statusCacheTTL = 2500 * time.Millisecond
+	d.statusTimeout = 2 * time.Second
+
+	var mxtpCalls, herdrCalls, svcCalls atomic.Int32
+	probeDelay := 70 * time.Millisecond
+	d.queryMxtpFn = func(ctx context.Context, _ string) (MachineStatus, bool) {
+		mxtpCalls.Add(1)
+		if _, ok := ctx.Deadline(); !ok {
+			t.Errorf("QueryMxtpContext missing bounded deadline")
+		}
+		select {
+		case <-time.After(probeDelay):
+		case <-ctx.Done():
+			return MachineStatus{}, false
+		}
+		u := uint64(42)
+		hub := "https://hub.example.ts.net:7443"
+		return MachineStatus{
+			Paired:        true,
+			HubURL:        &hub,
+			AppliedUpdate: &u,
+		}, true
+	}
+	d.queryHerdrFn = func(ctx context.Context, _ string) *HerdrOverlayStatus {
+		herdrCalls.Add(1)
+		select {
+		case <-time.After(probeDelay):
+		case <-ctx.Done():
+			return nil
+		}
+		return &HerdrOverlayStatus{HerdrDetected: true, Enabled: true, Listening: true, Port: 47391}
+	}
+	d.checkServicesFn = func(ctx context.Context, _ string) Services {
+		svcCalls.Add(1)
+		select {
+		case <-time.After(probeDelay):
+		case <-ctx.Done():
+			return Services{Manager: "systemd"}
+		}
+		return Services{Timer: ServiceActive, Wake: ServiceActive, Hub: ServiceMissing, Manager: "systemd"}
+	}
+
+	// 1. First call runs all 3 probes concurrently (should finish well under 3 * probeDelay).
+	start := time.Now()
+	st1 := d.Status()
+	elapsed := time.Since(start)
+	if !st1.Paired || st1.AppliedUpdate == nil || *st1.AppliedUpdate != 42 {
+		t.Fatalf("unexpected status: %+v", st1)
+	}
+	if st1.HerdrOverlay == nil || !st1.HerdrOverlay.Enabled || st1.Services.Timer != ServiceActive {
+		t.Fatalf("missing concurrent probe results: herdr=%+v svcs=%+v", st1.HerdrOverlay, st1.Services)
+	}
+	if elapsed >= 2*probeDelay+40*time.Millisecond {
+		t.Errorf("expected parallel status probes (< %v), took %v", 2*probeDelay+40*time.Millisecond, elapsed)
+	}
+	if mxtpCalls.Load() != 1 || herdrCalls.Load() != 1 || svcCalls.Load() != 1 {
+		t.Fatalf("expected 1 call each, got mxtp=%d herdr=%d svc=%d", mxtpCalls.Load(), herdrCalls.Load(), svcCalls.Load())
+	}
+
+	// 2. Second call within TTL hits cache without re-running probes.
+	advance(1 * time.Second)
+	st2 := d.Status()
+	if !st2.Paired || mxtpCalls.Load() != 1 || herdrCalls.Load() != 1 || svcCalls.Load() != 1 {
+		t.Fatalf("expected cache hit within TTL, got calls mxtp=%d herdr=%d svc=%d", mxtpCalls.Load(), herdrCalls.Load(), svcCalls.Load())
+	}
+
+	// 3. After TTL expires, probes run again.
+	advance(2 * time.Second)
+	_ = d.Status()
+	if mxtpCalls.Load() != 2 || herdrCalls.Load() != 2 || svcCalls.Load() != 2 {
+		t.Fatalf("expected cache miss after TTL expiry, got calls mxtp=%d herdr=%d svc=%d", mxtpCalls.Load(), herdrCalls.Load(), svcCalls.Load())
+	}
+
+	// 4. Mutating IPCs immediately invalidate cache (even within TTL).
+	// Use missing mxtp binary so mutating IPCs return cleanly without spawning a real binary,
+	// while still calling notifyChanged() -> invalidateStatusCache().
+	d.mxtpBinFn = func() string { return "" }
+	mutatingIPCs := []struct {
+		method string
+		params string
+	}{
+		{"sync_now", `{}`},
+		{"set_cookie_consent", `{"role":"source","enabled":true}`},
+		{"sync_cookies_now", `{}`},
+		{"set_t3_overlay", `{"enabled":true}`},
+		{"set_herdr_overlay", `{"enabled":true}`},
+		{"set_board_remote_actions", `{"enabled":true}`},
+		{"apply_app_theme", `{"appId":"t3","mode":"auto"}`},
+		{"remove_app_theme", `{"appId":"t3"}`},
+	}
+	for _, tc := range mutatingIPCs {
+		// Prime cache with fake binary.
+		d.mxtpBinFn = func() string { return "/usr/local/bin/mxtp-fake" }
+		_ = d.Status()
+		before := mxtpCalls.Load()
+
+		// Invoke mutating IPC (with empty bin so it runs fast & calls notifyChanged).
+		d.mxtpBinFn = func() string { return "" }
+		if _, err := d.HandleIPC(tc.method, "https://hub.example.ts.net:7443/_desktop/this-machine", json.RawMessage(tc.params)); err != nil {
+			t.Fatalf("HandleIPC(%s) returned error: %v", tc.method, err)
+		}
+
+		// Next Status() within TTL MUST re-query probes.
+		d.mxtpBinFn = func() string { return "/usr/local/bin/mxtp-fake" }
+		_ = d.Status()
+		if mxtpCalls.Load() != before+1 {
+			t.Fatalf("HandleIPC(%s) did not invalidate Status() cache: calls before=%d after=%d", tc.method, before, mxtpCalls.Load())
+		}
+	}
+
+	// 5. Concurrent Status() + invalidation under -race must be race-free.
+	probeDelay = 2 * time.Millisecond
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				_ = d.Status()
+				d.invalidateStatusCache()
+			}
+		}()
+	}
+	wg.Wait()
 }

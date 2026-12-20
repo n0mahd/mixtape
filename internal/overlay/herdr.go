@@ -179,6 +179,11 @@ func EnableHerdrWith(
 	}
 	id.Zero()
 
+	if ensureService == nil {
+		ensureService = func(home string, restartIfActive bool) error {
+			return EnsureSharedServiceRunning(context.Background(), home, restartIfActive)
+		}
+	}
 	if err := ensureService(paths.Home, portChanged); err != nil {
 		return EnableHerdrOutcome{}, err
 	}
@@ -252,6 +257,11 @@ func DisableHerdrWith(
 	t3Cfg, cfgErr := LoadT3Config(paths.Config)
 	keptShared := cfgErr == nil && t3Cfg.Overlay
 	if !keptShared {
+		if stopService == nil {
+			stopService = func(home string) error {
+				return StopAndRemoveService(context.Background(), home)
+			}
+		}
 		if stopErr := stopService(paths.Home); stopErr != nil {
 			return DisableHerdrOutcome{}, stopErr
 		}
