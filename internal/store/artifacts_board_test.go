@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -521,5 +522,107 @@ func TestImportArtifactZipRefusesExcessiveEntryCount(t *testing.T) {
 	var storeErr artifacts.StoreError
 	if !errors.As(err, &storeErr) || storeErr.Kind != artifacts.StoreErrInvalid {
 		t.Fatalf("expected StoreErrInvalid, got %T: %v", err, err)
+	}
+}
+
+func TestFSArtifactStoreRustLayoutCompatibility(t *testing.T) {
+	stateDir := t.TempDir()
+	artRoot := filepath.Join(stateDir, "artifacts")
+	if err := os.MkdirAll(filepath.Join(artRoot, "sites", "demo-site", "v"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(artRoot, "trash", "old-site@1700000000", "v"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed Rust-layout generation file, artifact.json, array-shaped shares/comments/domains, and trash entry.
+	if err := os.WriteFile(filepath.Join(artRoot, "generation"), []byte("14"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	demoArt := `{"slug":"demo-site","title":"Demo","description":"","visibility":"private","live":1,"preview":null,"latest":1,"created_at":1700000000,"updated_at":1700000010,"deleted_at":null}`
+	if err := os.WriteFile(filepath.Join(artRoot, "sites", "demo-site", "artifact.json"), []byte(demoArt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldArt := `{"slug":"old-site","title":"Old","description":"","visibility":"private","live":1,"preview":null,"latest":1,"created_at":1700000000,"updated_at":1700000005,"deleted_at":1700000000}`
+	if err := os.WriteFile(filepath.Join(artRoot, "trash", "old-site@1700000000", "artifact.json"), []byte(oldArt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rustComments := `[{"id":"c1","version":1,"path":null,"body":"Looks good","by":{"kind":"owner"},"at":1700000011,"reply_to":null,"resolved":false}]`
+	if err := os.WriteFile(filepath.Join(artRoot, "sites", "demo-site", "comments.json"), []byte(rustComments), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rustShares := `[{"id":"s1","token_hash":"` + strings.Repeat("a", 64) + `","version":null,"expires_at":null,"password":null,"pw_epoch":0,"label":"review","created_at":1700000012,"revoked":false}]`
+	if err := os.WriteFile(filepath.Join(artRoot, "sites", "demo-site", "shares.json"), []byte(rustShares), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rustDomains := `[{"name":{"kind":"exact","name":"demo.example.test"},"challenge":"tok","status":{"state":"verified"},"target":{"kind":"artifact","slug":"demo-site"},"checked_at":null}]`
+	if err := os.WriteFile(filepath.Join(artRoot, "domains.json"), []byte(rustDomains), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := OpenFSArtifactStore(stateDir, 50<<20)
+	if err != nil {
+		t.Fatalf("OpenFSArtifactStore: %v", err)
+	}
+	if st.Generation() != 14 {
+		t.Fatalf("Generation() = %d, want 14", st.Generation())
+	}
+
+	active, err := st.List(false)
+	if err != nil || len(active) != 1 || active[0].Slug.String() != "demo-site" {
+		t.Fatalf("List(false) = (%+v, %v), want [demo-site]", active, err)
+	}
+	deleted, err := st.List(true)
+	if err != nil || len(deleted) != 1 || deleted[0].Slug.String() != "old-site" {
+		t.Fatalf("List(true) = (%+v, %v), want [old-site]", deleted, err)
+	}
+
+	demoSlug, slugErr := artifacts.NewSiteSlug("demo-site")
+	if slugErr != nil {
+		t.Fatal(slugErr)
+	}
+	shares, err := st.Shares(demoSlug)
+	if err != nil || len(shares) != 1 || shares[0].ID != "s1" {
+		t.Fatalf("Shares = (%+v, %v), want [s1]", shares, err)
+	}
+	comments, err := st.Comments(demoSlug)
+	if err != nil || len(comments) != 1 || comments[0].ID != "c1" {
+		t.Fatalf("Comments = (%+v, %v), want [c1]", comments, err)
+	}
+	doms, err := st.Domains()
+	if err != nil || len(doms) != 1 || doms[0].Name.Display() != "demo.example.test" {
+		t.Fatalf("Domains = (%+v, %v), want [demo.example.test]", doms, err)
+	}
+
+	// Restore Rust-trashed artifact and verify generation is persisted on disk.
+	oldSlug, oldSlugErr := artifacts.NewSiteSlug("old-site")
+	if oldSlugErr != nil {
+		t.Fatal(oldSlugErr)
+	}
+	if restErr := st.Restore(artifacts.OwnerPublisher(), oldSlug); restErr != nil {
+		t.Fatalf("Restore(old-site): %v", restErr)
+	}
+	if st.Generation() != 15 {
+		t.Fatalf("Generation() after Restore = %d, want 15", st.Generation())
+	}
+	genBytes, err := os.ReadFile(filepath.Join(artRoot, "generation")) // #nosec G304 -- temp test dir
+	if err != nil || strings.TrimSpace(string(genBytes)) != "15" {
+		t.Fatalf("generation file = %q (err=%v), want 15", string(genBytes), err)
+	}
+	if _, statErr := os.Stat(filepath.Join(artRoot, "sites", "old-site", "artifact.json")); statErr != nil {
+		t.Fatalf("expected restored sites/old-site/artifact.json: %v", statErr)
+	}
+
+	// Mutations write top-level JSON arrays for comments/shares/domains (Rust-compatible).
+	if resErr := st.ResolveComment(artifacts.OwnerPublisher(), demoSlug, "c1", true); resErr != nil {
+		t.Fatalf("ResolveComment: %v", resErr)
+	}
+	commentBytes, err := os.ReadFile(filepath.Join(artRoot, "sites", "demo-site", "comments.json")) // #nosec G304 -- temp test dir
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decodedComments []artifacts.Comment
+	if err := json.Unmarshal(commentBytes, &decodedComments); err != nil || len(decodedComments) != 1 || !decodedComments[0].Resolved {
+		t.Fatalf("comments.json must be top-level JSON array, got: %s (err=%v)", string(commentBytes), err)
 	}
 }

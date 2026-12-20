@@ -115,6 +115,27 @@ func sha256HexString(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// sha256Hex16 returns the lowercase 32-character hex prefix of SHA-256(s)
+// (first 16 bytes), matching Rust's mixtape_fs::edit::content_hash.
+func sha256Hex16(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:16])
+}
+
+// matchTokenHash compares storedHash against both the 32-char Rust content_hash
+// and legacy 64-char full SHA-256 hex digest in constant time, failing closed
+// for empty or unexpected lengths.
+func matchTokenHash(storedHash, hash32, hash64 string) bool {
+	switch len(storedHash) {
+	case 32:
+		return webauth.SameSecret(storedHash, hash32)
+	case 64:
+		return webauth.SameSecret(storedHash, hash64)
+	default:
+		return false
+	}
+}
+
 func plausibleClientToken(tok string) bool {
 	if len(tok) != 64 {
 		return false
@@ -332,10 +353,11 @@ func (c *Clients) Pair(machine, user, replaces string) (Paired, error) {
 
 	var gone []string
 	if plausibleClientToken(replaces) {
-		oldHash := sha256HexString(replaces)
+		oldHash32 := sha256Hex16(replaces)
+		oldHash64 := sha256HexString(replaces)
 		kept := c.list[:0]
 		for _, cl := range c.list {
-			if webauth.SameSecret(cl.TokenHash, oldHash) {
+			if matchTokenHash(cl.TokenHash, oldHash32, oldHash64) {
 				gone = append(gone, cl.ID)
 				continue
 			}
@@ -348,7 +370,7 @@ func (c *Clients) Pair(machine, user, replaces string) (Paired, error) {
 		ID:        idHex,
 		Machine:   assigned,
 		User:      cleanUser,
-		TokenHash: sha256HexString(token),
+		TokenHash: sha256Hex16(token),
 		Paired:    nowUnix(),
 	})
 	if err := c.saveLocked(); err != nil {
@@ -364,15 +386,21 @@ func (c *Clients) Authenticate(h http.Header) (Client, bool) {
 	if !ok || !plausibleClientToken(tok) {
 		return Client{}, false
 	}
-	hash := sha256HexString(tok)
+	hash32 := sha256Hex16(tok)
+	hash64 := sha256HexString(tok)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, cl := range c.list {
-		if webauth.SameSecret(cl.TokenHash, hash) {
-			return cl, true
+	var matched *Client
+	for i := range c.list {
+		if matchTokenHash(c.list[i].TokenHash, hash32, hash64) {
+			cp := c.list[i]
+			matched = &cp
 		}
 	}
-	return Client{}, false
+	if matched == nil {
+		return Client{}, false
+	}
+	return *matched, true
 }
 
 // Record updates last_seen, build version/protocol, and optional report,

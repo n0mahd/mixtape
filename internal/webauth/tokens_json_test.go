@@ -1,6 +1,7 @@
 package webauth
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -405,5 +406,149 @@ func TestCLITokensAuthenticateBackwardClockAndMutateFailClosed(t *testing.T) {
 	}
 	if _, ok := tokens.Authenticate(h); ok {
 		t.Fatal("Authenticate must fail closed when mutate hits ErrUnsafePath")
+	}
+}
+
+func TestCLITokensAndMachineTokensRust32AndLegacy64HashCompat(t *testing.T) {
+	dir := t.TempDir()
+	now := uint64(1_700_000_000)
+
+	rustCLI := strings.Repeat("a", 64)
+	legacyCLI := strings.Repeat("b", 64)
+	badCLI := strings.Repeat("c", 64)
+
+	hash32 := SHA256Hex16(rustCLI)
+	hash64 := SHA256Hex(legacyCLI)
+	badFull := SHA256Hex(badCLI)
+	if len(hash32) != 32 {
+		t.Fatalf("SHA256Hex16 len = %d, want 32", len(hash32))
+	}
+
+	cliSeed := []diskCLIToken{
+		{ID: "cli-rust", Name: "rust-cli", TokenHash: hash32, Created: now - 100},
+		{ID: "cli-legacy", Name: "legacy-cli", TokenHash: hash64, Created: now - 100},
+		{ID: "cli-empty", Name: "bad-0", TokenHash: "", Created: now - 100},
+		{ID: "cli-31", Name: "bad-31", TokenHash: badFull[:31], Created: now - 100},
+		{ID: "cli-33", Name: "bad-33", TokenHash: badFull[:33], Created: now - 100},
+		{ID: "cli-63", Name: "bad-63", TokenHash: badFull[:63], Created: now - 100},
+		{ID: "cli-65", Name: "bad-65", TokenHash: badFull + "0", Created: now - 100},
+	}
+	rawCLI, err := json.Marshal(cliSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wErr := os.WriteFile(filepath.Join(dir, "cli-tokens.json"), rawCLI, 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+
+	tokens, err := OpenCLITokens(dir)
+	if err != nil {
+		t.Fatalf("OpenCLITokens: %v", err)
+	}
+	tokens.nowUnix = func() uint64 { return now }
+
+	// Both 32-char Rust and 64-char legacy CLI tokens authenticate and stamp last_used.
+	gotRust, ok := tokens.Authenticate(http.Header{"Authorization": []string{"Bearer " + rustCLI}})
+	if !ok || gotRust.ID != "cli-rust" || gotRust.LastUsed == nil || *gotRust.LastUsed != now {
+		t.Fatalf("Authenticate(32-char Rust CLI) = (%+v, %v), want cli-rust with last_used=%d", gotRust, ok, now)
+	}
+	gotLegacy, ok := tokens.Authenticate(http.Header{"Authorization": []string{"Bearer " + legacyCLI}})
+	if !ok || gotLegacy.ID != "cli-legacy" || gotLegacy.LastUsed == nil || *gotLegacy.LastUsed != now {
+		t.Fatalf("Authenticate(64-char legacy CLI) = (%+v, %v), want cli-legacy with last_used=%d", gotLegacy, ok, now)
+	}
+
+	// Malformed/wrong-length hashes fail closed.
+	if _, ok := tokens.Authenticate(http.Header{"Authorization": []string{"Bearer " + badCLI}}); ok {
+		t.Fatal("CLITokens.Authenticate unexpectedly matched malformed/wrong-length hash")
+	}
+
+	// CLITokens.Create persists a 32-char Rust-compatible token_hash.
+	created, createdRaw, err := tokens.Create("new-workstation")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, ok := tokens.Authenticate(http.Header{"Authorization": []string{"Bearer " + createdRaw.Expose()}}); !ok {
+		t.Fatal("newly created CLI token failed auth")
+	}
+	diskCLIBytes, err := os.ReadFile(filepath.Join(dir, "cli-tokens.json")) // #nosec G304 -- temp test dir
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persistedCLI []diskCLIToken
+	if uErr := json.Unmarshal(diskCLIBytes, &persistedCLI); uErr != nil {
+		t.Fatal(uErr)
+	}
+	for _, item := range persistedCLI {
+		if item.ID == created.ID && len(item.TokenHash) != 32 {
+			t.Fatalf("created CLI token has TokenHash len=%d, want 32", len(item.TokenHash))
+		}
+		if (item.ID == "cli-rust" || item.ID == "cli-legacy") && (item.LastUsed == nil || *item.LastUsed != now) {
+			t.Fatalf("CLI token %s last_used not persisted: %+v", item.ID, item.LastUsed)
+		}
+	}
+
+	// MachineTokenStore: 32-char Rust, 64-char legacy, malformed rejection, Pair replaces both, persists 32-char.
+	machPath := filepath.Join(dir, "machine-tokens.json")
+	rustMach := strings.Repeat("d", 64)
+	legacyMach := strings.Repeat("e", 64)
+	badMach := strings.Repeat("f", 64)
+	badMachFull := SHA256Hex(badMach)
+
+	machSeed := []diskMachineToken{
+		{ID: "m-rust", Machine: "m-rust", User: "dev", TokenHash: SHA256Hex16(rustMach), Paired: now - 100},
+		{ID: "m-legacy", Machine: "m-legacy", User: "dev", TokenHash: SHA256Hex(legacyMach), Paired: now - 100},
+		{ID: "m-bad-0", Machine: "b0", User: "dev", TokenHash: "", Paired: now - 100},
+		{ID: "m-bad-31", Machine: "b31", User: "dev", TokenHash: badMachFull[:31], Paired: now - 100},
+		{ID: "m-bad-33", Machine: "b33", User: "dev", TokenHash: badMachFull[:33], Paired: now - 100},
+		{ID: "m-bad-63", Machine: "b63", User: "dev", TokenHash: badMachFull[:63], Paired: now - 100},
+		{ID: "m-bad-65", Machine: "b65", User: "dev", TokenHash: badMachFull + "0", Paired: now - 100},
+	}
+	rawMach, err := json.Marshal(machSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wErr := os.WriteFile(machPath, rawMach, 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+
+	ms, err := OpenMachineTokenStore(machPath)
+	if err != nil {
+		t.Fatalf("OpenMachineTokenStore: %v", err)
+	}
+	if mt, ok := ms.Authenticate(http.Header{"Authorization": []string{"Bearer " + rustMach}}); !ok || mt.ID != "m-rust" {
+		t.Fatalf("MachineTokenStore.Authenticate(32-char) = (%+v, %v)", mt, ok)
+	}
+	if mt, ok := ms.Authenticate(http.Header{"Authorization": []string{"Bearer " + legacyMach}}); !ok || mt.ID != "m-legacy" {
+		t.Fatalf("MachineTokenStore.Authenticate(64-char) = (%+v, %v)", mt, ok)
+	}
+	if _, ok := ms.Authenticate(http.Header{"Authorization": []string{"Bearer " + badMach}}); ok {
+		t.Fatal("MachineTokenStore.Authenticate unexpectedly matched malformed hash")
+	}
+
+	var replaced []string
+	ms.WithOnUnpaired(func(id string) { replaced = append(replaced, id) })
+	p1, err := ms.Pair("m-rust", "dev", rustMach)
+	if err != nil {
+		t.Fatalf("Pair replacing 32-char machine: %v", err)
+	}
+	p2, err := ms.Pair("m-legacy", "dev", legacyMach)
+	if err != nil {
+		t.Fatalf("Pair replacing 64-char machine: %v", err)
+	}
+	if len(replaced) != 2 || replaced[0] != "m-rust" || replaced[1] != "m-legacy" {
+		t.Fatalf("replaced callbacks = %+v, want [m-rust m-legacy]", replaced)
+	}
+	diskMachBytes, err := os.ReadFile(machPath) // #nosec G304 -- temp test dir
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persistedMach []diskMachineToken
+	if uErr := json.Unmarshal(diskMachBytes, &persistedMach); uErr != nil {
+		t.Fatal(uErr)
+	}
+	for _, item := range persistedMach {
+		if (item.ID == p1.ID || item.ID == p2.ID) && len(item.TokenHash) != 32 {
+			t.Fatalf("newly paired machine %s has TokenHash len=%d, want 32", item.ID, len(item.TokenHash))
+		}
 	}
 }

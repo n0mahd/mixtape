@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -67,14 +68,16 @@ type persistedComments struct {
 // FSArtifactStore is the filesystem adapter for artifacts.ArtifactStore.
 //
 // Layout under stateDir/artifacts:
+//   - generation         (0600, decimal mutation counter)
 //   - grant.key          (0600, 32 random bytes for share-link cookies)
-//   - domains.json       (0600, custom domains)
+//   - domains.json       (0600, JSON array of custom domains)
 //   - blobs/<2hex>/<64>  (0444, content-addressed SHA-256 blobs)
 //   - sites/<slug>/
-//     meta.json        (0600, Artifact metadata)
-//     shares.json      (0600, ShareLinks)
-//     comments.json    (0600, Comments)
+//     artifact.json    (0600, Artifact metadata; legacy meta.json read fallback)
+//     shares.json      (0600, JSON array of ShareLinks)
+//     comments.json    (0600, JSON array of Comments)
 //     v/<n>.json       (0400, immutable VersionManifest via O_CREATE|O_EXCL)
+//   - trash/<slug>@<ts>/ (Rust-deleted artifacts kept for 30 days)
 type FSArtifactStore struct {
 	root       string
 	quotaBytes uint64
@@ -116,6 +119,7 @@ func OpenFSArtifactStore(stateDir string, quotaBytes uint64) (*FSArtifactStore, 
 		root:       root,
 		quotaBytes: quotaBytes,
 		grantKey:   grantKey,
+		generation: loadGeneration(filepath.Join(root, "generation")),
 		nowFn: func() uint64 {
 			if sec := time.Now().Unix(); sec > 0 {
 				return uint64(sec)
@@ -126,6 +130,30 @@ func OpenFSArtifactStore(stateDir string, quotaBytes uint64) (*FSArtifactStore, 
 	}
 	s.usageBytes = s.computeBlobUsage()
 	return s, nil
+}
+
+func loadGeneration(path string) uint64 {
+	data, err := safefs.ReadBoundedRegular(path, 64)
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func (s *FSArtifactStore) generationPath() string {
+	return filepath.Join(s.root, "generation")
+}
+
+func (s *FSArtifactStore) bumpGenerationLocked() {
+	s.generation++
+	if err := safefs.WriteAtomicPath(s.generationPath(), []byte(strconv.FormatUint(s.generation, 10)), 0o600); err != nil {
+		// Best-effort counter persistence (matches Rust FsArtifactStore::bump).
+		return
+	}
 }
 
 // ParseArtifactConfig parses mixtape/artifacts.toml bytes into artifacts.Settings.
@@ -185,6 +213,10 @@ func (s *FSArtifactStore) siteDir(slug artifacts.SiteSlug) string {
 }
 
 func (s *FSArtifactStore) metaPath(slug artifacts.SiteSlug) string {
+	return filepath.Join(s.siteDir(slug), "artifact.json")
+}
+
+func (s *FSArtifactStore) legacyMetaPath(slug artifacts.SiteSlug) string {
 	return filepath.Join(s.siteDir(slug), "meta.json")
 }
 
@@ -266,10 +298,7 @@ func (s *FSArtifactStore) List(deleted bool) ([]artifacts.Artifact, error) {
 func (s *FSArtifactStore) listLocked(deleted bool) ([]artifacts.Artifact, error) {
 	sitesDir := filepath.Join(s.root, "sites")
 	entries, err := os.ReadDir(sitesDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
+	if err != nil && !os.IsNotExist(err) {
 		return nil, storeIOErr(err)
 	}
 	var out []artifacts.Artifact
@@ -290,6 +319,13 @@ func (s *FSArtifactStore) listLocked(deleted bool) ([]artifacts.Artifact, error)
 			out = append(out, *a)
 		}
 	}
+	if deleted {
+		for _, te := range s.trashEntriesLocked() {
+			if a, err := readArtifactMetaFile(filepath.Join(s.root, "trash", te.dir, "artifact.json")); err == nil && a != nil {
+				out = append(out, *a)
+			}
+		}
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].UpdatedAt != out[j].UpdatedAt {
 			return out[i].UpdatedAt > out[j].UpdatedAt
@@ -299,15 +335,41 @@ func (s *FSArtifactStore) listLocked(deleted bool) ([]artifacts.Artifact, error)
 	return out, nil
 }
 
-// Get returns the Artifact metadata for slug, or (nil, nil) if not found.
-func (s *FSArtifactStore) Get(slug artifacts.SiteSlug) (*artifacts.Artifact, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.readMetaLocked(slug)
+type trashEntry struct {
+	dir  string
+	slug artifacts.SiteSlug
+	at   uint64
 }
 
-func (s *FSArtifactStore) readMetaLocked(slug artifacts.SiteSlug) (*artifacts.Artifact, error) {
-	data, err := safefs.ReadBoundedRegular(s.metaPath(slug), maxArtifactStateFileBytes)
+func (s *FSArtifactStore) trashEntriesLocked() []trashEntry {
+	entries, err := os.ReadDir(filepath.Join(s.root, "trash"))
+	if err != nil {
+		return nil
+	}
+	var out []trashEntry
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		slugStr, tsStr, ok := strings.Cut(e.Name(), "@")
+		if !ok {
+			continue
+		}
+		slug, err := artifacts.NewSiteSlug(slugStr)
+		if err != nil {
+			continue
+		}
+		ts, err := strconv.ParseUint(tsStr, 10, 64)
+		if err != nil {
+			continue
+		}
+		out = append(out, trashEntry{dir: e.Name(), slug: slug, at: ts})
+	}
+	return out
+}
+
+func readArtifactMetaFile(path string) (*artifacts.Artifact, error) {
+	data, err := safefs.ReadBoundedRegular(path, maxArtifactStateFileBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil //nolint:nilnil // ArtifactStore port contract: (nil, nil) means missing
@@ -319,6 +381,21 @@ func (s *FSArtifactStore) readMetaLocked(slug artifacts.SiteSlug) (*artifacts.Ar
 		return nil, storeIOErr(err)
 	}
 	return &a, nil
+}
+
+// Get returns the Artifact metadata for slug, or (nil, nil) if not found.
+func (s *FSArtifactStore) Get(slug artifacts.SiteSlug) (*artifacts.Artifact, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readMetaLocked(slug)
+}
+
+func (s *FSArtifactStore) readMetaLocked(slug artifacts.SiteSlug) (*artifacts.Artifact, error) {
+	a, err := readArtifactMetaFile(s.metaPath(slug))
+	if err != nil || a != nil {
+		return a, err
+	}
+	return readArtifactMetaFile(s.legacyMetaPath(slug))
 }
 
 func (s *FSArtifactStore) writeMetaLocked(a artifacts.Artifact) error {
@@ -333,6 +410,9 @@ func (s *FSArtifactStore) writeMetaLocked(a artifacts.Artifact) error {
 	data = append(data, '\n')
 	if err := safefs.WriteAtomicPath(s.metaPath(a.Slug), data, 0o600); err != nil {
 		return storeIOErr(err)
+	}
+	if rmErr := os.Remove(s.legacyMetaPath(a.Slug)); rmErr != nil && !os.IsNotExist(rmErr) {
+		return storeIOErr(rmErr)
 	}
 	return nil
 }
@@ -722,7 +802,7 @@ func (s *FSArtifactStore) Finish(by artifacts.Publisher, req artifacts.PublishFi
 		return artifacts.Published{}, err
 	}
 	delete(s.drafts, req.Draft)
-	s.generation++
+	s.bumpGenerationLocked()
 
 	return artifacts.Published{
 		Slug:       draft.slug.String(),
@@ -795,7 +875,7 @@ func (s *FSArtifactStore) Promote(by artifacts.Publisher, slug artifacts.SiteSlu
 	if err := s.writeMetaLocked(*a); err != nil {
 		return artifacts.Artifact{}, err
 	}
-	s.generation++
+	s.bumpGenerationLocked()
 	return *a, nil
 }
 
@@ -821,7 +901,7 @@ func (s *FSArtifactStore) SetVisibility(by artifacts.Publisher, slug artifacts.S
 	if err := s.writeMetaLocked(*a); err != nil {
 		return artifacts.Artifact{}, err
 	}
-	s.generation++
+	s.bumpGenerationLocked()
 	return *a, nil
 }
 
@@ -840,15 +920,26 @@ func (s *FSArtifactStore) readSharesLocked(slug artifacts.SiteSlug) ([]artifacts
 		}
 		return nil, storeIOErr(err)
 	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var list []artifacts.ShareLink
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return nil, storeIOErr(err)
+		}
+		return list, nil
+	}
 	var p persistedShares
-	if err := json.Unmarshal(data, &p); err != nil {
+	if err := json.Unmarshal(trimmed, &p); err != nil {
 		return nil, storeIOErr(err)
 	}
 	return p.Shares, nil
 }
 
 func (s *FSArtifactStore) writeSharesLocked(slug artifacts.SiteSlug, shares []artifacts.ShareLink) error {
-	data, err := json.MarshalIndent(persistedShares{Shares: shares}, "", "  ")
+	if shares == nil {
+		shares = []artifacts.ShareLink{}
+	}
+	data, err := json.MarshalIndent(shares, "", "  ")
 	if err != nil {
 		return storeIOErr(err)
 	}
@@ -925,7 +1016,7 @@ func (s *FSArtifactStore) CreateShare(by artifacts.Publisher, slug artifacts.Sit
 	if err := s.writeSharesLocked(slug, shares); err != nil {
 		return artifacts.ShareLink{}, storeIOErr(err)
 	}
-	s.generation++
+	s.bumpGenerationLocked()
 	return link, nil
 }
 
@@ -957,7 +1048,7 @@ func (s *FSArtifactStore) RevokeShare(by artifacts.Publisher, slug artifacts.Sit
 	if err := s.writeSharesLocked(slug, shares); err != nil {
 		return storeIOErr(err)
 	}
-	s.generation++
+	s.bumpGenerationLocked()
 	return nil
 }
 
@@ -976,15 +1067,26 @@ func (s *FSArtifactStore) readCommentsLocked(slug artifacts.SiteSlug) ([]artifac
 		}
 		return nil, storeIOErr(err)
 	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var list []artifacts.Comment
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return nil, storeIOErr(err)
+		}
+		return list, nil
+	}
 	var p persistedComments
-	if err := json.Unmarshal(data, &p); err != nil {
+	if err := json.Unmarshal(trimmed, &p); err != nil {
 		return nil, storeIOErr(err)
 	}
 	return p.Comments, nil
 }
 
 func (s *FSArtifactStore) writeCommentsLocked(slug artifacts.SiteSlug, comments []artifacts.Comment) error {
-	data, err := json.MarshalIndent(persistedComments{Comments: comments}, "", "  ")
+	if comments == nil {
+		comments = []artifacts.Comment{}
+	}
+	data, err := json.MarshalIndent(comments, "", "  ")
 	if err != nil {
 		return storeIOErr(err)
 	}
@@ -1043,7 +1145,7 @@ func (s *FSArtifactStore) AddComment(by artifacts.Publisher, slug artifacts.Site
 	if err := s.writeCommentsLocked(slug, comments); err != nil {
 		return artifacts.Comment{}, storeIOErr(err)
 	}
-	s.generation++
+	s.bumpGenerationLocked()
 	return comment, nil
 }
 
@@ -1075,7 +1177,7 @@ func (s *FSArtifactStore) ResolveComment(by artifacts.Publisher, slug artifacts.
 	if err := s.writeCommentsLocked(slug, comments); err != nil {
 		return storeIOErr(err)
 	}
-	s.generation++
+	s.bumpGenerationLocked()
 	return nil
 }
 
@@ -1094,15 +1196,26 @@ func (s *FSArtifactStore) readDomainsLocked() ([]artifacts.Domain, error) {
 		}
 		return nil, storeIOErr(err)
 	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var list []artifacts.Domain
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return nil, storeIOErr(err)
+		}
+		return list, nil
+	}
 	var p persistedDomains
-	if err := json.Unmarshal(data, &p); err != nil {
+	if err := json.Unmarshal(trimmed, &p); err != nil {
 		return nil, storeIOErr(err)
 	}
 	return p.Domains, nil
 }
 
 func (s *FSArtifactStore) writeDomainsLocked(domains []artifacts.Domain) error {
-	data, err := json.MarshalIndent(persistedDomains{Domains: domains}, "", "  ")
+	if domains == nil {
+		domains = []artifacts.Domain{}
+	}
+	data, err := json.MarshalIndent(domains, "", "  ")
 	if err != nil {
 		return storeIOErr(err)
 	}
@@ -1140,7 +1253,7 @@ func (s *FSArtifactStore) UpsertDomain(by artifacts.Publisher, d artifacts.Domai
 	if err := s.writeDomainsLocked(domains); err != nil {
 		return storeIOErr(err)
 	}
-	s.generation++
+	s.bumpGenerationLocked()
 	return nil
 }
 
@@ -1171,7 +1284,7 @@ func (s *FSArtifactStore) RemoveDomain(by artifacts.Publisher, name string) erro
 	if err := s.writeDomainsLocked(kept); err != nil {
 		return storeIOErr(err)
 	}
-	s.generation++
+	s.bumpGenerationLocked()
 	return nil
 }
 
@@ -1204,7 +1317,7 @@ func (s *FSArtifactStore) AttachDomain(by artifacts.Publisher, name string, targ
 	if err := s.writeDomainsLocked(domains); err != nil {
 		return storeIOErr(err)
 	}
-	s.generation++
+	s.bumpGenerationLocked()
 	return nil
 }
 
@@ -1228,7 +1341,7 @@ func (s *FSArtifactStore) Delete(by artifacts.Publisher, slug artifacts.SiteSlug
 	if err := s.writeMetaLocked(*a); err != nil {
 		return err
 	}
-	s.generation++
+	s.bumpGenerationLocked()
 	return nil
 }
 
@@ -1240,18 +1353,52 @@ func (s *FSArtifactStore) Restore(by artifacts.Publisher, slug artifacts.SiteSlu
 	if err != nil {
 		return err
 	}
-	if _, err := artifacts.May(by, artifacts.ActionRestore{}, a, s.countLiveSharesLocked(slug)); err != nil {
+	if a != nil {
+		if _, mayErr := artifacts.May(by, artifacts.ActionRestore{}, a, s.countLiveSharesLocked(slug)); mayErr != nil {
+			return mapRefusal(mayErr)
+		}
+		a.DeletedAt = nil
+		a.UpdatedAt = s.now()
+		if wErr := s.writeMetaLocked(*a); wErr != nil {
+			return wErr
+		}
+		s.bumpGenerationLocked()
+		return nil
+	}
+	// Check Rust-style trash/<slug>@<unix> directory.
+	var newest *trashEntry
+	for _, te := range s.trashEntriesLocked() {
+		if te.slug != slug {
+			continue
+		}
+		if newest == nil || te.at > newest.at {
+			cp := te
+			newest = &cp
+		}
+	}
+	var trashed *artifacts.Artifact
+	if newest != nil {
+		trashed, err = readArtifactMetaFile(filepath.Join(s.root, "trash", newest.dir, "artifact.json"))
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := artifacts.May(by, artifacts.ActionRestore{}, trashed, 0); err != nil {
 		return mapRefusal(err)
 	}
-	if a == nil {
+	if newest == nil || trashed == nil {
 		return artifacts.StoreError{Kind: artifacts.StoreErrNotFound}
 	}
-	a.DeletedAt = nil
-	a.UpdatedAt = s.now()
-	if err := s.writeMetaLocked(*a); err != nil {
+	trashed.DeletedAt = nil
+	trashed.UpdatedAt = s.now()
+	srcDir := filepath.Join(s.root, "trash", newest.dir)
+	if err := os.Rename(srcDir, s.siteDir(slug)); err != nil {
+		return storeIOErr(err)
+	}
+	if err := s.writeMetaLocked(*trashed); err != nil {
 		return err
 	}
-	s.generation++
+	s.bumpGenerationLocked()
 	return nil
 }
 
@@ -1259,24 +1406,41 @@ func (s *FSArtifactStore) Restore(by artifacts.Publisher, slug artifacts.SiteSlu
 func (s *FSArtifactStore) PurgeExpired(now uint64) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	deleted, err := s.listLocked(true)
-	if err != nil {
-		return 0, err
-	}
 	purged := 0
-	for _, a := range deleted {
-		if a.DeletedAt == nil {
-			continue
+	// 1. In-place soft-deleted artifacts under sites/<slug>.
+	sitesDir := filepath.Join(s.root, "sites")
+	if entries, err := os.ReadDir(sitesDir); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			slug, sErr := artifacts.NewSiteSlug(e.Name())
+			if sErr != nil {
+				continue
+			}
+			a, rErr := s.readMetaLocked(slug)
+			if rErr != nil || a == nil || a.DeletedAt == nil {
+				continue
+			}
+			if now >= *a.DeletedAt && now-*a.DeletedAt >= artifactTrashGraceSecs {
+				if err := safefs.RemoveSealedAll(s.siteDir(a.Slug)); err != nil && !os.IsNotExist(err) {
+					return purged, storeIOErr(err)
+				}
+				purged++
+			}
 		}
-		if now >= *a.DeletedAt && now-*a.DeletedAt >= artifactTrashGraceSecs {
-			if err := safefs.RemoveSealedAll(s.siteDir(a.Slug)); err != nil && !os.IsNotExist(err) {
+	}
+	// 2. Rust-style trash/<slug>@<unix> entries.
+	for _, te := range s.trashEntriesLocked() {
+		if now >= te.at && now-te.at >= artifactTrashGraceSecs {
+			if err := safefs.RemoveSealedAll(filepath.Join(s.root, "trash", te.dir)); err != nil && !os.IsNotExist(err) {
 				return purged, storeIOErr(err)
 			}
 			purged++
 		}
 	}
 	if purged > 0 {
-		s.generation++
+		s.bumpGenerationLocked()
 	}
 	return purged, nil
 }
@@ -1302,34 +1466,39 @@ func (s *FSArtifactStore) gcWithGraceLocked(graceSecs uint64) (artifacts.GCRepor
 			referenced[entry.Blob] = struct{}{}
 		}
 	}
+	collectVersionDir := func(vDir string) {
+		entries, err := os.ReadDir(vDir)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			data, err := safefs.ReadBoundedRegular(filepath.Join(vDir, e.Name()), maxArtifactStateFileBytes)
+			if err != nil {
+				continue
+			}
+			var m artifacts.VersionManifest
+			if err := json.Unmarshal(data, &m); err != nil {
+				continue
+			}
+			for _, f := range m.Files {
+				referenced[f.Blob] = struct{}{}
+			}
+		}
+	}
 	for _, deleted := range []bool{false, true} {
 		list, err := s.listLocked(deleted)
 		if err != nil {
 			continue
 		}
 		for _, a := range list {
-			vDir := filepath.Join(s.siteDir(a.Slug), "v")
-			entries, err := os.ReadDir(vDir)
-			if err != nil {
-				continue
-			}
-			for _, e := range entries {
-				if !strings.HasSuffix(e.Name(), ".json") {
-					continue
-				}
-				data, err := safefs.ReadBoundedRegular(filepath.Join(vDir, e.Name()), maxArtifactStateFileBytes)
-				if err != nil {
-					continue
-				}
-				var m artifacts.VersionManifest
-				if err := json.Unmarshal(data, &m); err != nil {
-					continue
-				}
-				for _, f := range m.Files {
-					referenced[f.Blob] = struct{}{}
-				}
-			}
+			collectVersionDir(filepath.Join(s.siteDir(a.Slug), "v"))
 		}
+	}
+	for _, te := range s.trashEntriesLocked() {
+		collectVersionDir(filepath.Join(s.root, "trash", te.dir, "v"))
 	}
 
 	now := s.now()
