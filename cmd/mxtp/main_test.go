@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -24,7 +25,7 @@ func TestDispatchRouting(t *testing.T) {
 	}
 }
 
-func TestVersionAndHubStub(t *testing.T) {
+func TestVersionAndHubCommands(t *testing.T) {
 	orig := client.Version
 	client.Version = "0.1.4"
 	t.Cleanup(func() { client.Version = orig })
@@ -38,9 +39,36 @@ func TestVersionAndHubStub(t *testing.T) {
 	}
 
 	var out, errOut bytes.Buffer
-	code := run(context.Background(), []string{"hub", "serve"}, strings.NewReader(""), &out, &errOut)
-	if code == 0 || !strings.Contains(errOut.String(), "Stage 3B") {
-		t.Fatalf("expected Stage 3B stub error for mxtp hub, got code=%d err=%q", code, errOut.String())
+	code := run(context.Background(), []string{"hub", "--help"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "mxtp hub init") || !strings.Contains(out.String(), "mxtp hub keystore") {
+		t.Fatalf("expected hub help output, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	cfgPath := filepath.Join(tmp, "hub.toml")
+	knowPath := filepath.Join(tmp, "Knowledge")
+	statePath := filepath.Join(tmp, "state")
+	t.Setenv("MIXTAPE_HUB_CONFIG", cfgPath)
+
+	out.Reset()
+	errOut.Reset()
+	code = run(context.Background(), []string{
+		"hub", "init", "--local",
+		"--bind", "127.0.0.1:17443",
+		"--config", cfgPath,
+		"--knowledge", knowPath,
+		"--state-dir", statePath,
+	}, strings.NewReader(""), &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "Initialized starter knowledge repository") {
+		t.Fatalf("expected hub init success, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	code = run(context.Background(), []string{"hub", "keystore", "status"}, strings.NewReader(""), &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "ML-KEM-768 + X25519") {
+		t.Fatalf("expected post-quantum keystore status, got code=%d out=%q err=%q", code, out.String(), errOut.String())
 	}
 
 	out.Reset()

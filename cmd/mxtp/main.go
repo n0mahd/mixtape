@@ -1,6 +1,6 @@
 // Command mxtp is the single Mixtape CLI binary for client sync, daemon,
 // SSE wake listener, stdio-to-HTTP MCP proxy, Local Mixtape UI, relay, and
-// Hub admin commands.
+// the full Mixtape Hub server + admin commands.
 package main
 
 import (
@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/n0mahd/mixtape/internal/client"
+	"github.com/n0mahd/mixtape/internal/hub"
 )
 
 type routeKind uint8
@@ -34,20 +35,20 @@ func dispatch(args []string) (routeKind, []string) {
 	return routeClient, args
 }
 
+func currentVersion() string {
+	if client.Version != "" {
+		return client.Version
+	}
+	return client.DefaultVersion
+}
+
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	kind, sub := dispatch(args)
 	switch kind {
 	case routeHub:
-		if len(sub) > 0 && (sub[0] == "-h" || sub[0] == "--help" || sub[0] == "help") {
-			if _, wErr := fmt.Fprintln(stdout, "usage: mxtp hub [serve|init|setup|pair-local|pair-code|token|keystore]\n\nGo Hub server coming in Stage 3B."); wErr != nil {
-				_ = wErr
-			}
-			return 0
-		}
-		if _, wErr := fmt.Fprintln(stderr, "mxtp hub: Go Hub server coming in Stage 3B (use the existing mixtape-hub binary until internal/web lands)"); wErr != nil {
-			_ = wErr
-		}
-		return 1
+		return hub.RunCLI(ctx, sub, stdin, stdout, stderr, hub.CLIOptions{
+			Version: currentVersion(),
+		})
 	case routeRelay:
 		if err := client.RunRelayCLI(ctx, sub, stdout); err != nil {
 			if _, wErr := fmt.Fprintf(stderr, "mxtp relay: %v\n", err); wErr != nil {
