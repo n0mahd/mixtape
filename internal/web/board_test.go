@@ -1,0 +1,270 @@
+package web_test
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/n0mahd/mixtape/internal/core/board"
+)
+
+func strPtr(s string) *string { return &s }
+
+func TestBoardFullPageReaderAndActions(t *testing.T) {
+	t.Parallel()
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	ctxPayload := board.ThreadContext{
+		ThreadID: "thr-reader-1",
+		Messages: []board.ThreadContextMessage{
+			{
+				ID:        "msg-1",
+				Role:      "user",
+				Text:      "Check the cache invalidation options and show a table.",
+				CreatedAt: "10m ago",
+			},
+			{
+				ID:        "msg-2",
+				Role:      "assistant",
+				Text:      "### Recommendation\n\nUse **versioned epoch keys** (`v2`).\n\n| Strategy | p99 |\n| --- | --- |\n| Epoch | 14ms |\n\n<script>alert('xss')</script>\n![pixel](https://evil.example/pixel.png)\n[Design doc](https://example.com/design)",
+				CreatedAt: "2m ago",
+			},
+		},
+		TotalTurns: 5,
+		Truncated:  true,
+	}
+	ctxBytes, err := json.Marshal(ctxPayload)
+	if err != nil {
+		t.Fatalf("marshal context: %v", err)
+	}
+	sum := sha256.Sum256(ctxBytes)
+	ctxSHA := hex.EncodeToString(sum[:])
+
+	runCtx := board.ThreadContext{
+		ThreadID: "thr-running-1",
+		Messages: []board.ThreadContextMessage{
+			{ID: "rm-1", Role: "user", Text: "Run the search suite.", CreatedAt: "8m ago"},
+			{ID: "rm-2", Role: "assistant", Text: "Running **18 E2E search tests** across desktop & phone.", CreatedAt: "1m ago"},
+		},
+		TotalTurns: 2,
+	}
+	runCtxBytes, err := json.Marshal(runCtx)
+	if err != nil {
+		t.Fatalf("marshal running context: %v", err)
+	}
+	runSum := sha256.Sum256(runCtxBytes)
+	runCtxSHA := hex.EncodeToString(runSum[:])
+
+	now := uint64(1_800_000_000)
+	prNum := uint64(412)
+	rep := board.MachineReport{
+		SchemaVersion:        board.SchemaVersion,
+		MachineID:            "studio-mac",
+		MachineName:          "studio-mac",
+		CollectedAt:          now,
+		RemoteActionsEnabled: true,
+		Projects: []board.Project{
+			{ProjectID: "p-api", Title: "api-gateway", RepoName: "api-gateway", HasBoardMd: true},
+			{ProjectID: "p-web", Title: "storefront-web", RepoName: "storefront-web", HasBoardMd: true},
+		},
+		Threads: []board.Thread{
+			{
+				ThreadID:  "thr-reader-1",
+				ProjectID: "p-api",
+				Title:     "Cache invalidation strategy",
+				Status:    board.ThreadWaitingOnYou,
+				Branch:    strPtr("perf/cache-invalidation"),
+				UpdatedAt: "2m ago",
+				SubagentCounts: board.SubagentCounts{
+					Running: 1,
+					Total:   2,
+				},
+				PullRequests: []board.PR{{
+					Repository: "n0mahd/api-gateway",
+					Number:     prNum,
+					URL:        "https://github.com/n0mahd/api-gateway/pull/412",
+					Title:      "perf: versioned epoch keys",
+					State:      board.PrOpen,
+				}},
+				ContextRef: &board.ThreadContextRef{
+					SHA256:       ctxSHA,
+					MessageCount: len(ctxPayload.Messages),
+					ByteLen:      len(ctxBytes),
+				},
+			},
+			{
+				ThreadID:  "thr-running-1",
+				ProjectID: "p-web",
+				Title:     "Indexing catalog synonyms",
+				Status:    board.ThreadActive,
+				Branch:    strPtr("feat/fuzzy-search"),
+				UpdatedAt: "1m ago",
+				ContextRef: &board.ThreadContextRef{
+					SHA256:       runCtxSHA,
+					MessageCount: len(runCtx.Messages),
+					ByteLen:      len(runCtxBytes),
+				},
+			},
+		},
+		WaitingOnYou: []board.NeedItem{
+			{
+				ID:             "need-ctx-1",
+				MachineID:      "studio-mac",
+				MachineName:    "studio-mac",
+				ProjectTitle:   "api-gateway",
+				ThreadID:       "thr-reader-1",
+				Headline:       "Choose cache invalidation strategy",
+				ContextSnippet: "Fallback snippet",
+				Kind:           board.BlockerAssistantQuestion,
+				Choices:        []string{"Use versioned epoch keys", "Use pub/sub"},
+				CanReplyViaCLI: true,
+				ContextRef: &board.ThreadContextRef{
+					SHA256:       ctxSHA,
+					MessageCount: len(ctxPayload.Messages),
+					ByteLen:      len(ctxBytes),
+				},
+				UpdatedAt:      "2m ago",
+				SourcePriority: 10,
+			},
+			{
+				ID:             "need-fallback-2",
+				MachineID:      "studio-mac",
+				MachineName:    "studio-mac",
+				ProjectTitle:   "storefront-web",
+				ThreadID:       "thr-legacy-2",
+				Headline:       "Legacy client without context_ref",
+				ContextSnippet: "Legacy **markdown** snippet fallback.",
+				Kind:           board.BlockerUserInputRequest,
+				CanReplyViaCLI: false,
+				UpdatedAt:      "5m ago",
+				SourcePriority: 20,
+			},
+		},
+		Workstreams: []board.Workstream{
+			{
+				ID:        "T-99",
+				ProjectID: "p-api",
+				Title:     "Merged PR waiting live verification",
+				Phase:     board.WorkstreamMergedAwaitingDeploy,
+				PRNumber:  &prNum,
+				PRURL:     strPtr("https://github.com/n0mahd/api-gateway/pull/412"),
+			},
+		},
+		RecentDone: []board.DoneItem{
+			{
+				ID:          "T-90",
+				ProjectID:   "p-web",
+				Title:       "Completed Safari sticky header fix",
+				PROrCommit:  strPtr("#409"),
+				CompletedAt: strPtr("1h ago"),
+			},
+		},
+	}
+
+	if _, err := env.state.Board.UpsertReport(rep); err != nil {
+		t.Fatalf("UpsertReport: %v", err)
+	}
+	if err := env.state.Board.StoreContext("studio-mac", ctxSHA, ctxBytes); err != nil {
+		t.Fatalf("StoreContext need: %v", err)
+	}
+	if err := env.state.Board.StoreContext("studio-mac", runCtxSHA, runCtxBytes); err != nil {
+		t.Fatalf("StoreContext running: %v", err)
+	}
+
+	// 1. Default GET /board hydrates full Markdown, strips XSS/external img, shows earlier fold, and falls back gracefully.
+	res, body := env.do(http.MethodGet, "/board", nil, map[string]string{"Accept": "text/html"})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /board status = %d", res.StatusCode)
+	}
+	for _, want := range []string{
+		`data-active-tab="needs"`,
+		`<h3>Recommendation</h3>`,
+		`<strong>versioned epoch keys</strong>`,
+		`<div class="board-md-table-wrap"><table>`,
+		`target="_blank" rel="noopener noreferrer">Design doc</a>`,
+		`Earlier in thread (1 message)`,
+		`Check the cache invalidation options and show a table.`,
+		`Legacy <strong>markdown</strong> snippet fallback.`,
+		`Open in T3 Code on studio-mac to respond to this item.`,
+		`perf/cache-invalidation`,
+		`PR #412`,
+		`1 running · 2 subagents`,
+		`Merged — awaiting deploy`,
+		`Running <strong>18 E2E search tests</strong> across desktop &amp; phone.`,
+		`Completed Safari sticky header fix`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /board missing %q", want)
+		}
+	}
+	for _, bad := range []string{
+		"<script>alert('xss')</script>",
+		"evil.example/pixel.png",
+		`src="https://evil.example`,
+	} {
+		if strings.Contains(body, bad) {
+			t.Errorf("GET /board leaked forbidden content %q", bad)
+		}
+	}
+
+	// 2. Query params ?tab=running&project=storefront-web filter cleanly.
+	resTab, bodyTab := env.do(http.MethodGet, "/board?tab=running&project=storefront-web", nil, map[string]string{"Accept": "text/html"})
+	if resTab.StatusCode != http.StatusOK {
+		t.Fatalf("GET /board?tab=running status = %d", resTab.StatusCode)
+	}
+	if !strings.Contains(bodyTab, `data-active-tab="running"`) {
+		t.Errorf("expected active tab running")
+	}
+	if strings.Contains(bodyTab, `data-need-id="need-ctx-1"`) {
+		t.Errorf("project filter should have excluded api-gateway need card")
+	}
+	if !strings.Contains(bodyTab, `data-need-id="need-fallback-2"`) {
+		t.Errorf("project filter should have retained storefront-web need card")
+	}
+
+	// 3. POST /board/action returns clean JSON with Accept: application/json or X-Requested-With.
+	form := url.Values{
+		"csrf":        {env.csrf},
+		"machine":     {"studio-mac"},
+		"action_type": {"reply_thread"},
+		"thread_id":   {"thr-reader-1"},
+		"message":     {"Use versioned epoch keys"},
+	}
+	jsonRes, jsonBody := env.do(http.MethodPost, "/board/action", strings.NewReader(form.Encode()), map[string]string{
+		"Content-Type":     "application/x-www-form-urlencoded",
+		"Origin":           env.origin,
+		"X-Requested-With": "XMLHttpRequest",
+	})
+	if jsonRes.StatusCode != http.StatusOK {
+		t.Fatalf("POST /board/action XHR status = %d body=%s", jsonRes.StatusCode, jsonBody)
+	}
+	var enq board.ActionEnqueueResponse
+	if err := json.Unmarshal([]byte(jsonBody), &enq); err != nil {
+		t.Fatalf("unmarshal action JSON: %v body=%s", err, jsonBody)
+	}
+	if !enq.OK || enq.ID == "" || enq.TargetMachineID != "studio-mac" || enq.ExpiresAt == 0 {
+		t.Fatalf("unexpected ActionEnqueueResponse: %+v", enq)
+	}
+
+	// 4. Plain HTML POST /board/action preserves 303 /board?queued=1 redirect.
+	form2 := url.Values{
+		"csrf":        {env.csrf},
+		"machine":     {"studio-mac"},
+		"action_type": {"reply_thread"},
+		"thread_id":   {"thr-reader-1"},
+		"message":     {"Plain POST reply"},
+	}
+	redirRes, _ := env.do(http.MethodPost, "/board/action", strings.NewReader(form2.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+		"Accept":       "text/html",
+	})
+	if redirRes.StatusCode != http.StatusSeeOther || redirRes.Header.Get("Location") != "/board?queued=1" {
+		t.Fatalf("plain POST /board/action expected 303 /board?queued=1, got %d %q", redirRes.StatusCode, redirRes.Header.Get("Location"))
+	}
+}

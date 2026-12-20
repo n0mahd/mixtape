@@ -1,11 +1,15 @@
 // Mixtape Hub Live Work Board behavior (/board).
 // Loaded from /static so CSP needs no inline script or inline styles.
+// Strictly uses DOM APIs (createElement/textContent/importNode) with zero HTML string injection.
 (function () {
   var root = document.getElementById("board-root");
   if (!root) return;
 
-  var spread = false;
-  var activeIndex = 0;
+  var activeTab = root.getAttribute("data-active-tab") || "needs";
+  var activeCardId = null;
+  var openReaderKey = null;
+  var answeredIds = {};
+  var sessionReplies = [];
   var toastTimer = 0;
   var refreshing = false;
   var pendingRefresh = false;
@@ -19,49 +23,311 @@
     if (toastTimer) window.clearTimeout(toastTimer);
     toastTimer = window.setTimeout(function () {
       bar.hidden = true;
-    }, 4500);
+    }, 3400);
   }
 
-  function refreshDeck() {
-    var wrap = root.querySelector("[data-deck-wrap]");
+  function autoGrowTextarea(el) {
+    if (!el || el.tagName !== "TEXTAREA") return;
+    el.style.height = "auto";
+    var next = Math.min(el.scrollHeight || 38, 120);
+    el.style.height = Math.max(next, 38) + "px";
+  }
+
+  function allNeedCards() {
     var stack = root.querySelector("[data-needs-stack]");
-    var heading = root.querySelector("[data-deck-heading]");
-    var spreadBtn = root.querySelector("[data-deck-spread]");
-    var prevBtn = root.querySelector("[data-deck-prev]");
-    var nextBtn = root.querySelector("[data-deck-next]");
-    if (!wrap || !stack) return;
+    if (!stack) return [];
+    return Array.prototype.slice.call(stack.querySelectorAll("[data-need-card]"));
+  }
 
-    var cards = Array.prototype.slice.call(stack.querySelectorAll("[data-need-card]"));
-    var total = cards.length;
-    if (total === 0) return;
-    if (activeIndex >= total) activeIndex = 0;
-    if (activeIndex < 0) activeIndex = total - 1;
+  function visibleNeedCards() {
+    return allNeedCards().filter(function (card) {
+      var id = card.getAttribute("data-need-id") || "";
+      return !id || !answeredIds[id];
+    });
+  }
 
-    wrap.classList.remove("empty", "one", "two", "spread");
-    if (spread && total > 1) {
-      wrap.classList.add("spread");
-    } else if (total === 1) {
-      wrap.classList.add("one");
-    } else if (total === 2) {
-      wrap.classList.add("two");
-    }
+  function closeQueuePopover() {
+    var pop = root.querySelector("[data-queue-popover]");
+    var btn = root.querySelector("[data-queue-toggle]");
+    if (pop) pop.hidden = true;
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  }
+
+  function renderQueuePopover(cards, currentIdx) {
+    var pop = root.querySelector("[data-queue-popover]");
+    if (!pop) return;
+    pop.textContent = "";
+
+    var head = document.createElement("div");
+    head.className = "board-queue-pop-head";
+    var hLeft = document.createElement("span");
+    hLeft.textContent = "Waiting threads";
+    var hRight = document.createElement("span");
+    hRight.textContent = cards.length + " open";
+    head.appendChild(hLeft);
+    head.appendChild(hRight);
+    pop.appendChild(head);
 
     cards.forEach(function (card, idx) {
-      card.classList.toggle("hidden-in-stack", !spread && idx !== activeIndex);
+      var item = document.createElement("button");
+      item.type = "button";
+      item.className = "board-queue-pop-item" + (idx === currentIdx ? " current" : "");
+      item.setAttribute("role", "menuitem");
+      item.setAttribute("data-jump-need", card.getAttribute("data-need-id") || "");
+
+      var meta = document.createElement("div");
+      meta.className = "board-queue-pop-meta";
+      var num = document.createElement("span");
+      num.textContent = (idx + 1) + ".";
+      var proj = document.createElement("strong");
+      proj.textContent = card.getAttribute("data-project") || "";
+      var kind = document.createElement("span");
+      kind.textContent = "\u00b7 " + (card.getAttribute("data-kind") || "");
+      meta.appendChild(num);
+      meta.appendChild(proj);
+      meta.appendChild(kind);
+      var updated = card.getAttribute("data-updated") || "";
+      if (updated) {
+        var tm = document.createElement("span");
+        tm.className = "board-queue-pop-time";
+        tm.textContent = updated;
+        meta.appendChild(tm);
+      }
+
+      var title = document.createElement("div");
+      title.className = "board-queue-pop-title";
+      title.textContent = card.getAttribute("data-headline") || "";
+
+      item.appendChild(meta);
+      item.appendChild(title);
+      pop.appendChild(item);
+    });
+  }
+
+  function renderSessionSentLog() {
+    var log = root.querySelector("[data-session-sent-log]");
+    if (!log) return;
+    if (sessionReplies.length === 0) {
+      log.hidden = true;
+      log.textContent = "";
+      return;
+    }
+    log.textContent = "";
+    sessionReplies.forEach(function (entry) {
+      var row = document.createElement("div");
+      row.className = "board-sent-log-row";
+
+      var meta = document.createElement("div");
+      meta.className = "board-card-meta-row";
+      if (entry.project) {
+        var p = document.createElement("span");
+        p.className = "board-meta-project";
+        p.textContent = entry.project;
+        meta.appendChild(p);
+      }
+      if (entry.machine) {
+        var m = document.createElement("span");
+        m.className = "meta-host";
+        m.textContent = entry.machine;
+        meta.appendChild(m);
+      }
+      var tm = document.createElement("span");
+      tm.className = "board-meta-time";
+      tm.textContent = "Just now";
+      meta.appendChild(tm);
+
+      var headline = document.createElement("div");
+      headline.className = "board-meta-quiet";
+      headline.textContent = entry.headline || "";
+
+      var reply = document.createElement("div");
+      reply.className = "board-sent-log-reply";
+      reply.textContent = "\u201c" + entry.reply + "\u201d";
+
+      row.appendChild(meta);
+      if (entry.headline) row.appendChild(headline);
+      row.appendChild(reply);
+      log.appendChild(row);
+    });
+    log.hidden = false;
+  }
+
+  function updateRailBadgeCount(count) {
+    var navLink = document.querySelector('#nav-rail a[href="/board"]');
+    if (!navLink) return;
+    var badge = navLink.querySelector(".nav-badge");
+    if (count > 0) {
+      if (!badge) {
+        badge = document.createElement("span");
+        badge.className = "nav-badge";
+        navLink.appendChild(badge);
+      }
+      badge.textContent = String(count);
+      badge.setAttribute("aria-label", count + " waiting on you");
+    } else if (badge) {
+      badge.remove();
+    }
+  }
+
+  function syncURLState() {
+    if (!window.history || typeof window.history.replaceState !== "function") return;
+    try {
+      var u = new URL(window.location.href);
+      if (activeTab === "needs") u.searchParams.delete("tab");
+      else u.searchParams.set("tab", activeTab);
+      var projSel = root.querySelector('select[data-board-filter="project"]');
+      if (projSel) {
+        if (projSel.value) u.searchParams.set("project", projSel.value);
+        else u.searchParams.delete("project");
+      }
+      var machSel = root.querySelector('select[data-board-filter="machine"]');
+      if (machSel) {
+        if (machSel.value) u.searchParams.set("machine", machSel.value);
+        else u.searchParams.delete("machine");
+      }
+      if (u.href !== window.location.href) {
+        window.history.replaceState(window.history.state, "", u.href);
+      }
+    } catch (_) {}
+  }
+
+  function syncReaderState() {
+    var listEl = root.querySelector("[data-running-list]");
+    var readersHost = root.querySelector("[data-running-readers]");
+    if (!listEl || !readersHost) return;
+
+    var sheets = Array.prototype.slice.call(readersHost.querySelectorAll("[data-reader-sheet]"));
+    var matched = null;
+    if (openReaderKey) {
+      for (var i = 0; i < sheets.length; i++) {
+        if (sheets[i].getAttribute("data-reader-sheet") === openReaderKey) {
+          matched = sheets[i];
+          break;
+        }
+      }
+      if (!matched) openReaderKey = null;
+    }
+
+    if (matched) {
+      listEl.hidden = true;
+      readersHost.hidden = false;
+      sheets.forEach(function (sheet) {
+        sheet.hidden = sheet !== matched;
+      });
+      var ta = matched.querySelector("textarea.board-reply-input");
+      if (ta) autoGrowTextarea(ta);
+    } else {
+      listEl.hidden = false;
+      readersHost.hidden = true;
+      sheets.forEach(function (sheet) {
+        sheet.hidden = true;
+      });
+    }
+  }
+
+  function syncUI() {
+    root.setAttribute("data-active-tab", activeTab);
+    var tabInput = root.querySelector("[data-filter-tab-input]");
+    if (tabInput) tabInput.value = activeTab;
+
+    root.querySelectorAll("[data-board-tab]").forEach(function (btn) {
+      var tab = btn.getAttribute("data-board-tab");
+      btn.setAttribute("aria-selected", tab === activeTab ? "true" : "false");
+    });
+    root.querySelectorAll("[data-tab-panel]").forEach(function (panel) {
+      panel.hidden = panel.getAttribute("data-tab-panel") !== activeTab;
     });
 
-    if (heading) {
-      if (spread || total === 1) {
-        heading.textContent = "Needs you \u00b7 " + total;
-      } else {
-        heading.textContent = "Needs you \u00b7 " + (activeIndex + 1) + " of " + total;
+    var cards = visibleNeedCards();
+    var allCards = allNeedCards();
+    var total = cards.length;
+
+    var countNeeds = root.querySelector("[data-count-needs]");
+    if (countNeeds) countNeeds.textContent = String(total);
+
+    var answeredCount = Object.keys(answeredIds).length;
+    if (answeredCount > 0) {
+      updateRailBadgeCount(total);
+    }
+
+    var currentIdx = 0;
+    if (total > 0) {
+      var found = -1;
+      if (activeCardId) {
+        for (var i = 0; i < total; i++) {
+          if (cards[i].getAttribute("data-need-id") === activeCardId) {
+            found = i;
+            break;
+          }
+        }
+      }
+      currentIdx = found >= 0 ? found : 0;
+      activeCardId = cards[currentIdx].getAttribute("data-need-id") || null;
+    } else {
+      activeCardId = null;
+    }
+
+    var activeCard = total > 0 ? cards[currentIdx] : null;
+    allCards.forEach(function (card) {
+      card.hidden = card !== activeCard;
+      card.classList.remove("advancing");
+    });
+
+    var deckWrap = root.querySelector("[data-deck-wrap]");
+    var calmEl = root.querySelector("[data-board-calm]");
+    var nextCue = root.querySelector("[data-next-cue]");
+    if (deckWrap) deckWrap.hidden = total === 0;
+    if (calmEl) calmEl.hidden = total > 0;
+    if (nextCue) nextCue.hidden = total <= 1;
+
+    if (total === 0) {
+      renderSessionSentLog();
+    } else if (activeCard) {
+      var activeTa = activeCard.querySelector("textarea.board-reply-input");
+      if (activeTa) autoGrowTextarea(activeTa);
+    }
+
+    var navWrap = root.querySelector("[data-queue-nav-wrap]");
+    var prevBtn = root.querySelector("[data-deck-prev]");
+    var nextBtn = root.querySelector("[data-deck-next]");
+    var skipBtn = root.querySelector("[data-deck-skip]");
+    var posBtn = root.querySelector("[data-queue-toggle]");
+    var showNav = activeTab === "needs" && total > 0;
+    if (navWrap) navWrap.hidden = !showNav;
+    if (showNav) {
+      if (posBtn) posBtn.textContent = (currentIdx + 1) + " of " + total;
+      if (prevBtn) prevBtn.disabled = currentIdx <= 0;
+      if (nextBtn) nextBtn.disabled = currentIdx >= total - 1;
+      if (skipBtn) skipBtn.disabled = total <= 1;
+      renderQueuePopover(cards, currentIdx);
+    } else {
+      closeQueuePopover();
+    }
+
+    syncReaderState();
+  }
+
+  function stepDeck(delta, wrap) {
+    var cards = visibleNeedCards();
+    if (cards.length <= 1) return;
+    var idx = 0;
+    for (var i = 0; i < cards.length; i++) {
+      if (cards[i].getAttribute("data-need-id") === activeCardId) {
+        idx = i;
+        break;
       }
     }
-    if (spreadBtn) {
-      spreadBtn.textContent = spread ? "Stack cards" : "Show all " + total;
+    var nextIdx = idx + delta;
+    if (wrap) {
+      nextIdx = (nextIdx + cards.length) % cards.length;
+    } else {
+      if (nextIdx < 0 || nextIdx >= cards.length) return;
     }
-    if (prevBtn) prevBtn.hidden = spread || total <= 1;
-    if (nextBtn) nextBtn.hidden = spread || total <= 1;
+    activeCardId = cards[nextIdx].getAttribute("data-need-id") || null;
+    closeQueuePopover();
+    syncUI();
+    var body = cards[nextIdx].querySelector(".board-card-body");
+    if (body) body.scrollTop = 0;
   }
 
   function openLightbox(url, title, kind) {
@@ -111,9 +377,29 @@
     flushPendingRefresh();
   }
 
-  root.addEventListener("click", function (event) {
+  // Click delegation
+  document.addEventListener("click", function (event) {
     var target = event.target;
     if (!target || !target.closest) return;
+
+    if (!target.closest(".board-queue-nav")) {
+      closeQueuePopover();
+    }
+    if (!root.contains(target)) return;
+
+    var tabBtn = target.closest("[data-board-tab], [data-jump-tab]");
+    if (tabBtn) {
+      event.preventDefault();
+      var nextTab = tabBtn.getAttribute("data-board-tab") || tabBtn.getAttribute("data-jump-tab");
+      if (nextTab === "needs" || nextTab === "running" || nextTab === "done") {
+        activeTab = nextTab;
+        openReaderKey = null;
+        closeQueuePopover();
+        syncURLState();
+        syncUI();
+      }
+      return;
+    }
 
     var lbBtn = target.closest("[data-open-lightbox]");
     if (lbBtn) {
@@ -133,25 +419,148 @@
       return;
     }
 
-    if (target.closest("[data-deck-spread]")) {
-      event.preventDefault();
-      spread = !spread;
-      refreshDeck();
-      return;
-    }
-
     if (target.closest("[data-deck-prev]")) {
       event.preventDefault();
-      activeIndex -= 1;
-      refreshDeck();
+      stepDeck(-1, false);
       return;
     }
 
     if (target.closest("[data-deck-next]")) {
       event.preventDefault();
-      activeIndex += 1;
-      refreshDeck();
+      stepDeck(1, false);
       return;
+    }
+
+    if (target.closest("[data-deck-skip]")) {
+      event.preventDefault();
+      stepDeck(1, true);
+      showToast("Skipped for now \u2014 moved to next thread");
+      return;
+    }
+
+    var popToggle = target.closest("[data-queue-toggle]");
+    if (popToggle) {
+      event.preventDefault();
+      event.stopPropagation();
+      var pop = root.querySelector("[data-queue-popover]");
+      if (pop) {
+        var willOpen = pop.hidden;
+        pop.hidden = !willOpen;
+        popToggle.setAttribute("aria-expanded", willOpen ? "true" : "false");
+      }
+      return;
+    }
+
+    var jumpItem = target.closest("[data-jump-need]");
+    if (jumpItem) {
+      event.preventDefault();
+      activeCardId = jumpItem.getAttribute("data-jump-need") || null;
+      closeQueuePopover();
+      syncUI();
+      return;
+    }
+
+    var openReaderBtn = target.closest("[data-open-reader]");
+    if (openReaderBtn) {
+      event.preventDefault();
+      openReaderKey = openReaderBtn.getAttribute("data-open-reader") || null;
+      syncReaderState();
+      var sheet = openReaderKey && root.querySelector('[data-reader-sheet="' + openReaderKey.replace(/"/g, '\\"') + '"]');
+      var sBody = sheet && sheet.querySelector(".board-card-body");
+      if (sBody) sBody.scrollTop = 0;
+      return;
+    }
+
+    if (target.closest("[data-close-reader]")) {
+      event.preventDefault();
+      openReaderKey = null;
+      syncReaderState();
+      return;
+    }
+  });
+
+  // Filter select change: update URL and fetch filtered board in place
+  root.addEventListener("change", function (event) {
+    var sel = event.target;
+    if (!sel || !sel.matches || !sel.matches("select[data-board-filter]")) return;
+    openReaderKey = null;
+    activeCardId = null;
+    syncURLState();
+    refreshBoardInPlace(true);
+  });
+
+  // Auto-grow reply textareas
+  root.addEventListener("input", function (event) {
+    var ta = event.target;
+    if (ta && ta.matches && ta.matches("textarea.board-reply-input")) {
+      autoGrowTextarea(ta);
+    }
+  });
+
+  // Keyboard shortcuts
+  document.addEventListener("keydown", function (event) {
+    var dlg = document.getElementById("board-lightbox");
+    var lightboxOpen = !!(dlg && dlg.open);
+
+    if (event.key === "Escape") {
+      if (lightboxOpen) {
+        closeLightbox();
+        return;
+      }
+      var pop = root.querySelector("[data-queue-popover]");
+      if (pop && !pop.hidden) {
+        closeQueuePopover();
+        return;
+      }
+      if (activeTab === "running" && openReaderKey) {
+        openReaderKey = null;
+        syncReaderState();
+        return;
+      }
+      return;
+    }
+
+    var target = event.target;
+    if (target && target.matches && target.matches("textarea.board-reply-input")) {
+      if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+        var form = target.closest("form[data-board-action]");
+        if (form) {
+          event.preventDefault();
+          if (typeof form.requestSubmit === "function") form.requestSubmit();
+          else form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+        }
+      }
+      return;
+    }
+
+    if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.tagName === "SELECT" || target.isContentEditable)) {
+      return;
+    }
+    if (activeTab !== "needs" || lightboxOpen) return;
+
+    var cards = visibleNeedCards();
+    if (cards.length === 0) return;
+
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      stepDeck(-1, false);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      stepDeck(1, false);
+    } else if (event.key >= "1" && event.key <= "9") {
+      var activeCard = null;
+      for (var i = 0; i < cards.length; i++) {
+        if (!cards[i].hidden) {
+          activeCard = cards[i];
+          break;
+        }
+      }
+      if (!activeCard) return;
+      var choiceBtn = activeCard.querySelector('[data-choice-index="' + event.key + '"]');
+      if (choiceBtn && !choiceBtn.disabled) {
+        event.preventDefault();
+        choiceBtn.click();
+      }
     }
   });
 
@@ -167,16 +576,27 @@
     });
   }
 
-  // Progressive enhancement for board action forms: submit via fetch with JSON Accept so
-  // mounted iframes and deck position stay smooth, falling back to plain POST if fetch fails.
+  // Optimistic Send -> Auto-Advance for board action forms
   root.addEventListener("submit", function (event) {
     var form = event.target;
     if (!form || !form.matches || !form.matches("form[data-board-action]")) return;
     if (!window.fetch || !window.URLSearchParams) return;
     event.preventDefault();
 
+    var textarea = form.querySelector("textarea.board-reply-input");
+    if (textarea && textarea.value.trim() === "") {
+      textarea.focus();
+      return;
+    }
+
     var submitBtn = form.querySelector('button[type="submit"]');
     if (submitBtn) submitBtn.disabled = true;
+
+    var needId = form.getAttribute("data-need-id") || "";
+    var project = form.getAttribute("data-project") || "";
+    var machineName = form.getAttribute("data-machine-name") || "";
+    var headline = form.getAttribute("data-headline") || "";
+    var replyText = textarea ? textarea.value.trim() : (form.getAttribute("data-reply-label") || "");
 
     var body = new URLSearchParams(new FormData(form));
     fetch(form.action, {
@@ -184,6 +604,7 @@
       credentials: "same-origin",
       headers: {
         "Accept": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
         "Content-Type": "application/x-www-form-urlencoded"
       },
       body: body.toString()
@@ -193,19 +614,61 @@
       });
     }).then(function (out) {
       if (submitBtn) submitBtn.disabled = false;
-      if (out.ok) {
-        var textInput = form.querySelector('input[type="text"]');
-        if (textInput) textInput.value = "";
-        showToast("Queued action for " + (out.data.target_machine_id || "machine") + ".");
-        refreshBoardInPlace();
-      } else {
-        showToast(out.data.error || "Could not queue action.");
+      if (!out.ok) {
+        showToast(out.data.error || "Could not send reply.");
+        return;
       }
+
+      if (textarea) {
+        textarea.value = "";
+        autoGrowTextarea(textarea);
+      }
+
+      var targetLabel = project && machineName ? (project + " \u00b7 " + machineName) : (out.data.target_machine_id || "machine");
+      if (needId) {
+        var curCards = visibleNeedCards();
+        var curIdx = -1;
+        for (var i = 0; i < curCards.length; i++) {
+          if (curCards[i].getAttribute("data-need-id") === needId) {
+            curIdx = i;
+            break;
+          }
+        }
+        var nextCard = null;
+        if (curIdx >= 0 && curIdx + 1 < curCards.length) nextCard = curCards[curIdx + 1];
+        else if (curIdx > 0) nextCard = curCards[curIdx - 1];
+
+        answeredIds[needId] = true;
+        sessionReplies.push({
+          id: needId,
+          project: project,
+          machine: machineName,
+          headline: headline,
+          reply: replyText || "Sent"
+        });
+
+        var remaining = visibleNeedCards().length;
+        showToast(
+          remaining > 0
+            ? ("Sent to " + targetLabel + " \u2014 opening next")
+            : ("Sent to " + targetLabel + " \u2014 queue clear")
+        );
+
+        activeCardId = nextCard ? (nextCard.getAttribute("data-need-id") || null) : null;
+        syncUI();
+      } else {
+        showToast("Sent to " + targetLabel);
+      }
+      refreshBoardInPlace(false);
     }).catch(function () {
       if (submitBtn) submitBtn.disabled = false;
       form.submit();
     });
   });
+
+  // =========================================================================
+  // Live /ui/events SSE in-place patching (zero HTML string injection, zero iframe reloads)
+  // =========================================================================
 
   function isCsrfInput(node) {
     return (
@@ -217,26 +680,16 @@
     );
   }
 
-  function normalizedCardClasses(el) {
-    return (el.getAttribute("class") || "")
-      .trim()
-      .split(/\s+/)
-      .filter(function (c) { return c && c !== "hidden-in-stack"; })
-      .join(" ");
-  }
-
   function collectComparableAttrs(el) {
     var map = {};
     var isDetails = el.tagName === "DETAILS";
-    var isCard = el.hasAttribute("data-need-card");
+    var isCard = el.hasAttribute("data-need-card") || el.hasAttribute("data-reader-sheet");
     for (var i = 0; i < el.attributes.length; i++) {
       var attr = el.attributes[i];
       if (isDetails && attr.name === "open") continue;
-      if (isCard && attr.name === "class") {
-        map[attr.name] = normalizedCardClasses(el);
-      } else {
-        map[attr.name] = attr.value;
-      }
+      if (isCard && attr.name === "hidden") continue;
+      if (el.tagName === "TEXTAREA" && attr.name === "style") continue;
+      map[attr.name] = attr.value;
     }
     return map;
   }
@@ -288,24 +741,14 @@
     return null;
   }
 
-  function cardChildRole(el) {
-    if (!el || el.nodeType !== 1) return null;
-    if (el.classList.contains("need-meta")) return "need-meta";
-    if (el.classList.contains("need-title")) return "need-title";
-    if (el.classList.contains("need-note")) return "need-note";
-    if (el.classList.contains("board-hint-row")) return "board-hint-row";
-    if (el.classList.contains("need-actions")) return "need-actions";
-    return null;
-  }
-
-  function patchPreviewCardHeader(curPreview, nextPreview) {
-    var curLabel = curPreview.querySelector(".r-left");
-    var nextLabel = nextPreview.querySelector(".r-left");
-    if (curLabel && nextLabel && curLabel.textContent !== nextLabel.textContent) {
-      curLabel.textContent = nextLabel.textContent;
+  function patchPreviewHeader(curPrev, nextPrev) {
+    var curTitle = curPrev.querySelector(".board-embed-title");
+    var nextTitle = nextPrev.querySelector(".board-embed-title");
+    if (curTitle && nextTitle && curTitle.textContent !== nextTitle.textContent) {
+      curTitle.textContent = nextTitle.textContent;
     }
-    var curBtn = curPreview.querySelector("[data-open-lightbox]");
-    var nextBtn = nextPreview.querySelector("[data-open-lightbox]");
+    var curBtn = curPrev.querySelector("[data-open-lightbox]");
+    var nextBtn = nextPrev.querySelector("[data-open-lightbox]");
     if (curBtn && nextBtn) {
       ["data-lb-url", "data-lb-title", "data-lb-kind"].forEach(function (attr) {
         var val = nextBtn.getAttribute(attr);
@@ -315,8 +758,52 @@
     }
   }
 
+  function patchCardBodyInPlace(curBody, nextBody) {
+    var existingPreviews = {};
+    var curEarlier = curBody.querySelector(".board-earlier-fold");
+    var curMd = curBody.querySelector(".board-md[data-need-body]") || curBody.querySelector(":scope > .board-md");
+
+    Array.prototype.slice.call(curBody.children).forEach(function (child) {
+      var pKey = previewKeyOf(child);
+      if (pKey && !existingPreviews[pKey]) {
+        existingPreviews[pKey] = child;
+      }
+    });
+
+    var desired = [];
+    Array.prototype.slice.call(nextBody.children).forEach(function (nextChild) {
+      var pKey = previewKeyOf(nextChild);
+      if (pKey && existingPreviews[pKey]) {
+        var curPrev = existingPreviews[pKey];
+        delete existingPreviews[pKey];
+        patchPreviewHeader(curPrev, nextChild);
+        desired.push(curPrev);
+        return;
+      }
+      if (nextChild.classList.contains("board-earlier-fold") && curEarlier && nodesEqualIgnoringDynamic(curEarlier, nextChild)) {
+        desired.push(curEarlier);
+        return;
+      }
+      if (nextChild.classList.contains("board-md") && curMd && nodesEqualIgnoringDynamic(curMd, nextChild)) {
+        desired.push(curMd);
+        return;
+      }
+      desired.push(document.importNode(nextChild, true));
+    });
+
+    Array.prototype.slice.call(curBody.children).forEach(function (child) {
+      if (desired.indexOf(child) === -1) curBody.removeChild(child);
+    });
+    for (var i = 0; i < desired.length; i++) {
+      var want = desired[i];
+      if (curBody.children[i] !== want) {
+        curBody.insertBefore(want, curBody.children[i] || null);
+      }
+    }
+  }
+
   function syncCardAttributes(curCard, nextCard) {
-    var wasHidden = curCard.classList.contains("hidden-in-stack");
+    var wasHidden = curCard.hidden;
     var nextAttrs = {};
     for (var i = 0; i < nextCard.attributes.length; i++) {
       var attr = nextCard.attributes[i];
@@ -324,259 +811,283 @@
     }
     for (var j = curCard.attributes.length - 1; j >= 0; j--) {
       var name = curCard.attributes[j].name;
+      if (name === "hidden") continue;
       if (!Object.prototype.hasOwnProperty.call(nextAttrs, name)) {
         curCard.removeAttribute(name);
       }
     }
     Object.keys(nextAttrs).forEach(function (name) {
-      if (name === "class") {
-        curCard.setAttribute("class", nextAttrs[name]);
-        curCard.classList.toggle("hidden-in-stack", wasHidden);
-      } else if (curCard.getAttribute(name) !== nextAttrs[name]) {
+      if (name === "hidden") return;
+      if (curCard.getAttribute(name) !== nextAttrs[name]) {
         curCard.setAttribute(name, nextAttrs[name]);
       }
     });
+    curCard.hidden = wasHidden;
   }
 
-  // Patch a changed need card in place while keeping unchanged preview iframes mounted.
-  function patchNeedCardInPlace(curCard, nextCard) {
+  function patchThreadCardInPlace(curCard, nextCard) {
     syncCardAttributes(curCard, nextCard);
 
-    var existingPreviews = {};
-    var existingByRole = {};
-    Array.prototype.slice.call(curCard.children).forEach(function (child) {
-      var pKey = previewKeyOf(child);
-      if (pKey && !existingPreviews[pKey]) {
-        existingPreviews[pKey] = child;
-        return;
-      }
-      var role = cardChildRole(child);
-      if (role && !existingByRole[role]) {
-        existingByRole[role] = child;
-      }
-    });
+    var curHead = curCard.querySelector(":scope > .board-card-head");
+    var nextHead = nextCard.querySelector(":scope > .board-card-head");
+    if (curHead && nextHead && !nodesEqualIgnoringDynamic(curHead, nextHead)) {
+      curHead.replaceWith(document.importNode(nextHead, true));
+    }
 
-    var desired = [];
-    Array.prototype.slice.call(nextCard.children).forEach(function (nextChild) {
-      var pKey = previewKeyOf(nextChild);
-      if (pKey && existingPreviews[pKey]) {
-        var curPrev = existingPreviews[pKey];
-        delete existingPreviews[pKey];
-        patchPreviewCardHeader(curPrev, nextChild);
-        desired.push(curPrev);
-        return;
+    var curBody = curCard.querySelector(":scope > .board-card-body");
+    var nextBody = nextCard.querySelector(":scope > .board-card-body");
+    if (curBody && nextBody) {
+      if (!nodesEqualIgnoringDynamic(curBody, nextBody)) {
+        patchCardBodyInPlace(curBody, nextBody);
       }
-      var role = cardChildRole(nextChild);
-      if (role && existingByRole[role]) {
-        var curMatch = existingByRole[role];
-        delete existingByRole[role];
-        if (nodesEqualIgnoringDynamic(curMatch, nextChild)) {
-          syncCsrfInputs(curMatch, nextChild);
-          desired.push(curMatch);
-          return;
-        }
-      }
-      desired.push(document.importNode(nextChild, true));
-    });
+    }
 
-    Array.prototype.slice.call(curCard.children).forEach(function (child) {
-      if (desired.indexOf(child) === -1) {
-        curCard.removeChild(child);
+    var curDock = curCard.querySelector(":scope > .board-reply-dock");
+    var nextDock = nextCard.querySelector(":scope > .board-reply-dock");
+    if (curDock && nextDock) {
+      if (nodesEqualIgnoringDynamic(curDock, nextDock)) {
+        syncCsrfInputs(curDock, nextDock);
+      } else {
+        curDock.replaceWith(document.importNode(nextDock, true));
       }
-    });
-    for (var i = 0; i < desired.length; i++) {
-      var want = desired[i];
-      if (curCard.children[i] !== want) {
-        curCard.insertBefore(want, curCard.children[i] || null);
-      }
+    } else if (!curDock && nextDock) {
+      curCard.appendChild(document.importNode(nextDock, true));
+    } else if (curDock && !nextDock) {
+      curDock.remove();
     }
   }
 
-  function patchNeedsSection(current, incoming) {
-    // Save non-empty reply drafts keyed by data-need-id before patching.
+  function saveDraftsAndFolds() {
     var drafts = {};
-    var activeCardId = null;
-    var curCardsBefore = Array.prototype.slice.call(current.querySelectorAll("[data-need-card]"));
-    if (!spread && curCardsBefore[activeIndex]) {
-      activeCardId = curCardsBefore[activeIndex].getAttribute("data-need-id");
-    }
-    curCardsBefore.forEach(function (card) {
+    var openFolds = {};
+    root.querySelectorAll("[data-need-card]").forEach(function (card) {
       var id = card.getAttribute("data-need-id");
       if (!id) return;
-      var input = card.querySelector('input[type="text"][name="message"]');
-      if (input && input.value !== "") {
-        drafts[id] = input.value;
+      var ta = card.querySelector("textarea.board-reply-input");
+      if (ta && ta.value !== "") drafts["need:" + id] = ta.value;
+    });
+    root.querySelectorAll("[data-reader-sheet]").forEach(function (sheet) {
+      var key = sheet.getAttribute("data-reader-sheet");
+      if (!key) return;
+      var ta = sheet.querySelector("textarea.board-reply-input");
+      if (ta && ta.value !== "") drafts["reader:" + key] = ta.value;
+    });
+    root.querySelectorAll("details[data-earlier-fold][open]").forEach(function (d) {
+      openFolds[d.getAttribute("data-earlier-fold")] = true;
+    });
+    return { drafts: drafts, openFolds: openFolds };
+  }
+
+  function restoreDraftsAndFolds(saved) {
+    root.querySelectorAll("[data-need-card]").forEach(function (card) {
+      var id = card.getAttribute("data-need-id");
+      var key = id ? ("need:" + id) : "";
+      if (!key || !Object.prototype.hasOwnProperty.call(saved.drafts, key)) return;
+      var ta = card.querySelector("textarea.board-reply-input");
+      if (ta && ta.value !== saved.drafts[key]) {
+        ta.value = saved.drafts[key];
+        autoGrowTextarea(ta);
       }
     });
-
-    // Patch section header in place (LED state, heading text, deck controls).
-    var curHead = current.querySelector(".board-sec-head");
-    var nextHead = incoming.querySelector(".board-sec-head");
-    if (curHead && nextHead) {
-      var curLed = curHead.querySelector(".board-led");
-      var nextLed = nextHead.querySelector(".board-led");
-      if (curLed && nextLed && curLed.className !== nextLed.className) {
-        curLed.className = nextLed.className;
+    root.querySelectorAll("[data-reader-sheet]").forEach(function (sheet) {
+      var rKey = sheet.getAttribute("data-reader-sheet");
+      var key = rKey ? ("reader:" + rKey) : "";
+      if (!key || !Object.prototype.hasOwnProperty.call(saved.drafts, key)) return;
+      var ta = sheet.querySelector("textarea.board-reply-input");
+      if (ta && ta.value !== saved.drafts[key]) {
+        ta.value = saved.drafts[key];
+        autoGrowTextarea(ta);
       }
-      var curHeading = curHead.querySelector("[data-deck-heading]");
-      var nextHeading = nextHead.querySelector("[data-deck-heading]");
-      if (curHeading && nextHeading && curHeading.textContent !== nextHeading.textContent) {
-        curHeading.textContent = nextHeading.textContent;
-      }
-      var curCtrl = curHead.querySelector(".board-deck-controls");
-      var nextCtrl = nextHead.querySelector(".board-deck-controls");
-      if (!curCtrl && nextCtrl) {
-        curHead.appendChild(document.importNode(nextCtrl, true));
-      } else if (curCtrl && !nextCtrl) {
-        curCtrl.remove();
-      } else if (curCtrl && nextCtrl) {
-        var curSpread = curCtrl.querySelector("[data-deck-spread]");
-        var nextSpread = nextCtrl.querySelector("[data-deck-spread]");
-        if (curSpread && nextSpread) {
-          var total = nextSpread.getAttribute("data-total") || "";
-          if (curSpread.getAttribute("data-total") !== total) {
-            curSpread.setAttribute("data-total", total);
-          }
-        }
-      }
-    }
-
-    // Reconcile deck cards in place so unchanged cards and preview iframes never detach.
-    var curStack = current.querySelector("[data-needs-stack]");
-    var nextStack = incoming.querySelector("[data-needs-stack]");
-    if (curStack && nextStack) {
-      var existingById = {};
-      Array.prototype.slice.call(curStack.querySelectorAll("[data-need-card]")).forEach(function (card) {
-        var id = card.getAttribute("data-need-id");
-        if (id) existingById[id] = card;
-      });
-
-      var incomingCards = Array.prototype.slice.call(nextStack.querySelectorAll("[data-need-card]"));
-      var incomingIds = {};
-      incomingCards.forEach(function (card) {
-        var id = card.getAttribute("data-need-id");
-        if (id) incomingIds[id] = true;
-      });
-
-      Array.prototype.slice.call(curStack.children).forEach(function (child) {
-        var id = child.getAttribute && child.getAttribute("data-need-id");
-        if (!id || !incomingIds[id]) {
-          curStack.removeChild(child);
-        }
-      });
-
-      for (var i = 0; i < incomingCards.length; i++) {
-        var nextCard = incomingCards[i];
-        var id = nextCard.getAttribute("data-need-id");
-        var curCard = id && existingById[id] ? existingById[id] : null;
-        if (curCard) {
-          if (nodesEqualIgnoringDynamic(curCard, nextCard)) {
-            syncCsrfInputs(curCard, nextCard);
-          } else {
-            patchNeedCardInPlace(curCard, nextCard);
-          }
-          if (curStack.children[i] !== curCard) {
-            curStack.insertBefore(curCard, curStack.children[i] || null);
-          }
-        } else {
-          curStack.insertBefore(document.importNode(nextCard, true), curStack.children[i] || null);
-        }
-      }
-
-      if (!spread && activeCardId) {
-        var curCardsAfter = Array.prototype.slice.call(curStack.querySelectorAll("[data-need-card]"));
-        for (var k = 0; k < curCardsAfter.length; k++) {
-          if (curCardsAfter[k].getAttribute("data-need-id") === activeCardId) {
-            activeIndex = k;
-            break;
-          }
-        }
-      }
-    } else {
-      var curBody = current.querySelector("[data-deck-wrap], [data-board-calm]");
-      var nextBody = incoming.querySelector("[data-deck-wrap], [data-board-calm]");
-      if (curBody && nextBody) {
-        if (!nodesEqualIgnoringDynamic(curBody, nextBody)) {
-          curBody.replaceWith(document.importNode(nextBody, true));
-        }
-      } else if (!curBody && nextBody) {
-        current.appendChild(document.importNode(nextBody, true));
-      } else if (curBody && !nextBody) {
-        curBody.remove();
-      }
-    }
-
-    // Restore non-empty reply drafts across any in-place patch.
-    current.querySelectorAll("[data-need-card]").forEach(function (card) {
-      var id = card.getAttribute("data-need-id");
-      if (!id || !Object.prototype.hasOwnProperty.call(drafts, id)) return;
-      var input = card.querySelector('input[type="text"][name="message"]');
-      if (input && input.value !== drafts[id]) {
-        input.value = drafts[id];
-      }
+    });
+    root.querySelectorAll("details[data-earlier-fold]").forEach(function (d) {
+      if (saved.openFolds[d.getAttribute("data-earlier-fold")]) d.open = true;
     });
   }
 
   function patchFilters(doc) {
-    var curFilters = root.querySelector(".board-filters");
-    var nextFilters = doc.querySelector(".board-filters");
-    if (curFilters && nextFilters) {
-      if (!nodesEqualIgnoringDynamic(curFilters, nextFilters)) {
-        curFilters.replaceWith(document.importNode(nextFilters, true));
+    var curStrip = root.querySelector(".board-top-strip");
+    var curForm = curStrip && curStrip.querySelector("[data-board-filters]");
+    var nextForm = doc.querySelector("[data-board-filters]");
+    if (curForm && nextForm) {
+      if (!nodesEqualIgnoringDynamic(curForm, nextForm)) {
+        curForm.replaceWith(document.importNode(nextForm, true));
       }
-    } else if (!curFilters && nextFilters) {
-      var needsSec = document.getElementById("board-needs-section");
-      var imported = document.importNode(nextFilters, true);
-      if (needsSec && needsSec.parentNode === root) {
-        root.insertBefore(imported, needsSec);
+    } else if (!curForm && nextForm && curStrip) {
+      var navWrap = curStrip.querySelector("[data-queue-nav-wrap]");
+      curStrip.insertBefore(document.importNode(nextForm, true), navWrap || null);
+    } else if (curForm && !nextForm) {
+      curForm.remove();
+    }
+  }
+
+  function patchNeedsPanel(doc) {
+    var curStack = root.querySelector("[data-needs-stack]");
+    var nextStack = doc.querySelector("[data-needs-stack]");
+    if (!curStack || !nextStack) return;
+
+    var existingById = {};
+    Array.prototype.slice.call(curStack.querySelectorAll("[data-need-card]")).forEach(function (card) {
+      var id = card.getAttribute("data-need-id");
+      if (id) existingById[id] = card;
+    });
+
+    var incomingCards = Array.prototype.slice.call(nextStack.querySelectorAll("[data-need-card]"));
+    var incomingIds = {};
+    incomingCards.forEach(function (card) {
+      var id = card.getAttribute("data-need-id");
+      if (id) incomingIds[id] = true;
+    });
+
+    // Prune answeredIds once the server report itself removes those cards.
+    Object.keys(answeredIds).forEach(function (id) {
+      if (!incomingIds[id]) delete answeredIds[id];
+    });
+
+    Array.prototype.slice.call(curStack.children).forEach(function (child) {
+      var id = child.getAttribute && child.getAttribute("data-need-id");
+      if (!id || !incomingIds[id]) curStack.removeChild(child);
+    });
+
+    for (var i = 0; i < incomingCards.length; i++) {
+      var nextCard = incomingCards[i];
+      var id = nextCard.getAttribute("data-need-id");
+      var curCard = id && existingById[id] ? existingById[id] : null;
+      if (curCard) {
+        if (nodesEqualIgnoringDynamic(curCard, nextCard)) {
+          syncCsrfInputs(curCard, nextCard);
+        } else {
+          patchThreadCardInPlace(curCard, nextCard);
+        }
+        if (curStack.children[i] !== curCard) {
+          curStack.insertBefore(curCard, curStack.children[i] || null);
+        }
       } else {
-        root.insertBefore(imported, root.firstChild);
+        curStack.insertBefore(document.importNode(nextCard, true), curStack.children[i] || null);
       }
-    } else if (curFilters && !nextFilters) {
-      curFilters.remove();
+    }
+
+    // Update calm card text (e.g., filtered vs true All Clear) when needed.
+    var curCalm = root.querySelector("[data-board-calm]");
+    var nextCalm = doc.querySelector("[data-board-calm]");
+    if (curCalm && nextCalm && sessionReplies.length === 0 && !nodesEqualIgnoringDynamic(curCalm, nextCalm)) {
+      curCalm.replaceWith(document.importNode(nextCalm, true));
     }
   }
 
-  function patchNavBadge(doc) {
-    var curNav = document.querySelector('#nav-rail a[href="/board"]');
-    var nextNav = doc.querySelector('#nav-rail a[href="/board"]');
-    if (!curNav || !nextNav) return;
+  function patchRunningPanel(doc) {
+    var curList = root.querySelector("[data-running-list]");
+    var nextList = doc.querySelector("[data-running-list]");
+    if (curList && nextList && !nodesEqualIgnoringDynamic(curList, nextList)) {
+      var wasHidden = curList.hidden;
+      var imported = document.importNode(nextList, true);
+      imported.hidden = wasHidden;
+      curList.replaceWith(imported);
+    }
 
-    var curBadge = curNav.querySelector(".nav-badge");
-    var nextBadge = nextNav.querySelector(".nav-badge");
-    if (nextBadge) {
-      if (!curBadge) {
-        curBadge = document.createElement("span");
-        curBadge.className = "nav-badge";
-        curNav.appendChild(curBadge);
+    var curReaders = root.querySelector("[data-running-readers]");
+    var nextReaders = doc.querySelector("[data-running-readers]");
+    if (!curReaders || !nextReaders) return;
+
+    var existingByKey = {};
+    Array.prototype.slice.call(curReaders.querySelectorAll("[data-reader-sheet]")).forEach(function (sheet) {
+      var k = sheet.getAttribute("data-reader-sheet");
+      if (k) existingByKey[k] = sheet;
+    });
+    var incomingSheets = Array.prototype.slice.call(nextReaders.querySelectorAll("[data-reader-sheet]"));
+    var incomingKeys = {};
+    incomingSheets.forEach(function (sheet) {
+      var k = sheet.getAttribute("data-reader-sheet");
+      if (k) incomingKeys[k] = true;
+    });
+    Array.prototype.slice.call(curReaders.children).forEach(function (child) {
+      var k = child.getAttribute && child.getAttribute("data-reader-sheet");
+      if (!k || !incomingKeys[k]) curReaders.removeChild(child);
+    });
+    for (var i = 0; i < incomingSheets.length; i++) {
+      var nextSheet = incomingSheets[i];
+      var k = nextSheet.getAttribute("data-reader-sheet");
+      var curSheet = k && existingByKey[k] ? existingByKey[k] : null;
+      if (curSheet) {
+        if (nodesEqualIgnoringDynamic(curSheet, nextSheet)) {
+          syncCsrfInputs(curSheet, nextSheet);
+        } else {
+          patchThreadCardInPlace(curSheet, nextSheet);
+        }
+        if (curReaders.children[i] !== curSheet) {
+          curReaders.insertBefore(curSheet, curReaders.children[i] || null);
+        }
+      } else {
+        curReaders.insertBefore(document.importNode(nextSheet, true), curReaders.children[i] || null);
       }
-      var nextText = nextBadge.textContent || "";
-      var nextAria = nextBadge.getAttribute("aria-label") || "";
-      if (curBadge.textContent !== nextText) curBadge.textContent = nextText;
-      if (curBadge.getAttribute("aria-label") !== nextAria) {
-        curBadge.setAttribute("aria-label", nextAria);
-      }
-    } else if (curBadge) {
-      curBadge.remove();
     }
   }
 
-  function patchGlobalCsrf(doc) {
+  function patchDonePanel(doc) {
+    var curDone = document.getElementById("board-done-section");
+    var nextDone = doc.getElementById("board-done-section");
+    if (!curDone || !nextDone) return;
+    if (nodesEqualIgnoringDynamic(curDone, nextDone)) return;
+    var imported = document.importNode(nextDone, true);
+    imported.hidden = activeTab !== "done";
+    curDone.replaceWith(imported);
+  }
+
+  function patchCountsAndNav(doc) {
+    ["running", "done"].forEach(function (key) {
+      var cur = root.querySelector("[data-count-" + key + "]");
+      var next = doc.querySelector("[data-count-" + key + "]");
+      if (cur && next && cur.textContent !== next.textContent) {
+        cur.textContent = next.textContent;
+      }
+    });
+
+    var curTotals = document.getElementById("page-totals");
+    var nextTotals = doc.getElementById("page-totals");
+    if (curTotals && nextTotals && curTotals.textContent !== nextTotals.textContent) {
+      curTotals.textContent = nextTotals.textContent;
+    }
+
+    // Update rail badge unless optimistic local answers are ahead of server.
+    if (Object.keys(answeredIds).length === 0) {
+      var curNav = document.querySelector('#nav-rail a[href="/board"]');
+      var nextNav = doc.querySelector('#nav-rail a[href="/board"]');
+      if (curNav && nextNav) {
+        var curBadge = curNav.querySelector(".nav-badge");
+        var nextBadge = nextNav.querySelector(".nav-badge");
+        if (nextBadge) {
+          if (!curBadge) {
+            curBadge = document.createElement("span");
+            curBadge.className = "nav-badge";
+            curNav.appendChild(curBadge);
+          }
+          var nextText = nextBadge.textContent || "";
+          var nextAria = nextBadge.getAttribute("aria-label") || "";
+          if (curBadge.textContent !== nextText) curBadge.textContent = nextText;
+          if (curBadge.getAttribute("aria-label") !== nextAria) {
+            curBadge.setAttribute("aria-label", nextAria);
+          }
+        } else if (curBadge) {
+          curBadge.remove();
+        }
+      }
+    }
+
     var nextMeta = doc.querySelector('meta[name="mixtape-csrf"]');
-    if (!nextMeta) return;
-    var token = nextMeta.getAttribute("content") || "";
-    if (!token) return;
-    var curMeta = document.querySelector('meta[name="mixtape-csrf"]');
-    if (curMeta) curMeta.setAttribute("content", token);
-    var signoutCsrf = document.querySelector('#nav-rail form.foot-form input[name="csrf"]');
-    if (signoutCsrf) {
-      signoutCsrf.value = token;
-      signoutCsrf.defaultValue = token;
+    if (nextMeta) {
+      var token = nextMeta.getAttribute("content") || "";
+      if (token) {
+        var curMeta = document.querySelector('meta[name="mixtape-csrf"]');
+        if (curMeta) curMeta.setAttribute("content", token);
+        var signoutCsrf = document.querySelector('#nav-rail form.foot-form input[name="csrf"]');
+        if (signoutCsrf) {
+          signoutCsrf.value = token;
+          signoutCsrf.defaultValue = token;
+        }
+      }
     }
   }
 
-  // Live refresh in place on ui_events generation ticks without flickering mounted iframes.
-  function refreshBoardInPlace() {
+  function refreshBoardInPlace(forceEvenIfFocused) {
     if (!window.fetch || !window.DOMParser) return;
     if (refreshing || document.hidden) {
       pendingRefresh = true;
@@ -587,10 +1098,12 @@
       pendingRefresh = true;
       return;
     }
-    var active = document.activeElement;
-    if (active && active.matches && active.matches("input, textarea, select")) {
-      pendingRefresh = true;
-      return;
+    if (!forceEvenIfFocused) {
+      var active = document.activeElement;
+      if (active && active.matches && active.matches("input, textarea, select")) {
+        pendingRefresh = true;
+        return;
+      }
     }
 
     pendingRefresh = false;
@@ -609,46 +1122,16 @@
         return;
       }
       var doc = new DOMParser().parseFromString(html, "text/html");
-
-      // Preserve open workstream rows and Done fold state.
-      var openWs = {};
-      root.querySelectorAll("details[data-ws-id][open]").forEach(function (d) {
-        openWs[d.getAttribute("data-ws-id")] = true;
-      });
-      var doneOpen = !!root.querySelector("details[data-ws-done][open]");
+      var saved = saveDraftsAndFolds();
 
       patchFilters(doc);
+      patchNeedsPanel(doc);
+      patchRunningPanel(doc);
+      patchDonePanel(doc);
+      patchCountsAndNav(doc);
 
-      var curNeeds = document.getElementById("board-needs-section");
-      var nextNeeds = doc.getElementById("board-needs-section");
-      if (curNeeds && nextNeeds) {
-        patchNeedsSection(curNeeds, nextNeeds);
-      }
-
-      ["board-workstreams-section", "board-machines-section"].forEach(function (id) {
-        var current = document.getElementById(id);
-        var incoming = doc.getElementById(id);
-        if (!current || !incoming) return;
-        if (nodesEqualIgnoringDynamic(current, incoming)) return;
-        current.replaceWith(document.importNode(incoming, true));
-      });
-
-      // Restore open <details> state.
-      root.querySelectorAll("details[data-ws-id]").forEach(function (d) {
-        if (openWs[d.getAttribute("data-ws-id")]) d.open = true;
-      });
-      var doneFold = root.querySelector("details[data-ws-done]");
-      if (doneFold && doneOpen) doneFold.open = true;
-
-      // Refresh page totals, nav badge, and global CSRF cleanly without string HTML injection.
-      var curTotals = document.getElementById("page-totals");
-      var nextTotals = doc.getElementById("page-totals");
-      if (curTotals && nextTotals && curTotals.textContent !== nextTotals.textContent) {
-        curTotals.textContent = nextTotals.textContent;
-      }
-      patchNavBadge(doc);
-      patchGlobalCsrf(doc);
-      refreshDeck();
+      restoreDraftsAndFolds(saved);
+      syncUI();
       flushPendingRefresh();
     }).catch(function () {
       refreshing = false;
@@ -662,10 +1145,13 @@
 
   document.addEventListener("visibilitychange", function () {
     if (!document.hidden && pendingRefresh) {
-      refreshBoardInPlace();
+      refreshBoardInPlace(false);
     }
   });
 
-  document.addEventListener("mixtape:board-refresh", refreshBoardInPlace);
-  refreshDeck();
+  document.addEventListener("mixtape:board-refresh", function () {
+    refreshBoardInPlace(false);
+  });
+
+  syncUI();
 })();
