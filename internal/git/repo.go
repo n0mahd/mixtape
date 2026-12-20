@@ -544,6 +544,9 @@ func InitOrOpen(dir string) (*Repo, error) {
 // branch main with AGENTS.md, skills/, memory/, hooks/, agents/ and an initial
 // commit. Refuses if dir already exists and is non-empty.
 func InitStarter(dir string) (*Repo, error) {
+	if err := safefs.CheckNoSymlinksAlong(dir); err != nil {
+		return nil, err
+	}
 	if entries, readErr := os.ReadDir(dir); readErr == nil {
 		if len(entries) > 0 {
 			return nil, &NotARepoError{Path: dir}
@@ -1176,7 +1179,7 @@ func (r *Repo) FilesAt(commit string, paths []string, max, budget uint64) (Files
 	var out FilesAt
 	wanted := make([]string, 0, len(paths))
 	for _, p := range paths {
-		if !strings.ContainsRune(p, '\n') && checkRel(p) == nil {
+		if !strings.ContainsAny(p, "\n\r") && checkRel(p) == nil {
 			wanted = append(wanted, p)
 		} else {
 			out.Skipped = append(out.Skipped, p)
@@ -1238,7 +1241,7 @@ func (r *Repo) FilesAt(commit string, paths []string, max, budget uint64) (Files
 			continue
 		}
 		fields := strings.Split(answers[i], " ")
-		if len(fields) < 3 || fields[1] != "blob" {
+		if len(fields) != 3 || fields[1] != "blob" || CheckOID(fields[0]) != nil {
 			continue
 		}
 		size, parseErr := strconv.ParseUint(fields[2], 10, 64)

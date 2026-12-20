@@ -165,6 +165,9 @@ func (s *ObjectSession) ask(name string, max uint64) (Object, error) {
 		}, nil
 	}
 
+	if max > uint64(math.MaxInt-1) {
+		max = uint64(math.MaxInt - 1)
+	}
 	if size > max {
 		// Drain the object payload plus its trailing newline so subsequent answers remain aligned.
 		if skipErr := skipBytes(s.stdout, size); skipErr != nil {

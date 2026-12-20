@@ -1543,6 +1543,26 @@ func TestManyFilesAreReadAtACommitInOneGo(t *testing.T) {
 	}
 }
 
+func TestFilesAtMissingPathWithSpacesAndCRDoesNotDesyncBatch(t *testing.T) {
+	dir := fixture(t)
+	head := shTrim(t, dir, "rev-parse", "HEAD")
+
+	repo, err := git.Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	res, err := repo.FilesAt(head, []string{"a blob 10", "a.md", "bad\rpath"}, 1024, 1<<20)
+	if err != nil {
+		t.Fatalf("FilesAt: %v", err)
+	}
+	if len(res.Files) != 1 || res.Files[0].Path != "a.md" || string(res.Files[0].Data) != "a.md v1\n" {
+		t.Fatalf("Files = %+v, want single a.md with v1 content", res.Files)
+	}
+	if len(res.Skipped) != 1 || res.Skipped[0] != "bad\rpath" {
+		t.Fatalf("Skipped = %+v, want [bad\\rpath]", res.Skipped)
+	}
+}
+
 func TestCommitSubjectReadsWithAndWithoutObjectsSession(t *testing.T) {
 	dir := fixture(t)
 	writeFile(t, filepath.Join(dir, "note.md"), "hello\n")

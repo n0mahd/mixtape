@@ -166,14 +166,6 @@ func (r *Repo) ExtractTree(tree, destDir string, limits TreeLimits) error {
 	if err := safefs.CheckNoSymlinksAlong(destDir); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(destDir, 0o750); err != nil {
-		return err
-	}
-	root, err := safefs.OpenRootNoSymlinkAncestors(destDir)
-	if err != nil {
-		return err
-	}
-	defer closeIgnored(root)
 
 	readerRepo := r
 	if r.objects == nil {
@@ -189,23 +181,34 @@ func (r *Repo) ExtractTree(tree, destDir string, limits TreeLimits) error {
 		return &UnsafeTreeError{Reason: fmt.Sprintf("tree has more than %d files", limits.MaxFiles)}
 	}
 
-	var totalBytes uint64
-	for _, entry := range entries {
+	perms := make([]fs.FileMode, len(entries))
+	for i, entry := range entries {
 		if _, pathErr := validateTreePath([]byte(entry.Path)); pathErr != nil {
 			return pathErr
 		}
-		var perm fs.FileMode
 		switch entry.Mode {
 		case "100644":
-			perm = 0o644
+			perms[i] = 0o644
 		case "100755":
-			perm = 0o755
+			perms[i] = 0o755
 		case "120000":
 			return &UnsafeTreeError{Reason: fmt.Sprintf("symlinks are not allowed in extracted working tree: %s", entry.Path)}
 		default:
 			return &UnsafeTreeError{Reason: fmt.Sprintf("disallowed entry mode %s at %s", entry.Mode, entry.Path)}
 		}
+	}
 
+	if mkErr := os.MkdirAll(destDir, 0o750); mkErr != nil {
+		return mkErr
+	}
+	root, err := safefs.OpenRootNoSymlinkAncestors(destDir)
+	if err != nil {
+		return err
+	}
+	defer closeIgnored(root)
+
+	var totalBytes uint64
+	for i, entry := range entries {
 		remaining := limits.MaxBytes - totalBytes
 		data, readErr := readerRepo.ReadBlob(entry.OID, remaining)
 		if readErr != nil {
@@ -222,7 +225,7 @@ func (r *Repo) ExtractTree(tree, destDir string, limits TreeLimits) error {
 				return mkErr
 			}
 		}
-		if writeErr := root.WriteAtomic(entry.Path, data, perm); writeErr != nil {
+		if writeErr := root.WriteAtomic(entry.Path, data, perms[i]); writeErr != nil {
 			return writeErr
 		}
 	}
@@ -562,6 +565,9 @@ func Recover(dir string, keep func([]LocalChange) error) []Recovered {
 			}
 			if rmErr := os.RemoveAll(dir); rmErr != nil {
 				_ = rmErr
+			}
+			if wErr := setWritable(aside, true); wErr != nil {
+				_ = wErr
 			}
 			if renErr := os.Rename(aside, dir); renErr != nil {
 				done = append(done, RecoveredFailed{Path: aside, Reason: renErr.Error()})

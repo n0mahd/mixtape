@@ -149,44 +149,12 @@ func (r *Repo) runInput(args []string, input []byte, timeout time.Duration) (cmd
 
 	cmd := r.buildCommand(ctx, args, true)
 	var stdout, stderr bytes.Buffer
+	cmd.Stdin = bytes.NewReader(input)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return cmdOutput{}, err
-	}
-	if startErr := cmd.Start(); startErr != nil {
-		closeIgnored(stdin)
-		return cmdOutput{}, startErr
-	}
-
-	feedDone := make(chan error, 1)
-	go func() {
-		_, writeErr := stdin.Write(input)
-		closeErr := stdin.Close()
-		if writeErr != nil && !isBrokenPipe(writeErr) {
-			feedDone <- writeErr
-			return
-		}
-		if closeErr != nil && !isBrokenPipe(closeErr) {
-			feedDone <- closeErr
-			return
-		}
-		feedDone <- nil
-	}()
-
-	waitErr := cmd.Wait()
-	feedErr := <-feedDone
-
-	out, err := finishCmd(ctx, args, stdout.Bytes(), stderr.Bytes(), waitErr)
-	if err != nil {
-		return out, err
-	}
-	if out.success && feedErr != nil {
-		return out, feedErr
-	}
-	return out, nil
+	err := cmd.Run()
+	return finishCmd(ctx, args, stdout.Bytes(), stderr.Bytes(), err)
 }
 
 func finishCmd(ctx context.Context, args []string, stdout, stderr []byte, runErr error) (cmdOutput, error) {

@@ -77,6 +77,24 @@ func TestInitStarterAndRefusesNonEmptyDir(t *testing.T) {
 	}
 }
 
+func TestInitStarterRefusesSymlinkedAncestor(t *testing.T) {
+	tmp := t.TempDir()
+	realDir := filepath.Join(tmp, "real")
+	if err := os.Mkdir(realDir, 0o750); err != nil {
+		t.Fatalf("mkdir real: %v", err)
+	}
+	linkDir := filepath.Join(tmp, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("symlink link: %v", err)
+	}
+	if _, err := git.InitStarter(filepath.Join(linkDir, "sub")); !errors.Is(err, safefs.ErrSymlink) {
+		t.Fatalf("InitStarter through symlinked ancestor = %v, want safefs.ErrSymlink", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(realDir, "sub")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("InitStarter created directory through symlink target: statErr = %v", statErr)
+	}
+}
+
 func TestAppliedTreeAndCorruptPackRejectionAndDropPack(t *testing.T) {
 	tmp := t.TempDir()
 	registerUnsealCleanup(t, tmp)
@@ -202,6 +220,9 @@ func TestExtractTreeSafeWorkingTreeExtractionAndRefusals(t *testing.T) {
 	symDest := filepath.Join(t.TempDir(), "sym-out")
 	if extErr := symRepo.ExtractTree(symTree, symDest, git.DefaultTreeLimits); !errors.Is(extErr, git.ErrUnsafeTree) {
 		t.Fatalf("ExtractTree with symlink = %v, want ErrUnsafeTree", extErr)
+	}
+	if _, statErr := os.Lstat(symDest); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("ExtractTree created destination despite symlink refusal: statErr = %v", statErr)
 	}
 
 	// 3. Refuses symlinked destination ancestor via internal/safefs.
