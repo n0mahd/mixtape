@@ -99,6 +99,47 @@ void mixtape_eval_js(const char *jsUTF8) {
     });
 }
 
+void mixtape_navigate(const char *urlUTF8) {
+    if (urlUTF8 == NULL) return;
+    NSString *urlStr = [NSString stringWithUTF8String:urlUTF8];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_host != nil && g_host.webView != nil) {
+            NSURL *url = [NSURL URLWithString:urlStr];
+            if (url != nil) {
+                [g_host.webView loadRequest:[NSURLRequest requestWithURL:url]];
+            }
+        }
+        if (g_host != nil && g_host.window != nil) {
+            [g_host.window deminiaturize:nil];
+            [g_host.window makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+    });
+}
+
+void mixtape_focus(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_host != nil && g_host.window != nil) {
+            [g_host.window deminiaturize:nil];
+            [g_host.window makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+    });
+}
+
+void mixtape_reload(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_host != nil && g_host.webView != nil) {
+            [g_host.webView reload];
+        }
+        if (g_host != nil && g_host.window != nil) {
+            [g_host.window deminiaturize:nil];
+            [g_host.window makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+    });
+}
+
 void mixtape_close_window(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_host != nil && g_host.window != nil) {
@@ -116,6 +157,8 @@ int mixtape_run_cocoa(const char *titleUTF8,
                       int height,
                       int minWidth,
                       int minHeight,
+                      int nonResizable,
+                      int alwaysOnTop,
                       double bgR,
                       double bgG,
                       double bgB) {
@@ -129,8 +172,10 @@ int mixtape_run_cocoa(const char *titleUTF8,
         NSRect frame = NSMakeRect(0, 0, width, height);
         NSWindowStyleMask style = NSWindowStyleMaskTitled |
                                   NSWindowStyleMaskClosable |
-                                  NSWindowStyleMaskMiniaturizable |
-                                  NSWindowStyleMaskResizable;
+                                  NSWindowStyleMaskMiniaturizable;
+        if (!nonResizable) {
+            style |= NSWindowStyleMaskResizable;
+        }
         NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
                                                     styleMask:style
                                                       backing:NSBackingStoreBuffered
@@ -138,6 +183,9 @@ int mixtape_run_cocoa(const char *titleUTF8,
         win.title = [NSString stringWithUTF8String:titleUTF8];
         win.minSize = NSMakeSize(minWidth, minHeight);
         win.backgroundColor = [NSColor colorWithSRGBRed:bgR green:bgG blue:bgB alpha:1.0];
+        if (alwaysOnTop) {
+            win.level = NSFloatingWindowLevel;
+        }
         [win center];
 
         WKWebViewConfiguration *wvCfg = [[WKWebViewConfiguration alloc] init];

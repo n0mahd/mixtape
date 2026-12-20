@@ -9,6 +9,9 @@ package webview
 #include <stdlib.h>
 
 extern void mixtape_eval_js(const char *jsUTF8);
+extern void mixtape_navigate(const char *urlUTF8);
+extern void mixtape_focus(void);
+extern void mixtape_reload(void);
 extern void mixtape_close_window(void);
 extern int  mixtape_run_cocoa(const char *titleUTF8,
                               const char *initialURLUTF8,
@@ -18,6 +21,8 @@ extern int  mixtape_run_cocoa(const char *titleUTF8,
                               int height,
                               int minWidth,
                               int minHeight,
+                              int nonResizable,
+                              int alwaysOnTop,
                               double bgR,
                               double bgG,
                               double bgB);
@@ -25,9 +30,7 @@ extern int  mixtape_run_cocoa(const char *titleUTF8,
 import "C"
 
 import (
-	"net/url"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -58,29 +61,7 @@ func goWebViewDecideNavigation(rawURI *C.char, isNewWindow C.int) C.int {
 	activeMu.RLock()
 	cfg := activeCfg
 	activeMu.RUnlock()
-	if cfg == nil {
-		return 0
-	}
-	u, err := url.Parse(uriStr)
-	if err != nil {
-		return 0
-	}
-	if isNewWindow != 0 {
-		if policy.IsThisMachine(u, cfg.HubOrigin) {
-			return 2
-		}
-		if cfg.OnOpenExternal != nil {
-			go cfg.OnOpenExternal(uriStr)
-		}
-		return 0
-	}
-	if policy.OnHub(u, cfg.HubOrigin) || strings.EqualFold(u.Scheme, "about") {
-		return 1
-	}
-	if cfg.OnOpenExternal != nil {
-		go cfg.OnOpenExternal(uriStr)
-	}
-	return 0
+	return C.int(decideNavigation(cfg, uriStr, isNewWindow != 0))
 }
 
 //export goWebViewLoadFinished
@@ -98,6 +79,28 @@ func evalJS(js string) {
 	cJS := C.CString(js)
 	defer C.free(unsafe.Pointer(cJS))
 	C.mixtape_eval_js(cJS)
+}
+
+// Eval evaluates js asynchronously on the main Cocoa thread inside the active WKWebView.
+func Eval(js string) {
+	evalJS(js)
+}
+
+// Navigate loads rawURL in-place and focuses the active NSWindow.
+func Navigate(rawURL string) {
+	cURL := C.CString(rawURL)
+	defer C.free(unsafe.Pointer(cURL))
+	C.mixtape_navigate(cURL)
+}
+
+// Focus raises and activates the active NSWindow.
+func Focus() {
+	C.mixtape_focus()
+}
+
+// Reload reloads the active WKWebView and focuses the window.
+func Reload() {
+	C.mixtape_reload()
 }
 
 // Close requests a clean window close from any goroutine.
@@ -163,10 +166,20 @@ func Run(cfg Config) error {
 	defer C.free(unsafe.Pointer(cUA))
 	defer C.free(unsafe.Pointer(cScript))
 
+	nonRes := 0
+	if cfg.NonResizable {
+		nonRes = 1
+	}
+	topMost := 0
+	if cfg.AlwaysOnTop {
+		topMost = 1
+	}
+
 	C.mixtape_run_cocoa(
 		cTitle, cURL, cUA, cScript,
 		C.int(cfg.Width), C.int(cfg.Height),
 		C.int(cfg.MinWidth), C.int(cfg.MinHeight),
+		C.int(nonRes), C.int(topMost),
 		C.double(bgR), C.double(bgG), C.double(bgB),
 	)
 	return nil

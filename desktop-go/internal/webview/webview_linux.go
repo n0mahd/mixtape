@@ -122,6 +122,55 @@ static void mixtape_eval_js(const char *js) {
     g_idle_add(idle_eval_js, copy);
 }
 
+static gboolean idle_navigate(gpointer data) {
+    char *url = (char *)data;
+    if (g_webview != NULL && url != NULL) {
+        webkit_web_view_load_uri(g_webview, url);
+    }
+    if (g_window != NULL) {
+        gtk_window_deiconify(GTK_WINDOW(g_window));
+        gtk_window_present(GTK_WINDOW(g_window));
+    }
+    free(url);
+    return G_SOURCE_REMOVE;
+}
+
+static void mixtape_navigate(const char *url) {
+    if (url == NULL) return;
+    char *copy = strdup(url);
+    if (copy == NULL) return;
+    g_idle_add(idle_navigate, copy);
+}
+
+static gboolean idle_focus(gpointer data) {
+    (void)data;
+    if (g_window != NULL) {
+        gtk_window_deiconify(GTK_WINDOW(g_window));
+        gtk_window_present(GTK_WINDOW(g_window));
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void mixtape_focus(void) {
+    g_idle_add(idle_focus, NULL);
+}
+
+static gboolean idle_reload(gpointer data) {
+    (void)data;
+    if (g_webview != NULL) {
+        webkit_web_view_reload(g_webview);
+    }
+    if (g_window != NULL) {
+        gtk_window_deiconify(GTK_WINDOW(g_window));
+        gtk_window_present(GTK_WINDOW(g_window));
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void mixtape_reload(void) {
+    g_idle_add(idle_reload, NULL);
+}
+
 static gboolean idle_close_window(gpointer data) {
     (void)data;
     if (g_window != NULL) {
@@ -147,6 +196,8 @@ static int mixtape_run_gtk(const char *wm_class,
                            int height,
                            int min_width,
                            int min_height,
+                           int non_resizable,
+                           int always_on_top,
                            double bg_r,
                            double bg_g,
                            double bg_b,
@@ -162,6 +213,13 @@ static int mixtape_run_gtk(const char *wm_class,
     GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(win), title);
     gtk_window_set_default_size(GTK_WINDOW(win), width, height);
+    if (non_resizable) {
+        gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
+    }
+    if (always_on_top) {
+        gtk_window_set_keep_above(GTK_WINDOW(win), TRUE);
+        gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
+    }
 
     GdkGeometry geom;
     memset(&geom, 0, sizeof(geom));
@@ -231,9 +289,7 @@ import "C"
 
 import (
 	"errors"
-	"net/url"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -260,36 +316,10 @@ func goWebViewOnIPC(msgJSON *C.char, nativeURI *C.char) {
 //export goWebViewDecideNavigation
 func goWebViewDecideNavigation(rawURI *C.char, isNewWindow C.int) C.int {
 	uriStr := C.GoString(rawURI)
-
 	activeMu.RLock()
 	cfg := activeCfg
 	activeMu.RUnlock()
-	if cfg == nil {
-		return 0
-	}
-
-	u, err := url.Parse(uriStr)
-	if err != nil {
-		return 0
-	}
-
-	if isNewWindow != 0 {
-		if policy.IsThisMachine(u, cfg.HubOrigin) {
-			return 2
-		}
-		if cfg.OnOpenExternal != nil {
-			go cfg.OnOpenExternal(uriStr)
-		}
-		return 0
-	}
-
-	if policy.OnHub(u, cfg.HubOrigin) || strings.EqualFold(u.Scheme, "about") {
-		return 1
-	}
-	if cfg.OnOpenExternal != nil {
-		go cfg.OnOpenExternal(uriStr)
-	}
-	return 0
+	return C.int(decideNavigation(cfg, uriStr, isNewWindow != 0))
 }
 
 //export goWebViewLoadFinished
@@ -307,6 +337,28 @@ func evalJS(js string) {
 	cJS := C.CString(js)
 	defer C.free(unsafe.Pointer(cJS))
 	C.mixtape_eval_js(cJS)
+}
+
+// Eval evaluates js asynchronously on the main GTK thread inside the active WebView.
+func Eval(js string) {
+	evalJS(js)
+}
+
+// Navigate loads rawURL in-place and focuses the active WebView window.
+func Navigate(rawURL string) {
+	cURL := C.CString(rawURL)
+	defer C.free(unsafe.Pointer(cURL))
+	C.mixtape_navigate(cURL)
+}
+
+// Focus raises and focuses the active WebView window.
+func Focus() {
+	C.mixtape_focus()
+}
+
+// Reload reloads the active WebView document and focuses the window.
+func Reload() {
+	C.mixtape_reload()
 }
 
 // Close requests a clean window close from any goroutine.
@@ -378,10 +430,20 @@ func Run(cfg Config) error {
 	defer C.free(unsafe.Pointer(cScript))
 	defer C.free(unsafe.Pointer(cCSS))
 
+	nonRes := 0
+	if cfg.NonResizable {
+		nonRes = 1
+	}
+	topMost := 0
+	if cfg.AlwaysOnTop {
+		topMost = 1
+	}
+
 	rc := C.mixtape_run_gtk(
 		cWM, cTitle, cURL, cUA, cScript,
 		C.int(cfg.Width), C.int(cfg.Height),
 		C.int(cfg.MinWidth), C.int(cfg.MinHeight),
+		C.int(nonRes), C.int(topMost),
 		C.double(bgR), C.double(bgG), C.double(bgB),
 		cCSS,
 	)

@@ -20,6 +20,18 @@ const (
 	menuIface     = "com.canonical.dbusmenu"
 	watcherDest   = "org.kde.StatusNotifierWatcher"
 	watcherPath   = dbus.ObjectPath("/StatusNotifierWatcher")
+
+	menuIDStatus  int32 = 1
+	menuIDSep1    int32 = 2
+	menuIDOpen    int32 = 3
+	menuIDHome    int32 = 4
+	menuIDReload  int32 = 5
+	menuIDMachine int32 = 6
+	menuIDHub     int32 = 7
+	menuIDSync    int32 = 8
+	menuIDUpdates int32 = 9
+	menuIDSep2    int32 = 10
+	menuIDQuit    int32 = 11
 )
 
 type sniPixmap struct {
@@ -42,14 +54,53 @@ type menuLayoutItem struct {
 }
 
 type linuxTray struct {
-	conn   *dbus.Conn
-	active bool
-	mu     sync.Mutex
-	closed bool
+	conn    *dbus.Conn
+	active  bool
+	props   *prop.Properties
+	menu    *dbusMenuService
+	pixmaps []sniPixmap
+	mu      sync.Mutex
+	closed  bool
 }
 
 func (t *linuxTray) Active() bool {
 	return t.active
+}
+
+func (t *linuxTray) Update(state MenuState) {
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
+	conn := t.conn
+	props := t.props
+	menu := t.menu
+	pixmaps := t.pixmaps
+	t.mu.Unlock()
+
+	if menu == nil {
+		return
+	}
+	rev := menu.setState(state)
+	if conn == nil {
+		return
+	}
+	if props != nil {
+		tip := state.Tooltip
+		if tip == "" {
+			tip = "Mixtape"
+		}
+		props.SetMust(sniIface, "ToolTip", sniToolTip{
+			IconName:    "",
+			IconPixmap:  pixmaps,
+			Title:       "Mixtape",
+			Description: tip,
+		})
+	}
+	if err := conn.Emit(menuObjPath, menuIface+".LayoutUpdated", rev, int32(0)); err != nil {
+		_ = err
+	}
 }
 
 func (t *linuxTray) Close() error {
@@ -93,47 +144,83 @@ func (s *sniService) Scroll(_ int32, _ string) *dbus.Error {
 
 type dbusMenuService struct {
 	cb Callbacks
+
+	mu       sync.RWMutex
+	state    MenuState
+	revision uint32
 }
 
-func (m *dbusMenuService) buildMenuRoot() menuLayoutItem {
-	item := func(id int32, label string) dbus.Variant {
+func (m *dbusMenuService) setState(st MenuState) uint32 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if st.StatusText == "" {
+		st.StatusText = "Mixtape"
+	}
+	if st.SyncLabel == "" {
+		st.SyncLabel = "Sync now"
+	}
+	if st.UpdatesLabel == "" {
+		st.UpdatesLabel = "Check for updates…"
+	}
+	m.state = st
+	m.revision++
+	return m.revision
+}
+
+func (m *dbusMenuService) buildMenuRoot() (uint32, menuLayoutItem) {
+	m.mu.RLock()
+	st := m.state
+	rev := m.revision
+	m.mu.RUnlock()
+
+	item := func(id int32, label string, enabled bool) dbus.Variant {
 		return dbus.MakeVariant(menuLayoutItem{
 			ID: id,
 			Props: map[string]dbus.Variant{
 				"label":   dbus.MakeVariant(label),
-				"enabled": dbus.MakeVariant(true),
+				"enabled": dbus.MakeVariant(enabled),
 				"visible": dbus.MakeVariant(true),
 			},
 			Children: []dbus.Variant{},
 		})
 	}
-	sep := dbus.MakeVariant(menuLayoutItem{
-		ID: 3,
-		Props: map[string]dbus.Variant{
-			"type":    dbus.MakeVariant("separator"),
-			"visible": dbus.MakeVariant(true),
-		},
-		Children: []dbus.Variant{},
-	})
-	return menuLayoutItem{
+	sep := func(id int32) dbus.Variant {
+		return dbus.MakeVariant(menuLayoutItem{
+			ID: id,
+			Props: map[string]dbus.Variant{
+				"type":    dbus.MakeVariant("separator"),
+				"visible": dbus.MakeVariant(true),
+			},
+			Children: []dbus.Variant{},
+		})
+	}
+	return rev, menuLayoutItem{
 		ID: 0,
 		Props: map[string]dbus.Variant{
 			"children-display": dbus.MakeVariant("submenu"),
 		},
 		Children: []dbus.Variant{
-			item(1, "Open Mixtape"),
-			item(2, "This machine"),
-			sep,
-			item(4, "Quit"),
+			item(menuIDStatus, st.StatusText, false),
+			sep(menuIDSep1),
+			item(menuIDOpen, "Open Mixtape", true),
+			item(menuIDHome, "Home", st.HomeEnabled),
+			item(menuIDReload, "Reload", st.ReloadEnabled),
+			item(menuIDMachine, "This machine", true),
+			item(menuIDHub, "Open Mixtape in browser", st.HubBrowserEnabled),
+			item(menuIDSync, st.SyncLabel, st.SyncEnabled),
+			item(menuIDUpdates, st.UpdatesLabel, true),
+			sep(menuIDSep2),
+			item(menuIDQuit, "Quit Mixtape", true),
 		},
 	}
 }
 
 func (m *dbusMenuService) GetLayout(parentID int32, _ int32, _ []string) (uint32, menuLayoutItem, *dbus.Error) {
+	rev, root := m.buildMenuRoot()
 	if parentID != 0 {
-		return 1, menuLayoutItem{ID: parentID, Props: map[string]dbus.Variant{}, Children: []dbus.Variant{}}, nil
+		return rev, menuLayoutItem{ID: parentID, Props: map[string]dbus.Variant{}, Children: []dbus.Variant{}}, nil
 	}
-	return 1, m.buildMenuRoot(), nil
+	return rev, root, nil
 }
 
 func (m *dbusMenuService) GetGroupProperties(_ []int32, _ []string) ([]struct {
@@ -152,15 +239,35 @@ func (m *dbusMenuService) Event(id int32, eventID string, _ dbus.Variant, _ uint
 		return nil
 	}
 	switch id {
-	case 1:
+	case menuIDOpen:
 		if m.cb.OnOpen != nil {
 			go m.cb.OnOpen()
 		}
-	case 2:
+	case menuIDHome:
+		if m.cb.OnHome != nil {
+			go m.cb.OnHome()
+		}
+	case menuIDReload:
+		if m.cb.OnReload != nil {
+			go m.cb.OnReload()
+		}
+	case menuIDMachine:
 		if m.cb.OnThisMachine != nil {
 			go m.cb.OnThisMachine()
 		}
-	case 4:
+	case menuIDHub:
+		if m.cb.OnOpenInBrowser != nil {
+			go m.cb.OnOpenInBrowser()
+		}
+	case menuIDSync:
+		if m.cb.OnSync != nil {
+			go m.cb.OnSync()
+		}
+	case menuIDUpdates:
+		if m.cb.OnUpdates != nil {
+			go m.cb.OnUpdates()
+		}
+	case menuIDQuit:
 		if m.cb.OnQuit != nil {
 			go m.cb.OnQuit()
 		}
@@ -178,44 +285,40 @@ func closeBusQuiet(conn *dbus.Conn) {
 	}
 }
 
-// Start connects to the Linux session D-Bus and exports a pure-Go StatusNotifierItem + DBusMenu.
-// When no session D-Bus is available (e.g. headless environments), returns an inactive Handle with nil error.
+// Start connects to the Linux session D-Bus and exports the pure-Go 9-item
+// StatusNotifierItem + DBusMenu. Returns an inactive Handle with nil error when headless.
 func Start(cb Callbacks) (Handle, error) {
+	menu := &dbusMenuService{
+		cb:       cb,
+		state:    DefaultMenuState(),
+		revision: 1,
+	}
 	if os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" {
-		return &linuxTray{active: false}, nil
+		return &linuxTray{active: false, menu: menu}, nil
 	}
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
-		return &linuxTray{active: false}, fmt.Errorf("connect session bus: %w", err)
+		return &linuxTray{active: false, menu: menu}, fmt.Errorf("connect session bus: %w", err)
 	}
 
 	busName := fmt.Sprintf("org.kde.StatusNotifierItem-%d-1", os.Getpid())
 	reply, err := conn.RequestName(busName, dbus.NameFlagDoNotQueue)
 	if err != nil {
-		if closeErr := conn.Close(); closeErr != nil {
-			_ = closeErr
-		}
-		return &linuxTray{active: false}, fmt.Errorf("request SNI bus name: %w", err)
+		closeBusQuiet(conn)
+		return &linuxTray{active: false, menu: menu}, fmt.Errorf("request SNI bus name: %w", err)
 	}
 	if reply != dbus.RequestNameReplyPrimaryOwner {
-		if closeErr := conn.Close(); closeErr != nil {
-			_ = closeErr
-		}
-		return &linuxTray{active: false}, nil
+		closeBusQuiet(conn)
+		return &linuxTray{active: false, menu: menu}, nil
 	}
 
 	sni := &sniService{cb: cb}
-	menu := &dbusMenuService{cb: cb}
 	if exportErr := conn.Export(sni, sniObjectPath, sniIface); exportErr != nil {
-		if closeErr := conn.Close(); closeErr != nil {
-			_ = closeErr
-		}
+		closeBusQuiet(conn)
 		return nil, fmt.Errorf("export SNI: %w", exportErr)
 	}
 	if exportErr := conn.Export(menu, menuObjPath, menuIface); exportErr != nil {
-		if closeErr := conn.Close(); closeErr != nil {
-			_ = closeErr
-		}
+		closeBusQuiet(conn)
 		return nil, fmt.Errorf("export DBusMenu: %w", exportErr)
 	}
 
@@ -236,7 +339,7 @@ func Start(cb Callbacks) (Handle, error) {
 					IconName:    "",
 					IconPixmap:  pixmaps,
 					Title:       "Mixtape",
-					Description: "Mixtape Desktop",
+					Description: "Mixtape",
 				},
 				Writable: false,
 				Emit:     prop.EmitTrue,
@@ -296,13 +399,15 @@ func Start(cb Callbacks) (Handle, error) {
 		return nil, fmt.Errorf("export DBusMenu introspect: %w", err)
 	}
 
-	// Best-effort registration with org.kde.StatusNotifierWatcher (Waybar, KDE, GNOME AppIndicator).
 	watcher := conn.Object(watcherDest, watcherPath)
 	call := watcher.Call(watcherDest+".RegisterStatusNotifierItem", 0, string(sniObjectPath))
 	registered := call.Err == nil
 	return &linuxTray{
-		conn:   conn,
-		active: registered,
+		conn:    conn,
+		active:  registered,
+		props:   props,
+		menu:    menu,
+		pixmaps: pixmaps,
 	}, nil
 }
 
