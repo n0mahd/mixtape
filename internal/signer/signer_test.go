@@ -1174,3 +1174,14 @@ func TestSecretRedactionValueReceiversAndZeroing(t *testing.T) {
 		t.Fatal("LegacyKeypair seed not zeroed")
 	}
 }
+
+func TestCorruptDelegationRevokedFailsClosed(t *testing.T) {
+	tmp := t.TempDir()
+	revPath := filepath.Join(tmp, DelegationRevokedFile)
+	if err := os.WriteFile(revPath, []byte("{corrupt-json"), 0o600); err != nil {
+		t.Fatalf("write corrupt %s: %v", DelegationRevokedFile, err)
+	}
+	if _, err := OpenDelegationStore(tmp); !errors.Is(err, ErrStore) {
+		t.Fatalf("OpenDelegationStore with corrupt %s err = %v, want ErrStore", DelegationRevokedFile, err)
+	}
+}

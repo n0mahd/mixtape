@@ -929,15 +929,11 @@ func loadRevokedFromRoot(root *safefs.Root) (storedRevocationJSON, error) {
 		}
 		return storedRevocationJSON{}, fmt.Errorf("%w: %w", ErrStore, err)
 	}
-	return parseRevokedBestEffort(raw), nil
-}
-
-func parseRevokedBestEffort(raw []byte) storedRevocationJSON {
 	var sr storedRevocationJSON
-	if err := json.Unmarshal(raw, &sr); err != nil {
-		return storedRevocationJSON{}
+	if unmarshalErr := json.Unmarshal(raw, &sr); unmarshalErr != nil {
+		return storedRevocationJSON{}, fmt.Errorf("%w: invalid %s: %w", ErrStore, DelegationRevokedFile, unmarshalErr)
 	}
-	return sr
+	return sr, nil
 }
 
 func loadDelegationFromRoot(root *safefs.Root, now uint64, revokedBefore *uint64) (*activeDelegation, error) {

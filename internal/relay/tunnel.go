@@ -948,6 +948,7 @@ func proxyLocalRequest(
 	if useNoBody {
 		reqBody = http.NoBody
 	} else {
+		pipeCtx, pipeCancel := context.WithCancel(ctx)
 		pr, pw := io.Pipe()
 		pipeDone := make(chan struct{})
 		go func() {
@@ -959,8 +960,8 @@ func proxyLocalRequest(
 			}()
 			for {
 				select {
-				case <-ctx.Done():
-					_ = pw.CloseWithError(ctx.Err())
+				case <-pipeCtx.Done():
+					_ = pw.CloseWithError(pipeCtx.Err())
 					return
 				case chunk, open := <-st.bodyCh:
 					if !open {
@@ -975,6 +976,7 @@ func proxyLocalRequest(
 			}
 		}()
 		defer func() {
+			pipeCancel()
 			if closeErr := pr.Close(); closeErr != nil {
 				_ = closeErr
 			}

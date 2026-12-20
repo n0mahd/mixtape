@@ -890,6 +890,21 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := tunnel.allocStreamID()
+	headFrame := TunnelFrame{
+		Tag: TagReqHead,
+		ID:  id,
+		ReqHead: &ReqHead{
+			Method:  r.Method,
+			URI:     uri,
+			Headers: headers,
+		},
+	}
+	headPayload, encErr := headFrame.Encode()
+	if encErr != nil {
+		http.Error(w, "request headers too large", http.StatusBadRequest)
+		return
+	}
+
 	sink := newStreamSink()
 	tunnel.insertStream(id, sink)
 
@@ -902,20 +917,7 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	headFrame := TunnelFrame{
-		Tag: TagReqHead,
-		ID:  id,
-		ReqHead: &ReqHead{
-			Method:  r.Method,
-			URI:     uri,
-			Headers: headers,
-		},
-	}
-	if _, encErr := headFrame.Encode(); encErr != nil {
-		http.Error(w, "request headers too large", http.StatusBadRequest)
-		return
-	}
-	if !tunnel.outbox.SendFrame(r.Context(), headFrame) {
+	if !tunnel.outbox.Send(r.Context(), WSOutbound{Kind: WSEventBinary, Payload: headPayload}) {
 		http.Error(w, "hub tunnel closed", http.StatusBadGateway)
 		return
 	}
@@ -948,7 +950,7 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	statusCode := int(resHead.Status)
-	if statusCode < 100 || statusCode > 599 {
+	if statusCode < 200 || statusCode > 599 {
 		statusCode = http.StatusBadGateway
 	}
 	for _, h := range FilterResponseHeaders(resHead.Headers) {

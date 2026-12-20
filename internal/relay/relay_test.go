@@ -1103,3 +1103,147 @@ func TestRelaySecretRedactionValueReceiversAndZeroing(t *testing.T) {
 		t.Fatal("PreparedTunnel.Close did not zero TunnelToken backing bytes")
 	}
 }
+
+func TestProxyLocalRequestEarlyExitWithoutReqEnd(t *testing.T) {
+	runtime.GC()
+	time.Sleep(30 * time.Millisecond)
+	baseGoroutines := runtime.NumGoroutine()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/auth-check", func(w http.ResponseWriter, _ *http.Request) {
+		// Return 401 immediately without reading r.Body.
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	var lc net.ListenConfig
+	backendLn, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen backend: %v", err)
+	}
+	backendSrv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	backendDone := make(chan struct{})
+	go func() {
+		defer close(backendDone)
+		if sErr := backendSrv.Serve(backendLn); sErr != nil && !errors.Is(sErr, http.ErrServerClosed) {
+			t.Errorf("backend Serve: %v", sErr)
+		}
+	}()
+
+	c1, c2 := net.Pipe()
+	outbox := StartWSOutbox(NewWSWriter(c1, true), c1, WSOutboxCap)
+	wsReader := NewWSReader(c2, false)
+
+	sessCtx, sessCancel := context.WithCancel(context.Background())
+	normLocal := backendLn.Addr().String()
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(dCtx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(dCtx, "tcp", normLocal)
+		},
+		DisableKeepAlives:     true,
+		ResponseHeaderTimeout: LocalHeaderTimeout,
+	}
+	httpClient := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	var activeMu sync.Mutex
+	active := make(map[uint32]*hubStream)
+	var streamsWG sync.WaitGroup
+	removeActive := func(id uint32) *hubStream {
+		activeMu.Lock()
+		st := active[id]
+		delete(active, id)
+		activeMu.Unlock()
+		return st
+	}
+
+	// Send POST headers with Content-Length > 0 and deliberately omit TagReqEnd.
+	const streamID uint32 = 42
+	handleHubIncomingFrame(
+		sessCtx,
+		TunnelFrame{
+			Tag: TagReqHead,
+			ID:  streamID,
+			ReqHead: &ReqHead{
+				Method:  http.MethodPost,
+				URI:     "/auth-check",
+				Headers: []HeaderPair{{"content-length", "1024"}},
+			},
+		},
+		&activeMu,
+		active,
+		&streamsWG,
+		removeActive,
+		httpClient,
+		normLocal,
+		outbox,
+	)
+
+	// Read frames emitted by proxyLocalRequest: expect TagResHead(401) then TagResEnd.
+	evHead, err := wsReader.NextEvent()
+	if err != nil || evHead.Kind != WSEventBinary {
+		t.Fatalf("read ResHead event = (%+v, %v)", evHead, err)
+	}
+	headFrame, err := DecodeTunnelFrame(evHead.Payload)
+	if err != nil || headFrame.Tag != TagResHead || headFrame.ID != streamID || headFrame.ResHead == nil || headFrame.ResHead.Status != http.StatusUnauthorized {
+		t.Fatalf("ResHead frame = (%+v, %v), want status 401", headFrame, err)
+	}
+
+	evEnd, err := wsReader.NextEvent()
+	if err != nil || evEnd.Kind != WSEventBinary {
+		t.Fatalf("read ResEnd event = (%+v, %v)", evEnd, err)
+	}
+	endFrame, err := DecodeTunnelFrame(evEnd.Payload)
+	if err != nil || endFrame.Tag != TagResEnd || endFrame.ID != streamID {
+		t.Fatalf("ResEnd frame = (%+v, %v), want TagResEnd", endFrame, err)
+	}
+
+	// proxyLocalRequest must exit promptly without waiting for TagReqEnd or sessCancel.
+	waitDone := make(chan struct{})
+	go func() {
+		streamsWG.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		sessCancel()
+		t.Fatal("proxyLocalRequest deadlocked on early 401 before TagReqEnd")
+	}
+
+	activeMu.Lock()
+	remaining := len(active)
+	activeMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("stream slot leaked: active=%d, want 0", remaining)
+	}
+
+	sessCancel()
+	outbox.CloseAndDrain(WriterShutdownGrace, false)
+	closeBestEffort(c1)
+	closeBestEffort(c2)
+	transport.CloseIdleConnections()
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if shutErr := backendSrv.Shutdown(shutCtx); shutErr != nil {
+		_ = shutErr
+	}
+	shutCancel()
+	<-backendDone
+
+	leakDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(leakDeadline) {
+		runtime.GC()
+		if runtime.NumGoroutine() <= baseGoroutines+2 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after > baseGoroutines+2 {
+		t.Fatalf("goroutine leak detected: before=%d after=%d", baseGoroutines, after)
+	}
+}
