@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"filippo.io/age"
@@ -34,7 +36,10 @@ const (
 	legacyFallbackComment = "# legacy fallback retained during post-quantum upgrade\n"
 )
 
-var identityTempSeq atomic.Uint64
+var (
+	identityTempSeq atomic.Uint64
+	lockOpenMu      sync.Mutex
+)
 
 // Keystore manages age-encrypted MCP secrets under <state>/keystore/.
 type Keystore struct {
@@ -147,7 +152,7 @@ func Open(stateDir string) (*Keystore, error) {
 	for _, name := range []string{identityFileName, lockFileName} {
 		info, lstatErr := root.Lstat(name)
 		if lstatErr == nil && info.Mode().IsRegular() {
-			if chmodErr := root.Chmod(name, 0o600); chmodErr != nil {
+			if chmodErr := root.Chmod(name, 0o600); chmodErr != nil && !errors.Is(chmodErr, os.ErrNotExist) {
 				return nil, chmodErr
 			}
 		}
@@ -231,8 +236,32 @@ func (k *Keystore) openRoot() (*safefs.Root, error) {
 	return safefs.OpenRootNoSymlinkAncestors(k.dir)
 }
 
+func (k *Keystore) openLock(root *safefs.Root) (*safefs.FileLock, error) {
+	// Serialize in-process lock-file open/creation and retry transient ENOENT
+	// from Darwin/APFS concurrent openat(O_CREATE|O_NOFOLLOW) on a brand-new
+	// keystore directory. Blocking flock(2) happens outside lockOpenMu.
+	const maxAttempts = 8
+	var lastErr error
+	for attempt := range maxAttempts {
+		lockOpenMu.Lock()
+		lock, err := safefs.OpenFileLockInRoot(root.Raw(), lockFileName)
+		lockOpenMu.Unlock()
+		if err == nil {
+			return lock, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		lastErr = err
+		if attempt+1 < maxAttempts {
+			time.Sleep(time.Duration(attempt+1) * time.Millisecond)
+		}
+	}
+	return nil, lastErr
+}
+
 func (k *Keystore) lockShared(root *safefs.Root) (*safefs.FileLock, error) {
-	lock, err := safefs.OpenFileLockInRoot(root.Raw(), lockFileName)
+	lock, err := k.openLock(root)
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +273,7 @@ func (k *Keystore) lockShared(root *safefs.Root) (*safefs.FileLock, error) {
 }
 
 func (k *Keystore) lockExclusive(root *safefs.Root) (*safefs.FileLock, error) {
-	lock, err := safefs.OpenFileLockInRoot(root.Raw(), lockFileName)
+	lock, err := k.openLock(root)
 	if err != nil {
 		return nil, err
 	}

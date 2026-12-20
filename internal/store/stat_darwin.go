@@ -16,7 +16,7 @@ func extractStatKey(info fs.FileInfo) (StatKey, bool) {
 		return StatKey{}, false
 	}
 	return StatKey{
-		Dev:     uint64(st.Dev),
+		Dev:     uint64(max(st.Dev, 0)),
 		Ino:     st.Ino,
 		Size:    uint64(max(info.Size(), 0)),
 		Mode:    uint32(st.Mode),
