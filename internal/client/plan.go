@@ -652,13 +652,6 @@ func planHooksAndClaudeSettings(home string, present []harness.Layout, desired D
 				}
 				return harness.AntigravityHooks(cur, wanted)
 			}
-		case harness.HarnessGemini:
-			renderFn = func(cur []byte) (harness.Change, error) {
-				if len(cur) == 0 && len(wanted) == 0 {
-					return harness.Unchanged(), nil
-				}
-				return harness.GeminiHookSettings(cur, wanted)
-			}
 		case harness.HarnessCopilot:
 			renderFn = func(cur []byte) (harness.Change, error) {
 				if len(cur) == 0 && len(wanted) == 0 {
@@ -1543,7 +1536,7 @@ func mcpKnownFile(stateDir string, kind harness.Kind) string {
 		return filepath.Join(stateDir, "claude-desktop-mcp.json")
 	case harness.HarnessClaudeCode, harness.HarnessOpenCode, harness.HarnessPi,
 		harness.HarnessAntigravity, harness.HarnessAmp, harness.HarnessMuse,
-		harness.HarnessGrok, harness.HarnessCursor, harness.HarnessGemini,
+		harness.HarnessGrok, harness.HarnessCursor,
 		harness.HarnessCopilot, harness.HarnessKiro, harness.HarnessHerdr:
 		return ""
 	default:

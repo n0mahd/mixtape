@@ -106,7 +106,7 @@ func ParseHookManifest(text string) (catalog.HookManifest, error) {
 		return catalog.HookManifest{}, err
 	}
 	out := catalog.HookManifest{Enabled: true}
-	var hasDesc, hasEvent, hasRun bool
+	var hasDesc, hasEvent, hasRun, onlyRetiredHarnesses bool
 	for _, k := range doc.keys {
 		v := doc.vals[k]
 		switch k {
@@ -159,11 +159,17 @@ func ParseHookManifest(text string) (catalog.HookManifest, error) {
 				if !okS {
 					return catalog.HookManifest{}, errors.New("`harnesses` entries must be strings")
 				}
+				if kernel.IsRetiredHarness(s) {
+					continue
+				}
 				hk, hkErr := kernel.ParseHarnessKind(s)
 				if hkErr != nil {
 					return catalog.HookManifest{}, hkErr
 				}
 				hs = append(hs, hk)
+			}
+			if len(arr) > 0 && len(hs) == 0 {
+				onlyRetiredHarnesses = true
 			}
 			out.Harnesses = hs
 		case "replaces":
@@ -204,6 +210,9 @@ func ParseHookManifest(text string) (catalog.HookManifest, error) {
 	}
 	if !hasRun {
 		return catalog.HookManifest{}, errors.New("missing field `run`")
+	}
+	if onlyRetiredHarnesses {
+		out.Enabled = false
 	}
 	return out, nil
 }

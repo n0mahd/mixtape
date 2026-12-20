@@ -17,7 +17,7 @@ merge, so two branches never claim the same one.
 - Commits use the repo's n0mahd identity. Never commit real names, emails, hostnames
   or secrets: this repo is public (`github.com/n0mahd/mixtape`, MIT).
 - Mixtape never patches a harness (Claude Code, Codex, OpenCode, Pi, Antigravity, Amp, Muse,
-  Grok Build, Cursor, Gemini CLI, Copilot CLI, Kiro, T3). It only writes each harness's own
+  Grok Build, Cursor, Copilot CLI, Kiro, T3). It only writes each harness's own
   config files, and only the entries it manages.
 - Secrets (MCP API keys, tokens) never go in git. They live in the hub's keystore.
 - Major or net-new UI flows: prototype first, matching the approved design direction (a quiet working

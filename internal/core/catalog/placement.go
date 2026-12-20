@@ -78,6 +78,24 @@ func ValidateMachineName(raw string) (string, error) {
 	return trimmed, nil
 }
 
+func parseHarnessSliceSkippingRetired(raw []string) ([]kernel.HarnessKind, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	out := make([]kernel.HarnessKind, 0, len(raw))
+	for _, s := range raw {
+		if kernel.IsRetiredHarness(s) {
+			continue
+		}
+		h, err := kernel.ParseHarnessKind(s)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, nil
+}
+
 // Placement holds one skill/command/subagent's exceptions from default-on behavior.
 type Placement struct {
 	Off          []kernel.HarnessKind `json:"off,omitempty"`
@@ -85,6 +103,31 @@ type Placement struct {
 	AutoUpdate   *bool                `json:"auto-update,omitempty"`
 	MachinesOff  []string             `json:"machines-off,omitempty"`
 	MachinesOn   []string             `json:"machines-on,omitempty"`
+}
+
+// UnmarshalJSON decodes Placement while gracefully ignoring retired harness IDs in Off.
+func (p *Placement) UnmarshalJSON(data []byte) error {
+	type placementAlias Placement
+	var raw struct {
+		*placementAlias
+		Off []string `json:"off,omitempty"`
+	}
+	var out Placement
+	raw.placementAlias = (*placementAlias)(&out)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if len(raw.Off) > 0 {
+		off, err := parseHarnessSliceSkippingRetired(raw.Off)
+		if err != nil {
+			return err
+		}
+		if len(off) > 0 {
+			out.Off = off
+		}
+	}
+	*p = out
+	return nil
 }
 
 // IsDefault returns true when no exception is set.
@@ -306,6 +349,38 @@ type ProjectInstructionRule struct {
 	Bridge []kernel.HarnessKind `json:"bridge,omitempty"`
 }
 
+// UnmarshalJSON decodes ProjectInstructionRule while ignoring retired harness IDs.
+func (r *ProjectInstructionRule) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Off    []string `json:"off,omitempty"`
+		Bridge []string `json:"bridge,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var out ProjectInstructionRule
+	if len(raw.Off) > 0 {
+		off, err := parseHarnessSliceSkippingRetired(raw.Off)
+		if err != nil {
+			return err
+		}
+		if len(off) > 0 {
+			out.Off = off
+		}
+	}
+	if len(raw.Bridge) > 0 {
+		bridge, err := parseHarnessSliceSkippingRetired(raw.Bridge)
+		if err != nil {
+			return err
+		}
+		if len(bridge) > 0 {
+			out.Bridge = bridge
+		}
+	}
+	*r = out
+	return nil
+}
+
 // IsEmpty returns true when neither off nor bridge has entries.
 func (r ProjectInstructionRule) IsEmpty() bool {
 	return len(r.Off) == 0 && len(r.Bridge) == 0
@@ -316,6 +391,31 @@ type InstructionSettings struct {
 	ClaudeReadsAgentsMd *ClaudeAgentsMd                              `json:"claude-reads-agents-md,omitempty"`
 	GlobalOff           []kernel.HarnessKind                         `json:"global-off,omitempty"`
 	Project             map[string]map[string]ProjectInstructionRule `json:"project,omitempty"`
+}
+
+// UnmarshalJSON decodes InstructionSettings while ignoring retired harness IDs in GlobalOff.
+func (s *InstructionSettings) UnmarshalJSON(data []byte) error {
+	type instructionSettingsAlias InstructionSettings
+	var raw struct {
+		*instructionSettingsAlias
+		GlobalOff []string `json:"global-off,omitempty"`
+	}
+	var out InstructionSettings
+	raw.instructionSettingsAlias = (*instructionSettingsAlias)(&out)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if len(raw.GlobalOff) > 0 {
+		off, err := parseHarnessSliceSkippingRetired(raw.GlobalOff)
+		if err != nil {
+			return err
+		}
+		if len(off) > 0 {
+			out.GlobalOff = off
+		}
+	}
+	*s = out
+	return nil
 }
 
 // IsDefault reports whether all instruction settings are at their defaults.
@@ -548,8 +648,6 @@ func BridgeForProjectInstruction(sourceFile string, harness kernel.HarnessKind) 
 		switch harness {
 		case kernel.HarnessCodex, kernel.HarnessAntigravity, kernel.HarnessKiro:
 			return BridgeSymlink{LinkName: "AGENTS.md", Target: sourceFile}, true
-		case kernel.HarnessGemini:
-			return BridgeSymlink{LinkName: "GEMINI.md", Target: sourceFile}, true
 		case kernel.HarnessClaudeCode, kernel.HarnessOpenCode, kernel.HarnessPi,
 			kernel.HarnessAmp, kernel.HarnessMuse, kernel.HarnessGrok,
 			kernel.HarnessCursor, kernel.HarnessCopilot,
@@ -562,8 +660,6 @@ func BridgeForProjectInstruction(sourceFile string, harness kernel.HarnessKind) 
 			kernel.HarnessAntigravity, kernel.HarnessAmp, kernel.HarnessMuse,
 			kernel.HarnessCopilot, kernel.HarnessKiro:
 			return BridgeSymlink{LinkName: "AGENTS.md", Target: sourceFile}, true
-		case kernel.HarnessGemini:
-			return BridgeSymlink{LinkName: "GEMINI.md", Target: sourceFile}, true
 		case kernel.HarnessClaudeCode, kernel.HarnessGrok, kernel.HarnessCursor,
 			kernel.HarnessT3, kernel.HarnessHerdr, kernel.HarnessClaudeDesktop:
 			return nil, false
@@ -572,8 +668,6 @@ func BridgeForProjectInstruction(sourceFile string, harness kernel.HarnessKind) 
 		switch harness {
 		case kernel.HarnessClaudeCode:
 			return BridgeClaudeImport{FileName: "CLAUDE.md", ImportTarget: "AGENTS.md"}, true
-		case kernel.HarnessGemini:
-			return BridgeSymlink{LinkName: "GEMINI.md", Target: "AGENTS.md"}, true
 		case kernel.HarnessCodex, kernel.HarnessOpenCode, kernel.HarnessPi,
 			kernel.HarnessAntigravity, kernel.HarnessAmp, kernel.HarnessMuse,
 			kernel.HarnessGrok, kernel.HarnessCursor, kernel.HarnessCopilot,
@@ -587,7 +681,7 @@ func BridgeForProjectInstruction(sourceFile string, harness kernel.HarnessKind) 
 			return BridgeSymlink{LinkName: "AGENTS.md", Target: "GEMINI.md"}, true
 		case kernel.HarnessClaudeCode:
 			return BridgeClaudeImport{FileName: "CLAUDE.md", ImportTarget: "GEMINI.md"}, true
-		case kernel.HarnessAntigravity, kernel.HarnessGemini, kernel.HarnessCopilot,
+		case kernel.HarnessAntigravity, kernel.HarnessCopilot,
 			kernel.HarnessGrok, kernel.HarnessT3, kernel.HarnessHerdr, kernel.HarnessClaudeDesktop:
 			return nil, false
 		}

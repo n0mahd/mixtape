@@ -414,6 +414,9 @@ func parseMCPHarnessList(arr []tomlValue) ([]kernel.HarnessKind, error) {
 		if !ok {
 			return nil, fmt.Errorf("harnesses entry must be a string")
 		}
+		if kernel.IsRetiredHarness(s) {
+			continue
+		}
 		k, err := kernel.ParseHarnessKind(s)
 		if err != nil {
 			return nil, err

@@ -1,5 +1,5 @@
 // A day with two machines, as the owner lives it (decision 0108). `workstation` (Claude
-// Code, Codex, Pi, OpenCode) and `laptop` (Claude Code, Gemini CLI, Cursor) pair and take
+// Code, Codex, Pi, OpenCode) and `laptop` (Claude Code, Antigravity, Cursor) pair and take
 // the newest update; the only tap is the one Send update the new mxtp build needs.
 // Background sync has been on since the first passkey's check, so the day's work (a
 // skill, the global instructions, a memory note brought in, a skill turned off for one
@@ -72,7 +72,7 @@ test("two machines pair, take the newest update, and both show up to date", asyn
   workstation = machine(world, "workstation");
   installHarnesses(workstation, ["claude", "codex", "pi", "opencode"]);
   laptop = machine(world, "laptop");
-  installHarnesses(laptop, ["claude", "gemini", "cursor"]);
+  installHarnesses(laptop, ["claude", "antigravity", "cursor"]);
   await pairMachine(owner, world, workstation);
   await pairMachine(owner, world, laptop);
 
@@ -98,7 +98,7 @@ test("two machines pair, take the newest update, and both show up to date", asyn
     await expect(clientRow(owner, name).locator(".row-desc.ok")).toHaveText(new RegExp(`^Update ${n}, up to date · seen just now$`));
   }
   await expect(ledgerOf(owner, "workstation").locator(".agent-name")).toHaveText(["Claude", "Codex", "OpenCode", "Pi"]);
-  await expect(ledgerOf(owner, "laptop").locator(".agent-name")).toHaveText(["Claude", "Cursor", "Gemini"]);
+  await expect(ledgerOf(owner, "laptop").locator(".agent-name")).toHaveText(["Claude", "Antigravity", "Cursor"]);
   await noSideScroll(owner);
   await shot(owner, "machines: both up to date");
 });

@@ -513,12 +513,12 @@ func TestHubInstructionsRemoteOutsideRowsAndNoSecretLeak(t *testing.T) {
 				}},
 			},
 			{
-				Kind:         kernel.HarnessGemini,
+				Kind:         kernel.HarnessCopilot,
 				Present:      true,
 				Instructions: "separate",
 				InstructionsOutside: []catalog.OutsideInstructionSummary{{
-					Key:       "instruction:~/.gemini/GEMINI.md",
-					Shown:     "~/.gemini/GEMINI.md",
+					Key:       "instruction:~/.copilot/copilot-instructions.md",
+					Shown:     "~/.copilot/copilot-instructions.md",
 					Lines:     2,
 					Bytes:     48,
 					HasSecret: true,

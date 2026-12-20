@@ -1,6 +1,6 @@
 // Real harnesses see what mxtp wrote. The owner sends the seeded store from the front
 // page, a laptop pairs and runs mxtp, and then each installed harness (Claude Code, Codex,
-// OpenCode, Pi, Amp, Muse, Grok Build, Antigravity, Gemini CLI, Copilot CLI; Cursor and Kiro
+// OpenCode, Pi, Amp, Muse, Grok Build, Antigravity, Copilot CLI; Cursor and Kiro
 // can't be asked offline) is asked offline what it loaded: skills,
 // instructions, hooks and subagents. Then a skill is switched off for some agents, and a
 // project checkout's own skill is looked for inside the checkout. Each probe's raw output

@@ -737,7 +737,7 @@ mxtp skills machines apple-release --reset
 
 By default, every Global skill is available to every installed agent. Exceptions live in `mixtape/placements.toml` inside your knowledge repo and can be toggled live from the hub's Skills page (changes apply immediately and save in the background) or from the CLI:
 
-- **Turn a skill off for specific agents:** Mixtape chooses the smallest set of skill folders that reaches only the wanted agents, and writes per-agent off switches (in Claude Code's `settings.json`, Codex's `config.toml`, OpenCode's `opencode.jsonc`, Pi's `settings.json`, Gemini CLI's `settings.json`, or Copilot CLI's `settings.json`) when a shared folder overlaps.
+- **Turn a skill off for specific agents:** Mixtape chooses the smallest set of skill folders that reaches only the wanted agents, and writes per-agent off switches (in Claude Code's `settings.json`, Codex's `config.toml`, OpenCode's `opencode.jsonc`, Pi's `settings.json`, or Copilot CLI's `settings.json`) when a shared folder overlaps.
 - **Limit a Global skill to specific projects:** restrict a Global skill to named projects (`only_projects`); `mxtp` links it into those checkouts under your `project_roots` and records the link in `.git/info/exclude` so `git status` stays clean.
 - **Move project skills to Global:** open a project skill's drawer (or detail page) and click **Move to Global**, or click **Move to Global** on a project's `From owner/repo` group header to move the entire GitHub group at once after a confirmation preview. Mixtape moves the skill folders into your knowledge repo, removes them from the project repo, and carries their GitHub tracking records from `<project>/skills-lock.json` into your global `.skill-lock.json`.
 
@@ -822,7 +822,6 @@ Your global instructions live at `<knowledge>/AGENTS.md`. On every paired machin
 | **Amp** | Symlinks `~/.config/amp/AGENTS.md` and `~/.config/AGENTS.md` |
 | **Muse** | Symlinks `~/.config/muse/AGENTS.md` |
 | **Grok Build** | Symlinks `~/.grok/AGENTS.md` |
-| **Gemini CLI** | Symlinks `~/.gemini/GEMINI.md` |
 | **Copilot CLI** | Symlinks `~/.copilot/copilot-instructions.md` |
 | **Kiro** | Symlinks `~/.kiro/steering/AGENTS.md` |
 | **Cursor** | No home file (Cursor User Rules live inside its editor settings, not a markdown file). |
@@ -845,7 +844,7 @@ When `projects_dir` is set in `hub.toml`, Mixtape discovers repositories contain
 - Saves refuse if the repository is not on `main` or if the file has uncommitted changes outside Mixtape.
 - Each installed agent on a project instruction file shows an interactive switch (saved under `[instructions.project.<slug>."<file>"]` in `mixtape/placements.toml`):
   - **Native readers** (for example Claude Code on `CLAUDE.md` or Codex on `AGENTS.md`) show ON and locked with an `(i)` explanation.
-  - **Unread agents with a bridge** can be toggled **ON** in one click to have Mixtape maintain a local git-excluded bridge (a relative symlink such as `AGENTS.md → CLAUDE.md` or `GEMINI.md → CLAUDE.md`, or a Claude Code `@AGENTS.md` import file marked with `<!-- mixtape-instruction-bridge -->`, excluded via `# mixtape:instruction-bridges:start`..`end` in `.git/info/exclude`). Toggling OFF removes the bridge cleanly and never touches user-authored or git-tracked files.
+  - **Unread agents with a bridge** can be toggled **ON** in one click to have Mixtape maintain a local git-excluded bridge (a relative symlink such as `AGENTS.md → CLAUDE.md` or `AGENTS.md → CLAUDE.local.md`, or a Claude Code `@AGENTS.md` import file marked with `<!-- mixtape-instruction-bridge -->`, excluded via `# mixtape:instruction-bridges:start`..`end` in `.git/info/exclude`). Toggling OFF removes the bridge cleanly and never touches user-authored or git-tracked files.
   - **Ignoring unread warnings**: clicking **Ignore** (or toggling an agent OFF) records it in `off`, silencing `"Not read by …"` without modifying your repository.
   - Mixtape automatically hides its own local bridge files from the **Instructions** list so bridged repositories never show duplicate rows.
 
@@ -883,7 +882,7 @@ mxtp instructions set my-project --file ./CLAUDE.md --claude
 
 # Toggle per-agent opt-outs or local git-excluded bridges
 mxtp instructions agents global AGENTS.md --off codex
-mxtp instructions agents my-project CLAUDE.md --on codex --off gemini
+mxtp instructions agents my-project CLAUDE.md --on codex --off copilot
 mxtp instructions agents my-project CLAUDE.md --clear codex
 
 # Discover and merge outside agent home instruction files across the hub and paired machines
@@ -978,7 +977,7 @@ Open **Settings → Dreaming** (`/settings#dreaming`, also linked directly from 
   - **By session count** — triggers by local session count (`1`–`500`), counting both top-level and subagent transcripts across Claude Code, Codex, Pi, Antigravity CLI, and Antigravity / T3 using file timestamps only (never reading transcript contents).
   - **Manual only** — disables automatic background runs while keeping your policy saved for manual `mxtp dream run` passes.
 - **Light vs. Deep passes:** Routine runs execute a **Light** pass (last 7–14 days of agent transcripts, pending proposals, and outside notes). Every 30 days by default (`deep_interval_days`, configurable `1`–`365`), Mixtape automatically recommends a **Deep** pass that audits active areas broadly across global (`memory/*.md`), host (`memory/hosts/<host>/*.md`), and project (`memory/projects/<project>/*.md`) tiers.
-- **Machine & agent assignment:** Pick one paired machine and one allowlisted headless CLI agent (`claude-code`, `codex`, `opencode`, `antigravity`, `gemini`, or `pi`). After a normal `mxtp` sync pass succeeds on that machine, `mxtp` checks whether a pass is due and spawns a detached background pass protected by an exclusive lock (`dream.lock`) and a 60-minute failure backoff (`dream-last-attempt`). Summaries are secret-masked and posted to `POST /api/dream/report`. Headless runs fail closed (preserving backoff without advancing the last-dream timestamp) if an agent exits `0` without producing a summary or hits a headless permission denial.
+- **Machine & agent assignment:** Pick one paired machine and one allowlisted headless CLI agent (`claude-code`, `codex`, `opencode`, `antigravity`, or `pi`). After a normal `mxtp` sync pass succeeds on that machine, `mxtp` checks whether a pass is due and spawns a detached background pass protected by an exclusive lock (`dream.lock`) and a 60-minute failure backoff (`dream-last-attempt`). Summaries are secret-masked and posted to `POST /api/dream/report`. Headless runs fail closed (preserving backoff without advancing the last-dream timestamp) if an agent exits `0` without producing a summary or hits a headless permission denial.
 - **Scope-derived headless permissions:** When running `antigravity` (`agy`), `mxtp` computes the session-only `--settings` JSON allowlist dynamically from your active scopes — granting read tools for active areas, direct write tools (`upsert_memory`, `upsert_instruction`, `upsert_skill`) only for areas set to `On`, and `propose_edit` whenever any area is `Suggest` (or `Skills = On` fallback) — while preserving existing `permissions` rules from `~/.gemini/antigravity-cli/settings.json` without modifying it on disk.
 
 ### Built-in `dream` skill (and overriding it)
@@ -1035,20 +1034,20 @@ event = "pre-tool-use"
 description = "Refuse git push --force"
 matcher = "Bash"
 timeout = 10
-harnesses = ["claude-code", "codex", "gemini-cli"]  # optional; omit for all supporting harnesses
+harnesses = ["claude-code", "codex", "antigravity"]  # optional; omit for all supporting harnesses
 machines = ["laptop", "desktop"]                    # optional; restrict to named machines
 enabled = false                                     # optional; defaults to true when omitted (pauses hook without deleting it)
 ```
 
 ### Supported events
 
-| Mixtape event | Tool matcher allowed? | Claude Code / Codex / Muse / Grok Build / Copilot CLI | Antigravity | Gemini CLI |
-|---|---|---|---|---|
-| `session-start` | No | `SessionStart` | `SessionStart` | `SessionStart` |
-| `user-prompt` | No | `UserPromptSubmit` | `PreInvocation` | `BeforeAgent` |
-| `pre-tool-use` | Yes | `PreToolUse` | `PreToolUse` | `BeforeTool` |
-| `post-tool-use` | Yes | `PostToolUse` | `PostToolUse` | `AfterTool` |
-| `stop` | No | `Stop` | `Stop` | `AfterAgent` |
+| Mixtape event | Tool matcher allowed? | Claude Code / Codex / Muse / Grok Build / Copilot CLI | Antigravity |
+|---|---|---|---|
+| `session-start` | No | `SessionStart` | `SessionStart` |
+| `user-prompt` | No | `UserPromptSubmit` | `PreInvocation` |
+| `pre-tool-use` | Yes | `PreToolUse` | `PreToolUse` |
+| `post-tool-use` | Yes | `PostToolUse` | `PostToolUse` |
+| `stop` | No | `Stop` | `Stop` |
 
 OpenCode, Pi, and Amp use TypeScript/JavaScript plugins rather than JSON hook entries, and Cursor and Kiro hooks are not yet written by Mixtape. See [Supported Agents & File Paths](/harnesses/#hook-formats) for details and tool-name mapping notes.
 
@@ -1057,7 +1056,7 @@ OpenCode, Pi, and Amp use TypeScript/JavaScript plugins rather than JSON hook en
 
 ## Editing and pausing hooks
 
-- **In the hub UI:** open **Hooks** to create, edit, import, pause/enable, or delete hooks. On **New hook** (`/hooks/new`), expand **Import from JSON or command** to paste a hook snippet from Claude Code, Codex, Gemini CLI, Copilot CLI, Antigravity (including top-level event keys such as `pre_run_command`), or a raw shell command / `#!` script — Mixtape parses it, runs its secret detector and content scanner, fills every form field for review (with a 1-click **Load into form** picker when a paste contains multiple hooks), and commits only when you click **Create**. Every hook row has an **On / Off** toggle switch to pause a hook without deleting it: pausing sets `enabled = false` in `hook.toml` (omitted when enabled), shows a **Paused** badge on the row, and causes `mxtp` to remove the hook from each harness's config while leaving the hook folder and script intact in git. Every save validates the manifest, checks the carried script for secrets, ensures the script has a shebang (`#!`) and stays under 64 KiB, sets executable permissions (`0755`), and commits in one git commit.
+- **In the hub UI:** open **Hooks** to create, edit, import, pause/enable, or delete hooks. On **New hook** (`/hooks/new`), expand **Import from JSON or command** to paste a hook snippet from Claude Code, Codex, Copilot CLI, Antigravity (including top-level event keys such as `pre_run_command`), or a raw shell command / `#!` script — Mixtape parses it, runs its secret detector and content scanner, fills every form field for review (with a 1-click **Load into form** picker when a paste contains multiple hooks), and commits only when you click **Create**. Every hook row has an **On / Off** toggle switch to pause a hook without deleting it: pausing sets `enabled = false` in `hook.toml` (omitted when enabled), shows a **Paused** badge on the row, and causes `mxtp` to remove the hook from each harness's config while leaving the hook folder and script intact in git. Every save validates the manifest, checks the carried script for secrets, ensures the script has a shebang (`#!`) and stays under 64 KiB, sets executable permissions (`0755`), and commits in one git commit.
 - **Through the built-in MCP server:** agents can call `list_hooks` and `read_hook` (both include `enabled`), can stage a new Global hook or a proposed edit to an existing Global hook via `propose_hook`, and when calling `bring_in` on hub-local outside hooks (`hook:*`) or hook script repairs (`hook-script:*`), Mixtape stages them as non-executable hook proposals for owner passkey review rather than committing live executable hooks directly.
 
 ## Staged hook proposals (`propose_hook`)
@@ -1275,7 +1274,7 @@ Each paired machine gets its own gateway token stored in `~/.local/state/mixtape
 The **MCP** page lists unmanaged servers found in your agents' configs on the hub machine **and** secret-free metadata reported from your paired remote machines under **Outside Mixtape** (with a calm machine badge for remote items):
 
 - **Keyless local & remote servers (`stdio` and `http`/`sse` URLs):** press **Import** to copy the server definition into `mcp.toml` with one click (home paths become `~/…`; remote `stdio` servers default to scoping to that machine), or press **Leave it outside** to dismiss it cleanly.
-- **Hub-local keyed servers (Pi, Antigravity, Codex, Claude Code, OpenCode, Cursor, Gemini CLI, and more):** press **Import** for a passkey-confirmed one-step migration that stores the secret directly in the encrypted hub keystore (never git) and adds the server to `mcp.toml`. For Pi, Antigravity, and Codex, Mixtape removes the old entry and keeps a redacted backup; for read-only configs such as `~/.claude.json` and `opencode.jsonc`, Mixtape leaves the agent's file untouched and shows exact manual cleanup steps.
+- **Hub-local keyed servers (Pi, Antigravity, Codex, Claude Code, OpenCode, Cursor, Copilot CLI, and more):** press **Import** for a passkey-confirmed one-step migration that stores the secret directly in the encrypted hub keystore (never git) and adds the server to `mcp.toml`. For Pi, Antigravity, and Codex, Mixtape removes the old entry and keeps a redacted backup; for read-only configs such as `~/.claude.json` and `opencode.jsonc`, Mixtape leaves the agent's file untouched and shows exact manual cleanup steps.
 - **Remote keyed servers:** raw secrets never leave a paired machine (only key/header names and redacted commands or credential-stripped URLs are reported). Press **Import config & add key** to import the non-secret server definition into Mixtape and land directly on **Secrets** (or a pre-filled server form) to paste the key into the hub keystore.
 - **CLI parity:** run `mxtp mcp import [name | --all] [--machine M] [--without-secrets] [--dry-run] [--json]` from any workstation with a CLI token, or `mxtp mcp propose [name | --all] [--dry-run] [--json]` on a paired machine to publish its secret-free outside MCP list to your hub immediately.
 
@@ -1781,7 +1780,7 @@ When a user asks you to add, edit, toggle, or remove a skill, global instruction
 These paths are managed copies or symlinks maintained by `mxtp`:
 
 - `~/.local/share/mixtape/` (read-only synced copies and built-in skills)
-- `~/.claude/skills/`, `~/.agents/skills/`, `~/.codex/`, `~/.config/opencode/`, `~/.pi/`, `~/.gemini/config/`, `~/.gemini/skills/`, `~/.copilot/`, `~/.grok/`, `~/.cursor/skills/`, `~/.kiro/`
+- `~/.claude/skills/`, `~/.agents/skills/`, `~/.codex/`, `~/.config/opencode/`, `~/.pi/`, `~/.gemini/config/`, `~/.copilot/`, `~/.grok/`, `~/.cursor/skills/`, `~/.kiro/`
 
 Reading those files is fine. Editing them locally will be set aside or overwritten on the next sync pass and will never reach the user's other machines.
 
@@ -2008,7 +2007,7 @@ Turns a skill on or off for one agent (or every agent) in `mixtape/placements.to
 | `name` | `string` | Yes | Skill slug. |
 | `on` | `boolean` | Yes | `true` turns it on, `false` turns it off. |
 | `scope` | `string` | No | `"private"` (default), `"public"`, or a registered project name. |
-| `agent` | `string` | No | Agent ID (e.g. `"claude-code"`, `"codex"`, `"opencode"`, `"pi"`, `"antigravity"`, `"cursor"`, `"gemini-cli"`). Omit for every agent. |
+| `agent` | `string` | No | Agent ID (e.g. `"claude-code"`, `"codex"`, `"open-code"`, `"pi"`, `"antigravity"`, `"cursor"`, `"copilot"`). Omit for every agent. |
 
 ### `set_skill_placement`
 
@@ -2092,7 +2091,7 @@ Stages a new Global hook or a proposed edit to an existing Global hook in `<stat
 | `description` | `string` | No | One-line description of what the hook does. |
 | `matcher` | `string` | No | Tool matcher (only valid for `"pre-tool-use"` and `"post-tool-use"`). |
 | `timeout` | `integer` | No | Timeout in seconds (`1`–`3600`). |
-| `harnesses` | `string[]` | No | Allowlisted hook harness IDs (e.g. `["claude-code", "codex", "gemini-cli", "antigravity"]`); omit for all supporting harnesses. |
+| `harnesses` | `string[]` | No | Allowlisted hook harness IDs (e.g. `["claude-code", "codex", "antigravity", "copilot"]`); omit for all supporting harnesses. |
 | `machines` | `string[]` | No | Restrict to named machines; omit for every machine. |
 | `files` | `array` | No | Up to 20 carried helper files (`{ "path": "helper.py", "content": "...", "executable": false }`), plain relative paths, UTF-8 text, `<= 64 KiB` each, no secrets. |
 
@@ -2245,7 +2244,7 @@ These commands operate on the local machine using `~/.config/mixtape/client.toml
 | `mxtp themes remove <herdr-desktop\|t3>` | Switch Herdr Desktop back to `main` first and remove Mixtape's Look, mod, layout state, and theme files (or remove T3 Code's `mixtape.json` while leaving user-customized legacy split files untouched), clearing Mixtape theme and layout settings. |
 | `mxtp dream status [--json]` | Show Dreaming policy, 3-way scopes (`Memory`, `Instructions`, `Skills`), assigned machine and agent, local sessions since the last dream, due state, and latest run summary. |
 | `mxtp dream configure [--enable\|--disable] [--memory off\|suggest\|on] [--instructions off\|suggest\|on] [--skills off\|suggest\|on] [--cadence C] [--sessions N] [--deep-days N] [--machine M\|none] [--agent A\|none] [--json]` | Read or update Dreaming policy and 3-way scopes on the hub via `/api/admin/dream` (uses your CLI token from `mxtp login`). |
-| `mxtp dream run [--light \| --deep] [--agent <agent>] [--dry-run]` | Run one scope-aware Dreaming pass with an allowlisted headless agent (`claude-code`, `codex`, `opencode`, `antigravity`, `gemini`, `pi`), auto-selecting Light vs. Deep unless overridden, and post a secret-masked report to the hub (skips cleanly when all 3 scopes are `Off`). |
+| `mxtp dream run [--light \| --deep] [--agent <agent>] [--dry-run]` | Run one scope-aware Dreaming pass with an allowlisted headless agent (`claude-code`, `codex`, `opencode`, `antigravity`, `pi`), auto-selecting Light vs. Deep unless overridden, and post a secret-masked report to the hub (skips cleanly when all 3 scopes are `Off`). |
 | `mxtp skills propose [name \| --all] [--allow-tool] [--dry-run] [--json]` | List local outside skills on this paired machine or stage one or all secret-clean outside skills as `Kind::Skill` proposals on the hub (`POST /api/proposals`) while refreshing the machine's full report. Pass `--allow-tool` to opt in to staging tool-managed skills. |
 | `mxtp hooks propose [key \| --all] [--allow-tool] [--dry-run] [--json]` | List local outside hooks on this paired machine or stage one (`<key>` / `<name>`) or all importable, secret-clean local outside hooks as non-executable proposals on the hub (`POST /api/proposals`) and print the hub review URL (`/hooks#hook-proposals`). Pass `--allow-tool` to opt in to proposing tool-owned hooks. |
 | `mxtp mcp propose [name \| --all] [--dry-run] [--json]` | List local outside MCP servers on this paired machine (secret-free: URLs strip credentials/queries, secrets report key names only) or publish fresh outside MCP metadata immediately to the paired hub and print `/mcp#outside-mixtape`. |
@@ -2523,7 +2522,6 @@ All paths below are relative to `$HOME`.
 | **Muse** | `.config/muse/skills`, `.agents/skills`, `.claude/skills`, `.codex/skills` | `.config/muse/AGENTS.md` | `.config/muse/settings.json` | *(planned)* | *(none)* |
 | **Grok Build** | `.grok/skills`, `.agents/skills`, `.claude/skills`, `.cursor/skills` | `.grok/AGENTS.md` | `.grok/hooks/mixtape.json` | *(planned)* | *(none)* |
 | **Cursor** | `.cursor/skills`, `.claude/skills`, `.codex/skills`, `.grok/skills`, `.agents/skills` | *(editor User Rules)* | *(reads Claude Code's)* | *(planned)* | *(none)* |
-| **Gemini CLI** | `.gemini/skills`, `.agents/skills` | `.gemini/GEMINI.md` | `.gemini/settings.json` (`hooks`) | *(planned)* | `.gemini/settings.json` (`skills.disabled`) |
 | **Copilot CLI** | `.copilot/skills`, `.agents/skills` | `.copilot/copilot-instructions.md` | `.copilot/hooks/mixtape.json` | *(planned)* | `.copilot/settings.json` (`disabledSkills`) |
 | **Kiro** | `.kiro/skills` | `.kiro/steering/AGENTS.md` | *(not written yet)* | *(planned)* | *(none)* |
 | **T3 Code** | *(host — runs the agents above)* | — | — | Local + Unified proxy (`.t3/userdata/settings.json`) | *(none)* |
@@ -2535,13 +2533,13 @@ T3 Code and Herdr are agent hosts: Mixtape detects them and displays them on the
 
 Mixtape writes hook entries without overwriting your hand-authored hooks by marking every managed entry:
 
-- **Claude Code, Codex, Muse, Gemini CLI:** adds a trailing shell comment `# mixtape:<name>` to each managed command.
+- **Claude Code, Codex, Muse:** adds a trailing shell comment `# mixtape:<name>` to each managed command.
 - **Grok Build:** writes `.grok/hooks/mixtape.json` holding only hooks not already delivered through Claude Code's settings.
 - **Copilot CLI:** writes `.copilot/hooks/mixtape.json` with `# mixtape:<name>` markers.
 - **Antigravity:** writes under top-level key `mixtape:<name>` in `.gemini/config/hooks.json` and, when T3 Code isolated Antigravity profiles exist, in each `.t3/userdata/providers/antigravity/<64-hex>/config/hooks.json` (mode `0600` on creation, skipping symlinks already pointing to `~/.gemini/config/hooks.json`).
 
 > [!NOTE]
-> Codex requires hooks outside managed config to be trusted once in Codex's own `config.toml` trust state when a hook changes. Gemini CLI automatically maps Claude-style tool names (`Bash` → `run_shell_command`, `Edit` → `replace`, `Read` → `read_file`, `Write` → `write_file`, `Glob` → `glob`, `Grep` → `grep_search`, `LS` → `list_directory`) and converts timeout seconds to milliseconds.
+> Codex requires hooks outside managed config to be trusted once in Codex's own `config.toml` trust state when a hook changes.
 
 ## Slash commands and subagents
 
@@ -2613,9 +2611,8 @@ mxtp herdr-overlay disable    # remove mods/mixtape-overlay/ and stop the shared
 
 ## Agent-specific notes
 
-- **Gemini CLI vs Antigravity:** both live under `~/.gemini/`. Mixtape treats `~/.gemini/config` (or valid T3 Code isolated profiles under `~/.t3/userdata/providers/antigravity/<64-hex>/config/`) as Antigravity's marker and `~/.gemini/tmp` as Gemini CLI's marker so neither is misdetected, and keeps hooks, global `AGENTS.md`, and any non-symlinked `mcp_config.json` synced across standalone and T3-isolated Antigravity profiles without touching OAuth tokens, DBs, logs, or root `<hash>/AGENTS.md`.
+- **Antigravity & T3 isolated profiles:** Mixtape treats `~/.gemini/config` (or valid T3 Code isolated profiles under `~/.t3/userdata/providers/antigravity/<64-hex>/config/`) as Antigravity's marker, and keeps hooks, global `AGENTS.md`, and any non-symlinked `mcp_config.json` synced across standalone and T3-isolated Antigravity profiles without touching OAuth tokens, DBs, logs, or root `<hash>/AGENTS.md`.
 - **Cursor Sync Skills:** Mixtape links into `~/.cursor/skills` only when no other installed agent's shared folder already reaches Cursor, avoiding conflicts with Cursor's own skill sync.
-- **Gemini CLI `GEMINI.md`:** if you set a custom `context.fileName` in Gemini CLI settings, Gemini ignores `GEMINI.md` and will not read Mixtape's symlink.
 
 ---
 

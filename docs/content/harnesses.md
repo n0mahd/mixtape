@@ -24,7 +24,6 @@ All paths below are relative to `$HOME`.
 | **Muse** | `.config/muse/skills`, `.agents/skills`, `.claude/skills`, `.codex/skills` | `.config/muse/AGENTS.md` | `.config/muse/settings.json` | *(planned)* | *(none)* |
 | **Grok Build** | `.grok/skills`, `.agents/skills`, `.claude/skills`, `.cursor/skills` | `.grok/AGENTS.md` | `.grok/hooks/mixtape.json` | *(planned)* | *(none)* |
 | **Cursor** | `.cursor/skills`, `.claude/skills`, `.codex/skills`, `.grok/skills`, `.agents/skills` | *(editor User Rules)* | *(reads Claude Code's)* | *(planned)* | *(none)* |
-| **Gemini CLI** | `.gemini/skills`, `.agents/skills` | `.gemini/GEMINI.md` | `.gemini/settings.json` (`hooks`) | *(planned)* | `.gemini/settings.json` (`skills.disabled`) |
 | **Copilot CLI** | `.copilot/skills`, `.agents/skills` | `.copilot/copilot-instructions.md` | `.copilot/hooks/mixtape.json` | *(planned)* | `.copilot/settings.json` (`disabledSkills`) |
 | **Kiro** | `.kiro/skills` | `.kiro/steering/AGENTS.md` | *(not written yet)* | *(planned)* | *(none)* |
 | **T3 Code** | *(host — runs the agents above)* | — | — | Local + Unified proxy (`.t3/userdata/settings.json`) | *(none)* |
@@ -36,13 +35,13 @@ T3 Code and Herdr are agent hosts: Mixtape detects them and displays them on the
 
 Mixtape writes hook entries without overwriting your hand-authored hooks by marking every managed entry:
 
-- **Claude Code, Codex, Muse, Gemini CLI:** adds a trailing shell comment `# mixtape:<name>` to each managed command.
+- **Claude Code, Codex, Muse:** adds a trailing shell comment `# mixtape:<name>` to each managed command.
 - **Grok Build:** writes `.grok/hooks/mixtape.json` holding only hooks not already delivered through Claude Code's settings.
 - **Copilot CLI:** writes `.copilot/hooks/mixtape.json` with `# mixtape:<name>` markers.
 - **Antigravity:** writes under top-level key `mixtape:<name>` in `.gemini/config/hooks.json` and, when T3 Code isolated Antigravity profiles exist, in each `.t3/userdata/providers/antigravity/<64-hex>/config/hooks.json` (mode `0600` on creation, skipping symlinks already pointing to `~/.gemini/config/hooks.json`).
 
 > [!NOTE]
-> Codex requires hooks outside managed config to be trusted once in Codex's own `config.toml` trust state when a hook changes. Gemini CLI automatically maps Claude-style tool names (`Bash` → `run_shell_command`, `Edit` → `replace`, `Read` → `read_file`, `Write` → `write_file`, `Glob` → `glob`, `Grep` → `grep_search`, `LS` → `list_directory`) and converts timeout seconds to milliseconds.
+> Codex requires hooks outside managed config to be trusted once in Codex's own `config.toml` trust state when a hook changes.
 
 ## Slash commands and subagents
 
@@ -114,6 +113,5 @@ mxtp herdr-overlay disable    # remove mods/mixtape-overlay/ and stop the shared
 
 ## Agent-specific notes
 
-- **Gemini CLI vs Antigravity:** both live under `~/.gemini/`. Mixtape treats `~/.gemini/config` (or valid T3 Code isolated profiles under `~/.t3/userdata/providers/antigravity/<64-hex>/config/`) as Antigravity's marker and `~/.gemini/tmp` as Gemini CLI's marker so neither is misdetected, and keeps hooks, global `AGENTS.md`, and any non-symlinked `mcp_config.json` synced across standalone and T3-isolated Antigravity profiles without touching OAuth tokens, DBs, logs, or root `<hash>/AGENTS.md`.
+- **Antigravity & T3 isolated profiles:** Mixtape treats `~/.gemini/config` (or valid T3 Code isolated profiles under `~/.t3/userdata/providers/antigravity/<64-hex>/config/`) as Antigravity's marker, and keeps hooks, global `AGENTS.md`, and any non-symlinked `mcp_config.json` synced across standalone and T3-isolated Antigravity profiles without touching OAuth tokens, DBs, logs, or root `<hash>/AGENTS.md`.
 - **Cursor Sync Skills:** Mixtape links into `~/.cursor/skills` only when no other installed agent's shared folder already reaches Cursor, avoiding conflicts with Cursor's own skill sync.
-- **Gemini CLI `GEMINI.md`:** if you set a custom `context.fileName` in Gemini CLI settings, Gemini ignores `GEMINI.md` and will not read Mixtape's symlink.

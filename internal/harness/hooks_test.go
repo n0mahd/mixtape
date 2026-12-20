@@ -1,7 +1,6 @@
 package harness
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -83,7 +82,6 @@ func TestHooksGoldenOutputsMatchAndAreIdempotent(t *testing.T) {
 		{"claude", ClaudeHookSettings, "claude/settings.before.json", "claude/settings.after.json"},
 		{"codex", CodexHooks, "codex/hooks.before.json", "codex/hooks.after.json"},
 		{"antigravity", AntigravityHooks, "antigravity/hooks.before.json", "antigravity/hooks.after.json"},
-		{"gemini", GeminiHookSettings, "gemini/settings.before.json", "gemini/settings.after.json"},
 		{"copilot", CopilotHooks, "copilot/mixtape.before.json", "copilot/mixtape.after.json"},
 	}
 	for _, tc := range cases {
@@ -110,7 +108,6 @@ func TestHooksMissingFileIsCreatedThenRemoved(t *testing.T) {
 		format hookFormatter
 	}{
 		{"claude", ClaudeHookSettings},
-		{"gemini", GeminiHookSettings},
 		{"copilot", CopilotHooks},
 	}
 	for _, tc := range cases {
@@ -128,10 +125,6 @@ func TestHooksMissingFileIsCreatedThenRemoved(t *testing.T) {
 			t.Fatalf("case %s idempotent: ch=%v err=%v", tc.name, again.Kind, err)
 		}
 		switch tc.name {
-		case "gemini":
-			if !strings.HasPrefix(string(created), "{\n  \"hooks\": {") {
-				t.Fatalf("gemini created unexpected: %s", string(created))
-			}
 		case "copilot":
 			v := mustParseJSON(t, created)
 			obj, _ := v.AsObject()
@@ -169,11 +162,6 @@ func TestHooksFormatsRefuseFilesTheyCannotRead(t *testing.T) {
 		}
 		if !tc.isJSONErr && fe.Kind != FormatErrUnexpectedShape {
 			t.Fatalf("case %s: expected UnexpectedShape, got %v", tc.name, fe)
-		}
-	}
-	for _, bad := range []string{`{"hooks": []}`, `{"hooks": {"BeforeTool": {}}}`, `{ nope`} {
-		if _, err := GeminiHookSettings([]byte(bad), want); err == nil {
-			t.Fatalf("gemini expected error for %s", bad)
 		}
 	}
 }
@@ -442,80 +430,6 @@ func TestHooksImportedReplacesIdenticalHandMadeEntry(t *testing.T) {
 	}
 }
 
-func TestHooksGeminiSettingsBehavior(t *testing.T) {
-	after := readFixtureBytes(t, "gemini/settings.after.json")
-	text := string(after)
-	for _, want := range []string{
-		"// Set up by hand. Gemini CLI keeps these comments when it saves.",
-		`"command": "$HOME/bin/no-force-push.sh", // mine`,
-		`"matcher": "replace|write_file"`,
-		`"timeout": 30000`,
-		`"BeforeAgent"`,
-	} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("gemini after missing %q", want)
-		}
-	}
-	if strings.Contains(text, "old-guard") {
-		t.Fatalf("stale old-guard remained")
-	}
-	if strings.Contains(text, ",\n}") || strings.Contains(text, ",\n  }") || strings.Contains(text, ",\n    ]") {
-		t.Fatalf("trailing comma found in gemini output")
-	}
-
-	// Remove restores owner hooks.
-	ch, err := GeminiHookSettings(after, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gone := string(requireWrite(t, ch))
-	if !strings.Contains(gone, "no-force-push") || strings.Contains(gone, "mixtape:") || !strings.Contains(gone, `"AfterAgent": []`) || !strings.Contains(gone, "// mine") {
-		t.Fatalf("gemini remove unexpected:\n%s", gone)
-	}
-
-	// Re-serialized JSON layout stays unchanged.
-	val, err := JSONCToValue(text)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rewritten := val.EncodePrettyBytes()
-	if ch2, err2 := GeminiHookSettings(rewritten, desiredHooks()); err2 != nil || ch2.Kind != ChangeUnchanged {
-		t.Fatalf("gemini rewrite unchanged failed: %v %v", ch2.Kind, err2)
-	}
-
-	// Takes its handler out of an owner's group.
-	shared := []byte("{\n  \"hooks\": {\n    \"BeforeTool\": [\n      {\n        \"hooks\": [\n          {\"type\": \"command\", \"command\": \"mine.sh\"},\n          {\"type\": \"command\", \"command\": \"/x/run.sh # mixtape:guard\"}\n        ]\n      }\n    ]\n  }\n}\n")
-	ch3, err := GeminiHookSettings(shared, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	out3 := string(requireWrite(t, ch3))
-	if !strings.Contains(out3, "mine.sh") || strings.Contains(out3, "mixtape:") {
-		t.Fatalf("gemini shared group:\n%s", out3)
-	}
-	if _, errV := JSONCToValue(out3); errV != nil {
-		t.Fatalf("invalid jsonc: %v", errV)
-	}
-
-	// Keeps hooks.disabled list.
-	disabledBefore := []byte("{\n  // Owner disabled one hook by name.\n  \"hooks\": {\n    \"disabled\": [\"catch-all-debug\"]\n  }\n}\n")
-	chAdd, err := GeminiHookSettings(disabledBefore, desiredHooks())
-	if err != nil {
-		t.Fatal(err)
-	}
-	added := requireWrite(t, chAdd)
-	if !strings.Contains(string(added), `"disabled": ["catch-all-debug"]`) || !strings.Contains(string(added), "# mixtape:guard") {
-		t.Fatalf("gemini disabled add:\n%s", string(added))
-	}
-	chBack, err := GeminiHookSettings(added, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(requireWrite(t, chBack), disabledBefore) {
-		t.Fatalf("gemini disabled restore mismatch")
-	}
-}
-
 func TestHooksCopilotKeepsOwnerEntryAndDropsMixtape(t *testing.T) {
 	after := readFixtureBytes(t, "copilot/mixtape.after.json")
 	v := mustParseJSON(t, after)
@@ -558,7 +472,7 @@ func TestHooksCopilotKeepsOwnerEntryAndDropsMixtape(t *testing.T) {
 	}
 }
 
-func TestHooksAntigravityAndGeminiReplacesGolden(t *testing.T) {
+func TestHooksAntigravityReplacesGolden(t *testing.T) {
 	// Antigravity replaces golden.
 	agBefore := readFixtureBytes(t, "antigravity/hooks.replaces.before.json")
 	agGuard := testHook("guard", HookPreToolUse, "", false, 0, false)
@@ -637,142 +551,9 @@ func TestHooksAntigravityAndGeminiReplacesGolden(t *testing.T) {
 	if got := ReplacedAntigravityHandlers(upNamedBefore, []ManagedHook{upNamedHook}); !slices.Equal(got, []string{"prompt-log"}) {
 		t.Fatalf("expected prompt-log replaced for named PreInvocation, got %v", got)
 	}
-
-	// Gemini replaces golden.
-	gmBefore := readFixtureBytes(t, "gemini/settings.replaces.before.json")
-	gmHook := testHook("no-force-push", HookPreToolUse, "run_shell_command", true, 5, true)
-	gmHook.Replaces, gmHook.HasReplaces = "$HOME/bin/no-force-push.sh", true
-	gmWant := []ManagedHook{gmHook}
-
-	if got := ReplacedGeminiHandlers(gmBefore, gmWant); !slices.Equal(got, []string{"no-force-push"}) {
-		t.Fatalf("ReplacedGeminiHandlers = %v", got)
-	}
-	chG, err := GeminiHookSettings(gmBefore, gmWant)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gmOut := requireWrite(t, chG)
-	assertGolden(t, "gemini/settings.replaces.after.json", gmOut)
-	if again, errA := GeminiHookSettings(gmOut, gmWant); errA != nil || again.Kind != ChangeUnchanged {
-		t.Fatalf("gemini replaces not idempotent: %v %v", again.Kind, errA)
-	}
-	if left := ReplacedGeminiHandlers(gmOut, gmWant); len(left) != 0 {
-		t.Fatalf("gemini leftovers: %v", left)
-	}
-
-	// Claude tool name translated to Gemini matches too.
-	gmHookClaude := testHook("no-force-push", HookPreToolUse, "Bash", true, 5, true)
-	gmHookClaude.Replaces, gmHookClaude.HasReplaces = "$HOME/bin/no-force-push.sh", true
-	if got := ReplacedGeminiHandlers(gmBefore, []ManagedHook{gmHookClaude}); !slices.Equal(got, []string{"no-force-push"}) {
-		t.Fatalf("ReplacedGeminiHandlers (Bash) = %v", got)
-	}
-	chGC, err := GeminiHookSettings(gmBefore, []ManagedHook{gmHookClaude})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(requireWrite(t, chGC), readFixtureBytes(t, "gemini/settings.replaces.after.json")) {
-		t.Fatalf("gemini Bash translation output mismatch")
-	}
-
-	// Raw Claude tool matchers in Gemini settings.
-	rawBefore := []byte("{\n  \"hooks\": {\n    \"BeforeTool\": [\n      {\n        \"matcher\": \"Bash\",\n        \"hooks\": [{\"type\": \"command\", \"command\": \"$HOME/bin/guard-bash.sh\", \"timeout\": 5000}]\n      }\n    ],\n    \"AfterTool\": [\n      {\n        \"matcher\": \"Write\",\n        \"hooks\": [{\"type\": \"command\", \"command\": \"$HOME/bin/fmt-write.sh\", \"timeout\": 10000}]\n      }\n    ]\n  }\n}\n")
-	gb := testHook("guard-bash", HookPreToolUse, "Bash", true, 5, true)
-	gb.Replaces, gb.HasReplaces = "$HOME/bin/guard-bash.sh", true
-	fw := testHook("fmt-write", HookPostToolUse, "Write", true, 10, true)
-	fw.Replaces, fw.HasReplaces = "$HOME/bin/fmt-write.sh", true
-	rawWant := []ManagedHook{gb, fw}
-	if got := ReplacedGeminiHandlers(rawBefore, rawWant); !slices.Equal(got, []string{"guard-bash", "fmt-write"}) {
-		t.Fatalf("raw replaced = %v", got)
-	}
-	chRaw, err := GeminiHookSettings(rawBefore, rawWant)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawOut := requireWrite(t, chRaw)
-	rawText := string(rawOut)
-	if strings.Contains(rawText, "$HOME/bin/guard-bash.sh") || strings.Contains(rawText, "$HOME/bin/fmt-write.sh") ||
-		!strings.Contains(rawText, `"matcher": "run_shell_command"`) || !strings.Contains(rawText, `"matcher": "write_file"`) {
-		t.Fatalf("raw gemini replaces unexpected:\n%s", rawText)
-	}
-	if again, errA := GeminiHookSettings(rawOut, rawWant); errA != nil || again.Kind != ChangeUnchanged {
-		t.Fatalf("raw gemini not idempotent")
-	}
 }
 
 func TestHooksTimeoutEdgeCasesAndAntigravityMalformed(t *testing.T) {
-	// Gemini timeout edge cases.
-	gmBefore := fmt.Sprintf(`{
-  "hooks": {
-    "BeforeTool": [
-      {
-        "matcher": "run_shell_command",
-        "hooks": [
-          {"type": "command", "command": "cmd-zero", "timeout": 0},
-          {"type": "command", "command": "cmd-subsec", "timeout": 500},
-          {"type": "command", "command": "cmd-neg", "timeout": -5000},
-          {"type": "command", "command": "cmd-float", "timeout": 5000.0},
-          {"type": "command", "command": "cmd-str", "timeout": "5000"},
-          {"type": "command", "command": "cmd-null", "timeout": null},
-          {"type": "command", "command": "cmd-max", "timeout": %d}
-        ]
-      }
-    ]
-  }
-}
-`, uint64(math.MaxUint64))
-
-	mk := func(name, cmd string, timeout uint32, hasT bool) ManagedHook {
-		h := testHook(name, HookPreToolUse, "Bash", true, timeout, hasT)
-		h.Replaces, h.HasReplaces = cmd, true
-		return h
-	}
-	valid := []ManagedHook{
-		mk("zero", "cmd-zero", 0, false),
-		mk("subsec", "cmd-subsec", 1, true),
-		mk("max", "cmd-max", 0, false),
-	}
-	if got := ReplacedGeminiHandlers([]byte(gmBefore), valid); !slices.Equal(got, []string{"zero", "subsec", "max"}) {
-		t.Fatalf("gemini valid timeouts = %v", got)
-	}
-	wrongSubsec := []ManagedHook{
-		mk("subsec-none", "cmd-subsec", 0, false),
-		mk("subsec-two", "cmd-subsec", 2, true),
-	}
-	if got := ReplacedGeminiHandlers([]byte(gmBefore), wrongSubsec); len(got) != 0 {
-		t.Fatalf("wrongSubsec = %v", got)
-	}
-	nonU64 := []ManagedHook{
-		mk("neg-none", "cmd-neg", 0, false),
-		mk("float-none", "cmd-float", 0, false),
-		mk("float-five", "cmd-float", 5, true),
-		mk("str-none", "cmd-str", 0, false),
-		mk("str-five", "cmd-str", 5, true),
-		mk("null-none", "cmd-null", 0, false),
-	}
-	if got := ReplacedGeminiHandlers([]byte(gmBefore), nonU64); len(got) != 0 {
-		t.Fatalf("nonU64 = %v", got)
-	}
-	all := append(slices.Clone(valid), nonU64...)
-	ch, err := GeminiHookSettings([]byte(gmBefore), all)
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := requireWrite(t, ch)
-	text := string(out)
-	for _, rm := range []string{"cmd-zero", "cmd-subsec", "cmd-max"} {
-		if strings.Contains(text, rm) {
-			t.Fatalf("%s should be removed", rm)
-		}
-	}
-	for _, kept := range []string{"cmd-neg", "cmd-float", "cmd-str", "cmd-null"} {
-		if !strings.Contains(text, kept) {
-			t.Fatalf("%s should stay", kept)
-		}
-	}
-	if again, errA := GeminiHookSettings(out, all); errA != nil || again.Kind != ChangeUnchanged {
-		t.Fatalf("gemini edge cases not idempotent")
-	}
-
 	// Antigravity timeout edge cases.
 	overU32 := uint64(math.MaxUint32) + 1
 	agBefore := fmt.Sprintf(`{
@@ -908,21 +689,6 @@ func TestHooksUnitHelpers(t *testing.T) {
 	} {
 		if _, ok := HookManagedName(userCmd); ok {
 			t.Fatalf("user command wrongly matched: %q", userCmd)
-		}
-	}
-
-	// Gemini matcher unit cases.
-	matcherCases := [][2]string{
-		{"Bash", "run_shell_command"},
-		{"Edit|Write", "replace|write_file"},
-		{"mcp__.*", "mcp__.*"},
-		{"Bashful|LSP", "Bashful|LSP"},
-		{"Grep|LS", "grep_search|list_directory"},
-		{"Read.*", "read_file.*"},
-	}
-	for _, mc := range matcherCases {
-		if got := GeminiMatcher(mc[0]); got != mc[1] {
-			t.Fatalf("GeminiMatcher(%q) = %q, want %q", mc[0], got, mc[1])
 		}
 	}
 }

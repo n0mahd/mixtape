@@ -44,7 +44,7 @@
   and inline **Delete hook** confirmation (when signed in, removes the hook's folder in one
   commit and sends an update).
 - **Outside Mixtape (`#outside`, T-108a universal parity)**:
-  - **Hub-local outside hooks**: discovered across Claude Code (`~/.claude/settings.json`), Codex, Gemini CLI, Copilot CLI, Grok Build, and Antigravity. `~/.local/bin/*` is recognized as `Place::Owner` (`HookOwner::Owner`), not a tool. Tool-owned hooks (e.g. `~/.local/share/omarchy/*`, Herdr, Claude plugins, Codex system) render a calm neutral `.badge-muted` pill (`Added by <tool>`, zero red `.row-flag`), stay excluded from bulk **Import all** (`POST /import/hooks`) and auto-return, and allow explicit single-hook import (`POST /import/hook` with hidden `allow_tool=1`). Project-repo hooks show a project scope badge and are hard-blocked.
+  - **Hub-local outside hooks**: discovered across Claude Code (`~/.claude/settings.json`), Codex, Copilot CLI, Grok Build, and Antigravity. `~/.local/bin/*` is recognized as `Place::Owner` (`HookOwner::Owner`), not a tool. Tool-owned hooks (e.g. `~/.local/share/omarchy/*`, Herdr, Claude plugins, Codex system) render a calm neutral `.badge-muted` pill (`Added by <tool>`, zero red `.row-flag`), stay excluded from bulk **Import all** (`POST /import/hooks`) and auto-return, and allow explicit single-hook import (`POST /import/hook` with hidden `allow_tool=1`). Project-repo hooks show a project scope badge and are hard-blocked.
   - **Remote outside hooks**: populated from paired machines' sync reports (`report.harnesses[].hooks_outside`, excluding `[keep]` and already-replaced hooks). Signed out shows **Sign in to import** (`/signin?next=/hooks%23outside`). Signed in shows **Review proposal** (`#hook-proposals`) if a matching pending proposal exists; if shortened (`…`) or redacted (`[redacted]`), directs to `mxtp hooks propose` or **New hook**; otherwise offers inline **Name** + **Only on `<machine>`** (checked by default) + passkey-confirmed **Import** (`POST /import/remote-hook`, `data-confirm="import_remote_hook"`, committing `hook.toml` + `0755` `run.sh`), plus **Leave it outside** (`POST /import/keep`).
 - **Hooks carry their scripts**: a drawer shows **Machines** ("<name> only") for a hook
   limited to machines, **Also names** for other local paths its command names, and a red
@@ -61,7 +61,7 @@
 - Both sections fold from their header and stay folded for the visit.
 - **New hook** (signed in, the toolbar) and **Edit hook** (a Global hook's drawer): one form
   in sheets: optional collapsible **Import from JSON or command** panel on `/hooks/new`
-  (`POST /hooks/new/import`, works with and without JS: pastes Claude Code, Codex, Gemini CLI,
+  (`POST /hooks/new/import`, works with and without JS: pastes Claude Code, Codex,
   Copilot CLI, Antigravity JSON, or a raw shell command / `#!` script, hard-refuses secrets,
   surfaces content-scanner warnings in an Imported preview banner, auto-fills all form fields,
   and offers a 1-click **Load into form** list when a paste contains multiple hooks); name
@@ -107,10 +107,10 @@ Preconditions:
 - bringing in a hook that calls a script carries it, background sync sends it with no tap (decision 0108), and a paired machine without the script runs the hook (`[data-carries]` / `[data-outside]` on manual Check before sending are unit-tested in `internal/hubapi/`)
 
 `e2e/journeys/day-in-the-life/hooks-and-machines-day.spec.mjs` (two paired machines with
-Claude Code, Codex and Gemini CLI):
+Claude Code, Codex and Antigravity):
 - New hook refuses a script holding a key in place (nothing committed or written), then a
   clean hook is created and synced via background sync with no tap, and mxtp writes it into Claude Code, Codex and
-  Gemini CLI with its matcher and timeout
+  Antigravity with its matcher and timeout
 - Edit hook changes its tools (`Bash|Edit`) and script; the next update rewrites every
   agent's entry on both machines
 - a hook wrapping `~/.claude/hooks/guard.py`, which only workstation has: installed there,

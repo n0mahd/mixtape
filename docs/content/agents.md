@@ -25,7 +25,7 @@ When a user asks you to add, edit, toggle, or remove a skill, global instruction
 These paths are managed copies or symlinks maintained by `mxtp`:
 
 - `~/.local/share/mixtape/` (read-only synced copies and built-in skills)
-- `~/.claude/skills/`, `~/.agents/skills/`, `~/.codex/`, `~/.config/opencode/`, `~/.pi/`, `~/.gemini/config/`, `~/.gemini/skills/`, `~/.copilot/`, `~/.grok/`, `~/.cursor/skills/`, `~/.kiro/`
+- `~/.claude/skills/`, `~/.agents/skills/`, `~/.codex/`, `~/.config/opencode/`, `~/.pi/`, `~/.gemini/config/`, `~/.copilot/`, `~/.grok/`, `~/.cursor/skills/`, `~/.kiro/`
 
 Reading those files is fine. Editing them locally will be set aside or overwritten on the next sync pass and will never reach the user's other machines.
 

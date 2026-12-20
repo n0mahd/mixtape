@@ -117,20 +117,29 @@ func (f HarnessFilter) MarshalJSON() ([]byte, error) {
 	}
 }
 
-// UnmarshalJSON decodes Rust's externally tagged HarnessFilter JSON.
+// UnmarshalJSON decodes Rust's externally tagged HarnessFilter JSON, gracefully
+// ignoring retired harness IDs while rejecting truly unknown ones.
 func (f *HarnessFilter) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Only   []kernel.HarnessKind `json:"only"`
-		Except []kernel.HarnessKind `json:"except"`
+		Only   []string `json:"only"`
+		Except []string `json:"except"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	switch {
 	case raw.Only != nil && raw.Except == nil:
-		f.Value = HarnessFilterOnly{Harnesses: raw.Only}
+		hs, err := parseHarnessSliceSkippingRetired(raw.Only)
+		if err != nil {
+			return err
+		}
+		f.Value = HarnessFilterOnly{Harnesses: hs}
 	case raw.Except != nil && raw.Only == nil:
-		f.Value = HarnessFilterExcept{Harnesses: raw.Except}
+		hs, err := parseHarnessSliceSkippingRetired(raw.Except)
+		if err != nil {
+			return err
+		}
+		f.Value = HarnessFilterExcept{Harnesses: hs}
 	default:
 		return errors.New("harness filter must specify either only or except")
 	}

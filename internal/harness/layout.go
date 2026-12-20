@@ -107,16 +107,6 @@ var allLayouts = []Layout{
 		ProjectInstructions: []string{"AGENTS.md", "CLAUDE.md", "CLAUDE.local.md"},
 	},
 	{
-		Kind:                HarnessGemini,
-		SkillDirs:           []string{".gemini/skills", ".agents/skills"},
-		InstructionFiles:    []string{".gemini/GEMINI.md"},
-		HookConfig:          ".gemini/settings.json",
-		HasHookConfig:       true,
-		Marker:              ".gemini/tmp",
-		ProjectSkillDirs:    []string{".gemini/skills", ".agents/skills"},
-		ProjectInstructions: []string{"GEMINI.md"},
-	},
-	{
 		Kind:                HarnessCopilot,
 		SkillDirs:           []string{".copilot/skills", ".agents/skills"},
 		InstructionFiles:    []string{".copilot/copilot-instructions.md"},
@@ -148,7 +138,7 @@ var allLayouts = []Layout{
 	},
 }
 
-// Layouts returns the canonical slice of all 15 harness layouts.
+// Layouts returns the canonical slice of all 14 harness layouts.
 func Layouts() []Layout {
 	return allLayouts
 }

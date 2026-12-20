@@ -447,7 +447,7 @@ func scanHarnessHooks(kind harness.Kind, path string) []catalog.FoundHook {
 	switch kind {
 	case harness.HarnessGrok, harness.HarnessCopilot:
 		return scanHookDir(kind, path)
-	case harness.HarnessClaudeCode, harness.HarnessCodex, harness.HarnessAntigravity, harness.HarnessGemini:
+	case harness.HarnessClaudeCode, harness.HarnessCodex, harness.HarnessAntigravity:
 		data, ok := readHookFileBounded(path)
 		if !ok {
 			return nil
@@ -573,7 +573,7 @@ func parseHookEventArray(kind harness.Kind, event string, rawList []any) []catal
 			})
 			continue
 		}
-		// Nested matcher group format (Claude Code, Codex, Gemini, Grok, Antigravity tool events).
+		// Nested matcher group format (Claude Code, Codex, Grok, Antigravity tool events).
 		matcher := extractMatcher(entry)
 		nested, ok := entry["hooks"].([]any)
 		if !ok {
@@ -635,14 +635,6 @@ func extractTimeout(kind harness.Kind, obj map[string]any) *uint64 {
 	n, ok := jsonUint64(obj["timeout"])
 	if !ok || n == 0 {
 		return nil
-	}
-	if kind == harness.HarnessGemini {
-		// Gemini stores hook timeouts in milliseconds; round up to whole seconds.
-		secs := (n + 999) / 1000
-		if secs == 0 {
-			return nil
-		}
-		return &secs
 	}
 	return &n
 }

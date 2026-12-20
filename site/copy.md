@@ -40,7 +40,7 @@ only for the wordmark and the tagline.
   3. **Memory** (amber) · `memory/`
   4. **Hooks** (green) · `hooks/`
   5. **MCP servers** (cyan) · `mcp.toml`
-- **Plays on dock (above the fold):** Claude Code, Codex, Cursor, OpenCode, Gemini CLI, Copilot CLI,
+- **Plays on dock (above the fold):** Claude Code, Codex, Cursor, OpenCode, Copilot CLI,
   Antigravity, Pi, T3 Code, Conductor, Grok Build, Amp, Muse, Kiro, Herdr.
 
 ## 2. How an update travels (Act 2 · Hub sync)

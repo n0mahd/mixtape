@@ -23,7 +23,6 @@ Your global instructions live at `<knowledge>/AGENTS.md`. On every paired machin
 | **Amp** | Symlinks `~/.config/amp/AGENTS.md` and `~/.config/AGENTS.md` |
 | **Muse** | Symlinks `~/.config/muse/AGENTS.md` |
 | **Grok Build** | Symlinks `~/.grok/AGENTS.md` |
-| **Gemini CLI** | Symlinks `~/.gemini/GEMINI.md` |
 | **Copilot CLI** | Symlinks `~/.copilot/copilot-instructions.md` |
 | **Kiro** | Symlinks `~/.kiro/steering/AGENTS.md` |
 | **Cursor** | No home file (Cursor User Rules live inside its editor settings, not a markdown file). |
@@ -46,7 +45,7 @@ When `projects_dir` is set in `hub.toml`, Mixtape discovers repositories contain
 - Saves refuse if the repository is not on `main` or if the file has uncommitted changes outside Mixtape.
 - Each installed agent on a project instruction file shows an interactive switch (saved under `[instructions.project.<slug>."<file>"]` in `mixtape/placements.toml`):
   - **Native readers** (for example Claude Code on `CLAUDE.md` or Codex on `AGENTS.md`) show ON and locked with an `(i)` explanation.
-  - **Unread agents with a bridge** can be toggled **ON** in one click to have Mixtape maintain a local git-excluded bridge (a relative symlink such as `AGENTS.md → CLAUDE.md` or `GEMINI.md → CLAUDE.md`, or a Claude Code `@AGENTS.md` import file marked with `<!-- mixtape-instruction-bridge -->`, excluded via `# mixtape:instruction-bridges:start`..`end` in `.git/info/exclude`). Toggling OFF removes the bridge cleanly and never touches user-authored or git-tracked files.
+  - **Unread agents with a bridge** can be toggled **ON** in one click to have Mixtape maintain a local git-excluded bridge (a relative symlink such as `AGENTS.md → CLAUDE.md` or `AGENTS.md → CLAUDE.local.md`, or a Claude Code `@AGENTS.md` import file marked with `<!-- mixtape-instruction-bridge -->`, excluded via `# mixtape:instruction-bridges:start`..`end` in `.git/info/exclude`). Toggling OFF removes the bridge cleanly and never touches user-authored or git-tracked files.
   - **Ignoring unread warnings**: clicking **Ignore** (or toggling an agent OFF) records it in `off`, silencing `"Not read by …"` without modifying your repository.
   - Mixtape automatically hides its own local bridge files from the **Instructions** list so bridged repositories never show duplicate rows.
 
@@ -84,7 +83,7 @@ mxtp instructions set my-project --file ./CLAUDE.md --claude
 
 # Toggle per-agent opt-outs or local git-excluded bridges
 mxtp instructions agents global AGENTS.md --off codex
-mxtp instructions agents my-project CLAUDE.md --on codex --off gemini
+mxtp instructions agents my-project CLAUDE.md --on codex --off copilot
 mxtp instructions agents my-project CLAUDE.md --clear codex
 
 # Discover and merge outside agent home instruction files across the hub and paired machines

@@ -893,6 +893,31 @@ type OutsideSkill struct {
 	Blocked     *string              `json:"blocked,omitempty"`
 }
 
+// UnmarshalJSON decodes OutsideSkill while skipping retired harness IDs in Agents.
+func (s *OutsideSkill) UnmarshalJSON(data []byte) error {
+	type outsideSkillAlias OutsideSkill
+	var raw struct {
+		*outsideSkillAlias
+		Agents []string `json:"agents,omitempty"`
+	}
+	var out OutsideSkill
+	raw.outsideSkillAlias = (*outsideSkillAlias)(&out)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if len(raw.Agents) > 0 {
+		agents, err := parseHarnessSliceSkippingRetired(raw.Agents)
+		if err != nil {
+			return err
+		}
+		if len(agents) > 0 {
+			out.Agents = agents
+		}
+	}
+	*s = out
+	return nil
+}
+
 // SanitizeOutsideSkill scrubs secrets, bounds fields, and re-derives the canonical key.
 func SanitizeOutsideSkill(item OutsideSkill) (OutsideSkill, bool) {
 	name := cleanBounded(item.Name, 120)
@@ -933,7 +958,7 @@ func SanitizeOutsideSkill(item OutsideSkill) (OutsideSkill, bool) {
 		desc = ""
 	}
 
-	const harnessCount = 15
+	const harnessCount = 14
 	var agents []kernel.HarnessKind
 	for _, h := range item.Agents {
 		if !slices.Contains(agents, h) && len(agents) < harnessCount {
@@ -1368,6 +1393,68 @@ type Report struct {
 	MissingRequires         map[string][]string              `json:"missing_requires,omitempty"`
 	MemoryOutside           []OutsideMemorySummary           `json:"memory_outside,omitempty"`
 	CookieDomainsDiscovered []cookies.DiscoveredCookieDomain `json:"cookie_domains_discovered,omitempty"`
+}
+
+// UnmarshalJSON decodes Report while gracefully dropping legacy entries for
+// retired harnesses (such as "gemini" / "gemini-cli"), while still rejecting
+// truly unknown harness IDs.
+func (r *Report) UnmarshalJSON(data []byte) error {
+	type reportAlias Report
+	var raw struct {
+		*reportAlias
+		Harnesses []json.RawMessage `json:"harnesses"`
+		Outside   []json.RawMessage `json:"outside,omitempty"`
+	}
+	var out Report
+	raw.reportAlias = (*reportAlias)(&out)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.Harnesses != nil {
+		harnesses := make([]HarnessReport, 0, len(raw.Harnesses))
+		for _, item := range raw.Harnesses {
+			var probe struct {
+				Kind string `json:"kind"`
+			}
+			if err := json.Unmarshal(item, &probe); err == nil && kernel.IsRetiredHarness(probe.Kind) {
+				continue
+			}
+			var hr HarnessReport
+			if err := json.Unmarshal(item, &hr); err != nil {
+				return err
+			}
+			harnesses = append(harnesses, hr)
+		}
+		out.Harnesses = harnesses
+	}
+	if raw.Outside != nil {
+		outside := make([]OutsideSkill, 0, len(raw.Outside))
+		for _, item := range raw.Outside {
+			var probe struct {
+				Agents []string `json:"agents"`
+			}
+			if err := json.Unmarshal(item, &probe); err == nil && len(probe.Agents) > 0 {
+				allRetired := true
+				for _, a := range probe.Agents {
+					if !kernel.IsRetiredHarness(a) {
+						allRetired = false
+						break
+					}
+				}
+				if allRetired {
+					continue
+				}
+			}
+			var sk OutsideSkill
+			if err := json.Unmarshal(item, &sk); err != nil {
+				return err
+			}
+			outside = append(outside, sk)
+		}
+		out.Outside = outside
+	}
+	*r = out
+	return nil
 }
 
 // TypedProblems returns ProblemItems when present, or (nil, false) for legacy clients.

@@ -1,7 +1,7 @@
 // Hooks across two machines, and what the Machines page says about each. The owner
 // writes hooks in the hub's editor (New hook, Edit hook): one holding a key is refused in
 // place, a clean one is created, edited and sent with a passkey tap, and mxtp writes
-// it into Claude Code, Codex and Gemini CLI. A hook that wraps a script only workstation
+// it into Claude Code, Codex and Antigravity. A hook that wraps a script only workstation
 // has goes in there, is skipped on laptop, and comes out of workstation's settings again
 // once the script is gone. Last, laptop's Claude Code memory notes that Mixtape doesn't
 // hold yet come back as proposals waiting on Home's To review, a project skill linking out
@@ -11,7 +11,7 @@
 // machine (decision 0089): neither the skipped hook, the notes, nor the skipped skill turns
 // a card red.
 //
-// Seed: both machines run Claude Code, Codex and Gemini CLI. Only workstation has
+// Seed: both machines run Claude Code, Codex and Antigravity. Only workstation has
 // ~/.claude/hooks/guard.py.
 
 import fs from "node:fs";
@@ -63,7 +63,7 @@ const u = (k) => first + k - 1;
 test("both machines pair and take the newest update", async ({ owner, world }) => {
   workstation = machine(world, "workstation");
   laptop = machine(world, "laptop");
-  for (const m of [workstation, laptop]) installHarnesses(m, ["claude", "codex", "gemini"]);
+  for (const m of [workstation, laptop]) installHarnesses(m, ["claude", "codex", "antigravity"]);
   put(workstation, ".claude/hooks/guard.py", "import sys\nsys.exit(0)\n");
   await pairMachine(owner, world, workstation);
   await pairMachine(owner, world, laptop);
@@ -117,7 +117,8 @@ test("New hook refuses a key in place, then creates a clean hook that every agen
     timeout: 20,
   });
   expect(workstation.read(".codex/hooks.json")).toContain(`${script} # mixtape:fmt-check`);
-  expect(workstation.read(".gemini/settings.json")).toContain(`${script} # mixtape:fmt-check`);
+  expect(workstation.read(".gemini/config/hooks.json")).toContain(`"mixtape:fmt-check"`);
+  expect(workstation.read(".gemini/config/hooks.json")).toContain(script);
   expect(fs.statSync(script).mode & 0o111, "the script runs").not.toBe(0);
 });
 
@@ -170,7 +171,7 @@ test("a hook wrapping workstation's own script: installed there, skipped on lapt
   expect(out).toContain(SKIPPED);
   expect(Object.keys(claudeHooks(laptop)).sort(), "the rest still go in").toEqual(["fmt-check", "no-rm"]);
   expect(laptop.read(".codex/hooks.json")).not.toContain("mixtape:guard");
-  expect(laptop.read(".gemini/settings.json")).not.toContain("mixtape:guard");
+  expect(laptop.read(".gemini/config/hooks.json")).not.toContain("mixtape:guard");
 
   // A hook skipped where its script isn't is the owner's choice working, not a fault.
   await owner.goto("/machines");
@@ -189,7 +190,7 @@ test("a hook wrapping workstation's own script: installed there, skipped on lapt
   expect(out).toContain(SKIPPED);
   expect(Object.keys(claudeHooks(workstation)).sort()).toEqual(["fmt-check", "no-rm"]);
   expect(workstation.read(".codex/hooks.json")).not.toContain("mixtape:guard");
-  expect(workstation.read(".gemini/settings.json")).not.toContain("mixtape:guard");
+  expect(workstation.read(".gemini/config/hooks.json")).not.toContain("mixtape:guard");
   await owner.goto("/machines");
   await expect(clientRow(owner, "workstation")).not.toContainText("skipped here");
   await expect(clientRow(owner, "workstation").locator(".row-desc.warn")).toHaveCount(0);
@@ -262,24 +263,24 @@ test("laptop's memory notes wait on Home, skipped skills stay off Machines, and 
 
   // A genuine machine-level I/O fault (unwritable harness config directory) DOES show in
   // red on laptop's card, in a short headline that opens to mxtp's full sentence.
-  const geminiDir = path.join(laptop.home, ".gemini");
-  fs.rmSync(path.join(geminiDir, "settings.json"));
-  fs.chmodSync(geminiDir, 0o500);
+  const agConfigDir = path.join(laptop.home, ".gemini/config");
+  fs.rmSync(path.join(agConfigDir, "hooks.json"));
+  fs.chmodSync(agConfigDir, 0o500);
   try {
     const failed = await mxtp(laptop, ["run"]);
     test.info().attach("mxtp run on laptop (write fault)", { body: failed.out });
     expect(failed.code, failed.out).not.toBe(0);
-    expect(failed.out).toContain("~/.gemini/settings.json");
+    expect(failed.out).toContain("~/.gemini/config/hooks.json");
 
     await owner.goto("/machines");
     const fault = row.locator(".fault");
     await expect(fault).toHaveCount(1);
-    await expect(fault).toContainText("~/.gemini/settings.json");
+    await expect(fault).toContainText("~/.gemini/config/hooks.json");
     await expect(row).not.toContainText("skill scratch skipped");
     await expect(row).not.toContainText("in Mixtape yet");
     await noSideScroll(owner);
     await shot(owner, "machines: laptop's write fault shows in red");
   } finally {
-    fs.chmodSync(geminiDir, 0o755);
+    fs.chmodSync(agConfigDir, 0o755);
   }
 });

@@ -123,6 +123,33 @@ type HookManifest struct {
 	Enabled     bool                 `json:"enabled"`
 }
 
+// UnmarshalJSON decodes HookManifest while gracefully dropping retired harness IDs.
+func (m *HookManifest) UnmarshalJSON(data []byte) error {
+	type hookManifestAlias HookManifest
+	var raw struct {
+		*hookManifestAlias
+		Harnesses []string `json:"harnesses,omitempty"`
+	}
+	var out HookManifest
+	raw.hookManifestAlias = (*hookManifestAlias)(&out)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if len(raw.Harnesses) > 0 {
+		hs, err := parseHarnessSliceSkippingRetired(raw.Harnesses)
+		if err != nil {
+			return err
+		}
+		if len(hs) == 0 {
+			out.Enabled = false
+		} else {
+			out.Harnesses = hs
+		}
+	}
+	*m = out
+	return nil
+}
+
 // HookDef represents a hook folder together with its parsed manifest and scanned script metadata.
 type HookDef struct {
 	Name          kernel.Slug

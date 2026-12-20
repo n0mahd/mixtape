@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -275,5 +277,191 @@ func TestCookieHubRustBinaryVaultRoundTripPruneAndSameOptimization(t *testing.T)
 	}
 	if len(mismatchPull.Cookies) != 0 {
 		t.Fatalf("expected domain-mismatch vault bundle to be rejected, got %d cookies", len(mismatchPull.Cookies))
+	}
+}
+
+func TestClientsRetiredGeminiCompat(t *testing.T) {
+	// 1. Legacy clients.json containing retired "gemini" / "gemini-cli" in report.harnesses
+	// and report.outside must load all paired machines cleanly with retired entries stripped.
+	dir := t.TempDir()
+	tokA := strings.Repeat("1", 64)
+	tokB := strings.Repeat("2", 64)
+	legacyClientsJSON := `[
+  {
+    "id": "client-a",
+    "machine": "laptop",
+    "user": "dev",
+    "token_hash": "` + sha256Hex16(tokA) + `",
+    "paired": 1700000001,
+    "last_seen": 1700000100,
+    "report": {
+      "release": 5,
+      "at": 1700000100,
+      "harnesses": [
+        {
+          "kind": "claude-code",
+          "present": true,
+          "skills_from_mixtape": 3,
+          "skills_outside": 0,
+          "broken": 0,
+          "instructions": "linked",
+          "hooks_managed": 1
+        },
+        {
+          "kind": "gemini",
+          "present": true,
+          "skills_from_mixtape": 2,
+          "skills_outside": 1,
+          "broken": 0,
+          "instructions": "linked",
+          "hooks_managed": 1,
+          "hooks_outside": [{"event": "BeforeTool", "command": "echo old", "config": "~/.gemini/settings.json"}],
+          "mcp_outside": [{"name": "legacy-mcp", "file": "~/.gemini/settings.json", "shown": "legacy-mcp"}]
+        },
+        {
+          "kind": "gemini-cli",
+          "present": true,
+          "skills_from_mixtape": 0,
+          "skills_outside": 0,
+          "broken": 0,
+          "instructions": "missing"
+        },
+        {
+          "kind": "antigravity",
+          "present": true,
+          "skills_from_mixtape": 4,
+          "skills_outside": 0,
+          "broken": 0,
+          "instructions": "linked",
+          "hooks_managed": 2
+        }
+      ],
+      "problems": [],
+      "outside": [
+        {
+          "name": "gemini-only-skill",
+          "path": "~/.gemini/skills/gemini-only-skill",
+          "kind": "folder",
+          "agents": ["gemini"]
+        },
+        {
+          "name": "shared-skill",
+          "path": "~/.agents/skills/shared-skill",
+          "kind": "folder",
+          "agents": ["codex", "gemini"]
+        }
+      ]
+    }
+  },
+  {
+    "id": "client-b",
+    "machine": "workstation",
+    "user": "dev",
+    "token_hash": "` + sha256Hex16(tokB) + `",
+    "paired": 1700000002,
+    "last_seen": 1700000200,
+    "report": null
+  }
+]`
+	if err := os.WriteFile(filepath.Join(dir, "clients.json"), []byte(legacyClientsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	clients := OpenClients(dir)
+	list := clients.List()
+	if len(list) != 2 {
+		t.Fatalf("OpenClients loaded %d clients, want 2", len(list))
+	}
+	if _, ok := clients.Authenticate(http.Header{"Authorization": []string{"Bearer " + tokA}}); !ok {
+		t.Fatal("client-a token failed auth after loading legacy clients.json")
+	}
+	if _, ok := clients.Authenticate(http.Header{"Authorization": []string{"Bearer " + tokB}}); !ok {
+		t.Fatal("client-b token failed auth after loading legacy clients.json")
+	}
+	repA := list[0].Report
+	if repA == nil {
+		t.Fatal("client-a report is nil")
+	}
+	var gotKinds []kernel.HarnessKind
+	for _, hr := range repA.Harnesses {
+		gotKinds = append(gotKinds, hr.Kind)
+	}
+	wantKinds := []kernel.HarnessKind{kernel.HarnessClaudeCode, kernel.HarnessAntigravity}
+	if !slices.Equal(gotKinds, wantKinds) {
+		t.Fatalf("loaded harnesses = %v, want %v", gotKinds, wantKinds)
+	}
+	if len(repA.Outside) != 1 || repA.Outside[0].Name != "shared-skill" ||
+		!slices.Equal(repA.Outside[0].Agents, []kernel.HarnessKind{kernel.HarnessCodex}) {
+		t.Fatalf("loaded outside skills = %+v, want only shared-skill with [codex]", repA.Outside)
+	}
+
+	// 2. POST /api/report with retired "gemini" returns 2xx (204) and strips "gemini" from persisted state.
+	hub := newTestHub(t, PasskeyOnlyAccess())
+	paired, err := hub.state.Writer.Clients.Pair("older-client", "dev", "")
+	if err != nil {
+		t.Fatalf("Pair: %v", err)
+	}
+	legacyReportBody := `{
+  "release": 3,
+  "at": 1700000500,
+  "harnesses": [
+    {"kind": "codex", "present": true, "skills_from_mixtape": 1, "skills_outside": 0, "broken": 0, "instructions": "linked"},
+    {"kind": "gemini", "present": true, "skills_from_mixtape": 1, "skills_outside": 0, "broken": 0, "instructions": "linked", "hooks_outside": [{"event": "BeforeTool", "command": "echo hi", "config": "~/.gemini/settings.json"}]},
+    {"kind": "antigravity", "present": true, "skills_from_mixtape": 2, "skills_outside": 0, "broken": 0, "instructions": "linked"}
+  ],
+  "problems": [],
+  "outside": [
+    {"name": "only-gem", "path": "~/.gemini/skills/only-gem", "kind": "folder", "agents": ["gemini"]},
+    {"name": "both-sk", "path": "~/.agents/skills/both-sk", "kind": "folder", "agents": ["codex", "gemini"]}
+  ]
+}`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/report", strings.NewReader(legacyReportBody))
+	req.Header.Set("Authorization", "Bearer "+paired.Token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	hub.handler.ServeHTTP(rec, req)
+	if rec.Code < 200 || rec.Code >= 300 {
+		t.Fatalf("POST /api/report with retired gemini status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	var persisted Client
+	for _, cl := range hub.state.Writer.Clients.List() {
+		if cl.ID == paired.ID {
+			persisted = cl
+			break
+		}
+	}
+	if persisted.Report == nil {
+		t.Fatal("expected persisted report after POST /api/report")
+	}
+	var gotPostedKinds []kernel.HarnessKind
+	for _, hr := range persisted.Report.Harnesses {
+		gotPostedKinds = append(gotPostedKinds, hr.Kind)
+	}
+	wantPostedKinds := []kernel.HarnessKind{kernel.HarnessCodex, kernel.HarnessAntigravity}
+	if !slices.Equal(gotPostedKinds, wantPostedKinds) {
+		t.Fatalf("persisted harnesses = %v, want %v", gotPostedKinds, wantPostedKinds)
+	}
+	if len(persisted.Report.Outside) != 1 || persisted.Report.Outside[0].Name != "both-sk" ||
+		!slices.Equal(persisted.Report.Outside[0].Agents, []kernel.HarnessKind{kernel.HarnessCodex}) {
+		t.Fatalf("persisted outside = %+v, want only both-sk with [codex]", persisted.Report.Outside)
+	}
+	diskClients, err := os.ReadFile(filepath.Join(hub.stateDir, "clients.json")) // #nosec G304 -- temp test dir
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(diskClients), `"gemini"`) {
+		t.Fatalf("clients.json still contains retired gemini after report: %s", string(diskClients))
+	}
+
+	// 3. Truly unknown harness names like "vim" must still be rejected with 400.
+	unknownBody := `{"release": 3, "at": 1700000501, "harnesses": [{"kind": "vim", "present": true}], "problems": []}`
+	badReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/report", strings.NewReader(unknownBody))
+	badReq.Header.Set("Authorization", "Bearer "+paired.Token)
+	badReq.Header.Set("Content-Type", "application/json")
+	badRec := httptest.NewRecorder()
+	hub.handler.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/report with unknown harness vim status = %d, want 400", badRec.Code)
 	}
 }

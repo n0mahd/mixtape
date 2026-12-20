@@ -40,8 +40,6 @@ const (
 	HarnessGrok
 	// HarnessCursor is Cursor.
 	HarnessCursor
-	// HarnessGemini is Gemini CLI.
-	HarnessGemini
 	// HarnessCopilot is GitHub Copilot CLI.
 	HarnessCopilot
 	// HarnessKiro is Kiro.
@@ -65,7 +63,6 @@ var AllKinds = []Kind{
 	HarnessMuse,
 	HarnessGrok,
 	HarnessCursor,
-	HarnessGemini,
 	HarnessCopilot,
 	HarnessKiro,
 	HarnessT3,
@@ -96,8 +93,6 @@ func (k Kind) ID() string {
 		return "grok"
 	case HarnessCursor:
 		return "cursor"
-	case HarnessGemini:
-		return "gemini"
 	case HarnessCopilot:
 		return "copilot"
 	case HarnessKiro:
@@ -138,8 +133,6 @@ func (k Kind) DisplayName() string {
 		return "Grok Build"
 	case HarnessCursor:
 		return "Cursor"
-	case HarnessGemini:
-		return "Gemini CLI"
 	case HarnessCopilot:
 		return "Copilot CLI"
 	case HarnessKiro:

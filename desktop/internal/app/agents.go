@@ -26,7 +26,6 @@ var harnessMarkers = []DetectedAgent{
 	{ID: "muse", Name: "Muse", Marker: ".muse"},
 	{ID: "grok-build", Name: "Grok Build", Marker: ".grok"},
 	{ID: "cursor", Name: "Cursor", Marker: ".cursor"},
-	{ID: "gemini-cli", Name: "Gemini CLI", Marker: ".gemini"},
 	{ID: "copilot-cli", Name: "Copilot CLI", Marker: ".copilot"},
 	{ID: "kiro", Name: "Kiro", Marker: ".kiro"},
 	{ID: "t3-code", Name: "T3 Code", Marker: ".t3", Host: true},

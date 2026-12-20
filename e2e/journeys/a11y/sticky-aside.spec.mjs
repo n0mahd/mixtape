@@ -25,8 +25,8 @@ function stickyAsideSeed(world) {
     ".pi/agent",
     ".gemini/config",
     ".cursor",
-    ".gemini/tmp",
     ".copilot",
+    ".kiro",
   );
 
   // A tall flagged global skill with scripts, extra files, and long prose.

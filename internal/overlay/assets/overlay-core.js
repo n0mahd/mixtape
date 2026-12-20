@@ -39,7 +39,6 @@ export const DEFAULT_AGENTS = [
   { id: "muse", name: "Muse" },
   { id: "grok", name: "Grok Build" },
   { id: "cursor", name: "Cursor" },
-  { id: "gemini", name: "Gemini CLI" },
   { id: "copilot", name: "Copilot CLI" },
   { id: "kiro", name: "Kiro" },
 ];

@@ -54,7 +54,7 @@ test("pairs laptop + workstation and reports zero-secret outside instructions an
   await sendNow(owner);
 
   laptop = machine(world, "laptop");
-  installHarnesses(laptop, ["claude", "codex", "gemini"]);
+  installHarnesses(laptop, ["claude", "codex", "copilot"]);
   await pairMachine(owner, world, laptop);
 
   workstation = machine(world, "workstation");
@@ -67,8 +67,8 @@ test("pairs laptop + workstation and reports zero-secret outside instructions an
     `# Laptop Codex\nPrefer small commits. ${BODY_CANARY}\n`,
   );
   write(
-    path.join(laptop.home, ".gemini/GEMINI.md"),
-    `# Leaky Gemini\nTOKEN=${FAKE_SECRET}\n`,
+    path.join(laptop.home, ".copilot/copilot-instructions.md"),
+    `# Leaky Copilot\nTOKEN=${FAKE_SECRET}\n`,
   );
   write(
     path.join(workstation.home, ".codex/AGENTS.md"),
