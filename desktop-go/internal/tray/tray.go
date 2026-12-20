@@ -1,19 +1,65 @@
-// Package tray provides the resident system tray / menubar integration for mixtape-desktop:
+// Package tray provides the resident 9-item system tray / menubar integration for mixtape-desktop:
 //   - Linux: 100% pure-Go CGO_ENABLED=0 D-Bus StatusNotifierItem + DBusMenu (zero GTK/AppIndicator).
-//   - macOS: native AppKit NSStatusItem + LocalAuthentication (Touch ID) bridge.
+//   - macOS: native AppKit NSStatusItem + Dock reopen delegate (zero WebKit).
 package tray
 
-// Callbacks receives user interactions from the system tray icon and menu.
+// MenuItemID identifies each of the 9 items in Mixtape Desktop's system tray menu.
+type MenuItemID string
+
+// Standard 9-item tray menu identifiers.
+const (
+	ItemStatus  MenuItemID = "status"
+	ItemOpen    MenuItemID = "open"
+	ItemHome    MenuItemID = "home"
+	ItemReload  MenuItemID = "reload"
+	ItemMachine MenuItemID = "machine"
+	ItemHub     MenuItemID = "hub"
+	ItemSync    MenuItemID = "sync"
+	ItemUpdates MenuItemID = "updates"
+	ItemQuit    MenuItemID = "quit"
+)
+
+// MenuState holds the dynamic text, enabled state, and tooltip of the 9-item tray menu.
+type MenuState struct {
+	StatusText        string
+	Tooltip           string
+	HomeEnabled       bool
+	ReloadEnabled     bool
+	HubBrowserEnabled bool
+	SyncEnabled       bool
+	SyncLabel         string
+	UpdatesLabel      string
+}
+
+// DefaultMenuState returns the initial menu state before the first status poll completes.
+func DefaultMenuState() MenuState {
+	return MenuState{
+		StatusText:   "Mixtape",
+		Tooltip:      "Mixtape",
+		SyncLabel:    "Sync now",
+		UpdatesLabel: "Check for updates…",
+	}
+}
+
+// Callbacks receives user interactions from all 9 tray menu items and OS reopen events.
 type Callbacks struct {
-	OnOpen        func()
-	OnThisMachine func()
-	OnQuit        func()
+	OnOpen          func()
+	OnHome          func()
+	OnReload        func()
+	OnThisMachine   func()
+	OnOpenInBrowser func()
+	OnSync          func()
+	OnUpdates       func()
+	OnQuit          func()
+	OnReopen        func()
 }
 
 // Handle represents an active (or gracefully unavailable) system tray registration.
 type Handle interface {
 	// Active reports whether a system tray icon was successfully registered with the OS/session.
 	Active() bool
+	// Update updates the dynamic labels, enabled flags, and tooltip of the 9-item tray menu.
+	Update(state MenuState)
 	// Close tears down the tray registration cleanly.
 	Close() error
 }

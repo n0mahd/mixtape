@@ -1,0 +1,604 @@
+//go:build unix
+
+package updater
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type tarSpec struct {
+	name     string
+	body     []byte
+	typeflag byte
+	linkname string
+	mode     int64
+	pax      map[string]string
+}
+
+func buildTarGz(t *testing.T, specs []tarSpec) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, s := range specs {
+		tf := s.typeflag
+		if tf == 0 {
+			tf = tar.TypeReg
+		}
+		mode := s.mode
+		if mode == 0 {
+			if tf == tar.TypeDir {
+				mode = 0o755
+			} else {
+				mode = 0o755
+			}
+		}
+		hdr := &tar.Header{
+			Name:       s.name,
+			Typeflag:   tf,
+			Linkname:   s.linkname,
+			Mode:       mode,
+			Size:       int64(len(s.body)),
+			PAXRecords: s.pax,
+		}
+		if tf == tar.TypeDir || tf == tar.TypeSymlink || tf == tar.TypeLink {
+			hdr.Size = 0
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("write tar header %q: %v", s.name, err)
+		}
+		if tf == tar.TypeReg && len(s.body) > 0 {
+			if _, err := tw.Write(s.body); err != nil {
+				t.Fatalf("write tar body %q: %v", s.name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func makeRawTarBlock(name string, typeflag byte, size int64) [512]byte {
+	var b [512]byte
+	copy(b[0:100], name)
+	copy(b[100:108], "0000755\x00")
+	copy(b[108:116], "0000000\x00")
+	copy(b[116:124], "0000000\x00")
+	copy(b[124:136], fmt.Sprintf("%011o\x00", size))
+	copy(b[136:148], "00000000000\x00")
+	for i := 148; i < 156; i++ {
+		b[i] = ' '
+	}
+	b[156] = typeflag
+	copy(b[257:263], "ustar\x00")
+	copy(b[263:265], "00")
+	var sum int
+	for _, c := range b {
+		sum += int(c)
+	}
+	copy(b[148:156], fmt.Sprintf("%06o\x00 ", sum))
+	return b
+}
+
+func buildRawPAXLinkpathTarGz(t *testing.T) []byte {
+	t.Helper()
+	var raw bytes.Buffer
+	paxRec := "23 linkpath=/etc/shadow\n"
+	paxHdr := makeRawTarBlock("PaxHeader/mixtape-desktop", 'x', int64(len(paxRec)))
+	raw.Write(paxHdr[:])
+	raw.WriteString(paxRec)
+	if pad := 512 - (len(paxRec) % 512); pad < 512 {
+		raw.Write(make([]byte, pad))
+	}
+	body := []byte("elf")
+	fileHdr := makeRawTarBlock("mixtape-desktop", '0', int64(len(body)))
+	raw.Write(fileHdr[:])
+	raw.Write(body)
+	raw.Write(make([]byte, 512-len(body)))
+	raw.Write(make([]byte, 1024))
+
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	if _, err := gz.Write(raw.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return gzBuf.Bytes()
+}
+
+func sha256HexBytes(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func TestSemVerParsingAndComparison(t *testing.T) {
+	if !IsNewer("0.1.0", "v0.1.1") {
+		t.Fatal("0.1.1 should be newer than 0.1.0")
+	}
+	if IsNewer("0.1.5", "v0.1.5") || IsNewer("0.1.5", "0.1.4") {
+		t.Fatal("equal or older versions must never be offered")
+	}
+	if !IsNewer("0.1.0-rc.1", "0.1.0") || !IsNewer("0.1.0-rc.1", "0.1.0-rc.2") {
+		t.Fatal("prerelease ordering failed")
+	}
+	for _, bad := range []string{"", "1.2", "1.2.3.4", "v1.2.x", "1.2.3 ", "1.2.3\n"} {
+		if _, ok := ParseSemVer(bad); ok {
+			t.Fatalf("accepted invalid semver %q", bad)
+		}
+	}
+}
+
+func TestStrictHTTPSAllowlistAndRedirectRefusal(t *testing.T) {
+	// Plain HTTP server (must be refused as initial URL and as redirect hop).
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer plainSrv.Close()
+
+	// Second TLS server on a different port to test cross-port redirect refusal.
+	otherPortSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otherPortSrv.Close()
+
+	// Disallowed HTTPS host simulated via second TLS server (different host check).
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downgrade/releases/latest":
+			http.Redirect(w, r, plainSrv.URL+"/releases/tag/v9.9.9", http.StatusFound)
+		case "/evil-host/releases/latest":
+			http.Redirect(w, r, "https://evil.example/releases/tag/v9.9.9", http.StatusFound)
+		case "/cross-port/releases/latest":
+			http.Redirect(w, r, otherPortSrv.URL+"/cross-port/releases/tag/v9.9.9", http.StatusFound)
+		case "/cross-port-dl":
+			http.Redirect(w, r, otherPortSrv.URL+"/dl/SHA256SUMS", http.StatusFound)
+		case "/loop/releases/latest":
+			http.Redirect(w, r, "/loop/releases/latest", http.StatusFound)
+		case "/good/releases/latest":
+			http.Redirect(w, r, "/good/releases/tag/v2.4.0", http.StatusFound)
+		case "/good/releases/tag/v2.4.0":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	ctx := context.Background()
+	tr := tlsSrv.Client().Transport
+
+	// 1. Plain http:// override refused immediately.
+	if _, err := ResolveRelease(ctx, tr, plainSrv.URL+"/releases/latest"); err == nil {
+		t.Fatal("expected plain http:// release override to be refused")
+	}
+
+	// 2. HTTPS -> HTTP redirect downgrade refused.
+	if _, err := ResolveRelease(ctx, tr, tlsSrv.URL+"/downgrade/releases/latest"); err == nil {
+		t.Fatal("expected https -> http redirect downgrade to be refused")
+	}
+
+	// 3. Redirect to disallowed external host refused.
+	if _, err := ResolveRelease(ctx, tr, tlsSrv.URL+"/evil-host/releases/latest"); err == nil {
+		t.Fatal("expected redirect to evil.example to be refused")
+	}
+
+	// 4. Cross-port redirect on same host from override URL refused fail-closed.
+	if _, err := ResolveRelease(ctx, tr, tlsSrv.URL+"/cross-port/releases/latest"); err == nil {
+		t.Fatal("expected cross-port redirect from override URL to be refused")
+	}
+
+	// 5. Cross-port redirect during downloadText refused fail-closed.
+	overrideURL, parseErr := ValidateHTTPSURL(tlsSrv.URL)
+	if parseErr != nil {
+		t.Fatal(parseErr)
+	}
+	if _, dlErr := downloadText(ctx, tr, tlsSrv.URL+"/cross-port-dl", CanonicalHTTPSAuthority(overrideURL), MaxTextBytes); dlErr == nil {
+		t.Fatal("expected cross-port redirect in downloadText to be refused")
+	}
+
+	// 6. Redirect loop (>5 hops) refused.
+	if _, loopErr := ResolveRelease(ctx, tr, tlsSrv.URL+"/loop/releases/latest"); loopErr == nil {
+		t.Fatal("expected redirect loop to be refused")
+	}
+
+	// 7. Valid same-host/same-port HTTPS redirect accepted and pinned to tag v2.4.0.
+	rel, err := ResolveRelease(ctx, tr, tlsSrv.URL+"/good/releases/latest")
+	if err != nil {
+		t.Fatalf("expected valid TLS redirect to succeed, got: %v", err)
+	}
+	if rel.Tag != "v2.4.0" || rel.DownloadBase != tlsSrv.URL+"/good/releases/download/v2.4.0" {
+		t.Fatalf("unexpected resolved release: %+v", rel)
+	}
+}
+
+func TestValidateReleaseURLPortPinning(t *testing.T) {
+	// Allowed GitHub release hosts on default or explicit port 443.
+	for _, okURL := range []string{
+		"https://github.com/n0mahd/mixtape/releases/latest",
+		"https://github.com:443/n0mahd/mixtape/releases/latest",
+		"https://objects.githubusercontent.com/github-production-release-asset/123",
+		"https://objects.githubusercontent.com:443/github-production-release-asset/123",
+		"https://release-assets.githubusercontent.com/asset.tar.gz",
+		"https://github-releases.githubusercontent.com/asset.tar.gz",
+	} {
+		if _, err := ValidateReleaseURL(okURL, ""); err != nil {
+			t.Fatalf("ValidateReleaseURL(%q, \"\") unexpected error: %v", okURL, err)
+		}
+	}
+
+	// Non-443 ports on allowlisted GitHub hosts MUST be rejected fail-closed.
+	for _, badURL := range []string{
+		"https://github.com:8443/n0mahd/mixtape/releases/latest",
+		"https://objects.githubusercontent.com:8443/asset.tar.gz",
+		"https://release-assets.githubusercontent.com:8080/asset.tar.gz",
+		"https://github-releases.githubusercontent.com:9443/asset.tar.gz",
+		"http://github.com/n0mahd/mixtape/releases/latest",
+		"https://evil.example/n0mahd/mixtape/releases/latest",
+	} {
+		if _, err := ValidateReleaseURL(badURL, ""); err == nil {
+			t.Fatalf("ValidateReleaseURL(%q, \"\") should have failed", badURL)
+		}
+	}
+
+	// Override authority enforces exact canonical host:port matching.
+	if _, err := ValidateReleaseURL("https://127.0.0.1:12345/releases/tag/v1.0.0", "127.0.0.1:12345"); err != nil {
+		t.Fatalf("expected exact override host:port match to succeed: %v", err)
+	}
+	if _, err := ValidateReleaseURL("https://127.0.0.1:9999/releases/tag/v1.0.0", "127.0.0.1:12345"); err == nil {
+		t.Fatal("expected cross-port override URL (127.0.0.1:12345 -> 127.0.0.1:9999) to be rejected")
+	}
+	if _, err := ValidateReleaseURL("https://mirror.example.com:443/releases/tag/v1.0.0", "mirror.example.com"); err != nil {
+		t.Fatalf("expected canonical default port 443 match to succeed: %v", err)
+	}
+	if _, err := ValidateReleaseURL("https://mirror.example.com:8443/releases/tag/v1.0.0", "mirror.example.com"); err == nil {
+		t.Fatal("expected non-443 port against default-443 override to be rejected")
+	}
+
+	// Initial non-443 GitHub URL rejected by downloadText & downloadFileWithSHA256.
+	ctx := context.Background()
+	if _, err := downloadText(ctx, nil, "https://github.com:8443/n0mahd/mixtape/releases/download/v1.0.0/SHA256SUMS", "", MaxTextBytes); err == nil {
+		t.Fatal("expected downloadText to reject https://github.com:8443")
+	}
+	if _, _, err := downloadFileWithSHA256(ctx, nil, "https://objects.githubusercontent.com:8443/asset.tar.gz", "", filepath.Join(t.TempDir(), "out"), MaxArchiveBytes); err == nil {
+		t.Fatal("expected downloadFileWithSHA256 to reject https://objects.githubusercontent.com:8443")
+	}
+}
+
+func TestMaliciousTarGzRefusal(t *testing.T) {
+	tmp, err := os.MkdirTemp("/tmp", "mt-tar-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if rmErr := os.RemoveAll(tmp); rmErr != nil {
+			t.Logf("cleanup %s: %v", tmp, rmErr)
+		}
+	})
+
+	cases := []struct {
+		name     string
+		platform DesktopPlatform
+		specs    []tarSpec
+	}{
+		{
+			name:     "symlink entry",
+			platform: PlatformLinuxX8664,
+			specs: []tarSpec{
+				{name: "mixtape-desktop", body: []byte("elf")},
+				{name: "mixtape-passkey-helper", typeflag: tar.TypeSymlink, linkname: "/etc/passwd"},
+			},
+		},
+		{
+			name:     "hardlink entry",
+			platform: PlatformLinuxX8664,
+			specs: []tarSpec{
+				{name: "mixtape-desktop", body: []byte("elf")},
+				{name: "mixtape-passkey-helper", typeflag: tar.TypeLink, linkname: "mixtape-desktop"},
+			},
+		},
+		{
+			name:     "parent traversal",
+			platform: PlatformLinuxX8664,
+			specs: []tarSpec{
+				{name: "../escape", body: []byte("evil")},
+			},
+		},
+		{
+			name:     "absolute path",
+			platform: PlatformLinuxX8664,
+			specs: []tarSpec{
+				{name: "/usr/local/bin/mixtape-desktop", body: []byte("evil")},
+			},
+		},
+		{
+			name:     "appledouble dot-underscore",
+			platform: PlatformLinuxX8664,
+			specs: []tarSpec{
+				{name: "mixtape-desktop", body: []byte("elf")},
+				{name: "._mixtape-desktop", body: []byte("mac-junk")},
+			},
+		},
+		{
+			name:     "duplicate entry",
+			platform: PlatformLinuxX8664,
+			specs: []tarSpec{
+				{name: "mixtape-desktop", body: []byte("elf1")},
+				{name: "mixtape-desktop", body: []byte("elf2")},
+			},
+		},
+		{
+			name:     "unexpected file in linux archive",
+			platform: PlatformLinuxX8664,
+			specs: []tarSpec{
+				{name: "mixtape-desktop", body: []byte("elf")},
+				{name: "postinstall.sh", body: []byte("id")},
+			},
+		},
+		{
+			name:     "macos outside Mixtape.app",
+			platform: PlatformMacosAarch64,
+			specs: []tarSpec{
+				{name: "Mixtape.app/Contents/MacOS/mixtape-desktop", body: []byte("macho")},
+				{name: "Other.app/evil", body: []byte("bad")},
+			},
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			archivePath := filepath.Join(tmp, fmt.Sprintf("bad-%d.tar.gz", i))
+			if err := os.WriteFile(archivePath, buildTarGz(t, tc.specs), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			extractDir := filepath.Join(tmp, fmt.Sprintf("extract-%d", i))
+			if err := os.Mkdir(extractDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateAndExtractArchive(archivePath, extractDir, tc.platform); err == nil {
+				t.Fatalf("expected %s to be refused", tc.name)
+			}
+			entries, rdErr := os.ReadDir(extractDir)
+			if rdErr != nil {
+				t.Fatal(rdErr)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("Pass 1 should have prevented creating any files, found %d", len(entries))
+			}
+		})
+	}
+
+	// Raw PAX extended header ('x') carrying linkpath=/etc/shadow MUST be refused.
+	t.Run("raw pax linkpath header", func(t *testing.T) {
+		paxArchive := filepath.Join(tmp, "pax-linkpath.tar.gz")
+		if err := os.WriteFile(paxArchive, buildRawPAXLinkpathTarGz(t), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		paxDir := filepath.Join(tmp, "extract-pax")
+		if err := os.Mkdir(paxDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateAndExtractArchive(paxArchive, paxDir, PlatformLinuxX8664); err == nil {
+			t.Fatal("expected raw PAX linkpath header to be refused")
+		}
+	})
+
+	// Exceeding MaxArchiveEntries (512) MUST be refused before extraction.
+	var many []tarSpec
+	many = append(many, tarSpec{name: "Mixtape.app/Contents/MacOS/mixtape-desktop", body: []byte("bin")})
+	for i := range MaxArchiveEntries + 5 {
+		many = append(many, tarSpec{name: fmt.Sprintf("Mixtape.app/Contents/Resources/f%d", i), body: []byte("x")})
+	}
+	manyPath := filepath.Join(tmp, "many.tar.gz")
+	if err := os.WriteFile(manyPath, buildTarGz(t, many), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manyDir := filepath.Join(tmp, "extract-many")
+	if err := os.Mkdir(manyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateAndExtractArchive(manyPath, manyDir, PlatformMacosAarch64); err == nil {
+		t.Fatal("expected >512-entry archive to be refused")
+	}
+}
+
+func TestDownloadVerifyAtomicSwapAndRollback(t *testing.T) {
+	tmp, err := os.MkdirTemp("/tmp", "mt-upd-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if rmErr := os.RemoveAll(tmp); rmErr != nil {
+			t.Logf("cleanup %s: %v", tmp, rmErr)
+		}
+	})
+
+	installDir := filepath.Join(tmp, "bin")
+	if mkErr := os.MkdirAll(installDir, 0o755); mkErr != nil { // #nosec G301 -- test bin dir
+		t.Fatal(mkErr)
+	}
+	exePath := filepath.Join(installDir, "mixtape-desktop")
+	uiPath := filepath.Join(installDir, "mixtape-desktop-ui")
+	helperPath := filepath.Join(installDir, "mixtape-passkey-helper")
+	if wErr := os.WriteFile(exePath, []byte("old-desktop-v1"), 0o755); wErr != nil { // #nosec G306
+		t.Fatal(wErr)
+	}
+	if wErr := os.WriteFile(uiPath, []byte("old-ui-v1"), 0o755); wErr != nil { // #nosec G306
+		t.Fatal(wErr)
+	}
+	if wErr := os.WriteFile(helperPath, []byte("old-helper-v1"), 0o755); wErr != nil { // #nosec G306
+		t.Fatal(wErr)
+	}
+
+	goodTar := buildTarGz(t, []tarSpec{
+		{name: "mixtape-desktop", body: []byte("new-desktop-v2")},
+		{name: "mixtape-desktop-ui", body: []byte("new-ui-v2")},
+		{name: "mixtape-passkey-helper", body: []byte("new-helper-v2")},
+	})
+	goodSHA := sha256HexBytes(goodTar)
+	assetName := PlatformLinuxX8664.AssetName()
+
+	badSums := strings.Repeat("0", 64) + "  " + assetName + "\n"
+	goodSums := goodSHA + "  " + assetName + "\n"
+	serveBadSums := true
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dl/SHA256SUMS":
+			if serveBadSums {
+				if _, wErr := w.Write([]byte(badSums)); wErr != nil {
+					_ = wErr
+				}
+			} else {
+				if _, wErr := w.Write([]byte(goodSums)); wErr != nil {
+					_ = wErr
+				}
+			}
+		case "/dl/" + assetName:
+			if _, wErr := w.Write(goodTar); wErr != nil {
+				_ = wErr
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	u, err := ValidateHTTPSURL(tlsSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := InstallTarget{
+		Kind:       TargetLinuxBinary,
+		ExePath:    exePath,
+		InstallDir: installDir,
+		Home:       tmp,
+	}
+	rel := ResolvedRelease{
+		Tag:          "v2.0.0",
+		DownloadBase: tlsSrv.URL + "/dl",
+		ReleaseURL:   tlsSrv.URL + "/releases/tag/v2.0.0",
+	}
+
+	// 1. Bad SHA256SUMS MUST fail closed and leave existing binaries untouched.
+	_, err = DownloadAndApplyFromRelease(context.Background(), tlsSrv.Client().Transport, CanonicalHTTPSAuthority(u), rel, PlatformLinuxX8664, target, MaxArchiveBytes, nil)
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "sha-256 verification failed") {
+		t.Fatalf("expected SHA-256 failure, got %v", err)
+	}
+	gotOld, rOldErr := os.ReadFile(exePath) // #nosec G304 -- test binary
+	if rOldErr != nil || string(gotOld) != "old-desktop-v1" {
+		t.Fatalf("binary modified despite SHA-256 mismatch: %q (err=%v)", gotOld, rOldErr)
+	}
+
+	// 2. Valid SHA256SUMS swaps all three binaries atomically!
+	serveBadSums = false
+	var stages []UpdateState
+	outcome, err := DownloadAndApplyFromRelease(context.Background(), tlsSrv.Client().Transport, CanonicalHTTPSAuthority(u), rel, PlatformLinuxX8664, target, MaxArchiveBytes, func(st UpdateState) {
+		stages = append(stages, st)
+	})
+	if err != nil {
+		t.Fatalf("DownloadAndApplyFromRelease failed: %v", err)
+	}
+	if outcome.Version != "2.0.0" || outcome.SHA256 != goodSHA {
+		t.Fatalf("unexpected outcome: %+v", outcome)
+	}
+	if len(stages) != 2 || stages[0] != StateDownloading || stages[1] != StateInstalling {
+		t.Fatalf("unexpected stages: %+v", stages)
+	}
+	for p, want := range map[string]string{
+		exePath:    "new-desktop-v2",
+		uiPath:     "new-ui-v2",
+		helperPath: "new-helper-v2",
+	} {
+		b, rErr := os.ReadFile(p) // #nosec G304 -- test binary
+		if rErr != nil || string(b) != want {
+			t.Fatalf("%s = %q (err=%v), want %q", p, string(b), rErr, want)
+		}
+	}
+
+	// 3. Deterministic rollback: simulate failure on final mixtape-desktop rename -> ALL siblings restored!
+	extractDir := filepath.Join(tmp, "rollback-extract")
+	if mkErr := os.Mkdir(extractDir, 0o700); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(extractDir, "mixtape-desktop"), []byte("v3-desktop"), 0o755); wErr != nil { // #nosec G306
+		t.Fatal(wErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(extractDir, "mixtape-desktop-ui"), []byte("v3-ui"), 0o755); wErr != nil { // #nosec G306
+		t.Fatal(wErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(extractDir, "mixtape-passkey-helper"), []byte("v3-helper"), 0o755); wErr != nil { // #nosec G306
+		t.Fatal(wErr)
+	}
+
+	err = applyLinuxExtracted(extractDir, exePath, installDir, tmp, func(src, dst string) error {
+		if dst == exePath {
+			return errors.New("simulated EXDEV on final swap")
+		}
+		return os.Rename(src, dst)
+	})
+	if err == nil {
+		t.Fatal("expected simulated rename failure")
+	}
+	for p, want := range map[string]string{
+		exePath:    "new-desktop-v2",
+		uiPath:     "new-ui-v2",
+		helperPath: "new-helper-v2",
+	} {
+		b, rErr := os.ReadFile(p) // #nosec G304 -- test binary
+		if rErr != nil || string(b) != want {
+			t.Fatalf("rollback failed for %s: got %q (err=%v), want %q", p, string(b), rErr, want)
+		}
+	}
+
+	// 4. macOS .app bundle atomic swap + rollback test.
+	appsDir := filepath.Join(tmp, "Applications")
+	bundlePath := filepath.Join(appsDir, "Mixtape.app")
+	if mkErr := os.MkdirAll(filepath.Join(bundlePath, "Contents", "MacOS"), 0o755); mkErr != nil { // #nosec G301 -- test bundle dir
+		t.Fatal(mkErr)
+	}
+	origMacBin := filepath.Join(bundlePath, "Contents", "MacOS", "mixtape-desktop")
+	if wErr := os.WriteFile(origMacBin, []byte("mac-v1"), 0o755); wErr != nil { // #nosec G306
+		t.Fatal(wErr)
+	}
+
+	macExtract := filepath.Join(tmp, "mac-extract")
+	if mkErr := os.MkdirAll(filepath.Join(macExtract, "Mixtape.app", "Contents", "MacOS"), 0o755); mkErr != nil { // #nosec G301 -- test bundle dir
+		t.Fatal(mkErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(macExtract, "Mixtape.app", "Contents", "MacOS", "mixtape-desktop"), []byte("mac-v2"), 0o755); wErr != nil { // #nosec G306
+		t.Fatal(wErr)
+	}
+
+	err = applyMacosExtracted(macExtract, bundlePath, appsDir, func(src, dst string) error {
+		if dst == bundlePath {
+			return errors.New("simulated macOS bundle swap failure")
+		}
+		return os.Rename(src, dst)
+	})
+	if err == nil {
+		t.Fatal("expected simulated macOS swap failure")
+	}
+	restoredMac, err := os.ReadFile(origMacBin) // #nosec G304 -- test bundle binary
+	if err != nil || string(restoredMac) != "mac-v1" {
+		t.Fatalf("macOS rollback failed: got %q (err=%v), want mac-v1", string(restoredMac), err)
+	}
+}

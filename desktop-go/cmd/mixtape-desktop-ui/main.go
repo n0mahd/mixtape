@@ -2,14 +2,17 @@
 
 // Command mixtape-desktop-ui is the on-demand native WebView child process spawned by
 // mixtape-desktop. It reads its ephemeral 256-bit IPC bearer token exclusively from an
-// inherited pipe file descriptor (never argv or env) and exits 0 on window close so the
-// OS kernel immediately reclaims 100% of WebKit / WKWebView memory.
+// inherited pipe file descriptor (never argv or env), subscribes to live daemon control
+// events (navigate, focus, reload, update status push, main events, close), and exits 0
+// on window close so the OS kernel immediately reclaims 100% of WebKit / WKWebView memory.
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 
 	"github.com/n0mahd/mixtape/desktop-go/internal/ipc"
@@ -35,20 +38,100 @@ func main() {
 
 	client := ipc.NewClient(cfg)
 	defer client.Close()
-	initScript := policy.BuildInitScript(cfg.HubOrigin, cfg.BackendName, "", bridgeNonce)
-	ua := policy.UserAgent(cfg.ClientID)
+
+	mode := cfg.EffectiveMode()
+	var initScript string
+	var ua string
+	switch mode {
+	case policy.ModeHub:
+		initScript = policy.BuildInitScript(cfg.HubOrigin, cfg.BackendName, cfg.CredentialBackend, bridgeNonce)
+		ua = policy.UserAgent(cfg.ClientID)
+	case policy.ModeMain, policy.ModePasskeyPrompt:
+		initScript = policy.BuildMainInitScript(cfg.MainOrigin, bridgeNonce)
+		ua = policy.UserAgent("")
+	}
+
+	subCtx, subCancel := context.WithCancel(context.Background())
+	defer subCancel()
+
+	go func() {
+		if subErr := client.Subscribe(subCtx, func(ev ipc.ControlEvent) {
+			switch ev.Kind {
+			case ipc.EventNavigate:
+				if ev.URL == "" {
+					return
+				}
+				u, parseErr := url.Parse(ev.URL)
+				if parseErr != nil {
+					return
+				}
+				allowed := cfg.HubOrigin
+				if mode != policy.ModeHub {
+					allowed = cfg.MainOrigin
+				}
+				if policy.OnHub(u, allowed) {
+					webview.Navigate(ev.URL)
+				}
+			case ipc.EventFocus:
+				webview.Focus()
+			case ipc.EventReload:
+				webview.Reload()
+			case ipc.EventEvalUpdate:
+				if mode == policy.ModeHub && len(ev.Payload) > 0 {
+					if js := policy.BuildHubUpdateStatusPushScript(cfg.HubOrigin, ev.Payload); js != "" {
+						webview.Eval(js)
+					}
+				}
+			case ipc.EventMainEvent:
+				if mode == policy.ModeMain && ev.Event != "" {
+					if js := policy.BuildMainEventPushScript(cfg.MainOrigin, ev.Event, ev.Payload); js != "" {
+						webview.Eval(js)
+					}
+				}
+			case ipc.EventClose:
+				webview.Close()
+			}
+		}); subErr != nil {
+			_ = subErr
+		}
+	}()
+
+	title := cfg.Title
+	if title == "" {
+		title = "Mixtape"
+	}
+	width := cfg.Width
+	if width <= 0 {
+		width = policy.DefaultWindowWidth
+	}
+	height := cfg.Height
+	if height <= 0 {
+		height = policy.DefaultWindowHeight
+	}
+	minWidth := cfg.MinWidth
+	if minWidth <= 0 {
+		minWidth = policy.MinWindowWidth
+	}
+	minHeight := cfg.MinHeight
+	if minHeight <= 0 {
+		minHeight = policy.MinWindowHeight
+	}
 
 	err = webview.Run(webview.Config{
-		Title:           "Mixtape",
+		Title:           title,
+		WindowMode:      mode,
 		HubOrigin:       cfg.HubOrigin,
+		MainOrigin:      cfg.MainOrigin,
 		InitialURL:      cfg.InitialURL,
 		UserAgent:       ua,
 		InitScript:      initScript,
 		BridgeNonce:     bridgeNonce,
-		Width:           policy.DefaultWindowWidth,
-		Height:          policy.DefaultWindowHeight,
-		MinWidth:        policy.MinWindowWidth,
-		MinHeight:       policy.MinWindowHeight,
+		Width:           width,
+		Height:          height,
+		MinWidth:        minWidth,
+		MinHeight:       minHeight,
+		NonResizable:    cfg.NonResizable,
+		AlwaysOnTop:     cfg.AlwaysOnTop,
 		DarkMode:        cfg.DarkMode,
 		AutoCloseTestMS: cfg.AutoCloseTestMS,
 		OnIPC: func(method, nativeURL string, params json.RawMessage) (any, error) {

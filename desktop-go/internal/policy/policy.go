@@ -16,6 +16,21 @@ import (
 //go:embed bridge.js
 var bridgeScriptTemplate string
 
+//go:embed main_bridge.js
+var mainBridgeScriptTemplate string
+
+// WindowMode identifies which isolated WebView mode is running.
+type WindowMode string
+
+const (
+	// ModeHub runs the paired Hub pages (or local Hub /setup/<token> enrollment).
+	ModeHub WindowMode = "hub"
+	// ModeMain runs the embedded local unpaired onboarding / offline fallback UI.
+	ModeMain WindowMode = "main"
+	// ModePasskeyPrompt runs the isolated local Tier B unlock PIN modal.
+	ModePasskeyPrompt WindowMode = "passkey-prompt"
+)
+
 const (
 	// BaseUserAgent ends with the token the hub's passkey.js (MixtapeDesktop/) and
 	// mixtape.js (MixtapeDesktop/2+) look for.
@@ -365,34 +380,116 @@ func VerifyLinuxHelperOrigin(rawURL, expectedOrigin string) error {
 	return nil
 }
 
-// VerifyMethodOrigin enforces the method-specific origin and path policy fail-closed.
+// VerifyMethodOrigin enforces the method-specific origin and path policy fail-closed
+// for the paired Hub window (ModeHub).
 func VerifyMethodOrigin(method, rawURL, expectedOrigin string) error {
-	switch method {
-	case "get_status",
-		"sync_now",
-		"cli_status",
-		"set_cookie_consent",
-		"sync_cookies_now",
-		"launch_cookie_browser",
-		"set_t3_overlay",
-		"set_herdr_overlay",
-		"set_board_remote_actions",
-		"apply_app_theme",
-		"remove_app_theme",
-		"connect_local_hub":
-		return VerifyThisMachineOrigin(rawURL, expectedOrigin)
-	case "get_update_status":
-		return VerifyUpdateStatusOrigin(rawURL, expectedOrigin)
-	case "check_for_updates", "install_app_update", "restart_to_update":
-		return VerifyUpdateActionOrigin(rawURL, expectedOrigin)
-	case "passkey_status", "passkey_create", "passkey_get":
-		_, err := VerifyIPCOrigin(rawURL, expectedOrigin)
-		return err
-	case "install_linux_passkey_helper":
-		return VerifyLinuxHelperOrigin(rawURL, expectedOrigin)
+	return VerifyMethodOriginForMode(ModeHub, method, rawURL, expectedOrigin, "")
+}
+
+// VerifyMethodOriginForMode enforces the exact window-mode, origin, and path policy fail-closed:
+//   - ModePasskeyPrompt: ONLY passkey_prompt_{info,submit,cancel} on mainOrigin.
+//   - ModeMain: ONLY on mainOrigin; allows the 8 main-only onboarding/local-hub IPCs,
+//     all 13 this-machine IPCs, and the 4 updater IPCs; NEVER allows passkey_{status,create,get}
+//     or passkey_prompt_*.
+//   - ModeHub: ONLY on hubOrigin excluding untrusted artifact/preview paths (/a, /s, /board/preview);
+//     allows passkey_{status,create,get} and the 4 updater IPCs on non-artifact pages,
+//     12 this-machine IPCs strictly on /_desktop/this-machine, and install_linux_passkey_helper
+//     strictly on /_desktop/this-machine or /settings; NEVER allows main-only or prompt IPCs.
+func VerifyMethodOriginForMode(mode WindowMode, method, rawURL, hubOrigin, mainOrigin string) error {
+	switch mode {
+	case ModePasskeyPrompt:
+		switch method {
+		case "passkey_prompt_info", "passkey_prompt_submit", "passkey_prompt_cancel":
+			if !isExactLocalOrigin(rawURL, mainOrigin) {
+				return fmt.Errorf("%w: passkey prompt IPC restricted to isolated prompt origin", ErrSecurity)
+			}
+			return nil
+		default:
+			return fmt.Errorf("%w: method %q is forbidden in passkey-prompt window", ErrSecurity, method)
+		}
+	case ModeMain:
+		if !isExactLocalOrigin(rawURL, mainOrigin) {
+			return fmt.Errorf("%w: local onboarding IPC restricted to local main origin", ErrSecurity)
+		}
+		switch method {
+		// 8 main-only onboarding & local-hub setup IPCs
+		case "take_pending_pair",
+			"parse_pair_input",
+			"pair_machine",
+			"open_hub",
+			"open_hub_path",
+			"hub_setup_checks",
+			"open_hub_first_run",
+			"setup_local_hub":
+			return nil
+		// 13 this-machine IPCs (allowed in main fallback too)
+		case "get_status",
+			"sync_now",
+			"cli_status",
+			"set_cookie_consent",
+			"sync_cookies_now",
+			"launch_cookie_browser",
+			"set_t3_overlay",
+			"set_herdr_overlay",
+			"set_board_remote_actions",
+			"apply_app_theme",
+			"remove_app_theme",
+			"connect_local_hub",
+			"install_linux_passkey_helper":
+			return nil
+		// 4 updater IPCs
+		case "get_update_status",
+			"check_for_updates",
+			"install_app_update",
+			"restart_to_update":
+			return nil
+		default:
+			return fmt.Errorf("%w: method %q is forbidden in local onboarding window", ErrSecurity, method)
+		}
+	case ModeHub, "":
+		switch method {
+		case "get_status",
+			"sync_now",
+			"cli_status",
+			"set_cookie_consent",
+			"sync_cookies_now",
+			"launch_cookie_browser",
+			"set_t3_overlay",
+			"set_herdr_overlay",
+			"set_board_remote_actions",
+			"apply_app_theme",
+			"remove_app_theme",
+			"connect_local_hub":
+			return VerifyThisMachineOrigin(rawURL, hubOrigin)
+		case "get_update_status":
+			return VerifyUpdateStatusOrigin(rawURL, hubOrigin)
+		case "check_for_updates", "install_app_update", "restart_to_update":
+			return VerifyUpdateActionOrigin(rawURL, hubOrigin)
+		case "passkey_status", "passkey_create", "passkey_get":
+			_, err := VerifyIPCOrigin(rawURL, hubOrigin)
+			return err
+		case "install_linux_passkey_helper":
+			return VerifyLinuxHelperOrigin(rawURL, hubOrigin)
+		default:
+			return fmt.Errorf("%w: unknown or forbidden hub IPC method %q", ErrSecurity, method)
+		}
 	default:
-		return fmt.Errorf("%w: unknown IPC method %q", ErrSecurity, method)
+		return fmt.Errorf("%w: unsupported window mode %q", ErrSecurity, mode)
 	}
+}
+
+func isExactLocalOrigin(rawURL, expectedOrigin string) bool {
+	if strings.TrimSpace(expectedOrigin) == "" {
+		return false
+	}
+	if strings.ContainsRune(rawURL, 0) || strings.ContainsRune(rawURL, '\\') {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	return OnHub(u, expectedOrigin)
 }
 
 // ValidateOpenPath validates a relative hub path (such as / or /skills) for control sockets and CLI flags.
@@ -561,6 +658,202 @@ func ParsePairURI(raw string) (PairInput, error) {
 		return PairInput{}, err
 	}
 	return PairInput{Hub: hub, Code: code}, nil
+}
+
+// ParsePairCommand parses a mixtape://pair URI, `mxtp pair <hub> <code>`,
+// `mixtaped pair <hub> <code>`, or the hub's one-line curl install command.
+// Exact parity with desktop/src/pairing.rs parse_command.
+func ParsePairCommand(line string) (PairInput, error) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return PairInput{}, errors.New("paste a mixtape://pair link or command from your hub")
+	}
+	if strings.ContainsAny(trimmed, "\n\r") {
+		return PairInput{}, errors.New("paste the link or command as one line")
+	}
+	if len(trimmed) >= 10 && strings.EqualFold(trimmed[:10], "mixtape://") {
+		return ParsePairURI(trimmed)
+	}
+	const shellMeta = ";&$`()<>\\\"{}*?!#~"
+	for i := range len(trimmed) {
+		b := trimmed[i]
+		if b < 0x20 || b == 0x7f || strings.IndexByte(shellMeta, b) != -1 {
+			return PairInput{}, fmt.Errorf("invalid pairing link or command: contains %q", rune(b))
+		}
+	}
+	tokens := strings.Fields(trimmed)
+	if len(tokens) == 0 {
+		return PairInput{}, errors.New("paste a mixtape://pair link or command from your hub")
+	}
+	if tokens[0] == "mxtp" || tokens[0] == "mixtaped" {
+		if len(tokens) != 4 || tokens[1] != "pair" {
+			return PairInput{}, errors.New("expected `mxtp pair <hub address> <code>`")
+		}
+		hub, err := HubOrigin(tokens[2])
+		if err != nil {
+			return PairInput{}, err
+		}
+		code, err := PairingCode(tokens[3])
+		if err != nil {
+			return PairInput{}, err
+		}
+		return PairInput{Hub: hub, Code: code}, nil
+	}
+
+	pipeIdx := -1
+	pipeCount := 0
+	for i, tok := range tokens {
+		if tok == "|" {
+			pipeIdx = i
+			pipeCount++
+		}
+	}
+	if pipeCount != 1 || pipeIdx <= 0 || pipeIdx >= len(tokens)-1 {
+		return PairInput{}, errors.New("paste a mixtape://pair link, `mxtp pair <hub> <code>`, or the hub's install command")
+	}
+	fetch := tokens[:pipeIdx]
+	run := tokens[pipeIdx+1:]
+	if len(run) != 4 || (run[0] != "sh" && run[0] != "bash") || run[1] != "-s" || run[2] != "--" {
+		return PairInput{}, errors.New("the part after | should be `sh -s -- <code>`")
+	}
+	codeRaw := run[3]
+	if fetch[0] != "curl" {
+		return PairInput{}, errors.New("the command should start with curl")
+	}
+	var urlTok string
+	urlCount := 0
+	for _, tok := range fetch[1:] {
+		if strings.Contains(tok, "://") {
+			urlTok = tok
+			urlCount++
+		} else if !isCurlFlag(tok) {
+			return PairInput{}, fmt.Errorf("unexpected %q in the curl part", tok)
+		}
+	}
+	if urlCount != 1 {
+		return PairInput{}, errors.New("the command should name the hub's address once")
+	}
+	hubRaw, ok := strings.CutSuffix(urlTok, "/install")
+	if !ok {
+		return PairInput{}, errors.New("the address should end in /install")
+	}
+	hub, err := HubOrigin(hubRaw)
+	if err != nil {
+		return PairInput{}, err
+	}
+	code, err := PairingCode(codeRaw)
+	if err != nil {
+		return PairInput{}, err
+	}
+	return PairInput{Hub: hub, Code: code}, nil
+}
+
+func isCurlFlag(tok string) bool {
+	plain := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		for i := range len(s) {
+			b := s[i]
+			ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '=' || b == '.' || b == '_'
+			if !ok {
+				return false
+			}
+		}
+		return true
+	}
+	if rest, ok := strings.CutPrefix(tok, "-"); ok {
+		return plain(rest)
+	}
+	if len(tok) >= 2 && tok[0] == '\'' && tok[len(tok)-1] == '\'' {
+		return plain(tok[1 : len(tok)-1])
+	}
+	return false
+}
+
+// MachineName validates an optional machine name (empty string returns "", nil).
+func MachineName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return "", nil
+	}
+	if len(name) > 63 || strings.HasPrefix(name, "-") || strings.HasPrefix(name, ".") {
+		return "", errors.New("machine name uses letters, digits, dots, dashes and underscores (at most 63)")
+	}
+	for i := range len(name) {
+		b := name[i]
+		ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+		if !ok {
+			return "", errors.New("machine name uses letters, digits, dots, dashes and underscores (at most 63)")
+		}
+	}
+	return name, nil
+}
+
+// BuildMainInitScript constructs the init script injected into local onboarding ("main")
+// and isolated PIN prompt ("passkey-prompt") windows, bridging window.__TAURI__ over the
+// authenticated native script message handler closed over bridgeNonce.
+func BuildMainInitScript(allowedOrigin, bridgeNonce string) string {
+	originJS, err := json.Marshal(allowedOrigin)
+	if err != nil {
+		originJS = []byte(`""`)
+	}
+	nonceJS, err := json.Marshal(bridgeNonce)
+	if err != nil {
+		nonceJS = []byte(`""`)
+	}
+	s := strings.ReplaceAll(mainBridgeScriptTemplate, "__ALLOWED_ORIGIN__", string(originJS))
+	s = strings.ReplaceAll(s, "__BRIDGE_NONCE__", string(nonceJS))
+	return s
+}
+
+func jsonForScript(rawJSON []byte) string {
+	s := string(rawJSON)
+	s = strings.ReplaceAll(s, "\u2028", "\\u2028")
+	s = strings.ReplaceAll(s, "\u2029", "\\u2029")
+	s = strings.ReplaceAll(s, "</", "<\\/")
+	return s
+}
+
+// BuildHubUpdateStatusPushScript builds an origin- and path-checked script that dispatches
+// a mixtape:desktop-update CustomEvent on the paired hub window (never on /a, /s, or /board/preview).
+func BuildHubUpdateStatusPushScript(hubOrigin string, statusJSON []byte) string {
+	originJSON, err := json.Marshal(hubOrigin)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf(`(function () {
+  var HUB_ORIGIN = %s;
+  if (window !== window.top || window.location.origin !== HUB_ORIGIN) return;
+  var p = (window.location.pathname || "").toLowerCase();
+  if (p === "/a" || p.indexOf("/a/") === 0 || p === "/s" || p.indexOf("/s/") === 0 || p === "/board/preview" || p.indexOf("/board/preview/") === 0) return;
+  if (!window.__MIXTAPE_DESKTOP__) return;
+  try {
+    document.dispatchEvent(new CustomEvent("mixtape:desktop-update", { detail: %s }));
+  } catch (_) {}
+})();`, jsonForScript(originJSON), jsonForScript(statusJSON))
+}
+
+// BuildMainEventPushScript builds an origin-checked script delivering an event to the local "main" window.
+func BuildMainEventPushScript(mainOrigin, eventName string, payloadJSON []byte) string {
+	originJSON, err := json.Marshal(mainOrigin)
+	if err != nil {
+		return ""
+	}
+	nameJSON, err := json.Marshal(eventName)
+	if err != nil {
+		return ""
+	}
+	if len(payloadJSON) == 0 {
+		payloadJSON = []byte("null")
+	}
+	return fmt.Sprintf(`(function () {
+  var ALLOWED_ORIGIN = %s;
+  if (window !== window.top || window.location.origin !== ALLOWED_ORIGIN) return;
+  if (typeof window.__MIXTAPE_MAIN_EVENT__ === "function") {
+    window.__MIXTAPE_MAIN_EVENT__(%s, %s);
+  }
+})();`, jsonForScript(originJSON), jsonForScript(nameJSON), jsonForScript(payloadJSON))
 }
 
 // BuildInitScript constructs the top-frame origin-checked initialization script injected

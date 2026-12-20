@@ -20,10 +20,19 @@ import (
 	"github.com/n0mahd/mixtape/desktop-go/internal/policy"
 )
 
+// StructuredError may be implemented by OnIPC errors to forward exact error codes and DOMNames.
+type StructuredError interface {
+	error
+	IPCErrorCode() string
+	IPCDOMName() string
+}
+
 // Config controls the single native WebView window and its security callbacks.
 type Config struct {
 	Title           string
+	WindowMode      policy.WindowMode
 	HubOrigin       string
+	MainOrigin      string
 	InitialURL      string
 	UserAgent       string
 	InitScript      string
@@ -32,6 +41,8 @@ type Config struct {
 	Height          int
 	MinWidth        int
 	MinHeight       int
+	NonResizable    bool
+	AlwaysOnTop     bool
 	DarkMode        bool
 	AutoCloseTestMS int
 
@@ -43,6 +54,23 @@ type Config struct {
 	OnLoadFinished func(nativeURL string)
 }
 
+func (c *Config) effectiveMode() policy.WindowMode {
+	if c == nil || c.WindowMode == "" {
+		return policy.ModeHub
+	}
+	return c.WindowMode
+}
+
+func (c *Config) allowedNavOrigin() string {
+	if c == nil {
+		return ""
+	}
+	if c.effectiveMode() == policy.ModeHub {
+		return c.HubOrigin
+	}
+	return c.MainOrigin
+}
+
 type ipcEnvelope struct {
 	ID     string          `json:"id"`
 	Nonce  string          `json:"nonce"`
@@ -51,9 +79,9 @@ type ipcEnvelope struct {
 }
 
 // dispatchIPC verifies the per-window 256-bit bridge nonce in constant time and enforces
-// policy.VerifyMethodOrigin fail-closed before dispatching to cfg.OnIPC asynchronously.
+// policy.VerifyMethodOriginForMode fail-closed before dispatching to cfg.OnIPC asynchronously.
 // When checkFrameURI is true (macOS WKWebView), both webViewURI and frameURI must pass
-// VerifyMethodOrigin to eliminate navigation-race mismatches.
+// VerifyMethodOriginForMode to eliminate navigation-race mismatches.
 func dispatchIPC(cfg *Config, rawMsg, webViewURI, frameURI string, checkFrameURI bool, eval func(string)) {
 	if cfg == nil || cfg.BridgeNonce == "" {
 		return
@@ -68,8 +96,9 @@ func dispatchIPC(cfg *Config, rawMsg, webViewURI, frameURI string, checkFrameURI
 		return
 	}
 
+	mode := cfg.effectiveMode()
 	go func(id, method, pageURL, msgFrameURL string, params json.RawMessage) {
-		if err := policy.VerifyMethodOrigin(method, pageURL, cfg.HubOrigin); err != nil {
+		if err := policy.VerifyMethodOriginForMode(mode, method, pageURL, cfg.HubOrigin, cfg.MainOrigin); err != nil {
 			eval(formatResolveJS(id, false, map[string]string{
 				"error":   err.Error(),
 				"code":    "security_error",
@@ -86,7 +115,7 @@ func dispatchIPC(cfg *Config, rawMsg, webViewURI, frameURI string, checkFrameURI
 				}))
 				return
 			}
-			if err := policy.VerifyMethodOrigin(method, msgFrameURL, cfg.HubOrigin); err != nil {
+			if err := policy.VerifyMethodOriginForMode(mode, method, msgFrameURL, cfg.HubOrigin, cfg.MainOrigin); err != nil {
 				eval(formatResolveJS(id, false, map[string]string{
 					"error":   err.Error(),
 					"code":    "security_error",
@@ -107,7 +136,11 @@ func dispatchIPC(cfg *Config, rawMsg, webViewURI, frameURI string, checkFrameURI
 		if err != nil {
 			code := "not_allowed"
 			domName := "NotAllowedError"
-			if errors.Is(err, policy.ErrSecurity) {
+			var se StructuredError
+			if errors.As(err, &se) {
+				code = se.IPCErrorCode()
+				domName = se.IPCDOMName()
+			} else if errors.Is(err, policy.ErrSecurity) {
 				code = "security_error"
 				domName = "SecurityError"
 			}
@@ -120,6 +153,33 @@ func dispatchIPC(cfg *Config, rawMsg, webViewURI, frameURI string, checkFrameURI
 		}
 		eval(formatResolveJS(id, true, res))
 	}(env.ID, env.Method, webViewURI, frameURI, env.Params)
+}
+
+func decideNavigation(cfg *Config, uriStr string, isNewWindow bool) int {
+	if cfg == nil {
+		return 0
+	}
+	u, err := url.Parse(uriStr)
+	if err != nil {
+		return 0
+	}
+	allowed := cfg.allowedNavOrigin()
+	if isNewWindow {
+		if cfg.effectiveMode() == policy.ModeHub && policy.IsThisMachine(u, cfg.HubOrigin) {
+			return 2
+		}
+		if cfg.OnOpenExternal != nil {
+			go cfg.OnOpenExternal(uriStr)
+		}
+		return 0
+	}
+	if policy.OnHub(u, allowed) || strings.EqualFold(u.Scheme, "about") {
+		return 1
+	}
+	if cfg.OnOpenExternal != nil {
+		go cfg.OnOpenExternal(uriStr)
+	}
+	return 0
 }
 
 // OpenExternalURL opens an http(s) URL in the OS system browser without a shell.

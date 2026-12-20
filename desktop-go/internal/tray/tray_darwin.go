@@ -9,6 +9,14 @@ package tray
 #include <stdlib.h>
 
 extern void mixtapeTrayStart(void);
+extern void mixtapeTrayUpdate(const char *statusText,
+                              const char *tooltip,
+                              int homeEnabled,
+                              int reloadEnabled,
+                              int hubBrowserEnabled,
+                              int syncEnabled,
+                              const char *syncLabel,
+                              const char *updatesLabel);
 extern void mixtapeTrayStop(void);
 extern void mixtapeTrayRunLoop(void);
 extern void mixtapeTrayStopRunLoop(void);
@@ -30,35 +38,45 @@ var (
 	darwinCB Callbacks
 )
 
-//export goMixtapeTrayOpen
-func goMixtapeTrayOpen() {
+func invokeCallback(get func(Callbacks) func()) {
 	darwinMu.RLock()
-	fn := darwinCB.OnOpen
+	fn := get(darwinCB)
 	darwinMu.RUnlock()
 	if fn != nil {
 		go fn()
 	}
 }
+
+//export goMixtapeTrayOpen
+func goMixtapeTrayOpen() { invokeCallback(func(c Callbacks) func() { return c.OnOpen }) }
+
+//export goMixtapeTrayHome
+func goMixtapeTrayHome() { invokeCallback(func(c Callbacks) func() { return c.OnHome }) }
+
+//export goMixtapeTrayReload
+func goMixtapeTrayReload() { invokeCallback(func(c Callbacks) func() { return c.OnReload }) }
 
 //export goMixtapeTrayThisMachine
 func goMixtapeTrayThisMachine() {
-	darwinMu.RLock()
-	fn := darwinCB.OnThisMachine
-	darwinMu.RUnlock()
-	if fn != nil {
-		go fn()
-	}
+	invokeCallback(func(c Callbacks) func() { return c.OnThisMachine })
 }
 
-//export goMixtapeTrayQuit
-func goMixtapeTrayQuit() {
-	darwinMu.RLock()
-	fn := darwinCB.OnQuit
-	darwinMu.RUnlock()
-	if fn != nil {
-		go fn()
-	}
+//export goMixtapeTrayOpenInBrowser
+func goMixtapeTrayOpenInBrowser() {
+	invokeCallback(func(c Callbacks) func() { return c.OnOpenInBrowser })
 }
+
+//export goMixtapeTraySync
+func goMixtapeTraySync() { invokeCallback(func(c Callbacks) func() { return c.OnSync }) }
+
+//export goMixtapeTrayUpdates
+func goMixtapeTrayUpdates() { invokeCallback(func(c Callbacks) func() { return c.OnUpdates }) }
+
+//export goMixtapeTrayQuit
+func goMixtapeTrayQuit() { invokeCallback(func(c Callbacks) func() { return c.OnQuit }) }
+
+//export goMixtapeTrayReopen
+func goMixtapeTrayReopen() { invokeCallback(func(c Callbacks) func() { return c.OnReopen }) }
 
 type darwinTray struct {
 	active bool
@@ -66,12 +84,40 @@ type darwinTray struct {
 
 func (t *darwinTray) Active() bool { return t.active }
 
+func (t *darwinTray) Update(state MenuState) {
+	cStatus := C.CString(state.StatusText)
+	cTip := C.CString(state.Tooltip)
+	cSync := C.CString(state.SyncLabel)
+	cUpd := C.CString(state.UpdatesLabel)
+	defer C.free(unsafe.Pointer(cStatus))
+	defer C.free(unsafe.Pointer(cTip))
+	defer C.free(unsafe.Pointer(cSync))
+	defer C.free(unsafe.Pointer(cUpd))
+
+	b2i := func(v bool) C.int {
+		if v {
+			return 1
+		}
+		return 0
+	}
+	C.mixtapeTrayUpdate(
+		cStatus,
+		cTip,
+		b2i(state.HomeEnabled),
+		b2i(state.ReloadEnabled),
+		b2i(state.HubBrowserEnabled),
+		b2i(state.SyncEnabled),
+		cSync,
+		cUpd,
+	)
+}
+
 func (t *darwinTray) Close() error {
 	C.mixtapeTrayStop()
 	return nil
 }
 
-// Start registers an AppKit NSStatusItem menubar icon for Mixtape Desktop on macOS.
+// Start registers an AppKit NSStatusItem 9-item menubar icon for Mixtape Desktop on macOS.
 func Start(cb Callbacks) (Handle, error) {
 	darwinMu.Lock()
 	darwinCB = cb

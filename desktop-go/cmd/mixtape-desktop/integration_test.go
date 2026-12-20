@@ -154,8 +154,8 @@ func TestDaemonTwoProcessControlSocketAndIPC(t *testing.T) {
 	if report.StatusDaemonPID != daemonCmd.Process.Pid {
 		t.Errorf("daemonPid = %d, want %d", report.StatusDaemonPID, daemonCmd.Process.Pid)
 	}
-	if report.UpdateState != "up-to-date" {
-		t.Errorf("updateState = %q, want up-to-date", report.UpdateState)
+	if report.UpdateState != "idle" && report.UpdateState != "up_to_date" && report.UpdateState != "unsupported" {
+		t.Errorf("updateState = %q, want idle/up_to_date/unsupported", report.UpdateState)
 	}
 	if !report.ArtifactRefused || !report.ExternalRefused || !report.WrongTokenRefused {
 		t.Errorf("security checks failed: %+v", report)

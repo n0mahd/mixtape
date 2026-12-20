@@ -383,7 +383,7 @@ func TestRealWebKitOpenCloseCycles(t *testing.T) {
 		if !ok || int(gotPID) != daemonCmd.Process.Pid {
 			t.Fatalf("cycle %d: IPC daemonPid=%v want %d", i, rep.Status["daemonPid"], daemonCmd.Process.Pid)
 		}
-		if rep.Update["state"] != "up-to-date" {
+		if rep.Update["state"] != "idle" && rep.Update["state"] != "up_to_date" && rep.Update["state"] != "unsupported" {
 			t.Fatalf("cycle %d: unexpected update status: %+v", i, rep.Update)
 		}
 
