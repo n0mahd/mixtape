@@ -36,8 +36,11 @@ func (f *fakeBackend) MachineView(context.Context) MachineView {
 		Found:    []FoundRow{{Kind: "skill", Name: "local-skill", Detail: "~/.claude/skills/local-skill", Key: "skill:abc"}},
 	}
 }
-func (f *fakeBackend) NextPreview(context.Context) ([]string, string) {
-	return []string{"would link alpha"}, ""
+func (f *fakeBackend) NextPreview(context.Context) NextView {
+	return NextView{
+		Title: "This machine has the hub's latest, update 1.",
+		Lines: []string{"Link alpha."},
+	}
 }
 func (f *fakeBackend) BringOutside(_ context.Context, key string) (string, error) {
 	f.brought = key
@@ -318,5 +321,99 @@ func TestRunConcurrentSecondAttemptPreservesLockAndAddress(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for first server shutdown")
+	}
+}
+
+func TestRunCreatesFreshNonexistentStateAndRuntimeDirs(t *testing.T) {
+	base := t.TempDir()
+	uiDir := filepath.Join(base, "nonexistent-state", "ui")
+	runtimeDir := filepath.Join(base, "nonexistent-run")
+	backend := &fakeBackend{uiDir: uiDir}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out bytes.Buffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Run(ctx, backend, OpenPrint, runtimeDir, &out)
+	}()
+
+	addrPath := filepath.Join(uiDir, "address")
+	var addr string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(addrPath); err == nil { //nolint:gosec // test file in temp dir
+			cand := strings.TrimSpace(string(raw))
+			if WellFormedLocalAddress(cand) {
+				addr = cand
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if addr == "" {
+		t.Fatalf("timed out waiting for fresh ui server to start; out=%q", out.String())
+	}
+
+	if info, err := os.Stat(uiDir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("expected 0700 uiDir, got err=%v mode=%v", err, info.Mode().Perm())
+	}
+	if info, err := os.Stat(runtimeDir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("expected 0700 runtimeDir, got err=%v mode=%v", err, info.Mode().Perm())
+	}
+	openerPath := filepath.Join(runtimeDir, "mixtape-open.html")
+	if info, err := os.Stat(openerPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 opener HTML at %s, got err=%v", openerPath, err)
+	}
+
+	cancel()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("Run returned error on shutdown: %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Run shutdown")
+	}
+	if _, err := os.Stat(openerPath); !os.IsNotExist(err) {
+		t.Fatalf("expected opener HTML to be removed on shutdown, got err=%v", err)
+	}
+}
+
+func TestEnsurePrivateDirRefusesSymlinkParentAndLeaf(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := os.MkdirAll(target, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o750); err != nil { //nolint:gosec // test non-0700 target mode
+		t.Fatal(err)
+	}
+
+	parentLink := filepath.Join(base, "parent-link")
+	if err := os.Symlink(target, parentLink); err != nil {
+		t.Fatal(err)
+	}
+	childUnderLink := filepath.Join(parentLink, "nested")
+	if err := ensurePrivateDir(childUnderLink); err == nil {
+		t.Fatalf("expected ensurePrivateDir to refuse symlinked parent %s", childUnderLink)
+	}
+	if _, err := os.Lstat(filepath.Join(target, "nested")); !os.IsNotExist(err) {
+		t.Fatalf("expected no directory created inside symlink target, got err=%v", err)
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o750 {
+		t.Fatalf("expected symlink target mode to remain 0750, got err=%v mode=%o", err, info.Mode().Perm())
+	}
+
+	leafLink := filepath.Join(base, "leaf-link")
+	if err := os.Symlink(target, leafLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateDir(leafLink); err == nil {
+		t.Fatalf("expected ensurePrivateDir to refuse symlinked leaf %s", leafLink)
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o750 {
+		t.Fatalf("expected symlink target mode to remain 0750 after leaf refusal, got err=%v mode=%o", err, info.Mode().Perm())
 	}
 }

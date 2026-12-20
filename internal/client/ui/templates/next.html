@@ -1,9 +1,16 @@
-<div>
-  {{if .Error}}
-    <p class="flag">{{.Error}}</p>
-  {{else if .Lines}}
-    {{range .Lines}}<div class="row">{{.}}</div>{{end}}
-  {{else}}
-    <p class="muted">Up to date with the hub.</p>
-  {{end}}
-</div>
+<details class="row" id="next-plan"{{if .Problems}} open{{end}}>
+  <summary>
+    <span class="row-main"><span class="row-name">{{.Title}}</span></span>
+    {{if .Problems}}<span class="flag">{{len .Problems}} to look at</span>{{end}}
+  </summary>
+  <div class="drawer">
+    {{if .Lines}}
+    <ul class="list-plain mono muted">{{range .Lines}}<li>{{.}}</li>{{end}}</ul>
+    {{else}}
+    <p>Nothing would change on this machine.</p>
+    {{end}}
+    {{if .Problems}}
+    <ul class="list-plain flag">{{range .Problems}}<li>{{.}}</li>{{end}}</ul>
+    {{end}}
+  </div>
+</details>

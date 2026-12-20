@@ -563,6 +563,10 @@ func runInSession(ctx context.Context, paths Paths, mode runMode, afterSelfUpdat
 					}
 				}
 			}
+			returned := QueueNewMemoryNotes(paths, cfg, pass.State, NowSecs(), pass.Checkouts)
+			for _, held := range returned.Held {
+				writeFmt(stderr, "problem: %s\n", held)
+			}
 			flushed := FlushOutbox(ctx, paths.Outbox, cfg, defaultHubHTTP, &sess.backoff, time.Now())
 			for _, s := range flushed.Sent {
 				writeFmt(stdout, "Sent the proposal %s %s to the hub.\n", s.Kind.Word(), s.Name)
@@ -733,7 +737,7 @@ func runPairCodeCmd(ctx context.Context, paths Paths, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	writeFmt(stdout, "On the machine, as the account Mixtape should manage (works once, for %d minutes):\n\n  %s\n\nOr from here over SSH:\n\n  ssh you@machine '%s'\n",
+	writeFmt(stdout, "On the machine, as the account Mixtape should manage (works once, for %d minutes):\n\n  %s\n\nOr from here over SSH:\n\n  ssh you@machine '%s'\n\n(`mxtp machines add you@machine` does that for you with a fresh code.)\n",
 		resp.TTLSeconds/60, resp.Command, resp.Command)
 	return nil
 }
@@ -828,7 +832,7 @@ func runMachinesCmd(ctx context.Context, paths Paths, args []string, stdout, std
 		if !paired {
 			return fmt.Errorf("the install on %s didn't pair with the hub, so nothing was set up", target.Raw)
 		}
-		writeFmt(stdout, "\nInstalled and paired on %s.\n", target.Raw)
+		writeFmt(stdout, "\nInstalled and paired on %s. Run `mxtp machines` to check its status once it reports.\n", target.Raw)
 		return nil
 	case "track":
 		if len(args) < 2 {
@@ -844,11 +848,19 @@ func runMachinesCmd(ctx context.Context, paths Paths, args []string, stdout, std
 		if len(args) < 2 {
 			return errors.New("usage: mxtp machines remove <name-or-id>")
 		}
-		res, err := defaultHubHTTP.AdminRemoveMachine(ctx, cli.Hub, cli.Token, args[1])
+		target := args[1]
+		res, err := defaultHubHTTP.AdminRemoveMachine(ctx, cli.Hub, cli.Token, target)
 		if err != nil {
 			return err
 		}
-		writeFmt(stdout, "Removed machine=%v, unpaired %d client(s).\n", res.RemovedMachine, res.RemovedClients)
+		switch {
+		case res.RemovedMachine && res.RemovedClients > 0:
+			writeFmt(stdout, "Removed %s and unpaired %d client(s). Their tokens no longer work.\n", target, res.RemovedClients)
+		case res.RemovedMachine:
+			writeFmt(stdout, "Removed %s from the hub's machine list.\n", target)
+		default:
+			writeFmt(stdout, "Unpaired %d client(s) matching %s. Their tokens no longer work.\n", res.RemovedClients, target)
+		}
 		return nil
 	default:
 		return errors.New("usage: mxtp machines [list | add <user@host> | track <name> | remove <name-or-id>]")

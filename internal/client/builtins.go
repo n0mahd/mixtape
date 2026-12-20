@@ -17,10 +17,10 @@ import (
 )
 
 // GatewayDir is the home-relative directory holding this machine's 0600 gateway token files.
-const GatewayDir = ".config/mixtape/gateway"
+const GatewayDir = ".local/state/mixtape-client/gateway"
 
 // GatewayRevokedMessage is the problem message shown when the owner revoked this login's gateway token.
-const GatewayRevokedMessage = "this machine's MCP gateway token was revoked on the hub; pair this machine again to issue a new one"
+const GatewayRevokedMessage = "this machine's gateway token was revoked on the hub, so its agents can't reach hub and remote MCP servers until it is paired again"
 
 // BuiltinSkillName is the slug of the built-in `mixtape` agent skill.
 const BuiltinSkillName = "mixtape"
@@ -40,12 +40,27 @@ const BuiltinArtifactsMatcher = "Write|Edit|MultiEdit"
 // BuiltinMixtapeSkillMD is the read-only built-in `mixtape` skill installed on every paired machine.
 const BuiltinMixtapeSkillMD = `---
 name: mixtape
-description: Manage the user's shared Mixtape setup — add or update skills, instructions, memory notes, hooks, MCP servers, check synced machines, fix what the hub flags, and bring in items found outside Mixtape directly on the Mixtape hub rather than editing local read-only copies.
+description: Manage the user's shared Mixtape setup — add or update skills, instructions, memory notes, hooks, MCP servers, check synced machines, fix what the hub flags (duplicate MCP servers, hooks that run scripts outside Mixtape, machine faults) and bring in skills, MCP servers, hooks and notes found outside Mixtape, directly on the Mixtape hub rather than editing local read-only copies.
 ---
 
 # Mixtape
 
-Mixtape keeps this user's agent setup (skills, AGENTS.md instructions, memory notes, hooks, MCP servers) in one hub and links it into every agent on every paired machine. Change them on the hub via the mixtape MCP server or the mxtp CLI, never by editing local read-only copies under ~/.local/share/mixtape/ or managed agent folders.
+Mixtape keeps this user's agent setup (skills, AGENTS.md instructions, memory notes, hooks, MCP servers) in one hub and links it into every agent on every paired machine. When the user asks you to add, change or remove any of these, change it **on the hub** via the mixtape MCP server or the mxtp CLI, never by editing local read-only copies under ~/.local/share/mixtape/ or managed agent folders.
+
+## The mxtp CLI
+
+For terminal commands or scripts, after mxtp login <hub-url> once (--json to parse):
+
+    mxtp skills list --json                # also: mxtp skills outside|import|propose [--allow-tool]
+    mxtp skills add ./my-skill             # or: mxtp skills add owner/repo --name pdf
+    mxtp skills toggle pdf --agent codex --off    # or: mxtp skills machines pdf --off laptop
+    mxtp hooks disable block-force-push    # pause/enable hooks without deleting
+    mxtp memory set deploy-notes --file notes.md
+    mxtp instructions set global --file AGENTS.md
+    mxtp mcp secrets set search-api-key    # stdin or hidden prompt
+    mxtp sync status
+    mxtp board status [--local] [--json]
+    mxtp status                            # this machine: pairing and pending changes
 `
 
 // BuiltinDreamSkillMD is the read-only built-in `dream` skill installed when Dreaming is active.
@@ -81,19 +96,31 @@ type GatewayAccess struct {
 	Dir  string
 }
 
-// GatewayPresent reports whether the 0600 gateway token file exists and is non-empty.
+// GatewayPresent reports whether all three 0600 gateway token files exist and are non-empty.
 func GatewayPresent(home string) bool {
-	data, err := safefs.ReadBoundedRegular(filepath.Join(home, GatewayDir, "token"), 8192)
-	return err == nil && len(strings.TrimSpace(string(data))) > 0
+	dir := filepath.Join(home, GatewayDir)
+	for _, name := range []string{"token", "auth", "headers.json"} {
+		data, err := safefs.ReadBoundedRegular(filepath.Join(dir, name), 8192)
+		if err != nil {
+			return false
+		}
+		empty := len(strings.TrimSpace(string(data))) == 0
+		clear(data)
+		if empty {
+			return false
+		}
+	}
+	return true
 }
 
-// ReadGatewayToken reads the local machine's gateway token from ~/.config/mixtape/gateway/token.
+// ReadGatewayToken reads the local machine's gateway token from ~/.local/state/mixtape-client/gateway/token.
 func ReadGatewayToken(home string) (SecretString, error) {
 	path := filepath.Join(home, GatewayDir, "token")
 	data, err := safefs.ReadBoundedRegular(path, 8192)
 	if err != nil {
 		return SecretString{}, fmt.Errorf("no gateway token on this machine yet; run `mxtp run` after pairing")
 	}
+	defer clear(data)
 	tok := NewSecretString(string(data))
 	if tok.IsEmpty() {
 		return SecretString{}, fmt.Errorf("gateway token file is empty; run `mxtp run`")
@@ -101,25 +128,54 @@ func ReadGatewayToken(home string) (SecretString, error) {
 	return tok, nil
 }
 
-// StoreGatewayToken writes ~/.config/mixtape/gateway/token and token.json with mode 0600.
+func isValidGatewayToken(raw string) bool {
+	hexPart, ok := strings.CutPrefix(raw, "atg_")
+	if !ok || len(hexPart) != 64 {
+		return false
+	}
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// StoreGatewayToken writes ~/.local/state/mixtape-client/gateway/{token,auth,headers.json} with mode 0600.
 func StoreGatewayToken(home string, token SecretString) error {
+	raw := token.Expose()
+	if !isValidGatewayToken(raw) {
+		return fmt.Errorf("the hub's gateway token isn't in the expected form")
+	}
 	dir := filepath.Join(home, GatewayDir)
 	if err := ensurePrivateDir(dir); err != nil {
 		return fmt.Errorf("couldn't prepare %s: %w", dir, err)
 	}
-	raw := token.Expose()
-	if err := safefs.WriteAtomicPath(filepath.Join(dir, "token"), []byte(raw+"\n"), 0o600); err != nil {
-		return fmt.Errorf("couldn't write gateway token: %w", err)
-	}
-	jsonBytes, err := json.Marshal(struct {
-		Token string `json:"token"`
-	}{Token: raw})
+	headersBytes, err := json.Marshal(map[string]string{
+		"Authorization": "Bearer " + raw,
+	})
 	if err != nil {
 		return err
 	}
-	jsonBytes = append(jsonBytes, '\n')
-	if err := safefs.WriteAtomicPath(filepath.Join(dir, "token.json"), jsonBytes, 0o600); err != nil {
-		return fmt.Errorf("couldn't write gateway token.json: %w", err)
+	defer clear(headersBytes)
+	files := [3]struct {
+		name string
+		data []byte
+	}{
+		{name: "token", data: []byte(raw)},
+		{name: "auth", data: []byte("Bearer " + raw)},
+		{name: "headers.json", data: headersBytes},
+	}
+	defer func() {
+		for _, f := range files {
+			clear(f.data)
+		}
+	}()
+	for _, f := range files {
+		if err := safefs.WriteAtomicPath(filepath.Join(dir, f.name), f.data, 0o600); err != nil {
+			return fmt.Errorf("can't write the gateway token: %w", err)
+		}
 	}
 	return nil
 }
@@ -156,7 +212,9 @@ func CheckGatewayVerdict(home, header string) GatewayVerdict {
 	if err != nil {
 		return GatewayReplace
 	}
-	sum := sha256.Sum256([]byte(tok.Expose()))
+	rawBytes := []byte(tok.Expose())
+	defer clear(rawBytes)
+	sum := sha256.Sum256(rawBytes)
 	if hex.EncodeToString(sum[:]) == strings.ToLower(wantHex) {
 		return GatewayFine
 	}

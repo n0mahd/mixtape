@@ -50,6 +50,9 @@ func BuildHarnessReports(home, sourcesDir string, managedRoots []string, mcpNote
 		}
 
 		// Count managed vs outside vs broken skills in this harness's skill dirs.
+		// Built-in skills (e.g. mixtape, dream) are managed by mxtp but excluded
+		// from both skills_from_mixtape and skills_outside (matching Rust report.rs).
+		builtinDir := NewPaths(home).BuiltinSkills
 		seenNames := make(map[string]struct{})
 		for _, relDir := range l.SkillDirs {
 			absDir := filepath.Join(home, filepath.FromSlash(relDir))
@@ -83,15 +86,27 @@ func BuildHarnessReports(home, sourcesDir string, managedRoots []string, mcpNote
 					}
 					if _, statErr := os.Stat(resolved); statErr != nil {
 						rep.Broken++
+					} else if isUnderAnyRoot(resolved, []string{builtinDir}) {
+						// Built-in skill: neither owner skill from Mixtape nor outside.
 					} else if isUnderAnyRoot(resolved, managedRoots) {
 						rep.SkillsFromMixtape++
 					} else {
 						rep.SkillsOutside++
 					}
+				} else if name == harness.ClaudePluginName && l.Kind == harness.HarnessClaudeCode {
+					// Mixtape's own MCP plugin folder under ~/.claude/skills/mixtape-mcp.
 				} else {
 					rep.SkillsOutside++
 				}
 			}
+		}
+
+		if l.HasHookConfig {
+			hookPath := HookFileFor(l.Kind, filepath.Join(home, filepath.FromSlash(l.HookConfig)))
+			rep.HooksManaged = countManagedHooks(l.Kind, hookPath)
+		}
+		for _, relDir := range l.AgentDirs {
+			rep.AgentsFromMixtape += countLinkedAgents(filepath.Join(home, filepath.FromSlash(relDir)), sourcesDir)
 		}
 
 		// Instruction link status.
@@ -261,6 +276,9 @@ func BuildOutsideSkills(home string, managedRoots []string) []catalog.OutsideSki
 					t := target
 					targetPtr = &t
 				} else if info.IsDir() {
+					if name == harness.ClaudePluginName && relDir == ".claude/skills" {
+						continue
+					}
 					kind = catalog.OutsideFolder
 				} else {
 					continue
@@ -413,15 +431,141 @@ func BuildProposalForKey(paths Paths, key string) (catalog.NewProposal, error) {
 	return catalog.NewProposal{}, fmt.Errorf("no outside item matching %q was found", key)
 }
 
+func resolveExistingPrefix(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, filepath.Clean(resolved))
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+	}
+}
+
+func hasCaseFoldedPathPrefix(path, prefix string) bool {
+	cp := strings.ToLower(filepath.Clean(path))
+	cpre := strings.ToLower(filepath.Clean(prefix))
+	if cp == cpre {
+		return true
+	}
+	if cpre == string(filepath.Separator) {
+		return strings.HasPrefix(cp, cpre)
+	}
+	return strings.HasPrefix(cp, cpre+string(filepath.Separator))
+}
+
 func isUnderAnyRoot(path string, roots []string) bool {
 	clean := filepath.Clean(path)
+	resolved := resolveExistingPrefix(clean)
 	for _, r := range roots {
 		if r == "" {
 			continue
 		}
-		if hasPathPrefix(clean, r) {
+		cleanRoot := filepath.Clean(r)
+		resolvedRoot := resolveExistingPrefix(cleanRoot)
+		if hasCaseFoldedPathPrefix(clean, cleanRoot) ||
+			hasCaseFoldedPathPrefix(resolved, cleanRoot) ||
+			hasCaseFoldedPathPrefix(clean, resolvedRoot) ||
+			hasCaseFoldedPathPrefix(resolved, resolvedRoot) {
 			return true
 		}
 	}
 	return false
+}
+
+func countManagedHooks(kind harness.Kind, hookPath string) uint32 {
+	raw, err := safefs.ReadBoundedRegular(hookPath, 1024*1024)
+	if err != nil {
+		return 0
+	}
+	val, err := harness.JSONCToValue(string(raw))
+	if err != nil || val == nil {
+		return 0
+	}
+	obj, ok := val.AsObject()
+	if !ok {
+		return 0
+	}
+	if kind == harness.HarnessAntigravity {
+		var n uint32
+		for _, m := range obj.Members {
+			if strings.HasPrefix(m.Key, harness.AntigravityPrefix) {
+				n++
+			}
+		}
+		return n
+	}
+	hooksObj, ok := obj.Get("hooks").AsObject()
+	if !ok {
+		return 0
+	}
+	var n uint32
+	for _, ev := range hooksObj.Members {
+		arr, okA := ev.Value.AsArray()
+		if !okA {
+			continue
+		}
+		for _, item := range arr {
+			itemObj, okI := item.AsObject()
+			if !okI {
+				continue
+			}
+			if sub, okSub := itemObj.Get("hooks").AsArray(); okSub {
+				for _, h := range sub {
+					if hObj, okH := h.AsObject(); okH {
+						if cmd, okC := hObj.Get("command").AsString(); okC {
+							if _, managed := harness.HookManagedName(cmd); managed {
+								n++
+							}
+						}
+					}
+				}
+			} else if cmd, okC := itemObj.Get("command").AsString(); okC {
+				if _, managed := harness.HookManagedName(cmd); managed {
+					n++
+				}
+			}
+		}
+	}
+	return n
+}
+
+func countLinkedAgents(dir, sourcesDir string) uint32 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	var n uint32
+	for _, e := range entries {
+		full := filepath.Join(dir, e.Name())
+		if _, statErr := os.Stat(full); statErr != nil {
+			continue
+		}
+		target, rlErr := os.Readlink(full)
+		if rlErr != nil {
+			continue
+		}
+		resolved := target
+		if !filepath.IsAbs(resolved) {
+			resolved = filepath.Join(dir, target)
+		}
+		if isUnderAnyRoot(resolved, []string{sourcesDir}) {
+			n++
+		}
+	}
+	return n
 }

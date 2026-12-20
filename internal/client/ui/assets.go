@@ -40,6 +40,19 @@ body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background:
 .nav a.active, .nav a:hover { background: var(--line); }
 .rail-foot { margin-top: auto; font-size: 0.8rem; color: var(--muted); word-break: break-all; }
 .main { padding: 1.75rem 2rem; max-width: 960px; }
+.masthead { margin-bottom: 1rem; }
+.running { display: flex; justify-content: space-between; font-size: 0.82rem; color: var(--muted); margin-bottom: 0.35rem; }
+.section { margin-bottom: 1.5rem; }
+.section-head { display: flex; align-items: baseline; gap: 0.5rem; }
+.count { font-size: 0.85rem; color: var(--muted); }
+.rows { list-style: none; padding: 0; margin: 0; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+.rows > li { border-bottom: 1px solid var(--line); }
+.rows > li:last-child { border-bottom: none; }
+details.row { display: block; padding: 0; border-bottom: none; }
+details.row > summary { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.65rem 0.9rem; cursor: pointer; list-style: none; }
+.drawer { padding: 0.5rem 0.9rem 0.85rem; border-top: 1px solid var(--line); }
+.list-plain { list-style: none; padding: 0; margin: 0.35rem 0; }
+.mono { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.85rem; }
 h1 { margin: 0 0 0.75rem; font-size: 1.45rem; }
 h2 { margin: 1.5rem 0 0.5rem; font-size: 1.05rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.15rem; margin-bottom: 0.85rem; }

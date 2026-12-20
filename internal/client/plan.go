@@ -74,31 +74,228 @@ func PlanMachine(home string, desired Desired, managedRoots []string, checkouts 
 
 	allLayouts := harness.Layouts()
 	var present []harness.Layout
+	var presentMCP []harness.Layout
 	for _, l := range allLayouts {
-		if isHarnessPresent(home, l) {
+		if !isHarnessPresent(home, l) {
+			continue
+		}
+		if _, hasMCP := harness.MCPConfig(l.Kind); hasMCP {
+			presentMCP = append(presentMCP, l)
+		}
+		if !l.Kind.IsHost() {
 			present = append(present, l)
 			plan.Agents = append(plan.Agents, toCoreHarness(l.Kind))
 		}
 	}
-	if len(present) == 0 {
+	if len(present) == 0 && len(presentMCP) == 0 && !overlay.IsT3Detected(home) {
 		return plan
 	}
 
-	planHomeSkills(home, present, desired, managedRoots, &plan)
-	if desired.InstructionsSrc != "" {
+	cfgEdits := newConfigComposer()
+
+	if !desired.PlacementsInvalid && len(present) > 0 {
+		planHomeSkills(home, present, desired, managedRoots, cfgEdits, &plan)
+	}
+	if desired.InstructionsSrc != "" && len(present) > 0 {
 		planInstructions(home, present, desired, managedRoots, &plan)
 	}
-	planHooks(home, present, desired, &plan)
-	planDefs(home, present, desired, &plan)
-	if desired.MCP != nil {
-		planMCP(home, present, *desired.MCP, stateDir, &plan)
+	if len(present) > 0 {
+		planHooksAndClaudeSettings(home, present, desired, cfgEdits, &plan)
 	}
+	if !desired.PlacementsInvalid && len(present) > 0 {
+		planDefs(home, present, desired, &plan)
+	}
+	if desired.MCP != nil && len(presentMCP) > 0 {
+		planMCP(home, presentMCP, *desired.MCP, managedRoots, stateDir, cfgEdits, &plan)
+	}
+	cfgEdits.applyToPlan(home, &plan)
 	if overlay.IsT3Detected(home) {
 		planT3Themes(home, desired, &plan)
 	}
-	planProjectCheckouts(home, checkouts, desired, &plan)
+	if !desired.PlacementsInvalid {
+		planProjectCheckouts(home, checkouts, desired, &plan)
+	}
 
 	return plan
+}
+
+// HookFileFor returns the file Mixtape writes hooks into for kind.
+// Grok Build and Copilot CLI read a folder of hook files, so Mixtape keeps its own
+// `mixtape.json` beside the owner's files.
+func HookFileFor(kind harness.Kind, configPath string) string {
+	if kind == harness.HarnessGrok || kind == harness.HarnessCopilot {
+		return filepath.Join(configPath, "mixtape.json")
+	}
+	return configPath
+}
+
+type configStep struct {
+	what   string
+	wanted bool
+	render func(cur []byte) (harness.Change, error)
+	after  func(changed bool)
+}
+
+type configComposer struct {
+	order []string
+	steps map[string][]configStep
+}
+
+func newConfigComposer() *configComposer {
+	return &configComposer{
+		steps: make(map[string][]configStep),
+	}
+}
+
+func (c *configComposer) add(path string, step configStep) {
+	if _, ok := c.steps[path]; !ok {
+		c.order = append(c.order, path)
+	}
+	c.steps[path] = append(c.steps[path], step)
+}
+
+func (c *configComposer) applyToPlan(home string, plan *Plan) {
+	for _, absPath := range c.order {
+		steps := c.steps[absPath]
+		if len(steps) == 0 {
+			continue
+		}
+		shown := DisplayPath(home, absPath)
+		info, lerr := os.Lstat(absPath)
+		var orig []byte
+		hasOrig := false
+		if lerr == nil {
+			if info.Mode()&fs.ModeSymlink != 0 {
+				var wanted []string
+				for _, s := range steps {
+					if s.wanted {
+						wanted = append(wanted, s.what)
+					}
+				}
+				if len(wanted) > 0 {
+					plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("%s is a link; Mixtape doesn't write %s through it", shown, strings.Join(wanted, " or ")))
+				}
+				continue
+			}
+			if !info.Mode().IsRegular() || info.Size() > 2*1024*1024 {
+				plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("%s isn't a small regular file; left alone", shown))
+				continue
+			}
+			b, rErr := safefs.ReadBoundedRegular(absPath, 2*1024*1024)
+			if rErr != nil {
+				plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("can't read %s: %v", shown, rErr))
+				continue
+			}
+			orig = b
+			hasOrig = true
+		} else if !os.IsNotExist(lerr) {
+			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("can't read %s: %v", shown, lerr))
+			continue
+		}
+
+		working := orig
+		existsNow := hasOrig
+		var changedWhats []string
+		type pendingAfter struct {
+			fn      func(changed bool)
+			changed bool
+		}
+		var afters []pendingAfter
+		failed := false
+		for _, s := range steps {
+			var in []byte
+			if existsNow {
+				in = working
+			}
+			ch, err := s.render(in)
+			if err != nil {
+				plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("couldn't plan %s in %s: %v", s.what, shown, err))
+				failed = true
+				break
+			}
+			stepChanged := false
+			switch ch.Kind {
+			case harness.ChangeUnchanged:
+				// keep working as is
+			case harness.ChangeWrite:
+				working = ch.Bytes
+				existsNow = true
+				changedWhats = append(changedWhats, s.what)
+				stepChanged = true
+			case harness.ChangeRemove:
+				working = nil
+				existsNow = false
+				changedWhats = append(changedWhats, s.what)
+				stepChanged = true
+			}
+			if s.after != nil {
+				afters = append(afters, pendingAfter{fn: s.after, changed: stepChanged})
+			}
+		}
+		if failed || len(changedWhats) == 0 {
+			continue
+		}
+		if !existsNow {
+			if hasOrig {
+				plan.Actions = append(plan.Actions, Action{
+					Kind:        ActionRemoveFile,
+					Path:        absPath,
+					Expected:    orig,
+					HasExpected: true,
+					KeepBefore:  true,
+					Description: fmt.Sprintf("remove %s (Mixtape's entries were all it held)", shown),
+				})
+				for _, a := range afters {
+					a.fn(a.changed)
+				}
+			}
+			continue
+		}
+		if hasOrig && bytes.Equal(orig, working) {
+			continue
+		}
+		why := formatConfigWhy(changedWhats)
+		plan.Actions = append(plan.Actions, Action{
+			Kind:        ActionWriteFile,
+			Path:        absPath,
+			Bytes:       working,
+			Expected:    orig,
+			HasExpected: hasOrig,
+			Mode:        0o644,
+			KeepBefore:  hasOrig,
+			Description: fmt.Sprintf("write %s (%s)", shown, why),
+		})
+		for _, a := range afters {
+			a.fn(a.changed)
+		}
+	}
+}
+
+func formatConfigWhy(changed []string) string {
+	has := func(w string) bool { return slices.Contains(changed, w) }
+	if has("MCP servers") {
+		if len(changed) == 1 {
+			return "update Mixtape's MCP servers"
+		}
+		return "update Mixtape's MCP servers and skill switches"
+	}
+	h, sw, am := has("hooks"), has("skill switches"), has("Claude Code's AGENTS.md option")
+	switch {
+	case h && !sw && !am:
+		return "update Mixtape's hooks"
+	case !h && sw && !am:
+		return "update Mixtape's skill switches"
+	case !h && !sw && am:
+		return "set Claude Code's AGENTS.md option"
+	case h && sw && !am:
+		return "update Mixtape's hooks and skill switches"
+	case h && !sw && am:
+		return "update Mixtape's hooks and Claude Code's AGENTS.md option"
+	case !h && sw && am:
+		return "update Mixtape's skill switches and Claude Code's AGENTS.md option"
+	default:
+		return "update Mixtape's hooks, skill switches and Claude Code's AGENTS.md option"
+	}
 }
 
 func isHarnessPresent(home string, l harness.Layout) bool {
@@ -109,9 +306,14 @@ func isHarnessPresent(home string, l harness.Layout) bool {
 	return err == nil
 }
 
-func planHomeSkills(home string, present []harness.Layout, desired Desired, managedRoots []string, plan *Plan) {
+func planHomeSkills(home string, present []harness.Layout, desired Desired, managedRoots []string, cfgEdits *configComposer, plan *Plan) {
 	dirDesired := make(map[string]map[string]string)
 	switchOffByHarness := make(map[harness.Kind][]harness.SwitchOff)
+
+	layoutByKind := make(map[harness.Kind]harness.Layout, len(present))
+	for _, l := range present {
+		layoutByKind[l.Kind] = l
+	}
 
 	for _, sk := range desired.Skills {
 		if !sk.Placement.Global() {
@@ -136,7 +338,20 @@ func planHomeSkills(home string, present []harness.Layout, desired Desired, mana
 			dirDesired[relDir][sk.Name] = sk.SourceDir
 		}
 		for offKind := range solved.SwitchOff {
-			switchOffByHarness[offKind] = append(switchOffByHarness[offKind], harness.SwitchOffNamed(sk.Name))
+			var skillMDPath string
+			if lay, okL := layoutByKind[offKind]; okL {
+				for _, relDir := range solved.Folders {
+					if slices.Contains(lay.SkillDirs, relDir) {
+						skillMDPath = filepath.Join(home, filepath.FromSlash(relDir), sk.Name, "SKILL.md")
+						break
+					}
+				}
+			}
+			if skillMDPath != "" {
+				switchOffByHarness[offKind] = append(switchOffByHarness[offKind], harness.SwitchOffAt(sk.Name, skillMDPath))
+			} else {
+				switchOffByHarness[offKind] = append(switchOffByHarness[offKind], harness.SwitchOffNamed(sk.Name))
+			}
 		}
 	}
 
@@ -168,27 +383,27 @@ func planHomeSkills(home string, present []harness.Layout, desired Desired, mana
 					Kind:        ActionSymlink,
 					Path:        linkPath,
 					Target:      op.Target,
-					Description: fmt.Sprintf("link %s -> %s", DisplayPath(home, linkPath), DisplayPath(home, op.Target)),
+					Description: fmt.Sprintf("link %s → %s", DisplayPath(home, linkPath), DisplayPath(home, op.Target)),
 				})
 			case harness.SkillOpReplaceLink:
 				plan.Actions = append(plan.Actions, Action{
 					Kind:        ActionSymlink,
 					Path:        linkPath,
 					Target:      op.To,
-					Description: fmt.Sprintf("repoint %s -> %s", DisplayPath(home, linkPath), DisplayPath(home, op.To)),
+					Description: fmt.Sprintf("repoint %s from %s to %s", DisplayPath(home, linkPath), DisplayPath(home, op.From), DisplayPath(home, op.To)),
 				})
 			case harness.SkillOpRemoveLink:
 				plan.Actions = append(plan.Actions, Action{
 					Kind:        ActionRemoveLink,
 					Path:        linkPath,
-					Description: fmt.Sprintf("remove link %s", DisplayPath(home, linkPath)),
+					Description: fmt.Sprintf("remove link %s (it pointed at %s)", DisplayPath(home, linkPath), DisplayPath(home, op.Target)),
 				})
 			case harness.SkillOpAdoptDir:
 				plan.Actions = append(plan.Actions, Action{
 					Kind:        ActionSymlink,
 					Path:        linkPath,
 					Target:      op.Target,
-					Description: fmt.Sprintf("adopt %s -> %s", DisplayPath(home, linkPath), DisplayPath(home, op.Target)),
+					Description: fmt.Sprintf("replace folder %s with a link to %s (Mixtape has all its files)", DisplayPath(home, linkPath), DisplayPath(home, op.Target)),
 				})
 			}
 		}
@@ -198,11 +413,11 @@ func planHomeSkills(home string, present []harness.Layout, desired Desired, mana
 			var msg string
 			switch c.Kind {
 			case harness.SkillConflictForeignLink:
-				msg = fmt.Sprintf("%s links to %s, which Mixtape doesn't manage, so it was left alone", shown, c.Target)
+				msg = fmt.Sprintf("%s links to %s, which Mixtape doesn't manage, so it was left alone", shown, DisplayPath(home, c.Target))
 			case harness.SkillConflictNotALink:
-				msg = fmt.Sprintf("%s is your own folder or file, so Mixtape didn't link %s", shown, c.Name)
+				msg = fmt.Sprintf("%s is your own folder or file, so Mixtape didn't link its skill %s there", shown, c.Name)
 			case harness.SkillConflictSourceOutsideRoots:
-				msg = fmt.Sprintf("%s points outside managed roots, so it was left alone", shown)
+				msg = fmt.Sprintf("skill %s at %s is outside Mixtape's folders, so it wasn't linked", c.Name, DisplayPath(home, c.Source))
 			default:
 				msg = fmt.Sprintf("%s was left alone", shown)
 			}
@@ -217,9 +432,6 @@ func planHomeSkills(home string, present []harness.Layout, desired Desired, mana
 			continue
 		}
 		off := switchOffByHarness[l.Kind]
-		if len(off) == 0 && !switchFileExists(home, sf) {
-			continue
-		}
 		targetRel := sf.Create
 		for _, cand := range sf.Candidates {
 			if _, statErr := os.Lstat(filepath.Join(home, filepath.FromSlash(cand))); statErr == nil {
@@ -228,24 +440,19 @@ func planHomeSkills(home string, present []harness.Layout, desired Desired, mana
 			}
 		}
 		absPath := filepath.Join(home, filepath.FromSlash(targetRel))
-		curBytes, readErr := safefs.ReadBoundedRegular(absPath, 2*1024*1024)
-		hasExpected := readErr == nil
-		change, err := harness.RenderSwitches(l.Kind, harness.ReachHome, curBytes, off)
-		if err != nil {
-			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("couldn't plan skill switches in %s: %v", DisplayPath(home, absPath), err))
-			continue
-		}
-		addChangeAction(home, absPath, curBytes, hasExpected, change, "update skill switches in ", plan)
+		kind := l.Kind
+		offCopy := slices.Clone(off)
+		cfgEdits.add(absPath, configStep{
+			what:   "skill switches",
+			wanted: len(offCopy) > 0,
+			render: func(cur []byte) (harness.Change, error) {
+				if len(cur) == 0 && len(offCopy) == 0 {
+					return harness.Unchanged(), nil
+				}
+				return harness.RenderSwitches(kind, harness.ReachHome, cur, offCopy)
+			},
+		})
 	}
-}
-
-func switchFileExists(home string, sf harness.SwitchFile) bool {
-	for _, cand := range sf.Candidates {
-		if _, err := os.Lstat(filepath.Join(home, filepath.FromSlash(cand))); err == nil {
-			return true
-		}
-	}
-	return false
 }
 
 func readSkillEntries(dir string) map[string]harness.SkillEntry {
@@ -310,21 +517,21 @@ func planInstructions(home string, present []harness.Layout, desired Desired, ma
 					Kind:        ActionSymlink,
 					Path:        absPath,
 					Target:      act.Target,
-					Description: fmt.Sprintf("link instructions %s -> %s", DisplayPath(home, absPath), DisplayPath(home, act.Target)),
+					Description: fmt.Sprintf("link %s → %s", DisplayPath(home, absPath), DisplayPath(home, act.Target)),
 				})
 			case harness.InstructionReplaceLink:
 				plan.Actions = append(plan.Actions, Action{
 					Kind:        ActionSymlink,
 					Path:        absPath,
 					Target:      act.To,
-					Description: fmt.Sprintf("repoint instructions %s -> %s", DisplayPath(home, absPath), DisplayPath(home, act.To)),
+					Description: fmt.Sprintf("repoint %s from %s to %s", DisplayPath(home, absPath), DisplayPath(home, act.From), DisplayPath(home, act.To)),
 				})
 			case harness.InstructionReplaceFileWithLink:
 				plan.Actions = append(plan.Actions, Action{
 					Kind:        ActionSymlink,
 					Path:        absPath,
 					Target:      act.Target,
-					Description: fmt.Sprintf("link instructions %s -> %s", DisplayPath(home, absPath), DisplayPath(home, act.Target)),
+					Description: fmt.Sprintf("replace %s with a link to %s (all its text is there)", DisplayPath(home, absPath), DisplayPath(home, act.Target)),
 				})
 			case harness.InstructionWrite:
 				var exp []byte
@@ -340,22 +547,12 @@ func planInstructions(home string, present []harness.Layout, desired Desired, ma
 					HasExpected: hasExp,
 					Mode:        0o644,
 					KeepBefore:  hasExp,
-					Description: fmt.Sprintf("update instructions %s", DisplayPath(home, absPath)),
+					Description: fmt.Sprintf("write %s (add the import of the global instructions)", DisplayPath(home, absPath)),
 				})
 			case harness.InstructionActionConflict:
-				msg := fmt.Sprintf("%s isn't a file Mixtape made, so it was left alone", DisplayPath(home, absPath))
+				msg := fmt.Sprintf("%s has text that isn't in the global instructions, so Mixtape kept it unlinked; Use Global instead on the hub's Instructions page adds that text first", DisplayPath(home, absPath))
 				plan.Conflicts = append(plan.Conflicts, msg)
 				plan.LeftAlone = append(plan.LeftAlone, msg)
-			}
-		}
-		if l.Kind == harness.HarnessClaudeCode {
-			settingsPath := filepath.Join(home, ".claude", "settings.json")
-			curBytes, readErr := safefs.ReadBoundedRegular(settingsPath, 2*1024*1024)
-			if readErr == nil || desired.ClaudeAgentsMD != harness.ClaudeAgentsMDWhenNoClaudeMD {
-				ch, err := harness.ClaudeAgentsMDSetting(curBytes, desired.ClaudeAgentsMD)
-				if err == nil {
-					addChangeAction(home, settingsPath, curBytes, readErr == nil, ch, "update Claude AGENTS.md setting in ", plan)
-				}
 			}
 		}
 	}
@@ -383,121 +580,226 @@ func readInstructionFile(absPath string) harness.InstructionFile {
 	return harness.InstructionFile{Kind: harness.InstructionMissing}
 }
 
-func planHooks(home string, present []harness.Layout, desired Desired, plan *Plan) {
+func planHooksAndClaudeSettings(home string, present []harness.Layout, desired Desired, cfgEdits *configComposer, _ *Plan) {
+	claudePresent := false
 	for _, l := range present {
-		if !l.HasHookConfig {
-			continue
+		if l.Kind == harness.HarnessClaudeCode {
+			claudePresent = true
+			break
 		}
-		var hooksFor []harness.ManagedHook
-		coreKind := toCoreHarness(l.Kind)
+	}
+	hooksForKind := func(kind harness.Kind) []harness.ManagedHook {
+		coreKind := toCoreHarness(kind)
+		var out []harness.ManagedHook
 		for _, spec := range desired.Hooks {
 			if len(spec.Harnesses) > 0 && !slices.Contains(spec.Harnesses, coreKind) {
 				continue
 			}
-			hooksFor = append(hooksFor, spec.Hook)
+			out = append(out, spec.Hook)
 		}
-		absPath := filepath.Join(home, filepath.FromSlash(l.HookConfig))
-		curBytes, readErr := safefs.ReadBoundedRegular(absPath, 2*1024*1024)
-		if readErr != nil && len(hooksFor) == 0 {
+		return out
+	}
+
+	for _, l := range present {
+		if !l.HasHookConfig {
 			continue
 		}
-		var ch harness.Change
-		var err error
-		switch l.Kind {
-		case harness.HarnessClaudeCode:
-			ch, err = harness.ClaudeHookSettings(curBytes, hooksFor)
+		hooksFor := hooksForKind(l.Kind)
+		if l.Kind == harness.HarnessGrok && claudePresent {
+			viaClaude := hooksForKind(harness.HarnessClaudeCode)
+			hooksFor = slices.DeleteFunc(hooksFor, func(h harness.ManagedHook) bool {
+				return slices.ContainsFunc(viaClaude, func(c harness.ManagedHook) bool {
+					return c.Name == h.Name
+				})
+			})
+		}
+		absPath := HookFileFor(l.Kind, filepath.Join(home, filepath.FromSlash(l.HookConfig)))
+		kind := l.Kind
+		wanted := slices.Clone(hooksFor)
+		var renderFn func([]byte) (harness.Change, error)
+		switch kind {
+		case harness.HarnessClaudeCode, harness.HarnessGrok:
+			renderFn = func(cur []byte) (harness.Change, error) {
+				if len(cur) == 0 && len(wanted) == 0 {
+					return harness.Unchanged(), nil
+				}
+				return harness.ClaudeHookSettings(cur, wanted)
+			}
 		case harness.HarnessCodex:
-			ch, err = harness.CodexHooks(curBytes, hooksFor)
+			renderFn = func(cur []byte) (harness.Change, error) {
+				if len(cur) == 0 && len(wanted) == 0 {
+					return harness.Unchanged(), nil
+				}
+				return harness.CodexHooks(cur, wanted)
+			}
 		case harness.HarnessAntigravity:
-			ch, err = harness.AntigravityHooks(curBytes, hooksFor)
+			renderFn = func(cur []byte) (harness.Change, error) {
+				if len(cur) == 0 && len(wanted) == 0 {
+					return harness.Unchanged(), nil
+				}
+				return harness.AntigravityHooks(cur, wanted)
+			}
 		case harness.HarnessGemini:
-			ch, err = harness.GeminiHookSettings(curBytes, hooksFor)
+			renderFn = func(cur []byte) (harness.Change, error) {
+				if len(cur) == 0 && len(wanted) == 0 {
+					return harness.Unchanged(), nil
+				}
+				return harness.GeminiHookSettings(cur, wanted)
+			}
 		case harness.HarnessCopilot:
-			ch, err = harness.CopilotHooks(curBytes, hooksFor)
+			renderFn = func(cur []byte) (harness.Change, error) {
+				if len(cur) == 0 && len(wanted) == 0 {
+					return harness.Unchanged(), nil
+				}
+				return harness.CopilotHooks(cur, wanted)
+			}
 		case harness.HarnessOpenCode, harness.HarnessPi, harness.HarnessAmp,
-			harness.HarnessMuse, harness.HarnessGrok, harness.HarnessCursor,
+			harness.HarnessMuse, harness.HarnessCursor,
 			harness.HarnessKiro, harness.HarnessT3, harness.HarnessHerdr,
 			harness.HarnessClaudeDesktop:
-			continue
-		default:
-			continue
+			// hooks are read-only for these harnesses
 		}
-		if err != nil {
-			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("couldn't plan hooks for %s: %v", l.Kind.DisplayName(), err))
-			continue
+		if renderFn != nil {
+			cfgEdits.add(absPath, configStep{
+				what:   "hooks",
+				wanted: len(wanted) > 0,
+				render: renderFn,
+			})
 		}
-		addChangeAction(home, absPath, curBytes, readErr == nil, ch, "update hooks in ", plan)
+		if kind == harness.HarnessClaudeCode && desired.HasClaudeAgentsMD {
+			choice := desired.ClaudeAgentsMD
+			cfgEdits.add(absPath, configStep{
+				what:   "Claude Code's AGENTS.md option",
+				wanted: true,
+				render: func(cur []byte) (harness.Change, error) {
+					return harness.ClaudeAgentsMDSetting(cur, choice)
+				},
+			})
+		}
 	}
 }
 
 func planDefs(home string, present []harness.Layout, desired Desired, plan *Plan) {
-	planDefSet := func(kind harness.DefKind, defs []DesiredDef, dirsOf func(harness.Layout) []string) {
-		seen := make(map[string]struct{})
-		for _, l := range present {
-			for _, relDir := range dirsOf(l) {
-				if _, dup := seen[relDir]; dup {
+	planDefSet := func(kind harness.DefKind, reach harness.Reach, defs []DesiredDef, dirsOf func(harness.Layout) []string) {
+		dirDesired := make(map[string][]DesiredDef)
+		for _, d := range defs {
+			wantSet := make(map[harness.Kind]struct{}, len(present))
+			for _, l := range present {
+				if len(dirsOf(l)) == 0 {
 					continue
 				}
-				seen[relDir] = struct{}{}
-				format, ok := harness.FormatOf(kind, relDir)
-				if !ok {
-					continue
-				}
-				absDir := filepath.Join(home, filepath.FromSlash(relDir))
-				for _, d := range defs {
-					rendered := harness.RenderDefinition(kind, format, d.Name, d.Def)
-					filename := format.EntryName(d.Name)
-					dst := filepath.Join(absDir, filename)
-					switch rendered.Kind {
-					case harness.RenderedStore:
-						if d.SourcePath == "" {
-							continue
-						}
-						if curTarget, lerr := os.Readlink(dst); lerr == nil && curTarget == d.SourcePath {
-							continue
-						}
-						if info, lerr := os.Lstat(dst); lerr == nil && info.Mode()&fs.ModeSymlink == 0 {
-							msg := fmt.Sprintf("%s isn't a file Mixtape made, so it was left alone", DisplayPath(home, dst))
-							plan.Conflicts = append(plan.Conflicts, msg)
-							plan.LeftAlone = append(plan.LeftAlone, msg)
-							continue
-						}
-						plan.Actions = append(plan.Actions, Action{
-							Kind:        ActionSymlink,
-							Path:        dst,
-							Target:      d.SourcePath,
-							Description: fmt.Sprintf("link %s -> %s", DisplayPath(home, dst), DisplayPath(home, d.SourcePath)),
-						})
-					case harness.RenderedFile:
-						cur, readErr := safefs.ReadBoundedRegular(dst, 2*1024*1024)
-						if readErr == nil && bytes.Equal(cur, rendered.Bytes) {
-							continue
-						}
-						plan.Actions = append(plan.Actions, Action{
-							Kind:        ActionWriteFile,
-							Path:        dst,
-							Bytes:       rendered.Bytes,
-							Expected:    cur,
-							HasExpected: readErr == nil,
-							Mode:        0o644,
-							Description: fmt.Sprintf("write %s", DisplayPath(home, dst)),
-						})
-					case harness.RenderedSkip:
-						// skipped for this harness format
+				wantSet[l.Kind] = struct{}{}
+			}
+			if len(wantSet) == 0 {
+				continue
+			}
+			solved := harness.SolvePlacement(present, wantSet, reach, nil, nil)
+			for _, relDir := range solved.Folders {
+				dirDesired[relDir] = append(dirDesired[relDir], d)
+			}
+		}
+
+		dirs := make([]string, 0, len(dirDesired))
+		for relDir := range dirDesired {
+			dirs = append(dirs, relDir)
+		}
+		slices.Sort(dirs)
+
+		for _, relDir := range dirs {
+			format, ok := harness.FormatOf(kind, relDir)
+			if !ok {
+				continue
+			}
+			absDir := filepath.Join(home, filepath.FromSlash(relDir))
+			for _, d := range dirDesired[relDir] {
+				rendered := harness.RenderDefinition(kind, format, d.Name, d.Def)
+				filename := format.EntryName(d.Name)
+				dst := filepath.Join(absDir, filename)
+				switch rendered.Kind {
+				case harness.RenderedStore:
+					if d.SourcePath == "" {
+						continue
 					}
+					if curTarget, lerr := os.Readlink(dst); lerr == nil && curTarget == d.SourcePath {
+						continue
+					}
+					if info, lerr := os.Lstat(dst); lerr == nil && info.Mode()&fs.ModeSymlink == 0 {
+						msg := fmt.Sprintf("%s isn't a file Mixtape made, so it was left alone", DisplayPath(home, dst))
+						plan.Conflicts = append(plan.Conflicts, msg)
+						plan.LeftAlone = append(plan.LeftAlone, msg)
+						continue
+					}
+					plan.Actions = append(plan.Actions, Action{
+						Kind:        ActionSymlink,
+						Path:        dst,
+						Target:      d.SourcePath,
+						Description: fmt.Sprintf("link %s → %s", DisplayPath(home, dst), DisplayPath(home, d.SourcePath)),
+					})
+				case harness.RenderedFile:
+					cur, readErr := safefs.ReadBoundedRegular(dst, 2*1024*1024)
+					if readErr == nil && bytes.Equal(cur, rendered.Bytes) {
+						continue
+					}
+					plan.Actions = append(plan.Actions, Action{
+						Kind:        ActionWriteFile,
+						Path:        dst,
+						Bytes:       rendered.Bytes,
+						Expected:    cur,
+						HasExpected: readErr == nil,
+						Mode:        0o644,
+						Description: fmt.Sprintf("write %s", DisplayPath(home, dst)),
+					})
+				case harness.RenderedSkip:
+					// skipped for this harness format
 				}
 			}
 		}
 	}
-	planDefSet(harness.DefKindCommand, desired.Commands, func(l harness.Layout) []string { return l.CommandDirs })
-	planDefSet(harness.DefKindAgent, desired.Subagents, func(l harness.Layout) []string { return l.AgentDirs })
+	planDefSet(harness.DefKindCommand, harness.ReachCommands, desired.Commands, func(l harness.Layout) []string { return l.CommandDirs })
+	planDefSet(harness.DefKindAgent, harness.ReachAgents, desired.Subagents, func(l harness.Layout) []string { return l.AgentDirs })
 }
 
-func planMCP(home string, present []harness.Layout, mcp MCPDesired, stateDir string, plan *Plan) {
+func planMCP(home string, present []harness.Layout, mcp MCPDesired, managedRoots []string, stateDir string, cfgEdits *configComposer, plan *Plan) {
 	mxtpBin := resolveMxtpBinary(home)
-	if mxtpBin == "" {
-		mxtpBin = "mxtp"
+	repoRoots := append(slices.Clone(managedRoots), filepath.Join(home, "Knowledge"))
+
+	var usableLocal []catalog.LocalServer
+	for _, srv := range mcp.Local {
+		if !srv.AllowsMachine(mcp.Machine) {
+			continue
+		}
+		missingReq := false
+		for _, r := range srv.Requires {
+			expanded := catalog.ExpandHome(r, home)
+			if _, err := os.Stat(expanded); err != nil {
+				missingReq = true
+				break
+			}
+		}
+		if missingReq {
+			if srv.Machines != nil {
+				plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("MCP server %s is pinned to this machine, but a path it requires is missing", srv.Name.String()))
+			} else {
+				plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("MCP server %s isn't set up on this machine: a path it requires is missing", srv.Name.String()))
+			}
+			plan.MCP.Skipped = append(plan.MCP.Skipped, srv.Name.String())
+			continue
+		}
+		fromRepo := false
+		for _, p := range catalog.PathsNamed(srv, home) {
+			if isUnderAnyRoot(p, repoRoots) {
+				fromRepo = true
+				break
+			}
+		}
+		if fromRepo {
+			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("MCP server %s refused: machines can't run MCP servers from a repo yet; install its files on the machine and point to them there", srv.Name.String()))
+			plan.MCP.Skipped = append(plan.MCP.Skipped, srv.Name.String())
+			continue
+		}
+		usableLocal = append(usableLocal, srv)
 	}
+
 	for _, l := range present {
 		cfgRel, hasMCP := harness.MCPConfig(l.Kind)
 		if !hasMCP {
@@ -505,51 +807,31 @@ func planMCP(home string, present []harness.Layout, mcp MCPDesired, stateDir str
 		}
 		coreKind := toCoreHarness(l.Kind)
 		var entries []harness.MCPEntry
-		for _, srv := range mcp.Local {
-			if !srv.Wants(coreKind) || !srv.AllowsMachine(mcp.Machine) {
+		for _, srv := range usableLocal {
+			if !srv.Wants(coreKind) {
 				continue
 			}
 			slug, err := harness.NewSlug(srv.Name.String())
 			if err != nil {
 				continue
 			}
+			args := make([]string, len(srv.Args))
+			for i, a := range srv.Args {
+				args[i] = catalog.ExpandHome(a, home)
+			}
+			env := make(map[string]string, len(srv.Env))
+			for k, v := range srv.Env {
+				env[k] = catalog.ExpandHome(v, home)
+			}
 			entries = append(entries, harness.MCPEntry{
 				Name:    slug,
-				Command: srv.Command,
-				Args:    slices.Clone(srv.Args),
-				Env:     srv.Env,
+				Command: catalog.ExpandHome(srv.Command, home),
+				Args:    args,
+				Env:     env,
 			})
 		}
 		if mcp.Access != nil {
-			tokenFile := filepath.Join(mcp.Access.Dir, "token")
-			authFile := filepath.Join(mcp.Access.Dir, "token.json")
-			makeGWEntry := func(name harness.Slug) harness.MCPEntry {
-				if !harness.ReadsTokenFile(l.Kind) {
-					return harness.MCPEntry{
-						Name:    name,
-						Command: mxtpBin,
-						Args:    []string{"mcp-stdio", "--server", name.String()},
-					}
-				}
-				return harness.GatewayMCPEntry(name, harness.GatewayRef{
-					URL:       mcp.Access.Base + name.String(),
-					TokenFile: tokenFile,
-					AuthFile:  authFile,
-				})
-			}
-			if builtinSlug, bErr := harness.NewSlug(harness.BuiltinServer); bErr == nil {
-				entries = append(entries, makeGWEntry(builtinSlug))
-			}
-			for _, gs := range mcp.Gateway {
-				if !gs.Wants(coreKind) || !gs.AllowsMachine(mcp.Machine) {
-					continue
-				}
-				slug, err := harness.NewSlug(gs.Name.String())
-				if err != nil {
-					continue
-				}
-				entries = append(entries, makeGWEntry(slug))
-			}
+			appendGatewayEntries(l.Kind, coreKind, mcp, mxtpBin, &entries)
 		}
 
 		absPath := filepath.Join(home, filepath.FromSlash(cfgRel))
@@ -558,51 +840,183 @@ func planMCP(home string, present []harness.Layout, mcp MCPDesired, stateDir str
 			continue
 		}
 
-		knownPath := mcpKnownFile(stateDir, l.Kind)
+		kind := l.Kind
+		knownPath := mcpKnownFile(stateDir, kind)
 		known := loadKnownMCP(knownPath)
-		curBytes, readErr := safefs.ReadBoundedRegular(absPath, 2*1024*1024)
-		if readErr != nil && len(entries) == 0 {
-			continue
-		}
-		res, err := harness.RenderMCPKnown(l.Kind, curBytes, entries, nil, known)
-		if err != nil {
-			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("couldn't plan MCP servers in %s: %v", DisplayPath(home, absPath), err))
-			continue
-		}
-		if len(res.HandMade) > 0 {
-			plan.MCP.ByHand[coreKind] = slices.Clone(res.HandMade)
-			for _, name := range res.HandMade {
-				msg := fmt.Sprintf("MCP server %s is set up by hand in %s; leaving yours", name, DisplayPath(home, absPath))
-				plan.Conflicts = append(plan.Conflicts, msg)
-				plan.LeftAlone = append(plan.LeftAlone, msg)
+		entriesCopy := slices.Clone(entries)
+		var leave map[string]struct{}
+		if mcp.Access == nil {
+			leave = make(map[string]struct{})
+			leave[harness.BuiltinServer] = struct{}{}
+			leave[catalog.UnifiedGatewayEntry] = struct{}{}
+			for _, gs := range mcp.Gateway {
+				leave[gs.Name.String()] = struct{}{}
 			}
 		}
-		writtenNames := make([]string, 0, len(entries))
-		for _, e := range entries {
-			if !slices.Contains(res.HandMade, e.Name.String()) {
-				writtenNames = append(writtenNames, e.Name.String())
-			}
-		}
-		plan.MCP.Written[coreKind] = writtenNames
-		addChangeAction(home, absPath, curBytes, readErr == nil, res.Change, "update MCP servers in ", plan)
-		if knownPath != "" && res.Change.Kind == harness.ChangeWrite {
-			nextKnown := make(harness.Known)
-			for _, e := range entries {
-				fp := harness.Fingerprint(e)
-				fps := nextKnown[e.Name.String()]
-				if fps == nil {
-					fps = map[string]struct{}{}
-					nextKnown[e.Name.String()] = fps
+
+		cfgEdits.add(absPath, configStep{
+			what:   "MCP servers",
+			wanted: len(entriesCopy) > 0,
+			render: func(cur []byte) (harness.Change, error) {
+				if len(cur) == 0 && len(entriesCopy) == 0 {
+					return harness.Unchanged(), nil
 				}
-				fps[fp] = struct{}{}
+				res, err := harness.RenderMCPKnown(kind, cur, entriesCopy, leave, known)
+				if err != nil {
+					return harness.Unchanged(), err
+				}
+				if len(res.HandMade) > 0 {
+					plan.MCP.ByHand[coreKind] = slices.Clone(res.HandMade)
+					for _, name := range res.HandMade {
+						msg := fmt.Sprintf("MCP server %s is set up by hand in %s, so Mixtape left it alone; remove it there to let Mixtape manage it", name, DisplayPath(home, absPath))
+						plan.Conflicts = append(plan.Conflicts, msg)
+						plan.LeftAlone = append(plan.LeftAlone, msg)
+					}
+				}
+				writtenNames := make([]string, 0, len(entriesCopy))
+				for _, e := range entriesCopy {
+					if !slices.Contains(res.HandMade, e.Name.String()) {
+						writtenNames = append(writtenNames, e.Name.String())
+					}
+				}
+				plan.MCP.Written[coreKind] = writtenNames
+				return res.Change, nil
+			},
+			after: func(changed bool) {
+				if !changed || knownPath == "" {
+					return
+				}
+				nextKnown := make(harness.Known)
+				for _, e := range entriesCopy {
+					fp := harness.Fingerprint(e)
+					fps := nextKnown[e.Name.String()]
+					if fps == nil {
+						fps = map[string]struct{}{}
+						nextKnown[e.Name.String()] = fps
+					}
+					fps[fp] = struct{}{}
+				}
+				if kb, mErr := marshalKnownMCP(nextKnown); mErr == nil {
+					plan.Actions = append(plan.Actions, Action{
+						Kind:        ActionWriteFile,
+						Path:        knownPath,
+						Bytes:       kb,
+						Mode:        0o600,
+						Description: fmt.Sprintf("write %s (record Mixtape's MCP servers)", DisplayPath(home, knownPath)),
+					})
+				}
+			},
+		})
+	}
+}
+
+func appendGatewayEntries(kind harness.Kind, coreKind kernel.HarnessKind, mcp MCPDesired, mxtpBin string, entries *[]harness.MCPEntry) {
+	if mcp.Access == nil {
+		return
+	}
+	var allowed []catalog.GatewayServer
+	for _, gs := range mcp.Gateway {
+		if gs.Wants(coreKind) && gs.AllowsMachine(mcp.Machine) {
+			allowed = append(allowed, gs)
+		}
+	}
+	hasEntry := func(name string) bool {
+		for _, e := range *entries {
+			if e.Name.String() == name {
+				return true
 			}
-			if kb, mErr := marshalKnownMCP(nextKnown); mErr == nil {
-				plan.Actions = append(plan.Actions, Action{
-					Kind:        ActionWriteFile,
-					Path:        knownPath,
-					Bytes:       kb,
-					Mode:        0o600,
-					Description: fmt.Sprintf("record managed MCP state in %s", DisplayPath(home, knownPath)),
+		}
+		return false
+	}
+	makeRef := func(server string) harness.GatewayRef {
+		return harness.GatewayRef{
+			URL:         mcp.Access.Base + server,
+			TokenFile:   filepath.Join(mcp.Access.Dir, "token"),
+			AuthFile:    filepath.Join(mcp.Access.Dir, "auth"),
+			HeadersFile: filepath.Join(mcp.Access.Dir, "headers.json"),
+		}
+	}
+
+	if harness.ReadsTokenFile(kind) {
+		if !hasEntry(harness.BuiltinServer) {
+			if slug, err := harness.NewSlug(harness.BuiltinServer); err == nil {
+				*entries = append(*entries, harness.GatewayMCPEntry(slug, makeRef(harness.BuiltinServer)))
+			}
+		}
+		switch mcp.Mode {
+		case catalog.GatewayModeUnified:
+			if len(allowed) > 0 && !hasEntry(catalog.UnifiedGatewayEntry) {
+				if slug, err := harness.NewSlug(catalog.UnifiedGatewayEntry); err == nil {
+					*entries = append(*entries, harness.GatewayMCPEntry(slug, makeRef(catalog.MetaServer)))
+				}
+			}
+		case catalog.GatewayModePerServer:
+			for _, gs := range allowed {
+				if hasEntry(gs.Name.String()) {
+					continue
+				}
+				if slug, err := harness.NewSlug(gs.Name.String()); err == nil {
+					*entries = append(*entries, harness.GatewayMCPEntry(slug, makeRef(gs.Name.String())))
+				}
+			}
+		}
+		return
+	}
+
+	if kind == harness.HarnessClaudeDesktop && mxtpBin != "" {
+		if !hasEntry(harness.BuiltinServer) {
+			if slug, err := harness.NewSlug(harness.BuiltinServer); err == nil {
+				*entries = append(*entries, harness.MCPEntry{
+					Name:    slug,
+					Command: mxtpBin,
+					Args:    []string{"mcp-stdio"},
+				})
+			}
+		}
+		switch mcp.Mode {
+		case catalog.GatewayModeUnified:
+			if len(allowed) > 0 && !hasEntry(catalog.UnifiedGatewayEntry) {
+				if slug, err := harness.NewSlug(catalog.UnifiedGatewayEntry); err == nil {
+					*entries = append(*entries, harness.MCPEntry{
+						Name:    slug,
+						Command: mxtpBin,
+						Args:    []string{"mcp-stdio", "--server", catalog.MetaServer},
+					})
+				}
+			}
+		case catalog.GatewayModePerServer:
+			for _, gs := range allowed {
+				if hasEntry(gs.Name.String()) {
+					continue
+				}
+				if slug, err := harness.NewSlug(gs.Name.String()); err == nil {
+					*entries = append(*entries, harness.MCPEntry{
+						Name:    slug,
+						Command: mxtpBin,
+						Args:    []string{"mcp-stdio", "--server", gs.Name.String()},
+					})
+				}
+			}
+		}
+		return
+	}
+
+	if mcp.Mode == catalog.GatewayModeUnified && mxtpBin != "" {
+		if !hasEntry(harness.BuiltinServer) {
+			if slug, err := harness.NewSlug(harness.BuiltinServer); err == nil {
+				*entries = append(*entries, harness.MCPEntry{
+					Name:    slug,
+					Command: mxtpBin,
+					Args:    []string{"mcp-proxy", harness.BuiltinServer},
+				})
+			}
+		}
+		if len(allowed) > 0 && !hasEntry(catalog.UnifiedGatewayEntry) {
+			if slug, err := harness.NewSlug(catalog.UnifiedGatewayEntry); err == nil {
+				*entries = append(*entries, harness.MCPEntry{
+					Name:    slug,
+					Command: mxtpBin,
+					Args:    []string{"mcp-proxy", catalog.MetaServer},
 				})
 			}
 		}
@@ -755,7 +1169,7 @@ func planProjectCheckouts(home string, checkouts []Checkout, desired Desired, pl
 					Kind:        ActionSymlink,
 					Path:        linkPath,
 					Target:      sk.SourceDir,
-					Description: fmt.Sprintf("link project skill %s -> %s", DisplayPath(home, linkPath), DisplayPath(home, sk.SourceDir)),
+					Description: fmt.Sprintf("link %s → %s", DisplayPath(home, linkPath), DisplayPath(home, sk.SourceDir)),
 				})
 			}
 			addExclude = append(addExclude, ".agents/skills/"+sk.Name)
@@ -775,35 +1189,6 @@ func planProjectCheckouts(home string, checkouts []Checkout, desired Desired, pl
 					Description: fmt.Sprintf("update %s", DisplayPath(home, excludePath)),
 				})
 			}
-		}
-	}
-}
-
-func addChangeAction(home, absPath string, curBytes []byte, hasExpected bool, ch harness.Change, verb string, plan *Plan) {
-	switch ch.Kind {
-	case harness.ChangeUnchanged:
-		return
-	case harness.ChangeWrite:
-		plan.Actions = append(plan.Actions, Action{
-			Kind:        ActionWriteFile,
-			Path:        absPath,
-			Bytes:       ch.Bytes,
-			Expected:    curBytes,
-			HasExpected: hasExpected,
-			Mode:        0o644,
-			KeepBefore:  hasExpected,
-			Description: verb + DisplayPath(home, absPath),
-		})
-	case harness.ChangeRemove:
-		if hasExpected {
-			plan.Actions = append(plan.Actions, Action{
-				Kind:        ActionRemoveFile,
-				Path:        absPath,
-				Expected:    curBytes,
-				HasExpected: true,
-				KeepBefore:  true,
-				Description: "remove " + DisplayPath(home, absPath),
-			})
 		}
 	}
 }

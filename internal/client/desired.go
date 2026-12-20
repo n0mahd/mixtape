@@ -31,6 +31,18 @@ type HookSpec struct {
 	Harnesses []kernel.HarnessKind
 	Machines  []string
 	Requires  []string
+	Needs     hookNeeds
+}
+
+type hookWrappedScript struct {
+	path        catalog.PathAt
+	interpreter bool
+}
+
+type hookNeeds struct {
+	scripts []hookWrappedScript
+	paths   []catalog.PathAt
+	unsure  string
 }
 
 // DesiredDef represents one slash command or subagent definition from Knowledge.
@@ -60,21 +72,25 @@ type DesiredT3Theme struct {
 
 // Desired holds everything a sync pass intends to link or configure on this machine.
 type Desired struct {
-	Skills          []DesiredSkill
-	Instructions    string
-	InstructionsSrc string
-	ClaudeAgentsMD  harness.ClaudeAgentsMD
-	Hooks           []HookSpec
-	Commands        []DesiredDef
-	Subagents       []DesiredDef
-	MCP             *MCPDesired
-	T3Themes        []DesiredT3Theme
-	T3Keybindings   []byte
-	HasT3Keybind    bool
-	ArtifactsOn     bool
-	Problems        []string
-	Typed           []catalog.ReportedProblem
-	MissingRequires map[string][]string
+	Skills            []DesiredSkill
+	ExcludedSkills    map[string]struct{}
+	Placements        catalog.Placements
+	PlacementsInvalid bool
+	Instructions      string
+	InstructionsSrc   string
+	ClaudeAgentsMD    harness.ClaudeAgentsMD
+	HasClaudeAgentsMD bool
+	Hooks             []HookSpec
+	Commands          []DesiredDef
+	Subagents         []DesiredDef
+	MCP               *MCPDesired
+	T3Themes          []DesiredT3Theme
+	T3Keybindings     []byte
+	HasT3Keybind      bool
+	ArtifactsOn       bool
+	Problems          []string
+	Typed             []catalog.ReportedProblem
+	MissingRequires   map[string][]string
 }
 
 // ReadDesired loads skills, placements, instructions, hooks, commands, subagents,
@@ -82,6 +98,7 @@ type Desired struct {
 func ReadDesired(knowledgeDir, publicDir string) Desired {
 	out := Desired{
 		ClaudeAgentsMD:  harness.ClaudeAgentsMDWhenNoClaudeMD,
+		ExcludedSkills:  make(map[string]struct{}),
 		MissingRequires: make(map[string][]string),
 	}
 	if knowledgeDir == "" && publicDir == "" {
@@ -93,27 +110,45 @@ func ReadDesired(knowledgeDir, publicDir string) Desired {
 		PublicSkills: publicDir,
 	}
 	cat := store.LoadCatalog(srcs)
+	out.Placements = cat.Placements
+	if cat.PlacementsError != nil {
+		out.PlacementsInvalid = true
+	}
 	for _, p := range cat.Problems {
 		out.Problems = append(out.Problems, fmt.Sprintf("%s: %s", p.Path, p.Message))
 	}
 
 	seenSkills := make(map[string]int)
 	for _, sk := range cat.Skills {
-		var baseDir string
+		var baseDir, repoDir string
 		switch sk.Home.Kind {
 		case catalog.SkillHomePrivate:
 			baseDir = filepath.Join(knowledgeDir, "skills", sk.Name.String())
+			repoDir = knowledgeDir
 		case catalog.SkillHomePublic:
-			baseDir = filepath.Join(publicDir, "skills", sk.Name.String())
+			baseDir = filepath.Join(publicDir, sk.Name.String())
+			repoDir = publicDir
 		case catalog.SkillHomeProject:
 			continue
 		default:
 			continue
 		}
-		if _, statErr := os.Stat(filepath.Join(baseDir, "SKILL.md")); statErr != nil {
+		if _, statErr := os.Lstat(filepath.Join(baseDir, "SKILL.md")); statErr != nil {
 			continue
 		}
 		name := sk.Name.String()
+		if instErr := store.InstallableFolder(baseDir, "SKILL.md", repoDir); instErr != nil {
+			msg := fmt.Sprintf("skill %s skipped: %v", name, instErr)
+			out.Problems = append(out.Problems, msg)
+			out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemSkillSkipped{Name: name}, Text: msg})
+			continue
+		}
+		if name == harness.ClaudePluginName {
+			msg := fmt.Sprintf("skill %s skipped: the name is kept for Mixtape's MCP plugin in Claude Code", name)
+			out.Problems = append(out.Problems, msg)
+			out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemSkillSkipped{Name: name}, Text: msg})
+			continue
+		}
 		if _, dup := seenSkills[name]; dup {
 			msg := fmt.Sprintf("skill %s is in both the knowledge repo and the public skills repo; using the knowledge copy", name)
 			out.Problems = append(out.Problems, msg)
@@ -141,6 +176,7 @@ func ReadDesired(knowledgeDir, publicDir string) Desired {
 			if modeStr := doc.getString("", "claude_reads_agents_md"); modeStr != "" {
 				if choice, ok := harness.ClaudeAgentsMDChoice(modeStr); ok {
 					out.ClaudeAgentsMD = choice
+					out.HasClaudeAgentsMD = true
 				}
 			}
 		}
@@ -159,9 +195,73 @@ func ReadDesired(knowledgeDir, publicDir string) Desired {
 			if slugErr != nil {
 				continue
 			}
-			script := hk.Manifest.Run
-			if hk.ScriptPresent && !filepath.IsAbs(script) && !strings.Contains(script, " ") {
-				script = filepath.Join(knowledgeDir, "hooks", hk.Name.String(), script)
+			hookName := hk.Name.String()
+			hookDir := filepath.Join(knowledgeDir, "hooks", hookName)
+			runFile := hk.Manifest.Run
+			if runFile == "" || strings.Contains(runFile, "/") || strings.HasPrefix(runFile, ".") {
+				msg := fmt.Sprintf("hook %s skipped: `run = %q` must name a file in the hook's folder", hookName, runFile)
+				out.Problems = append(out.Problems, msg)
+				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
+				continue
+			}
+			script := filepath.Join(hookDir, runFile)
+			meta, lerr := os.Lstat(script)
+			if lerr != nil {
+				msg := fmt.Sprintf("hook %s skipped: its script %s is missing", hookName, runFile)
+				out.Problems = append(out.Problems, msg)
+				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
+				continue
+			}
+			if meta.Mode()&os.ModeSymlink != 0 {
+				msg := fmt.Sprintf("hook %s skipped: its script is a link, so machines will skip this hook", hookName)
+				out.Problems = append(out.Problems, msg)
+				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
+				continue
+			}
+			if !meta.Mode().IsRegular() {
+				msg := fmt.Sprintf("hook %s skipped: its script %s is missing", hookName, runFile)
+				out.Problems = append(out.Problems, msg)
+				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
+				continue
+			}
+			links, linkErr := store.LinksIn(hookDir)
+			if linkErr != nil {
+				msg := fmt.Sprintf("hook %s skipped: couldn't check its folder for links (%v)", hookName, linkErr)
+				out.Problems = append(out.Problems, msg)
+				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
+				continue
+			}
+			if len(links) > 0 {
+				msg := fmt.Sprintf("hook %s skipped: its folder holds a link (%s), so machines will skip this hook", hookName, links[0])
+				out.Problems = append(out.Problems, msg)
+				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
+				continue
+			}
+			if meta.Mode().Perm()&0o111 == 0 {
+				msg := fmt.Sprintf("hook %s skipped: its script %s isn't executable (mark it with chmod +x and commit)", hookName, runFile)
+				out.Problems = append(out.Problems, msg)
+				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
+				continue
+			}
+			rawScript, rErr := safefs.ReadBoundedRegular(script, 2*1024*1024)
+			if rErr != nil {
+				msg := fmt.Sprintf("hook %s skipped: couldn't read its script %s (%v)", hookName, runFile, rErr)
+				out.Problems = append(out.Problems, msg)
+				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
+				continue
+			}
+			needs, ownMissing := readHookWrapperNeeds(hookDir, rawScript)
+			if ownMissing != "" {
+				msg := fmt.Sprintf("hook %s skipped: its %s calls %s, which isn't in its folder", hookName, runFile, ownMissing)
+				out.Problems = append(out.Problems, msg)
+				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
+				continue
+			}
+			if hk.Manifest.Machines != nil && len(hk.Manifest.Machines) == 0 {
+				msg := fmt.Sprintf("hook %s skipped: its machines list is empty, so it would run on no machine", hookName)
+				out.Problems = append(out.Problems, msg)
+				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
+				continue
 			}
 			mh := harness.ManagedHook{
 				Name:   slug,
@@ -186,6 +286,7 @@ func ReadDesired(knowledgeDir, publicDir string) Desired {
 				Hook:      mh,
 				Harnesses: slices.Clone(hk.Manifest.Harnesses),
 				Machines:  slices.Clone(hk.Manifest.Machines),
+				Needs:     needs,
 			})
 		}
 
@@ -363,30 +464,51 @@ func AddBuiltins(paths Paths, desired *Desired, writeFiles bool) []string {
 // Returns human-readable skip notes.
 func (d *Desired) KeepWhatRunsHere(home, machine string) []string {
 	var skipped []string
+	if d.ExcludedSkills == nil {
+		d.ExcludedSkills = make(map[string]struct{})
+	}
+	if d.MissingRequires == nil {
+		d.MissingRequires = make(map[string][]string)
+	}
 
 	keptSkills := make([]DesiredSkill, 0, len(d.Skills))
 	for _, sk := range d.Skills {
-		if slices.Contains(sk.Placement.MachinesOff, machine) {
-			continue
+		mode := catalog.MachineModeAuto
+		if !d.PlacementsInvalid {
+			mode = sk.Placement.MachineModeFor(machine)
 		}
-		forcedOn := slices.Contains(sk.Placement.MachinesOn, machine)
 		missing := missingRequires(home, sk.Requires)
 		if len(missing) > 0 {
 			d.MissingRequires[sk.Name] = missing
-			if !forcedOn {
-				msg := fmt.Sprintf("skill %s skipped here: requires %s", sk.Name, strings.Join(missing, ", "))
+		}
+		switch mode {
+		case catalog.MachineModeOff:
+			d.ExcludedSkills[sk.Name] = struct{}{}
+			continue
+		case catalog.MachineModeOn:
+			keptSkills = append(keptSkills, sk)
+		case catalog.MachineModeAuto:
+			if len(missing) > 0 {
+				d.ExcludedSkills[sk.Name] = struct{}{}
+				msg := fmt.Sprintf("skill %s skipped here: requires %s (not installed)", sk.Name, strings.Join(missing, ", "))
 				skipped = append(skipped, msg)
 				d.Typed = append(d.Typed, catalog.ReportedProblem{Kind: catalog.ProblemSkillSkipped{Name: sk.Name}, Text: msg})
 				continue
 			}
+			keptSkills = append(keptSkills, sk)
 		}
-		keptSkills = append(keptSkills, sk)
 	}
 	d.Skills = keptSkills
 
 	keptHooks := make([]HookSpec, 0, len(d.Hooks))
 	for _, hk := range d.Hooks {
-		if len(hk.Machines) > 0 && !slices.Contains(hk.Machines, machine) {
+		if len(hk.Machines) > 0 && !containsFold(hk.Machines, machine) {
+			continue
+		}
+		if why := hookMissingHere(home, hk); why != "" {
+			msg := fmt.Sprintf("hook %s skipped here: %s", hk.Hook.Name.String(), why)
+			skipped = append(skipped, msg)
+			d.Typed = append(d.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hk.Hook.Name.String()}, Text: msg})
 			continue
 		}
 		if missing := missingRequires(home, hk.Requires); len(missing) > 0 {
@@ -401,6 +523,107 @@ func (d *Desired) KeepWhatRunsHere(home, machine string) []string {
 	return skipped
 }
 
+func containsFold(items []string, target string) bool {
+	t := strings.TrimSpace(target)
+	for _, item := range items {
+		if strings.EqualFold(strings.TrimSpace(item), t) {
+			return true
+		}
+	}
+	return false
+}
+
+func readHookWrapperNeeds(hookDir string, raw []byte) (hookNeeds, string) {
+	line, ok := catalog.WrapperLine(string(raw))
+	if !ok {
+		return hookNeeds{}, ""
+	}
+	cmd := catalog.ReadHookCommand(line)
+	needs := hookNeeds{
+		paths: slices.Clone(cmd.AlsoAt),
+	}
+	if cmd.Unclear != nil && (len(cmd.ScriptsOutside()) > 0 || len(cmd.AlsoAt) > 0) {
+		needs.unsure = *cmd.Unclear
+	}
+	for _, s := range cmd.Scripts {
+		if own, isOwn := s.Path.(catalog.PathAtOwn); isOwn {
+			info, err := os.Lstat(filepath.Join(hookDir, own.File))
+			if err != nil || !info.Mode().IsRegular() {
+				return hookNeeds{}, own.File
+			}
+		} else {
+			needs.scripts = append(needs.scripts, hookWrappedScript{
+				path:        s.Path,
+				interpreter: s.Interpreter,
+			})
+		}
+	}
+	return needs, ""
+}
+
+func resolvePathAt(home string, p catalog.PathAt) (string, bool) {
+	switch v := p.(type) {
+	case catalog.PathAtHome:
+		if v.Rest == "" {
+			return home, true
+		}
+		return filepath.Join(home, filepath.FromSlash(v.Rest)), true
+	case catalog.PathAtAbsolute:
+		return v.Path, true
+	case catalog.PathAtOwn:
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+func checkPathNeed(absPath string, needFile, needRunnable bool) string {
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return "isn't on this machine"
+	}
+	if needFile && !info.Mode().IsRegular() {
+		return "isn't a file on this machine"
+	}
+	if needRunnable {
+		if !info.Mode().IsRegular() {
+			return "isn't a file on this machine"
+		}
+		if info.Mode().Perm()&0o111 == 0 {
+			return "isn't executable on this machine"
+		}
+	}
+	return ""
+}
+
+func hookMissingHere(home string, h HookSpec) string {
+	for _, w := range h.Needs.scripts {
+		at, ok := resolvePathAt(home, w.path)
+		if !ok {
+			continue
+		}
+		if why := checkPathNeed(at, w.interpreter, !w.interpreter); why != "" {
+			return fmt.Sprintf("%s %s", w.path.Shown(), why)
+		}
+	}
+	if len(h.Machines) > 0 {
+		return ""
+	}
+	if h.Needs.unsure != "" {
+		return fmt.Sprintf("Mixtape can't tell what its command needs (%s); limit it with machines in hook.toml", h.Needs.unsure)
+	}
+	for _, p := range h.Needs.paths {
+		at, ok := resolvePathAt(home, p)
+		if !ok {
+			continue
+		}
+		if why := checkPathNeed(at, false, false); why != "" {
+			return fmt.Sprintf("%s %s", p.Shown(), why)
+		}
+	}
+	return ""
+}
+
 func missingRequires(home string, reqs []string) []string {
 	var missing []string
 	for _, req := range reqs {
@@ -408,21 +631,33 @@ func missingRequires(home string, reqs []string) []string {
 		if r == "" {
 			continue
 		}
-		if strings.HasPrefix(r, "~/") || strings.HasPrefix(r, "/") {
-			target := r
-			if expanded, ok := expandHome(home, r); ok {
-				target = expanded
-			}
-			if _, err := os.Stat(target); err != nil {
-				missing = append(missing, r)
-			}
-		} else {
-			if _, err := exec.LookPath(r); err != nil {
-				missing = append(missing, r)
-			}
+		if !hasRequirement(r, home) {
+			missing = append(missing, r)
 		}
 	}
 	return missing
+}
+
+func hasRequirement(req, home string) bool {
+	if strings.Contains(req, "/") {
+		expanded := catalog.ExpandHome(req, home)
+		_, err := os.Stat(expanded)
+		return err == nil
+	}
+	if _, err := exec.LookPath(req); err == nil {
+		return true
+	}
+	for _, dir := range []string{
+		filepath.Join(home, ".local", "bin"),
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+	} {
+		cand := filepath.Join(dir, req)
+		if info, err := os.Stat(cand); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func mapCatalogHookEvent(ev catalog.HookEvent) (harness.HookEvent, bool) {

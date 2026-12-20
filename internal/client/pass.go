@@ -358,6 +358,9 @@ func applyReleaseCopies(
 	out.mcp = plan.MCP
 
 	if dryRun {
+		if len(plan.Actions) == 0 {
+			out.lines = append(out.lines, "Nothing to change.")
+		}
 		for _, act := range plan.Actions {
 			out.lines = append(out.lines, "would "+act.Description)
 		}
@@ -375,7 +378,7 @@ func applyReleaseCopies(
 		})
 	}
 	if len(applied.Lines) > 0 {
-		out.summary = append(out.summary, fmt.Sprintf("Applied %d change(s) across %d agent(s).", len(applied.Lines), len(plan.Agents)))
+		out.summary = append(out.summary, fmt.Sprintf("Applied update %d (%d change(s) across %d agent(s)).", rel.Number(), len(applied.Lines), len(plan.Agents)))
 	}
 	return !applied.Failed
 }
