@@ -16,10 +16,11 @@ import (
 )
 
 const (
-	webAuthnFlagUP     byte = 0x01
-	webAuthnFlagUV     byte = 0x04
-	authDataMinLen          = 37
-	ec2UncompressedLen      = 65
+	webAuthnFlagUP         byte = 0x01
+	webAuthnFlagUV         byte = 0x04
+	authDataMinLen              = 37
+	ec2UncompressedLen          = 65
+	maxP256DERSignatureLen      = 72
 )
 
 // Verification sentinel errors matching crates/mixtape-verify/src/lib.rs.
@@ -209,6 +210,9 @@ func verifyRawSignature(alg KeyAlg, pubKeyBytes, message, signature []byte) erro
 // isValidECDSADER checks that sig is a strict ASN.1 DER sequence of two
 // positive integers (r, s) with no trailing bytes, matching p256's from_der.
 func isValidECDSADER(sig []byte) bool {
+	if len(sig) == 0 || len(sig) > maxP256DERSignatureLen {
+		return false
+	}
 	var parsed struct {
 		R, S *big.Int
 	}
@@ -266,19 +270,25 @@ func parseStrictClientData(raw []byte) (*collectedClientData, error) {
 
 		switch key {
 		case "type":
-			if decErr := dec.Decode(&out.Type); decErr != nil {
+			val, decErr := decodeStrictJSONString(dec)
+			if decErr != nil {
 				return nil, decErr
 			}
+			out.Type = val
 			hasType = true
 		case "challenge":
-			if decErr := dec.Decode(&out.Challenge); decErr != nil {
+			val, decErr := decodeStrictJSONString(dec)
+			if decErr != nil {
 				return nil, decErr
 			}
+			out.Challenge = val
 			hasChallenge = true
 		case "origin":
-			if decErr := dec.Decode(&out.Origin); decErr != nil {
+			val, decErr := decodeStrictJSONString(dec)
+			if decErr != nil {
 				return nil, decErr
 			}
+			out.Origin = val
 			hasOrigin = true
 		case "crossOrigin":
 			var v *bool
@@ -309,6 +319,18 @@ func parseStrictClientData(raw []byte) (*collectedClientData, error) {
 		return nil, errors.New("missing required clientDataJSON fields")
 	}
 	return &out, nil
+}
+
+func decodeStrictJSONString(dec *json.Decoder) (string, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return "", err
+	}
+	s, ok := tok.(string)
+	if !ok {
+		return "", errors.New("expected JSON string value")
+	}
+	return s, nil
 }
 
 // StoredPasskey represents a passkey parsed from a legacy webauthn-rs 0.6
@@ -385,8 +407,9 @@ type rawWebAuthnRSPasskey struct {
 }
 
 type rawWebAuthnRSCred struct {
-	CredID string            `json:"cred_id"`
-	Cred   rawWebAuthnRSCOSE `json:"cred"`
+	CredID  string            `json:"cred_id"`
+	Cred    rawWebAuthnRSCOSE `json:"cred"`
+	Counter uint32            `json:"counter"`
 }
 
 type rawWebAuthnRSCOSE struct {
@@ -441,7 +464,7 @@ func ParseWebAuthnRSStoreFile(data []byte) (*WebAuthnRSStore, error) {
 			Alg:             alg,
 			PublicKey:       pubBytes,
 			PublicKeyB64URL: EncodeBase64URL(pubBytes),
-			SignCount:       entry.SignCount,
+			SignCount:       max(entry.SignCount, entry.Passkey.Cred.Counter),
 			Added:           entry.Added,
 			LastUsed:        entry.LastUsed,
 			AddedBy:         entry.AddedBy,
@@ -465,7 +488,13 @@ func ParseWebAuthnRSStore(data []byte) ([]StoredPasskey, error) {
 }
 
 func extractWebAuthnRSPublicKey(cose rawWebAuthnRSCOSE) (KeyAlg, []byte, error) {
+	if cose.Key.ECEC2 != nil && cose.Key.ECOKP != nil {
+		return "", nil, errors.New("ambiguous COSE public key containing both EC_EC2 and EC_OKP")
+	}
 	if cose.Key.ECEC2 != nil {
+		if cose.Type != "ES256" {
+			return "", nil, fmt.Errorf("unexpected COSE type %q for EC_EC2 key", cose.Type)
+		}
 		ec := cose.Key.ECEC2
 		if ec.Curve != "SECP256R1" {
 			return "", nil, fmt.Errorf("unsupported EC curve %q", ec.Curve)
@@ -488,6 +517,9 @@ func extractWebAuthnRSPublicKey(cose rawWebAuthnRSCOSE) (KeyAlg, []byte, error) 
 		return KeyAlgES256, sec1, nil
 	}
 	if cose.Key.ECOKP != nil {
+		if cose.Type != "EDDSA" {
+			return "", nil, fmt.Errorf("unexpected COSE type %q for EC_OKP key", cose.Type)
+		}
 		okp := cose.Key.ECOKP
 		if okp.Curve != "ED25519" {
 			return "", nil, fmt.Errorf("unsupported OKP curve %q", okp.Curve)

@@ -47,6 +47,8 @@ const (
 
 	// DelegationScopeFull is the sole active delegation scope.
 	DelegationScopeFull = "full"
+
+	maxSlugLen = 64
 )
 
 // Release verification sentinel errors matching crates/mixtape-verify/src/lib.rs
@@ -166,6 +168,9 @@ func (m Manifest) Check(hub string, lastApplied *uint64) error {
 	if m.Format > ReleaseFormat {
 		return fmt.Errorf("%w: %d", ErrNewerFormat, m.Format)
 	}
+	if m.Format != ReleaseFormat {
+		return fmt.Errorf("%w: unsupported format %d", ErrManifestInvalid, m.Format)
+	}
 	if m.Hub != hub {
 		return fmt.Errorf("%w: got %s, expected %s", ErrWrongHub, m.Hub, hub)
 	}
@@ -177,10 +182,24 @@ func (m Manifest) Check(hub string, lastApplied *uint64) error {
 	}
 	seenSources := make(map[SourceID]struct{}, len(m.Sources))
 	for _, s := range m.Sources {
+		if err := validateSourceID(s.ID); err != nil {
+			return err
+		}
+		if !isValidGitHash(s.Commit) {
+			return fmt.Errorf("%w: invalid source commit %q", ErrManifestInvalid, s.Commit)
+		}
+		if !isValidGitHash(s.Tree) {
+			return fmt.Errorf("%w: invalid source tree %q", ErrManifestInvalid, s.Tree)
+		}
 		if _, dup := seenSources[s.ID]; dup {
 			return ErrDuplicateSource
 		}
 		seenSources[s.ID] = struct{}{}
+	}
+	for _, p := range m.Projects {
+		if !isValidSlug(p.Name) {
+			return fmt.Errorf("%w: invalid project slug %q", ErrManifestInvalid, p.Name)
+		}
 	}
 	for target, build := range m.ClientBuilds {
 		if !slices.Contains(ClientTargets, target) {
@@ -262,14 +281,14 @@ type VerifiedRelease struct {
 	trust    TrustLevel
 }
 
-// Signed returns the verified SignedRelease wire value.
+// Signed returns a deep copy of the verified SignedRelease wire value.
 func (v *VerifiedRelease) Signed() SignedRelease {
-	return v.signed
+	return cloneSignedRelease(v.signed)
 }
 
-// Manifest returns the parsed Manifest from the verified signed bytes.
+// Manifest returns a deep copy of the parsed Manifest from the verified signed bytes.
 func (v *VerifiedRelease) Manifest() Manifest {
-	return v.manifest
+	return cloneManifest(v.manifest)
 }
 
 // Number returns the verified release number.
@@ -287,9 +306,83 @@ func (v *VerifiedRelease) DigestHex() string {
 	return hex.EncodeToString(v.digest[:])
 }
 
-// TrustLevel returns how this release was authorized.
+// TrustLevel returns a deep copy of how this release was authorized.
 func (v *VerifiedRelease) TrustLevel() TrustLevel {
-	return v.trust
+	return cloneTrustLevel(v.trust)
+}
+
+func cloneStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneUint64Ptr(p *uint64) *uint64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneSignedRelease(s SignedRelease) SignedRelease {
+	out := SignedRelease{
+		Number:   s.Number,
+		Manifest: s.Manifest,
+	}
+	if s.Signature != nil {
+		sigCopy := *s.Signature
+		out.Signature = &sigCopy
+	}
+	if s.Delegated != nil {
+		delCopy := *s.Delegated
+		delCopy.Delegation.Bytes = slices.Clone(s.Delegated.Delegation.Bytes)
+		out.Delegated = &delCopy
+	}
+	return out
+}
+
+func cloneManifest(m Manifest) Manifest {
+	out := Manifest{
+		Format:               m.Format,
+		Number:               m.Number,
+		Created:              m.Created,
+		Hub:                  m.Hub,
+		OwnerKeys:            slices.Clone(m.OwnerKeys),
+		Projects:             slices.Clone(m.Projects),
+		DelegationsNotBefore: cloneUint64Ptr(m.DelegationsNotBefore),
+	}
+	if m.Sources != nil {
+		out.Sources = make([]Source, len(m.Sources))
+		for i, src := range m.Sources {
+			out.Sources[i] = Source{
+				ID:     src.ID,
+				Remote: cloneStringPtr(src.Remote),
+				Commit: src.Commit,
+				Tree:   src.Tree,
+			}
+		}
+	}
+	if m.ClientBuilds != nil {
+		out.ClientBuilds = make(map[string]ClientBuild, len(m.ClientBuilds))
+		for target, build := range m.ClientBuilds {
+			out.ClientBuilds[target] = ClientBuild{
+				SHA256:  build.SHA256,
+				Version: cloneStringPtr(build.Version),
+			}
+		}
+	}
+	return out
+}
+
+func cloneTrustLevel(t TrustLevel) TrustLevel {
+	return TrustLevel{
+		Kind:      t.Kind,
+		ExpiresAt: cloneUint64Ptr(t.ExpiresAt),
+		Scope:     t.Scope,
+	}
 }
 
 // OwnerKeyFromCOSE parses a CBOR COSE_Key and constructs an OwnerKey with
@@ -685,17 +778,38 @@ func permittedDelegateAlg(d Delegation) (KeyAlg, error) {
 	}
 }
 
+type rawDelegation struct {
+	Format            *uint32 `json:"format"`
+	Hub               *string `json:"hub"`
+	DelegatePublicKey *string `json:"delegate_public_key"`
+	DelegateAlg       *string `json:"delegate_alg"`
+	IssuedAt          *uint64 `json:"issued_at"`
+	ExpiresAt         *uint64 `json:"expires_at"`
+	Scope             *string `json:"scope"`
+}
+
 func parseStrictDelegation(raw []byte) (*Delegation, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	var parsed Delegation
+	var parsed rawDelegation
 	if err := dec.Decode(&parsed); err != nil {
 		return nil, fmt.Errorf("%w: malformed payload", ErrDelegationInvalid)
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("%w: malformed payload", ErrDelegationInvalid)
 	}
-	return &parsed, nil
+	if parsed.Format == nil || parsed.Hub == nil || parsed.DelegatePublicKey == nil || parsed.IssuedAt == nil || parsed.Scope == nil {
+		return nil, fmt.Errorf("%w: missing required field", ErrDelegationInvalid)
+	}
+	return &Delegation{
+		Format:            *parsed.Format,
+		Hub:               *parsed.Hub,
+		DelegatePublicKey: *parsed.DelegatePublicKey,
+		DelegateAlg:       cloneStringPtr(parsed.DelegateAlg),
+		IssuedAt:          *parsed.IssuedAt,
+		ExpiresAt:         cloneUint64Ptr(parsed.ExpiresAt),
+		Scope:             *parsed.Scope,
+	}, nil
 }
 
 // VerifyRelease verifies an owner-signed release against keys for (origin, rpID)
@@ -716,7 +830,7 @@ func VerifyRelease(signed SignedRelease, keys []OwnerKey, origin, rpID string) (
 		return nil, err
 	}
 	return &VerifiedRelease{
-		signed:   signed,
+		signed:   cloneSignedRelease(signed),
 		manifest: manifest,
 		digest:   digest,
 		trust:    TrustLevel{Kind: TrustKindOwner},
@@ -759,7 +873,7 @@ func verifyReleaseInner(signed SignedRelease, hub string, keys []OwnerKey, lastA
 			return nil, checkErr
 		}
 		return &VerifiedRelease{
-			signed:   signed,
+			signed:   cloneSignedRelease(signed),
 			manifest: manifest,
 			digest:   digest,
 			trust:    TrustLevel{Kind: TrustKindOwner},
@@ -800,12 +914,12 @@ func verifyReleaseInner(signed SignedRelease, hub string, keys []OwnerKey, lastA
 			return nil, ErrDelegationExpired
 		}
 		return &VerifiedRelease{
-			signed:   signed,
+			signed:   cloneSignedRelease(signed),
 			manifest: manifest,
 			digest:   digest,
 			trust: TrustLevel{
 				Kind:      TrustKindDelegated,
-				ExpiresAt: delegation.ExpiresAt,
+				ExpiresAt: cloneUint64Ptr(delegation.ExpiresAt),
 				Scope:     delegation.Scope,
 			},
 		}, nil
@@ -823,15 +937,233 @@ func decodeManifestAndDigest(signed SignedRelease) ([]byte, [32]byte, error) {
 	return raw, sha256.Sum256(raw), nil
 }
 
+type rawManifest struct {
+	Format               *uint32         `json:"format"`
+	Number               *uint64         `json:"number"`
+	Created              *uint64         `json:"created"`
+	Hub                  *string         `json:"hub"`
+	Sources              *[]rawSource    `json:"sources"`
+	OwnerKeys            *[]rawOwnerKey  `json:"owner_keys"`
+	Projects             json.RawMessage `json:"projects"`
+	DelegationsNotBefore *uint64         `json:"delegations_not_before"`
+	ClientBuilds         json.RawMessage `json:"client_builds"`
+}
+
+type rawSource struct {
+	ID     *rawSourceID `json:"id"`
+	Remote *string      `json:"remote"`
+	Commit *string      `json:"commit"`
+	Tree   *string      `json:"tree"`
+}
+
+type rawSourceID struct {
+	Kind *string `json:"kind"`
+	Name *string `json:"name"`
+}
+
+type rawOwnerKey struct {
+	CredentialID *string `json:"credential_id"`
+	Alg          *string `json:"alg"`
+	PublicKey    *string `json:"public_key"`
+	Name         *string `json:"name"`
+}
+
+type rawProjectRef struct {
+	Name   *string `json:"name"`
+	Remote *string `json:"remote"`
+}
+
+type rawClientBuild struct {
+	SHA256  *string `json:"sha256"`
+	Version *string `json:"version"`
+}
+
 func parseVerifiedManifest(signed SignedRelease, raw []byte) (Manifest, error) {
-	var manifest Manifest
-	if err := json.Unmarshal(raw, &manifest); err != nil {
+	var wire rawManifest
+	if err := json.Unmarshal(raw, &wire); err != nil {
 		return Manifest{}, fmt.Errorf("%w: %w", ErrManifestInvalid, err)
 	}
-	if manifest.Number != signed.Number {
-		return Manifest{}, fmt.Errorf("%w: label %d, manifest %d", ErrLabelMismatch, signed.Number, manifest.Number)
+	if wire.Format == nil {
+		return Manifest{}, fmt.Errorf("%w: missing format", ErrManifestInvalid)
 	}
-	return manifest, nil
+	if wire.Number == nil {
+		return Manifest{}, fmt.Errorf("%w: missing number", ErrManifestInvalid)
+	}
+	if wire.Created == nil {
+		return Manifest{}, fmt.Errorf("%w: missing created", ErrManifestInvalid)
+	}
+	if wire.Hub == nil {
+		return Manifest{}, fmt.Errorf("%w: missing hub", ErrManifestInvalid)
+	}
+	if wire.Sources == nil {
+		return Manifest{}, fmt.Errorf("%w: missing sources", ErrManifestInvalid)
+	}
+	if wire.OwnerKeys == nil {
+		return Manifest{}, fmt.Errorf("%w: missing owner_keys", ErrManifestInvalid)
+	}
+
+	formatVal := *wire.Format
+	if formatVal > ReleaseFormat {
+		return Manifest{}, fmt.Errorf("%w: %d", ErrNewerFormat, formatVal)
+	}
+	if formatVal != ReleaseFormat {
+		return Manifest{}, fmt.Errorf("%w: unsupported format %d", ErrManifestInvalid, formatVal)
+	}
+
+	rawSources := *wire.Sources
+	sources := make([]Source, 0, len(rawSources))
+	for i, rs := range rawSources {
+		if rs.ID == nil || rs.ID.Kind == nil {
+			return Manifest{}, fmt.Errorf("%w: sources[%d] missing id", ErrManifestInvalid, i)
+		}
+		kind := *rs.ID.Kind
+		id := SourceID{Kind: kind}
+		if rs.ID.Name != nil {
+			if kind == "knowledge" || kind == "public-skills" {
+				return Manifest{}, fmt.Errorf("%w: sources[%d] kind %q must not have a name", ErrManifestInvalid, i, kind)
+			}
+			id.Name = *rs.ID.Name
+		}
+		if err := validateSourceID(id); err != nil {
+			return Manifest{}, err
+		}
+		if rs.Commit == nil || !isValidGitHash(*rs.Commit) {
+			return Manifest{}, fmt.Errorf("%w: sources[%d] invalid commit", ErrManifestInvalid, i)
+		}
+		if rs.Tree == nil || !isValidGitHash(*rs.Tree) {
+			return Manifest{}, fmt.Errorf("%w: sources[%d] invalid tree", ErrManifestInvalid, i)
+		}
+		sources = append(sources, Source{
+			ID:     id,
+			Remote: cloneStringPtr(rs.Remote),
+			Commit: *rs.Commit,
+			Tree:   *rs.Tree,
+		})
+	}
+
+	rawKeys := *wire.OwnerKeys
+	ownerKeys := make([]OwnerKey, 0, len(rawKeys))
+	for i, rk := range rawKeys {
+		if rk.CredentialID == nil || rk.Alg == nil || rk.PublicKey == nil || rk.Name == nil {
+			return Manifest{}, fmt.Errorf("%w: owner_keys[%d] missing required field", ErrManifestInvalid, i)
+		}
+		ownerKeys = append(ownerKeys, OwnerKey{
+			CredentialID: *rk.CredentialID,
+			Alg:          *rk.Alg,
+			PublicKey:    *rk.PublicKey,
+			Name:         *rk.Name,
+		})
+	}
+
+	var projects []ProjectRef
+	if len(wire.Projects) > 0 {
+		if bytes.Equal(bytes.TrimSpace(wire.Projects), []byte("null")) {
+			return Manifest{}, fmt.Errorf("%w: projects must not be null", ErrManifestInvalid)
+		}
+		var rawProjects []rawProjectRef
+		if err := json.Unmarshal(wire.Projects, &rawProjects); err != nil {
+			return Manifest{}, fmt.Errorf("%w: invalid projects: %w", ErrManifestInvalid, err)
+		}
+		projects = make([]ProjectRef, 0, len(rawProjects))
+		for i, rp := range rawProjects {
+			if rp.Name == nil || rp.Remote == nil {
+				return Manifest{}, fmt.Errorf("%w: projects[%d] missing required field", ErrManifestInvalid, i)
+			}
+			if !isValidSlug(*rp.Name) {
+				return Manifest{}, fmt.Errorf("%w: projects[%d] invalid slug %q", ErrManifestInvalid, i, *rp.Name)
+			}
+			projects = append(projects, ProjectRef{
+				Name:   *rp.Name,
+				Remote: *rp.Remote,
+			})
+		}
+	}
+
+	var clientBuilds map[string]ClientBuild
+	if len(wire.ClientBuilds) > 0 {
+		if bytes.Equal(bytes.TrimSpace(wire.ClientBuilds), []byte("null")) {
+			return Manifest{}, fmt.Errorf("%w: client_builds must not be null", ErrManifestInvalid)
+		}
+		var rawBuilds map[string]rawClientBuild
+		if err := json.Unmarshal(wire.ClientBuilds, &rawBuilds); err != nil {
+			return Manifest{}, fmt.Errorf("%w: invalid client_builds: %w", ErrManifestInvalid, err)
+		}
+		clientBuilds = make(map[string]ClientBuild, len(rawBuilds))
+		for target, rb := range rawBuilds {
+			if rb.SHA256 == nil {
+				return Manifest{}, fmt.Errorf("%w: client_builds[%q] missing sha256", ErrManifestInvalid, target)
+			}
+			clientBuilds[target] = ClientBuild{
+				SHA256:  *rb.SHA256,
+				Version: cloneStringPtr(rb.Version),
+			}
+		}
+	}
+
+	number := *wire.Number
+	if number != signed.Number {
+		return Manifest{}, fmt.Errorf("%w: label %d, manifest %d", ErrLabelMismatch, signed.Number, number)
+	}
+
+	return Manifest{
+		Format:               formatVal,
+		Number:               number,
+		Created:              *wire.Created,
+		Hub:                  *wire.Hub,
+		Sources:              sources,
+		OwnerKeys:            ownerKeys,
+		Projects:             projects,
+		DelegationsNotBefore: cloneUint64Ptr(wire.DelegationsNotBefore),
+		ClientBuilds:         clientBuilds,
+	}, nil
+}
+
+func validateSourceID(id SourceID) error {
+	switch id.Kind {
+	case "knowledge", "public-skills":
+		if id.Name != "" {
+			return fmt.Errorf("%w: source kind %q must not have a name", ErrManifestInvalid, id.Kind)
+		}
+		return nil
+	case "project":
+		if !isValidSlug(id.Name) {
+			return fmt.Errorf("%w: invalid project source slug %q", ErrManifestInvalid, id.Name)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown source kind %q", ErrManifestInvalid, id.Kind)
+	}
+}
+
+func isValidSlug(s string) bool {
+	if len(s) == 0 || len(s) > maxSlugLen {
+		return false
+	}
+	if s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	prevHyphen := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '-' {
+			if prevHyphen {
+				return false
+			}
+			prevHyphen = true
+			continue
+		}
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit {
+			return false
+		}
+		prevHyphen = false
+	}
+	return true
+}
+
+func isValidGitHash(s string) bool {
+	return isLowerHex(s, 40) || isLowerHex(s, 64)
 }
 
 func isLowerHex(s string, expectedLen int) bool {

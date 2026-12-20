@@ -62,24 +62,24 @@ func (s *SecretBytes) Zero() {
 }
 
 // String implements fmt.Stringer and always redacts secret material.
-func (s *SecretBytes) String() string {
+func (s SecretBytes) String() string {
 	return "<redacted>"
 }
 
 // GoString implements fmt.GoStringer and always redacts secret material.
-func (s *SecretBytes) GoString() string {
+func (s SecretBytes) GoString() string {
 	return "crypto.SecretBytes(<redacted>)"
 }
 
 // MarshalJSON always returns ErrSecretSerialization so secret key material can
 // never accidentally leak into JSON output.
-func (s *SecretBytes) MarshalJSON() ([]byte, error) {
+func (s SecretBytes) MarshalJSON() ([]byte, error) {
 	return nil, ErrSecretSerialization
 }
 
 // MarshalText always returns ErrSecretSerialization so secret key material can
 // never accidentally leak into text output.
-func (s *SecretBytes) MarshalText() ([]byte, error) {
+func (s SecretBytes) MarshalText() ([]byte, error) {
 	return nil, ErrSecretSerialization
 }
 

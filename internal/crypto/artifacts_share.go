@@ -229,7 +229,7 @@ func verifyArtifactGrant(grant string, now uint64, computeMAC func(expiry uint64
 		return false
 	}
 	expiry := binary.BigEndian.Uint64(raw[:8])
-	if expiry <= now || expiry > now+ArtifactGrantSecs {
+	if expiry <= now || expiry-now > ArtifactGrantSecs {
 		return false
 	}
 	want := computeMAC(expiry)

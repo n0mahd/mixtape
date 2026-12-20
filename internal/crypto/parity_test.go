@@ -2,13 +2,21 @@ package crypto_test
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding"
+	"encoding/asn1"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,6 +60,11 @@ func mustStdB64(t *testing.T, s string) []byte {
 }
 
 func TestSecretBytesRedactionAndZeroing(t *testing.T) {
+	var _ fmt.Stringer = mcrypto.SecretBytes{}
+	var _ fmt.GoStringer = mcrypto.SecretBytes{}
+	var _ json.Marshaler = mcrypto.SecretBytes{}
+	var _ encoding.TextMarshaler = mcrypto.SecretBytes{}
+
 	raw := []byte("super-secret-value-do-not-leak")
 	sec := mcrypto.NewSecretBytes(raw)
 	if !bytes.Equal(sec.Bytes(), raw) {
@@ -60,14 +73,34 @@ func TestSecretBytesRedactionAndZeroing(t *testing.T) {
 	if got := sec.String(); got != "<redacted>" {
 		t.Fatalf("String() = %q, want <redacted>", got)
 	}
-	if got := fmt.Sprintf("%#v", sec); strings.Contains(got, "super-secret") {
-		t.Fatalf("GoString() leaked secret: %q", got)
+	if got := fmt.Sprintf("%v %+v %#v", sec, sec, sec); strings.Contains(got, "super-secret") {
+		t.Fatalf("pointer formatting leaked secret: %q", got)
+	}
+	// Value-receiver redaction: passing SecretBytes by value must also redact and refuse marshaling.
+	if got := fmt.Sprintf("%v %+v %#v", *sec, *sec, *sec); strings.Contains(got, "super-secret") || got != "<redacted> <redacted> crypto.SecretBytes(<redacted>)" {
+		t.Fatalf("value formatting leaked or mismatch: %q", got)
 	}
 	if _, err := json.Marshal(sec); !errors.Is(err, mcrypto.ErrSecretSerialization) {
-		t.Fatalf("json.Marshal err = %v, want ErrSecretSerialization", err)
+		t.Fatalf("json.Marshal(ptr) err = %v, want ErrSecretSerialization", err)
+	}
+	if _, err := json.Marshal(*sec); !errors.Is(err, mcrypto.ErrSecretSerialization) {
+		t.Fatalf("json.Marshal(val) err = %v, want ErrSecretSerialization", err)
 	}
 	if _, err := sec.MarshalText(); !errors.Is(err, mcrypto.ErrSecretSerialization) {
-		t.Fatalf("MarshalText err = %v, want ErrSecretSerialization", err)
+		t.Fatalf("MarshalText(ptr) err = %v, want ErrSecretSerialization", err)
+	}
+	if _, err := (*sec).MarshalText(); !errors.Is(err, mcrypto.ErrSecretSerialization) {
+		t.Fatalf("MarshalText(val) err = %v, want ErrSecretSerialization", err)
+	}
+	type wrapper struct {
+		Key mcrypto.SecretBytes `json:"key"`
+	}
+	w := wrapper{Key: *sec}
+	if got := fmt.Sprintf("%+v", w); strings.Contains(got, "super-secret") {
+		t.Fatalf("struct wrapper formatting leaked secret: %q", got)
+	}
+	if _, err := json.Marshal(w); !errors.Is(err, mcrypto.ErrSecretSerialization) {
+		t.Fatalf("json.Marshal(wrapper) err = %v, want ErrSecretSerialization", err)
 	}
 
 	backing := sec.Bytes()
@@ -1221,5 +1254,633 @@ func TestParityArtifactsShare(t *testing.T) {
 	}
 	if mcrypto.CheckArtifactUnlockGrant(previewKey, "preview:"+f.PreviewGrant.Site, f.UnlockGrant.Link.PWEpoch, f.PreviewGrant.GrantB64URL, f.PreviewGrant.ValidAt) {
 		t.Fatalf("preview grant accepted as unlock grant")
+	}
+
+	// Overflow-free expiry check near math.MaxUint64 (Nit #4).
+	const nearMaxNow = math.MaxUint64 - 10
+	const nearMaxExpiry = math.MaxUint64 - 5
+	encodeRawGrant := func(expiry uint64, mac [32]byte) string {
+		var raw [40]byte
+		binary.BigEndian.PutUint64(raw[:8], expiry)
+		copy(raw[8:], mac[:])
+		return mcrypto.EncodeBase64URL(raw[:])
+	}
+	nearMaxUnlockMAC := mcrypto.ArtifactUnlockMAC(unlockKey, f.UnlockGrant.Link.ID, nearMaxExpiry, f.UnlockGrant.Link.PWEpoch)
+	nearMaxUnlockGrant := encodeRawGrant(nearMaxExpiry, nearMaxUnlockMAC)
+	if !mcrypto.CheckArtifactUnlockGrant(unlockKey, f.UnlockGrant.Link.ID, f.UnlockGrant.Link.PWEpoch, nearMaxUnlockGrant, nearMaxNow) {
+		t.Fatalf("overflow-free unlock grant near MaxUint64 was rejected")
+	}
+	nearMaxPreviewMAC := mcrypto.ArtifactPreviewMAC(previewKey, f.PreviewGrant.Site, nearMaxExpiry)
+	nearMaxPreviewGrant := encodeRawGrant(nearMaxExpiry, nearMaxPreviewMAC)
+	if !mcrypto.CheckArtifactPreviewGrant(previewKey, f.PreviewGrant.Site, nearMaxPreviewGrant, nearMaxNow) {
+		t.Fatalf("overflow-free preview grant near MaxUint64 was rejected")
+	}
+	tooFarNow := uint64(math.MaxUint64 - mcrypto.ArtifactGrantSecs - 100)
+	if mcrypto.CheckArtifactUnlockGrant(unlockKey, f.UnlockGrant.Link.ID, f.UnlockGrant.Link.PWEpoch, nearMaxUnlockGrant, tooFarNow) {
+		t.Fatalf("grant exceeding ArtifactGrantSecs near MaxUint64 was accepted")
+	}
+}
+
+func TestManifestValidationAndTrustGateInvariants(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	sec1, err := priv.PublicKey.Bytes()
+	if err != nil {
+		t.Fatalf("PublicKey.Bytes: %v", err)
+	}
+	const (
+		hub    = "https://hub.example.ts.net:7443"
+		origin = "https://hub.example.ts.net:7443"
+		rpID   = "hub.example.ts.net"
+		now    = uint64(1700000100)
+	)
+	credID := mcrypto.EncodeBase64URL([]byte("test-owner-cred"))
+	ownerKey := mcrypto.OwnerKey{
+		CredentialID: credID,
+		Alg:          string(mcrypto.KeyAlgES256),
+		PublicKey:    mcrypto.EncodeBase64URL(sec1),
+		Name:         "Test Key",
+	}
+	keys := []mcrypto.OwnerKey{ownerKey}
+	validCommit := strings.Repeat("a", 40)
+	validTree := strings.Repeat("b", 40)
+	validSHA256 := strings.Repeat("c", 64)
+
+	signRawManifest := func(t *testing.T, number uint64, rawJSON []byte) mcrypto.SignedRelease {
+		t.Helper()
+		digest := sha256.Sum256(rawJSON)
+		assertion, signErr := mcrypto.SignDesktopAssertion(priv, credID, rpID, origin, digest[:], 1)
+		if signErr != nil {
+			t.Fatalf("SignDesktopAssertion: %v", signErr)
+		}
+		return mcrypto.SignedRelease{
+			Number:    number,
+			Manifest:  mcrypto.EncodeBase64URL(rawJSON),
+			Signature: &assertion,
+		}
+	}
+
+	baseFields := func() map[string]any {
+		return map[string]any{
+			"format":  1,
+			"number":  1,
+			"created": now - 10,
+			"hub":     hub,
+			"sources": []any{
+				map[string]any{
+					"id":     map[string]any{"kind": "knowledge"},
+					"commit": validCommit,
+					"tree":   validTree,
+				},
+			},
+			"owner_keys": []any{
+				map[string]any{
+					"credential_id": ownerKey.CredentialID,
+					"alg":           ownerKey.Alg,
+					"public_key":    ownerKey.PublicKey,
+					"name":          ownerKey.Name,
+				},
+			},
+		}
+	}
+
+	// Valid manifest with SHA-256 commit/tree and valid project source + project ref passes.
+	validMap := baseFields()
+	validMap["sources"] = []any{
+		map[string]any{"id": map[string]any{"kind": "knowledge"}, "commit": validCommit, "tree": validTree},
+		map[string]any{"id": map[string]any{"kind": "project", "name": "demo-app"}, "commit": validSHA256, "tree": validSHA256},
+	}
+	validMap["projects"] = []any{
+		map[string]any{"name": "demo-app", "remote": "git@example.test:owner/demo-app.git"},
+	}
+	validRaw, err := json.Marshal(validMap)
+	if err != nil {
+		t.Fatalf("marshal valid manifest: %v", err)
+	}
+	if _, vErr := mcrypto.VerifyReleaseAt(signRawManifest(t, 1, validRaw), hub, keys, nil, now, nil); vErr != nil {
+		t.Fatalf("valid manifest with SHA-256 hashes and project slug rejected: %v", vErr)
+	}
+
+	cases := []struct {
+		name    string
+		mutate  func(m map[string]any)
+		wantErr error
+	}{
+		{
+			name: "path-traversal project ref slug",
+			mutate: func(m map[string]any) {
+				m["projects"] = []any{map[string]any{"name": "../../.ssh", "remote": "git@example.test:o/r.git"}}
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "path-traversal project source slug",
+			mutate: func(m map[string]any) {
+				m["sources"] = []any{
+					map[string]any{"id": map[string]any{"kind": "project", "name": "../../.ssh"}, "commit": validCommit, "tree": validTree},
+				}
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "knowledge source with non-empty name",
+			mutate: func(m map[string]any) {
+				m["sources"] = []any{
+					map[string]any{"id": map[string]any{"kind": "knowledge", "name": "extra"}, "commit": validCommit, "tree": validTree},
+				}
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "public-skills source with empty name key",
+			mutate: func(m map[string]any) {
+				m["sources"] = []any{
+					map[string]any{"id": map[string]any{"kind": "public-skills", "name": ""}, "commit": validCommit, "tree": validTree},
+				}
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "invalid SourceID.Kind",
+			mutate: func(m map[string]any) {
+				m["sources"] = []any{
+					map[string]any{"id": map[string]any{"kind": "evil"}, "commit": validCommit, "tree": validTree},
+				}
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "invalid Commit hex (uppercase)",
+			mutate: func(m map[string]any) {
+				m["sources"] = []any{
+					map[string]any{"id": map[string]any{"kind": "knowledge"}, "commit": strings.Repeat("A", 40), "tree": validTree},
+				}
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "invalid Commit hex (short)",
+			mutate: func(m map[string]any) {
+				m["sources"] = []any{
+					map[string]any{"id": map[string]any{"kind": "knowledge"}, "commit": "deadbeef", "tree": validTree},
+				}
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "invalid Tree hex (non-hex)",
+			mutate: func(m map[string]any) {
+				m["sources"] = []any{
+					map[string]any{"id": map[string]any{"kind": "knowledge"}, "commit": validCommit, "tree": strings.Repeat("g", 40)},
+				}
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "omitted created",
+			mutate: func(m map[string]any) {
+				delete(m, "created")
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "created null",
+			mutate: func(m map[string]any) {
+				m["created"] = nil
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "omitted format",
+			mutate: func(m map[string]any) {
+				delete(m, "format")
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "format zero",
+			mutate: func(m map[string]any) {
+				m["format"] = 0
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "format newer than supported",
+			mutate: func(m map[string]any) {
+				m["format"] = 2
+			},
+			wantErr: mcrypto.ErrNewerFormat,
+		},
+		{
+			name: "omitted sources",
+			mutate: func(m map[string]any) {
+				delete(m, "sources")
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "sources null",
+			mutate: func(m map[string]any) {
+				m["sources"] = nil
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "omitted owner_keys",
+			mutate: func(m map[string]any) {
+				delete(m, "owner_keys")
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+		{
+			name: "projects null",
+			mutate: func(m map[string]any) {
+				m["projects"] = nil
+			},
+			wantErr: mcrypto.ErrManifestInvalid,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := baseFields()
+			tc.mutate(m)
+			raw, mErr := json.Marshal(m)
+			if mErr != nil {
+				t.Fatalf("marshal %s: %v", tc.name, mErr)
+			}
+			signed := signRawManifest(t, 1, raw)
+			if _, vErr := mcrypto.VerifyRelease(signed, keys, origin, rpID); !errors.Is(vErr, tc.wantErr) {
+				t.Fatalf("VerifyRelease(%s): got %v, want %v", tc.name, vErr, tc.wantErr)
+			}
+			if _, vErr := mcrypto.VerifyReleaseAt(signed, hub, keys, nil, now, nil); !errors.Is(vErr, tc.wantErr) {
+				t.Fatalf("VerifyReleaseAt(%s): got %v, want %v", tc.name, vErr, tc.wantErr)
+			}
+		})
+	}
+
+	// Verify delegated release with omitted created cannot default to 0 and bypass delegation expiry.
+	delKP, err := mcrypto.GenerateHybridReleaseKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridReleaseKeypair: %v", err)
+	}
+	defer delKP.Zero()
+	delAlg := string(mcrypto.KeyAlgEd25519MLDSA87)
+	expAt := now + 3600
+	del := mcrypto.Delegation{
+		Format:            mcrypto.ReleaseFormat,
+		Hub:               hub,
+		DelegatePublicKey: delKP.PublicKeyB64URL(),
+		DelegateAlg:       &delAlg,
+		IssuedAt:          now - 10,
+		ExpiresAt:         &expAt,
+		Scope:             mcrypto.DelegationScopeFull,
+	}
+	delBytes, err := mcrypto.MarshalCanonicalJSON(del)
+	if err != nil {
+		t.Fatalf("MarshalCanonicalJSON delegation: %v", err)
+	}
+	delChal := mcrypto.DelegationChallenge(delBytes)
+	delAssertion, err := mcrypto.SignDesktopAssertion(priv, credID, rpID, origin, delChal[:], 2)
+	if err != nil {
+		t.Fatalf("SignDesktopAssertion delegation: %v", err)
+	}
+	noCreatedMap := baseFields()
+	delete(noCreatedMap, "created")
+	noCreatedRaw, err := json.Marshal(noCreatedMap)
+	if err != nil {
+		t.Fatalf("marshal noCreated: %v", err)
+	}
+	noCreatedDigest := sha256.Sum256(noCreatedRaw)
+	delSig, err := delKP.Sign(noCreatedDigest[:])
+	if err != nil {
+		t.Fatalf("delKP.Sign: %v", err)
+	}
+	delegatedRelease := mcrypto.SignedRelease{
+		Number:   1,
+		Manifest: mcrypto.EncodeBase64URL(noCreatedRaw),
+		Delegated: &mcrypto.DelegatedSignature{
+			Delegation: mcrypto.SignedDelegation{
+				Bytes:     mcrypto.JSONByteArray(delBytes),
+				Signature: delAssertion,
+			},
+			Signature: mcrypto.EncodeBase64URL(delSig),
+		},
+	}
+	if _, vErr := mcrypto.VerifyReleaseAt(delegatedRelease, hub, keys, nil, now, nil); !errors.Is(vErr, mcrypto.ErrManifestInvalid) {
+		t.Fatalf("delegated release with omitted created: got %v, want ErrManifestInvalid", vErr)
+	}
+
+	// Direct Manifest.Check programmatic checks.
+	progValid := mcrypto.Manifest{
+		Format:    mcrypto.ReleaseFormat,
+		Number:    1,
+		Created:   now,
+		Hub:       hub,
+		Sources:   []mcrypto.Source{{ID: mcrypto.SourceID{Kind: "knowledge"}, Commit: validCommit, Tree: validTree}},
+		OwnerKeys: keys,
+	}
+	badSlugManifest := progValid
+	badSlugManifest.Projects = []mcrypto.ProjectRef{{Name: "../../.ssh", Remote: "git@example.test:o/r.git"}}
+	if cErr := badSlugManifest.Check(hub, nil); !errors.Is(cErr, mcrypto.ErrManifestInvalid) {
+		t.Fatalf("Manifest.Check path-traversal project slug: got %v, want ErrManifestInvalid", cErr)
+	}
+	badFormatZero := progValid
+	badFormatZero.Format = 0
+	if cErr := badFormatZero.Check(hub, nil); !errors.Is(cErr, mcrypto.ErrManifestInvalid) {
+		t.Fatalf("Manifest.Check format=0: got %v, want ErrManifestInvalid", cErr)
+	}
+}
+
+func TestVerifiedReleaseAccessorsDeepClone(t *testing.T) {
+	type releasesSubset struct {
+		Hub        string `json:"hub"`
+		Now        uint64 `json:"now"`
+		OwnerES256 struct {
+			OwnerKey      mcrypto.OwnerKey      `json:"owner_key"`
+			SignedRelease mcrypto.SignedRelease `json:"signed_release"`
+		} `json:"owner_es256"`
+		ClassicalEd25519Legacy struct {
+			SignedRelease mcrypto.SignedRelease `json:"signed_release"`
+		} `json:"classical_ed25519_legacy"`
+	}
+	var f releasesSubset
+	readParityFixture(t, "releases.json", &f)
+
+	keys := []mcrypto.OwnerKey{f.OwnerES256.OwnerKey}
+	vrOwner, err := mcrypto.VerifyReleaseAt(f.OwnerES256.SignedRelease, f.Hub, keys, nil, f.Now, nil)
+	if err != nil {
+		t.Fatalf("VerifyReleaseAt owner: %v", err)
+	}
+
+	// Mutate every slice, map, and pointer in Manifest().
+	m1 := vrOwner.Manifest()
+	if m1.Sources[0].Remote == nil || m1.DelegationsNotBefore == nil || m1.ClientBuilds["linux-x86_64"].Version == nil {
+		t.Fatalf("expected fixture manifest pointers to be populated")
+	}
+	origCommit := m1.Sources[0].Commit
+	origRemote := *m1.Sources[0].Remote
+	origKeyName := m1.OwnerKeys[0].Name
+	origProject := m1.Projects[0].Name
+	origNotBefore := *m1.DelegationsNotBefore
+	origVersion := *m1.ClientBuilds["linux-x86_64"].Version
+
+	m1.Sources[0].Commit = "tampered"
+	*m1.Sources[0].Remote = "https://evil.example/repo.git"
+	m1.OwnerKeys[0].Name = "tampered"
+	m1.Projects[0].Name = "../../.ssh"
+	*m1.DelegationsNotBefore = 0
+	*m1.ClientBuilds["linux-x86_64"].Version = "9.9.9"
+	m1.ClientBuilds["injected"] = mcrypto.ClientBuild{SHA256: "bad"}
+
+	m2 := vrOwner.Manifest()
+	if m2.Sources[0].Remote == nil || m2.DelegationsNotBefore == nil || m2.ClientBuilds["linux-x86_64"].Version == nil {
+		t.Fatalf("expected cloned manifest pointers to remain populated")
+	}
+	if m2.Sources[0].Commit != origCommit ||
+		*m2.Sources[0].Remote != origRemote ||
+		m2.OwnerKeys[0].Name != origKeyName ||
+		m2.Projects[0].Name != origProject ||
+		*m2.DelegationsNotBefore != origNotBefore ||
+		*m2.ClientBuilds["linux-x86_64"].Version != origVersion ||
+		len(m2.ClientBuilds) != 2 {
+		t.Fatalf("mutating returned Manifest() corrupted VerifiedRelease internal state")
+	}
+
+	// Mutate Signed() pointer on owner release.
+	s1 := vrOwner.Signed()
+	if s1.Signature == nil {
+		t.Fatalf("expected non-nil owner Signature")
+	}
+	origSig := s1.Signature.Signature
+	s1.Signature.Signature = "tampered"
+	s2 := vrOwner.Signed()
+	if s2.Signature == nil || s2.Signature.Signature != origSig {
+		t.Fatalf("mutating returned Signed() corrupted VerifiedRelease internal state")
+	}
+
+	// Mutate TrustLevel().ExpiresAt and Signed().Delegated.Delegation.Bytes on delegated release.
+	last2 := uint64(2)
+	vrDel, err := mcrypto.VerifyReleaseAt(f.ClassicalEd25519Legacy.SignedRelease, f.Hub, keys, &last2, f.Now, nil)
+	if err != nil {
+		t.Fatalf("VerifyReleaseAt delegated: %v", err)
+	}
+	tl1 := vrDel.TrustLevel()
+	if tl1.ExpiresAt == nil {
+		t.Fatalf("expected non-nil ExpiresAt on legacy delegated fixture")
+	}
+	origExp := *tl1.ExpiresAt
+	*tl1.ExpiresAt = 0
+	tl2 := vrDel.TrustLevel()
+	if tl2.ExpiresAt == nil || *tl2.ExpiresAt != origExp {
+		t.Fatalf("mutating returned TrustLevel().ExpiresAt corrupted VerifiedRelease internal state")
+	}
+	sd1 := vrDel.Signed()
+	if sd1.Delegated == nil || len(sd1.Delegated.Delegation.Bytes) == 0 {
+		t.Fatalf("expected non-nil delegated bytes")
+	}
+	origByte0 := sd1.Delegated.Delegation.Bytes[0]
+	sd1.Delegated.Delegation.Bytes[0] ^= 0xff
+	sd2 := vrDel.Signed()
+	if sd2.Delegated == nil || sd2.Delegated.Delegation.Bytes[0] != origByte0 {
+		t.Fatalf("mutating returned Signed().Delegated.Delegation.Bytes corrupted VerifiedRelease")
+	}
+}
+
+func TestWebAuthnRSStoreHardening(t *testing.T) {
+	edSeed := sha256.Sum256([]byte("mixtape-webauthn-rs-hardening-ed25519"))
+	edPriv := ed25519.NewKeyFromSeed(edSeed[:])
+	edPubB64 := mcrypto.EncodeBase64URL(edPriv[ed25519.SeedSize:])
+
+	const (
+		ecX = "AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0"
+		ecY = "GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"
+	)
+
+	// 1. Legacy sign_count: 0 with passkey.cred.counter: 42 -> SignCount == 42.
+	legacyCounterJSON := fmt.Sprintf(`{
+		"user_id": "11111111-2222-4333-8444-555555555555",
+		"keys": [{
+			"name": "Legacy Counter Key",
+			"added": 1700000000,
+			"sign_count": 0,
+			"passkey": {
+				"cred": {
+					"cred_id": "EREREREREREREREREREREQ",
+					"counter": 42,
+					"cred": {
+						"type_": "ES256",
+						"key": {
+							"EC_EC2": {
+								"curve": "SECP256R1",
+								"x": %q,
+								"y": %q
+							}
+						}
+					}
+				}
+			}
+		}]
+	}`, ecX, ecY)
+	keys, err := mcrypto.ParseWebAuthnRSStore([]byte(legacyCounterJSON))
+	if err != nil {
+		t.Fatalf("ParseWebAuthnRSStore (legacy counter=42): %v", err)
+	}
+	if len(keys) != 1 || keys[0].SignCount != 42 {
+		t.Fatalf("expected SignCount == 42, got %+v", keys)
+	}
+
+	// 2. Dual EC_EC2 + EC_OKP rejected.
+	dualKeyJSON := fmt.Sprintf(`{
+		"user_id": "11111111-2222-4333-8444-555555555555",
+		"keys": [{
+			"name": "Dual Key",
+			"added": 1700000000,
+			"sign_count": 1,
+			"passkey": {
+				"cred": {
+					"cred_id": "EREREREREREREREREREREQ",
+					"counter": 1,
+					"cred": {
+						"type_": "ES256",
+						"key": {
+							"EC_EC2": {"curve": "SECP256R1", "x": %q, "y": %q},
+							"EC_OKP": {"curve": "ED25519", "x": %q}
+						}
+					}
+				}
+			}
+		}]
+	}`, ecX, ecY, edPubB64)
+	if _, err := mcrypto.ParseWebAuthnRSStore([]byte(dualKeyJSON)); err == nil {
+		t.Fatalf("expected dual EC_EC2+EC_OKP entry to be rejected")
+	}
+
+	// 3. Mismatched type_ ("RS256", "EDDSA") with EC_EC2 rejected, and "ES256" with EC_OKP rejected.
+	for _, badType := range []string{"RS256", "EDDSA", ""} {
+		badEC2JSON := fmt.Sprintf(`{
+			"user_id": "11111111-2222-4333-8444-555555555555",
+			"keys": [{
+				"name": "Bad Type Key",
+				"added": 1700000000,
+				"sign_count": 1,
+				"passkey": {
+					"cred": {
+						"cred_id": "EREREREREREREREREREREQ",
+						"counter": 1,
+						"cred": {
+							"type_": %q,
+							"key": {
+								"EC_EC2": {"curve": "SECP256R1", "x": %q, "y": %q}
+							}
+						}
+					}
+				}
+			}]
+		}`, badType, ecX, ecY)
+		if _, err := mcrypto.ParseWebAuthnRSStore([]byte(badEC2JSON)); err == nil {
+			t.Fatalf("expected EC_EC2 with type_=%q to be rejected", badType)
+		}
+	}
+	badOKPJSON := fmt.Sprintf(`{
+		"user_id": "11111111-2222-4333-8444-555555555555",
+		"keys": [{
+			"name": "Bad OKP Type Key",
+			"added": 1700000000,
+			"sign_count": 1,
+			"passkey": {
+				"cred": {
+					"cred_id": "EREREREREREREREREREREQ",
+					"counter": 1,
+					"cred": {
+						"type_": "ES256",
+						"key": {
+							"EC_OKP": {"curve": "ED25519", "x": %q}
+						}
+					}
+				}
+			}
+		}]
+	}`, edPubB64)
+	if _, err := mcrypto.ParseWebAuthnRSStore([]byte(badOKPJSON)); err == nil {
+		t.Fatalf("expected EC_OKP with type_=ES256 to be rejected")
+	}
+}
+
+func TestWebAuthnStrictClientDataNullAndOversizedDER(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	sec1, err := priv.PublicKey.Bytes()
+	if err != nil {
+		t.Fatalf("PublicKey.Bytes: %v", err)
+	}
+	const (
+		rpID   = "hub.example.ts.net"
+		origin = "https://hub.example.ts.net:7443"
+	)
+	chal := sha256.Sum256([]byte("strict-client-data-null-test"))
+	chalB64 := mcrypto.EncodeBase64URL(chal[:])
+	rpHash := sha256.Sum256([]byte(rpID))
+	authData := make([]byte, 37)
+	copy(authData[:32], rpHash[:])
+	authData[32] = 0x05 // UP | UV
+	binary.BigEndian.PutUint32(authData[33:37], 1)
+
+	signWithClientData := func(t *testing.T, clientDataJSON []byte) mcrypto.Assertion {
+		t.Helper()
+		clientHash := sha256.Sum256(clientDataJSON)
+		msg := append(append([]byte(nil), authData...), clientHash[:]...)
+		digest := sha256.Sum256(msg)
+		sigDER, signErr := ecdsa.SignASN1(rand.Reader, priv, digest[:])
+		if signErr != nil {
+			t.Fatalf("ecdsa.SignASN1: %v", signErr)
+		}
+		return mcrypto.Assertion{
+			CredentialID:      mcrypto.EncodeBase64URL([]byte("cred")),
+			AuthenticatorData: mcrypto.EncodeBase64URL(authData),
+			ClientDataJSON:    mcrypto.EncodeBase64URL(clientDataJSON),
+			Signature:         mcrypto.EncodeBase64URL(sigDER),
+		}
+	}
+
+	// Nit #1: JSON null for type, challenge, or origin must be rejected as ErrMalformed.
+	nullCases := []struct {
+		name string
+		json string
+	}{
+		{"type null", fmt.Sprintf(`{"type":null,"challenge":%q,"origin":%q}`, chalB64, origin)},
+		{"challenge null", fmt.Sprintf(`{"type":"webauthn.get","challenge":null,"origin":%q}`, origin)},
+		{"origin null", fmt.Sprintf(`{"type":"webauthn.get","challenge":%q,"origin":null}`, chalB64)},
+	}
+	for _, tc := range nullCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertion := signWithClientData(t, []byte(tc.json))
+			if vErr := mcrypto.VerifyAssertion(sec1, mcrypto.KeyAlgES256, chal[:], rpID, origin, assertion); !errors.Is(vErr, mcrypto.ErrMalformed) {
+				t.Fatalf("VerifyAssertion(%s): got %v, want ErrMalformed", tc.name, vErr)
+			}
+		})
+	}
+
+	// Nit #2: Valid ASN.1 DER sequence longer than 72 bytes must be rejected upfront as ErrMalformed.
+	bigVal := new(big.Int).Lsh(big.NewInt(1), 320) // 41-byte integer -> 88-byte DER sequence (> 72)
+	oversizedDER, err := asn1.Marshal(struct{ R, S *big.Int }{R: bigVal, S: bigVal})
+	if err != nil {
+		t.Fatalf("asn1.Marshal oversized: %v", err)
+	}
+	if len(oversizedDER) <= 72 {
+		t.Fatalf("expected oversized DER > 72 bytes, got %d", len(oversizedDER))
+	}
+	oversizedAssertion := mcrypto.Assertion{
+		CredentialID:      mcrypto.EncodeBase64URL([]byte("cred")),
+		AuthenticatorData: mcrypto.EncodeBase64URL(authData),
+		ClientDataJSON:    mcrypto.EncodeBase64URL([]byte(fmt.Sprintf(`{"type":"webauthn.get","challenge":%q,"origin":%q}`, chalB64, origin))),
+		Signature:         mcrypto.EncodeBase64URL(oversizedDER),
+	}
+	if vErr := mcrypto.VerifyAssertion(sec1, mcrypto.KeyAlgES256, chal[:], rpID, origin, oversizedAssertion); !errors.Is(vErr, mcrypto.ErrMalformed) {
+		t.Fatalf("oversized DER (%d bytes): got %v, want ErrMalformed", len(oversizedDER), vErr)
 	}
 }
