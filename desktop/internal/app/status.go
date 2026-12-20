@@ -3,6 +3,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -461,7 +462,14 @@ func (s PairingSnapshot) TraySummary(syncing bool) TraySummary {
 
 // QueryMxtp runs `mxtp status --json` read-only with bounded capture.
 func QueryMxtp(mxtpBin string) (MachineStatus, bool) {
-	raw, ok := RunStdout(mxtpBin, []string{"status", "--json"}, queryTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	defer cancel()
+	return QueryMxtpContext(ctx, mxtpBin)
+}
+
+// QueryMxtpContext runs `mxtp status --json` read-only under ctx with bounded capture.
+func QueryMxtpContext(ctx context.Context, mxtpBin string) (MachineStatus, bool) {
+	raw, ok := RunStdoutContext(ctx, mxtpBin, []string{"status", "--json"})
 	if !ok {
 		return MachineStatus{}, false
 	}
@@ -474,7 +482,14 @@ func QueryMxtp(mxtpBin string) (MachineStatus, bool) {
 
 // QueryHerdrOverlay runs `mxtp herdr-overlay status --json` read-only.
 func QueryHerdrOverlay(mxtpBin string) *HerdrOverlayStatus {
-	raw, ok := RunStdout(mxtpBin, []string{"herdr-overlay", "status", "--json"}, queryTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	defer cancel()
+	return QueryHerdrOverlayContext(ctx, mxtpBin)
+}
+
+// QueryHerdrOverlayContext runs `mxtp herdr-overlay status --json` read-only under ctx.
+func QueryHerdrOverlayContext(ctx context.Context, mxtpBin string) *HerdrOverlayStatus {
+	raw, ok := RunStdoutContext(ctx, mxtpBin, []string{"herdr-overlay", "status", "--json"})
 	if !ok {
 		return nil
 	}

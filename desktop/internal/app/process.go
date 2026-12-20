@@ -157,7 +157,11 @@ func Run(bin string, args []string, limit time.Duration, secrets []string) RunOu
 func RunStdout(bin string, args []string, limit time.Duration) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
+	return RunStdoutContext(ctx, bin, args)
+}
 
+// RunStdoutContext runs bin and returns stdout only when the command succeeds before ctx expires.
+func RunStdoutContext(ctx context.Context, bin string, args []string) (string, bool) {
 	cmd := exec.CommandContext(ctx, bin, args...) // #nosec G204 -- explicit validated binary and arg vector
 	var stdout boundedBuffer
 	stdout.max = maxOutputBytes
@@ -171,12 +175,17 @@ func RunStdout(bin string, args []string, limit time.Duration) (string, bool) {
 
 // Output runs a PATH-resolved command and returns stdout even on non-zero exit if available.
 func Output(name string, args []string) (string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return OutputContext(ctx, name, args)
+}
+
+// OutputContext runs a PATH-resolved command under ctx and returns stdout even on non-zero exit if available.
+func OutputContext(ctx context.Context, name string, args []string) (string, bool) {
 	bin := FindOnPath(name)
 	if bin == "" {
 		return "", false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...) // #nosec G204 -- explicit system command
 	var stdout boundedBuffer
 	stdout.max = 64 * 1024
