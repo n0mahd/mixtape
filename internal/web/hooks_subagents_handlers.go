@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
@@ -79,6 +80,12 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 	}
 	page := s.buildPage(r.Header, "/hooks", "Hooks", snap, scope, true)
 
+	wrapped := wrappedHooks(s.state.Sources.Home, snap.Catalog)
+	wrappedByName := make(map[string]wrappedHookInfo, len(wrapped))
+	for _, w := range wrapped {
+		wrappedByName[w.Name.String()] = w
+	}
+
 	rows := make([]webviews.MixtapeHookRow, 0, len(snap.Catalog.Hooks))
 	for _, h := range snap.Catalog.Hooks {
 		sKey := scopeURLKey(h.Scope)
@@ -109,6 +116,16 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 		if len(h.Manifest.Harnesses) > 0 {
 			harnessesLbl = webviews.JoinNames(h.Manifest.Harnesses)
 		}
+		machinesLbl := "All machines"
+		if len(h.Manifest.Machines) > 0 {
+			machinesLbl = strings.Join(h.Manifest.Machines, ", ")
+		}
+		callsOutside := ""
+		if h.Scope.IsGlobal() {
+			if w, okW := wrappedByName[h.Name.String()]; okW {
+				callsOutside = w.Script
+			}
+		}
 		rows = append(rows, webviews.MixtapeHookRow{
 			Name:          h.Name.String(),
 			ScopeKey:      sKey,
@@ -119,11 +136,12 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 			Run:           run,
 			Timeout:       timeout,
 			Harnesses:     harnessesLbl,
-			Machines:      "All machines",
+			Machines:      machinesLbl,
 			Path:          s.shortenHome(h.Path),
 			ScriptPreview: scriptPreview,
 			Enabled:       h.Manifest.Enabled,
 			OK:            h.ScriptPresent,
+			CallsOutside:  callsOutside,
 			Risk:          risk,
 		})
 	}
@@ -153,18 +171,28 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 			toolOwner = "Added by " + strings.ToLower(to)
 			allowTool = true
 		}
+		carries := ""
+		if oh.Carry.File != nil && oh.Carry.Script != nil {
+			carries = *oh.Carry.Script
+		}
+		machineOnly := ""
+		if oh.Carry.MachineOnly != nil {
+			machineOnly = *oh.Carry.MachineOnly
+		}
 		outsideRows = append(outsideRows, webviews.FoundHookRow{
-			Name:       oh.Name,
-			Command:    oh.Command,
-			Harness:    webviews.ShortHarnessName(oh.Kind),
-			Icon:       webviews.Icon(oh.Kind),
-			Event:      ev,
-			Config:     s.shortenHome(oh.Config),
-			Timeout:    timeout,
-			ToolOwner:  toolOwner,
-			AllowTool:  allowTool,
-			Key:        oh.Key,
-			Importable: oh.MixtapeEvent != nil,
+			Name:        oh.Name,
+			Command:     oh.Command,
+			Harness:     webviews.ShortHarnessName(oh.Kind),
+			Icon:        webviews.Icon(oh.Kind),
+			Event:       ev,
+			Config:      s.shortenHome(oh.Config),
+			Timeout:     timeout,
+			ToolOwner:   toolOwner,
+			AllowTool:   allowTool,
+			Key:         oh.Key,
+			Importable:  oh.MixtapeEvent != nil,
+			Carries:     carries,
+			MachineOnly: machineOnly,
 		})
 	}
 
@@ -622,18 +650,386 @@ func (s *Server) handleHookDelete(w http.ResponseWriter, r *http.Request) {
 	s.finishSave(w, r, "/hooks?flash=removed")
 }
 
+type wrappedHookInfo struct {
+	Name     kernel.Slug
+	Script   string
+	Carry    store.HookCarry
+	Machines []string
+}
+
+func pathInHomeDir(p catalog.PathAt, home string) bool {
+	switch v := p.(type) {
+	case catalog.PathAtHome:
+		return true
+	case catalog.PathAtAbsolute:
+		if home == "" {
+			return false
+		}
+		cleanHome := filepath.Clean(home)
+		cleanAbs := filepath.Clean(v.Path)
+		return cleanAbs == cleanHome || strings.HasPrefix(cleanAbs, cleanHome+string(filepath.Separator))
+	case catalog.PathAtOwn:
+		return false
+	default:
+		return false
+	}
+}
+
+func wrappedHooks(home string, cat *catalog.StoreCatalog) []wrappedHookInfo {
+	if cat == nil {
+		return nil
+	}
+	var out []wrappedHookInfo
+	for _, h := range cat.Hooks {
+		if !h.Scope.IsGlobal() || h.ScriptLine == nil {
+			continue
+		}
+		read, ok := h.Command()
+		if !ok || read == nil {
+			continue
+		}
+		local := false
+		for _, sc := range read.ScriptsOutside() {
+			if pathInHomeDir(sc.Path, home) {
+				local = true
+				break
+			}
+		}
+		if !local {
+			for _, ap := range read.AlsoAt {
+				if pathInHomeDir(ap, home) {
+					local = true
+					break
+				}
+			}
+		}
+		if !local {
+			for _, a := range read.Also {
+				if strings.HasPrefix(a, "~") || strings.HasPrefix(a, ".") || strings.HasPrefix(a, "$") || strings.Contains(a, " ") {
+					local = true
+					break
+				}
+			}
+		}
+		outside := read.Outside()
+		if !local || len(outside) == 0 {
+			continue
+		}
+		out = append(out, wrappedHookInfo{
+			Name:     h.Name,
+			Script:   outside[0],
+			Carry:    store.CarryHook(home, *h.ScriptLine),
+			Machines: h.Manifest.Machines,
+		})
+	}
+	return out
+}
+
+func hubPairedMachineName(hubName string, paired []string) (string, string) {
+	hubTrim := strings.TrimSpace(hubName)
+	for _, m := range paired {
+		mTrim := strings.TrimSpace(m)
+		if strings.EqualFold(mTrim, hubTrim) && mTrim != "" {
+			return mTrim, ""
+		}
+	}
+	return "", fmt.Sprintf("No paired machine is named %s. Pair this machine's mxtp as %s first to keep this hook here", hubName, hubName)
+}
+
+func hookRepairRows(wrapped []wrappedHookInfo, machineName, pairErr string) []webviews.HookRepairRow {
+	var out []webviews.HookRepairRow
+	for _, w := range wrapped {
+		needsLimit := len(w.Machines) == 0 && (w.Carry.File == nil || w.Carry.MachineOnly != nil)
+		if needsLimit && pairErr != "" && machineName == "" {
+			out = append(out, webviews.HookRepairRow{
+				Name:   w.Name.String(),
+				Script: w.Script,
+				Action: "pair",
+				Why:    pairErr,
+			})
+			continue
+		}
+		if w.Carry.File != nil {
+			out = append(out, webviews.HookRepairRow{
+				Name:   w.Name.String(),
+				Script: w.Script,
+				Action: "script",
+			})
+		} else if len(w.Machines) == 0 {
+			why := ""
+			if w.Carry.MachineOnly != nil {
+				why = *w.Carry.MachineOnly
+			}
+			out = append(out, webviews.HookRepairRow{
+				Name:   w.Name.String(),
+				Script: w.Script,
+				Action: "machine",
+				Why:    why,
+			})
+		}
+	}
+	return out
+}
+
+func replaceWrapperCommandLine(script, line, replacement string) (string, bool) {
+	var b strings.Builder
+	b.Grow(len(script) + len(replacement))
+	done := false
+	rest := script
+	for len(rest) > 0 {
+		var seg string
+		if idx := strings.IndexByte(rest, '\n'); idx >= 0 {
+			seg = rest[:idx+1]
+			rest = rest[idx+1:]
+		} else {
+			seg = rest
+			rest = ""
+		}
+		trimmed := strings.TrimSpace(seg)
+		if !done && trimmed == line && !strings.HasPrefix(trimmed, "#") {
+			b.WriteString(replacement)
+			b.WriteByte('\n')
+			done = true
+		} else {
+			b.WriteString(seg)
+		}
+	}
+	out := b.String()
+	return out, done && out != script
+}
+
+func appendHookMachinesLimit(manifestText, machine string) (string, error) {
+	before, err := store.ParseHookManifest(manifestText)
+	if err != nil {
+		return "", fmt.Errorf("its hook.toml isn't valid: %w", err)
+	}
+	if len(before.Machines) > 0 {
+		return manifestText, nil
+	}
+	out := manifestText
+	if out != "" && !strings.HasSuffix(out, "\n") {
+		out += "\n"
+	}
+	out += fmt.Sprintf("machines = [%q]\n", machine)
+	after, err := store.ParseHookManifest(out)
+	if err != nil || len(after.Machines) != 1 || after.Machines[0] != machine {
+		return "", fmt.Errorf("its hook.toml can't take a machine limit; add it by hand")
+	}
+	return out, nil
+}
+
+func (s *Server) validateHookRepairScope(scope string) bool {
+	if scope != "global" {
+		return false
+	}
+	for _, p := range s.state.Sources.Projects {
+		if p.Name.String() == "global" {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) handleHookRepairScript(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireOwnerForm(w, r); !ok {
+	form, _, ok := s.requireOwnerForm(w, r)
+	if !ok {
 		return
 	}
-	s.finishSave(w, r, "/hooks")
+	if !s.validateHookRepairScope(r.PathValue("scope")) {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "Only Global hooks are repaired here.")
+		return
+	}
+	slug, sErr := kernel.NewSlug(r.PathValue("name"))
+	if sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "That hook changed or isn't in Mixtape any more. Reload the page; nothing was saved.")
+		return
+	}
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	var chosen *wrappedHookInfo
+	for _, wh := range wrappedHooks(s.state.Sources.Home, snap.Catalog) {
+		if wh.Name == slug {
+			cp := wh
+			chosen = &cp
+			break
+		}
+	}
+	if chosen == nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "That hook changed or isn't in Mixtape any more. Reload the page; nothing was saved.")
+		return
+	}
+	if chosen.Carry.File == nil {
+		why := "it isn't on this machine"
+		if chosen.Carry.MachineOnly != nil && *chosen.Carry.MachineOnly != "" {
+			why = *chosen.Carry.MachineOnly
+		}
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("%s can't be brought in: %s.", chosen.Script, why))
+		return
+	}
+	folderRel := store.HookFolderRel(slug)
+	folderFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(folderRel))
+	manifestBytes, mErr := safefs.ReadBoundedRegular(filepath.Join(folderFull, store.HookManifestName), 64*1024)
+	if mErr != nil || !utf8.Valid(manifestBytes) {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "That hook changed or isn't in Mixtape any more. Reload the page; nothing was saved.")
+		return
+	}
+	manifestText := string(manifestBytes)
+	manifest, pErr := store.ParseHookManifest(manifestText)
+	if pErr != nil || !catalog.PlainFileName(manifest.Run) {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "That hook changed or isn't in Mixtape any more. Reload the page; nothing was saved.")
+		return
+	}
+	runBytes, rErr := safefs.ReadBoundedRegular(filepath.Join(folderFull, manifest.Run), 64*1024)
+	if rErr != nil || !utf8.Valid(runBytes) {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "That hook changed or isn't in Mixtape any more. Reload the page; nothing was saved.")
+		return
+	}
+	origLine, okLine := catalog.WrapperLine(string(runBytes))
+	if !okLine {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "That hook changed or isn't in Mixtape any more. Reload the page; nothing was saved.")
+		return
+	}
+	rewritten, okRep := replaceWrapperCommandLine(string(runBytes), origLine, strings.TrimSpace(chosen.Carry.Command))
+	if !okRep {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "That hook changed or isn't in Mixtape any more. Reload the page; nothing was saved.")
+		return
+	}
+	copyRel := chosen.Carry.File.Rel
+	if !catalog.PlainFileName(copyRel) {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "That script's filename isn't supported.")
+		return
+	}
+	copyFull := filepath.Join(folderFull, copyRel)
+	if existingCopy, eErr := safefs.ReadBoundedRegular(copyFull, store.MaxCarryScriptBytes); eErr == nil && string(existingCopy) != string(chosen.Carry.File.Bytes) {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("hooks/%s already holds a different %s; bring the script in by hand.", slug.String(), copyRel))
+		return
+	}
+	if nsErr := hubapi.NoSecret(slug.String()+"/"+manifest.Run, rewritten); nsErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, nsErr.Error())
+		return
+	}
+	if utf8.Valid(chosen.Carry.File.Bytes) {
+		if nsErr := hubapi.NoSecret(slug.String()+"/"+copyRel, string(chosen.Carry.File.Bytes)); nsErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, nsErr.Error())
+			return
+		}
+	}
+	paths := []string{folderRel + "/" + manifest.Run, folderRel + "/" + copyRel}
+	writeManifest := false
+	updatedManifest := manifestText
+	if chosen.Carry.MachineOnly != nil {
+		machineName, pairErr := hubPairedMachineName(s.state.HubName, s.state.PairedMachines())
+		if pairErr != "" {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, pairErr)
+			return
+		}
+		var lErr error
+		updatedManifest, lErr = appendHookMachinesLimit(manifestText, machineName)
+		if lErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, lErr.Error())
+			return
+		}
+		writeManifest = true
+		paths = append(paths, folderRel+"/"+store.HookManifestName)
+	}
+	runMode := os.FileMode(0o755)
+	if st, stErr := os.Lstat(filepath.Join(folderFull, manifest.Run)); stErr == nil && st.Mode()&0o111 == 0 { // #nosec G703 -- folderFull uses validated kernel.Slug and manifest.Run passed catalog.PlainFileName
+		runMode = 0o644
+	}
+	copyMode := os.FileMode(0o644)
+	if chosen.Carry.File.Executable {
+		copyMode = 0o755
+	}
+	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.state.Sources.Knowledge,
+		Paths:   paths,
+		Message: fmt.Sprintf("Bring %s's script %s into Mixtape", slug.String(), chosen.Script),
+	}}, func() error {
+		if wErr := safefs.WriteAtomicPath(filepath.Join(folderFull, manifest.Run), []byte(rewritten), runMode); wErr != nil {
+			return wErr
+		}
+		if wErr := safefs.WriteAtomicPath(copyFull, chosen.Carry.File.Bytes, copyMode); wErr != nil {
+			return wErr
+		}
+		if writeManifest {
+			return safefs.WriteAtomicPath(filepath.Join(folderFull, store.HookManifestName), []byte(updatedManifest), 0o644)
+		}
+		return nil
+	}); cErr != nil {
+		hubapi.WriteChangeError(w, r, cErr)
+		return
+	}
+	s.finishSave(w, r, "/?done=script")
 }
 
 func (s *Server) handleHookRepairMachine(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireOwnerForm(w, r); !ok {
+	form, _, ok := s.requireOwnerForm(w, r)
+	if !ok {
 		return
 	}
-	s.finishSave(w, r, "/hooks")
+	if !s.validateHookRepairScope(r.PathValue("scope")) {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "Only Global hooks are repaired here.")
+		return
+	}
+	machineName, pairErr := hubPairedMachineName(s.state.HubName, s.state.PairedMachines())
+	if pairErr != "" {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, pairErr)
+		return
+	}
+	slug, sErr := kernel.NewSlug(r.PathValue("name"))
+	if sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "That hook changed or isn't in Mixtape any more. Reload the page; nothing was saved.")
+		return
+	}
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
+		return
+	}
+	var chosen *wrappedHookInfo
+	for _, wh := range wrappedHooks(s.state.Sources.Home, snap.Catalog) {
+		if wh.Name == slug {
+			cp := wh
+			chosen = &cp
+			break
+		}
+	}
+	if chosen == nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "That hook changed or isn't in Mixtape any more. Reload the page; nothing was saved.")
+		return
+	}
+	if len(chosen.Machines) > 0 {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("%s is limited to machines already.", slug.String()))
+		return
+	}
+	folderRel := store.HookFolderRel(slug)
+	folderFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(folderRel))
+	manifestBytes, mErr := safefs.ReadBoundedRegular(filepath.Join(folderFull, store.HookManifestName), 64*1024)
+	if mErr != nil || !utf8.Valid(manifestBytes) {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "That hook changed or isn't in Mixtape any more. Reload the page; nothing was saved.")
+		return
+	}
+	updated, lErr := appendHookMachinesLimit(string(manifestBytes), machineName)
+	if lErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, lErr.Error())
+		return
+	}
+	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.state.Sources.Knowledge,
+		Paths:   []string{folderRel + "/" + store.HookManifestName},
+		Message: fmt.Sprintf("Run the hook %s on %s only", slug.String(), machineName),
+	}}, func() error {
+		return safefs.WriteAtomicPath(filepath.Join(folderFull, store.HookManifestName), []byte(updated), 0o644)
+	}); cErr != nil {
+		hubapi.WriteChangeError(w, r, cErr)
+		return
+	}
+	s.finishSave(w, r, "/?done=machine")
 }
 
 func (s *Server) handleImportHook(w http.ResponseWriter, r *http.Request) {
@@ -673,12 +1069,25 @@ func (s *Server) handleImportHook(w http.ResponseWriter, r *http.Request) {
 		timeoutPtr = &v
 	}
 	replaces := chosen.Command
+	runCommand := chosen.Command
+	var carryFile *store.TreeFile
+	var machinesLimit []string
+	if chosen.Carry.File != nil && catalog.PlainFileName(chosen.Carry.File.Rel) {
+		carryFile = chosen.Carry.File
+		runCommand = chosen.Carry.Command
+	}
+	if chosen.Carry.MachineOnly != nil {
+		if mName, pairErr := hubPairedMachineName(s.state.HubName, s.state.PairedMachines()); pairErr == "" && mName != "" {
+			machinesLimit = []string{mName}
+		}
+	}
 	fields := store.HookFields{
 		Description: fmt.Sprintf("Brought in from %s's %s", webviews.ShortHarnessName(chosen.Kind), s.shortenHome(chosen.Config)),
 		Event:       *chosen.MixtapeEvent,
 		Matcher:     chosen.Matcher,
 		Timeout:     timeoutPtr,
 		Harnesses:   []kernel.HarnessKind{chosen.Kind},
+		Machines:    machinesLimit,
 		Run:         "run.sh",
 		Enabled:     true,
 		Replaces:    &replaces,
@@ -688,7 +1097,7 @@ func (s *Server) handleImportHook(w http.ResponseWriter, r *http.Request) {
 		s.writeForbiddenOrJSON(w, r, http.StatusConflict, mErr.Error())
 		return
 	}
-	scriptText := fmt.Sprintf("#!/bin/sh\n# Brought into Mixtape from %s (%s).\n%s\n", s.shortenHome(chosen.Config), chosen.Event, chosen.Command)
+	scriptText := fmt.Sprintf("#!/bin/sh\n# Brought into Mixtape from %s (%s).\n%s\n", s.shortenHome(chosen.Config), chosen.Event, runCommand)
 	if sErr := hubapi.NoSecret(slug.String()+"/hook.toml", manifestText); sErr != nil {
 		s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
 		return
@@ -697,12 +1106,22 @@ func (s *Server) handleImportHook(w http.ResponseWriter, r *http.Request) {
 		s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
 		return
 	}
+	if carryFile != nil && utf8.Valid(carryFile.Bytes) {
+		if sErr := hubapi.NoSecret(slug.String()+"/"+carryFile.Rel, string(carryFile.Bytes)); sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+			return
+		}
+	}
 	folderRel := store.HookFolderRel(slug)
 	folderFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(folderRel))
+	commitPaths := []string{folderRel + "/hook.toml", folderRel + "/run.sh"}
+	if carryFile != nil {
+		commitPaths = append(commitPaths, folderRel+"/"+carryFile.Rel)
+	}
 	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
 		Kind:    catalog.RepoKnowledge{},
 		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{folderRel + "/hook.toml", folderRel + "/run.sh"},
+		Paths:   commitPaths,
 		Message: fmt.Sprintf("Bring the hook %s into Mixtape from %s", slug.String(), s.shortenHome(chosen.Config)),
 	}}, func() error {
 		if mkErr := os.MkdirAll(folderFull, 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree hook folder
@@ -710,6 +1129,15 @@ func (s *Server) handleImportHook(w http.ResponseWriter, r *http.Request) {
 		}
 		if wErr := safefs.WriteAtomicPath(filepath.Join(folderFull, "hook.toml"), []byte(manifestText), 0o644); wErr != nil {
 			return wErr
+		}
+		if carryFile != nil {
+			cMode := os.FileMode(0o644)
+			if carryFile.Executable {
+				cMode = 0o755
+			}
+			if wErr := safefs.WriteAtomicPath(filepath.Join(folderFull, carryFile.Rel), carryFile.Bytes, cMode); wErr != nil {
+				return wErr
+			}
 		}
 		return safefs.WriteAtomicPath(filepath.Join(folderFull, "run.sh"), []byte(scriptText), 0o755)
 	}); cErr != nil {

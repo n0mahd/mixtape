@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/dream"
@@ -518,9 +519,16 @@ func (s *Server) handleInstructionsPage(w http.ResponseWriter, r *http.Request) 
 			Href:  fmt.Sprintf("/instructions/global/%s/use-global", oi.Kind.ID()),
 		})
 	}
+	remoteOwn, remoteKept := s.remoteOwnInstructionRows(snap)
 	ownNum := ""
-	if len(ownRows) > 0 {
+	if len(ownRows) > 0 || len(remoteOwn) > 0 || remoteKept > 0 {
 		ownNum = nextSec()
+	}
+	importable := len(ownRows)
+	for _, rr := range remoteOwn {
+		if rr.State == "new" && rr.ProposalID != "" {
+			importable++
+		}
 	}
 	backURL := "/instructions"
 	if activeScope != "global" {
@@ -531,14 +539,161 @@ func (s *Server) handleInstructionsPage(w http.ResponseWriter, r *http.Request) 
 	s.renderPage(w, "instructions.html", webviews.InstructionsPage{
 		Page: page,
 		V: webviews.InstructionsList{
-			Proposals:  s.proposalsSectionFor(r.Header, "instruction", "/instructions"),
+			Proposals:  s.proposalsSectionFor(r.Header, "instruction", "/instructions#instruction-proposals"),
 			Sections:   sections,
 			OwnNum:     ownNum,
 			Own:        ownRows,
-			Importable: len(ownRows),
+			RemoteOwn:  remoteOwn,
+			Importable: importable,
+			Kept:       remoteKept,
 			Claude:     claudeOpt,
 		},
 	})
+}
+
+func (s *Server) remoteOwnInstructionRows(snap *hubapi.Snapshot) ([]webviews.RemoteOwnRow, int) {
+	if s.state == nil || s.state.Writer == nil {
+		return nil, 0
+	}
+	keepItems := snap.Catalog.Placements.Keep.Items
+	var globalText string
+	if raw, rErr := safefs.ReadBoundedRegular(filepath.Join(s.state.Sources.Knowledge, "AGENTS.md"), int64(catalog.ProposalMaxBytes)); rErr == nil && utf8.Valid(raw) {
+		globalText = string(raw)
+	}
+	var waiting []hubapi.StoredProposal
+	for _, p := range s.state.Writer.Proposals.Waiting() {
+		if p.Proposal.Kind != catalog.ProposalInstruction {
+			continue
+		}
+		if p.Proposal.Found != "" && slices.Contains(keepItems, catalog.RemoteKeepKey(catalog.KeepInstruction, p.Machine, p.Proposal.Found)) {
+			continue
+		}
+		waiting = append(waiting, p)
+	}
+
+	type seenKey struct {
+		machine string
+		agentID string
+		shown   string
+	}
+	seen := make(map[seenKey]struct{})
+	var rows []webviews.RemoteOwnRow
+	keptCount := 0
+
+	for _, cl := range s.state.Writer.Clients.List() {
+		if strings.EqualFold(cl.Machine, s.state.HubName) || cl.Report == nil {
+			continue
+		}
+		approvedNames := make(map[string]bool)
+		for _, st := range s.state.Writer.Proposals.ForClient(cl.ID) {
+			if st.Kind == catalog.ProposalInstruction && st.State == catalog.ProposalApproved {
+				approvedNames[st.Name] = true
+			}
+		}
+		machLow := strings.ToLower(cl.Machine)
+		for _, hv := range cl.Report.Harnesses {
+			items := hv.InstructionsOutside
+			if len(items) == 0 && hv.Instructions == "separate" {
+				if hk, kErr := harness.ParseKind(hv.Kind.ID()); kErr == nil {
+					if rdr := harness.ReadersOf(hk); rdr != nil && rdr.Home != nil {
+						shown := "~/" + rdr.Home.Shared
+						items = []catalog.OutsideInstructionSummary{{
+							Key:   catalog.KeepKey(catalog.KeepInstruction, shown),
+							Shown: shown,
+						}}
+					}
+				}
+			}
+			for _, item := range items {
+				keepKey := catalog.RemoteKeepKey(catalog.KeepInstruction, cl.Machine, item.Shown)
+				if slices.Contains(keepItems, keepKey) {
+					keptCount++
+					continue
+				}
+				sk := seenKey{machine: machLow, agentID: hv.Kind.ID(), shown: item.Shown}
+				if _, dup := seen[sk]; dup {
+					continue
+				}
+				seen[sk] = struct{}{}
+
+				var matched *hubapi.StoredProposal
+				for i := range waiting {
+					if waiting[i].ClientID == cl.ID && waiting[i].Proposal.Found == item.Shown {
+						matched = &waiting[i]
+						break
+					}
+				}
+				if matched == nil {
+					for i := range waiting {
+						if waiting[i].ClientID == cl.ID && waiting[i].Proposal.Found == "" && waiting[i].Proposal.Name == hv.Kind.ID() {
+							matched = &waiting[i]
+							break
+						}
+					}
+				}
+				if matched == nil && approvedNames[hv.Kind.ID()] {
+					continue
+				}
+
+				var state, note, proposalID string
+				switch {
+				case item.HasSecret || (item.Blocked != nil && *item.Blocked != ""):
+					msg := "Holds what looks like a secret; secrets never go in git. Remove the secret first"
+					if item.Blocked != nil && *item.Blocked != "" {
+						msg = *item.Blocked
+					}
+					state = "blocked"
+					note = strings.ReplaceAll(msg+".", "..", ".")
+				case matched != nil:
+					already := false
+					if files, dErr := matched.DecodeFiles(); dErr == nil && len(files) > 0 && utf8.Valid(files[0].Data) {
+						if globalText != "" && harness.Contained(string(files[0].Data), globalText, func(string) bool { return false }) {
+							already = true
+						}
+					}
+					if already {
+						state = "same"
+						note = fmt.Sprintf("Every line from %s is already in Global AGENTS.md.", cl.Machine)
+					} else {
+						state = "new"
+						note = fmt.Sprintf("Staged from %s. Merge adds its text to the end of Global AGENTS.md without overwriting existing lines.", cl.Machine)
+						proposalID = matched.ID
+					}
+				default:
+					state = "pending"
+					note = fmt.Sprintf("Waiting for %s to stage this file on its next check-in.", cl.Machine)
+				}
+
+				sizeLabel := ""
+				if item.Bytes > 0 {
+					sizeLabel = fmt.Sprintf("%s · %s", humanDecimalBytes(uint64(item.Bytes)), webviews.Plural(int(item.Lines), "line", "lines"))
+				}
+				rows = append(rows, webviews.RemoteOwnRow{
+					Machine:    cl.Machine,
+					Agent:      webviews.ShortHarnessName(hv.Kind),
+					AgentID:    hv.Kind.ID(),
+					Icon:       webviews.Icon(hv.Kind),
+					Shown:      item.Shown,
+					SizeLabel:  sizeLabel,
+					State:      state,
+					Note:       note,
+					ProposalID: proposalID,
+					KeepKey:    keepKey,
+				})
+			}
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		mi, mj := strings.ToLower(rows[i].Machine), strings.ToLower(rows[j].Machine)
+		if mi != mj {
+			return mi < mj
+		}
+		if rows[i].AgentID != rows[j].AgentID {
+			return rows[i].AgentID < rows[j].AgentID
+		}
+		return rows[i].Shown < rows[j].Shown
+	})
+	return rows, keptCount
 }
 
 func (s *Server) handleInstructionDetail(w http.ResponseWriter, r *http.Request) {
@@ -2375,6 +2530,59 @@ func stripFrontmatter(text string) string {
 	return rest
 }
 
+func editSkillInnerPath(target *hubapi.EditTargetRepo, p string) (string, bool) {
+	if rest, ok := strings.CutPrefix(p, "skills/"); ok {
+		_, inner, has := strings.Cut(rest, "/")
+		return inner, has && inner != ""
+	}
+	if rest, ok := strings.CutPrefix(p, ".agents/skills/"); ok {
+		_, inner, has := strings.Cut(rest, "/")
+		return inner, has && inner != ""
+	}
+	if target != nil && target.Repo == "public-skills" {
+		_, inner, has := strings.Cut(p, "/")
+		return inner, has && inner != ""
+	}
+	return "", false
+}
+
+// proposalEditHasScripts reports whether a ProposalEdit carries any executable,
+// script, auto-starting, or hook file (matching Rust proposal_review::edit_has_scripts).
+func proposalEditHasScripts(prop hubapi.StoredProposal) bool {
+	if prop.Proposal.Kind != catalog.ProposalEdit {
+		return false
+	}
+	for _, f := range prop.Proposal.Files {
+		if f.Executable ||
+			strings.HasPrefix(f.Path, "hooks/") ||
+			strings.HasPrefix(f.Path, ".agents/hooks/") ||
+			catalog.IsScriptPath(f.Path) {
+			return true
+		}
+		if inner, ok := editSkillInnerPath(prop.EditTarget, f.Path); ok {
+			if catalog.IsScriptPath(inner) || harness.StartsByItself(strings.Split(inner, "/")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// proposalNeedsConfirmGrant reports whether approving prop requires a single-use
+// passkey confirmation grant bound to approve_proposal:<id>.
+func proposalNeedsConfirmGrant(prop hubapi.StoredProposal) bool {
+	switch prop.Proposal.Kind {
+	case catalog.ProposalHook, catalog.ProposalSkill:
+		return true
+	case catalog.ProposalEdit:
+		return proposalEditHasScripts(prop)
+	case catalog.ProposalSubagent, catalog.ProposalNote, catalog.ProposalInstruction:
+		return false
+	default:
+		return false
+	}
+}
+
 func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) webviews.ProposalsSection {
 	if s.state == nil || s.state.Writer == nil {
 		return webviews.ProposalsSection{All: filterKind == "", Back: back}
@@ -2385,6 +2593,10 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 	if want == "memory" {
 		want = "note"
 	}
+	var globalAgentsText string
+	if raw, rErr := safefs.ReadBoundedRegular(filepath.Join(s.state.Sources.Knowledge, "AGENTS.md"), int64(catalog.ProposalMaxBytes)); rErr == nil && utf8.Valid(raw) {
+		globalAgentsText = string(raw)
+	}
 	for _, p := range waiting {
 		kindStr := string(p.Proposal.Kind)
 		if want != "" && !strings.EqualFold(kindStr, want) {
@@ -2392,6 +2604,8 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 		}
 		var codeFiles []webviews.ProposalCodeFile
 		var diffs []webviews.ProposalDiffBlock
+		var binaryFiles []string
+		var flags []scan.Flag
 		var previewHTML template.HTML
 		title := p.Proposal.Name
 		desc := ""
@@ -2401,11 +2615,31 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 		dest := ""
 		project := ""
 		scopeLabel := "Global"
+		same := false
+		hasScripts := proposalEditHasScripts(p)
 		if p.Proposal.Project != nil && *p.Proposal.Project != "" {
 			project = string(*p.Proposal.Project)
 			scopeLabel = project
 		}
 		if files, dErr := p.DecodeFiles(); dErr == nil {
+			several := len(files) > 1
+			for _, f := range files {
+				if p.Proposal.Kind == catalog.ProposalSkill {
+					if f.Executable || catalog.IsScriptPath(f.Path) || harness.StartsByItself(strings.Split(f.Path, "/")) {
+						hasScripts = true
+					}
+				}
+				if !utf8.Valid(f.Data) {
+					binaryFiles = append(binaryFiles, f.Path)
+					continue
+				}
+				for _, fl := range scan.Scan(string(f.Data), scan.FormatOf(f.Path)) {
+					if several {
+						fl = fl.InFile(f.Path)
+					}
+					flags = append(flags, fl)
+				}
+			}
 			switch p.Proposal.Kind {
 			case catalog.ProposalNote:
 				fileName := p.Proposal.Name + ".md"
@@ -2418,7 +2652,7 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 				} else {
 					dest = filepath.ToSlash(filepath.Join("memory", fileName))
 				}
-				if len(files) > 0 {
+				if len(files) > 0 && utf8.Valid(files[0].Data) {
 					text := string(files[0].Data)
 					if desc == "" {
 						desc = extractFrontmatterDesc(text)
@@ -2428,7 +2662,7 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 			case catalog.ProposalSubagent:
 				title = p.Proposal.Name + ".md"
 				dest = filepath.ToSlash(filepath.Join("agents", title))
-				if len(files) > 0 {
+				if len(files) > 0 && utf8.Valid(files[0].Data) {
 					text := string(files[0].Data)
 					if desc == "" {
 						desc = extractFrontmatterDesc(text)
@@ -2438,19 +2672,50 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 			case catalog.ProposalSkill:
 				dest = filepath.ToSlash(filepath.Join("skills", p.Proposal.Name))
 				for _, f := range files {
+					if !utf8.Valid(f.Data) {
+						continue
+					}
 					text := string(f.Data)
-					if strings.EqualFold(f.Path, "SKILL.md") && desc == "" {
-						desc = extractFrontmatterDesc(text)
+					if strings.EqualFold(f.Path, "SKILL.md") {
+						if desc == "" {
+							desc = extractFrontmatterDesc(text)
+						}
+						previewHTML = webviews.RenderMarkdown(stripFrontmatter(text), nil)
+						continue
 					}
 					codeFiles = append(codeFiles, webviews.ProposalCodeFile{Path: f.Path, Text: text})
 				}
 			case catalog.ProposalHook:
 				dest = filepath.ToSlash(filepath.Join("hooks", p.Proposal.Name))
 				for _, f := range files {
+					if !utf8.Valid(f.Data) {
+						continue
+					}
 					codeFiles = append(codeFiles, webviews.ProposalCodeFile{Path: f.Path, Text: string(f.Data)})
 				}
-			case catalog.ProposalInstruction, catalog.ProposalEdit:
+			case catalog.ProposalInstruction:
+				dest = "AGENTS.md (merged)"
+				fileName := "AGENTS.md"
+				if len(files) > 0 && files[0].Path != "" {
+					fileName = files[0].Path
+				}
+				if hk, kErr := kernel.ParseHarnessKind(p.Proposal.Name); kErr == nil {
+					title = fmt.Sprintf("%s · %s", webviews.ShortHarnessName(hk), fileName)
+				} else if len(files) > 0 && files[0].Path != "" {
+					title = files[0].Path
+				}
+				if len(files) > 0 && utf8.Valid(files[0].Data) {
+					text := string(files[0].Data)
+					previewHTML = webviews.RenderMarkdown(stripFrontmatter(text), nil)
+					if globalAgentsText != "" && harness.Contained(text, globalAgentsText, func(string) bool { return false }) {
+						same = true
+					}
+				}
+			case catalog.ProposalEdit:
 				for _, f := range files {
+					if !utf8.Valid(f.Data) {
+						continue
+					}
 					text := string(f.Data)
 					if dest == "" {
 						dest = f.Path
@@ -2487,8 +2752,12 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 			PreviewHTML: previewHTML,
 			Code:        codeFiles,
 			Diffs:       diffs,
-			IsAgent:     p.AgentProposed,
-			NeedsTap:    p.Proposal.Kind == catalog.ProposalSkill || (p.AgentProposed && p.Proposal.Kind == catalog.ProposalHook),
+			Binary:      binaryFiles,
+			Risk:        webviews.RiskOf(flags),
+			HasScripts:  hasScripts,
+			Same:        same,
+			IsAgent:     p.IsAgent(),
+			NeedsTap:    proposalNeedsConfirmGrant(p),
 		})
 	}
 	return webviews.ProposalsSection{
@@ -2517,9 +2786,9 @@ func (s *Server) handleProposalApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if prop, exists := s.state.Writer.Proposals.Get(id); exists && prop.State == catalog.ProposalWaiting && prop.AgentProposed && prop.Proposal.Kind == catalog.ProposalHook {
+	if prop, exists := s.state.Writer.Proposals.Get(id); exists && prop.State == catalog.ProposalWaiting && proposalNeedsConfirmGrant(prop) {
 		if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, confirmApprovePrefix+id) {
-			s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to approve a hook proposal.")
+			s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to approve this proposal.")
 			return
 		}
 	}

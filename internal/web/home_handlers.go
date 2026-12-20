@@ -29,6 +29,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page := s.buildPage(r.Header, "/", "Home", snap, "global", false)
+	if fl := homeDoneFlash(r.URL.Query()); fl != "" {
+		page.Flash = fl
+	}
 
 	cat := snap.Catalog
 	tiles := []webviews.Tile{
@@ -370,18 +373,40 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	machineName, pairErr := hubPairedMachineName(s.state.HubName, s.state.PairedMachines())
+	repairs := hookRepairRows(wrappedHooks(s.state.Sources.Home, cat), machineName, pairErr)
+
 	s.renderPage(w, "overview.html", webviews.OverviewPage{
 		Page: page,
 		V: webviews.Overview{
 			Tiles:    tiles,
 			Problems: problems,
 			Notices:  notices,
+			Repairs:  repairs,
 			Flagged:  flagged,
 		},
 		BoardNeeds: boardBanner,
 		Start:      startGuide,
 		SyncNotice: syncNotice,
 	})
+}
+
+func homeDoneFlash(q map[string][]string) string {
+	done := ""
+	if vals := q["done"]; len(vals) > 0 {
+		done = vals[0]
+	}
+	switch done {
+	case "script":
+		return "Its script is in Mixtape now, so the next update carries it to your machines."
+	case "machine":
+		return "From the next update it runs on this machine only."
+	case "imported":
+		return "Imported into Mixtape."
+	case "proposal":
+		return "It's in Mixtape now, and reaches your machines with the next update."
+	}
+	return ""
 }
 
 func buildProposalHomeNotices(waiting []hubapi.StoredProposal) []webviews.Notice {

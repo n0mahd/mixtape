@@ -10,9 +10,12 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/scan"
+	"github.com/n0mahd/mixtape/internal/harness"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
@@ -3444,24 +3447,53 @@ func (s *Server) handleImportAllSkills(w http.ResponseWriter, r *http.Request) {
 			if sErr != nil {
 				continue
 			}
+			if vErr := hubapi.ValidateProposal(p.Proposal); vErr != nil {
+				continue
+			}
+			dstFolderRel := skillFolderRel(catalog.SkillHome{Kind: catalog.SkillHomePrivate}, slug)
+			if _, stErr := os.Lstat(filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(dstFolderRel))); stErr == nil {
+				continue
+			}
 			files, dErr := p.DecodeFiles()
 			if dErr != nil || len(files) == 0 {
 				continue
 			}
-			dstFolderRel := skillFolderRel(catalog.SkillHome{Kind: catalog.SkillHomePrivate}, slug)
+			propWrites := make([]pendingWrite, 0, len(files))
+			propPaths := make([]string, 0, len(files))
+			safe := true
 			for _, f := range files {
-				rel := dstFolderRel + "/" + f.Path
-				mode := os.FileMode(0o644)
-				if f.Executable {
-					mode = 0o755
+				if err := catalog.CheckProposalPath(f.Path); err != nil {
+					safe = false
+					break
 				}
-				allWrites = append(allWrites, pendingWrite{rel: rel, data: f.Data, mode: mode})
-				allPaths = append(allPaths, rel)
+				if f.Executable || catalog.IsScriptPath(f.Path) || harness.StartsByItself(strings.Split(f.Path, "/")) {
+					safe = false
+					break
+				}
+				if utf8.Valid(f.Data) {
+					text := string(f.Data)
+					if err := hubapi.NoSecret(f.Path, text); err != nil {
+						safe = false
+						break
+					}
+					if len(scan.Scan(text, scan.FormatOf(f.Path))) > 0 {
+						safe = false
+						break
+					}
+				}
+				rel := dstFolderRel + "/" + f.Path
+				propWrites = append(propWrites, pendingWrite{rel: rel, data: f.Data, mode: 0o644})
+				propPaths = append(propPaths, rel)
 			}
+			if !safe || len(propWrites) == 0 {
+				continue
+			}
+			allWrites = append(allWrites, propWrites...)
+			allPaths = append(allPaths, propPaths...)
 			importedNames[p.Proposal.Name] = true
 			remotePropIDs = append(remotePropIDs, p.ID)
 		}
-		if len(remotePropIDs) > 0 && form.Get("grant") != "" {
+		if len(remotePropIDs) > 0 {
 			if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, webauth.ConfirmImportAllSkills) {
 				s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to import remote skills.")
 				return

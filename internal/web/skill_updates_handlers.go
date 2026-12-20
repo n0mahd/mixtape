@@ -231,20 +231,24 @@ func (s *Server) fetchGitHubTree(ctx context.Context, owner, repo, gitRef string
 	return &out, nil
 }
 
-func validateSkillBlobsCap(blobs []ghTreeEntry) error {
+func validateSkillBlobsCapWithUsed(blobs []ghTreeEntry, used int64) error {
 	if len(blobs) > maxSkillUpdateFiles {
 		return fmt.Errorf("skill exceeds maximum file count (%d)", maxSkillUpdateFiles)
 	}
-	var declared int64
+	declared := used
 	for _, b := range blobs {
 		if b.Size > 0 {
 			declared += b.Size
 			if declared > maxSkillUpdateTotalBytes {
-				return fmt.Errorf("skill exceeds maximum size limit (%d MB)", maxSkillUpdateTotalBytes>>20)
+				return fmt.Errorf("upstream download exceeded %d MB aggregate cap", maxSkillUpdateTotalBytes>>20)
 			}
 		}
 	}
 	return nil
+}
+
+func validateSkillBlobsCap(blobs []ghTreeEntry) error {
+	return validateSkillBlobsCapWithUsed(blobs, 0)
 }
 
 func (s *Server) fetchGitHubBlobCapped(ctx context.Context, owner, repo, sha string, totalBytes *int64) ([]byte, error) {
@@ -592,7 +596,7 @@ func (s *Server) handleSkillUpdatesCheck(w http.ResponseWriter, r *http.Request)
 			shortLbl = "Flagged"
 			classLbl = "Flagged"
 			detail = "adds or changes an executable script"
-		} else if prep, pErr := s.prepareSkillUpdateFiles(r.Context(), sk.Home, sk.Name, candidate); pErr == nil {
+		} else if prep, pErr := s.prepareSkillUpdateFiles(r.Context(), sk.Home, sk.Name, candidate, nil); pErr == nil {
 			var scanFlags []string
 			clashCount := 0
 			mergedCount := 0
@@ -830,6 +834,7 @@ func (s *Server) handleSkillUpdatesAllApply(w http.ResponseWriter, r *http.Reque
 		files    []fetchedFile
 	}
 	var staged []stagedSkill
+	var batchTotalBytes int64
 	for _, sel := range selected {
 		entry := sel.entry
 		if livePin := s.currentSkillLocalPin(entry.Home, entry.Name); livePin != "" && livePin != entry.LocalPin {
@@ -840,7 +845,7 @@ func (s *Server) handleSkillUpdatesAllApply(w http.ResponseWriter, r *http.Reque
 		if !hasRoot {
 			continue
 		}
-		prep, pErr := s.prepareSkillUpdateFiles(r.Context(), entry.Home, entry.Name, entry)
+		prep, pErr := s.prepareSkillUpdateFiles(r.Context(), entry.Home, entry.Name, entry, &batchTotalBytes)
 		if pErr != nil {
 			status := http.StatusBadGateway
 			if strings.Contains(pErr.Error(), "aggregate cap") || strings.Contains(pErr.Error(), "maximum") {
@@ -1474,8 +1479,12 @@ type preparedUpdateFile struct {
 	diff     []webviews.DiffLine
 }
 
-func (s *Server) prepareSkillUpdateFiles(ctx context.Context, home catalog.SkillHome, name kernel.Slug, entry skillUpdateEntry) ([]preparedUpdateFile, error) {
-	if capErr := validateSkillBlobsCap(entry.Blobs); capErr != nil {
+func (s *Server) prepareSkillUpdateFiles(ctx context.Context, home catalog.SkillHome, name kernel.Slug, entry skillUpdateEntry, totalBytes *int64) ([]preparedUpdateFile, error) {
+	if totalBytes == nil {
+		var localTotal int64
+		totalBytes = &localTotal
+	}
+	if capErr := validateSkillBlobsCapWithUsed(entry.Blobs, *totalBytes); capErr != nil {
 		return nil, capErr
 	}
 	root, _, hasRoot := s.skillRepoRoot(home)
@@ -1485,7 +1494,6 @@ func (s *Server) prepareSkillUpdateFiles(ctx context.Context, home catalog.Skill
 		return nil, pErr
 	}
 	prefix := strings.TrimSuffix(entry.Folder, "/") + "/"
-	var totalBytes int64
 	// Lazily load base tree blobs if we have a tree SHA baseline pin.
 	var baseBlobs map[string]string
 	loadBaseBlob := func(rel string) ([]byte, bool) {
@@ -1510,7 +1518,7 @@ func (s *Server) prepareSkillUpdateFiles(ctx context.Context, home catalog.Skill
 		if !ok {
 			return nil, false
 		}
-		raw, err := s.fetchGitHubBlobCapped(ctx, owner, repo, sha, &totalBytes)
+		raw, err := s.fetchGitHubBlobCapped(ctx, owner, repo, sha, totalBytes)
 		if err != nil {
 			return nil, false
 		}
@@ -1523,7 +1531,7 @@ func (s *Server) prepareSkillUpdateFiles(ctx context.Context, home catalog.Skill
 		if rel == "" || strings.Contains(rel, "..") || strings.HasPrefix(rel, "/") || strings.Contains(rel, "\\") {
 			continue
 		}
-		upBytes, bErr := s.fetchGitHubBlobCapped(ctx, owner, repo, b.SHA, &totalBytes)
+		upBytes, bErr := s.fetchGitHubBlobCapped(ctx, owner, repo, b.SHA, totalBytes)
 		if bErr != nil {
 			return nil, bErr
 		}
@@ -1674,7 +1682,7 @@ func (s *Server) handleSkillUpdatePreview(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	prepared, prepErr := s.prepareSkillUpdateFiles(r.Context(), home, name, entry)
+	prepared, prepErr := s.prepareSkillUpdateFiles(r.Context(), home, name, entry, nil)
 	var files []webviews.UpdateFileView
 	if prepErr == nil {
 		n := 0
@@ -1760,7 +1768,7 @@ func (s *Server) handleSkillUpdateApply(w http.ResponseWriter, r *http.Request) 
 		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Repository not found.")
 		return
 	}
-	prepared, pErr := s.prepareSkillUpdateFiles(r.Context(), home, name, entry)
+	prepared, pErr := s.prepareSkillUpdateFiles(r.Context(), home, name, entry, nil)
 	if pErr != nil {
 		status := http.StatusBadGateway
 		if strings.Contains(pErr.Error(), "maximum file count") || strings.Contains(pErr.Error(), "maximum size") || strings.Contains(pErr.Error(), "aggregate cap") {

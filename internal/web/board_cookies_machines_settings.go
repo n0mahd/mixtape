@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/n0mahd/mixtape/internal/core/board"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
@@ -390,44 +392,176 @@ func (s *Server) handleCookiesPage(w http.ResponseWriter, r *http.Request) {
 		}
 		desktopClientID = strings.TrimSpace(rest)
 	}
-	var machRows []webviews.CookieMachineRow
-	for _, cl := range s.state.Writer.Clients.List() {
-		role := "off"
-		consentSource := false
-		if rCfg, ok := idx.Machines[cl.ID]; ok {
-			role = string(rCfg.Role)
-			consentSource = rCfg.Consent.Source
+	clients := s.state.Writer.Clients.List()
+	nameCount := make(map[string]int, len(clients))
+	for _, cl := range clients {
+		nameCount[cl.Machine]++
+	}
+	type sinkHintKey struct {
+		kind string // "not_listening" | "ready"
+		port uint16
+	}
+	type hintMeta struct {
+		sinkKey *sinkHintKey
+	}
+	machRows := make([]webviews.CookieMachineRow, 0, len(clients))
+	hintMetas := make([]hintMeta, 0, len(clients))
+	sourcesWaiting := false
+	for _, cl := range clients {
+		rCfg := idx.Machines[cl.ID]
+		role := string(rCfg.Role)
+		if role == "" {
+			role = string(cookies.RoleOff)
 		}
-		var hint *webviews.CookieHint
+		consentSource := rCfg.Consent.Source
+		displayName := cl.Machine
+		if nameCount[cl.Machine] > 1 {
+			displayName = fmt.Sprintf("%s · %s", cl.Machine, cl.User)
+		}
 		isThisDesktop := desktopV2 && desktopClientID != "" && desktopClientID == cl.ID
-		switch {
-		case (role == "source" || role == "both") && !consentSource:
-			act := ""
-			if isThisDesktop {
-				act = "Share sign-ins from this machine"
+		var hint *webviews.CookieHint
+		var sk *sinkHintKey
+		isSource := role == string(cookies.RoleSource) || role == string(cookies.RoleBoth)
+		isSink := role == string(cookies.RoleSink) || role == string(cookies.RoleBoth)
+
+		if role != string(cookies.RoleOff) {
+			switch {
+			case isSource && !consentSource:
+				if isThisDesktop {
+					hint = &webviews.CookieHint{
+						Text:          "Approve sharing sign-ins on this machine to start syncing.",
+						DesktopAction: "Share sign-ins from this machine",
+						Command:       "mxtp cookies enable --source",
+					}
+				} else {
+					hint = &webviews.CookieHint{
+						Text:    fmt.Sprintf("Waiting for %s to approve sharing. Open Mixtape Desktop on %s → This machine → Share this browser's sign-ins.", displayName, displayName),
+						Command: "mxtp cookies enable --source",
+					}
+				}
+			case isSource && consentSource && rCfg.Source != nil:
+				hint = cookieSourceHint(*rCfg.Source)
 			}
-			hint = &webviews.CookieHint{
-				Text:          fmt.Sprintf("Open Mixtape Desktop on %s → This machine → Share this browser.", cl.Machine),
-				DesktopAction: act,
-				Command:       "mxtp cookies enable --source",
+			if hint == nil && isSink {
+				switch {
+				case rCfg.Sink != nil && !rCfg.Sink.Open:
+					port := uint16(9223)
+					if rCfg.Sink.CDPPort != nil {
+						port = *rCfg.Sink.CDPPort
+					}
+					sk = &sinkHintKey{kind: "not_listening", port: port}
+					if isThisDesktop {
+						hint = &webviews.CookieHint{
+							Text:          fmt.Sprintf("No synced browser open on this machine (port %d).", port),
+							DesktopAction: "Open synced browser",
+							Command:       "mxtp cookies launch",
+						}
+					} else {
+						hint = &webviews.CookieHint{
+							Text:    fmt.Sprintf("No synced browser open on %s (port %d). Open Mixtape Desktop on %s → This machine → Open synced browser.", displayName, port, displayName),
+							Command: "mxtp cookies launch",
+						}
+					}
+				case rCfg.Sink == nil:
+					sk = &sinkHintKey{kind: "ready"}
+					if isThisDesktop {
+						hint = &webviews.CookieHint{
+							Text:          "Ready to receive once a synced browser is open on this machine.",
+							DesktopAction: "Open synced browser",
+							Command:       "mxtp cookies launch",
+						}
+					} else {
+						hint = &webviews.CookieHint{
+							Text:    fmt.Sprintf("Ready to receive on %s. Open Mixtape Desktop on %s → This machine → Open synced browser.", displayName, displayName),
+							Command: "mxtp cookies launch",
+						}
+					}
+				}
 			}
-		case role == "sink" || role == "both":
-			act := ""
-			if isThisDesktop {
-				act = "Open synced browser"
+		}
+		if isSource && hint != nil {
+			sourcesWaiting = true
+		}
+
+		browsers := make([]webviews.Choice, 0, len(rCfg.Browsers)+2)
+		browsers = append(browsers, webviews.Choice{
+			Value:   "",
+			Label:   "Any browser",
+			Checked: rCfg.Browser == nil,
+		})
+		seenB := make(map[cookies.Browser]bool, len(rCfg.Browsers)+1)
+		for _, b := range rCfg.Browsers {
+			if seenB[b] {
+				continue
 			}
-			hint = &webviews.CookieHint{
-				Text:          fmt.Sprintf("Open Mixtape Desktop on %s → This machine → Open synced browser.", cl.Machine),
-				DesktopAction: act,
-				Command:       "mxtp cookies launch",
-			}
+			seenB[b] = true
+			browsers = append(browsers, webviews.Choice{
+				Value:   b.Slug(),
+				Label:   b.Name(),
+				Checked: rCfg.Browser != nil && *rCfg.Browser == b,
+			})
+		}
+		if rCfg.Browser != nil && !seenB[*rCfg.Browser] {
+			b := *rCfg.Browser
+			browsers = append(browsers, webviews.Choice{
+				Value:   b.Slug(),
+				Label:   b.Name(),
+				Checked: true,
+			})
+		}
+
+		sinkLine := ""
+		if isSink && (sk == nil || sk.kind != "not_listening") {
+			sinkLine = cookieSinkLine(rCfg.Sink)
 		}
 		machRows = append(machRows, webviews.CookieMachineRow{
 			ID:            cl.ID,
-			Name:          cl.Machine,
+			Name:          displayName,
 			Role:          role,
 			ConsentSource: consentSource,
+			SinkLine:      sinkLine,
+			Browsers:      browsers,
 			Hint:          hint,
+		})
+		hintMetas = append(hintMetas, hintMeta{sinkKey: sk})
+	}
+
+	// Consolidate identical sink-browser hints shared across 2+ remote machines.
+	groups := make(map[sinkHintKey][]int)
+	var groupKeys []sinkHintKey
+	for i, row := range machRows {
+		if row.Hint != nil && row.Hint.DesktopAction == "" && hintMetas[i].sinkKey != nil {
+			k := *hintMetas[i].sinkKey
+			if _, exists := groups[k]; !exists {
+				groupKeys = append(groupKeys, k)
+			}
+			groups[k] = append(groups[k], i)
+		}
+	}
+	var sharedHints []webviews.CookieHint
+	for _, k := range groupKeys {
+		idxs := groups[k]
+		if len(idxs) < 2 {
+			continue
+		}
+		names := make([]string, 0, len(idxs))
+		for _, idxRow := range idxs {
+			names = append(names, machRows[idxRow].Name)
+			machRows[idxRow].Hint = nil
+			if k.kind == "not_listening" {
+				machRows[idxRow].SinkLine = "Browser not open"
+			}
+		}
+		list := strings.Join(names, ", ")
+		var text string
+		if k.kind == "not_listening" {
+			text = fmt.Sprintf("No synced browser open on %s (port %d). Open Mixtape Desktop on those machines → This machine → Open synced browser.", list, k.port)
+		} else {
+			text = fmt.Sprintf("Ready to receive on %s. Open Mixtape Desktop on those machines → This machine → Open synced browser.", list)
+		}
+		sharedHints = append(sharedHints, webviews.CookieHint{
+			Text:    text,
+			Command: "mxtp cookies launch",
 		})
 	}
 
@@ -496,14 +630,65 @@ func (s *Server) handleCookiesPage(w http.ResponseWriter, r *http.Request) {
 		Page: page,
 		Show: show,
 		V: webviews.CookiesView{
-			Machines:   machRows,
-			Blocklist:  idx.Policy.EffectiveMode() == cookies.ModeBlocklist,
-			HubHost:    hubHost,
-			Q:          q,
-			Rows:       rows,
-			Discovered: discovered,
+			Machines:       machRows,
+			SharedHints:    sharedHints,
+			Blocklist:      idx.Policy.EffectiveMode() == cookies.ModeBlocklist,
+			HubHost:        hubHost,
+			Q:              q,
+			SourcesWaiting: sourcesWaiting,
+			Rows:           rows,
+			Discovered:     discovered,
 		},
 	})
+}
+
+func cookieSinkLine(sink *cookies.SinkStatus) string {
+	if sink == nil {
+		return ""
+	}
+	if !sink.Open {
+		return "Browser not open"
+	}
+	if sink.InjectedAt != nil && *sink.InjectedAt > 0 {
+		return fmt.Sprintf("Injected %s · %s", formatRelTime(uint64(*sink.InjectedAt)), sink.Browser.Name())
+	}
+	return "Waiting to inject · " + sink.Browser.Name()
+}
+
+func cookieSourceHint(src cookies.SourceStatus) *webviews.CookieHint {
+	if src.KeyringIssue != nil && src.Undecryptable > 0 {
+		var text, cmd string
+		switch *src.KeyringIssue {
+		case cookies.KeyringToolMissing:
+			text = fmt.Sprintf("Can't decrypt %d cookies: install libsecret (secret-tool) or kwallet-query on this machine.", src.Undecryptable)
+			cmd = "mxtp cookies doctor"
+		case cookies.KeyringUnavailable:
+			text = fmt.Sprintf("Can't decrypt %d cookies: unlock the login keyring and open the browser once.", src.Undecryptable)
+			cmd = "mxtp cookies sync"
+		case cookies.KeyringKeychainDenied:
+			text = fmt.Sprintf("macOS Keychain access is needed to decrypt %d cookies: unlock Keychain and choose Allow.", src.Undecryptable)
+			cmd = "mxtp cookies doctor"
+		default:
+			text = fmt.Sprintf("%d cookies couldn't be decrypted on this machine.", src.Undecryptable)
+			cmd = "mxtp cookies doctor"
+		}
+		return &webviews.CookieHint{Text: text, Command: cmd, Warn: true}
+	}
+	if src.NoBrowsers {
+		return &webviews.CookieHint{
+			Text:    "No supported browser cookie store was found on this machine.",
+			Command: "mxtp cookies doctor",
+			Warn:    true,
+		}
+	}
+	if src.Undecryptable > 0 {
+		return &webviews.CookieHint{
+			Text:    fmt.Sprintf("%d cookies couldn't be decrypted on this machine.", src.Undecryptable),
+			Command: "mxtp cookies doctor",
+			Warn:    true,
+		}
+	}
+	return nil
 }
 
 func buildDiscoveredCookieRows(idx cookies.CookieIndex, hubHost string, clients []hubapi.Client, q string) []webviews.DiscoveredDomainRow {
@@ -1028,6 +1213,100 @@ func isClientMessageFault(text string) bool {
 	return true
 }
 
+const faultHeadlineFits = 64
+
+func capitalizeFirstRune(s string) string {
+	r, size := utf8.DecodeRuneInString(s)
+	if r == utf8.RuneError && size == 0 {
+		return ""
+	}
+	return string(unicode.ToUpper(r)) + s[size:]
+}
+
+func homeAsTilde(text string) string {
+	var out strings.Builder
+	out.Grow(len(text))
+	rest := text
+	for {
+		bestIdx := -1
+		bestLen := 0
+		for _, prefix := range []string{"/home/", "/Users/"} {
+			if idx := strings.Index(rest, prefix); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+				bestIdx = idx
+				bestLen = len(prefix)
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		after := rest[bestIdx+bestLen:]
+		slash := strings.IndexByte(after, '/')
+		if slash > 0 && !strings.ContainsFunc(after[:slash], unicode.IsSpace) {
+			out.WriteString(rest[:bestIdx])
+			out.WriteByte('~')
+			rest = after[slash:]
+		} else {
+			out.WriteString(rest[:bestIdx+bestLen])
+			rest = after
+		}
+	}
+	out.WriteString(rest)
+	return out.String()
+}
+
+func faultHeadline(kind catalog.ProblemKind, text string) (string, bool) {
+	switch k := kind.(type) {
+	case catalog.ProblemBuildRefused:
+		return "Didn't take the hub's mxtp build", false
+	case catalog.ProblemBuildRolledBack:
+		return "New mxtp build failed here", false
+	case catalog.ProblemHubUnreachable:
+		return fmt.Sprintf("Can't reach the hub (%s)", k.Cause.Label()), false
+	case catalog.ProblemAuthRevoked,
+		catalog.ProblemClockUntrusted,
+		catalog.ProblemDelegationRefused,
+		catalog.ProblemHookSkipped,
+		catalog.ProblemNotesToBringIn,
+		catalog.ProblemOther,
+		catalog.ProblemSkillShadowed,
+		catalog.ProblemSkillSkipped,
+		catalog.ProblemWriteFailed,
+		nil:
+	}
+	short := homeAsTilde(text)
+	whole := utf8.RuneCountInString(short) <= faultHeadlineFits
+	first := short
+	if !whole {
+		best := -1
+		for _, sep := range []string{", so ", "; ", ": ", " ("} {
+			if at := strings.Index(short, sep); at >= 12 && (best < 0 || at < best) {
+				best = at
+			}
+		}
+		if best >= 0 {
+			first = short[:best]
+		}
+	}
+	return capitalizeFirstRune(first), whole
+}
+
+func faultDetail(text string) string {
+	out := capitalizeFirstRune(text)
+	if out != "" && !strings.HasSuffix(out, ".") && !strings.HasSuffix(out, "!") && !strings.HasSuffix(out, "?") {
+		out += "."
+	}
+	return out
+}
+
+func clientFaultNote(text string, kind catalog.ProblemKind) webviews.ClientNote {
+	headline, whole := faultHeadline(kind, text)
+	return webviews.ClientNote{
+		Headline:   headline,
+		DetailText: faultDetail(text),
+		Whole:      whole,
+	}
+}
+
 func clientFaultNotes(rep *catalog.Report) []webviews.ClientNote {
 	if rep == nil {
 		return nil
@@ -1042,11 +1321,7 @@ func clientFaultNotes(rep *catalog.Report) []webviews.ClientNote {
 			if !isFault {
 				continue
 			}
-			out = append(out, webviews.ClientNote{
-				Headline:   item.Text,
-				DetailText: item.Text,
-				Whole:      true,
-			})
+			out = append(out, clientFaultNote(item.Text, item.Kind))
 		}
 		return out
 	}
@@ -1054,11 +1329,7 @@ func clientFaultNotes(rep *catalog.Report) []webviews.ClientNote {
 		if !isClientMessageFault(text) {
 			continue
 		}
-		out = append(out, webviews.ClientNote{
-			Headline:   text,
-			DetailText: text,
-			Whole:      true,
-		})
+		out = append(out, clientFaultNote(text, nil))
 	}
 	return out
 }
