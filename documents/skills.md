@@ -21,7 +21,7 @@ something Mixtape now holds (see "Bringing things in").
 ```toml
 [global.pdf-tools]
 off = ["codex", "pi"]          # agent ids: claude-code, codex, open-code, pi, antigravity, amp, muse, grok,
-                               # cursor, gemini, copilot, kiro
+                               # cursor, copilot, kiro
 only-projects = ["mixtape"]      # used in these projects only, not in the home folders
 
 [project.mixtape.release-notes] # a skill in mixtape's own .agents/skills

@@ -8,12 +8,6 @@ type listedSwitchSpec struct {
 	anyCase bool
 }
 
-var listedGemini = listedSwitchSpec{
-	path:    []string{"skills", "disabled"},
-	record:  "mixtape:skills",
-	anyCase: true,
-}
-
 var listedCopilot = listedSwitchSpec{
 	path:    []string{"disabledSkills"},
 	record:  "mixtape:disabledSkills",

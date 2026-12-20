@@ -346,9 +346,8 @@ func TestSwitchesErrorsAndListedGolden(t *testing.T) {
 		}
 	}
 
-	// Gemini CLI and Copilot CLI listed golden fixtures.
+	// Copilot CLI listed golden fixture.
 	listedCases := []switchCase{
-		{HarnessGemini, "switches/gemini/settings.before.json", "switches/gemini/settings.after.json"},
 		{HarnessCopilot, "switches/copilot/settings.before.json", "switches/copilot/settings.after.json"},
 	}
 	listedOff := []string{"deploy", "pdf-tools", "release-notes"}
@@ -373,17 +372,11 @@ func TestSwitchesErrorsAndListedGolden(t *testing.T) {
 	}
 
 	// Listed comments/style + create/remove + unit cases.
-	gmGot := string(requireWrite(t, mustSwitch(t, HarnessGemini, ReachHome, readFixtureBytes(t, "switches/gemini/settings.before.json"), switchSkills(listedOff...))))
-	if !strings.Contains(gmGot, `"deploy", // runs against production; switched off by hand`) ||
-		!strings.Contains(gmGot, "// read AGENTS.md as well") ||
-		!strings.Contains(gmGot, `"mixtape:skills": ["pdf-tools", "release-notes"]`) {
-		t.Fatalf("gemini listed style:\n%s", gmGot)
-	}
 	cpGot := string(requireWrite(t, mustSwitch(t, HarnessCopilot, ReachHome, readFixtureBytes(t, "switches/copilot/settings.before.json"), switchSkills(listedOff...))))
 	if !strings.Contains(cpGot, `"mixtape:disabledSkills": ["pdf-tools", "release-notes"],`) || !strings.Contains(cpGot, "\"release-notes\",\n") {
 		t.Fatalf("copilot listed style:\n%s", cpGot)
 	}
-	for _, kind := range []Kind{HarnessGemini, HarnessCopilot} {
+	for _, kind := range []Kind{HarnessCopilot} {
 		made := requireWrite(t, mustSwitch(t, kind, ReachHome, nil, switchSkills("pdf-tools")))
 		if _, err := JSONCToValue(string(made)); err != nil {
 			t.Fatalf("%v invalid jsonc: %v", kind, err)
@@ -443,18 +436,8 @@ func TestSwitchesUnitHelpers(t *testing.T) {
 	}
 
 	// Listed unit checks.
-	gmNew := requireWrite(t, mustSwitch(t, HarnessGemini, ReachHome, nil, switchByName("pdf")))
-	if string(gmNew) != "{\n  \"skills\": {\n    \"disabled\": [\n      \"pdf\"\n    ]\n  },\n  \"mixtape:skills\": [\"pdf\"]\n}\n" {
-		t.Fatalf("gemini new:\n%s", string(gmNew))
-	}
-	if mustSwitch(t, HarnessGemini, ReachHome, gmNew, nil).Kind != ChangeRemove {
-		t.Fatalf("gemini remove failed")
-	}
 	if mustSwitch(t, HarnessCopilot, ReachHome, []byte("{\n  \"disabledSkills\": [\"PDF\"]\n}\n"), switchByName("pdf")).Kind != ChangeUnchanged {
 		t.Fatalf("copilot case-insensitive owner")
-	}
-	if mustSwitch(t, HarnessGemini, ReachHome, []byte("{\n  \"skills\": {\"disabled\": [\"PDF\"]}\n}\n"), switchByName("pdf")).Kind != ChangeUnchanged {
-		t.Fatalf("gemini case-insensitive owner")
 	}
 	if _, err := RenderSwitches(HarnessCopilot, ReachHome, []byte(`{"disabledSkills": "pdf"}`), switchByName("x")); err == nil {
 		t.Fatalf("expected error for non-array disabledSkills")

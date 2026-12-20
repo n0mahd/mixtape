@@ -159,7 +159,7 @@ func (s *Server) buildSkillPlace(page webviews.Page, sk catalog.Skill, cat *cata
 			continue
 		}
 		locked := ""
-		if sk.Home.Kind == catalog.SkillHomeProject && (k == kernel.HarnessCodex || k == kernel.HarnessAntigravity || k == kernel.HarnessAmp || k == kernel.HarnessCursor || k == kernel.HarnessGemini || k == kernel.HarnessCopilot || k == kernel.HarnessKiro) {
+		if sk.Home.Kind == catalog.SkillHomeProject && (k == kernel.HarnessCodex || k == kernel.HarnessAntigravity || k == kernel.HarnessAmp || k == kernel.HarnessCursor || k == kernel.HarnessCopilot || k == kernel.HarnessKiro) {
 			locked = fmt.Sprintf("%s reads .agents/skills/ directly in a project repo, so Mixtape can't turn this skill off for it here.", webviews.ShortHarnessName(k))
 		}
 		on := locked != "" || !hasRule || rule.Wants(k)

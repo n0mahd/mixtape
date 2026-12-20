@@ -164,7 +164,7 @@ Turns a skill on or off for one agent (or every agent) in `mixtape/placements.to
 | `name` | `string` | Yes | Skill slug. |
 | `on` | `boolean` | Yes | `true` turns it on, `false` turns it off. |
 | `scope` | `string` | No | `"private"` (default), `"public"`, or a registered project name. |
-| `agent` | `string` | No | Agent ID (e.g. `"claude-code"`, `"codex"`, `"opencode"`, `"pi"`, `"antigravity"`, `"cursor"`, `"gemini-cli"`). Omit for every agent. |
+| `agent` | `string` | No | Agent ID (e.g. `"claude-code"`, `"codex"`, `"open-code"`, `"pi"`, `"antigravity"`, `"cursor"`, `"copilot"`). Omit for every agent. |
 
 ### `set_skill_placement`
 
@@ -248,7 +248,7 @@ Stages a new Global hook or a proposed edit to an existing Global hook in `<stat
 | `description` | `string` | No | One-line description of what the hook does. |
 | `matcher` | `string` | No | Tool matcher (only valid for `"pre-tool-use"` and `"post-tool-use"`). |
 | `timeout` | `integer` | No | Timeout in seconds (`1`–`3600`). |
-| `harnesses` | `string[]` | No | Allowlisted hook harness IDs (e.g. `["claude-code", "codex", "gemini-cli", "antigravity"]`); omit for all supporting harnesses. |
+| `harnesses` | `string[]` | No | Allowlisted hook harness IDs (e.g. `["claude-code", "codex", "antigravity", "copilot"]`); omit for all supporting harnesses. |
 | `machines` | `string[]` | No | Restrict to named machines; omit for every machine. |
 | `files` | `array` | No | Up to 20 carried helper files (`{ "path": "helper.py", "content": "...", "executable": false }`), plain relative paths, UTF-8 text, `<= 64 KiB` each, no secrets. |
 

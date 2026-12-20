@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -265,5 +266,127 @@ func TestLockFileHashesMatchCLIAndGit(t *testing.T) {
 	}
 	if err := WriteGlobalLock(linkLock, `{"version":3,"skills":{}}`); err == nil {
 		t.Fatalf("expected WriteGlobalLock to refuse symlink target")
+	}
+}
+
+func TestLegacyRetiredGeminiTOMLCompat(t *testing.T) {
+	// 1. Legacy hook.toml listing "gemini" alongside active harnesses loads cleanly.
+	hk, err := ParseHookManifest(`
+description = "Guard rm"
+event = "pre-tool-use"
+run = "run.sh"
+harnesses = ["claude-code", "gemini", "antigravity"]
+`)
+	if err != nil {
+		t.Fatalf("ParseHookManifest with retired gemini: %v", err)
+	}
+	wantHookHarnesses := []kernel.HarnessKind{kernel.HarnessClaudeCode, kernel.HarnessAntigravity}
+	if !slices.Equal(hk.Harnesses, wantHookHarnesses) || !hk.Enabled {
+		t.Fatalf("hook manifest = (%v, enabled=%v), want (%v, true)", hk.Harnesses, hk.Enabled, wantHookHarnesses)
+	}
+
+	// Hook restricted exclusively to retired "gemini" loads cleanly and disables itself
+	// instead of silently widening to every active harness.
+	hkOnlyGem, err := ParseHookManifest(`
+description = "Old Gemini only hook"
+event = "pre-tool-use"
+run = "run.sh"
+harnesses = ["gemini"]
+`)
+	if err != nil {
+		t.Fatalf("ParseHookManifest gemini-only: %v", err)
+	}
+	if hkOnlyGem.Enabled || len(hkOnlyGem.Harnesses) != 0 {
+		t.Fatalf("gemini-only hook = (harnesses=%v, enabled=%v), want ([], false)", hkOnlyGem.Harnesses, hkOnlyGem.Enabled)
+	}
+
+	// Truly unknown harness in hook.toml must still fail.
+	if _, badErr := ParseHookManifest(`
+description = "Bad harness"
+event = "pre-tool-use"
+run = "run.sh"
+harnesses = ["claude-code", "vim"]
+`); badErr == nil {
+		t.Fatal("ParseHookManifest accepted unknown harness vim")
+	}
+
+	// 2. Legacy mcp.toml listing "gemini" in harnesses array, only, and except loads cleanly.
+	mcpList := ParseMCP(`
+[servers.list-srv]
+command = "my-mcp"
+harnesses = ["claude-code", "gemini", "antigravity"]
+
+[servers.only-srv]
+command = "my-mcp"
+harnesses = { only = ["gemini", "antigravity"] }
+
+[servers.except-srv]
+command = "my-mcp"
+harnesses = { except = ["gemini", "codex"] }
+
+[servers.gemini-only]
+command = "my-mcp"
+harnesses = ["gemini"]
+`)
+	if len(mcpList.Unparsed) != 0 {
+		t.Fatalf("ParseMCP with retired gemini had unparsed errors: %+v", mcpList.Unparsed)
+	}
+	if len(mcpList.Servers) != 4 {
+		t.Fatalf("ParseMCP servers = %d, want 4", len(mcpList.Servers))
+	}
+	byName := make(map[string]catalog.LocalServer, len(mcpList.Servers))
+	for _, s := range mcpList.Servers {
+		byName[s.Name.String()] = s
+	}
+	if !byName["list-srv"].Wants(kernel.HarnessClaudeCode) || !byName["list-srv"].Wants(kernel.HarnessAntigravity) || byName["list-srv"].Wants(kernel.HarnessCodex) {
+		t.Fatalf("list-srv filter mismatch: %+v", byName["list-srv"].Harnesses)
+	}
+	if !byName["only-srv"].Wants(kernel.HarnessAntigravity) || byName["only-srv"].Wants(kernel.HarnessClaudeCode) {
+		t.Fatalf("only-srv filter mismatch: %+v", byName["only-srv"].Harnesses)
+	}
+	if !byName["except-srv"].Wants(kernel.HarnessAntigravity) || byName["except-srv"].Wants(kernel.HarnessCodex) {
+		t.Fatalf("except-srv filter mismatch: %+v", byName["except-srv"].Harnesses)
+	}
+	if byName["gemini-only"].Wants(kernel.HarnessClaudeCode) || byName["gemini-only"].Wants(kernel.HarnessAntigravity) {
+		t.Fatalf("gemini-only filter should not match active harnesses: %+v", byName["gemini-only"].Harnesses)
+	}
+
+	// Truly unknown harness in mcp.toml must still be recorded as unparsed.
+	badMCP := ParseMCP(`
+[servers.bad]
+command = "my-mcp"
+harnesses = ["claude-code", "vim"]
+`)
+	if len(badMCP.Unparsed) != 1 {
+		t.Fatalf("expected 1 unparsed error for unknown harness vim, got %+v", badMCP.Unparsed)
+	}
+
+	// 3. Legacy placements.toml with retired "gemini" loads cleanly while rejecting unknown "vim".
+	pl, err := ParsePlacements(`
+[global.pdf-tools]
+off = ["gemini", "copilot"]
+
+[instructions]
+global-off = ["gemini", "codex"]
+
+[instructions.project.shop."CLAUDE.md"]
+off = ["gemini"]
+bridge = ["codex", "gemini"]
+`)
+	if err != nil {
+		t.Fatalf("ParsePlacements with retired gemini: %v", err)
+	}
+	if !slices.Equal(pl.Global[kernel.Slug("pdf-tools")].Off, []kernel.HarnessKind{kernel.HarnessCopilot}) {
+		t.Fatalf("pdf-tools off = %v, want [copilot]", pl.Global[kernel.Slug("pdf-tools")].Off)
+	}
+	if !slices.Equal(pl.Instructions.GlobalOff, []kernel.HarnessKind{kernel.HarnessCodex}) {
+		t.Fatalf("instructions global-off = %v, want [codex]", pl.Instructions.GlobalOff)
+	}
+	rule := pl.Instructions.Project["shop"]["CLAUDE.md"]
+	if len(rule.Off) != 0 || !slices.Equal(rule.Bridge, []kernel.HarnessKind{kernel.HarnessCodex}) {
+		t.Fatalf("project rule = %+v, want off=[] bridge=[codex]", rule)
+	}
+	if _, badPlErr := ParsePlacements("[global.pdf-tools]\noff = [\"vim\"]\n"); badPlErr == nil {
+		t.Fatal("ParsePlacements accepted unknown harness vim")
 	}
 }

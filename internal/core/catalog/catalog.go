@@ -10,7 +10,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/scan"
 )
 
-// Harness is an alias for kernel.HarnessKind representing all 15 supported harnesses.
+// Harness is an alias for kernel.HarnessKind representing all 14 supported harnesses.
 type Harness = kernel.HarnessKind
 
 // InstructionFile is an instruction file (AGENTS.md, CLAUDE.md) for global or project scope.

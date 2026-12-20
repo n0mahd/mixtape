@@ -369,8 +369,6 @@ func ShortHarnessName(kind kernel.HarnessKind) string {
 		return "Grok"
 	case kernel.HarnessCursor:
 		return "Cursor"
-	case kernel.HarnessGemini:
-		return "Gemini"
 	case kernel.HarnessCopilot:
 		return "Copilot"
 	case kernel.HarnessKiro:

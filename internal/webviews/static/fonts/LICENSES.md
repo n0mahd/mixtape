@@ -42,7 +42,7 @@ and `apps/marketing/public/harnesses/`); the T3 Code mark is from the same repo
 in the Agent Client Protocol registry (`https://cdn.agentclientprotocol.com/registry/v1/latest/`
 `pi-acp.svg`, `antigravity-acp.svg`, `amp-acp.svg`, `muse-code.svg` and `grok-build.svg`). The Herdr ram is
 `assets/logo.svg` from `github.com/herdrdev/herdr`, without its background tile. The
-Cursor, Gemini CLI and Copilot CLI paths are from Simple Icons 16.38.1 (CC0: `cursor.svg`,
-`googlegemini.svg`, `githubcopilot.svg`); Kiro's is from Lobe Icons
+Cursor and Copilot CLI paths are from Simple Icons 16.38.1 (CC0: `cursor.svg`,
+`githubcopilot.svg`); Kiro's is from Lobe Icons
 (`@lobehub/icons-static-svg` 1.106.0, MIT, `kiro.svg`). The sparkles mark is lucide's (ISC). The marks
 themselves belong to their owners and identify each agent; they imply no endorsement.

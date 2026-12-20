@@ -159,11 +159,17 @@ func ParseHookManifest(text string) (catalog.HookManifest, error) {
 				if !okS {
 					return catalog.HookManifest{}, errors.New("`harnesses` entries must be strings")
 				}
+				if kernel.IsRetiredHarness(s) {
+					continue
+				}
 				hk, hkErr := kernel.ParseHarnessKind(s)
 				if hkErr != nil {
 					return catalog.HookManifest{}, hkErr
 				}
 				hs = append(hs, hk)
+			}
+			if len(arr) > 0 && len(hs) == 0 {
+				out.Enabled = false
 			}
 			out.Harnesses = hs
 		case "replaces":

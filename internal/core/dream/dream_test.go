@@ -324,7 +324,6 @@ func TestAgentWireNamesMatchSpec(t *testing.T) {
 		{AgentCodex, "codex", "Codex", kernel.HarnessCodex},
 		{AgentOpenCode, "opencode", "OpenCode", kernel.HarnessOpenCode},
 		{AgentAntigravity, "antigravity", "Antigravity", kernel.HarnessAntigravity},
-		{AgentGemini, "gemini", "Gemini CLI", kernel.HarnessGemini},
 		{AgentPi, "pi", "Pi", kernel.HarnessPi},
 	}
 	all := AllAgents()
@@ -350,7 +349,7 @@ func TestAgentWireNamesMatchSpec(t *testing.T) {
 			t.Errorf("unmarshal %s = %v %v", b, back, err)
 		}
 	}
-	for _, bad := range []string{"open-code", "agy", "bash"} {
+	for _, bad := range []string{"open-code", "agy", "gemini", "bash"} {
 		if _, ok := ParseAgent(bad); ok {
 			t.Errorf("ParseAgent(%q) should fail", bad)
 		}

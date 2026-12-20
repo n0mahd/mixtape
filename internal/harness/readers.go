@@ -213,19 +213,6 @@ var allReaders = []Readers{
 		},
 	},
 	{
-		Kind: HarnessGemini,
-		Project: &ProjectRules{
-			Files:     []ProjectFile{pf("GEMINI.md")},
-			Selection: SelectionAll,
-		},
-		Home: &HomeRules{
-			Files:     []string{".gemini/GEMINI.md"},
-			Selection: SelectionAll,
-			Shared:    ".gemini/GEMINI.md",
-			Join:      JoinLink,
-		},
-	},
-	{
 		Kind: HarnessCopilot,
 		Project: &ProjectRules{
 			Files: []ProjectFile{

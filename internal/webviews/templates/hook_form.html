@@ -16,7 +16,7 @@
         <label class="field" for="hook-import-snippet">JSON or shell command
           <textarea id="hook-import-snippet" class="script-text" name="snippet" rows="6" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder='{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"python3 ~/.claude/hooks/guard.py"}]}]}}' aria-describedby="hook-import-hint">{{.F.Import.Snippet}}</textarea>
         </label>
-        <span id="hook-import-hint" class="field-hint">Claude Code, Codex, Gemini CLI, Antigravity JSON, or a shell command.</span>
+        <span id="hook-import-hint" class="field-hint">Claude Code, Codex, Antigravity JSON, or a shell command.</span>
         <div class="editor-actions form-actions">
           <button class="button-plain" type="submit">Parse &amp; fill form</button>
         </div>

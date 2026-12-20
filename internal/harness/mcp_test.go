@@ -594,7 +594,7 @@ func TestMCPClaudeDesktopAndOutsideUnitSuites(t *testing.T) {
 		}
 	}
 
-	// Outside servers tests (claude.json, key-like env name, codex, opencode, pi, amp, t3, claude desktop, cursor, gemini, shell-wrapped).
+	// Outside servers tests (claude.json, key-like env name, codex, opencode, pi, amp, t3, claude desktop, cursor, shell-wrapped).
 	fake := "ghp_000000000000000000000000000000000000"
 	claudeTxt := fmt.Sprintf(`{"numStartups": 1, "mcpServers": {
   "browser": {"type": "stdio", "command": "npx", "args": ["@playwright/mcp"], "env": {"LEVEL": "info"}},
@@ -674,15 +674,15 @@ func TestMCPClaudeDesktopAndOutsideUnitSuites(t *testing.T) {
 		t.Fatalf("outside claude desktop: %+v", gotCD)
 	}
 
-	// Cursor, Gemini, remote URLs.
+	// Cursor, remote URLs.
 	cursorTxt := fmt.Sprintf(`{"mcpServers":{"docs-remote":{"type":"http","url":"https://mcp.example.com/mcp"},"events":{"type":"sse","url":"https://events.example.com/sse"},"secret-remote":{"url":"https://api.example.com/mcp?api_key=%s","headers":{"X-Api-Key":"%s"}}}}`, fake, fake)
 	gotCur := OutsideServers(HarnessCursor, ".cursor/mcp.json", []byte(cursorTxt))
 	if len(gotCur) != 3 || gotCur[0].Transport != TransportHTTP || gotCur[0].KeyHeld || gotCur[1].Transport != TransportSSE || !gotCur[2].KeyHeld || gotCur[2].URL != "https://api.example.com/mcp" || !slices.Equal(gotCur[2].SecretKeys, []string{"X-Api-Key"}) || strings.Contains(fmt.Sprintf("%+v", gotCur), fake) {
 		t.Fatalf("outside cursor: %+v", gotCur)
 	}
-	gotGem := OutsideServers(HarnessGemini, ".gemini/settings.json", []byte(`{"mcpServers":{"gdocs":{"httpUrl":"https://gdocs.example.com/mcp"}}}`))
-	if len(gotGem) != 1 || !gotGem[0].Remote || gotGem[0].KeyHeld || gotGem[0].URL != "https://gdocs.example.com/mcp" {
-		t.Fatalf("outside gemini: %+v", gotGem)
+	gotAgHTTP := OutsideServers(HarnessAntigravity, ".gemini/config/mcp_config.json", []byte(`{"mcpServers":{"gdocs":{"httpUrl":"https://gdocs.example.com/mcp"}}}`))
+	if len(gotAgHTTP) != 1 || !gotAgHTTP[0].Remote || gotAgHTTP[0].KeyHeld || gotAgHTTP[0].URL != "https://gdocs.example.com/mcp" {
+		t.Fatalf("outside antigravity httpUrl: %+v", gotAgHTTP)
 	}
 
 	// Shell-wrapped & multiword secrets.

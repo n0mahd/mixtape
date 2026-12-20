@@ -68,8 +68,8 @@ func TestTreeHashAndCommitID(t *testing.T) {
 
 func TestHarnessKindRoundTripAndHosts(t *testing.T) {
 	all := AllHarnesses()
-	if len(all) != 15 {
-		t.Fatalf("len(AllHarnesses) = %d, want 15", len(all))
+	if len(all) != 14 {
+		t.Fatalf("len(AllHarnesses) = %d, want 14", len(all))
 	}
 	for _, h := range all {
 		parsed, err := ParseHarnessKind(h.ID())
@@ -92,9 +92,20 @@ func TestHarnessKindRoundTripAndHosts(t *testing.T) {
 	if _, err := ParseHarnessKind("vim"); err == nil {
 		t.Fatal("ParseHarnessKind(vim) expected error")
 	}
+	for _, retired := range []string{"gemini", "gemini-cli"} {
+		if _, err := ParseHarnessKind(retired); err == nil {
+			t.Fatalf("ParseHarnessKind(%q) expected error", retired)
+		}
+		if !IsRetiredHarness(retired) {
+			t.Fatalf("IsRetiredHarness(%q) = false, want true", retired)
+		}
+	}
+	if IsRetiredHarness("vim") || IsRetiredHarness("antigravity") {
+		t.Fatal("IsRetiredHarness matched active/unknown harness")
+	}
 	agents := AgentHarnesses()
-	if len(agents) != 12 {
-		t.Fatalf("len(AgentHarnesses) = %d, want 12", len(agents))
+	if len(agents) != 11 {
+		t.Fatalf("len(AgentHarnesses) = %d, want 11", len(agents))
 	}
 	for _, host := range []HarnessKind{HarnessT3, HarnessHerdr, HarnessClaudeDesktop} {
 		if !host.IsHost() {

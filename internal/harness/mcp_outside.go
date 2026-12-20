@@ -24,7 +24,6 @@ var OutsideFiles = []OutsideFile{
 	{HarnessPi, ".pi/agent/mcp.json"},
 	{HarnessAntigravity, ".gemini/config/mcp_config.json"},
 	{HarnessCursor, ".cursor/mcp.json"},
-	{HarnessGemini, ".gemini/settings.json"},
 	{HarnessCopilot, ".copilot/mcp-config.json"},
 	{HarnessAmp, ".config/amp/settings.json"},
 	{HarnessMuse, ".config/muse/settings.json"},
@@ -314,7 +313,7 @@ func OutsideServersKnown(kind Kind, file string, data []byte, known Known) []Fou
 			return nil
 		}
 		return outsideFromJSONMap(m, nil)
-	case HarnessClaudeCode, HarnessPi, HarnessAntigravity, HarnessMuse, HarnessCursor, HarnessGemini, HarnessCopilot, HarnessKiro, HarnessHerdr:
+	case HarnessClaudeCode, HarnessPi, HarnessAntigravity, HarnessMuse, HarnessCursor, HarnessCopilot, HarnessKiro, HarnessHerdr:
 		doc := parseJSONObjectOpt(data)
 		if doc == nil {
 			return nil

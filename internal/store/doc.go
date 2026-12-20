@@ -186,8 +186,6 @@ func harnessKindToKernel(k harness.Kind) kernel.HarnessKind {
 		return kernel.HarnessGrok
 	case harness.HarnessCursor:
 		return kernel.HarnessCursor
-	case harness.HarnessGemini:
-		return kernel.HarnessGemini
 	case harness.HarnessCopilot:
 		return kernel.HarnessCopilot
 	case harness.HarnessKiro:
@@ -223,8 +221,6 @@ func kernelKindToHarness(k kernel.HarnessKind) harness.Kind {
 		return harness.HarnessGrok
 	case kernel.HarnessCursor:
 		return harness.HarnessCursor
-	case kernel.HarnessGemini:
-		return harness.HarnessGemini
 	case kernel.HarnessCopilot:
 		return harness.HarnessCopilot
 	case kernel.HarnessKiro:

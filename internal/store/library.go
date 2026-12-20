@@ -1035,6 +1035,9 @@ func parseHarnessList(v tomlValue, field string) ([]kernel.HarnessKind, error) {
 		if !okS {
 			return nil, &LibraryError{Kind: LibraryErrInvalid, Detail: fmt.Sprintf("%s entries must be strings", field)}
 		}
+		if kernel.IsRetiredHarness(s) {
+			continue
+		}
 		hk, err := kernel.ParseHarnessKind(s)
 		if err != nil {
 			return nil, &LibraryError{Kind: LibraryErrInvalid, Detail: err.Error()}

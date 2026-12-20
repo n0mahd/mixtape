@@ -28,20 +28,20 @@ event = "pre-tool-use"
 description = "Refuse git push --force"
 matcher = "Bash"
 timeout = 10
-harnesses = ["claude-code", "codex", "gemini-cli"]  # optional; omit for all supporting harnesses
+harnesses = ["claude-code", "codex", "antigravity"]  # optional; omit for all supporting harnesses
 machines = ["laptop", "desktop"]                    # optional; restrict to named machines
 enabled = false                                     # optional; defaults to true when omitted (pauses hook without deleting it)
 ```
 
 ### Supported events
 
-| Mixtape event | Tool matcher allowed? | Claude Code / Codex / Muse / Grok Build / Copilot CLI | Antigravity | Gemini CLI |
-|---|---|---|---|---|
-| `session-start` | No | `SessionStart` | `SessionStart` | `SessionStart` |
-| `user-prompt` | No | `UserPromptSubmit` | `PreInvocation` | `BeforeAgent` |
-| `pre-tool-use` | Yes | `PreToolUse` | `PreToolUse` | `BeforeTool` |
-| `post-tool-use` | Yes | `PostToolUse` | `PostToolUse` | `AfterTool` |
-| `stop` | No | `Stop` | `Stop` | `AfterAgent` |
+| Mixtape event | Tool matcher allowed? | Claude Code / Codex / Muse / Grok Build / Copilot CLI | Antigravity |
+|---|---|---|---|
+| `session-start` | No | `SessionStart` | `SessionStart` |
+| `user-prompt` | No | `UserPromptSubmit` | `PreInvocation` |
+| `pre-tool-use` | Yes | `PreToolUse` | `PreToolUse` |
+| `post-tool-use` | Yes | `PostToolUse` | `PostToolUse` |
+| `stop` | No | `Stop` | `Stop` |
 
 OpenCode, Pi, and Amp use TypeScript/JavaScript plugins rather than JSON hook entries, and Cursor and Kiro hooks are not yet written by Mixtape. See [Supported Agents & File Paths](/harnesses/#hook-formats) for details and tool-name mapping notes.
 
@@ -50,7 +50,7 @@ OpenCode, Pi, and Amp use TypeScript/JavaScript plugins rather than JSON hook en
 
 ## Editing and pausing hooks
 
-- **In the hub UI:** open **Hooks** to create, edit, import, pause/enable, or delete hooks. On **New hook** (`/hooks/new`), expand **Import from JSON or command** to paste a hook snippet from Claude Code, Codex, Gemini CLI, Copilot CLI, Antigravity (including top-level event keys such as `pre_run_command`), or a raw shell command / `#!` script — Mixtape parses it, runs its secret detector and content scanner, fills every form field for review (with a 1-click **Load into form** picker when a paste contains multiple hooks), and commits only when you click **Create**. Every hook row has an **On / Off** toggle switch to pause a hook without deleting it: pausing sets `enabled = false` in `hook.toml` (omitted when enabled), shows a **Paused** badge on the row, and causes `mxtp` to remove the hook from each harness's config while leaving the hook folder and script intact in git. Every save validates the manifest, checks the carried script for secrets, ensures the script has a shebang (`#!`) and stays under 64 KiB, sets executable permissions (`0755`), and commits in one git commit.
+- **In the hub UI:** open **Hooks** to create, edit, import, pause/enable, or delete hooks. On **New hook** (`/hooks/new`), expand **Import from JSON or command** to paste a hook snippet from Claude Code, Codex, Copilot CLI, Antigravity (including top-level event keys such as `pre_run_command`), or a raw shell command / `#!` script — Mixtape parses it, runs its secret detector and content scanner, fills every form field for review (with a 1-click **Load into form** picker when a paste contains multiple hooks), and commits only when you click **Create**. Every hook row has an **On / Off** toggle switch to pause a hook without deleting it: pausing sets `enabled = false` in `hook.toml` (omitted when enabled), shows a **Paused** badge on the row, and causes `mxtp` to remove the hook from each harness's config while leaving the hook folder and script intact in git. Every save validates the manifest, checks the carried script for secrets, ensures the script has a shebang (`#!`) and stays under 64 KiB, sets executable permissions (`0755`), and commits in one git commit.
 - **Through the built-in MCP server:** agents can call `list_hooks` and `read_hook` (both include `enabled`), can stage a new Global hook or a proposed edit to an existing Global hook via `propose_hook`, and when calling `bring_in` on hub-local outside hooks (`hook:*`) or hook script repairs (`hook-script:*`), Mixtape stages them as non-executable hook proposals for owner passkey review rather than committing live executable hooks directly.
 
 ## Staged hook proposals (`propose_hook`)

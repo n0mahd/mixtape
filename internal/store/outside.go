@@ -513,10 +513,6 @@ func (h OutsideHook) HardBlocked() string {
 		if _, supported := harness.CodexEvent(hev); !supported {
 			return fmt.Sprintf("Codex does not support managed %s hooks", *h.MixtapeEvent)
 		}
-	case harness.HarnessGemini:
-		if _, supported := harness.GeminiEvent(hev); !supported {
-			return fmt.Sprintf("Gemini does not support managed %s hooks", *h.MixtapeEvent)
-		}
 	case harness.HarnessCopilot:
 		if _, supported := harness.CopilotEvent(hev); !supported {
 			return fmt.Sprintf("Copilot does not support managed %s hooks", *h.MixtapeEvent)

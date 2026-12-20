@@ -416,20 +416,17 @@ const (
 	AgentOpenCode Agent = "opencode"
 	// AgentAntigravity runs via Antigravity CLI.
 	AgentAntigravity Agent = "antigravity"
-	// AgentGemini runs via Gemini CLI.
-	AgentGemini Agent = "gemini"
 	// AgentPi runs via Pi CLI.
 	AgentPi Agent = "pi"
 )
 
 // AllAgents returns all supported headless dreaming agents in display order.
-func AllAgents() [6]Agent {
-	return [6]Agent{
+func AllAgents() [5]Agent {
+	return [5]Agent{
 		AgentClaudeCode,
 		AgentCodex,
 		AgentOpenCode,
 		AgentAntigravity,
-		AgentGemini,
 		AgentPi,
 	}
 }
@@ -445,8 +442,6 @@ func (a Agent) ID() string {
 		return "opencode"
 	case AgentAntigravity:
 		return "antigravity"
-	case AgentGemini:
-		return "gemini"
 	case AgentPi:
 		return "pi"
 	}
@@ -467,8 +462,6 @@ func ParseAgent(s string) (Agent, bool) {
 		return AgentOpenCode, true
 	case "antigravity":
 		return AgentAntigravity, true
-	case "gemini":
-		return AgentGemini, true
 	case "pi":
 		return AgentPi, true
 	default:
@@ -487,8 +480,6 @@ func (a Agent) DisplayName() string {
 		return "OpenCode"
 	case AgentAntigravity:
 		return "Antigravity"
-	case AgentGemini:
-		return "Gemini CLI"
 	case AgentPi:
 		return "Pi"
 	}
@@ -506,8 +497,6 @@ func (a Agent) HarnessKind() kernel.HarnessKind {
 		return kernel.HarnessOpenCode
 	case AgentAntigravity:
 		return kernel.HarnessAntigravity
-	case AgentGemini:
-		return kernel.HarnessGemini
 	case AgentPi:
 		return kernel.HarnessPi
 	}
@@ -521,7 +510,7 @@ func (a *Agent) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch Agent(raw) {
-	case AgentClaudeCode, AgentCodex, AgentOpenCode, AgentAntigravity, AgentGemini, AgentPi:
+	case AgentClaudeCode, AgentCodex, AgentOpenCode, AgentAntigravity, AgentPi:
 		*a = Agent(raw)
 		return nil
 	default:

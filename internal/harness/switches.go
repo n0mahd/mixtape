@@ -54,10 +54,6 @@ func SwitchFileFor(kind Kind, reach Reach) (SwitchFile, bool) {
 		if reach == ReachHome {
 			return one(BaseHome, ".pi/agent/settings.json"), true
 		}
-	case HarnessGemini:
-		if reach == ReachHome {
-			return one(BaseHome, ".gemini/settings.json"), true
-		}
 	case HarnessCopilot:
 		if reach == ReachHome {
 			return one(BaseHome, ".copilot/settings.json"), true
@@ -117,8 +113,6 @@ func RenderSwitches(kind Kind, reach Reach, current []byte, off []SwitchOff) (Ch
 		return renderOpenCodeSwitches(current, names)
 	case HarnessPi:
 		return renderPiSwitches(current, names)
-	case HarnessGemini:
-		return renderListedSwitches(listedGemini, current, names)
 	case HarnessCopilot:
 		return renderListedSwitches(listedCopilot, current, names)
 	case HarnessAntigravity, HarnessAmp, HarnessMuse, HarnessGrok, HarnessCursor, HarnessKiro, HarnessT3, HarnessHerdr, HarnessClaudeDesktop:

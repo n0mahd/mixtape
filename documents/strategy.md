@@ -26,7 +26,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
 - Git is the store and the history. Files stay plain markdown/TOML so agents and editors
   can still edit them directly. Convention.
 - The client writes only entries it manages in a harness's config and leaves hand edits.
-  Enforced by the 50/50 golden fixture tests in `internal/harness/testdata/fixtures/` and
+  Enforced by the 44/44 golden fixture tests in `internal/harness/testdata/fixtures/` and
   `internal/harness/golden_helpers_test.go`.
 - Nothing of the owner's is lost by a pass: whatever `mxtp` replaces or removes without
   the new content holding it byte for byte is kept first (`internal/client/keep.go`); a

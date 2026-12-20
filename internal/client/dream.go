@@ -412,9 +412,6 @@ func invokeDreamAgent(ctx context.Context, agent dream.Agent, prompt string, all
 	case dream.AgentPi:
 		bin = "pi"
 		argv = []string{"-p", prompt}
-	case dream.AgentGemini:
-		bin = "gemini"
-		argv = []string{"-p", prompt}
 	case dream.AgentAntigravity:
 		bin = "agy"
 		argv = []string{"-p", prompt, "--allowed-tools", strings.Join(allowedTools, ",")}

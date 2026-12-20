@@ -4972,3 +4972,32 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Consequences.** Full Rust history remains preserved in git at commit `bd4120a7` and
   release tag `v0.1.4`. Every local check (`scripts/check.sh --full`), E2E journey, installer
   test, and cross-platform `mxtp` build now runs on pure Go without Rust or `cargo`.
+
+## 00XX · 2026-12-20 · Retire standalone Gemini CLI harness support
+
+- **Context.** Google retired consumer/individual OAuth on standalone `gemini-cli` on
+  2026-12-20, and Antigravity (`agy` / `~/.gemini/config/` / `~/.gemini/antigravity-cli/` /
+  T3 Code isolated Antigravity profiles) replaces it as Mixtape's supported Google harness.
+  Keeping `gemini-cli` (`gemini`, `~/.gemini/settings.json`, `~/.gemini/skills`,
+  `~/.gemini/GEMINI.md`, `~/.gemini/tmp`) as an active harness adds dead UI choices,
+  dead hook/switch formatters, and obsolete probes while live `clients.json`, older paired
+  `mxtp` clients, and existing `Knowledge` TOML files (`hook.toml`, `mcp.toml`,
+  `mixtape/placements.toml`) may still contain legacy `"gemini"` entries.
+- **Decision.**
+  - Remove `HarnessGemini` (`gemini` / `gemini-cli`) from active harness enums, layouts,
+    hook/switch/MCP formatters (`internal/harness/hooks_gemini.go` and its 6 golden
+    fixtures), Dreaming agents (`dream.AgentGemini`), Hub UI marks/labels, overlay agent
+    lists, Desktop agent detection, E2E harness probes, and user docs while keeping
+    Antigravity (`antigravity`, `~/.gemini/config/`, `~/.gemini/antigravity-cli/`, T3
+    isolated profiles, and `PreInvocation` hooks) 100% intact.
+  - Preserve zero-breakage upgrade compatibility via `kernel.IsRetiredHarness` (`"gemini"` /
+    `"gemini-cli"`): `catalog.Report`, `OutsideSkill`, `HarnessFilter`, `Placement`,
+    `InstructionSettings`, `HookManifest`, and the TOML parsers in `internal/store/`
+    gracefully drop retired `"gemini"` entries while keeping `kernel.ParseHarnessKind`
+    strict for unknown harness IDs (such as `"vim"`). Hooks whose `harnesses` list
+    referenced only retired `"gemini"` load cleanly as `enabled = false` rather than
+    widening to every active harness.
+- **Consequences.** Live hubs with legacy `clients.json` or TOML configs and older paired
+  clients posting `POST /api/report` upgrade without errors or machine unpairing, while
+  newly configured hubs and UI flows surface only the 14 active harnesses (11 agents + 3
+  hosts/MCP clients).

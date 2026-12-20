@@ -15,7 +15,7 @@ Agents
 Which agents run it
 Every agent
 Only
-Claude CodeCodexAntigravityMuseGrok BuildGemini CLICopilot CLI
+Claude CodeCodexAntigravityMuseGrok BuildCopilot CLI
 Script
 File
 Text

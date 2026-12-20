@@ -28,8 +28,6 @@ const (
 	HarnessGrok HarnessKind = "grok"
 	// HarnessCursor is Cursor.
 	HarnessCursor HarnessKind = "cursor"
-	// HarnessGemini is Gemini CLI.
-	HarnessGemini HarnessKind = "gemini"
 	// HarnessCopilot is Copilot CLI.
 	HarnessCopilot HarnessKind = "copilot"
 	// HarnessKiro is Kiro.
@@ -43,8 +41,8 @@ const (
 )
 
 // AllHarnesses returns every supported harness in canonical UI/config order.
-func AllHarnesses() [15]HarnessKind {
-	return [15]HarnessKind{
+func AllHarnesses() [14]HarnessKind {
+	return [14]HarnessKind{
 		HarnessClaudeCode,
 		HarnessCodex,
 		HarnessOpenCode,
@@ -54,13 +52,19 @@ func AllHarnesses() [15]HarnessKind {
 		HarnessMuse,
 		HarnessGrok,
 		HarnessCursor,
-		HarnessGemini,
 		HarnessCopilot,
 		HarnessKiro,
 		HarnessT3,
 		HarnessHerdr,
 		HarnessClaudeDesktop,
 	}
+}
+
+// IsRetiredHarness reports whether s names a retired harness ID whose legacy
+// entries in persisted state, client reports, or TOML configs should be
+// silently ignored during decoding rather than failing load.
+func IsRetiredHarness(s string) bool {
+	return s == "gemini" || s == "gemini-cli"
 }
 
 // UnknownHarnessError explains why a harness id was rejected.
@@ -105,8 +109,6 @@ func (h HarnessKind) ID() string {
 		return "grok"
 	case HarnessCursor:
 		return "cursor"
-	case HarnessGemini:
-		return "gemini"
 	case HarnessCopilot:
 		return "copilot"
 	case HarnessKiro:
@@ -127,7 +129,7 @@ func (h HarnessKind) IsHost() bool {
 		return true
 	case HarnessClaudeCode, HarnessCodex, HarnessOpenCode, HarnessPi,
 		HarnessAntigravity, HarnessAmp, HarnessMuse, HarnessGrok,
-		HarnessCursor, HarnessGemini, HarnessCopilot, HarnessKiro:
+		HarnessCursor, HarnessCopilot, HarnessKiro:
 		return false
 	}
 	return false
@@ -168,8 +170,6 @@ func (h HarnessKind) DisplayName() string {
 		return "Grok Build"
 	case HarnessCursor:
 		return "Cursor"
-	case HarnessGemini:
-		return "Gemini CLI"
 	case HarnessCopilot:
 		return "Copilot CLI"
 	case HarnessKiro:

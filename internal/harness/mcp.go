@@ -109,7 +109,7 @@ func MCPConfig(kind Kind) (string, bool) {
 		return ".gemini/config/mcp_config.json", true
 	case HarnessT3:
 		return ".t3/userdata/settings.json", true
-	case HarnessAmp, HarnessMuse, HarnessGrok, HarnessCursor, HarnessGemini, HarnessCopilot, HarnessKiro, HarnessHerdr:
+	case HarnessAmp, HarnessMuse, HarnessGrok, HarnessCursor, HarnessCopilot, HarnessKiro, HarnessHerdr:
 		return "", false
 	}
 	return "", false
@@ -134,7 +134,7 @@ func RenderMCPKnown(kind Kind, current []byte, servers []MCPEntry, leave map[str
 		return renderJSONMCP(current, servers, leave)
 	case HarnessT3:
 		return renderT3MCP(current, servers, leave, known)
-	case HarnessClaudeCode, HarnessAmp, HarnessMuse, HarnessGrok, HarnessCursor, HarnessGemini, HarnessCopilot, HarnessKiro, HarnessHerdr:
+	case HarnessClaudeCode, HarnessAmp, HarnessMuse, HarnessGrok, HarnessCursor, HarnessCopilot, HarnessKiro, HarnessHerdr:
 		return MCPRender{Change: Unchanged()}, nil
 	}
 	return MCPRender{Change: Unchanged()}, nil
@@ -160,7 +160,7 @@ func ManagedServersKnown(kind Kind, data []byte, known Known) []string {
 		return managedJSONMCP(data)
 	case HarnessT3:
 		return managedT3MCP(data, known)
-	case HarnessAmp, HarnessMuse, HarnessGrok, HarnessCursor, HarnessGemini, HarnessCopilot, HarnessKiro, HarnessHerdr:
+	case HarnessAmp, HarnessMuse, HarnessGrok, HarnessCursor, HarnessCopilot, HarnessKiro, HarnessHerdr:
 		return nil
 	}
 	return nil

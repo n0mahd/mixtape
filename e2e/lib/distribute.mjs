@@ -22,7 +22,6 @@ const MARKERS = {
   muse: ".config/muse",
   grok: ".grok",
   cursor: ".cursor",
-  gemini: ".gemini/tmp",
   copilot: ".copilot",
   kiro: ".kiro",
 };
