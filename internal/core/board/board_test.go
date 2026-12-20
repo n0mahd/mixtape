@@ -335,3 +335,109 @@ func TestRedactTextSingleLinePEMPreservesSubsequentLines(t *testing.T) {
 		t.Errorf("missing redaction marker in %q", got)
 	}
 }
+
+func TestThreadContextValidationSanitizeAndContentEq(t *testing.T) {
+	validSHA := strings.Repeat("a", 64)
+	validRef := ThreadContextRef{SHA256: validSHA, MessageCount: 2, ByteLen: 512}
+	if err := validRef.Validate(); err != nil {
+		t.Fatalf("validRef.Validate() = %v", err)
+	}
+	for _, bad := range []ThreadContextRef{
+		{SHA256: "not-hex", MessageCount: 1, ByteLen: 100},
+		{SHA256: validSHA, MessageCount: 0, ByteLen: 100},
+		{SHA256: validSHA, MessageCount: MaxContextMessages + 1, ByteLen: 100},
+		{SHA256: validSHA, MessageCount: 1, ByteLen: 0},
+		{SHA256: validSHA, MessageCount: 1, ByteLen: MaxThreadContextBytes + 1},
+	} {
+		if err := bad.Validate(); err == nil {
+			t.Errorf("expected error for invalid ThreadContextRef %+v", bad)
+		}
+	}
+
+	// ThreadContext validation: role allowlist, empty text, invalid ID, NUL byte.
+	goodCtx := ThreadContext{
+		ThreadID: "thr-ctx-1",
+		Messages: []ThreadContextMessage{
+			{ID: "m1", Role: "user", Text: "Please check PR #42", CreatedAt: "2026-12-20T01:00:00Z"},
+			{ID: "m2", Role: "assistant", Text: "Checked and looks good.", CreatedAt: "2026-12-20T01:01:00Z"},
+		},
+		TotalTurns: 2,
+	}
+	if err := goodCtx.Validate(); err != nil {
+		t.Fatalf("goodCtx.Validate() = %v", err)
+	}
+	for _, bad := range []ThreadContext{
+		{ThreadID: "-bad", Messages: goodCtx.Messages},
+		{ThreadID: "thr-ctx-1", Messages: nil},
+		{ThreadID: "thr-ctx-1", Messages: []ThreadContextMessage{{ID: "m1", Role: "system", Text: "nope"}}},
+		{ThreadID: "thr-ctx-1", Messages: []ThreadContextMessage{{ID: "m1", Role: "tool", Text: "nope"}}},
+		{ThreadID: "thr-ctx-1", Messages: []ThreadContextMessage{{ID: "m1", Role: "assistant", Text: "   "}}},
+		{ThreadID: "thr-ctx-1", Messages: []ThreadContextMessage{{ID: "m1", Role: "assistant", Text: "has\x00nul"}}},
+		{ThreadID: "thr-ctx-1", Messages: []ThreadContextMessage{{ID: "../bad", Role: "user", Text: "hi"}}},
+	} {
+		if err := bad.Validate(); err == nil {
+			t.Errorf("expected validation failure for %+v", bad)
+		}
+	}
+
+	// Sanitize redacts secrets and trims oldest turns when > MaxThreadContextBytes while preserving newest reply.
+	bigChunk := strings.Repeat("x", MaxContextMessageBodyBytes)
+	newestReply := "Newest assistant reply with token ghp_1234567890abcdef1234567890abcdef must survive intact." // pre-commit:allow-secret
+	hugeCtx := ThreadContext{
+		ThreadID: "thr-huge",
+		Messages: []ThreadContextMessage{
+			{ID: "m1", Role: "user", Text: bigChunk, CreatedAt: "2026-12-20T01:00:00Z"},
+			{ID: "m2", Role: "assistant", Text: bigChunk, CreatedAt: "2026-12-20T01:01:00Z"},
+			{ID: "m3", Role: "user", Text: bigChunk, CreatedAt: "2026-12-20T01:02:00Z"},
+			{ID: "m4", Role: "system", Text: "dropped system message", CreatedAt: "2026-12-20T01:02:30Z"},
+			{ID: "m5", Role: "assistant", Text: newestReply, CreatedAt: "2026-12-20T01:03:00Z"},
+		},
+		TotalTurns: 5,
+	}
+	hugeCtx.Sanitize()
+	if err := hugeCtx.Validate(); err != nil {
+		t.Fatalf("sanitized hugeCtx.Validate() = %v", err)
+	}
+	if !hugeCtx.Truncated {
+		t.Fatalf("expected Truncated=true after trimming oldest turns")
+	}
+	raw, err := json.Marshal(hugeCtx)
+	if err != nil || len(raw) > MaxThreadContextBytes {
+		t.Fatalf("sanitized JSON len=%d err=%v (max %d)", len(raw), err, MaxThreadContextBytes)
+	}
+	last := hugeCtx.Messages[len(hugeCtx.Messages)-1]
+	if last.ID != "m5" || strings.Contains(last.Text, "ghp_") || !strings.Contains(last.Text, "Newest assistant reply") {
+		t.Fatalf("newest reply was not preserved or redacted properly: %+v", last)
+	}
+	for _, m := range hugeCtx.Messages {
+		if m.Role == "system" {
+			t.Fatalf("system role should have been stripped during Sanitize")
+		}
+	}
+
+	// ContentEq detects ContextRef changes, cloneReport deep-copies ContextRef, and older reports without ContextRef stay valid.
+	repA := MachineReport{
+		SchemaVersion: SchemaVersion,
+		MachineID:     "devbox",
+		MachineName:   "Devbox",
+		CollectedAt:   100,
+		Threads:       []Thread{{ThreadID: "thr-1", ProjectID: "p1", Status: ThreadIdle}},
+		WaitingOnYou:  []NeedItem{{ID: "n1", MachineID: "devbox", ThreadID: "thr-1", Kind: BlockerAssistantQuestion}},
+	}
+	if err := repA.Validate(); err != nil {
+		t.Fatalf("backward-compatible report without ContextRef failed Validate: %v", err)
+	}
+	repB := cloneReport(repA)
+	repB.Threads[0].ContextRef = &ThreadContextRef{SHA256: validSHA, MessageCount: 2, ByteLen: 256}
+	if repA.ContentEq(repB) {
+		t.Fatalf("ContentEq failed to detect ContextRef addition")
+	}
+	repC := cloneReport(repB)
+	repC.Threads[0].ContextRef.SHA256 = strings.Repeat("b", 64)
+	if repB.Threads[0].ContextRef.SHA256 != validSHA {
+		t.Fatalf("cloneReport did not deep-copy Thread.ContextRef")
+	}
+	if repB.ContentEq(repC) {
+		t.Fatalf("ContentEq failed to detect ContextRef digest change")
+	}
+}

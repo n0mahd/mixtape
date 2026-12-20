@@ -4,6 +4,7 @@ package board
 type ReportResponse struct {
 	Changed         bool            `json:"changed"`
 	MissingPreviews []string        `json:"missing_previews"`
+	MissingContexts []string        `json:"missing_contexts,omitempty"`
 	Actions         []ActionRequest `json:"actions"`
 }
 

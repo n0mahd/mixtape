@@ -29,6 +29,9 @@ const (
 	MaxChoiceBytes                     = 160
 	MaxSnippetBytes                    = 800
 	MaxActionMessageBytes              = 16 * 1024
+	MaxThreadContextBytes              = 128 * 1024
+	MaxContextMessages                 = 8
+	MaxContextMessageBodyBytes         = 48 * 1024
 	MaxReportBytes                     = 512 * 1024
 	MaxT3IDBytes                       = 160
 	MaxAttachmentIDBytes               = 128
@@ -684,45 +687,136 @@ func (p PreviewRef) estimatedBytes() int {
 	return 120 + len(p.AttachmentID) + len(p.Title) + optStrLen(p.MIMEType) + optStrLen(p.SHA256)
 }
 
+// ThreadContextRef references a content-addressed multi-turn ThreadContext blob.
+type ThreadContextRef struct {
+	SHA256       string `json:"sha256"`
+	MessageCount int    `json:"message_count"`
+	ByteLen      int    `json:"byte_len"`
+}
+
+// Validate checks sha256 hex digest, message_count, and byte_len bounds.
+func (r ThreadContextRef) Validate() error {
+	if !IsValidSHA256Hex(r.SHA256) {
+		return ValidationError{Kind: ErrInvalidID, Field: "context_ref.sha256"}
+	}
+	if r.MessageCount < 1 {
+		return ValidationError{Kind: ErrEmptyField, Field: "context_ref.message_count"}
+	}
+	if r.MessageCount > MaxContextMessages {
+		return ValidationError{Kind: ErrOversized, Field: "context_ref.message_count", Len: r.MessageCount, Max: MaxContextMessages}
+	}
+	if r.ByteLen < 1 {
+		return ValidationError{Kind: ErrEmptyField, Field: "context_ref.byte_len"}
+	}
+	if r.ByteLen > MaxThreadContextBytes {
+		return ValidationError{Kind: ErrOversized, Field: "context_ref.byte_len", Len: r.ByteLen, Max: MaxThreadContextBytes}
+	}
+	return nil
+}
+
+func (r ThreadContextRef) estimatedBytes() int {
+	return 128 + len(r.SHA256)
+}
+
+// ThreadContextMessage is one sanitized user or assistant turn in a ThreadContext.
+type ThreadContextMessage struct {
+	ID        string `json:"id"`
+	Role      string `json:"role"`
+	Text      string `json:"text"`
+	CreatedAt string `json:"created_at"`
+}
+
+// ThreadContext is a content-addressed multi-turn transcript excerpt for a thread.
+type ThreadContext struct {
+	ThreadID   string                 `json:"thread_id"`
+	Messages   []ThreadContextMessage `json:"messages"`
+	TotalTurns int                    `json:"total_turns,omitempty"`
+	Truncated  bool                   `json:"truncated,omitempty"`
+}
+
+// Validate checks thread_id, message bounds, strict role allowlist, non-empty text,
+// and total canonical marshaled JSON size <= MaxThreadContextBytes.
+func (c ThreadContext) Validate() error {
+	if !IsValidT3ID(c.ThreadID) {
+		return ValidationError{Kind: ErrInvalidID, Field: "thread_id"}
+	}
+	if len(c.Messages) == 0 {
+		return ValidationError{Kind: ErrEmptyField, Field: "messages"}
+	}
+	if len(c.Messages) > MaxContextMessages {
+		return ValidationError{Kind: ErrOversized, Field: "messages", Len: len(c.Messages), Max: MaxContextMessages}
+	}
+	if c.TotalTurns < 0 {
+		return ValidationError{Kind: ErrInvalidText, Field: "total_turns"}
+	}
+	for _, m := range c.Messages {
+		if !IsValidT3ID(m.ID) {
+			return ValidationError{Kind: ErrInvalidID, Field: "messages.id"}
+		}
+		if m.Role != "user" && m.Role != "assistant" {
+			return ValidationError{Kind: ErrInvalidText, Field: "messages.role"}
+		}
+		if strings.ContainsRune(m.Text, '\x00') {
+			return ValidationError{Kind: ErrInvalidText, Field: "messages.text"}
+		}
+		if strings.TrimSpace(m.Text) == "" {
+			return ValidationError{Kind: ErrEmptyField, Field: "messages.text"}
+		}
+		if err := checkLen("messages.text", len(m.Text), MaxContextMessageBodyBytes); err != nil {
+			return err
+		}
+		if err := checkLen("messages.created_at", len(m.CreatedAt), MaxHeadlineBytes); err != nil {
+			return err
+		}
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return ValidationError{Kind: ErrInvalidJSON}
+	}
+	return checkLen("thread_context", len(raw), MaxThreadContextBytes)
+}
+
 // Thread describes one agent thread observed on a machine.
 type Thread struct {
-	ThreadID             string         `json:"thread_id"`
-	ProjectID            string         `json:"project_id"`
-	Title                string         `json:"title"`
-	ParentThreadID       *string        `json:"parent_thread_id,omitempty"`
-	RootThreadID         *string        `json:"root_thread_id,omitempty"`
-	Relationship         *string        `json:"relationship,omitempty"`
-	Status               ThreadStatus   `json:"status"`
-	Branch               *string        `json:"branch,omitempty"`
-	UpdatedAt            string         `json:"updated_at"`
-	Unsettled            bool           `json:"unsettled"`
-	SnoozedUntil         *string        `json:"snoozed_until,omitempty"`
-	SubagentCounts       SubagentCounts `json:"subagent_counts"`
-	PullRequests         []PR           `json:"pull_requests"`
-	Blockers             []Blocker      `json:"blockers"`
-	Previews             []PreviewRef   `json:"previews"`
-	LastAssistantSnippet *string        `json:"last_assistant_snippet,omitempty"`
-	IsCoordinator        bool           `json:"is_coordinator"`
+	ThreadID             string            `json:"thread_id"`
+	ProjectID            string            `json:"project_id"`
+	Title                string            `json:"title"`
+	ParentThreadID       *string           `json:"parent_thread_id,omitempty"`
+	RootThreadID         *string           `json:"root_thread_id,omitempty"`
+	Relationship         *string           `json:"relationship,omitempty"`
+	Status               ThreadStatus      `json:"status"`
+	Branch               *string           `json:"branch,omitempty"`
+	UpdatedAt            string            `json:"updated_at"`
+	Unsettled            bool              `json:"unsettled"`
+	SnoozedUntil         *string           `json:"snoozed_until,omitempty"`
+	SubagentCounts       SubagentCounts    `json:"subagent_counts"`
+	PullRequests         []PR              `json:"pull_requests"`
+	Blockers             []Blocker         `json:"blockers"`
+	Previews             []PreviewRef      `json:"previews"`
+	LastAssistantSnippet *string           `json:"last_assistant_snippet,omitempty"`
+	ContextRef           *ThreadContextRef `json:"context_ref,omitempty"`
+	IsCoordinator        bool              `json:"is_coordinator"`
 }
 
 // NeedItem is a unified "Needs you" card.
 type NeedItem struct {
-	ID               string       `json:"id"`
-	MachineID        string       `json:"machine_id"`
-	MachineName      string       `json:"machine_name"`
-	ProjectTitle     string       `json:"project_title"`
-	ThreadID         string       `json:"thread_id"`
-	EnvironmentID    *string      `json:"environment_id,omitempty"`
-	Headline         string       `json:"headline"`
-	ContextSnippet   string       `json:"context_snippet"`
-	Kind             BlockerKind  `json:"kind"`
-	Choices          []string     `json:"choices"`
-	CanReplyViaCLI   bool         `json:"can_reply_via_cli"`
-	WorkflowRunID    *string      `json:"workflow_run_id,omitempty"`
-	WorkflowWaitName *string      `json:"workflow_wait_name,omitempty"`
-	Previews         []PreviewRef `json:"previews"`
-	UpdatedAt        string       `json:"updated_at"`
-	SourcePriority   uint8        `json:"source_priority"`
+	ID               string            `json:"id"`
+	MachineID        string            `json:"machine_id"`
+	MachineName      string            `json:"machine_name"`
+	ProjectTitle     string            `json:"project_title"`
+	ThreadID         string            `json:"thread_id"`
+	EnvironmentID    *string           `json:"environment_id,omitempty"`
+	Headline         string            `json:"headline"`
+	ContextSnippet   string            `json:"context_snippet"`
+	Kind             BlockerKind       `json:"kind"`
+	Choices          []string          `json:"choices"`
+	CanReplyViaCLI   bool              `json:"can_reply_via_cli"`
+	WorkflowRunID    *string           `json:"workflow_run_id,omitempty"`
+	WorkflowWaitName *string           `json:"workflow_wait_name,omitempty"`
+	Previews         []PreviewRef      `json:"previews"`
+	ContextRef       *ThreadContextRef `json:"context_ref,omitempty"`
+	UpdatedAt        string            `json:"updated_at"`
+	SourcePriority   uint8             `json:"source_priority"`
 }
 
 // Workstream is one tracked workstream row.
@@ -903,6 +997,9 @@ func estimateThreadBytes(t Thread) int {
 	for _, p := range t.Previews {
 		total += p.estimatedBytes()
 	}
+	if t.ContextRef != nil {
+		total += t.ContextRef.estimatedBytes()
+	}
 	return total
 }
 
@@ -915,6 +1012,9 @@ func estimateNeedBytes(n NeedItem) int {
 	}
 	for _, p := range n.Previews {
 		total += p.estimatedBytes()
+	}
+	if n.ContextRef != nil {
+		total += n.ContextRef.estimatedBytes()
 	}
 	return total
 }
@@ -1055,6 +1155,11 @@ func validateThread(t Thread) error {
 			return err
 		}
 	}
+	if t.ContextRef != nil {
+		if err := t.ContextRef.Validate(); err != nil {
+			return err
+		}
+	}
 	return checkOptLen("thread.last_assistant_snippet", t.LastAssistantSnippet, MaxSnippetBytes)
 }
 
@@ -1103,6 +1208,11 @@ func validateNeed(n NeedItem, reportMachineID string) error {
 	}
 	for _, p := range n.Previews {
 		if err := p.Validate(); err != nil {
+			return err
+		}
+	}
+	if n.ContextRef != nil {
+		if err := n.ContextRef.Validate(); err != nil {
 			return err
 		}
 	}
@@ -1461,6 +1571,14 @@ func clonePreviews(in []PreviewRef) []PreviewRef {
 	return out
 }
 
+func cloneContextRef(ref *ThreadContextRef) *ThreadContextRef {
+	if ref == nil {
+		return nil
+	}
+	cp := *ref
+	return &cp
+}
+
 func cloneReport(r MachineReport) MachineReport {
 	out := r
 	out.EnvironmentID = cloneStringPtr(r.EnvironmentID)
@@ -1497,6 +1615,7 @@ func cloneReport(r MachineReport) MachineReport {
 				}
 			}
 			tc.Previews = clonePreviews(t.Previews)
+			tc.ContextRef = cloneContextRef(t.ContextRef)
 			out.Threads[i] = tc
 		}
 	}
@@ -1509,6 +1628,7 @@ func cloneReport(r MachineReport) MachineReport {
 			nc.WorkflowRunID = cloneStringPtr(n.WorkflowRunID)
 			nc.WorkflowWaitName = cloneStringPtr(n.WorkflowWaitName)
 			nc.Previews = clonePreviews(n.Previews)
+			nc.ContextRef = cloneContextRef(n.ContextRef)
 			out.WaitingOnYou[i] = nc
 		}
 	}

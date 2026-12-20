@@ -77,6 +77,7 @@ func RegisterRoutes(mux *http.ServeMux, s *State) {
 	mux.HandleFunc("GET /api/board/actions", s.HandleAPIBoardActions)
 	mux.HandleFunc("POST /api/board/actions/{id}/result", s.HandleAPIBoardActionResult)
 	mux.HandleFunc("PUT /api/board/previews/{file}", s.HandleAPIBoardPutPreview)
+	mux.HandleFunc("PUT /api/board/contexts/{sha256}", s.HandleAPIBoardPutContext)
 	mux.HandleFunc("GET /api/board/preview/{machine_id}/{file}", s.HandleBoardPreview)
 	mux.HandleFunc("GET /board/preview/{machine_id}/{file}", s.HandleBoardPreview)
 	mux.HandleFunc("GET /api/admin/board", s.HandleAdminBoard)

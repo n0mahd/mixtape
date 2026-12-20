@@ -186,10 +186,30 @@ func (s *State) HandleAPIBoardReport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var missing []string
+	var missingContexts []string
 	for _, need := range report.WaitingOnYou {
 		for _, prev := range need.Previews {
 			if fn, ok := prev.Filename(); ok && !s.Board.HasPreview(canonicalID, fn) {
 				missing = appendUniqueString(missing, fn)
+			}
+		}
+		if need.ContextRef != nil && board.IsValidSHA256Hex(need.ContextRef.SHA256) {
+			sha := strings.ToLower(need.ContextRef.SHA256)
+			if !s.Board.HasContext(canonicalID, sha) {
+				missingContexts = appendUniqueString(missingContexts, sha)
+			}
+		}
+	}
+	for _, th := range report.Threads {
+		for _, prev := range th.Previews {
+			if fn, ok := prev.Filename(); ok && !s.Board.HasPreview(canonicalID, fn) {
+				missing = appendUniqueString(missing, fn)
+			}
+		}
+		if th.ContextRef != nil && board.IsValidSHA256Hex(th.ContextRef.SHA256) {
+			sha := strings.ToLower(th.ContextRef.SHA256)
+			if !s.Board.HasContext(canonicalID, sha) {
+				missingContexts = appendUniqueString(missingContexts, sha)
 			}
 		}
 	}
@@ -209,6 +229,7 @@ func (s *State) HandleAPIBoardReport(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, board.ReportResponse{
 		Changed:         changed,
 		MissingPreviews: missing,
+		MissingContexts: missingContexts,
 		Actions:         actions,
 	})
 }
@@ -321,11 +342,76 @@ func (s *State) HandleAPIBoardPutPreview(w http.ResponseWriter, r *http.Request)
 				}
 			}
 		}
+		if expectedSHA == "" {
+			for _, th := range rep.Threads {
+				for _, prev := range th.Previews {
+					if fn, fok := prev.Filename(); fok && fn == file && prev.SHA256 != nil {
+						expectedSHA = *prev.SHA256
+					}
+				}
+			}
+		}
 	}
 	if err := s.Board.StorePreview(canonicalID, file, data, expectedSHA); err != nil {
 		writePlain(w, http.StatusBadRequest, err.Error()+"\n")
 		return
 	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stored": true})
+}
+
+func reportReferencesContext(rep *board.MachineReport, sha256Hex string) bool {
+	if rep == nil {
+		return false
+	}
+	for _, need := range rep.WaitingOnYou {
+		if need.ContextRef != nil && strings.EqualFold(need.ContextRef.SHA256, sha256Hex) {
+			return true
+		}
+	}
+	for _, th := range rep.Threads {
+		if th.ContextRef != nil && strings.EqualFold(th.ContextRef.SHA256, sha256Hex) {
+			return true
+		}
+	}
+	return false
+}
+
+// HandleAPIBoardPutContext handles `PUT /api/board/contexts/{sha256}` from paired machines.
+func (s *State) HandleAPIBoardPutContext(w http.ResponseWriter, r *http.Request) {
+	if s.Writer == nil || s.Board == nil {
+		writePlain(w, http.StatusNotFound, "Not in the mixtape.\n")
+		return
+	}
+	client, ok := s.Writer.Clients.Authenticate(r.Header)
+	if !ok {
+		writePlain(w, http.StatusUnauthorized, "Unknown client token.\n")
+		return
+	}
+	sha256Hex := strings.ToLower(strings.TrimSpace(r.PathValue("sha256")))
+	if !board.IsValidSHA256Hex(sha256Hex) {
+		writePlain(w, http.StatusBadRequest, "Invalid context sha256.\n")
+		return
+	}
+	canonicalID := CanonicalMachineID(s.Writer.Clients.List(), client)
+	rep, exists := s.Board.GetReport(canonicalID)
+	if !exists || !reportReferencesContext(rep, sha256Hex) {
+		writePlain(w, http.StatusBadRequest, "Context digest is not referenced by this machine's report.\n")
+		return
+	}
+	data, err := readBoundedBody(r, int64(board.MaxThreadContextBytes))
+	if err != nil {
+		if errors.Is(err, ErrBodyTooLarge) {
+			writePlain(w, http.StatusRequestEntityTooLarge, "Thread context is too large.\n")
+			return
+		}
+		writePlain(w, http.StatusBadRequest, "Couldn't read context bytes.\n")
+		return
+	}
+	if err := s.Board.StoreContext(canonicalID, sha256Hex, data); err != nil {
+		writePlain(w, http.StatusBadRequest, err.Error()+"\n")
+		return
+	}
+	s.UIEvents.BumpTopic(webauth.UITopicBoard)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stored": true})
 }
 

@@ -43,6 +43,7 @@ type T3SqliteSnapshot struct {
 	BlockerTurnItems  []RawBlockerTurnItem
 	HTMLRenders       []RawHTMLRender
 	AssistantMessages []RawAssistantMessage
+	ThreadMessages    []RawThreadMessage
 	WorkflowWaits     []RawWorkflowWait
 }
 
@@ -135,6 +136,17 @@ type RawAssistantMessage struct {
 	ThreadID        string
 	TextTail        *string
 	AttachmentsJSON *string
+}
+
+// RawThreadMessage holds one recent non-streaming user or assistant message for a thread.
+type RawThreadMessage struct {
+	ThreadID        string
+	MessageID       string
+	Role            string
+	CreatedAt       string
+	Text            string
+	AttachmentsJSON *string
+	TotalTurns      int
 }
 
 // RawWorkflowWait is an open workflow_waits row joined with workflow_runs.
@@ -436,7 +448,36 @@ func appendThreadQueries(sql *strings.Builder, tables map[string]bool) {
 
 	if tables["orchestration_v2_projection_messages"] {
 		appendAssistantMessageQuery(sql, tables["orchestration_v2_projection_runs"])
+		appendThreadMessagesQuery(sql)
 	}
+}
+
+func appendThreadMessagesQuery(sql *strings.Builder) {
+	activeWhere := sqlActiveThreadWhere()
+	maxRows := coreboard.MaxThreads * coreboard.MaxContextMessages
+	fmt.Fprintf(sql,
+		"WITH active_threads AS (SELECT thread_id FROM orchestration_v2_projection_threads WHERE %s ORDER BY updated_at DESC LIMIT %d), "+
+			"ranked_messages AS ("+
+			"SELECT m.thread_id, m.message_id, lower(m.role) AS role, COALESCE(m.created_at, '') AS created_at, "+
+			"substr(COALESCE(json_extract(m.payload_json, '$.text'), ''), 1, %d) AS text, "+
+			"json_extract(m.payload_json, '$.attachments') AS attachments_json, "+
+			"ROW_NUMBER() OVER (PARTITION BY m.thread_id ORDER BY m.created_at DESC, m.message_id DESC) AS rn, "+
+			"COUNT(*) OVER (PARTITION BY m.thread_id) AS total_turns "+
+			"FROM orchestration_v2_projection_messages m "+
+			"WHERE m.thread_id IN (SELECT thread_id FROM active_threads) "+
+			"AND lower(m.role) IN ('user', 'assistant') "+
+			"AND json_valid(m.payload_json) "+
+			"AND COALESCE(json_extract(m.payload_json, '$.streaming'), 0) NOT IN (1, 'true') "+
+			"AND length(trim(COALESCE(json_extract(m.payload_json, '$.text'), ''))) > 0"+
+			") "+
+			"SELECT 'thread_message' AS _k, thread_id, message_id, role, created_at, text, attachments_json, total_turns "+
+			"FROM ranked_messages WHERE rn <= %d "+
+			"ORDER BY thread_id, created_at ASC, message_id ASC LIMIT %d;\n",
+		activeWhere, coreboard.MaxThreads,
+		coreboard.MaxContextMessageBodyBytes,
+		coreboard.MaxContextMessages,
+		maxRows,
+	)
 }
 
 func appendAssistantMessageQuery(sql *strings.Builder, hasRuns bool) {
@@ -695,6 +736,8 @@ func parseSnapshotRows(rows []map[string]any) T3SqliteSnapshot {
 			pushHTMLRenderRow(row, &snap.HTMLRenders)
 		case "assistant_message":
 			pushAssistantMessageRow(row, &snap.AssistantMessages)
+		case "thread_message":
+			pushThreadMessageRow(row, &snap.ThreadMessages)
 		case "workflow_wait":
 			pushWorkflowWaitRow(row, &snap.WorkflowWaits)
 		}
@@ -836,6 +879,28 @@ func pushAssistantMessageRow(row map[string]any, out *[]RawAssistantMessage) {
 		ThreadID:        *tid,
 		TextTail:        mapNonEmptyPtr(row, "text_tail"),
 		AttachmentsJSON: mapNonEmptyPtr(row, "attachments_json"),
+	})
+}
+
+func pushThreadMessageRow(row map[string]any, out *[]RawThreadMessage) {
+	tid := mapNonEmptyPtr(row, "thread_id")
+	mid := mapNonEmptyPtr(row, "message_id")
+	text := mapNonEmptyPtr(row, "text")
+	if tid == nil || mid == nil || text == nil {
+		return
+	}
+	role := strings.ToLower(strings.TrimSpace(mapStr(row, "role")))
+	if role != "user" && role != "assistant" {
+		return
+	}
+	*out = append(*out, RawThreadMessage{
+		ThreadID:        *tid,
+		MessageID:       *mid,
+		Role:            role,
+		CreatedAt:       mapStr(row, "created_at"),
+		Text:            *text,
+		AttachmentsJSON: mapNonEmptyPtr(row, "attachments_json"),
+		TotalTurns:      int(mapUint32(row, "total_turns")),
 	})
 }
 

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/board"
@@ -624,5 +625,130 @@ func TestFSArtifactStoreRustLayoutCompatibility(t *testing.T) {
 	var decodedComments []artifacts.Comment
 	if err := json.Unmarshal(commentBytes, &decodedComments); err != nil || len(decodedComments) != 1 || !decodedComments[0].Resolved {
 		t.Fatalf("comments.json must be top-level JSON array, got: %s (err=%v)", string(commentBytes), err)
+	}
+}
+
+func TestFSBoardStoreThreadContextsValidationSymlinksEvictionAndPurge(t *testing.T) {
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	bs, err := OpenFSBoardStore(stateDir)
+	if err != nil {
+		t.Fatalf("OpenFSBoardStore: %v", err)
+	}
+
+	makeCtx := func(tid, text string) (string, []byte) {
+		tc := board.ThreadContext{
+			ThreadID: tid,
+			Messages: []board.ThreadContextMessage{
+				{ID: "m1", Role: "user", Text: "Question for " + tid, CreatedAt: "2026-12-20T01:00:00Z"},
+				{ID: "m2", Role: "assistant", Text: text, CreatedAt: "2026-12-20T01:01:00Z"},
+			},
+			TotalTurns: 2,
+		}
+		raw, mErr := json.Marshal(tc)
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		sum := sha256.Sum256(raw)
+		return hex.EncodeToString(sum[:]), raw
+	}
+
+	// 1. Happy path: StoreContext -> HasContext -> ReadContext (case-insensitive digest).
+	sha1, raw1 := makeCtx("thr-1", "Detailed assistant answer")
+	if storeErr := bs.StoreContext("box-ctx", strings.ToUpper(sha1), raw1); storeErr != nil {
+		t.Fatalf("StoreContext: %v", storeErr)
+	}
+	if !bs.HasContext("box-ctx", sha1) || !bs.HasContext("box-ctx", strings.ToUpper(sha1)) {
+		t.Fatalf("HasContext returned false for stored digest")
+	}
+	got, readErr := bs.ReadContext("box-ctx", sha1)
+	if readErr != nil || got.ThreadID != "thr-1" || len(got.Messages) != 2 || got.Messages[1].Text != "Detailed assistant answer" {
+		t.Fatalf("ReadContext mismatch: (%+v, %v)", got, readErr)
+	}
+
+	// 2. SHA-256 mismatch rejected.
+	if mismatchErr := bs.StoreContext("box-ctx", strings.Repeat("0", 64), raw1); mismatchErr == nil {
+		t.Fatalf("expected SHA-256 mismatch error")
+	}
+
+	// 3. Invalid role & malformed JSON rejected.
+	badRole := []byte(`{"thread_id":"thr-1","messages":[{"id":"m1","role":"system","text":"nope","created_at":"2026-12-20T01:00:00Z"}]}`)
+	badRoleSum := sha256.Sum256(badRole)
+	if roleErr := bs.StoreContext("box-ctx", hex.EncodeToString(badRoleSum[:]), badRole); roleErr == nil {
+		t.Fatalf("expected invalid role error")
+	}
+	badJSON := []byte(`{not-json`)
+	badJSONSum := sha256.Sum256(badJSON)
+	if jsonErr := bs.StoreContext("box-ctx", hex.EncodeToString(badJSONSum[:]), badJSON); jsonErr == nil {
+		t.Fatalf("expected invalid JSON error")
+	}
+
+	// 4. Symlink refusal on machine context dir.
+	outsideDir := filepath.Join(tmp, "outside-ctx")
+	if mkErr := os.MkdirAll(outsideDir, 0o700); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	if symErr := os.Symlink(outsideDir, filepath.Join(stateDir, "board", "contexts", "box-sym")); symErr != nil {
+		t.Fatal(symErr)
+	}
+	if symStoreErr := bs.StoreContext("box-sym", sha1, raw1); symStoreErr == nil {
+		t.Fatalf("expected symlink refusal for box-sym")
+	}
+	if bs.HasContext("box-sym", sha1) {
+		t.Fatalf("HasContext must return false through symlink")
+	}
+
+	// 5. 64-file LRU eviction (oldest mtime evicted first).
+	evictHost := "box-evict"
+	shas := make([]string, 0, maxBoardContextsPerHost+2)
+	for i := range maxBoardContextsPerHost + 2 {
+		s, raw := makeCtx(fmt.Sprintf("thr-e-%03d", i), fmt.Sprintf("reply %d", i))
+		if evErr := bs.StoreContext(evictHost, s, raw); evErr != nil {
+			t.Fatalf("StoreContext #%d: %v", i, evErr)
+		}
+		// Set deterministic strictly increasing mtimes so oldest two are unambiguously #0 and #1.
+		p := filepath.Join(stateDir, "board", "contexts", evictHost, s+".json")
+		mt := time.Unix(1_700_000_000+int64(i)*10, 0)
+		if chErr := os.Chtimes(p, mt, mt); chErr != nil {
+			t.Fatal(chErr)
+		}
+		shas = append(shas, s)
+	}
+	// Trigger one final cap check via another store or verify count == 64.
+	entries, err := os.ReadDir(filepath.Join(stateDir, "board", "contexts", evictHost))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != maxBoardContextsPerHost {
+		t.Fatalf("expected %d context files after eviction, got %d", maxBoardContextsPerHost, len(entries))
+	}
+	if bs.HasContext(evictHost, shas[0]) || bs.HasContext(evictHost, shas[1]) {
+		t.Fatalf("expected oldest 2 context files to be evicted")
+	}
+	if !bs.HasContext(evictHost, shas[len(shas)-1]) {
+		t.Fatalf("expected newest context file to survive eviction")
+	}
+
+	// 6. Byte-cap eviction (verify total byte cap evicts oldest files).
+	bs.mu.Lock()
+	bs.enforceFileCapsLocked(filepath.Join(stateDir, "board", "contexts", evictHost), maxBoardContextsPerHost, 1024)
+	bs.mu.Unlock()
+	afterByteCap, err := os.ReadDir(filepath.Join(stateDir, "board", "contexts", evictHost))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterByteCap) >= maxBoardContextsPerHost {
+		t.Fatalf("expected byte cap eviction to reduce file count, still got %d", len(afterByteCap))
+	}
+
+	// 7. RemoveMachine purges contexts/<machine_id> immediately.
+	if !bs.RemoveMachine("box-ctx") {
+		t.Fatalf("expected RemoveMachine(box-ctx) to return true")
+	}
+	if bs.HasContext("box-ctx", sha1) {
+		t.Fatalf("expected box-ctx context to be purged on RemoveMachine")
+	}
+	if _, statErr := os.Lstat(filepath.Join(stateDir, "board", "contexts", "box-ctx")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected contexts/box-ctx dir removed, got err=%v", statErr)
 	}
 }

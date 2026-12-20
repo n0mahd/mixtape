@@ -5,6 +5,8 @@ package board
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -47,9 +49,26 @@ func DefaultCollectorConfig(home, machineName string) CollectorConfig {
 	}
 }
 
+// CollectedBoard bundles a validated MachineReport with its content-addressed
+// multi-turn ThreadContext JSON blobs keyed by lowercase SHA-256 hex digest.
+type CollectedBoard struct {
+	Report   coreboard.MachineReport
+	Contexts map[string][]byte
+}
+
 // CollectMachineBoard collects, secret-redacts, and validates this machine's Live Work Board snapshot.
 // Degrades gracefully to an empty valid MachineReport when sqlite3 or statev2.sqlite is absent.
 func CollectMachineBoard(ctx context.Context, cfg CollectorConfig) (coreboard.MachineReport, error) {
+	res, err := CollectMachineBoardWithContexts(ctx, cfg)
+	if err != nil {
+		return coreboard.MachineReport{}, err
+	}
+	return res.Report, nil
+}
+
+// CollectMachineBoardWithContexts collects, secret-redacts, and validates this machine's
+// Live Work Board snapshot along with content-addressed multi-turn ThreadContext blobs.
+func CollectMachineBoardWithContexts(ctx context.Context, cfg CollectorConfig) (CollectedBoard, error) {
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -73,7 +92,7 @@ func CollectMachineBoard(ctx context.Context, cfg CollectorConfig) (coreboard.Ma
 
 	snap, found, err := ReadT3Snapshot(ctx, cfg.T3UserdataDir, cfg.SQLite3Bin, cfg.SQLiteTimeout)
 	if err != nil {
-		return coreboard.MachineReport{}, err
+		return CollectedBoard{}, err
 	}
 	if !found {
 		empty := coreboard.MachineReport{
@@ -90,16 +109,16 @@ func CollectMachineBoard(ctx context.Context, cfg CollectorConfig) (coreboard.Ma
 		}
 		empty.Sanitize()
 		if valErr := empty.Validate(); valErr != nil {
-			return coreboard.MachineReport{}, fmt.Errorf("empty board report invalid: %w", valErr)
+			return CollectedBoard{}, fmt.Errorf("empty board report invalid: %w", valErr)
 		}
-		return empty, nil
+		return CollectedBoard{Report: empty, Contexts: map[string][]byte{}}, nil
 	}
 
 	nowISO := coreboard.UnixSecsToISO8601(collectedAt)
 	bundle := collectProjects(snap.Projects)
-	threads := collectThreads(&snap, attDir, bundle.projectHasBoard, nowISO)
+	threads, contexts := collectThreads(&snap, attDir, bundle.projectHasBoard, nowISO)
 	coords := assignCoordinators(threads, bundle.projectHasBoard, nowISO)
-	waiting := collectWaitingOnYou(threads, snap.WorkflowWaits, &bundle, coords, machineID, machineName, envID, nowISO)
+	waiting := collectWaitingOnYou(threads, snap.WorkflowWaits, &bundle, coords, contexts, machineID, machineName, envID, nowISO)
 
 	report := coreboard.MachineReport{
 		SchemaVersion:        coreboard.SchemaVersion,
@@ -117,9 +136,10 @@ func CollectMachineBoard(ctx context.Context, cfg CollectorConfig) (coreboard.Ma
 	report.Sanitize()
 	trimToReportBudget(&report)
 	if valErr := report.Validate(); valErr != nil {
-		return coreboard.MachineReport{}, fmt.Errorf("assembled board report failed validation: %w", valErr)
+		return CollectedBoard{}, fmt.Errorf("assembled board report failed validation: %w", valErr)
 	}
-	return report, nil
+	pruneUnreferencedContexts(&report, contexts)
+	return CollectedBoard{Report: report, Contexts: contexts}, nil
 }
 
 type parsedProjectBoard struct {
@@ -204,6 +224,7 @@ type threadIndexes struct {
 	blockerItemsByThread map[string][]*RawBlockerTurnItem
 	htmlRendersByThread  map[string][]*RawHTMLRender
 	assistantByThread    map[string]*RawAssistantMessage
+	threadMsgsByThread   map[string][]*RawThreadMessage
 }
 
 func indexSnapshot(snap *T3SqliteSnapshot) threadIndexes {
@@ -214,6 +235,7 @@ func indexSnapshot(snap *T3SqliteSnapshot) threadIndexes {
 		blockerItemsByThread: make(map[string][]*RawBlockerTurnItem),
 		htmlRendersByThread:  make(map[string][]*RawHTMLRender),
 		assistantByThread:    make(map[string]*RawAssistantMessage, len(snap.AssistantMessages)),
+		threadMsgsByThread:   make(map[string][]*RawThreadMessage),
 	}
 	for _, r := range snap.LatestRuns {
 		idx.latestRuns[r.ThreadID] = r.Status
@@ -242,12 +264,17 @@ func indexSnapshot(snap *T3SqliteSnapshot) threadIndexes {
 		m := &snap.AssistantMessages[i]
 		idx.assistantByThread[m.ThreadID] = m
 	}
+	for i := range snap.ThreadMessages {
+		m := &snap.ThreadMessages[i]
+		idx.threadMsgsByThread[m.ThreadID] = append(idx.threadMsgsByThread[m.ThreadID], m)
+	}
 	return idx
 }
 
-func collectThreads(snap *T3SqliteSnapshot, attDir string, projectHasBoard map[string]bool, nowISO string) []coreboard.Thread {
+func collectThreads(snap *T3SqliteSnapshot, attDir string, projectHasBoard map[string]bool, nowISO string) ([]coreboard.Thread, map[string][]byte) {
 	idx := indexSnapshot(snap)
 	threads := []coreboard.Thread{}
+	contexts := make(map[string][]byte)
 	seen := make(map[string]bool)
 
 	for i := range snap.Threads {
@@ -260,12 +287,12 @@ func collectThreads(snap *T3SqliteSnapshot, attDir string, projectHasBoard map[s
 			continue
 		}
 		seen[raw.ThreadID] = true
-		threads = append(threads, buildBoardThread(raw, &idx, attDir, projectHasBoard, nowISO))
+		threads = append(threads, buildBoardThread(raw, &idx, attDir, projectHasBoard, nowISO, contexts))
 	}
-	return threads
+	return threads, contexts
 }
 
-func buildBoardThread(raw *RawThread, idx *threadIndexes, attDir string, projectHasBoard map[string]bool, nowISO string) coreboard.Thread {
+func buildBoardThread(raw *RawThread, idx *threadIndexes, attDir string, projectHasBoard map[string]bool, nowISO string, contexts map[string][]byte) coreboard.Thread {
 	tid := raw.ThreadID
 	var parentID *string
 	if raw.ParentThreadID != nil && coreboard.IsValidT3ID(*raw.ParentThreadID) {
@@ -289,7 +316,9 @@ func buildBoardThread(raw *RawThread, idx *threadIndexes, attDir string, project
 		prs = parsePullRequests(*raw.PullRequestsJSON)
 	}
 	assistantMsg := idx.assistantByThread[tid]
-	previews := collectThreadPreviews(idx.htmlRendersByThread[tid], assistantMsg, attDir)
+	threadMsgs := idx.threadMsgsByThread[tid]
+	previews := collectThreadPreviews(idx.htmlRendersByThread[tid], assistantMsg, threadMsgs, attDir)
+	contextRef := buildThreadContextRef(tid, threadMsgs, contexts)
 	blockers := collectThreadBlockers(idx.blockerItemsByThread[tid], idx.reqsByThread[tid])
 
 	status := coreboard.ThreadWaitingOnYou
@@ -353,11 +382,96 @@ func buildBoardThread(raw *RawThread, idx *threadIndexes, attDir string, project
 		Blockers:             blockers,
 		Previews:             previews,
 		LastAssistantSnippet: lastSnippet,
+		ContextRef:           contextRef,
 		IsCoordinator:        isCoordinator,
 	}
 }
 
-func collectThreadPreviews(htmlRenders []*RawHTMLRender, assistantMsg *RawAssistantMessage, attDir string) []coreboard.PreviewRef {
+func buildThreadContextRef(threadID string, rawMsgs []*RawThreadMessage, contexts map[string][]byte) *coreboard.ThreadContextRef {
+	if len(rawMsgs) == 0 || !coreboard.IsValidT3ID(threadID) {
+		return nil
+	}
+	ordered := slices.Clone(rawMsgs)
+	slices.SortFunc(ordered, func(a, b *RawThreadMessage) int {
+		if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.MessageID, b.MessageID)
+	})
+	msgs := make([]coreboard.ThreadContextMessage, 0, len(ordered))
+	totalTurns := len(ordered)
+	for i, m := range ordered {
+		if m.TotalTurns > totalTurns {
+			totalTurns = m.TotalTurns
+		}
+		id := strings.TrimSpace(m.MessageID)
+		if !coreboard.IsValidT3ID(id) {
+			id = fmt.Sprintf("msg-%d", i+1)
+		}
+		msgs = append(msgs, coreboard.ThreadContextMessage{
+			ID:        id,
+			Role:      m.Role,
+			Text:      m.Text,
+			CreatedAt: m.CreatedAt,
+		})
+	}
+	return encodeThreadContext(coreboard.ThreadContext{
+		ThreadID:   threadID,
+		Messages:   msgs,
+		TotalTurns: totalTurns,
+	}, contexts)
+}
+
+func encodeThreadContext(tc coreboard.ThreadContext, contexts map[string][]byte) *coreboard.ThreadContextRef {
+	tc.Sanitize()
+	if len(tc.Messages) == 0 || tc.Validate() != nil {
+		return nil
+	}
+	rawJSON, err := json.Marshal(tc)
+	if err != nil || len(rawJSON) == 0 || len(rawJSON) > coreboard.MaxThreadContextBytes {
+		return nil
+	}
+	sum := sha256.Sum256(rawJSON)
+	shaHex := hex.EncodeToString(sum[:])
+	contexts[shaHex] = rawJSON
+	return &coreboard.ThreadContextRef{
+		SHA256:       shaHex,
+		MessageCount: len(tc.Messages),
+		ByteLen:      len(rawJSON),
+	}
+}
+
+func cloneContextRef(ref *coreboard.ThreadContextRef) *coreboard.ThreadContextRef {
+	if ref == nil {
+		return nil
+	}
+	cp := *ref
+	return &cp
+}
+
+func pruneUnreferencedContexts(report *coreboard.MachineReport, contexts map[string][]byte) {
+	if len(contexts) == 0 {
+		return
+	}
+	referenced := make(map[string]struct{})
+	for _, t := range report.Threads {
+		if t.ContextRef != nil {
+			referenced[strings.ToLower(t.ContextRef.SHA256)] = struct{}{}
+		}
+	}
+	for _, n := range report.WaitingOnYou {
+		if n.ContextRef != nil {
+			referenced[strings.ToLower(n.ContextRef.SHA256)] = struct{}{}
+		}
+	}
+	for sha := range contexts {
+		if _, ok := referenced[sha]; !ok {
+			delete(contexts, sha)
+		}
+	}
+}
+
+func collectThreadPreviews(htmlRenders []*RawHTMLRender, assistantMsg *RawAssistantMessage, threadMsgs []*RawThreadMessage, attDir string) []coreboard.PreviewRef {
 	previews := []coreboard.PreviewRef{}
 	seen := make(map[string]bool)
 	for _, r := range htmlRenders {
@@ -377,6 +491,25 @@ func collectThreadPreviews(htmlRenders []*RawHTMLRender, assistantMsg *RawAssist
 			if !seen[p.AttachmentID] {
 				seen[p.AttachmentID] = true
 				previews = append(previews, p)
+			}
+		}
+	}
+	// Also scan recent thread messages newest-first so images attached in earlier
+	// turns of the same thread are included.
+	if threadMsgs != nil {
+		for i := len(threadMsgs) - 1; i >= 0 && len(previews) < coreboard.MaxPreviewsPerItem; i-- {
+			m := threadMsgs[i]
+			if m == nil || m.AttachmentsJSON == nil {
+				continue
+			}
+			for _, p := range parseImagePreviews(*m.AttachmentsJSON, attDir) {
+				if len(previews) >= coreboard.MaxPreviewsPerItem {
+					break
+				}
+				if !seen[p.AttachmentID] {
+					seen[p.AttachmentID] = true
+					previews = append(previews, p)
+				}
 			}
 		}
 	}
@@ -443,11 +576,16 @@ func collectWaitingOnYou(
 	workflowWaits []RawWorkflowWait,
 	bundle *projectBundle,
 	projectCoordinator map[string]string,
+	contexts map[string][]byte,
 	machineID, machineName string,
 	envID *string,
 	nowISO string,
 ) []coreboard.NeedItem {
 	waiting := []coreboard.NeedItem{}
+	threadByID := make(map[string]*coreboard.Thread, len(threads))
+	for i := range threads {
+		threadByID[threads[i].ThreadID] = &threads[i]
+	}
 
 	for i := range threads {
 		t := &threads[i]
@@ -492,6 +630,7 @@ func collectWaitingOnYou(
 				WorkflowRunID:    cloneStrPtr(b.WorkflowRunID),
 				WorkflowWaitName: cloneStrPtr(b.WorkflowWaitName),
 				Previews:         previews,
+				ContextRef:       cloneContextRef(t.ContextRef),
 				UpdatedAt:        t.UpdatedAt,
 				SourcePriority:   coreboard.NeedsYouPriority(b.Kind),
 			})
@@ -500,6 +639,29 @@ func collectWaitingOnYou(
 
 	for i := range workflowWaits {
 		if need, ok := needFromWorkflowWait(&workflowWaits[i], machineID, machineName, envID); ok {
+			if t := threadByID[need.ThreadID]; t != nil {
+				need.ContextRef = cloneContextRef(t.ContextRef)
+				if len(need.Previews) == 0 && len(t.Previews) > 0 {
+					need.Previews = slices.Clone(t.Previews)
+				}
+			} else if coreboard.IsValidT3ID(need.ThreadID) {
+				body := strings.TrimSpace(need.ContextSnippet)
+				if body == "" {
+					body = strings.TrimSpace(need.Headline)
+				}
+				if body != "" {
+					need.ContextRef = encodeThreadContext(coreboard.ThreadContext{
+						ThreadID: need.ThreadID,
+						Messages: []coreboard.ThreadContextMessage{{
+							ID:        "msg-1",
+							Role:      "assistant",
+							Text:      body,
+							CreatedAt: need.UpdatedAt,
+						}},
+						TotalTurns: 1,
+					}, contexts)
+				}
+			}
 			waiting = append(waiting, need)
 		}
 	}
@@ -507,6 +669,7 @@ func collectWaitingOnYou(
 	for _, pb := range bundle.parsedBoards {
 		coordTID := projectCoordinator[pb.projectID]
 		canReply := coreboard.IsValidT3ID(coordTID)
+		coordThread := threadByID[coordTID]
 		for idx, item := range pb.parsed.WaitingOnYou {
 			ctxSnippet := ""
 			if item.Detail != nil {
@@ -515,6 +678,14 @@ func collectWaitingOnYou(
 			choices := slices.Clone(item.Choices)
 			if choices == nil {
 				choices = []string{}
+			}
+			previews := []coreboard.PreviewRef{}
+			var ctxRef *coreboard.ThreadContextRef
+			if coordThread != nil {
+				ctxRef = cloneContextRef(coordThread.ContextRef)
+				if len(coordThread.Previews) > 0 {
+					previews = slices.Clone(coordThread.Previews)
+				}
 			}
 			waiting = append(waiting, coreboard.NeedItem{
 				ID:             fmt.Sprintf("boardmd:%s:%d", pb.projectID, idx),
@@ -528,7 +699,8 @@ func collectWaitingOnYou(
 				Kind:           coreboard.BlockerBoardMdWaiting,
 				Choices:        choices,
 				CanReplyViaCLI: canReply,
-				Previews:       []coreboard.PreviewRef{},
+				Previews:       previews,
+				ContextRef:     ctxRef,
 				UpdatedAt:      "",
 				SourcePriority: coreboard.NeedsYouPriority(coreboard.BlockerBoardMdWaiting),
 			})

@@ -26,6 +26,9 @@ const (
 	maxBoardPreviewBytes    = 4 << 20
 	maxBoardPreviewsPerHost = 64
 	maxBoardPreviewTotal    = 32 << 20
+	maxBoardContextBytes    = board.MaxThreadContextBytes
+	maxBoardContextsPerHost = 64
+	maxBoardContextTotal    = 16 << 20
 	maxEnvironmentIDBytes   = 256
 )
 
@@ -132,12 +135,13 @@ type persistedBoardState struct {
 }
 
 // FSBoardStore is the durable filesystem implementation of board.Store persisted
-// under <stateDir>/board/{state.json, previews/<machine_id>/<file>} with 0700/0600
-// permissions and strict symlink refusal.
+// under <stateDir>/board/{state.json, previews/<machine_id>/<file>, contexts/<machine_id>/<sha256>.json}
+// with 0700/0600 permissions and strict symlink refusal.
 type FSBoardStore struct {
 	dir        string
 	statePath  string
 	previewDir string
+	contextDir string
 
 	mu            sync.Mutex
 	reports       map[string]board.MachineReport
@@ -150,16 +154,24 @@ type FSBoardStore struct {
 func OpenFSBoardStore(stateDir string) (*FSBoardStore, error) {
 	dir := filepath.Join(stateDir, "board")
 	previewDir := filepath.Join(dir, "previews")
+	contextDir := filepath.Join(dir, "contexts")
 	if err := os.MkdirAll(previewDir, 0o700); err != nil {
 		return nil, board.StoreError{Kind: board.StoreErrFailed, Message: err.Error()}
 	}
 	if ok, err := checkNoSymlinksUnder(stateDir, previewDir, false); err != nil || !ok {
 		return nil, board.StoreError{Kind: board.StoreErrFailed, Message: "board store directory contains a symlink"}
 	}
+	if err := os.MkdirAll(contextDir, 0o700); err != nil {
+		return nil, board.StoreError{Kind: board.StoreErrFailed, Message: err.Error()}
+	}
+	if ok, err := checkNoSymlinksUnder(stateDir, contextDir, false); err != nil || !ok {
+		return nil, board.StoreError{Kind: board.StoreErrFailed, Message: "board context directory contains a symlink"}
+	}
 	s := &FSBoardStore{
 		dir:        dir,
 		statePath:  filepath.Join(dir, "state.json"),
 		previewDir: previewDir,
+		contextDir: contextDir,
 		reports:    make(map[string]board.MachineReport),
 		pending:    make(map[string][]board.ActionRequest),
 		claimed:    make(map[string]persistedBoardLease),
@@ -309,6 +321,11 @@ func (s *FSBoardStore) RemoveMachine(machineID string) bool {
 		pDir := filepath.Join(s.previewDir, machineID)
 		if _, err := os.Lstat(pDir); err == nil {
 			removeSealedQuiet(pDir)
+			removed = true
+		}
+		cDir := filepath.Join(s.contextDir, machineID)
+		if _, err := os.Lstat(cDir); err == nil {
+			removeSealedQuiet(cDir)
 			removed = true
 		}
 	}
@@ -500,7 +517,7 @@ func (s *FSBoardStore) StorePreview(machineID, file string, data []byte, expecte
 	if err := safefs.WriteAtomicPath(dst, data, 0o600); err != nil {
 		return board.StoreError{Kind: board.StoreErrFailed, Message: err.Error()}
 	}
-	s.enforcePreviewCapsLocked(mDir)
+	s.enforceFileCapsLocked(mDir, maxBoardPreviewsPerHost, maxBoardPreviewTotal)
 	return nil
 }
 
@@ -543,17 +560,107 @@ func (s *FSBoardStore) ReadPreview(machineID, file string) ([]byte, error) {
 	return safefs.ReadBoundedRegular(full, maxBoardPreviewBytes)
 }
 
-func (s *FSBoardStore) enforcePreviewCapsLocked(machineDir string) {
+// StoreContext verifies machineID, sha256Hex, SHA-256 content match, and ThreadContext
+// validity, then atomically writes <state>/board/contexts/<machineID>/<sha256>.json at
+// mode 0600 (refusing symlinks) and enforces per-machine 64-file and 16 MiB caps.
+func (s *FSBoardStore) StoreContext(machineID, sha256Hex string, data []byte) error {
+	if !board.IsValidMachineID(machineID) {
+		return board.StoreError{Kind: board.StoreErrInvalid, Message: "invalid machine_id"}
+	}
+	if !board.IsValidSHA256Hex(sha256Hex) {
+		return board.StoreError{Kind: board.StoreErrInvalid, Message: "invalid context sha256"}
+	}
+	if len(data) == 0 || len(data) > maxBoardContextBytes {
+		return board.StoreError{Kind: board.StoreErrInvalid, Message: "thread context exceeds 128 KiB limit"}
+	}
+	shaLower := strings.ToLower(sha256Hex)
+	sum := sha256.Sum256(data)
+	if hex.EncodeToString(sum[:]) != shaLower {
+		return board.StoreError{Kind: board.StoreErrInvalid, Message: "context SHA-256 mismatch"}
+	}
+	var ctx board.ThreadContext
+	if err := json.Unmarshal(data, &ctx); err != nil {
+		return board.StoreError{Kind: board.StoreErrInvalid, Message: "invalid thread context JSON"}
+	}
+	if err := ctx.Validate(); err != nil {
+		return board.StoreError{Kind: board.StoreErrInvalid, Message: err.Error()}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mDir := filepath.Join(s.contextDir, machineID)
+	if err := os.MkdirAll(mDir, 0o700); err != nil {
+		return board.StoreError{Kind: board.StoreErrFailed, Message: err.Error()}
+	}
+	dst := filepath.Join(mDir, shaLower+".json")
+	if ok, err := checkNoSymlinksUnder(s.dir, dst, true); err != nil || !ok {
+		return board.StoreError{Kind: board.StoreErrFailed, Message: "context path contains a symlink"}
+	}
+	if err := safefs.WriteAtomicPath(dst, data, 0o600); err != nil {
+		return board.StoreError{Kind: board.StoreErrFailed, Message: err.Error()}
+	}
+	s.enforceFileCapsLocked(mDir, maxBoardContextsPerHost, maxBoardContextTotal)
+	return nil
+}
+
+// HasContext reports whether <state>/board/contexts/<machineID>/<sha256>.json exists as a regular file.
+func (s *FSBoardStore) HasContext(machineID, sha256Hex string) bool {
+	if !board.IsValidMachineID(machineID) || !board.IsValidSHA256Hex(sha256Hex) {
+		return false
+	}
+	full := filepath.Join(s.contextDir, machineID, strings.ToLower(sha256Hex)+".json")
+	ok, err := checkNoSymlinksUnder(s.dir, full, false)
+	if err != nil || !ok {
+		return false
+	}
+	fi, err := os.Lstat(full)
+	if err != nil || fi == nil {
+		return false
+	}
+	return fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular()
+}
+
+// ReadContext reads and validates a stored ThreadContext blob, refusing symlinks and traversal.
+func (s *FSBoardStore) ReadContext(machineID, sha256Hex string) (*board.ThreadContext, error) {
+	if !board.IsValidMachineID(machineID) {
+		return nil, board.StoreError{Kind: board.StoreErrInvalid, Message: "invalid machine_id"}
+	}
+	if !board.IsValidSHA256Hex(sha256Hex) {
+		return nil, board.StoreError{Kind: board.StoreErrInvalid, Message: "invalid context sha256"}
+	}
+	full := filepath.Join(s.contextDir, machineID, strings.ToLower(sha256Hex)+".json")
+	ok, err := checkNoSymlinksUnder(s.dir, full, false)
+	if err != nil {
+		return nil, board.StoreError{Kind: board.StoreErrFailed, Message: "context path contains a symlink"}
+	}
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	data, err := safefs.ReadBoundedRegular(full, maxBoardContextBytes)
+	if err != nil {
+		return nil, err
+	}
+	var ctx board.ThreadContext
+	if err := json.Unmarshal(data, &ctx); err != nil {
+		return nil, board.StoreError{Kind: board.StoreErrInvalid, Message: "invalid thread context JSON"}
+	}
+	if err := ctx.Validate(); err != nil {
+		return nil, board.StoreError{Kind: board.StoreErrInvalid, Message: err.Error()}
+	}
+	return &ctx, nil
+}
+
+func (s *FSBoardStore) enforceFileCapsLocked(machineDir string, maxFiles int, maxTotal uint64) {
 	entries, err := os.ReadDir(machineDir)
 	if err != nil {
 		return
 	}
-	type previewInfo struct {
+	type fileInfo struct {
 		path  string
 		size  uint64
 		mtime int64
 	}
-	files := make([]previewInfo, 0, len(entries))
+	files := make([]fileInfo, 0, len(entries))
 	var total uint64
 	for _, e := range entries {
 		if isTempName(e.Name()) {
@@ -565,7 +672,7 @@ func (s *FSBoardStore) enforcePreviewCapsLocked(machineDir string) {
 			continue
 		}
 		sz := uint64(fi.Size()) // #nosec G115 -- non-negative checked above
-		files = append(files, previewInfo{path: full, size: sz, mtime: fi.ModTime().UnixNano()})
+		files = append(files, fileInfo{path: full, size: sz, mtime: fi.ModTime().UnixNano()})
 		total += sz
 	}
 	// Evict oldest files first when exceeding per-machine file count or total byte cap.
@@ -575,7 +682,7 @@ func (s *FSBoardStore) enforcePreviewCapsLocked(machineDir string) {
 		}
 		return files[i].path < files[j].path
 	})
-	for len(files) > 0 && (len(files) > maxBoardPreviewsPerHost || total > maxBoardPreviewTotal) {
+	for len(files) > 0 && (len(files) > maxFiles || total > maxTotal) {
 		victim := files[0]
 		files = files[1:]
 		if err := os.Remove(victim.path); err == nil {

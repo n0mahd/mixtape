@@ -75,6 +75,7 @@ func (s SecretToken) MarshalText() ([]byte, error) {
 type SyncTransport interface {
 	PostReport(ctx context.Context, report coreboard.MachineReport) (coreboard.ReportResponse, error)
 	PutPreview(ctx context.Context, filename string, data []byte) error
+	PutContext(ctx context.Context, sha256Hex string, data []byte) error
 	PostActionResult(ctx context.Context, actionID string, result coreboard.ActionResult) error
 }
 
@@ -133,6 +134,15 @@ func (c *HubClient) PutPreview(ctx context.Context, filename string, data []byte
 		return fmt.Errorf("invalid preview filename %q", filename)
 	}
 	_, err := c.do(ctx, http.MethodPut, "/api/board/previews/"+url.PathEscape(filename), "application/octet-stream", data)
+	return err
+}
+
+// PutContext sends PUT <hub>/api/board/contexts/<sha256> with application/json body.
+func (c *HubClient) PutContext(ctx context.Context, sha256Hex string, data []byte) error {
+	if !coreboard.IsValidSHA256Hex(sha256Hex) {
+		return fmt.Errorf("invalid context sha256 %q", sha256Hex)
+	}
+	_, err := c.do(ctx, http.MethodPut, "/api/board/contexts/"+url.PathEscape(strings.ToLower(sha256Hex)), "application/json", data)
 	return err
 }
 

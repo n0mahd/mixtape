@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	coreboard "github.com/n0mahd/mixtape/internal/core/board"
@@ -153,6 +154,7 @@ type SyncOutcome struct {
 	Kind             SyncOutcomeKind
 	Changed          bool
 	PreviewsUploaded int
+	ContextsUploaded int
 	ActionsExecuted  int
 }
 
@@ -189,10 +191,11 @@ func SyncOnce(
 		return SyncOutcome{Kind: SyncSkipped}, nil
 	}
 
-	report, err := CollectMachineBoard(ctx, collectorCfg)
+	collected, err := CollectMachineBoardWithContexts(ctx, collectorCfg)
 	if err != nil {
 		return SyncOutcome{}, err
 	}
+	report := collected.Report
 	report.RemoteActionsEnabled = cfg.RemoteActionsEnabled
 
 	heartbeat := HeartbeatInterval
@@ -236,6 +239,21 @@ func SyncOnce(
 		}
 	}
 
+	contextsUploaded := 0
+	for _, sha := range answer.MissingContexts {
+		key := strings.ToLower(strings.TrimSpace(sha))
+		if !coreboard.IsValidSHA256Hex(key) {
+			continue
+		}
+		data, ok := collected.Contexts[key]
+		if !ok || len(data) == 0 {
+			continue
+		}
+		if putErr := transport.PutContext(ctx, key, data); putErr == nil {
+			contextsUploaded++
+		}
+	}
+
 	// OPT-IN LOCAL CONSENT GATE (fail-closed): NEVER execute remote actions unless
 	// local cfg.RemoteActionsEnabled == true, even if the hub returned actions.
 	actionsExecuted := 0
@@ -257,13 +275,21 @@ func SyncOnce(
 			actionsExecuted++
 		}
 		// Re-collect and push an updated report shortly after executing remote actions.
-		if updated, colErr := CollectMachineBoard(ctx, collectorCfg); colErr == nil {
-			updated.RemoteActionsEnabled = cfg.RemoteActionsEnabled
-			if _, repErr := transport.PostReport(ctx, updated); repErr == nil {
-				uCopy := updated
+		if updated, colErr := CollectMachineBoardWithContexts(ctx, collectorCfg); colErr == nil {
+			updated.Report.RemoteActionsEnabled = cfg.RemoteActionsEnabled
+			if repAns, repErr := transport.PostReport(ctx, updated.Report); repErr == nil {
+				uCopy := updated.Report
 				state.LastReport = &uCopy
 				state.LastUploadedAt = nowFn()
 				state.HasLastUploaded = true
+				for _, sha := range repAns.MissingContexts {
+					key := strings.ToLower(strings.TrimSpace(sha))
+					if data, ok := updated.Contexts[key]; ok && len(data) > 0 {
+						if putErr := transport.PutContext(ctx, key, data); putErr == nil {
+							contextsUploaded++
+						}
+					}
+				}
 			}
 		}
 	}
@@ -272,6 +298,7 @@ func SyncOnce(
 		Kind:             SyncSynced,
 		Changed:          answer.Changed,
 		PreviewsUploaded: previewsUploaded,
+		ContextsUploaded: contextsUploaded,
 		ActionsExecuted:  actionsExecuted,
 	}, nil
 }
