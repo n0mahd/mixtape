@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -194,5 +195,25 @@ func TestOpenRootNoSymlinkAncestorsRejectsSymlinkedAncestorAndTarget(t *testing.
 	}
 	if err = r.Close(); err != nil {
 		t.Fatalf("close root: %v", err)
+	}
+}
+
+func TestOpenRootNoSymlinkAncestorsAllowsSystemTmpRoot(t *testing.T) {
+	t.Parallel()
+
+	// On macOS /tmp, /var, /etc are top-level OS symlinks; on Linux they are real dirs.
+	// Passing /tmp directly must succeed on both platforms.
+	targets := []string{"/tmp", "/tmp/"}
+	if runtime.GOOS == "darwin" {
+		targets = append(targets, "/var", "/etc")
+	}
+	for _, dir := range targets {
+		r, err := OpenRootNoSymlinkAncestors(dir)
+		if err != nil {
+			t.Fatalf("OpenRootNoSymlinkAncestors(%q) failed: %v", dir, err)
+		}
+		if closeErr := r.Close(); closeErr != nil {
+			t.Fatalf("close root(%q): %v", dir, closeErr)
+		}
 	}
 }

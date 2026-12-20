@@ -52,6 +52,7 @@ func CheckNoSymlinksAlong(path string) error {
 	}
 
 	isAbs := strings.HasPrefix(path, "/")
+	mustBeDir := strings.HasSuffix(path, "/") && path != "/"
 	rawParts := strings.Split(path, "/")
 	parts := make([]string, 0, len(rawParts))
 	for _, part := range rawParts {
@@ -110,7 +111,7 @@ func CheckNoSymlinksAlong(path string) error {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%w: %s", ErrSymlink, cur)
 		}
-		if i < len(parts)-1 && !info.IsDir() {
+		if (i < len(parts)-1 || mustBeDir) && !info.IsDir() {
 			return fmt.Errorf("%w: %s", ErrNotDir, cur)
 		}
 	}
@@ -196,6 +197,36 @@ func trimTrailingSlashes(path string) string {
 		path = path[:len(path)-1]
 	}
 	return path
+}
+
+func hasParentTraversal(path string) bool {
+	for _, part := range strings.Split(path, "/") {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// splitRawParentBase splits a raw path into its parent directory and final
+// component without normalizing or collapsing ".." segments.
+func splitRawParentBase(path string) (parent, base string, err error) {
+	idx := strings.LastIndexByte(path, '/')
+	switch {
+	case idx < 0:
+		parent = "."
+		base = path
+	case idx == 0:
+		parent = "/"
+		base = path[1:]
+	default:
+		parent = path[:idx]
+		base = path[idx+1:]
+	}
+	if base == "" || base == "." || base == ".." {
+		return "", "", fmt.Errorf("%w: %s", ErrInvalidPath, path)
+	}
+	return parent, base, nil
 }
 
 func sameDeviceInode(a, b fs.FileInfo) (bool, error) {

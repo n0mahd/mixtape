@@ -49,8 +49,17 @@ func TestCheckNoSymlinksAlongCatchesAncestorsAndTraversal(t *testing.T) {
 	if err := CheckNoSymlinksAlong(filePath); err != nil {
 		t.Fatalf("CheckNoSymlinksAlong(real file) = %v, want nil", err)
 	}
+	if err := CheckNoSymlinksAlong(realDir + "/"); err != nil {
+		t.Fatalf("CheckNoSymlinksAlong(real dir with trailing slash) = %v, want nil", err)
+	}
+	if err := CheckNoSymlinksAlong("/"); err != nil {
+		t.Fatalf("CheckNoSymlinksAlong(/) = %v, want nil", err)
+	}
 	if err := CheckNoSymlinksAlong(filepath.Join(realDir, "not-yet-created", "file.json")); err != nil {
 		t.Fatalf("CheckNoSymlinksAlong(missing trailing) = %v, want nil", err)
+	}
+	if err := CheckNoSymlinksAlong(filepath.Join(realDir, "not-yet-created") + "/"); err != nil {
+		t.Fatalf("CheckNoSymlinksAlong(missing trailing dir) = %v, want nil", err)
 	}
 
 	cases := []struct {
@@ -61,7 +70,10 @@ func TestCheckNoSymlinksAlongCatchesAncestorsAndTraversal(t *testing.T) {
 		{"symlink_ancestor", filepath.Join(linkDir, "sub", "ok.txt"), ErrSymlink},
 		{"symlink_ancestor_missing_tail", filepath.Join(linkDir, "missing", "a.txt"), ErrSymlink},
 		{"symlink_target", linkFile, ErrSymlink},
+		{"symlink_target_trailing_slash", linkDir + "/", ErrSymlink},
 		{"file_as_intermediate", filepath.Join(filePath, "child"), ErrNotDir},
+		{"file_with_trailing_slash", filePath + "/", ErrNotDir},
+		{"file_with_multiple_trailing_slashes", filePath + "///", ErrNotDir},
 		{"parent_traversal", realDir + "/../escape.txt", ErrPathEscapes},
 		{"traversal_past_missing", base + "/missing/../../escape.txt", ErrPathEscapes},
 		{"empty_path", "", ErrInvalidPath},

@@ -231,3 +231,144 @@ func TestWriteAtomicReplacesSymlinkWithoutWritingThroughAndRefusesSymlinkParent(
 		t.Fatalf("WriteAtomic(link-sub/out.txt) = %v, want ErrSymlink", err)
 	}
 }
+
+func TestWriteAtomicPathRejectsSymlinkParentsAndTraversal(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	realParent := filepath.Join(base, "real")
+	realChild := filepath.Join(realParent, "child")
+	if err := os.MkdirAll(realChild, 0o700); err != nil {
+		t.Fatalf("mkdir realChild: %v", err)
+	}
+	linkParent := filepath.Join(base, "link-parent")
+	if err := os.Symlink(realParent, linkParent); err != nil {
+		t.Fatalf("symlink link-parent: %v", err)
+	}
+	victim := filepath.Join(base, "victim.txt")
+	if err := os.WriteFile(victim, []byte("untouched"), 0o600); err != nil {
+		t.Fatalf("write victim.txt: %v", err)
+	}
+
+	// Symlinked parent dir must fail with ErrSymlink.
+	if err := WriteAtomicPath(filepath.Join(linkParent, "out.txt"), []byte("bad"), 0o600); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("WriteAtomicPath(symlink parent) = %v, want ErrSymlink", err)
+	}
+	if _, err := os.Lstat(filepath.Join(realParent, "out.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("file was created through symlinked parent: err=%v", err)
+	}
+
+	// Symlinked grandparent dir must fail with ErrSymlink.
+	if err := WriteAtomicPath(filepath.Join(linkParent, "child", "deep.txt"), []byte("bad"), 0o600); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("WriteAtomicPath(symlink grandparent) = %v, want ErrSymlink", err)
+	}
+	if _, err := os.Lstat(filepath.Join(realChild, "deep.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("file was created through symlinked grandparent: err=%v", err)
+	}
+
+	// Raw parent traversal and symlink-dir/../file must fail with ErrPathEscapes.
+	traversals := []string{
+		realChild + "/../victim.txt",
+		linkParent + "/../victim.txt",
+		base + "/../escape.txt",
+		"../escape.txt",
+		realParent + "/..",
+	}
+	for _, p := range traversals {
+		if err := WriteAtomicPath(p, []byte("pwned"), 0o600); !errors.Is(err, ErrPathEscapes) {
+			t.Fatalf("WriteAtomicPath(%q) = %v, want ErrPathEscapes", p, err)
+		}
+	}
+
+	// Trailing slash and terminal dot must fail with ErrInvalidPath.
+	invalids := []string{
+		"",
+		realParent + "/",
+		realParent + "/.",
+		".",
+		"/",
+	}
+	for _, p := range invalids {
+		if err := WriteAtomicPath(p, []byte("bad"), 0o600); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("WriteAtomicPath(%q) = %v, want ErrInvalidPath", p, err)
+		}
+	}
+
+	gotVictim, err := os.ReadFile(victim) //nolint:gosec // G304: test path in t.TempDir()
+	if err != nil {
+		t.Fatalf("read victim: %v", err)
+	}
+	if !bytes.Equal(gotVictim, []byte("untouched")) {
+		t.Fatalf("victim.txt modified: %q", gotVictim)
+	}
+}
+
+func TestWriteAtomicMultiSegmentWalksPinnedChildRoots(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	nested := filepath.Join(dir, "a", "b", "c")
+	if err := os.MkdirAll(nested, 0o700); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+	if err := os.Symlink("b", filepath.Join(dir, "a", "link-b")); err != nil {
+		t.Fatalf("symlink link-b: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a", "not-a-dir"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("write not-a-dir: %v", err)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			t.Errorf("close root: %v", closeErr)
+		}
+	}()
+
+	// Deep multi-segment write succeeds via pinned child roots.
+	if err = WriteAtomic(root, "a/b/c/data.json", []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatalf("WriteAtomic(a/b/c/data.json): %v", err)
+	}
+	got, err := ReadFileCapped(root, "a/b/c/data.json", 1024)
+	if err != nil {
+		t.Fatalf("ReadFileCapped: %v", err)
+	}
+	if !bytes.Equal(got, []byte(`{"ok":true}`)) {
+		t.Fatalf("got %q, want %q", got, `{"ok":true}`)
+	}
+
+	// Overwriting nested file with mode 0 preserves mode.
+	if err = WriteAtomic(root, "a/b/c/data.json", []byte(`{"ok":2}`), 0); err != nil {
+		t.Fatalf("WriteAtomic(preserve mode): %v", err)
+	}
+	fi, err := os.Stat(filepath.Join(nested, "data.json"))
+	if err != nil {
+		t.Fatalf("stat nested data.json: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %04o, want 0600", fi.Mode().Perm())
+	}
+
+	// Mid-path symlink is rejected with ErrSymlink.
+	if err = WriteAtomic(root, "a/link-b/c/evil.txt", []byte("no"), 0o600); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("WriteAtomic(a/link-b/c/evil.txt) = %v, want ErrSymlink", err)
+	}
+	// Mid-path regular file is rejected with ErrNotDir.
+	if err = WriteAtomic(root, "a/not-a-dir/evil.txt", []byte("no"), 0o600); !errors.Is(err, ErrNotDir) {
+		t.Fatalf("WriteAtomic(a/not-a-dir/evil.txt) = %v, want ErrNotDir", err)
+	}
+
+	// Verify no temp files remain in nested directory.
+	entries, err := os.ReadDir(nested)
+	if err != nil {
+		t.Fatalf("ReadDir(nested): %v", err)
+	}
+	for _, e := range entries {
+		if _, isTmp := IsTempName(e.Name()); isTmp {
+			t.Fatalf("leftover temp file %q in nested dir", e.Name())
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"runtime"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -32,7 +33,11 @@ func OpenRoot(dir string) (*Root, error) {
 // OpenRootNoSymlinkAncestors verifies that no existing component along dir is
 // a symbolic link (via CheckNoSymlinksAlong), confirms dir itself is a real
 // directory, opens it as an *os.Root, and checks that the opened directory
-// matches the pre-open lstat (dev, ino) identity.
+// matches the pre-open (dev, ino) identity.
+//
+// On macOS (darwin), top-level OS symlinks (/tmp, /var, /etc) are resolved via
+// os.Stat when passed directly, aligning with crates/mixtape-fs/src/lock.rs,
+// while every other path uses strict os.Lstat.
 func OpenRootNoSymlinkAncestors(dir string) (*Root, error) {
 	if dir == "" || strings.ContainsRune(dir, 0) {
 		return nil, fmt.Errorf("%w: empty or NUL-containing root path", ErrInvalidPath)
@@ -41,7 +46,15 @@ func OpenRootNoSymlinkAncestors(dir string) (*Root, error) {
 	if err := CheckNoSymlinksAlong(dir); err != nil {
 		return nil, err
 	}
-	linfo, err := os.Lstat(dir)
+	var (
+		linfo fs.FileInfo
+		err   error
+	)
+	if runtime.GOOS == "darwin" && isDarwinRootSymlink(dir) {
+		linfo, err = os.Stat(dir)
+	} else {
+		linfo, err = os.Lstat(dir)
+	}
 	if err != nil {
 		return nil, err
 	}

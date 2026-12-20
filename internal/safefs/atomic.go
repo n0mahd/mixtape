@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 )
@@ -69,27 +68,19 @@ func WriteAtomic(root *os.Root, rel string, data []byte, mode fs.FileMode) (err 
 		return err
 	}
 
-	// Refuse writing through intra-root symlinked parent directories.
-	for i := range len(parts) - 1 {
-		prefix := strings.Join(parts[:i+1], "/")
-		info, lstatErr := root.Lstat(prefix)
-		if lstatErr != nil {
-			return lstatErr
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: %s", ErrSymlink, prefix)
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("%w: %s", ErrNotDir, prefix)
-		}
+	dirRoot, ownedRoot, err := openPinnedParentRoot(root, parts[:len(parts)-1])
+	if err != nil {
+		return err
+	}
+	if ownedRoot {
+		defer func() {
+			if closeErr := dirRoot.Close(); closeErr != nil && err == nil {
+				err = closeErr
+			}
+		}()
 	}
 
-	cleanRel := strings.Join(parts, "/")
 	base := parts[len(parts)-1]
-	parentDir := ""
-	if len(parts) > 1 {
-		parentDir = strings.Join(parts[:len(parts)-1], "/")
-	}
 
 	openPerm := fs.FileMode(0o600)
 	applyChmod := false
@@ -98,7 +89,7 @@ func WriteAtomic(root *os.Root, rel string, data []byte, mode fs.FileMode) (err 
 		applyChmod = true
 		chmodPerm = mode.Perm()
 	} else {
-		existing, lstatErr := root.Lstat(cleanRel)
+		existing, lstatErr := dirRoot.Lstat(base)
 		if lstatErr == nil && existing.Mode().IsRegular() {
 			applyChmod = true
 			chmodPerm = existing.Mode().Perm()
@@ -108,12 +99,8 @@ func WriteAtomic(root *os.Root, rel string, data []byte, mode fs.FileMode) (err 
 	}
 
 	tmpName := nextTempName(base)
-	tmpRel := tmpName
-	if parentDir != "" {
-		tmpRel = parentDir + "/" + tmpName
-	}
 
-	f, err := root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, openPerm)
+	f, err := dirRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, openPerm)
 	if err != nil {
 		return err
 	}
@@ -126,7 +113,7 @@ func WriteAtomic(root *os.Root, rel string, data []byte, mode fs.FileMode) (err 
 			}
 		}
 		if !renamed {
-			if rmErr := root.Remove(tmpRel); rmErr != nil && err == nil {
+			if rmErr := dirRoot.Remove(tmpName); rmErr != nil && err == nil {
 				err = rmErr
 			}
 		}
@@ -151,28 +138,105 @@ func WriteAtomic(root *os.Root, rel string, data []byte, mode fs.FileMode) (err 
 		return closeErr
 	}
 
-	if renameErr := root.Rename(tmpRel, cleanRel); renameErr != nil {
+	if renameErr := dirRoot.Rename(tmpName, base); renameErr != nil {
 		return renameErr
 	}
 	renamed = true
 
-	syncDirInRootBestEffort(root, parentDir)
+	syncDirInRootBestEffort(dirRoot, ".")
 	return nil
 }
 
-// WriteAtomicPath writes data atomically to path using an *os.Root opened on
-// path's parent directory and WriteAtomic.
+// openPinnedParentRoot walks intermediate path segments via pinned child
+// *os.Root handles, verifying each segment with Lstat (non-symlink dir) and
+// confirming the opened child root matches the pre-open (dev, ino) identity.
+func openPinnedParentRoot(root *os.Root, dirParts []string) (*os.Root, bool, error) {
+	if len(dirParts) == 0 {
+		return root, false, nil
+	}
+
+	cur := root
+	owned := false
+	for i, seg := range dirParts {
+		info, lstatErr := cur.Lstat(seg)
+		if lstatErr != nil {
+			if owned {
+				closeIgnored(cur)
+			}
+			return nil, false, lstatErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if owned {
+				closeIgnored(cur)
+			}
+			return nil, false, fmt.Errorf("%w: %s", ErrSymlink, strings.Join(dirParts[:i+1], "/"))
+		}
+		if !info.IsDir() {
+			if owned {
+				closeIgnored(cur)
+			}
+			return nil, false, fmt.Errorf("%w: %s", ErrNotDir, strings.Join(dirParts[:i+1], "/"))
+		}
+
+		child, openErr := cur.OpenRoot(seg)
+		if openErr != nil {
+			if owned {
+				closeIgnored(cur)
+			}
+			return nil, false, openErr
+		}
+
+		childInfo, statErr := child.Lstat(".")
+		if statErr != nil {
+			closeIgnored(child)
+			if owned {
+				closeIgnored(cur)
+			}
+			return nil, false, statErr
+		}
+		same, sameErr := sameDeviceInode(info, childInfo)
+		if sameErr != nil {
+			closeIgnored(child)
+			if owned {
+				closeIgnored(cur)
+			}
+			return nil, false, sameErr
+		}
+		if !same {
+			closeIgnored(child)
+			if owned {
+				closeIgnored(cur)
+			}
+			return nil, false, fmt.Errorf("%w: %s", ErrChanged, strings.Join(dirParts[:i+1], "/"))
+		}
+
+		if owned {
+			closeIgnored(cur)
+		}
+		cur = child
+		owned = true
+	}
+
+	return cur, owned, nil
+}
+
+// WriteAtomicPath writes data atomically to path after rejecting parent
+// traversal ("..") and trailing slashes on the raw path, opening the raw
+// parent directory via OpenRootNoSymlinkAncestors, and delegating to
+// WriteAtomic.
 func WriteAtomicPath(path string, data []byte, mode fs.FileMode) (err error) {
 	if path == "" || strings.ContainsRune(path, 0) || strings.HasSuffix(path, "/") {
 		return fmt.Errorf("%w: %s", ErrInvalidPath, path)
 	}
-	parent := filepath.Dir(path)
-	base := filepath.Base(path)
-	if base == "" || base == "." || base == ".." || base == "/" {
-		return fmt.Errorf("%w: %s", ErrInvalidPath, path)
+	if hasParentTraversal(path) {
+		return fmt.Errorf("%w: %s contains parent traversal", ErrPathEscapes, path)
+	}
+	parent, base, err := splitRawParentBase(path)
+	if err != nil {
+		return err
 	}
 
-	root, err := os.OpenRoot(parent)
+	root, err := OpenRootNoSymlinkAncestors(parent)
 	if err != nil {
 		return err
 	}
@@ -182,7 +246,7 @@ func WriteAtomicPath(path string, data []byte, mode fs.FileMode) (err error) {
 		}
 	}()
 
-	return WriteAtomic(root, base, data, mode)
+	return root.WriteAtomic(base, data, mode)
 }
 
 func syncDirInRootBestEffort(root *os.Root, dir string) {
