@@ -491,15 +491,16 @@ func TestSSHInstallArgsAndErrorMessages(t *testing.T) {
 }
 
 func TestHooksAndMCPReport(t *testing.T) {
-	// Use a realistic lowercase temp dir name (t.TempDir() embeds CamelCase+digits
-	// which trips high-entropy secret redaction on absolute hook command paths).
-	home, err := os.MkdirTemp("", "mixtape-hooks-")
+	// Use /tmp explicitly with a short lowercase prefix: t.TempDir() embeds
+	// CamelCase+digits and macOS's default $TMPDIR (/var/folders/<random>/T)
+	// contains a high-entropy segment that trips secret redaction on absolute paths.
+	home, err := os.MkdirTemp("/tmp", "mxtp-hm-*")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if rmErr := os.RemoveAll(home); rmErr != nil {
-			t.Errorf("remove temp home: %v", rmErr)
+		if cErr := os.RemoveAll(home); cErr != nil {
+			t.Errorf("cleanup: %v", cErr)
 		}
 	})
 	sourcesDir := filepath.Join(home, "sources")
