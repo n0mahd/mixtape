@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/core/kernel"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/signer"
@@ -147,14 +148,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	var notices []webviews.Notice
 	if s.state.Writer != nil {
 		waitingProps := s.state.Writer.Proposals.Waiting()
-		if len(waitingProps) > 0 {
-			notices = append(notices, webviews.Notice{
-				Text:     fmt.Sprintf("%s waiting from your machines or agents", webviews.Plural(len(waitingProps), "proposal", "proposals")),
-				Href:     "/proposals",
-				Action:   "Review",
-				Category: webviews.NoticeCategoryIncoming,
-			})
-		}
+		notices = append(notices, buildProposalHomeNotices(waitingProps)...)
 	}
 	outsideSkills := len(snap.Outside.Skills)
 	if outsideSkills > 0 {
@@ -320,8 +314,12 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		switch *page.Sync {
 		case webviews.SyncStatePaused:
 			pausedText := "Changes you save stay on the hub until you resume."
-			if s.hasUnsentChanges() {
-				pausedText = "What you saved isn't on your machines yet."
+			if n := s.unsentChangeCount(); n > 0 {
+				if n == 1 {
+					pausedText = "1 change isn't on your machines yet."
+				} else {
+					pausedText = fmt.Sprintf("%d changes aren't on your machines yet.", n)
+				}
 			}
 			syncNotice = &webviews.SyncNotice{
 				Kind: webviews.SyncNoticePaused,
@@ -386,18 +384,132 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) hasUnsentChanges() bool {
+func buildProposalHomeNotices(waiting []hubapi.StoredProposal) []webviews.Notice {
+	if len(waiting) == 0 {
+		return nil
+	}
+	var out []webviews.Notice
+	var agentHooks []hubapi.StoredProposal
+	type machineBucket struct {
+		notes  int
+		others map[string]int
+	}
+	byMachine := make(map[string]*machineBucket)
+	var machines []string
+	bucketOf := func(m string) *machineBucket {
+		if b, ok := byMachine[m]; ok {
+			return b
+		}
+		b := &machineBucket{others: make(map[string]int)}
+		byMachine[m] = b
+		machines = append(machines, m)
+		return b
+	}
+	for _, p := range waiting {
+		if p.AgentProposed && p.Proposal.Kind == catalog.ProposalHook {
+			agentHooks = append(agentHooks, p)
+			continue
+		}
+		b := bucketOf(p.Machine)
+		if p.Proposal.Kind == catalog.ProposalNote {
+			b.notes++
+		} else {
+			b.others[string(p.Proposal.Kind)]++
+		}
+	}
+	if len(agentHooks) == 1 {
+		only := agentHooks[0]
+		text := fmt.Sprintf("Hook proposal %s waits for approval", only.Proposal.Name)
+		if only.Machine != "" {
+			text = fmt.Sprintf("Hook proposal %s from %s waits for approval", only.Proposal.Name, only.Machine)
+		}
+		out = append(out, webviews.Notice{
+			Text:     text,
+			Href:     "/hooks#hook-proposals",
+			Action:   "Review",
+			Category: webviews.NoticeCategoryIncoming,
+		})
+	} else if len(agentHooks) > 1 {
+		out = append(out, webviews.Notice{
+			Text:     fmt.Sprintf("%d hook proposals wait for approval", len(agentHooks)),
+			Href:     "/hooks#hook-proposals",
+			Action:   "Review",
+			Category: webviews.NoticeCategoryIncoming,
+		})
+	}
+	sort.Strings(machines)
+	for _, machine := range machines {
+		b, ok := byMachine[machine]
+		if !ok || b == nil {
+			continue
+		}
+		if b.notes > 0 {
+			text := fmt.Sprintf("%d notes from %s wait to come in", b.notes, machine)
+			if b.notes == 1 {
+				text = fmt.Sprintf("1 note from %s waits to come in", machine)
+			}
+			out = append(out, webviews.Notice{
+				Text:     text,
+				Href:     "/memory#from-machines",
+				Action:   "Review",
+				Category: webviews.NoticeCategoryIncoming,
+			})
+		}
+		total := 0
+		var onlyKind string
+		for k, n := range b.others {
+			total += n
+			onlyKind = k
+		}
+		if total > 0 {
+			what := fmt.Sprintf("%d items", total)
+			if len(b.others) == 1 {
+				if total == 1 {
+					what = "1 " + onlyKind
+				} else {
+					what = fmt.Sprintf("%d %ss", total, onlyKind)
+				}
+			}
+			verb := "wait"
+			if total == 1 {
+				verb = "waits"
+			}
+			href := "/proposals"
+			if len(b.others) == 1 {
+				switch onlyKind {
+				case "hook":
+					href = "/hooks#hook-proposals"
+				case "skill":
+					href = "/skills#skill-proposals"
+				case "subagent":
+					href = "/subagents#subagent-proposals"
+				case "instruction":
+					href = "/instructions#instruction-proposals"
+				}
+			}
+			out = append(out, webviews.Notice{
+				Text:     fmt.Sprintf("%s from %s %s to come in", what, machine, verb),
+				Href:     href,
+				Action:   "Review",
+				Category: webviews.NoticeCategoryIncoming,
+			})
+		}
+	}
+	return out
+}
+
+func (s *Server) unsentChangeCount() int {
 	if s.state == nil || s.state.Writer == nil {
-		return false
+		return 0
 	}
 	wr := s.state.Writer
 	latest := wr.Releases.Latest()
 	if latest == nil {
-		return true
+		return 1
 	}
 	manifest, _, err := hubapi.BuildManifest(s.state.Sources, wr.Repo, latest.Number+1, wr.Origin, wr.Signer.OwnerKeys(), nowUnix())
 	if err != nil {
-		return false
+		return 0
 	}
 	if rev := wr.Delegation.RevokedBefore(); rev != nil {
 		v := *rev
@@ -408,13 +520,46 @@ func (s *Server) hasUnsentChanges() bool {
 	}
 	rawPrev, decErr := mcrypto.DecodeBase64URL(latest.Manifest)
 	if decErr != nil {
-		return true
+		return 1
 	}
 	var prevM mcrypto.Manifest
 	if json.Unmarshal(rawPrev, &prevM) != nil {
-		return true
+		return 1
 	}
-	return !hubapi.ManifestEqualContent(prevM, manifest)
+	if hubapi.ManifestEqualContent(prevM, manifest) {
+		return 0
+	}
+	total := 0
+	prevByKind := make(map[string]string, len(prevM.Sources))
+	for _, src := range prevM.Sources {
+		prevByKind[src.ID.Kind] = src.Commit
+	}
+	for _, src := range manifest.Sources {
+		prevCommit := prevByKind[src.ID.Kind]
+		if prevCommit == src.Commit {
+			continue
+		}
+		var repoRoot string
+		switch src.ID.Kind {
+		case "knowledge":
+			repoRoot = s.state.Sources.Knowledge
+		case "public-skills":
+			repoRoot = s.state.Sources.PublicSkills
+		}
+		if repoRoot != "" && prevCommit != "" {
+			if repo, rErr := wr.Repo(repoRoot); rErr == nil {
+				if commits, cErr := repo.CommitsBetween(prevCommit, src.Commit); cErr == nil && len(commits) > 0 {
+					total += len(commits)
+					continue
+				}
+			}
+		}
+		total++
+	}
+	if total == 0 {
+		return 1
+	}
+	return total
 }
 
 func countedHomeItems(skills, notes, hooks int) string {
@@ -653,9 +798,20 @@ func (s *Server) buildPendingSend(sessKey, next, back string) (*pendingSendRevie
 			}
 		}
 	}
-	manifest, _, err := hubapi.BuildManifest(s.state.Sources, wr.Repo, nextNum, wr.Origin, wr.Signer.OwnerKeys(), nowUnix())
+	manifest, skipped, err := hubapi.BuildManifest(s.state.Sources, wr.Repo, nextNum, wr.Origin, wr.Signer.OwnerKeys(), nowUnix())
 	if err != nil {
 		return nil, err
+	}
+	var notes []string
+	if s.state.Sources.PublicSkills != "" {
+		if pubRepo, pErr := wr.Repo(s.state.Sources.PublicSkills); pErr == nil {
+			if info, iErr := pubRepo.RemoteInfo(); iErr == nil && info.URL != "" && info.Ahead != nil && *info.Ahead > 0 {
+				notes = append(notes, "Public skills reach your machines after you push them.")
+			}
+		}
+	}
+	for _, sk := range skipped {
+		notes = append(notes, fmt.Sprintf("%s %s.", sk.Source, sk.Reason))
 	}
 	if rev := wr.Delegation.RevokedBefore(); rev != nil {
 		v := *rev
@@ -672,6 +828,7 @@ func (s *Server) buildPendingSend(sessKey, next, back string) (*pendingSendRevie
 	var catManifest catalog.Manifest
 	ignoreErr(json.Unmarshal(manifestBytes, &catManifest))
 	review := store.ReviewUpdate(s.state.Sources, prevManifest, catManifest)
+	nonRunnableHooks, extraHooks := s.inspectPendingHooksAndPlugins(prevManifest, catManifest, review)
 	summary := fmt.Sprintf("Update %d", nextNum)
 	if line := review.Others.Line(); line != "" {
 		summary = fmt.Sprintf("Update %d · %s", nextNum, line)
@@ -679,15 +836,18 @@ func (s *Server) buildPendingSend(sessKey, next, back string) (*pendingSendRevie
 	id := webauth.Token()
 	now := webauth.Now()
 	pr := &pendingSendReview{
-		id:            id,
-		number:        nextNum,
-		manifestBytes: manifestBytes,
-		review:        review,
-		next:          webauth.SafeNext(next),
-		back:          webauth.SafeNext(back),
-		sessionKey:    sessKey,
-		summary:       summary,
-		createdAt:     now,
+		id:               id,
+		number:           nextNum,
+		manifestBytes:    manifestBytes,
+		review:           review,
+		extraHooks:       extraHooks,
+		nonRunnableHooks: nonRunnableHooks,
+		next:             webauth.SafeNext(next),
+		back:             webauth.SafeNext(back),
+		sessionKey:       sessKey,
+		summary:          summary,
+		note:             strings.Join(notes, " "),
+		createdAt:        now,
 	}
 	s.pendingMu.Lock()
 	for k, v := range s.sendReview {
@@ -698,6 +858,164 @@ func (s *Server) buildPendingSend(sessKey, next, back string) (*pendingSendRevie
 	s.sendReview[id] = pr
 	s.pendingMu.Unlock()
 	return pr, nil
+}
+
+func isAgentStartedSkillFile(rel string) bool {
+	low := strings.ToLower(rel)
+	base := filepath.Base(low)
+	if base == ".mcp.json" || base == "mcp.json" || base == "plugin.json" || base == "hooks.json" {
+		return true
+	}
+	return strings.HasPrefix(low, ".claude-plugin/") ||
+		strings.Contains(low, "/.claude-plugin/") ||
+		strings.HasPrefix(low, "hooks/") ||
+		strings.Contains(low, "/hooks/")
+}
+
+func (s *Server) inspectPendingHooksAndPlugins(prevManifest *catalog.Manifest, nextManifest catalog.Manifest, review store.Review) (map[string]bool, []webviews.ReviewHookRow) {
+	wr := s.state.Writer
+	if wr == nil {
+		return nil, nil
+	}
+	nonRunnable := make(map[string]bool)
+	var extraHooks []webviews.ReviewHookRow
+
+	prevCommits := make(map[string]string)
+	if prevManifest != nil {
+		for _, src := range prevManifest.Sources {
+			prevCommits[src.ID.Key()] = string(src.Commit)
+		}
+	}
+
+	for _, src := range nextManifest.Sources {
+		var repoRoot, skillPrefix string
+		switch src.ID.Kind {
+		case kernel.SourceKindKnowledge:
+			repoRoot = s.state.Sources.Knowledge
+			skillPrefix = "skills/"
+		case kernel.SourceKindPublicSkills:
+			repoRoot = s.state.Sources.PublicSkills
+			skillPrefix = ""
+		case kernel.SourceKindProject:
+			continue
+		default:
+			continue
+		}
+		if repoRoot == "" || src.Commit == "" {
+			continue
+		}
+		repo, rErr := wr.Repo(repoRoot)
+		if rErr != nil {
+			continue
+		}
+		prevCommit := prevCommits[src.ID.Key()]
+		commitStr := string(src.Commit)
+
+		// 1. Check non-executable scripts for hooks in Knowledge.
+		if src.ID.Kind == kernel.SourceKindKnowledge {
+			for _, hc := range review.Hooks {
+				dir := ""
+				switch {
+				case strings.HasPrefix(hc.Place, "hooks/"):
+					dir = hc.Place
+				case hc.Place == "" && hc.Name != "":
+					dir = "hooks/" + hc.Name
+				default:
+					continue
+				}
+				runFile := "run.sh"
+				if tomlBytes, okToml, fErr := repo.FileAt(commitStr, dir+"/hook.toml", 64*1024); fErr == nil && okToml {
+					if parsed, pErr := store.ParseHookManifest(string(tomlBytes)); pErr == nil && parsed.Run != "" {
+						runFile = parsed.Run
+					}
+				}
+				if mode, okMode, mErr := repo.ModeAt(commitStr, dir+"/"+runFile); mErr == nil && okMode && mode == "100644" {
+					if hc.Name != "" {
+						nonRunnable[hc.Name] = true
+					}
+					if hc.Place != "" {
+						nonRunnable[hc.Place] = true
+					}
+				}
+			}
+		}
+
+		// 2. Check added/changed skills for agent-started plugin/MCP files (e.g. .mcp.json, .claude-plugin/plugin.json).
+		if prevCommit == commitStr {
+			continue
+		}
+		candidateSkills := make(map[string]bool)
+		if prevCommit != "" {
+			if changed, cErr := repo.ChangedPaths(prevCommit, commitStr); cErr == nil {
+				for _, ch := range changed {
+					rel := ch.Path
+					if skillPrefix != "" {
+						if !strings.HasPrefix(rel, skillPrefix) {
+							continue
+						}
+						rel = strings.TrimPrefix(rel, skillPrefix)
+					}
+					if name, rest, has := strings.Cut(rel, "/"); has && name != "" && isAgentStartedSkillFile(rest) {
+						candidateSkills[name] = true
+					}
+				}
+			}
+		} else {
+			if entries, eErr := repo.TreeEntries(commitStr, strings.TrimSuffix(skillPrefix, "/")); eErr == nil {
+				for _, ent := range entries {
+					rel := ent.Path
+					if skillPrefix != "" {
+						rel = strings.TrimPrefix(rel, skillPrefix)
+					}
+					if name, rest, has := strings.Cut(rel, "/"); has && name != "" && isAgentStartedSkillFile(rest) {
+						candidateSkills[name] = true
+					}
+				}
+			}
+		}
+		if len(candidateSkills) == 0 {
+			continue
+		}
+		names := make([]string, 0, len(candidateSkills))
+		for n := range candidateSkills {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			dir := skillPrefix + name
+			entries, eErr := repo.TreeEntries(commitStr, dir)
+			if eErr != nil {
+				continue
+			}
+			var files []webviews.ReviewFileView
+			for _, ent := range entries {
+				rel := strings.TrimPrefix(ent.Path, dir+"/")
+				if !isAgentStartedSkillFile(rel) {
+					continue
+				}
+				raw, okF, fErr := repo.FileAt(commitStr, ent.Path, 64*1024)
+				if fErr != nil || !okF {
+					continue
+				}
+				files = append(files, webviews.ReviewFileView{
+					Name: rel,
+					Text: string(raw),
+				})
+			}
+			if len(files) == 0 {
+				continue
+			}
+			extraHooks = append(extraHooks, webviews.ReviewHookRow{
+				New:   true,
+				Name:  name,
+				Place: "in the skill " + name,
+				When:  "Starts with your agents",
+				Link:  "It holds files an agent would start by itself, so your machines won't install this skill.",
+				Files: files,
+			})
+		}
+	}
+	return nonRunnable, extraHooks
 }
 
 func (s *Server) handleSendStart(w http.ResponseWriter, r *http.Request) {
@@ -719,7 +1037,7 @@ func (s *Server) handleSendStart(w http.ResponseWriter, r *http.Request) {
 		var existingID string
 		if found && existing != nil && now.Sub(existing.createdAt) <= 10*time.Minute && webauth.SameSecret(existing.sessionKey, sessKey) {
 			valid = true
-			needsReview = existing.review.NeedsLook() && !existing.shown
+			needsReview = existing.needsLook() && !existing.shown
 			existingID = existing.id
 			pr = existing
 		}
@@ -750,15 +1068,19 @@ func (s *Server) handleSendStart(w http.ResponseWriter, r *http.Request) {
 				s.pendingMu.Lock()
 				delete(s.sendReview, pr.id)
 				s.pendingMu.Unlock()
-				writeJSONNoCompress(w, http.StatusOK, map[string]any{
+				resp := map[string]any{
 					"nothing": true,
 					"next":    pr.next,
 					"message": "Your machines already have everything.",
-				})
+				}
+				if pr.note != "" {
+					resp["note"] = pr.note
+				}
+				writeJSONNoCompress(w, http.StatusOK, resp)
 				return
 			}
 		}
-		if pr.review.NeedsLook() {
+		if pr.needsLook() {
 			writeJSONNoCompress(w, http.StatusOK, map[string]any{
 				"review": "/send/review/" + pr.id,
 			})
@@ -810,7 +1132,7 @@ func (s *Server) handleSendFinish(w http.ResponseWriter, r *http.Request) {
 	var valid, unshownReview bool
 	if found && pr != nil && now.Sub(pr.createdAt) <= 10*time.Minute && webauth.SameSecret(pr.sessionKey, sessKey) {
 		valid = true
-		unshownReview = pr.review.NeedsLook() && !pr.shown
+		unshownReview = pr.needsLook() && !pr.shown
 		if !unshownReview {
 			delete(s.sendReview, id)
 		}
@@ -975,15 +1297,17 @@ func (s *Server) handleSendReviewPage(w http.ResponseWriter, r *http.Request) {
 			diff = append(diff, webviews.DiffLine{Class: dl.Class, Text: dl.Text})
 		}
 		hooks = append(hooks, webviews.ReviewHookRow{
-			New:   hc.New,
-			Name:  hc.Name,
-			Place: hc.Place,
-			When:  hc.When,
-			Link:  hc.Link,
-			Files: files,
-			Diff:  diff,
+			New:         hc.New,
+			Name:        hc.Name,
+			Place:       hc.Place,
+			When:        hc.When,
+			Link:        hc.Link,
+			NotRunnable: pr.nonRunnableHooks[hc.Name] || pr.nonRunnableHooks[hc.Place],
+			Files:       files,
+			Diff:        diff,
 		})
 	}
+	hooks = append(hooks, pr.extraHooks...)
 	if len(hooks) > 0 {
 		hooksNum = nextSec()
 	}

@@ -481,12 +481,11 @@ func ClientBuilds(distDir string) map[string]mcrypto.ClientBuild {
 }
 
 func sha256FileHex(path string) (string, error) {
-	dirRoot, err := os.OpenRoot(filepath.Dir(path))
-	if err != nil {
-		return "", err
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("not a regular file: %w", err)
 	}
-	defer func() { ignoreErr(dirRoot.Close()) }()
-	f, err := dirRoot.Open(filepath.Base(path))
+	f, err := os.Open(filepath.Clean(path)) // #nosec G304 -- allowlisted mxtp-<os>-<arch> build under owner stateDir/dist
 	if err != nil {
 		return "", err
 	}

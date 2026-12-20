@@ -653,11 +653,23 @@ func ApproveProposal(s *State, actor Actor, id string) (store.ChangeOutcome, []s
 		writtenPaths = append(writtenPaths, repoRel)
 	}
 
+	commitMsg := fmt.Sprintf("Approve proposal %s (%s)", sp.Proposal.Name, sp.Proposal.Kind)
+	if sp.Proposal.Kind == catalog.ProposalNote && !sp.AgentProposed {
+		fileName := sp.Proposal.Name + ".md"
+		if len(files) > 0 && files[0].Path != "" {
+			fileName = filepath.Base(files[0].Path)
+		}
+		if sp.Proposal.Project != nil && *sp.Proposal.Project != "" {
+			commitMsg = fmt.Sprintf("Bring Claude Code's note %s on %s in from %s", fileName, *sp.Proposal.Project, sp.Machine)
+		} else {
+			commitMsg = fmt.Sprintf("Bring Claude Code's note %s in from %s", fileName, sp.Machine)
+		}
+	}
 	repos := []store.RepoChange{{
 		Kind:    repoKind,
 		Root:    root,
 		Paths:   writtenPaths,
-		Message: fmt.Sprintf("Approve proposal %s (%s)", sp.Proposal.Name, sp.Proposal.Kind),
+		Message: commitMsg,
 	}}
 	outcome, err := CommitAs(s, actor, repos, func() error {
 		for _, wr := range writes {

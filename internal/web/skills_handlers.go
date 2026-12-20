@@ -211,6 +211,325 @@ func (s *Server) buildSkillPlace(page webviews.Page, sk catalog.Skill, cat *cata
 	}
 }
 
+type skillMachineInfo struct {
+	name         string
+	hub          bool
+	missingTools []string
+	hasReport    bool
+}
+
+func reportedMissingTools(cl hubapi.Client, skillName string, requires []string) ([]string, bool) {
+	if cl.Report == nil || len(requires) == 0 {
+		return nil, false
+	}
+	miss, ok := cl.Report.MissingRequires[skillName]
+	if !ok || len(miss) == 0 {
+		return nil, false
+	}
+	reqSet := make(map[string]struct{}, len(requires))
+	for _, r := range requires {
+		reqSet[r] = struct{}{}
+	}
+	var out []string
+	for _, m := range miss {
+		if _, wanted := reqSet[m]; wanted {
+			out = append(out, m)
+		}
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+func pairedMachineInfos(clients []hubapi.Client, hub, skillName string, requires []string) []skillMachineInfo {
+	byMachine := make(map[string]*skillMachineInfo)
+	var order []string
+	for _, cl := range clients {
+		key := strings.ToLower(cl.Machine)
+		info, exists := byMachine[key]
+		if !exists {
+			info = &skillMachineInfo{
+				name: cl.Machine,
+				hub:  strings.EqualFold(cl.Machine, hub),
+			}
+			byMachine[key] = info
+			order = append(order, key)
+		}
+		if cl.Report != nil {
+			info.hasReport = true
+			if miss, ok := reportedMissingTools(cl, skillName, requires); ok {
+				for _, t := range miss {
+					if !slices.Contains(info.missingTools, t) {
+						info.missingTools = append(info.missingTools, t)
+					}
+				}
+			}
+		}
+	}
+	out := make([]skillMachineInfo, 0, len(order))
+	for _, k := range order {
+		if info, ok := byMachine[k]; ok && info != nil {
+			out = append(out, *info)
+		}
+	}
+	return out
+}
+
+func missingToolsSubtitle(tools []string) string {
+	switch len(tools) {
+	case 0:
+		return ""
+	case 1:
+		return tools[0] + " not installed"
+	default:
+		return strings.Join(tools, ", ") + " not installed"
+	}
+}
+
+func buildRowMachineCopy(pl catalog.Placement, skillName string, requires []string, href string, clients []hubapi.Client, hub string) (*webviews.SkillMachineMeta, *webviews.SkillDrawerMachines) {
+	infos := pairedMachineInfos(clients, hub, skillName, requires)
+	n := len(infos)
+	onNames := make([]string, 0, n)
+	offNames := make([]string, 0, n)
+	offMissingNames := make([]string, 0, n)
+	missingUnique := make([]string, 0)
+	for _, info := range infos {
+		mode := pl.MachineModeFor(info.name)
+		switch {
+		case mode == catalog.MachineModeOff:
+			offNames = append(offNames, info.name)
+		case mode == catalog.MachineModeAuto && len(info.missingTools) > 0:
+			offNames = append(offNames, info.name)
+			offMissingNames = append(offMissingNames, info.name)
+			for _, t := range info.missingTools {
+				if !slices.Contains(missingUnique, t) {
+					missingUnique = append(missingUnique, t)
+				}
+			}
+		default:
+			onNames = append(onNames, info.name)
+		}
+	}
+	manage := ""
+	if href != "" {
+		manage = href + "?open=machines#machines"
+	}
+	var meta *webviews.SkillMachineMeta
+	if n > 0 && len(onNames) < n {
+		switch {
+		case n >= 2:
+			if len(onNames) == 0 {
+				meta = &webviews.SkillMachineMeta{
+					Text:  "Off on all machines",
+					Title: fmt.Sprintf("Off on all %d machines", n),
+				}
+			} else {
+				meta = &webviews.SkillMachineMeta{
+					Text:  fmt.Sprintf("%d of %d machines", len(onNames), n),
+					Title: fmt.Sprintf("On %s; off on %s", strings.Join(onNames, ", "), strings.Join(offNames, ", ")),
+				}
+			}
+		case len(offMissingNames) > 0:
+			txt := fmt.Sprintf("Missing %d tools", len(missingUnique))
+			if len(missingUnique) == 1 {
+				txt = "Missing " + missingUnique[0]
+			}
+			meta = &webviews.SkillMachineMeta{
+				Text:  txt,
+				Title: fmt.Sprintf("%s on %s", missingToolsSubtitle(missingUnique), offMissingNames[0]),
+			}
+		default:
+			meta = &webviews.SkillMachineMeta{
+				Text:  "Turned off",
+				Title: "Turned off on " + offNames[0],
+			}
+		}
+	}
+
+	var drawer *webviews.SkillDrawerMachines
+	switch {
+	case n > 0 && len(onNames) < n:
+		if len(onNames) > 0 {
+			detail := ""
+			if len(offMissingNames) > 0 {
+				detail = fmt.Sprintf("%s on %s", missingToolsSubtitle(missingUnique), strings.Join(offMissingNames, ", "))
+			}
+			drawer = &webviews.SkillDrawerMachines{
+				Headline:   fmt.Sprintf("On %d of %d machines", len(onNames), n),
+				Detail:     detail,
+				ManageHref: manage,
+			}
+		} else if len(offMissingNames) > 0 {
+			hl := "Off on all machines"
+			if n == 1 {
+				hl = "Off on " + offNames[0]
+			}
+			drawer = &webviews.SkillDrawerMachines{
+				Headline:   hl,
+				Detail:     missingToolsSubtitle(missingUnique),
+				ManageHref: manage,
+			}
+		} else {
+			hl := "Turned off on all machines"
+			if n == 1 {
+				hl = "Turned off on " + offNames[0]
+			}
+			drawer = &webviews.SkillDrawerMachines{
+				Headline:   hl,
+				ManageHref: manage,
+			}
+		}
+	case len(requires) > 0:
+		mh := ""
+		if n > 0 && (len(pl.MachinesOff) > 0 || len(pl.MachinesOn) > 0) {
+			mh = manage
+		}
+		drawer = &webviews.SkillDrawerMachines{
+			Headline:   "Requires " + strings.Join(requires, ", "),
+			ManageHref: mh,
+		}
+	}
+	return meta, drawer
+}
+
+func buildSkillMachinesView(pl catalog.Placement, skillName string, requires []string, clients []hubapi.Client, hub string, openRequested bool) webviews.SkillMachines {
+	infos := pairedMachineInfos(clients, hub, skillName, requires)
+	rows := make([]webviews.SkillMachineRow, 0, len(infos))
+	activeCount := 0
+	for _, info := range infos {
+		var row webviews.SkillMachineRow
+		mode := pl.MachineModeFor(info.name)
+		switch {
+		case mode == catalog.MachineModeOff:
+			row = webviews.SkillMachineRow{
+				Name:         info.name,
+				Hub:          info.hub,
+				Active:       false,
+				NextMode:     "auto",
+				FlipOnValue:  "off",
+				FlipOffValue: "auto",
+				Subtitle:     "Turned off",
+			}
+		case mode == catalog.MachineModeOn:
+			activeCount++
+			if len(requires) > 0 && len(info.missingTools) > 0 {
+				row = webviews.SkillMachineRow{
+					Name:         info.name,
+					Hub:          info.hub,
+					Active:       true,
+					NextMode:     "auto",
+					FlipOnValue:  "auto",
+					FlipOffValue: "on",
+					Subtitle:     "On without " + strings.Join(info.missingTools, ", "),
+				}
+			} else {
+				sub := ""
+				if len(requires) > 0 && !info.hasReport {
+					sub = "Waiting for first sync"
+				}
+				row = webviews.SkillMachineRow{
+					Name:         info.name,
+					Hub:          info.hub,
+					Active:       true,
+					NextMode:     "off",
+					FlipOnValue:  "off",
+					FlipOffValue: "auto",
+					Subtitle:     sub,
+				}
+			}
+		case len(info.missingTools) > 0:
+			row = webviews.SkillMachineRow{
+				Name:         info.name,
+				Hub:          info.hub,
+				Active:       false,
+				NextMode:     "on",
+				FlipOnValue:  "auto",
+				FlipOffValue: "on",
+				Subtitle:     missingToolsSubtitle(info.missingTools),
+			}
+		case !info.hasReport:
+			activeCount++
+			row = webviews.SkillMachineRow{
+				Name:         info.name,
+				Hub:          info.hub,
+				Active:       true,
+				NextMode:     "off",
+				FlipOnValue:  "off",
+				FlipOffValue: "auto",
+				Subtitle:     "Waiting for first sync",
+			}
+		default:
+			activeCount++
+			row = webviews.SkillMachineRow{
+				Name:         info.name,
+				Hub:          info.hub,
+				Active:       true,
+				NextMode:     "off",
+				FlipOnValue:  "off",
+				FlipOffValue: "auto",
+			}
+		}
+		rows = append(rows, row)
+	}
+	n := len(rows)
+	hasOverrides := len(pl.MachinesOff) > 0 || len(pl.MachinesOn) > 0
+	hasException := hasOverrides || activeCount < n
+	show := n >= 2 || (n == 1 && hasException)
+	open := hasException || openRequested
+	summary := ""
+	switch {
+	case n == 1 && activeCount == 0:
+		summary = "Off"
+	case n == 1:
+		summary = "On"
+	case activeCount == n:
+		summary = fmt.Sprintf("All %d", n)
+	case activeCount == 0:
+		summary = "Off on all"
+	default:
+		summary = fmt.Sprintf("%d of %d", activeCount, n)
+	}
+	helper := "New machines get this automatically."
+	if len(requires) == 1 {
+		helper = fmt.Sprintf("Turns on automatically where %s is installed.", requires[0])
+	} else if len(requires) > 1 {
+		helper = "Turns on automatically where required tools are installed."
+	}
+	resetLabel := ""
+	if hasOverrides {
+		if len(requires) == 0 {
+			resetLabel = "Use on all machines"
+		} else {
+			resetLabel = "Reset to automatic"
+		}
+	}
+	return webviews.SkillMachines{
+		Show:       show,
+		Open:       open,
+		Summary:    summary,
+		Rows:       rows,
+		Helper:     helper,
+		ResetLabel: resetLabel,
+	}
+}
+
+func formatSkillToolName(raw string) string {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	switch low {
+	case "":
+		return ""
+	case "omarchy":
+		return "Omarchy"
+	case "herdr":
+		return "Herdr"
+	case "cua-driver":
+		return "cua-driver"
+	default:
+		return strings.ToUpper(low[:1]) + low[1:]
+	}
+}
+
 func (s *Server) buildSkillRow(sk catalog.Skill, snap *hubapi.Snapshot, globalLock *store.LockFile) webviews.SkillRow {
 	homeStr := skillHomeKey(sk.Home)
 	href := fmt.Sprintf("/skills/%s/%s", homeStr, sk.Name.String())
@@ -246,21 +565,29 @@ func (s *Server) buildSkillRow(sk catalog.Skill, snap *hubapi.Snapshot, globalLo
 	case catalog.SkillHomePrivate:
 		scopeLabel = "Global"
 	}
+	var clients []hubapi.Client
+	if s.state != nil && s.state.Writer != nil {
+		clients = s.state.Writer.Clients.List()
+	}
+	pl := snap.Catalog.Placements.Of(sk.Home, sk.Name)
+	machineMeta, drawerMachines := buildRowMachineCopy(pl, sk.Name.String(), sk.Requires, href, clients, s.state.HubName)
 	return webviews.SkillRow{
-		Name:          sk.Name.String(),
-		Home:          homeStr,
-		Href:          href,
-		Description:   sk.Description,
-		ScopeLabel:    scopeLabel,
-		Source:        src,
-		DisplaySource: src,
-		Author:        author,
-		Homepage:      homepage,
-		Path:          s.shortenHome(sk.Path),
-		Files:         len(sk.Files),
-		Flag:          flag,
-		Risk:          risk,
-		All:           true,
+		Name:           sk.Name.String(),
+		Home:           homeStr,
+		Href:           href,
+		Description:    sk.Description,
+		ScopeLabel:     scopeLabel,
+		Source:         src,
+		DisplaySource:  src,
+		Author:         author,
+		Homepage:       homepage,
+		Path:           s.shortenHome(sk.Path),
+		Files:          len(sk.Files),
+		Flag:           flag,
+		Risk:           risk,
+		MachineMeta:    machineMeta,
+		DrawerMachines: drawerMachines,
+		All:            true,
 	}
 }
 
@@ -445,6 +772,7 @@ func (s *Server) handleSkillsPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var outsideRows []webviews.OutsideSkillRow
+	var builtInRows []webviews.BuiltInSkillRow
 	keptOutside := 0
 	importableOutside := 0
 	for _, osItem := range snap.Outside.Skills {
@@ -456,6 +784,31 @@ func (s *Server) handleSkillsPage(w http.ResponseWriter, r *http.Request) {
 		keepKey := osItem.Key
 		if keepKey == "" {
 			keepKey = catalog.KeepKey(catalog.KeepSkill, shortPath)
+		}
+		var marks []webviews.AgentMark
+		for _, hk := range osItem.Harnesses {
+			marks = append(marks, webviews.AgentMark{Icon: webviews.AgentMarkSVG(hk), Label: webviews.ShortHarnessName(hk)})
+		}
+		if osItem.Place.Kind == store.PlaceTool {
+			toolName := formatSkillToolName(osItem.Place.Tool)
+			flagLbl := "Installed by a tool"
+			if toolName != "" {
+				flagLbl = "Installed by " + toolName
+			}
+			_, alreadyIn := globalSkillByName[osItem.Name]
+			builtInRows = append(builtInRows, webviews.BuiltInSkillRow{
+				Name:        osItem.Name,
+				Flag:        flagLbl,
+				Marks:       marks,
+				Source:      shortPath,
+				SourceTitle: shortPath,
+				Note:        flagLbl + " — you can still copy it into Mixtape.",
+				Path:        s.shortenHome(osItem.Origin.Target),
+				Key:         keepKey,
+				CanCopy:     !alreadyIn && osItem.Blocked == "",
+				State:       "tool",
+			})
+			continue
 		}
 		state := "import"
 		flag := ""
@@ -472,10 +825,6 @@ func (s *Server) handleSkillsPage(w http.ResponseWriter, r *http.Request) {
 		} else {
 			importableOutside++
 		}
-		var marks []webviews.AgentMark
-		for _, hk := range osItem.Harnesses {
-			marks = append(marks, webviews.AgentMark{Icon: webviews.AgentMarkSVG(hk), Label: webviews.ShortHarnessName(hk)})
-		}
 		outsideRows = append(outsideRows, webviews.OutsideSkillRow{
 			Name:        osItem.Name,
 			Key:         keepKey,
@@ -485,6 +834,108 @@ func (s *Server) handleSkillsPage(w http.ResponseWriter, r *http.Request) {
 			SourceTitle: shortPath,
 			Compare:     compareHref,
 			Marks:       marks,
+		})
+	}
+
+	var remoteOutsideRows []webviews.RemoteOutsideSkillRow
+	remoteImportable := 0
+	if s.state.Writer != nil {
+		keepItems := snap.Catalog.Placements.Keep.Items
+		waitingSkills := s.state.Writer.Proposals.Waiting()
+		for _, cl := range s.state.Writer.Clients.List() {
+			if cl.Report == nil || strings.EqualFold(cl.Machine, s.state.HubName) {
+				continue
+			}
+			for _, rs := range cl.Report.Outside {
+				keepKey := catalog.RemoteKeepKey(catalog.KeepSkill, cl.Machine, rs.Path)
+				if slices.Contains(keepItems, keepKey) {
+					keptOutside++
+					continue
+				}
+				var matchedProp *hubapi.StoredProposal
+				for i := range waitingSkills {
+					p := &waitingSkills[i]
+					if p.Proposal.Kind != catalog.ProposalSkill || p.ClientID != cl.ID {
+						continue
+					}
+					if (p.Proposal.Found != "" && p.Proposal.Found == rs.Path) || p.Proposal.Name == rs.Name {
+						matchedProp = p
+						break
+					}
+				}
+				_, inMixtape := globalSkillByName[rs.Name]
+				if inMixtape && matchedProp == nil && !rs.HasSecret && rs.Blocked == nil {
+					continue
+				}
+				toolOwner := ""
+				if rs.ToolOwner != nil {
+					toolOwner = formatSkillToolName(*rs.ToolOwner)
+				}
+				toolLabel := ""
+				if toolOwner != "" {
+					toolLabel = "Installed by " + toolOwner
+				}
+				state := "pending"
+				note := fmt.Sprintf("Waiting for %s to upload its contents on its next check-in.", cl.Machine)
+				propID := ""
+				switch {
+				case rs.HasSecret || rs.Blocked != nil:
+					state = "blocked"
+					if rs.Blocked != nil && *rs.Blocked != "" {
+						note = *rs.Blocked
+					} else {
+						note = "Holds what looks like a secret; secrets never go in git. Remove the secret first."
+					}
+				case toolOwner != "":
+					state = "tool"
+					if matchedProp != nil {
+						propID = matchedProp.ID
+						note = fmt.Sprintf("Managed by %s on %s. Copy into Mixtape to sync your own copy across machines.", toolOwner, cl.Machine)
+					} else {
+						note = fmt.Sprintf("Managed by %s on %s.", toolOwner, cl.Machine)
+					}
+				case matchedProp != nil:
+					propID = matchedProp.ID
+					if inMixtape {
+						state = "differs"
+						note = fmt.Sprintf("Mixtape has another skill named %s. Review the proposal from %s above.", rs.Name, cl.Machine)
+					} else {
+						state = "ready"
+						note = fmt.Sprintf("Staged from %s. Import copies it into Mixtape and syncs it to your machines.", cl.Machine)
+						remoteImportable++
+					}
+				}
+				var marks []webviews.AgentMark
+				for _, hk := range rs.Agents {
+					marks = append(marks, webviews.AgentMark{Icon: webviews.AgentMarkSVG(hk), Label: webviews.ShortHarnessName(hk)})
+				}
+				target := ""
+				if rs.Target != nil {
+					target = *rs.Target
+				}
+				remoteOutsideRows = append(remoteOutsideRows, webviews.RemoteOutsideSkillRow{
+					Machine:     cl.Machine,
+					Name:        rs.Name,
+					Description: rs.Description,
+					Path:        rs.Path,
+					Target:      target,
+					KeepKey:     keepKey,
+					Marks:       marks,
+					ToolLabel:   toolLabel,
+					HasSecret:   rs.HasSecret,
+					HasScripts:  rs.HasScripts,
+					HasFlags:    rs.HasFlags,
+					State:       state,
+					Note:        note,
+					ProposalID:  propID,
+				})
+			}
+		}
+		sort.Slice(remoteOutsideRows, func(i, j int) bool {
+			if remoteOutsideRows[i].Machine != remoteOutsideRows[j].Machine {
+				return strings.ToLower(remoteOutsideRows[i].Machine) < strings.ToLower(remoteOutsideRows[j].Machine)
+			}
+			return remoteOutsideRows[i].Name < remoteOutsideRows[j].Name
 		})
 	}
 
@@ -553,11 +1004,14 @@ func (s *Server) handleSkillsPage(w http.ResponseWriter, r *http.Request) {
 			Rows: autoRows,
 		},
 		Outside: webviews.OutsideSkillsView{
-			Show:       len(outsideRows) > 0,
-			Tidy:       tidyText,
-			Kept:       keptOutside,
-			Importable: importableOutside,
-			Rows:       outsideRows,
+			Show:             len(outsideRows) > 0 || len(remoteOutsideRows) > 0 || len(builtInRows) > 0,
+			Tidy:             tidyText,
+			Kept:             keptOutside,
+			Importable:       importableOutside + remoteImportable,
+			RemoteImportable: remoteImportable,
+			Rows:             outsideRows,
+			Remote:           remoteOutsideRows,
+			BuiltIn:          builtInRows,
 		},
 		Proposals:     s.proposalsSectionFor(r.Header, "skill", "/skills"),
 		AddGitHubHref: addGitHubHref,
@@ -663,6 +1117,13 @@ func (s *Server) handleSkillDetail(w http.ResponseWriter, r *http.Request) {
 		updateHref = href + "/update"
 	}
 
+	var clients []hubapi.Client
+	if s.state != nil && s.state.Writer != nil {
+		clients = s.state.Writer.Clients.List()
+	}
+	skillPl := snap.Catalog.Placements.Of(home, name)
+	machinesView := buildSkillMachinesView(skillPl, name.String(), sk.Requires, clients, s.state.HubName, r.URL.Query().Get("open") == "machines")
+
 	s.renderPage(w, "skill.html", webviews.SkillPage{
 		Page: page,
 		V: webviews.SkillDetail{
@@ -680,6 +1141,7 @@ func (s *Server) handleSkillDetail(w http.ResponseWriter, r *http.Request) {
 			Requires:     sk.Requires,
 			DeclaredName: declared,
 			Risk:         risk,
+			Machines:     machinesView,
 		},
 		P: s.buildSkillPlace(page, *sk, snap.Catalog, href),
 		Files: webviews.SkillFilesView{
@@ -1190,31 +1652,50 @@ func (s *Server) handleSkillMachines(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	machines := make(map[string]struct{})
-	for _, m := range form["machine"] {
-		m = strings.ToLower(strings.TrimSpace(m))
-		if m != "" {
-			machines[m] = struct{}{}
-		}
-	}
+	reset := strings.TrimSpace(form.Get("reset")) == "1"
+	machine := strings.TrimSpace(form.Get("machine"))
+	modeRaw := strings.TrimSpace(form.Get("mode"))
 	if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), "Update machines for "+name.String(), func(pl *catalog.Placements) error {
-		if pl.Global == nil {
-			pl.Global = make(map[kernel.Slug]catalog.Placement)
-		}
-		rule := pl.Global[name]
-		if form.Get("mode") == "all" || len(machines) == 0 {
+		rule := pl.Of(home, name)
+		switch {
+		case reset || modeRaw == "all":
 			rule.MachinesOff = nil
 			rule.MachinesOn = nil
-		} else {
-			var off []string
-			for _, known := range s.state.KnownMachines() {
-				if _, want := machines[strings.ToLower(known)]; !want {
-					off = append(off, known)
+		case machine != "":
+			var mode catalog.MachineMode
+			switch modeRaw {
+			case "on":
+				mode = catalog.MachineModeOn
+			case "off":
+				mode = catalog.MachineModeOff
+			default:
+				mode = catalog.MachineModeAuto
+			}
+			if err := rule.SetMachineMode(machine, mode); err != nil {
+				return err
+			}
+		default:
+			machines := make(map[string]struct{})
+			for _, m := range form["machine"] {
+				m = strings.ToLower(strings.TrimSpace(m))
+				if m != "" {
+					machines[m] = struct{}{}
 				}
 			}
-			rule.MachinesOff = off
+			if len(machines) == 0 {
+				rule.MachinesOff = nil
+				rule.MachinesOn = nil
+			} else {
+				var off []string
+				for _, known := range s.state.KnownMachines() {
+					if _, want := machines[strings.ToLower(known)]; !want {
+						off = append(off, known)
+					}
+				}
+				rule.MachinesOff = off
+			}
 		}
-		pl.Global[name] = rule
+		pl.Set(home, name, rule)
 		return nil
 	}); cErr != nil {
 		hubapi.WriteChangeError(w, r, cErr)
@@ -1222,7 +1703,7 @@ func (s *Server) handleSkillMachines(w http.ResponseWriter, r *http.Request) {
 	}
 	back := form.Get("back")
 	if back == "" {
-		back = fmt.Sprintf("/skills/%s/%s", r.PathValue("home"), name.String())
+		back = fmt.Sprintf("/skills/%s/%s?open=machines#machines", r.PathValue("home"), name.String())
 	}
 	s.finishSave(w, r, back)
 }
@@ -2886,7 +3367,7 @@ func (s *Server) handleImportSkillTheirs(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleImportAllSkills(w http.ResponseWriter, r *http.Request) {
-	form, _, ok := s.requireOwnerForm(w, r)
+	form, sessKey, ok := s.requireOwnerForm(w, r)
 	if !ok {
 		return
 	}
@@ -2910,7 +3391,7 @@ func (s *Server) handleImportAllSkills(w http.ResponseWriter, r *http.Request) {
 	var allPaths []string
 	importedNames := make(map[string]bool)
 	for _, osItem := range snap.Outside.Skills {
-		if osItem.Kept || existing[osItem.Name] || importedNames[osItem.Name] {
+		if osItem.Kept || osItem.Place.Kind == store.PlaceTool || osItem.Blocked != "" || existing[osItem.Name] || importedNames[osItem.Name] {
 			continue
 		}
 		slug, sErr := kernel.NewSlug(osItem.Name)
@@ -2927,6 +3408,65 @@ func (s *Server) handleImportAllSkills(w http.ResponseWriter, r *http.Request) {
 		}
 		allPaths = append(allPaths, paths...)
 		importedNames[osItem.Name] = true
+	}
+
+	// Also collect clean staged remote skill proposals (non-tool, non-secret, not kept, not already in Mixtape).
+	var remotePropIDs []string
+	if s.state.Writer != nil {
+		keepItems := snap.Catalog.Placements.Keep.Items
+		for _, p := range s.state.Writer.Proposals.Waiting() {
+			if p.Proposal.Kind != catalog.ProposalSkill {
+				continue
+			}
+			if existing[p.Proposal.Name] || importedNames[p.Proposal.Name] {
+				continue
+			}
+			if p.Proposal.Found != "" && slices.Contains(keepItems, catalog.RemoteKeepKey(catalog.KeepSkill, p.Machine, p.Proposal.Found)) {
+				continue
+			}
+			// Skip tool-owned remote skills in Import all.
+			isTool := false
+			for _, cl := range s.state.Writer.Clients.List() {
+				if cl.ID != p.ClientID || cl.Report == nil {
+					continue
+				}
+				for _, rs := range cl.Report.Outside {
+					if rs.Name == p.Proposal.Name && rs.ToolOwner != nil && *rs.ToolOwner != "" {
+						isTool = true
+						break
+					}
+				}
+			}
+			if isTool {
+				continue
+			}
+			slug, sErr := kernel.NewSlug(p.Proposal.Name)
+			if sErr != nil {
+				continue
+			}
+			files, dErr := p.DecodeFiles()
+			if dErr != nil || len(files) == 0 {
+				continue
+			}
+			dstFolderRel := skillFolderRel(catalog.SkillHome{Kind: catalog.SkillHomePrivate}, slug)
+			for _, f := range files {
+				rel := dstFolderRel + "/" + f.Path
+				mode := os.FileMode(0o644)
+				if f.Executable {
+					mode = 0o755
+				}
+				allWrites = append(allWrites, pendingWrite{rel: rel, data: f.Data, mode: mode})
+				allPaths = append(allPaths, rel)
+			}
+			importedNames[p.Proposal.Name] = true
+			remotePropIDs = append(remotePropIDs, p.ID)
+		}
+		if len(remotePropIDs) > 0 && form.Get("grant") != "" {
+			if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, webauth.ConfirmImportAllSkills) {
+				s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to import remote skills.")
+				return
+			}
+		}
 	}
 	if len(allWrites) > 0 {
 		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
@@ -2948,6 +3488,9 @@ func (s *Server) handleImportAllSkills(w http.ResponseWriter, r *http.Request) {
 		}); cErr != nil {
 			hubapi.WriteChangeError(w, r, cErr)
 			return
+		}
+		for _, pid := range remotePropIDs {
+			ignoreErr(s.state.Writer.Proposals.MarkDecided(pid, catalog.ProposalApproved, "Approved", nowUnix()))
 		}
 	}
 	back := form.Get("back")

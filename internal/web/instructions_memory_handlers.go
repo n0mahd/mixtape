@@ -2,6 +2,7 @@ package web
 
 import (
 	"fmt"
+	"html/template"
 	"net/http"
 	"net/url"
 	"os"
@@ -1649,6 +1650,9 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if r.URL.Query().Get("done") == "declined" {
+		page.Flash = "Declined."
+	}
 	isFiltered := q != "" || hostFilter != "all" || kindFilter != "all"
 	s.renderPage(w, "memory.html", webviews.MemoryPage{
 		Page: page,
@@ -1665,7 +1669,7 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 			IsFiltered: isFiltered,
 		},
 		Dream: s.buildDreamView(),
-		From:  s.proposalsSectionFor(r.Header, "memory", "/memory"),
+		From:  s.proposalsSectionFor(r.Header, "note", "/memory"),
 		Outside: webviews.OutsideMemoryView{
 			Project:    projectSlug,
 			Importable: importableNotes,
@@ -2357,55 +2361,134 @@ func (s *Server) handleImportAllNotes(w http.ResponseWriter, r *http.Request) {
 
 // ---------------------------------------------------------------- Proposals
 
+func stripFrontmatter(text string) string {
+	if !strings.HasPrefix(text, "---\n") {
+		return text
+	}
+	end := strings.Index(text[4:], "\n---")
+	if end < 0 {
+		return text
+	}
+	rest := text[4+end+4:]
+	rest = strings.TrimPrefix(rest, "\r")
+	rest = strings.TrimPrefix(rest, "\n")
+	return rest
+}
+
 func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) webviews.ProposalsSection {
 	if s.state == nil || s.state.Writer == nil {
 		return webviews.ProposalsSection{All: filterKind == "", Back: back}
 	}
 	waiting := s.state.Writer.Proposals.Waiting()
 	rows := make([]webviews.ProposalRow, 0, len(waiting))
+	want := strings.ToLower(filterKind)
+	if want == "memory" {
+		want = "note"
+	}
 	for _, p := range waiting {
 		kindStr := string(p.Proposal.Kind)
-		if filterKind != "" && !strings.Contains(strings.ToLower(kindStr), strings.ToLower(filterKind)) {
+		if want != "" && !strings.EqualFold(kindStr, want) {
 			continue
 		}
 		var codeFiles []webviews.ProposalCodeFile
 		var diffs []webviews.ProposalDiffBlock
-		if files, dErr := p.DecodeFiles(); dErr == nil {
-			for _, f := range files {
-				text := string(f.Data)
-				codeFiles = append(codeFiles, webviews.ProposalCodeFile{
-					Path: f.Path,
-					Text: text,
-				})
-				lines := strings.Split(text, "\n")
-				diffLines := make([]webviews.DiffLine, 0, len(lines))
-				for _, ln := range lines {
-					diffLines = append(diffLines, webviews.DiffLine{Class: "add", Text: "+" + ln})
-				}
-				diffs = append(diffs, webviews.ProposalDiffBlock{
-					Path:  f.Path,
-					IsNew: true,
-					Added: len(lines),
-					Lines: diffLines,
-				})
-			}
-		}
+		var previewHTML template.HTML
+		title := p.Proposal.Name
 		desc := ""
 		if p.Summary != nil {
 			desc = *p.Summary
 		}
+		dest := ""
+		project := ""
+		scopeLabel := "Global"
+		if p.Proposal.Project != nil && *p.Proposal.Project != "" {
+			project = string(*p.Proposal.Project)
+			scopeLabel = project
+		}
+		if files, dErr := p.DecodeFiles(); dErr == nil {
+			switch p.Proposal.Kind {
+			case catalog.ProposalNote:
+				fileName := p.Proposal.Name + ".md"
+				if len(files) > 0 && files[0].Path != "" {
+					fileName = filepath.Base(files[0].Path)
+				}
+				title = fileName
+				if project != "" {
+					dest = filepath.ToSlash(filepath.Join("memory", "projects", project, fileName))
+				} else {
+					dest = filepath.ToSlash(filepath.Join("memory", fileName))
+				}
+				if len(files) > 0 {
+					text := string(files[0].Data)
+					if desc == "" {
+						desc = extractFrontmatterDesc(text)
+					}
+					previewHTML = webviews.RenderMarkdown(stripFrontmatter(text), nil)
+				}
+			case catalog.ProposalSubagent:
+				title = p.Proposal.Name + ".md"
+				dest = filepath.ToSlash(filepath.Join("agents", title))
+				if len(files) > 0 {
+					text := string(files[0].Data)
+					if desc == "" {
+						desc = extractFrontmatterDesc(text)
+					}
+					previewHTML = webviews.RenderMarkdown(stripFrontmatter(text), nil)
+				}
+			case catalog.ProposalSkill:
+				dest = filepath.ToSlash(filepath.Join("skills", p.Proposal.Name))
+				for _, f := range files {
+					text := string(f.Data)
+					if strings.EqualFold(f.Path, "SKILL.md") && desc == "" {
+						desc = extractFrontmatterDesc(text)
+					}
+					codeFiles = append(codeFiles, webviews.ProposalCodeFile{Path: f.Path, Text: text})
+				}
+			case catalog.ProposalHook:
+				dest = filepath.ToSlash(filepath.Join("hooks", p.Proposal.Name))
+				for _, f := range files {
+					codeFiles = append(codeFiles, webviews.ProposalCodeFile{Path: f.Path, Text: string(f.Data)})
+				}
+			case catalog.ProposalInstruction, catalog.ProposalEdit:
+				for _, f := range files {
+					text := string(f.Data)
+					if dest == "" {
+						dest = f.Path
+					}
+					codeFiles = append(codeFiles, webviews.ProposalCodeFile{Path: f.Path, Text: text})
+					lines := strings.Split(text, "\n")
+					diffLines := make([]webviews.DiffLine, 0, len(lines))
+					for _, ln := range lines {
+						diffLines = append(diffLines, webviews.DiffLine{Class: "add", Text: "+" + ln})
+					}
+					diffs = append(diffs, webviews.ProposalDiffBlock{
+						Path:  f.Path,
+						IsNew: true,
+						Added: len(lines),
+						Lines: diffLines,
+					})
+				}
+			}
+		}
+		foundStr := p.Proposal.Found
+		if foundStr == "" {
+			foundStr = formatDay(p.ReceivedAt)
+		}
 		rows = append(rows, webviews.ProposalRow{
 			ID:          p.ID,
-			Title:       p.Proposal.Name,
+			Title:       title,
 			Description: desc,
 			Kind:        kindStr,
 			Machine:     p.Machine,
-			ScopeLabel:  "Global",
-			Found:       formatDay(p.ReceivedAt),
+			Project:     project,
+			ScopeLabel:  scopeLabel,
+			Found:       foundStr,
+			Dest:        dest,
+			PreviewHTML: previewHTML,
 			Code:        codeFiles,
 			Diffs:       diffs,
 			IsAgent:     p.AgentProposed,
-			NeedsTap:    p.AgentProposed && p.Proposal.Kind == catalog.ProposalHook,
+			NeedsTap:    p.Proposal.Kind == catalog.ProposalSkill || (p.AgentProposed && p.Proposal.Kind == catalog.ProposalHook),
 		})
 	}
 	return webviews.ProposalsSection{
@@ -2461,11 +2544,28 @@ func (s *Server) handleProposalDecline(w http.ResponseWriter, r *http.Request) {
 		hubapi.WriteChangeError(w, r, err)
 		return
 	}
-	back := form.Get("back")
-	if back == "" {
+	back := webauth.SafeNext(form.Get("back"))
+	if back == "" || back == "/" {
 		back = "/proposals"
 	}
-	s.finishSave(w, r, back)
+	pathPart, fragPart, hasFrag := strings.Cut(back, "#")
+	if !hasFrag && pathPart == "/memory" {
+		fragPart = "from-machines"
+		hasFrag = true
+	}
+	sep := "?"
+	if strings.Contains(pathPart, "?") {
+		sep = "&"
+	}
+	target := pathPart + sep + "done=declined"
+	if hasFrag {
+		target += "#" + fragPart
+	}
+	if wantsJSON(r.Header) {
+		writeJSON(w, http.StatusOK, hubapi.NewDone(target, false, nil))
+		return
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther) // #nosec G710 -- internal relative route via SafeNext
 }
 
 func (s *Server) handleEditRedirect(w http.ResponseWriter, r *http.Request) {

@@ -397,7 +397,8 @@
     <div class="setting-row">
       <span class="row-main"><span class="row-name">Share links</span><span class="row-desc mono">{{.ShareURL}} · <span title="Configured in hub.toml">Set in server config</span></span></span>
     </div>
-    {{else if $.Page.SignedIn}}
+    {{else if .Enabled}}
+    {{if $.Page.SignedIn}}
     <form method="post" action="/settings/artifacts/public" class="art-sheet art-public-form" data-art-ajax>
       <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
       <input type="hidden" name="next" value="/settings#artifacts">
@@ -435,9 +436,12 @@
       <span class="row-main"><span class="row-name">Public listener</span><span class="row-desc mono">{{if .Listener}}{{.Bind}}{{else}}Off{{end}}</span></span>
     </div>
     {{end}}
+    {{end}}
+    {{if .Enabled}}
     <div class="setting-row">
       <span class="row-main"><span class="row-name">Storage</span><span class="row-desc">{{.Usage}} of {{.Quota}} ({{.Percent}}%)</span></span>
     </div>
+    {{end}}
   </section>
   {{end}}
   <section class="section" id="gateway-log">

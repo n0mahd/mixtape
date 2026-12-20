@@ -65,17 +65,23 @@ type authFlowState struct {
 }
 
 type pendingSendReview struct {
-	id            string
-	number        uint64
-	manifestBytes []byte
-	review        store.Review
-	shown         bool
-	next          string
-	back          string
-	sessionKey    string
-	summary       string
-	note          string
-	createdAt     time.Time
+	id               string
+	number           uint64
+	manifestBytes    []byte
+	review           store.Review
+	extraHooks       []webviews.ReviewHookRow
+	nonRunnableHooks map[string]bool
+	shown            bool
+	next             string
+	back             string
+	sessionKey       string
+	summary          string
+	note             string
+	createdAt        time.Time
+}
+
+func (pr *pendingSendReview) needsLook() bool {
+	return pr != nil && (pr.review.NeedsLook() || len(pr.extraHooks) > 0)
 }
 
 // Option customizes a Server constructed via NewServer or NewHandler.
@@ -396,6 +402,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /artifacts", s.handleArtifactsPage)
 	mux.HandleFunc("GET /artifacts/domains", s.handleArtifactsDomainsPage)
 	mux.HandleFunc("POST /artifacts/domains", s.handleArtifactsDomainAdd)
+	mux.HandleFunc("POST /artifacts/domains/check", s.handleArtifactsDomainCheck)
+	mux.HandleFunc("POST /artifacts/domains/attach", s.handleArtifactsDomainAttach)
+	mux.HandleFunc("POST /artifacts/domains/remove", s.handleArtifactsDomainRemove)
 	mux.HandleFunc("POST /artifacts/domains/{name}/check", s.handleArtifactsDomainCheck)
 	mux.HandleFunc("POST /artifacts/domains/{name}/remove", s.handleArtifactsDomainRemove)
 	mux.HandleFunc("POST /artifacts/upload", s.handleArtifactsUpload)
@@ -405,6 +414,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /artifacts/upload/zip", s.handleArtifactsUploadZip)
 	mux.HandleFunc("GET /artifacts/{slug}", s.handleArtifactDetailPage)
 	mux.HandleFunc("GET /artifacts/{slug}/export", s.handleArtifactExport)
+	mux.HandleFunc("GET /artifacts/{slug}/export.zip", s.handleArtifactExport)
 	mux.HandleFunc("POST /artifacts/{slug}/visibility", s.handleArtifactVisibility)
 	mux.HandleFunc("POST /artifacts/{slug}/promote", s.handleArtifactPromote)
 	mux.HandleFunc("POST /artifacts/{slug}/comments", s.handleArtifactCommentAdd)

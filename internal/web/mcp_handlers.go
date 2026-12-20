@@ -321,13 +321,26 @@ func (s *Server) handleMCPPage(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, hv := range cl.Report.Harnesses {
 				for _, rm := range hv.MCPOutside {
-					keepKey := fmt.Sprintf("mcp:%s:%s:%s#%s", cl.Machine, hv.Kind.ID(), rm.Config, rm.Name)
+					keepKey := fmt.Sprintf("mcp:%s:%s:%s#%s", strings.ToLower(cl.Machine), hv.Kind.ID(), rm.Config, rm.Name)
 					if slices.Contains(keepItems, keepKey) {
 						continue
 					}
 					_, also := mixtapeMCPNames[rm.Name]
 					tr := string(rm.Transport)
 					isURL := tr == "http" || tr == "sse"
+					target := rm.Target
+					if target == "" {
+						if isURL && rm.URL != nil {
+							target = *rm.URL
+						} else if rm.Command != "" {
+							if len(rm.Args) > 0 {
+								target = rm.Command + " " + strings.Join(rm.Args, " ")
+							} else {
+								target = rm.Command
+							}
+						}
+					}
+					hasSecrets := rm.HasSecrets || len(rm.SecretEnvKeys) > 0
 					reportKey := rm.Key
 					if reportKey == "" {
 						reportKey = rm.Name
@@ -337,14 +350,14 @@ func (s *Server) handleMCPPage(w http.ResponseWriter, r *http.Request) {
 						Agent:              formAgentInfo(hv.Kind),
 						Machine:            cl.Machine,
 						Transport:          tr,
-						Target:             rm.Target,
+						Target:             target,
 						IsRemoteURL:        isURL,
 						Config:             rm.Config,
 						SecretEnvKeys:      rm.SecretEnvKeys,
-						HasSecrets:         len(rm.SecretEnvKeys) > 0,
+						HasSecrets:         hasSecrets,
 						AlsoInMixtape:      also,
-						ImportableKeyless:  len(rm.SecretEnvKeys) == 0 && !also,
-						ImportableKeyedURL: isURL && len(rm.SecretEnvKeys) > 0 && !also,
+						ImportableKeyless:  !hasSecrets && !also,
+						ImportableKeyedURL: isURL && hasSecrets && !also,
 						ReportKey:          reportKey,
 						KeepKey:            keepKey,
 					})
@@ -982,32 +995,66 @@ func (s *Server) handleMCPBringInRemote(w http.ResponseWriter, r *http.Request) 
 	}
 	tr := string(found.Transport)
 	isURL := tr == "http" || tr == "sse"
+	hasSecrets := found.HasSecrets || len(found.SecretEnvKeys) > 0
 	var in store.ServerInput
 	needsKey := false
 	if isURL {
+		rawURL := strings.TrimSpace(found.Target)
+		if rawURL == "" && found.URL != nil {
+			rawURL = strings.TrimSpace(*found.URL)
+		}
+		if sErr := hubapi.NoSecret(catalog.MCPFile, rawURL); sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+			return
+		}
 		in = store.ServerInput{
 			Name: slug.String(),
 			Kind: catalog.MCPKindRemote,
-			URL:  found.Target,
+			URL:  rawURL,
 		}
-		if len(found.SecretEnvKeys) > 0 {
+		if hasSecrets {
 			in.Auth = store.RemoteAuth{Key: slug.String()}
 			needsKey = true
 		}
 	} else {
-		if len(found.SecretEnvKeys) > 0 {
+		if hasSecrets {
 			s.writeForbiddenOrJSON(w, r, http.StatusConflict, "That server holds a secret; add it manually under Secrets.")
 			return
 		}
-		parts := strings.Fields(found.Target)
-		cmd := found.Target
+		cmd := strings.TrimSpace(found.Command)
 		var args []string
-		if len(parts) > 0 {
+		if cmd != "" {
+			args = append(args, found.Args...)
+		} else if parts := strings.Fields(found.Target); len(parts) > 0 {
 			cmd = parts[0]
-			args = parts[1:]
+			args = append(args, parts[1:]...)
+		}
+		if cmd == "" {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, "That server has no command to import.")
+			return
+		}
+		if sErr := hubapi.NoSecret(catalog.MCPFile, cmd); sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+			return
+		}
+		for _, a := range args {
+			if sErr := hubapi.NoSecret(catalog.MCPFile, a); sErr != nil {
+				s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+				return
+			}
+		}
+		env := make(map[string]string, len(found.Env))
+		for k, v := range found.Env {
+			if sErr := hubapi.NoSecret(catalog.MCPFile, v); sErr != nil {
+				s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+				return
+			}
+			env[k] = v
 		}
 		var machines []string
-		if form.Get("machine_only") == "1" && foundMachine != "" {
+		moRaw := strings.TrimSpace(form.Get("machine_only"))
+		machineOnly := moRaw == "1" || moRaw == "on" || moRaw == "true" || (moRaw == "" && form.Get("has_machine_only") != "1")
+		if machineOnly && foundMachine != "" {
 			machines = []string{foundMachine}
 		}
 		in = store.ServerInput{
@@ -1015,6 +1062,7 @@ func (s *Server) handleMCPBringInRemote(w http.ResponseWriter, r *http.Request) 
 			Kind:     catalog.MCPKindLocal,
 			Command:  cmd,
 			Args:     args,
+			Env:      env,
 			Machines: machines,
 		}
 	}

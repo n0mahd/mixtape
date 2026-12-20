@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -160,14 +161,15 @@ func parseGitHubInput(raw string) (owner, repo, ref, subpath string, err error) 
 	trimmed := strings.TrimSpace(raw)
 	trimmed = strings.TrimSuffix(trimmed, ".git")
 	trimmed = strings.TrimSuffix(trimmed, "/")
-	if strings.HasPrefix(trimmed, "https://github.com/") {
+	if strings.Contains(trimmed, "://") {
+		if !strings.HasPrefix(trimmed, "https://github.com/") {
+			return "", "", "", "", errors.New("only https://github.com/owner/repo URLs (or owner/repo) are supported")
+		}
 		trimmed = strings.TrimPrefix(trimmed, "https://github.com/")
-	} else if strings.HasPrefix(trimmed, "http://github.com/") {
-		trimmed = strings.TrimPrefix(trimmed, "http://github.com/")
 	}
 	parts := strings.Split(trimmed, "/")
 	if len(parts) < 2 || !validGHSegment(parts[0]) || !validGHSegment(parts[1]) {
-		return "", "", "", "", errors.New("enter owner/repo or a GitHub URL")
+		return "", "", "", "", errors.New("only https://github.com/owner/repo URLs (or owner/repo) are supported")
 	}
 	owner, repo = parts[0], parts[1]
 	if len(parts) >= 4 && (parts[2] == "tree" || parts[2] == "blob") {
@@ -434,9 +436,9 @@ func (s *Server) handleSkillUpdatesList(w http.ResponseWriter, r *http.Request) 
 				stateLbl = "Update available"
 				href = fmt.Sprintf("/skills/%s/%s/update", homeStr, sk.Name.String())
 				updatable++
-			case "conflict":
+			case "merged", "conflict":
 				stateLbl = "Update available · you edited it"
-				problem = true
+				problem = entry.Status == "conflict"
 				href = fmt.Sprintf("/skills/%s/%s/update", homeStr, sk.Name.String())
 				updatable++
 			case "flagged":
@@ -570,12 +572,16 @@ func (s *Server) handleSkillUpdatesCheck(w http.ResponseWriter, r *http.Request)
 			}
 			continue
 		}
-		// Check for executable scripts or flags upstream.
+		// Check for executable scripts or content-scanner flags upstream.
 		var flags []string
 		for _, b := range blobs {
 			if b.Mode == "100755" {
 				flags = append(flags, "Executable script (0755): "+strings.TrimPrefix(b.Path, folder+"/"))
 			}
+		}
+		candidate := skillUpdateEntry{
+			Key: key, Home: sk.Home, HomeKey: homeStr, Name: sk.Name, Source: owner + "/" + repo,
+			GitRef: ref, Folder: folder, LocalPin: localSHA, BaselinePin: baseline, UpstreamPin: upSHA, Blobs: blobs,
 		}
 		status := "clean"
 		shortLbl := "Clean"
@@ -586,18 +592,63 @@ func (s *Server) handleSkillUpdatesCheck(w http.ResponseWriter, r *http.Request)
 			shortLbl = "Flagged"
 			classLbl = "Flagged"
 			detail = "adds or changes an executable script"
+		} else if prep, pErr := s.prepareSkillUpdateFiles(r.Context(), sk.Home, sk.Name, candidate); pErr == nil {
+			var scanFlags []string
+			clashCount := 0
+			mergedCount := 0
+			for _, pf := range prep {
+				if pf.change == "" {
+					continue
+				}
+				if pf.mode&0o111 != 0 {
+					scanFlags = append(scanFlags, "Executable script (0755): "+pf.rel)
+				}
+				for _, fl := range scan.Scan(string(pf.result), scan.FormatOf(pf.rel)) {
+					scanFlags = append(scanFlags, pf.rel+": "+fl.Label)
+				}
+				if pf.clash {
+					clashCount++
+				} else if pf.fate == "Merged with your edits" {
+					mergedCount++
+				}
+			}
+			switch {
+			case len(scanFlags) > 0:
+				flags = append(flags, scanFlags...)
+				status = "flagged"
+				shortLbl = "Flagged"
+				classLbl = "Flagged"
+				detail = scanFlags[0]
+			case clashCount > 0:
+				status = "conflict"
+				shortLbl = "Conflict"
+				classLbl = "Conflict"
+				detail = fmt.Sprintf("Overwrites %d clashing file(s) with upstream", clashCount)
+			case mergedCount > 0:
+				status = "merged"
+				shortLbl = "Merged"
+				classLbl = "Merged"
+				detail = fmt.Sprintf("%d file(s)", len(blobs))
+			case baseline != "" && localSHA != "" && localSHA != baseline:
+				status = "conflict"
+				shortLbl = "Conflict"
+				classLbl = "Conflict"
+				detail = "Overwrites 1 clashing file(s) with upstream"
+			}
 		} else if baseline != "" && localSHA != "" && localSHA != baseline {
 			status = "conflict"
 			shortLbl = "Conflict"
 			classLbl = "Conflict"
-			detail = "edited locally since last update"
+			detail = "Overwrites 1 clashing file(s) with upstream"
 		}
-		results[key] = skillUpdateEntry{
-			Key: key, Home: sk.Home, HomeKey: homeStr, Name: sk.Name, Source: owner + "/" + repo,
-			GitRef: ref, Folder: folder, Status: status, Short: shortLbl, ClassLabel: classLbl,
-			Detail: detail, LocalPin: localSHA, BaselinePin: baseline, UpstreamPin: upSHA, Flags: flags, Blobs: blobs,
-		}
+		candidate.Status = status
+		candidate.Short = shortLbl
+		candidate.ClassLabel = classLbl
+		candidate.Detail = detail
+		candidate.Flags = flags
+		results[key] = candidate
 	}
+	sort.Strings(order)
 
 	s.skillUpdates.mu.Lock()
 	s.skillUpdates.checked = time.Unix(int64(nowUnix()), 0).UTC() // #nosec G115 -- unix timestamp in range
@@ -651,7 +702,7 @@ func (s *Server) handleSkillUpdatesAllPage(w http.ResponseWriter, r *http.Reques
 			Flags:       entry.Flags,
 		}
 		switch entry.Status {
-		case "clean":
+		case "clean", "merged":
 			idxCounter++
 			i := idxCounter
 			row.Index = &i
@@ -689,20 +740,30 @@ func (s *Server) handleSkillUpdatesAllApply(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	type batchPick struct {
-		idx         int
-		key         string
-		localPin    string
-		upstreamPin string
+		idx               int
+		key               string
+		localPin          string
+		upstreamPin       string
+		overwriteConflict bool
 	}
+	overwriteAllConflicts := strings.TrimSpace(form.Get("action")) == "overwrite_conflicts"
 	var picks []batchPick
 	for k, vals := range form {
-		if strings.HasPrefix(k, "s") && len(k) > 1 {
+		var prefix string
+		if overwriteAllConflicts {
+			prefix = "o"
+		} else {
+			prefix = "s"
+		}
+		if strings.HasPrefix(k, prefix) && len(k) > 1 {
 			if idx, nErr := strconv.Atoi(k[1:]); nErr == nil && len(vals) > 0 && vals[0] != "" {
+				optIn := strings.TrimSpace(form.Get(fmt.Sprintf("o%d", idx)))
 				picks = append(picks, batchPick{
-					idx:         idx,
-					key:         vals[0],
-					localPin:    strings.TrimSpace(form.Get(fmt.Sprintf("l%d", idx))),
-					upstreamPin: strings.TrimSpace(form.Get(fmt.Sprintf("u%d", idx))),
+					idx:               idx,
+					key:               vals[0],
+					localPin:          strings.TrimSpace(form.Get(fmt.Sprintf("l%d", idx))),
+					upstreamPin:       strings.TrimSpace(form.Get(fmt.Sprintf("u%d", idx))),
+					overwriteConflict: overwriteAllConflicts || (optIn != "" && optIn == vals[0]),
 				})
 			}
 		}
@@ -718,8 +779,12 @@ func (s *Server) handleSkillUpdatesAllApply(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	type selectedSkill struct {
+		entry             skillUpdateEntry
+		overwriteConflict bool
+	}
 	s.skillUpdates.mu.Lock()
-	selected := make([]skillUpdateEntry, 0, len(picks))
+	selected := make([]selectedSkill, 0, len(picks))
 	for _, p := range picks {
 		e, exists := s.skillUpdates.rows[p.key]
 		if !exists {
@@ -737,23 +802,22 @@ func (s *Server) handleSkillUpdatesAllApply(w http.ResponseWriter, r *http.Reque
 			s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("Skill '%s' is flagged and cannot be updated in batch; review it on its own.", e.Name.String()))
 			return
 		}
-		if e.Status == "conflict" {
-			// Never blindly overwrite locally edited skills in bulk apply without 3-way merge.
+		if e.Status == "conflict" && !p.overwriteConflict {
 			continue
 		}
-		if e.Status != "clean" {
+		if e.Status != "clean" && e.Status != "merged" && e.Status != "conflict" {
 			continue
 		}
-		selected = append(selected, e)
+		selected = append(selected, selectedSkill{entry: e, overwriteConflict: p.overwriteConflict})
 	}
 	s.skillUpdates.mu.Unlock()
 
 	if len(selected) == 0 {
-		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "No clean skills selected; review conflicting or flagged skills on their own.")
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "No skills selected; review flagged skills on their own.")
 		return
 	}
 
-	// Verify live on-disk pins and fetch + scan every selected skill before committing anything.
+	// Verify live on-disk pins and fetch + merge + scan every selected skill before committing anything.
 	type fetchedFile struct {
 		rel  string
 		data []byte
@@ -766,55 +830,54 @@ func (s *Server) handleSkillUpdatesAllApply(w http.ResponseWriter, r *http.Reque
 		files    []fetchedFile
 	}
 	var staged []stagedSkill
-	var totalBytes int64
-	for _, entry := range selected {
+	for _, sel := range selected {
+		entry := sel.entry
 		if livePin := s.currentSkillLocalPin(entry.Home, entry.Name); livePin != "" && livePin != entry.LocalPin {
 			s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("Skill '%s' changed since the preview. Open Update all again; nothing was updated.", entry.Name.String()))
 			return
-		}
-		if capErr := validateSkillBlobsCap(entry.Blobs); capErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusRequestEntityTooLarge, capErr.Error())
-			return
-		}
-		owner, repo, _, _, pErr := parseGitHubInput(entry.Source)
-		if pErr != nil {
-			continue
 		}
 		root, repoKind, hasRoot := s.skillRepoRoot(entry.Home)
 		if !hasRoot {
 			continue
 		}
-		prefix := strings.TrimSuffix(entry.Folder, "/") + "/"
-		var files []fetchedFile
-		for _, b := range entry.Blobs {
-			rel := strings.TrimPrefix(b.Path, prefix)
-			if rel == "" || strings.Contains(rel, "..") || strings.HasPrefix(rel, "/") || strings.Contains(rel, "\\") {
-				continue
+		prep, pErr := s.prepareSkillUpdateFiles(r.Context(), entry.Home, entry.Name, entry)
+		if pErr != nil {
+			status := http.StatusBadGateway
+			if strings.Contains(pErr.Error(), "aggregate cap") || strings.Contains(pErr.Error(), "maximum") {
+				status = http.StatusRequestEntityTooLarge
 			}
-			if b.Mode == "100755" {
+			s.writeForbiddenOrJSON(w, r, status, pErr.Error())
+			return
+		}
+		var files []fetchedFile
+		skipSkill := false
+		for _, pf := range prep {
+			if pf.mode&0o111 != 0 {
 				s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("Skill '%s' adds or changes an executable script and cannot be updated in batch; review it on its own.", entry.Name.String()))
 				return
 			}
-			raw, fErr := s.fetchGitHubBlobCapped(r.Context(), owner, repo, b.SHA, &totalBytes)
-			if fErr != nil {
-				status := http.StatusBadGateway
-				if strings.Contains(fErr.Error(), "aggregate cap") {
-					status = http.StatusRequestEntityTooLarge
+			data := pf.result
+			if pf.clash {
+				if !sel.overwriteConflict {
+					skipSkill = true
+					break
 				}
-				s.writeForbiddenOrJSON(w, r, status, fErr.Error())
-				return
+				// Opted-in conflict overwrite replaces local edits with upstream bytes.
+				data = pf.upstream
 			}
-			if sErr := hubapi.NoSecret(rel, string(raw)); sErr != nil {
+			if sErr := hubapi.NoSecret(pf.rel, string(data)); sErr != nil {
 				s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
 				return
 			}
-			if flags := scan.Scan(string(raw), scan.FormatOf(rel)); len(flags) > 0 {
+			if flags := scan.Scan(string(data), scan.FormatOf(pf.rel)); len(flags) > 0 {
 				s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("Skill '%s' is flagged (%s) and cannot be updated in batch; review it on its own.", entry.Name.String(), flags[0].Label))
 				return
 			}
-			files = append(files, fetchedFile{rel: rel, data: raw, mode: 0o644})
+			if pf.change != "" {
+				files = append(files, fetchedFile{rel: pf.rel, data: data, mode: 0o644})
+			}
 		}
-		if len(files) == 0 {
+		if skipSkill || len(files) == 0 {
 			continue
 		}
 		staged = append(staged, stagedSkill{
@@ -825,24 +888,55 @@ func (s *Server) handleSkillUpdatesAllApply(w http.ResponseWriter, r *http.Reque
 		})
 	}
 
-	globalLock, globalLockPath := s.loadGlobalLock()
-	nowRFC := time.Unix(int64(nowUnix()), 0).UTC().Format(time.RFC3339) // #nosec G115 -- unix timestamp in range
-	updatedCount := 0
+	if len(staged) == 0 {
+		s.finishSave(w, r, "/skills/updates?updated=0")
+		return
+	}
 
+	// Group staged skills by repository root so all skills in one repo land in a single atomic commit.
+	type repoBatch struct {
+		kind  catalog.RepoKind
+		root  string
+		paths []string
+		names []string
+		items []stagedSkill
+	}
+	batchesByRoot := make(map[string]*repoBatch)
+	var batchOrder []string
 	for _, item := range staged {
-		entry := item.entry
-		folderRel := skillFolderRel(entry.Home, entry.Name)
-		touched := make([]string, 0, len(item.files))
-		for _, f := range item.files {
-			touched = append(touched, folderRel+"/"+f.rel)
+		rb, okB := batchesByRoot[item.root]
+		if !okB {
+			rb = &repoBatch{kind: item.repoKind, root: item.root}
+			batchesByRoot[item.root] = rb
+			batchOrder = append(batchOrder, item.root)
 		}
-		msg := fmt.Sprintf("Update %s from %s", entry.Name.String(), entry.Source)
-		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-			Kind:    item.repoKind,
-			Root:    item.root,
-			Paths:   touched,
+		folderRel := skillFolderRel(item.entry.Home, item.entry.Name)
+		for _, f := range item.files {
+			rb.paths = append(rb.paths, folderRel+"/"+f.rel)
+		}
+		rb.names = append(rb.names, item.entry.Name.String())
+		rb.items = append(rb.items, item)
+	}
+	repoChanges := make([]store.RepoChange, 0, len(batchOrder))
+	for _, rootKey := range batchOrder {
+		rb, okB := batchesByRoot[rootKey]
+		if !okB || rb == nil {
+			continue
+		}
+		msg := fmt.Sprintf("Update %d skills from GitHub", len(rb.names))
+		if len(rb.names) == 1 {
+			msg = fmt.Sprintf("Update %s from %s", rb.names[0], rb.items[0].entry.Source)
+		}
+		repoChanges = append(repoChanges, store.RepoChange{
+			Kind:    rb.kind,
+			Root:    rb.root,
+			Paths:   rb.paths,
 			Message: msg,
-		}}, func() error {
+		})
+	}
+	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), repoChanges, func() error {
+		for _, item := range staged {
+			folderRel := skillFolderRel(item.entry.Home, item.entry.Name)
 			for _, f := range item.files {
 				dst := filepath.Join(item.root, filepath.FromSlash(folderRel), filepath.FromSlash(f.rel))
 				if mkErr := os.MkdirAll(filepath.Dir(dst), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree skill folder
@@ -852,17 +946,26 @@ func (s *Server) handleSkillUpdatesAllApply(w http.ResponseWriter, r *http.Reque
 					return wErr
 				}
 			}
-			return nil
-		}); cErr != nil {
-			hubapi.WriteChangeError(w, r, cErr)
-			return
 		}
-		if entry.Home.Kind == catalog.SkillHomePrivate && globalLock != nil && globalLockPath != "" {
-			if txt, okW := globalLock.WithBaseline(entry.Name.String(), entry.Source, store.LockBaseline{
-				Kind:  store.BaselineTree,
-				Value: entry.UpstreamPin,
-			}, nowRFC); okW {
-				ignoreErr(store.WriteGlobalLock(globalLockPath, txt))
+		return nil
+	}); cErr != nil {
+		hubapi.WriteChangeError(w, r, cErr)
+		return
+	}
+
+	nowRFC := time.Unix(int64(nowUnix()), 0).UTC().Format(time.RFC3339) // #nosec G115 -- unix timestamp in range
+	updatedCount := 0
+	for _, item := range staged {
+		entry := item.entry
+		if entry.Home.Kind == catalog.SkillHomePrivate {
+			globalLock, globalLockPath := s.loadGlobalLock()
+			if globalLock != nil && globalLockPath != "" {
+				if txt, okW := globalLock.WithBaseline(entry.Name.String(), entry.Source, store.LockBaseline{
+					Kind:  store.BaselineTree,
+					Value: entry.UpstreamPin,
+				}, nowRFC); okW {
+					ignoreErr(store.WriteGlobalLock(globalLockPath, txt))
+				}
 			}
 		}
 		updatedCount++
@@ -936,7 +1039,7 @@ func (s *Server) handleAddGitHubDiscover(w http.ResponseWriter, r *http.Request)
 	if pErr != nil {
 		s.renderPageStatus(w, http.StatusBadRequest, "add_github.html", webviews.AddGitHubPage{
 			Page:       page,
-			Error:      pErr.Error(),
+			Error:      "Only https://github.com/owner/repo URLs (or owner/repo) are supported.",
 			RepoInput:  rawRepo,
 			GitRef:     gitRef,
 			Target:     target,
@@ -1033,7 +1136,14 @@ func (s *Server) handleAddGitHubDiscover(w http.ResponseWriter, r *http.Request)
 		for _, b := range blobs {
 			if b.Mode == "100755" {
 				flags = append(flags, "Executable script (0755)")
-				break
+			}
+			if b.SHA == mdEntry.SHA {
+				continue
+			}
+			if raw, rErr := s.fetchGitHubBlobCapped(r.Context(), owner, repo, b.SHA, &totalBytes); rErr == nil {
+				for _, fl := range scan.Scan(string(raw), scan.FormatOf(filepath.Base(b.Path))) {
+					flags = append(flags, fl.Label)
+				}
 			}
 		}
 		for _, fl := range scan.Scan(string(mdBytes), scan.FormatOf("SKILL.md")) {
@@ -1164,6 +1274,7 @@ func (s *Server) handleAddGitHubInstall(w http.ResponseWriter, r *http.Request) 
 	var allPaths []string
 	var addedNames []string
 	addedPins := make(map[string]string)
+	addedFolders := make(map[string]string)
 	var totalBytes int64
 
 	for _, folder := range chosenFolders {
@@ -1218,6 +1329,7 @@ func (s *Server) handleAddGitHubInstall(w http.ResponseWriter, r *http.Request) 
 		}
 		addedNames = append(addedNames, slug.String())
 		addedPins[slug.String()] = treeSHA
+		addedFolders[slug.String()] = folder
 	}
 	if len(allWrites) == 0 {
 		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "No skill files found to install.")
@@ -1249,20 +1361,13 @@ func (s *Server) handleAddGitHubInstall(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if targetHome.Kind == catalog.SkillHomePrivate {
-		if lf, lfPath := s.loadGlobalLock(); lf != nil && lfPath != "" {
+		_, lfPath := s.loadGlobalLock()
+		if lfPath == "" {
+			lfPath = store.GlobalLockPath(s.state.Sources.Home)
+		}
+		if lfPath != "" {
 			nowRFC := time.Unix(int64(nowUnix()), 0).UTC().Format(time.RFC3339) // #nosec G115 -- unix timestamp in range
-			var lastTxt string
-			for _, nm := range addedNames {
-				if txt, okW := lf.WithBaseline(nm, owner+"/"+repo, store.LockBaseline{
-					Kind:  store.BaselineTree,
-					Value: addedPins[nm],
-				}, nowRFC); okW {
-					lastTxt = txt
-				}
-			}
-			if lastTxt != "" {
-				ignoreErr(store.WriteGlobalLock(lfPath, lastTxt))
-			}
+			upsertGlobalLockRecords(lfPath, owner+"/"+repo, gitRef, addedNames, addedPins, addedFolders, nowRFC)
 		}
 	}
 
@@ -1296,9 +1401,9 @@ func simpleLineDiff(oldText, newText string) []webviews.DiffLine {
 	for _, l := range oldLines {
 		if newSet[l] > 0 {
 			newSet[l]--
-			out = append(out, webviews.DiffLine{Class: "ctx", Text: " " + l + "\n"})
+			out = append(out, webviews.DiffLine{Class: "ctx", Text: " " + l})
 		} else {
-			out = append(out, webviews.DiffLine{Class: "del", Text: "-" + l + "\n"})
+			out = append(out, webviews.DiffLine{Class: "del", Text: "-" + l})
 		}
 	}
 	// Reset and show added lines.
@@ -1310,7 +1415,7 @@ func simpleLineDiff(oldText, newText string) []webviews.DiffLine {
 		if oldSet2[l] > 0 {
 			oldSet2[l]--
 		} else {
-			out = append(out, webviews.DiffLine{Class: "add", Text: "+" + l + "\n"})
+			out = append(out, webviews.DiffLine{Class: "add", Text: "+" + l})
 		}
 	}
 	return out
@@ -1358,13 +1463,15 @@ func merge3Lines(base, mine, theirs []byte) ([]byte, bool) {
 }
 
 type preparedUpdateFile struct {
-	rel    string
-	change string
-	fate   string
-	local  []byte
-	result []byte
-	mode   os.FileMode
-	diff   []webviews.DiffLine
+	rel      string
+	change   string
+	fate     string
+	clash    bool
+	local    []byte
+	upstream []byte
+	result   []byte
+	mode     os.FileMode
+	diff     []webviews.DiffLine
 }
 
 func (s *Server) prepareSkillUpdateFiles(ctx context.Context, home catalog.SkillHome, name kernel.Slug, entry skillUpdateEntry) ([]preparedUpdateFile, error) {
@@ -1434,15 +1541,17 @@ func (s *Server) prepareSkillUpdateFiles(ctx context.Context, home catalog.Skill
 		}
 		if hasLocal && string(localBytes) == string(upBytes) {
 			out = append(out, preparedUpdateFile{
-				rel:    rel,
-				local:  localBytes,
-				result: upBytes,
-				mode:   mode,
+				rel:      rel,
+				local:    localBytes,
+				upstream: upBytes,
+				result:   upBytes,
+				mode:     mode,
 			})
 			continue
 		}
 		change := "Changed"
 		fate := "Uses the new version"
+		clash := false
 		result := upBytes
 		if !hasLocal {
 			change = "New file"
@@ -1451,19 +1560,73 @@ func (s *Server) prepareSkillUpdateFiles(ctx context.Context, home catalog.Skill
 			if merged, okM := merge3Lines(baseBytes, localBytes, upBytes); okM {
 				fate = "Merged with your edits"
 				result = merged
+			} else {
+				clash = true
+				fate = "Clash: choose"
+				result = upBytes
 			}
 		}
 		out = append(out, preparedUpdateFile{
-			rel:    rel,
-			change: change,
-			fate:   fate,
-			local:  localBytes,
-			result: result,
-			mode:   mode,
-			diff:   simpleLineDiff(string(localBytes), string(result)),
+			rel:      rel,
+			change:   change,
+			fate:     fate,
+			clash:    clash,
+			local:    localBytes,
+			upstream: upBytes,
+			result:   result,
+			mode:     mode,
+			diff:     interleavedLineDiff(string(localBytes), string(result)),
 		})
 	}
 	return out, nil
+}
+
+func interleavedLineDiff(oldText, newText string) []webviews.DiffLine {
+	oldLines := []string{}
+	if oldText != "" {
+		oldLines = strings.Split(strings.TrimSuffix(oldText, "\n"), "\n")
+	}
+	newLines := []string{}
+	if newText != "" {
+		newLines = strings.Split(strings.TrimSuffix(newText, "\n"), "\n")
+	}
+	m, n := len(oldLines), len(newLines)
+	// Simple LCS DP for bounded skill files.
+	if m*n > 200_000 {
+		return simpleLineDiff(oldText, newText)
+	}
+	dp := make([][]int, m+1)
+	for i := range dp {
+		dp[i] = make([]int, n+1)
+	}
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if oldLines[i] == newLines[j] {
+				dp[i][j] = dp[i+1][j+1] + 1
+			} else if dp[i+1][j] >= dp[i][j+1] {
+				dp[i][j] = dp[i+1][j]
+			} else {
+				dp[i][j] = dp[i][j+1]
+			}
+		}
+	}
+	var out []webviews.DiffLine
+	i, j := 0, 0
+	for i < m || j < n {
+		switch {
+		case i < m && j < n && oldLines[i] == newLines[j]:
+			out = append(out, webviews.DiffLine{Class: "ctx", Text: " " + oldLines[i]})
+			i++
+			j++
+		case i < m && (j == n || dp[i+1][j] >= dp[i][j+1]):
+			out = append(out, webviews.DiffLine{Class: "del", Text: "-" + oldLines[i]})
+			i++
+		default:
+			out = append(out, webviews.DiffLine{Class: "add", Text: "+" + newLines[j]})
+			j++
+		}
+	}
+	return out
 }
 
 func (s *Server) handleSkillUpdatePreview(w http.ResponseWriter, r *http.Request) {
@@ -1525,6 +1688,7 @@ func (s *Server) handleSkillUpdatePreview(w http.ResponseWriter, r *http.Request
 				Path:   pf.rel,
 				Change: pf.change,
 				Fate:   pf.fate,
+				Clash:  pf.clash,
 				Lines:  pf.diff,
 			})
 		}
@@ -1605,11 +1769,36 @@ func (s *Server) handleSkillUpdateApply(w http.ResponseWriter, r *http.Request) 
 		s.writeForbiddenOrJSON(w, r, status, pErr.Error())
 		return
 	}
+	// Collect explicit per-file clash choices (p<N>=path, c<N>=mine|theirs).
+	choices := make(map[string]string)
+	for k, vals := range form {
+		if strings.HasPrefix(k, "p") && len(k) > 1 && len(vals) > 0 {
+			num := k[1:]
+			if ch := strings.TrimSpace(form.Get("c" + num)); ch != "" {
+				choices[vals[0]] = ch
+			}
+		}
+	}
+
 	folderRel := skillFolderRel(home, name)
 	var touched []string
+	var filesToWrite []preparedUpdateFile
 	var hashInputs []store.LockFileInput
 	needsReviewGate := entry.Status == "flagged"
 	for _, pf := range prepared {
+		if pf.clash {
+			choice := choices[pf.rel]
+			if choice != "mine" && choice != "theirs" {
+				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, fmt.Sprintf("Choose whether to keep your edits or use the new version for %s.", pf.rel))
+				return
+			}
+			if choice == "mine" {
+				pf.result = pf.local
+				pf.change = ""
+			} else {
+				pf.result = pf.upstream
+			}
+		}
 		if sErr := hubapi.NoSecret(pf.rel, string(pf.result)); sErr != nil {
 			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
 			return
@@ -1623,6 +1812,7 @@ func (s *Server) handleSkillUpdateApply(w http.ResponseWriter, r *http.Request) 
 				needsReviewGate = true
 			}
 			touched = append(touched, folderRel+"/"+pf.rel)
+			filesToWrite = append(filesToWrite, pf)
 		}
 	}
 	if needsReviewGate {
@@ -1635,7 +1825,7 @@ func (s *Server) handleSkillUpdateApply(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	nowRFC := time.Unix(int64(nowUnix()), 0).UTC().Format(time.RFC3339) // #nosec G115 -- unix timestamp in range // #nosec G115 -- unix timestamp in range
+	nowRFC := time.Unix(int64(nowUnix()), 0).UTC().Format(time.RFC3339) // #nosec G115 -- unix timestamp in range
 	var projLockText string
 	if home.Kind == catalog.SkillHomeProject {
 		projLockPath := store.ProjectLockPath(root)
@@ -1653,31 +1843,30 @@ func (s *Server) handleSkillUpdateApply(w http.ResponseWriter, r *http.Request) 
 			touched = append(touched, "skills-lock.json")
 		}
 	}
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    repoKind,
-		Root:    root,
-		Paths:   touched,
-		Message: fmt.Sprintf("Update %s from %s", name.String(), entry.Source),
-	}}, func() error {
-		for _, pf := range prepared {
-			if pf.change == "" {
-				continue
+	if len(touched) > 0 {
+		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+			Kind:    repoKind,
+			Root:    root,
+			Paths:   touched,
+			Message: fmt.Sprintf("Update %s from %s", name.String(), entry.Source),
+		}}, func() error {
+			for _, pf := range filesToWrite {
+				dst := filepath.Join(root, filepath.FromSlash(folderRel), filepath.FromSlash(pf.rel))
+				if mkErr := os.MkdirAll(filepath.Dir(dst), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree skill folder
+					return mkErr
+				}
+				if wErr := safefs.WriteAtomicPath(dst, pf.result, pf.mode); wErr != nil {
+					return wErr
+				}
 			}
-			dst := filepath.Join(root, filepath.FromSlash(folderRel), filepath.FromSlash(pf.rel))
-			if mkErr := os.MkdirAll(filepath.Dir(dst), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree skill folder
-				return mkErr
+			if projLockText != "" {
+				return safefs.WriteAtomicPath(store.ProjectLockPath(root), []byte(projLockText), 0o644)
 			}
-			if wErr := safefs.WriteAtomicPath(dst, pf.result, pf.mode); wErr != nil {
-				return wErr
-			}
+			return nil
+		}); cErr != nil {
+			hubapi.WriteChangeError(w, r, cErr)
+			return
 		}
-		if projLockText != "" {
-			return safefs.WriteAtomicPath(store.ProjectLockPath(root), []byte(projLockText), 0o644)
-		}
-		return nil
-	}); cErr != nil {
-		hubapi.WriteChangeError(w, r, cErr)
-		return
 	}
 	if home.Kind == catalog.SkillHomePrivate {
 		if globalLock, globalLockPath := s.loadGlobalLock(); globalLock != nil && globalLockPath != "" {
@@ -1685,7 +1874,7 @@ func (s *Server) handleSkillUpdateApply(w http.ResponseWriter, r *http.Request) 
 				Kind:  store.BaselineTree,
 				Value: entry.UpstreamPin,
 			}, nowRFC); okW {
-				ignoreErr(store.WriteGlobalLock(globalLockPath, strings.TrimSuffix(txt, "\n")))
+				ignoreErr(store.WriteGlobalLock(globalLockPath, txt))
 			}
 		}
 	}
@@ -1694,5 +1883,76 @@ func (s *Server) handleSkillUpdateApply(w http.ResponseWriter, r *http.Request) 
 	entry.LocalPin = entry.UpstreamPin
 	s.skillUpdates.rows[key] = entry
 	s.skillUpdates.mu.Unlock()
-	s.finishSave(w, r, fmt.Sprintf("/skills/%s/%s/update", homeStr, name.String()))
+	if len(touched) == 0 {
+		target := fmt.Sprintf("/skills/%s/%s/update?kept=1", homeStr, name.String())
+		if wantsJSON(r.Header) {
+			writeJSON(w, http.StatusOK, hubapi.NewDone(target, false, nil))
+			return
+		}
+		http.Redirect(w, r, target, http.StatusSeeOther) // #nosec G710 -- internal relative route
+		return
+	}
+	s.finishSave(w, r, fmt.Sprintf("/skills/%s/%s/update?updated=1", homeStr, name.String()))
+}
+
+func upsertGlobalLockRecords(lfPath, source, gitRef string, names []string, pins, folders map[string]string, nowRFC string) {
+	if lfPath == "" || len(names) == 0 {
+		return
+	}
+	var root map[string]any
+	if raw, err := safefs.ReadBoundedRegular(lfPath, 2*1024*1024); err == nil {
+		if jErr := json.Unmarshal(raw, &root); jErr != nil {
+			root = nil
+		}
+	}
+	if root == nil {
+		root = map[string]any{
+			"version": 3,
+			"skills":  map[string]any{},
+		}
+	}
+	skills, ok := root["skills"].(map[string]any)
+	if !ok || skills == nil {
+		skills = map[string]any{}
+		root["skills"] = skills
+	}
+	sourceURL := "https://github.com/" + source + ".git"
+	for _, nm := range names {
+		var entry map[string]any
+		if prev, has := skills[nm].(map[string]any); has && prev != nil {
+			if prevSrc, okSrc := prev["source"].(string); okSrc && prevSrc == source {
+				entry = prev
+			}
+		}
+		if entry == nil {
+			entry = map[string]any{}
+		}
+		if _, hasInst := entry["installedAt"]; !hasInst {
+			entry["installedAt"] = nowRFC
+		}
+		entry["source"] = source
+		entry["sourceType"] = "github"
+		entry["sourceUrl"] = sourceURL
+		if gitRef != "" {
+			entry["ref"] = gitRef
+		}
+		if folder, hasF := folders[nm]; hasF {
+			if folder == "" {
+				entry["skillPath"] = "SKILL.md"
+			} else {
+				entry["skillPath"] = folder + "/SKILL.md"
+			}
+		}
+		entry["skillFolderHash"] = pins[nm]
+		entry["updatedAt"] = nowRFC
+		skills[nm] = entry
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(root); err != nil {
+		return
+	}
+	ignoreErr(store.WriteGlobalLock(lfPath, buf.String()))
 }

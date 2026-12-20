@@ -772,13 +772,14 @@ func TestSubagentNewGuardAndMixedPathTraversal(t *testing.T) {
 
 	env.enrolAndSignIn()
 
-	// Nit #1: GET /subagents/new returns 404 when Subagents is disabled.
+	// Signed-in owner reaches GET /subagents/new (200) matching Rust subagent_pages::new_form,
+	// even while the Subagents nav toggle is off (required by screens.spec.mjs / a11y sweep).
 	r, _ = env.do(http.MethodGet, "/subagents/new", nil, nil)
-	if r.StatusCode != http.StatusNotFound {
-		t.Fatalf("disabled /subagents/new: expected 404, got %d", r.StatusCode)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("signed-in /subagents/new: expected 200, got %d", r.StatusCode)
 	}
 
-	// Enable Subagents -> GET /subagents/new returns 200.
+	// Enable Subagents -> GET /subagents/new continues to return 200.
 	st := env.state.Writer.Settings()
 	st.Subagents = true
 	if err := env.state.Writer.SaveSettings(st); err != nil {

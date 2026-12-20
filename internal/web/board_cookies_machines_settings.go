@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/n0mahd/mixtape/internal/core/board"
+	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/gateway"
@@ -432,14 +433,17 @@ func (s *Server) handleCookiesPage(w http.ResponseWriter, r *http.Request) {
 
 	ruleByDomain := make(map[string]cookies.Verdict, len(idx.Policy.Rules))
 	for _, rule := range idx.Policy.Rules {
-		ruleByDomain[rule.Pattern] = rule.Verdict
+		ruleByDomain[strings.ToLower(rule.Pattern)] = rule.Verdict
 	}
+	hubHost := s.state.Cookies.HubHost()
+	seenDomains := make(map[string]struct{}, len(idx.Domains)+len(idx.Policy.Rules))
 	var rows []webviews.CookieDomainRow
 	for domain, entry := range idx.Domains {
+		seenDomains[strings.ToLower(domain)] = struct{}{}
 		if q != "" && !strings.Contains(strings.ToLower(domain), strings.ToLower(q)) {
 			continue
 		}
-		verdict, hasRule := ruleByDomain[domain]
+		verdict, hasRule := ruleByDomain[strings.ToLower(domain)]
 		status := webviews.CookieStatusUnset
 		if hasRule && verdict == cookies.VerdictKeep {
 			status = webviews.CookieStatusKept
@@ -460,19 +464,152 @@ func (s *Server) handleCookiesPage(w http.ResponseWriter, r *http.Request) {
 			HasRule: hasRule,
 		})
 	}
+	for _, rule := range idx.Policy.Rules {
+		dom := strings.ToLower(rule.Pattern)
+		if _, exists := seenDomains[dom]; exists {
+			continue
+		}
+		seenDomains[dom] = struct{}{}
+		if q != "" && !strings.Contains(dom, strings.ToLower(q)) {
+			continue
+		}
+		status := webviews.CookieStatusUnset
+		switch rule.Verdict {
+		case cookies.VerdictKeep:
+			status = webviews.CookieStatusKept
+		case cookies.VerdictRevoke:
+			status = webviews.CookieStatusRevoked
+		}
+		rows = append(rows, webviews.CookieDomainRow{
+			ID:      rule.Pattern,
+			Domain:  rule.Pattern,
+			InVault: false,
+			Status:  status,
+			HasRule: true,
+		})
+	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Domain < rows[j].Domain })
+
+	discovered := buildDiscoveredCookieRows(idx, hubHost, s.state.Writer.Clients.List(), q)
 
 	s.renderPage(w, "cookies.html", webviews.CookiesPage{
 		Page: page,
 		Show: show,
 		V: webviews.CookiesView{
-			Machines:  machRows,
-			Blocklist: idx.Policy.EffectiveMode() == cookies.ModeBlocklist,
-			HubHost:   s.state.Cookies.HubHost(),
-			Q:         q,
-			Rows:      rows,
+			Machines:   machRows,
+			Blocklist:  idx.Policy.EffectiveMode() == cookies.ModeBlocklist,
+			HubHost:    hubHost,
+			Q:          q,
+			Rows:       rows,
+			Discovered: discovered,
 		},
 	})
+}
+
+func buildDiscoveredCookieRows(idx cookies.CookieIndex, hubHost string, clients []hubapi.Client, q string) []webviews.DiscoveredDomainRow {
+	if idx.Policy.EffectiveMode() == cookies.ModeBlocklist {
+		return nil
+	}
+	var hard []string
+	if hubHost != "" {
+		hard = []string{hubHost}
+	}
+	qLow := strings.ToLower(strings.TrimSpace(q))
+	type agg struct {
+		machines map[string]struct{}
+		browsers map[cookies.Browser]struct{}
+	}
+	grouped := make(map[string]*agg)
+	for _, cl := range clients {
+		if cl.Report == nil {
+			continue
+		}
+		for _, item := range cl.Report.CookieDomainsDiscovered {
+			domain, ok := cookies.NormalizeDiscoveredCookieDomain(item.Domain)
+			if !ok {
+				continue
+			}
+			if hubHost != "" && cookies.RuleMatches(hubHost, domain) {
+				continue
+			}
+			if idx.Policy.DomainStatus(domain, hard) != cookies.StatusNotSynced {
+				continue
+			}
+			if _, inVault := idx.Domains[domain]; inVault {
+				continue
+			}
+			ruled := false
+			for _, r := range idx.Policy.Rules {
+				if cookies.RuleMatches(r.Pattern, domain) {
+					ruled = true
+					break
+				}
+			}
+			if ruled {
+				continue
+			}
+			entry := grouped[domain]
+			if entry == nil {
+				entry = &agg{
+					machines: make(map[string]struct{}),
+					browsers: make(map[cookies.Browser]struct{}),
+				}
+				grouped[domain] = entry
+			}
+			entry.machines[cl.Machine] = struct{}{}
+			for _, b := range item.Browsers {
+				entry.browsers[b] = struct{}{}
+			}
+		}
+	}
+	domains := make([]string, 0, len(grouped))
+	for d := range grouped {
+		domains = append(domains, d)
+	}
+	sort.Strings(domains)
+	out := make([]webviews.DiscoveredDomainRow, 0, len(domains))
+	for _, d := range domains {
+		entry, ok := grouped[d]
+		if !ok || entry == nil {
+			continue
+		}
+		machines := make([]string, 0, len(entry.machines))
+		for m := range entry.machines {
+			machines = append(machines, m)
+		}
+		sort.Strings(machines)
+		browsers := make([]string, 0, len(entry.browsers))
+		for b := range entry.browsers {
+			browsers = append(browsers, b.Name())
+		}
+		sort.Strings(browsers)
+		if qLow != "" {
+			matched := strings.Contains(d, qLow)
+			for _, m := range machines {
+				if strings.Contains(strings.ToLower(m), qLow) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				for _, b := range browsers {
+					if strings.Contains(strings.ToLower(b), qLow) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		out = append(out, webviews.DiscoveredDomainRow{
+			Domain:   d,
+			Machines: machines,
+			Browsers: browsers,
+		})
+	}
+	return out
 }
 
 func (s *Server) handleCookieDrawer(w http.ResponseWriter, r *http.Request) {
@@ -731,6 +868,12 @@ func (s *Server) buildMachinesList() []webviews.Machine {
 			if cl.ClientVersion != nil && *cl.ClientVersion != "" {
 				ver = "mxtp " + *cl.ClientVersion
 			}
+			var keptEdits string
+			var problems []webviews.ClientNote
+			if cl.Report != nil {
+				keptEdits = keptEditsLine(cl.Report.KeptEdits)
+				problems = clientFaultNotes(cl.Report)
+			}
 			pc := webviews.PairedClient{
 				ID:          cl.ID,
 				User:        cl.User,
@@ -738,9 +881,11 @@ func (s *Server) buildMachinesList() []webviews.Machine {
 				Next:        nextLine,
 				Class:       cls,
 				Version:     ver,
+				KeptEdits:   keptEdits,
+				Problems:    problems,
 				Gateway:     gwState,
 				GatewayLive: gwLive,
-				SuggestRun:  behind || !checking,
+				SuggestRun:  behind || !checking || len(problems) > 0,
 			}
 			key := strings.ToLower(cl.Machine)
 			clientsByMachine[key] = append(clientsByMachine[key], pc)
@@ -761,7 +906,7 @@ func (s *Server) buildMachinesList() []webviews.Machine {
 			hubHarnesses = append(hubHarnesses, webviews.HarnessLine{
 				Icon:   webviews.Icon(hv.Kind),
 				Name:   webviews.ShortHarnessName(hv.Kind),
-				Skills: webviews.Plural(skillCount, "skill", "skills"),
+				Skills: webviews.Plural(skillCount, "skill from Mixtape", "skills from Mixtape"),
 			})
 		}
 	}
@@ -804,15 +949,12 @@ func (s *Server) buildMachinesList() []webviews.Machine {
 				if !strings.EqualFold(cl.Machine, name) || cl.Report == nil {
 					continue
 				}
+				applied := cl.Report.Release != nil
 				for _, hv := range cl.Report.Harnesses {
 					if !hv.Present || hv.Kind.IsHost() {
 						continue
 					}
-					machHarnesses = append(machHarnesses, webviews.HarnessLine{
-						Icon:   webviews.Icon(hv.Kind),
-						Name:   webviews.ShortHarnessName(hv.Kind),
-						Skills: webviews.Plural(int(hv.SkillsFromMixtape), "skill", "skills"),
-					})
+					machHarnesses = append(machHarnesses, harnessLineFromReport(hv, applied))
 				}
 				break
 			}
@@ -825,6 +967,157 @@ func (s *Server) buildMachinesList() []webviews.Machine {
 		})
 	}
 	return machines
+}
+
+func keptEditsLine(kept []catalog.KeptCopy) string {
+	n := len(kept)
+	if n == 0 {
+		return ""
+	}
+	many := ""
+	if n >= catalog.MaxKeptEdits {
+		many = " or more"
+	}
+	unit := "edits"
+	if n == 1 {
+		unit = "edit"
+	}
+	return fmt.Sprintf("Kept %d%s local %s", n, many, unit)
+}
+
+func isClientMessageFault(text string) bool {
+	if strings.Contains(text, "isn't in Mixtape yet") || strings.Contains(text, "aren't in Mixtape yet") {
+		return false
+	}
+	if strings.HasPrefix(text, "hook ") &&
+		(strings.Contains(text, " skipped here: ") ||
+			strings.Contains(text, " skipped: ") ||
+			strings.Contains(text, " stays on this machine") ||
+			strings.Contains(text, " wasn't queued for the hub")) {
+		return false
+	}
+	if (strings.HasPrefix(text, "skill ") || strings.HasPrefix(text, "command ") || strings.HasPrefix(text, "subagent ")) &&
+		(strings.Contains(text, " skipped: ") ||
+			strings.Contains(text, " skipped here: ") ||
+			strings.Contains(text, " is in both the knowledge repo and the public skills repo")) {
+		return false
+	}
+	if strings.Contains(text, " has its own skill ") && strings.HasSuffix(text, "the global skill of that name isn't linked there") {
+		return false
+	}
+	if strings.Contains(text, " links to ") && strings.HasSuffix(text, ", which Mixtape doesn't manage, so it was left alone") {
+		return false
+	}
+	if strings.Contains(text, " is your own folder or file, so Mixtape didn't link ") {
+		return false
+	}
+	if strings.HasSuffix(text, " isn't a file Mixtape made, so it was left alone") {
+		return false
+	}
+	if strings.Contains(text, " has text that isn't in the global instructions") {
+		return false
+	}
+	if (strings.HasPrefix(text, "MCP server ") &&
+		(strings.Contains(text, " is set up by hand in ") ||
+			strings.Contains(text, " isn't set up on this machine") ||
+			strings.Contains(text, " skipped: ") ||
+			strings.Contains(text, " refused: "))) ||
+		strings.Contains(text, " is also set up by hand in ") {
+		return false
+	}
+	return true
+}
+
+func clientFaultNotes(rep *catalog.Report) []webviews.ClientNote {
+	if rep == nil {
+		return nil
+	}
+	var out []webviews.ClientNote
+	if len(rep.ProblemItems) > 0 {
+		for _, item := range rep.ProblemItems {
+			isFault := item.Kind.IsFault()
+			if _, isOther := item.Kind.(catalog.ProblemOther); isOther {
+				isFault = isClientMessageFault(item.Text)
+			}
+			if !isFault {
+				continue
+			}
+			out = append(out, webviews.ClientNote{
+				Headline:   item.Text,
+				DetailText: item.Text,
+				Whole:      true,
+			})
+		}
+		return out
+	}
+	for _, text := range rep.Problems {
+		if !isClientMessageFault(text) {
+			continue
+		}
+		out = append(out, webviews.ClientNote{
+			Headline:   text,
+			DetailText: text,
+			Whole:      true,
+		})
+	}
+	return out
+}
+
+func harnessLineFromReport(hv catalog.HarnessReport, applied bool) webviews.HarnessLine {
+	var inst, instCls string
+	switch hv.Instructions {
+	case "linked":
+		inst = "Global AGENTS.md linked"
+		instCls = "ok"
+	case "imports":
+		inst = "Global AGENTS.md imported"
+		instCls = "ok"
+	case "separate":
+		inst = "Own instructions file"
+		if applied {
+			instCls = "warn"
+		}
+	case "none":
+		inst = "No global file"
+	default:
+		inst = "No global instructions"
+		if applied {
+			instCls = "warn"
+		}
+	}
+	skillsOut := ""
+	if hv.SkillsOutside > 0 {
+		skillsOut = fmt.Sprintf("%d outside", hv.SkillsOutside)
+	}
+	skillsBroken := ""
+	skillsBrokenCls := ""
+	if hv.Broken > 0 {
+		skillsBroken = fmt.Sprintf("%d broken", hv.Broken)
+		if applied {
+			skillsBrokenCls = "warn"
+		}
+	}
+	var hookParts []string
+	if hv.HooksManaged > 0 {
+		hookParts = append(hookParts, webviews.Plural(int(hv.HooksManaged), "hook", "hooks"))
+	}
+	if hv.AgentsFromMixtape > 0 {
+		hookParts = append(hookParts, webviews.Plural(int(hv.AgentsFromMixtape), "subagent", "subagents"))
+	}
+	if hv.MCPFromMixtape > 0 {
+		hookParts = append(hookParts, fmt.Sprintf("%d MCP", hv.MCPFromMixtape))
+	}
+	return webviews.HarnessLine{
+		Icon:              webviews.Icon(hv.Kind),
+		Name:              webviews.ShortHarnessName(hv.Kind),
+		Skills:            webviews.Plural(int(hv.SkillsFromMixtape), "skill from Mixtape", "skills from Mixtape"),
+		SkillsOutside:     skillsOut,
+		SkillsBroken:      skillsBroken,
+		SkillsBrokenClass: skillsBrokenCls,
+		Instructions:      inst,
+		InstructionsClass: instCls,
+		Hooks:             strings.Join(hookParts, " · "),
+	}
 }
 
 func formatForHowLong(secs uint64) string {
@@ -1232,11 +1525,15 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 				}
 			}
 		}
+		bindInput := cfg.Bind
+		if bindInput == "" {
+			bindInput = DefaultArtifactPublicBind
+		}
 		artView = &webviews.SettingsArtifactsView{
 			Enabled:           enabled,
 			Listener:          cfg.Listener(),
 			Bind:              cfg.Bind,
-			BindInput:         cfg.Bind,
+			BindInput:         bindInput,
 			ShareURL:          cfg.PublicURL,
 			BindFromFile:      bindFromFile,
 			PublicURLFromFile: pubURLFromFile,
@@ -1283,6 +1580,26 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 	if cat, cErr := s.state.Catalog(); cErr == nil && cat != nil {
 		autoUpdateAll = cat.Placements.Updates.AutoUpdateAll
 	}
+	var waiting, needsTap string
+	if page.SignedIn {
+		if n := s.unsentChangeCount(); n > 0 {
+			if n == 1 {
+				waiting = "1 change isn't on your machines yet."
+			} else {
+				waiting = fmt.Sprintf("%d changes aren't on your machines yet.", n)
+			}
+		}
+		if settingsSync != nil {
+			if settingsSync.State == webviews.SyncStateHeld {
+				needsTap = "Some changes need your passkey before they reach your machines."
+				settingsSync.NeedsTap = needsTap
+			} else if s.state.Writer != nil && s.passkeysDifferFromLatestRelease() {
+				needsTap = "Passkeys changed — send with your passkey so your machines trust the new list."
+				settingsSync.NeedsTap = needsTap
+			}
+		}
+	}
+	offersSend := page.SignedIn && (buildsWaiting != "" || settingsSync == nil || !settingsSync.State.On() || needsTap != "")
 	if newTok != nil {
 		webauth.MarkNoCompress(w)
 	}
@@ -1295,7 +1612,9 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 		HubUpdateStatus:           hubUpdStatus,
 		HubUpdateAvailable:        hubUpdAvail,
 		HubUpdateActionLabel:      hubUpdLabel,
-		OffersSend:                page.SignedIn,
+		OffersSend:                offersSend,
+		NeedsTap:                  needsTap,
+		Waiting:                   waiting,
 		BuildsWaiting:             buildsWaiting,
 		Updates:                   updates,
 		Keys:                      keys,
@@ -1347,6 +1666,34 @@ func (s *Server) buildsWaitingLine() string {
 	default:
 		return fmt.Sprintf("New mxtp builds for %s are ready. They go out with your next passkey-signed update.", strings.Join(waiting, ", "))
 	}
+}
+
+func (s *Server) passkeysDifferFromLatestRelease() bool {
+	if s.state == nil || s.state.Writer == nil {
+		return false
+	}
+	latest := s.state.Writer.Releases.Latest()
+	if latest == nil {
+		return false
+	}
+	m, okM := hubapi.DecodeManifest(latest)
+	if !okM {
+		return false
+	}
+	cur := s.state.Writer.Signer.OwnerKeys()
+	if len(cur) != len(m.OwnerKeys) {
+		return true
+	}
+	have := make(map[string]string, len(m.OwnerKeys))
+	for _, k := range m.OwnerKeys {
+		have[k.CredentialID] = k.PublicKey
+	}
+	for _, k := range cur {
+		if pub, ok := have[k.CredentialID]; !ok || pub != k.PublicKey {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {

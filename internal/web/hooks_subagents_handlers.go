@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -145,6 +147,12 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 		if oh.Timeout != nil && *oh.Timeout > 0 {
 			timeout = fmt.Sprintf("%ds", *oh.Timeout)
 		}
+		toolOwner := ""
+		allowTool := false
+		if to, okTO := oh.ToolOwner(); okTO && to != "" {
+			toolOwner = "Added by " + strings.ToLower(to)
+			allowTool = true
+		}
 		outsideRows = append(outsideRows, webviews.FoundHookRow{
 			Name:       oh.Name,
 			Command:    oh.Command,
@@ -153,6 +161,8 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 			Event:      ev,
 			Config:     s.shortenHome(oh.Config),
 			Timeout:    timeout,
+			ToolOwner:  toolOwner,
+			AllowTool:  allowTool,
 			Key:        oh.Key,
 			Importable: oh.MixtapeEvent != nil,
 		})
@@ -161,24 +171,21 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 	var remoteHooks []webviews.RemoteOutsideHookRow
 	if s.state.Writer != nil {
 		keepItems := snap.Catalog.Placements.Keep.Items
+		waitingHooks := s.state.Writer.Proposals.Waiting()
 		for _, cl := range s.state.Writer.Clients.List() {
 			if cl.Report == nil || strings.EqualFold(cl.Machine, s.state.HubName) {
 				continue
 			}
 			for _, hv := range cl.Report.Harnesses {
 				for _, rh := range hv.HooksOutside {
+					if existingReplaces[rh.Command] {
+						continue
+					}
 					kKey := rh.Key
 					if kKey == "" {
-						kKey = fmt.Sprintf("hook:%s:%s:%s", cl.Machine, hv.Kind.ID(), rh.Name)
+						kKey = fmt.Sprintf("hook:%s#%s", rh.Config, rh.Command)
 					}
-					skip := false
-					for _, ki := range keepItems {
-						if ki == kKey {
-							skip = true
-							break
-						}
-					}
-					if skip {
+					if slices.Contains(keepItems, kKey) {
 						continue
 					}
 					ev := rh.Event
@@ -191,25 +198,33 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 					}
 					toolOwner := ""
 					if to, okTO := rh.EffectiveToolOwner(); okTO && to != "" {
-						toolOwner = "Added by " + to
+						toolOwner = "Added by " + strings.ToLower(to)
 					}
 					name := rh.Name
 					if name == "" {
 						name = store.SuggestMCPSlug(rh.Command)
 					}
+					hasPending := false
+					for _, p := range waitingHooks {
+						if p.Proposal.Kind == catalog.ProposalHook && p.ClientID == cl.ID && p.Proposal.Name == name {
+							hasPending = true
+							break
+						}
+					}
 					remoteHooks = append(remoteHooks, webviews.RemoteOutsideHookRow{
-						Name:       name,
-						Command:    rh.Command,
-						Harness:    webviews.ShortHarnessName(hv.Kind),
-						HarnessID:  hv.Kind.ID(),
-						Icon:       webviews.Icon(hv.Kind),
-						Event:      ev,
-						Config:     rh.Config,
-						Timeout:    timeout,
-						Machine:    cl.Machine,
-						ToolOwner:  toolOwner,
-						Key:        kKey,
-						Importable: rh.Blocked == nil || *rh.Blocked == "",
+						Name:               name,
+						Command:            rh.Command,
+						Harness:            webviews.ShortHarnessName(hv.Kind),
+						HarnessID:          hv.Kind.ID(),
+						Icon:               webviews.Icon(hv.Kind),
+						Event:              ev,
+						Config:             rh.Config,
+						Timeout:            timeout,
+						Machine:            cl.Machine,
+						ToolOwner:          toolOwner,
+						Key:                kKey,
+						Importable:         rh.Blocked == nil || *rh.Blocked == "",
+						HasPendingProposal: hasPending,
 					})
 				}
 			}
@@ -709,11 +724,106 @@ func (s *Server) handleImportRemoteHook(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, "import_remote_hook") {
+	if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, webauth.ConfirmImportRemoteHook) {
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to import a remote hook.")
 		return
 	}
-	s.finishSave(w, r, "/hooks")
+	machine := strings.TrimSpace(form.Get("machine"))
+	harnessID := strings.TrimSpace(form.Get("harness"))
+	key := strings.TrimSpace(form.Get("key"))
+	var found *catalog.OutsideHookSummary
+	var foundMachine string
+	var foundKind kernel.HarnessKind
+	for _, cl := range s.state.Writer.Clients.List() {
+		if cl.Report == nil || !strings.EqualFold(cl.Machine, machine) {
+			continue
+		}
+		for _, hv := range cl.Report.Harnesses {
+			if harnessID != "" && hv.Kind.ID() != harnessID {
+				continue
+			}
+			for i := range hv.HooksOutside {
+				rh := &hv.HooksOutside[i]
+				rhKey := rh.Key
+				if rhKey == "" {
+					rhKey = fmt.Sprintf("hook:%s#%s", rh.Config, rh.Command)
+				}
+				if rhKey == key || rh.Name == key {
+					found = rh
+					foundMachine = cl.Machine
+					foundKind = hv.Kind
+					break
+				}
+			}
+			if found != nil {
+				break
+			}
+		}
+		if found != nil {
+			break
+		}
+	}
+	if found == nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Remote hook not found.")
+		return
+	}
+	rawName := strings.TrimSpace(form.Get("name"))
+	if rawName == "" {
+		rawName = found.Name
+	}
+	slug, sErr := kernel.NewSlug(rawName)
+	if sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Hook name must be a lowercase slug.")
+		return
+	}
+	ev, okEv := store.MixtapeEvent(found.Event)
+	if !okEv {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "That hook event isn't supported by Mixtape.")
+		return
+	}
+	if sErr := hubapi.NoSecret("run.sh", found.Command); sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+		return
+	}
+	moRaw := strings.TrimSpace(form.Get("machine_only"))
+	machineOnly := moRaw == "1" || moRaw == "on" || moRaw == "true" || (moRaw == "" && form.Get("has_machine_only") != "1")
+	var b strings.Builder
+	fmt.Fprintf(&b, "description = %q\n", "Imported from "+foundMachine)
+	fmt.Fprintf(&b, "event = %q\n", ev.ID())
+	if found.Matcher != nil && *found.Matcher != "" {
+		fmt.Fprintf(&b, "matcher = %q\n", *found.Matcher)
+	}
+	b.WriteString("run = \"run.sh\"\n")
+	if found.Timeout != nil && *found.Timeout > 0 {
+		fmt.Fprintf(&b, "timeout = %d\n", *found.Timeout)
+	}
+	fmt.Fprintf(&b, "harnesses = [%q]\n", foundKind.ID())
+	if machineOnly && foundMachine != "" {
+		fmt.Fprintf(&b, "machines = [%q]\n", foundMachine)
+	}
+	fmt.Fprintf(&b, "replaces = %q\n", found.Command)
+	manifestText := b.String()
+	scriptText := "#!/bin/sh\n" + found.Command + "\n"
+	folderRel := "hooks/" + slug.String()
+	folderFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(folderRel))
+	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.state.Sources.Knowledge,
+		Paths:   []string{folderRel + "/hook.toml", folderRel + "/run.sh"},
+		Message: fmt.Sprintf("Import hook %s from %s into Mixtape", slug.String(), foundMachine),
+	}}, func() error {
+		if mkErr := os.MkdirAll(folderFull, 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree hook folder constrained by validated kernel.Slug
+			return mkErr
+		}
+		if wErr := safefs.WriteAtomicPath(filepath.Join(folderFull, "hook.toml"), []byte(manifestText), 0o644); wErr != nil {
+			return wErr
+		}
+		return safefs.WriteAtomicPath(filepath.Join(folderFull, "run.sh"), []byte(scriptText), 0o755)
+	}); cErr != nil {
+		hubapi.WriteChangeError(w, r, cErr)
+		return
+	}
+	s.finishSave(w, r, "/hooks?done=hook")
 }
 
 func (s *Server) handleImportAllHooks(w http.ResponseWriter, r *http.Request) {
@@ -890,21 +1000,108 @@ func (s *Server) handleSubagentsPage(w http.ResponseWriter, r *http.Request) {
 			Key:         oa.Key,
 		})
 	}
-	page.Totals = fmt.Sprintf("%d in Mixtape · %d outside", len(rows), len(outsideRows))
+	storedNames := make(map[string]bool, len(stored))
+	for _, sa := range stored {
+		storedNames[sa.Name] = true
+	}
+	var remoteOutside []webviews.RemoteOutsideSubagentRow
+	if s.state.Writer != nil {
+		keepItems := snap.Catalog.Placements.Keep.Items
+		waitingSubs := s.state.Writer.Proposals.Waiting()
+		seenRemote := make(map[string]struct{})
+		for _, cl := range s.state.Writer.Clients.List() {
+			if cl.Report == nil || strings.EqualFold(cl.Machine, s.state.HubName) {
+				continue
+			}
+			for _, hv := range cl.Report.Harnesses {
+				for _, sub := range hv.SubagentsOutside {
+					keepKey := catalog.RemoteKeepKey(catalog.KeepSubagent, cl.Machine, sub.Shown)
+					if slices.Contains(keepItems, keepKey) {
+						keptCount++
+						continue
+					}
+					dedup := strings.ToLower(cl.Machine) + "\x00" + hv.Kind.ID() + "\x00" + sub.Shown
+					if _, dup := seenRemote[dedup]; dup {
+						continue
+					}
+					seenRemote[dedup] = struct{}{}
+					inMixtape := storedNames[sub.Name]
+					var matched *hubapi.StoredProposal
+					for i := range waitingSubs {
+						p := &waitingSubs[i]
+						if p.Proposal.Kind != catalog.ProposalSubagent || p.ClientID != cl.ID {
+							continue
+						}
+						if (p.Proposal.Found != "" && p.Proposal.Found == sub.Shown) || p.Proposal.Name == sub.Name {
+							matched = p
+							break
+						}
+					}
+					state := "pending"
+					note := fmt.Sprintf("Waiting for %s to stage its contents on its next check-in.", cl.Machine)
+					propID := ""
+					switch {
+					case sub.HasSecret || (sub.Blocked != nil && *sub.Blocked != ""):
+						state = "blocked"
+						if sub.Blocked != nil && *sub.Blocked != "" {
+							note = *sub.Blocked
+						} else {
+							note = "Holds what looks like a secret; secrets never go in git. Remove the secret first."
+						}
+					case matched != nil:
+						propID = matched.ID
+						if inMixtape {
+							state = "differs"
+							note = fmt.Sprintf("Mixtape has another subagent of this name. Review the proposal from %s above.", cl.Machine)
+						} else {
+							state = "new"
+							note = fmt.Sprintf("Staged from %s. Import copies it into Mixtape and syncs it to your machines.", cl.Machine)
+							importableCount++
+						}
+					case inMixtape:
+						state = "same"
+						note = "A subagent of this name is already in Mixtape."
+					}
+					remoteOutside = append(remoteOutside, webviews.RemoteOutsideSubagentRow{
+						Machine:     cl.Machine,
+						KeepKey:     keepKey,
+						Name:        sub.Name,
+						Shown:       sub.Shown,
+						Agent:       webviews.ShortHarnessName(hv.Kind),
+						Icon:        webviews.Icon(hv.Kind),
+						Description: sub.Description,
+						State:       state,
+						Note:        note,
+						ProposalID:  propID,
+					})
+				}
+			}
+		}
+		sort.Slice(remoteOutside, func(i, j int) bool {
+			if remoteOutside[i].Machine != remoteOutside[j].Machine {
+				return strings.ToLower(remoteOutside[i].Machine) < strings.ToLower(remoteOutside[j].Machine)
+			}
+			return remoteOutside[i].Name < remoteOutside[j].Name
+		})
+	}
+	page.Totals = fmt.Sprintf("%d in Mixtape · %d outside", len(rows), len(outsideRows)+len(remoteOutside))
 	switch {
 	case r.URL.Query().Get("done") == "kept":
 		page.Flash = "It stays outside Mixtape."
+	case r.URL.Query().Get("done") == "imported":
+		page.Flash = "Imported into Mixtape."
 	case r.URL.Query().Get("flash") == "removed":
 		page.Flash = "Removed from Mixtape."
 	}
 	s.renderPage(w, "subagents.html", webviews.SubagentsPage{
 		Page: page,
 		V: webviews.SubagentsList{
-			Proposals:  s.proposalsSectionFor(r.Header, "subagent", "/subagents"),
-			Stored:     rows,
-			Outside:    outsideRows,
-			Kept:       keptCount,
-			Importable: importableCount,
+			Proposals:     s.proposalsSectionFor(r.Header, "subagent", "/subagents"),
+			Stored:        rows,
+			Outside:       outsideRows,
+			RemoteOutside: remoteOutside,
+			Kept:          keptCount,
+			Importable:    importableCount,
 		},
 	})
 }
@@ -913,13 +1110,14 @@ func (s *Server) handleSubagentNewForm(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireOwnerPage(w, r); !ok {
 		return
 	}
-	if !s.state.SubagentsEnabled() {
-		s.handleNotFound(w, r)
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
-	frame := s.frameOrEmpty()
-	page := s.buildFramePage(r.Header, "/subagents", "New subagent", frame)
+	page := s.buildPage(r.Header, "/subagents", "New subagent", snap, "global", false)
 	page.BackHref = "/subagents"
+	page.Totals = "Claude Code"
 	s.renderPage(w, "subagent_new.html", webviews.SubagentNewPage{
 		Page: page,
 		Max:  200,
@@ -1241,6 +1439,45 @@ func (s *Server) handleImportAllSubagents(w http.ResponseWriter, r *http.Request
 		toWrite[rel] = text
 		paths = append(paths, rel)
 	}
+	var remotePropIDs []string
+	if s.state.Writer != nil {
+		keepItems := snap.Catalog.Placements.Keep.Items
+		storedList := store.ListSubagents(s.state.Sources.Knowledge)
+		storedSet := make(map[string]bool, len(storedList))
+		for _, sa := range storedList {
+			storedSet[sa.Name] = true
+		}
+		for _, p := range s.state.Writer.Proposals.Waiting() {
+			if p.Proposal.Kind != catalog.ProposalSubagent {
+				continue
+			}
+			if storedSet[p.Proposal.Name] {
+				continue
+			}
+			if p.Proposal.Found != "" && slices.Contains(keepItems, catalog.RemoteKeepKey(catalog.KeepSubagent, p.Machine, p.Proposal.Found)) {
+				continue
+			}
+			slug, sErr := kernel.NewSlug(p.Proposal.Name)
+			if sErr != nil {
+				continue
+			}
+			files, dErr := p.DecodeFiles()
+			if dErr != nil || len(files) == 0 {
+				continue
+			}
+			text := string(files[0].Data)
+			if sErr := hubapi.NoSecret(slug.String()+".md", text); sErr != nil {
+				continue
+			}
+			rel := store.SubagentRel(slug)
+			if _, dup := toWrite[rel]; dup {
+				continue
+			}
+			toWrite[rel] = text
+			paths = append(paths, rel)
+			remotePropIDs = append(remotePropIDs, p.ID)
+		}
+	}
 	if len(paths) == 0 && hadSecret {
 		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "Outside subagent contains a secret and cannot be imported.")
 		return
@@ -1266,8 +1503,11 @@ func (s *Server) handleImportAllSubagents(w http.ResponseWriter, r *http.Request
 			hubapi.WriteChangeError(w, r, cErr)
 			return
 		}
+		for _, pid := range remotePropIDs {
+			ignoreErr(s.state.Writer.Proposals.MarkDecided(pid, catalog.ProposalApproved, "Approved", nowUnix()))
+		}
 	}
-	s.finishSave(w, r, "/subagents")
+	s.finishSave(w, r, "/subagents?done=imported")
 }
 
 func (s *Server) handleImportSubagentKeep(w http.ResponseWriter, r *http.Request) {
@@ -1282,16 +1522,40 @@ func (s *Server) handleImportSubagentKeep(w http.ResponseWriter, r *http.Request
 		return
 	}
 	outside := store.OutsideSubagents(s.state.Sources.Home, s.state.Sources.Knowledge, snap.Catalog.Placements.Keep)
-	var chosen *store.OutsideAgent
+	var keepEntry string
+	var label string
 	for i := range outside {
 		if outside[i].Key == key {
-			chosen = &outside[i]
+			keepEntry = catalog.KeepKey(catalog.KeepSubagent, outside[i].Shown)
+			label = outside[i].Name
 			break
 		}
 	}
-	if chosen != nil {
-		keepEntry := catalog.KeepKey(catalog.KeepSubagent, chosen.Shown)
-		if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), "Leave subagent "+chosen.Name+" outside Mixtape", func(pl *catalog.Placements) error {
+	if keepEntry == "" && strings.HasPrefix(key, "subagent:") && s.state.Writer != nil {
+		for _, cl := range s.state.Writer.Clients.List() {
+			if cl.Report == nil || strings.EqualFold(cl.Machine, s.state.HubName) {
+				continue
+			}
+			for _, hv := range cl.Report.Harnesses {
+				for _, sub := range hv.SubagentsOutside {
+					rk := catalog.RemoteKeepKey(catalog.KeepSubagent, cl.Machine, sub.Shown)
+					if rk == key {
+						keepEntry = rk
+						label = sub.Name + " on " + cl.Machine
+						break
+					}
+				}
+				if keepEntry != "" {
+					break
+				}
+			}
+			if keepEntry != "" {
+				break
+			}
+		}
+	}
+	if keepEntry != "" {
+		if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), "Leave subagent "+label+" outside Mixtape", func(pl *catalog.Placements) error {
 			for _, existing := range pl.Keep.Items {
 				if existing == keepEntry {
 					return nil
