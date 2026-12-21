@@ -15,6 +15,7 @@ import (
 	"html"
 	"net/url"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"unicode/utf8"
@@ -204,12 +205,13 @@ const (
 
 // decideLinuxNavigationAction handles WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION on Linux.
 // WebKit2GTK 4.1 does not expose an is_main_frame predicate on WebKitNavigationPolicyDecision
-// or WebKitNavigationAction (only on WebKitResponsePolicyDecision). Non-user-gesture OTHER/RELOAD/
-// BACK_FORWARD http(s)/data/blob navigations in ModeHub (such as <iframe> subframes inside
-// /board/preview/* or /a/*) are therefore deferred to WEBKIT_POLICY_DECISION_TYPE_RESPONSE so
-// subframes never spuriously trigger OnOpenExternal (xdg-open), while top-frame responses remain
-// strictly fail-closed via decideMainFrameResponse.
-func decideLinuxNavigationAction(cfg *Config, uriStr string, navType int, isUserGesture bool, _ bool) int {
+// or WebKitNavigationAction (only on WebKitResponsePolicyDecision). Non-user-gesture, non-redirect
+// OTHER/RELOAD/BACK_FORWARD data:/blob: navigations in ModeHub (such as inline subframes inside
+// /board/preview/* or /a/*) are deferred to WEBKIT_POLICY_DECISION_TYPE_RESPONSE with zero
+// outbound network I/O, while top-frame responses remain strictly fail-closed via
+// decideMainFrameResponse. All other non-user-gesture off-origin navigations (including http/https
+// and redirects) fail closed immediately without calling OnOpenExternal.
+func decideLinuxNavigationAction(cfg *Config, uriStr string, navType int, isUserGesture bool, isRedirect bool) int {
 	if cfg == nil {
 		return 0
 	}
@@ -221,15 +223,18 @@ func decideLinuxNavigationAction(cfg *Config, uriStr string, navType int, isUser
 	if policy.OnHub(u, allowed) || strings.EqualFold(u.Scheme, "about") {
 		return 1
 	}
-	if cfg.effectiveMode() == policy.ModeHub && !isUserGesture {
-		switch navType {
-		case webkitNavOther, webkitNavReload, webkitNavBackForward:
-			switch strings.ToLower(u.Scheme) {
-			case "http", "https", "data", "blob":
-				// Defer main-frame vs subframe verification to WEBKIT_POLICY_DECISION_TYPE_RESPONSE.
-				return 1
+	if !isUserGesture {
+		if cfg.effectiveMode() == policy.ModeHub && !isRedirect {
+			switch navType {
+			case webkitNavOther, webkitNavReload, webkitNavBackForward:
+				switch strings.ToLower(u.Scheme) {
+				case "data", "blob":
+					// Defer main-frame vs subframe verification to WEBKIT_POLICY_DECISION_TYPE_RESPONSE.
+					return 1
+				}
 			}
 		}
+		return 0
 	}
 	return decideNavigation(cfg, uriStr, false)
 }
@@ -281,8 +286,10 @@ func safeRetryURL(cfg *Config, candidate string) (string, string, bool) {
 	return allowed + "/", displayHost, true
 }
 
+var embeddedURLPattern = regexp.MustCompile(`(?i)https?://(?:[^\s"'<>()\[\]{}“”‘’@]+@)?(?:\[[0-9a-f:.]+\][^\s"'<>()\[\]{}“”‘’]*|[^\s"'<>()\[\]{}“”‘’]+)`)
+
 // sanitizeErrorDetail cleans a native WebKit/NSURL error message for display, stripping
-// embedded URL paths/query tokens and bounding length so secrets or setup tokens never leak.
+// embedded URL userinfo/paths/query/fragments and bounding length so secrets or setup tokens never leak.
 func sanitizeErrorDetail(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -303,16 +310,15 @@ func sanitizeErrorDetail(raw string) string {
 		b.WriteRune(r)
 	}
 	cleaned := strings.TrimSpace(b.String())
-	words := strings.Fields(cleaned)
-	for i, w := range words {
-		trimmed := strings.Trim(w, "\"'()[]<>.,;:")
-		if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
-			if u, err := url.Parse(trimmed); err == nil && u.Host != "" {
-				words[i] = strings.Replace(w, trimmed, u.Scheme+"://"+u.Host, 1)
-			}
+	cleaned = embeddedURLPattern.ReplaceAllStringFunc(cleaned, func(match string) string {
+		trimmed := strings.TrimRight(match, ".,;:!?")
+		suffix := match[len(trimmed):]
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" {
+			return "[redacted-url]" + suffix
 		}
-	}
-	cleaned = strings.Join(words, " ")
+		return strings.ToLower(u.Scheme) + "://" + u.Host + suffix
+	})
 	const maxRunes = 220
 	if utf8.RuneCountInString(cleaned) > maxRunes {
 		var out strings.Builder

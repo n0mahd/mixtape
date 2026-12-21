@@ -78,7 +78,8 @@ static gboolean on_decide_policy(WebKitWebView *web_view,
         WebKitNavigationPolicyDecision *nav_dec = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
         WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nav_dec);
         if (action == NULL) {
-            return FALSE;
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
         }
         WebKitURIRequest *req = webkit_navigation_action_get_request(action);
         const gchar *uri = req != NULL ? webkit_uri_request_get_uri(req) : "";
@@ -95,7 +96,8 @@ static gboolean on_decide_policy(WebKitWebView *web_view,
         WebKitNavigationPolicyDecision *nav_dec = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
         WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nav_dec);
         if (action == NULL) {
-            return FALSE;
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
         }
         WebKitURIRequest *req = webkit_navigation_action_get_request(action);
         const gchar *uri = req != NULL ? webkit_uri_request_get_uri(req) : "";
@@ -112,17 +114,34 @@ static gboolean on_decide_policy(WebKitWebView *web_view,
     }
     if (decision_type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
         WebKitResponsePolicyDecision *resp_dec = WEBKIT_RESPONSE_POLICY_DECISION(decision);
+        if (resp_dec == NULL) {
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
         if (!webkit_response_policy_decision_is_main_frame_main_resource(resp_dec)) {
             return FALSE;
         }
         WebKitURIRequest *req = webkit_response_policy_decision_get_request(resp_dec);
-        const gchar *uri = req != NULL ? webkit_uri_request_get_uri(req) : "";
-        int verdict = goWebViewDecideMainFrameResponse((char *)(uri != NULL ? uri : ""));
-        if (verdict == 1) {
-            return FALSE;
+        if (req == NULL) {
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
         }
-        webkit_policy_decision_ignore(decision);
-        return TRUE;
+        const gchar *req_uri = webkit_uri_request_get_uri(req);
+        if (goWebViewDecideMainFrameResponse((char *)(req_uri != NULL ? req_uri : "")) != 1) {
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+        WebKitURIResponse *resp = webkit_response_policy_decision_get_response(resp_dec);
+        if (resp != NULL) {
+            const gchar *resp_uri = webkit_uri_response_get_uri(resp);
+            if (resp_uri != NULL && resp_uri[0] != '\0') {
+                if (goWebViewDecideMainFrameResponse((char *)resp_uri) != 1) {
+                    webkit_policy_decision_ignore(decision);
+                    return TRUE;
+                }
+            }
+        }
+        return FALSE;
     }
     return FALSE;
 }
@@ -501,15 +520,18 @@ func prepareCookiePath(mode policy.WindowMode, cookieDirOverride string) (string
 
 	var dir string
 	if override := strings.TrimSpace(cookieDirOverride); override != "" {
+		if !filepath.IsAbs(override) {
+			return "", fmt.Errorf("refusing non-absolute cookie directory %q", override)
+		}
 		dir = filepath.Clean(override)
 	} else if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" && filepath.IsAbs(xdg) {
 		dir = filepath.Join(filepath.Clean(xdg), policy.StartupWMClass)
 	} else {
 		home, err := os.UserHomeDir()
-		if err != nil || strings.TrimSpace(home) == "" {
+		if err != nil || strings.TrimSpace(home) == "" || !filepath.IsAbs(home) {
 			return "", fmt.Errorf("resolve home directory for cookie storage: %w", err)
 		}
-		dir = filepath.Join(home, ".local", "share", policy.StartupWMClass)
+		dir = filepath.Join(filepath.Clean(home), ".local", "share", policy.StartupWMClass)
 	}
 
 	if info, err := os.Lstat(dir); err == nil {
@@ -531,28 +553,43 @@ func prepareCookiePath(mode policy.WindowMode, cookieDirOverride string) (string
 	if err != nil {
 		return "", fmt.Errorf("open cookie directory %s safely: %w", dir, err)
 	}
-	if chmodErr := syscall.Fchmod(dirFD, 0o700); chmodErr != nil {
-		if closeErr := syscall.Close(dirFD); closeErr != nil {
-			return "", fmt.Errorf("chmod cookie directory %s to 0700: %w (close: %w)", dir, chmodErr, closeErr)
+	dirClosed := false
+	defer func() {
+		if !dirClosed {
+			if closeErr := syscall.Close(dirFD); closeErr != nil {
+				_ = closeErr
+			}
 		}
+	}()
+
+	if chmodErr := syscall.Fchmod(dirFD, 0o700); chmodErr != nil {
 		return "", fmt.Errorf("chmod cookie directory %s to 0700: %w", dir, chmodErr)
 	}
-	if closeErr := syscall.Close(dirFD); closeErr != nil {
-		return "", fmt.Errorf("close cookie directory %s: %w", dir, closeErr)
+
+	for _, sidecar := range []string{"cookies.sqlite-wal", "cookies.sqlite-shm", "cookies.sqlite-journal"} {
+		sfd, sErr := syscall.Openat(dirFD, sidecar, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		if errors.Is(sErr, syscall.ENOENT) {
+			continue
+		}
+		if sErr != nil {
+			return "", fmt.Errorf("open cookie sidecar %s safely: %w", filepath.Join(dir, sidecar), sErr)
+		}
+		var sst syscall.Stat_t
+		fstatErr := syscall.Fstat(sfd, &sst)
+		closeErr := syscall.Close(sfd)
+		if fstatErr != nil {
+			return "", fmt.Errorf("fstat cookie sidecar %s: %w", filepath.Join(dir, sidecar), fstatErr)
+		}
+		if (sst.Mode & syscall.S_IFMT) != syscall.S_IFREG {
+			return "", fmt.Errorf("refusing cookie file %s: non-regular file", filepath.Join(dir, sidecar))
+		}
+		if closeErr != nil {
+			return "", fmt.Errorf("close cookie sidecar %s: %w", filepath.Join(dir, sidecar), closeErr)
+		}
 	}
 
 	cookiePath := filepath.Join(dir, "cookies.sqlite")
-	for _, sidecar := range []string{cookiePath, cookiePath + "-wal", cookiePath + "-shm", cookiePath + "-journal"} {
-		if info, lerr := os.Lstat(sidecar); lerr == nil {
-			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-				return "", fmt.Errorf("refusing cookie file %s: symlink or non-regular file", sidecar)
-			}
-		} else if !errors.Is(lerr, os.ErrNotExist) {
-			return "", fmt.Errorf("inspect cookie file %s: %w", sidecar, lerr)
-		}
-	}
-
-	fd, err := syscall.Open(cookiePath, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	fd, err := syscall.Openat(dirFD, "cookies.sqlite", syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
 		return "", fmt.Errorf("open cookie jar %s safely: %w", cookiePath, err)
 	}
@@ -577,6 +614,11 @@ func prepareCookiePath(mode policy.WindowMode, cookieDirOverride string) (string
 	}
 	if closeErr := syscall.Close(fd); closeErr != nil {
 		return "", fmt.Errorf("close cookie jar %s: %w", cookiePath, closeErr)
+	}
+
+	dirClosed = true
+	if closeErr := syscall.Close(dirFD); closeErr != nil {
+		return "", fmt.Errorf("close cookie directory %s: %w", dir, closeErr)
 	}
 
 	return cookiePath, nil

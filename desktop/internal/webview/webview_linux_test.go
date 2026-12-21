@@ -123,7 +123,14 @@ func TestPrepareCookiePathPermissionsAndSymlinkRefusal(t *testing.T) {
 		t.Fatal("prepareCookiePath accepted symlinked cookies.sqlite-wal, want error")
 	}
 
-	// 7. XDG_DATA_HOME resolution when CookieDir override is empty.
+	// 7. Relative CookieDir overrides are refused fail-closed.
+	for _, rel := range []string{"relative/jar", "./jar", "../jar", "jar"} {
+		if _, prepErr := prepareCookiePath(policy.ModeHub, rel); prepErr == nil {
+			t.Errorf("prepareCookiePath(ModeHub, %q) = nil error, want refusal for relative path", rel)
+		}
+	}
+
+	// 8. XDG_DATA_HOME resolution when CookieDir override is empty.
 	xdg := filepath.Join(tmp, "xdg-data")
 	t.Setenv("XDG_DATA_HOME", xdg)
 	xdgPath, err := prepareCookiePath(policy.ModeHub, "")
@@ -311,8 +318,10 @@ func TestHeadlessWebKitCookiePersistenceAcrossRuns(t *testing.T) {
 	if info.Size() == 0 {
 		t.Errorf("cookies.sqlite is empty after Set-Cookie in run 1")
 	}
-	if dirInfo, dErr := os.Lstat(cookieDir); dErr != nil || dirInfo.Mode().Perm() != 0o700 {
-		t.Errorf("cookieDir mode = %v (err=%v), want 0700", dirInfo.Mode().Perm(), dErr)
+	if dirInfo, dErr := os.Lstat(cookieDir); dErr != nil {
+		t.Errorf("lstat cookieDir: %v", dErr)
+	} else if dirInfo.Mode().Perm() != 0o700 {
+		t.Errorf("cookieDir mode = %04o, want 0700", dirInfo.Mode().Perm())
 	}
 
 	// Run 2: fresh mixtape-desktop-ui process must send the persisted cookie back!

@@ -98,17 +98,17 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
         if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
             return;
         }
-        // WebKitErrorFrameLoadInterruptedByPolicyChange == 102 in WebKitErrorDomain / WKErrorDomain.
-        if (([error.domain isEqualToString:@"WebKitErrorDomain"] || [error.domain isEqualToString:WKErrorDomain]) && error.code == 102) {
+        // WebKitErrorFrameLoadInterruptedByPolicyChange == 102,
+        // WebKitErrorPlugInWillHandleLoad == 204 in WebKitErrorDomain / WKErrorDomain.
+        if (([error.domain isEqualToString:@"WebKitErrorDomain"] || [error.domain isEqualToString:WKErrorDomain]) &&
+            (error.code == 102 || error.code == 204)) {
             return;
         }
     }
-    NSString *failingURI = error.userInfo[NSURLErrorFailingURLStringErrorKey];
-    if (failingURI == nil || failingURI.length == 0) {
-        NSURL *failingURL = error.userInfo[NSURLErrorFailingURLErrorKey];
-        if ([failingURL isKindOfClass:[NSURL class]]) {
-            failingURI = failingURL.absoluteString;
-        }
+    NSString *failingURI = nil;
+    id failingObj = error.userInfo[NSURLErrorFailingURLErrorKey];
+    if ([failingObj isKindOfClass:[NSURL class]]) {
+        failingURI = [(NSURL *)failingObj absoluteString];
     }
     if (failingURI == nil || failingURI.length == 0) {
         failingURI = self.lastValidURL ?: (webView.URL.absoluteString ?: @"");
