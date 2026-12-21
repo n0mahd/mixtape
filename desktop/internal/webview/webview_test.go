@@ -575,3 +575,88 @@ func TestEnhancedOfflineRecoveryCardWithLocalMixtape(t *testing.T) {
 		t.Fatal("buildLoadFailedErrorPage should return ok=false for ArtifactOrigin")
 	}
 }
+
+func TestDecideMainFrameResponseFailClosedMatrix(t *testing.T) {
+	const (
+		hubOrigin      = "https://hub.example.ts.net:7443"
+		localOrigin    = "http://127.0.0.1:41234"
+		artifactOrigin = "http://127.0.0.1:45678"
+		mainOrigin     = "http://127.0.0.1:49999"
+	)
+	localBase := "/" + strings.Repeat("0123456789abcdef", 4)
+	artifactBase := "/" + strings.Repeat("fedcba9876543210", 4)
+
+	hubCfg := &Config{
+		WindowMode:     policy.ModeHub,
+		HubOrigin:      hubOrigin,
+		LocalOrigin:    localOrigin,
+		LocalBase:      localBase,
+		ArtifactOrigin: artifactOrigin,
+		ArtifactBase:   artifactBase,
+	}
+
+	// Nil config or empty/malformed URI must fail closed.
+	if got := decideMainFrameResponse(nil, hubOrigin+"/skills"); got != 0 {
+		t.Errorf("decideMainFrameResponse(nil, hub) = %d, want 0", got)
+	}
+	for _, bad := range []string{"", "   ", "://bad-url", "javascript:alert(1)", "file:///etc/passwd"} {
+		if got := decideMainFrameResponse(hubCfg, bad); got != 0 {
+			t.Errorf("decideMainFrameResponse(hubCfg, %q) = %d, want 0", bad, got)
+		}
+	}
+
+	// Allowed Hub/Local/about responses on main frame.
+	for _, allowed := range []string{
+		hubOrigin + "/",
+		hubOrigin + "/skills",
+		localOrigin + localBase,
+		localOrigin + localBase + "/",
+		localOrigin + localBase + policy.ThisMachinePath,
+		"about:blank",
+	} {
+		if got := decideMainFrameResponse(hubCfg, allowed); got != 1 {
+			t.Errorf("decideMainFrameResponse(hubCfg, %q) = %d, want 1", allowed, got)
+		}
+	}
+
+	// ArtifactOrigin and off-origin responses must be refused on main frame.
+	for _, denied := range []string{
+		artifactOrigin + "/",
+		artifactOrigin + artifactBase + "/",
+		artifactOrigin + artifactBase + "/demo/index.html",
+		"https://evil.example/",
+		"http://127.0.0.1:9999/",
+		localOrigin + "/",
+		localOrigin + "/wrong-base/",
+		"data:text/html,<h1>xss</h1>",
+		"blob:" + hubOrigin + "/abc",
+	} {
+		if got := decideMainFrameResponse(hubCfg, denied); got != 0 {
+			t.Errorf("decideMainFrameResponse(hubCfg, %q) = %d, want 0", denied, got)
+		}
+	}
+
+	// ModeMain allows MainOrigin and about:, refuses HubOrigin/LocalOrigin/ArtifactOrigin/off-origin.
+	mainCfg := &Config{
+		WindowMode:     policy.ModeMain,
+		MainOrigin:     mainOrigin,
+		HubOrigin:      hubOrigin,
+		LocalOrigin:    localOrigin,
+		LocalBase:      localBase,
+		ArtifactOrigin: artifactOrigin,
+		ArtifactBase:   artifactBase,
+	}
+	if got := decideMainFrameResponse(mainCfg, mainOrigin+"/"); got != 1 {
+		t.Errorf("decideMainFrameResponse(mainCfg, mainOrigin) = %d, want 1", got)
+	}
+	for _, denied := range []string{
+		hubOrigin + "/",
+		localOrigin + localBase + "/",
+		artifactOrigin + artifactBase + "/index.html",
+		"https://evil.example/",
+	} {
+		if got := decideMainFrameResponse(mainCfg, denied); got != 0 {
+			t.Errorf("decideMainFrameResponse(mainCfg, %q) = %d, want 0", denied, got)
+		}
+	}
+}

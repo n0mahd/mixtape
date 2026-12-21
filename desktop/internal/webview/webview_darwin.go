@@ -65,6 +65,21 @@ func goWebViewDecideNavigation(rawURI *C.char, isNewWindow C.int) C.int {
 	return C.int(decideNavigation(cfg, uriStr, isNewWindow != 0))
 }
 
+//export goWebViewDecideMainFrameResponse
+func goWebViewDecideMainFrameResponse(rawURI *C.char) C.int {
+	if rawURI == nil {
+		return 0
+	}
+	uriStr := C.GoString(rawURI)
+	if uriStr == "" {
+		return 0
+	}
+	activeMu.RLock()
+	cfg := activeCfg
+	activeMu.RUnlock()
+	return C.int(decideMainFrameResponse(cfg, uriStr))
+}
+
 //export goWebViewLoadFinished
 func goWebViewLoadFinished(nativeURI *C.char) {
 	uriStr := C.GoString(nativeURI)

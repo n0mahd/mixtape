@@ -365,10 +365,13 @@ func decideLinuxNavigationAction(cfg *Config, uriStr string, navType int, isUser
 	return decideNavigation(cfg, uriStr, false)
 }
 
-// decideMainFrameResponse enforces fail-closed origin confinement on Linux for
-// WEBKIT_POLICY_DECISION_TYPE_RESPONSE when webkit_response_policy_decision_is_main_frame_main_resource
-// is true. Returns 1 to allow the response (HubOrigin, LocalOrigin+LocalBase, or about: in ModeHub;
-// MainOrigin or about: in ModeMain/ModePasskeyPrompt), or 0 to ignore it fail-closed (always 0 for ArtifactOrigin).
+// decideMainFrameResponse enforces fail-closed origin confinement for main-frame navigation
+// responses on Linux (WEBKIT_POLICY_DECISION_TYPE_RESPONSE when
+// webkit_response_policy_decision_is_main_frame_main_resource is true) and macOS
+// (WKNavigationDelegate decidePolicyForNavigationResponse when navigationResponse.isForMainFrame
+// is true). Returns 1 to allow the response (HubOrigin, LocalOrigin+LocalBase, or about: in
+// ModeHub; MainOrigin or about: in ModeMain/ModePasskeyPrompt), or 0 to ignore/cancel it
+// fail-closed (always 0 for empty/invalid URI, nil config, off-origin, or ArtifactOrigin).
 func decideMainFrameResponse(cfg *Config, uriStr string) int {
 	if cfg == nil {
 		return 0

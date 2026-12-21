@@ -6,6 +6,7 @@
 
 extern void  goWebViewOnIPC(char *msgJSON, char *webViewURI, char *frameURI);
 extern int   goWebViewDecideNavigation(char *uri, int isNewWindow);
+extern int   goWebViewDecideMainFrameResponse(char *uri);
 extern void  goWebViewLoadFinished(char *nativeURI);
 extern char *goWebViewBuildLoadFailedHTML(char *failingURI, char *errMsg);
 extern char *goWebViewBuildTerminatedHTML(char *currentURI, int reason);
@@ -77,6 +78,31 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
         [self.webView loadRequest:navigationAction.request];
     } else {
         decisionHandler(WKNavigationActionPolicyCancel);
+    }
+}
+
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
+decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    (void)webView;
+    if (navigationResponse == nil) {
+        decisionHandler(WKNavigationResponsePolicyCancel);
+        return;
+    }
+    if (!navigationResponse.isForMainFrame) {
+        decisionHandler(WKNavigationResponsePolicyAllow);
+        return;
+    }
+    NSString *uri = navigationResponse.response.URL.absoluteString;
+    if (uri == nil || uri.length == 0) {
+        decisionHandler(WKNavigationResponsePolicyCancel);
+        return;
+    }
+    int verdict = goWebViewDecideMainFrameResponse((char *)[uri UTF8String]);
+    if (verdict == 1) {
+        decisionHandler(WKNavigationResponsePolicyAllow);
+    } else {
+        decisionHandler(WKNavigationResponsePolicyCancel);
     }
 }
 

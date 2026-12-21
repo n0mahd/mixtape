@@ -387,7 +387,8 @@
       return false;
     };
     var onFormEdit = function (event) {
-      var el = event && event.target;
+      var raw = event && event.target;
+      var el = raw && raw.nodeType === 3 ? raw.parentElement : raw;
       if (!isEditableInput(el)) return;
       if (el.closest && el.closest("form[data-optimistic], form[data-live], [data-no-dirty]")) return;
       if (el.matches && el.matches("select[data-autosubmit]")) return;
@@ -414,7 +415,7 @@
     };
 
     var hasLiveQueryParam = function (search) {
-      if (!search || search.indexOf("live=") === -1) return false;
+      if (!search) return false;
       try {
         var params = new URLSearchParamsCtor(search);
         var vals = params.getAll("live");

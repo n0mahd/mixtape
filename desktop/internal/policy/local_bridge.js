@@ -103,9 +103,11 @@
   // Capture intrinsics once at init-script startup before any page script executes.
   var PromiseCtor = window.Promise;
   var ErrorCtor = window.Error;
+  var DOMExceptionCtor = window.DOMException;
   var ObjectDefineProperty = Object.defineProperty;
   var ObjectFreeze = Object.freeze;
   var ObjectCreate = Object.create;
+  var JsonParse = JSON.parse;
   var JsonStringify = JSON.stringify;
   var StringFromCharCode = String.fromCharCode;
   var decodeURIComponentFn = window.decodeURIComponent;
@@ -214,6 +216,32 @@
     });
   }
 
+  function ipcError(raw) {
+    var payload = raw;
+    if (typeof raw === "string") {
+      try { payload = JsonParse(raw); } catch (_) { payload = { error: raw }; }
+    }
+    var msg = (payload && payload.error) || (payload && payload.message) || "Desktop passkey operation failed.";
+    var domName = (payload && payload.domName) || "NotAllowedError";
+    var err;
+    try {
+      err = new DOMExceptionCtor(msg, domName);
+    } catch (_) {
+      err = new ErrorCtor(msg);
+      err.name = domName;
+    }
+    if (payload && payload.code === "no_local_credential") {
+      err.mixtapeNoLocalPasskey = true;
+    }
+    return err;
+  }
+
+  function callIpc(method, args) {
+    return nativeInvoke(method, args || {}).catch(function (err) {
+      throw ipcError(err);
+    });
+  }
+
   function callDesktopIpc(method, args) {
     return nativeInvoke(method, args || {}).catch(function (err) {
       var msg = typeof err === "string"
@@ -279,7 +307,7 @@
           return callDesktopIpc("remove_app_theme", { appId: appId });
         },
         connectLocalHub: function () { return callDesktopIpc("connect_local_hub", {}); },
-        installLinuxHelper: function () { return callDesktopIpc("install_linux_passkey_helper", {}); },
+        installLinuxHelper: function () { return callIpc("install_linux_passkey_helper", {}); },
         getUpdateStatus: function () { return callDesktopIpc("get_update_status", {}); },
         checkForUpdates: function () { return callDesktopIpc("check_for_updates", {}); },
         installAppUpdate: function () { return callDesktopIpc("install_app_update", {}); },

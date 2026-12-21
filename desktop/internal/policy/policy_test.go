@@ -456,9 +456,11 @@ func TestIsLocalFirstPathMatrix(t *testing.T) {
 	}
 
 	denied := []string{
-		// Explicit ?live=1 opt-out on every read route
+		// Explicit ?live=1 opt-out on every read route (including percent-encoded key/value)
 		"/?live=1",
 		"/skills?live=1",
+		"/skills?%6cive=1",
+		"/skills?live=%31",
 		"/skills?scope=global&live=1",
 		"/skills?live=1#top",
 		"/skills/global/tdd?live=1",
