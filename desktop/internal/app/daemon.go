@@ -265,6 +265,7 @@ type Config struct {
 	UIBin             string
 	IPCDir            string
 	SocketPath        string
+	CookieDir         string
 	DarkMode          bool
 	AutoCloseTestMS   int
 	PendingPair       *policy.PairInput
@@ -1052,6 +1053,11 @@ func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, init
 		}
 	}
 
+	cookieDir := ""
+	if mode == policy.ModeHub {
+		cookieDir = d.cfg.CookieDir
+	}
+
 	rPipe, err := ipc.NewBootstrapPipe(ipc.Bootstrap{
 		IPCSocket:         ipcSrv.SocketPath(),
 		Token:             token,
@@ -1065,6 +1071,7 @@ func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, init
 		Title:             "Mixtape",
 		DarkMode:          d.cfg.DarkMode,
 		AutoCloseTestMS:   d.cfg.AutoCloseTestMS,
+		CookieDir:         cookieDir,
 	})
 	if err != nil {
 		closeQuiet(ipcSrv)

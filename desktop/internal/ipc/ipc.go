@@ -78,6 +78,7 @@ type Bootstrap struct {
 	AlwaysOnTop       bool              `json:"alwaysOnTop,omitempty"`
 	DarkMode          bool              `json:"darkMode,omitempty"`
 	AutoCloseTestMS   int               `json:"autoCloseTestMs,omitempty"`
+	CookieDir         string            `json:"cookieDir,omitempty"`
 }
 
 // EffectiveMode returns WindowMode, defaulting empty to policy.ModeHub for backwards compatibility.

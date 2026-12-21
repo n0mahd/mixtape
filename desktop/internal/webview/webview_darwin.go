@@ -75,6 +75,33 @@ func goWebViewLoadFinished(nativeURI *C.char) {
 	}
 }
 
+//export goWebViewBuildLoadFailedHTML
+func goWebViewBuildLoadFailedHTML(failingURI *C.char, errMsg *C.char) *C.char {
+	uriStr := C.GoString(failingURI)
+	msgStr := C.GoString(errMsg)
+	activeMu.RLock()
+	cfg := activeCfg
+	activeMu.RUnlock()
+	htmlDoc, _, ok := buildLoadFailedErrorPage(cfg, uriStr, msgStr)
+	if !ok {
+		return nil
+	}
+	return C.CString(htmlDoc)
+}
+
+//export goWebViewBuildTerminatedHTML
+func goWebViewBuildTerminatedHTML(currentURI *C.char, reason C.int) *C.char {
+	uriStr := C.GoString(currentURI)
+	activeMu.RLock()
+	cfg := activeCfg
+	activeMu.RUnlock()
+	htmlDoc, _, ok := buildTerminatedErrorPage(cfg, uriStr, int(reason))
+	if !ok {
+		return nil
+	}
+	return C.CString(htmlDoc)
+}
+
 func evalJS(js string) {
 	cJS := C.CString(js)
 	defer C.free(unsafe.Pointer(cJS))

@@ -47,6 +47,7 @@
   --code-fg: #EDEAE4;
   --live: #3DBE7A;
   --locked: #FFB800;
+  --stripe-board: #3EC6E0;
   --stripe-skills: #FF4436;
   --stripe-instructions: #FF8A1F;
   --stripe-memory: #FFB800;
@@ -225,12 +226,24 @@ input, textarea, pre, code, dd { -webkit-user-select: text; user-select: text; }
   opacity: 0.72; transition: opacity 0.12s, box-shadow 0.12s;
 }
 .stripe:not([class*="stripe-"]) { display: none; }
+.stripe-board { background: var(--stripe-board); }
 .stripe-skills { background: var(--stripe-skills); }
 .stripe-instructions { background: var(--stripe-instructions); }
 .stripe-memory { background: var(--stripe-memory); }
 .stripe-hooks { background: var(--stripe-hooks); }
 .stripe-mcp { background: var(--stripe-mcp); }
+.stripe-cookies { background: var(--stripe-cookies); }
 .nav-btn:hover .stripe { opacity: 0.92; }
+.nav-btn:disabled, .foot-link:disabled, .brand:disabled { opacity: 0.58; cursor: progress; }
+.nav-btn.is-loading, .foot-link.is-loading, .brand.is-loading { opacity: 1; }
+.nav-btn.is-loading, .foot-link.is-loading {
+  background: var(--key-active-bg); box-shadow: var(--key-active-shadow);
+  border-color: var(--accent); transform: translateY(1px);
+}
+.nav-btn.is-loading::after, .foot-link.is-loading::after {
+  content: ""; margin-left: auto; flex: none; width: 11px; height: 11px; border-radius: 50%;
+  border: 2px solid currentColor; border-right-color: transparent; animation: spin .8s linear infinite;
+}
 .nav-icon { display: block; width: 14px; height: 14px; flex: none; opacity: 0.85; }
 .nav-btn:has(.stripe[class*="stripe-"]) .nav-icon { display: none; }
 

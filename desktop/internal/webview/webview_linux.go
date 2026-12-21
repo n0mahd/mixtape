@@ -13,9 +13,13 @@ package webview
 #include <webkit2/webkit2.h>
 #include <jsc/jsc.h>
 
-extern void goWebViewOnIPC(char *msgJSON, char *nativeURI);
-extern int  goWebViewDecideNavigation(char *uri, int isNewWindow);
-extern void goWebViewLoadFinished(char *nativeURI);
+extern void  goWebViewOnIPC(char *msgJSON, char *nativeURI);
+extern int   goWebViewDecideNavigation(char *uri, int isNewWindow);
+extern int   goWebViewDecideLinuxNavigation(char *uri, int navType, int isUserGesture, int isRedirect);
+extern int   goWebViewDecideMainFrameResponse(char *uri);
+extern void  goWebViewLoadFinished(char *nativeURI);
+extern char *goWebViewBuildLoadFailedHTML(char *failingURI, char *errMsg, char **outRetryURI);
+extern char *goWebViewBuildTerminatedHTML(char *currentURI, int reason, char **outRetryURI);
 
 static GtkWidget     *g_window  = NULL;
 static WebKitWebView *g_webview = NULL;
@@ -70,30 +74,127 @@ static gboolean on_decide_policy(WebKitWebView *web_view,
                                  WebKitPolicyDecisionType decision_type,
                                  gpointer user_data) {
     (void)user_data;
-    if (decision_type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION &&
-        decision_type != WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
-        return FALSE;
-    }
-    WebKitNavigationPolicyDecision *nav_dec = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
-    WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nav_dec);
-    if (action == NULL) {
-        return FALSE;
-    }
-    WebKitURIRequest *req = webkit_navigation_action_get_request(action);
-    const gchar *uri = req != NULL ? webkit_uri_request_get_uri(req) : "";
-    int is_new = (decision_type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) ? 1 : 0;
-    int verdict = goWebViewDecideNavigation((char *)(uri != NULL ? uri : ""), is_new);
-    if (verdict == 1) {
-        webkit_policy_decision_use(decision);
-        return TRUE;
-    }
-    if (verdict == 2 && uri != NULL && web_view != NULL) {
+    if (decision_type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        WebKitNavigationPolicyDecision *nav_dec = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nav_dec);
+        if (action == NULL) {
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+        WebKitURIRequest *req = webkit_navigation_action_get_request(action);
+        const gchar *uri = req != NULL ? webkit_uri_request_get_uri(req) : "";
+        int verdict = goWebViewDecideNavigation((char *)(uri != NULL ? uri : ""), 1);
+        if (verdict == 2 && uri != NULL && web_view != NULL) {
+            webkit_policy_decision_ignore(decision);
+            webkit_web_view_load_uri(web_view, uri);
+            return TRUE;
+        }
         webkit_policy_decision_ignore(decision);
-        webkit_web_view_load_uri(web_view, uri);
         return TRUE;
     }
-    webkit_policy_decision_ignore(decision);
+    if (decision_type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+        WebKitNavigationPolicyDecision *nav_dec = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nav_dec);
+        if (action == NULL) {
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+        WebKitURIRequest *req = webkit_navigation_action_get_request(action);
+        const gchar *uri = req != NULL ? webkit_uri_request_get_uri(req) : "";
+        WebKitNavigationType nav_type = webkit_navigation_action_get_navigation_type(action);
+        int is_ug = webkit_navigation_action_is_user_gesture(action) ? 1 : 0;
+        int is_redir = webkit_navigation_action_is_redirect(action) ? 1 : 0;
+        int verdict = goWebViewDecideLinuxNavigation((char *)(uri != NULL ? uri : ""), (int)nav_type, is_ug, is_redir);
+        if (verdict == 1) {
+            webkit_policy_decision_use(decision);
+            return TRUE;
+        }
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
+    if (decision_type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
+        WebKitResponsePolicyDecision *resp_dec = WEBKIT_RESPONSE_POLICY_DECISION(decision);
+        if (resp_dec == NULL) {
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+        if (!webkit_response_policy_decision_is_main_frame_main_resource(resp_dec)) {
+            return FALSE;
+        }
+        WebKitURIRequest *req = webkit_response_policy_decision_get_request(resp_dec);
+        if (req == NULL) {
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+        const gchar *req_uri = webkit_uri_request_get_uri(req);
+        if (goWebViewDecideMainFrameResponse((char *)(req_uri != NULL ? req_uri : "")) != 1) {
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+        WebKitURIResponse *resp = webkit_response_policy_decision_get_response(resp_dec);
+        if (resp != NULL) {
+            const gchar *resp_uri = webkit_uri_response_get_uri(resp);
+            if (resp_uri != NULL && resp_uri[0] != '\0') {
+                if (goWebViewDecideMainFrameResponse((char *)resp_uri) != 1) {
+                    webkit_policy_decision_ignore(decision);
+                    return TRUE;
+                }
+            }
+        }
+        return FALSE;
+    }
+    return FALSE;
+}
+
+static gboolean on_load_failed(WebKitWebView *web_view,
+                               WebKitLoadEvent load_event,
+                               const gchar *failing_uri,
+                               GError *error,
+                               gpointer user_data) {
+    (void)load_event;
+    (void)user_data;
+    if (error != NULL) {
+        if (g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED) ||
+            g_error_matches(error, WEBKIT_POLICY_ERROR, WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE) ||
+            g_error_matches(error, WEBKIT_PLUGIN_ERROR, WEBKIT_PLUGIN_ERROR_WILL_HANDLE_LOAD)) {
+            return TRUE;
+        }
+    }
+    if (web_view == NULL) {
+        return TRUE;
+    }
+    const gchar *msg = (error != NULL && error->message != NULL) ? error->message : "";
+    char *retry_uri = NULL;
+    char *html = goWebViewBuildLoadFailedHTML((char *)(failing_uri != NULL ? failing_uri : ""), (char *)msg, &retry_uri);
+    if (html != NULL) {
+        const char *content_uri = (retry_uri != NULL && retry_uri[0] != '\0') ? retry_uri : "about:blank";
+        webkit_web_view_load_alternate_html(web_view, html, content_uri, NULL);
+        free(html);
+    }
+    if (retry_uri != NULL) {
+        free(retry_uri);
+    }
     return TRUE;
+}
+
+static void on_web_process_terminated(WebKitWebView *web_view,
+                                      WebKitWebProcessTerminationReason reason,
+                                      gpointer user_data) {
+    (void)user_data;
+    if (web_view == NULL || reason == WEBKIT_WEB_PROCESS_TERMINATED_BY_API) {
+        return;
+    }
+    const gchar *uri = webkit_web_view_get_uri(web_view);
+    char *retry_uri = NULL;
+    char *html = goWebViewBuildTerminatedHTML((char *)(uri != NULL ? uri : ""), (int)reason, &retry_uri);
+    if (html != NULL) {
+        const char *content_uri = (retry_uri != NULL && retry_uri[0] != '\0') ? retry_uri : "about:blank";
+        webkit_web_view_load_alternate_html(web_view, html, content_uri, NULL);
+        free(html);
+    }
+    if (retry_uri != NULL) {
+        free(retry_uri);
+    }
 }
 
 static void on_load_changed(WebKitWebView *web_view,
@@ -192,6 +293,7 @@ static int mixtape_run_gtk(const char *wm_class,
                            const char *initial_url,
                            const char *user_agent,
                            const char *init_script,
+                           const char *cookie_path,
                            int width,
                            int height,
                            int min_width,
@@ -202,6 +304,7 @@ static int mixtape_run_gtk(const char *wm_class,
                            double bg_g,
                            double bg_b,
                            const char *bg_css) {
+    g_set_prgname(wm_class);
     gdk_set_program_class(wm_class);
     if (!gtk_init_check(0, NULL)) {
         return -1;
@@ -238,6 +341,16 @@ static int mixtape_run_gtk(const char *wm_class,
     WebKitWebContext *web_ctx = webkit_web_context_get_default();
     if (web_ctx != NULL) {
         webkit_web_context_set_cache_model(web_ctx, WEBKIT_CACHE_MODEL_WEB_BROWSER);
+        if (cookie_path != NULL && cookie_path[0] != '\0') {
+            WebKitCookieManager *cm = webkit_web_context_get_cookie_manager(web_ctx);
+            if (cm != NULL) {
+                webkit_cookie_manager_set_persistent_storage(
+                    cm,
+                    cookie_path,
+                    WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE
+                );
+            }
+        }
     }
 
     WebKitUserContentManager *ucm = webkit_user_content_manager_new();
@@ -274,6 +387,8 @@ static int mixtape_run_gtk(const char *wm_class,
 
     g_signal_connect(webview, "decide-policy", G_CALLBACK(on_decide_policy), NULL);
     g_signal_connect(webview, "load-changed", G_CALLBACK(on_load_changed), NULL);
+    g_signal_connect(webview, "load-failed", G_CALLBACK(on_load_failed), NULL);
+    g_signal_connect(webview, "web-process-terminated", G_CALLBACK(on_web_process_terminated), NULL);
     g_signal_connect(win, "destroy", G_CALLBACK(on_window_destroy), NULL);
 
     g_window = win;
@@ -294,8 +409,13 @@ import "C"
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -327,6 +447,24 @@ func goWebViewDecideNavigation(rawURI *C.char, isNewWindow C.int) C.int {
 	return C.int(decideNavigation(cfg, uriStr, isNewWindow != 0))
 }
 
+//export goWebViewDecideLinuxNavigation
+func goWebViewDecideLinuxNavigation(rawURI *C.char, navType C.int, isUserGesture C.int, isRedirect C.int) C.int {
+	uriStr := C.GoString(rawURI)
+	activeMu.RLock()
+	cfg := activeCfg
+	activeMu.RUnlock()
+	return C.int(decideLinuxNavigationAction(cfg, uriStr, int(navType), isUserGesture != 0, isRedirect != 0))
+}
+
+//export goWebViewDecideMainFrameResponse
+func goWebViewDecideMainFrameResponse(rawURI *C.char) C.int {
+	uriStr := C.GoString(rawURI)
+	activeMu.RLock()
+	cfg := activeCfg
+	activeMu.RUnlock()
+	return C.int(decideMainFrameResponse(cfg, uriStr))
+}
+
 //export goWebViewLoadFinished
 func goWebViewLoadFinished(nativeURI *C.char) {
 	uriStr := C.GoString(nativeURI)
@@ -336,6 +474,154 @@ func goWebViewLoadFinished(nativeURI *C.char) {
 	if cfg != nil && cfg.OnLoadFinished != nil {
 		go cfg.OnLoadFinished(uriStr)
 	}
+}
+
+//export goWebViewBuildLoadFailedHTML
+func goWebViewBuildLoadFailedHTML(failingURI *C.char, errMsg *C.char, outRetryURI **C.char) *C.char {
+	uriStr := C.GoString(failingURI)
+	msgStr := C.GoString(errMsg)
+	activeMu.RLock()
+	cfg := activeCfg
+	activeMu.RUnlock()
+	htmlDoc, retryURI, ok := buildLoadFailedErrorPage(cfg, uriStr, msgStr)
+	if !ok {
+		return nil
+	}
+	if outRetryURI != nil {
+		*outRetryURI = C.CString(retryURI)
+	}
+	return C.CString(htmlDoc)
+}
+
+//export goWebViewBuildTerminatedHTML
+func goWebViewBuildTerminatedHTML(currentURI *C.char, reason C.int, outRetryURI **C.char) *C.char {
+	uriStr := C.GoString(currentURI)
+	activeMu.RLock()
+	cfg := activeCfg
+	activeMu.RUnlock()
+	htmlDoc, retryURI, ok := buildTerminatedErrorPage(cfg, uriStr, int(reason))
+	if !ok {
+		return nil
+	}
+	if outRetryURI != nil {
+		*outRetryURI = C.CString(retryURI)
+	}
+	return C.CString(htmlDoc)
+}
+
+// prepareCookiePath prepares the persistent SQLite cookie jar path for policy.ModeHub only.
+// For ModeMain and ModePasskeyPrompt it returns ("", nil) so no persistent cookie jar is attached.
+// It creates the directory with mode 0700, refuses symlinks on both the directory and cookies.sqlite
+// (and SQLite sidecars if present), and ensures cookies.sqlite is a regular file with mode 0600.
+func prepareCookiePath(mode policy.WindowMode, cookieDirOverride string) (string, error) {
+	if mode != policy.ModeHub {
+		return "", nil
+	}
+
+	var dir string
+	if override := strings.TrimSpace(cookieDirOverride); override != "" {
+		if !filepath.IsAbs(override) {
+			return "", fmt.Errorf("refusing non-absolute cookie directory %q", override)
+		}
+		dir = filepath.Clean(override)
+	} else if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+		dir = filepath.Join(filepath.Clean(xdg), policy.StartupWMClass)
+	} else {
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" || !filepath.IsAbs(home) {
+			return "", fmt.Errorf("resolve home directory for cookie storage: %w", err)
+		}
+		dir = filepath.Join(filepath.Clean(home), ".local", "share", policy.StartupWMClass)
+	}
+
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", fmt.Errorf("refusing cookie directory %s: symlink or non-directory", dir)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("inspect cookie directory %s: %w", dir, err)
+	} else {
+		if mkParentErr := os.MkdirAll(filepath.Dir(dir), 0o700); mkParentErr != nil {
+			return "", fmt.Errorf("create parent cookie directory: %w", mkParentErr)
+		}
+		if mkErr := os.Mkdir(dir, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return "", fmt.Errorf("create cookie directory %s: %w", dir, mkErr)
+		}
+	}
+
+	dirFD, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", fmt.Errorf("open cookie directory %s safely: %w", dir, err)
+	}
+	dirClosed := false
+	defer func() {
+		if !dirClosed {
+			if closeErr := syscall.Close(dirFD); closeErr != nil {
+				_ = closeErr
+			}
+		}
+	}()
+
+	if chmodErr := syscall.Fchmod(dirFD, 0o700); chmodErr != nil {
+		return "", fmt.Errorf("chmod cookie directory %s to 0700: %w", dir, chmodErr)
+	}
+
+	for _, sidecar := range []string{"cookies.sqlite-wal", "cookies.sqlite-shm", "cookies.sqlite-journal"} {
+		sfd, sErr := syscall.Openat(dirFD, sidecar, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		if errors.Is(sErr, syscall.ENOENT) {
+			continue
+		}
+		if sErr != nil {
+			return "", fmt.Errorf("open cookie sidecar %s safely: %w", filepath.Join(dir, sidecar), sErr)
+		}
+		var sst syscall.Stat_t
+		fstatErr := syscall.Fstat(sfd, &sst)
+		closeErr := syscall.Close(sfd)
+		if fstatErr != nil {
+			return "", fmt.Errorf("fstat cookie sidecar %s: %w", filepath.Join(dir, sidecar), fstatErr)
+		}
+		if (sst.Mode & syscall.S_IFMT) != syscall.S_IFREG {
+			return "", fmt.Errorf("refusing cookie file %s: non-regular file", filepath.Join(dir, sidecar))
+		}
+		if closeErr != nil {
+			return "", fmt.Errorf("close cookie sidecar %s: %w", filepath.Join(dir, sidecar), closeErr)
+		}
+	}
+
+	cookiePath := filepath.Join(dir, "cookies.sqlite")
+	fd, err := syscall.Openat(dirFD, "cookies.sqlite", syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("open cookie jar %s safely: %w", cookiePath, err)
+	}
+	var st syscall.Stat_t
+	if fstatErr := syscall.Fstat(fd, &st); fstatErr != nil {
+		if closeErr := syscall.Close(fd); closeErr != nil {
+			return "", fmt.Errorf("fstat cookie jar %s: %w (close: %w)", cookiePath, fstatErr, closeErr)
+		}
+		return "", fmt.Errorf("fstat cookie jar %s: %w", cookiePath, fstatErr)
+	}
+	if (st.Mode & syscall.S_IFMT) != syscall.S_IFREG {
+		if closeErr := syscall.Close(fd); closeErr != nil {
+			return "", fmt.Errorf("refusing non-regular cookie jar %s (close: %w)", cookiePath, closeErr)
+		}
+		return "", fmt.Errorf("refusing non-regular cookie jar %s", cookiePath)
+	}
+	if fchmodErr := syscall.Fchmod(fd, 0o600); fchmodErr != nil {
+		if closeErr := syscall.Close(fd); closeErr != nil {
+			return "", fmt.Errorf("chmod cookie jar %s to 0600: %w (close: %w)", cookiePath, fchmodErr, closeErr)
+		}
+		return "", fmt.Errorf("chmod cookie jar %s to 0600: %w", cookiePath, fchmodErr)
+	}
+	if closeErr := syscall.Close(fd); closeErr != nil {
+		return "", fmt.Errorf("close cookie jar %s: %w", cookiePath, closeErr)
+	}
+
+	dirClosed = true
+	if closeErr := syscall.Close(dirFD); closeErr != nil {
+		return "", fmt.Errorf("close cookie directory %s: %w", dir, closeErr)
+	}
+
+	return cookiePath, nil
 }
 
 func evalJS(js string) {
@@ -422,17 +708,24 @@ func Run(cfg Config) error {
 		}(cfg.AutoCloseTestMS)
 	}
 
+	cookiePath, err := prepareCookiePath(cfg.effectiveMode(), cfg.CookieDir)
+	if err != nil {
+		return err
+	}
+
 	cWM := C.CString(policy.StartupWMClass)
 	cTitle := C.CString(cfg.Title)
 	cURL := C.CString(cfg.InitialURL)
 	cUA := C.CString(cfg.UserAgent)
 	cScript := C.CString(cfg.InitScript)
+	cCookiePath := C.CString(cookiePath)
 	cCSS := C.CString(bgCSS)
 	defer C.free(unsafe.Pointer(cWM))
 	defer C.free(unsafe.Pointer(cTitle))
 	defer C.free(unsafe.Pointer(cURL))
 	defer C.free(unsafe.Pointer(cUA))
 	defer C.free(unsafe.Pointer(cScript))
+	defer C.free(unsafe.Pointer(cCookiePath))
 	defer C.free(unsafe.Pointer(cCSS))
 
 	nonRes := 0
@@ -445,7 +738,7 @@ func Run(cfg Config) error {
 	}
 
 	rc := C.mixtape_run_gtk(
-		cWM, cTitle, cURL, cUA, cScript,
+		cWM, cTitle, cURL, cUA, cScript, cCookiePath,
 		C.int(cfg.Width), C.int(cfg.Height),
 		C.int(cfg.MinWidth), C.int(cfg.MinHeight),
 		C.int(nonRes), C.int(topMost),

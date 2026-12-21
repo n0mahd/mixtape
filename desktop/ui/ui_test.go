@@ -102,3 +102,37 @@ func TestEmbeddedUIServerHostPinning(t *testing.T) {
 		}
 	}
 }
+
+func TestMainRailMatchesLiveHubOrder(t *testing.T) {
+	ctx := context.Background()
+	rec := httptest.NewRecorder()
+	NewHandler(false).ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /index.html = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	wantPaths := []string{
+		`data-hub-path="/"`,
+		`data-hub-path="/board"`,
+		`data-hub-path="/skills"`,
+		`data-hub-path="/instructions"`,
+		`data-hub-path="/memory"`,
+		`data-hub-path="/hooks"`,
+		`data-hub-path="/mcp"`,
+		`data-hub-path="/cookies"`,
+		`data-hub-path="/machines"`,
+		`data-hub-path="/artifacts"`,
+		`data-hub-path="/settings"`,
+	}
+	prev := -1
+	for _, needle := range wantPaths {
+		idx := strings.Index(body, needle)
+		if idx == -1 {
+			t.Fatalf("index.html missing rail entry %s", needle)
+		}
+		if idx <= prev {
+			t.Fatalf("index.html rail entry %s appeared out of order (idx=%d <= prev=%d)", needle, idx, prev)
+		}
+		prev = idx
+	}
+}

@@ -572,6 +572,9 @@ func HubOrigin(raw string) (string, error) {
 		if err != nil || p == 0 || len(port) > 5 {
 			return "", fmt.Errorf("%q is not a valid port", port)
 		}
+		if (scheme == "https" && p == 443) || (scheme == "http" && p == 80) {
+			return fmt.Sprintf("%s://%s", scheme, hostLower), nil
+		}
 		return fmt.Sprintf("%s://%s:%d", scheme, hostLower, p), nil
 	}
 	return fmt.Sprintf("%s://%s", scheme, hostLower), nil

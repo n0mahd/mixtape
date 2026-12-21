@@ -1076,19 +1076,42 @@
       invoke("open_hub_first_run").catch(function (e) { toast(errorText(e)); });
     });
 
-    function openHubPath(path) {
+    var hubNavBusy = false;
+    var hubNavResetTimer = null;
+    function setHubNavBusy(on, activeBtn) {
+      hubNavBusy = !!on;
+      clearTimeout(hubNavResetTimer);
+      hubNavResetTimer = null;
+      document.querySelectorAll("[data-hub-path]").forEach(function (b) {
+        b.disabled = hubNavBusy;
+        var isActive = hubNavBusy && b === activeBtn;
+        b.classList.toggle("is-loading", isActive);
+        if (isActive) b.setAttribute("aria-busy", "true");
+        else b.removeAttribute("aria-busy");
+      });
+    }
+
+    function openHubPath(path, triggerBtn) {
+      if (hubNavBusy) return;
+      setHubNavBusy(true, triggerBtn || null);
       var call = path
         ? invoke("open_hub_path", { path: path })
         : invoke("open_hub");
+      hubNavResetTimer = setTimeout(function () {
+        setHubNavBusy(false, null);
+      }, 6000);
       call.then(function () {
         if (cookiesFocused) setCookiesFocus(false);
-      }, function (e) { toast(errorText(e)); });
+      }, function (e) {
+        setHubNavBusy(false, null);
+        toast(errorText(e));
+      });
     }
 
     // Persistent navigation rail: every Hub item navigates directly inside the single OS window.
     document.querySelectorAll("[data-hub-path]").forEach(function (b) {
       b.addEventListener("click", function () {
-        openHubPath(b.getAttribute("data-hub-path"));
+        openHubPath(b.getAttribute("data-hub-path"), b);
       });
     });
     $("nav-this-machine").addEventListener("click", function () {
