@@ -246,3 +246,44 @@ func TestBuildInitScriptContainsGuards(t *testing.T) {
 		t.Error("BRIDGE_NONCE must stay closed inside IIFE and never attach to window")
 	}
 }
+
+func TestHubOriginDefaultPortNormalization(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"https://hub.example.ts.net:443", "https://hub.example.ts.net"},
+		{"https://HUB.EXAMPLE.TS.NET:443/", "https://hub.example.ts.net"},
+		{"https://hub.example.ts.net", "https://hub.example.ts.net"},
+		{"https://hub.example.ts.net:7443", "https://hub.example.ts.net:7443"},
+		{"https://hub.example.ts.net:80", "https://hub.example.ts.net:80"},
+		{"http://localhost:80", "http://localhost"},
+		{"http://LOCALHOST:80/", "http://localhost"},
+		{"http://127.0.0.1:80", "http://127.0.0.1"},
+		{"http://localhost:7443", "http://localhost:7443"},
+		{"http://localhost:443", "http://localhost:443"},
+	}
+	for _, tc := range cases {
+		got, err := HubOrigin(tc.in)
+		if err != nil {
+			t.Errorf("HubOrigin(%q) error = %v, want %q", tc.in, err, tc.want)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("HubOrigin(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Verify pairing URI and init script injection inherit normalized origin without :443.
+	pair, err := ParsePairURI("mixtape://pair?hub=https%3A%2F%2Fhub.example.ts.net%3A443&code=AB12CD")
+	if err != nil {
+		t.Fatalf("ParsePairURI(:443) error: %v", err)
+	}
+	if pair.Hub != "https://hub.example.ts.net" {
+		t.Fatalf("ParsePairURI(:443).Hub = %q, want https://hub.example.ts.net", pair.Hub)
+	}
+	script := BuildInitScript(pair.Hub, "encrypted-vault", "", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	if !strings.Contains(script, `var HUB_ORIGIN = "https://hub.example.ts.net";`) {
+		t.Fatalf("BuildInitScript did not inject normalized HUB_ORIGIN without :443")
+	}
+}

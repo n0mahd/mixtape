@@ -134,6 +134,7 @@ func main() {
 		AlwaysOnTop:     cfg.AlwaysOnTop,
 		DarkMode:        cfg.DarkMode,
 		AutoCloseTestMS: cfg.AutoCloseTestMS,
+		CookieDir:       cfg.CookieDir,
 		OnIPC: func(method, nativeURL string, params json.RawMessage) (any, error) {
 			resp, callErr := client.Call(method, nativeURL, params)
 			if callErr != nil {

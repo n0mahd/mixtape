@@ -4,13 +4,16 @@
 #import <WebKit/WebKit.h>
 #include <stdlib.h>
 
-extern void goWebViewOnIPC(char *msgJSON, char *webViewURI, char *frameURI);
-extern int  goWebViewDecideNavigation(char *uri, int isNewWindow);
-extern void goWebViewLoadFinished(char *nativeURI);
+extern void  goWebViewOnIPC(char *msgJSON, char *webViewURI, char *frameURI);
+extern int   goWebViewDecideNavigation(char *uri, int isNewWindow);
+extern void  goWebViewLoadFinished(char *nativeURI);
+extern char *goWebViewBuildLoadFailedHTML(char *failingURI, char *errMsg);
+extern char *goWebViewBuildTerminatedHTML(char *currentURI, int reason);
 
 @interface MixtapeWebViewHost : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate>
 @property (strong) NSWindow *window;
 @property (strong) WKWebView *webView;
+@property (copy) NSString *lastValidURL;
 @end
 
 static MixtapeWebViewHost *g_host = nil;
@@ -84,7 +87,67 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     (void)navigation;
     NSString *uri = webView.URL.absoluteString ?: @"";
+    if (webView.URL != nil && ![webView.URL.scheme.lowercaseString isEqualToString:@"about"]) {
+        self.lastValidURL = uri;
+    }
     goWebViewLoadFinished((char *)[uri UTF8String]);
+}
+
+- (void)handleNavigationError:(NSError *)error inWebView:(WKWebView *)webView {
+    if (error != nil) {
+        if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
+            return;
+        }
+        // WebKitErrorFrameLoadInterruptedByPolicyChange == 102 in WebKitErrorDomain / WKErrorDomain.
+        if (([error.domain isEqualToString:@"WebKitErrorDomain"] || [error.domain isEqualToString:WKErrorDomain]) && error.code == 102) {
+            return;
+        }
+    }
+    NSString *failingURI = error.userInfo[NSURLErrorFailingURLStringErrorKey];
+    if (failingURI == nil || failingURI.length == 0) {
+        NSURL *failingURL = error.userInfo[NSURLErrorFailingURLErrorKey];
+        if ([failingURL isKindOfClass:[NSURL class]]) {
+            failingURI = failingURL.absoluteString;
+        }
+    }
+    if (failingURI == nil || failingURI.length == 0) {
+        failingURI = self.lastValidURL ?: (webView.URL.absoluteString ?: @"");
+    }
+    NSString *errMsg = error.localizedDescription ?: @"";
+    char *html = goWebViewBuildLoadFailedHTML((char *)[failingURI UTF8String], (char *)[errMsg UTF8String]);
+    if (html != NULL) {
+        NSString *htmlStr = [NSString stringWithUTF8String:html];
+        free(html);
+        if (htmlStr != nil) {
+            [webView loadHTMLString:htmlStr baseURL:nil];
+        }
+    }
+}
+
+- (void)webView:(WKWebView *)webView
+didFailProvisionalNavigation:(WKNavigation *)navigation
+      withError:(NSError *)error {
+    (void)navigation;
+    [self handleNavigationError:error inWebView:webView];
+}
+
+- (void)webView:(WKWebView *)webView
+didFailNavigation:(WKNavigation *)navigation
+        withError:(NSError *)error {
+    (void)navigation;
+    [self handleNavigationError:error inWebView:webView];
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    NSString *uri = self.lastValidURL ?: (webView.URL.absoluteString ?: @"");
+    char *html = goWebViewBuildTerminatedHTML((char *)[uri UTF8String], 0);
+    if (html != NULL) {
+        NSString *htmlStr = [NSString stringWithUTF8String:html];
+        free(html);
+        if (htmlStr != nil) {
+            [webView loadHTMLString:htmlStr baseURL:nil];
+        }
+    }
 }
 
 @end
@@ -130,7 +193,15 @@ void mixtape_focus(void) {
 void mixtape_reload(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_host != nil && g_host.webView != nil) {
-            [g_host.webView reload];
+            NSURL *cur = g_host.webView.URL;
+            if ((cur == nil || [cur.scheme.lowercaseString isEqualToString:@"about"]) && g_host.lastValidURL.length > 0) {
+                NSURL *retryURL = [NSURL URLWithString:g_host.lastValidURL];
+                if (retryURL != nil) {
+                    [g_host.webView loadRequest:[NSURLRequest requestWithURL:retryURL]];
+                }
+            } else {
+                [g_host.webView reload];
+            }
         }
         if (g_host != nil && g_host.window != nil) {
             [g_host.window deminiaturize:nil];
@@ -213,7 +284,9 @@ int mixtape_run_cocoa(const char *titleUTF8,
         g_host.webView = webView;
 
         if (initialURLUTF8 != NULL && initialURLUTF8[0] != '\0') {
-            NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:initialURLUTF8]];
+            NSString *initStr = [NSString stringWithUTF8String:initialURLUTF8];
+            g_host.lastValidURL = initStr;
+            NSURL *url = [NSURL URLWithString:initStr];
             if (url != nil) {
                 [webView loadRequest:[NSURLRequest requestWithURL:url]];
             }
