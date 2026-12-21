@@ -134,7 +134,7 @@ func (c *snapshotCache) ArtifactMirror() *store.ArtifactMirror {
 	if err != nil || blobsDir == "" {
 		return nil
 	}
-	mirror, err := store.OpenArtifactMirror(artDir)
+	mirror, err := store.OpenArtifactMirrorReadOnly(artDir)
 	if err != nil {
 		return nil
 	}

@@ -8,6 +8,7 @@
 package localui
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -165,60 +166,375 @@ func ReadLocalReaderConfig(home string) (LocalReaderConfig, error) {
 	}
 	defer clear(raw)
 
-	parseClientConfigAllowlisted(string(raw), &cfg)
+	parseClientConfigAllowlisted(raw, &cfg)
 	if cfg.Hub != "" {
 		cfg.Paired = true
 	}
 	return cfg, nil
 }
 
-// parseClientConfigAllowlisted parses ONLY the non-secret allowlisted fields of client.toml.
-// Any other key (including `token`, `client_id`, `[cookies]`, etc.) is skipped immediately
-// without ever being unquoted, stored, or copied.
-func parseClientConfigAllowlisted(text string, cfg *LocalReaderConfig) {
-	section := ""
-	for _, rawLine := range strings.Split(text, "\n") {
-		line := strings.TrimSpace(stripTOMLComment(rawLine))
-		if line == "" {
+var (
+	keyArtifacts          = []byte("artifacts")
+	keyHub                = []byte("hub")
+	keyMachine            = []byte("machine")
+	keyAdopt              = []byte("adopt")
+	keyProjectRoots       = []byte("project_roots")
+	keyMemoryStore        = []byte("memory_store")
+	keyBoardRemoteActions = []byte("board_remote_actions")
+	keyMirror             = []byte("mirror")
+	keyMaxMB              = []byte("max_mb")
+	tripleDoubleQuote     = []byte(`"""`)
+	tripleSingleQuote     = []byte(`'''`)
+)
+
+type allowlistedArrayField uint8
+
+const (
+	arrayFieldNone allowlistedArrayField = iota
+	arrayFieldAdopt
+	arrayFieldProjectRoots
+	arrayFieldSkip
+)
+
+// parseClientConfigAllowlisted parses ONLY the non-secret allowlisted fields of client.toml
+// directly from raw bytes without converting raw into a Go string. Any other key (including
+// `token`, `client_id`, `[cookies]`, etc.) is skipped on []byte slices without ever allocating
+// a Go string from its value.
+func parseClientConfigAllowlisted(raw []byte, cfg *LocalReaderConfig) {
+	var (
+		section        []byte
+		multilineDelim []byte
+		pendingArray   allowlistedArrayField
+		arrayBuf       []byte
+	)
+
+	for rawLine := range bytes.SplitSeq(raw, []byte{'\n'}) {
+		if len(multilineDelim) > 0 {
+			if closesMultilineString(rawLine, multilineDelim) {
+				multilineDelim = nil
+			}
 			continue
 		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") && !strings.HasPrefix(line, "[[") {
-			sec := strings.TrimSpace(line[1 : len(line)-1])
-			section = strings.Trim(sec, `"'`)
+
+		line := bytes.TrimSpace(stripTOMLCommentBytes(rawLine))
+		if len(line) == 0 {
 			continue
 		}
-		k, v, ok := strings.Cut(line, "=")
+
+		if pendingArray != arrayFieldNone {
+			if pendingArray != arrayFieldSkip {
+				arrayBuf = append(arrayBuf, ' ')
+				arrayBuf = append(arrayBuf, line...)
+			}
+			if hasClosingBracketBytes(line) {
+				switch pendingArray {
+				case arrayFieldAdopt:
+					cfg.Adopt = parseTOMLStringSliceBytes(arrayBuf)
+				case arrayFieldProjectRoots:
+					cfg.ProjectRoots = parseTOMLStringSliceBytes(arrayBuf)
+				case arrayFieldNone, arrayFieldSkip:
+				}
+				pendingArray = arrayFieldNone
+				arrayBuf = arrayBuf[:0]
+			}
+			continue
+		}
+
+		if len(line) >= 2 && line[0] == '[' && line[len(line)-1] == ']' && !bytes.HasPrefix(line, []byte("[[")) {
+			sec := bytes.TrimSpace(line[1 : len(line)-1])
+			section = trimTOMLQuotesBytes(sec)
+			continue
+		}
+
+		k, v, ok := bytes.Cut(line, []byte{'='})
 		if !ok {
 			continue
 		}
-		key := strings.Trim(strings.TrimSpace(k), `"'`)
-		val := strings.TrimSpace(v)
+		key := trimTOMLQuotesBytes(bytes.TrimSpace(k))
+		val := bytes.TrimSpace(v)
 
-		switch section {
-		case "":
-			switch key {
-			case "hub":
-				cfg.Hub = strings.TrimRight(strings.TrimSpace(unquoteTOMLString(val)), "/")
-			case "machine":
-				cfg.Machine = strings.TrimSpace(unquoteTOMLString(val))
-			case "adopt":
-				cfg.Adopt = parseTOMLStringSlice(val)
-			case "project_roots":
-				cfg.ProjectRoots = parseTOMLStringSlice(val)
-			case "memory_store":
-				cfg.MemoryStore = strings.TrimSpace(unquoteTOMLString(val))
-			case "board_remote_actions":
-				cfg.BoardRemoteActions = parseTOMLBool(val, false)
+		if delim := openMultilineDelim(val); len(delim) > 0 {
+			multilineDelim = delim
+			continue
+		}
+
+		isOpenArray := len(val) > 0 && val[0] == '[' && !hasClosingBracketBytes(val)
+
+		switch {
+		case len(section) == 0:
+			switch {
+			case bytes.Equal(key, keyHub):
+				cfg.Hub = strings.TrimRight(strings.TrimSpace(unquoteTOMLStringBytes(val)), "/")
+			case bytes.Equal(key, keyMachine):
+				cfg.Machine = strings.TrimSpace(unquoteTOMLStringBytes(val))
+			case bytes.Equal(key, keyAdopt):
+				if isOpenArray {
+					pendingArray = arrayFieldAdopt
+					arrayBuf = append(arrayBuf[:0], val...)
+				} else {
+					cfg.Adopt = parseTOMLStringSliceBytes(val)
+				}
+			case bytes.Equal(key, keyProjectRoots):
+				if isOpenArray {
+					pendingArray = arrayFieldProjectRoots
+					arrayBuf = append(arrayBuf[:0], val...)
+				} else {
+					cfg.ProjectRoots = parseTOMLStringSliceBytes(val)
+				}
+			case bytes.Equal(key, keyMemoryStore):
+				cfg.MemoryStore = strings.TrimSpace(unquoteTOMLStringBytes(val))
+			case bytes.Equal(key, keyBoardRemoteActions):
+				cfg.BoardRemoteActions = parseTOMLBoolBytes(val, false)
+			default:
+				if isOpenArray {
+					pendingArray = arrayFieldSkip
+				}
 			}
-		case "artifacts":
-			switch key {
-			case "mirror":
-				cfg.Artifacts.Mirror = parseTOMLBool(val, true)
-			case "max_mb":
-				cfg.Artifacts.MaxMB = parseTOMLUint64(val, 2048)
+		case bytes.Equal(section, keyArtifacts):
+			switch {
+			case bytes.Equal(key, keyMirror):
+				cfg.Artifacts.Mirror = parseTOMLBoolBytes(val, true)
+			case bytes.Equal(key, keyMaxMB):
+				cfg.Artifacts.MaxMB = parseTOMLUint64Bytes(val, 2048)
+			default:
+				if isOpenArray {
+					pendingArray = arrayFieldSkip
+				}
+			}
+		default:
+			if isOpenArray {
+				pendingArray = arrayFieldSkip
 			}
 		}
 	}
+}
+
+func trimTOMLQuotesBytes(b []byte) []byte {
+	return bytes.Trim(b, `"'`)
+}
+
+func openMultilineDelim(val []byte) []byte {
+	for _, delim := range [...][]byte{tripleDoubleQuote, tripleSingleQuote} {
+		if !bytes.HasPrefix(val, delim) {
+			continue
+		}
+		if !closesMultilineString(val[len(delim):], delim) {
+			return delim
+		}
+	}
+	return nil
+}
+
+func closesMultilineString(line, delim []byte) bool {
+	basic := delim[0] == '"'
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		if basic && escaped {
+			escaped = false
+			continue
+		}
+		if basic && line[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if i+len(delim) <= len(line) && bytes.Equal(line[i:i+len(delim)], delim) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasClosingBracketBytes(b []byte) bool {
+	inDouble := false
+	inSingle := false
+	escaped := false
+	for _, c := range b {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case ']':
+			return true
+		}
+	}
+	return false
+}
+
+func stripTOMLCommentBytes(line []byte) []byte {
+	inDouble := false
+	inSingle := false
+	escaped := false
+	for i, c := range line {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func unquoteTOMLStringBytes(raw []byte) string {
+	b := bytes.TrimSpace(raw)
+	if len(b) >= 6 && bytes.HasPrefix(b, tripleDoubleQuote) && bytes.HasSuffix(b, tripleDoubleQuote) {
+		return string(b[3 : len(b)-3])
+	}
+	if len(b) >= 6 && bytes.HasPrefix(b, tripleSingleQuote) && bytes.HasSuffix(b, tripleSingleQuote) {
+		return string(b[3 : len(b)-3])
+	}
+	if len(b) >= 2 && b[0] == '"' && b[len(b)-1] == '"' {
+		s := string(b)
+		if u, err := strconv.Unquote(s); err == nil {
+			return u
+		}
+		return string(b[1 : len(b)-1])
+	}
+	if len(b) >= 2 && b[0] == '\'' && b[len(b)-1] == '\'' {
+		return string(b[1 : len(b)-1])
+	}
+	return string(b)
+}
+
+func parseTOMLBoolBytes(raw []byte, def bool) bool {
+	b := bytes.TrimSpace(raw)
+	switch {
+	case bytes.Equal(b, []byte("true")):
+		return true
+	case bytes.Equal(b, []byte("false")):
+		return false
+	default:
+		return def
+	}
+}
+
+func parseTOMLUint64Bytes(raw []byte, def uint64) uint64 {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return def
+	}
+	var n uint64
+	hasDigit := false
+	for _, c := range b {
+		if c == '_' {
+			continue
+		}
+		if c < '0' || c > '9' {
+			return def
+		}
+		d := uint64(c - '0')
+		if n > (mathMaxUint64-d)/10 {
+			return def
+		}
+		n = n*10 + d
+		hasDigit = true
+	}
+	if !hasDigit {
+		return def
+	}
+	return n
+}
+
+const mathMaxUint64 = ^uint64(0)
+
+func parseTOMLStringSliceBytes(raw []byte) []string {
+	b := bytes.TrimSpace(raw)
+	if len(b) < 2 || b[0] != '[' || b[len(b)-1] != ']' {
+		return nil
+	}
+	inner := bytes.TrimSpace(b[1 : len(b)-1])
+	if len(inner) == 0 {
+		return []string{}
+	}
+	var out []string
+	var cur []byte
+	inDouble := false
+	inSingle := false
+	escaped := false
+	for _, c := range inner {
+		if escaped {
+			cur = append(cur, c)
+			escaped = false
+			continue
+		}
+		if inDouble {
+			cur = append(cur, c)
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			cur = append(cur, c)
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+			cur = append(cur, c)
+		case '\'':
+			inSingle = true
+			cur = append(cur, c)
+		case ',':
+			if item := unquoteTOMLStringBytes(cur); item != "" {
+				out = append(out, item)
+			}
+			cur = cur[:0]
+		default:
+			cur = append(cur, c)
+		}
+	}
+	if item := unquoteTOMLStringBytes(cur); item != "" {
+		out = append(out, item)
+	}
+	return out
 }
 
 // ReadOverrides reads ~/.config/mixtape/overrides.toml via symlink-refusing bounded I/O.
@@ -388,15 +704,6 @@ func parseTOMLBool(raw string, def bool) bool {
 	default:
 		return def
 	}
-}
-
-func parseTOMLUint64(raw string, def uint64) uint64 {
-	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), "_", "")
-	n, err := strconv.ParseUint(cleaned, 10, 64)
-	if err != nil {
-		return def
-	}
-	return n
 }
 
 func parseTOMLStringSlice(raw string) []string {

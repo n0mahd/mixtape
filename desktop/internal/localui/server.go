@@ -34,10 +34,12 @@ const (
 	defaultWatchInterval = 2 * time.Second
 	shutdownTimeout      = 3 * time.Second
 	readHeaderTimeout    = 5 * time.Second
+	idleTimeout          = 60 * time.Second
+	artifactWriteTimeout = 30 * time.Second
 	maxArtifactBlobBytes = int64(artifacts.MaxFileBytes)
 
 	localCSPPreamble = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; "
-	localCSPTrailer  = "; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+	localCSPTrailer  = "; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
 )
 
 // Config configures the dual loopback LocalUI and sandboxed Artifact servers.
@@ -164,11 +166,14 @@ func New(cfg Config) (*Server, error) {
 	s.localSrv = &http.Server{
 		Handler:           s.buildLocalHandler(),
 		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
 		BaseContext:       baseCtxFn,
 	}
 	s.artifactSrv = &http.Server{
 		Handler:           s.buildArtifactHandler(),
 		ReadHeaderTimeout: readHeaderTimeout,
+		WriteTimeout:      artifactWriteTimeout,
+		IdleTimeout:       idleTimeout,
 		BaseContext:       baseCtxFn,
 	}
 
@@ -343,28 +348,35 @@ func extractRawRequestPath(r *http.Request) string {
 }
 
 func hasUnsafePathBytes(p string) bool {
-	if strings.ContainsRune(p, 0) || strings.ContainsRune(p, '\\') {
+	if strings.ContainsRune(p, 0) || strings.ContainsRune(p, '\\') || strings.Contains(p, "//") {
 		return true
 	}
 	low := strings.ToLower(p)
-	for _, bad := range [...]string{"%2e", "%2f", "%5c", "%00", "%252e", "%252f", "%255c", "%2500"} {
+	for _, bad := range [...]string{"%2e", "%2f", "%5c", "%00"} {
 		if strings.Contains(low, bad) {
 			return true
 		}
 	}
-	for seg := range strings.SplitSeq(p, "/") {
+	current := p
+	for range 2 {
+		next, ok := artifacts.PercentDecode(current)
+		if !ok {
+			return true
+		}
+		if strings.ContainsRune(next, 0) || strings.ContainsRune(next, '\\') || strings.Contains(next, "//") {
+			return true
+		}
+		if next == current {
+			break
+		}
+		current = next
+	}
+	if strings.ContainsRune(current, 0) || strings.ContainsRune(current, '\\') || strings.ContainsRune(current, '%') || strings.Contains(current, "//") {
+		return true
+	}
+	for seg := range strings.SplitSeq(current, "/") {
 		if seg == "." || seg == ".." {
 			return true
-		}
-	}
-	if decoded, ok := artifacts.PercentDecode(p); ok {
-		if strings.ContainsRune(decoded, 0) || strings.ContainsRune(decoded, '\\') {
-			return true
-		}
-		for seg := range strings.SplitSeq(decoded, "/") {
-			if seg == "." || seg == ".." {
-				return true
-			}
 		}
 	}
 	return false
@@ -951,6 +963,13 @@ func parseArtifactRequestPath(relPath, rawRel string) (artifacts.SiteSlug, artif
 	return slug, ver, subPath, true
 }
 
+func artifactWantsHTML(h http.Header) bool {
+	if dest := h.Get("Sec-Fetch-Dest"); dest != "" {
+		return dest == "document" || dest == "iframe" || dest == "frame"
+	}
+	return strings.Contains(h.Get("Accept"), "text/html")
+}
+
 func (s *Server) serveMirroredManifest(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -958,11 +977,7 @@ func (s *Server) serveMirroredManifest(
 	manifest *artifacts.VersionManifest,
 	subPath string,
 ) {
-	wantsHTML := strings.Contains(r.Header.Get("Accept"), "text/html") ||
-		r.Header.Get("Sec-Fetch-Dest") == "iframe" ||
-		r.Header.Get("Sec-Fetch-Dest") == "document"
-
-	res := artifacts.Resolve(manifest.Files, manifest.Config, subPath, wantsHTML)
+	res := artifacts.Resolve(manifest.Files, manifest.Config, subPath, artifactWantsHTML(r.Header))
 	switch v := res.(type) {
 	case artifacts.ResolutionFile:
 		entry, ok := manifest.Files[v.Path]
@@ -1033,20 +1048,19 @@ func (s *Server) serveMirroredManifest(
 		}
 		writePlain(w, r, http.StatusNotFound, "Not found.\n")
 	case artifacts.ResolutionRedirect:
-		// Never issue external redirects or redirect loops on ArtifactOrigin; serve index directly if possible.
-		if fp, err := artifacts.NewFilePath(strings.TrimPrefix(v.Location, "/")); err == nil {
-			if entry, ok := manifest.Files[fp]; ok {
-				s.serveMirroredBlob(w, r, mirrorRoot, entry, http.StatusOK)
-				return
-			}
+		inside := strings.HasPrefix(v.Location, "/") && !strings.HasPrefix(v.Location, "//")
+		if !inside {
+			writePlain(w, r, http.StatusNotFound, "Not found.\n")
+			return
 		}
-		if fp, err := artifacts.NewFilePath(strings.TrimPrefix(v.Location, "/") + "index.html"); err == nil {
-			if entry, ok := manifest.Files[fp]; ok {
-				s.serveMirroredBlob(w, r, mirrorRoot, entry, http.StatusOK)
-				return
-			}
+		prefix := s.artifactBase + "/a/" + manifest.Site.String() + "/v/" + manifest.Version.String()
+		code := int(v.Status)
+		if code < 300 || code > 399 {
+			code = http.StatusTemporaryRedirect
 		}
-		writePlain(w, r, http.StatusNotFound, "Not found.\n")
+		w.Header().Set("Location", prefix+v.Location)
+		w.WriteHeader(code)
+		return
 	default:
 		writePlain(w, r, http.StatusNotFound, "Not found.\n")
 	}

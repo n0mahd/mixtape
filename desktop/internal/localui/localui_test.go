@@ -401,13 +401,19 @@ func TestSecurityWallsHostMethodSecretCookiesAndCSP(t *testing.T) {
 		srv.LocalOrigin() + "/skills",
 		srv.LocalOrigin() + wrongBase + "/",
 		srv.LocalOrigin() + srv.LocalBase() + "extra/",
+		srv.LocalOrigin() + srv.LocalBase() + "//skills",
+		srv.LocalOrigin() + srv.LocalBase() + "//",
 		srv.LocalOrigin() + srv.LocalBase() + "/%2e%2e/skills",
 		srv.LocalOrigin() + srv.LocalBase() + "/%252e%252e/skills",
+		srv.LocalOrigin() + srv.LocalBase() + "/%25252e%25252e/skills",
+		srv.LocalOrigin() + srv.LocalBase() + "/%25ZZ/skills",
 		srv.ArtifactOrigin() + "/",
 		srv.ArtifactOrigin() + "/a/quarterly-report/v/1/",
 		srv.ArtifactOrigin() + wrongBase + "/a/quarterly-report/v/1/",
 		srv.ArtifactOrigin() + srv.LocalBase() + "/a/quarterly-report/v/1/",
+		srv.ArtifactOrigin() + srv.ArtifactBase() + "//a/quarterly-report/v/1/",
 		srv.ArtifactOrigin() + srv.ArtifactBase() + "/a/quarterly-report/v/1/%2e%2e/secret",
+		srv.ArtifactOrigin() + srv.ArtifactBase() + "/a/quarterly-report/v/1/%252f%252f/secret",
 	}
 	for _, u := range badURLs {
 		resp := doReq(t, client, http.MethodGet, u, nil, "")
@@ -471,8 +477,11 @@ func TestSecurityWallsHostMethodSecretCookiesAndCSP(t *testing.T) {
 			t.Errorf("GET %s CORP = %q", route, got)
 		}
 		csp := resp.Header.Get("Content-Security-Policy")
-		if !strings.Contains(csp, "frame-src 'none'") || !strings.Contains(csp, "frame-ancestors 'none'") {
-			t.Errorf("GET %s CSP = %q, want frame-src 'none' and frame-ancestors 'none'", route, csp)
+		if !strings.Contains(csp, "frame-src 'none'") || !strings.Contains(csp, "frame-ancestors 'none'") || !strings.Contains(csp, "form-action 'self'") {
+			t.Errorf("GET %s CSP = %q, want frame-src 'none', frame-ancestors 'none', and form-action 'self'", route, csp)
+		}
+		if strings.Contains(csp, "form-action 'none'") {
+			t.Errorf("GET %s CSP must allow same-origin GET forms (form-action 'self'): %q", route, csp)
 		}
 		for _, secret := range []string{sentinelClientToken, sentinelCLIToken, sentinelGatewayToken, sentinelCookieBlob} {
 			if strings.Contains(resp.Body, secret) {
@@ -535,8 +544,8 @@ func TestSecurityWallsHostMethodSecretCookiesAndCSP(t *testing.T) {
 	if !strings.Contains(artCSP, wantFrameSrc) {
 		t.Errorf("artifact detail CSP = %q, want %q", artCSP, wantFrameSrc)
 	}
-	if !strings.Contains(artCSP, "frame-ancestors 'none'") {
-		t.Errorf("artifact detail CSP missing frame-ancestors 'none': %q", artCSP)
+	if !strings.Contains(artCSP, "frame-ancestors 'none'") || !strings.Contains(artCSP, "form-action 'self'") {
+		t.Errorf("artifact detail CSP missing frame-ancestors 'none' or form-action 'self': %q", artCSP)
 	}
 	wantIframeSrc := srv.ArtifactOrigin() + srv.ArtifactBase() + "/a/quarterly-report/v/1/"
 	if !strings.Contains(artResp.Body, `src="`+wantIframeSrc+`"`) {
@@ -854,5 +863,219 @@ func TestWarmRenderLatency(t *testing.T) {
 	t.Logf("warm /skills average render+HTTP latency: %v", avg)
 	if avg > 25*time.Millisecond {
 		t.Errorf("warm render latency too high: %v", avg)
+	}
+}
+
+func TestParseClientConfigAllowlistedEdgeCases(t *testing.T) {
+	home := t.TempDir()
+	rawTOML := `# Leading comment
+hub = 'https://hub.example.test///' # trailing slashes & inline comment
+machine = "my \"quoted\" #machine"
+token = """
+hub = "https://poison.example.test"
+` + sentinelClientToken + `
+"""
+adopt = [
+  "~/first", # inline comment
+  '~/second',
+  "~/third,with,comma",
+]
+project_roots = [
+  "~/Work",
+  '~/OSS',
+]
+memory_store = ~/UnquotedKnowledge
+board_remote_actions = true
+ignored_array = [
+  "hub = 'https://ignored.test'",
+]
+
+["artifacts"]
+mirror = false
+max_mb = 4_096
+`
+	mustWriteFile(t, filepath.Join(home, ".config", "mixtape", "client.toml"), []byte(rawTOML), 0o600)
+
+	cfg, err := ReadLocalReaderConfig(home)
+	if err != nil {
+		t.Fatalf("ReadLocalReaderConfig failed: %v", err)
+	}
+	if !cfg.Paired {
+		t.Fatal("expected Paired=true")
+	}
+	if cfg.Hub != "https://hub.example.test" {
+		t.Errorf("Hub = %q, want https://hub.example.test", cfg.Hub)
+	}
+	if cfg.Machine != `my "quoted" #machine` {
+		t.Errorf("Machine = %q, want %q", cfg.Machine, `my "quoted" #machine`)
+	}
+	wantAdopt := []string{"~/first", "~/second", "~/third,with,comma"}
+	if fmt.Sprintf("%#v", cfg.Adopt) != fmt.Sprintf("%#v", wantAdopt) {
+		t.Errorf("Adopt = %#v, want %#v", cfg.Adopt, wantAdopt)
+	}
+	wantRoots := []string{"~/Work", "~/OSS"}
+	if fmt.Sprintf("%#v", cfg.ProjectRoots) != fmt.Sprintf("%#v", wantRoots) {
+		t.Errorf("ProjectRoots = %#v, want %#v", cfg.ProjectRoots, wantRoots)
+	}
+	if cfg.MemoryStore != "~/UnquotedKnowledge" {
+		t.Errorf("MemoryStore = %q, want ~/UnquotedKnowledge", cfg.MemoryStore)
+	}
+	if !cfg.BoardRemoteActions {
+		t.Error("expected BoardRemoteActions=true")
+	}
+	if cfg.Artifacts.Mirror {
+		t.Error("expected Artifacts.Mirror=false")
+	}
+	if cfg.Artifacts.MaxMB != 4096 {
+		t.Errorf("Artifacts.MaxMB = %d, want 4096", cfg.Artifacts.MaxMB)
+	}
+	if strings.Contains(fmt.Sprintf("%#v", cfg), sentinelClientToken) {
+		t.Fatal("sentinel token leaked into parsed config")
+	}
+}
+
+func TestLocalUIPreservesActiveArtifactStagingDir(t *testing.T) {
+	home := setupRichLocalHome(t)
+	stagingDir := filepath.Join(home, ".local", "share", "mixtape", "artifacts", "quarterly-report", ".v1.tmp.12345")
+	markerPath := filepath.Join(stagingDir, "staging-marker.txt")
+	mustWriteFile(t, markerPath, []byte("active-sync"), 0o600)
+
+	srv, err := New(Config{Home: home, InitialOnline: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestServer(t, srv)
+
+	client := &http.Client{}
+	for _, u := range []string{
+		srv.LocalURL("/artifacts"),
+		srv.LocalURL("/artifacts/quarterly-report"),
+		srv.ArtifactOrigin() + srv.ArtifactBase() + "/a/quarterly-report/v/1/",
+	} {
+		resp := doReq(t, client, http.MethodGet, u, nil, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", u, resp.StatusCode)
+		}
+	}
+
+	got, err := safefs.ReadBoundedRegular(markerPath, 1024)
+	if err != nil {
+		t.Fatalf("active staging dir was removed or damaged by localui: %v", err)
+	}
+	if string(got) != "active-sync" {
+		t.Fatalf("staging marker = %q, want active-sync", string(got))
+	}
+}
+
+func TestArtifactOriginRedirectAndSecFetchDest(t *testing.T) {
+	home := t.TempDir()
+	artRoot := filepath.Join(home, ".local", "share", "mixtape", "artifacts")
+	mirror, err := store.OpenArtifactMirror(artRoot)
+	if err != nil {
+		t.Fatalf("open artifact mirror: %v", err)
+	}
+	t.Cleanup(func() {
+		if rmErr := safefs.RemoveSealedAll(artRoot); rmErr != nil && !os.IsNotExist(rmErr) {
+			t.Errorf("cleanup mirror: %v", rmErr)
+		}
+	})
+
+	putFile := func(fp artifacts.FilePath, data []byte, mime string) artifacts.FileEntry {
+		id := artifacts.BlobID(sha256.Sum256(data))
+		if pErr := mirror.PutBlob(id, data); pErr != nil {
+			t.Fatalf("put blob: %v", pErr)
+		}
+		return artifacts.FileEntry{Path: fp, Blob: id, Size: uint64(len(data)), MIME: mime}
+	}
+
+	slug := mustSiteSlug(t, "docs-site")
+	v1, _ := artifacts.NewVersionNo(1)
+	rootIdx := mustFilePath(t, "index.html")
+	docsIdx := mustFilePath(t, "docs/index.html")
+	docsCSS := mustFilePath(t, "docs/sub.css")
+	extPat, err := artifacts.NewPattern("/ext")
+	if err != nil {
+		t.Fatalf("NewPattern: %v", err)
+	}
+	manifest := &artifacts.VersionManifest{
+		Site:    slug,
+		Version: v1,
+		At:      1700000100,
+		By:      artifacts.OwnerPublisher(),
+		Config: artifacts.SiteConfig{
+			Redirects: []artifacts.Redirect{
+				{From: extPat, To: "https://evil.example/escape", Status: 302},
+			},
+		},
+		Files: map[artifacts.FilePath]artifacts.FileEntry{
+			rootIdx: putFile(rootIdx, []byte("<h1>Root</h1>\n"), "text/html; charset=utf-8"),
+			docsIdx: putFile(docsIdx, []byte(`<link rel="stylesheet" href="sub.css"><h1>Docs</h1>`), "text/html; charset=utf-8"),
+			docsCSS: putFile(docsCSS, []byte("h1 { color: teal; }\n"), "text/css; charset=utf-8"),
+		},
+	}
+	if _, appErr := mirror.Apply([]store.MirrorWant{{Slug: slug, Live: manifest, KeepLive: true}}); appErr != nil {
+		t.Fatalf("apply mirror: %v", appErr)
+	}
+
+	srv, err := New(Config{Home: home, InitialOnline: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestServer(t, srv)
+
+	noFollow := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	basePrefix := srv.ArtifactBase() + "/a/docs-site/v/1"
+	// 1. /docs redirects to same-origin relative /<ArtifactBase>/a/docs-site/v/1/docs/
+	redirResp := doReq(t, noFollow, http.MethodGet, srv.ArtifactOrigin()+basePrefix+"/docs", nil, "")
+	if redirResp.StatusCode < 300 || redirResp.StatusCode > 399 {
+		t.Fatalf("GET /docs status = %d, want 3xx redirect", redirResp.StatusCode)
+	}
+	wantLoc := basePrefix + "/docs/"
+	if got := redirResp.Header.Get("Location"); got != wantLoc {
+		t.Fatalf("GET /docs Location = %q, want %q", got, wantLoc)
+	}
+
+	// 2. Following the redirect resolves docs/index.html and relative asset docs/sub.css cleanly.
+	docsURL := srv.ArtifactOrigin() + wantLoc
+	docsResp := doReq(t, noFollow, http.MethodGet, docsURL, nil, "")
+	if docsResp.StatusCode != http.StatusOK || !strings.Contains(docsResp.Body, "<h1>Docs</h1>") {
+		t.Fatalf("GET %s = %d body=%q", docsURL, docsResp.StatusCode, docsResp.Body)
+	}
+	baseParsed, err := url.Parse(docsURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetURL, err := baseParsed.Parse("sub.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cssResp := doReq(t, noFollow, http.MethodGet, assetURL.String(), nil, "")
+	if cssResp.StatusCode != http.StatusOK || !strings.Contains(cssResp.Body, "color: teal") {
+		t.Fatalf("GET %s = %d body=%q", assetURL, cssResp.StatusCode, cssResp.Body)
+	}
+
+	// 3. External redirect rule is refused with 404.
+	extResp := doReq(t, noFollow, http.MethodGet, srv.ArtifactOrigin()+basePrefix+"/ext", nil, "")
+	if extResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("external redirect /ext status = %d, want 404", extResp.StatusCode)
+	}
+	if loc := extResp.Header.Get("Location"); loc != "" {
+		t.Fatalf("external redirect /ext emitted Location %q", loc)
+	}
+
+	// 4. Sec-Fetch-Dest takes priority over Accept in artifactWantsHTML.
+	if artifactWantsHTML(http.Header{"Sec-Fetch-Dest": {"script"}, "Accept": {"text/html, */*"}}) {
+		t.Error("expected Sec-Fetch-Dest: script to override Accept: text/html")
+	}
+	if !artifactWantsHTML(http.Header{"Sec-Fetch-Dest": {"iframe"}, "Accept": {"*/*"}}) {
+		t.Error("expected Sec-Fetch-Dest: iframe to want HTML")
+	}
+	if !artifactWantsHTML(http.Header{"Accept": {"text/html"}}) {
+		t.Error("expected Accept: text/html without Sec-Fetch-Dest to want HTML")
 	}
 }
