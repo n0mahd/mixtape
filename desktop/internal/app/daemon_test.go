@@ -542,3 +542,190 @@ func TestDaemonStatusParallelCacheAndInvalidation(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestDaemonLocalSyncedEventsAndDualOriginIPCEnforcement(t *testing.T) {
+	tmp, err := os.MkdirTemp("/tmp", "mt-app-local-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if rmErr := os.RemoveAll(tmp); rmErr != nil {
+			t.Logf("cleanup %s: %v", tmp, rmErr)
+		}
+	})
+
+	ipcDir := filepath.Join(tmp, "ipc")
+	if mkErr := os.MkdirAll(ipcDir, 0o700); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	vault, err := passkey.OpenVaultOnly(filepath.Join(tmp, "passkeys.json"), mxcrypto.DesktopTestingKDF)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		hubOrigin   = "https://hub.example.ts.net:7443"
+		localOrigin = "http://127.0.0.1:49201"
+		localBase   = "/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		artOrigin   = "http://127.0.0.1:49202"
+		artBase     = "/fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	)
+
+	d := NewDaemon(Config{
+		Home:              tmp,
+		HubOriginOverride: hubOrigin,
+		ClientIDOverride:  "a1b2c3d4e5f60708",
+		IPCDir:            ipcDir,
+		PasskeyStore:      vault,
+	})
+	defer d.Shutdown()
+	d.mxtpBinFn = func() string { return "" }
+
+	srv, token, err := ipc.NewServerWithConfig(ipc.ServerConfig{
+		SocketDir: ipcDir,
+		Mode:      policy.ModeHub,
+		HubOrigin: hubOrigin,
+		Handler:   d.HandleIPC,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if closeErr := srv.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+
+	// Attach activeIPC as a ModeHub child so Daemon emits EventLocalSynced to it.
+	d.childMu.Lock()
+	d.activeIPC = srv
+	d.activeMode = policy.ModeHub
+	d.activeOrigin = hubOrigin
+	d.activeClientID = "a1b2c3d4e5f60708"
+	d.childMu.Unlock()
+
+	client := ipc.NewClient(ipc.Bootstrap{
+		IPCSocket:  srv.SocketPath(),
+		Token:      token,
+		WindowMode: policy.ModeHub,
+		HubOrigin:  hubOrigin,
+	})
+	defer client.Close()
+
+	// 1. Write-once register_local_origin + security boundary parity.
+	if err := client.RegisterLocalOrigin(ipc.LocalOriginRegistration{
+		LocalOrigin:    localOrigin,
+		LocalBase:      localBase,
+		ArtifactOrigin: artOrigin,
+		ArtifactBase:   artBase,
+	}); err != nil {
+		t.Fatalf("RegisterLocalOrigin failed: %v", err)
+	}
+	// Second registration must fail closed (write-once).
+	if err := client.RegisterLocalOrigin(ipc.LocalOriginRegistration{
+		LocalOrigin: "http://127.0.0.1:49203",
+		LocalBase:   localBase,
+	}); err == nil {
+		t.Fatal("second RegisterLocalOrigin should be rejected (write-once)")
+	}
+
+	// passkey_* hard-denied from LocalOrigin & ArtifactOrigin, allowed on HubOrigin.
+	if _, err := client.CallRaw("passkey_status", localOrigin+localBase+"/settings", nil); err == nil {
+		t.Fatal("passkey_status MUST be hard-denied from LocalOrigin")
+	}
+	if _, err := client.CallRaw("passkey_status", artOrigin+artBase+"/a/demo/v/1/", nil); err == nil {
+		t.Fatal("passkey_status MUST be hard-denied from ArtifactOrigin")
+	}
+	if resp, err := client.CallRaw("passkey_status", hubOrigin+"/settings", nil); err != nil || !resp.OK {
+		t.Fatalf("passkey_status on HubOrigin failed: %v", err)
+	}
+
+	// this-machine IPC allowed on LocalOrigin/<base>/_desktop/this-machine, denied on /skills and ArtifactOrigin.
+	if resp, err := client.CallRaw("get_status", localOrigin+localBase+policy.ThisMachinePath, nil); err != nil || !resp.OK {
+		t.Fatalf("get_status on LocalOrigin/_desktop/this-machine failed: %v", err)
+	}
+	if _, err := client.CallRaw("get_status", localOrigin+localBase+"/skills", nil); err == nil {
+		t.Fatal("get_status on LocalOrigin/skills MUST be denied")
+	}
+	for _, m := range []string{"get_status", "get_update_status", "passkey_status", "open_hub", "open_local", "local_reachability"} {
+		if _, err := client.CallRaw(m, artOrigin+artBase+"/a/demo/v/1/", nil); err == nil {
+			t.Errorf("%s on ArtifactOrigin MUST be hard-denied", m)
+		}
+	}
+
+	// 2. Subscribe for daemon -> UI live events.
+	evCh := make(chan ipc.ControlEvent, 16)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		if subErr := client.Subscribe(ctx, func(ev ipc.ControlEvent) {
+			evCh <- ev
+		}); subErr != nil {
+			_ = subErr
+		}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !srv.HasSubscriber() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !srv.HasSubscriber() {
+		t.Fatal("subscriber failed to attach")
+	}
+
+	// 3. RunSync() emits EventLocalSynced upon completion.
+	_ = d.RunSync()
+	select {
+	case ev := <-evCh:
+		if ev.Kind != ipc.EventLocalSynced {
+			t.Fatalf("RunSync emitted %q, want %q", ev.Kind, ipc.EventLocalSynced)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EventLocalSynced from RunSync()")
+	}
+
+	// 4. RefreshTray() emits EventLocalSynced when applied_update changes (even with trayHandle == nil).
+	statePath := filepath.Join(tmp, ".local", "state", "mixtape-client", "state.json")
+	if mkErr := os.MkdirAll(filepath.Dir(statePath), 0o700); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	if wErr := os.WriteFile(statePath, []byte(`{"last_applied":7}`), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	// First observation after RunSync (which already saw nil -> now 7) emits EventLocalSynced.
+	d.RefreshTray()
+	select {
+	case ev := <-evCh:
+		if ev.Kind != ipc.EventLocalSynced {
+			t.Fatalf("RefreshTray emitted %q, want %q", ev.Kind, ipc.EventLocalSynced)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EventLocalSynced when applied_update changed nil -> 7")
+	}
+
+	// Unchanged applied_update=7 emits NO duplicate EventLocalSynced.
+	d.RefreshTray()
+	select {
+	case ev := <-evCh:
+		t.Fatalf("unexpected event on unchanged applied_update: %+v", ev)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Advancing applied_update 7 -> 8 emits EventLocalSynced.
+	if wErr := os.WriteFile(statePath, []byte(`{"last_applied":8}`), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	d.RefreshTray()
+	select {
+	case ev := <-evCh:
+		if ev.Kind != ipc.EventLocalSynced {
+			t.Fatalf("RefreshTray emitted %q, want %q", ev.Kind, ipc.EventLocalSynced)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EventLocalSynced when applied_update changed 7 -> 8")
+	}
+
+	// Clear activeIPC before Shutdown so Shutdown doesn't try to kill a nil cmd.
+	d.childMu.Lock()
+	d.activeIPC = nil
+	d.childMu.Unlock()
+}

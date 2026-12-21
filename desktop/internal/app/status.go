@@ -15,6 +15,7 @@ import (
 
 	"github.com/n0mahd/mixtape/desktop/internal/policy"
 	mxcrypto "github.com/n0mahd/mixtape/internal/crypto"
+	"github.com/n0mahd/mixtape/internal/safefs"
 )
 
 const (
@@ -132,11 +133,12 @@ type Status struct {
 
 // TraySummary is the lightweight status summary used to update the 9-item tray menu.
 type TraySummary struct {
-	Paired      bool
-	Headline    string
-	HubURL      string
-	HubHost     string
-	MachineName string
+	Paired        bool
+	Headline      string
+	HubURL        string
+	HubHost       string
+	MachineName   string
+	AppliedUpdate *uint64
 }
 
 // SecretToken holds the machine token solely for redacting CLI stdout/stderr.
@@ -424,13 +426,38 @@ func TraySummaryFromMachine(machine MachineStatus, syncing bool) TraySummary {
 	if machine.MachineName != nil {
 		machineName = *machine.MachineName
 	}
-	return TraySummary{
-		Paired:      machine.Paired,
-		Headline:    Headline(led, machine.AppliedUpdate),
-		HubURL:      hubURL,
-		HubHost:     hubHost,
-		MachineName: machineName,
+	var applied *uint64
+	if machine.AppliedUpdate != nil {
+		v := *machine.AppliedUpdate
+		applied = &v
 	}
+	return TraySummary{
+		Paired:        machine.Paired,
+		Headline:      Headline(led, machine.AppliedUpdate),
+		HubURL:        hubURL,
+		HubHost:       hubHost,
+		MachineName:   machineName,
+		AppliedUpdate: applied,
+	}
+}
+
+func readAppliedUpdateFromState(home string) *uint64 {
+	if strings.TrimSpace(home) == "" {
+		return nil
+	}
+	statePath := filepath.Join(home, ".local", "state", "mixtape-client", "state.json")
+	raw, err := safefs.ReadBoundedRegular(statePath, 4*1024*1024)
+	if err != nil {
+		return nil
+	}
+	var st struct {
+		LastApplied *uint64 `json:"last_applied"`
+	}
+	if uErr := json.Unmarshal(raw, &st); uErr != nil || st.LastApplied == nil {
+		return nil
+	}
+	v := *st.LastApplied
+	return &v
 }
 
 // TraySummary builds a fallback TraySummary from PairingSnapshot.
