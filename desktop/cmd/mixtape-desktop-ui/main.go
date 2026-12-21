@@ -9,89 +9,142 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"net/url"
 	"os"
+	"strings"
 
 	"github.com/n0mahd/mixtape/desktop/internal/ipc"
+	"github.com/n0mahd/mixtape/desktop/internal/localui"
 	"github.com/n0mahd/mixtape/desktop/internal/policy"
 	"github.com/n0mahd/mixtape/desktop/internal/webview"
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	fdNum := flag.Uint("bootstrap-fd", 3, "inherited pipe file descriptor carrying bootstrap JSON")
 	flag.Parse()
 
 	cfg, err := ipc.ReadBootstrapFD(uintptr(*fdNum))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: %v\n", err)
-		os.Exit(2)
+		return 2
 	}
 
 	bridgeNonce, err := ipc.GenerateToken()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: generate bridge nonce: %v\n", err)
-		os.Exit(2)
+		return 2
 	}
 
 	client := ipc.NewClient(cfg)
 	defer client.Close()
 
 	mode := cfg.EffectiveMode()
+
+	var (
+		localSrv         *localui.Server
+		localBridgeNonce string
+		localOrigin      string
+		localBase        string
+		artifactOrigin   string
+		artifactBase     string
+		localInitScript  string
+		reach            *hubReachability
+	)
+
+	if mode == policy.ModeHub && strings.TrimSpace(cfg.Home) != "" {
+		srv, lErr := localui.New(localui.Config{
+			Home:          cfg.Home,
+			InitialOnline: false,
+		})
+		if lErr != nil {
+			fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: start localui failed (falling back to hub): %v\n", lErr)
+		} else {
+			nonce, nErr := ipc.GenerateToken()
+			if nErr != nil {
+				if closeErr := srv.Close(); closeErr != nil {
+					_ = closeErr
+				}
+				fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: generate local bridge nonce: %v\n", nErr)
+				return 2
+			}
+			if subtle.ConstantTimeCompare([]byte(nonce), []byte(bridgeNonce)) == 1 {
+				if closeErr := srv.Close(); closeErr != nil {
+					_ = closeErr
+				}
+				fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: duplicate bridge nonce\n")
+				return 2
+			}
+			regErr := client.RegisterLocalOrigin(ipc.LocalOriginRegistration{
+				LocalOrigin:    srv.LocalOrigin(),
+				LocalBase:      srv.LocalBase(),
+				ArtifactOrigin: srv.ArtifactOrigin(),
+				ArtifactBase:   srv.ArtifactBase(),
+			})
+			if regErr != nil {
+				if closeErr := srv.Close(); closeErr != nil {
+					_ = closeErr
+				}
+				fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: register local origin failed (falling back to hub): %v\n", regErr)
+			} else {
+				localSrv = srv
+				defer func() {
+					if closeErr := localSrv.Close(); closeErr != nil {
+						_ = closeErr
+					}
+				}()
+				localBridgeNonce = nonce
+				localOrigin = srv.LocalOrigin()
+				localBase = srv.LocalBase()
+				artifactOrigin = srv.ArtifactOrigin()
+				artifactBase = srv.ArtifactBase()
+				localInitScript = policy.BuildLocalInitScript(localOrigin, localBase, cfg.HubOrigin, localBridgeNonce)
+				reach = newHubReachability(cfg.HubOrigin, localSrv)
+			}
+		}
+	}
+
 	var initScript string
 	var ua string
 	switch mode {
 	case policy.ModeHub:
-		initScript = policy.BuildInitScript(cfg.HubOrigin, cfg.BackendName, cfg.CredentialBackend, bridgeNonce)
+		initScript = policy.BuildInitScriptWithLocal(cfg.HubOrigin, cfg.BackendName, cfg.CredentialBackend, bridgeNonce, localSrv != nil)
 		ua = policy.UserAgent(cfg.ClientID)
 	case policy.ModeMain, policy.ModePasskeyPrompt:
 		initScript = policy.BuildMainInitScript(cfg.MainOrigin, bridgeNonce)
 		ua = policy.UserAgent("")
 	}
 
+	ctrl := &uiController{
+		mode:        mode,
+		hubOrigin:   cfg.HubOrigin,
+		mainOrigin:  cfg.MainOrigin,
+		localOrigin: localOrigin,
+		localBase:   localBase,
+		localSrv:    localSrv,
+		reach:       reach,
+		navigate:    webview.Navigate,
+		focus:       webview.Focus,
+		reload:      webview.Reload,
+		eval:        webview.Eval,
+		closeWin:    webview.Close,
+	}
+
 	subCtx, subCancel := context.WithCancel(context.Background())
 	defer subCancel()
 
+	if reach != nil {
+		go reach.Start(subCtx)
+	}
+
 	go func() {
-		if subErr := client.Subscribe(subCtx, func(ev ipc.ControlEvent) {
-			switch ev.Kind {
-			case ipc.EventNavigate:
-				if ev.URL == "" {
-					return
-				}
-				u, parseErr := url.Parse(ev.URL)
-				if parseErr != nil {
-					return
-				}
-				allowed := cfg.HubOrigin
-				if mode != policy.ModeHub {
-					allowed = cfg.MainOrigin
-				}
-				if policy.OnHub(u, allowed) {
-					webview.Navigate(ev.URL)
-				}
-			case ipc.EventFocus:
-				webview.Focus()
-			case ipc.EventReload:
-				webview.Reload()
-			case ipc.EventEvalUpdate:
-				if mode == policy.ModeHub && len(ev.Payload) > 0 {
-					if js := policy.BuildHubUpdateStatusPushScript(cfg.HubOrigin, ev.Payload); js != "" {
-						webview.Eval(js)
-					}
-				}
-			case ipc.EventMainEvent:
-				if mode == policy.ModeMain && ev.Event != "" {
-					if js := policy.BuildMainEventPushScript(cfg.MainOrigin, ev.Event, ev.Payload); js != "" {
-						webview.Eval(js)
-					}
-				}
-			case ipc.EventClose:
-				webview.Close()
-			}
-		}); subErr != nil {
+		if subErr := client.Subscribe(subCtx, ctrl.handleControlEvent); subErr != nil {
 			_ = subErr
 		}
 	}()
@@ -117,25 +170,36 @@ func main() {
 		minHeight = policy.MinWindowHeight
 	}
 
+	initialURL := chooseInitialURL(cfg, localOrigin, localBase)
+
 	err = webview.Run(webview.Config{
-		Title:           title,
-		WindowMode:      mode,
-		HubOrigin:       cfg.HubOrigin,
-		MainOrigin:      cfg.MainOrigin,
-		InitialURL:      cfg.InitialURL,
-		UserAgent:       ua,
-		InitScript:      initScript,
-		BridgeNonce:     bridgeNonce,
-		Width:           width,
-		Height:          height,
-		MinWidth:        minWidth,
-		MinHeight:       minHeight,
-		NonResizable:    cfg.NonResizable,
-		AlwaysOnTop:     cfg.AlwaysOnTop,
-		DarkMode:        cfg.DarkMode,
-		AutoCloseTestMS: cfg.AutoCloseTestMS,
-		CookieDir:       cfg.CookieDir,
+		Title:            title,
+		WindowMode:       mode,
+		HubOrigin:        cfg.HubOrigin,
+		MainOrigin:       cfg.MainOrigin,
+		LocalOrigin:      localOrigin,
+		LocalBase:        localBase,
+		ArtifactOrigin:   artifactOrigin,
+		ArtifactBase:     artifactBase,
+		InitialURL:       initialURL,
+		UserAgent:        ua,
+		InitScript:       initScript,
+		LocalInitScript:  localInitScript,
+		BridgeNonce:      bridgeNonce,
+		LocalBridgeNonce: localBridgeNonce,
+		Width:            width,
+		Height:           height,
+		MinWidth:         minWidth,
+		MinHeight:        minHeight,
+		NonResizable:     cfg.NonResizable,
+		AlwaysOnTop:      cfg.AlwaysOnTop,
+		DarkMode:         cfg.DarkMode,
+		AutoCloseTestMS:  cfg.AutoCloseTestMS,
+		CookieDir:        cfg.CookieDir,
 		OnIPC: func(method, nativeURL string, params json.RawMessage) (any, error) {
+			if res, handled, hErr := ctrl.handleLocalIPC(method, params); handled {
+				return res, hErr
+			}
 			resp, callErr := client.Call(method, nativeURL, params)
 			if callErr != nil {
 				return nil, callErr
@@ -151,7 +215,7 @@ func main() {
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
-	os.Exit(0)
+	return 0
 }

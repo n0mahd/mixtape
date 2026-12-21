@@ -299,6 +299,9 @@ type Daemon struct {
 	trayMu      sync.Mutex
 	trayHandle  tray.Handle
 	lastTrayKey string
+	appliedSeen bool
+	hasApplied  bool
+	lastApplied uint64
 
 	uiSrvMu      sync.Mutex
 	mainUIServer *ui.Server
@@ -451,11 +454,22 @@ func (d *Daemon) invalidateStatusCache() {
 
 func (d *Daemon) traySummary(syncing bool) TraySummary {
 	if bin := d.mxtpBin(); bin != "" && d.cfg.HubOriginOverride == "" {
-		if machine, ok := QueryMxtp(bin); ok {
+		timeout := d.statusTimeout
+		if timeout <= 0 {
+			timeout = statusQueryTimeout
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		machine, ok := d.queryMxtpFn(ctx, bin)
+		cancel()
+		if ok {
 			return TraySummaryFromMachine(machine, syncing)
 		}
 	}
-	return d.pairingSnapshot().TraySummary(syncing)
+	summary := d.pairingSnapshot().TraySummary(syncing)
+	if summary.AppliedUpdate == nil && d.cfg.Home != "" {
+		summary.AppliedUpdate = readAppliedUpdateFromState(d.cfg.Home)
+	}
+	return summary
 }
 
 // Status computes the full Status JSON response (never contains any token).
@@ -563,7 +577,8 @@ func (d *Daemon) runMxtp(args []string, limit time.Duration) RunOutput {
 	return out
 }
 
-// RefreshTray updates the 9-item system tray menu state when anything changed.
+// RefreshTray updates the 9-item system tray menu state when anything changed,
+// and emits ipc.EventLocalSynced whenever applied_update changes.
 func (d *Daemon) RefreshTray() {
 	syncing := d.syncing.Load()
 	summary := d.traySummary(syncing)
@@ -572,6 +587,10 @@ func (d *Daemon) RefreshTray() {
 		hubOrigin = d.localHubURL()
 	}
 	d.resetHubIfUnpaired(summary.HubURL)
+
+	if d.observeAppliedUpdate(summary.AppliedUpdate) {
+		d.emitLocalSynced()
+	}
 
 	upd := d.updater.Status()
 	menuState := ComputeTrayMenuState(summary, hubOrigin != "", syncing, upd)
@@ -590,6 +609,38 @@ func (d *Daemon) RefreshTray() {
 	d.trayMu.Unlock()
 
 	h.Update(menuState)
+}
+
+func (d *Daemon) observeAppliedUpdate(cur *uint64) bool {
+	hasCur := cur != nil
+	var curVal uint64
+	if hasCur {
+		curVal = *cur
+	}
+	d.trayMu.Lock()
+	defer d.trayMu.Unlock()
+	if !d.appliedSeen {
+		d.appliedSeen = true
+		d.hasApplied = hasCur
+		d.lastApplied = curVal
+		return false
+	}
+	if d.hasApplied == hasCur && (!hasCur || d.lastApplied == curVal) {
+		return false
+	}
+	d.hasApplied = hasCur
+	d.lastApplied = curVal
+	return true
+}
+
+func (d *Daemon) emitLocalSynced() {
+	d.childMu.Lock()
+	srv := d.activeIPC
+	mode := d.activeMode
+	d.childMu.Unlock()
+	if srv != nil && mode == policy.ModeHub {
+		srv.SendEvent(ipc.ControlEvent{Kind: ipc.EventLocalSynced})
+	}
 }
 
 func (d *Daemon) notifyChanged() {
@@ -894,6 +945,7 @@ func (d *Daemon) RunSync() RunOutput {
 	out := d.runMxtp([]string{"run", "--summary"}, runLimit)
 	d.syncing.Store(false)
 	d.notifyChanged()
+	d.emitLocalSynced()
 	d.emitMainEvent("sync-finished", out)
 	return out
 }
@@ -930,7 +982,7 @@ func (d *Daemon) ShowMain(section string) {
 	}
 
 	d.StopUI()
-	d.launchChild(policy.ModeMain, "", mainOrigin, initialURL, "")
+	d.launchChild(policy.ModeMain, "", mainOrigin, initialURL, "", "", "")
 }
 
 func (d *Daemon) focusExistingHub(origin, clientID string) bool {
@@ -998,12 +1050,47 @@ func (d *Daemon) showHubPath(origin, clientID, relPath, section string) {
 	srv := d.activeIPC
 	d.childMu.Unlock()
 
-	if sameHub && srv.SendEvent(ipc.ControlEvent{Kind: ipc.EventNavigate, URL: targetURL}) {
-		return
+	if sameHub {
+		if srv.SendEvent(ipc.ControlEvent{Kind: ipc.EventNavigate, URL: targetURL}) {
+			return
+		}
+		// If the child just launched and is still attaching its Subscribe socket,
+		// wait briefly before falling back to teardown so single-window routing holds.
+		waitUntil := time.Now().Add(400 * time.Millisecond)
+		for time.Now().Before(waitUntil) {
+			time.Sleep(15 * time.Millisecond)
+			d.childMu.Lock()
+			stillSame := d.activeIPC == srv && d.activeCmd != nil
+			d.childMu.Unlock()
+			if !stillSame {
+				break
+			}
+			if srv.SendEvent(ipc.ControlEvent{Kind: ipc.EventNavigate, URL: targetURL}) {
+				return
+			}
+		}
+	}
+
+	var homeForChild, initialLocalPath string
+	if d.pairingSnapshot().Paired() {
+		homeForChild = d.cfg.Home
+		relTarget := u.EscapedPath()
+		if relTarget == "" {
+			relTarget = "/"
+		}
+		if u.RawQuery != "" {
+			relTarget += "?" + u.RawQuery
+		}
+		if u.Fragment != "" {
+			relTarget += "#" + u.Fragment
+		}
+		if policy.IsLocalFirstPath(relTarget) {
+			initialLocalPath = relTarget
+		}
 	}
 
 	d.StopUI()
-	d.launchChild(policy.ModeHub, origin, "", targetURL, clientID)
+	d.launchChild(policy.ModeHub, origin, "", targetURL, clientID, homeForChild, initialLocalPath)
 }
 
 func isValidFragment(frag string) bool {
@@ -1017,7 +1104,7 @@ func isValidFragment(frag string) bool {
 	return true
 }
 
-func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, initialURL, clientID string) {
+func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, initialURL, clientID, home, initialLocalPath string) {
 	if d.shuttingDown.Load() {
 		return
 	}
@@ -1065,6 +1152,8 @@ func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, init
 		HubOrigin:         hubOrigin,
 		MainOrigin:        mainOrigin,
 		InitialURL:        initialURL,
+		InitialLocalPath:  initialLocalPath,
+		Home:              home,
 		ClientID:          clientID,
 		BackendName:       backendName,
 		CredentialBackend: credBackend,
@@ -2046,6 +2135,7 @@ func (d *Daemon) healLocalHubReadyToPair(info LocalHubInfo, targetPath, section 
 			RunBestEffortInitialSync(bin)
 			d.syncing.Store(false)
 			d.notifyChanged()
+			d.emitLocalSynced()
 		}(pairedMxtp)
 	}
 }

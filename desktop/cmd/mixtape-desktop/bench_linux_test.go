@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/n0mahd/mixtape/desktop/internal/control"
-	"github.com/n0mahd/mixtape/desktop/internal/policy"
 )
 
 type procMem struct {
@@ -214,18 +213,21 @@ func TestRealWebKitOpenCloseCycles(t *testing.T) {
 				}
 			}
 			w.WriteHeader(http.StatusNoContent)
-		case policy.ThisMachinePath:
+		case "/settings":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			if _, wErr := w.Write([]byte(`<!doctype html><html><body><h1>This machine</h1><script>
+			if _, wErr := w.Write([]byte(`<!doctype html><html><body><h1>Settings</h1><script>
 (async function () {
   var rep = { path: location.pathname, ua: navigator.userAgent, hasBridge: !!window.__MIXTAPE_DESKTOP__ };
   try {
-    rep.status = await window.__MIXTAPE_DESKTOP__.getStatus();
     rep.update = await window.__MIXTAPE_DESKTOP__.getUpdateStatus();
+    rep.status = { hasOpenLocal: typeof window.__MIXTAPE_DESKTOP__.openLocal === "function" };
   } catch (e) {
     rep.error = String(e && e.message ? e.message : e);
   }
-  fetch("/_bench/report", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(rep) });
+  await fetch("/_bench/report", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(rep) });
+  if (window.__MIXTAPE_DESKTOP__ && typeof window.__MIXTAPE_DESKTOP__.openLocal === "function") {
+    window.__MIXTAPE_DESKTOP__.openLocal("/_desktop/this-machine").catch(function () {});
+  }
 })();
 </script></body></html>`)); wErr != nil {
 				_ = wErr
@@ -348,7 +350,7 @@ func TestRealWebKitOpenCloseCycles(t *testing.T) {
 	}
 	waitZeroDescendants(t, daemonCmd.Process.Pid, 5*time.Second)
 
-	// Step B: Run 10 consecutive open -> load -> IPC verify -> close cycles!
+	// Step B: Run 10 consecutive open -> load -> Hub+Local IPC & openLocal -> close cycles!
 	const cycles = 10
 	var (
 		latenciesMS       []int64
@@ -360,7 +362,7 @@ func TestRealWebKitOpenCloseCycles(t *testing.T) {
 
 	for i := 1; i <= cycles; i++ {
 		t0 := time.Now()
-		if !control.TryActivate(sockPath, control.Command{Kind: control.KindOpen, Path: policy.ThisMachinePath}) {
+		if !control.TryActivate(sockPath, control.Command{Kind: control.KindOpen, Path: "/settings"}) {
 			t.Fatalf("cycle %d: TryActivate failed", i)
 		}
 
@@ -379,13 +381,12 @@ func TestRealWebKitOpenCloseCycles(t *testing.T) {
 		if !strings.Contains(rep.UA, "MixtapeDesktop/2 MixtapeClient/a1b2c3d4e5f60708") {
 			t.Fatalf("cycle %d: unexpected User-Agent: %q", i, rep.UA)
 		}
-		gotPID, ok := rep.Status["daemonPid"].(float64)
-		if !ok || int(gotPID) != daemonCmd.Process.Pid {
-			t.Fatalf("cycle %d: IPC daemonPid=%v want %d", i, rep.Status["daemonPid"], daemonCmd.Process.Pid)
-		}
 		if rep.Update["state"] != "idle" && rep.Update["state"] != "up_to_date" && rep.Update["state"] != "unsupported" {
 			t.Fatalf("cycle %d: unexpected update status: %+v", i, rep.Update)
 		}
+
+		// Allow openLocal("/_desktop/this-machine") transition to settle inside the same window.
+		time.Sleep(120 * time.Millisecond)
 
 		// Measure resident daemon + total UI subtree (mixtape-desktop-ui + WebKit* procs) while open!
 		dOpen, dOpenErr := readProcMem(daemonCmd.Process.Pid)
@@ -411,6 +412,31 @@ func TestRealWebKitOpenCloseCycles(t *testing.T) {
 		}
 		openWindowRSSKiB = append(openWindowRSSKiB, uiRSS)
 		openWindowPSSKiB = append(openWindowPSSKiB, uiPSS)
+
+		// Verify single-window switching back to Hub (/settings) keeps the EXACT same mixtape-desktop-ui PID!
+		if i == 1 {
+			if !control.TryActivate(sockPath, control.Command{Kind: control.KindOpen, Path: "/settings"}) {
+				t.Fatalf("cycle 1: TryActivate(/settings) switch failed")
+			}
+			select {
+			case rep2 := <-reportCh:
+				if rep2.Error != "" {
+					t.Fatalf("cycle 1 switch: JS IPC error: %s", rep2.Error)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("cycle 1 switch: timed out waiting for second /settings report")
+			}
+			var switchedDirectPID int
+			for _, p := range descendantsOf(daemonCmd.Process.Pid) {
+				if p.PPID == daemonCmd.Process.Pid {
+					switchedDirectPID = p.PID
+				}
+			}
+			if switchedDirectPID != uiDirectPID {
+				t.Fatalf("single-window Local<->Hub switch respawned UI child: before=%d after=%d", uiDirectPID, switchedDirectPID)
+			}
+			t.Logf("SINGLE-WINDOW Local<->Hub switch verified: exact same mixtape-desktop-ui PID=%d", uiDirectPID)
+		}
 
 		// Cleanly close the UI window (SIGTERM -> GTK gtk_widget_destroy -> gtk_main_quit -> os.Exit(0)).
 		if uiDirectPID == 0 {
