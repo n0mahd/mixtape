@@ -13,7 +13,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect, withContext, watchConsole } from "../lib/owner.mjs";
-import { devices } from "@playwright/test";
+import { devices, webkit } from "@playwright/test";
 import { noSideScroll } from "../lib/day.mjs";
 import { gotoPage, pairCode } from "../lib/distribute.mjs";
 import { machine } from "../lib/world.mjs";
@@ -973,5 +973,119 @@ test("PJAX navigation away from /board neutralizes detached board.js listeners a
     expect(strayRequests, "detached board.js must not fetch or submit after PJAX navigation").toEqual([]);
   } finally {
     owner.off("request", onRequest);
+  }
+});
+
+test("Board reply textareas never mutate inline style attributes (zero style-src CSP violations)", async ({ owner, world }) => {
+  const studio = await pairMachine(owner, world, "studio-csp");
+  const now = Math.floor(Date.now() / 1000);
+  const report = {
+    schema_version: 1,
+    machine_id: "studio-csp",
+    machine_name: "studio-csp",
+    collected_at: now,
+    remote_actions_enabled: true,
+    projects: [{ project_id: "p-csp", title: "csp-app", repo_name: "csp-app", has_board_md: true }],
+    threads: [],
+    waiting_on_you: [
+      {
+        id: "need-csp-1",
+        machine_id: "studio-csp",
+        machine_name: "studio-csp",
+        project_title: "csp-app",
+        thread_id: "thread-csp-1",
+        headline: "Confirm zero inline styles?",
+        context_snippet: "Checking strict style-src 'self' compliance.",
+        kind: "assistant_question",
+        choices: [],
+        can_reply_via_cli: true,
+        previews: [],
+        updated_at: "1m ago",
+        source_priority: 10,
+      },
+    ],
+    workstreams: [],
+    recent_done: [],
+  };
+  const r = await owner.request.post("/api/board/report", {
+    headers: { Authorization: `Bearer ${studio.token}` },
+    data: report,
+  });
+  expect(r.status()).toBe(200);
+
+  await owner.goto("/board?project=csp-app");
+  const ta = owner.locator('article[data-need-card][data-need-id="need-csp-1"] textarea.board-reply-input');
+  await expect(ta).toBeVisible();
+  await ta.fill("Line 1\nLine 2\nLine 3\nLine 4");
+
+  const inlineStyleCount = await owner.evaluate(() => {
+    return document.querySelectorAll("#board-root [style]").length;
+  });
+  expect(inlineStyleCount, "zero inline style attributes permitted under style-src 'self'").toBe(0);
+
+  // Also verify 0 CSP console errors on /board under real Playwright WebKit when available locally.
+  let wkExec = null;
+  if (fs.existsSync(webkit.executablePath())) {
+    wkExec = webkit.executablePath();
+  } else {
+    const cacheDir = path.join(process.env.HOME || "", ".cache", "ms-playwright");
+    if (fs.existsSync(cacheDir)) {
+      const match = fs.readdirSync(cacheDir).filter((d) => d.startsWith("webkit-")).sort().pop();
+      if (match) {
+        const bin = path.join(cacheDir, match, "pw_run.sh");
+        if (fs.existsSync(bin)) wkExec = bin;
+      }
+    }
+  }
+  if (wkExec) {
+    const wkBrowser = await webkit.launch({ executablePath: wkExec });
+    try {
+      const ctx = await wkBrowser.newContext({
+        baseURL: new URL(owner.url()).origin,
+        storageState: await owner.context().storageState(),
+      });
+      const wkPage = await ctx.newPage();
+      await wkPage.addInitScript(() => {
+        window.__boardSPV = [];
+        document.addEventListener("securitypolicyviolation", (e) => {
+          window.__boardSPV.push({
+            dir: e.violatedDirective,
+            eff: e.effectiveDirective,
+            src: e.sourceFile,
+            line: e.lineNumber,
+          });
+        });
+      });
+      const cspErrors = [];
+      wkPage.on("console", (msg) => {
+        const txt = msg.text();
+        // WebKitGTK's own shadow-DOM UA stylesheet for native <select> logs
+        // "Refused to apply a stylesheet..." without firing securitypolicyviolation;
+        // every real page/script style-src violation fires securitypolicyviolation
+        // and/or "Refused to apply a style".
+        if (/^Refused to apply a stylesheet because its hash/.test(txt)) return;
+        if (msg.type() === "error" || /Content Security Policy|style-src/i.test(txt)) {
+          const loc = msg.location();
+          cspErrors.push(`${txt} @ ${loc?.url || ""}:${loc?.lineNumber || 0}:${loc?.columnNumber || 0}`);
+        }
+      });
+      wkPage.on("pageerror", (err) => cspErrors.push(String(err)));
+      await wkPage.goto("/board?project=csp-app");
+      const wkTa = wkPage.locator('article[data-need-card][data-need-id="need-csp-1"] textarea.board-reply-input');
+      await expect(wkTa).toBeVisible();
+      const spvBeforeFill = await wkPage.evaluate(() => (window.__boardSPV || []).length);
+      await wkTa.fill("WebKit line 1\nWebKit line 2\nWebKit line 3");
+      await wkPage.waitForTimeout(200);
+      const spvAfter = await wkPage.evaluate(() => window.__boardSPV || []);
+      // Zero script-triggered CSP violations during load or interaction, and zero new violations while typing.
+      expect(spvAfter.filter((e) => e.src !== ""), "WebKit /board must emit 0 script-sourced CSP violations").toEqual([]);
+      expect(spvAfter.length, "typing in WebKit /board reply textarea must emit 0 CSP violations").toBe(spvBeforeFill);
+      expect(cspErrors, "WebKit /board must have 0 CSP/console errors").toEqual([]);
+      const wkInlineStyles = await wkPage.evaluate(() => document.querySelectorAll("#board-root [style]").length);
+      expect(wkInlineStyles, "WebKit /board must have 0 inline style attributes").toBe(0);
+      await ctx.close();
+    } finally {
+      await wkBrowser.close();
+    }
   }
 });

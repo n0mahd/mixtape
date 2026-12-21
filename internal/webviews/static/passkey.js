@@ -723,6 +723,7 @@
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initPage);
   else initPage();
+  document.addEventListener("mixtape:pjax", initPage);
 
   document.addEventListener("click", function (event) {
     var button = event.target.closest("[data-passkey] [data-action]");

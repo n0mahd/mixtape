@@ -119,12 +119,16 @@ func buildMCPGrid(
 }
 
 func (s *Server) handleMCPPage(w http.ResponseWriter, r *http.Request) {
+	s.serveCachedPage(w, r, "/mcp", "", s.handleMCPPageInner)
+}
+
+func (s *Server) handleMCPPageInner(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.state.Snapshot()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
-	page := s.buildPage(r.Header, "/mcp", "MCP", snap, "global", false)
+	page := s.buildPageForRequest(r, "/mcp", "MCP", snap, "global", false)
 	totalServers := len(snap.Catalog.MCPServers) + len(snap.Catalog.MCPGateway)
 	page.Totals = webviews.Plural(totalServers, "server", "servers")
 
@@ -402,7 +406,11 @@ func (s *Server) handleMCPPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.renderPage(w, "mcp.html", webviews.MCPPage{
+	if keyFlash != "" {
+		markHTMLNoCache(r.Context())
+	}
+
+	s.renderPageForRequest(w, r, "mcp.html", page, webviews.MCPPage{
 		Page: page,
 		V: webviews.MCPView{
 			Base:             mcpBase,

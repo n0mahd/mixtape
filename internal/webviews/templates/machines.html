@@ -1,5 +1,3 @@
-{{define "scripts"}}{{if and .Page.SignedIn .T3Tip}}<script src="{{assetURL "home-tip.js"}}" defer></script>
-{{end}}{{end}}
 {{define "content"}}
 <div class="sections">
   {{if and (not .Page.SignedIn) .Page.CanSignIn}}

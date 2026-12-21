@@ -321,3 +321,184 @@ test("zero-JS progressive enhancement still navigates across sections", async ({
     },
   );
 });
+
+test("single-request navigation on /, /machines, /board, /artifacts and no-op active /board self-click", async ({ owner }) => {
+  const counts = { "/": 0, "/machines": 0, "/board": 0, "/artifacts": 0 };
+  let counting = false;
+  owner.on("request", (req) => {
+    if (!counting || req.method() !== "GET") return;
+    const pathname = new URL(req.url()).pathname;
+    if (pathname in counts) counts[pathname]++;
+  });
+
+  await owner.goto("/skills");
+  await owner.evaluate(() => { window.__pjaxAlive = "yes"; });
+  // Start counting right after initial load, before idle warm-up finishes or on clean click.
+  await owner.evaluate(() => {
+    document.dispatchEvent(new CustomEvent("mixtape:ui-event", { detail: { gen: 888888, resumed: false } }));
+  });
+  counting = true;
+
+  // 1. / via rail brand link: PJAX swap in exactly 1 GET (no home-tip.js double-fetch).
+  await openNavIfMobile(owner);
+  await owner.locator('#nav-rail a[href="/"]').first().click();
+  await expect(owner).toHaveURL(/\/$/);
+  expect(await owner.evaluate(() => window.__pjaxAlive), "expected PJAX swap on /").toBe("yes");
+  expect(counts["/"], "expected 1 GET for /").toBe(1);
+
+  // 2. /machines: PJAX swap in exactly 1 GET (no home-tip.js double-fetch).
+  await clickRailLink(owner, "/machines");
+  await expect(owner).toHaveURL(/\/machines$/);
+  await expect(owner.locator("#main h1")).toHaveText(/Machines/i);
+  expect(await owner.evaluate(() => window.__pjaxAlive), "expected PJAX swap on /machines").toBe("yes");
+  expect(counts["/machines"], "expected 1 GET for /machines").toBe(1);
+
+  // 3. /board: direct full navigation in exactly 1 GET (skipped before PJAX fetch).
+  await clickRailLink(owner, "/board");
+  await expect(owner).toHaveURL(/\/board$/);
+  expect(await owner.evaluate(() => window.__pjaxAlive), "/board should do full nav").toBeUndefined();
+  expect(counts["/board"], "expected 1 GET for /board (no PJAX double-fetch)").toBe(1);
+
+  // 4. Active self-click on /board is a no-op (0 extra requests, no reload).
+  await owner.evaluate(() => { window.__boardSelfAlive = "yes"; });
+  await clickRailLink(owner, "/board");
+  await owner.waitForTimeout(200);
+  expect(await owner.evaluate(() => window.__boardSelfAlive), "active /board self-click must not reload").toBe("yes");
+  expect(counts["/board"], "active /board self-click must issue 0 extra requests").toBe(1);
+
+  // 5. /artifacts: direct full navigation in exactly 1 GET (skipped before PJAX fetch).
+  const artLink = owner.locator('#nav-rail a[href="/artifacts"]').first();
+  if (await artLink.count() > 0) {
+    await clickRailLink(owner, "/artifacts");
+  } else {
+    await owner.evaluate(() => {
+      const a = document.createElement("a");
+      a.id = "pjax-artifacts-link";
+      a.href = "/artifacts";
+      a.textContent = "Artifacts";
+      document.getElementById("main").appendChild(a);
+    });
+    await owner.locator("#pjax-artifacts-link").click();
+  }
+  await expect(owner).toHaveURL(/\/artifacts$/);
+  expect(await owner.evaluate(() => window.__boardSelfAlive), "/artifacts should do full nav").toBeUndefined();
+  expect(counts["/artifacts"], "expected 1 GET for /artifacts (no PJAX double-fetch)").toBe(1);
+});
+
+test("initial SSE same-gen frame preserves prefetch cache; topic=board evicts only / and /board", async ({ owner }, info) => {
+  test.skip(info.project.name === "phone", "hover prefetch is desktop pointer-only");
+
+  const gets = { "/memory": 0, "/hooks": 0, "/skills": 0, "/": 0 };
+  const uiEvents = [];
+  owner.on("request", (req) => {
+    if (req.method() !== "GET") return;
+    const p = new URL(req.url()).pathname;
+    if (p === "/ui/events") uiEvents.push(p);
+    if (p in gets) gets[p]++;
+  });
+
+  await owner.goto("/instructions");
+  await owner.evaluate(() => { window.__pjaxAlive = "yes"; });
+
+  // Warm /memory and /skills via hover BEFORE the 1s deferred /ui/events SSE connects.
+  await owner.locator('#nav-rail a[href="/memory"]').first().hover();
+  await expect.poll(() => gets["/memory"], { timeout: 3000 }).toBe(1);
+  await owner.locator('#nav-rail a[href="/skills"]').first().hover();
+  await expect.poll(() => gets["/skills"], { timeout: 3000 }).toBe(1);
+  await owner.locator('#nav-rail a[href="/"]').first().hover();
+  await expect.poll(() => gets["/"], { timeout: 3000 }).toBe(1);
+
+  // Wait for initial SSE connection and initial state frame (unchanged gen).
+  await expect.poll(() => uiEvents.length, { timeout: 5000 }).toBe(1);
+  await owner.waitForTimeout(250);
+
+  // Initial same-gen SSE frame must NOT have wiped /memory.
+  await clickRailLink(owner, "/memory");
+  await expect(owner).toHaveURL(/\/memory$/);
+  expect(await owner.evaluate(() => window.__pjaxAlive)).toBe("yes");
+  expect(gets["/memory"], "initial SSE same-gen frame must not wipe /memory cache").toBe(1);
+
+  // A topic="board" SSE event must NOT evict /skills, but MUST evict /.
+  await owner.evaluate(() => {
+    const cur = parseInt(document.body.getAttribute("data-ui-gen") || "0", 10) || 0;
+    document.dispatchEvent(new CustomEvent("mixtape:ui-event", {
+      detail: { gen: cur + 1, topic: "board", resumed: false },
+    }));
+  });
+
+  await clickRailLink(owner, "/skills");
+  await expect(owner).toHaveURL(/\/skills$/);
+  expect(await owner.evaluate(() => window.__pjaxAlive)).toBe("yes");
+  expect(gets["/skills"], "topic=board SSE event must leave /skills warm").toBe(1);
+
+  await owner.locator('#nav-rail a[href="/"]').first().click();
+  await expect(owner).toHaveURL(/\/$/);
+  expect(await owner.evaluate(() => window.__pjaxAlive)).toBe("yes");
+  expect(gets["/"], "topic=board SSE event must evict /").toBeGreaterThanOrEqual(2);
+});
+
+test("idle rail warm-up makes subsequent rail click a 0-network-wait PJAX swap", async ({ owner }) => {
+  const hooksGets = [];
+  owner.on("request", (req) => {
+    if (req.method() === "GET" && new URL(req.url()).pathname === "/hooks") {
+      hooksGets.push(req.url());
+    }
+  });
+
+  await owner.goto("/skills");
+  await owner.evaluate(() => { window.__pjaxAlive = "yes"; });
+
+  // Without hovering /hooks, quiet idle warm-up should warm /hooks in memory.
+  await expect.poll(() => hooksGets.length, { timeout: 6000 }).toBe(1);
+  // Wait briefly for the warmed response to finish and idle pre-parse.
+  await owner.waitForTimeout(200);
+
+  const countBeforeClick = hooksGets.length;
+  await clickRailLink(owner, "/hooks");
+  await expect(owner).toHaveURL(/\/hooks$/);
+  await expect(owner.locator("#main h1")).toHaveText(/Hooks/i);
+  expect(await owner.evaluate(() => window.__pjaxAlive)).toBe("yes");
+  expect(hooksGets.length, "clicking idle-warmed /hooks should issue 0 extra GETs").toBe(countBeforeClick);
+});
+
+test("Desktop /settings navigates via PJAX and re-hydrates native passkey row without reload", async ({ owner, browser }, testInfo) => {
+  await withContext(
+    browser,
+    {
+      ...testInfo.project.use,
+      baseURL: new URL(owner.url()).origin,
+      storageState: await owner.context().storageState(),
+      userAgent: `${testInfo.project.use.userAgent || "Mozilla/5.0"} MixtapeDesktop/2`,
+    },
+    async ({ page }) => {
+      await page.addInitScript(() => {
+        window.__MIXTAPE_NATIVE_PASSKEY__ = {
+          available: true,
+          backend: "secure-enclave",
+          status: async () => ({
+            available: true,
+            hasCredential: true,
+            backend: "secure-enclave",
+            credentialBackend: "secure-enclave",
+          }),
+        };
+      });
+      await page.goto("/skills");
+      await page.evaluate(() => { window.__pjaxAlive = "yes"; });
+
+      await clickRailLink(page, "/settings");
+      await expect(page).toHaveURL(/\/settings$/);
+      await expect(page.locator("#main h1")).toHaveText(/Settings/i);
+      expect(await page.evaluate(() => window.__pjaxAlive), "Desktop /settings must PJAX-swap without full reload").toBe("yes");
+      await expect(page.locator('#passkeys [data-desktop-passkey="ready"]')).toHaveCount(1);
+
+      // Visiting /skills and back to /settings must remain idempotent (still exactly 1 row).
+      await clickRailLink(page, "/skills");
+      await expect(page).toHaveURL(/\/skills$/);
+      await clickRailLink(page, "/settings");
+      await expect(page).toHaveURL(/\/settings$/);
+      await expect(page.locator('#passkeys [data-desktop-passkey="ready"]')).toHaveCount(1);
+      expect(await page.evaluate(() => window.__pjaxAlive)).toBe("yes");
+    },
+  );
+});

@@ -155,44 +155,30 @@ func (s *Server) desktopBoardMachineID(h http.Header) string {
 	return ""
 }
 
+func (s *Server) renderBoardMarkdownCached(text string) template.HTML {
+	if s.boardMarkdown != nil {
+		return s.boardMarkdown.renderText(text)
+	}
+	return webviews.RenderBoardMarkdown(text)
+}
+
 func (s *Server) hydrateBoardContext(machineID string, ctxRef *board.ThreadContextRef, fallbackText string) (template.HTML, []webviews.BoardThreadTurn, int, bool) {
 	if s.state.Board != nil && ctxRef != nil && board.IsValidSHA256Hex(ctxRef.SHA256) {
+		if s.boardMarkdown != nil {
+			if cached, ok := s.boardMarkdown.getContext(machineID, ctxRef.SHA256); ok {
+				return renderCachedBoardContext(cached)
+			}
+		}
 		ctx, err := s.state.Board.ReadContext(machineID, ctxRef.SHA256)
 		if err == nil && ctx != nil && len(ctx.Messages) > 0 {
-			latestIdx := len(ctx.Messages) - 1
-			for i := len(ctx.Messages) - 1; i >= 0; i-- {
-				if ctx.Messages[i].Role == "assistant" {
-					latestIdx = i
-					break
-				}
+			cached := buildCachedBoardContext(ctx)
+			if s.boardMarkdown != nil {
+				s.boardMarkdown.putContext(machineID, ctxRef.SHA256, cached)
 			}
-			latestHTML := webviews.RenderBoardMarkdown(ctx.Messages[latestIdx].Text)
-			var earlier []webviews.BoardThreadTurn
-			for i, msg := range ctx.Messages {
-				if i == latestIdx {
-					continue
-				}
-				roleLabel := "Agent"
-				roleClass := "agent"
-				if msg.Role == "user" {
-					roleLabel = "You"
-					roleClass = "user"
-				}
-				earlier = append(earlier, webviews.BoardThreadTurn{
-					RoleLabel: roleLabel,
-					RoleClass: roleClass,
-					TimeLabel: formatBoardTimestamp(msg.CreatedAt),
-					BodyHTML:  webviews.RenderBoardMarkdown(msg.Text),
-				})
-			}
-			totalTurns := ctx.TotalTurns
-			if totalTurns < len(ctx.Messages) {
-				totalTurns = len(ctx.Messages)
-			}
-			return latestHTML, earlier, totalTurns, ctx.Truncated
+			return renderCachedBoardContext(cached)
 		}
 	}
-	return webviews.RenderBoardMarkdown(fallbackText), nil, 0, false
+	return s.renderBoardMarkdownCached(fallbackText), nil, 0, false
 }
 
 func (s *Server) buildBoardPreviews(machineID string, refs []board.PreviewRef) []webviews.BoardPreviewCard {
@@ -272,12 +258,17 @@ func boardFirstPR(prs []board.PR) (prURL string, prNum *int) {
 // ---------------------------------------------------------------- Live Work Board
 
 func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
+	markFramesSelf(w)
+	s.serveCachedPage(w, r, "/board", "", s.handleBoardPageInner)
+}
+
+func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 	frame, err := s.state.Frame()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
-	page := s.buildFramePage(r.Header, "/board", "Work Board", frame)
+	page := s.buildFramePageForRequest(r, "/board", "Work Board", frame)
 
 	activeTab := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("tab")))
 	if activeTab != "running" && activeTab != "done" {
@@ -434,7 +425,7 @@ func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if latestHTML == "" && notes != "" {
-					latestHTML = webviews.RenderBoardMarkdown(notes)
+					latestHTML = s.renderBoardMarkdownCached(notes)
 				}
 
 				row := webviews.BoardWorkstreamRow{
@@ -764,7 +755,7 @@ func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 		page.Totals = fmt.Sprintf("%s · %d live", webviews.Plural(len(machineRows), "machine", "machines"), liveMachines)
 	}
 	markFramesSelf(w)
-	s.renderPage(w, "board.html", webviews.BoardPage{
+	s.renderPageForRequest(w, r, "board.html", page, webviews.BoardPage{
 		Page:            page,
 		ActiveTab:       activeTab,
 		ProjectOptions:  projOptions,
@@ -849,14 +840,18 @@ func (s *Server) handleBoardAction(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------- Cookies
 
 func (s *Server) handleCookiesPage(w http.ResponseWriter, r *http.Request) {
+	s.serveCachedPage(w, r, "/cookies", "", s.handleCookiesPageInner)
+}
+
+func (s *Server) handleCookiesPageInner(w http.ResponseWriter, r *http.Request) {
 	frame, err := s.state.Frame()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
-	page := s.buildFramePage(r.Header, "/cookies", "Cookies", frame)
+	page := s.buildFramePageForRequest(r, "/cookies", "Cookies", frame)
 	if s.state.Writer == nil || !s.state.Writer.Settings().Cookies || s.state.Cookies == nil {
-		s.renderPage(w, "cookies_off.html", webviews.CookiesOffPage{Page: page})
+		s.renderPageForRequest(w, r, "cookies_off.html", page, webviews.CookiesOffPage{Page: page})
 		return
 	}
 	idx, iErr := s.state.Cookies.Index()
@@ -1173,7 +1168,7 @@ func (s *Server) handleCookiesPage(w http.ResponseWriter, r *http.Request) {
 
 	discovered := buildDiscoveredCookieRows(idx, hubHost, s.state.Writer.Clients.List(), q)
 
-	s.renderPage(w, "cookies.html", webviews.CookiesPage{
+	s.renderPageForRequest(w, r, "cookies.html", page, webviews.CookiesPage{
 		Page: page,
 		Show: effectiveShow,
 		V: webviews.CookiesView{
@@ -2188,18 +2183,22 @@ func (s *Server) t3OverlayTip() *webviews.T3OverlayTip {
 }
 
 func (s *Server) handleMachinesPage(w http.ResponseWriter, r *http.Request) {
+	s.serveCachedPage(w, r, "/machines", "", s.handleMachinesPageInner)
+}
+
+func (s *Server) handleMachinesPageInner(w http.ResponseWriter, r *http.Request) {
 	frame, err := s.state.Frame()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
-	page := s.buildFramePage(r.Header, "/machines", "Machines", frame)
+	page := s.buildFramePageForRequest(r, "/machines", "Machines", frame)
 	if r.URL.Query().Get("flash") == "revoked" {
 		page.Flash = "Gateway token revoked."
 	}
 	machines := s.buildMachinesList()
 	page.Totals = webviews.Plural(len(machines), "machine", "machines")
-	s.renderPage(w, "machines.html", webviews.MachinesPage{
+	s.renderPageForRequest(w, r, "machines.html", page, webviews.MachinesPage{
 		Page:     page,
 		Machines: machines,
 		T3Tip:    s.t3OverlayTip(),
@@ -2363,7 +2362,7 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
-	page := s.buildFramePage(r.Header, "/settings", "Settings", frame)
+	page := s.buildFramePageForRequest(r, "/settings", "Settings", frame)
 	page.Flash = flash
 
 	var (
@@ -2597,8 +2596,12 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 	offersSend := page.SignedIn && (buildsWaiting != "" || settingsSync == nil || !settingsSync.State.On() || needsTap != "")
 	if newTok != nil {
 		webauth.MarkNoCompress(w)
+		markHTMLNoCache(r.Context())
 	}
-	s.renderPage(w, "settings.html", webviews.SettingsPage{
+	if tokErr != "" {
+		markHTMLNoCache(r.Context())
+	}
+	s.renderPageForRequest(w, r, "settings.html", page, webviews.SettingsPage{
 		Page:                      page,
 		Sync:                      settingsSync,
 		AutoUpdateAll:             autoUpdateAll,
@@ -2705,7 +2708,13 @@ func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {
 			Token:   tok.Token,
 		}
 	}
-	s.renderSettings(w, r, flash, newTok, tokErr)
+	if flash != "" || tokErr != "" || newTok != nil {
+		s.renderSettings(w, r, flash, newTok, tokErr)
+		return
+	}
+	s.serveCachedPage(w, r, "/settings", s.settingsCacheExtra(sessKey), func(w http.ResponseWriter, r *http.Request) {
+		s.renderSettings(w, r, "", nil, "")
+	})
 }
 
 func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {

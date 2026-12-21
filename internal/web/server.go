@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,6 +53,9 @@ type Server struct {
 	restartMu       sync.Mutex
 	restartExecPath string
 	skillUpdates    *skillUpdatesCache
+	htmlCache       *htmlMicroCache
+	wrappedHooks    *wrappedHooksCache
+	boardMarkdown   *boardMarkdownCache
 	unsentMu        sync.Mutex
 	unsentSet       bool
 	unsentKey       unsentCountKey
@@ -149,14 +153,17 @@ func NewServer(state *hubapi.State, access hubapi.Access, opts ...Option) *Serve
 		ver = state.HubUpdater.CurrentVersion()
 	}
 	srv := &Server{
-		state:        state,
-		access:       access,
-		artifacts:    NewArtifactRuntime(ArtifactConfig{}),
-		hubVersion:   ver,
-		regFlows:     make(map[string]regFlowState),
-		authFlows:    make(map[string]authFlowState),
-		sendReview:   make(map[string]*pendingSendReview),
-		skillUpdates: newSkillUpdatesCache(),
+		state:         state,
+		access:        access,
+		artifacts:     NewArtifactRuntime(ArtifactConfig{}),
+		hubVersion:    ver,
+		regFlows:      make(map[string]regFlowState),
+		authFlows:     make(map[string]authFlowState),
+		sendReview:    make(map[string]*pendingSendReview),
+		skillUpdates:  newSkillUpdatesCache(),
+		htmlCache:     newHTMLMicroCache(htmlCacheMaxEntries, htmlCacheMaxTotalBytes, htmlCacheTTL),
+		wrappedHooks:  &wrappedHooksCache{},
+		boardMarkdown: newBoardMarkdownCache(boardMarkdownCacheMaxEntries),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -1161,16 +1168,27 @@ func (s *Server) buildNav(section, scope string) []webviews.NavItem {
 }
 
 func (s *Server) decoratePage(page *webviews.Page, h http.Header) {
+	s.decoratePageWithCtx(page, context.Background(), h)
+}
+
+func (s *Server) decoratePageWithCtx(page *webviews.Page, ctx context.Context, h http.Header) {
 	if s.state == nil {
 		return
 	}
 	page.PasskeyOnly = s.state.PasskeyOnly
+	hctx, hasHCtx := htmlCacheCtxFrom(ctx)
 	if s.state.Writer != nil {
 		page.CanSignIn = true
 		if sess, ok := s.state.Writer.Auth.Session(h); ok {
 			page.SignedIn = true
-			page.CSRF = webauth.MaskCSRF(sess.CSRF.Expose())
-			if h.Get(webviews.FragmentInternalHeader) == "" {
+			if hasHCtx && hctx.useSentinel {
+				page.CSRF = hctx.sentinel
+			} else {
+				page.CSRF = webauth.MaskCSRF(sess.CSRF.Expose())
+			}
+			if hasHCtx && hctx.hasPreTakenNotice {
+				page.Notice = hctx.preTakenNotice
+			} else if h.Get(webviews.FragmentInternalHeader) == "" {
 				if notice, has := s.state.Writer.Auth.TakeNotice(h); has {
 					page.Notice = notice
 				}
@@ -1254,6 +1272,14 @@ func (s *Server) buildMachineChoices(activeMachine string) []webviews.Choice {
 }
 
 func (s *Server) buildPage(h http.Header, section, title string, snap *hubapi.Snapshot, scope string, showScope bool) webviews.Page {
+	return s.buildPageWithCtx(context.Background(), h, section, title, snap, scope, showScope)
+}
+
+func (s *Server) buildPageForRequest(r *http.Request, section, title string, snap *hubapi.Snapshot, scope string, showScope bool) webviews.Page {
+	return s.buildPageWithCtx(r.Context(), r.Header, section, title, snap, scope, showScope)
+}
+
+func (s *Server) buildPageWithCtx(ctx context.Context, h http.Header, section, title string, snap *hubapi.Snapshot, scope string, showScope bool) webviews.Page {
 	var projects []catalog.ProjectView
 	problems := 0
 	if snap != nil {
@@ -1274,11 +1300,19 @@ func (s *Server) buildPage(h http.Header, section, title string, snap *hubapi.Sn
 		ShowScope: showScope,
 		Machines:  s.buildMachineChoices(""),
 	}
-	s.decoratePage(&page, h)
+	s.decoratePageWithCtx(&page, ctx, h)
 	return page
 }
 
 func (s *Server) buildFramePage(h http.Header, section, title string, frame hubapi.Frame) webviews.Page {
+	return s.buildFramePageWithCtx(context.Background(), h, section, title, frame)
+}
+
+func (s *Server) buildFramePageForRequest(r *http.Request, section, title string, frame hubapi.Frame) webviews.Page {
+	return s.buildFramePageWithCtx(r.Context(), r.Header, section, title, frame)
+}
+
+func (s *Server) buildFramePageWithCtx(ctx context.Context, h http.Header, section, title string, frame hubapi.Frame) webviews.Page {
 	page := webviews.Page{
 		Title:     title,
 		Section:   section,
@@ -1290,7 +1324,7 @@ func (s *Server) buildFramePage(h http.Header, section, title string, frame huba
 		ShowScope: false,
 		Machines:  s.buildMachineChoices(""),
 	}
-	s.decoratePage(&page, h)
+	s.decoratePageWithCtx(&page, ctx, h)
 	return page
 }
 

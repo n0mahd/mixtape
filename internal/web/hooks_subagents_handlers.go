@@ -97,6 +97,10 @@ func (s *Server) hookAgentChoices(selected []kernel.HarnessKind) []webviews.Form
 }
 
 func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
+	s.serveCachedPage(w, r, "/hooks", "", s.handleHooksPageInner)
+}
+
+func (s *Server) handleHooksPageInner(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.state.Snapshot()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
@@ -106,9 +110,9 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 	if scope == "" {
 		scope = "global"
 	}
-	page := s.buildPage(r.Header, "/hooks", "Hooks", snap, scope, true)
+	page := s.buildPageForRequest(r, "/hooks", "Hooks", snap, scope, true)
 
-	wrapped := wrappedHooks(s.state.Sources.Home, snap.Catalog)
+	wrapped := s.cachedWrappedHooks(snap.Catalog)
 	wrappedByName := make(map[string]wrappedHookInfo, len(wrapped))
 	for _, w := range wrapped {
 		wrappedByName[w.Name.String()] = w
@@ -292,7 +296,7 @@ func (s *Server) handleHooksPage(w http.ResponseWriter, r *http.Request) {
 		page.Flash = "Removed from Mixtape."
 	}
 
-	s.renderPage(w, "hooks.html", webviews.HooksPage{
+	s.renderPageForRequest(w, r, "hooks.html", page, webviews.HooksPage{
 		Page: page,
 		V: webviews.Hooks{
 			Mixtape: rows,
@@ -1393,14 +1397,18 @@ func (s *Server) handleImportAllHooks(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------- Subagents
 
 func (s *Server) handleSubagentsPage(w http.ResponseWriter, r *http.Request) {
+	s.serveCachedPage(w, r, "/subagents", "", s.handleSubagentsPageInner)
+}
+
+func (s *Server) handleSubagentsPageInner(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.state.Snapshot()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
-	page := s.buildPage(r.Header, "/subagents", "Subagents", snap, "global", false)
+	page := s.buildPageForRequest(r, "/subagents", "Subagents", snap, "global", false)
 	if !s.state.SubagentsEnabled() {
-		s.renderPage(w, "subagents_off.html", webviews.SubagentsOffPage{Page: page})
+		s.renderPageForRequest(w, r, "subagents_off.html", page, webviews.SubagentsOffPage{Page: page})
 		return
 	}
 	stored := store.ListSubagents(s.state.Sources.Knowledge)
@@ -1549,7 +1557,7 @@ func (s *Server) handleSubagentsPage(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Query().Get("flash") == "removed":
 		page.Flash = "Removed from Mixtape."
 	}
-	s.renderPage(w, "subagents.html", webviews.SubagentsPage{
+	s.renderPageForRequest(w, r, "subagents.html", page, webviews.SubagentsPage{
 		Page: page,
 		V: webviews.SubagentsList{
 			Proposals:     s.proposalsSectionFor(r.Header, "subagent", "/subagents"),

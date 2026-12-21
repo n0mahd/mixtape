@@ -1050,15 +1050,19 @@ func handlePublicDomain(w http.ResponseWriter, r *http.Request, st artifacts.Art
 // ---------------------------------------------------------------- Hub Artifacts Management Pages
 
 func (s *Server) handleArtifactsPage(w http.ResponseWriter, r *http.Request) {
+	s.serveCachedPage(w, r, "/artifacts", "", s.handleArtifactsPageInner)
+}
+
+func (s *Server) handleArtifactsPageInner(w http.ResponseWriter, r *http.Request) {
 	frame, err := s.state.Frame()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
-	page := s.buildFramePage(r.Header, "/artifacts", "Artifacts", frame)
+	page := s.buildFramePageForRequest(r, "/artifacts", "Artifacts", frame)
 	st := s.state.ArtifactsActive()
 	if st == nil {
-		s.renderPage(w, "artifacts_off.html", webviews.ArtifactsOffPage{Page: page})
+		s.renderPageForRequest(w, r, "artifacts_off.html", page, webviews.ArtifactsOffPage{Page: page})
 		return
 	}
 	activeList, listErr := st.List(false)
@@ -1113,7 +1117,7 @@ func (s *Server) handleArtifactsPage(w http.ResponseWriter, r *http.Request) {
 	domains, domErr := st.Domains()
 	ignoreErr(domErr)
 	page.Totals = webviews.Plural(len(rows), "artifact", "artifacts")
-	s.renderPage(w, "artifacts.html", webviews.ArtifactsPage{
+	s.renderPageForRequest(w, r, "artifacts.html", page, webviews.ArtifactsPage{
 		Page:         page,
 		Usage:        humanBytes(st.UsageBytes()),
 		Quota:        humanBytes(st.QuotaBytes()),

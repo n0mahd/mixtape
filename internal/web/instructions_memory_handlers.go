@@ -388,13 +388,17 @@ func isLocalBridgeAgentsMD(projRoot, fileName string) bool {
 }
 
 func (s *Server) handleInstructionsPage(w http.ResponseWriter, r *http.Request) {
+	s.serveCachedPage(w, r, "/instructions", "", s.handleInstructionsPageInner)
+}
+
+func (s *Server) handleInstructionsPageInner(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.state.Snapshot()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
 	scope := r.URL.Query().Get("scope")
-	page := s.buildPage(r.Header, "/instructions", "Instructions", snap, scope, true)
+	page := s.buildPageForRequest(r, "/instructions", "Instructions", snap, scope, true)
 	activeScope := page.Scope
 
 	var globalRows []webviews.InstructionRow
@@ -536,7 +540,7 @@ func (s *Server) handleInstructionsPage(w http.ResponseWriter, r *http.Request) 
 	}
 	claudeOpt := buildClaudeOption(snap, nextSec(), backURL)
 
-	s.renderPage(w, "instructions.html", webviews.InstructionsPage{
+	s.renderPageForRequest(w, r, "instructions.html", page, webviews.InstructionsPage{
 		Page: page,
 		V: webviews.InstructionsList{
 			Proposals:  s.proposalsSectionFor(r.Header, "instruction", "/instructions#instruction-proposals"),
@@ -1743,6 +1747,10 @@ func (s *Server) buildDreamView() webviews.DreamView {
 }
 
 func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
+	s.serveCachedPage(w, r, "/memory", "", s.handleMemoryPageInner)
+}
+
+func (s *Server) handleMemoryPageInner(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.state.Snapshot()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
@@ -1759,7 +1767,7 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 		kindFilter = "all"
 	}
 	selectMode := r.URL.Query().Get("select") == "1"
-	page := s.buildPage(r.Header, "/memory", "Memory", snap, scope, true)
+	page := s.buildPageForRequest(r, "/memory", "Memory", snap, scope, true)
 	if fl := editFlashFromQuery(r.URL.Query()); fl != "" {
 		page.Flash = fl
 	} else if r.URL.Query().Get("sent") == "1" {
@@ -1987,7 +1995,7 @@ func (s *Server) handleMemoryPage(w http.ResponseWriter, r *http.Request) {
 		page.Flash = "Declined."
 	}
 	isFiltered := q != "" || hostFilter != "all" || kindFilter != "all"
-	s.renderPage(w, "memory.html", webviews.MemoryPage{
+	s.renderPageForRequest(w, r, "memory.html", page, webviews.MemoryPage{
 		Page: page,
 		V: webviews.MemoryList{
 			Q:          q,

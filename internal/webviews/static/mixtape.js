@@ -1591,11 +1591,22 @@
         needsAuthProbe = false;
         var data;
         try { data = JSON.parse(event.data); } catch (e) { return; }
-        var resumed = first && fromResume;
+        var isInitial = first;
+        var resumed = isInitial && fromResume;
         first = false;
         if (data && typeof data.gen === "number") {
+          var unchanged = data.gen === currentGen;
+          var topic = typeof data.topic === "string" ? data.topic : "";
           try {
-            document.dispatchEvent(new CustomEvent("mixtape:ui-event", { detail: { gen: data.gen, resumed: resumed } }));
+            document.dispatchEvent(new CustomEvent("mixtape:ui-event", {
+              detail: {
+                gen: data.gen,
+                topic: topic,
+                resumed: resumed,
+                initial: isInitial,
+                unchanged: unchanged
+              }
+            }));
           } catch (_) {}
           onState(data.gen, resumed);
         }
@@ -2770,9 +2781,113 @@
   }
 })();
 
-// Zero-reload <main> navigation (PJAX) with in-memory hover/pointerdown prefetch.
+// One-time dismissible callouts (Home agent tip and Machines T3 Code discovery tip).
+// Wired on initial load and after every PJAX swap so overview.html / machines.html need
+// no separate page-only script tag.
+(function () {
+  function wireDismissTips(scope) {
+    if (!scope) return;
+    function setup(el, key, btnSelector) {
+      if (!el || !key) return;
+      var dismissed = false;
+      try { dismissed = window.localStorage.getItem(key) === "1"; } catch (_) {}
+      if (dismissed) {
+        el.hidden = true;
+        return;
+      }
+      el.hidden = false;
+      var btn = el.querySelector(btnSelector);
+      if (btn && !btn.hasAttribute("data-tip-bound")) {
+        btn.setAttribute("data-tip-bound", "1");
+        btn.addEventListener("click", function () {
+          try { window.localStorage.setItem(key, "1"); } catch (_) {}
+          el.hidden = true;
+        });
+      }
+    }
+    scope.querySelectorAll("[data-dismiss-tip]").forEach(function (el) {
+      setup(el, el.getAttribute("data-dismiss-tip"), "[data-tip-dismiss]");
+    });
+    setup(scope.querySelector("[data-home-tip]"), "mixtape.homeAgentTipDismissed", "[data-home-tip-dismiss]");
+  }
+
+  function initTips() {
+    wireDismissTips(document);
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initTips);
+  else initTips();
+  document.addEventListener("mixtape:pjax", function () {
+    wireDismissTips(document.getElementById("main") || document);
+  });
+})();
+
+// Delegated artifact confirmation and AJAX form handling (also used by Settings -> Artifacts
+// so /settings needs no page-only artifacts.js script tag and stays PJAX-compatible).
+(function () {
+  if (window.__mixtapeArtAjaxBound) return;
+  window.__mixtapeArtAjaxBound = true;
+  document.addEventListener("submit", function (event) {
+    var form = event.target;
+    if (!form || !form.getAttribute) return;
+    var ask = form.getAttribute("data-art-confirm");
+    if (ask && !window.confirm(ask)) {
+      event.preventDefault();
+      return;
+    }
+    if (!form.hasAttribute("data-art-ajax")) return;
+    event.preventDefault();
+    var err = form.querySelector("[data-error]");
+    if (err) {
+      err.hidden = true;
+      err.textContent = "";
+    }
+    var csrfMeta = document.querySelector('meta[name="mixtape-csrf"]');
+    var csrf = csrfMeta ? (csrfMeta.getAttribute("content") || "") : "";
+    var params = new URLSearchParams(new FormData(form));
+    var submitter = event.submitter;
+    if (submitter && submitter.name) {
+      params.set(submitter.name, submitter.value);
+    }
+    var buttons = form.querySelectorAll('button[type="submit"]');
+    buttons.forEach(function (b) { b.disabled = true; });
+    fetch(form.action, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json",
+        "X-Mixtape-Csrf": csrf
+      },
+      body: params.toString(),
+      credentials: "same-origin"
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) throw new Error(j.error || ("Hub error " + r.status + "."));
+        var next = j.next || location.href;
+        var dest = new URL(next, location.href);
+        if (dest.origin === location.origin
+          && dest.pathname === location.pathname
+          && dest.search === location.search
+          && dest.hash) {
+          if (dest.hash !== location.hash) location.hash = dest.hash;
+          location.reload();
+        } else {
+          location.href = dest.href;
+        }
+      });
+    }).catch(function (e) {
+      buttons.forEach(function (b) { b.disabled = false; });
+      if (err) {
+        err.textContent = e.message;
+        err.hidden = false;
+      }
+    });
+  });
+})();
+
+// Zero-reload <main> navigation (PJAX) with in-memory hover/pointerdown prefetch,
+// quiet idle rail warm-up, and off-click pre-parsing.
 // Keeps the persistent left rail, /ui/events SSE stream, and #rail-update widget alive
-// across clicks. Strictly in-memory (Map max 6, 10s TTL; never persisted to storage,
+// across clicks. Strictly in-memory (Map max 12, 45s TTL; never persisted to storage,
 // preserving Cache-Control: no-store and Sec-Fetch-Site: same-origin). Falls back cleanly
 // to full browser navigation for any ineligible route, unloaded/page-bound script,
 // redirect to /signin, non-200/non-HTML answer, or error.
@@ -2781,15 +2896,19 @@
     return;
   }
 
-  var PREFETCH_MAX = 6;
-  var PREFETCH_TTL_MS = 10000;
+  var PREFETCH_MAX = 12;
+  var PREFETCH_TTL_MS = 45000;
   var HOVER_DEBOUNCE_MS = 60;
+  var WARM_CONCURRENCY = 2;
+  var WARM_STAGGER_MS = 120;
+  var WARM_SETTLE_MS = 300;
 
   // Routes that must always use a full browser navigation (auth, ceremonies, untrusted
-  // preview/share frames, native desktop bridge, setup/install, APIs, static assets).
+  // preview/share frames, native desktop bridge, setup/install, APIs, static assets,
+  // and pages with page-bound scripts like /board and /artifacts).
   var SKIP_PREFIXES = [
     "/signin", "/signout", "/auth", "/confirm", "/send",
-    "/a", "/s", "/board/preview", "/_desktop", "/oauth",
+    "/a", "/s", "/board", "/board/preview", "/artifacts", "/_desktop", "/oauth",
     "/setup", "/install", "/api", "/gateway",
     "/mcp/approve", "/mcp/connect",
     "/static", "/updates", "/ui/events", "/sw.js"
@@ -2809,6 +2928,38 @@
   var navSeq = 0;
   var navController = null;
   var currentPathSearch = window.location.pathname + window.location.search;
+  var lastKnownGen = null;
+  var restorePendingActive = null;
+
+  var warmSettleTimer = 0;
+  var warmIdleId = 0;
+  var warmStaggerTimer = 0;
+  var warmActive = false;
+  var warmQueue = [];
+  var warmInFlight = new Map();
+  var warmSeq = 0;
+
+  function scheduleIdle(fn) {
+    if (typeof window.requestIdleCallback === "function") {
+      return { kind: "ric", id: window.requestIdleCallback(fn, { timeout: 1000 }) };
+    }
+    return { kind: "to", id: window.setTimeout(fn, 16) };
+  }
+
+  function cancelIdle(handle) {
+    if (!handle) return;
+    if (handle.kind === "ric" && typeof window.cancelIdleCallback === "function") {
+      window.cancelIdleCallback(handle.id);
+    } else if (handle.kind === "to") {
+      window.clearTimeout(handle.id);
+    }
+  }
+
+  function readBodyUIGen() {
+    if (!document.body || !document.body.hasAttribute("data-ui-gen")) return null;
+    var v = parseInt(document.body.getAttribute("data-ui-gen"), 10);
+    return Number.isFinite(v) ? v : null;
+  }
 
   function hasShell() {
     return !!(document.getElementById("nav-rail") && document.getElementById("main"));
@@ -2858,33 +3009,32 @@
     return false;
   }
 
-  function isEligiblePath(rawPath) {
-    if (typeof rawPath !== "string" || !rawPath || rawPath.charAt(0) !== "/") return false;
+  function normalizeRoutePath(rawPath) {
+    if (typeof rawPath !== "string" || !rawPath || rawPath.charAt(0) !== "/") return null;
     var p = rawPath;
     var qIdx = p.indexOf("?");
     if (qIdx !== -1) p = p.slice(0, qIdx);
     var hIdx = p.indexOf("#");
     if (hIdx !== -1) p = p.slice(0, hIdx);
-    if (!p || p.charAt(0) !== "/") return false;
-    if (p.indexOf("\\") !== -1 || p.indexOf("\u0000") !== -1) return false;
-    if (matchesSkipPrefix(p) || matchesSkipPrefix(asciiLower(p))) return false;
+    if (!p || p.charAt(0) !== "/") return null;
+    if (p.indexOf("\\") !== -1 || p.indexOf("\u0000") !== -1) return null;
 
     var current = p;
     for (var pass = 0; pass < 2; pass++) {
-      if (hasInvalidPercentEscape(current)) return false;
+      if (hasInvalidPercentEscape(current)) return null;
       if (current.indexOf("%") === -1) break;
       var next;
       try {
         next = decodeURIComponent(current);
       } catch (_) {
-        return false;
+        return null;
       }
-      if (next.indexOf("\\") !== -1 || next.indexOf("\u0000") !== -1) return false;
+      if (next.indexOf("\\") !== -1 || next.indexOf("\u0000") !== -1) return null;
       if (next === current) break;
       current = next;
     }
     if (current.indexOf("\\") !== -1 || current.indexOf("\u0000") !== -1 || current.indexOf("%") !== -1) {
-      return false;
+      return null;
     }
 
     var collapsed = current.replace(/\/+/g, "/");
@@ -2893,26 +3043,29 @@
     for (var i = 0; i < parts.length; i++) {
       if (!parts[i]) continue;
       var seg = asciiLower(parts[i]);
-      if (seg === "." || seg === "..") return false;
+      if (seg === "." || seg === "..") return null;
       segments.push(seg);
     }
-    if (segments.length > 0) {
-      if (segments[0] === "a" || segments[0] === "s") return false;
-      if (segments[0] === "board" && segments.length >= 2 && segments[1] === "preview") return false;
-    }
+    return {
+      raw: p,
+      segments: segments,
+      normalized: "/" + segments.join("/")
+    };
+  }
 
-    var normalized = "/" + segments.join("/");
-    if (matchesSkipPrefix(normalized)) return false;
-
-    // Inside Desktop/iOS with native passkeys, /settings initializes native passkey rows
-    // in passkey.js on initial load.
-    if (normalized === "/settings" && window.__MIXTAPE_NATIVE_PASSKEY__ && window.__MIXTAPE_NATIVE_PASSKEY__.available) {
-      return false;
+  function isEligiblePath(rawPath) {
+    var parsed = normalizeRoutePath(rawPath);
+    if (!parsed) return false;
+    if (matchesSkipPrefix(parsed.raw) || matchesSkipPrefix(asciiLower(parsed.raw))) return false;
+    if (parsed.segments.length > 0) {
+      if (parsed.segments[0] === "a" || parsed.segments[0] === "s") return false;
+      if (parsed.segments[0] === "board" && parsed.segments.length >= 2 && parsed.segments[1] === "preview") return false;
     }
+    if (matchesSkipPrefix(parsed.normalized)) return false;
     return true;
   }
 
-  function eligibleLink(a) {
+  function isCommonNavigableLink(a) {
     if (!a || a.tagName !== "A") return null;
     var rawHref = a.getAttribute("href");
     if (!rawHref || rawHref.charAt(0) === "#") return null;
@@ -2921,81 +3074,86 @@
     if (target && target !== "_self") return null;
     var rel = (a.getAttribute("rel") || "").toLowerCase();
     if (rel && /\bexternal\b/.test(rel)) return null;
-    var u = sameOriginURL(a.href);
+    return sameOriginURL(a.href);
+  }
+
+  function isSameURLSelfClick(a) {
+    var u = isCommonNavigableLink(a);
+    if (!u) return false;
+    if (u.pathname !== window.location.pathname || u.search !== window.location.search || u.hash !== "") {
+      return false;
+    }
+    if (isEligiblePath(u.pathname)) return true;
+    var parsed = normalizeRoutePath(u.pathname);
+    return !!(parsed && (parsed.normalized === "/board" || parsed.normalized === "/artifacts"));
+  }
+
+  function eligibleLink(a) {
+    var u = isCommonNavigableLink(a);
     if (!u) return null;
     if (!isEligiblePath(u.pathname)) return null;
-    // Hash-only navigation on the current document: let the browser scroll natively.
-    if (u.pathname === window.location.pathname && u.search === window.location.search && u.hash !== "") {
+    // Ignore same-URL clicks (both hash-only browser scroll and non-hash self-clicks).
+    if (u.pathname === window.location.pathname && u.search === window.location.search) {
       return null;
     }
     return u;
   }
 
+  function canWarm() {
+    if (!hasShell()) return false;
+    if (document.visibilityState !== "visible") return false;
+    if (navigator.connection && navigator.connection.saveData) return false;
+    if (document.documentElement.hasAttribute("data-saving")) return false;
+    return true;
+  }
+
+  function abortWarmup(keepKey) {
+    warmSeq++;
+    warmActive = false;
+    warmQueue.length = 0;
+    if (warmSettleTimer) { window.clearTimeout(warmSettleTimer); warmSettleTimer = 0; }
+    if (warmIdleId) { cancelIdle(warmIdleId); warmIdleId = null; }
+    if (warmStaggerTimer) { window.clearTimeout(warmStaggerTimer); warmStaggerTimer = 0; }
+    warmInFlight.forEach(function (entry, key) {
+      if (keepKey && key === keepKey) return;
+      if (entry.parseIdleId) { cancelIdle(entry.parseIdleId); entry.parseIdleId = null; }
+      if (entry.controller) {
+        try { entry.controller.abort(); } catch (_) {}
+      }
+      if (cache.get(key) === entry) cache.delete(key);
+    });
+    if (keepKey && warmInFlight.has(keepKey)) {
+      var kept = warmInFlight.get(keepKey);
+      warmInFlight.clear();
+      if (kept) kept.isWarm = false;
+    } else {
+      warmInFlight.clear();
+    }
+  }
+
+  function deleteCacheEntry(key) {
+    var entry = cache.get(key);
+    if (!entry) return;
+    if (entry.parseIdleId) {
+      cancelIdle(entry.parseIdleId);
+      entry.parseIdleId = null;
+    }
+    cache.delete(key);
+  }
+
   function clearCache() {
+    abortWarmup(null);
+    cache.forEach(function (entry) {
+      if (entry && entry.parseIdleId) {
+        cancelIdle(entry.parseIdleId);
+        entry.parseIdleId = null;
+      }
+    });
     cache.clear();
   }
 
   function cacheKey(u) {
     return u.pathname + u.search;
-  }
-
-  function fetchPage(u, useCache) {
-    var key = cacheKey(u);
-    var now = Date.now();
-    if (useCache && cache.has(key)) {
-      var existing = cache.get(key);
-      if (now - existing.ts <= PREFETCH_TTL_MS && (!existing.controller || !existing.controller.signal.aborted)) {
-        return existing;
-      }
-      cache.delete(key);
-    }
-    if (useCache && cache.size >= PREFETCH_MAX) {
-      var oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
-    }
-    var reqUrl = u.origin + u.pathname + u.search;
-    var controller = typeof window.AbortController === "function" ? new window.AbortController() : null;
-    var entry = { ts: now, promise: null, controller: controller };
-    var dropEntry = function () {
-      if (cache.get(key) === entry) cache.delete(key);
-    };
-    var fetchOpts = {
-      method: "GET",
-      credentials: "same-origin",
-      redirect: "follow",
-      headers: { "Accept": "text/html" }
-    };
-    if (controller) fetchOpts.signal = controller.signal;
-    var promise = fetch(reqUrl, fetchOpts).then(function (res) {
-      if (res.status !== 200) {
-        dropEntry();
-        return { fallback: res.url || u.href };
-      }
-      var finalU = sameOriginURL(res.url || reqUrl);
-      if (!finalU || !isEligiblePath(finalU.pathname)) {
-        dropEntry();
-        return { fallback: res.url || u.href };
-      }
-      var ct = (res.headers.get("Content-Type") || "").toLowerCase();
-      if (ct.indexOf("text/html") !== 0) {
-        dropEntry();
-        return { fallback: res.url || u.href };
-      }
-      return res.text().then(function (html) {
-        return {
-          html: html,
-          finalUrl: finalU.pathname + finalU.search + (u.hash || finalU.hash || "")
-        };
-      });
-    }, function () {
-      dropEntry();
-      return null;
-    });
-    entry.promise = promise;
-    if (useCache) {
-      cache.set(key, entry);
-    }
-    return entry;
   }
 
   function assetPathname(raw) {
@@ -3054,12 +3212,164 @@
     return true;
   }
 
+  function parseFetchedResult(result) {
+    if (!result || result.fallback) return result;
+    if (result.parsed) return result;
+    var freshDoc = new DOMParser().parseFromString(result.html || "", "text/html");
+    var compatible = isCompatibleDocument(freshDoc);
+    if (!compatible) {
+      result.parsed = { compatible: false, doc: null, signedIn: false };
+      result.html = null;
+      return result;
+    }
+    var freshMain = freshDoc.getElementById("main");
+    if (!freshMain) {
+      result.parsed = { compatible: false, doc: null, signedIn: false };
+      result.html = null;
+      return result;
+    }
+    freshMain.querySelectorAll("script").forEach(function (s) { s.remove(); });
+    var freshNav = freshDoc.querySelector("#nav-rail ul.nav");
+    if (freshNav) freshNav.querySelectorAll("script").forEach(function (s) { s.remove(); });
+    result.parsed = {
+      compatible: true,
+      doc: freshDoc,
+      signedIn: !!freshDoc.querySelector('meta[name="mixtape-csrf"]')
+    };
+    result.html = null;
+    return result;
+  }
+
+  function fetchPage(u, useCache, opts) {
+    var key = cacheKey(u);
+    var now = Date.now();
+    if (useCache && cache.has(key)) {
+      var existing = cache.get(key);
+      if (now - existing.ts <= PREFETCH_TTL_MS && (!existing.controller || !existing.controller.signal.aborted)) {
+        return existing;
+      }
+      deleteCacheEntry(key);
+    }
+    if (useCache && cache.size >= PREFETCH_MAX) {
+      var oldest = cache.keys().next().value;
+      if (oldest !== undefined) deleteCacheEntry(oldest);
+    }
+    var reqUrl = u.origin + u.pathname + u.search;
+    var controller = typeof window.AbortController === "function" ? new window.AbortController() : null;
+    var entry = {
+      ts: now,
+      promise: null,
+      controller: controller,
+      settled: false,
+      result: null,
+      parseIdleId: null,
+      isWarm: !!(opts && opts.warm)
+    };
+    var dropEntry = function () {
+      if (cache.get(key) === entry) deleteCacheEntry(key);
+    };
+    var fetchOpts = {
+      method: "GET",
+      credentials: "same-origin",
+      redirect: "follow",
+      headers: { "Accept": "text/html" }
+    };
+    if (controller) fetchOpts.signal = controller.signal;
+    var promise = fetch(reqUrl, fetchOpts).then(function (res) {
+      if (res.status !== 200) {
+        dropEntry();
+        return { fallback: res.url || u.href };
+      }
+      var finalU = sameOriginURL(res.url || reqUrl);
+      if (!finalU || !isEligiblePath(finalU.pathname)) {
+        dropEntry();
+        return { fallback: res.url || u.href };
+      }
+      var ct = (res.headers.get("Content-Type") || "").toLowerCase();
+      if (ct.indexOf("text/html") !== 0) {
+        dropEntry();
+        return { fallback: res.url || u.href };
+      }
+      return res.text().then(function (html) {
+        var result = {
+          html: html,
+          finalUrl: finalU.pathname + finalU.search + (u.hash || finalU.hash || ""),
+          parsed: null
+        };
+        entry.settled = true;
+        entry.result = result;
+        if (useCache && cache.get(key) === entry) {
+          entry.parseIdleId = scheduleIdle(function () {
+            entry.parseIdleId = null;
+            if (cache.get(key) !== entry) return;
+            parseFetchedResult(result);
+          });
+        }
+        return result;
+      });
+    }, function () {
+      dropEntry();
+      return null;
+    });
+    entry.promise = promise;
+    if (useCache) {
+      cache.set(key, entry);
+    }
+    return entry;
+  }
+
   function syncActiveAttrs(curEl, freshEl) {
     if (!curEl || !freshEl) return;
     if (freshEl.classList.contains("active")) curEl.classList.add("active");
     else curEl.classList.remove("active");
     if (freshEl.hasAttribute("aria-current")) curEl.setAttribute("aria-current", freshEl.getAttribute("aria-current"));
     else curEl.removeAttribute("aria-current");
+  }
+
+  function applyOptimisticRailActive(clickedLink) {
+    if (restorePendingActive) {
+      restorePendingActive();
+      restorePendingActive = null;
+    }
+    if (!clickedLink || !clickedLink.closest || !clickedLink.closest("#nav-rail")) return null;
+    var rail = document.getElementById("nav-rail");
+    if (!rail) return null;
+    var prev = [];
+    rail.querySelectorAll('a.active, a[aria-current="page"]').forEach(function (a) {
+      prev.push({
+        el: a,
+        hadActive: a.classList.contains("active"),
+        ariaCurrent: a.getAttribute("aria-current")
+      });
+      a.classList.remove("active");
+      a.removeAttribute("aria-current");
+    });
+    var clickedPrev = {
+      el: clickedLink,
+      hadActive: clickedLink.classList.contains("active"),
+      ariaCurrent: clickedLink.getAttribute("aria-current")
+    };
+    clickedLink.classList.add("active");
+    clickedLink.setAttribute("aria-current", "page");
+
+    var restored = false;
+    var restore = function () {
+      if (restored) return;
+      restored = true;
+      if (restorePendingActive === restore) restorePendingActive = null;
+      if (clickedPrev.hadActive) clickedPrev.el.classList.add("active");
+      else clickedPrev.el.classList.remove("active");
+      if (clickedPrev.ariaCurrent !== null) clickedPrev.el.setAttribute("aria-current", clickedPrev.ariaCurrent);
+      else clickedPrev.el.removeAttribute("aria-current");
+      prev.forEach(function (item) {
+        if (item.hadActive) item.el.classList.add("active");
+        else item.el.classList.remove("active");
+        if (item.ariaCurrent !== null) item.el.setAttribute("aria-current", item.ariaCurrent);
+        else item.el.removeAttribute("aria-current");
+      });
+    };
+    restorePendingActive = restore;
+    return restore;
   }
 
   function syncSyncPill(curEl, freshEl, parentEl, insertBeforeEl) {
@@ -3188,32 +3498,6 @@
     });
   }
 
-  function wireDismissTips(scope) {
-    if (!scope) return;
-    function setup(el, key, btnSelector) {
-      if (!el || !key) return;
-      var dismissed = false;
-      try { dismissed = window.localStorage.getItem(key) === "1"; } catch (_) {}
-      if (dismissed) {
-        el.hidden = true;
-        return;
-      }
-      el.hidden = false;
-      var btn = el.querySelector(btnSelector);
-      if (btn && !btn.hasAttribute("data-tip-bound")) {
-        btn.setAttribute("data-tip-bound", "1");
-        btn.addEventListener("click", function () {
-          try { window.localStorage.setItem(key, "1"); } catch (_) {}
-          el.hidden = true;
-        });
-      }
-    }
-    scope.querySelectorAll("[data-dismiss-tip]").forEach(function (el) {
-      setup(el, el.getAttribute("data-dismiss-tip"), "[data-tip-dismiss]");
-    });
-    setup(scope.querySelector("[data-home-tip]"), "mixtape.homeAgentTipDismissed", "[data-home-tip-dismiss]");
-  }
-
   function scrollForURL(urlStr) {
     var u = sameOriginURL(urlStr);
     if (u && u.hash && u.hash.length > 1) {
@@ -3228,38 +3512,66 @@
     window.scrollTo(0, 0);
   }
 
-  function navigate(u, isPopstate) {
+  function navigate(u, isPopstate, clickedLink) {
     var seq = ++navSeq;
+    var key = cacheKey(u);
+    abortWarmup(key);
+    if (restorePendingActive) {
+      restorePendingActive();
+      restorePendingActive = null;
+    }
     if (navController) {
       try { navController.abort(); } catch (_) {}
       navController = null;
     }
+
+    var entry = fetchPage(u, true);
+    var restoreActive = null;
+    if (!isPopstate && clickedLink && !entry.settled) {
+      restoreActive = applyOptimisticRailActive(clickedLink);
+    }
+
     var fallback = function (url) {
+      if (restoreActive) restoreActive();
       if (isPopstate) window.location.reload();
       else window.location.assign(url || u.href);
     };
 
-    var entry = fetchPage(u, true);
     var controller = entry.controller;
     navController = controller;
 
     entry.promise.then(function (result) {
       if (navController === controller) navController = null;
-      if (seq !== navSeq) return;
+      if (seq !== navSeq) {
+        if (restoreActive) restoreActive();
+        return;
+      }
       if (!result || result.fallback) {
         fallback(result && result.fallback ? result.fallback : u.href);
         return;
       }
-      var freshDoc = new DOMParser().parseFromString(result.html, "text/html");
-      if (!isCompatibleDocument(freshDoc)) {
+      if (entry.parseIdleId) {
+        cancelIdle(entry.parseIdleId);
+        entry.parseIdleId = null;
+      }
+      parseFetchedResult(result);
+      var parsed = result.parsed;
+      var curSignedIn = !!document.querySelector('meta[name="mixtape-csrf"]');
+      if (!parsed || !parsed.compatible || !parsed.doc || parsed.signedIn !== curSignedIn) {
         fallback(result.finalUrl || u.href);
         return;
       }
+      var freshDoc = parsed.doc;
       var curMain = document.getElementById("main");
       var freshMain = freshDoc.getElementById("main");
       if (!curMain || !freshMain) {
         fallback(result.finalUrl || u.href);
         return;
+      }
+
+      var targetFinalUrl = result.finalUrl;
+      if (u.hash && targetFinalUrl.indexOf("#") === -1) {
+        targetFinalUrl += u.hash;
       }
 
       var importedMain = document.importNode(freshMain, true);
@@ -3269,19 +3581,22 @@
         if (!history.state || (!history.state.mixtapePjax && !history.state.mixtapeLive)) {
           history.replaceState({ mixtapePjax: true, url: window.location.href }, "", window.location.href);
         }
-        if (result.finalUrl !== window.location.pathname + window.location.search + window.location.hash) {
-          history.pushState({ mixtapePjax: true, url: result.finalUrl }, "", result.finalUrl);
+        if (targetFinalUrl !== window.location.pathname + window.location.search + window.location.hash) {
+          history.pushState({ mixtapePjax: true, url: targetFinalUrl }, "", targetFinalUrl);
         }
       }
 
+      restorePendingActive = null;
       syncShell(freshDoc);
       curMain.replaceWith(importedMain);
       currentPathSearch = window.location.pathname + window.location.search;
-      wireDismissTips(importedMain);
       scrollForURL(window.location.href);
 
       var hasUIGen = document.body.hasAttribute("data-ui-gen");
       var uiGen = hasUIGen ? parseInt(document.body.getAttribute("data-ui-gen"), 10) : NaN;
+      if (Number.isFinite(uiGen)) {
+        lastKnownGen = uiGen;
+      }
       document.dispatchEvent(new CustomEvent("mixtape:pjax", {
         detail: {
           url: window.location.href,
@@ -3292,8 +3607,85 @@
     }, function () {
       if (navController === controller) navController = null;
       if (seq === navSeq) fallback(u.href);
+      else if (restoreActive) restoreActive();
     });
   }
+
+  function pumpWarmup(seq) {
+    if (!warmActive || seq !== warmSeq || !canWarm()) {
+      if (seq === warmSeq) abortWarmup(null);
+      return;
+    }
+    if (warmInFlight.size >= WARM_CONCURRENCY || warmQueue.length === 0) {
+      if (warmInFlight.size === 0 && warmQueue.length === 0) warmActive = false;
+      return;
+    }
+    var u = warmQueue.shift();
+    var key = cacheKey(u);
+    if (key === currentPathSearch || (cache.has(key) && Date.now() - cache.get(key).ts <= PREFETCH_TTL_MS)) {
+      pumpWarmup(seq);
+      return;
+    }
+    var entry = fetchPage(u, true, { warm: true });
+    warmInFlight.set(key, entry);
+    entry.promise.then(function () {
+      if (warmInFlight.get(key) === entry) warmInFlight.delete(key);
+      if (warmActive && seq === warmSeq && warmQueue.length > 0 && !warmStaggerTimer) {
+        warmStaggerTimer = window.setTimeout(function () {
+          warmStaggerTimer = 0;
+          pumpWarmup(seq);
+        }, WARM_STAGGER_MS);
+      } else if (warmActive && seq === warmSeq && warmInFlight.size === 0 && warmQueue.length === 0) {
+        warmActive = false;
+      }
+    });
+    if (warmInFlight.size < WARM_CONCURRENCY && warmQueue.length > 0 && !warmStaggerTimer) {
+      warmStaggerTimer = window.setTimeout(function () {
+        warmStaggerTimer = 0;
+        pumpWarmup(seq);
+      }, WARM_STAGGER_MS);
+    }
+  }
+
+  function startIdleWarmup() {
+    if (!canWarm()) return;
+    var seen = Object.create(null);
+    seen[currentPathSearch] = true;
+    var urls = [];
+    document.querySelectorAll("#nav-rail a[href]").forEach(function (a) {
+      var u = eligibleLink(a);
+      if (!u) return;
+      var key = cacheKey(u);
+      if (seen[key]) return;
+      seen[key] = true;
+      if (cache.has(key) && Date.now() - cache.get(key).ts <= PREFETCH_TTL_MS) return;
+      urls.push(u);
+    });
+    if (urls.length === 0) return;
+    warmSeq++;
+    var seq = warmSeq;
+    warmActive = true;
+    warmQueue = urls;
+    pumpWarmup(seq);
+  }
+
+  function scheduleIdleWarmup() {
+    if (!canWarm()) return;
+    var seqAtSchedule = navSeq;
+    if (warmSettleTimer) window.clearTimeout(warmSettleTimer);
+    warmSettleTimer = window.setTimeout(function () {
+      warmSettleTimer = 0;
+      if (navSeq !== seqAtSchedule || !canWarm()) return;
+      warmIdleId = scheduleIdle(function () {
+        warmIdleId = null;
+        if (navSeq !== seqAtSchedule || !canWarm()) return;
+        startIdleWarmup();
+      });
+    }, WARM_SETTLE_MS);
+  }
+
+  if (document.readyState === "complete") scheduleIdleWarmup();
+  else window.addEventListener("load", scheduleIdleWarmup, { once: true });
 
   // Hover prefetch (debounced ~60ms) on same-origin eligible Hub links.
   document.addEventListener("pointerover", function (event) {
@@ -3343,16 +3735,23 @@
   document.addEventListener("pointerdown", prefetchNow, { passive: true });
   document.addEventListener("touchstart", prefetchNow, { passive: true });
 
-  // Intercept unmodified primary-button clicks on eligible same-origin Hub links.
+  // Intercept unmodified primary-button clicks on eligible same-origin Hub links
+  // and no-op same-URL non-hash self-clicks.
   document.addEventListener("click", function (event) {
     if (event.defaultPrevented) return;
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     if (!hasShell() || document.documentElement.hasAttribute("data-saving")) return;
     var a = event.target && event.target.closest ? event.target.closest("a[href]") : null;
+    if (!a) return;
+    if (isSameURLSelfClick(a)) {
+      event.preventDefault();
+      window.scrollTo(0, 0);
+      return;
+    }
     var u = eligibleLink(a);
     if (!u) return;
     event.preventDefault();
-    navigate(u, false);
+    navigate(u, false, a);
   });
 
   // Keep currentPathSearch synced when form[data-live] updates history via pushState/replaceState.
@@ -3367,7 +3766,7 @@
     if (nextPathSearch === currentPathSearch) return;
     var u = sameOriginURL(window.location.href);
     if (u && hasShell() && isEligiblePath(u.pathname) && !document.documentElement.hasAttribute("data-saving")) {
-      navigate(u, true);
+      navigate(u, true, null);
     } else {
       window.location.reload();
     }
@@ -3388,7 +3787,42 @@
       attributeFilter: ["data-saving"]
     });
   }
-  document.addEventListener("mixtape:ui-event", clearCache);
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState !== "visible") abortWarmup(null);
+  });
+  window.addEventListener("pagehide", function () { abortWarmup(null); });
+  window.addEventListener("beforeunload", function () { abortWarmup(null); });
+  document.addEventListener("mixtape:ui-event", function (event) {
+    var detail = (event && event.detail) || {};
+    var gen = typeof detail.gen === "number" && Number.isFinite(detail.gen) ? detail.gen : null;
+    var topic = typeof detail.topic === "string" ? detail.topic : "";
+    if (lastKnownGen === null) {
+      lastKnownGen = readBodyUIGen();
+    }
+    if (detail.initial === true && detail.unchanged === true) {
+      if (gen !== null) lastKnownGen = gen;
+      return;
+    }
+    if (gen !== null && lastKnownGen !== null && gen === lastKnownGen) {
+      return;
+    }
+    if (gen !== null) {
+      lastKnownGen = gen;
+    }
+    if (topic === "board") {
+      var keysToDrop = [];
+      cache.forEach(function (_val, key) {
+        if (key === "/" || key.indexOf("/?") === 0 || key === "/board" || key.indexOf("/board?") === 0 || key.indexOf("/board/") === 0) {
+          keysToDrop.push(key);
+        }
+      });
+      for (var i = 0; i < keysToDrop.length; i++) {
+        deleteCacheEntry(keysToDrop[i]);
+      }
+      return;
+    }
+    clearCache();
+  });
   window.addEventListener("pageshow", function (event) {
     if (event.persisted) clearCache();
   });
