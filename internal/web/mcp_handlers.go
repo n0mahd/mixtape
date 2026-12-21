@@ -439,28 +439,7 @@ func (s *Server) handleMCPPageInner(w http.ResponseWriter, r *http.Request) {
 }
 
 func gatewayServerSecretNames(gs catalog.GatewayServer) []string {
-	var out []string
-	switch k := gs.Kind.(type) {
-	case catalog.GatewayRemote:
-		if k.Key != nil && *k.Key != "" {
-			out = append(out, *k.Key)
-		}
-		if k.OAuth != nil {
-			if k.OAuth.TokenKey != "" {
-				out = append(out, k.OAuth.TokenKey)
-			}
-			if k.OAuth.ClientSecretKey != nil && *k.OAuth.ClientSecretKey != "" {
-				out = append(out, *k.OAuth.ClientSecretKey)
-			}
-		}
-	case catalog.GatewayHub:
-		for _, v := range k.Env {
-			if sec, ok := v.(catalog.EnvSecret); ok && sec.KeyName != "" {
-				out = append(out, sec.KeyName)
-			}
-		}
-	}
-	return out
+	return webviews.GatewayServerSecretNames(gs)
 }
 
 func (s *Server) handleMCPTwoSegGet(w http.ResponseWriter, r *http.Request) {

@@ -199,6 +199,12 @@ func AssetURL(name string) string {
 	return "/static/missing"
 }
 
+// AssetURLWithBase returns the content-hashed URL for an embedded asset, prefixed
+// with base when base is a valid `/<64-lowercase-hex>` prefix.
+func AssetURLWithBase(base, name string) string {
+	return Route(base, AssetURL(name))
+}
+
 // LookupAsset returns the embedded Asset metadata by name, or nil if unknown.
 func LookupAsset(name string) *Asset {
 	return getAssets().byName[name]
@@ -222,9 +228,29 @@ func AgentMarkSVG(kind kernel.HarnessKind) template.HTML {
 	return getAssets().marks[SpriteID(kind)]
 }
 
+// AgentMarkSVGWithBase returns the sprite-backed mark for a harness with the
+// sprite href prefixed by base when base is a valid `/<64-lowercase-hex>` prefix.
+func AgentMarkSVGWithBase(base string, kind kernel.HarnessKind) template.HTML {
+	safeBase := NormalizeBase(base)
+	if safeBase == "" {
+		return AgentMarkSVG(kind)
+	}
+	return SpriteUse(AssetURLWithBase(safeBase, "icons.svg"), SpriteID(kind))
+}
+
 // AllAgentsMarkSVG returns the sprite-backed "every agent" sparkles mark.
 func AllAgentsMarkSVG() template.HTML {
 	return getAssets().marks["all"]
+}
+
+// AllAgentsMarkSVGWithBase returns the sprite-backed "every agent" mark with the
+// sprite href prefixed by base when base is a valid `/<64-lowercase-hex>` prefix.
+func AllAgentsMarkSVGWithBase(base string) template.HTML {
+	safeBase := NormalizeBase(base)
+	if safeBase == "" {
+		return AllAgentsMarkSVG()
+	}
+	return SpriteUse(AssetURLWithBase(safeBase, "icons.svg"), "all")
 }
 
 func isHex8(s string) bool {

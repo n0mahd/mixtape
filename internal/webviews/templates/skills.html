@@ -1,17 +1,20 @@
 {{define "content"}}
-<form class="toolbar" method="get" action="/skills" role="search" data-live="#results">
+<form class="toolbar" method="get" action="{{route .Page.Base "/skills"}}" role="search" data-live="#results">
   <input type="hidden" name="scope" value="{{.Page.Scope}}">
   {{if .V.Attention}}<input type="hidden" name="attention" value="1">{{end}}
   {{if .V.Select}}<input type="hidden" name="select" value="1">{{end}}
   <label class="sr" for="skill-search">Filter skills</label>
   <input id="skill-search" class="search" type="search" name="q" value="{{.V.Q}}" placeholder="Filter skills…" autocomplete="off">
   <span class="tools">
-    <a class="tool{{if .V.Attention}} on{{end}}" href="{{.V.AttentionHref}}"{{if .V.Attention}} aria-current="true"{{end}}>Needs attention <span class="tool-count{{if gt .V.AttentionCount 0}} warn{{end}}">{{.V.AttentionCount}}</span></a>
+    <a class="tool{{if .V.Attention}} on{{end}}" href="{{route .Page.Base .V.AttentionHref}}"{{if .V.Attention}} aria-current="true"{{end}}>Needs attention <span class="tool-count{{if gt .V.AttentionCount 0}} warn{{end}}">{{.V.AttentionCount}}</span></a>
     {{if .Page.SignedIn}}
     <a class="tool" href="/skills/updates">Updates</a>
     <a class="tool{{if .V.Select}} on{{end}}" href="{{.V.SelectHref}}"{{if .V.Select}} aria-current="true"{{end}}>{{if .V.Select}}Done{{else}}Select{{end}}</a>
     <a class="tool" href="{{.AddGitHubHref}}">Add from GitHub</a>
     <a class="tool tool-primary" href="{{.V.NewHref}}">New skill</a>
+    {{else if and .Page.LocalMode .Page.HubOrigin}}
+    <a class="tool" href="{{hubURL .Page.HubOrigin "/skills?live=1"}}">Manage on Hub</a>
+    <a class="tool tool-primary" href="{{hubURL .Page.HubOrigin "/skills/new"}}">New skill</a>
     {{end}}
   </span>
 </form>
@@ -110,7 +113,7 @@
     </div>
   </section>
   {{end}}
-  {{if .Outside.Tidy}}<p class="marginalia tidy-offer"><a class="link-cap" href="/skills/tidy">Tidy up</a>: {{.Outside.Tidy}}</p>{{end}}
+  {{if .Outside.Tidy}}<p class="marginalia tidy-offer">{{if or (not .Page.LocalMode) .Page.HubOrigin}}<a class="link-cap" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin "/skills/tidy"}}{{else}}{{route .Page.Base "/skills/tidy"}}{{end}}">Tidy up</a>: {{end}}{{.Outside.Tidy}}</p>{{end}}
   {{range .V.Sections}}
   {{$sec := .}}
   <section class="section" id="{{.ID}}" data-fold="skills-{{.ID}}">

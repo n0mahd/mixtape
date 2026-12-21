@@ -1334,15 +1334,7 @@ func (s *Server) shortenHome(p string) string {
 	if s == nil || s.state == nil || s.state.Sources.Home == "" || p == "" {
 		return p
 	}
-	home := filepath.Clean(s.state.Sources.Home)
-	cleaned := filepath.Clean(p)
-	if cleaned == home {
-		return "~"
-	}
-	if strings.HasPrefix(cleaned, home+string(filepath.Separator)) {
-		return "~/" + filepath.ToSlash(strings.TrimPrefix(cleaned, home+string(filepath.Separator)))
-	}
-	return filepath.ToSlash(p)
+	return webviews.ShortenHome(s.state.Sources.Home, p)
 }
 
 func nowUnix() uint64 {
@@ -1350,10 +1342,7 @@ func nowUnix() uint64 {
 }
 
 func formatDay(ts uint64) string {
-	if ts == 0 {
-		return "never"
-	}
-	return time.Unix(int64(ts), 0).UTC().Format("2006-01-02") // #nosec G115 -- unix timestamp in range
+	return webviews.FormatDay(ts)
 }
 
 func formatRelTime(ts uint64) string {
@@ -1378,21 +1367,7 @@ func formatRelTime(ts uint64) string {
 }
 
 func humanBytes(n uint64) string {
-	const (
-		kib = 1024
-		mib = 1024 * kib
-		gib = 1024 * mib
-	)
-	switch {
-	case n >= gib:
-		return fmt.Sprintf("%.1f GiB", float64(n)/float64(gib))
-	case n >= mib:
-		return fmt.Sprintf("%.1f MiB", float64(n)/float64(mib))
-	case n >= kib:
-		return fmt.Sprintf("%.1f KiB", float64(n)/float64(kib))
-	default:
-		return fmt.Sprintf("%d B", n)
-	}
+	return webviews.HumanBytes(n)
 }
 
 func safeTailscaleLogin(h http.Header) string {

@@ -3,6 +3,7 @@ package webviews
 import (
 	"fmt"
 	"html/template"
+	"net/url"
 	"strings"
 
 	"github.com/n0mahd/mixtape/internal/core/kernel"
@@ -172,6 +173,212 @@ type Page struct {
 	PasskeyOnly        bool
 	UIGen              *uint64
 	RemoteOutsideHooks []RemoteOutsideHookRow
+
+	// LocalMode fields for prefix-safe read-only local serving under LocalOrigin.
+	// Base must be "" or "/<64-lowercase-hex>"; invalid values are ignored.
+	Base             string
+	LocalMode        bool
+	LocalOnline      bool
+	LocalStatusTitle string
+	HubOrigin        string
+	LiveHref         string
+}
+
+// IsValidBase reports whether base is empty or matches `/<64-lowercase-hex>`.
+func IsValidBase(base string) bool {
+	if base == "" {
+		return true
+	}
+	if len(base) != 65 || base[0] != '/' {
+		return false
+	}
+	for i := 1; i < len(base); i++ {
+		c := base[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// NormalizeBase returns base if it matches `/<64-lowercase-hex>`, or "" otherwise.
+func NormalizeBase(base string) string {
+	if base != "" && IsValidBase(base) {
+		return base
+	}
+	return ""
+}
+
+func hasASCIIControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isProtocolRelative(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	return strings.HasPrefix(trimmed, "//") ||
+		strings.HasPrefix(trimmed, `/\`) ||
+		strings.HasPrefix(trimmed, `\/`) ||
+		strings.HasPrefix(trimmed, `\\`)
+}
+
+// isSafeHTTPURL reports whether raw is a well-formed http:// or https:// URL
+// with a non-empty hostname and no ASCII control bytes or surrounding whitespace.
+func isSafeHTTPURL(raw string) bool {
+	if raw == "" || hasASCIIControl(raw) || strings.TrimSpace(raw) != raw {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return u.Hostname() != ""
+}
+
+// NormalizeHubOrigin validates and trims a Hub origin (`http://...` or `https://...`
+// with non-empty host and no path/query/fragment/userinfo/control bytes). Returns "" if invalid.
+func NormalizeHubOrigin(origin string) string {
+	if hasASCIIControl(origin) {
+		return ""
+	}
+	trimmed := strings.TrimRight(strings.TrimSpace(origin), "/")
+	if trimmed == "" || strings.ContainsAny(trimmed, "?#") {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return ""
+	}
+	if u.Host == "" || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// Route prefixes a root-relative path with base when base is a valid `/<64-lowercase-hex>`.
+// Allows only root-relative paths starting with `/` (not protocol-relative or backslash-leading),
+// fragment-only `#...`, or valid `http://`/`https://` URLs with a non-empty hostname.
+// Rejects ASCII control bytes and all other schemes/forms, returning "".
+func Route(base, path string) string {
+	if path == "" || hasASCIIControl(path) || isProtocolRelative(path) {
+		return ""
+	}
+	if strings.HasPrefix(path, "#") {
+		return path
+	}
+	if strings.HasPrefix(path, "/") {
+		safeBase := NormalizeBase(base)
+		if safeBase == "" {
+			return path
+		}
+		if path == safeBase ||
+			strings.HasPrefix(path, safeBase+"/") ||
+			strings.HasPrefix(path, safeBase+"?") ||
+			strings.HasPrefix(path, safeBase+"#") {
+			return path
+		}
+		return safeBase + path
+	}
+	if isSafeHTTPURL(path) {
+		return path
+	}
+	return ""
+}
+
+// HubURL resolves a root-relative path against hubOrigin (`hubOrigin + path`).
+// Returns "" if hubOrigin is invalid/empty, contains ASCII control bytes, or path does not
+// start with `/` or is protocol-relative/backslash-leading.
+func HubURL(hubOrigin, path string) string {
+	if hasASCIIControl(hubOrigin) || hasASCIIControl(path) {
+		return ""
+	}
+	if isProtocolRelative(path) || !strings.HasPrefix(path, "/") {
+		return ""
+	}
+	origin := NormalizeHubOrigin(hubOrigin)
+	if origin == "" {
+		return ""
+	}
+	return origin + path
+}
+
+// SafeArtifactHref validates an artifact open/file link.
+// In LocalMode, it NEVER prefixes Page.Base and only allows valid http:// or https:// URLs.
+// In Hub mode, it resolves via Route(base, href).
+func SafeArtifactHref(localMode bool, base, href string) string {
+	if localMode {
+		if isSafeHTTPURL(href) {
+			return href
+		}
+		return ""
+	}
+	return Route(base, href)
+}
+
+// SafeArtifactFrameSrc validates an artifact preview iframe src.
+// Allows valid http:// or https:// URLs in any mode, and `/a/...` paths in Hub mode only.
+func SafeArtifactFrameSrc(localMode bool, src string) string {
+	if src == "" || hasASCIIControl(src) || isProtocolRelative(src) || strings.TrimSpace(src) != src {
+		return ""
+	}
+	if isSafeHTTPURL(src) {
+		return src
+	}
+	if !localMode && strings.HasPrefix(src, "/a/") {
+		return src
+	}
+	return ""
+}
+
+// IsHubOnlyRoute reports whether a root-relative href belongs to a Hub-only rail section
+// (`/board`, `/machines`, `/cookies`, `/settings`).
+func IsHubOnlyRoute(href string) bool {
+	if hasASCIIControl(href) || isProtocolRelative(href) || !strings.HasPrefix(href, "/") {
+		return false
+	}
+	path := href
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	for _, prefix := range []string{"/board", "/machines", "/cookies", "/settings"} {
+		if path == prefix || strings.HasPrefix(path, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// SafeBase returns Base if it matches `/<64-lowercase-hex>`, or "" otherwise.
+func (p Page) SafeBase() string {
+	return NormalizeBase(p.Base)
+}
+
+// StaticBase returns the validated Base prefix used for versioned static assets.
+func (p Page) StaticBase() string {
+	return NormalizeBase(p.Base)
+}
+
+// NavHref resolves a rail or overview link: in LocalMode (or when a Hub-only route is
+// paired with a non-empty Base and HubOrigin), Hub-only routes point to HubOrigin,
+// while local-first routes are prefixed with Base via Route.
+func (p Page) NavHref(href string) string {
+	if hasASCIIControl(href) || isProtocolRelative(href) {
+		return ""
+	}
+	if IsHubOnlyRoute(href) && (p.LocalMode || (p.SafeBase() != "" && p.HubOrigin != "")) {
+		return HubURL(p.HubOrigin, href)
+	}
+	return Route(p.Base, href)
 }
 
 // HasSelectableMachines reports whether more than one non-disabled machine is in the scope picker.

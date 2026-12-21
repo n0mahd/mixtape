@@ -8,17 +8,22 @@
   </article>
   <aside class="aside">
     <dl class="facts">
-      <dt>Skill</dt><dd><a href="{{.SkillHref}}">{{.Skill}}</a></dd>
+      <dt>Skill</dt><dd><a href="{{route .Page.Base .SkillHref}}">{{.Skill}}</a></dd>
       <dt>File</dt><dd class="mono">{{breakable .Shown}}</dd>
     </dl>
     <button class="button-plain copy" type="button" data-copy="{{.Shown}}" hidden>Copy path</button>
-    {{if or .RenameHref .DeleteHref}}
+    {{if and .Page.LocalMode .Page.HubOrigin .Page.EditHref}}
     <div class="skill-menu file-actions">
-      {{if .RenameHref}}<a class="link-cap" href="{{.RenameHref}}">Rename…</a>{{end}}
-      {{if .DeleteHref}}<a class="link-cap warn" href="{{.DeleteHref}}">Delete…</a>{{end}}
+      <a class="link-cap" href="{{hubURL .Page.HubOrigin .Page.EditHref}}">Edit on Hub</a>
     </div>
     {{end}}
-    <a class="link-cap" href="{{.SkillHref}}">Back to the skill</a>
+    {{if or .RenameHref .DeleteHref}}
+    <div class="skill-menu file-actions">
+      {{if .RenameHref}}<a class="link-cap" href="{{route .Page.Base .RenameHref}}">Rename…</a>{{end}}
+      {{if .DeleteHref}}<a class="link-cap warn" href="{{route .Page.Base .DeleteHref}}">Delete…</a>{{end}}
+    </div>
+    {{end}}
+    <a class="link-cap" href="{{route .Page.Base .SkillHref}}">Back to the skill</a>
   </aside>
 </div>
 {{end}}

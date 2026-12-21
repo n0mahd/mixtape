@@ -50,31 +50,15 @@ func (s *Server) resolveInstructionPath(scopeStr, file string) (string, string, 
 }
 
 func scopeURLKey(sc kernel.Scope) string {
-	if sc.IsGlobal() {
-		return "global"
-	}
-	return sc.Project.String()
+	return webviews.ScopeURLKey(sc)
 }
 
 func humanDecimalBytes(n uint64) string {
-	if n < 1000 {
-		return fmt.Sprintf("%d B", n)
-	}
-	v := float64(n) / 1000.0
-	units := []string{"KB", "MB", "GB", "TB"}
-	u := 0
-	for v >= 1000.0 && u < len(units)-1 {
-		v /= 1000.0
-		u++
-	}
-	if v < 10.0 {
-		return fmt.Sprintf("%.1f %s", v, units[u])
-	}
-	return fmt.Sprintf("%.0f %s", v, units[u])
+	return webviews.HumanDecimalBytes(n)
 }
 
 func instructionDOM(scopeKey, fileName string) string {
-	return scopeKey + "--" + strings.ReplaceAll(fileName, ".", "-")
+	return webviews.InstructionDOM(scopeKey, fileName)
 }
 
 func (s *Server) buildInstructionPlace(snap *hubapi.Snapshot, scopeStr, file, back string) (webviews.InstructionPlace, []webviews.AgentMark) {

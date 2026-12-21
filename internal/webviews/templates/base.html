@@ -5,31 +5,33 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>{{if eq .Page.Section "/"}}Mixtape{{else}}{{.Page.Title}} · Mixtape{{end}}</title>
-<link rel="icon" href="{{assetURL "favicon.png"}}" type="image/png" sizes="64x64">
-<link rel="apple-touch-icon" href="{{assetURL "logo.png"}}">
-<link rel="manifest" href="/static/manifest.webmanifest">
-<meta name="application-name" content="Mixtape">
+<link rel="icon" href="{{assetURL "favicon.png" .Page.Base}}" type="image/png" sizes="64x64">
+<link rel="apple-touch-icon" href="{{assetURL "logo.png" .Page.Base}}">
+{{if not .Page.LocalMode}}<link rel="manifest" href="{{route .Page.Base "/static/manifest.webmanifest"}}">
+{{end}}<meta name="application-name" content="Mixtape">
 <meta name="theme-color" content="#E8E6E0" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#19191E" media="(prefers-color-scheme: dark)">
 {{if .Page.SignedIn}}<meta name="mixtape-csrf" content="{{.Page.CSRF}}">
-{{end}}<link rel="stylesheet" href="{{assetURL "mixtape.css"}}">
-<link rel="stylesheet" href="{{assetURL "optimistic.css"}}">
-<script src="{{assetURL "mixtape.js"}}"></script>
-{{if .Page.SignedIn}}<script src="{{assetURL "passkey.js"}}" defer></script>
-<script src="{{assetURL "optimistic.js"}}" defer></script>
+{{end}}<link rel="stylesheet" href="{{assetURL "mixtape.css" .Page.Base}}">
+<link rel="stylesheet" href="{{assetURL "optimistic.css" .Page.Base}}">
+<script src="{{assetURL "mixtape.js" .Page.Base}}"></script>
+{{if .Page.SignedIn}}<script src="{{assetURL "passkey.js" .Page.Base}}" defer></script>
+<script src="{{assetURL "optimistic.js" .Page.Base}}" defer></script>
 {{end}}{{block "scripts" .}}{{end}}
 </head>
-<body{{if .Page.UIGen}} data-ui-gen="{{.Page.UIGen}}"{{end}}>
+<body{{if .Page.SafeBase}} data-base="{{.Page.SafeBase}}"{{end}}{{if .Page.UIGen}} data-ui-gen="{{.Page.UIGen}}"{{end}}>
 <a class="skip" href="#main">Skip to content</a>
 <div class="frame">
   <header class="mobile-bar">
     <button type="button" class="rail-toggle" aria-label="Open navigation" aria-expanded="false" aria-controls="nav-rail" title="Open navigation"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg></button>
-    <a class="brand{{if eq .Page.Section "/"}} active{{end}}" href="/" aria-label="Mixtape home"{{if eq .Page.Section "/"}} aria-current="page"{{end}}>
-      <img class="brand-mark" src="{{assetURL "mark.svg"}}" alt="" width="24" height="24">
+    <a class="brand{{if eq .Page.Section "/"}} active{{end}}" href="{{route .Page.Base "/"}}" aria-label="Mixtape home"{{if eq .Page.Section "/"}} aria-current="page"{{end}}>
+      <img class="brand-mark" src="{{assetURL "mark.svg" .Page.Base}}" alt="" width="24" height="24">
       <span class="brand-word">MIXTAPE</span>
     </a>
-    {{if .Page.Sync}}
-    <a class="mobile-sync" href="/settings#sync" data-sync="{{.Page.Sync.Key}}" aria-label="Sync: {{.Page.Sync.Word}}" title="{{.Page.Sync.Title}}"><span class="led {{.Page.Sync.LED}}" aria-hidden="true"></span><span>{{.Page.Sync.Word}}</span></a>
+    {{if .Page.LocalMode}}
+    <span class="mobile-sync" data-sync="{{if .Page.LocalOnline}}synced{{else}}paused{{end}}" aria-label="{{if .Page.LocalOnline}}Local · Online{{else}}Local · Offline{{end}}" title="{{.Page.LocalStatusTitle}}"><span class="led {{if .Page.LocalOnline}}live{{else}}locked{{end}}" aria-hidden="true"></span><span>{{if .Page.LocalOnline}}Local · Online{{else}}Local · Offline{{end}}</span></span>
+    {{else if .Page.Sync}}
+    <a class="mobile-sync" href="{{.Page.NavHref "/settings#sync"}}" data-sync="{{.Page.Sync.Key}}" aria-label="Sync: {{.Page.Sync.Word}}" title="{{.Page.Sync.Title}}"><span class="led {{.Page.Sync.LED}}" aria-hidden="true"></span><span>{{.Page.Sync.Word}}</span></a>
     {{else if and .Page.CanSignIn (not .Page.SignedIn)}}
     <a class="mobile-signin" href="/signin" aria-label="Sign in" title="Sign in"><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span>Sign in</span></a>
     {{end}}
@@ -38,28 +40,39 @@
   <nav id="nav-rail" class="rail" aria-label="Mixtape sections">
     <div class="rail-inner">
       <div class="rail-head">
-        <a class="brand{{if eq .Page.Section "/"}} active{{end}}" href="/" aria-label="Mixtape home"{{if eq .Page.Section "/"}} aria-current="page"{{end}}>
-          <img class="brand-mark" src="{{assetURL "mark.svg"}}" alt="" width="24" height="24">
+        <a class="brand{{if eq .Page.Section "/"}} active{{end}}" href="{{route .Page.Base "/"}}" aria-label="Mixtape home"{{if eq .Page.Section "/"}} aria-current="page"{{end}}>
+          <img class="brand-mark" src="{{assetURL "mark.svg" .Page.Base}}" alt="" width="24" height="24">
           <span class="brand-word">MIXTAPE</span>
         </a>
         <button type="button" class="rail-close" data-nav-close aria-label="Close navigation" title="Close navigation"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
       </div>
       <ul class="nav">
         {{range .Page.Nav}}
-        <li{{if .Sep}} class="nav-sep"{{end}}><a href="{{.Href}}" title="{{.Label}}" aria-label="{{.Label}}"{{if .Active}} class="active" aria-current="page"{{end}}><span class="stripe{{if .Stripe}} stripe-{{.Stripe}}{{end}}" aria-hidden="true"></span>{{.Icon}}<span class="label">{{.Label}}</span>{{if gt .Badge 0}}<span class="nav-badge" aria-label="{{.Badge}} waiting on you">{{.Badge}}</span>{{end}}</a></li>
+        <li{{if .Sep}} class="nav-sep"{{end}}><a href="{{$.Page.NavHref .Href}}" title="{{.Label}}" aria-label="{{.Label}}"{{if .Active}} class="active" aria-current="page"{{end}}><span class="stripe{{if .Stripe}} stripe-{{.Stripe}}{{end}}" aria-hidden="true"></span>{{.Icon}}<span class="label">{{.Label}}</span>{{if gt .Badge 0}}<span class="nav-badge" aria-label="{{.Badge}} waiting on you">{{.Badge}}</span>{{end}}</a></li>
         {{end}}
       </ul>
       <div class="rail-foot">
-        {{with .Page.Sync}}
-        <a class="live-pill" href="/settings#sync" data-sync="{{.Key}}" aria-label="Sync: {{.Word}}" title="{{.Title}}"><span class="led {{.LED}}" aria-hidden="true"></span><span class="label">{{.Word}}</span></a>
+        {{if .Page.LocalMode}}
+        <span class="live-pill" data-sync="{{if .Page.LocalOnline}}synced{{else}}paused{{end}}" aria-label="{{if .Page.LocalOnline}}Local · Online{{else}}Local · Offline{{end}}" title="{{.Page.LocalStatusTitle}}"><span class="led {{if .Page.LocalOnline}}live{{else}}locked{{end}}" aria-hidden="true"></span><span class="label">{{if .Page.LocalOnline}}Local · Online{{else}}Local · Offline{{end}}</span></span>
+        <a class="foot-link desktop-only{{if eq .Page.Section "/_desktop/this-machine"}} active{{end}}" href="{{route .Page.Base "/_desktop/this-machine"}}" title="This machine's local sync and browser sign-ins" aria-label="This machine"{{if eq .Page.Section "/_desktop/this-machine"}} aria-current="page"{{end}}><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg><span class="label">This machine</span></a>
+        {{if .Page.HubOrigin}}
+        <a class="foot-link" href="{{hubURL .Page.HubOrigin "/settings"}}" title="Settings and passkeys" aria-label="Settings"><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span class="label">Settings</span></a>
         {{end}}
-        <a class="foot-link desktop-only{{if eq .Page.Section "/_desktop/this-machine"}} active{{end}}" href="/_desktop/this-machine" title="This machine's local sync and browser sign-ins" aria-label="This machine"{{if eq .Page.Section "/_desktop/this-machine"}} aria-current="page"{{end}}><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg><span class="label">This machine</span></a>
+        {{if .Page.LiveHref}}
+        <a class="foot-link" data-live-href href="{{.Page.LiveHref}}" title="View live on Hub" aria-label="View live on Hub"><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg><span class="label">View live on Hub</span></a>
+        {{end}}
+        {{else}}
+        {{with .Page.Sync}}
+        <a class="live-pill" href="{{$.Page.NavHref "/settings#sync"}}" data-sync="{{.Key}}" aria-label="Sync: {{.Word}}" title="{{.Title}}"><span class="led {{.LED}}" aria-hidden="true"></span><span class="label">{{.Word}}</span></a>
+        {{end}}
+        <a class="foot-link desktop-only{{if eq .Page.Section "/_desktop/this-machine"}} active{{end}}" href="{{route .Page.Base "/_desktop/this-machine"}}" title="This machine's local sync and browser sign-ins" aria-label="This machine"{{if eq .Page.Section "/_desktop/this-machine"}} aria-current="page"{{end}}><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg><span class="label">This machine</span></a>
         {{if .Page.CanSignIn}}
         {{if .Page.SignedIn}}
-        <a class="foot-link{{if eq .Page.Section "/settings"}} active{{end}}" href="/settings" title="Settings and passkeys" aria-label="Settings"{{if eq .Page.Section "/settings"}} aria-current="page"{{end}}><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span class="label">Settings</span></a>
+        <a class="foot-link{{if eq .Page.Section "/settings"}} active{{end}}" href="{{.Page.NavHref "/settings"}}" title="Settings and passkeys" aria-label="Settings"{{if eq .Page.Section "/settings"}} aria-current="page"{{end}}><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span class="label">Settings</span></a>
         <form method="post" action="/auth/signout" class="foot-form"><input type="hidden" name="csrf" value="{{.Page.CSRF}}"><button type="submit" class="foot-button" title="Sign out" aria-label="Sign out"><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg><span class="label">Sign out</span></button></form>
         {{else}}
         <a class="foot-link{{if eq .Page.Section "/signin"}} active{{end}}" href="/signin" title="{{if .Page.PasskeyOnly}}Sign in with a passkey{{else}}Sign in with a passkey to edit{{end}}" aria-label="{{if .Page.PasskeyOnly}}Sign in{{else}}Sign in to edit{{end}}"{{if eq .Page.Section "/signin"}} aria-current="page"{{end}}><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span class="label">{{if .Page.PasskeyOnly}}Sign in{{else}}Sign in to edit{{end}}</span></a>
+        {{end}}
         {{end}}
         {{end}}
         <div class="theme-switch" role="group" aria-label="Appearance">
@@ -88,12 +101,12 @@
     {{if ne .Page.Section "/"}}
     <header class="masthead">
       <div class="title-row">
-        {{if .Page.BackHref}}<a class="icon-button back-button" href="{{.Page.BackHref}}" title="Back" aria-label="Back"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></a>{{end}}
+        {{if .Page.BackHref}}<a class="icon-button back-button" href="{{route .Page.Base .Page.BackHref}}" title="Back" aria-label="Back"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></a>{{end}}
         {{if .Page.TitleStripe}}<span class="title-stripe stripe-{{.Page.TitleStripe}}" aria-hidden="true"></span>{{end}}<h1{{if .Page.IsDetail}} class="detail-title"{{end}}>{{.Page.Title}}</h1>
         {{if .Page.Totals}}<span class="title-totals" id="page-totals">{{.Page.Totals}}</span>{{end}}
-        {{if .Page.EditHref}}<a class="edit-button" href="{{.Page.EditHref}}" title="Edit" aria-label="Edit {{.Page.Title}}"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.17 6.81a1 1 0 0 0-3.98-3.98L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z"/><path d="m15 5 4 4"/></svg></a>{{end}}
+        {{if and .Page.EditHref (or (not .Page.LocalMode) .Page.HubOrigin)}}<a class="edit-button" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin .Page.EditHref}}{{else}}{{route .Page.Base .Page.EditHref}}{{end}}" title="{{if .Page.LocalMode}}Edit on Hub{{else}}Edit{{end}}" aria-label="{{if .Page.LocalMode}}Edit {{.Page.Title}} on Hub{{else}}Edit {{.Page.Title}}{{end}}"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.17 6.81a1 1 0 0 0-3.98-3.98L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z"/><path d="m15 5 4 4"/></svg></a>{{end}}
         {{if .Page.ShowScope}}
-        <form class="scope" method="get" action="{{.Page.Section}}">
+        <form class="scope" method="get" action="{{route .Page.Base .Page.Section}}">
           <span>Showing</span>
           <label class="sr" for="scope-pick">Scope</label>
           <select id="scope-pick" name="scope" data-autosubmit>

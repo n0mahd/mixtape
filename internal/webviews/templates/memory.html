@@ -1,5 +1,5 @@
 {{define "content"}}
-<form class="toolbar" method="get" action="/memory" role="search" data-live="#results">
+<form class="toolbar" method="get" action="{{route .Page.Base "/memory"}}" role="search" data-live="#results">
   <input type="hidden" name="scope" value="{{.Page.Scope}}">
   {{if .V.Select}}<input type="hidden" name="select" value="1">{{end}}
   <label class="sr" for="memory-search">Filter memory</label>
@@ -17,6 +17,10 @@
   {{if and .Page.SignedIn (not .V.Project) (gt .V.Total 0)}}
   <span class="tools">
     <a class="tool{{if .V.Select}} on{{end}}" href="{{.V.SelectHref}}"{{if .V.Select}} aria-current="true"{{end}}>{{if .V.Select}}Done{{else}}Select{{end}}</a>
+  </span>
+  {{else if and .Page.LocalMode .Page.HubOrigin}}
+  <span class="tools">
+    <a class="tool" href="{{hubURL .Page.HubOrigin "/memory?live=1"}}">Manage on Hub</a>
   </span>
   {{end}}
   <noscript><button type="submit">Apply</button></noscript>
@@ -45,7 +49,7 @@
         <span class="row-desc">Reviews recent sessions in the background to tidy memory, instructions, and skills.</span>
         {{end}}
       </span>
-      <a class="button-plain button-small" href="/settings#dreaming">{{if .Dream.Enabled}}Manage in Settings →{{else}}Configure in Settings →{{end}}</a>
+      {{if or (not .Page.LocalMode) .Page.HubOrigin}}<a class="button-plain button-small" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin "/settings#dreaming"}}{{else}}{{route .Page.Base "/settings#dreaming"}}{{end}}">{{if .Dream.Enabled}}Manage in Settings →{{else}}Configure in Settings →{{end}}</a>{{end}}
     </div>
   </section>
   {{end}}
@@ -71,7 +75,7 @@
           {{range $idx, $r := .V.Rows}}
           <li{{if and $.V.Select $.Page.SignedIn (not $.V.Project)}} class="pick"{{end}}{{if and (not $.V.Filtered) (ge $idx 15)}} hidden{{end}}>
             {{if and $.V.Select $.Page.SignedIn (not $.V.Project)}}<input class="pick-box" type="checkbox" form="bulk" name="f" value="{{$r.File}}" id="pick-{{add $idx 1}}"><label class="sr" for="pick-{{add $idx 1}}">Choose {{$r.Name}}</label>{{end}}
-            <a class="row" href="{{$r.Href}}"{{if $r.Description}} title="{{$r.Description}}"{{end}}>
+            <a class="row" href="{{route $.Page.Base $r.Href}}"{{if $r.Description}} title="{{$r.Description}}"{{end}}>
               <span class="row-main">
                 <span class="row-name">{{$r.Name}}</span>
               </span>

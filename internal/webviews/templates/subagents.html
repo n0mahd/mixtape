@@ -1,5 +1,5 @@
 {{define "content"}}
-{{if or .Page.SignedIn .V.Stored .V.Outside .V.RemoteOutside .V.Proposals.Rows}}
+{{if or .Page.SignedIn .Page.LocalMode .V.Stored .V.Outside .V.RemoteOutside .V.Proposals.Rows}}
 <div class="toolbar toolbar-end">
   {{if or .V.Stored .V.Outside .V.RemoteOutside .V.Proposals.Rows}}
   <div class="filter-wrap" role="search" data-js-only>
@@ -8,7 +8,7 @@
     <button type="button" class="button-plain button-small filter-clear" data-filter-clear="subagents-filter" hidden>Clear</button>
   </div>
   {{end}}
-  {{if .Page.SignedIn}}<span class="tools"><a class="tool tool-primary" href="/subagents/new">New subagent</a></span>{{end}}
+  {{if .Page.SignedIn}}<span class="tools"><a class="tool tool-primary" href="/subagents/new">New subagent</a></span>{{else if and .Page.LocalMode .Page.HubOrigin}}<span class="tools"><a class="tool" href="{{hubURL .Page.HubOrigin "/subagents?live=1"}}">Manage on Hub</a><a class="tool tool-primary" href="{{hubURL .Page.HubOrigin "/subagents/new"}}">New subagent</a></span>{{end}}
 </div>
 {{end}}
 <p class="toolbar-note page-note">Subagents for Claude Code (<span class="mono">~/.claude/agents</span>), Codex (<span class="mono">~/.codex/agents</span>), OpenCode, and Grok Build, synced across your machines.</p>
@@ -90,7 +90,7 @@
     {{else}}
     <ul class="rows" data-filterable>
       {{range .V.Stored}}
-      <li data-filter-text="{{.Name}} {{.Description}} {{.Problem}}"><a class="row" id="subagent-{{.Name}}" href="/subagents/{{.Name}}">
+      <li data-filter-text="{{.Name}} {{.Description}} {{.Problem}}"><a class="row" id="subagent-{{.Name}}" href="{{route $.Page.Base (printf "/subagents/%s" .Name)}}">
         <span class="row-main"><span class="row-name">{{.Name}}</span>{{if not .Problem}}<span class="row-desc">{{.Description}}</span>{{else}}<span class="row-desc warn">{{.Problem}}</span>{{end}}</span>
         {{if .Problem}}{{template "problem_icon.html" $}}{{end}}
         <span class="chev right" aria-hidden="true"></span>
@@ -152,6 +152,8 @@
             </div>
             {{else if and (not $.Page.SignedIn) $.Page.CanSignIn (or (eq .State "new") (eq .State "differs"))}}
             <a class="link-cap" href="/signin?next=/subagents%23outside">Sign in to import</a>
+            {{else if and $.Page.LocalMode $.Page.HubOrigin (or (eq .State "new") (eq .State "differs"))}}
+            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/subagents?live=1#outside"}}">Manage on Hub</a>
             {{end}}
           </div>
         </details>
@@ -209,6 +211,8 @@
             </div>
             {{else if and $.Page.CanSignIn (or (eq .State "new") (eq .State "differs"))}}
             <a class="link-cap" href="/signin?next=/subagents%23outside">Sign in to import</a>
+            {{else if and $.Page.LocalMode $.Page.HubOrigin (or (eq .State "new") (eq .State "differs"))}}
+            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/subagents?live=1#outside"}}">Manage on Hub</a>
             {{end}}
           </div>
         </details>

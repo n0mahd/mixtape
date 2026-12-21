@@ -43,5 +43,5 @@
     </ul>
   </details>
   {{end}}
-  {{if and (not .Page.SignedIn) .Page.CanSignIn}}<p class="place-none"><a href="{{.P.Signin}}">Sign in</a> to change which agents read it.</p>{{end}}
+  {{if and (not .Page.SignedIn) .Page.CanSignIn}}<p class="place-none"><a href="{{.P.Signin}}">Sign in</a> to change which agents read it.</p>{{else if and .Page.LocalMode .Page.HubOrigin}}<p class="place-none"><a class="link-cap" href="{{hubURL .Page.HubOrigin "/instructions?live=1"}}">Manage on Hub</a></p>{{end}}
 </div>{{end}}

@@ -11,8 +11,8 @@
       <span class="row-switch-slot" aria-hidden="true"></span>
       <span class="chev" aria-hidden="true"></span>
     </summary>
-    <div class="drawer" id="drawer-{{.R.Home}}--{{.R.Name}}"{{if .Place.Lazy .R}} data-drawer-src="{{.R.Href}}/drawer?{{.V.DrawerQuery}}"{{end}}>
-      {{if .Place.Lazy .R}}<p class="drawer-later"><a class="link-cap" href="{{.R.Href}}">Open {{.R.Name}}</a></p>{{else}}{{template "skill_drawer.html" .}}{{end}}
+    <div class="drawer" id="drawer-{{.R.Home}}--{{.R.Name}}"{{if .Place.Lazy .R}} data-drawer-src="{{route .Page.Base (printf "%s/drawer?%s" .R.Href .V.DrawerQuery)}}"{{end}}>
+      {{if .Place.Lazy .R}}<p class="drawer-later"><a class="link-cap" href="{{route .Page.Base .R.Href}}">Open {{.R.Name}}</a></p>{{else}}{{template "skill_drawer.html" .}}{{end}}
     </div>
   </details>
   {{if and .PlaceRow .PlaceRow.Switches}}

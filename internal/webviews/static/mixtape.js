@@ -1,5 +1,25 @@
 // Mixtape page behaviour. Loaded from /static so the CSP needs no inline script.
 (function () {
+  var BASE_RE = /^\/[0-9a-f]{64}$/;
+
+  function readBase(doc) {
+    var d = doc || document;
+    var body = d && d.body;
+    if (!body) return "";
+    var raw = body.getAttribute("data-base") || "";
+    return BASE_RE.test(raw) ? raw : "";
+  }
+
+  function stripBase(rawPath, base) {
+    var b = base === undefined ? readBase() : base;
+    if (!b) return rawPath;
+    if (typeof rawPath !== "string") return null;
+    if (rawPath === b) return "/";
+    if (rawPath.indexOf(b + "/") === 0) return rawPath.slice(b.length);
+    return null;
+  }
+
+(function () {
   var root = document.documentElement;
   var THEME_KEY = "mixtape.theme";
 
@@ -960,6 +980,7 @@
   var isDesktopApp = /\bMixtapeDesktop\//.test(navigator.userAgent);
   if (!isDesktopApp && "serviceWorker" in navigator && window.isSecureContext && document.querySelector('link[rel="manifest"]')) {
     window.addEventListener("load", function () {
+      if (readBase()) return;
       navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function () { /* not installable here */ });
     });
   }
@@ -1334,6 +1355,12 @@
   function init() {
     var body = document.body;
     if (!body) return;
+    var BASE = readBase();
+    var eventsURL = BASE + "/ui/events";
+    function stripBasePath(p) {
+      var stripped = stripBase(p || "/", BASE);
+      return stripped === null ? (p || "/") : stripped;
+    }
     var hasUIGen = body.hasAttribute("data-ui-gen");
     var hasCSRF = !!document.querySelector('meta[name="mixtape-csrf"]');
     if (!hasUIGen && !hasCSRF) return;
@@ -1342,7 +1369,7 @@
 
     // Defense-in-depth alongside server-side Page::ui_gen gating: never auto-reload
     // editors, wizards, review/approval ceremonies, or POST-rendered pair pages.
-    var pageAllowsLiveRefresh = hasUIGen && isLiveRefreshPath(window.location.pathname || "/");
+    var pageAllowsLiveRefresh = hasUIGen && isLiveRefreshPath(stripBasePath(window.location.pathname || "/"));
 
     var es = null;
     var dirty = false;
@@ -1533,7 +1560,7 @@
         retryTimer = 0;
         if (authFailed || navigating || document.hidden || es) return;
         if (needsAuthProbe && window.fetch) {
-          fetch("/ui/events", {
+          fetch(eventsURL, {
             method: "HEAD",
             credentials: "same-origin",
             cache: "no-store",
@@ -1580,7 +1607,7 @@
       }
       var stream;
       try {
-        stream = new EventSource("/ui/events");
+        stream = new EventSource(eventsURL);
       } catch (e) {
         return;
       }
@@ -1746,7 +1773,7 @@
       if (typeof detail.uiGen === "number" && Number.isFinite(detail.uiGen) && detail.uiGen > currentGen) {
         currentGen = detail.uiGen;
       }
-      pageAllowsLiveRefresh = !!(detail.hasUIGen && isLiveRefreshPath(window.location.pathname || "/"));
+      pageAllowsLiveRefresh = !!(detail.hasUIGen && isLiveRefreshPath(stripBasePath(window.location.pathname || "/")));
       if (pageAllowsLiveRefresh && !es && !connectTimer && !retryTimer && !document.hidden && !authFailed && !navigating) {
         connect(false);
       }
@@ -3058,7 +3085,9 @@
   }
 
   function isEligiblePath(rawPath) {
-    var parsed = normalizeRoutePath(rawPath);
+    var stripped = stripBase(rawPath);
+    if (stripped === null) return false;
+    var parsed = normalizeRoutePath(stripped);
     if (!parsed) return false;
     if (matchesSkipPrefix(parsed.raw) || matchesSkipPrefix(asciiLower(parsed.raw))) return false;
     if (parsed.segments.length > 0) {
@@ -3088,7 +3117,8 @@
       return false;
     }
     if (isEligiblePath(u.pathname)) return true;
-    var parsed = normalizeRoutePath(u.pathname);
+    var stripped = stripBase(u.pathname);
+    var parsed = stripped !== null ? normalizeRoutePath(stripped) : null;
     return !!(parsed && (parsed.normalized === "/board" || parsed.normalized === "/artifacts"));
   }
 
@@ -3182,6 +3212,9 @@
 
   function isCompatibleDocument(freshDoc) {
     if (!freshDoc || !freshDoc.getElementById("main") || !freshDoc.getElementById("nav-rail")) return false;
+    var curBase = readBase();
+    var freshBase = readBase(freshDoc);
+    if (curBase !== freshBase) return false;
     // Signed-in state must match so passkey.js / optimistic.js and rail controls stay in sync.
     var curSignedIn = !!document.querySelector('meta[name="mixtape-csrf"]');
     var freshSignedIn = !!freshDoc.querySelector('meta[name="mixtape-csrf"]');
@@ -3312,7 +3345,7 @@
         }
         return result;
       });
-    }, function () {
+    }).catch(function () {
       dropEntry();
       return null;
     });
@@ -3453,15 +3486,15 @@
       // Sync LED pills (handle appear / disappear / update cleanly).
       var mobileBar = document.querySelector(".mobile-bar");
       syncSyncPill(
-        mobileBar ? mobileBar.querySelector("a.mobile-sync") : null,
-        freshDoc.querySelector(".mobile-bar a.mobile-sync"),
+        mobileBar ? mobileBar.querySelector(".mobile-sync") : null,
+        freshDoc.querySelector(".mobile-bar .mobile-sync"),
         mobileBar,
         null
       );
       var railFoot = document.querySelector("#nav-rail .rail-foot");
       syncSyncPill(
-        railFoot ? railFoot.querySelector("a.live-pill") : null,
-        freshDoc.querySelector("#nav-rail .rail-foot a.live-pill"),
+        railFoot ? railFoot.querySelector(".live-pill") : null,
+        freshDoc.querySelector("#nav-rail .rail-foot .live-pill"),
         railFoot,
         railFoot ? railFoot.firstElementChild : null
       );
@@ -3537,6 +3570,41 @@
       var match = freshFootByHref[a.getAttribute("href")];
       if (match) syncActiveAttrs(a, match);
     });
+
+    // LocalMode "View live on Hub" link: sync href (http:/https: only) and insert/remove cleanly.
+    var curFoot = document.querySelector("#nav-rail .rail-foot");
+    var curLive = curFoot ? curFoot.querySelector("a[data-live-href]") : null;
+    var freshLive = freshDoc.querySelector("#nav-rail .rail-foot a[data-live-href]");
+    var safeLiveHref = "";
+    if (freshLive) {
+      var rawLiveHref = (freshLive.getAttribute("href") || "").trim();
+      var hasCtrl = false;
+      for (var ci = 0; ci < rawLiveHref.length; ci++) {
+        var code = rawLiveHref.charCodeAt(ci);
+        if (code < 0x20 || code === 0x7f) { hasCtrl = true; break; }
+      }
+      if (rawLiveHref && !hasCtrl) {
+        try {
+          var liveURL = new URL(rawLiveHref);
+          if ((liveURL.protocol === "http:" || liveURL.protocol === "https:") && liveURL.hostname) {
+            safeLiveHref = rawLiveHref;
+          }
+        } catch (_) {}
+      }
+    }
+    if (safeLiveHref) {
+      if (curLive) {
+        curLive.setAttribute("href", safeLiveHref);
+      } else if (curFoot) {
+        var importedLive = document.importNode(freshLive, true);
+        importedLive.setAttribute("href", safeLiveHref);
+        var themeSwitch = curFoot.querySelector(".theme-switch");
+        if (themeSwitch) curFoot.insertBefore(importedLive, themeSwitch);
+        else curFoot.appendChild(importedLive);
+      }
+    } else if (curLive) {
+      curLive.remove();
+    }
   }
 
   function scrollForURL(urlStr) {
@@ -3867,9 +3935,15 @@
       lastKnownGen = gen;
     }
     if (!hubRestarted && topic === "board") {
+      var base = readBase();
+      var homePath = base ? base + "/" : "/";
+      var boardPath = base ? base + "/board" : "/board";
       var keysToDrop = [];
       cache.forEach(function (_val, key) {
-        if (key === "/" || key.indexOf("/?") === 0 || key === "/board" || key.indexOf("/board?") === 0 || key.indexOf("/board/") === 0) {
+        if (
+          key === homePath || key.indexOf(homePath + "?") === 0 || (base && key === base) ||
+          key === boardPath || key.indexOf(boardPath + "?") === 0 || key.indexOf(boardPath + "/") === 0
+        ) {
           keysToDrop.push(key);
         }
       });
@@ -3883,4 +3957,5 @@
   window.addEventListener("pageshow", function (event) {
     if (event.persisted) clearCache();
   });
+})();
 })();

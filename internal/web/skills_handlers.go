@@ -45,29 +45,11 @@ func parseSkillHome(raw string) (catalog.SkillHome, bool) {
 }
 
 func skillHomeKey(h catalog.SkillHome) string {
-	switch h.Kind {
-	case catalog.SkillHomePrivate:
-		return "private"
-	case catalog.SkillHomePublic:
-		return "public"
-	case catalog.SkillHomeProject:
-		return h.Project.String()
-	default:
-		return "private"
-	}
+	return webviews.SkillHomeKey(h)
 }
 
 func skillLivesIn(h catalog.SkillHome) string {
-	switch h.Kind {
-	case catalog.SkillHomePrivate:
-		return "Global, private"
-	case catalog.SkillHomePublic:
-		return "Global, public"
-	case catalog.SkillHomeProject:
-		return fmt.Sprintf("The %s repo", h.Project.String())
-	default:
-		return "Global, private"
-	}
+	return webviews.SkillLivesIn(h)
 }
 
 func (s *Server) skillRepoRoot(home catalog.SkillHome) (string, catalog.RepoKind, bool) {

@@ -18,8 +18,12 @@
     </dl>
     {{if .Page.SignedIn}}
     {{template "confirm_send_remove" (sendRemove "Delete subagent" (printf "/subagents/%s/delete" .V.Name) .Page.CSRF "Delete " .V.Name "? Git keeps the history, and Mixtape removes it from your machines." "Delete" "aside-remove" "" "")}}
+    {{else if and .Page.LocalMode .Page.HubOrigin .Page.EditHref}}
+    <div class="aside-tools">
+      <a class="button-plain button-small" href="{{hubURL .Page.HubOrigin .Page.EditHref}}">Edit on Hub</a>
+    </div>
     {{end}}
-    <a class="link-cap" href="/subagents">All subagents</a>
+    <a class="link-cap" href="{{route .Page.Base "/subagents"}}">All subagents</a>
   </aside>
 </div>
 {{end}}

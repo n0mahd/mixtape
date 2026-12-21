@@ -29,12 +29,13 @@
       </dl>
       {{end}}
       {{with .R.DrawerMachines}}
-      <p class="drawer-machines"><span>{{.Headline}}</span>{{if .Detail}} · <span>{{.Detail}}</span>{{end}}{{if .ManageHref}} · <a class="link-cap" href="{{.ManageHref}}">Manage machines</a>{{end}}</p>
+      <p class="drawer-machines"><span>{{.Headline}}</span>{{if .Detail}} · <span>{{.Detail}}</span>{{end}}{{if and .ManageHref (or (not $.Page.LocalMode) $.Page.HubOrigin)}} · <a class="link-cap" href="{{if $.Page.LocalMode}}{{hubURL $.Page.HubOrigin .ManageHref}}{{else}}{{route $.Page.Base .ManageHref}}{{end}}">Manage machines</a>{{end}}</p>
       {{end}}
       <div class="drawer-foot"{{if .PlaceRow}} id="foot-{{.PlaceRow.DOM}}"{{end}}>
         <span class="mono muted">{{if .R.Path}}{{breakable .R.Path}}{{if eq .R.Files 1}} · 1 more file{{else if gt .R.Files 1}} · {{.R.Files}} more files{{end}}{{end}}{{if .R.AlsoGlobal}} · also global{{end}}{{if and .PlaceRow .PlaceRow.Badge}} · used in {{lower .PlaceRow.Badge}}{{end}}</span>
         <span class="drawer-links">
-          {{if .R.Href}}<a class="link-cap" href="{{.R.Href}}">Read the skill</a>{{end}}
+          {{if .R.Href}}<a class="link-cap" href="{{route .Page.Base .R.Href}}">Read the skill</a>{{end}}
+          {{if and .Page.LocalMode .Page.HubOrigin .R.Href}}<a class="link-cap" href="{{hubURL .Page.HubOrigin (printf "%s/edit" .R.Href)}}">Edit on Hub</a>{{end}}
           {{if .R.GitHubURL}}<a class="link-cap" href="{{.R.GitHubURL}}" target="_blank" rel="noopener noreferrer">Open on GitHub</a><button type="button" class="link-cap link-button" data-copy="{{.R.GitHubURL}}" data-js-only>Copy URL</button>{{end}}
           {{if and .Page.SignedIn .R.Home (ne .R.Home "public")}}<a class="link-cap warn" href="/skills/confirm?action=delete&amp;s={{.R.Home}}%2F{{.R.Name}}&amp;back={{.V.BackEnc}}">Delete…</a>{{end}}
         </span>

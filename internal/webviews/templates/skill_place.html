@@ -75,5 +75,5 @@
     </form>
     {{end}}
   </div>
-  {{if .P.CanSignIn}}<p class="place-none"><a href="{{.P.Signin}}">Sign in</a> to change who gets it.</p>{{end}}
+  {{if .P.CanSignIn}}<p class="place-none"><a href="{{.P.Signin}}">Sign in</a> to change who gets it.</p>{{else if and .Page.LocalMode .Page.HubOrigin .P.Action}}<p class="place-none"><a class="link-cap" href="{{hubURL .Page.HubOrigin .P.Action}}">Manage on Hub</a></p>{{end}}
 </div>{{end}}

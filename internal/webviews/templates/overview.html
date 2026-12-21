@@ -15,7 +15,7 @@
       {{end}}
     </span>
   </div>
-  <a class="button-ink button-small" href="/board">Open board</a>
+  {{if or (not $.Page.LocalMode) $.Page.HubOrigin}}<a class="button-ink button-small" href="{{$.Page.NavHref "/board"}}">Open board</a>{{end}}
 </section>
 {{end}}
 
@@ -27,7 +27,7 @@
     <li><div class="row static step{{if .Done}} done{{end}}">
       <span class="step-mark">{{if .Done}}<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Done"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>{{else}}<span aria-hidden="true">{{.Num}}</span>{{end}}</span>
       <span class="row-main"><span class="row-name plain">{{.Title}}</span><span class="row-desc wrap{{if .Warn}} warn{{end}}">{{.Detail}}</span></span>
-      {{if eq .OfferKind "link"}}<a class="{{if .Primary}}button-ink{{else}}button-plain{{end}} button-small" href="{{.OfferHref}}">{{.OfferLbl}}</a>
+      {{if eq .OfferKind "link"}}<a class="{{if .Primary}}button-ink{{else}}button-plain{{end}} button-small" href="{{$.Page.NavHref .OfferHref}}">{{.OfferLbl}}</a>
       {{else if eq .OfferKind "verify"}}<button class="{{if .Primary}}button-ink{{else}}button-plain{{end}} button-small" type="button" data-delegation-unlock>Turn on sync</button>
       {{end}}
     </div></li>
@@ -40,7 +40,7 @@
 {{if .V.Tiles}}
 <section class="tiles" aria-label="What Mixtape holds">
   {{range .V.Tiles}}
-  <a class="tile{{if not .Stripe}} unstriped{{end}}" href="{{.Href}}">{{if .Stripe}}<span class="stripe-bar stripe-{{.Stripe}}" aria-hidden="true"></span>{{end}}<span class="count">{{.Count}}</span><span class="label">{{.Label}}</span><span class="detail">{{.Detail}}</span></a>
+  <a class="tile{{if not .Stripe}} unstriped{{end}}" href="{{$.Page.NavHref .Href}}">{{if .Stripe}}<span class="stripe-bar stripe-{{.Stripe}}" aria-hidden="true"></span>{{end}}<span class="count">{{.Count}}</span><span class="label">{{.Label}}</span><span class="detail">{{.Detail}}</span></a>
   {{end}}
 </section>
 {{end}}
@@ -76,7 +76,7 @@
       {{end}}</li>
       {{end}}
       {{range .V.NoticesIn "sync"}}
-      <li><a class="row" href="{{.Href}}"><span class="row-main"><span class="row-name plain">{{.Text}}</span></span><span class="link-cap">{{.Action}}</span></a></li>
+      <li><a class="row" href="{{$.Page.NavHref .Href}}"><span class="row-main"><span class="row-name plain">{{.Text}}</span></span><span class="link-cap">{{.Action}}</span></a></li>
       {{end}}
     </ul>
   </div>
@@ -86,13 +86,13 @@
     {{if $grouped}}<h3 class="review-group-head">Flags &amp; problems</h3>{{end}}
     <ul class="rows">
       {{range .V.Flagged}}
-      <li><a class="row" href="{{.Href}}" data-flagged>{{template "flag_icon.html" $}}<span class="row-main"><span class="row-name plain">{{.What}} {{.Name}}</span><span class="row-desc">{{.Summary}}</span></span><span class="link-cap">Review</span></a></li>
+      <li><a class="row" href="{{$.Page.NavHref .Href}}" data-flagged>{{template "flag_icon.html" $}}<span class="row-main"><span class="row-name plain">{{.What}} {{.Name}}</span><span class="row-desc">{{.Summary}}</span></span><span class="link-cap">Review</span></a></li>
       {{end}}
       {{range .V.Repairs}}
       <li>{{if and $.Page.SignedIn (ne .Action "pair")}}<form class="row static" method="post" action="/hooks/global/{{.Name}}/{{.Action}}" data-send-on-save data-repair="{{.Name}}"><input type="hidden" name="csrf" value="{{$.Page.CSRF}}">{{else}}<div class="row static" data-repair="{{.Name}}">{{end}}{{template "problem_icon.html" $}}<span class="row-main"><span class="row-name plain">{{if eq .Action "script"}}{{.Name}} calls a script outside Mixtape{{else}}{{.Name}} needs a file outside Mixtape{{end}}</span><span class="row-desc{{if ne .Action "pair"}} mono{{end}}">{{if not .Why}}{{breakable .Script}}{{else}}{{breakable .Why}}{{end}}</span></span>{{if and $.Page.SignedIn (ne .Action "pair")}}{{if eq .Action "script"}}<button class="button-ink button-small" type="submit" aria-label="Import the script {{.Name}} calls">Import</button>{{else}}<button class="button-plain button-small" type="submit">This machine only</button>{{end}}<p class="marginalia warn-note" data-error hidden role="alert"></p></form>{{else}}</div>{{end}}</li>
       {{end}}
       {{range .V.NoticesIn "attention"}}
-      <li><a class="row" href="{{.Href}}"><span class="row-main"><span class="row-name plain">{{.Text}}</span></span><span class="link-cap">{{.Action}}</span></a></li>
+      <li><a class="row" href="{{$.Page.NavHref .Href}}"><span class="row-main"><span class="row-name plain">{{.Text}}</span></span><span class="link-cap">{{.Action}}</span></a></li>
       {{end}}
       {{range .V.Problems}}
       <li><div class="row static"><span class="row-flag-icon" role="img" aria-label="Problem" title="Problem"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span><span class="row-main"><span class="row-name plain">{{.Message}}</span><span class="row-desc mono">{{breakable .Path}}</span></span></div></li>
@@ -105,10 +105,10 @@
     {{if $grouped}}<h3 class="review-group-head">Incoming &amp; updates</h3>{{end}}
     <ul class="rows">
       {{range .Held}}
-      <li><a class="row" href="{{.Href}}" data-held="{{.Name}}">{{if not .Flags}}{{template "problem_icon.html" $}}{{else}}{{template "flag_icon.html" $}}{{end}}<span class="row-main"><span class="row-name plain">Skill update {{.Name}} waits for you</span><span class="row-desc">{{.Reason}} · not synced on its own · <span class="mono">{{.Source}}</span></span></span><span class="link-cap">Review</span></a></li>
+      <li><a class="row" href="{{$.Page.NavHref .Href}}" data-held="{{.Name}}">{{if not .Flags}}{{template "problem_icon.html" $}}{{else}}{{template "flag_icon.html" $}}{{end}}<span class="row-main"><span class="row-name plain">Skill update {{.Name}} waits for you</span><span class="row-desc">{{.Reason}} · not synced on its own · <span class="mono">{{.Source}}</span></span></span><span class="link-cap">Review</span></a></li>
       {{end}}
       {{range .V.NoticesIn "incoming"}}
-      <li><a class="row" href="{{.Href}}"><span class="row-main"><span class="row-name plain">{{.Text}}</span></span><span class="link-cap">{{.Action}}</span></a></li>
+      <li><a class="row" href="{{$.Page.NavHref .Href}}"><span class="row-main"><span class="row-name plain">{{.Text}}</span></span><span class="link-cap">{{.Action}}</span></a></li>
       {{end}}
     </ul>
   </div>
