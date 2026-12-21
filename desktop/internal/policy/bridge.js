@@ -3,6 +3,7 @@
   var BACKEND_NAME = __BACKEND_NAME__;
   var CREDENTIAL_BACKEND = __CREDENTIAL_BACKEND__;
   var BRIDGE_NONCE = __BRIDGE_NONCE__;
+  var LOCAL_MODE_ENABLED = __LOCAL_MODE_ENABLED__;
   if (window !== window.top || window.location.origin !== HUB_ORIGIN) return;
   if (!BRIDGE_NONCE || typeof BRIDGE_NONCE !== "string") return;
 
@@ -97,8 +98,11 @@
   var btoaFn = window.btoa.bind(window);
   var StringFromCharCode = String.fromCharCode;
   var decodeURIComponentFn = window.decodeURIComponent;
+  var URLCtor = window.URL;
+  var URLSearchParamsCtor = window.URLSearchParams;
   var addDocListener = document.addEventListener.bind(document);
   var removeDocListener = document.removeEventListener.bind(document);
+  var addWinListener = window.addEventListener.bind(window);
 
   function hasInvalidPercentEscape(s) {
     for (var i = 0; i < s.length; i++) {
@@ -309,9 +313,9 @@
   }
 
   if (!window.__MIXTAPE_DESKTOP__) {
-    var desktopApi =
+    var apiObj =
       window.location.pathname === "/_desktop/this-machine"
-        ? ObjectFreeze({
+        ? {
             getStatus: function () { return callDesktopIpc("get_status", {}); },
             syncNow: function () { return callDesktopIpc("sync_now", {}); },
             cliStatus: function () { return callDesktopIpc("cli_status", {}); },
@@ -346,14 +350,20 @@
             installAppUpdate: function () { return callDesktopIpc("install_app_update", {}); },
             restartToUpdate: function () { return callDesktopIpc("restart_to_update", {}); },
             onUpdateStatusChanged: onUpdateStatusChanged
-          })
-        : ObjectFreeze({
+          }
+        : {
             getUpdateStatus: function () { return callDesktopIpc("get_update_status", {}); },
             checkForUpdates: function () { return callDesktopIpc("check_for_updates", {}); },
             installAppUpdate: function () { return callDesktopIpc("install_app_update", {}); },
             restartToUpdate: function () { return callDesktopIpc("restart_to_update", {}); },
             onUpdateStatusChanged: onUpdateStatusChanged
-          });
+          };
+    if (LOCAL_MODE_ENABLED) {
+      apiObj.openLocal = function (path) {
+        return callDesktopIpc("open_local", { path: typeof path === "string" ? path : "/" });
+      };
+    }
+    var desktopApi = ObjectFreeze(apiObj);
     try {
       ObjectDefineProperty(window, "__MIXTAPE_DESKTOP__", {
         value: desktopApi,
@@ -364,6 +374,191 @@
     } catch (_) {
       window.__MIXTAPE_DESKTOP__ = desktopApi;
     }
+  }
+
+  if (LOCAL_MODE_ENABLED) {
+    var hasUnsavedFormEdits = false;
+    var isEditableInput = function (node) {
+      var el = node && node.nodeType === 3 ? node.parentElement : node;
+      if (!el || el.nodeType !== 1) return false;
+      var tag = (el.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+      if (el.isContentEditable) return true;
+      return false;
+    };
+    var onFormEdit = function (event) {
+      var raw = event && event.target;
+      var el = raw && raw.nodeType === 3 ? raw.parentElement : raw;
+      if (!isEditableInput(el)) return;
+      if (el.closest && el.closest("form[data-optimistic], form[data-live], [data-no-dirty]")) return;
+      if (el.matches && el.matches("select[data-autosubmit]")) return;
+      hasUnsavedFormEdits = true;
+    };
+    var resetDirty = function () { hasUnsavedFormEdits = false; };
+    addDocListener("input", onFormEdit, true);
+    addDocListener("change", onFormEdit, true);
+    addDocListener("reset", resetDirty, true);
+    addDocListener("submit", function (event) {
+      if (event && !event.defaultPrevented) hasUnsavedFormEdits = false;
+    }, true);
+    addDocListener("mixtape:navigated", resetDirty, true);
+    addWinListener("pageshow", resetDirty, true);
+    addWinListener("popstate", resetDirty, true);
+
+    var isFormDirty = function () {
+      if (hasUnsavedFormEdits) return true;
+      if (document.documentElement && document.documentElement.hasAttribute("data-saving")) return true;
+      try {
+        if (document.querySelector('form[data-dirty="true"], form[data-dirty="1"], [data-unsaved="true"]')) return true;
+      } catch (_) {}
+      return false;
+    };
+
+    var hasLiveQueryParam = function (search) {
+      if (!search) return false;
+      try {
+        var params = new URLSearchParamsCtor(search);
+        var vals = params.getAll("live");
+        for (var i = 0; i < vals.length; i++) {
+          if (vals[i] === "1") return true;
+        }
+      } catch (_) {
+        return true;
+      }
+      return false;
+    };
+
+    var isLocalFirstPath = function (rawPathname, rawSearch) {
+      if (typeof rawPathname !== "string" || rawPathname.charAt(0) !== "/") return false;
+      if (hasLiveQueryParam(rawSearch || "")) return false;
+      if (rawPathname.indexOf("//") !== -1 || rawPathname.indexOf("\\") !== -1 || rawPathname.indexOf("\u0000") !== -1) return false;
+      if (isUntrustedArtifactPath(rawPathname)) return false;
+
+      var current = rawPathname;
+      for (var pass = 0; pass < 2; pass++) {
+        if (hasInvalidPercentEscape(current)) return false;
+        if (current.indexOf("%") === -1) break;
+        var next;
+        try {
+          next = decodeURIComponentFn(current);
+        } catch (_) {
+          return false;
+        }
+        if (next.indexOf("\\") !== -1 || next.indexOf("\u0000") !== -1) return false;
+        if (next === current) break;
+        current = next;
+      }
+      if (current.indexOf("\\") !== -1 || current.indexOf("\u0000") !== -1 || current.indexOf("%") !== -1) return false;
+      if (current === "/") return true;
+      if (current.charAt(current.length - 1) === "/") return false;
+      if (current === "/_desktop/this-machine") return true;
+
+      var parts = current.slice(1).split("/");
+      for (var i = 0; i < parts.length; i++) {
+        if (!parts[i] || parts[i] === "." || parts[i] === "..") return false;
+      }
+      var section = parts[0];
+      var n = parts.length;
+      if (section === "mcp") {
+        return n === 1;
+      }
+      if (section === "skills") {
+        if (n === 1) return true;
+        var s1 = asciiLower(parts[1]);
+        if (s1 === "new" || s1 === "edit" || s1 === "delete" || s1 === "import" || s1 === "updates" || s1 === "add-github" || s1 === "confirm" || s1 === "bulk" || s1 === "tidy" || s1 === "rename" || s1 === "add") {
+          return false;
+        }
+        if (n === 3) {
+          var s2 = asciiLower(parts[2]);
+          if (s2 === "new" || s2 === "edit" || s2 === "delete" || s2 === "import" || s2 === "updates" || s2 === "add-github" || s2 === "confirm" || s2 === "bulk" || s2 === "tidy" || s2 === "rename" || s2 === "add" || s2 === "update" || s2 === "duplicate" || s2 === "agents" || s2 === "machines" || s2 === "use") {
+            return false;
+          }
+          return true;
+        }
+        if (n === 4 && asciiLower(parts[3]) === "drawer") return true;
+        if (n >= 5 && asciiLower(parts[3]) === "files") return true;
+        return false;
+      }
+      if (section === "instructions") {
+        if (n === 1) return true;
+        if (n === 3) {
+          var i1 = asciiLower(parts[1]);
+          var i2 = asciiLower(parts[2]);
+          if (i1 === "new" || i1 === "edit" || i1 === "delete" || i1 === "import" || i1 === "claude-agents-md") return false;
+          if (i2 === "new" || i2 === "edit" || i2 === "delete" || i2 === "import" || i2 === "agents") return false;
+          return true;
+        }
+        return false;
+      }
+      if (section === "memory") {
+        if (n === 1) return true;
+        if (n === 2) {
+          var m1 = asciiLower(parts[1]);
+          return m1 !== "new" && m1 !== "edit" && m1 !== "delete" && m1 !== "import" && m1 !== "confirm" && m1 !== "bulk" && m1 !== "dream" && m1 !== "duplicate";
+        }
+        return false;
+      }
+      if (section === "hooks") {
+        if (n === 1) return true;
+        if (n === 3) {
+          var h1 = asciiLower(parts[1]);
+          var h2 = asciiLower(parts[2]);
+          if (h1 === "new" || h1 === "edit" || h1 === "delete" || h1 === "import") return false;
+          if (h2 === "new" || h2 === "edit" || h2 === "delete" || h2 === "import" || h2 === "enabled" || h2 === "script" || h2 === "machine") return false;
+          return true;
+        }
+        return false;
+      }
+      if (section === "subagents") {
+        if (n === 1) return true;
+        if (n === 2) {
+          var sub1 = asciiLower(parts[1]);
+          return sub1 !== "new" && sub1 !== "edit" && sub1 !== "delete" && sub1 !== "import";
+        }
+        return false;
+      }
+      if (section === "artifacts") {
+        if (n === 1) return true;
+        if (n === 2) {
+          var a1 = asciiLower(parts[1]);
+          return a1 !== "domains" && a1 !== "upload" && a1 !== "new" && a1 !== "edit" && a1 !== "delete" && a1 !== "import";
+        }
+        return false;
+      }
+      return false;
+    };
+
+    addDocListener("click", function (event) {
+      if (!event || event.defaultPrevented) return;
+      if (window !== window.top || window.location.origin !== HUB_ORIGIN) return;
+      if (isUntrustedArtifactPath(window.location.pathname || "")) return;
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      if (activePasskeyCeremonies > 0 || window.__MIXTAPE_PASSKEY_BUSY__) return;
+      if (isFormDirty()) return;
+
+      var target = event.target;
+      var el = target && target.nodeType === 3 ? target.parentElement : target;
+      if (!el || typeof el.closest !== "function") return;
+      var link = el.closest("#nav-rail a[href], .mobile-bar a.brand[href]");
+      if (!link) return;
+      if (link.hasAttribute("data-live-only") || link.closest("[data-live-only]")) return;
+      if (link.hasAttribute("download")) return;
+      var linkTarget = link.getAttribute("target");
+      if (linkTarget && linkTarget !== "_self") return;
+
+      var u;
+      try {
+        u = new URLCtor(link.href, window.location.href);
+      } catch (_) {
+        return;
+      }
+      if (u.origin !== HUB_ORIGIN) return;
+      if (!isLocalFirstPath(u.pathname, u.search)) return;
+
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      callDesktopIpc("open_local", { path: u.pathname + u.search + u.hash }).catch(function () {});
+    }, true);
   }
 
   function nativeStatus(allowIds) {

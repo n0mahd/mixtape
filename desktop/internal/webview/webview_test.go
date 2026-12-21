@@ -307,3 +307,356 @@ func TestErrorRecoveryHTMLSanitizationAndPinning(t *testing.T) {
 		}
 	}
 }
+
+func TestDispatchIPCDualNonceOriginBindingAndArtifactRejection(t *testing.T) {
+	const (
+		hubOrigin      = "https://hub.example.ts.net:7443"
+		localOrigin    = "http://127.0.0.1:41234"
+		artifactOrigin = "http://127.0.0.1:45678"
+		hubNonce       = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		localNonce     = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	)
+	localBase := "/" + strings.Repeat("0123456789abcdef", 4)
+	artifactBase := "/" + strings.Repeat("fedcba9876543210", 4)
+
+	var called atomic.Int32
+	evalCh := make(chan string, 16)
+	evalFn := func(js string) { evalCh <- js }
+
+	cfg := &Config{
+		WindowMode:       policy.ModeHub,
+		HubOrigin:        hubOrigin,
+		LocalOrigin:      localOrigin,
+		LocalBase:        localBase,
+		ArtifactOrigin:   artifactOrigin,
+		ArtifactBase:     artifactBase,
+		BridgeNonce:      hubNonce,
+		LocalBridgeNonce: localNonce,
+		OnIPC: func(method, _ string, _ json.RawMessage) (any, error) {
+			called.Add(1)
+			return map[string]string{"method": method}, nil
+		},
+	}
+
+	expectSecurityError := func(name, nonce, method, wvURI, frameURI string, checkFrame bool) {
+		t.Helper()
+		before := called.Load()
+		msg := `{"id":"` + name + `","nonce":"` + nonce + `","method":"` + method + `","params":{}}`
+		dispatchIPC(cfg, msg, wvURI, frameURI, checkFrame, evalFn)
+		select {
+		case js := <-evalCh:
+			if !strings.Contains(js, `"security_error"`) || !strings.Contains(js, `false`) {
+				t.Errorf("%s: expected security_error resolve, got: %s", name, js)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: timeout waiting for security_error", name)
+		}
+		if called.Load() != before {
+			t.Errorf("%s: OnIPC was unexpectedly called", name)
+		}
+	}
+
+	expectOK := func(name, nonce, method, wvURI, frameURI string, checkFrame bool) {
+		t.Helper()
+		before := called.Load()
+		msg := `{"id":"` + name + `","nonce":"` + nonce + `","method":"` + method + `","params":{}}`
+		dispatchIPC(cfg, msg, wvURI, frameURI, checkFrame, evalFn)
+		select {
+		case js := <-evalCh:
+			if !strings.Contains(js, `true`) || !strings.Contains(js, `"`+method+`"`) {
+				t.Errorf("%s: expected OK resolve, got: %s", name, js)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: timeout waiting for OK resolve", name)
+		}
+		if called.Load() != before+1 {
+			t.Errorf("%s: OnIPC call count = %d, want %d", name, called.Load(), before+1)
+		}
+	}
+
+	// 1. Cross-origin nonce misuse MUST fail closed!
+	expectSecurityError("local-nonce-on-hub", localNonce, "get_update_status", hubOrigin+"/skills", hubOrigin+"/skills", true)
+	expectSecurityError("local-nonce-on-hub-this-machine", localNonce, "get_status", hubOrigin+policy.ThisMachinePath, hubOrigin+policy.ThisMachinePath, true)
+	expectSecurityError("hub-nonce-on-local", hubNonce, "get_update_status", localOrigin+localBase+"/skills", localOrigin+localBase+"/skills", true)
+	expectSecurityError("hub-nonce-on-local-this-machine", hubNonce, "get_status", localOrigin+localBase+policy.ThisMachinePath, localOrigin+localBase+policy.ThisMachinePath, true)
+
+	// 2. macOS frameURI mismatch across origins MUST fail closed!
+	expectSecurityError("frame-race-hub-vs-local", hubNonce, "get_update_status", hubOrigin+"/skills", localOrigin+localBase+"/skills", true)
+	expectSecurityError("frame-race-local-vs-artifact", localNonce, "get_update_status", localOrigin+localBase+"/skills", artifactOrigin+artifactBase+"/index.html", true)
+
+	// 3. ArtifactOrigin MUST reject EVERY method with EITHER nonce!
+	for _, m := range []string{"get_status", "get_update_status", "open_hub", "open_local", "local_reachability", "passkey_status", "passkey_get"} {
+		expectSecurityError("art-hub-"+m, hubNonce, m, artifactOrigin+artifactBase+policy.ThisMachinePath, artifactOrigin+artifactBase+policy.ThisMachinePath, true)
+		expectSecurityError("art-local-"+m, localNonce, m, artifactOrigin+artifactBase+policy.ThisMachinePath, artifactOrigin+artifactBase+policy.ThisMachinePath, true)
+	}
+
+	// 4. LocalOrigin MUST reject passkey IPCs and path-gated this-machine IPCs outside /_desktop/this-machine.
+	for _, m := range []string{"passkey_status", "passkey_create", "passkey_get"} {
+		expectSecurityError("local-passkey-"+m, localNonce, m, localOrigin+localBase+"/", localOrigin+localBase+"/", true)
+	}
+	expectSecurityError("local-status-wrong-path", localNonce, "get_status", localOrigin+localBase+"/skills", localOrigin+localBase+"/skills", true)
+
+	// 5. Valid origin-bound nonces succeed.
+	expectOK("hub-open-local", hubNonce, "open_local", hubOrigin+"/skills", hubOrigin+"/skills", true)
+	expectOK("hub-passkey", hubNonce, "passkey_status", hubOrigin+"/signin", hubOrigin+"/signin", true)
+	expectOK("local-open-hub", localNonce, "open_hub", localOrigin+localBase+"/skills", localOrigin+localBase+"/skills", true)
+	expectOK("local-reachability", localNonce, "local_reachability", localOrigin+localBase+"/skills", localOrigin+localBase+"/skills", true)
+	expectOK("local-this-machine", localNonce, "get_status", localOrigin+localBase+policy.ThisMachinePath, localOrigin+localBase+policy.ThisMachinePath, true)
+
+	// 6. Misconfigured identical nonces drop fail-closed without invoking OnIPC.
+	dupCfg := &Config{
+		WindowMode:       policy.ModeHub,
+		HubOrigin:        hubOrigin,
+		LocalOrigin:      localOrigin,
+		LocalBase:        localBase,
+		BridgeNonce:      hubNonce,
+		LocalBridgeNonce: hubNonce,
+		OnIPC:            cfg.OnIPC,
+	}
+	beforeDup := called.Load()
+	dispatchIPC(dupCfg, `{"id":"dup","nonce":"`+hubNonce+`","method":"get_update_status","params":{}}`, hubOrigin+"/skills", hubOrigin+"/skills", true, evalFn)
+	time.Sleep(40 * time.Millisecond)
+	if called.Load() != beforeDup {
+		t.Fatal("OnIPC called when BridgeNonce == LocalBridgeNonce")
+	}
+}
+
+func TestDualOriginNavigationAndArtifactOriginWalls(t *testing.T) {
+	const (
+		hubOrigin      = "https://hub.example.ts.net:7443"
+		localOrigin    = "http://127.0.0.1:41234"
+		artifactOrigin = "http://127.0.0.1:45678"
+	)
+	localBase := "/" + strings.Repeat("0123456789abcdef", 4)
+	artifactBase := "/" + strings.Repeat("fedcba9876543210", 4)
+
+	var extCalls atomic.Int32
+	cfg := &Config{
+		WindowMode:     policy.ModeHub,
+		HubOrigin:      hubOrigin,
+		LocalOrigin:    localOrigin,
+		LocalBase:      localBase,
+		ArtifactOrigin: artifactOrigin,
+		ArtifactBase:   artifactBase,
+		OnOpenExternal: func(_ string) {
+			extCalls.Add(1)
+		},
+	}
+
+	// 1. Top-frame allows HubOrigin, LocalOrigin + LocalBase, and about:.
+	for _, good := range []string{
+		hubOrigin + "/skills",
+		localOrigin + localBase,
+		localOrigin + localBase + "/",
+		localOrigin + localBase + "/skills",
+		localOrigin + localBase + policy.ThisMachinePath,
+		"about:blank",
+	} {
+		if got := decideNavigation(cfg, good, false); got != 1 {
+			t.Errorf("decideNavigation(%q) = %d, want 1", good, got)
+		}
+		if got := decideLinuxNavigationAction(cfg, good, webkitNavLinkClicked, true, false); got != 1 {
+			t.Errorf("decideLinuxNavigationAction(%q) = %d, want 1", good, got)
+		}
+		if got := decideMainFrameResponse(cfg, good); got != 1 {
+			t.Errorf("decideMainFrameResponse(%q) = %d, want 1", good, got)
+		}
+	}
+
+	// 2. Top-frame MUST NEVER allow ArtifactOrigin (neither via decideNavigation nor decideMainFrameResponse),
+	// and MUST NOT open ArtifactOrigin in the external browser.
+	artURL := artifactOrigin + artifactBase + "/demo/index.html"
+	if got := decideNavigation(cfg, artURL, false); got != 0 {
+		t.Errorf("decideNavigation(ArtifactOrigin) = %d, want 0", got)
+	}
+	if got := decideNavigation(cfg, artURL, true); got != 0 {
+		t.Errorf("decideNavigation(ArtifactOrigin, newWindow) = %d, want 0", got)
+	}
+	if got := decideMainFrameResponse(cfg, artURL); got != 0 {
+		t.Errorf("decideMainFrameResponse(ArtifactOrigin) = %d, want 0", got)
+	}
+	if got := decideMainFrameResponse(cfg, artifactOrigin+"/"); got != 0 {
+		t.Errorf("decideMainFrameResponse(ArtifactOrigin root) = %d, want 0", got)
+	}
+
+	// 3. Linux subframe deferral: non-user-gesture, non-redirect OTHER/RELOAD/BACK_FORWARD
+	// targeting ArtifactOrigin + ArtifactBase defers (1) to RESPONSE; redirects, user clicks,
+	// and wrong ArtifactBase fail closed (0).
+	for _, navType := range []int{webkitNavOther, webkitNavReload, webkitNavBackForward} {
+		if got := decideLinuxNavigationAction(cfg, artURL, navType, false, false); got != 1 {
+			t.Errorf("subframe deferral decideLinuxNavigationAction(ArtifactOrigin, nav=%d) = %d, want 1", navType, got)
+		}
+	}
+	if got := decideLinuxNavigationAction(cfg, artURL, webkitNavOther, false, true); got != 0 {
+		t.Errorf("redirect to ArtifactOrigin returned %d, want 0", got)
+	}
+	if got := decideLinuxNavigationAction(cfg, artURL, webkitNavLinkClicked, true, false); got != 0 {
+		t.Errorf("user click to ArtifactOrigin returned %d, want 0", got)
+	}
+	if got := decideLinuxNavigationAction(cfg, artifactOrigin+"/wrongbase/index.html", webkitNavOther, false, false); got != 0 {
+		t.Errorf("wrong ArtifactBase returned %d, want 0", got)
+	}
+
+	// 4. LocalOrigin with wrong base or traversal MUST be blocked on top-frame.
+	for _, badLocal := range []string{
+		localOrigin + "/",
+		localOrigin + "/wrongbase/skills",
+		localOrigin + localBase + "/../other",
+		localOrigin + localBase + "/%252e%252e/other",
+	} {
+		if got := decideMainFrameResponse(cfg, badLocal); got != 0 {
+			t.Errorf("decideMainFrameResponse(%q) = %d, want 0", badLocal, got)
+		}
+	}
+
+	// 5. New-window targeting LocalOrigin + LocalBase + /_desktop/this-machine opens in same window (2).
+	if got := decideNavigation(cfg, localOrigin+localBase+policy.ThisMachinePath, true); got != 2 {
+		t.Errorf("decideNavigation(LocalThisMachine, newWindow) = %d, want 2", got)
+	}
+
+	time.Sleep(30 * time.Millisecond)
+	if extCalls.Load() != 0 {
+		t.Fatalf("OnOpenExternal called %d times for ArtifactOrigin / internal navigations, want 0", extCalls.Load())
+	}
+}
+
+func TestEnhancedOfflineRecoveryCardWithLocalMixtape(t *testing.T) {
+	const (
+		hubOrigin      = "https://hub.example.ts.net:7443"
+		localOrigin    = "http://127.0.0.1:41234"
+		artifactOrigin = "http://127.0.0.1:45678"
+	)
+	localBase := "/" + strings.Repeat("0123456789abcdef", 4)
+	artifactBase := "/" + strings.Repeat("fedcba9876543210", 4)
+
+	cfg := &Config{
+		WindowMode:     policy.ModeHub,
+		HubOrigin:      hubOrigin,
+		LocalOrigin:    localOrigin,
+		LocalBase:      localBase,
+		ArtifactOrigin: artifactOrigin,
+		ArtifactBase:   artifactBase,
+		InitialURL:     hubOrigin + "/skills",
+		DarkMode:       true,
+	}
+
+	// 1. Failing HubOrigin navigation while LocalOrigin+LocalBase is active renders primary
+	// "Back to Local Mixtape" and secondary "Try Hub again" with strict CSP and URL redaction.
+	doc, retryURI, ok := buildLoadFailedErrorPage(
+		cfg,
+		hubOrigin+"/board",
+		"Connection refused talking to "+hubOrigin+"/setup/SECRET_TOKEN?code=LEAK and "+localOrigin+localBase+"/secret-leak <script>alert(1)</script>",
+	)
+	if !ok {
+		t.Fatal("buildLoadFailedErrorPage returned ok=false")
+	}
+	if retryURI != hubOrigin+"/board" {
+		t.Fatalf("retryURI = %q, want %q", retryURI, hubOrigin+"/board")
+	}
+	wantLocalHref := `href="` + localOrigin + localBase + `/"`
+	if !strings.Contains(doc, wantLocalHref+`>Back to Local Mixtape</a>`) {
+		t.Fatalf("error card missing Back to Local Mixtape button pointing to %s:\n%s", wantLocalHref, doc)
+	}
+	if !strings.Contains(doc, `href="`+hubOrigin+`/board">Try Hub again</a>`) {
+		t.Fatalf("error card missing Try Hub again button:\n%s", doc)
+	}
+	if !strings.Contains(doc, `default-src 'none'`) {
+		t.Fatal("error card missing strict CSP")
+	}
+	if strings.Contains(doc, "<script>") {
+		t.Fatal("error card failed to escape <script>")
+	}
+	if strings.Contains(doc, "SECRET_TOKEN") || strings.Contains(doc, "LEAK") || strings.Contains(doc, "secret-leak") {
+		t.Fatalf("error card leaked sensitive URL path/query in error detail:\n%s", doc)
+	}
+
+	// 2. Failing ArtifactOrigin navigation MUST NOT replace the current page.
+	if _, _, artOK := buildLoadFailedErrorPage(cfg, artifactOrigin+artifactBase+"/demo/index.html", "err"); artOK {
+		t.Fatal("buildLoadFailedErrorPage should return ok=false for ArtifactOrigin")
+	}
+}
+
+func TestDecideMainFrameResponseFailClosedMatrix(t *testing.T) {
+	const (
+		hubOrigin      = "https://hub.example.ts.net:7443"
+		localOrigin    = "http://127.0.0.1:41234"
+		artifactOrigin = "http://127.0.0.1:45678"
+		mainOrigin     = "http://127.0.0.1:49999"
+	)
+	localBase := "/" + strings.Repeat("0123456789abcdef", 4)
+	artifactBase := "/" + strings.Repeat("fedcba9876543210", 4)
+
+	hubCfg := &Config{
+		WindowMode:     policy.ModeHub,
+		HubOrigin:      hubOrigin,
+		LocalOrigin:    localOrigin,
+		LocalBase:      localBase,
+		ArtifactOrigin: artifactOrigin,
+		ArtifactBase:   artifactBase,
+	}
+
+	// Nil config or empty/malformed URI must fail closed.
+	if got := decideMainFrameResponse(nil, hubOrigin+"/skills"); got != 0 {
+		t.Errorf("decideMainFrameResponse(nil, hub) = %d, want 0", got)
+	}
+	for _, bad := range []string{"", "   ", "://bad-url", "javascript:alert(1)", "file:///etc/passwd"} {
+		if got := decideMainFrameResponse(hubCfg, bad); got != 0 {
+			t.Errorf("decideMainFrameResponse(hubCfg, %q) = %d, want 0", bad, got)
+		}
+	}
+
+	// Allowed Hub/Local/about responses on main frame.
+	for _, allowed := range []string{
+		hubOrigin + "/",
+		hubOrigin + "/skills",
+		localOrigin + localBase,
+		localOrigin + localBase + "/",
+		localOrigin + localBase + policy.ThisMachinePath,
+		"about:blank",
+	} {
+		if got := decideMainFrameResponse(hubCfg, allowed); got != 1 {
+			t.Errorf("decideMainFrameResponse(hubCfg, %q) = %d, want 1", allowed, got)
+		}
+	}
+
+	// ArtifactOrigin and off-origin responses must be refused on main frame.
+	for _, denied := range []string{
+		artifactOrigin + "/",
+		artifactOrigin + artifactBase + "/",
+		artifactOrigin + artifactBase + "/demo/index.html",
+		"https://evil.example/",
+		"http://127.0.0.1:9999/",
+		localOrigin + "/",
+		localOrigin + "/wrong-base/",
+		"data:text/html,<h1>xss</h1>",
+		"blob:" + hubOrigin + "/abc",
+	} {
+		if got := decideMainFrameResponse(hubCfg, denied); got != 0 {
+			t.Errorf("decideMainFrameResponse(hubCfg, %q) = %d, want 0", denied, got)
+		}
+	}
+
+	// ModeMain allows MainOrigin and about:, refuses HubOrigin/LocalOrigin/ArtifactOrigin/off-origin.
+	mainCfg := &Config{
+		WindowMode:     policy.ModeMain,
+		MainOrigin:     mainOrigin,
+		HubOrigin:      hubOrigin,
+		LocalOrigin:    localOrigin,
+		LocalBase:      localBase,
+		ArtifactOrigin: artifactOrigin,
+		ArtifactBase:   artifactBase,
+	}
+	if got := decideMainFrameResponse(mainCfg, mainOrigin+"/"); got != 1 {
+		t.Errorf("decideMainFrameResponse(mainCfg, mainOrigin) = %d, want 1", got)
+	}
+	for _, denied := range []string{
+		hubOrigin + "/",
+		localOrigin + localBase + "/",
+		artifactOrigin + artifactBase + "/index.html",
+		"https://evil.example/",
+	} {
+		if got := decideMainFrameResponse(mainCfg, denied); got != 0 {
+			t.Errorf("decideMainFrameResponse(mainCfg, %q) = %d, want 0", denied, got)
+		}
+	}
+}

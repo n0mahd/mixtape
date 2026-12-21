@@ -6,6 +6,7 @@
 
 extern void  goWebViewOnIPC(char *msgJSON, char *webViewURI, char *frameURI);
 extern int   goWebViewDecideNavigation(char *uri, int isNewWindow);
+extern int   goWebViewDecideMainFrameResponse(char *uri);
 extern void  goWebViewLoadFinished(char *nativeURI);
 extern char *goWebViewBuildLoadFailedHTML(char *failingURI, char *errMsg);
 extern char *goWebViewBuildTerminatedHTML(char *currentURI, int reason);
@@ -17,6 +18,17 @@ extern char *goWebViewBuildTerminatedHTML(char *currentURI, int reason);
 @end
 
 static MixtapeWebViewHost *g_host = nil;
+
+static void mixtape_activate_app(void) {
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+    }
+}
 
 @implementation MixtapeWebViewHost
 
@@ -66,6 +78,31 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
         [self.webView loadRequest:navigationAction.request];
     } else {
         decisionHandler(WKNavigationActionPolicyCancel);
+    }
+}
+
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
+decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    (void)webView;
+    if (navigationResponse == nil) {
+        decisionHandler(WKNavigationResponsePolicyCancel);
+        return;
+    }
+    if (!navigationResponse.isForMainFrame) {
+        decisionHandler(WKNavigationResponsePolicyAllow);
+        return;
+    }
+    NSString *uri = navigationResponse.response.URL.absoluteString;
+    if (uri == nil || uri.length == 0) {
+        decisionHandler(WKNavigationResponsePolicyCancel);
+        return;
+    }
+    int verdict = goWebViewDecideMainFrameResponse((char *)[uri UTF8String]);
+    if (verdict == 1) {
+        decisionHandler(WKNavigationResponsePolicyAllow);
+    } else {
+        decisionHandler(WKNavigationResponsePolicyCancel);
     }
 }
 
@@ -175,7 +212,7 @@ void mixtape_navigate(const char *urlUTF8) {
         if (g_host != nil && g_host.window != nil) {
             [g_host.window deminiaturize:nil];
             [g_host.window makeKeyAndOrderFront:nil];
-            [NSApp activateIgnoringOtherApps:YES];
+            mixtape_activate_app();
         }
     });
 }
@@ -185,7 +222,7 @@ void mixtape_focus(void) {
         if (g_host != nil && g_host.window != nil) {
             [g_host.window deminiaturize:nil];
             [g_host.window makeKeyAndOrderFront:nil];
-            [NSApp activateIgnoringOtherApps:YES];
+            mixtape_activate_app();
         }
     });
 }
@@ -206,7 +243,7 @@ void mixtape_reload(void) {
         if (g_host != nil && g_host.window != nil) {
             [g_host.window deminiaturize:nil];
             [g_host.window makeKeyAndOrderFront:nil];
-            [NSApp activateIgnoringOtherApps:YES];
+            mixtape_activate_app();
         }
     });
 }
@@ -224,6 +261,7 @@ int mixtape_run_cocoa(const char *titleUTF8,
                       const char *initialURLUTF8,
                       const char *userAgentUTF8,
                       const char *initScriptUTF8,
+                      const char *localInitScriptUTF8,
                       int width,
                       int height,
                       int minWidth,
@@ -263,10 +301,21 @@ int mixtape_run_cocoa(const char *titleUTF8,
         WKUserContentController *ucc = [[WKUserContentController alloc] init];
         if (initScriptUTF8 != NULL && initScriptUTF8[0] != '\0') {
             NSString *src = [NSString stringWithUTF8String:initScriptUTF8];
-            WKUserScript *script = [[WKUserScript alloc] initWithSource:src
-                                                          injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                                                       forMainFrameOnly:YES];
-            [ucc addUserScript:script];
+            if (src != nil) {
+                WKUserScript *script = [[WKUserScript alloc] initWithSource:src
+                                                              injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                           forMainFrameOnly:YES];
+                [ucc addUserScript:script];
+            }
+        }
+        if (localInitScriptUTF8 != NULL && localInitScriptUTF8[0] != '\0') {
+            NSString *localSrc = [NSString stringWithUTF8String:localInitScriptUTF8];
+            if (localSrc != nil) {
+                WKUserScript *localScript = [[WKUserScript alloc] initWithSource:localSrc
+                                                                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                                forMainFrameOnly:YES];
+                [ucc addUserScript:localScript];
+            }
         }
         [ucc addScriptMessageHandler:g_host name:@"mixtape"];
         wvCfg.userContentController = ucc;
@@ -293,7 +342,7 @@ int mixtape_run_cocoa(const char *titleUTF8,
         }
 
         [win makeKeyAndOrderFront:nil];
-        [NSApp activateIgnoringOtherApps:YES];
+        mixtape_activate_app();
         [NSApp run];
     }
     return 0;

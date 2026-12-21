@@ -293,6 +293,7 @@ static int mixtape_run_gtk(const char *wm_class,
                            const char *initial_url,
                            const char *user_agent,
                            const char *init_script,
+                           const char *local_init_script,
                            const char *cookie_path,
                            int width,
                            int height,
@@ -364,6 +365,17 @@ static int mixtape_run_gtk(const char *wm_class,
         );
         webkit_user_content_manager_add_script(ucm, script);
         webkit_user_script_unref(script);
+    }
+    if (local_init_script != NULL && local_init_script[0] != '\0') {
+        WebKitUserScript *local_script = webkit_user_script_new(
+            local_init_script,
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+            NULL,
+            NULL
+        );
+        webkit_user_content_manager_add_script(ucm, local_script);
+        webkit_user_script_unref(local_script);
     }
     webkit_user_content_manager_register_script_message_handler(ucm, "mixtape");
     g_signal_connect(ucm, "script-message-received::mixtape", G_CALLBACK(on_script_message), NULL);
@@ -718,6 +730,7 @@ func Run(cfg Config) error {
 	cURL := C.CString(cfg.InitialURL)
 	cUA := C.CString(cfg.UserAgent)
 	cScript := C.CString(cfg.InitScript)
+	cLocalScript := C.CString(cfg.LocalInitScript)
 	cCookiePath := C.CString(cookiePath)
 	cCSS := C.CString(bgCSS)
 	defer C.free(unsafe.Pointer(cWM))
@@ -725,6 +738,7 @@ func Run(cfg Config) error {
 	defer C.free(unsafe.Pointer(cURL))
 	defer C.free(unsafe.Pointer(cUA))
 	defer C.free(unsafe.Pointer(cScript))
+	defer C.free(unsafe.Pointer(cLocalScript))
 	defer C.free(unsafe.Pointer(cCookiePath))
 	defer C.free(unsafe.Pointer(cCSS))
 
@@ -738,7 +752,7 @@ func Run(cfg Config) error {
 	}
 
 	rc := C.mixtape_run_gtk(
-		cWM, cTitle, cURL, cUA, cScript, cCookiePath,
+		cWM, cTitle, cURL, cUA, cScript, cLocalScript, cCookiePath,
 		C.int(cfg.Width), C.int(cfg.Height),
 		C.int(cfg.MinWidth), C.int(cfg.MinHeight),
 		C.int(nonRes), C.int(topMost),

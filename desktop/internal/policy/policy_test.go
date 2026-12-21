@@ -287,3 +287,567 @@ func TestHubOriginDefaultPortNormalization(t *testing.T) {
 		t.Fatalf("BuildInitScript did not inject normalized HUB_ORIGIN without :443")
 	}
 }
+
+func TestValidateLocalOriginAndBase(t *testing.T) {
+	validOrigins := []string{
+		"http://127.0.0.1:1",
+		"http://127.0.0.1:80",
+		"http://127.0.0.1:41234",
+		"http://127.0.0.1:65535",
+	}
+	for _, raw := range validOrigins {
+		got, err := ValidateLocalOrigin(raw)
+		if err != nil || got != raw {
+			t.Errorf("ValidateLocalOrigin(%q) = (%q, %v), want (%q, nil)", raw, got, err, raw)
+		}
+	}
+
+	invalidOrigins := []string{
+		"",
+		"https://127.0.0.1:41234",
+		"http://localhost:41234",
+		"http://[::1]:41234",
+		"http://127.0.0.2:41234",
+		"http://127.0.0.1",
+		"http://127.0.0.1:",
+		"http://127.0.0.1:0",
+		"http://127.0.0.1:08080",
+		"http://127.0.0.1:65536",
+		"http://127.0.0.1:99999",
+		"http://127.0.0.1:41234/",
+		"http://127.0.0.1:41234/abc",
+		"http://127.0.0.1:41234?x=1",
+		"http://127.0.0.1:41234#frag",
+		"http://user@127.0.0.1:41234",
+		"http://127.0.0.1:41234 ",
+		" http://127.0.0.1:41234",
+		"HTTP://127.0.0.1:41234",
+	}
+	for _, raw := range invalidOrigins {
+		if got, err := ValidateLocalOrigin(raw); err == nil {
+			t.Errorf("ValidateLocalOrigin(%q) = (%q, nil), want error", raw, got)
+		}
+	}
+
+	validBase := "/" + strings.Repeat("a1b2c3d4", 8)
+	if got, err := ValidateLocalBase(validBase); err != nil || got != validBase {
+		t.Fatalf("ValidateLocalBase(%q) = (%q, %v), want (%q, nil)", validBase, got, err, validBase)
+	}
+
+	invalidBases := []string{
+		"",
+		"/",
+		strings.Repeat("a", 64),
+		"/" + strings.Repeat("a", 63),
+		"/" + strings.Repeat("a", 65),
+		"/" + strings.Repeat("A", 64),
+		"/" + strings.Repeat("g", 64),
+		validBase + "/",
+		validBase + "/skills",
+		validBase + "?x=1",
+		validBase + "#frag",
+	}
+	for _, raw := range invalidBases {
+		if got, err := ValidateLocalBase(raw); err == nil {
+			t.Errorf("ValidateLocalBase(%q) = (%q, nil), want error", raw, got)
+		}
+	}
+}
+
+func TestOnLocalAndOnArtifact(t *testing.T) {
+	const (
+		localOrigin    = "http://127.0.0.1:41234"
+		artifactOrigin = "http://127.0.0.1:45678"
+	)
+	localBase := "/" + strings.Repeat("0123456789abcdef", 4)
+	artifactBase := "/" + strings.Repeat("fedcba9876543210", 4)
+
+	validLocalURLs := []string{
+		localOrigin + localBase,
+		localOrigin + localBase + "/",
+		localOrigin + localBase + "/skills",
+		localOrigin + localBase + "/skills/global/my%20skill",
+		localOrigin + localBase + "/_desktop/this-machine#updates",
+	}
+	for _, raw := range validLocalURLs {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", raw, err)
+		}
+		if !OnLocal(u, localOrigin, localBase) {
+			t.Errorf("OnLocal(%q) = false, want true", raw)
+		}
+		if OnArtifact(u, artifactOrigin, artifactBase) {
+			t.Errorf("OnArtifact(%q) = true for local URL, want false", raw)
+		}
+	}
+
+	invalidLocalURLs := []string{
+		localOrigin + "/",
+		localOrigin + localBase + "extra",
+		localOrigin + "/wrongbase/skills",
+		"http://127.0.0.1:41235" + localBase + "/skills",
+		"https://127.0.0.1:41234" + localBase + "/skills",
+		"http://user@127.0.0.1:41234" + localBase + "/skills",
+		localOrigin + localBase + "/../other",
+		localOrigin + localBase + "/%2e%2e/other",
+		localOrigin + localBase + "/%252e%252e/other",
+		localOrigin + localBase + "/%ZZ/skills",
+		localOrigin + localBase + "/%00/skills",
+		localOrigin + localBase + "/%5c/skills",
+		artifactOrigin + artifactBase + "/index.html",
+	}
+	for _, raw := range invalidLocalURLs {
+		u, err := url.Parse(raw)
+		if err != nil {
+			continue
+		}
+		if OnLocal(u, localOrigin, localBase) {
+			t.Errorf("OnLocal(%q) = true, want false", raw)
+		}
+	}
+
+	artURL, err := url.Parse(artifactOrigin + artifactBase + "/demo/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !OnArtifact(artURL, artifactOrigin, artifactBase) {
+		t.Errorf("OnArtifact(%q) = false, want true", artURL)
+	}
+	if OnArtifact(artURL, "https://hub.example.ts.net", artifactBase) {
+		t.Error("OnArtifact accepted non-loopback origin, want false")
+	}
+	if OnArtifact(artURL, artifactOrigin, "/short") {
+		t.Error("OnArtifact accepted invalid artifact base, want false")
+	}
+}
+
+func TestIsLocalFirstPathMatrix(t *testing.T) {
+	allowed := []string{
+		"/",
+		"/?scope=global",
+		"/#top",
+		"/skills",
+		"/skills?scope=global",
+		"/skills/global/tdd",
+		"/skills/global/tdd/drawer",
+		"/skills/global/tdd/files/SKILL.md",
+		"/skills/global/tdd/files/references/guide.md",
+		"/instructions",
+		"/instructions/global/AGENTS.md",
+		"/memory",
+		"/memory/index.md",
+		"/hooks",
+		"/hooks/global/my-hook",
+		"/mcp",
+		"/mcp?scope=global",
+		"/subagents",
+		"/subagents/reviewer",
+		"/artifacts",
+		"/artifacts/my-report",
+		"/artifacts/my-report?tab=versions&v=2",
+		"/_desktop/this-machine",
+		"/_desktop/this-machine#updates",
+	}
+	for _, p := range allowed {
+		if !IsLocalFirstPath(p) {
+			t.Errorf("IsLocalFirstPath(%q) = false, want true", p)
+		}
+	}
+
+	denied := []string{
+		// Explicit ?live=1 opt-out on every read route (including percent-encoded key/value)
+		"/?live=1",
+		"/skills?live=1",
+		"/skills?%6cive=1",
+		"/skills?live=%31",
+		"/skills?scope=global&live=1",
+		"/skills?live=1#top",
+		"/skills/global/tdd?live=1",
+		"/instructions?live=1",
+		"/memory?live=1",
+		"/hooks?live=1",
+		"/mcp?live=1",
+		"/subagents?live=1",
+		"/artifacts?live=1",
+		"/artifacts/my-report?tab=files&live=1",
+		"/_desktop/this-machine?live=1",
+		// Skills write / live subpaths
+		"/skills/new",
+		"/skills/edit",
+		"/skills/delete",
+		"/skills/import",
+		"/skills/updates",
+		"/skills/updates/all",
+		"/skills/add-github",
+		"/skills/add-github/discover",
+		"/skills/confirm",
+		"/skills/bulk",
+		"/skills/tidy",
+		"/skills/global/tdd/edit",
+		"/skills/global/tdd/edit/SKILL.md",
+		"/skills/global/tdd/delete/SKILL.md",
+		"/skills/global/tdd/add",
+		"/skills/global/tdd/rename/SKILL.md",
+		"/skills/global/tdd/update",
+		"/skills/global/tdd/duplicate",
+		"/skills/global/tdd/agents",
+		"/skills/global/tdd/machines",
+		"/skills/global/tdd/use",
+		"/skills/global/tdd/files",
+		// Instructions write subpaths
+		"/instructions/new",
+		"/instructions/claude-agents-md",
+		"/instructions/global/AGENTS.md/edit",
+		"/instructions/global/AGENTS.md/delete",
+		"/instructions/global/AGENTS.md/agents",
+		// Memory write subpaths
+		"/memory/new",
+		"/memory/dream",
+		"/memory/confirm",
+		"/memory/bulk",
+		"/memory/index.md/edit",
+		"/memory/index.md/delete",
+		"/memory/index.md/duplicate",
+		// Hooks write subpaths
+		"/hooks/new",
+		"/hooks/new/import",
+		"/hooks/global/my-hook/edit",
+		"/hooks/global/my-hook/delete",
+		"/hooks/global/my-hook/enabled",
+		// MCP subpaths (ONLY exact /mcp allowed)
+		"/mcp/",
+		"/mcp/activity",
+		"/mcp/new",
+		"/mcp/save",
+		"/mcp/global/srv/edit",
+		"/mcp/global/srv/tools",
+		"/mcp/approve",
+		"/mcp/connect",
+		// Subagents & artifacts write/live subpaths
+		"/subagents/new",
+		"/subagents/reviewer/edit",
+		"/subagents/reviewer/delete",
+		"/artifacts/domains",
+		"/artifacts/upload",
+		"/artifacts/my-report/export",
+		"/artifacts/my-report/export.zip",
+		"/artifacts/my-report/delete",
+		"/_desktop/this-machine/extra",
+		// Live-only Hub routes & untrusted artifact routes
+		"/board",
+		"/board/preview/m1/shot.png",
+		"/cookies",
+		"/machines",
+		"/settings",
+		"/signin",
+		"/setup/0a1b2c3d",
+		"/proposals",
+		"/import",
+		"/a/demo",
+		"/s/tok",
+		// Double-encoded, percent-encoded, traversal, malformed bypasses
+		"/skills/%6eew",
+		"/skills/%256eew",
+		"/skills/global/tdd/%65dit",
+		"/skills/global/tdd/%2565dit",
+		"/skills/global/tdd/../new",
+		"/skills/global/tdd/%2e%2e/new",
+		"/skills/global/tdd/%252e%252e/new",
+		"/mcp/%61ctivity",
+		"/mcp/%2561ctivity",
+		"//skills",
+		"/skills/",
+		"/skills?%ZZ",
+		"/skills\x00",
+		"/skills\\new",
+		"",
+		"skills",
+		"https://hub.example/skills",
+	}
+	for _, p := range denied {
+		if IsLocalFirstPath(p) {
+			t.Errorf("IsLocalFirstPath(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestVerifyMethodOriginWithLocalMatrix(t *testing.T) {
+	const (
+		hubOrigin      = "https://hub.example.ts.net:7443"
+		localOrigin    = "http://127.0.0.1:41234"
+		artifactOrigin = "http://127.0.0.1:45678"
+	)
+	localBase := "/" + strings.Repeat("0123456789abcdef", 4)
+	artifactBase := "/" + strings.Repeat("fedcba9876543210", 4)
+
+	scope := OriginPolicy{
+		HubOrigin:      hubOrigin,
+		LocalOrigin:    localOrigin,
+		LocalBase:      localBase,
+		ArtifactOrigin: artifactOrigin,
+		ArtifactBase:   artifactBase,
+	}
+
+	thisMachine12 := []string{
+		"get_status",
+		"sync_now",
+		"cli_status",
+		"set_cookie_consent",
+		"sync_cookies_now",
+		"launch_cookie_browser",
+		"set_t3_overlay",
+		"set_herdr_overlay",
+		"set_board_remote_actions",
+		"apply_app_theme",
+		"remove_app_theme",
+		"connect_local_hub",
+	}
+	updater4 := []string{
+		"get_update_status",
+		"check_for_updates",
+		"install_app_update",
+		"restart_to_update",
+	}
+	localNav3 := []string{
+		"open_local",
+		"open_hub",
+		"local_reachability",
+	}
+	passkey3 := []string{
+		"passkey_status",
+		"passkey_create",
+		"passkey_get",
+	}
+	mainOnlyOnboarding := []string{
+		"take_pending_pair",
+		"parse_pair_input",
+		"pair_machine",
+		"open_hub_path",
+		"hub_setup_checks",
+		"open_hub_first_run",
+		"setup_local_hub",
+	}
+	prompt3 := []string{
+		"passkey_prompt_info",
+		"passkey_prompt_submit",
+		"passkey_prompt_cancel",
+	}
+
+	// 1. Passkey 3 IPCs -> HubOrigin (non-artifact) ONLY; hard-denied on LocalOrigin & ArtifactOrigin.
+	for _, m := range passkey3 {
+		if err := VerifyMethodOriginWithLocal(ModeHub, m, hubOrigin+"/signin", scope); err != nil {
+			t.Errorf("%s on HubOrigin failed: %v", m, err)
+		}
+		for _, bad := range []string{
+			localOrigin + localBase + "/",
+			localOrigin + localBase + ThisMachinePath,
+			artifactOrigin + artifactBase + "/",
+			hubOrigin + "/a/demo",
+			hubOrigin + "/%2561/demo",
+		} {
+			if err := VerifyMethodOriginWithLocal(ModeHub, m, bad, scope); !errors.Is(err, ErrSecurity) {
+				t.Errorf("%s on %q = %v, want ErrSecurity", m, bad, err)
+			}
+		}
+	}
+
+	// 2. this-machine 12 IPCs -> HubOrigin/_desktop/this-machine OR LocalOrigin+LocalBase/_desktop/this-machine ONLY.
+	for _, m := range thisMachine12 {
+		if err := VerifyMethodOriginWithLocal(ModeHub, m, hubOrigin+ThisMachinePath, scope); err != nil {
+			t.Errorf("%s on HubOrigin/_desktop/this-machine failed: %v", m, err)
+		}
+		if err := VerifyMethodOriginWithLocal(ModeHub, m, localOrigin+localBase+ThisMachinePath, scope); err != nil {
+			t.Errorf("%s on LocalOrigin+LocalBase/_desktop/this-machine failed: %v", m, err)
+		}
+		for _, bad := range []string{
+			localOrigin + localBase + "/skills",
+			localOrigin + localBase + "/settings",
+			localOrigin + localBase + ThisMachinePath + "/extra",
+			localOrigin + ThisMachinePath,
+			artifactOrigin + artifactBase + ThisMachinePath,
+		} {
+			if err := VerifyMethodOriginWithLocal(ModeHub, m, bad, scope); !errors.Is(err, ErrSecurity) {
+				t.Errorf("%s on %q = %v, want ErrSecurity", m, bad, err)
+			}
+		}
+	}
+
+	// 3. install_linux_passkey_helper -> HubOrigin (/_desktop/this-machine or /settings) OR LocalOrigin+LocalBase/_desktop/this-machine.
+	for _, good := range []string{
+		hubOrigin + ThisMachinePath,
+		hubOrigin + "/settings",
+		localOrigin + localBase + ThisMachinePath,
+	} {
+		if err := VerifyMethodOriginWithLocal(ModeHub, "install_linux_passkey_helper", good, scope); err != nil {
+			t.Errorf("install_linux_passkey_helper on %q failed: %v", good, err)
+		}
+	}
+	for _, bad := range []string{
+		localOrigin + localBase + "/settings",
+		localOrigin + localBase + "/skills",
+		artifactOrigin + artifactBase + ThisMachinePath,
+	} {
+		if err := VerifyMethodOriginWithLocal(ModeHub, "install_linux_passkey_helper", bad, scope); !errors.Is(err, ErrSecurity) {
+			t.Errorf("install_linux_passkey_helper on %q = %v, want ErrSecurity", bad, err)
+		}
+	}
+
+	// 4. Updater 4 + open_local/open_hub/local_reachability -> HubOrigin (non-artifact) OR LocalOrigin+LocalBase/*.
+	for _, m := range append(append([]string(nil), updater4...), localNav3...) {
+		for _, good := range []string{
+			hubOrigin + "/skills",
+			localOrigin + localBase + "/",
+			localOrigin + localBase + "/skills",
+			localOrigin + localBase + ThisMachinePath,
+		} {
+			if err := VerifyMethodOriginWithLocal(ModeHub, m, good, scope); err != nil {
+				t.Errorf("%s on %q failed: %v", m, good, err)
+			}
+		}
+		for _, bad := range []string{
+			hubOrigin + "/a/demo",
+			hubOrigin + "/%2561/demo",
+			localOrigin + "/skills",
+			localOrigin + localBase + "/a/demo",
+			localOrigin + localBase + "/%2561/demo",
+			localOrigin + localBase + "/../other",
+			artifactOrigin + artifactBase + "/index.html",
+		} {
+			if err := VerifyMethodOriginWithLocal(ModeHub, m, bad, scope); !errors.Is(err, ErrSecurity) {
+				t.Errorf("%s on %q = %v, want ErrSecurity", m, bad, err)
+			}
+		}
+	}
+
+	// Without LocalOrigin configured, open_local / open_hub / local_reachability fail closed in ModeHub.
+	hubOnlyScope := OriginPolicy{HubOrigin: hubOrigin}
+	for _, m := range localNav3 {
+		if err := VerifyMethodOriginWithLocal(ModeHub, m, hubOrigin+"/", hubOnlyScope); !errors.Is(err, ErrSecurity) {
+			t.Errorf("%s without LocalOrigin = %v, want ErrSecurity", m, err)
+		}
+	}
+
+	// 5. ArtifactOrigin -> hard-denied for EVERY IPC method across all paths.
+	allMethods := make([]string, 0, 32)
+	allMethods = append(allMethods, thisMachine12...)
+	allMethods = append(allMethods, "install_linux_passkey_helper")
+	allMethods = append(allMethods, updater4...)
+	allMethods = append(allMethods, localNav3...)
+	allMethods = append(allMethods, passkey3...)
+	allMethods = append(allMethods, mainOnlyOnboarding...)
+	allMethods = append(allMethods, prompt3...)
+	for _, m := range allMethods {
+		for _, artURL := range []string{
+			artifactOrigin + "/",
+			artifactOrigin + artifactBase + "/",
+			artifactOrigin + artifactBase + ThisMachinePath,
+			artifactOrigin + artifactBase + "/demo/index.html",
+		} {
+			if err := VerifyMethodOriginWithLocal(ModeHub, m, artURL, scope); !errors.Is(err, ErrSecurity) {
+				t.Errorf("ArtifactOrigin MUST deny %s at %q, got %v", m, artURL, err)
+			}
+		}
+	}
+
+	// 6. Main-only onboarding & prompt IPCs -> hard-denied in ModeHub on BOTH HubOrigin and LocalOrigin.
+	for _, m := range append(append([]string(nil), mainOnlyOnboarding...), prompt3...) {
+		for _, u := range []string{
+			hubOrigin + "/",
+			hubOrigin + ThisMachinePath,
+			localOrigin + localBase + "/",
+			localOrigin + localBase + ThisMachinePath,
+		} {
+			if err := VerifyMethodOriginWithLocal(ModeHub, m, u, scope); !errors.Is(err, ErrSecurity) {
+				t.Errorf("ModeHub MUST deny %s at %q, got %v", m, u, err)
+			}
+		}
+	}
+}
+
+func TestBuildInitScriptWithLocalAndBuildLocalInitScript(t *testing.T) {
+	const (
+		hubOrigin   = "https://hub.example.ts.net:7443"
+		localOrigin = "http://127.0.0.1:41234"
+		hubNonce    = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		localNonce  = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	)
+	localBase := "/" + strings.Repeat("a1b2c3d4", 8)
+
+	// Hub script with local mode enabled includes openLocal and capture-phase click listener.
+	hubScript := BuildInitScriptWithLocal(hubOrigin, "encrypted-vault", "", hubNonce, true)
+	for _, needle := range []string{
+		`var LOCAL_MODE_ENABLED = true;`,
+		`openLocal`,
+		`open_local`,
+		`#nav-rail a[href], .mobile-bar a.brand[href]`,
+		`data-live-only`,
+		`__MIXTAPE_PASSKEY_BUSY__`,
+		`stopImmediatePropagation`,
+		`hasLiveQueryParam`,
+	} {
+		if !strings.Contains(hubScript, needle) {
+			t.Errorf("BuildInitScriptWithLocal(..., true) missing %q", needle)
+		}
+	}
+	// Hub script without local mode keeps LOCAL_MODE_ENABLED = false.
+	hubDisabled := BuildInitScript(hubOrigin, "encrypted-vault", "", hubNonce)
+	if !strings.Contains(hubDisabled, `var LOCAL_MODE_ENABLED = false;`) {
+		t.Error("BuildInitScript should default LOCAL_MODE_ENABLED = false")
+	}
+
+	// Local init script enforces origin + base guard and NEVER exposes passkey or onboarding APIs.
+	localScript := BuildLocalInitScript(localOrigin, localBase, hubOrigin, localNonce)
+	if localScript == "" {
+		t.Fatal("BuildLocalInitScript returned empty for valid inputs")
+	}
+	for _, needle := range []string{
+		`var LOCAL_ORIGIN = "http://127.0.0.1:41234";`,
+		`var LOCAL_BASE = "` + localBase + `";`,
+		`var LOCAL_BRIDGE_NONCE = "` + localNonce + `";`,
+		`window.location.origin !== LOCAL_ORIGIN`,
+		`LOCAL_BASE + "/_desktop/this-machine"`,
+		`LOCAL_BASE + "/"`,
+		`get_status`,
+		`install_linux_passkey_helper`,
+		`get_update_status`,
+		`open_hub`,
+		`local_reachability`,
+		`openHub`,
+		`getReachability`,
+	} {
+		if !strings.Contains(localScript, needle) {
+			t.Errorf("BuildLocalInitScript missing %q", needle)
+		}
+	}
+	forbiddenInLocal := []string{
+		"__MIXTAPE_NATIVE_PASSKEY__",
+		"navigator.credentials",
+		"PublicKeyCredential",
+		"passkey_status",
+		"passkey_create",
+		"passkey_get",
+		"__TAURI__",
+		"take_pending_pair",
+		"pair_machine",
+		"setup_local_hub",
+		"window.LOCAL_BRIDGE_NONCE",
+		hubNonce,
+	}
+	for _, bad := range forbiddenInLocal {
+		if strings.Contains(localScript, bad) {
+			t.Errorf("BuildLocalInitScript MUST NOT contain %q", bad)
+		}
+	}
+
+	// Fail closed on invalid inputs to BuildLocalInitScript.
+	if s := BuildLocalInitScript("https://127.0.0.1:41234", localBase, hubOrigin, localNonce); s != "" {
+		t.Error("BuildLocalInitScript accepted https localOrigin, want empty")
+	}
+	if s := BuildLocalInitScript(localOrigin, "/short", hubOrigin, localNonce); s != "" {
+		t.Error("BuildLocalInitScript accepted invalid localBase, want empty")
+	}
+	if s := BuildLocalInitScript(localOrigin, localBase, hubOrigin, ""); s != "" {
+		t.Error("BuildLocalInitScript accepted empty nonce, want empty")
+	}
+}
