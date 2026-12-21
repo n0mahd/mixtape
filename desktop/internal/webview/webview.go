@@ -32,23 +32,29 @@ type StructuredError interface {
 
 // Config controls the single native WebView window and its security callbacks.
 type Config struct {
-	Title           string
-	WindowMode      policy.WindowMode
-	HubOrigin       string
-	MainOrigin      string
-	InitialURL      string
-	UserAgent       string
-	InitScript      string
-	BridgeNonce     string
-	Width           int
-	Height          int
-	MinWidth        int
-	MinHeight       int
-	NonResizable    bool
-	AlwaysOnTop     bool
-	DarkMode        bool
-	AutoCloseTestMS int
-	CookieDir       string
+	Title            string
+	WindowMode       policy.WindowMode
+	HubOrigin        string
+	MainOrigin       string
+	LocalOrigin      string
+	LocalBase        string
+	ArtifactOrigin   string
+	ArtifactBase     string
+	InitialURL       string
+	UserAgent        string
+	InitScript       string
+	LocalInitScript  string
+	BridgeNonce      string
+	LocalBridgeNonce string
+	Width            int
+	Height           int
+	MinWidth         int
+	MinHeight        int
+	NonResizable     bool
+	AlwaysOnTop      bool
+	DarkMode         bool
+	AutoCloseTestMS  int
+	CookieDir        string
 
 	// OnIPC handles a top-frame JS bridge request authenticated against the trusted native URL.
 	OnIPC func(method, nativeURL string, params json.RawMessage) (any, error)
@@ -75,6 +81,58 @@ func (c *Config) allowedNavOrigin() string {
 	return c.MainOrigin
 }
 
+func (c *Config) originPolicy() policy.OriginPolicy {
+	if c == nil {
+		return policy.OriginPolicy{}
+	}
+	return policy.OriginPolicy{
+		HubOrigin:      c.HubOrigin,
+		MainOrigin:     c.MainOrigin,
+		LocalOrigin:    c.LocalOrigin,
+		LocalBase:      c.LocalBase,
+		ArtifactOrigin: c.ArtifactOrigin,
+		ArtifactBase:   c.ArtifactBase,
+	}
+}
+
+func (c *Config) validLocalTarget() (string, string, bool) {
+	if c == nil || c.effectiveMode() != policy.ModeHub {
+		return "", "", false
+	}
+	origin, err := policy.ValidateLocalOrigin(c.LocalOrigin)
+	if err != nil {
+		return "", "", false
+	}
+	base, err := policy.ValidateLocalBase(c.LocalBase)
+	if err != nil {
+		return "", "", false
+	}
+	return origin, base, true
+}
+
+func (c *Config) isArtifactURL(u *url.URL) bool {
+	if c == nil || u == nil || strings.TrimSpace(c.ArtifactOrigin) == "" {
+		return false
+	}
+	return policy.OnArtifact(u, c.ArtifactOrigin, c.ArtifactBase) || policy.OnHub(u, c.ArtifactOrigin)
+}
+
+func (c *Config) isAllowedTopFrameURL(u *url.URL) bool {
+	if c == nil || u == nil {
+		return false
+	}
+	if c.isArtifactURL(u) {
+		return false
+	}
+	if strings.EqualFold(u.Scheme, "about") {
+		return true
+	}
+	if c.effectiveMode() == policy.ModeHub {
+		return policy.OnHub(u, c.HubOrigin) || policy.OnLocal(u, c.LocalOrigin, c.LocalBase)
+	}
+	return policy.OnHub(u, c.MainOrigin)
+}
+
 type ipcEnvelope struct {
 	ID     string          `json:"id"`
 	Nonce  string          `json:"nonce"`
@@ -82,27 +140,79 @@ type ipcEnvelope struct {
 	Params json.RawMessage `json:"params"`
 }
 
-// dispatchIPC verifies the per-window 256-bit bridge nonce in constant time and enforces
-// policy.VerifyMethodOriginForMode fail-closed before dispatching to cfg.OnIPC asynchronously.
+// verifyNonceOriginBinding enforces that BridgeNonce is accepted ONLY on HubOrigin (non-artifact)
+// or MainOrigin, LocalBridgeNonce is accepted ONLY on LocalOrigin + LocalBase (non-artifact),
+// and ArtifactOrigin is unconditionally rejected for every nonce.
+func verifyNonceOriginBinding(cfg *Config, mode policy.WindowMode, rawURL string, matchedLocal bool) error {
+	if strings.ContainsRune(rawURL, 0) || strings.ContainsRune(rawURL, '\\') {
+		return fmt.Errorf("%w: invalid characters in webview URL", policy.ErrSecurity)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("%w: invalid webview URL", policy.ErrSecurity)
+	}
+	if cfg.isArtifactURL(u) {
+		return fmt.Errorf("%w: desktop IPC is unconditionally disabled on artifact origin", policy.ErrSecurity)
+	}
+	if mode != policy.ModeHub {
+		if matchedLocal {
+			return fmt.Errorf("%w: local bridge nonce is forbidden outside hub mode", policy.ErrSecurity)
+		}
+		return nil
+	}
+	if matchedLocal {
+		if !policy.OnLocal(u, cfg.LocalOrigin, cfg.LocalBase) {
+			return fmt.Errorf("%w: local bridge nonce is bound strictly to local origin and base", policy.ErrSecurity)
+		}
+		return nil
+	}
+	if _, err := policy.VerifyIPCOrigin(rawURL, cfg.HubOrigin); err != nil {
+		return fmt.Errorf("%w: hub bridge nonce is bound strictly to non-artifact hub origin", policy.ErrSecurity)
+	}
+	return nil
+}
+
+// dispatchIPC verifies the per-window 256-bit bridge nonce in constant time with strict
+// dual-nonce origin binding (BridgeNonce -> HubOrigin, LocalBridgeNonce -> LocalOrigin+LocalBase,
+// ArtifactOrigin -> unconditionally rejected) and enforces policy.VerifyMethodOriginWithLocal
+// fail-closed before dispatching to cfg.OnIPC asynchronously.
 // When checkFrameURI is true (macOS WKWebView), both webViewURI and frameURI must pass
-// VerifyMethodOriginForMode to eliminate navigation-race mismatches.
+// both nonce-origin binding and VerifyMethodOriginWithLocal to eliminate navigation-race mismatches.
 func dispatchIPC(cfg *Config, rawMsg, webViewURI, frameURI string, checkFrameURI bool, eval func(string)) {
-	if cfg == nil || cfg.BridgeNonce == "" {
+	if cfg == nil || (cfg.BridgeNonce == "" && cfg.LocalBridgeNonce == "") {
+		return
+	}
+	// Fail closed if caller misconfigured identical nonces for HubOrigin and LocalOrigin.
+	if cfg.BridgeNonce != "" && cfg.LocalBridgeNonce != "" &&
+		subtle.ConstantTimeCompare([]byte(cfg.BridgeNonce), []byte(cfg.LocalBridgeNonce)) == 1 {
 		return
 	}
 
 	var env ipcEnvelope
-	if err := json.Unmarshal([]byte(rawMsg), &env); err != nil || env.ID == "" {
-		return
-	}
-
-	if subtle.ConstantTimeCompare([]byte(env.Nonce), []byte(cfg.BridgeNonce)) != 1 {
+	if err := json.Unmarshal([]byte(rawMsg), &env); err != nil || env.ID == "" || env.Nonce == "" {
 		return
 	}
 
 	mode := cfg.effectiveMode()
-	go func(id, method, pageURL, msgFrameURL string, params json.RawMessage) {
-		if err := policy.VerifyMethodOriginForMode(mode, method, pageURL, cfg.HubOrigin, cfg.MainOrigin); err != nil {
+	hubNonceOK := cfg.BridgeNonce != "" && subtle.ConstantTimeCompare([]byte(env.Nonce), []byte(cfg.BridgeNonce)) == 1
+	localNonceOK := mode == policy.ModeHub &&
+		cfg.LocalBridgeNonce != "" &&
+		subtle.ConstantTimeCompare([]byte(env.Nonce), []byte(cfg.LocalBridgeNonce)) == 1
+	if !hubNonceOK && !localNonceOK {
+		return
+	}
+
+	scope := cfg.originPolicy()
+	go func(id, method, pageURL, msgFrameURL string, params json.RawMessage, isLocalNonce bool) {
+		if err := verifyNonceOriginBinding(cfg, mode, pageURL, isLocalNonce); err != nil {
+			eval(formatResolveJS(id, false, map[string]string{
+				"error":   err.Error(),
+				"code":    "security_error",
+				"domName": "SecurityError",
+			}))
+			return
+		}
+		if err := policy.VerifyMethodOriginWithLocal(mode, method, pageURL, scope); err != nil {
 			eval(formatResolveJS(id, false, map[string]string{
 				"error":   err.Error(),
 				"code":    "security_error",
@@ -119,7 +229,15 @@ func dispatchIPC(cfg *Config, rawMsg, webViewURI, frameURI string, checkFrameURI
 				}))
 				return
 			}
-			if err := policy.VerifyMethodOriginForMode(mode, method, msgFrameURL, cfg.HubOrigin, cfg.MainOrigin); err != nil {
+			if err := verifyNonceOriginBinding(cfg, mode, msgFrameURL, isLocalNonce); err != nil {
+				eval(formatResolveJS(id, false, map[string]string{
+					"error":   err.Error(),
+					"code":    "security_error",
+					"domName": "SecurityError",
+				}))
+				return
+			}
+			if err := policy.VerifyMethodOriginWithLocal(mode, method, msgFrameURL, scope); err != nil {
 				eval(formatResolveJS(id, false, map[string]string{
 					"error":   err.Error(),
 					"code":    "security_error",
@@ -156,7 +274,7 @@ func dispatchIPC(cfg *Config, rawMsg, webViewURI, frameURI string, checkFrameURI
 			return
 		}
 		eval(formatResolveJS(id, true, res))
-	}(env.ID, env.Method, webViewURI, frameURI, env.Params)
+	}(env.ID, env.Method, webViewURI, frameURI, env.Params, localNonceOK)
 }
 
 func decideNavigation(cfg *Config, uriStr string, isNewWindow bool) int {
@@ -167,9 +285,12 @@ func decideNavigation(cfg *Config, uriStr string, isNewWindow bool) int {
 	if err != nil {
 		return 0
 	}
-	allowed := cfg.allowedNavOrigin()
+	if cfg.isArtifactURL(u) {
+		return 0
+	}
 	if isNewWindow {
-		if cfg.effectiveMode() == policy.ModeHub && policy.IsThisMachine(u, cfg.HubOrigin) {
+		if cfg.effectiveMode() == policy.ModeHub &&
+			(policy.IsThisMachine(u, cfg.HubOrigin) || policy.IsLocalThisMachine(u, cfg.LocalOrigin, cfg.LocalBase)) {
 			return 2
 		}
 		if cfg.OnOpenExternal != nil {
@@ -177,7 +298,7 @@ func decideNavigation(cfg *Config, uriStr string, isNewWindow bool) int {
 		}
 		return 0
 	}
-	if policy.OnHub(u, allowed) || strings.EqualFold(u.Scheme, "about") {
+	if cfg.isAllowedTopFrameURL(u) {
 		return 1
 	}
 	if cfg.OnOpenExternal != nil {
@@ -206,11 +327,12 @@ const (
 // decideLinuxNavigationAction handles WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION on Linux.
 // WebKit2GTK 4.1 does not expose an is_main_frame predicate on WebKitNavigationPolicyDecision
 // or WebKitNavigationAction (only on WebKitResponsePolicyDecision). Non-user-gesture, non-redirect
-// OTHER/RELOAD/BACK_FORWARD data:/blob: navigations in ModeHub (such as inline subframes inside
-// /board/preview/* or /a/*) are deferred to WEBKIT_POLICY_DECISION_TYPE_RESPONSE with zero
-// outbound network I/O, while top-frame responses remain strictly fail-closed via
-// decideMainFrameResponse. All other non-user-gesture off-origin navigations (including http/https
-// and redirects) fail closed immediately without calling OnOpenExternal.
+// OTHER/RELOAD/BACK_FORWARD navigations in ModeHub targeting data:, blob:, or ArtifactOrigin+ArtifactBase
+// (subframe artifact previews) are deferred to WEBKIT_POLICY_DECISION_TYPE_RESPONSE with zero
+// remote network I/O, while top-frame responses remain strictly fail-closed via
+// decideMainFrameResponse (which unconditionally rejects ArtifactOrigin). All other non-user-gesture
+// off-origin navigations (including remote http/https and redirects) fail closed immediately without
+// calling OnOpenExternal.
 func decideLinuxNavigationAction(cfg *Config, uriStr string, navType int, isUserGesture bool, isRedirect bool) int {
 	if cfg == nil {
 		return 0
@@ -219,8 +341,7 @@ func decideLinuxNavigationAction(cfg *Config, uriStr string, navType int, isUser
 	if err != nil {
 		return 0
 	}
-	allowed := cfg.allowedNavOrigin()
-	if policy.OnHub(u, allowed) || strings.EqualFold(u.Scheme, "about") {
+	if cfg.isAllowedTopFrameURL(u) {
 		return 1
 	}
 	if !isUserGesture {
@@ -232,6 +353,11 @@ func decideLinuxNavigationAction(cfg *Config, uriStr string, navType int, isUser
 					// Defer main-frame vs subframe verification to WEBKIT_POLICY_DECISION_TYPE_RESPONSE.
 					return 1
 				}
+				if policy.OnArtifact(u, cfg.ArtifactOrigin, cfg.ArtifactBase) {
+					// Defer main-frame vs subframe verification to WEBKIT_POLICY_DECISION_TYPE_RESPONSE;
+					// decideMainFrameResponse unconditionally rejects ArtifactOrigin on main frame.
+					return 1
+				}
 			}
 		}
 		return 0
@@ -241,7 +367,8 @@ func decideLinuxNavigationAction(cfg *Config, uriStr string, navType int, isUser
 
 // decideMainFrameResponse enforces fail-closed origin confinement on Linux for
 // WEBKIT_POLICY_DECISION_TYPE_RESPONSE when webkit_response_policy_decision_is_main_frame_main_resource
-// is true. Returns 1 to allow the response, or 0 to ignore it fail-closed.
+// is true. Returns 1 to allow the response (HubOrigin, LocalOrigin+LocalBase, or about: in ModeHub;
+// MainOrigin or about: in ModeMain/ModePasskeyPrompt), or 0 to ignore it fail-closed (always 0 for ArtifactOrigin).
 func decideMainFrameResponse(cfg *Config, uriStr string) int {
 	if cfg == nil {
 		return 0
@@ -250,14 +377,14 @@ func decideMainFrameResponse(cfg *Config, uriStr string) int {
 	if err != nil {
 		return 0
 	}
-	if policy.OnHub(u, cfg.allowedNavOrigin()) || strings.EqualFold(u.Scheme, "about") {
+	if cfg.isAllowedTopFrameURL(u) {
 		return 1
 	}
 	return 0
 }
 
-// safeRetryURL computes a retry target strictly confined to cfg.allowedNavOrigin().
-// Returns (retryURL, displayHost, true) on success.
+// safeRetryURL computes a retry target strictly confined to cfg's allowed top-frame origins
+// (never ArtifactOrigin). Returns (retryURL, displayHost, true) on success.
 func safeRetryURL(cfg *Config, candidate string) (string, string, bool) {
 	if cfg == nil {
 		return "", "", false
@@ -277,11 +404,17 @@ func safeRetryURL(cfg *Config, candidate string) (string, string, bool) {
 			continue
 		}
 		u, parseErr := url.Parse(strings.TrimSpace(raw))
-		if parseErr != nil || !policy.OnHub(u, allowed) {
+		if parseErr != nil || cfg.isArtifactURL(u) {
 			continue
 		}
-		u.User = nil
-		return u.String(), displayHost, true
+		if policy.OnHub(u, allowed) {
+			u.User = nil
+			return u.String(), u.Host, true
+		}
+		if cfg.effectiveMode() == policy.ModeHub && policy.OnLocal(u, cfg.LocalOrigin, cfg.LocalBase) {
+			u.User = nil
+			return u.String(), u.Host, true
+		}
 	}
 	return allowed + "/", displayHost, true
 }
@@ -340,12 +473,15 @@ func buildLoadFailedErrorPage(cfg *Config, failingURI, errMsg string) (string, s
 	if cfg == nil {
 		return "", "", false
 	}
-	allowed := cfg.allowedNavOrigin()
+	var failingURL *url.URL
 	if strings.TrimSpace(failingURI) != "" {
 		u, err := url.Parse(strings.TrimSpace(failingURI))
-		if err == nil && !policy.OnHub(u, allowed) && !strings.EqualFold(u.Scheme, "about") {
-			// Off-origin navigation failed before response; keep current Hub page intact.
-			return "", "", false
+		if err == nil {
+			if !cfg.isAllowedTopFrameURL(u) {
+				// Off-origin or ArtifactOrigin navigation failed; keep current page intact.
+				return "", "", false
+			}
+			failingURL = u
 		}
 	}
 	retryURI, displayHost, ok := safeRetryURL(cfg, failingURI)
@@ -358,7 +494,21 @@ func buildLoadFailedErrorPage(cfg *Config, failingURI, errMsg string) (string, s
 		title = "Couldn't load Mixtape"
 		summary = "Mixtape Desktop couldn't load its local screen. Try again."
 	}
-	doc := renderErrorHTML(cfg.DarkMode, title, summary, sanitizeErrorDetail(errMsg), displayHost, retryURI)
+
+	var localHomeURL string
+	if localOrigin, localBase, hasLocal := cfg.validLocalTarget(); hasLocal {
+		failingIsHub := false
+		if failingURL != nil {
+			failingIsHub = policy.OnHub(failingURL, cfg.HubOrigin)
+		} else if ru, rErr := url.Parse(retryURI); rErr == nil {
+			failingIsHub = policy.OnHub(ru, cfg.HubOrigin)
+		}
+		if failingIsHub {
+			localHomeURL = localOrigin + localBase + "/"
+		}
+	}
+
+	doc := renderErrorHTML(cfg.DarkMode, title, summary, sanitizeErrorDetail(errMsg), displayHost, retryURI, localHomeURL)
 	return doc, retryURI, true
 }
 
@@ -375,13 +525,15 @@ func buildTerminatedErrorPage(cfg *Config, currentURI string, reason int) (strin
 	if reason == webProcessExceededMemoryLimit {
 		summary = "The page ran out of memory and was closed. Reload to continue."
 	}
-	doc := renderErrorHTML(cfg.DarkMode, title, summary, "", displayHost, retryURI)
+	doc := renderErrorHTML(cfg.DarkMode, title, summary, "", displayHost, retryURI, "")
 	return doc, retryURI, true
 }
 
 // renderErrorHTML returns a self-contained, zero-external-dep, CSP-locked HTML error card
-// whose Retry action is a pure HTML link strictly pointing to retryURL (zero inline JS).
-func renderErrorHTML(darkMode bool, title, summary, detail, displayHost, retryURL string) string {
+// whose recovery actions are pure HTML links strictly pointing to validated origins (zero inline JS).
+// When localHomeURL is non-empty (HubOrigin failed while LocalOrigin+LocalBase is available),
+// it renders primary "Back to Local Mixtape" alongside secondary "Try Hub again".
+func renderErrorHTML(darkMode bool, title, summary, detail, displayHost, retryURL, localHomeURL string) string {
 	themeAttr := ""
 	if darkMode {
 		themeAttr = ` data-theme="dark"`
@@ -393,6 +545,12 @@ func renderErrorHTML(darkMode bool, title, summary, detail, displayHost, retryUR
 	var detailBlock string
 	if detail != "" {
 		detailBlock = `<p class="detail">` + html.EscapeString(detail) + `</p>`
+	}
+	var actionsHTML string
+	if localHomeURL != "" {
+		actionsHTML = `<a class="btn btn-secondary" href="` + html.EscapeString(retryURL) + `">Try Hub again</a><a class="btn" href="` + html.EscapeString(localHomeURL) + `">Back to Local Mixtape</a>`
+	} else {
+		actionsHTML = `<a class="btn" href="` + html.EscapeString(retryURL) + `">Try again</a>`
 	}
 	return `<!doctype html>
 <html lang="en"` + themeAttr + `>
@@ -415,9 +573,11 @@ p{margin:0}
 .summary{color:var(--ink)}
 .host{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--muted)}
 .detail{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--muted);padding:9px 11px;border-radius:6px;border:1px solid var(--hair);background:var(--head);word-break:break-word}
-.actions{display:flex;justify-content:flex-end;margin-top:4px}
+.actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:4px}
 .btn{display:inline-flex;align-items:center;justify-content:center;min-height:34px;padding:0 16px;border-radius:6px;background:var(--btn-bg);color:var(--btn-fg);text-decoration:none;font-weight:600;font-size:13px}
 .btn:hover{background:var(--btn-hv)}
+.btn-secondary{background:transparent;color:var(--ink);border:1px solid var(--hair)}
+.btn-secondary:hover{background:var(--head)}
 </style>
 </head>
 <body>
@@ -426,7 +586,7 @@ p{margin:0}
 <div class="card-head">` + html.EscapeString(title) + `</div>
 <div class="card-body">
 <p class="summary">` + html.EscapeString(summary) + `</p>` + hostBlock + detailBlock + `
-<div class="actions"><a class="btn" href="` + html.EscapeString(retryURL) + `">Try again</a></div>
+<div class="actions">` + actionsHTML + `</div>
 </div>
 </main>
 </body>

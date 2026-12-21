@@ -17,6 +17,7 @@ extern int  mixtape_run_cocoa(const char *titleUTF8,
                               const char *initialURLUTF8,
                               const char *userAgentUTF8,
                               const char *initScriptUTF8,
+                              const char *localInitScriptUTF8,
                               int width,
                               int height,
                               int minWidth,
@@ -188,10 +189,12 @@ func Run(cfg Config) error {
 	cURL := C.CString(cfg.InitialURL)
 	cUA := C.CString(cfg.UserAgent)
 	cScript := C.CString(cfg.InitScript)
+	cLocalScript := C.CString(cfg.LocalInitScript)
 	defer C.free(unsafe.Pointer(cTitle))
 	defer C.free(unsafe.Pointer(cURL))
 	defer C.free(unsafe.Pointer(cUA))
 	defer C.free(unsafe.Pointer(cScript))
+	defer C.free(unsafe.Pointer(cLocalScript))
 
 	nonRes := 0
 	if cfg.NonResizable {
@@ -203,7 +206,7 @@ func Run(cfg Config) error {
 	}
 
 	C.mixtape_run_cocoa(
-		cTitle, cURL, cUA, cScript,
+		cTitle, cURL, cUA, cScript, cLocalScript,
 		C.int(cfg.Width), C.int(cfg.Height),
 		C.int(cfg.MinWidth), C.int(cfg.MinHeight),
 		C.int(nonRes), C.int(topMost),

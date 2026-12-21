@@ -45,9 +45,23 @@ const (
 	// persistent daemon -> child control event stream on the per-child Unix socket.
 	SubscribeMethod = "__subscribe__"
 
+	// RegisterLocalOriginMethod is the write-once internal method used by mixtape-desktop-ui
+	// to bind its ephemeral loopback LocalOrigin, LocalBase (and optional ArtifactOrigin,
+	// ArtifactBase) on the daemon IPC server.
+	RegisterLocalOriginMethod = "register_local_origin"
+
 	defaultRPCTimeout = 10 * time.Second
 	longRPCTimeout    = 310 * time.Second
 )
+
+// LocalOriginRegistration carries the child's ephemeral loopback LocalOrigin, LocalBase,
+// and optional ArtifactOrigin / ArtifactBase registered write-once with the daemon.
+type LocalOriginRegistration struct {
+	LocalOrigin    string `json:"localOrigin"`
+	LocalBase      string `json:"localBase"`
+	ArtifactOrigin string `json:"artifactOrigin,omitempty"`
+	ArtifactBase   string `json:"artifactBase,omitempty"`
+}
 
 // StructuredError may be implemented by handler errors (such as *passkey.Error) to
 // propagate exact WebAuthn error codes and DOMException names over IPC.
@@ -66,6 +80,8 @@ type Bootstrap struct {
 	HubOrigin         string            `json:"hubOrigin,omitempty"`
 	MainOrigin        string            `json:"mainOrigin,omitempty"`
 	InitialURL        string            `json:"initialUrl"`
+	InitialLocalPath  string            `json:"initialLocalPath,omitempty"`
+	Home              string            `json:"home,omitempty"`
 	ClientID          string            `json:"clientId,omitempty"`
 	BackendName       string            `json:"backendName,omitempty"`
 	CredentialBackend string            `json:"credentialBackend,omitempty"`
@@ -133,12 +149,13 @@ type ControlEventKind string
 
 // Supported daemon -> UI live control event kinds.
 const (
-	EventNavigate   ControlEventKind = "navigate"
-	EventFocus      ControlEventKind = "focus"
-	EventReload     ControlEventKind = "reload"
-	EventEvalUpdate ControlEventKind = "eval_update"
-	EventMainEvent  ControlEventKind = "main_event"
-	EventClose      ControlEventKind = "close"
+	EventNavigate    ControlEventKind = "navigate"
+	EventFocus       ControlEventKind = "focus"
+	EventReload      ControlEventKind = "reload"
+	EventEvalUpdate  ControlEventKind = "eval_update"
+	EventMainEvent   ControlEventKind = "main_event"
+	EventLocalSynced ControlEventKind = "local_synced"
+	EventClose       ControlEventKind = "close"
 )
 
 // ControlEvent is one newline-delimited JSON command pushed from the resident daemon
@@ -238,11 +255,12 @@ type Handler func(method string, pageURL string, params json.RawMessage) (any, e
 
 // ServerConfig configures an authenticated per-child IPC server.
 type ServerConfig struct {
-	SocketDir  string
-	Mode       policy.WindowMode
-	HubOrigin  string
-	MainOrigin string
-	Handler    Handler
+	SocketDir             string
+	Mode                  policy.WindowMode
+	HubOrigin             string
+	MainOrigin            string
+	Handler               Handler
+	OnRegisterLocalOrigin func(LocalOriginRegistration)
 }
 
 type serverState struct {
@@ -251,18 +269,26 @@ type serverState struct {
 
 	subMu   sync.Mutex
 	subConn *net.UnixConn
+
+	localMu         sync.RWMutex
+	localRegistered bool
+	localOrigin     string
+	localBase       string
+	artifactOrigin  string
+	artifactBase    string
 }
 
 // Server serves authenticated per-child IPC calls and live control events over a private 0600 Unix socket.
 type Server struct {
-	socketPath string
-	token      []byte
-	mode       policy.WindowMode
-	hubOrigin  string
-	mainOrigin string
-	listener   *net.UnixListener
-	handler    Handler
-	state      *serverState
+	socketPath            string
+	token                 []byte
+	mode                  policy.WindowMode
+	hubOrigin             string
+	mainOrigin            string
+	listener              *net.UnixListener
+	handler               Handler
+	onRegisterLocalOrigin func(LocalOriginRegistration)
+	state                 *serverState
 }
 
 // String formats Server with its ephemeral bearer token redacted.
@@ -360,14 +386,15 @@ func NewServerWithConfig(cfg ServerConfig) (*Server, string, error) {
 		return nil, "", err
 	}
 	s := &Server{
-		socketPath: sockPath,
-		token:      []byte(token),
-		mode:       mode,
-		hubOrigin:  canonicalHub,
-		mainOrigin: canonicalMain,
-		listener:   ln,
-		handler:    cfg.Handler,
-		state:      &serverState{},
+		socketPath:            sockPath,
+		token:                 []byte(token),
+		mode:                  mode,
+		hubOrigin:             canonicalHub,
+		mainOrigin:            canonicalMain,
+		listener:              ln,
+		handler:               cfg.Handler,
+		onRegisterLocalOrigin: cfg.OnRegisterLocalOrigin,
+		state:                 &serverState{},
 	}
 	s.state.wg.Add(1)
 	go s.acceptLoop()
@@ -387,6 +414,155 @@ func (s *Server) Mode() policy.WindowMode {
 // HubOrigin returns the Server's canonical hub origin (empty for local modes).
 func (s *Server) HubOrigin() string {
 	return s.hubOrigin
+}
+
+// LocalOrigin returns the write-once registered LocalOrigin and LocalBase, if set.
+func (s *Server) LocalOrigin() (string, string, bool) {
+	if s == nil || s.state == nil {
+		return "", "", false
+	}
+	s.state.localMu.RLock()
+	defer s.state.localMu.RUnlock()
+	if !s.state.localRegistered {
+		return "", "", false
+	}
+	return s.state.localOrigin, s.state.localBase, true
+}
+
+// ArtifactOrigin returns the write-once registered ArtifactOrigin and ArtifactBase, if set.
+func (s *Server) ArtifactOrigin() (string, string, bool) {
+	if s == nil || s.state == nil {
+		return "", "", false
+	}
+	s.state.localMu.RLock()
+	defer s.state.localMu.RUnlock()
+	if !s.state.localRegistered || s.state.artifactOrigin == "" {
+		return "", "", false
+	}
+	return s.state.artifactOrigin, s.state.artifactBase, true
+}
+
+func (s *Server) originPolicy() policy.OriginPolicy {
+	scope := policy.OriginPolicy{
+		HubOrigin:  s.hubOrigin,
+		MainOrigin: s.mainOrigin,
+	}
+	if s != nil && s.state != nil {
+		s.state.localMu.RLock()
+		if s.state.localRegistered {
+			scope.LocalOrigin = s.state.localOrigin
+			scope.LocalBase = s.state.localBase
+			scope.ArtifactOrigin = s.state.artifactOrigin
+			scope.ArtifactBase = s.state.artifactBase
+		}
+		s.state.localMu.RUnlock()
+	}
+	return scope
+}
+
+func (s *Server) handleRegisterLocalOrigin(params json.RawMessage) Response {
+	if s.mode != policy.ModeHub {
+		return Response{
+			OK:      false,
+			Error:   policy.ErrSecurity.Error() + ": register_local_origin is only allowed in hub mode",
+			Code:    "security_error",
+			DOMName: "SecurityError",
+		}
+	}
+	var reg LocalOriginRegistration
+	if err := json.Unmarshal(params, &reg); err != nil {
+		return Response{
+			OK:      false,
+			Error:   "malformed register_local_origin payload",
+			Code:    "invalid_input",
+			DOMName: "TypeError",
+		}
+	}
+	localOrigin, err := policy.ValidateLocalOrigin(reg.LocalOrigin)
+	if err != nil {
+		return Response{
+			OK:      false,
+			Error:   policy.ErrSecurity.Error() + ": " + err.Error(),
+			Code:    "security_error",
+			DOMName: "SecurityError",
+		}
+	}
+	localBase, err := policy.ValidateLocalBase(reg.LocalBase)
+	if err != nil {
+		return Response{
+			OK:      false,
+			Error:   policy.ErrSecurity.Error() + ": " + err.Error(),
+			Code:    "security_error",
+			DOMName: "SecurityError",
+		}
+	}
+	if canonLocal, ok := policy.ParseOriginString(localOrigin); !ok || canonLocal == s.hubOrigin {
+		return Response{
+			OK:      false,
+			Error:   policy.ErrSecurity.Error() + ": local origin cannot match hub origin",
+			Code:    "security_error",
+			DOMName: "SecurityError",
+		}
+	}
+
+	var artifactOrigin, artifactBase string
+	if reg.ArtifactOrigin != "" || reg.ArtifactBase != "" {
+		artifactOrigin, err = policy.ValidateLocalOrigin(reg.ArtifactOrigin)
+		if err != nil {
+			return Response{
+				OK:      false,
+				Error:   policy.ErrSecurity.Error() + ": invalid artifact origin: " + err.Error(),
+				Code:    "security_error",
+				DOMName: "SecurityError",
+			}
+		}
+		artifactBase, err = policy.ValidateLocalBase(reg.ArtifactBase)
+		if err != nil {
+			return Response{
+				OK:      false,
+				Error:   policy.ErrSecurity.Error() + ": invalid artifact base: " + err.Error(),
+				Code:    "security_error",
+				DOMName: "SecurityError",
+			}
+		}
+		canonArt, ok := policy.ParseOriginString(artifactOrigin)
+		canonLocal, _ := policy.ParseOriginString(localOrigin)
+		if !ok || canonArt == canonLocal || canonArt == s.hubOrigin {
+			return Response{
+				OK:      false,
+				Error:   policy.ErrSecurity.Error() + ": artifact origin must be distinct from local and hub origins",
+				Code:    "security_error",
+				DOMName: "SecurityError",
+			}
+		}
+	}
+
+	s.state.localMu.Lock()
+	if s.state.localRegistered {
+		s.state.localMu.Unlock()
+		return Response{
+			OK:      false,
+			Error:   policy.ErrSecurity.Error() + ": local origin already registered",
+			Code:    "security_error",
+			DOMName: "SecurityError",
+		}
+	}
+	s.state.localOrigin = localOrigin
+	s.state.localBase = localBase
+	s.state.artifactOrigin = artifactOrigin
+	s.state.artifactBase = artifactBase
+	s.state.localRegistered = true
+	s.state.localMu.Unlock()
+
+	if s.onRegisterLocalOrigin != nil {
+		s.onRegisterLocalOrigin(LocalOriginRegistration{
+			LocalOrigin:    localOrigin,
+			LocalBase:      localBase,
+			ArtifactOrigin: artifactOrigin,
+			ArtifactBase:   artifactBase,
+		})
+	}
+	return Response{OK: true, Result: json.RawMessage(`{"ok":true}`)}
 }
 
 // SendEvent pushes a live ControlEvent to the currently subscribed UI child, returning
@@ -554,7 +730,12 @@ func (s *Server) handleConn(conn *net.UnixConn) {
 
 	defer closeQuiet(conn)
 
-	if policyErr := policy.VerifyMethodOriginForMode(s.mode, req.Method, req.URL, s.hubOrigin, s.mainOrigin); policyErr != nil {
+	if req.Method == RegisterLocalOriginMethod {
+		writeResponse(conn, s.handleRegisterLocalOrigin(req.Params))
+		return
+	}
+
+	if policyErr := policy.VerifyMethodOriginWithLocal(s.mode, req.Method, req.URL, s.originPolicy()); policyErr != nil {
 		writeResponse(conn, Response{
 			OK:      false,
 			Error:   policyErr.Error(),
@@ -637,6 +818,14 @@ func writeResponse(conn net.Conn, resp Response) {
 	}
 }
 
+type clientState struct {
+	mu             sync.RWMutex
+	localOrigin    string
+	localBase      string
+	artifactOrigin string
+	artifactBase   string
+}
+
 // Client is used by mixtape-desktop-ui to issue authenticated RPC calls and receive live
 // control events from the resident daemon.
 type Client struct {
@@ -645,6 +834,7 @@ type Client struct {
 	mode       policy.WindowMode
 	hubOrigin  string
 	mainOrigin string
+	state      *clientState
 }
 
 // String formats Client with its ephemeral bearer token redacted.
@@ -670,7 +860,73 @@ func NewClient(cfg Bootstrap) *Client {
 		mode:       cfg.EffectiveMode(),
 		hubOrigin:  cfg.HubOrigin,
 		mainOrigin: cfg.MainOrigin,
+		state:      &clientState{},
 	}
+}
+
+func (c *Client) originPolicy() policy.OriginPolicy {
+	scope := policy.OriginPolicy{
+		HubOrigin:  c.hubOrigin,
+		MainOrigin: c.mainOrigin,
+	}
+	if c != nil && c.state != nil {
+		c.state.mu.RLock()
+		scope.LocalOrigin = c.state.localOrigin
+		scope.LocalBase = c.state.localBase
+		scope.ArtifactOrigin = c.state.artifactOrigin
+		scope.ArtifactBase = c.state.artifactBase
+		c.state.mu.RUnlock()
+	}
+	return scope
+}
+
+// RegisterLocalOrigin performs the write-once registration of the child's ephemeral
+// LocalOrigin, LocalBase (and optional ArtifactOrigin / ArtifactBase) with the daemon.
+func (c *Client) RegisterLocalOrigin(reg LocalOriginRegistration) error {
+	if c == nil {
+		return errors.New("nil IPC client")
+	}
+	localOrigin, err := policy.ValidateLocalOrigin(reg.LocalOrigin)
+	if err != nil {
+		return fmt.Errorf("%w: %w", policy.ErrSecurity, err)
+	}
+	localBase, err := policy.ValidateLocalBase(reg.LocalBase)
+	if err != nil {
+		return fmt.Errorf("%w: %w", policy.ErrSecurity, err)
+	}
+	var artifactOrigin, artifactBase string
+	if reg.ArtifactOrigin != "" || reg.ArtifactBase != "" {
+		artifactOrigin, err = policy.ValidateLocalOrigin(reg.ArtifactOrigin)
+		if err != nil {
+			return fmt.Errorf("%w: %w", policy.ErrSecurity, err)
+		}
+		artifactBase, err = policy.ValidateLocalBase(reg.ArtifactBase)
+		if err != nil {
+			return fmt.Errorf("%w: %w", policy.ErrSecurity, err)
+		}
+	}
+	raw, err := json.Marshal(LocalOriginRegistration{
+		LocalOrigin:    localOrigin,
+		LocalBase:      localBase,
+		ArtifactOrigin: artifactOrigin,
+		ArtifactBase:   artifactBase,
+	})
+	if err != nil {
+		return err
+	}
+	defer clear(raw)
+	if _, err := c.CallRaw(RegisterLocalOriginMethod, "", raw); err != nil {
+		return err
+	}
+	if c.state != nil {
+		c.state.mu.Lock()
+		c.state.localOrigin = localOrigin
+		c.state.localBase = localBase
+		c.state.artifactOrigin = artifactOrigin
+		c.state.artifactBase = artifactBase
+		c.state.mu.Unlock()
+	}
+	return nil
 }
 
 // Close zeros the ephemeral bearer token held by the client.
@@ -681,10 +937,10 @@ func (c *Client) Close() {
 	}
 }
 
-// Call enforces policy.VerifyMethodOriginForMode locally first (defense-in-depth), then
+// Call enforces policy.VerifyMethodOriginWithLocal locally first (defense-in-depth), then
 // sends an authenticated request to the resident daemon over the private Unix socket.
 func (c *Client) Call(method, nativePageURL string, params json.RawMessage) (Response, error) {
-	if err := policy.VerifyMethodOriginForMode(c.mode, method, nativePageURL, c.hubOrigin, c.mainOrigin); err != nil {
+	if err := policy.VerifyMethodOriginWithLocal(c.mode, method, nativePageURL, c.originPolicy()); err != nil {
 		return Response{
 			OK:      false,
 			Error:   err.Error(),
