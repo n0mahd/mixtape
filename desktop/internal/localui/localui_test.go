@@ -40,7 +40,7 @@ type testResp struct {
 	Body       string
 }
 
-func mustWriteFile(t *testing.T, path string, data []byte, perm os.FileMode) {
+func mustWriteFile(t testing.TB, path string, data []byte, perm os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
@@ -50,7 +50,7 @@ func mustWriteFile(t *testing.T, path string, data []byte, perm os.FileMode) {
 	}
 }
 
-func mustSiteSlug(t *testing.T, raw string) artifacts.SiteSlug {
+func mustSiteSlug(t testing.TB, raw string) artifacts.SiteSlug {
 	t.Helper()
 	s, err := artifacts.NewSiteSlug(raw)
 	if err != nil {
@@ -59,7 +59,7 @@ func mustSiteSlug(t *testing.T, raw string) artifacts.SiteSlug {
 	return s
 }
 
-func mustFilePath(t *testing.T, raw string) artifacts.FilePath {
+func mustFilePath(t testing.TB, raw string) artifacts.FilePath {
 	t.Helper()
 	fp, err := artifacts.NewFilePath(raw)
 	if err != nil {
@@ -68,14 +68,14 @@ func mustFilePath(t *testing.T, raw string) artifacts.FilePath {
 	return fp
 }
 
-func closeTestServer(t *testing.T, srv *Server) {
+func closeTestServer(t testing.TB, srv *Server) {
 	t.Helper()
 	if err := srv.Close(); err != nil {
 		t.Errorf("Close failed: %v", err)
 	}
 }
 
-func setupRichLocalHome(t *testing.T) string {
+func setupRichLocalHome(t testing.TB) string {
 	t.Helper()
 	home := t.TempDir()
 
@@ -241,7 +241,7 @@ key = "search_api_key"
 	return home
 }
 
-func doReq(t *testing.T, client *http.Client, method, rawURL string, headers map[string]string, hostOverride string) testResp {
+func doReq(t testing.TB, client *http.Client, method, rawURL string, headers map[string]string, hostOverride string) testResp {
 	t.Helper()
 	req, err := http.NewRequestWithContext(context.Background(), method, rawURL, nil)
 	if err != nil {
@@ -851,6 +851,11 @@ func TestWarmRenderLatency(t *testing.T) {
 		}
 	}
 
+	beforeSnap := srv.cache.Get()
+	if beforeSnap == nil {
+		t.Fatal("expected non-nil cached snapshot after warm-up")
+	}
+
 	const iters = 10
 	start := time.Now()
 	for range iters {
@@ -861,8 +866,40 @@ func TestWarmRenderLatency(t *testing.T) {
 	}
 	avg := time.Since(start) / iters
 	t.Logf("warm /skills average render+HTTP latency: %v", avg)
-	if avg > 25*time.Millisecond {
-		t.Errorf("warm render latency too high: %v", avg)
+
+	afterSnap := srv.cache.Get()
+	if afterSnap != beforeSnap {
+		t.Fatalf("expected warm /skills requests to reuse cached snapshot without reloading from disk")
+	}
+	if avg > 500*time.Millisecond {
+		t.Errorf("warm render latency too high even under -race load: %v", avg)
+	}
+}
+
+func BenchmarkWarmRender(b *testing.B) {
+	home := setupRichLocalHome(b)
+	srv, err := New(Config{Home: home, InitialOnline: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer closeTestServer(b, srv)
+
+	client := &http.Client{}
+	for _, route := range []string{"/", "/skills", "/mcp"} {
+		resp := doReq(b, client, http.MethodGet, srv.LocalURL(route), nil, "")
+		if resp.StatusCode != http.StatusOK {
+			b.Fatalf("warm-up %s = %d", route, resp.StatusCode)
+		}
+	}
+
+	url := srv.LocalURL("/skills")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		resp := doReq(b, client, http.MethodGet, url, nil, "")
+		if resp.StatusCode != http.StatusOK {
+			b.Fatalf("warm GET /skills = %d", resp.StatusCode)
+		}
 	}
 }
 

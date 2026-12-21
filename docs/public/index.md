@@ -19,7 +19,7 @@ Two optional features build on the hub. Both are off until you turn them on in *
 | **mixtape-hub** (`mxtp hub`) | One macOS or Linux machine | Serves the private web UI (over Tailscale HTTPS or standalone passkey mode), commits edits to your git repos, signs and serves updates, runs the MCP gateway and encrypted keystore. |
 | **mxtp** | Every Linux or macOS machine (one per login) | Pulls and verifies updates, checks out read-only local copies, writes only the entries Mixtape manages in each agent's own config files, and reports machine status. |
 | **Local Mixtape** (`mxtp ui`) | On any paired machine (`127.0.0.1`) | Shows what Mixtape manages locally, previews pending updates, toggles machine-only overrides, and sends local items back to the hub as proposals. |
-| **Mixtape desktop** (`Mixtape.app` / `mixtape-desktop`) | Native macOS & Linux desktop app | Runs your Hub in a native window with a tray indicator, first-run Hub setup or machine pairing, Touch ID / Polkit passkeys, and **This machine** controls backed by `mxtp`. Installed automatically by `mxtp.dev/install.sh` or downloadable from [mxtp.dev/download](https://mxtp.dev/download/). |
+| **Mixtape desktop** (`Mixtape.app` / `mixtape-desktop`) | Native macOS & Linux desktop app | Opens synced pages instantaneously offline from local copies, switches smoothly to your live Hub for edits and live views, and provides a tray indicator, first-run Hub setup or machine pairing, Touch ID / Polkit passkeys, and **This machine** controls backed by `mxtp`. Installed automatically by `mxtp.dev/install.sh` or downloadable from [mxtp.dev/download](https://mxtp.dev/download/). |
 
 ## For AI agents reading these docs
 

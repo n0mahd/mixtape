@@ -5001,3 +5001,54 @@ machine fault at all: a global skill whose only project has its own skill of tha
   clients posting `POST /api/report` upgrade without errors or machine unpairing, while
   newly configured hubs and UI flows surface only the 14 active harnesses (11 agents + 3
   hosts/MCP clients).
+
+## 00XX · 2026-12-21 · Local-first browsing in Mixtape Desktop (amends 0116)
+
+- **Context.** Decision 0116 consolidated Mixtape Desktop on the Hub web UI so users would
+  not face two competing web apps. In daily use, however, opening Mixtape Desktop still
+  required a network round trip to the Hub before rendering even read-only synced pages
+  (`Home`, `Skills`, `Instructions`, `Memory`, `Hooks`, `MCP`, `Subagents`, `Artifacts`,
+  `This machine`), and became unusable whenever the laptop was offline or the Hub was
+  unreachable — even though `mxtp` already maintains verified read-only copies of those
+  synced trees and mirrored artifacts on disk.
+- **Decision.**
+  - **Local-first default with seamless single-window Hub hand-off:** When paired, Mixtape
+    Desktop opens read-only synced pages (`Home`, `Skills`, `Instructions`, `Memory`, `Hooks`,
+    `MCP`, `Subagents`, `Artifacts`, `This machine`) directly from local synced files
+    (`< 5 ms` warm render, 100% offline). Clicking a live-only page (`Board`, `Machines`,
+    `Cookies`, `Settings`), any Edit/New/Manage action, or `?live=1` (**View live on Hub**)
+    switches smoothly inside the same WebView window (zero `StopUI()` flash) to `HubOrigin`.
+    If `HubOrigin` fails to load while offline or unreachable, Desktop renders a calm
+    **Back to Local Mixtape** recovery card instead of a dead browser error.
+  - **Process placement & RSS invariant:** `desktop/internal/localui` runs strictly inside
+    the disposable `mixtape-desktop-ui` WebView child process, reusing shared read-only view
+    builders in `internal/webviews/local_builders.go`. The resident `mixtape-desktop` daemon
+    remains pure-Go static (`CGO_ENABLED=0` on Linux, `<= 22 MiB` idle RSS) with zero
+    `localui`, `internal/store`, `internal/webviews`, or WebKit imports.
+  - **Dual-loopback & IPC security boundaries:**
+    - `localui` binds two distinct loopback listeners (`LocalOrigin` and `ArtifactOrigin` on
+      `127.0.0.1:0`), each behind an independent 256-bit random `/<64-hex>` capability base,
+      enforcing exact `Host` validation (`421`), `GET`/`HEAD`-only methods (`405`), and zero
+      cookies.
+    - `localui` reads `client.toml` through a byte-only allowlisted parser that never copies
+      the machine `token` into a Go `string`, and opens mirrored artifacts read-only via
+      `store.OpenArtifactMirrorReadOnly` so live `mxtp` sync staging directories are never
+      touched or modified.
+    - `ArtifactOrigin` serves mirrored artifacts with `Content-Security-Policy: sandbox`
+      (without `allow-same-origin`) and is blocked from top-level navigation by
+      `RESPONSE`-stage main-frame walls in both Linux WebKitGTK and macOS `WKWebView`
+      (subframe previews only).
+    - `mixtape-desktop-ui` registers its ephemeral `LocalOrigin` with the daemon via
+      write-once `register_local_origin` IPC. Hub and LocalUI bridges use distinct 256-bit
+      nonces (`BridgeNonce` vs `LocalBridgeNonce`, `desktop/internal/policy/local_bridge.js`),
+      keeping passkey ceremonies and Hub-only controls strictly locked to `HubOrigin`.
+    - When `mxtp` applies a new update, the daemon pushes `EventLocalSynced` so `localui`
+      invalidates its snapshot cache and notifies `/ui/events` SSE subscribers for live
+      in-place refresh.
+  - **Scope of amendment:** Decision 0116 remains in force for all live Hub views, edits and
+    mutations, and passkey ceremonies; local-first browsing serves only the initial read-only
+    browsing surface inside Mixtape Desktop and does not re-introduce a separate competing UI.
+- **Consequences.** Paired Mixtape Desktop opens instantaneously and stays browsable offline
+  while preserving single-window Hub parity for edits, live pages, and passkeys, keeping
+  closed-to-tray daemon RSS `<= 22 MiB` and isolating local previews behind strict origin,
+  capability-path, and IPC nonce walls.

@@ -160,6 +160,34 @@ treated as hostile:
 - **Never code.** Artifacts stay outside git and signed updates; machines' read-only mirror
   is never executable.
 
+## Mixtape Desktop local-first browsing
+
+Paired Mixtape Desktop opens read-only synced pages directly from local files inside the
+disposable `mixtape-desktop-ui` WebView child (`desktop/internal/localui/`) without
+weakening the Hub or machine-token boundaries:
+
+- **Dual loopback listeners with 256-bit capability paths:** `localui` binds two separate
+  ephemeral listeners on `127.0.0.1:0` — `LocalOrigin` for read-only Mixtape pages and
+  `ArtifactOrigin` for mirrored artifact previews — each behind its own random 256-bit
+  `/<64-hex>` capability base. Both listeners enforce exact `Host` header validation
+  (`421 Misdirected Request`), allow `GET`/`HEAD` only (`405 Method Not Allowed`), and never
+  read or set cookies.
+- **Zero token exposure & read-only disk access:** `localui` parses `client.toml` with a
+  byte-only allowlisted parser that skips `token` without ever copying it into a Go
+  `string`, never reads `cli.toml` or gateway token files, and opens mirrored artifacts via
+  `store.OpenArtifactMirrorReadOnly` so live `mxtp` sync staging directories are untouched.
+- **Write-once origin registration & dual-nonce IPC isolation:** `mixtape-desktop-ui`
+  registers its ephemeral `LocalOrigin` with the resident `mixtape-desktop` daemon once via
+  write-once `register_local_origin` IPC. Hub and LocalUI scripts use separate 256-bit
+  nonces (`BridgeNonce` vs `LocalBridgeNonce`): passkey ceremonies and Hub-only actions stay
+  locked to `HubOrigin`, `LocalOrigin` receives only its scoped read-only/local bridge, and
+  `ArtifactOrigin` receives zero Desktop IPC capabilities.
+- **Sandboxed local artifact previews & `RESPONSE`-stage walls:** `ArtifactOrigin` serves
+  mirrored artifacts with `Content-Security-Policy: sandbox` (without `allow-same-origin`).
+  Both Linux (WebKitGTK) and macOS (`WKWebView`) enforce `RESPONSE`-stage main-frame
+  navigation walls so `ArtifactOrigin` URLs can render only inside subframes and can never
+  become the top-level document.
+
 ## What you provide
 
 - **The hub machine.** Whoever controls the hub's user controls Mixtape: they can read

@@ -53,7 +53,7 @@ about which `internal/` packages exist or when any living doc names a path that 
 | The built-in `mixtape` skill on machines | `BuiltinMixtapeSkillMD` in `internal/client/builtins.go` (written read-only, `<= 90` lines checked by `internal/client/builtins_test.go`) |
 | Zero-fork T3 Code MCP, app themes (Herdr Desktop & T3 Code), keybindings, and overlays | `internal/harness/`, `internal/overlay/themes.go`, `internal/overlay/onboarding.go`, `internal/overlay/proxy.go`, `internal/overlay/api.go`, `internal/overlay/herdr.go`, `internal/overlay/assets/` |
 | Local Mixtape (`mxtp ui`) | `documents/local-mixtape.md`, `internal/client/ui/`, `internal/client/ui_backend.go` |
-| The desktop app (two-process Go daemon + WebView child, native This machine tab, in-app self-updater, tray, first-run pairing) | "Mixtape desktop" below, `desktop/cmd/mixtape-desktop/`, `desktop/cmd/mixtape-desktop-ui/`, `desktop/cmd/mixtape-passkey-helper/`, `desktop/internal/app/`, `desktop/internal/policy/`, `desktop/internal/ipc/`, `desktop/internal/updater/`, `desktop/internal/passkey/`, `desktop/internal/control/`, `desktop/internal/tray/`, `desktop/internal/webview/`, `desktop/ui/`, `internal/webviews/templates/desktop_this_machine.html`, `internal/webviews/static/this-machine.js` |
+| The desktop app (two-process Go daemon + WebView child, local-first offline browsing, native This machine tab, in-app self-updater, tray, first-run pairing) | "Mixtape desktop" below, `desktop/cmd/mixtape-desktop/`, `desktop/cmd/mixtape-desktop-ui/`, `desktop/cmd/mixtape-passkey-helper/`, `desktop/internal/app/`, `desktop/internal/localui/`, `desktop/internal/policy/`, `desktop/internal/policy/local_bridge.js`, `desktop/internal/ipc/`, `desktop/internal/updater/`, `desktop/internal/passkey/`, `desktop/internal/control/`, `desktop/internal/tray/`, `desktop/internal/webview/`, `desktop/ui/`, `internal/webviews/local_builders.go`, `internal/webviews/templates/desktop_this_machine.html`, `internal/webviews/static/this-machine.js` |
 | Cookie sync (decision 0110) | `internal/core/cookies/` (pure rules & `CookieStore` port; never a value), `internal/keystore/vault.go` (encrypted per-domain entries), `internal/hubapi/cookies.go`, `internal/web/board_cookies_machines_settings.go`, `internal/cookies/` (pure-Go read-only SQLite + WAL, Chromium/Firefox, keyring, sink launcher, UID-checked CDP) |
 | Artifacts (decision 0111) | `internal/core/artifacts/` (pure rules, policy & `ArtifactStore` port), `internal/store/artifacts_store.go`, `internal/store/artifact_mirror.go`, `internal/hubapi/artifacts_api.go`, `internal/web/artifacts_handlers.go`, `internal/hubapi/core_mcp_tools.go`, `internal/client/admin.go`, `internal/client/builtins.go` |
 | Live Work Board | `internal/core/board/` (bounded DTOs, zero-regex `.t3-project/board.md` parser, classifier, redactor, `BoardStore` port), `internal/store/board_store.go`, `internal/hubapi/board.go`, `internal/web/board_cookies_machines_settings.go`, `internal/board/` (read-only SQLite collector, allowlisted `t3` CLI runner, WAL-debounced daemon sync, `mxtp board` CLI) |
@@ -178,14 +178,26 @@ Design: `documents/local-mixtape.md`. Served by `mxtp ui` (`internal/client/ui/`
 Built in `desktop/` as an independent Go module (`desktop/go.mod`, `replace github.com/n0mahd/mixtape => ..`):
 - Two-process architecture: `desktop/cmd/mixtape-desktop` (pure-Go daemon: system tray,
   single-instance `control.sock`, in-app self-updater, IPC origin/path policy, native
-  passkey bridge) spawns `desktop/cmd/mixtape-desktop-ui` (WebView child) only while a
-  window is open, so closed-to-tray background RSS stays minimal.
+  passkey bridge — zero `localui`, `internal/store`, `internal/webviews`, or WebKit imports,
+  keeping idle RSS `<= 22 MiB`) spawns `desktop/cmd/mixtape-desktop-ui` (WebView child) only
+  while a window is open, so closed-to-tray background RSS stays minimal.
+- Local-first browsing inside `mixtape-desktop-ui`: `desktop/internal/localui/` serves
+  read-only synced pages (`Home`, `Skills`, `Instructions`, `Memory`, `Hooks`, `MCP`,
+  `Subagents`, `Artifacts`, `This machine`) directly from local synced files using shared
+  read-only builders in `internal/webviews/local_builders.go`, over dual loopback listeners
+  (`LocalOrigin` + sandboxed `ArtifactOrigin` on `127.0.0.1:0` with distinct 256-bit
+  capability bases), refreshing live via `EventLocalSynced` → `/ui/events` SSE and switching
+  in the same window to `HubOrigin` for live-only pages, edits, or `?live=1`.
 - Optional Linux root-isolated Polkit Fingerprint/Touch ID helper
   (`desktop/cmd/mixtape-passkey-helper`, installed via `desktop/linux/install-passkey-helper.sh`
   and `desktop/linux/dev.mxtp.passkey.policy`).
-- Strict IPC policy (`desktop/internal/policy/`): `/_desktop/this-machine` IPCs run only
-  on the exact paired hub origin and path; untrusted artifact/preview paths (`/a/`, `/s/`,
-  `/board/preview/`) receive zero Desktop IPC capabilities.
+- Strict dual-origin IPC policy (`desktop/internal/policy/`, `desktop/internal/policy/local_bridge.js`):
+  separate 256-bit nonces (`BridgeNonce` for `HubOrigin`, `LocalBridgeNonce` for
+  write-once-registered `LocalOrigin`); `/_desktop/this-machine` IPCs run only on the exact
+  paired hub or registered local origin and path; passkey ceremonies stay locked to
+  `HubOrigin`; untrusted artifact/preview paths (`/a/`, `/s/`, `/board/preview/`) and
+  `ArtifactOrigin` receive zero Desktop IPC capabilities and enforce `RESPONSE`-stage
+  main-frame walls on Linux and macOS.
 - Icons and packaging assets live in `desktop/icons/` and `desktop/linux/`.
 
 ## Supply chain

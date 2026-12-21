@@ -102,6 +102,14 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   land in preview only, and artifacts stay outside git and non-executable
   (`internal/core/artifacts/`, `internal/store/artifacts_store.go`,
   `internal/store/artifact_mirror.go`, `internal/web/artifacts_handlers.go`).
+- Mixtape Desktop opens read-only synced pages locally from disk (`desktop/internal/localui/`
+  inside disposable `mixtape-desktop-ui`, switching seamlessly in one window to `HubOrigin`
+  for live-only pages and edits): resident `mixtape-desktop` stays pure-Go static
+  (`<= 22 MiB` idle RSS on Linux, zero `localui`/`internal/store`/`internal/webviews`/WebKit
+  imports), `localui` never reads or copies `client.toml`'s `token` into a Go `string`, and
+  mirrored artifacts run only on a separate loopback `ArtifactOrigin` with
+  `Content-Security-Policy: sandbox` (without `allow-same-origin`) and `RESPONSE`-stage
+  main-frame walls.
 
 ## Direction
 Build order: (1) read-only hub, (2) editing, (3) client service and local app, (4) MCP
