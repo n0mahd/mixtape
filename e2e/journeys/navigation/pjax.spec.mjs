@@ -4,7 +4,7 @@
 // zero console/CSP errors, clean Back/Forward history, cache invalidation on mutation,
 // safe fallback for pages requiring unloaded/page-bound scripts, and zero-JS parity.
 
-import { test, expect, withContext } from "../../lib/owner.mjs";
+import { test, expect, withContext, allowConsole } from "../../lib/owner.mjs";
 
 async function openNavIfMobile(page) {
   const toggle = page.locator(".rail-toggle");
@@ -501,4 +501,179 @@ test("Desktop /settings navigates via PJAX and re-hydrates native passkey row wi
       expect(await page.evaluate(() => window.__pjaxAlive)).toBe("yes");
     },
   );
+});
+
+test("idle rail warm-up aborts immediately on /signin redirect or error without draining remaining rail links", async ({ owner, browser }, testInfo) => {
+  const railSections = new Set(["/", "/instructions", "/memory", "/hooks", "/mcp", "/machines", "/settings", "/cookies", "/subagents"]);
+
+  // 1. Expired session redirecting to /signin aborts warm-up immediately.
+  await withContext(
+    browser,
+    {
+      ...testInfo.project.use,
+      baseURL: new URL(owner.url()).origin,
+      storageState: await owner.context().storageState(),
+    },
+    async ({ context, page }) => {
+      const redirectWarms = [];
+      await page.route("**/*", async (route) => {
+        const req = route.request();
+        const pathname = new URL(req.url()).pathname;
+        if (req.method() === "GET" && railSections.has(pathname)) {
+          redirectWarms.push(pathname);
+          await route.fulfill({
+            status: 302,
+            headers: { location: "/signin?next=" + encodeURIComponent(pathname) },
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.goto("/skills");
+      await expect(page.locator("#main h1")).toHaveText(/Skills/i);
+      // Expire the session cookie so following 302 -> /signin lands on the real /signin page.
+      await context.clearCookies();
+
+      const eligibleRailCount = await page.evaluate(() => {
+        const skip = ["/skills", "/board", "/artifacts", "/signin", "/signout"];
+        const seen = new Set();
+        document.querySelectorAll("#nav-rail a[href]").forEach((a) => {
+          const href = a.getAttribute("href") || "";
+          if (href.startsWith("/") && !skip.some((p) => href === p || href.startsWith(p + "/"))) {
+            seen.add(href);
+          }
+        });
+        return seen.size;
+      });
+      expect(eligibleRailCount).toBeGreaterThanOrEqual(5);
+
+      await expect.poll(() => redirectWarms.length, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
+      await page.waitForTimeout(700);
+      expect(redirectWarms.length, `warm-up should abort on /signin redirect instead of draining rail (${redirectWarms.join(", ")})`).toBeLessThanOrEqual(2);
+      expect(redirectWarms.length).toBeLessThan(eligibleRailCount);
+    },
+  );
+
+  // 2. Hub 500 error aborts warm-up immediately.
+  allowConsole(owner, /500|Failed to load resource/i);
+  const errorWarms = [];
+  const errorHandler = async (route) => {
+    const req = route.request();
+    const pathname = new URL(req.url()).pathname;
+    if (req.method() === "GET" && railSections.has(pathname)) {
+      errorWarms.push(pathname);
+      await route.fulfill({
+        status: 500,
+        contentType: "text/plain; charset=utf-8",
+        body: "hub unhealthy",
+      });
+      return;
+    }
+    await route.continue();
+  };
+  await owner.route("**/*", errorHandler);
+  try {
+    await owner.goto("/skills");
+    await expect(owner.locator("#main h1")).toHaveText(/Skills/i);
+
+    await expect.poll(() => errorWarms.length, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
+    await owner.waitForTimeout(700);
+    expect(errorWarms.length, `warm-up should abort on 500 error instead of draining rail (${errorWarms.join(", ")})`).toBeLessThanOrEqual(2);
+  } finally {
+    await owner.unroute("**/*", errorHandler);
+  }
+});
+
+test("stale cached PJAX hit never rewinds body[data-ui-gen], lastKnownGen, or live #nav-rail Board badge", async ({ owner }) => {
+  const gets = { "/skills": 0, "/memory": 0 };
+  owner.on("request", (req) => {
+    if (req.method() !== "GET") return;
+    const p = new URL(req.url()).pathname;
+    if (p in gets) gets[p]++;
+  });
+
+  await owner.goto("/instructions");
+  await expect(owner.locator("#main h1")).toHaveText(/Instructions/i);
+  await owner.evaluate(() => { window.__pjaxAlive = "yes"; });
+
+  const genN = await owner.evaluate(() => parseInt(document.body.getAttribute("data-ui-gen") || "0", 10));
+  expect(Number.isFinite(genN) && genN > 0).toBe(true);
+  const genNext = genN + 1;
+
+  // Wait for idle rail warm-up to warm both /skills and /memory at gen N.
+  await expect.poll(() => gets["/skills"], { timeout: 6000 }).toBe(1);
+  await expect.poll(() => gets["/memory"], { timeout: 6000 }).toBe(1);
+  await owner.waitForTimeout(200);
+
+  // Intercept GET / so navigating to / returns fresh gen N+1 HTML with an updated
+  // #nav-rail /board badge ("2") and updated hub status dot class.
+  const homeHandler = async (route) => {
+    const req = route.request();
+    const u = new URL(req.url());
+    if (req.method() !== "GET" || u.pathname !== "/") {
+      await route.continue();
+      return;
+    }
+    const resp = await route.fetch();
+    let html = await resp.text();
+    html = html.replace(/data-ui-gen="[0-9]+"/, `data-ui-gen="${genNext}"`);
+    html = html.replace(
+      /(<a\b[^>]*href="\/board"[^>]*>)([\s\S]*?)(<\/a>)/,
+      (_m, open, inner, close) => {
+        const cleaned = inner.replace(/<span class="nav-badge"[^>]*>[\s\S]*?<\/span>/g, "");
+        return `${open}${cleaned}<span class="nav-badge" aria-label="2 waiting on you">2</span>${close}`;
+      },
+    );
+    await route.fulfill({
+      status: resp.status(),
+      headers: resp.headers(),
+      body: html,
+    });
+  };
+  await owner.route("**/*", homeHandler);
+
+  try {
+    // Board SSE at gen N+1 advances lastKnownGen and evicts / while leaving /skills and /memory warm at gen N.
+    await owner.evaluate((next) => {
+      document.dispatchEvent(new CustomEvent("mixtape:ui-event", {
+        detail: { gen: next, topic: "board", resumed: false },
+      }));
+    }, genNext);
+
+    // Navigate to /: fetches fresh gen N+1 HTML and updates live shell chrome + Board badge.
+    await clickRailLink(owner, "/");
+    await expect(owner).toHaveURL(/\/$/);
+    expect(await owner.evaluate(() => window.__pjaxAlive)).toBe("yes");
+    await expect(owner.locator("body")).toHaveAttribute("data-ui-gen", String(genNext));
+    await expect(owner.locator('#nav-rail a[href="/board"] .nav-badge')).toHaveText("2");
+
+    // Click warm /skills (cached at stale gen N): 0 extra network GETs, and neither
+    // body[data-ui-gen] nor the live #nav-rail Board badge may rewind!
+    const skillsBefore = gets["/skills"];
+    await clickRailLink(owner, "/skills");
+    await expect(owner).toHaveURL(/\/skills$/);
+    await expect(owner.locator("#main h1")).toHaveText(/Skills/i);
+    expect(await owner.evaluate(() => window.__pjaxAlive)).toBe("yes");
+    expect(gets["/skills"], "expected warm cache hit on /skills").toBe(skillsBefore);
+    await expect(owner.locator("body")).toHaveAttribute("data-ui-gen", String(genNext));
+    await expect(owner.locator('#nav-rail a[href="/board"] .nav-badge')).toHaveText("2");
+
+    // Prove lastKnownGen also did not rewind to genN: a non-board SSE event at genNext
+    // must be treated as unchanged (no-op) and keep /memory warm in cache.
+    const memoryBefore = gets["/memory"];
+    await owner.evaluate((next) => {
+      document.dispatchEvent(new CustomEvent("mixtape:ui-event", {
+        detail: { gen: next, topic: "all", resumed: false },
+      }));
+    }, genNext);
+    await clickRailLink(owner, "/memory");
+    await expect(owner).toHaveURL(/\/memory$/);
+    await expect(owner.locator("#main h1")).toHaveText(/Memory/i);
+    expect(gets["/memory"], "lastKnownGen must not rewind (genNext event should not wipe /memory)").toBe(memoryBefore);
+    await expect(owner.locator("body")).toHaveAttribute("data-ui-gen", String(genNext));
+    await expect(owner.locator('#nav-rail a[href="/board"] .nav-badge')).toHaveText("2");
+  } finally {
+    await owner.unroute("**/*", homeHandler);
+  }
 });

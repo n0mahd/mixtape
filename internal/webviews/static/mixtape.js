@@ -2955,10 +2955,14 @@
     }
   }
 
-  function readBodyUIGen() {
-    if (!document.body || !document.body.hasAttribute("data-ui-gen")) return null;
-    var v = parseInt(document.body.getAttribute("data-ui-gen"), 10);
+  function readDocUIGen(doc) {
+    if (!doc || !doc.body || !doc.body.hasAttribute("data-ui-gen")) return null;
+    var v = parseInt(doc.body.getAttribute("data-ui-gen"), 10);
     return Number.isFinite(v) ? v : null;
+  }
+
+  function readBodyUIGen() {
+    return readDocUIGen(document);
   }
 
   function hasShell() {
@@ -3216,15 +3220,16 @@
     if (!result || result.fallback) return result;
     if (result.parsed) return result;
     var freshDoc = new DOMParser().parseFromString(result.html || "", "text/html");
+    var freshSignedIn = !!freshDoc.querySelector('meta[name="mixtape-csrf"]');
     var compatible = isCompatibleDocument(freshDoc);
     if (!compatible) {
-      result.parsed = { compatible: false, doc: null, signedIn: false };
+      result.parsed = { compatible: false, doc: null, signedIn: freshSignedIn };
       result.html = null;
       return result;
     }
     var freshMain = freshDoc.getElementById("main");
     if (!freshMain) {
-      result.parsed = { compatible: false, doc: null, signedIn: false };
+      result.parsed = { compatible: false, doc: null, signedIn: freshSignedIn };
       result.html = null;
       return result;
     }
@@ -3234,7 +3239,7 @@
     result.parsed = {
       compatible: true,
       doc: freshDoc,
-      signedIn: !!freshDoc.querySelector('meta[name="mixtape-csrf"]')
+      signedIn: freshSignedIn
     };
     result.html = null;
     return result;
@@ -3418,9 +3423,23 @@
       });
     }
 
-    // Body data-ui-gen attribute.
-    if (freshDoc.body && freshDoc.body.hasAttribute("data-ui-gen")) {
-      document.body.setAttribute("data-ui-gen", freshDoc.body.getAttribute("data-ui-gen"));
+    // Body data-ui-gen attribute: never rewind backwards on older cached PJAX hits.
+    var bodyGen = readBodyUIGen();
+    var curGen = bodyGen;
+    if (lastKnownGen !== null && (curGen === null || lastKnownGen > curGen)) {
+      curGen = lastKnownGen;
+    }
+    var freshHasUIGen = !!(freshDoc.body && freshDoc.body.hasAttribute("data-ui-gen"));
+    var freshGen = readDocUIGen(freshDoc);
+    var isStaleShell = freshGen !== null && curGen !== null && freshGen < curGen;
+    if (freshHasUIGen) {
+      if (isStaleShell) {
+        if (bodyGen === null) {
+          document.body.setAttribute("data-ui-gen", String(curGen));
+        }
+      } else {
+        document.body.setAttribute("data-ui-gen", freshDoc.body.getAttribute("data-ui-gen"));
+      }
     } else {
       document.body.removeAttribute("data-ui-gen");
     }
@@ -3429,26 +3448,29 @@
     syncActiveAttrs(document.querySelector(".mobile-bar a.brand"), freshDoc.querySelector(".mobile-bar a.brand"));
     syncActiveAttrs(document.querySelector("#nav-rail .rail-head a.brand"), freshDoc.querySelector("#nav-rail .rail-head a.brand"));
 
-    // Sync LED pills (handle appear / disappear / update cleanly).
-    var mobileBar = document.querySelector(".mobile-bar");
-    syncSyncPill(
-      mobileBar ? mobileBar.querySelector("a.mobile-sync") : null,
-      freshDoc.querySelector(".mobile-bar a.mobile-sync"),
-      mobileBar,
-      null
-    );
-    var railFoot = document.querySelector("#nav-rail .rail-foot");
-    syncSyncPill(
-      railFoot ? railFoot.querySelector("a.live-pill") : null,
-      freshDoc.querySelector("#nav-rail .rail-foot a.live-pill"),
-      railFoot,
-      railFoot ? railFoot.firstElementChild : null
-    );
+    // Preserve live sync pills and hub problem dot when swapping in an older cached shell.
+    if (!isStaleShell) {
+      // Sync LED pills (handle appear / disappear / update cleanly).
+      var mobileBar = document.querySelector(".mobile-bar");
+      syncSyncPill(
+        mobileBar ? mobileBar.querySelector("a.mobile-sync") : null,
+        freshDoc.querySelector(".mobile-bar a.mobile-sync"),
+        mobileBar,
+        null
+      );
+      var railFoot = document.querySelector("#nav-rail .rail-foot");
+      syncSyncPill(
+        railFoot ? railFoot.querySelector("a.live-pill") : null,
+        freshDoc.querySelector("#nav-rail .rail-foot a.live-pill"),
+        railFoot,
+        railFoot ? railFoot.firstElementChild : null
+      );
 
-    // Hub problem dot.
-    var curDot = document.querySelector("#nav-rail .hub-line .dot");
-    var freshDot = freshDoc.querySelector("#nav-rail .hub-line .dot");
-    if (curDot && freshDot) curDot.className = freshDot.className;
+      // Hub problem dot.
+      var curDot = document.querySelector("#nav-rail .hub-line .dot");
+      var freshDot = freshDoc.querySelector("#nav-rail .hub-line .dot");
+      if (curDot && freshDot) curDot.className = freshDot.className;
+    }
 
     // Nav list active states & badges (preserve existing DOM nodes when section list matches).
     var curNav = document.querySelector("#nav-rail ul.nav");
@@ -3469,12 +3491,16 @@
       if (sameStructure) {
         for (var k = 0; k < curLinks.length; k++) {
           syncActiveAttrs(curLinks[k], freshLinks[k]);
+          if (isStaleShell && curLinks[k].getAttribute("href") === "/board") {
+            continue;
+          }
           var curBadge = curLinks[k].querySelector(".nav-badge");
           var freshBadge = freshLinks[k].querySelector(".nav-badge");
           if (freshBadge) {
             if (curBadge) {
               curBadge.textContent = freshBadge.textContent;
               if (freshBadge.hasAttribute("aria-label")) curBadge.setAttribute("aria-label", freshBadge.getAttribute("aria-label"));
+              else curBadge.removeAttribute("aria-label");
             } else {
               curLinks[k].appendChild(document.importNode(freshBadge, true));
             }
@@ -3483,7 +3509,22 @@
           }
         }
       } else {
-        curNav.replaceWith(document.importNode(freshNav, true));
+        var liveBoardBadge = null;
+        if (isStaleShell) {
+          var curBoardLink = curNav.querySelector('a[href="/board"]');
+          var curBoardBadge = curBoardLink ? curBoardLink.querySelector(".nav-badge") : null;
+          if (curBoardBadge) liveBoardBadge = curBoardBadge.cloneNode(true);
+        }
+        var importedNav = document.importNode(freshNav, true);
+        if (isStaleShell) {
+          var nextBoardLink = importedNav.querySelector('a[href="/board"]');
+          if (nextBoardLink) {
+            var nextBoardBadge = nextBoardLink.querySelector(".nav-badge");
+            if (nextBoardBadge) nextBoardBadge.remove();
+            if (liveBoardBadge) nextBoardLink.appendChild(liveBoardBadge);
+          }
+        }
+        curNav.replaceWith(importedNav);
       }
     }
 
@@ -3594,7 +3635,7 @@
 
       var hasUIGen = document.body.hasAttribute("data-ui-gen");
       var uiGen = hasUIGen ? parseInt(document.body.getAttribute("data-ui-gen"), 10) : NaN;
-      if (Number.isFinite(uiGen)) {
+      if (Number.isFinite(uiGen) && (lastKnownGen === null || uiGen > lastKnownGen)) {
         lastKnownGen = uiGen;
       }
       document.dispatchEvent(new CustomEvent("mixtape:pjax", {
@@ -3628,14 +3669,29 @@
     }
     var entry = fetchPage(u, true, { warm: true });
     warmInFlight.set(key, entry);
-    entry.promise.then(function () {
+    entry.promise.then(function (result) {
       if (warmInFlight.get(key) === entry) warmInFlight.delete(key);
-      if (warmActive && seq === warmSeq && warmQueue.length > 0 && !warmStaggerTimer) {
+      if (seq !== warmSeq || !warmActive) return;
+      var curSignedIn = !!document.querySelector('meta[name="mixtape-csrf"]');
+      var authMismatch = false;
+      if (result && result.parsed) {
+        authMismatch = result.parsed.signedIn !== curSignedIn;
+      } else if (result && typeof result.html === "string") {
+        var headEnd = result.html.indexOf("</head>");
+        var headSlice = headEnd !== -1 ? result.html.slice(0, headEnd) : result.html.slice(0, 4096);
+        authMismatch = (headSlice.indexOf('<meta name="mixtape-csrf"') !== -1) !== curSignedIn;
+      }
+      if (!result || result.fallback || authMismatch) {
+        if (cache.get(key) === entry) deleteCacheEntry(key);
+        abortWarmup(null);
+        return;
+      }
+      if (warmQueue.length > 0 && !warmStaggerTimer) {
         warmStaggerTimer = window.setTimeout(function () {
           warmStaggerTimer = 0;
           pumpWarmup(seq);
         }, WARM_STAGGER_MS);
-      } else if (warmActive && seq === warmSeq && warmInFlight.size === 0 && warmQueue.length === 0) {
+      } else if (warmInFlight.size === 0 && warmQueue.length === 0) {
         warmActive = false;
       }
     });
@@ -3800,16 +3856,17 @@
       lastKnownGen = readBodyUIGen();
     }
     if (detail.initial === true && detail.unchanged === true) {
-      if (gen !== null) lastKnownGen = gen;
+      if (gen !== null && (lastKnownGen === null || gen > lastKnownGen)) lastKnownGen = gen;
       return;
     }
     if (gen !== null && lastKnownGen !== null && gen === lastKnownGen) {
       return;
     }
-    if (gen !== null) {
+    var hubRestarted = gen !== null && lastKnownGen !== null && gen < lastKnownGen;
+    if (gen !== null && (hubRestarted || lastKnownGen === null || gen > lastKnownGen)) {
       lastKnownGen = gen;
     }
-    if (topic === "board") {
+    if (!hubRestarted && topic === "board") {
       var keysToDrop = [];
       cache.forEach(function (_val, key) {
         if (key === "/" || key.indexOf("/?") === 0 || key === "/board" || key.indexOf("/board?") === 0 || key.indexOf("/board/") === 0) {

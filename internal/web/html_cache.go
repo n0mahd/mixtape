@@ -281,9 +281,24 @@ func (s *Server) computeLiveStateFP(route string) uint64 {
 		binary.LittleEndian.PutUint64(buf[:], v)
 		_, _ = h.Write(buf[:])
 	}
+	writeBool := func(b bool) {
+		if b {
+			writeU64(1)
+		} else {
+			writeU64(0)
+		}
+	}
 	writeStr := func(v string) {
 		writeU64(uint64(len(v)))
 		_, _ = h.Write([]byte(v))
+	}
+	writeOptI64 := func(p *int64) {
+		if p == nil {
+			writeU64(0)
+			return
+		}
+		writeU64(1)
+		writeStr(strconv.FormatInt(*p, 10))
 	}
 
 	// Board reports affect both /board and the persistent nav-rail badge on every page.
@@ -371,11 +386,26 @@ func (s *Server) computeLiveStateFP(route string) uint64 {
 		}
 	}
 
+	if route == "/" && s.state.Cookies != nil {
+		if idx, err := s.state.Cookies.Index(); err == nil {
+			writeU64(idx.Generation)
+			writeU64(uint64(len(idx.Domains)))
+		}
+	}
+
 	if route == "/cookies" && s.state.Cookies != nil {
 		if idx, err := s.state.Cookies.Index(); err == nil {
+			writeU64(idx.Generation)
+			writeU64(idx.Policy.Version)
+			writeStr(string(idx.Policy.Mode))
 			writeU64(uint64(len(idx.Machines)))
 			writeU64(uint64(len(idx.Domains)))
+			writeU64(uint64(len(idx.Seen)))
 			writeU64(uint64(len(idx.Policy.Rules)))
+			for _, rule := range idx.Policy.Rules {
+				writeStr(rule.Pattern)
+				writeStr(string(rule.Verdict))
+			}
 			writeU64(uint64(len(idx.Policy.Revoked)))
 			writeU64(uint64(len(idx.Tombstones)))
 			mKeys := make([]string, 0, len(idx.Machines))
@@ -387,12 +417,49 @@ func (s *Server) computeLiveStateFP(route string) uint64 {
 				ms := idx.Machines[mk]
 				writeStr(mk)
 				writeStr(string(ms.Role))
-				if ms.Consent.Source {
+				if ms.Browser != nil {
 					writeU64(1)
+					writeStr(string(*ms.Browser))
 				} else {
 					writeU64(0)
 				}
+				writeBool(ms.Consent.Source)
+				writeBool(ms.Consent.Sink)
 				writeU64(uint64(len(ms.Browsers)))
+				for _, b := range ms.Browsers {
+					writeStr(string(b))
+				}
+				writeU64(ms.Applied)
+				writeOptI64(ms.LastPush)
+				writeOptI64(ms.LastSync)
+				if ms.Source != nil {
+					writeU64(1)
+					writeBool(ms.Source.NoBrowsers)
+					writeU64(uint64(ms.Source.Undecryptable))
+					if ms.Source.KeyringIssue != nil {
+						writeU64(1)
+						writeStr(string(*ms.Source.KeyringIssue))
+					} else {
+						writeU64(0)
+					}
+					writeOptI64(ms.Source.ReadAt)
+				} else {
+					writeU64(0)
+				}
+				if ms.Sink != nil {
+					writeU64(1)
+					writeStr(string(ms.Sink.Browser))
+					writeBool(ms.Sink.Open)
+					writeOptI64(ms.Sink.InjectedAt)
+					if ms.Sink.CDPPort != nil {
+						writeU64(1)
+						writeU64(uint64(*ms.Sink.CDPPort))
+					} else {
+						writeU64(0)
+					}
+				} else {
+					writeU64(0)
+				}
 			}
 			dKeys := make([]string, 0, len(idx.Domains))
 			for dk := range idx.Domains {
@@ -403,6 +470,18 @@ func (s *Server) computeLiveStateFP(route string) uint64 {
 				de := idx.Domains[dk]
 				writeStr(dk)
 				writeU64(uint64(len(de.Cookies)))
+				writeU64(de.Generation)
+			}
+			sKeys := make([]string, 0, len(idx.Seen))
+			for sk := range idx.Seen {
+				sKeys = append(sKeys, sk)
+			}
+			sort.Strings(sKeys)
+			for _, sk := range sKeys {
+				se := idx.Seen[sk]
+				writeStr(sk)
+				writeBool(se.Reviewed)
+				writeU64(uint64(len(se.By)))
 			}
 		}
 	}
@@ -553,7 +632,7 @@ func (s *Server) renderPageForRequest(w http.ResponseWriter, r *http.Request, na
 	out := raw
 
 	if hctx, ok := htmlCacheCtxFrom(r.Context()); ok && s.htmlCache != nil {
-		canStore := page.Notice == "" && page.Flash == "" && !hctx.noCache
+		canStore := page.Notice == "" && page.Flash == "" && !hctx.noCache && page.SignedIn == hctx.signedIn
 		if canStore && hctx.signedIn {
 			// Defense-in-depth invariant: never cache bytes containing raw session CSRF.
 			if hctx.sessCSRF == "" || bytes.Contains(raw, []byte(hctx.sessCSRF)) {
@@ -675,13 +754,15 @@ func (c *wrappedHooksCache) getOrCompute(home string, gen uint64, cat *catalog.S
 	computed := wrappedHooks(home, cat)
 
 	c.mu.Lock()
-	c.set = true
-	c.home = home
-	c.gen = gen
-	c.cat = cat
-	c.watched = statsBefore
-	c.result = make([]wrappedHookInfo, len(computed))
-	copy(c.result, computed)
+	if !c.set || gen >= c.gen {
+		c.set = true
+		c.home = home
+		c.gen = gen
+		c.cat = cat
+		c.watched = statsBefore
+		c.result = make([]wrappedHookInfo, len(computed))
+		copy(c.result, computed)
+	}
 	c.mu.Unlock()
 
 	return computed

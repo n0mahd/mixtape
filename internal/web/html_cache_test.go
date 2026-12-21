@@ -25,6 +25,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/store"
+	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
 var (
@@ -425,6 +426,17 @@ func TestWrappedHooksCache_InvalidatesOnFileAndGenChange(t *testing.T) {
 	if len(res4) != 1 || res4[0].Carry.File == nil {
 		t.Fatalf("expected fresh carryable hook script after recreate + gen bump, got %+v", res4)
 	}
+
+	// Older generation must never overwrite a newer cached generation.
+	staleCat := &catalog.StoreCatalog{}
+	_ = cache.getOrCompute(home, 1, staleCat)
+	cache.mu.Lock()
+	gotGen := cache.gen
+	gotCat := cache.cat
+	cache.mu.Unlock()
+	if gotGen != 2 || gotCat != cat {
+		t.Fatalf("stale generation overwrote newer wrappedHooksCache entry: gen=%d want 2", gotGen)
+	}
 }
 
 func TestBoardMarkdownCache_ContentAddressedAndBounded(t *testing.T) {
@@ -484,5 +496,263 @@ func TestBoardMarkdownCache_ContentAddressedAndBounded(t *testing.T) {
 	ctxN, textN := mc.counts()
 	if ctxN != 64 || textN != 64 {
 		t.Fatalf("boardMarkdownCache counts = (%d, %d), want (64, 64)", ctxN, textN)
+	}
+}
+
+func TestHTMLMicroCache_CookiesAndHomeInvalidation(t *testing.T) {
+	srv, st, origin, cookie := newWhiteBoxTestServer(t)
+
+	ws := st.Writer.Settings()
+	ws.Cookies = true
+	if err := st.Writer.SaveSettings(ws); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	cl, err := st.Writer.Clients.Pair("mac-cookie", "alice", "")
+	if err != nil {
+		t.Fatalf("Pair: %v", err)
+	}
+	chrome := cookies.BrowserChrome
+	firefox := cookies.BrowserFirefox
+	if err := st.Cookies.SetRole(cl.ID, cookies.RoleBoth, &chrome); err != nil {
+		t.Fatalf("SetRole: %v", err)
+	}
+
+	// 1. Policy mode mutation invalidates /cookies fingerprint & rendered HTML immediately.
+	respAllow := doWhiteBoxGet(t, origin, "/cookies", cookie, "")
+	if respAllow.status != http.StatusOK {
+		t.Fatalf("GET /cookies (allowlist) = %d", respAllow.status)
+	}
+	fpAllow := srv.computeLiveStateFP("/cookies")
+	if err := st.Cookies.SetMode(cookies.ModeBlocklist); err != nil {
+		t.Fatalf("SetMode(blocklist): %v", err)
+	}
+	fpBlock := srv.computeLiveStateFP("/cookies")
+	if fpBlock == fpAllow {
+		t.Fatalf("computeLiveStateFP(/cookies) did not change on policy mode mutation")
+	}
+	respBlock := doWhiteBoxGet(t, origin, "/cookies", cookie, "")
+	if respBlock.status != http.StatusOK || respBlock.body == respAllow.body {
+		t.Fatalf("GET /cookies served stale HTML after policy mode change")
+	}
+	if err := st.Cookies.SetMode(cookies.ModeAllowlist); err != nil {
+		t.Fatalf("SetMode(allowlist): %v", err)
+	}
+
+	// 2. Policy verdict mutation (Keep -> Revoke with same rule count) invalidates /cookies.
+	if err := st.Cookies.Keep("example.com", nil); err != nil {
+		t.Fatalf("Keep example.com: %v", err)
+	}
+	respKeep := doWhiteBoxGet(t, origin, "/cookies", cookie, "")
+	if !strings.Contains(respKeep.body, "example.com") {
+		t.Fatalf("expected example.com on /cookies after Keep")
+	}
+	fpKeep := srv.computeLiveStateFP("/cookies")
+	if err := st.Cookies.Revoke("example.com", nil); err != nil {
+		t.Fatalf("Revoke example.com: %v", err)
+	}
+	fpRevoke := srv.computeLiveStateFP("/cookies")
+	if fpRevoke == fpKeep {
+		t.Fatalf("computeLiveStateFP(/cookies) did not change on verdict Keep->Revoke mutation")
+	}
+	respRevoke := doWhiteBoxGet(t, origin, "/cookies", cookie, "")
+	if respRevoke.status != http.StatusOK || respRevoke.body == respKeep.body {
+		t.Fatalf("GET /cookies served stale HTML after verdict Keep->Revoke mutation")
+	}
+
+	// 3. Machine preferred browser mutation invalidates /cookies.
+	fpChrome := srv.computeLiveStateFP("/cookies")
+	respChrome := doWhiteBoxGet(t, origin, "/cookies", cookie, "")
+	if err := st.Cookies.SetRole(cl.ID, cookies.RoleBoth, &firefox); err != nil {
+		t.Fatalf("SetRole(firefox): %v", err)
+	}
+	fpFirefox := srv.computeLiveStateFP("/cookies")
+	if fpFirefox == fpChrome {
+		t.Fatalf("computeLiveStateFP(/cookies) did not change on preferred browser mutation")
+	}
+	respFirefox := doWhiteBoxGet(t, origin, "/cookies", cookie, "")
+	if respFirefox.status != http.StatusOK || respFirefox.body == respChrome.body {
+		t.Fatalf("GET /cookies served stale HTML after preferred browser change")
+	}
+
+	// 4. Sink & source runtime status mutations (via Sync, which does not bump UIEvents) invalidate /cookies.
+	port9223 := uint16(9223)
+	port9333 := uint16(9333)
+	if _, err := st.Cookies.Sync(cl.ID, true, cookies.SyncRequest{
+		Protocol: cookies.Protocol,
+		Consent:  cookies.Consent{Source: true, Sink: true},
+		Browsers: []string{"chrome"},
+		Sink: &cookies.SinkStatus{
+			Browser: cookies.BrowserChrome,
+			Open:    false,
+			CDPPort: &port9223,
+		},
+	}); err != nil {
+		t.Fatalf("Sync sink closed 9223: %v", err)
+	}
+	respSink9223 := doWhiteBoxGet(t, origin, "/cookies", cookie, "")
+	if !strings.Contains(respSink9223.body, "port 9223") {
+		t.Fatalf("expected port 9223 hint on /cookies")
+	}
+	fpSink9223 := srv.computeLiveStateFP("/cookies")
+
+	if _, err := st.Cookies.Sync(cl.ID, true, cookies.SyncRequest{
+		Protocol: cookies.Protocol,
+		Consent:  cookies.Consent{Source: true, Sink: true},
+		Browsers: []string{"chrome"},
+		Sink: &cookies.SinkStatus{
+			Browser: cookies.BrowserChrome,
+			Open:    false,
+			CDPPort: &port9333,
+		},
+	}); err != nil {
+		t.Fatalf("Sync sink closed 9333: %v", err)
+	}
+	fpSink9333 := srv.computeLiveStateFP("/cookies")
+	if fpSink9333 == fpSink9223 {
+		t.Fatalf("computeLiveStateFP(/cookies) did not change on Sink.CDPPort mutation")
+	}
+	respSink9333 := doWhiteBoxGet(t, origin, "/cookies", cookie, "")
+	if !strings.Contains(respSink9333.body, "port 9333") {
+		t.Fatalf("GET /cookies served stale port 9223 after Sink.CDPPort changed to 9333")
+	}
+
+	if _, err := st.Cookies.Sync(cl.ID, true, cookies.SyncRequest{
+		Protocol: cookies.Protocol,
+		Consent:  cookies.Consent{Source: true, Sink: true},
+		Browsers: []string{"chrome"},
+		Since:    2,
+		Sink: &cookies.SinkStatus{
+			Browser: cookies.BrowserChrome,
+			Open:    true,
+			CDPPort: &port9333,
+		},
+	}); err != nil {
+		t.Fatalf("Sync sink open: %v", err)
+	}
+	fpSinkOpen := srv.computeLiveStateFP("/cookies")
+	if fpSinkOpen == fpSink9333 {
+		t.Fatalf("computeLiveStateFP(/cookies) did not change on Sink.Open / Applied mutation")
+	}
+	respSinkOpen := doWhiteBoxGet(t, origin, "/cookies", cookie, "")
+	if strings.Contains(respSinkOpen.body, "No synced browser open") {
+		t.Fatalf("GET /cookies served stale closed-browser hint after Sink.Open became true")
+	}
+
+	issue := cookies.KeyringUnavailable
+	if _, err := st.Cookies.Sync(cl.ID, true, cookies.SyncRequest{
+		Protocol: cookies.Protocol,
+		Consent:  cookies.Consent{Source: true, Sink: true},
+		Browsers: []string{"chrome"},
+		Since:    2,
+		Source: &cookies.SourceStatus{
+			Undecryptable: 4,
+			KeyringIssue:  &issue,
+		},
+		Sink: &cookies.SinkStatus{
+			Browser: cookies.BrowserChrome,
+			Open:    true,
+			CDPPort: &port9333,
+		},
+	}); err != nil {
+		t.Fatalf("Sync source keyring issue: %v", err)
+	}
+	if fpSrc := srv.computeLiveStateFP("/cookies"); fpSrc == fpSinkOpen {
+		t.Fatalf("computeLiveStateFP(/cookies) did not change on Source status mutation")
+	}
+
+	// 5. Home (/) Cookies tile invalidates immediately when synced cookie domains change.
+	if err := st.Cookies.Keep("github.com", nil); err != nil {
+		t.Fatalf("Keep github.com: %v", err)
+	}
+	respHomeBefore := doWhiteBoxGet(t, origin, "/", cookie, "")
+	if respHomeBefore.status != http.StatusOK {
+		t.Fatalf("GET / before cookie sync = %d", respHomeBefore.status)
+	}
+	fpHomeBefore := srv.computeLiveStateFP("/")
+
+	pushed := []cookies.WireCookie{{
+		Meta: cookies.CookieMeta{
+			CookieKey: cookies.CookieKey{
+				Domain: "github.com",
+				Name:   "logged_in",
+				Path:   "/",
+			},
+			Secure:   true,
+			HTTPOnly: true,
+			SameSite: cookies.SameSiteLax,
+		},
+		Value: kernel.NewSecretString("yes"),
+	}}
+	if _, err := st.Cookies.Sync(cl.ID, true, cookies.SyncRequest{
+		Protocol: cookies.Protocol,
+		Consent:  cookies.Consent{Source: true, Sink: true},
+		Browsers: []string{"chrome"},
+		Cookies:  &pushed,
+	}); err != nil {
+		t.Fatalf("Sync push github.com cookie: %v", err)
+	}
+	fpHomeAfter := srv.computeLiveStateFP("/")
+	if fpHomeAfter == fpHomeBefore {
+		t.Fatalf("computeLiveStateFP(/) did not change after synced cookie domain was added")
+	}
+	respHomeAfter := doWhiteBoxGet(t, origin, "/", cookie, "")
+	if respHomeAfter.status != http.StatusOK || respHomeAfter.body == respHomeBefore.body {
+		t.Fatalf("GET / served stale Home Cookies tile HTML after domain count changed")
+	}
+	cookieTileRe := regexp.MustCompile(`class="tile[^"]*" href="/cookies"[\s\S]{0,200}?<span class="count">([0-9]+)</span>`)
+	mBefore := cookieTileRe.FindStringSubmatch(respHomeBefore.body)
+	mAfter := cookieTileRe.FindStringSubmatch(respHomeAfter.body)
+	if len(mBefore) < 2 || len(mAfter) < 2 || mBefore[1] != "0" || mAfter[1] != "1" {
+		t.Fatalf("Home Cookies tile count did not update 0 -> 1: before=%v after=%v", mBefore, mAfter)
+	}
+}
+
+func TestHTMLMicroCache_SignedInMismatchNeverStores(t *testing.T) {
+	srv, _, _, _ := newWhiteBoxTestServer(t)
+	srv.htmlCache.clear()
+
+	cases := []struct {
+		name         string
+		hctxSignedIn bool
+		pageSignedIn bool
+	}{
+		{name: "hctx_signed_in_but_page_signed_out", hctxSignedIn: true, pageSignedIn: false},
+		{name: "hctx_signed_out_but_page_signed_in", hctxSignedIn: false, pageSignedIn: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv.htmlCache.clear()
+			hctx := &htmlCacheContext{
+				hasPreTakenNotice: true,
+				useSentinel:       tc.hctxSignedIn,
+				sentinel:          srv.htmlCache.sentinel,
+				signedIn:          tc.hctxSignedIn,
+				sessCSRF:          "session-secret-csrf-token",
+				key: htmlCacheKey{
+					route:    "/cookies",
+					signedIn: tc.hctxSignedIn,
+				},
+			}
+			req := httptest.NewRequestWithContext(
+				context.WithValue(context.Background(), htmlCacheCtxKey{}, hctx),
+				http.MethodGet,
+				"/cookies",
+				http.NoBody,
+			)
+			rec := httptest.NewRecorder()
+			page := webviews.Page{
+				Title:    "Cookies",
+				Section:  "/cookies",
+				SignedIn: tc.pageSignedIn,
+			}
+			srv.renderPageForRequest(rec, req, "cookies_off.html", page, webviews.CookiesOffPage{Page: page})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("renderPageForRequest status = %d, want 200", rec.Code)
+			}
+			if entries, _ := srv.htmlCache.stats(); entries != 0 {
+				t.Fatalf("expected 0 cached entries on SignedIn mismatch (%v vs %v), got %d", tc.hctxSignedIn, tc.pageSignedIn, entries)
+			}
+		})
 	}
 }
