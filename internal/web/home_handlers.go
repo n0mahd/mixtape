@@ -23,12 +23,16 @@ import (
 )
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	s.serveCachedPage(w, r, "/", "", s.handleOverviewInner)
+}
+
+func (s *Server) handleOverviewInner(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.state.Snapshot()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
-	page := s.buildPage(r.Header, "/", "Home", snap, "global", false)
+	page := s.buildPageForRequest(r, "/", "Home", snap, "global", false)
 	if fl := homeDoneFlash(r.URL.Query()); fl != "" {
 		page.Flash = fl
 	}
@@ -374,9 +378,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	machineName, pairErr := hubPairedMachineName(s.state.HubName, s.state.PairedMachines())
-	repairs := hookRepairRows(wrappedHooks(s.state.Sources.Home, cat), machineName, pairErr)
+	repairs := hookRepairRows(s.cachedWrappedHooks(cat), machineName, pairErr)
 
-	s.renderPage(w, "overview.html", webviews.OverviewPage{
+	s.renderPageForRequest(w, r, "overview.html", page, webviews.OverviewPage{
 		Page: page,
 		V: webviews.Overview{
 			Tiles:    tiles,

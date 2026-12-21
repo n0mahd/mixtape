@@ -601,7 +601,15 @@ h2 {
 }
 
 .rows { list-style: none; margin: 0; padding: 0; }
-.rows > li { border-bottom: 1px solid var(--hair); }
+.rows > li {
+  border-bottom: 1px solid var(--hair);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
+}
+.rows > li:focus-within,
+.rows > li:has(details[open], [aria-expanded="true"]) {
+  content-visibility: visible;
+}
 .section > .rows > li:last-child,
 .section-body > .rows > li:last-child,
 .settings-sub > .rows > li:last-child,
@@ -3154,6 +3162,7 @@ html:not(.js) .board-root {
   min-width: 0;
   min-height: 38px;
   max-height: 120px;
+  field-sizing: content;
   resize: none;
   padding: 8px 11px;
   border-radius: var(--rad-sm);

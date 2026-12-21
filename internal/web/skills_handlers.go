@@ -128,16 +128,32 @@ func isOutsideSkillKept(snap *hubapi.Snapshot, osItem store.OutsideSkill, shortP
 	return false
 }
 
-func (s *Server) buildSkillPlace(page webviews.Page, sk catalog.Skill, cat *catalog.StoreCatalog, back string) webviews.SkillPlace {
-	homeStr := skillHomeKey(sk.Home)
-	key := homeStr + "/" + sk.Name.String()
+func (s *Server) presentHarnessSet() map[kernel.HarnessKind]struct{} {
 	presentSet := make(map[kernel.HarnessKind]struct{})
-	if mf, err := s.state.MachineFacts(); err == nil && mf != nil {
-		for _, hv := range mf.Harnesses {
-			if hv.Present {
-				presentSet[hv.Kind] = struct{}{}
+	if s.state != nil {
+		if mf, err := s.state.MachineFacts(); err == nil && mf != nil {
+			for _, hv := range mf.Harnesses {
+				if hv.Present {
+					presentSet[hv.Kind] = struct{}{}
+				}
 			}
 		}
+	}
+	return presentSet
+}
+
+func (s *Server) pairedClientsList() []hubapi.Client {
+	if s.state != nil && s.state.Writer != nil && s.state.Writer.Clients != nil {
+		return s.state.Writer.Clients.List()
+	}
+	return nil
+}
+
+func (s *Server) buildSkillPlace(page webviews.Page, sk catalog.Skill, cat *catalog.StoreCatalog, back string, presentSet map[kernel.HarnessKind]struct{}) webviews.SkillPlace {
+	homeStr := skillHomeKey(sk.Home)
+	key := homeStr + "/" + sk.Name.String()
+	if presentSet == nil {
+		presentSet = s.presentHarnessSet()
 	}
 	switches := make([]webviews.PlaceAgentSwitch, 0)
 	var rule catalog.Placement
@@ -548,7 +564,7 @@ func formatSkillToolName(raw string) string {
 	}
 }
 
-func (s *Server) buildSkillRow(sk catalog.Skill, snap *hubapi.Snapshot, globalLock *store.LockFile) webviews.SkillRow {
+func (s *Server) buildSkillRow(sk catalog.Skill, snap *hubapi.Snapshot, globalLock *store.LockFile, clients []hubapi.Client) webviews.SkillRow {
 	homeStr := skillHomeKey(sk.Home)
 	href := fmt.Sprintf("/skills/%s/%s", homeStr, sk.Name.String())
 	ackKey := "skill:" + homeStr + ":" + sk.Name.String()
@@ -582,10 +598,6 @@ func (s *Server) buildSkillRow(sk catalog.Skill, snap *hubapi.Snapshot, globalLo
 		scopeLabel = sk.Home.Project.String()
 	case catalog.SkillHomePrivate:
 		scopeLabel = "Global"
-	}
-	var clients []hubapi.Client
-	if s.state != nil && s.state.Writer != nil {
-		clients = s.state.Writer.Clients.List()
 	}
 	pl := snap.Catalog.Placements.Of(sk.Home, sk.Name)
 	machineMeta, drawerMachines := buildRowMachineCopy(pl, sk.Name.String(), sk.Requires, href, clients, s.state.HubName)
@@ -637,6 +649,10 @@ func (s *Server) buildAutoUpdateRow(sk catalog.Skill, pl catalog.Placements, glo
 }
 
 func (s *Server) handleSkillsPage(w http.ResponseWriter, r *http.Request) {
+	s.serveCachedPage(w, r, "/skills", "", s.handleSkillsPageInner)
+}
+
+func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.state.Snapshot()
 	if err != nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
@@ -648,7 +664,7 @@ func (s *Server) handleSkillsPage(w http.ResponseWriter, r *http.Request) {
 	selectMode := r.URL.Query().Get("select") == "1"
 	openParam := r.URL.Query().Get("open")
 
-	page := s.buildPage(r.Header, "/skills", "Skills", snap, scope, true)
+	page := s.buildPageForRequest(r, "/skills", "Skills", snap, scope, true)
 	activeScope := page.Scope
 
 	openSet := make(map[string]bool)
@@ -664,6 +680,8 @@ func (s *Server) handleSkillsPage(w http.ResponseWriter, r *http.Request) {
 	placeRows := make(map[string]*webviews.SkillPlace)
 	autoRows := make(map[string]*webviews.AutoUpdateRow)
 	globalLock, _ := s.loadGlobalLock()
+	clients := s.pairedClientsList()
+	presentHarnesses := s.presentHarnessSet()
 	attentionCount := 0
 	totalInScope := 0
 
@@ -675,7 +693,7 @@ func (s *Server) handleSkillsPage(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		totalInScope++
-		row := s.buildSkillRow(sk, snap, globalLock)
+		row := s.buildSkillRow(sk, snap, globalLock, clients)
 		if row.Flag != "" {
 			attentionCount++
 		}
@@ -685,7 +703,7 @@ func (s *Server) handleSkillsPage(w http.ResponseWriter, r *http.Request) {
 		if q != "" && !strings.Contains(strings.ToLower(row.Name+" "+row.Description), strings.ToLower(q)) {
 			continue
 		}
-		pl := s.buildSkillPlace(page, sk, snap.Catalog, "list")
+		pl := s.buildSkillPlace(page, sk, snap.Catalog, "list", presentHarnesses)
 		placeRows[row.Href] = &pl
 		if au := s.buildAutoUpdateRow(sk, snap.Catalog.Placements, globalLock); au != nil {
 			autoRows[row.Key()] = au
@@ -1009,7 +1027,7 @@ func (s *Server) handleSkillsPage(w http.ResponseWriter, r *http.Request) {
 		}
 		tidyText = strings.Join(tParts, ", ")
 	}
-	s.renderPage(w, "skills.html", webviews.SkillsPage{
+	s.renderPageForRequest(w, r, "skills.html", page, webviews.SkillsPage{
 		Page: page,
 		V:    list,
 		Place: webviews.ListPlace{
@@ -1161,7 +1179,7 @@ func (s *Server) handleSkillDetail(w http.ResponseWriter, r *http.Request) {
 			Risk:         risk,
 			Machines:     machinesView,
 		},
-		P: s.buildSkillPlace(page, *sk, snap.Catalog, href),
+		P: s.buildSkillPlace(page, *sk, snap.Catalog, href, s.presentHarnessSet()),
 		Files: webviews.SkillFilesView{
 			Scripts:    sk.Executables,
 			Entries:    fileEntries,
@@ -1196,8 +1214,8 @@ func (s *Server) handleSkillDrawer(w http.ResponseWriter, r *http.Request) {
 	}
 	globalLock, _ := s.loadGlobalLock()
 	page := s.buildPage(r.Header, "/skills", name.String(), snap, "global", false)
-	row := s.buildSkillRow(*sk, snap, globalLock)
-	pl := s.buildSkillPlace(page, *sk, snap.Catalog, "list")
+	row := s.buildSkillRow(*sk, snap, globalLock, s.pairedClientsList())
+	pl := s.buildSkillPlace(page, *sk, snap.Catalog, "list", s.presentHarnessSet())
 	autoRows := map[string]*webviews.AutoUpdateRow{}
 	if au := s.buildAutoUpdateRow(*sk, snap.Catalog.Placements, globalLock); au != nil {
 		autoRows[row.Key()] = au

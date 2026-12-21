@@ -26,11 +26,19 @@
     }, 3400);
   }
 
+  var supportsFieldSizing = !!(window.CSS && typeof window.CSS.supports === "function" && window.CSS.supports("field-sizing", "content"));
+
   function autoGrowTextarea(el) {
     if (!el || el.tagName !== "TEXTAREA") return;
-    el.style.height = "auto";
-    var next = Math.min(el.scrollHeight || 38, 120);
-    el.style.height = Math.max(next, 38) + "px";
+    if (supportsFieldSizing) return;
+    var text = el.value || "";
+    var lines = text ? text.split("\n") : [""];
+    var approxCols = Math.max(20, Math.floor((el.clientWidth || 320) / 8));
+    var rows = 0;
+    for (var i = 0; i < lines.length; i++) {
+      rows += Math.max(1, Math.ceil((lines[i].length || 1) / approxCols));
+    }
+    el.rows = Math.max(1, Math.min(rows, 5));
   }
 
   function allNeedCards() {
