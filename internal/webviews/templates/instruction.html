@@ -11,6 +11,7 @@
     <div class="aside-tools">
       <textarea id="raw-markdown" hidden readonly>{{.V.RawMarkdown}}</textarea>
       <button type="button" class="button-plain button-small" data-copy-from="#raw-markdown" data-js-only>Copy raw markdown</button>
+      {{if and .Page.LocalMode .Page.HubOrigin .Page.EditHref}}<a class="button-plain button-small" href="{{hubURL .Page.HubOrigin .Page.EditHref}}">Edit on Hub</a>{{end}}
     </div>
     <h2 class="aside-head">Who reads it</h2>
     {{template "instruction_place.html" (instructionPlaceData .Page .V.Place)}}
@@ -44,9 +45,9 @@
     {{end}}
     {{if .V.Actions}}
     <h2 class="aside-head">Change</h2>
-    <ul class="instr-change">{{range .V.Actions}}<li><a class="link-cap" href="{{.Href}}">{{.Label}}</a></li>{{end}}</ul>
+    <ul class="instr-change">{{range .V.Actions}}<li><a class="link-cap" href="{{if $.Page.LocalMode}}{{hubURL $.Page.HubOrigin .Href}}{{else}}{{route $.Page.Base .Href}}{{end}}">{{.Label}}</a></li>{{end}}</ul>
     {{end}}
-    <a class="link-cap" href="/instructions">All instructions</a>
+    <a class="link-cap" href="{{route .Page.Base "/instructions"}}">All instructions</a>
   </aside>
 </div>
 {{end}}

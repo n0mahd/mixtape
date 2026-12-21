@@ -7,7 +7,12 @@
     <button type="button" class="button-plain button-small filter-clear" data-filter-clear="mcp-filter" hidden>Clear</button>
   </div>
   {{end}}
-  <a class="button-plain button-small" href="/mcp/activity">Activity log</a>
+  {{if and .Page.LocalMode .Page.HubOrigin}}
+  <a class="button-plain button-small" href="{{hubURL .Page.HubOrigin "/mcp?live=1"}}">Manage on Hub</a>
+  <a class="button-plain button-small" href="{{hubURL .Page.HubOrigin "/mcp/activity"}}">Activity log</a>
+  {{else}}
+  <a class="button-plain button-small" href="{{route .Page.Base "/mcp/activity"}}">Activity log</a>
+  {{end}}
 </div>
 {{if .V.MetaURL}}
 <div class="marginalia mcp-endpoint">
@@ -47,6 +52,8 @@
           <p class="warn-note" data-error hidden role="alert"></p>
         </form>
       </details>
+      {{else if and .Page.LocalMode .Page.HubOrigin}}
+      <a class="head-action button-plain button-small" href="{{hubURL .Page.HubOrigin "/mcp#keys"}}">Manage secrets on Hub</a>
       {{end}}
     </div>
     {{if .V.KeyFlash}}<p class="key-flash" role="status">{{.V.KeyFlash}}</p>{{end}}
@@ -57,7 +64,7 @@
       {{range .V.Keys}}
       <li data-filter-text="{{.Name}} {{range .UsedBy}}{{.}} {{end}}"><div class="row static key-row" id="key-{{.Name}}">
         <span class="row-main"><span class="row-name mono-name">{{.Name}}</span>{{$note := .UsageNote}}{{if $note}}<span class="row-desc">{{$note}}</span>{{end}}</span>
-        {{if not .Set}}<span class="row-flag-icon" role="img" aria-label="Not set" title="Not set"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span>{{end}}
+        {{if $.Page.LocalMode}}<span class="row-meta">Encrypted on Hub</span>{{else if not .Set}}<span class="row-flag-icon" role="img" aria-label="Not set" title="Not set"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span>{{end}}
         {{if $.Page.SignedIn}}
         <span class="row-actions">
           <details class="confirm-remove" data-key="key-set/{{.Name}}">
@@ -85,7 +92,7 @@
         <span class="num" aria-hidden="true">I</span><h2>In Mixtape</h2><span class="count">{{add (len .V.Servers) (len .V.Gateway)}}</span>
       </button>
       <span class="info-wrap end"><button type="button" class="info-btn" aria-label="About status icons" aria-expanded="false" aria-controls="info-mcp-legend">i</button><span class="info-pop" role="tooltip" id="info-mcp-legend"><span class="legend" aria-label="Status icon key"><span class="st ok">{{.V.StOK}}<span>On</span></span><span class="st wait">{{.V.StWait}}<span>Pending sync</span></span><span class="st skipped">{{.V.StSkipped}}<span>Skipped</span></span><span class="st warn">{{.V.StWarn}}<span>Problem</span></span><span class="st off">{{.V.StOff}}<span>Not for this agent</span></span></span></span></span>
-      {{if .Page.SignedIn}}<a class="head-action button-ink button-small" href="/mcp/new">Add a server</a>{{end}}
+      {{if .Page.SignedIn}}<a class="head-action button-ink button-small" href="/mcp/new">Add a server</a>{{else if and .Page.LocalMode .Page.HubOrigin}}<a class="head-action button-plain button-small" href="{{hubURL .Page.HubOrigin "/mcp/new"}}">Add a server on Hub</a>{{end}}
       <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand In Mixtape"><span class="chev" aria-hidden="true"></span></button>
     </div>
     <div class="section-body">
@@ -149,7 +156,7 @@ tools = ["search"]</pre>
             <p class="drawer-note muted">No machine has reported yet.</p>
             {{end}}
             {{if .SuggestMachineScope}}
-            <p class="drawer-note">Only installed on some machines? {{if $.Page.SignedIn}}<a class="link-cap" href="/mcp/{{.Name}}/edit#machines">Limit to specific machines</a>{{else}}<a class="link-cap" href="/signin?next=/mcp/{{.Name}}/edit">Sign in to limit to specific machines</a>{{end}}</p>
+            <p class="drawer-note">Only installed on some machines? {{if $.Page.SignedIn}}<a class="link-cap" href="/mcp/{{.Name}}/edit#machines">Limit to specific machines</a>{{else if and $.Page.LocalMode $.Page.HubOrigin}}<a class="link-cap" href="{{hubURL $.Page.HubOrigin (printf "/mcp/%s/edit#machines" .Name)}}">Limit to specific machines on Hub</a>{{else}}<a class="link-cap" href="/signin?next=/mcp/{{.Name}}/edit">Sign in to limit to specific machines</a>{{end}}</p>
             {{end}}
             {{if $.Page.SignedIn}}
             <div class="drawer-foot">
@@ -159,6 +166,10 @@ tools = ["search"]</pre>
                 <p class="drawer-note mono">mcp.toml · [servers.{{.Name}}]</p>
               </details>
               {{template "confirm_send_remove" (sendRemove "Remove" (printf "/mcp/%s/remove" .Name) $.Page.CSRF "Remove " .Name " from Mixtape? Git keeps the history, and Mixtape removes it from your machines." "Remove" "" "base" $.V.Base)}}
+            </div>
+            {{else if and $.Page.LocalMode $.Page.HubOrigin}}
+            <div class="drawer-foot">
+              <a class="button-plain button-small" href="{{hubURL $.Page.HubOrigin (printf "/mcp/%s/edit" .Name)}}">Edit on Hub</a>
             </div>
             {{end}}
           </div>
@@ -180,7 +191,7 @@ tools = ["search"]</pre>
             <dl class="facts">
               <dt>{{if eq .Kind "Hub"}}Runs{{else}}URL{{end}}</dt><dd class="mono">{{.Runs}}</dd>
               {{if .Env}}<dt>Env</dt><dd><ul class="chips">{{range .Env}}<li class="chip"><span class="chip-name">{{.Key}} = {{.Value}}</span></li>{{end}}</ul></dd>{{end}}
-              {{if .Keys}}<dt>Secrets</dt><dd><ul class="chips">{{range .Keys}}<li class="chip{{if not .Set}} warn{{end}}" title="{{if .Set}}Set{{else}}Not set{{end}}">{{$.V.Key}}<span class="chip-name">{{.Name}}</span>{{if not .Set}}<span class="sr"> (not set)</span>{{end}}</li>{{end}}</ul></dd>{{end}}
+              {{if .Keys}}<dt>Secrets</dt><dd><ul class="chips">{{range .Keys}}{{if $.Page.LocalMode}}<li class="chip" title="Encrypted on Hub">{{$.V.Key}}<span class="chip-name">{{.Name}}</span><span class="sr"> (encrypted on Hub)</span></li>{{else}}<li class="chip{{if not .Set}} warn{{end}}" title="{{if .Set}}Set{{else}}Not set{{end}}">{{$.V.Key}}<span class="chip-name">{{.Name}}</span>{{if not .Set}}<span class="sr"> (not set)</span>{{end}}</li>{{end}}{{end}}</ul></dd>{{end}}
               <dt>Tools</dt><dd>{{.Tools}}{{if gt .ToolCount 0}} ({{.ToolCount}} cached){{end}}</dd>
               {{if .Approve}}<dt>Approvals</dt><dd>{{.Approve}}</dd>{{end}}
               <dt>Health</dt><dd><span class="row-flag {{.HealthClass}}">{{.HealthLabel}}</span></dd>
@@ -216,6 +227,11 @@ tools = ["search"]</pre>
               </details>
               {{template "confirm_send_remove" (sendRemove "Remove" (printf "/mcp/%s/remove" .Name) $.Page.CSRF "Remove " .Name " from Mixtape? Its secret stays under Secrets." "Remove" "" "base" $.V.Base)}}
             </div>
+            {{else if and $.Page.LocalMode $.Page.HubOrigin}}
+            <div class="drawer-foot">
+              <a class="button-plain button-small" href="{{hubURL $.Page.HubOrigin (printf "/mcp/%s/edit" .Name)}}">Edit on Hub</a>
+              <a class="button-plain button-small" href="{{hubURL $.Page.HubOrigin (printf "/mcp/%s/tools" .Name)}}">Tools &amp; Try on Hub</a>
+            </div>
             {{end}}
           </div>
         </details>
@@ -233,12 +249,12 @@ tools = ["search"]</pre>
       <button class="section-chev-btn" type="button" data-fold-toggle aria-expanded="true" aria-label="Collapse or expand Outside Mixtape"><span class="chev" aria-hidden="true"></span></button>
     </div>
     <div class="section-body">
-    {{if and (not .Page.SignedIn) (not .V.RemoteOutside)}}
+    {{if and (not .Page.SignedIn) (not .Page.LocalMode) (not .V.RemoteOutside)}}
     <p class="empty">Sign in to see the servers agents on {{.Page.Hub}} have of their own.</p>
-    {{else if and .Page.SignedIn (not .V.Outside) (not .V.RemoteOutside)}}
+    {{else if and (or .Page.SignedIn .Page.LocalMode) (not .V.Outside) (not .V.RemoteOutside)}}
     <p class="empty">No agent on {{.Page.Hub}} has servers of its own.</p>
     {{else}}
-    {{if not .Page.SignedIn}}
+    {{if and (not .Page.SignedIn) (not .Page.LocalMode)}}
     <p class="marginalia">Sign in to see the servers agents on {{.Page.Hub}} have of their own, or to import remote servers below.</p>
     {{end}}
     <ul class="rows" data-filterable>
@@ -270,6 +286,7 @@ tools = ["search"]</pre>
             <p class="drawer-note">Its key moves straight into the hub's encrypted Secrets (never git).</p>
             <p class="drawer-note"><strong>Manual cleanup:</strong> {{.ManualCleanup}}</p>
             {{end}}
+            {{if $.Page.SignedIn}}
             <div class="row-actions">
               <a class="button-ink button-small" href="/mcp/bring-in/key?agent={{.Agent.ID}}&amp;file={{urlEncode .File}}&amp;name={{urlEncode .Name}}" aria-label="Import {{.Name}} with its key">Import</a>
               <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
@@ -278,8 +295,12 @@ tools = ["search"]</pre>
                 <button class="button-plain button-small" type="submit">Leave it outside</button>
               </form>
             </div>
+            {{else if and $.Page.LocalMode $.Page.HubOrigin}}
+            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/mcp?live=1#outside-mixtape"}}">Manage on Hub</a>
+            {{end}}
             {{else if .AlsoInMixtape}}
             <p class="drawer-note">A server of this name is already in Mixtape. Remove this copy in {{.Agent.Name}} to avoid duplicates.</p>
+            {{if $.Page.SignedIn}}
             <div class="row-actions">
               <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
                 <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
@@ -287,6 +308,9 @@ tools = ["search"]</pre>
                 <button class="button-plain button-small" type="submit">Leave it outside</button>
               </form>
             </div>
+            {{else if and $.Page.LocalMode $.Page.HubOrigin}}
+            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/mcp?live=1#outside-mixtape"}}">Manage on Hub</a>
+            {{end}}
             {{else if and .ImportableKeyless $.Page.SignedIn}}
             <p class="drawer-note">Goes to every agent in your next signed update; this copy stays.</p>
             <div class="row-actions">
@@ -312,6 +336,8 @@ tools = ["search"]</pre>
                 <button class="button-plain button-small" type="submit">Leave it outside</button>
               </form>
             </div>
+            {{else if and $.Page.LocalMode $.Page.HubOrigin}}
+            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/mcp?live=1#outside-mixtape"}}">Manage on Hub</a>
             {{end}}
             {{end}}
           </div>
@@ -383,6 +409,8 @@ tools = ["search"]</pre>
             </div>
             {{else if and $.Page.CanSignIn (not .AlsoInMixtape)}}
             <a class="link-cap" href="/signin?next=/mcp%23outside-mixtape">Sign in to import</a>
+            {{else if and $.Page.LocalMode $.Page.HubOrigin (not .AlsoInMixtape)}}
+            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/mcp?live=1#outside-mixtape"}}">Manage on Hub</a>
             {{end}}
           </div>
         </details>

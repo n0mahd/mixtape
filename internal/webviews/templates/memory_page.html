@@ -30,6 +30,7 @@
       {{end}}
       <textarea id="raw-markdown" hidden readonly>{{.V.RawMarkdown}}</textarea>
       <button type="button" class="button-plain button-small" data-copy-from="#raw-markdown" data-js-only>Copy raw markdown</button>
+      {{if and .Page.LocalMode .Page.HubOrigin .Page.EditHref}}<a class="button-plain button-small" href="{{hubURL .Page.HubOrigin .Page.EditHref}}">Edit on Hub</a>{{end}}
       {{if and .Page.SignedIn .V.CanDelete}}
       <details class="confirm-remove aside-action" data-key="duplicate-memory">
         <summary class="button-plain button-small">Duplicate note</summary>
@@ -50,16 +51,16 @@
     </div>
     {{if .V.Links}}
     <h2 class="aside-head">Links to</h2>
-    <ul class="list-plain">{{range .V.Links}}<li>{{if .Exists}}<a href="/memory/{{.Name}}">{{.Name}}</a>{{else}}<span class="muted">{{.Name}} (no page yet)</span>{{end}}</li>{{end}}</ul>
+    <ul class="list-plain">{{range .V.Links}}<li>{{if .Exists}}<a href="{{route $.Page.Base (printf "/memory/%s" .Name)}}">{{.Name}}</a>{{else}}<span class="muted">{{.Name}} (no page yet)</span>{{end}}</li>{{end}}</ul>
     {{end}}
     {{if .V.Backlinks}}
     <h2 class="aside-head">Linked from</h2>
-    <ul class="list-plain">{{range .V.Backlinks}}<li><a href="/memory/{{.}}">{{.}}</a></li>{{end}}</ul>
+    <ul class="list-plain">{{range .V.Backlinks}}<li><a href="{{route $.Page.Base (printf "/memory/%s" .)}}">{{.}}</a></li>{{end}}</ul>
     {{end}}
     {{if and .Page.SignedIn .V.CanDelete}}
     {{template "confirm_send_remove" (sendRemove "Delete note" (printf "/memory/%s/delete" .V.Name) .Page.CSRF "Delete " .V.Name "? Git keeps history." "Delete" "aside-remove" "file" .V.File)}}
     {{end}}
-    <a class="link-cap" href="/memory">All memory</a>
+    <a class="link-cap" href="{{route .Page.Base "/memory"}}">All memory</a>
   </aside>
 </div>
 {{end}}

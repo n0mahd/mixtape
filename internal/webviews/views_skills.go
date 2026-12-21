@@ -390,6 +390,7 @@ type SkillFileEntry struct {
 
 // SkillFilesView holds the Files section of a skill detail page.
 type SkillFilesView struct {
+	Base       string
 	Scripts    []string
 	Entries    []SkillFileEntry
 	Truncated  bool

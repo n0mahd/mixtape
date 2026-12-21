@@ -587,9 +587,11 @@ test("idle rail warm-up aborts immediately on /signin redirect or error without 
 
 test("stale cached PJAX hit never rewinds body[data-ui-gen], lastKnownGen, or live #nav-rail Board badge", async ({ owner }) => {
   const gets = { "/skills": 0, "/memory": 0 };
+  let uiEvents = 0;
   owner.on("request", (req) => {
     if (req.method() !== "GET") return;
     const p = new URL(req.url()).pathname;
+    if (p === "/ui/events") uiEvents++;
     if (p in gets) gets[p]++;
   });
 
@@ -601,9 +603,11 @@ test("stale cached PJAX hit never rewinds body[data-ui-gen], lastKnownGen, or li
   expect(Number.isFinite(genN) && genN > 0).toBe(true);
   const genNext = genN + 1;
 
-  // Wait for idle rail warm-up to warm both /skills and /memory at gen N.
+  // Wait for idle rail warm-up and initial deferred /ui/events SSE frame at gen N so the
+  // initial gen N SSE frame cannot race with our synthetic gen N+1 board event below.
   await expect.poll(() => gets["/skills"], { timeout: 6000 }).toBe(1);
   await expect.poll(() => gets["/memory"], { timeout: 6000 }).toBe(1);
+  await expect.poll(() => uiEvents, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
   await owner.waitForTimeout(200);
 
   // Intercept GET / so navigating to / returns fresh gen N+1 HTML with an updated
@@ -675,5 +679,134 @@ test("stale cached PJAX hit never rewinds body[data-ui-gen], lastKnownGen, or li
     await expect(owner.locator('#nav-rail a[href="/board"] .nav-badge')).toHaveText("2");
   } finally {
     await owner.unroute("**/*", homeHandler);
+  }
+});
+
+test("data-base prefixed LocalMode PJAX swaps <main>, preserves BASE in pushState, and subscribes SSE to BASE/ui/events", async ({ owner }) => {
+  const BASE = "/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const ssePaths = [];
+  const fetchedPaths = [];
+
+  await owner.goto("/skills");
+  const assets = await owner.evaluate(() => ({
+    css: document.querySelector('link[rel="stylesheet"][href*="mixtape.css"]')?.getAttribute("href") || "",
+    js: document.querySelector('script[src*="mixtape.js"]')?.getAttribute("src") || "",
+  }));
+
+  const makeLocalPage = (section, title) => `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>${title} · Mixtape</title>
+<link rel="stylesheet" href="${BASE}${assets.css}">
+<script src="${BASE}${assets.js}"></script>
+</head>
+<body data-base="${BASE}" data-ui-gen="5">
+<div class="frame">
+  <header class="mobile-bar">
+    <button type="button" class="rail-toggle" aria-label="Open navigation" aria-expanded="false" aria-controls="nav-rail"></button>
+    <a class="brand" href="${BASE}/">MIXTAPE</a>
+  </header>
+  <nav id="nav-rail" class="rail" aria-label="Mixtape sections">
+    <div class="rail-inner">
+      <div class="rail-head"><a class="brand" href="${BASE}/">MIXTAPE</a></div>
+      <ul class="nav">
+        <li><a href="${BASE}/skills"${section === "/skills" ? ' class="active" aria-current="page"' : ""}>Skills</a></li>
+        <li><a href="${BASE}/memory"${section === "/memory" ? ' class="active" aria-current="page"' : ""}>Memory</a></li>
+        <li><a href="${BASE}/hooks"${section === "/hooks" ? ' class="active" aria-current="page"' : ""}>Hooks</a></li>
+      </ul>
+      <div class="rail-foot">
+        <span class="live-pill" data-sync="synced"><span class="led live"></span><span class="label">Local · Online</span></span>
+      </div>
+    </div>
+  </nav>
+  <main id="main"><div class="page-inner"><h1>${title}</h1><a id="skip-signin-link" href="${BASE}/signin">Sign in</a></div></main>
+</div>
+</body>
+</html>`;
+
+  const localRouteHandler = async (route) => {
+    const req = route.request();
+    const u = new URL(req.url());
+    if (!u.pathname.startsWith(BASE)) {
+      await route.continue();
+      return;
+    }
+    const stripped = u.pathname.slice(BASE.length) || "/";
+    if (stripped.startsWith("/static/")) {
+      const resp = await route.fetch({ url: u.origin + stripped });
+      await route.fulfill({ response: resp });
+      return;
+    }
+    if (stripped === "/ui/events") {
+      ssePaths.push(u.pathname);
+      await route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        headers: { "Cache-Control": "no-store" },
+        body: 'event: state\ndata: {"gen":5}\n\n',
+      });
+      return;
+    }
+    fetchedPaths.push(u.pathname);
+    if (stripped === "/") {
+      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/", "Home") });
+      return;
+    }
+    if (stripped === "/skills") {
+      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/skills", "Skills") });
+      return;
+    }
+    if (stripped === "/memory") {
+      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/memory", "Memory") });
+      return;
+    }
+    if (stripped === "/hooks") {
+      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/hooks", "Hooks") });
+      return;
+    }
+    if (stripped === "/signin") {
+      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: "<!doctype html><html><body><h1>Signin full nav</h1></body></html>" });
+      return;
+    }
+    await route.fulfill({ status: 404, contentType: "text/plain", body: "not found" });
+  };
+
+  await owner.route("**/*", localRouteHandler);
+  try {
+    await owner.goto(`${BASE}/skills`);
+    await expect(owner.locator("#main h1")).toHaveText("Skills");
+    await owner.evaluate(() => { window.__localPjaxAlive = "yes"; });
+
+    // Wait for SSE to connect to BASE + "/ui/events".
+    await expect.poll(() => ssePaths.length, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
+    expect(ssePaths[0]).toBe(`${BASE}/ui/events`);
+
+    // PJAX-navigate to BASE + "/memory": zero reload, BASE preserved in URL.
+    await clickRailLink(owner, `${BASE}/memory`);
+    await expect(owner).toHaveURL(new RegExp(`${BASE}/memory$`));
+    await expect(owner.locator("#main h1")).toHaveText("Memory");
+    expect(await owner.evaluate(() => window.__localPjaxAlive)).toBe("yes");
+
+    // PJAX-navigate to BASE + "/hooks" then Back to BASE + "/memory".
+    await clickRailLink(owner, `${BASE}/hooks`);
+    await expect(owner).toHaveURL(new RegExp(`${BASE}/hooks$`));
+    await expect(owner.locator("#main h1")).toHaveText("Hooks");
+    expect(await owner.evaluate(() => window.__localPjaxAlive)).toBe("yes");
+
+    await owner.goBack();
+    await expect(owner).toHaveURL(new RegExp(`${BASE}/memory$`));
+    await expect(owner.locator("#main h1")).toHaveText("Memory");
+    expect(await owner.evaluate(() => window.__localPjaxAlive)).toBe("yes");
+
+    // Skip-prefix under BASE (BASE + "/signin") must force a full browser navigation.
+    await Promise.all([
+      owner.waitForNavigation(),
+      owner.locator("#skip-signin-link").click(),
+    ]);
+    await expect(owner).toHaveURL(new RegExp(`${BASE}/signin$`));
+    expect(await owner.evaluate(() => window.__localPjaxAlive)).toBeUndefined();
+  } finally {
+    await owner.unroute("**/*", localRouteHandler);
   }
 });

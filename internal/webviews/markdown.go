@@ -144,7 +144,14 @@ func buildSanitizerPolicy() *bluemonday.Policy {
 // RenderMarkdown converts untrusted Markdown to sanitized HTML, turning [[name]]
 // wiki-links into links to /memory/<name> when name exists in memoryNames.
 func RenderMarkdown(source string, memoryNames map[string]struct{}) template.HTML {
-	linked := linkWikiNames(source, memoryNames)
+	return RenderMarkdownWithBase(source, memoryNames, "")
+}
+
+// RenderMarkdownWithBase converts untrusted Markdown to sanitized HTML, turning
+// [[name]] wiki-links into prefix-safe links to <base>/memory/<name> when name
+// exists in memoryNames.
+func RenderMarkdownWithBase(source string, memoryNames map[string]struct{}, base string) template.HTML {
+	linked := linkWikiNamesWithBase(source, memoryNames, NormalizeBase(base))
 	return toCleanHTML(linked)
 }
 
@@ -360,6 +367,12 @@ func enforceLinkRelNoopener(cleanHTML string) string {
 // linkWikiNames replaces [[name]] with [name](/memory/name) in O(N) time when
 // name is a safe slug present in memoryNames.
 func linkWikiNames(text string, names map[string]struct{}) string {
+	return linkWikiNamesWithBase(text, names, "")
+}
+
+// linkWikiNamesWithBase replaces [[name]] with [name](<base>/memory/name) in
+// O(N) time when name is a safe slug present in memoryNames.
+func linkWikiNamesWithBase(text string, names map[string]struct{}, base string) string {
 	if len(names) == 0 || !strings.Contains(text, "[[") {
 		return text
 	}
@@ -393,7 +406,9 @@ func linkWikiNames(text string, names map[string]struct{}) string {
 		if isLinkableWikiName(name, names) {
 			out.WriteByte('[')
 			out.WriteString(name)
-			out.WriteString("](/memory/")
+			out.WriteString("](")
+			out.WriteString(base)
+			out.WriteString("/memory/")
 			out.WriteString(name)
 			out.WriteByte(')')
 			rest = after[end+2:]

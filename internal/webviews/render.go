@@ -426,7 +426,21 @@ func (e *Engine) RenderString(name string, data any) (string, error) {
 
 func templateFuncs() template.FuncMap {
 	return template.FuncMap{
-		"assetURL":    AssetURL,
+		"assetURL": func(name string, base ...string) string {
+			u := AssetURL(name)
+			if len(base) > 0 && base[0] != "" {
+				return Route(base[0], u)
+			}
+			return u
+		},
+		"route":  Route,
+		"hubURL": HubURL,
+		"skillFilesWithBase": func(base string, f SkillFilesView) SkillFilesView {
+			if f.Base == "" && base != "" {
+				f.Base = NormalizeBase(base)
+			}
+			return f
+		},
 		"breakable":   Breakable,
 		"urlEncode":   url.QueryEscape,
 		"lower":       strings.ToLower,

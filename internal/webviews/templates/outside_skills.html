@@ -55,6 +55,8 @@
           </div>
           {{else if $.Page.CanSignIn}}
           <a class="link-cap" href="/signin?next=/skills%23outside">Sign in to import</a>
+          {{else if and $.Page.LocalMode $.Page.HubOrigin}}
+          <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/skills?live=1#outside"}}">Manage on Hub</a>
           {{end}}
         </div>
       </details>
@@ -146,6 +148,8 @@
           </div>
           {{else if and $.Page.CanSignIn (or (eq .State "ready") (eq .State "pending") (eq .State "differs") (eq .State "tool"))}}
           <a class="link-cap" href="/signin?next=/skills%23outside">Sign in to import</a>
+          {{else if and $.Page.LocalMode $.Page.HubOrigin (or (eq .State "ready") (eq .State "pending") (eq .State "differs") (eq .State "tool"))}}
+          <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/skills?live=1#outside"}}">Manage on Hub</a>
           {{end}}
         </div>
       </details>
@@ -202,6 +206,8 @@
             </div>
             {{else if and (not $.Page.SignedIn) $.Page.CanSignIn (eq .State "tool") .CanCopy}}
             <a class="link-cap" href="/signin?next=/skills%23built-in">Sign in to import</a>
+            {{else if and $.Page.LocalMode $.Page.HubOrigin (eq .State "tool") .CanCopy}}
+            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/skills?live=1#built-in"}}">Manage on Hub</a>
             {{end}}
           </div>
         </details>

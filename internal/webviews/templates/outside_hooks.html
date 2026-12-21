@@ -71,6 +71,8 @@
           </div>
           {{else if and $.Page.CanSignIn $f.Importable}}
           <a class="link-cap" href="/signin?next=/hooks%23outside">Sign in to import</a>
+          {{else if and $.Page.LocalMode $.Page.HubOrigin}}
+          <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/hooks?live=1#outside"}}">Manage on Hub</a>
           {{end}}
         </div>
       </details>
@@ -107,7 +109,7 @@
           <p class="problem-line">{{template "problem_icon.html" $}}<span>{{$r.Flag}}</span></p>
           {{end}}
           {{if $r.ShortenedOrRedacted}}
-          <p class="drawer-note">Command was shortened or contains a secret — run <span class="mono">mxtp hooks propose</span> on {{$r.Machine}} or paste it in <a href="/hooks/new">New hook</a>.</p>
+          <p class="drawer-note">Command was shortened or contains a secret — run <span class="mono">mxtp hooks propose</span> on {{$r.Machine}} or paste it in <a href="{{if $.Page.LocalMode}}{{hubURL $.Page.HubOrigin "/hooks/new"}}{{else}}{{route $.Page.Base "/hooks/new"}}{{end}}">New hook</a>.</p>
           {{else if and $r.Importable $r.HasPendingProposal}}
           <p class="drawer-note">A full proposal from {{$r.Machine}} with any carried script is waiting in Pending hook proposals above.</p>
           {{else if $r.Importable}}
@@ -149,6 +151,8 @@
           </div>
           {{else if and $.Page.CanSignIn $r.Importable}}
           <a class="link-cap" href="/signin?next=/hooks%23outside">Sign in to import</a>
+          {{else if and $.Page.LocalMode $.Page.HubOrigin}}
+          <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/hooks?live=1#outside"}}">Manage on Hub</a>
           {{end}}
         </div>
       </details>

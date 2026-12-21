@@ -1,5 +1,5 @@
 {{define "content"}}
-{{if or .Page.SignedIn .V.Mixtape .Outside.Rows .Page.RemoteOutsideHooks .PendingHooks.Rows}}
+{{if or .Page.SignedIn .Page.LocalMode .V.Mixtape .Outside.Rows .Page.RemoteOutsideHooks .PendingHooks.Rows}}
 <div class="toolbar toolbar-end">
   {{if or .V.Mixtape .Outside.Rows .Page.RemoteOutsideHooks .PendingHooks.Rows}}
   <div class="filter-wrap" role="search" data-js-only>
@@ -8,7 +8,7 @@
     <button type="button" class="button-plain button-small filter-clear" data-filter-clear="hooks-filter" hidden>Clear</button>
   </div>
   {{end}}
-  {{if .Page.SignedIn}}<span class="tools"><a class="tool tool-primary" href="/hooks/new">New hook</a></span>{{end}}
+  {{if .Page.SignedIn}}<span class="tools"><a class="tool tool-primary" href="/hooks/new">New hook</a></span>{{else if and .Page.LocalMode .Page.HubOrigin}}<span class="tools"><a class="tool" href="{{hubURL .Page.HubOrigin "/hooks?live=1"}}">Manage on Hub</a><a class="tool tool-primary" href="{{hubURL .Page.HubOrigin "/hooks/new"}}">New hook</a></span>{{end}}
 </div>
 {{end}}
 {{if .Page.SignedIn}}
@@ -104,6 +104,10 @@ harnesses = ["claude-code"]</pre>
             <div class="drawer-foot">
               {{if eq .ScopeKey "global"}}<a class="button-plain button-small" href="/hooks/global/{{.Name}}/edit">Edit hook</a>{{end}}
               {{template "confirm_send_remove" (sendRemove "Delete hook" (printf "/hooks/%s/%s/delete" .ScopeKey .Name) $.Page.CSRF "Delete " .Name "? Git keeps the history, and Mixtape removes it from your machines." "Delete" "" "" "")}}
+            </div>
+            {{else if and $.Page.LocalMode $.Page.HubOrigin (eq .ScopeKey "global")}}
+            <div class="drawer-foot">
+              <a class="button-plain button-small" href="{{hubURL $.Page.HubOrigin (printf "/hooks/global/%s/edit" .Name)}}">Edit on Hub</a>
             </div>
             {{end}}
           </div>

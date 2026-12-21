@@ -960,6 +960,8 @@
   var isDesktopApp = /\bMixtapeDesktop\//.test(navigator.userAgent);
   if (!isDesktopApp && "serviceWorker" in navigator && window.isSecureContext && document.querySelector('link[rel="manifest"]')) {
     window.addEventListener("load", function () {
+      var rawBase = document.body ? (document.body.getAttribute("data-base") || "") : "";
+      if (/^\/[0-9a-f]{64}$/.test(rawBase)) return;
       navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function () { /* not installable here */ });
     });
   }
@@ -1334,6 +1336,15 @@
   function init() {
     var body = document.body;
     if (!body) return;
+    var rawBase = body.getAttribute("data-base") || "";
+    var BASE = /^\/[0-9a-f]{64}$/.test(rawBase) ? rawBase : "";
+    var eventsURL = BASE + "/ui/events";
+    function stripBasePath(p) {
+      if (!BASE) return p || "/";
+      if (p === BASE) return "/";
+      if (p && p.indexOf(BASE + "/") === 0) return p.slice(BASE.length);
+      return p || "/";
+    }
     var hasUIGen = body.hasAttribute("data-ui-gen");
     var hasCSRF = !!document.querySelector('meta[name="mixtape-csrf"]');
     if (!hasUIGen && !hasCSRF) return;
@@ -1342,7 +1353,7 @@
 
     // Defense-in-depth alongside server-side Page::ui_gen gating: never auto-reload
     // editors, wizards, review/approval ceremonies, or POST-rendered pair pages.
-    var pageAllowsLiveRefresh = hasUIGen && isLiveRefreshPath(window.location.pathname || "/");
+    var pageAllowsLiveRefresh = hasUIGen && isLiveRefreshPath(stripBasePath(window.location.pathname || "/"));
 
     var es = null;
     var dirty = false;
@@ -1533,7 +1544,7 @@
         retryTimer = 0;
         if (authFailed || navigating || document.hidden || es) return;
         if (needsAuthProbe && window.fetch) {
-          fetch("/ui/events", {
+          fetch(eventsURL, {
             method: "HEAD",
             credentials: "same-origin",
             cache: "no-store",
@@ -1580,7 +1591,7 @@
       }
       var stream;
       try {
-        stream = new EventSource("/ui/events");
+        stream = new EventSource(eventsURL);
       } catch (e) {
         return;
       }
@@ -1746,7 +1757,7 @@
       if (typeof detail.uiGen === "number" && Number.isFinite(detail.uiGen) && detail.uiGen > currentGen) {
         currentGen = detail.uiGen;
       }
-      pageAllowsLiveRefresh = !!(detail.hasUIGen && isLiveRefreshPath(window.location.pathname || "/"));
+      pageAllowsLiveRefresh = !!(detail.hasUIGen && isLiveRefreshPath(stripBasePath(window.location.pathname || "/")));
       if (pageAllowsLiveRefresh && !es && !connectTimer && !retryTimer && !document.hidden && !authFailed && !navigating) {
         connect(false);
       }
@@ -3057,8 +3068,28 @@
     };
   }
 
+  var BASE_RE = /^\/[0-9a-f]{64}$/;
+
+  function readBase() {
+    var body = document.body;
+    if (!body) return "";
+    var raw = body.getAttribute("data-base") || "";
+    return BASE_RE.test(raw) ? raw : "";
+  }
+
+  function stripBase(rawPath) {
+    var base = readBase();
+    if (!base) return rawPath;
+    if (typeof rawPath !== "string") return null;
+    if (rawPath === base) return "/";
+    if (rawPath.indexOf(base + "/") === 0) return rawPath.slice(base.length);
+    return null;
+  }
+
   function isEligiblePath(rawPath) {
-    var parsed = normalizeRoutePath(rawPath);
+    var stripped = stripBase(rawPath);
+    if (stripped === null) return false;
+    var parsed = normalizeRoutePath(stripped);
     if (!parsed) return false;
     if (matchesSkipPrefix(parsed.raw) || matchesSkipPrefix(asciiLower(parsed.raw))) return false;
     if (parsed.segments.length > 0) {
@@ -3088,7 +3119,8 @@
       return false;
     }
     if (isEligiblePath(u.pathname)) return true;
-    var parsed = normalizeRoutePath(u.pathname);
+    var stripped = stripBase(u.pathname);
+    var parsed = stripped !== null ? normalizeRoutePath(stripped) : null;
     return !!(parsed && (parsed.normalized === "/board" || parsed.normalized === "/artifacts"));
   }
 
@@ -3182,6 +3214,10 @@
 
   function isCompatibleDocument(freshDoc) {
     if (!freshDoc || !freshDoc.getElementById("main") || !freshDoc.getElementById("nav-rail")) return false;
+    var curBase = readBase();
+    var freshBaseRaw = freshDoc.body ? (freshDoc.body.getAttribute("data-base") || "") : "";
+    var freshBase = BASE_RE.test(freshBaseRaw) ? freshBaseRaw : "";
+    if (curBase !== freshBase) return false;
     // Signed-in state must match so passkey.js / optimistic.js and rail controls stay in sync.
     var curSignedIn = !!document.querySelector('meta[name="mixtape-csrf"]');
     var freshSignedIn = !!freshDoc.querySelector('meta[name="mixtape-csrf"]');
@@ -3312,7 +3348,7 @@
         }
         return result;
       });
-    }, function () {
+    }).catch(function () {
       dropEntry();
       return null;
     });
@@ -3453,15 +3489,15 @@
       // Sync LED pills (handle appear / disappear / update cleanly).
       var mobileBar = document.querySelector(".mobile-bar");
       syncSyncPill(
-        mobileBar ? mobileBar.querySelector("a.mobile-sync") : null,
-        freshDoc.querySelector(".mobile-bar a.mobile-sync"),
+        mobileBar ? mobileBar.querySelector(".mobile-sync") : null,
+        freshDoc.querySelector(".mobile-bar .mobile-sync"),
         mobileBar,
         null
       );
       var railFoot = document.querySelector("#nav-rail .rail-foot");
       syncSyncPill(
-        railFoot ? railFoot.querySelector("a.live-pill") : null,
-        freshDoc.querySelector("#nav-rail .rail-foot a.live-pill"),
+        railFoot ? railFoot.querySelector(".live-pill") : null,
+        freshDoc.querySelector("#nav-rail .rail-foot .live-pill"),
         railFoot,
         railFoot ? railFoot.firstElementChild : null
       );
@@ -3867,9 +3903,15 @@
       lastKnownGen = gen;
     }
     if (!hubRestarted && topic === "board") {
+      var base = readBase();
+      var homePath = base ? base + "/" : "/";
+      var boardPath = base ? base + "/board" : "/board";
       var keysToDrop = [];
       cache.forEach(function (_val, key) {
-        if (key === "/" || key.indexOf("/?") === 0 || key === "/board" || key.indexOf("/board?") === 0 || key.indexOf("/board/") === 0) {
+        if (
+          key === homePath || key.indexOf(homePath + "?") === 0 || (base && key === base) ||
+          key === boardPath || key.indexOf(boardPath + "?") === 0 || key.indexOf(boardPath + "/") === 0
+        ) {
           keysToDrop.push(key);
         }
       });

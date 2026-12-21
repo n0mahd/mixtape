@@ -3,6 +3,7 @@ package webviews
 import (
 	"fmt"
 	"html/template"
+	"net/url"
 	"strings"
 
 	"github.com/n0mahd/mixtape/internal/core/kernel"
@@ -172,6 +173,141 @@ type Page struct {
 	PasskeyOnly        bool
 	UIGen              *uint64
 	RemoteOutsideHooks []RemoteOutsideHookRow
+
+	// LocalMode fields for prefix-safe read-only local serving under LocalOrigin.
+	// Base must be "" or "/<64-lowercase-hex>"; invalid values are ignored.
+	Base             string
+	LocalMode        bool
+	LocalOnline      bool
+	LocalStatusTitle string
+	HubOrigin        string
+	LiveHref         string
+}
+
+// IsValidBase reports whether base is empty or matches `/<64-lowercase-hex>`.
+func IsValidBase(base string) bool {
+	if base == "" {
+		return true
+	}
+	if len(base) != 65 || base[0] != '/' {
+		return false
+	}
+	for i := 1; i < len(base); i++ {
+		c := base[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// NormalizeBase returns base if it matches `/<64-lowercase-hex>`, or "" otherwise.
+func NormalizeBase(base string) string {
+	if base != "" && IsValidBase(base) {
+		return base
+	}
+	return ""
+}
+
+// NormalizeHubOrigin validates and trims a Hub origin (`http://...` or `https://...`
+// with non-empty host and no path/query/fragment/userinfo). Returns "" if invalid.
+func NormalizeHubOrigin(origin string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(origin), "/")
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return ""
+	}
+	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func isProtocolRelative(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	return strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, `/\`)
+}
+
+// Route prefixes a root-relative path with base when base is a valid `/<64-lowercase-hex>`.
+// When base is "", returns path verbatim. Always refuses protocol-relative paths (`//...`).
+func Route(base, path string) string {
+	if isProtocolRelative(path) {
+		return ""
+	}
+	safeBase := NormalizeBase(base)
+	if safeBase == "" {
+		return path
+	}
+	if !strings.HasPrefix(path, "/") {
+		return path
+	}
+	if path == safeBase ||
+		strings.HasPrefix(path, safeBase+"/") ||
+		strings.HasPrefix(path, safeBase+"?") ||
+		strings.HasPrefix(path, safeBase+"#") {
+		return path
+	}
+	return safeBase + path
+}
+
+// HubURL resolves a root-relative path against hubOrigin (`hubOrigin + path`).
+// Returns "" if hubOrigin is invalid/empty or path does not start with `/` or is protocol-relative (`//...`).
+func HubURL(hubOrigin, path string) string {
+	if isProtocolRelative(path) || !strings.HasPrefix(path, "/") {
+		return ""
+	}
+	origin := NormalizeHubOrigin(hubOrigin)
+	if origin == "" {
+		return ""
+	}
+	return origin + path
+}
+
+// IsHubOnlyRoute reports whether a root-relative href belongs to a Hub-only rail section
+// (`/board`, `/machines`, `/cookies`, `/settings`).
+func IsHubOnlyRoute(href string) bool {
+	if isProtocolRelative(href) || !strings.HasPrefix(href, "/") {
+		return false
+	}
+	path := href
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	for _, prefix := range []string{"/board", "/machines", "/cookies", "/settings"} {
+		if path == prefix || strings.HasPrefix(path, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// SafeBase returns Base if it matches `/<64-lowercase-hex>`, or "" otherwise.
+func (p Page) SafeBase() string {
+	return NormalizeBase(p.Base)
+}
+
+// StaticBase returns the validated Base prefix used for versioned static assets.
+func (p Page) StaticBase() string {
+	return NormalizeBase(p.Base)
+}
+
+// NavHref resolves a rail or overview link: in LocalMode (or when a Hub-only route is
+// paired with a non-empty Base and HubOrigin), Hub-only routes point to HubOrigin,
+// while local-first routes are prefixed with Base via Route.
+func (p Page) NavHref(href string) string {
+	if isProtocolRelative(href) {
+		return ""
+	}
+	if IsHubOnlyRoute(href) && (p.LocalMode || (p.SafeBase() != "" && p.HubOrigin != "")) {
+		return HubURL(p.HubOrigin, href)
+	}
+	return Route(p.Base, href)
 }
 
 // HasSelectableMachines reports whether more than one non-disabled machine is in the scope picker.
