@@ -1,0 +1,858 @@
+//go:build unix
+
+package localui
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/n0mahd/mixtape/desktop/internal/policy"
+	"github.com/n0mahd/mixtape/internal/core/artifacts"
+	"github.com/n0mahd/mixtape/internal/crypto"
+	"github.com/n0mahd/mixtape/internal/safefs"
+	"github.com/n0mahd/mixtape/internal/store"
+	"github.com/n0mahd/mixtape/internal/webviews"
+)
+
+const (
+	sentinelClientToken  = "SENTINEL_CLIENT_TOKEN_NEVER_LEAK_99999"
+	sentinelCLIToken     = "SENTINEL_CLI_TOKEN_NEVER_READ_88888"
+	sentinelGatewayToken = "SENTINEL_GATEWAY_TOKEN_NEVER_READ_77777"
+	sentinelCookieBlob   = "SENTINEL_COOKIE_VALUE_NEVER_READ_66666"
+)
+
+type testResp struct {
+	StatusCode int
+	Header     http.Header
+	Body       string
+}
+
+func mustWriteFile(t *testing.T, path string, data []byte, perm os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, data, perm); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func mustSiteSlug(t *testing.T, raw string) artifacts.SiteSlug {
+	t.Helper()
+	s, err := artifacts.NewSiteSlug(raw)
+	if err != nil {
+		t.Fatalf("NewSiteSlug(%q): %v", raw, err)
+	}
+	return s
+}
+
+func mustFilePath(t *testing.T, raw string) artifacts.FilePath {
+	t.Helper()
+	fp, err := artifacts.NewFilePath(raw)
+	if err != nil {
+		t.Fatalf("NewFilePath(%q): %v", raw, err)
+	}
+	return fp
+}
+
+func closeTestServer(t *testing.T, srv *Server) {
+	t.Helper()
+	if err := srv.Close(); err != nil {
+		t.Errorf("Close failed: %v", err)
+	}
+}
+
+func setupRichLocalHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+
+	clientTOML := fmt.Sprintf(`# Client config
+hub = "https://hub.example.test"
+client_id = "0123456789abcdef"
+token = %q
+machine = "dev-workstation"
+adopt = ["~/adopted"]
+project_roots = ["~/Projects"]
+memory_store = "~/Knowledge"
+board_remote_actions = true
+
+[artifacts]
+mirror = true
+max_mb = 1024
+`, sentinelClientToken)
+	mustWriteFile(t, filepath.Join(home, ".config", "mixtape", "client.toml"), []byte(clientTOML), 0o600)
+
+	// Sensitive sibling files that localui must NEVER read.
+	mustWriteFile(t, filepath.Join(home, ".config", "mixtape", "cli.toml"),
+		[]byte(fmt.Sprintf("hub = \"https://hub.example.test\"\ntoken = %q\n", sentinelCLIToken)), 0o600)
+	mustWriteFile(t, filepath.Join(home, ".local", "state", "mixtape-client", "gateway", "token"),
+		[]byte(sentinelGatewayToken), 0o600)
+	mustWriteFile(t, filepath.Join(home, ".local", "state", "mixtape-client", "cookies.json"),
+		[]byte(fmt.Sprintf(`{"secret":%q}`, sentinelCookieBlob)), 0o600)
+
+	// overrides.toml disabling one hook.
+	mustWriteFile(t, filepath.Join(home, ".config", "mixtape", "overrides.toml"),
+		[]byte("hooks_off = [\"guard-rm\"]\n"), 0o600)
+
+	// state.json + last-update.json.
+	lastApplied := uint64(42)
+	stBytes, err := json.Marshal(LocalState{
+		LastApplied: &lastApplied,
+		LastProjects: []crypto.ProjectRef{
+			{Name: "demo-app", Remote: "https://git.example.test/org/demo-app.git"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal state: %v", err)
+	}
+	mustWriteFile(t, filepath.Join(home, ".local", "state", "mixtape-client", "state.json"), stBytes, 0o600)
+	mustWriteFile(t, filepath.Join(home, ".local", "state", "mixtape-client", "last-update.json"),
+		[]byte(`{"number":42,"at":1700000000,"summary":["Applied update 42"]}`), 0o600)
+
+	// Synced Knowledge source under ~/.local/share/mixtape/sources/knowledge/.
+	knowledge := filepath.Join(home, ".local", "share", "mixtape", "sources", "knowledge")
+	mustWriteFile(t, filepath.Join(knowledge, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o600)
+	mustWriteFile(t, filepath.Join(knowledge, "AGENTS.md"),
+		[]byte("# Global Instructions\n\nKeep changes focused and link [[architecture-notes]].\n"), 0o600)
+	mustWriteFile(t, filepath.Join(knowledge, "mixtape", "settings.toml"),
+		[]byte("subagents = true\ncookies = true\nboard = true\n"), 0o600)
+	mustWriteFile(t, filepath.Join(knowledge, "mixtape", "artifacts.toml"),
+		[]byte("enabled = true\n"), 0o600)
+	mustWriteFile(t, filepath.Join(knowledge, "mixtape", "dream.toml"),
+		[]byte("enabled = true\n\n[scopes]\nmemory = \"suggest\"\ninstructions = \"off\"\nskills = \"off\"\n"), 0o600)
+
+	// Private skill with helper script.
+	mustWriteFile(t, filepath.Join(knowledge, "skills", "deploy-app", "SKILL.md"),
+		[]byte("---\nname: deploy-app\ndescription: Deploy application safely\n---\n\nSee [[architecture-notes]] before deploying.\n"), 0o600)
+	mustWriteFile(t, filepath.Join(knowledge, "skills", "deploy-app", "scripts", "check.sh"),
+		[]byte("#!/bin/sh\necho deploy-check-ok\n"), 0o700)
+
+	// Public skill under ~/.local/share/mixtape/sources/public-skills/.
+	pubDir := filepath.Join(home, ".local", "share", "mixtape", "sources", "public-skills")
+	mustWriteFile(t, filepath.Join(pubDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o600)
+	mustWriteFile(t, filepath.Join(pubDir, "clean-code", "SKILL.md"),
+		[]byte("---\nname: clean-code\ndescription: Keep modules small and readable\n---\n\nWrite clear code.\n"), 0o600)
+
+	// Memory note.
+	mustWriteFile(t, filepath.Join(knowledge, "memory", "architecture-notes.md"),
+		[]byte("---\nname: architecture-notes\ndescription: Core system invariants\ntype: reference\n---\n\nPrefer simple boundaries.\n"), 0o600)
+
+	// Hook.
+	mustWriteFile(t, filepath.Join(knowledge, "hooks", "guard-rm", "hook.toml"),
+		[]byte("description = \"Warn before recursive deletes\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash\"\nrun = \"run.sh\"\ntimeout = 10\n"), 0o600)
+	mustWriteFile(t, filepath.Join(knowledge, "hooks", "guard-rm", "run.sh"),
+		[]byte("#!/bin/sh\nexit 0\n"), 0o700)
+
+	// MCP servers (local + gateway with secret reference).
+	mcpTOML := `version = 1
+
+[servers.filesystem]
+description = "Local filesystem helper"
+kind = "local"
+command = "npx"
+args = ["-y", "@example/mcp-fs"]
+
+[servers.search-api]
+description = "Remote search gateway"
+kind = "remote"
+url = "https://mcp.example.test/search"
+key = "search_api_key"
+`
+	mustWriteFile(t, filepath.Join(knowledge, "mcp.toml"), []byte(mcpTOML), 0o600)
+
+	// Subagent.
+	mustWriteFile(t, filepath.Join(knowledge, "agents", "code-reviewer.md"),
+		[]byte("---\nname: code-reviewer\ndescription: Reviews pull requests against standards\n---\n\nInspect diffs carefully.\n"), 0o600)
+
+	// Discovered project checkout under ~/Projects/demo-app matching state.json:last_projects.
+	projDir := filepath.Join(home, "Projects", "demo-app")
+	mustWriteFile(t, filepath.Join(projDir, ".git", "config"),
+		[]byte("[remote \"origin\"]\n\turl = https://git.example.test/org/demo-app.git\n"), 0o600)
+	mustWriteFile(t, filepath.Join(projDir, "AGENTS.md"),
+		[]byte("# Demo App Rules\n\nAlways run unit tests.\n"), 0o600)
+	mustWriteFile(t, filepath.Join(projDir, ".agents", "skills", "demo-skill", "SKILL.md"),
+		[]byte("---\nname: demo-skill\ndescription: Demo repo helper\n---\n\nRun demo checks.\n"), 0o600)
+
+	// Present harness (~/.claude) with one outside skill.
+	mustWriteFile(t, filepath.Join(home, ".claude", "settings.json"), []byte("{}\n"), 0o600)
+	mustWriteFile(t, filepath.Join(home, ".claude", "skills", "local-scratch", "SKILL.md"),
+		[]byte("---\nname: local-scratch\ndescription: Unmanaged scratch skill\n---\n\nScratch.\n"), 0o600)
+
+	// Mirrored artifact under ~/.local/share/mixtape/artifacts/.
+	artRoot := filepath.Join(home, ".local", "share", "mixtape", "artifacts")
+	mirror, err := store.OpenArtifactMirror(artRoot)
+	if err != nil {
+		t.Fatalf("open artifact mirror: %v", err)
+	}
+	t.Cleanup(func() {
+		if rmErr := safefs.RemoveSealedAll(artRoot); rmErr != nil && !os.IsNotExist(rmErr) {
+			t.Errorf("cleanup mirror: %v", rmErr)
+		}
+	})
+	indexHTML := []byte("<!doctype html><html><head><link rel=\"stylesheet\" href=\"style.css\"></head><body><h1>Demo Artifact v1</h1><div id=\"out\">loading</div><script src=\"app.js\"></script></body></html>\n")
+	styleCSS := []byte("body { font-family: sans-serif; color: #17171a; }\n")
+	appJS := []byte("document.getElementById('out').textContent = 'sandbox-script-ran';\n")
+
+	putFile := func(fp artifacts.FilePath, data []byte, mime string) artifacts.FileEntry {
+		id := artifacts.BlobID(sha256.Sum256(data))
+		if pErr := mirror.PutBlob(id, data); pErr != nil {
+			t.Fatalf("put blob: %v", pErr)
+		}
+		return artifacts.FileEntry{Path: fp, Blob: id, Size: uint64(len(data)), MIME: mime}
+	}
+
+	slug := mustSiteSlug(t, "quarterly-report")
+	v1, _ := artifacts.NewVersionNo(1)
+	idxPath := mustFilePath(t, "index.html")
+	cssPath := mustFilePath(t, "style.css")
+	jsPath := mustFilePath(t, "app.js")
+	manifest := &artifacts.VersionManifest{
+		Site:    slug,
+		Version: v1,
+		At:      1700000100,
+		By:      artifacts.OwnerPublisher(),
+		Message: "Initial mirrored report",
+		Files: map[artifacts.FilePath]artifacts.FileEntry{
+			idxPath: putFile(idxPath, indexHTML, "text/html; charset=utf-8"),
+			cssPath: putFile(cssPath, styleCSS, "text/css; charset=utf-8"),
+			jsPath:  putFile(jsPath, appJS, "text/javascript; charset=utf-8"),
+		},
+	}
+	if _, aErr := mirror.Apply([]store.MirrorWant{{Slug: slug, Live: manifest, KeepLive: true}}); aErr != nil {
+		t.Fatalf("apply mirror: %v", aErr)
+	}
+	if eErr := mirror.SetEtag("etag-v1"); eErr != nil {
+		t.Fatalf("set etag: %v", eErr)
+	}
+
+	return home
+}
+
+func doReq(t *testing.T, client *http.Client, method, rawURL string, headers map[string]string, hostOverride string) testResp {
+	t.Helper()
+	req, err := http.NewRequestWithContext(context.Background(), method, rawURL, nil)
+	if err != nil {
+		t.Fatalf("new request %s %s: %v", method, rawURL, err)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	if hostOverride != "" {
+		req.Host = hostOverride
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("do %s %s: %v", method, rawURL, err)
+	}
+	defer func() {
+		if cErr := resp.Body.Close(); cErr != nil {
+			t.Errorf("close body: %v", cErr)
+		}
+	}()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body %s %s: %v", method, rawURL, err)
+	}
+	return testResp{
+		StatusCode: resp.StatusCode,
+		Header:     resp.Header.Clone(),
+		Body:       string(body),
+	}
+}
+
+func TestReadLocalReaderConfigNoTokenLeak(t *testing.T) {
+	home := setupRichLocalHome(t)
+
+	cfg, err := ReadLocalReaderConfig(home)
+	if err != nil {
+		t.Fatalf("ReadLocalReaderConfig failed: %v", err)
+	}
+	if !cfg.Paired {
+		t.Fatal("expected Paired=true")
+	}
+	if cfg.Hub != "https://hub.example.test" {
+		t.Errorf("Hub = %q, want https://hub.example.test", cfg.Hub)
+	}
+	if cfg.Machine != "dev-workstation" {
+		t.Errorf("Machine = %q, want dev-workstation", cfg.Machine)
+	}
+	if len(cfg.Adopt) != 1 || cfg.Adopt[0] != "~/adopted" {
+		t.Errorf("Adopt = %#v, want [~/adopted]", cfg.Adopt)
+	}
+	if len(cfg.ProjectRoots) != 1 || cfg.ProjectRoots[0] != "~/Projects" {
+		t.Errorf("ProjectRoots = %#v, want [~/Projects]", cfg.ProjectRoots)
+	}
+	if cfg.MemoryStore != "~/Knowledge" {
+		t.Errorf("MemoryStore = %q, want ~/Knowledge", cfg.MemoryStore)
+	}
+	if !cfg.Artifacts.Mirror || cfg.Artifacts.MaxMB != 1024 {
+		t.Errorf("Artifacts = %#v, want {Mirror:true MaxMB:1024}", cfg.Artifacts)
+	}
+	if !cfg.BoardRemoteActions {
+		t.Error("expected BoardRemoteActions=true")
+	}
+
+	dumped := fmt.Sprintf("%+v %#v", cfg, cfg)
+	for _, secret := range []string{sentinelClientToken, sentinelCLIToken, sentinelGatewayToken, sentinelCookieBlob, "0123456789abcdef"} {
+		if strings.Contains(dumped, secret) {
+			t.Fatalf("LocalReaderConfig leaked sensitive string %q", secret)
+		}
+	}
+
+	// Symlinked client.toml must be refused.
+	symHome := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "real.toml")
+	mustWriteFile(t, outside, []byte("hub = \"https://evil.test\"\n"), 0o600)
+	if mkErr := os.MkdirAll(filepath.Join(symHome, ".config", "mixtape"), 0o700); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	if symErr := os.Symlink(outside, filepath.Join(symHome, ".config", "mixtape", "client.toml")); symErr != nil {
+		t.Fatal(symErr)
+	}
+	if _, readErr := ReadLocalReaderConfig(symHome); readErr == nil || !errors.Is(readErr, safefs.ErrSymlink) {
+		t.Fatalf("expected ErrSymlink for symlinked client.toml, got %v", readErr)
+	}
+}
+
+func TestSecurityWallsHostMethodSecretCookiesAndCSP(t *testing.T) {
+	home := setupRichLocalHome(t)
+	srv, err := New(Config{Home: home, InitialOnline: true})
+	if err != nil {
+		t.Fatalf("New server failed: %v", err)
+	}
+	defer closeTestServer(t, srv)
+
+	// Verify origins & capability bases pass policy validators and are distinct.
+	if _, vErr := policy.ValidateLocalOrigin(srv.LocalOrigin()); vErr != nil {
+		t.Fatalf("LocalOrigin invalid: %v", vErr)
+	}
+	if _, vErr := policy.ValidateLocalOrigin(srv.ArtifactOrigin()); vErr != nil {
+		t.Fatalf("ArtifactOrigin invalid: %v", vErr)
+	}
+	if srv.LocalOrigin() == srv.ArtifactOrigin() {
+		t.Fatal("LocalOrigin and ArtifactOrigin must be distinct")
+	}
+	if _, vErr := policy.ValidateLocalBase(srv.LocalBase()); vErr != nil {
+		t.Fatalf("LocalBase invalid: %v", vErr)
+	}
+	if _, vErr := policy.ValidateLocalBase(srv.ArtifactBase()); vErr != nil {
+		t.Fatalf("ArtifactBase invalid: %v", vErr)
+	}
+	if srv.LocalBase() == srv.ArtifactBase() {
+		t.Fatal("LocalBase and ArtifactBase must be distinct")
+	}
+
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. 421 Host mismatch on BOTH listeners.
+	for _, target := range []string{
+		srv.LocalOrigin() + srv.LocalBase() + "/",
+		srv.ArtifactOrigin() + srv.ArtifactBase() + "/a/quarterly-report/v/1/",
+	} {
+		resp := doReq(t, client, http.MethodGet, target, nil, "evil.example:9999")
+		if resp.StatusCode != http.StatusMisdirectedRequest {
+			t.Errorf("GET %s with bad Host = %d, want 421", target, resp.StatusCode)
+		}
+		if len(resp.Header.Values("Set-Cookie")) != 0 {
+			t.Errorf("unexpected Set-Cookie on 421 for %s", target)
+		}
+	}
+
+	// 2. 405 Method Not Allowed with Allow: GET, HEAD on BOTH listeners.
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch} {
+		for _, target := range []string{
+			srv.LocalOrigin() + srv.LocalBase() + "/skills",
+			srv.ArtifactOrigin() + srv.ArtifactBase() + "/a/quarterly-report/v/1/",
+		} {
+			resp := doReq(t, client, method, target, nil, "")
+			if resp.StatusCode != http.StatusMethodNotAllowed {
+				t.Errorf("%s %s = %d, want 405", method, target, resp.StatusCode)
+			}
+			if got := resp.Header.Get("Allow"); got != "GET, HEAD" {
+				t.Errorf("%s %s Allow = %q, want GET, HEAD", method, target, got)
+			}
+		}
+	}
+
+	// 3. 404 on bad/missing/wrong/traversal capability base on BOTH listeners.
+	wrongBase := "/" + strings.Repeat("a", 64)
+	if wrongBase == srv.LocalBase() || wrongBase == srv.ArtifactBase() {
+		wrongBase = "/" + strings.Repeat("b", 64)
+	}
+	badURLs := []string{
+		srv.LocalOrigin() + "/",
+		srv.LocalOrigin() + "/skills",
+		srv.LocalOrigin() + wrongBase + "/",
+		srv.LocalOrigin() + srv.LocalBase() + "extra/",
+		srv.LocalOrigin() + srv.LocalBase() + "/%2e%2e/skills",
+		srv.LocalOrigin() + srv.LocalBase() + "/%252e%252e/skills",
+		srv.ArtifactOrigin() + "/",
+		srv.ArtifactOrigin() + "/a/quarterly-report/v/1/",
+		srv.ArtifactOrigin() + wrongBase + "/a/quarterly-report/v/1/",
+		srv.ArtifactOrigin() + srv.LocalBase() + "/a/quarterly-report/v/1/",
+		srv.ArtifactOrigin() + srv.ArtifactBase() + "/a/quarterly-report/v/1/%2e%2e/secret",
+	}
+	for _, u := range badURLs {
+		resp := doReq(t, client, http.MethodGet, u, nil, "")
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", u, resp.StatusCode)
+		}
+		if strings.Contains(resp.Body, srv.LocalBase()) || strings.Contains(resp.Body, srv.ArtifactBase()) {
+			t.Errorf("404 body leaked capability base for %s", u)
+		}
+	}
+
+	// 4. Zero Set-Cookie & incoming Cookie ignored + strict headers & CSP on LocalOrigin.
+	cookieHeaders := map[string]string{
+		"Cookie":          "mixtape_session=forged; theme=dark",
+		"Accept-Encoding": "gzip, br",
+		"User-Agent":      policy.BaseUserAgent,
+	}
+	localRoutes := []string{
+		"/",
+		"/skills",
+		"/skills/private/deploy-app",
+		"/skills/private/deploy-app/files/scripts/check.sh",
+		"/skills/public/clean-code",
+		"/skills/demo-app/demo-skill",
+		"/instructions",
+		"/instructions/global/AGENTS.md",
+		"/instructions/demo-app/AGENTS.md",
+		"/memory",
+		"/memory/architecture-notes",
+		"/hooks",
+		"/mcp",
+		"/subagents",
+		"/subagents/code-reviewer",
+		"/artifacts",
+		"/_desktop/this-machine",
+	}
+	for _, route := range localRoutes {
+		resp := doReq(t, client, http.MethodGet, srv.LocalURL(route), cookieHeaders, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", route, resp.StatusCode)
+		}
+		if len(resp.Header.Values("Set-Cookie")) != 0 {
+			t.Errorf("GET %s emitted Set-Cookie", route)
+		}
+		if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("GET %s X-Content-Type-Options = %q", route, got)
+		}
+		if got := resp.Header.Get("Referrer-Policy"); got != "no-referrer" {
+			t.Errorf("GET %s Referrer-Policy = %q", route, got)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("GET %s Cache-Control = %q, want no-store", route, got)
+		}
+		if got := resp.Header.Get("X-Frame-Options"); got != "DENY" {
+			t.Errorf("GET %s X-Frame-Options = %q", route, got)
+		}
+		if got := resp.Header.Get("Cross-Origin-Opener-Policy"); got != "same-origin" {
+			t.Errorf("GET %s COOP = %q", route, got)
+		}
+		if got := resp.Header.Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+			t.Errorf("GET %s CORP = %q", route, got)
+		}
+		csp := resp.Header.Get("Content-Security-Policy")
+		if !strings.Contains(csp, "frame-src 'none'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+			t.Errorf("GET %s CSP = %q, want frame-src 'none' and frame-ancestors 'none'", route, csp)
+		}
+		for _, secret := range []string{sentinelClientToken, sentinelCLIToken, sentinelGatewayToken, sentinelCookieBlob} {
+			if strings.Contains(resp.Body, secret) {
+				t.Fatalf("GET %s leaked secret sentinel %q", route, secret)
+			}
+		}
+		hResp := doReq(t, client, http.MethodHead, srv.LocalURL(route), cookieHeaders, "")
+		if hResp.StatusCode != http.StatusOK || hResp.Body != "" {
+			t.Errorf("HEAD %s = %d (body len %d), want 200 empty", route, hResp.StatusCode, len(hResp.Body))
+		}
+	}
+
+	// Verify MCP page renders calm "Encrypted on Hub" and ZERO red "Not set".
+	mcpResp := doReq(t, client, http.MethodGet, srv.LocalURL("/mcp"), nil, "")
+	if !strings.Contains(mcpResp.Body, "Encrypted on Hub") {
+		t.Error("MCP page missing calm 'Encrypted on Hub' label")
+	}
+	if strings.Contains(mcpResp.Body, `title="Not set"`) || strings.Contains(mcpResp.Body, `aria-label="Not set"`) {
+		t.Error("MCP page must NEVER show red 'Not set' in LocalMode")
+	}
+
+	// Verify 404 page under valid LocalBase renders not_found.html cleanly.
+	nfResp := doReq(t, client, http.MethodGet, srv.LocalURL("/does-not-exist"), nil, "")
+	if nfResp.StatusCode != http.StatusNotFound || !strings.Contains(nfResp.Body, "Not in the mixtape.") {
+		t.Errorf("unknown local route = %d, body contains not_found=%v", nfResp.StatusCode, strings.Contains(nfResp.Body, "Not in the mixtape."))
+	}
+
+	// 5. Versioned static assets: immutable + raw uncompressed bytes on loopback.
+	cssAsset := webviews.LookupAsset("mixtape.css")
+	if cssAsset == nil {
+		t.Fatal("mixtape.css asset missing")
+	}
+	cssURL := srv.LocalURL(cssAsset.URL)
+	cssResp := doReq(t, client, http.MethodGet, cssURL, map[string]string{"Accept-Encoding": "gzip, br"}, "")
+	if cssResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s = %d, want 200", cssURL, cssResp.StatusCode)
+	}
+	if got := cssResp.Header.Get("Cache-Control"); got != webviews.CacheImmutable {
+		t.Errorf("static Cache-Control = %q, want %q", got, webviews.CacheImmutable)
+	}
+	if got := cssResp.Header.Get("Content-Encoding"); got != "" {
+		t.Errorf("static loopback Content-Encoding = %q, want empty (raw uncompressed)", got)
+	}
+	if len(cssResp.Body) != len(cssAsset.Raw) {
+		t.Errorf("static body len = %d, want %d", len(cssResp.Body), len(cssAsset.Raw))
+	}
+	fontURL := srv.LocalURL("/static/" + cssAsset.Version + "/fonts/inter.woff2")
+	fontResp := doReq(t, client, http.MethodGet, fontURL, nil, "")
+	if fontResp.StatusCode != http.StatusOK || fontResp.Header.Get("Cache-Control") != webviews.CacheImmutable {
+		t.Errorf("font GET = %d cc=%q, want 200 immutable", fontResp.StatusCode, fontResp.Header.Get("Cache-Control"))
+	}
+
+	// 6. Artifact detail page relaxes ONLY frame-src to ArtifactOrigin, and iframe points to ArtifactOrigin+ArtifactBase.
+	artResp := doReq(t, client, http.MethodGet, srv.LocalURL("/artifacts/quarterly-report"), nil, "")
+	if artResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /artifacts/quarterly-report = %d, want 200", artResp.StatusCode)
+	}
+	artCSP := artResp.Header.Get("Content-Security-Policy")
+	wantFrameSrc := "frame-src " + srv.ArtifactOrigin() + ";"
+	if !strings.Contains(artCSP, wantFrameSrc) {
+		t.Errorf("artifact detail CSP = %q, want %q", artCSP, wantFrameSrc)
+	}
+	if !strings.Contains(artCSP, "frame-ancestors 'none'") {
+		t.Errorf("artifact detail CSP missing frame-ancestors 'none': %q", artCSP)
+	}
+	wantIframeSrc := srv.ArtifactOrigin() + srv.ArtifactBase() + "/a/quarterly-report/v/1/"
+	if !strings.Contains(artResp.Body, `src="`+wantIframeSrc+`"`) {
+		t.Errorf("artifact detail HTML missing iframe src %q", wantIframeSrc)
+	}
+	parsedFrame, parseErr := url.Parse(wantIframeSrc)
+	if parseErr != nil || !policy.OnArtifact(parsedFrame, srv.ArtifactOrigin(), srv.ArtifactBase()) {
+		t.Fatalf("iframe src %q failed policy.OnArtifact", wantIframeSrc)
+	}
+
+	// 7. ArtifactOrigin serves manifest-backed blobs with strict sandbox CSP (NO allow-same-origin).
+	aResp := doReq(t, client, http.MethodGet, wantIframeSrc, cookieHeaders, "")
+	if aResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s = %d, want 200", wantIframeSrc, aResp.StatusCode)
+	}
+	if !strings.Contains(aResp.Body, "Demo Artifact v1") {
+		t.Errorf("ArtifactOrigin index body unexpected: %q", aResp.Body)
+	}
+	if ct := aResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("ArtifactOrigin index Content-Type = %q", ct)
+	}
+	aCSP := aResp.Header.Get("Content-Security-Policy")
+	wantArtCSP := "sandbox allow-scripts allow-forms allow-popups allow-downloads; frame-ancestors " + srv.LocalOrigin()
+	if aCSP != wantArtCSP {
+		t.Errorf("ArtifactOrigin CSP = %q, want %q", aCSP, wantArtCSP)
+	}
+	if strings.Contains(aCSP, "allow-same-origin") {
+		t.Fatalf("ArtifactOrigin CSP MUST NEVER contain allow-same-origin: %q", aCSP)
+	}
+	if got := aResp.Header.Get("Cross-Origin-Resource-Policy"); got != "cross-origin" {
+		t.Errorf("ArtifactOrigin CORP = %q, want cross-origin", got)
+	}
+	if len(aResp.Header.Values("Set-Cookie")) != 0 {
+		t.Error("ArtifactOrigin emitted Set-Cookie")
+	}
+
+	// Subresource JS file served with manifest MIME type; unmanifested file returns 404.
+	jsResp := doReq(t, client, http.MethodGet, wantIframeSrc+"app.js", nil, "")
+	if jsResp.StatusCode != http.StatusOK || !strings.Contains(jsResp.Body, "sandbox-script-ran") {
+		t.Fatalf("ArtifactOrigin app.js = %d body=%q", jsResp.StatusCode, jsResp.Body)
+	}
+	if ct := jsResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/javascript") {
+		t.Errorf("ArtifactOrigin app.js Content-Type = %q", ct)
+	}
+	metaResp := doReq(t, client, http.MethodGet, wantIframeSrc+".meta.json", nil, "")
+	if metaResp.StatusCode != http.StatusNotFound {
+		t.Errorf("ArtifactOrigin .meta.json = %d, want 404", metaResp.StatusCode)
+	}
+
+	// Versioned path route /artifacts/<slug>/v/1 also works.
+	vResp := doReq(t, client, http.MethodGet, srv.LocalURL("/artifacts/quarterly-report/v/1"), nil, "")
+	if vResp.StatusCode != http.StatusOK {
+		t.Errorf("GET /artifacts/quarterly-report/v/1 = %d, want 200", vResp.StatusCode)
+	}
+}
+
+func TestSymlinkRefusalSourcesAndArtifacts(t *testing.T) {
+	home := t.TempDir()
+	outsideDir := t.TempDir()
+
+	// Outside knowledge dir with sentinel skill that must NEVER be loaded through a symlink.
+	const outsideSentinel = "OUTSIDE_SYMLINK_SECRET_SKILL_TEXT"
+	mustWriteFile(t, filepath.Join(outsideDir, "skills", "escaped", "SKILL.md"),
+		[]byte("---\nname: escaped\ndescription: "+outsideSentinel+"\n---\n\n"+outsideSentinel+"\n"), 0o600)
+
+	sourcesDir := filepath.Join(home, ".local", "share", "mixtape", "sources")
+	if err := os.MkdirAll(sourcesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(sourcesDir, "knowledge")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mirrored artifact whose blob file is replaced with a symlink to an outside secret file.
+	outsideBlob := filepath.Join(outsideDir, "secret.txt")
+	mustWriteFile(t, outsideBlob, []byte("OUTSIDE_BLOB_SECRET"), 0o600)
+
+	artRoot := filepath.Join(home, ".local", "share", "mixtape", "artifacts")
+	mirror, err := store.OpenArtifactMirror(artRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if rmErr := safefs.RemoveSealedAll(artRoot); rmErr != nil && !os.IsNotExist(rmErr) {
+			t.Errorf("cleanup mirror: %v", rmErr)
+		}
+	})
+	origBytes := []byte("OUTSIDE_BLOB_SECRET")
+	blobID := artifacts.BlobID(sha256.Sum256(origBytes))
+	if putErr := mirror.PutBlob(blobID, origBytes); putErr != nil {
+		t.Fatal(putErr)
+	}
+	slug := mustSiteSlug(t, "sym-test")
+	v1, _ := artifacts.NewVersionNo(1)
+	idxPath := mustFilePath(t, "index.html")
+	manifest := &artifacts.VersionManifest{
+		Site:    slug,
+		Version: v1,
+		At:      1700000100,
+		By:      artifacts.OwnerPublisher(),
+		Files: map[artifacts.FilePath]artifacts.FileEntry{
+			idxPath: {Path: idxPath, Blob: blobID, Size: uint64(len(origBytes)), MIME: "text/html"},
+		},
+	}
+	if _, appErr := mirror.Apply([]store.MirrorWant{{Slug: slug, Live: manifest, KeepLive: true}}); appErr != nil {
+		t.Fatal(appErr)
+	}
+
+	// Replace the blob inside .blobs/<2hex>/<64hex> with a symlink to outsideBlob.
+	blobPath := filepath.Join(artRoot, ".blobs", blobID.Hex()[:2], blobID.Hex())
+	if chErr := os.Chmod(blobPath, 0o600); chErr != nil {
+		t.Fatal(chErr)
+	}
+	if rmErr := os.Remove(blobPath); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	if symErr := os.Symlink(outsideBlob, blobPath); symErr != nil {
+		t.Fatal(symErr)
+	}
+
+	srv, err := New(Config{Home: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestServer(t, srv)
+
+	client := &http.Client{}
+	skillsResp := doReq(t, client, http.MethodGet, srv.LocalURL("/skills"), nil, "")
+	if strings.Contains(skillsResp.Body, outsideSentinel) {
+		t.Fatal("symlinked sources/knowledge was followed!")
+	}
+	homeResp := doReq(t, client, http.MethodGet, srv.LocalURL("/"), nil, "")
+	if !strings.Contains(homeResp.Body, "refused symlink") {
+		t.Error("expected Home page to record refused symlink problem")
+	}
+
+	// ArtifactOrigin must refuse symlinked blob with 404.
+	artURL := srv.ArtifactOrigin() + srv.ArtifactBase() + "/a/sym-test/v/1/"
+	resp := doReq(t, client, http.MethodGet, artURL, nil, "")
+	if resp.StatusCode != http.StatusNotFound || strings.Contains(resp.Body, "OUTSIDE_BLOB_SECRET") {
+		t.Fatalf("symlinked artifact blob returned status=%d body=%q, want 404", resp.StatusCode, resp.Body)
+	}
+}
+
+func TestLazyArtifactMirrorDoesNotCreateDirs(t *testing.T) {
+	home := t.TempDir()
+	srv, err := New(Config{Home: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestServer(t, srv)
+
+	client := &http.Client{}
+	for _, route := range []string{"/", "/skills", "/instructions", "/memory", "/hooks", "/mcp", "/subagents", "/artifacts", "/_desktop/this-machine"} {
+		resp := doReq(t, client, http.MethodGet, srv.LocalURL(route), nil, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("unpaired GET %s = %d, want 200", route, resp.StatusCode)
+		}
+	}
+	if _, statErr := os.Lstat(filepath.Join(home, ".local", "share", "mixtape", "artifacts")); !os.IsNotExist(statErr) {
+		t.Fatalf("read-only localui must never create artifacts directory on disk (stat err=%v)", statErr)
+	}
+}
+
+func TestSSEPushAndCleanShutdownNoLeak(t *testing.T) {
+	home := setupRichLocalHome(t)
+	beforeGoroutines := runtime.NumGoroutine()
+
+	srv, err := New(Config{
+		Home:          home,
+		WatchInterval: 40 * time.Millisecond,
+		InitialOnline: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	defer reqCancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, srv.LocalURL("/ui/events"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpClient := &http.Client{}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("open SSE: %v", err)
+	}
+	defer func() {
+		if cErr := resp.Body.Close(); cErr != nil {
+			t.Logf("close SSE body: %v", cErr)
+		}
+	}()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("SSE Content-Type = %q", ct)
+	}
+
+	lines := make(chan string, 32)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+	}()
+
+	waitEvent := func(wantData string) {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		var gotEvent string
+		for {
+			select {
+			case line, ok := <-lines:
+				if !ok {
+					t.Fatalf("SSE stream closed before %q", wantData)
+				}
+				if strings.HasPrefix(line, "event: ") {
+					gotEvent = strings.TrimPrefix(line, "event: ")
+				} else if strings.HasPrefix(line, "data: ") {
+					gotData := strings.TrimPrefix(line, "data: ")
+					if gotEvent == "state" && gotData == wantData {
+						return
+					}
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for SSE data %q", wantData)
+			}
+		}
+	}
+
+	// 1. Initial frame.
+	waitEvent(`{"gen": 1}`)
+
+	// 2. NotifySynced() bumps gen -> 2.
+	srv.NotifySynced()
+	waitEvent(`{"gen": 2}`)
+
+	// 3. SetHubOnline() bumps gen -> 3 and updates rendered status pill.
+	srv.SetHubOnline(true, "Serving locally · Hub reachable")
+	waitEvent(`{"gen": 3}`)
+	homeResp := doReq(t, httpClient, http.MethodGet, srv.LocalURL("/"), nil, "")
+	if !strings.Contains(homeResp.Body, "Local · Online") {
+		t.Error("expected Local · Online after SetHubOnline(true)")
+	}
+
+	// 4. Filesystem change to state.json triggers background stat watcher bump -> 4.
+	time.Sleep(60 * time.Millisecond)
+	mustWriteFile(t, filepath.Join(home, ".local", "state", "mixtape-client", "state.json"),
+		[]byte(`{"last_applied":43}`), 0o600)
+	waitEvent(`{"gen": 4}`)
+
+	// 5. Close() must cleanly unblock the active SSE stream without waiting for reqCancel.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- srv.Close()
+	}()
+	select {
+	case cErr := <-closeDone:
+		if cErr != nil {
+			t.Fatalf("Close returned error: %v", cErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close hung with active SSE subscriber")
+	}
+
+	select {
+	case <-readDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE reader did not unblock after Close()")
+	}
+
+	httpClient.CloseIdleConnections()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= beforeGoroutines+2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after > beforeGoroutines+4 {
+		t.Errorf("possible goroutine leak: before=%d after=%d", beforeGoroutines, after)
+	}
+}
+
+func TestWarmRenderLatency(t *testing.T) {
+	home := setupRichLocalHome(t)
+	srv, err := New(Config{Home: home, InitialOnline: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestServer(t, srv)
+
+	client := &http.Client{}
+	for _, route := range []string{"/", "/skills", "/mcp"} {
+		resp := doReq(t, client, http.MethodGet, srv.LocalURL(route), nil, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("warm-up %s = %d", route, resp.StatusCode)
+		}
+	}
+
+	const iters = 10
+	start := time.Now()
+	for range iters {
+		resp := doReq(t, client, http.MethodGet, srv.LocalURL("/skills"), nil, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("warm GET /skills = %d", resp.StatusCode)
+		}
+	}
+	avg := time.Since(start) / iters
+	t.Logf("warm /skills average render+HTTP latency: %v", avg)
+	if avg > 25*time.Millisecond {
+		t.Errorf("warm render latency too high: %v", avg)
+	}
+}
