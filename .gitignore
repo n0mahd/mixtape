@@ -1,4 +1,5 @@
 /target
+/desktop/target/
 /.playwright-mcp
 /site/.wrangler
 /docs/.wrangler
