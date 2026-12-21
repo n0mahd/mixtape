@@ -43,7 +43,7 @@
       {{if .Note}}<p class="marginalia">{{.Note}}</p>{{end}}
     </div>
     {{end}}
-    {{if .V.Actions}}
+    {{if and .V.Actions (or (not .Page.LocalMode) .Page.HubOrigin)}}
     <h2 class="aside-head">Change</h2>
     <ul class="instr-change">{{range .V.Actions}}<li><a class="link-cap" href="{{if $.Page.LocalMode}}{{hubURL $.Page.HubOrigin .Href}}{{else}}{{route $.Page.Base .Href}}{{end}}">{{.Label}}</a></li>{{end}}</ul>
     {{end}}

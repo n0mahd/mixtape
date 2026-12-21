@@ -6,9 +6,9 @@
 <div class="art-bar">
   <span class="row-flag">{{.Vis}}</span>
   {{if .Page.SignedIn}}<button class="button-ink button-sm" type="button" data-art-upload-toggle aria-expanded="false" aria-controls="art-upload-panel">Upload new version</button>{{end}}
-  {{if .OpenHref}}<a class="button-plain button-sm" href="{{route .Page.Base .OpenHref}}" target="_blank" rel="noopener noreferrer">Open</a>
-  <button class="button-plain button-sm" type="button" data-copy-href="{{route .Page.Base .OpenHref}}" hidden>Copy link</button>{{end}}
-  {{if .ExportHref}}<a class="button-plain button-sm" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin .ExportHref}}{{else}}{{route .Page.Base .ExportHref}}{{end}}" download>Export .zip</a>{{end}}
+  {{$openHref := safeArtifactHref .Page.LocalMode .Page.Base .OpenHref}}{{if $openHref}}<a class="button-plain button-sm" href="{{$openHref}}" target="_blank" rel="noopener noreferrer">Open</a>
+  <button class="button-plain button-sm" type="button" data-copy-href="{{$openHref}}" hidden>Copy link</button>{{end}}
+  {{if and .ExportHref (or (not .Page.LocalMode) .Page.HubOrigin)}}<a class="button-plain button-sm" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin .ExportHref}}{{else}}{{route .Page.Base .ExportHref}}{{end}}" download>Export .zip</a>{{end}}
   {{if and .Page.LocalMode .Page.HubOrigin}}<a class="button-plain button-sm" href="{{hubURL .Page.HubOrigin (printf "/artifacts/%s" .Slug)}}">Manage / Share / Comments on Hub</a>{{end}}
   {{if .Page.SignedIn}}<form method="post" action="/artifacts/{{.Slug}}/delete" class="art-inline" data-art-confirm="Move {{.Title}} to Recently deleted?"><input type="hidden" name="csrf" value="{{.Page.CSRF}}"><button class="button-plain button-sm" type="submit">Delete</button></form>{{end}}
 </div>
@@ -66,9 +66,13 @@
         <button type="button" data-art-width="desktop" aria-pressed="true">Desktop</button>
       </div>
     </div>
+    {{$frameSrc := safeArtifactFrameSrc .Page.LocalMode .FrameSrc}}{{if $frameSrc}}
     <div class="art-frame" data-art-frame data-width="desktop">
-      <iframe src="{{.FrameSrc}}" title="Preview of {{.Title}}, version {{.Shown}}" sandbox="allow-scripts allow-forms allow-downloads" referrerpolicy="{{if .Page.LocalMode}}no-referrer{{else}}same-origin{{end}}" loading="lazy"></iframe>
+      <iframe src="{{$frameSrc}}" title="Preview of {{.Title}}, version {{.Shown}}" sandbox="allow-scripts allow-forms allow-downloads" referrerpolicy="{{if .Page.LocalMode}}no-referrer{{else}}same-origin{{end}}" loading="lazy"></iframe>
     </div>
+    {{else}}
+    <p class="empty">Preview unavailable locally.</p>
+    {{end}}
   </section>
 {{else if eq .Tab "versions"}}
   <section class="section" id="versions">
@@ -88,8 +92,9 @@
     <div class="section-head"><h2>Files in v{{.Shown}}</h2><span class="count">{{len .Files}}</span></div>
     <ul class="rows art-files">
       {{range .Files}}
+      {{$fileHref := safeArtifactHref $.Page.LocalMode $.Page.Base .Href}}
       <li><div class="row static">
-        <span class="row-main"><span class="row-name mono wrap"><a href="{{route $.Page.Base .Href}}" target="_blank" rel="noopener noreferrer">{{.Path}}</a></span><span class="row-desc mono">{{.MIME}} · {{.Size}}</span></span>
+        <span class="row-main"><span class="row-name mono wrap">{{if $fileHref}}<a href="{{$fileHref}}" target="_blank" rel="noopener noreferrer">{{.Path}}</a>{{else}}{{.Path}}{{end}}</span><span class="row-desc mono">{{.MIME}} · {{.Size}}</span></span>
       </div></li>
       {{end}}
     </ul>
@@ -139,7 +144,7 @@
     {{if .PublicURLs}}
     <ul class="list-plain mono art-pad">{{range .PublicURLs}}<li><a href="{{.}}" target="_blank" rel="noopener noreferrer">{{.}}</a></li>{{end}}</ul>
     {{else if .Public}}
-    <p class="row-desc art-pad">Public, but no active domain serves it yet. <a class="link-cap" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin (printf "/artifacts/domains?target=%s" .Slug)}}{{else}}{{route .Page.Base (printf "/artifacts/domains?target=%s" .Slug)}}{{end}}">Set up a domain</a></p>
+    <p class="row-desc art-pad">Public, but no active domain serves it yet.{{if or (not .Page.LocalMode) .Page.HubOrigin}} <a class="link-cap" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin (printf "/artifacts/domains?target=%s" .Slug)}}{{else}}{{route .Page.Base (printf "/artifacts/domains?target=%s" .Slug)}}{{end}}">Set up a domain</a>{{end}}</p>
     {{end}}
   </section>
   <section class="section" id="links">
@@ -206,7 +211,7 @@
     </form>
     {{end}}
     {{end}}
-    <p class="art-pad"><a class="link-cap" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin (printf "/artifacts/domains?target=%s" .Slug)}}{{else}}{{route .Page.Base (printf "/artifacts/domains?target=%s" .Slug)}}{{end}}">{{if .Listener}}Manage domains →{{else}}Set up custom domains →{{end}}</a></p>
+    {{if or (not .Page.LocalMode) .Page.HubOrigin}}<p class="art-pad"><a class="link-cap" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin (printf "/artifacts/domains?target=%s" .Slug)}}{{else}}{{route .Page.Base (printf "/artifacts/domains?target=%s" .Slug)}}{{end}}">{{if .Listener}}Manage domains →{{else}}Set up custom domains →{{end}}</a></p>{{end}}
   </section>
 {{end}}
 </div>

@@ -79,13 +79,28 @@ func TestRouteAndHubURLValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("protocol-relative paths are always refused", func(t *testing.T) {
+	t.Run("protocol-relative, control-char, backslash, and non-http scheme paths are always refused", func(t *testing.T) {
 		badPaths := []string{
 			"//evil.example",
 			"//evil.example/skills",
 			"  //evil.example",
 			`/\evil.example`,
+			`\x01//evil.example`,
+			"\x01//evil.example",
+			`\\evil.example`,
+			`\/evil.example`,
+			"/\t/evil.example",
+			"/\n/evil.example",
+			"/\r/evil.example",
+			"/skills\x7f",
+			"javascript:alert(1)",
+			"data:text/html,x",
+			"vbscript:x",
+			"https://:8080",
+			"relative/path",
 		}
+		localPage := Page{Base: testHexBase, LocalMode: true, HubOrigin: testHubOrigin}
+		hubPage := Page{Base: "", LocalMode: false}
 		for _, p := range badPaths {
 			if got := Route("", p); got != "" {
 				t.Errorf("Route(\"\", %q) = %q, want empty", p, got)
@@ -95,6 +110,12 @@ func TestRouteAndHubURLValidation(t *testing.T) {
 			}
 			if got := HubURL(testHubOrigin, p); got != "" {
 				t.Errorf("HubURL(hub, %q) = %q, want empty", p, got)
+			}
+			if got := localPage.NavHref(p); got != "" {
+				t.Errorf("localPage.NavHref(%q) = %q, want empty", p, got)
+			}
+			if got := hubPage.NavHref(p); got != "" {
+				t.Errorf("hubPage.NavHref(%q) = %q, want empty", p, got)
 			}
 		}
 	})
@@ -106,11 +127,27 @@ func TestRouteAndHubURLValidation(t *testing.T) {
 		if got := HubURL(testHubOrigin, "/skills?live=1#outside"); got != testHubOrigin+"/skills?live=1#outside" {
 			t.Errorf("HubURL query/hash = %q", got)
 		}
-		if got := HubURL("", "/board"); got != "" {
-			t.Errorf("HubURL empty origin = %q, want empty", got)
+		badOrigins := []string{
+			"",
+			"javascript:alert(1)",
+			"data:text/html,x",
+			"vbscript:x",
+			"https://:8080",
+			"https://hub.example?",
+			"https://hub.example#",
+			"https://hub.example\n",
+			"https://hub.example\r",
+			"\x01https://hub.example",
+			"https://hub.example/path",
+			"https://user:pass@hub.example",
 		}
-		if got := HubURL("javascript:alert(1)", "/board"); got != "" {
-			t.Errorf("HubURL javascript scheme = %q, want empty", got)
+		for _, orig := range badOrigins {
+			if got := NormalizeHubOrigin(orig); got != "" {
+				t.Errorf("NormalizeHubOrigin(%q) = %q, want empty", orig, got)
+			}
+			if got := HubURL(orig, "/board"); got != "" {
+				t.Errorf("HubURL(%q, \"/board\") = %q, want empty", orig, got)
+			}
 		}
 		if got := HubURL(testHubOrigin, "relative/path"); got != "" {
 			t.Errorf("HubURL non-rooted path = %q, want empty", got)
@@ -638,7 +675,7 @@ func TestLocalReadOnlyBuildersRenderAllViews(t *testing.T) {
 				{Key: "os-1", Name: "local-helper", Shown: "~/.claude/skills/local-helper", Harnesses: []kernel.HarnessKind{kernel.HarnessClaudeCode}},
 			},
 			MCP: []store.OutsideServer{
-				{Key: "om-1", Kind: kernel.HarnessClaudeCode, Name: "custom-mcp", Shown: "~/.claude.json", Command: "node", Args: []string{"server.js"}},
+				{Key: "om-1", Kind: kernel.HarnessClaudeCode, Name: "custom-mcp", File: ".claude.json", Shown: "node server.js", Command: "node", Args: []string{"server.js"}},
 			},
 		},
 		Subagents: []store.StoredSubagent{
@@ -788,4 +825,585 @@ func TestLocalReadOnlyBuildersRenderAllViews(t *testing.T) {
 		`href="`+testHubOrigin+`/subagents/reviewer/edit"`,
 		`href="`+testHexBase+`/subagents"`,
 	)
+}
+
+func TestLocalModeArtifactFailClosedAndPathEscaping(t *testing.T) {
+	tmp := t.TempDir()
+	mirror, err := store.OpenArtifactMirror(filepath.Join(tmp, "artifacts"))
+	if err != nil {
+		t.Fatalf("open artifact mirror: %v", err)
+	}
+	t.Cleanup(func() {
+		if rmErr := safefs.RemoveSealedAll(mirror.Root()); rmErr != nil {
+			t.Errorf("cleanup mirror: %v", rmErr)
+		}
+	})
+
+	slug, err := artifacts.NewSiteSlug("escape-demo")
+	if err != nil {
+		t.Fatalf("new site slug: %v", err)
+	}
+	content := []byte("<h1>Hi</h1>")
+	blobID := artifacts.BlobID(sha256.Sum256(content))
+	if err = mirror.PutBlob(blobID, content); err != nil {
+		t.Fatalf("put blob: %v", err)
+	}
+	specialPath, err := artifacts.NewFilePath("dir/a#b?c%20.html")
+	if err != nil {
+		t.Fatalf("file path: %v", err)
+	}
+	ver1, ok := artifacts.NewVersionNo(1)
+	if !ok {
+		t.Fatal("NewVersionNo(1) failed")
+	}
+	manifest := &artifacts.VersionManifest{
+		Site:    slug,
+		Version: ver1,
+		By:      artifacts.OwnerPublisher(),
+		At:      1760000000,
+		Files: map[artifacts.FilePath]artifacts.FileEntry{
+			specialPath: {Path: specialPath, Blob: blobID, Size: uint64(len(content)), MIME: "text/html"},
+		},
+	}
+	if _, err = mirror.Apply([]store.MirrorWant{{Slug: slug, Live: manifest}}); err != nil {
+		t.Fatalf("mirror apply: %v", err)
+	}
+
+	eng := DefaultEngine()
+
+	// Empty or invalid ArtifactOrigin must fail closed: zero <iframe src="">, zero Page.Base on /a/...,
+	// plain text filename in files tab, and calm fallback message.
+	for _, badOrigin := range []string{"", "javascript:alert(1)", "https://:8080", "https://art.example?"} {
+		in := LocalInput{
+			Base:           testHexBase,
+			HubOrigin:      testHubOrigin,
+			ArtifactMirror: mirror,
+			ArtifactOrigin: badOrigin,
+		}
+		detail, found := BuildArtifactDetailView(in, slug, "preview", 0)
+		if !found {
+			t.Fatalf("BuildArtifactDetailView(%q) returned !found", badOrigin)
+		}
+		if detail.FrameSrc != "" || detail.OpenHref != "" {
+			t.Errorf("ArtifactOrigin=%q: FrameSrc=%q OpenHref=%q, want both empty", badOrigin, detail.FrameSrc, detail.OpenHref)
+		}
+		html, rErr := eng.RenderString("artifact.html", detail)
+		if rErr != nil {
+			t.Fatalf("render preview: %v", rErr)
+		}
+		if strings.Contains(html, "<iframe") || strings.Contains(html, `src=""`) {
+			t.Errorf("ArtifactOrigin=%q must render zero <iframe> tags", badOrigin)
+		}
+		if strings.Contains(html, testHexBase+"/a/") {
+			t.Errorf("ArtifactOrigin=%q must never prefix Page.Base onto /a/ URLs", badOrigin)
+		}
+		if !strings.Contains(html, "Preview unavailable locally.") {
+			t.Errorf("ArtifactOrigin=%q missing fallback notice", badOrigin)
+		}
+
+		filesView, found := BuildArtifactDetailView(in, slug, "files", 0)
+		if !found {
+			t.Fatalf("BuildArtifactDetailView(files, %q) returned !found", badOrigin)
+		}
+		filesHTML, rErr := eng.RenderString("artifact.html", filesView)
+		if rErr != nil {
+			t.Fatalf("render files: %v", rErr)
+		}
+		if strings.Contains(filesHTML, `href=""`) || strings.Contains(filesHTML, testHexBase+"/a/") {
+			t.Errorf("ArtifactOrigin=%q files tab must not emit empty href or Base-prefixed /a/ URL", badOrigin)
+		}
+		if !strings.Contains(filesHTML, "dir/a#b?c%20.html") {
+			t.Errorf("ArtifactOrigin=%q files tab must render plain path text", badOrigin)
+		}
+	}
+
+	// Even if a caller directly injects untrusted /a/... or javascript: URLs into ArtifactPage in LocalMode,
+	// artifact.html must refuse them and never prefix Page.Base.
+	injected := ArtifactPage{
+		Page:     Page{Title: "inject", Section: "/artifacts", Base: testHexBase, LocalMode: true, HubOrigin: testHubOrigin},
+		Title:    "inject",
+		Slug:     "inject",
+		OpenHref: "/a/inject/v/1/",
+		FrameSrc: "/a/inject/v/1/",
+		Tab:      "preview",
+		Shown:    1,
+		Files:    []ArtifactFileRow{{Href: "/a/inject/v/1/index.html", Path: "index.html"}},
+	}
+	injHTML, err := eng.RenderString("artifact.html", injected)
+	if err != nil {
+		t.Fatalf("render injected preview: %v", err)
+	}
+	if strings.Contains(injHTML, "<iframe") || strings.Contains(injHTML, testHexBase+"/a/") || strings.Contains(injHTML, `href="/a/`) {
+		t.Errorf("LocalMode artifact.html must reject same-origin /a/ URLs and never prefix Page.Base")
+	}
+	injected.Tab = "files"
+	injFilesHTML, err := eng.RenderString("artifact.html", injected)
+	if err != nil {
+		t.Fatalf("render injected files: %v", err)
+	}
+	if strings.Contains(injFilesHTML, testHexBase+"/a/") || strings.Contains(injFilesHTML, `href="/a/`) {
+		t.Errorf("LocalMode artifact.html files tab must reject same-origin /a/ URLs")
+	}
+
+	// Valid ArtifactOrigin must percent-escape #, ?, and % in file path segments.
+	validView, found := BuildArtifactDetailView(LocalInput{
+		Base:           testHexBase,
+		HubOrigin:      testHubOrigin,
+		ArtifactMirror: mirror,
+		ArtifactOrigin: testArtifactOrig,
+	}, slug, "files", 0)
+	if !found {
+		t.Fatal("BuildArtifactDetailView(valid) returned !found")
+	}
+	wantEscaped := testArtifactOrig + "/a/escape-demo/v/1/dir/a%23b%3Fc%2520.html"
+	if len(validView.Files) != 1 || validView.Files[0].Href != wantEscaped {
+		t.Fatalf("escaped file href = %+v, want %q", validView.Files, wantEscaped)
+	}
+	validHTML, err := eng.RenderString("artifact.html", validView)
+	if err != nil {
+		t.Fatalf("render valid files: %v", err)
+	}
+	if !strings.Contains(validHTML, `href="`+wantEscaped+`"`) {
+		t.Errorf("valid files HTML missing escaped href %q", wantEscaped)
+	}
+
+	// Hub mode remains unchanged: /a/... FrameSrc, OpenHref, and file links continue to render.
+	hubView := ArtifactPage{
+		Page:     Page{Title: "hub-art", Section: "/artifacts", LocalMode: false},
+		Title:    "hub-art",
+		Slug:     "hub-art",
+		OpenHref: "/a/hub-art/",
+		FrameSrc: "/a/hub-art/v/1/",
+		Tab:      "preview",
+		Shown:    1,
+	}
+	hubHTML, err := eng.RenderString("artifact.html", hubView)
+	if err != nil {
+		t.Fatalf("render hub artifact: %v", err)
+	}
+	if !strings.Contains(hubHTML, `<iframe src="/a/hub-art/v/1/"`) || !strings.Contains(hubHTML, `href="/a/hub-art/"`) {
+		t.Errorf("Hub mode artifact.html must preserve /a/ OpenHref and FrameSrc")
+	}
+}
+
+func TestBuildMCPViewOutsideRedactionAndSecretDedup(t *testing.T) {
+	keyA := "alpha_key"
+	keyB := "beta_key"
+	gwSlug, err := kernel.NewSlug("search")
+	if err != nil {
+		t.Fatalf("NewSlug(search): %v", err)
+	}
+	hubSlug, err := kernel.NewSlug("hub-srv")
+	if err != nil {
+		t.Fatalf("NewSlug(hub-srv): %v", err)
+	}
+
+	// GatewayServerSecretNames must sort and deduplicate.
+	dupRemote := catalog.GatewayServer{
+		Name: gwSlug,
+		Kind: catalog.GatewayRemote{
+			URL: "https://mcp.example/mcp",
+			Key: &keyB,
+			OAuth: &catalog.OAuthSpec{
+				TokenKey:        keyA,
+				ClientSecretKey: &keyB,
+			},
+		},
+	}
+	gotNames := GatewayServerSecretNames(dupRemote)
+	if len(gotNames) != 2 || gotNames[0] != keyA || gotNames[1] != keyB {
+		t.Fatalf("GatewayServerSecretNames(dupRemote) = %v, want [%s %s]", gotNames, keyA, keyB)
+	}
+
+	dupHub := catalog.GatewayServer{
+		Name: hubSlug,
+		Kind: catalog.GatewayHub{
+			Command: "node",
+			Env: map[string]catalog.EnvValue{
+				"TOKEN_1": catalog.EnvSecret{KeyName: keyA},
+				"TOKEN_2": catalog.EnvSecret{KeyName: keyA},
+			},
+		},
+	}
+	gotHubNames := GatewayServerSecretNames(dupHub)
+	if len(gotHubNames) != 1 || gotHubNames[0] != keyA {
+		t.Fatalf("GatewayServerSecretNames(dupHub) = %v, want [%s]", gotHubNames, keyA)
+	}
+
+	// BuildMCPView must redact KeyHeld outside MCP servers using om.Shown (never raw Command/Args/URL)
+	// and format om.File with ShortenHome + ~/ prefix for relative paths.
+	rawArgVal := "opaque-fixture-arg-value-99999"
+	in := LocalInput{
+		Base:      testHexBase,
+		HubOrigin: testHubOrigin,
+		HomeDir:   "/home/tester",
+		Catalog: &catalog.StoreCatalog{
+			MCPGateway: []catalog.GatewayServer{dupRemote, dupHub},
+		},
+		Outside: &store.Outside{
+			MCP: []store.OutsideServer{
+				{
+					Key:        "om-secret",
+					Kind:       kernel.HarnessClaudeCode,
+					Name:       "secret-mcp",
+					File:       ".claude.json",
+					Shown:      "npx mcp-server --token [redacted]",
+					Command:    "npx",
+					Args:       []string{"mcp-server", "--token", rawArgVal},
+					KeyHeld:    true,
+					SecretKeys: []string{"API_KEY", "API_KEY"},
+				},
+				{
+					Key:     "om-abs",
+					Kind:    kernel.HarnessCodex,
+					Name:    "abs-mcp",
+					File:    "/home/tester/.codex/config.toml",
+					Shown:   "https://mcp.example/mcp (header redacted)",
+					Remote:  true,
+					URL:     "https://mcp.example/mcp?api_key=" + rawArgVal,
+					KeyHeld: true,
+				},
+			},
+		},
+	}
+
+	view := BuildMCPView(in)
+	if len(view.V.Keys) != 2 {
+		t.Fatalf("expected 2 unique keys, got %+v", view.V.Keys)
+	}
+	// alpha_key used by hub-srv and search (each once, sorted).
+	if len(view.V.Keys[0].UsedBy) != 2 || view.V.Keys[0].UsedBy[0] != "hub-srv" || view.V.Keys[0].UsedBy[1] != "search" {
+		t.Errorf("alpha_key UsedBy = %v, want [hub-srv search]", view.V.Keys[0].UsedBy)
+	}
+
+	if len(view.V.Outside) != 2 {
+		t.Fatalf("expected 2 outside MCP rows, got %d", len(view.V.Outside))
+	}
+	row0 := view.V.Outside[0]
+	if row0.File != "~/.claude.json" {
+		t.Errorf("row0.File = %q, want ~/.claude.json", row0.File)
+	}
+	if row0.Shown != "npx mcp-server --token [redacted]" {
+		t.Errorf("row0.Shown = %q, want redacted om.Shown", row0.Shown)
+	}
+	if !row0.Keyed {
+		t.Errorf("row0.Keyed = false, want true")
+	}
+	if len(row0.EnvNames) != 1 || row0.EnvNames[0] != "API_KEY" {
+		t.Errorf("row0.EnvNames = %v, want [API_KEY]", row0.EnvNames)
+	}
+
+	row1 := view.V.Outside[1]
+	if row1.File != "~/.codex/config.toml" {
+		t.Errorf("row1.File = %q, want ~/.codex/config.toml", row1.File)
+	}
+	if row1.Shown != "https://mcp.example/mcp (header redacted)" {
+		t.Errorf("row1.Shown = %q, want redacted om.Shown", row1.Shown)
+	}
+
+	html, err := DefaultEngine().RenderString("mcp.html", view)
+	if err != nil {
+		t.Fatalf("render mcp.html: %v", err)
+	}
+	if strings.Contains(html, rawArgVal) {
+		t.Errorf("rendered mcp.html leaked raw arg value %q", rawArgVal)
+	}
+}
+
+func TestLocalModeEmptyHubOriginZeroEmptyHrefs(t *testing.T) {
+	tmp := t.TempDir()
+	skillDir := filepath.Join(tmp, "skills", "demo")
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "run.sh"), []byte("#!/bin/sh\n"), 0o600); err != nil {
+		t.Fatalf("write run.sh: %v", err)
+	}
+
+	mirror, err := store.OpenArtifactMirror(filepath.Join(tmp, "artifacts"))
+	if err != nil {
+		t.Fatalf("open mirror: %v", err)
+	}
+	t.Cleanup(func() {
+		if rmErr := safefs.RemoveSealedAll(mirror.Root()); rmErr != nil {
+			t.Errorf("cleanup mirror: %v", rmErr)
+		}
+	})
+
+	slug, err := artifacts.NewSiteSlug("no-hub-art")
+	if err != nil {
+		t.Fatalf("NewSiteSlug: %v", err)
+	}
+	blob := []byte("<p>hi</p>")
+	bid := artifacts.BlobID(sha256.Sum256(blob))
+	if err = mirror.PutBlob(bid, blob); err != nil {
+		t.Fatalf("PutBlob: %v", err)
+	}
+	fp, err := artifacts.NewFilePath("index.html")
+	if err != nil {
+		t.Fatalf("NewFilePath: %v", err)
+	}
+	v1, ok := artifacts.NewVersionNo(1)
+	if !ok {
+		t.Fatal("NewVersionNo(1) failed")
+	}
+	if _, err = mirror.Apply([]store.MirrorWant{{
+		Slug: slug,
+		Live: &artifacts.VersionManifest{
+			Site:    slug,
+			Version: v1,
+			By:      artifacts.OwnerPublisher(),
+			At:      1760000000,
+			Files:   map[artifacts.FilePath]artifacts.FileEntry{fp: {Path: fp, Blob: bid, Size: uint64(len(blob)), MIME: "text/html"}},
+		},
+	}}); err != nil {
+		t.Fatalf("mirror.Apply: %v", err)
+	}
+
+	mustSlug := func(s string) kernel.Slug {
+		t.Helper()
+		sl, slErr := kernel.NewSlug(s)
+		if slErr != nil {
+			t.Fatalf("NewSlug(%q): %v", s, slErr)
+		}
+		return sl
+	}
+	skillSlug := mustSlug("demo")
+	projSlug := mustSlug("proj-a")
+	hookSlug := mustSlug("guard")
+	mcpSlug := mustSlug("browser")
+	subSlug := mustSlug("helper")
+
+	in := LocalInput{
+		Base:           testHexBase,
+		HubOrigin:      "", // explicitly empty
+		HubName:        "local-only",
+		HomeDir:        tmp,
+		LocalOnline:    false,
+		BoardOn:        true,
+		CookiesOn:      true,
+		SubagentsOn:    true,
+		ArtifactsOn:    true,
+		ArtifactMirror: mirror,
+		ArtifactOrigin: "",
+		Projects:       []catalog.ProjectView{{Project: projSlug}},
+		Catalog: &catalog.StoreCatalog{
+			Skills: []catalog.Skill{{
+				Name:  skillSlug,
+				Home:  catalog.PrivateHome(),
+				Path:  filepath.Join(skillDir, "SKILL.md"),
+				Files: []string{"run.sh"},
+				Body:  kernel.NewUntrusted(kernel.Markdown("# Demo")),
+			}},
+			Instructions: []catalog.InstructionFile{
+				{Scope: kernel.GlobalScope(), FileName: "AGENTS.md", Body: kernel.NewUntrusted(kernel.Markdown("Global"))},
+				{Scope: kernel.ProjectScope(projSlug), FileName: "AGENTS.md", Body: kernel.NewUntrusted(kernel.Markdown("Project"))},
+			},
+			Memory: []catalog.MemoryPage{{
+				Name: "note-a",
+				File: "note-a.md",
+				Kind: catalog.MemoryKindReference{},
+				Body: kernel.NewUntrusted(kernel.Markdown("Hello")),
+			}},
+			Hooks: []catalog.HookDef{{
+				Name:  hookSlug,
+				Scope: kernel.GlobalScope(),
+				Manifest: catalog.HookManifest{
+					Event:   catalog.HookPreToolUse,
+					Run:     "check.sh",
+					Enabled: true,
+				},
+			}},
+			MCPServers: []catalog.LocalServer{{Name: mcpSlug, Command: "npx"}},
+		},
+		Outside: &store.Outside{
+			Instructions: []store.OutsideInstruction{{Kind: kernel.HarnessClaudeCode, Shown: "~/.claude/CLAUDE.md"}},
+		},
+		Subagents: []store.StoredSubagent{{Name: "helper", Body: "Help"}},
+	}
+
+	// BuildLocalNav must omit Hub-only rail entries when HubOrigin == "".
+	nav := BuildLocalNav(in, "/", "global")
+	for _, item := range nav {
+		if IsHubOnlyRoute(item.Href) {
+			t.Errorf("BuildLocalNav with empty HubOrigin must omit Hub-only route %q", item.Href)
+		}
+	}
+
+	// BuildInstructionsView page.Totals must reflect active filtered scope count (Nit 3).
+	insGlobal := BuildInstructionsView(in, "global")
+	if insGlobal.Page.Totals != "1 file" {
+		t.Errorf("BuildInstructionsView(global) Totals = %q, want \"1 file\"", insGlobal.Page.Totals)
+	}
+	insAll := BuildInstructionsView(in, "all")
+	if insAll.Page.Totals != "2 files" {
+		t.Errorf("BuildInstructionsView(all) Totals = %q, want \"2 files\"", insAll.Page.Totals)
+	}
+
+	eng := DefaultEngine()
+	assertNoEmptyHref := func(label, tmpl string, data any) string {
+		t.Helper()
+		html, rErr := eng.RenderString(tmpl, data)
+		if rErr != nil {
+			t.Fatalf("render %s (%s): %v", label, tmpl, rErr)
+		}
+		if strings.Contains(html, `href=""`) {
+			t.Errorf("%s (%s) rendered an empty href=\"\" attribute", label, tmpl)
+		}
+		return html
+	}
+
+	// Overview (also with BoardNeeds populated to exercise guard).
+	ov := BuildOverviewView(in)
+	ov.BoardNeeds = &BoardOverviewBanner{Count: 1}
+	assertNoEmptyHref("overview", "overview.html", ov)
+
+	// Skills (also with Tidy and DrawerMachines populated).
+	skList := BuildSkillsView(in, SkillsQuery{Scope: "global"})
+	skList.Outside.Tidy = "2 duplicates"
+	if len(skList.V.Sections) > 0 && len(skList.V.Sections[0].Rows) > 0 {
+		skList.V.Sections[0].Rows[0].DrawerMachines = &SkillDrawerMachines{Headline: "1 machine", ManageHref: "/machines"}
+	}
+	assertNoEmptyHref("skills", "skills.html", skList)
+
+	skDetail, _ := BuildSkillDetailView(in, catalog.PrivateHome(), skillSlug, "global")
+	assertNoEmptyHref("skill", "skill.html", skDetail)
+
+	skFile, _ := BuildSkillFileView(in, catalog.PrivateHome(), skillSlug, "run.sh")
+	assertNoEmptyHref("skill_file", "skill_file.html", skFile)
+
+	// Instructions (with section Actions + Own populated) and Instruction detail (with Actions).
+	if len(insGlobal.V.Sections) > 0 {
+		insGlobal.V.Sections[0].Actions = []ActionLink{{Label: "Add", Href: "/instructions/new"}}
+	}
+	assertNoEmptyHref("instructions", "instructions.html", insGlobal)
+
+	insDetail, _ := BuildInstructionDetailView(in, "global", "AGENTS.md")
+	insDetail.V.Actions = []ActionLink{{Label: "Edit", Href: "/instructions/global/AGENTS.md/edit"}}
+	assertNoEmptyHref("instruction", "instruction.html", insDetail)
+
+	// Memory + Memory detail.
+	assertNoEmptyHref("memory", "memory.html", BuildMemoryView(in, MemoryQuery{Scope: "global"}))
+	memDetail, _ := BuildMemoryPageView(in, "note-a")
+	assertNoEmptyHref("memory_page", "memory_page.html", memDetail)
+
+	// Hooks (with RemoteOutsideHooks ShortenedOrRedacted to cover outside_hooks.html:112).
+	hooksView := BuildHooksView(in, "global", "")
+	hooksView.Page.RemoteOutsideHooks = []RemoteOutsideHookRow{{
+		Name:                "ext-hook",
+		Command:             "echo [redacted]",
+		Machine:             "laptop",
+		Harness:             "Claude Code",
+		Event:               "PreToolUse",
+		ShortenedOrRedacted: true,
+	}}
+	assertNoEmptyHref("hooks", "hooks.html", hooksView)
+
+	// MCP (with SuggestMachineScope populated): must not emit /mcp/activity or /signin.
+	mcpView := BuildMCPView(in)
+	if len(mcpView.V.Servers) > 0 {
+		mcpView.V.Servers[0].SuggestMachineScope = true
+	}
+	mcpHTML := assertNoEmptyHref("mcp", "mcp.html", mcpView)
+	if strings.Contains(mcpHTML, "/mcp/activity") {
+		t.Errorf("LocalMode mcp.html with empty HubOrigin must not emit /mcp/activity")
+	}
+	if strings.Contains(mcpHTML, "/signin") {
+		t.Errorf("LocalMode mcp.html with empty HubOrigin must not emit /signin")
+	}
+
+	// Artifacts list: must not emit /artifacts/domains.
+	artListHTML := assertNoEmptyHref("artifacts", "artifacts.html", BuildArtifactsView(in))
+	if strings.Contains(artListHTML, "/artifacts/domains") {
+		t.Errorf("LocalMode artifacts.html with empty HubOrigin must not emit /artifacts/domains")
+	}
+
+	// Artifact detail across preview, versions, files, and sharing tabs.
+	for _, tab := range []string{"preview", "versions", "files"} {
+		artDetail, _ := BuildArtifactDetailView(in, slug, tab, 0)
+		artHTML := assertNoEmptyHref("artifact-"+tab, "artifact.html", artDetail)
+		if strings.Contains(artHTML, "Export .zip") {
+			t.Errorf("LocalMode artifact.html (%s) with empty HubOrigin must omit Export .zip", tab)
+		}
+	}
+	sharingArt, _ := BuildArtifactDetailView(in, slug, "preview", 0)
+	sharingArt.Tab = "sharing"
+	sharingArt.Public = true
+	assertNoEmptyHref("artifact-sharing", "artifact.html", sharingArt)
+
+	// Subagents + Subagent detail.
+	assertNoEmptyHref("subagents", "subagents.html", BuildSubagentsView(in))
+	subDetail, _ := BuildSubagentDetailView(in, subSlug)
+	assertNoEmptyHref("subagent", "subagent.html", subDetail)
+
+	// Desktop This machine (both InDesktopApp true and false).
+	tmPage := BuildLocalPage(in, "/_desktop/this-machine", "This machine", "global", false)
+	assertNoEmptyHref("desktop-this-machine-true", "desktop_this_machine.html", DesktopThisMachinePage{Page: tmPage, InDesktopApp: true})
+	assertNoEmptyHref("desktop-this-machine-false", "desktop_this_machine.html", DesktopThisMachinePage{Page: tmPage, InDesktopApp: false})
+
+	// Not found page must prefix Back to Home with Base.
+	nfPage := BuildLocalPage(in, "/missing", "Not found", "global", false)
+	nfHTML := assertNoEmptyHref("not_found", "not_found.html", NotFoundPage{Page: nfPage})
+	if !strings.Contains(nfHTML, `href="`+testHexBase+`/"`) {
+		t.Errorf("LocalMode not_found.html must prefix Back to Home link with Base")
+	}
+}
+
+func TestBuildSkillFileViewGuardsEmptyPathAndSymlinks(t *testing.T) {
+	tmp := t.TempDir()
+	skillDir := filepath.Join(tmp, "skills", "safe-skill")
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	outsideFile := filepath.Join(tmp, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(skillDir, "escape.txt")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	slug, err := kernel.NewSlug("safe-skill")
+	if err != nil {
+		t.Fatalf("NewSlug(safe-skill): %v", err)
+	}
+
+	// Empty Path must return a calm notice without trying to read cwd.
+	emptyIn := LocalInput{
+		Base: testHexBase,
+		Catalog: &catalog.StoreCatalog{
+			Skills: []catalog.Skill{{
+				Name:  slug,
+				Home:  catalog.PrivateHome(),
+				Path:  "",
+				Files: []string{"escape.txt"},
+			}},
+		},
+	}
+	vEmpty, ok := BuildSkillFileView(emptyIn, catalog.PrivateHome(), slug, "escape.txt")
+	if !ok {
+		t.Fatal("BuildSkillFileView(empty path) returned !ok")
+	}
+	if vEmpty.Notice == "" || vEmpty.Text != "" {
+		t.Errorf("empty Path should show notice and empty text, got notice=%q text=%q", vEmpty.Notice, vEmpty.Text)
+	}
+
+	// Symlink inside skill folder must be refused by safefs.OpenRoot + ReadFileCapped.
+	symIn := LocalInput{
+		Base: testHexBase,
+		Catalog: &catalog.StoreCatalog{
+			Skills: []catalog.Skill{{
+				Name:  slug,
+				Home:  catalog.PrivateHome(),
+				Path:  filepath.Join(skillDir, "SKILL.md"),
+				Files: []string{"escape.txt"},
+			}},
+		},
+	}
+	vSym, ok := BuildSkillFileView(symIn, catalog.PrivateHome(), slug, "escape.txt")
+	if !ok {
+		t.Fatal("BuildSkillFileView(symlink) returned !ok")
+	}
+	if strings.Contains(vSym.Text, "top-secret") || vSym.Notice == "" {
+		t.Errorf("symlink file must be refused, got notice=%q text=%q", vSym.Notice, vSym.Text)
+	}
 }

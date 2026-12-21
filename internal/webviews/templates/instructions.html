@@ -102,7 +102,7 @@
       {{end}}
     </ul>
     {{end}}
-    {{if .Actions}}
+    {{if and .Actions (or (not $.Page.LocalMode) $.Page.HubOrigin)}}
     <p class="instr-actions">{{range .Actions}}<a class="link-cap" href="{{if $.Page.LocalMode}}{{hubURL $.Page.HubOrigin .Href}}{{else}}{{route $.Page.Base .Href}}{{end}}">{{.Label}}</a>{{end}}</p>
     {{end}}
   </section>
@@ -129,6 +129,7 @@
     <ul class="rows">
       {{range .V.Own}}
       <li>
+        {{if or (not $.Page.LocalMode) $.Page.HubOrigin}}
         <a class="row" href="{{if $.Page.LocalMode}}{{hubURL $.Page.HubOrigin "/instructions?live=1#outside"}}{{else}}{{route $.Page.Base .Href}}{{end}}" title="{{.Shown}}">
           <span class="row-main">
             <span class="row-name">{{.Agent}}</span>
@@ -138,6 +139,15 @@
           <span class="instr-go link-cap">{{if $.Page.SignedIn}}Use Global instead{{else if $.Page.LocalMode}}Manage on Hub{{else}}Sign in to import{{end}}</span>
           <span class="chev right" aria-hidden="true"></span>
         </a>
+        {{else}}
+        <div class="row static" title="{{.Shown}}">
+          <span class="row-main">
+            <span class="row-name">{{.Agent}}</span>
+          </span>
+          <span class="row-flag">{{.Note}}</span>
+          <span class="marks"><span class="mark" role="img" aria-label="{{.Agent}}" title="{{.Agent}}">{{.Icon}}</span></span>
+        </div>
+        {{end}}
       </li>
       {{end}}
       {{range .V.RemoteOwn}}

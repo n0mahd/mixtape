@@ -59,7 +59,7 @@
         <a class="foot-link" href="{{hubURL .Page.HubOrigin "/settings"}}" title="Settings and passkeys" aria-label="Settings"><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span class="label">Settings</span></a>
         {{end}}
         {{if .Page.LiveHref}}
-        <a class="foot-link" href="{{.Page.LiveHref}}" title="View live on Hub" aria-label="View live on Hub"><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg><span class="label">View live on Hub</span></a>
+        <a class="foot-link" data-live-href href="{{.Page.LiveHref}}" title="View live on Hub" aria-label="View live on Hub"><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg><span class="label">View live on Hub</span></a>
         {{end}}
         {{else}}
         {{with .Page.Sync}}

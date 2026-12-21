@@ -810,3 +810,140 @@ test("data-base prefixed LocalMode PJAX swaps <main>, preserves BASE in pushStat
     await owner.unroute("**/*", localRouteHandler);
   }
 });
+
+test("LocalMode PJAX syncs View live on Hub link across navigations, absence, and invalid schemes", async ({ owner }) => {
+  const BASE = "/fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+  const HUB = "https://hub.example.test";
+
+  await owner.goto("/skills");
+  const assets = await owner.evaluate(() => ({
+    css: document.querySelector('link[rel="stylesheet"][href*="mixtape.css"]')?.getAttribute("href") || "",
+    js: document.querySelector('script[src*="mixtape.js"]')?.getAttribute("src") || "",
+  }));
+
+  const makeLocalPage = (section, title, liveHref) => `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>${title} · Mixtape</title>
+<link rel="stylesheet" href="${BASE}${assets.css}">
+<script src="${BASE}${assets.js}"></script>
+</head>
+<body data-base="${BASE}" data-ui-gen="9">
+<div class="frame">
+  <header class="mobile-bar">
+    <button type="button" class="rail-toggle" aria-label="Open navigation" aria-expanded="false" aria-controls="nav-rail"></button>
+    <a class="brand" href="${BASE}/">MIXTAPE</a>
+  </header>
+  <nav id="nav-rail" class="rail" aria-label="Mixtape sections">
+    <div class="rail-inner">
+      <div class="rail-head"><a class="brand" href="${BASE}/">MIXTAPE</a></div>
+      <ul class="nav">
+        <li><a href="${BASE}/skills"${section === "/skills" ? ' class="active" aria-current="page"' : ""}>Skills</a></li>
+        <li><a href="${BASE}/memory"${section === "/memory" ? ' class="active" aria-current="page"' : ""}>Memory</a></li>
+        <li><a href="${BASE}/hooks"${section === "/hooks" ? ' class="active" aria-current="page"' : ""}>Hooks</a></li>
+        <li><a href="${BASE}/mcp"${section === "/mcp" ? ' class="active" aria-current="page"' : ""}>MCP</a></li>
+      </ul>
+      <div class="rail-foot">
+        <span class="live-pill" data-sync="synced"><span class="led live"></span><span class="label">Local · Online</span></span>
+        ${liveHref ? `<a class="foot-link" data-live-href href="${liveHref}" title="View live on Hub" aria-label="View live on Hub"><span class="label">View live on Hub</span></a>` : ""}
+        <div class="theme-switch" role="group" aria-label="Appearance"></div>
+      </div>
+    </div>
+  </nav>
+  <main id="main"><div class="page-inner"><h1>${title}</h1></div></main>
+</div>
+</body>
+</html>`;
+
+  const routeHandler = async (route) => {
+    const u = new URL(route.request().url());
+    if (!u.pathname.startsWith(BASE)) {
+      await route.continue();
+      return;
+    }
+    const stripped = u.pathname.slice(BASE.length) || "/";
+    if (stripped.startsWith("/static/")) {
+      const resp = await route.fetch({ url: u.origin + stripped });
+      await route.fulfill({ response: resp });
+      return;
+    }
+    if (stripped === "/ui/events") {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        headers: { "Cache-Control": "no-store" },
+        body: 'event: state\ndata: {"gen":9}\n\n',
+      });
+      return;
+    }
+    if (stripped === "/skills") {
+      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/skills", "Skills", `${HUB}/skills?live=1`) });
+      return;
+    }
+    if (stripped === "/memory") {
+      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/memory", "Memory", `${HUB}/memory?live=1`) });
+      return;
+    }
+    if (stripped === "/hooks") {
+      // Simulate page without View live on Hub (e.g. HubOrigin absent).
+      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/hooks", "Hooks", "") });
+      return;
+    }
+    if (stripped === "/mcp") {
+      // Simulate invalid non-http(s) scheme that must be rejected and never rendered.
+      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/mcp", "MCP", "javascript:alert(1)") });
+      return;
+    }
+    await route.fulfill({ status: 404, contentType: "text/plain", body: "not found" });
+  };
+
+  await owner.route("**/*", routeHandler);
+  try {
+    await owner.goto(`${BASE}/skills`);
+    await expect(owner.locator("#main h1")).toHaveText("Skills");
+    await owner.evaluate(() => { window.__liveSyncAlive = "yes"; });
+
+    const liveLink = owner.locator("#nav-rail .rail-foot a[data-live-href]");
+    await expect(liveLink).toHaveCount(1);
+    await expect(liveLink).toHaveAttribute("href", `${HUB}/skills?live=1`);
+
+    // PJAX to /memory: View live on Hub updates href without reload.
+    await clickRailLink(owner, `${BASE}/memory`);
+    await expect(owner).toHaveURL(new RegExp(`${BASE}/memory$`));
+    await expect(owner.locator("#main h1")).toHaveText("Memory");
+    await expect(liveLink).toHaveCount(1);
+    await expect(liveLink).toHaveAttribute("href", `${HUB}/memory?live=1`);
+    expect(await owner.evaluate(() => window.__liveSyncAlive)).toBe("yes");
+
+    // PJAX to /hooks (no data-live-href): link is removed cleanly.
+    await clickRailLink(owner, `${BASE}/hooks`);
+    await expect(owner).toHaveURL(new RegExp(`${BASE}/hooks$`));
+    await expect(owner.locator("#main h1")).toHaveText("Hooks");
+    await expect(liveLink).toHaveCount(0);
+    expect(await owner.evaluate(() => window.__liveSyncAlive)).toBe("yes");
+
+    // PJAX back to /skills: link is reinserted before .theme-switch with updated href.
+    await clickRailLink(owner, `${BASE}/skills`);
+    await expect(owner).toHaveURL(new RegExp(`${BASE}/skills$`));
+    await expect(owner.locator("#main h1")).toHaveText("Skills");
+    await expect(liveLink).toHaveCount(1);
+    await expect(liveLink).toHaveAttribute("href", `${HUB}/skills?live=1`);
+    const beforeTheme = await owner.evaluate(() => {
+      const live = document.querySelector("#nav-rail .rail-foot a[data-live-href]");
+      const theme = document.querySelector("#nav-rail .rail-foot .theme-switch");
+      return !!(live && theme && (live.compareDocumentPosition(theme) & Node.DOCUMENT_POSITION_FOLLOWING));
+    });
+    expect(beforeTheme).toBe(true);
+    expect(await owner.evaluate(() => window.__liveSyncAlive)).toBe("yes");
+
+    // PJAX to /mcp (javascript: live href): rejected and removed cleanly.
+    await clickRailLink(owner, `${BASE}/mcp`);
+    await expect(owner).toHaveURL(new RegExp(`${BASE}/mcp$`));
+    await expect(owner.locator("#main h1")).toHaveText("MCP");
+    await expect(liveLink).toHaveCount(0);
+    expect(await owner.evaluate(() => window.__liveSyncAlive)).toBe("yes");
+  } finally {
+    await owner.unroute("**/*", routeHandler);
+  }
+});

@@ -185,7 +185,8 @@ func GatewayServerSecretNames(gs catalog.GatewayServer) []string {
 			}
 		}
 	}
-	return out
+	sort.Strings(out)
+	return slices.Compact(out)
 }
 
 func localCatalog(in LocalInput) *catalog.StoreCatalog {
@@ -263,8 +264,9 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 		}
 		return href + "?scope=" + url.QueryEscape(scope)
 	}
+	hasHub := NormalizeHubOrigin(in.HubOrigin) != ""
 	var items []NavItem
-	if in.BoardOn {
+	if hasHub && in.BoardOn {
 		items = append(items, NavItem{
 			Stripe: Stripe("/board"),
 			Icon:   SectionIcon("Board"),
@@ -289,7 +291,7 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 			Active: section == "/subagents",
 		})
 	}
-	if in.CookiesOn {
+	if hasHub && in.CookiesOn {
 		items = append(items, NavItem{
 			Stripe: Stripe("/cookies"),
 			Icon:   SectionIcon("Cookies"),
@@ -298,14 +300,16 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 			Active: section == "/cookies",
 		})
 	}
-	items = append(items, NavItem{
-		Stripe: "",
-		Icon:   SectionIcon("Machines"),
-		Label:  "Machines",
-		Href:   "/machines",
-		Active: section == "/machines",
-		Sep:    true,
-	})
+	if hasHub {
+		items = append(items, NavItem{
+			Stripe: "",
+			Icon:   SectionIcon("Machines"),
+			Label:  "Machines",
+			Href:   "/machines",
+			Active: section == "/machines",
+			Sep:    true,
+		})
+	}
 	if in.ArtifactsOn || in.ArtifactMirror != nil {
 		items = append(items, NavItem{
 			Stripe: "",
@@ -313,6 +317,7 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 			Label:  "Artifacts",
 			Href:   "/artifacts",
 			Active: section == "/artifacts",
+			Sep:    !hasHub,
 		})
 	}
 	return items
@@ -975,19 +980,32 @@ func BuildSkillFileView(in LocalInput, home catalog.SkillHome, name kernel.Slug,
 		page.LiveHref = HubURL(page.HubOrigin, skillHref+"/files/"+rel)
 	}
 
-	folder := filepath.Dir(found.Path)
-	fullPath := filepath.Join(folder, filepath.FromSlash(rel))
 	var htmlOut template.HTML
-	var textOut, notice string
-	data, err := safefs.ReadBoundedRegular(fullPath, localMaxSkillFileBytes)
-	if err != nil {
+	var textOut, notice, shown string
+	if found.Path == "" {
 		notice = "This file can't be read locally."
-	} else if !utf8.Valid(data) {
-		notice = "Binary file (not shown as text)."
-	} else if strings.HasSuffix(strings.ToLower(rel), ".md") {
-		htmlOut = RenderMarkdownWithBase(string(data), nil, page.Base)
 	} else {
-		textOut = string(data)
+		folder := filepath.Dir(found.Path)
+		fullPath := filepath.Join(folder, filepath.FromSlash(rel))
+		shown = ShortenHome(in.HomeDir, fullPath)
+		root, openErr := safefs.OpenRoot(folder)
+		if openErr != nil {
+			notice = "This file can't be read locally."
+		} else {
+			data, err := root.ReadFileCapped(rel, localMaxSkillFileBytes)
+			if closeErr := root.Close(); closeErr != nil && err == nil {
+				err = closeErr
+			}
+			if err != nil {
+				notice = "This file can't be read locally."
+			} else if !utf8.Valid(data) {
+				notice = "Binary file (not shown as text)."
+			} else if strings.HasSuffix(strings.ToLower(rel), ".md") {
+				htmlOut = RenderMarkdownWithBase(string(data), nil, page.Base)
+			} else {
+				textOut = string(data)
+			}
+		}
 	}
 
 	return SkillFilePage{
@@ -998,7 +1016,7 @@ func BuildSkillFileView(in LocalInput, home catalog.SkillHome, name kernel.Slug,
 		Notice:    notice,
 		Skill:     found.Name.String(),
 		SkillHref: skillHref,
-		Shown:     ShortenHome(in.HomeDir, fullPath),
+		Shown:     shown,
 	}, true
 }
 
@@ -1185,7 +1203,11 @@ func BuildInstructionsView(in LocalInput, scope string) InstructionsPage {
 		})
 	}
 
-	page.Totals = Plural(len(cat.Instructions), "file", "files")
+	shownCount := 0
+	for _, sec := range sections {
+		shownCount += len(sec.Rows)
+	}
+	page.Totals = Plural(shownCount, "file", "files")
 	return InstructionsPage{
 		Page: page,
 		V: InstructionsList{
@@ -1640,6 +1662,7 @@ func BuildMCPView(in LocalInput) MCPPage {
 	keys := make([]MCPKeyRow, 0, len(keyNames))
 	for _, n := range keyNames {
 		sort.Strings(keyUsedBy[n])
+		keyUsedBy[n] = slices.Compact(keyUsedBy[n])
 		keys = append(keys, MCPKeyRow{Name: n, Set: true, UsedBy: keyUsedBy[n]})
 	}
 
@@ -1713,7 +1736,6 @@ func BuildMCPView(in LocalInput) MCPPage {
 			isOAuth = k.OAuth != nil
 		}
 		secNames := GatewayServerSecretNames(gs)
-		sort.Strings(secNames)
 		secRefs := make([]MCPKeyRef, 0, len(secNames))
 		for _, sn := range secNames {
 			secRefs = append(secRefs, MCPKeyRef{Name: sn, Set: true})
@@ -1768,12 +1790,9 @@ func BuildMCPView(in LocalInput) MCPPage {
 		if om.Kept {
 			continue
 		}
-		shown := om.URL
-		if !om.Remote {
-			shown = om.Command
-			if len(om.Args) > 0 {
-				shown += " " + strings.Join(om.Args, " ")
-			}
+		shortFile := ShortenHome(in.HomeDir, om.File)
+		if shortFile != "" && shortFile != "~" && !strings.HasPrefix(shortFile, "~/") && !filepath.IsAbs(shortFile) {
+			shortFile = "~/" + shortFile
 		}
 		envNames := slices.Clone(om.SecretKeys)
 		if len(envNames) == 0 && len(om.Env) > 0 {
@@ -1782,13 +1801,14 @@ func BuildMCPView(in LocalInput) MCPPage {
 			}
 		}
 		sort.Strings(envNames)
+		envNames = slices.Compact(envNames)
 		outsideRows = append(outsideRows, MCPOutsideRow{
 			Name:          om.Name,
 			Agent:         FormAgentInfo{ID: om.Kind.ID(), Name: om.Kind.DisplayName(), Icon: Icon(om.Kind)},
 			Machine:       localHubDisplay(in),
-			File:          om.Shown,
+			File:          shortFile,
 			Transport:     om.Transport.Label(),
-			Shown:         shown,
+			Shown:         om.Shown,
 			IsRemote:      om.Remote,
 			AlsoInMixtape: inMixtapeNames[om.Name],
 			Keyed:         om.KeyHeld,
@@ -1961,14 +1981,19 @@ func BuildArtifactsView(in LocalInput) ArtifactsPage {
 
 func artifactPreviewURL(artifactOrigin string, slug artifacts.SiteSlug, ver artifacts.VersionNo, filePath string) string {
 	origin := NormalizeHubOrigin(artifactOrigin)
-	rel := fmt.Sprintf("/a/%s/v/%d/", slug.String(), ver.Get())
+	if origin == "" {
+		return ""
+	}
+	rel := fmt.Sprintf("/a/%s/v/%d/", url.PathEscape(slug.String()), ver.Get())
 	if filePath != "" {
-		rel += filePath
+		parts := strings.Split(filePath, "/")
+		escaped := make([]string, len(parts))
+		for i, seg := range parts {
+			escaped[i] = url.PathEscape(seg)
+		}
+		rel += strings.Join(escaped, "/")
 	}
-	if origin != "" {
-		return origin + rel
-	}
-	return rel
+	return origin + rel
 }
 
 // BuildArtifactDetailView projects one mirrored artifact into ArtifactPage.

@@ -15,7 +15,7 @@
       {{end}}
     </span>
   </div>
-  <a class="button-ink button-small" href="{{$.Page.NavHref "/board"}}">Open board</a>
+  {{if or (not $.Page.LocalMode) $.Page.HubOrigin}}<a class="button-ink button-small" href="{{$.Page.NavHref "/board"}}">Open board</a>{{end}}
 </section>
 {{end}}
 

@@ -433,8 +433,10 @@ func templateFuncs() template.FuncMap {
 			}
 			return u
 		},
-		"route":  Route,
-		"hubURL": HubURL,
+		"route":                Route,
+		"hubURL":               HubURL,
+		"safeArtifactHref":     SafeArtifactHref,
+		"safeArtifactFrameSrc": SafeArtifactFrameSrc,
 		"skillFilesWithBase": func(base string, f SkillFilesView) SkillFilesView {
 			if f.Base == "" && base != "" {
 				f.Base = NormalizeBase(base)

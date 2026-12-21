@@ -1,5 +1,25 @@
 // Mixtape page behaviour. Loaded from /static so the CSP needs no inline script.
 (function () {
+  var BASE_RE = /^\/[0-9a-f]{64}$/;
+
+  function readBase(doc) {
+    var d = doc || document;
+    var body = d && d.body;
+    if (!body) return "";
+    var raw = body.getAttribute("data-base") || "";
+    return BASE_RE.test(raw) ? raw : "";
+  }
+
+  function stripBase(rawPath, base) {
+    var b = base === undefined ? readBase() : base;
+    if (!b) return rawPath;
+    if (typeof rawPath !== "string") return null;
+    if (rawPath === b) return "/";
+    if (rawPath.indexOf(b + "/") === 0) return rawPath.slice(b.length);
+    return null;
+  }
+
+(function () {
   var root = document.documentElement;
   var THEME_KEY = "mixtape.theme";
 
@@ -960,8 +980,7 @@
   var isDesktopApp = /\bMixtapeDesktop\//.test(navigator.userAgent);
   if (!isDesktopApp && "serviceWorker" in navigator && window.isSecureContext && document.querySelector('link[rel="manifest"]')) {
     window.addEventListener("load", function () {
-      var rawBase = document.body ? (document.body.getAttribute("data-base") || "") : "";
-      if (/^\/[0-9a-f]{64}$/.test(rawBase)) return;
+      if (readBase()) return;
       navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function () { /* not installable here */ });
     });
   }
@@ -1336,14 +1355,11 @@
   function init() {
     var body = document.body;
     if (!body) return;
-    var rawBase = body.getAttribute("data-base") || "";
-    var BASE = /^\/[0-9a-f]{64}$/.test(rawBase) ? rawBase : "";
+    var BASE = readBase();
     var eventsURL = BASE + "/ui/events";
     function stripBasePath(p) {
-      if (!BASE) return p || "/";
-      if (p === BASE) return "/";
-      if (p && p.indexOf(BASE + "/") === 0) return p.slice(BASE.length);
-      return p || "/";
+      var stripped = stripBase(p || "/", BASE);
+      return stripped === null ? (p || "/") : stripped;
     }
     var hasUIGen = body.hasAttribute("data-ui-gen");
     var hasCSRF = !!document.querySelector('meta[name="mixtape-csrf"]');
@@ -3068,24 +3084,6 @@
     };
   }
 
-  var BASE_RE = /^\/[0-9a-f]{64}$/;
-
-  function readBase() {
-    var body = document.body;
-    if (!body) return "";
-    var raw = body.getAttribute("data-base") || "";
-    return BASE_RE.test(raw) ? raw : "";
-  }
-
-  function stripBase(rawPath) {
-    var base = readBase();
-    if (!base) return rawPath;
-    if (typeof rawPath !== "string") return null;
-    if (rawPath === base) return "/";
-    if (rawPath.indexOf(base + "/") === 0) return rawPath.slice(base.length);
-    return null;
-  }
-
   function isEligiblePath(rawPath) {
     var stripped = stripBase(rawPath);
     if (stripped === null) return false;
@@ -3215,8 +3213,7 @@
   function isCompatibleDocument(freshDoc) {
     if (!freshDoc || !freshDoc.getElementById("main") || !freshDoc.getElementById("nav-rail")) return false;
     var curBase = readBase();
-    var freshBaseRaw = freshDoc.body ? (freshDoc.body.getAttribute("data-base") || "") : "";
-    var freshBase = BASE_RE.test(freshBaseRaw) ? freshBaseRaw : "";
+    var freshBase = readBase(freshDoc);
     if (curBase !== freshBase) return false;
     // Signed-in state must match so passkey.js / optimistic.js and rail controls stay in sync.
     var curSignedIn = !!document.querySelector('meta[name="mixtape-csrf"]');
@@ -3573,6 +3570,41 @@
       var match = freshFootByHref[a.getAttribute("href")];
       if (match) syncActiveAttrs(a, match);
     });
+
+    // LocalMode "View live on Hub" link: sync href (http:/https: only) and insert/remove cleanly.
+    var curFoot = document.querySelector("#nav-rail .rail-foot");
+    var curLive = curFoot ? curFoot.querySelector("a[data-live-href]") : null;
+    var freshLive = freshDoc.querySelector("#nav-rail .rail-foot a[data-live-href]");
+    var safeLiveHref = "";
+    if (freshLive) {
+      var rawLiveHref = (freshLive.getAttribute("href") || "").trim();
+      var hasCtrl = false;
+      for (var ci = 0; ci < rawLiveHref.length; ci++) {
+        var code = rawLiveHref.charCodeAt(ci);
+        if (code < 0x20 || code === 0x7f) { hasCtrl = true; break; }
+      }
+      if (rawLiveHref && !hasCtrl) {
+        try {
+          var liveURL = new URL(rawLiveHref);
+          if ((liveURL.protocol === "http:" || liveURL.protocol === "https:") && liveURL.hostname) {
+            safeLiveHref = rawLiveHref;
+          }
+        } catch (_) {}
+      }
+    }
+    if (safeLiveHref) {
+      if (curLive) {
+        curLive.setAttribute("href", safeLiveHref);
+      } else if (curFoot) {
+        var importedLive = document.importNode(freshLive, true);
+        importedLive.setAttribute("href", safeLiveHref);
+        var themeSwitch = curFoot.querySelector(".theme-switch");
+        if (themeSwitch) curFoot.insertBefore(importedLive, themeSwitch);
+        else curFoot.appendChild(importedLive);
+      }
+    } else if (curLive) {
+      curLive.remove();
+    }
   }
 
   function scrollForURL(urlStr) {
@@ -3925,4 +3957,5 @@
   window.addEventListener("pageshow", function (event) {
     if (event.persisted) clearCache();
   });
+})();
 })();

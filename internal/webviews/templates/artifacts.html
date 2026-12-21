@@ -51,7 +51,7 @@
   </section>
   {{end}}
   <section class="section" id="list">
-    <div class="section-head"><h2>Artifacts</h2><span class="count">{{len .Rows}}</span>{{if and .Page.LocalMode .Page.HubOrigin}}<a class="link-cap art-head-link" href="{{hubURL .Page.HubOrigin "/artifacts?live=1"}}">Manage on Hub</a>{{else}}<a class="link-cap art-head-link" href="{{route .Page.Base "/artifacts/domains"}}">Domains{{if gt .DomainsCount 0}} ({{.DomainsCount}}){{end}}</a>{{end}}</div>
+    <div class="section-head"><h2>Artifacts</h2><span class="count">{{len .Rows}}</span>{{if .Page.LocalMode}}{{if .Page.HubOrigin}}<a class="link-cap art-head-link" href="{{hubURL .Page.HubOrigin "/artifacts?live=1"}}">Manage on Hub</a>{{end}}{{else}}<a class="link-cap art-head-link" href="{{route .Page.Base "/artifacts/domains"}}">Domains{{if gt .DomainsCount 0}} ({{.DomainsCount}}){{end}}</a>{{end}}</div>
     <nav class="art-filters" aria-label="Filter">{{range .Filters}}<a href="{{route $.Page.Base .Href}}"{{if .Active}} class="active" aria-current="page"{{end}}>{{.Label}}</a>{{end}}</nav>
     {{if not .Rows}}
     <p class="empty">{{.EmptyLine}}</p>

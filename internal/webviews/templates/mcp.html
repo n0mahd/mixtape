@@ -7,9 +7,11 @@
     <button type="button" class="button-plain button-small filter-clear" data-filter-clear="mcp-filter" hidden>Clear</button>
   </div>
   {{end}}
-  {{if and .Page.LocalMode .Page.HubOrigin}}
+  {{if .Page.LocalMode}}
+  {{if .Page.HubOrigin}}
   <a class="button-plain button-small" href="{{hubURL .Page.HubOrigin "/mcp?live=1"}}">Manage on Hub</a>
   <a class="button-plain button-small" href="{{hubURL .Page.HubOrigin "/mcp/activity"}}">Activity log</a>
+  {{end}}
   {{else}}
   <a class="button-plain button-small" href="{{route .Page.Base "/mcp/activity"}}">Activity log</a>
   {{end}}
@@ -155,8 +157,8 @@ tools = ["search"]</pre>
             {{else}}
             <p class="drawer-note muted">No machine has reported yet.</p>
             {{end}}
-            {{if .SuggestMachineScope}}
-            <p class="drawer-note">Only installed on some machines? {{if $.Page.SignedIn}}<a class="link-cap" href="/mcp/{{.Name}}/edit#machines">Limit to specific machines</a>{{else if and $.Page.LocalMode $.Page.HubOrigin}}<a class="link-cap" href="{{hubURL $.Page.HubOrigin (printf "/mcp/%s/edit#machines" .Name)}}">Limit to specific machines on Hub</a>{{else}}<a class="link-cap" href="/signin?next=/mcp/{{.Name}}/edit">Sign in to limit to specific machines</a>{{end}}</p>
+            {{if and .SuggestMachineScope (or (not $.Page.LocalMode) $.Page.HubOrigin)}}
+            <p class="drawer-note">Only installed on some machines? {{if $.Page.SignedIn}}<a class="link-cap" href="/mcp/{{.Name}}/edit#machines">Limit to specific machines</a>{{else if $.Page.LocalMode}}<a class="link-cap" href="{{hubURL $.Page.HubOrigin (printf "/mcp/%s/edit#machines" .Name)}}">Limit to specific machines on Hub</a>{{else}}<a class="link-cap" href="/signin?next=/mcp/{{.Name}}/edit">Sign in to limit to specific machines</a>{{end}}</p>
             {{end}}
             {{if $.Page.SignedIn}}
             <div class="drawer-foot">

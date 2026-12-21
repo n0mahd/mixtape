@@ -209,11 +209,47 @@ func NormalizeBase(base string) string {
 	return ""
 }
 
+func hasASCIIControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isProtocolRelative(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	return strings.HasPrefix(trimmed, "//") ||
+		strings.HasPrefix(trimmed, `/\`) ||
+		strings.HasPrefix(trimmed, `\/`) ||
+		strings.HasPrefix(trimmed, `\\`)
+}
+
+// isSafeHTTPURL reports whether raw is a well-formed http:// or https:// URL
+// with a non-empty hostname and no ASCII control bytes or surrounding whitespace.
+func isSafeHTTPURL(raw string) bool {
+	if raw == "" || hasASCIIControl(raw) || strings.TrimSpace(raw) != raw {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return u.Hostname() != ""
+}
+
 // NormalizeHubOrigin validates and trims a Hub origin (`http://...` or `https://...`
-// with non-empty host and no path/query/fragment/userinfo). Returns "" if invalid.
+// with non-empty host and no path/query/fragment/userinfo/control bytes). Returns "" if invalid.
 func NormalizeHubOrigin(origin string) string {
+	if hasASCIIControl(origin) {
+		return ""
+	}
 	trimmed := strings.TrimRight(strings.TrimSpace(origin), "/")
-	if trimmed == "" {
+	if trimmed == "" || strings.ContainsAny(trimmed, "?#") {
 		return ""
 	}
 	u, err := url.Parse(trimmed)
@@ -223,42 +259,49 @@ func NormalizeHubOrigin(origin string) string {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return ""
 	}
-	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+	if u.Host == "" || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 		return ""
 	}
 	return u.Scheme + "://" + u.Host
 }
 
-func isProtocolRelative(path string) bool {
-	trimmed := strings.TrimSpace(path)
-	return strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, `/\`)
-}
-
 // Route prefixes a root-relative path with base when base is a valid `/<64-lowercase-hex>`.
-// When base is "", returns path verbatim. Always refuses protocol-relative paths (`//...`).
+// Allows only root-relative paths starting with `/` (not protocol-relative or backslash-leading),
+// fragment-only `#...`, or valid `http://`/`https://` URLs with a non-empty hostname.
+// Rejects ASCII control bytes and all other schemes/forms, returning "".
 func Route(base, path string) string {
-	if isProtocolRelative(path) {
+	if path == "" || hasASCIIControl(path) || isProtocolRelative(path) {
 		return ""
 	}
-	safeBase := NormalizeBase(base)
-	if safeBase == "" {
+	if strings.HasPrefix(path, "#") {
 		return path
 	}
-	if !strings.HasPrefix(path, "/") {
+	if strings.HasPrefix(path, "/") {
+		safeBase := NormalizeBase(base)
+		if safeBase == "" {
+			return path
+		}
+		if path == safeBase ||
+			strings.HasPrefix(path, safeBase+"/") ||
+			strings.HasPrefix(path, safeBase+"?") ||
+			strings.HasPrefix(path, safeBase+"#") {
+			return path
+		}
+		return safeBase + path
+	}
+	if isSafeHTTPURL(path) {
 		return path
 	}
-	if path == safeBase ||
-		strings.HasPrefix(path, safeBase+"/") ||
-		strings.HasPrefix(path, safeBase+"?") ||
-		strings.HasPrefix(path, safeBase+"#") {
-		return path
-	}
-	return safeBase + path
+	return ""
 }
 
 // HubURL resolves a root-relative path against hubOrigin (`hubOrigin + path`).
-// Returns "" if hubOrigin is invalid/empty or path does not start with `/` or is protocol-relative (`//...`).
+// Returns "" if hubOrigin is invalid/empty, contains ASCII control bytes, or path does not
+// start with `/` or is protocol-relative/backslash-leading.
 func HubURL(hubOrigin, path string) string {
+	if hasASCIIControl(hubOrigin) || hasASCIIControl(path) {
+		return ""
+	}
 	if isProtocolRelative(path) || !strings.HasPrefix(path, "/") {
 		return ""
 	}
@@ -269,10 +312,38 @@ func HubURL(hubOrigin, path string) string {
 	return origin + path
 }
 
+// SafeArtifactHref validates an artifact open/file link.
+// In LocalMode, it NEVER prefixes Page.Base and only allows valid http:// or https:// URLs.
+// In Hub mode, it resolves via Route(base, href).
+func SafeArtifactHref(localMode bool, base, href string) string {
+	if localMode {
+		if isSafeHTTPURL(href) {
+			return href
+		}
+		return ""
+	}
+	return Route(base, href)
+}
+
+// SafeArtifactFrameSrc validates an artifact preview iframe src.
+// Allows valid http:// or https:// URLs in any mode, and `/a/...` paths in Hub mode only.
+func SafeArtifactFrameSrc(localMode bool, src string) string {
+	if src == "" || hasASCIIControl(src) || isProtocolRelative(src) || strings.TrimSpace(src) != src {
+		return ""
+	}
+	if isSafeHTTPURL(src) {
+		return src
+	}
+	if !localMode && strings.HasPrefix(src, "/a/") {
+		return src
+	}
+	return ""
+}
+
 // IsHubOnlyRoute reports whether a root-relative href belongs to a Hub-only rail section
 // (`/board`, `/machines`, `/cookies`, `/settings`).
 func IsHubOnlyRoute(href string) bool {
-	if isProtocolRelative(href) || !strings.HasPrefix(href, "/") {
+	if hasASCIIControl(href) || isProtocolRelative(href) || !strings.HasPrefix(href, "/") {
 		return false
 	}
 	path := href
@@ -301,7 +372,7 @@ func (p Page) StaticBase() string {
 // paired with a non-empty Base and HubOrigin), Hub-only routes point to HubOrigin,
 // while local-first routes are prefixed with Base via Route.
 func (p Page) NavHref(href string) string {
-	if isProtocolRelative(href) {
+	if hasASCIIControl(href) || isProtocolRelative(href) {
 		return ""
 	}
 	if IsHubOnlyRoute(href) && (p.LocalMode || (p.SafeBase() != "" && p.HubOrigin != "")) {

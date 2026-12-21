@@ -29,7 +29,7 @@
       </dl>
       {{end}}
       {{with .R.DrawerMachines}}
-      <p class="drawer-machines"><span>{{.Headline}}</span>{{if .Detail}} · <span>{{.Detail}}</span>{{end}}{{if .ManageHref}} · <a class="link-cap" href="{{if $.Page.LocalMode}}{{hubURL $.Page.HubOrigin .ManageHref}}{{else}}{{route $.Page.Base .ManageHref}}{{end}}">Manage machines</a>{{end}}</p>
+      <p class="drawer-machines"><span>{{.Headline}}</span>{{if .Detail}} · <span>{{.Detail}}</span>{{end}}{{if and .ManageHref (or (not $.Page.LocalMode) $.Page.HubOrigin)}} · <a class="link-cap" href="{{if $.Page.LocalMode}}{{hubURL $.Page.HubOrigin .ManageHref}}{{else}}{{route $.Page.Base .ManageHref}}{{end}}">Manage machines</a>{{end}}</p>
       {{end}}
       <div class="drawer-foot"{{if .PlaceRow}} id="foot-{{.PlaceRow.DOM}}"{{end}}>
         <span class="mono muted">{{if .R.Path}}{{breakable .R.Path}}{{if eq .R.Files 1}} · 1 more file{{else if gt .R.Files 1}} · {{.R.Files}} more files{{end}}{{end}}{{if .R.AlsoGlobal}} · also global{{end}}{{if and .PlaceRow .PlaceRow.Badge}} · used in {{lower .PlaceRow.Badge}}{{end}}</span>

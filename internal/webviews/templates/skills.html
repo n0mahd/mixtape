@@ -113,7 +113,7 @@
     </div>
   </section>
   {{end}}
-  {{if .Outside.Tidy}}<p class="marginalia tidy-offer"><a class="link-cap" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin "/skills/tidy"}}{{else}}{{route .Page.Base "/skills/tidy"}}{{end}}">Tidy up</a>: {{.Outside.Tidy}}</p>{{end}}
+  {{if .Outside.Tidy}}<p class="marginalia tidy-offer">{{if or (not .Page.LocalMode) .Page.HubOrigin}}<a class="link-cap" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin "/skills/tidy"}}{{else}}{{route .Page.Base "/skills/tidy"}}{{end}}">Tidy up</a>: {{end}}{{.Outside.Tidy}}</p>{{end}}
   {{range .V.Sections}}
   {{$sec := .}}
   <section class="section" id="{{.ID}}" data-fold="skills-{{.ID}}">

@@ -49,7 +49,7 @@
         <span class="row-desc">Reviews recent sessions in the background to tidy memory, instructions, and skills.</span>
         {{end}}
       </span>
-      <a class="button-plain button-small" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin "/settings#dreaming"}}{{else}}{{route .Page.Base "/settings#dreaming"}}{{end}}">{{if .Dream.Enabled}}Manage in Settings →{{else}}Configure in Settings →{{end}}</a>
+      {{if or (not .Page.LocalMode) .Page.HubOrigin}}<a class="button-plain button-small" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin "/settings#dreaming"}}{{else}}{{route .Page.Base "/settings#dreaming"}}{{end}}">{{if .Dream.Enabled}}Manage in Settings →{{else}}Configure in Settings →{{end}}</a>{{end}}
     </div>
   </section>
   {{end}}
