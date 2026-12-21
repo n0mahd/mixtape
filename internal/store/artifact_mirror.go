@@ -74,6 +74,33 @@ func OpenArtifactMirror(root string) (*ArtifactMirror, error) {
 	return m, nil
 }
 
+// OpenArtifactMirrorReadOnly opens an existing ArtifactMirror at root without
+// creating directories or cleaning up staging directories. It verifies that
+// root and root/.blobs exist as real non-symlink directories with no symlink
+// components along root.
+func OpenArtifactMirrorReadOnly(root string) (*ArtifactMirror, error) {
+	cleanRoot := filepath.Clean(root)
+	if err := safefs.CheckNoSymlinksAlong(cleanRoot); err != nil {
+		return nil, err
+	}
+	fi, err := os.Lstat(cleanRoot)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return nil, errors.New("artifact mirror root is not a real directory")
+	}
+	blobsDir := filepath.Join(cleanRoot, mirrorBlobsDir)
+	bfi, err := os.Lstat(blobsDir)
+	if err != nil {
+		return nil, err
+	}
+	if bfi.Mode()&os.ModeSymlink != 0 || !bfi.IsDir() {
+		return nil, errors.New("artifact mirror .blobs is not a real directory")
+	}
+	return &ArtifactMirror{root: cleanRoot}, nil
+}
+
 // Root returns the mirror's root directory path.
 func (m *ArtifactMirror) Root() string {
 	return m.root
