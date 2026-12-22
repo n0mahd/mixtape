@@ -31,6 +31,8 @@ type AgentRow struct {
 	Provider      string
 	ProviderID    string
 	ModeLabel     string
+	IsTwoWay      bool
+	ConflictCount int
 	Route         string
 	Machine       string
 	Paused        bool
@@ -240,66 +242,112 @@ type AgentMigrationTargetOpt struct {
 	Selected bool
 }
 
+// AgentConflictRow is one open three-way conflict rendered on /agents/{slug}.
+type AgentConflictRow struct {
+	RelPath       string
+	Reason        string
+	BaseShort     string
+	LocalShort    string
+	RemoteShort   string
+	LocalDeleted  bool
+	RemoteDeleted bool
+}
+
+// AgentPushPreviewItemView is one planned outgoing file in the non-JS Push Preview panel.
+type AgentPushPreviewItemView struct {
+	RelPath   string
+	KindLabel string
+	SizeLabel string
+	SHA256    string
+	ShortSHA  string
+	Risk      Risk
+}
+
+// AgentPushPreviewView holds a PlanHash-bound push preview for non-JS progressive enhancement.
+type AgentPushPreviewView struct {
+	PlanHash      string
+	PlanShortHash string
+	Transport     string
+	CanExecute    bool
+	Reason        string
+	Items         []AgentPushPreviewItemView
+	SecretBlocks  []string
+	HasConflicts  bool
+	Warnings      []string
+}
+
 // AgentDetailView is the view model body for agent_detail.html.
 type AgentDetailView struct {
-	Slug                string
-	DisplayName         string
-	Provider            string
-	ProviderID          string
-	ModeLabel           string
-	Paused              bool
-	MigratedTo          string
-	Machine             string
-	Endpoint            string
-	SecretKey           string
-	ExternalID          string
-	Model               string
-	ProviderName        string
-	AllowTailnet        bool
-	PollIntervalSecs    uint32
-	Sync                AgentSyncBadge
-	LastSyncText        string
-	ErrorText           string
-	ConflictCount       int
-	ActiveTab           string
-	Tabs                []AgentDetailTab
-	InventoryText       string
-	SublineText         string
-	IdentityDocs        []AgentFilePreview
-	MemoryItems         []AgentMemoryEntry
-	SkillItems          []AgentSkillEntry
-	SkillsDoc           *AgentFilePreview
-	RoutineItems        []AgentRoutineEntry
-	MCPDoc              *AgentFilePreview
-	Files               []AgentFileRow
-	Selected            *AgentFilePreview
-	FileCount           int
-	MemoryCount         int
-	SkillCount          int
-	ChannelCount        int
-	RoutineCount        int
-	MCPCount            int
-	FlagCount           int
-	CLISyncSnippet      string
-	RemoveAction        string
-	InstructionsHref    string
-	MemoryHref          string
-	RoutinesHref        string
-	MigrateHref         string
-	BundleHref          string
-	MigrateAction       string
-	MigratePreviewHref  string
-	MigrateUndoAction   string
-	OpenMigrate         bool
-	DefaultMigrateDest  string
-	MigrationTargets    []AgentMigrationTargetOpt
-	UndoSHA             string
-	UndoShortSHA        string
-	MigrationBanner     string
-	MigrationTargetHref string
-	MigrationTargetName string
-	Icon                template.HTML
-	RoutineIcon         template.HTML
+	Slug                  string
+	DisplayName           string
+	Provider              string
+	ProviderID            string
+	Mode                  string
+	ModeLabel             string
+	IsTwoWay              bool
+	CanTwoWay             bool
+	CanPushNow            bool
+	NeedsLocalAllowPush   bool
+	AllowPushSnippet      string
+	Paused                bool
+	MigratedTo            string
+	Machine               string
+	Endpoint              string
+	SecretKey             string
+	ExternalID            string
+	Model                 string
+	ProviderName          string
+	AllowTailnet          bool
+	PollIntervalSecs      uint32
+	Sync                  AgentSyncBadge
+	LastSyncText          string
+	ErrorText             string
+	ConflictCount         int
+	Conflicts             []AgentConflictRow
+	PushPreview           *AgentPushPreviewView
+	ActiveTab             string
+	Tabs                  []AgentDetailTab
+	InventoryText         string
+	SublineText           string
+	IdentityDocs          []AgentFilePreview
+	MemoryItems           []AgentMemoryEntry
+	SkillItems            []AgentSkillEntry
+	SkillsDoc             *AgentFilePreview
+	RoutineItems          []AgentRoutineEntry
+	MCPDoc                *AgentFilePreview
+	Files                 []AgentFileRow
+	Selected              *AgentFilePreview
+	FileCount             int
+	MemoryCount           int
+	SkillCount            int
+	ChannelCount          int
+	RoutineCount          int
+	MCPCount              int
+	FlagCount             int
+	CLISyncSnippet        string
+	RemoveAction          string
+	ModeAction            string
+	ConflictResolveAction string
+	PushPreviewAction     string
+	PushAction            string
+	InstructionsHref      string
+	MemoryHref            string
+	RoutinesHref          string
+	MigrateHref           string
+	BundleHref            string
+	MigrateAction         string
+	MigratePreviewHref    string
+	MigrateUndoAction     string
+	OpenMigrate           bool
+	DefaultMigrateDest    string
+	MigrationTargets      []AgentMigrationTargetOpt
+	UndoSHA               string
+	UndoShortSHA          string
+	MigrationBanner       string
+	MigrationTargetHref   string
+	MigrationTargetName   string
+	Icon                  template.HTML
+	RoutineIcon           template.HTML
 }
 
 // AgentDetailPage is the full-page view model for agent_detail.html.
@@ -1221,6 +1269,76 @@ func AgentSyncBadgeOf(st *coreagents.SyncState, fileCount int, relTimeFn func(ui
 		Label:  "Pending",
 		Detail: "Waiting for first sync",
 	}, "Not synced yet", ""
+}
+
+// AgentModeLabel returns the calm status pill text for mode.
+func AgentModeLabel(mode coreagents.SyncMode) string {
+	if mode == coreagents.SyncModeTwoWay {
+		return "Two-way sync"
+	}
+	return "Backup (read-only)"
+}
+
+// AgentCanTwoWay reports whether cfg supports opt-in two-way sync.
+// Local-only OpenBot workspaces stay strictly backup-only because Mixtape
+// never modifies openbot.db.
+func AgentCanTwoWay(cfg coreagents.WorkspaceConfig) bool {
+	return cfg.Provider != coreagents.ProviderOpenBot || strings.TrimSpace(cfg.Endpoint) != ""
+}
+
+// AgentNeedsLocalAllowPush reports whether a workspace uses the paired-machine
+// local push worker (GrokBot or Muse without a direct remote endpoint), which
+// requires explicit `allow_push = true` in that machine's `client.toml`.
+func AgentNeedsLocalAllowPush(cfg coreagents.WorkspaceConfig) bool {
+	return strings.TrimSpace(cfg.Endpoint) == "" &&
+		(cfg.Provider == coreagents.ProviderGrokBot || cfg.Provider == coreagents.ProviderMuse)
+}
+
+// AgentAllowPushCLISnippet builds the collapsible `client.toml` opt-in snippet
+// for paired-machine local GrokBot or Muse two-way push.
+func AgentAllowPushCLISnippet(slug string, provider coreagents.ProviderKind) string {
+	if slug == "" {
+		slug = "my-agent"
+	}
+	dataDir := "~/.grok"
+	if provider == coreagents.ProviderMuse {
+		dataDir = "~/.config/muse"
+	}
+	if !provider.Valid() {
+		provider = coreagents.ProviderGrokBot
+	}
+	return fmt.Sprintf("# In ~/.config/mixtape/client.toml on the paired machine:\n[[agents]]\nslug = %q\nprovider = %q\ndata_dir = %q\nallow_push = true", slug, provider.ID(), dataDir)
+}
+
+// BuildAgentConflictRows projects persisted three-way conflicts into safe UI rows.
+func BuildAgentConflictRows(conflicts []coreagents.Conflict) []AgentConflictRow {
+	if len(conflicts) == 0 {
+		return nil
+	}
+	short := func(s string) string {
+		s = strings.TrimSpace(s)
+		if len(s) > 10 {
+			return s[:10]
+		}
+		return s
+	}
+	out := make([]AgentConflictRow, 0, len(conflicts))
+	for _, c := range conflicts {
+		reason := SanitizeAgentError(c.Reason)
+		if reason == "" {
+			reason = "Both Mixtape and the remote agent changed this file."
+		}
+		out = append(out, AgentConflictRow{
+			RelPath:       c.RelPath,
+			Reason:        reason,
+			BaseShort:     short(c.BaseSHA256),
+			LocalShort:    short(c.LocalSHA256),
+			RemoteShort:   short(c.RemoteSHA256),
+			LocalDeleted:  strings.TrimSpace(c.LocalSHA256) == "",
+			RemoteDeleted: strings.TrimSpace(c.RemoteSHA256) == "",
+		})
+	}
+	return out
 }
 
 // AgentCLISyncSnippet builds a copy-friendly Advanced / CLI configuration snippet.

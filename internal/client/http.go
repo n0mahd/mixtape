@@ -1034,13 +1034,34 @@ func (c *HubHTTPClient) FetchPendingAgentPushes(ctx context.Context, hub string,
 	return env.Pushes, nil
 }
 
+// AgentPushAckEntry reports one successfully applied file back to POST /api/agents/push-ack.
+type AgentPushAckEntry struct {
+	RelPath   string `json:"rel_path"`
+	SHA256    string `json:"sha256,omitempty"`
+	RemoteRev string `json:"remote_rev,omitempty"`
+}
+
 // AckAgentPush acknowledges a queued two-way push to POST /api/agents/push-ack.
-func (c *HubHTTPClient) AckAgentPush(ctx context.Context, hub string, token SecretString, pushID string, ok bool, errMsg string) error {
-	payload, err := json.Marshal(map[string]any{
+func (c *HubHTTPClient) AckAgentPush(
+	ctx context.Context,
+	hub string,
+	token SecretString,
+	pushID string,
+	ok bool,
+	errMsg string,
+	appliedFiles []AgentPushAckEntry,
+) error {
+	bodyMap := map[string]any{
 		"push_id": pushID,
 		"ok":      ok,
-		"error":   errMsg,
-	})
+	}
+	if strings.TrimSpace(errMsg) != "" {
+		bodyMap["error"] = strings.TrimSpace(errMsg)
+	}
+	if len(appliedFiles) > 0 {
+		bodyMap["applied_files"] = appliedFiles
+	}
+	payload, err := json.Marshal(bodyMap)
 	if err != nil {
 		return err
 	}

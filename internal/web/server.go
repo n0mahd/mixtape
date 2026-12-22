@@ -520,6 +520,26 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		w.Header().Set("Allow", http.MethodPost)
 		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to undo an agent migration.")
 	})
+	mux.HandleFunc("POST /agents/{slug}/mode", s.handleAgentMode)
+	mux.HandleFunc("GET /agents/{slug}/mode", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to update agent sync mode.")
+	})
+	mux.HandleFunc("POST /agents/{slug}/conflicts/resolve", s.handleAgentConflictResolve)
+	mux.HandleFunc("GET /agents/{slug}/conflicts/resolve", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to resolve agent sync conflicts.")
+	})
+	mux.HandleFunc("POST /agents/{slug}/push/preview", s.handleAgentPushPreview)
+	mux.HandleFunc("GET /agents/{slug}/push/preview", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to preview an agent push.")
+	})
+	mux.HandleFunc("POST /agents/{slug}/push", s.handleAgentPushExecute)
+	mux.HandleFunc("GET /agents/{slug}/push", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to execute an agent push.")
+	})
 	mux.HandleFunc("POST /agents/{slug}/remove", s.handleAgentRemove)
 	mux.HandleFunc("GET /agents/{slug}/remove", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", http.MethodPost)

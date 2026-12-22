@@ -1249,3 +1249,303 @@ func TestHubAgentsNonJSMigrationEmptyCategoriesAndBundleLink(t *testing.T) {
 		t.Fatalf("POST /agents/alfred/migrate with categories_present=1 and no categories: status=%d want 400 body=%s", migResp.StatusCode, migBody)
 	}
 }
+
+func seedAgentWorkspaceCustom(
+	t *testing.T,
+	env *testHubEnv,
+	cfg coreagents.WorkspaceConfig,
+	files map[string]string,
+) {
+	t.Helper()
+	wsRel := filepath.Join("workspaces", string(cfg.Slug))
+	wsDir := filepath.Join(env.state.Sources.Knowledge, wsRel)
+	if err := os.MkdirAll(wsDir, 0o750); err != nil {
+		t.Fatalf("mkdir workspace %s: %v", cfg.Slug, err)
+	}
+	rawCfg, err := coreagents.FormatWorkspaceConfig(cfg)
+	if err != nil {
+		t.Fatalf("FormatWorkspaceConfig: %v", err)
+	}
+	if err = os.WriteFile(filepath.Join(wsDir, "workspace.toml"), []byte(rawCfg), 0o600); err != nil {
+		t.Fatalf("write workspace.toml: %v", err)
+	}
+	relPaths := []string{filepath.ToSlash(filepath.Join(wsRel, "workspace.toml"))}
+	for rel, content := range files {
+		dst := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if mkErr := os.MkdirAll(filepath.Dir(dst), 0o750); mkErr != nil {
+			t.Fatalf("mkdir %s: %v", rel, mkErr)
+		}
+		if wErr := os.WriteFile(dst, []byte(content), 0o600); wErr != nil {
+			t.Fatalf("write %s: %v", rel, wErr)
+		}
+		relPaths = append(relPaths, filepath.ToSlash(filepath.Join(wsRel, rel)))
+	}
+	repo, err := git.Open(env.state.Sources.Knowledge)
+	if err != nil {
+		t.Fatalf("git.Open: %v", err)
+	}
+	if _, cmErr := repo.CommitPaths(relPaths, "Seed custom workspace "+string(cfg.Slug), ""); cmErr != nil {
+		t.Fatalf("CommitPaths: %v", cmErr)
+	}
+	if cErr := repo.Close(); cErr != nil {
+		t.Fatalf("close repo: %v", cErr)
+	}
+	env.state.Invalidate()
+}
+
+func TestHubAgentsFlow4TwoWayModeConflictsAndPlanHashPush(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	// 1. Seed local-only OpenBot (must refuse two-way) and local GrokBot (eligible for two-way + push-queue).
+	seedAgentWorkspaceCustom(t, env, coreagents.WorkspaceConfig{
+		Slug:        "local-openbot",
+		Provider:    coreagents.ProviderOpenBot,
+		DisplayName: "Local OpenBot",
+		Mode:        coreagents.SyncModeBackup,
+		Machine:     "workstation",
+	}, map[string]string{
+		"INSTRUCTIONS.md": "# Local OpenBot\n",
+	})
+	seedAgentWorkspaceCustom(t, env, coreagents.WorkspaceConfig{
+		Slug:        "grok-studio",
+		Provider:    coreagents.ProviderGrokBot,
+		DisplayName: "Grok Studio",
+		Mode:        coreagents.SyncModeBackup,
+		Machine:     "workstation",
+	}, map[string]string{
+		"INSTRUCTIONS.md": "# Grok Studio Rules\n\nKeep replies sharp.\n",
+	})
+
+	// 2. GET on all 4 new POST routes returns 405 Method Not Allowed with Allow: POST.
+	for _, p := range []string{
+		"/agents/grok-studio/mode",
+		"/agents/grok-studio/conflicts/resolve",
+		"/agents/grok-studio/push/preview",
+		"/agents/grok-studio/push",
+	} {
+		resp, _ := env.do(http.MethodGet, p, nil, nil)
+		if resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != http.MethodPost {
+			t.Fatalf("GET %s = %d (Allow=%q), want 405 Allow=POST", p, resp.StatusCode, resp.Header.Get("Allow"))
+		}
+	}
+
+	// 3. CSRF failure on all 4 POST routes returns 403 Forbidden.
+	for _, p := range []string{
+		"/agents/grok-studio/mode",
+		"/agents/grok-studio/conflicts/resolve",
+		"/agents/grok-studio/push/preview",
+		"/agents/grok-studio/push",
+	} {
+		resp, _ := env.do(http.MethodPost, p, strings.NewReader(`{"mode":"two-way"}`), map[string]string{
+			"Content-Type":   "application/json",
+			"Origin":         env.origin,
+			"X-Mixtape-CSRF": "bad-csrf",
+		})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("POST %s with bad CSRF = %d, want 403", p, resp.StatusCode)
+		}
+	}
+
+	// 4. Local-only OpenBot page shows backup-only explanation and refuses two-way mode upgrade.
+	resp, obHTML := env.do(http.MethodGet, "/agents/local-openbot", nil, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(obHTML, "openbot.db") {
+		t.Fatalf("GET /agents/local-openbot missing openbot.db backup-only guidance: status=%d", resp.StatusCode)
+	}
+	obModeResp, obModeBody := env.do(http.MethodPost, "/agents/local-openbot/mode", strings.NewReader(url.Values{
+		"csrf":    {env.csrf},
+		"mode":    {"two-way"},
+		"confirm": {"1"},
+	}.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if obModeResp.StatusCode != http.StatusBadRequest || !strings.Contains(obModeBody, "openbot.db") {
+		t.Fatalf("POST /agents/local-openbot/mode = %d body=%s, want 400 mentioning openbot.db", obModeResp.StatusCode, obModeBody)
+	}
+
+	// 5. Upgrade GrokBot backup -> two-way requires confirm=1.
+	noConfirmResp, _ := env.do(http.MethodPost, "/agents/grok-studio/mode", strings.NewReader(url.Values{
+		"csrf": {env.csrf},
+		"mode": {"two-way"},
+	}.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if noConfirmResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /agents/grok-studio/mode without confirm = %d, want 400", noConfirmResp.StatusCode)
+	}
+
+	// 6. Confirm two-way upgrade succeeds and renders Two-way sync pill + Advanced: client.toml disclosure.
+	okModeResp, okModeBody := env.do(http.MethodPost, "/agents/grok-studio/mode", strings.NewReader(url.Values{
+		"csrf":    {env.csrf},
+		"mode":    {"two-way"},
+		"confirm": {"1"},
+	}.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if okModeResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /agents/grok-studio/mode confirm=1 = %d body=%s", okModeResp.StatusCode, okModeBody)
+	}
+	resp, detailTwoWay := env.do(http.MethodGet, "/agents/grok-studio", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/grok-studio after two-way = %d", resp.StatusCode)
+	}
+	for _, want := range []string{
+		"Two-way sync",
+		"Preview push",
+		"Advanced: client.toml",
+		"allow_push = true",
+		"data-push-modal",
+	} {
+		if !strings.Contains(detailTwoWay, want) {
+			t.Fatalf("GET /agents/grok-studio missing %q", want)
+		}
+	}
+
+	// 7. Seed two conflicts: one standard and one local-delete (LocalSHA256 == "").
+	if err := env.state.AgentStates.Save(coreagents.SyncState{
+		Slug:     "grok-studio",
+		Provider: coreagents.ProviderGrokBot,
+		Files: map[string]coreagents.FileSyncEntry{
+			"INSTRUCTIONS.md": {RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, BaseSHA256: "oldbase"},
+			"memory/gone.md":  {RelPath: "memory/gone.md", Kind: coreagents.FileKindMemory, BaseSHA256: "gonebase"},
+		},
+		Conflicts: []coreagents.Conflict{
+			{
+				RelPath:      "INSTRUCTIONS.md",
+				BaseSHA256:   "oldbase",
+				LocalSHA256:  "localsha",
+				RemoteSHA256: "remotesha",
+				Reason:       "both local and remote changed since last sync",
+			},
+			{
+				RelPath:      "memory/gone.md",
+				BaseSHA256:   "gonebase",
+				LocalSHA256:  "",
+				RemoteSHA256: "remotesha2",
+				Reason:       "file was deleted locally while remote is still present",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("AgentStates.Save conflicts: %v", err)
+	}
+
+	resp, conflictHTML := env.do(http.MethodGet, "/agents/grok-studio", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/grok-studio with conflicts = %d", resp.StatusCode)
+	}
+	for _, want := range []string{
+		"Open sync conflicts",
+		"Keep Mixtape",
+		"Keep Remote",
+		"Deleted in Mixtape",
+		"disabled aria-disabled=\"true\"",
+	} {
+		if !strings.Contains(conflictHTML, want) {
+			t.Fatalf("GET /agents/grok-studio conflicts missing %q", want)
+		}
+	}
+
+	// Local-delete guard: keep-local returns 400 cleanly; keep-remote resolves it.
+	delGuardResp, delGuardBody := env.do(http.MethodPost, "/agents/grok-studio/conflicts/resolve", strings.NewReader(url.Values{
+		"csrf":     {env.csrf},
+		"rel_path": {"memory/gone.md"},
+		"choice":   {"keep-local"},
+	}.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if delGuardResp.StatusCode != http.StatusBadRequest || !strings.Contains(delGuardBody, "keep-remote") {
+		t.Fatalf("local-delete keep-local = %d body=%s, want 400 guiding keep-remote", delGuardResp.StatusCode, delGuardBody)
+	}
+	for _, pair := range [][2]string{
+		{"memory/gone.md", "keep-remote"},
+		{"INSTRUCTIONS.md", "keep-local"},
+	} {
+		resResp, resBody := env.do(http.MethodPost, "/agents/grok-studio/conflicts/resolve", strings.NewReader(url.Values{
+			"csrf":     {env.csrf},
+			"rel_path": {pair[0]},
+			"choice":   {pair[1]},
+		}.Encode()), map[string]string{
+			"Content-Type": "application/x-www-form-urlencoded",
+			"Origin":       env.origin,
+		})
+		if resResp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("resolve %s (%s) = %d body=%s", pair[0], pair[1], resResp.StatusCode, resBody)
+		}
+	}
+
+	// 8. Push preview (both HTML non-JS fallback and JSON) + PlanHash-bound push execution.
+	htmlPrevResp, htmlPrevBody := env.do(http.MethodPost, "/agents/grok-studio/push/preview", strings.NewReader(url.Values{
+		"csrf": {env.csrf},
+	}.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+		"Accept":       "text/html",
+	})
+	if htmlPrevResp.StatusCode != http.StatusOK || !strings.Contains(htmlPrevBody, `id="agent-push-preview"`) || !strings.Contains(htmlPrevBody, `name="plan_hash"`) {
+		t.Fatalf("non-JS push preview = %d, missing fallback panel", htmlPrevResp.StatusCode)
+	}
+
+	jsonPrevResp, jsonPrevBody := env.do(http.MethodPost, "/agents/grok-studio/push/preview", strings.NewReader(`{}`), map[string]string{
+		"Content-Type":   "application/json",
+		"Accept":         "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": env.csrf,
+	})
+	if jsonPrevResp.StatusCode != http.StatusOK {
+		t.Fatalf("JSON push preview = %d body=%s", jsonPrevResp.StatusCode, jsonPrevBody)
+	}
+	var prevData struct {
+		PlanHash   string `json:"plan_hash"`
+		CanExecute bool   `json:"can_execute"`
+		Transport  string `json:"transport"`
+		Items      []any  `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(jsonPrevBody), &prevData); err != nil {
+		t.Fatalf("unmarshal preview: %v", err)
+	}
+	if !prevData.CanExecute || prevData.PlanHash == "" || len(prevData.Items) != 1 || prevData.Transport != "push-queue" {
+		t.Fatalf("unexpected preview payload: %+v", prevData)
+	}
+
+	// Stale plan_hash returns 409 Conflict.
+	staleResp, _ := env.do(http.MethodPost, "/agents/grok-studio/push", strings.NewReader(`{"plan_hash":"stale-hash"}`), map[string]string{
+		"Content-Type":   "application/json",
+		"Accept":         "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": env.csrf,
+	})
+	if staleResp.StatusCode != http.StatusConflict {
+		t.Fatalf("stale plan_hash push = %d, want 409", staleResp.StatusCode)
+	}
+
+	// Matching plan_hash enqueues cleanly.
+	execBody, marshalErr := json.Marshal(map[string]string{"plan_hash": prevData.PlanHash})
+	if marshalErr != nil {
+		t.Fatalf("marshal push body: %v", marshalErr)
+	}
+	execResp, execRespBody := env.do(http.MethodPost, "/agents/grok-studio/push", bytes.NewReader(execBody), map[string]string{
+		"Content-Type":   "application/json",
+		"Accept":         "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": env.csrf,
+	})
+	if execResp.StatusCode != http.StatusOK || !strings.Contains(execRespBody, `"queued":true`) {
+		t.Fatalf("matching plan_hash push = %d body=%s", execResp.StatusCode, execRespBody)
+	}
+
+	// 9. Downgrade two-way -> backup works immediately without extra confirm.
+	downResp, downBody := env.do(http.MethodPost, "/agents/grok-studio/mode", strings.NewReader(url.Values{
+		"csrf": {env.csrf},
+		"mode": {"backup"},
+	}.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if downResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("downgrade to backup = %d body=%s", downResp.StatusCode, downBody)
+	}
+}

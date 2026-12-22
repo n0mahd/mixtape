@@ -9,7 +9,8 @@
         {{if .V.LastSyncText}}<span class="muted">· {{.V.LastSyncText}}</span>{{end}}
       </span>
       <span class="badge agent-prov-{{.V.ProviderID}}">{{.V.Provider}}</span>
-      <span class="badge badge-muted">{{.V.ModeLabel}}</span>
+      <span class="badge{{if .V.IsTwoWay}} agent-mode-twoway{{else}} badge-muted{{end}}" data-agent-mode-pill>{{.V.ModeLabel}}</span>
+      {{if gt .V.ConflictCount 0}}<span class="badge badge-warn">{{.V.ConflictCount}} {{if eq .V.ConflictCount 1}}conflict{{else}}conflicts{{end}}</span>{{end}}
       {{if .V.Paused}}<span class="badge badge-warn">Paused</span>{{end}}
       {{if .V.SublineText}}<span class="agent-subline-meta mono muted">{{.V.SublineText}}</span>{{end}}
       {{if .V.InventoryText}}<span class="agent-subline-counts muted">{{.V.InventoryText}}</span>{{end}}
@@ -33,8 +34,8 @@
   {{if .Page.LocalMode}}
   <div class="marginalia agent-offline-banner" role="status">
     <div class="agent-banner-main">
-      <strong>Local offline backup (read-only)</strong>
-      <span class="agent-banner-sub">Viewing backed-up files from your local Mixtape mirror.{{if .Page.HubOrigin}} Open on Hub to migrate, export a portable bundle, or disconnect.{{end}}</span>
+      <strong>Local offline backup (read-only) · {{.V.ModeLabel}}</strong>
+      <span class="agent-banner-sub">{{if gt .V.ConflictCount 0}}{{.V.ConflictCount}} open sync {{if eq .V.ConflictCount 1}}conflict{{else}}conflicts{{end}} waiting on Hub. {{end}}Viewing backed-up files from your local Mixtape mirror.{{if .Page.HubOrigin}} Open on Hub to switch sync mode, resolve conflicts, push edits, migrate, or disconnect.{{end}}</span>
     </div>
     {{if .Page.HubOrigin}}<a class="button-plain button-small" href="{{hubURL .Page.HubOrigin (printf "/agents/%s?live=1" .V.Slug)}}">Manage on Hub</a>{{end}}
   </div>
@@ -66,11 +67,145 @@
   </div>
   {{end}}
 
+  {{if and (not .Page.LocalMode) .Page.SignedIn}}
+  <section class="section agent-sync-card" id="agent-sync-controls" aria-labelledby="agent-sync-heading">
+    <div class="section-head">
+      <h2 id="agent-sync-heading">Sync mode</h2>
+      <span class="badge{{if .V.IsTwoWay}} agent-mode-twoway{{else}} badge-muted{{end}}">{{.V.ModeLabel}}</span>
+      <div class="agent-sync-actions">
+        {{if not .V.CanTwoWay}}
+          <span class="muted agent-sync-note">Local OpenBot workspaces stay backup-only because Mixtape never modifies <code class="mono">openbot.db</code>.</span>
+        {{else if .V.IsTwoWay}}
+          <form method="post" action="{{.V.PushPreviewAction}}" class="agent-inline-form">
+            <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+            <button type="submit" class="button-ink button-small" data-open-push-modal="{{.V.Slug}}"{{if gt .V.ConflictCount 0}} disabled title="Resolve open conflicts before pushing"{{end}}>Preview push</button>
+          </form>
+          <form method="post" action="{{.V.ModeAction}}" class="agent-inline-form">
+            <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+            <input type="hidden" name="mode" value="backup">
+            <button type="submit" class="button-plain button-small">Switch to backup</button>
+          </form>
+        {{else}}
+          <details class="agent-twoway-optin">
+            <summary class="button-plain button-small">Enable two-way sync</summary>
+            <div class="agent-twoway-confirm-box">
+              <p class="agent-twoway-copy">Two-way sync lets you preview and confirm pushing Mixtape Markdown edits back to <strong>{{.V.DisplayName}}</strong>. Every push is bound to a verified <code class="mono">PlanHash</code>, blocks secrets, and never overwrites conflicts.</p>
+              <form method="post" action="{{.V.ModeAction}}" class="agent-twoway-form">
+                <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+                <input type="hidden" name="mode" value="two-way">
+                <input type="hidden" name="confirm" value="1">
+                <button type="submit" class="button-ink button-small">Confirm two-way sync</button>
+              </form>
+            </div>
+          </details>
+        {{end}}
+      </div>
+    </div>
+    {{if and .V.IsTwoWay .V.NeedsLocalAllowPush}}
+    <div class="agent-sync-foot">
+      <details class="cli-disclosure agent-cli-disclosure">
+        <summary>Advanced: client.toml</summary>
+        <p class="agent-sync-hint">Paired-machine local push uses dual consent. Add <code class="mono">allow_push = true</code> to <code class="mono">~/.config/mixtape/client.toml</code> on <strong>{{if .V.Machine}}{{.V.Machine}}{{else}}the paired machine{{end}}</strong> so <code class="mono">mxtp</code> can apply confirmed pushes (with automatic <code class="mono">0600</code> backups under <code class="mono">replaced/agents/{{.V.Slug}}/</code>):</p>
+        <div class="agent-cli-box">
+          <pre class="mono agent-cli-pre">{{.V.AllowPushSnippet}}</pre>
+          <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.AllowPushSnippet}}" hidden>Copy</button>
+        </div>
+      </details>
+    </div>
+    {{end}}
+  </section>
+  {{end}}
+
   {{if gt .V.ConflictCount 0}}
+  {{if and (not .Page.LocalMode) .Page.SignedIn .V.Conflicts}}
+  <section class="section agent-conflicts-panel" id="agent-conflicts" aria-labelledby="agent-conflicts-title">
+    <div class="section-head">
+      <h2 id="agent-conflicts-title">Open sync conflicts</h2>
+      <span class="count">{{.V.ConflictCount}}</span>
+      <span class="badge badge-warn">Resolve before pushing</span>
+    </div>
+    <ul class="rows">
+      {{range .V.Conflicts}}
+      <li class="agent-conflict-row">
+        <div class="agent-conflict-info">
+          <div class="row-title-line">
+            <span class="row-name mono">{{breakable .RelPath}}</span>
+            {{if .LocalDeleted}}<span class="badge badge-warn">Deleted in Mixtape</span>{{end}}
+            {{if .RemoteDeleted}}<span class="badge badge-muted">Removed remotely</span>{{end}}
+          </div>
+          <p class="agent-conflict-reason">{{.Reason}}</p>
+          {{if .LocalDeleted}}
+          <p class="agent-conflict-guard">Keep Mixtape is unavailable after a local delete because Mixtape never deletes remote files. Choose <strong>Keep Remote</strong> or restore the file locally.</p>
+          {{end}}
+        </div>
+        <div class="agent-conflict-actions">
+          {{if not .LocalDeleted}}
+          <form method="post" action="{{$.V.ConflictResolveAction}}" class="agent-inline-form">
+            <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+            <input type="hidden" name="rel_path" value="{{.RelPath}}">
+            <input type="hidden" name="choice" value="keep-local">
+            <button type="submit" class="button-plain button-small">Keep Mixtape</button>
+          </form>
+          {{else}}
+          <button type="button" class="button-plain button-small" disabled aria-disabled="true" title="Remote deletion is not supported after local delete">Keep Mixtape</button>
+          {{end}}
+          <form method="post" action="{{$.V.ConflictResolveAction}}" class="agent-inline-form">
+            <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+            <input type="hidden" name="rel_path" value="{{.RelPath}}">
+            <input type="hidden" name="choice" value="keep-remote">
+            <button type="submit" class="button-ink button-small">Keep Remote</button>
+          </form>
+        </div>
+      </li>
+      {{end}}
+    </ul>
+  </section>
+  {{else}}
   <div class="marginalia agent-conflict-banner" role="status">
     <strong>{{.V.ConflictCount}} {{if eq .V.ConflictCount 1}}file has{{else}}files have{{end}} local changes preserved.</strong>
-    <span>In backup mode Mixtape never overwrites local hand-edits; remote updates are recorded as conflicts until resolved.</span>
+    <span>Mixtape never overwrites local hand-edits; remote updates are recorded as conflicts until resolved.</span>
   </div>
+  {{end}}
+  {{end}}
+
+  {{with .V.PushPreview}}
+  <section class="section agent-push-preview-fallback" id="agent-push-preview" aria-labelledby="agent-push-preview-title">
+    <div class="section-head">
+      <h2 id="agent-push-preview-title">Push preview</h2>
+      <span class="badge badge-muted mono">Plan {{.PlanShortHash}}</span>
+      <span class="badge badge-muted">{{if eq .Transport "remote"}}Direct remote push{{else}}Paired-machine queue{{end}}</span>
+    </div>
+    <div class="agent-push-fallback-body">
+      {{if .Reason}}
+      <div class="marginalia warn-note" role="alert">{{.Reason}}</div>
+      {{end}}
+      {{if .SecretBlocks}}
+      <div class="marginalia warn-note" role="alert"><strong>Push blocked:</strong> secret-shaped content detected in {{range $i, $p := .SecretBlocks}}{{if $i}}, {{end}}<code class="mono">{{$p}}</code>{{end}}.</div>
+      {{end}}
+      {{if .Items}}
+      <ul class="agent-push-file-list">
+        {{range .Items}}
+        <li class="agent-push-file-item">
+          <span class="mono">{{breakable .RelPath}}</span>
+          <span class="muted mono">{{.SizeLabel}} · {{.ShortSHA}}</span>
+        </li>
+        {{end}}
+      </ul>
+      {{else}}
+      <p class="muted">No modified local Markdown files waiting to push.</p>
+      {{end}}
+      <div class="agent-form-foot">
+        <a class="button-plain button-small" href="{{route $.Page.Base (printf "/agents/%s" $.V.Slug)}}">Cancel</a>
+        {{if and .CanExecute .Items}}
+        <form method="post" action="{{$.V.PushAction}}" class="agent-inline-form">
+          <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+          <input type="hidden" name="plan_hash" value="{{.PlanHash}}">
+          <button type="submit" class="button-ink button-small">Confirm &amp; push ({{len .Items}})</button>
+        </form>
+        {{end}}
+      </div>
+    </div>
+  </section>
   {{end}}
 
   {{if and .V.OpenMigrate .Page.SignedIn (not .Page.LocalMode)}}
@@ -141,7 +276,7 @@
               <h2 class="mono agent-preview-title">{{.RelPath}}</h2>
               <span class="badge badge-muted">{{.KindLabel}}</span>
               {{if .SizeLabel}}<span class="count">{{.SizeLabel}}</span>{{end}}
-              <span class="badge badge-muted agent-ro-badge">Synced backup (read-only)</span>
+              <span class="badge badge-muted agent-ro-badge">{{if $.V.IsTwoWay}}Two-way sync{{else}}Synced backup (read-only){{end}}</span>
             </div>
             {{if .BodyWithheld}}
             <div class="routine-withheld-box" role="alert">
@@ -161,7 +296,7 @@
           <section class="section agent-preview-section">
             <div class="section-head">
               <h2>Instructions &amp; identity</h2>
-              <span class="badge badge-muted">Synced backup (read-only)</span>
+              <span class="badge badge-muted">{{if .V.IsTwoWay}}Two-way sync{{else}}Synced backup (read-only){{end}}</span>
             </div>
             <div class="agent-empty-panel">
               <p class="agent-empty-copy">No instruction or identity files (<code class="mono">INSTRUCTIONS.md</code>, <code class="mono">SOUL.md</code>, <code class="mono">IDENTITY.md</code>) have been synced into <code class="mono">workspaces/{{.V.Slug}}/</code> yet.</p>
@@ -322,7 +457,7 @@
             <h2 class="mono agent-preview-title">{{.RelPath}}</h2>
             <span class="badge badge-muted">{{.KindLabel}}</span>
             {{if .SizeLabel}}<span class="count">{{.SizeLabel}}</span>{{end}}
-            <span class="badge badge-muted agent-ro-badge">Synced backup (read-only)</span>
+            <span class="badge badge-muted agent-ro-badge">{{if $.V.IsTwoWay}}Two-way sync{{else}}Synced backup (read-only){{end}}</span>
           </div>
           {{if .BodyWithheld}}
           <div class="routine-withheld-box" role="alert">
@@ -344,7 +479,7 @@
         <section class="section agent-preview-section">
           <div class="section-head">
             <h2>Workspace backup</h2>
-            <span class="badge badge-muted">Synced backup (read-only)</span>
+            <span class="badge badge-muted">{{if .V.IsTwoWay}}Two-way sync{{else}}Synced backup (read-only){{end}}</span>
           </div>
           <div class="agent-empty-panel">
             <p class="agent-empty-copy">No Markdown files have been synced into <code class="mono">workspaces/{{.V.Slug}}/</code> yet. Run a sync from your paired machine to capture <code class="mono">INSTRUCTIONS.md</code>, <code class="mono">SOUL.md</code>, <code class="mono">IDENTITY.md</code>, <code class="mono">memory/*.md</code>, and channel backups.</p>
@@ -423,6 +558,18 @@
       <div class="stepper" data-migrate-stepper></div>
       <div class="modal-body" data-migrate-body></div>
       <div class="modal-foot" data-migrate-foot></div>
+    </div>
+  </div>
+  <div class="modal-backdrop" id="push-modal" hidden role="dialog" aria-modal="true" aria-labelledby="push-modal-title" data-push-modal data-push-preview-url="{{.V.PushPreviewAction}}" data-push-exec-url="{{.V.PushAction}}" data-agent-slug="{{.V.Slug}}" data-agent-name="{{.V.DisplayName}}">
+    <div class="modal-sheet wide">
+      <div class="modal-head">
+        <h2 class="modal-title" id="push-modal-title">Preview &amp; confirm push</h2>
+        <button type="button" class="icon-button" data-modal-close aria-label="Close push confirmation">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body" data-push-body></div>
+      <div class="modal-foot" data-push-foot></div>
     </div>
   </div>
   {{end}}

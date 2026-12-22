@@ -18,6 +18,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/agents"
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/secret"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
 )
@@ -182,11 +183,31 @@ func RunLocalAgentsSync(ctx context.Context, paths Paths, httpClient *HubHTTPCli
 		results = append(results, res)
 	}
 
+	var pushSlugFilter string
+	if slugFlag != "" {
+		if validSlug, sErr := kernel.NewSlug(strings.TrimSpace(slugFlag)); sErr == nil {
+			pushSlugFilter = string(validSlug)
+		}
+	}
+	pushedApplied, pushErr := runPendingAgentPushes(ctx, paths, cfg, httpClient, pushSlugFilter)
+	if pushErr != nil {
+		return fmt.Errorf("agent pending pushes: %w", pushErr)
+	}
+
 	if asJSON {
-		if len(results) == 1 {
+		if len(results) == 1 && pushedApplied == 0 {
 			return writePrettyJSON(stdout, results[0])
 		}
-		return writePrettyJSON(stdout, map[string]any{"results": results})
+		if len(results) == 1 {
+			return writePrettyJSON(stdout, map[string]any{
+				"result":         results[0],
+				"pushes_applied": pushedApplied,
+			})
+		}
+		return writePrettyJSON(stdout, map[string]any{
+			"results":        results,
+			"pushes_applied": pushedApplied,
+		})
 	}
 	for _, res := range results {
 		writeFmt(stdout, "Synced %s: written=%d skipped=%d conflicted=%d removed=%d\n",
@@ -194,6 +215,9 @@ func RunLocalAgentsSync(ctx context.Context, paths Paths, httpClient *HubHTTPCli
 		for _, warn := range res.Warnings {
 			writeFmt(stderr, "  warning: %s\n", warn)
 		}
+	}
+	if pushedApplied > 0 {
+		writeFmt(stdout, "Applied %d queued two-way agent push(es).\n", pushedApplied)
 	}
 	return nil
 }
@@ -529,6 +553,284 @@ func mergeAgentSyncEntries(explicit, discovered []AgentSyncEntry) []AgentSyncEnt
 	return append(out, extra...)
 }
 
+// hasOptInPushEntries reports whether client.toml explicitly enables
+// allow_push = true on at least one [[agents]] entry. Auto-discovered
+// entries are never eligible for push.
+func hasOptInPushEntries(entries []AgentSyncEntry) bool {
+	for _, e := range entries {
+		if e.AllowPush {
+			return true
+		}
+	}
+	return false
+}
+
+// runPendingAgentPushes polls GET /api/agents/pending-pushes ONLY when at least
+// one explicit [[agents]] entry in client.toml has AllowPush == true, enforces
+// dual consent + secret/symlink/provider guards, applies GrokBot/Muse local
+// pushes with replaced/ backups, and ACKs every processed push.
+func runPendingAgentPushes(
+	ctx context.Context,
+	paths Paths,
+	cfg Config,
+	httpClient *HubHTTPClient,
+	slugFilter string,
+) (int, error) {
+	if !hasOptInPushEntries(cfg.Agents) {
+		return 0, nil
+	}
+	if slugFilter != "" {
+		found := false
+		for _, e := range cfg.Agents {
+			if e.Slug == slugFilter && e.AllowPush {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return 0, nil
+		}
+	}
+	if httpClient == nil {
+		httpClient = defaultHubHTTP
+	}
+
+	pushes, err := httpClient.FetchPendingAgentPushes(ctx, cfg.Hub, cfg.Token)
+	if err != nil {
+		return 0, err
+	}
+	applied := 0
+	for _, push := range pushes {
+		if ctx.Err() != nil {
+			return applied, ctx.Err()
+		}
+		if slugFilter != "" && strings.TrimSpace(push.Slug) != slugFilter {
+			continue
+		}
+		if applyOnePendingAgentPush(ctx, paths, cfg, httpClient, push) {
+			applied++
+		}
+	}
+	return applied, nil
+}
+
+func applyOnePendingAgentPush(
+	ctx context.Context,
+	paths Paths,
+	cfg Config,
+	httpClient *HubHTTPClient,
+	push PendingAgentPushItem,
+) bool {
+	ackFailure := func(reason string) bool {
+		if strings.TrimSpace(push.PushID) == "" {
+			return false
+		}
+		if ackErr := httpClient.AckAgentPush(ctx, cfg.Hub, cfg.Token, push.PushID, false, reason, nil); ackErr != nil {
+			_ = ackErr
+		}
+		return false
+	}
+
+	slug, slugErr := kernel.NewSlug(strings.TrimSpace(push.Slug))
+	if slugErr != nil {
+		return ackFailure("refused push: invalid workspace slug")
+	}
+
+	// Dual consent (1/2): explicit client.toml [[agents]] entry with allow_push = true.
+	var (
+		entry      AgentSyncEntry
+		foundEntry bool
+	)
+	for _, candidate := range cfg.Agents {
+		if candidate.Slug == string(slug) {
+			entry = candidate
+			foundEntry = true
+			break
+		}
+	}
+	if !foundEntry || !entry.AllowPush {
+		return ackFailure("refused push: local client.toml does not enable allow_push for this workspace")
+	}
+
+	// Never mutate OpenBot local SQLite databases (openbot.db).
+	entryProv := coreagents.ProviderOpenBot
+	if strings.TrimSpace(entry.Provider) != "" {
+		parsed, pErr := coreagents.ParseProviderKind(entry.Provider)
+		if pErr != nil {
+			return ackFailure("refused push: unsupported local agent provider")
+		}
+		entryProv = parsed
+	}
+	if push.Provider == coreagents.ProviderOpenBot || entryProv == coreagents.ProviderOpenBot {
+		return ackFailure("refused push: local OpenBot workspaces are backup-only and never modified")
+	}
+	if push.Provider != entryProv || (push.Provider != coreagents.ProviderGrokBot && push.Provider != coreagents.ProviderMuse) {
+		return ackFailure("refused push: local provider does not match push target")
+	}
+
+	// Dual consent (2/2): local synced Knowledge workspaces/<slug>/workspace.toml (when present) must have mode = "two-way".
+	wsCfg, wsPresent, wsErr := loadSyncedWorkspaceConfig(paths, slug)
+	if wsErr != nil {
+		return ackFailure(sanitizeLocalPushAckError(wsErr))
+	}
+	if wsPresent {
+		if wsCfg.Mode != coreagents.SyncModeTwoWay {
+			return ackFailure("refused push: synced workspace is in backup mode, not two-way sync")
+		}
+		if wsCfg.Provider != push.Provider {
+			return ackFailure("refused push: synced workspace provider does not match push target")
+		}
+	} else {
+		wsCfg = coreagents.WorkspaceConfig{
+			Slug:       slug,
+			Provider:   push.Provider,
+			Mode:       coreagents.SyncModeTwoWay,
+			Machine:    cfg.Machine,
+			ExternalID: push.ExternalID,
+		}
+	}
+
+	// Independent secret + path validation across every file BEFORE touching disk.
+	if len(push.Files) == 0 {
+		if ackErr := httpClient.AckAgentPush(ctx, cfg.Hub, cfg.Token, push.PushID, true, "", nil); ackErr != nil {
+			return false
+		}
+		return true
+	}
+	for _, rf := range push.Files {
+		if vErr := rf.Validate(); vErr != nil {
+			return ackFailure("refused push: invalid file payload")
+		}
+		if pErr := coreagents.ValidateIndexedMarkdownPath(rf.RelPath); pErr != nil {
+			return ackFailure("refused push: invalid target file path")
+		}
+		if _, hasSecret := secret.FirstLine(rf.Content); hasSecret {
+			return ackFailure("refused push: secret-shaped content detected before write")
+		}
+	}
+
+	dataDir, ok := entry.DataDirPath(paths.Home)
+	if !ok {
+		dataDir = entry.DataDir
+	}
+	backupBase := paths.Replaced
+	if strings.TrimSpace(backupBase) == "" && strings.TrimSpace(paths.State) != "" {
+		backupBase = filepath.Join(filepath.Dir(paths.State), "replaced")
+	}
+	backupDir := ""
+	if strings.TrimSpace(backupBase) != "" {
+		backupDir = filepath.Join(backupBase, "agents", string(slug))
+	}
+
+	var applyErr error
+	switch push.Provider {
+	case coreagents.ProviderGrokBot:
+		prov := &agents.GrokBotLocalProvider{
+			DataDir:   dataDir,
+			BackupDir: backupDir,
+			Machine:   cfg.Machine,
+		}
+		applyErr = prov.Push(ctx, wsCfg, nil, push.Files)
+	case coreagents.ProviderMuse:
+		shareDir, _ := entry.WorkspaceDirPath(paths.Home)
+		if shareDir == "" {
+			shareDir = discoverLocalMuseShareSkillsDir(paths.Home)
+		}
+		prov := &agents.MuseLocalProvider{
+			DataDir:       dataDir,
+			ShareSkillDir: shareDir,
+			BackupDir:     backupDir,
+			Machine:       cfg.Machine,
+		}
+		applyErr = prov.Push(ctx, wsCfg, nil, push.Files)
+	case coreagents.ProviderOpenBot:
+		return ackFailure("refused push: local OpenBot workspaces are backup-only and never modified")
+	default:
+		return ackFailure("refused push: unsupported local push provider")
+	}
+	if applyErr != nil {
+		return ackFailure(sanitizeLocalPushAckError(applyErr))
+	}
+
+	appliedEntries := make([]AgentPushAckEntry, 0, len(push.Files))
+	for _, rf := range push.Files {
+		appliedEntries = append(appliedEntries, AgentPushAckEntry{
+			RelPath:   rf.RelPath,
+			SHA256:    rf.EffectiveSHA256(),
+			RemoteRev: rf.RemoteRev,
+		})
+	}
+	if ackErr := httpClient.AckAgentPush(ctx, cfg.Hub, cfg.Token, push.PushID, true, "", appliedEntries); ackErr != nil {
+		return false
+	}
+	return true
+}
+
+// loadSyncedWorkspaceConfig inspects <sources>/knowledge/workspaces/<slug>/workspace.toml
+// with strict symlink refusal. Returns (cfg, true, nil) when present, (zero, false, nil)
+// when the synced mirror or workspace.toml does not exist yet, or an error on symlink/parse failure.
+func loadSyncedWorkspaceConfig(paths Paths, slug kernel.Slug) (coreagents.WorkspaceConfig, bool, error) {
+	if strings.TrimSpace(paths.Sources) == "" {
+		return coreagents.WorkspaceConfig{}, false, nil
+	}
+	wsDir := filepath.Join(paths.Sources, "knowledge", coreagents.WorkspacesDir, string(slug))
+	root, err := safefs.OpenRootNoSymlinkAncestors(wsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return coreagents.WorkspaceConfig{}, false, nil
+		}
+		return coreagents.WorkspaceConfig{}, false, err
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+	raw, readErr := root.ReadFileCapped(coreagents.WorkspaceConfigFile, coreagents.MaxConfigBytes)
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			return coreagents.WorkspaceConfig{}, false, nil
+		}
+		return coreagents.WorkspaceConfig{}, false, readErr
+	}
+	cfg, parseErr := coreagents.ParseWorkspaceConfig(slug, string(raw))
+	if parseErr != nil {
+		return coreagents.WorkspaceConfig{}, true, parseErr
+	}
+	return cfg, true, nil
+}
+
+// sanitizeLocalPushAckError maps local push errors to calm, secret-free,
+// filesystem-path-free messages safe to transmit to POST /api/agents/push-ack.
+func sanitizeLocalPushAckError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, safefs.ErrSymlink) {
+		return "refused push: symlinked file or directory encountered"
+	}
+	if errors.Is(err, safefs.ErrNotRegular) {
+		return "refused push: non-regular target file encountered"
+	}
+	low := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(low, "secret"):
+		return "refused push: secret-shaped content detected"
+	case strings.Contains(low, "symlink"):
+		return "refused push: symlinked file or directory encountered"
+	case strings.Contains(low, "only permits") || strings.Contains(low, "not writable via push") || strings.Contains(low, "refused path"):
+		return "refused push: target file path is not writable"
+	case strings.Contains(low, "duplicate target"):
+		return "refused push: duplicate target path in payload"
+	case strings.Contains(low, "backup"):
+		return "refused push: failed to create pre-overwrite backup"
+	case strings.Contains(low, "cannot open"):
+		return "refused push: local agent directory is unavailable"
+	default:
+		return "local agent push failed"
+	}
+}
+
 func runAgentSyncLoop(ctx context.Context, paths Paths) {
 	tickEvery := 30 * time.Second
 	if cfg, err := LoadConfig(paths.Config); err == nil {
@@ -588,6 +890,11 @@ func runAgentSyncLoopWith(ctx context.Context, paths Paths, httpClient *HubHTTPC
 				_ = syncErr
 			}
 			ranAny = true
+		}
+		if hasOptInPushEntries(freshCfg.Agents) && ctx.Err() == nil {
+			if applied, pushErr := runPendingAgentPushes(ctx, paths, freshCfg, httpClient, ""); pushErr == nil && applied > 0 {
+				ranAny = true
+			}
 		}
 		if ranAny {
 			ReleaseIdleMemory()

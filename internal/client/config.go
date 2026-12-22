@@ -235,6 +235,7 @@ type AgentSyncEntry struct {
 	WorkspaceDir string
 	ExternalID   string
 	IntervalSecs uint32
+	AllowPush    bool
 }
 
 // EffectiveIntervalSecs returns IntervalSecs when set, or DefaultPollIntervalSecs.
@@ -486,6 +487,17 @@ func ParseConfigTOML(text string) (Config, error) {
 			}
 			intervalSecs = uint32(n)
 		}
+		var allowPush bool
+		if rawPush, hasPush := rawEntry["allow_push"]; hasPush {
+			switch strings.TrimSpace(rawPush) {
+			case "true":
+				allowPush = true
+			case "false":
+				allowPush = false
+			default:
+				return Config{}, fmt.Errorf("agents[%d].allow_push must be true or false, got %q", i, strings.TrimSpace(rawPush))
+			}
+		}
 		agentEntries = append(agentEntries, AgentSyncEntry{
 			Slug:         string(slug),
 			Provider:     prov.ID(),
@@ -493,6 +505,7 @@ func ParseConfigTOML(text string) (Config, error) {
 			WorkspaceDir: wsDir,
 			ExternalID:   extID,
 			IntervalSecs: intervalSecs,
+			AllowPush:    allowPush,
 		})
 	}
 
@@ -1381,6 +1394,9 @@ func renderConfigTOML(existing string, c Config) string {
 		}
 		if ag.IntervalSecs != 0 {
 			b.WriteString("interval_secs = " + strconv.FormatUint(uint64(ag.IntervalSecs), 10) + "\n")
+		}
+		if ag.AllowPush {
+			b.WriteString("allow_push = true\n")
 		}
 	}
 	for _, sec := range extraSections {
