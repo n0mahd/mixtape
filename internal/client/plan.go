@@ -608,7 +608,12 @@ func planHooksAndClaudeSettings(home string, present []harness.Layout, desired D
 			if len(spec.Harnesses) > 0 && !slices.Contains(spec.Harnesses, coreKind) {
 				continue
 			}
-			out = append(out, spec.Hook)
+			hk := spec.Hook
+			if m, ok := spec.MatcherByHarness[coreKind]; ok && m != "" {
+				hk.Matcher = m
+				hk.HasMatcher = true
+			}
+			out = append(out, hk)
 		}
 		return out
 	}

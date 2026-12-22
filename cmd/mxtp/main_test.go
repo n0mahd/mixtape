@@ -74,7 +74,21 @@ func TestVersionAndHubCommands(t *testing.T) {
 	out.Reset()
 	errOut.Reset()
 	code = run(context.Background(), []string{"artifacts", "nudge"}, strings.NewReader(`{"tool_input":{"file_path":"/tmp/report.html"}}`), &out, &errOut)
-	if code != 0 || !strings.Contains(out.String(), "Mixtape Artifacts is on") {
-		t.Fatalf("expected artifacts nudge output, got code=%d out=%q", code, out.String())
+	if code != 0 || !strings.Contains(out.String(), `"hookSpecificOutput"`) || !strings.Contains(out.String(), "Mixtape Artifacts is on") {
+		t.Fatalf("expected Claude artifacts nudge hookSpecificOutput, got code=%d out=%q", code, out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	code = run(context.Background(), []string{"artifacts", "nudge"}, strings.NewReader(`{"hookEventName":"PostToolUse","toolCall":{"name":"write_file","args":{"Path":"/tmp/report.html"}}}`), &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), `"overwriteResult"`) || !strings.Contains(out.String(), "Mixtape Artifacts is on") {
+		t.Fatalf("expected Antigravity artifacts nudge overwriteResult, got code=%d out=%q", code, out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	code = run(context.Background(), []string{"artifacts", "nudge"}, strings.NewReader(`{"hookEventName":"PostToolUse","toolCall":{"name":"write_file","args":{"Path":"/tmp/notes.md"}}}`), &out, &errOut)
+	if code != 0 || strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected Antigravity non-HTML silent `{}`, got code=%d out=%q", code, out.String())
 	}
 }

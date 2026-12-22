@@ -27,11 +27,12 @@ type DesiredSkill struct {
 
 // HookSpec represents one resolved global hook with optional machine/harness filters.
 type HookSpec struct {
-	Hook      harness.ManagedHook
-	Harnesses []kernel.HarnessKind
-	Machines  []string
-	Requires  []string
-	Needs     hookNeeds
+	Hook             harness.ManagedHook
+	Harnesses        []kernel.HarnessKind
+	Machines         []string
+	Requires         []string
+	Needs            hookNeeds
+	MatcherByHarness map[kernel.HarnessKind]string
 }
 
 type hookWrappedScript struct {

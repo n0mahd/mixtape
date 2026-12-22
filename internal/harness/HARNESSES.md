@@ -211,7 +211,10 @@ Notes behind the table:
 - Antigravity runs `command` via `sh -c`, with timeout in seconds (default 30). Its
   hook stdin/stdout payloads are camelCase protojson, not Claude Code's, so a script
   written for one harness doesn't necessarily work in the other. Its tool names differ
-  too (`run_command`, not `Bash`), so a Claude-style matcher won't match there.
+  too (`write_file`, `edit_file`, `run_command`, not `Write`, `Edit`, `Bash`), so a
+  Claude-style matcher won't match there. `PostToolUse` output is strict protojson:
+  `{}` when silent, or `{"overwriteResult": "..."}` to replace the tool result;
+  unknown keys fail deserialization.
   `PreInvocation` fires before each model invocation in a turn (`invocationNum` is `0`
   on the first model call of a turn and `1..N` after tool calls), so scripts should gate
   turn-level reminders on `invocationNum == 0`. Source: the docs embedded in the 1.5.18
