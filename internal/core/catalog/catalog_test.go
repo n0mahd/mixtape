@@ -2,9 +2,11 @@ package catalog
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/secret"
@@ -696,6 +698,16 @@ func TestDistributionScriptPathsRedactionAndProblems(t *testing.T) {
 			Domain:   "example.com",
 			Browsers: []cookies.Browser{cookies.BrowserChrome},
 		}},
+		AgentsDiscovered: []agents.DiscoveredAgent{{
+			Provider:      agents.ProviderOpenBot,
+			ExternalID:    "ag-1",
+			DisplayName:   "Alfred",
+			SuggestedSlug: "alfred",
+			NotesCount:    4,
+			RoutinesCount: 2,
+			MCPCount:      1,
+			CanPush:       false,
+		}},
 	}
 	b, err := json.Marshal(rep)
 	if err != nil {
@@ -705,8 +717,11 @@ func TestDistributionScriptPathsRedactionAndProblems(t *testing.T) {
 	if err := json.Unmarshal(b, &repBack); err != nil {
 		t.Fatalf("unmarshal Report: %v", err)
 	}
-	if repBack.Release == nil || *repBack.Release != 5 || len(repBack.CookieDomainsDiscovered) != 1 {
+	if repBack.Release == nil || *repBack.Release != 5 || len(repBack.CookieDomainsDiscovered) != 1 || len(repBack.AgentsDiscovered) != 1 {
 		t.Fatalf("unexpected Report round-trip: %+v", repBack)
+	}
+	if repBack.AgentsDiscovered[0].SuggestedSlug != "alfred" || repBack.AgentsDiscovered[0].NotesCount != 4 {
+		t.Fatalf("unexpected AgentsDiscovered round-trip: %+v", repBack.AgentsDiscovered[0])
 	}
 }
 
@@ -753,5 +768,82 @@ func TestMachineStatusAndLed(t *testing.T) {
 	}
 	if !msBack.Paired || msBack.Led != LedSynced {
 		t.Fatalf("unexpected MachineStatus round-trip: %+v", msBack)
+	}
+}
+
+func TestReportUnmarshalAgentsDiscoveredSanitizationAndForwardCompat(t *testing.T) {
+	fakeTok := "ghp_" + "0123456789abcdefghij" + "1234567890"
+	fakeKey := "sk_" + "live_" + "0123456789abcdefghij" + "123456"
+
+	// 1. Unknown providers are silently dropped, secrets scrubbed, control chars stripped, invalid slugs re-derived.
+	raw := `{
+		"release": 9,
+		"at": 1700000123,
+		"harnesses": [],
+		"problems": [],
+		"agents_discovered": [
+			{"provider": "future-agent-v9", "display_name": "Future", "notes_count": "not-an-int"},
+			{
+				"provider": "openbot",
+				"external_id": "ag-1",
+				"display_name": "Alfred\u0000\nOps\tBot",
+				"suggested_slug": "INVALID_SLUG\n",
+				"role": "Bearer ` + fakeTok + `",
+				"machine": "box-1\r\n",
+				"endpoint": "https://user:pass@bad.example.com",
+				"notes_count": -4,
+				"skills_count": 3
+			},
+			{
+				"provider": "grokbot",
+				"external_id": "` + fakeKey + `",
+				"display_name": "` + fakeTok + `",
+				"suggested_slug": "` + fakeTok + `",
+				"role": "Code\u001b[31m reviewer\nfast"
+			}
+		]
+	}`
+
+	var rep Report
+	if err := json.Unmarshal([]byte(raw), &rep); err != nil {
+		t.Fatalf("Report.UnmarshalJSON failed with unknown provider / dirty fields: %v", err)
+	}
+	if len(rep.AgentsDiscovered) != 2 {
+		t.Fatalf("expected 2 sanitized discovered agents, got %d: %+v", len(rep.AgentsDiscovered), rep.AgentsDiscovered)
+	}
+	for _, a := range rep.AgentsDiscovered {
+		combined := a.DisplayName + a.Role + a.ExternalID + a.Machine + a.Endpoint + string(a.SuggestedSlug)
+		if strings.Contains(combined, fakeTok) || strings.Contains(combined, fakeKey) || strings.Contains(combined, "user:pass") {
+			t.Fatalf("secret leaked into decoded Report.AgentsDiscovered: %+v", a)
+		}
+		if strings.ContainsAny(combined, "\x00\r\n\t\x1b") {
+			t.Fatalf("control character remained in decoded Report.AgentsDiscovered: %+v", a)
+		}
+		if _, err := kernel.NewSlug(string(a.SuggestedSlug)); err != nil {
+			t.Fatalf("invalid SuggestedSlug %q after Report.UnmarshalJSON: %v", a.SuggestedSlug, err)
+		}
+	}
+
+	grok := rep.AgentsDiscovered[0]
+	ob := rep.AgentsDiscovered[1]
+	if grok.Provider != agents.ProviderGrokBot || grok.ExternalID != "" || grok.DisplayName != "GrokBot" {
+		t.Fatalf("unexpected sanitized grokbot entry: %+v", grok)
+	}
+	if ob.Provider != agents.ProviderOpenBot || ob.DisplayName != "Alfred Ops Bot" || ob.Machine != "box-1" || ob.Role != "" || ob.Endpoint != "" || ob.NotesCount != 0 || ob.SkillsCount != 3 {
+		t.Fatalf("unexpected sanitized openbot entry: %+v", ob)
+	}
+
+	// 2. More than MaxDiscoveredAgentsPerMachine (32) entries are capped at 32.
+	var items []string
+	for i := range agents.MaxDiscoveredAgentsPerMachine + 12 {
+		items = append(items, `{"provider":"openbot","external_id":"ag-`+strconv.Itoa(i)+`","display_name":"Agent `+strconv.Itoa(i)+`","suggested_slug":"agent-`+strconv.Itoa(i)+`"}`)
+	}
+	manyRaw := `{"release":1,"at":1700000123,"harnesses":[],"problems":[],"agents_discovered":[` + strings.Join(items, ",") + `]}`
+	var repMany Report
+	if err := json.Unmarshal([]byte(manyRaw), &repMany); err != nil {
+		t.Fatalf("Report.UnmarshalJSON (>32 entries): %v", err)
+	}
+	if len(repMany.AgentsDiscovered) != agents.MaxDiscoveredAgentsPerMachine {
+		t.Fatalf("len(AgentsDiscovered) = %d, want cap %d", len(repMany.AgentsDiscovered), agents.MaxDiscoveredAgentsPerMachine)
 	}
 }

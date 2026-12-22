@@ -1007,3 +1007,151 @@ INSERT INTO projection_agent_routines VALUES (
 		t.Fatalf("expected %d capped routine files, got %d", openbotRoutinesLimit, len(snapCap.Files))
 	}
 }
+
+func TestDiscoverOpenBotAgentsMultiAgentCountsAndAgentJSONAllowlist(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, openbotDBFilename)
+
+	fakeSecret := "ghp_" + "0123456789abcdefghij" + "1234567890"
+	promptBodySentinel := "PRIVATE_SYSTEM_PROMPT_BODY_SHOULD_NOT_BE_READ"
+	memoryBodySentinel := "PRIVATE_MEMORY_BODY_SHOULD_NOT_BE_READ"
+	webhookSentinel := "WEBHOOK_SENTINEL_SHOULD_NEVER_BE_QUERIED"
+
+	execSQLiteSeed(t, sqlite3Bin, dbPath, `
+CREATE TABLE projection_agents (
+  id TEXT PRIMARY KEY,
+  name TEXT,
+  system_prompt TEXT,
+  agent_json TEXT,
+  updated_at TEXT,
+  deleted_at TEXT
+);
+INSERT INTO projection_agents VALUES (
+  'ag-alpha', '', '`+promptBodySentinel+`',
+  '{"display_name":"Alpha Helper","role":"Triage specialist","model":"claude-sonnet","provider":"anthropic","status":"active","api_key":"`+fakeSecret+`","headers":{"Authorization":"Bearer `+fakeSecret+`"}}',
+  '2026-12-20T10:00:00Z', NULL
+);
+INSERT INTO projection_agents VALUES (
+  'ag-beta', 'Beta Ops', '`+promptBodySentinel+`',
+  '{"role":"Deploy watcher","token":"`+fakeSecret+`"}',
+  '2026-12-20T09:00:00Z', NULL
+);
+INSERT INTO projection_agents VALUES (
+  'ag-deleted', 'Deleted Agent', 'ignored', '{}', '2026-12-20T08:00:00Z', '2026-12-20T09:00:00Z'
+);
+
+CREATE TABLE projection_agent_memories (id TEXT, agent_id TEXT, content TEXT, deleted_at TEXT);
+INSERT INTO projection_agent_memories VALUES ('m1', 'ag-alpha', '`+memoryBodySentinel+`', NULL);
+INSERT INTO projection_agent_memories VALUES ('m2', 'ag-alpha', '`+memoryBodySentinel+`', NULL);
+INSERT INTO projection_agent_memories VALUES ('m3', 'ag-alpha', 'deleted', '2026-12-20T09:00:00Z');
+INSERT INTO projection_agent_memories VALUES ('m4', 'ag-beta', '`+memoryBodySentinel+`', NULL);
+
+CREATE TABLE projection_agent_routines (id TEXT, agent_id TEXT, title TEXT, prompt TEXT, deleted_at TEXT);
+INSERT INTO projection_agent_routines VALUES ('r1', 'ag-alpha', 'Morning Check', 'check', NULL);
+
+CREATE TABLE projection_mcp_servers (id TEXT, agent_id TEXT, name TEXT, headers_json TEXT);
+INSERT INTO projection_mcp_servers VALUES ('s1', '', 'shared-docs', '{"Authorization":"Bearer `+fakeSecret+`"}');
+INSERT INTO projection_mcp_servers VALUES ('s2', 'ag-beta', 'beta-only', '{}');
+
+CREATE TABLE projection_routine_webhooks (id TEXT, webhook_secret TEXT);
+INSERT INTO projection_routine_webhooks VALUES ('wh1', '`+webhookSentinel+`');
+`)
+
+	// Create one workspace skill dir.
+	if err := os.MkdirAll(filepath.Join(dataDir, "workspace", ".agents", "skills", "triage-skill"), 0o750); err != nil {
+		t.Fatalf("mkdir skill: %v", err)
+	}
+
+	discovered, err := DiscoverOpenBotAgents(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		SQLite3Bin: sqlite3Bin,
+		Now:        func() time.Time { return time.Unix(1700000000, 0) },
+	})
+	if err != nil {
+		t.Fatalf("DiscoverOpenBotAgents: %v", err)
+	}
+	if len(discovered) != 2 {
+		t.Fatalf("expected 2 discovered agents, got %d: %+v", len(discovered), discovered)
+	}
+
+	byExt := make(map[string]coreagents.DiscoveredAgent, len(discovered))
+	for _, d := range discovered {
+		byExt[d.ExternalID] = d
+		combined := d.DisplayName + d.Role + d.ExternalID + string(d.SuggestedSlug)
+		for _, forbidden := range []string{fakeSecret, promptBodySentinel, memoryBodySentinel, webhookSentinel} {
+			if strings.Contains(combined, forbidden) {
+				t.Fatalf("discovered agent %+v leaked forbidden string %q", d, forbidden)
+			}
+		}
+	}
+
+	alpha := byExt["ag-alpha"]
+	if alpha.DisplayName != "Alpha Helper" || alpha.Role != "Triage specialist" || alpha.NotesCount != 2 || alpha.RoutinesCount != 1 || alpha.MCPCount != 1 || alpha.SkillsCount != 1 || alpha.CanPush {
+		t.Fatalf("unexpected alpha discovery: %+v", alpha)
+	}
+	beta := byExt["ag-beta"]
+	if beta.DisplayName != "Beta Ops" || beta.Role != "Deploy watcher" || beta.NotesCount != 1 || beta.RoutinesCount != 0 || beta.MCPCount != 2 || beta.SkillsCount != 1 {
+		t.Fatalf("unexpected beta discovery: %+v", beta)
+	}
+
+	// CollectOpenBotSnapshot also uses agent_json fallback without leaking api_key/headers.
+	snap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		ExternalID: "ag-alpha",
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot with agent_json fallback: %v", err)
+	}
+	var instrContent string
+	for _, f := range snap.Files {
+		if strings.Contains(f.Content, fakeSecret) || strings.Contains(f.Content, webhookSentinel) {
+			t.Fatalf("snapshot file %s leaked secret:\n%s", f.RelPath, f.Content)
+		}
+		if f.RelPath == coreagents.InstructionsFile {
+			instrContent = f.Content
+		}
+	}
+	for _, want := range []string{"Alpha Helper", "Triage specialist", "anthropic / claude-sonnet"} {
+		if !strings.Contains(instrContent, want) {
+			t.Fatalf("INSTRUCTIONS.md missing agent_json fallback %q:\n%s", want, instrContent)
+		}
+	}
+
+	// Symlinked -wal sidecar must be refused by DiscoverOpenBotAgents.
+	outside := filepath.Join(t.TempDir(), "outside.wal")
+	if err := os.WriteFile(outside, []byte("wal"), 0o600); err != nil {
+		t.Fatalf("write outside wal: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dataDir, openbotDBFilename+"-wal")); err != nil {
+		t.Fatalf("symlink wal: %v", err)
+	}
+	if _, err := DiscoverOpenBotAgents(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		SQLite3Bin: sqlite3Bin,
+	}); err == nil {
+		t.Fatal("DiscoverOpenBotAgents succeeded with symlinked -wal sidecar, want error")
+	}
+}
+
+func TestParseOpenBotAgentJSONAllowlistMixedTypes(t *testing.T) {
+	fakeSecret := "ghp_" + "0123456789abcdefghij" + "1234567890"
+	raw := `{
+		"id": "ag-mixed",
+		"display_name": "Mixed Bot",
+		"role": "Ops triage",
+		"model": {"name": "claude-sonnet", "temp": 0.2},
+		"provider": ["anthropic"],
+		"status": 1,
+		"description": "` + fakeSecret + `",
+		"api_key": "` + fakeSecret + `"
+	}`
+	got := parseOpenBotAgentJSONAllowlist(raw)
+	if got.ID != "ag-mixed" || got.DisplayName != "Mixed Bot" || got.Role != "Ops triage" {
+		t.Fatalf("non-string allowlisted values dropped valid string fallback fields: %+v", got)
+	}
+	if got.Model != "" || got.Provider != "" || got.Status != "" || got.Description != "" {
+		t.Fatalf("expected non-string and secret-shaped fields to be cleared, got: %+v", got)
+	}
+}

@@ -1,11 +1,17 @@
 package agents
 
 import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/scan"
 	"github.com/n0mahd/mixtape/internal/core/secret"
 )
@@ -868,4 +874,196 @@ func scanTagged(relPath, content string) []scan.Flag {
 		out[i] = fl.InFile(relPath)
 	}
 	return out
+}
+
+// ConflictChoice selects which side wins when resolving a recorded three-way sync conflict.
+type ConflictChoice string
+
+const (
+	// ConflictKeepLocal resolves a conflict in favor of the local Knowledge copy.
+	ConflictKeepLocal ConflictChoice = "keep-local"
+	// ConflictKeepRemote resolves a conflict in favor of the remote provider's copy.
+	ConflictKeepRemote ConflictChoice = "keep-remote"
+)
+
+// ParseConflictChoice parses a ConflictChoice wire identifier (case-insensitive).
+func ParseConflictChoice(raw string) (ConflictChoice, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(ConflictKeepLocal):
+		return ConflictKeepLocal, nil
+	case string(ConflictKeepRemote):
+		return ConflictKeepRemote, nil
+	default:
+		return "", fmt.Errorf("unknown conflict choice %q", raw)
+	}
+}
+
+// Valid reports whether c is a known ConflictChoice.
+func (c ConflictChoice) Valid() bool {
+	switch c {
+	case ConflictKeepLocal, ConflictKeepRemote:
+		return true
+	}
+	return false
+}
+
+// String implements fmt.Stringer.
+func (c ConflictChoice) String() string { return string(c) }
+
+// UnmarshalJSON rejects unknown conflict choices.
+func (c *ConflictChoice) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	parsed, err := ParseConflictChoice(raw)
+	if err != nil {
+		return err
+	}
+	*c = parsed
+	return nil
+}
+
+// ApplyConflictResolution resolves the open conflict for relPath in state
+// according to choice, returning an updated defensive copy of SyncState.
+//
+// Baseline semantics:
+//   - ConflictKeepLocal advances the baseline to the observed remote digest
+//     (or removes the baseline entry if remote had deleted the file), so the
+//     next reconciliation sees only a local change (pushing local in two-way
+//     mode, or preserving local drift in backup mode).
+//   - ConflictKeepRemote advances the baseline to the observed local digest
+//     (or removes the baseline entry if local was absent), so the next
+//     reconciliation sees only a remote change (pulling remote locally or
+//     marking remote removed).
+func ApplyConflictResolution(state SyncState, relPath string, choice ConflictChoice) (SyncState, error) {
+	if err := ValidateRemoteRelPath(relPath); err != nil {
+		return SyncState{}, fmt.Errorf("invalid conflict path %q: %w", relPath, err)
+	}
+	if !choice.Valid() {
+		return SyncState{}, fmt.Errorf("invalid conflict choice %q", choice)
+	}
+
+	next := cloneSyncState(state)
+	idx := -1
+	for i, c := range next.Conflicts {
+		if c.RelPath == relPath {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return SyncState{}, fmt.Errorf("no open conflict for %q", relPath)
+	}
+
+	conflict := next.Conflicts[idx]
+	if choice == ConflictKeepLocal && conflict.LocalSHA256 == "" {
+		return SyncState{}, fmt.Errorf("cannot resolve %q with keep-local after local deletion: remote deletion is not supported; choose keep-remote or restore the local file", relPath)
+	}
+	next.Conflicts = append(next.Conflicts[:idx], next.Conflicts[idx+1:]...)
+	if len(next.Conflicts) == 0 {
+		next.Conflicts = nil
+	}
+
+	entry := next.Files[relPath]
+	if entry.RelPath == "" {
+		entry.RelPath = relPath
+	}
+	if !entry.Kind.Valid() {
+		entry.Kind = resolveFileKind(relPath)
+	}
+
+	switch choice {
+	case ConflictKeepLocal:
+		if conflict.RemoteSHA256 == "" {
+			delete(next.Files, relPath)
+		} else {
+			entry.BaseSHA256 = conflict.RemoteSHA256
+			entry.RemoteRev = conflict.RemoteRev
+			entry.RemoteRemoved = false
+			next.Files[relPath] = entry
+		}
+	case ConflictKeepRemote:
+		if conflict.LocalSHA256 == "" {
+			delete(next.Files, relPath)
+		} else {
+			entry.BaseSHA256 = conflict.LocalSHA256
+			entry.RemoteRemoved = false
+			next.Files[relPath] = entry
+		}
+	}
+
+	return next, nil
+}
+
+// PushPreviewItem summarizes one planned ActionPushRemote file for owner review
+// before dual-consent two-way sync pushes changes upstream.
+type PushPreviewItem struct {
+	RelPath  string            `json:"rel_path"`
+	FileKind WorkspaceFileKind `json:"file_kind"`
+	SHA256   string            `json:"sha256"`
+	Bytes    int               `json:"bytes"`
+	Flags    []scan.Flag       `json:"flags,omitempty"`
+}
+
+// PushConfirmation binds an explicit owner confirmation to the exact sorted
+// set of ActionPushRemote files via a deterministic SHA-256 PlanHash.
+type PushConfirmation struct {
+	Slug         kernel.Slug       `json:"slug"`
+	Items        []PushPreviewItem `json:"items"`
+	SecretBlocks []string          `json:"secret_blocks,omitempty"`
+	HasConflicts bool              `json:"has_conflicts,omitempty"`
+	PlanHash     string            `json:"plan_hash"`
+}
+
+// BuildPushConfirmation builds a deterministic PushConfirmation over the sorted
+// ActionPushRemote entries of plan.
+func BuildPushConfirmation(slug kernel.Slug, plan ReconcilePlan) PushConfirmation {
+	var items []PushPreviewItem
+	for _, act := range plan.Actions {
+		if act.Kind != ActionPushRemote {
+			continue
+		}
+		sha := act.SHA256
+		if sha == "" {
+			sha = ContentSHA256(act.Content)
+		}
+		items = append(items, PushPreviewItem{
+			RelPath:  act.RelPath,
+			FileKind: act.FileKind,
+			SHA256:   sha,
+			Bytes:    len(act.Content),
+			Flags:    slices.Clone(act.Flags),
+		})
+	}
+	slices.SortFunc(items, func(a, b PushPreviewItem) int {
+		return cmp.Compare(a.RelPath, b.RelPath)
+	})
+
+	secretBlocks := slices.Clone(plan.SecretBlocks)
+	slices.Sort(secretBlocks)
+	secretBlocks = slices.Compact(secretBlocks)
+
+	h := sha256.New()
+	writeField := func(s string) {
+		_, _ = h.Write([]byte(strconv.Itoa(len(s))))
+		_, _ = h.Write([]byte(":"))
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte("\n"))
+	}
+	writeField("push-confirmation-v1")
+	writeField(string(slug))
+	for _, it := range items {
+		writeField("push")
+		writeField(it.RelPath)
+		writeField(it.SHA256)
+	}
+
+	return PushConfirmation{
+		Slug:         slug,
+		Items:        items,
+		SecretBlocks: secretBlocks,
+		HasConflicts: plan.HasConflicts(),
+		PlanHash:     hex.EncodeToString(h.Sum(nil)),
+	}
 }

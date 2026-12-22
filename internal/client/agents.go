@@ -31,6 +31,7 @@ func RunLocalAgentsSync(ctx context.Context, paths Paths, httpClient *HubHTTPCli
 
 	var (
 		slugFlag      string
+		providerFlag  string
 		dataDirFlag   string
 		workspaceFlag string
 		externalFlag  string
@@ -50,7 +51,7 @@ func RunLocalAgentsSync(ctx context.Context, paths Paths, httpClient *HubHTTPCli
 		case w == "--json":
 			asJSON = true
 		case w == "-h" || w == "--help" || w == "help":
-			writeLine(stdout, "usage: mxtp agents sync [--slug <slug> --data-dir <dir>] [--workspace-dir <dir>] [--external-id <id>] [--json]")
+			writeLine(stdout, "usage: mxtp agents sync [--slug <slug> --data-dir <dir>] [--provider <openbot|grokbot|muse>] [--workspace-dir <dir>] [--external-id <id>] [--json]")
 			return nil
 		case strings.HasPrefix(w, "--slug="):
 			slugFlag = strings.TrimPrefix(w, "--slug=")
@@ -60,6 +61,14 @@ func RunLocalAgentsSync(ctx context.Context, paths Paths, httpClient *HubHTTPCli
 				return err
 			}
 			slugFlag = v
+		case strings.HasPrefix(w, "--provider="):
+			providerFlag = strings.TrimPrefix(w, "--provider=")
+		case w == "--provider":
+			v, err := nextVal("--provider")
+			if err != nil {
+				return err
+			}
+			providerFlag = v
 		case strings.HasPrefix(w, "--data-dir="):
 			dataDirFlag = strings.TrimPrefix(w, "--data-dir=")
 		case w == "--data-dir":
@@ -118,9 +127,17 @@ func RunLocalAgentsSync(ctx context.Context, paths Paths, httpClient *HubHTTPCli
 		if sErr != nil {
 			return fmt.Errorf("invalid --slug %q: %w", slugFlag, sErr)
 		}
+		prov := coreagents.ProviderOpenBot
+		if strings.TrimSpace(providerFlag) != "" {
+			parsedProv, pErr := coreagents.ParseProviderKind(providerFlag)
+			if pErr != nil {
+				return fmt.Errorf("invalid --provider %q: %w", providerFlag, pErr)
+			}
+			prov = parsedProv
+		}
 		targets = []AgentSyncEntry{{
 			Slug:         string(validSlug),
-			Provider:     string(coreagents.ProviderOpenBot),
+			Provider:     prov.ID(),
 			DataDir:      dataDirFlag,
 			WorkspaceDir: workspaceFlag,
 			ExternalID:   externalFlag,
@@ -188,8 +205,13 @@ func syncOneAgentEntry(
 	entry AgentSyncEntry,
 	sqlite3Bin string,
 ) (AgentSyncResult, error) {
-	if entry.Provider != "" && entry.Provider != string(coreagents.ProviderOpenBot) {
-		return AgentSyncResult{}, fmt.Errorf("unsupported local collector provider %q (Phase 1 supports openbot)", entry.Provider)
+	prov := coreagents.ProviderOpenBot
+	if strings.TrimSpace(entry.Provider) != "" {
+		parsed, err := coreagents.ParseProviderKind(entry.Provider)
+		if err != nil {
+			return AgentSyncResult{}, fmt.Errorf("unsupported local collector provider %q: %w", entry.Provider, err)
+		}
+		prov = parsed
 	}
 	dataDir, ok := entry.DataDirPath(home)
 	if !ok {
@@ -200,21 +222,100 @@ func syncOneAgentEntry(
 		wsDir = entry.WorkspaceDir
 	}
 
-	snap, err := agents.CollectOpenBotSnapshot(ctx, agents.OpenBotCollectOptions{
-		DataDir:      dataDir,
-		WorkspaceDir: wsDir,
-		ExternalID:   entry.ExternalID,
-		SQLite3Bin:   sqlite3Bin,
-	})
+	var (
+		snap coreagents.RemoteSnapshot
+		err  error
+	)
+	switch prov {
+	case coreagents.ProviderOpenBot:
+		snap, err = agents.CollectOpenBotSnapshot(ctx, agents.OpenBotCollectOptions{
+			DataDir:      dataDir,
+			WorkspaceDir: wsDir,
+			ExternalID:   entry.ExternalID,
+			SQLite3Bin:   sqlite3Bin,
+		})
+	case coreagents.ProviderGrokBot:
+		snap, err = agents.CollectGrokBotSnapshot(ctx, agents.GrokBotCollectOptions{
+			DataDir: dataDir,
+			Machine: cfg.Machine,
+		})
+	case coreagents.ProviderMuse:
+		shareDir := wsDir
+		if shareDir == "" {
+			shareDir = discoverLocalMuseShareSkillsDir(home)
+		}
+		snap, err = agents.CollectMuseSnapshot(ctx, agents.MuseCollectOptions{
+			DataDir:       dataDir,
+			ShareSkillDir: shareDir,
+			Machine:       cfg.Machine,
+		})
+	}
 	if err != nil {
 		return AgentSyncResult{}, err
 	}
 	return httpClient.SyncAgentWorkspace(ctx, cfg.Hub, cfg.Token, entry.Slug, snap)
 }
 
+// BuildDiscoveredAgents probes local OpenBot, Grok Build, and Muse default
+// directories (symlink-refused, cheap, bounded, and sanitized) for inclusion
+// in heartbeat reports. Missing, busy, or unreadable local directories are
+// ignored so discovery never fails a sync pass.
+func BuildDiscoveredAgents(home string, cfg Config) []coreagents.DiscoveredAgent {
+	if strings.TrimSpace(home) == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	var discovered []coreagents.DiscoveredAgent
+	appendWithMachine := func(items []coreagents.DiscoveredAgent) {
+		for _, item := range items {
+			if item.Machine == "" && cfg.Machine != "" {
+				item.Machine = cfg.Machine
+			}
+			// Clear per-pass detection timestamp on heartbeat reports (matching
+			// CookieDomainsDiscovered; Report.At carries the heartbeat timestamp)
+			// so Hub sameClientReport dedup and the 60s disk-write throttle hold.
+			item.DetectedAt = 0
+			discovered = append(discovered, item)
+		}
+	}
+
+	if obDir := discoverLocalOpenBotDataDir(home); obDir != "" {
+		if items, err := agents.DiscoverOpenBotAgents(ctx, agents.OpenBotCollectOptions{
+			DataDir: obDir,
+			Timeout: 2 * time.Second,
+		}); err == nil {
+			appendWithMachine(items)
+		}
+	}
+
+	if grokDir := discoverLocalGrokBotDataDir(home); grokDir != "" {
+		if items, err := agents.DiscoverGrokBotAgents(ctx, agents.GrokBotCollectOptions{
+			DataDir: grokDir,
+			Machine: cfg.Machine,
+		}); err == nil {
+			appendWithMachine(items)
+		}
+	}
+
+	if museDir := discoverLocalMuseDataDir(home); museDir != "" {
+		if items, err := agents.DiscoverMuseAgents(ctx, agents.MuseCollectOptions{
+			DataDir:       museDir,
+			ShareSkillDir: discoverLocalMuseShareSkillsDir(home),
+			Machine:       cfg.Machine,
+		}); err == nil {
+			appendWithMachine(items)
+		}
+	}
+
+	return coreagents.SanitizeDiscoveredAgents(discovered)
+}
+
 // discoverSyncedAgentEntries inspects the local synced Knowledge mirror for
-// Hub-connected OpenBot workspaces assigned to this machine, returning
-// synthesized backup entries for any slug not explicitly overridden in cfg.Agents.
+// Hub-connected OpenBot, GrokBot, and Muse workspaces assigned to this machine,
+// returning synthesized backup entries for any slug not explicitly overridden
+// in cfg.Agents.
 func discoverSyncedAgentEntries(paths Paths, cfg Config) []AgentSyncEntry {
 	knowledgeDir := filepath.Join(paths.Sources, "knowledge")
 	if !store.IsRealDir(filepath.Join(knowledgeDir, coreagents.WorkspacesDir)) {
@@ -238,13 +339,14 @@ func discoverSyncedAgentEntries(paths Paths, cfg Config) []AgentSyncEntry {
 		discovered     []AgentSyncEntry
 		openbotChecked bool
 		openbotDir     string
+		grokChecked    bool
+		grokDir        string
+		museChecked    bool
+		museDir        string
 	)
 	for _, ws := range workspaces {
 		slug := string(ws.Config.Slug)
 		if _, exists := explicit[slug]; exists {
-			continue
-		}
-		if ws.Config.Provider != coreagents.ProviderOpenBot {
 			continue
 		}
 		if ws.Config.Mode != "" && ws.Config.Mode != coreagents.SyncModeBackup {
@@ -254,22 +356,106 @@ func discoverSyncedAgentEntries(paths Paths, cfg Config) []AgentSyncEntry {
 		if wsMachine == "" || !strings.EqualFold(wsMachine, machine) {
 			continue
 		}
-		if !openbotChecked {
-			openbotDir = discoverLocalOpenBotDataDir(paths.Home)
-			openbotChecked = true
+
+		var dataDir string
+		switch ws.Config.Provider {
+		case coreagents.ProviderOpenBot:
+			if !openbotChecked {
+				openbotDir = discoverLocalOpenBotDataDir(paths.Home)
+				openbotChecked = true
+			}
+			dataDir = openbotDir
+		case coreagents.ProviderGrokBot:
+			if !grokChecked {
+				grokDir = discoverLocalGrokBotDataDir(paths.Home)
+				grokChecked = true
+			}
+			dataDir = grokDir
+		case coreagents.ProviderMuse:
+			if !museChecked {
+				museDir = discoverLocalMuseDataDir(paths.Home)
+				museChecked = true
+			}
+			dataDir = museDir
+		default:
+			continue
 		}
-		if openbotDir == "" {
+		if dataDir == "" {
 			continue
 		}
 		discovered = append(discovered, AgentSyncEntry{
 			Slug:         slug,
-			Provider:     string(coreagents.ProviderOpenBot),
-			DataDir:      openbotDir,
+			Provider:     ws.Config.Provider.ID(),
+			DataDir:      dataDir,
 			ExternalID:   ws.Config.ExternalID,
 			IntervalSecs: ws.Config.EffectivePollIntervalSecs(),
 		})
 	}
 	return discovered
+}
+
+// discoverLocalGrokBotDataDir probes ~/.grok, refusing symlinks along every ancestor.
+func discoverLocalGrokBotDataDir(home string) string {
+	if strings.TrimSpace(home) == "" {
+		return ""
+	}
+	cand := filepath.Join(home, ".grok")
+	root, err := safefs.OpenRootNoSymlinkAncestors(cand)
+	if err != nil {
+		return ""
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+	return cand
+}
+
+// discoverLocalMuseDataDir probes standard Muse config directories in priority
+// order, refusing symlinks along every ancestor.
+func discoverLocalMuseDataDir(home string) string {
+	var candidates []string
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+		candidates = append(candidates, filepath.Join(xdg, "muse"))
+	}
+	if strings.TrimSpace(home) != "" {
+		candidates = append(candidates, filepath.Join(home, ".config", "muse"))
+	}
+	for _, cand := range candidates {
+		root, err := safefs.OpenRootNoSymlinkAncestors(cand)
+		if err != nil {
+			continue
+		}
+		if closeErr := root.Close(); closeErr != nil {
+			_ = closeErr
+		}
+		return cand
+	}
+	return ""
+}
+
+// discoverLocalMuseShareSkillsDir probes optional ~/.local/share/muse/skills
+// (or $XDG_DATA_HOME/muse/skills), refusing symlinks along every ancestor.
+func discoverLocalMuseShareSkillsDir(home string) string {
+	var candidates []string
+	if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+		candidates = append(candidates, filepath.Join(xdg, "muse", "skills"))
+	}
+	if strings.TrimSpace(home) != "" {
+		candidates = append(candidates, filepath.Join(home, ".local", "share", "muse", "skills"))
+	}
+	for _, cand := range candidates {
+		root, err := safefs.OpenRootNoSymlinkAncestors(cand)
+		if err != nil {
+			continue
+		}
+		if closeErr := root.Close(); closeErr != nil {
+			_ = closeErr
+		}
+		return cand
+	}
+	return ""
 }
 
 // discoverLocalOpenBotDataDir probes standard OpenBot data directories in
