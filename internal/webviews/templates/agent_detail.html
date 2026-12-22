@@ -1,5 +1,6 @@
+{{define "scripts"}}{{if not .Page.LocalMode}}<script src="{{assetURL "agents.js" .Page.Base}}" defer></script>{{end}}{{end}}
 {{define "content"}}
-<div class="sections agent-detail-page">
+<div class="sections agent-detail-page" data-agent-detail="{{.V.Slug}}">
   <div class="agent-deck">
     <div class="agent-deck-left">
       <span class="agent-status-chip">
@@ -7,15 +8,23 @@
         <span>{{.V.Sync.Label}}</span>
         {{if .V.LastSyncText}}<span class="muted">· {{.V.LastSyncText}}</span>{{end}}
       </span>
-      <span class="badge badge-muted">{{.V.Provider}}</span>
+      <span class="badge agent-prov-{{.V.ProviderID}}">{{.V.Provider}}</span>
       <span class="badge badge-muted">{{.V.ModeLabel}}</span>
+      {{if .V.Paused}}<span class="badge badge-warn">Paused</span>{{end}}
+      {{if .V.SublineText}}<span class="agent-subline-meta mono muted">{{.V.SublineText}}</span>{{end}}
+      {{if .V.InventoryText}}<span class="agent-subline-counts muted">{{.V.InventoryText}}</span>{{end}}
     </div>
     <div class="agent-deck-right">
+      <a class="button-plain button-small" href="{{route .Page.Base .V.RoutinesHref}}">
+        <span class="agent-btn-ico" aria-hidden="true">{{.V.RoutineIcon}}</span>
+        <span>Routines</span>
+      </a>
       <a class="button-plain button-small" href="{{route .Page.Base .V.InstructionsHref}}">Instructions</a>
       <a class="button-plain button-small" href="{{route .Page.Base .V.MemoryHref}}">Memory</a>
       {{if .Page.LocalMode}}
         {{if .Page.HubOrigin}}<a class="button-ink button-small" href="{{hubURL .Page.HubOrigin (printf "/agents/%s?live=1" .V.Slug)}}">Manage on Hub</a>{{end}}
       {{else if .Page.SignedIn}}
+        <a class="button-ink button-small" href="{{route .Page.Base .V.MigrateHref}}" data-open-migrate="{{.V.Slug}}" data-no-pjax data-agent-name="{{.V.DisplayName}}" data-agent-provider="{{.V.Provider}}" data-agent-provider-id="{{.V.ProviderID}}" data-agent-machine="{{.V.Machine}}" data-agent-inventory="{{.V.InventoryText}}" data-agent-notes="{{.V.MemoryCount}}" data-agent-skills="{{.V.SkillCount}}" data-agent-routines="{{.V.RoutineCount}}" data-agent-mcp="{{.V.MCPCount}}">Migrate / Copy</a>
         {{template "confirm_cancel" (confirmCancel (printf "remove-agent-%s" .V.Slug) "Disconnect" .V.RemoveAction .Page.CSRF "Disconnect " .V.DisplayName " and remove its backed-up workspace from Mixtape?" "Disconnect" "button-plain button-small warn-btn" "Disconnect agent workspace" (printf "Disconnect %s" .V.DisplayName) "" "button-small" "button-ink button-small danger" (printf "Confirm disconnect %s" .V.DisplayName) false)}}
       {{end}}
     </div>
@@ -25,7 +34,28 @@
   <div class="marginalia agent-offline-banner" role="status">
     <div class="agent-banner-main">
       <strong>Local offline backup (read-only)</strong>
-      <span class="agent-banner-sub">Viewing backed-up files from your local Mixtape mirror.</span>
+      <span class="agent-banner-sub">Viewing backed-up files from your local Mixtape mirror.{{if .Page.HubOrigin}} Open on Hub to migrate, export a portable bundle, or disconnect.{{end}}</span>
+    </div>
+    {{if .Page.HubOrigin}}<a class="button-plain button-small" href="{{hubURL .Page.HubOrigin (printf "/agents/%s?live=1" .V.Slug)}}">Manage on Hub</a>{{end}}
+  </div>
+  {{end}}
+
+  {{if and (not .Page.LocalMode) .Page.SignedIn (or .V.UndoSHA .V.MigrationBanner)}}
+  <div class="agent-undo-banner" role="status" id="agent-undo-banner">
+    <div class="agent-banner-main">
+      <strong class="agent-banner-title">{{if .V.MigrationBanner}}{{.V.MigrationBanner}}{{else}}Migration restore point available{{end}}</strong>
+      <span class="agent-banner-sub">{{if .V.UndoShortSHA}}Pre-migration git snapshot <code class="mono">{{.V.UndoShortSHA}}</code> saved automatically. Roll back cleanly anytime in one click.{{else}}Automatic git backup recorded before migration.{{end}}</span>
+    </div>
+    <div class="agent-undo-actions">
+      {{if .V.MigrationTargetHref}}
+      <a class="button-plain button-small" href="{{route .Page.Base .V.MigrationTargetHref}}">Open {{.V.MigrationTargetName}}</a>
+      {{end}}
+      {{if .V.UndoSHA}}
+      <form method="post" action="{{.V.MigrateUndoAction}}" class="agent-undo-form">
+        <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+        <button type="submit" class="button-plain button-small">Undo migration</button>
+      </form>
+      {{end}}
     </div>
   </div>
   {{end}}
@@ -43,49 +73,291 @@
   </div>
   {{end}}
 
+  {{if and .V.OpenMigrate .Page.SignedIn (not .Page.LocalMode)}}
+  <section class="section agent-migrate-fallback" id="migrate-agent" aria-labelledby="migrate-fallback-title">
+    <div class="section-head">
+      <h2 id="migrate-fallback-title">Migrate or copy {{.V.DisplayName}}</h2>
+      <span class="badge-privacy">Automatic git backup saved before transfer</span>
+    </div>
+    <form class="agent-connect-form" method="post" action="{{.V.MigrateAction}}">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="categories_present" value="1">
+      <fieldset class="agent-fieldset">
+        <legend class="agent-legend">Choose destination</legend>
+        <div class="agent-dest-grid">
+          {{range .V.MigrationTargets}}
+          <label class="agent-provider-opt">
+            <input type="radio" name="target" value="{{.ID}}"{{if .Selected}} checked{{end}}>
+            <span class="agent-provider-card">
+              <span class="agent-provider-name">{{.Title}}</span>
+              <span class="agent-provider-desc">{{.Desc}}</span>
+            </span>
+          </label>
+          {{end}}
+        </div>
+      </fieldset>
+      <div class="agent-field-grid">
+        <fieldset class="agent-fieldset">
+          <legend class="agent-legend">Mode</legend>
+          <label class="agent-checkbox-row"><input type="radio" name="mode" value="copy" checked><span class="agent-checkbox-title">Copy (keep original active)</span></label>
+          <label class="agent-checkbox-row"><input type="radio" name="mode" value="move"><span class="agent-checkbox-title">Move (pause original after transfer)</span></label>
+        </fieldset>
+        <fieldset class="agent-fieldset">
+          <legend class="agent-legend">Carry over</legend>
+          <label class="agent-checkbox-row"><input type="checkbox" name="category" value="instructions" checked><span class="agent-checkbox-title">Instructions &amp; identity</span></label>
+          <label class="agent-checkbox-row"><input type="checkbox" name="category" value="skills" checked><span class="agent-checkbox-title">Skills</span></label>
+          <label class="agent-checkbox-row"><input type="checkbox" name="category" value="memory" checked><span class="agent-checkbox-title">Memory</span></label>
+          <label class="agent-checkbox-row"><input type="checkbox" name="category" value="routines" checked><span class="agent-checkbox-title">Routines &amp; schedules</span></label>
+          <label class="agent-checkbox-row"><input type="checkbox" name="category" value="mcp" checked><span class="agent-checkbox-title">MCP servers</span></label>
+        </fieldset>
+      </div>
+      <div class="agent-form-foot">
+        <a class="button-plain" href="{{route .Page.Base .V.BundleHref}}" download="{{.V.Slug}}-bundle.zip" data-no-pjax>Export portable bundle</a>
+        <a class="button-plain" href="{{route .Page.Base (printf "/agents/%s" .V.Slug)}}">Cancel</a>
+        <button class="button-ink" type="submit">Migrate agent</button>
+      </div>
+    </form>
+  </section>
+  {{end}}
+
+  <div class="tabs-scroll">
+    <nav class="segmented agent-tabs" role="tablist" aria-label="Agent workspace sections">
+      {{range .V.Tabs}}
+      <a class="seg-tab{{if .Active}} active{{end}}" role="tab" aria-selected="{{if .Active}}true{{else}}false{{end}}" href="{{route $.Page.Base .Href}}">
+        <span>{{.Label}}</span>
+        {{if .HasCount}}<span class="seg-count">{{.Count}}</span>{{end}}
+      </a>
+      {{end}}
+    </nav>
+  </div>
+
   <div class="agent-split">
     <div class="agent-main-col">
-      {{with .V.Selected}}
-      <section class="section agent-preview-section">
-        <div class="section-head">
-          <h2 class="mono agent-preview-title">{{.RelPath}}</h2>
-          <span class="badge badge-muted">{{.KindLabel}}</span>
-          {{if .SizeLabel}}<span class="count">{{.SizeLabel}}</span>{{end}}
-          <span class="badge badge-muted agent-ro-badge">Synced backup (read-only)</span>
-        </div>
-        {{if .BodyWithheld}}
-        <div class="routine-withheld-box" role="alert">
-          <strong>File withheld:</strong> <code class="mono">{{.RelPath}}</code> appears to contain a secret and is not rendered in HTML.
-        </div>
+      {{if eq .V.ActiveTab "identity"}}
+        {{if .V.IdentityDocs}}
+          {{range .V.IdentityDocs}}
+          <section class="section agent-preview-section">
+            <div class="section-head">
+              <h2 class="mono agent-preview-title">{{.RelPath}}</h2>
+              <span class="badge badge-muted">{{.KindLabel}}</span>
+              {{if .SizeLabel}}<span class="count">{{.SizeLabel}}</span>{{end}}
+              <span class="badge badge-muted agent-ro-badge">Synced backup (read-only)</span>
+            </div>
+            {{if .BodyWithheld}}
+            <div class="routine-withheld-box" role="alert">
+              <strong>File withheld:</strong> <code class="mono">{{.RelPath}}</code> appears to contain a secret and is not rendered in HTML.
+            </div>
+            {{else}}
+              {{if not .Risk.IsEmpty}}
+              <div class="agent-risk-wrap">
+                {{template "risk.html" (riskPartial $.Page .Risk)}}
+              </div>
+              {{end}}
+              <article class="prose agent-prose">{{.BodyHTML}}</article>
+            {{end}}
+          </section>
+          {{end}}
         {{else}}
-          {{if not .Risk.IsEmpty}}
-          <div class="agent-risk-wrap">
-            {{template "risk.html" (riskPartial $.Page .Risk)}}
+          <section class="section agent-preview-section">
+            <div class="section-head">
+              <h2>Instructions &amp; identity</h2>
+              <span class="badge badge-muted">Synced backup (read-only)</span>
+            </div>
+            <div class="agent-empty-panel">
+              <p class="agent-empty-copy">No instruction or identity files (<code class="mono">INSTRUCTIONS.md</code>, <code class="mono">SOUL.md</code>, <code class="mono">IDENTITY.md</code>) have been synced into <code class="mono">workspaces/{{.V.Slug}}/</code> yet.</p>
+            </div>
+          </section>
+        {{end}}
+      {{else if eq .V.ActiveTab "memory"}}
+        <section class="section">
+          <div class="section-head">
+            <h2>Memory notes</h2>
+            <span class="count">{{.V.MemoryCount}}</span>
+            <a class="button-plain button-small agent-head-link" href="{{route .Page.Base .V.MemoryHref}}">Open in Memory</a>
+          </div>
+          {{if .V.MemoryItems}}
+          <ul class="rows">
+            {{range .V.MemoryItems}}
+            <li>
+              <a class="row agent-tab-row" href="{{route $.Page.Base .Href}}">
+                <span class="row-main">
+                  <span class="row-title-line">
+                    <span class="row-name mono">{{breakable .RelPath}}</span>
+                    <span class="badge badge-muted">{{.Category}}</span>
+                    {{if .SizeLabel}}<span class="muted mono">{{.SizeLabel}}</span>{{end}}
+                  </span>
+                  {{if .BodyWithheld}}
+                  <span class="row-desc warn">File withheld: appears to contain a secret and is not rendered in HTML.</span>
+                  {{else if .Snippet}}
+                  <span class="row-desc">{{.Snippet}}</span>
+                  {{end}}
+                </span>
+                <span class="link-cap">Inspect</span>
+              </a>
+            </li>
+            {{end}}
+          </ul>
+          {{else}}
+          <div class="agent-empty-panel">
+            <p class="agent-empty-copy">No memory notes have been backed up for this agent yet.</p>
           </div>
           {{end}}
-          <article class="prose agent-prose">{{.BodyHTML}}</article>
-          <div class="agent-preview-foot">
-            <span class="mono muted">{{breakable .Path}}</span>
+        </section>
+      {{else if eq .V.ActiveTab "skills"}}
+        <section class="section">
+          <div class="section-head">
+            <h2>Skills</h2>
+            <span class="count">{{.V.SkillCount}}</span>
+            <span class="badge-privacy agent-head-privacy">Secrets stay encrypted on Hub</span>
           </div>
-        {{end}}
-      </section>
-      {{else}}
-      <section class="section agent-preview-section">
-        <div class="section-head">
-          <h2>Workspace backup</h2>
-          <span class="badge badge-muted">Synced backup (read-only)</span>
-        </div>
-        <div class="agent-empty-panel">
-          <p class="agent-empty-copy">No Markdown files have been synced into <code class="mono">workspaces/{{.V.Slug}}/</code> yet. Run a sync from your paired machine to capture <code class="mono">INSTRUCTIONS.md</code>, <code class="mono">SOUL.md</code>, <code class="mono">IDENTITY.md</code>, <code class="mono">memory/*.md</code>, and channel backups.</p>
-          <details class="cli-disclosure agent-cli-disclosure" open>
-            <summary>Advanced / CLI</summary>
-            <div class="agent-cli-box">
-              <pre class="mono agent-cli-pre">{{.V.CLISyncSnippet}}</pre>
-              <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.CLISyncSnippet}}" hidden>Copy</button>
+          {{if .V.SkillItems}}
+          <ul class="rows">
+            {{range .V.SkillItems}}
+            <li>
+              <div class="row agent-tab-row">
+                <span class="row-main">
+                  <span class="row-title-line">
+                    <span class="row-name">{{.Name}}</span>
+                    <span class="badge{{if .Portable}} agent-badge-ok{{else}} badge-warn{{end}}">{{.SourceLabel}}</span>
+                  </span>
+                  <span class="row-desc">{{.Description}}</span>
+                </span>
+              </div>
+            </li>
+            {{end}}
+          </ul>
+          {{end}}
+          {{with .V.SkillsDoc}}
+            {{if .BodyWithheld}}
+            <div class="routine-withheld-box" role="alert">
+              <strong>File withheld:</strong> <code class="mono">{{.RelPath}}</code> appears to contain a secret and is not rendered in HTML.
             </div>
-          </details>
-        </div>
-      </section>
+            {{else}}
+              {{if not .Risk.IsEmpty}}
+              <div class="agent-risk-wrap">
+                {{template "risk.html" (riskPartial $.Page .Risk)}}
+              </div>
+              {{end}}
+              <article class="prose agent-prose">{{.BodyHTML}}</article>
+            {{end}}
+          {{else}}
+            {{if not .V.SkillItems}}
+            <div class="agent-empty-panel">
+              <p class="agent-empty-copy">No skills manifest (<code class="mono">skills.md</code>) or linked Mixtape skills recorded for this agent yet.</p>
+            </div>
+            {{end}}
+          {{end}}
+        </section>
+      {{else if eq .V.ActiveTab "routines"}}
+        <section class="section">
+          <div class="section-head">
+            <h2>Routines</h2>
+            <span class="count">{{.V.RoutineCount}}</span>
+            <span class="badge-privacy agent-head-privacy">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6l7-3z"/><path d="m9 12 2 2 4-4"/></svg>
+              <span>Webhooks &amp; secrets excluded</span>
+            </span>
+          </div>
+          {{if .V.RoutineItems}}
+          <ul class="rows">
+            {{range .V.RoutineItems}}
+            <li>
+              <a class="row agent-tab-row" href="{{route $.Page.Base .Href}}">
+                <span class="row-main">
+                  <span class="row-title-line">
+                    <span class="row-name">{{.Name}}</span>
+                    <span class="badge badge-muted">{{.Schedule}}</span>
+                    {{if .SizeLabel}}<span class="muted mono">{{.SizeLabel}}</span>{{end}}
+                  </span>
+                  {{if .BodyWithheld}}
+                  <span class="row-desc warn">File withheld: appears to contain a secret and is not rendered in HTML.</span>
+                  {{else if .Snippet}}
+                  <span class="row-desc">{{.Snippet}}</span>
+                  {{end}}
+                </span>
+                <span class="link-cap">Inspect</span>
+              </a>
+            </li>
+            {{end}}
+          </ul>
+          {{else}}
+          <div class="agent-empty-panel">
+            <p class="agent-empty-copy">No routines backed up inside <code class="mono">workspaces/{{.V.Slug}}/routines/</code> yet. <a href="{{route .Page.Base .V.RoutinesHref}}">View unified Routines</a>.</p>
+          </div>
+          {{end}}
+        </section>
+      {{else if eq .V.ActiveTab "mcp"}}
+        <section class="section">
+          <div class="section-head">
+            <h2>MCP servers</h2>
+            <span class="count">{{.V.MCPCount}}</span>
+            <span class="badge-privacy agent-head-privacy">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+              <span>Secrets stay encrypted on Hub</span>
+            </span>
+          </div>
+          {{with .V.MCPDoc}}
+            {{if .BodyWithheld}}
+            <div class="routine-withheld-box" role="alert">
+              <strong>File withheld:</strong> <code class="mono">{{.RelPath}}</code> appears to contain a secret and is not rendered in HTML.
+            </div>
+            {{else}}
+              {{if not .Risk.IsEmpty}}
+              <div class="agent-risk-wrap">
+                {{template "risk.html" (riskPartial $.Page .Risk)}}
+              </div>
+              {{end}}
+              <article class="prose agent-prose">{{.BodyHTML}}</article>
+            {{end}}
+          {{else}}
+          <div class="agent-empty-panel">
+            <p class="agent-empty-copy">No MCP server manifest (<code class="mono">mcp-servers.md</code> or <code class="mono">mcp.md</code>) backed up for this agent yet.</p>
+          </div>
+          {{end}}
+        </section>
+      {{else}}
+        {{with .V.Selected}}
+        <section class="section agent-preview-section">
+          <div class="section-head">
+            <h2 class="mono agent-preview-title">{{.RelPath}}</h2>
+            <span class="badge badge-muted">{{.KindLabel}}</span>
+            {{if .SizeLabel}}<span class="count">{{.SizeLabel}}</span>{{end}}
+            <span class="badge badge-muted agent-ro-badge">Synced backup (read-only)</span>
+          </div>
+          {{if .BodyWithheld}}
+          <div class="routine-withheld-box" role="alert">
+            <strong>File withheld:</strong> <code class="mono">{{.RelPath}}</code> appears to contain a secret and is not rendered in HTML.
+          </div>
+          {{else}}
+            {{if not .Risk.IsEmpty}}
+            <div class="agent-risk-wrap">
+              {{template "risk.html" (riskPartial $.Page .Risk)}}
+            </div>
+            {{end}}
+            <article class="prose agent-prose">{{.BodyHTML}}</article>
+            <div class="agent-preview-foot">
+              <span class="mono muted">{{breakable .Path}}</span>
+            </div>
+          {{end}}
+        </section>
+        {{else}}
+        <section class="section agent-preview-section">
+          <div class="section-head">
+            <h2>Workspace backup</h2>
+            <span class="badge badge-muted">Synced backup (read-only)</span>
+          </div>
+          <div class="agent-empty-panel">
+            <p class="agent-empty-copy">No Markdown files have been synced into <code class="mono">workspaces/{{.V.Slug}}/</code> yet. Run a sync from your paired machine to capture <code class="mono">INSTRUCTIONS.md</code>, <code class="mono">SOUL.md</code>, <code class="mono">IDENTITY.md</code>, <code class="mono">memory/*.md</code>, and channel backups.</p>
+            <details class="cli-disclosure agent-cli-disclosure" open>
+              <summary>Advanced / CLI</summary>
+              <div class="agent-cli-box">
+                <pre class="mono agent-cli-pre">{{.V.CLISyncSnippet}}</pre>
+                <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.CLISyncSnippet}}" hidden>Copy</button>
+              </div>
+            </details>
+          </div>
+        </section>
+        {{end}}
       {{end}}
     </div>
 
@@ -100,10 +372,11 @@
           {{if .V.Machine}}<dt>Machine</dt><dd>{{.V.Machine}}</dd>{{end}}
           {{if .V.Endpoint}}<dt>Endpoint</dt><dd class="mono">{{breakable .V.Endpoint}}</dd>{{end}}
           {{if .V.SecretKey}}<dt>Keystore key</dt><dd class="mono">{{.V.SecretKey}}</dd>{{end}}
-          {{if .V.Model}}<dt>Model</dt><dd class="mono">{{.V.Model}}</dd>{{end}}
+          {{if .V.Model}}<dt>Model</dt><dd>{{.V.Model}}</dd>{{end}}
           {{if .V.ProviderName}}<dt>Upstream</dt><dd>{{.V.ProviderName}}</dd>{{end}}
           {{if .V.ExternalID}}<dt>Agent ID</dt><dd class="mono">{{.V.ExternalID}}</dd>{{end}}
           {{if .V.AllowTailnet}}<dt>Tailnet HTTP</dt><dd>Allowed</dd>{{end}}
+          {{if .V.MigratedTo}}<dt>Migrated to</dt><dd class="mono">{{.V.MigratedTo}}</dd>{{end}}
         </dl>
       </div>
 
@@ -116,7 +389,7 @@
         <ul class="agent-file-list">
           {{range .V.Files}}
           <li>
-            <a class="agent-file-link{{if .Active}} active{{end}}" href="{{route $.Page.Base .Href}}"{{if .Active}} aria-current="page"{{end}}>
+            <a class="agent-file-link{{if and (eq $.V.ActiveTab "files") .Active}} active{{end}}" href="{{route $.Page.Base .Href}}"{{if and (eq $.V.ActiveTab "files") .Active}} aria-current="page"{{end}}>
               <span class="agent-file-name mono">{{breakable .RelPath}}</span>
               <span class="agent-file-meta">{{.KindLabel}} · {{.SizeLabel}}</span>
             </a>
@@ -137,5 +410,21 @@
       </details>
     </aside>
   </div>
+
+  {{if and .Page.SignedIn (not .Page.LocalMode)}}
+  <div class="modal-backdrop" id="migrate-modal" hidden role="dialog" aria-modal="true" aria-labelledby="migrate-modal-title" data-migrate-modal>
+    <div class="modal-sheet wide">
+      <div class="modal-head">
+        <h2 class="modal-title" id="migrate-modal-title">Migrate or copy agent</h2>
+        <button type="button" class="icon-button" data-modal-close aria-label="Close migration wizard">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div class="stepper" data-migrate-stepper></div>
+      <div class="modal-body" data-migrate-body></div>
+      <div class="modal-foot" data-migrate-foot></div>
+    </div>
+  </div>
+  {{end}}
 </div>
 {{end}}

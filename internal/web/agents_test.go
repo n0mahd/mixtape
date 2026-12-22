@@ -1,7 +1,11 @@
 package web_test
 
 import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -10,8 +14,10 @@ import (
 	"testing"
 
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
+	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/git"
+	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
@@ -692,5 +698,554 @@ func TestHubAgentDetailWithholdsHandCommittedRoutineSecret(t *testing.T) {
 	cleanResp, cleanBody := env.do(http.MethodGet, "/agents/openbot-ops?file=INSTRUCTIONS.md", nil, nil)
 	if cleanResp.StatusCode != http.StatusOK || !strings.Contains(cleanBody, "Safe instructions.") {
 		t.Fatalf("GET clean INSTRUCTIONS.md failed: status=%d", cleanResp.StatusCode)
+	}
+}
+
+func TestHubAgentsPhase2Flow1ADiscoveryCardRailBadgeAndBatchImport(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	paired, err := env.state.Writer.Clients.Pair("openbot-mini", "dev", "")
+	if err != nil {
+		t.Fatalf("Pair client: %v", err)
+	}
+	rep := &catalog.Report{
+		AgentsDiscovered: []coreagents.DiscoveredAgent{
+			{
+				Provider:      coreagents.ProviderOpenBot,
+				ExternalID:    "alfred-1",
+				DisplayName:   "Alfred",
+				SuggestedSlug: "alfred",
+				Role:          "Daily assistant",
+				Machine:       "openbot-mini",
+				NotesCount:    14,
+				SkillsCount:   6,
+				RoutinesCount: 4,
+			},
+			{
+				Provider:      coreagents.ProviderOpenBot,
+				ExternalID:    "researcher-1",
+				DisplayName:   "Researcher",
+				SuggestedSlug: "researcher",
+				Role:          "Deep reading",
+				Machine:       "openbot-mini",
+				NotesCount:    22,
+				SkillsCount:   8,
+				RoutinesCount: 2,
+			},
+		},
+	}
+	if _, recErr := env.state.Writer.Clients.Record(paired.ID, rep, hubapi.ClientBuild{}); recErr != nil {
+		t.Fatalf("Record client report: %v", recErr)
+	}
+
+	// 1. GET /agents renders Flow 1A Discovery Card + subtle .ready rail badge + strict CSP hygiene.
+	resp, body := env.do(http.MethodGet, "/agents", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents: status=%d", resp.StatusCode)
+	}
+	assertStrictCSPHygiene(t, "GET /agents discovery", body)
+	for _, want := range []string{
+		"Found OpenBot on",
+		"openbot-mini",
+		"2 agents ready",
+		"Alfred",
+		"Researcher",
+		"Daily assistant",
+		"14 notes",
+		"6 skills",
+		"4 routines",
+		`action="/agents/import-discovered"`,
+		`class="nav-badge ready"`,
+		"Import selected (2)",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("GET /agents discovery missing %q", want)
+		}
+	}
+
+	// 2. GET /agents/import-discovered -> 405; POST with bad CSRF -> 403.
+	getImp, _ := env.do(http.MethodGet, "/agents/import-discovered", nil, nil)
+	if getImp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /agents/import-discovered: status=%d want 405", getImp.StatusCode)
+	}
+	badCSRF, _ := env.do(http.MethodPost, "/agents/import-discovered", strings.NewReader("csrf=wrong&agent=openbot|openbot-mini|alfred-1"), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if badCSRF.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /agents/import-discovered bad CSRF: status=%d want 403", badCSRF.StatusCode)
+	}
+
+	// 3. Batch-import both discovered agents via standard HTML form POST without hand-typing slugs.
+	impVals := url.Values{
+		"csrf":  {env.csrf},
+		"agent": {"openbot|openbot-mini|alfred-1", "openbot|openbot-mini|researcher-1"},
+	}
+	impResp, impBody := env.do(http.MethodPost, "/agents/import-discovered", strings.NewReader(impVals.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+		"Accept":       "text/html",
+	})
+	if impResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /agents/import-discovered: status=%d body=%s", impResp.StatusCode, impBody)
+	}
+	loc := impResp.Header.Get("Location")
+	if !strings.Contains(loc, "imported=2") || !strings.Contains(loc, "first=alfred") {
+		t.Fatalf("unexpected redirect after batch import: %q", loc)
+	}
+
+	// 4. Redirected /agents shows confirmation banner with Open Alfred CTA, both agents connected,
+	// Discovery Card gone, and rail badge switched from .ready to .count-badge.
+	afterResp, afterBody := env.do(http.MethodGet, loc, nil, nil)
+	if afterResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s: status=%d", loc, afterResp.StatusCode)
+	}
+	for _, want := range []string{"Imported 2 agents", "Open Alfred", `href="/agents/alfred"`, `href="/agents/researcher"`, `class="nav-badge count-badge"`} {
+		if !strings.Contains(afterBody, want) {
+			t.Fatalf("GET %s missing %q", loc, want)
+		}
+	}
+	if strings.Contains(afterBody, "2 agents ready") || strings.Contains(afterBody, `class="nav-badge ready"`) {
+		t.Fatalf("GET %s should clear discovery card and .ready badge after importing all discovered agents", loc)
+	}
+}
+
+func TestHubAgentsPhase2Flow1BPlatformSignInProbeNoCompressAndImport(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	expectedToken := "test-remote-" + strings.Repeat("9", 16)
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+expectedToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			if _, wErr := w.Write([]byte(`{"error":"invalid token"}`)); wErr != nil {
+				t.Errorf("write 401: %v", wErr)
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/agents":
+			if _, wErr := w.Write([]byte(`{"agents":[{"id":"nova-1","display_name":"Nova","role":"Product strategist","notes_count":18,"skills_count":7,"routines_count":3}]}`)); wErr != nil {
+				t.Errorf("write agents: %v", wErr)
+			}
+		case "/v1/agents/nova-1/snapshot", "/v1/snapshot":
+			if _, wErr := w.Write([]byte(`{"external_id":"nova-1","complete_inventory":true,"files":[{"rel_path":"INSTRUCTIONS.md","kind":"instruction","content":"# Nova\n\nSynthesize user feedback cleanly.\n"}]}`)); wErr != nil {
+				t.Errorf("write snapshot: %v", wErr)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer remoteSrv.Close()
+
+	// 1. Bad CSRF -> 403.
+	badResp, _ := env.do(http.MethodPost, "/agents/signin/probe", strings.NewReader(`{"provider":"grokbot","endpoint":"`+remoteSrv.URL+`"}`), map[string]string{
+		"Content-Type":   "application/json",
+		"Accept":         "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": "wrong",
+	})
+	if badResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /agents/signin/probe bad CSRF: status=%d want 403", badResp.StatusCode)
+	}
+
+	// 2. Wrong remote token: fails with 502, NEVER echoes raw token, NEVER persists to Hub keystore, sets NoCompress.
+	wrongTok := "mxtp_wrong_secret_tok_0000001111"
+	failResp, failBody := env.do(http.MethodPost, "/agents/signin/probe", strings.NewReader(`{"provider":"grokbot","endpoint":"`+remoteSrv.URL+`","secret_key":"grok-fail-key","secret_value":"`+wrongTok+`"}`), map[string]string{
+		"Content-Type":    "application/json",
+		"Accept":          "application/json",
+		"Accept-Encoding": "gzip",
+		"Origin":          env.origin,
+		"X-Mixtape-CSRF":  env.csrf,
+	})
+	if failResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("probe wrong token: status=%d want 502 body=%s", failResp.StatusCode, failBody)
+	}
+	if failResp.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("probe response must set NoCompress, got Content-Encoding=%q", failResp.Header.Get("Content-Encoding"))
+	}
+	if strings.Contains(failBody, wrongTok) {
+		t.Fatalf("probe error echoed raw secret token")
+	}
+	if _, found, getErr := env.state.Gateway.Keystore().Get("grok-fail-key"); getErr != nil || found {
+		t.Fatalf("failed probe persisted token to Hub keystore: found=%v err=%v", found, getErr)
+	}
+
+	// 3. Valid write-only probe via JSON: discovers Nova, auto-saves encrypted secret_key, sets NoCompress, never echoes token.
+	okResp, okBody := env.do(http.MethodPost, "/agents/signin/probe", strings.NewReader(`{"provider":"grokbot","endpoint":"`+remoteSrv.URL+`","secret_value":"`+expectedToken+`"}`), map[string]string{
+		"Content-Type":    "application/json",
+		"Accept":          "application/json",
+		"Accept-Encoding": "gzip",
+		"Origin":          env.origin,
+		"X-Mixtape-CSRF":  env.csrf,
+	})
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("probe valid: status=%d body=%s", okResp.StatusCode, okBody)
+	}
+	if okResp.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("probe 200 must set NoCompress, got Content-Encoding=%q", okResp.Header.Get("Content-Encoding"))
+	}
+	if strings.Contains(okBody, expectedToken) {
+		t.Fatalf("probe JSON echoed raw secret token")
+	}
+	var probed struct {
+		OK          bool                         `json:"ok"`
+		SecretKey   string                       `json:"secret_key"`
+		SecretSaved bool                         `json:"secret_saved"`
+		Discovered  []coreagents.DiscoveredAgent `json:"discovered"`
+	}
+	if decErr := json.Unmarshal([]byte(okBody), &probed); decErr != nil {
+		t.Fatalf("decode probe JSON: %v", decErr)
+	}
+	if !probed.OK || !probed.SecretSaved || probed.SecretKey == "" || len(probed.Discovered) != 1 || probed.Discovered[0].DisplayName != "Nova" {
+		t.Fatalf("unexpected probe response: %+v", probed)
+	}
+
+	// 4. Import selected remote agent via POST /agents/signin/import -> writes workspace.toml referencing only secret_key and triggers initial sync!
+	impPayload := map[string]any{
+		"provider":   "grokbot",
+		"endpoint":   remoteSrv.URL,
+		"secret_key": probed.SecretKey,
+		"agents": []map[string]string{{
+			"display_name": "Nova",
+			"external_id":  "nova-1",
+			"role":         "Product strategist",
+		}},
+	}
+	rawImp, mErr := json.Marshal(impPayload)
+	if mErr != nil {
+		t.Fatalf("marshal import payload: %v", mErr)
+	}
+	impResp, impBody := env.do(http.MethodPost, "/agents/signin/import", bytes.NewReader(rawImp), map[string]string{
+		"Content-Type":   "application/json",
+		"Accept":         "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": env.csrf,
+	})
+	if impResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /agents/signin/import: status=%d body=%s", impResp.StatusCode, impBody)
+	}
+	wsToml, err := os.ReadFile(filepath.Join(env.state.Sources.Knowledge, "workspaces", "nova", "workspace.toml")) // #nosec G304 -- test dir
+	if err != nil {
+		t.Fatalf("read nova workspace.toml: %v", err)
+	}
+	if strings.Contains(string(wsToml), expectedToken) {
+		t.Fatalf("workspace.toml leaked raw sign-in token!")
+	}
+	if !strings.Contains(string(wsToml), `secret_key = "`+probed.SecretKey+`"`) {
+		t.Fatalf("workspace.toml missing secret_key reference:\n%s", string(wsToml))
+	}
+	instrBytes, err := os.ReadFile(filepath.Join(env.state.Sources.Knowledge, "workspaces", "nova", "INSTRUCTIONS.md")) // #nosec G304 -- test dir
+	if err != nil || !strings.Contains(string(instrBytes), "Synthesize user feedback cleanly.") {
+		t.Fatalf("initial remote sync did not populate nova INSTRUCTIONS.md: err=%v body=%q", err, string(instrBytes))
+	}
+}
+
+func TestHubAgentsPhase2Flow2TabsAndFlow3MigrationUndoAndBundleZip(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	fakeSecret := "sk-ant-" + "api03-" + strings.Repeat("Q", 44) // pre-commit:allow-secret (synthetic secret withholding test)
+	seedAgentWorkspace(t, env, "alfred", "Alfred", map[string]string{
+		"INSTRUCTIONS.md":        "# Alfred\n\nKeep morning briefs under 6 bullets.\n",
+		"memory/brief-format.md": "# Brief Format\n\nLead with calendar conflicts.\n",
+		"memory/secret-note.md":  "# Secret\n\nTOKEN=" + fakeSecret + "\n",
+		"skills.md":              "# Skills\n\n- Daily briefing\n- Inbox triage\n",
+		"routines/morning.md":    "# Morning Briefing\n\nSchedule: Weekdays at 08:00\n\nDeliver a 6-bullet brief.\n",
+		"mcp-servers.md":         "# MCP Servers\n\n- Calendar\n- Linear\n",
+	})
+
+	// 1. Flow 2: All 6 tabs render cleanly with strict CSP, calm privacy badges, and defense-in-depth secret withholding!
+	tabChecks := []struct {
+		tab    string
+		want   []string
+		forbid []string
+	}{
+		{"identity", []string{"Keep morning briefs under 6 bullets.", `role="tablist"`, "Migrate / Copy", "/routines"}, []string{fakeSecret}},
+		{"memory", []string{"Lead with calendar conflicts.", "File withheld:"}, []string{fakeSecret}},
+		{"skills", []string{"Daily briefing", "Secrets stay encrypted on Hub"}, []string{fakeSecret}},
+		{"routines", []string{"Weekdays at 08:00", "Webhooks &amp; secrets excluded"}, []string{fakeSecret}},
+		{"mcp", []string{"Calendar", "Secrets stay encrypted on Hub"}, []string{fakeSecret}},
+		{"files", []string{"INSTRUCTIONS.md", "Keep morning briefs under 6 bullets."}, []string{fakeSecret}},
+	}
+	for _, tc := range tabChecks {
+		resp, body := env.do(http.MethodGet, "/agents/alfred?tab="+tc.tab, nil, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /agents/alfred?tab=%s: status=%d", tc.tab, resp.StatusCode)
+		}
+		assertStrictCSPHygiene(t, "GET /agents/alfred?tab="+tc.tab, body)
+		for _, w := range tc.want {
+			if !strings.Contains(body, w) {
+				t.Fatalf("tab %s missing %q", tc.tab, w)
+			}
+		}
+		for _, f := range tc.forbid {
+			if strings.Contains(body, f) {
+				t.Fatalf("tab %s leaked forbidden string %q", tc.tab, f)
+			}
+		}
+	}
+
+	// 2. Flow 3 Preview: with secret-note.md present in Memory, preview reports secret_blocks!
+	prevWithSecResp, prevWithSecBody := env.do(http.MethodPost, "/agents/alfred/migrate/preview", strings.NewReader(`{"target":{"kind":"grokbot"},"mode":"copy","categories":{"instructions":true,"memory":true,"skills":true,"routines":true,"mcp":true}}`), map[string]string{
+		"Content-Type":   "application/json",
+		"Accept":         "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": env.csrf,
+	})
+	if prevWithSecResp.StatusCode != http.StatusOK {
+		t.Fatalf("preview with secret: status=%d body=%s", prevWithSecResp.StatusCode, prevWithSecBody)
+	}
+	if !strings.Contains(prevWithSecBody, "memory/secret-note.md") {
+		t.Fatalf("preview expected secret_blocks for memory/secret-note.md, got: %s", prevWithSecBody)
+	}
+
+	// Remove the secret-bearing note so clean migration and bundle export succeed!
+	if rmErr := os.Remove(filepath.Join(env.state.Sources.Knowledge, "workspaces", "alfred", "memory", "secret-note.md")); rmErr != nil {
+		t.Fatalf("remove secret-note.md: %v", rmErr)
+	}
+	repo, err := git.Open(env.state.Sources.Knowledge)
+	if err != nil {
+		t.Fatalf("git.Open: %v", err)
+	}
+	if _, cmErr := repo.CommitPaths([]string{"workspaces/alfred/memory/secret-note.md"}, "Remove secret note before migration", ""); cmErr != nil {
+		t.Fatalf("CommitPaths: %v", cmErr)
+	}
+	if cErr := repo.Close(); cErr != nil {
+		t.Fatalf("close repo: %v", cErr)
+	}
+	env.state.Invalidate()
+
+	// 3. Flow 3 Preview clean -> returns plan_hash and compatibility counts.
+	prevResp, prevBody := env.do(http.MethodPost, "/agents/alfred/migrate/preview", strings.NewReader(`{"target":{"kind":"grokbot"},"mode":"move","categories":{"instructions":true,"memory":true,"skills":true,"routines":true,"mcp":true}}`), map[string]string{
+		"Content-Type":   "application/json",
+		"Accept":         "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": env.csrf,
+	})
+	if prevResp.StatusCode != http.StatusOK {
+		t.Fatalf("clean preview: status=%d body=%s", prevResp.StatusCode, prevBody)
+	}
+	var previewJSON struct {
+		PlanHash     string `json:"plan_hash"`
+		FileCount    int    `json:"file_count"`
+		ExactCount   int    `json:"exact_count"`
+		AdaptedCount int    `json:"adapted_count"`
+	}
+	if decErr := json.Unmarshal([]byte(prevBody), &previewJSON); decErr != nil || previewJSON.PlanHash == "" || previewJSON.FileCount == 0 {
+		t.Fatalf("unexpected clean preview JSON: %v body=%s", decErr, prevBody)
+	}
+
+	// 4. Flow 3 Portable Bundle Export: owner session + NoCompress + safe zip headers + valid archive.
+	zipResp, zipBody := env.do(http.MethodGet, "/agents/alfred/bundle.zip", nil, map[string]string{
+		"Accept-Encoding": "gzip",
+	})
+	if zipResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/alfred/bundle.zip: status=%d", zipResp.StatusCode)
+	}
+	if zipResp.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("bundle.zip must set NoCompress, got %q", zipResp.Header.Get("Content-Encoding"))
+	}
+	if ct := zipResp.Header.Get("Content-Type"); ct != "application/zip" {
+		t.Fatalf("bundle.zip Content-Type = %q want application/zip", ct)
+	}
+	if cd := zipResp.Header.Get("Content-Disposition"); cd != `attachment; filename="alfred-bundle.zip"` {
+		t.Fatalf("bundle.zip Content-Disposition = %q", cd)
+	}
+	if cc := zipResp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("bundle.zip Cache-Control = %q want no-store", cc)
+	}
+	zr, zErr := zip.NewReader(bytes.NewReader([]byte(zipBody)), int64(len(zipBody)))
+	if zErr != nil || len(zr.File) == 0 {
+		t.Fatalf("bundle.zip invalid archive: err=%v files=%d", zErr, len(zr.File))
+	}
+
+	// 5. Flow 3 Execute Migration (Move mode): creates target GrokBot workspace, pauses source, records undo SHA!
+	migResp, migBody := env.do(http.MethodPost, "/agents/alfred/migrate", strings.NewReader(`{"target":{"kind":"grokbot"},"mode":"move","categories":{"instructions":true,"memory":true,"skills":true,"routines":true,"mcp":true},"plan_hash":"`+previewJSON.PlanHash+`"}`), map[string]string{
+		"Content-Type":   "application/json",
+		"Accept":         "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": env.csrf,
+	})
+	if migResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /agents/alfred/migrate: status=%d body=%s", migResp.StatusCode, migBody)
+	}
+	var migOut struct {
+		OK          bool   `json:"ok"`
+		UndoSHA     string `json:"undo_sha"`
+		MovedSource bool   `json:"moved_source"`
+		TargetHref  string `json:"target_href"`
+	}
+	if decErr := json.Unmarshal([]byte(migBody), &migOut); decErr != nil || !migOut.OK || migOut.UndoSHA == "" || !migOut.MovedSource || migOut.TargetHref == "" {
+		t.Fatalf("unexpected migrate JSON: %v body=%s", decErr, migBody)
+	}
+
+	// Verify /agents/alfred now displays the Paused status pill AND Undo Migration banner!
+	afterMigResp, afterMigBody := env.do(http.MethodGet, "/agents/alfred", nil, nil)
+	if afterMigResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/alfred after migrate: status=%d", afterMigResp.StatusCode)
+	}
+	for _, want := range []string{"Paused", "Undo migration", `action="/agents/alfred/migrate/undo"`, migOut.UndoSHA[:10]} {
+		if !strings.Contains(afterMigBody, want) {
+			t.Fatalf("GET /agents/alfred after migrate missing %q", want)
+		}
+	}
+
+	// 6. Flow 3 Undo Migration: bad CSRF -> 403; valid CSRF -> restores pre-migration git state and clears Undo banner!
+	badUndo, _ := env.do(http.MethodPost, "/agents/alfred/migrate/undo", strings.NewReader(`{}`), map[string]string{
+		"Content-Type":   "application/json",
+		"Accept":         "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": "wrong",
+	})
+	if badUndo.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /agents/alfred/migrate/undo bad CSRF: status=%d want 403", badUndo.StatusCode)
+	}
+	undoResp, undoBody := env.do(http.MethodPost, "/agents/alfred/migrate/undo", strings.NewReader(`{}`), map[string]string{
+		"Content-Type":   "application/json",
+		"Accept":         "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": env.csrf,
+	})
+	if undoResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /agents/alfred/migrate/undo: status=%d body=%s", undoResp.StatusCode, undoBody)
+	}
+	afterUndoResp, afterUndoBody := env.do(http.MethodGet, "/agents/alfred?undone=1", nil, nil)
+	if afterUndoResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/alfred?undone=1: status=%d", afterUndoResp.StatusCode)
+	}
+	if !strings.Contains(afterUndoBody, "Migration undone.") {
+		t.Fatalf("expected undo flash banner after undo")
+	}
+	if strings.Contains(afterUndoBody, `id="agent-undo-banner"`) {
+		t.Fatalf("undo banner should be cleared after successful undo")
+	}
+}
+
+func TestHubAgentsSignInProbeAuthOrderZeroAgentsAndSelectionJSON(t *testing.T) {
+	env := newTestHub(t)
+
+	// 1. Unauthenticated malformed JSON to POST /agents/signin/probe must return 401/403
+	// BEFORE json.Unmarshal (never 400).
+	unauthResp, unauthBody := env.do(http.MethodPost, "/agents/signin/probe", strings.NewReader(`{not-valid-json`), map[string]string{
+		"Content-Type": "application/json",
+		"Accept":       "application/json",
+		"Origin":       env.origin,
+	})
+	if unauthResp.StatusCode != http.StatusUnauthorized && unauthResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unauthenticated malformed JSON probe: status=%d want 401 or 403 body=%s", unauthResp.StatusCode, unauthBody)
+	}
+
+	env.enrolAndSignIn()
+
+	// Bad CSRF + malformed JSON must also return 403 before json.Unmarshal.
+	badCSRFResp, badCSRFBody := env.do(http.MethodPost, "/agents/signin/probe", strings.NewReader(`{not-valid-json`), map[string]string{
+		"Content-Type":   "application/json",
+		"Accept":         "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": "wrong",
+	})
+	if badCSRFResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("bad CSRF malformed JSON probe: status=%d want 403 body=%s", badCSRFResp.StatusCode, badCSRFBody)
+	}
+
+	// 2. Non-JS form probe returning 0 agents renders a clear notice instead of an empty form.
+	emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, wErr := w.Write([]byte(`{"agents":[]}`)); wErr != nil {
+			t.Errorf("write empty agents: %v", wErr)
+		}
+	}))
+	defer emptySrv.Close()
+
+	emptyForm := url.Values{
+		"csrf":     {env.csrf},
+		"provider": {"grokbot"},
+		"endpoint": {emptySrv.URL},
+	}
+	emptyResp, emptyBody := env.do(http.MethodPost, "/agents/signin/probe", strings.NewReader(emptyForm.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+		"Accept":       "text/html",
+	})
+	if emptyResp.StatusCode != http.StatusOK {
+		t.Fatalf("empty non-JS probe: status=%d body=%s", emptyResp.StatusCode, emptyBody)
+	}
+	if !strings.Contains(emptyBody, "Connected to server, but no agents were returned.") {
+		t.Fatalf("empty non-JS probe missing zero-agents notice")
+	}
+
+	// 3. Non-JS form probe with percent-encoded secret%5Fvalue and special chars in DisplayName/Role
+	// populates SelectionJSON cleanly via json.Marshal (never raw printf %q).
+	expectedToken := "form-tok-" + strings.Repeat("7", 12)
+	specialSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+expectedToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, wErr := w.Write([]byte(`{"agents":[{"id":"nova-q","display_name":"Nova \"Prime\" O'Neil","role":"Lead & Ops"}]}`)); wErr != nil {
+			t.Errorf("write special agents: %v", wErr)
+		}
+	}))
+	defer specialSrv.Close()
+
+	encodedFormBody := "csrf=" + url.QueryEscape(env.csrf) +
+		"&provider=grokbot&endpoint=" + url.QueryEscape(specialSrv.URL) +
+		"&secret%5Fvalue=" + url.QueryEscape(expectedToken)
+	specResp, specBody := env.do(http.MethodPost, "/agents/signin/probe", strings.NewReader(encodedFormBody), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+		"Accept":       "text/html",
+	})
+	if specResp.StatusCode != http.StatusOK {
+		t.Fatalf("non-JS probe with percent-encoded secret key: status=%d body=%s", specResp.StatusCode, specBody)
+	}
+	if strings.Contains(specBody, expectedToken) {
+		t.Fatalf("non-JS probe echoed raw secret token")
+	}
+	if !strings.Contains(specBody, `name="selected_agent" value="{&#34;display_name&#34;:`) {
+		t.Fatalf("non-JS probe did not render json.Marshal SelectionJSON attribute")
+	}
+}
+
+func TestHubAgentsNonJSMigrationEmptyCategoriesAndBundleLink(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	seedAgentWorkspace(t, env, "alfred", "Alfred", map[string]string{
+		"INSTRUCTIONS.md": "# Alfred\n\nKeep briefs crisp.\n",
+	})
+
+	// 1. Non-JS migration section includes categories_present=1 and download + data-no-pjax on bundle link.
+	resp, body := env.do(http.MethodGet, "/agents/alfred?migrate=1", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/alfred?migrate=1: status=%d", resp.StatusCode)
+	}
+	for _, want := range []string{
+		`<input type="hidden" name="categories_present" value="1">`,
+		`href="/agents/alfred/bundle.zip" download="alfred-bundle.zip" data-no-pjax`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("GET /agents/alfred?migrate=1 missing %q", want)
+		}
+	}
+
+	// 2. Submitting categories_present=1 with zero category checkboxes returns 400 (not fallback to all categories).
+	emptyCatsForm := url.Values{
+		"csrf":               {env.csrf},
+		"categories_present": {"1"},
+		"target":             {"grokbot"},
+		"mode":               {"copy"},
+	}
+	migResp, migBody := env.do(http.MethodPost, "/agents/alfred/migrate", strings.NewReader(emptyCatsForm.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+		"Accept":       "text/html",
+	})
+	if migResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /agents/alfred/migrate with categories_present=1 and no categories: status=%d want 400 body=%s", migResp.StatusCode, migBody)
 	}
 }

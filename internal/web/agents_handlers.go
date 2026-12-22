@@ -1,23 +1,29 @@
 package web
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/secret"
+	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
+	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
@@ -58,21 +64,46 @@ func (s *Server) availableKeystoreNames() []string {
 	return names
 }
 
-func (s *Server) buildAgentsListView(snap *hubapi.Snapshot, openConnect bool, form webviews.AgentConnectForm) webviews.AgentsListView {
+func looksSensitiveInput(v string) bool {
+	if v == "" {
+		return false
+	}
+	if secret.LooksLikeSecret(v) {
+		return true
+	}
+	_, hasSecret := secret.FirstLine(v)
+	return hasSecret
+}
+
+func (s *Server) buildAgentsListView(
+	snap *hubapi.Snapshot,
+	openConnect bool,
+	expandDiscovery bool,
+	form webviews.AgentConnectForm,
+	signIn webviews.AgentSignInForm,
+	importBanner *webviews.AgentImportBanner,
+	justImportedSlug string,
+) webviews.AgentsListView {
 	states := s.agentStateMap()
 	rows := make([]webviews.AgentRow, 0, len(snap.Catalog.Workspaces))
 	syncedCount := 0
 	attentionCount := 0
+	routinesTotal := len(snap.Catalog.Routines)
 
 	for i := range snap.Catalog.Workspaces {
 		ws := &snap.Catalog.Workspaces[i]
 		files := webviews.WorkspaceAllFiles(ws)
+		hasInstr, notesCount, skillsCount, routinesCount, mcpCount := webviews.WorkspaceInventoryCounts(ws)
+		routinesTotal += routinesCount
 		var stPtr *coreagents.SyncState
 		if st, ok := states[ws.Config.Slug]; ok {
 			cp := st
 			stPtr = &cp
 		}
 		badge, lastTxt, errTxt := webviews.AgentSyncBadgeOf(stPtr, len(files), formatRelTime)
+		if ws.Config.Paused && badge.State != "error" && badge.State != "conflict" {
+			badge = webviews.AgentSyncBadge{State: "paused", LED: "locked", Label: "Paused", Detail: "Source paused"}
+		}
 		switch badge.State {
 		case "synced":
 			syncedCount++
@@ -80,49 +111,75 @@ func (s *Server) buildAgentsListView(snap *hubapi.Snapshot, openConnect bool, fo
 			attentionCount++
 		}
 		rows = append(rows, webviews.AgentRow{
-			Slug:         string(ws.Config.Slug),
-			DisplayName:  ws.Config.EffectiveDisplayName(),
-			Provider:     ws.Config.Provider.DisplayName(),
-			ProviderID:   ws.Config.Provider.ID(),
-			ModeLabel:    "Backup (read-only)",
-			Route:        webviews.AgentRouteSummary(ws.Config),
-			Sync:         badge,
-			LastSyncText: lastTxt,
-			FileCount:    len(files),
-			MemoryCount:  len(ws.Memory),
-			ChannelCount: len(ws.Channels),
-			RoutineCount: len(ws.Routines),
-			FlagCount:    len(ws.Flags),
-			ErrorText:    errTxt,
-			Href:         "/agents/" + string(ws.Config.Slug),
-			Icon:         webviews.IconPersistentAgent,
+			Slug:          string(ws.Config.Slug),
+			DisplayName:   ws.Config.EffectiveDisplayName(),
+			Provider:      ws.Config.Provider.DisplayName(),
+			ProviderID:    ws.Config.Provider.ID(),
+			ModeLabel:     "Backup (read-only)",
+			Route:         webviews.AgentRouteSummary(ws.Config),
+			Machine:       ws.Config.Machine,
+			Paused:        ws.Config.Paused,
+			MigratedTo:    ws.Config.MigratedTo,
+			Sync:          badge,
+			LastSyncText:  lastTxt,
+			FileCount:     len(files),
+			MemoryCount:   notesCount,
+			SkillCount:    skillsCount,
+			ChannelCount:  len(ws.Channels),
+			RoutineCount:  routinesCount,
+			MCPCount:      mcpCount,
+			FlagCount:     len(ws.Flags),
+			InventoryText: webviews.FormatAgentInventoryCounts(hasInstr, notesCount, skillsCount, routinesCount, mcpCount),
+			ErrorText:     errTxt,
+			Href:          "/agents/" + string(ws.Config.Slug),
+			MigrateHref:   "/agents/" + string(ws.Config.Slug) + "?migrate=1#migrate-agent",
+			JustImported:  justImportedSlug != "" && string(ws.Config.Slug) == justImportedSlug,
+			Icon:          webviews.IconPersistentAgent,
 		})
 	}
+
+	keystoreKeys := s.availableKeystoreNames()
 
 	if form.Provider == "" {
 		form.Provider = coreagents.ProviderOpenBot.ID()
 	}
 	form.Providers = webviews.AgentProvidersList(form.Provider)
 	form.Machines = s.state.KnownMachines()
-	form.KeystoreKeys = s.availableKeystoreNames()
+	form.KeystoreKeys = keystoreKeys
 	prov, pErr := coreagents.ParseProviderKind(form.Provider)
 	if pErr != nil {
 		prov = coreagents.ProviderOpenBot
 	}
 	form.CLISnippet = webviews.AgentCLISyncSnippet(form.Slug, prov)
 
+	if signIn.Provider == "" {
+		signIn.Provider = coreagents.ProviderGrokBot.ID()
+	}
+	signIn.KeystoreKeys = keystoreKeys
+
+	discoveredRaw := s.state.DiscoveredAgents()
+	discoveredGroups := webviews.GroupDiscoveredAgents(discoveredRaw, expandDiscovery)
+
 	return webviews.AgentsListView{
-		Rows:           rows,
-		TotalCount:     len(rows),
-		SyncedCount:    syncedCount,
-		AttentionCount: attentionCount,
-		OpenConnect:    openConnect,
-		Connect:        form,
-		ConnectHref:    "/agents?connect=1#connect-agent",
-		CancelHref:     "/agents",
-		CLISnippet:     webviews.AgentCLISyncSnippet("openbot-ops", coreagents.ProviderOpenBot),
-		Icon:           webviews.IconPersistentAgent,
-		SubagentIcon:   webviews.SectionIcon("Subagents"),
+		Rows:            rows,
+		TotalCount:      len(rows),
+		SyncedCount:     syncedCount,
+		AttentionCount:  attentionCount,
+		RoutinesTotal:   routinesTotal,
+		DiscoveredTotal: len(discoveredRaw),
+		Discovered:      discoveredGroups,
+		ImportBanner:    importBanner,
+		OpenConnect:     openConnect,
+		Connect:         form,
+		SignIn:          signIn,
+		ConnectHref:     "/agents?connect=1#connect-agent",
+		SignInHref:      "/agents?signin=1#platform-signin",
+		CancelHref:      "/agents",
+		RoutinesHref:    "/routines",
+		CLISnippet:      webviews.AgentCLISyncSnippet("openbot-ops", coreagents.ProviderOpenBot),
+		Icon:            webviews.IconPersistentAgent,
+		SubagentIcon:    webviews.SectionIcon("Subagents"),
+		RoutineIcon:     webviews.IconRoutines,
 	}
 }
 
@@ -136,22 +193,54 @@ func (s *Server) handleAgentsPageInner(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
+	q := r.URL.Query()
 	page := s.buildPageForRequest(r, "/agents", "Agents", snap, "global", false)
-	if removed := strings.TrimSpace(r.URL.Query().Get("removed")); removed != "" {
+
+	var importBanner *webviews.AgentImportBanner
+	justImportedSlug := ""
+	if rawImported := strings.TrimSpace(q.Get("imported")); rawImported != "" {
+		if n, pErr := strconv.Atoi(rawImported); pErr == nil && n > 0 {
+			var openHref, openName string
+			if rawFirst := strings.TrimSpace(q.Get("first")); rawFirst != "" {
+				if slug, sErr := kernel.NewSlug(rawFirst); sErr == nil {
+					if ws, found := webviews.FindWorkspaceBySlug(snap.Catalog.Workspaces, slug); found {
+						openHref = "/agents/" + string(slug)
+						openName = ws.Config.EffectiveDisplayName()
+						justImportedSlug = string(slug)
+					}
+				}
+			}
+			title := fmt.Sprintf("Imported %s", webviews.Plural(n, "agent", "agents"))
+			if n == 1 && openName != "" {
+				title = fmt.Sprintf("Imported %s", openName)
+			}
+			importBanner = &webviews.AgentImportBanner{
+				Title:         title,
+				Sub:           "Workspaces are backed up in Mixtape git. Private sign-in tokens stay encrypted on your Hub.",
+				OpenAgentHref: openHref,
+				OpenAgentName: openName,
+			}
+		}
+	} else if removed := strings.TrimSpace(q.Get("removed")); removed != "" {
 		if slug, okErr := kernel.NewSlug(removed); okErr == nil {
 			page.Flash = fmt.Sprintf("Disconnected %s and removed its backed-up workspace.", slug)
 		} else {
 			page.Flash = "Disconnected agent workspace."
 		}
-	} else if r.URL.Query().Get("sent") == "1" {
+	} else if q.Get("sent") == "1" {
 		page.Flash = "Saved"
 	}
 
-	openConnect := r.URL.Query().Get("connect") == "1"
+	openConnect := q.Get("connect") == "1"
+	expandDiscovery := q.Get("discover") == "1"
 	form := webviews.AgentConnectForm{
-		Provider: strings.TrimSpace(r.URL.Query().Get("provider")),
+		Provider: strings.TrimSpace(q.Get("provider")),
 	}
-	v := s.buildAgentsListView(snap, openConnect, form)
+	signIn := webviews.AgentSignInForm{
+		Open:     q.Get("signin") == "1",
+		Provider: strings.TrimSpace(q.Get("signin_provider")),
+	}
+	v := s.buildAgentsListView(snap, openConnect, expandDiscovery, form, signIn, importBanner, justImportedSlug)
 	page.Totals = fmt.Sprintf("%d connected", v.TotalCount)
 	s.renderPageForRequest(w, r, "agents.html", page, webviews.AgentsPage{
 		Page: page,
@@ -178,7 +267,7 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 	rawExternalID := strings.TrimSpace(formVals.Get("external_id"))
 	rawModel := strings.TrimSpace(formVals.Get("model"))
 	rawProviderName := strings.TrimSpace(formVals.Get("provider_name"))
-	allowTailnet := formVals.Get("allow_tailnet") == "1" || strings.EqualFold(formVals.Get("allow_tailnet"), "true") || strings.EqualFold(formVals.Get("allow_tailnet"), "on")
+	allowTailnet := isTruthyFormVal(formVals.Get("allow_tailnet"))
 
 	connectForm := webviews.AgentConnectForm{
 		Slug:         rawSlug,
@@ -193,47 +282,36 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 		AllowTailnet: allowTailnet,
 	}
 
-	looksSensitive := func(v string) bool {
-		if v == "" {
-			return false
-		}
-		if secret.LooksLikeSecret(v) {
-			return true
-		}
-		_, hasSecret := secret.FirstLine(v)
-		return hasSecret
-	}
-
 	renderValidationErr := func(msg string) {
 		if wantsJSON(r.Header) {
 			writeJSONError(w, http.StatusBadRequest, msg)
 			return
 		}
-		if connectForm.SecretKey != "" && (!coreagents.ValidSecretKeyName(connectForm.SecretKey) || looksSensitive(connectForm.SecretKey)) {
+		if connectForm.SecretKey != "" && (!coreagents.ValidSecretKeyName(connectForm.SecretKey) || looksSensitiveInput(connectForm.SecretKey)) {
 			connectForm.SecretKey = ""
 		}
-		if connectForm.Endpoint != "" && (strings.Contains(connectForm.Endpoint, "@") || looksSensitive(connectForm.Endpoint)) {
+		if connectForm.Endpoint != "" && (strings.Contains(connectForm.Endpoint, "@") || looksSensitiveInput(connectForm.Endpoint)) {
 			connectForm.Endpoint = ""
 		}
-		if looksSensitive(connectForm.Slug) {
+		if looksSensitiveInput(connectForm.Slug) {
 			connectForm.Slug = ""
 		}
-		if looksSensitive(connectForm.Provider) {
+		if looksSensitiveInput(connectForm.Provider) {
 			connectForm.Provider = coreagents.ProviderOpenBot.ID()
 		}
-		if looksSensitive(connectForm.DisplayName) {
+		if looksSensitiveInput(connectForm.DisplayName) {
 			connectForm.DisplayName = ""
 		}
-		if looksSensitive(connectForm.Machine) {
+		if looksSensitiveInput(connectForm.Machine) {
 			connectForm.Machine = ""
 		}
-		if looksSensitive(connectForm.ExternalID) {
+		if looksSensitiveInput(connectForm.ExternalID) {
 			connectForm.ExternalID = ""
 		}
-		if looksSensitive(connectForm.Model) {
+		if looksSensitiveInput(connectForm.Model) {
 			connectForm.Model = ""
 		}
-		if looksSensitive(connectForm.ProviderName) {
+		if looksSensitiveInput(connectForm.ProviderName) {
 			connectForm.ProviderName = ""
 		}
 		snap, sErr := s.state.Snapshot()
@@ -243,7 +321,7 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 		}
 		page := s.buildPage(r.Header, "/agents", "Agents", snap, "global", false)
 		connectForm.Error = msg
-		v := s.buildAgentsListView(snap, true, connectForm)
+		v := s.buildAgentsListView(snap, true, false, connectForm, webviews.AgentSignInForm{}, nil, "")
 		page.Totals = fmt.Sprintf("%d connected", v.TotalCount)
 		s.renderPageStatus(w, http.StatusBadRequest, "agents.html", webviews.AgentsPage{
 			Page: page,
@@ -350,19 +428,449 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 	s.finishSave(w, r, "/agents/"+string(slug)+"?connected=1")
 }
 
+// ---------------------------------------------------------------- Flow 1A: Batch Import Discovered Agents
+
+func (s *Server) handleAgentsImportDiscovered(w http.ResponseWriter, r *http.Request) {
+	formVals, _, ok := s.requireOwnerForm(w, r)
+	if !ok {
+		return
+	}
+	selectedKeys := formVals["agent"]
+	if len(selectedKeys) == 0 {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Select at least one discovered agent to import.")
+		return
+	}
+
+	discovered := s.state.DiscoveredAgents()
+	byKey := make(map[string]coreagents.DiscoveredAgent, len(discovered))
+	for _, d := range discovered {
+		byKey[webviews.DiscoveredAgentKey(d)] = d
+	}
+
+	seen := make(map[string]struct{}, len(selectedKeys))
+	batchItems := make([]hubapi.AgentConnectRequest, 0, len(selectedKeys))
+	for _, rawKey := range selectedKeys {
+		key := strings.TrimSpace(rawKey)
+		if key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		d, found := byKey[key]
+		if !found {
+			continue
+		}
+		seen[key] = struct{}{}
+		batchItems = append(batchItems, hubapi.AgentConnectRequest{
+			// Leave Slug empty so BatchConnectAgents derives a collision-free slug
+			// automatically via DeriveWorkspaceSlug (zero hand-typed slugs!).
+			Provider:    d.Provider.ID(),
+			DisplayName: d.DisplayName,
+			Mode:        coreagents.SyncModeBackup.ID(),
+			Machine:     d.Machine,
+			Endpoint:    d.Endpoint,
+			ExternalID:  d.ExternalID,
+		})
+	}
+	if len(batchItems) == 0 {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "None of the selected discovered agents are still waiting to import.")
+		return
+	}
+
+	csrf := formVals.Get("csrf")
+	if csrf == "" {
+		csrf = csrfHeader(r.Header)
+	}
+	res, statusCode, bErr := s.state.BatchConnectAgents(
+		r.Context(),
+		hubapi.OwnerActor(r.Header, csrf),
+		hubapi.AgentBatchConnectRequest{Agents: batchItems, SyncNow: false},
+	)
+	if bErr != nil {
+		var ce *hubapi.ChangeError
+		if errors.As(bErr, &ce) {
+			hubapi.WriteChangeError(w, r, ce)
+			return
+		}
+		s.writeForbiddenOrJSON(w, r, statusCode, bErr.Error())
+		return
+	}
+
+	next := fmt.Sprintf("/agents?imported=%d", len(res.Connected))
+	if len(res.Connected) > 0 {
+		next += "&first=" + url.QueryEscape(res.Connected[0].Slug)
+	}
+	s.finishSave(w, r, next)
+}
+
+// ---------------------------------------------------------------- Flow 1B: Direct Platform Sign-In (Probe & Import)
+
+func (s *Server) handleAgentsSignInProbe(w http.ResponseWriter, r *http.Request) {
+	webauth.MarkNoCompress(w)
+	if s.state == nil || s.state.Writer == nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "This hub is read-only.")
+		return
+	}
+
+	var (
+		provider     string
+		endpoint     string
+		allowTailnet bool
+		secretKey    string
+		secretBuf    []byte
+		isJSONReq    bool
+	)
+	defer func() { clear(secretBuf) }()
+
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "application/json") {
+		isJSONReq = true
+		if _, ok := s.requireOwnerHeader(w, r); !ok {
+			return
+		}
+		rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, maxSmallJSONBytes+1))
+		defer clear(rawBody)
+		if readErr != nil {
+			writeJSONError(w, http.StatusBadRequest, "Invalid sign-in request.")
+			return
+		}
+		if int64(len(rawBody)) > maxSmallJSONBytes {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "Sign-in request exceeds size limit.")
+			return
+		}
+		var req hubapi.AgentProbeRequest
+		defer req.SecretValue.Clear()
+		if err := json.Unmarshal(rawBody, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "Invalid sign-in probe JSON.")
+			return
+		}
+		provider = strings.TrimSpace(req.Provider)
+		endpoint = strings.TrimSpace(req.Endpoint)
+		allowTailnet = req.AllowTailnet
+		secretKey = strings.TrimSpace(req.SecretKey)
+		if req.SecretValue.Len() > 0 {
+			secretBuf = append([]byte(nil), req.SecretValue.Bytes()...)
+		}
+	} else {
+		rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, maxSmallJSONBytes+1))
+		defer clear(rawBody)
+		if readErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid sign-in request.")
+			return
+		}
+		if int64(len(rawBody)) > maxSmallJSONBytes {
+			s.writeForbiddenOrJSON(w, r, http.StatusRequestEntityTooLarge, "Sign-in request exceeds size limit.")
+			return
+		}
+		vals, secBytes, pErr := parseFormBytesWithSecret(rawBody, "secret_value")
+		if pErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid sign-in form submission.")
+			return
+		}
+		secretBuf = secBytes
+		csrf := vals.Get("csrf")
+		if csrf == "" {
+			csrf = csrfHeader(r.Header)
+		}
+		if _, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.Origin, csrf); !ok {
+			s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Your session ended. Sign in again; nothing changed.")
+			return
+		}
+		provider = strings.TrimSpace(vals.Get("provider"))
+		endpoint = strings.TrimSpace(vals.Get("endpoint"))
+		allowTailnet = isTruthyFormVal(vals.Get("allow_tailnet"))
+		secretKey = strings.TrimSpace(vals.Get("secret_key"))
+	}
+
+	if provider == "" {
+		provider = coreagents.ProviderGrokBot.ID()
+	}
+
+	// Zero-terminal convenience: if the owner pasted a write-only sign-in token
+	// without specifying an explicit keystore key name, derive a clean, valid
+	// keystore key name automatically (never containing the token itself).
+	if len(bytes.TrimSpace(secretBuf)) > 0 && secretKey == "" {
+		secretKey = deriveAgentSecretKeyName(provider, endpoint, s.availableKeystoreNames())
+	}
+
+	res, statusCode, errMsg := s.state.ProbeRemoteAgents(
+		r.Context(),
+		provider,
+		endpoint,
+		allowTailnet,
+		secretKey,
+		secretBuf,
+		"",
+		"",
+	)
+	if errMsg != "" {
+		safeErr := webviews.SanitizeAgentError(errMsg)
+		if safeErr == "" {
+			safeErr = "Could not connect to the remote agent server."
+		}
+		if isJSONReq || wantsJSON(r.Header) {
+			writeJSONNoCompress(w, statusCode, map[string]string{"error": safeErr})
+			return
+		}
+		s.renderSignInFallback(w, r, statusCode, webviews.AgentSignInForm{
+			Open:         true,
+			Provider:     safeProviderID(provider),
+			Endpoint:     safeEchoEndpoint(endpoint),
+			AllowTailnet: allowTailnet,
+			SecretKey:    safeEchoSecretKey(secretKey),
+			Error:        safeErr,
+		})
+		return
+	}
+
+	if isJSONReq || wantsJSON(r.Header) {
+		writeJSONNoCompress(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"provider":      res.Provider,
+			"endpoint":      res.Endpoint,
+			"allow_tailnet": res.AllowTailnet,
+			"secret_key":    res.SecretKey,
+			"secret_saved":  res.SecretSaved,
+			"count":         len(res.Discovered),
+			"discovered":    res.Discovered,
+		})
+		return
+	}
+
+	probed := make([]webviews.DiscoveredAgentItem, 0, len(res.Discovered))
+	for _, d := range res.Discovered {
+		selJSON, mErr := json.Marshal(signInImportAgentSelection{
+			DisplayName: d.DisplayName,
+			ExternalID:  d.ExternalID,
+			Machine:     d.Machine,
+			Role:        d.Role,
+		})
+		if mErr != nil {
+			continue
+		}
+		probed = append(probed, webviews.DiscoveredAgentItem{
+			Key:           webviews.DiscoveredAgentKey(d),
+			DisplayName:   d.DisplayName,
+			Provider:      d.Provider.DisplayName(),
+			ProviderID:    d.Provider.ID(),
+			Role:          d.Role,
+			Machine:       d.Machine,
+			ExternalID:    d.ExternalID,
+			SuggestedSlug: string(d.SuggestedSlug),
+			Endpoint:      res.Endpoint,
+			NotesCount:    d.NotesCount,
+			SkillsCount:   d.SkillsCount,
+			RoutinesCount: d.RoutinesCount,
+			MCPCount:      d.MCPCount,
+			CountsSummary: webviews.FormatAgentInventoryCounts(true, d.NotesCount, d.SkillsCount, d.RoutinesCount, d.MCPCount),
+			SelectionJSON: string(selJSON),
+		})
+	}
+	probedHost := res.Endpoint
+	if u, uErr := url.Parse(res.Endpoint); uErr == nil && u.Host != "" {
+		probedHost = u.Host
+	}
+	var errNotice string
+	if len(probed) == 0 {
+		errNotice = "Connected to server, but no agents were returned."
+	}
+	s.renderSignInFallback(w, r, http.StatusOK, webviews.AgentSignInForm{
+		Open:         true,
+		Provider:     res.Provider,
+		Endpoint:     res.Endpoint,
+		AllowTailnet: res.AllowTailnet,
+		SecretKey:    res.SecretKey,
+		SecretSaved:  res.SecretSaved,
+		Error:        errNotice,
+		Probed:       probed,
+		ProbedHost:   probedHost,
+	})
+}
+
+func (s *Server) renderSignInFallback(w http.ResponseWriter, r *http.Request, status int, signIn webviews.AgentSignInForm) {
+	snap, sErr := s.state.Snapshot()
+	if sErr != nil {
+		writePlain(w, status, "Something went wrong.\n")
+		return
+	}
+	page := s.buildPage(r.Header, "/agents", "Agents", snap, "global", false)
+	v := s.buildAgentsListView(snap, false, false, webviews.AgentConnectForm{}, signIn, nil, "")
+	page.Totals = fmt.Sprintf("%d connected", v.TotalCount)
+	s.renderPageStatus(w, status, "agents.html", webviews.AgentsPage{
+		Page: page,
+		V:    v,
+	})
+}
+
+type signInImportJSONReq struct {
+	Provider     string                       `json:"provider"`
+	Endpoint     string                       `json:"endpoint"`
+	AllowTailnet bool                         `json:"allow_tailnet,omitempty"`
+	SecretKey    string                       `json:"secret_key,omitempty"`
+	Agents       []signInImportAgentSelection `json:"agents"`
+}
+
+type signInImportAgentSelection struct {
+	DisplayName string `json:"display_name"`
+	ExternalID  string `json:"external_id,omitempty"`
+	Machine     string `json:"machine,omitempty"`
+	Role        string `json:"role,omitempty"`
+}
+
+func (s *Server) handleAgentsSignInImport(w http.ResponseWriter, r *http.Request) {
+	if s.state == nil || s.state.Writer == nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "This hub is read-only.")
+		return
+	}
+
+	var (
+		provider     string
+		endpoint     string
+		allowTailnet bool
+		secretKey    string
+		csrf         string
+		selections   []signInImportAgentSelection
+		isJSONReq    bool
+	)
+
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "application/json") {
+		isJSONReq = true
+		if _, ok := s.requireOwnerHeader(w, r); !ok {
+			return
+		}
+		var req signInImportJSONReq
+		if err := decodeBoundedJSON(r, maxSmallJSONBytes, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "Invalid import request JSON.")
+			return
+		}
+		provider = strings.TrimSpace(req.Provider)
+		endpoint = strings.TrimSpace(req.Endpoint)
+		allowTailnet = req.AllowTailnet
+		secretKey = strings.TrimSpace(req.SecretKey)
+		selections = req.Agents
+		csrf = csrfHeader(r.Header)
+	} else {
+		formVals, _, ok := s.requireOwnerForm(w, r)
+		if !ok {
+			return
+		}
+		provider = strings.TrimSpace(formVals.Get("provider"))
+		endpoint = strings.TrimSpace(formVals.Get("endpoint"))
+		allowTailnet = isTruthyFormVal(formVals.Get("allow_tailnet"))
+		secretKey = strings.TrimSpace(formVals.Get("secret_key"))
+		csrf = formVals.Get("csrf")
+		if csrf == "" {
+			csrf = csrfHeader(r.Header)
+		}
+		for _, rawSel := range formVals["selected_agent"] {
+			var sel signInImportAgentSelection
+			if err := json.Unmarshal([]byte(rawSel), &sel); err == nil {
+				selections = append(selections, sel)
+			}
+		}
+	}
+
+	prov, pErr := coreagents.ParseProviderKind(provider)
+	if pErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Choose a supported agent provider (OpenBot, GrokBot, or Muse).")
+		return
+	}
+	if epErr := coreagents.ValidateEndpointWithOptions(endpoint, allowTailnet); epErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, epErr.Error())
+		return
+	}
+	if secretKey != "" && (!coreagents.ValidSecretKeyName(secretKey) || secret.LooksLikeSecret(secretKey)) {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid Hub keystore secret name.")
+		return
+	}
+	if len(selections) == 0 {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Select at least one remote agent to import.")
+		return
+	}
+
+	hostLabel := ""
+	if u, uErr := url.Parse(endpoint); uErr == nil && u.Hostname() != "" {
+		hostLabel = u.Hostname()
+	}
+
+	batchItems := make([]hubapi.AgentConnectRequest, 0, len(selections))
+	for _, sel := range selections {
+		name := strings.TrimSpace(sel.DisplayName)
+		extID := strings.TrimSpace(sel.ExternalID)
+		mach := strings.TrimSpace(sel.Machine)
+		if mach == "" {
+			mach = hostLabel
+		}
+		if looksSensitiveInput(name) || looksSensitiveInput(extID) || looksSensitiveInput(mach) {
+			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Agent metadata cannot contain secret-shaped values.")
+			return
+		}
+		batchItems = append(batchItems, hubapi.AgentConnectRequest{
+			Provider:     prov.ID(),
+			DisplayName:  name,
+			Mode:         coreagents.SyncModeBackup.ID(),
+			Machine:      mach,
+			Endpoint:     endpoint,
+			SecretKey:    secretKey,
+			ExternalID:   extID,
+			AllowTailnet: allowTailnet,
+		})
+	}
+
+	res, statusCode, bErr := s.state.BatchConnectAgents(
+		r.Context(),
+		hubapi.OwnerActor(r.Header, csrf),
+		hubapi.AgentBatchConnectRequest{Agents: batchItems, SyncNow: true},
+	)
+	if bErr != nil {
+		var ce *hubapi.ChangeError
+		if errors.As(bErr, &ce) {
+			hubapi.WriteChangeError(w, r, ce)
+			return
+		}
+		s.writeForbiddenOrJSON(w, r, statusCode, bErr.Error())
+		return
+	}
+
+	next := fmt.Sprintf("/agents?imported=%d", len(res.Connected))
+	if len(res.Connected) > 0 {
+		next += "&first=" + url.QueryEscape(res.Connected[0].Slug)
+	}
+	if isJSONReq || wantsJSON(r.Header) {
+		if s.state.Writer != nil {
+			hubapi.NudgeSync(s.state)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"count":     len(res.Connected),
+			"connected": res.Connected,
+			"redirect":  next,
+		})
+		return
+	}
+	s.finishSave(w, r, next)
+}
+
+// ---------------------------------------------------------------- Flow 2: Tabbed Agent Detail Inspector
+
 func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
 	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
 	if err != nil {
 		s.handleNotFound(w, r)
 		return
 	}
-	fileParam := strings.TrimSpace(r.URL.Query().Get("file"))
+	q := r.URL.Query()
+	fileParam := strings.TrimSpace(q.Get("file"))
 	if fileParam != "" {
 		if pathErr := coreagents.ValidateIndexedMarkdownPath(fileParam); pathErr != nil {
 			writePlain(w, http.StatusBadRequest, "Invalid workspace file path.\n")
 			return
 		}
 	}
+	tabParam := strings.TrimSpace(q.Get("tab"))
+	activeTab := webviews.NormalizeAgentTab(tabParam, fileParam)
 
 	snap, err := s.state.Snapshot()
 	if err != nil {
@@ -444,57 +952,392 @@ func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	readDisk := func(relPath string) (string, error) {
+		return webviews.ReadAgentWorkspaceMarkdown(s.state.Sources.Knowledge, slug, relPath)
+	}
+	hasInstr, notesCount, skillsCount, routinesCount, mcpCount := webviews.WorkspaceInventoryCounts(ws)
+	inventoryText := webviews.FormatAgentInventoryCounts(hasInstr, notesCount, skillsCount, routinesCount, mcpCount)
+	identityDocs, memoryItems, skillItems, skillsDoc, routineItems, mcpDoc := webviews.BuildAgentTabContent(ws, readDisk, s.state.Sources.Home, "")
+
 	stPtr := s.loadAgentState(slug)
 	badge, lastTxt, errTxt := webviews.AgentSyncBadgeOf(stPtr, len(allFiles), formatRelTime)
+	if ws.Config.Paused && badge.State != "error" && badge.State != "conflict" {
+		badge = webviews.AgentSyncBadge{State: "paused", LED: "locked", Label: "Paused", Detail: "Source paused"}
+	}
 	conflictCount := 0
+	undoSHA := ""
+	undoShortSHA := ""
 	if stPtr != nil {
 		conflictCount = len(stPtr.Conflicts)
+		undoSHA = strings.TrimSpace(stPtr.LastMigrationUndoSHA)
+		if len(undoSHA) > 10 {
+			undoShortSHA = undoSHA[:10]
+		} else {
+			undoShortSHA = undoSHA
+		}
 	}
 
 	page := s.buildPage(r.Header, "/agents", ws.Config.EffectiveDisplayName(), snap, "global", false)
 	page.IsDetail = true
 	page.BackHref = "/agents"
 	page.Totals = webviews.Plural(len(allFiles), "file", "files")
-	if r.URL.Query().Get("connected") == "1" {
+
+	var migrationBanner, migrationTargetHref, migrationTargetName string
+	if rawMigrated := strings.TrimSpace(q.Get("migrated")); rawMigrated != "" {
+		if tk, tkErr := coreagents.ParseMigrationTargetKind(rawMigrated); tkErr == nil {
+			migrationBanner = fmt.Sprintf("Migrated %s to %s with an automatic git restore point.", ws.Config.EffectiveDisplayName(), tk.DisplayName())
+			if rawTarget := strings.TrimSpace(q.Get("target_slug")); rawTarget != "" {
+				if tSlug, tsErr := kernel.NewSlug(rawTarget); tsErr == nil {
+					if tws, okTarget := webviews.FindWorkspaceBySlug(snap.Catalog.Workspaces, tSlug); okTarget {
+						migrationTargetHref = "/agents/" + string(tSlug)
+						migrationTargetName = tws.Config.EffectiveDisplayName()
+					}
+				}
+			}
+		}
+	} else if q.Get("undone") == "1" {
+		page.Flash = "Migration undone. Pre-migration snapshot restored cleanly in git."
+	} else if q.Get("connected") == "1" {
 		page.Flash = fmt.Sprintf("Connected %s in backup (read-only) mode.", ws.Config.EffectiveDisplayName())
-	} else if r.URL.Query().Get("sent") == "1" {
+	} else if q.Get("sent") == "1" {
 		page.Flash = "Saved"
 	}
+
+	sublineParts := make([]string, 0, 2)
+	if ws.Config.Machine != "" {
+		sublineParts = append(sublineParts, ws.Config.Machine)
+	}
+	if ws.Config.Model != "" {
+		sublineParts = append(sublineParts, ws.Config.Model)
+	} else if ws.Config.ProviderName != "" {
+		sublineParts = append(sublineParts, ws.Config.ProviderName)
+	}
+
+	migTargets, defaultDest := webviews.AgentMigrationTargets(ws.Config.Provider)
 
 	s.renderPage(w, "agent_detail.html", webviews.AgentDetailPage{
 		Page: page,
 		V: webviews.AgentDetailView{
-			Slug:             string(slug),
-			DisplayName:      ws.Config.EffectiveDisplayName(),
-			Provider:         ws.Config.Provider.DisplayName(),
-			ProviderID:       ws.Config.Provider.ID(),
-			ModeLabel:        "Synced backup (read-only)",
-			Machine:          ws.Config.Machine,
-			Endpoint:         ws.Config.Endpoint,
-			SecretKey:        ws.Config.SecretKey,
-			ExternalID:       ws.Config.ExternalID,
-			Model:            ws.Config.Model,
-			ProviderName:     ws.Config.ProviderName,
-			AllowTailnet:     ws.Config.AllowTailnet,
-			PollIntervalSecs: ws.Config.EffectivePollIntervalSecs(),
-			Sync:             badge,
-			LastSyncText:     lastTxt,
-			ErrorText:        errTxt,
-			ConflictCount:    conflictCount,
-			Files:            fileRows,
-			Selected:         preview,
-			FileCount:        len(allFiles),
-			MemoryCount:      len(ws.Memory),
-			ChannelCount:     len(ws.Channels),
-			RoutineCount:     len(ws.Routines),
-			FlagCount:        len(ws.Flags),
-			CLISyncSnippet:   webviews.AgentCLISyncSnippet(string(slug), ws.Config.Provider),
-			RemoveAction:     "/agents/" + string(slug) + "/remove",
-			InstructionsHref: "/instructions?scope=" + url.QueryEscape("agent:"+string(slug)),
-			MemoryHref:       "/memory?scope=" + url.QueryEscape("agent:"+string(slug)),
-			Icon:             webviews.IconPersistentAgent,
+			Slug:                string(slug),
+			DisplayName:         ws.Config.EffectiveDisplayName(),
+			Provider:            ws.Config.Provider.DisplayName(),
+			ProviderID:          ws.Config.Provider.ID(),
+			ModeLabel:           "Synced backup (read-only)",
+			Paused:              ws.Config.Paused,
+			MigratedTo:          ws.Config.MigratedTo,
+			Machine:             ws.Config.Machine,
+			Endpoint:            ws.Config.Endpoint,
+			SecretKey:           ws.Config.SecretKey,
+			ExternalID:          ws.Config.ExternalID,
+			Model:               ws.Config.Model,
+			ProviderName:        ws.Config.ProviderName,
+			AllowTailnet:        ws.Config.AllowTailnet,
+			PollIntervalSecs:    ws.Config.EffectivePollIntervalSecs(),
+			Sync:                badge,
+			LastSyncText:        lastTxt,
+			ErrorText:           errTxt,
+			ConflictCount:       conflictCount,
+			ActiveTab:           activeTab,
+			Tabs:                webviews.AgentDetailTabs(string(slug), activeTab, notesCount, skillsCount, routinesCount, mcpCount, len(allFiles)),
+			InventoryText:       inventoryText,
+			SublineText:         strings.Join(sublineParts, " · "),
+			IdentityDocs:        identityDocs,
+			MemoryItems:         memoryItems,
+			SkillItems:          skillItems,
+			SkillsDoc:           skillsDoc,
+			RoutineItems:        routineItems,
+			MCPDoc:              mcpDoc,
+			Files:               fileRows,
+			Selected:            preview,
+			FileCount:           len(allFiles),
+			MemoryCount:         notesCount,
+			SkillCount:          skillsCount,
+			ChannelCount:        len(ws.Channels),
+			RoutineCount:        routinesCount,
+			MCPCount:            mcpCount,
+			FlagCount:           len(ws.Flags),
+			CLISyncSnippet:      webviews.AgentCLISyncSnippet(string(slug), ws.Config.Provider),
+			RemoveAction:        "/agents/" + string(slug) + "/remove",
+			InstructionsHref:    "/instructions?scope=" + url.QueryEscape("agent:"+string(slug)),
+			MemoryHref:          "/memory?scope=" + url.QueryEscape("agent:"+string(slug)),
+			RoutinesHref:        "/routines?scope=" + url.QueryEscape("agent:"+string(slug)),
+			MigrateHref:         "/agents/" + string(slug) + "?migrate=1#migrate-agent",
+			BundleHref:          "/agents/" + string(slug) + "/bundle.zip",
+			MigrateAction:       "/agents/" + string(slug) + "/migrate",
+			MigratePreviewHref:  "/agents/" + string(slug) + "/migrate/preview",
+			MigrateUndoAction:   "/agents/" + string(slug) + "/migrate/undo",
+			OpenMigrate:         q.Get("migrate") == "1",
+			DefaultMigrateDest:  defaultDest,
+			MigrationTargets:    migTargets,
+			UndoSHA:             undoSHA,
+			UndoShortSHA:        undoShortSHA,
+			MigrationBanner:     migrationBanner,
+			MigrationTargetHref: migrationTargetHref,
+			MigrationTargetName: migrationTargetName,
+			Icon:                webviews.IconPersistentAgent,
+			RoutineIcon:         webviews.IconRoutines,
 		},
 	})
+}
+
+// ---------------------------------------------------------------- Flow 3: Cross-Platform Migration Preview, Execute, Undo & Bundle Export
+
+func (s *Server) parseWebMigrateRequest(w http.ResponseWriter, r *http.Request) (req hubapi.AgentMigrateRequest, csrf string, isJSON bool, ok bool) {
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "application/json") {
+		if _, authOK := s.requireOwnerHeader(w, r); !authOK {
+			return hubapi.AgentMigrateRequest{}, "", true, false
+		}
+		if err := decodeBoundedJSON(r, maxSmallJSONBytes, &req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "Invalid migration request JSON.")
+			return hubapi.AgentMigrateRequest{}, "", true, false
+		}
+		return req, csrfHeader(r.Header), true, true
+	}
+
+	formVals, _, authOK := s.requireOwnerForm(w, r)
+	if !authOK {
+		return hubapi.AgentMigrateRequest{}, "", false, false
+	}
+	csrf = formVals.Get("csrf")
+	if csrf == "" {
+		csrf = csrfHeader(r.Header)
+	}
+	tk, err := coreagents.ParseMigrationTargetKind(formVals.Get("target"))
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
+		return hubapi.AgentMigrateRequest{}, "", false, false
+	}
+	var targetSlug kernel.Slug
+	if rawTS := strings.TrimSpace(formVals.Get("target_slug")); rawTS != "" {
+		ts, tsErr := kernel.NewSlug(rawTS)
+		if tsErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Target workspace slug must be lowercase a-z, 0-9, and single hyphens.")
+			return hubapi.AgentMigrateRequest{}, "", false, false
+		}
+		targetSlug = ts
+	}
+	var cats *coreagents.MigrationCategories
+	if rawCats := formVals["category"]; len(rawCats) > 0 {
+		parsed, cErr := hubapi.ParseMigrationCategoriesSlice(rawCats)
+		if cErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, cErr.Error())
+			return hubapi.AgentMigrateRequest{}, "", false, false
+		}
+		cats = &parsed
+	} else if formVals.Get("categories_present") == "1" {
+		empty := coreagents.MigrationCategories{}
+		cats = &empty
+	}
+	req = hubapi.AgentMigrateRequest{
+		Target: coreagents.MigrationTarget{
+			Kind:        tk,
+			Slug:        targetSlug,
+			DisplayName: strings.TrimSpace(formVals.Get("display_name")),
+			Machine:     strings.TrimSpace(formVals.Get("machine")),
+		},
+		Mode:       strings.TrimSpace(formVals.Get("mode")),
+		Categories: cats,
+		PlanHash:   strings.TrimSpace(formVals.Get("plan_hash")),
+	}
+	return req, csrf, false, true
+}
+
+func (s *Server) handleAgentMigratePreview(w http.ResponseWriter, r *http.Request) {
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+	req, _, _, ok := s.parseWebMigrateRequest(w, r)
+	if !ok {
+		return
+	}
+	mode := coreagents.MigrationCopy
+	if strings.TrimSpace(req.Mode) != "" {
+		parsedMode, mErr := coreagents.ParseMigrationMode(req.Mode)
+		if mErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, mErr.Error())
+			return
+		}
+		mode = parsedMode
+	}
+	cats := coreagents.AllMigrationCategories()
+	if req.Categories != nil {
+		cats = *req.Categories
+	}
+	if !cats.Any() {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Select at least one category to migrate.")
+		return
+	}
+	plan, statusCode, pErr := s.state.PreviewAgentMigration(slug, req.Target, mode, cats)
+	if pErr != nil {
+		s.writeForbiddenOrJSON(w, r, statusCode, pErr.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, hubapi.MigrationPlanSummaryMap(plan))
+}
+
+func (s *Server) handleAgentMigrateExecute(w http.ResponseWriter, r *http.Request) {
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+	req, csrf, isJSON, ok := s.parseWebMigrateRequest(w, r)
+	if !ok {
+		return
+	}
+
+	res, statusCode, mErr := s.state.ExecuteAgentMigration(
+		r.Context(),
+		hubapi.OwnerActor(r.Header, csrf),
+		slug,
+		req,
+	)
+	if mErr != nil {
+		var ce *hubapi.ChangeError
+		if errors.As(mErr, &ce) {
+			hubapi.WriteChangeError(w, r, ce)
+			return
+		}
+		s.writeForbiddenOrJSON(w, r, statusCode, mErr.Error())
+		return
+	}
+
+	targetHref := ""
+	targetName := res.Plan.Target.Kind.DisplayName()
+	if res.Plan.Target.Kind == coreagents.TargetMixtapeGlobal {
+		targetHref = "/instructions"
+	} else if res.Plan.Target.Slug != "" {
+		targetHref = "/agents/" + string(res.Plan.Target.Slug)
+		if res.Plan.Target.DisplayName != "" {
+			targetName = res.Plan.Target.DisplayName
+		}
+	}
+
+	if isJSON || wantsJSON(r.Header) {
+		if s.state.Writer != nil {
+			hubapi.NudgeSync(s.state)
+		}
+		summary := hubapi.MigrationPlanSummaryMap(res.Plan)
+		summary["ok"] = true
+		summary["undo_sha"] = res.UndoSHA
+		summary["commit_sha"] = res.Outcome.SHA
+		summary["moved_source"] = res.MovedSrc
+		summary["target_href"] = targetHref
+		summary["target_name"] = targetName
+		writeJSON(w, http.StatusOK, summary)
+		return
+	}
+
+	next := "/agents/" + string(slug) + "?migrated=" + url.QueryEscape(res.Plan.Target.Kind.ID())
+	if res.Plan.Target.Slug != "" {
+		next += "&target_slug=" + url.QueryEscape(string(res.Plan.Target.Slug))
+	}
+	s.finishSave(w, r, next)
+}
+
+func (s *Server) handleAgentMigrateUndo(w http.ResponseWriter, r *http.Request) {
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+
+	var (
+		csrf   string
+		isJSON bool
+	)
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "application/json") || (ct == "" && wantsJSON(r.Header)) {
+		isJSON = true
+		if _, ok := s.requireOwnerHeader(w, r); !ok {
+			return
+		}
+		csrf = csrfHeader(r.Header)
+	} else {
+		formVals, _, ok := s.requireOwnerForm(w, r)
+		if !ok {
+			return
+		}
+		csrf = formVals.Get("csrf")
+		if csrf == "" {
+			csrf = csrfHeader(r.Header)
+		}
+	}
+
+	res, statusCode, uErr := s.state.UndoAgentMigration(
+		r.Context(),
+		hubapi.OwnerActor(r.Header, csrf),
+		slug,
+	)
+	if uErr != nil {
+		var ce *hubapi.ChangeError
+		if errors.As(uErr, &ce) {
+			hubapi.WriteChangeError(w, r, ce)
+			return
+		}
+		s.writeForbiddenOrJSON(w, r, statusCode, uErr.Error())
+		return
+	}
+
+	next := "/agents/" + string(slug) + "?undone=1"
+	if isJSON || wantsJSON(r.Header) {
+		if s.state.Writer != nil {
+			hubapi.NudgeSync(s.state)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                true,
+			"restored_from_sha": res.RestoredFromSHA,
+			"restored_paths":    res.RestoredPaths,
+			"redirect":          next,
+		})
+		return
+	}
+	s.finishSave(w, r, next)
+}
+
+func (s *Server) handleAgentBundleZip(w http.ResponseWriter, r *http.Request) {
+	webauth.MarkNoCompress(w)
+	if s.state == nil || s.state.Writer == nil {
+		writePlain(w, http.StatusNotFound, "This hub is read-only.\n")
+		return
+	}
+	if _, ok := s.state.Writer.Auth.Session(r.Header); !ok {
+		if wantsJSON(r.Header) {
+			writeJSONError(w, http.StatusForbidden, "Sign in with a passkey first.")
+			return
+		}
+		http.Redirect(w, r, webauth.SignInHref(r.URL.RequestURI()), http.StatusSeeOther) // #nosec G710 -- SignInHref returns validated relative path
+		return
+	}
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		s.handleNotFound(w, r)
+		return
+	}
+	cats := coreagents.AllMigrationCategories()
+	if rawCats := strings.TrimSpace(r.URL.Query().Get("categories")); rawCats != "" {
+		parsedCats, cErr := hubapi.ParseMigrationCategoriesSlice(strings.Split(rawCats, ","))
+		if cErr != nil {
+			writePlain(w, http.StatusBadRequest, cErr.Error()+"\n")
+			return
+		}
+		cats = parsedCats
+	}
+	zipBytes, statusCode, zErr := s.state.BuildPortableBundleZip(slug, cats)
+	if zErr != nil {
+		writePlain(w, statusCode, zErr.Error()+"\n")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-bundle.zip"`, slug))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	ignoreErr(writeAll(w, zipBytes))
 }
 
 func (s *Server) handleAgentRemove(w http.ResponseWriter, r *http.Request) {
@@ -569,6 +1412,155 @@ func (s *Server) handleAgentRemove(w http.ResponseWriter, r *http.Request) {
 		ignoreErr(delErr)
 	}
 	s.finishSave(w, r, "/agents?removed="+url.QueryEscape(string(slug)))
+}
+
+// ---------------------------------------------------------------- Helpers
+
+func isTruthyFormVal(v string) bool {
+	trimmed := strings.TrimSpace(v)
+	return trimmed == "1" || strings.EqualFold(trimmed, "true") || strings.EqualFold(trimmed, "on")
+}
+
+func safeProviderID(raw string) string {
+	if p, err := coreagents.ParseProviderKind(raw); err == nil {
+		return p.ID()
+	}
+	return coreagents.ProviderGrokBot.ID()
+}
+
+func safeEchoEndpoint(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.Contains(trimmed, "@") || looksSensitiveInput(trimmed) {
+		return ""
+	}
+	return trimmed
+}
+
+func safeEchoSecretKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !coreagents.ValidSecretKeyName(trimmed) || looksSensitiveInput(trimmed) {
+		return ""
+	}
+	return trimmed
+}
+
+// deriveAgentSecretKeyName computes a safe, valid Hub keystore key name for a
+// write-only sign-in token when the user did not supply a manual key name.
+func deriveAgentSecretKeyName(provider, endpoint string, existing []string) string {
+	prov := safeProviderID(provider)
+	hostPart := "remote"
+	if u, err := url.Parse(strings.TrimSpace(endpoint)); err == nil && u.Hostname() != "" {
+		var b strings.Builder
+		lastDash := true
+		for _, r := range strings.ToLower(u.Hostname()) {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				b.WriteRune(r)
+				lastDash = false
+			} else if !lastDash {
+				b.WriteByte('-')
+				lastDash = true
+			}
+			if b.Len() >= 28 {
+				break
+			}
+		}
+		if cleaned := strings.Trim(b.String(), "-"); cleaned != "" {
+			hostPart = cleaned
+		}
+	}
+	base := prov + "-" + hostPart + "-token"
+	if len(base) > 56 {
+		base = strings.TrimRight(base[:56], "-")
+	}
+	taken := make(map[string]struct{}, len(existing))
+	for _, n := range existing {
+		taken[n] = struct{}{}
+	}
+	if _, exists := taken[base]; !exists && coreagents.ValidSecretKeyName(base) && gateway.ValidKeyName(base) && !secret.LooksLikeSecret(base) {
+		return base
+	}
+	for n := 2; n < 1000; n++ {
+		cand := fmt.Sprintf("%s-%d", base, n)
+		if _, exists := taken[cand]; !exists && coreagents.ValidSecretKeyName(cand) && gateway.ValidKeyName(cand) && !secret.LooksLikeSecret(cand) {
+			return cand
+		}
+	}
+	return prov + "-agent-token"
+}
+
+// parseFormBytesWithSecret parses an application/x-www-form-urlencoded body
+// directly from bytes, extracting secretField into a wipeable []byte without
+// ever creating an immutable Go string holding the secret value.
+func parseFormBytesWithSecret(raw []byte, secretField string) (url.Values, []byte, error) {
+	vals := make(url.Values)
+	var secretOut []byte
+	for _, pair := range bytes.Split(raw, []byte("&")) {
+		if len(pair) == 0 {
+			continue
+		}
+		kRaw, vRaw, _ := bytes.Cut(pair, []byte("="))
+		k, kErr := url.QueryUnescape(string(kRaw))
+		if kErr != nil {
+			clear(secretOut)
+			return nil, nil, kErr
+		}
+		if k == secretField {
+			decoded, err := urlQueryUnescapeBytes(vRaw)
+			if err != nil {
+				clear(secretOut)
+				return nil, nil, err
+			}
+			clear(secretOut)
+			secretOut = decoded
+			continue
+		}
+		v, vErr := url.QueryUnescape(string(vRaw))
+		if vErr != nil {
+			clear(secretOut)
+			return nil, nil, vErr
+		}
+		vals.Add(k, v)
+	}
+	return vals, secretOut, nil
+}
+
+func urlQueryUnescapeBytes(in []byte) ([]byte, error) {
+	out := make([]byte, 0, len(in))
+	for i := 0; i < len(in); i++ {
+		switch in[i] {
+		case '+':
+			out = append(out, ' ')
+		case '%':
+			if i+2 >= len(in) {
+				clear(out)
+				return nil, errors.New("invalid percent-encoding")
+			}
+			hi, ok1 := fromHexByte(in[i+1])
+			lo, ok2 := fromHexByte(in[i+2])
+			if !ok1 || !ok2 {
+				clear(out)
+				return nil, errors.New("invalid percent-encoding")
+			}
+			out = append(out, (hi<<4)|lo)
+			i += 2
+		default:
+			out = append(out, in[i])
+		}
+	}
+	return out, nil
+}
+
+func fromHexByte(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 func ensureAgentSubdirsNoSymlink(root *safefs.Root, relDir string) error {

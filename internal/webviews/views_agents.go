@@ -26,22 +26,84 @@ type AgentSyncBadge struct {
 
 // AgentRow is one connected workspace card/row on /agents.
 type AgentRow struct {
-	Slug         string
-	DisplayName  string
-	Provider     string
+	Slug          string
+	DisplayName   string
+	Provider      string
+	ProviderID    string
+	ModeLabel     string
+	Route         string
+	Machine       string
+	Paused        bool
+	MigratedTo    string
+	Sync          AgentSyncBadge
+	LastSyncText  string
+	FileCount     int
+	MemoryCount   int
+	SkillCount    int
+	ChannelCount  int
+	RoutineCount  int
+	MCPCount      int
+	FlagCount     int
+	InventoryText string
+	ErrorText     string
+	Href          string
+	MigrateHref   string
+	JustImported  bool
+	Icon          template.HTML
+}
+
+// DiscoveredAgentItem is one selectable unimported agent inside a Discovery Card.
+type DiscoveredAgentItem struct {
+	Key           string
+	DisplayName   string
+	Provider      string
+	ProviderID    string
+	Role          string
+	Machine       string
+	ExternalID    string
+	SuggestedSlug string
+	Endpoint      string
+	NotesCount    int
+	SkillsCount   int
+	RoutinesCount int
+	MCPCount      int
+	CountsSummary string
+	SelectionJSON string
+}
+
+// DiscoveredAgentGroup groups unimported discovered agents by (Provider, Machine).
+type DiscoveredAgentGroup struct {
+	ID           string
+	ProviderName string
 	ProviderID   string
-	ModeLabel    string
-	Route        string
-	Sync         AgentSyncBadge
-	LastSyncText string
-	FileCount    int
-	MemoryCount  int
-	ChannelCount int
-	RoutineCount int
-	FlagCount    int
-	ErrorText    string
-	Href         string
-	Icon         template.HTML
+	Machine      string
+	Count        int
+	ReadyLabel   string
+	Open         bool
+	Items        []DiscoveredAgentItem
+}
+
+// AgentImportBanner renders the post-import confirmation banner with direct Open CTA.
+type AgentImportBanner struct {
+	Title         string
+	Sub           string
+	OpenAgentHref string
+	OpenAgentName string
+}
+
+// AgentSignInForm holds non-JS progressive state and options for the Direct
+// Platform Sign-In flow (Flow 1B).
+type AgentSignInForm struct {
+	Open         bool
+	Provider     string
+	Endpoint     string
+	AllowTailnet bool
+	SecretKey    string
+	Error        string
+	KeystoreKeys []string
+	Probed       []DiscoveredAgentItem
+	ProbedHost   string
+	SecretSaved  bool
 }
 
 // AgentProviderOption is one selectable provider in the Connect Agent form.
@@ -75,17 +137,25 @@ type AgentConnectForm struct {
 
 // AgentsListView is the view model body for agents.html.
 type AgentsListView struct {
-	Rows           []AgentRow
-	TotalCount     int
-	SyncedCount    int
-	AttentionCount int
-	OpenConnect    bool
-	Connect        AgentConnectForm
-	ConnectHref    string
-	CancelHref     string
-	CLISnippet     string
-	Icon           template.HTML
-	SubagentIcon   template.HTML
+	Rows            []AgentRow
+	TotalCount      int
+	SyncedCount     int
+	AttentionCount  int
+	RoutinesTotal   int
+	DiscoveredTotal int
+	Discovered      []DiscoveredAgentGroup
+	ImportBanner    *AgentImportBanner
+	OpenConnect     bool
+	Connect         AgentConnectForm
+	SignIn          AgentSignInForm
+	ConnectHref     string
+	SignInHref      string
+	CancelHref      string
+	RoutinesHref    string
+	CLISnippet      string
+	Icon            template.HTML
+	SubagentIcon    template.HTML
+	RoutineIcon     template.HTML
 }
 
 // AgentsPage is the full-page view model for agents.html.
@@ -120,37 +190,116 @@ type AgentFilePreview struct {
 	Path         string
 }
 
+// AgentDetailTab is one segmented tab on /agents/{slug}.
+type AgentDetailTab struct {
+	ID       string
+	Label    string
+	Count    int
+	HasCount bool
+	Href     string
+	Active   bool
+}
+
+// AgentSkillEntry represents one skill listed in an agent workspace's Skills tab.
+type AgentSkillEntry struct {
+	Name        string
+	Description string
+	Portable    bool
+	SourceLabel string
+}
+
+// AgentRoutineEntry represents one routine Markdown file inside an agent workspace.
+type AgentRoutineEntry struct {
+	RelPath      string
+	Name         string
+	Schedule     string
+	Snippet      string
+	SizeLabel    string
+	Href         string
+	BodyWithheld bool
+	Risk         Risk
+}
+
+// AgentMemoryEntry represents one memory note inside an agent workspace's Memory tab.
+type AgentMemoryEntry struct {
+	RelPath      string
+	Name         string
+	Category     string
+	Snippet      string
+	SizeLabel    string
+	Href         string
+	BodyWithheld bool
+	Risk         Risk
+}
+
+// AgentMigrationTargetOpt is one destination card option in Flow 3.
+type AgentMigrationTargetOpt struct {
+	ID       string
+	Title    string
+	Desc     string
+	Selected bool
+}
+
 // AgentDetailView is the view model body for agent_detail.html.
 type AgentDetailView struct {
-	Slug             string
-	DisplayName      string
-	Provider         string
-	ProviderID       string
-	ModeLabel        string
-	Machine          string
-	Endpoint         string
-	SecretKey        string
-	ExternalID       string
-	Model            string
-	ProviderName     string
-	AllowTailnet     bool
-	PollIntervalSecs uint32
-	Sync             AgentSyncBadge
-	LastSyncText     string
-	ErrorText        string
-	ConflictCount    int
-	Files            []AgentFileRow
-	Selected         *AgentFilePreview
-	FileCount        int
-	MemoryCount      int
-	ChannelCount     int
-	RoutineCount     int
-	FlagCount        int
-	CLISyncSnippet   string
-	RemoveAction     string
-	InstructionsHref string
-	MemoryHref       string
-	Icon             template.HTML
+	Slug                string
+	DisplayName         string
+	Provider            string
+	ProviderID          string
+	ModeLabel           string
+	Paused              bool
+	MigratedTo          string
+	Machine             string
+	Endpoint            string
+	SecretKey           string
+	ExternalID          string
+	Model               string
+	ProviderName        string
+	AllowTailnet        bool
+	PollIntervalSecs    uint32
+	Sync                AgentSyncBadge
+	LastSyncText        string
+	ErrorText           string
+	ConflictCount       int
+	ActiveTab           string
+	Tabs                []AgentDetailTab
+	InventoryText       string
+	SublineText         string
+	IdentityDocs        []AgentFilePreview
+	MemoryItems         []AgentMemoryEntry
+	SkillItems          []AgentSkillEntry
+	SkillsDoc           *AgentFilePreview
+	RoutineItems        []AgentRoutineEntry
+	MCPDoc              *AgentFilePreview
+	Files               []AgentFileRow
+	Selected            *AgentFilePreview
+	FileCount           int
+	MemoryCount         int
+	SkillCount          int
+	ChannelCount        int
+	RoutineCount        int
+	MCPCount            int
+	FlagCount           int
+	CLISyncSnippet      string
+	RemoveAction        string
+	InstructionsHref    string
+	MemoryHref          string
+	RoutinesHref        string
+	MigrateHref         string
+	BundleHref          string
+	MigrateAction       string
+	MigratePreviewHref  string
+	MigrateUndoAction   string
+	OpenMigrate         bool
+	DefaultMigrateDest  string
+	MigrationTargets    []AgentMigrationTargetOpt
+	UndoSHA             string
+	UndoShortSHA        string
+	MigrationBanner     string
+	MigrationTargetHref string
+	MigrationTargetName string
+	Icon                template.HTML
+	RoutineIcon         template.HTML
 }
 
 // AgentDetailPage is the full-page view model for agent_detail.html.
@@ -206,25 +355,432 @@ func AgentProvidersList(selected string) []AgentProviderOption {
 		{
 			ID:      coreagents.ProviderOpenBot.ID(),
 			Name:    coreagents.ProviderOpenBot.DisplayName(),
-			Desc:    "Paired machine local SQLite + workspace collector or endpoint backup.",
+			Desc:    "Self-hosted agents on your paired machines or network.",
 			Ready:   true,
 			Checked: selected == coreagents.ProviderOpenBot.ID(),
 		},
 		{
 			ID:      coreagents.ProviderGrokBot.ID(),
 			Name:    coreagents.ProviderGrokBot.DisplayName(),
-			Desc:    "Persistent workspace backup adapter (backup-only).",
-			Ready:   false,
+			Desc:    "Fast team & workflow agents over HTTPS or Tailscale.",
+			Ready:   true,
 			Checked: selected == coreagents.ProviderGrokBot.ID(),
 		},
 		{
 			ID:      coreagents.ProviderMuse.ID(),
 			Name:    coreagents.ProviderMuse.DisplayName(),
-			Desc:    "Persistent studio assistant workspace backup (backup-only).",
-			Ready:   false,
+			Desc:    "Creative & research workspaces over HTTPS or Tailscale.",
+			Ready:   true,
 			Checked: selected == coreagents.ProviderMuse.ID(),
 		},
 	}
+}
+
+// DiscoveredAgentKey returns a stable, URL/form-safe lookup key for one
+// discovered agent without exposing internal paths or credentials.
+func DiscoveredAgentKey(d coreagents.DiscoveredAgent) string {
+	id := strings.TrimSpace(d.ExternalID)
+	if id == "" {
+		id = string(d.SuggestedSlug)
+	}
+	return d.Provider.ID() + "|" + strings.ToLower(strings.TrimSpace(d.Machine)) + "|" + id
+}
+
+// FormatAgentInventoryCounts formats plain-English inventory counts for cards
+// and sublines (e.g., "Instructions · 14 notes · 6 skills · 4 routines").
+func FormatAgentInventoryCounts(hasInstructions bool, notes, skills, routines, mcp int) string {
+	parts := make([]string, 0, 5)
+	if hasInstructions {
+		parts = append(parts, "Instructions")
+	}
+	if notes > 0 || !hasInstructions {
+		parts = append(parts, Plural(notes, "note", "notes"))
+	}
+	if skills > 0 {
+		parts = append(parts, Plural(skills, "skill", "skills"))
+	}
+	if routines > 0 {
+		parts = append(parts, Plural(routines, "routine", "routines"))
+	}
+	if mcp > 0 {
+		parts = append(parts, Plural(mcp, "MCP server", "MCP servers"))
+	}
+	if len(parts) == 0 {
+		return "Workspace ready"
+	}
+	return strings.Join(parts, " · ")
+}
+
+// GroupDiscoveredAgents groups unimported discovered agents by (Provider, Machine)
+// for Flow 1A Discovery Cards on /agents.
+func GroupDiscoveredAgents(discovered []coreagents.DiscoveredAgent, expandAll bool) []DiscoveredAgentGroup {
+	if len(discovered) == 0 {
+		return nil
+	}
+	type grpKey struct {
+		provider coreagents.ProviderKind
+		machine  string
+	}
+	idxByKey := make(map[grpKey]int)
+	groups := make([]DiscoveredAgentGroup, 0)
+	for _, d := range discovered {
+		mach := strings.TrimSpace(d.Machine)
+		if mach == "" {
+			mach = "paired machine"
+		}
+		k := grpKey{provider: d.Provider, machine: strings.ToLower(mach)}
+		item := DiscoveredAgentItem{
+			Key:           DiscoveredAgentKey(d),
+			DisplayName:   d.DisplayName,
+			Provider:      d.Provider.DisplayName(),
+			ProviderID:    d.Provider.ID(),
+			Role:          d.Role,
+			Machine:       mach,
+			ExternalID:    d.ExternalID,
+			SuggestedSlug: string(d.SuggestedSlug),
+			Endpoint:      d.Endpoint,
+			NotesCount:    d.NotesCount,
+			SkillsCount:   d.SkillsCount,
+			RoutinesCount: d.RoutinesCount,
+			MCPCount:      d.MCPCount,
+			CountsSummary: FormatAgentInventoryCounts(true, d.NotesCount, d.SkillsCount, d.RoutinesCount, d.MCPCount),
+		}
+		if gi, ok := idxByKey[k]; ok {
+			groups[gi].Items = append(groups[gi].Items, item)
+			continue
+		}
+		idxByKey[k] = len(groups)
+		groups = append(groups, DiscoveredAgentGroup{
+			ID:           fmt.Sprintf("discover-%s-%d", d.Provider.ID(), len(groups)+1),
+			ProviderName: d.Provider.DisplayName(),
+			ProviderID:   d.Provider.ID(),
+			Machine:      mach,
+			Open:         expandAll,
+			Items:        []DiscoveredAgentItem{item},
+		})
+	}
+	for i := range groups {
+		groups[i].Count = len(groups[i].Items)
+		groups[i].ReadyLabel = Plural(groups[i].Count, "agent ready", "agents ready")
+	}
+	return groups
+}
+
+// WorkspaceInventoryCounts computes plain-English counts for a WorkspaceView.
+func WorkspaceInventoryCounts(ws *coreagents.WorkspaceView) (hasInstr bool, notes, skills, routines, mcp int) {
+	if ws == nil {
+		return false, 0, 0, 0, 0
+	}
+	hasInstr = len(WorkspaceInstructionFiles(ws)) > 0
+	notes = len(WorkspaceMemoryFiles(ws))
+	skills = len(ws.Config.Skills)
+	if skills == 0 && ws.SkillsDoc != nil {
+		skills = countMarkdownListItems(string(ws.SkillsDoc.Body.Raw()))
+		if skills == 0 {
+			skills = 1
+		}
+	}
+	routines = len(ws.Routines)
+	if ws.MCPServers != nil {
+		mcp = countMarkdownListItems(string(ws.MCPServers.Body.Raw()))
+		if mcp == 0 {
+			mcp = 1
+		}
+	}
+	return hasInstr, notes, skills, routines, mcp
+}
+
+func countMarkdownListItems(md string) int {
+	n := 0
+	for _, line := range strings.Split(md, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "* ") || strings.HasPrefix(t, "## ") || strings.HasPrefix(t, "### ") {
+			n++
+		}
+	}
+	return n
+}
+
+// NormalizeAgentTab normalizes a `?tab=` query parameter for `/agents/{slug}`.
+// When rawTab is empty and fileParam is non-empty, it selects "files" to
+// preserve Phase 1 raw-file links.
+func NormalizeAgentTab(rawTab, fileParam string) string {
+	switch strings.ToLower(strings.TrimSpace(rawTab)) {
+	case "identity":
+		return "identity"
+	case "memory":
+		return "memory"
+	case "skills":
+		return "skills"
+	case "routines":
+		return "routines"
+	case "mcp":
+		return "mcp"
+	case "files":
+		return "files"
+	default:
+		if strings.TrimSpace(fileParam) != "" {
+			return "files"
+		}
+		return "identity"
+	}
+}
+
+// AgentTabHref builds `/agents/<slug>?tab=<tab>` cleanly.
+func AgentTabHref(slug, tab string) string {
+	return "/agents/" + url.PathEscape(slug) + "?tab=" + url.QueryEscape(tab)
+}
+
+// AgentDetailTabs builds the 6 segmented tabs for `/agents/{slug}`.
+func AgentDetailTabs(slug, activeTab string, notes, skills, routines, mcp, files int) []AgentDetailTab {
+	return []AgentDetailTab{
+		{ID: "identity", Label: "Identity", Href: AgentTabHref(slug, "identity"), Active: activeTab == "identity"},
+		{ID: "memory", Label: "Memory", Count: notes, HasCount: true, Href: AgentTabHref(slug, "memory"), Active: activeTab == "memory"},
+		{ID: "skills", Label: "Skills", Count: skills, HasCount: true, Href: AgentTabHref(slug, "skills"), Active: activeTab == "skills"},
+		{ID: "routines", Label: "Routines", Count: routines, HasCount: true, Href: AgentTabHref(slug, "routines"), Active: activeTab == "routines"},
+		{ID: "mcp", Label: "MCP", Count: mcp, HasCount: true, Href: AgentTabHref(slug, "mcp"), Active: activeTab == "mcp"},
+		{ID: "files", Label: "Files", Count: files, HasCount: true, Href: AgentTabHref(slug, "files"), Active: activeTab == "files"},
+	}
+}
+
+// AgentMigrationTargets returns the 2x2 destination cards for Flow 3, with a
+// sensible default destination based on the source provider.
+func AgentMigrationTargets(srcProvider coreagents.ProviderKind) (opts []AgentMigrationTargetOpt, defaultDest string) {
+	defaultDest = coreagents.TargetGrokBot.ID()
+	if srcProvider == coreagents.ProviderGrokBot {
+		defaultDest = coreagents.TargetMuse.ID()
+	}
+	opts = []AgentMigrationTargetOpt{
+		{
+			ID:       coreagents.TargetGrokBot.ID(),
+			Title:    "GrokBot",
+			Desc:     "Copy into a GrokBot workspace",
+			Selected: defaultDest == coreagents.TargetGrokBot.ID(),
+		},
+		{
+			ID:       coreagents.TargetMuse.ID(),
+			Title:    "Muse",
+			Desc:     "Copy into a Muse workspace",
+			Selected: defaultDest == coreagents.TargetMuse.ID(),
+		},
+		{
+			ID:       coreagents.TargetOpenBot.ID(),
+			Title:    "Another OpenBot",
+			Desc:     "Clone into a new OpenBot workspace",
+			Selected: defaultDest == coreagents.TargetOpenBot.ID(),
+		},
+		{
+			ID:       coreagents.TargetMixtapeGlobal.ID(),
+			Title:    "Mixtape Global",
+			Desc:     "Share with Claude, Codex & Antigravity",
+			Selected: defaultDest == coreagents.TargetMixtapeGlobal.ID(),
+		},
+	}
+	return opts, defaultDest
+}
+
+// MarkdownPreviewSnippet extracts a calm single-line plain-text summary from
+// Markdown content (caller must check secret.FirstLine before calling).
+func MarkdownPreviewSnippet(raw string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = 140
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "---") || strings.HasPrefix(t, "```") {
+			continue
+		}
+		t = strings.TrimLeft(t, "-*> ")
+		t = strings.Join(strings.Fields(t), " ")
+		if t == "" {
+			continue
+		}
+		if utf8.RuneCountInString(t) > maxRunes {
+			var b strings.Builder
+			n := 0
+			for _, r := range t {
+				if n >= maxRunes-1 {
+					break
+				}
+				b.WriteRune(r)
+				n++
+			}
+			b.WriteRune('…')
+			return b.String()
+		}
+		return t
+	}
+	return ""
+}
+
+// BuildAgentTabContent projects Identity, Memory, Skills, Routines, and MCP tab
+// view slices for a WorkspaceView, applying defense-in-depth secret.FirstLine
+// withholding on every file body read via readFile (or snapshot fallback when nil).
+func BuildAgentTabContent(
+	ws *coreagents.WorkspaceView,
+	readFile func(relPath string) (string, error),
+	homeDir string,
+	base string,
+) (
+	identityDocs []AgentFilePreview,
+	memoryItems []AgentMemoryEntry,
+	skillItems []AgentSkillEntry,
+	skillsDoc *AgentFilePreview,
+	routineItems []AgentRoutineEntry,
+	mcpDoc *AgentFilePreview,
+) {
+	if ws == nil {
+		return
+	}
+	slug := ws.Config.Slug
+	readBody := func(f coreagents.WorkspaceFile) (string, bool) {
+		raw := string(f.Body.Raw())
+		if readFile != nil {
+			diskRaw, err := readFile(f.RelPath)
+			if err != nil {
+				return "", false
+			}
+			raw = diskRaw
+		}
+		return raw, true
+	}
+
+	buildPreview := func(f coreagents.WorkspaceFile) AgentFilePreview {
+		raw, ok := readBody(f)
+		href := AgentFileHref(string(slug), f.RelPath)
+		if !ok {
+			return AgentFilePreview{
+				RelPath:      f.RelPath,
+				Name:         f.Name,
+				KindLabel:    AgentFileKindLabel(f),
+				BodyWithheld: true,
+				Risk:         RiskOf(f.Flags),
+				Href:         href,
+				Path:         ShortenHome(homeDir, f.Path),
+			}
+		}
+		withheld := false
+		sizeLabel := ""
+		var bodyHTML template.HTML
+		if _, hasSec := secret.FirstLine(raw); hasSec {
+			withheld = true
+		} else {
+			sizeLabel = HumanDecimalBytes(uint64(len(raw)))
+			bodyHTML = RenderMarkdownWithBase(raw, nil, base)
+		}
+		return AgentFilePreview{
+			RelPath:      f.RelPath,
+			Name:         f.Name,
+			KindLabel:    AgentFileKindLabel(f),
+			SizeLabel:    sizeLabel,
+			BodyHTML:     bodyHTML,
+			BodyWithheld: withheld,
+			Risk:         RiskOf(f.Flags),
+			Href:         href,
+			Path:         ShortenHome(homeDir, f.Path),
+		}
+	}
+
+	for _, f := range WorkspaceInstructionFiles(ws) {
+		identityDocs = append(identityDocs, buildPreview(f))
+	}
+
+	for _, f := range WorkspaceMemoryFiles(ws) {
+		raw, ok := readBody(f)
+		withheld := !ok
+		snippet := ""
+		sizeLabel := ""
+		if ok {
+			if _, hasSec := secret.FirstLine(raw); hasSec {
+				withheld = true
+			} else {
+				sizeLabel = HumanDecimalBytes(uint64(len(raw)))
+				snippet = MarkdownPreviewSnippet(raw, 150)
+			}
+		}
+		catLabel := "Memory"
+		if strings.HasPrefix(f.RelPath, "channels/") {
+			catLabel = "Channel"
+		} else if strings.EqualFold(f.RelPath, "MEMORY.md") {
+			catLabel = "Index"
+		}
+		memoryItems = append(memoryItems, AgentMemoryEntry{
+			RelPath:      f.RelPath,
+			Name:         f.Name,
+			Category:     catLabel,
+			Snippet:      snippet,
+			SizeLabel:    sizeLabel,
+			Href:         AgentFileHref(string(slug), f.RelPath),
+			BodyWithheld: withheld,
+			Risk:         RiskOf(f.Flags),
+		})
+	}
+
+	for _, sk := range ws.Config.Skills {
+		skillItems = append(skillItems, AgentSkillEntry{
+			Name:        string(sk),
+			Description: "Linked Mixtape skill in workspace configuration",
+			Portable:    true,
+			SourceLabel: "Portable",
+		})
+	}
+	if ws.SkillsDoc != nil {
+		p := buildPreview(*ws.SkillsDoc)
+		skillsDoc = &p
+	}
+
+	for _, f := range ws.Routines {
+		raw, ok := readBody(f)
+		withheld := !ok
+		snippet := ""
+		sizeLabel := ""
+		schedule := "Scheduled routine"
+		if ok {
+			if _, hasSec := secret.FirstLine(raw); hasSec {
+				withheld = true
+			} else {
+				sizeLabel = HumanDecimalBytes(uint64(len(raw)))
+				snippet = MarkdownPreviewSnippet(raw, 160)
+				if s := extractRoutineScheduleHint(raw); s != "" {
+					schedule = s
+				}
+			}
+		}
+		routineItems = append(routineItems, AgentRoutineEntry{
+			RelPath:      f.RelPath,
+			Name:         strings.TrimSuffix(f.Name, ".md"),
+			Schedule:     schedule,
+			Snippet:      snippet,
+			SizeLabel:    sizeLabel,
+			Href:         AgentFileHref(string(slug), f.RelPath),
+			BodyWithheld: withheld,
+			Risk:         RiskOf(f.Flags),
+		})
+	}
+
+	if ws.MCPServers != nil {
+		p := buildPreview(*ws.MCPServers)
+		mcpDoc = &p
+	}
+
+	return identityDocs, memoryItems, skillItems, skillsDoc, routineItems, mcpDoc
+}
+
+func extractRoutineScheduleHint(raw string) string {
+	for _, line := range strings.Split(raw, "\n") {
+		t := strings.TrimSpace(line)
+		low := strings.ToLower(t)
+		for _, prefix := range []string{"schedule:", "cron:", "- schedule:", "**schedule:**"} {
+			if strings.HasPrefix(low, prefix) {
+				val := strings.TrimSpace(t[len(prefix):])
+				val = strings.Trim(val, "`* ")
+				if val != "" && len(val) <= 80 {
+					return val
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // SanitizeAgentError scrubs secrets, control characters, URL userinfo, and

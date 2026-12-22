@@ -304,14 +304,23 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 			Sep:    true,
 		})
 	}
-	items = append(items, NavItem{
-		Stripe: "",
-		Icon:   SectionIcon("Agents"),
-		Label:  "Agents",
-		Href:   "/agents",
-		Active: section == "/agents",
-		Sep:    !hasHub,
-	})
+	cat := localCatalog(in)
+	agentsCount := len(cat.Workspaces)
+	agentsItem := NavItem{
+		Stripe:     "",
+		Icon:       SectionIcon("Agents"),
+		Label:      "Agents",
+		Href:       "/agents",
+		Active:     section == "/agents",
+		Sep:        !hasHub,
+		Badge:      agentsCount,
+		BadgeMuted: true,
+	}
+	if agentsCount > 0 {
+		agentsItem.BadgeAria = fmt.Sprintf("%d connected", agentsCount)
+		agentsItem.BadgeTitle = fmt.Sprintf("%d connected", agentsCount)
+	}
+	items = append(items, agentsItem)
 	items = append(items, NavItem{
 		Stripe: "",
 		Icon:   SectionIcon("Routines"),
@@ -2338,10 +2347,16 @@ func BuildAgentsView(in LocalInput) AgentsPage {
 	rows := make([]AgentRow, 0, len(cat.Workspaces))
 	syncedCount := 0
 	attentionCount := 0
+	routinesTotal := len(cat.Routines)
 	for i := range cat.Workspaces {
 		ws := &cat.Workspaces[i]
 		files := WorkspaceAllFiles(ws)
+		hasInstr, notes, skills, routines, mcp := WorkspaceInventoryCounts(ws)
+		routinesTotal += routines
 		badge, lastTxt, errTxt := AgentSyncBadgeOf(nil, len(files), nil)
+		if ws.Config.Paused {
+			badge = AgentSyncBadge{State: "paused", LED: "locked", Label: "Paused", Detail: "Source paused"}
+		}
 		switch badge.State {
 		case "synced":
 			syncedCount++
@@ -2349,22 +2364,28 @@ func BuildAgentsView(in LocalInput) AgentsPage {
 			attentionCount++
 		}
 		rows = append(rows, AgentRow{
-			Slug:         string(ws.Config.Slug),
-			DisplayName:  ws.Config.EffectiveDisplayName(),
-			Provider:     ws.Config.Provider.DisplayName(),
-			ProviderID:   ws.Config.Provider.ID(),
-			ModeLabel:    "Backup (read-only)",
-			Route:        AgentRouteSummary(ws.Config),
-			Sync:         badge,
-			LastSyncText: lastTxt,
-			FileCount:    len(files),
-			MemoryCount:  len(ws.Memory),
-			ChannelCount: len(ws.Channels),
-			RoutineCount: len(ws.Routines),
-			FlagCount:    len(ws.Flags),
-			ErrorText:    errTxt,
-			Href:         "/agents/" + string(ws.Config.Slug),
-			Icon:         IconPersistentAgent,
+			Slug:          string(ws.Config.Slug),
+			DisplayName:   ws.Config.EffectiveDisplayName(),
+			Provider:      ws.Config.Provider.DisplayName(),
+			ProviderID:    ws.Config.Provider.ID(),
+			ModeLabel:     "Backup (read-only)",
+			Route:         AgentRouteSummary(ws.Config),
+			Machine:       ws.Config.Machine,
+			Paused:        ws.Config.Paused,
+			MigratedTo:    ws.Config.MigratedTo,
+			Sync:          badge,
+			LastSyncText:  lastTxt,
+			FileCount:     len(files),
+			MemoryCount:   notes,
+			SkillCount:    skills,
+			ChannelCount:  len(ws.Channels),
+			RoutineCount:  routines,
+			MCPCount:      mcp,
+			FlagCount:     len(ws.Flags),
+			InventoryText: FormatAgentInventoryCounts(hasInstr, notes, skills, routines, mcp),
+			ErrorText:     errTxt,
+			Href:          "/agents/" + string(ws.Config.Slug),
+			Icon:          IconPersistentAgent,
 		})
 	}
 
@@ -2376,11 +2397,14 @@ func BuildAgentsView(in LocalInput) AgentsPage {
 			TotalCount:     len(rows),
 			SyncedCount:    syncedCount,
 			AttentionCount: attentionCount,
+			RoutinesTotal:  routinesTotal,
 			ConnectHref:    "/agents?connect=1#connect-agent",
 			CancelHref:     "/agents",
+			RoutinesHref:   "/routines",
 			CLISnippet:     AgentCLISyncSnippet("openbot-ops", coreagents.ProviderOpenBot),
 			Icon:           IconPersistentAgent,
 			SubagentIcon:   SectionIcon("Subagents"),
+			RoutineIcon:    IconRoutines,
 		},
 	}
 }
@@ -2416,6 +2440,12 @@ func ReadAgentWorkspaceMarkdown(knowledgeDir string, slug kernel.Slug, relPath s
 // Returns (page, found). If fileParam is non-empty and fails ValidateIndexedMarkdownPath
 // or does not exist in the workspace, found is false.
 func BuildAgentDetailView(in LocalInput, slug kernel.Slug, fileParam string) (AgentDetailPage, bool) {
+	return BuildAgentDetailViewWithTab(in, slug, "", fileParam)
+}
+
+// BuildAgentDetailViewWithTab projects one backed-up agent workspace into the
+// tabbed read-only AgentDetailPage (`?tab=identity|memory|skills|routines|mcp|files&file=...`).
+func BuildAgentDetailViewWithTab(in LocalInput, slug kernel.Slug, tabParam, fileParam string) (AgentDetailPage, bool) {
 	cat := localCatalog(in)
 	ws, ok := FindWorkspaceBySlug(cat.Workspaces, slug)
 	if !ok {
@@ -2431,6 +2461,7 @@ func BuildAgentDetailView(in LocalInput, slug kernel.Slug, fileParam string) (Ag
 	} else if len(allFiles) > 0 {
 		selectedPath = allFiles[0].RelPath
 	}
+	activeTab := NormalizeAgentTab(tabParam, fileParam)
 
 	var matched *coreagents.WorkspaceFile
 	fileRows := make([]AgentFileRow, 0, len(allFiles))
@@ -2463,8 +2494,15 @@ func BuildAgentDetailView(in LocalInput, slug kernel.Slug, fileParam string) (Ag
 	page.BackHref = "/agents"
 	if page.HubOrigin != "" {
 		livePath := "/agents/" + string(slug)
-		if selectedPath != "" {
-			livePath += "?file=" + url.QueryEscape(selectedPath)
+		q := url.Values{}
+		if activeTab != "" && activeTab != "identity" {
+			q.Set("tab", activeTab)
+		}
+		if strings.TrimSpace(fileParam) != "" {
+			q.Set("file", selectedPath)
+		}
+		if enc := q.Encode(); enc != "" {
+			livePath += "?" + enc
 		}
 		page.LiveHref = HubURL(page.HubOrigin, livePath)
 	}
@@ -2501,7 +2539,30 @@ func BuildAgentDetailView(in LocalInput, slug kernel.Slug, fileParam string) (Ag
 		}
 	}
 
+	var readDisk func(relPath string) (string, error)
+	if in.KnowledgeDir != "" {
+		readDisk = func(relPath string) (string, error) {
+			return ReadAgentWorkspaceMarkdown(in.KnowledgeDir, slug, relPath)
+		}
+	}
+	hasInstr, notesCount, skillsCount, routinesCount, mcpCount := WorkspaceInventoryCounts(ws)
+	inventoryText := FormatAgentInventoryCounts(hasInstr, notesCount, skillsCount, routinesCount, mcpCount)
+	identityDocs, memoryItems, skillItems, skillsDoc, routineItems, mcpDoc := BuildAgentTabContent(ws, readDisk, in.HomeDir, page.Base)
+
 	badge, lastTxt, errTxt := AgentSyncBadgeOf(nil, len(allFiles), nil)
+	if ws.Config.Paused {
+		badge = AgentSyncBadge{State: "paused", LED: "locked", Label: "Paused", Detail: "Source paused"}
+	}
+	sublineParts := make([]string, 0, 2)
+	if ws.Config.Machine != "" {
+		sublineParts = append(sublineParts, ws.Config.Machine)
+	}
+	if ws.Config.Model != "" {
+		sublineParts = append(sublineParts, ws.Config.Model)
+	} else if ws.Config.ProviderName != "" {
+		sublineParts = append(sublineParts, ws.Config.ProviderName)
+	}
+
 	return AgentDetailPage{
 		Page: page,
 		V: AgentDetailView{
@@ -2510,6 +2571,8 @@ func BuildAgentDetailView(in LocalInput, slug kernel.Slug, fileParam string) (Ag
 			Provider:         ws.Config.Provider.DisplayName(),
 			ProviderID:       ws.Config.Provider.ID(),
 			ModeLabel:        "Synced backup (read-only)",
+			Paused:           ws.Config.Paused,
+			MigratedTo:       ws.Config.MigratedTo,
 			Machine:          ws.Config.Machine,
 			Endpoint:         ws.Config.Endpoint,
 			SecretKey:        ws.Config.SecretKey,
@@ -2521,18 +2584,32 @@ func BuildAgentDetailView(in LocalInput, slug kernel.Slug, fileParam string) (Ag
 			Sync:             badge,
 			LastSyncText:     lastTxt,
 			ErrorText:        errTxt,
+			ActiveTab:        activeTab,
+			Tabs:             AgentDetailTabs(string(slug), activeTab, notesCount, skillsCount, routinesCount, mcpCount, len(allFiles)),
+			InventoryText:    inventoryText,
+			SublineText:      strings.Join(sublineParts, " · "),
+			IdentityDocs:     identityDocs,
+			MemoryItems:      memoryItems,
+			SkillItems:       skillItems,
+			SkillsDoc:        skillsDoc,
+			RoutineItems:     routineItems,
+			MCPDoc:           mcpDoc,
 			Files:            fileRows,
 			Selected:         preview,
 			FileCount:        len(allFiles),
-			MemoryCount:      len(ws.Memory),
+			MemoryCount:      notesCount,
+			SkillCount:       skillsCount,
 			ChannelCount:     len(ws.Channels),
-			RoutineCount:     len(ws.Routines),
+			RoutineCount:     routinesCount,
+			MCPCount:         mcpCount,
 			FlagCount:        len(ws.Flags),
 			CLISyncSnippet:   AgentCLISyncSnippet(string(slug), ws.Config.Provider),
 			RemoveAction:     "/agents/" + string(slug) + "/remove",
 			InstructionsHref: "/instructions?scope=" + url.QueryEscape("agent:"+string(slug)),
 			MemoryHref:       "/memory?scope=" + url.QueryEscape("agent:"+string(slug)),
+			RoutinesHref:     "/routines?scope=" + url.QueryEscape("agent:"+string(slug)),
 			Icon:             IconPersistentAgent,
+			RoutineIcon:      IconRoutines,
 		},
 	}, true
 }

@@ -931,13 +931,16 @@ func (s *State) readOnlyDreamWorkspaces() []DreamWorkspaceSummary {
 
 // ---------------------------------------------------------------- Phase 2 Discovery, Probe, Batch Connect & Hub-Initiated Remote Sync
 
-// wipeableJSONSecret decodes a write-only JSON string into a zeroizable []byte
+// WipeableJSONSecret decodes a write-only JSON string into a zeroizable []byte
 // buffer so credential values are never held in immutable Go strings.
-type wipeableJSONSecret struct {
+type WipeableJSONSecret struct {
 	buf []byte
 }
 
-func (s *wipeableJSONSecret) UnmarshalJSON(data []byte) error {
+type wipeableJSONSecret = WipeableJSONSecret
+
+// UnmarshalJSON decodes a JSON string into a wipeable byte buffer.
+func (s *WipeableJSONSecret) UnmarshalJSON(data []byte) error {
 	s.Clear()
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -1056,21 +1059,24 @@ func parseJSONHex4(b []byte) (rune, bool) {
 	return v, true
 }
 
-func (s *wipeableJSONSecret) Bytes() []byte {
+// Bytes returns the underlying secret bytes (callers must wipe via Clear).
+func (s *WipeableJSONSecret) Bytes() []byte {
 	if s == nil {
 		return nil
 	}
 	return s.buf
 }
 
-func (s *wipeableJSONSecret) Len() int {
+// Len returns the byte length of the buffered secret.
+func (s *WipeableJSONSecret) Len() int {
 	if s == nil {
 		return 0
 	}
 	return len(s.buf)
 }
 
-func (s *wipeableJSONSecret) Clear() {
+// Clear zeroes and releases the buffered secret bytes.
+func (s *WipeableJSONSecret) Clear() {
 	if s == nil {
 		return
 	}
@@ -1078,18 +1084,51 @@ func (s *wipeableJSONSecret) Clear() {
 	s.buf = nil
 }
 
-func (s wipeableJSONSecret) String() string   { return "[REDACTED]" }
-func (s wipeableJSONSecret) GoString() string { return "wipeableJSONSecret([REDACTED])" }
+// String redacts the secret when formatted.
+func (s WipeableJSONSecret) String() string { return "[REDACTED]" }
 
-// AgentProbeRequest is the JSON payload accepted by `POST /api/admin/agents/probe`.
+// GoString redacts the secret when formatted with %#v.
+func (s WipeableJSONSecret) GoString() string { return "wipeableJSONSecret([REDACTED])" }
+
+// AgentProbeRequest is the JSON payload accepted by `POST /api/admin/agents/probe`
+// and Hub web platform sign-in probing.
 type AgentProbeRequest struct {
 	Provider     string             `json:"provider,omitempty"`
 	Endpoint     string             `json:"endpoint"`
 	AllowTailnet bool               `json:"allow_tailnet,omitempty"`
 	SecretKey    string             `json:"secret_key,omitempty"`
-	SecretValue  wipeableJSONSecret `json:"secret_value,omitempty"`
+	SecretValue  WipeableJSONSecret `json:"secret_value,omitempty"`
 	DisplayName  string             `json:"display_name,omitempty"`
 	Machine      string             `json:"machine,omitempty"`
+}
+
+// AgentProbeResult is returned by ProbeRemoteAgents after successful discovery.
+type AgentProbeResult struct {
+	Provider     string                       `json:"provider"`
+	Endpoint     string                       `json:"endpoint"`
+	AllowTailnet bool                         `json:"allow_tailnet"`
+	SecretKey    string                       `json:"secret_key"`
+	SecretSaved  bool                         `json:"secret_saved"`
+	Discovered   []coreagents.DiscoveredAgent `json:"discovered"`
+}
+
+// AgentBatchConnectedItem summarizes one workspace created by BatchConnectAgents.
+type AgentBatchConnectedItem struct {
+	Slug        string `json:"slug"`
+	Provider    string `json:"provider"`
+	DisplayName string `json:"display_name"`
+	Machine     string `json:"machine,omitempty"`
+	Endpoint    string `json:"endpoint,omitempty"`
+	Synced      *bool  `json:"synced,omitempty"`
+	Written     int    `json:"written,omitempty"`
+	SyncError   string `json:"sync_error,omitempty"`
+}
+
+// AgentBatchConnectResult is returned by BatchConnectAgents.
+type AgentBatchConnectResult struct {
+	Outcome   store.ChangeOutcome
+	Paths     []string
+	Connected []AgentBatchConnectedItem
 }
 
 // AgentBatchConnectRequest is the JSON payload accepted by `POST /api/admin/agents/batch-connect`.
@@ -1165,22 +1204,52 @@ func (s *State) HandleAdminAgentsProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	res, statusCode, errMsg := s.ProbeRemoteAgents(r.Context(), req.Provider, req.Endpoint, req.AllowTailnet, req.SecretKey, req.SecretValue.Bytes(), req.DisplayName, req.Machine)
+	if errMsg != "" {
+		writeJSONError(w, statusCode, errMsg)
+		return
+	}
+	webauth.MarkNoCompress(w)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"provider":     res.Provider,
+		"endpoint":     res.Endpoint,
+		"secret_key":   res.SecretKey,
+		"secret_saved": res.SecretSaved,
+		"count":        len(res.Discovered),
+		"discovered":   res.Discovered,
+	})
+}
+
+// ProbeRemoteAgents validates endpoint SSRF/Tailnet rules, constructs an
+// ephemeral wiped credential buffer from secretValue (or loads secretKey from
+// the Hub keystore), probes RemoteProvider.Discover, and only persists
+// secretValue to the Hub keystore AFTER discovery succeeds. Never echoes raw
+// credentials in return values or error strings.
+func (s *State) ProbeRemoteAgents(
+	ctx context.Context,
+	rawProvider string,
+	rawEndpoint string,
+	allowTailnet bool,
+	rawSecretKey string,
+	secretValue []byte,
+	displayName string,
+	machine string,
+) (AgentProbeResult, int, string) {
 	prov := coreagents.ProviderOpenBot
-	if strings.TrimSpace(req.Provider) != "" {
-		parsed, err := coreagents.ParseProviderKind(req.Provider)
+	if strings.TrimSpace(rawProvider) != "" {
+		parsed, err := coreagents.ParseProviderKind(rawProvider)
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
+			return AgentProbeResult{}, http.StatusBadRequest, err.Error()
 		}
 		prov = parsed
 	}
-	endpoint := strings.TrimSpace(req.Endpoint)
-	if err := coreagents.ValidateEndpointWithOptions(endpoint, req.AllowTailnet); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
+	endpoint := strings.TrimSpace(rawEndpoint)
+	if err := coreagents.ValidateEndpointWithOptions(endpoint, allowTailnet); err != nil {
+		return AgentProbeResult{}, http.StatusBadRequest, err.Error()
 	}
 
-	secretKey := strings.TrimSpace(req.SecretKey)
+	secretKey := strings.TrimSpace(rawSecretKey)
 	var trimmedSecret []byte
 	defer func() { clear(trimmedSecret) }()
 
@@ -1191,23 +1260,19 @@ func (s *State) HandleAdminAgentsProbe(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	if req.SecretValue.Len() > 0 {
-		trimmedSecret = append([]byte(nil), bytes.TrimSpace(req.SecretValue.Bytes())...)
+	if len(secretValue) > 0 {
+		trimmedSecret = append([]byte(nil), bytes.TrimSpace(secretValue)...)
 		if len(trimmedSecret) == 0 {
-			writeJSONError(w, http.StatusBadRequest, "secret_value cannot be blank or whitespace-only.")
-			return
+			return AgentProbeResult{}, http.StatusBadRequest, "secret_value cannot be blank or whitespace-only."
 		}
 		if secretKey == "" {
-			writeJSONError(w, http.StatusBadRequest, "secret_key is required when saving secret_value to the hub keystore.")
-			return
+			return AgentProbeResult{}, http.StatusBadRequest, "secret_key is required when saving secret_value to the hub keystore."
 		}
 		if !coreagents.ValidSecretKeyName(secretKey) || !gateway.ValidKeyName(secretKey) || secret.LooksLikeSecret(secretKey) {
-			writeJSONError(w, http.StatusBadRequest, "secret_key must be 1..64 chars of [a-z0-9._-], starting with a-z or 0-9, and cannot look like a raw secret.")
-			return
+			return AgentProbeResult{}, http.StatusBadRequest, "secret_key must be 1..64 chars of [a-z0-9._-], starting with a-z or 0-9, and cannot look like a raw secret."
 		}
 		if s.Gateway == nil || s.Gateway.Keystore() == nil {
-			writeJSONError(w, http.StatusNotFound, "Hub keystore is unavailable.")
-			return
+			return AgentProbeResult{}, http.StatusNotFound, "Hub keystore is unavailable."
 		}
 		// Construct ephemeral auth directly from trimmedSecret without mutating
 		// the keystore until remote discovery succeeds.
@@ -1215,8 +1280,7 @@ func (s *State) HandleAdminAgentsProbe(w http.ResponseWriter, r *http.Request) {
 	} else if secretKey != "" {
 		loaded, loadErr := s.loadAgentKeystoreSecret(secretKey)
 		if loadErr != nil {
-			writeJSONError(w, http.StatusBadRequest, loadErr.Error())
-			return
+			return AgentProbeResult{}, http.StatusBadRequest, loadErr.Error()
 		}
 		auth = loaded
 	}
@@ -1224,22 +1288,21 @@ func (s *State) HandleAdminAgentsProbe(w http.ResponseWriter, r *http.Request) {
 	probeCfg := coreagents.WorkspaceConfig{
 		Slug:         kernel.Slug("probe"),
 		Provider:     prov,
-		DisplayName:  strings.TrimSpace(req.DisplayName),
+		DisplayName:  strings.TrimSpace(displayName),
 		Mode:         coreagents.SyncModeBackup,
-		Machine:      strings.TrimSpace(req.Machine),
+		Machine:      strings.TrimSpace(machine),
 		Endpoint:     endpoint,
 		SecretKey:    secretKey,
-		AllowTailnet: req.AllowTailnet,
+		AllowTailnet: allowTailnet,
 	}
-	discovered, err := agents.NewRemoteProvider(prov).Discover(r.Context(), probeCfg, auth)
+	discovered, err := agents.NewRemoteProvider(prov).Discover(ctx, probeCfg, auth)
 	if err != nil {
 		msg := sanitizeRemoteErrMessage(err)
 		status := http.StatusBadGateway
 		if errors.Is(err, agents.ErrRemoteBlockedIP) || errors.Is(err, agents.ErrRemoteRedirectRefused) {
 			status = http.StatusBadRequest
 		}
-		writeJSONError(w, status, msg)
-		return
+		return AgentProbeResult{}, status, msg
 	}
 
 	secretSaved := false
@@ -1248,8 +1311,7 @@ func (s *State) HandleAdminAgentsProbe(w http.ResponseWriter, r *http.Request) {
 		setErr := s.Gateway.Keystore().Set(secretKey, sb)
 		sb.Zero()
 		if setErr != nil {
-			writeJSONError(w, http.StatusBadRequest, "Failed to save secret to hub keystore.")
-			return
+			return AgentProbeResult{}, http.StatusBadRequest, "Failed to save secret to hub keystore."
 		}
 		s.Gateway.KeyChanged(secretKey)
 		s.UIEvents.Bump()
@@ -1258,16 +1320,14 @@ func (s *State) HandleAdminAgentsProbe(w http.ResponseWriter, r *http.Request) {
 	if discovered == nil {
 		discovered = []coreagents.DiscoveredAgent{}
 	}
-	webauth.MarkNoCompress(w)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":           true,
-		"provider":     prov.ID(),
-		"endpoint":     endpoint,
-		"secret_key":   secretKey,
-		"secret_saved": secretSaved,
-		"count":        len(discovered),
-		"discovered":   discovered,
-	})
+	return AgentProbeResult{
+		Provider:     prov.ID(),
+		Endpoint:     endpoint,
+		AllowTailnet: allowTailnet,
+		SecretKey:    secretKey,
+		SecretSaved:  secretSaved,
+		Discovered:   discovered,
+	}, http.StatusOK, ""
 }
 
 func sanitizeRemoteErrMessage(err error) string {
@@ -1310,9 +1370,56 @@ func (s *State) HandleAdminAgentsBatchConnect(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, http.StatusBadRequest, "Invalid batch-connect request JSON.")
 		return
 	}
-	if len(req.Agents) == 0 || len(req.Agents) > maxBatchConnectAgents {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Give between 1 and %d agents to connect.", maxBatchConnectAgents))
+	res, statusCode, bErr := s.BatchConnectAgents(r.Context(), CLIActor(auth), req)
+	if bErr != nil {
+		var ce *ChangeError
+		if errors.As(bErr, &ce) {
+			WriteChangeError(w, r, ce)
+			return
+		}
+		writeJSONError(w, statusCode, bErr.Error())
 		return
+	}
+
+	connected := make([]map[string]any, 0, len(res.Connected))
+	for _, item := range res.Connected {
+		row := map[string]any{
+			"slug":         item.Slug,
+			"provider":     item.Provider,
+			"display_name": item.DisplayName,
+			"machine":      item.Machine,
+			"endpoint":     item.Endpoint,
+		}
+		if item.Synced != nil {
+			row["synced"] = *item.Synced
+			if *item.Synced {
+				row["written"] = item.Written
+			} else if item.SyncError != "" {
+				row["sync_error"] = item.SyncError
+			}
+		}
+		connected = append(connected, row)
+	}
+
+	resp := s.savedResponseMap(r.Context(), res.Outcome, res.Paths)
+	resp["count"] = len(connected)
+	resp["connected"] = connected
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// BatchConnectAgents atomically creates 1..32 workspace.toml files in ONE git
+// commit using DeriveWorkspaceSlug for omitted slugs, and optionally triggers
+// immediate remote sync for endpoint-backed entries when req.SyncNow is true.
+func (s *State) BatchConnectAgents(
+	ctx context.Context,
+	actor Actor,
+	req AgentBatchConnectRequest,
+) (AgentBatchConnectResult, int, error) {
+	if s.Writer == nil {
+		return AgentBatchConnectResult{}, http.StatusForbidden, errors.New("this hub is read-only")
+	}
+	if len(req.Agents) == 0 || len(req.Agents) > maxBatchConnectAgents {
+		return AgentBatchConnectResult{}, http.StatusBadRequest, fmt.Errorf("give between 1 and %d agents to connect", maxBatchConnectAgents)
 	}
 
 	existingViews, _ := store.LoadWorkspaces(s.Sources.Knowledge)
@@ -1333,19 +1440,16 @@ func (s *State) HandleAdminAgentsBatchConnect(w http.ResponseWriter, r *http.Req
 	for i, item := range req.Agents {
 		prov, pErr := coreagents.ParseProviderKind(item.Provider)
 		if pErr != nil {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("agents[%d]: %s", i, pErr.Error()))
-			return
+			return AgentBatchConnectResult{}, http.StatusBadRequest, fmt.Errorf("agents[%d]: %s", i, pErr.Error())
 		}
 		mode := coreagents.SyncModeBackup
 		if strings.TrimSpace(item.Mode) != "" {
 			parsedMode, mErr := coreagents.ParseSyncMode(item.Mode)
 			if mErr != nil {
-				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("agents[%d]: %s", i, mErr.Error()))
-				return
+				return AgentBatchConnectResult{}, http.StatusBadRequest, fmt.Errorf("agents[%d]: %s", i, mErr.Error())
 			}
 			if parsedMode != coreagents.SyncModeBackup {
-				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("agents[%d]: newly connected workspaces start in backup mode", i))
-				return
+				return AgentBatchConnectResult{}, http.StatusBadRequest, fmt.Errorf("agents[%d]: newly connected workspaces start in backup mode", i)
 			}
 		}
 
@@ -1353,12 +1457,10 @@ func (s *State) HandleAdminAgentsBatchConnect(w http.ResponseWriter, r *http.Req
 		if rawSlug := strings.TrimSpace(item.Slug); rawSlug != "" {
 			parsed, sErr := kernel.NewSlug(rawSlug)
 			if sErr != nil {
-				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("agents[%d]: invalid slug %q", i, rawSlug))
-				return
+				return AgentBatchConnectResult{}, http.StatusBadRequest, fmt.Errorf("agents[%d]: invalid slug %q", i, rawSlug)
 			}
 			if _, exists := taken[parsed]; exists {
-				writeJSONError(w, http.StatusConflict, fmt.Sprintf("agents[%d]: workspace %q already exists", i, parsed))
-				return
+				return AgentBatchConnectResult{}, http.StatusConflict, fmt.Errorf("agents[%d]: workspace %q already exists", i, parsed)
 			}
 			slug = parsed
 		} else {
@@ -1370,8 +1472,7 @@ func (s *State) HandleAdminAgentsBatchConnect(w http.ResponseWriter, r *http.Req
 		for _, rawSkill := range item.Skills {
 			sk, skErr := kernel.NewSlug(strings.TrimSpace(rawSkill))
 			if skErr != nil {
-				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("agents[%d]: invalid skill slug %q", i, rawSkill))
-				return
+				return AgentBatchConnectResult{}, http.StatusBadRequest, fmt.Errorf("agents[%d]: invalid skill slug %q", i, rawSkill)
 			}
 			skillSlugs = append(skillSlugs, sk)
 		}
@@ -1391,14 +1492,15 @@ func (s *State) HandleAdminAgentsBatchConnect(w http.ResponseWriter, r *http.Req
 			AllowTailnet:     item.AllowTailnet,
 			Skills:           skillSlugs,
 		}
+		if cfg.SecretKey != "" && (!coreagents.ValidSecretKeyName(cfg.SecretKey) || secret.LooksLikeSecret(cfg.SecretKey)) {
+			return AgentBatchConnectResult{}, http.StatusBadRequest, fmt.Errorf("agents[%d]: invalid keystore secret_key name", i)
+		}
 		if valErr := cfg.Validate(); valErr != nil {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("agents[%d]: %s", i, valErr.Error()))
-			return
+			return AgentBatchConnectResult{}, http.StatusBadRequest, fmt.Errorf("agents[%d]: %s", i, valErr.Error())
 		}
 		formatted, fmtErr := coreagents.FormatWorkspaceConfig(cfg)
 		if fmtErr != nil {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("agents[%d]: %s", i, fmtErr.Error()))
-			return
+			return AgentBatchConnectResult{}, http.StatusBadRequest, fmt.Errorf("agents[%d]: %s", i, fmtErr.Error())
 		}
 		relConfig := path.Join(coreagents.WorkspacesDir, string(slug), coreagents.WorkspaceConfigFile)
 		prepared = append(prepared, preparedConnect{cfg: cfg, formatted: formatted, relConfig: relConfig})
@@ -1421,11 +1523,10 @@ func (s *State) HandleAdminAgentsBatchConnect(w http.ResponseWriter, r *http.Req
 	for _, item := range prepared {
 		if workspaceDirExists(s.Sources.Knowledge, item.cfg.Slug) {
 			unlock()
-			writeJSONError(w, http.StatusConflict, fmt.Sprintf("workspace %q already exists", item.cfg.Slug))
-			return
+			return AgentBatchConnectResult{}, http.StatusConflict, fmt.Errorf("workspace %q already exists", item.cfg.Slug)
 		}
 	}
-	outcome, changeErr := CommitAs(s, CLIActor(auth), repos, func() error {
+	outcome, changeErr := CommitAs(s, actor, repos, func() error {
 		kRoot, openErr := safefs.OpenRootNoSymlinkAncestors(s.Sources.Knowledge)
 		if openErr != nil {
 			return openErr
@@ -1445,36 +1546,36 @@ func (s *State) HandleAdminAgentsBatchConnect(w http.ResponseWriter, r *http.Req
 	})
 	unlock()
 	if changeErr != nil {
-		WriteChangeError(w, r, changeErr)
-		return
+		return AgentBatchConnectResult{}, http.StatusConflict, changeErr
 	}
 
-	connected := make([]map[string]any, 0, len(prepared))
+	connected := make([]AgentBatchConnectedItem, 0, len(prepared))
 	for _, item := range prepared {
-		row := map[string]any{
-			"slug":         string(item.cfg.Slug),
-			"provider":     item.cfg.Provider.ID(),
-			"display_name": item.cfg.EffectiveDisplayName(),
-			"machine":      item.cfg.Machine,
-			"endpoint":     item.cfg.Endpoint,
+		row := AgentBatchConnectedItem{
+			Slug:        string(item.cfg.Slug),
+			Provider:    item.cfg.Provider.ID(),
+			DisplayName: item.cfg.EffectiveDisplayName(),
+			Machine:     item.cfg.Machine,
+			Endpoint:    item.cfg.Endpoint,
 		}
 		if req.SyncNow && item.cfg.Endpoint != "" {
-			syncResp, _, syncErr := s.SyncRemoteAgentWorkspace(r.Context(), item.cfg.Slug)
+			syncResp, _, syncErr := s.SyncRemoteAgentWorkspace(ctx, item.cfg.Slug)
+			synced := syncErr == ""
+			row.Synced = &synced
 			if syncErr != "" {
-				row["synced"] = false
-				row["sync_error"] = syncErr
+				row.SyncError = syncErr
 			} else {
-				row["synced"] = true
-				row["written"] = syncResp.Written
+				row.Written = syncResp.Written
 			}
 		}
 		connected = append(connected, row)
 	}
 
-	resp := s.savedResponseMap(r.Context(), outcome, paths)
-	resp["count"] = len(connected)
-	resp["connected"] = connected
-	writeJSON(w, http.StatusOK, resp)
+	return AgentBatchConnectResult{
+		Outcome:   outcome,
+		Paths:     paths,
+		Connected: connected,
+	}, http.StatusOK, nil
 }
 
 // SyncRemoteAgentWorkspace performs a Hub-initiated remote pull for an

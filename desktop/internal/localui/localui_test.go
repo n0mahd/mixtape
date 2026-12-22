@@ -1161,18 +1161,54 @@ func TestLocalUIAgentsReadOnlyOfflineAndGroupedScopes(t *testing.T) {
 		t.Fatalf("GET /agents in localui must not render write form")
 	}
 
-	// 2. /agents/openbot-ops renders metadata, file list, and sanitized Markdown preview.
+	// 2. /agents/openbot-ops renders tabbed read-only inspector, metadata, file list, and sanitized Markdown preview.
 	detail := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-ops"), nil, "")
 	if detail.StatusCode != http.StatusOK {
 		t.Fatalf("GET /agents/openbot-ops = %d", detail.StatusCode)
 	}
-	for _, want := range []string{"OpenBot · Ops", "Synced backup (read-only)", "Stay calm.", "SOUL.md", "memory/oncall.md"} {
+	for _, want := range []string{"OpenBot · Ops", "Synced backup (read-only)", "Stay calm.", "SOUL.md", "memory/oncall.md", `role="tablist"`, "Manage on Hub"} {
 		if !strings.Contains(strings.ReplaceAll(detail.Body, "<wbr>", ""), want) {
 			t.Fatalf("GET /agents/openbot-ops missing %q", want)
 		}
 	}
 	if strings.Contains(detail.Body, "<script>alert(1)") {
 		t.Fatalf("GET /agents/openbot-ops failed to sanitize Markdown")
+	}
+	if strings.Contains(detail.Body, `data-migrate-modal`) || strings.Contains(detail.Body, `action="/agents/openbot-ops/migrate"`) {
+		t.Fatalf("localui /agents/openbot-ops must not render Hub-only migration modal or write form")
+	}
+
+	// 2b. Tabbed ?tab=memory|skills|routines|mcp|files render read-only with strict CSP & zero cookies.
+	for _, tab := range []string{"identity", "memory", "skills", "routines", "mcp", "files"} {
+		tabResp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-ops?tab="+tab), nil, "")
+		if tabResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /agents/openbot-ops?tab=%s = %d", tab, tabResp.StatusCode)
+		}
+		if got := tabResp.Header.Get("Set-Cookie"); got != "" {
+			t.Fatalf("GET /agents/openbot-ops?tab=%s emitted Set-Cookie: %q", tab, got)
+		}
+		if csp := tabResp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'none'") {
+			t.Fatalf("GET /agents/openbot-ops?tab=%s weak CSP: %q", tab, csp)
+		}
+	}
+	memTab := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-ops?tab=memory"), nil, "")
+	if !strings.Contains(memTab.Body, "Page on Sev-1.") {
+		t.Fatalf("GET /agents/openbot-ops?tab=memory missing memory snippet")
+	}
+
+	// 2c. localui strictly refuses POST on Phase 2 agent mutations.
+	for _, postPath := range []string{
+		"/agents/import-discovered",
+		"/agents/signin/probe",
+		"/agents/signin/import",
+		"/agents/openbot-ops/migrate",
+		"/agents/openbot-ops/migrate/preview",
+		"/agents/openbot-ops/migrate/undo",
+	} {
+		pResp := doReq(t, client, http.MethodPost, srv.LocalURL(postPath), nil, "")
+		if pResp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("POST %s in localui = %d, want 405", postPath, pResp.StatusCode)
+		}
 	}
 
 	// 3. ?file=SOUL.md renders SOUL.md; traversal/workspace.toml returns 400.

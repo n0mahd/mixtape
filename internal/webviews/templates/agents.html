@@ -1,22 +1,28 @@
+{{define "scripts"}}{{if not .Page.LocalMode}}<script src="{{assetURL "agents.js" .Page.Base}}" defer></script>{{end}}{{end}}
 {{define "content"}}
-<div class="sections agent-page">
+<div class="sections agent-page" data-agents-page>
   <div class="agent-top-bar">
     <div class="agent-top-meta">
       <details class="info">
         <summary aria-label="About persistent Agents vs Subagents">i</summary>
-        <p><strong>Persistent Agents</strong> run continuously with their own workspace (instructions, memory, channels, skills) backed up to Mixtape. <strong>Subagents</strong> are opt-in helper definitions inside coding harnesses like Claude Code or Codex.</p>
+        <p><strong>Persistent Agents</strong> run continuously with their own workspace (instructions, memory, channels, skills, routines) backed up to Mixtape. <strong>Subagents</strong> are opt-in helper definitions inside coding harnesses like Claude Code or Codex.</p>
       </details>
       <span class="muted">Persistent agent workspaces backed up to <code class="mono">workspaces/</code></span>
     </div>
     <div class="agent-top-actions">
+      <a class="button-plain button-small" href="{{route .Page.Base .V.RoutinesHref}}">
+        <span class="agent-btn-ico" aria-hidden="true">{{.V.RoutineIcon}}</span>
+        <span>Routines{{if gt .V.RoutinesTotal 0}} ({{.V.RoutinesTotal}}){{end}}</span>
+      </a>
       {{if .Page.LocalMode}}
-        {{if .Page.HubOrigin}}<a class="button-plain button-small" href="{{hubURL .Page.HubOrigin "/agents?live=1"}}">Manage on Hub</a>{{end}}
+        {{if .Page.HubOrigin}}<a class="button-ink button-small" href="{{hubURL .Page.HubOrigin "/agents?live=1"}}">Manage on Hub</a>{{end}}
       {{else if .Page.SignedIn}}
         {{if .V.OpenConnect}}
-        <a class="button-plain button-small" href="{{route .Page.Base .V.CancelHref}}">Close form</a>
-        {{else if gt .V.TotalCount 0}}
-        <a class="button-ink button-small" href="{{route .Page.Base .V.ConnectHref}}" data-agent-connect-cta>Connect agent</a>
+        <a class="button-plain button-small" href="{{route .Page.Base .V.CancelHref}}">Close manual form</a>
+        {{else}}
+        <a class="button-plain button-small" href="{{route .Page.Base .V.ConnectHref}}" data-agent-connect-cta>Connect agent</a>
         {{end}}
+        <a class="button-ink button-small" href="{{route .Page.Base .V.SignInHref}}" data-open-signin data-no-pjax>Sign in to platform</a>
       {{else if .Page.CanSignIn}}
         <a class="button-ink button-small" href="/signin?next=%2Fagents%3Fconnect%3D1">Sign in to connect</a>
       {{end}}
@@ -27,10 +33,210 @@
   <div class="marginalia agent-offline-banner" role="status">
     <div class="agent-banner-main">
       <strong>Local offline view (read-only)</strong>
-      <span class="agent-banner-sub">Showing backed-up agent workspaces from your local Mixtape mirror.{{if .Page.HubOrigin}} Open on Hub to connect or disconnect agents.{{end}}</span>
+      <span class="agent-banner-sub">Showing backed-up agent workspaces from your local Mixtape mirror.{{if .Page.HubOrigin}} Open on Hub to import discovered agents, sign in to platforms, or migrate workspaces.{{end}}</span>
     </div>
     {{if .Page.HubOrigin}}<a class="button-ink button-small" href="{{hubURL .Page.HubOrigin "/agents?live=1"}}">Open on Hub</a>{{end}}
   </div>
+  {{end}}
+
+  {{with .V.ImportBanner}}
+  <div class="agent-import-banner" role="status">
+    <div class="agent-banner-main">
+      <strong class="agent-banner-title">{{.Title}}</strong>
+      <span class="agent-banner-sub">{{.Sub}}</span>
+    </div>
+    {{if .OpenAgentHref}}
+    <a class="button-plain button-small" href="{{route $.Page.Base .OpenAgentHref}}">Open {{.OpenAgentName}}</a>
+    {{end}}
+  </div>
+  {{end}}
+
+  {{if and (not .Page.LocalMode) (gt .V.DiscoveredTotal 0)}}
+  <div class="discovery-stack" aria-label="Discovered agents on paired machines">
+    {{range .V.Discovered}}
+    <details class="discovery-card" id="{{.ID}}"{{if .Open}} open{{end}} data-discovery-card>
+      <summary class="discovery-top">
+        <span class="discovery-icon" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
+        </span>
+        <span class="discovery-copy">
+          <span class="discovery-title">
+            <span>Found {{.ProviderName}} on</span>
+            <span class="host-chip">{{.Machine}}</span>
+            <span class="badge agent-badge-ok">{{.ReadyLabel}}</span>
+          </span>
+          <span class="discovery-sub">Detected automatically on your paired machine</span>
+        </span>
+        <span class="discovery-actions">
+          <span class="button-ink button-small discovery-toggle-pill">
+            <span class="discovery-open-label">Choose agents</span>
+            <span class="discovery-close-label">Hide list</span>
+          </span>
+        </span>
+      </summary>
+      <div class="discovery-picker">
+        {{if $.Page.SignedIn}}
+        <form method="post" action="/agents/import-discovered" data-discovery-form data-total-count="{{.Count}}">
+          <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+          <ul class="picker-list">
+            {{range .Items}}
+            <li>
+              <label class="picker-row checked" data-picker-row>
+                <input type="checkbox" name="agent" value="{{.Key}}" checked data-discover-check>
+                <span class="picker-info">
+                  <span class="picker-name-line">
+                    <span class="picker-name">{{.DisplayName}}</span>
+                    <span class="badge badge-muted">{{.Provider}}</span>
+                    {{if .Role}}<span class="badge badge-muted">{{.Role}}</span>{{end}}
+                  </span>
+                  <span class="picker-counts">{{.CountsSummary}}</span>
+                </span>
+              </label>
+            </li>
+            {{end}}
+          </ul>
+          <div class="picker-foot">
+            <div class="picker-foot-left">
+              <span data-discover-summary><strong>{{.Count}}</strong> of {{.Count}} selected</span>
+              <button type="button" class="text-link-btn" data-discover-select-all hidden>Select none</button>
+            </div>
+            <div class="picker-foot-right">
+              <button type="button" class="button-plain button-small" data-discover-cancel hidden>Cancel</button>
+              <button type="submit" class="button-ink button-small" data-discover-import>Import selected ({{.Count}})</button>
+            </div>
+          </div>
+        </form>
+        {{else}}
+        <ul class="picker-list">
+          {{range .Items}}
+          <li>
+            <div class="picker-row">
+              <span class="picker-info">
+                <span class="picker-name-line">
+                  <span class="picker-name">{{.DisplayName}}</span>
+                  <span class="badge badge-muted">{{.Provider}}</span>
+                  {{if .Role}}<span class="badge badge-muted">{{.Role}}</span>{{end}}
+                </span>
+                <span class="picker-counts">{{.CountsSummary}}</span>
+              </span>
+            </div>
+          </li>
+          {{end}}
+        </ul>
+        <div class="picker-foot">
+          <div class="picker-foot-left">
+            <span>Sign in with your passkey to import these agents.</span>
+          </div>
+          <div class="picker-foot-right">
+            <a class="button-ink button-small" href="/signin?next=%2Fagents%3Fdiscover%3D1">Sign in to import</a>
+          </div>
+        </div>
+        {{end}}
+      </div>
+    </details>
+    {{end}}
+  </div>
+  {{end}}
+
+  {{if and .V.SignIn.Open .Page.SignedIn (not .Page.LocalMode)}}
+  <section class="section agent-signin-fallback" id="platform-signin" aria-labelledby="platform-signin-title">
+    <div class="section-head">
+      <span class="agent-head-icon" aria-hidden="true">{{.V.Icon}}</span>
+      <h2 id="platform-signin-title">Sign in to agent platform</h2>
+      <span class="badge-privacy">Secrets stay encrypted on Hub</span>
+    </div>
+    {{if .V.SignIn.Probed}}
+    <form class="agent-connect-form" method="post" action="/agents/signin/import">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="provider" value="{{.V.SignIn.Provider}}">
+      <input type="hidden" name="endpoint" value="{{.V.SignIn.Endpoint}}">
+      <input type="hidden" name="secret_key" value="{{.V.SignIn.SecretKey}}">
+      {{if .V.SignIn.AllowTailnet}}<input type="hidden" name="allow_tailnet" value="1">{{end}}
+      <div class="agent-signin-pick-head">
+        <div>
+          <strong class="agent-pick-title">Which agents do you want to import?</strong>
+          <span class="muted">Found {{len .V.SignIn.Probed}} on <code class="mono">{{.V.SignIn.ProbedHost}}</code></span>
+        </div>
+        {{if .V.SignIn.SecretKey}}<span class="badge badge-muted mono">Key: {{.V.SignIn.SecretKey}}</span>{{end}}
+      </div>
+      <ul class="picker-list">
+        {{range .V.SignIn.Probed}}
+        <li>
+          <label class="picker-row checked">
+            <input type="checkbox" name="selected_agent" value="{{.SelectionJSON}}" checked>
+            <span class="picker-info">
+              <span class="picker-name-line">
+                <span class="picker-name">{{.DisplayName}}</span>
+                {{if .Role}}<span class="badge badge-muted">{{.Role}}</span>{{end}}
+              </span>
+              <span class="picker-counts">{{.CountsSummary}}</span>
+            </span>
+          </label>
+        </li>
+        {{end}}
+      </ul>
+      <div class="agent-form-foot">
+        <a class="button-plain" href="{{route .Page.Base .V.SignInHref}}">Back</a>
+        <button class="button-ink" type="submit">Import selected</button>
+      </div>
+    </form>
+    {{else}}
+    <form class="agent-connect-form" method="post" action="/agents/signin/probe">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      {{if .V.SignIn.Error}}
+      <div class="marginalia warn-note agent-form-error" role="alert">{{.V.SignIn.Error}}</div>
+      {{end}}
+      <fieldset class="agent-fieldset">
+        <legend class="agent-legend">Choose a platform</legend>
+        <div class="agent-provider-grid">
+          <label class="agent-provider-opt">
+            <input type="radio" name="provider" value="openbot"{{if eq .V.SignIn.Provider "openbot"}} checked{{end}}>
+            <span class="agent-provider-card"><span class="agent-provider-name">OpenBot</span><span class="agent-provider-desc">Self-hosted agents on your network</span></span>
+          </label>
+          <label class="agent-provider-opt">
+            <input type="radio" name="provider" value="grokbot"{{if or (eq .V.SignIn.Provider "") (eq .V.SignIn.Provider "grokbot")}} checked{{end}}>
+            <span class="agent-provider-card"><span class="agent-provider-name">GrokBot</span><span class="agent-provider-desc">Fast team &amp; workflow agents</span></span>
+          </label>
+          <label class="agent-provider-opt">
+            <input type="radio" name="provider" value="muse"{{if eq .V.SignIn.Provider "muse"}} checked{{end}}>
+            <span class="agent-provider-card"><span class="agent-provider-name">Muse</span><span class="agent-provider-desc">Creative &amp; research workspaces</span></span>
+          </label>
+        </div>
+      </fieldset>
+      <div class="agent-field-grid">
+        <label class="agent-field">
+          <span class="agent-field-label">Server URL</span>
+          <input class="agent-input mono" type="url" name="endpoint" value="{{.V.SignIn.Endpoint}}" required maxlength="512" placeholder="https://grokbot.example.internal" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="agent-field">
+          <span class="agent-field-label">Sign-in token <span class="muted">(write-only)</span></span>
+          <input class="agent-input mono" type="password" name="secret_value" maxlength="512" placeholder="Paste your sign-in token" autocomplete="new-password">
+        </label>
+      </div>
+      <div class="agent-field-grid">
+        <label class="agent-field">
+          <span class="agent-field-label">Or use existing Hub keystore key <span class="muted">(optional)</span></span>
+          <input class="agent-input mono" type="text" name="secret_key" value="{{.V.SignIn.SecretKey}}" maxlength="64" pattern="[a-z0-9][a-z0-9._\-]*" placeholder="Auto-named if left blank" list="signin-keys-list" autocomplete="off" spellcheck="false">
+          {{if .V.SignIn.KeystoreKeys}}<datalist id="signin-keys-list">{{range .V.SignIn.KeystoreKeys}}<option value="{{.}}"></option>{{end}}</datalist>{{end}}
+        </label>
+        <label class="agent-checkbox-row">
+          <input type="checkbox" name="allow_tailnet" value="1"{{if .V.SignIn.AllowTailnet}} checked{{end}}>
+          <span class="agent-checkbox-copy">
+            <span class="agent-checkbox-title">Allow Tailscale IP (<code class="mono">http://</code>)</span>
+            <span class="agent-field-hint">Permits cleartext <code class="mono">http://</code> strictly on Tailscale CGNAT/ULA addresses.</span>
+          </span>
+        </label>
+      </div>
+      <div class="privacy-note">
+        <span>Stored encrypted on your Hub — never written to git</span>
+      </div>
+      <div class="agent-form-foot">
+        <a class="button-plain" href="{{route .Page.Base .V.CancelHref}}">Cancel</a>
+        <button class="button-ink" type="submit">Continue</button>
+      </div>
+    </form>
+    {{end}}
+  </section>
   {{end}}
 
   {{if and .V.OpenConnect .Page.SignedIn (not .Page.LocalMode)}}
@@ -145,14 +351,15 @@
         <div class="agent-empty-emblem" aria-hidden="true">{{.V.Icon}}</div>
         <div class="agent-empty-copy-wrap">
           <h3 class="agent-empty-title">No persistent agents connected yet</h3>
-          <p class="agent-empty-copy">Connect an always-on agent like OpenBot to back up its instructions, memory notes, channels, and manifests into your Mixtape knowledge repo as a read-only git history.</p>
+          <p class="agent-empty-copy">Connect an always-on agent like OpenBot, GrokBot, or Muse to back up its instructions, memory notes, skills, and routines into your Mixtape knowledge repo as a read-only git history.</p>
         </div>
       </div>
       <div class="agent-empty-actions">
         {{if .Page.LocalMode}}
           {{if .Page.HubOrigin}}<a class="button-ink" href="{{hubURL .Page.HubOrigin "/agents?connect=1"}}">Connect agent on Hub</a>{{end}}
         {{else if .Page.SignedIn}}
-          {{if not .V.OpenConnect}}<a class="button-ink" href="{{route .Page.Base .V.ConnectHref}}" data-agent-connect-cta>Connect agent</a>{{end}}
+          <a class="button-ink" href="{{route .Page.Base .V.SignInHref}}" data-open-signin data-no-pjax>Sign in to platform</a>
+          {{if not .V.OpenConnect}}<a class="button-plain" href="{{route .Page.Base .V.ConnectHref}}" data-agent-connect-cta>Connect agent</a>{{end}}
         {{else if .Page.CanSignIn}}
           <a class="button-ink" href="/signin?next=%2Fagents%3Fconnect%3D1">Sign in to connect</a>
         {{end}}
@@ -189,29 +396,40 @@
     <div class="section-head">
       <h2>Connected workspaces</h2>
       <span class="count">{{.V.TotalCount}}</span>
+      <span class="badge-privacy agent-head-privacy">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+        <span>Secrets stay encrypted on Hub</span>
+      </span>
     </div>
     <ul class="rows">
       {{range .V.Rows}}
       <li>
-        <a class="row agent-row" href="{{route $.Page.Base .Href}}">
-          <span class="agent-row-icon" aria-hidden="true">{{.Icon}}</span>
-          <span class="row-main">
-            <span class="row-title-line">
-              <span class="row-name">{{.DisplayName}}</span>
-              <span class="badge badge-muted">{{.Provider}}</span>
-              <span class="badge badge-muted">{{.ModeLabel}}</span>
-              <span class="badge agent-sync-badge agent-sync-{{.Sync.State}}"><span class="led {{.Sync.LED}}" aria-hidden="true"></span>{{.Sync.Label}}</span>
+        <div class="agent-row-wrap{{if .JustImported}} just-added{{end}}">
+          <a class="row agent-row" href="{{route $.Page.Base .Href}}">
+            <span class="agent-row-icon" aria-hidden="true">{{.Icon}}</span>
+            <span class="row-main">
+              <span class="row-title-line">
+                <span class="row-name">{{.DisplayName}}</span>
+                <span class="badge agent-prov-{{.ProviderID}}">{{.Provider}}</span>
+                <span class="badge badge-muted">{{.ModeLabel}}</span>
+                <span class="badge agent-sync-badge agent-sync-{{.Sync.State}}"><span class="led {{.Sync.LED}}" aria-hidden="true"></span>{{.Sync.Label}}</span>
+                {{if .JustImported}}<span class="badge agent-badge-ok">New</span>{{end}}
+              </span>
+              <span class="row-desc">
+                {{if .InventoryText}}{{.InventoryText}} · {{end}}<span class="mono">{{.Route}}</span> · {{.FileCount}} {{if eq .FileCount 1}}file{{else}}files{{end}} · Last sync: {{.LastSyncText}}
+              </span>
+              {{if .ErrorText}}
+              <span class="agent-row-error warn">{{.ErrorText}}</span>
+              {{end}}
             </span>
-            <span class="row-desc">
-              <span class="mono">{{.Route}}</span> · {{.FileCount}} {{if eq .FileCount 1}}file{{else}}files{{end}} · Last sync: {{.LastSyncText}}
-            </span>
-            {{if .ErrorText}}
-            <span class="agent-row-error warn">{{.ErrorText}}</span>
+          </a>
+          <div class="agent-row-actions">
+            <a class="button-plain button-small" href="{{route $.Page.Base .Href}}">Open</a>
+            {{if and $.Page.SignedIn (not $.Page.LocalMode)}}
+            <a class="button-plain button-small" href="{{route $.Page.Base .MigrateHref}}" data-open-migrate="{{.Slug}}" data-no-pjax data-agent-name="{{.DisplayName}}" data-agent-provider="{{.Provider}}" data-agent-provider-id="{{.ProviderID}}" data-agent-machine="{{.Machine}}" data-agent-inventory="{{.InventoryText}}" data-agent-notes="{{.MemoryCount}}" data-agent-skills="{{.SkillCount}}" data-agent-routines="{{.RoutineCount}}" data-agent-mcp="{{.MCPCount}}">Migrate / Copy</a>
             {{end}}
-          </span>
-          <span class="link-cap agent-inspect-cap">Inspect</span>
-          <span class="chev right" aria-hidden="true"></span>
-        </a>
+          </div>
+        </div>
       </li>
       {{end}}
     </ul>
@@ -224,6 +442,35 @@
       <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.CLISnippet}}" hidden>Copy</button>
     </div>
   </details>
+  {{end}}
+
+  {{if and .Page.SignedIn (not .Page.LocalMode)}}
+  <div class="modal-backdrop" id="signin-modal" hidden role="dialog" aria-modal="true" aria-labelledby="signin-modal-title" data-signin-modal data-cli-snippet="{{.V.CLISnippet}}" data-keystore-keys="{{join .V.SignIn.KeystoreKeys ","}}">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <h2 class="modal-title" id="signin-modal-title">Sign in to agent platform</h2>
+        <button type="button" class="icon-button" data-modal-close aria-label="Close sign in dialog">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body" data-signin-body></div>
+      <div class="modal-foot" data-signin-foot></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="migrate-modal" hidden role="dialog" aria-modal="true" aria-labelledby="migrate-modal-title" data-migrate-modal>
+    <div class="modal-sheet wide">
+      <div class="modal-head">
+        <h2 class="modal-title" id="migrate-modal-title">Migrate or copy agent</h2>
+        <button type="button" class="icon-button" data-modal-close aria-label="Close migration wizard">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div class="stepper" data-migrate-stepper></div>
+      <div class="modal-body" data-migrate-body></div>
+      <div class="modal-foot" data-migrate-foot></div>
+    </div>
+  </div>
   {{end}}
 </div>
 {{end}}

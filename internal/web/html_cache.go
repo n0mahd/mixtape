@@ -357,6 +357,14 @@ func (s *Server) computeLiveStateFP(route string) uint64 {
 					writeU64(cl.Report.At)
 					writeU64(uint64(len(cl.Report.Harnesses)))
 					writeU64(uint64(len(cl.Report.Problems)))
+					writeU64(uint64(len(cl.Report.AgentsDiscovered)))
+					for _, da := range cl.Report.AgentsDiscovered {
+						writeStr(da.Provider.ID())
+						writeStr(da.Machine)
+						writeStr(string(da.SuggestedSlug))
+						writeStr(da.ExternalID)
+						writeStr(da.DisplayName)
+					}
 					if cl.Report.T3OverlayEnabled {
 						writeU64(1)
 					} else {
@@ -534,6 +542,7 @@ func (s *Server) computeLiveStateFP(route string) uint64 {
 				writeStr(string(st.Slug))
 				writeU64(uint64(max(st.LastSyncAt, 0))) // #nosec G115 -- non-negative timestamp
 				writeStr(st.LastError)
+				writeStr(st.LastMigrationUndoSHA)
 				writeU64(uint64(len(st.Files)))
 				writeU64(uint64(len(st.Conflicts)))
 			}
