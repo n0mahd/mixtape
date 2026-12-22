@@ -84,6 +84,15 @@ func (s *Server) handleOverviewInner(w http.ResponseWriter, r *http.Request) {
 			Href:   "/subagents",
 		})
 	}
+	if len(cat.Workspaces) > 0 {
+		tiles = append(tiles, webviews.Tile{
+			Stripe: "",
+			Label:  "Agents",
+			Count:  len(cat.Workspaces),
+			Detail: "Connected workspaces",
+			Href:   "/agents",
+		})
+	}
 	if s.state.Writer != nil && s.state.Writer.Settings().Cookies && s.state.Cookies != nil {
 		cookieCount := 0
 		if idx, iErr := s.state.Cookies.Index(); iErr == nil {

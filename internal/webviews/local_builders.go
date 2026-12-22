@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
@@ -213,32 +214,12 @@ func localHubDisplay(in LocalInput) string {
 	return "Local"
 }
 
-func localNormalizeScope(section string, projects []catalog.ProjectView, scope string) string {
-	if scope == "" || scope == "global" {
-		return "global"
-	}
-	if scope == "all" && (section == "/skills" || section == "/instructions") {
-		return "all"
-	}
-	for _, p := range projects {
-		if p.Project.String() == scope {
-			return scope
-		}
-	}
-	return "global"
+func localNormalizeScope(section string, projects []catalog.ProjectView, workspaces []coreagents.WorkspaceView, scope string) string {
+	return NormalizeScopeParam(section, projects, workspaces, scope)
 }
 
-func localScopeChoices(section string, projects []catalog.ProjectView, active string) []Choice {
-	choices := make([]Choice, 0, len(projects)+2)
-	if section == "/skills" || section == "/instructions" {
-		choices = append(choices, Choice{Value: "all", Label: "All", Checked: active == "all"})
-	}
-	choices = append(choices, Choice{Value: "global", Label: "Global", Checked: active == "global"})
-	for _, p := range projects {
-		name := p.Project.String()
-		choices = append(choices, Choice{Value: name, Label: name, Checked: active == name})
-	}
-	return choices
+func localScopeChoices(section string, projects []catalog.ProjectView, workspaces []coreagents.WorkspaceView, active string) ([]Choice, []ChoiceGroup) {
+	return BuildScopeChoicesAndGroups(section, projects, workspaces, active)
 }
 
 func localLivePath(section, scope string) string {
@@ -258,8 +239,14 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 	supportsAll := func(href string) bool {
 		return href == "/skills" || href == "/instructions"
 	}
+	supportsAgent := func(href string) bool {
+		return href == "/instructions" || href == "/memory"
+	}
 	carry := func(href string, scopedPage bool) string {
 		if !scopedPage || scope == "" || scope == "global" || (scope == "all" && !supportsAll(href)) {
+			return href
+		}
+		if strings.HasPrefix(scope, "agent:") && !supportsAgent(href) {
 			return href
 		}
 		return href + "?scope=" + url.QueryEscape(scope)
@@ -310,6 +297,14 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 			Sep:    true,
 		})
 	}
+	items = append(items, NavItem{
+		Stripe: "",
+		Icon:   SectionIcon("Agents"),
+		Label:  "Agents",
+		Href:   "/agents",
+		Active: section == "/agents",
+		Sep:    !hasHub,
+	})
 	if in.ArtifactsOn || in.ArtifactMirror != nil {
 		items = append(items, NavItem{
 			Stripe: "",
@@ -317,7 +312,6 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 			Label:  "Artifacts",
 			Href:   "/artifacts",
 			Active: section == "/artifacts",
-			Sep:    !hasHub,
 		})
 	}
 	return items
@@ -326,7 +320,8 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 // BuildLocalPage builds the shared LocalMode Page frame for a read-only local screen.
 func BuildLocalPage(in LocalInput, section, title, scope string, showScope bool) Page {
 	cat := localCatalog(in)
-	normScope := localNormalizeScope(section, in.Projects, scope)
+	normScope := localNormalizeScope(section, in.Projects, cat.Workspaces, scope)
+	scopes, scopeGroups := localScopeChoices(section, in.Projects, cat.Workspaces, normScope)
 	hubOrigin := NormalizeHubOrigin(in.HubOrigin)
 	statusTitle := in.StatusTitle
 	if statusTitle == "" {
@@ -347,7 +342,8 @@ func BuildLocalPage(in LocalInput, section, title, scope string, showScope bool)
 		Nav:              BuildLocalNav(in, section, normScope),
 		Problems:         len(cat.Problems),
 		Scope:            normScope,
-		Scopes:           localScopeChoices(section, in.Projects, normScope),
+		Scopes:           scopes,
+		ScopeGroups:      scopeGroups,
 		ShowScope:        showScope,
 		CanSignIn:        false,
 		SignedIn:         false,
@@ -407,6 +403,15 @@ func BuildOverviewView(in LocalInput) OverviewPage {
 			Count:  len(in.Subagents),
 			Detail: "Specialized helpers",
 			Href:   "/subagents",
+		})
+	}
+	if len(cat.Workspaces) > 0 {
+		tiles = append(tiles, Tile{
+			Stripe: "",
+			Label:  "Agents",
+			Count:  len(cat.Workspaces),
+			Detail: "Connected workspaces",
+			Href:   "/agents",
 		})
 	}
 	if in.ArtifactsOn || in.ArtifactMirror != nil {
@@ -1118,6 +1123,42 @@ func BuildInstructionsView(in LocalInput, scope string) InstructionsPage {
 	out := localOutside(in)
 	page := BuildLocalPage(in, "/instructions", "Instructions", scope, true)
 	normScope := page.Scope
+	if agentSlug, ok := ParseAgentScope(normScope); ok {
+		if ws, found := FindWorkspaceBySlug(cat.Workspaces, agentSlug); found {
+			agentFiles := WorkspaceInstructionFiles(ws)
+			previews := make([]AgentFilePreview, 0, len(agentFiles))
+			for _, f := range agentFiles {
+				raw := string(f.Body.Raw())
+				previews = append(previews, AgentFilePreview{
+					RelPath:   f.RelPath,
+					Name:      f.Name,
+					KindLabel: AgentFileKindLabel(f),
+					SizeLabel: HumanDecimalBytes(uint64(len(raw))),
+					BodyHTML:  RenderMarkdownWithBase(raw, nil, page.Base),
+					Risk:      RiskOf(f.Flags),
+					Href:      AgentFileHref(string(agentSlug), f.RelPath),
+					Path:      ShortenHome(in.HomeDir, f.Path),
+				})
+			}
+			badge, _, _ := AgentSyncBadgeOf(nil, len(WorkspaceAllFiles(ws)), nil)
+			page.Totals = Plural(len(previews), "file", "files")
+			return InstructionsPage{
+				Page: page,
+				V: InstructionsList{
+					AgentScope: &AgentScopeView{
+						Slug:        string(agentSlug),
+						DisplayName: ws.Config.EffectiveDisplayName(),
+						Provider:    ws.Config.Provider.DisplayName(),
+						ModeLabel:   "Synced backup (read-only)",
+						Sync:        badge,
+						DetailHref:  "/agents/" + string(agentSlug),
+						Icon:        IconPersistentAgent,
+						Files:       previews,
+					},
+				},
+			}
+		}
+	}
 	present := localPresentHarnesses(in.Harnesses)
 
 	var globalRows []InstructionRow
@@ -1298,6 +1339,52 @@ func BuildMemoryView(in LocalInput, query MemoryQuery) MemoryPage {
 	scope := page.Scope
 	q := strings.TrimSpace(query.Q)
 	ql := strings.ToLower(q)
+	if agentSlug, ok := ParseAgentScope(scope); ok {
+		if ws, found := FindWorkspaceBySlug(cat.Workspaces, agentSlug); found {
+			memFiles := WorkspaceMemoryFiles(ws)
+			notes := make([]AgentScopeMemoryNote, 0, len(memFiles))
+			for _, f := range memFiles {
+				raw := string(f.Body.Raw())
+				if ql != "" && !strings.Contains(strings.ToLower(f.RelPath+" "+f.Name+" "+raw), ql) {
+					continue
+				}
+				catLabel := "Core memory"
+				if f.Kind == coreagents.FileKindChannel {
+					catLabel = "Channel memory"
+				}
+				notes = append(notes, AgentScopeMemoryNote{
+					RelPath:   f.RelPath,
+					Name:      f.Name,
+					Category:  catLabel,
+					SizeLabel: HumanDecimalBytes(uint64(len(raw))),
+					Href:      AgentFileHref(string(agentSlug), f.RelPath),
+					BodyHTML:  RenderMarkdownWithBase(raw, nil, page.Base),
+					Risk:      RiskOf(f.Flags),
+				})
+			}
+			badge, _, _ := AgentSyncBadgeOf(nil, len(WorkspaceAllFiles(ws)), nil)
+			page.Totals = Plural(len(memFiles), "note", "notes")
+			return MemoryPage{
+				Page: page,
+				V: MemoryList{
+					Q:     q,
+					Total: len(memFiles),
+					AgentScope: &AgentScopeMemoryView{
+						Slug:        string(agentSlug),
+						DisplayName: ws.Config.EffectiveDisplayName(),
+						Provider:    ws.Config.Provider.DisplayName(),
+						ModeLabel:   "Synced backup (read-only)",
+						Sync:        badge,
+						DetailHref:  "/agents/" + string(agentSlug),
+						Icon:        IconPersistentAgent,
+						Total:       len(memFiles),
+						Notes:       notes,
+					},
+					IsFiltered: q != "",
+				},
+			}
+		}
+	}
 	hostFilter := strings.TrimSpace(query.Host)
 	kindFilter := strings.TrimSpace(query.Kind)
 
@@ -2199,5 +2286,202 @@ func BuildSubagentDetailView(in LocalInput, name kernel.Slug) (SubagentPage, boo
 	return SubagentPage{
 		Page: page,
 		V:    detail,
+	}, true
+}
+
+// ---------------------------------------------------------------- Agents (Phase 1C)
+
+// BuildAgentsView projects local read-only agent workspaces into AgentsPage.
+func BuildAgentsView(in LocalInput) AgentsPage {
+	cat := localCatalog(in)
+	page := BuildLocalPage(in, "/agents", "Agents", "global", false)
+
+	rows := make([]AgentRow, 0, len(cat.Workspaces))
+	syncedCount := 0
+	attentionCount := 0
+	for i := range cat.Workspaces {
+		ws := &cat.Workspaces[i]
+		files := WorkspaceAllFiles(ws)
+		badge, lastTxt, errTxt := AgentSyncBadgeOf(nil, len(files), nil)
+		switch badge.State {
+		case "synced":
+			syncedCount++
+		case "error", "conflict":
+			attentionCount++
+		}
+		rows = append(rows, AgentRow{
+			Slug:         string(ws.Config.Slug),
+			DisplayName:  ws.Config.EffectiveDisplayName(),
+			Provider:     ws.Config.Provider.DisplayName(),
+			ProviderID:   ws.Config.Provider.ID(),
+			ModeLabel:    "Backup (read-only)",
+			Route:        AgentRouteSummary(ws.Config),
+			Sync:         badge,
+			LastSyncText: lastTxt,
+			FileCount:    len(files),
+			MemoryCount:  len(ws.Memory),
+			ChannelCount: len(ws.Channels),
+			FlagCount:    len(ws.Flags),
+			ErrorText:    errTxt,
+			Href:         "/agents/" + string(ws.Config.Slug),
+			Icon:         IconPersistentAgent,
+		})
+	}
+
+	page.Totals = fmt.Sprintf("%d connected", len(rows))
+	return AgentsPage{
+		Page: page,
+		V: AgentsListView{
+			Rows:           rows,
+			TotalCount:     len(rows),
+			SyncedCount:    syncedCount,
+			AttentionCount: attentionCount,
+			ConnectHref:    "/agents?connect=1#connect-agent",
+			CancelHref:     "/agents",
+			CLISnippet:     AgentCLISyncSnippet("openbot-ops", coreagents.ProviderOpenBot),
+			Icon:           IconPersistentAgent,
+			SubagentIcon:   SectionIcon("Subagents"),
+		},
+	}
+}
+
+// ReadAgentWorkspaceMarkdown safely reads an indexed Markdown file inside
+// <knowledgeDir>/workspaces/<slug>/<relPath> using ValidateIndexedMarkdownPath
+// and safefs.OpenRootNoSymlinkAncestors (strict symlink refusal).
+func ReadAgentWorkspaceMarkdown(knowledgeDir string, slug kernel.Slug, relPath string) (content string, err error) {
+	if err = coreagents.ValidateIndexedMarkdownPath(relPath); err != nil {
+		return "", err
+	}
+	wsDir := filepath.Join(knowledgeDir, coreagents.WorkspacesDir, string(slug))
+	wsRoot, err := safefs.OpenRootNoSymlinkAncestors(wsDir)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if closeErr := wsRoot.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	data, err := wsRoot.ReadFileCapped(relPath, coreagents.MaxFileBytes)
+	if err != nil {
+		return "", err
+	}
+	if !utf8.Valid(data) || strings.ContainsRune(string(data), 0) {
+		return "", fmt.Errorf("file %q is not valid UTF-8 Markdown", relPath)
+	}
+	return string(data), nil
+}
+
+// BuildAgentDetailView projects one backed-up agent workspace into AgentDetailPage.
+// Returns (page, found). If fileParam is non-empty and fails ValidateIndexedMarkdownPath
+// or does not exist in the workspace, found is false.
+func BuildAgentDetailView(in LocalInput, slug kernel.Slug, fileParam string) (AgentDetailPage, bool) {
+	cat := localCatalog(in)
+	ws, ok := FindWorkspaceBySlug(cat.Workspaces, slug)
+	if !ok {
+		return AgentDetailPage{}, false
+	}
+
+	allFiles := WorkspaceAllFiles(ws)
+	selectedPath := strings.TrimSpace(fileParam)
+	if selectedPath != "" {
+		if err := coreagents.ValidateIndexedMarkdownPath(selectedPath); err != nil {
+			return AgentDetailPage{}, false
+		}
+	} else if len(allFiles) > 0 {
+		selectedPath = allFiles[0].RelPath
+	}
+
+	var matched *coreagents.WorkspaceFile
+	fileRows := make([]AgentFileRow, 0, len(allFiles))
+	for i := range allFiles {
+		f := &allFiles[i]
+		active := f.RelPath == selectedPath
+		if active {
+			cp := *f
+			matched = &cp
+		}
+		raw := string(f.Body.Raw())
+		fileRows = append(fileRows, AgentFileRow{
+			RelPath:   f.RelPath,
+			Name:      f.Name,
+			Kind:      string(f.Kind),
+			KindLabel: AgentFileKindLabel(*f),
+			SizeLabel: HumanDecimalBytes(uint64(len(raw))),
+			Href:      AgentFileHref(string(slug), f.RelPath),
+			Active:    active,
+			FlagCount: len(f.Flags),
+			Risk:      RiskOf(f.Flags),
+		})
+	}
+	if selectedPath != "" && matched == nil {
+		return AgentDetailPage{}, false
+	}
+
+	page := BuildLocalPage(in, "/agents", ws.Config.EffectiveDisplayName(), "global", false)
+	page.IsDetail = true
+	page.BackHref = "/agents"
+	if page.HubOrigin != "" {
+		livePath := "/agents/" + string(slug)
+		if selectedPath != "" {
+			livePath += "?file=" + url.QueryEscape(selectedPath)
+		}
+		page.LiveHref = HubURL(page.HubOrigin, livePath)
+	}
+
+	var preview *AgentFilePreview
+	if matched != nil {
+		raw := string(matched.Body.Raw())
+		if in.KnowledgeDir != "" {
+			diskRaw, rErr := ReadAgentWorkspaceMarkdown(in.KnowledgeDir, slug, matched.RelPath)
+			if rErr != nil {
+				return AgentDetailPage{}, false
+			}
+			raw = diskRaw
+		}
+		preview = &AgentFilePreview{
+			RelPath:   matched.RelPath,
+			Name:      matched.Name,
+			KindLabel: AgentFileKindLabel(*matched),
+			SizeLabel: HumanDecimalBytes(uint64(len(raw))),
+			BodyHTML:  RenderMarkdownWithBase(raw, nil, page.Base),
+			Risk:      RiskOf(matched.Flags),
+			Href:      AgentFileHref(string(slug), matched.RelPath),
+			Path:      ShortenHome(in.HomeDir, matched.Path),
+		}
+	}
+
+	badge, lastTxt, errTxt := AgentSyncBadgeOf(nil, len(allFiles), nil)
+	return AgentDetailPage{
+		Page: page,
+		V: AgentDetailView{
+			Slug:             string(slug),
+			DisplayName:      ws.Config.EffectiveDisplayName(),
+			Provider:         ws.Config.Provider.DisplayName(),
+			ProviderID:       ws.Config.Provider.ID(),
+			ModeLabel:        "Synced backup (read-only)",
+			Machine:          ws.Config.Machine,
+			Endpoint:         ws.Config.Endpoint,
+			SecretKey:        ws.Config.SecretKey,
+			ExternalID:       ws.Config.ExternalID,
+			Model:            ws.Config.Model,
+			ProviderName:     ws.Config.ProviderName,
+			AllowTailnet:     ws.Config.AllowTailnet,
+			PollIntervalSecs: ws.Config.EffectivePollIntervalSecs(),
+			Sync:             badge,
+			LastSyncText:     lastTxt,
+			ErrorText:        errTxt,
+			Files:            fileRows,
+			Selected:         preview,
+			FileCount:        len(allFiles),
+			MemoryCount:      len(ws.Memory),
+			ChannelCount:     len(ws.Channels),
+			FlagCount:        len(ws.Flags),
+			CLISyncSnippet:   AgentCLISyncSnippet(string(slug), ws.Config.Provider),
+			RemoveAction:     "/agents/" + string(slug) + "/remove",
+			InstructionsHref: "/instructions?scope=" + url.QueryEscape("agent:"+string(slug)),
+			MemoryHref:       "/memory?scope=" + url.QueryEscape("agent:"+string(slug)),
+			Icon:             IconPersistentAgent,
+		},
 	}, true
 }

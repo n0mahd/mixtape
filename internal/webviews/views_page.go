@@ -141,6 +141,12 @@ type Choice struct {
 	Disabled bool
 }
 
+// ChoiceGroup groups related select options under one <optgroup> heading.
+type ChoiceGroup struct {
+	Label   string
+	Choices []Choice
+}
+
 // OthersView summarizes extra store changes bundled into a sent update.
 type OthersView struct {
 	Line  string
@@ -157,6 +163,7 @@ type Page struct {
 	Problems           int
 	Scope              string
 	Scopes             []Choice
+	ScopeGroups        []ChoiceGroup
 	ShowScope          bool
 	Machines           []Choice
 	CanSignIn          bool

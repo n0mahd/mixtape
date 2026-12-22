@@ -108,6 +108,7 @@ type ClaudeOption struct {
 // InstructionsList is the view model for the instructions.html body.
 type InstructionsList struct {
 	Proposals  ProposalsSection
+	AgentScope *AgentScopeView
 	Sections   []InstructionSection
 	OwnNum     string
 	Own        []OwnRow

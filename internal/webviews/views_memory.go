@@ -144,6 +144,7 @@ type MemoryList struct {
 	SelectHref string
 	Back       string
 	Project    string
+	AgentScope *AgentScopeMemoryView
 	Total      int
 	Hosts      []Choice
 	Kinds      []Choice

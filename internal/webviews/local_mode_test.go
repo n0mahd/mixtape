@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
@@ -1405,5 +1406,47 @@ func TestBuildSkillFileViewGuardsEmptyPathAndSymlinks(t *testing.T) {
 	}
 	if strings.Contains(vSym.Text, "top-secret") || vSym.Notice == "" {
 		t.Errorf("symlink file must be refused, got notice=%q text=%q", vSym.Notice, vSym.Text)
+	}
+}
+
+func TestAgentHelpersSanitizeAndGroupedScopes(t *testing.T) {
+	fakeTok := "ghp_" + strings.Repeat("Q1w2E3r4T", 4)
+	gotErr := SanitizeAgentError("sync failed on /home/alice/.openbot/openbot.db\nwith bearer " + fakeTok)
+	if strings.Contains(gotErr, fakeTok) || strings.Contains(gotErr, "/home/alice") || strings.ContainsRune(gotErr, '\n') {
+		t.Fatalf("SanitizeAgentError leaked sensitive data: %q", gotErr)
+	}
+	if !strings.Contains(gotErr, "[path]") {
+		t.Fatalf("SanitizeAgentError expected [path] placeholder, got %q", gotErr)
+	}
+
+	projects := []catalog.ProjectView{{Project: kernel.Slug("shop")}}
+	workspaces := []coreagents.WorkspaceView{{
+		Config: coreagents.WorkspaceConfig{
+			Slug:        kernel.Slug("openbot-ops"),
+			Provider:    coreagents.ProviderOpenBot,
+			DisplayName: "OpenBot · Ops",
+			Mode:        coreagents.SyncModeBackup,
+		},
+	}}
+
+	if sc := NormalizeScopeParam("/instructions", projects, workspaces, "project:shop"); sc != "shop" {
+		t.Fatalf("NormalizeScopeParam(project:shop) = %q, want shop", sc)
+	}
+	if sc := NormalizeScopeParam("/instructions", projects, workspaces, "agent:openbot-ops"); sc != "agent:openbot-ops" {
+		t.Fatalf("NormalizeScopeParam(agent:openbot-ops) = %q", sc)
+	}
+	if sc := NormalizeScopeParam("/instructions", projects, workspaces, "agent:../bad"); sc != "global" {
+		t.Fatalf("NormalizeScopeParam(agent:../bad) = %q, want global", sc)
+	}
+	if sc := NormalizeScopeParam("/skills", projects, workspaces, "agent:openbot-ops"); sc != "global" {
+		t.Fatalf("NormalizeScopeParam(/skills, agent:...) = %q, want global", sc)
+	}
+
+	_, groups := BuildScopeChoicesAndGroups("/memory", projects, workspaces, "agent:openbot-ops")
+	if len(groups) != 3 || groups[0].Label != "Global" || groups[1].Label != "Projects" || groups[2].Label != "Agents" {
+		t.Fatalf("unexpected scope groups: %#v", groups)
+	}
+	if !groups[2].Choices[0].Checked || groups[2].Choices[0].Value != "agent:openbot-ops" {
+		t.Fatalf("expected agent option checked, got %#v", groups[2].Choices[0])
 	}
 }

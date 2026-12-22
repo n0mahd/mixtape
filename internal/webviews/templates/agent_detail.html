@@ -1,0 +1,135 @@
+{{define "content"}}
+<div class="sections agent-detail-page">
+  <div class="agent-deck">
+    <div class="agent-deck-left">
+      <span class="agent-status-chip">
+        <span class="led {{.V.Sync.LED}}" aria-hidden="true"></span>
+        <span>{{.V.Sync.Label}}</span>
+        {{if .V.LastSyncText}}<span class="muted">· {{.V.LastSyncText}}</span>{{end}}
+      </span>
+      <span class="badge badge-muted">{{.V.Provider}}</span>
+      <span class="badge badge-muted">{{.V.ModeLabel}}</span>
+    </div>
+    <div class="agent-deck-right">
+      <a class="button-plain button-small" href="{{route .Page.Base .V.InstructionsHref}}">Instructions</a>
+      <a class="button-plain button-small" href="{{route .Page.Base .V.MemoryHref}}">Memory</a>
+      {{if .Page.LocalMode}}
+        {{if .Page.HubOrigin}}<a class="button-ink button-small" href="{{hubURL .Page.HubOrigin (printf "/agents/%s?live=1" .V.Slug)}}">Manage on Hub</a>{{end}}
+      {{else if .Page.SignedIn}}
+        {{template "confirm_cancel" (confirmCancel (printf "remove-agent-%s" .V.Slug) "Disconnect" .V.RemoveAction .Page.CSRF "Disconnect " .V.DisplayName " and remove its backed-up workspace from Mixtape?" "Disconnect" "button-plain button-small warn-btn" "Disconnect agent workspace" (printf "Disconnect %s" .V.DisplayName) "" "button-small" "button-ink button-small danger" (printf "Confirm disconnect %s" .V.DisplayName) false)}}
+      {{end}}
+    </div>
+  </div>
+
+  {{if .Page.LocalMode}}
+  <div class="marginalia agent-offline-banner" role="status">
+    <div class="agent-banner-main">
+      <strong>Local offline backup (read-only)</strong>
+      <span class="agent-banner-sub">Viewing backed-up files from your local Mixtape mirror.</span>
+    </div>
+  </div>
+  {{end}}
+
+  {{if .V.ErrorText}}
+  <div class="marginalia warn-note agent-error-banner" role="alert">
+    <strong>Last sync reported an error:</strong> {{.V.ErrorText}}
+  </div>
+  {{end}}
+
+  {{if gt .V.ConflictCount 0}}
+  <div class="marginalia agent-conflict-banner" role="status">
+    <strong>{{.V.ConflictCount}} {{if eq .V.ConflictCount 1}}file has{{else}}files have{{end}} local changes preserved.</strong>
+    <span>In backup mode Mixtape never overwrites local hand-edits; remote updates are recorded as conflicts until resolved.</span>
+  </div>
+  {{end}}
+
+  <div class="agent-split">
+    <div class="agent-main-col">
+      {{with .V.Selected}}
+      <section class="section agent-preview-section">
+        <div class="section-head">
+          <h2 class="mono agent-preview-title">{{.RelPath}}</h2>
+          <span class="badge badge-muted">{{.KindLabel}}</span>
+          <span class="count">{{.SizeLabel}}</span>
+          <span class="badge badge-muted agent-ro-badge">Synced backup (read-only)</span>
+        </div>
+        {{if not .Risk.IsEmpty}}
+        <div class="agent-risk-wrap">
+          {{template "risk.html" (riskPartial $.Page .Risk)}}
+        </div>
+        {{end}}
+        <article class="prose agent-prose">{{.BodyHTML}}</article>
+        <div class="agent-preview-foot">
+          <span class="mono muted">{{breakable .Path}}</span>
+        </div>
+      </section>
+      {{else}}
+      <section class="section agent-preview-section">
+        <div class="section-head">
+          <h2>Workspace backup</h2>
+          <span class="badge badge-muted">Synced backup (read-only)</span>
+        </div>
+        <div class="agent-empty-panel">
+          <p class="agent-empty-copy">No Markdown files have been synced into <code class="mono">workspaces/{{.V.Slug}}/</code> yet. Run a sync from your paired machine to capture <code class="mono">INSTRUCTIONS.md</code>, <code class="mono">SOUL.md</code>, <code class="mono">IDENTITY.md</code>, <code class="mono">memory/*.md</code>, and channel backups.</p>
+          <details class="cli-disclosure agent-cli-disclosure" open>
+            <summary>Advanced / CLI</summary>
+            <div class="agent-cli-box">
+              <pre class="mono agent-cli-pre">{{.V.CLISyncSnippet}}</pre>
+              <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.CLISyncSnippet}}" hidden>Copy</button>
+            </div>
+          </details>
+        </div>
+      </section>
+      {{end}}
+    </div>
+
+    <aside class="aside agent-aside">
+      <div class="agent-aside-block">
+        <h2 class="aside-head">Workspace</h2>
+        <dl class="facts">
+          <dt>Slug</dt><dd class="mono">{{.V.Slug}}</dd>
+          <dt>Provider</dt><dd>{{.V.Provider}}</dd>
+          <dt>Mode</dt><dd>{{.V.ModeLabel}}</dd>
+          <dt>Files</dt><dd class="mono">{{.V.FileCount}}</dd>
+          {{if .V.Machine}}<dt>Machine</dt><dd>{{.V.Machine}}</dd>{{end}}
+          {{if .V.Endpoint}}<dt>Endpoint</dt><dd class="mono">{{breakable .V.Endpoint}}</dd>{{end}}
+          {{if .V.SecretKey}}<dt>Keystore key</dt><dd class="mono">{{.V.SecretKey}}</dd>{{end}}
+          {{if .V.Model}}<dt>Model</dt><dd class="mono">{{.V.Model}}</dd>{{end}}
+          {{if .V.ProviderName}}<dt>Upstream</dt><dd>{{.V.ProviderName}}</dd>{{end}}
+          {{if .V.ExternalID}}<dt>Agent ID</dt><dd class="mono">{{.V.ExternalID}}</dd>{{end}}
+          {{if .V.AllowTailnet}}<dt>Tailnet HTTP</dt><dd>Allowed</dd>{{end}}
+        </dl>
+      </div>
+
+      <div class="agent-aside-block agent-files-block">
+        <div class="agent-aside-head-row">
+          <h2 class="aside-head">Backed-up files</h2>
+          <span class="count">{{.V.FileCount}}</span>
+        </div>
+        {{if .V.Files}}
+        <ul class="agent-file-list">
+          {{range .V.Files}}
+          <li>
+            <a class="agent-file-link{{if .Active}} active{{end}}" href="{{route $.Page.Base .Href}}"{{if .Active}} aria-current="page"{{end}}>
+              <span class="agent-file-name mono">{{breakable .RelPath}}</span>
+              <span class="agent-file-meta">{{.KindLabel}} · {{.SizeLabel}}</span>
+            </a>
+          </li>
+          {{end}}
+        </ul>
+        {{else}}
+        <p class="muted agent-aside-empty">No files backed up yet.</p>
+        {{end}}
+      </div>
+
+      <details class="cli-disclosure agent-cli-disclosure">
+        <summary>Advanced / CLI</summary>
+        <div class="agent-cli-box">
+          <pre class="mono agent-cli-pre">{{.V.CLISyncSnippet}}</pre>
+          <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.CLISyncSnippet}}" hidden>Copy</button>
+        </div>
+      </details>
+    </aside>
+  </div>
+</div>
+{{end}}

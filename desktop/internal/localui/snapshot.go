@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/dream"
@@ -150,6 +151,7 @@ func computeLocalFingerprint(paths localPaths) uint64 {
 	hashLstat(h, paths.Config)
 	hashLstat(h, paths.Sources)
 	hashLstat(h, paths.Knowledge)
+	hashLstat(h, filepath.Join(paths.Knowledge, coreagents.WorkspacesDir))
 	hashLstat(h, paths.KnowledgeHead)
 	hashLstat(h, paths.PublicSkills)
 	hashLstat(h, paths.PublicSkillHead)

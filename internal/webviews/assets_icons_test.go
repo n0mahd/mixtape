@@ -315,28 +315,32 @@ func TestIconsAndSpriteParity(t *testing.T) {
 		t.Errorf("AllAgentsMarkSVG() = %q missing #agent-all", all)
 	}
 
-	sections := []string{"Board", "Skills", "Subagents", "Instructions", "Memory", "Hooks", "Cookies", "Artifacts", "Machines", "MCP"}
+	sections := []string{"Board", "Skills", "Subagents", "Instructions", "Memory", "Hooks", "Cookies", "Artifacts", "Machines", "Agents", "MCP"}
 	for _, label := range sections {
 		svg := string(SectionIcon(label))
 		if !strings.HasPrefix(svg, `<svg class="nav-icon"`) || !strings.HasSuffix(svg, "</svg>") {
 			t.Errorf("SectionIcon(%q) invalid SVG: %q", label, svg)
 		}
 	}
+	if SectionIcon("Agents") == SectionIcon("Subagents") {
+		t.Errorf("SectionIcon(\"Agents\") must be distinct from SectionIcon(\"Subagents\")")
+	}
 
 	for name, svg := range map[string]string{
-		"BadgeOK":        string(BadgeOK),
-		"BadgeMissing":   string(BadgeMissing),
-		"BadgeAbsent":    string(BadgeAbsent),
-		"IconAllAgents":  string(IconAllAgents),
-		"IconStOK":       string(IconStOK),
-		"IconStSkipped":  string(IconStSkipped),
-		"IconStWarn":     string(IconStWarn),
-		"IconStWait":     string(IconStWait),
-		"IconStOff":      string(IconStOff),
-		"IconKindLocal":  string(IconKindLocal),
-		"IconKindHub":    string(IconKindHub),
-		"IconKindRemote": string(IconKindRemote),
-		"IconKey":        string(IconKey),
+		"BadgeOK":             string(BadgeOK),
+		"BadgeMissing":        string(BadgeMissing),
+		"BadgeAbsent":         string(BadgeAbsent),
+		"IconAllAgents":       string(IconAllAgents),
+		"IconPersistentAgent": string(IconPersistentAgent),
+		"IconStOK":            string(IconStOK),
+		"IconStSkipped":       string(IconStSkipped),
+		"IconStWarn":          string(IconStWarn),
+		"IconStWait":          string(IconStWait),
+		"IconStOff":           string(IconStOff),
+		"IconKindLocal":       string(IconKindLocal),
+		"IconKindHub":         string(IconKindHub),
+		"IconKindRemote":      string(IconKindRemote),
+		"IconKey":             string(IconKey),
 	} {
 		if !strings.HasPrefix(svg, "<svg ") || !strings.HasSuffix(svg, "</svg>") {
 			t.Errorf("%s invalid SVG constant", name)

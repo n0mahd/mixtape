@@ -110,7 +110,7 @@
           <span>Showing</span>
           <label class="sr" for="scope-pick">Scope</label>
           <select id="scope-pick" name="scope" data-autosubmit>
-            {{range .Page.Scopes}}<option value="{{.Value}}"{{if .Checked}} selected{{end}}>{{.Label}}</option>{{end}}
+            {{if .Page.ScopeGroups}}{{range .Page.ScopeGroups}}<optgroup label="{{.Label}}">{{range .Choices}}<option value="{{.Value}}"{{if .Checked}} selected{{end}}{{if .Disabled}} disabled{{end}}>{{.Label}}</option>{{end}}</optgroup>{{end}}{{else}}{{range .Page.Scopes}}<option value="{{.Value}}"{{if .Checked}} selected{{end}}>{{.Label}}</option>{{end}}{{end}}
           </select>
           <span class="nowrap"><span>on</span>
           {{if .Page.HasSelectableMachines}}

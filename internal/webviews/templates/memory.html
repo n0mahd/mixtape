@@ -4,17 +4,19 @@
   {{if .V.Select}}<input type="hidden" name="select" value="1">{{end}}
   <label class="sr" for="memory-search">Filter memory</label>
   <input id="memory-search" class="search" type="search" name="q" value="{{.V.Q}}" placeholder="Filter notes…" autocomplete="off">
-  {{if not .V.Project}}
+  {{if and (not .V.Project) (not .V.AgentScope)}}
   <label class="sr" for="memory-host">Host</label>
   <select id="memory-host" class="select" name="host">
     {{range .V.Hosts}}<option value="{{.Value}}"{{if .Checked}} selected{{end}}>{{.Label}}</option>{{end}}
   </select>
   {{end}}
+  {{if not .V.AgentScope}}
   <fieldset class="tabs">
     <legend class="sr">Kind</legend>
     {{range .V.Kinds}}<label class="tab"><input type="radio" name="kind" value="{{.Value}}"{{if .Checked}} checked{{end}}><span>{{.Label}}</span></label>{{end}}
   </fieldset>
-  {{if and .Page.SignedIn (not .V.Project) (gt .V.Total 0)}}
+  {{end}}
+  {{if and .Page.SignedIn (not .V.Project) (not .V.AgentScope) (gt .V.Total 0)}}
   <span class="tools">
     <a class="tool{{if .V.Select}} on{{end}}" href="{{.V.SelectHref}}"{{if .V.Select}} aria-current="true"{{end}}>{{if .V.Select}}Done{{else}}Select{{end}}</a>
   </span>
@@ -26,7 +28,7 @@
   <noscript><button type="submit">Apply</button></noscript>
 </form>
 
-{{if and .V.Select .Page.SignedIn (not .V.Project)}}
+{{if and .V.Select .Page.SignedIn (not .V.Project) (not .V.AgentScope)}}
 <form id="bulk" class="bulk-bar" method="post" action="/memory/bulk" data-send-on-save aria-label="Delete chosen notes">
   <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
   <input type="hidden" name="back" value="{{.V.Back}}">
@@ -38,6 +40,59 @@
 {{end}}
 
 <div class="sections">
+  {{with .V.AgentScope}}
+  <div id="results" class="sections">
+    <div class="marginalia agent-scope-banner" role="status">
+      <span class="agent-head-icon" aria-hidden="true">{{.Icon}}</span>
+      <div class="agent-banner-main">
+        <strong>{{.DisplayName}}</strong>
+        <span class="badge badge-muted">{{.Provider}}</span>
+        <span class="badge badge-muted">{{.ModeLabel}}</span>
+        <span class="badge agent-sync-badge agent-sync-{{.Sync.State}}"><span class="led {{.Sync.LED}}" aria-hidden="true"></span>{{.Sync.Label}}</span>
+        <div class="agent-banner-sub">Viewing backed-up agent memory notes read-only.</div>
+      </div>
+      <a class="button-plain button-small" href="{{route $.Page.Base .DetailHref}}">Open workspace →</a>
+    </div>
+    <section class="section" id="agent-memory-notes">
+      <div class="section-head">
+        <h2>{{.DisplayName}} memory</h2>
+        <span class="count">{{len .Notes}}</span>
+        <span class="badge badge-muted agent-ro-badge">Synced backup (read-only)</span>
+      </div>
+      {{if not .Notes}}
+      <p class="empty">{{if eq .Total 0}}No memory notes backed up for {{.DisplayName}} yet.{{else}}No note matches.{{end}}</p>
+      {{else}}
+      <ul class="rows">
+        {{range $idx, $n := .Notes}}
+        <li>
+          <details class="row"{{if eq $idx 0}} open{{end}}>
+            <summary>
+              <span class="row-main">
+                <span class="row-title-line">
+                  <span class="row-name mono">{{$n.RelPath}}</span>
+                  <span class="badge badge-muted">{{$n.Category}}</span>
+                </span>
+              </span>
+              {{if not $n.Risk.IsEmpty}}<span class="row-flag risk-flag" title="{{$n.Risk.Summary}}">{{template "flag_icon.html" $}}<span class="risk-text">{{$n.Risk.Summary}}</span></span>{{end}}
+              <span class="mono muted">{{$n.SizeLabel}}</span>
+              <span class="chev" aria-hidden="true"></span>
+            </summary>
+            <div class="drawer">
+              {{if not $n.Risk.IsEmpty}}{{template "risk.html" (riskPartial $.Page $n.Risk)}}{{end}}
+              <article class="prose agent-prose agent-prose-compact">{{$n.BodyHTML}}</article>
+              <div class="drawer-foot">
+                <span class="badge badge-muted">Synced backup (read-only)</span>
+                <a class="link-cap" href="{{route $.Page.Base $n.Href}}">Open in Agents →</a>
+              </div>
+            </div>
+          </details>
+        </li>
+        {{end}}
+      </ul>
+      {{end}}
+    </section>
+  </div>
+  {{else}}
   {{if not .V.Project}}
   <section class="section" id="dreaming">
     <div class="setting-row dream-summary-bar">
@@ -96,5 +151,6 @@
     </section>
     {{template "outside_memory.html" .}}
   </div>
+  {{end}}
 </div>
 {{end}}

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/hubapi"
@@ -479,6 +480,12 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /machines/forget", s.handleMachinesForget)
 	mux.HandleFunc("POST /machines/{id}/remove", s.handleMachineUnpair)
 	mux.HandleFunc("POST /machines/{id}/gateway/revoke", s.handleMachineGatewayRevoke)
+
+	// Persistent Agent Workspaces (Phase 1C — Read-only backup & visibility)
+	mux.HandleFunc("GET /agents", s.handleAgentsPage)
+	mux.HandleFunc("POST /agents/connect", s.handleAgentConnect)
+	mux.HandleFunc("GET /agents/{slug}", s.handleAgentDetail)
+	mux.HandleFunc("POST /agents/{slug}/remove", s.handleAgentRemove)
 
 	mux.HandleFunc("GET /settings", s.handleSettingsPage)
 	mux.HandleFunc("POST /settings", s.handleSettingsSave)
@@ -1101,8 +1108,14 @@ func (s *Server) buildNav(section, scope string) []webviews.NavItem {
 	supportsAll := func(href string) bool {
 		return href == "/skills" || href == "/instructions"
 	}
+	supportsAgent := func(href string) bool {
+		return href == "/instructions" || href == "/memory"
+	}
 	carry := func(href string, scopedPage bool) string {
 		if !scopedPage || scope == "" || scope == "global" || (scope == "all" && !supportsAll(href)) {
+			return href
+		}
+		if strings.HasPrefix(scope, "agent:") && !supportsAgent(href) {
 			return href
 		}
 		return href + "?scope=" + url.QueryEscape(scope)
@@ -1155,6 +1168,13 @@ func (s *Server) buildNav(section, scope string) []webviews.NavItem {
 		Active: section == "/machines",
 		Sep:    true,
 	})
+	items = append(items, webviews.NavItem{
+		Stripe: "",
+		Icon:   webviews.SectionIcon("Agents"),
+		Label:  "Agents",
+		Href:   "/agents",
+		Active: section == "/agents",
+	})
 	if s.state != nil && s.state.ArtifactsActive() != nil {
 		items = append(items, webviews.NavItem{
 			Stripe: "",
@@ -1202,48 +1222,12 @@ func (s *Server) decoratePageWithCtx(page *webviews.Page, ctx context.Context, h
 	}
 }
 
-func normalizeScope(section string, projects []catalog.ProjectView, raw string) string {
-	raw = strings.TrimSpace(raw)
-	raw = strings.TrimPrefix(raw, "project:")
-	supportsAll := section == "/skills" || section == "/instructions"
-	if raw == "all" && supportsAll && len(projects) > 0 {
-		return "all"
-	}
-	if raw == "" || raw == "global" {
-		return "global"
-	}
-	for _, p := range projects {
-		if p.Project.String() == raw {
-			return raw
-		}
-	}
-	return "global"
+func normalizeScope(section string, projects []catalog.ProjectView, workspaces []coreagents.WorkspaceView, raw string) string {
+	return webviews.NormalizeScopeParam(section, projects, workspaces, raw)
 }
 
-func (s *Server) buildScopeChoices(section string, projects []catalog.ProjectView, activeScope string) []webviews.Choice {
-	supportsAll := section == "/skills" || section == "/instructions"
-	var choices []webviews.Choice
-	if len(projects) > 0 && supportsAll {
-		choices = append(choices, webviews.Choice{
-			Value:   "all",
-			Label:   "All",
-			Checked: activeScope == "all",
-		})
-	}
-	choices = append(choices, webviews.Choice{
-		Value:   "global",
-		Label:   "Global",
-		Checked: activeScope == "" || activeScope == "global",
-	})
-	for _, p := range projects {
-		val := p.Project.String()
-		choices = append(choices, webviews.Choice{
-			Value:   val,
-			Label:   val,
-			Checked: activeScope == val,
-		})
-	}
-	return choices
+func (s *Server) buildScopeChoices(section string, projects []catalog.ProjectView, workspaces []coreagents.WorkspaceView, activeScope string) ([]webviews.Choice, []webviews.ChoiceGroup) {
+	return webviews.BuildScopeChoicesAndGroups(section, projects, workspaces, activeScope)
 }
 
 func (s *Server) buildMachineChoices(activeMachine string) []webviews.Choice {
@@ -1281,24 +1265,28 @@ func (s *Server) buildPageForRequest(r *http.Request, section, title string, sna
 
 func (s *Server) buildPageWithCtx(ctx context.Context, h http.Header, section, title string, snap *hubapi.Snapshot, scope string, showScope bool) webviews.Page {
 	var projects []catalog.ProjectView
+	var workspaces []coreagents.WorkspaceView
 	problems := 0
 	if snap != nil {
 		projects = snap.Projects
 		if snap.Catalog != nil {
 			problems = len(snap.Catalog.Problems)
+			workspaces = snap.Catalog.Workspaces
 		}
 	}
-	normScope := normalizeScope(section, projects, scope)
+	normScope := normalizeScope(section, projects, workspaces, scope)
+	scopes, scopeGroups := s.buildScopeChoices(section, projects, workspaces, normScope)
 	page := webviews.Page{
-		Title:     title,
-		Section:   section,
-		Hub:       s.state.HubName,
-		Nav:       s.buildNav(section, normScope),
-		Problems:  problems,
-		Scope:     normScope,
-		Scopes:    s.buildScopeChoices(section, projects, normScope),
-		ShowScope: showScope,
-		Machines:  s.buildMachineChoices(""),
+		Title:       title,
+		Section:     section,
+		Hub:         s.state.HubName,
+		Nav:         s.buildNav(section, normScope),
+		Problems:    problems,
+		Scope:       normScope,
+		Scopes:      scopes,
+		ScopeGroups: scopeGroups,
+		ShowScope:   showScope,
+		Machines:    s.buildMachineChoices(""),
 	}
 	s.decoratePageWithCtx(&page, ctx, h)
 	return page
@@ -1313,16 +1301,18 @@ func (s *Server) buildFramePageForRequest(r *http.Request, section, title string
 }
 
 func (s *Server) buildFramePageWithCtx(ctx context.Context, h http.Header, section, title string, frame hubapi.Frame) webviews.Page {
+	scopes, scopeGroups := s.buildScopeChoices(section, frame.Projects, nil, "global")
 	page := webviews.Page{
-		Title:     title,
-		Section:   section,
-		Hub:       s.state.HubName,
-		Nav:       s.buildNav(section, "global"),
-		Problems:  frame.Problems,
-		Scope:     "global",
-		Scopes:    s.buildScopeChoices(section, frame.Projects, "global"),
-		ShowScope: false,
-		Machines:  s.buildMachineChoices(""),
+		Title:       title,
+		Section:     section,
+		Hub:         s.state.HubName,
+		Nav:         s.buildNav(section, "global"),
+		Problems:    frame.Problems,
+		Scope:       "global",
+		Scopes:      scopes,
+		ScopeGroups: scopeGroups,
+		ShowScope:   false,
+		Machines:    s.buildMachineChoices(""),
 	}
 	s.decoratePageWithCtx(&page, ctx, h)
 	return page
