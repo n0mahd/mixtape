@@ -36,7 +36,7 @@ const ClientUsage = `usage:
   mxtp herdr-overlay [enable [--port 47391] | disable | status [--json]]
   mxtp themes [status [--json] | apply <herdr-desktop|t3> | remove <herdr-desktop|t3>]
   mxtp dream [status [--json] | configure ... | run [--light|--deep] [--agent A] [--dry-run]]
-  mxtp board [status [--local] [--json] | reply <thread_id> <message> | remote-actions enable|disable|status | sync]
+  mxtp board [status [--local] [--machine M] [--project P] [--json] | reply | signal | resume | withdraw | context | previews list|fetch | actions | remote-actions | sync]
   mxtp login <hub-url> [token]
   mxtp pair-code
   mxtp machines [list | add <user@host> | track <name> | remove <name-or-id>]
@@ -254,6 +254,15 @@ func dispatchClient(ctx context.Context, paths Paths, args []string, stdin io.Re
 		return 0, RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "subagents", rest, stdin, stdout, stderr)
 	case "artifacts":
 		return 0, runArtifactsCmd(ctx, paths, rest, stdin, stdout, stderr)
+	case "agents":
+		if len(rest) > 0 && rest[0] == "sync" {
+			return 0, RunLocalAgentsSync(ctx, paths, defaultHubHTTP, rest[1:], stdout, stderr)
+		}
+		cli, err := LoadCLIConfig(paths.CLI)
+		if err != nil {
+			return 1, err
+		}
+		return 0, RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "agents", rest, stdin, stdout, stderr)
 	default:
 		if slices.Contains(AdminNouns, cmd) {
 			cli, err := LoadCLIConfig(paths.CLI)

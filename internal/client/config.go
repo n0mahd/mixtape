@@ -12,8 +12,10 @@ import (
 	"strings"
 	"unicode"
 
+	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
+	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/overlay"
 	"github.com/n0mahd/mixtape/internal/safefs"
@@ -219,6 +221,42 @@ func DefaultProjectRoots() []string {
 	return []string{"~/Projects"}
 }
 
+// AgentSyncEntry configures one opt-in external agent backup source in
+// client.toml (`[[agents]]`). Absent by default so machines without external
+// agents incur zero sync overhead.
+type AgentSyncEntry struct {
+	Slug         string
+	Provider     string
+	DataDir      string
+	WorkspaceDir string
+	ExternalID   string
+	IntervalSecs uint32
+}
+
+// EffectiveIntervalSecs returns IntervalSecs when set, or DefaultPollIntervalSecs.
+func (a AgentSyncEntry) EffectiveIntervalSecs() uint32 {
+	if a.IntervalSecs == 0 {
+		return coreagents.DefaultPollIntervalSecs
+	}
+	return a.IntervalSecs
+}
+
+// DataDirPath returns the expanded absolute path for a.DataDir.
+func (a AgentSyncEntry) DataDirPath(home string) (string, bool) {
+	if strings.TrimSpace(a.DataDir) == "" {
+		return "", false
+	}
+	return expandHome(home, a.DataDir)
+}
+
+// WorkspaceDirPath returns the expanded absolute path for a.WorkspaceDir, if set.
+func (a AgentSyncEntry) WorkspaceDirPath(home string) (string, bool) {
+	if strings.TrimSpace(a.WorkspaceDir) == "" {
+		return "", false
+	}
+	return expandHome(home, a.WorkspaceDir)
+}
+
 // Config holds this login's pairing and local settings (~/.config/mixtape/client.toml).
 type Config struct {
 	Hub                string
@@ -231,6 +269,7 @@ type Config struct {
 	Cookies            CookiesConfig
 	Artifacts          ArtifactsConfig
 	BoardRemoteActions bool
+	Agents             []AgentSyncEntry
 }
 
 // String formats Config without revealing Token.
@@ -305,6 +344,54 @@ func ParseConfigTOML(text string) (Config, error) {
 		art.MaxMB = doc.getUint64("artifacts", "max_mb", 2048)
 	}
 
+	var agentEntries []AgentSyncEntry
+	seenAgentSlugs := make(map[string]struct{}, len(doc.arrays["agents"]))
+	for i, rawEntry := range doc.arrays["agents"] {
+		slugRaw := strings.TrimSpace(unquoteTOMLString(rawEntry["slug"]))
+		slug, slugErr := kernel.NewSlug(slugRaw)
+		if slugErr != nil {
+			return Config{}, fmt.Errorf("agents[%d].slug %q is invalid: %w", i, slugRaw, slugErr)
+		}
+		if _, dup := seenAgentSlugs[string(slug)]; dup {
+			return Config{}, fmt.Errorf("agents[%d].slug %q is duplicated", i, slug)
+		}
+		seenAgentSlugs[string(slug)] = struct{}{}
+		provRaw := strings.TrimSpace(unquoteTOMLString(rawEntry["provider"]))
+		if provRaw == "" {
+			provRaw = string(coreagents.ProviderOpenBot)
+		}
+		prov, provErr := coreagents.ParseProviderKind(provRaw)
+		if provErr != nil {
+			return Config{}, fmt.Errorf("agents[%d].provider: %w", i, provErr)
+		}
+		dataDir := strings.TrimSpace(unquoteTOMLString(rawEntry["data_dir"]))
+		if dataDir == "" {
+			return Config{}, fmt.Errorf("agents[%d].data_dir is required", i)
+		}
+		wsDir := strings.TrimSpace(unquoteTOMLString(rawEntry["workspace_dir"]))
+		extID := strings.TrimSpace(unquoteTOMLString(rawEntry["external_id"]))
+		var intervalSecs uint32
+		if rawInt, hasInt := rawEntry["interval_secs"]; hasInt {
+			cleaned := strings.ReplaceAll(strings.TrimSpace(rawInt), "_", "")
+			n, pErr := strconv.ParseUint(cleaned, 10, 32)
+			if pErr != nil {
+				return Config{}, fmt.Errorf("agents[%d].interval_secs is invalid: %w", i, pErr)
+			}
+			if n != 0 && (n < uint64(coreagents.MinPollIntervalSecs) || n > uint64(coreagents.MaxPollIntervalSecs)) {
+				return Config{}, fmt.Errorf("agents[%d].interval_secs must be 0 or between %d and %d", i, coreagents.MinPollIntervalSecs, coreagents.MaxPollIntervalSecs)
+			}
+			intervalSecs = uint32(n)
+		}
+		agentEntries = append(agentEntries, AgentSyncEntry{
+			Slug:         string(slug),
+			Provider:     prov.ID(),
+			DataDir:      dataDir,
+			WorkspaceDir: wsDir,
+			ExternalID:   extID,
+			IntervalSecs: intervalSecs,
+		})
+	}
+
 	return Config{
 		Hub:                hub,
 		ClientID:           clientID,
@@ -316,6 +403,7 @@ func ParseConfigTOML(text string) (Config, error) {
 		Cookies:            ck,
 		Artifacts:          art,
 		BoardRemoteActions: boardRemote,
+		Agents:             agentEntries,
 	}, nil
 }
 
@@ -636,21 +724,35 @@ func ensurePrivateDir(dir string) error {
 
 type simpleTOML struct {
 	values map[string]map[string]string
+	arrays map[string][]map[string]string
 }
 
 func parseSimpleTOML(text string) simpleTOML {
-	doc := simpleTOML{values: map[string]map[string]string{"": {}}}
+	doc := simpleTOML{
+		values: map[string]map[string]string{"": {}},
+		arrays: map[string][]map[string]string{},
+	}
 	section := ""
+	arraySection := ""
 	lines := strings.Split(text, "\n")
 	for _, rawLine := range lines {
 		line := strings.TrimSpace(stripTOMLComment(rawLine))
 		if line == "" {
 			continue
 		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") && !strings.HasPrefix(line, "[[") {
+		if strings.HasPrefix(line, "[[") && strings.HasSuffix(line, "]]") {
+			sec := strings.TrimSpace(line[2 : len(line)-2])
+			sec = strings.Trim(sec, `"'`)
+			arraySection = sec
+			section = ""
+			doc.arrays[arraySection] = append(doc.arrays[arraySection], map[string]string{})
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			sec := strings.TrimSpace(line[1 : len(line)-1])
 			sec = strings.Trim(sec, `"'`)
 			section = sec
+			arraySection = ""
 			if _, ok := doc.values[section]; !ok {
 				doc.values[section] = map[string]string{}
 			}
@@ -662,6 +764,13 @@ func parseSimpleTOML(text string) simpleTOML {
 		}
 		key := strings.Trim(strings.TrimSpace(k), `"'`)
 		val := strings.TrimSpace(v)
+		if arraySection != "" {
+			arr := doc.arrays[arraySection]
+			if len(arr) > 0 {
+				arr[len(arr)-1][key] = val
+			}
+			continue
+		}
 		if _, ok := doc.values[section]; !ok {
 			doc.values[section] = map[string]string{}
 		}
@@ -856,16 +965,24 @@ func renderConfigTOML(existing string, c Config) string {
 		curSection := ""
 		var buf []string
 		flush := func() {
-			if curSection != "" && curSection != "cookies" && curSection != "artifacts" && len(buf) > 0 {
+			if curSection != "" && curSection != "cookies" && curSection != "artifacts" && curSection != "[[agents]]" && len(buf) > 0 {
 				extraSections = append(extraSections, strings.Join(buf, "\n"))
 			}
 			buf = nil
 		}
 		for _, line := range lines {
 			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") && !strings.HasPrefix(trimmed, "[[") {
+			headerLine := strings.TrimSpace(stripTOMLComment(line))
+			if strings.HasPrefix(headerLine, "[[") && strings.HasSuffix(headerLine, "]]") {
 				flush()
-				curSection = strings.Trim(strings.TrimSpace(trimmed[1:len(trimmed)-1]), `"'`)
+				inner := strings.Trim(strings.TrimSpace(headerLine[2:len(headerLine)-2]), `"'`)
+				curSection = "[[" + inner + "]]"
+				buf = []string{line}
+				continue
+			}
+			if strings.HasPrefix(headerLine, "[") && strings.HasSuffix(headerLine, "]") {
+				flush()
+				curSection = strings.Trim(strings.TrimSpace(headerLine[1:len(headerLine)-1]), `"'`)
 				buf = []string{line}
 				continue
 			}
@@ -913,6 +1030,23 @@ func renderConfigTOML(existing string, c Config) string {
 		b.WriteString("\n[artifacts]\n")
 		b.WriteString("mirror = " + strconv.FormatBool(c.Artifacts.Mirror) + "\n")
 		b.WriteString("max_mb = " + strconv.FormatUint(c.Artifacts.MaxMB, 10) + "\n")
+	}
+	for _, ag := range c.Agents {
+		b.WriteString("\n[[agents]]\n")
+		b.WriteString("slug = " + tomlQuote(ag.Slug) + "\n")
+		if ag.Provider != "" {
+			b.WriteString("provider = " + tomlQuote(ag.Provider) + "\n")
+		}
+		b.WriteString("data_dir = " + tomlQuote(ag.DataDir) + "\n")
+		if ag.WorkspaceDir != "" {
+			b.WriteString("workspace_dir = " + tomlQuote(ag.WorkspaceDir) + "\n")
+		}
+		if ag.ExternalID != "" {
+			b.WriteString("external_id = " + tomlQuote(ag.ExternalID) + "\n")
+		}
+		if ag.IntervalSecs != 0 {
+			b.WriteString("interval_secs = " + strconv.FormatUint(uint64(ag.IntervalSecs), 10) + "\n")
+		}
 	}
 	for _, sec := range extraSections {
 		b.WriteString("\n" + strings.TrimSpace(sec) + "\n")

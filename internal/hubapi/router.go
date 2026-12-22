@@ -62,6 +62,13 @@ func RegisterRoutes(mux *http.ServeMux, s *State) {
 	mux.HandleFunc("GET /api/dream/status", s.HandleAPIDreamStatus)
 	mux.HandleFunc("POST /api/dream/report", s.HandleAPIDreamReport)
 
+	// External Agent Workspace Sync & Admin APIs
+	mux.HandleFunc("POST /api/agents/sync", s.HandleAPIAgentsSync)
+	mux.HandleFunc("GET /api/admin/agents", s.HandleAdminAgentsList)
+	mux.HandleFunc("POST /api/admin/agents", s.HandleAdminAgentCreate)
+	mux.HandleFunc("GET /api/admin/agents/{slug}", s.HandleAdminAgentGet)
+	mux.HandleFunc("DELETE /api/admin/agents/{slug}", s.HandleAdminAgentDelete)
+
 	// Cookie Sync Machine & Admin APIs
 	mux.HandleFunc("GET /api/cookies/policy", s.HandleAPICookiesPolicy)
 	mux.HandleFunc("POST /api/cookies/sync", s.HandleAPICookiesSync)
@@ -81,6 +88,8 @@ func RegisterRoutes(mux *http.ServeMux, s *State) {
 	mux.HandleFunc("GET /api/board/preview/{machine_id}/{file}", s.HandleBoardPreview)
 	mux.HandleFunc("GET /board/preview/{machine_id}/{file}", s.HandleBoardPreview)
 	mux.HandleFunc("GET /api/admin/board", s.HandleAdminBoard)
+	mux.HandleFunc("GET /api/admin/board/contexts/{machine_id}/{sha256}", s.HandleAdminBoardContext)
+	mux.HandleFunc("GET /api/admin/board/actions", s.HandleAdminBoardActions)
 	mux.HandleFunc("POST /api/admin/board/action", s.HandleAdminBoardAction)
 
 	// Artifacts Machine & Admin APIs

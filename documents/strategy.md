@@ -87,7 +87,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   oracle in `internal/core/scan/oracle_test.go` and `internal/core/secret/oracle.go`.
 - The docs describe the code: `internal/core/architecture_map_test.go` checks the package
   table and every repo path named in living docs; `node docs/build.mjs --check` checks
-  internal links, all 35 MCP tools in `internal/hubapi/core_mcp_schema.go`, all CLI nouns
+  internal links, all 37 MCP tools in `internal/hubapi/core_mcp_schema.go`, all CLI nouns
   in `internal/client/admin.go`, and `docs/public/` freshness (enforced locally by
   `scripts/check.sh` and in manual `workflow_dispatch` CI workflows).
 - No secret is compressed beside attacker-controlled text (BREACH): per-response masked

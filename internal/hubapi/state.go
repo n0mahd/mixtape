@@ -12,8 +12,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/n0mahd/mixtape/internal/agents"
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/safefs"
@@ -373,6 +375,11 @@ func (w *Writer) RPID() string {
 	return u.Hostname()
 }
 
+type agentSlugLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // State is the shared authoritative Hub runtime state used by both internal/hubapi
 // (programmatic APIs, Core MCP, OAuth, Gateway) and the upcoming HTML UI package.
 type State struct {
@@ -385,12 +392,16 @@ type State struct {
 	TreePacks     chan struct{}
 	Cookies       *CookieHub
 	Board         *store.FSBoardStore
+	AgentStates   *agents.FileStateStore
 	Artifacts     artifacts.ArtifactStore
 	PasskeyOnly   bool
 	UIEvents      *webauth.UIEvents
 	HubUpdater    *webauth.HubUpdater
 	GitHubAPIBase string
 	HTTPClient    *http.Client
+
+	agentLocksMu sync.Mutex
+	agentLocks   map[kernel.Slug]*agentSlugLock
 }
 
 // Hub is an alias for State so callers can refer to either Hub or State cleanly.
@@ -401,10 +412,11 @@ type Hub = State
 func NewState(sources store.Sources, hubName string, others []string, writer *Writer) *State {
 	uiEvents := webauth.NewUIEvents()
 	var (
-		gw         *gateway.Gateway
-		cookieHub  *CookieHub
-		boardStore *store.FSBoardStore
-		stateDir   string
+		gw          *gateway.Gateway
+		cookieHub   *CookieHub
+		boardStore  *store.FSBoardStore
+		agentStates *agents.FileStateStore
+		stateDir    string
 	)
 	if writer != nil {
 		stateDir = writer.StateDir
@@ -419,6 +431,9 @@ func NewState(sources store.Sources, hubName string, others []string, writer *Wr
 		}
 		if openedBoard, err := store.OpenFSBoardStore(writer.StateDir); err == nil {
 			boardStore = openedBoard
+		}
+		if openedAgents, err := agents.OpenFileStateStore(writer.StateDir); err == nil {
+			agentStates = openedAgents
 		}
 	}
 	hubUpdater := webauth.NewHubUpdater(webauth.HubUpdaterConfig{
@@ -438,6 +453,7 @@ func NewState(sources store.Sources, hubName string, others []string, writer *Wr
 		TreePacks:     make(chan struct{}, MaxConcurrentPacks),
 		Cookies:       cookieHub,
 		Board:         boardStore,
+		AgentStates:   agentStates,
 		UIEvents:      uiEvents,
 		HubUpdater:    hubUpdater,
 		GitHubAPIBase: "https://api.github.com",

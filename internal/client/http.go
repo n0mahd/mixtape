@@ -17,6 +17,7 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/board"
 	"github.com/n0mahd/mixtape/internal/cookies"
+	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/dream"
@@ -927,4 +928,62 @@ func (c *HubHTTPClient) DreamReport(ctx context.Context, hub string, token Secre
 		return errors.New(formatRefused(resp.Status, body))
 	}
 	return nil
+}
+
+// AgentSyncResult is the JSON response returned by POST /api/agents/sync.
+type AgentSyncResult struct {
+	OK            bool                  `json:"ok"`
+	Slug          string                `json:"slug"`
+	Committed     bool                  `json:"committed"`
+	CommitSHA     string                `json:"commit_sha,omitempty"`
+	Written       int                   `json:"written"`
+	Skipped       int                   `json:"skipped"`
+	Conflicted    int                   `json:"conflicted"`
+	Removed       int                   `json:"removed"`
+	SecretBlocked int                   `json:"secret_blocked"`
+	LocalDrift    int                   `json:"local_drift"`
+	Warnings      []string              `json:"warnings,omitempty"`
+	Conflicts     []coreagents.Conflict `json:"conflicts,omitempty"`
+}
+
+// SyncAgentWorkspace pushes a read-only collected agent snapshot to POST /api/agents/sync
+// authenticated with this machine's paired bearer token.
+func (c *HubHTTPClient) SyncAgentWorkspace(ctx context.Context, hub string, token SecretString, slug string, snap coreagents.RemoteSnapshot) (AgentSyncResult, error) {
+	payload, err := json.Marshal(struct {
+		Slug     string                    `json:"slug"`
+		Snapshot coreagents.RemoteSnapshot `json:"snapshot"`
+	}{
+		Slug:     slug,
+		Snapshot: snap,
+	})
+	if err != nil {
+		return AgentSyncResult{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(hub, "/")+"/api/agents/sync", bytes.NewReader(payload))
+	if err != nil {
+		return AgentSyncResult{}, err
+	}
+	setCommonHeaders(req, token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.api.Do(req)
+	if err != nil {
+		return AgentSyncResult{}, err
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+	body, err := readBoundedBody(resp.Body, maxJSONResponseBytes)
+	if err != nil {
+		return AgentSyncResult{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return AgentSyncResult{}, errors.New(formatRefused(resp.Status, body))
+	}
+	var out AgentSyncResult
+	if uErr := json.Unmarshal(body, &out); uErr != nil {
+		return AgentSyncResult{}, fmt.Errorf("the hub's agent sync answer isn't valid: %w", uErr)
+	}
+	return out, nil
 }

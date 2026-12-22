@@ -41,3 +41,10 @@ type AdminSnapshot struct {
 	Reports       []MachineReport  `json:"reports"`
 	RecentResults []ActionResult   `json:"recent_results"`
 }
+
+// ActionsSnapshot is returned by GET /api/admin/board/actions and the board_actions MCP tool.
+type ActionsSnapshot struct {
+	Pending       []ActionRequest `json:"pending"`
+	Claimed       []ActionRequest `json:"claimed"`
+	RecentResults []ActionResult  `json:"recent_results"`
+}
