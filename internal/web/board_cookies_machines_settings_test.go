@@ -193,6 +193,15 @@ func TestCookiesRoleFallbackCurrentAndBrowser(t *testing.T) {
 	if respBad.status != http.StatusBadRequest {
 		t.Fatalf("invalid browser status=%d want 400", respBad.status)
 	}
+
+	// Unknown client ID is rejected with 404 before mutating CookieHub.
+	respUnknown := wbPostForm(t, origin, "/browser-signins/machines/nonexistent-client-id/role", cookie, url.Values{
+		"csrf": {csrf},
+		"role": {"source"},
+	}, nil)
+	if respUnknown.status != http.StatusNotFound {
+		t.Fatalf("unknown client role status=%d want 404", respUnknown.status)
+	}
 }
 
 func TestCookiesPageNewSinksDefaultShowAndDrawerSeenLine(t *testing.T) {

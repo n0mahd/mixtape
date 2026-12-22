@@ -2737,7 +2737,11 @@ func (s *Server) handleMemoryDetail(w http.ResponseWriter, r *http.Request) {
 	page.Flash = editFlashFromQuery(r.URL.Query())
 	isOutsideNote := note.KeptBy != nil
 	if page.SignedIn && !isOutsideNote {
-		page.EditHref = href + "/edit"
+		if note.Scope.IsGlobal() {
+			page.EditHref = "/memory/" + name + "/edit"
+		} else {
+			page.EditHref = "/memory/" + name + "/edit?scope=" + url.QueryEscape(note.Scope.Project.String())
+		}
 	}
 	var importAction *webviews.MemoryImport
 	var srcMark *webviews.AgentMark
@@ -2758,6 +2762,9 @@ func (s *Server) handleMemoryDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	raw := string(note.Body.Raw())
 	ackKey := "memory:" + name
+	if !note.Scope.IsGlobal() {
+		ackKey = "memory:" + note.Scope.Project.String() + ":" + name
+	}
 	risk := webviews.RiskForItem(note.Flags, ackKey, href, snap.DismissedFlags)
 	links := make([]webviews.LinkRow, 0, len(note.Links))
 	for _, l := range note.Links {
@@ -3400,6 +3407,9 @@ func (s *Server) handleImportNote(w http.ResponseWriter, r *http.Request) {
 			s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("Mixtape has another %s for %s. Use this machine's copy, or keep Mixtape's and remove this one by hand.", fName, proj))
 			return
 		}
+	} else if !errors.Is(exErr, os.ErrNotExist) {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Could not check existing note.")
+		return
 	}
 	paths := []string{dstRel}
 	var indexRel string
@@ -3503,6 +3513,9 @@ func (s *Server) handleImportStrayNote(w http.ResponseWriter, r *http.Request) {
 			s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("Mixtape already has a Global note memory/%s.md. Use this machine's copy, or keep Mixtape's.", slug))
 			return
 		}
+	} else if !errors.Is(exErr, os.ErrNotExist) {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Could not check existing note.")
+		return
 	}
 	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
 		Kind:    catalog.RepoKnowledge{},

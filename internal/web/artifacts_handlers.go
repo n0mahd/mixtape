@@ -2662,9 +2662,10 @@ func (s *Server) handleSettingsArtifactsPublic(w http.ResponseWriter, r *http.Re
 					hubHost = strings.ToLower(u.Hostname())
 				}
 			}
-			var existingDomains []artifacts.Domain
-			if doms, dErr := s.state.Artifacts.Domains(); dErr == nil {
-				existingDomains = doms
+			existingDomains, dErr := s.state.Artifacts.Domains()
+			if dErr != nil {
+				s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Could not load custom domains.")
+				return
 			}
 			pub, vMsg := validateUIArtifactPublicURL(form.Get("public_url"), hubHost, existingDomains)
 			if vMsg != "" {

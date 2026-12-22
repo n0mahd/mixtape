@@ -2103,6 +2103,11 @@ func (s *Server) handleCookiesRole(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	clientID := r.PathValue("id")
+	if s.state.Writer == nil || !s.state.Writer.Clients.Knows(clientID) {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Not in the mixtape.")
+		return
+	}
 	asked := strings.TrimSpace(form.Get("role"))
 	if asked == "" {
 		asked = strings.TrimSpace(form.Get("current"))
@@ -2131,7 +2136,7 @@ func (s *Server) handleCookiesRole(w http.ResponseWriter, r *http.Request) {
 		browser = &b
 	}
 	if s.state.Cookies != nil {
-		if err := s.state.Cookies.SetRole(r.PathValue("id"), role, browser); err != nil {
+		if err := s.state.Cookies.SetRole(clientID, role, browser); err != nil {
 			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
 			return
 		}
