@@ -7,69 +7,119 @@
     },
     "screens": {
       "/": {
-        "ttfb": 78,
-        "fcp": 140,
-        "load": 118
+        "ttfb": 3,
+        "fcp": 24,
+        "load": 25
       },
       "/skills": {
-        "ttfb": 60,
-        "fcp": 200,
-        "load": 363
+        "ttfb": 18,
+        "fcp": 80,
+        "load": 72
       },
       "/skills/private/deploy": {
-        "ttfb": 56,
-        "fcp": 124,
-        "load": 132
+        "ttfb": 4,
+        "fcp": 32,
+        "load": 34
       },
       "/instructions": {
-        "ttfb": 113,
-        "fcp": 160,
-        "load": 218
+        "ttfb": 3,
+        "fcp": 18,
+        "load": 21
       },
       "/instructions/global/AGENTS.md": {
-        "ttfb": 112,
-        "fcp": 176,
-        "load": 156
+        "ttfb": 5,
+        "fcp": 19,
+        "load": 20
       },
       "/memory": {
-        "ttfb": 71,
-        "fcp": 148,
-        "load": 132
+        "ttfb": 5,
+        "fcp": 44,
+        "load": 25
+      },
+      "/memory?select=1": {
+        "ttfb": 9,
+        "fcp": 60,
+        "load": 36
+      },
+      "/memory/confirm?f=memory%2Fuser-tz.md&f=memory%2Fverify-outcomes.md&back=%2Fmemory": {
+        "ttfb": 3,
+        "fcp": 22,
+        "load": 23
       },
       "/memory/verify-outcomes": {
-        "ttfb": 95,
-        "fcp": 248,
-        "load": 228
+        "ttfb": 3,
+        "fcp": 17,
+        "load": 19
       },
       "/hooks": {
-        "ttfb": 65,
-        "fcp": 196,
-        "load": 157
+        "ttfb": 6,
+        "fcp": 30,
+        "load": 34
+      },
+      "/hooks/new": {
+        "ttfb": 5,
+        "fcp": 26,
+        "load": 30
+      },
+      "/hooks/global/no-rm/edit": {
+        "ttfb": 4,
+        "fcp": 27,
+        "load": 30
+      },
+      "/subagents": {
+        "ttfb": 8,
+        "fcp": 64,
+        "load": 35
+      },
+      "/subagents/reviewer": {
+        "ttfb": 8,
+        "fcp": 30,
+        "load": 32
+      },
+      "/subagents/new": {
+        "ttfb": 4,
+        "fcp": 16,
+        "load": 18
       },
       "/mcp": {
-        "ttfb": 129,
-        "fcp": 220,
-        "load": 329
+        "ttfb": 4,
+        "fcp": 32,
+        "load": 22
       },
       "/machines": {
-        "ttfb": 202,
-        "fcp": 304,
-        "load": 287
+        "ttfb": 2,
+        "fcp": 18,
+        "load": 20
       },
       "/settings": {
-        "ttfb": 164,
-        "fcp": 276,
-        "load": 260
+        "ttfb": 4,
+        "fcp": 26,
+        "load": 34
       },
       "/skills/private/deploy/edit": {
-        "ttfb": 52,
-        "fcp": 100,
-        "load": 88
+        "ttfb": 4,
+        "fcp": 21,
+        "load": 22
+      },
+      "/skills/tidy": {
+        "ttfb": 4,
+        "fcp": 18,
+        "load": 20
       }
     },
-    "save": 175,
-    "send": 311,
-    "mxtp_run": 284
+    "skills_page": {
+      "sent": 26516,
+      "html": 599326,
+      "nodes": 7190
+    },
+    "save": 114,
+    "send": 323,
+    "mxtp_run": 448,
+    "all_off": {
+      "ms": 4.1,
+      "switches": 303,
+      "on": 0
+    }
   },
   "phone": {
     "store": {
@@ -79,68 +129,118 @@
     },
     "screens": {
       "/": {
-        "ttfb": 98,
-        "fcp": 128,
-        "load": 123
+        "ttfb": 3,
+        "fcp": 21,
+        "load": 23
       },
       "/skills": {
-        "ttfb": 46,
-        "fcp": 116,
-        "load": 343
+        "ttfb": 20,
+        "fcp": 84,
+        "load": 84
       },
       "/skills/private/deploy": {
-        "ttfb": 58,
-        "fcp": 144,
-        "load": 143
+        "ttfb": 4,
+        "fcp": 48,
+        "load": 37
       },
       "/instructions": {
-        "ttfb": 120,
-        "fcp": 172,
-        "load": 180
+        "ttfb": 3,
+        "fcp": 32,
+        "load": 21
       },
       "/instructions/global/AGENTS.md": {
-        "ttfb": 115,
-        "fcp": 196,
-        "load": 186
+        "ttfb": 5,
+        "fcp": 36,
+        "load": 22
       },
       "/memory": {
-        "ttfb": 48,
-        "fcp": 104,
-        "load": 110
+        "ttfb": 6,
+        "fcp": 40,
+        "load": 28
+      },
+      "/memory?select=1": {
+        "ttfb": 11,
+        "fcp": 52,
+        "load": 38
+      },
+      "/memory/confirm?f=memory%2Fuser-tz.md&f=memory%2Fverify-outcomes.md&back=%2Fmemory": {
+        "ttfb": 3,
+        "fcp": 20,
+        "load": 21
       },
       "/memory/verify-outcomes": {
-        "ttfb": 112,
-        "fcp": 224,
-        "load": 253
+        "ttfb": 3,
+        "fcp": 17,
+        "load": 19
       },
       "/hooks": {
-        "ttfb": 83,
-        "fcp": 220,
-        "load": 195
+        "ttfb": 3,
+        "fcp": 32,
+        "load": 22
+      },
+      "/hooks/new": {
+        "ttfb": 4,
+        "fcp": 18,
+        "load": 20
+      },
+      "/hooks/global/no-rm/edit": {
+        "ttfb": 3,
+        "fcp": 32,
+        "load": 20
+      },
+      "/subagents": {
+        "ttfb": 3,
+        "fcp": 28,
+        "load": 19
+      },
+      "/subagents/reviewer": {
+        "ttfb": 4,
+        "fcp": 18,
+        "load": 20
+      },
+      "/subagents/new": {
+        "ttfb": 4,
+        "fcp": 17,
+        "load": 19
       },
       "/mcp": {
-        "ttfb": 359,
-        "fcp": 448,
-        "load": 443
+        "ttfb": 3,
+        "fcp": 28,
+        "load": 19
       },
       "/machines": {
-        "ttfb": 122,
-        "fcp": 208,
-        "load": 226
+        "ttfb": 2,
+        "fcp": 17,
+        "load": 19
       },
       "/settings": {
-        "ttfb": 236,
-        "fcp": 336,
-        "load": 320
+        "ttfb": 5,
+        "fcp": 19,
+        "load": 25
       },
       "/skills/private/deploy/edit": {
-        "ttfb": 56,
-        "fcp": 120,
-        "load": 119
+        "ttfb": 5,
+        "fcp": 28,
+        "load": 30
+      },
+      "/skills/tidy": {
+        "ttfb": 4,
+        "fcp": 19,
+        "load": 21
       }
     },
-    "save": 267,
-    "send": 202,
-    "mxtp_run": 212
+    "skills_page": {
+      "sent": 26520,
+      "html": 599326,
+      "nodes": 7190
+    },
+    "save": 170,
+    "send": 341,
+    "mxtp_run": 474,
+    "all_off": {
+      "ms": 4.4,
+      "switches": 303,
+      "on": 0
+    }
   }
 }
