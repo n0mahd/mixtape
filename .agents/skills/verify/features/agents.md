@@ -9,10 +9,24 @@ External agent workspace backup & inspection for Mixtape (`<knowledge>/workspace
 - `POST /agents/{slug}/remove` (Hub Web UI, CSRF-protected)
 - `GET /instructions?scope=agent:<slug>` & `GET /memory?scope=agent:<slug>` (Hub Web UI & offline Desktop `localui`, read-only; mutating POSTs targeting `agent:` scopes return `405 Method Not Allowed`)
 - `POST /api/agents/sync`
+- `GET /api/agents/pending-pushes`
+- `POST /api/agents/push-ack`
 - `GET /api/admin/agents`
 - `POST /api/admin/agents`
+- `GET /api/admin/agents/discovered`
+- `POST /api/admin/agents/probe`
+- `POST /api/admin/agents/batch-connect`
 - `GET /api/admin/agents/{slug}`
 - `DELETE /api/admin/agents/{slug}`
+- `POST /api/admin/agents/{slug}/sync-remote`
+- `POST /api/admin/agents/{slug}/migrate/preview`
+- `POST /api/admin/agents/{slug}/migrate`
+- `POST /api/admin/agents/{slug}/migrate/undo`
+- `GET /api/admin/agents/{slug}/bundle.zip`
+- `POST /api/admin/agents/{slug}/mode`
+- `POST /api/admin/agents/{slug}/conflicts/resolve`
+- `POST /api/admin/agents/{slug}/push/preview`
+- `POST /api/admin/agents/{slug}/push`
 
 ## Sub-features
 - **Workspace config & git layout**: `<knowledge>/workspaces/<slug>/workspace.toml` (provider `openbot|grokbot|muse`, `mode = "backup"` enforced in Phase 1, optional `display_name`, `machine`, `endpoint`, `secret_key` keystore key name, `external_id`, `model`, `provider_name`, `poll_interval_secs`, `allow_tailnet`). Indexed Markdown files are strictly top-level `*.md`, `memory/**/*.md`, `channels/**/*.md`, and `routines/**/*.md` within subdirectory depth `<= 4` (case-insensitive `.md`, zero dot-prefixed segments).
@@ -33,7 +47,9 @@ External agent workspace backup & inspection for Mixtape (`<knowledge>/workspace
 - **Read-only Core MCP tools (`/gateway/mixtape`, `/mcp`)**:
   - `list_agent_workspaces` (`provider` optional filter) — lists connected workspaces, counts, flags, and sync summaries without ever reading or returning keystore secret values.
   - `read_agent_workspace` (`slug`, optional `file`) — returns workspace config, indexed Markdown file inventory, sync state, and optional file contents (`workspace.toml` or any indexed workspace Markdown file).
-  - Both tools are safe under OAuth 2.1 `mixtape:read` scope; Dreaming read paths observe workspaces read-only.
+  - `list_discovered_agents` (`provider`, `machine` optional filters) — lists unimported discovered external agents across paired machines (metadata + aggregate counts only).
+  - `preview_agent_migration` (`slug`, `target`, optional `mode`, `target_slug`, `categories`) — previews a read-only cross-platform migration plan with compatibility buckets, secret blocks, relink notices, and `plan_hash`.
+  - All 4 tools are safe under OAuth 2.1 `mixtape:read` scope; mutating agent operations stay owner-only and are never exposed on Core MCP. Dreaming read paths observe workspaces read-only.
 
 ## How to get to it (user POV)
 - Hub Web UI & Mixtape Desktop (offline `localui`): Left rail → **Agents** (`/agents`, `/agents/{slug}`), or **Showing** scope picker → **Agents** group on `/instructions` and `/memory` (`?scope=agent:<slug>`).

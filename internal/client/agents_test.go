@@ -847,3 +847,130 @@ func TestBuildDiscoveredAgentsHeartbeatDedupAndSnapshotReport(t *testing.T) {
 		t.Fatalf("snapshotReport.AgentsDiscovered mismatch:\ngot=%+v\nwant=%+v", snapRep.AgentsDiscovered, first)
 	}
 }
+
+func TestAgentsCLIGracefulHelpWhenUnconfigured(t *testing.T) {
+	paths := NewPaths(t.TempDir())
+	for _, argv := range [][]string{
+		{"agents", "--help"},
+		{"agents", "discovered", "--help"},
+		{"agents", "import-discovered", "--help"},
+		{"agents", "probe", "--help"},
+		{"agents", "migrate", "--help"},
+		{"agents", "migrate-undo", "--help"},
+		{"agents", "export", "--help"},
+		{"agents", "push", "--help"},
+	} {
+		var out, errBuf bytes.Buffer
+		code, err := dispatchClient(context.Background(), paths, argv, strings.NewReader(""), &out, &errBuf)
+		if code != 0 || err != nil {
+			t.Fatalf("Run(%v) unconfigured failed: code=%d err=%v stderr=%s", argv, code, err, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "usage: mxtp agents") {
+			t.Fatalf("Run(%v) missing usage text: %q", argv, out.String())
+		}
+	}
+}
+
+func TestAgentsPhase2CLIParityVerbs(t *testing.T) {
+	var sawProbeSecret string
+	var sawBatchCount int
+	var sawPushPlanHash string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeOK := func(ct string, data []byte) {
+			w.Header().Set("Content-Type", ct)
+			if _, wErr := w.Write(data); wErr != nil {
+				t.Errorf("write %s %s: %v", r.Method, r.URL.Path, wErr)
+			}
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/admin/agents/discovered":
+			writeOK("application/json", []byte(`{"count":1,"discovered":[{"provider":"grokbot","external_id":"default","display_name":"Grok Local","suggested_slug":"grok-local","machine":"box-1"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/agents/batch-connect":
+			var body map[string]any
+			if dErr := json.NewDecoder(r.Body).Decode(&body); dErr != nil {
+				t.Errorf("decode batch-connect: %v", dErr)
+			}
+			if arr, ok := body["agents"].([]any); ok {
+				sawBatchCount = len(arr)
+			}
+			writeOK("application/json", []byte(`{"committed":true,"count":1,"message":"Connected 1 agent."}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/agents/probe":
+			var body map[string]any
+			if dErr := json.NewDecoder(r.Body).Decode(&body); dErr != nil {
+				t.Errorf("decode probe: %v", dErr)
+			}
+			if sv, okSV := body["secret_value"].(string); okSV {
+				sawProbeSecret = sv
+			}
+			writeOK("application/json", []byte(`{"ok":true,"count":1,"discovered":[{"provider":"openbot","suggested_slug":"rem-1","display_name":"Remote 1"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/agents/bot-1/migrate/preview":
+			writeOK("application/json", []byte(`{"file_count":2,"exact_count":1,"adapted_count":1,"relink_count":0,"plan_hash":"abc123"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/agents/bot-1/migrate":
+			writeOK("application/json", []byte(`{"committed":true,"plan_hash":"abc123","message":"Migrated."}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/agents/bot-1/migrate/undo":
+			writeOK("application/json", []byte(`{"committed":true,"message":"Undone."}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/admin/agents/bot-1/bundle.zip":
+			writeOK("application/zip", []byte("PK\x03\x04fake-zip-bytes"))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/agents/bot-1/push/preview":
+			writeOK("application/json", []byte(`{"mode":"two-way","transport":"push-queue","can_execute":true,"plan_hash":"pushhash999","items":[{"rel_path":"INSTRUCTIONS.md"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/agents/bot-1/push":
+			var body map[string]any
+			if dErr := json.NewDecoder(r.Body).Decode(&body); dErr != nil {
+				t.Errorf("decode push: %v", dErr)
+			}
+			if ph, okPH := body["plan_hash"].(string); okPH {
+				sawPushPlanHash = ph
+			}
+			writeOK("application/json", []byte(`{"ok":true,"queued":true,"pushed":1,"message":"Queued push."}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	hc := NewHubHTTPClientWith(srv.Client())
+	tok := NewSecretString("cli-tok")
+
+	run := func(stdin string, args ...string) string {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		if err := RunAdminNoun(context.Background(), hc, srv.URL, tok, "agents", args, strings.NewReader(stdin), &out, &errBuf); err != nil {
+			t.Fatalf("agents %v failed: %v (stderr=%s)", args, err, errBuf.String())
+		}
+		return out.String()
+	}
+
+	if got := run("", "discovered"); !strings.Contains(got, "grok-local") {
+		t.Fatalf("discovered output: %q", got)
+	}
+	run("", "import-discovered", "--all")
+	if sawBatchCount != 1 {
+		t.Fatalf("expected batch-connect count=1, got %d", sawBatchCount)
+	}
+	wantProbeVal := "stdin-probe-val"
+	run(wantProbeVal+"\n", "probe", "https://agent.example.test", "--secret-key", "rem-key", "--secret-stdin")
+	if sawProbeSecret != wantProbeVal {
+		t.Fatalf("expected probe secret from stdin, got %q", sawProbeSecret)
+	}
+	if got := run("", "migrate", "bot-1", "--target", "muse"); !strings.Contains(got, "abc123") {
+		t.Fatalf("migrate preview output: %q", got)
+	}
+	run("", "migrate", "bot-1", "--target", "muse", "--apply", "--plan-hash", "abc123")
+	run("", "migrate-undo", "bot-1")
+
+	outZip := filepath.Join(t.TempDir(), "out.zip")
+	run("", "export", "bot-1", "--out", outZip)
+	rawZip, err := os.ReadFile(outZip) //nolint:gosec // test reads temp zip file
+	if err != nil || !bytes.HasPrefix(rawZip, []byte("PK\x03\x04")) {
+		t.Fatalf("export zip mismatch: err=%v bytes=%q", err, string(rawZip))
+	}
+
+	if got := run("", "push", "bot-1"); !strings.Contains(got, "pushhash999") {
+		t.Fatalf("push preview output: %q", got)
+	}
+	run("", "push", "bot-1", "--apply")
+	if sawPushPlanHash != "pushhash999" {
+		t.Fatalf("expected push plan_hash=pushhash999, got %q", sawPushPlanHash)
+	}
+}

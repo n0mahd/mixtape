@@ -1,6 +1,7 @@
 package hubapi
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -8,13 +9,16 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
+	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webauth"
 )
 
@@ -271,6 +275,7 @@ func sanitizeClientReport(rep catalog.Report) catalog.Report {
 	}
 	rep.MemoryOutside = cleanMem
 	rep.CookieDomainsDiscovered = cookies.SanitizeDiscoveredCookieDomains(rep.CookieDomainsDiscovered)
+	rep.AgentsDiscovered = coreagents.SanitizeDiscoveredAgents(rep.AgentsDiscovered)
 	return rep
 }
 
@@ -665,4 +670,121 @@ func (m *Machines) Remove(name string) (bool, error) {
 		m.persisted = true
 	}
 	return removed, nil
+}
+
+// DiscoveredAgents aggregates sanitized, unimported discovered agents reported
+// across all paired clients, subtracting already-connected workspaces by
+// (machine, provider, external_id) or slug.
+func (s *State) DiscoveredAgents() []coreagents.DiscoveredAgent {
+	if s == nil || s.Writer == nil || s.Writer.Clients == nil {
+		return []coreagents.DiscoveredAgent{}
+	}
+	var workspaces []coreagents.WorkspaceView
+	if cat, err := s.Catalog(); err == nil && cat != nil {
+		workspaces = cat.Workspaces
+	} else {
+		workspaces, _ = store.LoadWorkspaces(s.Sources.Knowledge)
+	}
+
+	connectedSlugs := make(map[kernel.Slug]struct{}, len(workspaces))
+	type connKey struct {
+		machine    string
+		provider   coreagents.ProviderKind
+		externalID string
+	}
+	connectedKeys := make(map[connKey]struct{}, len(workspaces))
+	type machineProv struct {
+		machine  string
+		provider coreagents.ProviderKind
+	}
+	connectedSingleInstance := make(map[machineProv]struct{}, len(workspaces))
+
+	for i := range workspaces {
+		cfg := workspaces[i].Config
+		connectedSlugs[cfg.Slug] = struct{}{}
+		mLower := strings.ToLower(strings.TrimSpace(cfg.Machine))
+		extLower := strings.ToLower(strings.TrimSpace(cfg.ExternalID))
+		if mLower != "" {
+			connectedKeys[connKey{
+				machine:    mLower,
+				provider:   cfg.Provider,
+				externalID: extLower,
+			}] = struct{}{}
+			if extLower == "" && (cfg.Provider == coreagents.ProviderGrokBot || cfg.Provider == coreagents.ProviderMuse) {
+				connectedSingleInstance[machineProv{machine: mLower, provider: cfg.Provider}] = struct{}{}
+			}
+		}
+	}
+
+	clients := s.Writer.Clients.List()
+	type dedupeKey struct {
+		provider coreagents.ProviderKind
+		machine  string
+		identity string
+	}
+	seen := make(map[dedupeKey]int)
+	out := make([]coreagents.DiscoveredAgent, 0)
+
+	for _, cl := range clients {
+		if cl.Report == nil || len(cl.Report.AgentsDiscovered) == 0 {
+			continue
+		}
+		sanitized := coreagents.SanitizeDiscoveredAgents(cl.Report.AgentsDiscovered)
+		for _, item := range sanitized {
+			if item.Machine == "" {
+				item.Machine = cl.Machine
+			}
+			mLower := strings.ToLower(strings.TrimSpace(item.Machine))
+			extLower := strings.ToLower(strings.TrimSpace(item.ExternalID))
+
+			if _, bySlug := connectedSlugs[item.SuggestedSlug]; bySlug {
+				continue
+			}
+			if _, byTriple := connectedKeys[connKey{
+				machine:    mLower,
+				provider:   item.Provider,
+				externalID: extLower,
+			}]; byTriple {
+				continue
+			}
+			if _, bySingle := connectedSingleInstance[machineProv{
+				machine:  mLower,
+				provider: item.Provider,
+			}]; bySingle {
+				continue
+			}
+
+			identity := extLower
+			if identity == "" {
+				identity = string(item.SuggestedSlug)
+			}
+			dk := dedupeKey{
+				provider: item.Provider,
+				machine:  mLower,
+				identity: identity,
+			}
+			if idx, dup := seen[dk]; dup {
+				if item.DetectedAt > out[idx].DetectedAt {
+					out[idx] = item
+				}
+				continue
+			}
+			seen[dk] = len(out)
+			out = append(out, item)
+		}
+	}
+
+	slices.SortFunc(out, func(a, b coreagents.DiscoveredAgent) int {
+		if c := cmp.Compare(string(a.Provider), string(b.Provider)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(strings.ToLower(a.Machine), strings.ToLower(b.Machine)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(string(a.SuggestedSlug), string(b.SuggestedSlug)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ExternalID, b.ExternalID)
+	})
+	return out
 }

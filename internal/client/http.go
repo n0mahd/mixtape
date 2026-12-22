@@ -989,6 +989,86 @@ func (c *HubHTTPClient) SyncAgentWorkspace(ctx context.Context, hub string, toke
 	return out, nil
 }
 
+// PendingAgentPushItem matches one queued push payload from GET /api/agents/pending-pushes.
+type PendingAgentPushItem struct {
+	PushID     string                  `json:"push_id"`
+	Slug       string                  `json:"slug"`
+	Provider   coreagents.ProviderKind `json:"provider"`
+	Machine    string                  `json:"machine"`
+	ExternalID string                  `json:"external_id,omitempty"`
+	PlanHash   string                  `json:"plan_hash"`
+	CreatedAt  int64                   `json:"created_at"`
+	ExpiresAt  int64                   `json:"expires_at"`
+	Files      []coreagents.RemoteFile `json:"files"`
+}
+
+// FetchPendingAgentPushes fetches pending two-way pushes scoped to this paired machine.
+func (c *HubHTTPClient) FetchPendingAgentPushes(ctx context.Context, hub string, token SecretString) ([]PendingAgentPushItem, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(hub, "/")+"/api/agents/pending-pushes", nil)
+	if err != nil {
+		return nil, err
+	}
+	setCommonHeaders(req, token)
+	resp, err := c.api.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+	body, err := readBoundedBody(resp.Body, 4<<20)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, errors.New(formatRefused(resp.Status, body))
+	}
+	var env struct {
+		Pushes []PendingAgentPushItem `json:"pushes"`
+	}
+	if uErr := json.Unmarshal(body, &env); uErr != nil {
+		return nil, fmt.Errorf("the hub's pending-pushes answer isn't valid: %w", uErr)
+	}
+	return env.Pushes, nil
+}
+
+// AckAgentPush acknowledges a queued two-way push to POST /api/agents/push-ack.
+func (c *HubHTTPClient) AckAgentPush(ctx context.Context, hub string, token SecretString, pushID string, ok bool, errMsg string) error {
+	payload, err := json.Marshal(map[string]any{
+		"push_id": pushID,
+		"ok":      ok,
+		"error":   errMsg,
+	})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(hub, "/")+"/api/agents/push-ack", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	setCommonHeaders(req, token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.api.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+	body, err := readBoundedBody(resp.Body, maxErrorBodyBytes)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return errors.New(formatRefused(resp.Status, body))
+	}
+	return nil
+}
+
 // RoutineSyncResult is the JSON response returned by POST /api/routines/sync.
 type RoutineSyncResult struct {
 	OK            bool                    `json:"ok"`

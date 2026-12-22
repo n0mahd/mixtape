@@ -294,6 +294,10 @@ func dispatchClient(ctx context.Context, paths Paths, args []string, stdin io.Re
 	case "artifacts":
 		return 0, runArtifactsCmd(ctx, paths, rest, stdin, stdout, stderr)
 	case "agents":
+		if isAgentsHelpRequest(rest) {
+			printAgentsHelp(stdout, rest)
+			return 0, nil
+		}
 		if len(rest) > 0 && rest[0] == "sync" {
 			return 0, RunLocalAgentsSync(ctx, paths, defaultHubHTTP, rest[1:], stdout, stderr)
 		}

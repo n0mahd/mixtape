@@ -49,6 +49,29 @@ Reads an external agent workspace's metadata, sync state, and file listing — o
 | `slug` | `string` | Yes | Agent workspace slug (lowercase letters, digits, single hyphens). |
 | `file` | `string` | No | Optional workspace-relative file path (e.g. `"INSTRUCTIONS.md"`, `"memory/notes.md"`, `"mcp-servers.md"`, `"skills.md"`). Omit to return metadata, sync state, and file listing. |
 
+### `list_discovered_agents`
+
+Lists unimported external agents auto-discovered across paired machines (bounded metadata and aggregate counts only; zero prompt/memory bodies or credentials). Permitted under read-only `mixtape:read` OAuth scope.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `provider` | `string` | No | Filter by `"all"` (default), `"openbot"`, `"grokbot"`, or `"muse"`. |
+| `machine` | `string` | No | Optional paired machine name filter. |
+
+### `preview_agent_migration`
+
+Previews a read-only cross-platform migration plan for a connected external agent workspace, returning exact/adapted/relink compatibility buckets, secret blocks, relink notices, and a deterministic `plan_hash` without modifying any files. Permitted under read-only `mixtape:read` OAuth scope. (Applying migrations, probing remote endpoints, changing sync modes, and executing pushes are owner-only and never exposed on Core MCP.)
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `slug` | `string` | Yes | Source agent workspace slug. |
+| `target` | `string` | Yes | Destination platform: `"openbot"`, `"grokbot"`, `"muse"`, or `"mixtape-global"`. |
+| `mode` | `string` | No | Migration mode: `"copy"` (default) or `"move"`. |
+| `target_slug` | `string` | No | Optional target workspace slug (for agent platform targets). |
+| `display_name` | `string` | No | Optional target display name. |
+| `machine` | `string` | No | Optional target machine name. |
+| `categories` | `string[]` | No | Optional subset of `"instructions"`, `"skills"`, `"memory"`, `"routines"`, `"mcp"` (defaults to all). |
+
 ### `list_routines`
 
 Lists backed-up global routines (`<knowledge>/routines/<slug>/`) and external agent workspace routines (`<knowledge>/workspaces/<agent>/routines/*.md`) with schedule metadata, scanner flags, and sync status (never secret values). Permitted under read-only `mixtape:read` OAuth scope.

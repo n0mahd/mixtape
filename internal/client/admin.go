@@ -63,7 +63,7 @@ const AdminUsage = `  mxtp skills list|show|add|edit|toggle|machines|scope|outsi
   mxtp sync status|pause
   mxtp cookies enable|disable|status|doctor|sync|discover|launch|list|revoke|off|revoke-all
   mxtp board status|reply|signal|resume|withdraw|context|previews|actions|remote-actions|sync
-  mxtp agents list|show|connect|sync|remove
+  mxtp agents list|show|connect|discovered|import-discovered|probe|sync|migrate|migrate-undo|export|push|remove
   mxtp routines list|show|sync|remove
   mxtp t3-overlay enable|disable|status|serve
   mxtp herdr-overlay enable|disable|status
@@ -79,6 +79,7 @@ var adminValueFlags = []string{
 	"--data-dir", "--workspace-dir", "--provider", "--display-name",
 	"--endpoint", "--secret-key", "--external-id", "--model",
 	"--provider-name", "--poll-interval", "--mode", "--source", "--t3-dir",
+	"--target-slug", "--categories", "--plan-hash",
 }
 
 type parsedAdminArgs struct {

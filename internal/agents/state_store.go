@@ -364,6 +364,13 @@ func cloneSyncStateForDisk(st coreagents.SyncState, slug kernel.Slug) coreagents
 	} else {
 		cp.Conflicts = nil
 	}
+	if len(st.LastMigrationPaths) > 0 {
+		cp.LastMigrationPaths = slices.Clone(st.LastMigrationPaths)
+		slices.Sort(cp.LastMigrationPaths)
+		cp.LastMigrationPaths = slices.Compact(cp.LastMigrationPaths)
+	} else {
+		cp.LastMigrationPaths = nil
+	}
 	return cp
 }
 
