@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -132,7 +133,7 @@ func TestOutsideSkillsHooksSubagentsAndT3Antigravity(t *testing.T) {
 }`)
 
 	// Isolated T3 Antigravity profile with AGENTS.md.
-	t3Cfg := filepath.Join(home, filepath.FromSlash(T3AntigravityProvidersRel), "abc123def456", "config")
+	t3Cfg := filepath.Join(home, filepath.FromSlash(T3AntigravityProvidersRel), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "config")
 	mustWriteTestFile(t, filepath.Join(t3Cfg, "AGENTS.md"), "# Isolated T3 Antigravity Rules\n")
 
 	srcs := Sources{Home: home, Knowledge: knowledge}
@@ -280,5 +281,342 @@ func TestOutsideAntigravityPreInvocationHook(t *testing.T) {
 		if hard := h.HardBlocked(); hard != "" {
 			t.Fatalf("expected PreInvocation hook not hard-blocked, got %q", hard)
 		}
+	}
+}
+
+func TestOutsideHookKeyUsesSHA256FingerprintNeverRawCommand(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	knowledge := filepath.Join(home, "Knowledge")
+	if err := os.MkdirAll(knowledge, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	hookCmd := "my-script --flag private-arg"
+	mustWriteTestFile(t, filepath.Join(home, ".claude", "settings.json"), fmt.Sprintf(`{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {"type": "command", "command": %q, "timeout": 15}
+        ]
+      }
+    ]
+  }
+}`, hookCmd))
+
+	srcs := Sources{Home: home, Knowledge: knowledge}
+	hooks := ScanOutsideHooks(srcs, catalog.Keep{}, "")
+	if len(hooks) != 1 {
+		t.Fatalf("expected 1 hook, got %+v", hooks)
+	}
+	wantFP := outsideHookFingerprint("claude-code", "PreToolUse", "Bash", hookCmd, "15")
+	wantShown := "~/.claude/settings.json#" + wantFP
+	wantKey := catalog.KeepKey(catalog.KeepHook, wantShown)
+	if hooks[0].Key != wantKey {
+		t.Fatalf("hook Key = %q, want %q", hooks[0].Key, wantKey)
+	}
+	if len(wantFP) != 12 {
+		t.Fatalf("fingerprint len = %d, want 12 hex chars", len(wantFP))
+	}
+	if strings.Contains(hooks[0].Key, "private-arg") || strings.Contains(hooks[0].Key, "my-script") {
+		t.Fatalf("raw command leaked into OutsideHook.Key: %q", hooks[0].Key)
+	}
+
+	// Keep matches by hashed shown key on hub, and ONLY by remote key when machine != "".
+	localKeep := catalog.Keep{Items: []string{wantKey}}
+	hooksLocal := ScanOutsideHooks(srcs, localKeep, "")
+	if !hooksLocal[0].Kept {
+		t.Fatal("expected hook marked Kept on hub with local keep key")
+	}
+	hooksRemote := ScanOutsideHooks(srcs, localKeep, "laptop")
+	if hooksRemote[0].Kept {
+		t.Fatal("hub-local unqualified keep key MUST NOT hide hook on remote machine 'laptop'")
+	}
+	remoteKeep := catalog.Keep{Items: []string{catalog.RemoteKeepKey(catalog.KeepHook, "laptop", wantShown)}}
+	hooksRemoteKept := ScanOutsideHooks(srcs, remoteKeep, "laptop")
+	if !hooksRemoteKept[0].Kept {
+		t.Fatal("expected machine-qualified keep key to mark hook Kept on 'laptop'")
+	}
+}
+
+func TestHubMachineManagedSymlinksAreNotOutside(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	knowledge := filepath.Join(home, "Knowledge")
+	publicSkills := filepath.Join(home, "Skills")
+	if err := os.MkdirAll(filepath.Join(knowledge, "skills"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(publicSkills, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteTestFile(t, filepath.Join(knowledge, "AGENTS.md"), "# Global\n")
+
+	// Simulate mxtp's checked-out copies on the hub machine under ~/.local/share/mixtape/.
+	mxtpPrivSkill := filepath.Join(home, ".local", "share", "mixtape", "sources", "knowledge", "skills", "priv-one")
+	mxtpPubSkill := filepath.Join(home, ".local", "share", "mixtape", "sources", "public-skills", "pub-one")
+	mxtpBuiltin := filepath.Join(home, ".local", "share", "mixtape", "skills", "mixtape")
+	mxtpAgents := filepath.Join(home, ".local", "share", "mixtape", "sources", "knowledge", "AGENTS.md")
+	mustWriteTestFile(t, filepath.Join(mxtpPrivSkill, "SKILL.md"), "---\ndescription: priv\n---\n")
+	mustWriteTestFile(t, filepath.Join(mxtpPubSkill, "SKILL.md"), "---\ndescription: pub\n---\n")
+	mustWriteTestFile(t, filepath.Join(mxtpBuiltin, "SKILL.md"), "---\ndescription: builtin\n---\n")
+	mustWriteTestFile(t, mxtpAgents, "# Global\n")
+
+	claudeSkills := filepath.Join(home, ".claude", "skills")
+	if err := os.MkdirAll(claudeSkills, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(mxtpPrivSkill, filepath.Join(claudeSkills, "priv-one")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(mxtpPubSkill, filepath.Join(claudeSkills, "pub-one")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(mxtpBuiltin, filepath.Join(claudeSkills, "mixtape")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Instruction symlink to mxtp's checked-out AGENTS.md (Codex) and @-import (Claude).
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(mxtpAgents, filepath.Join(home, ".codex", "AGENTS.md")); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteTestFile(t, filepath.Join(home, ".claude", "CLAUDE.md"), "@~/.local/share/mixtape/sources/knowledge/AGENTS.md\n")
+
+	srcs := Sources{Home: home, Knowledge: knowledge, PublicSkills: publicSkills}
+
+	// ScanHarnesses must classify all 3 skills as Mixtape-managed / BuiltIn and both instructions as Linked / Imports.
+	views := ScanHarnesses(srcs)
+	for _, hv := range views {
+		switch hv.Kind {
+		case kernel.HarnessClaudeCode:
+			if len(hv.SkillDirs) == 0 || len(hv.SkillDirs[0].Entries) != 3 {
+				t.Fatalf("claude skill entries = %+v", hv.SkillDirs)
+			}
+			for _, e := range hv.SkillDirs[0].Entries {
+				if _, isOut := e.(catalog.SkillOutside); isOut {
+					t.Fatalf("hub-managed skill misclassified as outside: %+v", e)
+				}
+			}
+			if len(hv.Instructions) == 0 || hv.Instructions[0].Link != catalog.InstructionImports {
+				t.Fatalf("claude instruction link = %+v, want InstructionImports", hv.Instructions)
+			}
+		case kernel.HarnessCodex:
+			if len(hv.Instructions) == 0 || hv.Instructions[0].Link != catalog.InstructionLinked {
+				t.Fatalf("codex instruction link = %+v, want InstructionLinked", hv.Instructions)
+			}
+		case kernel.HarnessOpenCode, kernel.HarnessPi, kernel.HarnessAntigravity, kernel.HarnessAmp,
+			kernel.HarnessMuse, kernel.HarnessGrok, kernel.HarnessCursor, kernel.HarnessCopilot,
+			kernel.HarnessKiro, kernel.HarnessT3, kernel.HarnessHerdr, kernel.HarnessClaudeDesktop:
+			// Not under test here.
+		}
+	}
+
+	// ScanOutside must report ZERO outside skills and ZERO outside instructions.
+	out := ScanOutside(srcs, nil, catalog.Keep{})
+	if len(out.Skills) != 0 {
+		t.Fatalf("expected 0 outside skills, got %+v", out.Skills)
+	}
+	if len(out.Instructions) != 0 {
+		t.Fatalf("expected 0 outside instructions, got %+v", out.Instructions)
+	}
+}
+
+func TestOutsideHooksLocalProjectReplacesMuseDefsNonSkillDirsAndT3Validation(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	knowledge := filepath.Join(home, "Knowledge")
+	projRoot := filepath.Join(home, "Projects", "alpha")
+	if err := os.MkdirAll(filepath.Join(knowledge, "commands"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(projRoot, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteTestFile(t, filepath.Join(knowledge, "AGENTS.md"), "# Global\n")
+	mustWriteTestFile(t, filepath.Join(knowledge, "commands", "managed-cmd.md"), "---\ndescription: Managed\n---\nDo it.\n")
+
+	// 1. Global Claude settings.json with a hook replaced by catalog + another unreplaced hook.
+	mustWriteTestFile(t, filepath.Join(home, ".claude", "settings.json"), `{
+  "hooks": {
+    "PreToolUse": [
+      {"matcher": "Bash", "hooks": [
+        {"type": "command", "command": "echo replaced-cmd", "timeout": 10},
+        {"type": "command", "command": "echo keep-me"}
+      ]}
+    ]
+  }
+}`)
+	// 2. Global ~/.claude/settings.local.json (must be scanned and NOT suppressed by global replaces).
+	mustWriteTestFile(t, filepath.Join(home, ".claude", "settings.local.json"), `{
+  "hooks": {
+    "PreToolUse": [
+      {"matcher": "Bash", "hooks": [
+        {"type": "command", "command": "echo replaced-cmd", "timeout": 10}
+      ]}
+    ]
+  }
+}`)
+	// 3. Muse settings.json hooks (HarnessMuse must scan Claude-compatible settings hooks).
+	mustWriteTestFile(t, filepath.Join(home, ".config", "muse", "settings.json"), `{
+  "hooks": {
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "echo muse-stop"}]}
+    ]
+  }
+}`)
+	// 4. Registered project hook files (.claude/settings.json, .claude/settings.local.json, .codex/hooks.json).
+	mustWriteTestFile(t, filepath.Join(projRoot, ".claude", "settings.json"), `{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo proj-claude"}]}]}}`)
+	mustWriteTestFile(t, filepath.Join(projRoot, ".claude", "settings.local.json"), `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo proj-claude-local"}]}]}}`)
+	mustWriteTestFile(t, filepath.Join(projRoot, ".codex", "hooks.json"), `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo proj-codex"}]}]}}`)
+
+	// 5. Outside defs (slash command + subagent + managed command symlink that must be skipped).
+	mustWriteTestFile(t, filepath.Join(home, ".claude", "commands", "review.md"), "---\ndescription: Review\n---\nCheck diff.\n")
+	mustWriteTestFile(t, filepath.Join(home, ".codex", "agents", "auditor.toml"), "name = \"auditor\"\ndescription = \"Audit\"\ndeveloper_instructions = \"Check.\"\n")
+	if err := os.Symlink(filepath.Join(knowledge, "commands", "managed-cmd.md"), filepath.Join(home, ".claude", "commands", "managed-cmd.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. Full IsClaudeNonSkillDir: mixtape-mcp with .claude-plugin AND synced with .bucket-* (no SKILL.md)
+	//    must be skipped in BOTH ScanHarnesses and ScanOutside, while a real skill named "cache" is NOT skipped.
+	mustWriteTestFile(t, filepath.Join(home, ".claude", "skills", "mixtape-mcp", ".claude-plugin", "plugin.json"), `{}`)
+	mustWriteTestFile(t, filepath.Join(home, ".claude", "skills", "synced", ".bucket-abc"), `bucket`)
+	mustWriteTestFile(t, filepath.Join(home, ".claude", "skills", "cache", "SKILL.md"), "---\ndescription: Real cache skill\n---\n")
+
+	// 7. T3 Antigravity validation: reject short/uppercase/non-hex names and raw ".." paths.
+	validHash := strings.Repeat("a", 64)
+	upperHash := strings.Repeat("A", 64)
+	shortHash := "abc123"
+	providersDir := filepath.Join(home, filepath.FromSlash(T3AntigravityProvidersRel))
+	if err := os.MkdirAll(filepath.Join(providersDir, validHash, "config"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(providersDir, upperHash, "config"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(providersDir, shortHash, "config"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	dirs := T3AntigravityConfigDirs(home)
+	if len(dirs) != 1 || dirs[0] != filepath.Join(providersDir, validHash, "config") {
+		t.Fatalf("T3AntigravityConfigDirs = %v, want only 64-lower-hex profile", dirs)
+	}
+	if VerifyT3AntigravityConfigDir(home, filepath.Join(providersDir, upperHash, "config")) {
+		t.Fatal("VerifyT3AntigravityConfigDir accepted uppercase hex")
+	}
+	if VerifyT3AntigravityConfigDir(home, filepath.Join(providersDir, shortHash, "config")) {
+		t.Fatal("VerifyT3AntigravityConfigDir accepted short hex")
+	}
+	dotDotPath := providersDir + "/other/../" + validHash + "/config"
+	if VerifyT3AntigravityConfigDir(home, dotDotPath) {
+		t.Fatal("VerifyT3AntigravityConfigDir accepted raw '..' component before cleaning")
+	}
+
+	projSlug, err := kernel.NewSlug("alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcs := Sources{
+		Home:      home,
+		Knowledge: knowledge,
+		Projects:  []Project{{Name: projSlug, Root: projRoot}},
+	}
+
+	// Build catalog with global hook replacing "echo replaced-cmd".
+	replacedCmd := "echo replaced-cmd"
+	matcherBash := "Bash"
+	timeout10 := uint32(10)
+	hookSlug, err := kernel.NewSlug("replaced-hook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := &catalog.StoreCatalog{
+		Hooks: []catalog.HookDef{{
+			Name:  hookSlug,
+			Scope: kernel.GlobalScope(),
+			Manifest: catalog.HookManifest{
+				Event:    catalog.HookPreToolUse,
+				Matcher:  &matcherBash,
+				Timeout:  &timeout10,
+				Replaces: &replacedCmd,
+			},
+		}},
+	}
+
+	out := ScanOutside(srcs, cat, catalog.Keep{})
+
+	// Check hooks discovered:
+	// - ~/.claude/settings.json: "echo replaced-cmd" SKIPPED, "echo keep-me" INCLUDED
+	// - ~/.claude/settings.local.json: "echo replaced-cmd" INCLUDED (local not suppressed)
+	// - ~/.config/muse/settings.json: "echo muse-stop" INCLUDED
+	// - alpha:.claude/settings.json, alpha:.claude/settings.local.json, alpha:.codex/hooks.json INCLUDED
+	gotConfigs := make(map[string]string)
+	for _, h := range out.Hooks {
+		gotConfigs[h.Config] = h.Command
+	}
+	for cfg, wantCmd := range map[string]string{
+		"~/.claude/settings.json":           "echo keep-me",
+		"~/.claude/settings.local.json":     "echo replaced-cmd",
+		"~/.config/muse/settings.json":      "echo muse-stop",
+		"alpha:.claude/settings.json":       "echo proj-claude",
+		"alpha:.claude/settings.local.json": "echo proj-claude-local",
+		"alpha:.codex/hooks.json":           "echo proj-codex",
+	} {
+		if gotConfigs[cfg] != wantCmd {
+			t.Fatalf("hook for %q = %q, want %q (all=%+v)", cfg, gotConfigs[cfg], wantCmd, gotConfigs)
+		}
+	}
+	if len(out.Hooks) != 6 {
+		t.Fatalf("expected 6 outside hooks, got %d: %+v", len(out.Hooks), out.Hooks)
+	}
+
+	// Check Outside.Defs populated (review command + auditor agent; managed-cmd skipped).
+	if len(out.Defs) != 2 {
+		t.Fatalf("expected 2 outside defs, got %+v", out.Defs)
+	}
+	if out.Defs[0].Kind != catalog.DefCommand || out.Defs[0].Name != "review" {
+		t.Fatalf("Defs[0] = %+v, want command review", out.Defs[0])
+	}
+	if out.Defs[1].Kind != catalog.DefAgent || out.Defs[1].Name != "auditor" {
+		t.Fatalf("Defs[1] = %+v, want agent auditor", out.Defs[1])
+	}
+
+	// Check IsClaudeNonSkillDir applied in both ScanOutside and ScanHarnesses.
+	if len(out.Skills) != 1 || out.Skills[0].Name != "cache" {
+		t.Fatalf("expected only real skill 'cache' in outside skills, got %+v", out.Skills)
+	}
+	for _, hv := range ScanHarnesses(srcs) {
+		if hv.Kind == kernel.HarnessClaudeCode {
+			for _, e := range hv.SkillDirs[0].Entries {
+				if e.Name() == "mixtape-mcp" || e.Name() == "synced" {
+					t.Fatalf("non-skill dir %q leaked into ScanHarnesses", e.Name())
+				}
+			}
+		}
+		if hv.Kind == kernel.HarnessMuse && len(hv.Hooks) != 1 {
+			t.Fatalf("expected Muse ScanHarnesses to find 1 hook, got %+v", hv.Hooks)
+		}
+	}
+
+	// Check machine-scoped keep isolation on instructions & defs & memory.
+	mustWriteTestFile(t, filepath.Join(home, ".codex", "AGENTS.md"), "# Codex local rules\n")
+	unqualKeep := catalog.Keep{Items: []string{
+		catalog.KeepKey(catalog.KeepInstruction, "~/.codex/AGENTS.md"),
+		catalog.KeepKey(catalog.KeepCommand, "~/.claude/commands/review.md"),
+	}}
+	outHub := ScanOutsideWith(srcs, cat, DefaultRules(), unqualKeep, "")
+	outRemote := ScanOutsideWith(srcs, cat, DefaultRules(), unqualKeep, "laptop")
+	if len(outHub.Instructions) != 1 || !outHub.Instructions[0].Kept {
+		t.Fatalf("hub instruction should be kept: %+v", outHub.Instructions)
+	}
+	if len(outRemote.Instructions) != 1 || outRemote.Instructions[0].Kept {
+		t.Fatalf("remote instruction MUST NOT inherit hub-local keep: %+v", outRemote.Instructions)
+	}
+	if !outHub.Defs[0].Kept || outRemote.Defs[0].Kept {
+		t.Fatalf("remote def MUST NOT inherit hub-local keep: hub=%+v remote=%+v", outHub.Defs[0], outRemote.Defs[0])
 	}
 }

@@ -12,7 +12,9 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -37,12 +39,13 @@ var (
 )
 
 // CheckNoSymlinksAlong verifies that path contains no parent-directory traversal
-// ("..") and that no existing component along path (from root or working
-// directory down to path itself) is a symbolic link, and that all existing
-// intermediate components are directories.
+// ("..") and that no existing component along path (from the resolved trusted
+// base, root, or working directory down to path itself) is a symbolic link, and
+// that all existing intermediate components are directories.
 //
-// On macOS (darwin), top-level OS symlinks (/var, /tmp, /etc) are permitted as
-// ancestors, matching crates/mixtape-fs/src/lock.rs.
+// Ancestors above $HOME (for example Linux hosts where /home -> var/home) and
+// macOS top-level OS symlinks (/var, /tmp, /etc) are permitted as trusted
+// prefixes without weakening symlink checks on any component inside $HOME.
 //
 // Non-existent trailing components are allowed (the check stops at the first
 // missing component after validating the full path syntax up front).
@@ -86,6 +89,8 @@ func CheckNoSymlinksAlong(path string) error {
 		return nil
 	}
 
+	trustedSkip := trustedHomeSkipLen(parts, isAbs)
+
 	var cur string
 	for i, part := range parts {
 		switch {
@@ -97,6 +102,9 @@ func CheckNoSymlinksAlong(path string) error {
 			cur = cur + "/" + part
 		}
 
+		if i < trustedSkip {
+			continue
+		}
 		if runtime.GOOS == "darwin" && isDarwinRootSymlink(cur) {
 			continue
 		}
@@ -118,12 +126,99 @@ func CheckNoSymlinksAlong(path string) error {
 	return nil
 }
 
-// ReadBoundedRegular opens path without following symlinks on any ancestor or
-// the target (O_NOFOLLOW | O_NONBLOCK), rejects non-regular files (FIFOs,
-// sockets, devices, directories) without blocking, verifies that the opened
-// descriptor matches the pre-open lstat (dev, ino), and reads at most maxBytes
-// bytes. Files exceeding maxBytes fail cleanly with ErrTooLarge without reading
-// unbounded data into memory.
+// CheckNoSymlinksUnder verifies that target lies inside anchor and that neither
+// anchor nor any existing component from anchor down to target is a symlink or
+// wrong file type (matching crates/mixtape-fs/src/safe_path.rs:check_no_symlinks_along).
+//
+// Because checks are anchored at anchor rather than walking from "/", symlinked
+// host ancestors above anchor (such as /home -> var/home or ~/Projects -> /mnt/projects)
+// work cleanly without weakening symlink checks inside anchor.
+//
+// Returns (true, nil) when target exists with the expected kind (directory when
+// expectDir is true, regular file otherwise), (false, nil) when anchor or an
+// intermediate/final component does not exist yet, or an error on traversal,
+// escape, symlink, or wrong file type.
+func CheckNoSymlinksUnder(anchor, target string, expectDir bool) (bool, error) {
+	if anchor == "" || target == "" || strings.ContainsRune(anchor, 0) || strings.ContainsRune(target, 0) {
+		return false, fmt.Errorf("%w: empty or NUL-containing path", ErrInvalidPath)
+	}
+	if hasParentTraversal(anchor) {
+		return false, fmt.Errorf("%w: %s contains parent traversal", ErrPathEscapes, anchor)
+	}
+	if hasParentTraversal(target) {
+		return false, fmt.Errorf("%w: %s contains parent traversal", ErrPathEscapes, target)
+	}
+
+	rawAnchor := trimTrailingSlashes(anchor)
+	rawTarget := trimTrailingSlashes(target)
+	if strings.HasSuffix(target, "/") && target != "/" && !expectDir {
+		return false, fmt.Errorf("%w: %s", ErrNotRegular, target)
+	}
+
+	baseAnchor, relParts, ok := stripRawAnchorPrefix(rawAnchor, rawTarget)
+	if !ok {
+		if canonAnchor, err := filepath.EvalSymlinks(rawAnchor); err == nil {
+			baseAnchor, relParts, ok = stripRawAnchorPrefix(trimTrailingSlashes(canonAnchor), rawTarget)
+		}
+	}
+	if !ok {
+		return false, fmt.Errorf("%w: %s is outside %s", ErrPathEscapes, target, anchor)
+	}
+	if len(relParts) == 0 && !expectDir {
+		return false, fmt.Errorf("%w: %s is a directory, not a regular file", ErrNotRegular, anchor)
+	}
+
+	ainfo, err := os.Lstat(baseAnchor)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if ainfo.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%w: %s", ErrSymlink, baseAnchor)
+	}
+	if !ainfo.IsDir() {
+		return false, fmt.Errorf("%w: %s", ErrNotDir, baseAnchor)
+	}
+
+	cur := baseAnchor
+	for i, part := range relParts {
+		if cur == "/" {
+			cur = "/" + part
+		} else {
+			cur = cur + "/" + part
+		}
+		isLast := i == len(relParts)-1
+		info, lerr := os.Lstat(cur)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				return false, nil
+			}
+			return false, lerr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("%w: %s", ErrSymlink, cur)
+		}
+		if !isLast || expectDir {
+			if !info.IsDir() {
+				return false, fmt.Errorf("%w: %s", ErrNotDir, cur)
+			}
+		} else if !info.Mode().IsRegular() {
+			return false, fmt.Errorf("%w: %s", ErrNotRegular, cur)
+		}
+	}
+	return true, nil
+}
+
+// ReadBoundedRegular opens path without following symlinks on its parent
+// directory or final path component (O_NOFOLLOW | O_NONBLOCK), matching
+// crates/mixtape-fs/src/safe_path.rs:read_bounded_regular so symlinked host
+// ancestors above $HOME or a project root (such as /home -> var/home or
+// ~/Projects -> /mnt/projects) work cleanly. It rejects parent traversal (".."),
+// symlinked parent/target, non-regular files (FIFOs, sockets, devices,
+// directories) without blocking, verifies the opened descriptor matches the
+// pre-open lstat (dev, ino), and reads at most maxBytes bytes.
 func ReadBoundedRegular(path string, maxBytes int64) (data []byte, err error) {
 	if path == "" || strings.ContainsRune(path, 0) {
 		return nil, fmt.Errorf("%w: empty or NUL-containing path", ErrInvalidPath)
@@ -131,12 +226,35 @@ func ReadBoundedRegular(path string, maxBytes int64) (data []byte, err error) {
 	if maxBytes < 0 {
 		return nil, fmt.Errorf("%w: negative maxBytes %d", ErrInvalidPath, maxBytes)
 	}
+	if hasParentTraversal(path) {
+		return nil, fmt.Errorf("%w: %s contains parent traversal", ErrPathEscapes, path)
+	}
 	if strings.HasSuffix(path, "/") {
 		return nil, fmt.Errorf("%w: %s", ErrNotRegular, path)
 	}
 
-	if err = CheckNoSymlinksAlong(path); err != nil {
+	parent, _, err := splitRawParentBase(path)
+	if err != nil {
+		if path == "." || path == "/" {
+			return nil, fmt.Errorf("%w: %s", ErrNotRegular, path)
+		}
 		return nil, err
+	}
+
+	var pinfo fs.FileInfo
+	if runtime.GOOS == "darwin" && isDarwinRootSymlink(parent) {
+		pinfo, err = os.Stat(parent)
+	} else {
+		pinfo, err = os.Lstat(parent)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if pinfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %s", ErrSymlink, parent)
+	}
+	if !pinfo.IsDir() {
+		return nil, fmt.Errorf("%w: %s", ErrNotDir, parent)
 	}
 
 	linfo, err := os.Lstat(path)
@@ -153,7 +271,7 @@ func ReadBoundedRegular(path string, maxBytes int64) (data []byte, err error) {
 		return nil, fmt.Errorf("%w: %s exceeds %d bytes", ErrTooLarge, path, maxBytes)
 	}
 
-	//nolint:gosec // G304: path is validated by CheckNoSymlinksAlong, Lstat, O_NOFOLLOW|O_NONBLOCK, and (dev, ino) match.
+	//nolint:gosec // G304: path is validated for traversal, parent Lstat, leaf Lstat, O_NOFOLLOW|O_NONBLOCK, and (dev, ino) match.
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
@@ -186,6 +304,62 @@ func ReadBoundedRegular(path string, maxBytes int64) (data []byte, err error) {
 	}
 
 	return readCapped(f, path, maxBytes)
+}
+
+func trustedHomeSkipLen(parts []string, isAbs bool) int {
+	if !isAbs {
+		return 0
+	}
+	home := trimTrailingSlashes(os.Getenv("HOME"))
+	if !strings.HasPrefix(home, "/") || home == "/" || strings.ContainsRune(home, 0) || hasParentTraversal(home) {
+		return 0
+	}
+	homeParts := splitNonEmptyParts(home)
+	if len(homeParts) == 0 || len(parts) < len(homeParts) {
+		return 0
+	}
+	if !slices.Equal(parts[:len(homeParts)], homeParts) {
+		return 0
+	}
+	//nolint:gosec // G703: home is validated absolute, NUL-free, and traversal-free before os.Stat.
+	info, err := os.Stat(home)
+	if err != nil || !info.IsDir() {
+		return 0
+	}
+	if len(parts) == len(homeParts) {
+		return len(homeParts) - 1
+	}
+	return len(homeParts)
+}
+
+func splitNonEmptyParts(path string) []string {
+	raw := strings.Split(path, "/")
+	out := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		if seg == "" || seg == "." {
+			continue
+		}
+		out = append(out, seg)
+	}
+	return out
+}
+
+func stripRawAnchorPrefix(anchor, target string) (string, []string, bool) {
+	if anchor == "/" {
+		if !strings.HasPrefix(target, "/") {
+			return "", nil, false
+		}
+		return "/", splitNonEmptyParts(target), true
+	}
+	if target == anchor {
+		return anchor, nil, true
+	}
+	prefix := anchor + "/"
+	if !strings.HasPrefix(target, prefix) {
+		return "", nil, false
+	}
+	rest := target[len(prefix):]
+	return anchor, splitNonEmptyParts(rest), true
 }
 
 func isDarwinRootSymlink(path string) bool {

@@ -20,26 +20,77 @@ func codexMCPIsOurs(name string, sec *tomlSection) bool {
 }
 
 type codexServerSections struct {
-	name      string
-	mainIdx   int
-	envIdx    int // -1 if none
-	extraSubs bool
+	name          string
+	mainIdx       int
+	envIdx        int // -1 if none
+	extraSubs     bool
+	inlineEntries []tomlKV
+	hasInline     bool
+	nonTable      bool
+	mcpSecIndices []int // [mcp_servers] section indices holding entries for this server
 }
 
 func collectCodexMCPServers(doc *tomlDoc) []codexServerSections {
 	var order []string
 	byName := make(map[string]*codexServerSections)
-	for i, sec := range doc.sections {
-		if sec.isArray || len(sec.path) < 2 || sec.path[0] != codexMCPKey {
-			continue
-		}
-		name := sec.path[1]
+	getOrCreate := func(name string) *codexServerSections {
 		entry, ok := byName[name]
 		if !ok {
 			entry = &codexServerSections{name: name, mainIdx: -1, envIdx: -1}
 			byName[name] = entry
 			order = append(order, name)
 		}
+		return entry
+	}
+
+	// Root dotted keys: `mcp_servers.<name> = { ... }` or `mcp_servers.<name>.<k> = ...`.
+	for _, e := range doc.rootEntries {
+		if len(e.key) < 2 || e.key[0] != codexMCPKey {
+			continue
+		}
+		entry := getOrCreate(e.key[1])
+		entry.hasInline = true
+		if len(e.key) == 2 {
+			if tbl, okTbl := e.val.asInlineTable(); okTbl {
+				entry.inlineEntries = append(entry.inlineEntries, tbl...)
+			} else {
+				entry.nonTable = true
+			}
+		} else {
+			entry.inlineEntries = append(entry.inlineEntries, tomlKV{key: e.key[2:], val: e.val})
+		}
+	}
+
+	for i, sec := range doc.sections {
+		if sec.isArray || len(sec.path) == 0 || sec.path[0] != codexMCPKey {
+			continue
+		}
+		// Child keys directly inside `[mcp_servers]` (inline tables or dotted keys).
+		if len(sec.path) == 1 {
+			for _, e := range sec.entries {
+				if len(e.key) == 0 {
+					continue
+				}
+				entry := getOrCreate(e.key[0])
+				entry.hasInline = true
+				if !slices.Contains(entry.mcpSecIndices, i) {
+					entry.mcpSecIndices = append(entry.mcpSecIndices, i)
+				}
+				if len(e.key) == 1 {
+					if tbl, okTbl := e.val.asInlineTable(); okTbl {
+						entry.inlineEntries = append(entry.inlineEntries, tbl...)
+					} else {
+						entry.nonTable = true
+					}
+				} else {
+					entry.inlineEntries = append(entry.inlineEntries, tomlKV{key: e.key[1:], val: e.val})
+				}
+			}
+			continue
+		}
+
+		name := sec.path[1]
+		entry := getOrCreate(name)
 		if len(sec.path) == 2 {
 			entry.mainIdx = i
 		} else if len(sec.path) == 3 && sec.path[2] == "env" {
@@ -58,22 +109,31 @@ func collectCodexMCPServers(doc *tomlDoc) []codexServerSections {
 }
 
 func codexMCPFingerprintOf(doc *tomlDoc, srv codexServerSections) (string, bool) {
-	if srv.mainIdx < 0 || srv.extraSubs {
+	if srv.nonTable || srv.extraSubs {
 		return "", false
 	}
-	sec := doc.sections[srv.mainIdx]
-	for _, k := range sec.topKeys() {
+	if srv.mainIdx < 0 && !srv.hasInline {
+		return "", false
+	}
+	var entries []tomlKV
+	if srv.mainIdx >= 0 {
+		entries = append(entries, doc.sections[srv.mainIdx].entries...)
+	}
+	if len(srv.inlineEntries) > 0 {
+		entries = append(entries, srv.inlineEntries...)
+	}
+	for _, k := range kvsTopKeys(entries) {
 		if k != "command" && k != "args" && k != "env" {
 			return "", false
 		}
 	}
-	cmdVal, hasCmd := sec.getKey("command")
+	cmdVal, hasCmd := kvsGetKey(entries, "command")
 	command, okCmd := cmdVal.asStr()
 	if !hasCmd || !okCmd {
 		return "", false
 	}
 	var args []string
-	if argsVal, hasArgs := sec.getKey("args"); hasArgs {
+	if argsVal, hasArgs := kvsGetKey(entries, "args"); hasArgs {
 		if arr, okArr := argsVal.asArray(); okArr {
 			for _, elem := range arr {
 				if s, okS := elem.asStr(); okS {
@@ -83,7 +143,7 @@ func codexMCPFingerprintOf(doc *tomlDoc, srv codexServerSections) (string, bool)
 		}
 	}
 	env := make(map[string]string)
-	if envKVs, okEnv := sec.getSubtableKeys("env"); okEnv {
+	if envKVs, okEnv := kvsGetSubtableKeys(entries, "env"); okEnv {
 		for _, kv := range envKVs {
 			if len(kv.key) == 1 {
 				if s, okS := kv.val.asStr(); okS {
@@ -280,7 +340,10 @@ func renderCodexMCP(current []byte, servers []MCPEntry, leave map[string]struct{
 			}
 		}
 		if matched != nil {
-			marked := srv.mainIdx >= 0 && codexMCPIsOurs(srv.name, doc.sections[srv.mainIdx])
+			if srv.mainIdx < 0 {
+				continue
+			}
+			marked := codexMCPIsOurs(srv.name, doc.sections[srv.mainIdx])
 			if !codexMCPSame(doc, srv, *matched) || !marked {
 				oldMain := doc.sections[srv.mainIdx]
 				freshMain := newCodexMCPMainSection(*matched)
@@ -314,6 +377,20 @@ func renderCodexMCP(current []byte, servers []MCPEntry, leave map[string]struct{
 		}
 		if srv.envIdx >= 0 {
 			dropIndices[srv.envIdx] = true
+		}
+		for _, secIdx := range srv.mcpSecIndices {
+			sec := doc.sections[secIdx]
+			keptEntries := make([]tomlKV, 0, len(sec.entries))
+			for _, e := range sec.entries {
+				if len(e.key) > 0 && e.key[0] == srv.name {
+					continue
+				}
+				keptEntries = append(keptEntries, e)
+			}
+			if len(keptEntries) != len(sec.entries) {
+				sec.entries = keptEntries
+				sec.dirty = true
+			}
 		}
 	}
 

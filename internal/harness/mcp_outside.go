@@ -439,27 +439,80 @@ func outsideTOMLServers(data []byte, known Known) []FoundServer {
 	}
 	ours := managedCodexMCPKnown(data, known)
 
-	// Collect all servers under [mcp_servers.<name>] and their subtables (env, http_headers, headers, env_http_headers).
+	// Collect all table-like servers under mcp_servers regardless of TOML syntax:
+	// - root inline table `mcp_servers = { <name> = { ... } }`
+	// - root dotted keys `mcp_servers.<name>.*` or `mcp_servers.<name> = { ... }`
+	// - `[mcp_servers]` child keys `<name> = { ... }` or `<name>.*`
+	// - `[mcp_servers.<name>]` and `[mcp_servers.<name>.<sub>]` tables.
 	type rawTOMLSrv struct {
 		name      string
-		mainSec   *tomlSection
+		entries   []tomlKV
 		subtables map[string]*tomlSection
+		isTable   bool
 	}
 	var order []string
 	byName := make(map[string]*rawTOMLSrv)
-	for _, sec := range doc.sections {
-		if sec.isArray || len(sec.path) < 2 || sec.path[0] != codexMCPKey {
-			continue
-		}
-		name := sec.path[1]
+	getOrCreate := func(name string) *rawTOMLSrv {
 		srv, ok := byName[name]
 		if !ok {
 			srv = &rawTOMLSrv{name: name, subtables: make(map[string]*tomlSection)}
 			byName[name] = srv
 			order = append(order, name)
 		}
+		return srv
+	}
+	addChildKV := func(name string, restKey []string, val tomlVal) {
+		if len(restKey) == 0 {
+			if tbl, okTbl := val.asInlineTable(); okTbl {
+				srv := getOrCreate(name)
+				srv.isTable = true
+				srv.entries = append(srv.entries, tbl...)
+			}
+			return
+		}
+		srv := getOrCreate(name)
+		srv.isTable = true
+		srv.entries = append(srv.entries, tomlKV{key: restKey, val: val})
+	}
+
+	// 1. Root inline table `mcp_servers = { ... }`.
+	if rootVal, okRoot := doc.rootGet(codexMCPKey); okRoot {
+		if rootTbl, okTbl := rootVal.asInlineTable(); okTbl {
+			for _, kv := range rootTbl {
+				if len(kv.key) == 0 {
+					continue
+				}
+				addChildKV(kv.key[0], kv.key[1:], kv.val)
+			}
+		}
+	}
+
+	// 2. Root dotted keys `mcp_servers.<name>...`.
+	for _, kv := range doc.rootEntries {
+		if len(kv.key) >= 2 && kv.key[0] == codexMCPKey {
+			addChildKV(kv.key[1], kv.key[2:], kv.val)
+		}
+	}
+
+	// 3 & 4. `[mcp_servers]`, `[mcp_servers.<name>]`, and `[mcp_servers.<name>.<sub>]`.
+	for _, sec := range doc.sections {
+		if sec.isArray || len(sec.path) == 0 || sec.path[0] != codexMCPKey {
+			continue
+		}
+		if len(sec.path) == 1 {
+			for _, kv := range sec.entries {
+				if len(kv.key) == 0 {
+					continue
+				}
+				addChildKV(kv.key[0], kv.key[1:], kv.val)
+			}
+			continue
+		}
+		name := sec.path[1]
+		srv := getOrCreate(name)
+		srv.isTable = true
 		if len(sec.path) == 2 {
-			srv.mainSec = sec
+			srv.entries = append(srv.entries, sec.entries...)
 		} else if len(sec.path) == 3 {
 			srv.subtables[sec.path[2]] = sec
 		}
@@ -467,12 +520,10 @@ func outsideTOMLServers(data []byte, known Known) []FoundServer {
 
 	readMap := func(srv *rawTOMLSrv, key string) map[string]string {
 		out := make(map[string]string)
-		if srv.mainSec != nil {
-			if kvs, ok := srv.mainSec.getSubtableKeys(key); ok {
-				for _, kv := range kvs {
-					if len(kv.key) == 1 {
-						out[kv.key[0]] = kv.val.displayString()
-					}
+		if kvs, ok := kvsGetSubtableKeys(srv.entries, key); ok {
+			for _, kv := range kvs {
+				if len(kv.key) == 1 {
+					out[kv.key[0]] = kv.val.displayString()
 				}
 			}
 		}
@@ -492,14 +543,11 @@ func outsideTOMLServers(data []byte, known Known) []FoundServer {
 			continue
 		}
 		srv, okSrv := byName[name]
-		if !okSrv || srv == nil {
+		if !okSrv || srv == nil || !srv.isTable {
 			continue
 		}
 		getStr := func(k string) (string, bool) {
-			if srv.mainSec == nil {
-				return "", false
-			}
-			v, ok := srv.mainSec.getKey(k)
+			v, ok := kvsGetKey(srv.entries, k)
 			if !ok {
 				return "", false
 			}
@@ -509,24 +557,19 @@ func outsideTOMLServers(data []byte, known Known) []FoundServer {
 			if _, ok := srv.subtables[k]; ok {
 				return true
 			}
-			if srv.mainSec == nil {
-				return false
-			}
-			if _, ok := srv.mainSec.getKey(k); ok {
+			if _, ok := kvsGetKey(srv.entries, k); ok {
 				return true
 			}
-			_, okSub := srv.mainSec.getSubtableKeys(k)
+			_, okSub := kvsGetSubtableKeys(srv.entries, k)
 			return okSub
 		}
 		command, _ := getStr("command")
 		var args []string
-		if srv.mainSec != nil {
-			if av, ok := srv.mainSec.getKey("args"); ok {
-				if arr, okA := av.asArray(); okA {
-					args = make([]string, len(arr))
-					for i, elem := range arr {
-						args[i] = elem.displayString()
-					}
+		if av, ok := kvsGetKey(srv.entries, "args"); ok {
+			if arr, okA := av.asArray(); okA {
+				args = make([]string, len(arr))
+				for i, elem := range arr {
+					args[i] = elem.displayString()
 				}
 			}
 		}

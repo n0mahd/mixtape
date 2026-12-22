@@ -119,3 +119,113 @@ func TestOpenArtifactMirrorReadOnlyPreservesStagingDir(t *testing.T) {
 		t.Fatal("expected error for symlinked .blobs directory")
 	}
 }
+
+func TestArtifactMirrorPreservesOwnerEditsOnDeleteAndEvictWithoutRemovingOwnerFiles(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	root := filepath.Join(tmp, "artifacts")
+	keepRoot := filepath.Join(tmp, "replaced", "2026-01-01", "artifacts")
+
+	rw, err := OpenArtifactMirror(root)
+	if err != nil {
+		t.Fatalf("OpenArtifactMirror: %v", err)
+	}
+	t.Cleanup(func() {
+		if rmErr := safefs.RemoveSealedAll(root); rmErr != nil && !os.IsNotExist(rmErr) {
+			t.Errorf("cleanup mirror: %v", rmErr)
+		}
+	})
+
+	body := []byte("<h1>original</h1>\n")
+	blobID := artifacts.BlobID(sha256.Sum256(body))
+	if putErr := rw.PutBlob(blobID, body); putErr != nil {
+		t.Fatal(putErr)
+	}
+	slug, err := artifacts.NewSiteSlug("notes-site")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, _ := artifacts.NewVersionNo(1)
+	fp, err := artifacts.NewFilePath("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := &artifacts.VersionManifest{
+		Site:    slug,
+		Version: v1,
+		By:      artifacts.OwnerPublisher(),
+		Files: map[artifacts.FilePath]artifacts.FileEntry{
+			fp: {Path: fp, Blob: blobID, Size: uint64(len(body)), MIME: "text/html"},
+		},
+	}
+	if _, appErr := rw.ApplyKeeping([]MirrorWant{{Slug: slug, Live: manifest, KeepLive: true}}, keepRoot); appErr != nil {
+		t.Fatalf("initial ApplyKeeping: %v", appErr)
+	}
+
+	// Owner unseals v1, modifies index.html in place (hard-linked!), adds an extra file
+	// inside v1, AND places a personal file directly in the site directory.
+	siteDir := filepath.Join(root, slug.String())
+	v1Dir := filepath.Join(siteDir, "v1")
+	if chErr := os.Chmod(v1Dir, 0o700); chErr != nil { // #nosec G302 -- test unsealing
+		t.Fatal(chErr)
+	}
+	idxPath := filepath.Join(v1Dir, "index.html")
+	if chErr := os.Chmod(idxPath, 0o600); chErr != nil {
+		t.Fatal(chErr)
+	}
+	if wErr := os.WriteFile(idxPath, []byte("<h1>owner edit</h1>\n"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(v1Dir, "extra.txt"), []byte("owner note\n"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	ownerTopFile := filepath.Join(siteDir, "my-scratch.txt")
+	if wErr := os.WriteFile(ownerTopFile, []byte("keep me in siteDir\n"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+
+	// Delete/evict the site (empty wants list).
+	res, err := rw.ApplyKeeping(nil, keepRoot)
+	if err != nil {
+		t.Fatalf("delete ApplyKeeping: %v", err)
+	}
+	if len(res.KeptEdits) != 2 {
+		t.Fatalf("KeptEdits = %v, want 2 preserved files", res.KeptEdits)
+	}
+	if len(res.RemovedVersions) != 1 || res.RemovedVersions[0] != "notes-site/v1" {
+		t.Fatalf("RemovedVersions = %v, want [notes-site/v1]", res.RemovedVersions)
+	}
+
+	// Both modified/added files MUST exist under keepRoot (outside mirror), NOT inside mirror/notes-site/keep!
+	keptIdx := filepath.Join(keepRoot, "notes-site", "v1", "index.html")
+	gotIdx, err := os.ReadFile(keptIdx) // #nosec G304 -- test path
+	if err != nil || string(gotIdx) != "<h1>owner edit</h1>\n" {
+		t.Fatalf("kept index.html = (%q, %v)", gotIdx, err)
+	}
+	keptExtra := filepath.Join(keepRoot, "notes-site", "v1", "extra.txt")
+	gotExtra, err := os.ReadFile(keptExtra) // #nosec G304 -- test path
+	if err != nil || string(gotExtra) != "owner note\n" {
+		t.Fatalf("kept extra.txt = (%q, %v)", gotExtra, err)
+	}
+	if _, lerr := os.Lstat(filepath.Join(siteDir, "keep")); !os.IsNotExist(lerr) {
+		t.Fatalf("mirror should not have created <siteDir>/keep when keepRoot was supplied: err=%v", lerr)
+	}
+
+	// Mixtape's v1 dir and live symlink MUST be gone, while owner's top-level file MUST survive!
+	if _, lerr := os.Lstat(v1Dir); !os.IsNotExist(lerr) {
+		t.Fatalf("v1 should be removed, err=%v", lerr)
+	}
+	if _, lerr := os.Lstat(filepath.Join(siteDir, "live")); !os.IsNotExist(lerr) {
+		t.Fatalf("live symlink should be removed, err=%v", lerr)
+	}
+	gotScratch, err := os.ReadFile(ownerTopFile) // #nosec G304 -- test path
+	if err != nil || string(gotScratch) != "keep me in siteDir\n" {
+		t.Fatalf("owner file in siteDir was deleted/modified: (%q, %v)", gotScratch, err)
+	}
+
+	// Hard-linked blob modified in place must have been removed from .blobs/ so next sync re-fetches clean bytes.
+	if rw.HasBlob(blobID) {
+		t.Fatal("in-place modified blob should have been evicted from .blobs/")
+	}
+}

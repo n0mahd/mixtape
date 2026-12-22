@@ -249,6 +249,65 @@ func WriteAtomicPath(path string, data []byte, mode fs.FileMode) (err error) {
 	return root.WriteAtomic(base, data, mode)
 }
 
+// WriteAtomicUnder writes data atomically to target anchored inside anchor.
+// Symlinked ancestors above anchor (such as /home -> var/home or ~/Projects ->
+// /mnt/projects when anchor is a repo root) are permitted, while every path
+// component from anchor down to target's parent is strictly verified via
+// CheckNoSymlinksUnder and pinned by (dev, ino) before writing.
+func WriteAtomicUnder(anchor, target string, data []byte, mode fs.FileMode) (err error) {
+	if anchor == "" || target == "" || strings.ContainsRune(anchor, 0) || strings.ContainsRune(target, 0) || strings.HasSuffix(target, "/") {
+		return fmt.Errorf("%w: %s", ErrInvalidPath, target)
+	}
+	if hasParentTraversal(anchor) {
+		return fmt.Errorf("%w: %s contains parent traversal", ErrPathEscapes, anchor)
+	}
+	if hasParentTraversal(target) {
+		return fmt.Errorf("%w: %s contains parent traversal", ErrPathEscapes, target)
+	}
+	parent, base, err := splitRawParentBase(target)
+	if err != nil {
+		return err
+	}
+	exists, err := CheckNoSymlinksUnder(anchor, parent, true)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return &os.PathError{Op: "open", Path: parent, Err: os.ErrNotExist}
+	}
+	linfo, err := os.Lstat(parent)
+	if err != nil {
+		return err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: %s", ErrSymlink, parent)
+	}
+	if !linfo.IsDir() {
+		return fmt.Errorf("%w: %s", ErrNotDir, parent)
+	}
+	rawRoot, err := os.OpenRoot(parent)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := rawRoot.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	openedInfo, err := rawRoot.Lstat(".")
+	if err != nil {
+		return err
+	}
+	same, err := sameDeviceInode(linfo, openedInfo)
+	if err != nil {
+		return err
+	}
+	if !same {
+		return fmt.Errorf("%w: %s", ErrChanged, parent)
+	}
+	return WriteAtomic(rawRoot, base, data, mode)
+}
+
 func syncDirInRootBestEffort(root *os.Root, dir string) {
 	target := "."
 	if dir != "" {

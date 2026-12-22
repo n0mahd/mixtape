@@ -183,7 +183,11 @@ func (p *yamlParser) parseSequence(baseIndent int) (yamlValue, error) {
 			items = append(items, *m)
 			continue
 		}
-		v, err := parseYAMLScalarOrFlow(restTrim, p.depth)
+		if hdr, okHdr := parseYAMLBlockHeader(restTrim); okHdr {
+			items = append(items, p.parseBlockScalar(indent, hdr))
+			continue
+		}
+		v, err := p.parsePlainOrFlow(restTrim, indent)
 		if err != nil {
 			return yamlValue{}, err
 		}
@@ -197,10 +201,70 @@ func (p *yamlParser) parseValueAfterKey(rest string, parentIndent int) (yamlValu
 	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 		return p.parseNested(parentIndent)
 	}
-	if trimmed == "|" || trimmed == "|-" || trimmed == ">" || trimmed == ">-" {
-		return p.parseBlockScalar(parentIndent, trimmed), nil
+	if hdr, ok := parseYAMLBlockHeader(trimmed); ok {
+		return p.parseBlockScalar(parentIndent, hdr), nil
 	}
-	return parseYAMLScalarOrFlow(trimmed, p.depth)
+	return p.parsePlainOrFlow(trimmed, parentIndent)
+}
+
+func (p *yamlParser) parsePlainOrFlow(trimmed string, parentIndent int) (yamlValue, error) {
+	if trimmed == "" {
+		return yamlValue{kind: yamlNull}, nil
+	}
+	switch trimmed[0] {
+	case '[', '{', '"', '\'':
+		return parseYAMLScalarOrFlow(trimmed, p.depth)
+	}
+	combined, continued := p.collectPlainContinuation(trimmed, parentIndent)
+	if !continued {
+		return parseYAMLScalarOrFlow(trimmed, p.depth)
+	}
+	if strings.Contains(combined, ": ") || strings.HasSuffix(combined, ":") {
+		return yamlValue{}, fmt.Errorf("mapping values are not allowed in this context")
+	}
+	return yamlValue{kind: yamlString, str: combined}, nil
+}
+
+func (p *yamlParser) collectPlainContinuation(first string, parentIndent int) (string, bool) {
+	firstVal, hadComment := stripYAMLInlineCommentFlag(first)
+	if hadComment {
+		return firstVal, false
+	}
+	var b strings.Builder
+	b.WriteString(firstVal)
+	continued := false
+	for p.pos < len(p.lines) {
+		look := p.pos
+		blanks := 0
+		for look < len(p.lines) && strings.TrimSpace(p.lines[look]) == "" {
+			blanks++
+			look++
+		}
+		if look >= len(p.lines) {
+			break
+		}
+		nextLine := p.lines[look]
+		nextTrimmed := strings.TrimLeft(nextLine, " ")
+		nextIndent := len(nextLine) - len(nextTrimmed)
+		if strings.HasPrefix(nextTrimmed, "#") || nextIndent <= parentIndent {
+			break
+		}
+		p.pos = look + 1
+		continued = true
+		if blanks == 0 {
+			b.WriteByte(' ')
+		} else {
+			for range blanks {
+				b.WriteByte('\n')
+			}
+		}
+		part, partComment := stripYAMLInlineCommentFlag(nextTrimmed)
+		b.WriteString(part)
+		if partComment {
+			break
+		}
+	}
+	return b.String(), continued
 }
 
 func (p *yamlParser) parseNested(parentIndent int) (yamlValue, error) {
@@ -223,6 +287,10 @@ func (p *yamlParser) parseNested(parentIndent int) (yamlValue, error) {
 	if indent == parentIndent {
 		return yamlValue{kind: yamlNull}, nil
 	}
+	if _, _, isKV := splitYAMLKeyValue(trimmed); !isKV {
+		p.pos++
+		return p.parsePlainOrFlow(trimmed, parentIndent)
+	}
 	m, err := p.parseMapping(indent)
 	if err != nil {
 		return yamlValue{}, err
@@ -230,19 +298,86 @@ func (p *yamlParser) parseNested(parentIndent int) (yamlValue, error) {
 	return *m, nil
 }
 
-func (p *yamlParser) parseBlockScalar(parentIndent int, style string) yamlValue {
+type yamlChomp uint8
+
+const (
+	yamlChompClip yamlChomp = iota
+	yamlChompStrip
+	yamlChompKeep
+)
+
+type yamlBlockHeader struct {
+	folded bool
+	chomp  yamlChomp
+	indent int // 0 = auto-detect, 1..9 = explicit indent relative to parentIndent
+}
+
+func parseYAMLBlockHeader(trimmed string) (yamlBlockHeader, bool) {
+	if trimmed == "" || (trimmed[0] != '|' && trimmed[0] != '>') {
+		return yamlBlockHeader{}, false
+	}
+	hdr := yamlBlockHeader{folded: trimmed[0] == '>'}
+	rest := trimmed[1:]
+	hasChomp := false
+	hasIndent := false
+	i := 0
+	for i < len(rest) {
+		c := rest[i]
+		if (c == '-' || c == '+') && !hasChomp {
+			hasChomp = true
+			if c == '-' {
+				hdr.chomp = yamlChompStrip
+			} else {
+				hdr.chomp = yamlChompKeep
+			}
+			i++
+			continue
+		}
+		if c >= '1' && c <= '9' && !hasIndent {
+			hasIndent = true
+			hdr.indent = int(c - '0')
+			i++
+			continue
+		}
+		break
+	}
+	tail := rest[i:]
+	if tail != "" {
+		if tail[0] != ' ' && tail[0] != '\t' {
+			return yamlBlockHeader{}, false
+		}
+		afterWS := strings.TrimLeft(tail, " \t")
+		if afterWS != "" && !strings.HasPrefix(afterWS, "#") {
+			return yamlBlockHeader{}, false
+		}
+	}
+	return hdr, true
+}
+
+func (p *yamlParser) parseBlockScalar(parentIndent int, hdr yamlBlockHeader) yamlValue {
 	var collected []string
 	blockIndent := -1
+	if hdr.indent > 0 {
+		blockIndent = parentIndent + hdr.indent
+	}
 	for p.pos < len(p.lines) {
 		line := p.lines[p.pos]
 		if strings.TrimSpace(line) == "" {
-			collected = append(collected, "")
+			if blockIndent >= 0 && len(line) > blockIndent {
+				collected = append(collected, line[blockIndent:])
+			} else {
+				collected = append(collected, "")
+			}
 			p.pos++
 			continue
 		}
 		trimmed := strings.TrimLeft(line, " ")
 		indent := len(line) - len(trimmed)
-		if indent <= parentIndent {
+		if blockIndent >= 0 {
+			if indent < blockIndent {
+				break
+			}
+		} else if indent <= parentIndent {
 			break
 		}
 		if blockIndent < 0 {
@@ -255,18 +390,72 @@ func (p *yamlParser) parseBlockScalar(parentIndent int, style string) yamlValue 
 		}
 		p.pos++
 	}
+
+	trailingBlanks := 0
 	for len(collected) > 0 && collected[len(collected)-1] == "" {
 		collected = collected[:len(collected)-1]
+		trailingBlanks++
 	}
-	sep := "\n"
-	if strings.HasPrefix(style, ">") {
-		sep = " "
+
+	if len(collected) == 0 {
+		if hdr.chomp == yamlChompKeep {
+			return yamlValue{kind: yamlString, str: strings.Repeat("\n", trailingBlanks)}
+		}
+		return yamlValue{kind: yamlString, str: ""}
 	}
-	res := strings.Join(collected, sep)
-	if !strings.HasSuffix(style, "-") && res != "" {
+
+	var res string
+	if !hdr.folded {
+		res = strings.Join(collected, "\n")
+	} else {
+		res = foldYAMLBlockLines(collected)
+	}
+
+	switch hdr.chomp {
+	case yamlChompStrip:
+		// No trailing newline.
+	case yamlChompClip:
 		res += "\n"
+	case yamlChompKeep:
+		res += "\n" + strings.Repeat("\n", trailingBlanks)
 	}
 	return yamlValue{kind: yamlString, str: res}
+}
+
+func foldYAMLBlockLines(lines []string) string {
+	var b strings.Builder
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if i == 0 {
+			b.WriteString(line)
+			continue
+		}
+		if line == "" {
+			// Count consecutive blank lines; N blank lines fold into N newlines.
+			blanks := 0
+			for i < len(lines) && lines[i] == "" {
+				blanks++
+				i++
+			}
+			for range blanks {
+				b.WriteByte('\n')
+			}
+			if i < len(lines) {
+				b.WriteString(lines[i])
+			}
+			continue
+		}
+		prev := lines[i-1]
+		prevMoreIndented := len(prev) > 0 && (prev[0] == ' ' || prev[0] == '\t')
+		curMoreIndented := len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
+		if prevMoreIndented || curMoreIndented {
+			b.WriteByte('\n')
+		} else {
+			b.WriteByte(' ')
+		}
+		b.WriteString(line)
+	}
+	return b.String()
 }
 
 func splitYAMLKeyValue(line string) (key, rest string, ok bool) {
@@ -367,12 +556,17 @@ func parseYAMLScalarOrFlow(s string, depth int) (yamlValue, error) {
 }
 
 func stripYAMLInlineComment(s string) string {
+	val, _ := stripYAMLInlineCommentFlag(s)
+	return val
+}
+
+func stripYAMLInlineCommentFlag(s string) (string, bool) {
 	for i := 1; i < len(s); i++ {
 		if s[i] == '#' && (s[i-1] == ' ' || s[i-1] == '\t') {
-			return strings.TrimSpace(s[:i])
+			return strings.TrimSpace(s[:i]), true
 		}
 	}
-	return strings.TrimSpace(s)
+	return strings.TrimSpace(s), false
 }
 
 func unquoteYAMLScalar(s string) (string, error) {

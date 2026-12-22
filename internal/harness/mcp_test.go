@@ -692,3 +692,87 @@ func TestMCPClaudeDesktopAndOutsideUnitSuites(t *testing.T) {
 		t.Fatalf("outside wrapped: %+v", gotWrap)
 	}
 }
+
+func TestCodexTOMLInlineTablesAndDottedKeys(t *testing.T) {
+	// 1. Root inline table `mcp_servers = { ... }` and `skills = { ... }` are non-reopenable in TOML 1.0.
+	if _, err := RenderMCP(HarnessCodex, []byte("mcp_servers = { foo = { command = \"x\" } }\n"), []MCPEntry{mcpTestEntry("bar", "bar-mcp", nil, nil)}, nil); err == nil {
+		t.Fatal("expected shape error when mcp_servers is a root inline table")
+	}
+	if _, err := RenderSwitches(HarnessCodex, ReachHome, []byte("skills = { config = [] }\n"), []SwitchOff{{Name: "a"}}); err == nil {
+		t.Fatal("expected shape error when skills is a root inline table")
+	}
+
+	// 2. `[mcp_servers]` child inline tables & dotted keys and root `mcp_servers.<name>.*` dotted keys
+	//    are recognized as existing hand-made servers by RenderMCP (never duplicated!) and scanned by OutsideServers.
+	fake := "ghp_000000000000000000000000000000000000"
+	mixedTOML := fmt.Sprintf(`mcp_servers.rootdot.command = "root-mcp"
+mcp_servers.rootdot.args = ["--flag"]
+mcp_servers.rootdot.env.API_KEY = "%s"
+
+[mcp_servers]
+inline = { command = "inline-mcp", args = ["-v"] }
+dotted.command = "dotted-mcp"
+dotted.env.MODE = "fast"
+`, fake)
+
+	// RenderMCP must report rootdot, inline, and dotted as HandMade without appending duplicate tables.
+	renderOut, err := RenderMCP(HarnessCodex, []byte(mixedTOML), []MCPEntry{
+		mcpTestEntry("rootdot", "other", nil, nil),
+		mcpTestEntry("inline", "other", nil, nil),
+		mcpTestEntry("dotted", "other", nil, nil),
+		mcpTestEntry("fresh", "fresh-mcp", nil, nil),
+	}, nil)
+	if err != nil {
+		t.Fatalf("RenderMCP mixed TOML: %v", err)
+	}
+	if !slices.Equal(renderOut.HandMade, []string{"rootdot", "inline", "dotted"}) {
+		t.Fatalf("HandMade = %v, want [rootdot inline dotted]", renderOut.HandMade)
+	}
+	written := string(requireWrite(t, renderOut.Change))
+	if !strings.Contains(written, "[mcp_servers.fresh] # mixtape:fresh\n") {
+		t.Fatalf("fresh server missing:\n%s", written)
+	}
+	for _, dup := range []string{"[mcp_servers.rootdot]", "[mcp_servers.inline]", "[mcp_servers.dotted]"} {
+		if strings.Contains(written, dup) {
+			t.Fatalf("duplicate table %s written:\n%s", dup, written)
+		}
+	}
+
+	// OutsideServers must discover all 3 and redact rootdot's secret.
+	gotOut := OutsideServers(HarnessCodex, ".codex/config.toml", []byte(mixedTOML))
+	var names []string
+	byName := make(map[string]FoundServer)
+	for _, s := range gotOut {
+		names = append(names, s.Name)
+		byName[s.Name] = s
+	}
+	if !slices.Equal(names, []string{"rootdot", "inline", "dotted"}) {
+		t.Fatalf("OutsideServers mixed TOML names = %v, want [rootdot inline dotted]", names)
+	}
+	if !byName["rootdot"].KeyHeld || strings.Contains(fmt.Sprintf("%+v", gotOut), fake) {
+		t.Fatalf("rootdot secret handling failed: %+v", byName["rootdot"])
+	}
+	if byName["inline"].Command != "inline-mcp" || !slices.Equal(byName["inline"].Args, []string{"-v"}) {
+		t.Fatalf("inline server mismatch: %+v", byName["inline"])
+	}
+	if byName["dotted"].Command != "dotted-mcp" || byName["dotted"].Env["MODE"] != "fast" {
+		t.Fatalf("dotted server mismatch: %+v", byName["dotted"])
+	}
+
+	// Root inline table `mcp_servers = { ... }` is still readable by OutsideServers (read-only as_table_like).
+	rootInline := `mcp_servers = { alpha = { command = "alpha-mcp", args = ["--stdio"] } }` + "\n"
+	gotRootInline := OutsideServers(HarnessGrok, ".grok/config.toml", []byte(rootInline))
+	if len(gotRootInline) != 1 || gotRootInline[0].Name != "alpha" || gotRootInline[0].Command != "alpha-mcp" {
+		t.Fatalf("OutsideServers root inline table = %+v", gotRootInline)
+	}
+
+	// Known fingerprint matches an inline server under [mcp_servers] and removes it when dropped from wanted.
+	inlineKnownEntry := mcpTestEntry("inline", "inline-mcp", []string{"-v"}, nil)
+	known := knownOfMCP([]MCPEntry{inlineKnownEntry})
+	if gotManaged := ManagedServersKnown(HarnessCodex, []byte(mixedTOML), known); !slices.Equal(gotManaged, []string{"inline"}) {
+		t.Fatalf("ManagedServersKnown inline = %v, want [inline]", gotManaged)
+	}
+	if gotAfterKnown := OutsideServersKnown(HarnessCodex, ".codex/config.toml", []byte(mixedTOML), known); len(gotAfterKnown) != 2 {
+		t.Fatalf("OutsideServersKnown should skip known inline server, got %+v", gotAfterKnown)
+	}
+}

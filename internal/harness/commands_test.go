@@ -206,3 +206,42 @@ func TestCommandsUnitHelpers(t *testing.T) {
 		t.Fatalf("expected error for broken flow seq")
 	}
 }
+
+func TestYAMLFrontmatterExtendedBlockScalarsAndMultilinePlain(t *testing.T) {
+	frontmatter := `name: multi
+description: A long plain scalar
+  spanning multiple indented lines
+  in frontmatter
+literal_keep: |+ # trailing comment
+  one
+  two
+
+folded_keep: >+ # folded comment
+  hello
+  world
+
+explicit_indent: |2
+    two-space-indented
+  base-line
+`
+	def, err := ParseDefinition("---\n" + frontmatter + "---\nbody text\n")
+	if err != nil {
+		t.Fatalf("ParseDefinition failed: %v", err)
+	}
+	if desc, ok := def.Description(); !ok || desc != "A long plain scalar spanning multiple indented lines in frontmatter" {
+		t.Fatalf("Description = (%q, %v)", desc, ok)
+	}
+	m, err := parseYAMLMapping(frontmatter)
+	if err != nil {
+		t.Fatalf("parseYAMLMapping failed: %v", err)
+	}
+	if got := m.vals["literal_keep"].str; got != "one\ntwo\n\n" {
+		t.Fatalf("literal_keep = %q, want %q", got, "one\ntwo\n\n")
+	}
+	if got := m.vals["folded_keep"].str; got != "hello world\n\n" {
+		t.Fatalf("folded_keep = %q, want %q", got, "hello world\n\n")
+	}
+	if got := m.vals["explicit_indent"].str; got != "  two-space-indented\nbase-line\n" {
+		t.Fatalf("explicit_indent = %q, want %q", got, "  two-space-indented\nbase-line\n")
+	}
+}
