@@ -1410,21 +1410,6 @@ func (r *adminRunner) runAgents(ctx context.Context, a parsedAdminArgs, verb str
 	}
 }
 
-func isAgentsHelpRequest(args []string) bool {
-	if len(args) == 0 {
-		return false
-	}
-	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		return true
-	}
-	for _, arg := range args[1:] {
-		if arg == "-h" || arg == "--help" {
-			return true
-		}
-	}
-	return false
-}
-
 func printAgentsHelp(w io.Writer, args []string) {
 	verb := ""
 	if len(args) > 0 && args[0] != "-h" && args[0] != "--help" && args[0] != "help" {

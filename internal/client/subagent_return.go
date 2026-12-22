@@ -184,6 +184,11 @@ func QueueNewSubagents(paths Paths, cfg Config, state State, now uint64) Subagen
 	return out
 }
 
+const subagentProposeUsage = `usage:
+  mxtp subagents propose [--json]
+  mxtp subagents propose <key|name> [--dry-run] [--json]
+  mxtp subagents propose --all [--dry-run] [--json]`
+
 // RunSubagentsProposeCLI runs `mxtp subagents propose [name|key|--all] [--dry-run] [--json]`
 // against the paired hub using client.toml.
 func RunSubagentsProposeCLI(ctx context.Context, paths Paths, args []string, stdout, stderr io.Writer) error {
@@ -198,7 +203,7 @@ func RunSubagentsProposeCLI(ctx context.Context, paths Paths, args []string, std
 		case "--json":
 			jsonFlag = true
 		case "-h", "--help":
-			writeLine(stdout, "usage:\n  mxtp subagents propose [--json]\n  mxtp subagents propose <key|name> [--dry-run] [--json]\n  mxtp subagents propose --all [--dry-run] [--json]")
+			writeLine(stdout, subagentProposeUsage)
 			return nil
 		default:
 			if strings.HasPrefix(arg, "-") {

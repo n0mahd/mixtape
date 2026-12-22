@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/n0mahd/mixtape/internal/webauth"
 )
@@ -1102,6 +1103,7 @@ func (s *State) HandleOAuthRevokeApp(w http.ResponseWriter, r *http.Request) {
 // HandleRemoteMCP serves `/mcp` authenticated via OAuth 2.1 Bearer access tokens
 // (or returns RFC 9728 `401 WWW-Authenticate` when missing/invalid).
 func (s *State) HandleRemoteMCP(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	webauth.MarkNoCompress(w)
 	if s.Writer == nil || s.Gateway == nil {
 		writePlain(w, http.StatusNotFound, "Not in the mixtape.\n")
@@ -1118,7 +1120,7 @@ func (s *State) HandleRemoteMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	grant, authed := s.Writer.OAuth.AuthenticateAccessToken(tok)
 	if !authed {
-		noteMCPAudit(s.Gateway, "oauth:unknown", "", "unknown or expired oauth token")
+		noteMCPAuditTimed(s.Gateway, "oauth:unknown", "", "unknown or expired oauth token", time.Since(started), http.StatusUnauthorized)
 		w.Header().Set("WWW-Authenticate", wwwAuth)
 		writePlain(w, http.StatusUnauthorized, "That OAuth access token is unknown, expired, or revoked.\n")
 		return

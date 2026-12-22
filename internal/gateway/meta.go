@@ -22,6 +22,7 @@ const (
 
 // HandleMeta handles one Streamable HTTP request to `/gateway/all`.
 func (g *Gateway) HandleMeta(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	token, ok := BearerToken(r.Header)
 	if !ok {
 		writePlain(w, http.StatusUnauthorized, "Send this machine's Mixtape gateway token as a Bearer token.\n")
@@ -29,7 +30,7 @@ func (g *Gateway) HandleMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	who, authed := g.Tokens.Authenticate(token)
 	if !authed {
-		g.noteFull(NewCallRef(), "unknown", MetaServer, "", VerdictDenied, "unknown or revoked token", nil, uint16Ptr(http.StatusUnauthorized))
+		g.noteFull(NewCallRef(), "unknown", MetaServer, "", VerdictDenied, "unknown or revoked token", durationMsPtr(time.Since(started)), uint16Ptr(http.StatusUnauthorized))
 		writePlain(w, http.StatusUnauthorized, "That gateway token is unknown or was revoked.\n")
 		return
 	}
@@ -102,6 +103,8 @@ func (g *Gateway) dispatchMeta(ctx context.Context, hubOrigin, machine string, m
 				"instructions": "Unified Mixtape MCP gateway. Call `search` to discover tools across your hub's servers, `describe` to inspect schemas, `call` to run one or more `<server>.<tool>` paths, and `resume` after owner approval.",
 			},
 		}
+	case "server/discover":
+		return RPCError(msg.ID, ErrCodeMethodNotFound, "Use initialize.")
 	case "ping":
 		return map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}}
 	case "tools/list":

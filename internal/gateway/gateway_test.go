@@ -955,6 +955,50 @@ func TestGatewayHTTPHandlerRoutesBothAllAndNamedServer(t *testing.T) {
 		t.Fatalf("expected 200 on /gateway/all, got %d", respAll.StatusCode)
 	}
 
+	// /gateway/all server/discover returns -32601 without logging Denied spam.
+	beforeDiscover := len(gw.Log.Recent(100))
+	reqDisc, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/gateway/all", strings.NewReader(`{"jsonrpc":"2.0","id":"d1","method":"server/discover"}`))
+	if err != nil {
+		t.Fatalf("NewRequest /gateway/all server/discover: %v", err)
+	}
+	reqDisc.Header.Set("Authorization", "Bearer "+tok)
+	reqDisc.Header.Set("Content-Type", "application/json")
+	respDisc, err := client.Do(reqDisc)
+	if err != nil {
+		t.Fatalf("POST /gateway/all server/discover: %v", err)
+	}
+	discBytes, rErr := io.ReadAll(respDisc.Body)
+	ignoreErr(respDisc.Body.Close())
+	if rErr != nil {
+		t.Fatalf("ReadAll discover: %v", rErr)
+	}
+	if respDisc.StatusCode != http.StatusOK || !strings.Contains(string(discBytes), "-32601") {
+		t.Fatalf("expected -32601 on /gateway/all server/discover, got (%d): %s", respDisc.StatusCode, string(discBytes))
+	}
+	if afterDiscover := len(gw.Log.Recent(100)); afterDiscover != beforeDiscover {
+		t.Fatalf("/gateway/all server/discover must not create activity log entries: before=%d after=%d", beforeDiscover, afterDiscover)
+	}
+
+	// Denied request on /gateway/unknown-server must record non-nil DurationMs.
+	reqDen, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/gateway/unknown-server", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
+	if err != nil {
+		t.Fatalf("NewRequest unknown-server: %v", err)
+	}
+	reqDen.Header.Set("Authorization", "Bearer "+tok)
+	reqDen.Header.Set("Content-Type", "application/json")
+	respDen, err := client.Do(reqDen)
+	if err != nil {
+		t.Fatalf("POST unknown-server: %v", err)
+	}
+	ignoreErr(respDen.Body.Close())
+	if respDen.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown-server, got %d", respDen.StatusCode)
+	}
+	entries := gw.Log.Recent(5)
+	if len(entries) == 0 || entries[0].Server != "unknown-server" || entries[0].DurationMs == nil {
+		t.Fatalf("expected denied unknown-server entry with non-nil DurationMs, got %+v", entries)
+	}
+
 	// /gateway/linear tools/list
 	reqSrv, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/gateway/linear", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
 	if err != nil {
