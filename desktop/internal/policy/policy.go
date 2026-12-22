@@ -422,6 +422,18 @@ func IsLocalFirstPath(path string) bool {
 			return true
 		}
 		return false
+	case "routines":
+		if n == 1 {
+			return true
+		}
+		if n == 2 {
+			switch asciiLower(parts[1]) {
+			case "settings", "new", "edit", "delete", "remove", "sync", "import":
+				return false
+			}
+			return true
+		}
+		return false
 	case "artifacts":
 		if n == 1 {
 			return true

@@ -20,6 +20,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/dream"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
 	"github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/harness"
 	"github.com/n0mahd/mixtape/internal/safefs"
@@ -30,22 +31,23 @@ import (
 // Snapshot holds one consistent, read-only local view of synced Mixtape sources,
 // discovered project checkouts, harness state, and local outside items.
 type Snapshot struct {
-	Fingerprint  uint64
-	Config       LocalReaderConfig
-	State        LocalState
-	LastUpdate   LocalLastUpdate
-	Overrides    catalog.Overrides
-	Catalog      catalog.StoreCatalog
-	Harnesses    []catalog.HarnessView
-	Projects     []catalog.ProjectView
-	Outside      store.Outside
-	Subagents    []store.StoredSubagent
-	SubagentsOn  bool
-	ArtifactsOn  bool
-	CookiesOn    bool
-	BoardOn      bool
-	Dream        *webviews.DreamView
-	KnowledgeDir string
+	Fingerprint      uint64
+	Config           LocalReaderConfig
+	State            LocalState
+	LastUpdate       LocalLastUpdate
+	Overrides        catalog.Overrides
+	Catalog          catalog.StoreCatalog
+	Harnesses        []catalog.HarnessView
+	Projects         []catalog.ProjectView
+	Outside          store.Outside
+	Subagents        []store.StoredSubagent
+	SubagentsOn      bool
+	ArtifactsOn      bool
+	CookiesOn        bool
+	BoardOn          bool
+	RoutinesT3Backup bool
+	Dream            *webviews.DreamView
+	KnowledgeDir     string
 }
 
 type snapshotCache struct {
@@ -186,6 +188,7 @@ func computeLocalFingerprintWithRoots(paths localPaths, projectRoots []string) u
 	hashLstat(h, paths.Knowledge)
 	hashGitRepoHead(h, paths.Knowledge)
 	hashShallowDir(h, filepath.Join(paths.Knowledge, coreagents.WorkspacesDir), 2)
+	hashShallowDir(h, filepath.Join(paths.Knowledge, coreroutines.RoutinesDir), 2)
 	hashShallowDir(h, filepath.Join(paths.Knowledge, "skills"), 1)
 	hashShallowDir(h, filepath.Join(paths.Knowledge, "memory"), 2)
 	hashShallowDir(h, filepath.Join(paths.Knowledge, "hooks"), 1)
@@ -480,6 +483,7 @@ func loadLocalSnapshot(paths localPaths, readCache *store.ReadCache, fp uint64) 
 		snap.CookiesOn = settings.cookies
 		snap.BoardOn = settings.board || cfg.BoardRemoteActions
 		snap.ArtifactsOn = readKnowledgeArtifactsEnabled(knowledgeDir)
+		snap.RoutinesT3Backup = readKnowledgeRoutinesT3Backup(knowledgeDir)
 		snap.Dream = readKnowledgeDreamView(knowledgeDir)
 	} else {
 		snap.BoardOn = cfg.BoardRemoteActions
@@ -580,6 +584,36 @@ func readKnowledgeArtifactsEnabled(knowledgeDir string) bool {
 			continue
 		}
 		if strings.Trim(strings.TrimSpace(k), `"'`) == "enabled" {
+			return parseTOMLBool(strings.TrimSpace(v), false)
+		}
+	}
+	return false
+}
+
+func readKnowledgeRoutinesT3Backup(knowledgeDir string) bool {
+	raw, err := safefs.ReadBoundedRegular(filepath.Join(knowledgeDir, "mixtape", "routines.toml"), 64*1024)
+	if err != nil {
+		return false
+	}
+	section := ""
+	for _, rawLine := range strings.Split(string(raw), "\n") {
+		line := strings.TrimSpace(stripTOMLComment(rawLine))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") && !strings.HasPrefix(line, "[[") {
+			sec := strings.TrimSpace(line[1 : len(line)-1])
+			section = strings.Trim(sec, `"'`)
+			continue
+		}
+		if section != "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		if strings.Trim(strings.TrimSpace(k), `"'`) == "t3_backup" {
 			return parseTOMLBool(strings.TrimSpace(v), false)
 		}
 	}

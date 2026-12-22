@@ -760,6 +760,12 @@ func (s *State) HandleAdminRoutineDelete(w http.ResponseWriter, r *http.Request)
 	s.writeSavedResponse(r.Context(), w, outcome, []string{rtRelDir})
 }
 
+// PruneRoutineFromStates removes slug from every persisted RoutineStates entry
+// under its source lock (re-loading fresh when lockedKey differs).
+func (s *State) PruneRoutineFromStates(slug, lockedKey kernel.Slug) {
+	s.pruneRoutineFromStates(slug, lockedKey)
+}
+
 func (s *State) pruneRoutineFromStates(slug, lockedKey kernel.Slug) {
 	if s == nil || s.RoutineStates == nil {
 		return

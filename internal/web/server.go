@@ -491,6 +491,20 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to disconnect an agent workspace.")
 	})
 
+	// Routines & Scheduled Tasks (Phase 1D — Read-only backup & visibility)
+	mux.HandleFunc("GET /routines", s.handleRoutinesPage)
+	mux.HandleFunc("POST /routines/settings", s.handleRoutinesSettings)
+	mux.HandleFunc("GET /routines/settings", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to update routine backup settings.")
+	})
+	mux.HandleFunc("GET /routines/{slug}", s.handleRoutineDetail)
+	mux.HandleFunc("POST /routines/{slug}/remove", s.handleRoutineRemove)
+	mux.HandleFunc("GET /routines/{slug}/remove", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to remove a routine backup.")
+	})
+
 	mux.HandleFunc("GET /settings", s.handleSettingsPage)
 	mux.HandleFunc("POST /settings", s.handleSettingsSave)
 	mux.HandleFunc("POST /settings/dream", s.handleSaveDreamSettings)
@@ -1178,6 +1192,13 @@ func (s *Server) buildNav(section, scope string) []webviews.NavItem {
 		Label:  "Agents",
 		Href:   "/agents",
 		Active: section == "/agents",
+	})
+	items = append(items, webviews.NavItem{
+		Stripe: "",
+		Icon:   webviews.SectionIcon("Routines"),
+		Label:  "Routines",
+		Href:   "/routines",
+		Active: section == "/routines",
 	})
 	if s.state != nil && s.state.ArtifactsActive() != nil {
 		items = append(items, webviews.NavItem{

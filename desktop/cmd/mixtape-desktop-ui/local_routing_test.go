@@ -452,6 +452,8 @@ func TestValidateNavigationPathLocalDetailRoutes(t *testing.T) {
 		"/skills/private/name/files/SKILL.md",
 		"/agents",
 		"/agents/openbot-ops?file=SOUL.md",
+		"/routines",
+		"/routines/devbox-nightly-digest-a1b2c3",
 		"/artifacts/my-report/v/2?tab=files",
 	}
 	for _, p := range validDetailRoutes {
@@ -471,6 +473,8 @@ func TestValidateNavigationPathLocalDetailRoutes(t *testing.T) {
 		"/hooks/global/my-hook",
 		"/skills/private/name/drawer",
 		"/agents/connect",
+		"/routines/settings",
+		"/routines/devbox-nightly-digest-a1b2c3/remove",
 		"/artifacts/my-report/v/0",
 		"/instructions/./AGENTS.md",
 		"/memory/../secret.md",

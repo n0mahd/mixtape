@@ -517,6 +517,14 @@
         }
         return false;
       }
+      if (section === "routines") {
+        if (n === 1) return true;
+        if (n === 2) {
+          var rt1 = asciiLower(parts[1]);
+          return rt1 !== "settings" && rt1 !== "new" && rt1 !== "edit" && rt1 !== "delete" && rt1 !== "remove" && rt1 !== "sync" && rt1 !== "import";
+        }
+        return false;
+      }
       if (section === "artifacts") {
         if (n === 1) return true;
         var a1 = asciiLower(parts[1]);

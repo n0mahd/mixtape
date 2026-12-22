@@ -475,6 +475,11 @@ func (s *Server) buildLocalHandler() http.Handler {
 	mux.HandleFunc("GET /agents/{slug}", s.handleAgentDetail)
 	mux.HandleFunc("HEAD /agents/{slug}", s.handleAgentDetail)
 
+	mux.HandleFunc("GET /routines", s.handleRoutines)
+	mux.HandleFunc("HEAD /routines", s.handleRoutines)
+	mux.HandleFunc("GET /routines/{slug}", s.handleRoutineDetail)
+	mux.HandleFunc("HEAD /routines/{slug}", s.handleRoutineDetail)
+
 	mux.HandleFunc("GET /artifacts", s.handleArtifacts)
 	mux.HandleFunc("HEAD /artifacts", s.handleArtifacts)
 	mux.HandleFunc("GET /artifacts/{slug}", s.handleArtifactDetail)
@@ -537,27 +542,28 @@ func (s *Server) buildLocalInput(snap *Snapshot, includeMirror bool) webviews.Lo
 
 	gen := s.events.Current()
 	in := webviews.LocalInput{
-		Base:           s.localBase,
-		HubOrigin:      snap.Config.HubOrigin(),
-		HubName:        snap.Config.HubDisplayName(),
-		MachineName:    snap.Config.Machine,
-		HomeDir:        s.home,
-		KnowledgeDir:   snap.KnowledgeDir,
-		LocalOnline:    online,
-		StatusTitle:    statusTitle,
-		UIGen:          &gen,
-		Catalog:        &snap.Catalog,
-		Harnesses:      snap.Harnesses,
-		Outside:        &snap.Outside,
-		Overrides:      &snap.Overrides,
-		ArtifactOrigin: s.artifactOrigin,
-		Subagents:      snap.Subagents,
-		SubagentsOn:    snap.SubagentsOn,
-		ArtifactsOn:    snap.ArtifactsOn,
-		CookiesOn:      snap.CookiesOn,
-		BoardOn:        snap.BoardOn,
-		Projects:       snap.Projects,
-		Dream:          snap.Dream,
+		Base:             s.localBase,
+		HubOrigin:        snap.Config.HubOrigin(),
+		HubName:          snap.Config.HubDisplayName(),
+		MachineName:      snap.Config.Machine,
+		HomeDir:          s.home,
+		KnowledgeDir:     snap.KnowledgeDir,
+		LocalOnline:      online,
+		StatusTitle:      statusTitle,
+		UIGen:            &gen,
+		Catalog:          &snap.Catalog,
+		Harnesses:        snap.Harnesses,
+		Outside:          &snap.Outside,
+		Overrides:        &snap.Overrides,
+		ArtifactOrigin:   s.artifactOrigin,
+		Subagents:        snap.Subagents,
+		SubagentsOn:      snap.SubagentsOn,
+		ArtifactsOn:      snap.ArtifactsOn,
+		CookiesOn:        snap.CookiesOn,
+		BoardOn:          snap.BoardOn,
+		RoutinesT3Backup: snap.RoutinesT3Backup,
+		Projects:         snap.Projects,
+		Dream:            snap.Dream,
 	}
 	if includeMirror {
 		in.ArtifactMirror = s.cache.ArtifactMirror()
@@ -758,6 +764,29 @@ func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.renderHTML(w, r, http.StatusOK, "agent_detail.html", view)
+}
+
+func (s *Server) handleRoutines(w http.ResponseWriter, r *http.Request) {
+	snap := s.cache.Get()
+	in := s.buildLocalInput(snap, false)
+	q := r.URL.Query()
+	s.renderHTML(w, r, http.StatusOK, "routines.html", webviews.BuildLocalRoutinesList(in, q.Get("scope"), q.Get("source")))
+}
+
+func (s *Server) handleRoutineDetail(w http.ResponseWriter, r *http.Request) {
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		s.renderNotFound(w, r)
+		return
+	}
+	snap := s.cache.Get()
+	in := s.buildLocalInput(snap, false)
+	view, found := webviews.BuildLocalRoutineDetail(in, slug)
+	if !found {
+		s.renderNotFound(w, r)
+		return
+	}
+	s.renderHTML(w, r, http.StatusOK, "routine_detail.html", view)
 }
 
 func (s *Server) handleArtifacts(w http.ResponseWriter, r *http.Request) {

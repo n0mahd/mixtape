@@ -315,7 +315,7 @@ func TestIconsAndSpriteParity(t *testing.T) {
 		t.Errorf("AllAgentsMarkSVG() = %q missing #agent-all", all)
 	}
 
-	sections := []string{"Board", "Skills", "Subagents", "Instructions", "Memory", "Hooks", "Cookies", "Artifacts", "Machines", "Agents", "MCP"}
+	sections := []string{"Board", "Skills", "Subagents", "Instructions", "Memory", "Hooks", "Cookies", "Artifacts", "Machines", "Agents", "Routines", "MCP"}
 	for _, label := range sections {
 		svg := string(SectionIcon(label))
 		if !strings.HasPrefix(svg, `<svg class="nav-icon"`) || !strings.HasSuffix(svg, "</svg>") {
@@ -325,6 +325,9 @@ func TestIconsAndSpriteParity(t *testing.T) {
 	if SectionIcon("Agents") == SectionIcon("Subagents") {
 		t.Errorf("SectionIcon(\"Agents\") must be distinct from SectionIcon(\"Subagents\")")
 	}
+	if SectionIcon("Routines") == SectionIcon("Agents") || SectionIcon("Routines") == SectionIcon("Subagents") {
+		t.Errorf("SectionIcon(\"Routines\") must be distinct from Agents and Subagents")
+	}
 
 	for name, svg := range map[string]string{
 		"BadgeOK":             string(BadgeOK),
@@ -332,6 +335,7 @@ func TestIconsAndSpriteParity(t *testing.T) {
 		"BadgeAbsent":         string(BadgeAbsent),
 		"IconAllAgents":       string(IconAllAgents),
 		"IconPersistentAgent": string(IconPersistentAgent),
+		"IconRoutines":        string(IconRoutines),
 		"IconStOK":            string(IconStOK),
 		"IconStSkipped":       string(IconStSkipped),
 		"IconStWarn":          string(IconStWarn),

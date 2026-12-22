@@ -19,6 +19,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
 )
@@ -28,28 +29,29 @@ const localMaxSkillFileBytes int64 = 1024 * 1024
 // LocalInput supplies the local read-only snapshot inputs projected by the
 // LocalMode view builders.
 type LocalInput struct {
-	Base           string
-	HubOrigin      string
-	HubName        string
-	MachineName    string
-	HomeDir        string
-	KnowledgeDir   string
-	LocalOnline    bool
-	StatusTitle    string
-	UIGen          *uint64
-	Catalog        *catalog.StoreCatalog
-	Harnesses      []catalog.HarnessView
-	Outside        *store.Outside
-	Overrides      *catalog.Overrides
-	ArtifactMirror *store.ArtifactMirror
-	ArtifactOrigin string
-	Subagents      []store.StoredSubagent
-	SubagentsOn    bool
-	ArtifactsOn    bool
-	CookiesOn      bool
-	BoardOn        bool
-	Projects       []catalog.ProjectView
-	Dream          *DreamView
+	Base             string
+	HubOrigin        string
+	HubName          string
+	MachineName      string
+	HomeDir          string
+	KnowledgeDir     string
+	LocalOnline      bool
+	StatusTitle      string
+	UIGen            *uint64
+	Catalog          *catalog.StoreCatalog
+	Harnesses        []catalog.HarnessView
+	Outside          *store.Outside
+	Overrides        *catalog.Overrides
+	ArtifactMirror   *store.ArtifactMirror
+	ArtifactOrigin   string
+	Subagents        []store.StoredSubagent
+	SubagentsOn      bool
+	ArtifactsOn      bool
+	CookiesOn        bool
+	BoardOn          bool
+	RoutinesT3Backup bool
+	Projects         []catalog.ProjectView
+	Dream            *DreamView
 }
 
 // SkillsQuery holds filter parameters for BuildSkillsView.
@@ -304,6 +306,13 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 		Href:   "/agents",
 		Active: section == "/agents",
 		Sep:    !hasHub,
+	})
+	items = append(items, NavItem{
+		Stripe: "",
+		Icon:   SectionIcon("Routines"),
+		Label:  "Routines",
+		Href:   "/routines",
+		Active: section == "/routines",
 	})
 	if in.ArtifactsOn || in.ArtifactMirror != nil {
 		items = append(items, NavItem{
@@ -2510,5 +2519,138 @@ func BuildAgentDetailView(in LocalInput, slug kernel.Slug, fileParam string) (Ag
 			MemoryHref:       "/memory?scope=" + url.QueryEscape("agent:"+string(slug)),
 			Icon:             IconPersistentAgent,
 		},
+	}, true
+}
+
+// ---------------------------------------------------------------- Routines (Phase 1D)
+
+// ReadRoutineFilesSafe reads PROMPT.md and optional non-executable (0644) gate.sh
+// from <knowledgeDir>/routines/<slug>/ using safefs.OpenRootNoSymlinkAncestors
+// with strict symlink and executable-bit refusal.
+func ReadRoutineFilesSafe(knowledgeDir string, slug kernel.Slug) (promptText, gateText string, hasGate bool, err error) {
+	rtDir := filepath.Join(knowledgeDir, coreroutines.RoutinesDir, string(slug))
+	rtRoot, err := safefs.OpenRootNoSymlinkAncestors(rtDir)
+	if err != nil {
+		return "", "", false, err
+	}
+	defer func() {
+		if closeErr := rtRoot.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+
+	promptData, err := rtRoot.ReadFileCapped(coreroutines.PromptFile, int64(coreroutines.MaxPromptBytes))
+	if err != nil {
+		return "", "", false, err
+	}
+	if !utf8.Valid(promptData) || strings.ContainsRune(string(promptData), 0) {
+		return "", "", false, fmt.Errorf("file %q is not valid UTF-8", coreroutines.PromptFile)
+	}
+	promptText = string(promptData)
+
+	gInfo, gErr := rtRoot.Lstat(coreroutines.GateScriptFile)
+	if gErr != nil {
+		if os.IsNotExist(gErr) {
+			return promptText, "", false, nil
+		}
+		return "", "", false, gErr
+	}
+	if gInfo.Mode()&os.ModeSymlink != 0 {
+		return "", "", false, fmt.Errorf("%w: %s", safefs.ErrSymlink, coreroutines.GateScriptFile)
+	}
+	if !gInfo.Mode().IsRegular() {
+		return "", "", false, fmt.Errorf("%w: %s", safefs.ErrNotRegular, coreroutines.GateScriptFile)
+	}
+	if gInfo.Mode().Perm()&0o111 != 0 {
+		return "", "", false, fmt.Errorf("refused executable gate.sh backup (must be 0644)")
+	}
+	gateData, err := rtRoot.ReadFileCapped(coreroutines.GateScriptFile, int64(coreroutines.MaxGateScriptBytes))
+	if err != nil {
+		return "", "", false, err
+	}
+	if !utf8.Valid(gateData) || strings.ContainsRune(string(gateData), 0) {
+		return "", "", false, fmt.Errorf("file %q is not valid UTF-8", coreroutines.GateScriptFile)
+	}
+	return promptText, string(gateData), true, nil
+}
+
+// BuildLocalRoutinesList projects local read-only routines (Global/Machine + Agent)
+// into RoutinesPage for Mixtape Desktop's offline localui.
+func BuildLocalRoutinesList(in LocalInput, scope, source string) RoutinesPage {
+	cat := localCatalog(in)
+	page := BuildLocalPage(in, "/routines", "Routines", "global", false)
+	if page.HubOrigin != "" {
+		livePath := "/routines"
+		q := url.Values{}
+		if strings.TrimSpace(scope) != "" {
+			q.Set("scope", strings.TrimSpace(scope))
+		}
+		if strings.TrimSpace(source) != "" {
+			q.Set("source", strings.TrimSpace(source))
+		}
+		q.Set("live", "1")
+		page.LiveHref = HubURL(page.HubOrigin, livePath+"?"+q.Encode())
+	}
+
+	v := BuildRoutinesListView(
+		cat.Routines,
+		cat.Workspaces,
+		nil,
+		nil,
+		in.RoutinesT3Backup,
+		scope,
+		source,
+		nil,
+	)
+	page.Totals = Plural(v.TotalCount, "routine", "routines")
+	return RoutinesPage{
+		Page: page,
+		V:    v,
+	}
+}
+
+// BuildLocalRoutineDetail projects one backed-up routine into RoutineDetailPage
+// for Mixtape Desktop's offline localui.
+func BuildLocalRoutineDetail(in LocalInput, slug kernel.Slug) (RoutineDetailPage, bool) {
+	cat := localCatalog(in)
+	rv, ok := FindRoutineBySlug(cat.Routines, slug)
+	if !ok {
+		return RoutineDetailPage{}, false
+	}
+
+	promptText := ""
+	if rv.Prompt != nil {
+		promptText = string(rv.Prompt.Body.Raw())
+	}
+	gateText := ""
+	hasGate := rv.GateScript != nil
+	if rv.GateScript != nil {
+		gateText = string(rv.GateScript.Body.Raw())
+	}
+	if in.KnowledgeDir != "" {
+		diskPrompt, diskGate, diskHasGate, rErr := ReadRoutineFilesSafe(in.KnowledgeDir, slug)
+		if rErr != nil {
+			return RoutineDetailPage{}, false
+		}
+		promptText = diskPrompt
+		gateText = diskGate
+		hasGate = diskHasGate
+	}
+
+	page := BuildLocalPage(in, "/routines", rv.Config.EffectiveTitle(), "global", false)
+	page.IsDetail = true
+	page.BackHref = "/routines"
+	page.Totals = FormatRoutineSchedule(rv.Config.Schedule)
+	if page.HubOrigin != "" {
+		page.LiveHref = HubURL(page.HubOrigin, "/routines/"+url.PathEscape(string(slug))+"?live=1")
+	}
+
+	v := BuildRoutineDetailViewModel(rv, promptText, gateText, hasGate, nil, in.HomeDir, page.Base, nil)
+	if v.ConfigWithheld {
+		page.Title = string(slug)
+	}
+	return RoutineDetailPage{
+		Page: page,
+		V:    v,
 	}, true
 }

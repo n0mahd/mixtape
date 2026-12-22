@@ -1152,6 +1152,99 @@ func allTemplateFixtures() map[string]any {
 			Page: samplePage("/proposals", "Proposals"),
 			From: ProposalsSection{All: true, Back: "/proposals", Rows: []ProposalRow{sampleProposalRow(false), hookProp}},
 		},
+		"routine_detail.html": RoutineDetailPage{
+			Page: func() Page {
+				p := samplePage("/routines", "Nightly Digest")
+				p.IsDetail = true
+				p.BackHref = "/routines"
+				p.Totals = "Mon/Wed/Fri at 09:00"
+				return p
+			}(),
+			V: RoutineDetailView{
+				Slug:              "devbox-nightly-digest-a1b2c3",
+				Title:             "Nightly Digest",
+				Source:            "T3 Code",
+				SourceID:          "t3",
+				Machine:           "devbox",
+				Project:           "mixtape",
+				ExternalID:        "task-001",
+				ScheduleText:      "Mon/Wed/Fri at 09:00",
+				ScheduleType:      "Fixed time",
+				Timezone:          "UTC",
+				Enabled:           true,
+				ExecutionSummary:  "full-access · default · new_thread",
+				WorkspaceSummary:  "worktree · base: origin/main · from origin",
+				ModelSummary:      "anthropic / claude-sonnet (reasoning: medium)",
+				HasWebhookTrigger: true,
+				WebhookNote:       WebhookBackupNotice,
+				Sync:              RoutineSyncBadge{State: "drift", LED: "locked", Label: "Drift", Detail: "Local edits preserved"},
+				LastSyncText:      "5m ago",
+				DriftNotice:       "Local backup files were edited in git since the last sync.",
+				PromptHTML:        RenderMarkdown("# Nightly Digest\n\nSummarize open PRs.\n", nil),
+				PromptPath:        "~/Knowledge/routines/devbox-nightly-digest-a1b2c3/PROMPT.md",
+				PromptSize:        "42 B",
+				HasGateScript:     true,
+				GateContent:       "#!/bin/sh\necho ok\n",
+				GatePath:          "~/Knowledge/routines/devbox-nightly-digest-a1b2c3/gate.sh",
+				GateSize:          "18 B",
+				GateRisk:          sampleRisk(),
+				GateOpenByDefault: true,
+				GateNonExecNotice: GateBackupNotice,
+				RemoveAction:      "/routines/devbox-nightly-digest-a1b2c3/remove",
+				CLISnippet:        RoutineDetailCLISnippet("devbox-nightly-digest-a1b2c3"),
+				Icon:              IconRoutines,
+			},
+		},
+		"routines.html": RoutinesPage{
+			Page: samplePage("/routines", "Routines"),
+			V: RoutinesListView{
+				T3BackupEnabled: true,
+				Filters: []RoutineFilterPill{
+					{Label: "All", Href: "/routines", Active: true, Count: 2},
+					{Label: "T3 Code", Href: "/routines?source=t3", Count: 1},
+					{Label: "OpenBot", Href: "/routines?source=openbot", Count: 1},
+					{Label: "agent:openbot-ops", Href: "/routines?scope=agent%3Aopenbot-ops", Count: 1},
+				},
+				ActiveFilter: "all",
+				GlobalRows: []RoutineRow{{
+					Slug:              "devbox-nightly-digest-a1b2c3",
+					Title:             "Nightly Digest",
+					Source:            "T3 Code",
+					SourceID:          "t3",
+					Machine:           "devbox",
+					Project:           "mixtape",
+					ScheduleText:      "Mon/Wed/Fri at 09:00",
+					Enabled:           true,
+					HasGateScript:     true,
+					HasWebhookTrigger: true,
+					WebhookNote:       WebhookBackupNotice,
+					Sync:              RoutineSyncBadge{State: "synced", LED: "live", Label: "Synced", Detail: "2m ago"},
+					LastSyncText:      "2m ago",
+					Href:              "/routines/devbox-nightly-digest-a1b2c3",
+					Icon:              IconRoutines,
+				}},
+				AgentRows: []AgentRoutineRow{{
+					Slug:       "nightly-triage",
+					AgentSlug:  "openbot-ops",
+					AgentName:  "OpenBot · Ops",
+					Provider:   "OpenBot",
+					ProviderID: "openbot",
+					ScopeLabel: "agent:openbot-ops",
+					RelPath:    "routines/nightly-triage.md",
+					SizeLabel:  "128 B",
+					Sync:       RoutineSyncBadge{State: "synced", LED: "live", Label: "Synced", Detail: "2m ago"},
+					Href:       "/agents/openbot-ops?file=routines%2Fnightly-triage.md",
+					Icon:       IconPersistentAgent,
+				}},
+				TotalCount:  2,
+				ShownCount:  2,
+				GlobalCount: 1,
+				AgentCount:  1,
+				CLISnippet:  RoutineCLISnippet(),
+				Icon:        IconRoutines,
+				AgentIcon:   IconPersistentAgent,
+			},
+		},
 		"send_check.html": SendCheckPage{Page: samplePage("/send", "Check next update")},
 		"send_review.html": SendReviewPage{
 			Page:       samplePage("/send", "Review update"),
@@ -1384,8 +1477,8 @@ func TestAllTemplatesCompileAndRender(t *testing.T) {
 		t.Fatalf("ValidateAllTemplates() should not retain cached pages, got %d", cachedAfterValidate)
 	}
 	goNames := eng.TemplateNames()
-	if len(diskNames) != 76 {
-		t.Fatalf("expected 76 HTML templates on disk, found %d", len(diskNames))
+	if len(diskNames) != 78 {
+		t.Fatalf("expected 78 HTML templates on disk, found %d", len(diskNames))
 	}
 	if len(goNames) != len(diskNames) {
 		t.Fatalf("template count mismatch: disk=%d embedded=%d", len(diskNames), len(goNames))
@@ -1396,10 +1489,10 @@ func TestAllTemplatesCompileAndRender(t *testing.T) {
 		}
 	}
 
-	// 2. Render EVERY SINGLE ONE of the 76 templates with realistic non-empty structs.
+	// 2. Render EVERY SINGLE ONE of the 78 templates with realistic non-empty structs.
 	fixtures := allTemplateFixtures()
-	if len(fixtures) != 76 {
-		t.Fatalf("expected 76 test fixtures, have %d", len(fixtures))
+	if len(fixtures) != 78 {
+		t.Fatalf("expected 78 test fixtures, have %d", len(fixtures))
 	}
 
 	inlineStyleOrHandler := regexp.MustCompile(`(?i)\s(?:style|onclick|onerror|onload|onmouseover)\s*=`)

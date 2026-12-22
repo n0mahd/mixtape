@@ -1273,6 +1273,14 @@ func TestLocalFingerprintDetectsRefsWorkspacesHarnessesAndProjects(t *testing.T)
 		t.Fatal("Fingerprint did not change when workspace file changed")
 	}
 
+	// 3b. Adding or editing a routine under knowledge/routines/<slug> must change Fingerprint.
+	mustWriteFile(t, filepath.Join(knowledgeDir, "routines", "daily-digest-a1b2c3", "PROMPT.md"), []byte("check status\n"), 0o644)
+	fp3b := cache.Fingerprint()
+	if fp3b == fp3 {
+		t.Fatal("Fingerprint did not change when routine file changed")
+	}
+	fp3 = fp3b
+
 	// 4. Adding a harness skill folder under ~/.claude/skills must change Fingerprint.
 	mustWriteFile(t, filepath.Join(home, ".claude", "skills", "new-skill", "SKILL.md"), []byte("---\nname: new-skill\n---\n"), 0o600)
 	fp4 := cache.Fingerprint()
@@ -1403,5 +1411,162 @@ func TestLocalArtifactOpenAndFileLinksUseHubOrigin(t *testing.T) {
 	}
 	if strings.Contains(unpairedFiles.Body, `href="`+srv.ArtifactOrigin()) || strings.Contains(unpairedFiles.Body, `target="_blank"`) {
 		t.Fatalf("unpaired artifact files tab must omit dead target=_blank links")
+	}
+}
+
+func TestLocalUIRoutinesOfflineFilteringSecretAndSymlink(t *testing.T) {
+	home := setupRichLocalHome(t)
+	knowledge := filepath.Join(home, ".local", "share", "mixtape", "sources", "knowledge")
+
+	mustWriteFile(t, filepath.Join(knowledge, "mixtape", "routines.toml"),
+		[]byte("schema = 1\nt3_backup = true\n"), 0o644)
+
+	// Seed a T3 routine with PROMPT.md and non-executable (0644) gate.sh.
+	rtDir := filepath.Join(knowledge, "routines", "devbox-nightly-digest-a1b2c3")
+	mustWriteFile(t, filepath.Join(rtDir, "routine.toml"), []byte(`schema = 1
+source = "t3"
+machine = "devbox"
+external_id = "task-1"
+title = "Nightly Digest"
+enabled = true
+project = "mixtape"
+has_gate_script = true
+
+[schedule]
+type = "fixed_time"
+time_of_day = "09:00"
+weekdays = [1, 3, 5]
+timezone = "UTC"
+
+[execution]
+runtime_mode = "full-access"
+
+[model]
+provider = "anthropic"
+model = "claude-sonnet"
+`), 0o644)
+	mustWriteFile(t, filepath.Join(rtDir, "PROMPT.md"),
+		[]byte("# Nightly Digest\n\nSummarize commits.\n"), 0o644)
+	mustWriteFile(t, filepath.Join(rtDir, "gate.sh"),
+		[]byte("#!/bin/sh\necho gate-ok\n"), 0o644)
+
+	// Seed a webhook routine.
+	whDir := filepath.Join(knowledge, "routines", "devbox-deploy-hook-d4e5f6")
+	mustWriteFile(t, filepath.Join(whDir, "routine.toml"), []byte(`schema = 1
+source = "t3"
+machine = "devbox"
+title = "Deploy Webhook"
+enabled = false
+has_webhook_trigger = true
+
+[schedule]
+type = "webhook"
+`), 0o644)
+	mustWriteFile(t, filepath.Join(whDir, "PROMPT.md"),
+		[]byte("Handle deploy event.\n"), 0o644)
+
+	// Seed an OpenBot workspace with an agent routine.
+	wsDir := filepath.Join(knowledge, "workspaces", "openbot-ops")
+	mustWriteFile(t, filepath.Join(wsDir, "workspace.toml"),
+		[]byte("provider = \"openbot\"\ndisplay_name = \"OpenBot · Ops\"\nmode = \"backup\"\n"), 0o644)
+	mustWriteFile(t, filepath.Join(wsDir, "routines", "nightly-triage.md"),
+		[]byte("# Nightly Triage\n\nCheck alerts.\n"), 0o644)
+
+	srv, err := New(Config{Home: home, InitialOnline: false})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer closeTestServer(t, srv)
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. GET /routines renders unified offline view without write forms.
+	listResp := doReq(t, client, http.MethodGet, srv.LocalURL("/routines"), nil, "")
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /routines = %d", listResp.StatusCode)
+	}
+	for _, want := range []string{
+		"Local offline view (read-only)",
+		"Hub setting: On",
+		"Nightly Digest",
+		"Mon/Wed/Fri at 09:00",
+		"Deploy Webhook",
+		webviews.WebhookBackupNotice,
+		"nightly-triage",
+		srv.LocalBase() + "/agents/openbot-ops?file=routines%2Fnightly-triage.md",
+		srv.LocalBase() + "/routines/devbox-nightly-digest-a1b2c3",
+		`href="https://hub.example.test/routines?live=1"`,
+	} {
+		if !strings.Contains(listResp.Body, want) {
+			t.Fatalf("localui /routines missing %q", want)
+		}
+	}
+	if strings.Contains(listResp.Body, `action="/routines/settings"`) {
+		t.Fatalf("localui /routines must not render owner write form")
+	}
+
+	// 2. Source/scope filters work offline.
+	t3Resp := doReq(t, client, http.MethodGet, srv.LocalURL("/routines?source=t3"), nil, "")
+	if t3Resp.StatusCode != http.StatusOK || !strings.Contains(t3Resp.Body, "Nightly Digest") || strings.Contains(t3Resp.Body, "nightly-triage") {
+		t.Fatalf("localui /routines?source=t3 filter failed: status=%d", t3Resp.StatusCode)
+	}
+	obResp := doReq(t, client, http.MethodGet, srv.LocalURL("/routines?source=openbot"), nil, "")
+	if obResp.StatusCode != http.StatusOK || !strings.Contains(obResp.Body, "nightly-triage") || strings.Contains(obResp.Body, "Nightly Digest") {
+		t.Fatalf("localui /routines?source=openbot filter failed: status=%d", obResp.StatusCode)
+	}
+
+	// 3. GET /routines/{slug} renders PROMPT.md, non-executable gate.sh (0644), metadata, and read-only banner.
+	detResp := doReq(t, client, http.MethodGet, srv.LocalURL("/routines/devbox-nightly-digest-a1b2c3"), nil, "")
+	if detResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /routines/{slug} = %d", detResp.StatusCode)
+	}
+	for _, want := range []string{
+		"Local offline backup (read-only)",
+		"Nightly Digest",
+		"Summarize commits.",
+		"Non-executable backup (0644)",
+		"echo gate-ok",
+		"anthropic / claude-sonnet",
+		`href="https://hub.example.test/routines/devbox-nightly-digest-a1b2c3?live=1"`,
+	} {
+		if !strings.Contains(detResp.Body, want) {
+			t.Fatalf("localui /routines/{slug} missing %q", want)
+		}
+	}
+	if strings.Contains(detResp.Body, `action="/routines/devbox-nightly-digest-a1b2c3/remove"`) {
+		t.Fatalf("localui /routines/{slug} must not render remove backup form")
+	}
+
+	// 4. POST methods are strictly refused (405).
+	postResp := doReq(t, client, http.MethodPost, srv.LocalURL("/routines/settings"), nil, "")
+	if postResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /routines/settings in localui = %d, want 405", postResp.StatusCode)
+	}
+
+	// 5. Secret-bearing prompt is withheld in localui too.
+	fakeSecret := "sk-ant-" + "api03-" + strings.Repeat("Q", 44) // pre-commit:allow-secret (synthetic secret refusal test)
+	mustWriteFile(t, filepath.Join(rtDir, "PROMPT.md"), []byte("secret: "+fakeSecret+"\n"), 0o644)
+	srv.NotifySynced()
+	secResp := doReq(t, client, http.MethodGet, srv.LocalURL("/routines/devbox-nightly-digest-a1b2c3"), nil, "")
+	if secResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET secret-bearing routine in localui = %d", secResp.StatusCode)
+	}
+	if strings.Contains(secResp.Body, fakeSecret) || !strings.Contains(secResp.Body, "Prompt withheld:") {
+		t.Fatalf("localui /routines/{slug} failed to withhold secret")
+	}
+
+	// 6. Symlinked PROMPT.md is refused cleanly in localui.
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	mustWriteFile(t, outside, []byte("OUTSIDE_LOCALUI_SECRET"), 0o600)
+	if err := os.Remove(filepath.Join(rtDir, "PROMPT.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(rtDir, "PROMPT.md")); err != nil {
+		t.Fatal(err)
+	}
+	srv.NotifySynced()
+	symResp := doReq(t, client, http.MethodGet, srv.LocalURL("/routines/devbox-nightly-digest-a1b2c3"), nil, "")
+	if symResp.StatusCode == http.StatusOK || strings.Contains(symResp.Body, "OUTSIDE_LOCALUI_SECRET") {
+		t.Fatalf("localui followed symlinked PROMPT.md: status=%d", symResp.StatusCode)
 	}
 }
