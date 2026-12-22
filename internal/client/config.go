@@ -261,6 +261,54 @@ func (a AgentSyncEntry) WorkspaceDirPath(home string) (string, bool) {
 	return expandHome(home, a.WorkspaceDir)
 }
 
+// DefaultRoutineSyncIntervalSecs is the default poll interval for T3 routine backup checks (5 minutes).
+const DefaultRoutineSyncIntervalSecs uint32 = 300
+
+// MinRoutineSyncIntervalSecs and MaxRoutineSyncIntervalSecs bound [routines].interval_secs.
+const (
+	MinRoutineSyncIntervalSecs uint32 = 30
+	MaxRoutineSyncIntervalSecs uint32 = 86400
+)
+
+// RoutinesConfig holds the optional `[routines]` table in client.toml.
+// T3Backup is a *bool so nil defers to Hub-synced <sources>/knowledge/mixtape/routines.toml
+// while explicit true/false overrides locally on this machine.
+type RoutinesConfig struct {
+	T3Backup      *bool
+	T3UserdataDir string
+	IntervalSecs  uint32
+}
+
+// DefaultRoutinesConfig returns default RoutinesConfig (nil T3Backup defers to Hub).
+func DefaultRoutinesConfig() RoutinesConfig {
+	return RoutinesConfig{
+		IntervalSecs: DefaultRoutineSyncIntervalSecs,
+	}
+}
+
+// IsDefault reports whether r has no explicit overrides set.
+func (r RoutinesConfig) IsDefault() bool {
+	return r.T3Backup == nil &&
+		strings.TrimSpace(r.T3UserdataDir) == "" &&
+		(r.IntervalSecs == 0 || r.IntervalSecs == DefaultRoutineSyncIntervalSecs)
+}
+
+// EffectiveIntervalSecs returns IntervalSecs when set, or DefaultRoutineSyncIntervalSecs.
+func (r RoutinesConfig) EffectiveIntervalSecs() uint32 {
+	if r.IntervalSecs == 0 {
+		return DefaultRoutineSyncIntervalSecs
+	}
+	return r.IntervalSecs
+}
+
+// T3UserdataDirPath returns the expanded absolute path for r.T3UserdataDir, if set.
+func (r RoutinesConfig) T3UserdataDirPath(home string) (string, bool) {
+	if strings.TrimSpace(r.T3UserdataDir) == "" {
+		return "", false
+	}
+	return expandHome(home, r.T3UserdataDir)
+}
+
 // Config holds this login's pairing and local settings (~/.config/mixtape/client.toml).
 type Config struct {
 	Hub                string
@@ -274,6 +322,7 @@ type Config struct {
 	Artifacts          ArtifactsConfig
 	BoardRemoteActions bool
 	Agents             []AgentSyncEntry
+	Routines           RoutinesConfig
 }
 
 // String formats Config without revealing Token.
@@ -366,6 +415,39 @@ func ParseConfigTOML(text string) (Config, error) {
 		art.MaxMB = doc.getUint64("artifacts", "max_mb", 2048)
 	}
 
+	rtCfg := DefaultRoutinesConfig()
+	if doc.has("routines", "t3_backup") {
+		rawVal := strings.TrimSpace(doc.values["routines"]["t3_backup"])
+		switch rawVal {
+		case "true":
+			v := true
+			rtCfg.T3Backup = &v
+		case "false":
+			v := false
+			rtCfg.T3Backup = &v
+		default:
+			return Config{}, fmt.Errorf("routines.t3_backup must be true or false, got %q", rawVal)
+		}
+	}
+	if doc.has("routines", "t3_userdata_dir") {
+		rtCfg.T3UserdataDir = strings.TrimSpace(doc.getString("routines", "t3_userdata_dir"))
+	}
+	if doc.has("routines", "interval_secs") {
+		cleaned := strings.ReplaceAll(strings.TrimSpace(doc.values["routines"]["interval_secs"]), "_", "")
+		n, pErr := strconv.ParseUint(cleaned, 10, 32)
+		if pErr != nil {
+			return Config{}, fmt.Errorf("routines.interval_secs is invalid: %w", pErr)
+		}
+		if n != 0 && (n < uint64(MinRoutineSyncIntervalSecs) || n > uint64(MaxRoutineSyncIntervalSecs)) {
+			return Config{}, fmt.Errorf("routines.interval_secs must be 0 or between %d and %d", MinRoutineSyncIntervalSecs, MaxRoutineSyncIntervalSecs)
+		}
+		if n == 0 {
+			rtCfg.IntervalSecs = DefaultRoutineSyncIntervalSecs
+		} else {
+			rtCfg.IntervalSecs = uint32(n)
+		}
+	}
+
 	var agentEntries []AgentSyncEntry
 	seenAgentSlugs := make(map[string]struct{}, len(doc.arrays["agents"]))
 	for i, rawEntry := range doc.arrays["agents"] {
@@ -426,6 +508,7 @@ func ParseConfigTOML(text string) (Config, error) {
 		Artifacts:          art,
 		BoardRemoteActions: boardRemote,
 		Agents:             agentEntries,
+		Routines:           rtCfg,
 	}, nil
 }
 
@@ -1205,7 +1288,7 @@ func renderConfigTOML(existing string, c Config) string {
 		curSection := ""
 		var buf []string
 		flush := func() {
-			if curSection != "" && curSection != "cookies" && curSection != "artifacts" && curSection != "[[agents]]" && len(buf) > 0 {
+			if curSection != "" && curSection != "cookies" && curSection != "artifacts" && curSection != "routines" && curSection != "[[agents]]" && len(buf) > 0 {
 				extraSections = append(extraSections, strings.Join(buf, "\n"))
 			}
 			buf = nil
@@ -1270,6 +1353,18 @@ func renderConfigTOML(existing string, c Config) string {
 		b.WriteString("\n[artifacts]\n")
 		b.WriteString("mirror = " + strconv.FormatBool(c.Artifacts.Mirror) + "\n")
 		b.WriteString("max_mb = " + strconv.FormatUint(c.Artifacts.MaxMB, 10) + "\n")
+	}
+	if !c.Routines.IsDefault() {
+		b.WriteString("\n[routines]\n")
+		if c.Routines.T3Backup != nil {
+			b.WriteString("t3_backup = " + strconv.FormatBool(*c.Routines.T3Backup) + "\n")
+		}
+		if strings.TrimSpace(c.Routines.T3UserdataDir) != "" {
+			b.WriteString("t3_userdata_dir = " + tomlQuote(strings.TrimSpace(c.Routines.T3UserdataDir)) + "\n")
+		}
+		if c.Routines.IntervalSecs != 0 {
+			b.WriteString("interval_secs = " + strconv.FormatUint(uint64(c.Routines.IntervalSecs), 10) + "\n")
+		}
 	}
 	for _, ag := range c.Agents {
 		b.WriteString("\n[[agents]]\n")

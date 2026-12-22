@@ -125,6 +125,14 @@ Mixtape scans skills, instructions, memory, hooks, and incoming proposals for pr
 - **SSRF & cleartext endpoint guard:** Public cleartext `http://`, link-local, and cloud metadata endpoints are rejected; `allow_tailnet = true` permits cleartext `http://` strictly for Tailscale IP literals (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), while hostnames (including `*.ts.net`) always require `https://`.
 - **Read-only collection & fail-closed redaction:** Local OpenBot collection opens `openbot.db` strictly read-only, refuses symlinks on the database and its `-wal`/`-shm`/`-journal` sidecars, backs up routine definitions into `workspaces/<slug>/routines/*.md` using strict non-secret column allowlists, explicitly excludes all OpenBot webhook tables (`projection_routine_webhooks`, `projection_channel_routine_webhooks`, `projection_webhook_*`) and webhook/MCP credential columns (`webhook_token`, `webhook_secret`, `headers_json`, `env_json`, `args_json`), and redacts secret-shaped lines, multiline continuations/heredocs/quotes, and PEM private keys fail-closed via `secret.RedactFailClosed` before commit.
 
+## Routines
+
+[Routines](/routines/) (scheduled task backups) enforces strict isolation between runtime task databases and git-backed Knowledge files:
+
+- **Closed SQL & JSON allowlists:** Local T3 Code collection opens `statev2.sqlite` strictly read-only (`PRAGMA query_only = ON`), refuses symlinks on the directory, database, and `-wal`/`-shm`/`-journal` sidecars, and queries only 18 allowlisted non-secret columns on `scheduled_tasks` plus sanitized project titles from `projection_projects`. It never queries `webhook_token`, `webhook_secret`, `last_run_error`, `last_run_webhook_delivery_id`, `scheduled_task_webhook_*`, `workflow_hooks`, `task_folders`, or `workflow_triggers`, reduces `schedule_json.signature` to boolean `has_signature` only, and strips unknown JSON keys.
+- **Machine binding & independent Hub secret refusal:** `POST /api/routines/sync` requires paired-client authentication, caps payloads at 4 MiB, enforces `snapshot.machine == client.machine` (refusing spoofed machine names), and independently runs `secret.FirstLine` on `routine.toml`, `PROMPT.md`, and `gate.sh` (`SkipSecretRefused`) alongside `scan.Scan` (`FormatMarkdown` / `FormatCode`).
+- **Non-executable `gate.sh` & backup-only reconciliation:** Optional `gate.sh` backups are always written mode `0644` (never executable, refused by the store loader if execute bits are set) and never run by Mixtape. Local hand-edits are preserved without silent overwrites, and remote deletions never delete git backups.
+
 ## Release provenance
 
 Prebuilt GitHub releases include `SHA256SUMS` (checked by `https://mxtp.dev/install.sh`, `deploy/get.sh`, and `deploy/install.sh`) and GitHub build-provenance attestations on tagged releases. You can verify any release artifact manually with:

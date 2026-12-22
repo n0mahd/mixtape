@@ -18,11 +18,11 @@ import (
 	"github.com/n0mahd/mixtape/internal/store"
 )
 
-func TestCoreMCPAll42ToolsRegisteredAndScoped(t *testing.T) {
+func TestCoreMCPAll44ToolsRegisteredAndScoped(t *testing.T) {
 	th := newTestHub(t, PasskeyOnlyAccess())
 
 	// Enable Artifacts (via mixtape/artifacts.toml) and Subagents (via settings)
-	// so tools/list exposes the full 42-tool surface.
+	// so tools/list exposes the full 44-tool surface.
 	artFile := filepath.Join(th.knowledge, artifacts.ArtifactsFile)
 	if err := os.MkdirAll(filepath.Dir(artFile), 0o750); err != nil {
 		t.Fatalf("mkdir mixtape: %v", err)
@@ -36,10 +36,10 @@ func TestCoreMCPAll42ToolsRegisteredAndScoped(t *testing.T) {
 		t.Fatalf("save settings: %v", err)
 	}
 
-	// Verify static catalog has exactly 42 unique tools (24 read + 18 write).
+	// Verify static catalog has exactly 44 unique tools (26 read + 18 write).
 	all := AllCoreMCPTools()
-	if len(all) != 42 {
-		t.Fatalf("expected exactly 42 Core MCP tools, got %d", len(all))
+	if len(all) != 44 {
+		t.Fatalf("expected exactly 44 Core MCP tools, got %d", len(all))
 	}
 	readCount, writeCount := 0, 0
 	seen := map[string]struct{}{}
@@ -57,8 +57,8 @@ func TestCoreMCPAll42ToolsRegisteredAndScoped(t *testing.T) {
 			t.Fatalf("tool %q is neither read-only nor write", td.Name)
 		}
 	}
-	if readCount != 24 || writeCount != 18 {
-		t.Fatalf("expected 24 read + 18 write tools, got %d read + %d write", readCount, writeCount)
+	if readCount != 26 || writeCount != 18 {
+		t.Fatalf("expected 26 read + 18 write tools, got %d read + %d write", readCount, writeCount)
 	}
 	for _, forbidden := range []string{"upsert_hook", "approve_proposal", "dismiss_flag"} {
 		if _, exists := seen[forbidden]; exists {
@@ -93,8 +93,8 @@ func TestCoreMCPAll42ToolsRegisteredAndScoped(t *testing.T) {
 	}
 	resMap := mustMap(t, listResp["result"], "tools/list result")
 	toolsSlice := mustSlice(t, resMap["tools"], "tools")
-	if len(toolsSlice) != 42 {
-		t.Fatalf("expected 42 tools over /gateway/mixtape tools/list, got %d", len(toolsSlice))
+	if len(toolsSlice) != 44 {
+		t.Fatalf("expected 44 tools over /gateway/mixtape tools/list, got %d", len(toolsSlice))
 	}
 }
 

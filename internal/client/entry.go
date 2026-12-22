@@ -302,6 +302,15 @@ func dispatchClient(ctx context.Context, paths Paths, args []string, stdin io.Re
 			return 1, err
 		}
 		return 0, RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "agents", rest, stdin, stdout, stderr)
+	case "routines":
+		if len(rest) > 0 && rest[0] == "sync" {
+			return 0, RunLocalRoutinesSync(ctx, paths, defaultHubHTTP, rest[1:], stdout, stderr)
+		}
+		cli, err := LoadCLIConfig(paths.CLI)
+		if err != nil {
+			return 1, err
+		}
+		return 0, RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "routines", rest, stdin, stdout, stderr)
 	default:
 		if slices.Contains(AdminNouns, cmd) {
 			cli, err := LoadCLIConfig(paths.CLI)
@@ -496,6 +505,7 @@ func runSyncCmd(ctx context.Context, paths Paths, args []string, stdout, stderr 
 	if mode != runModeDryRun && !ran.SelfUpdated {
 		runOneShotCookieSync(ctx, paths, stdout, stderr)
 		runOneShotBoardSync(ctx, paths)
+		runOneShotRoutineSync(ctx, paths)
 	}
 	if afterSelfUpdate {
 		return 0, nil

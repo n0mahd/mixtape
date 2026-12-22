@@ -21,6 +21,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/dream"
+	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
 	"github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/git"
 )
@@ -984,6 +985,64 @@ func (c *HubHTTPClient) SyncAgentWorkspace(ctx context.Context, hub string, toke
 	var out AgentSyncResult
 	if uErr := json.Unmarshal(body, &out); uErr != nil {
 		return AgentSyncResult{}, fmt.Errorf("the hub's agent sync answer isn't valid: %w", uErr)
+	}
+	return out, nil
+}
+
+// RoutineSyncResult is the JSON response returned by POST /api/routines/sync.
+type RoutineSyncResult struct {
+	OK            bool                    `json:"ok"`
+	SourceKey     string                  `json:"source_key"`
+	Source        string                  `json:"source"`
+	Machine       string                  `json:"machine"`
+	Committed     bool                    `json:"committed"`
+	CommitSHA     string                  `json:"commit_sha,omitempty"`
+	Written       int                     `json:"written"`
+	Skipped       int                     `json:"skipped"`
+	Conflicted    int                     `json:"conflicted"`
+	Removed       int                     `json:"removed"`
+	SecretBlocked int                     `json:"secret_blocked"`
+	LocalDrift    int                     `json:"local_drift"`
+	Warnings      []string                `json:"warnings,omitempty"`
+	Conflicts     []coreroutines.Conflict `json:"conflicts,omitempty"`
+}
+
+// SyncRoutines pushes a read-only collected routines snapshot to POST /api/routines/sync
+// authenticated with this machine's paired bearer token.
+func (c *HubHTTPClient) SyncRoutines(ctx context.Context, hub string, token SecretString, snap coreroutines.RemoteSnapshot) (RoutineSyncResult, error) {
+	payload, err := json.Marshal(struct {
+		Snapshot coreroutines.RemoteSnapshot `json:"snapshot"`
+	}{
+		Snapshot: snap,
+	})
+	if err != nil {
+		return RoutineSyncResult{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(hub, "/")+"/api/routines/sync", bytes.NewReader(payload))
+	if err != nil {
+		return RoutineSyncResult{}, err
+	}
+	setCommonHeaders(req, token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.api.Do(req)
+	if err != nil {
+		return RoutineSyncResult{}, err
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+	body, err := readBoundedBody(resp.Body, maxJSONResponseBytes)
+	if err != nil {
+		return RoutineSyncResult{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return RoutineSyncResult{}, errors.New(formatRefused(resp.Status, body))
+	}
+	var out RoutineSyncResult
+	if uErr := json.Unmarshal(body, &out); uErr != nil {
+		return RoutineSyncResult{}, fmt.Errorf("the hub's routines sync answer isn't valid: %w", uErr)
 	}
 	return out, nil
 }

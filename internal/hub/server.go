@@ -20,6 +20,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/keystore"
 	"github.com/n0mahd/mixtape/internal/relay"
+	"github.com/n0mahd/mixtape/internal/routines"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/tailscale"
@@ -491,7 +492,7 @@ func Serve(ctx context.Context, cfg Config, opts ServeOptions) (string, error) {
 	}
 	state.WithHubWalls(walls)
 
-	// Open artifact store when writable.
+	// Open artifact store and ensure routine state store is wired when writable.
 	if writer != nil {
 		quota := artifacts.DefaultQuotaBytes
 		if cfg.ArtifactQuotaMB != nil {
@@ -499,6 +500,11 @@ func Serve(ctx context.Context, cfg Config, opts ServeOptions) (string, error) {
 		}
 		if artStore, aErr := store.OpenFSArtifactStore(stateDir, quota); aErr == nil {
 			state.WithArtifacts(artStore)
+		}
+		if state.RoutineStates == nil {
+			if rtStore, rErr := routines.OpenFileStateStore(stateDir); rErr == nil {
+				state.WithRoutineStates(rtStore)
+			}
 		}
 	}
 

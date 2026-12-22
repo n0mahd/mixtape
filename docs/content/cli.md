@@ -269,6 +269,19 @@ mxtp agents remove <slug> [--json]
 
 `list`, `show`, `connect`, and `remove` use your saved CLI token (`/api/admin/agents*`). `sync` runs locally on a paired machine using `client.toml` (`POST /api/agents/sync`) to read an OpenBot install read-only and push a secret-scrubbed backup snapshot to the hub. When an OpenBot workspace is connected on `/agents` with this machine selected, both `mxtp daemon` and `mxtp agents sync` automatically discover standard local OpenBot directories (`$XDG_CONFIG_HOME/OpenBot`, `~/.config/OpenBot`, `~/Library/Application Support/OpenBot`, or `~/.openbot`, symlink-safe) with zero `client.toml` edits and zero overhead when unused. Add optional `[[agents]]` entries (`slug`, `provider`, `data_dir`, optional `workspace_dir`, `external_id`, `interval_secs`) to `~/.config/mixtape/client.toml` only when overriding custom paths or poll intervals.
 
+### Routines & scheduled tasks (`mxtp routines`)
+
+See [Routines & Scheduled Tasks](/routines/). Inspect backed-up global routines (`<knowledge>/routines/<slug>/`) and external agent workspace routines (`<knowledge>/workspaces/<agent>/routines/*.md`), trigger an immediate read-only T3 Code backup from a paired machine, or remove a backed-up routine cleanly under git history:
+
+```sh
+mxtp routines list [--scope all|global|agent:<slug>] [--source t3|openbot|manual] [--json]
+mxtp routines show <slug> [--agent <agent-slug>] [--json]
+mxtp routines sync [--t3-dir <dir>] [--dry-run] [--json]
+mxtp routines remove <slug> [--json]
+```
+
+`list`, `show`, and `remove` use your saved CLI token (`/api/admin/routines*`). `sync` runs locally on a paired machine using `client.toml` (`POST /api/routines/sync`) to collect T3 Code `scheduled_tasks` read-only (refusing symlinks and excluding webhook/secret/error columns) and push a secret-free backup snapshot to the hub; `--dry-run` previews collected routines without contacting the hub. Background backup is opt-in via Hub-managed `<knowledge>/mixtape/routines.toml` (`GET`/`PATCH /api/admin/routines/settings`) or per-machine `[routines]` overrides (`t3_backup`, `t3_userdata_dir`, `interval_secs`) in `~/.config/mixtape/client.toml`, and is WAL-mtime-gated in `mxtp daemon` for zero idle SQLite forks.
+
 ## `mxtp hub` — hub server commands (macOS & Linux)
 
 Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_HUB_CONFIG`):
