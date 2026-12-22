@@ -234,16 +234,24 @@ mxtp artifacts restore <slug>
 
 ### Live Work Board (`mxtp board`)
 
-See [Live Work Board](/board/). View active work across paired machines, opt a machine into remote replies, or queue a reply to a T3 Code thread:
+See [Live Work Board](/board/). View active work across paired machines, inspect redacted thread contexts and visual previews, monitor remote action queues, opt a machine into remote actions, or queue a reply or workflow action for a T3 Code thread (every subcommand supports `--json`):
 
 ```sh
-mxtp board status [--local] [--json]               # hub-wide work board (or local machine only)
+mxtp board status [--local] [--machine M] [--project P] [--json]
 mxtp board reply <thread_id> <message> [--machine M] [--json]
-mxtp board remote-actions enable|disable|status [--json]
-mxtp board sync                                    # push this machine's snapshot now
+mxtp board signal <workflow_run_id> <wait_name> (--value <json> | --message <text>) [--idempotency-key K] [--machine M] [--json]
+mxtp board resume <workflow_run_id> [--machine M] [--json]
+mxtp board withdraw <workflow_run_id> [wait_name] [--wait <wait_name>] [--reason <text>] [--machine M] [--json]
+mxtp board context <sha256|thread_id> [--machine M] [--json]
+mxtp board previews list [--thread <id>] [--machine M] [--json]
+mxtp board previews fetch <machine_id> <file> [--out <path>] [--json]
+mxtp board previews fetch --thread <id> [--index N] [--machine M] [--out <path>] [--json]
+mxtp board actions [--machine M] [--json]
+mxtp board remote-actions [status|enable|disable] [--json]
+mxtp board sync [--json]
 ```
 
-`remote-actions` updates `board_remote_actions` in `~/.config/mixtape/client.toml` (`false` by default) and requires no CLI token. `status` (without `--local`) and `reply` use your saved CLI token (`GET /api/admin/board`, `POST /api/admin/board/action`).
+`remote-actions` updates `board_remote_actions` in `~/.config/mixtape/client.toml` (`false` by default) and requires no CLI token; `sync` pushes this machine's snapshot immediately using `client.toml`; `status --local` collects this machine's local T3 snapshot directly. All other `mxtp board` commands use your saved CLI token (`GET /api/admin/board`, `GET /api/admin/board/contexts/{machine_id}/{sha256}`, `GET /api/admin/board/actions`, `GET /api/board/preview/{machine_id}/{file}`, `POST /api/admin/board/action`). When `--machine` is omitted on `reply`, `signal`, `resume`, `withdraw`, or `context`, Mixtape resolves the owning machine from the hub snapshot and fails cleanly if missing or ambiguous. `previews fetch --out` writes atomically and refuses symlinks along the destination path.
 
 ## `mxtp hub` — hub server commands (macOS & Linux)
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/n0mahd/mixtape/internal/core/board"
@@ -108,8 +109,25 @@ func EnqueueBoardAction(s *State, targetMachineRaw string, action board.Action) 
 	if s == nil || s.Board == nil {
 		return board.ActionEnqueueResponse{}, http.StatusForbidden, errors.New("this hub is read-only")
 	}
-	targetID := board.SanitizeMachineSlug(targetMachineRaw)
+	if action.HasSecret() {
+		return board.ActionEnqueueResponse{}, http.StatusBadRequest, board.ErrActionContainsSecret
+	}
+	rawTrimmed := strings.TrimSpace(targetMachineRaw)
+	if !board.IsValidMachineID(rawTrimmed) {
+		return board.ActionEnqueueResponse{}, http.StatusBadRequest, errors.New("invalid target machine id")
+	}
+	targetID := rawTrimmed
 	rep, ok := s.Board.GetReport(targetID)
+	if !ok || rep == nil {
+		slug := board.SanitizeMachineSlug(rawTrimmed)
+		if slug != targetID {
+			if slugRep, slugOK := s.Board.GetReport(slug); slugOK && slugRep != nil {
+				targetID = slug
+				rep = slugRep
+				ok = true
+			}
+		}
+	}
 	if !ok || rep == nil {
 		return board.ActionEnqueueResponse{}, http.StatusBadRequest, fmt.Errorf("machine %s has not reported to the Live Work Board", targetID)
 	}
@@ -511,5 +529,64 @@ func (s *State) HandleAdminBoardAction(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, status, err.Error())
 		return
 	}
+	if s.UIEvents != nil {
+		s.UIEvents.BumpTopic(webauth.UITopicBoard)
+	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// HandleAdminBoardContext serves `GET /api/admin/board/contexts/{machine_id}/{sha256}`.
+func (s *State) HandleAdminBoardContext(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireCLI(w, r); !ok {
+		return
+	}
+	if s.Board == nil {
+		writeJSONError(w, http.StatusForbidden, "This hub is read-only.")
+		return
+	}
+	machineID := strings.TrimSpace(r.PathValue("machine_id"))
+	sha256Hex := strings.ToLower(strings.TrimSpace(r.PathValue("sha256")))
+	if !board.IsValidMachineID(machineID) {
+		writeJSONError(w, http.StatusBadRequest, "Invalid machine id.")
+		return
+	}
+	if !board.IsValidSHA256Hex(sha256Hex) {
+		writeJSONError(w, http.StatusBadRequest, "Invalid context sha256.")
+		return
+	}
+	ctxObj, err := s.Board.ReadContext(machineID, sha256Hex)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeJSONError(w, http.StatusNotFound, "Thread context not found.")
+			return
+		}
+		var se board.StoreError
+		if errors.As(err, &se) && se.Kind == board.StoreErrInvalid {
+			writeJSONError(w, http.StatusBadRequest, se.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "Failed to read thread context.")
+		return
+	}
+	ctxObj.Sanitize()
+	writeJSON(w, http.StatusOK, ctxObj)
+}
+
+// HandleAdminBoardActions serves `GET /api/admin/board/actions` with an optional
+// `?machine=<id>` filter, returning `{pending, claimed, recent_results}`.
+func (s *State) HandleAdminBoardActions(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireCLI(w, r); !ok {
+		return
+	}
+	if s.Board == nil {
+		writeJSONError(w, http.StatusForbidden, "This hub is read-only.")
+		return
+	}
+	machineID := strings.TrimSpace(r.URL.Query().Get("machine"))
+	if machineID != "" && !board.IsValidMachineID(machineID) {
+		writeJSONError(w, http.StatusBadRequest, "Invalid machine id.")
+		return
+	}
+	snap := s.Board.ListActions(machineID, nowUnix(), board.MaxRecentResults).Redacted()
+	writeJSON(w, http.StatusOK, snap)
 }

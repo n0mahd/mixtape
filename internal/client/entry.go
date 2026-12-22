@@ -36,7 +36,7 @@ const ClientUsage = `usage:
   mxtp herdr-overlay [enable [--port 47391] | disable | status [--json]]
   mxtp themes [status [--json] | apply <herdr-desktop|t3> | remove <herdr-desktop|t3>]
   mxtp dream [status [--json] | configure ... | run [--light|--deep] [--agent A] [--dry-run]]
-  mxtp board [status [--local] [--json] | reply <thread_id> <message> | remote-actions enable|disable|status | sync]
+  mxtp board [status [--local] [--machine M] [--project P] [--json] | reply | signal | resume | withdraw | context | previews list|fetch | actions | remote-actions | sync]
   mxtp login <hub-url> [token]
   mxtp pair-code
   mxtp machines [list | add <user@host> | track <name> | remove <name-or-id>]
