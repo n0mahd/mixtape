@@ -418,6 +418,40 @@ func TestSecretKeyAndRelPathValidation(t *testing.T) {
 			t.Fatalf("ValidateRemoteRelPath(%q) succeeded, want error", bad)
 		}
 	}
+
+	for _, ok := range []string{
+		"INSTRUCTIONS.md",
+		"mcp-servers.md",
+		"skills.md",
+		"NOTES.MD",
+		"memory/today.md",
+		"memory/a/b/c/d/note.MD",
+		"channels/ops/alerts.md",
+		"channels/a/b/c/d/chan.md",
+	} {
+		if err := agents.ValidateIndexedMarkdownPath(ok); err != nil {
+			t.Fatalf("ValidateIndexedMarkdownPath(%q) unexpected error: %v", ok, err)
+		}
+	}
+
+	for _, bad := range []string{
+		"run.sh",
+		"data.json",
+		"other/foo.md",
+		"Memory/foo.md",
+		"Channels/foo.md",
+		".hidden.md",
+		"memory/.hidden.md",
+		"memory/.dir/note.md",
+		"memory/.md",
+		"memory/a/b/c/d/e/too-deep.md",
+		"channels/a/b/c/d/e/too-deep.md",
+		"workspace.toml",
+	} {
+		if err := agents.ValidateIndexedMarkdownPath(bad); err == nil {
+			t.Fatalf("ValidateIndexedMarkdownPath(%q) succeeded, want error", bad)
+		}
+	}
 }
 
 func TestRemoteSnapshotBounds(t *testing.T) {

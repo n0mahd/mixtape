@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -330,7 +331,7 @@ func TestCollectOpenBotSymlinkRefusalAndPartialInventory(t *testing.T) {
 		t.Fatalf("expected CompleteInventory=false when openbot.db is absent")
 	}
 
-	// 5. Empty/minimal DB (no OpenBot tables yet) degrades cleanly without crashing.
+	// 5. Non-empty DB with zero recognized projection_* tables degrades cleanly with CompleteInventory=false.
 	dir5 := t.TempDir()
 	execSQLiteSeed(t, sqlite3Bin, filepath.Join(dir5, openbotDBFilename), "CREATE TABLE unrelated (id INTEGER PRIMARY KEY);")
 	snap5, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
@@ -340,7 +341,260 @@ func TestCollectOpenBotSymlinkRefusalAndPartialInventory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CollectOpenBotSnapshot unrelated schema: %v", err)
 	}
-	if !snap5.CompleteInventory || len(snap5.Files) != 0 {
-		t.Fatalf("expected clean empty snapshot, got complete=%v files=%d", snap5.CompleteInventory, len(snap5.Files))
+	if snap5.CompleteInventory || len(snap5.Files) != 0 {
+		t.Fatalf("expected incomplete empty snapshot for unrecognized schema, got complete=%v files=%d", snap5.CompleteInventory, len(snap5.Files))
+	}
+}
+
+func TestCollectOpenBotMultilinePEMAndContinuedSecretRedaction(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, openbotDBFilename)
+
+	pemBegin := "-----BEGIN " + "PRIVATE KEY-----"
+	pemEnd := "-----END " + "PRIVATE KEY-----"
+	opensshBegin := "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+	pemBody1 := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj"
+	pemBody2 := "MzEfYyjiWA4R4/M2bS1+fWIcPm15j2R9N4n8v7kLpQ2rStUvWxYz0123456789ab"
+	pemBody3 := "cdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=="
+	untermBody1 := "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz"
+	untermBody2 := "c2gtZWQyNTUxOQAAACB99887766554433221100aabbccddeeff001122334455="
+	wsPemBody1 := "MHcCAQEEIPWorkspacePrivateKeyBodyLineOne1234567890ABCDEFGHIJKLMN"
+	wsPemBody2 := "oAoGCCqGSM49AwEHoUQDQgAEWorkspacePrivateKeyBodyLineTwo987654321="
+	continuedSuffix := "9876543210zyxwvutsrqponmlk"
+	backslashSuffix := "backslashVal9876543210ab"
+	heredocBody := "HEREDOC_BODY_PAYLOAD_123456"
+
+	seedSQL := `
+CREATE TABLE projection_agents (
+  id TEXT PRIMARY KEY,
+  name TEXT,
+  system_prompt TEXT,
+  updated_at TEXT
+);
+CREATE TABLE projection_agent_memories (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT,
+  slug TEXT,
+  title TEXT,
+  content TEXT,
+  updated_at TEXT
+);
+INSERT INTO projection_agents VALUES ('a1', 'SecBot', 'Stay safe.', '2026-12-20T10:00:00Z');
+INSERT INTO projection_agent_memories VALUES (
+  'm-pem', 'a1', 'pem-memory', 'PEM Memory',
+  'Before PEM.' || char(10) ||
+  '` + pemBegin + `' || char(10) ||
+  '` + pemBody1 + `' || char(10) ||
+  '` + pemBody2 + `' || char(10) ||
+  '` + pemBody3 + `' || char(10) ||
+  '` + pemEnd + `' || char(10) ||
+  'After PEM.',
+  '2026-12-20T11:00:00Z'
+);
+INSERT INTO projection_agent_memories VALUES (
+  'm-unterm', 'a1', 'unterminated-pem', 'Unterminated PEM',
+  'Header note.' || char(10) ||
+  '` + opensshBegin + `' || char(10) ||
+  'Proc-Type: 4,ENCRYPTED' || char(10) ||
+  'DEK-Info: AES-128-CBC,0123456789ABCDEF' || char(10) ||
+  char(10) ||
+  '` + untermBody1 + `' || char(10) ||
+  '` + untermBody2 + `' || char(10) ||
+  'Trailing safe prose after unterminated PEM.',
+  '2026-12-20T11:05:00Z'
+);
+INSERT INTO projection_agent_memories VALUES (
+  'm-cont', 'a1', 'continued-secrets', 'Continued Secrets',
+  'Keep top.' || char(10) ||
+  'token = ("sk-proj-"' || char(10) ||
+  '    "` + continuedSuffix + `")' || char(10) ||
+  'API_KEY=\' || char(10) ||
+  '` + backslashSuffix + `' || char(10) ||
+  'SECRET_KEY=$(cat <<EOF' || char(10) ||
+  '` + heredocBody + `' || char(10) ||
+  'EOF' || char(10) ||
+  'Keep bottom.',
+  '2026-12-20T11:10:00Z'
+);
+`
+	execSQLiteSeed(t, sqlite3Bin, dbPath, seedSQL)
+
+	wsDir := filepath.Join(dataDir, "workspace")
+	if err := os.MkdirAll(wsDir, 0o750); err != nil {
+		t.Fatalf("mkdir wsDir: %v", err)
+	}
+	wsAgentsMD := strings.Join([]string{
+		"Workspace safe top line.",
+		"-----begin ec private key-----",
+		wsPemBody1,
+		wsPemBody2,
+		"-----end ec private key-----",
+		"Workspace safe bottom line.",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(wsDir, "AGENTS.md"), []byte(wsAgentsMD), 0o600); err != nil {
+		t.Fatalf("write AGENTS.md: %v", err)
+	}
+
+	snap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot: %v", err)
+	}
+
+	byPath := make(map[string]coreagents.RemoteFile, len(snap.Files))
+	forbidden := []string{
+		pemBody1, pemBody2, pemBody3,
+		untermBody1, untermBody2,
+		wsPemBody1, wsPemBody2,
+		"BEGIN " + "PRIVATE KEY", "END " + "PRIVATE KEY",
+		"BEGIN " + "OPENSSH PRIVATE KEY",
+		"begin ec private key", "end ec private key",
+		continuedSuffix,
+		backslashSuffix,
+		heredocBody,
+		"DEK-Info",
+	}
+	for _, f := range snap.Files {
+		byPath[f.RelPath] = f
+		if line, hit := secret.FirstLine(f.Content); hit {
+			t.Fatalf("file %s still triggers secret.FirstLine at line %d:\n%s", f.RelPath, line, f.Content)
+		}
+		for _, bad := range forbidden {
+			if strings.Contains(f.Content, bad) {
+				t.Fatalf("file %s leaked forbidden secret fragment %q:\n%s", f.RelPath, bad, f.Content)
+			}
+		}
+	}
+
+	// Verify safe surrounding lines survive in PEM memory, unterminated PEM memory, continued memory, and AGENTS.md.
+	if pemMem, ok := byPath["memory/pem-memory.md"]; !ok || !strings.Contains(pemMem.Content, "Before PEM.") || !strings.Contains(pemMem.Content, "After PEM.") {
+		t.Fatalf("unexpected pem-memory.md: ok=%v content=%q", ok, pemMem.Content)
+	}
+	if untermMem, ok := byPath["memory/unterminated-pem.md"]; !ok || !strings.Contains(untermMem.Content, "Trailing safe prose after unterminated PEM.") {
+		t.Fatalf("unexpected unterminated-pem.md: ok=%v content=%q", ok, untermMem.Content)
+	}
+	if contMem, ok := byPath["memory/continued-secrets.md"]; !ok || !strings.Contains(contMem.Content, "Keep top.") || !strings.Contains(contMem.Content, "Keep bottom.") {
+		t.Fatalf("unexpected continued-secrets.md: ok=%v content=%q", ok, contMem.Content)
+	}
+	if instr, ok := byPath[coreagents.InstructionsFile]; !ok || !strings.Contains(instr.Content, "Workspace safe top line.") || !strings.Contains(instr.Content, "Workspace safe bottom line.") {
+		t.Fatalf("unexpected INSTRUCTIONS.md: ok=%v content=%q", ok, instr.Content)
+	}
+
+	// Unterminated heredoc/quoted multiline secret fails closed (file omitted, CompleteInventory=false).
+	dirFail := t.TempDir()
+	dbFail := filepath.Join(dirFail, openbotDBFilename)
+	execSQLiteSeed(t, sqlite3Bin, dbFail, `
+CREATE TABLE projection_agent_memories (id TEXT PRIMARY KEY, slug TEXT, title TEXT, content TEXT);
+INSERT INTO projection_agent_memories VALUES (
+  'm-ambig', 'ambiguous-secret', 'Ambiguous Secret',
+  'SECRET_KEY="sk-proj-1234567890abcdef' || char(10) || 'unterminated_second_line_value'
+);
+`)
+	snapFail, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dirFail,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot ambiguous multiline: %v", err)
+	}
+	if snapFail.CompleteInventory {
+		t.Fatalf("expected CompleteInventory=false when ambiguous secret file is omitted")
+	}
+	for _, f := range snapFail.Files {
+		if f.RelPath == "memory/ambiguous-secret.md" || strings.Contains(f.Content, "unterminated_second_line_value") {
+			t.Fatalf("ambiguous unterminated multiline secret file should have been omitted: %+v", f)
+		}
+	}
+}
+
+func TestCollectOpenBotJournalSidecarRefusalAndImmutableBlock(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+
+	// 1. Symlinked openbot.db-journal MUST be refused with ErrSymlink.
+	dirSym := t.TempDir()
+	seedRealisticOpenBotDB(t, sqlite3Bin, filepath.Join(dirSym, openbotDBFilename))
+	decoy := filepath.Join(t.TempDir(), "journal")
+	if err := os.WriteFile(decoy, []byte("j"), 0o600); err != nil {
+		t.Fatalf("write decoy: %v", err)
+	}
+	if err := os.Symlink(decoy, filepath.Join(dirSym, openbotDBFilename+"-journal")); err != nil {
+		t.Fatalf("symlink journal: %v", err)
+	}
+	if _, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dirSym,
+		SQLite3Bin: sqlite3Bin,
+	}); !errors.Is(err, safefs.ErrSymlink) {
+		t.Fatalf("expected ErrSymlink for symlinked openbot.db-journal, got %v", err)
+	}
+
+	// 2. FIFO openbot.db-journal MUST be refused with ErrNotRegular.
+	dirFIFO := t.TempDir()
+	seedRealisticOpenBotDB(t, sqlite3Bin, filepath.Join(dirFIFO, openbotDBFilename))
+	if err := syscall.Mkfifo(filepath.Join(dirFIFO, openbotDBFilename+"-journal"), 0o600); err != nil {
+		t.Fatalf("mkfifo journal: %v", err)
+	}
+	if _, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dirFIFO,
+		SQLite3Bin: sqlite3Bin,
+	}); !errors.Is(err, safefs.ErrNotRegular) {
+		t.Fatalf("expected ErrNotRegular for FIFO openbot.db-journal, got %v", err)
+	}
+
+	// 3. Regular openbot.db-journal MUST block immutable=1 fallback in queryOpenBotSQLite.
+	dirImm := t.TempDir()
+	dbImm := filepath.Join(dirImm, openbotDBFilename)
+	seedRealisticOpenBotDB(t, sqlite3Bin, dbImm)
+	journalPath := filepath.Join(dirImm, openbotDBFilename+"-journal")
+	if err := os.WriteFile(journalPath, []byte("hot-journal"), 0o600); err != nil {
+		t.Fatalf("write journal: %v", err)
+	}
+
+	// Fake sqlite3 script: fails on normal path open (simulating read-only dir / lock),
+	// succeeds ONLY if called with an immutable=1 URI.
+	fakeBin := filepath.Join(t.TempDir(), "fake-sqlite3.sh")
+	script := `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    *"immutable=1"*)
+      printf '[{"ok":"immutable"}]\n'
+      exit 0
+      ;;
+  esac
+done
+echo "database is locked" >&2
+exit 1
+`
+	//nolint:gosec // G306: test-only executable wrapper script in t.TempDir().
+	if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake sqlite3: %v", err)
+	}
+
+	root, err := safefs.OpenRootNoSymlinkAncestors(dirImm)
+	if err != nil {
+		t.Fatalf("open root: %v", err)
+	}
+	defer closeQuiet(root)
+
+	if openbotSidecarsAbsent(root) {
+		t.Fatalf("expected openbotSidecarsAbsent=false while openbot.db-journal exists")
+	}
+	if _, qErr := queryOpenBotSQLite(context.Background(), fakeBin, root, dbImm, "SELECT 1;", DefaultSQLiteTimeout); qErr == nil {
+		t.Fatalf("expected queryOpenBotSQLite to refuse immutable=1 fallback while openbot.db-journal exists")
+	}
+
+	// Removing openbot.db-journal restores immutable=1 fallback when all sidecars are absent.
+	if rmErr := os.Remove(journalPath); rmErr != nil {
+		t.Fatalf("remove journal: %v", rmErr)
+	}
+	if !openbotSidecarsAbsent(root) {
+		t.Fatalf("expected openbotSidecarsAbsent=true once openbot.db-journal is removed")
+	}
+	rows, qErr := queryOpenBotSQLite(context.Background(), fakeBin, root, dbImm, "SELECT 1;", DefaultSQLiteTimeout)
+	if qErr != nil || len(rows) != 1 || mapStr(rows[0], "ok") != "immutable" {
+		t.Fatalf("expected immutable=1 fallback after journal removal, got rows=%v err=%v", rows, qErr)
 	}
 }

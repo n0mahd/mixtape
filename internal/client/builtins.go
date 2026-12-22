@@ -66,6 +66,7 @@ For terminal commands or scripts, after mxtp login <hub-url> once (--json to par
     mxtp mcp secrets set search-api-key    # stdin or hidden prompt
     mxtp sync status
     mxtp board status [--local] [--json]
+    mxtp agents list|show|connect|sync|remove
     mxtp status                            # this machine: pairing and pending changes
 `
 

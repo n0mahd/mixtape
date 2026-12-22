@@ -63,6 +63,45 @@ type AgentConnectRequest struct {
 	Skills           []string `json:"skills,omitempty"`
 }
 
+// lockAgentWorkspace acquires a per-workspace mutex on State so sync, create,
+// and delete operations on the same slug serialize cleanly without racing
+// between git commits and <stateDir>/agents/<slug>.json state updates.
+func (s *State) lockAgentWorkspace(slug kernel.Slug) func() {
+	s.agentLocksMu.Lock()
+	if s.agentLocks == nil {
+		s.agentLocks = make(map[kernel.Slug]*agentSlugLock)
+	}
+	entry, ok := s.agentLocks[slug]
+	if !ok {
+		entry = &agentSlugLock{}
+		s.agentLocks[slug] = entry
+	}
+	entry.refs++
+	s.agentLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.agentLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(s.agentLocks, slug)
+		}
+		s.agentLocksMu.Unlock()
+	}
+}
+
+func workspaceDirExists(knowledge string, slug kernel.Slug) bool {
+	wsParent := filepath.Join(knowledge, coreagents.WorkspacesDir)
+	root, err := safefs.OpenRootNoSymlinkAncestors(wsParent)
+	if err != nil {
+		return false
+	}
+	defer func() { ignoreErr(root.Close()) }()
+	info, statErr := root.Lstat(string(slug))
+	return statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir()
+}
+
 // ---------------------------------------------------------------- Paired Machine Agent Sync API
 
 // HandleAPIAgentsSync handles `POST /api/agents/sync` from paired machines.
@@ -100,9 +139,18 @@ func (s *State) HandleAPIAgentsSync(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, valErr.Error())
 		return
 	}
+	for _, f := range req.Snapshot.Files {
+		if pathErr := coreagents.ValidateIndexedMarkdownPath(f.RelPath); pathErr != nil {
+			writeJSONError(w, http.StatusBadRequest, pathErr.Error())
+			return
+		}
+	}
 
 	_, recErr := s.Writer.Clients.Record(client.ID, nil, ClientBuildOf(r.Header))
 	ignoreErr(recErr)
+
+	unlock := s.lockAgentWorkspace(slug)
+	defer unlock()
 
 	view, found := loadWorkspaceViewBySlug(s.Sources.Knowledge, slug)
 	if !found {
@@ -127,7 +175,7 @@ func (s *State) HandleAPIAgentsSync(w http.ResponseWriter, r *http.Request) {
 
 	base, hasBase, loadErr := s.AgentStates.Load(slug)
 	if loadErr != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to load workspace sync state: %s", loadErr))
+		writeJSONError(w, http.StatusInternalServerError, "Failed to load workspace sync state.")
 		return
 	}
 	if !hasBase {
@@ -208,16 +256,24 @@ func (s *State) HandleAPIAgentsSync(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}, s.Writer.Repo)
 		if changeErr != nil {
-			base.LastError = changeErr.Error()
+			if !workspaceDirExists(s.Sources.Knowledge, slug) {
+				writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Agent workspace %q is not configured on this hub.", slug))
+				return
+			}
+			base.LastError = "Failed to commit synced workspace files."
 			ignoreErr(s.AgentStates.Save(base))
-			writeJSONError(w, http.StatusConflict, changeErr.Error())
+			writeJSONError(w, http.StatusConflict, "Failed to commit synced workspace files.")
 			return
 		}
 	}
 
+	if !workspaceDirExists(s.Sources.Knowledge, slug) {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Agent workspace %q is not configured on this hub.", slug))
+		return
+	}
 	nextState := buildNextSyncState(base, view.Config, snap, plan, now)
 	if saveErr := s.AgentStates.Save(nextState); saveErr != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to save workspace sync state: %s", saveErr))
+		writeJSONError(w, http.StatusInternalServerError, "Failed to save workspace sync state.")
 		return
 	}
 
@@ -524,6 +580,9 @@ func (s *State) HandleAdminAgentCreate(w http.ResponseWriter, r *http.Request) {
 		Message: fmt.Sprintf("Connect %s agent workspace (%s)", slug, provider.ID()),
 	}}
 
+	unlock := s.lockAgentWorkspace(slug)
+	defer unlock()
+
 	outcome, changeErr := CommitAs(s, CLIActor(auth), repos, func() error {
 		kRoot, openErr := safefs.OpenRootNoSymlinkAncestors(s.Sources.Knowledge)
 		if openErr != nil {
@@ -555,6 +614,9 @@ func (s *State) HandleAdminAgentDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "Invalid workspace slug.")
 		return
 	}
+
+	unlock := s.lockAgentWorkspace(slug)
+	defer unlock()
 
 	wsRelDir := path.Join(coreagents.WorkspacesDir, string(slug))
 	wsParent := filepath.Join(s.Sources.Knowledge, coreagents.WorkspacesDir)

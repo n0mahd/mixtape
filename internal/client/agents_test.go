@@ -85,6 +85,60 @@ interval_secs = 120
 	if !strings.Contains(string(raw2), "[t3]") || strings.Count(string(raw2), "[[agents]]") != 1 {
 		t.Fatalf("expected preserved [t3] and single [[agents]] block:\n%s", string(raw2))
 	}
+
+	// Trailing inline comment on [[agents]] header must round-trip without duplicating sections.
+	withCommentedHeader := `hub = "https://hub.example.test"
+client_id = "cid-1"
+token = "tok-1"
+machine = "agent-host"
+
+[t3] # desktop overlay
+overlay = true
+
+[[agents]] # work
+slug = "openbot-work"
+provider = "openbot"
+data_dir = "~/openbot-work"
+`
+	parsedCommented, err := ParseConfigTOML(withCommentedHeader)
+	if err != nil {
+		t.Fatalf("ParseConfigTOML commented header: %v", err)
+	}
+	cfgPath3 := filepath.Join(t.TempDir(), "client.toml")
+	if wErr := os.WriteFile(cfgPath3, []byte(withCommentedHeader), 0o600); wErr != nil {
+		t.Fatalf("write commented client.toml: %v", wErr)
+	}
+	if sErr := parsedCommented.Save(cfgPath3); sErr != nil {
+		t.Fatalf("Save commented header: %v", sErr)
+	}
+	raw3, err := os.ReadFile(cfgPath3) //nolint:gosec // test reads temp config file
+	if err != nil {
+		t.Fatalf("ReadFile 3: %v", err)
+	}
+	if strings.Count(string(raw3), "[[agents]]") != 1 || !strings.Contains(string(raw3), "[t3]") {
+		t.Fatalf("expected single [[agents]] without duplication and preserved [t3]:\n%s", string(raw3))
+	}
+	if _, err := LoadConfig(cfgPath3); err != nil {
+		t.Fatalf("LoadConfig after commented header save: %v", err)
+	}
+
+	// Duplicate [[agents]] slugs must be rejected by ParseConfigTOML.
+	dupAgents := `hub = "https://hub.example.test"
+client_id = "cid-1"
+token = "tok-1"
+machine = "agent-host"
+
+[[agents]]
+slug = "dup-bot"
+data_dir = "~/openbot-1"
+
+[[agents]]
+slug = "dup-bot"
+data_dir = "~/openbot-2"
+`
+	if _, err := ParseConfigTOML(dupAgents); err == nil {
+		t.Fatalf("expected ParseConfigTOML to reject duplicate [[agents]] slug")
+	}
 }
 
 func TestAdminAgentsCLICommands(t *testing.T) {

@@ -345,12 +345,17 @@ func ParseConfigTOML(text string) (Config, error) {
 	}
 
 	var agentEntries []AgentSyncEntry
+	seenAgentSlugs := make(map[string]struct{}, len(doc.arrays["agents"]))
 	for i, rawEntry := range doc.arrays["agents"] {
 		slugRaw := strings.TrimSpace(unquoteTOMLString(rawEntry["slug"]))
 		slug, slugErr := kernel.NewSlug(slugRaw)
 		if slugErr != nil {
 			return Config{}, fmt.Errorf("agents[%d].slug %q is invalid: %w", i, slugRaw, slugErr)
 		}
+		if _, dup := seenAgentSlugs[string(slug)]; dup {
+			return Config{}, fmt.Errorf("agents[%d].slug %q is duplicated", i, slug)
+		}
+		seenAgentSlugs[string(slug)] = struct{}{}
 		provRaw := strings.TrimSpace(unquoteTOMLString(rawEntry["provider"]))
 		if provRaw == "" {
 			provRaw = string(coreagents.ProviderOpenBot)
@@ -967,16 +972,17 @@ func renderConfigTOML(existing string, c Config) string {
 		}
 		for _, line := range lines {
 			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "[[") && strings.HasSuffix(trimmed, "]]") {
+			headerLine := strings.TrimSpace(stripTOMLComment(line))
+			if strings.HasPrefix(headerLine, "[[") && strings.HasSuffix(headerLine, "]]") {
 				flush()
-				inner := strings.Trim(strings.TrimSpace(trimmed[2:len(trimmed)-2]), `"'`)
+				inner := strings.Trim(strings.TrimSpace(headerLine[2:len(headerLine)-2]), `"'`)
 				curSection = "[[" + inner + "]]"
 				buf = []string{line}
 				continue
 			}
-			if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			if strings.HasPrefix(headerLine, "[") && strings.HasSuffix(headerLine, "]") {
 				flush()
-				curSection = strings.Trim(strings.TrimSpace(trimmed[1:len(trimmed)-1]), `"'`)
+				curSection = strings.Trim(strings.TrimSpace(headerLine[1:len(headerLine)-1]), `"'`)
 				buf = []string{line}
 				continue
 			}

@@ -9,7 +9,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
@@ -433,5 +435,210 @@ func TestCoreMCPAgentWorkspaceToolsWithOAuthReadOnlyToken(t *testing.T) {
 	readText := mustString(t, mustMap(t, mustSlice(t, mustMap(t, callRead["result"], "result")["content"], "content")[0], "c0")["text"], "text")
 	if !strings.Contains(readText, "# Read Only Test") || strings.Contains(readText, keystoreVal) {
 		t.Fatalf("unexpected read_agent_workspace output:\n%s", readText)
+	}
+}
+
+func TestAPIAgentsSyncRejectsDisallowedLayoutPaths(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	paired, err := th.state.Writer.Clients.Pair("layout-host", "ops", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	createReq := newReq(http.MethodPost, "/api/admin/agents", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"slug":     "layout-bot",
+		"provider": "openbot",
+	})))
+	createReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(createReq); rec.Code != http.StatusOK {
+		t.Fatalf("create workspace: %d %s", rec.Code, rec.Body.String())
+	}
+
+	disallowed := []string{
+		"run.sh",
+		"data.json",
+		"other/foo.md",
+		"Memory/foo.md",
+		"Channels/foo.md",
+		".hidden.md",
+		"memory/.hidden.md",
+		"memory/.dir/note.md",
+		"memory/.md",
+		"memory/notes.txt",
+		"memory/d1/d2/d3/d4/d5/too-deep.md",
+		"channels/d1/d2/d3/d4/d5/too-deep.md",
+		"workspace.toml",
+	}
+	wsTomlPath := filepath.Join(th.knowledge, "workspaces", "layout-bot", coreagents.WorkspaceConfigFile)
+	origToml, err := os.ReadFile(wsTomlPath) //nolint:gosec // test reads temp workspace config
+	if err != nil {
+		t.Fatalf("read original workspace.toml: %v", err)
+	}
+
+	for _, relPath := range disallowed {
+		payload := AgentSyncRequest{
+			Slug: "layout-bot",
+			Snapshot: coreagents.RemoteSnapshot{
+				Provider:          coreagents.ProviderOpenBot,
+				CompleteInventory: true,
+				Files: []coreagents.RemoteFile{{
+					RelPath: relPath,
+					Kind:    coreagents.FileKindMeta,
+					Content: "# bad\n",
+				}},
+			},
+		}
+		req := newReq(http.MethodPost, "/api/agents/sync", bytes.NewReader(mustMarshalJSON(t, payload)))
+		req.Header.Set("Authorization", "Bearer "+paired.Token)
+		rec := th.do(req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("disallowed path %q expected 400 Bad Request, got %d body=%s", relPath, rec.Code, rec.Body.String())
+		}
+		// Ensure disallowed file was never created or overwritten on disk.
+		diskPath := filepath.Join(th.knowledge, "workspaces", "layout-bot", filepath.FromSlash(relPath))
+		if relPath == coreagents.WorkspaceConfigFile {
+			afterToml, rErr := os.ReadFile(diskPath) //nolint:gosec // test reads temp workspace config
+			if rErr != nil || string(afterToml) != string(origToml) {
+				t.Fatalf("workspace.toml was modified by rejected sync: err=%v", rErr)
+			}
+		} else if _, statErr := os.Stat(diskPath); statErr == nil {
+			t.Fatalf("disallowed path %q was written to disk", relPath)
+		}
+	}
+
+	// Valid Markdown layout (top-level *.md, case-insensitive .MD, and memory/channels up to depth 4) succeeds.
+	allowedPayload := AgentSyncRequest{
+		Slug: "layout-bot",
+		Snapshot: coreagents.RemoteSnapshot{
+			Provider:          coreagents.ProviderOpenBot,
+			CompleteInventory: true,
+			Files: []coreagents.RemoteFile{
+				{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# ok\n"},
+				{RelPath: "NOTES.MD", Kind: coreagents.FileKindMeta, Content: "# extra\n"},
+				{RelPath: "memory/d1/d2/d3/d4/ok.MD", Kind: coreagents.FileKindMemory, Content: "# mem\n"},
+				{RelPath: "channels/d1/d2/d3/d4/ok.md", Kind: coreagents.FileKindChannel, Content: "# chan\n"},
+			},
+		},
+	}
+	okReq := newReq(http.MethodPost, "/api/agents/sync", bytes.NewReader(mustMarshalJSON(t, allowedPayload)))
+	okReq.Header.Set("Authorization", "Bearer "+paired.Token)
+	if rec := th.do(okReq); rec.Code != http.StatusOK {
+		t.Fatalf("allowed Markdown layout expected 200, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAPIAgentsSyncAndDeleteConcurrentRace(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	paired, err := th.state.Writer.Clients.Pair("race-host", "ops", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+
+	for iter := range 6 {
+		slug := "race-bot-" + strconv.Itoa(iter)
+		createReq := newReq(http.MethodPost, "/api/admin/agents", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+			"slug":     slug,
+			"provider": "openbot",
+		})))
+		createReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+		if rec := th.do(createReq); rec.Code != http.StatusOK {
+			t.Fatalf("create %s: %d %s", slug, rec.Code, rec.Body.String())
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+
+		for worker := range 3 {
+			wg.Add(1)
+			go func(wIdx int) {
+				defer wg.Done()
+				<-start
+				payload := AgentSyncRequest{
+					Slug: slug,
+					Snapshot: coreagents.RemoteSnapshot{
+						Provider:          coreagents.ProviderOpenBot,
+						CompleteInventory: true,
+						Files: []coreagents.RemoteFile{{
+							RelPath: "memory/note-" + strconv.Itoa(wIdx) + ".md",
+							Kind:    coreagents.FileKindMemory,
+							Content: "# Note\n\nConcurrent sync payload.\n",
+						}},
+					},
+				}
+				req := newReq(http.MethodPost, "/api/agents/sync", bytes.NewReader(mustMarshalJSON(t, payload)))
+				req.Header.Set("Authorization", "Bearer "+paired.Token)
+				rec := th.do(req)
+				if rec.Code != http.StatusOK && rec.Code != http.StatusNotFound {
+					t.Errorf("iter %d worker %d: unexpected sync status %d body=%s", iter, wIdx, rec.Code, rec.Body.String())
+				}
+			}(worker)
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			delReq := newReq(http.MethodDelete, "/api/admin/agents/"+slug, nil)
+			delReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+			rec := th.do(delReq)
+			if rec.Code != http.StatusOK {
+				t.Errorf("iter %d delete: expected 200, got %d body=%s", iter, rec.Code, rec.Body.String())
+			}
+		}()
+
+		close(start)
+		wg.Wait()
+
+		// Workspace directory and out-of-git <slug>.json must BOTH be absent (never resurrected).
+		if _, statErr := os.Stat(filepath.Join(th.knowledge, "workspaces", slug)); !os.IsNotExist(statErr) {
+			t.Fatalf("iter %d: workspace dir still exists after concurrent sync+delete: %v", iter, statErr)
+		}
+		if _, exists, lErr := th.state.AgentStates.Load(kernel.Slug(slug)); lErr != nil || exists {
+			t.Fatalf("iter %d: state file resurrected after delete: exists=%v err=%v", iter, exists, lErr)
+		}
+		stateFile := filepath.Join(th.state.AgentStates.Dir(), slug+".json")
+		if _, statErr := os.Stat(stateFile); !os.IsNotExist(statErr) {
+			t.Fatalf("iter %d: state file %s still on disk: %v", iter, stateFile, statErr)
+		}
+	}
+}
+
+func TestAPIAgentsSyncGenericStateErrors(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	paired, err := th.state.Writer.Clients.Pair("err-host", "ops", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	createReq := newReq(http.MethodPost, "/api/admin/agents", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"slug":     "err-bot",
+		"provider": "openbot",
+	})))
+	createReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(createReq); rec.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Corrupt state file so AgentStates.Load fails; response must be generic without leaking OS paths.
+	statePath := filepath.Join(th.state.AgentStates.Dir(), "err-bot.json")
+	if wErr := os.WriteFile(statePath, []byte("{not-json"), 0o600); wErr != nil {
+		t.Fatalf("write corrupt state: %v", wErr)
+	}
+	syncReq := newReq(http.MethodPost, "/api/agents/sync", bytes.NewReader(mustMarshalJSON(t, AgentSyncRequest{
+		Slug: "err-bot",
+		Snapshot: coreagents.RemoteSnapshot{
+			Provider:          coreagents.ProviderOpenBot,
+			CompleteInventory: true,
+		},
+	})))
+	syncReq.Header.Set("Authorization", "Bearer "+paired.Token)
+	rec := th.do(syncReq)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on corrupt state, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, th.state.AgentStates.Dir()) || strings.Contains(body, "err-bot.json") {
+		t.Fatalf("error response leaked internal path/filename: %s", body)
 	}
 }
