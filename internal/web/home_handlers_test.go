@@ -58,7 +58,8 @@ func TestHomeOverviewIncludesFlaggedInstructionsHooksAndHeldUpdates(t *testing.T
 		t.Fatalf("kRepo.Close: %v", closeErr)
 	}
 
-	// Write auto-review.json containing one live held skill and one stale nonexistent skill.
+	// Write auto-review.json containing one live held skill (with an untrusted href that must be ignored)
+	// and one stale nonexistent skill.
 	reviewItems := []map[string]any{
 		{
 			"home_key": "private",
@@ -66,7 +67,7 @@ func TestHomeOverviewIncludesFlaggedInstructionsHooksAndHeldUpdates(t *testing.T
 			"source":   "n0mahd/skills",
 			"reason":   "Adds an executable script",
 			"flags":    []string{"Executable script (0755)"},
-			"href":     "/skills/private/held-skill/update",
+			"href":     "https://evil.example/phish",
 		},
 		{
 			"home_key": "private",
@@ -97,6 +98,7 @@ func TestHomeOverviewIncludesFlaggedInstructionsHooksAndHeldUpdates(t *testing.T
 		"Hook risky-hook",
 		`/hooks?open=global/risky-hook#hook-global-risky-hook`,
 		`data-held="held-skill"`,
+		`/skills/private/held-skill/update`,
 		"Skill update held-skill waits for you",
 		"Adds an executable script",
 		"n0mahd/skills",
@@ -104,6 +106,9 @@ func TestHomeOverviewIncludesFlaggedInstructionsHooksAndHeldUpdates(t *testing.T
 		if !strings.Contains(homeHTML, want) {
 			t.Fatalf("GET / missing %q", want)
 		}
+	}
+	if strings.Contains(homeHTML, "evil.example") {
+		t.Fatalf("untrusted held update href from auto-review.json leaked into Home Overview")
 	}
 	if strings.Contains(homeHTML, `data-held="deleted-skill"`) {
 		t.Fatalf("stale held update deleted-skill should not appear on Home Overview")

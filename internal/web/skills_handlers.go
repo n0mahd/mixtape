@@ -847,7 +847,11 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 		openSet["/skills/"+k] = true
 	}
 
-	var globalRows []webviews.SkillRow
+	type globalSkillEntry struct {
+		sk  catalog.Skill
+		row webviews.SkillRow
+	}
+	var globalEntries []globalSkillEntry
 	projRows := make(map[string][]webviews.SkillRow)
 	placeRows := make(map[string]*webviews.SkillPlace)
 	autoRows := make(map[string]*webviews.AutoUpdateRow)
@@ -888,7 +892,7 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 			p := sk.Home.Project.String()
 			projRows[p] = append(projRows[p], row)
 		} else {
-			globalRows = append(globalRows, row)
+			globalEntries = append(globalEntries, globalSkillEntry{sk: sk, row: row})
 		}
 	}
 
@@ -902,16 +906,18 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 	}
 	// Group global rows by shared GitHub source ("From owner/repo") when 2+ skills share a source.
 	sourceCounts := make(map[string]int)
-	for _, r := range globalRows {
-		if r.Source != "" {
-			sourceCounts[r.Source]++
+	for _, e := range globalEntries {
+		if e.row.Source != "" {
+			sourceCounts[e.row.Source]++
 		}
 	}
 	var ungroupedGlobal []webviews.SkillRow
 	groupedBySource := make(map[string][]webviews.SkillRow)
 	var groupOrder []string
-	for _, r := range globalRows {
+	for _, e := range globalEntries {
+		r := e.row
 		if r.Source != "" && sourceCounts[r.Source] >= 2 {
+			r.ToolTag = deriveSkillToolTag(snap.Catalog, e.sk, r.DisplaySource, true)
 			if _, exists := groupedBySource[r.Source]; !exists {
 				groupOrder = append(groupOrder, r.Source)
 			}
@@ -1264,7 +1270,7 @@ func (s *Server) handleSkillDetail(w http.ResponseWriter, r *http.Request) {
 		page.EditHref = href + "/edit"
 	}
 
-	ackKey := "skill:" + homeStr + ":" + name.String()
+	ackKey := (hubapi.AckTarget{Kind: hubapi.AckKindSkill, SkillHome: sk.Home, Name: sk.Name}).Key()
 	risk := webviews.RiskForItem(sk.Flags, ackKey, href, snap.DismissedFlags)
 	rawMD := string(sk.Body.Raw())
 	bodyHTML := webviews.RenderMarkdown(rawMD, nil)
@@ -3674,7 +3680,13 @@ func (s *Server) handleImportAllSkills(w http.ResponseWriter, r *http.Request) {
 	importedNames := make(map[string]bool)
 	for _, osItem := range snap.Outside.Skills {
 		shortPath := s.shortenHome(osItem.Path)
-		if isOutsideSkillKept(snap, osItem, shortPath) || osItem.Place.Kind == store.PlaceTool || osItem.Blocked != "" || existing[osItem.Name] || importedNames[osItem.Name] {
+		if isOutsideSkillKept(snap, osItem, shortPath) ||
+			osItem.Place.Kind == store.PlaceTool ||
+			osItem.Place.Kind == store.PlaceClaudePlugin ||
+			osItem.Place.Kind == store.PlaceCodexSystem ||
+			osItem.Blocked != "" ||
+			existing[osItem.Name] ||
+			importedNames[osItem.Name] {
 			continue
 		}
 		slug, sErr := kernel.NewSlug(osItem.Name)
@@ -3840,8 +3852,8 @@ func (s *Server) handleImportKeep(w http.ResponseWriter, r *http.Request) {
 		case strings.HasPrefix(key, "hook:"):
 			back = "/hooks?done=kept"
 		case strings.HasPrefix(key, "memory:"):
-			if scope := strings.TrimSpace(form.Get("scope")); scope != "" {
-				back = "/memory?project=" + url.QueryEscape(scope) + "&done=kept"
+			if scope := strings.TrimSpace(form.Get("scope")); scope != "" && scope != "global" {
+				back = "/memory?scope=" + url.QueryEscape(scope) + "&done=kept"
 			} else {
 				back = "/memory?done=kept"
 			}

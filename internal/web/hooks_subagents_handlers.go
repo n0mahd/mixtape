@@ -132,7 +132,7 @@ func (s *Server) handleHooksPageInner(w http.ResponseWriter, r *http.Request) {
 			scopeLbl = "Global"
 		}
 		href := fmt.Sprintf("/hooks#%s/%s", sKey, h.Name.String())
-		ackKey := "hook:" + sKey + ":" + h.Name.String()
+		ackKey := (hubapi.AckTarget{Kind: hubapi.AckKindHook, Scope: h.Scope, Name: h.Name}).Key()
 		risk := webviews.RiskForItem(h.Flags, ackKey, href, snap.DismissedFlags)
 		timeout := ""
 		if h.Manifest.Timeout != nil {
@@ -1317,10 +1317,38 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 		problems = append(problems, capitalizeFirst(sErr.Error()))
 	}
 	if sErr := hubapi.NoSecret("hook.toml", manifestText); sErr != nil {
-		problems = append(problems, capitalizeFirst(sErr.Error()))
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, capitalizeFirst(sErr.Error()))
+		return
 	}
 	if sErr := hubapi.NoSecret("the script", script); sErr != nil {
-		problems = append(problems, capitalizeFirst(sErr.Error()))
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, capitalizeFirst(sErr.Error()))
+		return
+	}
+	if sErr := hubapi.NoSecret("the description", fields.Description); sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, capitalizeFirst(sErr.Error()))
+		return
+	}
+	if sErr := hubapi.NoSecret("the matcher", strings.TrimSpace(get("matcher"))); sErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, capitalizeFirst(sErr.Error()))
+		return
+	}
+	if isNew {
+		if sErr := hubapi.NoSecret("the hook name", strings.TrimSpace(get("name"))); sErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, capitalizeFirst(sErr.Error()))
+			return
+		}
+	}
+
+	var folderRel, folderFull, hookExistsMsg string
+	if slug.String() != "" {
+		folderRel = store.HookFolderRel(slug)
+		folderFull = filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(folderRel))
+		hookExistsMsg = fmt.Sprintf("A hook named %s already exists in Mixtape.", slug.String())
+		if isNew {
+			if _, stErr := os.Lstat(folderFull); stErr == nil || !os.IsNotExist(stErr) {
+				problems = append(problems, hookExistsMsg)
+			}
+		}
 	}
 
 	reqBase := strings.TrimSpace(get("base"))
@@ -1393,10 +1421,8 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 		return
 	}
 
-	folderRel := store.HookFolderRel(slug)
 	manifestRel := folderRel + "/hook.toml"
 	scriptRel := folderRel + "/" + runFile
-	folderFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(folderRel))
 	actionWord := "Edit"
 	if isNew {
 		actionWord = "Create"
@@ -1408,7 +1434,12 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 		Paths:   []string{manifestRel, scriptRel},
 		Message: fmt.Sprintf("%s hook %s in Mixtape", actionWord, slug.String()),
 	}}, func() error {
-		if !isNew {
+		if isNew {
+			if _, stErr := os.Lstat(folderFull); stErr == nil || !os.IsNotExist(stErr) {
+				conflictMsg = hookExistsMsg
+				return errors.New("hook already exists")
+			}
+		} else {
 			nowLoaded, rErr := store.ReadHook(s.state.Sources.Knowledge, slug)
 			if rErr != nil {
 				conflictMsg = rErr.Error()

@@ -397,13 +397,17 @@ func TestMCPOAuthStartAndCallbackAndToolsTryProbe(t *testing.T) {
 		},
 	})
 
-	// 1. POST /mcp/demo/oauth/start performs discovery, dynamic registration, PKCE, and sets state cookie.
+	// 1. POST /mcp/demo/oauth/start performs discovery, dynamic registration, PKCE, sets state cookie, and never compresses.
 	startResp, startBody := env.do(http.MethodPost, "/mcp/demo/oauth/start", strings.NewReader(url.Values{"csrf": {env.csrf}}.Encode()), map[string]string{
-		"Content-Type": "application/x-www-form-urlencoded",
-		"Origin":       env.origin,
+		"Content-Type":    "application/x-www-form-urlencoded",
+		"Origin":          env.origin,
+		"Accept-Encoding": "gzip",
 	})
 	if startResp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("POST /mcp/demo/oauth/start: status=%d body=%s", startResp.StatusCode, startBody)
+	}
+	if ce := startResp.Header.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("POST /mcp/demo/oauth/start must not compress (MarkNoCompress), got Content-Encoding=%q", ce)
 	}
 	authLoc := startResp.Header.Get("Location")
 	authURL, err := url.Parse(authLoc)
@@ -428,10 +432,15 @@ func TestMCPOAuthStartAndCallbackAndToolsTryProbe(t *testing.T) {
 		t.Fatalf("expected mixtape_oauth_state Set-Cookie on oauth/start")
 	}
 
-	// 2. Callback without state cookie must be rejected.
-	badCb, _ := env.do(http.MethodGet, "/mcp/demo/oauth/callback?code=abc&state="+url.QueryEscape(stateVal), nil, nil)
+	// 2. Callback without state cookie must be rejected and never compressed.
+	badCb, _ := env.do(http.MethodGet, "/mcp/demo/oauth/callback?code=abc&state="+url.QueryEscape(stateVal), nil, map[string]string{
+		"Accept-Encoding": "gzip",
+	})
 	if badCb.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 when state cookie missing, got %d", badCb.StatusCode)
+	}
+	if ce := badCb.Header.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("GET /mcp/demo/oauth/callback must not compress (MarkNoCompress), got Content-Encoding=%q", ce)
 	}
 
 	// 3. Callback with matching state cookie exchanges code, saves bundle to keystore, probes, and redirects.
@@ -506,5 +515,106 @@ func TestMCPOAuthStartAndCallbackAndToolsTryProbe(t *testing.T) {
 	parsed := store.ParseMCP("[servers.demo]\nkind = \"remote\"\nurl = \"https://mcp.example.test/mcp\"\nauth = \"oauth2\"\n")
 	if len(parsed.Gateway) != 1 || !parsed.Gateway[0].IsOAuth() {
 		t.Fatalf("expected parsed OAuth gateway server, got %#v", parsed)
+	}
+}
+
+func TestMCPSaveNeverReflectsSecretsAndPreservesNonSecretInvalidErrors(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	base, _, err := hubapi.FileSHA256Hash(env.state.Sources.Knowledge, catalog.MCPFile)
+	if err != nil {
+		t.Fatalf("FileSHA256Hash: %v", err)
+	}
+
+	fakeSecret := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789" // pre-commit:allow-secret (synthetic secret rejection test)
+	postHTML := func(vals url.Values) (testResp, string) {
+		vals.Set("csrf", env.csrf)
+		return env.do(http.MethodPost, "/mcp/save", strings.NewReader(vals.Encode()), map[string]string{
+			"Content-Type": "application/x-www-form-urlencoded",
+			"Origin":       env.origin,
+		})
+	}
+
+	// 1. Pasted secret in env must return 409 and NEVER appear in response body.
+	resp, body := postHTML(url.Values{
+		"base":            {base},
+		"kind":            {"local"},
+		"name":            {"secret-env"},
+		"command":         {"npx"},
+		"env":             {"API_TOKEN=" + fakeSecret},
+		"mode":            {"all"},
+		"machines_mode":   {"all"},
+		"network_present": {"1"},
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("secret in env: expected 409, got %d body=%s", resp.StatusCode, body)
+	}
+	if strings.Contains(body, fakeSecret) {
+		t.Fatalf("secret in env was reflected in 409 response body")
+	}
+
+	// 2. Pasted secret alongside an earlier validation error (invalid slug + empty command)
+	// must be caught BEFORE reflecting form fields into HTML.
+	resp, body = postHTML(url.Values{
+		"base":            {base},
+		"kind":            {"local"},
+		"name":            {"BAD SLUG!"},
+		"command":         {""},
+		"description":     {"uses " + fakeSecret},
+		"args":            {"--token\n" + fakeSecret},
+		"env":             {"MALFORMED_LINE_" + fakeSecret},
+		"mode":            {"all"},
+		"machines_mode":   {"all"},
+		"network_present": {"1"},
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("secret with validation error: expected 409, got %d body=%s", resp.StatusCode, body)
+	}
+	if strings.Contains(body, fakeSecret) {
+		t.Fatalf("secret alongside validation error was reflected in response body")
+	}
+
+	// 3. Pasted secret in machines_extra must return 409 without echoing the secret.
+	resp, body = postHTML(url.Values{
+		"base":            {base},
+		"kind":            {"local"},
+		"name":            {"secret-machine"},
+		"command":         {"npx"},
+		"mode":            {"all"},
+		"machines_mode":   {"only"},
+		"machines_extra":  {fakeSecret},
+		"network_present": {"1"},
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("secret in machines_extra: expected 409, got %d body=%s", resp.StatusCode, body)
+	}
+	if strings.Contains(body, fakeSecret) {
+		t.Fatalf("secret in machines_extra was reflected in response body")
+	}
+
+	// 4. Non-secret MCPErrInvalid error whose message mentions "key" or "secret"
+	// must return 400 with its real validation message, NOT the 409 secret refusal.
+	resp, body = postHTML(url.Values{
+		"base":            {base},
+		"kind":            {"remote"},
+		"name":            {"bad-key-name"},
+		"url":             {"https://mcp.example.test/mcp"},
+		"auth_mode":       {"key"},
+		"key_select":      {"__custom__"},
+		"key_custom":      {"BAD KEY!"},
+		"header_mode":     {"bearer"},
+		"mode":            {"all"},
+		"machines_mode":   {"all"},
+		"network_present": {"1"},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("non-secret invalid key name: expected 400, got %d body=%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, "must be a keystore name") {
+		t.Fatalf("non-secret invalid key name: expected real MCPErrInvalid message, got body=%s", body)
+	}
+	if strings.Contains(body, "This looks like a key or token") {
+		t.Fatalf("non-secret invalid key name was misclassified as a secret refusal")
 	}
 }

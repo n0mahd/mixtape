@@ -1522,9 +1522,118 @@ func applyMCPServerSave(current, oldName string, in store.ServerInput) (string, 
 
 const mcpSecretRefusalMsg = "This looks like a key or token, so it can't go in mcp.toml. Set it as a key on the MCP page and name it as {secret:<name>} in a hub or remote server."
 
+func isMCPSecretErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var mcpErr catalog.MCPError
+	if errors.As(err, &mcpErr) && mcpErr.Kind == catalog.MCPErrSecret {
+		return true
+	}
+	return err.Error() == secret.Refusal
+}
+
+func mcpFormHasSecret(form url.Values) bool {
+	hasSecretText := func(v string) bool {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return false
+		}
+		return secret.LooksLikeSecret(v) || hubapi.NoSecret("mcp.toml", v) != nil
+	}
+	for _, field := range []string{
+		"name",
+		"old",
+		"description",
+		"url",
+		"key_select",
+		"key_custom",
+		"header_name",
+		"oauth_token_key",
+		"oauth_client_id",
+		"oauth_client_secret",
+		"oauth_authorize_url",
+		"oauth_token_url",
+		"machines_extra",
+	} {
+		if hasSecretText(form.Get(field)) {
+			return true
+		}
+	}
+	for _, m := range form["machine"] {
+		if hasSecretText(m) {
+			return true
+		}
+	}
+	for _, part := range strings.FieldsFunc(form.Get("machines_extra"), func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	}) {
+		if hasSecretText(part) {
+			return true
+		}
+	}
+	cmd := strings.TrimSpace(form.Get("command"))
+	args := parseLineList(form.Get("args"))
+	if hasSecretText(cmd) {
+		return true
+	}
+	checkCmd := cmd
+	if checkCmd == "" {
+		checkCmd = "mcp"
+	}
+	if secret.InCommand(checkCmd, args) {
+		return true
+	}
+	for _, a := range args {
+		if hasSecretText(a) {
+			return true
+		}
+	}
+	for _, line := range strings.Split(form.Get("env"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			k = strings.TrimSpace(k)
+			if secret.KeyLikeName(k) || secret.LooksLikeSecret(k) {
+				return true
+			}
+			if ref, isRef := catalog.SecretRef(v); isRef {
+				if secret.LooksLikeSecret(ref) {
+					return true
+				}
+				continue
+			}
+			if secret.InEnv(k, v) || hasSecretText(v) {
+				return true
+			}
+		} else if hasSecretText(line) {
+			return true
+		}
+	}
+	for _, field := range []string{"requires", "tools", "approve_tools"} {
+		for _, item := range parseLineList(form.Get(field)) {
+			if hasSecretText(item) {
+				return true
+			}
+		}
+	}
+	for _, scope := range parseOAuthScopes(form.Get("oauth_scopes")) {
+		if hasSecretText(scope) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleMCPSave(w http.ResponseWriter, r *http.Request) {
 	form, _, ok := s.requireOwnerForm(w, r)
 	if !ok {
+		return
+	}
+	if mcpFormHasSecret(form) {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, mcpSecretRefusalMsg)
 		return
 	}
 	name := strings.TrimSpace(form.Get("name"))
@@ -1637,11 +1746,11 @@ func (s *Server) handleMCPSave(w http.ResponseWriter, r *http.Request) {
 	}
 	machines, _, mErrMsg := parseMCPFormMachines(form)
 	if mErrMsg != "" {
-		status := http.StatusBadRequest
-		if strings.Contains(strings.ToLower(mErrMsg), "secret") || strings.Contains(strings.ToLower(mErrMsg), "key") {
-			status = http.StatusConflict
+		if mErrMsg == secret.Refusal {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, mcpSecretRefusalMsg)
+			return
 		}
-		renderFormErr(status, mErrMsg)
+		renderFormErr(http.StatusBadRequest, mErrMsg)
 		return
 	}
 
@@ -1747,13 +1856,13 @@ func (s *Server) handleMCPSave(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if sErr := hubapi.NoSecret("mcp.toml", v); sErr != nil {
-			renderFormErr(http.StatusConflict, mcpSecretRefusalMsg)
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, mcpSecretRefusalMsg)
 			return
 		}
 	}
 	if checkErr := validateMCPServerInput(in); checkErr != nil {
-		if strings.Contains(strings.ToLower(checkErr.Error()), "secret") || strings.Contains(strings.ToLower(checkErr.Error()), "key") {
-			renderFormErr(http.StatusConflict, mcpSecretRefusalMsg)
+		if isMCPSecretErr(checkErr) {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, mcpSecretRefusalMsg)
 			return
 		}
 		renderFormErr(http.StatusBadRequest, checkErr.Error())
@@ -2640,6 +2749,7 @@ func (s *Server) handleMCPTryTool(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMCPOAuthStart(w http.ResponseWriter, r *http.Request) {
+	webauth.MarkNoCompress(w)
 	if _, _, ok := s.requireOwnerForm(w, r); !ok {
 		return
 	}
@@ -2714,6 +2824,7 @@ func (s *Server) handleMCPOAuthStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMCPOAuthCallback(w http.ResponseWriter, r *http.Request) {
+	webauth.MarkNoCompress(w)
 	if s.state.Writer == nil || s.state.Gateway == nil || s.state.Gateway.OAuth == nil || s.state.Gateway.Keystore() == nil {
 		s.handleNotFound(w, r)
 		return

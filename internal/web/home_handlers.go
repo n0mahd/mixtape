@@ -484,17 +484,15 @@ func (s *Server) overviewHeldUpdates(snap *hubapi.Snapshot) []webviews.HeldUpdat
 			if json.Unmarshal(raw, &items) == nil {
 				for _, it := range items {
 					k := it.HomeKey + "/" + it.Name
-					if _, live := liveSkills[k]; !live {
+					sk, live := liveSkills[k]
+					if !live {
 						continue
 					}
 					if _, dup := seen[k]; dup {
 						continue
 					}
 					seen[k] = struct{}{}
-					href := it.Href
-					if href == "" {
-						href = fmt.Sprintf("/skills/%s/%s/update", it.HomeKey, it.Name)
-					}
+					href := fmt.Sprintf("/skills/%s/%s/update", skillHomeKey(sk.Home), sk.Name.String())
 					out = append(out, webviews.HeldUpdate{
 						Name:   it.Name,
 						Href:   href,
