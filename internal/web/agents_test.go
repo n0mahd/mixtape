@@ -271,16 +271,17 @@ func TestHubAgentDetailFileBrowsingTraversalSanitizationAndDisconnect(t *testing
 	env.enrolAndSignIn()
 
 	seedAgentWorkspace(t, env, "openbot-ops", "OpenBot · Ops", map[string]string{
-		"INSTRUCTIONS.md": "# Ops Agent\n\nFollow runbooks.\n<script>alert('xss')</script>\n",
-		"SOUL.md":         "# Soul\n\nCalm and precise.\n",
-		"IDENTITY.md":     "# Identity\n\nStudio ops assistant.\n",
-		"USER.md":         "# User\n\nPrefers terse summaries.\n",
-		"AGENTS.md":       "# Agent Rules\n\nNever leak secrets.\n",
-		"TOOLS.md":        "# Tools\n\nRead-only diagnostics.\n",
-		"MEMORY.md":       "# Top Memory\n\nRemember deploy freeze.\n",
-		"memory/ops.md":   "# Escalation\n\nPage on-call on Sev-1.\n",
-		"skills.md":       "# Skills\n\nBuilt-in ops triage.\n",
-		"mcp.md":          "# MCP\n\nRedacted server list.\n",
+		"INSTRUCTIONS.md":         "# Ops Agent\n\nFollow runbooks.\n<script>alert('xss')</script>\n",
+		"SOUL.md":                 "# Soul\n\nCalm and precise.\n",
+		"IDENTITY.md":             "# Identity\n\nStudio ops assistant.\n",
+		"USER.md":                 "# User\n\nPrefers terse summaries.\n",
+		"AGENTS.md":               "# Agent Rules\n\nNever leak secrets.\n",
+		"TOOLS.md":                "# Tools\n\nRead-only diagnostics.\n",
+		"MEMORY.md":               "# Top Memory\n\nRemember deploy freeze.\n",
+		"memory/ops.md":           "# Escalation\n\nPage on-call on Sev-1.\n",
+		"routines/daily-brief.md": "# Daily Brief\n\nSummarize overnight status.\n",
+		"skills.md":               "# Skills\n\nBuilt-in ops triage.\n",
+		"mcp.md":                  "# MCP\n\nRedacted server list.\n",
 	})
 
 	// Persist a SyncState containing a secret + filesystem path in LastError to verify redaction!
@@ -322,6 +323,8 @@ func TestHubAgentDetailFileBrowsingTraversalSanitizationAndDisconnect(t *testing
 		"TOOLS.md",
 		"MEMORY.md",
 		"memory/ops.md",
+		"routines/daily-brief.md",
+		"Routine",
 		"skills.md",
 		"mcp.md",
 		"Follow runbooks.",
@@ -354,6 +357,10 @@ func TestHubAgentDetailFileBrowsingTraversalSanitizationAndDisconnect(t *testing
 	resp, memHTML := env.do(http.MethodGet, "/agents/openbot-ops?file=memory%2Fops.md", nil, nil)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(memHTML, "Page on-call on Sev-1.") {
 		t.Fatalf("GET /agents/openbot-ops?file=memory/ops.md: status=%d", resp.StatusCode)
+	}
+	resp, routineHTML := env.do(http.MethodGet, "/agents/openbot-ops?file=routines%2Fdaily-brief.md", nil, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(routineHTML, "Summarize overnight status.") {
+		t.Fatalf("GET /agents/openbot-ops?file=routines/daily-brief.md: status=%d", resp.StatusCode)
 	}
 
 	// 4. Traversal and non-indexed file paths are refused with 400.

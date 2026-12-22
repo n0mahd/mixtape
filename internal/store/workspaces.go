@@ -376,6 +376,13 @@ func loadOneWorkspace(
 			}
 		})
 	}
+	if !st.stopped() {
+		walkWorkspaceSubdir(folder, wsPath, agents.RoutinesDir, 0, st, func(relPath string) {
+			if wf, ok := readFile(relPath, agents.FileKindRoutine, false); ok {
+				view.Routines = append(view.Routines, *wf)
+			}
+		})
+	}
 
 	// Load any extra visible top-level Markdown files safely.
 	if !st.stopped() {
@@ -409,7 +416,8 @@ func loadOneWorkspace(
 						name == agents.SkillsDocFile ||
 						(view.SkillsDoc != nil && strings.EqualFold(name, agents.SkillsDocFile)) ||
 						name == agents.MemoryDir ||
-						name == agents.ChannelsDir {
+						name == agents.ChannelsDir ||
+						name == agents.RoutinesDir {
 						continue
 					}
 					fullPath := filepath.Join(wsPath, name)
@@ -628,6 +636,9 @@ func collectWorkspaceFlags(view *agents.WorkspaceView) []scan.Flag {
 	}
 	for i := range view.Channels {
 		appendTagged(&view.Channels[i])
+	}
+	for i := range view.Routines {
+		appendTagged(&view.Routines[i])
 	}
 	for i := range view.ExtraFiles {
 		appendTagged(&view.ExtraFiles[i])
