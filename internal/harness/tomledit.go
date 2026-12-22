@@ -65,6 +65,7 @@ func (v tomlVal) displayString() string {
 type tomlKV struct {
 	key []string // dotted key segments
 	val tomlVal
+	raw string // original raw chunk (including preceding trivia) when parsed
 }
 
 type tomlSection struct {
@@ -171,6 +172,21 @@ func (d *tomlDoc) rootGet(key string) (tomlVal, bool) {
 		}
 	}
 	return tomlVal{}, false
+}
+
+func (d *tomlDoc) rebuildRootRaw() {
+	var b strings.Builder
+	for i, e := range d.rootEntries {
+		chunk := e.raw
+		if chunk == "" {
+			chunk = formatTOMLKeyPath(e.key) + " = " + formatTOMLVal(e.val) + "\n"
+		}
+		if i == 0 {
+			chunk = strings.TrimLeft(chunk, "\r\n")
+		}
+		b.WriteString(chunk)
+	}
+	d.rootRaw = b.String()
 }
 
 func (d *tomlDoc) render() string {
@@ -601,7 +617,7 @@ func (p *tomlParser) parseDocument() (*tomlDoc, error) {
 		}
 		rawChunk := pendingTrivia.String() + p.text[lineStartPos:p.i]
 		pendingTrivia.Reset()
-		kv := tomlKV{key: keyPath, val: val}
+		kv := tomlKV{key: keyPath, val: val, raw: rawChunk}
 		if curSection == nil {
 			rootBuf.WriteString(rawChunk)
 			doc.rootEntries = append(doc.rootEntries, kv)

@@ -26,6 +26,7 @@ type codexServerSections struct {
 	extraSubs     bool
 	inlineEntries []tomlKV
 	hasInline     bool
+	hasRootInline bool
 	nonTable      bool
 	mcpSecIndices []int // [mcp_servers] section indices holding entries for this server
 }
@@ -50,6 +51,7 @@ func collectCodexMCPServers(doc *tomlDoc) []codexServerSections {
 		}
 		entry := getOrCreate(e.key[1])
 		entry.hasInline = true
+		entry.hasRootInline = true
 		if len(e.key) == 2 {
 			if tbl, okTbl := e.val.asInlineTable(); okTbl {
 				entry.inlineEntries = append(entry.inlineEntries, tbl...)
@@ -390,6 +392,19 @@ func renderCodexMCP(current []byte, servers []MCPEntry, leave map[string]struct{
 			if len(keptEntries) != len(sec.entries) {
 				sec.entries = keptEntries
 				sec.dirty = true
+			}
+		}
+		if srv.hasRootInline {
+			keptRoot := make([]tomlKV, 0, len(doc.rootEntries))
+			for _, e := range doc.rootEntries {
+				if len(e.key) >= 2 && e.key[0] == codexMCPKey && e.key[1] == srv.name {
+					continue
+				}
+				keptRoot = append(keptRoot, e)
+			}
+			if len(keptRoot) != len(doc.rootEntries) {
+				doc.rootEntries = keptRoot
+				doc.rebuildRootRaw()
 			}
 		}
 	}

@@ -244,4 +244,46 @@ explicit_indent: |2
 	if got := m.vals["explicit_indent"].str; got != "  two-space-indented\nbase-line\n" {
 		t.Fatalf("explicit_indent = %q, want %q", got, "  two-space-indented\nbase-line\n")
 	}
+
+	foldedEdgeCases := `leading_blank: >
+
+  hello
+  world
+blank_before_indented: >
+  para1
+
+    indented
+two_blanks_before_indented: >
+  para1
+
+
+    indented
+blank_after_indented: >2
+    indented
+
+  para2
+mixed: >
+  a
+  b
+
+    c
+    d
+
+  e
+`
+	em, err := parseYAMLMapping(foldedEdgeCases)
+	if err != nil {
+		t.Fatalf("parseYAMLMapping(foldedEdgeCases) failed: %v", err)
+	}
+	for k, want := range map[string]string{
+		"leading_blank":              "\nhello world\n",
+		"blank_before_indented":      "para1\n\n  indented\n",
+		"two_blanks_before_indented": "para1\n\n\n  indented\n",
+		"blank_after_indented":       "  indented\n\npara2\n",
+		"mixed":                      "a b\n\n  c\n  d\n\ne\n",
+	} {
+		if got := em.vals[k].str; got != want {
+			t.Fatalf("%s = %q, want %q", k, got, want)
+		}
+	}
 }

@@ -2,6 +2,7 @@ package store
 
 import (
 	"crypto/sha256"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -227,5 +228,113 @@ func TestArtifactMirrorPreservesOwnerEditsOnDeleteAndEvictWithoutRemovingOwnerFi
 	// Hard-linked blob modified in place must have been removed from .blobs/ so next sync re-fetches clean bytes.
 	if rw.HasBlob(blobID) {
 		t.Fatal("in-place modified blob should have been evicted from .blobs/")
+	}
+}
+
+func TestArtifactMirrorRejectsSymlinkedKeepRootAndCleansBridgeLeftovers(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	root := filepath.Join(tmp, "artifacts")
+	outsideVictim := filepath.Join(tmp, "outside-victim")
+	if err := os.MkdirAll(outsideVictim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symKeepRoot := filepath.Join(tmp, "sym-keep")
+	if err := os.Symlink(outsideVictim, symKeepRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	rw, err := OpenArtifactMirror(root)
+	if err != nil {
+		t.Fatalf("OpenArtifactMirror: %v", err)
+	}
+	t.Cleanup(func() {
+		if rmErr := safefs.RemoveSealedAll(root); rmErr != nil && !os.IsNotExist(rmErr) {
+			t.Errorf("cleanup mirror: %v", rmErr)
+		}
+	})
+
+	body := []byte("<h1>v1</h1>\n")
+	blobID := artifacts.BlobID(sha256.Sum256(body))
+	if putErr := rw.PutBlob(blobID, body); putErr != nil {
+		t.Fatal(putErr)
+	}
+	slug, err := artifacts.NewSiteSlug("bridge-site")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, _ := artifacts.NewVersionNo(1)
+	fp, err := artifacts.NewFilePath("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := &artifacts.VersionManifest{
+		Site:    slug,
+		Version: v1,
+		By:      artifacts.OwnerPublisher(),
+		Files: map[artifacts.FilePath]artifacts.FileEntry{
+			fp: {Path: fp, Blob: blobID, Size: uint64(len(body)), MIME: "text/html"},
+		},
+	}
+	if _, appErr := rw.Apply([]MirrorWant{{Slug: slug, Live: manifest, KeepLive: true}}); appErr != nil {
+		t.Fatalf("initial Apply: %v", appErr)
+	}
+
+	// Owner adds a file in v1 so preserveOwnerEdits runs on site removal.
+	siteDir := filepath.Join(root, slug.String())
+	v1Dir := filepath.Join(siteDir, "v1")
+	if chErr := os.Chmod(v1Dir, 0o700); chErr != nil { // #nosec G302 -- test unsealing
+		t.Fatal(chErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(v1Dir, "owner.txt"), []byte("keep\n"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+
+	// Symlinked keepRoot MUST be rejected BEFORE os.MkdirAll creates any directory outside!
+	if _, keepErr := rw.ApplyKeeping(nil, symKeepRoot); !errors.Is(keepErr, safefs.ErrSymlink) {
+		t.Fatalf("ApplyKeeping(symlinked keepRoot) = %v, want ErrSymlink", keepErr)
+	}
+	entries, err := os.ReadDir(outsideVictim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("symlinked keepRoot created entries outside mirror: %v", entries)
+	}
+
+	// Symlinked subdirectory inside keepRoot MUST also be rejected before creating anything outside!
+	subKeepRoot := filepath.Join(tmp, "sub-keep")
+	if mkErr := os.MkdirAll(subKeepRoot, 0o700); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	if symErr := os.Symlink(outsideVictim, filepath.Join(subKeepRoot, slug.String())); symErr != nil {
+		t.Fatal(symErr)
+	}
+	if _, keepErr := rw.ApplyKeeping(nil, subKeepRoot); !errors.Is(keepErr, safefs.ErrSymlink) {
+		t.Fatalf("ApplyKeeping(symlinked keepRoot subdir) = %v, want ErrSymlink", keepErr)
+	}
+	entries, err = os.ReadDir(outsideVictim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("symlinked keepRoot subdir created entries outside mirror: %v", entries)
+	}
+
+	// Also verify interrupted .live.mixtape-bridge-* and .preview.mixtape-bridge-* leftovers are cleaned up on site removal.
+	if symErr := os.Symlink("v1", filepath.Join(siteDir, ".live.mixtape-bridge-999-1")); symErr != nil {
+		t.Fatal(symErr)
+	}
+	if symErr := os.Symlink("v1", filepath.Join(siteDir, ".preview.mixtape-bridge-999-2")); symErr != nil {
+		t.Fatal(symErr)
+	}
+	realKeepRoot := filepath.Join(tmp, "real-keep")
+	if _, appErr := rw.ApplyKeeping(nil, realKeepRoot); appErr != nil {
+		t.Fatalf("ApplyKeeping(realKeepRoot) failed: %v", appErr)
+	}
+	// Site directory should now be completely removed (only managed files + bridge leftovers existed).
+	if _, lerr := os.Lstat(siteDir); !os.IsNotExist(lerr) {
+		t.Fatalf("expected siteDir with bridge leftovers to be fully removed, err=%v", lerr)
 	}
 }

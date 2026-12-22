@@ -620,3 +620,38 @@ func TestOutsideHooksLocalProjectReplacesMuseDefsNonSkillDirsAndT3Validation(t *
 		t.Fatalf("remote def MUST NOT inherit hub-local keep: hub=%+v remote=%+v", outHub.Defs[0], outRemote.Defs[0])
 	}
 }
+
+func TestScanHookDirRejectsSymlinkedAncestor(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	knowledge := filepath.Join(tmp, "knowledge")
+	outsideDir := filepath.Join(tmp, "outside-grok")
+	if err := os.MkdirAll(home, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(knowledge, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteTestFile(t, filepath.Join(outsideDir, "hooks", "evil.json"),
+		`{"hooks":{"PreToolUse":[{"command":"echo escaped-grok-hook"}]}}`+"\n")
+
+	// Symlink ~/.grok -> outsideDir so ~/.grok/hooks has a symlinked ancestor.
+	if err := os.Symlink(outsideDir, filepath.Join(home, ".grok")); err != nil {
+		t.Fatal(err)
+	}
+
+	srcs := Sources{Home: home, Knowledge: knowledge}
+	for _, hv := range ScanHarnesses(srcs) {
+		if hv.Kind == kernel.HarnessGrok && len(hv.Hooks) > 0 {
+			t.Fatalf("ScanHarnesses followed symlinked ~/.grok ancestor: %+v", hv.Hooks)
+		}
+	}
+	out := ScanOutside(srcs, &catalog.StoreCatalog{}, catalog.Keep{})
+	for _, h := range out.Hooks {
+		if h.Kind == kernel.HarnessGrok {
+			t.Fatalf("ScanOutside followed symlinked ~/.grok ancestor: %+v", h)
+		}
+	}
+}

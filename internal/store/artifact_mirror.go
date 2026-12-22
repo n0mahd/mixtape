@@ -379,6 +379,9 @@ func isMirrorManagedLeftover(name string) bool {
 	if name == ".live.tmp" || name == ".preview.tmp" {
 		return true
 	}
+	if strings.HasPrefix(name, ".live.mixtape-bridge-") || strings.HasPrefix(name, ".preview.mixtape-bridge-") {
+		return true
+	}
 	if !strings.HasPrefix(name, ".v") {
 		return false
 	}
@@ -558,6 +561,9 @@ func (m *ArtifactMirror) preserveOwnerEdits(siteDir, slugName, versionDir, keepR
 		} else {
 			dst = filepath.Join(siteDir, mirrorKeepDir, stamp, filepath.FromSlash(slashRel))
 			label = filepath.ToSlash(filepath.Join(mirrorKeepDir, stamp, slashRel))
+		}
+		if err := safefs.CheckNoSymlinksAlong(filepath.Dir(dst)); err != nil {
+			return err
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 			return err

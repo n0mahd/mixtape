@@ -579,12 +579,8 @@ func readHookFileBounded(path string) ([]byte, bool) {
 }
 
 func readHookFileBoundedUnder(anchor string, kind harness.Kind, path string) []catalog.FoundHook {
-	ok, err := checkNoSymlinksUnder(anchor, path, false)
-	if err != nil || !ok {
-		return nil
-	}
-	data, ok := readHookFileBounded(path)
-	if !ok {
+	data, err := safefs.ReadBoundedRegularUnder(anchor, path, int64(maxHookFileBytes))
+	if err != nil {
 		return nil
 	}
 	return parseHooksJSON(kind, data)
@@ -611,6 +607,9 @@ func scanHarnessHooks(kind harness.Kind, path string) []catalog.FoundHook {
 }
 
 func scanHookDir(kind harness.Kind, dir string) []catalog.FoundHook {
+	if err := safefs.CheckNoSymlinksAlong(dir); err != nil {
+		return nil
+	}
 	fi, err := os.Lstat(dir)
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 		return nil

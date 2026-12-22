@@ -398,9 +398,29 @@ func TestWriteAtomicUnderAllowsSymlinkedAncestorAboveAnchor(t *testing.T) {
 	if err := WriteAtomicUnder(repoViaLink, excludePath, []byte("CLAUDE.md\n"), 0o644); err != nil {
 		t.Fatalf("WriteAtomicUnder via symlinked Projects failed: %v", err)
 	}
-	got, err := ReadBoundedRegular(excludePath, 1024)
+	// Plain ReadBoundedRegular rejects the symlinked grandparent, while ReadBoundedRegularUnder succeeds.
+	if _, err := ReadBoundedRegular(excludePath, 1024); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("ReadBoundedRegular(via symlinked Projects) = %v, want ErrSymlink", err)
+	}
+	got, err := ReadBoundedRegularUnder(repoViaLink, excludePath, 1024)
 	if err != nil || string(got) != "CLAUDE.md\n" {
-		t.Fatalf("ReadBoundedRegular after WriteAtomicUnder = (%q, %v)", got, err)
+		t.Fatalf("ReadBoundedRegularUnder after WriteAtomicUnder = (%q, %v)", got, err)
+	}
+
+	// Symlink AT anchor itself MUST be refused (both with raw and canonical target).
+	symAnchor := filepath.Join(base, "demo-link")
+	if err := os.Symlink(repo, symAnchor); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteAtomicUnder(symAnchor, filepath.Join(symAnchor, ".git", "info", "exclude"), []byte("bad"), 0o600); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("WriteAtomicUnder(symlink anchor, raw target) = %v, want ErrSymlink", err)
+	}
+	if err := WriteAtomicUnder(symAnchor, filepath.Join(repo, ".git", "info", "exclude"), []byte("bad"), 0o600); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("WriteAtomicUnder(symlink anchor, canonical target) = %v, want ErrSymlink", err)
+	}
+	// Non-dir anchor MUST be refused.
+	if err := WriteAtomicUnder(filepath.Join(infoDir, "exclude"), filepath.Join(infoDir, "exclude", "child"), []byte("bad"), 0o600); !errors.Is(err, ErrNotDir) {
+		t.Fatalf("WriteAtomicUnder(file anchor) = %v, want ErrNotDir", err)
 	}
 
 	// Symlink inside anchor is still refused!

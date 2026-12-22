@@ -174,21 +174,32 @@ func TestReadCappedStopsWithoutUnboundedMemory(t *testing.T) {
 	}
 }
 
-func TestReadBoundedRegularAllowsSymlinkedGrandparentRejectsParentOrLeaf(t *testing.T) {
+func TestReadBoundedRegularRejectsSymlinkedGrandparentAndAnchoredHelperAllowsAboveAnchor(t *testing.T) {
 	t.Parallel()
 
 	base := t.TempDir()
 	// Simulate /home -> var/home and ~/Projects -> /mnt/projects.
 	realRoot := filepath.Join(base, "var", "home", "alice", "mnt-projects", "repo")
-	if err := os.MkdirAll(realRoot, 0o700); err != nil {
+	subDir := filepath.Join(realRoot, ".claude")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	filePath := filepath.Join(realRoot, "AGENTS.md")
-	if err := os.WriteFile(filePath, []byte("# Repo rules\n"), 0o600); err != nil {
+	filePath := filepath.Join(subDir, "settings.json")
+	if err := os.WriteFile(filePath, []byte(`{"ok":true}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(subDir, filepath.Join(realRoot, "claude-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filePath, filepath.Join(subDir, "leaf-link.json")); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(subDir, "pipe")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Symlinked ancestor /home -> var/home and ~/Projects -> mnt-projects.
+	// Symlinked ancestors above the repo anchor.
 	homeLink := filepath.Join(base, "home")
 	if err := os.Symlink(filepath.Join(base, "var", "home"), homeLink); err != nil {
 		t.Fatal(err)
@@ -198,27 +209,77 @@ func TestReadBoundedRegularAllowsSymlinkedGrandparentRejectsParentOrLeaf(t *test
 		t.Fatal(err)
 	}
 
-	viaSymlinkedAncestors := filepath.Join(homeLink, "alice", "Projects", "repo", "AGENTS.md")
-	got, err := ReadBoundedRegular(viaSymlinkedAncestors, 4096)
-	if err != nil {
-		t.Fatalf("ReadBoundedRegular via symlinked grandparent failed: %v", err)
-	}
-	if string(got) != "# Repo rules\n" {
-		t.Fatalf("got %q, want %q", got, "# Repo rules\n")
+	anchorViaLink := filepath.Join(homeLink, "alice", "Projects", "repo")
+	viaSymlinkedAncestors := filepath.Join(anchorViaLink, ".claude", "settings.json")
+
+	// ReadBoundedRegular MUST reject symlinked grandparent/ancestors across all callers.
+	if _, err := ReadBoundedRegular(viaSymlinkedAncestors, 4096); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("ReadBoundedRegular(symlinked grandparent) = %v, want ErrSymlink", err)
 	}
 
-	// Direct symlinked parent MUST still fail with ErrSymlink.
-	directParentLink := filepath.Join(base, "var", "home", "alice", "repo-link")
-	if err := os.Symlink(realRoot, directParentLink); err != nil {
+	// ReadBoundedRegularUnder permits symlinked ancestors ABOVE anchor (raw or canonical target).
+	got, err := ReadBoundedRegularUnder(anchorViaLink, viaSymlinkedAncestors, 4096)
+	if err != nil {
+		t.Fatalf("ReadBoundedRegularUnder(raw target) failed: %v", err)
+	}
+	if string(got) != "{\"ok\":true}\n" {
+		t.Fatalf("got %q, want %q", got, "{\"ok\":true}\n")
+	}
+	gotCanon, err := ReadBoundedRegularUnder(anchorViaLink, filePath, 4096)
+	if err != nil {
+		t.Fatalf("ReadBoundedRegularUnder(canonical target) failed: %v", err)
+	}
+	if string(gotCanon) != "{\"ok\":true}\n" {
+		t.Fatalf("gotCanon %q, want %q", gotCanon, "{\"ok\":true}\n")
+	}
+
+	// Symlink AT anchor MUST be rejected even when target uses canonical path.
+	symAnchor := filepath.Join(base, "var", "home", "alice", "repo-link")
+	if err := os.Symlink(realRoot, symAnchor); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadBoundedRegular(filepath.Join(directParentLink, "AGENTS.md"), 4096); !errors.Is(err, ErrSymlink) {
-		t.Fatalf("ReadBoundedRegular(symlink direct parent) = %v, want ErrSymlink", err)
+	if _, err := ReadBoundedRegularUnder(symAnchor, filepath.Join(symAnchor, ".claude", "settings.json"), 4096); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("ReadBoundedRegularUnder(symlink anchor, raw target) = %v, want ErrSymlink", err)
+	}
+	if _, err := ReadBoundedRegularUnder(symAnchor, filePath, 4096); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("ReadBoundedRegularUnder(symlink anchor, canonical target) = %v, want ErrSymlink", err)
+	}
+	if _, err := ReadBoundedRegularUnder(filePath, filePath, 4096); !errors.Is(err, ErrNotDir) {
+		t.Fatalf("ReadBoundedRegularUnder(non-dir anchor) = %v, want ErrNotDir", err)
 	}
 
-	// Traversal must still fail with ErrPathEscapes.
-	if _, err := ReadBoundedRegular(homeLink+"/alice/Projects/repo/../repo/AGENTS.md", 4096); !errors.Is(err, ErrPathEscapes) {
-		t.Fatalf("ReadBoundedRegular(traversal) = %v, want ErrPathEscapes", err)
+	// Symlink INSIDE anchor (intermediate dir or leaf) MUST fail with ErrSymlink.
+	if _, err := ReadBoundedRegularUnder(anchorViaLink, filepath.Join(anchorViaLink, "claude-link", "settings.json"), 4096); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("ReadBoundedRegularUnder(symlink intermediate) = %v, want ErrSymlink", err)
+	}
+	if _, err := ReadBoundedRegularUnder(anchorViaLink, filepath.Join(anchorViaLink, ".claude", "leaf-link.json"), 4096); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("ReadBoundedRegularUnder(symlink leaf) = %v, want ErrSymlink", err)
+	}
+	// Cap, FIFO, directory target, and traversal/outside checks.
+	if _, err := ReadBoundedRegularUnder(anchorViaLink, viaSymlinkedAncestors, 4); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("ReadBoundedRegularUnder(oversized) = %v, want ErrTooLarge", err)
+	}
+	if _, err := ReadBoundedRegularUnder(anchorViaLink, anchorViaLink, 4096); !errors.Is(err, ErrNotRegular) {
+		t.Fatalf("ReadBoundedRegularUnder(anchor dir) = %v, want ErrNotRegular", err)
+	}
+	if _, err := ReadBoundedRegularUnder(anchorViaLink, anchorViaLink+"/.claude/../.claude/settings.json", 4096); !errors.Is(err, ErrPathEscapes) {
+		t.Fatalf("ReadBoundedRegularUnder(traversal) = %v, want ErrPathEscapes", err)
+	}
+	if _, err := ReadBoundedRegularUnder(anchorViaLink, filepath.Join(base, "outside.txt"), 4096); !errors.Is(err, ErrPathEscapes) {
+		t.Fatalf("ReadBoundedRegularUnder(outside) = %v, want ErrPathEscapes", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, fifoErr := ReadBoundedRegularUnder(anchorViaLink, filepath.Join(anchorViaLink, ".claude", "pipe"), 1024)
+		done <- fifoErr
+	}()
+	select {
+	case fifoErr := <-done:
+		if !errors.Is(fifoErr, ErrNotRegular) {
+			t.Fatalf("ReadBoundedRegularUnder(fifo) = %v, want ErrNotRegular", fifoErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadBoundedRegularUnder blocked on FIFO")
 	}
 }
 
@@ -259,6 +320,21 @@ func TestCheckNoSymlinksUnderAnchorsAtBase(t *testing.T) {
 	// Symlink INSIDE anchor is still refused.
 	if _, err := CheckNoSymlinksUnder(anchorViaLink, filepath.Join(anchorViaLink, "claude-link", "settings.json"), false); !errors.Is(err, ErrSymlink) {
 		t.Fatalf("CheckNoSymlinksUnder(symlink inside anchor) = %v, want ErrSymlink", err)
+	}
+	// Symlink AT anchor itself MUST be refused (both with raw and canonicalized target).
+	symAnchor := filepath.Join(base, "repo-symlink")
+	if err := os.Symlink(repoDir, symAnchor); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CheckNoSymlinksUnder(symAnchor, filepath.Join(symAnchor, ".claude", "settings.json"), false); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("CheckNoSymlinksUnder(symlink at anchor, raw target) = %v, want ErrSymlink", err)
+	}
+	if _, err := CheckNoSymlinksUnder(symAnchor, settingsPath, false); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("CheckNoSymlinksUnder(symlink at anchor, canonical target) = %v, want ErrSymlink", err)
+	}
+	// Non-directory anchor MUST be refused before EvalSymlinks.
+	if _, err := CheckNoSymlinksUnder(settingsPath, settingsPath, true); !errors.Is(err, ErrNotDir) {
+		t.Fatalf("CheckNoSymlinksUnder(file anchor) = %v, want ErrNotDir", err)
 	}
 	// Traversal past missing dir is refused even when anchor doesn't exist.
 	missingAnchor := filepath.Join(base, "no-such-anchor")
@@ -306,5 +382,26 @@ func TestCheckNoSymlinksAlongAllowsSymlinkedHomeAncestor(t *testing.T) {
 	}
 	if err := WriteAtomicPath(evil, []byte("bad"), 0o600); !errors.Is(err, ErrSymlink) {
 		t.Fatalf("WriteAtomicPath(symlink inside HOME) = %v, want ErrSymlink", err)
+	}
+
+	// Symlinked $HOME itself MUST NEVER be skipped!
+	symHome := filepath.Join(base, "sym-home")
+	if err := os.Symlink(realHome, symHome); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", symHome)
+
+	if err := CheckNoSymlinksAlong(symHome); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("CheckNoSymlinksAlong(symlinked HOME) = %v, want ErrSymlink", err)
+	}
+	symHomeTarget := filepath.Join(symHome, ".config", "mixtape", "state.json")
+	if err := CheckNoSymlinksAlong(symHomeTarget); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("CheckNoSymlinksAlong(child under symlinked HOME) = %v, want ErrSymlink", err)
+	}
+	if _, err := ReadBoundedRegular(symHomeTarget, 1024); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("ReadBoundedRegular(child under symlinked HOME) = %v, want ErrSymlink", err)
+	}
+	if err := WriteAtomicPath(symHomeTarget, []byte("bad"), 0o600); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("WriteAtomicPath(child under symlinked HOME) = %v, want ErrSymlink", err)
 	}
 }

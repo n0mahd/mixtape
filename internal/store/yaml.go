@@ -436,35 +436,50 @@ func (p *yamlParser) parseBlockScalar(parentIndent int, hdr yamlBlockHeader) yam
 
 func foldYAMLBlockLines(lines []string) string {
 	var b strings.Builder
-	for i := 0; i < len(lines); i++ {
-		line := lines[i]
-		if i == 0 {
-			b.WriteString(line)
-			continue
+	i := 0
+	for i < len(lines) && lines[i] == "" {
+		b.WriteByte('\n')
+		i++
+	}
+	if i >= len(lines) {
+		return b.String()
+	}
+	prev := lines[i]
+	b.WriteString(prev)
+	i++
+	for i < len(lines) {
+		blanks := 0
+		for i < len(lines) && lines[i] == "" {
+			blanks++
+			i++
 		}
-		if line == "" {
-			blanks := 0
-			for i < len(lines) && lines[i] == "" {
-				blanks++
-				i++
-			}
+		if i >= len(lines) {
 			for range blanks {
 				b.WriteByte('\n')
 			}
-			if i < len(lines) {
-				b.WriteString(lines[i])
-			}
-			continue
+			break
 		}
-		prev := lines[i-1]
+		cur := lines[i]
 		prevMoreIndented := len(prev) > 0 && (prev[0] == ' ' || prev[0] == '\t')
-		curMoreIndented := len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
-		if prevMoreIndented || curMoreIndented {
-			b.WriteByte('\n')
+		curMoreIndented := len(cur) > 0 && (cur[0] == ' ' || cur[0] == '\t')
+		if blanks == 0 {
+			if prevMoreIndented || curMoreIndented {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
 		} else {
-			b.WriteByte(' ')
+			nlCount := blanks
+			if prevMoreIndented || curMoreIndented {
+				nlCount++
+			}
+			for range nlCount {
+				b.WriteByte('\n')
+			}
 		}
-		b.WriteString(line)
+		b.WriteString(cur)
+		prev = cur
+		i++
 	}
 	return b.String()
 }

@@ -775,4 +775,38 @@ dotted.env.MODE = "fast"
 	if gotAfterKnown := OutsideServersKnown(HarnessCodex, ".codex/config.toml", []byte(mixedTOML), known); len(gotAfterKnown) != 2 {
 		t.Fatalf("OutsideServersKnown should skip known inline server, got %+v", gotAfterKnown)
 	}
+
+	// Known root-dotted `mcp_servers.<name>.*` and `mcp_servers.<name> = { ... }` entries are removed from rootEntries/rootRaw.
+	rootDottedTOML := `model = "o3"
+
+mcp_servers.rootdot.command = "root-mcp"
+mcp_servers.rootdot.args = ["--flag"]
+mcp_servers.rootinline = { command = "rootinline-mcp", args = ["-q"] }
+
+[features]
+enabled = true
+`
+	rootKnown := knownOfMCP([]MCPEntry{
+		mcpTestEntry("rootdot", "root-mcp", []string{"--flag"}, nil),
+		mcpTestEntry("rootinline", "rootinline-mcp", []string{"-q"}, nil),
+	})
+	rmRootOut, err := RenderMCPKnown(HarnessCodex, []byte(rootDottedTOML), nil, nil, rootKnown)
+	if err != nil {
+		t.Fatalf("RenderMCPKnown remove root-dotted: %v", err)
+	}
+	gotAfterRm := string(requireWrite(t, rmRootOut.Change))
+	wantAfterRm := "model = \"o3\"\n\n[features]\nenabled = true\n"
+	if gotAfterRm != wantAfterRm {
+		t.Fatalf("remove root-dotted mismatch:\nGOT:\n%q\nWANT:\n%q", gotAfterRm, wantAfterRm)
+	}
+
+	// Removing the ONLY root-dotted server removes the file cleanly (ChangeRemove).
+	onlyRootDotted := "mcp_servers.rootdot.command = \"root-mcp\"\nmcp_servers.rootdot.args = [\"--flag\"]\n"
+	rmOnlyOut, err := RenderMCPKnown(HarnessCodex, []byte(onlyRootDotted), nil, nil, rootKnown)
+	if err != nil {
+		t.Fatalf("RenderMCPKnown remove only root-dotted: %v", err)
+	}
+	if rmOnlyOut.Change.Kind != ChangeRemove {
+		t.Fatalf("expected ChangeRemove when only root-dotted server is removed, got %+v", rmOnlyOut.Change)
+	}
 }
