@@ -3,6 +3,7 @@
 package board
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -21,13 +22,43 @@ const (
 	coordMaxWaitingTasks    = coreboard.MaxNeeds
 	coordMaxWorkstreamTasks = coreboard.MaxWorkstreams
 	coordMaxDoneTasks       = coreboard.MaxRecentDone
+	coordMaxLockQueryRows   = coreboard.MaxActiveLocks * 2
+	coordMaxAnnounceRows    = 16
+	coordMaxNoteRows        = 24
 )
 
+var coordSidecarFiles = [...]string{"coord.db-wal", "coord.db-shm", "coord.db-journal"}
+
+const coordDiscoverySQL = `SELECT 'table' AS _k, name FROM sqlite_master WHERE type = 'table' AND name IN (
+  'tasks',
+  'workstreams',
+  'locks',
+  'announce',
+  'notes'
+);
+SELECT 'col' AS _k, 'tasks' AS tbl, name FROM pragma_table_info('tasks');
+SELECT 'col' AS _k, 'workstreams' AS tbl, name FROM pragma_table_info('workstreams');
+SELECT 'col' AS _k, 'locks' AS tbl, name FROM pragma_table_info('locks');
+SELECT 'col' AS _k, 'announce' AS tbl, name FROM pragma_table_info('announce');
+SELECT 'col' AS _k, 'notes' AS tbl, name FROM pragma_table_info('notes');
+`
+
 // ReadProjectCoordDB reads a project's `.t3-project/coord.db` SQLite WAL ledger read-only
-// using a single bounded sqlite3 invocation. Returns (zero, false) cleanly whenever
-// coord.db is absent, empty, symlinked, non-regular, unreadable, busy/corrupt, or missing
-// the expected `tasks` schema so callers fall back seamlessly to ReadProjectBoard (`board.md`).
+// using bounded sqlite3 invocations. Returns (zero, false) cleanly whenever coord.db is
+// absent, empty, symlinked, non-regular, unreadable, busy/corrupt, or missing the expected
+// `tasks` schema so callers fall back seamlessly to ReadProjectBoard (`board.md`).
 func ReadProjectCoordDB(ctx context.Context, workspaceRoot, sqlite3Bin string, timeout time.Duration) (coreboard.ParsedMarkdown, bool) {
+	nowUnix := time.Now().UTC().Unix()
+	var secs uint64
+	if nowUnix > 0 {
+		secs = uint64(nowUnix)
+	}
+	return ReadProjectCoordDBAt(ctx, workspaceRoot, sqlite3Bin, timeout, coreboard.UnixSecsToISO8601(secs))
+}
+
+// ReadProjectCoordDBAt reads `.t3-project/coord.db` read-only using nowISO to filter
+// expired exclusive locks deterministically.
+func ReadProjectCoordDBAt(ctx context.Context, workspaceRoot, sqlite3Bin string, timeout time.Duration, nowISO string) (coreboard.ParsedMarkdown, bool) {
 	if workspaceRoot == "" || strings.ContainsRune(workspaceRoot, 0) {
 		return coreboard.ParsedMarkdown{}, false
 	}
@@ -48,7 +79,7 @@ func ReadProjectCoordDB(ctx context.Context, workspaceRoot, sqlite3Bin string, t
 	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() || linfo.Size() <= 0 {
 		return coreboard.ParsedMarkdown{}, false
 	}
-	for _, sidecar := range [...]string{"coord.db-wal", "coord.db-shm"} {
+	for _, sidecar := range coordSidecarFiles {
 		sinfo, serr := root.Lstat(sidecar)
 		if serr != nil {
 			if errors.Is(serr, os.ErrNotExist) {
@@ -85,32 +116,66 @@ func ReadProjectCoordDB(ctx context.Context, workspaceRoot, sqlite3Bin string, t
 	}
 	queryTimeout := min(timeout, coordSQLiteTimeout)
 
-	sqlScript := buildCoordTasksSQL()
-	rows, err := runSQLite3JSON(ctx, resolvedBin, dbPath, sqlScript, queryTimeout)
+	discRows, err := runCoordSQLite(ctx, root, resolvedBin, dbPath, coordDiscoverySQL, queryTimeout)
 	if err != nil {
-		if !coordSidecarsAbsent(root) {
-			return coreboard.ParsedMarkdown{}, false
-		}
-		absDBPath := dbPath
-		if !filepath.IsAbs(absDBPath) {
-			absDBPath, err = filepath.Abs(dbPath)
-			if err != nil || safefs.CheckNoSymlinksAlong(absDBPath) != nil {
-				return coreboard.ParsedMarkdown{}, false
+		return coreboard.ParsedMarkdown{}, false
+	}
+	tables := make(map[string]bool, 5)
+	cols := make(map[string]map[string]bool, 5)
+	for _, row := range discRows {
+		switch mapStr(row, "_k") {
+		case "table":
+			if name := mapStr(row, "name"); name != "" {
+				tables[name] = true
+			}
+		case "col":
+			tbl := mapStr(row, "tbl")
+			name := mapStr(row, "name")
+			if tbl != "" && name != "" {
+				if cols[tbl] == nil {
+					cols[tbl] = make(map[string]bool)
+				}
+				cols[tbl][name] = true
 			}
 		}
-		rows, err = runSQLite3JSONImmutable(ctx, resolvedBin, absDBPath, sqlScript, queryTimeout)
-		if err != nil {
-			return coreboard.ParsedMarkdown{}, false
-		}
+	}
+	taskCols := cols["tasks"]
+	if !tables["tasks"] || !taskCols["id"] || !taskCols["status"] {
+		return coreboard.ParsedMarkdown{}, false
 	}
 
-	parsed := parseCoordTaskRows(rows)
+	sqlScript := buildCoordSQL(tables, cols)
+	rows, err := runCoordSQLite(ctx, root, resolvedBin, dbPath, sqlScript, queryTimeout)
+	if err != nil {
+		return coreboard.ParsedMarkdown{}, false
+	}
+
+	parsed := parseCoordRows(rows, nowISO)
 	parsed.Sanitize()
 	return parsed, true
 }
 
+func runCoordSQLite(ctx context.Context, root *os.Root, resolvedBin, dbPath, sqlScript string, timeout time.Duration) ([]map[string]any, error) {
+	rows, err := runSQLite3JSON(ctx, resolvedBin, dbPath, sqlScript, timeout)
+	if err == nil {
+		return rows, nil
+	}
+	if !coordSidecarsAbsent(root) {
+		return nil, err
+	}
+	absDBPath := dbPath
+	if !filepath.IsAbs(absDBPath) {
+		var absErr error
+		absDBPath, absErr = filepath.Abs(dbPath)
+		if absErr != nil || safefs.CheckNoSymlinksAlong(absDBPath) != nil {
+			return nil, err
+		}
+	}
+	return runSQLite3JSONImmutable(ctx, resolvedBin, absDBPath, sqlScript, timeout)
+}
+
 func coordSidecarsAbsent(root *os.Root) bool {
-	for _, sidecar := range [...]string{"coord.db-wal", "coord.db-shm"} {
+	for _, sidecar := range coordSidecarFiles {
 		_, err := root.Lstat(sidecar)
 		if !errors.Is(err, os.ErrNotExist) {
 			return false
@@ -123,49 +188,91 @@ func coordCapCol(col string, maxChars int) string {
 	return fmt.Sprintf("substr(COALESCE(CAST(%s AS TEXT), ''), 1, %d) AS %s", col, maxChars, col)
 }
 
-func buildCoordTasksSQL() string {
+func coordCapExpr(expr, alias string, maxChars int) string {
+	return fmt.Sprintf("substr(COALESCE(CAST(%s AS TEXT), ''), 1, %d) AS %s", expr, maxChars, alias)
+}
+
+func coordOptCol(cols map[string]bool, col string, maxChars int) string {
+	if !cols[col] {
+		return fmt.Sprintf("'' AS %s", col)
+	}
+	return coordCapCol(col, maxChars)
+}
+
+func coordOptExpr(cols map[string]bool, col, expr, alias string, maxChars int) string {
+	if !cols[col] {
+		return fmt.Sprintf("'' AS %s", alias)
+	}
+	return coordCapExpr(expr, alias, maxChars)
+}
+
+func buildCoordSQL(tables map[string]bool, cols map[string]map[string]bool) string {
+	var sql strings.Builder
+	sql.Grow(4096)
+
+	taskCols := cols["tasks"]
 	waitingCols := strings.Join([]string{
 		coordCapCol("id", 256),
-		coordCapCol("title", 2048),
-		coordCapCol("details", 2048),
+		coordOptCol(taskCols, "workstream", 256),
+		coordOptCol(taskCols, "title", 2048),
+		coordOptCol(taskCols, "details", 2048),
 		coordCapCol("status", 64),
-		coordCapCol("stage", 256),
+		coordOptCol(taskCols, "stage", 256),
+		coordOptCol(taskCols, "thread_ref", 256),
 	}, ", ")
 	workstreamCols := strings.Join([]string{
 		coordCapCol("id", 256),
-		coordCapCol("title", 2048),
-		coordCapCol("details", 2048),
+		coordOptCol(taskCols, "workstream", 256),
+		coordOptCol(taskCols, "title", 2048),
+		coordOptCol(taskCols, "details", 2048),
 		coordCapCol("status", 64),
-		coordCapCol("stage", 256),
-		coordCapCol("kind", 256),
-		coordCapCol("pool", 256),
-		coordCapCol("owner", 256),
-		coordCapCol("owned_paths", 1024),
-		coordCapCol("branch", 1024),
-		coordCapCol("pr_url", 1024),
-		coordCapCol("thread_ref", 256),
-		coordCapCol("blocked_by", 512),
-		coordCapCol("verification", 1024),
+		coordOptCol(taskCols, "stage", 256),
+		coordOptCol(taskCols, "kind", 256),
+		coordOptCol(taskCols, "pool", 256),
+		coordOptCol(taskCols, "owner", 256),
+		coordOptCol(taskCols, "owned_paths", 1024),
+		coordOptCol(taskCols, "branch", 1024),
+		coordOptCol(taskCols, "pr_url", 1024),
+		coordOptCol(taskCols, "thread_ref", 256),
+		coordOptCol(taskCols, "blocked_by", 512),
+		coordOptCol(taskCols, "verification", 1024),
 	}, ", ")
 	doneCols := strings.Join([]string{
 		coordCapCol("id", 256),
-		coordCapCol("title", 2048),
-		coordCapCol("details", 2048),
+		coordOptCol(taskCols, "workstream", 256),
+		coordOptCol(taskCols, "title", 2048),
+		coordOptCol(taskCols, "details", 2048),
 		coordCapCol("status", 64),
-		coordCapCol("branch", 1024),
-		coordCapCol("pr_url", 1024),
-		coordCapCol("requires_deploy", 16),
-		coordCapCol("verification", 1024),
-		coordCapCol("deployed_at", 256),
-		coordCapCol("updated_at", 256),
-		coordCapCol("completed_at", 256),
+		coordOptCol(taskCols, "branch", 1024),
+		coordOptCol(taskCols, "pr_url", 1024),
+		coordOptCol(taskCols, "requires_deploy", 16),
+		coordOptCol(taskCols, "verification", 1024),
+		coordOptCol(taskCols, "deployed_at", 256),
+		coordOptCol(taskCols, "updated_at", 256),
+		coordOptCol(taskCols, "completed_at", 256),
 	}, ", ")
 
-	return fmt.Sprintf(
+	waitingOrder := "id ASC"
+	workstreamOrderTail := "id ASC"
+	if taskCols["updated_at"] {
+		waitingOrder = "updated_at DESC, id ASC"
+		workstreamOrderTail = "updated_at DESC, id ASC"
+	}
+	doneOrder := "id ASC"
+	switch {
+	case taskCols["completed_at"] && taskCols["updated_at"]:
+		doneOrder = "COALESCE(NULLIF(trim(completed_at), ''), updated_at) DESC, id ASC"
+	case taskCols["completed_at"]:
+		doneOrder = "completed_at DESC, id ASC"
+	case taskCols["updated_at"]:
+		doneOrder = "updated_at DESC, id ASC"
+	}
+
+	fmt.Fprintf(&sql,
 		"SELECT 'waiting' AS _k, %s "+
 			"FROM tasks "+
 			"WHERE status = 'waiting' "+
-			"ORDER BY updated_at DESC, id ASC "+
+			"ORDER BY %s "+
 			"LIMIT %d;\n"+
 			"SELECT 'workstream' AS _k, %s "+
 			"FROM tasks "+
@@ -175,24 +282,135 @@ func buildCoordTasksSQL() string {
 			"WHEN 'ready' THEN 2 "+
 			"WHEN 'merged' THEN 3 "+
 			"WHEN 'queued' THEN 4 "+
-			"ELSE 5 END, updated_at DESC, id ASC "+
+			"ELSE 5 END, %s "+
 			"LIMIT %d;\n"+
 			"SELECT 'done' AS _k, %s "+
 			"FROM tasks "+
 			"WHERE status = 'done' "+
-			"ORDER BY COALESCE(NULLIF(trim(completed_at), ''), updated_at) DESC, id ASC "+
+			"ORDER BY %s "+
 			"LIMIT %d;\n",
-		waitingCols,
-		coordMaxWaitingTasks,
-		workstreamCols,
-		coordMaxWorkstreamTasks,
-		doneCols,
-		coordMaxDoneTasks,
+		waitingCols, waitingOrder, coordMaxWaitingTasks,
+		workstreamCols, workstreamOrderTail, coordMaxWorkstreamTasks,
+		doneCols, doneOrder, coordMaxDoneTasks,
 	)
+
+	wsCols := cols["workstreams"]
+	if tables["workstreams"] && wsCols["name"] {
+		wsOrder := "name ASC"
+		if wsCols["updated_at"] {
+			wsOrder = "updated_at DESC, name ASC"
+		}
+		fmt.Fprintf(&sql,
+			"SELECT 'workstream_meta' AS _k, %s, %s, %s "+
+				"FROM workstreams "+
+				"ORDER BY %s "+
+				"LIMIT %d;\n",
+			coordCapCol("name", 256),
+			coordOptCol(wsCols, "goal", 512),
+			coordOptCol(wsCols, "next_milestone", 256),
+			wsOrder,
+			coreboard.MaxWorkstreamSummaries,
+		)
+	}
+	if tables["workstreams"] && taskCols["workstream"] {
+		rollupOrder := "workstream ASC"
+		if taskCols["updated_at"] {
+			rollupOrder = "MAX(updated_at) DESC, workstream ASC"
+		}
+		fmt.Fprintf(&sql,
+			"SELECT 'ws_rollup' AS _k, %s, "+
+				"COUNT(*) AS total_count, "+
+				"SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done_count, "+
+				"SUM(CASE WHEN status = 'merged' THEN 1 ELSE 0 END) AS merged_count "+
+				"FROM tasks "+
+				"WHERE status != 'canceled' AND length(trim(COALESCE(CAST(workstream AS TEXT), ''))) > 0 "+
+				"GROUP BY workstream "+
+				"ORDER BY %s "+
+				"LIMIT %d;\n",
+			coordCapCol("workstream", 256),
+			rollupOrder,
+			coreboard.MaxWorkstreamSummaries,
+		)
+	}
+
+	lockCols := cols["locks"]
+	if tables["locks"] && lockCols["resource"] && lockCols["expires_at"] {
+		joinClause := ""
+		taskTitleExpr := "'' AS task_title"
+		if lockCols["task_id"] && taskCols["title"] {
+			joinClause = "LEFT JOIN tasks t ON t.id = l.task_id "
+			taskTitleExpr = coordCapExpr("t.title", "task_title", 512)
+		}
+		fmt.Fprintf(&sql,
+			"SELECT 'lock' AS _k, %s, %s, %s, %s, %s, %s "+
+				"FROM locks l "+
+				"%s"+
+				"ORDER BY l.expires_at ASC, l.resource ASC "+
+				"LIMIT %d;\n",
+			coordCapExpr("l.resource", "resource", 256),
+			coordOptExpr(lockCols, "owner", "l.owner", "owner", 256),
+			coordOptExpr(lockCols, "task_id", "l.task_id", "task_id", 256),
+			taskTitleExpr,
+			coordOptExpr(lockCols, "acquired_at", "l.acquired_at", "acquired_at", 64),
+			coordCapExpr("l.expires_at", "expires_at", 64),
+			joinClause,
+			coordMaxLockQueryRows,
+		)
+	}
+
+	annCols := cols["announce"]
+	if tables["announce"] && annCols["message"] {
+		annOrder := "rowid DESC"
+		switch {
+		case annCols["id"]:
+			annOrder = "id DESC"
+		case annCols["created_at"]:
+			annOrder = "created_at DESC"
+		}
+		fmt.Fprintf(&sql,
+			"SELECT 'announce' AS _k, %s, %s, %s, %s "+
+				"FROM announce "+
+				"ORDER BY %s "+
+				"LIMIT %d;\n",
+			coordOptCol(annCols, "author", 128),
+			coordOptCol(annCols, "scope", 128),
+			coordCapCol("message", 2048),
+			coordOptCol(annCols, "created_at", 64),
+			annOrder,
+			coordMaxAnnounceRows,
+		)
+	}
+
+	noteCols := cols["notes"]
+	if tables["notes"] && noteCols["message"] {
+		noteOrder := "rowid DESC"
+		switch {
+		case noteCols["id"]:
+			noteOrder = "id DESC"
+		case noteCols["created_at"]:
+			noteOrder = "created_at DESC"
+		}
+		fmt.Fprintf(&sql,
+			"SELECT 'note' AS _k, %s, %s, %s, %s, %s "+
+				"FROM notes "+
+				"ORDER BY %s "+
+				"LIMIT %d;\n",
+			coordOptCol(noteCols, "author", 128),
+			coordOptCol(noteCols, "task_id", 128),
+			coordOptCol(noteCols, "topic", 128),
+			coordCapCol("message", 2048),
+			coordOptCol(noteCols, "created_at", 64),
+			noteOrder,
+			coordMaxNoteRows,
+		)
+	}
+
+	return sql.String()
 }
 
 type coordTaskRow struct {
 	id             string
+	workstream     string
 	title          string
 	details        string
 	status         string
@@ -215,6 +433,7 @@ type coordTaskRow struct {
 func decodeCoordTaskRow(row map[string]any) coordTaskRow {
 	return coordTaskRow{
 		id:             strings.TrimSpace(mapStr(row, "id")),
+		workstream:     strings.TrimSpace(mapStr(row, "workstream")),
 		title:          strings.TrimSpace(mapStr(row, "title")),
 		details:        strings.TrimSpace(mapStr(row, "details")),
 		status:         strings.ToLower(strings.TrimSpace(mapStr(row, "status"))),
@@ -243,35 +462,200 @@ func mapBoolInt(m map[string]any, key string) bool {
 	return s == "1" || s == "true"
 }
 
-func parseCoordTaskRows(rows []map[string]any) coreboard.ParsedMarkdown {
+type wsMetaEntry struct {
+	name          string
+	nextMilestone string
+}
+
+type wsRollupEntry struct {
+	name        string
+	totalCount  uint32
+	doneCount   uint32
+	mergedCount uint32
+}
+
+func parseCoordRows(rows []map[string]any, nowISO string) coreboard.ParsedMarkdown {
 	var out coreboard.ParsedMarkdown
+	var wsMetaOrder []string
+	wsMetaByName := make(map[string]wsMetaEntry)
+	var wsRollupOrder []string
+	wsRollupByName := make(map[string]wsRollupEntry)
+	var notes []coreboard.AgentNote
+
 	for _, raw := range rows {
-		kindTag := mapStr(raw, "_k")
-		if kindTag != "waiting" && kindTag != "workstream" && kindTag != "done" {
-			continue
-		}
-		t := decodeCoordTaskRow(raw)
-		if t.id == "" && t.title == "" {
-			continue
-		}
-		switch t.status {
-		case "waiting":
-			appendCoordWaiting(&out, &t)
-		case "working":
-			appendCoordWorking(&out, &t)
-		case "ready":
-			appendCoordReady(&out, &t)
-		case "merged":
-			appendCoordMerged(&out, &t)
-		case "queued":
-			appendCoordQueued(&out, &t)
-		case "done":
-			appendCoordDone(&out, &t)
-		default:
-			// Explicitly ignore canceled or unknown statuses.
+		switch mapStr(raw, "_k") {
+		case "waiting", "workstream", "done":
+			t := decodeCoordTaskRow(raw)
+			if t.id == "" && t.title == "" {
+				continue
+			}
+			switch t.status {
+			case "waiting":
+				appendCoordWaiting(&out, &t)
+			case "working":
+				appendCoordWorking(&out, &t)
+			case "ready":
+				appendCoordReady(&out, &t)
+			case "merged":
+				appendCoordMerged(&out, &t)
+			case "queued":
+				appendCoordQueued(&out, &t)
+			case "done":
+				appendCoordDone(&out, &t)
+			default:
+				// Explicitly ignore canceled or unknown statuses.
+			}
+		case "workstream_meta":
+			name := strings.TrimSpace(mapStr(raw, "name"))
+			if name == "" {
+				continue
+			}
+			if _, seen := wsMetaByName[name]; !seen {
+				wsMetaOrder = append(wsMetaOrder, name)
+			}
+			wsMetaByName[name] = wsMetaEntry{
+				name:          name,
+				nextMilestone: strings.TrimSpace(mapStr(raw, "next_milestone")),
+			}
+		case "ws_rollup":
+			name := strings.TrimSpace(mapStr(raw, "workstream"))
+			total := mapUint32(raw, "total_count")
+			if name == "" || total == 0 {
+				continue
+			}
+			if _, seen := wsRollupByName[name]; !seen {
+				wsRollupOrder = append(wsRollupOrder, name)
+			}
+			wsRollupByName[name] = wsRollupEntry{
+				name:        name,
+				totalCount:  total,
+				doneCount:   mapUint32(raw, "done_count"),
+				mergedCount: mapUint32(raw, "merged_count"),
+			}
+		case "lock":
+			if len(out.ActiveLocks) >= coreboard.MaxActiveLocks {
+				continue
+			}
+			resource := strings.TrimSpace(mapStr(raw, "resource"))
+			expiresAt := strings.TrimSpace(mapStr(raw, "expires_at"))
+			if resource == "" || !coreboard.IsTimestampAfter(expiresAt, nowISO) {
+				continue
+			}
+			out.ActiveLocks = append(out.ActiveLocks, coreboard.ActiveLock{
+				Resource:   resource,
+				Owner:      strings.TrimSpace(mapStr(raw, "owner")),
+				TaskID:     strings.TrimSpace(mapStr(raw, "task_id")),
+				TaskTitle:  strings.TrimSpace(mapStr(raw, "task_title")),
+				AcquiredAt: strings.TrimSpace(mapStr(raw, "acquired_at")),
+				ExpiresAt:  expiresAt,
+			})
+		case "announce":
+			if note, ok := buildRedactedAgentNote(
+				coreboard.AgentNoteAnnounce,
+				mapStr(raw, "author"),
+				mapStr(raw, "scope"),
+				"",
+				mapStr(raw, "message"),
+				mapStr(raw, "created_at"),
+			); ok {
+				notes = append(notes, note)
+			}
+		case "note":
+			if note, ok := buildRedactedAgentNote(
+				coreboard.AgentNoteEntry,
+				mapStr(raw, "author"),
+				mapStr(raw, "topic"),
+				mapStr(raw, "task_id"),
+				mapStr(raw, "message"),
+				mapStr(raw, "created_at"),
+			); ok {
+				notes = append(notes, note)
+			}
 		}
 	}
+
+	// Assemble workstream summaries in stable order: workstreams table order first, then any additional roll-ups.
+	seenWS := make(map[string]bool)
+	orderedWS := make([]string, 0, len(wsMetaOrder)+len(wsRollupOrder))
+	for _, name := range wsMetaOrder {
+		if !seenWS[name] {
+			seenWS[name] = true
+			orderedWS = append(orderedWS, name)
+		}
+	}
+	for _, name := range wsRollupOrder {
+		if !seenWS[name] {
+			seenWS[name] = true
+			orderedWS = append(orderedWS, name)
+		}
+	}
+	for _, name := range orderedWS {
+		if len(out.WorkstreamSummaries) >= coreboard.MaxWorkstreamSummaries {
+			break
+		}
+		roll, hasRoll := wsRollupByName[name]
+		if !hasRoll || roll.totalCount == 0 {
+			continue
+		}
+		status := coreboard.SummaryInProgress
+		switch {
+		case roll.doneCount >= roll.totalCount:
+			status = coreboard.SummaryLive
+		case roll.mergedCount > 0:
+			status = coreboard.SummaryReadyToDeploy
+		}
+		meta := wsMetaByName[name]
+		out.WorkstreamSummaries = append(out.WorkstreamSummaries, coreboard.WorkstreamSummary{
+			Slug:          coreboard.SlugifyWorkstream(name),
+			Title:         name,
+			Status:        status,
+			DoneCount:     roll.doneCount,
+			TotalCount:    roll.totalCount,
+			MergedCount:   roll.mergedCount,
+			NextMilestone: meta.nextMilestone,
+		})
+	}
+
+	if len(notes) > 0 {
+		slices.SortStableFunc(notes, func(a, b coreboard.AgentNote) int {
+			if c := cmp.Compare(b.CreatedAt, a.CreatedAt); c != 0 {
+				return c
+			}
+			if a.Kind != b.Kind {
+				if a.Kind == coreboard.AgentNoteAnnounce {
+					return -1
+				}
+				return 1
+			}
+			return 0
+		})
+		if len(notes) > coreboard.MaxAgentNotes {
+			notes = notes[:coreboard.MaxAgentNotes]
+		}
+		out.AgentNotes = notes
+	}
+
 	return out
+}
+
+func buildRedactedAgentNote(kind coreboard.AgentNoteKind, author, topic, taskID, message, createdAt string) (coreboard.AgentNote, bool) {
+	msgClean, rMsg := coreboard.RedactSecrets(strings.TrimSpace(message))
+	if strings.TrimSpace(msgClean) == "" {
+		return coreboard.AgentNote{}, false
+	}
+	authorClean, rAuthor := coreboard.RedactSecrets(strings.TrimSpace(author))
+	topicClean, rTopic := coreboard.RedactSecrets(strings.TrimSpace(topic))
+	taskClean, rTask := coreboard.RedactSecrets(strings.TrimSpace(taskID))
+	createdClean, rCreated := coreboard.RedactSecrets(strings.TrimSpace(createdAt))
+	return coreboard.AgentNote{
+		Kind:      kind,
+		Author:    authorClean,
+		Topic:     topicClean,
+		TaskID:    taskClean,
+		Message:   msgClean,
+		CreatedAt: createdClean,
+		Redacted:  rMsg || rAuthor || rTopic || rTask || rCreated,
+	}, true
 }
 
 func appendCoordWaiting(out *coreboard.ParsedMarkdown, t *coordTaskRow) {
@@ -293,9 +677,11 @@ func appendCoordWaiting(out *coreboard.ParsedMarkdown, t *coordTaskRow) {
 	}
 	detail := combineCoordStageAndNotes(t.stage, detailsClean, "waiting")
 	out.WaitingOnYou = append(out.WaitingOnYou, coreboard.WaitingOnYouItem{
-		Headline: headline,
-		Detail:   detail,
-		Choices:  choices,
+		Headline:       headline,
+		Detail:         detail,
+		Choices:        choices,
+		WorkstreamName: nonEmptyPtr(t.workstream),
+		ThreadRef:      nonEmptyPtr(t.threadRef),
 	})
 }
 
@@ -305,15 +691,16 @@ func appendCoordWorking(out *coreboard.ParsedMarkdown, t *coordTaskRow) {
 	}
 	prNum, prURL := extractPRFromFields(t.prURL, t.branch, t.details)
 	out.Workstreams = append(out.Workstreams, coreboard.Workstream{
-		ID:         t.id,
-		Title:      t.title,
-		Phase:      coreboard.WorkstreamWorking,
-		OwnedPaths: nonEmptyPtr(t.ownedPaths),
-		Branch:     nonEmptyPtr(t.branch),
-		ThreadRef:  firstNonEmptyPtr(t.threadRef, t.owner),
-		PRNumber:   prNum,
-		PRURL:      prURL,
-		Notes:      combineCoordStageAndNotes(t.stage, t.details, "working"),
+		ID:             t.id,
+		WorkstreamName: nonEmptyPtr(t.workstream),
+		Title:          t.title,
+		Phase:          coreboard.WorkstreamWorking,
+		OwnedPaths:     nonEmptyPtr(t.ownedPaths),
+		Branch:         nonEmptyPtr(t.branch),
+		ThreadRef:      firstNonEmptyPtr(t.threadRef, t.owner),
+		PRNumber:       prNum,
+		PRURL:          prURL,
+		Notes:          combineCoordStageAndNotes(t.stage, t.details, "working"),
 	})
 }
 
@@ -323,17 +710,18 @@ func appendCoordReady(out *coreboard.ParsedMarkdown, t *coordTaskRow) {
 	}
 	prNum, prURL := extractPRFromFields(t.prURL, t.branch, t.details)
 	out.Workstreams = append(out.Workstreams, coreboard.Workstream{
-		ID:           t.id,
-		Title:        t.title,
-		Phase:        coreboard.WorkstreamReadyForReview,
-		OwnedPaths:   nonEmptyPtr(t.ownedPaths),
-		Branch:       nonEmptyPtr(t.branch),
-		ThreadRef:    firstNonEmptyPtr(t.threadRef, t.owner),
-		PRNumber:     prNum,
-		PRURL:        prURL,
-		Verification: nonEmptyPtr(t.verification),
-		ReviewStatus: nonEmptyPtr(t.stage),
-		Notes:        nonEmptyPtr(t.details),
+		ID:             t.id,
+		WorkstreamName: nonEmptyPtr(t.workstream),
+		Title:          t.title,
+		Phase:          coreboard.WorkstreamReadyForReview,
+		OwnedPaths:     nonEmptyPtr(t.ownedPaths),
+		Branch:         nonEmptyPtr(t.branch),
+		ThreadRef:      firstNonEmptyPtr(t.threadRef, t.owner),
+		PRNumber:       prNum,
+		PRURL:          prURL,
+		Verification:   nonEmptyPtr(t.verification),
+		ReviewStatus:   nonEmptyPtr(t.stage),
+		Notes:          nonEmptyPtr(t.details),
 	})
 }
 
@@ -348,16 +736,17 @@ func appendCoordMerged(out *coreboard.ParsedMarkdown, t *coordTaskRow) {
 		notes = &fallback
 	}
 	out.Workstreams = append(out.Workstreams, coreboard.Workstream{
-		ID:           t.id,
-		Title:        t.title,
-		Phase:        coreboard.WorkstreamMergedAwaitingDeploy,
-		OwnedPaths:   nonEmptyPtr(t.ownedPaths),
-		Branch:       nonEmptyPtr(t.branch),
-		ThreadRef:    firstNonEmptyPtr(t.threadRef, t.owner),
-		PRNumber:     prNum,
-		PRURL:        prURL,
-		Verification: nonEmptyPtr(t.verification),
-		Notes:        notes,
+		ID:             t.id,
+		WorkstreamName: nonEmptyPtr(t.workstream),
+		Title:          t.title,
+		Phase:          coreboard.WorkstreamMergedAwaitingDeploy,
+		OwnedPaths:     nonEmptyPtr(t.ownedPaths),
+		Branch:         nonEmptyPtr(t.branch),
+		ThreadRef:      firstNonEmptyPtr(t.threadRef, t.owner),
+		PRNumber:       prNum,
+		PRURL:          prURL,
+		Verification:   nonEmptyPtr(t.verification),
+		Notes:          notes,
 	})
 }
 
@@ -386,13 +775,14 @@ func appendCoordQueued(out *coreboard.ParsedMarkdown, t *coordTaskRow) {
 		notes = &joined
 	}
 	out.Workstreams = append(out.Workstreams, coreboard.Workstream{
-		ID:         t.id,
-		Title:      t.title,
-		Phase:      coreboard.WorkstreamBlocked,
-		OwnedPaths: nonEmptyPtr(t.ownedPaths),
-		Branch:     nonEmptyPtr(t.branch),
-		ThreadRef:  firstNonEmptyPtr(t.threadRef, t.owner),
-		Notes:      notes,
+		ID:             t.id,
+		WorkstreamName: nonEmptyPtr(t.workstream),
+		Title:          t.title,
+		Phase:          coreboard.WorkstreamBlocked,
+		OwnedPaths:     nonEmptyPtr(t.ownedPaths),
+		Branch:         nonEmptyPtr(t.branch),
+		ThreadRef:      firstNonEmptyPtr(t.threadRef, t.owner),
+		Notes:          notes,
 	})
 }
 
@@ -420,13 +810,14 @@ func appendCoordDone(out *coreboard.ParsedMarkdown, t *coordTaskRow) {
 		notesStr = deployNote
 	}
 	out.RecentDone = append(out.RecentDone, coreboard.DoneItem{
-		ID:          t.id,
-		Title:       t.title,
-		PROrCommit:  firstNonEmptyPtr(t.prURL, t.branch),
-		PRNumber:    prNum,
-		PRURL:       prURL,
-		Notes:       nonEmptyPtr(notesStr),
-		CompletedAt: firstNonEmptyPtr(t.completedAt, t.updatedAt),
+		ID:             t.id,
+		WorkstreamName: nonEmptyPtr(t.workstream),
+		Title:          t.title,
+		PROrCommit:     firstNonEmptyPtr(t.prURL, t.branch),
+		PRNumber:       prNum,
+		PRURL:          prURL,
+		Notes:          nonEmptyPtr(notesStr),
+		CompletedAt:    firstNonEmptyPtr(t.completedAt, t.updatedAt),
 	})
 }
 

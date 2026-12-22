@@ -660,3 +660,192 @@ func TestThreadContextValidationSanitizeAndContentEq(t *testing.T) {
 		t.Fatalf("proportional trim collapsed escaped payload too aggressively: got %d bytes, want > 10 KiB", len(escapedCtx.Messages[0].Text))
 	}
 }
+
+func TestCoordExtrasValidationRedactionAndCompat(t *testing.T) {
+	t.Parallel()
+
+	clean, didClean := RedactSecrets("Startup tests passed on retry.\r\nAll green.")
+	if didClean || clean != "Startup tests passed on retry.\nAll green." {
+		t.Fatalf("expected clean text unredacted, got (%q, %v)", clean, didClean)
+	}
+	masked, didMask := RedactSecrets("Header leaked ghp_1234567890abcdef1234567890abcdef during retry")
+	if !didMask || strings.Contains(masked, "ghp_") || !strings.Contains(masked, "••••") {
+		t.Fatalf("expected secret masked with didRedact=true, got (%q, %v)", masked, didMask)
+	}
+
+	if !IsTimestampAfter("2026-12-21T12:15:00Z", "2026-12-21T12:00:00Z") {
+		t.Fatal("expected future timestamp to be after nowISO")
+	}
+	if IsTimestampAfter("2026-12-21T11:59:59Z", "2026-12-21T12:00:00Z") {
+		t.Fatal("expected past timestamp not to be after nowISO")
+	}
+	if IsTimestampAfter("not-a-timestamp", "2026-12-21T12:00:00Z") {
+		t.Fatal("expected invalid timestamp not to be after nowISO")
+	}
+
+	rep := MachineReport{
+		SchemaVersion: SchemaVersion,
+		MachineID:     "devbox",
+		MachineName:   "Devbox",
+		CollectedAt:   100,
+		WorkstreamSummaries: []WorkstreamSummary{
+			{
+				ProjectID:     "p1",
+				Title:         "Offline Sync",
+				Status:        SummaryReadyToDeploy,
+				DoneCount:     3,
+				TotalCount:    5,
+				MergedCount:   2,
+				NextMilestone: "Ship v2.4",
+			},
+		},
+		ActiveLocks: []ActiveLock{
+			{
+				ProjectID: "p1",
+				Resource:  "mac-build",
+				Owner:     "worker-1",
+				TaskID:    "T-1",
+				TaskTitle: "Signing the Mac app",
+				ExpiresAt: "2026-12-21T12:15:00Z",
+			},
+		},
+		AgentNotes: []AgentNote{
+			{
+				ProjectID: "p1",
+				Kind:      AgentNoteEntry,
+				Author:    "worker-1",
+				Topic:     "Tests",
+				Message:   "Log header scrubbed: ghp_1234567890abcdef1234567890abcdef",
+				CreatedAt: "2026-12-21T12:01:00Z",
+			},
+			{
+				ProjectID: "p1",
+				Kind:      AgentNoteAnnounce,
+				Author:    "coordinator",
+				Topic:     "Release",
+				Message:   "Holding DB migrations until beta ships.",
+				CreatedAt: "2026-12-21T12:02:00Z",
+			},
+		},
+	}
+	rep.Sanitize()
+	if err := rep.Validate(); err != nil {
+		t.Fatalf("sanitized report with coord extras failed Validate: %v", err)
+	}
+	if rep.WorkstreamSummaries[0].Slug != "offline-sync" {
+		t.Fatalf("expected auto-slugged offline-sync, got %q", rep.WorkstreamSummaries[0].Slug)
+	}
+	if !rep.AgentNotes[0].Redacted || strings.Contains(rep.AgentNotes[0].Message, "ghp_") {
+		t.Fatalf("expected first note redacted with flag, got %+v", rep.AgentNotes[0])
+	}
+	if rep.AgentNotes[1].Redacted {
+		t.Fatalf("expected clean note Redacted=false, got %+v", rep.AgentNotes[1])
+	}
+
+	// Backward compatibility: older daemon JSON without new fields still unmarshals and validates.
+	legacyJSON := `{"schema_version":1,"machine_id":"old-box","machine_name":"Old Box","collected_at":42,"remote_actions_enabled":false,"projects":[],"threads":[],"waiting_on_you":[],"workstreams":[],"recent_done":[]}`
+	var legacy MachineReport
+	if err := json.Unmarshal([]byte(legacyJSON), &legacy); err != nil {
+		t.Fatalf("unmarshal legacy report: %v", err)
+	}
+	if err := legacy.Validate(); err != nil {
+		t.Fatalf("legacy report Validate: %v", err)
+	}
+	if len(legacy.WorkstreamSummaries) != 0 || len(legacy.ActiveLocks) != 0 || len(legacy.AgentNotes) != 0 {
+		t.Fatalf("expected empty coord extras on legacy report")
+	}
+
+	// Secret redaction matrix across multiline PEM keys, Bearer tokens, URL userinfo,
+	// env assignments, and JSON-escaped credentials in RedactSecrets and MachineReport.Sanitize().
+	pemKey := "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE KEY-----" // pre-commit:allow-secret
+	urlUserinfo := "postgres://" + "admin:supersecretpass99@db.example.internal:5432/prod"
+	envSecret := "API_KEY=" + "sk_" + "live_9876543210abcdef9876543210abcdef"
+	bearerVal := "Bearer " + "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig"
+	jsonEscaped := `{"token":"` + "ghp_" + `1234567890abcdef1234567890abcdef","ok":true}`
+	secretCases := []struct {
+		name      string
+		input     string
+		forbidden string
+	}{
+		{name: "multiline_pem", input: "Key:\n" + pemKey + "\nDone", forbidden: "MIIEvQIBADAN"},
+		{name: "bearer_token", input: "Authorization: " + bearerVal, forbidden: "eyJhbGciOiJIUzI1NiIs"},
+		{name: "url_userinfo", input: urlUserinfo, forbidden: "supersecretpass99"},
+		{name: "env_assignment", input: envSecret, forbidden: "9876543210abcdef"},
+		{name: "json_escaped", input: jsonEscaped, forbidden: "ghp_1234567890"},
+	}
+	for _, sc := range secretCases {
+		got, did := RedactSecrets(sc.input)
+		if !did || strings.Contains(got, sc.forbidden) {
+			t.Errorf("RedactSecrets(%s): did=%v got=%q still contains %q", sc.name, did, got, sc.forbidden)
+		}
+	}
+
+	dirtyRep := MachineReport{
+		SchemaVersion: SchemaVersion,
+		MachineID:     "devbox",
+		MachineName:   "Devbox",
+		CollectedAt:   101,
+		WorkstreamSummaries: []WorkstreamSummary{
+			{
+				ProjectID:     "p1",
+				Title:         "Auth " + envSecret,
+				Status:        SummaryInProgress,
+				DoneCount:     1,
+				TotalCount:    2,
+				NextMilestone: "Deploy " + urlUserinfo,
+			},
+		},
+		ActiveLocks: []ActiveLock{
+			{
+				ProjectID: "p1",
+				Resource:  "mac-build",
+				Owner:     bearerVal,
+				TaskID:    "T-9",
+				TaskTitle: "Rotate " + jsonEscaped,
+				ExpiresAt: "2026-12-21T12:15:00Z",
+			},
+		},
+		AgentNotes: []AgentNote{
+			{
+				ProjectID: "p1",
+				Kind:      AgentNoteEntry,
+				Author:    "worker-1",
+				Topic:     "TLS",
+				Message:   "Found key:\n" + pemKey,
+				CreatedAt: "2026-12-21T12:05:00Z",
+			},
+		},
+	}
+	dirtyRep.Sanitize()
+	if err := dirtyRep.Validate(); err != nil {
+		t.Fatalf("dirtyRep Validate after Sanitize: %v", err)
+	}
+	if strings.Contains(dirtyRep.WorkstreamSummaries[0].Title, "sk_live_") ||
+		strings.Contains(dirtyRep.WorkstreamSummaries[0].NextMilestone, "supersecretpass99") {
+		t.Fatalf("WorkstreamSummary leaked secret: %+v", dirtyRep.WorkstreamSummaries[0])
+	}
+	if strings.Contains(dirtyRep.ActiveLocks[0].Owner, "eyJhbGciOiJIUzI1NiIs") ||
+		strings.Contains(dirtyRep.ActiveLocks[0].TaskTitle, "ghp_1234567890") {
+		t.Fatalf("ActiveLock leaked secret: %+v", dirtyRep.ActiveLocks[0])
+	}
+	if !dirtyRep.AgentNotes[0].Redacted || strings.Contains(dirtyRep.AgentNotes[0].Message, "MIIEvQIBADAN") {
+		t.Fatalf("AgentNote leaked PEM key or missed Redacted=true: %+v", dirtyRep.AgentNotes[0])
+	}
+
+	// Waiting table in board.md extracts optional thread / thread_ref column.
+	waitingMD := "## Waiting on You\n" +
+		"| ID | Task | Thread | Notes |\n" +
+		"|---|---|---|---|\n" +
+		"| W-1 | Approve release | `thr-wait-1` | Needs sign-off |\n" +
+		"| W-2 | Pick color | `t3:thr-wait-2` | Blue or green |\n"
+	parsedWait := ParseMarkdown(waitingMD)
+	if len(parsedWait.WaitingOnYou) != 2 {
+		t.Fatalf("expected 2 waiting items, got %+v", parsedWait.WaitingOnYou)
+	}
+	if parsedWait.WaitingOnYou[0].ThreadRef == nil || *parsedWait.WaitingOnYou[0].ThreadRef != "thr-wait-1" {
+		t.Fatalf("expected W-1 ThreadRef=thr-wait-1, got %v", parsedWait.WaitingOnYou[0].ThreadRef)
+	}
+	if parsedWait.WaitingOnYou[1].ThreadRef == nil || *parsedWait.WaitingOnYou[1].ThreadRef != "t3:thr-wait-2" {
+		t.Fatalf("expected W-2 ThreadRef=t3:thr-wait-2, got %v", parsedWait.WaitingOnYou[1].ThreadRef)
+	}
+}

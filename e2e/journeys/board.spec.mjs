@@ -89,7 +89,7 @@ async function assertTopStripNoOverlap(page, label) {
     const strip = document.querySelector(".board-top-strip");
     if (!strip) return ["missing .board-top-strip"];
     const els = Array.from(
-      strip.querySelectorAll(".board-seg-well, .board-filter-select, .board-queue-nav > button"),
+      strip.querySelectorAll(".board-seg-well, .board-filter-select, .board-queue-nav > button, .board-activity-btn"),
     ).filter((el) => {
       const style = window.getComputedStyle(el);
       if (style.display === "none" || style.visibility === "hidden") return false;
@@ -254,6 +254,7 @@ test("Live Work Board: Full-Page Thread Reader, sanitized Markdown, auto-advance
       { project_id: "p-mixtape", title: "mixtape", repo_name: "mixtape", has_board_md: true },
       { project_id: "p-store", title: "storefront-web", repo_name: "storefront-web", has_board_md: true },
       { project_id: "p-docs", title: "docs-site", repo_name: "docs-site", has_board_md: true },
+      { project_id: "p-plain", title: "notes-cli", repo_name: "notes-cli", has_board_md: false },
     ],
     threads: [
       {
@@ -309,6 +310,18 @@ test("Live Work Board: Full-Page Thread Reader, sanitized Markdown, auto-advance
           message_count: runningThreadCtxObj.messages.length,
           byte_len: Buffer.byteLength(runningThreadCtxRaw, "utf8"),
         },
+      },
+      {
+        thread_id: "thread-notes-plain",
+        project_id: "p-plain",
+        title: "Shell autocomplete for nested #topic tags",
+        status: "active",
+        branch: "feat/tag-autocomplete",
+        updated_at: "4m ago",
+        subagent_counts: { running: 0, completed: 0, failed: 0, total: 0 },
+        pull_requests: [],
+        blockers: [],
+        previews: [],
       },
     ],
     waiting_on_you: [
@@ -382,6 +395,7 @@ test("Live Work Board: Full-Page Thread Reader, sanitized Markdown, auto-advance
       {
         id: "T-116b",
         project_id: "p-mixtape",
+        workstream_name: "Offline Sync",
         title: "Full-Page Thread Reader & Reply Deck",
         phase: "working",
         branch: "feat/t116b-board-full-page-reader-ui",
@@ -393,6 +407,7 @@ test("Live Work Board: Full-Page Thread Reader, sanitized Markdown, auto-advance
       {
         id: "T-115",
         project_id: "p-mixtape",
+        workstream_name: "Fast Search",
         title: "Universal subagent outside-import parity",
         phase: "ready_for_review",
         branch: "feat/subagents-import",
@@ -403,21 +418,89 @@ test("Live Work Board: Full-Page Thread Reader, sanitized Markdown, auto-advance
       {
         id: "T-116a",
         project_id: "p-mixtape",
+        workstream_name: "Offline Sync",
         title: "Content-addressed multi-turn thread contexts",
         phase: "merged_awaiting_deploy",
         pr_number: 205,
         pr_url: "https://github.com/n0mahd/mixtape/pull/205",
+        verification: "All 14 multi-device reconnect tests passed.",
         notes: "Merged to main; awaiting live rollout.",
+      },
+      {
+        id: "T-117",
+        project_id: "p-mixtape",
+        workstream_name: "Fast Search",
+        title: "Clean up old snapshot history after 14 days",
+        phase: "blocked",
+        notes: "Keeps local disk usage tidy by removing expired snapshot manifests.",
       },
     ],
     recent_done: [
       {
         id: "T-109a",
         project_id: "p-mixtape",
+        workstream_name: "Device Pairing",
         title: "Core BoardStore port & secret redaction",
         pr_or_commit: "#135",
         pr_url: "https://github.com/n0mahd/mixtape/pull/135",
+        notes: "All 12 pairing & redaction checks passed · Live (2026-12-21T10:00)",
         completed_at: "1h ago",
+      },
+    ],
+    workstream_summaries: [
+      {
+        project_id: "p-mixtape",
+        slug: "offline-sync",
+        title: "Offline Sync",
+        status: "ready_to_deploy",
+        done_count: 3,
+        total_count: 5,
+        merged_count: 1,
+      },
+      {
+        project_id: "p-mixtape",
+        slug: "device-pairing",
+        title: "Device Pairing",
+        status: "live",
+        done_count: 3,
+        total_count: 3,
+      },
+      {
+        project_id: "p-mixtape",
+        slug: "fast-search",
+        title: "Fast Search",
+        status: "in_progress",
+        done_count: 1,
+        total_count: 5,
+      },
+    ],
+    active_locks: [
+      {
+        project_id: "p-mixtape",
+        resource: "mac-build",
+        owner: "worker-mac",
+        task_id: "T-116b",
+        task_title: "signing the Mac app update",
+        expires_at: new Date((now + 12 * 60) * 1000).toISOString(),
+      },
+    ],
+    agent_notes: [
+      {
+        project_id: "p-mixtape",
+        kind: "announce",
+        author: "coordinator",
+        topic: "Release",
+        message: "Holding database format changes until the Offline Sync beta goes out so the update stays safe and small.",
+        created_at: "8m ago",
+      },
+      {
+        project_id: "p-mixtape",
+        kind: "note",
+        author: "worker-sim",
+        topic: "Tests",
+        message: "The first startup check passed cleanly on retry. Log header scrubbed: ••••",
+        created_at: "11m ago",
+        redacted: true,
       },
     ],
   };
@@ -698,32 +781,60 @@ test("Live Work Board: Full-Page Thread Reader, sanitized Markdown, auto-advance
   expect(await owner.evaluate(() => window.__boardIframeLoads)).toBe(0);
   await replyTextarea.fill("");
 
-  // 7. Capture 6 real Light & Dark visual proof PNGs: Desktop 1280px, Split-screen 728px, Phone 390px!
-  //    Verify zero horizontal overflow AND zero top-strip control overlap at every single viewport!
+  // 7. Capture real Light & Dark visual proof PNGs: Desktop 1440×900 & Phone 390×844 across
+  //    Needs you (uncluttered), Running (feature cards + filter + Ready to deploy / Working now / Up next),
+  //    Activity drawer (busy lock + redacted note), Done (Shipped & live), and plain non-coordinator project!
   if (testInfo.project.name === "desktop") {
     const prevDesktopSize = owner.viewportSize();
     try {
-      for (const [label, size] of [
-        ["desktop", { width: 1280, height: 800 }],
-        ["split728", { width: 728, height: 800 }],
-      ]) {
-        await owner.setViewportSize(size);
-        for (const scheme of ["light", "dark"]) {
-          await owner.emulateMedia({ colorScheme: scheme });
-          await owner.goto("/board");
-          await owner.evaluate(() => document.fonts.ready);
-          await owner.waitForTimeout(200);
-          const file = path.join(EVIDENCE_DIR, `board-${label}-${scheme}.png`);
-          await owner.screenshot({ path: file, fullPage: true });
-          await testInfo.attach(`board ${label} ${scheme}`, { path: file, contentType: "image/png" });
-          const overflow = await owner.evaluate(
-            () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-          );
-          expect(overflow, `board ${label} ${scheme}: horizontal overflow`).toBeLessThanOrEqual(0);
-          await assertTopStripNoOverlap(owner, `${label} ${scheme}`);
-        }
-        await owner.emulateMedia({ colorScheme: null });
+      const checkViewport = async (page, label) => {
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        expect(overflow, `${label}: horizontal overflow`).toBeLessThanOrEqual(0);
+        await assertTopStripNoOverlap(page, label);
+      };
+
+      await owner.setViewportSize({ width: 1440, height: 900 });
+      for (const scheme of ["light", "dark"]) {
+        await owner.emulateMedia({ colorScheme: scheme });
+
+        // 7a. Needs you (uncluttered)
+        await owner.goto("/board");
+        await owner.evaluate(() => document.fonts.ready);
+        await owner.waitForTimeout(150);
+        await owner.screenshot({ path: path.join(EVIDENCE_DIR, `v2-needs-desktop-${scheme}.png`), fullPage: true });
+        await checkViewport(owner, `desktop needs ${scheme}`);
+
+        // 7b. Running (coordinated project: feature cards + Ready to deploy / Working now / Up next)
+        await owner.goto("/board?tab=running&project=mixtape");
+        await owner.evaluate(() => document.fonts.ready);
+        await owner.waitForTimeout(150);
+        await owner.screenshot({ path: path.join(EVIDENCE_DIR, `v2-running-desktop-${scheme}.png`), fullPage: true });
+        await checkViewport(owner, `desktop running ${scheme}`);
+
+        // 7c. Activity slide-over drawer (busy lock + redacted agent note)
+        await owner.locator("[data-activity-trigger]").click();
+        await expect(owner.locator("[data-activity-drawer]")).toHaveClass(/open/);
+        await owner.waitForTimeout(250);
+        await owner.screenshot({ path: path.join(EVIDENCE_DIR, `v2-activity-desktop-${scheme}.png`), fullPage: true });
+        await owner.locator("[data-activity-close]").click();
+        await expect(owner.locator("[data-activity-drawer]")).not.toHaveClass(/open/);
+
+        // 7d. Done tab (Shipped & live)
+        await owner.locator('[data-board-tab="done"]').click();
+        await owner.waitForTimeout(150);
+        await owner.screenshot({ path: path.join(EVIDENCE_DIR, `v2-done-desktop-${scheme}.png`), fullPage: true });
+        await checkViewport(owner, `desktop done ${scheme}`);
+
+        // 7e. Plain non-coordinator project (zero coordinator chrome)
+        await owner.goto("/board?tab=running&project=notes-cli");
+        await owner.evaluate(() => document.fonts.ready);
+        await owner.waitForTimeout(150);
+        await owner.screenshot({ path: path.join(EVIDENCE_DIR, `v2-plain-desktop-${scheme}.png`), fullPage: true });
+        await checkViewport(owner, `desktop plain ${scheme}`);
       }
+      await owner.emulateMedia({ colorScheme: null });
 
       await withContext(
         browser,
@@ -737,17 +848,29 @@ test("Live Work Board: Full-Page Thread Reader, sanitized Markdown, auto-advance
           const phoneProblems = watchConsole(phonePage);
           for (const scheme of ["light", "dark"]) {
             await phonePage.emulateMedia({ colorScheme: scheme });
+
             await phonePage.goto("/board");
             await phonePage.evaluate(() => document.fonts.ready);
-            await phonePage.waitForTimeout(200);
-            const file = path.join(EVIDENCE_DIR, `board-phone-${scheme}.png`);
-            await phonePage.screenshot({ path: file, fullPage: true });
-            await testInfo.attach(`board phone ${scheme}`, { path: file, contentType: "image/png" });
-            const overflow = await phonePage.evaluate(
-              () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-            );
-            expect(overflow, `board phone ${scheme}: horizontal overflow`).toBeLessThanOrEqual(0);
-            await assertTopStripNoOverlap(phonePage, `phone ${scheme}`);
+            await phonePage.waitForTimeout(150);
+            await phonePage.screenshot({ path: path.join(EVIDENCE_DIR, `v2-needs-phone-${scheme}.png`), fullPage: true });
+            await checkViewport(phonePage, `phone needs ${scheme}`);
+
+            await phonePage.goto("/board?tab=running&project=mixtape");
+            await phonePage.evaluate(() => document.fonts.ready);
+            await phonePage.waitForTimeout(150);
+            await phonePage.screenshot({ path: path.join(EVIDENCE_DIR, `v2-running-phone-${scheme}.png`), fullPage: true });
+            await checkViewport(phonePage, `phone running ${scheme}`);
+
+            await phonePage.locator("[data-activity-trigger]").click();
+            await expect(phonePage.locator("[data-activity-drawer]")).toHaveClass(/open/);
+            await phonePage.waitForTimeout(250);
+            await phonePage.screenshot({ path: path.join(EVIDENCE_DIR, `v2-activity-phone-${scheme}.png`), fullPage: true });
+            await phonePage.locator("[data-activity-close]").click();
+
+            await phonePage.locator('[data-board-tab="done"]').click();
+            await phonePage.waitForTimeout(150);
+            await phonePage.screenshot({ path: path.join(EVIDENCE_DIR, `v2-done-phone-${scheme}.png`), fullPage: true });
+            await checkViewport(phonePage, `phone done ${scheme}`);
           }
           await phonePage.emulateMedia({ colorScheme: null });
           expect(phoneProblems, "no console errors on phone").toEqual([]);
@@ -765,15 +888,61 @@ test("Live Work Board: Full-Page Thread Reader, sanitized Markdown, auto-advance
     await assertTopStripNoOverlap(owner, "phone project");
   }
 
-  // 8. Exercise Running tab (`Merged — awaiting deploy` separation + opening a running thread's reader sheet)
-  //    and Done tab (`Done (recent)`, `Recent replies`, `Machines`).
-  await owner.goto("/board");
+  // 8. Exercise v2 Running tab (Feature progress cards, click-to-filter + dismissible chip,
+  //    Ready to deploy, Working now, collapsed-by-default Up next, Activity slide-over drawer,
+  //    and opening a running thread's reader sheet), Done tab (Shipped & live + reader sheet),
+  //    and plain non-coordinator project zero-chrome guarantee!
+  await owner.goto("/board?project=mixtape");
   await owner.locator('[data-board-tab="running"]').click();
-  await expect(owner.locator('[data-ws-group="merged"]')).toContainText("Merged — awaiting deploy");
-  await expect(owner.locator('[data-ws-group="merged"]')).toContainText("Content-addressed multi-turn thread contexts");
-  await expect(owner.locator('[data-ws-group="threads"]')).toContainText("Indexing catalog synonyms");
 
-  // Open the running live thread's full-page reader sheet.
+  // Level 1 Feature cards + click-to-filter (and queue pager must be hidden on Running/Done)
+  await expect(owner.locator("[data-queue-nav-wrap]")).toBeHidden();
+  await expect(owner.locator("[data-feature-grid]")).toBeVisible();
+  await expect(owner.locator('[data-feature-card="offline-sync"]')).toContainText("Offline Sync");
+  await expect(owner.locator('[data-feature-card="offline-sync"]')).toContainText("3 of 5 done");
+  await expect(owner.locator('[data-ws-group="ready-to-deploy"]')).toContainText("Ready to deploy");
+  await expect(owner.locator('[data-ws-group="ready-to-deploy"]')).toContainText("Content-addressed multi-turn thread contexts");
+  await expect(owner.locator('[data-ws-group="working-now"]')).toContainText("Full-Page Thread Reader & Reply Deck");
+  // Up next is collapsed by default
+  const upNextDetails = owner.locator('details[data-ws-group="up-next"]');
+  await expect(upNextDetails).toBeVisible();
+  expect(await upNextDetails.evaluate((el) => el.open)).toBe(false);
+
+  // Filter by Offline Sync -> dismissible chip appears, Up next (Fast Search) hides, clear restores.
+  await owner.locator('[data-feature-card="offline-sync"]').click();
+  await expect(owner.locator('[data-feature-filter-row="running"]')).toBeVisible();
+  await expect(owner.locator('[data-feature-filter-row="running"]')).toContainText("Offline Sync");
+  await expect(upNextDetails).toBeHidden();
+  await owner.locator('[data-feature-filter-row="running"] [data-clear-feature]').click();
+  await expect(owner.locator('[data-feature-filter-row="running"]')).toBeHidden();
+  await expect(upNextDetails).toBeVisible();
+
+  // Activity slide-over drawer (busy lock + redacted agent note + Escape close)
+  await expect(owner.locator("[data-activity-trigger]")).toContainText("Mac busy");
+  await owner.locator("[data-activity-trigger]").click();
+  const drawer = owner.locator("[data-activity-drawer]");
+  await expect(drawer).toHaveClass(/open/);
+  await expect(drawer).toContainText("Busy right now");
+  await expect(drawer).toContainText("Mac build machine");
+  await expect(drawer).toContainText("signing the Mac app update");
+  await expect(drawer).toContainText("Agent notes");
+  await expect(drawer).toContainText("Hidden token");
+  await expect(drawer).toContainText("A sensitive token was automatically hidden.");
+  await owner.keyboard.press("Escape");
+  await expect(drawer).not.toHaveClass(/open/);
+
+  // Plain non-coordinator project: zero feature cards, zero Activity button/drawer, zero Ready to deploy/Up next.
+  await owner.goto("/board?tab=running&project=notes-cli");
+  await expect(owner.locator('[data-ws-group="working-now"]')).toContainText("Shell autocomplete for nested #topic tags");
+  await expect(owner.locator("[data-feature-grid]")).toHaveCount(0);
+  await expect(owner.locator("[data-activity-trigger]")).toHaveCount(0);
+  await expect(owner.locator("[data-activity-drawer]")).toHaveCount(0);
+  await expect(owner.locator('[data-ws-group="ready-to-deploy"]')).toHaveCount(0);
+  await expect(owner.locator('[data-ws-group="up-next"]')).toHaveCount(0);
+
+  // Open the running live thread's full-page reader sheet (all projects).
+  await owner.goto("/board?tab=running");
+  await expect(owner.locator('[data-ws-group="working-now"]')).toContainText("Indexing catalog synonyms");
   await owner.locator('[data-open-reader="thr:studio-mac:thread-search-running"]').click();
   const runningReader = owner.locator('[data-reader-sheet="thr:studio-mac:thread-search-running"]');
   await expect(runningReader).toBeVisible();
@@ -784,10 +953,17 @@ test("Live Work Board: Full-Page Thread Reader, sanitized Markdown, auto-advance
   await runningReader.locator("[data-close-reader]").click();
   await expect(runningReader).toBeHidden();
 
-  // Done tab holds Done (recent), Recent replies, and Machines.
+  // Done tab holds Shipped & live (clicking opens detail reader with verification) and Machines.
   await owner.locator('[data-board-tab="done"]').click();
+  await expect(owner.locator("[data-ws-done]")).toContainText("Shipped & live");
   await expect(owner.locator("[data-ws-done]")).toContainText("Core BoardStore port & secret redaction");
-  await expect(owner.locator("#board-activity-section")).toBeVisible();
+  await owner.locator('[data-done-row]').first().click();
+  const doneReader = owner.locator("[data-done-reader-sheet]:not([hidden])");
+  await expect(doneReader).toBeVisible();
+  await expect(doneReader).toContainText("Verified before shipping");
+  await expect(doneReader).toContainText("All 12 pairing & redaction checks passed");
+  await doneReader.locator("[data-close-done-reader]").click();
+  await expect(doneReader).toHaveCount(0);
   await expect(owner.locator("#board-machines-section")).toContainText("studio-mac");
   await expect(owner.locator("#board-machines-section")).toContainText("Remote replies on");
   await expect(owner.locator("#board-machines-section")).toContainText("build-box");

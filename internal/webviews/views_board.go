@@ -9,6 +9,40 @@ type BoardFilterOption struct {
 	Selected bool
 }
 
+// BoardFeatureSummary is one calm Level 1 feature progress card on the Running tab.
+type BoardFeatureSummary struct {
+	Slug        string
+	Title       string
+	StatusLabel string // "Live", "Ready to deploy", "In progress"
+	Tone        string // "live", "deploy", "progress"
+	DoneCount   int
+	TotalCount  int
+	Selected    bool
+}
+
+// BoardActiveLock is one plain-English busy resource entry inside the Activity drawer.
+type BoardActiveLock struct {
+	ResourceLabel string
+	ShortLabel    string
+	TaskLabel     string
+	TTLLabel      string
+	ExpiresUnix   int64
+}
+
+// BoardAgentNoteSegment is a plain text or masked-token span inside an agent note body.
+type BoardAgentNoteSegment struct {
+	Text     string
+	IsMasked bool
+}
+
+// BoardAgentNote is one plain-English agent note inside the Activity drawer.
+type BoardAgentNote struct {
+	TopicLabel string
+	TimeLabel  string
+	Segments   []BoardAgentNoteSegment
+	Redacted   bool
+}
+
 // BoardThreadTurn is one prior user or assistant turn in a thread's collapsible history.
 type BoardThreadTurn struct {
 	RoleLabel string
@@ -25,11 +59,13 @@ type BoardPreviewCard struct {
 	IsHTML    bool
 }
 
-// BoardNeedItem is one Needs-you card in the full-page reader deck on board.html.
+// BoardNeedItem is one Needs-you card in the uncluttered single-focus deck on board.html.
 type BoardNeedItem struct {
 	ID                   string
 	ProjectSlug          string
 	ProjectTitle         string
+	FeatureSlug          string
+	FeatureTitle         string
 	MachineID            string
 	MachineName          string
 	KindLabel            string
@@ -57,7 +93,7 @@ type BoardNeedItem struct {
 	Choices              []string
 }
 
-// BoardWorkstreamRow is one active workstream row (with full reader sheet data) on board.html.
+// BoardWorkstreamRow is one active, ready-to-deploy, or up-next row (with full reader sheet data) on board.html.
 type BoardWorkstreamRow struct {
 	ReaderKey            string
 	ID                   string
@@ -65,13 +101,14 @@ type BoardWorkstreamRow struct {
 	MachineName          string
 	ProjectSlug          string
 	ProjectTitle         string
+	FeatureSlug          string
+	FeatureTitle         string
 	Title                string
 	PhaseClass           string
 	LEDClass             string
 	StatusTone           string
 	StatusLabel          string
 	Branch               string
-	OwnedPaths           string
 	Verification         string
 	Notes                string
 	PRURL                string
@@ -96,6 +133,8 @@ type BoardThreadItem struct {
 	MachineName          string
 	ProjectSlug          string
 	ProjectTitle         string
+	FeatureSlug          string
+	FeatureTitle         string
 	Title                string
 	StatusClass          string
 	LEDClass             string
@@ -115,22 +154,19 @@ type BoardThreadItem struct {
 	IsThisMachine        bool
 }
 
-// BoardWorkstreamGroup groups active workstreams by phase on board.html.
-type BoardWorkstreamGroup struct {
-	Key      string
-	Label    string
-	Subtitle string
-	LEDClass string
-	Rows     []BoardWorkstreamRow
-}
-
-// BoardDoneItem is one recently completed workstream row on board.html.
+// BoardDoneItem is one shipped & live item (with compact detail reader sheet) on board.html.
 type BoardDoneItem struct {
+	ReaderKey    string
 	ProjectSlug  string
 	ProjectTitle string
+	FeatureSlug  string
+	FeatureTitle string
 	MachineID    string
 	MachineName  string
 	Title        string
+	ReleaseLabel string
+	Verification string
+	Summary      string
 	PRURL        string
 	PROrCommit   string
 	CompletedAt  string
@@ -159,21 +195,30 @@ type BoardReplyResult struct {
 
 // BoardPage is the view model for board.html.
 type BoardPage struct {
-	Page            Page
-	ErrorBanner     string
-	ActiveTab       string
-	ProjectOptions  []BoardFilterOption
-	MachineOptions  []BoardFilterOption
-	SelectedProject string
-	SelectedMachine string
-	MultiMachine    bool
-	TotalNeedsCount int
-	Needs           []BoardNeedItem
-	Groups          []BoardWorkstreamGroup
-	RunningThreads  []BoardThreadItem
-	Done            []BoardDoneItem
-	Machines        []BoardMachineRow
-	RecentResults   []BoardReplyResult
+	Page                 Page
+	ErrorBanner          string
+	ActiveTab            string
+	ProjectOptions       []BoardFilterOption
+	MachineOptions       []BoardFilterOption
+	SelectedProject      string
+	SelectedMachine      string
+	SelectedFeature      string
+	SelectedFeatureTitle string
+	MultiMachine         bool
+	MultiProject         bool
+	TotalNeedsCount      int
+	FeatureSummaries     []BoardFeatureSummary
+	ActiveLocks          []BoardActiveLock
+	AgentNotes           []BoardAgentNote
+	ActivityBusyLabel    string
+	Needs                []BoardNeedItem
+	ReadyToDeploy        []BoardWorkstreamRow
+	WorkingRows          []BoardWorkstreamRow
+	RunningThreads       []BoardThreadItem
+	UpNext               []BoardWorkstreamRow
+	Done                 []BoardDoneItem
+	Machines             []BoardMachineRow
+	RecentResults        []BoardReplyResult
 }
 
 // NeedsCount returns the number of items waiting on the owner in the active filter view.
@@ -181,18 +226,44 @@ func (p BoardPage) NeedsCount() int {
 	return len(p.Needs)
 }
 
-// RunningCount returns the number of active workstreams and live threads in the active filter view.
-func (p BoardPage) RunningCount() int {
-	n := len(p.RunningThreads)
-	for _, g := range p.Groups {
-		n += len(g.Rows)
-	}
-	return n
+// WorkingNowCount returns the combined count of active workstreams and live threads.
+func (p BoardPage) WorkingNowCount() int {
+	return len(p.WorkingRows) + len(p.RunningThreads)
 }
 
-// DoneCount returns the number of recently completed items in the active filter view.
+// HasWorkingNow reports whether there is at least one active workstream or live thread.
+func (p BoardPage) HasWorkingNow() bool {
+	return len(p.WorkingRows) > 0 || len(p.RunningThreads) > 0
+}
+
+// RunningCount returns the number of Ready-to-deploy and Working-now items.
+func (p BoardPage) RunningCount() int {
+	return len(p.ReadyToDeploy) + len(p.WorkingRows) + len(p.RunningThreads)
+}
+
+// HasAnyRunningContent reports whether the Running tab has any items (including Up next).
+func (p BoardPage) HasAnyRunningContent() bool {
+	return len(p.ReadyToDeploy) > 0 || len(p.WorkingRows) > 0 || len(p.RunningThreads) > 0 || len(p.UpNext) > 0
+}
+
+// DoneCount returns the number of shipped & live items in the active filter view.
 func (p BoardPage) DoneCount() int {
 	return len(p.Done)
+}
+
+// HasFeatureSummaries reports whether Level 1 feature progress cards should render.
+func (p BoardPage) HasFeatureSummaries() bool {
+	return len(p.FeatureSummaries) > 0
+}
+
+// ShowActivity reports whether the quiet Activity button and slide-over drawer should render.
+func (p BoardPage) ShowActivity() bool {
+	return len(p.ActiveLocks) > 0 || len(p.AgentNotes) > 0
+}
+
+// HasBusyLocks reports whether at least one exclusive lock is currently active.
+func (p BoardPage) HasBusyLocks() bool {
+	return len(p.ActiveLocks) > 0
 }
 
 // ShowProjectFilter returns true only when at least 2 distinct projects exist.

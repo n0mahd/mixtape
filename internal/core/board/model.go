@@ -815,51 +815,57 @@ type NeedItem struct {
 	WorkflowWaitName *string           `json:"workflow_wait_name,omitempty"`
 	Previews         []PreviewRef      `json:"previews"`
 	ContextRef       *ThreadContextRef `json:"context_ref,omitempty"`
+	WorkstreamName   *string           `json:"workstream_name,omitempty"`
 	UpdatedAt        string            `json:"updated_at"`
 	SourcePriority   uint8             `json:"source_priority"`
 }
 
 // Workstream is one tracked workstream row.
 type Workstream struct {
-	ID           string          `json:"id"`
-	ProjectID    string          `json:"project_id"`
-	Title        string          `json:"title"`
-	Phase        WorkstreamPhase `json:"phase"`
-	OwnedPaths   *string         `json:"owned_paths,omitempty"`
-	Branch       *string         `json:"branch,omitempty"`
-	ThreadRef    *string         `json:"thread_ref,omitempty"`
-	PRNumber     *uint64         `json:"pr_number,omitempty"`
-	PRURL        *string         `json:"pr_url,omitempty"`
-	Verification *string         `json:"verification,omitempty"`
-	ReviewStatus *string         `json:"review_status,omitempty"`
-	Notes        *string         `json:"notes,omitempty"`
+	ID             string          `json:"id"`
+	ProjectID      string          `json:"project_id"`
+	WorkstreamName *string         `json:"workstream_name,omitempty"`
+	Title          string          `json:"title"`
+	Phase          WorkstreamPhase `json:"phase"`
+	OwnedPaths     *string         `json:"owned_paths,omitempty"`
+	Branch         *string         `json:"branch,omitempty"`
+	ThreadRef      *string         `json:"thread_ref,omitempty"`
+	PRNumber       *uint64         `json:"pr_number,omitempty"`
+	PRURL          *string         `json:"pr_url,omitempty"`
+	Verification   *string         `json:"verification,omitempty"`
+	ReviewStatus   *string         `json:"review_status,omitempty"`
+	Notes          *string         `json:"notes,omitempty"`
 }
 
 // DoneItem is one recently completed (deployed & verified) workstream item.
 type DoneItem struct {
-	ID          string  `json:"id"`
-	ProjectID   string  `json:"project_id"`
-	Title       string  `json:"title"`
-	PROrCommit  *string `json:"pr_or_commit,omitempty"`
-	PRNumber    *uint64 `json:"pr_number,omitempty"`
-	PRURL       *string `json:"pr_url,omitempty"`
-	Notes       *string `json:"notes,omitempty"`
-	CompletedAt *string `json:"completed_at,omitempty"`
+	ID             string  `json:"id"`
+	ProjectID      string  `json:"project_id"`
+	WorkstreamName *string `json:"workstream_name,omitempty"`
+	Title          string  `json:"title"`
+	PROrCommit     *string `json:"pr_or_commit,omitempty"`
+	PRNumber       *uint64 `json:"pr_number,omitempty"`
+	PRURL          *string `json:"pr_url,omitempty"`
+	Notes          *string `json:"notes,omitempty"`
+	CompletedAt    *string `json:"completed_at,omitempty"`
 }
 
 // MachineReport is the snapshot reported by one paired machine to the hub.
 type MachineReport struct {
-	SchemaVersion        uint32       `json:"schema_version"`
-	MachineID            string       `json:"machine_id"`
-	MachineName          string       `json:"machine_name"`
-	EnvironmentID        *string      `json:"environment_id,omitempty"`
-	CollectedAt          uint64       `json:"collected_at"`
-	RemoteActionsEnabled bool         `json:"remote_actions_enabled"`
-	Projects             []Project    `json:"projects"`
-	Threads              []Thread     `json:"threads"`
-	WaitingOnYou         []NeedItem   `json:"waiting_on_you"`
-	Workstreams          []Workstream `json:"workstreams"`
-	RecentDone           []DoneItem   `json:"recent_done"`
+	SchemaVersion        uint32              `json:"schema_version"`
+	MachineID            string              `json:"machine_id"`
+	MachineName          string              `json:"machine_name"`
+	EnvironmentID        *string             `json:"environment_id,omitempty"`
+	CollectedAt          uint64              `json:"collected_at"`
+	RemoteActionsEnabled bool                `json:"remote_actions_enabled"`
+	Projects             []Project           `json:"projects"`
+	Threads              []Thread            `json:"threads"`
+	WaitingOnYou         []NeedItem          `json:"waiting_on_you"`
+	Workstreams          []Workstream        `json:"workstreams"`
+	RecentDone           []DoneItem          `json:"recent_done"`
+	WorkstreamSummaries  []WorkstreamSummary `json:"workstream_summaries,omitempty"`
+	ActiveLocks          []ActiveLock        `json:"active_locks,omitempty"`
+	AgentNotes           []AgentNote         `json:"agent_notes,omitempty"`
 }
 
 // ContentEq returns true when every semantic field matches other, ignoring CollectedAt.
@@ -894,6 +900,7 @@ func (r MachineReport) EstimatedBytes() int {
 	for _, d := range r.RecentDone {
 		total += estimateDoneBytes(d)
 	}
+	total += estimateCoordExtrasBytes(r.WorkstreamSummaries, r.ActiveLocks, r.AgentNotes)
 	return total
 }
 
@@ -959,6 +966,9 @@ func (r MachineReport) Validate() error {
 			return err
 		}
 	}
+	if err := validateCoordExtras(r.WorkstreamSummaries, r.ActiveLocks, r.AgentNotes); err != nil {
+		return err
+	}
 	return checkLen("report", r.EstimatedBytes(), MaxReportBytes)
 }
 
@@ -1006,7 +1016,7 @@ func estimateThreadBytes(t Thread) int {
 func estimateNeedBytes(n NeedItem) int {
 	total := 240 + len(n.ID) + len(n.MachineID) + len(n.MachineName) + len(n.ProjectTitle) +
 		len(n.ThreadID) + optStrLen(n.EnvironmentID) + len(n.Headline) + len(n.ContextSnippet) +
-		optStrLen(n.WorkflowRunID) + optStrLen(n.WorkflowWaitName) + len(n.UpdatedAt)
+		optStrLen(n.WorkflowRunID) + optStrLen(n.WorkflowWaitName) + optStrLen(n.WorkstreamName) + len(n.UpdatedAt)
 	for _, c := range n.Choices {
 		total += len(c) + 4
 	}
@@ -1020,14 +1030,14 @@ func estimateNeedBytes(n NeedItem) int {
 }
 
 func estimateWorkstreamBytes(ws Workstream) int {
-	return 180 + len(ws.ID) + len(ws.ProjectID) + len(ws.Title) +
+	return 180 + len(ws.ID) + len(ws.ProjectID) + optStrLen(ws.WorkstreamName) + len(ws.Title) +
 		optStrLen(ws.OwnedPaths) + optStrLen(ws.Branch) + optStrLen(ws.ThreadRef) +
 		optStrLen(ws.PRURL) + optStrLen(ws.Verification) + optStrLen(ws.ReviewStatus) +
 		optStrLen(ws.Notes)
 }
 
 func estimateDoneBytes(d DoneItem) int {
-	return 140 + len(d.ID) + len(d.ProjectID) + len(d.Title) +
+	return 140 + len(d.ID) + len(d.ProjectID) + optStrLen(d.WorkstreamName) + len(d.Title) +
 		optStrLen(d.PROrCommit) + optStrLen(d.PRURL) + optStrLen(d.Notes) +
 		optStrLen(d.CompletedAt)
 }
@@ -1222,6 +1232,9 @@ func validateNeed(n NeedItem, reportMachineID string) error {
 	if err := checkLen("waiting_on_you.context_snippet", len(n.ContextSnippet), MaxSnippetBytes); err != nil {
 		return err
 	}
+	if err := checkOptLen("waiting_on_you.workstream_name", n.WorkstreamName, MaxHeadlineBytes); err != nil {
+		return err
+	}
 	return checkLen("waiting_on_you.updated_at", len(n.UpdatedAt), MaxHeadlineBytes)
 }
 
@@ -1230,6 +1243,9 @@ func validateWorkstream(ws Workstream) error {
 		return err
 	}
 	if err := checkLen("workstreams.project_id", len(ws.ProjectID), MaxHeadlineBytes); err != nil {
+		return err
+	}
+	if err := checkOptLen("workstreams.workstream_name", ws.WorkstreamName, MaxHeadlineBytes); err != nil {
 		return err
 	}
 	if err := checkLen("workstreams.title", len(ws.Title), MaxHeadlineBytes); err != nil {
@@ -1261,6 +1277,9 @@ func validateDoneItem(d DoneItem) error {
 		return err
 	}
 	if err := checkLen("recent_done.project_id", len(d.ProjectID), MaxHeadlineBytes); err != nil {
+		return err
+	}
+	if err := checkOptLen("recent_done.workstream_name", d.WorkstreamName, MaxHeadlineBytes); err != nil {
 		return err
 	}
 	if err := checkLen("recent_done.title", len(d.Title), MaxHeadlineBytes); err != nil {
@@ -1629,6 +1648,7 @@ func cloneReport(r MachineReport) MachineReport {
 			nc.WorkflowWaitName = cloneStringPtr(n.WorkflowWaitName)
 			nc.Previews = clonePreviews(n.Previews)
 			nc.ContextRef = cloneContextRef(n.ContextRef)
+			nc.WorkstreamName = cloneStringPtr(n.WorkstreamName)
 			out.WaitingOnYou[i] = nc
 		}
 	}
@@ -1636,6 +1656,7 @@ func cloneReport(r MachineReport) MachineReport {
 		out.Workstreams = make([]Workstream, len(r.Workstreams))
 		for i, ws := range r.Workstreams {
 			wsc := ws
+			wsc.WorkstreamName = cloneStringPtr(ws.WorkstreamName)
 			wsc.OwnedPaths = cloneStringPtr(ws.OwnedPaths)
 			wsc.Branch = cloneStringPtr(ws.Branch)
 			wsc.ThreadRef = cloneStringPtr(ws.ThreadRef)
@@ -1651,6 +1672,7 @@ func cloneReport(r MachineReport) MachineReport {
 		out.RecentDone = make([]DoneItem, len(r.RecentDone))
 		for i, d := range r.RecentDone {
 			dc := d
+			dc.WorkstreamName = cloneStringPtr(d.WorkstreamName)
 			dc.PROrCommit = cloneStringPtr(d.PROrCommit)
 			dc.PRNumber = cloneUint64Ptr(d.PRNumber)
 			dc.PRURL = cloneStringPtr(d.PRURL)
@@ -1659,5 +1681,6 @@ func cloneReport(r MachineReport) MachineReport {
 			out.RecentDone[i] = dc
 		}
 	}
+	cloneCoordExtras(&out, r)
 	return out
 }

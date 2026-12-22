@@ -41,6 +41,7 @@ const (
 type T3SqliteSnapshot struct {
 	Projects          []RawProject
 	Threads           []RawThread
+	InactiveThreads   []RawInactiveThread
 	LatestRuns        []RawLatestRun
 	SubagentCounts    []RawSubagentRollup
 	RuntimeRequests   []RawRuntimeRequest
@@ -49,6 +50,16 @@ type T3SqliteSnapshot struct {
 	AssistantMessages []RawAssistantMessage
 	ThreadMessages    []RawThreadMessage
 	WorkflowWaits     []RawWorkflowWait
+}
+
+// RawInactiveThread is a settled, archived, snoozed, or deleted thread row used
+// strictly to cross-reference and exclude stale coordinator boards and thread_refs.
+type RawInactiveThread struct {
+	ThreadID       string
+	ProjectID      string
+	Title          string
+	ParentThreadID *string
+	HasSubagents   bool
 }
 
 // RawProject is a raw row from projection_projects.
@@ -397,6 +408,21 @@ func appendThreadQueries(sql *strings.Builder, tables map[string]bool) {
 			"CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.pullRequests') END AS pull_requests_json "+
 			"FROM orchestration_v2_projection_threads WHERE %s ORDER BY updated_at DESC LIMIT %d;\n",
 		activeWhere, coreboard.MaxThreads,
+	)
+
+	hasSubagentExpr := "EXISTS(SELECT 1 FROM orchestration_v2_projection_threads c WHERE json_valid(c.payload_json) AND json_extract(c.payload_json, '$.lineage.parentThreadId') = t.thread_id)"
+	if tables["orchestration_v2_projection_subagents"] {
+		hasSubagentExpr = "(EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents s WHERE s.thread_id = t.thread_id) OR " + hasSubagentExpr + ")"
+	}
+	fmt.Fprintf(sql,
+		"SELECT 'inactive_thread' AS _k, t.thread_id, t.project_id, substr(COALESCE(t.title, ''), 1, 256) AS title, "+
+			"CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END AS parent_thread_id, "+
+			"CASE WHEN %s THEN 1 ELSE 0 END AS has_subagents "+
+			"FROM orchestration_v2_projection_threads t "+
+			"WHERE t.thread_id IS NOT NULL "+
+			"AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads a WHERE a.thread_id = t.thread_id AND %s) "+
+			"ORDER BY t.updated_at DESC LIMIT 1024;\n",
+		hasSubagentExpr, strings.ReplaceAll(activeWhere, "payload_json", "a.payload_json"),
 	)
 
 	if tables["orchestration_v2_projection_runs"] {
@@ -805,6 +831,8 @@ func parseSnapshotRows(rows []map[string]any) T3SqliteSnapshot {
 			pushProjectRow(row, &snap.Projects)
 		case "thread":
 			pushThreadRow(row, &snap.Threads)
+		case "inactive_thread":
+			pushInactiveThreadRow(row, &snap.InactiveThreads)
 		case "latest_run":
 			pushLatestRunRow(row, &snap.LatestRuns)
 		case "subagent_counts":
@@ -859,6 +887,20 @@ func pushThreadRow(row map[string]any, out *[]RawThread) {
 		UnsettledAt:      mapNonEmptyPtr(row, "unsettled_at"),
 		SnoozedUntil:     mapNonEmptyPtr(row, "snoozed_until"),
 		PullRequestsJSON: mapNonEmptyPtr(row, "pull_requests_json"),
+	})
+}
+
+func pushInactiveThreadRow(row map[string]any, out *[]RawInactiveThread) {
+	tid := mapNonEmptyPtr(row, "thread_id")
+	if tid == nil {
+		return
+	}
+	*out = append(*out, RawInactiveThread{
+		ThreadID:       *tid,
+		ProjectID:      mapStr(row, "project_id"),
+		Title:          mapStr(row, "title"),
+		ParentThreadID: mapNonEmptyPtr(row, "parent_thread_id"),
+		HasSubagents:   mapUint32(row, "has_subagents") != 0,
 	})
 }
 
