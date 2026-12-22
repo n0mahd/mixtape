@@ -42,6 +42,9 @@ const (
 	SkipInvalidFile SkipReason = "invalid-file"
 	// SkipIncompleteInventory indicates a missing remote file was ignored because the remote snapshot was partial.
 	SkipIncompleteInventory SkipReason = "incomplete-inventory"
+	// SkipPathCollision indicates a local path was kept untouched because it collides with a remote path
+	// on case-folding or file-vs-directory boundaries.
+	SkipPathCollision SkipReason = "path-collision"
 	// SkipInvalidMode indicates Reconcile was called with an unknown SyncMode.
 	SkipInvalidMode SkipReason = "invalid-mode"
 )
@@ -130,20 +133,30 @@ func Reconcile(base SyncState, local map[string]LocalFileState, remote RemoteSna
 
 	limit := min(len(remote.Files), MaxFilesPerWorkspace)
 	remoteByPath := make(map[string]RemoteFile, limit)
+	refusedRemote := make(map[string]struct{})
 	for _, rf := range remote.Files[:limit] {
 		if err := rf.Validate(); err != nil {
-			msg := fmt.Sprintf("refused remote file %q: %s", rf.RelPath, err)
-			plan.RefusedFiles = append(plan.RefusedFiles, rf.RelPath)
-			plan.Warnings = append(plan.Warnings, msg)
-			plan.Actions = append(plan.Actions, ReconcileAction{
-				Kind:       ActionSkipNoop,
-				RelPath:    rf.RelPath,
-				SkipReason: SkipInvalidFile,
-				Warning:    msg,
-			})
+			delete(remoteByPath, rf.RelPath)
+			if _, already := refusedRemote[rf.RelPath]; !already {
+				refusedRemote[rf.RelPath] = struct{}{}
+				msg := fmt.Sprintf("refused remote file %q: %s", rf.RelPath, err)
+				plan.RefusedFiles = append(plan.RefusedFiles, rf.RelPath)
+				plan.Warnings = append(plan.Warnings, msg)
+				plan.Actions = append(plan.Actions, ReconcileAction{
+					Kind:       ActionSkipNoop,
+					RelPath:    rf.RelPath,
+					SkipReason: SkipInvalidFile,
+					Warning:    msg,
+				})
+			}
+			continue
+		}
+		if _, already := refusedRemote[rf.RelPath]; already {
 			continue
 		}
 		if _, dup := remoteByPath[rf.RelPath]; dup {
+			delete(remoteByPath, rf.RelPath)
+			refusedRemote[rf.RelPath] = struct{}{}
 			msg := fmt.Sprintf("refused duplicate remote file %q", rf.RelPath)
 			plan.RefusedFiles = append(plan.RefusedFiles, rf.RelPath)
 			plan.Warnings = append(plan.Warnings, msg)
@@ -157,6 +170,14 @@ func Reconcile(base SyncState, local map[string]LocalFileState, remote RemoteSna
 		}
 		remoteByPath[rf.RelPath] = rf
 	}
+
+	// Detect case-folding and file-vs-directory collisions within remote.Files
+	// and fail closed on every colliding path so neither entry writes.
+	refuseRemoteInternalCollisions(&plan, remoteByPath, refusedRemote)
+
+	// Detect case-folding and file-vs-directory collisions between local and remote
+	// paths so macOS APFS (case-insensitive) never silently overwrites a local file.
+	remoteCrossCollisions, localCrossCollisions := detectCrossSideCollisions(local, remoteByPath)
 
 	pathSet := make(map[string]struct{}, len(base.Files)+len(local)+len(remoteByPath))
 	for p := range base.Files {
@@ -175,6 +196,9 @@ func Reconcile(base SyncState, local map[string]LocalFileState, remote RemoteSna
 	slices.Sort(allPaths)
 
 	for _, relPath := range allPaths {
+		if _, refused := refusedRemote[relPath]; refused {
+			continue
+		}
 		if err := ValidateRemoteRelPath(relPath); err != nil {
 			// Skip workspace.toml or any invalid path safely without touching remote or local.
 			if strings.EqualFold(relPath, WorkspaceConfigFile) {
@@ -212,6 +236,45 @@ func Reconcile(base SyncState, local map[string]LocalFileState, remote RemoteSna
 
 		fileKind := resolveFileKind(relPath, r.Kind, l.Kind, b.Kind)
 
+		if col, ok := remoteCrossCollisions[relPath]; ok {
+			conflict := &Conflict{
+				RelPath:      relPath,
+				RemoteSHA256: remoteHash,
+				RemoteRev:    r.RemoteRev,
+				DetectedAt:   remote.FetchedAt,
+				Reason:       col.reason,
+			}
+			if len(col.peers) == 1 {
+				if peerLocal, okL := local[col.peers[0]]; okL {
+					conflict.LocalSHA256 = peerLocal.EffectiveSHA256()
+				}
+			}
+			if hasBase {
+				conflict.BaseSHA256 = b.BaseSHA256
+			}
+			plan.Warnings = append(plan.Warnings, col.reason)
+			plan.Actions = append(plan.Actions, ReconcileAction{
+				Kind:     ActionRecordConflict,
+				RelPath:  relPath,
+				FileKind: fileKind,
+				Conflict: conflict,
+				Warning:  col.reason,
+			})
+			continue
+		}
+		if col, ok := localCrossCollisions[relPath]; ok {
+			plan.Warnings = append(plan.Warnings, col.reason)
+			plan.Actions = append(plan.Actions, ReconcileAction{
+				Kind:       ActionSkipNoop,
+				RelPath:    relPath,
+				FileKind:   fileKind,
+				SHA256:     localHash,
+				SkipReason: SkipPathCollision,
+				Warning:    col.reason,
+			})
+			continue
+		}
+
 		switch {
 		case hasLocal && hasRemote:
 			reconcileBothPresent(&plan, relPath, fileKind, mode, hasBase, b, l, localHash, r, remoteHash, remote.FetchedAt)
@@ -226,6 +289,240 @@ func Reconcile(base SyncState, local map[string]LocalFileState, remote RemoteSna
 	}
 
 	return plan
+}
+
+type crossSideCollision struct {
+	peers  []string
+	reason string
+}
+
+func refuseRemoteInternalCollisions(
+	plan *ReconcilePlan,
+	remoteByPath map[string]RemoteFile,
+	refusedRemote map[string]struct{},
+) {
+	if len(remoteByPath) < 2 {
+		return
+	}
+	remotePaths := make([]string, 0, len(remoteByPath))
+	for p := range remoteByPath {
+		remotePaths = append(remotePaths, p)
+	}
+	slices.Sort(remotePaths)
+
+	foldedFiles := make(map[string][]string, len(remotePaths))
+	foldedDirs := make(map[string]map[string][]string)
+	for _, p := range remotePaths {
+		lower := strings.ToLower(p)
+		foldedFiles[lower] = append(foldedFiles[lower], p)
+		for i := range len(p) {
+			if p[i] != '/' {
+				continue
+			}
+			dir := p[:i]
+			dirKey := strings.ToLower(dir)
+			byCase := foldedDirs[dirKey]
+			if byCase == nil {
+				byCase = make(map[string][]string)
+				foldedDirs[dirKey] = byCase
+			}
+			byCase[dir] = append(byCase[dir], p)
+		}
+	}
+
+	reasons := make(map[string]string)
+	mark := func(p, reason string) {
+		if _, exists := reasons[p]; !exists {
+			reasons[p] = reason
+		}
+	}
+
+	for _, paths := range foldedFiles {
+		if len(paths) > 1 {
+			msg := fmt.Sprintf("refused colliding remote paths %s (differ only in case)", strings.Join(paths, ", "))
+			for _, p := range paths {
+				mark(p, msg)
+			}
+		}
+	}
+	dirKeys := make([]string, 0, len(foldedDirs))
+	for k := range foldedDirs {
+		dirKeys = append(dirKeys, k)
+	}
+	slices.Sort(dirKeys)
+	for _, dirKey := range dirKeys {
+		byCase := foldedDirs[dirKey]
+		if len(byCase) > 1 {
+			casings := make([]string, 0, len(byCase))
+			for d := range byCase {
+				casings = append(casings, d+"/")
+			}
+			slices.Sort(casings)
+			msg := fmt.Sprintf("refused colliding remote directories %s (differ only in case)", strings.Join(casings, ", "))
+			for _, paths := range byCase {
+				for _, p := range paths {
+					mark(p, msg)
+				}
+			}
+		}
+		if filePaths, ok := foldedFiles[dirKey]; ok {
+			var all []string
+			all = append(all, filePaths...)
+			for _, paths := range byCase {
+				all = append(all, paths...)
+			}
+			slices.Sort(all)
+			all = slices.Compact(all)
+			msg := fmt.Sprintf("refused file-vs-directory remote collision involving %s", strings.Join(all, ", "))
+			for _, p := range all {
+				mark(p, msg)
+			}
+		}
+	}
+
+	if len(reasons) == 0 {
+		return
+	}
+	collided := make([]string, 0, len(reasons))
+	for p := range reasons {
+		collided = append(collided, p)
+	}
+	slices.Sort(collided)
+	for _, p := range collided {
+		delete(remoteByPath, p)
+		refusedRemote[p] = struct{}{}
+		msg := reasons[p]
+		plan.RefusedFiles = append(plan.RefusedFiles, p)
+		plan.Warnings = append(plan.Warnings, msg)
+		plan.Actions = append(plan.Actions, ReconcileAction{
+			Kind:       ActionSkipNoop,
+			RelPath:    p,
+			SkipReason: SkipInvalidFile,
+			Warning:    msg,
+		})
+	}
+}
+
+func detectCrossSideCollisions(
+	local map[string]LocalFileState,
+	remoteByPath map[string]RemoteFile,
+) (map[string]crossSideCollision, map[string]crossSideCollision) {
+	if len(local) == 0 || len(remoteByPath) == 0 {
+		return nil, nil
+	}
+	localPaths := make([]string, 0, len(local))
+	for p := range local {
+		if ValidateRemoteRelPath(p) != nil {
+			continue
+		}
+		localPaths = append(localPaths, p)
+	}
+	if len(localPaths) == 0 {
+		return nil, nil
+	}
+	slices.Sort(localPaths)
+
+	localFoldedFiles := make(map[string][]string, len(localPaths))
+	localFoldedDirs := make(map[string]map[string][]string)
+	for _, p := range localPaths {
+		lower := strings.ToLower(p)
+		localFoldedFiles[lower] = append(localFoldedFiles[lower], p)
+		for i := range len(p) {
+			if p[i] != '/' {
+				continue
+			}
+			dir := p[:i]
+			dirKey := strings.ToLower(dir)
+			byCase := localFoldedDirs[dirKey]
+			if byCase == nil {
+				byCase = make(map[string][]string)
+				localFoldedDirs[dirKey] = byCase
+			}
+			byCase[dir] = append(byCase[dir], p)
+		}
+	}
+
+	remotePaths := make([]string, 0, len(remoteByPath))
+	for p := range remoteByPath {
+		remotePaths = append(remotePaths, p)
+	}
+	slices.Sort(remotePaths)
+
+	remoteCols := make(map[string]crossSideCollision)
+	localPeers := make(map[string][]string)
+	localReasons := make(map[string]string)
+
+	for _, rPath := range remotePaths {
+		lowerR := strings.ToLower(rPath)
+		var peers []string
+		var reason string
+
+		if lFiles, ok := localFoldedFiles[lowerR]; ok {
+			for _, lp := range lFiles {
+				if lp != rPath {
+					peers = append(peers, lp)
+					if reason == "" {
+						reason = fmt.Sprintf("remote path %q collides in case with local path %q", rPath, lp)
+					}
+				}
+			}
+		}
+		if byCase, ok := localFoldedDirs[lowerR]; ok {
+			for _, lps := range byCase {
+				peers = append(peers, lps...)
+			}
+			if reason == "" {
+				reason = fmt.Sprintf("remote file %q collides with local directory %q/", rPath, rPath)
+			}
+		}
+		for i := range len(rPath) {
+			if rPath[i] != '/' {
+				continue
+			}
+			dir := rPath[:i]
+			dirKey := strings.ToLower(dir)
+			if lFiles, ok := localFoldedFiles[dirKey]; ok {
+				peers = append(peers, lFiles...)
+				if reason == "" {
+					reason = fmt.Sprintf("remote directory %q/ for %q collides with local file %q", dir, rPath, lFiles[0])
+				}
+			}
+			if byCase, ok := localFoldedDirs[dirKey]; ok {
+				for lDir, lps := range byCase {
+					if lDir != dir {
+						peers = append(peers, lps...)
+						if reason == "" {
+							reason = fmt.Sprintf("remote directory %q/ for %q collides in case with local directory %q/", dir, rPath, lDir)
+						}
+					}
+				}
+			}
+		}
+
+		if len(peers) == 0 {
+			continue
+		}
+		slices.Sort(peers)
+		peers = slices.Compact(peers)
+		remoteCols[rPath] = crossSideCollision{peers: peers, reason: reason}
+		for _, lp := range peers {
+			localPeers[lp] = append(localPeers[lp], rPath)
+			if _, has := localReasons[lp]; !has {
+				localReasons[lp] = fmt.Sprintf("local path %q kept untouched due to path collision with remote %q", lp, rPath)
+			}
+		}
+	}
+
+	if len(remoteCols) == 0 {
+		return nil, nil
+	}
+	localCols := make(map[string]crossSideCollision, len(localPeers))
+	for lp, rps := range localPeers {
+		slices.Sort(rps)
+		rps = slices.Compact(rps)
+		localCols[lp] = crossSideCollision{peers: rps, reason: localReasons[lp]}
+	}
+	return remoteCols, localCols
 }
 
 func resolveFileKind(relPath string, candidates ...WorkspaceFileKind) WorkspaceFileKind {
@@ -395,6 +692,19 @@ func reconcileLocalOnly(
 				Warning:    msg,
 			})
 		case SyncModeTwoWay:
+			if !completeInventory {
+				msg := fmt.Sprintf("%s: absent from partial remote inventory; skipping push to avoid overwriting unseen remote file", relPath)
+				plan.Warnings = append(plan.Warnings, msg)
+				plan.Actions = append(plan.Actions, ReconcileAction{
+					Kind:       ActionSkipNoop,
+					RelPath:    relPath,
+					FileKind:   fileKind,
+					SHA256:     localHash,
+					SkipReason: SkipIncompleteInventory,
+					Warning:    msg,
+				})
+				return
+			}
 			planPushRemote(plan, relPath, fileKind, l, localHash)
 		}
 		return

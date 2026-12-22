@@ -72,7 +72,7 @@ func LoadCatalogWith(sources Sources, cache *ReadCache) catalog.StoreCatalog {
 		r.loadMCP(knowledge, sources.Knowledge)
 		closeQuiet(knowledge)
 
-		workspaces, wsProblems := loadWorkspacesWith(sources.Knowledge, r.sources.Display, r.cache)
+		workspaces, wsProblems := loadWorkspacesWith(sources.Knowledge, r.sources.Display, r.cache, &r.bytes, catalogMaxSnapshotBytes)
 		r.cat.Workspaces = append(r.cat.Workspaces, workspaces...)
 		r.cat.Problems = append(r.cat.Problems, wsProblems...)
 

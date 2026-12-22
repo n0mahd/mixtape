@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/n0mahd/mixtape/internal/core/agents"
@@ -20,23 +21,36 @@ import (
 )
 
 const (
-	maxWorkspacesCount    = 200
-	maxWorkspaceWalkDepth = 4
+	maxWorkspacesCount      = 200
+	maxWorkspaceWalkDepth   = 4
+	maxWorkspaceWalkDirs    = 256
+	maxWorkspaceWalkEntries = 4096
 )
 
 // LoadWorkspaces reads all external agent workspaces under <knowledge>/workspaces/<slug>/
 // with strict symlink refusal via safefs.OpenRootNoSymlinkAncestors and os.Root,
-// scanning Markdown files with scan.Scan and returning deterministically sorted views
-// alongside any non-fatal Problems.
+// enforcing a bounded aggregate read budget, scanning Markdown files with scan.Scan,
+// and returning deterministically sorted views alongside any non-fatal Problems.
 func LoadWorkspaces(knowledge string) ([]agents.WorkspaceView, []catalog.Problem) {
-	return loadWorkspacesWith(knowledge, func(p string) string { return p }, nil)
+	var bytesRead int64
+	return loadWorkspacesWith(knowledge, func(p string) string { return p }, nil, &bytesRead, catalogMaxSnapshotBytes)
 }
 
 func loadWorkspacesWith(
 	knowledge string,
 	display func(string) string,
 	cache *ReadCache,
+	budget *int64,
+	maxBytes int64,
 ) ([]agents.WorkspaceView, []catalog.Problem) {
+	if budget == nil {
+		var local int64
+		budget = &local
+	}
+	if maxBytes <= 0 {
+		maxBytes = catalogMaxSnapshotBytes
+	}
+
 	wsDir := filepath.Join(knowledge, agents.WorkspacesDir)
 	info, err := os.Lstat(wsDir)
 	if err != nil {
@@ -91,8 +105,9 @@ func loadWorkspacesWith(
 	})
 
 	var (
-		views    []agents.WorkspaceView
-		problems []catalog.Problem
+		views           []agents.WorkspaceView
+		problems        []catalog.Problem
+		budgetExhausted bool
 	)
 	addProblem := func(fullPath, msg string) {
 		problems = append(problems, catalog.Problem{
@@ -100,21 +115,40 @@ func loadWorkspacesWith(
 			Message: msg,
 		})
 	}
+	noteBudgetExceeded := func(fullPath string) {
+		if !budgetExhausted {
+			budgetExhausted = true
+			addProblem(fullPath, "skipped: the store is over Mixtape's read budget")
+		}
+	}
 
 	dirCount := 0
 	for _, entry := range entries {
+		if budgetExhausted {
+			break
+		}
 		name := entry.Name()
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
 		shown := filepath.Join(wsDir, name)
-		typ := entry.Type()
+		typ, tErr := resolveDirEntryType(wsRoot, name, entry.Type())
+		if tErr != nil {
+			if !errors.Is(tErr, os.ErrNotExist) {
+				addProblem(shown, fmt.Sprintf("can't stat: %s", describeRootErr(tErr)))
+			}
+			continue
+		}
 		if typ&os.ModeSymlink != 0 {
 			addProblem(shown, "is a symlink; Mixtape doesn't follow links in the store")
 			continue
 		}
 		if !typ.IsDir() {
 			continue
+		}
+		if *budget >= maxBytes {
+			noteBudgetExceeded(shown)
+			break
 		}
 		dirCount++
 		if dirCount > maxWorkspacesCount {
@@ -126,7 +160,7 @@ func loadWorkspacesWith(
 			addProblem(shown, "workspace folder name must be lowercase a-z, 0-9 and hyphens")
 			continue
 		}
-		view, ok := loadOneWorkspace(shown, slug, display, cache, addProblem)
+		view, ok := loadOneWorkspace(shown, slug, display, cache, budget, maxBytes, &budgetExhausted, noteBudgetExceeded, addProblem)
 		if ok {
 			views = append(views, view)
 		}
@@ -138,13 +172,54 @@ func loadWorkspacesWith(
 	return views, problems
 }
 
+type workspaceWalkState struct {
+	wsPath          string
+	fileCount       int
+	visitedDirs     int
+	visitedEntries  int
+	hitFileLimit    bool
+	hitWalkLimit    bool
+	budget          *int64
+	maxBytes        int64
+	budgetExhausted *bool
+	noteBudget      func(fullPath string)
+	addProblem      func(fullPath, msg string)
+}
+
+func (s *workspaceWalkState) stopped() bool {
+	if s.hitFileLimit || s.hitWalkLimit {
+		return true
+	}
+	if s.budgetExhausted != nil && *s.budgetExhausted {
+		return true
+	}
+	return false
+}
+
+func (s *workspaceWalkState) hitFileCap() {
+	if !s.hitFileLimit {
+		s.hitFileLimit = true
+		s.addProblem(s.wsPath, fmt.Sprintf("only the first %d workspace files are read", agents.MaxFilesPerWorkspace))
+	}
+}
+
 func loadOneWorkspace(
 	wsPath string,
 	slug kernel.Slug,
 	display func(string) string,
 	cache *ReadCache,
+	budget *int64,
+	maxBytes int64,
+	budgetExhausted *bool,
+	noteBudgetExceeded func(fullPath string),
 	addProblem func(fullPath, msg string),
 ) (agents.WorkspaceView, bool) {
+	cfgPath := filepath.Join(wsPath, agents.WorkspaceConfigFile)
+	if *budgetExhausted || *budget >= maxBytes {
+		noteBudgetExceeded(cfgPath)
+		return agents.WorkspaceView{}, false
+	}
+
 	folder, err := safefs.OpenRootNoSymlinkAncestors(wsPath)
 	if err != nil {
 		addProblem(wsPath, fmt.Sprintf("can't open: %s", describeRootErr(err)))
@@ -152,8 +227,14 @@ func loadOneWorkspace(
 	}
 	defer closeQuiet(folder)
 
-	cfgPath := filepath.Join(wsPath, agents.WorkspaceConfigFile)
-	rawCfg, cfgErr := folder.ReadFileCapped(agents.WorkspaceConfigFile, agents.MaxConfigBytes)
+	remaining := maxBytes - *budget
+	cfgCap := int64(agents.MaxConfigBytes)
+	cfgBudgetCapped := false
+	if remaining < cfgCap {
+		cfgCap = remaining
+		cfgBudgetCapped = true
+	}
+	rawCfg, cfgErr := folder.ReadFileCapped(agents.WorkspaceConfigFile, cfgCap)
 	if cfgErr != nil {
 		switch {
 		case errors.Is(cfgErr, os.ErrNotExist):
@@ -161,12 +242,17 @@ func loadOneWorkspace(
 		case errors.Is(cfgErr, safefs.ErrSymlink):
 			addProblem(cfgPath, "is a symlink; Mixtape doesn't follow links in the store")
 		case errors.Is(cfgErr, safefs.ErrTooLarge):
-			addProblem(cfgPath, fmt.Sprintf("skipped: larger than %d bytes", agents.MaxConfigBytes))
+			if cfgBudgetCapped {
+				noteBudgetExceeded(cfgPath)
+			} else {
+				addProblem(cfgPath, fmt.Sprintf("skipped: larger than %d bytes", agents.MaxConfigBytes))
+			}
 		default:
 			addProblem(cfgPath, fmt.Sprintf("can't read: %s", describeRootErr(cfgErr)))
 		}
 		return agents.WorkspaceView{}, false
 	}
+	*budget += int64(len(rawCfg))
 	if !utf8.Valid(rawCfg) {
 		addProblem(cfgPath, "can't read: file is not UTF-8")
 		return agents.WorkspaceView{}, false
@@ -183,8 +269,14 @@ func loadOneWorkspace(
 		Path:   display(wsPath),
 	}
 
-	fileCount := 0
-	hitLimit := false
+	st := &workspaceWalkState{
+		wsPath:          wsPath,
+		budget:          budget,
+		maxBytes:        maxBytes,
+		budgetExhausted: budgetExhausted,
+		noteBudget:      noteBudgetExceeded,
+		addProblem:      addProblem,
+	}
 
 	scanMD := func(text string) []scan.Flag {
 		if cache != nil {
@@ -194,15 +286,23 @@ func loadOneWorkspace(
 	}
 
 	readFile := func(relPath string, kind agents.WorkspaceFileKind, optional bool) (*agents.WorkspaceFile, bool) {
-		if fileCount >= agents.MaxFilesPerWorkspace {
-			if !hitLimit {
-				hitLimit = true
-				addProblem(wsPath, fmt.Sprintf("only the first %d workspace files are read", agents.MaxFilesPerWorkspace))
-			}
+		if st.fileCount >= agents.MaxFilesPerWorkspace {
+			st.hitFileCap()
 			return nil, false
 		}
 		fullPath := filepath.Join(wsPath, filepath.FromSlash(relPath))
-		data, rErr := folder.ReadFileCapped(relPath, agents.MaxFileBytes)
+		if *budgetExhausted || *budget >= maxBytes {
+			noteBudgetExceeded(fullPath)
+			return nil, false
+		}
+		rem := maxBytes - *budget
+		fileCap := int64(agents.MaxFileBytes)
+		budgetCapped := false
+		if rem < fileCap {
+			fileCap = rem
+			budgetCapped = true
+		}
+		data, rErr := folder.ReadFileCapped(relPath, fileCap)
 		if rErr != nil {
 			switch {
 			case errors.Is(rErr, os.ErrNotExist) && optional:
@@ -210,7 +310,11 @@ func loadOneWorkspace(
 			case errors.Is(rErr, safefs.ErrSymlink):
 				addProblem(fullPath, "is a symlink; Mixtape doesn't follow links in the store")
 			case errors.Is(rErr, safefs.ErrTooLarge):
-				addProblem(fullPath, fmt.Sprintf("skipped: larger than %d bytes", agents.MaxFileBytes))
+				if budgetCapped {
+					noteBudgetExceeded(fullPath)
+				} else {
+					addProblem(fullPath, fmt.Sprintf("skipped: larger than %d bytes", agents.MaxFileBytes))
+				}
 			case errors.Is(rErr, safefs.ErrNotRegular):
 				addProblem(fullPath, "skipped: not a regular file")
 			default:
@@ -218,6 +322,7 @@ func loadOneWorkspace(
 			}
 			return nil, false
 		}
+		*budget += int64(len(data))
 		if !utf8.Valid(data) {
 			addProblem(fullPath, "can't read: file is not UTF-8")
 			return nil, false
@@ -227,7 +332,7 @@ func loadOneWorkspace(
 			addProblem(fullPath, "can't read: file contains a NUL byte")
 			return nil, false
 		}
-		fileCount++
+		st.fileCount++
 		flags := scanMD(text)
 		wf := &agents.WorkspaceFile{
 			RelPath: relPath,
@@ -241,60 +346,90 @@ func loadOneWorkspace(
 		return wf, true
 	}
 
-	if wf, ok := readFile(agents.InstructionsFile, agents.FileKindInstruction, true); ok {
-		view.Instructions = wf
+	if !st.stopped() {
+		if wf, ok := readFile(agents.InstructionsFile, agents.FileKindInstruction, true); ok {
+			view.Instructions = wf
+		}
 	}
-	if wf, ok := readFile(agents.MCPServersFile, agents.FileKindMCP, true); ok {
-		view.MCPServers = wf
+	if !st.stopped() {
+		if wf, ok := readFile(agents.MCPServersFile, agents.FileKindMCP, true); ok {
+			view.MCPServers = wf
+		}
 	}
-	if wf, ok := readFile(agents.SkillsDocFile, agents.FileKindSkills, true); ok {
-		view.SkillsDoc = wf
+	if !st.stopped() {
+		if wf, ok := readFile(agents.SkillsDocFile, agents.FileKindSkills, true); ok {
+			view.SkillsDoc = wf
+		}
 	}
 
-	walkWorkspaceSubdir(folder, wsPath, agents.MemoryDir, 0, addProblem, func(relPath string) {
-		if wf, ok := readFile(relPath, agents.FileKindMemory, false); ok {
-			view.Memory = append(view.Memory, *wf)
-		}
-	})
-	walkWorkspaceSubdir(folder, wsPath, agents.ChannelsDir, 0, addProblem, func(relPath string) {
-		if wf, ok := readFile(relPath, agents.FileKindChannel, false); ok {
-			view.Channels = append(view.Channels, *wf)
-		}
-	})
+	if !st.stopped() {
+		walkWorkspaceSubdir(folder, wsPath, agents.MemoryDir, 0, st, func(relPath string) {
+			if wf, ok := readFile(relPath, agents.FileKindMemory, false); ok {
+				view.Memory = append(view.Memory, *wf)
+			}
+		})
+	}
+	if !st.stopped() {
+		walkWorkspaceSubdir(folder, wsPath, agents.ChannelsDir, 0, st, func(relPath string) {
+			if wf, ok := readFile(relPath, agents.FileKindChannel, false); ok {
+				view.Channels = append(view.Channels, *wf)
+			}
+		})
+	}
 
 	// Load any extra visible top-level Markdown files safely.
-	topFile, topErr := folder.OpenFile(".", os.O_RDONLY, 0)
-	if topErr == nil {
-		topEntries, listErr := topFile.ReadDir(-1)
-		closeQuiet(topFile)
-		if listErr == nil {
-			slices.SortFunc(topEntries, func(a, b os.DirEntry) int {
-				return cmp.Compare(a.Name(), b.Name())
-			})
-			for _, e := range topEntries {
-				name := e.Name()
-				if strings.HasPrefix(name, ".") {
-					continue
-				}
-				if name == agents.WorkspaceConfigFile ||
-					name == agents.InstructionsFile ||
-					name == agents.MCPServersFile ||
-					name == agents.SkillsDocFile ||
-					name == agents.MemoryDir ||
-					name == agents.ChannelsDir {
-					continue
-				}
-				fullPath := filepath.Join(wsPath, name)
-				typ := e.Type()
-				if typ&os.ModeSymlink != 0 {
-					addProblem(fullPath, "is a symlink; Mixtape doesn't follow links in the store")
-					continue
-				}
-				if typ.IsDir() || !strings.HasSuffix(name, ".md") {
-					continue
-				}
-				if wf, ok := readFile(name, agents.FileKindMeta, false); ok {
-					view.ExtraFiles = append(view.ExtraFiles, *wf)
+	if !st.stopped() {
+		topFile, topErr := folder.OpenFile(".", os.O_RDONLY, 0)
+		if topErr == nil {
+			topEntries, listErr := topFile.ReadDir(-1)
+			closeQuiet(topFile)
+			if listErr == nil {
+				slices.SortFunc(topEntries, func(a, b os.DirEntry) int {
+					return cmp.Compare(a.Name(), b.Name())
+				})
+				for _, e := range topEntries {
+					if st.stopped() {
+						break
+					}
+					if st.visitedEntries >= maxWorkspaceWalkEntries {
+						st.hitWalkLimit = true
+						addProblem(wsPath, fmt.Sprintf("workspace has more than %d entries; remaining entries skipped", maxWorkspaceWalkEntries))
+						break
+					}
+					st.visitedEntries++
+					name := e.Name()
+					if strings.HasPrefix(name, ".") {
+						continue
+					}
+					if name == agents.WorkspaceConfigFile ||
+						name == agents.InstructionsFile ||
+						(view.Instructions != nil && strings.EqualFold(name, agents.InstructionsFile)) ||
+						name == agents.MCPServersFile ||
+						(view.MCPServers != nil && strings.EqualFold(name, agents.MCPServersFile)) ||
+						name == agents.SkillsDocFile ||
+						(view.SkillsDoc != nil && strings.EqualFold(name, agents.SkillsDocFile)) ||
+						name == agents.MemoryDir ||
+						name == agents.ChannelsDir {
+						continue
+					}
+					fullPath := filepath.Join(wsPath, name)
+					typ, tErr := resolveDirEntryType(folder, name, e.Type())
+					if tErr != nil {
+						if !errors.Is(tErr, os.ErrNotExist) {
+							addProblem(fullPath, fmt.Sprintf("can't stat: %s", describeRootErr(tErr)))
+						}
+						continue
+					}
+					if typ&os.ModeSymlink != 0 {
+						addProblem(fullPath, "is a symlink; Mixtape doesn't follow links in the store")
+						continue
+					}
+					if typ.IsDir() || !isMarkdownFileName(name) {
+						continue
+					}
+					if wf, ok := readFile(name, agents.FileKindMeta, false); ok {
+						view.ExtraFiles = append(view.ExtraFiles, *wf)
+					}
 				}
 			}
 		}
@@ -310,10 +445,15 @@ func walkWorkspaceSubdir(
 	wsPath string,
 	relDir string,
 	depth int,
-	addProblem func(fullPath, msg string),
+	st *workspaceWalkState,
 	visit func(relPath string),
 ) {
-	if depth > maxWorkspaceWalkDepth {
+	if depth > maxWorkspaceWalkDepth || st.stopped() {
+		return
+	}
+	if st.visitedDirs >= maxWorkspaceWalkDirs {
+		st.hitWalkLimit = true
+		st.addProblem(wsPath, fmt.Sprintf("workspace has more than %d directories; remaining entries skipped", maxWorkspaceWalkDirs))
 		return
 	}
 	fullDir := filepath.Join(wsPath, filepath.FromSlash(relDir))
@@ -322,34 +462,46 @@ func walkWorkspaceSubdir(
 		if errors.Is(err, os.ErrNotExist) {
 			return
 		}
-		addProblem(fullDir, fmt.Sprintf("can't open: %s", describeRootErr(err)))
+		st.addProblem(fullDir, fmt.Sprintf("can't open: %s", describeRootErr(err)))
 		return
 	}
 	if linfo.Mode()&os.ModeSymlink != 0 {
-		addProblem(fullDir, "is a symlink; Mixtape doesn't follow links in the store")
+		st.addProblem(fullDir, "is a symlink; Mixtape doesn't follow links in the store")
 		return
 	}
 	if !linfo.IsDir() {
-		addProblem(fullDir, "skipped: not a directory")
+		st.addProblem(fullDir, "skipped: not a directory")
 		return
 	}
+	st.visitedDirs++
 
 	subRoot, err := wsRoot.OpenRoot(relDir)
 	if err != nil {
-		addProblem(fullDir, fmt.Sprintf("can't open: %s", describeRootErr(err)))
+		st.addProblem(fullDir, fmt.Sprintf("can't open: %s", describeRootErr(err)))
 		return
 	}
 	defer closeQuiet(subRoot)
 
+	// Re-verify (dev, ino) on the opened child root to prevent Lstat-to-OpenRoot races.
+	openedInfo, err := subRoot.Lstat(".")
+	if err != nil {
+		st.addProblem(fullDir, fmt.Sprintf("can't open: %s", describeRootErr(err)))
+		return
+	}
+	if !sameDeviceInode(linfo, openedInfo) {
+		st.addProblem(fullDir, "directory changed while opening")
+		return
+	}
+
 	f, err := subRoot.OpenFile(".", os.O_RDONLY, 0)
 	if err != nil {
-		addProblem(fullDir, fmt.Sprintf("can't list: %s", describeRootErr(err)))
+		st.addProblem(fullDir, fmt.Sprintf("can't list: %s", describeRootErr(err)))
 		return
 	}
 	entries, readErr := f.ReadDir(-1)
 	closeQuiet(f)
 	if readErr != nil {
-		addProblem(fullDir, fmt.Sprintf("can't list: %s", describeRootErr(readErr)))
+		st.addProblem(fullDir, fmt.Sprintf("can't list: %s", describeRootErr(readErr)))
 		return
 	}
 	slices.SortFunc(entries, func(a, b os.DirEntry) int {
@@ -357,26 +509,94 @@ func walkWorkspaceSubdir(
 	})
 
 	for _, e := range entries {
+		if st.stopped() {
+			return
+		}
+		if st.visitedEntries >= maxWorkspaceWalkEntries {
+			st.hitWalkLimit = true
+			st.addProblem(wsPath, fmt.Sprintf("workspace has more than %d entries; remaining entries skipped", maxWorkspaceWalkEntries))
+			return
+		}
+		st.visitedEntries++
+
 		name := e.Name()
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
 		childRel := relDir + "/" + name
 		childFull := filepath.Join(wsPath, filepath.FromSlash(childRel))
-		typ := e.Type()
+		typ, tErr := resolveDirEntryType(subRoot, name, e.Type())
+		if tErr != nil {
+			if !errors.Is(tErr, os.ErrNotExist) {
+				st.addProblem(childFull, fmt.Sprintf("can't stat: %s", describeRootErr(tErr)))
+			}
+			continue
+		}
 		if typ&os.ModeSymlink != 0 {
-			addProblem(childFull, "is a symlink; Mixtape doesn't follow links in the store")
+			st.addProblem(childFull, "is a symlink; Mixtape doesn't follow links in the store")
 			continue
 		}
 		if typ.IsDir() {
-			walkWorkspaceSubdir(wsRoot, wsPath, childRel, depth+1, addProblem, visit)
+			if st.fileCount >= agents.MaxFilesPerWorkspace {
+				st.hitFileCap()
+				return
+			}
+			if st.budget != nil && *st.budget >= st.maxBytes {
+				st.noteBudget(childFull)
+				return
+			}
+			walkWorkspaceSubdir(wsRoot, wsPath, childRel, depth+1, st, visit)
+			if st.stopped() {
+				return
+			}
 			continue
 		}
-		if !strings.HasSuffix(name, ".md") {
+		if !isMarkdownFileName(name) {
 			continue
+		}
+		if st.fileCount >= agents.MaxFilesPerWorkspace {
+			st.hitFileCap()
+			return
+		}
+		if st.budget != nil && *st.budget >= st.maxBytes {
+			st.noteBudget(childFull)
+			return
 		}
 		visit(childRel)
+		if st.stopped() {
+			return
+		}
 	}
+}
+
+// resolveDirEntryType falls back to root.Lstat(name) when os.DirEntry.Type() == 0
+// (e.g. DT_UNKNOWN on XFS/FUSE/NFS or regular files) so symlinks and directories
+// are never misclassified.
+func resolveDirEntryType(root *safefs.Root, name string, typ os.FileMode) (os.FileMode, error) {
+	if typ != 0 {
+		return typ, nil
+	}
+	info, err := root.Lstat(name)
+	if err != nil {
+		return 0, err
+	}
+	return info.Mode().Type(), nil
+}
+
+func sameDeviceInode(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	sa, okA := a.Sys().(*syscall.Stat_t)
+	sb, okB := b.Sys().(*syscall.Stat_t)
+	if !okA || !okB || sa == nil || sb == nil {
+		return false
+	}
+	return sa.Dev == sb.Dev && sa.Ino == sb.Ino
+}
+
+func isMarkdownFileName(name string) bool {
+	return len(name) > 3 && strings.EqualFold(name[len(name)-3:], ".md")
 }
 
 func workspaceFileDisplayName(relPath string) string {
@@ -384,7 +604,10 @@ func workspaceFileDisplayName(relPath string) string {
 	if idx := strings.LastIndexByte(relPath, '/'); idx >= 0 {
 		base = relPath[idx+1:]
 	}
-	return strings.TrimSuffix(base, ".md")
+	if isMarkdownFileName(base) {
+		return base[:len(base)-3]
+	}
+	return base
 }
 
 func collectWorkspaceFlags(view *agents.WorkspaceView) []scan.Flag {

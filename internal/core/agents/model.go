@@ -340,9 +340,9 @@ func ClassifyWorkspacePath(relPath string) (WorkspaceFileKind, error) {
 		return FileKindMCP, nil
 	case relPath == SkillsDocFile:
 		return FileKindSkills, nil
-	case strings.HasPrefix(relPath, MemoryDir+"/") && strings.HasSuffix(relPath, ".md"):
+	case strings.HasPrefix(relPath, MemoryDir+"/") && strings.HasSuffix(strings.ToLower(relPath), ".md"):
 		return FileKindMemory, nil
-	case strings.HasPrefix(relPath, ChannelsDir+"/") && strings.HasSuffix(relPath, ".md"):
+	case strings.HasPrefix(relPath, ChannelsDir+"/") && strings.HasSuffix(strings.ToLower(relPath), ".md"):
 		return FileKindChannel, nil
 	default:
 		return FileKindMeta, nil
@@ -406,7 +406,7 @@ func (c WorkspaceConfig) Validate() error {
 		}
 	}
 	if c.Endpoint != "" {
-		if err := ValidateEndpoint(c.Endpoint); err != nil {
+		if err := ValidateEndpointWithOptions(c.Endpoint, c.AllowTailnet); err != nil {
 			return err
 		}
 	}
@@ -513,21 +513,34 @@ func validateExternalID(id string) error {
 	return nil
 }
 
-// ValidateEndpoint validates an agent provider endpoint URL.
+// ValidateEndpoint validates an agent provider endpoint URL with Tailnet
+// cleartext HTTP disallowed (default strict mode).
+func ValidateEndpoint(raw string) error {
+	return ValidateEndpointWithOptions(raw, false)
+}
+
+// ValidateEndpointWithOptions validates an agent provider endpoint URL.
 //
 // Permitted forms:
-//   - https://<host>[:<port>][/<path>] for any valid ASCII hostname, IPv4, or [IPv6] literal
-//   - http://<loopback-or-explicit-ip>[:<port>][/<path>] where host is localhost, 127.0.0.1, [::1],
-//     an explicit IPv4 address, or an explicit [IPv6] literal
+//   - https://<host>[:<port>][/<path>] for any valid non-reserved ASCII hostname, IPv4, or [IPv6] literal
+//   - http://<loopback>[:<port>][/<path>] where host is localhost, 127.0.0.0/8, or IPv6 loopback (::1)
+//   - http://<tailnet-ip>[:<port>][/<path>] ONLY when allowTailnet is true and host is in Tailscale's
+//     CGNAT range (100.64.0.0/10) or Tailscale ULA range (fd7a:115c:a1e0::/48)
 //
-// Strictly rejects control characters, whitespace, backslashes, userinfo (@),
-// query strings (?), fragments (#), non-ASCII authorities, path traversal, and secret-shaped strings.
-func ValidateEndpoint(raw string) error {
+// Unconditionally rejects (even over https://) link-local (169.254.0.0/16, fe80::/10),
+// unspecified (0.0.0.0/8, ::), multicast/broadcast IPs, numeric/hex disguised hostnames,
+// invalid UTF-8, control characters, whitespace, backslashes, userinfo (@),
+// query strings (?), fragments (#), non-ASCII authorities, path traversal segments (., ..,
+// %2e, %2f, %5c, %00), and secret-shaped strings.
+func ValidateEndpointWithOptions(raw string, allowTailnet bool) error {
 	if raw == "" {
 		return errors.New("endpoint cannot be empty")
 	}
 	if len(raw) > MaxEndpointLen {
 		return fmt.Errorf("endpoint exceeds %d bytes", MaxEndpointLen)
+	}
+	if !utf8.ValidString(raw) {
+		return errors.New("endpoint must be valid UTF-8")
 	}
 	for _, r := range raw {
 		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '\\' {
@@ -550,7 +563,7 @@ func ValidateEndpoint(raw string) error {
 	}
 	schemeLower := strings.ToLower(scheme)
 	if schemeLower != "https" && schemeLower != "http" {
-		return fmt.Errorf("endpoint scheme %q is not allowed (use https or http for loopback/IP)", scheme)
+		return fmt.Errorf("endpoint scheme %q is not allowed (use https or http for loopback)", scheme)
 	}
 
 	authority := rest
@@ -587,33 +600,60 @@ func ValidateEndpoint(raw string) error {
 
 	if path != "" {
 		for seg := range strings.SplitSeq(path, "/") {
-			if seg == ".." {
-				return errors.New("endpoint path cannot contain '..'")
+			if seg == "." || seg == ".." {
+				return errors.New("endpoint path cannot contain '.' or '..' segments")
 			}
 		}
-	}
-
-	isIPv6 := strings.HasPrefix(host, "[")
-	isIPv4 := !isIPv6 && isValidIPv4Literal(host)
-	isLoopback := strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "[::1]"
-
-	if !isIPv6 && !isIPv4 {
-		if !isValidHostname(host) {
-			return errors.New("endpoint host must be a valid hostname or IP address")
+		lowerPath := strings.ToLower(path)
+		if strings.Contains(lowerPath, "%2e") ||
+			strings.Contains(lowerPath, "%2f") ||
+			strings.Contains(lowerPath, "%5c") ||
+			strings.Contains(lowerPath, "%00") {
+			return errors.New("endpoint path cannot contain percent-encoded '.', '/', '\\', or NUL")
 		}
 	}
 
-	if schemeLower == "http" && !isLoopback && !isIPv4 && !isIPv6 {
-		return errors.New("http endpoints are only allowed for loopback or explicit IP addresses; use https for hostnames")
+	var isLoopback, isTailnet bool
+	switch {
+	case strings.HasPrefix(host, "["):
+		ip6, ok6 := parseIPv6(host[1 : len(host)-1])
+		if !ok6 {
+			return errors.New("endpoint IPv6 host must be a valid address in [...]")
+		}
+		if isForbiddenIPv6(ip6) {
+			return errors.New("endpoint IPv6 address is in a disallowed range (link-local, unspecified, or multicast)")
+		}
+		isLoopback = isIPv6Loopback(ip6)
+		isTailnet = isIPv6Tailnet(ip6)
+	default:
+		if ip4, ok4 := parseIPv4(host); ok4 {
+			if isForbiddenIPv4(ip4) {
+				return errors.New("endpoint IPv4 address is in a disallowed range (link-local, unspecified, multicast, or broadcast)")
+			}
+			isLoopback = isIPv4Loopback(ip4)
+			isTailnet = isIPv4Tailnet(ip4)
+		} else {
+			if !isValidHostname(host) {
+				return errors.New("endpoint host must be a valid hostname or IP address")
+			}
+			isLoopback = strings.EqualFold(host, "localhost")
+		}
+	}
+
+	if schemeLower == "http" && !isLoopback && (!allowTailnet || !isTailnet) {
+		if isTailnet {
+			return errors.New("http endpoints on Tailscale addresses require allow_tailnet = true (or use https)")
+		}
+		return errors.New("http endpoints are only allowed for loopback (or Tailscale IPs when allow_tailnet = true); use https")
 	}
 
 	return nil
 }
 
 // IsLoopbackEndpoint reports whether a validated endpoint targets loopback
-// (localhost, 127.0.0.1, or [::1]).
+// (localhost, 127.0.0.0/8, or IPv6 loopback ::1 in any canonical/expanded form).
 func IsLoopbackEndpoint(raw string) bool {
-	if ValidateEndpoint(raw) != nil {
+	if ValidateEndpointWithOptions(raw, false) != nil {
 		return false
 	}
 	_, rest, ok := strings.Cut(raw, "://")
@@ -628,13 +668,24 @@ func IsLoopbackEndpoint(raw string) bool {
 	if err != nil {
 		return false
 	}
-	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "[::1]"
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if strings.HasPrefix(host, "[") {
+		ip6, ok6 := parseIPv6(host[1 : len(host)-1])
+		return ok6 && isIPv6Loopback(ip6)
+	}
+	ip4, ok4 := parseIPv4(host)
+	return ok4 && isIPv4Loopback(ip4)
 }
 
 func splitAuthority(authority string) (host, port string, err error) {
 	if strings.HasPrefix(authority, "[") {
 		end := strings.IndexByte(authority, ']')
-		if end <= 1 || !isValidIPv6Literal(authority[1:end]) {
+		if end <= 1 {
+			return "", "", errors.New("endpoint IPv6 host must be a valid address in [...]")
+		}
+		if _, ok := parseIPv6(authority[1:end]); !ok {
 			return "", "", errors.New("endpoint IPv6 host must be a valid address in [...]")
 		}
 		host = authority[:end+1]
@@ -664,6 +715,7 @@ func isValidHostname(host string) bool {
 	if host == "" || len(host) > 253 || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
 		return false
 	}
+	var lastLabel string
 	for label := range strings.SplitSeq(host, ".") {
 		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
 			return false
@@ -675,74 +727,197 @@ func isValidHostname(host string) bool {
 				return false
 			}
 		}
+		lastLabel = label
+	}
+	// Reject hostnames with an all-numeric final label or hex 0x... label
+	// (catches octal/decimal/hex/short IPv4 disguises like 0177.0.0.1, 2130706433, 0x7f000001, 127.1, 999.0.0.1).
+	if allASCIIDigits(lastLabel) || isHexNumericLabel(lastLabel) {
+		return false
 	}
 	return true
 }
 
-func isValidIPv4Literal(s string) bool {
-	parts := strings.Split(s, ".")
-	if len(parts) != 4 {
+func isHexNumericLabel(s string) bool {
+	if len(s) <= 2 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X') {
 		return false
 	}
-	for _, p := range parts {
-		if p == "" || len(p) > 3 || (len(p) > 1 && p[0] == '0') || !allASCIIDigits(p) {
+	for i := 2; i < len(s); i++ {
+		b := s[i]
+		ok := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+		if !ok {
 			return false
+		}
+	}
+	return true
+}
+
+func parseIPv4(s string) ([4]byte, bool) {
+	var out [4]byte
+	parts := strings.Split(s, ".")
+	if len(parts) != 4 {
+		return out, false
+	}
+	for i, p := range parts {
+		if p == "" || len(p) > 3 || (len(p) > 1 && p[0] == '0') || !allASCIIDigits(p) {
+			return out, false
 		}
 		n, err := strconv.Atoi(p)
 		if err != nil || n < 0 || n > 255 {
-			return false
+			return out, false
 		}
+		out[i] = byte(n)
 	}
-	return true
+	return out, true
 }
 
-func isValidIPv6Literal(s string) bool {
-	if s == "" || strings.Count(s, "::") > 1 {
-		return false
-	}
-	checkGroup := func(g string) bool {
-		if g == "" || len(g) > 4 {
-			return false
-		}
-		for i := range len(g) {
-			b := g[i]
-			ok := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
-			if !ok {
-				return false
-			}
-		}
+func isIPv4Loopback(ip [4]byte) bool {
+	return ip[0] == 127
+}
+
+func isIPv4Tailnet(ip [4]byte) bool {
+	// Tailscale CGNAT 100.64.0.0/10 (100.64.0.0 - 100.127.255.255).
+	return ip[0] == 100 && (ip[1]&0xc0) == 64
+}
+
+func isForbiddenIPv4(ip [4]byte) bool {
+	// Unspecified 0.0.0.0/8.
+	if ip[0] == 0 {
 		return true
 	}
+	// Link-local 169.254.0.0/16 (includes cloud metadata 169.254.169.254).
+	if ip[0] == 169 && ip[1] == 254 {
+		return true
+	}
+	// Multicast 224.0.0.0/4 and reserved/broadcast 240.0.0.0/4 (includes 255.255.255.255).
+	if ip[0] >= 224 {
+		return true
+	}
+	return false
+}
+
+func parseIPv6(s string) ([16]byte, bool) {
+	var out [16]byte
+	if s == "" || strings.Count(s, "::") > 1 {
+		return out, false
+	}
+	parseGroup := func(g string) (uint16, bool) {
+		if g == "" || len(g) > 4 {
+			return 0, false
+		}
+		var v uint16
+		for i := range len(g) {
+			b := g[i]
+			var d uint16
+			switch {
+			case b >= '0' && b <= '9':
+				d = uint16(b - '0')
+			case b >= 'a' && b <= 'f':
+				d = uint16(b-'a') + 10
+			case b >= 'A' && b <= 'F':
+				d = uint16(b-'A') + 10
+			default:
+				return 0, false
+			}
+			v = (v << 4) | d
+		}
+		return v, true
+	}
+
+	var groups [8]uint16
 	if left, right, compressed := strings.Cut(s, "::"); compressed {
-		count := 0
+		var leftGroups, rightGroups []uint16
 		if left != "" {
 			for g := range strings.SplitSeq(left, ":") {
-				if !checkGroup(g) {
-					return false
+				v, ok := parseGroup(g)
+				if !ok {
+					return out, false
 				}
-				count++
+				leftGroups = append(leftGroups, v)
 			}
 		}
 		if right != "" {
 			for g := range strings.SplitSeq(right, ":") {
-				if !checkGroup(g) {
-					return false
+				v, ok := parseGroup(g)
+				if !ok {
+					return out, false
 				}
-				count++
+				rightGroups = append(rightGroups, v)
 			}
 		}
-		return count < 8
+		if len(leftGroups)+len(rightGroups) >= 8 {
+			return out, false
+		}
+		copy(groups[:], leftGroups)
+		copy(groups[8-len(rightGroups):], rightGroups)
+	} else {
+		parts := strings.Split(s, ":")
+		if len(parts) != 8 {
+			return out, false
+		}
+		for i, g := range parts {
+			v, ok := parseGroup(g)
+			if !ok {
+				return out, false
+			}
+			groups[i] = v
+		}
 	}
-	groups := strings.Split(s, ":")
-	if len(groups) != 8 {
-		return false
+
+	for i, v := range groups {
+		out[2*i] = byte(v >> 8)
+		out[2*i+1] = byte(v & 0xff)
 	}
-	for _, g := range groups {
-		if !checkGroup(g) {
+	return out, true
+}
+
+func isIPv6Unspecified(ip [16]byte) bool {
+	return ip == [16]byte{}
+}
+
+func isIPv6Loopback(ip [16]byte) bool {
+	for i := range 15 {
+		if ip[i] != 0 {
 			return false
 		}
 	}
-	return true
+	return ip[15] == 1
+}
+
+func isIPv6LinkLocal(ip [16]byte) bool {
+	// fe80::/10
+	return ip[0] == 0xfe && (ip[1]&0xc0) == 0x80
+}
+
+func isIPv6Multicast(ip [16]byte) bool {
+	// ff00::/8
+	return ip[0] == 0xff
+}
+
+func isIPv6Tailnet(ip [16]byte) bool {
+	// Tailscale ULA fd7a:115c:a1e0::/48.
+	return ip[0] == 0xfd && ip[1] == 0x7a && ip[2] == 0x11 && ip[3] == 0x5c && ip[4] == 0xa1 && ip[5] == 0xe0
+}
+
+func ipv4MappedIPv6(ip [16]byte) ([4]byte, bool) {
+	for i := range 10 {
+		if ip[i] != 0 {
+			return [4]byte{}, false
+		}
+	}
+	if ip[10] != 0xff || ip[11] != 0xff {
+		return [4]byte{}, false
+	}
+	return [4]byte{ip[12], ip[13], ip[14], ip[15]}, true
+}
+
+func isForbiddenIPv6(ip [16]byte) bool {
+	if isIPv6Unspecified(ip) || isIPv6LinkLocal(ip) || isIPv6Multicast(ip) {
+		return true
+	}
+	if ip4, mapped := ipv4MappedIPv6(ip); mapped && isForbiddenIPv4(ip4) {
+		return true
+	}
+	return false
 }
 
 func allASCIIDigits(s string) bool {
@@ -877,7 +1052,8 @@ type RemoteSnapshot struct {
 	Files             []RemoteFile `json:"files"`
 }
 
-// Validate checks snapshot bounds (max 500 files, no duplicates) and validates every file.
+// Validate checks snapshot bounds (max 500 files, no duplicates, no case-folding
+// file/folder collisions, no file-vs-directory prefix collisions) and validates every file.
 func (s RemoteSnapshot) Validate() error {
 	if s.Provider != "" && !s.Provider.Valid() {
 		return fmt.Errorf("invalid snapshot provider %q", s.Provider)
@@ -886,6 +1062,8 @@ func (s RemoteSnapshot) Validate() error {
 		return fmt.Errorf("remote snapshot exceeds maximum of %d files", MaxFilesPerWorkspace)
 	}
 	seen := make(map[string]struct{}, len(s.Files))
+	folded := make(map[string]string, len(s.Files))
+	dirs := make(map[string]string)
 	for _, f := range s.Files {
 		if err := f.Validate(); err != nil {
 			return err
@@ -893,6 +1071,36 @@ func (s RemoteSnapshot) Validate() error {
 		if _, dup := seen[f.RelPath]; dup {
 			return fmt.Errorf("remote snapshot contains duplicate path %q", f.RelPath)
 		}
+		lower := strings.ToLower(f.RelPath)
+		if other, ok := folded[lower]; ok {
+			return fmt.Errorf("remote snapshot paths %q and %q differ only in case", f.RelPath, other)
+		}
+		if dir, ok := dirs[lower]; ok {
+			return fmt.Errorf("remote snapshot path %q is a file while %q is a directory", f.RelPath, dir)
+		}
+		type dirPair struct{ key, orig string }
+		var newDirs []dirPair
+		for i := range len(f.RelPath) {
+			if f.RelPath[i] != '/' {
+				continue
+			}
+			dir := f.RelPath[:i]
+			key := strings.ToLower(dir)
+			if file, ok := folded[key]; ok {
+				return fmt.Errorf("remote snapshot path %q is a file while %q is a directory", file, dir)
+			}
+			if existing, ok := dirs[key]; ok {
+				if existing != dir {
+					return fmt.Errorf("remote snapshot directories %q and %q differ only in case", dir, existing)
+				}
+			} else {
+				newDirs = append(newDirs, dirPair{key: key, orig: dir})
+			}
+		}
+		for _, nd := range newDirs {
+			dirs[nd.key] = nd.orig
+		}
+		folded[lower] = f.RelPath
 		seen[f.RelPath] = struct{}{}
 	}
 	return nil
@@ -906,11 +1114,9 @@ type LocalFileState struct {
 	SHA256  string            `json:"sha256,omitempty"`
 }
 
-// EffectiveSHA256 returns l.SHA256 when set, or computes ContentSHA256(l.Content).
+// EffectiveSHA256 computes ContentSHA256(l.Content) so reconciliation never
+// trusts a potentially stale caller-supplied digest.
 func (l LocalFileState) EffectiveSHA256() string {
-	if l.SHA256 != "" {
-		return l.SHA256
-	}
 	return ContentSHA256(l.Content)
 }
 

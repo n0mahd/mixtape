@@ -213,6 +213,21 @@ func TestConfigRejections(t *testing.T) {
 			raw:  "provider = \"openbot\"\nallow_tailnet = \"yes\"\n",
 		},
 		{
+			name: "tailnet http rejected without allow_tailnet",
+			slug: slug,
+			raw:  "provider = \"openbot\"\nendpoint = \"http://100.64.0.10:8080\"\n",
+		},
+		{
+			name: "private non-tailnet http rejected even with allow_tailnet",
+			slug: slug,
+			raw:  "provider = \"openbot\"\nendpoint = \"http://192.168.1.10:8080\"\nallow_tailnet = true\n",
+		},
+		{
+			name: "link-local https rejected even with allow_tailnet",
+			slug: slug,
+			raw:  "provider = \"openbot\"\nendpoint = \"https://169.254.169.254/latest/meta-data\"\nallow_tailnet = true\n",
+		},
+		{
 			name: "invalid skill slug",
 			slug: slug,
 			raw:  "provider = \"openbot\"\nskills = [\"Not_Valid\"]\n",
@@ -226,10 +241,16 @@ func TestConfigRejections(t *testing.T) {
 			}
 		})
 	}
+
+	// Tailnet cleartext HTTP succeeds when allow_tailnet = true is explicitly set.
+	tailnetTOML := "provider = \"openbot\"\nendpoint = \"http://100.64.0.10:8080\"\nallow_tailnet = true\n"
+	if cfg, err := agents.ParseWorkspaceConfig(slug, tailnetTOML); err != nil || !cfg.AllowTailnet {
+		t.Fatalf("ParseWorkspaceConfig(tailnet allowed) = (%+v, %v), want success", cfg, err)
+	}
 }
 
 func TestEndpointValidation(t *testing.T) {
-	valid := []struct {
+	validDefault := []struct {
 		url      string
 		loopback bool
 	}{
@@ -237,24 +258,57 @@ func TestEndpointValidation(t *testing.T) {
 		{"https://api.example.com:8443/v1/agents", false},
 		{"https://100.64.1.2:8443", false},
 		{"https://[::1]:8443/api", true},
+		{"https://[0:0:0:0:0:0:0:1]:8443/api", true},
+		{"https://127.0.0.2:8443", true},
 		{"http://127.0.0.1:18789", true},
+		{"http://127.0.0.2:18789", true},
+		{"http://127.255.255.254:18789", true},
 		{"http://localhost:18789/rpc", true},
+		{"http://LOCALHOST:18789/rpc", true},
 		{"http://[::1]:18789", true},
-		{"http://100.64.0.10:8080", false},
-		{"http://[fd7a:115c:a1e0::1]:8080", false},
+		{"http://[0:0:0:0:0:0:0:1]:18789", true},
+		{"http://[0000:0000:0000:0000:0000:0000:0000:0001]:18789", true},
 	}
-	for _, tc := range valid {
+	for _, tc := range validDefault {
 		if err := agents.ValidateEndpoint(tc.url); err != nil {
 			t.Fatalf("ValidateEndpoint(%q) unexpected error: %v", tc.url, err)
+		}
+		if err := agents.ValidateEndpointWithOptions(tc.url, true); err != nil {
+			t.Fatalf("ValidateEndpointWithOptions(%q, true) unexpected error: %v", tc.url, err)
 		}
 		if got := agents.IsLoopbackEndpoint(tc.url); got != tc.loopback {
 			t.Fatalf("IsLoopbackEndpoint(%q) = %v, want %v", tc.url, got, tc.loopback)
 		}
 	}
 
-	invalid := []string{
+	tailnetHTTP := []string{
+		"http://100.64.0.10:8080",
+		"http://100.127.255.254:8080/v1",
+		"http://[fd7a:115c:a1e0::1]:8080",
+		"http://[fd7a:115c:a1e0:ab12::3]:8080/api",
+	}
+	for _, u := range tailnetHTTP {
+		if err := agents.ValidateEndpoint(u); err == nil {
+			t.Fatalf("ValidateEndpoint(%q) succeeded with allowTailnet=false, want error", u)
+		}
+		if err := agents.ValidateEndpointWithOptions(u, true); err != nil {
+			t.Fatalf("ValidateEndpointWithOptions(%q, true) unexpected error: %v", u, err)
+		}
+		if agents.IsLoopbackEndpoint(u) {
+			t.Fatalf("IsLoopbackEndpoint(%q) = true, want false", u)
+		}
+	}
+
+	invalidAlways := []string{
 		"",
 		"http://api.example.com",
+		"http://192.168.1.10:8080",
+		"http://10.0.0.5:8080",
+		"http://8.8.8.8:8080",
+		"http://100.63.255.255:8080",
+		"http://100.128.0.1:8080",
+		"http://[fd7a:115c:a1e1::1]:8080",
+		"http://[2001:db8::1]:8080",
 		"ftp://example.com/files",
 		"https://user:pass@api.example.com",
 		"https://api.example.com?token=abc",
@@ -264,15 +318,61 @@ func TestEndpointValidation(t *testing.T) {
 		"https://api.example.com\\evil",
 		"https://api.example.com:0",
 		"https://api.example.com:70000",
+		"https://api.example.com/.",
+		"https://api.example.com/v1/./agents",
+		"https://api.example.com/..",
 		"https://api.example.com/../secret",
+		"https://api.example.com/v1/%2e/secret",
+		"https://api.example.com/v1/%2E%2e/secret",
+		"https://api.example.com/v1/%2fsecret",
+		"https://api.example.com/v1/%2Fsecret",
+		"https://api.example.com/v1/%5csecret",
+		"https://api.example.com/v1/%5Csecret",
+		"https://api.example.com/v1/%00",
+		"https://api.example.com/\xff",
 		"https://münchen.example.com",
 		"https://{secret:openbot}",
 		"http://[::1",
+		// Disguised numeric / octal / hex IP hostnames.
+		"http://0177.0.0.1",
+		"https://0177.0.0.1",
+		"http://2130706433",
+		"https://2130706433",
+		"http://0x7f000001",
+		"https://0x7f000001",
+		"https://0X7F000001",
+		"http://127.1",
+		"https://127.1",
 		"http://999.0.0.1:8080",
+		"https://999.0.0.1:8080",
+		"https://host.123",
+		// Unconditionally forbidden SSRF / reserved IP ranges even over https://.
+		"https://169.254.169.254/latest/meta-data/",
+		"https://169.254.0.1:8443",
+		"https://[fe80::1]:8443",
+		"https://[febf::1]:8443",
+		"https://0.0.0.0:8443",
+		"https://0.1.2.3:8443",
+		"https://[::]:8443",
+		"https://[0:0:0:0:0:0:0:0]:8443",
+		"https://224.0.0.1:8443",
+		"https://239.255.255.255:8443",
+		"https://255.255.255.255:8443",
+		"https://[ff02::1]:8443",
+		"https://[::ffff:a9fe:a9fe]:8443",
+		"https://[::ffff:0:0]:8443",
+		"https://[::ffff:e000:1]:8443",
+		"https://[::ffff:ffff:ffff]:8443",
 	}
-	for _, u := range invalid {
+	for _, u := range invalidAlways {
 		if err := agents.ValidateEndpoint(u); err == nil {
 			t.Fatalf("ValidateEndpoint(%q) succeeded, want error", u)
+		}
+		if err := agents.ValidateEndpointWithOptions(u, true); err == nil {
+			t.Fatalf("ValidateEndpointWithOptions(%q, true) succeeded, want error", u)
+		}
+		if agents.IsLoopbackEndpoint(u) {
+			t.Fatalf("IsLoopbackEndpoint(%q) = true, want false", u)
 		}
 	}
 }
@@ -354,6 +454,46 @@ func TestRemoteSnapshotBounds(t *testing.T) {
 	}
 	if err := badDigest.Validate(); err == nil {
 		t.Fatal("RemoteFile with mismatched SHA256 was accepted")
+	}
+
+	// Case-folding file/folder collisions and file-vs-directory prefix collisions must fail Validate.
+	collisionCases := []struct {
+		name  string
+		paths []string
+	}{
+		{"file case collision", []string{"memory/Notes.md", "memory/notes.md"}},
+		{"folder case collision same file", []string{"Memory/a.md", "memory/a.md"}},
+		{"folder case collision diff files", []string{"Memory/a.md", "memory/b.md"}},
+		{"file then nested dir", []string{"memory/a", "memory/a/b.md"}},
+		{"nested dir then file", []string{"memory/a/b.md", "memory/a"}},
+		{"case-folded file vs dir", []string{"Memory/A/b.md", "memory/a"}},
+	}
+	for _, tc := range collisionCases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := make([]agents.RemoteFile, 0, len(tc.paths))
+			for _, p := range tc.paths {
+				files = append(files, agents.RemoteFile{RelPath: p, Content: "ok\n"})
+			}
+			snap := agents.RemoteSnapshot{Provider: agents.ProviderOpenBot, Files: files}
+			if err := snap.Validate(); err == nil {
+				t.Fatalf("RemoteSnapshot.Validate(%s) succeeded, want collision error", tc.name)
+			}
+		})
+	}
+}
+
+func TestLocalFileStateEffectiveSHA256ComputesFromContent(t *testing.T) {
+	staleHash := agents.ContentSHA256("old content\n")
+	actualContent := "new edited content\n"
+	wantHash := agents.ContentSHA256(actualContent)
+	lfs := agents.LocalFileState{
+		RelPath: "INSTRUCTIONS.md",
+		Kind:    agents.FileKindInstruction,
+		Content: actualContent,
+		SHA256:  staleHash,
+	}
+	if got := lfs.EffectiveSHA256(); got != wantHash {
+		t.Fatalf("EffectiveSHA256() = %q, want %q (must ignore stale caller SHA256)", got, wantHash)
 	}
 }
 
@@ -660,6 +800,187 @@ func TestReconcileThreeWayMatrix(t *testing.T) {
 		badMode := agents.Reconcile(base, nil, remote, agents.SyncMode("invalid"))
 		if badMode.HasWrites() || len(badMode.Actions) != 1 || badMode.Actions[0].SkipReason != agents.SkipInvalidMode {
 			t.Fatalf("bad mode plan = %+v", badMode)
+		}
+	})
+
+	t.Run("invalid or duplicate remote file emits single refused action with zero contradictory action", func(t *testing.T) {
+		base := agents.SyncState{Slug: slug, Provider: agents.ProviderOpenBot, Files: map[string]agents.FileSyncEntry{
+			"memory/oversized.md": {RelPath: "memory/oversized.md", Kind: agents.FileKindMemory, BaseSHA256: h1},
+			"memory/dup.md":       {RelPath: "memory/dup.md", Kind: agents.FileKindMemory, BaseSHA256: h1},
+		}}
+		local := map[string]agents.LocalFileState{
+			"memory/oversized.md": {RelPath: "memory/oversized.md", Kind: agents.FileKindMemory, Content: v1},
+			"memory/dup.md":       {RelPath: "memory/dup.md", Kind: agents.FileKindMemory, Content: v3},
+		}
+		remote := agents.RemoteSnapshot{
+			Provider:          agents.ProviderOpenBot,
+			CompleteInventory: true,
+			Files: []agents.RemoteFile{
+				{RelPath: "memory/oversized.md", Kind: agents.FileKindMemory, Content: strings.Repeat("x", agents.MaxFileBytes+1)},
+				{RelPath: "memory/dup.md", Kind: agents.FileKindMemory, Content: v1},
+				{RelPath: "memory/dup.md", Kind: agents.FileKindMemory, Content: v2},
+			},
+		}
+		for _, mode := range agents.AllSyncModes() {
+			plan := agents.Reconcile(base, local, remote, mode)
+			if plan.HasWrites() {
+				t.Fatalf("mode=%s: refused/duplicate remote files must never write or push: %+v", mode, plan.Actions)
+			}
+			counts := make(map[string]int)
+			for _, a := range plan.Actions {
+				counts[a.RelPath]++
+				if a.Kind != agents.ActionSkipNoop || a.SkipReason != agents.SkipInvalidFile {
+					t.Fatalf("mode=%s: unexpected action for %q: %+v", mode, a.RelPath, a)
+				}
+			}
+			if counts["memory/oversized.md"] != 1 || counts["memory/dup.md"] != 1 {
+				t.Fatalf("mode=%s: expected exactly 1 action per refused path, got %v", mode, counts)
+			}
+		}
+	})
+
+	t.Run("partial inventory skips pushing brand-new local file in two-way mode", func(t *testing.T) {
+		base := agents.SyncState{Slug: slug, Provider: agents.ProviderOpenBot}
+		local := map[string]agents.LocalFileState{
+			"memory/local-only.md": {RelPath: "memory/local-only.md", Kind: agents.FileKindMemory, Content: v3},
+		}
+		remote := agents.RemoteSnapshot{
+			Provider:          agents.ProviderOpenBot,
+			CompleteInventory: false,
+		}
+		plan := agents.Reconcile(base, local, remote, agents.SyncModeTwoWay)
+		if plan.HasWrites() {
+			t.Fatalf("partial inventory must not push brand-new local file: %+v", plan.Actions)
+		}
+		a := actionOf(t, plan, "memory/local-only.md")
+		if a.Kind != agents.ActionSkipNoop || a.SkipReason != agents.SkipIncompleteInventory {
+			t.Fatalf("got (%s, %s), want (skip-noop, incomplete-inventory)", a.Kind, a.SkipReason)
+		}
+	})
+
+	t.Run("remote internal case-folding and file-vs-dir collisions fail closed on all colliding paths", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			files []agents.RemoteFile
+		}{
+			{
+				name: "case-folded files",
+				files: []agents.RemoteFile{
+					{RelPath: "memory/Notes.md", Kind: agents.FileKindMemory, Content: v1},
+					{RelPath: "memory/notes.md", Kind: agents.FileKindMemory, Content: v2},
+				},
+			},
+			{
+				name: "case-folded folders",
+				files: []agents.RemoteFile{
+					{RelPath: "Memory/a.md", Kind: agents.FileKindMemory, Content: v1},
+					{RelPath: "memory/b.md", Kind: agents.FileKindMemory, Content: v2},
+				},
+			},
+			{
+				name: "file vs directory prefix",
+				files: []agents.RemoteFile{
+					{RelPath: "memory/a", Kind: agents.FileKindMeta, Content: v1},
+					{RelPath: "memory/a/b.md", Kind: agents.FileKindMemory, Content: v2},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				base := agents.SyncState{Slug: slug, Provider: agents.ProviderOpenBot, Files: map[string]agents.FileSyncEntry{
+					tc.files[0].RelPath: {RelPath: tc.files[0].RelPath, BaseSHA256: h1},
+				}}
+				remote := agents.RemoteSnapshot{
+					Provider:          agents.ProviderOpenBot,
+					CompleteInventory: true,
+					Files:             tc.files,
+				}
+				plan := agents.Reconcile(base, nil, remote, agents.SyncModeTwoWay)
+				if plan.HasWrites() {
+					t.Fatalf("colliding remote snapshot must not write: %+v", plan.Actions)
+				}
+				if len(plan.RefusedFiles) != len(tc.files) {
+					t.Fatalf("RefusedFiles = %v, want %d colliding entries", plan.RefusedFiles, len(tc.files))
+				}
+				counts := make(map[string]int)
+				for _, a := range plan.Actions {
+					counts[a.RelPath]++
+					if a.Kind != agents.ActionSkipNoop || a.SkipReason != agents.SkipInvalidFile {
+						t.Fatalf("unexpected action for colliding path %q: %+v", a.RelPath, a)
+					}
+				}
+				for _, f := range tc.files {
+					if counts[f.RelPath] != 1 {
+						t.Fatalf("expected exactly 1 refused action for %q, got %v", f.RelPath, counts)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("cross-side local vs remote case-folding and file-vs-dir collisions record conflict without overwrite", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			localPath  string
+			remotePath string
+		}{
+			{"file case collision", "memory/notes.md", "memory/Notes.md"},
+			{"folder case collision same file", "Memory/a.md", "memory/a.md"},
+			{"folder case collision diff files", "Memory/a.md", "memory/b.md"},
+			{"local file vs remote dir", "memory/a", "memory/a/b.md"},
+			{"local dir vs remote file", "memory/a/b.md", "memory/a"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				base := agents.SyncState{Slug: slug, Provider: agents.ProviderOpenBot}
+				local := map[string]agents.LocalFileState{
+					tc.localPath: {RelPath: tc.localPath, Content: v3},
+				}
+				remote := agents.RemoteSnapshot{
+					Provider:          agents.ProviderOpenBot,
+					CompleteInventory: true,
+					Files: []agents.RemoteFile{
+						{RelPath: tc.remotePath, Content: v2, RemoteRev: "r2"},
+					},
+				}
+				for _, mode := range agents.AllSyncModes() {
+					plan := agents.Reconcile(base, local, remote, mode)
+					if plan.HasWrites() {
+						t.Fatalf("mode=%s: cross-side collision must not emit writes: %+v", mode, plan.Actions)
+					}
+					if !plan.HasConflicts() {
+						t.Fatalf("mode=%s: expected HasConflicts() == true, got %+v", mode, plan.Actions)
+					}
+					ra := actionOf(t, plan, tc.remotePath)
+					if ra.Kind != agents.ActionRecordConflict || ra.Conflict == nil {
+						t.Fatalf("mode=%s: remote path %q action = %+v, want ActionRecordConflict", mode, tc.remotePath, ra)
+					}
+					la := actionOf(t, plan, tc.localPath)
+					if la.Kind != agents.ActionSkipNoop || la.SkipReason != agents.SkipPathCollision {
+						t.Fatalf("mode=%s: local path %q action = %+v, want (skip-noop, path-collision)", mode, tc.localPath, la)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("stale caller LocalFileState.SHA256 does not mask local edits", func(t *testing.T) {
+		base := agents.SyncState{Slug: slug, Provider: agents.ProviderOpenBot, Files: map[string]agents.FileSyncEntry{
+			"INSTRUCTIONS.md": {RelPath: "INSTRUCTIONS.md", Kind: agents.FileKindInstruction, BaseSHA256: h1},
+		}}
+		// Caller mistakenly supplies stale h1 even though Content is v3.
+		local := map[string]agents.LocalFileState{
+			"INSTRUCTIONS.md": {RelPath: "INSTRUCTIONS.md", Kind: agents.FileKindInstruction, Content: v3, SHA256: h1},
+		}
+		remote := agents.RemoteSnapshot{
+			Provider:          agents.ProviderOpenBot,
+			CompleteInventory: true,
+			Files:             []agents.RemoteFile{{RelPath: "INSTRUCTIONS.md", Kind: agents.FileKindInstruction, Content: v2, SHA256: h2}},
+		}
+		plan := agents.Reconcile(base, local, remote, agents.SyncModeBackup)
+		a := actionOf(t, plan, "INSTRUCTIONS.md")
+		if a.Kind != agents.ActionRecordConflict {
+			t.Fatalf("stale LocalFileState.SHA256 caused silent overwrite (%s) instead of conflict", a.Kind)
 		}
 	})
 }

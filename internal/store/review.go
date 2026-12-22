@@ -108,7 +108,7 @@ const (
 	ActedInstructions
 	// ActedSubagent is a changed subagent definition.
 	ActedSubagent
-	// ActedWorkspace is a changed external agent workspace Markdown document.
+	// ActedWorkspace is a changed external agent workspace file.
 	ActedWorkspace
 )
 
@@ -564,11 +564,9 @@ func ClassifyReviewPath(id kernel.SourceID, path string) ClassifiedPath {
 					if sub == "workspace.toml" {
 						return ClassifiedPath{Category: ReviewCatOther}
 					}
-					if strings.HasSuffix(sub, ".md") {
-						return ClassifiedPath{
-							Category: ReviewCatActed,
-							Acted:    ActedItem{Kind: ActedWorkspace, Name: path},
-						}
+					return ClassifiedPath{
+						Category: ReviewCatActed,
+						Acted:    ActedItem{Kind: ActedWorkspace, Name: path},
 					}
 				}
 			}
@@ -602,22 +600,6 @@ func ClassifyReviewPath(id kernel.SourceID, path string) ClassifiedPath {
 				Category: ReviewCatActed,
 				Acted:    ActedItem{Kind: ActedInstructions, Name: path},
 			}
-		}
-		if rest, ok := strings.CutPrefix(path, "workspaces/"); ok {
-			if slug, sub, hasSub := strings.Cut(rest, "/"); hasSub && sub != "" {
-				if _, slugErr := kernel.NewSlug(slug); slugErr == nil {
-					if sub == "workspace.toml" {
-						return ClassifiedPath{Category: ReviewCatOther}
-					}
-					if strings.HasSuffix(sub, ".md") {
-						return ClassifiedPath{
-							Category: ReviewCatActed,
-							Acted:    ActedItem{Kind: ActedWorkspace, Name: path},
-						}
-					}
-				}
-			}
-			return ClassifiedPath{Category: ReviewCatOther}
 		}
 		return ClassifiedPath{Category: ReviewCatOther}
 	}
