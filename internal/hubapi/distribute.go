@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -17,7 +18,9 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
+	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/signer"
+	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webauth"
 )
 
@@ -192,6 +195,75 @@ func decodeStoredManifest(rel *mcrypto.SignedRelease) (mcrypto.Manifest, bool) {
 	return m, true
 }
 
+const (
+	mcpKeyMsg        = "mcp.toml holds what looks like a key or token, so Mixtape won't push or send it; set it as a key on the MCP page instead, name it in mcp.toml as {secret:<name>}, commit, then send again"
+	mcpKeyEarlierMsg = "an unpushed commit has what looks like a key or token in mcp.toml, so Mixtape won't push or send; rewrite that commit so it never held the key, then send again"
+)
+
+func keysUnreadableErr(err error) error {
+	return fmt.Errorf("could not read Knowledge's history to check mcp.toml for keys (%w), so it won't push or send", err)
+}
+
+// checkMCPKeys scans mcp.toml at tip and every unpushed commit touching mcp.toml
+// when info has a remote URL. Fails closed if git history cannot be read.
+func checkMCPKeys(repo *git.Repo, info *git.RemoteInfo, tip string) error {
+	var commits []string
+	if info != nil && info.URL != "" {
+		unpushed, err := repo.UnpushedTouchingWith(info, tip, catalog.MCPFile)
+		if err != nil {
+			return keysUnreadableErr(err)
+		}
+		commits = unpushed
+	}
+	checkOne := func(commit string) error {
+		data, exists, err := repo.FileAt(commit, catalog.MCPFile, math.MaxUint64)
+		if err != nil {
+			return keysUnreadableErr(err)
+		}
+		if exists && store.MCPHoldsKey(string(data)) {
+			if commit == tip {
+				return errors.New(mcpKeyMsg)
+			}
+			return errors.New(mcpKeyEarlierMsg)
+		}
+		return nil
+	}
+	if err := checkOne(tip); err != nil {
+		return err
+	}
+	for _, c := range commits {
+		if c == tip {
+			continue
+		}
+		if err := checkOne(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkKnowledgeMCPKeys scans Knowledge's HEAD (and any unpushed commits touching
+// mcp.toml) from already-read source repos, failing closed if history cannot be read.
+func checkKnowledgeMCPKeys(read []SourceRepo) error {
+	for i := range read {
+		sr := &read[i]
+		if sr.ID.Kind != "knowledge" {
+			continue
+		}
+		if sr.Err != nil || sr.Repo == nil {
+			if sr.Err != nil {
+				return keysUnreadableErr(sr.Err)
+			}
+			return keysUnreadableErr(errors.New("not found"))
+		}
+		if sr.Info.Head == nil {
+			return keysUnreadableErr(errors.New("no commits yet"))
+		}
+		return checkMCPKeys(sr.Repo, &sr.Info, sr.Info.Head.Commit)
+	}
+	return keysUnreadableErr(errors.New("not found"))
+}
+
 func runAutoReleaseRound(ctx context.Context, s *State, w *Writer) AutoReleaseOutcome {
 	// Step 1: Check and sign under GitLock, taking time AFTER the lock.
 	w.GitLock.Lock()
@@ -216,6 +288,10 @@ func runAutoReleaseRound(ctx context.Context, s *State, w *Writer) AutoReleaseOu
 	}
 
 	read := ReadSourceRepos(s.Sources, w.Repo)
+	if err := checkKnowledgeMCPKeys(read); err != nil {
+		w.GitLock.Unlock()
+		return AutoReleaseOutcome{Status: AutoReleaseFailed, Err: err.Error()}
+	}
 	manifest, _, err := BuildManifestFrom(read, s.Sources, w.Repo, nextNum, w.Origin, ownerKeys, now)
 	if err != nil {
 		w.GitLock.Unlock()
@@ -837,12 +913,20 @@ func (s *State) HandleSendStart(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "Sign in with a passkey first.")
 		return
 	}
+	s.Writer.GitLock.Lock()
 	nums := s.Writer.Releases.Numbers()
 	var nextNum uint64 = 1
 	if len(nums) > 0 {
 		nextNum = nums[len(nums)-1] + 1
 	}
-	manifest, skipped, err := BuildManifest(s.Sources, s.Writer.Repo, nextNum, s.Writer.Origin, s.Writer.Signer.OwnerKeys(), nowUnix())
+	read := ReadSourceRepos(s.Sources, s.Writer.Repo)
+	if kerr := checkKnowledgeMCPKeys(read); kerr != nil {
+		s.Writer.GitLock.Unlock()
+		writeJSONError(w, http.StatusBadRequest, kerr.Error())
+		return
+	}
+	manifest, skipped, err := BuildManifestFrom(read, s.Sources, s.Writer.Repo, nextNum, s.Writer.Origin, s.Writer.Signer.OwnerKeys(), nowUnix())
+	s.Writer.GitLock.Unlock()
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -932,8 +1016,81 @@ func (s *State) HandleSendFinish(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Signature verification failed: %v", err))
 		return
 	}
-	if err := s.Writer.Releases.Save(verified); err != nil {
-		writeJSONError(w, http.StatusConflict, err.Error())
+
+	// Check mcp.toml secrets and whether the pinned Knowledge commit needs pushing under GitLock.
+	var (
+		pushRepo   *git.Repo
+		pushInfo   git.RemoteInfo
+		pushCommit string
+	)
+	s.Writer.GitLock.Lock()
+	if _, already := s.Writer.Releases.Get(verified.Number()); already {
+		s.Writer.GitLock.Unlock()
+		writeJSONError(w, http.StatusConflict, "Another update was sent first. Send again.")
+		return
+	}
+	for _, src := range verified.Manifest().Sources {
+		if src.ID.Kind != "knowledge" {
+			continue
+		}
+		repo, rerr := s.Writer.Repo(s.Sources.Knowledge)
+		if rerr != nil {
+			s.Writer.GitLock.Unlock()
+			writeJSONError(w, http.StatusBadRequest, keysUnreadableErr(rerr).Error())
+			return
+		}
+		info, ierr := repo.RemoteInfo()
+		if ierr != nil {
+			s.Writer.GitLock.Unlock()
+			writeJSONError(w, http.StatusBadRequest, keysUnreadableErr(ierr).Error())
+			return
+		}
+		if src.Remote != nil && *src.Remote != "" {
+			alreadyPushed, okPushed, perr := repo.IsPushedWith(&info, src.Commit)
+			if perr != nil {
+				s.Writer.GitLock.Unlock()
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Knowledge couldn't be pushed, so nothing was sent: %v", perr))
+				return
+			}
+			if !okPushed || !alreadyPushed {
+				if kerr := checkMCPKeys(repo, &info, src.Commit); kerr != nil {
+					s.Writer.GitLock.Unlock()
+					writeJSONError(w, http.StatusBadRequest, kerr.Error())
+					return
+				}
+				pushRepo = repo
+				pushInfo = info
+				pushCommit = src.Commit
+			}
+		} else {
+			if kerr := checkMCPKeys(repo, &info, src.Commit); kerr != nil {
+				s.Writer.GitLock.Unlock()
+				writeJSONError(w, http.StatusBadRequest, kerr.Error())
+				return
+			}
+		}
+		break
+	}
+	s.Writer.GitLock.Unlock()
+
+	// Push the pinned Knowledge commit outside GitLock before storing the release.
+	if pushCommit != "" {
+		if perr := pushRepo.PushCommitWith(&pushInfo, pushCommit); perr != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Knowledge couldn't be pushed, so nothing was sent: %v", perr))
+			return
+		}
+	}
+
+	s.Writer.GitLock.Lock()
+	if _, already := s.Writer.Releases.Get(verified.Number()); already {
+		s.Writer.GitLock.Unlock()
+		writeJSONError(w, http.StatusConflict, "Another update was sent first. Send again.")
+		return
+	}
+	saveErr := s.Writer.Releases.Save(verified)
+	s.Writer.GitLock.Unlock()
+	if saveErr != nil {
+		writeJSONError(w, http.StatusConflict, saveErr.Error())
 		return
 	}
 	s.Invalidate()

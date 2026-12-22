@@ -634,14 +634,17 @@ func openRegularNoFollow(path string) (*os.File, error) {
 }
 
 // ClientBuilds returns the SHA-256 digest of every `mxtp-<target>` binary
-// present in distDir, caching digests by (mtime, size) so unchanged binaries
-// are not re-hashed on every request.
+// present in distDir, hashing every file afresh so signed release manifests
+// never rely on an (mtime, size) cache.
 func ClientBuilds(distDir string) map[string]mcrypto.ClientBuild {
 	out := map[string]mcrypto.ClientBuild{}
 	for _, target := range ClientTargets {
-		p := filepath.Join(distDir, "mxtp-"+target)
-		sum, ok := cachedSHA256(p)
+		p, ok := DistBuildPath(distDir, target)
 		if !ok {
+			continue
+		}
+		sum, err := sha256FileHex(p)
+		if err != nil {
 			continue
 		}
 		out[target] = mcrypto.ClientBuild{SHA256: sum}

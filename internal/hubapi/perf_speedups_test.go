@@ -34,20 +34,27 @@ func TestClientBuildsCacheHitAndInvalidation(t *testing.T) {
 		t.Fatalf("first ClientBuilds SHA256 = %q, want %q", got, want1)
 	}
 
-	// Verify entry is populated in installDigestCache and serves a cache hit.
+	// cachedSHA256 (used by /install) caches by (mtime, size), while ClientBuilds
+	// always hashes afresh for signed release manifests.
+	if got, ok := cachedSHA256(binPath); !ok || got != want1 {
+		t.Fatalf("first cachedSHA256 = (%q, %v), want (%q, true)", got, ok, want1)
+	}
 	installDigestMu.Lock()
 	cached, ok := installDigestCache[binPath]
 	if !ok || cached.sha256 != want1 {
 		installDigestMu.Unlock()
 		t.Fatalf("expected cache entry for %s with %q, got ok=%v entry=%+v", binPath, want1, ok, cached)
 	}
-	// Sentinel value in cache proves second call hits cache without re-hashing.
+	// Sentinel value in cache proves cachedSHA256 hits cache, while ClientBuilds ignores it.
 	cached.sha256 = "sentinel-hit"
 	installDigestCache[binPath] = cached
 	installDigestMu.Unlock()
 
-	if got := ClientBuilds(distDir)["linux-x86_64"].SHA256; got != "sentinel-hit" {
-		t.Fatalf("expected cached SHA256 hit, got %q", got)
+	if got, ok := cachedSHA256(binPath); !ok || got != "sentinel-hit" {
+		t.Fatalf("expected cachedSHA256 hit, got (%q, %v)", got, ok)
+	}
+	if got := ClientBuilds(distDir)["linux-x86_64"].SHA256; got != want1 {
+		t.Fatalf("ClientBuilds must hash afresh (ignoring installDigestCache), got %q want %q", got, want1)
 	}
 
 	// Size change invalidates immediately.

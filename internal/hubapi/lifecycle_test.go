@@ -173,11 +173,39 @@ func TestMachineLifecycleE2E(t *testing.T) {
 	if syncRec.Code != http.StatusOK {
 		t.Fatalf("POST /api/cookies/sync status=%d body=%s", syncRec.Code, syncRec.Body.String())
 	}
-	if !strings.Contains(syncRec.Body.String(), canaryVal) {
-		t.Fatalf("expected sink answer to contain synced cookie value")
+	// A RoleBoth source must NOT receive its own cookies looped back to itself.
+	if strings.Contains(syncRec.Body.String(), canaryVal) {
+		t.Fatalf("RoleBoth machine must not have its own cookies looped back")
 	}
 	if syncRec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("expected Cache-Control: no-store on cookie sync answer")
+	}
+
+	// Pair a second sink machine and verify it receives the synced cookie value.
+	sinkPaired, err := th.state.Writer.Clients.Pair("sink-box", "alice", "")
+	if err != nil {
+		t.Fatalf("pair sink machine: %v", err)
+	}
+	if setErr := th.state.Cookies.SetRole(sinkPaired.ID, cookies.RoleSink, nil); setErr != nil {
+		t.Fatalf("SetRole sink: %v", setErr)
+	}
+	sinkPullPayload := cookies.SyncRequest{
+		Protocol: cookies.Protocol,
+		Consent:  cookies.Consent{Sink: true},
+		Since:    0,
+	}
+	sinkPullBytes, err := json.Marshal(sinkPullPayload)
+	if err != nil {
+		t.Fatalf("marshal sink pull: %v", err)
+	}
+	sinkReq := newReq(http.MethodPost, "/api/cookies/sync", bytes.NewReader(sinkPullBytes))
+	sinkReq.Header.Set("Authorization", "Bearer "+sinkPaired.Token)
+	sinkRec := th.do(sinkReq)
+	if sinkRec.Code != http.StatusOK {
+		t.Fatalf("sink POST /api/cookies/sync status=%d body=%s", sinkRec.Code, sinkRec.Body.String())
+	}
+	if !strings.Contains(sinkRec.Body.String(), canaryVal) {
+		t.Fatalf("expected sink answer to contain synced cookie value")
 	}
 
 	// Admin cookie metadata & /api/cookies/domains MUST NEVER contain canary cookie value.

@@ -18,6 +18,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/scan"
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/harness"
+	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
 )
 
@@ -815,6 +817,105 @@ func (s *State) toolListMachines() ToolOutcome {
 	})
 }
 
+func (s *State) reviewGlobalSkillNames(cat *catalog.StoreCatalog) map[string]struct{} {
+	out := map[string]struct{}{}
+	if cat == nil {
+		return out
+	}
+	for _, sk := range cat.Skills {
+		if sk.Home.Scope().IsGlobal() {
+			out[string(sk.Name)] = struct{}{}
+		}
+	}
+	return out
+}
+
+func (s *State) reviewMixtapeMCPNames(cat *catalog.StoreCatalog) map[string]struct{} {
+	out := map[string]struct{}{}
+	if cat == nil {
+		return out
+	}
+	for _, sv := range cat.MCPServers {
+		out[string(sv.Name)] = struct{}{}
+	}
+	for _, sv := range cat.MCPGateway {
+		out[string(sv.Name)] = struct{}{}
+	}
+	return out
+}
+
+func outsideMCPServerInput(copies []store.OutsideServer) (store.ServerInput, string) {
+	if len(copies) == 0 {
+		return store.ServerInput{}, "It is gone."
+	}
+	for _, c := range copies {
+		if c.KeyHeld || len(c.SecretKeys) > 0 {
+			return store.ServerInput{}, "Its config holds a key, so only the owner can import it into the hub's Secrets."
+		}
+	}
+	first := copies[0]
+	for _, next := range copies[1:] {
+		if next.Remote != first.Remote || next.Command != first.Command || next.URL != first.URL ||
+			!slices.Equal(next.Args, first.Args) || !equalStringMap(next.Env, first.Env) {
+			return store.ServerInput{}, "Its copies in different agents differ, so the owner picks one on the hub's MCP page."
+		}
+	}
+	slug := store.SuggestMCPSlug(first.Name)
+	in := store.ServerInput{
+		Name: slug,
+	}
+	if first.Remote || first.HasURL {
+		in.Kind = catalog.MCPKindRemote
+		in.URL = first.URL
+	} else {
+		in.Kind = catalog.MCPKindLocal
+		in.Command = first.Command
+		in.Args = slices.Clone(first.Args)
+		if len(first.Env) > 0 {
+			in.Env = make(map[string]string, len(first.Env))
+			for k, v := range first.Env {
+				in.Env[k] = v
+			}
+		}
+	}
+	if err := store.CheckMCPServer(in); err != nil {
+		return store.ServerInput{}, err.Error()
+	}
+	return in, ""
+}
+
+func equalStringMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func noteSlugFromFile(fileName string) string {
+	stem := strings.TrimSuffix(fileName, filepath.Ext(fileName))
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(stem) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	res := strings.Trim(b.String(), "-")
+	if res == "" {
+		return "note"
+	}
+	return res
+}
+
 func (s *State) toolListReviewItems() ToolOutcome {
 	snap, err := s.Snapshot()
 	if err != nil {
@@ -830,18 +931,154 @@ func (s *State) toolListReviewItems() ToolOutcome {
 			"how":   p.Message,
 		})
 	}
+
+	globalSkills := s.reviewGlobalSkillNames(snap.Catalog)
 	for _, sk := range snap.Outside.Skills {
 		if sk.Kept {
 			continue
 		}
+		fix := "bring_in"
+		how := "bring_in copies it into Global; mxtp links it into every agent on every machine."
+		var id any = "skill:" + sk.Name
+		if sk.Blocked != "" {
+			fix = "owner"
+			how = sk.Blocked
+			id = nil
+		} else if sk.Origin.Kind != store.OriginOwnFolder {
+			fix = "owner"
+			how = "Skill is linked from outside Mixtape; owner reviews on /skills#outside."
+			id = nil
+		} else if _, exists := globalSkills[sk.Name]; exists {
+			fix = "owner"
+			how = "Mixtape has a skill of that name already; the owner compares the two."
+			id = nil
+		}
 		items = append(items, map[string]any{
-			"id":    "skill:" + sk.Name,
+			"id":    id,
 			"kind":  "outside_skill",
 			"name":  sk.Name,
-			"fix":   "bring_in",
+			"fix":   fix,
 			"where": sk.Shown,
+			"how":   how,
 		})
 	}
+
+	seenInstrID := map[string]struct{}{}
+	for _, oi := range snap.Outside.Instructions {
+		if oi.Kept {
+			continue
+		}
+		instrID := "instruction:" + oi.Kind.ID()
+		if _, dup := seenInstrID[instrID]; dup {
+			instrID = "instruction:" + oi.Key
+		}
+		seenInstrID[instrID] = struct{}{}
+		fix := "bring_in"
+		how := "bring_in merges it into Global AGENTS.md so every agent on every machine reads it."
+		var id any = instrID
+		if oi.HasSecret {
+			fix = "owner"
+			how = "Holds what looks like a secret; secrets never go in git. Remove the secret first."
+			id = nil
+		} else if oi.Blocked != "" {
+			fix = "owner"
+			how = oi.Blocked
+			id = nil
+		} else if text, rerr := store.ReadOutsideInstructionOwnText(s.Sources, oi.Path); rerr != nil {
+			fix = "owner"
+			how = rerr.Error()
+			id = nil
+		} else if _, msg, ok := checkAgentScan(AgentActor(s.HubName), oi.Shown, text); !ok {
+			fix = "owner"
+			how = msg
+			id = nil
+		}
+		items = append(items, map[string]any{
+			"id":    id,
+			"kind":  "outside_instruction",
+			"name":  oi.Kind.ID(),
+			"agent": oi.Kind.ID(),
+			"fix":   fix,
+			"where": oi.Shown,
+			"how":   how,
+		})
+	}
+
+	for _, pn := range snap.Outside.ProjectNotes {
+		if pn.Kept {
+			continue
+		}
+		for _, file := range pn.Files {
+			rel := filepath.ToSlash(filepath.Join("memory", "projects", pn.Project, file))
+			if _, serr := os.Lstat(filepath.Join(s.Sources.Knowledge, filepath.FromSlash(rel))); serr == nil {
+				continue
+			}
+			fix := "bring_in"
+			how := "bring_in copies it into the project's memory in Mixtape."
+			var id any = fmt.Sprintf("note:%s/%s", pn.Project, file)
+			if text, rerr := store.ReadStrayNote(s.Sources.Home, pn.Dir, file); rerr != nil {
+				fix = "owner"
+				how = rerr.Error()
+				id = nil
+			} else if nerr := NoSecret(file, text); nerr != nil {
+				fix = "owner"
+				how = nerr.Error()
+				id = nil
+			} else if _, msg, ok := checkAgentScan(AgentActor(s.HubName), file, text); !ok {
+				fix = "owner"
+				how = msg
+				id = nil
+			}
+			items = append(items, map[string]any{
+				"id":      id,
+				"kind":    "outside_memory",
+				"name":    file,
+				"project": pn.Project,
+				"fix":     fix,
+				"where":   pn.Shown,
+				"how":     how,
+			})
+		}
+	}
+
+	for _, sn := range snap.Outside.StrayNotes {
+		if sn.Kept {
+			continue
+		}
+		for _, file := range sn.Files {
+			slug := noteSlugFromFile(file)
+			rel := "memory/" + slug + ".md"
+			fix := "bring_in"
+			how := fmt.Sprintf("bring_in copies it into Global %s.", rel)
+			var id any = fmt.Sprintf("stray-note:%s/%s", sn.Key, file)
+			if _, serr := os.Lstat(filepath.Join(s.Sources.Knowledge, filepath.FromSlash(rel))); serr == nil {
+				fix = "owner"
+				how = fmt.Sprintf("Mixtape already has Global %s; the owner compares them.", rel)
+				id = nil
+			} else if text, rerr := store.ReadStrayNote(s.Sources.Home, sn.Dir, file); rerr != nil {
+				fix = "owner"
+				how = rerr.Error()
+				id = nil
+			} else if nerr := NoSecret(file, text); nerr != nil {
+				fix = "owner"
+				how = nerr.Error()
+				id = nil
+			} else if _, msg, ok := checkAgentScan(AgentActor(s.HubName), file, text); !ok {
+				fix = "owner"
+				how = msg
+				id = nil
+			}
+			items = append(items, map[string]any{
+				"id":    id,
+				"kind":  "outside_memory",
+				"name":  file,
+				"fix":   fix,
+				"where": sn.Shown,
+				"how":   how,
+			})
+		}
+	}
+
 	for _, hk := range snap.Outside.Hooks {
 		if hk.Kept {
 			continue
@@ -854,18 +1091,97 @@ func (s *State) toolListReviewItems() ToolOutcome {
 			"where": hk.Config,
 		})
 	}
+
+	for _, sa := range snap.Outside.Subagents {
+		if sa.Kept || sa.State.Kind == store.SubagentStateSame {
+			continue
+		}
+		fix := "bring_in"
+		how := "bring_in copies it into Mixtape for every agent that has subagents."
+		var id any = "subagent:" + sa.Name
+		switch sa.State.Kind {
+		case store.SubagentStateNew:
+			if sa.HasSecret {
+				fix = "owner"
+				how = "Holds what looks like a secret; secrets never go in git."
+				id = nil
+			} else if text, rerr := store.OutsideSubagentText(sa); rerr != nil {
+				fix = "owner"
+				how = rerr.Error()
+				id = nil
+			} else if _, msg, ok := checkAgentScan(AgentActor(s.HubName), sa.Shown, text); !ok {
+				fix = "owner"
+				how = msg
+				id = nil
+			}
+		case store.SubagentStateDiffers:
+			fix = "owner"
+			how = "Mixtape has a subagent of that name with other text; the owner compares them."
+			id = nil
+		case store.SubagentStateSame, store.SubagentStateBlocked:
+			fix = "owner"
+			how = sa.State.Reason
+			id = nil
+		default:
+			fix = "owner"
+			how = sa.State.Reason
+			id = nil
+		}
+		items = append(items, map[string]any{
+			"id":    id,
+			"kind":  "outside_subagent",
+			"name":  sa.Name,
+			"fix":   fix,
+			"where": sa.Shown,
+			"how":   how,
+		})
+	}
+
+	mixtapeMCP := s.reviewMixtapeMCPNames(snap.Catalog)
+	mcpByName := map[string][]store.OutsideServer{}
+	var mcpNames []string
+	for _, o := range snap.Outside.MCP {
+		if o.Kept {
+			continue
+		}
+		if _, exists := mixtapeMCP[o.Name]; exists {
+			continue
+		}
+		if _, seen := mcpByName[o.Name]; !seen {
+			mcpNames = append(mcpNames, o.Name)
+		}
+		mcpByName[o.Name] = append(mcpByName[o.Name], o)
+	}
+	sort.Strings(mcpNames)
+	for _, name := range mcpNames {
+		copies := mcpByName[name]
+		_, errWhy := outsideMCPServerInput(copies)
+		fix := "bring_in"
+		how := "bring_in adds it to mcp.toml; every machine's agents get it."
+		var id any = "mcp:" + name
+		if errWhy != "" {
+			fix = "owner"
+			how = errWhy
+			id = nil
+		}
+		items = append(items, map[string]any{
+			"id":    id,
+			"kind":  "outside_mcp",
+			"name":  name,
+			"fix":   fix,
+			"where": copies[0].File,
+			"how":   how,
+		})
+	}
+
 	if s.Writer != nil {
 		for _, prop := range s.Writer.Proposals.Waiting() {
-			fix := "owner"
-			if prop.Proposal.Kind != catalog.ProposalHook && !prop.IsAgent() {
-				fix = "owner"
-			}
 			items = append(items, map[string]any{
 				"id":      "proposal:" + prop.ID,
 				"kind":    "proposal",
 				"name":    prop.Proposal.Name,
 				"machine": prop.Machine,
-				"fix":     fix,
+				"fix":     "owner",
 				"how":     "/proposals",
 			})
 		}
@@ -1512,6 +1828,169 @@ func (s *State) opDeleteSubagent(actor Actor, args map[string]any) (writeOpResul
 	return writeOpResult{outcome: outcome, repo: "knowledge", files: []string{rel}}, nil
 }
 
+type fetchedGitHubSkill struct {
+	slug        kernel.Slug
+	folder      string
+	treeSHA     string
+	files       []fetchedGitHubFile
+	lockInputs  []store.LockFileInput
+	treeItems   []store.TreeItem
+	folderPaths []string
+}
+
+type fetchedGitHubFile struct {
+	rel        string
+	bytes      []byte
+	executable bool
+}
+
+func isIgnoredGitHubSkillFile(rel string) bool {
+	base := filepath.Base(rel)
+	switch base {
+	case ".DS_Store", "Thumbs.db", "metadata.json":
+		return true
+	}
+	return strings.HasPrefix(rel, ".git/") || strings.Contains(rel, "/.git/")
+}
+
+func fetchGitHubBlob(ctx context.Context, httpClient *http.Client, base, owner, repo, blobSHA string) ([]byte, *writeOpRefusal) {
+	if !isValidGitSHA1(blobSHA) {
+		return nil, &writeOpRefusal{reason: "fetch failed", message: "Invalid blob SHA returned by GitHub."}
+	}
+	blobURL := fmt.Sprintf("%s/repos/%s/%s/git/blobs/%s",
+		base,
+		url.PathEscape(owner),
+		url.PathEscape(repo),
+		url.PathEscape(blobSHA),
+	)
+	breq, err := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
+	if err != nil {
+		return nil, &writeOpRefusal{reason: "fetch failed", message: err.Error()}
+	}
+	breq.Header.Set("Accept", "application/vnd.github+json")
+	breq.Header.Set("User-Agent", "mixtape-hub")
+	bresp, err := httpClient.Do(breq)
+	if err != nil {
+		return nil, &writeOpRefusal{reason: "fetch failed", message: err.Error()}
+	}
+	defer func() { ignoreErr(bresp.Body.Close()) }()
+	if bresp.StatusCode != http.StatusOK {
+		return nil, &writeOpRefusal{reason: "fetch failed", message: fmt.Sprintf("GitHub returned HTTP %d fetching blob for %s/%s.", bresp.StatusCode, owner, repo)}
+	}
+	var blobBody struct {
+		Content  string `json:"content"`
+		Encoding string `json:"encoding"`
+	}
+	if derr := json.NewDecoder(io.LimitReader(bresp.Body, 2<<20)).Decode(&blobBody); derr != nil {
+		return nil, &writeOpRefusal{reason: "fetch failed", message: "Invalid GitHub blob response."}
+	}
+	if blobBody.Encoding == "base64" {
+		cleaned := strings.ReplaceAll(blobBody.Content, "\n", "")
+		data, err := base64.StdEncoding.DecodeString(cleaned)
+		if err != nil {
+			return nil, &writeOpRefusal{reason: "fetch failed", message: "Invalid base64 blob from GitHub."}
+		}
+		return data, nil
+	}
+	return []byte(blobBody.Content), nil
+}
+
+func writeGitHubGlobalProvenance(home, source, gitRef string, skills []fetchedGitHubSkill) {
+	lfPath := store.GlobalLockPath(home)
+	var root map[string]any
+	if raw, err := safefs.ReadBoundedRegular(lfPath, 2*1024*1024); err == nil {
+		if jErr := json.Unmarshal(raw, &root); jErr != nil {
+			root = nil
+		}
+	}
+	if root == nil {
+		root = map[string]any{
+			"version": 3,
+			"skills":  map[string]any{},
+		}
+	}
+	skillMap, ok := root["skills"].(map[string]any)
+	if !ok || skillMap == nil {
+		skillMap = map[string]any{}
+		root["skills"] = skillMap
+	}
+	nowRFC := time.Now().UTC().Format(time.RFC3339)
+	sourceURL := "https://github.com/" + source + ".git"
+	for _, sk := range skills {
+		nm := string(sk.slug)
+		var entry map[string]any
+		if prev, has := skillMap[nm].(map[string]any); has && prev != nil {
+			if prevSrc, okSrc := prev["source"].(string); okSrc && prevSrc == source {
+				entry = prev
+			}
+		}
+		if entry == nil {
+			entry = map[string]any{}
+		}
+		if _, hasInst := entry["installedAt"]; !hasInst {
+			entry["installedAt"] = nowRFC
+		}
+		entry["source"] = source
+		entry["sourceType"] = "github"
+		entry["sourceUrl"] = sourceURL
+		if gitRef != "" && gitRef != "HEAD" {
+			entry["ref"] = gitRef
+		}
+		if sk.folder == "" {
+			entry["skillPath"] = "SKILL.md"
+		} else {
+			entry["skillPath"] = sk.folder + "/SKILL.md"
+		}
+		entry["skillFolderHash"] = sk.treeSHA
+		entry["updatedAt"] = nowRFC
+		skillMap[nm] = entry
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(root); err != nil {
+		return
+	}
+	ignoreErr(store.WriteGlobalLock(lfPath, buf.String()))
+}
+
+func renderGitHubProjectLock(projRoot, source string, skills []fetchedGitHubSkill) (string, error) {
+	lfPath := store.ProjectLockPath(projRoot)
+	var root map[string]any
+	if raw, err := safefs.ReadBoundedRegular(lfPath, 2*1024*1024); err == nil {
+		if jErr := json.Unmarshal(raw, &root); jErr != nil {
+			root = nil
+		}
+	}
+	if root == nil {
+		root = map[string]any{
+			"version": 1,
+			"skills":  map[string]any{},
+		}
+	}
+	skillMap, ok := root["skills"].(map[string]any)
+	if !ok || skillMap == nil {
+		skillMap = map[string]any{}
+		root["skills"] = skillMap
+	}
+	for _, sk := range skills {
+		skillMap[string(sk.slug)] = map[string]any{
+			"source":       source,
+			"sourceType":   "github",
+			"computedHash": store.ComputedHash(sk.lockInputs),
+		}
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(root); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
 func (s *State) opAddSkillFromGitHub(ctx context.Context, actor Actor, args map[string]any) (writeOpResult, *writeOpRefusal) {
 	rawRepo := strings.TrimSpace(strArg(args, "repo"))
 	owner, repo, err := parseGitHubRepoSpec(rawRepo)
@@ -1535,10 +2014,11 @@ func (s *State) opAddSkillFromGitHub(ctx context.Context, actor Actor, args map[
 	wantNames, _ := strSliceArg(args, "names")
 	wantSet := map[string]struct{}{}
 	for _, n := range wantNames {
-		wantSet[strings.TrimSpace(n)] = struct{}{}
+		if trimmed := strings.TrimSpace(n); trimmed != "" {
+			wantSet[strings.ToLower(trimmed)] = struct{}{}
+		}
 	}
 
-	// Fetch repository tree from GitHub API (or configured test stand-in).
 	base := strings.TrimRight(strings.TrimSpace(s.GitHubAPIBase), "/")
 	baseURL, berr := url.Parse(base)
 	if berr != nil || baseURL == nil || baseURL.Host == "" || (baseURL.Scheme != "https" && baseURL.Scheme != "http") {
@@ -1569,31 +2049,58 @@ func (s *State) opAddSkillFromGitHub(ctx context.Context, actor Actor, args map[
 	if resp.StatusCode != http.StatusOK {
 		return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: fmt.Sprintf("GitHub returned HTTP %d for %s/%s.", resp.StatusCode, owner, repo)}
 	}
+	type treeItem struct {
+		Path string `json:"path"`
+		Type string `json:"type"`
+		Mode string `json:"mode"`
+		SHA  string `json:"sha"`
+	}
 	var treeResp struct {
-		Tree []struct {
-			Path string `json:"path"`
-			Type string `json:"type"`
-			Mode string `json:"mode"`
-			SHA  string `json:"sha"`
-		} `json:"tree"`
+		SHA       string     `json:"sha"`
+		Truncated bool       `json:"truncated"`
+		Tree      []treeItem `json:"tree"`
 	}
 	if derr := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&treeResp); derr != nil {
 		return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: "Invalid GitHub tree response."}
 	}
-	var skillMDPath string
-	var skillSlug kernel.Slug
-	var blobSHA string
+	if treeResp.Truncated {
+		return writeOpResult{}, &writeOpRefusal{
+			reason:  "fetch failed",
+			message: fmt.Sprintf("GitHub truncated the file tree for %s/%s; refusing incomplete skill import.", owner, repo),
+		}
+	}
+
+	treeSHAByPath := map[string]string{"": treeResp.SHA}
+	type candidateSkill struct {
+		slug   kernel.Slug
+		folder string
+	}
+	var allSkillFolders []string
+	var candidates []candidateSkill
+	seenSlug := map[kernel.Slug]struct{}{}
 	for _, entry := range treeResp.Tree {
-		if entry.Type != "blob" || !strings.HasSuffix(entry.Path, "SKILL.md") {
+		if entry.Type == "tree" {
+			treeSHAByPath[entry.Path] = entry.SHA
 			continue
 		}
-		dir := filepath.Dir(entry.Path)
-		candidate := repo
-		if dir != "." && dir != "" {
-			candidate = filepath.Base(dir)
+		if entry.Type != "blob" {
+			continue
 		}
-		sl, serr := kernel.NewSlug(strings.ToLower(candidate))
+		if entry.Path != "SKILL.md" && !strings.HasSuffix(entry.Path, "/SKILL.md") {
+			continue
+		}
+		folder := ""
+		candidateName := repo
+		if entry.Path != "SKILL.md" {
+			folder = strings.TrimSuffix(entry.Path, "/SKILL.md")
+			candidateName = filepath.Base(folder)
+		}
+		allSkillFolders = append(allSkillFolders, folder)
+		sl, serr := kernel.NewSlug(strings.ToLower(candidateName))
 		if serr != nil {
+			continue
+		}
+		if string(sl) == harness.ClaudePluginName {
 			continue
 		}
 		if len(wantSet) > 0 {
@@ -1601,62 +2108,254 @@ func (s *State) opAddSkillFromGitHub(ctx context.Context, actor Actor, args map[
 				continue
 			}
 		}
-		if actor.IsAgent() && entry.Mode == "100755" {
-			return writeOpResult{}, &writeOpRefusal{reason: "refused", message: "Refusing executable skill file for an agent; owner can add it on the hub."}
+		if _, dup := seenSlug[sl]; dup {
+			continue
 		}
-		skillMDPath = entry.Path
-		skillSlug = sl
-		blobSHA = entry.SHA
-		break
+		seenSlug[sl] = struct{}{}
+		candidates = append(candidates, candidateSkill{slug: sl, folder: folder})
 	}
-	if skillMDPath == "" {
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].folder < candidates[j].folder })
+	if len(candidates) == 0 {
 		return writeOpResult{}, &writeOpRefusal{reason: "not found", message: "No matching SKILL.md found in that repository."}
 	}
-	if !isValidGitSHA1(blobSHA) {
-		return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: "Invalid blob SHA returned by GitHub."}
+	if len(candidates) > maxMCPSkillFiles {
+		candidates = candidates[:maxMCPSkillFiles]
 	}
-	blobURL := fmt.Sprintf("%s/repos/%s/%s/git/blobs/%s",
-		base,
-		url.PathEscape(owner),
-		url.PathEscape(repo),
-		url.PathEscape(blobSHA),
-	)
-	breq, err := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
-	if err != nil {
-		return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: err.Error()}
-	}
-	breq.Header.Set("Accept", "application/vnd.github+json")
-	breq.Header.Set("User-Agent", "mixtape-hub")
-	bresp, err := httpClient.Do(breq)
-	if err != nil {
-		return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: err.Error()}
-	}
-	defer func() { ignoreErr(bresp.Body.Close()) }()
-	if bresp.StatusCode != http.StatusOK {
-		return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: fmt.Sprintf("GitHub returned HTTP %d fetching blob for %s/%s.", bresp.StatusCode, owner, repo)}
-	}
-	var blobBody struct {
-		Content  string `json:"content"`
-		Encoding string `json:"encoding"`
-	}
-	if derr := json.NewDecoder(io.LimitReader(bresp.Body, 1<<20)).Decode(&blobBody); derr != nil {
-		return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: "Invalid GitHub blob response."}
-	}
-	var contentBytes []byte
-	if blobBody.Encoding == "base64" {
-		cleaned := strings.ReplaceAll(blobBody.Content, "\n", "")
-		contentBytes, err = base64.StdEncoding.DecodeString(cleaned)
-		if err != nil {
-			return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: "Invalid base64 blob from GitHub."}
+
+	fetched := make([]fetchedGitHubSkill, 0, len(candidates))
+	var totalFetchedBytes int64
+	for _, cand := range candidates {
+		var folderEntries []treeItem
+		for _, entry := range treeResp.Tree {
+			if entry.Type == "tree" && entry.Mode == "040000" {
+				continue
+			}
+			var rel string
+			if cand.folder == "" {
+				// Root skill: exclude files belonging to any nested discovered skill folder.
+				nested := false
+				for _, other := range allSkillFolders {
+					if other != "" && strings.HasPrefix(entry.Path, other+"/") {
+						nested = true
+						break
+					}
+				}
+				if nested {
+					continue
+				}
+				rel = entry.Path
+			} else {
+				prefix := cand.folder + "/"
+				if !strings.HasPrefix(entry.Path, prefix) {
+					continue
+				}
+				rel = strings.TrimPrefix(entry.Path, prefix)
+			}
+			if rel == "" {
+				continue
+			}
+			if entry.Type != "blob" || (entry.Mode != "100644" && entry.Mode != "100755") {
+				switch {
+				case entry.Mode == "120000":
+					return writeOpResult{}, &writeOpRefusal{
+						reason:  "refused",
+						message: fmt.Sprintf("Refusing symlink %s in %s; only regular files are allowed.", rel, cand.slug),
+					}
+				case entry.Mode == "160000" || entry.Type == "commit":
+					return writeOpResult{}, &writeOpRefusal{
+						reason:  "refused",
+						message: fmt.Sprintf("Refusing submodule %s in %s; only regular files are allowed.", rel, cand.slug),
+					}
+				default:
+					return writeOpResult{}, &writeOpRefusal{
+						reason:  "refused",
+						message: fmt.Sprintf("Refusing unsupported git entry %s (type %q, mode %q) in %s.", rel, entry.Type, entry.Mode, cand.slug),
+					}
+				}
+			}
+			if isIgnoredGitHubSkillFile(rel) {
+				continue
+			}
+			folderEntries = append(folderEntries, treeItem{
+				Path: rel,
+				Type: entry.Type,
+				Mode: entry.Mode,
+				SHA:  entry.SHA,
+			})
 		}
-	} else {
-		contentBytes = []byte(blobBody.Content)
+		sort.Slice(folderEntries, func(i, j int) bool { return folderEntries[i].Path < folderEntries[j].Path })
+		if len(folderEntries) > maxMCPSkillFiles {
+			return writeOpResult{}, &writeOpRefusal{
+				reason:  "invalid input",
+				message: fmt.Sprintf("Skill %s has more than %d files.", cand.slug, maxMCPSkillFiles),
+			}
+		}
+
+		skillFiles := make([]fetchedGitHubFile, 0, len(folderEntries))
+		lockInputs := make([]store.LockFileInput, 0, len(folderEntries))
+		treeItems := make([]store.TreeItem, 0, len(folderEntries))
+		for _, fe := range folderEntries {
+			if err := store.CheckSkillFilePath(fe.Path); err != nil {
+				return writeOpResult{}, &writeOpRefusal{reason: "invalid input", message: fmt.Sprintf("%s/%s: %v", cand.slug, fe.Path, err)}
+			}
+			if harness.StartsByItself(strings.Split(fe.Path, "/")) {
+				return writeOpResult{}, &writeOpRefusal{
+					reason:  "refused",
+					message: fmt.Sprintf("%s in %s is a file an agent would start by itself, so Mixtape refuses to install it.", fe.Path, cand.slug),
+				}
+			}
+			isExec := fe.Mode == "100755"
+			if actor.IsAgent() && isExec {
+				return writeOpResult{}, &writeOpRefusal{
+					reason:  "refused",
+					message: fmt.Sprintf("Refusing executable skill file %s in %s for an agent; owner can add it on the hub.", fe.Path, cand.slug),
+				}
+			}
+			rawBytes, ref := fetchGitHubBlob(ctx, httpClient, base, owner, repo, fe.SHA)
+			if ref != nil {
+				return writeOpResult{}, ref
+			}
+			totalFetchedBytes += int64(len(rawBytes))
+			if totalFetchedBytes > store.MaxTreeBytes {
+				return writeOpResult{}, &writeOpRefusal{
+					reason:  "invalid input",
+					message: fmt.Sprintf("Skill import exceeds the %d-byte total size limit.", store.MaxTreeBytes),
+				}
+			}
+			if !strings.EqualFold(store.GitBlobSHA(rawBytes), fe.SHA) {
+				return writeOpResult{}, &writeOpRefusal{
+					reason:  "fetch failed",
+					message: fmt.Sprintf("Blob integrity check failed for %s/%s.", cand.slug, fe.Path),
+				}
+			}
+			writeBytes := rawBytes
+			if fe.Path == "SKILL.md" {
+				if !utf8.Valid(rawBytes) {
+					return writeOpResult{}, &writeOpRefusal{reason: "invalid input", message: fmt.Sprintf("%s/SKILL.md is not valid UTF-8.", cand.slug)}
+				}
+				prepared, perr := catalog.PrepareEdit(string(rawBytes), true)
+				if perr != nil {
+					return writeOpResult{}, &writeOpRefusal{reason: "invalid input", message: fmt.Sprintf("Invalid %s/SKILL.md: %v.", cand.slug, perr)}
+				}
+				if serr := store.CheckSkillFileText("SKILL.md", prepared); serr != nil {
+					return writeOpResult{}, &writeOpRefusal{reason: "invalid input", message: serr.Error()}
+				}
+				writeBytes = []byte(prepared)
+			}
+			if utf8.Valid(writeBytes) {
+				text := string(writeBytes)
+				if serr := NoSecret(fe.Path, text); serr != nil {
+					return writeOpResult{}, &writeOpRefusal{reason: "secret detected", message: serr.Error()}
+				}
+				if reason, msg, ok := checkAgentScan(actor, fe.Path, text); !ok {
+					return writeOpResult{}, &writeOpRefusal{reason: reason, message: msg}
+				}
+			}
+			skillFiles = append(skillFiles, fetchedGitHubFile{
+				rel:        fe.Path,
+				bytes:      writeBytes,
+				executable: isExec && !actor.IsAgent(),
+			})
+			lockInputs = append(lockInputs, store.LockFileInput{Path: fe.Path, Bytes: writeBytes})
+			modeStr := "100644"
+			if isExec {
+				modeStr = "100755"
+			}
+			treeItems = append(treeItems, store.TreeItem{Path: fe.Path, Mode: modeStr, SHA: store.GitBlobSHA(writeBytes)})
+		}
+
+		tSHA := treeSHAByPath[cand.folder]
+		if !isValidGitSHA1(tSHA) {
+			tSHA = store.GitTreeSHA(treeItems)
+		}
+		fetched = append(fetched, fetchedGitHubSkill{
+			slug:       cand.slug,
+			folder:     cand.folder,
+			treeSHA:    tSHA,
+			files:      skillFiles,
+			lockInputs: lockInputs,
+			treeItems:  treeItems,
+		})
 	}
-	return s.opUpsertSkill(actor, map[string]any{
-		"name":    string(skillSlug),
-		"scope":   targetHome.Key(),
-		"content": string(contentBytes),
+
+	var (
+		repoKind catalog.RepoKind
+		root     string
+		repoName string
+		dirPref  string
+	)
+	if targetHome.Kind == catalog.SkillHomePrivate {
+		repoKind = catalog.RepoKnowledge{}
+		root = s.Sources.Knowledge
+		repoName = "knowledge"
+		dirPref = "skills/"
+	} else {
+		p := targetHome.Project
+		pr, ok := projectRootFor(s.Sources, p)
+		if !ok {
+			return writeOpResult{}, &writeOpRefusal{reason: "not found", message: "That project isn't registered."}
+		}
+		repoKind = catalog.RepoProject{Slug: p}
+		root = pr
+		repoName = "project:" + string(p)
+		dirPref = ".agents/skills/"
+	}
+
+	sourceSlug := owner + "/" + repo
+	var repoPaths []string
+	var writtenPaths []string
+	var skillNames []string
+	for _, sk := range fetched {
+		folder := dirPref + string(sk.slug)
+		repoPaths = append(repoPaths, folder)
+		skillNames = append(skillNames, string(sk.slug))
+		for _, f := range sk.files {
+			writtenPaths = append(writtenPaths, folder+"/"+f.rel)
+		}
+	}
+	var projLockText string
+	if targetHome.Kind == catalog.SkillHomeProject {
+		txt, lerr := renderGitHubProjectLock(root, sourceSlug, fetched)
+		if lerr != nil {
+			return writeOpResult{}, &writeOpRefusal{reason: "refused", message: lerr.Error()}
+		}
+		projLockText = txt
+		repoPaths = append(repoPaths, "skills-lock.json")
+	}
+
+	msg := fmt.Sprintf("Add skill %s from %s via MCP", strings.Join(skillNames, ", "), sourceSlug)
+	repos := []store.RepoChange{{
+		Kind:    repoKind,
+		Root:    root,
+		Paths:   repoPaths,
+		Message: msg,
+	}}
+	outcome, cerr := CommitAs(s, actor, repos, func() error {
+		for _, sk := range fetched {
+			folder := dirPref + string(sk.slug)
+			for _, f := range sk.files {
+				if err := store.WriteFileMode(root, folder+"/"+f.rel, f.bytes, f.executable); err != nil {
+					return err
+				}
+			}
+			if err := store.InstallableFolder(filepath.Join(root, filepath.FromSlash(folder)), "SKILL.md", root); err != nil {
+				return err
+			}
+		}
+		if targetHome.Kind == catalog.SkillHomeProject && projLockText != "" {
+			if err := store.WriteFileMode(root, "skills-lock.json", []byte(projLockText), false); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
+	if cerr != nil {
+		return writeOpResult{}, refusalFromChangeErr(cerr)
+	}
+	if targetHome.Kind == catalog.SkillHomePrivate {
+		writeGitHubGlobalProvenance(s.Sources.Home, sourceSlug, gitRef, fetched)
+	}
+	return writeOpResult{outcome: outcome, repo: repoName, files: writtenPaths}, nil
 }
 
 func isValidGitHubName(s string) bool {
@@ -2598,74 +3297,460 @@ func (s *State) toolProposeHook(machine string, args map[string]any) ToolOutcome
 	})
 }
 
+func (s *State) bringInOneSkill(actor Actor, snap *Snapshot, name string) (string, string) {
+	globalSkills := s.reviewGlobalSkillNames(snap.Catalog)
+	for _, sk := range snap.Outside.Skills {
+		if sk.Kept || sk.Name != name {
+			continue
+		}
+		if sk.Blocked != "" {
+			return "", sk.Blocked
+		}
+		if sk.Origin.Kind != store.OriginOwnFolder {
+			return "", "Skill is linked from outside Mixtape; owner reviews on /skills#outside."
+		}
+		if _, exists := globalSkills[sk.Name]; exists {
+			return "", "Mixtape already has a Global skill with that name; the owner compares them."
+		}
+		slug, serr := kernel.NewSlug(strings.ToLower(sk.Name))
+		if serr != nil {
+			return "", "Skill name is not a valid slug."
+		}
+		if string(slug) == harness.ClaudePluginName {
+			return "", fmt.Sprintf("Skill name %q is reserved.", slug)
+		}
+		tree, terr := store.ReadSkillTreeSafe(s.Sources.Home, sk, false)
+		if terr != nil {
+			return "", terr.Error()
+		}
+		if len(tree.Skipped) > 0 {
+			return "", "Skill folder contains symlinks or special files."
+		}
+		hasSkillMD := false
+		for _, f := range tree.Files {
+			if f.Rel == "SKILL.md" {
+				hasSkillMD = true
+			}
+			if harness.StartsByItself(strings.Split(f.Rel, "/")) {
+				return "", fmt.Sprintf("%s starts by itself when an agent loads a skill.", f.Rel)
+			}
+			if f.Executable {
+				return "", fmt.Sprintf("%s is executable, so an agent can't bring it in; the owner can on the hub.", f.Rel)
+			}
+			if utf8.Valid(f.Bytes) {
+				txt := string(f.Bytes)
+				if nerr := NoSecret(f.Rel, txt); nerr != nil {
+					return "", nerr.Error()
+				}
+				if _, msg, ok := checkAgentScan(actor, f.Rel, txt); !ok {
+					return "", msg
+				}
+			}
+		}
+		if !hasSkillMD {
+			return "", "Skill folder is missing SKILL.md."
+		}
+		relFolder := "skills/" + string(slug)
+		outcome, cerr := CommitAs(s, actor, []store.RepoChange{{
+			Kind:    catalog.RepoKnowledge{},
+			Root:    s.Sources.Knowledge,
+			Paths:   []string{relFolder},
+			Message: fmt.Sprintf("Bring skill %s into Mixtape via MCP", slug),
+		}}, func() error {
+			if werr := store.WriteTree(s.Sources.Knowledge, relFolder, tree); werr != nil {
+				return werr
+			}
+			return store.InstallableFolder(filepath.Join(s.Sources.Knowledge, filepath.FromSlash(relFolder)), "SKILL.md", s.Sources.Knowledge)
+		})
+		if cerr != nil {
+			return "", cerr.Error()
+		}
+		return outcome.SHA, ""
+	}
+	return "", fmt.Sprintf("skill:%s isn't outside Mixtape any more, or can't come in plainly.", name)
+}
+
+func (s *State) bringInOneInstruction(actor Actor, snap *Snapshot, rest string) (string, string) {
+	for _, oi := range snap.Outside.Instructions {
+		if oi.Kept || oi.HasSecret || oi.Blocked != "" {
+			continue
+		}
+		if oi.Kind.ID() != rest && oi.Key != rest {
+			continue
+		}
+		text, rerr := store.ReadOutsideInstructionOwnText(s.Sources, oi.Path)
+		if rerr != nil {
+			return "", rerr.Error()
+		}
+		if nerr := NoSecret(oi.Shown, text); nerr != nil {
+			return "", nerr.Error()
+		}
+		if _, msg, ok := checkAgentScan(actor, oi.Shown, text); !ok {
+			return "", msg
+		}
+		trimmed := strings.TrimSpace(text)
+		if trimmed == "" {
+			return "", "Instruction file has no extra text to merge."
+		}
+		outcome, cerr := CommitAs(s, actor, []store.RepoChange{{
+			Kind:    catalog.RepoKnowledge{},
+			Root:    s.Sources.Knowledge,
+			Paths:   []string{"AGENTS.md"},
+			Message: fmt.Sprintf("Merge %s instructions into Global AGENTS.md via MCP", oi.Kind.ID()),
+		}}, func() error {
+			existingBytes, rerr := safefs.ReadBoundedRegular(filepath.Join(s.Sources.Knowledge, "AGENTS.md"), maxMCPFileBytes)
+			if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				return rerr
+			}
+			existing := strings.TrimRight(string(existingBytes), "\r\n")
+			merged := trimmed + "\n"
+			if existing != "" {
+				merged = existing + "\n\n" + trimmed + "\n"
+			}
+			prepared, perr := catalog.PrepareEdit(merged, false)
+			if perr != nil {
+				return perr
+			}
+			return store.WriteFileMode(s.Sources.Knowledge, "AGENTS.md", []byte(prepared), false)
+		})
+		if cerr != nil {
+			return "", cerr.Error()
+		}
+		return outcome.SHA, ""
+	}
+	return "", fmt.Sprintf("instruction:%s isn't outside Mixtape any more, or can't come in plainly.", rest)
+}
+
+func (s *State) bringInOneProjectNote(actor Actor, snap *Snapshot, rest string) (string, string) {
+	project, file, ok := strings.Cut(rest, "/")
+	if !ok || project == "" || file == "" {
+		return "", fmt.Sprintf("note:%s is not a valid note id.", rest)
+	}
+	if _, serr := kernel.NewSlug(project); serr != nil {
+		return "", "Invalid project name in note id."
+	}
+	for _, pn := range snap.Outside.ProjectNotes {
+		if pn.Kept || pn.Project != project {
+			continue
+		}
+		if !slices.Contains(pn.Files, file) {
+			continue
+		}
+		text, rerr := store.ReadStrayNote(s.Sources.Home, pn.Dir, file)
+		if rerr != nil {
+			return "", rerr.Error()
+		}
+		if nerr := NoSecret(file, text); nerr != nil {
+			return "", nerr.Error()
+		}
+		if _, msg, okScan := checkAgentScan(actor, file, text); !okScan {
+			return "", msg
+		}
+		rel := filepath.ToSlash(filepath.Join("memory", "projects", project, file))
+		if _, serr := os.Lstat(filepath.Join(s.Sources.Knowledge, filepath.FromSlash(rel))); serr == nil {
+			return "", fmt.Sprintf("Mixtape already has %s; the owner compares them.", rel)
+		}
+		prepared, perr := catalog.PrepareEdit(text, false)
+		if perr != nil {
+			return "", perr.Error()
+		}
+		outcome, cerr := CommitAs(s, actor, []store.RepoChange{{
+			Kind:    catalog.RepoKnowledge{},
+			Root:    s.Sources.Knowledge,
+			Paths:   []string{rel},
+			Message: fmt.Sprintf("Bring %s memory note %s into Mixtape via MCP", project, file),
+		}}, func() error {
+			return store.WriteFileMode(s.Sources.Knowledge, rel, []byte(prepared), false)
+		})
+		if cerr != nil {
+			return "", cerr.Error()
+		}
+		return outcome.SHA, ""
+	}
+	return "", fmt.Sprintf("note:%s isn't outside Mixtape any more, or can't come in plainly.", rest)
+}
+
+func (s *State) bringInOneStrayNote(actor Actor, snap *Snapshot, rest string) (string, string) {
+	idx := strings.LastIndexByte(rest, '/')
+	if idx <= 0 || idx == len(rest)-1 {
+		return "", fmt.Sprintf("stray-note:%s is not a valid note id.", rest)
+	}
+	folderKey, file := rest[:idx], rest[idx+1:]
+	for _, sn := range snap.Outside.StrayNotes {
+		if sn.Kept || sn.Key != folderKey {
+			continue
+		}
+		if !slices.Contains(sn.Files, file) {
+			continue
+		}
+		text, rerr := store.ReadStrayNote(s.Sources.Home, sn.Dir, file)
+		if rerr != nil {
+			return "", rerr.Error()
+		}
+		if nerr := NoSecret(file, text); nerr != nil {
+			return "", nerr.Error()
+		}
+		if _, msg, okScan := checkAgentScan(actor, file, text); !okScan {
+			return "", msg
+		}
+		slug := noteSlugFromFile(file)
+		rel := "memory/" + slug + ".md"
+		if _, serr := os.Lstat(filepath.Join(s.Sources.Knowledge, filepath.FromSlash(rel))); serr == nil {
+			return "", fmt.Sprintf("Mixtape already has Global %s; the owner compares them.", rel)
+		}
+		prepared, perr := catalog.PrepareEdit(text, false)
+		if perr != nil {
+			return "", perr.Error()
+		}
+		outcome, cerr := CommitAs(s, actor, []store.RepoChange{{
+			Kind:    catalog.RepoKnowledge{},
+			Root:    s.Sources.Knowledge,
+			Paths:   []string{rel},
+			Message: fmt.Sprintf("Bring stray note %s into Global memory via MCP", file),
+		}}, func() error {
+			return store.WriteFileMode(s.Sources.Knowledge, rel, []byte(prepared), false)
+		})
+		if cerr != nil {
+			return "", cerr.Error()
+		}
+		return outcome.SHA, ""
+	}
+	return "", fmt.Sprintf("stray-note:%s isn't outside Mixtape any more, or can't come in plainly.", rest)
+}
+
+func (s *State) bringInOneSubagent(actor Actor, snap *Snapshot, name string) (string, string) {
+	for _, sa := range snap.Outside.Subagents {
+		if sa.Kept || sa.Name != name || sa.State.Kind != store.SubagentStateNew {
+			continue
+		}
+		if sa.HasSecret {
+			return "", "Holds what looks like a secret; secrets never go in git."
+		}
+		slug, serr := kernel.NewSlug(sa.Name)
+		if serr != nil {
+			return "", "Subagent name is not a valid slug."
+		}
+		text, rerr := store.OutsideSubagentText(sa)
+		if rerr != nil {
+			return "", rerr.Error()
+		}
+		if nerr := NoSecret(sa.Shown, text); nerr != nil {
+			return "", nerr.Error()
+		}
+		if _, msg, okScan := checkAgentScan(actor, sa.Shown, text); !okScan {
+			return "", msg
+		}
+		rel := store.SubagentRel(slug)
+		outcome, cerr := CommitAs(s, actor, []store.RepoChange{{
+			Kind:    catalog.RepoKnowledge{},
+			Root:    s.Sources.Knowledge,
+			Paths:   []string{rel},
+			Message: fmt.Sprintf("Bring subagent %s into Mixtape via MCP", slug),
+		}}, func() error {
+			return store.WriteFileMode(s.Sources.Knowledge, rel, []byte(text), false)
+		})
+		if cerr != nil {
+			return "", cerr.Error()
+		}
+		return outcome.SHA, ""
+	}
+	return "", fmt.Sprintf("subagent:%s isn't outside Mixtape any more, or can't come in plainly.", name)
+}
+
+func (s *State) bringInOneMCP(actor Actor, snap *Snapshot, name string) (string, string) {
+	mixtapeMCP := s.reviewMixtapeMCPNames(snap.Catalog)
+	if _, exists := mixtapeMCP[name]; exists {
+		return "", fmt.Sprintf("%s is in Mixtape already.", name)
+	}
+	var copies []store.OutsideServer
+	for _, o := range snap.Outside.MCP {
+		if !o.Kept && o.Name == name {
+			copies = append(copies, o)
+		}
+	}
+	if len(copies) == 0 {
+		return "", fmt.Sprintf("mcp:%s isn't outside Mixtape any more, or can't come in plainly.", name)
+	}
+	in, errWhy := outsideMCPServerInput(copies)
+	if errWhy != "" {
+		return "", errWhy
+	}
+	cur, rerr := store.ReadMCPFile(s.Sources.Knowledge)
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return "", rerr.Error()
+	}
+	updated, uerr := store.UpsertMCPServer(cur, in)
+	if uerr != nil {
+		return "", uerr.Error()
+	}
+	if store.MCPHoldsKey(updated) {
+		return "", "Its config holds what looks like a key, so only the owner can import it into Secrets."
+	}
+	outcome, cerr := CommitAs(s, actor, []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.Sources.Knowledge,
+		Paths:   []string{catalog.MCPFile},
+		Message: fmt.Sprintf("Bring MCP server %s into Mixtape via MCP", in.Name),
+	}}, func() error {
+		return store.WriteFileMode(s.Sources.Knowledge, catalog.MCPFile, []byte(updated), false)
+	})
+	if cerr != nil {
+		return "", cerr.Error()
+	}
+	return outcome.SHA, ""
+}
+
 func (s *State) toolBringIn(machine string, args map[string]any) ToolOutcome {
 	if s.Writer == nil {
 		return toolErr("read-only hub", "This hub is read-only.")
 	}
+	wantAll, _ := boolArg(args, "all")
+	ids, _ := strSliceArg(args, "ids")
+	if wantAll {
+		listed := s.toolListReviewItems()
+		if !listed.OK {
+			return listed
+		}
+		if obj, ok := listed.Value.(map[string]any); ok {
+			if rawItems, okItems := obj["items"].([]map[string]any); okItems {
+				ids = nil
+				for _, it := range rawItems {
+					if it["fix"] == "bring_in" {
+						if idStr, okID := it["id"].(string); okID && idStr != "" {
+							ids = append(ids, idStr)
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return toolErr("invalid input", "Pass `ids` from list_review_items or `all: true`.")
+	}
+	if len(ids) > 200 {
+		return toolErr("invalid input", "At most 200 ids at once.")
+	}
+
 	snap, err := s.Snapshot()
 	if err != nil {
 		return toolErr("snapshot failed", "Couldn't read the Mixtape store.")
 	}
-	wantAll, _ := boolArg(args, "all")
-	ids, _ := strSliceArg(args, "ids")
-	if !wantAll && len(ids) == 0 {
-		return toolErr("invalid input", "Pass `ids` from list_review_items or `all: true`.")
-	}
-	wanted := map[string]struct{}{}
-	for _, id := range ids {
-		wanted[strings.TrimSpace(id)] = struct{}{}
+	actor := AgentActor(machine)
+	var (
+		broughtIn       []string
+		commits         []string
+		stagedProposals []map[string]any
+		left            []map[string]any
+	)
+	seen := map[string]struct{}{}
+	recordBring := func(id, sha, why string) {
+		if why != "" {
+			left = append(left, map[string]any{"id": id, "reason": why, "why": why})
+			return
+		}
+		broughtIn = append(broughtIn, id)
+		if sha != "" {
+			commits = append(commits, sha)
+		}
 	}
 
-	var stagedProposals []map[string]any
-	var left []map[string]any
-	for _, hk := range snap.Outside.Hooks {
-		if hk.Kept {
+	for _, rawID := range ids {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
 			continue
 		}
-		id := "hook:" + hk.Name
-		if !wantAll {
-			if _, ok := wanted[id]; !ok {
-				continue
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		kind, rest, hasColon := strings.Cut(id, ":")
+		if !hasColon {
+			left = append(left, map[string]any{"id": id, "reason": fmt.Sprintf("%s isn't an id list_review_items gave.", id)})
+			continue
+		}
+		switch kind {
+		case "skill":
+			sha, why := s.bringInOneSkill(actor, snap, rest)
+			recordBring(id, sha, why)
+		case "instruction":
+			sha, why := s.bringInOneInstruction(actor, snap, rest)
+			recordBring(id, sha, why)
+		case "note":
+			sha, why := s.bringInOneProjectNote(actor, snap, rest)
+			recordBring(id, sha, why)
+		case "stray-note":
+			sha, why := s.bringInOneStrayNote(actor, snap, rest)
+			recordBring(id, sha, why)
+		case "subagent":
+			sha, why := s.bringInOneSubagent(actor, snap, rest)
+			recordBring(id, sha, why)
+		case "mcp":
+			sha, why := s.bringInOneMCP(actor, snap, rest)
+			recordBring(id, sha, why)
+		case "hook":
+			matched := false
+			for _, hk := range snap.Outside.Hooks {
+				if hk.Kept || hk.Name != rest {
+					continue
+				}
+				matched = true
+				// Hooks brought in by an agent are ALWAYS staged as non-executable proposals, never committed live!
+				manifestText, merr := store.HookManifestForOutside(hk, s.HubName)
+				scriptText := store.HookScriptForOutside(hk)
+				if merr != nil || NoSecret("hook.toml", manifestText) != nil || NoSecret("run.sh", scriptText) != nil {
+					left = append(left, map[string]any{"id": id, "reason": "Requires owner import on the hub."})
+					break
+				}
+				slug, serr := kernel.NewSlug(strings.ToLower(hk.Name))
+				if serr != nil {
+					left = append(left, map[string]any{"id": id, "reason": "Hook name is not a valid slug."})
+					break
+				}
+				sum := sha256.Sum256([]byte("bring-hook\x00" + string(slug) + "\x00" + manifestText + "\x00" + scriptText))
+				np := catalog.NewProposal{
+					Key:  hex.EncodeToString(sum[:16]),
+					Kind: catalog.ProposalHook,
+					Name: string(slug),
+					Files: []catalog.ProposalFile{
+						{Path: "hook.toml", Content: base64.StdEncoding.EncodeToString([]byte(manifestText)), Executable: false},
+						{Path: store.HookScriptName, Content: base64.StdEncoding.EncodeToString([]byte(scriptText)), Executable: true},
+					},
+					Found: hk.Config,
+				}
+				stored, created, perr := s.Writer.Proposals.SubmitAgent(machine, np, AgentStageMeta{}, nowUnix())
+				if perr != nil {
+					left = append(left, map[string]any{"id": id, "reason": perr.Error()})
+					break
+				}
+				if created {
+					s.UIEvents.Bump()
+				}
+				stagedProposals = append(stagedProposals, map[string]any{
+					"id":     stored.ID,
+					"item":   id,
+					"status": "pending_owner_review",
+				})
+				break
 			}
+			if !matched {
+				left = append(left, map[string]any{"id": id, "reason": fmt.Sprintf("%s isn't outside Mixtape any more.", id)})
+			}
+		default:
+			left = append(left, map[string]any{"id": id, "reason": fmt.Sprintf("%s isn't an id list_review_items gave.", id)})
 		}
-		// Hooks brought in by an agent are ALWAYS staged as non-executable proposals, never committed live!
-		manifestText, merr := store.HookManifestForOutside(hk, s.HubName)
-		scriptText := store.HookScriptForOutside(hk)
-		if merr != nil || NoSecret("hook.toml", manifestText) != nil || NoSecret("run.sh", scriptText) != nil {
-			left = append(left, map[string]any{"id": id, "reason": "Requires owner import on the hub."})
-			continue
-		}
-		slug, serr := kernel.NewSlug(strings.ToLower(hk.Name))
-		if serr != nil {
-			left = append(left, map[string]any{"id": id, "reason": "Hook name is not a valid slug."})
-			continue
-		}
-		sum := sha256.Sum256([]byte("bring-hook\x00" + string(slug) + "\x00" + manifestText + "\x00" + scriptText))
-		np := catalog.NewProposal{
-			Key:  hex.EncodeToString(sum[:16]),
-			Kind: catalog.ProposalHook,
-			Name: string(slug),
-			Files: []catalog.ProposalFile{
-				{Path: "hook.toml", Content: base64.StdEncoding.EncodeToString([]byte(manifestText)), Executable: false},
-				{Path: store.HookScriptName, Content: base64.StdEncoding.EncodeToString([]byte(scriptText)), Executable: true},
-			},
-			Found: hk.Config,
-		}
-		stored, _, perr := s.Writer.Proposals.SubmitAgent(machine, np, AgentStageMeta{}, nowUnix())
-		if perr != nil {
-			left = append(left, map[string]any{"id": id, "reason": perr.Error()})
-			continue
-		}
-		stagedProposals = append(stagedProposals, map[string]any{
-			"id":     stored.ID,
-			"item":   id,
-			"status": "pending_owner_review",
-		})
+	}
+
+	syncing := s.Writer.Delegation != nil && s.Writer.Delegation.IsActive(nowUnix())
+	if len(commits) > 0 && syncing {
+		NudgeSync(s)
 	}
 	return toolOK(map[string]any{
-		"committed":        false,
+		"committed":        len(commits) > 0,
+		"brought_in":       broughtIn,
+		"commits":          commits,
 		"staged_proposals": stagedProposals,
 		"left":             left,
+		"syncing":          syncing,
 	})
 }
 
@@ -2848,6 +3933,26 @@ func (s *State) toolReadArtifact(machine string, args map[string]any) ToolOutcom
 	if err != nil || m == nil {
 		return toolErr("not found", fmt.Sprintf("There is no version %d.", v.Get()))
 	}
+	const maxArtifactVersionsShown = 20
+	versions := make([]map[string]any, 0)
+	for n := art.Latest; n >= 1 && len(versions) < maxArtifactVersionsShown; n-- {
+		vn, okVer := artifacts.NewVersionNo(n)
+		if !okVer {
+			continue
+		}
+		vm, verr := st.Manifest(slug, vn)
+		if verr != nil || vm == nil {
+			continue
+		}
+		versions = append(versions, map[string]any{
+			"version":     vn,
+			"message":     vm.Message,
+			"by":          vm.By,
+			"at":          vm.At,
+			"files":       len(vm.Files),
+			"total_bytes": vm.TotalBytes,
+		})
+	}
 	files := make([]map[string]any, 0, len(m.Files))
 	for _, f := range m.Files {
 		files = append(files, map[string]any{"path": f.Path, "size": f.Size, "mime": f.MIME})
@@ -2858,6 +3963,7 @@ func (s *State) toolReadArtifact(machine string, args map[string]any) ToolOutcom
 	return toolOK(map[string]any{
 		"artifact": art,
 		"shares":   liveShareCount(st, slug),
+		"versions": versions,
 		"version":  v,
 		"message":  m.Message,
 		"files":    files,
@@ -2929,6 +4035,67 @@ func (s *State) toolReadArtifactFile(machine string, args map[string]any) ToolOu
 	})
 }
 
+func isArtifactConfigPath(p string) bool {
+	return slices.Contains(artifacts.ConfigFiles, p)
+}
+
+func artifactConfigToJSON(cfg artifacts.SiteConfig) *string {
+	obj := map[string]any{
+		"clean_urls": cfg.CleanURLs,
+		"listing":    cfg.Listing,
+	}
+	if cfg.Fallback != nil {
+		obj["fallback"] = cfg.Fallback.String()
+	}
+	if len(cfg.Redirects) > 0 {
+		reds := make([]map[string]any, 0, len(cfg.Redirects))
+		for _, r := range cfg.Redirects {
+			reds = append(reds, map[string]any{
+				"from":   r.From.String(),
+				"to":     r.To,
+				"status": r.Status,
+			})
+		}
+		obj["redirects"] = reds
+	}
+	if len(cfg.Headers) > 0 {
+		hdrs := make([]map[string]any, 0, len(cfg.Headers))
+		for _, hr := range cfg.Headers {
+			pairs := make([]map[string]string, 0, len(hr.Headers))
+			for _, hp := range hr.Headers {
+				pairs = append(pairs, map[string]string{
+					"key":   hp.Header.Name(),
+					"value": hp.Value,
+				})
+			}
+			hdrs = append(hdrs, map[string]any{
+				"source":  hr.Source.String(),
+				"headers": pairs,
+			})
+		}
+		obj["headers"] = hdrs
+	}
+	metaObj := map[string]any{}
+	if cfg.Meta.Title != "" {
+		metaObj["title"] = cfg.Meta.Title
+	}
+	if cfg.Meta.Description != "" {
+		metaObj["description"] = cfg.Meta.Description
+	}
+	if cfg.Meta.Favicon != nil {
+		metaObj["favicon"] = cfg.Meta.Favicon.String()
+	}
+	if len(metaObj) > 0 {
+		obj["meta"] = metaObj
+	}
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return nil
+	}
+	s := string(raw)
+	return &s
+}
+
 func (s *State) toolPublishArtifact(machine string, args map[string]any) ToolOutcome {
 	st, by, errOut, ok := s.artifactMCPCtx(machine)
 	if !ok {
@@ -2949,11 +4116,41 @@ func (s *State) toolPublishArtifact(machine string, args map[string]any) ToolOut
 	if _, mayErr := artifacts.May(by, artifacts.ActionPublish{Target: target}, existing, liveShareCount(st, slug)); mayErr != nil {
 		return artifactStoreErrToTool(mayErr)
 	}
-	rawFiles, ok := args["files"].([]any)
-	if !ok || len(rawFiles) == 0 {
+
+	var baseVer *uint32
+	if rawBase, hasBase := args["base_version"]; hasBase && rawBase != nil {
+		bn, okInt := intArg(args, "base_version")
+		if !okInt || bn < 1 || bn > math.MaxUint32 {
+			return toolErr("invalid input", "base_version must be >= 1.")
+		}
+		u := uint32(bn)
+		baseVer = &u
+	}
+	deletePaths, hasDel := strSliceArg(args, "delete_paths")
+	if !hasDel && args["delete_paths"] != nil {
+		return toolErr("invalid input", "`delete_paths` must be an array of paths.")
+	}
+	if len(deletePaths) > 0 && baseVer == nil {
+		return toolErr("invalid input", "delete_paths needs a base_version to delete from.")
+	}
+
+	var rawFiles []any
+	if rf, exists := args["files"]; exists && rf != nil {
+		arr, okArr := rf.([]any)
+		if !okArr {
+			return toolErr("invalid input", "`files` must be an array.")
+		}
+		rawFiles = arr
+	}
+	if len(rawFiles) == 0 && baseVer == nil {
 		return toolErr("invalid input", "A version needs at least one file.")
 	}
-	wireFiles := make([]artifacts.WireFile, 0, len(rawFiles))
+
+	type decodedArtifactFile struct {
+		path string
+		data []byte
+	}
+	decoded := make([]decodedArtifactFile, 0, len(rawFiles))
 	var totalBytes uint64
 	for _, it := range rawFiles {
 		obj, ook := it.(map[string]any)
@@ -2961,6 +4158,11 @@ func (s *State) toolPublishArtifact(machine string, args map[string]any) ToolOut
 			return toolErr("invalid input", "Each file must be an object with path and content.")
 		}
 		p := strings.TrimLeft(strings.TrimSpace(strArg(obj, "path")), "/")
+		if !isArtifactConfigPath(p) {
+			if _, ferr := artifacts.NewFilePath(p); ferr != nil {
+				return toolErr("invalid input", ferr.Error())
+			}
+		}
 		content := strArg(obj, "content")
 		enc := strings.ToLower(strings.TrimSpace(strArg(obj, "encoding")))
 		var data []byte
@@ -2980,21 +4182,74 @@ func (s *State) toolPublishArtifact(machine string, args map[string]any) ToolOut
 		if totalBytes > artifacts.MaxInlineMCPBytes {
 			return toolErr("invalid input", "Inline MCP publish exceeds 8 MiB limit.")
 		}
-		if artifacts.IsTextMIME(artifacts.MIMEForPath(p)) {
-			if serr := NoSecret(p, string(data)); serr != nil {
-				return toolErr("secret detected", serr.Error())
+		if isArtifactConfigPath(p) || artifacts.IsTextMIME(artifacts.MIMEForPath(p)) {
+			if utf8.Valid(data) {
+				if serr := NoSecret(p, string(data)); serr != nil {
+					return toolErr("secret detected", serr.Error())
+				}
 			}
 		}
-		blobID, perr := st.PutBlob(by, nil, artifacts.MaxFileBytes, bytes.NewReader(data))
+		decoded = append(decoded, decodedArtifactFile{path: p, data: data})
+	}
+
+	fileMap := map[string]artifacts.WireFile{}
+	var configPtr *string
+	if baseVer != nil {
+		if existing == nil {
+			return toolErr("invalid input", "There is no base version yet.")
+		}
+		bv, perr := pickArtifactVersion(existing, baseVer)
+		if perr != nil {
+			return toolErr("invalid input", perr.Error())
+		}
+		bm, merr := st.Manifest(slug, bv)
+		if merr != nil || bm == nil {
+			return toolErr("not found", fmt.Sprintf("There is no version %d.", bv.Get()))
+		}
+		for fp, fe := range bm.Files {
+			ps := fp.String()
+			fileMap[ps] = artifacts.WireFile{
+				Path:   ps,
+				SHA256: fe.Blob,
+				Size:   fe.Size,
+			}
+		}
+		configPtr = artifactConfigToJSON(bm.Config)
+		for _, rawDel := range deletePaths {
+			d := strings.TrimLeft(strings.TrimSpace(rawDel), "/")
+			if _, exists := fileMap[d]; !exists {
+				return toolErr("invalid input", fmt.Sprintf("Version %d has no %s.", *baseVer, d))
+			}
+			delete(fileMap, d)
+		}
+	}
+
+	for _, df := range decoded {
+		if isArtifactConfigPath(df.path) {
+			if !utf8.Valid(df.data) {
+				return toolErr("invalid input", fmt.Sprintf("%s isn't UTF-8 text.", df.path))
+			}
+			cfgStr := string(df.data)
+			configPtr = &cfgStr
+			continue
+		}
+		blobID, perr := st.PutBlob(by, nil, artifacts.MaxFileBytes, bytes.NewReader(df.data))
 		if perr != nil {
 			return artifactStoreErrToTool(perr)
 		}
-		wireFiles = append(wireFiles, artifacts.WireFile{
-			Path:   p,
+		fileMap[df.path] = artifacts.WireFile{
+			Path:   df.path,
 			SHA256: blobID,
-			Size:   uint64(len(data)),
-		})
+			Size:   uint64(len(df.data)),
+		}
 	}
+
+	wireFiles := make([]artifacts.WireFile, 0, len(fileMap))
+	for _, wf := range fileMap {
+		wireFiles = append(wireFiles, wf)
+	}
+	sort.Slice(wireFiles, func(i, j int) bool { return wireFiles[i].Path < wireFiles[j].Path })
+
 	var titlePtr *string
 	if t := strings.TrimSpace(strArg(args, "title")); t != "" {
 		titlePtr = &t
@@ -3007,11 +4262,15 @@ func (s *State) toolPublishArtifact(machine string, args map[string]any) ToolOut
 		Slug:    string(slug),
 		Title:   titlePtr,
 		Files:   wireFiles,
+		Config:  configPtr,
 		Message: msgPtr,
 		Target:  target,
 	})
 	if err != nil {
 		return artifactStoreErrToTool(err)
+	}
+	if len(started.Missing) > 0 {
+		return toolErr("invalid input", "Some of the base version's files aren't in the store any more; publish them again.")
 	}
 	pub, err := st.Finish(by, artifacts.PublishFinish{Draft: started.Draft})
 	if err != nil {
