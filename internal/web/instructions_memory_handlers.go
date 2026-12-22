@@ -3225,7 +3225,9 @@ func (s *Server) buildHookProposalDetails(p hubapi.StoredProposal, files []hubap
 		details.IsEdit = true
 		if liveRoot == nil {
 			blocked = fmt.Sprintf("hooks/%s no longer exists in Mixtape.", slug)
-		} else if cur, rErr := store.ReadHook(s.state.Sources.Knowledge, slug); rErr == nil && cur.Base != *p.HookBase {
+		} else if cur, rErr := store.ReadHook(s.state.Sources.Knowledge, slug); rErr != nil {
+			blocked = rErr.Error()
+		} else if cur.Base != *p.HookBase {
 			blocked = fmt.Sprintf("hooks/%s changed since this proposal was staged. Reject it and ask again, or edit the hook directly.", slug)
 		}
 	}
