@@ -5117,3 +5117,45 @@ machine fault at all: a global skill whose only project has its own skill of tha
   Hub, offline Desktop reader, CLI, and MCP surface with strict secret isolation and zero
   runtime patching, while leaving a clean hexagonal seam for additional providers and future
   Phase 2 two-way sync.
+
+## 00XX · 2026-12-22 · Scheduled Tasks and Routines Backup
+
+- **Context.** Alongside skills, instructions, memory, hooks, MCP servers, and persistent
+  external agent workspaces, owners increasingly maintain recurring scheduled tasks and
+  automated routines (such as T3 Code `scheduled_tasks` and OpenBot routines) that encode
+  high-value prompts, schedules, execution modes, model preferences, and gate scripts.
+  Users want these routines backed up in Knowledge git history with strict secret isolation
+  and non-executable script storage, without Mixtape patching T3 Code's runtime database or
+  silently overwriting local hand-edits.
+- **Decision.**
+  - **Git-backed routine layout:** Store backed-up routines under
+    `<knowledge>/routines/<slug>/` containing deterministic schema-v1 `routine.toml`,
+    `PROMPT.md`, and optional non-executable (`0644`) `gate.sh`. Derive collision-resistant
+    slugs deterministically (`<machine-slug>-<title-slug>-<short-id6>`, clamped to 64 chars).
+  - **Pure core + adapter split:** Place routine domain types, strict schema-v1 TOML
+    parsing/formatting, slug derivation, backup-only three-way reconciliation, and the
+    `StateStore` port in pure `internal/core/routines/` (zero I/O, enforced by `depguard`),
+    with out-of-git state persistence (`<stateDir>/routines/<source-key>.json`, mode `0600`)
+    and the read-only T3 Code collector in `internal/routines/`, and symlink-refused catalog
+    loading in `internal/store/routines.go`.
+  - **Backup-only reconciliation & deletion safety:** `routines.Reconcile` preserves local
+    hand-edits (`LocalDrift` when remote is unchanged, `Conflict` when both sides diverge or
+    no baseline exists), never deletes git backups, and marks `RemoteRemoved` only when
+    `CompleteInventory == true` (cleared on truncation at `LIMIT 501` or any fail-closed
+    redaction omission). Every candidate write independently passes `secret.FirstLine` on
+    `routine.toml`, `PROMPT.md`, and `gate.sh`, and attaches `scan.Scan` flags
+    (`FormatMarkdown` on `PROMPT.md`, `FormatCode` on `gate.sh`).
+  - **Strict closed SQL & JSON projection allowlists:** `internal/routines/t3_collector.go`
+    opens `~/.t3/userdata/statev2.sqlite` read-only via `sqlite3 -init /dev/null -bail -readonly -json`
+    with `PRAGMA query_only = ON`, symlink/sidecar refusal (`-wal`, `-shm`, `-journal`),
+    bounded stdout/stderr/timeout, and immutable URI fallback only when all three sidecars
+    are absent. It queries only an explicit 18-column allowlist on `scheduled_tasks` plus
+    sanitized project titles/basenames from `projection_projects` — never querying
+    `webhook_token`, `webhook_secret`, `last_run_error`, `last_run_webhook_delivery_id`,
+    webhook/hook/trigger tables, or ephemeral run counters. JSON blobs decode into strict
+    projection structs dropping unknown keys, reducing `schedule_json.signature` to boolean
+    `has_signature` only, keeping `has_webhook_trigger` boolean only, and scrubbing `prompt`
+    and `gate_script` through `secret.RedactFailClosed`.
+- **Consequences.** T3 Code scheduled tasks and manual routines gain a deterministic,
+  secret-safe, git-backed representation in Mixtape's store catalog with out-of-git sync
+  baselines and clean hexagonal boundaries ready for Hub sync, CLI, and UI wiring.

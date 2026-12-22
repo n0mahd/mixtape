@@ -76,6 +76,10 @@ func LoadCatalogWith(sources Sources, cache *ReadCache) catalog.StoreCatalog {
 		r.cat.Workspaces = append(r.cat.Workspaces, workspaces...)
 		r.cat.Problems = append(r.cat.Problems, wsProblems...)
 
+		routinesList, rtProblems := loadRoutinesWith(sources.Knowledge, r.sources.Display, r.cache, &r.bytes, catalogMaxSnapshotBytes)
+		r.cat.Routines = append(r.cat.Routines, routinesList...)
+		r.cat.Problems = append(r.cat.Problems, rtProblems...)
+
 		placements, _, pErr := ReadPlacements(sources.Knowledge)
 		if pErr == nil {
 			r.cat.Placements = placements
