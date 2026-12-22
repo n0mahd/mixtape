@@ -21,7 +21,7 @@ func RedactFailClosed(text, marker string) (string, bool) {
 	if marker == "" {
 		marker = DefaultRedactedLineMarker
 	}
-	if strings.ContainsAny(marker, "\r\n") {
+	if strings.ContainsAny(marker, "\r\n") || strings.HasSuffix(marker, "\\") {
 		return "", false
 	}
 	if _, hit := FirstLine(marker); hit || len(Lines(marker)) > 0 || isPEMPrivateKeyBeginLine(marker) {
@@ -122,11 +122,19 @@ func RedactFailClosed(text, marker string) (string, bool) {
 					ambiguous = true
 				}
 			}
+			if hasUnclosedAssignedSingleQuote(parts[ln-1]) {
+				if endIdx := findClosingSingleQuoteLine(parts, ln); endIdx >= 0 {
+					markSpan(ln, endIdx+1)
+				} else {
+					ambiguous = true
+				}
+			}
 		}
 
 		// 2b. Secret-named heredocs & multiline quoted assignments (e.g.
-		//     `SECRET_KEY=$(cat <<EOF ... EOF`, `API_KEY = """..."""`, or
-		//     `SECRET_KEY="\n...\n"`) where Lines skips `$(...)` or multi-line bodies.
+		//     `SECRET_KEY=$(cat <<EOF ... EOF`, `API_KEY = """..."""`,
+		//     `SECRET_KEY="\n...\n"`, or `SECRET_KEY='\n...\n'`) where Lines
+		//     skips `$(...)` or multi-line bodies.
 		for i := 0; i < len(parts); i++ {
 			if !lineAssignsSecretName(parts[i]) {
 				continue
@@ -151,6 +159,15 @@ func RedactFailClosed(text, marker string) (string, bool) {
 			}
 			if hasUnclosedAssignedDoubleQuote(parts[i]) {
 				if endIdx := findClosingDoubleQuoteLine(parts, i+1); endIdx >= 0 {
+					markSpan(i+1, endIdx+1)
+					i = endIdx
+				} else {
+					ambiguous = true
+				}
+				continue
+			}
+			if hasUnclosedAssignedSingleQuote(parts[i]) {
+				if endIdx := findClosingSingleQuoteLine(parts, i+1); endIdx >= 0 {
 					markSpan(i+1, endIdx+1)
 					i = endIdx
 				} else {
@@ -252,6 +269,14 @@ func stripPEMPrefix(line string) string {
 	for {
 		trimmed := strings.TrimLeft(s, " \t")
 		if after, ok := strings.CutPrefix(trimmed, ">"); ok {
+			s = after
+			continue
+		}
+		if after, ok := strings.CutPrefix(trimmed, "#"); ok {
+			s = after
+			continue
+		}
+		if after, ok := strings.CutPrefix(trimmed, "//"); ok {
 			s = after
 			continue
 		}
@@ -377,6 +402,14 @@ func computeLogicalLineSpans(parts []string) map[int][2]int {
 	return spans
 }
 
+func hasOddTrailingBackslashes(s string) bool {
+	count := 0
+	for i := len(s) - 1; i >= 0 && s[i] == '\\'; i-- {
+		count++
+	}
+	return count%2 == 1
+}
+
 func backslashContinuationSpans(parts []string) ([]string, [][2]int) {
 	joined := make([]string, 0, len(parts))
 	spans := make([][2]int, 0, len(parts))
@@ -386,7 +419,7 @@ func backslashContinuationSpans(parts []string) ([]string, [][2]int) {
 		var b strings.Builder
 		for {
 			raw := strings.TrimRight(parts[i], "\r")
-			if strings.HasSuffix(raw, "\\") && !strings.HasSuffix(raw, "\\\\") && i+1 < len(parts) {
+			if hasOddTrailingBackslashes(raw) && i+1 < len(parts) {
 				b.WriteString(raw[:len(raw)-1])
 				i++
 				continue
@@ -430,6 +463,8 @@ func findHeredocDelimiter(line string) (heredocDelim, bool) {
 	if rest[0] == '\'' || rest[0] == '"' {
 		quote = rest[0]
 		rest = rest[1:]
+	} else {
+		rest, _ = strings.CutPrefix(rest, "\\")
 	}
 	end := 0
 	for end < len(rest) {
@@ -514,6 +549,47 @@ func hasUnclosedAssignedDoubleQuote(line string) bool {
 func findClosingDoubleQuoteLine(parts []string, startIdx int) int {
 	for j := startIdx; j < len(parts); j++ {
 		if countUnescapedDoubleQuotes(parts[j])%2 == 1 {
+			return j
+		}
+	}
+	return -1
+}
+
+func hasUnescapedSingleQuote(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+			continue
+		}
+		if s[i] == '\'' {
+			if i+1 < len(s) && s[i+1] == '\'' {
+				i++
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnclosedAssignedSingleQuote(line string) bool {
+	if strings.Contains(line, "'''") {
+		return false
+	}
+	sep := strings.IndexAny(line, "=:")
+	if sep < 0 {
+		return false
+	}
+	rhs := strings.TrimSpace(line[sep+1:])
+	if !strings.HasPrefix(rhs, "'") || strings.HasPrefix(rhs, "'''") {
+		return false
+	}
+	return !hasUnescapedSingleQuote(rhs[1:])
+}
+
+func findClosingSingleQuoteLine(parts []string, startIdx int) int {
+	for j := startIdx; j < len(parts); j++ {
+		if hasUnescapedSingleQuote(parts[j]) {
 			return j
 		}
 	}

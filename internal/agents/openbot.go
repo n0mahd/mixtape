@@ -538,7 +538,7 @@ func buildOpenBotSnapshotSQL(schema openbotSchema) string {
 		}, openbotMCPServersLimit))
 	}
 
-	// SECURITY INVARIANT: strict non-secret column allowlist for the 4 routine/trigger tables.
+	// SECURITY INVARIANT: strict non-secret column allowlists for the 4 routine/trigger tables.
 	// NEVER select headers_json, env_json, secret*, token*, auth*, webhook_token, webhook_secret,
 	// or any webhook table (projection_routine_webhooks, projection_channel_routine_webhooks, projection_webhook_*).
 	routineAllowCols := []colCap{
@@ -566,6 +566,23 @@ func buildOpenBotSnapshotSQL(schema openbotSchema) string {
 		{name: "updated_at", maxChars: openbotMaxMetaColChars},
 	}
 
+	triggerAllowCols := []colCap{
+		{name: "id", maxChars: openbotMaxMetaColChars},
+		{name: "routine_id", maxChars: openbotMaxMetaColChars},
+		{name: "agent_id", maxChars: openbotMaxMetaColChars},
+		{name: "channel_id", maxChars: openbotMaxMetaColChars},
+		{name: "trigger_type", maxChars: openbotMaxMetaColChars},
+		{name: "kind", maxChars: openbotMaxMetaColChars},
+		{name: "schedule", maxChars: openbotMaxMetaColChars},
+		{name: "cron", maxChars: openbotMaxMetaColChars},
+		{name: "timezone", maxChars: openbotMaxMetaColChars},
+		{name: "interval_ms", maxChars: 64},
+		{name: "event", maxChars: openbotMaxMetaColChars},
+		{name: "enabled", maxChars: 32},
+		{name: "status", maxChars: openbotMaxMetaColChars},
+		{name: "updated_at", maxChars: openbotMaxMetaColChars},
+	}
+
 	if schema.tables["projection_agent_routines"] {
 		sql.WriteString(buildBoundedSelect("agent_routine", "projection_agent_routines", schema.cols["projection_agent_routines"], routineAllowCols, openbotRoutinesLimit))
 	}
@@ -573,10 +590,10 @@ func buildOpenBotSnapshotSQL(schema openbotSchema) string {
 		sql.WriteString(buildBoundedSelect("channel_routine", "projection_channel_routines", schema.cols["projection_channel_routines"], routineAllowCols, openbotRoutinesLimit))
 	}
 	if schema.tables["projection_routine_triggers"] {
-		sql.WriteString(buildBoundedSelect("routine_trigger", "projection_routine_triggers", schema.cols["projection_routine_triggers"], routineAllowCols, openbotRoutineTriggersLimit))
+		sql.WriteString(buildBoundedSelect("routine_trigger", "projection_routine_triggers", schema.cols["projection_routine_triggers"], triggerAllowCols, openbotRoutineTriggersLimit))
 	}
 	if schema.tables["projection_channel_routine_triggers"] {
-		sql.WriteString(buildBoundedSelect("channel_routine_trigger", "projection_channel_routine_triggers", schema.cols["projection_channel_routine_triggers"], routineAllowCols, openbotRoutineTriggersLimit))
+		sql.WriteString(buildBoundedSelect("channel_routine_trigger", "projection_channel_routine_triggers", schema.cols["projection_channel_routine_triggers"], triggerAllowCols, openbotRoutineTriggersLimit))
 	}
 
 	return sql.String()

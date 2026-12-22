@@ -687,6 +687,10 @@ CREATE TABLE projection_routine_triggers (
   status TEXT,
   updated_at TEXT,
   deleted_at TEXT,
+  prompt TEXT,
+  instructions TEXT,
+  description TEXT,
+  model TEXT,
   secret_key TEXT,
   auth_token TEXT
 );
@@ -700,6 +704,10 @@ CREATE TABLE projection_channel_routine_triggers (
   enabled INTEGER,
   updated_at TEXT,
   deleted_at TEXT,
+  prompt TEXT,
+  instructions TEXT,
+  description TEXT,
+  model TEXT,
   webhook_secret TEXT
 );
 CREATE TABLE projection_routine_webhooks (
@@ -757,15 +765,18 @@ INSERT INTO projection_channel_routines VALUES (
 
 INSERT INTO projection_routine_triggers VALUES (
   'trig-2', 'rt-agent-1', 'interval', '', 'UTC', 3600000, '', 1, 'active',
-  '2026-12-20T10:15:00Z', NULL, 'SENTINEL_SECRET_COL_NEVER_LEAK', 'SENTINEL_TOKEN_COL_NEVER_LEAK'
+  '2026-12-20T10:15:00Z', NULL, 'unused-prompt', 'unused-instructions', 'unused-description', 'unused-model',
+  'SENTINEL_SECRET_COL_NEVER_LEAK', 'SENTINEL_TOKEN_COL_NEVER_LEAK'
 );
 INSERT INTO projection_routine_triggers VALUES (
   'trig-1', 'rt-agent-1', 'cron', '0 9 * * 1-5', 'America/New_York', NULL, '', 1, 'active',
-  '2026-12-20T10:10:00Z', NULL, 'SENTINEL_SECRET_COL_NEVER_LEAK', 'SENTINEL_TOKEN_COL_NEVER_LEAK'
+  '2026-12-20T10:10:00Z', NULL, 'unused-prompt', 'unused-instructions', 'unused-description', 'unused-model',
+  'SENTINEL_SECRET_COL_NEVER_LEAK', 'SENTINEL_TOKEN_COL_NEVER_LEAK'
 );
 INSERT INTO projection_channel_routine_triggers VALUES (
   'ctrig-1', 'rt-chan-1', 'C999', 'cron', '0 17 * * 5', 'America/New_York', 1,
-  '2026-12-20T12:05:00Z', NULL, 'SENTINEL_WEBHOOK_SECRET_NEVER_LEAK'
+  '2026-12-20T12:05:00Z', NULL, 'unused-prompt', 'unused-instructions', 'unused-description', 'unused-model',
+  'SENTINEL_WEBHOOK_SECRET_NEVER_LEAK'
 );
 
 INSERT INTO projection_routine_webhooks VALUES ('wh-1', 'rt-agent-1', 'https://hooks.example.test/1', 'SENTINEL_ROUTINE_WEBHOOK_TABLE_NEVER_LEAK', 'SENTINEL_WEBHOOK_SECRET_NEVER_LEAK');
@@ -811,6 +822,16 @@ INSERT INTO projection_webhook_endpoints VALUES ('gwh-1', 'https://hooks.example
 	} {
 		if strings.Contains(sqlScript, forbiddenSQL) {
 			t.Fatalf("generated SQL must never reference %q:\n%s", forbiddenSQL, sqlScript)
+		}
+	}
+	for stmt := range strings.SplitSeq(sqlScript, "\n") {
+		if !strings.Contains(stmt, "FROM projection_routine_triggers") && !strings.Contains(stmt, "FROM projection_channel_routine_triggers") {
+			continue
+		}
+		for _, unusedCol := range []string{"AS prompt", "AS instructions", "AS description", "AS model"} {
+			if strings.Contains(stmt, unusedCol) {
+				t.Fatalf("trigger SELECT must not select unused column %q:\n%s", unusedCol, stmt)
+			}
 		}
 	}
 
