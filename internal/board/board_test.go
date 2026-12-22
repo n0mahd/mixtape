@@ -2965,3 +2965,190 @@ INSERT INTO orchestration_v2_projection_threads VALUES ('thr-archived-md', 'p-md
 		t.Fatalf("expected only W-3 to survive waiting exclusion, got %+v", report.WaitingOnYou)
 	}
 }
+
+func TestReadT3SnapshotInactiveThreadsScaleAndCorrectness(t *testing.T) {
+	sqlite3Bin := FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 binary not on PATH")
+	}
+
+	ctx := t.Context()
+	tmp := t.TempDir()
+	userdata := filepath.Join(tmp, "userdata")
+	if err := os.MkdirAll(userdata, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var seed strings.Builder
+	seed.Grow(512 * 1024)
+	seed.WriteString(`
+PRAGMA journal_mode = OFF;
+PRAGMA synchronous = OFF;
+CREATE TABLE projection_projects (
+  project_id TEXT PRIMARY KEY,
+  title TEXT,
+  workspace_root TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT
+);
+CREATE TABLE orchestration_v2_projection_threads (
+  thread_id TEXT PRIMARY KEY,
+  project_id TEXT,
+  title TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT,
+  payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_subagents (
+  subagent_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  status TEXT
+);
+BEGIN;
+INSERT INTO projection_projects VALUES ('proj-scale', 'Scale Project', '/tmp/scale', '2026-12-21T12:00:00Z', NULL, NULL);
+INSERT INTO projection_projects VALUES ('proj-coord-lineage', 'Lineage Coord', '/tmp/coord-l', '2026-12-21T12:00:00Z', NULL, NULL);
+INSERT INTO projection_projects VALUES ('proj-coord-subagent', 'Subagent Coord', '/tmp/coord-s', '2026-12-21T12:00:00Z', NULL, NULL);
+INSERT INTO projection_projects VALUES ('proj-plain-settled', 'Plain Settled', '/tmp/plain-s', '2026-12-21T12:00:00Z', NULL, NULL);
+`)
+
+	// 1. 300 active threads (> MaxThreads=256) so we verify active threads beyond LIMIT 256
+	//    are still excluded from InactiveThreads.
+	const activeCount = 300
+	for i := range activeCount {
+		fmt.Fprintf(&seed,
+			"INSERT INTO orchestration_v2_projection_threads VALUES ('thr-active-%04d', 'proj-scale', 'Active thread %d', '2026-12-21T%02d:%02d:%02dZ', NULL, NULL, "+
+				"'{\"branch\":\"feat/active-%d\",\"model\":\"neon\",\"unsettledAt\":\"2026-12-21T08:00:00Z\",\"lineage\":{\"rootThreadId\":\"thr-active-%04d\"},\"metadata\":{\"tokens\":%d,\"summary\":\"realistic multi-field active payload for scale test\"}}');\n",
+			i, i, 10+(i/3600), (i/60)%60, i%60, i, i, 1000+i,
+		)
+	}
+
+	// 2. Settled coordinators (ordinary titles so coordinator detection relies on has_subagents)
+	//    plus specific inactive edge cases at the newest timestamps so they are within LIMIT 1024.
+	seed.WriteString(`
+INSERT INTO orchestration_v2_projection_threads VALUES ('thr-coord-lineage', 'proj-coord-lineage', 'Release Workstream', '2026-12-21T23:59:59Z', NULL, NULL, '{"branch":"main","settledAt":"2026-12-21T23:50:00Z","metadata":{"tokens":9900,"summary":"settled parent via lineage"}}');
+INSERT INTO orchestration_v2_projection_threads VALUES ('thr-child-of-coord-lineage', 'proj-coord-lineage', 'Child worker', '2026-12-21T23:59:58Z', NULL, NULL, '{"branch":"feat/child","settledAt":"2026-12-21T23:51:00Z","lineage":{"parentThreadId":"thr-coord-lineage","rootThreadId":"thr-coord-lineage","relationshipToParent":"subagent"},"metadata":{"tokens":4100}}');
+INSERT INTO orchestration_v2_projection_threads VALUES ('thr-coord-subagent', 'proj-coord-subagent', 'Infra Workstream', '2026-12-21T23:59:57Z', NULL, NULL, '{"branch":"main","settledOverride":"settled","metadata":{"tokens":8800,"summary":"settled parent via subagents table"}}');
+INSERT INTO orchestration_v2_projection_subagents VALUES ('sub-scale-1', 'thr-coord-subagent', 'completed');
+INSERT INTO orchestration_v2_projection_threads VALUES ('thr-settled-plain', 'proj-plain-settled', 'Plain Settled Thread', '2026-12-21T23:59:56Z', NULL, NULL, '{"branch":"main","settledAt":"2026-12-21T23:40:00Z","metadata":{"tokens":1200,"summary":"plain settled no subagents"}}');
+INSERT INTO orchestration_v2_projection_threads VALUES ('thr-snoozed-scale', 'proj-scale', 'Snoozed Thread', '2026-12-21T23:59:55Z', NULL, NULL, '{"branch":"main","snoozedUntil":"9999-12-31T23:59:59Z","metadata":{"tokens":500}}');
+INSERT INTO orchestration_v2_projection_threads VALUES ('thr-delegated%001', 'proj-scale', 'Delegated Thread', '2026-12-21T23:59:54Z', NULL, NULL, '{"branch":"main","metadata":{"tokens":500}}');
+INSERT INTO orchestration_v2_projection_threads VALUES ('thr-deleted-scale', 'proj-scale', 'Deleted Thread', '2026-12-21T23:59:53Z', '2026-12-21T23:55:00Z', NULL, '{"branch":"main","metadata":{"tokens":500}}');
+INSERT INTO orchestration_v2_projection_threads VALUES ('thr-archived-scale', 'proj-scale', 'Archived Thread', '2026-12-21T23:59:52Z', NULL, '2026-12-21T23:55:00Z', '{"branch":"main","metadata":{"tokens":500}}');
+`)
+
+	// 3. Remaining 1,692 synthetic inactive threads (total = 2,000 threads) with realistic multi-field payload_json.
+	const bulkInactiveCount = 2000 - activeCount - 8
+	for i := range bulkInactiveCount {
+		ts := fmt.Sprintf("2026-12-20T%02d:%02d:%02dZ", (i/3600)%24, (i/60)%60, i%60)
+		switch i % 4 {
+		case 0:
+			// Settled via settledAt
+			fmt.Fprintf(&seed,
+				"INSERT INTO orchestration_v2_projection_threads VALUES ('thr-bulk-settled-%04d', 'proj-scale', 'Bulk settled %d', '%s', NULL, NULL, "+
+					"'{\"branch\":\"fix/b-%d\",\"settledAt\":\"2026-12-20T01:00:00Z\",\"lineage\":{\"rootThreadId\":\"thr-bulk-settled-%04d\"},\"pullRequests\":[{\"number\":%d,\"state\":\"merged\"}],\"metadata\":{\"tokens\":%d,\"summary\":\"bulk settled thread payload\"}}');\n",
+				i, i, ts, i, i, 100+i, 2000+i,
+			)
+		case 1:
+			// Archived via column
+			fmt.Fprintf(&seed,
+				"INSERT INTO orchestration_v2_projection_threads VALUES ('thr-bulk-arch-%04d', 'proj-scale', 'Bulk archived %d', '%s', NULL, '2026-12-20T02:00:00Z', "+
+					"'{\"branch\":\"feat/a-%d\",\"model\":\"carbon\",\"metadata\":{\"tokens\":%d,\"summary\":\"bulk archived thread payload\"}}');\n",
+				i, i, ts, i, 3000+i,
+			)
+		case 2:
+			// Delegated '%' thread with lineage pointing to a bulk settled thread
+			parentIdx := i - 2
+			fmt.Fprintf(&seed,
+				"INSERT INTO orchestration_v2_projection_threads VALUES ('thr-bulk-del%%%04d', 'proj-scale', 'Bulk delegated %d', '%s', NULL, NULL, "+
+					"'{\"branch\":\"feat/d-%d\",\"lineage\":{\"parentThreadId\":\"thr-bulk-settled-%04d\",\"relationshipToParent\":\"subagent\"},\"metadata\":{\"tokens\":%d,\"summary\":\"bulk delegated child payload\"}}');\n",
+				i, i, ts, i, parentIdx, 1500+i,
+			)
+		default:
+			// Settled via JSON archivedAt
+			fmt.Fprintf(&seed,
+				"INSERT INTO orchestration_v2_projection_threads VALUES ('thr-bulk-jarch-%04d', 'proj-scale', 'Bulk json archived %d', '%s', NULL, NULL, "+
+					"'{\"branch\":\"chore/j-%d\",\"archivedAt\":\"2026-12-20T03:00:00Z\",\"metadata\":{\"tokens\":%d,\"summary\":\"bulk json archived payload\"}}');\n",
+				i, i, ts, i, 2500+i,
+			)
+		}
+	}
+	seed.WriteString("COMMIT;\n")
+
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	initCmd := exec.CommandContext(ctx, sqlite3Bin, filepath.Join(userdata, "statev2.sqlite"))
+	initCmd.Stdin = strings.NewReader(seed.String())
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed 2000-thread sqlite DB failed: %v: %s", err, string(out))
+	}
+
+	start := time.Now()
+	snap, found, err := ReadT3Snapshot(ctx, userdata, sqlite3Bin, DefaultSQLiteTimeout)
+	elapsed := time.Since(start)
+	if err != nil || !found {
+		t.Fatalf("ReadT3Snapshot failed after %v: found=%v err=%v", elapsed, found, err)
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("ReadT3Snapshot took %v on 2,000 threads, expected < 1.5s", elapsed)
+	}
+
+	if len(snap.Threads) != coreboard.MaxThreads {
+		t.Fatalf("expected %d active threads (capped at MaxThreads), got %d", coreboard.MaxThreads, len(snap.Threads))
+	}
+	for _, th := range snap.Threads {
+		if !strings.HasPrefix(th.ThreadID, "thr-active-") {
+			t.Fatalf("unexpected inactive thread in snap.Threads: %q", th.ThreadID)
+		}
+	}
+
+	if len(snap.InactiveThreads) != 1024 {
+		t.Fatalf("expected 1024 inactive threads (LIMIT 1024), got %d", len(snap.InactiveThreads))
+	}
+
+	inactiveByID := make(map[string]RawInactiveThread, len(snap.InactiveThreads))
+	for _, inact := range snap.InactiveThreads {
+		if strings.HasPrefix(inact.ThreadID, "thr-active-") {
+			t.Fatalf("active thread %q leaked into InactiveThreads", inact.ThreadID)
+		}
+		if _, dup := inactiveByID[inact.ThreadID]; dup {
+			t.Fatalf("duplicate thread_id %q in InactiveThreads", inact.ThreadID)
+		}
+		inactiveByID[inact.ThreadID] = inact
+	}
+
+	// Verify has_subagents and parent_thread_id accuracy.
+	coordLineage, ok := inactiveByID["thr-coord-lineage"]
+	if !ok || !coordLineage.HasSubagents {
+		t.Fatalf("expected thr-coord-lineage in InactiveThreads with HasSubagents=true, got ok=%v row=%+v", ok, coordLineage)
+	}
+	coordSubagent, ok := inactiveByID["thr-coord-subagent"]
+	if !ok || !coordSubagent.HasSubagents {
+		t.Fatalf("expected thr-coord-subagent in InactiveThreads with HasSubagents=true, got ok=%v row=%+v", ok, coordSubagent)
+	}
+	plainSettled, ok := inactiveByID["thr-settled-plain"]
+	if !ok || plainSettled.HasSubagents {
+		t.Fatalf("expected thr-settled-plain in InactiveThreads with HasSubagents=false, got ok=%v row=%+v", ok, plainSettled)
+	}
+	childRow, ok := inactiveByID["thr-child-of-coord-lineage"]
+	if !ok || childRow.HasSubagents || childRow.ParentThreadID == nil || *childRow.ParentThreadID != "thr-coord-lineage" {
+		t.Fatalf("unexpected child row: ok=%v row=%+v", ok, childRow)
+	}
+	for _, mustExist := range []string{"thr-snoozed-scale", "thr-delegated%001", "thr-deleted-scale", "thr-archived-scale"} {
+		if _, exists := inactiveByID[mustExist]; !exists {
+			t.Fatalf("expected %q in InactiveThreads", mustExist)
+		}
+	}
+
+	// Verify settled coordinator detection uses HasSubagents accurately for both lineage and subagents-table parents.
+	_, _, state := collectThreads(&snap, "", "2026-12-22T00:00:00Z")
+	if !state.inactiveCoordByProject["proj-coord-lineage"] {
+		t.Fatal("expected proj-coord-lineage to be detected as having a settled coordinator")
+	}
+	if !state.inactiveCoordByProject["proj-coord-subagent"] {
+		t.Fatal("expected proj-coord-subagent to be detected as having a settled coordinator")
+	}
+	if state.inactiveCoordByProject["proj-plain-settled"] {
+		t.Fatal("expected proj-plain-settled NOT to be detected as having a settled coordinator")
+	}
+}
