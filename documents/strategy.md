@@ -102,6 +102,17 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   land in preview only, and artifacts stay outside git and non-executable
   (`internal/core/artifacts/`, `internal/store/artifacts_store.go`,
   `internal/store/artifact_mirror.go`, `internal/web/artifacts_handlers.go`).
+- External agent workspaces default to `mode = "backup"` (read-only) and opt-in two-way
+  sync enforces trust asymmetry plus dual consent: upgrading `backup` → `two-way` requires
+  explicit owner confirmation and passkey verification on the hub (local-only OpenBot
+  workspaces stay backup-only so `openbot.db` is never mutated), every push is bound to a
+  deterministic `PlanHash` with independent `secret.FirstLine` refusal and conflict checks,
+  and paired-machine local pushes (`grokbot`, `muse`) apply only when the machine's explicit
+  `client.toml` `[[agents]]` entry sets `allow_push = true` and the synced `workspace.toml`
+  has `mode = "two-way"`, creating `0600` pre-overwrite backups under
+  `~/.local/state/mixtape-client/replaced/agents/<slug>/` (`internal/core/agents/`,
+  `internal/hubapi/agents_twoway.go`, `internal/web/agents_handlers.go`,
+  `internal/client/agents.go`).
 - Mixtape Desktop opens read-only synced pages locally from disk (`desktop/internal/localui/`
   inside disposable `mixtape-desktop-ui`, switching seamlessly in one window to `HubOrigin`
   for live-only pages and edits): resident `mixtape-desktop` stays pure-Go static

@@ -34,29 +34,30 @@ const localMaxSkillFileBytes int64 = 1024 * 1024
 // LocalInput supplies the local read-only snapshot inputs projected by the
 // LocalMode view builders.
 type LocalInput struct {
-	Base             string
-	HubOrigin        string
-	HubName          string
-	MachineName      string
-	HomeDir          string
-	KnowledgeDir     string
-	LocalOnline      bool
-	StatusTitle      string
-	UIGen            *uint64
-	Catalog          *catalog.StoreCatalog
-	Harnesses        []catalog.HarnessView
-	Outside          *store.Outside
-	Overrides        *catalog.Overrides
-	ArtifactMirror   *store.ArtifactMirror
-	ArtifactOrigin   string
-	Subagents        []store.StoredSubagent
-	SubagentsOn      bool
-	ArtifactsOn      bool
-	CookiesOn        bool
-	BoardOn          bool
-	RoutinesT3Backup bool
-	Projects         []catalog.ProjectView
-	Dream            *DreamView
+	Base                string
+	HubOrigin           string
+	HubName             string
+	MachineName         string
+	HomeDir             string
+	KnowledgeDir        string
+	LocalOnline         bool
+	StatusTitle         string
+	UIGen               *uint64
+	Catalog             *catalog.StoreCatalog
+	Harnesses           []catalog.HarnessView
+	Outside             *store.Outside
+	Overrides           *catalog.Overrides
+	ArtifactMirror      *store.ArtifactMirror
+	ArtifactOrigin      string
+	Subagents           []store.StoredSubagent
+	SubagentsOn         bool
+	ArtifactsOn         bool
+	CookiesOn           bool
+	BoardOn             bool
+	RoutinesT3Backup    bool
+	Projects            []catalog.ProjectView
+	Dream               *DreamView
+	AgentConflictCounts map[kernel.Slug]int
 }
 
 // SkillsQuery holds filter parameters for BuildSkillsView.
@@ -2353,8 +2354,19 @@ func BuildAgentsView(in LocalInput) AgentsPage {
 		files := WorkspaceAllFiles(ws)
 		hasInstr, notes, skills, routines, mcp := WorkspaceInventoryCounts(ws)
 		routinesTotal += routines
+		conflictCount := 0
+		if in.AgentConflictCounts != nil {
+			conflictCount = in.AgentConflictCounts[ws.Config.Slug]
+		}
 		badge, lastTxt, errTxt := AgentSyncBadgeOf(nil, len(files), nil)
-		if ws.Config.Paused {
+		if conflictCount > 0 {
+			badge = AgentSyncBadge{
+				State:  "conflict",
+				LED:    "conflict",
+				Label:  "Conflict",
+				Detail: Plural(conflictCount, "conflict", "conflicts"),
+			}
+		} else if ws.Config.Paused {
 			badge = AgentSyncBadge{State: "paused", LED: "locked", Label: "Paused", Detail: "Source paused"}
 		}
 		switch badge.State {
@@ -2368,7 +2380,9 @@ func BuildAgentsView(in LocalInput) AgentsPage {
 			DisplayName:   ws.Config.EffectiveDisplayName(),
 			Provider:      ws.Config.Provider.DisplayName(),
 			ProviderID:    ws.Config.Provider.ID(),
-			ModeLabel:     "Backup (read-only)",
+			ModeLabel:     AgentModeLabel(ws.Config.Mode),
+			IsTwoWay:      ws.Config.Mode == coreagents.SyncModeTwoWay,
+			ConflictCount: conflictCount,
 			Route:         AgentRouteSummary(ws.Config),
 			Machine:       ws.Config.Machine,
 			Paused:        ws.Config.Paused,
@@ -2549,8 +2563,19 @@ func BuildAgentDetailViewWithTab(in LocalInput, slug kernel.Slug, tabParam, file
 	inventoryText := FormatAgentInventoryCounts(hasInstr, notesCount, skillsCount, routinesCount, mcpCount)
 	identityDocs, memoryItems, skillItems, skillsDoc, routineItems, mcpDoc := BuildAgentTabContent(ws, readDisk, in.HomeDir, page.Base)
 
+	conflictCount := 0
+	if in.AgentConflictCounts != nil {
+		conflictCount = in.AgentConflictCounts[slug]
+	}
 	badge, lastTxt, errTxt := AgentSyncBadgeOf(nil, len(allFiles), nil)
-	if ws.Config.Paused {
+	if conflictCount > 0 {
+		badge = AgentSyncBadge{
+			State:  "conflict",
+			LED:    "conflict",
+			Label:  "Conflict",
+			Detail: Plural(conflictCount, "conflict", "conflicts"),
+		}
+	} else if ws.Config.Paused {
 		badge = AgentSyncBadge{State: "paused", LED: "locked", Label: "Paused", Detail: "Source paused"}
 	}
 	sublineParts := make([]string, 0, 2)
@@ -2566,50 +2591,56 @@ func BuildAgentDetailViewWithTab(in LocalInput, slug kernel.Slug, tabParam, file
 	return AgentDetailPage{
 		Page: page,
 		V: AgentDetailView{
-			Slug:             string(slug),
-			DisplayName:      ws.Config.EffectiveDisplayName(),
-			Provider:         ws.Config.Provider.DisplayName(),
-			ProviderID:       ws.Config.Provider.ID(),
-			ModeLabel:        "Synced backup (read-only)",
-			Paused:           ws.Config.Paused,
-			MigratedTo:       ws.Config.MigratedTo,
-			Machine:          ws.Config.Machine,
-			Endpoint:         ws.Config.Endpoint,
-			SecretKey:        ws.Config.SecretKey,
-			ExternalID:       ws.Config.ExternalID,
-			Model:            ws.Config.Model,
-			ProviderName:     ws.Config.ProviderName,
-			AllowTailnet:     ws.Config.AllowTailnet,
-			PollIntervalSecs: ws.Config.EffectivePollIntervalSecs(),
-			Sync:             badge,
-			LastSyncText:     lastTxt,
-			ErrorText:        errTxt,
-			ActiveTab:        activeTab,
-			Tabs:             AgentDetailTabs(string(slug), activeTab, notesCount, skillsCount, routinesCount, mcpCount, len(allFiles)),
-			InventoryText:    inventoryText,
-			SublineText:      strings.Join(sublineParts, " · "),
-			IdentityDocs:     identityDocs,
-			MemoryItems:      memoryItems,
-			SkillItems:       skillItems,
-			SkillsDoc:        skillsDoc,
-			RoutineItems:     routineItems,
-			MCPDoc:           mcpDoc,
-			Files:            fileRows,
-			Selected:         preview,
-			FileCount:        len(allFiles),
-			MemoryCount:      notesCount,
-			SkillCount:       skillsCount,
-			ChannelCount:     len(ws.Channels),
-			RoutineCount:     routinesCount,
-			MCPCount:         mcpCount,
-			FlagCount:        len(ws.Flags),
-			CLISyncSnippet:   AgentCLISyncSnippet(string(slug), ws.Config.Provider),
-			RemoveAction:     "/agents/" + string(slug) + "/remove",
-			InstructionsHref: "/instructions?scope=" + url.QueryEscape("agent:"+string(slug)),
-			MemoryHref:       "/memory?scope=" + url.QueryEscape("agent:"+string(slug)),
-			RoutinesHref:     "/routines?scope=" + url.QueryEscape("agent:"+string(slug)),
-			Icon:             IconPersistentAgent,
-			RoutineIcon:      IconRoutines,
+			Slug:                string(slug),
+			DisplayName:         ws.Config.EffectiveDisplayName(),
+			Provider:            ws.Config.Provider.DisplayName(),
+			ProviderID:          ws.Config.Provider.ID(),
+			Mode:                ws.Config.Mode.ID(),
+			ModeLabel:           AgentModeLabel(ws.Config.Mode),
+			IsTwoWay:            ws.Config.Mode == coreagents.SyncModeTwoWay,
+			CanTwoWay:           AgentCanTwoWay(ws.Config),
+			NeedsLocalAllowPush: AgentNeedsLocalAllowPush(ws.Config),
+			AllowPushSnippet:    AgentAllowPushCLISnippet(string(slug), ws.Config.Provider),
+			Paused:              ws.Config.Paused,
+			MigratedTo:          ws.Config.MigratedTo,
+			Machine:             ws.Config.Machine,
+			Endpoint:            ws.Config.Endpoint,
+			SecretKey:           ws.Config.SecretKey,
+			ExternalID:          ws.Config.ExternalID,
+			Model:               ws.Config.Model,
+			ProviderName:        ws.Config.ProviderName,
+			AllowTailnet:        ws.Config.AllowTailnet,
+			PollIntervalSecs:    ws.Config.EffectivePollIntervalSecs(),
+			Sync:                badge,
+			LastSyncText:        lastTxt,
+			ErrorText:           errTxt,
+			ConflictCount:       conflictCount,
+			ActiveTab:           activeTab,
+			Tabs:                AgentDetailTabs(string(slug), activeTab, notesCount, skillsCount, routinesCount, mcpCount, len(allFiles)),
+			InventoryText:       inventoryText,
+			SublineText:         strings.Join(sublineParts, " · "),
+			IdentityDocs:        identityDocs,
+			MemoryItems:         memoryItems,
+			SkillItems:          skillItems,
+			SkillsDoc:           skillsDoc,
+			RoutineItems:        routineItems,
+			MCPDoc:              mcpDoc,
+			Files:               fileRows,
+			Selected:            preview,
+			FileCount:           len(allFiles),
+			MemoryCount:         notesCount,
+			SkillCount:          skillsCount,
+			ChannelCount:        len(ws.Channels),
+			RoutineCount:        routinesCount,
+			MCPCount:            mcpCount,
+			FlagCount:           len(ws.Flags),
+			CLISyncSnippet:      AgentCLISyncSnippet(string(slug), ws.Config.Provider),
+			RemoveAction:        "/agents/" + string(slug) + "/remove",
+			InstructionsHref:    "/instructions?scope=" + url.QueryEscape("agent:"+string(slug)),
+			MemoryHref:          "/memory?scope=" + url.QueryEscape("agent:"+string(slug)),
+			RoutinesHref:        "/routines?scope=" + url.QueryEscape("agent:"+string(slug)),
+			Icon:                IconPersistentAgent,
+			RoutineIcon:         IconRoutines,
 		},
 	}, true
 }

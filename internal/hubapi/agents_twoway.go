@@ -89,6 +89,9 @@ func (s *State) SetAgentSyncMode(
 	}
 
 	if targetMode == coreagents.SyncModeTwoWay && view.Config.Mode != coreagents.SyncModeTwoWay {
+		if view.Config.Provider == coreagents.ProviderOpenBot && strings.TrimSpace(view.Config.Endpoint) == "" {
+			return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusBadRequest, errors.New("local OpenBot workspaces are backup-only because Mixtape never modifies openbot.db")
+		}
 		if !opts.Confirm {
 			return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusBadRequest, errors.New("enabling two-way sync requires explicit confirmation (confirm=true)")
 		}
@@ -548,128 +551,137 @@ func buildLocalCollectorPushPlan(base coreagents.SyncState, local map[string]cor
 	return plan
 }
 
-// HandleAdminAgentPushPreview serves `POST /api/admin/agents/{slug}/push/preview`.
-func (s *State) HandleAdminAgentPushPreview(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireCLI(w, r); !ok {
-		return
-	}
-	if s.Writer == nil || s.AgentStates == nil {
-		writeJSONError(w, http.StatusNotFound, "Not in the mixtape.")
-		return
-	}
-	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "Invalid workspace slug.")
-		return
-	}
+// AgentPushPreviewResult is the deterministic preview summary shared by
+// POST /api/admin/agents/{slug}/push/preview and POST /agents/{slug}/push/preview.
+type AgentPushPreviewResult struct {
+	Slug         string                       `json:"slug"`
+	Mode         string                       `json:"mode"`
+	Transport    string                       `json:"transport"`
+	CanExecute   bool                         `json:"can_execute"`
+	Reason       string                       `json:"reason,omitempty"`
+	Items        []coreagents.PushPreviewItem `json:"items"`
+	SecretBlocks []string                     `json:"secret_blocks,omitempty"`
+	HasConflicts bool                         `json:"has_conflicts"`
+	PlanHash     string                       `json:"plan_hash"`
+	Warnings     []string                     `json:"warnings,omitempty"`
+}
 
+// AgentPushExecuteResult is the outcome shared by POST /api/admin/agents/{slug}/push
+// and POST /agents/{slug}/push.
+type AgentPushExecuteResult struct {
+	OK        bool   `json:"ok"`
+	Slug      string `json:"slug"`
+	Transport string `json:"transport"`
+	Queued    bool   `json:"queued,omitempty"`
+	PushID    string `json:"push_id,omitempty"`
+	Machine   string `json:"machine,omitempty"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
+	Pushed    int    `json:"pushed"`
+	PlanHash  string `json:"plan_hash"`
+	Message   string `json:"message"`
+}
+
+// PreviewAgentPush computes a deterministic two-way push preview and PlanHash
+// under per-slug lock without mutating remote state or the push queue.
+func (s *State) PreviewAgentPush(ctx context.Context, slug kernel.Slug) (AgentPushPreviewResult, int, error) {
+	if s.Writer == nil || s.AgentStates == nil {
+		return AgentPushPreviewResult{}, http.StatusNotFound, errors.New("not in the mixtape")
+	}
 	unlock := s.lockAgentWorkspace(slug)
 	defer unlock()
 
-	computed, statusCode, cErr := s.computeAgentPushPlanLocked(r.Context(), slug)
+	computed, statusCode, cErr := s.computeAgentPushPlanLocked(ctx, slug)
 	if cErr != nil {
-		writeJSONError(w, statusCode, cErr.Error())
-		return
+		return AgentPushPreviewResult{}, statusCode, cErr
 	}
-	canExecute := computed.view.Config.Mode == coreagents.SyncModeTwoWay &&
-		!computed.confirm.HasConflicts &&
-		len(computed.base.Conflicts) == 0 &&
+	localOpenBot := computed.view.Config.Provider == coreagents.ProviderOpenBot && strings.TrimSpace(computed.view.Config.Endpoint) == ""
+	hasConflicts := computed.confirm.HasConflicts || len(computed.base.Conflicts) > 0
+	canExecute := !localOpenBot &&
+		computed.view.Config.Mode == coreagents.SyncModeTwoWay &&
+		!hasConflicts &&
 		len(computed.confirm.SecretBlocks) == 0
 
 	reason := ""
 	switch {
+	case localOpenBot:
+		reason = "Local OpenBot workspaces are backup-only because Mixtape never modifies openbot.db."
 	case computed.view.Config.Mode != coreagents.SyncModeTwoWay:
 		reason = "Workspace is in backup mode; enable two-way sync before pushing."
-	case computed.confirm.HasConflicts || len(computed.base.Conflicts) > 0:
+	case hasConflicts:
 		reason = "Resolve all open sync conflicts before pushing."
 	case len(computed.confirm.SecretBlocks) > 0:
 		reason = "Remove secret-shaped lines before pushing."
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"slug":          string(slug),
-		"mode":          computed.view.Config.Mode.ID(),
-		"transport":     computed.transport,
-		"can_execute":   canExecute,
-		"reason":        reason,
-		"items":         computed.confirm.Items,
-		"secret_blocks": computed.confirm.SecretBlocks,
-		"has_conflicts": computed.confirm.HasConflicts || len(computed.base.Conflicts) > 0,
-		"plan_hash":     computed.confirm.PlanHash,
-		"warnings":      computed.plan.Warnings,
-	})
+	items := computed.confirm.Items
+	if items == nil {
+		items = []coreagents.PushPreviewItem{}
+	}
+	return AgentPushPreviewResult{
+		Slug:         string(slug),
+		Mode:         computed.view.Config.Mode.ID(),
+		Transport:    computed.transport,
+		CanExecute:   canExecute,
+		Reason:       reason,
+		Items:        items,
+		SecretBlocks: computed.confirm.SecretBlocks,
+		HasConflicts: hasConflicts,
+		PlanHash:     computed.confirm.PlanHash,
+		Warnings:     computed.plan.Warnings,
+	}, http.StatusOK, nil
 }
 
-// HandleAdminAgentPush serves `POST /api/admin/agents/{slug}/push`.
-// Enforces TOCTOU-safe PlanHash equality, mode == "two-way", zero open
-// conflicts, and clean secret.FirstLine checks on every pushed file.
-func (s *State) HandleAdminAgentPush(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireCLI(w, r); !ok {
-		return
-	}
+// ExecuteAgentPush verifies PlanHash, two-way mode, zero open conflicts, and
+// independent secret.FirstLine checks under per-slug lock, then pushes directly
+// to remote endpoints or enqueues a bounded 15-minute paired-machine push.
+func (s *State) ExecuteAgentPush(ctx context.Context, slug kernel.Slug, reqHash string) (AgentPushExecuteResult, int, error) {
 	if s.Writer == nil || s.AgentStates == nil {
-		writeJSONError(w, http.StatusNotFound, "Not in the mixtape.")
-		return
+		return AgentPushExecuteResult{}, http.StatusNotFound, errors.New("not in the mixtape")
 	}
-	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "Invalid workspace slug.")
-		return
-	}
-	var req AgentPushExecuteRequest
-	if decErr := decodeBoundedJSON(r, DefaultMaxSmallJSONBody, &req); decErr != nil {
-		writeJSONError(w, http.StatusBadRequest, "Invalid push execute request JSON.")
-		return
-	}
-	reqHash := strings.TrimSpace(req.PlanHash)
+	reqHash = strings.TrimSpace(reqHash)
 	if reqHash == "" {
-		writeJSONError(w, http.StatusBadRequest, "plan_hash from push/preview is required.")
-		return
+		return AgentPushExecuteResult{}, http.StatusBadRequest, errors.New("plan_hash from push/preview is required")
 	}
 
 	unlock := s.lockAgentWorkspace(slug)
 	defer unlock()
 
-	computed, statusCode, cErr := s.computeAgentPushPlanLocked(r.Context(), slug)
+	computed, statusCode, cErr := s.computeAgentPushPlanLocked(ctx, slug)
 	if cErr != nil {
-		writeJSONError(w, statusCode, cErr.Error())
-		return
+		return AgentPushExecuteResult{}, statusCode, cErr
+	}
+	if computed.view.Config.Provider == coreagents.ProviderOpenBot && strings.TrimSpace(computed.view.Config.Endpoint) == "" {
+		return AgentPushExecuteResult{}, http.StatusBadRequest, errors.New("local OpenBot workspaces are backup-only because Mixtape never modifies openbot.db")
 	}
 	if computed.view.Config.Mode != coreagents.SyncModeTwoWay {
-		writeJSONError(w, http.StatusConflict, "Workspace must be in two-way sync mode before pushing.")
-		return
+		return AgentPushExecuteResult{}, http.StatusConflict, errors.New("workspace must be in two-way sync mode before pushing")
 	}
 	if computed.confirm.HasConflicts || len(computed.base.Conflicts) > 0 {
-		writeJSONError(w, http.StatusConflict, "Resolve all open sync conflicts before pushing.")
-		return
+		return AgentPushExecuteResult{}, http.StatusConflict, errors.New("resolve all open sync conflicts before pushing")
 	}
 	if len(computed.confirm.SecretBlocks) > 0 {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Push refused because secret-shaped content was detected in: %s", strings.Join(computed.confirm.SecretBlocks, ", ")))
-		return
+		return AgentPushExecuteResult{}, http.StatusBadRequest, fmt.Errorf("push refused because secret-shaped content was detected in: %s", strings.Join(computed.confirm.SecretBlocks, ", "))
 	}
 	if subtle.ConstantTimeCompare([]byte(reqHash), []byte(computed.confirm.PlanHash)) != 1 {
-		writeJSONError(w, http.StatusConflict, "Push plan_hash does not match current workspace state; run push/preview again.")
-		return
+		return AgentPushExecuteResult{}, http.StatusConflict, errors.New("push plan_hash does not match current workspace state; run push/preview again")
 	}
 
 	// Independent secret.FirstLine check across every outgoing file before transmitting or enqueueing.
 	for _, f := range computed.pushFiles {
 		if line, hasSecret := secret.FirstLine(f.Content); hasSecret {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Push refused: %s line %d looks like a secret.", f.RelPath, line))
-			return
+			return AgentPushExecuteResult{}, http.StatusBadRequest, fmt.Errorf("push refused: %s line %d looks like a secret", f.RelPath, line)
 		}
 	}
 
 	if len(computed.pushFiles) == 0 {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":        true,
-			"slug":      string(slug),
-			"transport": computed.transport,
-			"pushed":    0,
-			"plan_hash": computed.confirm.PlanHash,
-			"message":   "Nothing changed to push.",
-		})
-		return
+		return AgentPushExecuteResult{
+			OK:        true,
+			Slug:      string(slug),
+			Transport: computed.transport,
+			Pushed:    0,
+			PlanHash:  computed.confirm.PlanHash,
+			Message:   "Nothing changed to push.",
+		}, http.StatusOK, nil
 	}
 
 	now := int64(nowUnix()) //nolint:gosec // current Unix timestamp fits int64
@@ -678,13 +690,12 @@ func (s *State) HandleAdminAgentPush(w http.ResponseWriter, r *http.Request) {
 		if computed.view.Config.SecretKey != "" {
 			loaded, loadErr := s.loadAgentKeystoreSecret(computed.view.Config.SecretKey)
 			if loadErr != nil {
-				writeJSONError(w, http.StatusBadRequest, loadErr.Error())
-				return
+				return AgentPushExecuteResult{}, http.StatusBadRequest, loadErr
 			}
 			auth = loaded
 			defer auth.Clear()
 		}
-		pushErr := agents.NewRemoteProvider(computed.view.Config.Provider).Push(r.Context(), computed.view.Config, auth, computed.pushFiles)
+		pushErr := agents.NewRemoteProvider(computed.view.Config.Provider).Push(ctx, computed.view.Config, auth, computed.pushFiles)
 		if pushErr != nil {
 			status := http.StatusBadGateway
 			switch {
@@ -695,8 +706,7 @@ func (s *State) HandleAdminAgentPush(w http.ResponseWriter, r *http.Request) {
 			case errors.Is(pushErr, agents.ErrRemoteBlockedIP), errors.Is(pushErr, agents.ErrRemoteRedirectRefused):
 				status = http.StatusBadRequest
 			}
-			writeJSONError(w, status, sanitizeRemoteErrMessage(pushErr))
-			return
+			return AgentPushExecuteResult{}, status, errors.New(sanitizeRemoteErrMessage(pushErr))
 		}
 
 		nextState := computed.base
@@ -715,33 +725,29 @@ func (s *State) HandleAdminAgentPush(w http.ResponseWriter, r *http.Request) {
 		nextState.LastSyncAt = now
 		nextState.LastError = ""
 		if saveErr := s.AgentStates.Save(nextState); saveErr != nil {
-			writeJSONError(w, http.StatusInternalServerError, "Remote push succeeded, but failed to update sync state.")
-			return
+			return AgentPushExecuteResult{}, http.StatusInternalServerError, errors.New("remote push succeeded, but failed to update sync state")
 		}
 		s.UIEvents.Bump()
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":        true,
-			"slug":      string(slug),
-			"transport": "remote",
-			"pushed":    len(computed.pushFiles),
-			"plan_hash": computed.confirm.PlanHash,
-			"message":   fmt.Sprintf("Pushed %d file(s) to %s.", len(computed.pushFiles), slug),
-		})
-		return
+		return AgentPushExecuteResult{
+			OK:        true,
+			Slug:      string(slug),
+			Transport: "remote",
+			Pushed:    len(computed.pushFiles),
+			PlanHash:  computed.confirm.PlanHash,
+			Message:   fmt.Sprintf("Pushed %d file(s) to %s.", len(computed.pushFiles), slug),
+		}, http.StatusOK, nil
 	}
 
-	// Local-collector agent (grokbot, muse, or local openbot): persist bounded
-	// secret-free owner-confirmed push payload under <stateDir>/agents/push-queue/
+	// Local-collector agent (grokbot, muse): persist bounded secret-free
+	// owner-confirmed push payload under <stateDir>/agents/push-queue/
 	// with mode 0600 and 15-minute TTL for the paired machine daemon.
 	machine := strings.TrimSpace(computed.view.Config.Machine)
 	if machine == "" {
-		writeJSONError(w, http.StatusBadRequest, "Workspace has no remote endpoint or assigned machine.")
-		return
+		return AgentPushExecuteResult{}, http.StatusBadRequest, errors.New("workspace has no remote endpoint or assigned machine")
 	}
 	pushID, err := randomHex(16)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to generate push ID.")
-		return
+		return AgentPushExecuteResult{}, http.StatusInternalServerError, errors.New("failed to generate push ID")
 	}
 	queued := QueuedAgentPush{
 		ID:         pushID,
@@ -755,22 +761,64 @@ func (s *State) HandleAdminAgentPush(w http.ResponseWriter, r *http.Request) {
 		Files:      computed.pushFiles,
 	}
 	if qErr := s.saveQueuedAgentPush(queued, now); qErr != nil {
-		writeJSONError(w, http.StatusConflict, qErr.Error())
-		return
+		return AgentPushExecuteResult{}, http.StatusConflict, qErr
 	}
 	s.UIEvents.Bump()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"slug":       string(slug),
-		"transport":  "push-queue",
-		"queued":     true,
-		"push_id":    queued.ID,
-		"machine":    queued.Machine,
-		"expires_at": queued.ExpiresAt,
-		"pushed":     len(queued.Files),
-		"plan_hash":  queued.PlanHash,
-		"message":    fmt.Sprintf("Queued %d file(s) to push to %s on %s (expires in 15 min).", len(queued.Files), slug, queued.Machine),
-	})
+	return AgentPushExecuteResult{
+		OK:        true,
+		Slug:      string(slug),
+		Transport: "push-queue",
+		Queued:    true,
+		PushID:    queued.ID,
+		Machine:   queued.Machine,
+		ExpiresAt: queued.ExpiresAt,
+		Pushed:    len(queued.Files),
+		PlanHash:  queued.PlanHash,
+		Message:   fmt.Sprintf("Queued %d file(s) to push to %s on %s (expires in 15 min).", len(queued.Files), slug, queued.Machine),
+	}, http.StatusOK, nil
+}
+
+// HandleAdminAgentPushPreview serves `POST /api/admin/agents/{slug}/push/preview`.
+func (s *State) HandleAdminAgentPushPreview(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireCLI(w, r); !ok {
+		return
+	}
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+	res, statusCode, pErr := s.PreviewAgentPush(r.Context(), slug)
+	if pErr != nil {
+		writeJSONError(w, statusCode, pErr.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// HandleAdminAgentPush serves `POST /api/admin/agents/{slug}/push`.
+// Enforces TOCTOU-safe PlanHash equality, mode == "two-way", zero open
+// conflicts, and clean secret.FirstLine checks on every pushed file.
+func (s *State) HandleAdminAgentPush(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireCLI(w, r); !ok {
+		return
+	}
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+	var req AgentPushExecuteRequest
+	if decErr := decodeBoundedJSON(r, DefaultMaxSmallJSONBody, &req); decErr != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid push execute request JSON.")
+		return
+	}
+	res, statusCode, eErr := s.ExecuteAgentPush(r.Context(), slug, req.PlanHash)
+	if eErr != nil {
+		writeJSONError(w, statusCode, eErr.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // ---------------------------------------------------------------- Paired Machine Push Queue APIs

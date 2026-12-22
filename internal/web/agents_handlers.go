@@ -110,12 +110,18 @@ func (s *Server) buildAgentsListView(
 		case "error", "conflict":
 			attentionCount++
 		}
+		conflictCount := 0
+		if stPtr != nil {
+			conflictCount = len(stPtr.Conflicts)
+		}
 		rows = append(rows, webviews.AgentRow{
 			Slug:          string(ws.Config.Slug),
 			DisplayName:   ws.Config.EffectiveDisplayName(),
 			Provider:      ws.Config.Provider.DisplayName(),
 			ProviderID:    ws.Config.Provider.ID(),
-			ModeLabel:     "Backup (read-only)",
+			ModeLabel:     webviews.AgentModeLabel(ws.Config.Mode),
+			IsTwoWay:      ws.Config.Mode == coreagents.SyncModeTwoWay,
+			ConflictCount: conflictCount,
 			Route:         webviews.AgentRouteSummary(ws.Config),
 			Machine:       ws.Config.Machine,
 			Paused:        ws.Config.Paused,
@@ -856,6 +862,16 @@ func (s *Server) handleAgentsSignInImport(w http.ResponseWriter, r *http.Request
 // ---------------------------------------------------------------- Flow 2: Tabbed Agent Detail Inspector
 
 func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
+	s.renderAgentDetailWithPreview(w, r, http.StatusOK, nil, "")
+}
+
+func (s *Server) renderAgentDetailWithPreview(
+	w http.ResponseWriter,
+	r *http.Request,
+	status int,
+	pushPreview *webviews.AgentPushPreviewView,
+	flashOverride string,
+) {
 	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
 	if err != nil {
 		s.handleNotFound(w, r)
@@ -965,10 +981,12 @@ func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
 		badge = webviews.AgentSyncBadge{State: "paused", LED: "locked", Label: "Paused", Detail: "Source paused"}
 	}
 	conflictCount := 0
+	var conflictRows []webviews.AgentConflictRow
 	undoSHA := ""
 	undoShortSHA := ""
 	if stPtr != nil {
 		conflictCount = len(stPtr.Conflicts)
+		conflictRows = webviews.BuildAgentConflictRows(stPtr.Conflicts)
 		undoSHA = strings.TrimSpace(stPtr.LastMigrationUndoSHA)
 		if len(undoSHA) > 10 {
 			undoShortSHA = undoSHA[:10]
@@ -983,7 +1001,9 @@ func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
 	page.Totals = webviews.Plural(len(allFiles), "file", "files")
 
 	var migrationBanner, migrationTargetHref, migrationTargetName string
-	if rawMigrated := strings.TrimSpace(q.Get("migrated")); rawMigrated != "" {
+	if flashOverride != "" {
+		page.Flash = flashOverride
+	} else if rawMigrated := strings.TrimSpace(q.Get("migrated")); rawMigrated != "" {
 		if tk, tkErr := coreagents.ParseMigrationTargetKind(rawMigrated); tkErr == nil {
 			migrationBanner = fmt.Sprintf("Migrated %s to %s with an automatic git restore point.", ws.Config.EffectiveDisplayName(), tk.DisplayName())
 			if rawTarget := strings.TrimSpace(q.Get("target_slug")); rawTarget != "" {
@@ -993,6 +1013,24 @@ func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
 						migrationTargetName = tws.Config.EffectiveDisplayName()
 					}
 				}
+			}
+		}
+	} else if rawModeUpdated := strings.TrimSpace(q.Get("mode_updated")); rawModeUpdated != "" {
+		if rawModeUpdated == coreagents.SyncModeTwoWay.ID() {
+			page.Flash = "Two-way sync enabled. Review a push preview whenever you are ready to send edits."
+		} else if rawModeUpdated == coreagents.SyncModeBackup.ID() {
+			page.Flash = "Switched back to backup (read-only) mode."
+		}
+	} else if q.Get("conflict_resolved") == "1" {
+		page.Flash = "Conflict resolved."
+	} else if rawPushed := strings.TrimSpace(q.Get("pushed")); rawPushed != "" {
+		if n, pErr := strconv.Atoi(rawPushed); pErr == nil && n >= 0 {
+			if q.Get("transport") == "push-queue" {
+				page.Flash = fmt.Sprintf("Queued %s for the paired machine (expires in 15 min).", webviews.Plural(n, "file", "files"))
+			} else if n == 0 {
+				page.Flash = "Nothing changed to push."
+			} else {
+				page.Flash = fmt.Sprintf("Pushed %s to %s.", webviews.Plural(n, "file", "files"), ws.Config.EffectiveDisplayName())
 			}
 		}
 	} else if q.Get("undone") == "1" {
@@ -1014,70 +1052,381 @@ func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	migTargets, defaultDest := webviews.AgentMigrationTargets(ws.Config.Provider)
+	isTwoWay := ws.Config.Mode == coreagents.SyncModeTwoWay
+	canTwoWay := webviews.AgentCanTwoWay(ws.Config)
 
-	s.renderPage(w, "agent_detail.html", webviews.AgentDetailPage{
+	s.renderPageStatus(w, status, "agent_detail.html", webviews.AgentDetailPage{
 		Page: page,
 		V: webviews.AgentDetailView{
-			Slug:                string(slug),
-			DisplayName:         ws.Config.EffectiveDisplayName(),
-			Provider:            ws.Config.Provider.DisplayName(),
-			ProviderID:          ws.Config.Provider.ID(),
-			ModeLabel:           "Synced backup (read-only)",
-			Paused:              ws.Config.Paused,
-			MigratedTo:          ws.Config.MigratedTo,
-			Machine:             ws.Config.Machine,
-			Endpoint:            ws.Config.Endpoint,
-			SecretKey:           ws.Config.SecretKey,
-			ExternalID:          ws.Config.ExternalID,
-			Model:               ws.Config.Model,
-			ProviderName:        ws.Config.ProviderName,
-			AllowTailnet:        ws.Config.AllowTailnet,
-			PollIntervalSecs:    ws.Config.EffectivePollIntervalSecs(),
-			Sync:                badge,
-			LastSyncText:        lastTxt,
-			ErrorText:           errTxt,
-			ConflictCount:       conflictCount,
-			ActiveTab:           activeTab,
-			Tabs:                webviews.AgentDetailTabs(string(slug), activeTab, notesCount, skillsCount, routinesCount, mcpCount, len(allFiles)),
-			InventoryText:       inventoryText,
-			SublineText:         strings.Join(sublineParts, " · "),
-			IdentityDocs:        identityDocs,
-			MemoryItems:         memoryItems,
-			SkillItems:          skillItems,
-			SkillsDoc:           skillsDoc,
-			RoutineItems:        routineItems,
-			MCPDoc:              mcpDoc,
-			Files:               fileRows,
-			Selected:            preview,
-			FileCount:           len(allFiles),
-			MemoryCount:         notesCount,
-			SkillCount:          skillsCount,
-			ChannelCount:        len(ws.Channels),
-			RoutineCount:        routinesCount,
-			MCPCount:            mcpCount,
-			FlagCount:           len(ws.Flags),
-			CLISyncSnippet:      webviews.AgentCLISyncSnippet(string(slug), ws.Config.Provider),
-			RemoveAction:        "/agents/" + string(slug) + "/remove",
-			InstructionsHref:    "/instructions?scope=" + url.QueryEscape("agent:"+string(slug)),
-			MemoryHref:          "/memory?scope=" + url.QueryEscape("agent:"+string(slug)),
-			RoutinesHref:        "/routines?scope=" + url.QueryEscape("agent:"+string(slug)),
-			MigrateHref:         "/agents/" + string(slug) + "?migrate=1#migrate-agent",
-			BundleHref:          "/agents/" + string(slug) + "/bundle.zip",
-			MigrateAction:       "/agents/" + string(slug) + "/migrate",
-			MigratePreviewHref:  "/agents/" + string(slug) + "/migrate/preview",
-			MigrateUndoAction:   "/agents/" + string(slug) + "/migrate/undo",
-			OpenMigrate:         q.Get("migrate") == "1",
-			DefaultMigrateDest:  defaultDest,
-			MigrationTargets:    migTargets,
-			UndoSHA:             undoSHA,
-			UndoShortSHA:        undoShortSHA,
-			MigrationBanner:     migrationBanner,
-			MigrationTargetHref: migrationTargetHref,
-			MigrationTargetName: migrationTargetName,
-			Icon:                webviews.IconPersistentAgent,
-			RoutineIcon:         webviews.IconRoutines,
+			Slug:                  string(slug),
+			DisplayName:           ws.Config.EffectiveDisplayName(),
+			Provider:              ws.Config.Provider.DisplayName(),
+			ProviderID:            ws.Config.Provider.ID(),
+			Mode:                  ws.Config.Mode.ID(),
+			ModeLabel:             webviews.AgentModeLabel(ws.Config.Mode),
+			IsTwoWay:              isTwoWay,
+			CanTwoWay:             canTwoWay,
+			CanPushNow:            isTwoWay && canTwoWay && conflictCount == 0,
+			NeedsLocalAllowPush:   webviews.AgentNeedsLocalAllowPush(ws.Config),
+			AllowPushSnippet:      webviews.AgentAllowPushCLISnippet(string(slug), ws.Config.Provider),
+			Paused:                ws.Config.Paused,
+			MigratedTo:            ws.Config.MigratedTo,
+			Machine:               ws.Config.Machine,
+			Endpoint:              ws.Config.Endpoint,
+			SecretKey:             ws.Config.SecretKey,
+			ExternalID:            ws.Config.ExternalID,
+			Model:                 ws.Config.Model,
+			ProviderName:          ws.Config.ProviderName,
+			AllowTailnet:          ws.Config.AllowTailnet,
+			PollIntervalSecs:      ws.Config.EffectivePollIntervalSecs(),
+			Sync:                  badge,
+			LastSyncText:          lastTxt,
+			ErrorText:             errTxt,
+			ConflictCount:         conflictCount,
+			Conflicts:             conflictRows,
+			PushPreview:           pushPreview,
+			ActiveTab:             activeTab,
+			Tabs:                  webviews.AgentDetailTabs(string(slug), activeTab, notesCount, skillsCount, routinesCount, mcpCount, len(allFiles)),
+			InventoryText:         inventoryText,
+			SublineText:           strings.Join(sublineParts, " · "),
+			IdentityDocs:          identityDocs,
+			MemoryItems:           memoryItems,
+			SkillItems:            skillItems,
+			SkillsDoc:             skillsDoc,
+			RoutineItems:          routineItems,
+			MCPDoc:                mcpDoc,
+			Files:                 fileRows,
+			Selected:              preview,
+			FileCount:             len(allFiles),
+			MemoryCount:           notesCount,
+			SkillCount:            skillsCount,
+			ChannelCount:          len(ws.Channels),
+			RoutineCount:          routinesCount,
+			MCPCount:              mcpCount,
+			FlagCount:             len(ws.Flags),
+			CLISyncSnippet:        webviews.AgentCLISyncSnippet(string(slug), ws.Config.Provider),
+			RemoveAction:          "/agents/" + string(slug) + "/remove",
+			ModeAction:            "/agents/" + string(slug) + "/mode",
+			ConflictResolveAction: "/agents/" + string(slug) + "/conflicts/resolve",
+			PushPreviewAction:     "/agents/" + string(slug) + "/push/preview",
+			PushAction:            "/agents/" + string(slug) + "/push",
+			InstructionsHref:      "/instructions?scope=" + url.QueryEscape("agent:"+string(slug)),
+			MemoryHref:            "/memory?scope=" + url.QueryEscape("agent:"+string(slug)),
+			RoutinesHref:          "/routines?scope=" + url.QueryEscape("agent:"+string(slug)),
+			MigrateHref:           "/agents/" + string(slug) + "?migrate=1#migrate-agent",
+			BundleHref:            "/agents/" + string(slug) + "/bundle.zip",
+			MigrateAction:         "/agents/" + string(slug) + "/migrate",
+			MigratePreviewHref:    "/agents/" + string(slug) + "/migrate/preview",
+			MigrateUndoAction:     "/agents/" + string(slug) + "/migrate/undo",
+			OpenMigrate:           q.Get("migrate") == "1",
+			DefaultMigrateDest:    defaultDest,
+			MigrationTargets:      migTargets,
+			UndoSHA:               undoSHA,
+			UndoShortSHA:          undoShortSHA,
+			MigrationBanner:       migrationBanner,
+			MigrationTargetHref:   migrationTargetHref,
+			MigrationTargetName:   migrationTargetName,
+			Icon:                  webviews.IconPersistentAgent,
+			RoutineIcon:           webviews.IconRoutines,
 		},
 	})
+}
+
+// ---------------------------------------------------------------- Flow 4: Two-Way Sync Mode, Conflict Resolution & PlanHash-Bound Push
+
+func (s *Server) handleAgentMode(w http.ResponseWriter, r *http.Request) {
+	var (
+		modeRaw      string
+		confirm      bool
+		passkeyGrant string
+		csrf         string
+		sessKey      string
+		isJSON       bool
+	)
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "application/json") {
+		isJSON = true
+		var authOK bool
+		sessKey, authOK = s.requireOwnerHeader(w, r)
+		if !authOK {
+			return
+		}
+		var req hubapi.AgentModeRequest
+		if decErr := decodeBoundedJSON(r, maxSmallJSONBytes, &req); decErr != nil {
+			writeJSONError(w, http.StatusBadRequest, "Invalid sync mode request JSON.")
+			return
+		}
+		modeRaw = strings.TrimSpace(req.Mode)
+		confirm = req.Confirm
+		passkeyGrant = strings.TrimSpace(req.PasskeyGrant)
+		csrf = csrfHeader(r.Header)
+	} else {
+		formVals, sk, authOK := s.requireOwnerForm(w, r)
+		if !authOK {
+			return
+		}
+		sessKey = sk
+		modeRaw = strings.TrimSpace(formVals.Get("mode"))
+		confirm = isTruthyFormVal(formVals.Get("confirm"))
+		passkeyGrant = strings.TrimSpace(formVals.Get("passkey_grant"))
+		if passkeyGrant == "" {
+			passkeyGrant = strings.TrimSpace(formVals.Get("grant"))
+		}
+		csrf = formVals.Get("csrf")
+		if csrf == "" {
+			csrf = csrfHeader(r.Header)
+		}
+	}
+
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+
+	targetMode, mErr := coreagents.ParseSyncMode(modeRaw)
+	if mErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Choose backup or two-way sync mode.")
+		return
+	}
+
+	passkeyVerified := false
+	if s.state != nil && s.state.Writer != nil && s.state.Writer.Auth != nil {
+		if passkeyGrant != "" {
+			passkeyVerified = s.state.Writer.Auth.UseGrant(passkeyGrant, sessKey, hubapi.ConfirmAgentTwoWay(slug))
+		}
+		if !passkeyVerified {
+			passkeyVerified = s.state.Writer.Auth.IsVerified(sessKey)
+		}
+	}
+
+	_, nextCfg, statusCode, modeErr := s.state.SetAgentSyncMode(
+		r.Context(),
+		hubapi.OwnerActor(r.Header, csrf),
+		slug,
+		targetMode,
+		hubapi.AgentModeUpdateOptions{
+			Confirm:         confirm,
+			PasskeyVerified: passkeyVerified,
+		},
+	)
+	if modeErr != nil {
+		if errors.Is(modeErr, hubapi.ErrAgentModeNeedsPasskey) {
+			if isJSON || wantsJSON(r.Header) {
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"error":         modeErr.Error(),
+					"needs_passkey": true,
+				})
+				return
+			}
+			s.writeForbiddenOrJSON(w, r, http.StatusForbidden, modeErr.Error())
+			return
+		}
+		var ce *hubapi.ChangeError
+		if errors.As(modeErr, &ce) {
+			hubapi.WriteChangeError(w, r, ce)
+			return
+		}
+		s.writeForbiddenOrJSON(w, r, statusCode, modeErr.Error())
+		return
+	}
+
+	next := "/agents/" + string(slug) + "?mode_updated=" + url.QueryEscape(nextCfg.Mode.ID())
+	if isJSON || wantsJSON(r.Header) {
+		if s.state.Writer != nil {
+			hubapi.NudgeSync(s.state)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"slug":     string(slug),
+			"mode":     nextCfg.Mode.ID(),
+			"redirect": next,
+		})
+		return
+	}
+	s.finishSave(w, r, next)
+}
+
+func (s *Server) handleAgentConflictResolve(w http.ResponseWriter, r *http.Request) {
+	var (
+		relPath   string
+		choiceRaw string
+		isJSON    bool
+	)
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "application/json") {
+		isJSON = true
+		if _, authOK := s.requireOwnerHeader(w, r); !authOK {
+			return
+		}
+		var req hubapi.AgentResolveConflictRequest
+		if decErr := decodeBoundedJSON(r, maxSmallJSONBytes, &req); decErr != nil {
+			writeJSONError(w, http.StatusBadRequest, "Invalid conflict resolution JSON.")
+			return
+		}
+		relPath = strings.TrimSpace(req.RelPath)
+		choiceRaw = strings.TrimSpace(req.Choice)
+	} else {
+		formVals, _, authOK := s.requireOwnerForm(w, r)
+		if !authOK {
+			return
+		}
+		relPath = strings.TrimSpace(formVals.Get("rel_path"))
+		choiceRaw = strings.TrimSpace(formVals.Get("choice"))
+	}
+
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+
+	choice, cErr := coreagents.ParseConflictChoice(choiceRaw)
+	if cErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Choose keep-local or keep-remote.")
+		return
+	}
+
+	nextState, statusCode, rErr := s.state.ResolveAgentConflict(slug, relPath, choice)
+	if rErr != nil {
+		s.writeForbiddenOrJSON(w, r, statusCode, rErr.Error())
+		return
+	}
+
+	next := "/agents/" + string(slug) + "?conflict_resolved=1"
+	if isJSON || wantsJSON(r.Header) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                  true,
+			"slug":                string(slug),
+			"rel_path":            relPath,
+			"choice":              choice.String(),
+			"remaining_conflicts": len(nextState.Conflicts),
+			"redirect":            next,
+		})
+		return
+	}
+	s.finishSave(w, r, next)
+}
+
+func (s *Server) handleAgentPushPreview(w http.ResponseWriter, r *http.Request) {
+	isJSON := false
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "application/json") || (ct == "" && wantsJSON(r.Header)) {
+		isJSON = true
+		if _, authOK := s.requireOwnerHeader(w, r); !authOK {
+			return
+		}
+	} else {
+		if _, _, authOK := s.requireOwnerForm(w, r); !authOK {
+			return
+		}
+	}
+
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+
+	res, statusCode, pErr := s.state.PreviewAgentPush(r.Context(), slug)
+	if pErr != nil {
+		s.writeForbiddenOrJSON(w, r, statusCode, pErr.Error())
+		return
+	}
+
+	if isJSON || wantsJSON(r.Header) {
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+
+	items := make([]webviews.AgentPushPreviewItemView, 0, len(res.Items))
+	for _, it := range res.Items {
+		shortSHA := it.SHA256
+		if len(shortSHA) > 12 {
+			shortSHA = shortSHA[:12]
+		}
+		items = append(items, webviews.AgentPushPreviewItemView{
+			RelPath:   it.RelPath,
+			KindLabel: string(it.FileKind),
+			SizeLabel: humanDecimalBytes(uint64(max(it.Bytes, 0))), // #nosec G115 -- clamped >= 0
+			SHA256:    it.SHA256,
+			ShortSHA:  shortSHA,
+			Risk:      webviews.RiskOf(it.Flags),
+		})
+	}
+	shortPlan := res.PlanHash
+	if len(shortPlan) > 16 {
+		shortPlan = shortPlan[:16]
+	}
+	previewView := &webviews.AgentPushPreviewView{
+		PlanHash:      res.PlanHash,
+		PlanShortHash: shortPlan,
+		Transport:     res.Transport,
+		CanExecute:    res.CanExecute,
+		Reason:        res.Reason,
+		Items:         items,
+		SecretBlocks:  res.SecretBlocks,
+		HasConflicts:  res.HasConflicts,
+		Warnings:      res.Warnings,
+	}
+	s.renderAgentDetailWithPreview(w, r, http.StatusOK, previewView, "")
+}
+
+func (s *Server) handleAgentPushExecute(w http.ResponseWriter, r *http.Request) {
+	var (
+		planHash string
+		isJSON   bool
+	)
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "application/json") {
+		isJSON = true
+		if _, authOK := s.requireOwnerHeader(w, r); !authOK {
+			return
+		}
+		var req hubapi.AgentPushExecuteRequest
+		if decErr := decodeBoundedJSON(r, maxSmallJSONBytes, &req); decErr != nil {
+			writeJSONError(w, http.StatusBadRequest, "Invalid push request JSON.")
+			return
+		}
+		planHash = strings.TrimSpace(req.PlanHash)
+	} else {
+		formVals, _, authOK := s.requireOwnerForm(w, r)
+		if !authOK {
+			return
+		}
+		planHash = strings.TrimSpace(formVals.Get("plan_hash"))
+	}
+
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+
+	res, statusCode, eErr := s.state.ExecuteAgentPush(r.Context(), slug, planHash)
+	if eErr != nil {
+		s.writeForbiddenOrJSON(w, r, statusCode, eErr.Error())
+		return
+	}
+
+	next := fmt.Sprintf("/agents/%s?pushed=%d&transport=%s", slug, res.Pushed, url.QueryEscape(res.Transport))
+	if isJSON || wantsJSON(r.Header) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         res.OK,
+			"slug":       res.Slug,
+			"transport":  res.Transport,
+			"queued":     res.Queued,
+			"push_id":    res.PushID,
+			"machine":    res.Machine,
+			"expires_at": res.ExpiresAt,
+			"pushed":     res.Pushed,
+			"plan_hash":  res.PlanHash,
+			"message":    res.Message,
+			"redirect":   next,
+		})
+		return
+	}
+	s.finishSave(w, r, next)
 }
 
 // ---------------------------------------------------------------- Flow 3: Cross-Platform Migration Preview, Execute, Undo & Bundle Export

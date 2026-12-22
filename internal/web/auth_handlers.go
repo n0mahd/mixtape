@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/core/kernel"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/signer"
@@ -20,15 +21,16 @@ import (
 )
 
 const (
-	confirmCookiesOn        = "cookies_on"
-	confirmCookiesBlocklist = "cookies_blocklist"
-	confirmCookiesRevokeAll = "cookies_revoke_all"
-	confirmDream            = "dream_config"
-	confirmSetKey           = "set_key"
-	confirmBringInKey       = "bring_in_key"
-	confirmDropKeyPrefix    = "drop_key:"
-	confirmApprovePrefix    = "approve_proposal:"
-	confirmRevokeGWPrefix   = "revoke_gateway:"
+	confirmCookiesOn         = "cookies_on"
+	confirmCookiesBlocklist  = "cookies_blocklist"
+	confirmCookiesRevokeAll  = "cookies_revoke_all"
+	confirmDream             = "dream_config"
+	confirmSetKey            = "set_key"
+	confirmBringInKey        = "bring_in_key"
+	confirmDropKeyPrefix     = "drop_key:"
+	confirmApprovePrefix     = "approve_proposal:"
+	confirmRevokeGWPrefix    = "revoke_gateway:"
+	confirmAgentTwoWayPrefix = "agent_two_way:"
 )
 
 func (s *Server) storeRegFlow(flowID string, reg *signer.PasskeyRegistration) {
@@ -565,6 +567,18 @@ func (s *Server) knownConfirmAction(action string) bool {
 				return true
 			}
 		}
+	}
+	if rawSlug, ok := strings.CutPrefix(action, confirmAgentTwoWayPrefix); ok {
+		slug, err := kernel.NewSlug(rawSlug)
+		if err != nil {
+			return false
+		}
+		snap, snapErr := s.state.Snapshot()
+		if snapErr != nil || snap == nil {
+			return false
+		}
+		_, found := webviews.FindWorkspaceBySlug(snap.Catalog.Workspaces, slug)
+		return found
 	}
 	return false
 }

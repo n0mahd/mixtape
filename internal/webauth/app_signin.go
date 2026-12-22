@@ -367,6 +367,9 @@ func DescribeAction(action string, keyName func(id string) (string, bool)) strin
 		if strings.HasPrefix(action, "revoke_gateway:") {
 			return "Revoke a machine's MCP gateway token."
 		}
+		if slug, ok := strings.CutPrefix(action, "agent_two_way:"); ok && slug != "" {
+			return fmt.Sprintf("Enable two-way sync for agent workspace %q.", slug)
+		}
 		return "Confirm this sensitive action in Mixtape."
 	}
 }

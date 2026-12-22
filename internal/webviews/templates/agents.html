@@ -411,8 +411,9 @@
               <span class="row-title-line">
                 <span class="row-name">{{.DisplayName}}</span>
                 <span class="badge agent-prov-{{.ProviderID}}">{{.Provider}}</span>
-                <span class="badge badge-muted">{{.ModeLabel}}</span>
+                <span class="badge{{if .IsTwoWay}} agent-mode-twoway{{else}} badge-muted{{end}}">{{.ModeLabel}}</span>
                 <span class="badge agent-sync-badge agent-sync-{{.Sync.State}}"><span class="led {{.Sync.LED}}" aria-hidden="true"></span>{{.Sync.Label}}</span>
+                {{if gt .ConflictCount 0}}<span class="badge badge-warn">{{.ConflictCount}} {{if eq .ConflictCount 1}}conflict{{else}}conflicts{{end}}</span>{{end}}
                 {{if .JustImported}}<span class="badge agent-badge-ok">New</span>{{end}}
               </span>
               <span class="row-desc">

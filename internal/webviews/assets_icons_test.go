@@ -375,6 +375,7 @@ func TestMixtapeJSLiveReloadGuardsAgentsModals(t *testing.T) {
 	for _, want := range []string{
 		"[data-signin-modal]:not([hidden])",
 		"[data-migrate-modal]:not([hidden])",
+		"[data-push-modal]:not([hidden])",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("mixtape.js isBlocked() missing live-reload modal guard %q", want)

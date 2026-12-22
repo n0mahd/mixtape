@@ -1,4 +1,4 @@
-// Mixtape Agents Phase 2 UI (Flows 1A, 1B, 3).
+// Mixtape Agents Phase 2 UI (Flows 1A, 1B, 3, 4).
 // Served from /static/<ver>/agents.js — strict CSP, zero inline styles, zero innerHTML.
 (function () {
   "use strict";
@@ -1148,6 +1148,241 @@
   }
 
   // -------------------------------------------------------------------------
+  // Flow 4: PlanHash-Bound Push Preview & Confirm Modal
+  // -------------------------------------------------------------------------
+  var pushState = {
+    open: false,
+    step: "loading", // "loading" | "preview" | "pushing" | "done" | "error"
+    previewUrl: "",
+    execUrl: "",
+    slug: "",
+    name: "",
+    data: null,
+    result: null,
+    error: ""
+  };
+
+  function getPushModal() {
+    return document.querySelector("[data-push-modal]");
+  }
+
+  function openPushModal() {
+    var modal = getPushModal();
+    if (!modal) return false;
+    var previewUrl = modal.getAttribute("data-push-preview-url") || "";
+    var execUrl = modal.getAttribute("data-push-exec-url") || "";
+    if (!previewUrl || !execUrl) return false;
+    pushState = {
+      open: true,
+      step: "loading",
+      previewUrl: previewUrl,
+      execUrl: execUrl,
+      slug: modal.getAttribute("data-agent-slug") || "",
+      name: modal.getAttribute("data-agent-name") || "Agent",
+      data: null,
+      result: null,
+      error: ""
+    };
+    modal.hidden = false;
+    renderPushModal();
+
+    postJSON(previewUrl, {}).then(function (data) {
+      if (!pushState.open) return;
+      pushState.data = data;
+      pushState.step = "preview";
+      renderPushModal();
+    }).catch(function (err) {
+      if (!pushState.open) return;
+      pushState.error = err.message || "Could not load push preview.";
+      pushState.step = "error";
+      renderPushModal();
+    });
+    return true;
+  }
+
+  function closePushModal() {
+    var modal = getPushModal();
+    if (!modal) return;
+    pushState.open = false;
+    modal.hidden = true;
+  }
+
+  function renderPushModal() {
+    var modal = getPushModal();
+    if (!modal || !pushState.open) return;
+    var body = modal.querySelector("[data-push-body]");
+    var foot = modal.querySelector("[data-push-foot]");
+    if (!body || !foot) return;
+
+    clearChildren(body);
+    clearChildren(foot);
+
+    if (pushState.step === "loading") {
+      var box = el("div", "fetch-box");
+      var spin = el("div", "spinner");
+      spin.setAttribute("aria-hidden", "true");
+      box.appendChild(spin);
+      box.appendChild(el("div", "fetch-title", "Computing push preview for " + pushState.name + "…"));
+      box.appendChild(el("div", "muted", "Checking conflicts, scanning for secrets, and binding PlanHash"));
+      body.appendChild(box);
+
+      var cancelLoad = el("button", "button-plain", "Cancel");
+      cancelLoad.type = "button";
+      cancelLoad.addEventListener("click", closePushModal);
+      foot.appendChild(cancelLoad);
+      return;
+    }
+
+    if (pushState.step === "error") {
+      var errBox = el("div", "marginalia warn-note agent-form-error", pushState.error || "Push preview failed.");
+      errBox.setAttribute("role", "alert");
+      body.appendChild(errBox);
+
+      var closeErr = el("button", "button-plain", "Close");
+      closeErr.type = "button";
+      closeErr.addEventListener("click", closePushModal);
+      foot.appendChild(closeErr);
+      return;
+    }
+
+    if (pushState.step === "pushing") {
+      var pBox = el("div", "fetch-box");
+      var pSpin = el("div", "spinner");
+      pSpin.setAttribute("aria-hidden", "true");
+      pBox.appendChild(pSpin);
+      pBox.appendChild(el("div", "fetch-title", "Sending confirmed push to " + pushState.name + "…"));
+      pBox.appendChild(el("div", "mono muted", pushState.data && pushState.data.plan_hash ? ("PlanHash " + String(pushState.data.plan_hash).slice(0, 16)) : ""));
+      body.appendChild(pBox);
+      return;
+    }
+
+    if (pushState.step === "done" && pushState.result) {
+      var res = pushState.result;
+      var doneBanner = el("div", "agent-import-banner");
+      var doneMain = el("div", "agent-banner-main");
+      doneMain.appendChild(el("strong", "agent-banner-title", res.queued ? "Push queued for paired machine" : "Push completed"));
+      doneMain.appendChild(el("span", "agent-banner-sub", res.message || ("Pushed " + plural(res.pushed || 0, "file", "files") + ".")));
+      doneBanner.appendChild(doneMain);
+      body.appendChild(doneBanner);
+
+      var doneBtn = el("button", "button-ink", "Done");
+      doneBtn.type = "button";
+      doneBtn.addEventListener("click", function () {
+        closePushModal();
+        if (res.redirect) window.location.assign(res.redirect);
+        else window.location.reload();
+      });
+      var doneRight = el("div", "modal-foot-right");
+      doneRight.appendChild(doneBtn);
+      foot.appendChild(doneRight);
+      return;
+    }
+
+    var d = pushState.data || {};
+    if (pushState.error) {
+      var execErr = el("div", "marginalia warn-note agent-form-error", pushState.error);
+      execErr.setAttribute("role", "alert");
+      body.appendChild(execErr);
+    }
+
+    // Header summary: transport + PlanHash
+    var metaRow = el("div", "source-strip");
+    var leftMeta = el("div", "transfer-node");
+    leftMeta.appendChild(el("span", "transfer-kicker", "Target"));
+    leftMeta.appendChild(el("span", "transfer-name", pushState.name));
+    leftMeta.appendChild(el("span", "transfer-sub", d.transport === "remote" ? "Direct remote push (If-Match guarded)" : "Paired-machine push queue (dual consent + 15-min TTL)"));
+    metaRow.appendChild(leftMeta);
+    if (d.plan_hash) {
+      var hashBadge = el("span", "badge badge-muted mono agent-plan-hash", "PlanHash " + String(d.plan_hash).slice(0, 16));
+      hashBadge.setAttribute("data-push-plan-hash", String(d.plan_hash));
+      metaRow.appendChild(hashBadge);
+    }
+    body.appendChild(metaRow);
+
+    if (d.reason) {
+      var reasonBox = el("div", "marginalia warn-note", d.reason);
+      reasonBox.setAttribute("role", "alert");
+      body.appendChild(reasonBox);
+    }
+
+    var secretBlocks = Array.isArray(d.secret_blocks) ? d.secret_blocks : [];
+    if (secretBlocks.length > 0) {
+      var sb = el("div", "marginalia warn-note", "Push blocked: secret-shaped content detected in " + secretBlocks.join(", ") + ".");
+      sb.setAttribute("role", "alert");
+      body.appendChild(sb);
+    }
+
+    var items = Array.isArray(d.items) ? d.items : [];
+    var panel = el("div", "compat-panel");
+    var pHead = el("div", "compat-head");
+    pHead.appendChild(el("span", "compat-title", "Outgoing Markdown files"));
+    pHead.appendChild(el("span", "compat-summary", plural(items.length, "file", "files")));
+    panel.appendChild(pHead);
+
+    if (items.length === 0) {
+      panel.appendChild(el("div", "compat-empty", "Everything is already in sync — no local edits waiting to push."));
+    } else {
+      var list = el("ul", "agent-push-file-list");
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i];
+        var li = el("li", "agent-push-file-item");
+        var left = el("div", "agent-push-file-main");
+        left.appendChild(el("span", "mono", it.rel_path || ""));
+        if (Array.isArray(it.flags) && it.flags.length > 0) {
+          left.appendChild(el("span", "badge badge-warn", plural(it.flags.length, "flag", "flags")));
+        }
+        li.appendChild(left);
+        var shaShort = it.sha256 ? String(it.sha256).slice(0, 12) : "";
+        var bytesLabel = typeof it.bytes === "number" ? (String(it.bytes) + " B") : "";
+        li.appendChild(el("span", "muted mono", [bytesLabel, shaShort].filter(Boolean).join(" · ")));
+        list.appendChild(li);
+      }
+      panel.appendChild(list);
+    }
+    body.appendChild(panel);
+
+    var safety = el("div", "privacy-note");
+    safety.appendChild(svgIcon("shield", 14));
+    safety.appendChild(el("span", "", "Secret detector re-runs before write. Confirmation is pinned to this exact PlanHash."));
+    body.appendChild(safety);
+
+    var cancelBtn = el("button", "button-plain", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", closePushModal);
+    foot.appendChild(cancelBtn);
+
+    var footRight = el("div", "modal-foot-right");
+    var confirmBtn = el("button", "button-ink", items.length > 0 ? ("Confirm & push (" + String(items.length) + ")") : "Nothing to push");
+    confirmBtn.type = "button";
+    confirmBtn.setAttribute("data-push-confirm", "1");
+    confirmBtn.disabled = !d.can_execute || items.length === 0 || !d.plan_hash;
+    confirmBtn.addEventListener("click", runAgentPushExecute);
+    footRight.appendChild(confirmBtn);
+    foot.appendChild(footRight);
+  }
+
+  function runAgentPushExecute() {
+    if (!pushState.data || !pushState.data.plan_hash) return;
+    pushState.error = "";
+    pushState.step = "pushing";
+    renderPushModal();
+
+    postJSON(pushState.execUrl, {
+      plan_hash: pushState.data.plan_hash
+    }).then(function (res) {
+      if (!pushState.open) return;
+      pushState.result = res;
+      pushState.step = "done";
+      renderPushModal();
+    }).catch(function (err) {
+      if (!pushState.open) return;
+      pushState.step = "preview";
+      pushState.error = err.message || "Push failed.";
+      renderPushModal();
+    });
+  }
+
+  // -------------------------------------------------------------------------
   // Delegated Event Handlers (survive live-refresh DOM swaps)
   // -------------------------------------------------------------------------
   document.addEventListener("change", function (ev) {
@@ -1202,10 +1437,19 @@
       return;
     }
 
+    var openPush = target.closest("[data-open-push-modal]");
+    if (openPush && !openPush.disabled) {
+      if (openPushModal()) {
+        ev.preventDefault();
+      }
+      return;
+    }
+
     var closeModal = target.closest("[data-modal-close]");
     if (closeModal) {
       if (closeModal.closest("[data-signin-modal]")) closeSignInModal();
       if (closeModal.closest("[data-migrate-modal]")) closeMigrateModal();
+      if (closeModal.closest("[data-push-modal]")) closePushModal();
       return;
     }
 
@@ -1217,12 +1461,17 @@
       closeMigrateModal();
       return;
     }
+    if (target.matches && target.matches("[data-push-modal]")) {
+      closePushModal();
+      return;
+    }
   });
 
   document.addEventListener("keydown", function (ev) {
     if (ev.key === "Escape") {
       if (signInState.open) closeSignInModal();
       if (migState.open) closeMigrateModal();
+      if (pushState.open) closePushModal();
     }
   });
 

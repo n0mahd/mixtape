@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/n0mahd/mixtape/internal/agents"
+	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 )
 
 func TestClientConfigAgentsRoundTripAndOptInDefault(t *testing.T) {
@@ -983,5 +984,598 @@ func TestAgentsPhase2CLIParityVerbs(t *testing.T) {
 	run("", "push", "bot-1", "--apply")
 	if sawPushPlanHash != "pushhash999" {
 		t.Fatalf("expected push plan_hash=pushhash999, got %q", sawPushPlanHash)
+	}
+}
+
+func TestClientConfigAllowPushRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	raw := `hub = "https://hub.example.test"
+client_id = "cid-1"
+token = "tok-1"
+machine = "agent-host"
+
+[[agents]]
+slug = "grok-work"
+provider = "grokbot"
+data_dir = "~/.grok"
+allow_push = true
+
+[[agents]]
+slug = "muse-ro"
+provider = "muse"
+data_dir = "~/.config/muse"
+allow_push = false
+`
+	cfg, err := ParseConfigTOML(raw)
+	if err != nil {
+		t.Fatalf("ParseConfigTOML: %v", err)
+	}
+	if len(cfg.Agents) != 2 {
+		t.Fatalf("expected 2 agents, got %d", len(cfg.Agents))
+	}
+	if !cfg.Agents[0].AllowPush || cfg.Agents[1].AllowPush {
+		t.Fatalf("unexpected AllowPush flags: %+v", cfg.Agents)
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "client.toml")
+	if saveErr := cfg.Save(cfgPath); saveErr != nil {
+		t.Fatalf("Save: %v", saveErr)
+	}
+	saved, err := os.ReadFile(cfgPath) //nolint:gosec // test reads temp config
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if strings.Count(string(saved), "allow_push = true") != 1 {
+		t.Fatalf("expected exactly one allow_push = true in saved client.toml:\n%s", string(saved))
+	}
+	if strings.Contains(string(saved), "allow_push = false") {
+		t.Fatalf("expected default allow_push = false to be omitted on save:\n%s", string(saved))
+	}
+
+	reloaded, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if !reflect.DeepEqual(reloaded.Agents, cfg.Agents) {
+		t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", reloaded.Agents, cfg.Agents)
+	}
+
+	bad := strings.Replace(raw, "allow_push = true", `allow_push = "yes"`, 1)
+	if _, err := ParseConfigTOML(bad); err == nil {
+		t.Fatal("expected ParseConfigTOML to reject non-boolean allow_push")
+	}
+}
+
+func TestOptInPushWorkerDualConsentGuardsAndAckRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	paths := NewPaths(home)
+
+	// Prepare local GrokBot, Muse, and OpenBot directories.
+	grokDir := filepath.Join(home, ".grok")
+	museDir := filepath.Join(home, ".config", "muse")
+	openbotDir := filepath.Join(home, ".openbot")
+	for _, d := range []string{grokDir, museDir, openbotDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(grokDir, "AGENTS.md"), []byte("# Old Grok\n"), 0o600); err != nil {
+		t.Fatalf("seed grok AGENTS.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(grokDir, "config.toml"), []byte("[mcp_servers.demo]\nurl = \"https://mcp.example.test\"\n"), 0o600); err != nil {
+		t.Fatalf("seed grok config.toml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(grokDir, "mcp_credentials.json"), []byte(`{"token":"keep-untouched"}`), 0o600); err != nil {
+		t.Fatalf("seed grok mcp_credentials.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(museDir, "AGENTS.md"), []byte("# Old Muse\n"), 0o600); err != nil {
+		t.Fatalf("seed muse AGENTS.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(museDir, "settings.json"), []byte(`{"theme":"studio"}`), 0o600); err != nil {
+		t.Fatalf("seed muse settings.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(openbotDir, "openbot.db"), []byte("sqlite-sentinel"), 0o600); err != nil {
+		t.Fatalf("seed openbot.db: %v", err)
+	}
+
+	// Seed local synced Knowledge mirror workspace.toml files.
+	writeWSConfig := func(slug, provider, mode string) {
+		t.Helper()
+		wsDir := filepath.Join(paths.Sources, "knowledge", "workspaces", slug)
+		if err := os.MkdirAll(wsDir, 0o750); err != nil {
+			t.Fatalf("mkdir ws %s: %v", slug, err)
+		}
+		toml := "provider = \"" + provider + "\"\nmode = \"" + mode + "\"\nmachine = \"workstation\"\n"
+		if err := os.WriteFile(filepath.Join(wsDir, "workspace.toml"), []byte(toml), 0o600); err != nil {
+			t.Fatalf("write workspace.toml %s: %v", slug, err)
+		}
+	}
+	writeWSConfig("grok-ok", "grokbot", "two-way")
+	writeWSConfig("grok-backup", "grokbot", "backup")
+	writeWSConfig("grok-noallow", "grokbot", "two-way")
+	writeWSConfig("muse-ok", "muse", "two-way")
+	writeWSConfig("openbot-refuse", "openbot", "two-way")
+
+	// Prepare a symlinked memory target inside muse-sym.
+	museSymDir := filepath.Join(home, "muse-sym")
+	if err := os.MkdirAll(filepath.Join(museSymDir, "memory"), 0o750); err != nil {
+		t.Fatalf("mkdir muse-sym: %v", err)
+	}
+	outsideFile := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outsideFile, []byte("outside-untouched"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(museSymDir, "memory", "trap.md")); err != nil {
+		t.Fatalf("symlink trap.md: %v", err)
+	}
+	writeWSConfig("muse-sym", "muse", "two-way")
+
+	fakeSecret := "ghp_" + strings.Repeat("Z9y8X7w6V", 4)
+	pending := []PendingAgentPushItem{
+		{
+			PushID:   "00000000000000000000000000000001",
+			Slug:     "grok-ok",
+			Provider: coreagents.ProviderGrokBot,
+			Machine:  "workstation",
+			PlanHash: "hash-1",
+			Files: []coreagents.RemoteFile{
+				{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Updated Grok\n"},
+				{RelPath: "memory/rules/style.md", Kind: coreagents.FileKindMemory, Content: "# Style\nBe concise.\n"},
+			},
+		},
+		{
+			PushID:   "00000000000000000000000000000002",
+			Slug:     "grok-backup",
+			Provider: coreagents.ProviderGrokBot,
+			Machine:  "workstation",
+			PlanHash: "hash-2",
+			Files: []coreagents.RemoteFile{
+				{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Should Refuse Backup Mode\n"},
+			},
+		},
+		{
+			PushID:   "00000000000000000000000000000003",
+			Slug:     "grok-noallow",
+			Provider: coreagents.ProviderGrokBot,
+			Machine:  "workstation",
+			PlanHash: "hash-3",
+			Files: []coreagents.RemoteFile{
+				{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Should Refuse AllowPush False\n"},
+			},
+		},
+		{
+			PushID:   "00000000000000000000000000000004",
+			Slug:     "openbot-refuse",
+			Provider: coreagents.ProviderOpenBot,
+			Machine:  "workstation",
+			PlanHash: "hash-4",
+			Files: []coreagents.RemoteFile{
+				{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Never Touch OpenBot\n"},
+			},
+		},
+		{
+			PushID:   "00000000000000000000000000000005",
+			Slug:     "muse-ok",
+			Provider: coreagents.ProviderMuse,
+			Machine:  "workstation",
+			PlanHash: "hash-5",
+			Files: []coreagents.RemoteFile{
+				{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "token = " + fakeSecret + "\n"},
+			},
+		},
+		{
+			PushID:   "00000000000000000000000000000006",
+			Slug:     "muse-sym",
+			Provider: coreagents.ProviderMuse,
+			Machine:  "workstation",
+			PlanHash: "hash-6",
+			Files: []coreagents.RemoteFile{
+				{RelPath: "memory/trap.md", Kind: coreagents.FileKindMemory, Content: "# Symlink Attack\n"},
+			},
+		},
+		{
+			PushID:   "00000000000000000000000000000007",
+			Slug:     "muse-ok",
+			Provider: coreagents.ProviderMuse,
+			Machine:  "workstation",
+			PlanHash: "hash-7",
+			Files: []coreagents.RemoteFile{
+				{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Updated Muse\n"},
+			},
+		},
+	}
+
+	type ackRecord struct {
+		PushID       string              `json:"push_id"`
+		OK           bool                `json:"ok"`
+		Error        string              `json:"error"`
+		AppliedFiles []AgentPushAckEntry `json:"applied_files"`
+	}
+	var (
+		mu        sync.Mutex
+		pollCalls int
+		acksByID  = make(map[string]ackRecord)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer machine-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/pending-pushes":
+			mu.Lock()
+			pollCalls++
+			mu.Unlock()
+			if encErr := json.NewEncoder(w).Encode(map[string]any{"machine": "workstation", "pushes": pending}); encErr != nil {
+				t.Errorf("encode pending-pushes: %v", encErr)
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/push-ack":
+			var rec ackRecord
+			if err := json.NewDecoder(r.Body).Decode(&rec); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			acksByID[rec.PushID] = rec
+			mu.Unlock()
+			if encErr := json.NewEncoder(w).Encode(map[string]any{"ok": true}); encErr != nil {
+				t.Errorf("encode push-ack: %v", encErr)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	hc := NewHubHTTPClientWith(srv.Client())
+
+	// 1. When NO explicit entry has AllowPush == true, worker must NOT poll GET /api/agents/pending-pushes at all.
+	disabledCfg := Config{
+		Hub:      srv.URL,
+		ClientID: "cid-1",
+		Token:    NewSecretString("machine-tok"),
+		Machine:  "workstation",
+		Agents: []AgentSyncEntry{
+			{Slug: "grok-ok", Provider: "grokbot", DataDir: grokDir, AllowPush: false},
+		},
+	}
+	applied, err := runPendingAgentPushes(context.Background(), paths, disabledCfg, hc, "")
+	if err != nil || applied != 0 {
+		t.Fatalf("disabled runPendingAgentPushes = (%d, %v), want (0, nil)", applied, err)
+	}
+	if pollCalls != 0 {
+		t.Fatalf("expected 0 pending-pushes polls when allow_push is false, got %d", pollCalls)
+	}
+
+	// 2. Enable allow_push on selected entries and run full push worker matrix.
+	cfg := Config{
+		Hub:      srv.URL,
+		ClientID: "cid-1",
+		Token:    NewSecretString("machine-tok"),
+		Machine:  "workstation",
+		Agents: []AgentSyncEntry{
+			{Slug: "grok-ok", Provider: "grokbot", DataDir: grokDir, AllowPush: true},
+			{Slug: "grok-backup", Provider: "grokbot", DataDir: grokDir, AllowPush: true},
+			{Slug: "grok-noallow", Provider: "grokbot", DataDir: grokDir, AllowPush: false},
+			{Slug: "openbot-refuse", Provider: "openbot", DataDir: openbotDir, AllowPush: true},
+			{Slug: "muse-ok", Provider: "muse", DataDir: museDir, AllowPush: true},
+			{Slug: "muse-sym", Provider: "muse", DataDir: museSymDir, AllowPush: true},
+		},
+	}
+	applied, err = runPendingAgentPushes(context.Background(), paths, cfg, hc, "")
+	if err != nil {
+		t.Fatalf("runPendingAgentPushes: %v", err)
+	}
+	if applied != 2 {
+		t.Fatalf("expected 2 applied pushes (grok-ok + muse-ok), got %d; acks=%+v", applied, acksByID)
+	}
+
+	// Verify Push 1 (grok-ok): applied, 0644 mode, 0600 backup under replaced/agents/grok-ok, untouched config.toml & mcp_credentials.json.
+	ack1 := acksByID["00000000000000000000000000000001"]
+	if !ack1.OK || len(ack1.AppliedFiles) != 2 {
+		t.Fatalf("expected push 1 OK with 2 applied files, got %+v", ack1)
+	}
+	gotGrokAgents, err := os.ReadFile(filepath.Join(grokDir, "AGENTS.md")) //nolint:gosec // test file
+	if err != nil || string(gotGrokAgents) != "# Updated Grok\n" {
+		t.Fatalf("grok AGENTS.md = %q, err=%v", string(gotGrokAgents), err)
+	}
+	infoGrok, err := os.Stat(filepath.Join(grokDir, "AGENTS.md"))
+	if err != nil || infoGrok.Mode().Perm() != 0o644 {
+		t.Fatalf("grok AGENTS.md perm = %o, want 0644", infoGrok.Mode().Perm())
+	}
+	gotRule, err := os.ReadFile(filepath.Join(grokDir, "rules", "style.md")) //nolint:gosec // test file
+	if err != nil || string(gotRule) != "# Style\nBe concise.\n" {
+		t.Fatalf("grok rules/style.md = %q, err=%v", string(gotRule), err)
+	}
+	// Verify 0600 replaced backup was created under ~/.local/state/mixtape-client/replaced/agents/grok-ok/
+	backupRoot := filepath.Join(paths.Replaced, "agents", "grok-ok")
+	foundBackup := false
+	if walkErr := filepath.Walk(backupRoot, func(p string, fi os.FileInfo, wErr error) error {
+		if wErr == nil && fi != nil && !fi.IsDir() && strings.HasSuffix(p, "AGENTS.md") {
+			rawB, readErr := os.ReadFile(p) //nolint:gosec // test file
+			if readErr == nil && string(rawB) == "# Old Grok\n" && fi.Mode().Perm() == 0o600 {
+				foundBackup = true
+			}
+		}
+		return nil
+	}); walkErr != nil {
+		t.Fatalf("walk backup root %s: %v", backupRoot, walkErr)
+	}
+	if !foundBackup {
+		t.Fatalf("expected 0600 backup of old AGENTS.md under %s", backupRoot)
+	}
+	// Config & credentials untouched.
+	gotCreds, credsErr := os.ReadFile(filepath.Join(grokDir, "mcp_credentials.json")) //nolint:gosec // test file
+	if credsErr != nil || string(gotCreds) != `{"token":"keep-untouched"}` {
+		t.Fatalf("mcp_credentials.json was modified: %q err=%v", string(gotCreds), credsErr)
+	}
+
+	// Verify Push 2 (backup mode), Push 3 (allow_push=false), Push 4 (openbot) all refused.
+	for _, id := range []string{
+		"00000000000000000000000000000002",
+		"00000000000000000000000000000003",
+		"00000000000000000000000000000004",
+	} {
+		rec := acksByID[id]
+		if rec.OK || rec.Error == "" {
+			t.Fatalf("push %s expected refusal ACK, got %+v", id, rec)
+		}
+	}
+	gotOB, obErr := os.ReadFile(filepath.Join(openbotDir, "openbot.db")) //nolint:gosec // test file
+	if obErr != nil || string(gotOB) != "sqlite-sentinel" {
+		t.Fatalf("openbot.db was touched: %q err=%v", string(gotOB), obErr)
+	}
+
+	// Verify Push 5 (secret) refused with ZERO secret leak in ACK.
+	ack5 := acksByID["00000000000000000000000000000005"]
+	if ack5.OK || !strings.Contains(strings.ToLower(ack5.Error), "secret") || strings.Contains(ack5.Error, fakeSecret) {
+		t.Fatalf("push 5 secret refusal invalid: %+v", ack5)
+	}
+
+	// Verify Push 6 (symlink) refused with ZERO path leak in ACK and outside file untouched.
+	ack6 := acksByID["00000000000000000000000000000006"]
+	if ack6.OK || !strings.Contains(strings.ToLower(ack6.Error), "symlink") || strings.Contains(ack6.Error, home) {
+		t.Fatalf("push 6 symlink refusal invalid: %+v", ack6)
+	}
+	gotOutside, outErr := os.ReadFile(outsideFile) //nolint:gosec // test file
+	if outErr != nil || string(gotOutside) != "outside-untouched" {
+		t.Fatalf("outside symlink target was modified: %q err=%v", string(gotOutside), outErr)
+	}
+
+	// Verify Push 7 (muse-ok) applied cleanly and settings.json untouched.
+	ack7 := acksByID["00000000000000000000000000000007"]
+	if !ack7.OK || len(ack7.AppliedFiles) != 1 {
+		t.Fatalf("push 7 muse expected OK, got %+v", ack7)
+	}
+	gotMuse, museErr := os.ReadFile(filepath.Join(museDir, "AGENTS.md")) //nolint:gosec // test file
+	if museErr != nil || string(gotMuse) != "# Updated Muse\n" {
+		t.Fatalf("muse AGENTS.md = %q err=%v", string(gotMuse), museErr)
+	}
+	gotMuseSet, museSetErr := os.ReadFile(filepath.Join(museDir, "settings.json")) //nolint:gosec // test file
+	if museSetErr != nil || string(gotMuseSet) != `{"theme":"studio"}` {
+		t.Fatalf("muse settings.json was touched: %q err=%v", string(gotMuseSet), museSetErr)
+	}
+}
+
+func TestOptInPushWorkerInDaemonLoop(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	paths := NewPaths(home)
+	grokDir := filepath.Join(home, ".grok")
+	if err := os.MkdirAll(grokDir, 0o750); err != nil {
+		t.Fatalf("mkdir grok: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(grokDir, "AGENTS.md"), []byte("# Initial\n"), 0o600); err != nil {
+		t.Fatalf("seed AGENTS.md: %v", err)
+	}
+	writeTestWorkspaceTOML(t, paths, "grok-loop", "provider = \"grokbot\"\nmode = \"two-way\"\nmachine = \"workstation\"\n")
+
+	var (
+		mu      sync.Mutex
+		ackDone = make(chan struct{})
+		acked   bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/sync":
+			if encErr := json.NewEncoder(w).Encode(AgentSyncResult{OK: true, Slug: "grok-loop"}); encErr != nil {
+				t.Errorf("encode sync: %v", encErr)
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/pending-pushes":
+			mu.Lock()
+			done := acked
+			mu.Unlock()
+			if done {
+				if encErr := json.NewEncoder(w).Encode(map[string]any{"machine": "workstation", "pushes": []any{}}); encErr != nil {
+					t.Errorf("encode empty pushes: %v", encErr)
+				}
+				return
+			}
+			if encErr := json.NewEncoder(w).Encode(map[string]any{
+				"machine": "workstation",
+				"pushes": []PendingAgentPushItem{{
+					PushID:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					Slug:     "grok-loop",
+					Provider: coreagents.ProviderGrokBot,
+					Machine:  "workstation",
+					PlanHash: "loop-hash",
+					Files:    []coreagents.RemoteFile{{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Loop Pushed\n"}},
+				}},
+			}); encErr != nil {
+				t.Errorf("encode loop pushes: %v", encErr)
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/push-ack":
+			mu.Lock()
+			if !acked {
+				acked = true
+				close(ackDone)
+			}
+			mu.Unlock()
+			if encErr := json.NewEncoder(w).Encode(map[string]any{"ok": true}); encErr != nil {
+				t.Errorf("encode loop ack: %v", encErr)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := Config{
+		Hub:      srv.URL,
+		ClientID: "cid-1",
+		Token:    NewSecretString("machine-tok"),
+		Machine:  "workstation",
+		Agents: []AgentSyncEntry{{
+			Slug:         "grok-loop",
+			Provider:     "grokbot",
+			DataDir:      grokDir,
+			IntervalSecs: 3600,
+			AllowPush:    true,
+		}},
+	}
+	if err := cfg.Save(paths.Config); err != nil {
+		t.Fatalf("cfg.Save: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	doneLoop := make(chan struct{})
+	go func() {
+		defer close(doneLoop)
+		runAgentSyncLoopWith(ctx, paths, NewHubHTTPClientWith(srv.Client()), 20*time.Millisecond)
+	}()
+
+	select {
+	case <-ackDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for daemon loop to apply and ACK queued push")
+	}
+	cancel()
+	<-doneLoop
+
+	got, err := os.ReadFile(filepath.Join(grokDir, "AGENTS.md")) //nolint:gosec // test file
+	if err != nil || string(got) != "# Loop Pushed\n" {
+		t.Fatalf("grok AGENTS.md after daemon loop = %q, err=%v", string(got), err)
+	}
+}
+
+func TestOptInPushWorkerFailsClosedWhenWorkspaceTOMLMissingOrDataDirUnavailable(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	paths := NewPaths(home)
+	grokDir := filepath.Join(home, ".grok")
+	if err := os.MkdirAll(grokDir, 0o750); err != nil {
+		t.Fatalf("mkdir grok: %v", err)
+	}
+	const initialContent = "# Untouched Local Grok\n"
+	if err := os.WriteFile(filepath.Join(grokDir, "AGENTS.md"), []byte(initialContent), 0o600); err != nil {
+		t.Fatalf("seed AGENTS.md: %v", err)
+	}
+
+	// Seed synced workspace.toml ONLY for grok-bad-dir (missing for grok-unsynced).
+	writeTestWorkspaceTOML(t, paths, "grok-bad-dir", "provider = \"grokbot\"\nmode = \"two-way\"\nmachine = \"workstation\"\n")
+
+	pending := []PendingAgentPushItem{
+		{
+			PushID:   "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			Slug:     "grok-unsynced",
+			Provider: coreagents.ProviderGrokBot,
+			Machine:  "workstation",
+			PlanHash: "missing-ws-hash",
+			Files: []coreagents.RemoteFile{
+				{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Must Not Write\n"},
+			},
+		},
+		{
+			PushID:   "cccccccccccccccccccccccccccccccc",
+			Slug:     "grok-bad-dir",
+			Provider: coreagents.ProviderGrokBot,
+			Machine:  "workstation",
+			PlanHash: "bad-dir-hash",
+			Files: []coreagents.RemoteFile{
+				{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Must Not Write Relative\n"},
+			},
+		},
+	}
+
+	type ackRec struct {
+		PushID string `json:"push_id"`
+		OK     bool   `json:"ok"`
+		Error  string `json:"error"`
+	}
+	var (
+		mu       sync.Mutex
+		acksByID = make(map[string]ackRec)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/pending-pushes":
+			if encErr := json.NewEncoder(w).Encode(map[string]any{"machine": "workstation", "pushes": pending}); encErr != nil {
+				t.Errorf("encode pending-pushes: %v", encErr)
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/push-ack":
+			var rec ackRec
+			if dErr := json.NewDecoder(r.Body).Decode(&rec); dErr != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			acksByID[rec.PushID] = rec
+			mu.Unlock()
+			if encErr := json.NewEncoder(w).Encode(map[string]any{"ok": true}); encErr != nil {
+				t.Errorf("encode push-ack: %v", encErr)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := Config{
+		Hub:      srv.URL,
+		ClientID: "cid-missing",
+		Token:    NewSecretString("machine-tok"),
+		Machine:  "workstation",
+		Agents: []AgentSyncEntry{
+			{Slug: "grok-unsynced", Provider: "grokbot", DataDir: grokDir, AllowPush: true},
+			{Slug: "grok-bad-dir", Provider: "grokbot", DataDir: "relative/not-expanded", AllowPush: true},
+		},
+	}
+
+	applied, err := runPendingAgentPushes(context.Background(), paths, cfg, NewHubHTTPClientWith(srv.Client()), "")
+	if err != nil {
+		t.Fatalf("runPendingAgentPushes: %v", err)
+	}
+	if applied != 0 {
+		t.Fatalf("applied = %d, want 0", applied)
+	}
+
+	// Missing workspace.toml must fail closed, leave disk untouched, and ACK ok:false.
+	ackMissing, ok := acksByID["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+	if !ok {
+		t.Fatalf("expected push-ack for grok-unsynced, got acks=%+v", acksByID)
+	}
+	if ackMissing.OK || ackMissing.Error != "refused push: synced workspace.toml is missing locally; sync first" {
+		t.Fatalf("unexpected ack for missing workspace.toml: %+v", ackMissing)
+	}
+	got, readErr := os.ReadFile(filepath.Join(grokDir, "AGENTS.md")) //nolint:gosec // test file
+	if readErr != nil || string(got) != initialContent {
+		t.Fatalf("local AGENTS.md was modified despite missing workspace.toml: got=%q err=%v", string(got), readErr)
+	}
+
+	// Unexpandable data_dir must return refused push directly without passing raw string.
+	ackBadDir, ok := acksByID["cccccccccccccccccccccccccccccccc"]
+	if !ok {
+		t.Fatalf("expected push-ack for grok-bad-dir, got acks=%+v", acksByID)
+	}
+	if ackBadDir.OK || ackBadDir.Error != "refused push: local agent directory is unavailable" {
+		t.Fatalf("unexpected ack for unavailable data_dir: %+v", ackBadDir)
 	}
 }

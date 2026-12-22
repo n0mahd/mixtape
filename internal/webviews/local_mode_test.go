@@ -1892,3 +1892,81 @@ func TestReadRoutineFilesSafeChecksOpenedGateFD(t *testing.T) {
 		t.Fatalf("ReadRoutineFilesSafe followed symlinked gate.sh")
 	}
 }
+
+func TestBuildAgentLocalUIReadOnlyTwoWayPillAndConflicts(t *testing.T) {
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, coreagents.WorkspacesDir, "grok-local")
+	if err := os.MkdirAll(wsDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	instrBody := "# Grok Local\n\nConcise answers.\n"
+	if err := os.WriteFile(filepath.Join(wsDir, "INSTRUCTIONS.md"), []byte(instrBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ws := coreagents.WorkspaceView{
+		Config: coreagents.WorkspaceConfig{
+			Slug:        kernel.Slug("grok-local"),
+			Provider:    coreagents.ProviderGrokBot,
+			DisplayName: "Grok Local",
+			Mode:        coreagents.SyncModeTwoWay,
+			Machine:     "workstation",
+		},
+		Instructions: &coreagents.WorkspaceFile{
+			RelPath: "INSTRUCTIONS.md",
+			Name:    "INSTRUCTIONS.md",
+			Kind:    coreagents.FileKindInstruction,
+			Path:    filepath.Join(wsDir, "INSTRUCTIONS.md"),
+			Body:    kernel.NewUntrusted(kernel.Markdown(instrBody)),
+		},
+	}
+
+	in := LocalInput{
+		Base:         testHexBase,
+		HubOrigin:    testHubOrigin,
+		KnowledgeDir: tmp,
+		Catalog:      &catalog.StoreCatalog{Workspaces: []coreagents.WorkspaceView{ws}},
+		AgentConflictCounts: map[kernel.Slug]int{
+			kernel.Slug("grok-local"): 2,
+		},
+	}
+
+	listPage := BuildAgentsView(in)
+	if len(listPage.V.Rows) != 1 || listPage.V.Rows[0].ModeLabel != "Two-way sync" || listPage.V.Rows[0].ConflictCount != 2 {
+		t.Fatalf("unexpected local list row: %+v", listPage.V.Rows)
+	}
+
+	detailPage, found := BuildAgentDetailView(in, kernel.Slug("grok-local"), "")
+	if !found {
+		t.Fatal("BuildAgentDetailView not found")
+	}
+	if detailPage.V.ModeLabel != "Two-way sync" || detailPage.V.ConflictCount != 2 {
+		t.Fatalf("unexpected local detail mode/conflicts: mode=%q conflicts=%d", detailPage.V.ModeLabel, detailPage.V.ConflictCount)
+	}
+
+	eng := DefaultEngine()
+	html, err := eng.RenderString("agent_detail.html", detailPage)
+	if err != nil {
+		t.Fatalf("render agent_detail.html: %v", err)
+	}
+	for _, want := range []string{
+		"Two-way sync",
+		"2 conflicts",
+		"2 open sync conflicts waiting on Hub.",
+		"Manage on Hub",
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("localui agent_detail.html missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		`action="/agents/grok-local/mode"`,
+		`action="/agents/grok-local/push"`,
+		`action="/agents/grok-local/conflicts/resolve"`,
+		`data-push-modal`,
+	} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("localui agent_detail.html must remain read-only, found %q", forbidden)
+		}
+	}
+}
