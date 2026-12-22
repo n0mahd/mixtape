@@ -618,3 +618,102 @@ func TestMCPSaveNeverReflectsSecretsAndPreservesNonSecretInvalidErrors(t *testin
 		t.Fatalf("non-secret invalid key name was misclassified as a secret refusal")
 	}
 }
+
+func TestMCPTryToolAsOwnerBypassesMachineAllowlistAndLogsVerdictAllowed(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	gw, err := gateway.Open(env.stateDir, env.root)
+	if err != nil {
+		t.Fatalf("gateway.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := gw.Close(); closeErr != nil {
+			t.Errorf("gw.Close: %v", closeErr)
+		}
+	})
+	env.state.Gateway = gw
+
+	var called bool
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		if decErr := json.NewDecoder(r.Body).Decode(&req); decErr != nil {
+			t.Errorf("decode mock request: %v", decErr)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			if encErr := json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"protocolVersion": "2025-03-26"},
+			}); encErr != nil {
+				t.Errorf("encode initialize response: %v", encErr)
+			}
+		case "tools/call":
+			called = true
+			if encErr := json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"ok": true, "args": req.Params["arguments"]},
+			}); encErr != nil {
+				t.Errorf("encode tools/call response: %v", encErr)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(mockUpstream.Close)
+
+	// Restrict server strictly to machines = ["laptop"] (NOT "hub-owner").
+	gw.SetServers([]*gateway.Server{{
+		Name:     "laptop-only",
+		Kind:     gateway.ServerKindRemote,
+		Machines: map[string]struct{}{"laptop": {}},
+		Remote:   &gateway.RemoteConfig{URL: mockUpstream.URL},
+	}})
+
+	resp, body := env.do(http.MethodPost, "/mcp/laptop-only/try", strings.NewReader(url.Values{
+		"csrf":      {env.csrf},
+		"tool":      {"ping"},
+		"arguments": {`{"hello":"world"}`},
+	}.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /mcp/laptop-only/try: status=%d body=%s", resp.StatusCode, body)
+	}
+	if !called {
+		t.Fatalf("expected upstream tools/call to be invoked for owner Try tool")
+	}
+	if strings.Contains(body, "this machine may not use") {
+		t.Fatalf("owner Try tool was denied by machine allowlist: %s", body)
+	}
+	if !strings.Contains(body, "Tool result · ping") || !strings.Contains(body, "&#34;world&#34;") {
+		t.Fatalf("expected tool result in Try tool HTML response, got:\n%s", body)
+	}
+
+	recent := gw.Log.Recent(10)
+	var ownerEntry *gateway.LogEntry
+	for i := range recent {
+		if recent[i].Machine == "hub-owner" && recent[i].Server == "laptop-only" && recent[i].Tool == "ping" {
+			ownerEntry = &recent[i]
+			break
+		}
+	}
+	if ownerEntry == nil {
+		t.Fatalf("expected audit log entry for hub-owner Try tool, got %+v", recent)
+	}
+	if !ownerEntry.Allowed {
+		t.Fatalf("expected audit log entry Allowed=true, got %+v", ownerEntry)
+	}
+	if ownerEntry.Verdict == nil || *ownerEntry.Verdict != gateway.VerdictAllowed {
+		t.Fatalf("expected audit log VerdictAllowed, got %+v", ownerEntry.Verdict)
+	}
+}

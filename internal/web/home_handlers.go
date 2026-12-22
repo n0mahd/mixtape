@@ -186,7 +186,7 @@ func (s *Server) handleOverviewInner(w http.ResponseWriter, r *http.Request) {
 			What:    "Memory note",
 			Name:    n.Name,
 			Summary: risk.Summary,
-			Href:    "/memory/" + n.Name,
+			Href:    memoryNoteHref(n),
 		})
 	}
 	for _, h := range cat.Hooks {
@@ -842,7 +842,11 @@ func (s *Server) handleFlagDismiss(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	target, valid := hubapi.ParseAckTarget(form.Get("target"))
+	rawKey := form.Get("key")
+	if rawKey == "" {
+		rawKey = form.Get("target")
+	}
+	target, valid := hubapi.ParseAckTarget(rawKey)
 	if !valid {
 		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Unknown flag target.")
 		return
@@ -869,7 +873,11 @@ func (s *Server) handleFlagRestore(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	target, valid := hubapi.ParseAckTarget(form.Get("target"))
+	rawKey := form.Get("key")
+	if rawKey == "" {
+		rawKey = form.Get("target")
+	}
+	target, valid := hubapi.ParseAckTarget(rawKey)
 	if !valid {
 		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Unknown flag target.")
 		return
