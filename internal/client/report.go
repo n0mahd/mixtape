@@ -2,11 +2,13 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -1152,4 +1154,228 @@ func isStrictlyWithinDir(target, root string) bool {
 		return false
 	}
 	return true
+}
+
+const mcpProposeUsage = `usage:
+  mxtp mcp propose [--json]                      list local outside MCP servers
+  mxtp mcp propose <name|--all> [--dry-run] [--json]
+                                                 publish secret-free outside MCP metadata to your hub`
+
+type outsideMCPItem struct {
+	agent  kernel.HarnessKind
+	report catalog.OutsideMCPReport
+}
+
+func scanLocalOutsideMCPItems(paths Paths) []outsideMCPItem {
+	knowledge := filepath.Join(paths.Sources, "knowledge")
+	var keep catalog.Keep
+	if pl, _, err := store.ReadPlacements(knowledge); err == nil {
+		keep = pl.Keep
+	}
+	unpinned := store.UnpinnedForHub(knowledge)
+	found := store.ScanOutsideMCP(paths.Home, unpinned, keep)
+	var items []outsideMCPItem
+	for _, om := range found {
+		if om.Kept {
+			continue
+		}
+		var urlPtr *string
+		if om.HasURL {
+			u := om.URL
+			urlPtr = &u
+		}
+		target := ""
+		if om.Remote {
+			target = om.URL
+		} else {
+			parts := strings.Split(om.Shown, " ")
+			for i, w := range parts {
+				parts[i] = homeRelativeValue(w, paths.Home)
+			}
+			target = strings.Join(parts, " ")
+		}
+		var cmd string
+		var args []string
+		var env map[string]string
+		if !om.KeyHeld && !om.Remote {
+			cmd = homeRelativeValue(om.Command, paths.Home)
+			args = make([]string, len(om.Args))
+			for i, a := range om.Args {
+				args[i] = homeRelativeValue(a, paths.Home)
+			}
+			if len(om.Env) > 0 {
+				env = make(map[string]string, len(om.Env))
+				for k, v := range om.Env {
+					env[k] = homeRelativeValue(v, paths.Home)
+				}
+			}
+		}
+		notice := store.OutsideMCPCleanupNotice(om.Kind, om.File)
+		clean, ok := catalog.SanitizeOutsideMCP(catalog.OutsideMCPReport{
+			Key:           om.Key,
+			Name:          om.Name,
+			Transport:     om.Transport,
+			Target:        target,
+			Command:       cmd,
+			Args:          args,
+			Env:           env,
+			URL:           urlPtr,
+			HasSecrets:    om.KeyHeld,
+			SecretEnvKeys: slices.Clone(om.SecretKeys),
+			Config:        om.File,
+			CleanupNotice: &notice,
+		})
+		if ok {
+			items = append(items, outsideMCPItem{agent: om.Kind, report: clean})
+		}
+	}
+	slices.SortFunc(items, func(a, b outsideMCPItem) int {
+		if c := strings.Compare(a.report.Name, b.report.Name); c != 0 {
+			return c
+		}
+		return strings.Compare(a.agent.ID(), b.agent.ID())
+	})
+	return items
+}
+
+// RunMCPProposeCLI runs `mxtp mcp propose [name|--all] [--dry-run] [--json]`,
+// publishing secret-free outside MCP metadata to the paired hub immediately so
+// it appears under `/mcp#outside-mixtape`.
+func RunMCPProposeCLI(ctx context.Context, paths Paths, args []string, stdout, stderr io.Writer) error {
+	return runMCPProposeWith(ctx, paths, defaultHubHTTP, args, stdout, stderr)
+}
+
+func runMCPProposeWith(ctx context.Context, paths Paths, httpClient *HubHTTPClient, args []string, stdout, _ io.Writer) error {
+	if httpClient == nil {
+		httpClient = defaultHubHTTP
+	}
+	var target string
+	var allFlag, dryRun, jsonFlag bool
+	for _, arg := range args {
+		switch arg {
+		case "--all":
+			allFlag = true
+		case "--dry-run":
+			dryRun = true
+		case "--json":
+			jsonFlag = true
+		case "-h", "--help":
+			writeLine(stdout, mcpProposeUsage)
+			return nil
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return fmt.Errorf("unknown flag %s", arg)
+			}
+			if target != "" {
+				return fmt.Errorf("unexpected argument %q", arg)
+			}
+			target = arg
+		}
+	}
+	if target != "" && allFlag {
+		return errors.New("pass either a server name or --all, not both")
+	}
+
+	items := scanLocalOutsideMCPItems(paths)
+	var reviewURL *string
+	if cfg, err := LoadConfig(paths.Config); err == nil && cfg.Hub != "" {
+		u := strings.TrimRight(cfg.Hub, "/") + "/mcp#outside-mixtape"
+		reviewURL = &u
+	}
+
+	var selected []outsideMCPItem
+	if target != "" {
+		for _, it := range items {
+			if it.report.Name == target || it.report.Key == target {
+				selected = append(selected, it)
+			}
+		}
+		if len(selected) == 0 {
+			return fmt.Errorf("no outside MCP server matching %q on this machine; run `mxtp mcp propose` to list them", target)
+		}
+	} else {
+		selected = items
+	}
+
+	renderItem := func(it outsideMCPItem) map[string]any {
+		keys := it.report.SecretEnvKeys
+		if keys == nil {
+			keys = []string{}
+		}
+		return map[string]any{
+			"key":             it.report.Key,
+			"name":            it.report.Name,
+			"agent":           it.agent.ID(),
+			"transport":       it.report.Transport.Label(),
+			"target":          it.report.Target,
+			"config":          it.report.Config,
+			"has_secrets":     it.report.HasSecrets,
+			"secret_env_keys": keys,
+		}
+	}
+
+	rendered := make([]map[string]any, 0, len(selected))
+	for _, it := range selected {
+		rendered = append(rendered, renderItem(it))
+	}
+
+	if target == "" && !allFlag {
+		if jsonFlag {
+			return writePrettyJSON(stdout, map[string]any{
+				"servers": rendered,
+				"hub_url": reviewURL,
+			})
+		}
+		if len(selected) == 0 {
+			writeLine(stdout, "No outside MCP servers found on this machine.")
+			return nil
+		}
+		for _, it := range selected {
+			sec := ""
+			if it.report.HasSecrets {
+				if len(it.report.SecretEnvKeys) == 0 {
+					sec = "  (holds secret)"
+				} else {
+					sec = fmt.Sprintf("  (holds secret: %s)", strings.Join(it.report.SecretEnvKeys, ", "))
+				}
+			}
+			writeFmt(stdout, "%s  (%s · %s)  %s%s\n", it.report.Name, it.agent.ID(), it.report.Transport.Label(), it.report.Config, sec)
+		}
+		return nil
+	}
+
+	if dryRun {
+		if jsonFlag {
+			return writePrettyJSON(stdout, map[string]any{
+				"dry_run": true,
+				"servers": rendered,
+				"hub_url": reviewURL,
+			})
+		}
+		writeFmt(stdout, "Dry run: would report %d outside MCP server(s) to the hub (no secrets sent).\n", len(selected))
+		return nil
+	}
+
+	cfg, err := LoadConfig(paths.Config)
+	if err != nil {
+		return err
+	}
+	state, err := LoadState(paths.State)
+	if err != nil {
+		return err
+	}
+	rep := snapshotReport(paths, cfg, state, NowSecs())
+	if err := httpClient.Report(ctx, cfg.Hub, cfg.Token, rep); err != nil {
+		return fmt.Errorf("couldn't report outside MCP servers to the hub: %w", err)
+	}
+	urlStr := strings.TrimRight(cfg.Hub, "/") + "/mcp#outside-mixtape"
+	if jsonFlag {
+		return writePrettyJSON(stdout, map[string]any{
+			"reported": true,
+			"servers":  rendered,
+			"hub_url":  urlStr,
+		})
+	}
+	writeFmt(stdout, "Reported %d outside MCP server(s) (secret-free metadata) to %s\n", len(selected), urlStr)
+	return nil
 }

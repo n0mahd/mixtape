@@ -383,25 +383,31 @@ type agentSlugLock struct {
 // State is the shared authoritative Hub runtime state used by both internal/hubapi
 // (programmatic APIs, Core MCP, OAuth, Gateway) and the upcoming HTML UI package.
 type State struct {
-	Sources       store.Sources
-	HubName       string
-	Others        []string
-	Writer        *Writer
-	Slices        *Slices
-	Gateway       *gateway.Gateway
-	TreePacks     chan struct{}
-	Cookies       *CookieHub
-	Board         *store.FSBoardStore
-	AgentStates   *agents.FileStateStore
-	Artifacts     artifacts.ArtifactStore
-	PasskeyOnly   bool
-	UIEvents      *webauth.UIEvents
-	HubUpdater    *webauth.HubUpdater
-	GitHubAPIBase string
-	HTTPClient    *http.Client
+	Sources                   store.Sources
+	HubName                   string
+	Others                    []string
+	Writer                    *Writer
+	Slices                    *Slices
+	Gateway                   *gateway.Gateway
+	TreePacks                 chan struct{}
+	Cookies                   *CookieHub
+	Board                     *store.FSBoardStore
+	AgentStates               *agents.FileStateStore
+	Artifacts                 artifacts.ArtifactStore
+	PasskeyOnly               bool
+	UIEvents                  *webauth.UIEvents
+	HubUpdater                *webauth.HubUpdater
+	GitHubAPIBase             string
+	HTTPClient                *http.Client
+	ArtifactPublicOrigin      string
+	ArtifactDNSResolver       string
+	ArtifactSharePBKDF2Rounds uint32
+	ArtifactDomainProbe       func(ctx context.Context, host, challenge string) error
 
 	agentLocksMu sync.Mutex
 	agentLocks   map[kernel.Slug]*agentSlugLock
+
+	skillUpdates *adminSkillUpdatesCache
 }
 
 // Hub is an alias for State so callers can refer to either Hub or State cleanly.
