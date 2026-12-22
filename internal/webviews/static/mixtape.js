@@ -2932,22 +2932,29 @@
 
   // Routes that must always use a full browser navigation (auth, ceremonies, untrusted
   // preview/share frames, native desktop bridge, setup/install, APIs, static assets,
-  // and pages with page-bound scripts like /board and /artifacts).
+  // and pages with page-bound scripts like /board).
   var SKIP_PREFIXES = [
     "/signin", "/signout", "/auth", "/confirm", "/send",
-    "/a", "/s", "/board", "/board/preview", "/artifacts", "/_desktop", "/oauth",
+    "/a", "/s", "/board", "/board/preview", "/_desktop", "/oauth",
     "/setup", "/install", "/api", "/gateway",
     "/mcp/approve", "/mcp/connect",
     "/static", "/updates", "/ui/events", "/sw.js"
+  ];
+
+  // Routes that require a signed-in owner session and redirect 302 -> /signin when
+  // signed out; idle warm-up and hover prefetch must skip them while signed out.
+  var SIGNED_OUT_SKIP_WARM_PREFIXES = [
+    "/settings", "/proposals", "/skills/updates/all"
   ];
 
   // Page-specific scripts that bind directly to <main> DOM nodes on initial load and
   // cannot be safely re-initialized by swapping <main>.
   var PAGE_BOUND_SCRIPTS = {
     "board.js": true,
-    "artifacts.js": true,
     "this-machine.js": true
   };
+
+  var pjaxScriptPromises = Object.create(null);
 
   var cache = new Map();
   var hoverTimer = 0;
@@ -3093,6 +3100,9 @@
     if (parsed.segments.length > 0) {
       if (parsed.segments[0] === "a" || parsed.segments[0] === "s") return false;
       if (parsed.segments[0] === "board" && parsed.segments.length >= 2 && parsed.segments[1] === "preview") return false;
+      // /artifacts/{slug} embeds a sandboxed preview iframe requiring frame-src 'self' CSP;
+      // /artifacts and /artifacts/domains have no iframes and stay PJAX-eligible.
+      if (parsed.segments[0] === "artifacts" && parsed.segments.length >= 2 && parsed.segments[1] !== "domains") return false;
     }
     if (matchesSkipPrefix(parsed.normalized)) return false;
     return true;
@@ -3210,30 +3220,99 @@
     return false;
   }
 
-  function isCompatibleDocument(freshDoc) {
-    if (!freshDoc || !freshDoc.getElementById("main") || !freshDoc.getElementById("nav-rail")) return false;
+  function isSignedIn() {
+    if (document.body && document.body.hasAttribute("data-signed-in")) {
+      return document.body.getAttribute("data-signed-in") === "1";
+    }
+    return !!document.querySelector('meta[name="mixtape-csrf"]');
+  }
+
+  function isSignedOutWarmBlocked(rawPath) {
+    if (isSignedIn()) return false;
+    var stripped = stripBase(rawPath);
+    if (stripped === null) return true;
+    var parsed = normalizeRoutePath(stripped);
+    if (!parsed) return true;
+    for (var i = 0; i < SIGNED_OUT_SKIP_WARM_PREFIXES.length; i++) {
+      var p = SIGNED_OUT_SKIP_WARM_PREFIXES[i];
+      if (parsed.normalized === p || parsed.normalized.indexOf(p + "/") === 0) return true;
+    }
+    return false;
+  }
+
+  function isPjaxLoadableScript(pathname) {
+    if (!pathname || isPageBoundScript(pathname)) return false;
+    var stripped = stripBase(pathname);
+    if (stripped === null) return false;
+    var clean = stripped.split("?")[0].split("#")[0];
+    return clean.indexOf("/static/") === 0 && clean.slice(-3).toLowerCase() === ".js";
+  }
+
+  function ensureScriptsLoaded(scriptPaths) {
+    if (!scriptPaths || scriptPaths.length === 0) return Promise.resolve();
+    var promises = scriptPaths.map(function (sp) {
+      if (pjaxScriptPromises[sp]) return pjaxScriptPromises[sp];
+      var already = false;
+      document.querySelectorAll("script[src]").forEach(function (s) {
+        if (assetPathname(s.getAttribute("src")) === sp) already = true;
+      });
+      if (already) return Promise.resolve();
+      var p = new Promise(function (resolve, reject) {
+        var s = document.createElement("script");
+        s.src = sp;
+        s.async = false;
+        s.addEventListener("load", function () { resolve(); }, { once: true });
+        s.addEventListener("error", function () {
+          delete pjaxScriptPromises[sp];
+          s.remove();
+          reject(new Error("script load failed: " + sp));
+        }, { once: true });
+        (document.head || document.documentElement).appendChild(s);
+      });
+      pjaxScriptPromises[sp] = p;
+      return p;
+    });
+    return Promise.all(promises);
+  }
+
+  function checkDocumentCompatibility(freshDoc) {
+    if (!freshDoc || !freshDoc.getElementById("main") || !freshDoc.getElementById("nav-rail")) {
+      return { compatible: false, missingScripts: [] };
+    }
     var curBase = readBase();
     var freshBase = readBase(freshDoc);
-    if (curBase !== freshBase) return false;
+    if (curBase !== freshBase) return { compatible: false, missingScripts: [] };
     // Signed-in state must match so passkey.js / optimistic.js and rail controls stay in sync.
-    var curSignedIn = !!document.querySelector('meta[name="mixtape-csrf"]');
-    var freshSignedIn = !!freshDoc.querySelector('meta[name="mixtape-csrf"]');
-    if (curSignedIn !== freshSignedIn) return false;
+    var curSignedIn = isSignedIn();
+    var freshSignedIn = freshDoc.body && freshDoc.body.hasAttribute("data-signed-in")
+      ? freshDoc.body.getAttribute("data-signed-in") === "1"
+      : !!freshDoc.querySelector('meta[name="mixtape-csrf"]');
+    if (curSignedIn !== freshSignedIn) return { compatible: false, missingScripts: [] };
 
-    // Never swap a page containing an inline script.
-    if (freshDoc.querySelector("script:not([src])")) return false;
+    // Never swap a page containing an inline script or an embedded iframe (which may require
+    // a relaxed frame-src CSP header that the initial document does not carry).
+    if (freshDoc.querySelector("script:not([src])")) return { compatible: false, missingScripts: [] };
+    if (freshDoc.querySelector("#main iframe")) return { compatible: false, missingScripts: [] };
 
     var loadedScripts = Object.create(null);
     document.querySelectorAll("script[src]").forEach(function (s) {
       var p = assetPathname(s.getAttribute("src"));
       if (p) loadedScripts[p] = true;
     });
+    var missingScripts = [];
+    var seenMissing = Object.create(null);
     var freshScripts = freshDoc.querySelectorAll("script[src]");
     for (var i = 0; i < freshScripts.length; i++) {
       var sp = assetPathname(freshScripts[i].getAttribute("src"));
-      if (!sp) return false;
-      if (isPageBoundScript(sp)) return false;
-      if (!loadedScripts[sp]) return false;
+      if (!sp) return { compatible: false, missingScripts: [] };
+      if (isPageBoundScript(sp)) return { compatible: false, missingScripts: [] };
+      if (!loadedScripts[sp]) {
+        if (!isPjaxLoadableScript(sp)) return { compatible: false, missingScripts: [] };
+        if (!seenMissing[sp]) {
+          seenMissing[sp] = true;
+          missingScripts.push(sp);
+        }
+      }
     }
 
     var loadedStyles = Object.create(null);
@@ -3244,25 +3323,27 @@
     var freshStyles = freshDoc.querySelectorAll('link[rel="stylesheet"][href]');
     for (var j = 0; j < freshStyles.length; j++) {
       var lp = assetPathname(freshStyles[j].getAttribute("href"));
-      if (!lp || !loadedStyles[lp]) return false;
+      if (!lp || !loadedStyles[lp]) return { compatible: false, missingScripts: [] };
     }
-    return true;
+    return { compatible: true, missingScripts: missingScripts };
   }
 
   function parseFetchedResult(result) {
     if (!result || result.fallback) return result;
     if (result.parsed) return result;
     var freshDoc = new DOMParser().parseFromString(result.html || "", "text/html");
-    var freshSignedIn = !!freshDoc.querySelector('meta[name="mixtape-csrf"]');
-    var compatible = isCompatibleDocument(freshDoc);
-    if (!compatible) {
-      result.parsed = { compatible: false, doc: null, signedIn: freshSignedIn };
+    var freshSignedIn = freshDoc.body && freshDoc.body.hasAttribute("data-signed-in")
+      ? freshDoc.body.getAttribute("data-signed-in") === "1"
+      : !!freshDoc.querySelector('meta[name="mixtape-csrf"]');
+    var compat = checkDocumentCompatibility(freshDoc);
+    if (!compat.compatible) {
+      result.parsed = { compatible: false, doc: null, signedIn: freshSignedIn, missingScripts: [] };
       result.html = null;
       return result;
     }
     var freshMain = freshDoc.getElementById("main");
     if (!freshMain) {
-      result.parsed = { compatible: false, doc: null, signedIn: freshSignedIn };
+      result.parsed = { compatible: false, doc: null, signedIn: freshSignedIn, missingScripts: [] };
       result.html = null;
       return result;
     }
@@ -3272,7 +3353,8 @@
     result.parsed = {
       compatible: true,
       doc: freshDoc,
-      signedIn: freshSignedIn
+      signedIn: freshSignedIn,
+      missingScripts: compat.missingScripts
     };
     result.html = null;
     return result;
@@ -3668,7 +3750,7 @@
       }
       parseFetchedResult(result);
       var parsed = result.parsed;
-      var curSignedIn = !!document.querySelector('meta[name="mixtape-csrf"]');
+      var curSignedIn = isSignedIn();
       if (!parsed || !parsed.compatible || !parsed.doc || parsed.signedIn !== curSignedIn) {
         fallback(result.finalUrl || u.href);
         return;
@@ -3709,13 +3791,25 @@
       if (Number.isFinite(uiGen) && (lastKnownGen === null || uiGen > lastKnownGen)) {
         lastKnownGen = uiGen;
       }
-      document.dispatchEvent(new CustomEvent("mixtape:pjax", {
-        detail: {
-          url: window.location.href,
-          hasUIGen: hasUIGen,
-          uiGen: Number.isFinite(uiGen) ? uiGen : null
-        }
-      }));
+      var dispatchPjax = function () {
+        document.dispatchEvent(new CustomEvent("mixtape:pjax", {
+          detail: {
+            url: window.location.href,
+            hasUIGen: hasUIGen,
+            uiGen: Number.isFinite(uiGen) ? uiGen : null
+          }
+        }));
+      };
+      var missing = parsed.missingScripts || [];
+      if (missing.length > 0) {
+        ensureScriptsLoaded(missing).then(function () {
+          if (seq === navSeq) dispatchPjax();
+        }, function () {
+          if (seq === navSeq) dispatchPjax();
+        });
+      } else {
+        dispatchPjax();
+      }
     }, function () {
       if (navController === controller) navController = null;
       if (seq === navSeq) fallback(u.href);
@@ -3733,6 +3827,10 @@
       return;
     }
     var u = warmQueue.shift();
+    if (!u || !isEligiblePath(u.pathname) || isSignedOutWarmBlocked(u.pathname)) {
+      pumpWarmup(seq);
+      return;
+    }
     var key = cacheKey(u);
     if (key === currentPathSearch || (cache.has(key) && Date.now() - cache.get(key).ts <= PREFETCH_TTL_MS)) {
       pumpWarmup(seq);
@@ -3743,7 +3841,7 @@
     entry.promise.then(function (result) {
       if (warmInFlight.get(key) === entry) warmInFlight.delete(key);
       if (seq !== warmSeq || !warmActive) return;
-      var curSignedIn = !!document.querySelector('meta[name="mixtape-csrf"]');
+      var curSignedIn = isSignedIn();
       var authMismatch = false;
       if (result && result.parsed) {
         authMismatch = result.parsed.signedIn !== curSignedIn;
@@ -3782,6 +3880,7 @@
     document.querySelectorAll("#nav-rail a[href]").forEach(function (a) {
       var u = eligibleLink(a);
       if (!u) return;
+      if (isSignedOutWarmBlocked(u.pathname)) return;
       var key = cacheKey(u);
       if (seen[key]) return;
       seen[key] = true;
@@ -3827,7 +3926,7 @@
     }
     hoveredLink = a;
     var u = eligibleLink(a);
-    if (!u || cacheKey(u) === currentPathSearch) return;
+    if (!u || isSignedOutWarmBlocked(u.pathname) || cacheKey(u) === currentPathSearch) return;
     hoverTimer = window.setTimeout(function () {
       hoverTimer = 0;
       if (hoveredLink === a && !document.documentElement.hasAttribute("data-saving")) {
@@ -3852,7 +3951,7 @@
     if (!hasShell() || document.documentElement.hasAttribute("data-saving")) return;
     var a = event.target && event.target.closest ? event.target.closest("a[href]") : null;
     var u = eligibleLink(a);
-    if (!u || cacheKey(u) === currentPathSearch) return;
+    if (!u || isSignedOutWarmBlocked(u.pathname) || cacheKey(u) === currentPathSearch) return;
     if (hoverTimer) {
       window.clearTimeout(hoverTimer);
       hoverTimer = 0;
@@ -3899,8 +3998,33 @@
     }
   });
 
+  // Intercept GET scope/machine switcher forms (#scope-pick / #machine-pick) so switching
+  // scope on /instructions, /memory, /skills swaps <main> via PJAX without full reload.
+  document.addEventListener("submit", function (event) {
+    if (event.defaultPrevented) return;
+    var form = event.target;
+    if (!form || form.tagName !== "FORM") return;
+    if (!form.classList.contains("scope")) return;
+    var method = (form.getAttribute("method") || "get").toLowerCase();
+    if (method !== "get") return;
+    if (!hasShell() || document.documentElement.hasAttribute("data-saving")) return;
+    var action = form.getAttribute("action") || window.location.pathname;
+    var u = sameOriginURL(action);
+    if (!u || !isEligiblePath(u.pathname)) return;
+    var qs = new URLSearchParams(new FormData(form)).toString();
+    u.search = qs ? ("?" + qs) : "";
+    event.preventDefault();
+    navigate(u, false, null);
+  });
+
   // Invalidate in-memory prefetch cache immediately on any mutation or live event.
-  document.addEventListener("submit", clearCache, true);
+  document.addEventListener("submit", function (event) {
+    var form = event.target;
+    if (form && form.tagName === "FORM" && form.classList.contains("scope") && ((form.getAttribute("method") || "get").toLowerCase() === "get")) {
+      return;
+    }
+    clearCache();
+  }, true);
   document.addEventListener("change", function (event) {
     var el = event.target;
     if (!el || !el.closest) return;

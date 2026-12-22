@@ -2,6 +2,8 @@
 // Served from /static/<ver>/agents.js — strict CSP, zero inline styles, zero innerHTML.
 (function () {
   "use strict";
+  if (window.__mixtapeAgentsJSLoaded) return;
+  window.__mixtapeAgentsJSLoaded = true;
 
   var SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -1475,10 +1477,17 @@
     }
   });
 
+  function onAgentsPjax() {
+    signInState.open = false;
+    migState.open = false;
+    pushState.open = false;
+    initDiscoveryCards();
+  }
+
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", initDiscoveryCards);
   } else {
     initDiscoveryCards();
   }
-  document.addEventListener("mixtape:pjax", initDiscoveryCards);
+  document.addEventListener("mixtape:pjax", onAgentsPjax);
 })();

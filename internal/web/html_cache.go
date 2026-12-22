@@ -398,7 +398,13 @@ func (s *Server) computeLiveStateFP(route string) uint64 {
 	if route == "/" && s.state.Cookies != nil {
 		if idx, err := s.state.Cookies.Index(); err == nil {
 			writeU64(idx.Generation)
+			writeU64(idx.Policy.Version)
 			writeU64(uint64(len(idx.Domains)))
+			synced := countSyncedCookieDomains(idx, s.state.Cookies.HubHost())
+			if synced < 0 {
+				synced = 0
+			}
+			writeU64(uint64(synced))
 		}
 	}
 

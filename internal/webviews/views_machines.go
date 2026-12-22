@@ -7,9 +7,11 @@ import (
 
 // ClientNote is one fault reported by a paired machine on machines_list.html.
 type ClientNote struct {
-	Headline   string
-	DetailText string
-	Whole      bool
+	Headline        string
+	DetailText      string
+	RecoveryNote    string
+	RecoveryCommand string
+	Whole           bool
 }
 
 // Detail returns the full detail sentence for an expandable fault note.

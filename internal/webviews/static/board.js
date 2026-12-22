@@ -7,15 +7,19 @@
 
   var activeTab = root.getAttribute("data-active-tab") || "needs";
   var activeFeature = root.getAttribute("data-active-feature") || "";
-  var activeCardId = null;
-  var openReaderKey = null;
-  var openDoneReaderKey = null;
+  var activeCardId = root.getAttribute("data-active-need") || null;
+  var initialReaderKey = root.getAttribute("data-open-reader-key") || null;
+  var openReaderKey = (activeTab === "running" && initialReaderKey) ? initialReaderKey : null;
+  var openDoneReaderKey = (activeTab === "done" && initialReaderKey) ? initialReaderKey : null;
   var activityOpen = false;
   var answeredIds = {};
   var sessionReplies = [];
   var toastTimer = 0;
   var refreshing = false;
   var pendingRefresh = false;
+  var needCache = {};
+  var needInFlight = {};
+  var readerInFlight = {};
 
   function showToast(msg) {
     var bar = root.querySelector("[data-board-toast]");
@@ -325,6 +329,141 @@
     }
   }
 
+  function buildBoardFetchURL(extraParams) {
+    try {
+      var u = new URL(window.location.href);
+      u.searchParams.delete("need");
+      u.searchParams.delete("reader");
+      if (extraParams) {
+        Object.keys(extraParams).forEach(function (k) {
+          if (extraParams[k]) u.searchParams.set(k, extraParams[k]);
+        });
+      }
+      return u.href;
+    } catch (_) {
+      return window.location.href;
+    }
+  }
+
+  function applyHydratedNeedCard(targetCard, sourceCard) {
+    if (!targetCard || !sourceCard) return;
+    var imported = document.importNode(sourceCard, true);
+    imported.hidden = targetCard.hidden;
+    imported.removeAttribute("data-need-lazy");
+    targetCard.replaceWith(imported);
+    if (!imported.hidden) {
+      var ta = imported.querySelector("textarea.board-reply-input");
+      if (ta) autoGrowTextarea(ta);
+    }
+  }
+
+  function fetchNeedCard(needId, hydrateImmediately) {
+    if (!needId || !window.fetch || !window.DOMParser) return;
+    if (needCache[needId]) {
+      if (hydrateImmediately) {
+        var cachedCards = allNeedCards();
+        for (var c = 0; c < cachedCards.length; c++) {
+          if (cachedCards[c].getAttribute("data-need-id") === needId && cachedCards[c].hasAttribute("data-need-lazy")) {
+            applyHydratedNeedCard(cachedCards[c], needCache[needId]);
+            break;
+          }
+        }
+      }
+      return;
+    }
+    if (needInFlight[needId]) return;
+    needInFlight[needId] = true;
+    fetch(buildBoardFetchURL({ need: needId }), {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store"
+    }).then(function (res) {
+      return res.ok ? res.text() : null;
+    }).then(function (html) {
+      delete needInFlight[needId];
+      if (!root.isConnected || !html) return;
+      var doc = new DOMParser().parseFromString(html, "text/html");
+      doc.querySelectorAll("script").forEach(function (s) { s.remove(); });
+      var fresh = null;
+      doc.querySelectorAll("[data-need-card]").forEach(function (c) {
+        if (c.getAttribute("data-need-id") === needId && !c.hasAttribute("data-need-lazy")) {
+          fresh = c;
+        }
+      });
+      if (!fresh) return;
+      needCache[needId] = fresh;
+      if (hydrateImmediately || activeCardId === needId) {
+        var cards = allNeedCards();
+        for (var i = 0; i < cards.length; i++) {
+          if (cards[i].getAttribute("data-need-id") === needId && cards[i].hasAttribute("data-need-lazy")) {
+            applyHydratedNeedCard(cards[i], fresh);
+            break;
+          }
+        }
+      }
+    }).catch(function () {
+      delete needInFlight[needId];
+    });
+  }
+
+  function ensureNeedHydrated(card, cards, currentIdx) {
+    if (!card) return;
+    var needId = card.getAttribute("data-need-id") || "";
+    if (needId && card.hasAttribute("data-need-lazy")) {
+      fetchNeedCard(needId, true);
+    }
+    if (cards && currentIdx + 1 < cards.length) {
+      var nextCard = cards[currentIdx + 1];
+      var nextId = nextCard && nextCard.getAttribute("data-need-id");
+      if (nextId && nextCard.hasAttribute("data-need-lazy") && !needCache[nextId] && !needInFlight[nextId]) {
+        fetchNeedCard(nextId, false);
+      }
+    }
+  }
+
+  function loadReaderSheetOnDemand(key, isDone) {
+    if (!key || !window.fetch || !window.DOMParser) return;
+    var flightKey = (isDone ? "done:" : "run:") + key;
+    if (readerInFlight[flightKey]) return;
+    readerInFlight[flightKey] = true;
+    var params = { reader: key };
+    if (isDone) params.tab = "done";
+    else params.tab = "running";
+    fetch(buildBoardFetchURL(params), {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store"
+    }).then(function (res) {
+      return res.ok ? res.text() : null;
+    }).then(function (html) {
+      delete readerInFlight[flightKey];
+      if (!root.isConnected || !html) return;
+      var doc = new DOMParser().parseFromString(html, "text/html");
+      doc.querySelectorAll("script").forEach(function (s) { s.remove(); });
+      var attr = isDone ? "data-done-reader-sheet" : "data-reader-sheet";
+      var hostSel = isDone ? "[data-done-readers]" : "[data-running-readers]";
+      var fresh = null;
+      doc.querySelectorAll("[" + attr + "]").forEach(function (s) {
+        if (s.getAttribute(attr) === key) fresh = s;
+      });
+      if (!fresh) return;
+      var host = root.querySelector(hostSel);
+      if (!host) return;
+      var existing = null;
+      host.querySelectorAll("[" + attr + "]").forEach(function (s) {
+        if (s.getAttribute(attr) === key) existing = s;
+      });
+      var imported = document.importNode(fresh, true);
+      if (existing) existing.replaceWith(imported);
+      else host.appendChild(imported);
+      syncReaderState();
+      var sBody = imported.querySelector(".board-card-body");
+      if (sBody) sBody.scrollTop = 0;
+    }).catch(function () {
+      delete readerInFlight[flightKey];
+    });
+  }
+
   function syncReaderState() {
     var listEl = root.querySelector("[data-running-list]");
     var readersHost = root.querySelector("[data-running-readers]");
@@ -338,7 +477,6 @@
             break;
           }
         }
-        if (!matched) openReaderKey = null;
       }
       if (matched) {
         listEl.hidden = true;
@@ -346,6 +484,8 @@
         sheets.forEach(function (sheet) { sheet.hidden = sheet !== matched; });
         var ta = matched.querySelector("textarea.board-reply-input");
         if (ta) autoGrowTextarea(ta);
+      } else if (openReaderKey) {
+        loadReaderSheetOnDemand(openReaderKey, false);
       } else {
         listEl.hidden = false;
         readersHost.hidden = true;
@@ -365,12 +505,13 @@
             break;
           }
         }
-        if (!matchedDone) openDoneReaderKey = null;
       }
       if (matchedDone) {
         doneListEl.hidden = true;
         doneReadersHost.hidden = false;
         doneSheets.forEach(function (sheet) { sheet.hidden = sheet !== matchedDone; });
+      } else if (openDoneReaderKey) {
+        loadReaderSheetOnDemand(openDoneReaderKey, true);
       } else {
         doneListEl.hidden = false;
         doneReadersHost.hidden = true;
@@ -489,6 +630,7 @@
     if (total === 0) {
       renderSessionSentLog();
     } else if (activeCard) {
+      ensureNeedHydrated(activeCard, cards, currentIdx);
       var activeTa = activeCard.querySelector("textarea.board-reply-input");
       if (activeTa) autoGrowTextarea(activeTa);
     }
@@ -1297,8 +1439,18 @@
       var nextCard = incomingCards[i];
       var id = nextCard.getAttribute("data-need-id");
       var curCard = id && existingById[id] ? existingById[id] : null;
+      var incomingIsLazy = nextCard.hasAttribute("data-need-lazy");
       if (curCard) {
-        if (nodesEqualIgnoringDynamic(curCard, nextCard)) {
+        if (incomingIsLazy && !curCard.hasAttribute("data-need-lazy")) {
+          // Keep already-hydrated non-active card intact until refreshed when active.
+          syncCardAttributes(curCard, nextCard);
+          curCard.removeAttribute("data-need-lazy");
+        } else if (curCard.hasAttribute("data-need-lazy") && !incomingIsLazy) {
+          var importedFresh = document.importNode(nextCard, true);
+          importedFresh.hidden = curCard.hidden;
+          curCard.replaceWith(importedFresh);
+          curCard = importedFresh;
+        } else if (nodesEqualIgnoringDynamic(curCard, nextCard)) {
           syncCsrfInputs(curCard, nextCard);
         } else {
           patchThreadCardInPlace(curCard, nextCard);
@@ -1452,7 +1604,12 @@
 
     pendingRefresh = false;
     refreshing = true;
-    fetch(window.location.href, {
+    needCache = {};
+    var fetchParams = {};
+    if (activeCardId) fetchParams.need = activeCardId;
+    var activeReader = activeTab === "running" ? openReaderKey : (activeTab === "done" ? openDoneReaderKey : null);
+    if (activeReader) fetchParams.reader = activeReader;
+    fetch(buildBoardFetchURL(fetchParams), {
       method: "GET",
       credentials: "same-origin",
       cache: "no-store"

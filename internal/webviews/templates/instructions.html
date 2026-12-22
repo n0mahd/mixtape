@@ -59,8 +59,9 @@
                 <span class="row-title-line">
                   <span class="row-name mono-name">{{.Title}}</span>
                   <span class="badge badge-muted">{{.Machine}}</span>
+                  {{if .ReceivedLabel}}<span class="row-meta">{{.ReceivedLabel}}</span>{{end}}
                 </span>
-                <span class="row-desc mono">{{.Found}}</span>
+                <span class="row-desc"><span class="mono">{{.Found}}</span>{{if .Description}} · {{.Description}}{{end}}</span>
               </span>
               {{if not .Risk.IsEmpty}}<span class="row-flag risk-flag" title="{{.Risk.Summary}}">{{template "flag_icon.html" $}}<span class="risk-text">{{.Risk.Summary}}</span></span>{{end}}
               {{if .Same}}<span class="row-kind">Already in Global</span>{{end}}

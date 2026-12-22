@@ -70,7 +70,7 @@
             <td class="col-tool"><span class="activity-server mono">{{$r.Server}}</span><span class="activity-sep" aria-hidden="true">·</span><span class="activity-tool mono">{{$r.Tool}}</span></td>
             <td class="col-machine">{{$r.Machine}}</td>
             <td class="col-verdict"><span class="badge {{$r.VerdictClass}}">{{$r.VerdictLabel}}</span></td>
-            <td class="col-duration mono muted">{{$r.Duration}}</td>
+            <td class="col-duration mono muted">{{if $r.Duration}}{{$r.Duration}}{{else}}—{{end}}</td>
             <td class="col-detail{{if and (not $r.Reason) (not $r.CallRef)}} col-detail-empty{{end}}">{{if $r.Reason}}<span class="activity-reason">{{$r.Reason}}</span>{{end}}{{if $r.CallRef}}<span class="activity-ref mono muted">{{$r.CallRef}}</span>{{end}}{{if and (not $r.Reason) (not $r.CallRef)}}<span class="muted">—</span>{{end}}</td>
           </tr>
           {{end}}

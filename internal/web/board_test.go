@@ -176,10 +176,14 @@ func TestBoardFullPageReaderAndActions(t *testing.T) {
 		t.Fatalf("StoreContext running: %v", err)
 	}
 
-	// 1. Default GET /board hydrates full Markdown, strips XSS/external img, shows earlier fold, and falls back gracefully.
+	// 1. Default GET /board hydrates active card 1 Markdown, strips XSS/external img, shows earlier fold,
+	//    renders exactly one <h1>, and keeps non-active cards & reader sheets lazy until requested.
 	res, body := env.do(http.MethodGet, "/board", nil, map[string]string{"Accept": "text/html"})
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("GET /board status = %d", res.StatusCode)
+	}
+	if h1s := strings.Count(body, "<h1"); h1s != 1 {
+		t.Errorf("GET /board rendered %d <h1> elements, want exactly 1", h1s)
 	}
 	for _, want := range []string{
 		`data-active-tab="needs"`,
@@ -189,18 +193,37 @@ func TestBoardFullPageReaderAndActions(t *testing.T) {
 		`target="_blank" rel="noopener noreferrer">Design doc</a>`,
 		`Earlier in thread (1 message)`,
 		`Check the cache invalidation options and show a table.`,
-		`Legacy <strong>markdown</strong> snippet fallback.`,
-		`Open in T3 Code on studio-mac to respond to this item.`,
+		`data-need-id="need-fallback-2"`,
+		`data-need-lazy="1"`,
 		`perf/cache-invalidation`,
 		`PR #412`,
 		`1 running · 2 subagents`,
 		`Ready to deploy`,
-		`Running <strong>18 E2E search tests</strong> across desktop &amp; phone.`,
 		`Completed Safari sticky header fix`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET /board missing %q", want)
 		}
+	}
+	// On-demand hydration of Card 2 (?need=need-fallback-2) and Running reader (?reader=thr:studio-mac:thr-running-1).
+	resCard2, bodyCard2 := env.do(http.MethodGet, "/board?need=need-fallback-2", nil, map[string]string{"Accept": "text/html"})
+	if resCard2.StatusCode != http.StatusOK {
+		t.Fatalf("GET /board?need=need-fallback-2 status = %d", resCard2.StatusCode)
+	}
+	for _, want := range []string{
+		`Legacy <strong>markdown</strong> snippet fallback.`,
+		`Open in T3 Code on studio-mac to respond to this item.`,
+	} {
+		if !strings.Contains(bodyCard2, want) {
+			t.Errorf("GET /board?need=need-fallback-2 missing %q", want)
+		}
+	}
+	resRunReader, bodyRunReader := env.do(http.MethodGet, "/board?tab=running&reader=thr:studio-mac:thr-running-1", nil, map[string]string{"Accept": "text/html"})
+	if resRunReader.StatusCode != http.StatusOK {
+		t.Fatalf("GET /board running reader status = %d", resRunReader.StatusCode)
+	}
+	if !strings.Contains(bodyRunReader, `Running <strong>18 E2E search tests</strong> across desktop &amp; phone.`) {
+		t.Errorf("GET /board running reader missing hydrated thread context")
 	}
 	for _, bad := range []string{
 		"<script>alert('xss')</script>",
@@ -427,11 +450,18 @@ func TestBoardV2CalmUXCoordinatedVsPlainProject(t *testing.T) {
 		`Hidden token`,
 		`A sensitive token was automatically hidden.`,
 		`Shipped &amp; live`,
-		`Verified before shipping`,
 	} {
 		if !strings.Contains(bodyCoord, want) {
 			t.Errorf("coordinated /board missing %q", want)
 		}
+	}
+	// On-demand Done reader sheet hydrates "Verified before shipping".
+	resDoneReader, bodyDoneReader := env.do(http.MethodGet, "/board?tab=done&project=Pulse+Sync&reader=done:studio-mac:0", nil, map[string]string{"Accept": "text/html"})
+	if resDoneReader.StatusCode != http.StatusOK {
+		t.Fatalf("GET coordinated done reader status = %d", resDoneReader.StatusCode)
+	}
+	if !strings.Contains(bodyDoneReader, `Verified before shipping`) {
+		t.Errorf("coordinated /board done reader missing Verified before shipping")
 	}
 	for _, bad := range []string{
 		"coord.db",
@@ -509,5 +539,122 @@ func TestBoardV2CalmUXCoordinatedVsPlainProject(t *testing.T) {
 	}
 	if strings.Contains(bodyWS, `feature=ws-`) || strings.Contains(bodyWS, `data-feature-card="ws-`) || strings.Contains(bodyWS, `data-feature="ws-`) {
 		t.Errorf("rendered HTML leaked ws- prefix into feature filter links/slugs")
+	}
+}
+
+func TestBoardMarkdownStrippingSharedThreadDedupAndSingleH1(t *testing.T) {
+	t.Parallel()
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	sharedCtx := board.ThreadContext{
+		ThreadID: "thr-shared-1",
+		Messages: []board.ThreadContextMessage{
+			{ID: "m1", Role: "assistant", Text: "Shared coordinator summary across multiple items.", CreatedAt: "1m ago"},
+		},
+		TotalTurns: 1,
+	}
+	ctxBytes, err := json.Marshal(sharedCtx)
+	if err != nil {
+		t.Fatalf("marshal context: %v", err)
+	}
+	sum := sha256.Sum256(ctxBytes)
+	ctxSHA := hex.EncodeToString(sum[:])
+
+	rep := board.MachineReport{
+		SchemaVersion:        board.SchemaVersion,
+		MachineID:            "studio-mac",
+		MachineName:          "studio-mac",
+		CollectedAt:          1_800_000_000,
+		RemoteActionsEnabled: true,
+		Projects:             []board.Project{{ProjectID: "p-1", Title: "mixtape", RepoName: "mixtape", HasBoardMd: true}},
+		Threads: []board.Thread{
+			{
+				ThreadID:   "thr-shared-1",
+				ProjectID:  "p-1",
+				Title:      "Fix `board.js` *scroll* bug",
+				Status:     board.ThreadWaitingOnYou,
+				UpdatedAt:  "1m ago",
+				ContextRef: &board.ThreadContextRef{SHA256: ctxSHA, MessageCount: 1, ByteLen: len(ctxBytes)},
+			},
+		},
+		WaitingOnYou: []board.NeedItem{
+			{
+				ID:             "need-shared-a",
+				MachineID:      "studio-mac",
+				MachineName:    "studio-mac",
+				ProjectTitle:   "mixtape",
+				ThreadID:       "thr-shared-1",
+				Headline:       "Approve `Track A` **migration**?",
+				ContextSnippet: "Specific prompt for Track A only.",
+				Kind:           board.BlockerAssistantQuestion,
+				CanReplyViaCLI: true,
+				UpdatedAt:      "1m ago",
+				SourcePriority: 10,
+			},
+			{
+				ID:             "need-shared-b",
+				MachineID:      "studio-mac",
+				MachineName:    "studio-mac",
+				ProjectTitle:   "mixtape",
+				ThreadID:       "thr-shared-1",
+				Headline:       "Approve `Track B` *rollout*?",
+				ContextSnippet: "Specific prompt for Track B only.",
+				Kind:           board.BlockerAssistantQuestion,
+				CanReplyViaCLI: true,
+				UpdatedAt:      "2m ago",
+				SourcePriority: 20,
+			},
+		},
+		RecentDone: []board.DoneItem{
+			{
+				ID:          "T-300",
+				ProjectID:   "p-1",
+				Title:       "Ship `mixtape.js` *PJAX* fixes",
+				CompletedAt: strPtr("10m ago"),
+			},
+		},
+	}
+	if _, err := env.state.Board.UpsertReport(rep); err != nil {
+		t.Fatalf("UpsertReport: %v", err)
+	}
+	if err := env.state.Board.StoreContext("studio-mac", ctxSHA, ctxBytes); err != nil {
+		t.Fatalf("StoreContext: %v", err)
+	}
+
+	resA, bodyA := env.do(http.MethodGet, "/board", nil, map[string]string{"Accept": "text/html"})
+	if resA.StatusCode != http.StatusOK {
+		t.Fatalf("GET /board status = %d", resA.StatusCode)
+	}
+	if h1s := strings.Count(bodyA, "<h1"); h1s != 1 {
+		t.Errorf("GET /board h1 count = %d, want 1", h1s)
+	}
+	for _, want := range []string{
+		"Approve Track A migration?",
+		"Ship mixtape.js PJAX fixes",
+		"Specific prompt for Track A only.",
+		"Shared coordinator summary across multiple items.",
+	} {
+		if !strings.Contains(bodyA, want) {
+			t.Errorf("GET /board missing %q", want)
+		}
+	}
+	for _, bad := range []string{
+		"Approve `Track A`",
+		"**migration**",
+		"Ship `mixtape.js`",
+		"*PJAX*",
+	} {
+		if strings.Contains(bodyA, bad) {
+			t.Errorf("GET /board leaked raw markdown %q", bad)
+		}
+	}
+
+	resB, bodyB := env.do(http.MethodGet, "/board?need=need-shared-b", nil, map[string]string{"Accept": "text/html"})
+	if resB.StatusCode != http.StatusOK {
+		t.Fatalf("GET /board?need=need-shared-b status = %d", resB.StatusCode)
+	}
+	if !strings.Contains(bodyB, "Approve Track B rollout?") || !strings.Contains(bodyB, "Specific prompt for Track B only.") {
+		t.Errorf("GET /board?need=need-shared-b did not isolate Track B copy")
 	}
 }

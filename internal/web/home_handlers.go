@@ -97,7 +97,7 @@ func (s *Server) handleOverviewInner(w http.ResponseWriter, r *http.Request) {
 	if s.state.Writer != nil && s.state.Writer.Settings().Cookies && s.state.Cookies != nil {
 		cookieCount := 0
 		if idx, iErr := s.state.Cookies.Index(); iErr == nil {
-			cookieCount = len(idx.Domains)
+			cookieCount = countSyncedCookieDomains(idx, s.state.Cookies.HubHost())
 		}
 		tiles = append(tiles, webviews.Tile{
 			Stripe: webviews.Stripe("/cookies"),
@@ -412,7 +412,7 @@ func (s *Server) handleOverviewInner(w http.ResponseWriter, r *http.Request) {
 			for _, item := range rep.WaitingOnYou {
 				count++
 				if topHeadline == "" {
-					topHeadline = item.Headline
+					topHeadline = stripInlineMarkdown(item.Headline)
 					if item.ProjectTitle != "" && rep.MachineName != "" {
 						topContext = item.ProjectTitle + " · " + rep.MachineName
 					} else if item.ProjectTitle != "" {
@@ -466,6 +466,26 @@ type persistedAutoReviewItem struct {
 	Href    string   `json:"href"`
 }
 
+func (s *Server) readPersistedAutoReview() ([]persistedAutoReviewItem, time.Time) {
+	if s.state == nil || s.state.Writer == nil || s.state.Writer.StateDir == "" {
+		return nil, time.Time{}
+	}
+	reviewPath := filepath.Join(s.state.Writer.StateDir, autoReviewFileName)
+	raw, err := safefs.ReadBoundedRegular(reviewPath, maxAutoReviewBytes)
+	if err != nil {
+		return nil, time.Time{}
+	}
+	var items []persistedAutoReviewItem
+	if json.Unmarshal(raw, &items) != nil || len(items) == 0 {
+		return nil, time.Time{}
+	}
+	var modTime time.Time
+	if info, sErr := os.Stat(reviewPath); sErr == nil {
+		modTime = info.ModTime().UTC()
+	}
+	return items, modTime
+}
+
 func (s *Server) overviewHeldUpdates(snap *hubapi.Snapshot) []webviews.HeldUpdate {
 	if snap == nil || snap.Catalog == nil {
 		return nil
@@ -477,31 +497,25 @@ func (s *Server) overviewHeldUpdates(snap *hubapi.Snapshot) []webviews.HeldUpdat
 	seen := make(map[string]struct{})
 	var out []webviews.HeldUpdate
 
-	if s.state != nil && s.state.Writer != nil && s.state.Writer.StateDir != "" {
-		reviewPath := filepath.Join(s.state.Writer.StateDir, autoReviewFileName)
-		if raw, err := safefs.ReadBoundedRegular(reviewPath, maxAutoReviewBytes); err == nil {
-			var items []persistedAutoReviewItem
-			if json.Unmarshal(raw, &items) == nil {
-				for _, it := range items {
-					k := it.HomeKey + "/" + it.Name
-					sk, live := liveSkills[k]
-					if !live {
-						continue
-					}
-					if _, dup := seen[k]; dup {
-						continue
-					}
-					seen[k] = struct{}{}
-					href := fmt.Sprintf("/skills/%s/%s/update", skillHomeKey(sk.Home), sk.Name.String())
-					out = append(out, webviews.HeldUpdate{
-						Name:   it.Name,
-						Href:   href,
-						Reason: it.Reason,
-						Source: it.Source,
-						Flags:  it.Flags,
-					})
-				}
+	if items, _ := s.readPersistedAutoReview(); len(items) > 0 {
+		for _, it := range items {
+			k := it.HomeKey + "/" + it.Name
+			sk, live := liveSkills[k]
+			if !live {
+				continue
 			}
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
+			href := fmt.Sprintf("/skills/%s/%s/update", skillHomeKey(sk.Home), sk.Name.String())
+			out = append(out, webviews.HeldUpdate{
+				Name:   it.Name,
+				Href:   href,
+				Reason: it.Reason,
+				Source: normalizeGitHubSourceDisplay(it.Source),
+				Flags:  it.Flags,
+			})
 		}
 	}
 

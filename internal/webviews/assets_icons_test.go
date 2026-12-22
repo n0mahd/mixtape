@@ -313,6 +313,13 @@ func TestIconsAndSpriteParity(t *testing.T) {
 		}
 	}
 
+	if Icon(kernel.HarnessClaudeCode) == Icon(kernel.HarnessClaudeDesktop) {
+		t.Errorf("Icon(HarnessClaudeCode) must be visually distinct from Icon(HarnessClaudeDesktop)")
+	}
+	if SpriteID(kernel.HarnessClaudeCode) == SpriteID(kernel.HarnessClaudeDesktop) {
+		t.Errorf("SpriteID(HarnessClaudeCode) must be distinct from SpriteID(HarnessClaudeDesktop)")
+	}
+
 	if all := string(AllAgentsMarkSVG()); !strings.Contains(all, "#agent-all") {
 		t.Errorf("AllAgentsMarkSVG() = %q missing #agent-all", all)
 	}

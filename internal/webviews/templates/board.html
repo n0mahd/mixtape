@@ -1,8 +1,8 @@
 {{define "scripts"}}<script src="{{assetURL "board.js"}}" defer></script>
 {{end}}
-{{define "masthead"}}<span id="page-totals" class="sr">{{.Page.Totals}}</span>{{end}}
+{{define "masthead"}}<h1 class="sr">Work Board</h1><span id="page-totals" class="sr">{{.Page.Totals}}</span>{{end}}
 {{define "content"}}
-<div id="board-root" class="board-root" data-board-live data-active-tab="{{.ActiveTab}}" data-active-feature="{{.SelectedFeature}}">
+<div id="board-root" class="board-root" data-board-live data-active-tab="{{.ActiveTab}}" data-active-feature="{{.SelectedFeature}}"{{if .ActiveNeedID}} data-active-need="{{.ActiveNeedID}}"{{end}}{{if .OpenReaderKey}} data-open-reader-key="{{.OpenReaderKey}}"{{end}}>
 
   <header class="board-top-strip" aria-label="Work Board controls">
     <div class="board-seg-well" role="tablist" aria-label="Work queue views">
@@ -74,7 +74,8 @@
       <div class="board-card-wrap" data-deck-wrap{{if not .Needs}} hidden{{end}}>
         <div class="board-needs-stack" data-needs-stack>
           {{range $idx, $item := .Needs}}
-          <article class="board-card" data-need-card data-need-id="{{$item.ID}}" data-project="{{$item.ProjectSlug}}" data-feature="{{$item.FeatureSlug}}" data-machine="{{$item.MachineID}}" data-machine-name="{{$item.MachineName}}" data-kind="{{$item.KindLabel}}" data-updated="{{$item.UpdatedLabel}}" data-headline="{{$item.Headline}}"{{if gt $idx 0}} hidden{{end}}>
+          <article class="board-card" data-need-card data-need-id="{{$item.ID}}" data-project="{{$item.ProjectSlug}}" data-feature="{{$item.FeatureSlug}}" data-machine="{{$item.MachineID}}" data-machine-name="{{$item.MachineName}}" data-kind="{{$item.KindLabel}}" data-updated="{{$item.UpdatedLabel}}" data-headline="{{$item.Headline}}"{{if not $item.Hydrated}} data-need-lazy="1"{{end}}{{if ne $item.ID $.ActiveNeedID}} hidden{{end}}>
+            {{if $item.Hydrated}}
             <header class="board-card-head">
               <div class="board-card-meta-row">
                 {{if $item.FeatureTitle}}<span class="board-feature-chip">{{$item.FeatureTitle}}</span>{{end}}
@@ -86,7 +87,7 @@
                 {{if $item.SubagentsLabel}}<span class="board-meta-sub">{{$item.SubagentsLabel}}</span>{{end}}
                 {{if $item.UpdatedLabel}}<span class="board-meta-time">{{$item.UpdatedLabel}}</span>{{end}}
               </div>
-              <h1 class="board-card-title">{{$item.Headline}}</h1>
+              <h2 class="board-card-title">{{$item.Headline}}</h2>
             </header>
 
             <div class="board-card-body">
@@ -228,6 +229,7 @@
               {{end}}
               {{end}}
             </footer>
+            {{end}}
           </article>
           {{end}}
         </div>
@@ -239,7 +241,7 @@
         <div class="board-calm-head">
           <div class="board-calm-badge" aria-hidden="true">✓</div>
           <div>
-            <h1 class="board-calm-title">No waiting items match this filter.</h1>
+            <h2 class="board-calm-title">No waiting items match this filter.</h2>
             <p class="board-calm-sub">Other projects or machines still have {{.TotalNeedsCount}} open {{if eq .TotalNeedsCount 1}}item{{else}}items{{end}} waiting for you.</p>
           </div>
         </div>
@@ -250,7 +252,7 @@
         <div class="board-calm-head">
           <div class="board-calm-badge" aria-hidden="true">✓</div>
           <div>
-            <h1 class="board-calm-title">All clear — nothing waiting on you.</h1>
+            <h2 class="board-calm-title">All clear — nothing waiting on you.</h2>
             <p class="board-calm-sub">{{if not .Machines}}Paired machines with T3 Code report automatically.{{else}}Everything is moving along.{{end}}</p>
           </div>
         </div>
@@ -414,10 +416,11 @@
         {{end}}
       </div>
 
-      {{/* Running Reader Sheets */}}
-      <div class="board-card-wrap board-reader-host" data-running-readers hidden>
+      {{/* Running Reader Sheets (hydrated on demand via ?reader=<key>) */}}
+      <div class="board-card-wrap board-reader-host" data-running-readers{{if not (and (eq .ActiveTab "running") .OpenReaderKey)}} hidden{{end}}>
         {{range .ReadyToDeploy}}
-        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}" hidden>
+        {{if eq .ReaderKey $.OpenReaderKey}}
+        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
           <header class="board-card-head">
             <div class="board-card-meta-row">
               <button type="button" class="board-tactile-btn board-back-btn" data-close-reader>← Running</button>
@@ -427,7 +430,7 @@
               {{if .PRURL}}<a class="board-meta-pr mono" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if .PRNumber}}PR #{{.PRNumber}}{{else}}View PR{{end}} ↗</a>{{end}}
               {{if .UpdatedLabel}}<span class="board-meta-time">{{.UpdatedLabel}}</span>{{end}}
             </div>
-            <h1 class="board-card-title">{{.Title}}</h1>
+            <h2 class="board-card-title">{{.Title}}</h2>
           </header>
           <div class="board-card-body">
             {{if .Verification}}
@@ -515,9 +518,11 @@
           {{end}}
         </article>
         {{end}}
+        {{end}}
 
         {{range .WorkingRows}}
-        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}" hidden>
+        {{if eq .ReaderKey $.OpenReaderKey}}
+        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
           <header class="board-card-head">
             <div class="board-card-meta-row">
               <button type="button" class="board-tactile-btn board-back-btn" data-close-reader>← Running</button>
@@ -529,7 +534,7 @@
               {{if .SubagentsLabel}}<span class="board-meta-sub">{{.SubagentsLabel}}</span>{{end}}
               {{if .UpdatedLabel}}<span class="board-meta-time">{{.UpdatedLabel}}</span>{{end}}
             </div>
-            <h1 class="board-card-title">{{.Title}}</h1>
+            <h2 class="board-card-title">{{.Title}}</h2>
           </header>
           <div class="board-card-body">
             {{if .Verification}}
@@ -617,16 +622,18 @@
           {{end}}
         </article>
         {{end}}
+        {{end}}
 
         {{range .UpNext}}
-        <article class="board-card is-compact-sheet board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}" hidden>
+        {{if eq .ReaderKey $.OpenReaderKey}}
+        <article class="board-card is-compact-sheet board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
           <header class="board-card-head">
             <div class="board-card-meta-row">
               <button type="button" class="board-tactile-btn board-back-btn" data-close-reader>← Running</button>
               {{if .FeatureTitle}}<span class="board-feature-chip">{{.FeatureTitle}}</span>{{else}}<span class="board-meta-project">{{.ProjectTitle}}</span>{{end}}
               <span class="board-kind-pill">Up next</span>
             </div>
-            <h1 class="board-card-title">{{.Title}}</h1>
+            <h2 class="board-card-title">{{.Title}}</h2>
           </header>
           <div class="board-card-body">
             {{if .LatestMessageHTML}}
@@ -637,9 +644,11 @@
           </div>
         </article>
         {{end}}
+        {{end}}
 
         {{range .RunningThreads}}
-        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}" hidden>
+        {{if eq .ReaderKey $.OpenReaderKey}}
+        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
           <header class="board-card-head">
             <div class="board-card-meta-row">
               <button type="button" class="board-tactile-btn board-back-btn" data-close-reader>← Running</button>
@@ -651,7 +660,7 @@
               {{if .SubagentsLabel}}<span class="board-meta-sub">{{.SubagentsLabel}}</span>{{end}}
               {{if .UpdatedLabel}}<span class="board-meta-time">{{.UpdatedLabel}}</span>{{end}}
             </div>
-            <h1 class="board-card-title">{{.Title}}</h1>
+            <h2 class="board-card-title">{{.Title}}</h2>
           </header>
           <div class="board-card-body">
             {{if .EarlierMessages}}
@@ -729,6 +738,7 @@
           </footer>
           {{end}}
         </article>
+        {{end}}
         {{end}}
       </div>
     </section>
@@ -828,10 +838,11 @@
         </section>
       </div>
 
-      {{/* Done Reader Sheets */}}
-      <div class="board-card-wrap board-reader-host" data-done-readers hidden>
+      {{/* Done Reader Sheets (hydrated on demand via ?reader=<key>) */}}
+      <div class="board-card-wrap board-reader-host" data-done-readers{{if not (and (eq .ActiveTab "done") .OpenReaderKey)}} hidden{{end}}>
         {{range .Done}}
-        <article class="board-card is-compact-sheet board-reader-sheet" data-done-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}" hidden>
+        {{if eq .ReaderKey $.OpenReaderKey}}
+        <article class="board-card is-compact-sheet board-reader-sheet" data-done-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
           <header class="board-card-head">
             <div class="board-card-meta-row">
               <button type="button" class="board-tactile-btn board-back-btn" data-close-done-reader>← Done</button>
@@ -839,7 +850,7 @@
               <span class="board-kind-pill tone-live">{{.ReleaseLabel}}</span>
               {{if .CompletedAt}}<span class="board-meta-time">{{.CompletedAt}}</span>{{end}}
             </div>
-            <h1 class="board-card-title">{{.Title}}</h1>
+            <h2 class="board-card-title">{{.Title}}</h2>
           </header>
           <div class="board-card-body">
             {{if .Verification}}
@@ -862,6 +873,7 @@
             {{end}}
           </div>
         </article>
+        {{end}}
         {{end}}
       </div>
     </section>
