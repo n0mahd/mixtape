@@ -365,6 +365,21 @@ func skillFolderFromLockRecord(rec store.LockRecord, name string) string {
 	return "skills/" + name
 }
 
+func normalizeGitHubSourceDisplay(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if owner, repo, _, _, err := parseGitHubInput(trimmed); err == nil {
+		return owner + "/" + repo
+	}
+	trimmed = strings.TrimPrefix(trimmed, "https://github.com/")
+	trimmed = strings.TrimPrefix(trimmed, "http://github.com/")
+	trimmed = strings.TrimSuffix(trimmed, ".git")
+	trimmed = strings.TrimSuffix(trimmed, "/")
+	return trimmed
+}
+
 func (s *Server) handleSkillUpdatesList(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.state.Snapshot()
 	if err != nil {
@@ -394,9 +409,22 @@ func (s *Server) handleSkillUpdatesList(w http.ResponseWriter, r *http.Request) 
 	}
 	s.skillUpdates.mu.Unlock()
 
+	persistedItems, persistedMod := s.readPersistedAutoReview()
+	persistedByKey := make(map[string]persistedAutoReviewItem, len(persistedItems))
+	for _, it := range persistedItems {
+		k := it.HomeKey + "/" + it.Name
+		if _, dup := persistedByKey[k]; !dup {
+			persistedByKey[k] = it
+		}
+	}
+
 	var rows []webviews.UpdateRow
 	updatable := 0
+	usedPersisted := false
 	for _, sk := range snap.Catalog.Skills {
+		homeStr := skillHomeKey(sk.Home)
+		key := homeStr + "/" + sk.Name.String()
+		persisted, hasPersisted := persistedByKey[key]
 		src := ""
 		if sk.Source != nil {
 			src = *sk.Source
@@ -406,11 +434,12 @@ func (s *Server) handleSkillUpdatesList(w http.ResponseWriter, r *http.Request) 
 				src = rec.Source
 			}
 		}
+		if src == "" && hasPersisted {
+			src = persisted.Source
+		}
 		if src == "" {
 			continue
 		}
-		homeStr := skillHomeKey(sk.Home)
-		key := homeStr + "/" + sk.Name.String()
 		sc := kernel.GlobalScope()
 		var explicit *bool
 		if sk.Home.Kind == catalog.SkillHomeProject {
@@ -454,12 +483,21 @@ func (s *Server) handleSkillUpdatesList(w http.ResponseWriter, r *http.Request) 
 				stateLbl = entry.Detail
 				problem = true
 			}
+		} else if hasPersisted {
+			usedPersisted = true
+			stateLbl = "Held for review"
+			if reason := strings.TrimSpace(persisted.Reason); reason != "" {
+				stateLbl = "Held for review · " + reason
+			}
+			problem = true
+			href = fmt.Sprintf("/skills/%s/%s/update", homeStr, sk.Name.String())
+			updatable++
 		}
 		rows = append(rows, webviews.UpdateRow{
 			Name:         sk.Name.String(),
 			HomeKey:      homeStr,
 			State:        stateLbl,
-			Source:       src,
+			Source:       normalizeGitHubSourceDisplay(src),
 			Problem:      problem,
 			Href:         href,
 			AutoUpdates:  snap.Catalog.Placements.AutoUpdatesSkill(sc, sk.Name),
@@ -469,6 +507,8 @@ func (s *Server) handleSkillUpdatesList(w http.ResponseWriter, r *http.Request) 
 	checkedStr := ""
 	if !checkedAt.IsZero() {
 		checkedStr = checkedAt.UTC().Format("15:04")
+	} else if usedPersisted && !persistedMod.IsZero() {
+		checkedStr = persistedMod.UTC().Format("15:04")
 	}
 	s.renderPage(w, "updates.html", webviews.UpdatesPage{
 		Page:          page,
@@ -688,8 +728,10 @@ func (s *Server) handleSkillUpdatesAllPage(w http.ResponseWriter, r *http.Reques
 	var rows []webviews.UpdatesAllRow
 	applicable, conflicts, flagged, errs := 0, 0, 0, 0
 	idxCounter := 0
+	seenKeys := make(map[string]struct{}, len(cached))
 	for _, k := range order {
 		entry := cached[k]
+		seenKeys[k] = struct{}{}
 		if entry.Status == "up_to_date" || entry.Status == "up_to_date_edited" {
 			continue
 		}
@@ -700,7 +742,7 @@ func (s *Server) handleSkillUpdatesAllPage(w http.ResponseWriter, r *http.Reques
 			Name:        entry.Name.String(),
 			ClassLabel:  entry.ClassLabel,
 			Detail:      entry.Detail,
-			Source:      entry.Source,
+			Source:      normalizeGitHubSourceDisplay(entry.Source),
 			Short:       entry.Short,
 			Href:        fmt.Sprintf("/skills/%s/%s/update", entry.HomeKey, entry.Name.String()),
 			Flags:       entry.Flags,
@@ -724,6 +766,64 @@ func (s *Server) handleSkillUpdatesAllPage(w http.ResponseWriter, r *http.Reques
 		}
 		rows = append(rows, row)
 	}
+
+	if persistedItems, _ := s.readPersistedAutoReview(); len(persistedItems) > 0 {
+		if snap, sErr := s.state.Snapshot(); sErr == nil && snap != nil && snap.Catalog != nil {
+			liveSkills := make(map[string]catalog.Skill, len(snap.Catalog.Skills))
+			for _, sk := range snap.Catalog.Skills {
+				liveSkills[skillHomeKey(sk.Home)+"/"+sk.Name.String()] = sk
+			}
+			var globalLock *store.LockFile
+			var persistedRows []webviews.UpdatesAllRow
+			for _, it := range persistedItems {
+				k := it.HomeKey + "/" + it.Name
+				if _, exists := seenKeys[k]; exists {
+					continue
+				}
+				sk, live := liveSkills[k]
+				if !live {
+					continue
+				}
+				seenKeys[k] = struct{}{}
+				src := strings.TrimSpace(it.Source)
+				if src == "" && sk.Source != nil {
+					src = *sk.Source
+				}
+				if src == "" {
+					if globalLock == nil {
+						globalLock, _ = s.loadGlobalLock()
+					}
+					if rec, okL := s.skillLockRecord(sk, globalLock); okL {
+						src = rec.Source
+					}
+				}
+				detail := strings.TrimSpace(it.Reason)
+				if detail == "" {
+					detail = "Held for review"
+				}
+				homeStr := skillHomeKey(sk.Home)
+				persistedRows = append(persistedRows, webviews.UpdatesAllRow{
+					Key:        k,
+					Name:       sk.Name.String(),
+					ClassLabel: "Flagged",
+					Detail:     detail,
+					Source:     normalizeGitHubSourceDisplay(src),
+					Short:      "Flagged",
+					Href:       fmt.Sprintf("/skills/%s/%s/update", homeStr, sk.Name.String()),
+					Flags:      it.Flags,
+				})
+				flagged++
+			}
+			if len(persistedRows) > 0 {
+				sort.Slice(persistedRows, func(i, j int) bool {
+					return persistedRows[i].Key < persistedRows[j].Key
+				})
+				rows = append(rows, persistedRows...)
+				checked = true
+			}
+		}
+	}
+
 	syncOn := page.Sync != nil && page.Sync.On()
 	s.renderPage(w, "updates_all.html", webviews.UpdatesAllPage{
 		Page:       page,

@@ -239,7 +239,7 @@ func (s *Server) handleHooksPageInner(w http.ResponseWriter, r *http.Request) {
 
 	var remoteHooks []webviews.RemoteOutsideHookRow
 	if s.state.Writer != nil {
-		waitingHooks := s.state.Writer.Proposals.Waiting()
+		waitingHooks := dedupePendingProposals(s.state.Writer.Proposals.Waiting())
 		for _, cl := range s.state.Writer.Clients.List() {
 			if cl.Report == nil || strings.EqualFold(cl.Machine, s.state.HubName) {
 				continue
@@ -2398,7 +2398,7 @@ func (s *Server) handleSubagentsPageInner(w http.ResponseWriter, r *http.Request
 	var remoteOutside []webviews.RemoteOutsideSubagentRow
 	if s.state.Writer != nil {
 		keepItems := snap.Catalog.Placements.Keep.Items
-		waitingSubs := s.state.Writer.Proposals.Waiting()
+		waitingSubs := dedupePendingProposals(s.state.Writer.Proposals.Waiting())
 		seenRemote := make(map[string]struct{})
 		for _, cl := range s.state.Writer.Clients.List() {
 			if cl.Report == nil || strings.EqualFold(cl.Machine, s.state.HubName) {

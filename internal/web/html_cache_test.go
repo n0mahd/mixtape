@@ -680,15 +680,19 @@ func TestHTMLMicroCache_CookiesAndHomeInvalidation(t *testing.T) {
 		t.Fatalf("computeLiveStateFP(/cookies) did not change on Source status mutation")
 	}
 
-	// 5. Home (/) Cookies tile invalidates immediately when synced cookie domains change.
+	// 5. Home (/) Cookies tile agrees with /cookies and invalidates immediately when synced cookie domains change.
+	respHomeBefore := doWhiteBoxGet(t, origin, "/", cookie, "")
+	if respHomeBefore.status != http.StatusOK {
+		t.Fatalf("GET / before cookie keep = %d", respHomeBefore.status)
+	}
+	fpHomeBefore := srv.computeLiveStateFP("/")
 	if err := st.Cookies.Keep("github.com", nil); err != nil {
 		t.Fatalf("Keep github.com: %v", err)
 	}
-	respHomeBefore := doWhiteBoxGet(t, origin, "/", cookie, "")
-	if respHomeBefore.status != http.StatusOK {
-		t.Fatalf("GET / before cookie sync = %d", respHomeBefore.status)
+	fpHomeAfterKeep := srv.computeLiveStateFP("/")
+	if fpHomeAfterKeep == fpHomeBefore {
+		t.Fatalf("computeLiveStateFP(/) did not change after keeping github.com")
 	}
-	fpHomeBefore := srv.computeLiveStateFP("/")
 
 	pushed := []cookies.WireCookie{{
 		Meta: cookies.CookieMeta{
@@ -712,7 +716,7 @@ func TestHTMLMicroCache_CookiesAndHomeInvalidation(t *testing.T) {
 		t.Fatalf("Sync push github.com cookie: %v", err)
 	}
 	fpHomeAfter := srv.computeLiveStateFP("/")
-	if fpHomeAfter == fpHomeBefore {
+	if fpHomeAfter == fpHomeAfterKeep {
 		t.Fatalf("computeLiveStateFP(/) did not change after synced cookie domain was added")
 	}
 	respHomeAfter := doWhiteBoxGet(t, origin, "/", cookie, "")

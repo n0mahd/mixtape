@@ -33,27 +33,28 @@ type HookProposalDetails struct {
 
 // ProposalRow is one staged machine or agent proposal row (used on /proposals, /memory, /skills, /instructions, /subagents, /hooks).
 type ProposalRow struct {
-	ID          string
-	Title       string
-	Description string
-	Kind        string
-	Machine     string
-	Project     string
-	ScopeLabel  string
-	Found       string
-	Dest        string
-	PreviewHTML template.HTML
-	Code        []ProposalCodeFile
-	Diffs       []ProposalDiffBlock
-	Binary      []string
-	Risk        Risk
-	HasScripts  bool
-	Replaces    bool
-	Same        bool
-	IsAgent     bool
-	NeedsTap    bool
-	Blocked     string
-	Hook        *HookProposalDetails
+	ID            string
+	Title         string
+	Description   string
+	Kind          string
+	Machine       string
+	Project       string
+	ScopeLabel    string
+	Found         string
+	ReceivedLabel string
+	Dest          string
+	PreviewHTML   template.HTML
+	Code          []ProposalCodeFile
+	Diffs         []ProposalDiffBlock
+	Binary        []string
+	Risk          Risk
+	HasScripts    bool
+	Replaces      bool
+	Same          bool
+	IsAgent       bool
+	NeedsTap      bool
+	Blocked       string
+	Hook          *HookProposalDetails
 }
 
 // ProposalsSection groups pending proposals for a page.
@@ -258,6 +259,7 @@ type MemoryDetail struct {
 	Host        string
 	Path        string
 	Import      *MemoryImport
+	SigninHref  string
 	CanDelete   bool
 	Links       []LinkRow
 	Backlinks   []string

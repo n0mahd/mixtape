@@ -313,6 +313,13 @@ func TestIconsAndSpriteParity(t *testing.T) {
 		}
 	}
 
+	if Icon(kernel.HarnessClaudeCode) == Icon(kernel.HarnessClaudeDesktop) {
+		t.Errorf("Icon(HarnessClaudeCode) must be visually distinct from Icon(HarnessClaudeDesktop)")
+	}
+	if SpriteID(kernel.HarnessClaudeCode) == SpriteID(kernel.HarnessClaudeDesktop) {
+		t.Errorf("SpriteID(HarnessClaudeCode) must be distinct from SpriteID(HarnessClaudeDesktop)")
+	}
+
 	if all := string(AllAgentsMarkSVG()); !strings.Contains(all, "#agent-all") {
 		t.Errorf("AllAgentsMarkSVG() = %q missing #agent-all", all)
 	}
@@ -380,5 +387,94 @@ func TestMixtapeJSLiveReloadGuardsAgentsModals(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("mixtape.js isBlocked() missing live-reload modal guard %q", want)
 		}
+	}
+}
+
+func TestMixtapeJSPjaxScriptAllowlistAndRejectionFallback(t *testing.T) {
+	t.Parallel()
+
+	asset := LookupAsset("mixtape.js")
+	if asset == nil {
+		t.Fatal("mixtape.js asset missing")
+	}
+	src := string(asset.Raw)
+
+	// 1. Explicit allowlist must permit ONLY agents.js and artifacts.js.
+	allowStart := strings.Index(src, "var PJAX_LOADABLE_SCRIPTS = {")
+	if allowStart < 0 {
+		t.Fatal("mixtape.js missing explicit PJAX_LOADABLE_SCRIPTS allowlist")
+	}
+	allowEnd := strings.Index(src[allowStart:], "};")
+	if allowEnd < 0 {
+		t.Fatal("mixtape.js PJAX_LOADABLE_SCRIPTS missing closing brace")
+	}
+	allowBlock := src[allowStart : allowStart+allowEnd+2]
+	for _, want := range []string{`"agents.js": true`, `"artifacts.js": true`} {
+		if !strings.Contains(allowBlock, want) {
+			t.Errorf("PJAX_LOADABLE_SCRIPTS missing allowlisted entry %q", want)
+		}
+	}
+	for _, forbidden := range []string{"board.js", "this-machine.js", "passkey.js", "optimistic.js", "home-tip.js", "mixtape.js"} {
+		if strings.Contains(allowBlock, forbidden) {
+			t.Errorf("PJAX_LOADABLE_SCRIPTS must not include %q", forbidden)
+		}
+	}
+
+	// 2. isPjaxLoadableScript must check /static/ and PJAX_LOADABLE_SCRIPTS (no generic .js blocklist).
+	fnStart := strings.Index(src, "function isPjaxLoadableScript(")
+	if fnStart < 0 {
+		t.Fatal("mixtape.js missing isPjaxLoadableScript")
+	}
+	fnEnd := strings.Index(src[fnStart:], "function ensureScriptsLoaded(")
+	if fnEnd < 0 {
+		t.Fatal("mixtape.js missing ensureScriptsLoaded after isPjaxLoadableScript")
+	}
+	fnBody := src[fnStart : fnStart+fnEnd]
+	for _, want := range []string{`parsed.segments[0] !== "static"`, "PJAX_LOADABLE_SCRIPTS[base]"} {
+		if !strings.Contains(fnBody, want) {
+			t.Errorf("isPjaxLoadableScript missing strict allowlist check %q", want)
+		}
+	}
+	if strings.Contains(fnBody, `".js"`) {
+		t.Errorf("isPjaxLoadableScript must use explicit allowlist, not generic .js suffix check")
+	}
+
+	// 3. navigate() must fall back to full navigation when ensureScriptsLoaded rejects.
+	navStart := strings.Index(src, "ensureScriptsLoaded(missing).then(")
+	if navStart < 0 {
+		t.Fatal("mixtape.js navigate() missing ensureScriptsLoaded(missing).then(")
+	}
+	navEnd := strings.Index(src[navStart:], "} else {")
+	if navEnd < 0 {
+		t.Fatal("mixtape.js navigate() missing else branch after ensureScriptsLoaded")
+	}
+	navSlice := src[navStart : navStart+navEnd]
+	if !strings.Contains(navSlice, "fallback(result.finalUrl || u.href)") {
+		t.Errorf("navigate() must call fallback(result.finalUrl || u.href) on script load rejection, got:\n%s", navSlice)
+	}
+	if strings.Count(navSlice, "dispatchPjax()") != 1 {
+		t.Errorf("navigate() should call dispatchPjax() only on resolve (not rejection), got:\n%s", navSlice)
+	}
+}
+
+func TestBoardJSReaderOnDemandClearsMissingOrFailedKey(t *testing.T) {
+	t.Parallel()
+
+	asset := LookupAsset("board.js")
+	if asset == nil {
+		t.Fatal("board.js asset missing")
+	}
+	src := string(asset.Raw)
+	start := strings.Index(src, "function loadReaderSheetOnDemand(")
+	if start < 0 {
+		t.Fatal("board.js missing loadReaderSheetOnDemand")
+	}
+	end := strings.Index(src[start:], "function syncReaderState(")
+	if end < 0 {
+		t.Fatal("board.js missing syncReaderState after loadReaderSheetOnDemand")
+	}
+	body := src[start : start+end]
+	if count := strings.Count(body, "clearOpenReaderKey(key, isDone)"); count < 3 {
+		t.Errorf("loadReaderSheetOnDemand should clear open reader key on !html, !fresh, and catch (found %d calls)", count)
 	}
 }

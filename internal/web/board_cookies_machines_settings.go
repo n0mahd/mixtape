@@ -24,6 +24,99 @@ import (
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
+func isItalicOpenBoundary(s string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	prev, _ := utf8.DecodeLastRuneInString(s[:i])
+	return unicode.IsSpace(prev) || strings.ContainsRune("([{\"'“‘—–·>", prev)
+}
+
+func isItalicCloseBoundary(s string, j int) bool {
+	if j+1 >= len(s) {
+		return true
+	}
+	next, size := utf8.DecodeRuneInString(s[j+1:])
+	if unicode.IsSpace(next) || strings.ContainsRune(")]}\"'”’!?,;:—–·…", next) {
+		return true
+	}
+	if next == '.' {
+		if j+1+size >= len(s) {
+			return true
+		}
+		afterDot, _ := utf8.DecodeRuneInString(s[j+1+size:])
+		return unicode.IsSpace(afterDot) || strings.ContainsRune(")]}\"'”’!?,;:—–·…", afterDot)
+	}
+	return false
+}
+
+func stripInlineMarkdown(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	// Replace Markdown links [label](url) -> label.
+	for {
+		openBr := strings.IndexByte(s, '[')
+		if openBr < 0 {
+			break
+		}
+		mid := strings.Index(s[openBr+1:], "](")
+		if mid < 0 {
+			break
+		}
+		mid += openBr + 1
+		closeParen := strings.IndexByte(s[mid+2:], ')')
+		if closeParen < 0 {
+			break
+		}
+		closeParen += mid + 2
+		label := s[openBr+1 : mid]
+		s = s[:openBr] + label + s[closeParen+1:]
+	}
+	// Strip inline code backticks cleanly.
+	s = strings.ReplaceAll(s, "```", "")
+	s = strings.ReplaceAll(s, "`", "")
+	// Strip paired **...** bold markers.
+	for {
+		start := strings.Index(s, "**")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(s[start+2:], "**")
+		if end < 0 {
+			break
+		}
+		end += start + 2
+		s = s[:start] + s[start+2:end] + s[end+2:]
+	}
+	// Strip paired *...* italic markers only on word/whitespace/punctuation boundaries
+	// so glob/path substrings like foo*bar*baz or skills/*/SKILL.md stay intact.
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '*' && i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != '*' && isItalicOpenBoundary(s, i) {
+			end := -1
+			for j := i + 1; j < len(s); j++ {
+				if s[j] == '*' {
+					if s[j-1] != ' ' && s[j-1] != '\t' && s[j-1] != '*' && isItalicCloseBoundary(s, j) {
+						end = j
+					}
+					break
+				}
+			}
+			if end > i+1 {
+				b.WriteString(s[i+1 : end])
+				i = end + 1
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func boardBlockerKindLabel(kind board.BlockerKind) string {
 	switch kind {
 	case board.BlockerApprovalRequest:
@@ -493,13 +586,21 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 		selectedMach = ""
 	}
 	selectedFeature := board.SlugifyWorkstream(strings.TrimSpace(r.URL.Query().Get("feature")))
+	requestedNeed := strings.TrimSpace(r.URL.Query().Get("need"))
+	openReaderKey := strings.TrimSpace(r.URL.Query().Get("reader"))
+	if requestedNeed != "" || openReaderKey != "" {
+		markHTMLNoCache(r.Context())
+	}
 
 	desktopMachineID := s.desktopBoardMachineID(r.Header)
 	now := time.Now().UTC()
 
 	type needSortable struct {
-		priority uint8
-		item     webviews.BoardNeedItem
+		priority     uint8
+		item         webviews.BoardNeedItem
+		ctxRef       *board.ThreadContextRef
+		previewRefs  []board.PreviewRef
+		sharedThread bool
 	}
 
 	var (
@@ -696,6 +797,9 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 					prNum = &n
 				}
 
+				readerKey := fmt.Sprintf("item:%s:%d", rep.MachineID, wsIdx)
+				hydrateThisReader := openReaderKey != "" && openReaderKey == readerKey
+
 				var (
 					threadID     string
 					subagentsLbl string
@@ -717,20 +821,22 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 						if prURL == "" {
 							prURL, prNum = boardFirstPR(th.PullRequests)
 						}
-						fallback := notes
-						if th.LastAssistantSnippet != nil && strings.TrimSpace(*th.LastAssistantSnippet) != "" {
-							fallback = *th.LastAssistantSnippet
+						if hydrateThisReader {
+							fallback := notes
+							if th.LastAssistantSnippet != nil && strings.TrimSpace(*th.LastAssistantSnippet) != "" {
+								fallback = *th.LastAssistantSnippet
+							}
+							latestHTML, earlier, totalTurns, truncated = s.hydrateBoardContext(rep.MachineID, th.ContextRef, fallback)
+							previews = s.buildBoardPreviews(rep.MachineID, th.Previews)
 						}
-						latestHTML, earlier, totalTurns, truncated = s.hydrateBoardContext(rep.MachineID, th.ContextRef, fallback)
-						previews = s.buildBoardPreviews(rep.MachineID, th.Previews)
 					}
 				}
-				if latestHTML == "" && notes != "" {
+				if hydrateThisReader && latestHTML == "" && notes != "" {
 					latestHTML = s.renderBoardMarkdownCached(notes)
 				}
 
 				row := webviews.BoardWorkstreamRow{
-					ReaderKey:            fmt.Sprintf("item:%s:%d", rep.MachineID, wsIdx),
+					ReaderKey:            readerKey,
 					ID:                   ws.ID,
 					MachineID:            rep.MachineID,
 					MachineName:          rep.MachineName,
@@ -738,7 +844,7 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 					ProjectTitle:         pTitle,
 					FeatureSlug:          featureSlug,
 					FeatureTitle:         featureTitle,
-					Title:                ws.Title,
+					Title:                stripInlineMarkdown(ws.Title),
 					PhaseClass:           string(ws.Phase),
 					LEDClass:             "pulse",
 					StatusTone:           "decision",
@@ -809,21 +915,31 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 					branch = *th.Branch
 				}
 				prURL, prNum := boardFirstPR(th.PullRequests)
-				fallback := ""
-				if th.LastAssistantSnippet != nil {
-					fallback = *th.LastAssistantSnippet
+				readerKey := fmt.Sprintf("thr:%s:%s", rep.MachineID, th.ThreadID)
+				var (
+					latestHTML template.HTML
+					earlier    []webviews.BoardThreadTurn
+					totalTurns int
+					truncated  bool
+					previews   []webviews.BoardPreviewCard
+				)
+				if openReaderKey != "" && openReaderKey == readerKey {
+					fallback := ""
+					if th.LastAssistantSnippet != nil {
+						fallback = *th.LastAssistantSnippet
+					}
+					latestHTML, earlier, totalTurns, truncated = s.hydrateBoardContext(rep.MachineID, th.ContextRef, fallback)
+					previews = s.buildBoardPreviews(rep.MachineID, th.Previews)
 				}
-				latestHTML, earlier, totalTurns, truncated := s.hydrateBoardContext(rep.MachineID, th.ContextRef, fallback)
-				previews := s.buildBoardPreviews(rep.MachineID, th.Previews)
 				statusClass, ledClass, tone, statusLabel := boardThreadStatusMeta(effectiveBoardThreadStatus(th))
 				runningThreads = append(runningThreads, webviews.BoardThreadItem{
-					ReaderKey:            fmt.Sprintf("thr:%s:%s", rep.MachineID, th.ThreadID),
+					ReaderKey:            readerKey,
 					ThreadID:             th.ThreadID,
 					MachineID:            rep.MachineID,
 					MachineName:          rep.MachineName,
 					ProjectSlug:          pTitle,
 					ProjectTitle:         pTitle,
-					Title:                th.Title,
+					Title:                stripInlineMarkdown(th.Title),
 					StatusClass:          statusClass,
 					LEDClass:             ledClass,
 					StatusTone:           tone,
@@ -887,13 +1003,20 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 					FeatureTitle: featureTitle,
 					MachineID:    rep.MachineID,
 					MachineName:  rep.MachineName,
-					Title:        d.Title,
+					Title:        stripInlineMarkdown(d.Title),
 					ReleaseLabel: releaseLabel,
-					Verification: verification,
+					Verification: stripInlineMarkdown(verification),
 					PRURL:        prURL,
 					PROrCommit:   prOrCommit,
 					CompletedAt:  completedAt,
 				})
+			}
+
+			threadNeedCount := make(map[string]int, len(rep.WaitingOnYou))
+			for _, item := range rep.WaitingOnYou {
+				if item.ThreadID != "" {
+					threadNeedCount[item.ThreadID]++
+				}
 			}
 
 			for _, item := range rep.WaitingOnYou {
@@ -936,8 +1059,6 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 				if len(previewRefs) == 0 && len(linkedPreviews) > 0 {
 					previewRefs = linkedPreviews
 				}
-				previews := s.buildBoardPreviews(rep.MachineID, previewRefs)
-				latestHTML, earlier, totalTurns, truncated := s.hydrateBoardContext(rep.MachineID, ctxRef, item.ContextSnippet)
 
 				localOnly := boardLocalOnlyReason(item.Kind)
 				if localOnly == "" && !item.CanReplyViaCLI && item.Kind != board.BlockerWorkflowWait {
@@ -958,7 +1079,10 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 				}
 
 				needItems = append(needItems, needSortable{
-					priority: item.SourcePriority,
+					priority:     item.SourcePriority,
+					ctxRef:       ctxRef,
+					previewRefs:  previewRefs,
+					sharedThread: item.ThreadID != "" && threadNeedCount[item.ThreadID] > 1,
 					item: webviews.BoardNeedItem{
 						ID:                   item.ID,
 						ProjectSlug:          pTitle,
@@ -970,17 +1094,12 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 						KindLabel:            boardBlockerKindLabel(item.Kind),
 						KindClass:            boardBlockerKindClass(item.Kind),
 						UpdatedLabel:         formatBoardTimestamp(item.UpdatedAt),
-						Headline:             item.Headline,
+						Headline:             stripInlineMarkdown(item.Headline),
 						ContextSnippet:       item.ContextSnippet,
-						LatestMessageHTML:    latestHTML,
-						EarlierMessages:      earlier,
-						TotalTurns:           totalTurns,
-						Truncated:            truncated,
 						Branch:               branch,
 						PRURL:                prURL,
 						PRNumber:             prNum,
 						SubagentsLabel:       subagentsLbl,
-						Previews:             previews,
 						IsLocalOnlyKind:      localOnly != "",
 						LocalOnlyReason:      localOnly,
 						IsWorkflowWait:       item.Kind == board.BlockerWorkflowWait,
@@ -1021,8 +1140,49 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 		}
 		return needItems[i].item.ID < needItems[j].item.ID
 	})
+	activeNeedIdx := -1
+	if len(needItems) > 0 {
+		activeNeedIdx = 0
+		if requestedNeed != "" {
+			for i := range needItems {
+				if needItems[i].item.ID == requestedNeed {
+					activeNeedIdx = i
+					break
+				}
+			}
+		}
+	}
+	activeNeedID := ""
 	needs := make([]webviews.BoardNeedItem, 0, len(needItems))
-	for _, n := range needItems {
+	for i := range needItems {
+		n := &needItems[i]
+		if i == activeNeedIdx {
+			activeNeedID = n.item.ID
+			n.item.Hydrated = true
+			n.item.Previews = s.buildBoardPreviews(n.item.MachineID, n.previewRefs)
+			latestHTML, earlier, totalTurns, truncated := s.hydrateBoardContext(n.item.MachineID, n.ctxRef, n.item.ContextSnippet)
+			// When multiple Needs-you items share one thread, prioritize this specific
+			// item's own snippet as the primary prompt and tuck the shared thread's
+			// messages into Earlier in thread so cards never look like duplicate copies.
+			if n.sharedThread && strings.TrimSpace(n.item.ContextSnippet) != "" {
+				snippetHTML := s.renderBoardMarkdownCached(n.item.ContextSnippet)
+				if snippetHTML != latestHTML {
+					if latestHTML != "" {
+						earlier = append(earlier, webviews.BoardThreadTurn{
+							RoleLabel: "Thread context",
+							RoleClass: "assistant",
+							TimeLabel: n.item.UpdatedLabel,
+							BodyHTML:  latestHTML,
+						})
+					}
+					latestHTML = snippetHTML
+				}
+			}
+			n.item.LatestMessageHTML = latestHTML
+			n.item.EarlierMessages = earlier
+			n.item.TotalTurns = totalTurns
+			n.item.Truncated = truncated
+		}
 		needs = append(needs, n.item)
 	}
 
@@ -1068,6 +1228,8 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 		SelectedMachine:      selectedMach,
 		SelectedFeature:      selectedFeature,
 		SelectedFeatureTitle: selectedFeatureTitle,
+		ActiveNeedID:         activeNeedID,
+		OpenReaderKey:        openReaderKey,
 		MultiMachine:         len(machineRows) > 1,
 		MultiProject:         len(projNames) > 1 && selectedProj == "",
 		TotalNeedsCount:      totalNeedsCount,
@@ -1148,6 +1310,43 @@ func (s *Server) handleBoardAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/board?queued=1", http.StatusSeeOther)
+}
+
+func cookieDomainUniverse(idx cookies.CookieIndex) []string {
+	domainNamesSet := make(map[string]struct{}, len(idx.Domains)+len(idx.Seen)+len(idx.Policy.Rules))
+	for domain := range idx.Domains {
+		domainNamesSet[domain] = struct{}{}
+	}
+	for domain := range idx.Seen {
+		domainNamesSet[domain] = struct{}{}
+	}
+	for _, rule := range idx.Policy.Rules {
+		if !strings.HasPrefix(rule.Pattern, "*") {
+			domainNamesSet[rule.Pattern] = struct{}{}
+		}
+	}
+	domainNames := make([]string, 0, len(domainNamesSet))
+	for d := range domainNamesSet {
+		domainNames = append(domainNames, d)
+	}
+	sort.Strings(domainNames)
+	return domainNames
+}
+
+// countSyncedCookieDomains computes the exact same synced/kept domain count shown
+// on /cookies ("Synced (N)" and "N domains") so Home and /cookies always agree.
+func countSyncedCookieDomains(idx cookies.CookieIndex, hubHost string) int {
+	var hardHosts []string
+	if hubHost != "" {
+		hardHosts = []string{hubHost}
+	}
+	kept := 0
+	for _, domain := range cookieDomainUniverse(idx) {
+		if cookieDomainStatusFromCore(idx.Policy.DomainStatus(domain, hardHosts)) == webviews.CookieStatusKept {
+			kept++
+		}
+	}
+	return kept
 }
 
 // ---------------------------------------------------------------- Cookies
@@ -1388,23 +1587,7 @@ func (s *Server) handleCookiesPageInner(w http.ResponseWriter, r *http.Request) 
 	}
 	sinksStr := strings.Join(sinks, ", ")
 
-	domainNamesSet := make(map[string]struct{}, len(idx.Domains)+len(idx.Seen)+len(idx.Policy.Rules))
-	for domain := range idx.Domains {
-		domainNamesSet[domain] = struct{}{}
-	}
-	for domain := range idx.Seen {
-		domainNamesSet[domain] = struct{}{}
-	}
-	for _, rule := range idx.Policy.Rules {
-		if !strings.HasPrefix(rule.Pattern, "*") {
-			domainNamesSet[rule.Pattern] = struct{}{}
-		}
-	}
-	domainNames := make([]string, 0, len(domainNamesSet))
-	for d := range domainNamesSet {
-		domainNames = append(domainNames, d)
-	}
-	sort.Strings(domainNames)
+	domainNames := cookieDomainUniverse(idx)
 
 	keptCount, notSyncedCount, revokedCount, cookiesKept := 0, 0, 0, 0
 	allRows := make([]webviews.CookieDomainRow, 0, len(domainNames))
@@ -2538,6 +2721,48 @@ func homeAsTilde(text string) string {
 	return out.String()
 }
 
+func extractBacktickCommand(text string) (clean string, cmd string) {
+	if !strings.ContainsRune(text, '`') {
+		return text, ""
+	}
+	rest := text
+	for {
+		start := strings.IndexByte(rest, '`')
+		if start < 0 {
+			break
+		}
+		after := rest[start+1:]
+		end := strings.IndexByte(after, '`')
+		if end < 0 {
+			break
+		}
+		cand := strings.TrimSpace(after[:end])
+		if cmd == "" && (strings.Contains(cand, "chmod ") || strings.Contains(cand, "rm ") || strings.Contains(cand, "mxtp ")) {
+			cmd = cand
+		}
+		rest = after[end+1:]
+	}
+	clean = stripInlineMarkdown(text)
+	return clean, cmd
+}
+
+func faultRecoveryNote(text string) string {
+	low := strings.ToLower(text)
+	switch {
+	case strings.Contains(low, "an interrupted update left mixtape's"),
+		strings.Contains(low, "a failed update left a new copy"),
+		strings.Contains(low, "partial"):
+		return "Your previous files are still safe. Inspect that leftover folder on the machine for anything you need to keep, remove it (or run the recovery command under Advanced / CLI), and Mixtape will finish updating on the next sync."
+	case strings.Contains(low, "couldn't be kept"),
+		strings.Contains(low, "is a link or a special file"):
+		return "Mixtape paused this update so nothing local is lost. Move or remove that file on the machine, then let the next sync run."
+	case strings.Contains(low, "refused update"):
+		return "Mixtape held this update to protect your machine. Once the issue above is resolved, the next sync applies it automatically."
+	default:
+		return ""
+	}
+}
+
 func faultHeadline(kind catalog.ProblemKind, text string) (string, bool) {
 	switch k := kind.(type) {
 	case catalog.ProblemBuildRefused:
@@ -2557,7 +2782,7 @@ func faultHeadline(kind catalog.ProblemKind, text string) (string, bool) {
 		catalog.ProblemWriteFailed,
 		nil:
 	}
-	short := homeAsTilde(text)
+	short := stripInlineMarkdown(homeAsTilde(text))
 	whole := utf8.RuneCountInString(short) <= faultHeadlineFits
 	first := short
 	if !whole {
@@ -2575,7 +2800,8 @@ func faultHeadline(kind catalog.ProblemKind, text string) (string, bool) {
 }
 
 func faultDetail(text string) string {
-	out := capitalizeFirstRune(text)
+	cleaned, _ := extractBacktickCommand(homeAsTilde(text))
+	out := capitalizeFirstRune(cleaned)
 	if out != "" && !strings.HasSuffix(out, ".") && !strings.HasSuffix(out, "!") && !strings.HasSuffix(out, "?") {
 		out += "."
 	}
@@ -2584,10 +2810,17 @@ func faultDetail(text string) string {
 
 func clientFaultNote(text string, kind catalog.ProblemKind) webviews.ClientNote {
 	headline, whole := faultHeadline(kind, text)
+	_, cmd := extractBacktickCommand(text)
+	note := faultRecoveryNote(text)
+	if cmd != "" || note != "" {
+		whole = false
+	}
 	return webviews.ClientNote{
-		Headline:   headline,
-		DetailText: faultDetail(text),
-		Whole:      whole,
+		Headline:        headline,
+		DetailText:      faultDetail(text),
+		RecoveryNote:    note,
+		RecoveryCommand: cmd,
+		Whole:           whole,
 	}
 }
 

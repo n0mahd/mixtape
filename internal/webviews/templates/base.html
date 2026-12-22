@@ -19,7 +19,7 @@
 <script src="{{assetURL "optimistic.js" .Page.Base}}" defer></script>
 {{end}}{{block "scripts" .}}{{end}}
 </head>
-<body{{if .Page.SafeBase}} data-base="{{.Page.SafeBase}}"{{end}}{{if .Page.UIGen}} data-ui-gen="{{.Page.UIGen}}"{{end}}>
+<body data-signed-in="{{if .Page.SignedIn}}1{{else}}0{{end}}"{{if .Page.SafeBase}} data-base="{{.Page.SafeBase}}"{{end}}{{if .Page.UIGen}} data-ui-gen="{{.Page.UIGen}}"{{end}}>
 <a class="skip" href="#main">Skip to content</a>
 <div class="frame">
   <header class="mobile-bar">

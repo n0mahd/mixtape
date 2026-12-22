@@ -2,6 +2,9 @@ package web
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"html/template"
@@ -721,7 +724,7 @@ func (s *Server) remoteOwnInstructionRows(snap *hubapi.Snapshot) ([]webviews.Rem
 		globalText = string(raw)
 	}
 	var waiting []hubapi.StoredProposal
-	for _, p := range s.state.Writer.Proposals.Waiting() {
+	for _, p := range dedupePendingProposals(s.state.Writer.Proposals.Waiting()) {
 		if p.Proposal.Kind != catalog.ProposalInstruction {
 			continue
 		}
@@ -2558,7 +2561,7 @@ func (s *Server) buildRemoteOutsideNotes(snap *hubapi.Snapshot, projectSlug stri
 		return nil, 0, 0
 	}
 	keepItems := snap.Catalog.Placements.Keep.Items
-	waiting := s.state.Writer.Proposals.Waiting()
+	waiting := dedupePendingProposals(s.state.Writer.Proposals.Waiting())
 	type seenKey struct {
 		machine string
 		shown   string
@@ -2770,6 +2773,10 @@ func (s *Server) handleMemoryDetail(w http.ResponseWriter, r *http.Request) {
 		_, exists := memSet[l]
 		links = append(links, webviews.LinkRow{Name: l, Exists: exists})
 	}
+	signinHref := ""
+	if !page.SignedIn && page.CanSignIn && !isOutsideNote {
+		signinHref = webauth.SignInHref(r.URL.RequestURI())
+	}
 	s.renderPage(w, "memory_page.html", webviews.MemoryDetailPage{
 		Page: page,
 		V: webviews.MemoryDetail{
@@ -2785,6 +2792,7 @@ func (s *Server) handleMemoryDetail(w http.ResponseWriter, r *http.Request) {
 			Host:        note.Host,
 			Path:        s.shortenHome(note.Path),
 			Import:      importAction,
+			SigninHref:  signinHref,
 			CanDelete:   !isOutsideNote,
 			Links:       links,
 			Backlinks:   backlinks,
@@ -3977,11 +3985,125 @@ func (s *Server) buildHookProposalDetails(p hubapi.StoredProposal, files []hubap
 	return details, manifest.Description, blocked
 }
 
+func summarizeInstructionProposal(text string) string {
+	clean := strings.TrimSpace(stripFrontmatter(text))
+	if clean == "" {
+		return ""
+	}
+	lines := strings.Split(clean, "\n")
+	nonEmpty := 0
+	firstLine := ""
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if t == "" {
+			continue
+		}
+		nonEmpty++
+		if firstLine == "" {
+			t = strings.TrimLeft(t, "#>-* ")
+			t = stripInlineMarkdown(t)
+			if utf8.RuneCountInString(t) > 56 {
+				r := []rune(t)
+				t = strings.TrimSpace(string(r[:55])) + "…"
+			}
+			firstLine = t
+		}
+	}
+	if firstLine == "" {
+		return webviews.Plural(nonEmpty, "line", "lines")
+	}
+	return fmt.Sprintf("%s · %s", webviews.Plural(nonEmpty, "line", "lines"), firstLine)
+}
+
+func proposalDedupeKey(p hubapi.StoredProposal, files []hubapi.DecodedProposalFile) string {
+	h := sha256.New()
+	var lenBuf [8]byte
+	writeBytes := func(b []byte) {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(b)
+	}
+	writeStr := func(s string) {
+		writeBytes([]byte(s))
+	}
+	writeBool := func(v bool) {
+		if v {
+			_, _ = h.Write([]byte{1})
+		} else {
+			_, _ = h.Write([]byte{0})
+		}
+	}
+
+	writeStr(string(p.Proposal.Kind))
+	writeStr(p.Machine)
+	writeStr(p.Proposal.Name)
+	writeStr(p.Proposal.Found)
+	if p.Proposal.Project != nil {
+		writeBool(true)
+		writeStr(string(*p.Proposal.Project))
+	} else {
+		writeBool(false)
+	}
+	if p.EditTarget != nil {
+		writeBool(true)
+		writeStr(p.EditTarget.Repo)
+		writeStr(string(p.EditTarget.Project))
+	} else {
+		writeBool(false)
+	}
+	if p.HookBase != nil {
+		writeBool(true)
+		writeStr(*p.HookBase)
+	} else {
+		writeBool(false)
+	}
+	writeBool(p.IsAgent())
+
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(files)))
+	_, _ = h.Write(lenBuf[:])
+	for _, f := range files {
+		writeStr(f.Path)
+		writeBytes(f.Data)
+		writeBool(f.Executable)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// dedupePendingProposals sorts waiting proposals newest-first and collapses
+// identical duplicates (same kind, machine, name, found path, project, edit
+// target, hook base, agent origin, and decoded file paths/contents/exec bits).
+// Used consistently by Home notices and section proposal lists so waiting counts
+// always match rendered rows.
+func dedupePendingProposals(waiting []hubapi.StoredProposal) []hubapi.StoredProposal {
+	if len(waiting) == 0 {
+		return nil
+	}
+	sorted := make([]hubapi.StoredProposal, len(waiting))
+	copy(sorted, waiting)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].ReceivedAt > sorted[j].ReceivedAt
+	})
+	out := make([]hubapi.StoredProposal, 0, len(sorted))
+	seen := make(map[string]struct{}, len(sorted))
+	for _, p := range sorted {
+		files, dErr := p.DecodeFiles()
+		if dErr == nil {
+			dKey := proposalDedupeKey(p, files)
+			if _, dup := seen[dKey]; dup {
+				continue
+			}
+			seen[dKey] = struct{}{}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) webviews.ProposalsSection {
 	if s.state == nil || s.state.Writer == nil {
 		return webviews.ProposalsSection{All: filterKind == "", Back: back}
 	}
-	waiting := s.state.Writer.Proposals.Waiting()
+	waiting := dedupePendingProposals(s.state.Writer.Proposals.Waiting())
 	rows := make([]webviews.ProposalRow, 0, len(waiting))
 	want := strings.ToLower(filterKind)
 	if want == "memory" {
@@ -4104,6 +4226,9 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 				if len(files) > 0 && utf8.Valid(files[0].Data) {
 					text := string(files[0].Data)
 					previewHTML = webviews.RenderMarkdown(stripFrontmatter(text), nil)
+					if desc == "" {
+						desc = summarizeInstructionProposal(text)
+					}
 					if globalAgentsText != "" && harness.Contained(text, globalAgentsText, func(string) bool { return false }) {
 						same = true
 					}
@@ -4146,27 +4271,32 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 		if foundStr == "" {
 			foundStr = formatDay(p.ReceivedAt)
 		}
+		receivedLbl := ""
+		if p.ReceivedAt > 0 {
+			receivedLbl = formatRelTime(p.ReceivedAt)
+		}
 		rows = append(rows, webviews.ProposalRow{
-			ID:          p.ID,
-			Title:       title,
-			Description: desc,
-			Kind:        kindStr,
-			Machine:     p.Machine,
-			Project:     project,
-			ScopeLabel:  scopeLabel,
-			Found:       foundStr,
-			Dest:        dest,
-			PreviewHTML: previewHTML,
-			Code:        codeFiles,
-			Diffs:       diffs,
-			Binary:      binaryFiles,
-			Risk:        webviews.RiskOf(flags),
-			HasScripts:  hasScripts,
-			Same:        same,
-			IsAgent:     p.IsAgent(),
-			NeedsTap:    proposalNeedsConfirmGrant(p),
-			Blocked:     blocked,
-			Hook:        hookDetails,
+			ID:            p.ID,
+			Title:         title,
+			Description:   desc,
+			Kind:          kindStr,
+			Machine:       p.Machine,
+			Project:       project,
+			ScopeLabel:    scopeLabel,
+			Found:         foundStr,
+			ReceivedLabel: receivedLbl,
+			Dest:          dest,
+			PreviewHTML:   previewHTML,
+			Code:          codeFiles,
+			Diffs:         diffs,
+			Binary:        binaryFiles,
+			Risk:          webviews.RiskOf(flags),
+			HasScripts:    hasScripts,
+			Same:          same,
+			IsAgent:       p.IsAgent(),
+			NeedsTap:      proposalNeedsConfirmGrant(p),
+			Blocked:       blocked,
+			Hook:          hookDetails,
 		})
 	}
 	return webviews.ProposalsSection{

@@ -391,3 +391,73 @@ func TestSettingsPasskeyWindowLockAndCookiesToggleRedirects(t *testing.T) {
 		t.Fatalf("cookies toggle default redirect status=%d loc=%q", respToggle.status, respToggle.header.Get("Location"))
 	}
 }
+
+func TestStripInlineMarkdownBoundaries(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"preserves intraword glob", "foo*bar*baz", "foo*bar*baz"},
+		{"preserves path glob", "skills/*/SKILL.md and hooks/*/run.sh", "skills/*/SKILL.md and hooks/*/run.sh"},
+		{"preserves extension globs", "*.go and *.ts", "*.go and *.ts"},
+		{"preserves mixed extension globs", "*.go and a*.ts", "*.go and a*.ts"},
+		{"preserves multiplication", "2 * 3 * 4", "2 * 3 * 4"},
+		{"strips italic at string bounds", "*Wait for CI*", "Wait for CI"},
+		{"strips italic in prose", "See *important* note.", "See important note."},
+		{"strips italic before sentence period", "See *important*.", "See important."},
+		{"strips italic inside parens", "Use *careful* review (*please*)!", "Use careful review (please)!"},
+		{"strips italic after glob", "*.go and *bold*", "*.go and bold"},
+		{"strips bold, code, and links", "Check **PR #1** in `docs/guide.md` ([docs](https://example.com))", "Check PR #1 in docs/guide.md (docs)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := stripInlineMarkdown(tc.in); got != tc.want {
+				t.Errorf("stripInlineMarkdown(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExtractBacktickCommandScansAllSpans(t *testing.T) {
+	t.Parallel()
+
+	t.Run("extracts recovery command after quoted file path", func(t *testing.T) {
+		t.Parallel()
+		in := "An interrupted update left Mixtape's partial copy at `~/.local/share/mixtape/skills.partial`; run `chmod -R u+w ~/.local/share/mixtape/skills.partial && rm -rf ~/.local/share/mixtape/skills.partial` to recover"
+		clean, cmd := extractBacktickCommand(in)
+		wantCmd := "chmod -R u+w ~/.local/share/mixtape/skills.partial && rm -rf ~/.local/share/mixtape/skills.partial"
+		if cmd != wantCmd {
+			t.Fatalf("cmd = %q, want %q", cmd, wantCmd)
+		}
+		if strings.Contains(clean, "`") {
+			t.Fatalf("clean text still contains backticks: %q", clean)
+		}
+		note := clientFaultNote(in, nil)
+		if note.RecoveryCommand != wantCmd {
+			t.Fatalf("clientFaultNote.RecoveryCommand = %q, want %q", note.RecoveryCommand, wantCmd)
+		}
+	})
+
+	t.Run("extracts command from first span when present", func(t *testing.T) {
+		t.Parallel()
+		_, cmd := extractBacktickCommand("Run `mxtp status` to inspect")
+		if cmd != "mxtp status" {
+			t.Fatalf("cmd = %q, want %q", cmd, "mxtp status")
+		}
+	})
+
+	t.Run("returns empty command when backticks only quote paths", func(t *testing.T) {
+		t.Parallel()
+		clean, cmd := extractBacktickCommand("Check `~/.config/mixtape` and `~/.local/share/mixtape`")
+		if cmd != "" {
+			t.Fatalf("expected empty cmd, got %q", cmd)
+		}
+		if clean != "Check ~/.config/mixtape and ~/.local/share/mixtape" {
+			t.Fatalf("unexpected clean text: %q", clean)
+		}
+	})
+}

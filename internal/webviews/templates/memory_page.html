@@ -30,6 +30,7 @@
       {{end}}
       <textarea id="raw-markdown" hidden readonly>{{.V.RawMarkdown}}</textarea>
       <button type="button" class="button-plain button-small" data-copy-from="#raw-markdown" data-js-only>Copy raw markdown</button>
+      {{if and (not .Page.SignedIn) .Page.CanSignIn (not .Page.LocalMode) .V.SigninHref}}<a class="button-plain button-small" href="{{.V.SigninHref}}">Sign in to edit</a>{{end}}
       {{if and .Page.LocalMode .Page.HubOrigin .Page.EditHref}}<a class="button-plain button-small" href="{{hubURL .Page.HubOrigin .Page.EditHref}}">Edit on Hub</a>{{end}}
       {{if and .Page.SignedIn .V.CanDelete}}
       <details class="confirm-remove aside-action" data-key="duplicate-memory">

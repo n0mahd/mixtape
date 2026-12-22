@@ -3,6 +3,8 @@
 // CSRF token in X-Mixtape-Csrf.
 (function () {
   "use strict";
+  if (window.__mixtapeArtifactsJSLoaded) return;
+  window.__mixtapeArtifactsJSLoaded = true;
 
   var CONFIG_FILES = ["mixtape-artifact.json", "sf.jsonc"];
   var MAX_FILE = 25 << 20;
@@ -24,20 +26,23 @@
       });
     }
   });
-  document.querySelectorAll("[data-art-widths]").forEach(function (g) { g.hidden = false; });
+  // ---- The drop zone (both /artifacts and /artifacts/{slug}), PJAX-safe & idempotent
 
-  // ---- The drop zone (both /artifacts and /artifacts/{slug})
+  function initArtifactsPage() {
+    document.querySelectorAll("[data-art-widths]").forEach(function (g) { g.hidden = false; });
 
-  var drop = document.querySelector("[data-art-drop]");
-  var sheet = document.querySelector("[data-art-sheet]");
-  if (!drop || !sheet || !window.crypto || !crypto.subtle) return;
+    var drop = document.querySelector("[data-art-drop]");
+    var sheet = document.querySelector("[data-art-sheet]");
+    if (!drop || !sheet || !window.crypto || !crypto.subtle) return;
+    if (sheet.hasAttribute("data-art-bound")) return;
+    sheet.setAttribute("data-art-bound", "1");
 
-  var uploadPanel = document.querySelector("[data-art-upload-panel]");
-  var uploadToggle = document.querySelector("[data-art-upload-toggle]");
-  var uploadClose = document.querySelector("[data-art-upload-close]");
-  var isBound = sheet.hasAttribute("data-art-bound-slug");
-  var inFlight = false;
-  var picked = null; // { files: [{path, file}], zip: File|null, config: File|null }
+    var uploadPanel = document.querySelector("[data-art-upload-panel]");
+    var uploadToggle = document.querySelector("[data-art-upload-toggle]");
+    var uploadClose = document.querySelector("[data-art-upload-close]");
+    var isBound = sheet.hasAttribute("data-art-bound-slug");
+    var inFlight = false;
+    var picked = null; // { files: [{path, file}], zip: File|null, config: File|null }
 
   function setTarget(val) {
     var next = val === "preview" ? "preview" : "live";
@@ -366,4 +371,12 @@
       if (uploadToggle) uploadToggle.disabled = false;
     });
   });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initArtifactsPage);
+  } else {
+    initArtifactsPage();
+  }
+  document.addEventListener("mixtape:pjax", initArtifactsPage);
 })();

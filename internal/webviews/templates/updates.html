@@ -1,6 +1,7 @@
 {{define "content"}}
 <div class="updates-bar">
   <span class="row-main"><span class="row-name plain">{{if eq .Updatable 0}}No updates to take{{else if eq .Updatable 1}}1 skill has an update{{else}}{{.Updatable}} skills have updates{{end}}</span><span class="row-desc">Auto-update checks GitHub every 6 hours.</span></span>
+  {{if .Page.SignedIn}}
   <form class="inline-form" method="post" action="/skills/updates/auto"{{if .SendOnSave}} data-send-on-save{{end}} id="auto-update-all" data-optimistic data-refresh="auto-update-all from-github">
     <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
     <input type="hidden" name="scope" value="all">
@@ -11,19 +12,26 @@
   {{template "updates_button.html" .}}
   <a class="button-plain" href="/skills/add-github">Add from GitHub</a>
   {{if gt .Updatable 0}}<a class="button-ink" href="/skills/updates/all">Update all ({{.Updatable}})</a>{{end}}
+  {{else if .Page.CanSignIn}}
+  <span class="badge badge-muted">Auto-update: {{if .AutoUpdateAll}}On{{else}}Off{{end}}</span>
+  <a class="button-plain" href="/signin?next=/skills/updates">Sign in to manage</a>
+  {{else}}
+  <span class="badge badge-muted">Auto-update: {{if .AutoUpdateAll}}On{{else}}Off{{end}}</span>
+  {{end}}
 </div>
 <div class="sections">
   <section class="section" id="from-github">
     <div class="section-head"><span class="num" aria-hidden="true">I</span><h2>Installed from GitHub</h2><span class="count">{{len .Rows}}</span></div>
     {{if not .Checked}}<p class="marginalia">Not checked yet.</p>{{else}}<p class="marginalia">Checked at {{.Checked}} UTC.{{if gt .LeftOut 0}} {{.LeftOut}} more sources wait for the next check.{{end}}</p>{{end}}
     {{if not .Rows}}
-    <p class="empty">No skill here was installed from GitHub. <a class="link-cap" href="/skills/add-github">Add from GitHub</a></p>
+    <p class="empty">No skill here was installed from GitHub.{{if .Page.SignedIn}} <a class="link-cap" href="/skills/add-github">Add from GitHub</a>{{else if .Page.CanSignIn}} <a class="link-cap" href="/signin?next=/skills/add-github">Sign in to add from GitHub</a>{{end}}</p>
     {{else}}
     <ul class="rows">
       {{range .Rows}}
       <li><div class="row static up-row">
         <span class="row-main"><span class="row-name">{{.Name}}</span><span class="row-desc update-state{{if .Problem}} warn{{end}}">{{.State}} · <span class="mono">{{.Source}}</span></span></span>
         <span class="up-actions">
+          {{if $.Page.SignedIn}}
           <form class="inline-form" method="post" action="/skills/updates/auto"{{if $.SendOnSave}} data-send-on-save{{end}} id="auto-{{.HomeKey}}--{{.Name}}" data-optimistic data-refresh="auto-{{.HomeKey}}--{{.Name}}">
             <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
             <input type="hidden" name="scope" value="{{.HomeKey}}">
@@ -33,6 +41,10 @@
             <span class="warn-note" data-error hidden role="alert"></span>
           </form>
           {{if .Href}}<a class="link-cap" href="{{.Href}}" aria-label="Preview the update to {{.Name}}">Preview</a>{{end}}
+          {{else}}
+          <span class="badge badge-muted">Auto: {{if .AutoUpdates}}On{{else}}Off{{end}}</span>
+          {{if and .Href $.Page.CanSignIn}}<a class="link-cap" href="/signin?next={{urlEncode .Href}}" aria-label="Sign in to review the update to {{.Name}}">Sign in to review</a>{{end}}
+          {{end}}
         </span>
       </div></li>
       {{end}}

@@ -91,6 +91,7 @@ type BoardNeedItem struct {
 	WorkflowWaitName     string
 	ThreadID             string
 	Choices              []string
+	Hydrated             bool
 }
 
 // BoardWorkstreamRow is one active, ready-to-deploy, or up-next row (with full reader sheet data) on board.html.
@@ -204,6 +205,8 @@ type BoardPage struct {
 	SelectedMachine      string
 	SelectedFeature      string
 	SelectedFeatureTitle string
+	ActiveNeedID         string
+	OpenReaderKey        string
 	MultiMachine         bool
 	MultiProject         bool
 	TotalNeedsCount      int

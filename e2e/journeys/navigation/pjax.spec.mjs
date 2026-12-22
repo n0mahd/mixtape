@@ -322,17 +322,22 @@ test("zero-JS progressive enhancement still navigates across sections", async ({
   );
 });
 
-test("single-request navigation on /, /machines, /board, /artifacts and no-op active /board self-click", async ({ owner }) => {
-  const counts = { "/": 0, "/machines": 0, "/board": 0, "/artifacts": 0 };
+test("single-request navigation on /, /machines, /agents, /artifacts, /board and no-op active /board self-click", async ({ owner }) => {
+  const counts = { "/": 0, "/machines": 0, "/agents": 0, "/artifacts": 0, "/board": 0 };
+  const uiEvents = [];
   let counting = false;
   owner.on("request", (req) => {
-    if (!counting || req.method() !== "GET") return;
+    if (req.method() !== "GET") return;
     const pathname = new URL(req.url()).pathname;
+    if (pathname === "/ui/events") uiEvents.push(pathname);
+    if (!counting) return;
     if (pathname in counts) counts[pathname]++;
   });
 
   await owner.goto("/skills");
   await owner.evaluate(() => { window.__pjaxAlive = "yes"; });
+  // Wait for /ui/events SSE to establish once so we can verify zero SSE teardown across PJAX swaps.
+  await expect.poll(() => uiEvents.length, { timeout: 5000 }).toBe(1);
   // Start counting right after initial load, before idle warm-up finishes or on clean click.
   await owner.evaluate(() => {
     document.dispatchEvent(new CustomEvent("mixtape:ui-event", { detail: { gen: 888888, resumed: false } }));
@@ -353,20 +358,14 @@ test("single-request navigation on /, /machines, /board, /artifacts and no-op ac
   expect(await owner.evaluate(() => window.__pjaxAlive), "expected PJAX swap on /machines").toBe("yes");
   expect(counts["/machines"], "expected 1 GET for /machines").toBe(1);
 
-  // 3. /board: direct full navigation in exactly 1 GET (skipped before PJAX fetch).
-  await clickRailLink(owner, "/board");
-  await expect(owner).toHaveURL(/\/board$/);
-  expect(await owner.evaluate(() => window.__pjaxAlive), "/board should do full nav").toBeUndefined();
-  expect(counts["/board"], "expected 1 GET for /board (no PJAX double-fetch)").toBe(1);
+  // 3. /agents: PJAX swap in exactly 1 GET, zero reload, zero SSE teardown (lazy-loads agents.js).
+  await clickRailLink(owner, "/agents");
+  await expect(owner).toHaveURL(/\/agents$/);
+  await expect(owner.locator("#main h1")).toHaveText(/Agents/i);
+  expect(await owner.evaluate(() => window.__pjaxAlive), "expected PJAX swap on /agents").toBe("yes");
+  expect(counts["/agents"], "expected 1 GET for /agents").toBe(1);
 
-  // 4. Active self-click on /board is a no-op (0 extra requests, no reload).
-  await owner.evaluate(() => { window.__boardSelfAlive = "yes"; });
-  await clickRailLink(owner, "/board");
-  await owner.waitForTimeout(200);
-  expect(await owner.evaluate(() => window.__boardSelfAlive), "active /board self-click must not reload").toBe("yes");
-  expect(counts["/board"], "active /board self-click must issue 0 extra requests").toBe(1);
-
-  // 5. /artifacts: direct full navigation in exactly 1 GET (skipped before PJAX fetch).
+  // 4. /artifacts: PJAX swap in exactly 1 GET, zero reload, zero SSE teardown (lazy-loads artifacts.js).
   const artLink = owner.locator('#nav-rail a[href="/artifacts"]').first();
   if (await artLink.count() > 0) {
     await clickRailLink(owner, "/artifacts");
@@ -381,8 +380,36 @@ test("single-request navigation on /, /machines, /board, /artifacts and no-op ac
     await owner.locator("#pjax-artifacts-link").click();
   }
   await expect(owner).toHaveURL(/\/artifacts$/);
-  expect(await owner.evaluate(() => window.__boardSelfAlive), "/artifacts should do full nav").toBeUndefined();
-  expect(counts["/artifacts"], "expected 1 GET for /artifacts (no PJAX double-fetch)").toBe(1);
+  expect(await owner.evaluate(() => window.__pjaxAlive), "expected PJAX swap on /artifacts").toBe("yes");
+  expect(counts["/artifacts"], "expected 1 GET for /artifacts").toBe(1);
+  expect(uiEvents.length, "PJAX swaps across /, /machines, /agents, /artifacts must not tear down SSE").toBe(1);
+
+  // 5. /artifacts/{slug} detail pages must still do full navigation for iframe CSP isolation.
+  allowConsole(owner, /404|Failed to load resource/i);
+  await owner.evaluate(() => {
+    const a = document.createElement("a");
+    a.id = "pjax-artifact-detail-link";
+    a.href = "/artifacts/pjax-iframe-isolation-check";
+    a.textContent = "Artifact detail";
+    document.getElementById("main").appendChild(a);
+  });
+  await owner.locator("#pjax-artifact-detail-link").click();
+  await expect(owner).toHaveURL(/\/artifacts\/pjax-iframe-isolation-check$/);
+  expect(await owner.evaluate(() => window.__pjaxAlive), "/artifacts/{slug} must do full nav for iframe CSP").toBeUndefined();
+
+  // 6. /board: direct full navigation in exactly 1 GET (skipped before PJAX fetch).
+  await owner.evaluate(() => { window.__preBoardAlive = "yes"; });
+  await clickRailLink(owner, "/board");
+  await expect(owner).toHaveURL(/\/board$/);
+  expect(await owner.evaluate(() => window.__preBoardAlive), "/board should do full nav").toBeUndefined();
+  expect(counts["/board"], "expected 1 GET for /board (no PJAX double-fetch)").toBe(1);
+
+  // 7. Active self-click on /board is a no-op (0 extra requests, no reload).
+  await owner.evaluate(() => { window.__boardSelfAlive = "yes"; });
+  await clickRailLink(owner, "/board");
+  await owner.waitForTimeout(200);
+  expect(await owner.evaluate(() => window.__boardSelfAlive), "active /board self-click must not reload").toBe("yes");
+  expect(counts["/board"], "active /board self-click must issue 0 extra requests").toBe(1);
 });
 
 test("initial SSE same-gen frame preserves prefetch cache; topic=board evicts only / and /board", async ({ owner }, info) => {
@@ -948,7 +975,7 @@ test("LocalMode PJAX syncs View live on Hub link across navigations, absence, an
   }
 });
 
-test("additional PJAX-safe rail routes (/routines, /cookies, /machines) swap without reload or double-fetch", async ({ owner }) => {
+test("additional PJAX-safe rail routes (/routines, /cookies, /machines, /agents, /artifacts) swap without reload or double-fetch", async ({ owner }) => {
   // Ensure Cookies is enabled so /cookies appears as a real rail link.
   await owner.goto("/cookies");
   const turnOn = owner.getByRole("button", { name: "Turn on…" });
@@ -957,13 +984,15 @@ test("additional PJAX-safe rail routes (/routines, /cookies, /machines) swap wit
     await expect(owner.getByRole("heading", { name: "Machines", level: 2 })).toBeVisible();
   }
 
-  // Note: /agents and /artifacts PJAX upgrades are tracked separately (Track B);
-  // here we verify the PJAX-safe rail routes /routines, /cookies, and /machines.
   const targets = [
     { href: "/routines", titleRe: /Routines/i },
     { href: "/cookies", titleRe: /Cookies/i },
     { href: "/machines", titleRe: /Machines/i },
+    { href: "/agents", titleRe: /Agents/i },
   ];
+  if ((await owner.locator('#nav-rail a[href="/artifacts"]').count()) > 0) {
+    targets.push({ href: "/artifacts", titleRe: /Artifacts/i });
+  }
   const counts = Object.fromEntries(targets.map((t) => [t.href, 0]));
   let counting = false;
 
@@ -993,20 +1022,22 @@ test("additional PJAX-safe rail routes (/routines, /cookies, /machines) swap wit
       expect(counts[stop.href], `expected exactly 1 GET (zero double-fetch) on ${stop.href}`).toBe(1);
     }
 
-    // Back and Forward across /machines -> /cookies -> /routines keep the page alive.
+    // Back and Forward across the last two stops keep the page alive.
+    const prevStop = targets[targets.length - 2];
+    const prevPrevStop = targets[targets.length - 3];
     await owner.goBack();
-    await expect(owner).toHaveURL(/\/cookies$/);
-    await expect(owner.locator("#main h1")).toHaveText(/Cookies/i);
+    await expect(owner).toHaveURL(new RegExp(`${prevStop.href}$`));
+    await expect(owner.locator("#main h1")).toHaveText(prevStop.titleRe);
     expect(await owner.evaluate(() => window.__pjaxExtendedAlive)).toBe("yes");
 
     await owner.goBack();
-    await expect(owner).toHaveURL(/\/routines$/);
-    await expect(owner.locator("#main h1")).toHaveText(/Routines/i);
+    await expect(owner).toHaveURL(new RegExp(`${prevPrevStop.href}$`));
+    await expect(owner.locator("#main h1")).toHaveText(prevPrevStop.titleRe);
     expect(await owner.evaluate(() => window.__pjaxExtendedAlive)).toBe("yes");
 
     await owner.goForward();
-    await expect(owner).toHaveURL(/\/cookies$/);
-    await expect(owner.locator("#main h1")).toHaveText(/Cookies/i);
+    await expect(owner).toHaveURL(new RegExp(`${prevStop.href}$`));
+    await expect(owner.locator("#main h1")).toHaveText(prevStop.titleRe);
     expect(await owner.evaluate(() => window.__pjaxExtendedAlive)).toBe("yes");
   } finally {
     owner.off("request", onReq);
