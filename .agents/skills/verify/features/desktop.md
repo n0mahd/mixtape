@@ -3,7 +3,7 @@
 Mixtape Desktop is a two-process Go desktop app hosting the paired hub inside a single `"hub"` webview — including the native `/_desktop/this-machine` Hub tab (`internal/webviews/templates/desktop_this_machine.html`, `static/this-machine.js`) wired to a strictly origin/path-scoped `window.__MIXTAPE_DESKTOP__` IPC bridge — plus unpaired onboarding & offline fallback (`desktop/ui/`), a system tray icon with close-to-tray lifecycle, and a single-instance Unix `control.sock`.
 
 ## Sub-features
-- **Single `"hub"` webview & native `/_desktop/this-machine` tab** (`desktop/src/hub_window.rs`):
+- **Single `"hub"` webview & native `/_desktop/this-machine` tab** (`desktop/cmd/mixtape-desktop-ui/main.go`, `desktop/internal/webview/`):
   - Cold launch into the paired Hub (`"hub"`) or unpaired onboarding / Hub Setup Wizard (`desktop/ui/`). The retired dual-webview docked `"main"` pane is gone: `"This machine"` now renders natively inside the Hub rail and content area at `/_desktop/this-machine`.
   - `ACTIVE_CLIENT_ID` tracks and refreshes the appended `MixtapeClient/<id>` product token on the constant `MixtapeDesktop/2` User-Agent (deferring webview recreation via `wait_for_post_pair_settlement` / `preserve_busy_hub_webview` so active passkey ceremonies and `SignInSync` settlement are never interrupted).
 - **App themes, overlay toggles, in-app updates & Linux Polkit helper (on `/_desktop/this-machine`)**:
@@ -13,8 +13,8 @@ Mixtape Desktop is a two-process Go desktop app hosting the paired hub inside a 
   - One-click **App themes** switches for `herdr-desktop` (Herdr Look + Tactile Studio Light/Dark themes) and `t3` (T3 Code dual-mode `mixtape.json` theme), including `Auto / Light / Dark` mode toggles, `Add to picker`, and `Remove`.
   - One-click **Work Board remote replies** toggle (`set_board_remote_actions` → `mxtp board remote-actions enable|disable` + best-effort `mxtp board sync`), plus `#work-board` hash-focus mode (`#tm-back-board`, `#tm-focus-bar-board`) with graceful CLI fallback on older Desktop binaries.
   - One-click **Herdr Desktop overlay** (`mxtp herdr-overlay`) and **T3 Code overlay** (`mxtp t3-overlay`) enable/disable/status toggles, plus `#browser-signins` hash-focus mode (`#tm-back-cookies`, `#tm-focus-bar`) and the unpaired local-Hub banner (`#tm-unpaired-banner` / `connect_local_hub`, which disables local controls when `paired === false`).
-  - Linux Polkit Fingerprint / Touch ID helper setup (`desktop/src/linux_helper.rs`, `mixtape_passkey_helper`), uniquely allowed on both `/_desktop/this-machine` and `/settings`.
-- **Zero-terminal macOS & Linux Hub Setup Wizard (`desktop/src/setup.rs`, `desktop/src/install.rs`)**:
+  - Linux Polkit Fingerprint / Touch ID helper setup (`desktop/internal/passkey/linux_helper.go`, `desktop/cmd/mixtape-passkey-helper/`), uniquely allowed on both `/_desktop/this-machine` and `/settings`.
+- **Zero-terminal macOS & Linux Hub Setup Wizard (`desktop/internal/app/setup.go`, `desktop/internal/app/install.go`)**:
   - Guided local Hub setup with 3 reach modes: **Tailscale**, **Cloudflare Tunnel**, and **This computer only (local)** (`http://localhost:7443`), plus paired-machine onboarding and native `dev.mxtp.hub.plist` / systemd user-service management.
 - **Local-Hub auto-pair, unpaired guard & startup auto-heal**:
   - Unpaired guard & `connect_local_hub` detect and connect an already-running local hub cleanly.
@@ -25,7 +25,7 @@ Mixtape Desktop is a two-process Go desktop app hosting the paired hub inside a 
   - Tray menu exposes **Open Mixtape**, **Home** (paired-only; forces `"hub"` to `/`), **Reload** (paired-only; native `wv.reload()` on hub origin or `/` if drifted off-origin), **This machine**, **Check for updates…** (or **Update available** / **Restart to finish update**; opens `/_desktop/this-machine#app-updates` when paired or emits `focus-app-updates` to `"main"` when unpaired), **Open Mixtape in browser**, **Sync now / Syncing…**, and **Quit Mixtape**.
   - Closing the OS window hides it while keeping the tray process alive. Unhiding an existing `"hub"` with no explicit target (`Open Mixtape`, macOS Dock reopen, or `control.sock` `open` / `open /`) runs `plan_existing_hub_recovery`: it preserves healthy routes, `/setup/<token>`, `/a...`, `/s...`, and active passkey ceremonies (`__MIXTAPE_PASSKEY_BUSY__`), while automatically recovering off-origin/`about:blank` or non-HTML/broken-DOM documents back to `/`. Only tray **Home** forces `/` unconditionally.
 - **Chromeless keyboard navigation (`desktop/ui/passkey-bridge.js`)**: on the paired Hub origin, `Cmd/Ctrl+R` and `F5` reload globally; `Alt+ArrowLeft` / `Cmd+[` navigate back and `Alt+Home` navigates to `/` (both skipped when focus is inside `<input>`, `<textarea>`, `<select>`, or `contenteditable`).
-- **Native passkey prompt & Apple HIG icon**: native Touch ID / platform passkey integration (`desktop/src/passkey.rs`, `passkey_prompt.rs`), Linux Polkit helper (`desktop/src/linux_helper.rs`), and crisp `1024px` Apple HIG macOS icon for Dock / Cmd+Tab.
+- **Native passkey prompt & Apple HIG icon**: native Touch ID / platform passkey integration (`desktop/internal/passkey/store.go`, `desktop/internal/passkey/prompt.go`, `desktop/internal/passkey/darwin_touchid.go`), Linux Polkit helper (`desktop/internal/passkey/linux_helper.go`), and crisp `1024px` Apple HIG macOS icon for Dock / Cmd+Tab.
 
 ## How to get to it (user POV)
 - Launch `mixtape-desktop` from the app launcher or freshly built Go binary (`target/debug/mixtape-desktop`, built from `desktop/cmd/mixtape-desktop` alongside `desktop/cmd/mixtape-desktop-ui`).

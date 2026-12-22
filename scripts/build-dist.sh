@@ -32,8 +32,8 @@ Options:
 EOF
 }
 
-script_dir="$(cd "$(dirname "$0")" && pwd)"
-repo_root="$(cd "$script_dir/.." && pwd)"
+script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+repo_root="$(cd -- "$script_dir/.." && pwd)"
 
 default_out="${HOME}/.local/state/mixtape-hub/dist"
 out_dir=""
@@ -100,9 +100,9 @@ MAX_MTIME_DRIFT_SEC=600
 sha256_file() {
   local f="$1"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$f" | awk '{print $1}'
+    sha256sum -- "$f" | awk '{print $1}'
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$f" | awk '{print $1}'
+    shasum -a 256 -- "$f" | awk '{print $1}'
   else
     echo "error: neither sha256sum nor shasum is installed" >&2
     return 1
@@ -111,19 +111,19 @@ sha256_file() {
 
 file_mtime() {
   local f="$1"
-  if stat -c %Y "$f" >/dev/null 2>&1; then
-    stat -c %Y "$f"
+  if stat -c %Y -- "$f" >/dev/null 2>&1; then
+    stat -c %Y -- "$f"
   else
-    stat -f %m "$f"
+    stat -f %m -- "$f"
   fi
 }
 
 file_size() {
   local f="$1"
-  if stat -c %s "$f" >/dev/null 2>&1; then
-    stat -c %s "$f"
+  if stat -c %s -- "$f" >/dev/null 2>&1; then
+    stat -c %s -- "$f"
   else
-    stat -f %z "$f"
+    stat -f %z -- "$f"
   fi
 }
 
@@ -192,7 +192,7 @@ check_dist_dir() {
   # 1. Fail if any stray non-canonical mxtp-darwin-* exists.
   local stray
   while IFS= read -r -d '' stray; do
-    echo "error: stray non-canonical binary in $dir: $(basename "$stray") (use mxtp-macos-* instead)" >&2
+    echo "error: stray non-canonical binary in $dir: $(basename -- "$stray") (use mxtp-macos-* instead)" >&2
     failures=$((failures + 1))
   done < <(find "$dir" -maxdepth 1 \( -type f -o -type l \) -name 'mxtp-darwin-*' -print0)
 
@@ -216,7 +216,7 @@ check_dist_dir() {
       failures=$((failures + 1))
       continue
     fi
-    finfo="$(file -b "$bin")"
+    finfo="$(file -b -- "$bin")"
     if ! check_target_arch "$target" "$finfo"; then
       echo "error: architecture mismatch for mxtp-${target}: ${finfo}" >&2
       failures=$((failures + 1))
@@ -258,12 +258,16 @@ check_dist_dir() {
 }
 
 if [ "$check_only" -eq 1 ]; then
+  if [ -d "$out_dir" ]; then
+    out_dir="$(cd -- "$out_dir" && pwd)"
+  fi
   check_dist_dir "$out_dir"
   exit 0
 fi
 
 version="$(resolve_version "$version_arg")"
-mkdir -p "$out_dir"
+mkdir -p -- "$out_dir"
+out_dir="$(cd -- "$out_dir" && pwd)"
 
 tmp_files=()
 cleanup_tmps() {
@@ -275,9 +279,11 @@ cleanup_tmps() {
   done
 }
 trap cleanup_tmps EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "Building canonical mxtp targets (version=${version}) into ${out_dir}..."
-cd "$repo_root"
+cd -- "$repo_root"
 
 for spec in "${TARGET_SPECS[@]}"; do
   go_pair="${spec%%:*}"
@@ -293,14 +299,14 @@ for spec in "${TARGET_SPECS[@]}"; do
     go build -trimpath \
       -ldflags "-s -w -X github.com/n0mahd/mixtape/internal/client.Version=${version}" \
       -o "$tmp" ./cmd/mxtp
-  chmod 0755 "$tmp"
-  mv -f "$tmp" "$dest"
+  chmod 0755 -- "$tmp"
+  mv -f -- "$tmp" "$dest"
 done
 
 # Remove any stray non-canonical mxtp-darwin-* files or symlinks.
 while IFS= read -r -d '' stray; do
   rm -f -- "$stray"
-  echo "  removed stray non-canonical file: $(basename "$stray")"
+  echo "  removed stray non-canonical file: $(basename -- "$stray")"
 done < <(find "$out_dir" -maxdepth 1 \( -type f -o -type l \) -name 'mxtp-darwin-*' -print0)
 
 check_dist_dir "$out_dir"

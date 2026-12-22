@@ -16,7 +16,7 @@ import { LIVE_SCREENS } from "../../lib/screens.mjs";
 const LIVE = process.env.MIXTAPE_LIVE_URL || process.env.MIXTAPE_VERIFY_LIVE;
 const test = base;
 test.skip(!LIVE, "set MIXTAPE_LIVE_URL (or MIXTAPE_VERIFY_LIVE) to a deployed hub's address to run this");
-test.use({ baseURL: LIVE, ignoreHTTPSErrors: false });
+test.use({ baseURL: LIVE, ignoreHTTPSErrors: false, serviceWorkers: "block" });
 
 const VIEWPORTS = {
   desktop: { width: 1440, height: 900 },
@@ -200,9 +200,10 @@ function formatReportTable(projectName, rows) {
   const rule = "-".repeat(header.length);
   const lines = [`\n[live-report:${projectName}]`, header, rule];
   for (const r of rows) {
+    const label = r.finalPath && r.finalPath !== r.route ? `${r.route} -> ${r.finalPath}` : r.route;
     lines.push(
       [
-        r.route.padEnd(36),
+        label.padEnd(36),
         String(r.ttfbMs).padStart(8),
         String(r.latencyMs).padStart(8),
         r.htmlKB.toFixed(1).padStart(9),
@@ -236,7 +237,7 @@ test("all 16 routes + discovered detail pages render cleanly across Light & Dark
 
       const metrics = await inspectCurrentRoute(page, screen.path, { isDesktop, scheme, wallMs });
       if (scheme === "light") {
-        reportRows.push({ route: screen.path, ...metrics });
+        reportRows.push({ route: screen.path, finalPath: new URL(page.url()).pathname, ...metrics });
         if (DETAIL_PARENTS.has(screen.path)) {
           const href = await discoverDetailHref(page, screen.path);
           if (href) discoveredDetails.add(href);
@@ -253,7 +254,7 @@ test("all 16 routes + discovered detail pages render cleanly across Light & Dark
 
       const metrics = await inspectCurrentRoute(page, detailPath, { isDesktop, scheme, wallMs });
       if (scheme === "light") {
-        reportRows.push({ route: detailPath, ...metrics });
+        reportRows.push({ route: detailPath, finalPath: new URL(page.url()).pathname, ...metrics });
       }
     }
   }
