@@ -123,7 +123,8 @@ test("a big store stays quick to read, save, send and apply", async ({ owner, wo
   const check = (label, now, was, floor) =>
     expect.soft(now > 2 * was && now > floor, `${label}: ${now} ms against a baseline of ${was} ms`).toBe(false);
   for (const [p, t] of Object.entries(numbers.screens)) {
-    const b = base.screens[p];
+    const b = base.screens?.[p];
+    expect.soft(b, `${p} missing from e2e/perf-baseline.json (re-record with MIXTAPE_PERF_RECORD=1)`).toBeTruthy();
     if (!b) continue;
     check(`${p} first render`, t.fcp, b.fcp, FLOOR.fcp);
     check(`${p} load`, t.load, b.load, FLOOR.load);
