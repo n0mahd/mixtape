@@ -10,7 +10,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/n0mahd/mixtape/internal/agents"
 )
@@ -307,5 +309,356 @@ INSERT INTO projection_mcp_servers VALUES ('m1', 'docs', 'http', 'https://docs.e
 	}
 	if !strings.Contains(receivedBody, "Be helpful.") || !strings.Contains(out.String(), "Synced openbot-demo: written=2") {
 		t.Fatalf("unexpected sync payload/output:\nbody=%s\nout=%s", receivedBody, out.String())
+	}
+}
+
+func writeTestWorkspaceTOML(t *testing.T, paths Paths, slug, body string) {
+	t.Helper()
+	wsDir := filepath.Join(paths.Sources, "knowledge", "workspaces", slug)
+	if err := os.MkdirAll(wsDir, 0o750); err != nil {
+		t.Fatalf("mkdir workspace %s: %v", slug, err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "workspace.toml"), []byte(body), 0o600); err != nil {
+		t.Fatalf("write workspace.toml %s: %v", slug, err)
+	}
+}
+
+func seedTestOpenBotDB(t *testing.T, sqlite3Bin, dir, prompt string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir openbot dir %s: %v", dir, err)
+	}
+	dbPath := filepath.Join(dir, "openbot.db")
+	//nolint:gosec // G204: test-only sqlite3 seeding.
+	cmd := exec.CommandContext(context.Background(), sqlite3Bin, dbPath)
+	cmd.Stdin = strings.NewReader(`
+CREATE TABLE projection_agents (id TEXT, name TEXT, system_prompt TEXT, updated_at TEXT);
+INSERT INTO projection_agents VALUES ('a1', 'AutoBot', '` + prompt + `', '2026-12-20T00:00:00Z');
+`)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed %s: %v\n%s", dbPath, err, string(out))
+	}
+}
+
+func TestDiscoverSyncedAgentEntriesAndPrecedence(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+
+	home := t.TempDir()
+	paths := NewPaths(home)
+	cfg := Config{
+		Hub:      "https://hub.example.test",
+		ClientID: "cid-auto",
+		Token:    NewSecretString("tok-auto"),
+		Machine:  "Workstation-1",
+	}
+
+	// Fast-path: missing workspaces dir returns nil.
+	if got := discoverSyncedAgentEntries(paths, cfg); len(got) != 0 {
+		t.Fatalf("expected no discovered entries when workspaces dir is missing, got %+v", got)
+	}
+
+	// Create standard $HOME/.config/OpenBot/openbot.db.
+	homeOpenBot := filepath.Join(home, ".config", "OpenBot")
+	if err := os.MkdirAll(homeOpenBot, 0o750); err != nil {
+		t.Fatalf("mkdir homeOpenBot: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(homeOpenBot, "openbot.db"), []byte("sqlite"), 0o600); err != nil {
+		t.Fatalf("write openbot.db: %v", err)
+	}
+
+	// Matching workspace (case-insensitive machine) + non-matching workspaces.
+	writeTestWorkspaceTOML(t, paths, "zeta-bot", `provider = "openbot"
+mode = "backup"
+machine = "workstation-1"
+external_id = "ext-zeta"
+`)
+	writeTestWorkspaceTOML(t, paths, "alpha-bot", `provider = "openbot"
+mode = "backup"
+machine = "WORKSTATION-1"
+`)
+	writeTestWorkspaceTOML(t, paths, "other-machine", `provider = "openbot"
+mode = "backup"
+machine = "other-box"
+`)
+	writeTestWorkspaceTOML(t, paths, "no-machine", `provider = "openbot"
+mode = "backup"
+`)
+	writeTestWorkspaceTOML(t, paths, "grok-bot", `provider = "grokbot"
+mode = "backup"
+machine = "workstation-1"
+`)
+	writeTestWorkspaceTOML(t, paths, "twoway-bot", `provider = "openbot"
+mode = "two-way"
+machine = "workstation-1"
+`)
+
+	discovered := discoverSyncedAgentEntries(paths, cfg)
+	if len(discovered) != 2 {
+		t.Fatalf("expected 2 discovered entries, got %d: %+v", len(discovered), discovered)
+	}
+	if discovered[0].Slug != "alpha-bot" || discovered[0].DataDir != homeOpenBot || discovered[0].IntervalSecs != 300 {
+		t.Fatalf("unexpected first discovered entry: %+v", discovered[0])
+	}
+	if discovered[1].Slug != "zeta-bot" || discovered[1].DataDir != homeOpenBot || discovered[1].ExternalID != "ext-zeta" || discovered[1].IntervalSecs != 300 {
+		t.Fatalf("unexpected second discovered entry: %+v", discovered[1])
+	}
+
+	// Explicit [[agents]] overrides auto-discovery for the same slug and preserves explicit order first.
+	cfgWithExplicit := cfg
+	cfgWithExplicit.Agents = []AgentSyncEntry{
+		{Slug: "zeta-bot", Provider: "openbot", DataDir: "/custom/zeta", IntervalSecs: 60},
+		{Slug: "manual-only", Provider: "openbot", DataDir: "/custom/manual", IntervalSecs: 120},
+	}
+	merged := mergeAgentSyncEntries(cfgWithExplicit.Agents, discoverSyncedAgentEntries(paths, cfgWithExplicit))
+	if len(merged) != 3 {
+		t.Fatalf("expected 3 merged entries, got %d: %+v", len(merged), merged)
+	}
+	if merged[0].Slug != "zeta-bot" || merged[0].DataDir != "/custom/zeta" || merged[0].IntervalSecs != 60 {
+		t.Fatalf("expected explicit zeta-bot first with custom dir, got %+v", merged[0])
+	}
+	if merged[1].Slug != "manual-only" {
+		t.Fatalf("expected explicit manual-only second, got %+v", merged[1])
+	}
+	if merged[2].Slug != "alpha-bot" || merged[2].DataDir != homeOpenBot {
+		t.Fatalf("expected discovered alpha-bot third, got %+v", merged[2])
+	}
+
+	// XDG_CONFIG_HOME takes priority over $HOME/.config/OpenBot.
+	xdgDir := filepath.Join(t.TempDir(), "xdg")
+	xdgOpenBot := filepath.Join(xdgDir, "OpenBot")
+	if err := os.MkdirAll(xdgOpenBot, 0o750); err != nil {
+		t.Fatalf("mkdir xdgOpenBot: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(xdgOpenBot, "openbot.db"), []byte("sqlite"), 0o600); err != nil {
+		t.Fatalf("write xdg openbot.db: %v", err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	discoveredXDG := discoverSyncedAgentEntries(paths, cfg)
+	if len(discoveredXDG) != 2 || discoveredXDG[0].DataDir != xdgOpenBot {
+		t.Fatalf("expected XDG OpenBot dir %q, got %+v", xdgOpenBot, discoveredXDG)
+	}
+}
+
+func TestDiscoverLocalOpenBotDataDirRefusesSymlinks(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+
+	// Case 1: symlinked openbot.db must be refused.
+	home1 := t.TempDir()
+	realTarget := filepath.Join(t.TempDir(), "real.db")
+	if err := os.WriteFile(realTarget, []byte("sqlite"), 0o600); err != nil {
+		t.Fatalf("write realTarget: %v", err)
+	}
+	dir1 := filepath.Join(home1, ".config", "OpenBot")
+	if err := os.MkdirAll(dir1, 0o750); err != nil {
+		t.Fatalf("mkdir dir1: %v", err)
+	}
+	if err := os.Symlink(realTarget, filepath.Join(dir1, "openbot.db")); err != nil {
+		t.Fatalf("symlink openbot.db: %v", err)
+	}
+	if got := discoverLocalOpenBotDataDir(home1); got != "" {
+		t.Fatalf("expected symlinked openbot.db to be refused, got %q", got)
+	}
+
+	// Case 2: symlinked OpenBot directory must be refused.
+	home2 := t.TempDir()
+	realDir := filepath.Join(t.TempDir(), "real-openbot")
+	if err := os.MkdirAll(realDir, 0o750); err != nil {
+		t.Fatalf("mkdir realDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "openbot.db"), []byte("sqlite"), 0o600); err != nil {
+		t.Fatalf("write realDir openbot.db: %v", err)
+	}
+	cfgParent := filepath.Join(home2, ".config")
+	if err := os.MkdirAll(cfgParent, 0o750); err != nil {
+		t.Fatalf("mkdir cfgParent: %v", err)
+	}
+	if err := os.Symlink(realDir, filepath.Join(cfgParent, "OpenBot")); err != nil {
+		t.Fatalf("symlink OpenBot dir: %v", err)
+	}
+	if got := discoverLocalOpenBotDataDir(home2); got != "" {
+		t.Fatalf("expected symlinked OpenBot dir to be refused, got %q", got)
+	}
+}
+
+func TestRunLocalAgentsSyncAutoDiscovered(t *testing.T) {
+	sqlite3Bin := agents.FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 binary not available on this host")
+	}
+	t.Setenv("XDG_CONFIG_HOME", "")
+
+	home := t.TempDir()
+	paths := NewPaths(home)
+	seedTestOpenBotDB(t, sqlite3Bin, filepath.Join(home, ".config", "OpenBot"), "Auto-discovered prompt.")
+	writeTestWorkspaceTOML(t, paths, "openbot-auto", `provider = "openbot"
+mode = "backup"
+machine = "sync-box"
+`)
+
+	var mu sync.Mutex
+	var syncedSlugs []string
+	var lastBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/agents/sync" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var payload struct {
+			Slug string `json:"slug"`
+		}
+		var buf bytes.Buffer
+		if _, err := buf.ReadFrom(r.Body); err != nil {
+			t.Errorf("read body: %v", err)
+		}
+		if err := json.Unmarshal(buf.Bytes(), &payload); err != nil {
+			t.Errorf("unmarshal body: %v", err)
+		}
+		mu.Lock()
+		syncedSlugs = append(syncedSlugs, payload.Slug)
+		lastBody = buf.String()
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(AgentSyncResult{
+			OK:        true,
+			Slug:      payload.Slug,
+			Committed: true,
+			Written:   1,
+		}); err != nil {
+			t.Errorf("encode resp: %v", err)
+		}
+	}))
+	defer srv.Close()
+
+	// Zero [[agents]] entries in client.toml.
+	cfg := Config{
+		Hub:      srv.URL,
+		ClientID: "cid-auto-sync",
+		Token:    NewSecretString("machine-tok"),
+		Machine:  "sync-box",
+	}
+	if err := cfg.Save(paths.Config); err != nil {
+		t.Fatalf("Save client.toml: %v", err)
+	}
+
+	hc := NewHubHTTPClientWith(srv.Client())
+	var out, errOut bytes.Buffer
+
+	// Sync all auto-discovered workspaces.
+	if err := RunLocalAgentsSync(context.Background(), paths, hc, []string{"--sqlite3", sqlite3Bin}, &out, &errOut); err != nil {
+		t.Fatalf("RunLocalAgentsSync all: %v", err)
+	}
+	if !strings.Contains(out.String(), "Synced openbot-auto: written=1") {
+		t.Fatalf("unexpected sync all output: %s", out.String())
+	}
+
+	// Sync by --slug without --data-dir.
+	out.Reset()
+	if err := RunLocalAgentsSync(context.Background(), paths, hc, []string{"--slug", "openbot-auto", "--sqlite3", sqlite3Bin}, &out, &errOut); err != nil {
+		t.Fatalf("RunLocalAgentsSync --slug: %v", err)
+	}
+	if !strings.Contains(out.String(), "Synced openbot-auto: written=1") {
+		t.Fatalf("unexpected sync --slug output: %s", out.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(syncedSlugs) != 2 || syncedSlugs[0] != "openbot-auto" || syncedSlugs[1] != "openbot-auto" {
+		t.Fatalf("unexpected synced slugs: %v", syncedSlugs)
+	}
+	if !strings.Contains(lastBody, "Auto-discovered prompt.") {
+		t.Fatalf("expected prompt in sync payload: %s", lastBody)
+	}
+}
+
+func TestRunAgentSyncLoopDynamicAutoDiscovery(t *testing.T) {
+	sqlite3Bin := agents.FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 binary not available on this host")
+	}
+	t.Setenv("XDG_CONFIG_HOME", "")
+
+	home := t.TempDir()
+	paths := NewPaths(home)
+	seedTestOpenBotDB(t, sqlite3Bin, filepath.Join(home, ".config", "OpenBot"), "Dynamic loop prompt.")
+
+	synced := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/agents/sync" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var payload struct {
+			Slug string `json:"slug"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode sync body: %v", err)
+		}
+		select {
+		case synced <- payload.Slug:
+		default:
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(AgentSyncResult{
+			OK:        true,
+			Slug:      payload.Slug,
+			Committed: true,
+			Written:   1,
+		}); err != nil {
+			t.Errorf("encode resp: %v", err)
+		}
+	}))
+	defer srv.Close()
+
+	// Start with zero [[agents]] in client.toml and no workspaces/ directory.
+	cfg := Config{
+		Hub:      srv.URL,
+		ClientID: "cid-dyn",
+		Token:    NewSecretString("dyn-tok"),
+		Machine:  "dyn-host",
+	}
+	if err := cfg.Save(paths.Config); err != nil {
+		t.Fatalf("Save client.toml: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runAgentSyncLoopWith(ctx, paths, NewHubHTTPClientWith(srv.Client()), 20*time.Millisecond)
+	}()
+
+	// Wait one tick to confirm nothing syncs before workspace.toml appears.
+	select {
+	case slug := <-synced:
+		cancel()
+		<-done
+		t.Fatalf("unexpected sync before workspace was added: %s", slug)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Dynamically write synced workspace.toml while loop is running (no restart).
+	writeTestWorkspaceTOML(t, paths, "openbot-dyn", `provider = "openbot"
+mode = "backup"
+machine = "dyn-host"
+`)
+
+	select {
+	case slug := <-synced:
+		if slug != "openbot-dyn" {
+			cancel()
+			<-done
+			t.Fatalf("expected openbot-dyn, got %q", slug)
+		}
+	case <-time.After(3 * time.Second):
+		cancel()
+		<-done
+		t.Fatalf("timed out waiting for dynamic auto-discovery sync")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("runAgentSyncLoopWith did not exit promptly on cancel")
 	}
 }

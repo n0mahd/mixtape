@@ -22,9 +22,10 @@ You can connect a persistent agent workspace directly from the Hub UI without op
 
 1. Open **Agents** (`/agents`) in Mixtape Hub and click **Connect agent**.
 2. Choose a **Provider** (for example **OpenBot**), enter a required **Workspace slug** (lowercase letters, digits, and hyphens) and an optional **Display name**, and pick the **Machine** running that agent or enter an optional **Endpoint URL**.
-3. If the agent requires an API token, select an existing key name from **Hub keystore** (or add one under **MCP → Secrets** first). Mixtape stores only the keystore key name (`secret_key`) in git — never a raw credential.
-4. For private Tailscale endpoints served over plain HTTP on a Tailscale IP literal (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), enable **Allow Tailscale HTTP** (`allow_tailnet`). Hostnames (including `*.ts.net`) always require `https://`, and public cleartext `http://` endpoints and link-local or cloud metadata addresses are always refused.
-5. Expand the collapsible **Advanced / CLI** disclosure inside the form to view and copy the read-only `mxtp agents connect` CLI snippet (with a **Copy** button); optional `external_id`, model, and provider labels can be set via `mxtp agents connect` CLI flags.
+3. For an **OpenBot** workspace with its **Machine** selected, that is all you need: once the hub syncs `<knowledge>/workspaces/<slug>/workspace.toml` to that paired machine, `mxtp daemon` automatically discovers the local OpenBot data directory (checking `$XDG_CONFIG_HOME/OpenBot`, `~/.config/OpenBot`, `~/Library/Application Support/OpenBot`, and `~/.openbot`, symlink-safe) and starts scheduled read-only backups without restarting the daemon or editing `client.toml`.
+4. If the agent requires an API token, select an existing key name from **Hub keystore** (or add one under **MCP → Secrets** first). Mixtape stores only the keystore key name (`secret_key`) in git — never a raw credential.
+5. For private Tailscale endpoints served over plain HTTP on a Tailscale IP literal (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), enable **Allow Tailscale HTTP** (`allow_tailnet`). Hostnames (including `*.ts.net`) always require `https://`, and public cleartext `http://` endpoints and link-local or cloud metadata addresses are always refused.
+6. Expand the collapsible **Advanced / CLI** disclosure inside the form to view and copy the read-only `mxtp agents connect` CLI snippet (with a **Copy** button); optional `external_id`, model, and provider labels can be set via `mxtp agents connect` CLI flags.
 
 Disconnecting a workspace from `/agents/<slug>` removes `<knowledge>/workspaces/<slug>/` from git and cleans up its out-of-git sync state (`<state_dir>/agents/<slug>.json`) without touching the external agent's own files or database.
 
@@ -60,9 +61,11 @@ Every Hub UI action has full CLI and MCP parity for headless servers and scripts
 - **CLI reference:** See [External agent workspaces (`mxtp agents`)](/cli/#external-agent-workspaces-mxtp-agents) for `mxtp agents list`, `show`, `connect`, `sync`, and `remove`.
 - **MCP reference:** Agents connected to the built-in `mixtape` MCP server (including read-only `mixtape:read` OAuth grants) can inspect workspaces with [`list_agent_workspaces`](/mcp-tools/#listagentworkspaces) and [`read_agent_workspace`](/mcp-tools/#readagentworkspace).
 
-### Automatic daemon backups (`client.toml`)
+### Automatic daemon backups & custom `client.toml` overrides
 
-On a paired machine running OpenBot, you can run one-off backups with `mxtp agents sync` or configure automatic background backups in `~/.config/mixtape/client.toml` so `mxtp daemon` syncs on a schedule (disabled by default with zero overhead on machines without `[[agents]]`):
+When you connect an **OpenBot** workspace on `/agents` with its **Machine** selected, `mxtp daemon` on that paired machine automatically discovers the local OpenBot data directory (`$XDG_CONFIG_HOME/OpenBot`, `~/.config/OpenBot`, `~/Library/Application Support/OpenBot`, or `~/.openbot`) and backs it up on schedule — with zero `client.toml` edits and zero overhead on machines without synced workspaces. You can also trigger an immediate backup from the terminal with `mxtp agents sync` (or `mxtp agents sync --slug <slug>`).
+
+For non-standard data paths, custom workspace folders, or per-machine poll intervals, you can optionally add explicit `[[agents]]` overrides to `~/.config/mixtape/client.toml` (explicit entries always take precedence over auto-discovery for the same slug):
 
 ```toml
 [[agents]]

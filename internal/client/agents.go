@@ -1,11 +1,15 @@
 package client
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +17,8 @@ import (
 	"github.com/n0mahd/mixtape/internal/agents"
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/safefs"
+	"github.com/n0mahd/mixtape/internal/store"
 )
 
 // RunLocalAgentsSync executes `mxtp agents sync` using this machine's paired
@@ -124,7 +130,8 @@ func RunLocalAgentsSync(ctx context.Context, paths Paths, httpClient *HubHTTPCli
 		if sErr != nil {
 			return fmt.Errorf("invalid --slug %q: %w", slugFlag, sErr)
 		}
-		for _, entry := range cfg.Agents {
+		allEntries := mergeAgentSyncEntries(cfg.Agents, discoverSyncedAgentEntries(paths, cfg))
+		for _, entry := range allEntries {
 			if entry.Slug == string(validSlug) {
 				cp := entry
 				if workspaceFlag != "" {
@@ -138,12 +145,14 @@ func RunLocalAgentsSync(ctx context.Context, paths Paths, httpClient *HubHTTPCli
 			}
 		}
 		if len(targets) == 0 {
-			return fmt.Errorf("agent %q is not configured in client.toml; pass --data-dir <dir>", validSlug)
+			return fmt.Errorf("agent %q is not configured in client.toml or auto-discovered for this machine; pass --data-dir <dir>", validSlug)
 		}
-	case len(cfg.Agents) > 0:
-		targets = append(targets, cfg.Agents...)
 	default:
-		return errors.New("usage: mxtp agents sync --slug <slug> --data-dir <dir> (or configure [[agents]] in client.toml)")
+		allEntries := mergeAgentSyncEntries(cfg.Agents, discoverSyncedAgentEntries(paths, cfg))
+		if len(allEntries) == 0 {
+			return errors.New("usage: mxtp agents sync --slug <slug> --data-dir <dir> (or connect an OpenBot workspace for this machine on the hub / configure [[agents]] in client.toml)")
+		}
+		targets = append(targets, allEntries...)
 	}
 
 	results := make([]AgentSyncResult, 0, len(targets))
@@ -203,21 +212,179 @@ func syncOneAgentEntry(
 	return httpClient.SyncAgentWorkspace(ctx, cfg.Hub, cfg.Token, entry.Slug, snap)
 }
 
-func runAgentSyncLoop(ctx context.Context, paths Paths) {
-	cfg, err := LoadConfig(paths.Config)
-	if err != nil || len(cfg.Agents) == 0 {
-		return
+// discoverSyncedAgentEntries inspects the local synced Knowledge mirror for
+// Hub-connected OpenBot workspaces assigned to this machine, returning
+// synthesized backup entries for any slug not explicitly overridden in cfg.Agents.
+func discoverSyncedAgentEntries(paths Paths, cfg Config) []AgentSyncEntry {
+	knowledgeDir := filepath.Join(paths.Sources, "knowledge")
+	if !store.IsRealDir(filepath.Join(knowledgeDir, coreagents.WorkspacesDir)) {
+		return nil
 	}
-	httpClient := NewHubHTTPClient()
-	nextRun := make(map[string]time.Time, len(cfg.Agents))
+	machine := strings.TrimSpace(cfg.Machine)
+	if machine == "" {
+		return nil
+	}
+	workspaces, _ := store.LoadWorkspaces(knowledgeDir)
+	if len(workspaces) == 0 {
+		return nil
+	}
+
+	explicit := make(map[string]struct{}, len(cfg.Agents))
+	for _, entry := range cfg.Agents {
+		explicit[entry.Slug] = struct{}{}
+	}
+
+	var (
+		discovered     []AgentSyncEntry
+		openbotChecked bool
+		openbotDir     string
+	)
+	for _, ws := range workspaces {
+		slug := string(ws.Config.Slug)
+		if _, exists := explicit[slug]; exists {
+			continue
+		}
+		if ws.Config.Provider != coreagents.ProviderOpenBot {
+			continue
+		}
+		if ws.Config.Mode != "" && ws.Config.Mode != coreagents.SyncModeBackup {
+			continue
+		}
+		wsMachine := strings.TrimSpace(ws.Config.Machine)
+		if wsMachine == "" || !strings.EqualFold(wsMachine, machine) {
+			continue
+		}
+		if !openbotChecked {
+			openbotDir = discoverLocalOpenBotDataDir(paths.Home)
+			openbotChecked = true
+		}
+		if openbotDir == "" {
+			continue
+		}
+		discovered = append(discovered, AgentSyncEntry{
+			Slug:         slug,
+			Provider:     string(coreagents.ProviderOpenBot),
+			DataDir:      openbotDir,
+			ExternalID:   ws.Config.ExternalID,
+			IntervalSecs: ws.Config.EffectivePollIntervalSecs(),
+		})
+	}
+	return discovered
+}
+
+// discoverLocalOpenBotDataDir probes standard OpenBot data directories in
+// priority order, refusing symlinks along every ancestor and on openbot.db.
+func discoverLocalOpenBotDataDir(home string) string {
+	var candidates []string
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+		candidates = append(candidates, filepath.Join(xdg, "OpenBot"))
+	}
+	if strings.TrimSpace(home) != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".config", "OpenBot"),
+			filepath.Join(home, "Library", "Application Support", "OpenBot"),
+			filepath.Join(home, ".openbot"),
+		)
+	}
+	for _, cand := range candidates {
+		if hasRegularOpenBotDB(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+func hasRegularOpenBotDB(dir string) bool {
+	root, err := safefs.OpenRootNoSymlinkAncestors(dir)
+	if err != nil {
+		return false
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+	info, err := root.Lstat("openbot.db")
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
+}
+
+// mergeAgentSyncEntries combines explicit client.toml [[agents]] entries
+// (preserving their order and precedence) with auto-discovered entries sorted
+// deterministically by slug.
+func mergeAgentSyncEntries(explicit, discovered []AgentSyncEntry) []AgentSyncEntry {
+	if len(explicit) == 0 && len(discovered) == 0 {
+		return nil
+	}
+	out := make([]AgentSyncEntry, 0, len(explicit)+len(discovered))
+	seen := make(map[string]struct{}, len(explicit)+len(discovered))
+	for _, e := range explicit {
+		out = append(out, e)
+		seen[e.Slug] = struct{}{}
+	}
+	var extra []AgentSyncEntry
+	for _, d := range discovered {
+		if _, exists := seen[d.Slug]; exists {
+			continue
+		}
+		seen[d.Slug] = struct{}{}
+		extra = append(extra, d)
+	}
+	slices.SortFunc(extra, func(a, b AgentSyncEntry) int {
+		return cmp.Compare(a.Slug, b.Slug)
+	})
+	return append(out, extra...)
+}
+
+func runAgentSyncLoop(ctx context.Context, paths Paths) {
+	tickEvery := 30 * time.Second
+	if cfg, err := LoadConfig(paths.Config); err == nil {
+		entries := mergeAgentSyncEntries(cfg.Agents, discoverSyncedAgentEntries(paths, cfg))
+		for _, entry := range entries {
+			d := time.Duration(entry.EffectiveIntervalSecs()) * time.Second
+			if d < tickEvery {
+				tickEvery = d
+			}
+		}
+	}
+	if tickEvery < 10*time.Second {
+		tickEvery = 10 * time.Second
+	}
+	runAgentSyncLoopWith(ctx, paths, NewHubHTTPClient(), tickEvery)
+}
+
+func runAgentSyncLoopWith(ctx context.Context, paths Paths, httpClient *HubHTTPClient, tickEvery time.Duration) {
+	if httpClient == nil {
+		httpClient = NewHubHTTPClient()
+	}
+	if tickEvery <= 0 {
+		tickEvery = 30 * time.Second
+	}
+	nextRun := make(map[string]time.Time)
 
 	runDue := func(now time.Time) {
 		freshCfg, cfgErr := LoadConfig(paths.Config)
-		if cfgErr != nil || len(freshCfg.Agents) == 0 {
+		if cfgErr != nil {
 			return
 		}
+		entries := mergeAgentSyncEntries(freshCfg.Agents, discoverSyncedAgentEntries(paths, freshCfg))
+		if len(entries) == 0 {
+			clear(nextRun)
+			return
+		}
+		active := make(map[string]struct{}, len(entries))
+		for _, entry := range entries {
+			active[entry.Slug] = struct{}{}
+		}
+		for slug := range nextRun {
+			if _, ok := active[slug]; !ok {
+				delete(nextRun, slug)
+			}
+		}
 		ranAny := false
-		for _, entry := range freshCfg.Agents {
+		for _, entry := range entries {
 			if ctx.Err() != nil {
 				return
 			}
@@ -237,17 +404,6 @@ func runAgentSyncLoop(ctx context.Context, paths Paths) {
 	}
 
 	runDue(time.Now())
-
-	tickEvery := 30 * time.Second
-	for _, entry := range cfg.Agents {
-		d := time.Duration(entry.EffectiveIntervalSecs()) * time.Second
-		if d < tickEvery {
-			tickEvery = d
-		}
-	}
-	if tickEvery < 10*time.Second {
-		tickEvery = 10 * time.Second
-	}
 
 	ticker := time.NewTicker(tickEvery)
 	defer ticker.Stop()
