@@ -117,7 +117,10 @@ func LoadCLIConfig(path string) (CLIConfig, error) {
 			path, err,
 		)
 	}
-	doc := parseSimpleTOML(string(raw))
+	doc, err := parseSimpleTOMLStrict(string(raw))
+	if err != nil {
+		return CLIConfig{}, fmt.Errorf("%s isn't valid: %w", path, err)
+	}
 	hub := doc.getString("", "hub")
 	tok := doc.getString("", "token")
 	if hub == "" || tok == "" {
@@ -295,7 +298,10 @@ func LoadConfig(path string) (Config, error) {
 
 // ParseConfigTOML parses client.toml text into Config.
 func ParseConfigTOML(text string) (Config, error) {
-	doc := parseSimpleTOML(text)
+	doc, parseErr := parseSimpleTOMLStrict(text)
+	if parseErr != nil {
+		return Config{}, parseErr
+	}
 	hub := doc.getString("", "hub")
 	clientID := doc.getString("", "client_id")
 	tok := doc.getString("", "token")
@@ -306,9 +312,20 @@ func ParseConfigTOML(text string) (Config, error) {
 
 	roots := DefaultProjectRoots()
 	if doc.has("", "project_roots") {
-		roots = doc.getStringSlice("", "project_roots")
+		var err error
+		roots, err = doc.getStringSliceStrict("", "project_roots")
+		if err != nil {
+			return Config{}, fmt.Errorf("project_roots: %w", err)
+		}
 	}
-	adopt := doc.getStringSlice("", "adopt")
+	var adopt []string
+	if doc.has("", "adopt") {
+		var err error
+		adopt, err = doc.getStringSliceStrict("", "adopt")
+		if err != nil {
+			return Config{}, fmt.Errorf("adopt: %w", err)
+		}
+	}
 	memStore := doc.getString("", "memory_store")
 	boardRemote := doc.getBool("", "board_remote_actions", false)
 
@@ -333,7 +350,11 @@ func ParseConfigTOML(text string) (Config, error) {
 		ck.CDPPort = uint16(port)
 	}
 	if doc.has("cookies", "browsers") {
-		ck.Browsers = doc.getStringSlice("cookies", "browsers")
+		var err error
+		ck.Browsers, err = doc.getStringSliceStrict("cookies", "browsers")
+		if err != nil {
+			return Config{}, fmt.Errorf("cookies.browsers: %w", err)
+		}
 	}
 
 	art := DefaultArtifactsConfig()
@@ -728,29 +749,52 @@ type simpleTOML struct {
 }
 
 func parseSimpleTOML(text string) simpleTOML {
+	doc, err := parseSimpleTOMLStrict(text)
+	if err != nil {
+		return doc
+	}
+	return doc
+}
+
+func parseSimpleTOMLStrict(text string) (simpleTOML, error) {
 	doc := simpleTOML{
 		values: map[string]map[string]string{"": {}},
 		arrays: map[string][]map[string]string{},
 	}
+	text = strings.TrimPrefix(text, "\xef\xbb\xbf")
 	section := ""
 	arraySection := ""
-	lines := strings.Split(text, "\n")
-	for _, rawLine := range lines {
-		line := strings.TrimSpace(stripTOMLComment(rawLine))
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+
+	for i := 0; i < len(lines); i++ {
+		lineNum := i + 1
+		line := strings.TrimSpace(stripTOMLComment(lines[i]))
 		if line == "" {
 			continue
 		}
-		if strings.HasPrefix(line, "[[") && strings.HasSuffix(line, "]]") {
+		if strings.HasPrefix(line, "[[") {
+			if !strings.HasSuffix(line, "]]") {
+				return doc, fmt.Errorf("line %d: invalid array-of-tables header", lineNum)
+			}
 			sec := strings.TrimSpace(line[2 : len(line)-2])
 			sec = strings.Trim(sec, `"'`)
+			if sec == "" || strings.ContainsAny(sec, "[]") {
+				return doc, fmt.Errorf("line %d: invalid array-of-tables header", lineNum)
+			}
 			arraySection = sec
 			section = ""
 			doc.arrays[arraySection] = append(doc.arrays[arraySection], map[string]string{})
 			continue
 		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+		if strings.HasPrefix(line, "[") {
+			if !strings.HasSuffix(line, "]") {
+				return doc, fmt.Errorf("line %d: invalid section header", lineNum)
+			}
 			sec := strings.TrimSpace(line[1 : len(line)-1])
 			sec = strings.Trim(sec, `"'`)
+			if sec == "" || strings.ContainsAny(sec, "[]") {
+				return doc, fmt.Errorf("line %d: invalid section header", lineNum)
+			}
 			section = sec
 			arraySection = ""
 			if _, ok := doc.values[section]; !ok {
@@ -760,10 +804,56 @@ func parseSimpleTOML(text string) simpleTOML {
 		}
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
-			continue
+			return doc, fmt.Errorf("line %d: expected key = value", lineNum)
 		}
 		key := strings.Trim(strings.TrimSpace(k), `"'`)
+		if key == "" {
+			return doc, fmt.Errorf("line %d: empty key", lineNum)
+		}
 		val := strings.TrimSpace(v)
+		if val == "" {
+			return doc, fmt.Errorf("line %d: missing value for %q", lineNum, key)
+		}
+
+		// Accumulate multi-line arrays (`[...]`) across subsequent lines,
+		// ignoring `#` comments outside quoted strings on every line.
+		if strings.HasPrefix(val, "[") {
+			var acc strings.Builder
+			acc.WriteString(val)
+			depth, inStr, err := scanTOMLArrayChunk(val, 0)
+			if err != nil {
+				return doc, fmt.Errorf("line %d: %w", lineNum, err)
+			}
+			if inStr {
+				return doc, fmt.Errorf("line %d: unterminated string in array for %q", lineNum, key)
+			}
+			for depth > 0 {
+				i++
+				if i >= len(lines) {
+					return doc, fmt.Errorf("line %d: unterminated array for %q", lineNum, key)
+				}
+				nextLine := strings.TrimSpace(stripTOMLComment(lines[i]))
+				if nextLine == "" {
+					continue
+				}
+				acc.WriteByte(' ')
+				acc.WriteString(nextLine)
+				var chunkErr error
+				depth, inStr, chunkErr = scanTOMLArrayChunk(nextLine, depth)
+				if chunkErr != nil {
+					return doc, fmt.Errorf("line %d: %w", i+1, chunkErr)
+				}
+				if inStr {
+					return doc, fmt.Errorf("line %d: unterminated string in array for %q", i+1, key)
+				}
+			}
+			val = strings.TrimSpace(acc.String())
+		} else if strings.HasPrefix(val, `"`) || strings.HasPrefix(val, `'`) {
+			if err := validateTOMLQuotedString(val); err != nil {
+				return doc, fmt.Errorf("line %d: invalid string for %q: %w", lineNum, key, err)
+			}
+		}
+
 		if arraySection != "" {
 			arr := doc.arrays[arraySection]
 			if len(arr) > 0 {
@@ -776,7 +866,97 @@ func parseSimpleTOML(text string) simpleTOML {
 		}
 		doc.values[section][key] = val
 	}
-	return doc
+	return doc, nil
+}
+
+// scanTOMLArrayChunk updates bracket nesting depth across one comment-stripped line
+// of a TOML array value. Returns an error if extra tokens appear after depth returns to 0.
+func scanTOMLArrayChunk(chunk string, depth int) (int, bool, error) {
+	inDouble := false
+	inSingle := false
+	escaped := false
+	closed := false
+	for i := 0; i < len(chunk); i++ {
+		c := chunk[i]
+		if closed {
+			if c != ' ' && c != '\t' {
+				return 0, false, errors.New("unexpected trailing characters after closing ']'")
+			}
+			continue
+		}
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth < 0 {
+				return 0, false, errors.New("unexpected ']'")
+			}
+			if depth == 0 {
+				closed = true
+			}
+		}
+	}
+	return depth, inDouble || inSingle || escaped, nil
+}
+
+func validateTOMLQuotedString(s string) error {
+	if len(s) < 2 {
+		return errors.New("unterminated string")
+	}
+	quote := s[0]
+	if quote == '\'' {
+		idx := strings.IndexByte(s[1:], '\'')
+		if idx < 0 || idx+1 != len(s)-1 {
+			return errors.New("unterminated or malformed literal string")
+		}
+		return nil
+	}
+	if quote == '"' {
+		escaped := false
+		for i := 1; i < len(s); i++ {
+			c := s[i]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				if i != len(s)-1 {
+					return errors.New("unexpected trailing characters after string")
+				}
+				return nil
+			}
+		}
+		return errors.New("unterminated string")
+	}
+	return errors.New("expected quoted string")
 }
 
 func stripTOMLComment(line string) string {
@@ -862,23 +1042,50 @@ func (d simpleTOML) getUint64(sec, key string, def uint64) uint64 {
 }
 
 func (d simpleTOML) getStringSlice(sec, key string) []string {
-	m, ok := d.values[sec]
-	if !ok {
+	out, err := d.getStringSliceStrict(sec, key)
+	if err != nil {
 		return nil
 	}
-	raw := strings.TrimSpace(m[key])
+	return out
+}
+
+func (d simpleTOML) getStringSliceStrict(sec, key string) ([]string, error) {
+	m, ok := d.values[sec]
+	if !ok {
+		return nil, nil
+	}
+	rawVal, exists := m[key]
+	if !exists {
+		return nil, nil
+	}
+	raw := strings.TrimSpace(rawVal)
 	if !strings.HasPrefix(raw, "[") || !strings.HasSuffix(raw, "]") {
-		return nil
+		return nil, fmt.Errorf("expected array value, got %q", raw)
 	}
 	inner := strings.TrimSpace(raw[1 : len(raw)-1])
 	if inner == "" {
-		return []string{}
+		return []string{}, nil
 	}
 	var out []string
 	var cur strings.Builder
 	inDouble := false
 	inSingle := false
 	escaped := false
+	flushItem := func(trailing bool) error {
+		token := strings.TrimSpace(cur.String())
+		cur.Reset()
+		if token == "" {
+			if trailing {
+				return nil
+			}
+			return errors.New("empty element in array")
+		}
+		if err := validateTOMLQuotedString(token); err != nil {
+			return fmt.Errorf("array element %q: %w", token, err)
+		}
+		out = append(out, unquoteTOMLString(token))
+		return nil
+	}
 	for i := 0; i < len(inner); i++ {
 		c := inner[i]
 		if escaped {
@@ -911,22 +1118,20 @@ func (d simpleTOML) getStringSlice(sec, key string) []string {
 			inSingle = true
 			cur.WriteByte(c)
 		case ',':
-			item := unquoteTOMLString(strings.TrimSpace(cur.String()))
-			if item != "" {
-				out = append(out, item)
+			if err := flushItem(false); err != nil {
+				return nil, err
 			}
-			cur.Reset()
 		default:
 			cur.WriteByte(c)
 		}
 	}
-	if rest := strings.TrimSpace(cur.String()); rest != "" {
-		item := unquoteTOMLString(rest)
-		if item != "" {
-			out = append(out, item)
-		}
+	if inDouble || inSingle || escaped {
+		return nil, errors.New("unterminated string in array")
 	}
-	return out
+	if err := flushItem(true); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func unquoteTOMLString(raw string) string {

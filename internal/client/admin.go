@@ -335,14 +335,9 @@ func (r *adminRunner) runSkills(ctx context.Context, a parsedAdminArgs, verb str
 		if err != nil {
 			return err
 		}
-		home := "private"
-		if p := a.values["--project"]; p != "" {
-			home, err = safeSeg(p, "project")
-			if err != nil {
-				return err
-			}
-		} else if a.flags["--public"] {
-			home = "public"
+		home, err := r.resolveSkillHome(ctx, a, name)
+		if err != nil {
+			return err
 		}
 		path := fmt.Sprintf("/api/admin/skills/%s/%s", home, name)
 		if f := a.values["--file"]; f != "" {
@@ -378,7 +373,10 @@ func (r *adminRunner) runSkills(ctx context.Context, a parsedAdminArgs, verb str
 		if err != nil {
 			return err
 		}
-		home := defaultOrValue(a.values["--project"], "private")
+		home, err := r.resolveSkillHome(ctx, a, name)
+		if err != nil {
+			return err
+		}
 		v, err := r.http.AdminCall(ctx, r.hub, r.token, "PUT", fmt.Sprintf("/api/admin/skills/%s/%s", home, name), map[string]any{"content": content})
 		if err != nil {
 			return err
@@ -400,7 +398,10 @@ func (r *adminRunner) runSkills(ctx context.Context, a parsedAdminArgs, verb str
 		if agent == "all" {
 			agent = nil
 		}
-		home := defaultOrValue(a.values["--project"], "private")
+		home, err := r.resolveSkillHome(ctx, a, name)
+		if err != nil {
+			return err
+		}
 		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", fmt.Sprintf("/api/admin/skills/%s/%s/agents", home, name), map[string]any{"agent": agent, "on": on})
 		if err != nil {
 			return err
@@ -421,7 +422,11 @@ func (r *adminRunner) runSkills(ctx context.Context, a parsedAdminArgs, verb str
 		} else {
 			return errors.New("say --global or --projects a,b")
 		}
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", fmt.Sprintf("/api/admin/skills/private/%s/scope", name), body)
+		home, err := r.resolveSkillHome(ctx, a, name)
+		if err != nil {
+			return err
+		}
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", fmt.Sprintf("/api/admin/skills/%s/%s/scope", home, name), body)
 		if err != nil {
 			return err
 		}
@@ -429,7 +434,7 @@ func (r *adminRunner) runSkills(ctx context.Context, a parsedAdminArgs, verb str
 	case "outside":
 		path := "/api/admin/skills/outside"
 		if m := a.values["--machine"]; m != "" {
-			path += "?machine=" + m
+			path += "?machine=" + url.QueryEscape(m)
 		}
 		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", path, nil)
 		if err != nil {
@@ -465,7 +470,10 @@ func (r *adminRunner) runSkills(ctx context.Context, a parsedAdminArgs, verb str
 		if err != nil {
 			return err
 		}
-		home := defaultOrValue(a.values["--project"], "private")
+		home, err := r.resolveSkillHome(ctx, a, name)
+		if err != nil {
+			return err
+		}
 		v, err := r.http.AdminCall(ctx, r.hub, r.token, "DELETE", fmt.Sprintf("/api/admin/skills/%s/%s", home, name), nil)
 		if err != nil {
 			return err
@@ -473,6 +481,46 @@ func (r *adminRunner) runSkills(ctx context.Context, a parsedAdminArgs, verb str
 		return r.printResp(a, v, "Removed skill "+name+".")
 	default:
 		return fmt.Errorf("unknown command: mxtp skills %s", verb)
+	}
+}
+
+// resolveSkillHome resolves where skill `name` lives: `--project`/`--public` when given,
+// else queries GET /api/admin/skills to find its scope (refusing ambiguity if in multiple
+// scopes), falling back to "private" when absent.
+func (r *adminRunner) resolveSkillHome(ctx context.Context, a parsedAdminArgs, name string) (string, error) {
+	if p := a.values["--project"]; p != "" {
+		return safeSeg(p, "project")
+	}
+	if a.flags["--public"] {
+		return "public", nil
+	}
+	v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/admin/skills", nil)
+	if err != nil {
+		return "", err
+	}
+	var homes []string
+	if items, ok := v["skills"].([]any); ok {
+		for _, it := range items {
+			m, okM := it.(map[string]any)
+			if !okM {
+				continue
+			}
+			if jsonStr(m["name"]) != name {
+				continue
+			}
+			sc := jsonStr(m["scope"])
+			if sc != "" && !slices.Contains(homes, sc) {
+				homes = append(homes, sc)
+			}
+		}
+	}
+	switch len(homes) {
+	case 0:
+		return "private", nil
+	case 1:
+		return safeSeg(homes[0], "scope")
+	default:
+		return "", fmt.Errorf("%s is in %s; say which with --project <name> or --public", name, strings.Join(homes, " and "))
 	}
 }
 
@@ -608,8 +656,16 @@ func readSkillFolderForCLI(src string, stderr io.Writer) (skillMD string, files 
 func (r *adminRunner) runSkillsMachinesRaw(ctx context.Context, raw []string) error {
 	var words []string
 	var project string
-	var public, jsonFlag, resetFlag bool
-	var offMachine, onMachine, autoMachine string
+	var public, jsonFlag bool
+	var actionKind, actionMachine string
+	setAction := func(kind, machine string) error {
+		if actionKind != "" {
+			return errors.New("pick one of --off, --on, --auto, or --reset")
+		}
+		actionKind = kind
+		actionMachine = machine
+		return nil
+	}
 	for i := 0; i < len(raw); i++ {
 		w := raw[i]
 		nextVal := func(flag string) (string, error) {
@@ -625,7 +681,9 @@ func (r *adminRunner) runSkillsMachinesRaw(ctx context.Context, raw []string) er
 		case w == "--public":
 			public = true
 		case w == "--reset":
-			resetFlag = true
+			if err := setAction("reset", ""); err != nil {
+				return err
+			}
 		case strings.HasPrefix(w, "--project="):
 			project = strings.TrimPrefix(w, "--project=")
 		case w == "--project":
@@ -635,29 +693,41 @@ func (r *adminRunner) runSkillsMachinesRaw(ctx context.Context, raw []string) er
 			}
 			project = val
 		case strings.HasPrefix(w, "--off="):
-			offMachine = strings.TrimPrefix(w, "--off=")
+			if err := setAction("off", strings.TrimPrefix(w, "--off=")); err != nil {
+				return err
+			}
 		case w == "--off":
 			val, vErr := nextVal("--off")
 			if vErr != nil {
 				return errors.New("--off needs a machine name")
 			}
-			offMachine = val
+			if err := setAction("off", val); err != nil {
+				return err
+			}
 		case strings.HasPrefix(w, "--on="):
-			onMachine = strings.TrimPrefix(w, "--on=")
+			if err := setAction("on", strings.TrimPrefix(w, "--on=")); err != nil {
+				return err
+			}
 		case w == "--on":
 			val, vErr := nextVal("--on")
 			if vErr != nil {
 				return errors.New("--on needs a machine name")
 			}
-			onMachine = val
+			if err := setAction("on", val); err != nil {
+				return err
+			}
 		case strings.HasPrefix(w, "--auto="):
-			autoMachine = strings.TrimPrefix(w, "--auto=")
+			if err := setAction("auto", strings.TrimPrefix(w, "--auto=")); err != nil {
+				return err
+			}
 		case w == "--auto":
 			val, vErr := nextVal("--auto")
 			if vErr != nil {
 				return errors.New("--auto needs a machine name")
 			}
-			autoMachine = val
+			if err := setAction("auto", val); err != nil {
+				return err
+			}
 		case strings.HasPrefix(w, "--"):
 			return fmt.Errorf("%s isn't an option here", w)
 		default:
@@ -667,41 +737,85 @@ func (r *adminRunner) runSkillsMachinesRaw(ctx context.Context, raw []string) er
 	if len(words) == 0 {
 		return errors.New("name the skill")
 	}
+	if len(words) > 1 {
+		return fmt.Errorf("unexpected argument %q", words[1])
+	}
 	name, err := safeSeg(words[0], "skill")
 	if err != nil {
 		return err
 	}
-	home := "private"
-	if project != "" {
-		home, err = safeSeg(project, "project")
-		if err != nil {
-			return err
-		}
-	} else if public {
-		home = "public"
+	a := parsedAdminArgs{
+		values: map[string]string{},
+		flags:  map[string]bool{"--json": jsonFlag, "--public": public},
 	}
-	a := parsedAdminArgs{flags: map[string]bool{"--json": jsonFlag}}
-	body := map[string]any{}
-	switch {
-	case offMachine != "":
-		body["machine"] = offMachine
-		body["mode"] = "off"
-	case onMachine != "":
-		body["machine"] = onMachine
-		body["mode"] = "on"
-	case autoMachine != "":
-		body["machine"] = autoMachine
-		body["mode"] = "auto"
-	case resetFlag:
-		body["reset"] = true
-	default:
-		v, getErr := r.http.AdminCall(ctx, r.hub, r.token, "GET", fmt.Sprintf("/api/admin/skills/%s/%s", home, name), nil)
+	if project != "" {
+		a.values["--project"] = project
+	}
+	home, err := r.resolveSkillHome(ctx, a, name)
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("/api/admin/skills/%s/%s/machines", home, name)
+	if actionKind == "" {
+		v, getErr := r.http.AdminCall(ctx, r.hub, r.token, "GET", path, nil)
 		if getErr != nil {
 			return getErr
 		}
-		return r.printResp(a, v, "")
+		if a.isJSON() {
+			return writePrettyJSON(r.stdout, v)
+		}
+		if machines, ok := v["machines"].([]any); ok {
+			if len(machines) == 0 {
+				writeLine(r.stdout, "No paired machines yet.")
+				return nil
+			}
+			for _, it := range machines {
+				m, okM := it.(map[string]any)
+				if !okM {
+					continue
+				}
+				state := "off"
+				if act, okA := m["active"].(bool); okA && act {
+					state = "on"
+				}
+				hubTag := ""
+				if isHub, okH := m["hub"].(bool); okH && isHub {
+					hubTag = " [Hub]"
+				}
+				sub := jsonStr(m["subtitle"])
+				if sub == "" {
+					writeFmt(r.stdout, "%s%s  %s\n", jsonStr(m["name"]), hubTag, state)
+				} else {
+					writeFmt(r.stdout, "%s%s  %s  (%s)\n", jsonStr(m["name"]), hubTag, state, sub)
+				}
+			}
+			return nil
+		}
+		skillName := defaultOrValue(jsonStr(v["skill"]), name)
+		scopeName := defaultOrValue(jsonStr(v["scope"]), home)
+		mOff := jsonStrList(v["machines_off"])
+		mOn := jsonStrList(v["machines_on"])
+		if len(mOff) == 0 && len(mOn) == 0 {
+			writeFmt(r.stdout, "%s (%s): no per-machine overrides.\n", skillName, scopeName)
+			return nil
+		}
+		writeFmt(r.stdout, "%s (%s)\n", skillName, scopeName)
+		if len(mOff) > 0 {
+			writeFmt(r.stdout, "  off on: %s\n", strings.Join(mOff, ", "))
+		}
+		if len(mOn) > 0 {
+			writeFmt(r.stdout, "  on for: %s\n", strings.Join(mOn, ", "))
+		}
+		return nil
 	}
-	v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", fmt.Sprintf("/api/admin/skills/%s/%s/machines", home, name), body)
+	body := map[string]any{}
+	if actionKind == "reset" {
+		body["reset"] = true
+	} else {
+		body["machine"] = actionMachine
+		body["mode"] = actionKind
+	}
+	v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", path, body)
 	if err != nil {
 		return err
 	}
@@ -725,10 +839,11 @@ func (r *adminRunner) runInstructions(ctx context.Context, a parsedAdminArgs, ve
 		if err != nil {
 			return err
 		}
-		path := "/api/admin/instructions/" + target
+		file := "AGENTS.md"
 		if a.flags["--claude"] {
-			path += "?claude=1"
+			file = "CLAUDE.md"
 		}
+		path := "/api/admin/instructions/" + target + "?file=" + file
 		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", path, nil)
 		if err != nil {
 			return err
@@ -753,7 +868,11 @@ func (r *adminRunner) runInstructions(ctx context.Context, a parsedAdminArgs, ve
 		if err != nil {
 			return err
 		}
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "PUT", "/api/admin/instructions/"+target, map[string]any{"content": content, "claude": a.flags["--claude"]})
+		instFile := "AGENTS.md"
+		if a.flags["--claude"] {
+			instFile = "CLAUDE.md"
+		}
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "PUT", "/api/admin/instructions/"+target, map[string]any{"content": content, "file": instFile})
 		if err != nil {
 			return err
 		}
@@ -769,7 +888,11 @@ func (r *adminRunner) runInstructions(ctx context.Context, a parsedAdminArgs, ve
 		}
 		return r.printResp(a, v, "Updated Claude AGENTS.md mode.")
 	case "outside":
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/admin/instructions/outside", nil)
+		path := "/api/admin/instructions/outside"
+		if m := a.values["--machine"]; m != "" {
+			path += "?machine=" + url.QueryEscape(m)
+		}
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", path, nil)
 		if err != nil {
 			return err
 		}
@@ -852,7 +975,11 @@ func (r *adminRunner) runMemory(ctx context.Context, a parsedAdminArgs, verb str
 		}
 		return r.printResp(a, v, "Saved memory note "+name+".")
 	case "outside":
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/admin/memory/outside", nil)
+		path := "/api/admin/memory/outside"
+		if m := a.values["--machine"]; m != "" {
+			path += "?machine=" + url.QueryEscape(m)
+		}
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", path, nil)
 		if err != nil {
 			return err
 		}
@@ -960,11 +1087,71 @@ func (r *adminRunner) runMCP(ctx context.Context, a parsedAdminArgs, verb string
 		}
 		return r.printResp(a, v, "Imported outside MCP servers.")
 	case "activity":
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/admin/mcp/activity", nil)
+		var qs []string
+		for _, pair := range [][2]string{
+			{"--q", "q"},
+			{"--server", "server"},
+			{"--machine", "machine"},
+			{"--verdict", "verdict"},
+		} {
+			if val := a.values[pair[0]]; val != "" {
+				qs = append(qs, pair[1]+"="+url.QueryEscape(val))
+			}
+		}
+		path := "/api/admin/mcp/activity"
+		if len(qs) > 0 {
+			path += "?" + strings.Join(qs, "&")
+		}
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", path, nil)
 		if err != nil {
 			return err
 		}
-		return r.printResp(a, v, "")
+		if a.isJSON() {
+			return writePrettyJSON(r.stdout, v)
+		}
+		entries, ok := v["entries"].([]any)
+		if !ok || len(entries) == 0 {
+			writeLine(r.stdout, "No matching gateway activity.")
+			return nil
+		}
+		dash := func(m map[string]any, k string) string {
+			if s := jsonStr(m[k]); s != "" {
+				return s
+			}
+			return "-"
+		}
+		for _, it := range entries {
+			e, okE := it.(map[string]any)
+			if !okE {
+				continue
+			}
+			verdict := jsonStr(e["verdict"])
+			if verdict == "" {
+				if allowed, okA := e["allowed"].(bool); okA && allowed {
+					verdict = "allowed"
+				} else {
+					verdict = "denied"
+				}
+			}
+			dur := ""
+			if ms, okMS := jsonUint64(e["duration_ms"]); okMS {
+				dur = fmt.Sprintf(" (%dms)", ms)
+			}
+			base := fmt.Sprintf("%s\t%s\t%s.%s\t%s%s",
+				dash(e, "call_ref"),
+				dash(e, "machine"),
+				dash(e, "server"),
+				dash(e, "tool"),
+				verdict,
+				dur,
+			)
+			if reason := jsonStr(e["reason"]); reason != "" {
+				writeFmt(r.stdout, "%s\t%s\n", base, reason)
+			} else {
+				writeLine(r.stdout, base)
+			}
+		}
+		return nil
 	case "secrets":
 		return r.runMCPSecrets(ctx, a)
 	default:
@@ -1046,7 +1233,11 @@ func (r *adminRunner) runSubagents(ctx context.Context, a parsedAdminArgs, verb 
 		}
 		return r.printResp(a, v, "")
 	case "outside":
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/admin/subagents/outside", nil)
+		path := "/api/admin/subagents/outside"
+		if m := a.values["--machine"]; m != "" {
+			path += "?machine=" + url.QueryEscape(m)
+		}
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", path, nil)
 		if err != nil {
 			return err
 		}
@@ -1256,7 +1447,75 @@ func (r *adminRunner) runCookies(ctx context.Context, a parsedAdminArgs, verb st
 		if err != nil {
 			return err
 		}
-		return r.printResp(a, v, "")
+		only := strings.ToLower(strings.TrimSpace(a.values["--domain"]))
+		if only != "" {
+			if rawDomains, ok := v["domains"].([]any); ok {
+				filtered := make([]any, 0, len(rawDomains))
+				for _, it := range rawDomains {
+					d, okD := it.(map[string]any)
+					if !okD {
+						continue
+					}
+					if strings.ToLower(jsonStr(d["domain"])) == only {
+						filtered = append(filtered, d)
+					}
+				}
+				v["domains"] = filtered
+			}
+		}
+		if a.isJSON() {
+			return writePrettyJSON(r.stdout, v)
+		}
+		stateWord := "off"
+		if en, ok := v["enabled"].(bool); ok && en {
+			stateWord = "on"
+		}
+		domainsKept, _ := jsonUint64(v["domains_kept"])
+		cookiesKept, _ := jsonUint64(v["cookies_kept"])
+		writeFmt(r.stdout, "Cookie sync: %s, %s (%d domains kept, %d cookies).\n",
+			stateWord, jsonStr(v["mode"]), domainsKept, cookiesKept)
+		if domains, ok := v["domains"].([]any); ok {
+			for _, it := range domains {
+				d, okD := it.(map[string]any)
+				if !okD {
+					continue
+				}
+				dom := jsonStr(d["domain"])
+				if only != "" && strings.ToLower(dom) != only {
+					continue
+				}
+				cnt, _ := jsonUint64(d["cookies"])
+				status := strings.ReplaceAll(jsonStr(d["status"]), "_", " ")
+				var line strings.Builder
+				fmt.Fprintf(&line, "  %s: %s, %d cookies", dom, status, cnt)
+				if names := jsonStrList(d["names"]); len(names) > 0 {
+					fmt.Fprintf(&line, " (%s)", strings.Join(names, ", "))
+				}
+				if isNew, okN := d["new"].(bool); okN && isNew {
+					line.WriteString(", new")
+				}
+				writeLine(r.stdout, line.String())
+			}
+		}
+		if machines, ok := v["machines"].([]any); ok {
+			for _, it := range machines {
+				m, okM := it.(map[string]any)
+				if !okM {
+					continue
+				}
+				srcTag := ""
+				if b, okB := m["consent_source"].(bool); okB && b {
+					srcTag = ", source consent"
+				}
+				sinkTag := ""
+				if b, okB := m["consent_sink"].(bool); okB && b {
+					sinkTag = ", sink consent"
+				}
+				writeFmt(r.stdout, "  machine %s: %s%s%s\n",
+					jsonStr(m["name"]), jsonStr(m["role"]), srcTag, sinkTag)
+			}
+		}
+		return nil
 	case "revoke":
 		dom := a.word(1)
 		if dom == "" {
@@ -2340,19 +2599,25 @@ func readSecretFromReader(r io.Reader) (SecretString, error) {
 // --- Local subcommands wired to internal/cookies, internal/board, internal/overlay, internal/relay ---
 
 func isLocalCookieSubcmd(args []string) bool {
-	if len(args) == 0 {
-		return false
+	if len(args) > 0 {
+		switch args[0] {
+		case "enable", "disable", "status", "doctor", "sync", "discover", "launch":
+			return true
+		default:
+			return false
+		}
 	}
-	switch args[0] {
-	case "enable", "disable", "status", "doctor", "sync", "discover", "launch":
-		return true
-	default:
-		return false
-	}
+	return true
 }
 
 func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout io.Writer) error {
-	switch args[0] {
+	sub := "status"
+	rest := []string{}
+	if len(args) > 0 {
+		sub = args[0]
+		rest = args[1:]
+	}
+	switch sub {
 	case "status":
 		cfg, err := LoadConfig(paths.Config)
 		if err != nil {
@@ -2360,7 +2625,7 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 		}
 		sink := cookies.LoadSinkState(paths.CookiesState)
 		pol, _, polErr := NewCookieTransport().FetchPolicy(ctx, cfg.Hub, cfg.Token.Expose(), nil)
-		if slices.Contains(args[1:], "--json") {
+		if slices.Contains(rest, "--json") {
 			var hubJSON any
 			if polErr != nil {
 				hubJSON = map[string]any{"error": polErr.Error()}
@@ -2467,7 +2732,7 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 				InAllowlist: inAllow,
 			})
 		}
-		if slices.Contains(args[1:], "--json") {
+		if slices.Contains(rest, "--json") {
 			return writePrettyJSON(stdout, struct {
 				HubChecked     bool          `json:"hub_checked"`
 				ZeroDecryption bool          `json:"zero_decryption"`
@@ -2509,7 +2774,6 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 		}
 		var enableSource, enableSink bool
 		var browsers []string
-		rest := args[1:]
 		for len(rest) > 0 {
 			arg := rest[0]
 			rest = rest[1:]
@@ -2579,8 +2843,8 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 		if err != nil {
 			return err
 		}
-		disableSource := slices.Contains(args[1:], "--source")
-		disableSink := slices.Contains(args[1:], "--sink")
+		disableSource := slices.Contains(rest, "--source")
+		disableSink := slices.Contains(rest, "--sink")
 		if !disableSource && !disableSink {
 			disableSource = true
 			disableSink = true
@@ -2632,7 +2896,7 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 			Browsers: cfg.Cookies.Browsers,
 			CDPPort:  cfg.Cookies.EffectiveCDPPort(),
 		}
-		force := slices.Contains(args[1:], "--force")
+		force := slices.Contains(rest, "--force")
 		ticked, err := runCookieSyncDetailed(ctx, paths, cfg, localCfg, NewCookieTransport(), nil, force)
 		for _, line := range ticked.Lines {
 			writeLine(stdout, line)
@@ -2650,7 +2914,7 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 		writeLine(stdout, "Use your Chromium browser started with --remote-debugging-port on 127.0.0.1 for cookie sink injection.")
 		return nil
 	default:
-		return fmt.Errorf("unknown cookies subcommand %q", args[0])
+		return fmt.Errorf("unknown cookies subcommand %q", sub)
 	}
 }
 

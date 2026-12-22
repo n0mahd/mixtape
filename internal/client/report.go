@@ -498,9 +498,46 @@ func IsT3OverlayEnabledReport(paths Paths) bool {
 }
 
 // BuildProposalForKey constructs a NewProposal for an outside item identified by its KeepKey.
+// Supports outside skills (`skill:`), instructions (`instruction:`), memory notes (`memory:`),
+// hooks (`hook:`), subagents (`subagent:` / `agent:`), and provides hub-import guidance for
+// outside MCP servers (`mcp:`).
 func BuildProposalForKey(paths Paths, key string) (catalog.NewProposal, error) {
+	cfg, cfgErr := LoadConfig(paths.Config)
+	machine := ""
+	if cfgErr == nil {
+		machine = cfg.Machine
+	}
+	knowledgeDir := filepath.Join(paths.Sources, "knowledge")
+	var keep catalog.Keep
+	if pl, _, pErr := store.ReadPlacements(knowledgeDir); pErr == nil {
+		keep = pl.Keep
+	}
+	srcs := store.Sources{
+		Home:      paths.Home,
+		Knowledge: knowledgeDir,
+	}
+
+	switch {
+	case strings.HasPrefix(key, "skill:"):
+		return buildSkillProposalForKey(paths, cfg, cfgErr, key)
+	case strings.HasPrefix(key, "instruction:"):
+		return buildInstructionProposalForKey(srcs, keep, machine, key)
+	case strings.HasPrefix(key, "memory:"):
+		return buildMemoryProposalForKey(paths, cfg, cfgErr, keep, knowledgeDir, key)
+	case strings.HasPrefix(key, "hook:"):
+		return buildHookProposalForKey(srcs, keep, machine, cfgErr, key)
+	case strings.HasPrefix(key, "subagent:"), strings.HasPrefix(key, "agent:"):
+		return buildSubagentProposalForKey(paths.Home, knowledgeDir, keep, machine, key)
+	case strings.HasPrefix(key, "mcp:"):
+		return buildMCPProposalErrorForKey(paths.Home, knowledgeDir, keep, key)
+	default:
+		return catalog.NewProposal{}, fmt.Errorf("no outside item matching %q was found", key)
+	}
+}
+
+func buildSkillProposalForKey(paths Paths, cfg Config, cfgErr error, key string) (catalog.NewProposal, error) {
 	managed := []string{paths.Sources, paths.BuiltinSkills, paths.BuiltinT3Themes}
-	if cfg, err := LoadConfig(paths.Config); err == nil {
+	if cfgErr == nil {
 		managed = append(managed, cfg.AdoptRoots(paths.Home)...)
 	}
 	outside := BuildOutsideSkills(paths.Home, managed)
@@ -523,13 +560,30 @@ func BuildProposalForKey(paths Paths, key string) (catalog.NewProposal, error) {
 		sizes := make([]int, 0, len(tree.Files))
 		h := sha256.New()
 		for _, item := range tree.Files {
+			// Hidden files (.env, tool settings) stay on this machine.
+			relSlash := filepath.ToSlash(item.Rel)
+			hidden := false
+			for _, seg := range strings.Split(relSlash, "/") {
+				if strings.HasPrefix(seg, ".") {
+					hidden = true
+					break
+				}
+			}
+			if hidden {
+				continue
+			}
+			if utf8.Valid(item.Bytes) {
+				if line, found := secret.FirstLine(string(item.Bytes)); found {
+					return catalog.NewProposal{}, fmt.Errorf("%s/%s looks like it holds a key (line %d), so it stays on this machine; take the key out first", sk.Name, relSlash, line)
+				}
+			}
 			files = append(files, catalog.ProposalFile{
-				Path:       item.Rel,
+				Path:       relSlash,
 				Content:    base64.StdEncoding.EncodeToString(item.Bytes),
 				Executable: item.Executable,
 			})
 			sizes = append(sizes, len(item.Bytes))
-			if _, wErr := h.Write([]byte(item.Rel)); wErr != nil {
+			if _, wErr := h.Write([]byte(relSlash)); wErr != nil {
 				_ = wErr
 			}
 			if _, wErr := h.Write(item.Bytes); wErr != nil {
@@ -546,12 +600,207 @@ func BuildProposalForKey(paths Paths, key string) (catalog.NewProposal, error) {
 			Kind:  catalog.ProposalSkill,
 			Name:  slug.String(),
 			Files: files,
-			Found: sk.Path,
+			Found: cleanProposalFound(sk.Path),
 		}
 		if chkErr := catalog.CheckProposal(prop, sizes); chkErr != nil {
 			return catalog.NewProposal{}, chkErr
 		}
 		return prop, nil
+	}
+	return catalog.NewProposal{}, fmt.Errorf("no outside item matching %q was found", key)
+}
+
+func buildInstructionProposalForKey(srcs store.Sources, keep catalog.Keep, machine, key string) (catalog.NewProposal, error) {
+	items := store.ScanOutsideInstructionsForMachine(srcs, keep, machine)
+	for _, item := range items {
+		if item.Key != key {
+			continue
+		}
+		return proposalForInstruction(item, srcs)
+	}
+	return catalog.NewProposal{}, fmt.Errorf("no outside item matching %q was found", key)
+}
+
+func buildMemoryProposalForKey(paths Paths, cfg Config, cfgErr error, keep catalog.Keep, knowledgeDir, key string) (catalog.NewProposal, error) {
+	var projects []store.Project
+	if cfgErr == nil {
+		if st, stErr := LoadState(paths.State); stErr == nil && len(st.LastProjects) > 0 {
+			for _, co := range DiscoverCheckouts(cfg.ProjectRootPaths(paths.Home), st.LastProjects) {
+				slug, slugErr := kernel.NewSlug(co.Name)
+				if slugErr != nil {
+					continue
+				}
+				projects = append(projects, store.Project{Name: slug, Root: co.Dir})
+			}
+		}
+	}
+	srcs := store.Sources{
+		Home:      paths.Home,
+		Knowledge: knowledgeDir,
+		Projects:  projects,
+	}
+	machine := ""
+	if cfgErr == nil {
+		machine = cfg.Machine
+	}
+	projGroups, strayGroups := store.OutsideMemoryForMachine(srcs, keep, machine)
+	for _, group := range projGroups {
+		if group.Kept {
+			continue
+		}
+		folderKey := filepath.Base(filepath.Dir(group.Dir))
+		for _, file := range group.Files {
+			noteShown := group.Shown + "/" + file
+			if catalog.KeepKey(catalog.KeepMemory, noteShown) != key {
+				continue
+			}
+			full := filepath.Join(group.Dir, file)
+			if symErr := safefs.CheckNoSymlinksAlong(full); symErr != nil {
+				return catalog.NewProposal{}, fmt.Errorf("%s sits behind a symlink; Mixtape only reads regular files", noteShown)
+			}
+			raw, rErr := safefs.ReadBoundedRegular(full, maxMemoryNoteBytes)
+			if rErr != nil {
+				return catalog.NewProposal{}, fmt.Errorf("can't read %s: %w", noteShown, rErr)
+			}
+			return proposalForMemoryNote(foundMemoryNote{
+				project:   group.Project,
+				folderKey: folderKey,
+				file:      file,
+				bytes:     raw,
+				shown:     noteShown,
+			})
+		}
+	}
+	for _, stray := range strayGroups {
+		if stray.Kept {
+			continue
+		}
+		folderKey := filepath.Base(filepath.Dir(stray.Dir))
+		for _, file := range stray.Files {
+			noteShown := stray.Shown + "/" + file
+			if catalog.KeepKey(catalog.KeepMemory, noteShown) != key {
+				continue
+			}
+			full := filepath.Join(stray.Dir, file)
+			if symErr := safefs.CheckNoSymlinksAlong(full); symErr != nil {
+				return catalog.NewProposal{}, fmt.Errorf("%s sits behind a symlink; Mixtape only reads regular files", noteShown)
+			}
+			raw, rErr := safefs.ReadBoundedRegular(full, maxMemoryNoteBytes)
+			if rErr != nil {
+				return catalog.NewProposal{}, fmt.Errorf("can't read %s: %w", noteShown, rErr)
+			}
+			return proposalForMemoryNote(foundMemoryNote{
+				project:   "",
+				folderKey: folderKey,
+				file:      file,
+				bytes:     raw,
+				shown:     noteShown,
+			})
+		}
+	}
+	return catalog.NewProposal{}, fmt.Errorf("no outside item matching %q was found", key)
+}
+
+func buildHookProposalForKey(srcs store.Sources, keep catalog.Keep, machine string, cfgErr error, key string) (catalog.NewProposal, error) {
+	hooks := store.ScanOutsideHooks(srcs, keep, machine)
+	for _, hk := range hooks {
+		if hk.Key != key {
+			continue
+		}
+		if hk.Kept || hk.Owner.Kind == store.HookOwnerMixtape {
+			return catalog.NewProposal{}, fmt.Errorf("hook %s is already in Mixtape or left outside", hk.Name)
+		}
+		if why := hk.Blocked(); why != "" {
+			return catalog.NewProposal{}, fmt.Errorf("%s, so it can't be brought in", why)
+		}
+		if hk.Owner.Kind != store.HookOwnerUser {
+			return catalog.NewProposal{}, fmt.Errorf("hook %s is owned by a tool, so it can't be brought in from Local Mixtape", hk.Name)
+		}
+		if catalog.CommandHoldsSecret(hk.Command) {
+			return catalog.NewProposal{}, fmt.Errorf("hook %s looks like it holds a secret, so it stays on this machine; move it to an environment variable first", hk.Name)
+		}
+		if hk.Carry.MachineOnly != nil && *hk.Carry.MachineOnly != "" && cfgErr != nil {
+			return catalog.NewProposal{}, fmt.Errorf("%w, so it can't be brought in", cfgErr)
+		}
+		manifest, err := store.HookManifestForOutside(hk, machine)
+		if err != nil {
+			return catalog.NewProposal{}, err
+		}
+		script := store.HookScriptForOutside(hk)
+		for _, pair := range [2][2]string{{"hook.toml", manifest}, {store.HookScriptName, script}} {
+			if line, found := secret.FirstLine(pair[1]); found {
+				return catalog.NewProposal{}, fmt.Errorf("%s for hook %s looks like it holds a key (line %d), so it stays on this machine; take the key out first", pair[0], hk.Name, line)
+			}
+		}
+		files := []catalog.ProposalFile{
+			{Path: "hook.toml", Content: base64.StdEncoding.EncodeToString([]byte(manifest)), Executable: false},
+			{Path: store.HookScriptName, Content: base64.StdEncoding.EncodeToString([]byte(script)), Executable: true},
+		}
+		sizes := []int{len(manifest), len(script)}
+		if hk.Carry.File != nil {
+			rel := filepath.ToSlash(hk.Carry.File.Rel)
+			if utf8.Valid(hk.Carry.File.Bytes) {
+				if line, found := secret.FirstLine(string(hk.Carry.File.Bytes)); found {
+					return catalog.NewProposal{}, fmt.Errorf("%s for hook %s looks like it holds a key (line %d), so it stays on this machine; take the key out first", rel, hk.Name, line)
+				}
+			}
+			files = append(files, catalog.ProposalFile{
+				Path:       rel,
+				Content:    base64.StdEncoding.EncodeToString(hk.Carry.File.Bytes),
+				Executable: hk.Carry.File.Executable,
+			})
+			sizes = append(sizes, len(hk.Carry.File.Bytes))
+		}
+		h := sha256.New()
+		_, _ = h.Write([]byte("mixtape-hook-proposal-v1\x00"))
+		_, _ = h.Write([]byte(hk.Key))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(manifest))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(script))
+		if hk.Carry.File != nil {
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write(hk.Carry.File.Bytes)
+		}
+		propKey := hex.EncodeToString(h.Sum(nil)[:16])
+		found := cleanProposalFound(fmt.Sprintf("%s · %s in %s", hk.Kind.DisplayName(), hk.Event, hk.Config))
+		prop := catalog.NewProposal{
+			Key:   propKey,
+			Kind:  catalog.ProposalHook,
+			Name:  hk.Name,
+			Files: files,
+			Found: found,
+		}
+		if chkErr := catalog.CheckProposal(prop, sizes); chkErr != nil {
+			return catalog.NewProposal{}, chkErr
+		}
+		return prop, nil
+	}
+	return catalog.NewProposal{}, fmt.Errorf("no outside item matching %q was found", key)
+}
+
+func buildSubagentProposalForKey(home, knowledgeDir string, keep catalog.Keep, machine, key string) (catalog.NewProposal, error) {
+	items := store.OutsideSubagentsForMachine(home, knowledgeDir, keep, machine)
+	for _, item := range items {
+		if item.Key != key && catalog.KeepKey(catalog.KeepAgent, item.Shown) != key {
+			continue
+		}
+		return ProposalForSubagent(item)
+	}
+	return catalog.NewProposal{}, fmt.Errorf("no outside item matching %q was found", key)
+}
+
+func buildMCPProposalErrorForKey(home, knowledgeDir string, keep catalog.Keep, key string) (catalog.NewProposal, error) {
+	unpinned := store.UnpinnedForHub(knowledgeDir)
+	servers := store.ScanOutsideMCP(home, unpinned, keep)
+	for _, srv := range servers {
+		if "mcp:"+srv.Key != key && srv.Key != key {
+			continue
+		}
+		if srv.KeyHeld {
+			return catalog.NewProposal{}, fmt.Errorf("MCP server %s holds a secret; import it from the hub's MCP page so secrets stay in the keystore", srv.Name)
+		}
+		return catalog.NewProposal{}, fmt.Errorf("MCP server %s must be imported from the hub's MCP page (or `mxtp mcp import %s`)", srv.Name, srv.Name)
 	}
 	return catalog.NewProposal{}, fmt.Errorf("no outside item matching %q was found", key)
 }

@@ -13,9 +13,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/n0mahd/mixtape/internal/board"
 	"github.com/n0mahd/mixtape/internal/client/ui"
+	"github.com/n0mahd/mixtape/internal/cookies"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/crypto"
+	"golang.org/x/sys/unix"
 )
 
 // ClientUsage is the top-level `mxtp --help` output.
@@ -454,10 +457,61 @@ func runSyncCmd(ctx context.Context, paths Paths, args []string, stdout, stderr 
 	if err != nil {
 		return 1, err
 	}
+	if mode != runModeDryRun && !ran.SelfUpdated {
+		runOneShotCookieSync(ctx, paths, stdout, stderr)
+		runOneShotBoardSync(ctx, paths)
+	}
 	if afterSelfUpdate {
 		return 0, nil
 	}
 	return ran.ExitCode, nil
+}
+
+func runOneShotCookieSync(ctx context.Context, paths Paths, stdout, stderr io.Writer) {
+	cfg, err := LoadConfig(paths.Config)
+	if err != nil {
+		return
+	}
+	localCfg := cookies.LocalConfig{
+		Source:   cfg.Cookies.Source,
+		Sink:     cfg.Cookies.Sink,
+		Browsers: cfg.Cookies.Browsers,
+		CDPPort:  cfg.Cookies.EffectiveCDPPort(),
+	}
+	engine := cookies.NewEngine(cookies.CurrentOS())
+	defer engine.Zero()
+	ticked := cookies.Tick(ctx, cookies.SyncConfig{
+		Home:      paths.Home,
+		StatePath: paths.CookiesState,
+		HubURL:    cfg.Hub,
+		Token:     cfg.Token.Expose(),
+		Local:     localCfg,
+	}, NewCookieTransport(), engine)
+	for _, line := range ticked.Lines {
+		writeLine(stdout, line)
+	}
+	for _, prob := range ticked.Problems {
+		writeFmt(stderr, "problem: %s\n", prob)
+	}
+}
+
+func runOneShotBoardSync(ctx context.Context, paths Paths) {
+	cfg, err := LoadConfig(paths.Config)
+	if err != nil {
+		return
+	}
+	st := &board.SyncState{}
+	if _, syncErr := board.SyncOnce(
+		ctx,
+		board.SyncConfig{RemoteActionsEnabled: cfg.BoardRemoteActions},
+		NewBoardHubClient(cfg.Hub, cfg.Token),
+		st,
+		board.DefaultCollectorConfig(paths.Home, cfg.Machine),
+		board.DefaultActionRunnerConfig(paths.Home),
+		false,
+	); syncErr != nil {
+		_ = syncErr
+	}
 }
 
 func fetchRelease(ctx context.Context, httpClient *HubHTTPClient, cfg Config, st State) (Fetched, ReleaseAnswer) {
@@ -906,6 +960,49 @@ func runMachinesCmd(ctx context.Context, paths Paths, args []string, stdout, std
 	}
 }
 
+func isTerminalReader(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	_, err = unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ)
+	return err == nil
+}
+
+func resolveArtifactsAuth(paths Paths, asOwner, terminal bool) (string, SecretString, error) {
+	_, statErr := os.Lstat(paths.Config)
+	paired := statErr == nil
+	if paired {
+		cfg, err := LoadConfig(paths.Config)
+		if err != nil {
+			return "", SecretString{}, err
+		}
+		if asOwner {
+			if !terminal {
+				return "", SecretString{}, errors.New("--as-owner needs a terminal: on a paired machine, `mxtp artifacts` acts as this machine (an agent) unless the owner runs it by hand")
+			}
+			cli, cliErr := LoadCLIConfig(paths.CLI)
+			if cliErr != nil {
+				return "", SecretString{}, cliErr
+			}
+			return cli.Hub, cli.Token, nil
+		}
+		return cfg.Hub, cfg.Token, nil
+	}
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return "", SecretString{}, fmt.Errorf("can't inspect %s: %w", paths.Config, statErr)
+	}
+	cli, cliErr := LoadCLIConfig(paths.CLI)
+	if cliErr != nil {
+		return "", SecretString{}, cliErr
+	}
+	return cli.Hub, cli.Token, nil
+}
+
 func runArtifactsCmd(ctx context.Context, paths Paths, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	asOwner := slices.Contains(args, "--as-owner")
 	filtered := make([]string, 0, len(args))
@@ -914,27 +1011,9 @@ func runArtifactsCmd(ctx context.Context, paths Paths, args []string, stdin io.R
 			filtered = append(filtered, a)
 		}
 	}
-	var hub string
-	var tok SecretString
-	if cfg, err := LoadConfig(paths.Config); err == nil {
-		if asOwner {
-			cli, cliErr := LoadCLIConfig(paths.CLI)
-			if cliErr != nil {
-				return cliErr
-			}
-			hub = cli.Hub
-			tok = cli.Token
-		} else {
-			hub = cfg.Hub
-			tok = cfg.Token
-		}
-	} else {
-		cli, cliErr := LoadCLIConfig(paths.CLI)
-		if cliErr != nil {
-			return cliErr
-		}
-		hub = cli.Hub
-		tok = cli.Token
+	hub, tok, err := resolveArtifactsAuth(paths, asOwner, isTerminalReader(stdin))
+	if err != nil {
+		return err
 	}
 	return RunAdminNoun(ctx, defaultHubHTTP, hub, tok, "artifacts", filtered, stdin, stdout, stderr)
 }

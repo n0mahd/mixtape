@@ -388,7 +388,7 @@ func runCookieSyncLoop(ctx context.Context, paths Paths) {
 
 	tick := func() {
 		cfg, err := LoadConfig(paths.Config)
-		if err != nil || !cfg.Cookies.Active() {
+		if err != nil {
 			return
 		}
 		localCfg := cookies.LocalConfig{
@@ -448,9 +448,6 @@ func runCookieSyncDetailed(ctx context.Context, paths Paths, cfg Config, localCf
 
 func runBoardSyncLoop(ctx context.Context, paths Paths) {
 	t3Dir := board.DefaultT3UserdataDir(paths.Home)
-	if _, statErr := os.Stat(t3Dir); statErr != nil {
-		return
-	}
 	board.Serve(ctx, t3Dir, func() (board.SyncConfig, board.SyncTransport, board.CollectorConfig, board.ActionRunnerConfig, bool) {
 		cfg, err := LoadConfig(paths.Config)
 		if err != nil {

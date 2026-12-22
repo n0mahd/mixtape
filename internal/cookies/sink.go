@@ -150,7 +150,7 @@ func (h *HTTPHubTransport) client() *http.Client {
 func (h *HTTPHubTransport) FetchPolicy(ctx context.Context, hubURL, token string, knownVersion *uint64) (*PolicyAnswer, bool, error) {
 	endpoint := strings.TrimRight(hubURL, "/") + "/api/cookies/policy"
 	if knownVersion != nil {
-		endpoint = fmt.Sprintf("%s?since=%d", endpoint, *knownVersion)
+		endpoint = fmt.Sprintf("%s?v=%d", endpoint, *knownVersion)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
