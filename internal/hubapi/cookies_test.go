@@ -340,6 +340,12 @@ func TestCookieHubSinkPullFilteringNoSelfLoopFutureSinceAndPurgeGoneDomains(t *t
 	if _, exists := idx.Domains["beta.test"]; exists {
 		t.Fatalf("full snapshot must purge gone domain beta.test")
 	}
+	if _, seenExists := idx.Seen["beta.test"]; seenExists {
+		t.Fatalf("full snapshot must prune empty Seen entry for beta.test, got %+v", idx.Seen["beta.test"])
+	}
+	if _, seenAlpha := idx.Seen["alpha.test"]; !seenAlpha {
+		t.Fatalf("expected alpha.test to remain in Seen")
+	}
 }
 
 func TestCookieHubConcurrentSyncAndRevokeRace(t *testing.T) {

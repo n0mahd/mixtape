@@ -1,8 +1,10 @@
 package hubapi
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/dream"
+	"github.com/n0mahd/mixtape/internal/store"
 )
 
 func TestCoreMCPAll42ToolsRegisteredAndScoped(t *testing.T) {
@@ -321,8 +324,8 @@ func TestCoreMCPAddSkillFromGitHubRejectsInjectionAndCrossHostRedirects(t *testi
 	}))
 	defer evilServer.Close()
 
-	const validSHA = "0123456789abcdef0123456789abcdef01234567"
 	skillBody := "---\nname: gh-clean\ndescription: Imported from mock GitHub\n---\n# Clean\n"
+	validSHA := store.GitBlobSHA([]byte(skillBody))
 	var mockHits atomic.Int32
 	mockGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mockHits.Add(1)
@@ -733,18 +736,22 @@ func TestCoreMCPAddSkillFromGitHubMultiSkillSupportingFilesExecRefusalAndProvena
 	}
 
 	const (
-		shaAlphaMD    = "1111111111111111111111111111111111111111"
-		shaAlphaRef   = "2222222222222222222222222222222222222222"
-		shaBetaMD     = "3333333333333333333333333333333333333333"
-		shaTreeAlpha  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-		shaTreeBeta   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-		shaExecScript = "4444444444444444444444444444444444444444"
+		shaTreeAlpha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		shaTreeBeta  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	)
+	alphaMD := "---\nname: alpha\ndescription: Alpha skill\n---\n# Alpha\n"
+	alphaRef := "# Alpha Reference\nDetailed guide.\n"
+	betaMD := "---\nname: beta\ndescription: Beta skill\n---\n# Beta\n"
+	execScript := "#!/bin/sh\necho hi\n"
+	shaAlphaMD := store.GitBlobSHA([]byte(alphaMD))
+	shaAlphaRef := store.GitBlobSHA([]byte(alphaRef))
+	shaBetaMD := store.GitBlobSHA([]byte(betaMD))
+	shaExecScript := store.GitBlobSHA([]byte(execScript))
 	blobs := map[string]string{
-		shaAlphaMD:    "---\nname: alpha\ndescription: Alpha skill\n---\n# Alpha\n",
-		shaAlphaRef:   "# Alpha Reference\nDetailed guide.\n",
-		shaBetaMD:     "---\nname: beta\ndescription: Beta skill\n---\n# Beta\n",
-		shaExecScript: "#!/bin/sh\necho hi\n",
+		shaAlphaMD:    alphaMD,
+		shaAlphaRef:   alphaRef,
+		shaBetaMD:     betaMD,
+		shaExecScript: execScript,
 	}
 
 	ghMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -838,5 +845,256 @@ func TestCoreMCPAddSkillFromGitHubMultiSkillSupportingFilesExecRefusalAndProvena
 	}
 	if betaRec["source"] != "acme/multi" || betaRec["skillFolderHash"] != shaTreeBeta || betaRec["skillPath"] != "skills/beta/SKILL.md" {
 		t.Fatalf("unexpected beta provenance: %+v", betaRec)
+	}
+}
+
+func TestCoreMCPArtifactConfigPathRestrictedToConfigFiles(t *testing.T) {
+	if !isArtifactConfigPath("mixtape-artifact.json") || !isArtifactConfigPath("sf.jsonc") {
+		t.Fatalf("expected artifacts.ConfigFiles entries to match isArtifactConfigPath")
+	}
+	if isArtifactConfigPath("artifact.toml") {
+		t.Fatalf("artifact.toml must NOT be treated as an artifact JSONC config file")
+	}
+
+	th := newTestHub(t, PasskeyOnlyAccess())
+	if err := os.MkdirAll(filepath.Join(th.knowledge, "mixtape"), 0o750); err != nil {
+		t.Fatalf("mkdir mixtape: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(th.knowledge, "mixtape", "artifacts.toml"), []byte("enabled = true\n"), 0o600); err != nil {
+		t.Fatalf("write artifacts.toml: %v", err)
+	}
+	runGitTest(t, th.knowledge, "add", "mixtape/artifacts.toml")
+	runGitTest(t, th.knowledge, "commit", "-q", "-m", "Enable artifacts")
+	th.state.Invalidate()
+
+	paired, err := th.state.Writer.Clients.Pair("laptop", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	gwTok, err := th.state.Gateway.Tokens.Issue(paired.ID, paired.Machine, "dev")
+	if err != nil {
+		t.Fatalf("issue gw token: %v", err)
+	}
+
+	// Publish with sf.jsonc (config) + artifact.toml (regular TOML file) + index.html.
+	// Previously artifact.toml was routed to ParseSiteConfigJSONC and failed/clobbered config.
+	_, pubResp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+		"name": "publish_artifact",
+		"arguments": map[string]any{
+			"slug": "cfg-parity",
+			"files": []map[string]any{
+				{"path": "index.html", "content": "<h1>hi</h1>"},
+				{"path": "sf.jsonc", "content": "{\n  // JSONC config\n  \"cleanUrls\": false\n}\n"},
+				{"path": "artifact.toml", "content": "title = \"plain file, not site config\"\n"},
+			},
+		},
+	})
+	pubOut := extractToolJSON(t, pubResp)
+	if mustMap(t, pubOut["published"], "published")["version"] != float64(1) {
+		t.Fatalf("expected v1 published, got %+v", pubOut)
+	}
+
+	_, readResp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+		"name":      "read_artifact",
+		"arguments": map[string]any{"slug": "cfg-parity"},
+	})
+	readOut := extractToolJSON(t, readResp)
+	gotPaths := map[string]bool{}
+	for _, raw := range mustSlice(t, readOut["files"], "files") {
+		gotPaths[mustString(t, mustMap(t, raw, "file")["path"], "path")] = true
+	}
+	if !gotPaths["index.html"] || !gotPaths["artifact.toml"] || gotPaths["sf.jsonc"] {
+		t.Fatalf("expected index.html and artifact.toml as files and sf.jsonc consumed as config, got %+v", gotPaths)
+	}
+}
+
+func TestCoreMCPAddSkillFromGitHubSecurityHardening(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+	paired, err := th.state.Writer.Clients.Pair("laptop", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	gwTok, err := th.state.Gateway.Tokens.Issue(paired.ID, paired.Machine, "dev")
+	if err != nil {
+		t.Fatalf("issue gw token: %v", err)
+	}
+
+	skillMD := "---\nname: hardened\ndescription: Hardened skill\n---\n# Hardened\n"
+	shaSkillMD := store.GitBlobSHA([]byte(skillMD))
+	bigChunk := bytes.Repeat([]byte("hello-world-line\n"), 54*1024) // ~918 KiB (< 1 MiB scan cap)
+	shaBigChunk := store.GitBlobSHA(bigChunk)
+	shaTampered := store.GitBlobSHA([]byte("expected original content\n"))
+
+	var blobFetches atomic.Int32
+	ghMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/repos/acme/symlink-repo/git/trees/"):
+			ignoreErr(json.NewEncoder(w).Encode(map[string]any{
+				"sha": "1111111111111111111111111111111111111111",
+				"tree": []map[string]any{
+					{"path": "skills/hardened/SKILL.md", "type": "blob", "mode": "100644", "sha": shaSkillMD},
+					{"path": "skills/hardened/link.md", "type": "blob", "mode": "120000", "sha": shaSkillMD},
+				},
+			}))
+		case strings.HasPrefix(r.URL.Path, "/repos/acme/submodule-repo/git/trees/"):
+			ignoreErr(json.NewEncoder(w).Encode(map[string]any{
+				"sha": "2222222222222222222222222222222222222222",
+				"tree": []map[string]any{
+					{"path": "skills/hardened/SKILL.md", "type": "blob", "mode": "100644", "sha": shaSkillMD},
+					{"path": "skills/hardened/submod", "type": "commit", "mode": "160000", "sha": "3333333333333333333333333333333333333333"},
+				},
+			}))
+		case strings.HasPrefix(r.URL.Path, "/repos/acme/badmode-repo/git/trees/"):
+			ignoreErr(json.NewEncoder(w).Encode(map[string]any{
+				"sha": "4444444444444444444444444444444444444444",
+				"tree": []map[string]any{
+					{"path": "skills/hardened/SKILL.md", "type": "blob", "mode": "100644", "sha": shaSkillMD},
+					{"path": "skills/hardened/weird.txt", "type": "blob", "mode": "100664", "sha": shaSkillMD},
+				},
+			}))
+		case strings.HasPrefix(r.URL.Path, "/repos/acme/truncated-repo/git/trees/"):
+			ignoreErr(json.NewEncoder(w).Encode(map[string]any{
+				"sha":       "5555555555555555555555555555555555555555",
+				"truncated": true,
+				"tree": []map[string]any{
+					{"path": "skills/hardened/SKILL.md", "type": "blob", "mode": "100644", "sha": shaSkillMD},
+				},
+			}))
+		case strings.HasPrefix(r.URL.Path, "/repos/acme/oversized-repo/git/trees/"):
+			entries := []map[string]any{
+				{"path": "skills/hardened/SKILL.md", "type": "blob", "mode": "100644", "sha": shaSkillMD},
+			}
+			// 24 * ~918 KiB (~21.5 MiB) > store.MaxTreeBytes (20 MiB), while each file is < 1 MiB.
+			for i := range 24 {
+				entries = append(entries, map[string]any{
+					"path": fmt.Sprintf("skills/hardened/references/part-%02d.txt", i),
+					"type": "blob",
+					"mode": "100644",
+					"sha":  shaBigChunk,
+				})
+			}
+			ignoreErr(json.NewEncoder(w).Encode(map[string]any{
+				"sha":  "6666666666666666666666666666666666666666",
+				"tree": entries,
+			}))
+		case strings.HasPrefix(r.URL.Path, "/repos/acme/tampered-repo/git/trees/"):
+			ignoreErr(json.NewEncoder(w).Encode(map[string]any{
+				"sha": "7777777777777777777777777777777777777777",
+				"tree": []map[string]any{
+					{"path": "skills/hardened/SKILL.md", "type": "blob", "mode": "100644", "sha": shaSkillMD},
+					{"path": "skills/hardened/references/note.md", "type": "blob", "mode": "100644", "sha": shaTampered},
+				},
+			}))
+		case strings.Contains(r.URL.Path, "/git/blobs/"):
+			blobFetches.Add(1)
+			sha := filepath.Base(r.URL.Path)
+			switch sha {
+			case shaSkillMD:
+				ignoreErr(json.NewEncoder(w).Encode(map[string]any{
+					"encoding": "base64",
+					"content":  base64.StdEncoding.EncodeToString([]byte(skillMD)),
+				}))
+			case shaBigChunk:
+				ignoreErr(json.NewEncoder(w).Encode(map[string]any{
+					"encoding": "base64",
+					"content":  base64.StdEncoding.EncodeToString(bigChunk),
+				}))
+			case shaTampered:
+				// Deliberately return different bytes than shaTampered claims.
+				ignoreErr(json.NewEncoder(w).Encode(map[string]any{
+					"encoding": "base64",
+					"content":  base64.StdEncoding.EncodeToString([]byte("tampered payload bytes\n")),
+				}))
+			default:
+				http.NotFound(w, r)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghMock.Close()
+	th.state.WithGitHubAPIBase(ghMock.URL)
+
+	cases := []struct {
+		name          string
+		repo          string
+		wantSubstring string
+		expectNoBlobs bool
+	}{
+		{name: "symlink 120000", repo: "acme/symlink-repo", wantSubstring: "symlink", expectNoBlobs: true},
+		{name: "submodule 160000", repo: "acme/submodule-repo", wantSubstring: "submodule", expectNoBlobs: true},
+		{name: "unsupported mode", repo: "acme/badmode-repo", wantSubstring: "unsupported", expectNoBlobs: true},
+		{name: "truncated tree", repo: "acme/truncated-repo", wantSubstring: "truncated", expectNoBlobs: true},
+		{name: "oversized cumulative bytes", repo: "acme/oversized-repo", wantSubstring: "size limit"},
+		{name: "blob SHA mismatch", repo: "acme/tampered-repo", wantSubstring: "integrity"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := blobFetches.Load()
+			_, resp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+				"name":      "add_skill_from_github",
+				"arguments": map[string]any{"repo": tc.repo},
+			})
+			resMap := mustMap(t, resp["result"], "result")
+			if resMap["isError"] != true {
+				t.Fatalf("expected %s to fail closed, got %+v", tc.name, resp)
+			}
+			content := mustSlice(t, resMap["content"], "content")
+			errText := strings.ToLower(mustString(t, mustMap(t, content[0], "c0")["text"], "text"))
+			if !strings.Contains(errText, tc.wantSubstring) {
+				t.Fatalf("expected error mentioning %q, got %q", tc.wantSubstring, errText)
+			}
+			if tc.expectNoBlobs && blobFetches.Load() != before {
+				t.Fatalf("expected 0 blob fetches for %s, got %d", tc.name, blobFetches.Load()-before)
+			}
+			if _, statErr := os.Stat(filepath.Join(th.knowledge, "skills", "hardened")); !os.IsNotExist(statErr) {
+				t.Fatalf("skill must not be written to Knowledge on %s failure", tc.name)
+			}
+		})
+	}
+}
+
+func TestCoreMCPListReviewItemsMarksSecretOutsideNoteOwnerOnly(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+	paired, err := th.state.Writer.Clients.Pair("laptop", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	gwTok, err := th.state.Gateway.Tokens.Issue(paired.ID, paired.Machine, "dev")
+	if err != nil {
+		t.Fatalf("issue gw token: %v", err)
+	}
+
+	strayDir := filepath.Join(th.home, ".claude", "projects", "-tmp-secret", "memory")
+	if mErr := os.MkdirAll(strayDir, 0o750); mErr != nil {
+		t.Fatalf("mkdir stray memory: %v", mErr)
+	}
+	secretNote := "# Secret Note\nOPENAI_API_KEY=" + "sk-proj-" + "1234567890abcdefghijklmnop\n"
+	if wErr := os.WriteFile(filepath.Join(strayDir, "leaky.md"), []byte(secretNote), 0o600); wErr != nil {
+		t.Fatalf("write secret stray note: %v", wErr)
+	}
+	th.state.Invalidate()
+
+	_, listResp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+		"name":      "list_review_items",
+		"arguments": map[string]any{},
+	})
+	listed := extractToolJSON(t, listResp)
+	found := false
+	for _, raw := range mustSlice(t, listed["items"], "items") {
+		it := mustMap(t, raw, "item")
+		if it["kind"] == "outside_memory" && it["name"] == "leaky.md" {
+			found = true
+			if it["fix"] != "owner" {
+				t.Fatalf("expected secret-bearing outside note to have fix='owner', got %+v", it)
+			}
+			if it["id"] != nil {
+				t.Fatalf("expected secret-bearing outside note to have id=nil, got %+v", it)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected leaky.md to appear in list_review_items, got %+v", listed)
 	}
 }

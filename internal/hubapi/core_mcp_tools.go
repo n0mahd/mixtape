@@ -1020,6 +1020,10 @@ func (s *State) toolListReviewItems() ToolOutcome {
 				fix = "owner"
 				how = rerr.Error()
 				id = nil
+			} else if nerr := NoSecret(file, text); nerr != nil {
+				fix = "owner"
+				how = nerr.Error()
+				id = nil
 			} else if _, msg, ok := checkAgentScan(AgentActor(s.HubName), file, text); !ok {
 				fix = "owner"
 				how = msg
@@ -1054,6 +1058,10 @@ func (s *State) toolListReviewItems() ToolOutcome {
 			} else if text, rerr := store.ReadStrayNote(s.Sources.Home, sn.Dir, file); rerr != nil {
 				fix = "owner"
 				how = rerr.Error()
+				id = nil
+			} else if nerr := NoSecret(file, text); nerr != nil {
+				fix = "owner"
+				how = nerr.Error()
 				id = nil
 			} else if _, msg, ok := checkAgentScan(AgentActor(s.HubName), file, text); !ok {
 				fix = "owner"
@@ -2048,11 +2056,18 @@ func (s *State) opAddSkillFromGitHub(ctx context.Context, actor Actor, args map[
 		SHA  string `json:"sha"`
 	}
 	var treeResp struct {
-		SHA  string     `json:"sha"`
-		Tree []treeItem `json:"tree"`
+		SHA       string     `json:"sha"`
+		Truncated bool       `json:"truncated"`
+		Tree      []treeItem `json:"tree"`
 	}
 	if derr := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&treeResp); derr != nil {
 		return writeOpResult{}, &writeOpRefusal{reason: "fetch failed", message: "Invalid GitHub tree response."}
+	}
+	if treeResp.Truncated {
+		return writeOpResult{}, &writeOpRefusal{
+			reason:  "fetch failed",
+			message: fmt.Sprintf("GitHub truncated the file tree for %s/%s; refusing incomplete skill import.", owner, repo),
+		}
 	}
 
 	treeSHAByPath := map[string]string{"": treeResp.SHA}
@@ -2108,10 +2123,11 @@ func (s *State) opAddSkillFromGitHub(ctx context.Context, actor Actor, args map[
 	}
 
 	fetched := make([]fetchedGitHubSkill, 0, len(candidates))
+	var totalFetchedBytes int64
 	for _, cand := range candidates {
 		var folderEntries []treeItem
 		for _, entry := range treeResp.Tree {
-			if entry.Type != "blob" {
+			if entry.Type == "tree" && entry.Mode == "040000" {
 				continue
 			}
 			var rel string
@@ -2135,7 +2151,29 @@ func (s *State) opAddSkillFromGitHub(ctx context.Context, actor Actor, args map[
 				}
 				rel = strings.TrimPrefix(entry.Path, prefix)
 			}
-			if rel == "" || isIgnoredGitHubSkillFile(rel) {
+			if rel == "" {
+				continue
+			}
+			if entry.Type != "blob" || (entry.Mode != "100644" && entry.Mode != "100755") {
+				switch {
+				case entry.Mode == "120000":
+					return writeOpResult{}, &writeOpRefusal{
+						reason:  "refused",
+						message: fmt.Sprintf("Refusing symlink %s in %s; only regular files are allowed.", rel, cand.slug),
+					}
+				case entry.Mode == "160000" || entry.Type == "commit":
+					return writeOpResult{}, &writeOpRefusal{
+						reason:  "refused",
+						message: fmt.Sprintf("Refusing submodule %s in %s; only regular files are allowed.", rel, cand.slug),
+					}
+				default:
+					return writeOpResult{}, &writeOpRefusal{
+						reason:  "refused",
+						message: fmt.Sprintf("Refusing unsupported git entry %s (type %q, mode %q) in %s.", rel, entry.Type, entry.Mode, cand.slug),
+					}
+				}
+			}
+			if isIgnoredGitHubSkillFile(rel) {
 				continue
 			}
 			folderEntries = append(folderEntries, treeItem{
@@ -2176,6 +2214,19 @@ func (s *State) opAddSkillFromGitHub(ctx context.Context, actor Actor, args map[
 			rawBytes, ref := fetchGitHubBlob(ctx, httpClient, base, owner, repo, fe.SHA)
 			if ref != nil {
 				return writeOpResult{}, ref
+			}
+			totalFetchedBytes += int64(len(rawBytes))
+			if totalFetchedBytes > store.MaxTreeBytes {
+				return writeOpResult{}, &writeOpRefusal{
+					reason:  "invalid input",
+					message: fmt.Sprintf("Skill import exceeds the %d-byte total size limit.", store.MaxTreeBytes),
+				}
+			}
+			if !strings.EqualFold(store.GitBlobSHA(rawBytes), fe.SHA) {
+				return writeOpResult{}, &writeOpRefusal{
+					reason:  "fetch failed",
+					message: fmt.Sprintf("Blob integrity check failed for %s/%s.", cand.slug, fe.Path),
+				}
 			}
 			writeBytes := rawBytes
 			if fe.Path == "SKILL.md" {
@@ -3985,7 +4036,7 @@ func (s *State) toolReadArtifactFile(machine string, args map[string]any) ToolOu
 }
 
 func isArtifactConfigPath(p string) bool {
-	return slices.Contains(artifacts.ConfigFiles, p) || p == "artifact.toml"
+	return slices.Contains(artifacts.ConfigFiles, p)
 }
 
 func artifactConfigToJSON(cfg artifacts.SiteConfig) *string {

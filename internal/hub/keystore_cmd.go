@@ -2,14 +2,18 @@ package hub
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
-	"runtime"
+	"os/signal"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/keystore"
@@ -27,17 +31,6 @@ const KeystoreUsage = `       mxtp hub keystore status               show keysto
                                               back up every key, encrypted to a passphrase or age recipient
        mxtp hub keystore restore|import <file> [--identity <file>]
                                               put the keys from a backup into this hub's keystore`
-
-func termiosIoctls() (getReq, setReq uint, ok bool) {
-	switch runtime.GOOS {
-	case "linux":
-		return 0x5401, 0x5402, true // TCGETS, TCSETS
-	case "darwin", "freebsd", "openbsd", "netbsd", "dragonfly":
-		return 0x40487413, 0x80487414, true // TIOCGETA, TIOCSETA
-	default:
-		return 0, 0, false
-	}
-}
 
 func fdFromReader(r io.Reader) (int, bool) {
 	f, ok := r.(*os.File)
@@ -91,21 +84,111 @@ func defaultReadTTYPassword(r io.Reader) ([]byte, error) {
 	if err := unix.IoctlSetTermios(fd, setReq, &newState); err != nil {
 		return nil, err
 	}
+	var restoreOnce sync.Once
+	restore := func() {
+		restoreOnce.Do(func() {
+			ignoreErr(unix.IoctlSetTermios(fd, setReq, oldState))
+		})
+	}
+	defer restore()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	return readLineInterruptible(fd, restore, sigCh)
+}
+
+func readLineInterruptible(fd int, onSignal func(), sigCh <-chan os.Signal) ([]byte, error) {
+	if fd < 0 || fd > math.MaxInt32 {
+		return nil, errors.New("terminal file descriptor out of range")
+	}
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
 	defer func() {
-		ignoreErr(unix.IoctlSetTermios(fd, setReq, oldState))
+		ignoreErr(wakeR.Close())
+		ignoreErr(wakeW.Close())
 	}()
 
-	var out []byte
+	wakeFdRaw := wakeR.Fd()
+	if wakeFdRaw > math.MaxInt32 {
+		return nil, errors.New("wakeup pipe descriptor out of range")
+	}
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	var gotSig atomic.Pointer[os.Signal]
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		select {
+		case sig := <-sigCh:
+			gotSig.Store(&sig)
+			if onSignal != nil {
+				onSignal()
+			}
+			_, wErr := wakeW.Write([]byte{1})
+			ignoreErr(wErr)
+		case <-done:
+		}
+	}()
+	defer func() {
+		close(done)
+		wg.Wait()
+	}()
+
+	pollFds := []unix.PollFd{
+		{Fd: int32(fd), Events: unix.POLLIN},
+		{Fd: int32(wakeFdRaw), Events: unix.POLLIN},
+	}
+
+	out := make([]byte, 0, 128)
 	var one [1]byte
+	defer func() {
+		one[0] = 0
+	}()
+	wipe := func() {
+		clear(out)
+		out = nil
+	}
+
 	for {
+		if sp := gotSig.Load(); sp != nil {
+			wipe()
+			return nil, fmt.Errorf("interrupted by signal: %v", *sp)
+		}
+		pollFds[0].Revents = 0
+		pollFds[1].Revents = 0
+		_, perr := unix.Poll(pollFds, -1)
+		if errors.Is(perr, unix.EINTR) {
+			continue
+		}
+		if perr != nil {
+			wipe()
+			return nil, perr
+		}
+		if pollFds[1].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
+			wipe()
+			if sp := gotSig.Load(); sp != nil {
+				return nil, fmt.Errorf("interrupted by signal: %v", *sp)
+			}
+			return nil, errors.New("interrupted")
+		}
+		if pollFds[0].Revents&(unix.POLLERR|unix.POLLNVAL) != 0 {
+			wipe()
+			return nil, errors.New("terminal read error")
+		}
+		if pollFds[0].Revents&(unix.POLLIN|unix.POLLHUP) == 0 {
+			continue
+		}
 		n, rerr := unix.Read(fd, one[:])
 		if errors.Is(rerr, unix.EINTR) {
 			continue
 		}
 		if rerr != nil {
-			for i := range out {
-				out[i] = 0
-			}
+			wipe()
 			return nil, rerr
 		}
 		if n == 0 || one[0] == '\n' || one[0] == '\r' {
@@ -126,28 +209,31 @@ func readSecretLine(stdin io.Reader, stderr io.Writer, prompt string) (*mcrypto.
 		_, nlErr := fmt.Fprintln(stderr)
 		ignoreErr(nlErr)
 		if err != nil {
+			clear(raw)
 			return nil, fmt.Errorf("couldn't read from the terminal: %w", err)
 		}
-		sec := mcrypto.NewSecretBytes(raw)
-		for i := range raw {
-			raw[i] = 0
-		}
-		if len(sec.Bytes()) == 0 {
+		sec := mcrypto.AdoptSecretBytes(raw)
+		if sec.Len() == 0 {
 			sec.Zero()
 			return nil, errors.New("empty secret input")
 		}
 		return sec, nil
 	}
 	reader := bufio.NewReader(stdin)
-	line, err := reader.ReadString('\n')
+	line, err := reader.ReadBytes('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
+		clear(line)
 		return nil, fmt.Errorf("couldn't read secret input: %w", err)
 	}
-	trimmed := strings.TrimRight(line, "\r\n")
-	if trimmed == "" {
+	trimmed := bytes.TrimRight(line, "\r\n")
+	if len(trimmed) < len(line) {
+		clear(line[len(trimmed):])
+	}
+	if len(trimmed) == 0 {
+		clear(line)
 		return nil, errors.New("empty secret input")
 	}
-	return mcrypto.NewSecretBytes([]byte(trimmed)), nil
+	return mcrypto.AdoptSecretBytes(trimmed), nil
 }
 
 func readNewPassphrase(stdin io.Reader, stderr io.Writer) (*mcrypto.SecretBytes, error) {
@@ -339,7 +425,7 @@ func RunKeystore(stateDir string, args []string, stdin io.Reader, stdout, stderr
 			if rErr != nil {
 				return fmt.Errorf("can't read %s: %w", idPath, rErr)
 			}
-			secID := mcrypto.NewSecretBytes(rawID)
+			secID := mcrypto.AdoptSecretBytes(rawID)
 			defer secID.Zero()
 			with = keystore.RestoreWithIdentity{Identity: secID}
 		} else {

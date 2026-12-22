@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func withFakeTTY(t *testing.T, answers []string) *int {
@@ -112,5 +115,97 @@ func TestKeystoreCLIPipedNonTTYExportSinglePassphrase(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), "Again: ") {
 		t.Fatalf("non-TTY piped export must not prompt 'Again: ', got %q", stderr.String())
+	}
+}
+
+func TestTermiosIoctlsSupportedOnPlatform(t *testing.T) {
+	getReq, setReq, ok := termiosIoctls()
+	if !ok {
+		t.Fatalf("expected termiosIoctls() to be supported on this Unix platform")
+	}
+	if getReq == 0 || setReq == 0 || getReq == setReq {
+		t.Fatalf("unexpected termios ioctl values: get=0x%x set=0x%x", getReq, setReq)
+	}
+}
+
+func TestReadLineInterruptibleRestoresAndAbortsOnSignals(t *testing.T) {
+	// 1. Normal read returns line without trailing CR/LF.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer func() {
+		ignoreErr(r.Close())
+		ignoreErr(w.Close())
+	}()
+	if _, wErr := w.Write([]byte("top-secret-line\n")); wErr != nil {
+		t.Fatalf("write pipe: %v", wErr)
+	}
+	sigCh := make(chan os.Signal, 1)
+	got, rErr := readLineInterruptible(int(r.Fd()), nil, sigCh)
+	if rErr != nil {
+		t.Fatalf("readLineInterruptible normal read: %v", rErr)
+	}
+	if string(got) != "top-secret-line" {
+		t.Fatalf("expected 'top-secret-line', got %q", string(got))
+	}
+
+	// 2. Both os.Interrupt (SIGINT) and syscall.SIGTERM must abort promptly,
+	//    invoke the termios restore callback, and never hang or return partial bytes.
+	for _, tc := range []struct {
+		name string
+		sig  os.Signal
+	}{
+		{name: "SIGINT", sig: os.Interrupt},
+		{name: "SIGTERM", sig: syscall.SIGTERM},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr, pw, pErr := os.Pipe()
+			if pErr != nil {
+				t.Fatalf("os.Pipe: %v", pErr)
+			}
+			defer func() {
+				ignoreErr(pr.Close())
+				ignoreErr(pw.Close())
+			}()
+			// Write partial secret bytes without newline so the reader buffers them
+			// and then blocks in unix.Poll waiting for the rest of the line.
+			if _, wErr := pw.Write([]byte("partial-secret")); wErr != nil {
+				t.Fatalf("write partial: %v", wErr)
+			}
+
+			var restored atomic.Bool
+			sc := make(chan os.Signal, 1)
+			type result struct {
+				buf []byte
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				buf, lErr := readLineInterruptible(int(pr.Fd()), func() {
+					restored.Store(true)
+				}, sc)
+				done <- result{buf: buf, err: lErr}
+			}()
+
+			// Give the reader a brief moment to consume the partial bytes and enter poll.
+			time.Sleep(25 * time.Millisecond)
+			sc <- tc.sig
+
+			select {
+			case res := <-done:
+				if res.err == nil {
+					t.Fatalf("expected signal error for %s, got nil (buf=%q)", tc.name, string(res.buf))
+				}
+				if res.buf != nil {
+					t.Fatalf("expected nil buffer on signal abort, got %d bytes", len(res.buf))
+				}
+				if !restored.Load() {
+					t.Fatalf("expected termios restore callback to run on %s", tc.name)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("readLineInterruptible hung after %s", tc.name)
+			}
+		})
 	}
 }

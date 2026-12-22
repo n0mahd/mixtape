@@ -581,7 +581,11 @@ func (h *CookieHub) Sync(clientID string, enabled bool, req cookies.SyncRequest)
 					if _, present := seenNow[d]; !present {
 						if _, had := seenEntry.By[clientID]; had {
 							delete(seenEntry.By, clientID)
-							h.index.Seen[d] = seenEntry
+							if len(seenEntry.By) == 0 {
+								delete(h.index.Seen, d)
+							} else {
+								h.index.Seen[d] = seenEntry
+							}
 						}
 					}
 				}
