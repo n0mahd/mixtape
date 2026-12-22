@@ -1135,12 +1135,6 @@ func (s *Server) renderAgentDetailWithPreview(
 // ---------------------------------------------------------------- Flow 4: Two-Way Sync Mode, Conflict Resolution & PlanHash-Bound Push
 
 func (s *Server) handleAgentMode(w http.ResponseWriter, r *http.Request) {
-	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
-	if err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
-		return
-	}
-
 	var (
 		modeRaw      string
 		confirm      bool
@@ -1182,6 +1176,12 @@ func (s *Server) handleAgentMode(w http.ResponseWriter, r *http.Request) {
 		if csrf == "" {
 			csrf = csrfHeader(r.Header)
 		}
+	}
+
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
+		return
 	}
 
 	targetMode, mErr := coreagents.ParseSyncMode(modeRaw)
@@ -1248,12 +1248,6 @@ func (s *Server) handleAgentMode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAgentConflictResolve(w http.ResponseWriter, r *http.Request) {
-	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
-	if err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
-		return
-	}
-
 	var (
 		relPath   string
 		choiceRaw string
@@ -1279,6 +1273,12 @@ func (s *Server) handleAgentConflictResolve(w http.ResponseWriter, r *http.Reque
 		}
 		relPath = strings.TrimSpace(formVals.Get("rel_path"))
 		choiceRaw = strings.TrimSpace(formVals.Get("choice"))
+	}
+
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
+		return
 	}
 
 	choice, cErr := coreagents.ParseConflictChoice(choiceRaw)
@@ -1309,12 +1309,6 @@ func (s *Server) handleAgentConflictResolve(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleAgentPushPreview(w http.ResponseWriter, r *http.Request) {
-	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
-	if err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
-		return
-	}
-
 	isJSON := false
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(ct, "application/json") || (ct == "" && wantsJSON(r.Header)) {
@@ -1326,6 +1320,12 @@ func (s *Server) handleAgentPushPreview(w http.ResponseWriter, r *http.Request) 
 		if _, _, authOK := s.requireOwnerForm(w, r); !authOK {
 			return
 		}
+	}
+
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
+		return
 	}
 
 	res, statusCode, pErr := s.state.PreviewAgentPush(r.Context(), slug)
@@ -1373,12 +1373,6 @@ func (s *Server) handleAgentPushPreview(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleAgentPushExecute(w http.ResponseWriter, r *http.Request) {
-	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
-	if err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
-		return
-	}
-
 	var (
 		planHash string
 		isJSON   bool
@@ -1401,6 +1395,12 @@ func (s *Server) handleAgentPushExecute(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		planHash = strings.TrimSpace(formVals.Get("plan_hash"))
+	}
+
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
+		return
 	}
 
 	res, statusCode, eErr := s.state.ExecuteAgentPush(r.Context(), slug, planHash)

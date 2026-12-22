@@ -109,7 +109,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   deterministic `PlanHash` with independent `secret.FirstLine` refusal and conflict checks,
   and paired-machine local pushes (`grokbot`, `muse`) apply only when the machine's explicit
   `client.toml` `[[agents]]` entry sets `allow_push = true` and the synced `workspace.toml`
-  (when present) has `mode = "two-way"`, creating `0600` pre-overwrite backups under
+  has `mode = "two-way"`, creating `0600` pre-overwrite backups under
   `~/.local/state/mixtape-client/replaced/agents/<slug>/` (`internal/core/agents/`,
   `internal/hubapi/agents_twoway.go`, `internal/web/agents_handlers.go`,
   `internal/client/agents.go`).

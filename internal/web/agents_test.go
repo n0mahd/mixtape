@@ -1549,3 +1549,117 @@ func TestHubAgentsFlow4TwoWayModeConflictsAndPlanHashPush(t *testing.T) {
 		t.Fatalf("downgrade to backup = %d body=%s", downResp.StatusCode, downBody)
 	}
 }
+
+func TestHubAgentsTwoWayPasskeyGrantVerifyTTLZeroAndAuthOrder(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	seedAgentWorkspaceCustom(t, env, coreagents.WorkspaceConfig{
+		Slug:        "grok-verify",
+		Provider:    coreagents.ProviderGrokBot,
+		DisplayName: "Grok Verify",
+		Mode:        coreagents.SyncModeBackup,
+		Machine:     "workstation",
+	}, map[string]string{
+		"INSTRUCTIONS.md": "# Grok Verify\n",
+	})
+
+	// 1. Auth + CSRF must run BEFORE kernel.NewSlug on all four Flow 4 routes.
+	for _, p := range []string{
+		"/agents/INVALID_SLUG/mode",
+		"/agents/INVALID_SLUG/conflicts/resolve",
+		"/agents/INVALID_SLUG/push/preview",
+		"/agents/INVALID_SLUG/push",
+	} {
+		resp, body := env.do(http.MethodPost, p, strings.NewReader(`{}`), map[string]string{
+			"Content-Type":   "application/json",
+			"Origin":         env.origin,
+			"X-Mixtape-CSRF": "wrong-csrf",
+		})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("POST %s with bad CSRF and invalid slug = %d body=%s, want 403", p, resp.StatusCode, body)
+		}
+	}
+
+	// 2. Detail page renders data-confirm="agent_two_way:<slug>" and hidden grant input.
+	detResp, detBody := env.do(http.MethodGet, "/agents/grok-verify", nil, nil)
+	if detResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/grok-verify = %d", detResp.StatusCode)
+	}
+	for _, want := range []string{
+		`data-confirm="agent_two_way:grok-verify"`,
+		`<input type="hidden" name="grant" value="">`,
+	} {
+		if !strings.Contains(detBody, want) {
+			t.Fatalf("GET /agents/grok-verify missing %q", want)
+		}
+	}
+
+	// 3. Set verify_ttl = 0 ("Every time") so session verification window is disabled.
+	winResp, winBody := env.do(http.MethodPost, "/settings/passkey-window", strings.NewReader(url.Values{
+		"csrf":   {env.csrf},
+		"window": {"0"},
+	}.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if winResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /settings/passkey-window window=0 = %d body=%s", winResp.StatusCode, winBody)
+	}
+	if got := env.state.Writer.Auth.VerifyTTLSecs(); got != 0 {
+		t.Fatalf("VerifyTTLSecs = %d, want 0", got)
+	}
+
+	// 4. Without a passkey confirmation grant, upgrading to two-way returns 403.
+	noGrantResp, noGrantBody := env.do(http.MethodPost, "/agents/grok-verify/mode", strings.NewReader(url.Values{
+		"csrf":    {env.csrf},
+		"mode":    {"two-way"},
+		"confirm": {"1"},
+	}.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if noGrantResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /agents/grok-verify/mode with verify_ttl=0 and no grant = %d body=%s, want 403", noGrantResp.StatusCode, noGrantBody)
+	}
+
+	// 5. knownConfirmAction (via /auth/confirm/start) rejects unknown & invalid slugs with 400.
+	for _, badAction := range []string{
+		"agent_two_way:",
+		"agent_two_way:../escape",
+		"agent_two_way:INVALID",
+		"agent_two_way:does-not-exist",
+	} {
+		payload, err := json.Marshal(map[string]string{"action": badAction})
+		if err != nil {
+			t.Fatalf("marshal %s: %v", badAction, err)
+		}
+		badResp, badBody := env.do(http.MethodPost, "/auth/confirm/start", bytes.NewReader(payload), map[string]string{
+			"Content-Type":   "application/json",
+			"Origin":         env.origin,
+			"X-Mixtape-CSRF": env.csrf,
+		})
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST /auth/confirm/start (%s) = %d body=%s, want 400", badAction, badResp.StatusCode, badBody)
+		}
+	}
+
+	// 6. knownConfirmAction accepts agent_two_way:grok-verify; full passkey ceremony yields a valid grant
+	//    and POST /agents/grok-verify/mode succeeds with 303 See Other.
+	grant := env.issueConfirmGrant(hubapi.ConfirmAgentTwoWay("grok-verify"))
+	okResp, okBody := env.do(http.MethodPost, "/agents/grok-verify/mode", strings.NewReader(url.Values{
+		"csrf":    {env.csrf},
+		"grant":   {grant},
+		"mode":    {"two-way"},
+		"confirm": {"1"},
+	}.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if okResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /agents/grok-verify/mode with valid passkey grant = %d body=%s, want 303", okResp.StatusCode, okBody)
+	}
+	if loc := okResp.Header.Get("Location"); !strings.Contains(loc, "/agents/grok-verify?mode_updated=two-way") {
+		t.Fatalf("unexpected redirect location: %q", loc)
+	}
+}

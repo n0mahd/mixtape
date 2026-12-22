@@ -1372,6 +1372,7 @@ func TestOptInPushWorkerInDaemonLoop(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(grokDir, "AGENTS.md"), []byte("# Initial\n"), 0o600); err != nil {
 		t.Fatalf("seed AGENTS.md: %v", err)
 	}
+	writeTestWorkspaceTOML(t, paths, "grok-loop", "provider = \"grokbot\"\nmode = \"two-way\"\nmachine = \"workstation\"\n")
 
 	var (
 		mu      sync.Mutex
@@ -1460,5 +1461,121 @@ func TestOptInPushWorkerInDaemonLoop(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(grokDir, "AGENTS.md")) //nolint:gosec // test file
 	if err != nil || string(got) != "# Loop Pushed\n" {
 		t.Fatalf("grok AGENTS.md after daemon loop = %q, err=%v", string(got), err)
+	}
+}
+
+func TestOptInPushWorkerFailsClosedWhenWorkspaceTOMLMissingOrDataDirUnavailable(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	paths := NewPaths(home)
+	grokDir := filepath.Join(home, ".grok")
+	if err := os.MkdirAll(grokDir, 0o750); err != nil {
+		t.Fatalf("mkdir grok: %v", err)
+	}
+	const initialContent = "# Untouched Local Grok\n"
+	if err := os.WriteFile(filepath.Join(grokDir, "AGENTS.md"), []byte(initialContent), 0o600); err != nil {
+		t.Fatalf("seed AGENTS.md: %v", err)
+	}
+
+	// Seed synced workspace.toml ONLY for grok-bad-dir (missing for grok-unsynced).
+	writeTestWorkspaceTOML(t, paths, "grok-bad-dir", "provider = \"grokbot\"\nmode = \"two-way\"\nmachine = \"workstation\"\n")
+
+	pending := []PendingAgentPushItem{
+		{
+			PushID:   "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			Slug:     "grok-unsynced",
+			Provider: coreagents.ProviderGrokBot,
+			Machine:  "workstation",
+			PlanHash: "missing-ws-hash",
+			Files: []coreagents.RemoteFile{
+				{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Must Not Write\n"},
+			},
+		},
+		{
+			PushID:   "cccccccccccccccccccccccccccccccc",
+			Slug:     "grok-bad-dir",
+			Provider: coreagents.ProviderGrokBot,
+			Machine:  "workstation",
+			PlanHash: "bad-dir-hash",
+			Files: []coreagents.RemoteFile{
+				{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Must Not Write Relative\n"},
+			},
+		},
+	}
+
+	type ackRec struct {
+		PushID string `json:"push_id"`
+		OK     bool   `json:"ok"`
+		Error  string `json:"error"`
+	}
+	var (
+		mu       sync.Mutex
+		acksByID = make(map[string]ackRec)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/pending-pushes":
+			if encErr := json.NewEncoder(w).Encode(map[string]any{"machine": "workstation", "pushes": pending}); encErr != nil {
+				t.Errorf("encode pending-pushes: %v", encErr)
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/push-ack":
+			var rec ackRec
+			if dErr := json.NewDecoder(r.Body).Decode(&rec); dErr != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			acksByID[rec.PushID] = rec
+			mu.Unlock()
+			if encErr := json.NewEncoder(w).Encode(map[string]any{"ok": true}); encErr != nil {
+				t.Errorf("encode push-ack: %v", encErr)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := Config{
+		Hub:      srv.URL,
+		ClientID: "cid-missing",
+		Token:    NewSecretString("machine-tok"),
+		Machine:  "workstation",
+		Agents: []AgentSyncEntry{
+			{Slug: "grok-unsynced", Provider: "grokbot", DataDir: grokDir, AllowPush: true},
+			{Slug: "grok-bad-dir", Provider: "grokbot", DataDir: "relative/not-expanded", AllowPush: true},
+		},
+	}
+
+	applied, err := runPendingAgentPushes(context.Background(), paths, cfg, NewHubHTTPClientWith(srv.Client()), "")
+	if err != nil {
+		t.Fatalf("runPendingAgentPushes: %v", err)
+	}
+	if applied != 0 {
+		t.Fatalf("applied = %d, want 0", applied)
+	}
+
+	// Missing workspace.toml must fail closed, leave disk untouched, and ACK ok:false.
+	ackMissing, ok := acksByID["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+	if !ok {
+		t.Fatalf("expected push-ack for grok-unsynced, got acks=%+v", acksByID)
+	}
+	if ackMissing.OK || ackMissing.Error != "refused push: synced workspace.toml is missing locally; sync first" {
+		t.Fatalf("unexpected ack for missing workspace.toml: %+v", ackMissing)
+	}
+	got, readErr := os.ReadFile(filepath.Join(grokDir, "AGENTS.md")) //nolint:gosec // test file
+	if readErr != nil || string(got) != initialContent {
+		t.Fatalf("local AGENTS.md was modified despite missing workspace.toml: got=%q err=%v", string(got), readErr)
+	}
+
+	// Unexpandable data_dir must return refused push directly without passing raw string.
+	ackBadDir, ok := acksByID["cccccccccccccccccccccccccccccccc"]
+	if !ok {
+		t.Fatalf("expected push-ack for grok-bad-dir, got acks=%+v", acksByID)
+	}
+	if ackBadDir.OK || ackBadDir.Error != "refused push: local agent directory is unavailable" {
+		t.Fatalf("unexpected ack for unavailable data_dir: %+v", ackBadDir)
 	}
 }

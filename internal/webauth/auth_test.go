@@ -436,4 +436,15 @@ func TestValueReceiverSecretRedaction(t *testing.T) {
 	}
 }
 
+func TestDescribeActionAgentTwoWay(t *testing.T) {
+	got := DescribeAction("agent_two_way:grok-studio", nil)
+	want := `Enable two-way sync for agent workspace "grok-studio".`
+	if got != want {
+		t.Fatalf("DescribeAction(agent_two_way:grok-studio) = %q, want %q", got, want)
+	}
+	if empty := DescribeAction("agent_two_way:", nil); empty != "Confirm this sensitive action in Mixtape." {
+		t.Fatalf("DescribeAction(agent_two_way:) = %q, want generic fallback", empty)
+	}
+}
+
 func ptrU64(v uint64) *uint64 { return &v }

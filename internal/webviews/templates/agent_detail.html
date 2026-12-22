@@ -90,8 +90,9 @@
             <summary class="button-plain button-small">Enable two-way sync</summary>
             <div class="agent-twoway-confirm-box">
               <p class="agent-twoway-copy">Two-way sync lets you preview and confirm pushing Mixtape Markdown edits back to <strong>{{.V.DisplayName}}</strong>. Every push is bound to a verified <code class="mono">PlanHash</code>, blocks secrets, and never overwrites conflicts.</p>
-              <form method="post" action="{{.V.ModeAction}}" class="agent-twoway-form">
+              <form method="post" action="{{.V.ModeAction}}" class="agent-twoway-form" data-confirm="agent_two_way:{{.V.Slug}}">
                 <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+                <input type="hidden" name="grant" value="">
                 <input type="hidden" name="mode" value="two-way">
                 <input type="hidden" name="confirm" value="1">
                 <button type="submit" class="button-ink button-small">Confirm two-way sync</button>

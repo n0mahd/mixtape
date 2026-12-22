@@ -668,26 +668,19 @@ func applyOnePendingAgentPush(
 		return ackFailure("refused push: local provider does not match push target")
 	}
 
-	// Dual consent (2/2): local synced Knowledge workspaces/<slug>/workspace.toml (when present) must have mode = "two-way".
+	// Dual consent (2/2): local synced Knowledge workspaces/<slug>/workspace.toml must be present and have mode = "two-way".
 	wsCfg, wsPresent, wsErr := loadSyncedWorkspaceConfig(paths, slug)
 	if wsErr != nil {
 		return ackFailure(sanitizeLocalPushAckError(wsErr))
 	}
-	if wsPresent {
-		if wsCfg.Mode != coreagents.SyncModeTwoWay {
-			return ackFailure("refused push: synced workspace is in backup mode, not two-way sync")
-		}
-		if wsCfg.Provider != push.Provider {
-			return ackFailure("refused push: synced workspace provider does not match push target")
-		}
-	} else {
-		wsCfg = coreagents.WorkspaceConfig{
-			Slug:       slug,
-			Provider:   push.Provider,
-			Mode:       coreagents.SyncModeTwoWay,
-			Machine:    cfg.Machine,
-			ExternalID: push.ExternalID,
-		}
+	if !wsPresent {
+		return ackFailure("refused push: synced workspace.toml is missing locally; sync first")
+	}
+	if wsCfg.Mode != coreagents.SyncModeTwoWay {
+		return ackFailure("refused push: synced workspace is in backup mode, not two-way sync")
+	}
+	if wsCfg.Provider != push.Provider {
+		return ackFailure("refused push: synced workspace provider does not match push target")
 	}
 
 	// Independent secret + path validation across every file BEFORE touching disk.
@@ -711,7 +704,7 @@ func applyOnePendingAgentPush(
 
 	dataDir, ok := entry.DataDirPath(paths.Home)
 	if !ok {
-		dataDir = entry.DataDir
+		return ackFailure("refused push: local agent directory is unavailable")
 	}
 	backupBase := paths.Replaced
 	if strings.TrimSpace(backupBase) == "" && strings.TrimSpace(paths.State) != "" {
