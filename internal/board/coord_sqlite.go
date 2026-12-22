@@ -88,12 +88,35 @@ func ReadProjectCoordDB(ctx context.Context, workspaceRoot, sqlite3Bin string, t
 	sqlScript := buildCoordTasksSQL()
 	rows, err := runSQLite3JSON(ctx, resolvedBin, dbPath, sqlScript, queryTimeout)
 	if err != nil {
-		return coreboard.ParsedMarkdown{}, false
+		if !coordSidecarsAbsent(root) {
+			return coreboard.ParsedMarkdown{}, false
+		}
+		absDBPath := dbPath
+		if !filepath.IsAbs(absDBPath) {
+			absDBPath, err = filepath.Abs(dbPath)
+			if err != nil || safefs.CheckNoSymlinksAlong(absDBPath) != nil {
+				return coreboard.ParsedMarkdown{}, false
+			}
+		}
+		rows, err = runSQLite3JSONImmutable(ctx, resolvedBin, absDBPath, sqlScript, queryTimeout)
+		if err != nil {
+			return coreboard.ParsedMarkdown{}, false
+		}
 	}
 
 	parsed := parseCoordTaskRows(rows)
 	parsed.Sanitize()
 	return parsed, true
+}
+
+func coordSidecarsAbsent(root *os.Root) bool {
+	for _, sidecar := range [...]string{"coord.db-wal", "coord.db-shm"} {
+		_, err := root.Lstat(sidecar)
+		if !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
 }
 
 func coordCapCol(col string, maxChars int) string {

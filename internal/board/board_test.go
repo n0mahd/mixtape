@@ -1859,3 +1859,153 @@ func derefStr(p *string) string {
 	}
 	return *p
 }
+
+func TestCoordDBReadOnlyImmutableFallbackAndURIEncoding(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "plain absolute path",
+			in:   "/tmp/proj/.t3-project/coord.db",
+			want: "file:/tmp/proj/.t3-project/coord.db?mode=ro&immutable=1",
+		},
+		{
+			name: "spaces and percent question hash",
+			in:   "/tmp/my proj 100% ?v=1#frag/.t3-project/coord.db",
+			want: "file:/tmp/my proj 100%25 %3Fv=1%23frag/.t3-project/coord.db?mode=ro&immutable=1",
+		},
+		{
+			name: "double leading slash collapsed",
+			in:   "//tmp/proj/.t3-project/coord.db",
+			want: "file:/tmp/proj/.t3-project/coord.db?mode=ro&immutable=1",
+		},
+	}
+	for _, tc := range cases {
+		if got := sqlite3ReadOnlyImmutableURI(tc.in); got != tc.want {
+			t.Fatalf("%s: sqlite3ReadOnlyImmutableURI(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+
+	sqlite3Bin := FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 CLI not found on PATH")
+	}
+	ctx := t.Context()
+
+	// Guardrails: runSQLite3JSON rejects leading '-' and 'file:' URIs;
+	// runSQLite3JSONImmutable rejects relative paths, leading '-', and 'file:' URIs.
+	if _, err := runSQLite3JSON(ctx, sqlite3Bin, "-readonly", "SELECT 1;", DefaultSQLiteTimeout); err == nil {
+		t.Fatal("expected runSQLite3JSON to reject leading '-'")
+	}
+	if _, err := runSQLite3JSON(ctx, sqlite3Bin, "file:/tmp/x.db?mode=ro", "SELECT 1;", DefaultSQLiteTimeout); err == nil {
+		t.Fatal("expected runSQLite3JSON to reject file: URI")
+	}
+	if _, err := runSQLite3JSONImmutable(ctx, sqlite3Bin, "relative/coord.db", "SELECT 1;", DefaultSQLiteTimeout); err == nil {
+		t.Fatal("expected runSQLite3JSONImmutable to reject relative path")
+	}
+	if _, err := runSQLite3JSONImmutable(ctx, sqlite3Bin, "file:/tmp/x.db", "SELECT 1;", DefaultSQLiteTimeout); err == nil {
+		t.Fatal("expected runSQLite3JSONImmutable to reject file: URI")
+	}
+
+	// End-to-end: checkpointed WAL coord.db with no -wal/-shm sidecars inside a
+	// workspace path containing spaces, '?', '#', and '%'.
+	tmp := t.TempDir()
+	wsSpecial := filepath.Join(tmp, "proj with spaces 100% ?q=1#hash")
+	t3Dir := filepath.Join(wsSpecial, ".t3-project")
+	if err := os.MkdirAll(t3Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t3Dir, "coord.db")
+	seedSQL := `
+PRAGMA journal_mode=WAL;
+CREATE TABLE tasks (
+  id TEXT PRIMARY KEY,
+  workstream TEXT,
+  title TEXT,
+  details TEXT,
+  status TEXT,
+  stage TEXT,
+  kind TEXT,
+  pool TEXT,
+  owner TEXT,
+  owned_paths TEXT,
+  branch TEXT,
+  pr_url TEXT,
+  thread_ref TEXT,
+  blocked_by TEXT,
+  requires_deploy INTEGER,
+  verification TEXT,
+  deployed_at TEXT,
+  cancel_reason TEXT,
+  created_at TEXT,
+  updated_at TEXT,
+  completed_at TEXT
+);
+INSERT INTO tasks VALUES (
+  'T-IMM', 'Board', 'Immutable WAL fallback task', 'verified via URI',
+  'working', 'implementing', 'assigned', '', 'worker-imm', 'internal/board/',
+  'feat/imm', '', 'thr-imm', '', 0, '', NULL, '',
+  '2026-12-21T01:00:00Z', '2026-12-21T02:00:00Z', NULL
+);
+PRAGMA wal_checkpoint(TRUNCATE);
+`
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	seedCmd := exec.CommandContext(ctx, sqlite3Bin, dbPath)
+	seedCmd.Stdin = strings.NewReader(seedSQL)
+	if out, err := seedCmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed special coord.db failed: %v: %s", err, string(out))
+	}
+	for _, sidecar := range []string{"coord.db-wal", "coord.db-shm"} {
+		if err := os.Remove(filepath.Join(t3Dir, sidecar)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+
+	// Directly verify runSQLite3JSONImmutable opens the special-char WAL DB.
+	immRows, err := runSQLite3JSONImmutable(ctx, sqlite3Bin, dbPath, "SELECT id, title FROM tasks;", DefaultSQLiteTimeout)
+	if err != nil {
+		t.Fatalf("runSQLite3JSONImmutable failed: %v", err)
+	}
+	if len(immRows) != 1 || mapStr(immRows[0], "id") != "T-IMM" {
+		t.Fatalf("unexpected immutable rows: %+v", immRows)
+	}
+
+	// Verify ReadProjectCoordDB succeeds with no sidecars in normal mode.
+	parsed, ok := ReadProjectCoordDB(ctx, wsSpecial, sqlite3Bin, DefaultSQLiteTimeout)
+	if !ok || len(parsed.Workstreams) != 1 || parsed.Workstreams[0].ID != "T-IMM" {
+		t.Fatalf("expected ReadProjectCoordDB to succeed on special-char WAL DB without sidecars, ok=%v parsed=%+v", ok, parsed)
+	}
+
+	// Force the immutable fallback path deterministically on Linux/macOS by removing
+	// any sidecars and making .t3-project read-only (0500) so plain `sqlite3 -readonly`
+	// cannot create -shm.
+	if os.Geteuid() != 0 {
+		for _, sidecar := range []string{"coord.db-wal", "coord.db-shm"} {
+			if err := os.Remove(filepath.Join(t3Dir, sidecar)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
+		//nolint:gosec // G302: directory requires execute bit (0500) for traversal while blocking -shm creation.
+		if err := os.Chmod(t3Dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			//nolint:gosec // G302: restore owner-only directory permissions for t.TempDir cleanup.
+			if err := os.Chmod(t3Dir, 0o700); err != nil {
+				t.Errorf("restore dir permissions: %v", err)
+			}
+		})
+
+		if _, plainErr := runSQLite3JSON(ctx, sqlite3Bin, dbPath, "SELECT id FROM tasks;", DefaultSQLiteTimeout); plainErr == nil {
+			t.Fatal("expected plain sqlite3 -readonly to fail on 0500 dir without -shm")
+		}
+		parsedRO, okRO := ReadProjectCoordDB(ctx, wsSpecial, sqlite3Bin, DefaultSQLiteTimeout)
+		if !okRO || len(parsedRO.Workstreams) != 1 || parsedRO.Workstreams[0].ID != "T-IMM" {
+			t.Fatalf("expected ReadProjectCoordDB immutable fallback to succeed on read-only dir without sidecars, ok=%v parsed=%+v", okRO, parsedRO)
+		}
+	}
+}

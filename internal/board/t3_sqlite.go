@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -630,15 +631,60 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 	return n, nil
 }
 
+func sqlite3ReadOnlyImmutableURI(absPath string) string {
+	clean := filepath.Clean(absPath)
+	for strings.HasPrefix(clean, "//") {
+		clean = clean[1:]
+	}
+	var b strings.Builder
+	b.Grow(len("file:") + len(clean) + len("?mode=ro&immutable=1") + 16)
+	b.WriteString("file:")
+	for i := range len(clean) {
+		switch clean[i] {
+		case '%':
+			b.WriteString("%25")
+		case '?':
+			b.WriteString("%3F")
+		case '#':
+			b.WriteString("%23")
+		default:
+			b.WriteByte(clean[i])
+		}
+	}
+	b.WriteString("?mode=ro&immutable=1")
+	return b.String()
+}
+
 func runSQLite3JSON(ctx context.Context, sqlite3Bin, dbPath, sqlScript string, timeout time.Duration) ([]map[string]any, error) {
+	if dbPath == "" || strings.ContainsRune(dbPath, 0) {
+		return nil, errors.New("refusing empty or invalid sqlite3 database path")
+	}
 	if strings.HasPrefix(dbPath, "-") {
 		return nil, errors.New("refusing sqlite3 database path starting with '-'")
 	}
+	if strings.HasPrefix(strings.ToLower(dbPath), "file:") {
+		return nil, errors.New("refusing sqlite3 URI in path-only query")
+	}
+	return execSQLite3JSON(ctx, sqlite3Bin, dbPath, sqlScript, timeout)
+}
+
+func runSQLite3JSONImmutable(ctx context.Context, sqlite3Bin, absDBPath, sqlScript string, timeout time.Duration) ([]map[string]any, error) {
+	if absDBPath == "" || strings.ContainsRune(absDBPath, 0) || !filepath.IsAbs(absDBPath) {
+		return nil, errors.New("refusing non-absolute sqlite3 database path for immutable query")
+	}
+	if strings.HasPrefix(absDBPath, "-") || strings.HasPrefix(strings.ToLower(absDBPath), "file:") {
+		return nil, errors.New("refusing invalid sqlite3 database path for immutable query")
+	}
+	uri := sqlite3ReadOnlyImmutableURI(absDBPath)
+	return execSQLite3JSON(ctx, sqlite3Bin, uri, sqlScript, timeout)
+}
+
+func execSQLite3JSON(ctx context.Context, sqlite3Bin, dbTarget, sqlScript string, timeout time.Duration) ([]map[string]any, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	//nolint:gosec // G204: sqlite3Bin is a validated executable and dbPath is a validated regular non-symlink path not starting with '-'.
-	cmd := exec.CommandContext(queryCtx, sqlite3Bin, "-init", "/dev/null", "-bail", "-readonly", "-json", dbPath)
+	//nolint:gosec // G204: sqlite3Bin is a validated executable and dbTarget is either a validated regular non-symlink path or an internally built file: URI from a validated absolute path.
+	cmd := exec.CommandContext(queryCtx, sqlite3Bin, "-init", "/dev/null", "-bail", "-readonly", "-json", dbTarget)
 	cmd.WaitDelay = 200 * time.Millisecond
 	fullSQL := "PRAGMA query_only = ON;\nPRAGMA busy_timeout = 500;\n" + sqlScript
 	cmd.Stdin = strings.NewReader(fullSQL)
