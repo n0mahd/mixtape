@@ -3,7 +3,6 @@
 package passkey
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,8 +11,200 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"time"
 )
+
+func closePipeQuiet(f *os.File) {
+	if f == nil {
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = err
+	}
+}
+
+var (
+	errPipedSpawn    = errors.New("spawn failed")
+	errPipedTimedOut = errors.New("command timed out")
+)
+
+type pipedResult struct {
+	stdout   []byte
+	stderr   []byte
+	exitCode int
+}
+
+func runPipedWithReaper(
+	cmd *exec.Cmd,
+	stdinBytes []byte,
+	maxOut int,
+	limit time.Duration,
+	onReaped func(),
+) (pipedResult, error) {
+	return runPipedWithReaperKill(cmd, stdinBytes, maxOut, limit, onReaped, func(p *os.Process) error {
+		return p.Kill()
+	})
+}
+
+func runPipedWithReaperKill(
+	cmd *exec.Cmd,
+	stdinBytes []byte,
+	maxOut int,
+	limit time.Duration,
+	onReaped func(),
+	killFn func(*os.Process) error,
+) (pipedResult, error) {
+	var releaseOnce sync.Once
+	release := func() {
+		if onReaped != nil {
+			releaseOnce.Do(onReaped)
+		}
+	}
+
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		release()
+		return pipedResult{}, fmt.Errorf("%w: %w", errPipedSpawn, err)
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		closePipeQuiet(stdoutR)
+		closePipeQuiet(stdoutW)
+		release()
+		return pipedResult{}, fmt.Errorf("%w: %w", errPipedSpawn, err)
+	}
+	var stdinR, stdinW *os.File
+	if len(stdinBytes) > 0 {
+		stdinR, stdinW, err = os.Pipe()
+		if err != nil {
+			closePipeQuiet(stdoutR)
+			closePipeQuiet(stdoutW)
+			closePipeQuiet(stderrR)
+			closePipeQuiet(stderrW)
+			release()
+			return pipedResult{}, fmt.Errorf("%w: %w", errPipedSpawn, err)
+		}
+		cmd.Stdin = stdinR
+	} else {
+		cmd.Stdin = nil
+	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+
+	if startErr := cmd.Start(); startErr != nil {
+		closePipeQuiet(stdoutR)
+		closePipeQuiet(stdoutW)
+		closePipeQuiet(stderrR)
+		closePipeQuiet(stderrW)
+		closePipeQuiet(stdinR)
+		closePipeQuiet(stdinW)
+		release()
+		return pipedResult{}, fmt.Errorf("%w: %w", errPipedSpawn, startErr)
+	}
+
+	// Close child-side pipe ends in parent so reader goroutines observe EOF on child exit.
+	closePipeQuiet(stdoutW)
+	closePipeQuiet(stderrW)
+	closePipeQuiet(stdinR)
+
+	inDone := make(chan struct{})
+	if stdinW != nil {
+		buf := make([]byte, len(stdinBytes))
+		copy(buf, stdinBytes)
+		go func() {
+			defer close(inDone)
+			defer clear(buf)
+			if _, wErr := stdinW.Write(buf); wErr != nil {
+				_ = wErr
+			}
+			closePipeQuiet(stdinW)
+		}()
+	} else {
+		close(inDone)
+	}
+
+	outCh := make(chan []byte, 1)
+	go func() {
+		outCh <- readBoundedAndDrain(stdoutR, maxOut)
+	}()
+
+	errCh := make(chan []byte, 1)
+	go func() {
+		errCh <- readBoundedAndDrain(stderrR, maxOut)
+	}()
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+
+	select {
+	case waitErr := <-waitCh:
+		<-inDone
+		stdout := <-outCh
+		stderr := <-errCh
+		release()
+		code := 0
+		if waitErr != nil {
+			code = -1
+			var exitErr *exec.ExitError
+			if errors.As(waitErr, &exitErr) {
+				code = exitErr.ExitCode()
+			}
+		}
+		return pipedResult{stdout: stdout, stderr: stderr, exitCode: code}, waitErr
+
+	case <-timer.C:
+		var killErr error
+		if cmd.Process != nil && killFn != nil {
+			killErr = killFn(cmd.Process)
+		} else {
+			killErr = errors.New("no process")
+		}
+		if killErr == nil || errors.Is(killErr, os.ErrProcessDone) {
+			if waitErr := <-waitCh; waitErr != nil {
+				_ = waitErr
+			}
+			<-inDone
+			<-outCh
+			<-errCh
+			release()
+		} else {
+			// Setuid-root pkexec cannot be signaled by an unprivileged caller (EPERM).
+			// Detach a background reaper so the caller gets an immediate timeout error
+			// while holding any install guard until the lingering prompt exits.
+			go func() {
+				defer release()
+				if waitErr := <-waitCh; waitErr != nil {
+					_ = waitErr
+				}
+				<-inDone
+				<-outCh
+				<-errCh
+			}()
+		}
+		return pipedResult{}, errPipedTimedOut
+	}
+}
+
+func readBoundedAndDrain(r *os.File, maxOut int) []byte {
+	defer closePipeQuiet(r)
+	if maxOut < 0 {
+		maxOut = 0
+	}
+	data, rErr := io.ReadAll(io.LimitReader(r, int64(maxOut)))
+	if rErr != nil {
+		_ = rErr
+	}
+	if _, cErr := io.Copy(io.Discard, r); cErr != nil {
+		_ = cErr
+	}
+	return data
+}
 
 var (
 	pkexecAllowlist = []string{
@@ -193,7 +384,12 @@ func InstallHelperViaPkexec() error {
 	if err != nil {
 		return err
 	}
-	defer guard.Release()
+	guardTransferred := false
+	defer func() {
+		if !guardTransferred {
+			guard.Release()
+		}
+	}()
 
 	if IsHelperInstalled() {
 		return nil
@@ -211,20 +407,17 @@ func InstallHelperViaPkexec() error {
 	}
 
 	expectedPolicySHA := EmbeddedPolicySHA256Hex()
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, pkexec, "/bin/sh", "-c", installHelperSh, "_", string(src.Kind), src.HelperBin, src.ExpectedSHA256, expectedPolicySHA) // #nosec G204 -- allowlisted pkexec & hardcoded recipe
-	cmd.Stdin = bytes.NewReader([]byte(EmbeddedPolkitPolicy))
-	var stderr bytes.Buffer
-	cmd.Stderr = &limitedWriter{buf: &stderr, max: 64 * 1024}
-
-	if runErr := cmd.Run(); runErr != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	cmd := exec.CommandContext(context.Background(), pkexec, "/bin/sh", "-c", installHelperSh, "_", string(src.Kind), src.HelperBin, src.ExpectedSHA256, expectedPolicySHA) // #nosec G204 -- allowlisted pkexec & hardcoded recipe
+	guardTransferred = true
+	res, runErr := runPipedWithReaper(cmd, []byte(EmbeddedPolkitPolicy), 64*1024, 120*time.Second, guard.Release)
+	if runErr != nil {
+		if errors.Is(runErr, errPipedSpawn) {
+			return ErrNotAllowed(fmt.Sprintf("Couldn't start Polkit prompt: %v", runErr))
+		}
+		if errors.Is(runErr, errPipedTimedOut) {
 			return ErrNotAllowed("Fingerprint setup timed out.")
 		}
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) && (exitErr.ExitCode() == 126 || exitErr.ExitCode() == 127) {
+		if res.exitCode == 126 || res.exitCode == 127 {
 			return ErrNotAllowed("Fingerprint setup was cancelled.")
 		}
 		return ErrNotAllowed("Couldn't enable Fingerprint unlock.")
@@ -306,47 +499,21 @@ func invokePkexec(req HelperRequest) (HelperResponse, error) {
 		return HelperResponse{}, ErrNotAllowed("pkexec is not available on this system.")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, pkexec, HelperBinPath) // #nosec G204 -- allowlisted pkexec & fixed root helper path
-	cmd.Stdin = bytes.NewReader(payload)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return HelperResponse{}, ErrNotAllowed(fmt.Sprintf("Couldn't pipe pkexec stdout: %v", err))
-	}
-	if startErr := cmd.Start(); startErr != nil {
-		return HelperResponse{}, ErrNotAllowed(fmt.Sprintf("Couldn't start pkexec: %v", startErr))
-	}
-	outBytes, readErr := io.ReadAll(io.LimitReader(stdout, 128*1024))
-	waitErr := cmd.Wait()
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return HelperResponse{}, ErrNotAllowed("Passkey verification timed out.")
-	}
-	if waitErr != nil || readErr != nil {
+	cmd := exec.CommandContext(context.Background(), pkexec, HelperBinPath) // #nosec G204 -- allowlisted pkexec & fixed root helper path
+	res, runErr := runPipedWithReaper(cmd, payload, 128*1024, 60*time.Second, nil)
+	if runErr != nil {
+		if errors.Is(runErr, errPipedSpawn) {
+			return HelperResponse{}, ErrNotAllowed(fmt.Sprintf("Couldn't start pkexec: %v", runErr))
+		}
+		if errors.Is(runErr, errPipedTimedOut) {
+			return HelperResponse{}, ErrNotAllowed("Passkey verification timed out.")
+		}
 		return HelperResponse{}, ErrNotAllowed("Passkey verification was cancelled or denied.")
 	}
 
 	var resp HelperResponse
-	if uerr := json.Unmarshal(outBytes, &resp); uerr != nil {
+	if uerr := json.Unmarshal(res.stdout, &resp); uerr != nil {
 		return HelperResponse{}, ErrStore(fmt.Sprintf("invalid helper response: %v", uerr))
 	}
 	return resp, nil
-}
-
-type limitedWriter struct {
-	buf *bytes.Buffer
-	max int
-}
-
-func (w *limitedWriter) Write(p []byte) (int, error) {
-	rem := w.max - w.buf.Len()
-	if rem > 0 {
-		if len(p) <= rem {
-			_, _ = w.buf.Write(p)
-		} else {
-			_, _ = w.buf.Write(p[:rem])
-		}
-	}
-	return len(p), nil
 }

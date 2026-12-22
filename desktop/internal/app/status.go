@@ -527,18 +527,48 @@ func QueryHerdrOverlayContext(ctx context.Context, mxtpBin string) *HerdrOverlay
 	return &st
 }
 
-// parseSimpleTOMLTopLevel parses top-level key = value pairs (strings and booleans)
-// strictly rejecting malformed section headers or unterminated quotes.
+// parseSimpleTOMLTopLevel parses top-level key = value pairs (strings, booleans,
+// and single-line or multi-line arrays) while accepting trailing `#` comments on
+// section headers and strictly rejecting malformed headers, unterminated arrays,
+// or unterminated quotes.
 func parseSimpleTOMLTopLevel(text string) (map[string]string, error) {
 	out := make(map[string]string)
 	inSection := false
+	inArray := false
+	arrayKey := ""
+	arrayDepth := 0
+	var arrayBuf strings.Builder
+
 	for rawLine := range strings.SplitSeq(text, "\n") {
 		line := strings.TrimSpace(rawLine)
+		if inArray {
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			closed, rest, nextDepth, err := scanTOMLArraySegment(line, arrayDepth)
+			if err != nil {
+				return nil, err
+			}
+			arrayDepth = nextDepth
+			if arrayBuf.Len() > 0 {
+				arrayBuf.WriteByte(' ')
+			}
+			arrayBuf.WriteString(rest)
+			if closed {
+				out[arrayKey] = strings.TrimSpace(arrayBuf.String())
+				inArray = false
+				arrayKey = ""
+				arrayDepth = 0
+				arrayBuf.Reset()
+			}
+			continue
+		}
+
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		if strings.HasPrefix(line, "[") {
-			if !strings.HasSuffix(line, "]") {
+			if !isValidTOMLSectionHeader(line) {
 				return nil, errors.New("malformed TOML section header")
 			}
 			inSection = true
@@ -568,7 +598,25 @@ func parseSimpleTOMLTopLevel(text string) (map[string]string, error) {
 			if end == -1 {
 				return nil, errors.New("unterminated TOML literal string")
 			}
+			rest := strings.TrimSpace(v[2+end:])
+			if rest != "" && !strings.HasPrefix(rest, "#") {
+				return nil, errors.New("trailing characters after TOML literal string")
+			}
 			out[k] = v[1 : 1+end]
+		case strings.HasPrefix(v, "["):
+			closed, cleaned, nextDepth, err := scanTOMLArraySegment(v, 0)
+			if err != nil {
+				return nil, err
+			}
+			if closed {
+				out[k] = strings.TrimSpace(cleaned)
+			} else {
+				inArray = true
+				arrayKey = k
+				arrayDepth = nextDepth
+				arrayBuf.Reset()
+				arrayBuf.WriteString(cleaned)
+			}
 		default:
 			if idx := strings.IndexByte(v, '#'); idx != -1 {
 				v = strings.TrimSpace(v[:idx])
@@ -576,7 +624,176 @@ func parseSimpleTOMLTopLevel(text string) (map[string]string, error) {
 			out[k] = v
 		}
 	}
+	if inArray {
+		return nil, errors.New("unterminated TOML array")
+	}
 	return out, nil
+}
+
+func isValidTOMLSectionHeader(line string) bool {
+	isArrayTable := strings.HasPrefix(line, "[[")
+	pos := 1
+	if isArrayTable {
+		pos = 2
+	}
+	n := len(line)
+	skipWS := func() {
+		for pos < n && (line[pos] == ' ' || line[pos] == '\t') {
+			pos++
+		}
+	}
+
+	skipWS()
+	segments := 0
+	for {
+		if pos >= n {
+			return false
+		}
+		switch line[pos] {
+		case '"':
+			pos++
+			escaped := false
+			closed := false
+			for pos < n {
+				c := line[pos]
+				pos++
+				if escaped {
+					escaped = false
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					continue
+				}
+				if c == '"' {
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return false
+			}
+		case '\'':
+			pos++
+			closed := false
+			for pos < n {
+				c := line[pos]
+				pos++
+				if c == '\'' {
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return false
+			}
+		default:
+			start := pos
+			for pos < n && isTOMLBareKeyByte(line[pos]) {
+				pos++
+			}
+			if pos == start {
+				return false
+			}
+		}
+		segments++
+		skipWS()
+		if pos < n && line[pos] == '.' {
+			pos++
+			skipWS()
+			continue
+		}
+		break
+	}
+	if segments == 0 {
+		return false
+	}
+	if isArrayTable {
+		if pos+1 >= n || line[pos] != ']' || line[pos+1] != ']' {
+			return false
+		}
+		pos += 2
+	} else {
+		if pos >= n || line[pos] != ']' {
+			return false
+		}
+		pos++
+	}
+	rest := strings.TrimSpace(line[pos:])
+	return rest == "" || strings.HasPrefix(rest, "#")
+}
+
+func isTOMLBareKeyByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_' || b == '-'
+}
+
+func scanTOMLArraySegment(line string, depth int) (closed bool, cleaned string, nextDepth int, err error) {
+	inDouble := false
+	inSingle := false
+	escaped := false
+	var b strings.Builder
+	b.Grow(len(line))
+
+	for i := range len(line) {
+		c := line[i]
+		if escaped {
+			b.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if inDouble {
+			b.WriteByte(c)
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			b.WriteByte(c)
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+			b.WriteByte(c)
+		case '\'':
+			inSingle = true
+			b.WriteByte(c)
+		case '#':
+			return false, strings.TrimSpace(b.String()), depth, nil
+		case '[':
+			depth++
+			b.WriteByte(c)
+		case ']':
+			depth--
+			if depth < 0 {
+				return false, "", 0, errors.New("unexpected closing bracket in TOML array")
+			}
+			b.WriteByte(c)
+			if depth == 0 {
+				rest := strings.TrimSpace(line[i+1:])
+				if rest != "" && !strings.HasPrefix(rest, "#") {
+					return false, "", 0, errors.New("trailing characters after TOML array")
+				}
+				return true, strings.TrimSpace(b.String()), 0, nil
+			}
+		default:
+			b.WriteByte(c)
+		}
+	}
+	if inDouble || inSingle {
+		return false, "", 0, errors.New("unterminated TOML string in array")
+	}
+	return false, strings.TrimSpace(b.String()), depth, nil
 }
 
 func parseTOMLBasicString(v string) (string, error) {

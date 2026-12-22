@@ -11,6 +11,7 @@
   var status = null;
   var onboardingForced = false;
   var cookiesFocused = window.location.hash === "#browser-signins";
+  var appUpdatesFocused = window.location.hash === "#app-updates";
   var pairBusy = false;
   var parsed = null;
   var hubInfo = null;
@@ -1199,6 +1200,10 @@
 
     refreshAppUpdates();
     refresh().then(function () {
+      if (appUpdatesFocused) {
+        appUpdatesFocused = false;
+        focusAppUpdates();
+      }
       return invoke("take_pending_pair").then(function (pending) {
         if (pending) applyPrefillPair(pending);
       }, function () { /* ignore */ });

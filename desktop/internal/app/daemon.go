@@ -950,6 +950,17 @@ func (d *Daemon) RunSync() RunOutput {
 	return out
 }
 
+func mainWindowURL(indexURL, section string) string {
+	switch section {
+	case "browser-signins":
+		return indexURL + "#browser-signins"
+	case "app-updates":
+		return indexURL + "#app-updates"
+	default:
+		return indexURL
+	}
+}
+
 // ShowMain reveals the embedded local onboarding / offline fallback UI.
 func (d *Daemon) ShowMain(section string) {
 	uiSrv, err := d.ensureMainUIServer()
@@ -958,10 +969,7 @@ func (d *Daemon) ShowMain(section string) {
 		return
 	}
 	mainOrigin := uiSrv.Origin()
-	initialURL := uiSrv.URL("/index.html")
-	if section == "browser-signins" {
-		initialURL += "#browser-signins"
-	}
+	initialURL := mainWindowURL(uiSrv.URL("/index.html"), section)
 
 	d.childMu.Lock()
 	alreadyMain := d.activeCmd != nil && d.activeIPC != nil && d.activeMode == policy.ModeMain
@@ -1948,11 +1956,7 @@ func (d *Daemon) handleSetupLocalHub(params json.RawMessage) (HubInitResult, err
 	d.emitStep("hub-setup-step", "init", "done")
 
 	d.emitStep("hub-setup-step", "start", "running")
-	listenPort := DefaultHubPort
-	if info, ok := LocalHubInfoAt(d.cfg.Home); ok {
-		listenPort = info.ListenPort
-	}
-	notes, startErr := StartLocalHubService(d.cfg.Home, mxtp, listenPort)
+	notes, startErr := StartLocalHub(d.cfg.Home, mxtp, plan)
 	if startErr != nil {
 		d.emitStep("hub-setup-step", "start", "failed")
 		return HubInitResult{}, startErr
