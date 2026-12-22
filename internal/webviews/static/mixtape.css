@@ -1832,7 +1832,7 @@ form.row.static { margin: 0; }
 a.button-ink, a.button-plain { text-decoration: none; }
 .drawer-foot .confirm-remove[open] { flex-basis: 100%; }
 @media (max-width: 720px) {
-  .row > summary .kind { order: 3; }
+  .row > summary .kind { order: 4; }
   /* An agent's mark leads the name: leave room for it, so the chevron stays on the first line. */
   #outside-mixtape .row > summary .row-main { flex-basis: calc(100% - 64px); }
   .mcp-grid thead th, .mcp-grid td { width: 34px; }
