@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
@@ -535,11 +536,38 @@ func (ps *Proposals) MarkDecided(id string, state catalog.ProposalState, note st
 	return ps.saveLocked(next, now)
 }
 
-// ApproveProposal commits a waiting proposal to git and marks it Imported.
+// HookApproveMode controls whether an approved hook proposal is committed
+// enabled or paused (`enabled = false`).
+type HookApproveMode int
+
+const (
+	// ApproveModeEnable commits the hook enabled (default).
+	ApproveModeEnable HookApproveMode = iota
+	// ApproveModePaused commits the hook with `enabled = false` until the owner enables it.
+	ApproveModePaused
+)
+
+// ApproveProposal commits a waiting proposal to git and marks it Approved.
+// For hook proposals it defaults to ApproveModeEnable.
 //
 // SECURITY INVARIANT: Agents (`actor.IsAgent()`) are STRICTLY FORBIDDEN from
 // approving ANY proposal (self-approval lock, Decision 0109).
 func ApproveProposal(s *State, actor Actor, id string) (store.ChangeOutcome, []string, error) {
+	return ApproveProposalWithMode(s, actor, id, ApproveModeEnable)
+}
+
+// ApproveProposalWithMode commits a waiting proposal to git and marks it Approved,
+// honoring mode (ApproveModeEnable vs ApproveModePaused) for hook proposals.
+//
+// SECURITY INVARIANT: Agents (`actor.IsAgent()`) are STRICTLY FORBIDDEN from
+// approving ANY proposal (self-approval lock, Decision 0109).
+func ApproveProposalWithMode(s *State, actor Actor, id string, mode HookApproveMode) (store.ChangeOutcome, []string, error) {
+	if mode != ApproveModeEnable && mode != ApproveModePaused {
+		return store.ChangeOutcome{}, nil, &ChangeError{
+			Kind:    ChangeErrRefused,
+			Message: "Choose Approve & Enable or Approve Paused.",
+		}
+	}
 	if actor.IsAgent() {
 		return store.ChangeOutcome{}, nil, &ChangeError{
 			Kind:    ChangeErrForbidden,
@@ -561,7 +589,7 @@ func ApproveProposal(s *State, actor Actor, id string) (store.ChangeOutcome, []s
 		return store.ChangeOutcome{}, nil, &ChangeError{Kind: ChangeErrRefused, Message: err.Error()}
 	}
 	targetRepo := KnowledgeEditTarget()
-	if sp.EditTarget != nil && sp.EditTarget.Repo != "" {
+	if sp.Proposal.Kind != catalog.ProposalHook && sp.EditTarget != nil && sp.EditTarget.Repo != "" {
 		targetRepo = *sp.EditTarget
 	}
 	var (
@@ -597,64 +625,156 @@ func ApproveProposal(s *State, actor Actor, id string) (store.ChangeOutcome, []s
 	}
 	var writes []plannedWrite
 	var writtenPaths []string
-	for _, f := range files {
-		repoRel := f.Path
-		switch sp.Proposal.Kind {
-		case catalog.ProposalEdit:
-			resolved, rerr := ResolveEditRepoPath(targetRepo, f.Path)
-			if rerr != nil {
-				return store.ChangeOutcome{}, nil, &ChangeError{Kind: ChangeErrRefused, Message: rerr.Error()}
+
+	if sp.Proposal.Kind == catalog.ProposalHook {
+		slug, slugErr := kernel.NewSlug(sp.Proposal.Name)
+		if slugErr != nil {
+			return store.ChangeOutcome{}, nil, &ChangeError{Kind: ChangeErrRefused, Message: "That hook name isn't valid."}
+		}
+		if sp.HookBase != nil && *sp.HookBase != "" {
+			cur, rErr := store.ReadHook(root, slug)
+			if rErr != nil || cur.Base != *sp.HookBase {
+				return store.ChangeOutcome{}, nil, &ChangeError{
+					Kind:    ChangeErrRefused,
+					Message: fmt.Sprintf("hooks/%s changed since this proposal was staged; review and re-stage.", slug),
+				}
 			}
-			repoRel = resolved
-			if sp.EditBase != nil {
-				if expected, hasKey := sp.EditBase[f.Path]; hasKey {
-					cur, curExists, herr := FileSHA256Hash(root, repoRel)
-					if herr != nil {
-						return store.ChangeOutcome{}, nil, &ChangeError{Kind: ChangeErrRefused, Message: herr.Error()}
-					}
-					expectedStr := ""
-					if expected != nil {
-						expectedStr = *expected
-					}
-					curStr := ""
-					if curExists {
-						curStr = cur
-					}
-					if expectedStr != curStr {
-						return store.ChangeOutcome{}, nil, &ChangeError{
-							Kind:    ChangeErrRefused,
-							Message: fmt.Sprintf("%s changed since this proposal was staged; review and re-stage.", repoRel),
+		}
+		var (
+			manifestRaw []byte
+			hasManifest bool
+		)
+		fileByPath := make(map[string]DecodedProposalFile, len(files))
+		for _, f := range files {
+			if pErr := catalog.CheckProposalPath(f.Path); pErr != nil {
+				return store.ChangeOutcome{}, nil, &ChangeError{Kind: ChangeErrRefused, Message: pErr.Error()}
+			}
+			fileByPath[f.Path] = f
+			if f.Path == store.HookManifestName {
+				manifestRaw = f.Data
+				hasManifest = true
+			}
+		}
+		if !hasManifest {
+			return store.ChangeOutcome{}, nil, &ChangeError{Kind: ChangeErrRefused, Message: "The hook proposal has no hook.toml."}
+		}
+		if !utf8.Valid(manifestRaw) {
+			return store.ChangeOutcome{}, nil, &ChangeError{Kind: ChangeErrRefused, Message: "hook.toml isn't valid UTF-8."}
+		}
+		manifest, mErr := store.ParseHookManifest(string(manifestRaw))
+		if mErr != nil {
+			return store.ChangeOutcome{}, nil, &ChangeError{Kind: ChangeErrRefused, Message: fmt.Sprintf("hook.toml isn't valid: %v", mErr)}
+		}
+		if rErr := store.CheckHookRun(manifest.Run); rErr != nil {
+			return store.ChangeOutcome{}, nil, &ChangeError{Kind: ChangeErrRefused, Message: rErr.Error()}
+		}
+		scriptFile, hasScript := fileByPath[manifest.Run]
+		if !hasScript {
+			return store.ChangeOutcome{}, nil, &ChangeError{
+				Kind:    ChangeErrRefused,
+				Message: fmt.Sprintf("The hook proposal is missing its script %s.", manifest.Run),
+			}
+		}
+		if !utf8.Valid(scriptFile.Data) {
+			return store.ChangeOutcome{}, nil, &ChangeError{
+				Kind:    ChangeErrRefused,
+				Message: fmt.Sprintf("%s isn't valid UTF-8.", manifest.Run),
+			}
+		}
+		if sErr := store.CheckHookScript(string(scriptFile.Data)); sErr != nil {
+			return store.ChangeOutcome{}, nil, &ChangeError{Kind: ChangeErrRefused, Message: sErr.Error()}
+		}
+		fields := store.HookFieldsOf(manifest)
+		fields.Enabled = mode == ApproveModeEnable
+		if strings.TrimSpace(fields.Description) == "" {
+			fields.Description = fmt.Sprintf("Hook %s", slug)
+		}
+		renderedManifest, rErr := store.HookManifestText(fields)
+		if rErr != nil {
+			return store.ChangeOutcome{}, nil, &ChangeError{Kind: ChangeErrRefused, Message: rErr.Error()}
+		}
+		for _, f := range files {
+			repoRel := filepath.ToSlash(filepath.Join(store.HooksDir, string(slug), f.Path))
+			data := f.Data
+			execBit := f.Executable
+			switch f.Path {
+			case store.HookManifestName:
+				data = []byte(renderedManifest)
+				execBit = false
+			case manifest.Run:
+				execBit = true
+			}
+			writes = append(writes, plannedWrite{
+				repoRel:    repoRel,
+				data:       data,
+				executable: execBit,
+			})
+			writtenPaths = append(writtenPaths, repoRel)
+		}
+	} else {
+		for _, f := range files {
+			repoRel := f.Path
+			switch sp.Proposal.Kind {
+			case catalog.ProposalEdit:
+				resolved, rerr := ResolveEditRepoPath(targetRepo, f.Path)
+				if rerr != nil {
+					return store.ChangeOutcome{}, nil, &ChangeError{Kind: ChangeErrRefused, Message: rerr.Error()}
+				}
+				repoRel = resolved
+				if sp.EditBase != nil {
+					if expected, hasKey := sp.EditBase[f.Path]; hasKey {
+						cur, curExists, herr := FileSHA256Hash(root, repoRel)
+						if herr != nil {
+							return store.ChangeOutcome{}, nil, &ChangeError{Kind: ChangeErrRefused, Message: herr.Error()}
+						}
+						expectedStr := ""
+						if expected != nil {
+							expectedStr = *expected
+						}
+						curStr := ""
+						if curExists {
+							curStr = cur
+						}
+						if expectedStr != curStr {
+							return store.ChangeOutcome{}, nil, &ChangeError{
+								Kind:    ChangeErrRefused,
+								Message: fmt.Sprintf("%s changed since this proposal was staged; review and re-stage.", repoRel),
+							}
 						}
 					}
 				}
-			}
-		case catalog.ProposalSkill:
-			repoRel = filepath.ToSlash(filepath.Join("skills", sp.Proposal.Name, f.Path))
-		case catalog.ProposalHook:
-			repoRel = filepath.ToSlash(filepath.Join("hooks", sp.Proposal.Name, f.Path))
-		case catalog.ProposalSubagent:
-			repoRel = filepath.ToSlash(filepath.Join("agents", sp.Proposal.Name+".md"))
-		case catalog.ProposalNote:
-			if sp.Proposal.Project != nil && *sp.Proposal.Project != "" {
-				repoRel = filepath.ToSlash(filepath.Join("memory", "projects", string(*sp.Proposal.Project), f.Path))
-			} else if strings.HasPrefix(f.Path, "memory/") {
+			case catalog.ProposalSkill:
+				repoRel = filepath.ToSlash(filepath.Join("skills", sp.Proposal.Name, f.Path))
+			case catalog.ProposalSubagent:
+				repoRel = filepath.ToSlash(filepath.Join("agents", sp.Proposal.Name+".md"))
+			case catalog.ProposalNote:
+				if sp.Proposal.Project != nil && *sp.Proposal.Project != "" {
+					repoRel = filepath.ToSlash(filepath.Join("memory", "projects", string(*sp.Proposal.Project), f.Path))
+				} else if strings.HasPrefix(f.Path, "memory/") {
+					repoRel = f.Path
+				} else {
+					repoRel = filepath.ToSlash(filepath.Join("memory", f.Path))
+				}
+			case catalog.ProposalInstruction:
 				repoRel = f.Path
-			} else {
-				repoRel = filepath.ToSlash(filepath.Join("memory", f.Path))
+			case catalog.ProposalHook:
+				return store.ChangeOutcome{}, nil, &ChangeError{Kind: ChangeErrRefused, Message: "Unexpected hook proposal path."}
 			}
-		case catalog.ProposalInstruction:
-			repoRel = f.Path
+			writes = append(writes, plannedWrite{
+				repoRel:    repoRel,
+				data:       f.Data,
+				executable: f.Executable,
+			})
+			writtenPaths = append(writtenPaths, repoRel)
 		}
-		writes = append(writes, plannedWrite{
-			repoRel:    repoRel,
-			data:       f.Data,
-			executable: f.Executable,
-		})
-		writtenPaths = append(writtenPaths, repoRel)
 	}
 
 	commitMsg := fmt.Sprintf("Approve proposal %s (%s)", sp.Proposal.Name, sp.Proposal.Kind)
-	if sp.Proposal.Kind == catalog.ProposalNote && !sp.AgentProposed {
+	decisionNote := "Approved"
+	if sp.Proposal.Kind == catalog.ProposalHook && mode == ApproveModePaused {
+		commitMsg = fmt.Sprintf("Approve proposal %s (%s, paused)", sp.Proposal.Name, sp.Proposal.Kind)
+		decisionNote = "Approved paused"
+	} else if sp.Proposal.Kind == catalog.ProposalNote && !sp.AgentProposed {
 		fileName := sp.Proposal.Name + ".md"
 		if len(files) > 0 && files[0].Path != "" {
 			fileName = filepath.Base(files[0].Path)
@@ -682,7 +802,7 @@ func ApproveProposal(s *State, actor Actor, id string) (store.ChangeOutcome, []s
 	if err != nil {
 		return store.ChangeOutcome{}, nil, err
 	}
-	if merr := s.Writer.Proposals.MarkDecided(id, catalog.ProposalApproved, "Approved", nowUnix()); merr != nil {
+	if merr := s.Writer.Proposals.MarkDecided(id, catalog.ProposalApproved, decisionNote, nowUnix()); merr != nil {
 		return outcome, writtenPaths, &ChangeError{Kind: ChangeErrRefused, Message: merr.Error()}
 	}
 	s.UIEvents.Bump()

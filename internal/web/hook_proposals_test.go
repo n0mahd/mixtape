@@ -1,0 +1,221 @@
+package web_test
+
+import (
+	"encoding/base64"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/git"
+	"github.com/n0mahd/mixtape/internal/hubapi"
+	"github.com/n0mahd/mixtape/internal/store"
+)
+
+var emptyListItemRE = regexp.MustCompile(`<li[^>]*>\s*</li>`)
+
+func TestPendingHookProposalsRenderAndModeApproval(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	// Seed an existing live hook in Knowledge so we can test Edit + diff rendering.
+	liveDir := filepath.Join(env.state.Sources.Knowledge, "hooks", "existing-guard")
+	if err := os.MkdirAll(liveDir, 0o750); err != nil {
+		t.Fatalf("mkdir live hook: %v", err)
+	}
+	liveManifest := "description = \"Old guard description\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash\"\nrun = \"run.sh\"\ntimeout = 10\nharnesses = [\"claude-code\"]\n"
+	liveScript := "#!/bin/sh\necho old-guard\n"
+	if err := os.WriteFile(filepath.Join(liveDir, "hook.toml"), []byte(liveManifest), 0o600); err != nil {
+		t.Fatalf("write live hook.toml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(liveDir, "run.sh"), []byte(liveScript), 0o600); err != nil {
+		t.Fatalf("write live run.sh: %v", err)
+	}
+	repo, err := git.Open(env.state.Sources.Knowledge)
+	if err != nil {
+		t.Fatalf("git.Open: %v", err)
+	}
+	if _, cmErr := repo.CommitPaths([]string{"hooks/existing-guard/hook.toml", "hooks/existing-guard/run.sh"}, "Add existing-guard hook", ""); cmErr != nil {
+		t.Fatalf("commit live hook: %v", cmErr)
+	}
+	if cErr := repo.Close(); cErr != nil {
+		t.Fatalf("close repo: %v", cErr)
+	}
+
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+
+	// 1. New hook proposal (staged by agent with enabled = false to test Approve & Enable).
+	newProp, _, err := env.state.Writer.Proposals.SubmitAgent("laptop", catalog.NewProposal{
+		Key:   "11111111111111111111111111111111",
+		Kind:  catalog.ProposalHook,
+		Name:  "fresh-guard",
+		Found: "Proposed via MCP propose_hook",
+		Files: []catalog.ProposalFile{
+			{
+				Path:    "hook.toml",
+				Content: b64("description = \"Block risky shell deploys\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash\"\nrun = \"run.sh\"\ntimeout = 15\nenabled = false\n"),
+			},
+			{
+				Path:       "run.sh",
+				Content:    b64("#!/bin/sh\nset -e\necho fresh-check\n"),
+				Executable: true,
+			},
+		},
+	}, hubapi.AgentStageMeta{}, 1_700_000_300)
+	if err != nil {
+		t.Fatalf("SubmitAgent fresh-guard: %v", err)
+	}
+
+	// 2. Edit hook proposal targeting existing live hook (with changes to both hook.toml and run.sh).
+	editProp, _, err := env.state.Writer.Proposals.SubmitAgent("oauth:claude-web", catalog.NewProposal{
+		Key:   "22222222222222222222222222222222",
+		Kind:  catalog.ProposalHook,
+		Name:  "existing-guard",
+		Found: "Proposed via MCP propose_hook",
+		Files: []catalog.ProposalFile{
+			{
+				Path:    "hook.toml",
+				Content: b64("description = \"Updated guard description\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash|Write\"\nrun = \"run.sh\"\ntimeout = 20\nharnesses = [\"claude-code\", \"codex\"]\nmachines = [\"laptop\"]\n"),
+			},
+			{
+				Path:       "run.sh",
+				Content:    b64("#!/bin/sh\necho new-guard\n"),
+				Executable: true,
+			},
+		},
+	}, hubapi.AgentStageMeta{}, 1_700_000_301)
+	if err != nil {
+		t.Fatalf("SubmitAgent existing-guard: %v", err)
+	}
+
+	// 3. Malformed hook.toml proposal (must render as blocked fallback, never empty <li>).
+	brokenProp, _, err := env.state.Writer.Proposals.SubmitAgent("laptop", catalog.NewProposal{
+		Key:   "33333333333333333333333333333333",
+		Kind:  catalog.ProposalHook,
+		Name:  "broken-guard",
+		Found: "Proposed via MCP propose_hook",
+		Files: []catalog.ProposalFile{
+			{
+				Path:    "hook.toml",
+				Content: b64("not valid toml = = =\n"),
+			},
+			{
+				Path:       "run.sh",
+				Content:    b64("#!/bin/sh\necho broken\n"),
+				Executable: true,
+			},
+		},
+	}, hubapi.AgentStageMeta{}, 1_700_000_302)
+	if err != nil {
+		t.Fatalf("SubmitAgent broken-guard: %v", err)
+	}
+
+	// Verify both /hooks and /proposals render every hook proposal with full details and zero empty <li>.
+	for _, route := range []string{"/hooks", "/proposals"} {
+		resp, body := env.do(http.MethodGet, route, nil, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: status=%d", route, resp.StatusCode)
+		}
+		if emptyListItemRE.MatchString(body) {
+			t.Fatalf("GET %s rendered an empty <li> element", route)
+		}
+		for _, want := range []string{
+			`<details class="row proposal hook-proposal" data-proposal="fresh-guard" data-proposal-id="` + newProp.ID + `"`,
+			`<details class="row proposal hook-proposal" data-proposal="existing-guard" data-proposal-id="` + editProp.ID + `"`,
+			`<details class="row proposal hook-proposal" data-proposal="broken-guard" data-proposal-id="` + brokenProp.ID + `"`,
+			"Block risky shell deploys",
+			"New hook",
+			"Edit existing hook",
+			"Changes against live hook",
+			"Agent on laptop",
+			"Agent via claude-web",
+			"every agent with this event",
+			"All machines",
+			"Claude and Codex",
+			"pre-tool-use",
+			"run.sh · 15s",
+			"run.sh · 20s",
+			`<span class="d-del del">-echo old-guard</span>`,
+			`<span class="d-add add">&#43;echo new-guard</span>`,
+			"hook.toml isn&#39;t valid",
+			`name="mode" value="enable"`,
+			`name="mode" value="paused"`,
+			"Approve &amp; Enable",
+			"Approve Paused",
+			`aria-label="Reject hook broken-guard"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("GET %s missing expected content %q", route, want)
+			}
+		}
+		// Malformed proposal must NOT show Approve buttons (only Reject).
+		if strings.Contains(body, `aria-label="Approve and enable hook broken-guard"`) {
+			t.Errorf("GET %s should not render Approve button for blocked proposal broken-guard", route)
+		}
+	}
+
+	// Invalid mode must return 400 Bad Request and leave proposal untouched.
+	r, body := env.postForm("/proposals/"+newProp.ID+"/approve", url.Values{"mode": {"bogus"}})
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST approve with invalid mode: expected 400, got %d body=%s", r.StatusCode, body)
+	}
+	if _, stErr := os.Stat(filepath.Join(env.state.Sources.Knowledge, "hooks", "fresh-guard", "hook.toml")); !os.IsNotExist(stErr) {
+		t.Fatalf("invalid mode unexpectedly created fresh-guard")
+	}
+
+	// Missing passkey grant must still return 403 for both mode=paused and mode=enable.
+	for _, m := range []string{"paused", "enable"} {
+		r, body = env.postForm("/proposals/"+newProp.ID+"/approve", url.Values{"mode": {m}})
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("POST approve mode=%s without grant: expected 403, got %d body=%s", m, r.StatusCode, body)
+		}
+	}
+
+	// Approve editProp with mode=paused + valid passkey grant -> writes enabled = false.
+	pausedGrant := env.issueConfirmGrant("approve_proposal:" + editProp.ID)
+	r, body = env.postForm("/proposals/"+editProp.ID+"/approve", url.Values{
+		"grant": {pausedGrant},
+		"mode":  {"paused"},
+		"back":  {"/hooks"},
+	})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("POST approve editProp mode=paused: expected 200, got %d body=%s", r.StatusCode, body)
+	}
+	pausedRaw, err := os.ReadFile(filepath.Join(env.state.Sources.Knowledge, "hooks", "existing-guard", "hook.toml"))
+	if err != nil {
+		t.Fatalf("read existing-guard/hook.toml: %v", err)
+	}
+	if !strings.Contains(string(pausedRaw), "enabled = false") {
+		t.Fatalf("expected enabled = false after mode=paused approval, got:\n%s", pausedRaw)
+	}
+	parsedEdit, err := store.ParseHookManifest(string(pausedRaw))
+	if err != nil || parsedEdit.Enabled {
+		t.Fatalf("expected existing-guard to parse as disabled, err=%v enabled=%v", err, parsedEdit.Enabled)
+	}
+
+	// Approve newProp (staged with enabled = false) with mode=enable + valid passkey grant -> writes enabled hook.
+	enableGrant := env.issueConfirmGrant("approve_proposal:" + newProp.ID)
+	r, body = env.postForm("/proposals/"+newProp.ID+"/approve", url.Values{
+		"grant": {enableGrant},
+		"mode":  {"enable"},
+		"back":  {"/hooks"},
+	})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("POST approve newProp mode=enable: expected 200, got %d body=%s", r.StatusCode, body)
+	}
+	enabledRaw, err := os.ReadFile(filepath.Join(env.state.Sources.Knowledge, "hooks", "fresh-guard", "hook.toml"))
+	if err != nil {
+		t.Fatalf("read fresh-guard/hook.toml: %v", err)
+	}
+	if strings.Contains(string(enabledRaw), "enabled = false") {
+		t.Fatalf("expected mode=enable approval not to write enabled = false, got:\n%s", enabledRaw)
+	}
+	parsedNew, err := store.ParseHookManifest(string(enabledRaw))
+	if err != nil || !parsedNew.Enabled {
+		t.Fatalf("expected fresh-guard to parse as enabled, err=%v enabled=%v", err, parsedNew.Enabled)
+	}
+}

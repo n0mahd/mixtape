@@ -30,6 +30,36 @@
         <li data-filter-text="{{.Title}} {{.Description}} {{.Machine}} proposal">
           {{if .Hook}}
           {{template "_hook_proposal_row.html" (hookProposalRowData $.Page . .Hook $.PendingHooks.Back)}}
+          {{else}}
+          <details class="row proposal hook-proposal" data-proposal="{{.Title}}" data-proposal-id="{{.ID}}">
+            <summary>
+              <span class="row-main">
+                <span class="row-title-line">
+                  <span class="row-name mono-name">{{.Title}}</span>
+                  <span class="badge badge-warn proposal-scope">Hook</span>
+                </span>
+                {{if .Description}}<span class="row-desc">{{.Description}}</span>{{end}}
+              </span>
+              <span class="row-meta">{{.Machine}}</span>
+              <span class="chev" aria-hidden="true"></span>
+            </summary>
+            <div class="drawer">
+              <p class="problem-line">{{template "problem_icon.html" $}}<span>{{if .Blocked}}{{.Blocked}}{{else}}Hook details could not be parsed.{{end}}</span></p>
+              {{range .Code}}
+              <p class="drawer-note mono">{{breakable .Path}}</p>
+              <pre class="ink-block wrap proposal-code">{{.Text}}</pre>
+              {{end}}
+              {{if $.Page.SignedIn}}
+              <div class="drawer-foot proposal-actions">
+                <form class="inline-form" method="post" action="/proposals/{{.ID}}/decline">
+                  <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+                  <input type="hidden" name="back" value="{{$.PendingHooks.Back}}">
+                  <button class="button-plain button-small danger" type="submit" aria-label="Reject hook {{.Title}}">Reject</button>
+                </form>
+              </div>
+              {{end}}
+            </div>
+          </details>
           {{end}}
         </li>
         {{end}}

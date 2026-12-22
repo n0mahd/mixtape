@@ -15,10 +15,10 @@
     {{if not .R.Risk.IsEmpty}}<ul class="risk-lines">{{range .R.Risk.Items}}<li><span class="risk-place">{{.Place}}</span><span class="risk-label">{{.Label}}</span><span class="risk-why">{{.Reason}}</span></li>{{end}}</ul>{{end}}
     <dl class="facts">
       <dt>Change</dt><dd>{{if .H.IsEdit}}Edit existing hook{{else}}New hook{{end}}</dd>
-      <dt>When</dt><dd>{{.H.Event}} <span class="mono muted">({{.H.EventID}})</span></dd>
+      {{if .H.Event}}<dt>When</dt><dd>{{.H.Event}} <span class="mono muted">({{.H.EventID}})</span></dd>{{end}}
       {{if .H.Matcher}}<dt>Tools</dt><dd class="mono">{{.H.Matcher}}</dd>{{end}}
-      <dt>Runs</dt><dd class="mono">{{.H.Run}} · {{.H.Timeout}}</dd>
-      <dt>Agents</dt><dd>{{.H.Harnesses}}</dd>
+      {{if .H.Run}}<dt>Runs</dt><dd class="mono">{{.H.Run}}{{if .H.Timeout}} · {{.H.Timeout}}{{end}}</dd>{{end}}
+      {{if .H.Harnesses}}<dt>Agents</dt><dd>{{.H.Harnesses}}</dd>{{end}}
       {{if .H.Machines}}<dt>Machines</dt><dd>{{.H.Machines}}</dd>{{end}}
       <dt>From</dt><dd>{{.H.Provenance}}</dd>
       <dt>Goes to</dt><dd class="mono">{{breakable .R.Dest}}</dd>
