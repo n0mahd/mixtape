@@ -109,14 +109,15 @@ type AgentFileRow struct {
 
 // AgentFilePreview holds the sanitized Markdown preview of one backed-up agent file.
 type AgentFilePreview struct {
-	RelPath   string
-	Name      string
-	KindLabel string
-	SizeLabel string
-	BodyHTML  template.HTML
-	Risk      Risk
-	Href      string
-	Path      string
+	RelPath      string
+	Name         string
+	KindLabel    string
+	SizeLabel    string
+	BodyHTML     template.HTML
+	BodyWithheld bool
+	Risk         Risk
+	Href         string
+	Path         string
 }
 
 // AgentDetailView is the view model body for agent_detail.html.

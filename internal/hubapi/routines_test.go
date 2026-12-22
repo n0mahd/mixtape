@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
@@ -820,6 +821,120 @@ func TestAPIRoutinesConcurrentDeleteInvalidOrMismatchedConfigAndSyncRace(t *test
 	for _, gone := range []kernel.Slug{rtInvalid.Slug, rtMismatch.Slug} {
 		if _, statErr := os.Lstat(filepath.Join(th.knowledge, "routines", string(gone))); !os.IsNotExist(statErr) {
 			t.Fatalf("expected deleted routine dir %q removed, got %v", gone, statErr)
+		}
+	}
+}
+
+func TestHandleAdminRoutineDeleteCrossReferencedSourceKeysNoDeadlock(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	pairedA, err := th.state.Writer.Clients.Pair("alpha-box", "dev", "")
+	if err != nil {
+		t.Fatalf("pair alpha-box: %v", err)
+	}
+	pairedB, err := th.state.Writer.Clients.Pair("beta-box", "dev", "")
+	if err != nil {
+		t.Fatalf("pair beta-box: %v", err)
+	}
+
+	// Repeat several rounds with a synchronized start barrier so any AB-BA lock
+	// inversion between source keys t3-alpha-box and t3-beta-box would deadlock.
+	for round := range 5 {
+		rtA := sampleRemoteRoutine("alpha-box", "Alpha Task", "task-a-"+string(rune('0'+round)), "Prompt A.\n", "")
+		rtB := sampleRemoteRoutine("beta-box", "Beta Task", "task-b-"+string(rune('0'+round)), "Prompt B.\n", "")
+
+		snapA := coreroutines.RemoteSnapshot{
+			Source:            coreroutines.SourceT3,
+			Machine:           "alpha-box",
+			FetchedAt:         int64(1700002000 + round*10),
+			CompleteInventory: true,
+			Routines:          []coreroutines.RemoteRoutine{rtA},
+		}
+		reqA := newReq(http.MethodPost, "/api/routines/sync", bytes.NewReader(mustMarshalJSON(t, RoutineSyncRequest{Snapshot: snapA})))
+		reqA.Header.Set("Authorization", "Bearer "+pairedA.Token)
+		if rec := th.do(reqA); rec.Code != http.StatusOK {
+			t.Fatalf("round %d seed alpha sync status=%d body=%s", round, rec.Code, rec.Body.String())
+		}
+
+		snapB := coreroutines.RemoteSnapshot{
+			Source:            coreroutines.SourceT3,
+			Machine:           "beta-box",
+			FetchedAt:         int64(1700002001 + round*10),
+			CompleteInventory: true,
+			Routines:          []coreroutines.RemoteRoutine{rtB},
+		}
+		reqB := newReq(http.MethodPost, "/api/routines/sync", bytes.NewReader(mustMarshalJSON(t, RoutineSyncRequest{Snapshot: snapB})))
+		reqB.Header.Set("Authorization", "Bearer "+pairedB.Token)
+		if rec := th.do(reqB); rec.Code != http.StatusOK {
+			t.Fatalf("round %d seed beta sync status=%d body=%s", round, rec.Code, rec.Body.String())
+		}
+
+		// Cross-reference routine.toml files: rtA (tracked in t3-alpha-box) points at beta-box,
+		// and rtB (tracked in t3-beta-box) points at alpha-box (A -> B and B -> A).
+		cfgA := rtA.Config
+		cfgA.Machine = "beta-box"
+		tomlA, errA := coreroutines.FormatRoutineConfig(cfgA)
+		if errA != nil {
+			t.Fatalf("format cfgA: %v", errA)
+		}
+		cfgB := rtB.Config
+		cfgB.Machine = "alpha-box"
+		tomlB, errB := coreroutines.FormatRoutineConfig(cfgB)
+		if errB != nil {
+			t.Fatalf("format cfgB: %v", errB)
+		}
+		pathA := filepath.Join(th.knowledge, "routines", string(rtA.Slug), "routine.toml")
+		pathB := filepath.Join(th.knowledge, "routines", string(rtB.Slug), "routine.toml")
+		if wErr := os.WriteFile(pathA, []byte(tomlA), 0o600); wErr != nil {
+			t.Fatalf("write cross-ref cfgA: %v", wErr)
+		}
+		if wErr := os.WriteFile(pathB, []byte(tomlB), 0o600); wErr != nil {
+			t.Fatalf("write cross-ref cfgB: %v", wErr)
+		}
+		runGitOutput(t, th.knowledge, "add",
+			filepath.Join("routines", string(rtA.Slug), "routine.toml"),
+			filepath.Join("routines", string(rtB.Slug), "routine.toml"),
+		)
+		runGitOutput(t, th.knowledge, "commit", "-m", "Cross-reference routine source keys")
+
+		start := make(chan struct{})
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, slug := range []kernel.Slug{rtA.Slug, rtB.Slug} {
+			wg.Add(1)
+			go func(target kernel.Slug) {
+				defer wg.Done()
+				<-start
+				req := newReq(http.MethodDelete, "/api/admin/routines/"+string(target), nil)
+				req.Header.Set("Authorization", "Bearer "+th.cliToken)
+				rec := th.do(req)
+				if rec.Code != http.StatusOK {
+					t.Errorf("round %d DELETE %s status=%d body=%s", round, target, rec.Code, rec.Body.String())
+				}
+			}(slug)
+		}
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		close(start)
+
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatalf("round %d deadlocked during concurrent cross-referenced routine deletes", round)
+		}
+
+		for _, key := range []kernel.Slug{"t3-alpha-box", "t3-beta-box"} {
+			st, ok, lErr := th.state.RoutineStates.Load(key)
+			if lErr != nil || !ok {
+				t.Fatalf("round %d load %s: ok=%v err=%v", round, key, ok, lErr)
+			}
+			for _, slug := range []kernel.Slug{rtA.Slug, rtB.Slug} {
+				if _, stillThere := st.Routines[slug]; stillThere {
+					t.Fatalf("round %d routine %s still tracked in %s", round, slug, key)
+				}
+			}
 		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
 	"github.com/n0mahd/mixtape/internal/core/scan"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
@@ -1638,5 +1639,256 @@ func TestAgentHelpersSanitizeAndGroupedScopes(t *testing.T) {
 	detailPage, found := BuildAgentDetailView(in, kernel.Slug("openbot-ops"), "routines/daily-brief.md")
 	if !found || detailPage.V.RoutineCount != 1 || detailPage.V.Selected == nil || detailPage.V.Selected.KindLabel != "Routine" {
 		t.Fatalf("BuildAgentDetailView routine = (found=%v, count=%d, selected=%+v)", found, detailPage.V.RoutineCount, detailPage.V.Selected)
+	}
+}
+
+func TestRoutineConfigSecretWithholdingListAndDetail(t *testing.T) {
+	eng := DefaultEngine()
+	fakeSecret := "sk-ant-" + "api03-" + strings.Repeat("K", 44) // pre-commit:allow-secret (synthetic secret withholding test)
+
+	baseCfg := func() coreroutines.RoutineConfig {
+		return coreroutines.RoutineConfig{
+			Schema:  coreroutines.SchemaVersion,
+			Slug:    kernel.Slug("devbox-secret-check-123456"),
+			Source:  coreroutines.SourceT3,
+			Machine: "devbox",
+			Title:   "Clean Title",
+			Project: "mixtape",
+			Enabled: true,
+			Schedule: coreroutines.ScheduleSpec{
+				Type:    coreroutines.ScheduleInterval,
+				EveryMS: 60000,
+			},
+		}
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*coreroutines.RoutineConfig)
+	}{
+		{
+			name: "secret in Schedule.Cron",
+			mutate: func(c *coreroutines.RoutineConfig) {
+				c.Schedule = coreroutines.ScheduleSpec{Type: coreroutines.ScheduleCron, Cron: "0 9 * * * " + fakeSecret}
+			},
+		},
+		{
+			name: "secret in Schedule.Event",
+			mutate: func(c *coreroutines.RoutineConfig) {
+				c.Schedule = coreroutines.ScheduleSpec{Type: coreroutines.ScheduleEvent, Event: "deploy:" + fakeSecret}
+			},
+		},
+		{
+			name: "secret in Schedule.RunAt",
+			mutate: func(c *coreroutines.RoutineConfig) {
+				c.Schedule = coreroutines.ScheduleSpec{Type: coreroutines.ScheduleOnce, RunAt: "2026-12-25T09:00:00Z " + fakeSecret}
+			},
+		},
+		{
+			name: "secret in Schedule.TimeOfDay",
+			mutate: func(c *coreroutines.RoutineConfig) {
+				c.Schedule = coreroutines.ScheduleSpec{Type: coreroutines.ScheduleFixedTime, TimeOfDay: fakeSecret}
+			},
+		},
+		{
+			name: "secret in Title",
+			mutate: func(c *coreroutines.RoutineConfig) {
+				c.Title = "Leak " + fakeSecret
+			},
+		},
+		{
+			name: "secret in Machine",
+			mutate: func(c *coreroutines.RoutineConfig) {
+				c.Machine = fakeSecret
+			},
+		},
+		{
+			name: "secret in Project",
+			mutate: func(c *coreroutines.RoutineConfig) {
+				c.Project = fakeSecret
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseCfg()
+			tc.mutate(&cfg)
+			rv := coreroutines.RoutineView{
+				Config: cfg,
+				Prompt: &coreroutines.RoutineFile{
+					RelPath: coreroutines.PromptFile,
+					Body:    kernel.NewUntrusted("Safe prompt text."),
+				},
+			}
+
+			// 1. List view (shared by Hub and offline Desktop).
+			listView := BuildRoutinesListView([]coreroutines.RoutineView{rv}, nil, nil, nil, false, "", "", nil)
+			if len(listView.GlobalRows) != 1 {
+				t.Fatalf("expected 1 GlobalRow, got %d", len(listView.GlobalRows))
+			}
+			row := listView.GlobalRows[0]
+			if row.Title != string(cfg.Slug) || row.Machine != "" || row.Project != "" || row.ScheduleText != "Withheld" {
+				t.Fatalf("list row did not withhold config fields: %+v", row)
+			}
+			listHTML, err := eng.RenderString("routines.html", RoutinesPage{
+				Page: samplePage("/routines", "Routines"),
+				V:    listView,
+			})
+			if err != nil {
+				t.Fatalf("render routines.html: %v", err)
+			}
+			if strings.Contains(listHTML, fakeSecret) {
+				t.Fatalf("routines.html leaked raw secret from %s", tc.name)
+			}
+
+			// 2. Detail view model (Hub).
+			det := BuildRoutineDetailViewModel(&rv, "Safe prompt text.", "", false, nil, "", "", nil)
+			if !det.ConfigWithheld || det.ScheduleText != "" || det.ScheduleType != "Withheld" || det.Title != string(cfg.Slug) {
+				t.Fatalf("detail view model did not withhold config: ConfigWithheld=%v ScheduleText=%q ScheduleType=%q Title=%q", det.ConfigWithheld, det.ScheduleText, det.ScheduleType, det.Title)
+			}
+			hubDetPage := samplePage("/routines", det.Title)
+			hubDetPage.Totals = det.ScheduleText
+			hubDetHTML, err := eng.RenderString("routine_detail.html", RoutineDetailPage{
+				Page: hubDetPage,
+				V:    det,
+			})
+			if err != nil {
+				t.Fatalf("render hub routine_detail.html: %v", err)
+			}
+			if strings.Contains(hubDetHTML, fakeSecret) {
+				t.Fatalf("hub routine_detail.html leaked raw secret from %s", tc.name)
+			}
+
+			// 3. Offline Desktop localui builder (BuildLocalRoutinesList + BuildLocalRoutineDetail).
+			localIn := LocalInput{
+				Base:      testHexBase,
+				HubOrigin: testHubOrigin,
+				Catalog:   &catalog.StoreCatalog{Routines: []coreroutines.RoutineView{rv}},
+			}
+			localList := BuildLocalRoutinesList(localIn, "", "")
+			localListHTML, err := eng.RenderString("routines.html", localList)
+			if err != nil {
+				t.Fatalf("render local routines.html: %v", err)
+			}
+			if strings.Contains(localListHTML, fakeSecret) {
+				t.Fatalf("local routines.html leaked raw secret from %s", tc.name)
+			}
+
+			localDet, ok := BuildLocalRoutineDetail(localIn, cfg.Slug)
+			if !ok {
+				t.Fatalf("BuildLocalRoutineDetail returned !ok")
+			}
+			if localDet.Page.Totals != "" || localDet.Page.Title != string(cfg.Slug) || !localDet.V.ConfigWithheld {
+				t.Fatalf("BuildLocalRoutineDetail leaked metadata: Totals=%q Title=%q Withheld=%v", localDet.Page.Totals, localDet.Page.Title, localDet.V.ConfigWithheld)
+			}
+			localDetHTML, err := eng.RenderString("routine_detail.html", localDet)
+			if err != nil {
+				t.Fatalf("render local routine_detail.html: %v", err)
+			}
+			if strings.Contains(localDetHTML, fakeSecret) {
+				t.Fatalf("local routine_detail.html leaked raw secret from %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestAgentDetailViewWithholdsHandCommittedRoutineSecret(t *testing.T) {
+	tmp := t.TempDir()
+	fakeSecret := "ghp_" + strings.Repeat("R7t8Y9u0I", 4) // pre-commit:allow-secret (synthetic secret withholding test)
+	rtRel := "routines/secret-routine.md"
+	wsDir := filepath.Join(tmp, "workspaces", "openbot-ops")
+	if err := os.MkdirAll(filepath.Join(wsDir, "routines"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	diskContent := "# Secret Routine\n\ntoken=" + fakeSecret + "\n"
+	if err := os.WriteFile(filepath.Join(wsDir, "routines", "secret-routine.md"), []byte(diskContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ws := coreagents.WorkspaceView{
+		Config: coreagents.WorkspaceConfig{
+			Slug:        kernel.Slug("openbot-ops"),
+			Provider:    coreagents.ProviderOpenBot,
+			DisplayName: "OpenBot · Ops",
+			Mode:        coreagents.SyncModeBackup,
+		},
+		Routines: []coreagents.WorkspaceFile{{
+			RelPath: rtRel,
+			Name:    "secret-routine",
+			Kind:    coreagents.FileKindRoutine,
+			Path:    filepath.Join(wsDir, "routines", "secret-routine.md"),
+			Body:    kernel.NewUntrusted(kernel.Markdown(diskContent)),
+		}},
+	}
+
+	in := LocalInput{
+		Base:         testHexBase,
+		HubOrigin:    testHubOrigin,
+		KnowledgeDir: tmp,
+		Catalog:      &catalog.StoreCatalog{Workspaces: []coreagents.WorkspaceView{ws}},
+	}
+	detailPage, found := BuildAgentDetailView(in, kernel.Slug("openbot-ops"), rtRel)
+	if !found || detailPage.V.Selected == nil {
+		t.Fatalf("BuildAgentDetailView returned found=%v selected=%v", found, detailPage.V.Selected)
+	}
+	if !detailPage.V.Selected.BodyWithheld || detailPage.V.Selected.BodyHTML != "" {
+		t.Fatalf("expected BodyWithheld=true and empty BodyHTML, got withheld=%v html=%q", detailPage.V.Selected.BodyWithheld, detailPage.V.Selected.BodyHTML)
+	}
+
+	eng := DefaultEngine()
+	html, err := eng.RenderString("agent_detail.html", detailPage)
+	if err != nil {
+		t.Fatalf("render agent_detail.html: %v", err)
+	}
+	if strings.Contains(html, fakeSecret) {
+		t.Fatalf("agent_detail.html leaked raw secret from routines/secret-routine.md")
+	}
+	if !strings.Contains(html, "File withheld:") || !strings.Contains(html, "routines/secret-routine.md") {
+		t.Fatalf("agent_detail.html missing withheld alert for routines/secret-routine.md")
+	}
+}
+
+func TestReadRoutineFilesSafeChecksOpenedGateFD(t *testing.T) {
+	tmp := t.TempDir()
+	slug := kernel.Slug("gate-check-routine")
+	rtDir := filepath.Join(tmp, coreroutines.RoutinesDir, string(slug))
+	if err := os.MkdirAll(rtDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rtDir, coreroutines.PromptFile), []byte("Safe prompt.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gatePath := filepath.Join(rtDir, coreroutines.GateScriptFile)
+	if err := os.WriteFile(gatePath, []byte("#!/bin/sh\necho ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prompt, gate, hasGate, err := ReadRoutineFilesSafe(tmp, slug)
+	if err != nil || !hasGate || prompt != "Safe prompt.\n" || !strings.Contains(gate, "echo ok") {
+		t.Fatalf("ReadRoutineFilesSafe(0600) = (%q, %q, %v, %v)", prompt, gate, hasGate, err)
+	}
+
+	// Executable gate.sh (0755) must be refused.
+	if chErr := os.Chmod(gatePath, 0o755); chErr != nil { // #nosec G302 -- intentional executable bit test
+		t.Fatal(chErr)
+	}
+	if _, _, _, execErr := ReadRoutineFilesSafe(tmp, slug); execErr == nil {
+		t.Fatalf("ReadRoutineFilesSafe accepted executable gate.sh (0755)")
+	}
+
+	// Symlinked gate.sh must be refused.
+	outside := filepath.Join(t.TempDir(), "outside.sh")
+	if wErr := os.WriteFile(outside, []byte("OUTSIDE"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	if rmErr := os.Remove(gatePath); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	if symErr := os.Symlink(outside, gatePath); symErr != nil {
+		t.Fatal(symErr)
+	}
+	if _, _, _, symReadErr := ReadRoutineFilesSafe(tmp, slug); symReadErr == nil {
+		t.Fatalf("ReadRoutineFilesSafe followed symlinked gate.sh")
 	}
 }

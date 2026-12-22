@@ -3,6 +3,7 @@ package web
 import (
 	"errors"
 	"fmt"
+	"html/template"
 	"net/http"
 	"net/url"
 	"os"
@@ -421,15 +422,25 @@ func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		href := webviews.AgentFileHref(string(slug), matched.RelPath)
+		bodyWithheld := false
+		sizeLabel := ""
+		var bodyHTML template.HTML
+		if _, hasSec := secret.FirstLine(diskRaw); hasSec {
+			bodyWithheld = true
+		} else {
+			sizeLabel = humanDecimalBytes(uint64(len(diskRaw))) // #nosec G115 -- non-negative string length
+			bodyHTML = webviews.RenderMarkdown(diskRaw, nil)
+		}
 		preview = &webviews.AgentFilePreview{
-			RelPath:   matched.RelPath,
-			Name:      matched.Name,
-			KindLabel: webviews.AgentFileKindLabel(*matched),
-			SizeLabel: humanDecimalBytes(uint64(len(diskRaw))), // #nosec G115 -- non-negative string length
-			BodyHTML:  webviews.RenderMarkdown(diskRaw, nil),
-			Risk:      webviews.RiskOf(matched.Flags),
-			Href:      href,
-			Path:      s.shortenHome(matched.Path),
+			RelPath:      matched.RelPath,
+			Name:         matched.Name,
+			KindLabel:    webviews.AgentFileKindLabel(*matched),
+			SizeLabel:    sizeLabel,
+			BodyHTML:     bodyHTML,
+			BodyWithheld: bodyWithheld,
+			Risk:         webviews.RiskOf(matched.Flags),
+			Href:         href,
+			Path:         s.shortenHome(matched.Path),
 		}
 	}
 

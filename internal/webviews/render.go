@@ -45,7 +45,7 @@ var partialTemplates = []string{
 	"updates_button.html",
 }
 
-// pageTemplates are the 54 full-page templates extending base.html via base.Clone().
+// pageTemplates are the 56 full-page templates extending base.html via base.Clone().
 var pageTemplates = []string{
 	"add_github.html",
 	"agent_detail.html",
@@ -83,6 +83,8 @@ var pageTemplates = []string{
 	"oauth_authorize.html",
 	"overview.html",
 	"proposals.html",
+	"routine_detail.html",
+	"routines.html",
 	"send_check.html",
 	"send_review.html",
 	"settings.html",

@@ -1,0 +1,157 @@
+{{define "content"}}
+<div class="sections routine-detail-page">
+  <div class="agent-deck">
+    <div class="agent-deck-left">
+      <span class="agent-status-chip">
+        <span class="led {{.V.Sync.LED}}" aria-hidden="true"></span>
+        <span>{{.V.Sync.Label}}</span>
+        {{if .V.LastSyncText}}<span class="muted">· {{.V.LastSyncText}}</span>{{end}}
+      </span>
+      <span class="badge badge-muted">{{.V.Source}}</span>
+      <span class="badge{{if .V.Enabled}} routine-state-on{{else}} badge-muted{{end}}">{{if .V.Enabled}}Enabled{{else}}Paused{{end}}</span>
+      <span class="badge badge-muted">Synced backup (read-only)</span>
+    </div>
+    <div class="agent-deck-right">
+      {{if .Page.LocalMode}}
+        {{if .Page.HubOrigin}}<a class="button-ink button-small" href="{{hubURL .Page.HubOrigin (printf "/routines/%s?live=1" .V.Slug)}}">Manage on Hub</a>{{end}}
+      {{else if .Page.SignedIn}}
+        {{template "confirm_cancel" (confirmCancel (printf "remove-routine-%s" .V.Slug) "Remove backup" .V.RemoveAction .Page.CSRF "Remove " .V.Title " backup from Mixtape? Git history is preserved." "Remove backup" "button-plain button-small warn-btn" "Remove routine backup" (printf "Remove %s backup" .V.Title) "" "button-small" "button-ink button-small danger" (printf "Confirm remove %s backup" .V.Title) false)}}
+      {{end}}
+    </div>
+  </div>
+
+  {{if .Page.LocalMode}}
+  <div class="marginalia agent-offline-banner" role="status">
+    <div class="agent-banner-main">
+      <strong>Local offline backup (read-only)</strong>
+      <span class="agent-banner-sub">Viewing backed-up routine from your local Mixtape mirror.</span>
+    </div>
+  </div>
+  {{end}}
+
+  {{if .V.ConfigWithheld}}
+  <div class="marginalia warn-note agent-error-banner" role="alert">
+    <strong>Configuration withheld:</strong> <code class="mono">routine.toml</code> appears invalid or contains a secret and is not displayed.
+  </div>
+  {{end}}
+
+  {{if .V.ErrorText}}
+  <div class="marginalia warn-note agent-error-banner" role="alert">
+    <strong>Last sync reported an error:</strong> {{.V.ErrorText}}
+  </div>
+  {{end}}
+
+  {{if .V.ConflictNotice}}
+  <div class="marginalia agent-conflict-banner" role="status">
+    <strong>Sync conflict recorded:</strong> {{.V.ConflictNotice}}
+  </div>
+  {{end}}
+
+  {{if .V.DriftNotice}}
+  <div class="marginalia agent-conflict-banner" role="status">
+    <strong>Local edits preserved:</strong> {{.V.DriftNotice}}
+  </div>
+  {{end}}
+
+  {{if .V.RemovedNotice}}
+  <div class="marginalia" role="status">
+    <strong>Removed on source machine:</strong> {{.V.RemovedNotice}}
+  </div>
+  {{end}}
+
+  {{if .V.WebhookNote}}
+  <div class="marginalia routine-webhook-banner" role="status">
+    <span>{{.V.WebhookNote}}</span>
+  </div>
+  {{end}}
+
+  <div class="agent-split">
+    <div class="agent-main-col routine-main-col">
+      <section class="section agent-preview-section" id="routine-prompt">
+        <div class="section-head routine-prompt-head">
+          <h2 class="mono agent-preview-title routine-prompt-title">PROMPT.md</h2>
+          {{if .V.PromptSize}}<span class="count">{{.V.PromptSize}}</span>{{end}}
+          <span class="badge badge-muted agent-ro-badge">Synced backup (read-only)</span>
+        </div>
+        {{if .V.PromptWithheld}}
+        <div class="routine-withheld-box" role="alert">
+          <strong>Prompt withheld:</strong> <code class="mono">PROMPT.md</code> appears to contain a secret and is not rendered in HTML.
+        </div>
+        {{else}}
+          {{if not .V.PromptRisk.IsEmpty}}
+          <div class="agent-risk-wrap">
+            {{template "risk.html" (riskPartial .Page .V.PromptRisk)}}
+          </div>
+          {{end}}
+          <article class="prose agent-prose">{{.V.PromptHTML}}</article>
+          {{if .V.PromptPath}}
+          <div class="agent-preview-foot">
+            <span class="mono muted">{{breakable .V.PromptPath}}</span>
+          </div>
+          {{end}}
+        {{end}}
+      </section>
+
+      {{if .V.HasGateScript}}
+      <details class="section routine-gate-details" id="routine-gate"{{if .V.GateOpenByDefault}} open{{end}}>
+        <summary class="section-head routine-gate-summary">
+          <span class="mono agent-preview-title">gate.sh</span>
+          <span class="badge badge-muted">Non-executable backup (0644)</span>
+          {{if .V.GateSize}}<span class="count">{{.V.GateSize}}</span>{{end}}
+          {{if not .V.GateRisk.IsEmpty}}<span class="badge routine-risk-chip">{{len .V.GateRisk.Items}} {{if eq (len .V.GateRisk.Items) 1}}flag{{else}}flags{{end}}</span>{{end}}
+          <span class="chev" aria-hidden="true"></span>
+        </summary>
+        <div class="routine-gate-body">
+          <p class="routine-gate-notice">{{.V.GateNonExecNotice}}</p>
+          {{if .V.GateWithheld}}
+          <div class="routine-withheld-box" role="alert">
+            <strong>Gate script withheld:</strong> <code class="mono">gate.sh</code> appears to contain a secret and is not rendered in HTML.
+          </div>
+          {{else}}
+            {{if not .V.GateRisk.IsEmpty}}
+            <div class="routine-gate-risk">
+              {{template "risk.html" (riskPartial .Page .V.GateRisk)}}
+            </div>
+            {{end}}
+            <pre class="routine-gate-pre mono"><code>{{.V.GateContent}}</code></pre>
+            {{if .V.GatePath}}
+            <div class="agent-preview-foot">
+              <span class="mono muted">{{breakable .V.GatePath}}</span>
+            </div>
+            {{end}}
+          {{end}}
+        </div>
+      </details>
+      {{end}}
+    </div>
+
+    <aside class="aside agent-aside">
+      <div class="agent-aside-block">
+        <h2 class="aside-head">Routine</h2>
+        <dl class="facts">
+          <dt>Source</dt><dd>{{.V.Source}}</dd>
+          {{if .V.Machine}}<dt>Machine</dt><dd class="mono">{{.V.Machine}}</dd>{{end}}
+          {{if .V.Project}}<dt>Project</dt><dd>{{.V.Project}}</dd>{{end}}
+          <dt>Schedule</dt><dd>{{if .V.ScheduleText}}{{.V.ScheduleText}}{{else}}{{.V.ScheduleType}}{{end}}{{if .V.Timezone}} <span class="muted">({{.V.Timezone}})</span>{{end}}</dd>
+          <dt>Enabled</dt><dd>{{if .V.Enabled}}Enabled{{else}}Paused{{end}}</dd>
+          {{if .V.ExecutionSummary}}<dt>Execution mode</dt><dd class="mono">{{.V.ExecutionSummary}}</dd>{{end}}
+          {{if .V.WorkspaceSummary}}<dt>Workspace strategy</dt><dd class="mono">{{.V.WorkspaceSummary}}</dd>{{end}}
+          {{if .V.ModelSummary}}<dt>Model</dt><dd class="mono">{{.V.ModelSummary}}</dd>{{end}}
+          <dt>Sync state</dt><dd><span class="badge agent-sync-badge routine-sync-{{.V.Sync.State}}"><span class="led {{.V.Sync.LED}}" aria-hidden="true"></span>{{.V.Sync.Label}}</span></dd>
+          <dt>Slug</dt><dd class="mono">{{breakable .V.Slug}}</dd>
+          {{if .V.ExternalID}}<dt>External ID</dt><dd class="mono">{{breakable .V.ExternalID}}</dd>{{end}}
+          {{if .V.CreatedBy}}<dt>Created by</dt><dd>{{.V.CreatedBy}}</dd>{{end}}
+        </dl>
+      </div>
+
+      <details class="cli-disclosure agent-cli-disclosure">
+        <summary>Advanced / CLI</summary>
+        <div class="agent-cli-box">
+          <pre class="mono agent-cli-pre">{{.V.CLISnippet}}</pre>
+          <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.CLISnippet}}" hidden>Copy</button>
+        </div>
+      </details>
+    </aside>
+  </div>
+</div>
+{{end}}

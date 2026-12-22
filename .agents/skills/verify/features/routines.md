@@ -3,6 +3,11 @@
 Recurring scheduled task and routine backup & inspection for Mixtape (`<knowledge>/routines/<slug>/` alongside agent workspace routines under `<knowledge>/workspaces/<agent>/routines/*.md`) — storing `routine.toml`, `PROMPT.md`, and strictly non-executable (`0644`) `gate.sh` backups in Knowledge git with out-of-git three-way sync baselines under `<stateDir>/routines/<source-key>.json`, opt-in Hub-wide toggle (`<knowledge>/mixtape/routines.toml`, `t3_backup = false` default), WAL-gated read-only T3 Code `statev2.sqlite` collection, `mxtp routines` CLI parity, and read-only Core MCP tools (`mixtape:read` safe).
 
 ## Routes
+- `GET /routines`
+- `POST /routines/settings`
+- `GET /routines/{slug}`
+- `POST /routines/{slug}/remove`
+- Desktop offline `localui`: `GET /routines`, `GET /routines/{slug}` (read-only local-first routes in `desktop/internal/localui/` and `desktop/internal/policy/`)
 - `POST /api/routines/sync`
 - `GET /api/admin/routines/settings`
 - `PATCH /api/admin/routines/settings`
@@ -11,6 +16,12 @@ Recurring scheduled task and routine backup & inspection for Mixtape (`<knowledg
 - `DELETE /api/admin/routines/{slug}`
 
 ## Sub-features
+- **Hub Web UI (`/routines`, `/routines/{slug}`) & Offline Desktop `localui`**:
+  - Unstriped **Routines** left-rail item (`/routines`) directly beside **Agents** with a clock/loop icon (`IconRoutines` / `SectionIcon("Routines")`), keeping spectral stripes duplicate-free.
+  - Zero-terminal 1-click **Automatic T3 Code task backup** toggle card (`POST /routines/settings`, owner passkey + masked CSRF) toggling `<knowledge>/mixtape/routines.toml` `t3_backup` (`true`/`false`), with `mxtp routines sync` and `[routines]` `client.toml` tucked inside a collapsible **Advanced / CLI** disclosure.
+  - Unified list of Global / Machine routines (`routines/<slug>/`) and Agent workspace routines (`workspaces/<agent-slug>/routines/*.md`) with Scope/Source filter pills (`All`, `T3 Code`, `OpenBot`, plus `agent:<slug>` when present), human-readable schedules (`Every 30m`, `Mon/Wed/Fri at 09:00`, `One-time`, `Webhook trigger`), Enabled/Paused pills, scanner risk chips, Sync badges (`Synced`, `Drift`, `Conflict`, `Removed`, `Error`), calm webhook-secret exclusion note, and properly URL-escaped `/agents/<agent-slug>?file=routines/<slug>.md` links.
+  - Detail page (`GET /routines/{slug}`) showing the full metadata grid (Source, Machine, Project, Schedule, Enabled, Execution mode, Workspace strategy, Model, Sync state / drift notice), sanitized Markdown `PROMPT.md`, collapsible read-only `gate.sh` viewer labeled **Non-executable backup (`0644`)** with scanner flags highlighted, defense-in-depth secret refusal/withholding (never reflecting raw secrets in HTML), and owner-only **Remove backup** (`POST /routines/{slug}/remove`, preserving git history and pruning `RoutineStates`).
+  - Mixtape Desktop offline `localui` serves read-only `GET /routines` and `GET /routines/{slug}` directly from synced local Knowledge (replacing owner write controls with a calm offline read-only banner), watches `<knowledge>/routines/` in `computeLocalFingerprint` via symlink-safe `hashShallowDir`, and matches `IsLocalFirstPath` 1:1 in `desktop/internal/policy/policy.go` and `desktop/internal/policy/bridge.js`.
 - **Routine config & git layout**: `<knowledge>/routines/<slug>/routine.toml` (schema v1: `source`, `machine`, `external_id`, `title`, `enabled`, `project`, `has_gate_script`, `has_webhook_trigger`, `[schedule]`, `[execution]`, `[workspace_strategy]`, `[model]`), `PROMPT.md` (scanned as `FormatMarkdown`), and optional `gate.sh` (stored strictly non-executable `0644`, scanned as `FormatCode`, never executed by Mixtape). Deterministic T3 slugs follow `<machine-slug>-<title-slug>-<short-id6>` clamped to 64 chars.
 - **Hub-wide toggle & per-machine override**: `<knowledge>/mixtape/routines.toml` (`schema = 1`, `t3_backup = false` default) managed via `GET`/`PATCH /api/admin/routines/settings` with symlink refusal; paired machines can override locally via `[routines]` (`t3_backup`, `t3_userdata_dir`, `interval_secs`) in `~/.config/mixtape/client.toml`.
 - **Backup-only paired machine sync (`POST /api/routines/sync`)**: Authenticated via paired machine bearer token, bounded at 4 MiB JSON body, enforces strict machine identity binding (`snapshot.Machine == client.Machine` and per-routine `Config.Machine`), serialized per `<source>-<machine-slug>` lock, runs deterministic three-way reconciliation (`internal/core/routines/reconcile.go`) with independent Hub-side `SkipSecretRefused` enforcement, never overwrites local hand-edits (`local_drift` / `conflict`), never deletes local backups on remote removal (`remote_removed = true` in state only), commits atomically with `Mixtape-Change: routine-sync`, `Mixtape-Source: <source>`, and `Mixtape-Machine: <machine>` trailers, writes `gate.sh` as `0644` with symlink refusal, and persists `<stateDir>/routines/<source-key>.json` (`0600`).
@@ -26,6 +37,7 @@ Recurring scheduled task and routine backup & inspection for Mixtape (`<knowledg
   - Both tools are safe under OAuth 2.1 `mixtape:read` scope.
 
 ## How to get to it (user POV)
+- Hub Web UI & Mixtape Desktop: click **Routines** in the left rail (directly beside **Agents**) to toggle automatic T3 Code task backups in 1 click, filter Global/Machine and Agent routines, inspect `PROMPT.md` and read-only `gate.sh` (`0644`) backups, or remove a backup while preserving git history.
 - Terminal (CLI token after `mxtp login <hub-url>`): `mxtp routines list|show|remove`, or `GET`/`PATCH /api/admin/routines/settings` to toggle Hub-wide `t3_backup`.
 - Paired machine (opt-in local backup): `mxtp routines sync [--dry-run] [--t3-dir <dir>]`, or enable `t3_backup = true` in Hub settings / `[routines]` in `~/.config/mixtape/client.toml` for `mxtp daemon` and `mxtp run`.
 - Built-in Core MCP (`/gateway/mixtape`, `/mcp`): `list_routines` and `read_routine`.
@@ -46,10 +58,11 @@ Preconditions:
 - `internal/routines/t3_collector_test.go` — Read-only T3 `statev2.sqlite` collector, closed 18-column allowlist, project title sanitization, multiline secret redaction, `-wal`/`-shm`/`-journal` symlink/non-regular refusal, and partial-inventory safety.
 - `internal/routines/state_store_test.go` — Atomic `0600` `<stateDir>/routines/<source-key>.json` persistence and symlink refusal.
 - `internal/hubapi/routines_test.go` — Auth/machine-spoof/4 MiB body cap, backup commits + `0644` `gate.sh` + `SkipSecretRefused`, settings `GET`/`PATCH` + symlink refusal, unified global + agent routine list/show, secret withholding (`400 Bad Request` via admin API & `isError` via MCP), concurrent sync + delete `-race` safety (including mismatched/malformed `routine.toml`), and OAuth 2.1 `mixtape:read` Core MCP verification.
+- `internal/web/routines_handlers_test.go` — Hub `/routines` empty state, 1-click `POST /routines/settings` toggle + CSRF + git commit, unified list & Scope/Source filters, human-readable schedules, Sync badges (`Synced`/`Drift`/`Conflict`/`Removed`/`Error`), detail metadata grid, sanitized `PROMPT.md`, non-executable `0644` `gate.sh` viewer + scanner flags, defense-in-depth secret withholding, symlink refusal, `POST /routines/{slug}/remove` + `RoutineStates` pruning, and strict CSP hygiene.
+- `desktop/internal/localui/localui_test.go`, `desktop/internal/policy/policy_test.go`, `desktop/cmd/mixtape-desktop-ui/local_routing_test.go` — Offline Desktop `localui` `/routines` & `/routines/{slug}` rendering, fingerprint invalidation on `<knowledge>/routines/`, `IsLocalFirstPath` Go/JS 1:1 parity, secret withholding, and symlink refusal.
 - `internal/client/routines_test.go` — `client.toml` `[routines]` parsing/round-trip, `mxtp routines list|show|sync|remove` CLI, WAL-gated daemon stamp gating (zero idle SQLite forks), and one-shot `mxtp run` sync.
 
 ## Gaps
-- Hub Web UI and offline Mixtape Desktop `localui` `/routines` pages and interactive toggle (follow-up UI task).
 - Two-way push synchronization from Mixtape back to T3 Code (intentionally backup-only).
 
 ## Gotchas

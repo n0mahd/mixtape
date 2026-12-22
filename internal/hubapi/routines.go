@@ -699,11 +699,15 @@ func (s *State) HandleAdminRoutineDelete(w http.ResponseWriter, r *http.Request)
 		lockedKey kernel.Slug
 		unlock    func()
 	)
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	if rawCfg, okCfg := readRawRoutineConfig(s.Sources.Knowledge, slug); okCfg {
 		if cfg, pErr := coreroutines.ParseRoutineConfig(slug, rawCfg); pErr == nil && cfg.Source.Valid() {
 			lockedKey = RoutineSourceKey(cfg.Source, cfg.Machine)
 			unlock = s.lockRoutineSource(lockedKey)
-			defer unlock()
 		}
 	}
 
@@ -756,12 +760,38 @@ func (s *State) HandleAdminRoutineDelete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	s.pruneRoutineFromStates(slug, lockedKey)
+	if lockedKey != "" {
+		s.pruneRoutineFromStates(slug, lockedKey)
+	}
+	if unlock != nil {
+		unlock()
+		unlock = nil
+	}
+	s.pruneRoutineFromStates(slug, "")
 	s.writeSavedResponse(r.Context(), w, outcome, []string{rtRelDir})
+}
+
+// PruneRoutineFromStates removes slug from persisted RoutineStates entries
+// without ever nesting two routineLocks mutexes. When lockedKey != "", only
+// lockedKey's already-locked state is pruned; callers must release lockedKey
+// before calling PruneRoutineFromStates(slug, "") to prune any remaining source
+// states sequentially one lock at a time.
+func (s *State) PruneRoutineFromStates(slug, lockedKey kernel.Slug) {
+	s.pruneRoutineFromStates(slug, lockedKey)
 }
 
 func (s *State) pruneRoutineFromStates(slug, lockedKey kernel.Slug) {
 	if s == nil || s.RoutineStates == nil {
+		return
+	}
+	if lockedKey != "" {
+		fresh, ok, loadErr := s.RoutineStates.Load(lockedKey)
+		if loadErr != nil || !ok {
+			return
+		}
+		if pruneSlugFromSyncState(&fresh, slug) {
+			ignoreErr(s.RoutineStates.Save(fresh))
+		}
 		return
 	}
 	states, err := s.RoutineStates.List()
@@ -772,23 +802,17 @@ func (s *State) pruneRoutineFromStates(slug, lockedKey kernel.Slug) {
 		if !routineStateContainsSlug(st, slug) {
 			continue
 		}
-		if st.SourceKey != lockedKey {
-			func(sourceKey kernel.Slug) {
-				unlock := s.lockRoutineSource(sourceKey)
-				defer unlock()
-				fresh, ok, loadErr := s.RoutineStates.Load(sourceKey)
-				if loadErr != nil || !ok {
-					return
-				}
-				if pruneSlugFromSyncState(&fresh, slug) {
-					ignoreErr(s.RoutineStates.Save(fresh))
-				}
-			}(st.SourceKey)
-			continue
-		}
-		if pruneSlugFromSyncState(&st, slug) {
-			ignoreErr(s.RoutineStates.Save(st))
-		}
+		func(sourceKey kernel.Slug) {
+			unlock := s.lockRoutineSource(sourceKey)
+			defer unlock()
+			fresh, ok, loadErr := s.RoutineStates.Load(sourceKey)
+			if loadErr != nil || !ok {
+				return
+			}
+			if pruneSlugFromSyncState(&fresh, slug) {
+				ignoreErr(s.RoutineStates.Save(fresh))
+			}
+		}(st.SourceKey)
 	}
 }
 

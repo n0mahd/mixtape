@@ -665,3 +665,32 @@ func TestHubAgentConnectRemoveSerializationAndDuplicateRejection(t *testing.T) {
 		t.Fatalf("expected agent state cleaned after serialized remove, exists=%v err=%v", exists, err)
 	}
 }
+
+func TestHubAgentDetailWithholdsHandCommittedRoutineSecret(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	fakeSecret := "sk-ant-" + "api03-" + strings.Repeat("W", 44) // pre-commit:allow-secret (synthetic secret withholding test)
+	seedAgentWorkspace(t, env, "openbot-ops", "OpenBot · Ops", map[string]string{
+		"INSTRUCTIONS.md":            "# Ops Agent\n\nSafe instructions.\n",
+		"routines/secret-routine.md": "# Secret Routine\n\nAPI_KEY=" + fakeSecret + "\n",
+	})
+
+	resp, body := env.do(http.MethodGet, "/agents/openbot-ops?file=routines%2Fsecret-routine.md", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/openbot-ops?file=routines/secret-routine.md: status=%d", resp.StatusCode)
+	}
+	assertStrictCSPHygiene(t, "GET /agents/openbot-ops secret routine", body)
+	if strings.Contains(body, fakeSecret) {
+		t.Fatalf("GET /agents/openbot-ops?file=routines/secret-routine.md leaked raw secret into HTML")
+	}
+	if !strings.Contains(body, "File withheld:") || !strings.Contains(body, "routines/secret-routine.md") {
+		t.Fatalf("GET /agents/openbot-ops?file=routines/secret-routine.md missing withheld notice")
+	}
+
+	// Clean files in the same workspace still render normally.
+	cleanResp, cleanBody := env.do(http.MethodGet, "/agents/openbot-ops?file=INSTRUCTIONS.md", nil, nil)
+	if cleanResp.StatusCode != http.StatusOK || !strings.Contains(cleanBody, "Safe instructions.") {
+		t.Fatalf("GET clean INSTRUCTIONS.md failed: status=%d", cleanResp.StatusCode)
+	}
+}
