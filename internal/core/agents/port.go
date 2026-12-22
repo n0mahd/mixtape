@@ -154,3 +154,10 @@ type Provider interface {
 	Fetch(ctx context.Context, cfg WorkspaceConfig, auth *kernel.SecretString) (RemoteSnapshot, error)
 	Push(ctx context.Context, cfg WorkspaceConfig, auth *kernel.SecretString, files []RemoteFile) error
 }
+
+// Discoverer is the hexagonal adapter port implemented by agent platform
+// adapters that can enumerate available agents (metadata and counts only,
+// never prompt/memory bodies or credentials).
+type Discoverer interface {
+	Discover(ctx context.Context, cfg WorkspaceConfig, auth *kernel.SecretString) ([]DiscoveredAgent, error)
+}

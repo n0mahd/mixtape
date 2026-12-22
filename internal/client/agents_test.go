@@ -662,3 +662,137 @@ machine = "dyn-host"
 		t.Fatalf("runAgentSyncLoopWith did not exit promptly on cancel")
 	}
 }
+
+func TestBuildDiscoveredAgentsAndMultiProviderSyncDispatch(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+
+	home := t.TempDir()
+	paths := NewPaths(home)
+
+	// Set up Grok Build (~/.grok) and Muse (~/.config/muse + ~/.local/share/muse/skills).
+	grokDir := filepath.Join(home, ".grok")
+	if err := os.MkdirAll(filepath.Join(grokDir, "memory"), 0o750); err != nil {
+		t.Fatalf("mkdir grok: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(grokDir, "AGENTS.md"), []byte("# Grok Rules\n"), 0o600); err != nil {
+		t.Fatalf("write grok AGENTS.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(grokDir, "memory", "note.md"), []byte("# Note\n"), 0o600); err != nil {
+		t.Fatalf("write grok memory: %v", err)
+	}
+
+	museDir := filepath.Join(home, ".config", "muse")
+	museShareSkills := filepath.Join(home, ".local", "share", "muse", "skills", "triage")
+	if err := os.MkdirAll(filepath.Join(museDir, "memory"), 0o750); err != nil {
+		t.Fatalf("mkdir muse: %v", err)
+	}
+	if err := os.MkdirAll(museShareSkills, 0o750); err != nil {
+		t.Fatalf("mkdir muse share skills: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(museDir, "AGENTS.md"), []byte("# Muse Rules\n"), 0o600); err != nil {
+		t.Fatalf("write muse AGENTS.md: %v", err)
+	}
+
+	// Optional OpenBot DB when sqlite3 is present on host.
+	sqlite3Bin := agents.FindSQLite3Binary()
+	if sqlite3Bin != "" {
+		seedTestOpenBotDB(t, sqlite3Bin, filepath.Join(home, ".config", "OpenBot"), "OpenBot discovery prompt.")
+	}
+
+	cfg := Config{
+		Hub:      "https://hub.example.test",
+		ClientID: "cid-multi",
+		Token:    NewSecretString("tok-multi"),
+		Machine:  "multi-box",
+	}
+
+	found := BuildDiscoveredAgents(home, cfg)
+	seenProv := make(map[string]bool)
+	for _, a := range found {
+		seenProv[a.Provider.ID()] = true
+		if a.Machine != "multi-box" {
+			t.Fatalf("expected machine multi-box on %+v", a)
+		}
+	}
+	if !seenProv["grokbot"] || !seenProv["muse"] {
+		t.Fatalf("expected grokbot and muse discovered, got %+v", found)
+	}
+	if sqlite3Bin != "" && !seenProv["openbot"] {
+		t.Fatalf("expected openbot discovered when sqlite3 present, got %+v", found)
+	}
+
+	// RunPassWarm attaches AgentsDiscovered to catalog.Report without failing when hub has no release.
+	passRes := RunPass(context.Background(), paths, cfg, State{}, Fetched{Kind: FetchedNothing}, nil, true, Clock{Now: 1700000000})
+	if passRes.Failed {
+		t.Fatalf("RunPass failed unexpectedly: %+v", passRes.Problems)
+	}
+	if len(passRes.Report.AgentsDiscovered) < 2 {
+		t.Fatalf("expected AgentsDiscovered populated in RunPass report, got %+v", passRes.Report.AgentsDiscovered)
+	}
+
+	// Multi-provider discoverSyncedAgentEntries supports grokbot & muse (backup-only; skips two-way).
+	writeTestWorkspaceTOML(t, paths, "grok-backup", `provider = "grokbot"
+mode = "backup"
+machine = "multi-box"
+`)
+	writeTestWorkspaceTOML(t, paths, "muse-backup", `provider = "muse"
+mode = "backup"
+machine = "multi-box"
+`)
+	writeTestWorkspaceTOML(t, paths, "grok-twoway", `provider = "grokbot"
+mode = "two-way"
+machine = "multi-box"
+`)
+
+	entries := discoverSyncedAgentEntries(paths, cfg)
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 discovered backup entries (grok-backup, muse-backup), got %+v", entries)
+	}
+
+	// Verify syncOneAgentEntry dispatches grokbot and muse snapshots to the hub.
+	var mu sync.Mutex
+	syncedProviders := make(map[string]string)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Slug     string `json:"slug"`
+			Snapshot struct {
+				Provider string `json:"provider"`
+				Files    []struct {
+					RelPath string `json:"rel_path"`
+				} `json:"files"`
+			} `json:"snapshot"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		mu.Lock()
+		syncedProviders[payload.Slug] = payload.Snapshot.Provider
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(AgentSyncResult{
+			OK:        true,
+			Slug:      payload.Slug,
+			Committed: true,
+			Written:   len(payload.Snapshot.Files),
+		}); err != nil {
+			t.Errorf("encode resp: %v", err)
+		}
+	}))
+	defer srv.Close()
+
+	cfg.Hub = srv.URL
+	hc := NewHubHTTPClientWith(srv.Client())
+	for _, entry := range entries {
+		res, err := syncOneAgentEntry(context.Background(), home, cfg, hc, entry, sqlite3Bin)
+		if err != nil {
+			t.Fatalf("syncOneAgentEntry(%s): %v", entry.Slug, err)
+		}
+		if res.Written == 0 {
+			t.Fatalf("expected non-zero files written for %s", entry.Slug)
+		}
+	}
+	if syncedProviders["grok-backup"] != "grokbot" || syncedProviders["muse-backup"] != "muse" {
+		t.Fatalf("unexpected synced providers: %+v", syncedProviders)
+	}
+}

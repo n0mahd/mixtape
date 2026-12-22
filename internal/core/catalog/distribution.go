@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/secret"
@@ -1393,6 +1394,7 @@ type Report struct {
 	MissingRequires         map[string][]string              `json:"missing_requires,omitempty"`
 	MemoryOutside           []OutsideMemorySummary           `json:"memory_outside,omitempty"`
 	CookieDomainsDiscovered []cookies.DiscoveredCookieDomain `json:"cookie_domains_discovered,omitempty"`
+	AgentsDiscovered        []agents.DiscoveredAgent         `json:"agents_discovered,omitempty"`
 }
 
 // UnmarshalJSON decodes Report while gracefully dropping legacy entries for

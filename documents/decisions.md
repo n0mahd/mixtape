@@ -5159,3 +5159,52 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Consequences.** T3 Code scheduled tasks and manual routines gain a deterministic,
   secret-safe, git-backed representation in Mixtape's store catalog with out-of-git sync
   baselines and clean hexagonal boundaries ready for Hub sync, CLI, and UI wiring.
+
+## 00XX · 2026-12-22 · Agents Phase 2: Discovery, Direct Adapters, Migration, and Opt-In Two-Way Sync
+
+- **Context.** Phase 1 introduced git-backed external agent workspaces under
+  `<knowledge>/workspaces/<slug>/` with a read-only OpenBot SQLite/workspace collector in
+  backup-only mode. Owners running multiple persistent agents across machines (OpenBot,
+  Grok Build, and Muse) also need automatic zero-config discovery on paired machines,
+  direct local adapters for Grok Build and Muse, safe cross-platform migration (including
+  promoting workspace routines into Mixtape Global schema-v1 routines) and deterministic
+  portable bundle exports, and a pure reconciliation/confirmation foundation for opt-in
+  two-way sync with explicit conflict resolution.
+- **Decision.**
+  - **Pure core discovery, migration, and conflict/push primitives (`internal/core/agents/`):**
+    - Add bounded `DiscoveredAgent` metadata + aggregate counts (`MaxDiscoveredAgentsPerMachine = 32`),
+      `SanitizeDiscoveredAgents` (control-char stripping, secret scrubbing via `secret.FirstLine`
+      and `secret.LooksLikeSecret`, deterministic dedupe/sort/cap), and `DeriveWorkspaceSlug`
+      for collision-free slug assignment.
+    - Add `PlanMigration` supporting all four targets (`openbot`, `grokbot`, `muse`, and
+      `mixtape-global`), `copy` and `move` modes, per-category selection (`instructions`,
+      `skills`, `memory`, `routines`, `mcp`), plain-English `exact`/`adapted`/`relink`
+      compatibility items, deterministic `PlanHash` (SHA-256), mandatory `secret.FirstLine`
+      refusal into `SecretBlocks`, `scan.Scan` flagging, and non-executable (`0644`) file
+      markers. `mixtape-global` emits valid `internal/core/routines` schema-v1 `routine.toml`
+      + `PROMPT.md` files (disabled by default until reviewed).
+    - Add `PortableBundleManifest` / `PlanPortableBundle` and streaming deterministic
+      `WritePortableBundleZip` in `internal/agents/bundle.go` (fixed UTC timestamps, `0644`
+      regular modes, safe path checks, independent `secret.FirstLine` guard on every entry).
+    - Extend `reconcile.go` and `port.go` with `Discoverer`, `ConflictChoice`
+      (`keep-local` / `keep-remote`), `ApplyConflictResolution`, and `BuildPushConfirmation`
+      (deterministic SHA-256 `PlanHash` over sorted `ActionPushRemote` entries).
+  - **Discovery heartbeat & direct local adapters (`internal/agents/`, `internal/client/`, `internal/core/catalog/`):**
+    - Extend `catalog.Report` with `AgentsDiscovered` (`agents_discovered`) populated during
+      `RunPassWarm` by `BuildDiscoveredAgents` (symlink-refused, bounded, never failing a pass).
+    - Extend `OpenBotProvider` with read-only `DiscoverOpenBotAgents` (metadata + `COUNT(*)`
+      aggregates only, zero prompt/memory body reads, symlink + `-wal`/`-shm`/`-journal`
+      refusal) and a strict non-secret `agent_json` allowlist fallback in `projection_agents`.
+    - Add `GrokBotLocalProvider` (`~/.grok/`) and `MuseLocalProvider` (`~/.config/muse/` +
+      optional `~/.local/share/muse/skills/`) via `safefs.OpenRootNoSymlinkAncestors`,
+      hard-excluding credentials, sockets, tracing logs, session JSONL files, env/header/token
+      keys, and symlinks, scrubbing all collected Markdown via `secret.RedactFailClosed`, and
+      restricting opt-in `Push` strictly to managed Markdown paths (`AGENTS.md`, `memory/*.md`,
+      plus `rules/*.md` for GrokBot) with `secret.FirstLine` refusal, symlink refusal, optional
+      `replaced/` backups, and `safefs.WriteAtomicUnder` (`0644`).
+    - Dispatch `openbot`, `grokbot`, and `muse` backup collectors in `internal/client/agents.go`
+      (keeping daemon sync backup-only until dual-consent push wiring lands in a follow-up slice).
+- **Consequences.** Mixtape gains a pure, deterministic core and symlink-hardened local
+  adapters for multi-provider agent discovery, backup, migration, portable export, and
+  opt-in managed Markdown push without compromising core purity, secret isolation, or
+  non-executable file invariants.

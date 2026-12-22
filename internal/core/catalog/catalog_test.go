@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/secret"
@@ -696,6 +697,16 @@ func TestDistributionScriptPathsRedactionAndProblems(t *testing.T) {
 			Domain:   "example.com",
 			Browsers: []cookies.Browser{cookies.BrowserChrome},
 		}},
+		AgentsDiscovered: []agents.DiscoveredAgent{{
+			Provider:      agents.ProviderOpenBot,
+			ExternalID:    "ag-1",
+			DisplayName:   "Alfred",
+			SuggestedSlug: "alfred",
+			NotesCount:    4,
+			RoutinesCount: 2,
+			MCPCount:      1,
+			CanPush:       false,
+		}},
 	}
 	b, err := json.Marshal(rep)
 	if err != nil {
@@ -705,8 +716,11 @@ func TestDistributionScriptPathsRedactionAndProblems(t *testing.T) {
 	if err := json.Unmarshal(b, &repBack); err != nil {
 		t.Fatalf("unmarshal Report: %v", err)
 	}
-	if repBack.Release == nil || *repBack.Release != 5 || len(repBack.CookieDomainsDiscovered) != 1 {
+	if repBack.Release == nil || *repBack.Release != 5 || len(repBack.CookieDomainsDiscovered) != 1 || len(repBack.AgentsDiscovered) != 1 {
 		t.Fatalf("unexpected Report round-trip: %+v", repBack)
+	}
+	if repBack.AgentsDiscovered[0].SuggestedSlug != "alfred" || repBack.AgentsDiscovered[0].NotesCount != 4 {
+		t.Fatalf("unexpected AgentsDiscovered round-trip: %+v", repBack.AgentsDiscovered[0])
 	}
 }
 

@@ -43,6 +43,7 @@ const (
 	openbotMaxBodyColChars      = 131072
 	openbotMaxMetaColChars      = 512
 	openbotMaxPromptColChars    = 131072
+	openbotMaxAgentJSONChars    = 16384
 	openbotMaxSkillsPerDir      = 500
 	redactedLineMarker          = secret.DefaultRedactedLineMarker
 )
@@ -53,7 +54,10 @@ var openbotDBSidecars = [...]string{
 	openbotDBFilename + "-journal",
 }
 
-var _ coreagents.Provider = (*OpenBotProvider)(nil)
+var (
+	_ coreagents.Provider   = (*OpenBotProvider)(nil)
+	_ coreagents.Discoverer = (*OpenBotProvider)(nil)
+)
 
 // OpenBotCollectOptions configures one read-only OpenBot snapshot collection pass.
 type OpenBotCollectOptions struct {
@@ -109,6 +113,340 @@ func (p *OpenBotProvider) Fetch(ctx context.Context, cfg coreagents.WorkspaceCon
 // Push always refuses writes in Phase 1 because OpenBot sync is strictly backup-only.
 func (p *OpenBotProvider) Push(_ context.Context, _ coreagents.WorkspaceConfig, _ *kernel.SecretString, _ []coreagents.RemoteFile) error {
 	return errors.New("openbot provider is backup-only and does not support pushing local edits")
+}
+
+// Discover enumerates available OpenBot agents with metadata and aggregate
+// counts only (never reading prompt/memory bodies or webhook/secret tables).
+func (p *OpenBotProvider) Discover(ctx context.Context, cfg coreagents.WorkspaceConfig, _ *kernel.SecretString) ([]coreagents.DiscoveredAgent, error) {
+	return DiscoverOpenBotAgents(ctx, OpenBotCollectOptions{
+		DataDir:      p.DataDir,
+		WorkspaceDir: p.WorkspaceDir,
+		ExternalID:   cfg.ExternalID,
+		SQLite3Bin:   p.SQLite3Bin,
+		Timeout:      p.Timeout,
+		Now:          p.Now,
+	})
+}
+
+// DiscoverOpenBotAgents performs a fast, read-only, symlink-refused metadata
+// and COUNT(*) discovery pass against openbot.db without reading memory bodies,
+// prompt bodies, MCP credentials, or webhook tables.
+func DiscoverOpenBotAgents(ctx context.Context, opts OpenBotCollectOptions) ([]coreagents.DiscoveredAgent, error) {
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	detectedAt := nowFn().Unix()
+
+	dataDir := strings.TrimSpace(opts.DataDir)
+	if dataDir == "" || strings.ContainsRune(dataDir, 0) {
+		return nil, errors.New("openbot data directory is required")
+	}
+	cleanDataDir := filepath.Clean(dataDir)
+	if strings.HasPrefix(cleanDataDir, "-") {
+		return nil, errors.New("refusing openbot data directory starting with '-'")
+	}
+
+	dataRoot, openErr := safefs.OpenRootNoSymlinkAncestors(cleanDataDir)
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("cannot open openbot data directory %s: %w", cleanDataDir, openErr)
+	}
+	defer closeQuiet(dataRoot)
+
+	dbPath, dbExists, dbErr := validateOpenBotDB(dataRoot, cleanDataDir)
+	if dbErr != nil {
+		return nil, dbErr
+	}
+	if !dbExists {
+		return nil, nil
+	}
+
+	sqlite3Bin := opts.SQLite3Bin
+	if sqlite3Bin != "" {
+		if !isExecutableFile(sqlite3Bin) {
+			return nil, fmt.Errorf("sqlite3 binary %q is not an executable regular file", sqlite3Bin)
+		}
+	} else {
+		sqlite3Bin = FindSQLite3Binary()
+		if sqlite3Bin == "" {
+			return nil, errors.New("sqlite3 binary not found in PATH or standard directories")
+		}
+	}
+
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = DefaultSQLiteTimeout
+	}
+
+	schema, schemaErr := discoverOpenBotSchema(ctx, sqlite3Bin, dataRoot, dbPath, timeout)
+	if schemaErr != nil {
+		return nil, schemaErr
+	}
+	if !schema.tables["projection_agents"] {
+		return nil, nil
+	}
+
+	sqlScript := buildOpenBotDiscoverySQL(schema)
+	if sqlScript == "" {
+		return nil, nil
+	}
+	rows, qErr := queryOpenBotSQLite(ctx, sqlite3Bin, dataRoot, dbPath, sqlScript, timeout)
+	if qErr != nil {
+		return nil, qErr
+	}
+
+	skillsCount := 0
+	wsDir, _ := resolveOpenBotWorkspaceDir(cleanDataDir, opts.WorkspaceDir)
+	if wsDir != "" {
+		skillsCount = countOpenBotWorkspaceSkills(wsDir)
+	}
+
+	return parseOpenBotDiscoveryRows(rows, strings.TrimSpace(opts.ExternalID), skillsCount, detectedAt), nil
+}
+
+func countOpenBotWorkspaceSkills(wsDir string) int {
+	if wsDir == "" || strings.ContainsRune(wsDir, 0) {
+		return 0
+	}
+	wsRoot, err := safefs.OpenRootNoSymlinkAncestors(wsDir)
+	if err != nil {
+		return 0
+	}
+	defer closeQuiet(wsRoot)
+
+	seen := make(map[string]struct{})
+	for _, relDir := range [...]string{".agents/skills", ".claude/skills"} {
+		names, _ := readWorkspaceSkillNames(wsRoot, relDir)
+		for _, n := range names {
+			seen[strings.ToLower(n)] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+func buildOpenBotDiscoverySQL(schema openbotSchema) string {
+	var sql strings.Builder
+
+	// Select strictly metadata columns + bounded agent_json fallback; NEVER select system_prompt or instructions.
+	if schema.tables["projection_agents"] {
+		sql.WriteString(buildBoundedSelect("agent_meta", "projection_agents", schema.cols["projection_agents"], []colCap{
+			{name: "id", maxChars: openbotMaxMetaColChars},
+			{name: "agent_id", maxChars: openbotMaxMetaColChars},
+			{name: "slug", maxChars: openbotMaxMetaColChars},
+			{name: "name", maxChars: openbotMaxMetaColChars},
+			{name: "display_name", maxChars: openbotMaxMetaColChars},
+			{name: "role", maxChars: openbotMaxMetaColChars},
+			{name: "description", maxChars: openbotMaxMetaColChars},
+			{name: "model", maxChars: openbotMaxMetaColChars},
+			{name: "provider", maxChars: openbotMaxMetaColChars},
+			{name: "status", maxChars: openbotMaxMetaColChars},
+			{name: "agent_json", maxChars: openbotMaxAgentJSONChars},
+			{name: "updated_at", maxChars: openbotMaxMetaColChars},
+		}, coreagents.MaxDiscoveredAgentsPerMachine))
+	}
+
+	writeCountQuery := func(tag, table string) {
+		if !schema.tables[table] {
+			return
+		}
+		cols := schema.cols[table]
+		whereClause := ""
+		if cols["deleted_at"] {
+			whereClause = " WHERE deleted_at IS NULL"
+		}
+		if cols["agent_id"] {
+			fmt.Fprintf(&sql, "SELECT '%s' AS _k, COALESCE(CAST(agent_id AS TEXT), '') AS agent_id, COUNT(*) AS cnt FROM %s%s GROUP BY COALESCE(CAST(agent_id AS TEXT), '') LIMIT %d;\n",
+				tag, table, whereClause, openbotAgentsLimit)
+		} else {
+			fmt.Fprintf(&sql, "SELECT '%s' AS _k, '' AS agent_id, COUNT(*) AS cnt FROM %s%s;\n",
+				tag, table, whereClause)
+		}
+	}
+
+	writeCountQuery("cnt_agent_mem", "projection_agent_memories")
+	writeCountQuery("cnt_chan_mem", "projection_channel_memories")
+	writeCountQuery("cnt_agent_rt", "projection_agent_routines")
+	writeCountQuery("cnt_chan_rt", "projection_channel_routines")
+	writeCountQuery("cnt_mcp", "projection_mcp_servers")
+
+	return sql.String()
+}
+
+// openbotAgentJSONAllowlist strictly limits which keys may be extracted when
+// falling back to projection_agents.agent_json; credential/secret/token keys
+// are silently dropped at decode time.
+type openbotAgentJSONAllowlist struct {
+	ID          string `json:"id"`
+	Slug        string `json:"slug"`
+	Name        string `json:"name"`
+	DisplayName string `json:"display_name"`
+	Role        string `json:"role"`
+	Description string `json:"description"`
+	Model       string `json:"model"`
+	Provider    string `json:"provider"`
+	Status      string `json:"status"`
+}
+
+func parseOpenBotAgentJSONAllowlist(raw string) openbotAgentJSONAllowlist {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > openbotMaxAgentJSONChars || !strings.HasPrefix(trimmed, "{") {
+		return openbotAgentJSONAllowlist{}
+	}
+	var parsed openbotAgentJSONAllowlist
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return openbotAgentJSONAllowlist{}
+	}
+	scrub := func(s string) string {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return ""
+		}
+		if _, hasSecret := secret.FirstLine(s); hasSecret || secret.LooksLikeSecret(s) {
+			return ""
+		}
+		return s
+	}
+	return openbotAgentJSONAllowlist{
+		ID:          scrub(parsed.ID),
+		Slug:        scrub(parsed.Slug),
+		Name:        scrub(parsed.Name),
+		DisplayName: scrub(parsed.DisplayName),
+		Role:        scrub(parsed.Role),
+		Description: scrub(parsed.Description),
+		Model:       scrub(parsed.Model),
+		Provider:    scrub(parsed.Provider),
+		Status:      scrub(parsed.Status),
+	}
+}
+
+func parseOpenBotDiscoveryRows(rows []map[string]any, filterExtID string, skillsCount int, detectedAt int64) []coreagents.DiscoveredAgent {
+	type agentMeta struct {
+		id          string
+		slug        string
+		displayName string
+		role        string
+	}
+	var (
+		agentsList  []agentMeta
+		memByAgent  = make(map[string]int)
+		rtByAgent   = make(map[string]int)
+		mcpByAgent  = make(map[string]int)
+		unscopedMem int
+		unscopedRT  int
+		unscopedMCP int
+	)
+
+	parseCount := func(row map[string]any) int {
+		raw := strings.TrimSpace(mapStr(row, "cnt"))
+		if raw == "" {
+			return 0
+		}
+		var n int
+		if _, err := fmt.Sscanf(raw, "%d", &n); err != nil || n < 0 {
+			return 0
+		}
+		return n
+	}
+
+	for _, row := range rows {
+		switch mapStr(row, "_k") {
+		case "agent_meta":
+			fallback := parseOpenBotAgentJSONAllowlist(mapStr(row, "agent_json"))
+			id := firstNonEmpty(mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID)
+			slug := firstNonEmpty(mapStr(row, "slug"), fallback.Slug)
+			displayName := firstNonEmpty(
+				mapStr(row, "display_name"),
+				mapStr(row, "name"),
+				fallback.DisplayName,
+				fallback.Name,
+				slug,
+				id,
+			)
+			role := firstNonEmpty(mapStr(row, "role"), fallback.Role, mapStr(row, "description"), fallback.Description)
+			if filterExtID != "" && id != filterExtID && slug != filterExtID {
+				continue
+			}
+			agentsList = append(agentsList, agentMeta{
+				id:          id,
+				slug:        slug,
+				displayName: displayName,
+				role:        role,
+			})
+		case "cnt_agent_mem", "cnt_chan_mem":
+			c := parseCount(row)
+			aid := strings.TrimSpace(mapStr(row, "agent_id"))
+			if aid == "" {
+				unscopedMem += c
+			} else {
+				memByAgent[aid] += c
+			}
+		case "cnt_agent_rt", "cnt_chan_rt":
+			c := parseCount(row)
+			aid := strings.TrimSpace(mapStr(row, "agent_id"))
+			if aid == "" {
+				unscopedRT += c
+			} else {
+				rtByAgent[aid] += c
+			}
+		case "cnt_mcp":
+			c := parseCount(row)
+			aid := strings.TrimSpace(mapStr(row, "agent_id"))
+			if aid == "" {
+				unscopedMCP += c
+			} else {
+				mcpByAgent[aid] += c
+			}
+		}
+	}
+
+	if len(agentsList) == 0 {
+		return nil
+	}
+
+	slices.SortFunc(agentsList, func(a, b agentMeta) int {
+		if c := cmp.Compare(a.id, b.id); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.displayName, b.displayName)
+	})
+
+	usedSlugs := make(map[kernel.Slug]struct{}, len(agentsList))
+	out := make([]coreagents.DiscoveredAgent, 0, len(agentsList))
+	for _, ag := range agentsList {
+		slugSeed := firstNonEmpty(ag.slug, ag.displayName)
+		suggested := coreagents.DeriveWorkspaceSlug(slugSeed, ag.id, usedSlugs)
+		usedSlugs[suggested] = struct{}{}
+
+		notes := memByAgent[ag.id]
+		routines := rtByAgent[ag.id]
+		mcps := mcpByAgent[ag.id]
+		if len(agentsList) == 1 {
+			notes += unscopedMem
+			routines += unscopedRT
+			mcps += unscopedMCP
+		} else {
+			// Shared unscoped MCP servers apply across agents in the same OpenBot DB.
+			mcps += unscopedMCP
+		}
+
+		out = append(out, coreagents.DiscoveredAgent{
+			Provider:      coreagents.ProviderOpenBot,
+			ExternalID:    ag.id,
+			DisplayName:   ag.displayName,
+			SuggestedSlug: suggested,
+			Role:          ag.role,
+			NotesCount:    notes,
+			SkillsCount:   skillsCount,
+			RoutinesCount: routines,
+			MCPCount:      mcps,
+			CanPush:       false,
+			DetectedAt:    detectedAt,
+		})
+	}
+	return coreagents.SanitizeDiscoveredAgents(out)
 }
 
 // FindSQLite3Binary locates the sqlite3 CLI binary via $PATH or standard system directories.
@@ -472,6 +810,7 @@ func buildOpenBotSnapshotSQL(schema openbotSchema) string {
 			{name: "model", maxChars: openbotMaxMetaColChars},
 			{name: "provider", maxChars: openbotMaxMetaColChars},
 			{name: "status", maxChars: openbotMaxMetaColChars},
+			{name: "agent_json", maxChars: openbotMaxAgentJSONChars},
 			{name: "updated_at", maxChars: openbotMaxMetaColChars},
 		}, openbotAgentsLimit))
 	}
@@ -767,16 +1106,17 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 				truncated = true
 				continue
 			}
+			fallback := parseOpenBotAgentJSONAllowlist(mapStr(row, "agent_json"))
 			item := openbotAgentRow{
-				id:           firstNonEmpty(mapStr(row, "agent_id"), mapStr(row, "id")),
-				slug:         strings.TrimSpace(mapStr(row, "slug")),
-				name:         firstNonEmpty(mapStr(row, "display_name"), mapStr(row, "name"), mapStr(row, "slug"), mapStr(row, "id")),
-				description:  strings.TrimSpace(mapStr(row, "description")),
-				role:         strings.TrimSpace(mapStr(row, "role")),
+				id:           firstNonEmpty(mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
+				slug:         firstNonEmpty(mapStr(row, "slug"), fallback.Slug),
+				name:         firstNonEmpty(mapStr(row, "display_name"), mapStr(row, "name"), fallback.DisplayName, fallback.Name, mapStr(row, "slug"), fallback.Slug, mapStr(row, "id"), fallback.ID),
+				description:  firstNonEmpty(mapStr(row, "description"), fallback.Description),
+				role:         firstNonEmpty(mapStr(row, "role"), fallback.Role),
 				instructions: firstNonEmpty(mapStr(row, "system_prompt"), mapStr(row, "instructions")),
-				model:        strings.TrimSpace(mapStr(row, "model")),
-				provider:     strings.TrimSpace(mapStr(row, "provider")),
-				status:       strings.TrimSpace(mapStr(row, "status")),
+				model:        firstNonEmpty(mapStr(row, "model"), fallback.Model),
+				provider:     firstNonEmpty(mapStr(row, "provider"), fallback.Provider),
+				status:       firstNonEmpty(mapStr(row, "status"), fallback.Status),
 				updatedAt:    strings.TrimSpace(mapStr(row, "updated_at")),
 			}
 			if filterExtID != "" && item.id != filterExtID && item.slug != filterExtID {

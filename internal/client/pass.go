@@ -801,6 +801,7 @@ func finishPass(paths Paths, cfg Config, next State, failed bool, changed *uint6
 		MissingRequires:         catalog.SanitizeMissingRequires(out.missingRequires),
 		MemoryOutside:           BuildOutsideMemorySummaries(paths, cfg, next),
 		CookieDomainsDiscovered: BuildDiscoveredCookieDomains(paths.Home, cfg),
+		AgentsDiscovered:        BuildDiscoveredAgents(paths.Home, cfg),
 	}
 
 	return PassResult{
