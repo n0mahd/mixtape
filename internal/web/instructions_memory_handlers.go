@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -61,6 +62,115 @@ func humanDecimalBytes(n uint64) string {
 
 func instructionDOM(scopeKey, fileName string) string {
 	return webviews.InstructionDOM(scopeKey, fileName)
+}
+
+const (
+	instrSizeWarnBytes      = 16 * 1024
+	instrCodexApproachBytes = 24 * 1024
+	instrCodexCapBytes      = 32 * 1024
+)
+
+type instructionSizeReadout struct {
+	label   string
+	title   string
+	summary string
+	hint    string
+	warn    bool
+}
+
+func formatInstructionBytes(n int) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	if n < 1024*1024 {
+		tenths := (n*10 + 512) / 1024
+		if tenths >= 1000 {
+			return fmt.Sprintf("%d KB", (tenths+5)/10)
+		}
+		return fmt.Sprintf("%d.%d KB", tenths/10, tenths%10)
+	}
+	tenths := (n*10 + 512*1024) / (1024 * 1024)
+	return fmt.Sprintf("%d.%d MB", tenths/10, tenths%10)
+}
+
+func formatExactBytes(n int) string {
+	digits := strconv.Itoa(n)
+	var b strings.Builder
+	b.Grow(len(digits) + len(digits)/3)
+	for i := 0; i < len(digits); i++ {
+		if i > 0 && (len(digits)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte(digits[i])
+	}
+	return b.String()
+}
+
+func countTextLines(text string) int {
+	if text == "" {
+		return 0
+	}
+	n := strings.Count(text, "\n")
+	if !strings.HasSuffix(text, "\n") {
+		n++
+	}
+	return n
+}
+
+func computeInstructionSizeReadout(text string) instructionSizeReadout {
+	sizeBytes := len(text)
+	lines := countTextLines(text)
+	label := formatInstructionBytes(sizeBytes)
+	exact := formatExactBytes(sizeBytes)
+	lineWord := "lines"
+	if lines == 1 {
+		lineWord = "line"
+	}
+	var hint string
+	switch {
+	case sizeBytes >= instrCodexCapBytes:
+		hint = "Exceeds Codex's 32 KB default cap — consider pruning"
+	case sizeBytes >= instrCodexApproachBytes:
+		hint = "Approaching Codex's 32 KB limit — consider pruning"
+	case sizeBytes >= instrSizeWarnBytes:
+		hint = "Large instruction file — consider pruning"
+	}
+	title := fmt.Sprintf("%s bytes · %d %s", exact, lines, lineWord)
+	if hint != "" {
+		title += " — " + hint
+	}
+	summary := fmt.Sprintf("%s · %d %s", label, lines, lineWord)
+	if sizeBytes >= 1024 {
+		summary = fmt.Sprintf("%s · %s bytes · %d %s", label, exact, lines, lineWord)
+	}
+	return instructionSizeReadout{
+		label:   label,
+		title:   title,
+		summary: summary,
+		hint:    hint,
+		warn:    sizeBytes >= instrSizeWarnBytes,
+	}
+}
+
+func instructionBridgeHint(file string, k kernel.HarnessKind, hasRealAgentsMD, hasClaudeMD bool) string {
+	bridge, ok := catalog.BridgeForProjectInstruction(file, k)
+	if !ok {
+		return ""
+	}
+	switch b := bridge.(type) {
+	case catalog.BridgeSymlink:
+		if b.LinkName == "AGENTS.md" && hasRealAgentsMD {
+			return ""
+		}
+		return fmt.Sprintf("Local git-excluded %s → %s", b.LinkName, b.Target)
+	case catalog.BridgeClaudeImport:
+		if b.FileName == "CLAUDE.md" && hasClaudeMD {
+			return ""
+		}
+		return fmt.Sprintf("Local git-excluded %s (@%s)", b.FileName, b.ImportTarget)
+	default:
+		return ""
+	}
 }
 
 func (s *Server) buildInstructionPlace(snap *hubapi.Snapshot, scopeStr, file, back string) (webviews.InstructionPlace, []webviews.AgentMark) {
@@ -182,7 +292,6 @@ func (s *Server) buildInstructionPlace(snap *hubapi.Snapshot, scopeStr, file, ba
 					}
 				}
 			}
-			_ = hasRealAgentsMD
 			rule, _ := snap.Catalog.Placements.Instructions.ProjectInstructionRule(scopeStr, file)
 			isOff := rule != nil && slices.Contains(rule.Off, k)
 			isBridged := (rule != nil && slices.Contains(rule.Bridge, k)) || (file == "CLAUDE.md" && agentsIsBridge)
@@ -191,6 +300,7 @@ func (s *Server) buildInstructionPlace(snap *hubapi.Snapshot, scopeStr, file, ba
 			if snap.Catalog.Placements.Instructions.ClaudeReadsAgentsMd != nil {
 				claudePref = *snap.Catalog.Placements.Instructions.ClaudeReadsAgentsMd
 			}
+			bridgeHint := instructionBridgeHint(file, k, hasRealAgentsMD, hasClaudeMD)
 
 			switch file {
 			case "CLAUDE.md":
@@ -219,13 +329,14 @@ func (s *Server) buildInstructionPlace(snap *hubapi.Snapshot, scopeStr, file, ba
 					})
 				} else if isOff {
 					switches = append(switches, webviews.InstructionSwitch{
-						ID:       k.ID(),
-						Name:     webviews.ShortHarnessName(k),
-						Icon:     webviews.AgentMarkSVG(k),
-						On:       false,
-						NextMode: "on",
-						State:    "off (ignored)",
-						Class:    "muted",
+						ID:         k.ID(),
+						Name:       webviews.ShortHarnessName(k),
+						Icon:       webviews.AgentMarkSVG(k),
+						On:         false,
+						NextMode:   "on",
+						State:      "off (ignored)",
+						Class:      "muted",
+						BridgeHint: bridgeHint,
 					})
 				} else {
 					switches = append(switches, webviews.InstructionSwitch{
@@ -237,6 +348,7 @@ func (s *Server) buildInstructionPlace(snap *hubapi.Snapshot, scopeStr, file, ba
 						CanSilence: true,
 						State:      "doesn't read CLAUDE.md",
 						Class:      "warn",
+						BridgeHint: bridgeHint,
 					})
 				}
 			case "AGENTS.md":
@@ -255,13 +367,14 @@ func (s *Server) buildInstructionPlace(snap *hubapi.Snapshot, scopeStr, file, ba
 						})
 					} else if isOff {
 						switches = append(switches, webviews.InstructionSwitch{
-							ID:       k.ID(),
-							Name:     webviews.ShortHarnessName(k),
-							Icon:     webviews.AgentMarkSVG(k),
-							On:       false,
-							NextMode: "on",
-							State:    "off (ignored)",
-							Class:    "muted",
+							ID:         k.ID(),
+							Name:       webviews.ShortHarnessName(k),
+							Icon:       webviews.AgentMarkSVG(k),
+							On:         false,
+							NextMode:   "on",
+							State:      "off (ignored)",
+							Class:      "muted",
+							BridgeHint: bridgeHint,
 						})
 					} else {
 						switches = append(switches, webviews.InstructionSwitch{
@@ -273,6 +386,7 @@ func (s *Server) buildInstructionPlace(snap *hubapi.Snapshot, scopeStr, file, ba
 							CanSilence: true,
 							State:      "doesn't read AGENTS.md",
 							Class:      "warn",
+							BridgeHint: bridgeHint,
 						})
 					}
 				} else {
@@ -300,6 +414,18 @@ func (s *Server) buildInstructionPlace(snap *hubapi.Snapshot, scopeStr, file, ba
 						Locked:   "Claude Code reads CLAUDE.local.md directly.",
 						State:    "reads it directly",
 						Class:    "ok",
+					})
+				} else if bridgeHint != "" {
+					switches = append(switches, webviews.InstructionSwitch{
+						ID:         k.ID(),
+						Name:       webviews.ShortHarnessName(k),
+						Icon:       webviews.AgentMarkSVG(k),
+						On:         isBridged,
+						NextMode:   map[bool]string{true: "off", false: "on"}[isBridged],
+						CanSilence: !isBridged && !isOff,
+						State:      map[bool]string{true: "reads via Mixtape bridge", false: "doesn't read " + file}[isBridged],
+						Class:      map[bool]string{true: "ok", false: "warn"}[isBridged],
+						BridgeHint: map[bool]string{true: "", false: bridgeHint}[isBridged],
 					})
 				}
 			}
@@ -448,7 +574,7 @@ func (s *Server) handleInstructionsPageInner(w http.ResponseWriter, r *http.Requ
 		href := fmt.Sprintf("/instructions/%s/%s", sKey, inst.FileName)
 		ackKey := "instruction:" + sKey + ":" + inst.FileName
 		risk := webviews.RiskForItem(inst.Flags, ackKey, href, snap.DismissedFlags)
-		sizeBytes := len(inst.Body.Raw())
+		sr := computeInstructionSizeReadout(string(inst.Body.Raw()))
 		backURL := "/instructions"
 		if activeScope != "global" {
 			backURL = "/instructions?scope=" + url.QueryEscape(activeScope)
@@ -466,8 +592,9 @@ func (s *Server) handleInstructionsPageInner(w http.ResponseWriter, r *http.Requ
 			Editable:   true,
 			Flag:       rowFlag,
 			Risk:       risk,
-			SizeLabel:  humanDecimalBytes(uint64(sizeBytes)), // #nosec G115 -- non-negative slice length
-			SizeWarn:   sizeBytes > 32*1024,
+			SizeLabel:  sr.label,
+			SizeTitle:  sr.title,
+			SizeWarn:   sr.warn,
 			Marks:      marks,
 			Place:      place,
 		}
@@ -807,6 +934,7 @@ func (s *Server) handleInstructionDetail(w http.ResponseWriter, r *http.Request)
 			claudeOpt = buildClaudeOption(snap, "", href)
 		}
 	}
+	sr := computeInstructionSizeReadout(raw)
 	s.renderPage(w, "instruction.html", webviews.InstructionPage{
 		Page: page,
 		V: webviews.InstructionDetail{
@@ -815,8 +943,9 @@ func (s *Server) handleInstructionDetail(w http.ResponseWriter, r *http.Request)
 			BodyHTML:    webviews.RenderMarkdown(raw, nil),
 			RawMarkdown: raw,
 			Risk:        risk,
-			SizeSummary: humanDecimalBytes(uint64(len(raw))), // #nosec G115 -- non-negative string length
-			SizeWarn:    len(raw) > 32*1024,
+			SizeSummary: sr.summary,
+			SizeHint:    sr.hint,
+			SizeWarn:    sr.warn,
 			Place:       place,
 			Claude:      claudeOpt,
 			Actions:     actions,
@@ -1170,10 +1299,28 @@ func (s *Server) handleInstructionConfirm(w http.ResponseWriter, r *http.Request
 			return
 		}
 		hasRealAgents := false
-		if !isLocalBridgeAgentsMD(projRoot, "AGENTS.md") {
+		agentsIsBridge := isLocalBridgeAgentsMD(projRoot, "AGENTS.md")
+		if !agentsIsBridge {
 			if fi, stErr := os.Lstat(filepath.Join(projRoot, "AGENTS.md")); stErr == nil && fi.Mode().IsRegular() {
 				hasRealAgents = true
 			}
+		}
+		claudePref := catalog.ClaudeAgentsMdWhenNoClaudeMd
+		if snap.Catalog.Placements.Instructions.ClaudeReadsAgentsMd != nil {
+			claudePref = *snap.Catalog.Placements.Instructions.ClaudeReadsAgentsMd
+		}
+		offerClaude := ""
+		switch claudePref {
+		case catalog.ClaudeAgentsMdNever:
+			offerClaude = "Claude would still skip AGENTS.md: its AGENTS.md option is off."
+		case catalog.ClaudeAgentsMdWhenNoClaudeMd:
+			for _, other := range []string{"CLAUDE.local.md", ".claude/CLAUDE.md"} {
+				if fi, stErr := os.Lstat(filepath.Join(projRoot, filepath.FromSlash(other))); stErr == nil && fi.Mode().IsRegular() {
+					offerClaude = fmt.Sprintf("Claude would still skip AGENTS.md here while %s is there.", other)
+					break
+				}
+			}
+		case catalog.ClaudeAgentsMdAlongside:
 		}
 		line := "CLAUDE.md becomes AGENTS.md, so every agent reads it."
 		btn := "Make it AGENTS.md"
@@ -1188,14 +1335,15 @@ func (s *Server) handleInstructionConfirm(w http.ResponseWriter, r *http.Request
 		s.renderPage(w, "instruction_confirm.html", webviews.InstructionConfirmPage{
 			Page: page,
 			C: webviews.InstructionConfirm{
-				Action:  fmt.Sprintf("/instructions/%s/%s/to-agents", scopeStr, file),
-				Lines:   []string{line},
-				Preview: strings.TrimSpace(string(claudeRaw)),
-				Undo:    fmt.Sprintf("One commit in %s; git can undo it.", scopeStr),
-				Back:    href,
-				Button:  btn,
+				Action:      fmt.Sprintf("/instructions/%s/%s/to-agents", scopeStr, file),
+				Lines:       []string{line},
+				Preview:     strings.TrimSpace(string(claudeRaw)),
+				OfferClaude: offerClaude,
+				Undo:        fmt.Sprintf("One commit in %s; git can undo it.", scopeStr),
+				Back:        href,
+				Button:      btn,
 			},
-			SendOnSave: false,
+			SendOnSave: (offerClaude != "" || agentsIsBridge) && page.Sync != nil && page.Sync.On(),
 		})
 		return
 	case "to-global":
@@ -1418,6 +1566,16 @@ func (s *Server) handleInstructionAction(w http.ResponseWriter, r *http.Request)
 		}); cErr != nil {
 			hubapi.WriteChangeError(w, r, cErr)
 			return
+		}
+		if isTruthyFormValue(form.Get("claude")) {
+			if _, pErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), "Let Claude Code read AGENTS.md beside CLAUDE.md", func(pl *catalog.Placements) error {
+				v := catalog.ClaudeAgentsMdAlongside
+				pl.Instructions.ClaudeReadsAgentsMd = &v
+				return nil
+			}); pErr != nil {
+				hubapi.WriteChangeError(w, r, pErr)
+				return
+			}
 		}
 		s.finishSave(w, r, fmt.Sprintf("/instructions/%s/AGENTS.md", scopeStr))
 		return
@@ -1705,6 +1863,66 @@ func (s *Server) handleImportAllInstructions(w http.ResponseWriter, r *http.Requ
 
 // ---------------------------------------------------------------- Memory & Dreaming
 
+type dreamAgentStatus struct {
+	agent     dream.Agent
+	installed *bool
+}
+
+func (s *Server) dreamMachineAgentStatuses(machine string, clients []hubapi.Client, hubHarnesses []catalog.HarnessView) []dreamAgentStatus {
+	var rep *catalog.Report
+	for _, cl := range clients {
+		if strings.EqualFold(cl.Machine, machine) && cl.Report != nil {
+			rep = cl.Report
+			break
+		}
+	}
+	isHub := strings.EqualFold(machine, s.state.HubName)
+	all := dream.AllAgents()
+	out := make([]dreamAgentStatus, 0, len(all))
+	for _, a := range all {
+		kind := a.HarnessKind()
+		var inst *bool
+		if rep != nil {
+			for _, h := range rep.Harnesses {
+				if h.Kind == kind {
+					p := h.Present
+					inst = &p
+					break
+				}
+			}
+		} else if isHub {
+			for _, h := range hubHarnesses {
+				if h.Kind == kind {
+					p := h.Present
+					inst = &p
+					break
+				}
+			}
+		}
+		out = append(out, dreamAgentStatus{agent: a, installed: inst})
+	}
+	return out
+}
+
+func dreamRunViewFromReport(run dream.RunReport) webviews.DreamRunView {
+	notesDelta := ""
+	if run.NotesBefore != nil && run.NotesAfter != nil {
+		notesDelta = fmt.Sprintf("%d → %d notes", *run.NotesBefore, *run.NotesAfter)
+	}
+	mode := run.Mode.DisplayName()
+	if mode == "" {
+		mode = string(run.Mode)
+	}
+	return webviews.DreamRunView{
+		Date:       formatDay(run.At),
+		Mode:       mode,
+		Machine:    run.Machine,
+		Summary:    run.Summary,
+		NotesDelta: notesDelta,
+		OK:         run.OK,
+	}
+}
+
 func (s *Server) buildDreamView() webviews.DreamView {
 	cfg := hubapi.ReadDreamConfig(s.state.Sources.Knowledge)
 	scopeRow := func(id, label, desc, field string, cur dream.ScopeMode) webviews.DreamScopeRow {
@@ -1721,49 +1939,130 @@ func (s *Server) buildDreamView() webviews.DreamView {
 		}
 	}
 	scopes := []webviews.DreamScopeRow{
-		scopeRow("memory", "Memory", "Consolidate notes, merge duplicates, and prune stale memory.", "scope_memory", cfg.Scopes.Memory),
-		scopeRow("instructions", "Instructions", "Prune obsolete rules and lighten instruction files.", "scope_instructions", cfg.Scopes.Instructions),
-		scopeRow("skills", "Skills", "Refine and consolidate skills after repeated corrections.", "scope_skills", cfg.Scopes.Skills),
+		scopeRow("memory", "Memory", "Merges notes, fixes conflicts, and prunes stale facts.", "scope_memory", cfg.Scopes.Memory),
+		scopeRow("instructions", "Instructions", "Updates global rules and trims outdated workarounds.", "scope_instructions", cfg.Scopes.Instructions),
+		scopeRow("skills", "Skills", "Refines skill guides. Skills with scripts always go to Proposals.", "scope_skills", cfg.Scopes.Skills),
 	}
-	cadences := []webviews.Choice{
-		{Value: "sessions", Label: "After N sessions", Checked: cfg.Cadence == dream.CadenceSessions},
-		{Value: "daily", Label: "Daily", Checked: cfg.Cadence == dream.CadenceDaily},
-		{Value: "weekly", Label: "Weekly", Checked: cfg.Cadence == dream.CadenceWeekly},
-	}
-	isAgent := func(a dream.Agent) bool {
-		return cfg.Agent != nil && *cfg.Agent == a
-	}
-	agents := []webviews.DreamAgentChoice{
-		{Value: "claude-code", Name: "Claude Code", Label: "Claude Code", Checked: isAgent(dream.AgentClaudeCode)},
-		{Value: "codex", Name: "Codex", Label: "Codex", Checked: isAgent(dream.AgentCodex)},
-		{Value: "opencode", Name: "OpenCode", Label: "OpenCode", Checked: isAgent(dream.AgentOpenCode)},
-		{Value: "antigravity", Name: "Antigravity", Label: "Antigravity", Checked: isAgent(dream.AgentAntigravity)},
-	}
-	var machines []webviews.DreamMachineChoice
-	for _, m := range s.state.KnownMachines() {
-		checked := cfg.Machine != nil && strings.EqualFold(*cfg.Machine, m)
-		machines = append(machines, webviews.DreamMachineChoice{
-			Value:   m,
-			Label:   m,
-			Checked: checked,
+	allCadences := dream.AllCadences()
+	cadences := make([]webviews.Choice, 0, len(allCadences))
+	for _, c := range allCadences {
+		cadences = append(cadences, webviews.Choice{
+			Value:   c.ID(),
+			Label:   c.ChoiceLabel(),
+			Checked: c == cfg.Cadence,
 		})
 	}
+
+	var clients []hubapi.Client
+	if s.state.Writer != nil {
+		clients = s.state.Writer.Clients.List()
+	}
+	var hubHarnesses []catalog.HarnessView
+	if mf, err := s.state.MachineFacts(); err == nil && mf != nil {
+		hubHarnesses = mf.Harnesses
+	}
+
+	var machineNames []string
+	seenMach := map[string]struct{}{}
+	addMach := func(name string) {
+		low := strings.ToLower(strings.TrimSpace(name))
+		if low == "" {
+			return
+		}
+		if _, exists := seenMach[low]; exists {
+			return
+		}
+		seenMach[low] = struct{}{}
+		machineNames = append(machineNames, name)
+	}
+	for _, cl := range clients {
+		addMach(cl.Machine)
+	}
+	if cfg.Machine != nil && *cfg.Machine != "" {
+		addMach(*cfg.Machine)
+	}
+	sort.Slice(machineNames, func(i, j int) bool {
+		return strings.ToLower(machineNames[i]) < strings.ToLower(machineNames[j])
+	})
+
+	machines := make([]webviews.DreamMachineChoice, 0, len(machineNames)+1)
+	machines = append(machines, webviews.DreamMachineChoice{
+		Value:   "",
+		Label:   "Manual only (no machine)",
+		Checked: cfg.Machine == nil || *cfg.Machine == "",
+	})
+	var selectedMachine string
+	var activeStatuses []dreamAgentStatus
+	for _, m := range machineNames {
+		checked := cfg.Machine != nil && strings.EqualFold(*cfg.Machine, m)
+		statuses := s.dreamMachineAgentStatuses(m, clients, hubHarnesses)
+		var installedIDs, missingIDs []string
+		for _, st := range statuses {
+			if st.installed == nil {
+				continue
+			}
+			if *st.installed {
+				installedIDs = append(installedIDs, st.agent.ID())
+			} else {
+				missingIDs = append(missingIDs, st.agent.ID())
+			}
+		}
+		if checked {
+			selectedMachine = m
+			activeStatuses = statuses
+		}
+		machines = append(machines, webviews.DreamMachineChoice{
+			Value:           m,
+			Label:           m,
+			InstalledAgents: strings.Join(installedIDs, ","),
+			MissingAgents:   strings.Join(missingIDs, ","),
+			Checked:         checked,
+		})
+	}
+	if activeStatuses == nil {
+		for _, a := range dream.AllAgents() {
+			activeStatuses = append(activeStatuses, dreamAgentStatus{agent: a})
+		}
+	}
+
+	agents := make([]webviews.DreamAgentChoice, 0, len(activeStatuses))
+	for _, st := range activeStatuses {
+		lbl := st.agent.DisplayName()
+		if st.installed != nil {
+			if *st.installed {
+				lbl += " (installed)"
+			} else {
+				lbl += " (not installed)"
+			}
+		}
+		agents = append(agents, webviews.DreamAgentChoice{
+			Value:   st.agent.ID(),
+			Name:    st.agent.DisplayName(),
+			Label:   lbl,
+			Checked: cfg.Agent != nil && *cfg.Agent == st.agent,
+		})
+	}
+
+	agentWarning := ""
+	if selectedMachine != "" && cfg.Agent != nil {
+		for _, st := range activeStatuses {
+			if st.agent == *cfg.Agent && st.installed != nil && !*st.installed {
+				agentWarning = fmt.Sprintf("%s isn't installed on %s — pick an installed agent or install it there.", st.agent.DisplayName(), selectedMachine)
+				break
+			}
+		}
+	}
+
 	var recentRuns []webviews.DreamRunView
 	var lastRun *webviews.DreamRunView
 	if s.state.Writer != nil && s.state.Writer.DreamRuns != nil {
-		for _, run := range s.state.Writer.DreamRuns.List() {
-			rv := webviews.DreamRunView{
-				Date:    formatDay(run.At),
-				Mode:    string(run.Mode),
-				Machine: run.Machine,
-				Summary: run.Summary,
-				OK:      run.OK,
+		runs := s.state.Writer.DreamRuns.List()
+		if len(runs) > 0 {
+			lr := dreamRunViewFromReport(runs[0])
+			lastRun = &lr
+			for _, run := range runs[1:] {
+				recentRuns = append(recentRuns, dreamRunViewFromReport(run))
 			}
-			recentRuns = append(recentRuns, rv)
-		}
-		if len(recentRuns) > 0 {
-			cp := recentRuns[0]
-			lastRun = &cp
 		}
 	}
 	dreamModeLabel := func(m dream.ScopeMode) string {
@@ -1789,10 +2088,11 @@ func (s *Server) buildDreamView() webviews.DreamView {
 		AnyScopeActive:   cfg.Scopes.Memory != dream.ScopeOff || cfg.Scopes.Instructions != dream.ScopeOff || cfg.Scopes.Skills != dream.ScopeOff,
 		Scopes:           scopes,
 		Cadences:         cadences,
-		UsesSessions:     cfg.Cadence == dream.CadenceSessions,
+		UsesSessions:     cfg.Cadence.UsesSessions(),
 		SessionThreshold: int(cfg.SessionThreshold),
 		Machines:         machines,
 		Agents:           agents,
+		AgentWarning:     agentWarning,
 		DeepIntervalDays: int(cfg.DeepIntervalDays),
 		LastRun:          lastRun,
 		RecentRuns:       recentRuns,
@@ -1893,15 +2193,22 @@ func (s *Server) handleMemoryPageInner(w http.ResponseWriter, r *http.Request) {
 		hostSet  = map[string]struct{}{}
 		kindSet  = map[string]struct{}{}
 	)
-	if !isProject {
-		allNotes = snap.Catalog.Memory
-		for _, n := range allNotes {
-			if n.Host != "" && n.Host != "all" {
-				hostSet[n.Host] = struct{}{}
+	for _, n := range snap.Catalog.Memory {
+		if !isProject {
+			if !n.Scope.IsGlobal() {
+				continue
 			}
-			if lbl := n.Kind.Label(); lbl != "" {
-				kindSet[lbl] = struct{}{}
+		} else {
+			if n.Scope.IsGlobal() || n.Scope.Project.String() != activeScope {
+				continue
 			}
+		}
+		allNotes = append(allNotes, n)
+		if n.Host != "" && n.Host != "all" {
+			hostSet[n.Host] = struct{}{}
+		}
+		if lbl := n.Kind.Label(); lbl != "" {
+			kindSet[lbl] = struct{}{}
 		}
 	}
 
@@ -1922,7 +2229,7 @@ func (s *Server) handleMemoryPageInner(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var kinds []webviews.Choice
-	if !isProject && len(kindSet) > 0 {
+	if len(kindSet) > 0 {
 		kinds = append(kinds, webviews.Choice{Value: "all", Label: "All", Checked: kindFilter == "all"})
 		kindNames := make([]string, 0, len(kindSet))
 		for k := range kindSet {
@@ -1940,18 +2247,23 @@ func (s *Server) handleMemoryPageInner(w http.ResponseWriter, r *http.Request) {
 		if q != "" && !strings.Contains(strings.ToLower(n.Name+" "+n.Description), strings.ToLower(q)) {
 			continue
 		}
-		if hostFilter == "shared" && n.Host != "" && n.Host != "all" {
-			continue
-		}
-		if hostFilter != "all" && hostFilter != "shared" && n.Host != hostFilter {
-			continue
+		if !isProject {
+			if hostFilter == "shared" && n.Host != "" && n.Host != "all" {
+				continue
+			}
+			if hostFilter != "all" && hostFilter != "shared" && n.Host != hostFilter {
+				continue
+			}
 		}
 		kLbl := n.Kind.Label()
 		if kindFilter != "all" && !strings.EqualFold(kLbl, kindFilter) {
 			continue
 		}
-		href := "/memory/" + n.Name
+		href := memoryNoteHref(n)
 		ackKey := "memory:" + n.Name
+		if !n.Scope.IsGlobal() {
+			ackKey = "memory:" + n.Scope.Project.String() + ":" + n.Name
+		}
 		risk := webviews.RiskForItem(n.Flags, ackKey, href, snap.DismissedFlags)
 		var srcMark *webviews.AgentMark
 		if n.KeptBy != nil {
@@ -1964,6 +2276,10 @@ func (s *Server) handleMemoryPageInner(w http.ResponseWriter, r *http.Request) {
 		if n.Host != "" && n.Host != "all" {
 			displayHost = n.Host
 		}
+		kindClass := "plain"
+		if _, isUnknown := n.Kind.(catalog.MemoryKindUnknown); isUnknown {
+			kindClass = "warn"
+		}
 		rows = append(rows, webviews.MemoryRow{
 			Name:        n.Name,
 			File:        n.File,
@@ -1973,7 +2289,28 @@ func (s *Server) handleMemoryPageInner(w http.ResponseWriter, r *http.Request) {
 			Risk:        risk,
 			Host:        displayHost,
 			Kind:        kLbl,
+			KindClass:   kindClass,
 		})
+	}
+	var allKeptBy *webviews.AgentMark
+	if len(allNotes) > 0 {
+		allOutside := true
+		var firstKept *kernel.HarnessKind
+		for i := range allNotes {
+			if allNotes[i].KeptBy == nil {
+				allOutside = false
+				break
+			}
+			if firstKept == nil {
+				firstKept = allNotes[i].KeptBy
+			}
+		}
+		if allOutside && firstKept != nil {
+			allKeptBy = &webviews.AgentMark{
+				Icon:  webviews.AgentMarkSVG(*firstKept),
+				Label: webviews.ShortHarnessName(*firstKept) + "'s notes",
+			}
+		}
 	}
 
 	var outGroups []webviews.OutsideNoteGroup
@@ -2102,17 +2439,22 @@ func (s *Server) handleMemoryPageInner(w http.ResponseWriter, r *http.Request) {
 		page.Flash = "Declined."
 	}
 	isFiltered := q != "" || hostFilter != "all" || kindFilter != "all"
+	listBack := "/memory"
+	if isProject {
+		listBack = "/memory?scope=" + url.QueryEscape(projectSlug)
+	}
 	s.renderPageForRequest(w, r, "memory.html", page, webviews.MemoryPage{
 		Page: page,
 		V: webviews.MemoryList{
 			Q:          q,
-			Select:     selectMode,
+			Select:     selectMode && !isProject,
 			SelectHref: "/memory?select=1",
-			Back:       "/memory",
+			Back:       listBack,
 			Project:    projectSlug,
 			Total:      len(allNotes),
 			Hosts:      hosts,
 			Kinds:      kinds,
+			KeptBy:     allKeptBy,
 			Rows:       rows,
 			IsFiltered: isFiltered,
 		},
@@ -2385,14 +2727,21 @@ func (s *Server) handleMemoryDetail(w http.ResponseWriter, r *http.Request) {
 		s.handleNotFound(w, r)
 		return
 	}
-	href := "/memory/" + name
+	href := memoryNoteHref(*note)
 	page := s.buildPage(r.Header, "/memory", name, snap, "global", false)
 	page.BackHref = "/memory"
+	if !note.Scope.IsGlobal() {
+		page.BackHref = "/memory?scope=" + url.QueryEscape(note.Scope.Project.String())
+	}
 	page.IsDetail = true
 	page.Flash = editFlashFromQuery(r.URL.Query())
 	isOutsideNote := note.KeptBy != nil
 	if page.SignedIn && !isOutsideNote {
-		page.EditHref = href + "/edit"
+		if note.Scope.IsGlobal() {
+			page.EditHref = "/memory/" + name + "/edit"
+		} else {
+			page.EditHref = "/memory/" + name + "/edit?scope=" + url.QueryEscape(note.Scope.Project.String())
+		}
 	}
 	var importAction *webviews.MemoryImport
 	var srcMark *webviews.AgentMark
@@ -2413,6 +2762,9 @@ func (s *Server) handleMemoryDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	raw := string(note.Body.Raw())
 	ackKey := "memory:" + name
+	if !note.Scope.IsGlobal() {
+		ackKey = "memory:" + note.Scope.Project.String() + ":" + name
+	}
 	risk := webviews.RiskForItem(note.Flags, ackKey, href, snap.DismissedFlags)
 	links := make([]webviews.LinkRow, 0, len(note.Links))
 	for _, l := range note.Links {
@@ -2815,6 +3167,33 @@ func (s *Server) handleMemoryBulk(w http.ResponseWriter, r *http.Request) {
 	s.finishSave(w, r, back)
 }
 
+func memoryNoteHref(n catalog.MemoryPage) string {
+	if n.Scope.IsGlobal() {
+		return "/memory/" + n.Name
+	}
+	return "/memory/" + n.Name + "?scope=" + url.QueryEscape(n.Scope.Project.String())
+}
+
+func isTruthyFormValue(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "on", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseDreamBoolField(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "on", "true":
+		return true, true
+	case "0", "off", "false":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 func (s *Server) handleSaveDreamMemory(w http.ResponseWriter, r *http.Request) {
 	form, sessKey, ok := s.requireOwnerForm(w, r)
 	if !ok {
@@ -2824,7 +3203,7 @@ func (s *Server) handleSaveDreamMemory(w http.ResponseWriter, r *http.Request) {
 		s.refuseAgentScopeWrite(w, r)
 		return
 	}
-	s.saveDreamFormValues(w, r, form, sessKey, "/memory")
+	s.saveDreamFormValues(w, r, form, sessKey, "/memory#dreaming")
 }
 
 func (s *Server) handleSaveDreamSettings(w http.ResponseWriter, r *http.Request) {
@@ -2832,68 +3211,143 @@ func (s *Server) handleSaveDreamSettings(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	s.saveDreamFormValues(w, r, form, sessKey, "/settings#dream")
+	s.saveDreamFormValues(w, r, form, sessKey, "/settings#dreaming")
 }
 
-func parseDreamScopeMode(raw string, fallback dream.ScopeMode) dream.ScopeMode {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "off":
-		return dream.ScopeOff
-	case "suggest":
-		return dream.ScopeSuggest
-	case "on":
-		return dream.ScopeOn
-	default:
-		return fallback
+func parseDreamScopeField(raw string, current dream.ScopeMode, label string) (dream.ScopeMode, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return current, ""
 	}
+	mode, ok := dream.ParseScopeMode(trimmed)
+	if !ok {
+		return current, fmt.Sprintf("%s mode must be Off, Suggest, or On.", label)
+	}
+	return mode, ""
 }
 
 func (s *Server) saveDreamFormValues(w http.ResponseWriter, r *http.Request, form url.Values, sessKey, defaultNext string) {
+	wantEnabled, validBool := parseDreamBoolField(form.Get("enabled"))
+	if !validBool {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Dreaming must be on or off.")
+		return
+	}
+
 	prev := hubapi.ReadDreamConfig(s.state.Sources.Knowledge)
 	next := prev
-	next.Enabled = form.Get("enabled") == "1" || form.Get("enabled") == "on" || form.Get("enabled") == "true"
-	next.Scopes.Memory = parseDreamScopeMode(form.Get("scope_memory"), prev.Scopes.Memory)
-	next.Scopes.Instructions = parseDreamScopeMode(form.Get("scope_instructions"), prev.Scopes.Instructions)
-	next.Scopes.Skills = parseDreamScopeMode(form.Get("scope_skills"), prev.Scopes.Skills)
-	if !prev.Enabled && next.Enabled {
-		if grant := form.Get("grant"); grant != "" {
-			if !s.state.Writer.Auth.UseGrant(grant, sessKey, confirmDream) {
-				s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to turn on Dreaming.")
+	if wantEnabled {
+		verified := s.state.Writer.Auth.IsVerified(sessKey) ||
+			s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, confirmDream)
+		if !verified {
+			s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with your passkey to turn on or change Dreaming.")
+			return
+		}
+		next.Enabled = true
+
+		if rawCad := strings.TrimSpace(form.Get("cadence")); rawCad != "" {
+			cad, okCad := dream.ParseCadence(rawCad)
+			if !okCad {
+				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Pick a valid Dreaming schedule.")
 				return
 			}
+			next.Cadence = cad
 		}
+		if rawThresh := strings.TrimSpace(form.Get("session_threshold")); rawThresh != "" {
+			n, pErr := strconv.ParseUint(rawThresh, 10, 32)
+			if pErr != nil {
+				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Session count must be a whole number.")
+				return
+			}
+			next.SessionThreshold = uint32(n)
+		}
+		if rawDeep := strings.TrimSpace(form.Get("deep_interval_days")); rawDeep != "" {
+			n, pErr := strconv.ParseUint(rawDeep, 10, 32)
+			if pErr != nil {
+				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Deep audit interval must be a whole number of days.")
+				return
+			}
+			next.DeepIntervalDays = uint32(n)
+		}
+
+		paired := s.state.Writer.Clients.List()
+		findPaired := func(name string) (string, bool) {
+			for _, cl := range paired {
+				if strings.EqualFold(cl.Machine, name) {
+					return cl.Machine, true
+				}
+			}
+			return "", false
+		}
+		isFullUpdate := strings.TrimSpace(form.Get("update")) == "1"
+
+		rawMachine := strings.TrimSpace(form.Get("machine"))
+		switch {
+		case rawMachine == "__none__" || (isFullUpdate && rawMachine == ""):
+			next.Machine = nil
+		case rawMachine == "":
+			if prev.Machine != nil {
+				if matched, found := findPaired(*prev.Machine); found {
+					mCopy := matched
+					next.Machine = &mCopy
+				} else {
+					next.Machine = nil
+				}
+			}
+		default:
+			matched, found := findPaired(rawMachine)
+			if !found {
+				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Pick a paired machine for Dreaming.")
+				return
+			}
+			mCopy := matched
+			next.Machine = &mCopy
+		}
+
+		rawAgent := strings.TrimSpace(form.Get("agent"))
+		switch {
+		case rawAgent == "__none__" || (isFullUpdate && rawAgent == ""):
+			next.Agent = nil
+		case rawAgent == "":
+			next.Agent = prev.Agent
+		default:
+			if rawAgent == "claude" {
+				rawAgent = "claude-code"
+			}
+			a, okA := dream.ParseAgent(rawAgent)
+			if !okA {
+				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Pick a supported Dreaming agent.")
+				return
+			}
+			next.Agent = &a
+		}
+
+		var scMsg string
+		if next.Scopes.Memory, scMsg = parseDreamScopeField(form.Get("scope_memory"), prev.Scopes.Memory, "Memory"); scMsg != "" {
+			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, scMsg)
+			return
+		}
+		if next.Scopes.Instructions, scMsg = parseDreamScopeField(form.Get("scope_instructions"), prev.Scopes.Instructions, "Instructions"); scMsg != "" {
+			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, scMsg)
+			return
+		}
+		if next.Scopes.Skills, scMsg = parseDreamScopeField(form.Get("scope_skills"), prev.Scopes.Skills, "Skills"); scMsg != "" {
+			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, scMsg)
+			return
+		}
+	} else {
+		// Stopping is always 1-click without passkey re-verification; keep saved choices.
+		next.Enabled = false
 	}
-	switch form.Get("cadence") {
-	case "daily":
-		next.Cadence = dream.CadenceDaily
-	case "weekly":
-		next.Cadence = dream.CadenceWeekly
-	case "sessions":
-		next.Cadence = dream.CadenceSessions
-	}
-	switch form.Get("agent") {
-	case "claude", "claude-code":
-		a := dream.AgentClaudeCode
-		next.Agent = &a
-	case "codex":
-		a := dream.AgentCodex
-		next.Agent = &a
-	case "opencode":
-		a := dream.AgentOpenCode
-		next.Agent = &a
-	case "antigravity":
-		a := dream.AgentAntigravity
-		next.Agent = &a
-	}
-	if m := strings.TrimSpace(form.Get("machine")); m != "" {
-		mCopy := m
-		next.Machine = &mCopy
+
+	if vErr := next.Validate(); vErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, vErr.Error())
+		return
 	}
 	if _, err := hubapi.SaveDreamConfig(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), next, prev.Enabled); err != nil {
 		hubapi.WriteChangeError(w, r, err)
 		return
 	}
-	back := form.Get("back")
+	back := strings.TrimSpace(form.Get("back"))
 	if back == "" {
 		back = defaultNext
 	}
@@ -2940,6 +3394,23 @@ func (s *Server) handleImportNote(w http.ResponseWriter, r *http.Request) {
 	}
 	dstRel := fmt.Sprintf("memory/projects/%s/%s", proj, fName)
 	dstFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(dstRel))
+	nextURL := "/memory?done=notes"
+	if sc := strings.TrimSpace(form.Get("scope")); sc != "" && sc != "global" {
+		nextURL = "/memory?scope=" + url.QueryEscape(sc) + "&done=notes"
+	}
+	if existingRaw, exErr := safefs.ReadBoundedRegular(dstFull, 1024*1024); exErr == nil {
+		if bytes.Equal(existingRaw, raw) {
+			s.finishSave(w, r, nextURL)
+			return
+		}
+		if !isTruthyFormValue(form.Get("replace")) {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("Mixtape has another %s for %s. Use this machine's copy, or keep Mixtape's and remove this one by hand.", fName, proj))
+			return
+		}
+	} else if !errors.Is(exErr, os.ErrNotExist) {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Could not check existing note.")
+		return
+	}
 	paths := []string{dstRel}
 	var indexRel string
 	var indexData []byte
@@ -2979,7 +3450,7 @@ func (s *Server) handleImportNote(w http.ResponseWriter, r *http.Request) {
 		hubapi.WriteChangeError(w, r, cErr)
 		return
 	}
-	s.finishSave(w, r, "/memory")
+	s.finishSave(w, r, nextURL)
 }
 
 func (s *Server) handleImportStrayNote(w http.ResponseWriter, r *http.Request) {
@@ -3033,6 +3504,19 @@ func (s *Server) handleImportStrayNote(w http.ResponseWriter, r *http.Request) {
 	slug := strayNoteSlug(folderKey, fName, s.state.Sources.Home)
 	dstRel := fmt.Sprintf("memory/%s.md", slug)
 	dstFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(dstRel))
+	if existingRaw, exErr := safefs.ReadBoundedRegular(dstFull, 1024*1024); exErr == nil {
+		if bytes.Equal(existingRaw, raw) {
+			s.finishSave(w, r, "/memory?done=imported")
+			return
+		}
+		if !isTruthyFormValue(form.Get("replace")) {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("Mixtape already has a Global note memory/%s.md. Use this machine's copy, or keep Mixtape's.", slug))
+			return
+		}
+	} else if !errors.Is(exErr, os.ErrNotExist) {
+		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Could not check existing note.")
+		return
+	}
 	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
 		Kind:    catalog.RepoKnowledge{},
 		Root:    s.state.Sources.Knowledge,
@@ -3251,7 +3735,7 @@ func (s *Server) handleImportAllNotes(w http.ResponseWriter, r *http.Request) {
 	}
 	back := "/memory?done=notes"
 	if scopeProj != "" {
-		back = "/memory?project=" + url.QueryEscape(scopeProj) + "&done=notes"
+		back = "/memory?scope=" + url.QueryEscape(scopeProj) + "&done=notes"
 	}
 	s.finishSave(w, r, back)
 }
