@@ -22,6 +22,10 @@ const (
 	// provider profiles scanned under ~/.t3/userdata/providers/antigravity/.
 	MaxT3AntigravityProfiles = 32
 
+	// maxT3ProviderDirScan caps the number of directory entries read directly
+	// under ~/.t3/userdata/providers/antigravity/.
+	maxT3ProviderDirScan = 1024
+
 	// T3AntigravityProvidersRel is the home-relative directory holding T3 Code's
 	// isolated Antigravity profiles.
 	T3AntigravityProvidersRel = ".t3/userdata/providers/antigravity"
@@ -30,88 +34,158 @@ const (
 )
 
 // T3AntigravityConfigDirs returns the sorted list of T3 Code isolated Antigravity
-// config directories under home (e.g. ~/.t3/userdata/providers/antigravity/<hash>/config),
-// bounded to MaxT3AntigravityProfiles and refusing symlinks at every ancestor and segment.
+// config directories under home (e.g. ~/.t3/userdata/providers/antigravity/<64-hex>/config),
+// bounded to MaxT3AntigravityProfiles, scanning at most 1024 directory entries,
+// enforcing exact 64-lowercase-hex profile directory names, and refusing symlinks
+// at every ancestor and segment under canonical home.
 func T3AntigravityConfigDirs(home string) []string {
-	providers := filepath.Join(home, filepath.FromSlash(T3AntigravityProvidersRel))
-	ok, err := checkNoSymlinksUnder(home, providers, false)
+	if home == "" || hasRawParentTraversal(home) {
+		return nil
+	}
+	canonHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return nil
+	}
+	providers := filepath.Join(canonHome, filepath.FromSlash(T3AntigravityProvidersRel))
+	ok, err := checkNoSymlinksUnder(canonHome, providers, false)
 	if err != nil || !ok {
 		return nil
 	}
-	entries, err := os.ReadDir(providers)
+	pfi, err := os.Lstat(providers)
+	if err != nil || pfi.Mode()&os.ModeSymlink != 0 || !pfi.IsDir() {
+		return nil
+	}
+	dirFile, err := os.Open(providers) // #nosec G304 -- validated symlink-free path under canonHome
 	if err != nil {
+		return nil
+	}
+	entries, readErr := dirFile.ReadDir(maxT3ProviderDirScan)
+	closeQuiet(dirFile)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		return nil
 	}
 	var names []string
 	for _, entry := range entries {
 		name := entry.Name()
-		if !isSafeProfileName(name) {
+		if !isLowerHex64(name) {
 			continue
 		}
 		profilePath := filepath.Join(providers, name)
-		fi, err := os.Lstat(profilePath)
-		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		fi, lerr := os.Lstat(profilePath)
+		if lerr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 			continue
 		}
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	if len(names) > MaxT3AntigravityProfiles {
-		names = names[:MaxT3AntigravityProfiles]
-	}
 
 	var out []string
 	for _, name := range names {
-		cfg := filepath.Join(providers, name, "config")
-		if VerifyT3AntigravityConfigDir(home, cfg) {
-			out = append(out, cfg)
+		if len(out) >= MaxT3AntigravityProfiles {
+			break
 		}
+		canonCfg := filepath.Join(providers, name, "config")
+		okCfg, chkErr := checkNoSymlinksUnder(canonHome, canonCfg, false)
+		if chkErr != nil || !okCfg {
+			continue
+		}
+		cfi, lerr := os.Lstat(canonCfg)
+		if lerr != nil || cfi.Mode()&os.ModeSymlink != 0 || !cfi.IsDir() {
+			continue
+		}
+		out = append(out, filepath.Join(home, filepath.FromSlash(T3AntigravityProvidersRel), name, "config"))
 	}
 	return out
 }
 
 // VerifyT3AntigravityConfigDir reports whether cfg is an existing real directory
-// directly at ~/.t3/userdata/providers/antigravity/<profile>/config with no symlinks
-// along the path from home.
+// directly at ~/.t3/userdata/providers/antigravity/<64-hex>/config with no symlinks
+// along the path from canonical home and no ".." components before cleaning.
 func VerifyT3AntigravityConfigDir(home, cfg string) bool {
-	rel, err := filepath.Rel(home, cfg)
+	if home == "" || cfg == "" || strings.ContainsRune(home, 0) || strings.ContainsRune(cfg, 0) {
+		return false
+	}
+	if hasRawParentTraversal(home) || hasRawParentTraversal(cfg) {
+		return false
+	}
+	canonHome, err := filepath.EvalSymlinks(home)
 	if err != nil {
 		return false
 	}
-	parts := strings.Split(filepath.ToSlash(rel), "/")
-	prefix := strings.Split(T3AntigravityProvidersRel, "/")
-	if len(parts) != len(prefix)+2 {
+	rel, ok := stripRawPathPrefix(home, cfg)
+	if !ok {
+		rel, ok = stripRawPathPrefix(canonHome, cfg)
+	}
+	if !ok || rel == "" {
 		return false
 	}
-	for i, seg := range prefix {
-		if parts[i] != seg {
+	rawParts := strings.Split(filepath.ToSlash(rel), "/")
+	parts := make([]string, 0, len(rawParts))
+	for _, seg := range rawParts {
+		if seg == "" {
+			continue
+		}
+		if seg == "." || seg == ".." {
 			return false
 		}
+		parts = append(parts, seg)
 	}
-	if !isSafeProfileName(parts[len(prefix)]) || parts[len(prefix)+1] != "config" {
+	if len(parts) != 6 ||
+		parts[0] != ".t3" ||
+		parts[1] != "userdata" ||
+		parts[2] != "providers" ||
+		parts[3] != "antigravity" ||
+		!isLowerHex64(parts[4]) ||
+		parts[5] != "config" {
 		return false
 	}
-	ok, err := checkNoSymlinksUnder(home, cfg, false)
-	if err != nil || !ok {
+	canonCfg := filepath.Join(canonHome, parts[0], parts[1], parts[2], parts[3], parts[4], parts[5])
+	okSymlink, chkErr := checkNoSymlinksUnder(canonHome, canonCfg, false)
+	if chkErr != nil || !okSymlink {
 		return false
 	}
-	fi, err := os.Lstat(cfg)
+	fi, err := os.Lstat(canonCfg)
 	if err != nil || fi == nil {
 		return false
 	}
 	return fi.Mode()&os.ModeSymlink == 0 && fi.IsDir()
 }
 
-func isSafeProfileName(name string) bool {
-	if name == "" || name == "." || name == ".." || len(name) > 128 {
+func isLowerHex64(name string) bool {
+	if len(name) != 64 {
 		return false
 	}
-	for _, r := range name {
-		if r == '/' || r == '\\' || r < 0x20 || r == 0x7f {
+	for i := range len(name) {
+		b := name[i]
+		if (b < '0' || b > '9') && (b < 'a' || b > 'f') {
 			return false
 		}
 	}
 	return true
+}
+
+func hasRawParentTraversal(path string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(path), "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func stripRawPathPrefix(prefix, path string) (string, bool) {
+	p := strings.TrimRight(filepath.ToSlash(prefix), "/")
+	s := filepath.ToSlash(path)
+	if p == "" {
+		if !strings.HasPrefix(s, "/") {
+			return "", false
+		}
+		return strings.TrimLeft(s, "/"), true
+	}
+	if !strings.HasPrefix(s, p+"/") {
+		return "", false
+	}
+	return s[len(p)+1:], true
 }
 
 // IsHarnessPresent reports whether the harness described by layout is installed
@@ -153,7 +227,7 @@ func SymlinkPointsToGlobal(path, globalPath string) bool {
 // ScanHarnesses inspects every supported harness's global skills directories,
 // instruction files, and hook configs under srcs.Home.
 func ScanHarnesses(srcs Sources) []catalog.HarnessView {
-	globalAgents := filepath.Join(srcs.Knowledge, "AGENTS.md")
+	globalTargets := globalInstructionTargets(srcs.Home, srcs.Knowledge)
 	layouts := harness.Layouts()
 	views := make([]catalog.HarnessView, 0, len(layouts))
 	for _, layout := range layouts {
@@ -161,14 +235,14 @@ func ScanHarnesses(srcs Sources) []catalog.HarnessView {
 		var skillDirs []catalog.SkillDir
 		for _, rel := range layout.SkillDirs {
 			full := filepath.Join(srcs.Home, filepath.FromSlash(rel))
-			skillDirs = append(skillDirs, scanSkillDir(full, srcs.Display(full), srcs))
+			skillDirs = append(skillDirs, scanSkillDir(full, rel, srcs.Display(full), srcs))
 		}
 		var instructions []catalog.InstructionView
 		for _, rel := range layout.InstructionFiles {
 			full := filepath.Join(srcs.Home, filepath.FromSlash(rel))
 			instructions = append(instructions, catalog.InstructionView{
 				Path: srcs.Display(full),
-				Link: inspectInstructionFile(full, globalAgents, srcs.Home),
+				Link: inspectInstructionFile(full, globalTargets, srcs.Home),
 			})
 		}
 		var hookConfig *string
@@ -249,7 +323,7 @@ func ScanProjects(srcs Sources) []catalog.ProjectView {
 	return views
 }
 
-func scanSkillDir(dir, display string, srcs Sources) catalog.SkillDir {
+func scanSkillDir(dir, relDir, display string, srcs Sources) catalog.SkillDir {
 	fi, err := os.Stat(dir)
 	if err != nil || !fi.IsDir() {
 		return catalog.SkillDir{Path: display, Exists: false}
@@ -262,6 +336,9 @@ func scanSkillDir(dir, display string, srcs Sources) catalog.SkillDir {
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if relDir == ".claude/skills" && IsClaudeNonSkillDir(name, filepath.Join(dir, name)) {
 			continue
 		}
 		names = append(names, name)
@@ -315,36 +392,46 @@ func classifyInstalledSkill(path, name string, srcs Sources) catalog.InstalledSk
 }
 
 func skillHomeOfTarget(canon string, srcs Sources) (catalog.SkillHome, kernel.Slug, bool) {
-	knowledgeSkills := filepath.Join(srcs.Knowledge, "skills")
-	if canonKS, err := filepath.EvalSymlinks(knowledgeSkills); err == nil {
-		knowledgeSkills = canonKS
+	checkDir := func(dir string, home catalog.SkillHome) (catalog.SkillHome, kernel.Slug, bool) {
+		if dir == "" {
+			return catalog.SkillHome{}, "", false
+		}
+		if canonDir, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = canonDir
+		}
+		if rel, ok := directChildRel(dir, canon); ok {
+			if slug, err := kernel.NewSlug(rel); err == nil {
+				return home, slug, true
+			}
+		}
+		return catalog.SkillHome{}, "", false
 	}
-	if rel, ok := directChildRel(knowledgeSkills, canon); ok {
-		if slug, err := kernel.NewSlug(rel); err == nil {
-			return catalog.PrivateHome(), slug, true
+
+	if srcs.Knowledge != "" {
+		if h, s, ok := checkDir(filepath.Join(srcs.Knowledge, "skills"), catalog.PrivateHome()); ok {
+			return h, s, true
 		}
 	}
 	if srcs.PublicSkills != "" {
-		pub := srcs.PublicSkills
-		if canonPub, err := filepath.EvalSymlinks(pub); err == nil {
-			pub = canonPub
+		if h, s, ok := checkDir(srcs.PublicSkills, catalog.PublicHome()); ok {
+			return h, s, true
 		}
-		if rel, ok := directChildRel(pub, canon); ok {
-			if slug, err := kernel.NewSlug(rel); err == nil {
-				return catalog.PublicHome(), slug, true
-			}
+	}
+	// On the hub machine itself, mxtp links agent folders into its own checked-out
+	// copies under ~/.local/share/mixtape/sources/, not the hub's working repo.
+	if srcs.Home != "" {
+		mxtpSources := filepath.Join(srcs.Home, ".local", "share", "mixtape", "sources")
+		if h, s, ok := checkDir(filepath.Join(mxtpSources, "knowledge", "skills"), catalog.PrivateHome()); ok {
+			return h, s, true
+		}
+		if h, s, ok := checkDir(filepath.Join(mxtpSources, "public-skills"), catalog.PublicHome()); ok {
+			return h, s, true
 		}
 	}
 	for _, proj := range srcs.Projects {
 		for _, sub := range []string{"skills", ".agents/skills", ".claude/skills"} {
-			root := filepath.Join(proj.Root, filepath.FromSlash(sub))
-			if canonRoot, err := filepath.EvalSymlinks(root); err == nil {
-				root = canonRoot
-			}
-			if rel, ok := directChildRel(root, canon); ok {
-				if slug, err := kernel.NewSlug(rel); err == nil {
-					return catalog.ProjectHome(proj.Name), slug, true
-				}
+			if h, s, ok := checkDir(filepath.Join(proj.Root, filepath.FromSlash(sub)), catalog.ProjectHome(proj.Name)); ok {
+				return h, s, true
 			}
 		}
 	}
@@ -375,16 +462,66 @@ func isBuiltInSkillTarget(canon, home string) bool {
 			return true
 		}
 	}
+	legacyMixtape := filepath.Join(home, ".local", "share", "mixtape", "skills", "mixtape")
+	if canonLegacy, err := filepath.EvalSymlinks(legacyMixtape); err == nil {
+		if canon == canonLegacy {
+			return true
+		}
+	}
+	return filepath.Clean(canon) == filepath.Clean(legacyMixtape)
+}
+
+func globalInstructionTargets(home, knowledge string) []string {
+	var targets []string
+	if knowledge != "" {
+		targets = append(targets, filepath.Join(knowledge, "AGENTS.md"))
+	}
+	if home != "" {
+		targets = append(targets, filepath.Join(home, ".local", "share", "mixtape", "sources", "knowledge", "AGENTS.md"))
+	}
+	return targets
+}
+
+func isGlobalInstructionSymlink(path string, targets []string) bool {
+	for _, tgt := range targets {
+		if SymlinkPointsToGlobal(path, tgt) {
+			return true
+		}
+	}
 	return false
 }
 
-func inspectInstructionFile(path, globalAgents, home string) catalog.InstructionLink {
+func isGlobalInstructionImportLine(line string, targets []string, dir, home string) bool {
+	for _, tgt := range targets {
+		if harness.IsMixtapeImport(line, tgt, nil, dir, home) {
+			return true
+		}
+	}
+	imported, ok := harness.ImportsPath(line, dir, home)
+	if !ok {
+		return false
+	}
+	canonImp, impErr := filepath.EvalSymlinks(imported)
+	for _, tgt := range targets {
+		if filepath.Clean(imported) == filepath.Clean(tgt) {
+			return true
+		}
+		if impErr == nil {
+			if canonTgt, tgtErr := filepath.EvalSymlinks(tgt); tgtErr == nil && canonImp == canonTgt {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func inspectInstructionFile(path string, globalTargets []string, home string) catalog.InstructionLink {
 	fi, err := os.Lstat(path)
 	if err != nil {
 		return catalog.InstructionMissing
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		if SymlinkPointsToGlobal(path, globalAgents) {
+		if isGlobalInstructionSymlink(path, globalTargets) {
 			return catalog.InstructionLinked
 		}
 		return catalog.InstructionSeparate
@@ -398,7 +535,7 @@ func inspectInstructionFile(path, globalAgents, home string) catalog.Instruction
 	}
 	dir := filepath.Dir(path)
 	for _, line := range strings.Split(string(data), "\n") {
-		if harness.IsMixtapeImport(line, globalAgents, nil, dir, home) {
+		if isGlobalInstructionImportLine(line, globalTargets, dir, home) {
 			return catalog.InstructionImports
 		}
 	}
@@ -441,19 +578,27 @@ func readHookFileBounded(path string) ([]byte, bool) {
 	return data, true
 }
 
+func readHookFileBoundedUnder(anchor string, kind harness.Kind, path string) []catalog.FoundHook {
+	data, err := safefs.ReadBoundedRegularUnder(anchor, path, int64(maxHookFileBytes))
+	if err != nil {
+		return nil
+	}
+	return parseHooksJSON(kind, data)
+}
+
 // scanHarnessHooks reads hooks from one harness's hook config path (JSON file or
 // folder for Grok/Copilot).
 func scanHarnessHooks(kind harness.Kind, path string) []catalog.FoundHook {
 	switch kind {
 	case harness.HarnessGrok, harness.HarnessCopilot:
 		return scanHookDir(kind, path)
-	case harness.HarnessClaudeCode, harness.HarnessCodex, harness.HarnessAntigravity:
+	case harness.HarnessClaudeCode, harness.HarnessCodex, harness.HarnessMuse, harness.HarnessAntigravity:
 		data, ok := readHookFileBounded(path)
 		if !ok {
 			return nil
 		}
 		return parseHooksJSON(kind, data)
-	case harness.HarnessOpenCode, harness.HarnessPi, harness.HarnessAmp, harness.HarnessMuse,
+	case harness.HarnessOpenCode, harness.HarnessPi, harness.HarnessAmp,
 		harness.HarnessCursor, harness.HarnessKiro, harness.HarnessT3, harness.HarnessHerdr,
 		harness.HarnessClaudeDesktop:
 		return nil
@@ -462,6 +607,9 @@ func scanHarnessHooks(kind harness.Kind, path string) []catalog.FoundHook {
 }
 
 func scanHookDir(kind harness.Kind, dir string) []catalog.FoundHook {
+	if err := safefs.CheckNoSymlinksAlong(dir); err != nil {
+		return nil
+	}
 	fi, err := os.Lstat(dir)
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 		return nil

@@ -65,6 +65,7 @@ func (v tomlVal) displayString() string {
 type tomlKV struct {
 	key []string // dotted key segments
 	val tomlVal
+	raw string // original raw chunk (including preceding trivia) when parsed
 }
 
 type tomlSection struct {
@@ -80,8 +81,8 @@ type tomlSection struct {
 	lineEnding string
 }
 
-func (s *tomlSection) getKey(k string) (tomlVal, bool) {
-	for _, e := range s.entries {
+func kvsGetKey(entries []tomlKV, k string) (tomlVal, bool) {
+	for _, e := range entries {
 		if len(e.key) == 1 && e.key[0] == k {
 			return e.val, true
 		}
@@ -89,9 +90,9 @@ func (s *tomlSection) getKey(k string) (tomlVal, bool) {
 	return tomlVal{}, false
 }
 
-func (s *tomlSection) getSubtableKeys(prefixKey string) ([]tomlKV, bool) {
+func kvsGetSubtableKeys(entries []tomlKV, prefixKey string) ([]tomlKV, bool) {
 	// Check direct inline table value first.
-	if v, ok := s.getKey(prefixKey); ok {
+	if v, ok := kvsGetKey(entries, prefixKey); ok {
 		if tbl, okTbl := v.asInlineTable(); okTbl {
 			return tbl, true
 		}
@@ -99,7 +100,7 @@ func (s *tomlSection) getSubtableKeys(prefixKey string) ([]tomlKV, bool) {
 	}
 	// Check dotted keys like `env.FOO = "bar"`.
 	var out []tomlKV
-	for _, e := range s.entries {
+	for _, e := range entries {
 		if len(e.key) >= 2 && e.key[0] == prefixKey {
 			out = append(out, tomlKV{key: e.key[1:], val: e.val})
 		}
@@ -110,10 +111,10 @@ func (s *tomlSection) getSubtableKeys(prefixKey string) ([]tomlKV, bool) {
 	return nil, false
 }
 
-func (s *tomlSection) topKeys() []string {
+func kvsTopKeys(entries []tomlKV) []string {
 	var keys []string
 	seen := make(map[string]struct{})
-	for _, e := range s.entries {
+	for _, e := range entries {
 		if len(e.key) > 0 {
 			if _, ok := seen[e.key[0]]; !ok {
 				seen[e.key[0]] = struct{}{}
@@ -122,6 +123,18 @@ func (s *tomlSection) topKeys() []string {
 		}
 	}
 	return keys
+}
+
+func (s *tomlSection) getKey(k string) (tomlVal, bool) {
+	return kvsGetKey(s.entries, k)
+}
+
+func (s *tomlSection) getSubtableKeys(prefixKey string) ([]tomlKV, bool) {
+	return kvsGetSubtableKeys(s.entries, prefixKey)
+}
+
+func (s *tomlSection) topKeys() []string {
+	return kvsTopKeys(s.entries)
 }
 
 func (s *tomlSection) ownersComments() (string, bool) {
@@ -140,10 +153,13 @@ type tomlDoc struct {
 	trailing    string // blank lines / comments after last entry of last section (or end of root)
 }
 
+// rootHasScalarOrNonTable reports whether key is assigned directly as a root
+// value (scalar, array, or inline table). None of these can be reopened with
+// [key.*] or [[key.*]] table headers in TOML 1.0.
 func (d *tomlDoc) rootHasScalarOrNonTable(key string) bool {
 	for _, e := range d.rootEntries {
 		if len(e.key) == 1 && e.key[0] == key {
-			return e.val.kind != tomlInlineTable
+			return true
 		}
 	}
 	return false
@@ -156,6 +172,21 @@ func (d *tomlDoc) rootGet(key string) (tomlVal, bool) {
 		}
 	}
 	return tomlVal{}, false
+}
+
+func (d *tomlDoc) rebuildRootRaw() {
+	var b strings.Builder
+	for i, e := range d.rootEntries {
+		chunk := e.raw
+		if chunk == "" {
+			chunk = formatTOMLKeyPath(e.key) + " = " + formatTOMLVal(e.val) + "\n"
+		}
+		if i == 0 {
+			chunk = strings.TrimLeft(chunk, "\r\n")
+		}
+		b.WriteString(chunk)
+	}
+	d.rootRaw = b.String()
 }
 
 func (d *tomlDoc) render() string {
@@ -586,7 +617,7 @@ func (p *tomlParser) parseDocument() (*tomlDoc, error) {
 		}
 		rawChunk := pendingTrivia.String() + p.text[lineStartPos:p.i]
 		pendingTrivia.Reset()
-		kv := tomlKV{key: keyPath, val: val}
+		kv := tomlKV{key: keyPath, val: val, raw: rawChunk}
 		if curSection == nil {
 			rootBuf.WriteString(rawChunk)
 			doc.rootEntries = append(doc.rootEntries, kv)

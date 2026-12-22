@@ -42,6 +42,7 @@ func ScanOutsideInstructions(srcs Sources, keep catalog.Keep) []OutsideInstructi
 // machine-scoped keep rules when machine is non-empty.
 func ScanOutsideInstructionsForMachine(srcs Sources, keep catalog.Keep, machine string) []OutsideInstruction {
 	globalAgents := filepath.Join(srcs.Knowledge, "AGENTS.md")
+	globalTargets := globalInstructionTargets(srcs.Home, srcs.Knowledge)
 	var globalText string
 	if globalBytes, err := readBoundedFile(globalAgents, catalog.MaxEditBytes); err == nil {
 		globalText = string(globalBytes)
@@ -64,7 +65,7 @@ func ScanOutsideInstructionsForMachine(srcs Sources, keep catalog.Keep, machine 
 		shown := srcs.Display(full)
 		isLink := fi.Mode()&os.ModeSymlink != 0
 		if isLink {
-			if SymlinkPointsToGlobal(full, globalAgents) {
+			if isGlobalInstructionSymlink(full, globalTargets) {
 				return
 			}
 			// Check whether target exists and is a regular file.
@@ -75,15 +76,12 @@ func ScanOutsideInstructionsForMachine(srcs Sources, keep catalog.Keep, machine 
 			return
 		}
 
-		ownText, blocked, importsGlobal, hasSecret, lines, size := inspectOutsideInstruction(srcs.Home, full, globalAgents, globalText, isLink)
+		ownText, blocked, importsGlobal, hasSecret, lines, size := inspectOutsideInstruction(srcs.Home, full, globalTargets, globalText, isLink)
 		if blocked == "" && strings.TrimSpace(ownText) == "" {
 			// File only imports or matches global AGENTS.md; nothing outside to bring in.
 			return
 		}
-		kept := keep.Keeps(catalog.KeepInstruction, shown)
-		if !kept && machine != "" {
-			kept = keep.KeepsRemote(catalog.KeepInstruction, machine, shown)
-		}
+		kept := isKeptForMachine(keep, catalog.KeepInstruction, machine, shown)
 		out = append(out, OutsideInstruction{
 			Key:           catalog.KeepKey(catalog.KeepInstruction, shown),
 			Kind:          kind,
@@ -108,8 +106,12 @@ func ScanOutsideInstructionsForMachine(srcs Sources, keep catalog.Keep, machine 
 	}
 
 	// Also scan T3 Code isolated Antigravity profile directories for AGENTS.md / GEMINI.md.
+	standaloneAGAgents := filepath.Join(srcs.Home, ".gemini", "config", "AGENTS.md")
 	for _, cfgDir := range T3AntigravityConfigDirs(srcs.Home) {
-		checkPath(kernel.HarnessAntigravity, filepath.Join(cfgDir, "AGENTS.md"))
+		agAgents := filepath.Join(cfgDir, "AGENTS.md")
+		if !SymlinkPointsToGlobal(agAgents, standaloneAGAgents) {
+			checkPath(kernel.HarnessAntigravity, agAgents)
+		}
 		checkPath(kernel.HarnessAntigravity, filepath.Join(cfgDir, "GEMINI.md"))
 	}
 
@@ -137,9 +139,9 @@ func ReadOutsideInstructionOwnText(srcs Sources, fullPath string) (string, error
 	if !utf8.Valid(data) {
 		return "", errors.New("instruction file is not valid UTF-8")
 	}
-	globalAgents := filepath.Join(srcs.Knowledge, "AGENTS.md")
+	globalTargets := globalInstructionTargets(srcs.Home, srcs.Knowledge)
 	dir := filepath.Dir(fullPath)
-	own := stripMixtapeImports(string(data), globalAgents, dir, srcs.Home)
+	own := stripMixtapeImports(string(data), globalTargets, dir, srcs.Home)
 	if secret.InScript(own) {
 		return "", &userError{msg: "This file looks like it holds a key or token, so Mixtape won't bring it into git."}
 	}
@@ -160,7 +162,7 @@ func countTextLines(s string) uint32 {
 	return uint32(n) // #nosec G115 -- bounded by MaxEditBytes
 }
 
-func inspectOutsideInstruction(home, full, globalAgents, globalText string, isLink bool) (ownText, blocked string, importsGlobal, hasSecret bool, lines uint32, size uint64) {
+func inspectOutsideInstruction(home, full string, globalTargets []string, globalText string, isLink bool) (ownText, blocked string, importsGlobal, hasSecret bool, lines uint32, size uint64) {
 	ok, err := checkNoSymlinksUnder(home, full, false)
 	if err != nil || isLink {
 		// Symlinked ancestor or symlink target: surface it as blocked rather than silently following.
@@ -186,18 +188,18 @@ func inspectOutsideInstruction(home, full, globalAgents, globalText string, isLi
 	raw := string(data)
 	dir := filepath.Dir(full)
 	for _, line := range strings.Split(raw, "\n") {
-		if harness.IsMixtapeImport(line, globalAgents, nil, dir, home) {
+		if isGlobalInstructionImportLine(line, globalTargets, dir, home) {
 			importsGlobal = true
 			break
 		}
 	}
-	own := stripMixtapeImports(raw, globalAgents, dir, home)
+	own := stripMixtapeImports(raw, globalTargets, dir, home)
 	if strings.TrimSpace(own) == "" {
 		return "", "", importsGlobal, false, 0, uint64(len(data))
 	}
 	lines = countTextLines(own)
 	if globalText != "" && harness.Contained(own, globalText, func(line string) bool {
-		return harness.IsMixtapeImport(line, globalAgents, nil, dir, home)
+		return isGlobalInstructionImportLine(line, globalTargets, dir, home)
 	}) {
 		return "", "", importsGlobal, false, 0, uint64(len(data))
 	}
@@ -207,12 +209,15 @@ func inspectOutsideInstruction(home, full, globalAgents, globalText string, isLi
 	return own, "", importsGlobal, false, lines, uint64(len(data))
 }
 
-func stripMixtapeImports(text, globalAgents, dir, home string) string {
-	cleaned := harness.WithoutImportsOf(text, globalAgents, dir, home)
+func stripMixtapeImports(text string, globalTargets []string, dir, home string) string {
+	cleaned := text
+	for _, tgt := range globalTargets {
+		cleaned = harness.WithoutImportsOf(cleaned, tgt, dir, home)
+	}
 	lines := strings.Split(cleaned, "\n")
 	var kept []string
 	for _, line := range lines {
-		if harness.IsMixtapeImport(line, globalAgents, nil, dir, home) {
+		if isGlobalInstructionImportLine(line, globalTargets, dir, home) {
 			continue
 		}
 		kept = append(kept, line)

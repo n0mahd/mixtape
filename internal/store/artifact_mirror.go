@@ -188,15 +188,25 @@ func (m *ArtifactMirror) versionDir(slug artifacts.SiteSlug, v artifacts.Version
 	return filepath.Join(m.siteDir(slug), "v"+v.String())
 }
 
-// Apply reconciles the mirror directory to match wants:
+// Apply reconciles the mirror directory to match wants, preserving any owner
+// edits in a fallback directory if no external keep root is supplied.
+func (m *ArtifactMirror) Apply(wants []MirrorWant) (MirrorApplied, error) {
+	return m.ApplyKeeping(wants, "")
+}
+
+// ApplyKeeping reconciles the mirror directory to match wants:
 //   - Stages each missing version in <slug>/.v<n>.tmp (writable), hard-linking blobs
 //     with copy fallback, then calls safefs.RenameAndSeal(staging, v<n>) so APFS
 //     renameat(2) ALWAYS runs while writable and seals 0555 deepest-first afterward.
 //   - Updates <slug>/live and <slug>/preview symlinks atomically.
-//   - Preserves any owner-modified files inside a superseded version into <slug>/keep/
-//     before removing the old sealed version via safefs.RemoveSealedAll.
-//   - Removes sites no longer in wants and GCs unreferenced blobs (nlink <= 1).
-func (m *ArtifactMirror) Apply(wants []MirrorWant) (MirrorApplied, error) {
+//   - Preserves any owner-modified or added files inside superseded, deleted, or
+//     max_mb-evicted versions into keepRoot (outside the mirror when supplied)
+//     before removing sealed version directories.
+//   - Removes only Mixtape-managed version dirs, slot symlinks, and temp/manifest
+//     files for removed sites, followed by non-recursive os.Remove on the site
+//     directory so owner-placed files in the site directory are never deleted.
+//   - GCs unreferenced blobs (nlink <= 1).
+func (m *ArtifactMirror) ApplyKeeping(wants []MirrorWant, keepRoot string) (MirrorApplied, error) {
 	var res MirrorApplied
 	wantSites := make(map[string]MirrorWant, len(wants))
 	for _, w := range wants {
@@ -209,6 +219,7 @@ func (m *ArtifactMirror) Apply(wants []MirrorWant) (MirrorApplied, error) {
 		return sortedWants[i].Slug < sortedWants[j].Slug
 	})
 
+	linksChanged := false
 	for _, w := range sortedWants {
 		sDir := m.siteDir(w.Slug)
 		if err := os.MkdirAll(sDir, 0o700); err != nil {
@@ -244,12 +255,12 @@ func (m *ArtifactMirror) Apply(wants []MirrorWant) (MirrorApplied, error) {
 		if changed, err := reconcileMirrorSlotLink(sDir, "live", w.Live); err != nil {
 			return res, err
 		} else if changed {
-			res.Unchanged = false
+			linksChanged = true
 		}
 		if changed, err := reconcileMirrorSlotLink(sDir, "preview", w.Preview); err != nil {
 			return res, err
 		} else if changed {
-			res.Unchanged = false
+			linksChanged = true
 		}
 
 		// Remove superseded version directories after preserving any owner edits.
@@ -266,7 +277,11 @@ func (m *ArtifactMirror) Apply(wants []MirrorWant) (MirrorApplied, error) {
 				continue
 			}
 			vPath := filepath.Join(sDir, e.Name())
-			kept, err := m.preserveOwnerEdits(sDir, vPath)
+			vfi, lerr := os.Lstat(vPath)
+			if lerr != nil || vfi.Mode()&os.ModeSymlink != 0 || !vfi.IsDir() {
+				continue
+			}
+			kept, err := m.preserveOwnerEdits(sDir, w.Slug.String(), vPath, keepRoot)
 			if err != nil {
 				return res, err
 			}
@@ -278,7 +293,10 @@ func (m *ArtifactMirror) Apply(wants []MirrorWant) (MirrorApplied, error) {
 		}
 	}
 
-	// Remove sites no longer present in wants (preserving any owner edits in keep/ only if keep exists? No, site deleted -> remove site dir unless keep has edits? Preserve edits only for superseded versions; deleted sites are removed cleanly).
+	// Remove sites no longer present in wants (deleted or evicted by max_mb):
+	// preserve owner edits in every version dir first, then remove only
+	// Mixtape-managed version dirs, slot symlinks, and temp/manifest files,
+	// and finish with a non-recursive os.Remove on the site dir so owner files survive.
 	rootEntries, err := os.ReadDir(m.root)
 	if err != nil {
 		return res, err
@@ -291,21 +309,83 @@ func (m *ArtifactMirror) Apply(wants []MirrorWant) (MirrorApplied, error) {
 		if _, wanted := wantSites[name]; wanted {
 			continue
 		}
+		if _, slugErr := artifacts.NewSiteSlug(name); slugErr != nil {
+			continue
+		}
 		sitePath := filepath.Join(m.root, name)
 		fi, err := os.Lstat(sitePath)
 		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 			continue
 		}
-		if err := safefs.RemoveSealedAll(sitePath); err != nil && !os.IsNotExist(err) {
+		siteEntries, err := os.ReadDir(sitePath)
+		if err != nil {
 			return res, err
 		}
-		res.RemovedSites = append(res.RemovedSites, name)
+		siteTouched := false
+		for _, se := range siteEntries {
+			child := se.Name()
+			childPath := filepath.Join(sitePath, child)
+			cfi, lerr := os.Lstat(childPath)
+			if lerr != nil {
+				continue
+			}
+			if _, isVer := parseMirrorVersionDir(child); isVer && cfi.Mode()&os.ModeSymlink == 0 && cfi.IsDir() {
+				kept, kErr := m.preserveOwnerEdits(sitePath, name, childPath, keepRoot)
+				if kErr != nil {
+					return res, kErr
+				}
+				res.KeptEdits = append(res.KeptEdits, kept...)
+				if rmErr := safefs.RemoveSealedAll(childPath); rmErr != nil && !os.IsNotExist(rmErr) {
+					return res, rmErr
+				}
+				res.RemovedVersions = append(res.RemovedVersions, fmt.Sprintf("%s/%s", name, child))
+				siteTouched = true
+				continue
+			}
+			if (child == "live" || child == "preview") && cfi.Mode()&os.ModeSymlink != 0 {
+				if rmErr := os.Remove(childPath); rmErr != nil && !os.IsNotExist(rmErr) {
+					return res, rmErr
+				}
+				siteTouched = true
+				continue
+			}
+			if isMirrorManagedLeftover(child) {
+				if cfi.Mode()&os.ModeSymlink == 0 && cfi.IsDir() {
+					if rmErr := safefs.RemoveSealedAll(childPath); rmErr != nil && !os.IsNotExist(rmErr) {
+						return res, rmErr
+					}
+				} else if rmErr := os.Remove(childPath); rmErr != nil && !os.IsNotExist(rmErr) {
+					return res, rmErr
+				}
+				siteTouched = true
+			}
+		}
+		// Non-recursive remove: succeeds only when no owner files remain in sitePath.
+		if rmErr := os.Remove(sitePath); rmErr == nil {
+			siteTouched = true
+		}
+		if siteTouched {
+			res.RemovedSites = append(res.RemovedSites, name)
+		}
 	}
 
 	// Garbage collect unreferenced blobs (link count <= 1).
 	res.PrunedBlobs = m.gcUnreferencedBlobs()
-	res.Unchanged = len(res.WrittenVersions) == 0 && len(res.RemovedVersions) == 0 && len(res.RemovedSites) == 0 && res.PrunedBlobs == 0
+	res.Unchanged = !linksChanged && len(res.WrittenVersions) == 0 && len(res.RemovedVersions) == 0 && len(res.RemovedSites) == 0 && len(res.KeptEdits) == 0 && res.PrunedBlobs == 0
 	return res, nil
+}
+
+func isMirrorManagedLeftover(name string) bool {
+	if name == ".live.tmp" || name == ".preview.tmp" {
+		return true
+	}
+	if strings.HasPrefix(name, ".live.mixtape-bridge-") || strings.HasPrefix(name, ".preview.mixtape-bridge-") {
+		return true
+	}
+	if !strings.HasPrefix(name, ".v") {
+		return false
+	}
+	return strings.HasSuffix(name, ".json") || strings.Contains(name, ".tmp")
 }
 
 // stageAndSealVersion builds <slug>/.v<n>.tmp while writable, writes every file
@@ -425,23 +505,22 @@ func reconcileMirrorSlotLink(siteDir, slot string, manifest *artifacts.VersionMa
 
 // preserveOwnerEdits inspects a version directory about to be removed against its
 // .meta.json manifest; any regular file that was modified or added by the owner is
-// copied into <siteDir>/keep/<timestamp>-<version>/<rel> before removal.
-func (m *ArtifactMirror) preserveOwnerEdits(siteDir, versionDir string) ([]string, error) {
-	metaPath := filepath.Join(versionDir, mirrorMetaFile)
-	metaBytes, readErr := safefs.ReadBoundedRegular(metaPath, mirrorMaxMeta)
-	if readErr != nil {
-		if os.IsNotExist(readErr) {
-			return nil, nil
-		}
-		return nil, readErr
-	}
+// copied into keepRoot/<slug>/<version>/<rel> (outside the mirror) when keepRoot
+// is non-empty, or <siteDir>/keep/<timestamp>-<version>/<rel> as a fallback.
+func (m *ArtifactMirror) preserveOwnerEdits(siteDir, slugName, versionDir, keepRoot string) ([]string, error) {
 	var manifest artifacts.VersionManifest
-	if unmarshalErr := json.Unmarshal(metaBytes, &manifest); unmarshalErr != nil {
-		return nil, unmarshalErr
+	metaPath := filepath.Join(versionDir, mirrorMetaFile)
+	if metaBytes, readErr := safefs.ReadBoundedRegular(metaPath, mirrorMaxMeta); readErr == nil {
+		if unmarshalErr := json.Unmarshal(metaBytes, &manifest); unmarshalErr != nil {
+			manifest.Files = nil
+		}
+	} else if !os.IsNotExist(readErr) {
+		return nil, readErr
 	}
 
 	var kept []string
-	stamp := fmt.Sprintf("%d-%s", time.Now().Unix(), filepath.Base(versionDir))
+	verBase := filepath.Base(versionDir)
+	stamp := fmt.Sprintf("%d-%s", time.Now().Unix(), verBase)
 	walkErr := filepath.WalkDir(versionDir, func(p string, d os.DirEntry, wErr error) error {
 		if wErr != nil {
 			return wErr
@@ -462,20 +541,50 @@ func (m *ArtifactMirror) preserveOwnerEdits(siteDir, versionDir string) ([]strin
 			return fileErr
 		}
 		digest := artifacts.BlobID(sha256.Sum256(data))
+		var matchedEntry *artifacts.FileEntry
 		if fp, err := artifacts.NewFilePath(slashRel); err == nil {
-			if entry, exists := manifest.Files[fp]; exists && entry.Blob == digest {
-				// Unmodified file matching manifest.
-				return nil
+			if entry, exists := manifest.Files[fp]; exists {
+				if entry.Blob == digest {
+					// Unmodified file matching manifest.
+					return nil
+				}
+				entryCopy := entry
+				matchedEntry = &entryCopy
 			}
 		}
-		dst := filepath.Join(siteDir, mirrorKeepDir, stamp, filepath.FromSlash(slashRel))
+
+		var dst string
+		var label string
+		if keepRoot != "" {
+			dst = filepath.Join(keepRoot, slugName, verBase, filepath.FromSlash(slashRel))
+			label = dst
+		} else {
+			dst = filepath.Join(siteDir, mirrorKeepDir, stamp, filepath.FromSlash(slashRel))
+			label = filepath.ToSlash(filepath.Join(mirrorKeepDir, stamp, slashRel))
+		}
+		if err := safefs.CheckNoSymlinksAlong(filepath.Dir(dst)); err != nil {
+			return err
+		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 			return err
 		}
 		if err := safefs.WriteAtomicPath(dst, data, 0o600); err != nil {
 			return err
 		}
-		kept = append(kept, filepath.ToSlash(filepath.Join(mirrorKeepDir, stamp, slashRel)))
+		// If the owner edited a hard-linked blob in place, unlink the modified blob
+		// from .blobs/ so the next sync re-fetches the authentic bytes.
+		if matchedEntry != nil {
+			blobP := m.blobPath(matchedEntry.Blob)
+			if pfi, err1 := os.Lstat(p); err1 == nil {
+				if bfi, err2 := os.Lstat(blobP); err2 == nil && os.SameFile(pfi, bfi) {
+					chmodQuiet(blobP, 0o600)
+					if rmErr := os.Remove(blobP); rmErr != nil && !os.IsNotExist(rmErr) {
+						_ = rmErr
+					}
+				}
+			}
+		}
+		kept = append(kept, label)
 		return nil
 	})
 	return kept, walkErr

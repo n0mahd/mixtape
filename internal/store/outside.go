@@ -1,11 +1,16 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -295,10 +300,52 @@ func FormatToolName(raw string) string {
 	}
 }
 
-// IsClaudeNonSkillDir reports whether a directory name under ~/.claude/skills is
-// known Claude Code internal metadata rather than a skill.
-func IsClaudeNonSkillDir(name string) bool {
+const maxOutsideDirEntries = 1024
+
+// IsClaudeNonSkillDir reports whether a real directory under ~/.claude/skills is
+// a known non-skill folder owned by Mixtape's Claude Code MCP plugin
+// (`mixtape-mcp/.claude-plugin/`) or Claude Code's internal cloud-sync bucket
+// (`synced/.bucket-*` with no `SKILL.md`), matching crates/mixtape-fs/src/outside.rs.
+//
+// An optional full path may be passed as the second argument for full on-disk
+// verification; single-argument callers fall back to basic name filtering.
+func IsClaudeNonSkillDir(name string, path ...string) bool {
+	if len(path) > 0 && path[0] != "" {
+		dir := path[0]
+		if !isRealDir(dir) {
+			return false
+		}
+		if name == harness.ClaudePluginName && isRealDir(filepath.Join(dir, ".claude-plugin")) {
+			return true
+		}
+		if name == "synced" && !HasSkillMD(dir) {
+			f, err := os.Open(dir) // #nosec G304 -- validated real dir inside ~/.claude/skills
+			if err != nil {
+				return false
+			}
+			entries, readErr := f.ReadDir(maxOutsideDirEntries)
+			closeQuiet(f)
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				return false
+			}
+			for _, e := range entries {
+				if !strings.HasPrefix(e.Name(), ".bucket-") {
+					continue
+				}
+				fi, lerr := os.Lstat(filepath.Join(dir, e.Name()))
+				if lerr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	return strings.HasPrefix(name, ".") || name == "cache" || name == "plugins"
+}
+
+func isRealDir(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir()
 }
 
 // HookOwnerKind classifies who installed a hook command found in a harness config.
@@ -452,13 +499,20 @@ type OutsideHook struct {
 	Carry        HookCarry
 }
 
-// Project returns the project slug if this hook came from a project config ("<proj>:...").
+// Project returns the project slug if this hook came from a project config ("<proj>:.<rel>").
 func (h OutsideHook) Project() (string, bool) {
-	idx := strings.IndexByte(h.Config, ':')
-	if idx <= 0 {
+	return projectOfConfig(h.Config)
+}
+
+func projectOfConfig(config string) (string, bool) {
+	project, rel, ok := strings.Cut(config, ":")
+	if !ok || !strings.HasPrefix(rel, ".") {
 		return "", false
 	}
-	return h.Config[:idx], true
+	if _, err := kernel.NewSlug(project); err != nil {
+		return "", false
+	}
+	return project, true
 }
 
 // ToolOwner returns the external tool name when this hook is tool-owned.
@@ -471,17 +525,37 @@ func (h OutsideHook) ToolOwner() (string, bool) {
 
 // CleanupNotice returns manual removal guidance when mxtp will not auto-replace the entry.
 func (h OutsideHook) CleanupNotice() string {
-	if proj, ok := h.Project(); ok {
-		return fmt.Sprintf("Remove the old entry from %s yourself (project %s)", h.Config, proj)
+	return cleanupNoticeFor(h.Kind, h.Config)
+}
+
+func cleanupNoticeFor(kind kernel.HarnessKind, config string) string {
+	isJSONFile := strings.EqualFold(filepath.Ext(config), ".json")
+	switch kind {
+	case kernel.HarnessGrok:
+		if isJSONFile {
+			return fmt.Sprintf("Remove %s after syncing so it doesn't run twice", config)
+		}
+		return "Remove the original file in ~/.grok/hooks/ after syncing so it doesn't run twice"
+	case kernel.HarnessCopilot:
+		if isJSONFile {
+			return fmt.Sprintf("Remove %s after syncing so it doesn't run twice", config)
+		}
+		return "Remove the original file in ~/.copilot/hooks/ after syncing so it doesn't run twice"
+	case kernel.HarnessClaudeCode:
+		if config != "~/.claude/settings.json" {
+			return fmt.Sprintf("Remove the original entry in %s after syncing so it doesn't run twice", config)
+		}
+	case kernel.HarnessCodex:
+		if config != "~/.codex/hooks.json" {
+			return fmt.Sprintf("Remove the original entry in %s after syncing so it doesn't run twice", config)
+		}
+	case kernel.HarnessOpenCode, kernel.HarnessPi, kernel.HarnessAntigravity, kernel.HarnessAmp,
+		kernel.HarnessMuse, kernel.HarnessCursor, kernel.HarnessKiro, kernel.HarnessT3,
+		kernel.HarnessHerdr, kernel.HarnessClaudeDesktop:
+		// Checked below for project configs.
 	}
-	if h.Kind == kernel.HarnessGrok {
-		return "Remove the old entry from ~/.grok/hooks/ yourself"
-	}
-	if h.Kind == kernel.HarnessCopilot {
-		return "Remove the old entry from ~/.copilot/hooks/ yourself"
-	}
-	if strings.HasSuffix(h.Config, ".local.json") {
-		return "Remove the old entry from " + h.Config + " yourself"
+	if _, ok := projectOfConfig(config); ok {
+		return fmt.Sprintf("Remove the original entry in %s after syncing so it doesn't run twice", config)
 	}
 	return ""
 }
@@ -693,10 +767,11 @@ func ScanOutsideWith(srcs Sources, cat *catalog.StoreCatalog, rules Rules, keep 
 	var out Outside
 	out.Skills = ScanSkillsForMachine(srcs, cat, rules, keep, machine)
 	out.Instructions = ScanOutsideInstructionsForMachine(srcs, keep, machine)
-	out.Hooks = scanOutsideHooks(srcs, rules, keep, machine)
+	out.Hooks = scanOutsideHooks(srcs, cat, rules, keep, machine)
 	managedMCP := UnpinnedForHub(srcs.Knowledge)
 	out.MCP = ScanOutsideMCP(srcs.Home, managedMCP, keep)
 	out.Subagents = OutsideSubagentsForMachine(srcs.Home, srcs.Knowledge, keep, machine)
+	out.Defs = scanOutsideDefs(srcs, keep, machine)
 	out.ProjectNotes, out.StrayNotes = OutsideMemoryForMachine(srcs, keep, machine)
 
 	if cat != nil {
@@ -766,10 +841,10 @@ func ScanSkillsForMachine(srcs Sources, _ *catalog.StoreCatalog, rules Rules, ke
 				if strings.HasPrefix(name, ".") {
 					continue
 				}
-				if layout.Kind == harness.HarnessClaudeCode && IsClaudeNonSkillDir(name) {
+				full := filepath.Join(dir, name)
+				if relDir == ".claude/skills" && IsClaudeNonSkillDir(name, full) {
 					continue
 				}
-				full := filepath.Join(dir, name)
 				classified := classifyInstalledSkill(full, name, srcs)
 				if _, isOutside := classified.(catalog.SkillOutside); !isOutside {
 					continue
@@ -814,12 +889,7 @@ func ScanSkillsForMachine(srcs Sources, _ *catalog.StoreCatalog, rules Rules, ke
 				}
 
 				shown := srcs.Display(full)
-				var kept bool
-				if machine != "" {
-					kept = keep.KeepsRemote(catalog.KeepSkill, machine, shown)
-				} else {
-					kept = keep.Keeps(catalog.KeepSkill, shown)
-				}
+				kept := isKeptForMachine(keep, catalog.KeepSkill, machine, shown)
 				var desc, blocked string
 				var fileCount int
 				if insp, err := InspectSkillTree(targetForPlace); err == nil {
@@ -871,19 +941,100 @@ func containsHarnessKind(list []kernel.HarnessKind, k kernel.HarnessKind) bool {
 	return false
 }
 
-// ScanOutsideHooks discovers unmanaged hooks in harness config files under srcs.Home.
-func ScanOutsideHooks(srcs Sources, keep catalog.Keep, machine string) []OutsideHook {
-	return scanOutsideHooks(srcs, DefaultRules(), keep, machine)
+func isKeptForMachine(keep catalog.Keep, kind catalog.KeepKind, machine, shown string) bool {
+	if machine != "" {
+		return keep.KeepsRemote(kind, machine, shown)
+	}
+	return keep.Keeps(kind, shown)
 }
 
-func scanOutsideHooks(srcs Sources, rules Rules, keep catalog.Keep, machine string) []OutsideHook {
+func outsideHookFingerprint(parts ...string) string {
+	h := sha256.New()
+	var lenBuf [8]byte
+	for _, p := range parts {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(p)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(p))
+	}
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:6])
+}
+
+func trimmedOptStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return strings.TrimSpace(*p)
+}
+
+func alreadyInMixtapeHook(cat *catalog.StoreCatalog, kKind kernel.HarnessKind, cfgShown string, fh catalog.FoundHook) bool {
+	if cat == nil {
+		return false
+	}
+	if _, isProj := projectOfConfig(cfgShown); isProj || cleanupNoticeFor(kKind, cfgShown) != "" {
+		return false
+	}
+	ev, okEv := MixtapeEvent(fh.Event)
+	if !okEv {
+		return false
+	}
+	foundMatcher := trimmedOptStr(fh.Matcher)
+	var foundTimeout uint32
+	hasFoundTimeout := false
+	if fh.Timeout != nil {
+		if norm, ok := harness.NormalizeTimeoutSecs(*fh.Timeout); ok {
+			foundTimeout = norm
+			hasFoundTimeout = true
+		}
+	}
+	for _, h := range cat.Hooks {
+		if h.Scope.Kind != kernel.ScopeKindGlobal {
+			continue
+		}
+		if h.Manifest.Replaces == nil || *h.Manifest.Replaces != fh.Command {
+			continue
+		}
+		if h.Manifest.Event != ev {
+			continue
+		}
+		if trimmedOptStr(h.Manifest.Matcher) != foundMatcher {
+			continue
+		}
+		if hasFoundTimeout {
+			if h.Manifest.Timeout == nil || *h.Manifest.Timeout != foundTimeout {
+				continue
+			}
+		} else if h.Manifest.Timeout != nil {
+			continue
+		}
+		if len(h.Manifest.Harnesses) > 0 && !containsHarnessKind(h.Manifest.Harnesses, kKind) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// ScanOutsideHooks discovers unmanaged hooks in harness config files under srcs.Home.
+func ScanOutsideHooks(srcs Sources, keep catalog.Keep, machine string) []OutsideHook {
+	return scanOutsideHooks(srcs, nil, DefaultRules(), keep, machine)
+}
+
+func scanOutsideHooks(srcs Sources, cat *catalog.StoreCatalog, rules Rules, keep catalog.Keep, machine string) []OutsideHook {
+	taken := make(map[string]struct{})
+	if cat != nil {
+		for _, h := range cat.Hooks {
+			if h.Scope.Kind == kernel.ScopeKindGlobal {
+				taken[h.Name.String()] = struct{}{}
+			}
+		}
+	}
+
 	var out []OutsideHook
-	addFromFile := func(kind harness.Kind, kKind kernel.HarnessKind, path string) {
-		found := scanHarnessHooks(kind, path)
-		cfgShown := srcs.Display(path)
+	pushFound := func(kKind kernel.HarnessKind, cfgShown string, found []catalog.FoundHook) {
 		for _, fh := range found {
 			owner := HookOwnerOf(srcs.Home, rules, fh.Command)
-			if owner.Kind == HookOwnerMixtape {
+			if owner.Kind == HookOwnerMixtape || strings.TrimSpace(fh.Command) == "" || alreadyInMixtapeHook(cat, kKind, cfgShown, fh) {
 				continue
 			}
 			var mev *catalog.HookEvent
@@ -891,11 +1042,27 @@ func scanOutsideHooks(srcs Sources, rules Rules, keep catalog.Keep, machine stri
 				evCopy := ev
 				mev = &evCopy
 			}
-			shown := fmt.Sprintf("%s:%s:%s", cfgShown, fh.Event, fh.Command)
-			kept := keep.Keeps(catalog.KeepHook, shown)
-			if !kept && machine != "" {
-				kept = keep.KeepsRemote(catalog.KeepHook, machine, shown)
+			matcher := ""
+			if fh.Matcher != nil {
+				matcher = *fh.Matcher
 			}
+			timeout := ""
+			if fh.Timeout != nil {
+				timeout = strconv.FormatUint(*fh.Timeout, 10)
+			}
+			shown := fmt.Sprintf("%s#%s", cfgShown, outsideHookFingerprint(string(kKind), fh.Event, matcher, fh.Command, timeout))
+			kept := isKeptForMachine(keep, catalog.KeepHook, machine, shown)
+
+			base := SuggestHookName(kKind, fh.Event, fh.Command)
+			name := base
+			for n := 2; ; n++ {
+				if _, used := taken[name]; !used {
+					break
+				}
+				name = fmt.Sprintf("%s-%d", base, n)
+			}
+			taken[name] = struct{}{}
+
 			out = append(out, OutsideHook{
 				Key:          catalog.KeepKey(catalog.KeepHook, shown),
 				Kind:         kKind,
@@ -906,11 +1073,16 @@ func scanOutsideHooks(srcs Sources, rules Rules, keep catalog.Keep, machine stri
 				Timeout:      fh.Timeout,
 				Owner:        owner,
 				MixtapeEvent: mev,
-				Name:         SuggestHookName(kKind, fh.Event, fh.Command),
+				Name:         name,
 				Kept:         kept,
 				Carry:        CarryHook(srcs.Home, fh.Command),
 			})
 		}
+	}
+
+	canonHome := srcs.Home
+	if c, err := filepath.EvalSymlinks(srcs.Home); err == nil {
+		canonHome = c
 	}
 
 	for _, layout := range harness.Layouts() {
@@ -919,17 +1091,193 @@ func scanOutsideHooks(srcs Sources, rules Rules, keep catalog.Keep, machine stri
 		}
 		kKind := harnessKindToKernel(layout.Kind)
 		cfgPath := filepath.Join(srcs.Home, filepath.FromSlash(layout.HookConfig))
-		addFromFile(layout.Kind, kKind, cfgPath)
+		pushFound(kKind, srcs.Display(cfgPath), scanHarnessHooks(layout.Kind, cfgPath))
 		if layout.Kind == harness.HarnessAntigravity {
 			for _, cfgDir := range T3AntigravityConfigDirs(srcs.Home) {
 				profileHooks := filepath.Join(cfgDir, "hooks.json")
 				if SymlinkPointsToGlobal(profileHooks, cfgPath) {
 					continue
 				}
-				addFromFile(layout.Kind, kKind, profileHooks)
+				canonHooks := profileHooks
+				if rel, ok := stripRawPathPrefix(srcs.Home, profileHooks); ok {
+					canonHooks = filepath.Join(canonHome, filepath.FromSlash(rel))
+				}
+				pushFound(kKind, srcs.Display(profileHooks), readHookFileBoundedUnder(canonHome, layout.Kind, canonHooks))
 			}
 		}
 	}
+
+	// Global local overrides in `~/.claude/settings.local.json` (read-only, symlink-refusing).
+	claudeLocal := filepath.Join(srcs.Home, ".claude", "settings.local.json")
+	canonClaudeLocal := filepath.Join(canonHome, ".claude", "settings.local.json")
+	if localHooks := readHookFileBoundedUnder(canonHome, harness.HarnessClaudeCode, canonClaudeLocal); len(localHooks) > 0 {
+		pushFound(kernel.HarnessClaudeCode, srcs.Display(claudeLocal), localHooks)
+	}
+
+	// Registered project repos' Claude Code and Codex hook configs (read-only, symlink-refusing).
+	projectHookFiles := []struct {
+		rel   string
+		hKind harness.Kind
+		kKind kernel.HarnessKind
+	}{
+		{".claude/settings.json", harness.HarnessClaudeCode, kernel.HarnessClaudeCode},
+		{".claude/settings.local.json", harness.HarnessClaudeCode, kernel.HarnessClaudeCode},
+		{".codex/hooks.json", harness.HarnessCodex, kernel.HarnessCodex},
+	}
+	for _, proj := range srcs.Projects {
+		if proj.Root == "" {
+			continue
+		}
+		canonRoot := proj.Root
+		if c, err := filepath.EvalSymlinks(proj.Root); err == nil {
+			canonRoot = c
+		}
+		for _, pf := range projectHookFiles {
+			canonPath := filepath.Join(canonRoot, filepath.FromSlash(pf.rel))
+			if found := readHookFileBoundedUnder(canonRoot, pf.hKind, canonPath); len(found) > 0 {
+				cfgShown := fmt.Sprintf("%s:%s", proj.Name.String(), pf.rel)
+				pushFound(pf.kKind, cfgShown, found)
+			}
+		}
+	}
+
+	return out
+}
+
+func defKeepKind(kind catalog.DefKind) catalog.KeepKind {
+	if kind == catalog.DefCommand {
+		return catalog.KeepCommand
+	}
+	return catalog.KeepAgent
+}
+
+func scanOutsideDefs(srcs Sources, keep catalog.Keep, machine string) []OutsideDef {
+	canonHome := srcs.Home
+	if c, err := filepath.EvalSymlinks(srcs.Home); err == nil {
+		canonHome = c
+	}
+	mixtapeCopies := filepath.Join(canonHome, ".local", "share", "mixtape")
+
+	storeDirs := make(map[catalog.DefKind]string)
+	if srcs.Knowledge != "" {
+		for _, dk := range catalog.AllDefKinds() {
+			p := filepath.Join(srcs.Knowledge, dk.StoreDir())
+			if c, err := filepath.EvalSymlinks(p); err == nil {
+				storeDirs[dk] = c
+			}
+		}
+	}
+
+	type dedupKey struct {
+		kind catalog.DefKind
+		path string
+	}
+	seen := make(map[dedupKey]struct{})
+	var out []OutsideDef
+
+	for _, layout := range harness.Layouts() {
+		kKind := harnessKindToKernel(layout.Kind)
+		for _, dk := range catalog.AllDefKinds() {
+			var dirs []string
+			if dk == catalog.DefCommand {
+				dirs = layout.CommandDirs
+			} else {
+				dirs = layout.AgentDirs
+			}
+			for _, relDir := range dirs {
+				var format harness.DefFormat
+				var okFmt bool
+				if dk == catalog.DefCommand {
+					format, okFmt = harness.CommandFormat(relDir)
+				} else {
+					format, okFmt = harness.AgentFormat(relDir)
+				}
+				if !okFmt {
+					continue
+				}
+				ext := ".md"
+				if format == harness.DefFormatCodex {
+					ext = ".toml"
+				}
+				dir := filepath.Join(srcs.Home, filepath.FromSlash(relDir))
+				f, err := os.Open(dir) // #nosec G304 -- harness definition dir under srcs.Home
+				if err != nil {
+					continue
+				}
+				entries, readErr := f.ReadDir(maxOutsideDirEntries)
+				closeQuiet(f)
+				if readErr != nil && !errors.Is(readErr, io.EOF) {
+					continue
+				}
+				names := make([]string, 0, len(entries))
+				for _, e := range entries {
+					names = append(names, e.Name())
+				}
+				sort.Strings(names)
+				for _, fileName := range names {
+					if strings.HasPrefix(fileName, ".") || !strings.HasSuffix(fileName, ext) {
+						continue
+					}
+					stem := strings.TrimSuffix(fileName, ext)
+					if stem == "" {
+						continue
+					}
+					full := filepath.Join(dir, fileName)
+					fi, lerr := os.Lstat(full)
+					if lerr != nil {
+						continue
+					}
+					isLink := fi.Mode()&os.ModeSymlink != 0
+					if !isLink && !fi.Mode().IsRegular() {
+						continue
+					}
+					keyPath := filepath.Clean(full)
+					if realPath, rerr := filepath.EvalSymlinks(full); rerr == nil {
+						rfi, serr := os.Stat(realPath)
+						if serr != nil || !rfi.Mode().IsRegular() {
+							continue
+						}
+						if storeDir, okStore := storeDirs[dk]; okStore && filepath.Dir(realPath) == storeDir {
+							continue
+						}
+						if realPath == mixtapeCopies || strings.HasPrefix(realPath, mixtapeCopies+string(filepath.Separator)) {
+							continue
+						}
+						keyPath = filepath.Clean(realPath)
+					} else if !isLink {
+						continue
+					}
+					dkKey := dedupKey{kind: dk, path: keyPath}
+					if _, dup := seen[dkKey]; dup {
+						continue
+					}
+					seen[dkKey] = struct{}{}
+
+					shown := srcs.Display(full)
+					kk := defKeepKind(dk)
+					out = append(out, OutsideDef{
+						Key:     catalog.KeepKey(kk, shown),
+						Kind:    dk,
+						Harness: kKind,
+						Name:    stem,
+						Path:    full,
+						Shown:   shown,
+						Kept:    isKeptForMachine(keep, kk, machine, shown),
+					})
+				}
+			}
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Key < out[j].Key
+	})
 	return out
 }
 
@@ -952,10 +1300,7 @@ func OutsideMemoryForMachine(srcs Sources, keep catalog.Keep, machine string) ([
 			continue
 		}
 		shown := srcs.Display(memDir)
-		kept := keep.Keeps(catalog.KeepMemory, shown)
-		if !kept && machine != "" {
-			kept = keep.KeepsRemote(catalog.KeepMemory, machine, shown)
-		}
+		kept := isKeptForMachine(keep, catalog.KeepMemory, machine, shown)
 		projNotes = append(projNotes, ProjectNotes{
 			Project: proj.Name.String(),
 			Dir:     memDir,
@@ -981,10 +1326,7 @@ func OutsideMemoryForMachine(srcs Sources, keep catalog.Keep, machine string) ([
 				continue
 			}
 			shown := srcs.Display(memDir)
-			kept := keep.Keeps(catalog.KeepMemory, shown)
-			if !kept && machine != "" {
-				kept = keep.KeepsRemote(catalog.KeepMemory, machine, shown)
-			}
+			kept := isKeptForMachine(keep, catalog.KeepMemory, machine, shown)
 			strayNotes = append(strayNotes, StrayNotes{
 				Key:   catalog.KeepKey(catalog.KeepMemory, shown),
 				Dir:   memDir,

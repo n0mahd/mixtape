@@ -249,6 +249,47 @@ func WriteAtomicPath(path string, data []byte, mode fs.FileMode) (err error) {
 	return root.WriteAtomic(base, data, mode)
 }
 
+// WriteAtomicUnder writes data atomically to target anchored inside anchor.
+// Symlinked ancestors above anchor (such as /home -> var/home or ~/Projects ->
+// /mnt/projects when anchor is a repo root) are permitted, while anchor itself
+// is checked with os.Lstat (refusing symlinks and non-dirs) and (dev, ino)-
+// pinned as an *os.Root, and WriteAtomic pins every intermediate directory from
+// anchor down to target's parent via openPinnedParentRoot before writing.
+func WriteAtomicUnder(anchor, target string, data []byte, mode fs.FileMode) (err error) {
+	if anchor == "" || target == "" || strings.ContainsRune(anchor, 0) || strings.ContainsRune(target, 0) || strings.HasSuffix(target, "/") {
+		return fmt.Errorf("%w: %s", ErrInvalidPath, target)
+	}
+	if hasParentTraversal(anchor) {
+		return fmt.Errorf("%w: %s contains parent traversal", ErrPathEscapes, anchor)
+	}
+	if hasParentTraversal(target) {
+		return fmt.Errorf("%w: %s contains parent traversal", ErrPathEscapes, target)
+	}
+	if _, _, err = splitRawParentBase(target); err != nil {
+		return err
+	}
+
+	baseAnchor, relParts, err := resolveAnchoredFile(anchor, target)
+	if err != nil {
+		return err
+	}
+	if len(relParts) == 0 {
+		return fmt.Errorf("%w: %s", ErrInvalidPath, target)
+	}
+
+	anchorRoot, err := openPinnedAnchorRoot(baseAnchor)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := anchorRoot.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+
+	return WriteAtomic(anchorRoot, strings.Join(relParts, "/"), data, mode)
+}
+
 func syncDirInRootBestEffort(root *os.Root, dir string) {
 	target := "."
 	if dir != "" {

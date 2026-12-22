@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -251,7 +252,7 @@ func runCheckedRelease(
 	}
 
 	if !dryRun && out.artifactsOn && cfg.Artifacts.Mirror && hub != nil && hub.Artifacts() != nil {
-		syncArtifactMirror(ctx, paths.Artifacts, hub.Artifacts(), cfg.Artifacts.MaxBytes())
+		mirrorArtifacts(ctx, paths, cfg, hub.Artifacts(), keeper, out)
 	}
 
 	if ok && !dryRun {
@@ -394,15 +395,66 @@ func applyReleaseCopies(
 
 const maxMirrorBlobBytes uint64 = 64 << 20
 
+type artifactMirrorOutcome struct {
+	Applied store.MirrorApplied
+	OverCap []string
+}
+
+func mirrorArtifacts(ctx context.Context, paths Paths, cfg Config, src ArtifactSource, keeper Keeper, out *passOutcome) {
+	keepDir := keeper.FolderFor(paths.Artifacts)
+	outcome, changed, err := syncArtifactMirrorKeep(ctx, paths.Artifacts, src, cfg.Artifacts.MaxBytes(), keepDir)
+	if err != nil {
+		out.problem(catalog.ProblemOther{}, fmt.Sprintf("the Artifacts copy wasn't updated: %v", err))
+		return
+	}
+	if !changed {
+		return
+	}
+	at := DisplayPath(paths.Home, paths.Artifacts)
+	if len(outcome.Applied.WrittenVersions) > 0 {
+		out.lines = append(out.lines, fmt.Sprintf("Artifacts copy in %s: added %s", at, strings.Join(outcome.Applied.WrittenVersions, ", ")))
+	}
+	if len(outcome.Applied.RemovedVersions) > 0 {
+		out.lines = append(out.lines, fmt.Sprintf("Artifacts copy in %s: removed %s", at, strings.Join(outcome.Applied.RemovedVersions, ", ")))
+	}
+	for _, keptPath := range outcome.Applied.KeptEdits {
+		shown := DisplayPath(paths.Home, keptPath)
+		line := fmt.Sprintf("Artifacts copy: kept a changed file at %s", shown)
+		out.lines = append(out.lines, line)
+		out.summary = append(out.summary, line)
+		orig := paths.Artifacts
+		if rel, rerr := filepath.Rel(keepDir, keptPath); rerr == nil && !strings.HasPrefix(rel, "..") {
+			orig = filepath.Join(paths.Artifacts, rel)
+		}
+		out.kept = append(out.kept, catalog.KeptCopy{
+			Original: DisplayPath(paths.Home, orig),
+			Copy:     shown,
+		})
+	}
+	if len(outcome.OverCap) > 0 {
+		out.lines = append(out.lines, fmt.Sprintf("Artifacts copy: left out %s (over `[artifacts] max_mb`)", strings.Join(outcome.OverCap, ", ")))
+	}
+}
+
 func syncArtifactMirror(ctx context.Context, mirrorDir string, src ArtifactSource, maxBytes uint64) {
+	if _, _, err := syncArtifactMirrorKeep(ctx, mirrorDir, src, maxBytes, ""); err != nil {
+		_ = err
+	}
+}
+
+func syncArtifactMirrorKeep(ctx context.Context, mirrorDir string, src ArtifactSource, maxBytes uint64, keepRoot string) (artifactMirrorOutcome, bool, error) {
+	var outcome artifactMirrorOutcome
 	etag := store.MirrorEtagAt(mirrorDir)
 	idx, nextEtag, notMod, err := src.ArtifactIndex(ctx, etag)
-	if err != nil || notMod {
-		return
+	if err != nil {
+		return outcome, false, err
+	}
+	if notMod {
+		return outcome, false, nil
 	}
 	mirror, err := store.OpenArtifactMirror(mirrorDir)
 	if err != nil {
-		return
+		return outcome, false, fmt.Errorf("%s: %w", mirrorDir, err)
 	}
 	rows := make([]artifacts.ArtifactSummary, 0, len(idx.Artifacts))
 	for _, site := range idx.Artifacts {
@@ -444,11 +496,19 @@ func syncArtifactMirror(ctx context.Context, mirrorDir string, src ArtifactSourc
 		fresh := make(map[artifacts.BlobID]struct{})
 		var add uint64
 		for _, ver := range vers {
-			m, mErr := mirror.Manifest(slug, ver)
-			if mErr != nil || m == nil || m.Site != slug || m.Version != ver {
+			var m *artifacts.VersionManifest
+			if mirror.HasVersion(slug, ver) {
+				if cached, mErr := mirror.Manifest(slug, ver); mErr == nil && cached != nil && cached.Site == slug && cached.Version == ver {
+					m = cached
+				}
+			}
+			if m == nil {
 				fetched, fErr := src.ArtifactManifest(ctx, slug, ver)
-				if fErr != nil || fetched.Site != slug || fetched.Version != ver {
-					return
+				if fErr != nil {
+					return outcome, false, fErr
+				}
+				if fetched.Site != slug || fetched.Version != ver {
+					return outcome, false, fmt.Errorf("the hub sent the wrong manifest for %s--v%s", slug, ver)
 				}
 				m = &fetched
 			}
@@ -460,11 +520,16 @@ func syncArtifactMirror(ctx context.Context, mirrorDir string, src ArtifactSourc
 					continue
 				}
 				fresh[f.Blob] = struct{}{}
-				add += f.Size
+				if f.Size > math.MaxUint64-add {
+					add = math.MaxUint64
+				} else {
+					add += f.Size
+				}
 			}
 			manifests[ver] = m
 		}
 		if add > maxBytes || used > maxBytes-add {
+			outcome.OverCap = append(outcome.OverCap, slug.String())
 			continue
 		}
 		for _, ver := range vers {
@@ -477,11 +542,14 @@ func syncArtifactMirror(ctx context.Context, mirrorDir string, src ArtifactSourc
 					continue
 				}
 				data, bErr := src.ArtifactBlob(ctx, f.Blob, maxMirrorBlobBytes)
-				if bErr != nil || uint64(len(data)) != f.Size {
-					return
+				if bErr != nil {
+					return outcome, false, bErr
 				}
-				if mirror.PutBlob(f.Blob, data) != nil {
-					return
+				if uint64(len(data)) != f.Size {
+					return outcome, false, fmt.Errorf("the hub sent %s for %s--v%s, not the size its manifest says", f.Path, m.Site, m.Version)
+				}
+				if putErr := mirror.PutBlob(f.Blob, data); putErr != nil {
+					return outcome, false, fmt.Errorf("blob %s: %w", f.Blob.Hex(), putErr)
 				}
 			}
 		}
@@ -501,11 +569,17 @@ func syncArtifactMirror(ctx context.Context, mirrorDir string, src ArtifactSourc
 			wants = append(wants, want)
 		}
 	}
-	if _, applyErr := mirror.Apply(wants); applyErr == nil && nextEtag != "" {
+	applied, applyErr := mirror.ApplyKeeping(wants, keepRoot)
+	if applyErr != nil {
+		return outcome, false, applyErr
+	}
+	outcome.Applied = applied
+	if nextEtag != "" {
 		if setErr := mirror.SetEtag(nextEtag); setErr != nil {
-			_ = setErr
+			return outcome, true, setErr
 		}
 	}
+	return outcome, true, nil
 }
 
 type passOutcome struct {
