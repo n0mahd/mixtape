@@ -741,6 +741,9 @@ func TestConfigureTailscaleServeNotes(t *testing.T) {
 	if note := configureTailscaleServe(0, 7443, func() string { return "/usr/bin/tailscale" }, noopRun); note != "" || called {
 		t.Fatalf("tailscalePort=0: got note=%q called=%t, want empty & false", note, called)
 	}
+	if note := configureTailscaleServe(7443, 0, func() string { return "/usr/bin/tailscale" }, noopRun); note != "" || called {
+		t.Fatalf("listenPort=0: got note=%q called=%t, want empty & false", note, called)
+	}
 	if note := configureTailscaleServe(7443, 7443, func() string { return "" }, noopRun); note != "" || called {
 		t.Fatalf("missing tailscale: got note=%q called=%t, want empty & false", note, called)
 	}
@@ -828,7 +831,15 @@ serve_uid = 0
 	for _, bad := range []string{
 		"[artifacts\nmirror = true\n",
 		"[artifacts] garbage\nmirror = true\n",
+		"[artifacts]]\nmirror = true\n",
+		"[a] [b]\nmirror = true\n",
+		"[\"unterminated]\nmirror = true\n",
+		"['unterminated]\nmirror = true\n",
+		"[[artifacts]\nmirror = true\n",
+		"[[artifacts]]]\nmirror = true\n",
+		"[[a] [b]]\nmirror = true\n",
 		"[] # empty header\n",
+		"[[]] # empty array table\n",
 		"adopt = [\n  \"~/a\",\n",
 		"adopt = [\"~/a\"] trailing\n",
 		"hub = 'unterminated\n",
@@ -836,6 +847,18 @@ serve_uid = 0
 	} {
 		if _, pErr := parseSimpleTOMLTopLevel(bad); pErr == nil {
 			t.Errorf("parseSimpleTOMLTopLevel(%q) succeeded, want error", bad)
+		}
+	}
+
+	// Valid quoted & dotted section headers with optional comments must succeed.
+	for _, good := range []string{
+		"hub = \"https://hub.example.ts.net:7443\"\n[\"artifacts\"] # quoted\nmirror = true\n",
+		"hub = \"https://hub.example.ts.net:7443\"\n['a]b'] # literal with bracket\nmirror = true\n",
+		"hub = \"https://hub.example.ts.net:7443\"\n[servers.\"my.srv\"]\nurl = \"https://x\"\n",
+		"hub = \"https://hub.example.ts.net:7443\"\n[[items.sub]] # comment\nname = \"ok\"\n",
+	} {
+		if _, pErr := parseSimpleTOMLTopLevel(good); pErr != nil {
+			t.Errorf("parseSimpleTOMLTopLevel(%q) unexpected error: %v", good, pErr)
 		}
 	}
 }

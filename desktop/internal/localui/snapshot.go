@@ -285,8 +285,16 @@ func hashGitRepoHead(h interface{ Write([]byte) (int, error) }, repoDir string) 
 }
 
 // hashShallowDir hashes dir's lstat and bounded shallow children up to maxDepth,
-// never following symbolic links.
+// refusing any symlink along dir's ancestry before reading dir and never following
+// symbolic links during bounded recursion.
 func hashShallowDir(h interface{ Write([]byte) (int, error) }, dir string, maxDepth int) {
+	if err := safefs.CheckNoSymlinksAlong(dir); err != nil {
+		return
+	}
+	hashShallowDirVerified(h, dir, maxDepth)
+}
+
+func hashShallowDirVerified(h interface{ Write([]byte) (int, error) }, dir string, maxDepth int) {
 	hashLstat(h, dir)
 	if maxDepth <= 0 {
 		return
@@ -310,7 +318,7 @@ func hashShallowDir(h interface{ Write([]byte) (int, error) }, dir string, maxDe
 			hashLstat(h, child)
 			continue
 		}
-		hashShallowDir(h, child, maxDepth-1)
+		hashShallowDirVerified(h, child, maxDepth-1)
 	}
 }
 

@@ -627,7 +627,7 @@ func configureTailscaleServe(
 	findTS func() string,
 	runCmd func(program string, args []string, limit time.Duration, secrets []string) RunOutput,
 ) string {
-	if tailscalePort == 0 || findTS == nil || runCmd == nil {
+	if tailscalePort == 0 || listenPort == 0 || findTS == nil || runCmd == nil {
 		return ""
 	}
 	ts := findTS()

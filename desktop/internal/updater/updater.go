@@ -1082,19 +1082,35 @@ func applyLinuxExtracted(extractDir, exePath, installDir, home string, renameFn 
 	return nil
 }
 
-func rewriteDesktopEntry(template, exePath string) string {
+func hasASCIIControlByte(s string) bool {
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// rewriteDesktopEntry rewrites Exec=mixtape-desktop %u using Freedesktop two-pass
+// escaping (desktop entry string unescaping + Exec quoted-argument unescaping).
+// Returns ("", false) when template or exePath is empty or exePath contains any
+// ASCII control byte (< 0x20 or 0x7f).
+func rewriteDesktopEntry(template, exePath string) (string, bool) {
+	if template == "" || exePath == "" || hasASCIIControlByte(exePath) {
+		return "", false
+	}
 	var escaped strings.Builder
 	escaped.Grow(len(exePath))
 	for _, c := range exePath {
 		switch c {
 		case '\\':
-			escaped.WriteString(`\\`)
+			escaped.WriteString(`\\\\`)
 		case '"':
-			escaped.WriteString(`\"`)
+			escaped.WriteString(`\\"`)
 		case '$':
-			escaped.WriteString(`\$`)
+			escaped.WriteString(`\\$`)
 		case '`':
-			escaped.WriteString("\\`")
+			escaped.WriteString("\\\\`")
 		case '%':
 			escaped.WriteString("%%")
 		default:
@@ -1103,9 +1119,6 @@ func rewriteDesktopEntry(template, exePath string) string {
 	}
 	esc := escaped.String()
 
-	if template == "" {
-		return ""
-	}
 	trimmed := strings.TrimSuffix(template, "\n")
 	trimmed = strings.TrimSuffix(trimmed, "\r")
 	var out strings.Builder
@@ -1121,7 +1134,7 @@ func rewriteDesktopEntry(template, exePath string) string {
 			out.WriteByte('\n')
 		}
 	}
-	return out.String()
+	return out.String(), true
 }
 
 func updateLinuxDesktopMetadataBestEffort(extractDir, exePath, home string) {
@@ -1136,11 +1149,12 @@ func updateLinuxDesktopMetadataBestEffort(extractDir, exePath, home string) {
 	}
 
 	desktopSrc := filepath.Join(extractDir, "mixtape.desktop")
-	if isNonEmptyRegularFile(desktopSrc) {
+	if isNonEmptyRegularFile(desktopSrc) && !hasASCIIControlByte(exePath) {
 		if text, err := os.ReadFile(desktopSrc); err == nil { // #nosec G304 -- validated extracted archive file
-			rendered := rewriteDesktopEntry(string(text), exePath)
-			appsDir := filepath.Join(dataHome, "applications")
-			writeMetadataFileBestEffort(appsDir, "mixtape.desktop", []byte(rendered))
+			if rendered, ok := rewriteDesktopEntry(string(text), exePath); ok {
+				appsDir := filepath.Join(dataHome, "applications")
+				writeMetadataFileBestEffort(appsDir, "mixtape.desktop", []byte(rendered))
+			}
 		}
 	}
 

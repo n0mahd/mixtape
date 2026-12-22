@@ -813,10 +813,15 @@ func TestBuildInitScriptWithLocalAndBuildLocalInitScript(t *testing.T) {
 		`hasLiveQueryParam`,
 		`addDocListener("mixtape:pjax", resetDirty, true)`,
 		`section === "agents"`,
+		`var NumberCtor = globalThis.Number;`,
+		`NumberCtor(verStr)`,
 	} {
 		if !strings.Contains(hubScript, needle) {
 			t.Errorf("BuildInitScriptWithLocal(..., true) missing %q", needle)
 		}
+	}
+	if strings.Contains(hubScript, "Number(verStr)") {
+		t.Error("bridge.js must use captured NumberCtor(verStr), not uncaptured Number(verStr)")
 	}
 	if strings.Contains(hubScript, "mixtape:navigated") {
 		t.Error("bridge.js must listen for mixtape:pjax, not nonexistent mixtape:navigated")

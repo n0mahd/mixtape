@@ -568,14 +568,7 @@ func parseSimpleTOMLTopLevel(text string) (map[string]string, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "[") {
-			header := strings.TrimSpace(stripTOMLCommentLine(line))
-			validHeader := false
-			if strings.HasPrefix(header, "[[") {
-				validHeader = len(header) > 4 && strings.HasSuffix(header, "]]") && strings.TrimSpace(header[2:len(header)-2]) != ""
-			} else {
-				validHeader = len(header) > 2 && strings.HasSuffix(header, "]") && strings.TrimSpace(header[1:len(header)-1]) != ""
-			}
-			if !validHeader {
+			if !isValidTOMLSectionHeader(line) {
 				return nil, errors.New("malformed TOML section header")
 			}
 			inSection = true
@@ -637,41 +630,104 @@ func parseSimpleTOMLTopLevel(text string) (map[string]string, error) {
 	return out, nil
 }
 
-func stripTOMLCommentLine(line string) string {
-	inDouble := false
-	inSingle := false
-	escaped := false
-	for i := range len(line) {
-		c := line[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if inDouble {
-			switch c {
-			case '\\':
-				escaped = true
-			case '"':
-				inDouble = false
-			}
-			continue
-		}
-		if inSingle {
-			if c == '\'' {
-				inSingle = false
-			}
-			continue
-		}
-		switch c {
-		case '"':
-			inDouble = true
-		case '\'':
-			inSingle = true
-		case '#':
-			return line[:i]
+func isValidTOMLSectionHeader(line string) bool {
+	isArrayTable := strings.HasPrefix(line, "[[")
+	pos := 1
+	if isArrayTable {
+		pos = 2
+	}
+	n := len(line)
+	skipWS := func() {
+		for pos < n && (line[pos] == ' ' || line[pos] == '\t') {
+			pos++
 		}
 	}
-	return line
+
+	skipWS()
+	segments := 0
+	for {
+		if pos >= n {
+			return false
+		}
+		switch line[pos] {
+		case '"':
+			pos++
+			escaped := false
+			closed := false
+			for pos < n {
+				c := line[pos]
+				pos++
+				if escaped {
+					escaped = false
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					continue
+				}
+				if c == '"' {
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return false
+			}
+		case '\'':
+			pos++
+			closed := false
+			for pos < n {
+				c := line[pos]
+				pos++
+				if c == '\'' {
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return false
+			}
+		default:
+			start := pos
+			for pos < n && isTOMLBareKeyByte(line[pos]) {
+				pos++
+			}
+			if pos == start {
+				return false
+			}
+		}
+		segments++
+		skipWS()
+		if pos < n && line[pos] == '.' {
+			pos++
+			skipWS()
+			continue
+		}
+		break
+	}
+	if segments == 0 {
+		return false
+	}
+	if isArrayTable {
+		if pos+1 >= n || line[pos] != ']' || line[pos+1] != ']' {
+			return false
+		}
+		pos += 2
+	} else {
+		if pos >= n || line[pos] != ']' {
+			return false
+		}
+		pos++
+	}
+	rest := strings.TrimSpace(line[pos:])
+	return rest == "" || strings.HasPrefix(rest, "#")
+}
+
+func isTOMLBareKeyByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_' || b == '-'
 }
 
 func scanTOMLArraySegment(line string, depth int) (closed bool, cleaned string, nextDepth int, err error) {

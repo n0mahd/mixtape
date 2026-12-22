@@ -352,13 +352,37 @@ func TestLinuxTrayReloadRecovery(t *testing.T) {
 		t.Fatalf("empty state resolveReloadURL(about:blank) = %q, want empty", got)
 	}
 
-	// Recording a valid URL persists it; about:* and empty URIs do NOT overwrite it.
+	// Non-http(s) URIs must be rejected even when no prior URL is recorded.
+	disallowed := []string{
+		"",
+		"about:blank",
+		"ABOUT:blank",
+		"About:srcdoc",
+		"javascript:alert(1)",
+		"JAVASCRIPT:void(0)",
+		"data:text/html,<h1>hi</h1>",
+		"DATA:text/plain,hello",
+		"blob:https://hub.example.ts.net/550e8400-e29b-41d4-a716-446655440000",
+		"BLOB:null/1234",
+		"file:///etc/passwd",
+		"FILE:///tmp/test.html",
+		"http://",
+		"https://",
+	}
+	for _, bad := range disallowed {
+		testRecordLastValidURL(bad)
+		if got := testGetLastValidURL(); got != "" {
+			t.Fatalf("record(%q) populated lastValidURL = %q, want empty", bad, got)
+		}
+	}
+
+	// Recording a valid https:// URL persists it; disallowed URIs do NOT overwrite it.
 	const validURL = "https://hub.example.ts.net:7443/skills"
 	testRecordLastValidURL(validURL)
 	if got := testGetLastValidURL(); got != validURL {
 		t.Fatalf("lastValidURL = %q, want %q", got, validURL)
 	}
-	for _, ignored := range []string{"", "about:blank", "ABOUT:blank", "About:srcdoc"} {
+	for _, ignored := range disallowed {
 		testRecordLastValidURL(ignored)
 		if got := testGetLastValidURL(); got != validURL {
 			t.Fatalf("record(%q) overwrote lastValidURL to %q", ignored, got)
@@ -377,10 +401,20 @@ func TestLinuxTrayReloadRecovery(t *testing.T) {
 		t.Errorf("resolveReloadURL(valid) = %q, want empty", got)
 	}
 
-	// Updating to a newer valid URL replaces the previous one.
+	// Updating to a newer valid http:// or mixed-case HTTP(S):// URL replaces the previous one.
 	const nextURL = "http://127.0.0.1:41234/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/"
 	testRecordLastValidURL(nextURL)
 	if got := testResolveReloadURL("about:blank"); got != nextURL {
 		t.Fatalf("resolveReloadURL after update = %q, want %q", got, nextURL)
+	}
+	const upperHTTPS = "HTTPS://hub.example.ts.net:7443/memory"
+	testRecordLastValidURL(upperHTTPS)
+	if got := testGetLastValidURL(); got != upperHTTPS {
+		t.Fatalf("lastValidURL for uppercase HTTPS = %q, want %q", got, upperHTTPS)
+	}
+	const upperHTTP = "HTTP://127.0.0.1:41234/skills"
+	testRecordLastValidURL(upperHTTP)
+	if got := testGetLastValidURL(); got != upperHTTP {
+		t.Fatalf("lastValidURL for uppercase HTTP = %q, want %q", got, upperHTTP)
 	}
 }

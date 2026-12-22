@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/http"
 	"net/url"
@@ -1289,6 +1290,58 @@ func TestLocalFingerprintDetectsRefsWorkspacesHarnessesAndProjects(t *testing.T)
 	fp6 := cache.Fingerprint()
 	if fp6 == fp5 {
 		t.Fatal("Fingerprint did not change when project AGENTS.md changed")
+	}
+}
+
+func TestHashShallowDirRefusesSymlinkedIntermediateAncestor(t *testing.T) {
+	home := t.TempDir()
+	outsideClaude := t.TempDir()
+	outsideAgents := t.TempDir()
+
+	// Symlinked intermediate harness directory (~/.claude -> outsideClaude) and
+	// symlinked intermediate project directory (~/Projects/demo-app/.agents -> outsideAgents).
+	mustWriteFile(t, filepath.Join(outsideClaude, "skills", "escape-skill", "SKILL.md"), []byte("v1\n"), 0o600)
+	if err := os.Symlink(outsideClaude, filepath.Join(home, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+
+	mustWriteFile(t, filepath.Join(home, ".config", "mixtape", "client.toml"),
+		[]byte("hub = \"https://hub.example.test\"\nmachine = \"sym-fp-box\"\nproject_roots = [\"~/Projects\"]\n"), 0o600)
+	projDir := filepath.Join(home, "Projects", "demo-app")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(outsideAgents, "skills", "proj-escape", "SKILL.md"), []byte("v1\n"), 0o600)
+	if err := os.Symlink(outsideAgents, filepath.Join(projDir, ".agents")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct hashShallowDir on a path through a symlinked intermediate directory must
+	// write nothing to the hash (skipping both lstat and os.ReadDir).
+	hEmpty := fnv.New64a()
+	emptySum := hEmpty.Sum64()
+
+	hClaude := fnv.New64a()
+	hashShallowDir(hClaude, filepath.Join(home, ".claude", "skills"), 1)
+	if got := hClaude.Sum64(); got != emptySum {
+		t.Fatalf("hashShallowDir followed symlinked .claude ancestor: got hash %x, want empty %x", got, emptySum)
+	}
+
+	hAgents := fnv.New64a()
+	hashShallowDir(hAgents, filepath.Join(projDir, ".agents", "skills"), 1)
+	if got := hAgents.Sum64(); got != emptySum {
+		t.Fatalf("hashShallowDir followed symlinked .agents ancestor: got hash %x, want empty %x", got, emptySum)
+	}
+
+	// End-to-end cache.Fingerprint() must remain invariant when files are added/modified
+	// inside the symlinked outside targets.
+	cache := newSnapshotCache(home)
+	fpBefore := cache.Fingerprint()
+	mustWriteFile(t, filepath.Join(outsideClaude, "skills", "new-outside-skill", "SKILL.md"), []byte("v2\n"), 0o600)
+	mustWriteFile(t, filepath.Join(outsideAgents, "skills", "new-proj-escape", "SKILL.md"), []byte("v2\n"), 0o600)
+	fpAfter := cache.Fingerprint()
+	if fpAfter != fpBefore {
+		t.Fatalf("Fingerprint changed when outside symlink targets mutated: before=%x after=%x", fpBefore, fpAfter)
 	}
 }
 

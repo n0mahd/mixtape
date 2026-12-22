@@ -32,12 +32,29 @@ static gboolean is_about_or_empty_uri(const gchar *uri) {
     return g_ascii_strncasecmp(uri, "about:", 6) == 0;
 }
 
+static gboolean is_http_or_https_uri(const gchar *uri) {
+    if (uri == NULL || uri[0] == '\0') {
+        return FALSE;
+    }
+    if (g_ascii_strncasecmp(uri, "http://", 7) == 0 && uri[7] != '\0') {
+        return TRUE;
+    }
+    if (g_ascii_strncasecmp(uri, "https://", 8) == 0 && uri[8] != '\0') {
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static void record_last_valid_url(const gchar *uri) {
-    if (is_about_or_empty_uri(uri)) {
+    if (!is_http_or_https_uri(uri)) {
         return;
     }
+    if (uri == g_last_valid_url) {
+        return;
+    }
+    gchar *next = g_strdup(uri);
     g_free(g_last_valid_url);
-    g_last_valid_url = g_strdup(uri);
+    g_last_valid_url = next;
 }
 
 static void clear_last_valid_url(void) {
@@ -46,9 +63,9 @@ static void clear_last_valid_url(void) {
 }
 
 // resolve_reload_url returns the URL to load when current_uri is empty or about:*
-// and a non-empty last_valid_url is recorded, or NULL to perform a normal reload.
+// and a valid http(s) last_valid_url is recorded, or NULL to perform a normal reload.
 static const gchar *resolve_reload_url(const gchar *current_uri, const gchar *last_valid_url) {
-    if (is_about_or_empty_uri(current_uri) && last_valid_url != NULL && last_valid_url[0] != '\0') {
+    if (is_about_or_empty_uri(current_uri) && is_http_or_https_uri(last_valid_url)) {
         return last_valid_url;
     }
     return NULL;

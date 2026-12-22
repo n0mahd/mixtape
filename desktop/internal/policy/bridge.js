@@ -90,7 +90,8 @@
   var ObjectFreeze = Object.freeze;
   var ObjectCreate = Object.create;
   var ArrayIsArray = Array.isArray;
-  var NumberIsFinite = Number.isFinite;
+  var NumberCtor = globalThis.Number;
+  var NumberIsFinite = NumberCtor.isFinite;
   var MathFloor = Math.floor;
   var JsonParse = JSON.parse;
   var JsonStringify = JSON.stringify;
@@ -530,7 +531,7 @@
             var vc = verStr.charCodeAt(vi);
             if (vc < 48 || vc > 57) return false;
           }
-          var verNum = Number(verStr);
+          var verNum = NumberCtor(verStr);
           return NumberIsFinite(verNum) && verNum > 0 && verNum <= 4294967295;
         }
         return false;

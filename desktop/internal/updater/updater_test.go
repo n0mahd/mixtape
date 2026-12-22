@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -604,15 +605,44 @@ func TestDownloadVerifyAtomicSwapAndRollback(t *testing.T) {
 }
 
 func TestRewriteDesktopEntryAndLinuxMetadataUpdate(t *testing.T) {
-	tpl := "[Desktop Entry]\nName=Mixtape\nExec=mixtape-desktop %u\nIcon=mixtape\n"
+	tpl := "[Desktop Entry]\nType=Application\nName=Mixtape\nExec=mixtape-desktop %u\nIcon=mixtape\n"
 	exe := `/home/user/My Apps/bin/$mixtape"100%\` + "`" + `desktop`
-	got := rewriteDesktopEntry(tpl, exe)
-	wantExec := `Exec="/home/user/My Apps/bin/\$mixtape\"100%%\\` + "\\`" + `desktop" %u`
+	got, ok := rewriteDesktopEntry(tpl, exe)
+	if !ok {
+		t.Fatal("rewriteDesktopEntry returned ok=false for valid exePath")
+	}
+	wantExec := `Exec="/home/user/My Apps/bin/\\$mixtape\\"100%%\\\\` + "\\\\`" + `desktop" %u`
 	if !strings.Contains(got, wantExec+"\n") {
 		t.Fatalf("rewriteDesktopEntry() =\n%s\nwant line: %s", got, wantExec)
 	}
 	if !strings.Contains(got, "Name=Mixtape\n") || !strings.Contains(got, "Icon=mixtape\n") {
 		t.Fatalf("rewriteDesktopEntry() dropped unrelated lines:\n%s", got)
+	}
+
+	// Validate generated .desktop file with /usr/bin/desktop-file-validate when present.
+	if _, statErr := os.Stat("/usr/bin/desktop-file-validate"); statErr == nil {
+		validatePath := filepath.Join(t.TempDir(), "mixtape.desktop")
+		if wErr := os.WriteFile(validatePath, []byte(got), 0o644); wErr != nil { // #nosec G306
+			t.Fatal(wErr)
+		}
+		cmd := exec.CommandContext(context.Background(), "/usr/bin/desktop-file-validate", validatePath) // #nosec G204 -- fixed system binary on test file
+		if out, vErr := cmd.CombinedOutput(); vErr != nil {
+			t.Fatalf("/usr/bin/desktop-file-validate failed on rewritten .desktop:\n%s\noutput:\n%s", got, string(out))
+		}
+	}
+
+	// Reject any ASCII control byte (< 0x20 or 0x7f) in exePath.
+	for _, badExe := range []string{
+		"/home/user/bin/mixtape\nExec=evil",
+		"/home/user/bin/mixtape\rdesktop",
+		"/home/user/bin/mixtape\tdesktop",
+		"/home/user/bin/mixtape\x00desktop",
+		"/home/user/bin/mixtape\x1fdesktop",
+		"/home/user/bin/mixtape\x7fdesktop",
+	} {
+		if rendered, ok := rewriteDesktopEntry(tpl, badExe); ok || rendered != "" {
+			t.Errorf("rewriteDesktopEntry(%q) = (%q, %t), want (\"\", false)", badExe, rendered, ok)
+		}
 	}
 
 	// Verify applyLinuxExtracted writes rewritten mixtape.desktop + mixtape.png to XDG_DATA_HOME,
@@ -644,6 +674,15 @@ func TestRewriteDesktopEntryAndLinuxMetadataUpdate(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(extractDir, "icon-512.png"), iconBytes, 0o644); err != nil { // #nosec G306
 		t.Fatal(err)
 	}
+
+	// Control bytes in exePath skip writing mixtape.desktop while not crashing.
+	ctrlXDG := filepath.Join(tmp, "xdg-ctrl")
+	t.Setenv("XDG_DATA_HOME", ctrlXDG)
+	updateLinuxDesktopMetadataBestEffort(extractDir, "/tmp/bad\nExec=evil", tmp)
+	if _, err := os.Lstat(filepath.Join(ctrlXDG, "applications", "mixtape.desktop")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("control-byte exePath unexpectedly wrote mixtape.desktop (err=%v)", err)
+	}
+	t.Setenv("XDG_DATA_HOME", xdgData)
 
 	// Failed binary swap must NOT write metadata.
 	if err := applyLinuxExtracted(extractDir, exePath, installDir, tmp, func(_, dst string) error {
