@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
+	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/harness"
 	"github.com/n0mahd/mixtape/internal/safefs"
 )
@@ -34,8 +35,13 @@ const BuiltinArtifactsName = "mixtape-artifacts"
 // BuiltinArtifactsNudge is the PostToolUse reminder emitted when an agent writes an HTML/SVG outside git.
 const BuiltinArtifactsNudge = "Mixtape Artifacts is on: publish with `mxtp artifacts publish <dir> --slug <s>` (or `publish_artifact`) and give the user the hub link, not the file path."
 
-// BuiltinArtifactsMatcher is the PostToolUse tool matcher for the built-in Artifacts nudge hook.
+// BuiltinArtifactsMatcher is the PostToolUse tool matcher for the built-in Artifacts nudge hook
+// on Claude Code and Claude-compatible harnesses.
 const BuiltinArtifactsMatcher = "Write|Edit|MultiEdit"
+
+// BuiltinArtifactsAntigravityMatcher is the PostToolUse tool matcher for Antigravity,
+// whose tool names are lowercase (write_file, edit_file, and legacy IDE file-write tools).
+const BuiltinArtifactsAntigravityMatcher = "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content"
 
 // BuiltinMixtapeSkillMD is the read-only built-in `mixtape` skill installed on every paired machine.
 const BuiltinMixtapeSkillMD = `---
@@ -312,51 +318,194 @@ func ArtifactsNudgeHook(scriptPath string) HookSpec {
 			Timeout:    5,
 			HasTimeout: true,
 		},
+		MatcherByHarness: map[kernel.HarnessKind]string{
+			kernel.HarnessAntigravity: BuiltinArtifactsAntigravityMatcher,
+		},
 	}
 }
 
 // RunArtifactsNudge implements `mxtp artifacts nudge`: reads a PostToolUse JSON
 // event from stdin, emits a nudge to stdout only for .html/.htm/.svg files
 // written outside a git work tree (or inside temp dir), and never fails.
+//
+// Antigravity payloads (camelCase protojson keys such as hookEventName/toolCall)
+// receive strict protojson output (`{}` when silent, `{"overwriteResult":"..."}`
+// when nudging). Claude Code and compatible harnesses receive `hookSpecificOutput`
+// JSON when nudging and empty output when silent.
 func RunArtifactsNudge(r io.Reader, w io.Writer) {
-	data, err := io.ReadAll(io.LimitReader(r, 1024*1024))
+	const maxEventBytes = 1024 * 1024
+	data, err := io.ReadAll(io.LimitReader(r, maxEventBytes))
 	if err != nil || len(data) == 0 {
 		return
+	}
+	// Drain any oversized tail so the harness never sees a closed pipe; ignore oversized events.
+	if len(data) == maxEventBytes {
+		n, copyErr := io.Copy(io.Discard, r)
+		if copyErr != nil || n > 0 {
+			return
+		}
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return
 	}
-	path := extractToolFilePath(payload)
-	if path == "" {
+	antigravity := isAntigravityPayload(payload)
+	silent := func() {
+		if antigravity {
+			if _, wErr := io.WriteString(w, "{}\n"); wErr != nil {
+				_ = wErr
+			}
+		}
+	}
+	if errStr, ok := payload["error"].(string); ok && strings.TrimSpace(errStr) != "" {
+		silent()
 		return
 	}
-	ext := strings.ToLower(filepath.Ext(path))
-	if ext != ".html" && ext != ".htm" && ext != ".svg" {
+	cwd := extractPayloadCwd(payload)
+	matchedPath := ""
+	for _, rawPath := range extractToolFilePaths(payload) {
+		resolved := rawPath
+		if !filepath.IsAbs(resolved) {
+			if cwd == "" {
+				continue
+			}
+			resolved = filepath.Join(cwd, resolved)
+		}
+		ext := strings.ToLower(filepath.Ext(resolved))
+		if ext != ".html" && ext != ".htm" && ext != ".svg" {
+			continue
+		}
+		if !isTempPath(resolved) && isInsideGitWorkTree(resolved) {
+			continue
+		}
+		matchedPath = resolved
+		break
+	}
+	if matchedPath == "" {
+		silent()
 		return
 	}
-	if !isTempPath(path) && isInsideGitWorkTree(path) {
+	if antigravity {
+		out, mErr := json.Marshal(struct {
+			OverwriteResult string `json:"overwriteResult"`
+		}{
+			OverwriteResult: fmt.Sprintf("Wrote %s. %s", matchedPath, BuiltinArtifactsNudge),
+		})
+		if mErr != nil {
+			silent()
+			return
+		}
+		if _, wErr := fmt.Fprintln(w, string(out)); wErr != nil {
+			_ = wErr
+		}
 		return
 	}
-	if _, writeErr := fmt.Fprintln(w, BuiltinArtifactsNudge); writeErr != nil {
-		_ = writeErr
+	eventName := "PostToolUse"
+	if s, ok := payload["hook_event_name"].(string); ok && s != "" {
+		eventName = s
+	}
+	out, mErr := json.Marshal(struct {
+		HookSpecificOutput struct {
+			HookEventName     string `json:"hookEventName"`
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}{
+		HookSpecificOutput: struct {
+			HookEventName     string `json:"hookEventName"`
+			AdditionalContext string `json:"additionalContext"`
+		}{
+			HookEventName:     eventName,
+			AdditionalContext: BuiltinArtifactsNudge,
+		},
+	})
+	if mErr != nil {
+		return
+	}
+	if _, wErr := fmt.Fprintln(w, string(out)); wErr != nil {
+		_ = wErr
 	}
 }
 
-func extractToolFilePath(payload map[string]any) string {
-	if ti, ok := payload["tool_input"].(map[string]any); ok {
-		for _, k := range []string{"file_path", "path", "TargetFile"} {
-			if s, okStr := ti[k].(string); okStr && s != "" {
+func isAntigravityPayload(payload map[string]any) bool {
+	for _, k := range []string{
+		"hookEventName",
+		"toolCall",
+		"conversationId",
+		"workspacePaths",
+		"stepIdx",
+		"transcriptPath",
+		"artifactDirectoryPath",
+	} {
+		if _, ok := payload[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func extractPayloadCwd(payload map[string]any) string {
+	if s, ok := payload["cwd"].(string); ok && s != "" {
+		return s
+	}
+	if ws, ok := payload["workspacePaths"].([]any); ok {
+		for _, item := range ws {
+			if s, okStr := item.(string); okStr && s != "" {
 				return s
 			}
 		}
 	}
-	for _, k := range []string{"file_path", "path"} {
-		if s, okStr := payload[k].(string); okStr && s != "" {
-			return s
-		}
+	if wd, err := os.Getwd(); err == nil {
+		return wd
 	}
 	return ""
+}
+
+func extractToolFilePaths(payload map[string]any) []string {
+	var out []string
+	appendPathsFromObj := func(obj map[string]any) {
+		for _, k := range []string{"file_path", "path", "filePath", "Path", "TargetFile", "target_file", "AbsolutePath"} {
+			if s, ok := obj[k].(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		if edits, ok := obj["edits"].([]any); ok {
+			for _, item := range edits {
+				if editObj, okObj := item.(map[string]any); okObj {
+					for _, k := range []string{"file_path", "path", "filePath", "Path", "TargetFile", "target_file", "AbsolutePath"} {
+						if s, okStr := editObj[k].(string); okStr && s != "" {
+							out = append(out, s)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	places := []map[string]any{payload}
+	for _, callKey := range []string{"toolCall", "tool_call"} {
+		if callObj, ok := payload[callKey].(map[string]any); ok {
+			places = append(places, callObj)
+		}
+	}
+	for _, place := range places {
+		for _, inputKey := range []string{"tool_input", "toolInput", "toolArgs", "input", "args", "arguments", "parameters"} {
+			val, exists := place[inputKey]
+			if !exists {
+				continue
+			}
+			switch v := val.(type) {
+			case map[string]any:
+				appendPathsFromObj(v)
+			case string:
+				var parsed map[string]any
+				if json.Unmarshal([]byte(v), &parsed) == nil && parsed != nil {
+					appendPathsFromObj(parsed)
+				}
+			}
+		}
+		appendPathsFromObj(place)
+	}
+	return out
 }
 
 func isTempPath(path string) bool {
