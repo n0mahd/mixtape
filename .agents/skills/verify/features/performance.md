@@ -35,8 +35,8 @@ and apply.
 - `GET /static/{*path}`
 
 ## Sub-features
-- Time to first render (first contentful paint) and load (Navigation Timing) across all **20** `SCREENS` (`e2e/lib/screens.mjs`, recorded to `perf.json`; **12** are asserted against `e2e/perf-baseline.json`, while the 8 newer screens are recorded without a baseline entry yet). Note: `big-store.spec.mjs` waits `3100 ms` (`CACHE_MS`) between screens, but because `Slices` (`internal/hubapi/snapshot.go`) is stale-while-revalidate (3 s `TTL`, 2 s `WATCH_EVERY` watcher, 60 s `Memo` for `waiting`/`unsent`), only the first read of each slice is cold and subsequent screens read from cache while refreshing asynchronously.
-- `/skills` wire payload and DOM node telemetry (`numbers.skills_page`: `sent`, `html`, `nodes`, recorded to `perf.json` without a baseline assertion; lazy drawers keep collapsed rows light) plus optimistic **All off** toggle latency (`all_off.ms < 16` soft-assert via `optimistic.js`).
+- Time to first render (first contentful paint), load (Navigation Timing), HTML payload KB, and DOM node count across all **20** `SCREENS` (`e2e/lib/screens.mjs`, recorded to `perf.json` and checked against `e2e/perf-baseline.json` plus explicit `DEFAULT_BUDGET` / `SCREEN_BUDGETS` ceilings). Note: `big-store.spec.mjs` waits `3100 ms` (`CACHE_MS`) between screens, but because `Slices` (`internal/hubapi/snapshot.go`) is stale-while-revalidate (3 s `TTL`, 2 s `WATCH_EVERY` watcher, 60 s `Memo` for `waiting`/`unsent`), only the first read of each slice is cold and subsequent screens read from cache while refreshing asynchronously.
+- `/skills` wire payload and DOM node telemetry (`numbers.skills_page`: `sent`, `html`, `nodes`, asserted against `SCREEN_BUDGETS["/skills"]` and `1.35x` `e2e/perf-baseline.json` regression bounds), interactive feel budgets (`drawerOpenMs <= 400ms`, `/skills` `liveFilterMs <= 1500ms`, `/hooks` `clientFilterMs <= 100ms`), and optimistic **All off** toggle latency (`all_off.ms < 16` soft-assert via `optimistic.js`).
 - Enforced Rust hot-path budgets & caches:
   - Git subprocess fork budgets (`internal/hubapi/fork_budget.go`): `<= 18` forks for a Live placement toggle + delegated release (`TOGGLE_BUDGET = 18`), `<= 20` for an owner-signed Send (`SEND_BUDGET = 20`), plus coalesced Live release worker (`internal/hubapi/distribute.go`).
   - Cached & delta tree packs (`internal/hubapi/trees.go`, `distribute/tests/trees.rs`): `?have=<tree>` delta packs, `PackCache` (`<= 16` packs, `<= 16 MiB` total/per-pack), `MAX_CONCURRENT_PACKS = 4` (503 on saturation), `4 × 64 KiB` streaming chunks.
@@ -52,9 +52,10 @@ Skills → a skill → Edit → Save; **Settings → I Sync & updates** (`/setti
 
 ## Evidence
 `target/verify/<run>/perf.json` (per project), compared with `e2e/perf-baseline.json`:
-a number fails only when it is over 2× its baseline and over a floor (1 s for page
-timings, 2 s Save, 3 s Send and mxtp run). Screenshots of the bulk skills list, the
-save and the send; `mxtp-run.txt` holds the run's output.
+a number fails when it is over 2× its baseline and over its tightened floor (500 ms FCP,
+600 ms load, 1.5 s Save, 2.5 s Send and mxtp run), or when any screen exceeds its HTML KB /
+DOM node budget or interactive filter/drawer latency ceiling. Screenshots of the bulk skills
+list, the save and the send; `mxtp-run.txt` holds the run's output.
 First recorded numbers (desktop): pages 88–363 ms to load, Save 175 ms, Send 311 ms,
 `mxtp run` 284 ms.
 

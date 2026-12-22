@@ -28,14 +28,14 @@ Mixtape Desktop is a two-process Go desktop app hosting the paired hub inside a 
 - **Native passkey prompt & Apple HIG icon**: native Touch ID / platform passkey integration (`desktop/src/passkey.rs`, `passkey_prompt.rs`), Linux Polkit helper (`desktop/src/linux_helper.rs`), and crisp `1024px` Apple HIG macOS icon for Dock / Cmd+Tab.
 
 ## How to get to it (user POV)
-- Launch `mixtape-desktop` from the app launcher or binary (`desktop/target/debug/mixtape-desktop`).
+- Launch `mixtape-desktop` from the app launcher or freshly built Go binary (`target/debug/mixtape-desktop`, built from `desktop/cmd/mixtape-desktop` alongside `desktop/cmd/mixtape-desktop-ui`).
 - Click **"This machine"** in the Hub rail (`/_desktop/this-machine`) to manage sync, App themes (`herdr-desktop`, `t3`), Herdr/T3 overlay toggles, and Cookie Sync readiness, or click **"Open Hub"** from the T3 Code / Herdr overlay (which drives `control.sock`).
 - Close the window to tray and reopen from the tray menu or `control.sock`.
 
 ## Real-target verification (mandatory gate)
 Unit tests (`(cd desktop && go test -race -count=1 ./...)`) NEVER satisfy `$verify` on their own. Follow `## Desktop & Overlay Visual Verification` in `../SKILL.md`:
 
-1. Build the real binary (`(cd desktop && go build ./cmd/mixtape-desktop && go build ./cmd/mixtape-desktop-ui)`, which embeds `desktop/ui/` directly) and launch it on a real display (local Wayland/Hyprland preserving `WAYLAND_DISPLAY`, `HYPRLAND_INSTANCE_SIGNATURE`, `XDG_RUNTIME_DIR`; macOS Aqua session; or a linked desktop host).
+1. Build the real Go binaries (`mkdir -p target/debug && (cd desktop && go build -o ../target/debug/mixtape-desktop ./cmd/mixtape-desktop && go build -o ../target/debug/mixtape-desktop-ui ./cmd/mixtape-desktop-ui)`, which embeds `desktop/ui/` directly) and launch `target/debug/mixtape-desktop` on a real display (local Wayland/Hyprland preserving `WAYLAND_DISPLAY`, `HYPRLAND_INSTANCE_SIGNATURE`, `XDG_RUNTIME_DIR`; macOS Aqua session; or a linked desktop host).
 2. Drive every affected path via `control.sock` (`open /`, `open /_desktop/this-machine`, `open /cookies`, etc.), verify close-to-tray + reopen (stuck-document escape preserves healthy routes on `open /` while recovering broken/off-origin documents to `/`), test tray **Reload** and **Home** recovery items, and verify chromeless keyboard shortcuts (`Cmd/Ctrl+R`, `F5`, `Alt+ArrowLeft`/`Cmd+[`, `Alt+Home`, plus editable-field guard).
 3. Capture exact window PNGs via `hyprctl clients -j` + `grim -g` (Linux) or `screencapture -l` (macOS) covering cold launch, native `/_desktop/this-machine` (App themes Auto/Light/Dark/Add-to-picker/Remove + Herdr/T3 overlay toggles), Hub Setup Wizard / unpaired onboarding when touched, Light & Dark themes, and post-tray reopen.
 4. Open and visually inspect **every** PNG with `read_file` confirming zero clipped borders, flush Hub rail alignment, correct active rail highlight, crisp `1024px` icon rendering (when icon assets change), correct Light & Dark colors, legible webfonts, and zero console/runtime errors in `desktop.log`.
