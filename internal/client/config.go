@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
@@ -936,27 +937,61 @@ func validateTOMLQuotedString(s string) error {
 		return nil
 	}
 	if quote == '"' {
-		escaped := false
 		for i := 1; i < len(s); i++ {
 			c := s[i]
-			if escaped {
-				escaped = false
-				continue
-			}
-			if c == '\\' {
-				escaped = true
-				continue
-			}
 			if c == '"' {
 				if i != len(s)-1 {
 					return errors.New("unexpected trailing characters after string")
 				}
+				if _, err := strconv.Unquote(s); err != nil {
+					return fmt.Errorf("invalid string escape: %w", err)
+				}
 				return nil
+			}
+			if c == '\\' {
+				if i+1 >= len(s) {
+					return errors.New("unterminated escape sequence")
+				}
+				i++
+				switch s[i] {
+				case 'b', 't', 'n', 'f', 'r', '"', '\\':
+				case 'u':
+					if err := validateTOMLHexUnicode(s, i+1, 4); err != nil {
+						return err
+					}
+					i += 4
+				case 'U':
+					if err := validateTOMLHexUnicode(s, i+1, 8); err != nil {
+						return err
+					}
+					i += 8
+				default:
+					return fmt.Errorf("invalid escape sequence \\%c", s[i])
+				}
+				continue
+			}
+			if (c < 0x20 && c != '\t') || c == 0x7f {
+				return fmt.Errorf("unescaped control character 0x%02x in string", c)
 			}
 		}
 		return errors.New("unterminated string")
 	}
 	return errors.New("expected quoted string")
+}
+
+func validateTOMLHexUnicode(s string, start, digits int) error {
+	if start+digits > len(s) {
+		return fmt.Errorf("short unicode escape (need %d hex digits)", digits)
+	}
+	hexPart := s[start : start+digits]
+	v, err := strconv.ParseUint(hexPart, 16, 32)
+	if err != nil {
+		return fmt.Errorf("invalid unicode escape %q", hexPart)
+	}
+	if v > utf8.MaxRune || !utf8.ValidRune(rune(v)) {
+		return fmt.Errorf("invalid unicode scalar value U+%04X", v)
+	}
+	return nil
 }
 
 func stripTOMLComment(line string) string {

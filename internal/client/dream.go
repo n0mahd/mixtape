@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/n0mahd/mixtape/internal/core/dream"
@@ -28,6 +29,7 @@ const (
 	dreamCheckThrottleSecs     uint64 = 900
 	dreamMaxScanDepth                 = 5
 	dreamMaxScanEntriesPerRoot        = 2500
+	dreamMaxCaptureBytes              = 64 * 1024
 	dreamMaxAgySettingsBytes   int64  = 256 * 1024
 	dreamMaxSummaryBytes              = 4000
 )
@@ -884,6 +886,9 @@ func runDreamPassCLI(ctx context.Context, paths Paths, args []string, stdout, st
 	}
 	scanned := CountRecentSessions(paths.Home, since)
 	summary, runErr := invokeDreamAgent(ctx, agent, prompt, paths.Home, scopes)
+	if runErr == nil {
+		clearDreamTimestamp(paths.DreamLastAttempt)
+	}
 	if runErr != nil && summary == "" {
 		summary = dream.SanitizeSummary(runErr.Error(), dreamMaxSummaryBytes)
 	}
@@ -1025,9 +1030,73 @@ func invokeDreamAgent(ctx context.Context, agent dream.Agent, prompt, home strin
 	if home != "" {
 		cmd.Dir = home
 	}
-	out, err := cmd.CombinedOutput()
-	text := dream.SanitizeSummary(string(out), dreamMaxSummaryBytes)
+	stdoutBuf := newRollingTailBuffer(dreamMaxCaptureBytes)
+	stderrBuf := newRollingTailBuffer(dreamMaxCaptureBytes)
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
+	err = cmd.Run()
+	stdoutStr := strings.TrimSpace(string(stdoutBuf.Bytes()))
+	stderrStr := strings.TrimSpace(string(stderrBuf.Bytes()))
+	rawOut := stdoutStr
+	switch {
+	case err != nil && stdoutStr != "" && stderrStr != "":
+		rawOut = stdoutStr + "\n" + stderrStr
+	case rawOut == "":
+		rawOut = stderrStr
+	}
+	text := dream.SanitizeSummary(rawOut, dreamMaxSummaryBytes)
 	return text, err
+}
+
+type rollingTailBuffer struct {
+	mu      sync.Mutex
+	max     int
+	buf     []byte
+	dropped bool
+}
+
+func newRollingTailBuffer(maxBytes int) *rollingTailBuffer {
+	return &rollingTailBuffer{max: maxBytes}
+}
+
+func (b *rollingTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(p)
+	if b.max <= 0 {
+		return n, nil
+	}
+	if len(p) >= b.max {
+		if len(b.buf) > 0 || len(p) > b.max {
+			b.dropped = true
+		}
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return n, nil
+	}
+	total := len(b.buf) + len(p)
+	if total > b.max {
+		drop := total - b.max
+		b.dropped = true
+		copy(b.buf, b.buf[drop:])
+		b.buf = b.buf[:len(b.buf)-drop]
+	}
+	b.buf = append(b.buf, p...)
+	return n, nil
+}
+
+func (b *rollingTailBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	src := b.buf
+	if b.dropped {
+		// Advance past any leading UTF-8 continuation bytes left after trimming the head.
+		for len(src) > 0 && (src[0]&0xC0) == 0x80 {
+			src = src[1:]
+		}
+	}
+	out := make([]byte, len(src))
+	copy(out, src)
+	return out
 }
 
 func readDreamTimestamp(path string) uint64 {
@@ -1044,6 +1113,12 @@ func readDreamTimestamp(path string) uint64 {
 
 func writeDreamTimestamp(path string, ts uint64) {
 	if err := writePrivateConfig(path, []byte(strconv.FormatUint(ts, 10)+"\n")); err != nil {
+		_ = err
+	}
+}
+
+func clearDreamTimestamp(path string) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		_ = err
 	}
 }

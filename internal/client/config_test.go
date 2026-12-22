@@ -109,3 +109,45 @@ hooks_off = [
 		}
 	}
 }
+
+func TestValidateTOMLQuotedStringEscapes(t *testing.T) {
+	valid := []string{
+		`"plain"`,
+		`"a\"b\\c\nd\te\bf\fg\rh"`,
+		`"\u0041\U0001F600"`,
+		`'literal \q \x41 no escapes'`,
+	}
+	for _, s := range valid {
+		if err := validateTOMLQuotedString(s); err != nil {
+			t.Fatalf("validateTOMLQuotedString(%s) unexpectedly failed: %v", s, err)
+		}
+	}
+
+	invalid := []string{
+		`"\q"`,
+		`"\x41"`,
+		`"\a"`,
+		`"\v"`,
+		`"\u123"`,
+		`"\uZZZZ"`,
+		`"\uD800"`,
+		`"\U00110000"`,
+		`"unterminated\`,
+		"\"raw\nnewline\"",
+	}
+	for _, s := range invalid {
+		if err := validateTOMLQuotedString(s); err == nil {
+			t.Fatalf("validateTOMLQuotedString(%s) must reject invalid escape", s)
+		}
+	}
+
+	// Ensure LoadOverrides rejects invalid escapes inside array elements rather than falling back.
+	dir := t.TempDir()
+	badPath := filepath.Join(dir, "bad-escape.toml")
+	if err := os.WriteFile(badPath, []byte("skills_off = [\"bad\\qescape\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOverrides(badPath); err == nil {
+		t.Fatal("LoadOverrides must reject invalid TOML string escape")
+	}
+}

@@ -309,3 +309,49 @@ func TestInvokeDreamAgentSetsActiveEnvAndTruncatesUTF8Safely(t *testing.T) {
 		t.Fatal("truncated summary split a multi-byte UTF-8 rune")
 	}
 }
+
+func TestRollingTailBufferCapsAt64KiBAndPreservesFinalSummary(t *testing.T) {
+	buf := newRollingTailBuffer(dreamMaxCaptureBytes)
+	chunk := strings.Repeat("noisy-log-line-0123456789\n", 4000) // ~104 KiB
+	if _, err := buf.Write([]byte(chunk)); err != nil {
+		t.Fatal(err)
+	}
+	const tailMarker = "FINAL_DREAM_SUMMARY_OK\n"
+	if _, err := buf.Write([]byte(tailMarker)); err != nil {
+		t.Fatal(err)
+	}
+	got := buf.Bytes()
+	if len(got) > dreamMaxCaptureBytes {
+		t.Fatalf("rollingTailBuffer retained %d bytes, max %d", len(got), dreamMaxCaptureBytes)
+	}
+	if !strings.HasSuffix(string(got), tailMarker) {
+		t.Fatalf("rollingTailBuffer lost final tail marker")
+	}
+
+	// Verify UTF-8 boundary cleanliness when dropping the head of multi-byte UTF-8 data.
+	utf8Buf := newRollingTailBuffer(16)
+	if _, err := utf8Buf.Write([]byte("日本語日本語日本語日本語")); err != nil {
+		t.Fatal(err)
+	}
+	if !utf8.Valid(utf8Buf.Bytes()) {
+		t.Fatalf("rollingTailBuffer produced invalid UTF-8 after head drop: %q", utf8Buf.Bytes())
+	}
+}
+
+func TestClearDreamTimestampRemovesAttemptFile(t *testing.T) {
+	dir := t.TempDir()
+	attemptPath := filepath.Join(dir, "dream-last-attempt")
+	writeDreamTimestamp(attemptPath, 12345)
+	if got := readDreamTimestamp(attemptPath); got != 12345 {
+		t.Fatalf("readDreamTimestamp = %d, want 12345", got)
+	}
+	clearDreamTimestamp(attemptPath)
+	if got := readDreamTimestamp(attemptPath); got != 0 {
+		t.Fatalf("readDreamTimestamp after clear = %d, want 0", got)
+	}
+	if _, err := os.Stat(attemptPath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be removed, stat err = %v", attemptPath, err)
+	}
+	// Idempotent when file does not exist.
+	clearDreamTimestamp(attemptPath)
+}

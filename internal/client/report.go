@@ -519,7 +519,7 @@ func BuildProposalForKey(paths Paths, key string) (catalog.NewProposal, error) {
 
 	switch {
 	case strings.HasPrefix(key, "skill:"):
-		return buildSkillProposalForKey(paths, cfg, cfgErr, key)
+		return buildSkillProposalForKey(paths, cfg, cfgErr, keep, machine, key)
 	case strings.HasPrefix(key, "instruction:"):
 		return buildInstructionProposalForKey(srcs, keep, machine, key)
 	case strings.HasPrefix(key, "memory:"):
@@ -535,7 +535,7 @@ func BuildProposalForKey(paths Paths, key string) (catalog.NewProposal, error) {
 	}
 }
 
-func buildSkillProposalForKey(paths Paths, cfg Config, cfgErr error, key string) (catalog.NewProposal, error) {
+func buildSkillProposalForKey(paths Paths, cfg Config, cfgErr error, keep catalog.Keep, machine, key string) (catalog.NewProposal, error) {
 	managed := []string{paths.Sources, paths.BuiltinSkills, paths.BuiltinT3Themes}
 	if cfgErr == nil {
 		managed = append(managed, cfg.AdoptRoots(paths.Home)...)
@@ -545,6 +545,9 @@ func buildSkillProposalForKey(paths Paths, cfg Config, cfgErr error, key string)
 		if sk.Key != key {
 			continue
 		}
+		if keep.Keeps(catalog.KeepSkill, sk.Path) || (machine != "" && keep.KeepsRemote(catalog.KeepSkill, machine, sk.Path)) {
+			return catalog.NewProposal{}, fmt.Errorf("%s is already in Mixtape or left outside", sk.Name)
+		}
 		if sk.Blocked != nil && *sk.Blocked != "" {
 			return catalog.NewProposal{}, fmt.Errorf("%s cannot be brought in: %s", sk.Name, *sk.Blocked)
 		}
@@ -552,9 +555,44 @@ func buildSkillProposalForKey(paths Paths, cfg Config, cfgErr error, key string)
 		if !ok {
 			return catalog.NewProposal{}, fmt.Errorf("cannot resolve %s", sk.Path)
 		}
-		tree, err := store.ReadTree(absDir)
+		var readDir string
+		switch sk.Kind {
+		case catalog.OutsideLink:
+			canonHome, homeErr := filepath.EvalSymlinks(paths.Home)
+			if homeErr != nil {
+				canonHome = filepath.Clean(paths.Home)
+			}
+			canonTarget, evalErr := filepath.EvalSymlinks(absDir)
+			if evalErr != nil {
+				return catalog.NewProposal{}, fmt.Errorf("cannot resolve %s: %w", sk.Path, evalErr)
+			}
+			if !isStrictlyWithinDir(canonTarget, canonHome) {
+				return catalog.NewProposal{}, errors.New("skills can only be brought in from your home folder")
+			}
+			readDir = canonTarget
+		case catalog.OutsideFolder:
+			if symErr := safefs.CheckNoSymlinksAlong(absDir); symErr != nil {
+				return catalog.NewProposal{}, fmt.Errorf("%s sits behind a symlink; Mixtape only reads regular folders", sk.Path)
+			}
+			readDir = absDir
+		case catalog.OutsideBroken:
+			return catalog.NewProposal{}, fmt.Errorf("%s is a broken link, so it cannot be brought in", sk.Name)
+		default:
+			return catalog.NewProposal{}, fmt.Errorf("%s cannot be brought in", sk.Name)
+		}
+		if sk.ToolOwner != nil {
+			owner := *sk.ToolOwner
+			if owner == "" {
+				owner = "a tool"
+			}
+			return catalog.NewProposal{}, fmt.Errorf("%s is owned by %s, so it cannot be brought in", sk.Name, owner)
+		}
+		tree, err := store.ReadTree(readDir)
 		if err != nil {
 			return catalog.NewProposal{}, err
+		}
+		if len(tree.Skipped) > 0 {
+			return catalog.NewProposal{}, fmt.Errorf("%s contains symlinks or special files (%s), so it cannot be brought in", sk.Name, strings.Join(tree.Skipped, ", "))
 		}
 		files := make([]catalog.ProposalFile, 0, len(tree.Files))
 		sizes := make([]int, 0, len(tree.Files))
@@ -651,6 +689,9 @@ func buildMemoryProposalForKey(paths Paths, cfg Config, cfgErr error, keep catal
 		folderKey := filepath.Base(filepath.Dir(group.Dir))
 		for _, file := range group.Files {
 			noteShown := group.Shown + "/" + file
+			if keep.Keeps(catalog.KeepMemory, noteShown) || (machine != "" && keep.KeepsRemote(catalog.KeepMemory, machine, noteShown)) {
+				continue
+			}
 			if catalog.KeepKey(catalog.KeepMemory, noteShown) != key {
 				continue
 			}
@@ -678,6 +719,9 @@ func buildMemoryProposalForKey(paths Paths, cfg Config, cfgErr error, keep catal
 		folderKey := filepath.Base(filepath.Dir(stray.Dir))
 		for _, file := range stray.Files {
 			noteShown := stray.Shown + "/" + file
+			if keep.Keeps(catalog.KeepMemory, noteShown) || (machine != "" && keep.KeepsRemote(catalog.KeepMemory, machine, noteShown)) {
+				continue
+			}
 			if catalog.KeepKey(catalog.KeepMemory, noteShown) != key {
 				continue
 			}
@@ -1095,4 +1139,17 @@ func countLinkedAgents(dir, sourcesDir string) uint32 {
 		}
 	}
 	return n
+}
+
+func isStrictlyWithinDir(target, root string) bool {
+	cleanTarget := filepath.Clean(target)
+	cleanRoot := filepath.Clean(root)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
 }
