@@ -313,8 +313,8 @@ func sanitizeCoordExtras(summaries *[]WorkstreamSummary, locks *[]ActiveLock, no
 	}
 	keptNotes := (*notes)[:0]
 	for _, n := range *notes {
-		var r1, r2, r3, r4, r5 bool
-		n.ProjectID = sanitizeIdentifier(n.ProjectID, MaxHeadlineBytes)
+		var r0, r1, r2, r3, r4, r5 bool
+		n.ProjectID, r0 = sanitizeIdentifierFlag(n.ProjectID, MaxHeadlineBytes)
 		if n.Kind != AgentNoteAnnounce && n.Kind != AgentNoteEntry {
 			n.Kind = AgentNoteEntry
 		}
@@ -323,7 +323,7 @@ func sanitizeCoordExtras(summaries *[]WorkstreamSummary, locks *[]ActiveLock, no
 		n.TaskID, r3 = sanitizeIdentifierFlag(strings.TrimSpace(n.TaskID), MaxHeadlineBytes)
 		n.Message, r4 = redactAndCapFlag(strings.TrimSpace(n.Message), MaxAgentNoteBodyBytes)
 		n.CreatedAt, r5 = redactAndCapFlag(strings.TrimSpace(n.CreatedAt), MaxHeadlineBytes)
-		if r1 || r2 || r3 || r4 || r5 {
+		if r0 || r1 || r2 || r3 || r4 || r5 {
 			n.Redacted = true
 		}
 		if strings.TrimSpace(n.Message) == "" {

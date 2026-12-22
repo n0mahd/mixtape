@@ -1179,4 +1179,23 @@ func TestCoreMCPServerDiscoverDoesNotSpamDeniedAndLogsDurationMs(t *testing.T) {
 	if !sawTool || !sawPrompts {
 		t.Fatalf("expected both list_skills (%v) and prompts/list (%v) entries in %+v", sawTool, sawPrompts, recent)
 	}
+
+	// 4. Invalid OAuth Bearer token on /mcp MUST record non-nil DurationMs and HTTPStatus=401.
+	badOAuthReq := newReq(http.MethodPost, "/mcp", bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)))
+	badOAuthReq.Header.Set("Authorization", "Bearer mxtp_at_0000000000000000000000000000000000000000000000000000000000000000")
+	badOAuthReq.Header.Set("Content-Type", "application/json")
+	badOAuthRec := th.do(badOAuthReq)
+	if badOAuthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("/mcp invalid oauth status = %d, want 401", badOAuthRec.Code)
+	}
+	oauthRecent := th.state.Gateway.Log.Recent(10)
+	if len(oauthRecent) == 0 {
+		t.Fatalf("expected audit log entry for invalid oauth token")
+	}
+	oauthDenied := oauthRecent[0]
+	if oauthDenied.Machine != "oauth:unknown" || oauthDenied.EffectiveVerdict() != gateway.VerdictDenied ||
+		oauthDenied.Reason != "unknown or expired oauth token" ||
+		oauthDenied.DurationMs == nil || oauthDenied.HTTPStatus == nil || *oauthDenied.HTTPStatus != http.StatusUnauthorized {
+		t.Fatalf("invalid oauth audit entry missing expected denial/duration/status: %+v", oauthDenied)
+	}
 }

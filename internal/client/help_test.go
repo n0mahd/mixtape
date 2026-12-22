@@ -105,6 +105,7 @@ func TestOfflineHelpForAllCLINouns(t *testing.T) {
 		{"routines", "remove", "--help"},
 		{"sync", "status", "--help"},
 		{"sync", "pause", "-h"},
+		{"sync", "lock", "--help"},
 		{"skills", "propose", "--help"},
 		{"hooks", "propose", "-h"},
 		{"instructions", "propose", "--help"},
@@ -125,6 +126,42 @@ func TestOfflineHelpForAllCLINouns(t *testing.T) {
 			}
 		})
 	}
+
+	// Nit #1: `<noun> propose --help` / `-h` must preserve the detailed multi-line *ProposeUsage offline.
+	proposeUsages := map[string]string{
+		"skills":       skillProposeUsage,
+		"hooks":        hookProposeUsage,
+		"instructions": instructionProposeUsage,
+		"memory":       memoryProposeUsage,
+		"mcp":          mcpProposeUsage,
+		"subagents":    subagentProposeUsage,
+	}
+	for noun, want := range proposeUsages {
+		for _, flag := range []string{"--help", "-h"} {
+			t.Run("propose_detail/"+noun+"/"+flag, func(t *testing.T) {
+				var out, errOut bytes.Buffer
+				code := RunCLI(context.Background(), []string{noun, "propose", flag}, strings.NewReader(""), &out, &errOut)
+				if code != 0 || errOut.Len() != 0 {
+					t.Fatalf("mxtp %s propose %s: code=%d err=%q", noun, flag, code, errOut.String())
+				}
+				if strings.TrimSpace(out.String()) != strings.TrimSpace(want) {
+					t.Fatalf("mxtp %s propose %s output mismatch:\ngot:\n%s\nwant:\n%s", noun, flag, out.String(), want)
+				}
+			})
+		}
+	}
+
+	// Nit #2: `mxtp sync --help` must include `sync lock`.
+	t.Run("sync_includes_lock", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		code := RunCLI(context.Background(), []string{"sync", "--help"}, strings.NewReader(""), &out, &errOut)
+		if code != 0 || errOut.Len() != 0 {
+			t.Fatalf("mxtp sync --help: code=%d err=%q", code, errOut.String())
+		}
+		if !strings.Contains(out.String(), "mxtp sync lock") {
+			t.Fatalf("mxtp sync --help missing sync lock:\n%s", out.String())
+		}
+	})
 
 	// Unknown nouns must still fail with non-zero exit code.
 	for _, argv := range [][]string{{"no-such-noun", "--help"}, {"help", "no-such-noun"}} {

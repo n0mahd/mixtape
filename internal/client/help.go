@@ -42,7 +42,8 @@ func printNounHelp(w io.Writer, noun string, rest []string) bool {
 		writeLine(w, `usage:
   mxtp sync [--dry-run | --summary]
   mxtp sync status [--json]
-  mxtp sync pause [--json]`)
+  mxtp sync pause [--json]
+  mxtp sync lock [--json]`)
 	case "preview":
 		writeLine(w, "usage: mxtp preview")
 	case "daemon":
@@ -82,17 +83,41 @@ func printNounHelp(w io.Writer, noun string, rest []string) bool {
 	case "cookies":
 		writeLine(w, "usage: mxtp cookies enable|disable|status|doctor|sync|discover|launch|list|revoke|off|revoke-all [--json]")
 	case "skills":
-		writeLine(w, "usage: mxtp skills list|show|add|edit|toggle|machines|scope|outside|import|propose|updates|remove [--json]")
+		if firstHelpSubcommand(rest) == "propose" {
+			writeLine(w, skillProposeUsage)
+		} else {
+			writeLine(w, "usage: mxtp skills list|show|add|edit|toggle|machines|scope|outside|import|propose|updates|remove [--json]")
+		}
 	case "instructions":
-		writeLine(w, "usage: mxtp instructions list|show|set|agents|claude-mode|outside|import|propose [--json]")
+		if firstHelpSubcommand(rest) == "propose" {
+			writeLine(w, instructionProposeUsage)
+		} else {
+			writeLine(w, "usage: mxtp instructions list|show|set|agents|claude-mode|outside|import|propose [--json]")
+		}
 	case "memory":
-		writeLine(w, "usage: mxtp memory list|show|set|outside|import|propose|remove [--json]")
+		if firstHelpSubcommand(rest) == "propose" {
+			writeLine(w, memoryProposeUsage)
+		} else {
+			writeLine(w, "usage: mxtp memory list|show|set|outside|import|propose|remove [--json]")
+		}
 	case "hooks":
-		writeLine(w, "usage: mxtp hooks list|show|enable|disable|remove|import|propose [--json]")
+		if firstHelpSubcommand(rest) == "propose" {
+			writeLine(w, hookProposeUsage)
+		} else {
+			writeLine(w, "usage: mxtp hooks list|show|enable|disable|remove|import|propose [--json]")
+		}
 	case "mcp":
-		writeLine(w, "usage: mxtp mcp list|remove|import|propose|activity|secrets list|set|remove [--json]")
+		if firstHelpSubcommand(rest) == "propose" {
+			writeLine(w, mcpProposeUsage)
+		} else {
+			writeLine(w, "usage: mxtp mcp list|remove|import|propose|activity|secrets list|set|remove [--json]")
+		}
 	case "subagents":
-		writeLine(w, "usage: mxtp subagents list|outside|import|propose [--json]")
+		if firstHelpSubcommand(rest) == "propose" {
+			writeLine(w, subagentProposeUsage)
+		} else {
+			writeLine(w, "usage: mxtp subagents list|outside|import|propose [--json]")
+		}
 	case "artifacts":
 		writeLine(w, "usage: mxtp artifacts publish|import|list|show|versions|promote|rollback|export|pull|comments|reply|share|shares|unshare|visibility|domains|delete|restore|nudge [--as-owner] [--json]")
 	case "review":
@@ -117,13 +142,24 @@ func printNounHelp(w io.Writer, noun string, rest []string) bool {
 	return true
 }
 
-func printRoutinesHelp(w io.Writer, args []string) {
-	verb := ""
-	if len(args) > 0 && args[0] != "-h" && args[0] != "--help" && args[0] != "help" {
-		verb = strings.TrimSpace(args[0])
-	} else if len(args) > 1 && args[0] == "help" {
-		verb = strings.TrimSpace(args[1])
+func firstHelpSubcommand(args []string) string {
+	if len(args) == 0 {
+		return ""
 	}
+	if args[0] == "help" {
+		if len(args) > 1 {
+			return strings.TrimSpace(args[1])
+		}
+		return ""
+	}
+	if args[0] == "-h" || args[0] == "--help" {
+		return ""
+	}
+	return strings.TrimSpace(args[0])
+}
+
+func printRoutinesHelp(w io.Writer, args []string) {
+	verb := firstHelpSubcommand(args)
 	switch verb {
 	case "sync":
 		writeLine(w, "usage: mxtp routines sync [--t3-dir <dir>] [--dry-run] [--json]")

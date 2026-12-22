@@ -69,10 +69,6 @@ func httpStatusPtr(code int) *uint16 {
 	return &v
 }
 
-func noteMCPAudit(gw *gateway.Gateway, machine, tool, refused string) {
-	noteMCPAuditTimed(gw, machine, tool, refused, 0, 0)
-}
-
 func noteMCPAuditTimed(gw *gateway.Gateway, machine, tool, refused string, elapsed time.Duration, httpStatus int) {
 	if gw == nil || gw.Log == nil {
 		return

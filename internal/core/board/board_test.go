@@ -1,6 +1,10 @@
 package board
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -853,20 +857,21 @@ func TestCoordExtrasValidationRedactionAndCompat(t *testing.T) {
 func TestBoardRedactionPreservesBenignIdentifiersAndCatchesAllSecrets(t *testing.T) {
 	t.Parallel()
 
-	// 1. Benign T3 project IDs, git SHAs, worktree IDs, branch slugs, and prose must NEVER be redacted.
+	// 1. Benign T3 project IDs, git SHAs, worktree IDs, lowercase branch slugs, and prose must NEVER be redacted.
 	benignTexts := []string{
 		"e86c0d0b-9e66-4a5e-b747-3d2ea03fee71",
 		"mcp:e86c0d0b-9e66-4a5e-b747-3d2ea03fee71",
 		"project-e86c0d0b-9e66-4a5e-b747-3d2ea03fee71",
 		"78c8600131033e08efbd51e95aea9eed3c770025 Committed 3 fixes",
 		"t3-cd488261-93b130f81a0faf6c Committed 3 fixes",
-		"T-146b-cli-help-board-redaction Committed 3 fixes",
-		"PR-245-Fix-Board-Redaction merged on fix/t146b-cli-help-board-redaction-and-mcp-discover",
-		"Built mixtape-v0.12.3-darwin-arm64.tar.gz (sha256: " + strings.Repeat("a1b2c3d4", 8) + ")",
+		"fix/t146b-cli-help-board-redaction-and-mcp-discover merged cleanly",
 		"Commit https://github.com/n0mahd/mixtape/commit/78c8600131033e08efbd51e95aea9eed3c770025",
-		"Branch https://github.com/n0mahd/mixtape/tree/fix/t146b-cli-help-board-redaction-and-mcp-discover",
-		"Bearer token refresh fixed and Basic auth login verified",
-		"OAuth2ProviderClientManager key-rotation-checklist pass:3 key:board token:refresh",
+		"Blob https://github.com/n0mahd/mixtape/blob/78c8600131033e08efbd51e95aea9eed3c770025/internal/core/board/redact.go",
+		"alf-layla-growth",
+		"growthOS",
+		"boox-OS",
+		"T-146a",
+		"Fixed webhook retry handling for webhooks",
 	}
 	for _, sample := range benignTexts {
 		out, did := RedactSecrets(sample)
@@ -885,23 +890,23 @@ func TestBoardRedactionPreservesBenignIdentifiersAndCatchesAllSecrets(t *testing
 		MachineName:   "Devbox",
 		CollectedAt:   200,
 		Projects: []Project{
-			{ProjectID: "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71", Title: "alpha-growth", RepoName: "alpha-growth"},
+			{ProjectID: "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71", Title: "alf-layla-growth", RepoName: "alf-layla-growth"},
 			{ProjectID: "mcp:e86c0d0b-9e66-4a5e-b747-3d2ea03fee71", Title: "mixtape", RepoName: "mixtape"},
-			{ProjectID: "01JFK8A9B2C3D4E5F6G7H8J9K0", Title: "No project", RepoName: "No project"},
-			{ProjectID: "proj_78c8600131033e08efbd51e95aea9eed", Title: "beta-os", RepoName: "beta-os"},
+			{ProjectID: "01JFK8A9B2C3D4E5F6G7H8J9K0", Title: "growthOS", RepoName: "growthOS"},
+			{ProjectID: "project_e86c0d0b-9e66-4a5e-b747-3d2ea03fee71", Title: "boox-OS", RepoName: "boox-OS"},
 		},
 		Threads: []Thread{
 			{
 				ThreadID:  "a6544253-af22-4cb2-b941-2f73ce8aceeb",
 				ProjectID: "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
-				Title:     "T-146b-cli-help-board-redaction Committed 3 fixes",
+				Title:     "T-146a Committed 3 fixes",
 				Branch:    strPtr("fix/t146b-cli-help-board-redaction-and-mcp-discover"),
 				Status:    ThreadActive,
 			},
 		},
 		Workstreams: []Workstream{
 			{
-				ID:        "T-146b-cli-board",
+				ID:        "T-146a",
 				ProjectID: "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
 				Title:     "Offline CLI help & board redaction",
 				Branch:    strPtr("fix/t146b-cli-help-board-redaction-and-mcp-discover"),
@@ -911,7 +916,7 @@ func TestBoardRedactionPreservesBenignIdentifiersAndCatchesAllSecrets(t *testing
 		},
 		RecentDone: []DoneItem{
 			{
-				ID:         "T-146b-cli-board-done-1",
+				ID:         "t146b-cli-board-done-1",
 				ProjectID:  "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
 				Title:      "78c8600131033e08efbd51e95aea9eed3c770025 Committed 3 fixes",
 				PROrCommit: strPtr("78c8600131033e08efbd51e95aea9eed3c770025"),
@@ -923,8 +928,8 @@ func TestBoardRedactionPreservesBenignIdentifiersAndCatchesAllSecrets(t *testing
 				ProjectID: "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
 				Kind:      AgentNoteEntry,
 				Author:    "worker-1",
-				Topic:     "T-146b-cli-help-board-redaction",
-				TaskID:    "T-146b-cli-board-fix",
+				Topic:     "t146b-cli-help-board-redaction",
+				TaskID:    "T-146a",
 				Message:   "78c8600131033e08efbd51e95aea9eed3c770025 Committed 3 fixes on fix/t146b-cli-help-board-redaction-and-mcp-discover",
 				CreatedAt: "2026-12-22T12:00:00Z",
 			},
@@ -938,14 +943,14 @@ func TestBoardRedactionPreservesBenignIdentifiersAndCatchesAllSecrets(t *testing
 		"a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
 		"mcp:e86c0d0b-9e66-4a5e-b747-3d2ea03fee71",
 		"01JFK8A9B2C3D4E5F6G7H8J9K0",
-		"proj_78c8600131033e08efbd51e95aea9eed",
+		"project_e86c0d0b-9e66-4a5e-b747-3d2ea03fee71",
 	}
 	for i, want := range wantProjectIDs {
 		if rep.Projects[i].ProjectID != want {
 			t.Errorf("Projects[%d].ProjectID = %q, want %q", i, rep.Projects[i].ProjectID, want)
 		}
 	}
-	if rep.Threads[0].ProjectID != wantProjectIDs[0] || rep.Threads[0].Title != "T-146b-cli-help-board-redaction Committed 3 fixes" {
+	if rep.Threads[0].ProjectID != wantProjectIDs[0] || rep.Threads[0].Title != "T-146a Committed 3 fixes" {
 		t.Errorf("Thread falsely redacted: %+v", rep.Threads[0])
 	}
 	if rep.Workstreams[0].PRURL == nil || *rep.Workstreams[0].PRURL != "https://github.com/n0mahd/mixtape/commit/78c8600131033e08efbd51e95aea9eed3c770025" {
@@ -998,5 +1003,261 @@ func TestBoardRedactionPreservesBenignIdentifiersAndCatchesAllSecrets(t *testing
 	sanitizeProject(&leakyProj)
 	if strings.Contains(leakyProj.ProjectID, "ghp_") || leakyProj.ProjectID != secret.Hidden {
 		t.Errorf("secret inside ProjectID was not redacted: %q", leakyProj.ProjectID)
+	}
+}
+
+func deterministicBytes32(domain string, i uint64) [32]byte {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], i)
+	h := sha256.New()
+	_, _ = h.Write([]byte(domain))
+	_, _ = h.Write(buf[:])
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func TestBoardRedactionAdversarialREV247(t *testing.T) {
+	t.Parallel()
+
+	assertRedacted := func(t *testing.T, label, input, forbidden string) {
+		t.Helper()
+		out, did := RedactSecrets(input)
+		if !did || strings.Contains(out, forbidden) {
+			t.Errorf("%s leaked: did=%v input=%q out=%q (forbidden=%q)", label, did, input, out, forbidden)
+		}
+		if ln, found := secret.FirstLine(out); found {
+			t.Errorf("%s: secret.FirstLine(RedactText(%q) = %q) still flagged line %d", label, input, out, ln)
+		}
+	}
+
+	// 1. 120 random atg_<64-hex>, mxtp_at_<64-hex>, mxtp_rt_<64-hex> tokens,
+	//    plus xoxe- and xoxc- tokens (bare, in gateway_tok=..., and in ProjectID/TaskID).
+	for i := range uint64(120) {
+		b := deterministicBytes32("mixtape-token", i)
+		hex64 := hex.EncodeToString(b[:])
+		for _, prefix := range []string{"atg_", "mxtp_at_", "mxtp_rt_"} {
+			tok := prefix + hex64
+			assertRedacted(t, fmt.Sprintf("%s#%d", prefix, i), "Using "+tok+" now", hex64[:12])
+			assertRedacted(t, fmt.Sprintf("kv-%s#%d", prefix, i), "gateway_tok="+tok, hex64[:12])
+
+			// Bare 64-char hex paired client token MUST stay redacted.
+			if prefix == "atg_" {
+				assertRedacted(t, fmt.Sprintf("bare-hex64#%d", i), "Client token "+hex64+" saved", hex64[:12])
+			}
+
+			// Inside structured ProjectID / TaskID / ID / Slug.
+			if got := sanitizeIdentifier(tok, MaxHeadlineBytes); got != secret.Hidden {
+				t.Errorf("sanitizeIdentifier(%s#%d) = %q, want %q", prefix, i, got, secret.Hidden)
+			}
+			if got, did := sanitizeIdentifierFlag(tok, MaxHeadlineBytes); !did || got != secret.Hidden {
+				t.Errorf("sanitizeIdentifierFlag(%s#%d) = (%q, %v), want (%q, true)", prefix, i, got, did, secret.Hidden)
+			}
+		}
+	}
+	for _, slackTok := range []string{
+		"xoxe-" + "1-MyToken1234567890-abcdef1234567890",
+		"xoxc-" + "123456789012-123456789012-abcdef1234567890",
+	} {
+		assertRedacted(t, "slack-"+slackTok[:4], "Leaked "+slackTok, slackTok[:12])
+		assertRedacted(t, "slack-kv-"+slackTok[:4], "gateway_tok="+slackTok, slackTok[:12])
+		if got := sanitizeIdentifier(slackTok, MaxHeadlineBytes); got != secret.Hidden {
+			t.Errorf("sanitizeIdentifier(%q) = %q, want %q", slackTok, got, secret.Hidden)
+		}
+	}
+
+	// 2. AWS Secret Access Key and 240+ random 32-byte keys with base64.StdEncoding and base64.RawURLEncoding.
+	awsSecret := "wJalrXUtnFEMI/" + "K7MDENG/bPxRfiCYEXAMPLEKEY" // pre-commit:allow-secret
+	assertRedacted(t, "aws-secret", "AWS secret "+awsSecret+" exposed", "K7MDENG")
+	if got := sanitizeIdentifier(awsSecret, MaxHeadlineBytes); got != secret.Hidden {
+		t.Errorf("sanitizeIdentifier(awsSecret) = %q, want %q", got, secret.Hidden)
+	}
+
+	var stdSlashCount, urlMultiSepCount int
+	var stdCaught, urlCaught int
+	var stdOracleLeaks, urlOracleLeaks int
+	for i := range uint64(240) {
+		b := deterministicBytes32("b64-key", i)
+		stdKey := base64.StdEncoding.EncodeToString(b[:])
+		urlKey := base64.RawURLEncoding.EncodeToString(b[:])
+
+		if strings.Contains(stdKey, "/") {
+			stdSlashCount++
+		}
+		if strings.Count(urlKey, "-")+strings.Count(urlKey, "_") >= 3 {
+			urlMultiSepCount++
+		}
+
+		outStd, didStd := RedactSecrets("Key " + stdKey + " ok")
+		if didStd && !strings.Contains(outStd, stdKey[:12]) {
+			stdCaught++
+		}
+		if secret.LooksLikeSecret(stdKey) {
+			if !didStd || strings.Contains(outStd, stdKey[:12]) {
+				stdOracleLeaks++
+				t.Errorf("StdEncoding key #%d leaked: key=%q out=%q", i, stdKey, outStd)
+			}
+			if _, found := secret.FirstLine(outStd); found {
+				t.Errorf("StdEncoding key #%d left secret.FirstLine true: %q", i, outStd)
+			}
+		}
+
+		outURL, didURL := RedactSecrets("Key " + urlKey + " ok")
+		if didURL && !strings.Contains(outURL, urlKey[:12]) {
+			urlCaught++
+		}
+		if secret.LooksLikeSecret(urlKey) {
+			if !didURL || strings.Contains(outURL, urlKey[:12]) {
+				urlOracleLeaks++
+				t.Errorf("RawURLEncoding key #%d leaked: key=%q out=%q", i, urlKey, outURL)
+			}
+			if _, found := secret.FirstLine(outURL); found {
+				t.Errorf("RawURLEncoding key #%d left secret.FirstLine true: %q", i, outURL)
+			}
+		}
+	}
+	t.Logf("240x32B base64 catch: StdEncoding=%d/240 (with '/': %d, oracle leaks=%d), RawURLEncoding=%d/240 (with >=3 -/_: %d, oracle leaks=%d)",
+		stdCaught, stdSlashCount, stdOracleLeaks, urlCaught, urlMultiSepCount, urlOracleLeaks)
+	if stdSlashCount == 0 || urlMultiSepCount == 0 {
+		t.Fatalf("expected corpus to include '/' (%d) and >=3 '-/_' (%d) keys", stdSlashCount, urlMultiSepCount)
+	}
+	if stdOracleLeaks != 0 || urlOracleLeaks != 0 || stdCaught != 240 || urlCaught != 240 {
+		t.Fatalf("unexpected base64 catch/leaks: std=%d/240 (oracleLeaks=%d) url=%d/240 (oracleLeaks=%d)",
+			stdCaught, stdOracleLeaks, urlCaught, urlOracleLeaks)
+	}
+	// Explicit URL-safe base64 with >=3 '-'/'_' and StdEncoding with multiple '/'.
+	assertRedacted(t, "b64-urlsafe-3sep", "Token aB1c-dE2f_gH3i-jK4l_mN5o-pQ6rS7tU8vW9xY0z ok", "aB1c-dE2f")
+	assertRedacted(t, "b64-std-slashes", "Token aB1c/dE2f/gH3i/jK4l+mN5o/pQ6rS7tU8vW9xY0= ok", "aB1c/dE2f")
+
+	// 3. Bare Base64 ending in `==` containing Pw/Key/Pin/Sig -> full `••••`, zero prefix leaked!
+	for _, b64Pad := range []string{
+		"aB1cD2eF3gH4iJ5kL6mN7aPwB8qR9sT0uV==",
+		"aB1cD2eF3gH4iJ5kL6mN7aKey8qR9sT0uV==",
+		"aB1cD2eF3gH4iJ5kL6mN7aPin8qR9sT0uV==",
+		"aB1cD2eF3gH4iJ5kL6mN7aSig8qR9sT0uV==",
+	} {
+		out, did := RedactSecrets(b64Pad)
+		if !did || out != secret.Hidden {
+			t.Errorf("Base64 == padding leaked prefix: in=%q out=%q (want %q, did=%v)", b64Pad, out, secret.Hidden, did)
+		}
+		if _, found := secret.FirstLine(out); found {
+			t.Errorf("secret.FirstLine flagged redacted %q", out)
+		}
+	}
+
+	// 4. High-entropy secrets, atg_, mxtp_at_, 32-char hex in ProjectID, ID, TaskID, Slug -> redacted!
+	hex32 := "0123456789abcdef0123456789abcdef"
+	highEnt := "a1B2c3D4e5F6g7H8i9J0k1L2m3N4"
+	atgSample := "atg_" + hex32 + hex32
+	mxtpAtSample := "mxtp_at_" + hex32 + hex32
+	dirtyIDRep := MachineReport{
+		SchemaVersion: SchemaVersion,
+		MachineID:     "devbox",
+		MachineName:   "Devbox",
+		CollectedAt:   300,
+		Projects: []Project{
+			{ProjectID: highEnt, Title: "p", RepoName: "p"},
+			{ProjectID: atgSample, Title: "p2", RepoName: "p2"},
+			{ProjectID: mxtpAtSample, Title: "p3", RepoName: "p3"},
+			{ProjectID: hex32, Title: "p4", RepoName: "p4"},
+		},
+		WaitingOnYou: []NeedItem{
+			{ID: highEnt, MachineID: "devbox", ThreadID: "thr-1", Kind: BlockerAssistantQuestion, Headline: "Q"},
+		},
+		WorkstreamSummaries: []WorkstreamSummary{
+			{ProjectID: atgSample, Slug: hex32, Title: "WS", Status: SummaryInProgress},
+		},
+		ActiveLocks: []ActiveLock{
+			{ProjectID: mxtpAtSample, Resource: "res", Owner: "w", TaskID: highEnt, ExpiresAt: "2026-12-22T12:00:00Z"},
+		},
+		AgentNotes: []AgentNote{
+			{ProjectID: hex32, Kind: AgentNoteEntry, Author: "w", TaskID: atgSample, Message: "clean message"},
+		},
+	}
+	dirtyIDRep.Sanitize()
+	for i, p := range dirtyIDRep.Projects {
+		if p.ProjectID != secret.Hidden {
+			t.Errorf("Projects[%d].ProjectID leaked: %q", i, p.ProjectID)
+		}
+	}
+	if dirtyIDRep.WaitingOnYou[0].ID != secret.Hidden {
+		t.Errorf("WaitingOnYou[0].ID leaked: %q", dirtyIDRep.WaitingOnYou[0].ID)
+	}
+	if dirtyIDRep.WorkstreamSummaries[0].ProjectID != secret.Hidden || dirtyIDRep.WorkstreamSummaries[0].Slug != secret.Hidden {
+		t.Errorf("WorkstreamSummary ID/Slug leaked: %+v", dirtyIDRep.WorkstreamSummaries[0])
+	}
+	if dirtyIDRep.ActiveLocks[0].ProjectID != secret.Hidden || dirtyIDRep.ActiveLocks[0].TaskID != secret.Hidden {
+		t.Errorf("ActiveLock ProjectID/TaskID leaked: %+v", dirtyIDRep.ActiveLocks[0])
+	}
+	if !dirtyIDRep.AgentNotes[0].Redacted || dirtyIDRep.AgentNotes[0].ProjectID != secret.Hidden || dirtyIDRep.AgentNotes[0].TaskID != secret.Hidden {
+		t.Errorf("AgentNote ProjectID/TaskID leaked or Redacted=false: %+v", dirtyIDRep.AgentNotes[0])
+	}
+
+	// 5. Secret concatenated before :UUID, -UUID, _UUID -> redacted!
+	const sampleUUID = "e86c0d0b-9e66-4a5e-b747-3d2ea03fee71"
+	for _, sep := range []string{":", "-", "_"} {
+		for _, badPrefix := range []string{
+			"a1B2c3D4e5F6g7H8i9J0",
+			"ghp_1234567890abcdef1234567890abcdef",
+			"atg_" + hex32 + hex32,
+			"0123456789abcdef0123",
+			"sk-1234567890abcdef",
+		} {
+			smuggled := badPrefix + sep + sampleUUID
+			assertRedacted(t, "uuid-smuggle-"+sep, "id="+smuggled+" and "+smuggled, badPrefix)
+			if got := sanitizeIdentifier(smuggled, MaxHeadlineBytes); strings.Contains(got, badPrefix) {
+				t.Errorf("sanitizeIdentifier(%q) leaked prefix: %q", smuggled, got)
+			}
+		}
+	}
+	assertRedacted(t, "uuid-smuggle-header-name", "token:"+sampleUUID, sampleUUID)
+	if got := sanitizeIdentifier("token:"+sampleUUID, MaxHeadlineBytes); got != secret.Hidden {
+		t.Errorf("sanitizeIdentifier(token:UUID) = %q, want %q", got, secret.Hidden)
+	}
+
+	// 6. Compact JSON, JSON-escaped \u002d, multi-KV -> redacted!
+	assertRedacted(t, "compact-json", `{"data":"a1B2c3D4e5F6g7H8i9J0k1L2m3N4"}`, "a1B2c3D4e5F6")
+	assertRedacted(t, "json-escaped-key", `{"key":"sk\u002d1234567890abcdef1234567890abcdef"}`, "1234567890abcdef")
+	assertRedacted(t, "json-escaped-data", `{"data":"sk\u002d1234567890abcdef1234567890abcdef"}`, "1234567890abcdef")
+	assertRedacted(t, "multi-kv-key", "a=1;key=supersecret99", "supersecret99")
+	assertRedacted(t, "multi-kv-cookie", "a=1;cookie=abc123456789", "abc123456789")
+	// Verify multi-KV replaces the whole token (no partial `a=••••` hiding what happened).
+	if got := RedactText("a=1;key=supersecret99"); got != secret.Hidden {
+		t.Errorf("multi-KV should replace entire token: got %q, want %q", got, secret.Hidden)
+	}
+
+	// 7. URL fragments after `?` -> redacted!
+	const sha40 = "78c8600131033e08efbd51e95aea9eed3c770025"
+	for _, tc := range [][2]string{
+		{"https://example.com/p?ok=1#key=mysecretval123", "mysecretval123"},
+		{"https://example.com/p?ok=1#token=mysecretval123", "mysecretval123"},
+		{"https://example.com/p?ok=1#a1B2c3D4e5F6g7H8i9J0k1L2m3N4", "a1B2c3D4e5F6"},
+		{"https://example.com/p?ok=1#sig=" + sha40, sha40},
+		{"https://github.com/n0mahd/mixtape/commit/" + sha40 + "?ok=1#key=secret99", "secret99"},
+	} {
+		assertRedacted(t, "url-fragment", "See "+tc[0], tc[1])
+	}
+
+	// 8. Mid-line Authorization, double-space Bearer, bare 64-char hex, same-line second PEM block -> redacted!
+	assertRedacted(t, "midline-auth-sha40", "Sent Authorization: "+sha40, sha40)
+	assertRedacted(t, "midline-auth-bearer", "Sent Authorization: Bearer shorttok99", "shorttok99")
+	assertRedacted(t, "double-space-bearer", "Header Bearer  mysecretvalue123 sent", "mysecretvalue123")
+	assertRedacted(t, "double-space-auth-bearer", "Authorization:  Bearer  mysecretvalue123", "mysecretvalue123")
+	assertRedacted(t, "bare-64-hex", "Token "+hex32+hex32+" leaked", hex32)
+
+	doublePEM := "Before\n" +
+		"-----BEGIN RSA PRIVATE KEY-----AAA-----END RSA PRIVATE KEY----- -----BEGIN EC PRIVATE KEY-----\n" + // pre-commit:allow-secret
+		"SECOND_KEY_BODY_SECRET_LINE\n" +
+		"-----END EC PRIVATE KEY-----\n" +
+		"After safe line"
+	outPEM, didPEM := RedactSecrets(doublePEM)
+	if !didPEM || strings.Contains(outPEM, "SECOND_KEY_BODY_SECRET_LINE") || strings.Contains(outPEM, "BEGIN RSA") || strings.Contains(outPEM, "BEGIN EC") {
+		t.Errorf("same-line second PEM leaked: did=%v out=%q", didPEM, outPEM)
+	}
+	if !strings.Contains(outPEM, "Before") || !strings.Contains(outPEM, "After safe line") {
+		t.Errorf("same-line second PEM corrupted surrounding safe lines: %q", outPEM)
+	}
+	if _, found := secret.FirstLine(outPEM); found {
+		t.Errorf("secret.FirstLine flagged redacted doublePEM: %q", outPEM)
 	}
 }

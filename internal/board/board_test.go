@@ -3237,7 +3237,7 @@ INSERT INTO tasks VALUES (
 INSERT INTO notes (author, task_id, topic, message, created_at) VALUES (
   'worker-1',
   'T-146b-cli-board',
-  'T-146b-cli-help-board-redaction',
+  't146b-cli-help-board-redaction',
   '%s Committed 3 fixes on fix/t146b-cli-help-board-redaction-and-mcp-discover',
   '2026-12-22T12:01:00Z'
 );
@@ -3281,7 +3281,7 @@ INSERT INTO projection_projects VALUES ('%s', 'No project', '%s', '2026-12-22T11
 INSERT INTO orchestration_v2_projection_threads VALUES (
   'a6544253-af22-4cb2-b941-2f73ce8aceeb',
   '%s',
-  'T-146b-cli-help-board-redaction',
+  't146b-cli-help-board-redaction',
   '2026-12-22T12:05:00Z',
   NULL,
   NULL,

@@ -288,6 +288,11 @@ func QueueNewSkills(paths Paths, cfg Config, state State, now uint64) SkillRetur
 	return out
 }
 
+const skillProposeUsage = `usage:
+  mxtp skills propose [--allow-tool] [--json]
+  mxtp skills propose <name|key> [--allow-tool] [--dry-run] [--json]
+  mxtp skills propose --all [--allow-tool] [--dry-run] [--json]`
+
 // RunSkillsProposeCLI runs `mxtp skills propose [name|key|--all] [--allow-tool] [--dry-run] [--json]`
 // against the paired hub using client.toml.
 func RunSkillsProposeCLI(ctx context.Context, paths Paths, args []string, stdout, stderr io.Writer) error {
@@ -304,7 +309,7 @@ func RunSkillsProposeCLI(ctx context.Context, paths Paths, args []string, stdout
 		case "--json":
 			jsonFlag = true
 		case "-h", "--help":
-			writeLine(stdout, "usage:\n  mxtp skills propose [--allow-tool] [--json]\n  mxtp skills propose <name|key> [--allow-tool] [--dry-run] [--json]\n  mxtp skills propose --all [--allow-tool] [--dry-run] [--json]")
+			writeLine(stdout, skillProposeUsage)
 			return nil
 		default:
 			if strings.HasPrefix(arg, "-") {
