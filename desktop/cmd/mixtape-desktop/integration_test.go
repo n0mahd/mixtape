@@ -561,3 +561,27 @@ syncWait:
 		"artifactAllDenied":       artStatusErr != nil && artUpdErr != nil && artPkErr != nil,
 	})
 }
+
+func TestParseStartupPairArgCaseInsensitive(t *testing.T) {
+	cases := []string{
+		"mixtape://pair?hub=https%3A%2F%2Fhub.example.ts.net%3A7443&code=k7qf-9xmr2d",
+		"MIXTAPE://pair?hub=https%3A%2F%2Fhub.example.ts.net%3A7443&code=k7qf-9xmr2d",
+		"MixTape://PAIR?hub=https%3A%2F%2Fhub.example.ts.net%3A7443&code=k7qf-9xmr2d",
+	}
+	for _, raw := range cases {
+		got, found, err := parseStartupPairArg([]string{"--ignored", raw})
+		if err != nil {
+			t.Fatalf("parseStartupPairArg(%q) error = %v", raw, err)
+		}
+		if !found || got.Hub != "https://hub.example.ts.net:7443" || got.Code != "K7QF-9XMR2D" {
+			t.Fatalf("parseStartupPairArg(%q) = (%+v, %t)", raw, got, found)
+		}
+	}
+
+	if got, found, err := parseStartupPairArg([]string{"unrelated", "https://example.com"}); err != nil || found {
+		t.Fatalf("unrelated args = (%+v, %t, %v), want (_, false, nil)", got, found, err)
+	}
+	if _, _, err := parseStartupPairArg([]string{"MIXTAPE://invalid"}); err == nil {
+		t.Fatal("expected error for malformed uppercase MIXTAPE:// URI")
+	}
+}

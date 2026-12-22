@@ -136,3 +136,21 @@ func TestMainRailMatchesLiveHubOrder(t *testing.T) {
 		prev = idx
 	}
 }
+
+func TestAppJSInitialHashFocusAppUpdates(t *testing.T) {
+	ctx := context.Background()
+	rec := httptest.NewRecorder()
+	NewHandler(false).ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/app.js", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, needle := range []string{
+		`window.location.hash === "#app-updates"`,
+		`focusAppUpdates();`,
+	} {
+		if !strings.Contains(body, needle) {
+			t.Fatalf("app.js missing %q for initial #app-updates focus", needle)
+		}
+	}
+}

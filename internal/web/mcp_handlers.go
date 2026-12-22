@@ -1494,24 +1494,23 @@ func applyMCPServerSave(current, oldName string, in store.ServerInput) (string, 
 	if err != nil {
 		return "", err
 	}
-	var block string
+	var updated string
 	if in.Auth.OAuth {
 		if err := validateMCPServerInput(in); err != nil {
 			return "", err
 		}
-		block = renderOAuth2ServerTOML(in)
+		block := renderOAuth2ServerTOML(in)
+		if strings.TrimSpace(stripped) == "" {
+			updated = "version = 1\n\n" + strings.TrimLeft(block, "\n")
+		} else {
+			updated = strings.TrimRight(stripped, "\n") + "\n\n" + strings.TrimLeft(block, "\n")
+		}
 	} else {
 		var uErr error
-		block, uErr = store.UpsertMCPServer("", in)
+		updated, uErr = store.UpsertMCPServer(stripped, in)
 		if uErr != nil {
 			return "", uErr
 		}
-	}
-	var updated string
-	if strings.TrimSpace(stripped) == "" {
-		updated = block
-	} else {
-		updated = strings.TrimRight(stripped, "\n") + "\n\n" + strings.TrimLeft(block, "\n")
 	}
 	parsed := store.ParseMCP(updated)
 	if len(parsed.Unparsed) > 0 {
@@ -2739,7 +2738,7 @@ func (s *Server) handleMCPTryTool(w http.ResponseWriter, r *http.Request) {
 	}
 	tryOut := ""
 	tryErr := ""
-	res, callErr := s.state.Gateway.InvokeToolForMachine(r.Context(), "hub-owner", name, toolName, args, s.state.Writer.Origin, true)
+	res, callErr := s.state.Gateway.InvokeToolAsOwner(r.Context(), name, toolName, args, s.state.Writer.Origin)
 	if callErr != nil {
 		tryErr = callErr.Error()
 	} else if pretty, pErr := json.MarshalIndent(res, "", "  "); pErr == nil {

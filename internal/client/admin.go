@@ -234,6 +234,9 @@ func RunAdminNoun(ctx context.Context, httpClient *HubHTTPClient, hub string, to
 	if noun == "skills" && len(raw) > 0 && raw[0] == "machines" {
 		return r.runSkillsMachinesRaw(ctx, raw[1:])
 	}
+	if noun == "instructions" && len(raw) > 0 && raw[0] == "agents" {
+		return r.runInstructionsAgentsRaw(ctx, raw[1:])
+	}
 	if noun == "board" {
 		return r.runBoardRaw(ctx, raw)
 	}
@@ -455,20 +458,57 @@ func (r *adminRunner) runSkills(ctx context.Context, a parsedAdminArgs, verb str
 		}
 		return r.printResp(a, v, "Imported outside skills.")
 	case "updates":
-		if a.word(1) == "apply" {
-			v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/skills/updates/apply", map[string]any{
-				"name": a.word(2), "all": a.flags["--all"], "overwrite_conflicts": a.flags["--overwrite-conflicts"],
-			})
+		sub := defaultOrValue(a.word(1), "check")
+		switch sub {
+		case "check":
+			v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/skills/updates/check", nil)
+			if err != nil {
+				return err
+			}
+			if a.isJSON() {
+				return writePrettyJSON(r.stdout, v)
+			}
+			items, okItems := v["updates"].([]any)
+			if !okItems || len(items) == 0 {
+				writeLine(r.stdout, "Every tracked skill is up to date.")
+				return nil
+			}
+			for _, it := range items {
+				m, okM := it.(map[string]any)
+				if !okM {
+					continue
+				}
+				mark := "review on the hub"
+				if b, okB := m["can_apply"].(bool); okB && b {
+					mark = "can update"
+				} else if b, okB := m["can_overwrite"].(bool); okB && b {
+					mark = "conflict (--overwrite-conflicts or review on the hub)"
+				}
+				writeFmt(r.stdout, "%s  (%s)  %s: %s\n",
+					jsonStr(m["name"]), jsonStr(m["source"]), jsonStr(m["state"]), mark)
+			}
+			return nil
+		case "apply":
+			var names []string
+			if n := a.word(2); n != "" && !a.flags["--all"] {
+				names = []string{n}
+			} else if n == "" && a.flags["--all"] {
+				names = []string{}
+			} else {
+				return errors.New("say which skill to update, or --all")
+			}
+			body := map[string]any{"names": names}
+			if a.flags["--overwrite-conflicts"] {
+				body["overwrite_conflicts"] = true
+			}
+			v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/skills/updates/apply", body)
 			if err != nil {
 				return err
 			}
 			return r.printResp(a, v, "Applied skill updates.")
+		default:
+			return fmt.Errorf("unknown command: mxtp skills updates %s", sub)
 		}
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/admin/skills/updates", nil)
-		if err != nil {
-			return err
-		}
-		return r.printResp(a, v, "")
 	case "remove":
 		name, err := safeSeg(a.word(1), "skill")
 		if err != nil {
@@ -830,6 +870,100 @@ func (r *adminRunner) runSkillsMachines(ctx context.Context, a parsedAdminArgs) 
 	return r.runSkillsMachinesRaw(ctx, a.words[1:])
 }
 
+func (r *adminRunner) runInstructionsAgentsRaw(ctx context.Context, raw []string) error {
+	var words, on, off, clearList []string
+	jsonFlag := false
+	pushAgents := func(dst *[]string, val string) {
+		for _, part := range strings.Split(val, ",") {
+			if t := strings.TrimSpace(part); t != "" {
+				*dst = append(*dst, t)
+			}
+		}
+	}
+	for i := 0; i < len(raw); i++ {
+		w := raw[i]
+		nextVal := func(flag string) (string, error) {
+			i++
+			if i >= len(raw) {
+				return "", fmt.Errorf("%s needs an agent name", flag)
+			}
+			return raw[i], nil
+		}
+		switch {
+		case w == "--json":
+			jsonFlag = true
+		case strings.HasPrefix(w, "--on="):
+			pushAgents(&on, strings.TrimPrefix(w, "--on="))
+		case strings.HasPrefix(w, "--off="):
+			pushAgents(&off, strings.TrimPrefix(w, "--off="))
+		case strings.HasPrefix(w, "--clear="):
+			pushAgents(&clearList, strings.TrimPrefix(w, "--clear="))
+		case w == "--on":
+			val, err := nextVal("--on")
+			if err != nil {
+				return err
+			}
+			pushAgents(&on, val)
+		case w == "--off":
+			val, err := nextVal("--off")
+			if err != nil {
+				return err
+			}
+			pushAgents(&off, val)
+		case w == "--clear":
+			val, err := nextVal("--clear")
+			if err != nil {
+				return err
+			}
+			pushAgents(&clearList, val)
+		case strings.HasPrefix(w, "--"):
+			return fmt.Errorf("%s isn't an option here", w)
+		default:
+			words = append(words, w)
+		}
+	}
+	if len(words) == 0 {
+		return errors.New("name global or a project")
+	}
+	if len(words) > 2 {
+		return fmt.Errorf("unexpected argument %q", words[2])
+	}
+	scope, err := safeSeg(words[0], "project")
+	if err != nil {
+		return err
+	}
+	fileRaw := "AGENTS.md"
+	if len(words) == 2 {
+		fileRaw = words[1]
+	}
+	file, err := safeSeg(fileRaw, "file")
+	if err != nil {
+		return err
+	}
+	if len(on) == 0 && len(off) == 0 && len(clearList) == 0 {
+		return errors.New("say at least one of --on <agent>, --off <agent>, or --clear <agent>")
+	}
+	if on == nil {
+		on = []string{}
+	}
+	if off == nil {
+		off = []string{}
+	}
+	if clearList == nil {
+		clearList = []string{}
+	}
+	a := parsedAdminArgs{flags: map[string]bool{"--json": jsonFlag}}
+	v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", fmt.Sprintf("/api/admin/instructions/%s/%s/agents", scope, file), map[string]any{
+		"on":    on,
+		"off":   off,
+		"clear": clearList,
+	})
+	if err != nil {
+		return err
+	}
+	return r.printResp(a, v, "Updated instruction agent settings.")
+}
+
 func (r *adminRunner) runInstructions(ctx context.Context, a parsedAdminArgs, verb string) error {
 	switch verb {
 	case "", "list":
@@ -903,7 +1037,7 @@ func (r *adminRunner) runInstructions(ctx context.Context, a parsedAdminArgs, ve
 		return r.printResp(a, v, "")
 	case "import":
 		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/instructions/import", map[string]any{
-			"target": a.word(1), "all": a.flags["--all"], "machine": a.values["--machine"], "dry_run": a.flags["--dry-run"],
+			"name": a.word(1), "all": a.flags["--all"], "machine": a.values["--machine"], "dry_run": a.flags["--dry-run"],
 		})
 		if err != nil {
 			return err
@@ -990,7 +1124,7 @@ func (r *adminRunner) runMemory(ctx context.Context, a parsedAdminArgs, verb str
 		return r.printResp(a, v, "")
 	case "import":
 		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/memory/import", map[string]any{
-			"target": a.word(1), "all": a.flags["--all"], "machine": a.values["--machine"], "dry_run": a.flags["--dry-run"],
+			"name": a.word(1), "all": a.flags["--all"], "machine": a.values["--machine"], "dry_run": a.flags["--dry-run"],
 		})
 		if err != nil {
 			return err
@@ -2907,15 +3041,171 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 		}
 		return err
 	case "doctor":
-		osKind := cookies.OSLinux
-		if runtime.GOOS == "darwin" {
-			osKind = cookies.OSMacOS
+		var asJSON bool
+		var filterBrowser *cookies.Browser
+		for i := 0; i < len(rest); i++ {
+			arg := rest[i]
+			switch {
+			case arg == "--json":
+				asJSON = true
+			case arg == "--browser":
+				if i+1 >= len(rest) {
+					return errors.New("--browser requires a browser name")
+				}
+				i++
+				raw := rest[i]
+				b, ok := cookies.BrowserFromSlug(strings.ToLower(strings.TrimSpace(raw)))
+				if !ok {
+					return fmt.Errorf("%q isn't a browser mxtp knows", raw)
+				}
+				filterBrowser = &b
+			case strings.HasPrefix(arg, "--browser="):
+				raw := strings.TrimPrefix(arg, "--browser=")
+				b, ok := cookies.BrowserFromSlug(strings.ToLower(strings.TrimSpace(raw)))
+				if !ok {
+					return fmt.Errorf("%q isn't a browser mxtp knows", raw)
+				}
+				filterBrowser = &b
+			default:
+				return fmt.Errorf("%s isn't an option here", arg)
+			}
 		}
-		browsers := cookies.InstalledBrowsers(paths.Home, osKind)
-		writeFmt(stdout, "Installed browsers detected: %d\n", len(browsers))
+		osKind := cookies.CurrentOS()
+		in := cookies.DoctorInput{
+			Home:          paths.Home,
+			StatePath:     paths.CookiesState,
+			OS:            osKind,
+			Local:         cookies.LocalConfig{CDPPort: cookies.DefaultCDPPort},
+			Transport:     NewCookieTransport(),
+			FilterBrowser: filterBrowser,
+		}
+		if cfg, cfgErr := LoadConfig(paths.Config); cfgErr == nil {
+			in.Paired = true
+			in.HubURL = cfg.Hub
+			in.Token = cfg.Token.Expose()
+			in.Local = cookies.LocalConfig{
+				Source:   cfg.Cookies.Source,
+				Sink:     cfg.Cookies.Sink,
+				Browsers: cfg.Cookies.Browsers,
+				CDPPort:  cfg.Cookies.EffectiveCDPPort(),
+			}
+		}
+		rep := cookies.RunDoctor(ctx, in)
+		if asJSON {
+			return writePrettyJSON(stdout, rep)
+		}
+		for _, line := range rep.Lines {
+			writeLine(stdout, line)
+		}
 		return nil
 	case "launch":
-		writeLine(stdout, "Use your Chromium browser started with --remote-debugging-port on 127.0.0.1 for cookie sink injection.")
+		var preferred *cookies.Browser
+		var explicitPort uint16
+		var startURL string
+		var asJSON bool
+		for i := 0; i < len(rest); i++ {
+			arg := rest[i]
+			nextVal := func(flag string) (string, error) {
+				i++
+				if i >= len(rest) {
+					return "", fmt.Errorf("%s needs a value", flag)
+				}
+				return rest[i], nil
+			}
+			switch {
+			case arg == "--json":
+				asJSON = true
+			case arg == "--browser":
+				raw, err := nextVal("--browser")
+				if err != nil {
+					return err
+				}
+				b, ok := cookies.BrowserFromSlug(strings.ToLower(strings.TrimSpace(raw)))
+				if !ok {
+					return fmt.Errorf("%q isn't a browser mxtp knows", raw)
+				}
+				preferred = &b
+			case strings.HasPrefix(arg, "--browser="):
+				raw := strings.TrimPrefix(arg, "--browser=")
+				b, ok := cookies.BrowserFromSlug(strings.ToLower(strings.TrimSpace(raw)))
+				if !ok {
+					return fmt.Errorf("%q isn't a browser mxtp knows", raw)
+				}
+				preferred = &b
+			case arg == "--port":
+				raw, err := nextVal("--port")
+				if err != nil {
+					return err
+				}
+				p, pErr := strconv.ParseUint(raw, 10, 16)
+				if pErr != nil || p == 0 {
+					return fmt.Errorf("--port takes a port number, not %q", raw)
+				}
+				explicitPort = uint16(p)
+			case strings.HasPrefix(arg, "--port="):
+				raw := strings.TrimPrefix(arg, "--port=")
+				p, pErr := strconv.ParseUint(raw, 10, 16)
+				if pErr != nil || p == 0 {
+					return fmt.Errorf("--port takes a port number, not %q", raw)
+				}
+				explicitPort = uint16(p)
+			case arg == "--url":
+				raw, err := nextVal("--url")
+				if err != nil {
+					return err
+				}
+				startURL = raw
+			case strings.HasPrefix(arg, "--url="):
+				startURL = strings.TrimPrefix(arg, "--url=")
+			default:
+				return fmt.Errorf("%s isn't an option here", arg)
+			}
+		}
+		cfg, cfgErr := LoadConfig(paths.Config)
+		port := cookies.DefaultCDPPort
+		var configuredBrowsers []string
+		if cfgErr == nil {
+			port = cfg.Cookies.EffectiveCDPPort()
+			configuredBrowsers = cfg.Cookies.Browsers
+		}
+		if explicitPort > 0 {
+			port = explicitPort
+		}
+		opened, err := cookies.LaunchSinkBrowser(ctx, cookies.LaunchOptions{
+			Home:       paths.Home,
+			ProfileDir: cookies.SinkProfileDir(filepath.Dir(paths.State)),
+			Port:       port,
+			OS:         cookies.CurrentOS(),
+			Preferred:  preferred,
+			Configured: configuredBrowsers,
+			URL:        startURL,
+		})
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writePrettyJSON(stdout, opened)
+		}
+		if opened.AlreadyRunning {
+			writeFmt(stdout, "Already running: %s on 127.0.0.1:%d.\n", opened.Browser, opened.Port)
+		} else {
+			writeFmt(stdout, "Opened %s on 127.0.0.1:%d (profile %s).\n", opened.Browser, opened.Port, DisplayPath(paths.Home, opened.ProfileDir))
+		}
+		if cfgErr == nil {
+			localCfg := cookies.LocalConfig{
+				Source:   cfg.Cookies.Source,
+				Sink:     cfg.Cookies.Sink,
+				Browsers: cfg.Cookies.Browsers,
+				CDPPort:  opened.Port,
+			}
+			ticked, tErr := runCookieSyncDetailed(ctx, paths, cfg, localCfg, NewCookieTransport(), nil, false)
+			for _, line := range ticked.Lines {
+				writeLine(stdout, line)
+			}
+			if tErr != nil {
+				return tErr
+			}
+		}
 		return nil
 	default:
 		return fmt.Errorf("unknown cookies subcommand %q", sub)

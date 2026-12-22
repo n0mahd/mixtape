@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -58,6 +59,19 @@ func resolveUIBin(explicit string) (string, error) {
 		return p, nil
 	}
 	return sibling, nil
+}
+
+func parseStartupPairArg(args []string) (policy.PairInput, bool, error) {
+	for _, arg := range args {
+		if len(arg) >= 10 && strings.EqualFold(arg[:10], "mixtape://") {
+			pair, err := policy.ParsePairURI(arg)
+			if err != nil {
+				return policy.PairInput{}, false, err
+			}
+			return pair, true, nil
+		}
+	}
+	return policy.PairInput{}, false, nil
 }
 
 func main() {
@@ -99,18 +113,15 @@ func main() {
 		os.Exit(2)
 	}
 	var initialPendingPair *policy.PairInput
-	for _, arg := range flag.Args() {
-		if len(arg) >= 10 && arg[:10] == "mixtape://" {
-			pair, pErr := policy.ParsePairURI(arg)
-			if pErr != nil {
-				fmt.Fprintf(os.Stderr, "mixtape-desktop: invalid pairing URI: %v\n", pErr)
-				os.Exit(2)
-			}
-			startupCmd = control.Command{Kind: control.KindPair, Pair: pair}
-			cp := pair
-			initialPendingPair = &cp
-			break
-		}
+	parsedPair, hasPair, pairErr := parseStartupPairArg(flag.Args())
+	if pairErr != nil {
+		fmt.Fprintf(os.Stderr, "mixtape-desktop: invalid pairing URI: %v\n", pairErr)
+		os.Exit(2)
+	}
+	if hasPair {
+		startupCmd = control.Command{Kind: control.KindPair, Pair: parsedPair}
+		cp := parsedPair
+		initialPendingPair = &cp
 	}
 
 	// Single-instance check: if a live instance responds ok\n, exit 0 cleanly.

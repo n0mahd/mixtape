@@ -342,3 +342,79 @@ func TestHeadlessWebKitCookiePersistenceAcrossRuns(t *testing.T) {
 	}
 	t.Logf("verified persistent cookies.sqlite (%d bytes, mode 0600) across 2 mixtape-desktop-ui runs", info.Size())
 }
+
+func TestLinuxTrayReloadRecovery(t *testing.T) {
+	testClearLastValidURL()
+	t.Cleanup(testClearLastValidURL)
+
+	// Without a recorded URL, reload recovery returns empty (normal reload).
+	if got := testResolveReloadURL("about:blank"); got != "" {
+		t.Fatalf("empty state resolveReloadURL(about:blank) = %q, want empty", got)
+	}
+
+	// Non-http(s) URIs must be rejected even when no prior URL is recorded.
+	disallowed := []string{
+		"",
+		"about:blank",
+		"ABOUT:blank",
+		"About:srcdoc",
+		"javascript:alert(1)",
+		"JAVASCRIPT:void(0)",
+		"data:text/html,<h1>hi</h1>",
+		"DATA:text/plain,hello",
+		"blob:https://hub.example.ts.net/550e8400-e29b-41d4-a716-446655440000",
+		"BLOB:null/1234",
+		"file:///etc/passwd",
+		"FILE:///tmp/test.html",
+		"http://",
+		"https://",
+	}
+	for _, bad := range disallowed {
+		testRecordLastValidURL(bad)
+		if got := testGetLastValidURL(); got != "" {
+			t.Fatalf("record(%q) populated lastValidURL = %q, want empty", bad, got)
+		}
+	}
+
+	// Recording a valid https:// URL persists it; disallowed URIs do NOT overwrite it.
+	const validURL = "https://hub.example.ts.net:7443/skills"
+	testRecordLastValidURL(validURL)
+	if got := testGetLastValidURL(); got != validURL {
+		t.Fatalf("lastValidURL = %q, want %q", got, validURL)
+	}
+	for _, ignored := range disallowed {
+		testRecordLastValidURL(ignored)
+		if got := testGetLastValidURL(); got != validURL {
+			t.Fatalf("record(%q) overwrote lastValidURL to %q", ignored, got)
+		}
+	}
+
+	// Empty or about:* current URI recovers to g_last_valid_url.
+	for _, broken := range []string{"", "about:blank", "ABOUT:error", "about:srcdoc"} {
+		if got := testResolveReloadURL(broken); got != validURL {
+			t.Errorf("resolveReloadURL(%q) = %q, want %q", broken, got, validURL)
+		}
+	}
+
+	// Non-about current URI uses normal webkit_web_view_reload (returns empty recovery target).
+	if got := testResolveReloadURL("https://hub.example.ts.net:7443/memory"); got != "" {
+		t.Errorf("resolveReloadURL(valid) = %q, want empty", got)
+	}
+
+	// Updating to a newer valid http:// or mixed-case HTTP(S):// URL replaces the previous one.
+	const nextURL = "http://127.0.0.1:41234/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/"
+	testRecordLastValidURL(nextURL)
+	if got := testResolveReloadURL("about:blank"); got != nextURL {
+		t.Fatalf("resolveReloadURL after update = %q, want %q", got, nextURL)
+	}
+	const upperHTTPS = "HTTPS://hub.example.ts.net:7443/memory"
+	testRecordLastValidURL(upperHTTPS)
+	if got := testGetLastValidURL(); got != upperHTTPS {
+		t.Fatalf("lastValidURL for uppercase HTTPS = %q, want %q", got, upperHTTPS)
+	}
+	const upperHTTP = "HTTP://127.0.0.1:41234/skills"
+	testRecordLastValidURL(upperHTTP)
+	if got := testGetLastValidURL(); got != upperHTTP {
+		t.Fatalf("lastValidURL for uppercase HTTP = %q, want %q", got, upperHTTP)
+	}
+}

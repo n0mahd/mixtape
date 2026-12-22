@@ -1,11 +1,13 @@
 package client
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -187,4 +189,169 @@ func QueueNewInstructions(paths Paths, cfg Config, state State, now uint64) Inst
 		}
 	}
 	return out
+}
+
+const instructionProposeUsage = `usage:
+  mxtp instructions propose [--json]               list local outside instruction files on this machine
+  mxtp instructions propose <agent|key> [--dry-run] [--json]
+                                                   stage one local outside instruction file as a proposal on the hub
+  mxtp instructions propose --all [--dry-run] [--json]
+                                                   stage every importable local outside instruction file on the hub`
+
+// RunInstructionsProposeCLI runs `mxtp instructions propose [agent|key|--all] [--dry-run] [--json]`.
+func RunInstructionsProposeCLI(ctx context.Context, paths Paths, args []string, stdout, stderr io.Writer) error {
+	return runInstructionsProposeWith(ctx, paths, defaultHubHTTP, args, stdout, stderr)
+}
+
+func runInstructionsProposeWith(ctx context.Context, paths Paths, httpClient *HubHTTPClient, args []string, stdout, stderr io.Writer) error {
+	if httpClient == nil {
+		httpClient = defaultHubHTTP
+	}
+	var target string
+	var allFlag, dryRun, jsonFlag bool
+	for _, arg := range args {
+		switch arg {
+		case "--all":
+			allFlag = true
+		case "--dry-run":
+			dryRun = true
+		case "--json":
+			jsonFlag = true
+		case "-h", "--help":
+			writeLine(stdout, instructionProposeUsage)
+			return nil
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return fmt.Errorf("%s isn't an option here\n%s", arg, instructionProposeUsage)
+			}
+			if target != "" {
+				return fmt.Errorf("give at most one agent or instruction key\n%s", instructionProposeUsage)
+			}
+			target = arg
+		}
+	}
+	if allFlag && target != "" {
+		return fmt.Errorf("say either an agent/key or --all, not both\n%s", instructionProposeUsage)
+	}
+	cfg, err := LoadConfig(paths.Config)
+	if err != nil {
+		return err
+	}
+	state, err := LoadState(paths.State)
+	if err != nil {
+		return err
+	}
+	knowledge := filepath.Join(paths.Sources, "knowledge")
+	var keep catalog.Keep
+	if pl, _, pErr := store.ReadPlacements(knowledge); pErr == nil {
+		keep = pl.Keep
+	}
+	srcs := store.Sources{Home: paths.Home, Knowledge: knowledge}
+	allItems := store.ScanOutsideInstructionsForMachine(srcs, keep, cfg.Machine)
+	var items []store.OutsideInstruction
+	for _, it := range allItems {
+		if !it.Kept && (!it.ImportsGlobal || strings.TrimSpace(it.OwnText) != "") {
+			items = append(items, it)
+		}
+	}
+	ledgerFile := filepath.Join(filepath.Dir(paths.State), instructionReturnLedgerName)
+	ledger, lErr := readReturnLedgerStrict(paths, ledgerFile)
+	if lErr != nil {
+		return lErr
+	}
+	reviewURL := strings.TrimRight(cfg.Hub, "/") + "/instructions#from-machines"
+
+	if target == "" && !allFlag {
+		rendered := make([]map[string]any, 0, len(items))
+		for _, item := range items {
+			p, pErr := proposalForInstruction(item, srcs)
+			row := map[string]any{
+				"key":        item.Key,
+				"agent":      item.Kind.ID(),
+				"shown":      item.Shown,
+				"importable": pErr == nil,
+			}
+			if pErr != nil {
+				row["blocked"] = pErr.Error()
+			} else {
+				_, sent := ledger[p.Key]
+				row["already_proposed"] = sent
+				row["proposal_key"] = p.Key
+			}
+			rendered = append(rendered, row)
+		}
+		if jsonFlag {
+			return writePrettyJSON(stdout, map[string]any{"instructions": rendered, "review_url": reviewURL})
+		}
+		if len(items) == 0 {
+			writeLine(stdout, "No outside instruction files found on this machine.")
+			return nil
+		}
+		for _, item := range items {
+			writeFmt(stdout, "%s  %s\n", item.Kind.ID(), item.Shown)
+		}
+		return nil
+	}
+
+	var selected []store.OutsideInstruction
+	if allFlag {
+		selected = items
+	} else {
+		for _, item := range items {
+			if item.Kind.ID() == target || item.Key == target || item.Shown == target {
+				selected = append(selected, item)
+			}
+		}
+		if len(selected) == 0 {
+			return fmt.Errorf("no outside instruction file matching %q was found on this machine", target)
+		}
+	}
+
+	staged := make([]map[string]any, 0, len(selected))
+	ledgerChanged := false
+	for _, item := range selected {
+		p, pErr := proposalForInstruction(item, srcs)
+		if pErr != nil {
+			if !allFlag {
+				return pErr
+			}
+			writeFmt(stderr, "skipped %s: %v\n", item.Shown, pErr)
+			continue
+		}
+		if dryRun {
+			staged = append(staged, map[string]any{"agent": item.Kind.ID(), "shown": item.Shown, "key": p.Key, "dry_run": true})
+			continue
+		}
+		res := httpClient.Propose(ctx, cfg.Hub, cfg.Token, p)
+		if !res.Sent {
+			why := res.Refused
+			if why == "" {
+				why = res.Retry
+			}
+			return fmt.Errorf("the hub refused %s: %s", item.Shown, why)
+		}
+		if _, existed := ledger[p.Key]; !existed {
+			ledger[p.Key] = struct{}{}
+			ledgerChanged = true
+		}
+		staged = append(staged, map[string]any{"agent": item.Kind.ID(), "shown": item.Shown, "key": p.Key, "state": "waiting"})
+	}
+	if ledgerChanged && !dryRun {
+		if wErr := writeMemoryLedger(paths, ledgerFile, ledger); wErr != nil {
+			return wErr
+		}
+	}
+	if !dryRun && len(staged) > 0 {
+		rep := snapshotReport(paths, cfg, state, NowSecs())
+		if repErr := httpClient.Report(ctx, cfg.Hub, cfg.Token, rep); repErr != nil {
+			writeFmt(stderr, "problem: couldn't send the report: %v\n", repErr)
+		}
+	}
+	if jsonFlag {
+		return writePrettyJSON(stdout, map[string]any{"staged": staged, "review_url": reviewURL})
+	}
+	for _, s := range staged {
+		writeFmt(stdout, "Staged %s for review: %s\n", s["shown"], reviewURL)
+	}
+	return nil
 }

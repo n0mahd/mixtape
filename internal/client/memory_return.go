@@ -2,11 +2,13 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -326,4 +328,163 @@ func QueueNewMemoryNotes(paths Paths, cfg Config, state State, now uint64, known
 		}
 	}
 	return out
+}
+
+const memoryProposeUsage = `usage:
+  mxtp memory propose [--json]                     list local outside memory notes on this machine
+  mxtp memory propose <name|key> [--dry-run] [--json]
+                                                   stage one local outside memory note as a proposal on the hub
+  mxtp memory propose --all [--dry-run] [--json]   stage every importable local outside memory note on the hub`
+
+// RunMemoryProposeCLI runs `mxtp memory propose [name|key|--all] [--dry-run] [--json]`.
+func RunMemoryProposeCLI(ctx context.Context, paths Paths, args []string, stdout, stderr io.Writer) error {
+	return runMemoryProposeWith(ctx, paths, defaultHubHTTP, args, stdout, stderr)
+}
+
+func runMemoryProposeWith(ctx context.Context, paths Paths, httpClient *HubHTTPClient, args []string, stdout, stderr io.Writer) error {
+	if httpClient == nil {
+		httpClient = defaultHubHTTP
+	}
+	var target string
+	var allFlag, dryRun, jsonFlag bool
+	for _, arg := range args {
+		switch arg {
+		case "--all":
+			allFlag = true
+		case "--dry-run":
+			dryRun = true
+		case "--json":
+			jsonFlag = true
+		case "-h", "--help":
+			writeLine(stdout, memoryProposeUsage)
+			return nil
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return fmt.Errorf("%s isn't an option here\n%s", arg, memoryProposeUsage)
+			}
+			if target != "" {
+				return fmt.Errorf("give at most one note name or key\n%s", memoryProposeUsage)
+			}
+			target = arg
+		}
+	}
+	if allFlag && target != "" {
+		return fmt.Errorf("say either a note name/key or --all, not both\n%s", memoryProposeUsage)
+	}
+	cfg, err := LoadConfig(paths.Config)
+	if err != nil {
+		return err
+	}
+	state, err := LoadState(paths.State)
+	if err != nil {
+		return err
+	}
+	notes := findReturnableMemoryNotes(paths, cfg, state, nil)
+	ledgerFile := memoryLedgerPath(paths)
+	ledger, lErr := readReturnLedgerStrict(paths, ledgerFile)
+	if lErr != nil {
+		return lErr
+	}
+	reviewURL := strings.TrimRight(cfg.Hub, "/") + "/memory#from-machines"
+
+	if target == "" && !allFlag {
+		rendered := make([]map[string]any, 0, len(notes))
+		for _, n := range notes {
+			p, pErr := proposalForMemoryNote(n)
+			scope := "global"
+			if n.project != "" {
+				scope = n.project
+			}
+			row := map[string]any{
+				"key":        catalog.KeepKey(catalog.KeepMemory, n.shown),
+				"file":       n.file,
+				"scope":      scope,
+				"shown":      n.shown,
+				"importable": pErr == nil,
+			}
+			if pErr != nil {
+				row["blocked"] = pErr.Error()
+			} else {
+				_, sent := ledger[p.Key]
+				row["already_proposed"] = sent
+				row["proposal_key"] = p.Key
+			}
+			rendered = append(rendered, row)
+		}
+		if jsonFlag {
+			return writePrettyJSON(stdout, map[string]any{"notes": rendered, "review_url": reviewURL})
+		}
+		if len(notes) == 0 {
+			writeLine(stdout, "No outside memory notes found on this machine.")
+			return nil
+		}
+		for _, n := range notes {
+			writeFmt(stdout, "%s  %s\n", n.label(), n.shown)
+		}
+		return nil
+	}
+
+	var selected []foundMemoryNote
+	if allFlag {
+		selected = notes
+	} else {
+		for _, n := range notes {
+			stem := strings.TrimSuffix(n.file, ".md")
+			k := catalog.KeepKey(catalog.KeepMemory, n.shown)
+			if n.file == target || stem == target || n.label() == target || n.shown == target || k == target {
+				selected = append(selected, n)
+			}
+		}
+		if len(selected) == 0 {
+			return fmt.Errorf("no outside memory note matching %q was found on this machine", target)
+		}
+	}
+
+	staged := make([]map[string]any, 0, len(selected))
+	ledgerChanged := false
+	for _, n := range selected {
+		p, pErr := proposalForMemoryNote(n)
+		if pErr != nil {
+			if !allFlag {
+				return pErr
+			}
+			writeFmt(stderr, "skipped %s: %v\n", n.label(), pErr)
+			continue
+		}
+		if dryRun {
+			staged = append(staged, map[string]any{"file": n.file, "label": n.label(), "key": p.Key, "dry_run": true})
+			continue
+		}
+		res := httpClient.Propose(ctx, cfg.Hub, cfg.Token, p)
+		if !res.Sent {
+			why := res.Refused
+			if why == "" {
+				why = res.Retry
+			}
+			return fmt.Errorf("the hub refused %s: %s", n.label(), why)
+		}
+		if _, existed := ledger[p.Key]; !existed {
+			ledger[p.Key] = struct{}{}
+			ledgerChanged = true
+		}
+		staged = append(staged, map[string]any{"file": n.file, "label": n.label(), "key": p.Key, "state": "waiting"})
+	}
+	if ledgerChanged && !dryRun {
+		if wErr := writeMemoryLedger(paths, ledgerFile, ledger); wErr != nil {
+			return wErr
+		}
+	}
+	if !dryRun && len(staged) > 0 {
+		rep := snapshotReport(paths, cfg, state, NowSecs())
+		if repErr := httpClient.Report(ctx, cfg.Hub, cfg.Token, rep); repErr != nil {
+			writeFmt(stderr, "problem: couldn't send the report: %v\n", repErr)
+		}
+	}
+	if jsonFlag {
+		return writePrettyJSON(stdout, map[string]any{"staged": staged, "review_url": reviewURL})
+	}
+	for _, s := range staged {
+		writeFmt(stdout, "Staged %s for review: %s\n", s["label"], reviewURL)
+	}
+	return nil
 }

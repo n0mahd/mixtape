@@ -872,8 +872,10 @@ func TestLocalModeArtifactFailClosedAndPathEscaping(t *testing.T) {
 
 	eng := DefaultEngine()
 
-	// Empty or invalid ArtifactOrigin must fail closed: zero <iframe src="">, zero Page.Base on /a/...,
-	// plain text filename in files tab, and calm fallback message.
+	// Empty or invalid ArtifactOrigin must fail closed for FrameSrc: zero <iframe src="">,
+	// zero Page.Base on /a/..., and calm fallback message. When HubOrigin is set, OpenHref
+	// and file links point to HubOrigin (/a/...) so clicking them opens in the browser instead
+	// of being dead ArtifactOrigin links; when HubOrigin is empty (unpaired), they stay empty.
 	for _, badOrigin := range []string{"", "javascript:alert(1)", "https://:8080", "https://art.example?"} {
 		in := LocalInput{
 			Base:           testHexBase,
@@ -885,8 +887,11 @@ func TestLocalModeArtifactFailClosedAndPathEscaping(t *testing.T) {
 		if !found {
 			t.Fatalf("BuildArtifactDetailView(%q) returned !found", badOrigin)
 		}
-		if detail.FrameSrc != "" || detail.OpenHref != "" {
-			t.Errorf("ArtifactOrigin=%q: FrameSrc=%q OpenHref=%q, want both empty", badOrigin, detail.FrameSrc, detail.OpenHref)
+		if detail.FrameSrc != "" {
+			t.Errorf("ArtifactOrigin=%q: FrameSrc=%q, want empty", badOrigin, detail.FrameSrc)
+		}
+		if wantOpen := testHubOrigin + "/a/escape-demo/"; detail.OpenHref != wantOpen {
+			t.Errorf("ArtifactOrigin=%q: OpenHref=%q, want %q", badOrigin, detail.OpenHref, wantOpen)
 		}
 		html, rErr := eng.RenderString("artifact.html", detail)
 		if rErr != nil {
@@ -902,19 +907,39 @@ func TestLocalModeArtifactFailClosedAndPathEscaping(t *testing.T) {
 			t.Errorf("ArtifactOrigin=%q missing fallback notice", badOrigin)
 		}
 
-		filesView, found := BuildArtifactDetailView(in, slug, "files", 0)
+		// Without HubOrigin (unpaired/offline), OpenHref and file links must stay empty (no dead target=_blank links).
+		unpaired := LocalInput{
+			Base:           testHexBase,
+			HubOrigin:      "",
+			ArtifactMirror: mirror,
+			ArtifactOrigin: testArtifactOrig,
+		}
+		unpairedDetail, found := BuildArtifactDetailView(unpaired, slug, "preview", 0)
 		if !found {
-			t.Fatalf("BuildArtifactDetailView(files, %q) returned !found", badOrigin)
+			t.Fatal("BuildArtifactDetailView(unpaired) returned !found")
 		}
-		filesHTML, rErr := eng.RenderString("artifact.html", filesView)
+		if unpairedDetail.OpenHref != "" {
+			t.Errorf("unpaired OpenHref = %q, want empty", unpairedDetail.OpenHref)
+		}
+		if unpairedDetail.FrameSrc == "" {
+			t.Error("unpaired FrameSrc should still render from valid ArtifactOrigin")
+		}
+		unpairedFiles, found := BuildArtifactDetailView(unpaired, slug, "files", 0)
+		if !found {
+			t.Fatal("BuildArtifactDetailView(unpaired files) returned !found")
+		}
+		if len(unpairedFiles.Files) != 1 || unpairedFiles.Files[0].Href != "" {
+			t.Errorf("unpaired file Href = %+v, want empty", unpairedFiles.Files)
+		}
+		filesHTML, rErr := eng.RenderString("artifact.html", unpairedFiles)
 		if rErr != nil {
-			t.Fatalf("render files: %v", rErr)
+			t.Fatalf("render unpaired files: %v", rErr)
 		}
-		if strings.Contains(filesHTML, `href=""`) || strings.Contains(filesHTML, testHexBase+"/a/") {
-			t.Errorf("ArtifactOrigin=%q files tab must not emit empty href or Base-prefixed /a/ URL", badOrigin)
+		if strings.Contains(filesHTML, `href=""`) || strings.Contains(filesHTML, testHexBase+"/a/") || strings.Contains(filesHTML, testArtifactOrig) {
+			t.Errorf("unpaired files tab must not emit empty, Base-prefixed, or ArtifactOrigin hrefs")
 		}
 		if !strings.Contains(filesHTML, "dir/a#b?c%20.html") {
-			t.Errorf("ArtifactOrigin=%q files tab must render plain path text", badOrigin)
+			t.Errorf("unpaired files tab must render plain path text")
 		}
 	}
 
@@ -946,7 +971,8 @@ func TestLocalModeArtifactFailClosedAndPathEscaping(t *testing.T) {
 		t.Errorf("LocalMode artifact.html files tab must reject same-origin /a/ URLs")
 	}
 
-	// Valid ArtifactOrigin must percent-escape #, ?, and % in file path segments.
+	// Valid HubOrigin must point OpenHref and file links to Hub /a/... with percent-escaped #, ?, and %,
+	// while FrameSrc stays on ArtifactOrigin.
 	validView, found := BuildArtifactDetailView(LocalInput{
 		Base:           testHexBase,
 		HubOrigin:      testHubOrigin,
@@ -956,9 +982,12 @@ func TestLocalModeArtifactFailClosedAndPathEscaping(t *testing.T) {
 	if !found {
 		t.Fatal("BuildArtifactDetailView(valid) returned !found")
 	}
-	wantEscaped := testArtifactOrig + "/a/escape-demo/v/1/dir/a%23b%3Fc%2520.html"
+	wantEscaped := testHubOrigin + "/a/escape-demo/dir/a%23b%3Fc%2520.html"
 	if len(validView.Files) != 1 || validView.Files[0].Href != wantEscaped {
 		t.Fatalf("escaped file href = %+v, want %q", validView.Files, wantEscaped)
+	}
+	if wantFrame := testArtifactOrig + "/a/escape-demo/v/1/"; validView.FrameSrc != wantFrame {
+		t.Fatalf("FrameSrc = %q, want %q", validView.FrameSrc, wantFrame)
 	}
 	validHTML, err := eng.RenderString("artifact.html", validView)
 	if err != nil {
@@ -966,6 +995,39 @@ func TestLocalModeArtifactFailClosedAndPathEscaping(t *testing.T) {
 	}
 	if !strings.Contains(validHTML, `href="`+wantEscaped+`"`) {
 		t.Errorf("valid files HTML missing escaped href %q", wantEscaped)
+	}
+
+	// Non-live preview version uses --vN suffix on Hub /a/... URLs.
+	ver2, ok := artifacts.NewVersionNo(2)
+	if !ok {
+		t.Fatal("NewVersionNo(2) failed")
+	}
+	manifestV2 := &artifacts.VersionManifest{
+		Site:    slug,
+		Version: ver2,
+		By:      artifacts.OwnerPublisher(),
+		At:      1760000100,
+		Files: map[artifacts.FilePath]artifacts.FileEntry{
+			specialPath: {Path: specialPath, Blob: blobID, Size: uint64(len(content)), MIME: "text/html"},
+		},
+	}
+	if _, err = mirror.Apply([]store.MirrorWant{{Slug: slug, Live: manifest, Preview: manifestV2}}); err != nil {
+		t.Fatalf("mirror apply v2 preview: %v", err)
+	}
+	v2View, found := BuildArtifactDetailView(LocalInput{
+		Base:           testHexBase,
+		HubOrigin:      testHubOrigin,
+		ArtifactMirror: mirror,
+		ArtifactOrigin: testArtifactOrig,
+	}, slug, "files", 2)
+	if !found {
+		t.Fatal("BuildArtifactDetailView(v2) returned !found")
+	}
+	if wantOpenV2 := testHubOrigin + "/a/escape-demo--v2/"; v2View.OpenHref != wantOpenV2 {
+		t.Fatalf("non-live OpenHref = %q, want %q", v2View.OpenHref, wantOpenV2)
+	}
+	if wantFileV2 := testHubOrigin + "/a/escape-demo--v2/dir/a%23b%3Fc%2520.html"; len(v2View.Files) != 1 || v2View.Files[0].Href != wantFileV2 {
+		t.Fatalf("non-live file href = %+v, want %q", v2View.Files, wantFileV2)
 	}
 
 	// Hub mode remains unchanged: /a/... FrameSrc, OpenHref, and file links continue to render.

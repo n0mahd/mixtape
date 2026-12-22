@@ -572,7 +572,7 @@ func (s *Server) handleInstructionsPageInner(w http.ResponseWriter, r *http.Requ
 		}
 		shownCount++
 		href := fmt.Sprintf("/instructions/%s/%s", sKey, inst.FileName)
-		ackKey := "instruction:" + sKey + ":" + inst.FileName
+		ackKey := (hubapi.AckTarget{Kind: hubapi.AckKindInstruction, Scope: inst.Scope, FileName: inst.FileName}).Key()
 		risk := webviews.RiskForItem(inst.Flags, ackKey, href, snap.DismissedFlags)
 		sr := computeInstructionSizeReadout(string(inst.Body.Raw()))
 		backURL := "/instructions"
@@ -907,7 +907,10 @@ func (s *Server) handleInstructionDetail(w http.ResponseWriter, r *http.Request)
 	if page.SignedIn {
 		page.EditHref = href + "/edit"
 	}
-	ackKey := "instruction:" + scopeStr + ":" + file
+	ackKey := ""
+	if found != nil {
+		ackKey = (hubapi.AckTarget{Kind: hubapi.AckKindInstruction, Scope: found.Scope, FileName: found.FileName}).Key()
+	}
 	risk := webviews.RiskForItem(flags, ackKey, href, snap.DismissedFlags)
 	place, _ := s.buildInstructionPlace(snap, scopeStr, file, href)
 	var actions []webviews.ActionLink
@@ -2260,10 +2263,8 @@ func (s *Server) handleMemoryPageInner(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		href := memoryNoteHref(n)
-		ackKey := "memory:" + n.Name
-		if !n.Scope.IsGlobal() {
-			ackKey = "memory:" + n.Scope.Project.String() + ":" + n.Name
-		}
+		claudeLocal := n.KeptBy != nil && *n.KeptBy == kernel.HarnessClaudeCode
+		ackKey := (hubapi.AckTarget{Kind: hubapi.AckKindMemory, Scope: n.Scope, ClaudeLocal: claudeLocal, File: n.File}).Key()
 		risk := webviews.RiskForItem(n.Flags, ackKey, href, snap.DismissedFlags)
 		var srcMark *webviews.AgentMark
 		if n.KeptBy != nil {
@@ -2761,10 +2762,8 @@ func (s *Server) handleMemoryDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	raw := string(note.Body.Raw())
-	ackKey := "memory:" + name
-	if !note.Scope.IsGlobal() {
-		ackKey = "memory:" + note.Scope.Project.String() + ":" + name
-	}
+	claudeLocal := note.KeptBy != nil && *note.KeptBy == kernel.HarnessClaudeCode
+	ackKey := (hubapi.AckTarget{Kind: hubapi.AckKindMemory, Scope: note.Scope, ClaudeLocal: claudeLocal, File: note.File}).Key()
 	risk := webviews.RiskForItem(note.Flags, ackKey, href, snap.DismissedFlags)
 	links := make([]webviews.LinkRow, 0, len(note.Links))
 	for _, l := range note.Links {

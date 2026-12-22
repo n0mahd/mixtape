@@ -2083,9 +2083,32 @@ func artifactPreviewURL(artifactOrigin string, slug artifacts.SiteSlug, ver arti
 	return origin + rel
 }
 
+func artifactHubURL(hubOrigin string, slug artifacts.SiteSlug, ver artifacts.VersionNo, isLive bool, filePath string) string {
+	origin := NormalizeHubOrigin(hubOrigin)
+	if origin == "" {
+		return ""
+	}
+	siteRef := slug.String()
+	if !isLive {
+		siteRef = fmt.Sprintf("%s--v%d", slug.String(), ver.Get())
+	}
+	rel := fmt.Sprintf("/a/%s/", url.PathEscape(siteRef))
+	if filePath != "" {
+		parts := strings.Split(filePath, "/")
+		escaped := make([]string, len(parts))
+		for i, seg := range parts {
+			escaped[i] = url.PathEscape(seg)
+		}
+		rel += strings.Join(escaped, "/")
+	}
+	return origin + rel
+}
+
 // BuildArtifactDetailView projects one mirrored artifact into ArtifactPage.
-// When in.ArtifactOrigin is set, FrameSrc, OpenHref, and file links point to
-// that separate sandboxed origin.
+// FrameSrc points to in.ArtifactOrigin for offline sandboxed iframe previews,
+// while OpenHref and file links point to in.HubOrigin (/a/...) when configured
+// (and remain empty when unpaired so LocalMode never emits dead target="_blank"
+// ArtifactOrigin links).
 func BuildArtifactDetailView(in LocalInput, slug artifacts.SiteSlug, tab string, ver uint32) (ArtifactPage, bool) {
 	sum, ok := inspectMirroredSite(in.ArtifactMirror, slug)
 	if !ok {
@@ -2144,6 +2167,7 @@ func BuildArtifactDetailView(in LocalInput, slug artifacts.SiteSlug, tab string,
 		})
 	}
 
+	isLive := sum.live != nil && chosen.Version == sum.live.Version
 	filePaths := make([]string, 0, len(chosen.Files))
 	for fp := range chosen.Files {
 		filePaths = append(filePaths, fp.String())
@@ -2157,7 +2181,7 @@ func BuildArtifactDetailView(in LocalInput, slug artifacts.SiteSlug, tab string,
 		}
 		fe := chosen.Files[fp]
 		files = append(files, ArtifactFileRow{
-			Href: artifactPreviewURL(in.ArtifactOrigin, slug, chosen.Version, p),
+			Href: artifactHubURL(in.HubOrigin, slug, chosen.Version, isLive, p),
 			Path: p,
 			MIME: fe.MIME,
 			Size: HumanBytes(fe.Size),
@@ -2165,6 +2189,7 @@ func BuildArtifactDetailView(in LocalInput, slug artifacts.SiteSlug, tab string,
 	}
 
 	frameSrc := artifactPreviewURL(in.ArtifactOrigin, slug, chosen.Version, "")
+	openHref := artifactHubURL(in.HubOrigin, slug, chosen.Version, isLive, "")
 	tabs := []ArtifactFilterLink{
 		{Href: fmt.Sprintf("/artifacts/%s?tab=preview&v=%d", slug.String(), chosen.Version.Get()), Label: "Preview", Active: tab == "preview"},
 		{Href: fmt.Sprintf("/artifacts/%s?tab=versions&v=%d", slug.String(), chosen.Version.Get()), Label: "Versions", Active: tab == "versions"},
@@ -2176,7 +2201,7 @@ func BuildArtifactDetailView(in LocalInput, slug artifacts.SiteSlug, tab string,
 		Title:      slug.String(),
 		Slug:       slug.String(),
 		Vis:        "mirrored",
-		OpenHref:   frameSrc,
+		OpenHref:   openHref,
 		ExportHref: "/artifacts/" + slug.String() + "/export.zip",
 		Tab:        tab,
 		Tabs:       tabs,

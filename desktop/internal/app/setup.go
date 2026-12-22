@@ -604,6 +604,49 @@ func StartLocalHubService(home, mxtpBin string, listenPort uint16) ([]string, er
 	return notes, nil
 }
 
+// StartLocalHub starts the local Hub background service (or detached fallback),
+// optionally configures `tailscale serve` when plan.TailscalePort > 0, and returns
+// status/remediation notes matching desktop/src/setup.rs start_local_hub.
+func StartLocalHub(home, mxtpBin string, plan HubInitPlan) ([]string, error) {
+	listenPort := DefaultHubPort
+	if info, ok := LocalHubInfoAt(home); ok {
+		listenPort = info.ListenPort
+	}
+	notes, err := StartLocalHubService(home, mxtpBin, listenPort)
+	if err != nil {
+		return nil, err
+	}
+	if tsNote := configureTailscaleServe(plan.TailscalePort, listenPort, findTailscale, Run); tsNote != "" {
+		notes = append(notes, tsNote)
+	}
+	return notes, nil
+}
+
+func configureTailscaleServe(
+	tailscalePort, listenPort uint16,
+	findTS func() string,
+	runCmd func(program string, args []string, limit time.Duration, secrets []string) RunOutput,
+) string {
+	if tailscalePort == 0 || listenPort == 0 || findTS == nil || runCmd == nil {
+		return ""
+	}
+	ts := findTS()
+	if ts == "" {
+		return ""
+	}
+	httpsArg := fmt.Sprintf("--https=%d", tailscalePort)
+	upstream := fmt.Sprintf("http://127.0.0.1:%d", listenPort)
+	out := runCmd(ts, []string{"serve", "--bg", httpsArg, upstream}, 15*time.Second, nil)
+	if out.OK {
+		return fmt.Sprintf("Published the hub on Tailscale HTTPS port %d.", tailscalePort)
+	}
+	return fmt.Sprintf(
+		"Tailscale Serve needs operator permission. If the hub doesn't load over Tailscale yet, run: tailscale serve --bg --https=%d %s",
+		tailscalePort,
+		upstream,
+	)
+}
+
 // EnsureLocalHubRunning starts the local Hub only when neither its TCP port nor OS service is active.
 func EnsureLocalHubRunning(home, mxtpBin string, listenPort uint16) ([]string, error) {
 	if IsLocalPortListening(listenPort) || CheckHub(home) == ServiceActive {

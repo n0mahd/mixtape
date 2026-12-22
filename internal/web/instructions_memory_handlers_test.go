@@ -298,7 +298,11 @@ func TestMemoryDetailEditHrefAndAckKey(t *testing.T) {
 	st.Invalidate()
 
 	// Project note detail must link Edit to /memory/demo-flag/edit?scope=demo (never ?scope=demo/edit)
-	// and use project-scoped ackKey memory:demo:demo-flag.
+	// and use canonical project-scoped ackKey memory:demo/memory/projects/demo/demo-flag.md.
+	const wantProjAck = "memory:demo/memory/projects/demo/demo-flag.md"
+	if _, ok := hubapi.ParseAckTarget(wantProjAck); !ok {
+		t.Fatalf("hubapi.ParseAckTarget(%q) = false, want true", wantProjAck)
+	}
 	respProj := doWhiteBoxGet(t, origin, "/memory/demo-flag?scope=demo", cookie, "")
 	if respProj.status != http.StatusOK {
 		t.Fatalf("GET /memory/demo-flag?scope=demo status=%d", respProj.status)
@@ -309,11 +313,15 @@ func TestMemoryDetailEditHrefAndAckKey(t *testing.T) {
 	if strings.Contains(respProj.body, `/memory/demo-flag?scope=demo/edit`) {
 		t.Fatalf("project note detail emitted malformed EditHref /memory/demo-flag?scope=demo/edit")
 	}
-	if !strings.Contains(respProj.body, `name="key" value="memory:demo:demo-flag"`) {
-		t.Fatalf("project note detail missing scoped ackKey memory:demo:demo-flag")
+	if !strings.Contains(respProj.body, `name="key" value="`+wantProjAck+`"`) {
+		t.Fatalf("project note detail missing canonical ackKey %q", wantProjAck)
 	}
 
-	// Global note detail must link Edit to /memory/global-flag/edit and use memory:global-flag.
+	// Global note detail must link Edit to /memory/global-flag/edit and use canonical memory:global/memory/global-flag.md.
+	const wantGlobalAck = "memory:global/memory/global-flag.md"
+	if _, ok := hubapi.ParseAckTarget(wantGlobalAck); !ok {
+		t.Fatalf("hubapi.ParseAckTarget(%q) = false, want true", wantGlobalAck)
+	}
 	respGlobal := doWhiteBoxGet(t, origin, "/memory/global-flag", cookie, "")
 	if respGlobal.status != http.StatusOK {
 		t.Fatalf("GET /memory/global-flag status=%d", respGlobal.status)
@@ -321,8 +329,8 @@ func TestMemoryDetailEditHrefAndAckKey(t *testing.T) {
 	if !strings.Contains(respGlobal.body, `href="/memory/global-flag/edit"`) {
 		t.Fatalf("global note detail missing EditHref /memory/global-flag/edit")
 	}
-	if !strings.Contains(respGlobal.body, `name="key" value="memory:global-flag"`) {
-		t.Fatalf("global note detail missing global ackKey memory:global-flag")
+	if !strings.Contains(respGlobal.body, `name="key" value="`+wantGlobalAck+`"`) {
+		t.Fatalf("global note detail missing canonical ackKey %q", wantGlobalAck)
 	}
 }
 

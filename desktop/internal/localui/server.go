@@ -798,13 +798,10 @@ func (s *Server) serveArtifactDetail(w http.ResponseWriter, r *http.Request, raw
 		s.renderNotFound(w, r)
 		return
 	}
-	// Prefix ArtifactBase onto ArtifactOrigin URLs so ArtifactOrigin enforces its
-	// 256-bit capability prefix and Desktop's policy.OnArtifact matches cleanly.
+	// Prefix ArtifactBase onto FrameSrc so ArtifactOrigin enforces its 256-bit
+	// capability prefix for the sandboxed preview iframe. OpenHref and file links
+	// target HubOrigin (/a/...) directly when configured (or stay empty when unpaired).
 	view.FrameSrc = s.prefixArtifactBase(view.FrameSrc)
-	view.OpenHref = s.prefixArtifactBase(view.OpenHref)
-	for i := range view.Files {
-		view.Files[i].Href = s.prefixArtifactBase(view.Files[i].Href)
-	}
 
 	// Relax ONLY frame-src to the exact ArtifactOrigin on the artifact detail page.
 	applyLocalBaseHeaders(w.Header(), s.artifactOrigin)

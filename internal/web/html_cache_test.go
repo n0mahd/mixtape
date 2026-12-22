@@ -51,20 +51,40 @@ func newWhiteBoxTestServer(t *testing.T) (*Server, *hubapi.State, string, string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handler.ServeHTTP(w, r)
 	}))
-	t.Cleanup(ts.Close)
 
 	u, err := url.Parse(ts.URL)
 	if err != nil {
+		ts.Close()
 		t.Fatalf("parse url: %v", err)
 	}
 	origin := "http://localhost:" + u.Port()
 
 	wr, err := hubapi.OpenWriter(origin, stateDir, 30*time.Minute)
 	if err != nil {
+		ts.Close()
 		t.Fatalf("OpenWriter: %v", err)
 	}
 	st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"laptop"}, wr)
-	t.Cleanup(st.Close)
+	t.Cleanup(func() {
+		if st.Writer != nil {
+			st.Writer.GitLock.Lock()
+			if st.Writer.Delegation != nil {
+				st.Writer.Delegation.Close()
+			}
+			st.Writer.GitLock.Unlock()
+			if st.Writer.Sync != nil {
+				deadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadline) {
+					if running, _ := st.Writer.Sync.Activity(); !running {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
+		}
+		st.Close()
+	})
+	t.Cleanup(ts.Close)
 
 	srv := NewServer(st, hubapi.PasskeyOnlyAccess(), WithVersion("0.1.5"))
 	handler = srv.Handler()
