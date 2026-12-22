@@ -486,8 +486,8 @@ func (s *Server) computeLiveStateFP(route string) uint64 {
 		}
 	}
 
-	if route == "/mcp" && s.state.Gateway != nil {
-		if s.state.Gateway.Approvals != nil {
+	if (route == "/mcp" || route == "/agents") && s.state.Gateway != nil {
+		if route == "/mcp" && s.state.Gateway.Approvals != nil {
 			pending := s.state.Gateway.Approvals.ListPending()
 			writeU64(uint64(len(pending)))
 			for _, pa := range pending {
@@ -522,6 +522,19 @@ func (s *Server) computeLiveStateFP(route string) uint64 {
 			}
 			if doms, err := st.Domains(); err == nil {
 				writeU64(uint64(len(doms)))
+			}
+		}
+	}
+
+	if (route == "/agents" || route == "/instructions" || route == "/memory") && s.state.AgentStates != nil {
+		if states, err := s.state.AgentStates.List(); err == nil {
+			writeU64(uint64(len(states)))
+			for _, st := range states {
+				writeStr(string(st.Slug))
+				writeU64(uint64(max(st.LastSyncAt, 0))) // #nosec G115 -- non-negative timestamp
+				writeStr(st.LastError)
+				writeU64(uint64(len(st.Files)))
+				writeU64(uint64(len(st.Conflicts)))
 			}
 		}
 	}

@@ -1116,3 +1116,117 @@ func TestArtifactOriginRedirectAndSecFetchDest(t *testing.T) {
 		t.Error("expected Accept: text/html without Sec-Fetch-Dest to want HTML")
 	}
 }
+
+func TestLocalUIAgentsReadOnlyOfflineAndGroupedScopes(t *testing.T) {
+	home := setupRichLocalHome(t)
+	wsDir := filepath.Join(home, ".local", "share", "mixtape", "sources", "knowledge", "workspaces", "openbot-ops")
+	mustWriteFile(t, filepath.Join(wsDir, "workspace.toml"), []byte(
+		"provider = \"openbot\"\nmode = \"backup\"\ndisplay_name = \"OpenBot · Ops\"\nmachine = \"dev-workstation\"\nendpoint = \"https://openbot.example.test/mcp\"\nsecret_key = \"openbot-ops-key\"\n",
+	), 0o600)
+	mustWriteFile(t, filepath.Join(wsDir, "INSTRUCTIONS.md"), []byte("# Ops Rules\n\nStay calm.\n<script>alert(1)</script>\n"), 0o600)
+	mustWriteFile(t, filepath.Join(wsDir, "SOUL.md"), []byte("# Soul\n\nHelpful and exact.\n"), 0o600)
+	mustWriteFile(t, filepath.Join(wsDir, "memory", "oncall.md"), []byte("# On-call\n\nPage on Sev-1.\n"), 0o600)
+
+	srv, err := New(Config{Home: home, InitialOnline: false})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer closeTestServer(t, srv)
+
+	client := &http.Client{}
+
+	// 1. /agents renders backed-up workspaces read-only with strict CSP and zero cookies.
+	resp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents"), nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents = %d body=%s", resp.StatusCode, resp.Body)
+	}
+	if got := resp.Header.Get("Set-Cookie"); got != "" {
+		t.Fatalf("GET /agents emitted Set-Cookie: %q", got)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'none'") {
+		t.Fatalf("GET /agents weak CSP: %q", csp)
+	}
+	for _, want := range []string{
+		"OpenBot · Ops",
+		"Backup (read-only)",
+		"Local offline view (read-only)",
+		srv.LocalBase() + "/agents/openbot-ops",
+	} {
+		if !strings.Contains(resp.Body, want) {
+			t.Fatalf("GET /agents missing %q", want)
+		}
+	}
+	if strings.Contains(resp.Body, `action="/agents/connect"`) {
+		t.Fatalf("GET /agents in localui must not render write form")
+	}
+
+	// 2. /agents/openbot-ops renders metadata, file list, and sanitized Markdown preview.
+	detail := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-ops"), nil, "")
+	if detail.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/openbot-ops = %d", detail.StatusCode)
+	}
+	for _, want := range []string{"OpenBot · Ops", "Synced backup (read-only)", "Stay calm.", "SOUL.md", "memory/oncall.md"} {
+		if !strings.Contains(strings.ReplaceAll(detail.Body, "<wbr>", ""), want) {
+			t.Fatalf("GET /agents/openbot-ops missing %q", want)
+		}
+	}
+	if strings.Contains(detail.Body, "<script>alert(1)") {
+		t.Fatalf("GET /agents/openbot-ops failed to sanitize Markdown")
+	}
+
+	// 3. ?file=SOUL.md renders SOUL.md; traversal/workspace.toml returns 400.
+	soul := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-ops?file=SOUL.md"), nil, "")
+	if soul.StatusCode != http.StatusOK || !strings.Contains(soul.Body, "Helpful and exact.") {
+		t.Fatalf("GET /agents/openbot-ops?file=SOUL.md = %d", soul.StatusCode)
+	}
+	for _, bad := range []string{"../AGENTS.md", "workspace.toml", ".hidden.md"} {
+		badResp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-ops?file="+url.QueryEscape(bad)), nil, "")
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("GET /agents/openbot-ops?file=%s = %d, want 400", bad, badResp.StatusCode)
+		}
+	}
+
+	// 3b. Symlinked workspace file must be strictly refused and never leak outside file content.
+	outsideSecret := filepath.Join(t.TempDir(), "outside-agent-secret.md")
+	mustWriteFile(t, outsideSecret, []byte("OUTSIDE_AGENT_SYMLINK_SECRET"), 0o600)
+	symFile := filepath.Join(wsDir, "LEAK.md")
+	if symErr := os.Symlink(outsideSecret, symFile); symErr != nil {
+		t.Fatalf("symlink workspace file: %v", symErr)
+	}
+	srv.NotifySynced()
+	symResp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-ops?file=LEAK.md"), nil, "")
+	if symResp.StatusCode == http.StatusOK || strings.Contains(symResp.Body, "OUTSIDE_AGENT_SYMLINK_SECRET") {
+		t.Fatalf("symlinked workspace file in localui leaked: status=%d", symResp.StatusCode)
+	}
+	if rmErr := os.Remove(symFile); rmErr != nil {
+		t.Fatalf("remove symlink: %v", rmErr)
+	}
+	srv.NotifySynced()
+
+	// 4. Grouped scope picker & ?scope=agent:openbot-ops on /instructions and /memory.
+	inst := doReq(t, client, http.MethodGet, srv.LocalURL("/instructions?scope=agent:openbot-ops"), nil, "")
+	if inst.StatusCode != http.StatusOK {
+		t.Fatalf("GET /instructions?scope=agent:openbot-ops = %d", inst.StatusCode)
+	}
+	for _, want := range []string{`<optgroup label="Agents">`, "Synced backup (read-only)", "Stay calm.", srv.LocalBase() + "/agents/openbot-ops"} {
+		if !strings.Contains(inst.Body, want) {
+			t.Fatalf("localui /instructions?scope=agent:openbot-ops missing %q", want)
+		}
+	}
+
+	mem := doReq(t, client, http.MethodGet, srv.LocalURL("/memory?scope=agent:openbot-ops"), nil, "")
+	if mem.StatusCode != http.StatusOK {
+		t.Fatalf("GET /memory?scope=agent:openbot-ops = %d", mem.StatusCode)
+	}
+	for _, want := range []string{`<optgroup label="Agents">`, "Synced backup (read-only)", "Page on Sev-1.", srv.LocalBase() + "/agents/openbot-ops"} {
+		if !strings.Contains(mem.Body, want) {
+			t.Fatalf("localui /memory?scope=agent:openbot-ops missing %q", want)
+		}
+	}
+
+	// 5. localui strictly refuses POST methods (405) on agent routes.
+	postResp := doReq(t, client, http.MethodPost, srv.LocalURL("/agents/connect"), nil, "")
+	if postResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /agents/connect in localui = %d, want 405", postResp.StatusCode)
+	}
+}

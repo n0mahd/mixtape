@@ -41,6 +41,11 @@ const (
 	// Safe: compile-time constant SVG literal.
 	IconAllAgents template.HTML = iconAllAgents
 
+	// IconPersistentAgent is the distinct hexagonal-core mark for persistent agent
+	// workspaces (distinct from Subagents' opt-in robot-head icon).
+	// Safe: compile-time constant SVG literal.
+	IconPersistentAgent template.HTML = `<svg class="agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 2.5 20 7v10l-8 4.5L4 17V7l8-4.5Z"/><path d="M12 8.2 13.4 10.6 15.8 12l-2.4 1.4L12 15.8l-1.4-2.4L8.2 12l2.4-1.4L12 8.2Z"/><circle cx="19.5" cy="5" r="1.5" fill="currentColor" stroke="none"/></svg>`
+
 	// MCP status and server-kind SVG constants (compile-time literals from mcp.rs).
 	IconStOK       template.HTML = `<svg class="st-icon" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="6"/><path d="M3.3 6.2 5.1 8l3.6-4" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`
 	IconStSkipped  template.HTML = `<svg class="st-icon" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="6"/><path d="M3.5 6h5" fill="none" stroke-width="1.6" stroke-linecap="round"/></svg>`
@@ -251,6 +256,8 @@ func SectionIcon(label string) template.HTML {
 		return `<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10 4 4 0 0 1-5-5 4 4 0 0 1-5-5"/><path d="M8.5 8.5v.01"/><path d="M16 15.5v.01"/><path d="M12 12v.01"/><path d="M11 17v.01"/><path d="M7 14v.01"/></svg>`
 	case "Artifacts":
 		return `<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg>`
+	case "Agents":
+		return `<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.5 20 7v10l-8 4.5L4 17V7l8-4.5Z"/><path d="M12 8.2 13.4 10.6 15.8 12l-2.4 1.4L12 15.8l-1.4-2.4L8.2 12l2.4-1.4L12 8.2Z"/><circle cx="19.5" cy="5" r="1.5" fill="currentColor" stroke="none"/></svg>`
 	case "Machines":
 		return `<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>`
 	default:

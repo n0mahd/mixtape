@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/n0mahd/mixtape/desktop/internal/policy"
+	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
@@ -469,6 +470,11 @@ func (s *Server) buildLocalHandler() http.Handler {
 	mux.HandleFunc("GET /subagents/{name}", s.handleSubagentDetail)
 	mux.HandleFunc("HEAD /subagents/{name}", s.handleSubagentDetail)
 
+	mux.HandleFunc("GET /agents", s.handleAgents)
+	mux.HandleFunc("HEAD /agents", s.handleAgents)
+	mux.HandleFunc("GET /agents/{slug}", s.handleAgentDetail)
+	mux.HandleFunc("HEAD /agents/{slug}", s.handleAgentDetail)
+
 	mux.HandleFunc("GET /artifacts", s.handleArtifacts)
 	mux.HandleFunc("HEAD /artifacts", s.handleArtifacts)
 	mux.HandleFunc("GET /artifacts/{slug}", s.handleArtifactDetail)
@@ -723,6 +729,35 @@ func (s *Server) handleSubagentDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.renderHTML(w, r, http.StatusOK, "subagent.html", view)
+}
+
+func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
+	snap := s.cache.Get()
+	in := s.buildLocalInput(snap, false)
+	s.renderHTML(w, r, http.StatusOK, "agents.html", webviews.BuildAgentsView(in))
+}
+
+func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
+	slug, err := kernel.NewSlug(r.PathValue("slug"))
+	if err != nil {
+		s.renderNotFound(w, r)
+		return
+	}
+	fileParam := strings.TrimSpace(r.URL.Query().Get("file"))
+	if fileParam != "" {
+		if pathErr := coreagents.ValidateIndexedMarkdownPath(fileParam); pathErr != nil {
+			writePlain(w, r, http.StatusBadRequest, "Invalid workspace file path.\n")
+			return
+		}
+	}
+	snap := s.cache.Get()
+	in := s.buildLocalInput(snap, false)
+	view, found := webviews.BuildAgentDetailView(in, slug, fileParam)
+	if !found {
+		s.renderNotFound(w, r)
+		return
+	}
+	s.renderHTML(w, r, http.StatusOK, "agent_detail.html", view)
 }
 
 func (s *Server) handleArtifacts(w http.ResponseWriter, r *http.Request) {

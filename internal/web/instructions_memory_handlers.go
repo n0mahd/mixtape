@@ -387,6 +387,49 @@ func (s *Server) handleInstructionsPageInner(w http.ResponseWriter, r *http.Requ
 	page := s.buildPageForRequest(r, "/instructions", "Instructions", snap, scope, true)
 	activeScope := page.Scope
 
+	if agentSlug, ok := webviews.ParseAgentScope(activeScope); ok {
+		if ws, found := webviews.FindWorkspaceBySlug(snap.Catalog.Workspaces, agentSlug); found {
+			agentFiles := webviews.WorkspaceInstructionFiles(ws)
+			previews := make([]webviews.AgentFilePreview, 0, len(agentFiles))
+			for _, f := range agentFiles {
+				diskRaw, rErr := webviews.ReadAgentWorkspaceMarkdown(s.state.Sources.Knowledge, agentSlug, f.RelPath)
+				if rErr != nil {
+					continue
+				}
+				href := webviews.AgentFileHref(string(agentSlug), f.RelPath)
+				previews = append(previews, webviews.AgentFilePreview{
+					RelPath:   f.RelPath,
+					Name:      f.Name,
+					KindLabel: webviews.AgentFileKindLabel(f),
+					SizeLabel: humanDecimalBytes(uint64(len(diskRaw))), // #nosec G115 -- non-negative string length
+					BodyHTML:  webviews.RenderMarkdown(diskRaw, nil),
+					Risk:      webviews.RiskOf(f.Flags),
+					Href:      href,
+					Path:      s.shortenHome(f.Path),
+				})
+			}
+			stPtr := s.loadAgentState(agentSlug)
+			badge, _, _ := webviews.AgentSyncBadgeOf(stPtr, len(webviews.WorkspaceAllFiles(ws)), formatRelTime)
+			page.Totals = webviews.Plural(len(previews), "file", "files")
+			s.renderPageForRequest(w, r, "instructions.html", page, webviews.InstructionsPage{
+				Page: page,
+				V: webviews.InstructionsList{
+					AgentScope: &webviews.AgentScopeView{
+						Slug:        string(agentSlug),
+						DisplayName: ws.Config.EffectiveDisplayName(),
+						Provider:    ws.Config.Provider.DisplayName(),
+						ModeLabel:   "Synced backup (read-only)",
+						Sync:        badge,
+						DetailHref:  "/agents/" + string(agentSlug),
+						Icon:        webviews.IconPersistentAgent,
+						Files:       previews,
+					},
+				},
+			})
+			return
+		}
+	}
+
 	var globalRows []webviews.InstructionRow
 	projMap := make(map[string][]webviews.InstructionRow)
 	shownCount := 0
@@ -786,6 +829,10 @@ func (s *Server) handleEditInstructionPage(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	scopeStr := r.PathValue("scope")
+	if strings.HasPrefix(scopeStr, "agent:") {
+		s.refuseAgentScopeWrite(w, r)
+		return
+	}
 	file := r.PathValue("file")
 	root, rel, repoKind, ok := s.resolveInstructionPath(scopeStr, file)
 	if !ok {
@@ -827,6 +874,10 @@ func (s *Server) handleSaveInstructionPage(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	scopeStr := r.PathValue("scope")
+	if strings.HasPrefix(scopeStr, "agent:") || strings.HasPrefix(strings.TrimSpace(form.Get("scope")), "agent:") {
+		s.refuseAgentScopeWrite(w, r)
+		return
+	}
 	file := r.PathValue("file")
 	root, rel, repoKind, valid := s.resolveInstructionPath(scopeStr, file)
 	if !valid {
@@ -924,6 +975,10 @@ func (s *Server) handleInstructionAgents(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	scopeStr := r.PathValue("scope")
+	if strings.HasPrefix(scopeStr, "agent:") || strings.HasPrefix(strings.TrimSpace(form.Get("scope")), "agent:") {
+		s.refuseAgentScopeWrite(w, r)
+		return
+	}
 	file := r.PathValue("file")
 	agentID := strings.TrimSpace(form.Get("agent"))
 	mode := strings.TrimSpace(form.Get("mode"))
@@ -1019,6 +1074,10 @@ func (s *Server) handleInstructionConfirm(w http.ResponseWriter, r *http.Request
 		return
 	}
 	scopeStr := r.PathValue("scope")
+	if strings.HasPrefix(scopeStr, "agent:") {
+		s.refuseAgentScopeWrite(w, r)
+		return
+	}
 	file := r.PathValue("file")
 	action := r.PathValue("action")
 	if file == "" || strings.Contains(file, "/") || strings.Contains(file, "\\") || strings.Contains(file, "..") {
@@ -1221,6 +1280,10 @@ func (s *Server) handleInstructionAction(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	scopeStr := r.PathValue("scope")
+	if strings.HasPrefix(scopeStr, "agent:") || strings.HasPrefix(strings.TrimSpace(form.Get("scope")), "agent:") {
+		s.refuseAgentScopeWrite(w, r)
+		return
+	}
 	file := r.PathValue("file")
 	action := r.PathValue("action")
 	if file == "" || strings.Contains(file, "/") || strings.Contains(file, "\\") || strings.Contains(file, "..") {
@@ -1493,6 +1556,10 @@ func (s *Server) handleClaudeAgentsMD(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if strings.HasPrefix(strings.TrimSpace(form.Get("scope")), "agent:") || strings.HasPrefix(strings.TrimSpace(r.URL.Query().Get("scope")), "agent:") {
+		s.refuseAgentScopeWrite(w, r)
+		return
+	}
 	raw := strings.TrimSpace(form.Get("value"))
 	if raw == "" {
 		raw = strings.TrimSpace(form.Get("mode"))
@@ -1760,6 +1827,60 @@ func (s *Server) handleMemoryPageInner(w http.ResponseWriter, r *http.Request) {
 		page.Flash = "Saved"
 	}
 	activeScope := page.Scope
+
+	if agentSlug, ok := webviews.ParseAgentScope(activeScope); ok {
+		if ws, found := webviews.FindWorkspaceBySlug(snap.Catalog.Workspaces, agentSlug); found {
+			memFiles := webviews.WorkspaceMemoryFiles(ws)
+			ql := strings.ToLower(q)
+			notes := make([]webviews.AgentScopeMemoryNote, 0, len(memFiles))
+			for _, f := range memFiles {
+				diskRaw, rErr := webviews.ReadAgentWorkspaceMarkdown(s.state.Sources.Knowledge, agentSlug, f.RelPath)
+				if rErr != nil {
+					continue
+				}
+				if ql != "" && !strings.Contains(strings.ToLower(f.RelPath+" "+f.Name+" "+diskRaw), ql) {
+					continue
+				}
+				catLabel := "Core memory"
+				if f.Kind == "channel" {
+					catLabel = "Channel memory"
+				}
+				href := webviews.AgentFileHref(string(agentSlug), f.RelPath)
+				notes = append(notes, webviews.AgentScopeMemoryNote{
+					RelPath:   f.RelPath,
+					Name:      f.Name,
+					Category:  catLabel,
+					SizeLabel: humanDecimalBytes(uint64(len(diskRaw))), // #nosec G115 -- non-negative string length
+					Href:      href,
+					BodyHTML:  webviews.RenderMarkdown(diskRaw, nil),
+					Risk:      webviews.RiskOf(f.Flags),
+				})
+			}
+			stPtr := s.loadAgentState(agentSlug)
+			badge, _, _ := webviews.AgentSyncBadgeOf(stPtr, len(webviews.WorkspaceAllFiles(ws)), formatRelTime)
+			page.Totals = webviews.Plural(len(memFiles), "note", "notes")
+			s.renderPageForRequest(w, r, "memory.html", page, webviews.MemoryPage{
+				Page: page,
+				V: webviews.MemoryList{
+					Q:     q,
+					Total: len(memFiles),
+					AgentScope: &webviews.AgentScopeMemoryView{
+						Slug:        string(agentSlug),
+						DisplayName: ws.Config.EffectiveDisplayName(),
+						Provider:    ws.Config.Provider.DisplayName(),
+						ModeLabel:   "Synced backup (read-only)",
+						Sync:        badge,
+						DetailHref:  "/agents/" + string(agentSlug),
+						Icon:        webviews.IconPersistentAgent,
+						Total:       len(memFiles),
+						Notes:       notes,
+					},
+					IsFiltered: q != "",
+				},
+			})
+			return
+		}
+	}
 
 	isProject := activeScope != "global"
 	projectSlug := ""
@@ -2347,6 +2468,10 @@ func (s *Server) handleEditMemoryPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
+	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(strings.TrimSpace(r.URL.Query().Get("scope")), "agent:") {
+		s.refuseAgentScopeWrite(w, r)
+		return
+	}
 	rel, full, ok := s.resolveMemoryRelPath(name)
 	if !ok {
 		s.handleNotFound(w, r)
@@ -2382,6 +2507,10 @@ func (s *Server) handleSaveMemoryPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
+	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(strings.TrimSpace(form.Get("scope")), "agent:") || strings.HasPrefix(strings.TrimSpace(r.URL.Query().Get("scope")), "agent:") {
+		s.refuseAgentScopeWrite(w, r)
+		return
+	}
 	rel, full, okRel := s.resolveMemoryRelPath(name)
 	if !okRel {
 		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Memory note not found.")
@@ -2441,6 +2570,10 @@ func (s *Server) handleMemoryDuplicate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
+	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(strings.TrimSpace(form.Get("scope")), "agent:") || strings.HasPrefix(strings.TrimSpace(r.URL.Query().Get("scope")), "agent:") {
+		s.refuseAgentScopeWrite(w, r)
+		return
+	}
 	rel, src, okRel := s.resolveMemoryRelPath(name)
 	if !okRel {
 		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Memory note not found.")
@@ -2501,6 +2634,10 @@ func (s *Server) handleMemoryDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
+	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(strings.TrimSpace(form.Get("scope")), "agent:") || strings.HasPrefix(strings.TrimSpace(r.URL.Query().Get("scope")), "agent:") {
+		s.refuseAgentScopeWrite(w, r)
+		return
+	}
 	rel, full, okRel := s.resolveMemoryRelPath(name)
 	if !okRel {
 		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Memory note not found.")
@@ -2589,6 +2726,17 @@ func (s *Server) handleMemoryBulk(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if strings.HasPrefix(strings.TrimSpace(form.Get("scope")), "agent:") || strings.HasPrefix(strings.TrimSpace(r.URL.Query().Get("scope")), "agent:") {
+		s.refuseAgentScopeWrite(w, r)
+		return
+	}
+	for _, rawF := range form["f"] {
+		cleaned := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rawF)))
+		if strings.HasPrefix(cleaned, "workspaces/") || cleaned == "workspaces" {
+			s.refuseAgentScopeWrite(w, r)
+			return
+		}
+	}
 	back := form.Get("back")
 	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
 		back = "/memory"
@@ -2668,11 +2816,23 @@ func (s *Server) handleMemoryBulk(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSaveDreamMemory(w http.ResponseWriter, r *http.Request) {
-	s.saveDreamForm(w, r, "/memory")
+	form, sessKey, ok := s.requireOwnerForm(w, r)
+	if !ok {
+		return
+	}
+	if strings.HasPrefix(strings.TrimSpace(form.Get("scope")), "agent:") || strings.HasPrefix(strings.TrimSpace(r.URL.Query().Get("scope")), "agent:") {
+		s.refuseAgentScopeWrite(w, r)
+		return
+	}
+	s.saveDreamFormValues(w, r, form, sessKey, "/memory")
 }
 
 func (s *Server) handleSaveDreamSettings(w http.ResponseWriter, r *http.Request) {
-	s.saveDreamForm(w, r, "/settings#dream")
+	form, sessKey, ok := s.requireOwnerForm(w, r)
+	if !ok {
+		return
+	}
+	s.saveDreamFormValues(w, r, form, sessKey, "/settings#dream")
 }
 
 func parseDreamScopeMode(raw string, fallback dream.ScopeMode) dream.ScopeMode {
@@ -2688,11 +2848,7 @@ func parseDreamScopeMode(raw string, fallback dream.ScopeMode) dream.ScopeMode {
 	}
 }
 
-func (s *Server) saveDreamForm(w http.ResponseWriter, r *http.Request, defaultNext string) {
-	form, sessKey, ok := s.requireOwnerForm(w, r)
-	if !ok {
-		return
-	}
+func (s *Server) saveDreamFormValues(w http.ResponseWriter, r *http.Request, form url.Values, sessKey, defaultNext string) {
 	prev := hubapi.ReadDreamConfig(s.state.Sources.Knowledge)
 	next := prev
 	next.Enabled = form.Get("enabled") == "1" || form.Get("enabled") == "on" || form.Get("enabled") == "true"

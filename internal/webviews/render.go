@@ -45,9 +45,11 @@ var partialTemplates = []string{
 	"updates_button.html",
 }
 
-// pageTemplates are the 52 full-page templates extending base.html via base.Clone().
+// pageTemplates are the 54 full-page templates extending base.html via base.Clone().
 var pageTemplates = []string{
 	"add_github.html",
+	"agent_detail.html",
+	"agents.html",
 	"app_confirm.html",
 	"app_signin.html",
 	"artifact.html",
@@ -108,7 +110,7 @@ type cachedPage struct {
 	tmpl *template.Template
 }
 
-// Engine renders all 74 embedded html/template views with minimal retained heap.
+// Engine renders all 76 embedded html/template views with minimal retained heap.
 // base.html and the 21 partials are parsed once for RenderPartial; full-page
 // templates are compiled on demand with only their transitively referenced
 // partials and retained in a small bounded LRU cache.
@@ -143,7 +145,7 @@ func DefaultEngine() *Engine {
 }
 
 // NewEngine parses base.html and all 21 partials once with missingkey=error
-// enabled and indexes the 52 page templates for lazy minimal-partial compilation.
+// enabled and indexes the 54 page templates for lazy minimal-partial compilation.
 func NewEngine() (*Engine, error) {
 	base := template.New("base.html").Funcs(templateFuncs()).Option("missingkey=error")
 
@@ -210,7 +212,7 @@ func NewEngine() (*Engine, error) {
 	}, nil
 }
 
-// ValidateAllTemplates compiles all 52 page templates (plus verifies base.html
+// ValidateAllTemplates compiles all 54 page templates (plus verifies base.html
 // and all 21 partials) with missingkey=error enabled, discarding temporary ASTs
 // so they do not remain pinned in the page cache.
 func (e *Engine) ValidateAllTemplates() error {
@@ -222,7 +224,7 @@ func (e *Engine) ValidateAllTemplates() error {
 	return nil
 }
 
-// TemplateNames returns the sorted list of all 74 registered template filenames.
+// TemplateNames returns the sorted list of all 76 registered template filenames.
 func (e *Engine) TemplateNames() []string {
 	out := make([]string, len(e.allNames))
 	copy(out, e.allNames)
@@ -407,7 +409,7 @@ func (e *Engine) RenderPartial(w io.Writer, name string, data any) error {
 	return e.base.ExecuteTemplate(w, name, data)
 }
 
-// Render executes any of the 74 templates (page, partial, or base.html) into w.
+// Render executes any of the 76 templates (page, partial, or base.html) into w.
 func (e *Engine) Render(w io.Writer, name string, data any) error {
 	if _, ok := e.pages[name]; ok {
 		return e.RenderPage(w, name, data)
@@ -415,7 +417,7 @@ func (e *Engine) Render(w io.Writer, name string, data any) error {
 	return e.RenderPartial(w, name, data)
 }
 
-// RenderString renders any of the 74 templates into a string.
+// RenderString renders any of the 76 templates into a string.
 func (e *Engine) RenderString(name string, data any) (string, error) {
 	var buf bytes.Buffer
 	if err := e.Render(&buf, name, data); err != nil {

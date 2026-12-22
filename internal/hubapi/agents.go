@@ -63,6 +63,13 @@ type AgentConnectRequest struct {
 	Skills           []string `json:"skills,omitempty"`
 }
 
+// LockAgentWorkspace acquires a per-workspace mutex on State so sync, connect,
+// and remove operations on the same slug serialize cleanly without racing
+// between git commits and <stateDir>/agents/<slug>.json state updates.
+func (s *State) LockAgentWorkspace(slug kernel.Slug) func() {
+	return s.lockAgentWorkspace(slug)
+}
+
 // lockAgentWorkspace acquires a per-workspace mutex on State so sync, create,
 // and delete operations on the same slug serialize cleanly without racing
 // between git commits and <stateDir>/agents/<slug>.json state updates.

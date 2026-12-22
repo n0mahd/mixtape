@@ -1,0 +1,229 @@
+{{define "content"}}
+<div class="sections agent-page">
+  <div class="agent-top-bar">
+    <div class="agent-top-meta">
+      <details class="info">
+        <summary aria-label="About persistent Agents vs Subagents">i</summary>
+        <p><strong>Persistent Agents</strong> run continuously with their own workspace (instructions, memory, channels, skills) backed up to Mixtape. <strong>Subagents</strong> are opt-in helper definitions inside coding harnesses like Claude Code or Codex.</p>
+      </details>
+      <span class="muted">Persistent agent workspaces backed up to <code class="mono">workspaces/</code></span>
+    </div>
+    <div class="agent-top-actions">
+      {{if .Page.LocalMode}}
+        {{if .Page.HubOrigin}}<a class="button-plain button-small" href="{{hubURL .Page.HubOrigin "/agents?live=1"}}">Manage on Hub</a>{{end}}
+      {{else if .Page.SignedIn}}
+        {{if .V.OpenConnect}}
+        <a class="button-plain button-small" href="{{route .Page.Base .V.CancelHref}}">Close form</a>
+        {{else if gt .V.TotalCount 0}}
+        <a class="button-ink button-small" href="{{route .Page.Base .V.ConnectHref}}" data-agent-connect-cta>Connect agent</a>
+        {{end}}
+      {{else if .Page.CanSignIn}}
+        <a class="button-ink button-small" href="/signin?next=%2Fagents%3Fconnect%3D1">Sign in to connect</a>
+      {{end}}
+    </div>
+  </div>
+
+  {{if .Page.LocalMode}}
+  <div class="marginalia agent-offline-banner" role="status">
+    <div class="agent-banner-main">
+      <strong>Local offline view (read-only)</strong>
+      <span class="agent-banner-sub">Showing backed-up agent workspaces from your local Mixtape mirror.{{if .Page.HubOrigin}} Open on Hub to connect or disconnect agents.{{end}}</span>
+    </div>
+    {{if .Page.HubOrigin}}<a class="button-ink button-small" href="{{hubURL .Page.HubOrigin "/agents?live=1"}}">Open on Hub</a>{{end}}
+  </div>
+  {{end}}
+
+  {{if and .V.OpenConnect .Page.SignedIn (not .Page.LocalMode)}}
+  <section class="section agent-connect-sheet" id="connect-agent" aria-labelledby="connect-agent-title">
+    <div class="section-head">
+      <span class="agent-head-icon" aria-hidden="true">{{.V.Icon}}</span>
+      <h2 id="connect-agent-title">Connect persistent agent</h2>
+      <span class="badge badge-muted">Backup only (read-only)</span>
+    </div>
+    <form class="agent-connect-form" method="post" action="/agents/connect">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="mode" value="backup">
+
+      {{if .V.Connect.Error}}
+      <div class="marginalia warn-note agent-form-error" role="alert">{{.V.Connect.Error}}</div>
+      {{end}}
+
+      <fieldset class="agent-fieldset">
+        <legend class="agent-legend">Provider</legend>
+        <div class="agent-provider-grid">
+          {{range .V.Connect.Providers}}
+          <label class="agent-provider-opt">
+            <input type="radio" name="provider" value="{{.ID}}"{{if .Checked}} checked{{end}}>
+            <span class="agent-provider-card">
+              <span class="agent-provider-head">
+                <span class="agent-provider-name">{{.Name}}</span>
+                <span class="badge{{if .Ready}} agent-badge-ok{{else}} badge-muted{{end}}">{{if .Ready}}Ready{{else}}Backup{{end}}</span>
+              </span>
+              <span class="agent-provider-desc">{{.Desc}}</span>
+            </span>
+          </label>
+          {{end}}
+        </div>
+      </fieldset>
+
+      <div class="agent-field-grid">
+        <label class="agent-field">
+          <span class="agent-field-label">Display name</span>
+          <input class="agent-input" type="text" name="display_name" value="{{.V.Connect.DisplayName}}" maxlength="128" placeholder="OpenBot · Ops" autocomplete="off">
+          <span class="agent-field-hint">Human-friendly name shown in Mixtape.</span>
+        </label>
+        <label class="agent-field">
+          <span class="agent-field-label">Workspace slug <span class="muted">(required)</span></span>
+          <input class="agent-input mono" type="text" name="slug" value="{{.V.Connect.Slug}}" maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*" required placeholder="openbot-ops" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <span class="agent-field-hint">Lowercase letters, numbers, and hyphens. Stored at <code class="mono">workspaces/&lt;slug&gt;/</code>.</span>
+        </label>
+      </div>
+
+      <div class="agent-field-grid">
+        <label class="agent-field">
+          <span class="agent-field-label">Endpoint URL <span class="muted">(optional)</span></span>
+          <input class="agent-input mono" type="url" name="endpoint" value="{{.V.Connect.Endpoint}}" maxlength="512" placeholder="https://agent.example.internal/mcp" autocomplete="off" spellcheck="false">
+          <span class="agent-field-hint">HTTPS, loopback HTTP (<code class="mono">http://127.0.0.1:…</code>), or Tailscale HTTP when enabled below.</span>
+        </label>
+        <label class="agent-field">
+          <span class="agent-field-label">Paired machine <span class="muted">(optional)</span></span>
+          <input class="agent-input" type="text" name="machine" value="{{.V.Connect.Machine}}" maxlength="64" placeholder="workstation" list="agent-machines-list" autocomplete="off">
+          {{if .V.Connect.Machines}}<datalist id="agent-machines-list">{{range .V.Connect.Machines}}<option value="{{.}}"></option>{{end}}</datalist>{{end}}
+          <span class="agent-field-hint">Machine running the local agent collector, if any.</span>
+        </label>
+      </div>
+
+      <label class="agent-checkbox-row">
+        <input type="checkbox" name="allow_tailnet" value="1"{{if .V.Connect.AllowTailnet}} checked{{end}}>
+        <span class="agent-checkbox-copy">
+          <span class="agent-checkbox-title">Allow Tailscale HTTP endpoint</span>
+          <span class="agent-field-hint">Permits cleartext <code class="mono">http://</code> strictly on Tailscale CGNAT (<code class="mono">100.64.0.0/10</code>) or Tailscale ULA addresses. Public HTTP and cloud metadata IPs are always blocked.</span>
+        </span>
+      </label>
+
+      <div class="agent-field-grid">
+        <label class="agent-field">
+          <span class="agent-field-label">Keystore secret name <span class="muted">(optional)</span></span>
+          <input class="agent-input mono" type="text" name="secret_key" value="{{.V.Connect.SecretKey}}" maxlength="64" pattern="[a-z0-9][a-z0-9._\-]*" placeholder="openbot-ops-key" list="agent-keys-list" autocomplete="off" spellcheck="false">
+          {{if .V.Connect.KeystoreKeys}}<datalist id="agent-keys-list">{{range .V.Connect.KeystoreKeys}}<option value="{{.}}"></option>{{end}}</datalist>{{end}}
+          <span class="agent-field-hint">Name of an encrypted Hub keystore entry — never paste a raw API key here. Secrets are never written to git or TOML.</span>
+        </label>
+        <label class="agent-field">
+          <span class="agent-field-label">Sync mode</span>
+          <div class="agent-readonly-pill">
+            <span class="badge badge-muted">Backup only (read-only)</span>
+            <span class="agent-field-hint">Snapshots remote files into git without modifying the live agent.</span>
+          </div>
+        </label>
+      </div>
+
+      <details class="cli-disclosure agent-cli-disclosure">
+        <summary>Advanced / CLI</summary>
+        <div class="agent-cli-box">
+          <pre class="mono agent-cli-pre">{{.V.Connect.CLISnippet}}</pre>
+          <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.Connect.CLISnippet}}" hidden>Copy</button>
+        </div>
+      </details>
+
+      <div class="agent-form-foot">
+        <a class="button-plain" href="{{route .Page.Base .V.CancelHref}}">Cancel</a>
+        <button class="button-ink" type="submit">Connect agent</button>
+      </div>
+    </form>
+  </section>
+  {{end}}
+
+  {{if eq .V.TotalCount 0}}
+  <section class="section agent-empty-section" id="agents-empty">
+    <div class="section-head">
+      <h2>Connected workspaces</h2>
+      <span class="count">0</span>
+      <span class="badge badge-muted">Backup (read-only)</span>
+    </div>
+    <div class="agent-empty-panel">
+      <div class="agent-empty-hero">
+        <div class="agent-empty-emblem" aria-hidden="true">{{.V.Icon}}</div>
+        <div class="agent-empty-copy-wrap">
+          <h3 class="agent-empty-title">No persistent agents connected yet</h3>
+          <p class="agent-empty-copy">Connect an always-on agent like OpenBot to back up its instructions, memory notes, channels, and manifests into your Mixtape knowledge repo as a read-only git history.</p>
+        </div>
+      </div>
+      <div class="agent-empty-actions">
+        {{if .Page.LocalMode}}
+          {{if .Page.HubOrigin}}<a class="button-ink" href="{{hubURL .Page.HubOrigin "/agents?connect=1"}}">Connect agent on Hub</a>{{end}}
+        {{else if .Page.SignedIn}}
+          {{if not .V.OpenConnect}}<a class="button-ink" href="{{route .Page.Base .V.ConnectHref}}" data-agent-connect-cta>Connect agent</a>{{end}}
+        {{else if .Page.CanSignIn}}
+          <a class="button-ink" href="/signin?next=%2Fagents%3Fconnect%3D1">Sign in to connect</a>
+        {{end}}
+        <details class="cli-disclosure agent-cli-disclosure">
+          <summary>Advanced / CLI</summary>
+          <div class="agent-cli-box">
+            <pre class="mono agent-cli-pre">{{.V.CLISnippet}}</pre>
+            <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.CLISnippet}}" hidden>Copy</button>
+          </div>
+        </details>
+      </div>
+    </div>
+  </section>
+  {{else}}
+  <div class="agent-tiles" aria-label="Agent workspace summary">
+    <div class="agent-tile">
+      <span class="agent-tile-count">{{.V.TotalCount}}</span>
+      <span class="agent-tile-label">Connected agents</span>
+      <span class="agent-tile-detail">Backed up to <code class="mono">workspaces/</code></span>
+    </div>
+    <div class="agent-tile">
+      <span class="agent-tile-count">{{.V.SyncedCount}}</span>
+      <span class="agent-tile-label">Synced backups</span>
+      <span class="agent-tile-detail">Git-versioned read-only snapshots</span>
+    </div>
+    <div class="agent-tile">
+      <span class="agent-tile-count{{if gt .V.AttentionCount 0}} warn{{end}}">{{.V.AttentionCount}}</span>
+      <span class="agent-tile-label">Needs attention</span>
+      <span class="agent-tile-detail">{{if gt .V.AttentionCount 0}}Error or conflict waiting{{else}}All backups healthy{{end}}</span>
+    </div>
+  </div>
+
+  <section class="section" id="agents-list">
+    <div class="section-head">
+      <h2>Connected workspaces</h2>
+      <span class="count">{{.V.TotalCount}}</span>
+    </div>
+    <ul class="rows">
+      {{range .V.Rows}}
+      <li>
+        <a class="row agent-row" href="{{route $.Page.Base .Href}}">
+          <span class="agent-row-icon" aria-hidden="true">{{.Icon}}</span>
+          <span class="row-main">
+            <span class="row-title-line">
+              <span class="row-name">{{.DisplayName}}</span>
+              <span class="badge badge-muted">{{.Provider}}</span>
+              <span class="badge badge-muted">{{.ModeLabel}}</span>
+              <span class="badge agent-sync-badge agent-sync-{{.Sync.State}}"><span class="led {{.Sync.LED}}" aria-hidden="true"></span>{{.Sync.Label}}</span>
+            </span>
+            <span class="row-desc">
+              <span class="mono">{{.Route}}</span> · {{.FileCount}} {{if eq .FileCount 1}}file{{else}}files{{end}} · Last sync: {{.LastSyncText}}
+            </span>
+            {{if .ErrorText}}
+            <span class="agent-row-error warn">{{.ErrorText}}</span>
+            {{end}}
+          </span>
+          <span class="link-cap agent-inspect-cap">Inspect</span>
+          <span class="chev right" aria-hidden="true"></span>
+        </a>
+      </li>
+      {{end}}
+    </ul>
+  </section>
+
+  <details class="cli-disclosure agent-cli-disclosure">
+    <summary>Advanced / CLI</summary>
+    <div class="agent-cli-box">
+      <pre class="mono agent-cli-pre">{{.V.CLISnippet}}</pre>
+      <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.CLISnippet}}" hidden>Copy</button>
+    </div>
+  </details>
+  {{end}}
+</div>
+{{end}}

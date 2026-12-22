@@ -5,6 +5,41 @@
 </div>
 {{end}}
 <div class="sections" id="instructions-sections">
+  {{with .V.AgentScope}}
+  <div class="marginalia agent-scope-banner" role="status">
+    <span class="agent-head-icon" aria-hidden="true">{{.Icon}}</span>
+    <div class="agent-banner-main">
+      <strong>{{.DisplayName}}</strong>
+      <span class="badge badge-muted">{{.Provider}}</span>
+      <span class="badge badge-muted">{{.ModeLabel}}</span>
+      <span class="badge agent-sync-badge agent-sync-{{.Sync.State}}"><span class="led {{.Sync.LED}}" aria-hidden="true"></span>{{.Sync.Label}}</span>
+      <div class="agent-banner-sub">Viewing backed-up agent instructions read-only.</div>
+    </div>
+    <a class="button-plain button-small" href="{{route $.Page.Base .DetailHref}}">Open workspace →</a>
+  </div>
+  {{if not .Files}}
+  <section class="section">
+    <div class="section-head"><h2>Backed-up instructions</h2><span class="count">0</span></div>
+    <p class="empty">No instruction or identity files backed up for {{.DisplayName}} yet.</p>
+  </section>
+  {{else}}
+  {{range .Files}}
+  <section class="section agent-preview-section">
+    <div class="section-head">
+      <h2 class="mono agent-preview-title">{{.RelPath}}</h2>
+      <span class="badge badge-muted">{{.KindLabel}}</span>
+      <span class="count">{{.SizeLabel}}</span>
+      <span class="badge badge-muted agent-ro-badge">Synced backup (read-only)</span>
+      <a class="link-cap agent-head-link" href="{{route $.Page.Base .Href}}">Open in Agents →</a>
+    </div>
+    {{if not .Risk.IsEmpty}}
+    <div class="agent-risk-wrap">{{template "risk.html" (riskPartial $.Page .Risk)}}</div>
+    {{end}}
+    <article class="prose agent-prose">{{.BodyHTML}}</article>
+  </section>
+  {{end}}
+  {{end}}
+  {{else}}
   {{if .V.Proposals.Rows}}
   <section class="section" id="instruction-proposals" data-fold="instruction-proposals">
     <div class="section-head is-collapsible">
@@ -230,6 +265,7 @@
     </form>
     {{if .Note}}<p class="marginalia">{{.Note}}</p>{{end}}
   </section>
+  {{end}}
   {{end}}
 </div>
 {{end}}

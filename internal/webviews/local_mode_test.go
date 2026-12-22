@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
@@ -1405,5 +1406,105 @@ func TestBuildSkillFileViewGuardsEmptyPathAndSymlinks(t *testing.T) {
 	}
 	if strings.Contains(vSym.Text, "top-secret") || vSym.Notice == "" {
 		t.Errorf("symlink file must be refused, got notice=%q text=%q", vSym.Notice, vSym.Text)
+	}
+}
+
+func TestAgentHelpersSanitizeAndGroupedScopes(t *testing.T) {
+	fakeTok := "ghp_" + strings.Repeat("Q1w2E3r4T", 4)
+	gotErr := SanitizeAgentError("sync failed on /home/alice/.openbot/openbot.db\nwith bearer " + fakeTok)
+	if strings.Contains(gotErr, fakeTok) || strings.Contains(gotErr, "/home/alice") || strings.ContainsRune(gotErr, '\n') {
+		t.Fatalf("SanitizeAgentError leaked sensitive data: %q", gotErr)
+	}
+	if !strings.Contains(gotErr, "[path]") {
+		t.Fatalf("SanitizeAgentError expected [path] placeholder, got %q", gotErr)
+	}
+
+	slashTok := "/K7MDENGbPxRfiCYEXAMPLEKEYwJalrXUtnFEMIab"
+	b64Short := "dXNlcjpwYXNz"
+	b64Long := "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+	jwtTok := "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlMDA"
+	pemSample := "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEowIBAAKCAQEAabc\n-----END RSA " + "PRIVATE KEY-----"
+	cases := []struct {
+		name      string
+		in        string
+		wantSub   []string
+		forbidSub []string
+	}{
+		{
+			name:      "Bearer with tab and short token",
+			in:        "auth failed: Bearer\tmyShortTok123",
+			wantSub:   []string{"Bearer ••••"},
+			forbidSub: []string{"myShortTok123", "\t"},
+		},
+		{
+			name:      "URL userinfo stripped",
+			in:        "dial failed for https://alice:hunter2pass@openbot.example.test/mcp",
+			wantSub:   []string{"https://••••@openbot.example.test/mcp"},
+			forbidSub: []string{"alice", "hunter2pass"},
+		},
+		{
+			name:      "Authorization Basic long and short base64",
+			in:        "rejected Authorization: Basic " + b64Long + " and Basic " + b64Short,
+			wantSub:   []string{"Basic ••••"},
+			forbidSub: []string{b64Long, b64Short},
+		},
+		{
+			name:      "tokens containing slash, JWT, and PEM",
+			in:        "bad creds " + slashTok + " " + jwtTok + " " + pemSample,
+			wantSub:   []string{"••••"},
+			forbidSub: []string{slashTok, jwtTok, "MIIEowIBAAKCAQEAabc", "PRIVATE KEY"},
+		},
+		{
+			name:      "embedded prefixed filesystem paths",
+			in:        "err open(/home/alice/.openbot/openbot.db) sqlite3:/Users/alice/.openbot/db file:///home/alice/.openbot db=/home/alice/.openbot/state.db",
+			wantSub:   []string{"open([path])", "sqlite3:[path]", "file://[path]", "db=[path]"},
+			forbidSub: []string{"/home/alice", "/Users/alice", "openbot.db"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeAgentError(tc.in)
+			for _, w := range tc.wantSub {
+				if !strings.Contains(got, w) {
+					t.Errorf("SanitizeAgentError(%q) = %q, want substring %q", tc.in, got, w)
+				}
+			}
+			for _, bad := range tc.forbidSub {
+				if strings.Contains(got, bad) {
+					t.Errorf("SanitizeAgentError(%q) = %q, must not contain %q", tc.in, got, bad)
+				}
+			}
+		})
+	}
+
+	projects := []catalog.ProjectView{{Project: kernel.Slug("shop")}}
+	workspaces := []coreagents.WorkspaceView{{
+		Config: coreagents.WorkspaceConfig{
+			Slug:        kernel.Slug("openbot-ops"),
+			Provider:    coreagents.ProviderOpenBot,
+			DisplayName: "OpenBot · Ops",
+			Mode:        coreagents.SyncModeBackup,
+		},
+	}}
+
+	if sc := NormalizeScopeParam("/instructions", projects, workspaces, "project:shop"); sc != "shop" {
+		t.Fatalf("NormalizeScopeParam(project:shop) = %q, want shop", sc)
+	}
+	if sc := NormalizeScopeParam("/instructions", projects, workspaces, "agent:openbot-ops"); sc != "agent:openbot-ops" {
+		t.Fatalf("NormalizeScopeParam(agent:openbot-ops) = %q", sc)
+	}
+	if sc := NormalizeScopeParam("/instructions", projects, workspaces, "agent:../bad"); sc != "global" {
+		t.Fatalf("NormalizeScopeParam(agent:../bad) = %q, want global", sc)
+	}
+	if sc := NormalizeScopeParam("/skills", projects, workspaces, "agent:openbot-ops"); sc != "global" {
+		t.Fatalf("NormalizeScopeParam(/skills, agent:...) = %q, want global", sc)
+	}
+
+	_, groups := BuildScopeChoicesAndGroups("/memory", projects, workspaces, "agent:openbot-ops")
+	if len(groups) != 3 || groups[0].Label != "Global" || groups[1].Label != "Projects" || groups[2].Label != "Agents" {
+		t.Fatalf("unexpected scope groups: %#v", groups)
+	}
+	if !groups[2].Choices[0].Checked || groups[2].Choices[0].Value != "agent:openbot-ops" {
+		t.Fatalf("expected agent option checked, got %#v", groups[2].Choices[0])
 	}
 }

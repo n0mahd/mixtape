@@ -654,6 +654,85 @@ func allTemplateFixtures() map[string]any {
 			Attached:          []ArtifactAttachedDomain{{Name: "docs.example.org", Status: "Live"}},
 			AttachableDomains: []string{"preview.example.org"},
 		},
+		"agent_detail.html": AgentDetailPage{
+			Page: samplePage("/agents", "OpenBot · Ops"),
+			V: AgentDetailView{ //nolint:gosec // SecretKey is a keystore key name, not a credential.
+				Slug:             "openbot-ops",
+				DisplayName:      "OpenBot · Ops",
+				Provider:         "OpenBot",
+				ProviderID:       "openbot",
+				ModeLabel:        "Synced backup (read-only)",
+				Machine:          "workstation",
+				Endpoint:         "https://openbot.example.test/mcp",
+				SecretKey:        "openbot-ops-key",
+				ExternalID:       "ob-1",
+				Model:            "claude-sonnet",
+				ProviderName:     "anthropic",
+				PollIntervalSecs: 300,
+				Sync:             AgentSyncBadge{State: "synced", LED: "live", Label: "Synced", Detail: "2m ago"},
+				LastSyncText:     "2m ago",
+				Files: []AgentFileRow{
+					{RelPath: "INSTRUCTIONS.md", Name: "INSTRUCTIONS", Kind: "instruction", KindLabel: "Instructions", SizeLabel: "1.2 KB", Href: "/agents/openbot-ops?file=INSTRUCTIONS.md", Active: true},
+					{RelPath: "memory/ops.md", Name: "ops", Kind: "memory", KindLabel: "Memory", SizeLabel: "640 B", Href: "/agents/openbot-ops?file=memory%2Fops.md"},
+				},
+				Selected: &AgentFilePreview{
+					RelPath:   "INSTRUCTIONS.md",
+					Name:      "INSTRUCTIONS",
+					KindLabel: "Instructions",
+					SizeLabel: "1.2 KB",
+					BodyHTML:  RenderMarkdown("# OpenBot Ops\n\nRead-only backup.", nil),
+					Risk:      sampleRisk(),
+					Href:      "/agents/openbot-ops?file=INSTRUCTIONS.md",
+					Path:      "~/Knowledge/workspaces/openbot-ops/INSTRUCTIONS.md",
+				},
+				FileCount:        2,
+				MemoryCount:      1,
+				CLISyncSnippet:   AgentCLISyncSnippet("openbot-ops", "openbot"),
+				RemoveAction:     "/agents/openbot-ops/remove",
+				InstructionsHref: "/instructions?scope=agent%3Aopenbot-ops",
+				MemoryHref:       "/memory?scope=agent%3Aopenbot-ops",
+				Icon:             IconPersistentAgent,
+			},
+		},
+		"agents.html": AgentsPage{
+			Page: samplePage("/agents", "Agents"),
+			V: AgentsListView{
+				Rows: []AgentRow{{
+					Slug:         "openbot-ops",
+					DisplayName:  "OpenBot · Ops",
+					Provider:     "OpenBot",
+					ProviderID:   "openbot",
+					ModeLabel:    "Backup (read-only)",
+					Route:        "workstation · https://openbot.example.test/mcp",
+					Sync:         AgentSyncBadge{State: "synced", LED: "live", Label: "Synced", Detail: "2m ago"},
+					LastSyncText: "2m ago",
+					FileCount:    3,
+					MemoryCount:  1,
+					ChannelCount: 1,
+					Href:         "/agents/openbot-ops",
+					Icon:         IconPersistentAgent,
+				}},
+				TotalCount:  1,
+				SyncedCount: 1,
+				OpenConnect: true,
+				Connect: AgentConnectForm{ //nolint:gosec // SecretKey is a keystore key name, not a credential.
+					DisplayName:  "OpenBot · Support",
+					Slug:         "openbot-support",
+					Provider:     "openbot",
+					Endpoint:     "https://openbot.example.test/mcp",
+					SecretKey:    "openbot-support-key",
+					Providers:    AgentProvidersList("openbot"),
+					Machines:     []string{"workstation"},
+					KeystoreKeys: []string{"openbot-support-key"},
+					CLISnippet:   AgentCLISyncSnippet("openbot-support", "openbot"),
+				},
+				ConnectHref:  "/agents?connect=1#connect-agent",
+				CancelHref:   "/agents",
+				CLISnippet:   AgentCLISyncSnippet("openbot-ops", "openbot"),
+				Icon:         IconPersistentAgent,
+				SubagentIcon: SectionIcon("Subagents"),
+			},
+		},
 		"artifacts.html": ArtifactsPage{
 			Page:         samplePage("/artifacts", "Artifacts"),
 			Usage:        "4 MB",
@@ -1305,8 +1384,8 @@ func TestAllTemplatesCompileAndRender(t *testing.T) {
 		t.Fatalf("ValidateAllTemplates() should not retain cached pages, got %d", cachedAfterValidate)
 	}
 	goNames := eng.TemplateNames()
-	if len(diskNames) != 74 {
-		t.Fatalf("expected 74 HTML templates on disk, found %d", len(diskNames))
+	if len(diskNames) != 76 {
+		t.Fatalf("expected 76 HTML templates on disk, found %d", len(diskNames))
 	}
 	if len(goNames) != len(diskNames) {
 		t.Fatalf("template count mismatch: disk=%d embedded=%d", len(diskNames), len(goNames))
@@ -1317,10 +1396,10 @@ func TestAllTemplatesCompileAndRender(t *testing.T) {
 		}
 	}
 
-	// 2. Render EVERY SINGLE ONE of the 74 templates with realistic non-empty structs.
+	// 2. Render EVERY SINGLE ONE of the 76 templates with realistic non-empty structs.
 	fixtures := allTemplateFixtures()
-	if len(fixtures) != 74 {
-		t.Fatalf("expected 74 test fixtures, have %d", len(fixtures))
+	if len(fixtures) != 76 {
+		t.Fatalf("expected 76 test fixtures, have %d", len(fixtures))
 	}
 
 	inlineStyleOrHandler := regexp.MustCompile(`(?i)\s(?:style|onclick|onerror|onload|onmouseover)\s*=`)
