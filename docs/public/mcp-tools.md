@@ -30,6 +30,23 @@ Lists paired and tracked machines, their last reported applied update, harness c
 
 - **Arguments:** none (`{}`).
 
+### `list_agent_workspaces`
+
+Lists connected external agent workspaces (`<knowledge>/workspaces/<slug>/`) with their provider, sync mode, file counts, and sync state (never secret values). Permitted under read-only `mixtape:read` OAuth scope.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `provider` | `string` | No | Filter by `"all"` (default), `"openbot"`, `"grokbot"`, or `"muse"`. |
+
+### `read_agent_workspace`
+
+Reads an external agent workspace's metadata, sync state, and file listing — or one specific file inside `<knowledge>/workspaces/<slug>/` (never secret values). Permitted under read-only `mixtape:read` OAuth scope.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `slug` | `string` | Yes | Agent workspace slug (lowercase letters, digits, single hyphens). |
+| `file` | `string` | No | Optional workspace-relative file path (e.g. `"INSTRUCTIONS.md"`, `"memory/notes.md"`, `"mcp-servers.md"`, `"skills.md"`). Omit to return metadata, sync state, and file listing. |
+
 ### `list_skills`
 
 Lists all Global (`private` and `public`) and project skills with scope, description, supporting files, and placement exceptions.

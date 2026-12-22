@@ -359,6 +359,7 @@ func TestAdminNounsDispatch(t *testing.T) {
 		{"sync", "status"},
 		{"settings", "show"},
 		{"board", "status"},
+		{"agents", "list"},
 	}
 	for _, tc := range cases {
 		var out, errOut bytes.Buffer

@@ -1071,10 +1071,11 @@ func (s *State) HandleAdminDreamGet(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := ReadDreamConfig(s.Sources.Knowledge)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"config":       cfg,
-		"runs":         s.Writer.DreamRuns.List(),
-		"last_run":     s.Writer.DreamRuns.LastRun(),
-		"last_deep_at": s.Writer.DreamRuns.LastDeepAt(),
+		"config":           cfg,
+		"runs":             s.Writer.DreamRuns.List(),
+		"last_run":         s.Writer.DreamRuns.LastRun(),
+		"last_deep_at":     s.Writer.DreamRuns.LastDeepAt(),
+		"agent_workspaces": s.readOnlyDreamWorkspaces(),
 	})
 }
 

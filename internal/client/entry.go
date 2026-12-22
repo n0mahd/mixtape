@@ -254,6 +254,15 @@ func dispatchClient(ctx context.Context, paths Paths, args []string, stdin io.Re
 		return 0, RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "subagents", rest, stdin, stdout, stderr)
 	case "artifacts":
 		return 0, runArtifactsCmd(ctx, paths, rest, stdin, stdout, stderr)
+	case "agents":
+		if len(rest) > 0 && rest[0] == "sync" {
+			return 0, RunLocalAgentsSync(ctx, paths, defaultHubHTTP, rest[1:], stdout, stderr)
+		}
+		cli, err := LoadCLIConfig(paths.CLI)
+		if err != nil {
+			return 1, err
+		}
+		return 0, RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "agents", rest, stdin, stdout, stderr)
 	default:
 		if slices.Contains(AdminNouns, cmd) {
 			cli, err := LoadCLIConfig(paths.CLI)

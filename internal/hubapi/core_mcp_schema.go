@@ -7,7 +7,7 @@ type CoreMCPToolDef struct {
 	InputSchema map[string]any `json:"inputSchema"`
 }
 
-// IsReadOnlyTool reports whether name is one of the 19 read-only Core MCP tools
+// IsReadOnlyTool reports whether name is one of the 21 read-only Core MCP tools
 // permitted under the `mixtape:read` OAuth scope (explicit fail-closed allowlist).
 func IsReadOnlyTool(name string) bool {
 	switch name {
@@ -24,6 +24,8 @@ func IsReadOnlyTool(name string) bool {
 		"list_machines",
 		"list_review_items",
 		"list_proposals",
+		"list_agent_workspaces",
+		"read_agent_workspace",
 		"list_artifacts",
 		"read_artifact",
 		"read_artifact_file",
@@ -89,20 +91,20 @@ func intProp(desc string, minVal int) map[string]any {
 	return map[string]any{"type": "integer", "minimum": minVal, "description": desc}
 }
 
-// AllCoreMCPTools returns the complete catalog of all 35 built-in Core MCP
-// tools (24 base + 7 artifacts + 4 subagents).
+// AllCoreMCPTools returns the complete catalog of all 37 built-in Core MCP
+// tools (26 base + 7 artifacts + 4 subagents).
 func AllCoreMCPTools() []CoreMCPToolDef {
-	tools := make([]CoreMCPToolDef, 0, 35)
+	tools := make([]CoreMCPToolDef, 0, 37)
 	tools = append(tools, baseCoreMCPTools()...)
 	tools = append(tools, artifactCoreMCPTools()...)
 	tools = append(tools, subagentCoreMCPTools()...)
 	return tools
 }
 
-// CoreMCPToolsForScope filters the 35 built-in tools by feature flags and
+// CoreMCPToolsForScope filters the 37 built-in tools by feature flags and
 // read/write OAuth scope.
 func CoreMCPToolsForScope(artifactsEnabled, subagentsEnabled, canWrite bool) []CoreMCPToolDef {
-	candidates := make([]CoreMCPToolDef, 0, 35)
+	candidates := make([]CoreMCPToolDef, 0, 37)
 	candidates = append(candidates, baseCoreMCPTools()...)
 	if artifactsEnabled {
 		candidates = append(candidates, artifactCoreMCPTools()...)
@@ -113,7 +115,7 @@ func CoreMCPToolsForScope(artifactsEnabled, subagentsEnabled, canWrite bool) []C
 	if canWrite {
 		return candidates
 	}
-	out := make([]CoreMCPToolDef, 0, 19)
+	out := make([]CoreMCPToolDef, 0, 21)
 	for _, t := range candidates {
 		if IsReadOnlyTool(t.Name) {
 			out = append(out, t)
@@ -209,6 +211,21 @@ func baseCoreMCPTools() []CoreMCPToolDef {
 			Name:        "list_machines",
 			Description: "List paired and tracked machines, their last reported applied update, harness counts, gateway token state, and reported problems.",
 			InputSchema: objSchema(nil),
+		},
+		{
+			Name:        "list_agent_workspaces",
+			Description: "List connected external agent workspaces (<knowledge>/workspaces/<slug>/) with provider, sync mode, file counts, and sync state (zero secret values).",
+			InputSchema: objSchema(map[string]any{
+				"provider": strProp(`Optional provider filter: "all" (default), "openbot", "grokbot", or "muse".`),
+			}),
+		},
+		{
+			Name:        "read_agent_workspace",
+			Description: "Read an external agent workspace's metadata, sync state, and file listing — or one specific workspace file (zero secret values).",
+			InputSchema: objSchema(map[string]any{
+				"slug": strProp("Agent workspace slug (lowercase letters, digits, single hyphens)."),
+				"file": strProp(`Optional workspace-relative file path (e.g. "INSTRUCTIONS.md", "memory/notes.md", "mcp-servers.md", "skills.md"). Omit for metadata, sync state, and file listing.`),
+			}, "slug"),
 		},
 		{
 			Name:        "list_review_items",

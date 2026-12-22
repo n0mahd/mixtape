@@ -44,6 +44,7 @@ var AdminNouns = []string{
 	"settings",
 	"sync",
 	"board",
+	"agents",
 }
 
 // AdminUsage documents the Hub CLI nouns and local integration commands.
@@ -62,6 +63,7 @@ const AdminUsage = `  mxtp skills list|show|add|edit|toggle|machines|scope|outsi
   mxtp sync status|pause
   mxtp cookies enable|disable|status|doctor|sync|discover|launch|list|revoke|off|revoke-all
   mxtp board status|reply|remote-actions|sync
+  mxtp agents list|show|connect|sync|remove
   mxtp t3-overlay enable|disable|status|serve
   mxtp herdr-overlay enable|disable|status
   mxtp themes status|apply|remove
@@ -73,6 +75,9 @@ var adminValueFlags = []string{
 	"--push-after-save", "--auto-update", "--scope", "--domain", "--path",
 	"--slug", "--title", "--message", "--version", "--out", "--label",
 	"--expires", "--target", "--q", "--server", "--machine", "--verdict",
+	"--data-dir", "--workspace-dir", "--provider", "--display-name",
+	"--endpoint", "--secret-key", "--external-id", "--model",
+	"--provider-name", "--poll-interval", "--mode",
 }
 
 type parsedAdminArgs struct {
@@ -262,6 +267,8 @@ func RunAdminNoun(ctx context.Context, httpClient *HubHTTPClient, hub string, to
 		return r.runArtifacts(ctx, a, verb)
 	case "board":
 		return r.runBoard(ctx, a, verb)
+	case "agents":
+		return r.runAgents(ctx, a, verb)
 	default:
 		return fmt.Errorf("unknown command: mxtp %s %s\nusage:\n%s", noun, verb, AdminUsage)
 	}
