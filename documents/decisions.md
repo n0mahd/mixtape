@@ -5052,3 +5052,67 @@ machine fault at all: a global skill whose only project has its own skill of tha
   while preserving single-window Hub parity for edits, live pages, and passkeys, keeping
   closed-to-tray daemon RSS `<= 22 MiB` and isolating local previews behind strict origin,
   capability-path, and IPC nonce walls.
+
+## 00XX · 2026-12-22 · Pluggable persistent Agent Workspaces (Phase 1 backup & visibility)
+
+- **Context.** Alongside local coding harnesses (Claude Code, Codex, OpenCode, Pi,
+  Antigravity, Cursor, etc.) and opt-in reusable Subagent prompts (`<knowledge>/agents/<name>.md`),
+  owners increasingly run always-on persistent external agents (starting with OpenBot, with
+  GrokBot and Muse following) that hold their own identity docs, instructions, long-term
+  memory, channels, skills, and MCP server inventories. Users want those workspaces backed
+  up in git, searchable alongside Global and Project scopes on the Hub and offline in Mixtape
+  Desktop, and visible read-only to Dreaming — without Mixtape patching the external agent's
+  runtime or risking credential leaks into git.
+- **Decision.**
+  - **Distinct domain concept:** Model persistent external agents separately from coding
+    harnesses (`internal/harness`) and opt-in Subagents (`<knowledge>/agents/<name>.md`).
+    Backed-up workspaces live in the Knowledge git repo under
+    `<knowledge>/workspaces/<slug>/` (`workspace.toml` plus plain Markdown files such as
+    `INSTRUCTIONS.md`, `SOUL.md`, `IDENTITY.md`, `USER.md`, `AGENTS.md`, `TOOLS.md`,
+    `MEMORY.md`, `memory/*.md`, `channels/*.md`, `skills.md`, and sanitized `mcp-servers.md`).
+  - **Out-of-git sync state & keystore-only credentials:** Keep mutable sync metadata
+    (`last_sync_at`, `last_error`, `external_id`, file SHA-256 baselines, and conflict
+    records) out of git in `<state>/agents/<slug>.json` (mode `0600`, atomic, symlink-refused
+    via `internal/agents.FileStateStore`) so routine syncs never churn git history when files
+    are unchanged. `workspace.toml` references optional auth tokens solely by Hub keystore key
+    name (`secret_key`); raw credentials never enter git or sync state.
+  - **Pure core + pluggable `Provider` architecture:** Place workspace config, bounded
+    snapshot types, deterministic three-way reconciliation, and `StateStore` / `Provider`
+    ports in pure `internal/core/agents/` (zero I/O, enforced by `depguard`), with provider
+    adapters in `internal/agents/`. Ship **OpenBot** first in Phase 1 (`backup` mode,
+    pull-only: `CanPull = true`, `CanPush = false`), while preserving the config/reconciler
+    surface for future Phase 2 `two-way` sync.
+  - **Security boundaries:**
+    - **SSRF & cleartext HTTP guard:** Reject public cleartext `http://` URLs, URL userinfo,
+      and link-local/cloud-metadata addresses; allow Tailscale HTTP (`100.64.0.0/10` /
+      `*.ts.net`) only when `allow_tailnet = true` is explicitly set.
+    - **Read-only SQLite & symlink/sidecar refusal:** `internal/agents/openbot.go` opens
+      `openbot.db` strictly read-only (`sqlite3 -init /dev/null -bail -readonly -json` with
+      bounded stdout/timeout, zero CGO) and refuses symlinks on the database and its
+      `-wal`, `-shm`, and `-journal` sidecars.
+    - **Closed MCP metadata allowlist & fail-closed redaction:** Queries on
+      `projection_mcp_servers` select only an explicit metadata allowlist (never
+      `headers_json`, `env_json`, `args_json`, `headers`, `env`, `token`, `secret`, or
+      `credentials`). Secret-shaped lines and PEM private keys are redacted fail-closed
+      before commit, and raw secrets in workspace configs are refused.
+    - **Non-echoing errors, scrubbing, and per-slug locking:** Hub `400` validation responses
+      on `/agents` never echo secret-shaped form values back in HTML; rendered error messages
+      pass through `webviews.SanitizeAgentError` (scrubbing secrets, control characters, URL
+      userinfo, and local paths); sync, connect, and disconnect serialize per slug via
+      `State.LockAgentWorkspace`.
+    - **Offline Desktop parity without daemon bloat:** `desktop/internal/localui` serves
+      read-only `/agents`, `/agents/{slug}`, and `Agents` scopes on `/instructions` and
+      `/memory` inside the disposable `mixtape-desktop-ui` process, keeping the resident
+      `mixtape-desktop` daemon pure-Go (`CGO_ENABLED=0` on Linux, zero `localui`/`store`/
+      `webviews` imports).
+  - **Zero-terminal UI + CLI + MCP parity:** Provide guided Hub UI connect/browse/disconnect
+    flows (`/agents`, `/agents/{slug}`, grouped `Global / Projects / Agents` scope picker on
+    `/instructions` and `/memory`, with CLI snippets tucked under collapsible Advanced / CLI
+    disclosures), full CLI parity (`mxtp agents list|show|connect|sync|remove` plus opt-in
+    `[[agents]]` daemon sync in `client.toml`), read-only Core MCP tools
+    (`list_agent_workspaces`, `read_agent_workspace`, allowed under `mixtape:read`), and
+    read-only visibility for Dreaming.
+- **Consequences.** Persistent external agents integrate cleanly into Mixtape's git-backed
+  Hub, offline Desktop reader, CLI, and MCP surface with strict secret isolation and zero
+  runtime patching, while leaving a clean hexagonal seam for additional providers and future
+  Phase 2 two-way sync.

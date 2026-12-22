@@ -10,7 +10,7 @@ Mixtape keeps your complete AI agent setup in one private, git-backed hub (`mixt
 
 ## Optional extras
 
-Two optional features build on the hub. Both are off until you turn them on in **Settings**.
+Optional features build on the hub and stay out of your way until you turn them on or connect them.
 
 ## How the pieces fit together
 

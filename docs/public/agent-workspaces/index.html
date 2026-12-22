@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Workspaces — Mixtape Docs</title>
+<meta name="description" content="Back up and browse persistent external agent workspaces (starting with OpenBot) in your git-backed Hub and offline in Mixtape Desktop — read-only, secret-free, and zero-terminal.">
+<meta name="theme-color" content="#0D0C10">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="canonical" href="https://docs.mxtp.dev/agent-workspaces/">
+<link rel="alternate" type="text/markdown" title="Agent Workspaces (Markdown)" href="https://docs.mxtp.dev/agent-workspaces.md">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Mixtape Docs">
+<meta property="og:url" content="https://docs.mxtp.dev/agent-workspaces/">
+<meta property="og:title" content="Agent Workspaces — Mixtape Docs">
+<meta property="og:description" content="Back up and browse persistent external agent workspaces (starting with OpenBot) in your git-backed Hub and offline in Mixtape Desktop — read-only, secret-free, and zero-terminal.">
+<meta property="og:image" content="https://docs.mxtp.dev/logo-512.png">
+<meta name="twitter:card" content="summary">
+<link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/docs.d02bd094.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div class="stripe-trim" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <button class="key icon-key menu-btn" type="button" id="menu-btn" aria-controls="sidebar" aria-expanded="false" aria-label="Open navigation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13"/></svg></button>
+    <a class="brand" href="/" aria-label="Mixtape Docs home">
+      <img src="/mark.svg" alt="" width="28" height="28">
+      <span class="brand-word">MIXTAPE</span>
+      <span class="brand-badge">DOCS</span>
+    </a>
+    <span class="nav-sep hide-md" aria-hidden="true"></span>
+    <button class="key search-trigger" type="button" data-search-open aria-label="Search documentation">
+      <span class="search-label"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg><span class="search-text">Search docs…</span></span>
+      <kbd>/</kbd>
+    </button>
+    <div class="topbar-right">
+      <a class="key hide-md" href="/llms.txt">llms.txt</a>
+      <a class="key hide-md" href="https://mxtp.dev/">mxtp.dev</a>
+      <a class="key hide-md" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+      <div class="theme-switch" role="group" aria-label="Theme">
+        <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+<div class="shell">
+  <nav class="sidebar" id="sidebar" aria-label="Documentation">
+    <div class="sidebar-mobile-head">
+    <span>Navigation</span>
+    <button class="key icon-key" type="button" id="drawer-close" aria-label="Close navigation"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+  </div>
+  <div class="nav-group"><p class="nav-group-title">Start here</p><ul class="nav-list"><li><a class="nav-link" href="/"><span>Overview</span></a></li><li><a class="nav-link" href="/quick-start/"><span>Quick Start</span></a></li><li><a class="nav-link" href="/install-hub/"><span>Install the hub</span></a></li><li><a class="nav-link" href="/add-a-machine/"><span>Add a machine</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Using Mixtape</p><ul class="nav-list"><li><a class="nav-link" href="/skills/"><span class="stripe-dash stripe-skills" aria-hidden="true"></span><span>Skills</span></a></li><li><a class="nav-link" href="/instructions/"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Instructions</span></a></li><li><a class="nav-link" href="/memory/"><span class="stripe-dash stripe-memory" aria-hidden="true"></span><span>Memory</span></a></li><li><a class="nav-link" href="/hooks/"><span class="stripe-dash stripe-hooks" aria-hidden="true"></span><span>Hooks</span></a></li><li><a class="nav-link" href="/mcp/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>MCP servers</span></a></li><li><a class="nav-link" href="/cookies/"><span class="stripe-dash stripe-cookies" aria-hidden="true"></span><span>Cookies</span></a></li><li><a class="nav-link" href="/sync-and-updates/"><span>Sync &amp; updates</span></a></li><li><a class="nav-link" href="/artifacts/"><span>Artifacts</span></a></li><li><a class="nav-link" href="/board/"><span class="stripe-dash stripe-mcp" aria-hidden="true"></span><span>Work Board</span></a></li><li><a class="nav-link" href="/agent-workspaces/" aria-current="page"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span><span>Agent Workspaces</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">For AI agents</p><ul class="nav-list"><li><a class="nav-link" href="/agents/"><span>For AI agents</span></a></li><li><a class="nav-link" href="/mcp-tools/"><span>MCP tools reference</span></a></li></ul></div><div class="nav-group"><p class="nav-group-title">Reference</p><ul class="nav-list"><li><a class="nav-link" href="/cli/"><span>CLI reference</span></a></li><li><a class="nav-link" href="/harnesses/"><span>Supported agents</span></a></li><li><a class="nav-link" href="/security/"><span>Security</span></a></li><li><a class="nav-link" href="/troubleshooting/"><span>Troubleshooting</span></a></li></ul></div>
+  <div class="sidebar-agent-box">
+    <strong>For AI agents</strong>
+    Fetch plain Markdown directly instead of scraping HTML.
+    <div class="sidebar-agent-links">
+      <a class="pill-link" href="/llms.txt">llms.txt</a>
+      <a class="pill-link" href="/llms-full.txt">llms-full.txt</a>
+    </div>
+  </div>
+  <div class="sidebar-mobile-extras">
+    <p class="nav-group-title">Appearance</p>
+    <div class="theme-switch theme-switch-full" role="group" aria-label="Theme">
+      <button type="button" data-theme-set="system" aria-pressed="true">System</button>
+      <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+      <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+    </div>
+    <div class="sidebar-ext-links">
+      <a class="key" href="https://mxtp.dev/">mxtp.dev</a>
+      <a class="key" href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  </nav>
+
+  <main class="main" id="main">
+    <article class="sheet">
+      <header class="sheet-head">
+        <div class="sheet-head-top">
+          <span class="eyebrow"><span class="stripe-dash stripe-instructions" aria-hidden="true"></span>Using Mixtape</span>
+          <div class="page-actions">
+        <button class="key" type="button" id="copy-md-btn" data-md-url="/agent-workspaces.md"><span>Copy Markdown</span></button>
+        <a class="key" href="/agent-workspaces.md">View .md</a>
+      </div>
+        </div>
+        <h1 class="page-title">Agent Workspaces</h1>
+        <p class="page-lede">Back up and browse persistent external agent workspaces (starting with OpenBot) in your git-backed Hub and offline in Mixtape Desktop — read-only, secret-free, and zero-terminal.</p>
+      </header>
+      <div class="prose">
+        <p><strong>Agent Workspaces</strong> (<code>/agents</code>) connects persistent external agents — such as <strong>OpenBot</strong> (with <strong>GrokBot</strong> and <strong>Muse</strong> workspaces supported in the same pluggable model) — to your Mixtape Hub so their instructions, identity documents, memory notes, channels, skills, and sanitized MCP inventories are backed up to git and browsable alongside the rest of your setup.</p>
+<p>In <strong>Phase 1 (Read-Only Backup &amp; Visibility)</strong>, external agents stay the source of truth for their own runtime state while Mixtape maintains clean, versioned, secret-free backups in <code>&lt;knowledge&gt;/workspaces/&lt;slug&gt;/</code>.</p>
+<h2 id="persistent-agents-vs-coding-harnesses-subagents">Persistent agents vs. coding harnesses &amp; subagents<a class="heading-anchor" href="#persistent-agents-vs-coding-harnesses-subagents" aria-label="Link to Persistent agents vs. coding harnesses &amp; subagents">#</a></h2>
+<p>Mixtape distinguishes three kinds of agent concepts so nothing overlaps:</p>
+<ul><li><strong>Coding harnesses</strong> (Claude Code, Codex, OpenCode, Pi, Antigravity, Cursor, and others) run on your machines and read the global and project skills, instructions, memory, hooks, and MCP servers that <code>mxtp</code> links into their config folders.</li><li><strong>Subagents</strong> (<code>&lt;knowledge&gt;/agents/&lt;name&gt;.md</code>, opt-in in <strong>Settings</strong>) are reusable specialist prompt definitions that Mixtape renders into coding harnesses.</li><li><strong>Persistent external agents</strong> (<code>/agents</code>, <code>&lt;knowledge&gt;/workspaces/&lt;slug&gt;/</code>) are always-on bots or personal assistants that maintain their own identity, long-term memory, and channel context on a server or paired machine. Mixtape backs up their workspace files into your knowledge repository without patching their runtime.</li></ul>
+<h2 id="guided-zero-terminal-setup-on-the-hub">Guided zero-terminal setup on the Hub<a class="heading-anchor" href="#guided-zero-terminal-setup-on-the-hub" aria-label="Link to Guided zero-terminal setup on the Hub">#</a></h2>
+<p>You can connect a persistent agent workspace directly from the Hub UI without opening a terminal or editing TOML files by hand:</p>
+<ol><li>Open <strong>Agents</strong> (<code>/agents</code>) in Mixtape Hub and click <strong>Connect agent</strong>.</li><li>Choose a <strong>Provider</strong> (for example <strong>OpenBot</strong>), enter a <strong>Display name</strong> (Mixtape derives a clean lowercase slug), and pick the <strong>Machine</strong> running that agent or enter an optional <strong>Endpoint URL</strong>.</li><li>If the agent requires an API token, select an existing key name from <strong>Hub keystore</strong> (or add one under <strong>MCP → Secrets</strong> first). Mixtape stores only the keystore key name (<code>secret_key</code>) in git — never a raw credential.</li><li>For private Tailscale endpoints served over plain HTTP on your tailnet (<code>100.64.0.0/10</code> / <code>*.ts.net</code>), enable <strong>Allow Tailscale HTTP</strong> (<code>allow_tailnet</code>). Public cleartext <code>http://</code> endpoints and link-local or cloud metadata addresses are always refused.</li><li>Expand the collapsible <strong>Advanced / CLI</strong> disclosure inside the form if you want to set an optional <strong>External agent ID</strong>, model/provider labels, or copy the ready-to-run <code>mxtp agents sync</code> command for that workspace.</li></ol>
+<p>Disconnecting a workspace from <code>/agents/&lt;slug&gt;</code> removes <code>&lt;knowledge&gt;/workspaces/&lt;slug&gt;/</code> from git and cleans up its out-of-git sync state (<code>&lt;state_dir&gt;/agents/&lt;slug&gt;.json</code>) without touching the external agent's own files or database.</p>
+<h2 id="browsing-backed-up-workspaces-offline-desktop-support">Browsing backed-up workspaces &amp; offline Desktop support<a class="heading-anchor" href="#browsing-backed-up-workspaces-offline-desktop-support" aria-label="Link to Browsing backed-up workspaces &amp; offline Desktop support">#</a></h2>
+<p>Once connected and synced, every workspace appears in three places:</p>
+<ul><li><strong>Agents page (<code>/agents</code> and <code>/agents/&lt;slug&gt;</code>):</strong> Shows each workspace's provider, backup mode, live sync badge (<code>Synced</code>, <code>Pending</code>, <code>Error</code>, or <code>Conflict</code>), last sync timestamp, file/memory/channel counts, and sanitized Markdown previews for every backed-up file.</li><li><strong>Grouped scope picker on <a href="/instructions/">Instructions</a> and <a href="/memory/">Memory</a>:</strong> The scope switcher groups scopes cleanly into <strong>Global</strong>, <strong>Projects</strong>, and <strong>Agents</strong> (<code>?scope=agent:&lt;slug&gt;</code>), so you can inspect an agent's instruction files or memory notes right where you already work.</li><li><strong>Offline Mixtape Desktop:</strong> Because backed-up workspace files live in your signed knowledge repo, <strong>Mixtape Desktop</strong> renders <code>/agents</code>, <code>/agents/&lt;slug&gt;</code>, and <code>Agents</code> scopes on <code>/instructions</code> and <code>/memory</code> instantaneously offline from local synced copies (<code>localui</code>), and switches smoothly to your live Hub when you click <strong>Connect agent</strong> or <strong>Disconnect</strong>.</li></ul>
+<h2 id="what-gets-backed-up-and-what-never-leaves-your-agent">What gets backed up — and what never leaves your agent<a class="heading-anchor" href="#what-gets-backed-up-and-what-never-leaves-your-agent" aria-label="Link to What gets backed up — and what never leaves your agent">#</a></h2>
+<p>Depending on the provider and what the external agent maintains on disk or in its database, Mixtape backs up plain Markdown workspace documents into <code>&lt;knowledge&gt;/workspaces/&lt;slug&gt;/</code>:</p>
+<ul><li><strong>Instructions &amp; identity:</strong> <code>INSTRUCTIONS.md</code>, <code>SOUL.md</code>, <code>IDENTITY.md</code>, <code>USER.md</code>, <code>AGENTS.md</code>, <code>TOOLS.md</code></li><li><strong>Memory &amp; channels:</strong> <code>MEMORY.md</code>, <code>memory/*.md</code>, <code>channels/*.md</code></li><li><strong>Skills &amp; MCP inventory:</strong> <code>skills.md</code> / <code>skills/*.md</code> and a sanitized <code>mcp-servers.md</code> (or <code>mcp.md</code>) listing server names, transports, and enabled status only</li></ul>
+<p><strong>What is NEVER synced or committed:</strong></p>
+<ul><li><strong>Secrets, tokens, and private keys:</strong> Every backed-up file is scanned before commit and secret-shaped lines or PEM private keys are redacted fail-closed (or refused if a raw secret is supplied in config).</li><li><strong>MCP credentials and runtime environments:</strong> The read-only OpenBot collector queries a strict allowlist of metadata columns and <strong>never</strong> selects <code>headers_json</code>, <code>env_json</code>, <code>args_json</code>, <code>headers</code>, <code>env</code>, <code>token</code>, <code>secret</code>, or <code>credentials</code>.</li><li><strong>Database sidecars and symlinks:</strong> Local SQLite collection opens <code>openbot.db</code> strictly read-only, refuses symlinks on the database or its <code>-wal</code>/<code>-shm</code>/<code>-journal</code> sidecars, and enforces bounded row, column, and file size caps.</li></ul>
+<aside class="callout callout-note" role="note"><p class="callout-title">note</p><p><strong>Read-only visibility in Dreaming:</strong> When <a href="/memory/#dreaming">Dreaming</a> runs, connected agent workspaces are visible as <strong>read-only</strong> context so Dreaming can stay consistent with your persistent agents without mutating their backed-up workspaces.</p></aside>
+<h2 id="advanced-cli-daemon-configuration">Advanced / CLI &amp; daemon configuration<a class="heading-anchor" href="#advanced-cli-daemon-configuration" aria-label="Link to Advanced / CLI &amp; daemon configuration">#</a></h2>
+<p>Every Hub UI action has full CLI and MCP parity for headless servers and scripts:</p>
+<ul><li><strong>CLI reference:</strong> See <a href="/cli/#external-agent-workspaces-mxtp-agents">External agent workspaces (<code>mxtp agents</code>)</a> for <code>mxtp agents list</code>, <code>show</code>, <code>connect</code>, <code>sync</code>, and <code>remove</code>.</li><li><strong>MCP reference:</strong> Agents connected to the built-in <code>mixtape</code> MCP server (including read-only <code>mixtape:read</code> OAuth grants) can inspect workspaces with <a href="/mcp-tools/#listagentworkspaces"><code>list_agent_workspaces</code></a> and <a href="/mcp-tools/#readagentworkspace"><code>read_agent_workspace</code></a>.</li></ul>
+<h3 id="automatic-daemon-backups-clienttoml">Automatic daemon backups (<code>client.toml</code>)<a class="heading-anchor" href="#automatic-daemon-backups-clienttoml" aria-label="Link to Automatic daemon backups (client.toml)">#</a></h3>
+<p>On a paired machine running OpenBot, you can run one-off backups with <code>mxtp agents sync</code> or configure automatic background backups in <code>~/.config/mixtape/client.toml</code> so <code>mxtp daemon</code> syncs on a schedule (disabled by default with zero overhead on machines without <code>[[agents]]</code>):</p>
+<div class="code-block"><div class="code-head"><span>toml</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="lang-toml">[[agents]]
+slug = &quot;openbot&quot;
+provider = &quot;openbot&quot;
+data_dir = &quot;~/.openbot&quot;
+# Optional overrides:
+# workspace_dir = &quot;~/.openbot/workspace&quot;
+# external_id = &quot;default&quot;
+# interval_secs = 300</code></pre></div>
+<p>Sync state (<code>last_sync_at</code>, sanitized <code>last_error</code>, file SHA-256 baselines, and conflict metadata) is kept outside git in <code>&lt;state_dir&gt;/agents/&lt;slug&gt;.json</code> on the hub so routine syncs never pollute your git history unless a backed-up file actually changed.</p>
+      </div>
+    </article>
+    <nav class="pager" aria-label="Pagination">
+          <a class="pager-card prev" href="/board/"><span class="pager-dir">← Previous</span><span class="pager-title">Work Board</span></a>
+          <a class="pager-card next" href="/agents/"><span class="pager-dir">Next →</span><span class="pager-title">For AI agents</span></a>
+        </nav>
+    <footer class="site-footer">
+      <span>Mixtape · Open source under MIT · <a href="https://mxtp.dev/">mxtp.dev</a> · <a href="https://github.com/n0mahd/mixtape" target="_blank" rel="noopener">GitHub</a></span>
+      <span>Agent index: <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a></span>
+    </footer>
+  </main>
+
+  <aside class="toc" aria-label="On this page">
+          <p class="toc-title">On this page</p>
+          <ul class="toc-list"><li><a class="toc-link depth-2" href="#persistent-agents-vs-coding-harnesses-subagents">Persistent agents vs. coding harnesses &amp; subagents</a></li><li><a class="toc-link depth-2" href="#guided-zero-terminal-setup-on-the-hub">Guided zero-terminal setup on the Hub</a></li><li><a class="toc-link depth-2" href="#browsing-backed-up-workspaces-offline-desktop-support">Browsing backed-up workspaces &amp; offline Desktop support</a></li><li><a class="toc-link depth-2" href="#what-gets-backed-up-and-what-never-leaves-your-agent">What gets backed up — and what never leaves your agent</a></li><li><a class="toc-link depth-2" href="#advanced-cli-daemon-configuration">Advanced / CLI &amp; daemon configuration</a></li><li><a class="toc-link depth-3" href="#automatic-daemon-backups-clienttoml">Automatic daemon backups (client.toml)</a></li></ul>
+        </aside>
+</div>
+
+<div class="search-backdrop" id="search-backdrop" hidden>
+  <div class="search-dialog" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-input-row">
+      <input type="search" id="search-input" placeholder="Search guides, CLI commands, MCP tools, agents…" autocomplete="off" spellcheck="false">
+      <button class="key" type="button" id="search-close" aria-label="Close search">Esc</button>
+    </div>
+    <ul class="search-results" id="search-results" role="listbox"></ul>
+  </div>
+</div>
+
+<script src="/docs.604e3741.js" defer></script>
+</body>
+</html>

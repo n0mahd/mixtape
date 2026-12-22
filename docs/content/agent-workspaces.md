@@ -1,0 +1,81 @@
+---
+title: Agent Workspaces
+nav_title: Agent Workspaces
+description: Back up and browse persistent external agent workspaces (starting with OpenBot) in your git-backed Hub and offline in Mixtape Desktop — read-only, secret-free, and zero-terminal.
+section: Using Mixtape
+order: 9
+stripe: instructions
+---
+
+**Agent Workspaces** (`/agents`) connects persistent external agents — such as **OpenBot** (with **GrokBot** and **Muse** workspaces supported in the same pluggable model) — to your Mixtape Hub so their instructions, identity documents, memory notes, channels, skills, and sanitized MCP inventories are backed up to git and browsable alongside the rest of your setup.
+
+In **Phase 1 (Read-Only Backup & Visibility)**, external agents stay the source of truth for their own runtime state while Mixtape maintains clean, versioned, secret-free backups in `<knowledge>/workspaces/<slug>/`.
+
+## Persistent agents vs. coding harnesses & subagents
+
+Mixtape distinguishes three kinds of agent concepts so nothing overlaps:
+
+- **Coding harnesses** (Claude Code, Codex, OpenCode, Pi, Antigravity, Cursor, and others) run on your machines and read the global and project skills, instructions, memory, hooks, and MCP servers that `mxtp` links into their config folders.
+- **Subagents** (`<knowledge>/agents/<name>.md`, opt-in in **Settings**) are reusable specialist prompt definitions that Mixtape renders into coding harnesses.
+- **Persistent external agents** (`/agents`, `<knowledge>/workspaces/<slug>/`) are always-on bots or personal assistants that maintain their own identity, long-term memory, and channel context on a server or paired machine. Mixtape backs up their workspace files into your knowledge repository without patching their runtime.
+
+## Guided zero-terminal setup on the Hub
+
+You can connect a persistent agent workspace directly from the Hub UI without opening a terminal or editing TOML files by hand:
+
+1. Open **Agents** (`/agents`) in Mixtape Hub and click **Connect agent**.
+2. Choose a **Provider** (for example **OpenBot**), enter a **Display name** (Mixtape derives a clean lowercase slug), and pick the **Machine** running that agent or enter an optional **Endpoint URL**.
+3. If the agent requires an API token, select an existing key name from **Hub keystore** (or add one under **MCP → Secrets** first). Mixtape stores only the keystore key name (`secret_key`) in git — never a raw credential.
+4. For private Tailscale endpoints served over plain HTTP on your tailnet (`100.64.0.0/10` / `*.ts.net`), enable **Allow Tailscale HTTP** (`allow_tailnet`). Public cleartext `http://` endpoints and link-local or cloud metadata addresses are always refused.
+5. Expand the collapsible **Advanced / CLI** disclosure inside the form if you want to set an optional **External agent ID**, model/provider labels, or copy the ready-to-run `mxtp agents sync` command for that workspace.
+
+Disconnecting a workspace from `/agents/<slug>` removes `<knowledge>/workspaces/<slug>/` from git and cleans up its out-of-git sync state (`<state_dir>/agents/<slug>.json`) without touching the external agent's own files or database.
+
+## Browsing backed-up workspaces & offline Desktop support
+
+Once connected and synced, every workspace appears in three places:
+
+- **Agents page (`/agents` and `/agents/<slug>`):** Shows each workspace's provider, backup mode, live sync badge (`Synced`, `Pending`, `Error`, or `Conflict`), last sync timestamp, file/memory/channel counts, and sanitized Markdown previews for every backed-up file.
+- **Grouped scope picker on [Instructions](/instructions/) and [Memory](/memory/):** The scope switcher groups scopes cleanly into **Global**, **Projects**, and **Agents** (`?scope=agent:<slug>`), so you can inspect an agent's instruction files or memory notes right where you already work.
+- **Offline Mixtape Desktop:** Because backed-up workspace files live in your signed knowledge repo, **Mixtape Desktop** renders `/agents`, `/agents/<slug>`, and `Agents` scopes on `/instructions` and `/memory` instantaneously offline from local synced copies (`localui`), and switches smoothly to your live Hub when you click **Connect agent** or **Disconnect**.
+
+## What gets backed up — and what never leaves your agent
+
+Depending on the provider and what the external agent maintains on disk or in its database, Mixtape backs up plain Markdown workspace documents into `<knowledge>/workspaces/<slug>/`:
+
+- **Instructions & identity:** `INSTRUCTIONS.md`, `SOUL.md`, `IDENTITY.md`, `USER.md`, `AGENTS.md`, `TOOLS.md`
+- **Memory & channels:** `MEMORY.md`, `memory/*.md`, `channels/*.md`
+- **Skills & MCP inventory:** `skills.md` / `skills/*.md` and a sanitized `mcp-servers.md` (or `mcp.md`) listing server names, transports, and enabled status only
+
+**What is NEVER synced or committed:**
+
+- **Secrets, tokens, and private keys:** Every backed-up file is scanned before commit and secret-shaped lines or PEM private keys are redacted fail-closed (or refused if a raw secret is supplied in config).
+- **MCP credentials and runtime environments:** The read-only OpenBot collector queries a strict allowlist of metadata columns and **never** selects `headers_json`, `env_json`, `args_json`, `headers`, `env`, `token`, `secret`, or `credentials`.
+- **Database sidecars and symlinks:** Local SQLite collection opens `openbot.db` strictly read-only, refuses symlinks on the database or its `-wal`/`-shm`/`-journal` sidecars, and enforces bounded row, column, and file size caps.
+
+> [!NOTE]
+> **Read-only visibility in Dreaming:** When [Dreaming](/memory/#dreaming) runs, connected agent workspaces are visible as **read-only** context so Dreaming can stay consistent with your persistent agents without mutating their backed-up workspaces.
+
+## Advanced / CLI & daemon configuration
+
+Every Hub UI action has full CLI and MCP parity for headless servers and scripts:
+
+- **CLI reference:** See [External agent workspaces (`mxtp agents`)](/cli/#external-agent-workspaces-mxtp-agents) for `mxtp agents list`, `show`, `connect`, `sync`, and `remove`.
+- **MCP reference:** Agents connected to the built-in `mixtape` MCP server (including read-only `mixtape:read` OAuth grants) can inspect workspaces with [`list_agent_workspaces`](/mcp-tools/#listagentworkspaces) and [`read_agent_workspace`](/mcp-tools/#readagentworkspace).
+
+### Automatic daemon backups (`client.toml`)
+
+On a paired machine running OpenBot, you can run one-off backups with `mxtp agents sync` or configure automatic background backups in `~/.config/mixtape/client.toml` so `mxtp daemon` syncs on a schedule (disabled by default with zero overhead on machines without `[[agents]]`):
+
+```toml
+[[agents]]
+slug = "openbot"
+provider = "openbot"
+data_dir = "~/.openbot"
+# Optional overrides:
+# workspace_dir = "~/.openbot/workspace"
+# external_id = "default"
+# interval_secs = 300
+```
+
+Sync state (`last_sync_at`, sanitized `last_error`, file SHA-256 baselines, and conflict metadata) is kept outside git in `<state_dir>/agents/<slug>.json` on the hub so routine syncs never pollute your git history unless a backed-up file actually changed.

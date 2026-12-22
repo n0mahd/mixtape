@@ -63,9 +63,14 @@ Mixtape keeps your complete AI agent setup in one private, git-backed hub (`mixt
 
 ## Optional extras
 
-Two optional features build on the hub. Both are off until you turn them on in **Settings**.
+Optional features build on the hub and stay out of your way until you turn them on or connect them.
 
 <div class="card-grid card-grid-2">
+  <a class="card" href="/agent-workspaces/">
+    <span class="card-bar stripe-instructions"></span>
+    <strong>Agent Workspaces</strong>
+    <span>Back up and browse persistent external agents (such as OpenBot) in your Hub and offline in Mixtape Desktop.</span>
+  </a>
   <a class="card" href="/cookies/">
     <span class="card-bar"></span>
     <strong>Cookies</strong>

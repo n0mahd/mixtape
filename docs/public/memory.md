@@ -50,7 +50,7 @@ Agents like Claude Code write per-project memory notes locally on whichever mach
 
 ## Persistent agent workspaces (`/agents`)
 
-Connected external agent workspaces managed on the **Agents** page (`/agents`) also appear in the **Memory** scope picker under the **Agents** group (`?scope=agent:<slug>`, alongside **Global** and **Projects**). Selecting an agent scope lets you search and read its backed-up `MEMORY.md`, `memory/**/*.md`, and channel memory notes read-only in Mixtape Hub or offline in Mixtape Desktop, with a direct link back to `/agents/<slug>` and [CLI sync (`mxtp agents`)](/cli/#external-agent-workspaces-mxtp-agents).
+Connected external agent workspaces managed on the **Agents** page (`/agents`) also appear in the **Memory** scope picker under the **Agents** group (`?scope=agent:<slug>`, alongside **Global** and **Projects**). Selecting an agent scope lets you search and read its backed-up `MEMORY.md`, `memory/**/*.md`, and channel memory notes read-only in Mixtape Hub or offline in Mixtape Desktop, with a direct link back to `/agents/<slug>`. See [Agent Workspaces](/agent-workspaces/) and [CLI sync (`mxtp agents`)](/cli/#external-agent-workspaces-mxtp-agents).
 
 ## Managing proposals from the CLI
 
