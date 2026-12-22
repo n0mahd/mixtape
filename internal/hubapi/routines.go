@@ -155,6 +155,13 @@ func SaveRoutineSettings(s *State, actor Actor, next RoutineSettings) (store.Cha
 		if mkErr := ensureSubdirsNoSymlink(kRoot, path.Dir(RoutineSettingsFile)); mkErr != nil {
 			return mkErr
 		}
+		if info, lErr := kRoot.Lstat(RoutineSettingsFile); lErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: %s", safefs.ErrSymlink, RoutineSettingsFile)
+			}
+		} else if !errors.Is(lErr, os.ErrNotExist) {
+			return lErr
+		}
 		return safefs.WriteAtomic(kRoot.Raw(), RoutineSettingsFile, []byte(formatted), 0o644)
 	})
 }
@@ -688,10 +695,14 @@ func (s *State) HandleAdminRoutineDelete(w http.ResponseWriter, r *http.Request)
 	}
 
 	// Best-effort source lock lookup before removing so concurrent sync serializes cleanly.
-	var unlock func()
+	var (
+		lockedKey kernel.Slug
+		unlock    func()
+	)
 	if rawCfg, okCfg := readRawRoutineConfig(s.Sources.Knowledge, slug); okCfg {
 		if cfg, pErr := coreroutines.ParseRoutineConfig(slug, rawCfg); pErr == nil && cfg.Source.Valid() {
-			unlock = s.lockRoutineSource(RoutineSourceKey(cfg.Source, cfg.Machine))
+			lockedKey = RoutineSourceKey(cfg.Source, cfg.Machine)
+			unlock = s.lockRoutineSource(lockedKey)
 			defer unlock()
 		}
 	}
@@ -745,11 +756,11 @@ func (s *State) HandleAdminRoutineDelete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	s.pruneRoutineFromStates(slug)
+	s.pruneRoutineFromStates(slug, lockedKey)
 	s.writeSavedResponse(r.Context(), w, outcome, []string{rtRelDir})
 }
 
-func (s *State) pruneRoutineFromStates(slug kernel.Slug) {
+func (s *State) pruneRoutineFromStates(slug, lockedKey kernel.Slug) {
 	if s == nil || s.RoutineStates == nil {
 		return
 	}
@@ -758,26 +769,59 @@ func (s *State) pruneRoutineFromStates(slug kernel.Slug) {
 		return
 	}
 	for _, st := range states {
-		changed := false
-		if _, exists := st.Routines[slug]; exists {
-			delete(st.Routines, slug)
-			changed = true
+		if !routineStateContainsSlug(st, slug) {
+			continue
 		}
-		if len(st.Conflicts) > 0 {
-			filtered := st.Conflicts[:0]
-			for _, cf := range st.Conflicts {
-				if cf.Slug == slug {
-					changed = true
-					continue
+		if st.SourceKey != lockedKey {
+			func(sourceKey kernel.Slug) {
+				unlock := s.lockRoutineSource(sourceKey)
+				defer unlock()
+				fresh, ok, loadErr := s.RoutineStates.Load(sourceKey)
+				if loadErr != nil || !ok {
+					return
 				}
-				filtered = append(filtered, cf)
-			}
-			st.Conflicts = filtered
+				if pruneSlugFromSyncState(&fresh, slug) {
+					ignoreErr(s.RoutineStates.Save(fresh))
+				}
+			}(st.SourceKey)
+			continue
 		}
-		if changed {
+		if pruneSlugFromSyncState(&st, slug) {
 			ignoreErr(s.RoutineStates.Save(st))
 		}
 	}
+}
+
+func routineStateContainsSlug(st coreroutines.SyncState, slug kernel.Slug) bool {
+	if _, exists := st.Routines[slug]; exists {
+		return true
+	}
+	for _, cf := range st.Conflicts {
+		if cf.Slug == slug {
+			return true
+		}
+	}
+	return false
+}
+
+func pruneSlugFromSyncState(st *coreroutines.SyncState, slug kernel.Slug) bool {
+	changed := false
+	if _, exists := st.Routines[slug]; exists {
+		delete(st.Routines, slug)
+		changed = true
+	}
+	if len(st.Conflicts) > 0 {
+		filtered := st.Conflicts[:0]
+		for _, cf := range st.Conflicts {
+			if cf.Slug == slug {
+				changed = true
+				continue
+			}
+			filtered = append(filtered, cf)
+		}
+		st.Conflicts = filtered
+	}
+	return changed
 }
 
 // HandleAdminRoutinesSettingsGet serves `GET /api/admin/routines/settings`.

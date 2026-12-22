@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
 	"github.com/n0mahd/mixtape/internal/git"
@@ -437,6 +438,17 @@ func TestAdminRoutinesCRUDSettingsAndUnifiedReadView(t *testing.T) {
 		t.Fatalf("expected agent routine content in response: %s", saRec.Body.String())
 	}
 
+	// Case-insensitive .MD suffix trimming for agent routine lookups.
+	showAgentUpperExt := newReq(http.MethodGet, "/api/admin/routines/morning-brief.MD?agent=ops-bot", nil)
+	showAgentUpperExt.Header.Set("Authorization", "Bearer "+th.cliToken)
+	saUpperRec := th.do(showAgentUpperExt)
+	if saUpperRec.Code != http.StatusOK {
+		t.Fatalf("GET agent routine .MD status=%d body=%s", saUpperRec.Code, saUpperRec.Body.String())
+	}
+	if !strings.Contains(saUpperRec.Body.String(), "Summarize overnight activity") {
+		t.Fatalf("expected agent routine content for .MD lookup: %s", saUpperRec.Body.String())
+	}
+
 	// 5. DELETE /api/admin/routines/{slug} commits deletion cleanly without losing git history.
 	delReq := newReq(http.MethodDelete, "/api/admin/routines/"+string(t3Rt.Slug), nil)
 	delReq.Header.Set("Authorization", "Bearer "+th.cliToken)
@@ -637,9 +649,36 @@ func TestCoreMCPRoutinesReadOnlyOAuthScopeAndConcurrency(t *testing.T) {
 	if resMap["isError"] != true {
 		t.Fatalf("expected isError=true when withholding secret-bearing routine, got %+v", resMap)
 	}
+
+	// Admin JSON endpoint maps secret withholding cleanly to 400 Bad Request (not 409 Conflict).
+	adminSecretReq := newReq(http.MethodGet, "/api/admin/routines/"+string(rt.Slug), nil)
+	adminSecretReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	adminSecretRec := th.do(adminSecretReq)
+	if adminSecretRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for secret-bearing routine via admin API, got %d body=%s", adminSecretRec.Code, adminSecretRec.Body.String())
+	}
+	if strings.Contains(adminSecretRec.Body.String(), handSecret) {
+		t.Fatalf("admin API leaked raw credential from disk")
+	}
+
+	// Defense-in-depth: readGlobalRoutine refuses an in-memory catalog entry with a secret-bearing config field.
+	badCfg := rt.Config
+	badCfg.Title = "Leaky " + handSecret
+	memCat := &catalog.StoreCatalog{
+		Routines: []coreroutines.RoutineView{{
+			Config: badCfg,
+		}},
+	}
+	memOut := th.state.readGlobalRoutine(memCat, string(rt.Slug))
+	if memOut.OK || memOut.AuditReason != "secret detected" {
+		t.Fatalf("expected readGlobalRoutine to refuse secret-bearing in-memory config with audit reason 'secret detected', got %+v", memOut)
+	}
+	if strings.Contains(memOut.Message, handSecret) {
+		t.Fatalf("readGlobalRoutine error message leaked raw secret")
+	}
 }
 
-func TestReadRoutineSettingsRefusesSymlink(t *testing.T) {
+func TestReadAndSaveRoutineSettingsRefusesSymlink(t *testing.T) {
 	knowledge := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "evil.toml")
 	if err := os.WriteFile(outside, []byte("schema = 1\nt3_backup = true\n"), 0o600); err != nil {
@@ -654,6 +693,134 @@ func TestReadRoutineSettingsRefusesSymlink(t *testing.T) {
 	got := ReadRoutineSettings(knowledge)
 	if got.T3Backup {
 		t.Fatalf("ReadRoutineSettings followed symlinked routines.toml: %+v", got)
+	}
+
+	// SaveRoutineSettings via PATCH /api/admin/routines/settings also refuses a symlinked mixtape/routines.toml.
+	th := newTestHub(t, PasskeyOnlyAccess())
+	outsideTarget := filepath.Join(t.TempDir(), "outside-settings.toml")
+	if err := os.WriteFile(outsideTarget, []byte("untouched\n"), 0o600); err != nil {
+		t.Fatalf("write outsideTarget: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(th.knowledge, "mixtape"), 0o750); err != nil {
+		t.Fatalf("mkdir mixtape: %v", err)
+	}
+	if err := os.Symlink(outsideTarget, filepath.Join(th.knowledge, "mixtape", "routines.toml")); err != nil {
+		t.Fatalf("symlink hub routines.toml: %v", err)
+	}
+	patchReq := newReq(http.MethodPatch, "/api/admin/routines/settings", bytes.NewReader([]byte(`{"t3_backup":true}`)))
+	patchReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	patchRec := th.do(patchReq)
+	if patchRec.Code == http.StatusOK {
+		t.Fatalf("expected PATCH settings to refuse symlinked routines.toml, got 200 body=%s", patchRec.Body.String())
+	}
+	after, err := os.ReadFile(outsideTarget) //nolint:gosec // test verifies outside file untouched
+	if err != nil {
+		t.Fatalf("read outsideTarget: %v", err)
+	}
+	if string(after) != "untouched\n" {
+		t.Fatalf("SaveRoutineSettings modified symlink target: %q", string(after))
+	}
+}
+
+func TestAPIRoutinesConcurrentDeleteInvalidOrMismatchedConfigAndSyncRace(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	paired, err := th.state.Writer.Clients.Pair("race-box", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+
+	rtInvalid := sampleRemoteRoutine("race-box", "Corrupt Config Task", "task-bad", "Prompt A.\n", "")
+	rtMismatch := sampleRemoteRoutine("race-box", "Mismatched Machine Task", "task-mis", "Prompt B.\n", "")
+	rtKeep := sampleRemoteRoutine("race-box", "Survivor Task", "task-keep", "Prompt C.\n", "")
+
+	// Seed all three routines into git and <stateDir>/routines/t3-race-box.json.
+	seedSnap := coreroutines.RemoteSnapshot{
+		Source:            coreroutines.SourceT3,
+		Machine:           "race-box",
+		FetchedAt:         1700001000,
+		CompleteInventory: true,
+		Routines:          []coreroutines.RemoteRoutine{rtInvalid, rtMismatch, rtKeep},
+	}
+	seedReq := newReq(http.MethodPost, "/api/routines/sync", bytes.NewReader(mustMarshalJSON(t, RoutineSyncRequest{Snapshot: seedSnap})))
+	seedReq.Header.Set("Authorization", "Bearer "+paired.Token)
+	if rec := th.do(seedReq); rec.Code != http.StatusOK {
+		t.Fatalf("seed sync status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 1. Corrupt rtInvalid's routine.toml so HandleAdminRoutineDelete cannot parse a source key (lockedKey == "").
+	invalidCfgPath := filepath.Join(th.knowledge, "routines", string(rtInvalid.Slug), "routine.toml")
+	if wErr := os.WriteFile(invalidCfgPath, []byte("not valid toml ===\n"), 0o600); wErr != nil {
+		t.Fatalf("corrupt routine.toml: %v", wErr)
+	}
+
+	// 2. Hand-edit rtMismatch's routine.toml to point at a different machine so lockedKey != st.SourceKey.
+	misCfg := rtMismatch.Config
+	misCfg.Machine = "other-machine"
+	misTOML, fErr := coreroutines.FormatRoutineConfig(misCfg)
+	if fErr != nil {
+		t.Fatalf("format mismatched config: %v", fErr)
+	}
+	misCfgPath := filepath.Join(th.knowledge, "routines", string(rtMismatch.Slug), "routine.toml")
+	if wErr := os.WriteFile(misCfgPath, []byte(misTOML), 0o600); wErr != nil {
+		t.Fatalf("write mismatched routine.toml: %v", wErr)
+	}
+	runGitOutput(t, th.knowledge, "add",
+		filepath.Join("routines", string(rtInvalid.Slug), "routine.toml"),
+		filepath.Join("routines", string(rtMismatch.Slug), "routine.toml"),
+	)
+	runGitOutput(t, th.knowledge, "commit", "-m", "Hand-edit routine.toml files")
+
+	// Concurrently delete both routines while racing POST /api/routines/sync on the same source.
+	syncSnap := coreroutines.RemoteSnapshot{
+		Source:            coreroutines.SourceT3,
+		Machine:           "race-box",
+		FetchedAt:         1700001100,
+		CompleteInventory: true,
+		Routines:          []coreroutines.RemoteRoutine{rtKeep},
+	}
+
+	var wg sync.WaitGroup
+	for _, delSlug := range []kernel.Slug{rtInvalid.Slug, rtMismatch.Slug} {
+		wg.Add(1)
+		go func(slug kernel.Slug) {
+			defer wg.Done()
+			req := newReq(http.MethodDelete, "/api/admin/routines/"+string(slug), nil)
+			req.Header.Set("Authorization", "Bearer "+th.cliToken)
+			rec := th.do(req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("DELETE %s status=%d body=%s", slug, rec.Code, rec.Body.String())
+			}
+		}(delSlug)
+	}
+	for i := range 4 {
+		wg.Add(1)
+		go func(iter int) {
+			defer wg.Done()
+			snap := syncSnap
+			snap.FetchedAt += int64(iter + 1)
+			req := newReq(http.MethodPost, "/api/routines/sync", bytes.NewReader(mustMarshalJSON(t, RoutineSyncRequest{Snapshot: snap})))
+			req.Header.Set("Authorization", "Bearer "+paired.Token)
+			rec := th.do(req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("concurrent sync %d status=%d body=%s", iter, rec.Code, rec.Body.String())
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Verify survivor routine remains tracked in state and both deleted folders are gone.
+	st, ok, lErr := th.state.RoutineStates.Load(kernel.Slug("t3-race-box"))
+	if lErr != nil || !ok {
+		t.Fatalf("load state after concurrent delete+sync: ok=%t err=%v", ok, lErr)
+	}
+	if _, kept := st.Routines[rtKeep.Slug]; !kept {
+		t.Fatalf("survivor routine %q missing from state after concurrent delete+sync: %+v", rtKeep.Slug, st.Routines)
+	}
+	for _, gone := range []kernel.Slug{rtInvalid.Slug, rtMismatch.Slug} {
+		if _, statErr := os.Lstat(filepath.Join(th.knowledge, "routines", string(gone))); !os.IsNotExist(statErr) {
+			t.Fatalf("expected deleted routine dir %q removed, got %v", gone, statErr)
+		}
 	}
 }
 

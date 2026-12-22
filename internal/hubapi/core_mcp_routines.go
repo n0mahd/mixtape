@@ -288,7 +288,10 @@ func (s *State) readAgentRoutine(cat *catalog.StoreCatalog, agentRaw, slugRaw st
 		return toolErr("not found", fmt.Sprintf("Agent workspace %q was not found.", agentSlug))
 	}
 
-	trimmedSlug := strings.TrimSuffix(slugRaw, ".md")
+	trimmedSlug := slugRaw
+	if len(trimmedSlug) > 3 && strings.EqualFold(trimmedSlug[len(trimmedSlug)-3:], ".md") {
+		trimmedSlug = trimmedSlug[:len(trimmedSlug)-3]
+	}
 	var matched *coreagents.WorkspaceFile
 	for i := range ws.Routines {
 		rf := &ws.Routines[i]
@@ -304,7 +307,7 @@ func (s *State) readAgentRoutine(cat *catalog.StoreCatalog, agentRaw, slugRaw st
 
 	body := string(matched.Body.Raw())
 	if _, hasSecret := secret.FirstLine(body); hasSecret {
-		return toolErr("secret refused", "Routine content appears to contain a secret and is withheld.")
+		return toolErr("secret detected", "Routine content appears to contain a secret and is withheld.")
 	}
 
 	resp := map[string]any{
@@ -341,6 +344,15 @@ func (s *State) readGlobalRoutine(cat *catalog.StoreCatalog, slugRaw string) Too
 		return toolErr("not found", fmt.Sprintf("Routine %q was not found.", slug))
 	}
 
+	// Defense-in-depth: validate and format config before returning so an
+	// in-memory catalog entry can never leak secret-bearing config fields.
+	if err := rv.Config.Validate(); err != nil {
+		return toolErr("secret detected", "Routine routine.toml appears invalid or secret-bearing and is withheld.")
+	}
+	if _, err := coreroutines.FormatRoutineConfig(rv.Config); err != nil {
+		return toolErr("secret detected", "Routine routine.toml appears to contain a secret and is withheld.")
+	}
+
 	promptText := ""
 	promptSHA := ""
 	var promptFlags []scan.Flag
@@ -350,7 +362,7 @@ func (s *State) readGlobalRoutine(cat *catalog.StoreCatalog, slugRaw string) Too
 		promptFlags = rv.Prompt.Flags
 	}
 	if _, hasSecret := secret.FirstLine(promptText); hasSecret {
-		return toolErr("secret refused", "Routine PROMPT.md appears to contain a secret and is withheld.")
+		return toolErr("secret detected", "Routine PROMPT.md appears to contain a secret and is withheld.")
 	}
 
 	resp := map[string]any{
@@ -371,7 +383,7 @@ func (s *State) readGlobalRoutine(cat *catalog.StoreCatalog, slugRaw string) Too
 	if rv.GateScript != nil {
 		gateText := string(rv.GateScript.Body.Raw())
 		if _, hasSecret := secret.FirstLine(gateText); hasSecret {
-			return toolErr("secret refused", "Routine gate.sh appears to contain a secret and is withheld.")
+			return toolErr("secret detected", "Routine gate.sh appears to contain a secret and is withheld.")
 		}
 		resp["gate_script"] = map[string]any{
 			"rel_path":              coreroutines.GateScriptFile,
