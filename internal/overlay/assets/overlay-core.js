@@ -1076,10 +1076,17 @@ function inferThreadPhase(thread, nowMs = Date.now()) {
   const prs = Array.isArray(thread.pull_requests) ? thread.pull_requests : [];
   const hasMergedPr = prs.some((p) => p && p.state === "merged");
   const hasOpenPr = prs.some((p) => p && p.state === "open");
+  const hasRunningSubagents = Number((thread.subagent_counts && thread.subagent_counts.running) || 0) > 0;
   if (hasMergedPr && (thread.unsettled || status !== "completed")) {
     return "merged_awaiting_deploy";
   }
-  if (status === "active" || status === "failed") {
+  if (
+    status === "active" ||
+    status === "waiting" ||
+    status === "waiting_for_children" ||
+    hasRunningSubagents ||
+    status === "failed"
+  ) {
     return "working";
   }
   if (hasOpenPr && (status === "idle" || status === "completed" || status === "waiting_on_you")) {
@@ -1317,8 +1324,21 @@ export function groupBoardWork(board, { projectFilter = "all", nowMs = Date.now(
     });
   }
 
-  // Sort working items: failed/blocked first, then active, then most recently updated.
-  const workRank = (it) => (it.isFailed ? 0 : it.isBlocked ? 1 : it.status === "active" ? 2 : 3);
+  // Sort working items: failed/blocked first, then active/waiting/running subagents, then most recently updated.
+  const workRank = (it) => {
+    if (it.isFailed) return 0;
+    if (it.isBlocked) return 1;
+    const st = String(it.status || "").toLowerCase();
+    if (
+      st === "active" ||
+      st === "waiting" ||
+      st === "waiting_for_children" ||
+      Number((it.subagentCounts && it.subagentCounts.running) || 0) > 0
+    ) {
+      return 2;
+    }
+    return 3;
+  };
   const byUpdatedDesc = (a, b) => {
     const ta = parseBoardTimestampMs(a.updatedAt) || 0;
     const tb = parseBoardTimestampMs(b.updatedAt) || 0;

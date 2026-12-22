@@ -2009,3 +2009,418 @@ PRAGMA wal_checkpoint(TRUNCATE);
 		}
 	}
 }
+
+func TestWaitingAndSubagentCoordinatorThreadsMarkedActive(t *testing.T) {
+	sqlite3Bin := FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 CLI not installed in test environment")
+	}
+
+	tmp := t.TempDir()
+	userdata := filepath.Join(tmp, "t3-userdata")
+	ws := filepath.Join(tmp, "workspace-repo")
+	if err := os.MkdirAll(userdata, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(userdata, "statev2.sqlite")
+	schemaAndData := fmt.Sprintf(`
+CREATE TABLE projection_projects (
+  project_id TEXT PRIMARY KEY,
+  title TEXT,
+  workspace_root TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT
+);
+CREATE TABLE orchestration_v2_projection_threads (
+  thread_id TEXT PRIMARY KEY,
+  project_id TEXT,
+  title TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT,
+  payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_runs (
+  run_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  status TEXT,
+  ordinal INTEGER,
+  completed_at TEXT
+);
+CREATE TABLE orchestration_v2_projection_subagents (
+  subagent_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  status TEXT
+);
+CREATE TABLE orchestration_v2_projection_runtime_requests (
+  runtime_request_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  kind TEXT,
+  status TEXT,
+  created_at TEXT,
+  payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_turn_items (
+  turn_item_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  type TEXT,
+  status TEXT,
+  updated_at TEXT,
+  payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_messages (
+  message_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  role TEXT,
+  created_at TEXT,
+  payload_json TEXT
+);
+
+INSERT INTO projection_projects VALUES ('proj-1', 'Mixtape', '%s', '2026-12-20T01:00:00.000Z', NULL, NULL);
+
+-- 1. Coordinator with completed run + live subagent row + question-like assistant message:
+--    must be promoted to ThreadActive and NOT classified as assistant_question.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-parent-subagent', 'proj-1', 'Coordinator with running subagent', '2026-12-20T01:30:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:20:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-ps', 'thr-parent-subagent', 'completed', 1, '2026-12-20T01:29:00.000Z');
+INSERT INTO orchestration_v2_projection_subagents VALUES ('sub-live-1', 'thr-parent-subagent', 'running');
+INSERT INTO orchestration_v2_projection_messages VALUES (
+  'msg-ps', 'thr-parent-subagent', 'assistant', '2026-12-20T01:29:00.000Z',
+  '{"text":"Dispatched worker subagent. Should we merge once green?\n\n- **Option A**: Auto-merge\n- **Option B**: Wait for review"}'
+);
+
+-- 2. Coordinator with completed run + active child thread in lineage (no subagent table row):
+--    must be promoted to ThreadActive.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-parent-child', 'proj-1', 'Coordinator with active child thread', '2026-12-20T01:28:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:18:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-pc', 'thr-parent-child', 'completed', 1, '2026-12-20T01:27:00.000Z');
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-child-active', 'proj-1', 'Child worker', '2026-12-20T01:28:30.000Z', NULL, NULL,
+  '{"lineage":{"parentThreadId":"thr-parent-child","rootThreadId":"thr-parent-child","relationshipToParent":"subagent"},"unsettledAt":"2026-12-20T01:27:30.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-ca', 'thr-child-active', 'running', 1, NULL);
+
+-- 3. Thread with run status 'waiting' and zero blockers -> ThreadActive.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-waiting-clean', 'proj-1', 'Waiting run no blockers', '2026-12-20T01:26:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:25:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-wc', 'thr-waiting-clean', 'waiting', 1, NULL);
+
+-- 4. Thread with run status 'waiting_for_children' and zero blockers -> ThreadActive.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-waiting-children', 'proj-1', 'Waiting for children', '2026-12-20T01:25:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:24:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-wfc', 'thr-waiting-children', 'waiting_for_children', 1, NULL);
+
+-- 5. Thread with secret_request blocker stays ThreadWaitingOnYou.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-secret-blocker', 'proj-1', 'Secret blocker', '2026-12-20T01:24:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:23:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-sb', 'thr-secret-blocker', 'waiting', 1, NULL);
+INSERT INTO orchestration_v2_projection_runtime_requests VALUES (
+  'req-sb', 'thr-secret-blocker', 'secret', 'pending', '2026-12-20T01:24:00.000Z',
+  '{"title":"Deploy Token","reason":"Needed to push"}'
+);
+
+-- 6. Thread with approval_request blocker (even with running subagent) stays ThreadWaitingOnYou.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-approval-blocker', 'proj-1', 'Approval blocker', '2026-12-20T01:23:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:22:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-ab', 'thr-approval-blocker', 'completed', 1, '2026-12-20T01:22:30.000Z');
+INSERT INTO orchestration_v2_projection_subagents VALUES ('sub-ab-1', 'thr-approval-blocker', 'running');
+INSERT INTO orchestration_v2_projection_turn_items VALUES (
+  'ti-ab', 'thr-approval-blocker', 'approval_request', 'pending', '2026-12-20T01:23:00.000Z',
+  '{"requestId":"req-ab","title":"Approve shell command"}'
+);
+
+-- 7. Thread with failed run (even with running subagent) stays ThreadFailed.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-failed-subagent', 'proj-1', 'Failed with subagent', '2026-12-20T01:21:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:20:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-fs', 'thr-failed-subagent', 'failed', 1, '2026-12-20T01:21:00.000Z');
+INSERT INTO orchestration_v2_projection_subagents VALUES ('sub-fs-1', 'thr-failed-subagent', 'running');
+
+-- 8. Active "fork" child must NOT promote its completed parent to ThreadActive;
+--    parent with a question-like assistant message must still classify assistant_question.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-parent-fork', 'proj-1', 'Parent with active fork', '2026-12-20T01:20:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:19:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-pf', 'thr-parent-fork', 'completed', 1, '2026-12-20T01:19:30.000Z');
+INSERT INTO orchestration_v2_projection_messages VALUES (
+  'msg-pf', 'thr-parent-fork', 'assistant', '2026-12-20T01:19:30.000Z',
+  '{"text":"Forked an experiment branch. Which rollout strategy should we pick?\n\n- **Option A**: Canary\n- **Option B**: Blue-green"}'
+);
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-child-fork', 'proj-1', 'Forked experiment', '2026-12-20T01:20:30.000Z', NULL, NULL,
+  '{"lineage":{"parentThreadId":"thr-parent-fork","rootThreadId":"thr-parent-fork","relationshipToParent":"fork"},"unsettledAt":"2026-12-20T01:20:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-cf', 'thr-child-fork', 'running', 1, NULL);
+
+-- 9. 2-hop active grandchild promotes both completed mid-subagent and root coordinator.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-grand-root', 'proj-1', 'Root coordinator', '2026-12-20T01:17:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:16:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-gr', 'thr-grand-root', 'completed', 1, '2026-12-20T01:16:30.000Z');
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-grand-mid', 'proj-1', 'Mid subagent', '2026-12-20T01:17:30.000Z', NULL, NULL,
+  '{"lineage":{"parentThreadId":"thr-grand-root","rootThreadId":"thr-grand-root","relationshipToParent":"subagent"},"unsettledAt":"2026-12-20T01:17:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-gm', 'thr-grand-mid', 'completed', 1, '2026-12-20T01:17:20.000Z');
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-grand-leaf', 'proj-1', 'Active grandchild', '2026-12-20T01:18:00.000Z', NULL, NULL,
+  '{"lineage":{"parentThreadId":"thr-grand-mid","rootThreadId":"thr-grand-root","relationshipToParent":"subagent"},"unsettledAt":"2026-12-20T01:17:45.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-gl', 'thr-grand-leaf', 'running', 1, NULL);
+
+-- 10. Mixed-case subagent status ('Running') still promotes parent and suppresses assistant_question.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-mixed-case-sub', 'proj-1', 'Mixed case subagent parent', '2026-12-20T01:15:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:14:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-mcs', 'thr-mixed-case-sub', 'completed', 1, '2026-12-20T01:14:30.000Z');
+INSERT INTO orchestration_v2_projection_subagents VALUES ('sub-mcs-1', 'thr-mixed-case-sub', 'Running');
+INSERT INTO orchestration_v2_projection_messages VALUES (
+  'msg-mcs', 'thr-mixed-case-sub', 'assistant', '2026-12-20T01:14:30.000Z',
+  '{"text":"Started worker. Should we deploy tonight?\n\n- **Option A**: Yes\n- **Option B**: Wait"}'
+);
+`, strings.ReplaceAll(ws, "'", "''"))
+
+	ctx := context.Background()
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	initCmd := exec.CommandContext(ctx, sqlite3Bin, dbPath)
+	initCmd.Stdin = strings.NewReader(schemaAndData)
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 seed failed: %v: %s", err, string(out))
+	}
+
+	report, err := CollectMachineBoard(ctx, CollectorConfig{
+		T3UserdataDir: userdata,
+		MachineID:     "devbox-1",
+		MachineName:   "Dev Box 1",
+		SQLite3Bin:    sqlite3Bin,
+		SQLiteTimeout: DefaultSQLiteTimeout,
+		Now:           func() time.Time { return time.Date(2026, 12, 20, 1, 35, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("CollectMachineBoard failed: %v", err)
+	}
+
+	byID := make(map[string]coreboard.Thread, len(report.Threads))
+	for _, th := range report.Threads {
+		byID[th.ThreadID] = th
+	}
+
+	wantStatus := map[string]coreboard.ThreadStatus{
+		"thr-parent-subagent":  coreboard.ThreadActive,
+		"thr-parent-child":     coreboard.ThreadActive,
+		"thr-child-active":     coreboard.ThreadActive,
+		"thr-waiting-clean":    coreboard.ThreadActive,
+		"thr-waiting-children": coreboard.ThreadActive,
+		"thr-secret-blocker":   coreboard.ThreadWaitingOnYou,
+		"thr-approval-blocker": coreboard.ThreadWaitingOnYou,
+		"thr-failed-subagent":  coreboard.ThreadFailed,
+		"thr-parent-fork":      coreboard.ThreadWaitingOnYou,
+		"thr-child-fork":       coreboard.ThreadActive,
+		"thr-grand-root":       coreboard.ThreadActive,
+		"thr-grand-mid":        coreboard.ThreadActive,
+		"thr-grand-leaf":       coreboard.ThreadActive,
+		"thr-mixed-case-sub":   coreboard.ThreadActive,
+	}
+	for tid, want := range wantStatus {
+		th, ok := byID[tid]
+		if !ok {
+			t.Fatalf("missing thread %s in report", tid)
+		}
+		if th.Status != want {
+			t.Errorf("thread %s status = %q, want %q (blockers=%+v, subagents=%+v)", tid, th.Status, want, th.Blockers, th.SubagentCounts)
+		}
+	}
+
+	if len(byID["thr-parent-subagent"].Blockers) != 0 {
+		t.Errorf("thr-parent-subagent must not be falsely classified as assistant_question: blockers=%+v", byID["thr-parent-subagent"].Blockers)
+	}
+	if len(byID["thr-mixed-case-sub"].Blockers) != 0 {
+		t.Errorf("thr-mixed-case-sub must not be falsely classified as assistant_question: blockers=%+v", byID["thr-mixed-case-sub"].Blockers)
+	}
+	for _, need := range report.WaitingOnYou {
+		if (need.ThreadID == "thr-parent-subagent" || need.ThreadID == "thr-mixed-case-sub") &&
+			need.Kind == coreboard.BlockerAssistantQuestion {
+			t.Errorf("%s leaked into WaitingOnYou as assistant_question: %+v", need.ThreadID, need)
+		}
+	}
+
+	// Verify active fork child did NOT suppress parent's assistant_question classification.
+	foundForkParentQuestion := false
+	for _, b := range byID["thr-parent-fork"].Blockers {
+		if b.Kind == coreboard.BlockerAssistantQuestion {
+			foundForkParentQuestion = true
+		}
+	}
+	if !foundForkParentQuestion {
+		t.Errorf("thr-parent-fork should still classify as assistant_question when only a fork child is active: blockers=%+v", byID["thr-parent-fork"].Blockers)
+	}
+}
+
+func TestIndexSnapshotSubagentPromotionGuards(t *testing.T) {
+	t.Parallel()
+
+	strPtr := func(s string) *string { return &s }
+	nowISO := "2026-12-20T01:35:00Z"
+
+	snap := T3SqliteSnapshot{
+		Threads: []RawThread{
+			// 1. Parent + active "fork" child -> parent stays completed.
+			{ThreadID: "thr-fork-parent", ProjectID: "p1", Title: "Fork parent", UpdatedAt: "2026-12-20T01:20:00Z"},
+			{
+				ThreadID:       "thr-fork-child",
+				ProjectID:      "p1",
+				Title:          "Fork child",
+				UpdatedAt:      "2026-12-20T01:21:00Z",
+				ParentThreadID: strPtr("thr-fork-parent"),
+				Relationship:   strPtr("fork"),
+			},
+
+			// 2. Parent + settled active subagent child -> parent stays completed.
+			{ThreadID: "thr-settled-parent", ProjectID: "p1", Title: "Settled child parent", UpdatedAt: "2026-12-20T01:20:00Z"},
+			{
+				ThreadID:        "thr-settled-child",
+				ProjectID:       "p1",
+				Title:           "Settled child",
+				UpdatedAt:       "2026-12-20T01:21:00Z",
+				ParentThreadID:  strPtr("thr-settled-parent"),
+				Relationship:    strPtr("subagent"),
+				SettledOverride: strPtr("settled"),
+			},
+
+			// 3. Parent + actively snoozed subagent child -> parent stays completed.
+			{ThreadID: "thr-snoozed-parent", ProjectID: "p1", Title: "Snoozed child parent", UpdatedAt: "2026-12-20T01:20:00Z"},
+			{
+				ThreadID:       "thr-snoozed-child",
+				ProjectID:      "p1",
+				Title:          "Snoozed child",
+				UpdatedAt:      "2026-12-20T01:21:00Z",
+				ParentThreadID: strPtr("thr-snoozed-parent"),
+				Relationship:   strPtr("subagent"),
+				SnoozedUntil:   strPtr("2026-12-20T02:00:00Z"),
+			},
+
+			// 4. 2-hop active grandchild -> promotes middle and root.
+			{ThreadID: "thr-2hop-root", ProjectID: "p1", Title: "2-hop root", UpdatedAt: "2026-12-20T01:20:00Z"},
+			{
+				ThreadID:       "thr-2hop-mid",
+				ProjectID:      "p1",
+				Title:          "2-hop mid",
+				UpdatedAt:      "2026-12-20T01:21:00Z",
+				ParentThreadID: strPtr("thr-2hop-root"),
+				Relationship:   strPtr("subagent"),
+			},
+			{
+				ThreadID:       "thr-2hop-leaf",
+				ProjectID:      "p1",
+				Title:          "2-hop leaf",
+				UpdatedAt:      "2026-12-20T01:22:00Z",
+				ParentThreadID: strPtr("thr-2hop-mid"),
+				Relationship:   strPtr("subagent"),
+			},
+
+			// 5. 2-hop active grandchild through a settled middle ancestor -> root stays completed.
+			{ThreadID: "thr-blocked-root", ProjectID: "p1", Title: "Blocked root", UpdatedAt: "2026-12-20T01:20:00Z"},
+			{
+				ThreadID:        "thr-blocked-mid",
+				ProjectID:       "p1",
+				Title:           "Settled mid",
+				UpdatedAt:       "2026-12-20T01:21:00Z",
+				ParentThreadID:  strPtr("thr-blocked-root"),
+				Relationship:    strPtr("subagent"),
+				SettledOverride: strPtr("settled"),
+			},
+			{
+				ThreadID:       "thr-blocked-leaf",
+				ProjectID:      "p1",
+				Title:          "Active leaf under settled mid",
+				UpdatedAt:      "2026-12-20T01:22:00Z",
+				ParentThreadID: strPtr("thr-blocked-mid"),
+				Relationship:   strPtr("subagent"),
+			},
+
+			// 6. Cyclic parent chain (A -> B -> A) must terminate cleanly without looping.
+			{
+				ThreadID:       "thr-cycle-a",
+				ProjectID:      "p1",
+				Title:          "Cycle A",
+				UpdatedAt:      "2026-12-20T01:20:00Z",
+				ParentThreadID: strPtr("thr-cycle-b"),
+				Relationship:   strPtr("subagent"),
+			},
+			{
+				ThreadID:       "thr-cycle-b",
+				ProjectID:      "p1",
+				Title:          "Cycle B",
+				UpdatedAt:      "2026-12-20T01:21:00Z",
+				ParentThreadID: strPtr("thr-cycle-a"),
+				Relationship:   strPtr("subagent"),
+			},
+		},
+		LatestRuns: []RawLatestRun{
+			{ThreadID: "thr-fork-parent", RunID: "r1", Status: "completed"},
+			{ThreadID: "thr-fork-child", RunID: "r2", Status: "running"},
+			{ThreadID: "thr-settled-parent", RunID: "r3", Status: "completed"},
+			{ThreadID: "thr-settled-child", RunID: "r4", Status: "running"},
+			{ThreadID: "thr-snoozed-parent", RunID: "r5", Status: "completed"},
+			{ThreadID: "thr-snoozed-child", RunID: "r6", Status: "running"},
+			{ThreadID: "thr-2hop-root", RunID: "r7", Status: "completed"},
+			{ThreadID: "thr-2hop-mid", RunID: "r8", Status: "completed"},
+			{ThreadID: "thr-2hop-leaf", RunID: "r9", Status: "running"},
+			{ThreadID: "thr-blocked-root", RunID: "r10", Status: "completed"},
+			{ThreadID: "thr-blocked-mid", RunID: "r11", Status: "completed"},
+			{ThreadID: "thr-blocked-leaf", RunID: "r12", Status: "running"},
+			{ThreadID: "thr-cycle-a", RunID: "r13", Status: "completed"},
+			{ThreadID: "thr-cycle-b", RunID: "r14", Status: "running"},
+		},
+	}
+
+	threads, _ := collectThreads(&snap, "", map[string]bool{"p1": true}, nowISO)
+	byID := make(map[string]coreboard.Thread, len(threads))
+	for _, th := range threads {
+		byID[th.ThreadID] = th
+	}
+
+	want := map[string]coreboard.ThreadStatus{
+		"thr-fork-parent":    coreboard.ThreadCompleted,
+		"thr-fork-child":     coreboard.ThreadActive,
+		"thr-settled-parent": coreboard.ThreadCompleted,
+		"thr-snoozed-parent": coreboard.ThreadCompleted,
+		"thr-2hop-root":      coreboard.ThreadActive,
+		"thr-2hop-mid":       coreboard.ThreadActive,
+		"thr-2hop-leaf":      coreboard.ThreadActive,
+		"thr-blocked-root":   coreboard.ThreadCompleted,
+		"thr-blocked-leaf":   coreboard.ThreadActive,
+		"thr-cycle-a":        coreboard.ThreadActive,
+		"thr-cycle-b":        coreboard.ThreadActive,
+	}
+	for tid, wantStatus := range want {
+		th, ok := byID[tid]
+		if !ok {
+			t.Fatalf("missing thread %s", tid)
+		}
+		if th.Status != wantStatus {
+			t.Errorf("thread %s status = %q, want %q", tid, th.Status, wantStatus)
+		}
+	}
+}

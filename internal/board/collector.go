@@ -230,24 +230,34 @@ func collectProjects(ctx context.Context, rawProjects []RawProject, sqlite3Bin s
 }
 
 type threadIndexes struct {
-	latestRuns           map[string]string
-	subagentCounts       map[string]coreboard.SubagentCounts
-	reqsByThread         map[string][]*RawRuntimeRequest
-	blockerItemsByThread map[string][]*RawBlockerTurnItem
-	htmlRendersByThread  map[string][]*RawHTMLRender
-	assistantByThread    map[string]*RawAssistantMessage
-	threadMsgsByThread   map[string][]*RawThreadMessage
+	latestRuns             map[string]string
+	subagentCounts         map[string]coreboard.SubagentCounts
+	parentsWithActiveChild map[string]bool
+	reqsByThread           map[string][]*RawRuntimeRequest
+	blockerItemsByThread   map[string][]*RawBlockerTurnItem
+	htmlRendersByThread    map[string][]*RawHTMLRender
+	assistantByThread      map[string]*RawAssistantMessage
+	threadMsgsByThread     map[string][]*RawThreadMessage
 }
 
-func indexSnapshot(snap *T3SqliteSnapshot) threadIndexes {
+const maxSubagentAncestorHops = 16
+
+func isEligibleBoardThread(raw *RawThread, nowISO string) bool {
+	return coreboard.IsValidT3ID(raw.ThreadID) &&
+		!coreboard.IsThreadSettled(raw.SettledOverride, raw.SettledAt, raw.UnsettledAt) &&
+		!coreboard.IsActivelySnoozed(raw.SnoozedUntil, nowISO)
+}
+
+func indexSnapshot(snap *T3SqliteSnapshot, nowISO string) threadIndexes {
 	idx := threadIndexes{
-		latestRuns:           make(map[string]string, len(snap.LatestRuns)),
-		subagentCounts:       make(map[string]coreboard.SubagentCounts, len(snap.SubagentCounts)),
-		reqsByThread:         make(map[string][]*RawRuntimeRequest),
-		blockerItemsByThread: make(map[string][]*RawBlockerTurnItem),
-		htmlRendersByThread:  make(map[string][]*RawHTMLRender),
-		assistantByThread:    make(map[string]*RawAssistantMessage, len(snap.AssistantMessages)),
-		threadMsgsByThread:   make(map[string][]*RawThreadMessage),
+		latestRuns:             make(map[string]string, len(snap.LatestRuns)),
+		subagentCounts:         make(map[string]coreboard.SubagentCounts, len(snap.SubagentCounts)),
+		parentsWithActiveChild: make(map[string]bool),
+		reqsByThread:           make(map[string][]*RawRuntimeRequest),
+		blockerItemsByThread:   make(map[string][]*RawBlockerTurnItem),
+		htmlRendersByThread:    make(map[string][]*RawHTMLRender),
+		assistantByThread:      make(map[string]*RawAssistantMessage, len(snap.AssistantMessages)),
+		threadMsgsByThread:     make(map[string][]*RawThreadMessage),
 	}
 	for _, r := range snap.LatestRuns {
 		idx.latestRuns[r.ThreadID] = r.Status
@@ -258,6 +268,47 @@ func indexSnapshot(snap *T3SqliteSnapshot) threadIndexes {
 			Completed: s.Completed,
 			Failed:    s.Failed,
 			Total:     s.Total,
+		}
+	}
+	eligibleByID := make(map[string]*RawThread, len(snap.Threads))
+	for i := range snap.Threads {
+		t := &snap.Threads[i]
+		if !isEligibleBoardThread(t, nowISO) {
+			continue
+		}
+		if _, exists := eligibleByID[t.ThreadID]; !exists {
+			eligibleByID[t.ThreadID] = t
+		}
+	}
+	for i := range snap.Threads {
+		child := &snap.Threads[i]
+		if !isEligibleBoardThread(child, nowISO) {
+			continue
+		}
+		if runStatus, hasRun := idx.latestRuns[child.ThreadID]; mapRunStatus(runStatus, hasRun) != coreboard.ThreadActive &&
+			idx.subagentCounts[child.ThreadID].Running == 0 {
+			continue
+		}
+		visited := map[string]bool{child.ThreadID: true}
+		cur := child
+		for hops := 0; hops < maxSubagentAncestorHops; hops++ {
+			if cur.Relationship != nil && *cur.Relationship != "subagent" {
+				break
+			}
+			if cur.ParentThreadID == nil {
+				break
+			}
+			parentID := *cur.ParentThreadID
+			if !coreboard.IsValidT3ID(parentID) || parentID == cur.ThreadID || visited[parentID] {
+				break
+			}
+			parent, ok := eligibleByID[parentID]
+			if !ok {
+				break
+			}
+			idx.parentsWithActiveChild[parentID] = true
+			visited[parentID] = true
+			cur = parent
 		}
 	}
 	for i := range snap.RuntimeRequests {
@@ -284,7 +335,7 @@ func indexSnapshot(snap *T3SqliteSnapshot) threadIndexes {
 }
 
 func collectThreads(snap *T3SqliteSnapshot, attDir string, projectHasBoard map[string]bool, nowISO string) ([]coreboard.Thread, map[string][]byte) {
-	idx := indexSnapshot(snap)
+	idx := indexSnapshot(snap, nowISO)
 	threads := []coreboard.Thread{}
 	contexts := make(map[string][]byte)
 	seen := make(map[string]bool)
@@ -292,9 +343,7 @@ func collectThreads(snap *T3SqliteSnapshot, attDir string, projectHasBoard map[s
 	for i := range snap.Threads {
 		raw := &snap.Threads[i]
 		if len(threads) >= coreboard.MaxThreads ||
-			!coreboard.IsValidT3ID(raw.ThreadID) ||
-			coreboard.IsThreadSettled(raw.SettledOverride, raw.SettledAt, raw.UnsettledAt) ||
-			coreboard.IsActivelySnoozed(raw.SnoozedUntil, nowISO) ||
+			!isEligibleBoardThread(raw, nowISO) ||
 			seen[raw.ThreadID] {
 			continue
 		}
@@ -337,6 +386,10 @@ func buildBoardThread(raw *RawThread, idx *threadIndexes, attDir string, project
 	if len(blockers) == 0 {
 		runStatus, hasRun := idx.latestRuns[tid]
 		status = mapRunStatus(runStatus, hasRun)
+		if (status == coreboard.ThreadCompleted || status == coreboard.ThreadIdle) &&
+			(counts.Running > 0 || idx.parentsWithActiveChild[tid]) {
+			status = coreboard.ThreadActive
+		}
 	}
 
 	var assistantText *string
@@ -748,10 +801,8 @@ func mapRunStatus(status string, hasRun bool) coreboard.ThreadStatus {
 		return coreboard.ThreadIdle
 	}
 	switch strings.ToLower(status) {
-	case "running", "queued", "preparing", "starting":
+	case "running", "queued", "preparing", "starting", "waiting", "waiting_for_children":
 		return coreboard.ThreadActive
-	case "waiting":
-		return coreboard.ThreadWaitingOnYou
 	case "completed":
 		return coreboard.ThreadCompleted
 	case "failed":

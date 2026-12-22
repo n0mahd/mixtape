@@ -224,6 +224,13 @@ func boardMatchesMachine(selected, machineID string) bool {
 	return strings.EqualFold(selected, machineID)
 }
 
+func effectiveBoardThreadStatus(th board.Thread) board.ThreadStatus {
+	if (th.Status == board.ThreadCompleted || th.Status == board.ThreadIdle) && th.SubagentCounts.Running > 0 {
+		return board.ThreadActive
+	}
+	return th.Status
+}
+
 func boardThreadStatusMeta(status board.ThreadStatus) (statusClass, ledClass, tone, label string) {
 	switch status {
 	case board.ThreadActive:
@@ -513,7 +520,7 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 				}
 				latestHTML, earlier, totalTurns, truncated := s.hydrateBoardContext(rep.MachineID, th.ContextRef, fallback)
 				previews := s.buildBoardPreviews(rep.MachineID, th.Previews)
-				statusClass, ledClass, tone, statusLabel := boardThreadStatusMeta(th.Status)
+				statusClass, ledClass, tone, statusLabel := boardThreadStatusMeta(effectiveBoardThreadStatus(th))
 				runningThreads = append(runningThreads, webviews.BoardThreadItem{
 					ReaderKey:            fmt.Sprintf("thr:%s:%s", rep.MachineID, th.ThreadID),
 					ThreadID:             th.ThreadID,
