@@ -24,6 +24,8 @@ const DOCTOR_SCREENS = [
   "/mcp",
   "/mcp/activity",
   "/subagents",
+  "/agents",
+  "/routines",
   "/cookies",
   "/artifacts",
   "/machines",
@@ -172,8 +174,10 @@ async function cmdLaunch(runIdArg, argv) {
   }
 
   if (!flags["no-build"] || !fs.existsSync(BIN)) {
-    execFileSync("cargo", ["build", "-q", "-p", "mixtape-cli", "--bin", "mxtp"], {
+    fs.mkdirSync(path.dirname(BIN), { recursive: true });
+    execFileSync("go", ["build", "-trimpath", "-o", BIN, "./cmd/mxtp"], {
       cwd: REPO,
+      env: { ...process.env, CGO_ENABLED: "0" },
       stdio: "inherit",
     });
   }

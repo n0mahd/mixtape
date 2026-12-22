@@ -947,3 +947,68 @@ test("LocalMode PJAX syncs View live on Hub link across navigations, absence, an
     await owner.unroute("**/*", routeHandler);
   }
 });
+
+test("additional PJAX-safe rail routes (/routines, /cookies, /machines) swap without reload or double-fetch", async ({ owner }) => {
+  // Ensure Cookies is enabled so /cookies appears as a real rail link.
+  await owner.goto("/cookies");
+  const turnOn = owner.getByRole("button", { name: "Turn on…" });
+  if ((await turnOn.count()) > 0) {
+    await turnOn.click();
+    await expect(owner.getByRole("heading", { name: "Machines", level: 2 })).toBeVisible();
+  }
+
+  // Note: /agents and /artifacts PJAX upgrades are tracked separately (Track B);
+  // here we verify the PJAX-safe rail routes /routines, /cookies, and /machines.
+  const targets = [
+    { href: "/routines", titleRe: /Routines/i },
+    { href: "/cookies", titleRe: /Cookies/i },
+    { href: "/machines", titleRe: /Machines/i },
+  ];
+  const counts = Object.fromEntries(targets.map((t) => [t.href, 0]));
+  let counting = false;
+
+  const onReq = (req) => {
+    if (!counting || req.method() !== "GET") return;
+    const pathname = new URL(req.url()).pathname;
+    if (pathname in counts) counts[pathname]++;
+  };
+  owner.on("request", onReq);
+
+  try {
+    await owner.goto("/skills");
+    await expect(owner.locator("#main h1")).toHaveText(/Skills/i);
+    await owner.evaluate(() => {
+      window.__pjaxExtendedAlive = "yes";
+      // Evict any warmed cache entries so each click must issue exactly 1 GET (never 2).
+      document.dispatchEvent(new CustomEvent("mixtape:ui-event", { detail: { gen: 777777, resumed: false } }));
+    });
+    counting = true;
+
+    for (const stop of targets) {
+      await clickRailLink(owner, stop.href);
+      await expect(owner).toHaveURL(new RegExp(`${stop.href}$`));
+      await expect(owner.locator("#main h1")).toHaveText(stop.titleRe);
+      await expect(owner.locator(`#nav-rail a[href="${stop.href}"]`).first()).toHaveAttribute("aria-current", "page");
+      expect(await owner.evaluate(() => window.__pjaxExtendedAlive), `full reload happened on ${stop.href}`).toBe("yes");
+      expect(counts[stop.href], `expected exactly 1 GET (zero double-fetch) on ${stop.href}`).toBe(1);
+    }
+
+    // Back and Forward across /machines -> /cookies -> /routines keep the page alive.
+    await owner.goBack();
+    await expect(owner).toHaveURL(/\/cookies$/);
+    await expect(owner.locator("#main h1")).toHaveText(/Cookies/i);
+    expect(await owner.evaluate(() => window.__pjaxExtendedAlive)).toBe("yes");
+
+    await owner.goBack();
+    await expect(owner).toHaveURL(/\/routines$/);
+    await expect(owner.locator("#main h1")).toHaveText(/Routines/i);
+    expect(await owner.evaluate(() => window.__pjaxExtendedAlive)).toBe("yes");
+
+    await owner.goForward();
+    await expect(owner).toHaveURL(/\/cookies$/);
+    await expect(owner.locator("#main h1")).toHaveText(/Cookies/i);
+    expect(await owner.evaluate(() => window.__pjaxExtendedAlive)).toBe("yes");
+  } finally {
+    owner.off("request", onReq);
+  }
+});

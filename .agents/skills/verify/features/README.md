@@ -9,7 +9,7 @@ This directory is the maintained source for verifying every user-facing behavior
 - Launch an isolated Mixtape world with `.agents/skills/verify/bin/control-mixtape launch --run-id <id>` (builds `target/debug/mxtp`, seeds disposable `Knowledge`, `Skills`, and `Projects/shop` repos with bare remotes, starts `mxtp hub` + Tailscale-identity proxy + Chromium with a CDP virtual WebAuthn passkey, and completes first-run passkey enrolment).
 - Run `.agents/skills/verify/bin/control-mixtape doctor --run-id <id>` and require `ok: true` (exact `HEAD` build revision, live hub and daemon PIDs, 403 without Tailscale identity, 200 on core screens, isolated repos, 0 console/CSP errors).
 - Each run lives under `target/verify/<id>/` with its own Unix socket and free port, so concurrent runs never share state or touch the owner's real home or live hub.
-- Never drive a hub instance that was not started by this verification run (except the strictly read-only `journeys/live` check when `MIXTAPE_VERIFY_LIVE` is explicitly provided).
+- Never drive a hub instance that was not started by this verification run (except the strictly read-only `journeys/live` check when `MIXTAPE_LIVE_URL` or `MIXTAPE_VERIFY_LIVE` is explicitly provided).
 
 ## Driving conventions
 
@@ -21,7 +21,7 @@ This directory is the maintained source for verifying every user-facing behavior
 
 ## Proof and skip reporting
 
-- **Hard visual proof gate:** Unit tests and static code review **never** satisfy `$verify` for any user-visible surface. Any PR touching Hub UI, layout, CSS, Mixtape Desktop (`desktop/`), T3 Code Overlay (`t3_overlay/`), Herdr Desktop Overlay (`herdr_overlay.rs`), iOS (`ios/`), Public Site (`site/`), or Public Docs (`docs/`) MUST NOT be marked Ready, merged, or declared fixed until real-target PNG screenshots are captured and visually opened/inspected via `read_file` (see the Mandatory Surface Proof Matrix in `../SKILL.md`).
+- **Hard visual proof gate:** Unit tests and static code review **never** satisfy `$verify` for any user-visible surface. Any PR touching Hub UI, layout, CSS, Mixtape Desktop (`desktop/`), T3 Code Overlay (`internal/overlay/`), Herdr Desktop Overlay (`internal/overlay/herdr.go`), iOS (`ios/`), Public Site (`site/`), or Public Docs (`docs/`) MUST NOT be marked Ready, merged, or declared fixed until real-target PNG screenshots are captured and visually opened/inspected via `read_file` (see the Mandatory Surface Proof Matrix in `../SKILL.md`).
 - Capture both the user action and the resulting state, not only the final screen.
 - Hub UI proof includes an ARIA snapshot (`control-mixtape browser snapshot --aria --path ...`) and full-page PNG screenshots at desktop (`1366×900`) and phone (`390×844`) widths in **Light & Dark** with zero horizontal overflow (`horizontalOverflow: false`) and zero console/CSP errors, visually inspected via `read_file`.
 - Desktop, T3 Overlay, Herdr Overlay & iOS proof requires real-target window/simulator PNGs (`grim -g` on Hyprland/Wayland, `screencapture` on macOS, `herdr-app shot` for Herdr, iOS Simulator/device screenshots for iOS) — plus `document.fonts.check('16px "Alfa Slab One"')` and zero-CORS/CSP-error checks inside `t3code://app` for T3 Overlay — all visually inspected via `read_file`.
@@ -32,7 +32,7 @@ This directory is the maintained source for verifying every user-facing behavior
 
 ## Feature entry contract
 
-Each feature file starts with an H1 title and a short user-facing summary, keeps `## Routes` for `feature_map.rs` parity (every hub route as `` `METHOD /path` `` matching `internal/web/server.go`, `admin_api.rs`, `artifacts/pages.rs`, and `artifacts_api.rs`), and uses these core sections:
+Each feature file starts with an H1 title and a short user-facing summary, keeps `## Routes` for route-map parity (every hub route as `` `METHOD /path` `` matching `internal/web/server.go`, `internal/hubapi/admin_api.go`, `internal/web/artifacts_handlers.go`, and `internal/hubapi/artifacts_api.go`), and uses these core sections:
 
 1. `Sub-features` — user-visible behaviors, including error and edge states.
 2. `How to get to it (user POV)` — every user entry point (UI navigation, CLI, MCP).
@@ -69,8 +69,8 @@ Each feature file starts with an H1 title and a short user-facing summary, keeps
 
 ### Desktop, Overlay, Site & Docs
 - [Mixtape Desktop (`desktop/`)](./desktop.md) — two-process Go desktop app (`mixtape-desktop` daemon + `mixtape-desktop-ui` WebView child), native `/_desktop/this-machine` Hub tab inside the single `"hub"` webview, App themes, Herdr/T3 overlay toggles, 3-mode Hub Setup Wizard, local-Hub auto-pair/auto-heal, tray **Home**/**Reload** & stuck-document recovery, chromeless keyboard navigation, `control.sock`, and real-display PNG proof.
-- [T3 Code Overlay (`t3_overlay/`)](./t3-overlay.md) — Real T3 Code desktop app (`t3code://app`), 3 closed Shadow-DOM roots (top-left `MIXTAPE` brand button, **Home Work Board** stage + sandboxed `/__mixtape__/board-preview/~{grant}/{file}` embeds/lightbox, docked pill + drawer), console/CORS/CSP cleanliness, `Alfa Slab One` webfont check, shared `overlay-core.js`/`overlay-session.json`, and Light & Dark PNG proof.
-- [Herdr Desktop Overlay (`herdr_overlay.rs`)](./herdr-overlay.md) — Standalone GPUI `mods/mixtape-overlay/` mod (8 tabs), Mixtape Look (`mxtp themes apply herdr-desktop`) docked `Files | Changes | Mixtape` panel, shared `overlay-session.json`/`overlay-core.js`, and `herdr-app check`/`shot` Light & Dark PNG proof.
+- [T3 Code Overlay (`internal/overlay/`)](./t3-overlay.md) — Real T3 Code desktop app (`t3code://app`), 3 closed Shadow-DOM roots (top-left `MIXTAPE` brand button, **Home Work Board** stage + sandboxed `/__mixtape__/board-preview/~{grant}/{file}` embeds/lightbox, docked pill + drawer), console/CORS/CSP cleanliness, `Alfa Slab One` webfont check, shared `overlay-core.js`/`overlay-session.json`, and Light & Dark PNG proof.
+- [Herdr Desktop Overlay (`internal/overlay/herdr.go`)](./herdr-overlay.md) — Standalone GPUI `mods/mixtape-overlay/` mod (8 tabs), Mixtape Look (`mxtp themes apply herdr-desktop`) docked `Files | Changes | Mixtape` panel, shared `overlay-session.json`/`overlay-core.js`, and `herdr-app check`/`shot` Light & Dark PNG proof.
 - [iOS Companion & Native Hub (`ios/`)](./ios.md) — 3-tab **Board → Hub → Safari Sync** layout (default Board tab), chromeless native iOS Hub `WKWebView` (`MixtapeIOS/1`), Secure Enclave Face ID/Touch ID passkeys, `SFSafariViewController` 1Password bootstrap, `mixtape://pair`/QR/manual pairing, and MV3 Safari Web Extension cookie sync.
 - [Public site (`site/` — `mxtp.dev`)](./site.md) — Playwright desktop (`1440×900`) and phone (`390×844`) Light & Dark visual proof, `/download/`, `/install.sh`, and post-deploy HTTP verification.
 - [Public docs (`docs/` — `docs.mxtp.dev`)](./docs.md) — `node docs/build.mjs --check`, `node docs/verify.mjs` (4 viewports, 9 PNGs), and `target/docs-verify/` visual PNG review.

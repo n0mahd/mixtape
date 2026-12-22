@@ -10,30 +10,73 @@ import { addAuthenticator, shot, watchConsole } from "./owner.mjs";
 import { BIN, sandboxEnv } from "./world.mjs";
 
 /**
- * The signed-in screens. Detail paths follow from the seed store (`seed.mjs`); `mask`
- * names elements whose text changes per run (dates, ports, codes).
+ * The signed-in screens with committed pixel + text baselines in `e2e/baselines/`.
+ * Detail paths follow from the seed store (`seed.mjs`); `mask` names elements whose
+ * text changes per run (dates, ports, codes). Keep this list in sync with committed
+ * baselines so visual regression specs do not fail on unbaselined routes.
  */
 export const SCREENS = [
+  { name: "front", path: "/", hasBaseline: true },
+  { name: "skills", path: "/skills", hasBaseline: true },
+  { name: "skill-detail", path: "/skills/private/deploy", hasBaseline: true },
+  { name: "instructions", path: "/instructions", hasBaseline: true },
+  { name: "instruction-detail", path: "/instructions/global/AGENTS.md", hasBaseline: true },
+  { name: "memory", path: "/memory", hasBaseline: true },
+  { name: "memory-select", path: "/memory?select=1", hasBaseline: true },
+  { name: "memory-confirm", path: "/memory/confirm?f=memory%2Fuser-tz.md&f=memory%2Fverify-outcomes.md&back=%2Fmemory", hasBaseline: true },
+  { name: "memory-detail", path: "/memory/verify-outcomes", hasBaseline: true },
+  { name: "hooks", path: "/hooks", hasBaseline: true },
+  { name: "hook-new", path: "/hooks/new", hasBaseline: true },
+  { name: "hook-edit", path: "/hooks/global/no-rm/edit", hasBaseline: true },
+  { name: "subagents", path: "/subagents", hasBaseline: true },
+  { name: "subagent-detail", path: "/subagents/reviewer", hasBaseline: true },
+  { name: "subagent-new", path: "/subagents/new", hasBaseline: true },
+  { name: "mcp", path: "/mcp", mask: ["[data-endpoint-url]"], hasBaseline: true },
+  { name: "machines", path: "/machines", hasBaseline: true },
+  { name: "settings", path: "/settings", mask: [".row-desc.mono"], hasBaseline: true },
+  { name: "edit", path: "/skills/private/deploy/edit", hasBaseline: true },
+  { name: "tidy", path: "/skills/tidy", hasBaseline: true },
+];
+
+/**
+ * Newer signed-in hub screens that do not yet have committed PNG baselines in
+ * `e2e/baselines/`. Kept separate from `SCREENS` so baseline-comparing specs remain
+ * green while broader route sweeps can iterate `ALL_SCREENS`.
+ */
+export const EXTRA_SCREENS = [
+  { name: "board", path: "/board", hasBaseline: false },
+  { name: "agents", path: "/agents", hasBaseline: false },
+  { name: "routines", path: "/routines", hasBaseline: false },
+  { name: "artifacts", path: "/artifacts", hasBaseline: false },
+  { name: "cookies", path: "/cookies", hasBaseline: false },
+  { name: "skills-updates", path: "/skills/updates", hasBaseline: false },
+  { name: "mcp-activity", path: "/mcp/activity", hasBaseline: false },
+];
+
+/** Every signed-in screen (baselined + newer unbaselined screens). */
+export const ALL_SCREENS = [...SCREENS, ...EXTRA_SCREENS];
+
+/**
+ * The 16 top-level routes exercised by the read-only live dogfood suite
+ * (`e2e/journeys/live/live.spec.mjs`).
+ */
+export const LIVE_SCREENS = [
   { name: "front", path: "/" },
+  { name: "board", path: "/board" },
   { name: "skills", path: "/skills" },
-  { name: "skill-detail", path: "/skills/private/deploy" },
+  { name: "skills-updates", path: "/skills/updates" },
   { name: "instructions", path: "/instructions" },
-  { name: "instruction-detail", path: "/instructions/global/AGENTS.md" },
   { name: "memory", path: "/memory" },
-  { name: "memory-select", path: "/memory?select=1" },
-  { name: "memory-confirm", path: "/memory/confirm?f=memory%2Fuser-tz.md&f=memory%2Fverify-outcomes.md&back=%2Fmemory" },
-  { name: "memory-detail", path: "/memory/verify-outcomes" },
   { name: "hooks", path: "/hooks" },
-  { name: "hook-new", path: "/hooks/new" },
-  { name: "hook-edit", path: "/hooks/global/no-rm/edit" },
+  { name: "mcp", path: "/mcp" },
+  { name: "mcp-activity", path: "/mcp/activity" },
   { name: "subagents", path: "/subagents" },
-  { name: "subagent-detail", path: "/subagents/reviewer" },
-  { name: "subagent-new", path: "/subagents/new" },
-  { name: "mcp", path: "/mcp", mask: ["[data-endpoint-url]"] },
+  { name: "agents", path: "/agents" },
+  { name: "routines", path: "/routines" },
+  { name: "artifacts", path: "/artifacts" },
+  { name: "cookies", path: "/cookies" },
   { name: "machines", path: "/machines" },
-  { name: "settings", path: "/settings", mask: [".row-desc.mono"] },
-  { name: "edit", path: "/skills/private/deploy/edit" },
-  { name: "tidy", path: "/skills/tidy" },
+  { name: "settings", path: "/settings" },
 ];
 
 /**
