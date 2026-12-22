@@ -21,11 +21,17 @@ const (
 	MixtapeCLITrailer = "Mixtape-Change: cli"
 	// MixtapeProposalTrailer is the trailer carried by commits importing machine proposals.
 	MixtapeProposalTrailer = "Mixtape-Change: proposal"
+	// ChangeAgentSync is the Mixtape-Change value for external agent workspace sync commits.
+	ChangeAgentSync = "agent-sync"
+	// MixtapeAgentSyncTrailer is the trailer carried by commits produced by agent workspace sync.
+	MixtapeAgentSyncTrailer = "Mixtape-Change: " + ChangeAgentSync
 	// MixtapeCLITokenTrailerKey records which CLI token ID (never the token secret) made a commit.
 	//nolint:gosec // G101: git commit trailer key name, never a secret credential.
 	MixtapeCLITokenTrailerKey = "Mixtape-Cli-Token"
 	// MixtapeMachineTrailerKey records which paired machine submitted an MCP commit.
 	MixtapeMachineTrailerKey = "Mixtape-Machine"
+	// TrailerAgent records which agent workspace slug produced an agent-sync commit.
+	TrailerAgent = "Mixtape-Agent"
 )
 
 func hasMixtapeTrailer(message string) bool {
@@ -118,4 +124,29 @@ func WithMCPTrailer(message, machine string) string {
 		return fmt.Sprintf("%s\n\n%s", trimEndSpace(message), MixtapeMCPTrailer)
 	}
 	return fmt.Sprintf("%s\n\n%s\n%s: %s", trimEndSpace(message), MixtapeMCPTrailer, MixtapeMachineTrailerKey, cleanMachine)
+}
+
+// WithAgentSyncTrailer returns message with MixtapeAgentSyncTrailer and the
+// sanitized workspace agent slug as its last paragraph (once).
+func WithAgentSyncTrailer(message, agentSlug string) string {
+	if hasMixtapeTrailer(message) {
+		return message
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range agentSlug {
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+		count++
+		if count == 64 {
+			break
+		}
+	}
+	cleanAgent := strings.TrimSpace(b.String())
+	if cleanAgent == "" {
+		return fmt.Sprintf("%s\n\n%s", trimEndSpace(message), MixtapeAgentSyncTrailer)
+	}
+	return fmt.Sprintf("%s\n\n%s\n%s: %s", trimEndSpace(message), MixtapeAgentSyncTrailer, TrailerAgent, cleanAgent)
 }
