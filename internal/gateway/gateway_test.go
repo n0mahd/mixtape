@@ -975,3 +975,72 @@ func TestGatewayHTTPHandlerRoutesBothAllAndNamedServer(t *testing.T) {
 		t.Fatalf("unexpected /gateway/linear response (%d): %s", respSrv.StatusCode, string(bodyBytes))
 	}
 }
+
+func TestInvokeToolForMachineNeverExemptsHubOwnerNameAndOwnerHelperWorks(t *testing.T) {
+	upURL, _ := startExecutorMockUpstream(t)
+	tmp := t.TempDir()
+	gw, err := Open(tmp, tmp)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeIgnoreErr(gw)
+
+	sec := crypto.NewSecretBytes([]byte(testExecutorSecret))
+	if setErr := gw.Keystore().Set("linear", sec); setErr != nil {
+		t.Fatalf("Keystore.Set: %v", setErr)
+	}
+	sec.Zero()
+
+	// Restrict server strictly to "work-laptop" (NOT "hub-owner").
+	gw.SetServers([]*Server{{
+		Name:     "linear",
+		Kind:     ServerKindRemote,
+		Machines: map[string]struct{}{"work-laptop": {}},
+		Remote:   &RemoteConfig{URL: upURL, Key: "linear", Header: BearerHeader()},
+	}})
+
+	// 1. A paired machine named "hub-owner" MUST be denied with bypassApproval=false AND bypassApproval=true!
+	for _, bypass := range []bool{false, true} {
+		if _, callErr := gw.InvokeToolForMachine(
+			context.Background(),
+			"hub-owner",
+			"linear",
+			"list_issues",
+			map[string]any{},
+			"https://hub.example.test",
+			bypass,
+		); callErr == nil {
+			t.Fatalf("SECURITY VIOLATION: InvokeToolForMachine(hub-owner, bypass=%v) bypassed AllowsMachine", bypass)
+		}
+	}
+
+	// 2. InvokeToolAsOwner MUST bypass AllowsMachine and log VerdictAllowed (not VerdictApproved).
+	res, err := gw.InvokeToolAsOwner(
+		context.Background(),
+		"linear",
+		"list_issues",
+		map[string]any{},
+		"https://hub.example.test",
+	)
+	if err != nil {
+		t.Fatalf("InvokeToolAsOwner failed: %v", err)
+	}
+	if res == nil {
+		t.Fatalf("expected non-nil tool result from InvokeToolAsOwner")
+	}
+
+	recent := gw.Log.Recent(10)
+	var ownerEntry *LogEntry
+	for i := range recent {
+		if recent[i].Machine == "hub-owner" && recent[i].Allowed {
+			ownerEntry = &recent[i]
+			break
+		}
+	}
+	if ownerEntry == nil {
+		t.Fatalf("expected allowed log entry for InvokeToolAsOwner, got %+v", recent)
+	}
+	if ownerEntry.Verdict == nil || *ownerEntry.Verdict != VerdictAllowed {
+		t.Fatalf("expected InvokeToolAsOwner to log VerdictAllowed, got %+v", ownerEntry.Verdict)
+	}
+}

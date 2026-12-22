@@ -44,7 +44,7 @@ type packedResult struct {
 }
 
 type packSlot struct {
-	once sync.Once
+	done chan struct{}
 	res  *packedResult
 	err  error
 }
@@ -52,10 +52,13 @@ type packSlot struct {
 type cacheEntry struct {
 	key  packKey
 	slot *packSlot
+	size int
 }
 
 // PackCache caches verified git tree packs (up to 16 entries / 16 MiB) so
 // machines fetching the same update share one pack without repeated git forks.
+// Transient errors are never memoized: failed single-flight slots are evicted
+// before followers unblock so subsequent requests retry cleanly.
 type PackCache struct {
 	mu    sync.Mutex
 	slots []cacheEntry
@@ -66,36 +69,76 @@ func NewPackCache() *PackCache {
 	return &PackCache{}
 }
 
-func (pc *PackCache) slot(key packKey) *packSlot {
+func (pc *PackCache) getOrFill(key packKey, fill func() (*packedResult, error)) (*packedResult, error) {
 	pc.mu.Lock()
-	defer pc.mu.Unlock()
 	for i, e := range pc.slots {
 		if e.key == key {
 			pc.slots = append(pc.slots[:i], pc.slots[i+1:]...)
 			pc.slots = append(pc.slots, e)
-			return e.slot
+			sl := e.slot
+			pc.mu.Unlock()
+			<-sl.done
+			return sl.res, sl.err
 		}
 	}
-	sl := &packSlot{}
+	sl := &packSlot{done: make(chan struct{})}
 	pc.slots = append(pc.slots, cacheEntry{key: key, slot: sl})
-	return sl
+	pc.mu.Unlock()
+
+	finished := false
+	defer func() {
+		if !finished {
+			sl.err = errors.New("pack build aborted")
+			pc.mu.Lock()
+			pc.evictSlotLocked(sl)
+			pc.mu.Unlock()
+			close(sl.done)
+		}
+	}()
+
+	res, err := fill()
+	sl.res = res
+	sl.err = err
+
+	pc.mu.Lock()
+	if err != nil || res == nil {
+		pc.evictSlotLocked(sl)
+	} else {
+		for i := range pc.slots {
+			if pc.slots[i].slot == sl {
+				if res.kind == packBytes {
+					pc.slots[i].size = len(res.bytes)
+				}
+				break
+			}
+		}
+		pc.trimLocked()
+	}
+	pc.mu.Unlock()
+
+	finished = true
+	close(sl.done)
+	return res, err
 }
 
-func (pc *PackCache) trim() {
-	pc.mu.Lock()
-	defer pc.mu.Unlock()
+func (pc *PackCache) evictSlotLocked(sl *packSlot) {
+	for i, e := range pc.slots {
+		if e.slot == sl {
+			pc.slots = append(pc.slots[:i], pc.slots[i+1:]...)
+			return
+		}
+	}
+}
+
+func (pc *PackCache) trimLocked() {
 	total := 0
 	for _, e := range pc.slots {
-		if e.slot.res != nil && e.slot.res.kind == packBytes {
-			total += len(e.slot.res.bytes)
-		}
+		total += e.size
 	}
 	for (len(pc.slots) > keptPacksCap || total > keptBytesCap) && len(pc.slots) > 0 {
 		first := pc.slots[0]
 		pc.slots = pc.slots[1:]
-		if first.slot.res != nil && first.slot.res.kind == packBytes {
-			total -= len(first.slot.res.bytes)
-		}
+		total -= first.size
 	}
 }
 
@@ -303,48 +346,44 @@ func (s *State) serveTreePack(w http.ResponseWriter, r *http.Request, key, commi
 	}
 
 	ck := packKey{source: key, tree: tree, have: have}
-	sl := s.Writer.Packs.slot(ck)
-	sl.once.Do(func() {
+	res, packErr := s.Writer.Packs.getOrFill(ck, func() (*packedResult, error) {
 		select {
 		case s.TreePacks <- struct{}{}:
 			defer func() { <-s.TreePacks }()
 		default:
-			sl.err = errPackBusy
-			return
+			return nil, errPackBusy
 		}
 		repo, err := s.Writer.Repo(root)
 		if err != nil {
-			sl.err = errPackMissing
-			return
+			return nil, errPackMissing
 		}
-		sl.res, sl.err = packOneTree(repo, tree, have, git.DefaultTreeLimits)
+		return packOneTree(repo, tree, have, git.DefaultTreeLimits)
 	})
-	s.Writer.Packs.trim()
 
-	if sl.err != nil {
+	if packErr != nil {
 		switch {
-		case errors.Is(sl.err, errPackBusy):
+		case errors.Is(packErr, errPackBusy):
 			writePlain(w, http.StatusServiceUnavailable, "The hub is busy sending updates. Try again in a moment.\n")
-		case errors.Is(sl.err, errPackMissing):
+		case errors.Is(packErr, errPackMissing):
 			writePlain(w, http.StatusNotFound, "No update pins that commit for this source, or the hub no longer has it.\n")
 		default:
 			writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		}
 		return
 	}
-	if sl.res == nil {
+	if res == nil {
 		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
 		return
 	}
 
 	webauth.MarkNoCompress(w)
-	switch sl.res.kind {
+	switch res.kind {
 	case packUnsafe:
 		writePlain(w, http.StatusUnprocessableEntity, "The pinned tree failed safety checks and cannot be served.\n")
 	case packBytes:
 		w.Header().Set("Content-Type", "application/x-git-packed-objects")
 		w.WriteHeader(http.StatusOK)
-		_, wErr := w.Write(sl.res.bytes)
+		_, wErr := w.Write(res.bytes)
 		ignoreErr(wErr)
 	case packLarge:
 		select {

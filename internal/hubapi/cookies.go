@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -185,42 +186,74 @@ func (h *CookieHub) Keep(domain string, cookie *cookies.CookieTarget) error {
 	return nil
 }
 
-// Revoke revokes a domain or specific cookie, deleting its encrypted vault entry
-// and emitting a tombstone so sinks remove it.
+func (h *CookieHub) purgeLocked(now int64, domain string) error {
+	if _, err := h.vault.Delete(domainVaultKey(domain)); err != nil {
+		return err
+	}
+	delete(h.index.Domains, domain)
+	h.index.PushTombstone(now, cookies.NewTombstoneDomain(domain))
+	return nil
+}
+
+func (h *CookieHub) purgeWhereLocked(now int64, match func(string, cookies.DomainEntry) bool) (int, error) {
+	var gone []string
+	for d, e := range h.index.Domains {
+		if match(d, e) {
+			gone = append(gone, d)
+		}
+	}
+	sort.Strings(gone)
+	for _, d := range gone {
+		if err := h.purgeLocked(now, d); err != nil {
+			return 0, err
+		}
+	}
+	return len(gone), nil
+}
+
+// Revoke revokes a domain or specific cookie, deleting matching encrypted vault
+// entries and emitting per-domain or per-cookie tombstones so sinks remove them.
 func (h *CookieHub) Revoke(domain string, cookie *cookies.CookieTarget) error {
-	norm, err := cookies.NormalizeSiteInput(domain)
+	raw, err := cookies.NormalizeSiteInput(domain)
 	if err != nil {
 		return err
 	}
+	norm := raw
 	if cookie == nil {
-		norm = cookies.StripWWW(norm)
+		norm = cookies.StripWWW(raw)
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	now := time.Now().Unix()
+	h.index.BumpGeneration()
+	h.index.BumpPolicy()
+
 	if cookie == nil {
+		if raw != norm {
+			filtered := h.index.Policy.Rules[:0]
+			for _, r := range h.index.Policy.Rules {
+				rn, rerr := cookies.NormalizeDomain(strings.TrimPrefix(r.Pattern, "*."))
+				if rerr == nil && rn == raw {
+					continue
+				}
+				filtered = append(filtered, r)
+			}
+			h.index.Policy.Rules = filtered
+		}
 		h.index.SetRule(norm, cookies.VerdictRevoke)
-		h.index.BumpPolicy()
-		delete(h.index.Domains, norm)
-		delete(h.index.Seen, norm)
-		_, delErr := h.vault.Delete(domainVaultKey(norm))
-		ignoreErr(delErr)
-		h.index.BumpGeneration()
-		h.index.PushTombstone(now, cookies.NewTombstoneDomain(norm))
+		if _, perr := h.purgeWhereLocked(now, func(d string, _ cookies.DomainEntry) bool {
+			return cookies.RuleMatches(norm, d)
+		}); perr != nil {
+			return perr
+		}
+		h.index.MarkReviewed(norm)
 	} else {
 		key := cookies.CookieKey{Domain: norm, Name: cookie.Name, Path: cookie.Path}
-		dup := false
-		for _, r := range h.index.Policy.Revoked {
-			if r == key {
-				dup = true
-				break
-			}
-		}
-		if !dup {
+		if !slices.Contains(h.index.Policy.Revoked, key) {
 			h.index.Policy.Revoked = append(h.index.Policy.Revoked, key)
+			slices.SortFunc(h.index.Policy.Revoked, cookies.CookieKey.Compare)
 		}
-		h.index.BumpPolicy()
 		if entry, exists := h.index.Domains[norm]; exists {
 			kept := entry.Cookies[:0]
 			for _, c := range entry.Cookies {
@@ -229,19 +262,21 @@ func (h *CookieHub) Revoke(domain string, cookie *cookies.CookieTarget) error {
 				}
 			}
 			if len(kept) == 0 {
-				delete(h.index.Domains, norm)
-				_, delErr := h.vault.Delete(domainVaultKey(norm))
-				ignoreErr(delErr)
+				if perr := h.purgeLocked(now, norm); perr != nil {
+					return perr
+				}
 			} else {
 				entry.Cookies = kept
-				entry.Generation = h.index.BumpGeneration()
+				entry.Generation = h.index.Generation
+				entry.Updated = now
 				h.index.Domains[norm] = entry
 				h.pruneVaultEntryLocked(norm, key)
 			}
 		}
-		h.index.BumpGeneration()
 		h.index.PushTombstone(now, cookies.NewTombstoneCookie(key))
 	}
+	h.index.PruneSeenForPolicy(h.hardBlockHosts)
+	h.index.PruneTombstones(now)
 	if err := h.saveIndexLocked(); err != nil {
 		return err
 	}
@@ -281,69 +316,96 @@ func (h *CookieHub) pruneVaultEntryLocked(domain string, remove cookies.CookieKe
 	ignoreErr(h.vault.Put(vkey, sb))
 }
 
-// Remove removes a domain from policy and vault.
+// Remove removes a domain from policy and vault, purging any stored domains
+// that are no longer kept.
 func (h *CookieHub) Remove(domain string) (bool, error) {
-	norm, err := cookies.NormalizeSiteInput(domain)
+	exact, err := cookies.NormalizeSiteInput(domain)
 	if err != nil {
 		return false, err
 	}
-	norm = cookies.StripWWW(norm)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	existed := false
-	if _, ok := h.index.Domains[norm]; ok {
-		delete(h.index.Domains, norm)
-		existed = true
+
+	has := func(d string) bool {
+		for _, r := range h.index.Policy.Rules {
+			if r.Pattern == d {
+				return true
+			}
+		}
+		for _, k := range h.index.Policy.Revoked {
+			if k.Domain == d {
+				return true
+			}
+		}
+		_, ok := h.index.Domains[d]
+		return ok
 	}
-	if _, ok := h.index.Seen[norm]; ok {
-		delete(h.index.Seen, norm)
-		existed = true
+
+	target := exact
+	if !has(exact) {
+		stripped := cookies.StripWWW(exact)
+		if !has(stripped) {
+			return false, nil
+		}
+		target = stripped
 	}
+
+	now := time.Now().Unix()
 	rules := h.index.Policy.Rules[:0]
 	for _, r := range h.index.Policy.Rules {
-		if r.Pattern == norm {
-			existed = true
-			continue
+		if r.Pattern != target {
+			rules = append(rules, r)
 		}
-		rules = append(rules, r)
 	}
 	h.index.Policy.Rules = rules
-	_, delErr := h.vault.Delete(domainVaultKey(norm))
-	ignoreErr(delErr)
-	if existed {
-		h.index.BumpPolicy()
-		h.index.BumpGeneration()
-		h.index.PushTombstone(time.Now().Unix(), cookies.NewTombstoneDomain(norm))
-		if err := h.saveIndexLocked(); err != nil {
-			return false, err
+
+	revoked := h.index.Policy.Revoked[:0]
+	for _, k := range h.index.Policy.Revoked {
+		if k.Domain != target {
+			revoked = append(revoked, k)
 		}
-		h.bumpUI()
 	}
-	return existed, nil
+	h.index.Policy.Revoked = revoked
+
+	h.index.MarkReviewed(target)
+	h.index.BumpGeneration()
+	h.index.BumpPolicy()
+
+	policySnapshot := h.index.Policy
+	if _, perr := h.purgeWhereLocked(now, func(d string, _ cookies.DomainEntry) bool {
+		return cookies.RuleMatches(target, d) && policySnapshot.DomainStatus(d, h.hardBlockHosts) != cookies.StatusKept
+	}); perr != nil {
+		return false, perr
+	}
+	h.index.PruneSeenForPolicy(h.hardBlockHosts)
+	h.index.PruneTombstones(now)
+	if err := h.saveIndexLocked(); err != nil {
+		return false, err
+	}
+	h.bumpUI()
+	return true, nil
 }
 
-// RevokeAll empties the vault, marks every synced site as blocked, and emits a global wipe tombstone.
+// RevokeAll empties the vault, turns every rule into a revoking rule, resets
+// policy mode to allowlist, and emits a global wipe tombstone.
 func (h *CookieHub) RevokeAll() (int, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	count := len(h.index.Domains)
-	for dom := range h.index.Domains {
-		h.index.SetRule(dom, cookies.VerdictRevoke)
-	}
-	for i := range h.index.Policy.Rules {
-		if h.index.Policy.Rules[i].Verdict == cookies.VerdictKeep {
-			h.index.Policy.Rules[i].Verdict = cookies.VerdictRevoke
-		}
-	}
-	h.index.Domains = map[string]cookies.DomainEntry{}
-	h.index.Seen = map[string]cookies.Seen{}
+	now := time.Now().Unix()
+	h.index.BumpGeneration()
+	h.index.BumpPolicy()
 	if _, err := h.vault.Clear(); err != nil {
 		return 0, err
 	}
-	h.index.BumpGeneration()
-	h.index.PushTombstone(time.Now().Unix(), cookies.NewTombstoneAll())
-	h.index.Floor = h.index.Generation
-	h.index.BumpPolicy()
+	count := len(h.index.Domains)
+	h.index.Domains = map[string]cookies.DomainEntry{}
+	h.index.PushTombstone(now, cookies.NewTombstoneAll())
+	h.index.Policy.Mode = cookies.ModeAllowlist
+	for i := range h.index.Policy.Rules {
+		h.index.Policy.Rules[i].Verdict = cookies.VerdictRevoke
+	}
+	h.index.PruneSeenForPolicy(h.hardBlockHosts)
+	h.index.PruneTombstones(now)
 	if err := h.saveIndexLocked(); err != nil {
 		return 0, err
 	}
@@ -351,15 +413,34 @@ func (h *CookieHub) RevokeAll() (int, error) {
 	return count, nil
 }
 
-// SetRole sets a client's cookie sync role (off/source/sink/both) and preferred browser.
+// SetRole sets a client's cookie sync role (off/source/sink/both) and preferred
+// browser, purging stored domains sourced from that client when !role.Sources().
 func (h *CookieHub) SetRole(client string, role cookies.Role, browser *cookies.Browser) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	now := time.Now().Unix()
 	st := h.index.Machines[client]
 	st.Role = role
-	st.Browser = browser
+	if browser != nil {
+		b := *browser
+		st.Browser = &b
+	} else {
+		st.Browser = nil
+	}
+	if !role.Sinks() {
+		st.Sink = nil
+	}
 	h.index.Machines[client] = st
+	h.index.BumpGeneration()
 	h.index.BumpPolicy()
+	if !role.Sources() {
+		if _, perr := h.purgeWhereLocked(now, func(_ string, e cookies.DomainEntry) bool {
+			return e.Source == client
+		}); perr != nil {
+			return perr
+		}
+	}
+	h.index.PruneTombstones(now)
 	if err := h.saveIndexLocked(); err != nil {
 		return err
 	}
@@ -367,13 +448,25 @@ func (h *CookieHub) SetRole(client string, role cookies.Role, browser *cookies.B
 	return nil
 }
 
-// SetMode changes the cookie policy mode (allowlist vs denylist).
+// SetMode changes the cookie policy mode (allowlist vs blocklist). Moving to
+// allowlist purges any stored domains that are no longer kept.
 func (h *CookieHub) SetMode(mode cookies.Mode) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	now := time.Now().Unix()
 	h.index.Policy.Mode = mode
-	h.index.PruneSeenForPolicy(h.hardBlockHosts)
+	h.index.BumpGeneration()
 	h.index.BumpPolicy()
+	if mode == cookies.ModeAllowlist {
+		policySnapshot := h.index.Policy
+		if _, perr := h.purgeWhereLocked(now, func(d string, _ cookies.DomainEntry) bool {
+			return policySnapshot.DomainStatus(d, h.hardBlockHosts) != cookies.StatusKept
+		}); perr != nil {
+			return perr
+		}
+		h.index.PruneSeenForPolicy(h.hardBlockHosts)
+	}
+	h.index.PruneTombstones(now)
 	if err := h.saveIndexLocked(); err != nil {
 		return err
 	}
@@ -393,10 +486,32 @@ func (h *CookieHub) On() error {
 	return nil
 }
 
-// Off disables cookie sync, emptying the encrypted vault and all stored domains.
+// Off disables cookie sync, emptying the encrypted vault and stored domains,
+// resetting every machine's role to off and clearing sink status while
+// preserving the owner's Keep/Revoke policy rules.
 func (h *CookieHub) Off() error {
-	_, err := h.RevokeAll()
-	return err
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now().Unix()
+	h.index.BumpGeneration()
+	h.index.BumpPolicy()
+	if _, err := h.vault.Clear(); err != nil {
+		return err
+	}
+	h.index.Domains = map[string]cookies.DomainEntry{}
+	h.index.PushTombstone(now, cookies.NewTombstoneAll())
+	for k, m := range h.index.Machines {
+		m.Role = cookies.RoleOff
+		m.Sink = nil
+		h.index.Machines[k] = m
+	}
+	h.index.PruneSeenForPolicy(h.hardBlockHosts)
+	h.index.PruneTombstones(now)
+	if err := h.saveIndexLocked(); err != nil {
+		return err
+	}
+	h.bumpUI()
+	return nil
 }
 
 // Sync processes one POST /api/cookies/sync exchange for clientID, storing
@@ -410,20 +525,26 @@ func (h *CookieHub) Sync(clientID string, enabled bool, req cookies.SyncRequest)
 	h.index.PruneTombstones(now)
 
 	st := h.index.Machines[clientID]
+	if st.Role == "" {
+		st.Role = cookies.RoleOff
+	}
 	st.Consent = req.Consent
 	st.Browsers = req.ParsedBrowsers()
 	st.LastSync = &now
-	st.Applied = req.Since
-	if req.Sink != nil {
+	if !st.Role.Sinks() {
+		st.Sink = nil
+	} else if req.Sink != nil {
 		sk := *req.Sink
 		st.Sink = &sk
 	}
-	if req.Source != nil {
+	if !req.Consent.Source {
+		st.Source = nil
+	} else if req.Source != nil {
 		sr := *req.Source
 		st.Source = &sr
 	}
-	if st.Role == "" {
-		st.Role = cookies.RoleOff
+	if enabled && st.Role.Sinks() {
+		st.Applied = req.Since
 	}
 
 	accepted := 0
@@ -431,7 +552,8 @@ func (h *CookieHub) Sync(clientID string, enabled bool, req cookies.SyncRequest)
 	changed := false
 
 	// Source push requires BOTH owner role (Source/Both) AND client local consent.
-	if enabled && (st.Role == cookies.RoleSource || st.Role == cookies.RoleBoth) && req.Consent.Source {
+	if enabled && st.Role.Sources() && req.Consent.Source {
+		seenNow := make(map[string]struct{}, len(req.Seen))
 		for _, sd := range req.Seen {
 			norm, err := cookies.NormalizeDomain(sd.Domain)
 			if err != nil {
@@ -450,8 +572,20 @@ func (h *CookieHub) Sync(clientID string, enabled bool, req cookies.SyncRequest)
 			seenEntry.By[clientID] = sd.Cookies
 			seenEntry.Last = now
 			h.index.Seen[norm] = seenEntry
+			seenNow[norm] = struct{}{}
 		}
 		if req.Cookies != nil {
+			emptyAllowlistSnapshot := h.index.Policy.EffectiveMode() == cookies.ModeAllowlist && len(*req.Cookies) == 0 && len(seenNow) == 0
+			if !req.Partial && (len(seenNow) > 0 || emptyAllowlistSnapshot) {
+				for d, seenEntry := range h.index.Seen {
+					if _, present := seenNow[d]; !present {
+						if _, had := seenEntry.By[clientID]; had {
+							delete(seenEntry.By, clientID)
+							h.index.Seen[d] = seenEntry
+						}
+					}
+				}
+			}
 			byDomain := map[string][]cookies.WireCookie{}
 			for _, wc := range *req.Cookies {
 				norm, err := cookies.NormalizeDomain(wc.Meta.Domain)
@@ -480,8 +614,10 @@ func (h *CookieHub) Sync(clientID string, enabled bool, req cookies.SyncRequest)
 				accepted++
 			}
 			pushDomains := make([]string, 0, len(byDomain))
+			pushedSet := make(map[string]struct{}, len(byDomain))
 			for domain := range byDomain {
 				pushDomains = append(pushDomains, domain)
+				pushedSet[domain] = struct{}{}
 			}
 			sort.Strings(pushDomains)
 			for _, domain := range pushDomains {
@@ -548,6 +684,34 @@ func (h *CookieHub) Sync(clientID string, enabled bool, req cookies.SyncRequest)
 				}
 				changed = true
 			}
+			// Drop domains this source previously owned that are absent from its latest full snapshot.
+			if !req.Partial && (len(seenNow) > 0 || emptyAllowlistSnapshot) {
+				var gone []string
+				for d, e := range h.index.Domains {
+					if e.Source != clientID {
+						continue
+					}
+					if _, inPushed := pushedSet[d]; inPushed {
+						continue
+					}
+					if _, inSeen := seenNow[d]; inSeen {
+						continue
+					}
+					gone = append(gone, d)
+				}
+				if len(gone) > 0 {
+					sort.Strings(gone)
+					if !changed {
+						h.index.BumpGeneration()
+					}
+					for _, d := range gone {
+						if perr := h.purgeLocked(now, d); perr != nil {
+							return cookies.SyncAnswer{}, perr
+						}
+					}
+					changed = true
+				}
+			}
 			pushTime := now
 			st.LastPush = &pushTime
 		}
@@ -576,53 +740,56 @@ func (h *CookieHub) Sync(clientID string, enabled bool, req cookies.SyncRequest)
 		Delete:     []cookies.Tombstone{},
 	}
 
-	if !enabled {
+	if !enabled || !st.Role.Sinks() {
 		ans.Delete = []cookies.Tombstone{cookies.NewTombstoneAll()}
 		return ans, nil
 	}
 
 	// Sink pull: only hub-assigned Sink or Both machines receive values.
-	if st.Role == cookies.RoleSink || st.Role == cookies.RoleBoth {
-		full := req.Since == 0 || req.Since < h.index.Floor
-		ans.Full = full
+	full := req.Since == 0 || req.Since < h.index.Floor || req.Since > h.index.Generation
+	ans.Full = full
+	if !full {
 		for _, stone := range h.index.Tombstones {
 			if stone.Generation > req.Since {
 				ans.Delete = append(ans.Delete, stone.What)
 			}
 		}
-		var domainNames []string
-		for d, entry := range h.index.Domains {
-			if full || entry.Generation > req.Since {
-				domainNames = append(domainNames, d)
-			}
+	}
+	var domainNames []string
+	for d, entry := range h.index.Domains {
+		if entry.Source != clientID && (full || entry.Generation > req.Since) {
+			domainNames = append(domainNames, d)
 		}
-		sort.Strings(domainNames)
-		for _, d := range domainNames {
-			entry := h.index.Domains[d]
-			sec, ok, verr := h.vault.Get(domainVaultKey(d))
-			if verr != nil || !ok || sec == nil {
+	}
+	sort.Strings(domainNames)
+	for _, d := range domainNames {
+		entry := h.index.Domains[d]
+		sec, ok, verr := h.vault.Get(domainVaultKey(d))
+		if verr != nil || !ok || sec == nil {
+			continue
+		}
+		decoded, derr := mcrypto.DecodeCookieVault(d, sec.Bytes())
+		sec.Zero()
+		if derr != nil {
+			continue
+		}
+		valByKey := make(map[cookies.CookieKey]*mcrypto.SecretBytes, len(decoded))
+		for _, se := range decoded {
+			valByKey[cookies.CookieKey{Domain: d, Name: se.Name, Path: se.Path}] = se.Value
+		}
+		ans.Domains = append(ans.Domains, d)
+		for _, meta := range entry.Cookies {
+			if cookies.Expired(meta, now) || h.index.Policy.Decides(meta.CookieKey, h.hardBlockHosts, h.hardBlockNames) != cookies.VerdictKeep {
 				continue
 			}
-			decoded, derr := mcrypto.DecodeCookieVault(d, sec.Bytes())
-			sec.Zero()
-			if derr != nil {
-				continue
+			if val, exists := valByKey[meta.CookieKey]; exists && val != nil {
+				ans.Cookies = append(ans.Cookies, cookies.WireCookie{
+					Meta:  meta,
+					Value: kernel.NewSecretString(string(val.Bytes())),
+				})
 			}
-			valByKey := make(map[cookies.CookieKey]*mcrypto.SecretBytes, len(decoded))
-			for _, se := range decoded {
-				valByKey[cookies.CookieKey{Domain: d, Name: se.Name, Path: se.Path}] = se.Value
-			}
-			ans.Domains = append(ans.Domains, d)
-			for _, meta := range entry.Cookies {
-				if val, exists := valByKey[meta.CookieKey]; exists && val != nil {
-					ans.Cookies = append(ans.Cookies, cookies.WireCookie{
-						Meta:  meta,
-						Value: kernel.NewSecretString(string(val.Bytes())),
-					})
-				}
-			}
-			zeroCookieVaultEntries(decoded)
 		}
+		zeroCookieVaultEntries(decoded)
 	}
 	return ans, nil
 }

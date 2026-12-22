@@ -2,15 +2,19 @@ package hub
 
 import (
 	"bufio"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"runtime"
 	"strings"
 
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/keystore"
 	"github.com/n0mahd/mixtape/internal/safefs"
+	"golang.org/x/sys/unix"
 )
 
 // KeystoreUsage documents `mxtp hub keystore` subcommands.
@@ -24,10 +28,115 @@ const KeystoreUsage = `       mxtp hub keystore status               show keysto
        mxtp hub keystore restore|import <file> [--identity <file>]
                                               put the keys from a backup into this hub's keystore`
 
+func termiosIoctls() (getReq, setReq uint, ok bool) {
+	switch runtime.GOOS {
+	case "linux":
+		return 0x5401, 0x5402, true // TCGETS, TCSETS
+	case "darwin", "freebsd", "openbsd", "netbsd", "dragonfly":
+		return 0x40487413, 0x80487414, true // TIOCGETA, TIOCSETA
+	default:
+		return 0, 0, false
+	}
+}
+
+func fdFromReader(r io.Reader) (int, bool) {
+	f, ok := r.(*os.File)
+	if !ok || f == nil {
+		return 0, false
+	}
+	raw := f.Fd()
+	if raw > math.MaxInt {
+		return 0, false
+	}
+	return int(raw), true
+}
+
+// Package-level hooks so tests can exercise interactive TTY no-echo and
+// double-entry confirmation paths without requiring a host PTY.
+var (
+	isTerminalReader = defaultIsTerminalReader
+	readTTYPassword  = defaultReadTTYPassword
+)
+
+func defaultIsTerminalReader(r io.Reader) bool {
+	fd, ok := fdFromReader(r)
+	if !ok {
+		return false
+	}
+	getReq, _, supported := termiosIoctls()
+	if !supported {
+		return false
+	}
+	_, err := unix.IoctlGetTermios(fd, getReq)
+	return err == nil
+}
+
+func defaultReadTTYPassword(r io.Reader) ([]byte, error) {
+	fd, ok := fdFromReader(r)
+	if !ok {
+		return nil, errors.New("stdin is not a terminal")
+	}
+	getReq, setReq, supported := termiosIoctls()
+	if !supported {
+		return nil, errors.New("terminal password reading is unsupported on this OS")
+	}
+	oldState, err := unix.IoctlGetTermios(fd, getReq)
+	if err != nil {
+		return nil, err
+	}
+	newState := *oldState
+	newState.Lflag &^= unix.ECHO
+	newState.Lflag |= unix.ICANON | unix.ISIG
+	newState.Iflag |= unix.ICRNL
+	if err := unix.IoctlSetTermios(fd, setReq, &newState); err != nil {
+		return nil, err
+	}
+	defer func() {
+		ignoreErr(unix.IoctlSetTermios(fd, setReq, oldState))
+	}()
+
+	var out []byte
+	var one [1]byte
+	for {
+		n, rerr := unix.Read(fd, one[:])
+		if errors.Is(rerr, unix.EINTR) {
+			continue
+		}
+		if rerr != nil {
+			for i := range out {
+				out[i] = 0
+			}
+			return nil, rerr
+		}
+		if n == 0 || one[0] == '\n' || one[0] == '\r' {
+			break
+		}
+		out = append(out, one[0])
+	}
+	return out, nil
+}
+
 func readSecretLine(stdin io.Reader, stderr io.Writer, prompt string) (*mcrypto.SecretBytes, error) {
 	if prompt != "" {
 		_, pErr := fmt.Fprint(stderr, prompt)
 		ignoreErr(pErr)
+	}
+	if isTerminalReader(stdin) {
+		raw, err := readTTYPassword(stdin)
+		_, nlErr := fmt.Fprintln(stderr)
+		ignoreErr(nlErr)
+		if err != nil {
+			return nil, fmt.Errorf("couldn't read from the terminal: %w", err)
+		}
+		sec := mcrypto.NewSecretBytes(raw)
+		for i := range raw {
+			raw[i] = 0
+		}
+		if len(sec.Bytes()) == 0 {
+			sec.Zero()
+			return nil, errors.New("empty secret input")
+		}
+		return sec, nil
 	}
 	reader := bufio.NewReader(stdin)
 	line, err := reader.ReadString('\n')
@@ -41,14 +150,33 @@ func readSecretLine(stdin io.Reader, stderr io.Writer, prompt string) (*mcrypto.
 	return mcrypto.NewSecretBytes([]byte(trimmed)), nil
 }
 
-func parseOptionalFlag(args []string, name string) (string, error) {
-	switch len(args) {
-	case 0:
-		return "", nil
-	case 2:
-		if args[0] == name {
-			return args[1], nil
+func readNewPassphrase(stdin io.Reader, stderr io.Writer) (*mcrypto.SecretBytes, error) {
+	first, err := readSecretLine(stdin, stderr, "Backup passphrase: ")
+	if err != nil {
+		return nil, err
+	}
+	if isTerminalReader(stdin) {
+		again, err := readSecretLine(stdin, stderr, "Again: ")
+		if err != nil {
+			first.Zero()
+			return nil, err
 		}
+		same := subtle.ConstantTimeCompare(first.Bytes(), again.Bytes()) == 1
+		again.Zero()
+		if !same {
+			first.Zero()
+			return nil, errors.New("the passphrases differ; nothing was written")
+		}
+	}
+	return first, nil
+}
+
+func parseOptionalFlag(args []string, name string) (string, error) {
+	if len(args) == 0 {
+		return "", nil
+	}
+	if len(args) == 2 && args[0] == name {
+		return args[1], nil
 	}
 	return "", fmt.Errorf("expected %s <value> or nothing\n%s", name, KeystoreUsage)
 }
@@ -163,7 +291,7 @@ func RunKeystore(stateDir string, args []string, stdin io.Reader, stdout, stderr
 		if recipient != "" {
 			target = keystore.BackupToRecipient{Recipient: recipient}
 		} else {
-			pass, rErr := readSecretLine(stdin, stderr, "Backup passphrase: ")
+			pass, rErr := readNewPassphrase(stdin, stderr)
 			if rErr != nil {
 				return rErr
 			}

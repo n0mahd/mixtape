@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -107,7 +108,9 @@ func TestOAuth21DiscoveryPKCEAndGatewayAllMount(t *testing.T) {
 		"redirect_uri":          {redirectURI},
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},
-		"scope":                 {OAuthScopeRead},
+		"requested_scope":       {OAuthScopeRead},
+		"scope":                 {"read"},
+		"decision":              {"allow"},
 		"state":                 {"st-123"},
 		"resource":              {testOrigin + "/mcp"},
 		"csrf":                  {webauth.MaskCSRF(th.csrf)},
@@ -244,5 +247,168 @@ func TestOAuth21DiscoveryPKCEAndGatewayAllMount(t *testing.T) {
 	metaTools := mustSlice(t, metaRes["tools"], "meta tools")
 	if len(metaTools) < 4 {
 		t.Fatalf("expected /gateway/all meta tools (search, describe, call, resume), got %+v", metaTools)
+	}
+}
+
+func TestOAuthAuthorizeConsentFailClosedScopeClampingAndControlState(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	redirectURI := "http://127.0.0.1:49200/callback"
+	regBody := mustMarshalJSON(t, map[string]any{
+		"client_name":                "Consent Test App",
+		"redirect_uris":              []string{redirectURI},
+		"token_endpoint_auth_method": "none",
+	})
+	regRec := th.do(newReq(http.MethodPost, "/oauth/register", bytes.NewReader(regBody)))
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("register status=%d body=%s", regRec.Code, regRec.Body.String())
+	}
+	var regResp map[string]any
+	if err := json.Unmarshal(regRec.Body.Bytes(), &regResp); err != nil {
+		t.Fatalf("decode reg: %v", err)
+	}
+	clientID := mustString(t, regResp["client_id"], "client_id")
+
+	verifier := "abcdefghijklmnopqrstuvwxyz0123456789-._~CONSENT1"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	postConsent := func(extra map[string]string) *httptest.ResponseRecorder {
+		form := url.Values{
+			"client_id":             {clientID},
+			"redirect_uri":          {redirectURI},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+			"requested_scope":       {OAuthScopeRead + " " + OAuthScopeWrite},
+			"scope":                 {"read_write"},
+			"state":                 {"ok-state"},
+			"resource":              {testOrigin + "/mcp"},
+			"csrf":                  {webauth.MaskCSRF(th.csrf)},
+		}
+		for k, v := range extra {
+			form.Set(k, v)
+		}
+		req := newReq(http.MethodPost, "/oauth/authorize", bytes.NewReader([]byte(form.Encode())))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Cookie", th.session)
+		req.Header.Set("Origin", testOrigin)
+		return th.do(req)
+	}
+
+	exchangeCode := func(code string) map[string]any {
+		tokForm := url.Values{
+			"grant_type":    {"authorization_code"},
+			"code":          {code},
+			"client_id":     {clientID},
+			"redirect_uri":  {redirectURI},
+			"code_verifier": {verifier},
+		}
+		tokReq := newReq(http.MethodPost, "/oauth/token", bytes.NewReader([]byte(tokForm.Encode())))
+		tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		tokRec := th.do(tokReq)
+		if tokRec.Code != http.StatusOK {
+			t.Fatalf("token exchange status=%d body=%s", tokRec.Code, tokRec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(tokRec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode token: %v", err)
+		}
+		return out
+	}
+
+	// 1. Missing, empty, or unexpected decision MUST fail closed with error=access_denied.
+	for _, dec := range []string{"", "deny", "approve", "ALLOW", "yes"} {
+		rec := postConsent(map[string]string{"decision": dec})
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("decision=%q: expected 303 redirect, got %d body=%s", dec, rec.Code, rec.Body.String())
+		}
+		loc, err := url.Parse(rec.Header().Get("Location"))
+		if err != nil {
+			t.Fatalf("parse loc: %v", err)
+		}
+		if loc.Query().Get("error") != "access_denied" || loc.Query().Get("code") != "" {
+			t.Fatalf("decision=%q MUST fail closed with access_denied and no code, got %q", dec, loc.String())
+		}
+	}
+
+	mustParseURL := func(raw string) *url.URL {
+		t.Helper()
+		u, uerr := url.Parse(raw)
+		if uerr != nil {
+			t.Fatalf("url.Parse(%q): %v", raw, uerr)
+		}
+		return u
+	}
+
+	// 2. Scope clamping: requested_scope=mixtape:read MUST clamp scope=read_write down to ReadOnly.
+	rec := postConsent(map[string]string{
+		"requested_scope": OAuthScopeRead,
+		"scope":           "read_write",
+		"decision":        "allow",
+	})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("clamped allow status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	loc := mustParseURL(rec.Header().Get("Location"))
+	tokResp := exchangeCode(loc.Query().Get("code"))
+	if tokResp["scope"] != OAuthScopeRead {
+		t.Fatalf("expected requested_scope=read to clamp chosen read_write to %q, got %q", OAuthScopeRead, tokResp["scope"])
+	}
+
+	// 3. Narrowing: requested_scope=read+write with chosen scope="read" narrows to ReadOnly.
+	rec = postConsent(map[string]string{
+		"requested_scope": OAuthScopeRead + " " + OAuthScopeWrite,
+		"scope":           "read",
+		"decision":        "allow",
+	})
+	loc = mustParseURL(rec.Header().Get("Location"))
+	tokResp = exchangeCode(loc.Query().Get("code"))
+	if tokResp["scope"] != OAuthScopeRead {
+		t.Fatalf("expected scope=read to narrow to %q, got %q", OAuthScopeRead, tokResp["scope"])
+	}
+
+	// 4. Full read_write succeeds when requested_scope permits write and decision=allow.
+	rec = postConsent(map[string]string{
+		"requested_scope": OAuthScopeRead + " " + OAuthScopeWrite,
+		"scope":           "read_write",
+		"decision":        "allow",
+	})
+	loc = mustParseURL(rec.Header().Get("Location"))
+	tokResp = exchangeCode(loc.Query().Get("code"))
+	if tokResp["scope"] != OAuthScopeRead+" "+OAuthScopeWrite {
+		t.Fatalf("expected read_write grant, got %q", tokResp["scope"])
+	}
+
+	// 5. Invalid scope selection on consent form is rejected with 400.
+	badScopeRec := postConsent(map[string]string{
+		"scope":    "admin:all",
+		"decision": "allow",
+	})
+	if badScopeRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid scope selection, got %d", badScopeRec.Code)
+	}
+
+	// 6. Control characters in state (< 0x20 or == 0x7f) MUST be rejected on GET and POST.
+	for _, badState := range []string{"ok\r\nevil", "a\x00b", "a\x1fb", "a\x7fb"} {
+		postBad := postConsent(map[string]string{"state": badState, "decision": "allow"})
+		if postBad.Code != http.StatusBadRequest {
+			t.Fatalf("POST with control-byte state %q: expected 400, got %d", badState, postBad.Code)
+		}
+		q := url.Values{
+			"client_id":             {clientID},
+			"redirect_uri":          {redirectURI},
+			"response_type":         {"code"},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+			"scope":                 {OAuthScopeRead},
+			"state":                 {badState},
+			"resource":              {testOrigin + "/mcp"},
+		}
+		getReq := newReq(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
+		getReq.Header.Set("Cookie", th.session)
+		getBad := th.do(getReq)
+		if getBad.Code != http.StatusBadRequest {
+			t.Fatalf("GET with control-byte state %q: expected 400, got %d", badState, getBad.Code)
+		}
 	}
 }

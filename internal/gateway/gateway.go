@@ -994,6 +994,30 @@ func (g *Gateway) InvokeToolForMachine(
 	hubOrigin string,
 	bypassApproval bool,
 ) (any, error) {
+	return g.invokeTool(ctx, machine, serverName, tool, arguments, hubOrigin, bypassApproval, false)
+}
+
+// InvokeToolAsOwner executes one tool on server on behalf of the authenticated
+// hub owner, bypassing per-machine allowlists and approval prompts while still
+// enforcing tool allowlists, secret injection, response masking, and logging
+// VerdictAllowed.
+func (g *Gateway) InvokeToolAsOwner(
+	ctx context.Context,
+	serverName, toolName string,
+	arguments any,
+	hubOrigin string,
+) (any, error) {
+	return g.invokeTool(ctx, "hub-owner", serverName, toolName, arguments, hubOrigin, true, true)
+}
+
+func (g *Gateway) invokeTool(
+	ctx context.Context,
+	machine, serverName, tool string,
+	arguments any,
+	hubOrigin string,
+	bypassApproval bool,
+	isOwner bool,
+) (any, error) {
 	callRef := NewCallRef()
 	started := time.Now()
 	servers := g.Servers()
@@ -1002,7 +1026,7 @@ func (g *Gateway) InvokeToolForMachine(
 		g.noteFull(callRef, machine, serverName, tool, VerdictDenied, "no such server", nil, uint16Ptr(http.StatusNotFound))
 		return nil, fmt.Errorf("no server named %q in the latest signed update (ref: %s)", serverName, callRef)
 	}
-	if machine != "hub-owner" && !s.AllowsMachine(machine) {
+	if !isOwner && !s.AllowsMachine(machine) {
 		g.noteFull(callRef, machine, serverName, tool, VerdictDenied, "machine not allowed", nil, uint16Ptr(http.StatusForbidden))
 		return nil, fmt.Errorf("this machine may not use %s (ref: %s)", serverName, callRef)
 	}
@@ -1126,7 +1150,7 @@ func (g *Gateway) InvokeToolForMachine(
 		return nil, fmt.Errorf("%s (ref: %s)", errMsg, callRef)
 	}
 	verdict := VerdictAllowed
-	if bypassApproval && machine != "hub-owner" {
+	if bypassApproval && !isOwner {
 		verdict = VerdictApproved
 	}
 	g.noteFull(callRef, machine, serverName, tool, verdict, "", ms, uint16Ptr(status))

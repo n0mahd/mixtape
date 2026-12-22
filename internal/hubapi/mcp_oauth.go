@@ -812,6 +812,11 @@ func (s *State) validateAuthorizeParams(clientID, redirectURI, responseType, cha
 	if len(state) > maxOAuthStateBytes {
 		return oauthClientRecord{}, "", errors.New("invalid OAuth state parameter")
 	}
+	for i := 0; i < len(state); i++ {
+		if state[i] < 0x20 || state[i] == 0x7f {
+			return oauthClientRecord{}, "", errors.New("invalid OAuth state parameter")
+		}
+	}
 	return client, scope, nil
 }
 
@@ -880,13 +885,13 @@ func (s *State) HandleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request)
 	}
 	redirectURI := vals.Get("redirect_uri")
 	state := vals.Get("state")
-	client, scope, verr := s.validateAuthorizeParams(
+	client, requestedScope, verr := s.validateAuthorizeParams(
 		vals.Get("client_id"),
 		redirectURI,
 		"code",
 		vals.Get("code_challenge"),
 		vals.Get("code_challenge_method"),
-		vals.Get("scope"),
+		vals.Get("requested_scope"),
 		vals.Get("resource"),
 		state,
 	)
@@ -894,27 +899,48 @@ func (s *State) HandleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", verr.Error())
 		return
 	}
-	if vals.Get("decision") == "deny" {
-		target, aerr := appendRedirectQuery(redirectURI, map[string]string{
-			"error": "access_denied",
-			"state": state,
-		})
+	if vals.Get("decision") != "allow" {
+		params := map[string]string{"error": "access_denied"}
+		if state != "" {
+			params["state"] = state
+		}
+		target, aerr := appendRedirectQuery(redirectURI, params)
 		if aerr != nil {
 			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Invalid redirect_uri.")
 			return
 		}
+		webauth.MarkNoCompress(w)
 		http.Redirect(w, r, target, http.StatusSeeOther)
 		return
 	}
-	if vals.Get("access") == "read_only" {
-		scope = OAuthScopeReadOnly
+	var chosenScope OAuthScope
+	switch strings.TrimSpace(vals.Get("scope")) {
+	case "read", OAuthScopeRead:
+		chosenScope = OAuthScopeReadOnly
+	case "read_write", "":
+		if requestedScope.CanWrite() {
+			chosenScope = OAuthScopeReadWrite
+		} else {
+			chosenScope = OAuthScopeReadOnly
+		}
+	default:
+		parsed, perr := parseOAuthScope(vals.Get("scope"))
+		if perr != nil {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Invalid permission selection.")
+			return
+		}
+		if parsed == OAuthScopeReadWrite && requestedScope.CanWrite() {
+			chosenScope = OAuthScopeReadWrite
+		} else {
+			chosenScope = OAuthScopeReadOnly
+		}
 	}
 	code, err := s.Writer.OAuth.mintCode(oauthAuthCodeEntry{
 		ClientID:      client.ClientID,
 		ClientName:    client.ClientName,
 		RedirectURI:   redirectURI,
 		CodeChallenge: vals.Get("code_challenge"),
-		Scope:         scope,
+		Scope:         chosenScope,
 		Resource:      strings.TrimSpace(vals.Get("resource")),
 		ExpiresAt:     nowUnix() + oauthCodeTTLSecs,
 	})
