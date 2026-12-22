@@ -1,6 +1,7 @@
 package web_test
 
 import (
+	"context"
 	"encoding/base64"
 	"net/http"
 	"net/url"
@@ -217,5 +218,128 @@ func TestPendingHookProposalsRenderAndModeApproval(t *testing.T) {
 	parsedNew, err := store.ParseHookManifest(string(enabledRaw))
 	if err != nil || !parsedNew.Enabled {
 		t.Fatalf("expected fresh-guard to parse as enabled, err=%v enabled=%v", err, parsedNew.Enabled)
+	}
+}
+
+func TestMultiFileProposeHookRendersGuardPyDiffAndCodeAndApprovesExecMode(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	// Seed an existing live hook with an older guard.py so we exercise diff + inline code rendering.
+	liveDir := filepath.Join(env.state.Sources.Knowledge, "hooks", "py-multi")
+	if err := os.MkdirAll(liveDir, 0o750); err != nil {
+		t.Fatalf("mkdir live hook: %v", err)
+	}
+	liveManifest := "description = \"Python multi-file guard\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash\"\nrun = \"run.sh\"\n"
+	liveScript := "#!/bin/sh\nexec \"$(dirname \"$0\")/guard.py\" \"$@\"\n"
+	liveGuard := "#!/usr/bin/env python3\nprint('old-guard-helper')\n"
+	if err := os.WriteFile(filepath.Join(liveDir, "hook.toml"), []byte(liveManifest), 0o600); err != nil {
+		t.Fatalf("write live hook.toml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(liveDir, "run.sh"), []byte(liveScript), 0o600); err != nil {
+		t.Fatalf("write live run.sh: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(liveDir, "guard.py"), []byte(liveGuard), 0o600); err != nil {
+		t.Fatalf("write live guard.py: %v", err)
+	}
+	repo, err := git.Open(env.state.Sources.Knowledge)
+	if err != nil {
+		t.Fatalf("git.Open: %v", err)
+	}
+	if _, cmErr := repo.CommitPaths([]string{
+		"hooks/py-multi/hook.toml",
+		"hooks/py-multi/run.sh",
+		"hooks/py-multi/guard.py",
+	}, "Add py-multi hook", ""); cmErr != nil {
+		t.Fatalf("commit live hook: %v", cmErr)
+	}
+	if cErr := repo.Close(); cErr != nil {
+		t.Fatalf("close repo: %v", cErr)
+	}
+
+	// Stage an edit via MCP propose_hook updating guard.py and adding helper.txt.
+	out := env.state.DispatchCoreMCPTool(context.Background(), "laptop", "propose_hook", map[string]any{
+		"name":    "py-multi",
+		"event":   "pre-tool-use",
+		"matcher": "Bash",
+		"script":  "#!/bin/sh\nexec \"$(dirname \"$0\")/guard.py\" \"$@\"\n",
+		"files": []any{
+			map[string]any{
+				"path":       "guard.py",
+				"content":    "#!/usr/bin/env python3\nprint('new-guard-helper')\n",
+				"executable": true,
+			},
+			map[string]any{
+				"path":    "helper.txt",
+				"content": "allowlist-v2\n",
+			},
+		},
+	})
+	if !out.OK {
+		t.Fatalf("propose_hook failed: reason=%q msg=%q", out.AuditReason, out.Message)
+	}
+	payload, ok := out.Value.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected payload type: %T", out.Value)
+	}
+	propID, ok := payload["id"].(string)
+	if !ok || propID == "" {
+		t.Fatalf("expected non-empty proposal id, got %+v", payload)
+	}
+
+	// Verify both /hooks and /proposals render guard.py's diff and inline code preview.
+	for _, route := range []string{"/hooks", "/proposals"} {
+		resp, body := env.do(http.MethodGet, route, nil, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: status=%d", route, resp.StatusCode)
+		}
+		for _, want := range []string{
+			`<details class="row proposal hook-proposal" data-proposal="py-multi" data-proposal-id="` + propID + `"`,
+			"Edit existing hook",
+			"Changes against live hook",
+			`<p class="drawer-note mono">guard.py</p>`,
+			`<span class="d-del del">-print(&#39;old-guard-helper&#39;)</span>`,
+			`<span class="d-add add">&#43;print(&#39;new-guard-helper&#39;)</span>`,
+			`<pre class="ink-block wrap proposal-code">#!/usr/bin/env python3` + "\n" + `print(&#39;new-guard-helper&#39;)` + "\n" + `</pre>`,
+			`<p class="drawer-note mono">helper.txt</p>`,
+			`<span class="d-add add">&#43;allowlist-v2</span>`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("GET %s missing expected content %q", route, want)
+			}
+		}
+	}
+
+	// Approve via POST /proposals/{id}/approve and verify guard.py lands with mode 0755.
+	grant := env.issueConfirmGrant("approve_proposal:" + propID)
+	r, body := env.postForm("/proposals/"+propID+"/approve", url.Values{
+		"grant": {grant},
+		"mode":  {"enable"},
+		"back":  {"/hooks"},
+	})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("POST approve py-multi: expected 200, got %d body=%s", r.StatusCode, body)
+	}
+	guardPath := filepath.Join(env.state.Sources.Knowledge, "hooks", "py-multi", "guard.py")
+	guardBytes, err := os.ReadFile(guardPath) // #nosec G304 -- test path inside t.TempDir()
+	if err != nil {
+		t.Fatalf("read approved guard.py: %v", err)
+	}
+	if !strings.Contains(string(guardBytes), "new-guard-helper") {
+		t.Fatalf("unexpected guard.py contents: %q", string(guardBytes))
+	}
+	guardInfo, err := os.Stat(guardPath)
+	if err != nil {
+		t.Fatalf("stat guard.py: %v", err)
+	}
+	if guardInfo.Mode().Perm() != 0o755 {
+		t.Fatalf("expected guard.py mode 0755, got %04o", guardInfo.Mode().Perm())
+	}
+	helperInfo, err := os.Stat(filepath.Join(env.state.Sources.Knowledge, "hooks", "py-multi", "helper.txt"))
+	if err != nil {
+		t.Fatalf("stat helper.txt: %v", err)
+	}
+	if helperInfo.Mode().Perm() != 0o644 {
+		t.Fatalf("expected helper.txt mode 0644, got %04o", helperInfo.Mode().Perm())
 	}
 }

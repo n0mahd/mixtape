@@ -15,8 +15,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
@@ -30,6 +33,7 @@ import (
 
 const (
 	maxMCPSkillFiles        = 50
+	maxMCPHookFiles         = 20
 	maxMCPEditSummaryChars  = 500
 	maxMCPFileBytes         = 256 * 1024
 	maxMCPArtifactReadBytes = 1 << 20
@@ -2049,108 +2053,541 @@ func (s *State) stageEditProposal(machine string, args map[string]any) ToolOutco
 
 // ---------------------------------------------------------------- propose_hook (always non-executable proposal)
 
+type proposedHookFileArg struct {
+	Path       string
+	Content    string
+	Executable bool
+}
+
+type stagedHookFile struct {
+	Path       string
+	Content    string
+	Executable bool
+}
+
+type parsedProposeHookArgs struct {
+	Slug        kernel.Slug
+	Event       catalog.HookEvent
+	Description string
+	Matcher     string
+	Timeout     *uint32
+	Harnesses   []kernel.HarnessKind
+	Machines    []string
+	HasMachines bool
+	ScriptRaw   string
+	Files       []proposedHookFileArg
+}
+
+func optionalStringArg(args map[string]any, key string) (string, bool, error) {
+	raw, exists := args[key]
+	if !exists || raw == nil {
+		return "", false, nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", false, fmt.Errorf("`%s` must be a string", key)
+	}
+	return s, true, nil
+}
+
+func optionalStrictStringSliceArg(args map[string]any, key string) ([]string, bool, error) {
+	raw, exists := args[key]
+	if !exists || raw == nil {
+		return nil, false, nil
+	}
+	switch v := raw.(type) {
+	case []string:
+		return v, true, nil
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, it := range v {
+			s, ok := it.(string)
+			if !ok {
+				return nil, false, fmt.Errorf("`%s` entries must be strings", key)
+			}
+			out = append(out, s)
+		}
+		return out, true, nil
+	default:
+		return nil, false, fmt.Errorf("`%s` must be an array of strings", key)
+	}
+}
+
+func parseHookTimeoutArg(args map[string]any) (*uint32, string, string) {
+	raw, exists := args["timeout"]
+	if !exists || raw == nil {
+		return nil, "", ""
+	}
+	var tv int64
+	switch v := raw.(type) {
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
+			return nil, "invalid arguments", "`timeout` must be an integer."
+		}
+		tv = int64(v)
+	case int:
+		tv = int64(v)
+	case int64:
+		tv = v
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil {
+			return nil, "invalid arguments", "`timeout` must be an integer."
+		}
+		tv = n
+	default:
+		return nil, "invalid arguments", "`timeout` must be an integer."
+	}
+	if tv < 1 || tv > store.MaxHookTimeout {
+		return nil, "invalid input", fmt.Sprintf("timeout must be between 1 and %d seconds.", store.MaxHookTimeout)
+	}
+	u := uint32(tv)
+	return &u, "", ""
+}
+
+func parseProposedHookFilesArg(args map[string]any) ([]proposedHookFileArg, string, string) {
+	raw, exists := args["files"]
+	if !exists || raw == nil {
+		return nil, "", ""
+	}
+	var items []any
+	switch v := raw.(type) {
+	case []any:
+		items = v
+	case []map[string]any:
+		items = make([]any, len(v))
+		for i, m := range v {
+			items[i] = m
+		}
+	default:
+		return nil, "invalid arguments", "`files` must be an array of {path, content, executable?} objects."
+	}
+	if len(items) > maxMCPHookFiles {
+		return nil, "invalid input", fmt.Sprintf("At most %d carried helper files can be proposed with a hook.", maxMCPHookFiles)
+	}
+	out := make([]proposedHookFileArg, 0, len(items))
+	for _, it := range items {
+		obj, ok := it.(map[string]any)
+		if !ok {
+			return nil, "invalid arguments", "Each entry in `files` must be an object with `path`, `content`, and optional `executable`."
+		}
+		for k := range obj {
+			switch k {
+			case "path", "content", "executable":
+			default:
+				return nil, "invalid arguments", fmt.Sprintf("Unknown field %q in `files` entry.", k)
+			}
+		}
+		p, pok := obj["path"].(string)
+		if !pok {
+			return nil, "invalid arguments", "Each entry in `files` must have a string `path`."
+		}
+		c, cok := obj["content"].(string)
+		if !cok {
+			return nil, "invalid arguments", "Each entry in `files` must have a string `content`."
+		}
+		execFlag := false
+		if rawExec, hasExec := obj["executable"]; hasExec {
+			b, bok := rawExec.(bool)
+			if !bok {
+				return nil, "invalid arguments", "`executable` in `files` must be a boolean."
+			}
+			execFlag = b
+		}
+		out = append(out, proposedHookFileArg{
+			Path:       p,
+			Content:    c,
+			Executable: execFlag,
+		})
+	}
+	return out, "", ""
+}
+
+func parseProposeHookArgs(args map[string]any) (parsedProposeHookArgs, string, string) {
+	for k := range args {
+		switch k {
+		case "name", "scope", "event", "description", "matcher", "timeout", "harnesses", "machines", "script", "run_sh", "files":
+		default:
+			return parsedProposeHookArgs{}, "invalid arguments", fmt.Sprintf("Unknown argument %q for propose_hook.", k)
+		}
+	}
+
+	nameRaw, hasName, err := optionalStringArg(args, "name")
+	if err != nil {
+		return parsedProposeHookArgs{}, "invalid arguments", err.Error()
+	}
+	if !hasName {
+		return parsedProposeHookArgs{}, "invalid arguments", "`name` is required."
+	}
+	slug, err := kernel.NewSlug(strings.TrimSpace(nameRaw))
+	if err != nil {
+		return parsedProposeHookArgs{}, "invalid input", "Hook name must be lowercase a-z, 0-9 and single hyphens."
+	}
+
+	scopeRaw, _, err := optionalStringArg(args, "scope")
+	if err != nil {
+		return parsedProposeHookArgs{}, "invalid arguments", err.Error()
+	}
+	if trimmedScope := strings.TrimSpace(scopeRaw); trimmedScope != "" && !strings.EqualFold(trimmedScope, "global") {
+		return parsedProposeHookArgs{}, "invalid input", "propose_hook stages Global hooks only."
+	}
+
+	eventRaw, hasEvent, err := optionalStringArg(args, "event")
+	if err != nil {
+		return parsedProposeHookArgs{}, "invalid arguments", err.Error()
+	}
+	if !hasEvent {
+		return parsedProposeHookArgs{}, "invalid arguments", "`event` is required."
+	}
+	ev, err := catalog.ParseHookEvent(strings.TrimSpace(eventRaw))
+	if err != nil {
+		return parsedProposeHookArgs{}, "invalid input", "event must be session-start, user-prompt, pre-tool-use, post-tool-use, or stop."
+	}
+
+	scriptVal, hasScript, err := optionalStringArg(args, "script")
+	if err != nil {
+		return parsedProposeHookArgs{}, "invalid arguments", err.Error()
+	}
+	runShVal, hasRunSh, err := optionalStringArg(args, "run_sh")
+	if err != nil {
+		return parsedProposeHookArgs{}, "invalid arguments", err.Error()
+	}
+	var scriptRaw string
+	switch {
+	case hasScript && hasRunSh:
+		if scriptVal != runShVal {
+			return parsedProposeHookArgs{}, "invalid input", "Pass the hook script in either `script` or `run_sh`, not two different values."
+		}
+		scriptRaw = scriptVal
+	case hasScript:
+		scriptRaw = scriptVal
+	case hasRunSh:
+		scriptRaw = runShVal
+	default:
+		return parsedProposeHookArgs{}, "invalid input", "Pass the hook script in `script` (or `run_sh`)."
+	}
+
+	descRaw, _, err := optionalStringArg(args, "description")
+	if err != nil {
+		return parsedProposeHookArgs{}, "invalid arguments", err.Error()
+	}
+	matcherRaw, _, err := optionalStringArg(args, "matcher")
+	if err != nil {
+		return parsedProposeHookArgs{}, "invalid arguments", err.Error()
+	}
+
+	timeoutPtr, reason, msg := parseHookTimeoutArg(args)
+	if reason != "" {
+		return parsedProposeHookArgs{}, reason, msg
+	}
+
+	var harnesses []kernel.HarnessKind
+	if hraw, hasH, herr := optionalStrictStringSliceArg(args, "harnesses"); herr != nil {
+		return parsedProposeHookArgs{}, "invalid arguments", herr.Error()
+	} else if hasH {
+		if len(hraw) == 0 {
+			return parsedProposeHookArgs{}, "invalid input", "`harnesses` must not be empty; omit it to apply to all harnesses."
+		}
+		for _, id := range hraw {
+			hk, kerr := kernel.ParseHarnessKind(strings.TrimSpace(id))
+			if kerr != nil {
+				return parsedProposeHookArgs{}, "invalid input", fmt.Sprintf("Unknown harness %q.", id)
+			}
+			if !slices.Contains(harnesses, hk) {
+				harnesses = append(harnesses, hk)
+			}
+		}
+	}
+
+	var machines []string
+	rawMachines, hasMachines, merr := optionalStrictStringSliceArg(args, "machines")
+	if merr != nil {
+		return parsedProposeHookArgs{}, "invalid arguments", merr.Error()
+	}
+	if hasMachines {
+		if len(rawMachines) == 0 {
+			return parsedProposeHookArgs{}, "invalid input", "`machines` must not be empty; omit it to run on every machine."
+		}
+		for _, raw := range rawMachines {
+			m := strings.TrimSpace(raw)
+			if m == "" || len(m) > 128 || strings.ContainsFunc(m, unicode.IsControl) {
+				return parsedProposeHookArgs{}, "invalid input", fmt.Sprintf("Invalid machine name %q in machines.", raw)
+			}
+			if serr := NoSecret("machines", m); serr != nil {
+				return parsedProposeHookArgs{}, "secret detected", serr.Error()
+			}
+			dup := false
+			for _, ex := range machines {
+				if strings.EqualFold(ex, m) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				machines = append(machines, m)
+			}
+		}
+	}
+
+	files, reason, msg := parseProposedHookFilesArg(args)
+	if reason != "" {
+		return parsedProposeHookArgs{}, reason, msg
+	}
+
+	return parsedProposeHookArgs{
+		Slug:        slug,
+		Event:       ev,
+		Description: descRaw,
+		Matcher:     matcherRaw,
+		Timeout:     timeoutPtr,
+		Harnesses:   harnesses,
+		Machines:    machines,
+		HasMachines: hasMachines,
+		ScriptRaw:   scriptRaw,
+		Files:       files,
+	}, "", ""
+}
+
+func validateProposedHookFiles(runName string, baseBytes int, files []proposedHookFileArg) ([]stagedHookFile, string, string) {
+	seen := map[string]struct{}{
+		strings.ToLower(store.HookManifestName): {},
+		strings.ToLower(runName):                {},
+	}
+	totalBytes := baseBytes
+	out := make([]stagedHookFile, 0, len(files))
+	for _, hf := range files {
+		rel := strings.TrimSpace(hf.Path)
+		if err := catalog.CheckProposalPath(rel); err != nil {
+			return nil, "invalid input", err.Error()
+		}
+		low := strings.ToLower(rel)
+		if _, dup := seen[low]; dup {
+			return nil, "invalid input", fmt.Sprintf("Duplicate or reserved file path %q (%s and %s are generated from the hook fields and script).", rel, store.HookManifestName, runName)
+		}
+		seen[low] = struct{}{}
+		if !utf8.ValidString(hf.Content) {
+			return nil, "invalid input", fmt.Sprintf("%s isn't valid UTF-8.", rel)
+		}
+		if strings.ContainsRune(hf.Content, 0) {
+			return nil, "invalid input", fmt.Sprintf("%s holds a NUL character; it must be plain text.", rel)
+		}
+		text, perr := catalog.PrepareEdit(hf.Content, false)
+		if perr != nil {
+			return nil, "invalid input", fmt.Sprintf("Invalid content for %s: %v.", rel, perr)
+		}
+		if hf.Executable {
+			if serr := store.CheckHookScript(text); serr != nil {
+				return nil, "invalid input", fmt.Sprintf("%s: %s", rel, serr.Error())
+			}
+		}
+		if len(text) > store.MaxHookBytes {
+			return nil, "invalid input", fmt.Sprintf("%s exceeds %d KB.", rel, store.MaxHookBytes/1024)
+		}
+		if serr := NoSecret(rel, text); serr != nil {
+			return nil, "secret detected", serr.Error()
+		}
+		if totalBytes > catalog.ProposalMaxBytes-len(text) {
+			return nil, "invalid input", "The hook proposal's files come to more than 1 MB."
+		}
+		totalBytes += len(text)
+		out = append(out, stagedHookFile{
+			Path:       rel,
+			Content:    text,
+			Executable: hf.Executable,
+		})
+	}
+	return out, "", ""
+}
+
 func (s *State) toolProposeHook(machine string, args map[string]any) ToolOutcome {
 	if s.Writer == nil {
 		return toolErr("read-only hub", "This hub is read-only.")
 	}
-	slug, err := kernel.NewSlug(strings.TrimSpace(strArg(args, "name")))
-	if err != nil {
-		return toolErr("invalid input", "Hook name must be a valid slug.")
+	parsed, reason, msg := parseProposeHookArgs(args)
+	if reason != "" {
+		return toolErr(reason, msg)
 	}
-	scopeRaw := strings.TrimSpace(strArg(args, "scope"))
-	if scopeRaw != "" && !strings.EqualFold(scopeRaw, "global") {
-		return toolErr("invalid input", "propose_hook stages Global hooks only.")
+
+	hooksDir := filepath.Join(s.Sources.Knowledge, store.HooksDir)
+	if hInfo, hErr := os.Lstat(hooksDir); hErr == nil && hInfo.Mode()&os.ModeSymlink != 0 {
+		return toolErr("refused", "hooks is a symlink; Mixtape doesn't follow links in the store.")
 	}
-	ev, err := catalog.ParseHookEvent(strings.TrimSpace(strArg(args, "event")))
-	if err != nil {
-		return toolErr("invalid input", "event must be session-start, user-prompt, pre-tool-use, post-tool-use, or stop.")
+	relFolder := store.HookFolderRel(parsed.Slug)
+	folderPath := filepath.Join(s.Sources.Knowledge, filepath.FromSlash(relFolder))
+	var existing *store.LoadedHook
+	if _, lErr := os.Lstat(folderPath); lErr == nil {
+		loaded, rErr := store.ReadHook(s.Sources.Knowledge, parsed.Slug)
+		if rErr != nil {
+			return toolErr("refused", rErr.Error())
+		}
+		existing = &loaded
+	} else if !errors.Is(lErr, os.ErrNotExist) {
+		return toolErr("refused", fmt.Sprintf("Couldn't inspect %s: %v", relFolder, lErr))
 	}
-	script := strArg(args, "script")
-	if script == "" {
-		script = strArg(args, "run_sh")
+
+	runName := store.HookScriptName
+	var replaces *string
+	hookBase := ""
+	if existing != nil {
+		runName = existing.Manifest.Run
+		replaces = existing.Manifest.Replaces
+		hookBase = existing.Base
+	}
+
+	description := strings.TrimSpace(parsed.Description)
+	if description == "" {
+		if existing != nil {
+			description = existing.Manifest.Description
+		} else {
+			description = fmt.Sprintf("Hook %s", parsed.Slug)
+		}
+	}
+	if serr := NoSecret("description", description); serr != nil {
+		return toolErr("secret detected", serr.Error())
+	}
+
+	var matcherPtr *string
+	if m := strings.TrimSpace(parsed.Matcher); m != "" {
+		if serr := NoSecret("matcher", m); serr != nil {
+			return toolErr("secret detected", serr.Error())
+		}
+		matcherPtr = &m
+	}
+
+	machines := parsed.Machines
+	if !parsed.HasMachines && existing != nil {
+		machines = slices.Clone(existing.Manifest.Machines)
+	}
+
+	if !utf8.ValidString(parsed.ScriptRaw) {
+		return toolErr("invalid input", fmt.Sprintf("%s isn't valid UTF-8.", runName))
+	}
+	script, perr := catalog.PrepareEdit(parsed.ScriptRaw, false)
+	if perr != nil {
+		return toolErr("invalid input", fmt.Sprintf("Invalid script: %v.", perr))
 	}
 	if serr := store.CheckHookScript(script); serr != nil {
 		return toolErr("invalid input", serr.Error())
 	}
-	if serr := NoSecret("run.sh", script); serr != nil {
+	if serr := NoSecret(runName, script); serr != nil {
 		return toolErr("secret detected", serr.Error())
 	}
-	matcher := strings.TrimSpace(strArg(args, "matcher"))
-	var matcherPtr *string
-	if matcher != "" {
-		matcherPtr = &matcher
-	}
-	var timeoutPtr *uint32
-	if tv, hasT := intArg(args, "timeout"); hasT {
-		if tv < 1 || tv > 3600 {
-			return toolErr("invalid input", "timeout must be between 1 and 3600 seconds.")
-		}
-		u := uint32(tv)
-		timeoutPtr = &u
-	}
-	var harnesses []kernel.HarnessKind
-	if hraw, hasH := strSliceArg(args, "harnesses"); hasH {
-		for _, id := range hraw {
-			hk, herr := kernel.ParseHarnessKind(strings.TrimSpace(id))
-			if herr != nil {
-				return toolErr("invalid input", fmt.Sprintf("Unknown harness %q.", id))
-			}
-			harnesses = append(harnesses, hk)
-		}
-	}
-	machines, _ := strSliceArg(args, "machines")
+
 	manifestText, err := store.HookManifestText(store.HookFields{
-		Description: strings.TrimSpace(strArg(args, "description")),
-		Event:       ev,
+		Description: description,
+		Event:       parsed.Event,
 		Matcher:     matcherPtr,
-		Run:         store.HookScriptName,
-		Timeout:     timeoutPtr,
-		Harnesses:   harnesses,
+		Run:         runName,
+		Timeout:     parsed.Timeout,
+		Harnesses:   parsed.Harnesses,
+		Replaces:    replaces,
 		Machines:    machines,
 		Enabled:     true,
 	})
 	if err != nil {
 		return toolErr("invalid input", err.Error())
 	}
-	if serr := NoSecret("hook.toml", manifestText); serr != nil {
+	if serr := NoSecret(store.HookManifestName, manifestText); serr != nil {
 		return toolErr("secret detected", serr.Error())
 	}
 
-	propFiles := []catalog.ProposalFile{
-		{
-			Path:       "hook.toml",
-			Content:    base64.StdEncoding.EncodeToString([]byte(manifestText)),
-			Executable: false,
-		},
-		{
-			Path:       store.HookScriptName,
-			Content:    base64.StdEncoding.EncodeToString([]byte(script)),
-			Executable: true,
-		},
+	baseBytes := len(manifestText) + len(script)
+	if baseBytes > catalog.ProposalMaxBytes {
+		return toolErr("invalid input", "The hook proposal's files come to more than 1 MB.")
 	}
-	sum := sha256.Sum256([]byte("hook\x00" + string(slug) + "\x00" + manifestText + "\x00" + script))
+	carried, reason, msg := validateProposedHookFiles(runName, baseBytes, parsed.Files)
+	if reason != "" {
+		return toolErr(reason, msg)
+	}
+
+	stagedFiles := make([]stagedHookFile, 0, 2+len(carried))
+	stagedFiles = append(stagedFiles,
+		stagedHookFile{Path: store.HookManifestName, Content: manifestText, Executable: false},
+		stagedHookFile{Path: runName, Content: script, Executable: true},
+	)
+	stagedFiles = append(stagedFiles, carried...)
+
+	keyHash := sha256.New()
+	_, wErr := keyHash.Write([]byte("hook\x00" + string(parsed.Slug) + "\x00"))
+	ignoreErr(wErr)
+	propFiles := make([]catalog.ProposalFile, 0, len(stagedFiles))
+	fileNames := make([]string, 0, len(stagedFiles))
+	warnings := make([]map[string]any, 0)
+	for _, f := range stagedFiles {
+		for _, flag := range scan.Scan(f.Content, scan.FormatOf(f.Path)) {
+			warnings = append(warnings, map[string]any{
+				"file":   f.Path,
+				"line":   flag.Line,
+				"label":  flag.Label,
+				"reason": flag.Reason,
+			})
+		}
+		execFlag := "0"
+		if f.Executable {
+			execFlag = "1"
+		}
+		_, fwErr := keyHash.Write([]byte(f.Path + "\x00" + execFlag + "\x00" + f.Content + "\x00"))
+		ignoreErr(fwErr)
+		fileNames = append(fileNames, f.Path)
+		propFiles = append(propFiles, catalog.ProposalFile{
+			Path:       f.Path,
+			Content:    base64.StdEncoding.EncodeToString([]byte(f.Content)),
+			Executable: f.Executable,
+		})
+	}
+
 	np := catalog.NewProposal{
-		Key:   hex.EncodeToString(sum[:16]),
+		Key:   hex.EncodeToString(keyHash.Sum(nil)[:16]),
 		Kind:  catalog.ProposalHook,
-		Name:  string(slug),
+		Name:  string(parsed.Slug),
 		Files: propFiles,
 		Found: "Proposed via MCP propose_hook",
 	}
-	stored, created, err := s.Writer.Proposals.SubmitAgent(machine, np, AgentStageMeta{}, nowUnix())
+	stored, created, err := s.Writer.Proposals.SubmitAgent(machine, np, AgentStageMeta{
+		HookBase: hookBase,
+	}, nowUnix())
 	if err != nil {
+		var rerr *ProposalRefusalError
+		if errors.As(err, &rerr) {
+			switch rerr.Kind {
+			case ProposalRefusedFull:
+				return toolErr("proposal queue full", rerr.Message)
+			case ProposalRefusedRule:
+				return toolErr("invalid input", rerr.Message)
+			case ProposalRefusedFailed:
+				return toolErr("refused", rerr.Message)
+			default:
+				return toolErr("refused", rerr.Message)
+			}
+		}
 		return toolErr("refused", err.Error())
 	}
 	if created {
 		s.UIEvents.Bump()
 	}
+	origin := strings.TrimRight(s.Writer.Origin, "/")
+	reviewURL := origin + "/hooks#hook-proposals"
+	proposalsURL := origin + "/proposals"
+	action := "create"
+	if existing != nil {
+		action = "edit"
+	}
 	return toolOK(map[string]any{
-		"id":         stored.ID,
-		"staged":     true,
-		"committed":  false,
-		"status":     "pending_owner_review",
-		"name":       string(slug),
-		"review_url": strings.TrimRight(s.Writer.Origin, "/") + "/hooks#hook-proposals",
-		"next_step":  "Staged non-executable hook proposal outside git for owner passkey review. Agents cannot self-approve hooks.",
+		"id":               stored.ID,
+		"proposal_id":      stored.ID,
+		"staged":           true,
+		"committed":        false,
+		"status":           "pending_owner_review",
+		"action":           action,
+		"duplicate":        !created,
+		"name":             string(parsed.Slug),
+		"hook_name":        string(parsed.Slug),
+		"goes_to":          relFolder,
+		"files":            fileNames,
+		"scanner_warnings": warnings,
+		"review_url":       reviewURL,
+		"proposals_url":    proposalsURL,
+		"next_step":        "Staged non-executable hook proposal outside git for owner passkey review. Agents cannot self-approve hooks.",
 	})
 }
 
