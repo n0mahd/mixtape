@@ -31,6 +31,7 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
@@ -50,11 +51,14 @@ const (
 	// Never includes allow-same-origin.
 	ArtifactSandboxSharedCSP = "sandbox allow-scripts allow-forms allow-popups allow-downloads; frame-ancestors 'none'"
 
-	artifactGrantSecs    uint64 = 12 * 3600
-	artifactPBKDF2Rounds uint32 = 600_000
-	artifactMaxAttempts         = 5
-	artifactAttemptWin          = 15 * time.Minute
-	artifactCacheCap            = 256
+	artifactGrantSecs     uint64 = 12 * 3600
+	artifactPBKDF2Rounds  uint32 = 600_000
+	artifactMaxAttempts          = 5
+	artifactAttemptWin           = 15 * time.Minute
+	artifactCacheCap             = 256
+	artifactVersionsShown uint32 = 50
+	artifactProbeTimeout         = 5 * time.Second
+	artifactProbeMaxBytes        = 256
 )
 
 // ArtifactSurface distinguishes Hub preview, dedicated custom domain, and share link serving.
@@ -1069,40 +1073,63 @@ func (s *Server) handleArtifactsPageInner(w http.ResponseWriter, r *http.Request
 	ignoreErr(listErr)
 	deletedList, delErr := st.List(true)
 	ignoreErr(delErr)
+	filter := strings.TrimSpace(r.URL.Query().Get("filter"))
+	if filter != "private" && filter != "public" && filter != "shared" {
+		filter = "all"
+	}
 	var rows []webviews.ArtifactListRow
 	var deleted []webviews.DeletedArtifactRow
 	for _, a := range deletedList {
+		if a.DeletedAt == nil {
+			continue
+		}
 		title := a.Title
 		if title == "" {
 			title = a.Slug.String()
 		}
-		deletedAt := a.UpdatedAt
-		if a.DeletedAt != nil {
-			deletedAt = *a.DeletedAt
-		}
 		deleted = append(deleted, webviews.DeletedArtifactRow{
 			Title:   title,
 			Slug:    a.Slug.String(),
-			Deleted: formatDay(deletedAt),
+			Deleted: formatDay(*a.DeletedAt),
 		})
 	}
+	now := nowUnix()
 	for _, a := range activeList {
 		title := a.Title
 		if title == "" {
 			title = a.Slug.String()
 		}
-		live := "draft"
-		if a.Live != nil {
-			live = "v" + a.Live.String()
-		}
 		shares, shErr := st.Shares(a.Slug)
 		ignoreErr(shErr)
 		liveShares := 0
-		now := nowUnix()
 		for _, sh := range shares {
 			if sh.Live(now) {
 				liveShares++
 			}
+		}
+		vis := a.Visibility.Effective()
+		keep := true
+		switch filter {
+		case "private":
+			keep = vis == artifacts.VisibilityPrivate
+		case "public":
+			keep = vis == artifacts.VisibilityPublic
+		case "shared":
+			keep = liveShares > 0
+		}
+		if !keep {
+			continue
+		}
+		var live string
+		switch {
+		case a.Live != nil && a.Preview != nil:
+			live = fmt.Sprintf("v%s live · v%s in preview", a.Live.String(), a.Preview.String())
+		case a.Live != nil:
+			live = "v" + a.Live.String() + " live"
+		case a.Preview != nil:
+			live = "v" + a.Preview.String() + " in preview"
+		default:
+			live = "no version yet"
 		}
 		rows = append(rows, webviews.ArtifactListRow{
 			Href:    "/artifacts/" + a.Slug.String(),
@@ -1110,22 +1137,37 @@ func (s *Server) handleArtifactsPageInner(w http.ResponseWriter, r *http.Request
 			Slug:    a.Slug.String(),
 			Live:    live,
 			Updated: formatDay(a.UpdatedAt),
-			Vis:     string(a.Visibility.Effective()),
+			Vis:     string(vis),
 			Shares:  liveShares,
 		})
 	}
 	domains, domErr := st.Domains()
 	ignoreErr(domErr)
-	page.Totals = webviews.Plural(len(rows), "artifact", "artifacts")
+	page.Totals = webviews.Plural(len(activeList), "artifact", "artifacts")
+	emptyLine := "Nothing published yet. Use Upload HTML / files, Upload folder, or drop files above."
+	if len(activeList) > 0 {
+		emptyLine = "None match this filter."
+	}
+	flashText := ""
+	switch r.URL.Query().Get("flash") {
+	case "deleted":
+		flashText = "Moved to Recently deleted. Restore it within 30 days."
+	case "restored":
+		flashText = "Restored."
+	}
 	s.renderPageForRequest(w, r, "artifacts.html", page, webviews.ArtifactsPage{
 		Page:         page,
+		Flash:        flashText,
 		Usage:        humanBytes(st.UsageBytes()),
 		Quota:        humanBytes(st.QuotaBytes()),
 		DomainsCount: len(domains),
 		Filters: []webviews.ArtifactFilterLink{
-			{Href: "/artifacts", Label: "All", Active: true},
+			{Href: "/artifacts", Label: "All", Active: filter == "all"},
+			{Href: "/artifacts?filter=private", Label: "Private", Active: filter == "private"},
+			{Href: "/artifacts?filter=public", Label: "Public", Active: filter == "public"},
+			{Href: "/artifacts?filter=shared", Label: "Shared", Active: filter == "shared"},
 		},
-		EmptyLine: "Nothing published yet.",
+		EmptyLine: emptyLine,
 		Rows:      rows,
 		Deleted:   deleted,
 	})
@@ -1187,14 +1229,22 @@ func (s *Server) renderArtifactDetail(w http.ResponseWriter, r *http.Request, sl
 		flashText = "Deleted."
 	case "restored":
 		flashText = "Restored."
+	case "attached":
+		flashText = "Domain attached."
+	case "resolved":
+		flashText = "Comment resolved."
+	case "reopened":
+		flashText = "Comment reopened."
 	}
 	markFramesSelf(w)
 
 	shown := 0
+	var askedVer artifacts.VersionNo
 	var shownVer artifacts.VersionNo
 	if rawV := strings.TrimSpace(r.URL.Query().Get("v")); rawV != "" {
-		if n, pErr := strconv.ParseUint(rawV, 10, 32); pErr == nil && n > 0 {
+		if n, pErr := strconv.ParseUint(rawV, 10, 32); pErr == nil && n > 0 && uint32(n) <= art.Latest {
 			if vn, okV := artifacts.NewVersionNo(uint32(n)); okV {
+				askedVer = vn
 				shownVer = vn
 				shown = int(vn)
 			}
@@ -1204,13 +1254,24 @@ func (s *Server) renderArtifactDetail(w http.ResponseWriter, r *http.Request, sl
 		if art.Live != nil {
 			shownVer = *art.Live
 			shown = int(shownVer)
+		} else if art.Preview != nil {
+			shownVer = *art.Preview
+			shown = int(shownVer)
 		} else if art.Latest > 0 {
 			shownVer, _ = artifacts.NewVersionNo(art.Latest)
 			shown = int(shownVer)
 		}
 	}
+	lowest := uint32(1)
+	if art.Latest > artifactVersionsShown {
+		lowest = art.Latest - artifactVersionsShown + 1
+	}
+	moreVersions := 0
+	if art.Latest > artifactVersionsShown {
+		moreVersions = int(art.Latest - artifactVersionsShown)
+	}
 	var versions []webviews.ArtifactVersionRow
-	for n := art.Latest; n >= 1; n-- {
+	for n := art.Latest; n >= lowest && n >= 1; n-- {
 		vn, okV := artifacts.NewVersionNo(n)
 		if !okV {
 			continue
@@ -1219,7 +1280,8 @@ func (s *Server) renderArtifactDetail(w http.ResponseWriter, r *http.Request, sl
 			N:        int(vn),
 			Selected: vn == shownVer,
 			Live:     art.Live != nil && *art.Live == vn,
-			Href:     fmt.Sprintf("/artifacts/%s?v=%d", slug.String(), vn),
+			Preview:  art.Preview != nil && *art.Preview == vn,
+			Href:     fmt.Sprintf("/artifacts/%s?tab=preview&v=%d", slug.String(), vn),
 		}
 		if vm, mErr := st.Manifest(slug, vn); mErr == nil && vm != nil {
 			row.Message = vm.Message
@@ -1233,6 +1295,10 @@ func (s *Server) renderArtifactDetail(w http.ResponseWriter, r *http.Request, sl
 			row.Size = humanBytes(totalSize)
 		}
 		versions = append(versions, row)
+	}
+	siteRef := slug.String()
+	if shownVer != 0 && (askedVer != 0 || art.Live == nil || shownVer != *art.Live) {
+		siteRef = fmt.Sprintf("%s--v%d", slug.String(), shownVer)
 	}
 	var files []webviews.ArtifactFileRow
 	if shownVer != 0 {
@@ -1248,8 +1314,12 @@ func (s *Server) renderArtifactDetail(w http.ResponseWriter, r *http.Request, sl
 					continue
 				}
 				fe := m.Files[fp]
+				segs := strings.Split(p, "/")
+				for i, seg := range segs {
+					segs[i] = url.PathEscape(seg)
+				}
 				files = append(files, webviews.ArtifactFileRow{
-					Href: fmt.Sprintf("/a/%s/%s", slug.String(), p),
+					Href: fmt.Sprintf("/a/%s/%s?raw", siteRef, strings.Join(segs, "/")),
 					Path: p,
 					MIME: fe.MIME,
 					Size: humanBytes(fe.Size),
@@ -1261,11 +1331,16 @@ func (s *Server) renderArtifactDetail(w http.ResponseWriter, r *http.Request, sl
 	ignoreErr(shErr)
 	shareRows := make([]webviews.ArtifactShareRow, 0, len(shares))
 	now := nowUnix()
+	hasLiveShares := false
 	for _, sh := range shares {
+		isLive := sh.Live(now)
+		if isLive {
+			hasLiveShares = true
+		}
 		stateLabel := "Working"
 		if sh.Revoked {
 			stateLabel = "Revoked"
-		} else if !sh.Live(now) {
+		} else if !isLive {
 			stateLabel = "Expired"
 		}
 		verStr := "live version"
@@ -1283,7 +1358,7 @@ func (s *Server) renderArtifactDetail(w http.ResponseWriter, r *http.Request, sl
 			Version:  verStr,
 			Expires:  expStr,
 			Password: sh.Password != nil,
-			Live:     sh.Live(now),
+			Live:     isLive,
 		})
 	}
 	comments, cmErr := st.Comments(slug)
@@ -1304,47 +1379,102 @@ func (s *Server) renderArtifactDetail(w http.ResponseWriter, r *http.Request, sl
 			Resolved: c.Resolved,
 		})
 	}
+	allDomains, domErr := st.Domains()
+	ignoreErr(domErr)
+	var attached []webviews.ArtifactAttachedDomain
+	var attachableDomains []string
+	var publicURLs []string
+	for _, d := range allDomains {
+		statusLbl, _, _, _ := artifactDomainStatusWords(d.Status)
+		isAttached := false
+		isDirectToSlug := false
+		switch tgt := d.Target.Value.(type) {
+		case artifacts.DomainTargetArtifact:
+			if tgt.Slug == slug {
+				isAttached = true
+				isDirectToSlug = true
+			}
+		case artifacts.DomainTargetAllPublic:
+			isAttached = true
+		}
+		if isAttached {
+			attached = append(attached, webviews.ArtifactAttachedDomain{
+				Name:   d.Name.Display(),
+				Status: statusLbl,
+			})
+		}
+		if _, isExact := d.Name.Value.(artifacts.DomainExact); isExact && !isDirectToSlug {
+			attachableDomains = append(attachableDomains, d.Name.Display())
+		}
+		if art.Visibility == artifacts.VisibilityPublic && d.Status.Serves() {
+			switch dn := d.Name.Value.(type) {
+			case artifacts.DomainExact:
+				switch tgt := d.Target.Value.(type) {
+				case artifacts.DomainTargetArtifact:
+					if tgt.Slug == slug {
+						publicURLs = append(publicURLs, fmt.Sprintf("https://%s/", dn.Name))
+					}
+				case artifacts.DomainTargetAllPublic:
+					publicURLs = append(publicURLs, fmt.Sprintf("https://%s/%s/", dn.Name, slug.String()))
+				}
+			case artifacts.DomainWildcard:
+				publicURLs = append(publicURLs, fmt.Sprintf("https://%s.%s/", slug.String(), dn.Base))
+			}
+		}
+	}
+
 	if tab == "" {
 		tab = "preview"
 	}
 	cfg := s.artifacts.Config()
-	siteRef := slug.String()
-	if shownVer != 0 && (art.Live == nil || shownVer != *art.Live) {
-		siteRef = fmt.Sprintf("%s--v%d", slug.String(), shownVer)
-	}
 	previewGrant := MakePreviewGrant(st.GrantKey(), siteRef, nowUnix())
 	frameSrc := fmt.Sprintf("/a/~%s/%s/", previewGrant, siteRef)
 	exportHref := fmt.Sprintf("/artifacts/%s/export.zip", slug.String())
 	if shown > 0 {
 		exportHref = fmt.Sprintf("/artifacts/%s/export.zip?v=%d", slug.String(), shown)
 	}
+	tabHref := func(id string) string {
+		if askedVer != 0 {
+			return fmt.Sprintf("/artifacts/%s?tab=%s&v=%d", slug.String(), id, askedVer)
+		}
+		if id == "preview" {
+			return "/artifacts/" + slug.String()
+		}
+		return fmt.Sprintf("/artifacts/%s?tab=%s", slug.String(), id)
+	}
+	seenByOthers := art.Visibility == artifacts.VisibilityPublic || hasLiveShares
 	s.renderPage(w, "artifact.html", webviews.ArtifactPage{
-		Page:        page,
-		Flash:       flashText,
-		Description: art.Description,
-		Title:       title,
-		Slug:        slug.String(),
-		Vis:         string(art.Visibility.Effective()),
-		OpenHref:    "/a/" + siteRef + "/",
-		ExportHref:  exportHref,
-		Tab:         tab,
+		Page:         page,
+		Flash:        flashText,
+		Description:  art.Description,
+		Title:        title,
+		Slug:         slug.String(),
+		Vis:          string(art.Visibility.Effective()),
+		OpenHref:     frameSrc,
+		ExportHref:   exportHref,
+		SeenByOthers: seenByOthers,
+		Tab:          tab,
 		Tabs: []webviews.ArtifactFilterLink{
-			{Href: "/artifacts/" + slug.String(), Label: "Preview", Active: tab == "preview"},
-			{Href: "/artifacts/" + slug.String() + "?tab=versions", Label: "Versions", Active: tab == "versions"},
-			{Href: "/artifacts/" + slug.String() + "?tab=files", Label: "Files", Active: tab == "files"},
-			{Href: "/artifacts/" + slug.String() + "?tab=comments", Label: "Comments", Active: tab == "comments"},
-			{Href: "/artifacts/" + slug.String() + "?tab=sharing", Label: "Sharing", Active: tab == "sharing"},
+			{Href: tabHref("preview"), Label: "Preview", Active: tab == "preview"},
+			{Href: tabHref("versions"), Label: "Versions", Active: tab == "versions"},
+			{Href: tabHref("files"), Label: "Files", Active: tab == "files"},
+			{Href: tabHref("comments"), Label: "Comments", Active: tab == "comments"},
+			{Href: tabHref("sharing"), Label: "Sharing", Active: tab == "sharing"},
 		},
-		Shown:       shown,
-		FrameSrc:    frameSrc,
-		Versions:    versions,
-		Files:       files,
-		Comments:    commentRows,
-		Public:      art.Visibility == artifacts.VisibilityPublic,
-		Listener:    cfg.Listener(),
-		Shares:      shareRows,
-		SharesReady: cfg.Listener() && cfg.PublicOrigin() != "",
-		NewLink:     newLink,
+		Shown:             shown,
+		FrameSrc:          frameSrc,
+		Versions:          versions,
+		MoreVersions:      moreVersions,
+		Files:             files,
+		Comments:          commentRows,
+		Public:            art.Visibility == artifacts.VisibilityPublic,
+		Listener:          cfg.Listener(),
+		PublicURLs:        publicURLs,
+		Shares:            shareRows,
+		SharesReady:       cfg.Listener() && cfg.PublicOrigin() != "",
+		NewLink:           newLink,
+		Attached:          attached,
+		AttachableDomains: attachableDomains,
 	})
 }
 
@@ -1464,6 +1594,98 @@ func lookupArtifactDNS(ctx context.Context, resolverAddr, name string, qt artifa
 	}
 }
 
+// artifactDomainProbeFn is the outward-only HTTPS probe invoked after DNS TXT verification.
+// Overridable in tests only.
+var artifactDomainProbeFn = probeArtifactDomain
+
+func artifactProbeHost(name artifacts.DomainName) string {
+	switch v := name.Value.(type) {
+	case artifacts.DomainExact:
+		return v.Name
+	case artifacts.DomainWildcard:
+		return "mixtape-check." + v.Base
+	default:
+		return name.Base()
+	}
+}
+
+// strictOutwardDialContext resolves host via DNS and refuses ALL IP literals and
+// any resolved inward IP (loopback, private, link-local, CGNAT/tailnet, multicast, unspecified).
+func strictOutwardDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if _, parseErr := netip.ParseAddr(host); parseErr == nil {
+		return nil, gateway.ErrInwardHost
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, gateway.ErrInwardHost
+	}
+	for _, ip := range ips {
+		if gateway.IsInwardIP(ip) {
+			return nil, gateway.ErrInwardHost
+		}
+	}
+	dialer := &net.Dialer{Timeout: artifactProbeTimeout}
+	var lastErr error
+	for _, ip := range ips {
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, gateway.ErrInwardHost
+}
+
+func probeArtifactDomain(ctx context.Context, probeHost, challenge string) error {
+	probeCtx, cancel := context.WithTimeout(ctx, artifactProbeTimeout)
+	defer cancel()
+	tr := &http.Transport{
+		DialContext:           strictOutwardDialContext,
+		TLSHandshakeTimeout:   artifactProbeTimeout,
+		ResponseHeaderTimeout: artifactProbeTimeout,
+		DisableKeepAlives:     true,
+	}
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   artifactProbeTimeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	probeURL := "https://" + probeHost + "/.well-known/mixtape-artifacts/" + url.PathEscape(challenge)
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, http.NoBody)
+	if err != nil {
+		return errors.New("the check couldn't start")
+	}
+	req.Header.Set("User-Agent", "mixtape-hub-domain-check")
+	resp, err := client.Do(req) // #nosec G704 -- strictOutwardDialContext refuses IP literals and all inward IPs, and CheckRedirect refuses redirects
+	if err != nil {
+		return fmt.Errorf("%s isn't reaching the public listener yet", probeHost)
+	}
+	defer func() { ignoreErr(resp.Body.Close()) }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("%s isn't reaching the public listener yet", probeHost)
+	}
+	body, rErr := io.ReadAll(io.LimitReader(resp.Body, artifactProbeMaxBytes+1))
+	if rErr != nil {
+		return fmt.Errorf("%s isn't reaching the public listener yet", probeHost)
+	}
+	if len(body) > artifactProbeMaxBytes || strings.TrimSpace(string(body)) != challenge {
+		return fmt.Errorf("%s answered with something else", probeHost)
+	}
+	return nil
+}
+
 func checkArtifactDomainStatus(ctx context.Context, resolverAddr string, d artifacts.Domain) artifacts.DomainStatus {
 	resolverAddr = strings.TrimSpace(resolverAddr)
 	if resolverAddr == "" {
@@ -1491,6 +1713,9 @@ func checkArtifactDomainStatus(ctx context.Context, resolverAddr string, d artif
 	}
 	if !found {
 		return artifacts.DomainStatus{Value: artifacts.DomainPendingDNS{}}
+	}
+	if pErr := artifactDomainProbeFn(ctx, artifactProbeHost(d.Name), d.Challenge); pErr == nil {
+		return artifacts.DomainStatus{Value: artifacts.DomainActive{}}
 	}
 	return artifacts.DomainStatus{Value: artifacts.DomainVerified{}}
 }
@@ -1538,6 +1763,12 @@ func (s *Server) handleArtifactsDomainsPage(w http.ResponseWriter, r *http.Reque
 		flashText = "Saved."
 	case "removed":
 		flashText = "Domain removed."
+	case "listener_on":
+		flashText = "Public listener enabled. Add a custom domain below."
+	case "listener_saved":
+		flashText = "Public listener settings saved."
+	case "listener_off":
+		flashText = "Public listener turned off."
 	}
 	var rows []webviews.ArtifactDomainRow
 	if domains, err := st.Domains(); err == nil {
@@ -2265,50 +2496,251 @@ func (s *Server) handleSettingsArtifacts(w http.ResponseWriter, r *http.Request)
 	s.finishSave(w, r, "/settings#artifacts")
 }
 
+func validateUIArtifactBind(raw string) (netip.AddrPort, string) {
+	trimmed := strings.TrimSpace(raw)
+	ap, err := netip.ParseAddrPort(trimmed)
+	if err != nil {
+		return netip.AddrPort{}, "Enter a loopback IP:port address such as 127.0.0.1:8787 or [::1]:8787."
+	}
+	if !ap.Addr().IsLoopback() {
+		return netip.AddrPort{}, "From the web UI, the public listener can only bind to loopback (127.0.0.1 or [::1]). Put a reverse proxy or tunnel in front of it, or set artifact_bind in hub.toml for another address."
+	}
+	if ap.Port() < 1024 {
+		return netip.AddrPort{}, "Choose a port of 1024 or higher (for example 127.0.0.1:8787). Privileged ports below 1024 cannot be set from the web UI."
+	}
+	return ap, ""
+}
+
+func validateUIArtifactPublicURL(raw, hubHost string, existingDomains []artifacts.Domain) (string, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return "", "Share-link address cannot contain spaces."
+	}
+	if strings.ContainsAny(trimmed, "?#") {
+		return "", "Share-link address must be an origin only (https://share.example.org), with no query or fragment."
+	}
+	if strings.Contains(trimmed, "@") {
+		return "", "Share-link address cannot include a username or password."
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", "Enter a full address such as https://share.example.org (or leave blank)."
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", "Share-link address must start with https:// or http:// (for example https://share.example.org)."
+	}
+	if u.User != nil {
+		return "", "Share-link address cannot include a username or password."
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", "Share-link address must be an origin only (https://share.example.org), with no query or fragment."
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", "Share-link address cannot include a path. Use only the host, such as https://share.example.org."
+	}
+	host := strings.ToLower(strings.TrimRight(u.Hostname(), "."))
+	if host == "" {
+		return "", "Share-link address must include a hostname."
+	}
+	if _, ipErr := netip.ParseAddr(host); ipErr == nil || host == "localhost" || strings.HasSuffix(host, ".localhost") || !artifacts.ValidHost(host) {
+		return "", "Share-link address must use a domain name, not localhost or an IP address (for example https://share.example.org)."
+	}
+	portStr := u.Port()
+	if portStr != "" {
+		pNum, pErr := strconv.ParseUint(portStr, 10, 16)
+		if pErr != nil || pNum == 0 {
+			return "", "Share-link address port must be between 1 and 65535."
+		}
+	}
+	hubHost = strings.ToLower(strings.TrimRight(strings.TrimSpace(hubHost), "."))
+	if hubHost != "" && (host == hubHost || strings.HasSuffix(host, "."+hubHost)) {
+		return "", fmt.Sprintf("Share-link address cannot use the hub's own host (%s). Pick a separate domain such as share.example.org.", hubHost)
+	}
+	for _, d := range existingDomains {
+		base := d.Name.Base()
+		if base == host || strings.HasSuffix(base, "."+host) {
+			return "", fmt.Sprintf("That address conflicts with custom domain %s. Choose a different host or remove the custom domain first.", d.Name.Display())
+		}
+	}
+	if portStr != "" {
+		return fmt.Sprintf("%s://%s:%s", scheme, host, portStr), ""
+	}
+	return fmt.Sprintf("%s://%s", scheme, host), ""
+}
+
+func appendArtifactFlash(base, flash string) string {
+	pathPart, fragPart, hasFrag := strings.Cut(base, "#")
+	if strings.Contains(pathPart, "?flash=") || strings.Contains(pathPart, "&flash=") {
+		if hasFrag {
+			return pathPart + "#" + fragPart
+		}
+		return pathPart
+	}
+	sep := "?"
+	if strings.Contains(pathPart, "?") {
+		sep = "&"
+	}
+	out := pathPart + sep + "flash=" + flash
+	if hasFrag {
+		out += "#" + fragPart
+	}
+	return out
+}
+
 func (s *Server) handleSettingsArtifactsPublic(w http.ResponseWriter, r *http.Request) {
+	if s.state == nil || s.state.Artifacts == nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Not in the mixtape.")
+		return
+	}
 	form, _, ok := s.requireOwnerForm(w, r)
 	if !ok {
 		return
 	}
 	bindLocked, pubLocked := s.artifacts.FileLocks()
-	cfg := s.artifacts.Config()
-	if !bindLocked {
-		if bind := strings.TrimSpace(form.Get("bind")); bind != "" {
-			if ap, err := netip.ParseAddrPort(bind); err == nil {
-				cfg.Bind = ap.String()
-				if ctrl := s.artifacts.ListenerControl(); ctrl != nil {
-					if err := ctrl.Apply(r.Context(), &ap); err != nil {
-						s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
-						return
-					}
+	if bindLocked && pubLocked {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Public listener settings are set in hub.toml. Edit hub.toml and restart the hub to change them.")
+		return
+	}
+	prevCfg := s.artifacts.Config()
+	wasListening := prevCfg.Listener()
+	var prevAddr *netip.AddrPort
+	if prevCfg.Bind != "" {
+		if ap, pErr := netip.ParseAddrPort(prevCfg.Bind); pErr == nil {
+			prevAddr = &ap
+		}
+	}
+
+	action := strings.TrimSpace(form.Get("action"))
+	if action == "" && form.Get("listener") == "off" && strings.TrimSpace(form.Get("bind")) == "" {
+		action = "disable"
+	}
+
+	nextCfg := prevCfg
+	var nextAddr *netip.AddrPort
+	var updateKind string
+
+	switch action {
+	case "disable", "off":
+		if bindLocked {
+			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "The public listener address is set in hub.toml and cannot be turned off from the web UI.")
+			return
+		}
+		nextCfg.Bind = ""
+		nextAddr = nil
+		updateKind = "disabled"
+	case "", "enable", "save":
+		if bindLocked {
+			if rawBind := strings.TrimSpace(form.Get("bind")); rawBind != "" && rawBind != prevCfg.Bind {
+				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "The public listener address is set in hub.toml and cannot be changed from the web UI.")
+				return
+			}
+			nextAddr = prevAddr
+		} else {
+			ap, vMsg := validateUIArtifactBind(form.Get("bind"))
+			if vMsg != "" {
+				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, vMsg)
+				return
+			}
+			nextCfg.Bind = ap.String()
+			nextAddr = &ap
+		}
+		if pubLocked {
+			rawPub := strings.TrimRight(strings.TrimSpace(form.Get("public_url")), "/")
+			curPub := strings.TrimRight(strings.TrimSpace(prevCfg.PublicURL), "/")
+			if rawPub != "" && rawPub != curPub {
+				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "The share-link address is set in hub.toml and cannot be changed from the web UI.")
+				return
+			}
+		} else {
+			var hubHost string
+			if s.state.Writer != nil {
+				if u, uErr := url.Parse(strings.TrimSpace(s.state.Writer.Origin)); uErr == nil {
+					hubHost = strings.ToLower(u.Hostname())
 				}
 			}
-		} else if form.Get("listener") == "off" {
-			cfg.Bind = ""
-			if ctrl := s.artifacts.ListenerControl(); ctrl != nil {
-				ignoreErr(ctrl.Apply(r.Context(), nil))
+			var existingDomains []artifacts.Domain
+			if doms, dErr := s.state.Artifacts.Domains(); dErr == nil {
+				existingDomains = doms
 			}
+			pub, vMsg := validateUIArtifactPublicURL(form.Get("public_url"), hubHost, existingDomains)
+			if vMsg != "" {
+				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, vMsg)
+				return
+			}
+			nextCfg.PublicURL = pub
+		}
+		if wasListening {
+			updateKind = "saved"
+		} else {
+			updateKind = "enabled"
+		}
+	default:
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Unknown public listener action.")
+		return
+	}
+
+	ctrl := s.artifacts.ListenerControl()
+	if !bindLocked && ctrl != nil {
+		if err := ctrl.Apply(r.Context(), nextAddr); err != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
+			return
 		}
 	}
-	if !pubLocked {
-		if pub := strings.TrimSpace(form.Get("public_url")); pub != "" {
-			cfg.PublicURL = pub
-		}
-	}
-	s.artifacts.SetConfig(cfg)
 	if s.state.Writer != nil {
 		saved := persistedArtifactPublic{}
 		if !bindLocked {
-			saved.Bind = cfg.Bind
+			saved.Bind = nextCfg.Bind
 		}
 		if !pubLocked {
-			saved.PublicURL = cfg.PublicURL
+			saved.PublicURL = nextCfg.PublicURL
 		}
 		raw, mErr := json.Marshal(saved)
-		if mErr == nil {
-			p := filepath.Join(s.state.Writer.StateDir, "artifacts", "public.json")
-			ignoreErr(safefs.WriteAtomicPath(p, raw, 0o600))
+		if mErr != nil {
+			if !bindLocked && ctrl != nil {
+				ignoreErr(ctrl.Apply(r.Context(), prevAddr))
+			}
+			s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Could not encode public listener settings.")
+			return
+		}
+		p := filepath.Join(s.state.Writer.StateDir, "artifacts", "public.json")
+		if mkErr := os.MkdirAll(filepath.Dir(p), 0o700); mkErr != nil { // #nosec G301,G703 -- hub state artifacts dir
+			if !bindLocked && ctrl != nil {
+				ignoreErr(ctrl.Apply(r.Context(), prevAddr))
+			}
+			s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Could not save public listener settings.")
+			return
+		}
+		if wErr := safefs.WriteAtomicPath(p, raw, 0o600); wErr != nil {
+			if !bindLocked && ctrl != nil {
+				ignoreErr(ctrl.Apply(r.Context(), prevAddr))
+			}
+			s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Could not save public listener settings.")
+			return
 		}
 	}
-	s.finishSave(w, r, "/settings#artifacts")
+	s.artifacts.SetConfig(nextCfg)
+	s.state.UIEvents.Bump()
+
+	baseNext := "/settings#artifacts"
+	if rawNext := strings.TrimSpace(form.Get("next")); rawNext != "" {
+		baseNext = webauth.SafeNext(rawNext)
+	}
+	var next string
+	if strings.HasPrefix(baseNext, "/artifacts/domains") {
+		flash := "listener_saved"
+		switch updateKind {
+		case "enabled":
+			flash = "listener_on"
+		case "disabled":
+			flash = "listener_off"
+		}
+		next = appendArtifactFlash(baseNext, flash)
+	} else {
+		next = appendArtifactFlash(baseNext, "saved")
+	}
+	s.finishSave(w, r, next)
 }

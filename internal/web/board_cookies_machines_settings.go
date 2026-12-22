@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -1172,10 +1173,7 @@ func (s *Server) handleCookiesPageInner(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	show := r.URL.Query().Get("show")
-	if show != "kept" && show != "not" && show != "revoked" && show != "new" {
-		show = "all"
-	}
+	rawShow := strings.TrimSpace(r.URL.Query().Get("show"))
 
 	ua := r.Header.Get("User-Agent")
 	desktopV2 := false
@@ -1370,65 +1368,57 @@ func (s *Server) handleCookiesPageInner(w http.ResponseWriter, r *http.Request) 
 	}
 
 	blocklist := idx.Policy.EffectiveMode() == cookies.ModeBlocklist
-	ruleByDomain := make(map[string]cookies.Verdict, len(idx.Policy.Rules))
-	for _, rule := range idx.Policy.Rules {
-		ruleByDomain[strings.ToLower(rule.Pattern)] = rule.Verdict
-	}
 	hubHost := s.state.Cookies.HubHost()
-	seenDomains := make(map[string]struct{}, len(idx.Domains)+len(idx.Policy.Rules))
-	var allRows []webviews.CookieDomainRow
-	for domain, entry := range idx.Domains {
-		seenDomains[strings.ToLower(domain)] = struct{}{}
-		verdict, hasRule := ruleByDomain[strings.ToLower(domain)]
-		status := webviews.CookieStatusUnset
-		if hasRule && verdict == cookies.VerdictRevoke {
-			status = webviews.CookieStatusRevoked
-		} else if (hasRule && verdict == cookies.VerdictKeep) || (blocklist && !hasRule) {
-			status = webviews.CookieStatusKept
+	var hardHosts []string
+	if hubHost != "" {
+		hardHosts = []string{hubHost}
+	}
+
+	sinkIDs := make([]string, 0, len(clients))
+	for _, cl := range clients {
+		m := idx.Machines[cl.ID]
+		if m.Role == cookies.RoleSink || m.Role == cookies.RoleBoth {
+			sinkIDs = append(sinkIDs, cl.ID)
 		}
-		var syncedTS uint64
-		if entry.Updated > 0 {
-			syncedTS = uint64(entry.Updated)
-		}
-		allRows = append(allRows, webviews.CookieDomainRow{
-			ID:      cookieDomID(domain),
-			Domain:  domain,
-			InVault: len(entry.Cookies) > 0,
-			Synced:  formatDay(syncedTS),
-			Count:   len(entry.Cookies),
-			Status:  status,
-			HasRule: hasRule,
-		})
+	}
+	sort.Strings(sinkIDs)
+	sinks := make([]string, 0, len(sinkIDs))
+	for _, id := range sinkIDs {
+		sinks = append(sinks, cookieMachineName(clients, id))
+	}
+	sinksStr := strings.Join(sinks, ", ")
+
+	domainNamesSet := make(map[string]struct{}, len(idx.Domains)+len(idx.Seen)+len(idx.Policy.Rules))
+	for domain := range idx.Domains {
+		domainNamesSet[domain] = struct{}{}
+	}
+	for domain := range idx.Seen {
+		domainNamesSet[domain] = struct{}{}
 	}
 	for _, rule := range idx.Policy.Rules {
-		dom := strings.ToLower(rule.Pattern)
-		if _, exists := seenDomains[dom]; exists {
-			continue
+		if !strings.HasPrefix(rule.Pattern, "*") {
+			domainNamesSet[rule.Pattern] = struct{}{}
 		}
-		seenDomains[dom] = struct{}{}
-		status := webviews.CookieStatusUnset
-		switch rule.Verdict {
-		case cookies.VerdictKeep:
-			status = webviews.CookieStatusKept
-		case cookies.VerdictRevoke:
-			status = webviews.CookieStatusRevoked
-		}
-		allRows = append(allRows, webviews.CookieDomainRow{
-			ID:      cookieDomID(rule.Pattern),
-			Domain:  rule.Pattern,
-			InVault: false,
-			Status:  status,
-			HasRule: true,
-		})
 	}
-	sort.Slice(allRows, func(i, j int) bool { return allRows[i].Domain < allRows[j].Domain })
+	domainNames := make([]string, 0, len(domainNamesSet))
+	for d := range domainNamesSet {
+		domainNames = append(domainNames, d)
+	}
+	sort.Strings(domainNames)
 
 	keptCount, notSyncedCount, revokedCount, cookiesKept := 0, 0, 0, 0
-	for _, row := range allRows {
-		switch row.Status {
+	allRows := make([]webviews.CookieDomainRow, 0, len(domainNames))
+	for _, domain := range domainNames {
+		status := cookieDomainStatusFromCore(idx.Policy.DomainStatus(domain, hardHosts))
+		entry, inVault := idx.Domains[domain]
+		seen, hasSeen := idx.Seen[domain]
+
+		switch status {
 		case webviews.CookieStatusKept:
 			keptCount++
-			cookiesKept += row.Count
+			if inVault {
+				cookiesKept += len(entry.Cookies)
+			}
 		case webviews.CookieStatusRevoked:
 			revokedCount++
 		case webviews.CookieStatusUnset:
@@ -1436,7 +1426,87 @@ func (s *Server) handleCookiesPageInner(w http.ResponseWriter, r *http.Request) 
 		default:
 			notSyncedCount++
 		}
+
+		isNew := blocklist && status == webviews.CookieStatusUnset && hasSeen && !seen.Reviewed && len(seen.By) > 0
+		var count int
+		var source string
+		var synced string
+		if inVault {
+			count = len(entry.Cookies)
+			source = cookieMachineName(clients, entry.Source)
+			if entry.Updated > 0 {
+				synced = formatRelTime(uint64(entry.Updated))
+			}
+		} else if hasSeen {
+			var maxSeen uint32
+			ids := make([]string, 0, len(seen.By))
+			for id, n := range seen.By {
+				ids = append(ids, id)
+				if n > maxSeen {
+					maxSeen = n
+				}
+			}
+			sort.Strings(ids)
+			names := make([]string, 0, len(ids))
+			for _, id := range ids {
+				names = append(names, cookieMachineName(clients, id))
+			}
+			count = int(maxSeen)
+			source = strings.Join(names, ", ")
+		}
+
+		hasRule := false
+		for _, rule := range idx.Policy.Rules {
+			if strings.EqualFold(rule.Pattern, domain) {
+				hasRule = true
+				break
+			}
+		}
+		if !hasRule {
+			for _, k := range idx.Policy.Revoked {
+				if strings.EqualFold(k.Domain, domain) {
+					hasRule = true
+					break
+				}
+			}
+		}
+		rowSinks := ""
+		if status == webviews.CookieStatusKept {
+			rowSinks = sinksStr
+		}
+		allRows = append(allRows, webviews.CookieDomainRow{
+			ID:      cookieDomID(domain),
+			Domain:  domain,
+			InVault: inVault,
+			Source:  source,
+			Sinks:   rowSinks,
+			Synced:  synced,
+			New:     isNew,
+			Count:   count,
+			Status:  status,
+			HasRule: hasRule,
+		})
 	}
+	sort.Slice(allRows, func(i, j int) bool {
+		ri, rj := cookieStatusRank(allRows[i].Status), cookieStatusRank(allRows[j].Status)
+		if ri != rj {
+			return ri < rj
+		}
+		return allRows[i].Domain < allRows[j].Domain
+	})
+
+	show := rawShow
+	validShow := show == "all" || show == "kept" || show == "revoked" ||
+		(show == "not" && notSyncedCount > 0) ||
+		(show == "new" && blocklist)
+	if !validShow {
+		if q == "" && keptCount > 0 {
+			show = "kept"
+		} else {
+			show = "all"
+		}
+	}
+
 	page.Totals = fmt.Sprintf("%s · %s", webviews.Plural(keptCount, "domain", "domains"), webviews.Plural(cookiesKept, "cookie", "cookies"))
 	shows, effectiveShow := cookieShowChoices(show, blocklist, keptCount, notSyncedCount, revokedCount, len(allRows))
 
@@ -1756,6 +1826,61 @@ func cookieSameSiteLabel(ss cookies.SameSite) string {
 	}
 }
 
+func cookieMachineName(clients []hubapi.Client, id string) string {
+	for _, c := range clients {
+		if c.ID == id {
+			return c.Machine
+		}
+	}
+	return "a removed machine"
+}
+
+func cookieDomainStatusFromCore(st cookies.Status) webviews.CookieDomainStatus {
+	switch st {
+	case cookies.StatusKept:
+		return webviews.CookieStatusKept
+	case cookies.StatusRevoked:
+		return webviews.CookieStatusRevoked
+	case cookies.StatusNotSynced:
+		return webviews.CookieStatusUnset
+	default:
+		return webviews.CookieStatusUnset
+	}
+}
+
+func cookieStatusRank(s webviews.CookieDomainStatus) uint8 {
+	switch s {
+	case webviews.CookieStatusKept:
+		return 0
+	case webviews.CookieStatusUnset:
+		return 1
+	case webviews.CookieStatusRevoked:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func cookieTargetFromForm(form url.Values) *cookies.CookieTarget {
+	name := form.Get("name")
+	if name == "" {
+		return nil
+	}
+	path := form.Get("path")
+	if path == "" {
+		path = "/"
+	}
+	return &cookies.CookieTarget{Name: name, Path: path}
+}
+
+func cookieNextOf(raw string) string {
+	n := webauth.SafeNext(raw)
+	if strings.HasPrefix(n, "/cookies") || strings.HasPrefix(n, "/browser-signins") || strings.HasPrefix(n, "/settings") {
+		return n
+	}
+	return "/cookies"
+}
+
 func (s *Server) handleCookieDrawer(w http.ResponseWriter, r *http.Request) {
 	if s.state.Writer == nil || !s.state.Writer.Settings().Cookies || s.state.Cookies == nil {
 		s.handleNotFound(w, r)
@@ -1779,7 +1904,8 @@ func (s *Server) handleCookieDrawer(w http.ResponseWriter, r *http.Request) {
 	page := s.buildFramePage(r.Header, "/cookies", domain, frame)
 	now := time.Now().Unix()
 	var rows []webviews.CookieMetaRow
-	if entry, ok := idx.Domains[domain]; ok {
+	entry, inVault := idx.Domains[domain]
+	if inVault {
 		for _, c := range entry.Cookies {
 			var chips []string
 			if c.HTTPOnly {
@@ -1804,6 +1930,27 @@ func (s *Server) handleCookieDrawer(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
+	seenLine := ""
+	if !inVault {
+		if seen, okS := idx.Seen[domain]; okS && len(seen.By) > 0 {
+			clients := s.state.Writer.Clients.List()
+			ids := make([]string, 0, len(seen.By))
+			for id := range seen.By {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			parts := make([]string, 0, len(ids))
+			for _, id := range ids {
+				n := seen.By[id]
+				what := "cookies"
+				if n == 1 {
+					what = "cookie"
+				}
+				parts = append(parts, fmt.Sprintf("%d %s seen on %s", n, what, cookieMachineName(clients, id)))
+			}
+			seenLine = strings.Join(parts, " · ")
+		}
+	}
 	var revoked []webviews.RevokedCookieRow
 	for _, k := range idx.Policy.Revoked {
 		if strings.EqualFold(k.Domain, domain) {
@@ -1813,35 +1960,23 @@ func (s *Server) handleCookieDrawer(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
-	status := webviews.CookieStatusUnset
-	blocklist := idx.Policy.EffectiveMode() == cookies.ModeBlocklist
-	hasRule := false
-	for _, rule := range idx.Policy.Rules {
-		if strings.EqualFold(rule.Pattern, domain) {
-			hasRule = true
-			switch rule.Verdict {
-			case cookies.VerdictKeep:
-				status = webviews.CookieStatusKept
-			case cookies.VerdictRevoke:
-				status = webviews.CookieStatusRevoked
-			}
-			break
-		}
-	}
-	if !hasRule && blocklist {
-		status = webviews.CookieStatusKept
-	}
 	hubHost := s.state.Cookies.HubHost()
-	locked := hubHost != "" && strings.EqualFold(hubHost, domain)
+	var hardHosts []string
+	if hubHost != "" {
+		hardHosts = []string{hubHost}
+	}
+	status := cookieDomainStatusFromCore(idx.Policy.DomainStatus(domain, hardHosts))
+	locked := hubHost != "" && cookies.RuleMatches(hubHost, domain)
 	s.renderPartial(w, "cookies_drawer.html", webviews.CookiesDrawerFragment{
 		Page: page,
 		D: webviews.CookieDrawerView{
-			ID:      cookieDomID(domain),
-			Domain:  domain,
-			Status:  status,
-			Locked:  locked,
-			Rows:    rows,
-			Revoked: revoked,
+			ID:       cookieDomID(domain),
+			Domain:   domain,
+			Status:   status,
+			Locked:   locked,
+			SeenLine: seenLine,
+			Rows:     rows,
+			Revoked:  revoked,
 		},
 	})
 }
@@ -1874,9 +2009,9 @@ func (s *Server) handleCookiesToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.state.Invalidate()
-	next := "/settings#cookies"
+	next := "/settings#browser-signins"
 	if rawNext := strings.TrimSpace(form.Get("next")); rawNext != "" {
-		next = webauth.SafeNext(rawNext)
+		next = cookieNextOf(rawNext)
 	}
 	s.finishSave(w, r, next)
 }
@@ -1887,12 +2022,12 @@ func (s *Server) handleCookiesKeep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.state.Cookies != nil {
-		if err := s.state.Cookies.Keep(strings.TrimSpace(form.Get("domain")), nil); err != nil {
+		if err := s.state.Cookies.Keep(strings.TrimSpace(form.Get("domain")), cookieTargetFromForm(form)); err != nil {
 			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
-	s.finishSave(w, r, "/cookies")
+	s.finishSave(w, r, cookieNextOf(form.Get("next")))
 }
 
 func (s *Server) handleCookiesRemove(w http.ResponseWriter, r *http.Request) {
@@ -1906,7 +2041,7 @@ func (s *Server) handleCookiesRemove(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.finishSave(w, r, "/cookies")
+	s.finishSave(w, r, cookieNextOf(form.Get("next")))
 }
 
 func (s *Server) handleCookiesRevoke(w http.ResponseWriter, r *http.Request) {
@@ -1915,12 +2050,12 @@ func (s *Server) handleCookiesRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.state.Cookies != nil {
-		if err := s.state.Cookies.Revoke(strings.TrimSpace(form.Get("domain")), nil); err != nil {
+		if err := s.state.Cookies.Revoke(strings.TrimSpace(form.Get("domain")), cookieTargetFromForm(form)); err != nil {
 			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
-	s.finishSave(w, r, "/cookies")
+	s.finishSave(w, r, cookieNextOf(form.Get("next")))
 }
 
 func (s *Server) handleCookiesRevokeAll(w http.ResponseWriter, r *http.Request) {
@@ -1968,22 +2103,40 @@ func (s *Server) handleCookiesRole(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	role := cookies.RoleOff
-	switch form.Get("role") {
+	asked := strings.TrimSpace(form.Get("role"))
+	if asked == "" {
+		asked = strings.TrimSpace(form.Get("current"))
+	}
+	var role cookies.Role
+	switch asked {
+	case "off":
+		role = cookies.RoleOff
 	case "source":
 		role = cookies.RoleSource
 	case "sink":
 		role = cookies.RoleSink
 	case "both":
 		role = cookies.RoleBoth
+	default:
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Choose Off, Shares sign-ins, Receives sign-ins, or Both.")
+		return
+	}
+	var browser *cookies.Browser
+	if rawBrowser := strings.TrimSpace(form.Get("browser")); rawBrowser != "" {
+		b, okB := cookies.BrowserFromSlug(rawBrowser)
+		if !okB {
+			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "That browser isn't one Mixtape reads.")
+			return
+		}
+		browser = &b
 	}
 	if s.state.Cookies != nil {
-		if err := s.state.Cookies.SetRole(r.PathValue("id"), role, nil); err != nil {
+		if err := s.state.Cookies.SetRole(r.PathValue("id"), role, browser); err != nil {
 			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
-	s.finishSave(w, r, "/cookies")
+	s.finishSave(w, r, "/cookies#machines")
 }
 
 // ---------------------------------------------------------------- Machines
@@ -2109,29 +2262,124 @@ func (s *Server) buildMachinesList() []webviews.Machine {
 	}
 
 	var machines []webviews.Machine
+	hubApplied := false
+	if s.state.Writer != nil {
+		for _, cl := range s.state.Writer.Clients.List() {
+			if strings.EqualFold(cl.Machine, s.state.HubName) && cl.Report != nil && cl.Report.Release != nil {
+				hubApplied = true
+				break
+			}
+		}
+	}
 	hubHarnesses := make([]webviews.HarnessLine, 0)
+	var hubAbsent []string
+	allOutside := map[string]struct{}{}
 	if mf, err := s.state.MachineFacts(); err == nil && mf != nil {
+		byKind := make(map[kernel.HarnessKind]catalog.HarnessView, len(mf.Harnesses))
 		for _, hv := range mf.Harnesses {
-			if !hv.Present || hv.Kind.IsHost() {
+			byKind[hv.Kind] = hv
+		}
+		for _, k := range kernel.AllHarnesses() {
+			if k.IsHost() {
 				continue
 			}
-			skillCount := 0
+			hv, found := byKind[k]
+			if !found {
+				continue
+			}
+			if !hv.Present {
+				hubAbsent = append(hubAbsent, webviews.ShortHarnessName(k))
+				continue
+			}
+			fromSet := map[string]struct{}{}
+			outsideSet := map[string]struct{}{}
+			brokenCount := 0
+			var dirs []string
 			for _, d := range hv.SkillDirs {
-				skillCount += len(d.Entries)
+				if d.Exists && d.Path != "" {
+					dirs = append(dirs, d.Path)
+				}
+				for _, e := range d.Entries {
+					switch e.(type) {
+					case catalog.SkillFromMixtape:
+						fromSet[e.Name()] = struct{}{}
+					case catalog.SkillBuiltIn:
+					case catalog.SkillOutside:
+						outsideSet[e.Name()] = struct{}{}
+						allOutside[e.Name()] = struct{}{}
+					case catalog.SkillBroken:
+						brokenCount++
+					}
+				}
+			}
+			for _, inst := range hv.Instructions {
+				if inst.Path != "" {
+					dirs = append(dirs, inst.Path)
+				}
+			}
+			if hv.HookConfig != nil && *hv.HookConfig != "" {
+				dirs = append(dirs, *hv.HookConfig)
+			}
+			instText, instCls := "No global file", ""
+			if len(hv.Instructions) > 0 {
+				switch hv.Instructions[0].Link {
+				case catalog.InstructionLinked:
+					instText, instCls = "Global AGENTS.md linked", "ok"
+				case catalog.InstructionImports:
+					instText, instCls = "Global AGENTS.md imported", "ok"
+				case catalog.InstructionSeparate:
+					instText = "Own instructions file"
+					if hubApplied {
+						instCls = "warn"
+					}
+				case catalog.InstructionMissing:
+					instText = "No global instructions"
+					if hubApplied {
+						instCls = "warn"
+					}
+				}
+			}
+			skillsOutside := ""
+			if len(outsideSet) > 0 {
+				skillsOutside = fmt.Sprintf("%d outside", len(outsideSet))
+			}
+			skillsBroken := ""
+			skillsBrokenCls := ""
+			if brokenCount > 0 {
+				skillsBroken = fmt.Sprintf("%d broken", brokenCount)
+				if hubApplied {
+					skillsBrokenCls = "warn"
+				}
+			}
+			hooksStr := ""
+			if len(hv.Hooks) > 0 {
+				hooksStr = webviews.Plural(len(hv.Hooks), "hook", "hooks")
 			}
 			hubHarnesses = append(hubHarnesses, webviews.HarnessLine{
-				Icon:   webviews.AgentMarkSVG(hv.Kind),
-				Name:   webviews.ShortHarnessName(hv.Kind),
-				Skills: webviews.Plural(skillCount, "skill from Mixtape", "skills from Mixtape"),
+				Icon:              webviews.AgentMarkSVG(hv.Kind),
+				Name:              webviews.ShortHarnessName(hv.Kind),
+				Skills:            webviews.Plural(len(fromSet), "skill from Mixtape", "skills from Mixtape"),
+				SkillsOutside:     skillsOutside,
+				SkillsBroken:      skillsBroken,
+				SkillsBrokenClass: skillsBrokenCls,
+				Instructions:      instText,
+				InstructionsClass: instCls,
+				Hooks:             hooksStr,
+				Dirs:              dirs,
 			})
 		}
+	}
+	hubSummary := webviews.Plural(len(hubHarnesses), "agent", "agents")
+	if len(allOutside) > 0 {
+		hubSummary += " · " + webviews.Plural(len(allOutside), "skill outside Mixtape", "skills outside Mixtape")
 	}
 	machines = append(machines, webviews.Machine{
 		Name:      s.state.HubName,
 		Hub:       true,
-		Summary:   webviews.Plural(len(hubHarnesses), "agent", "agents"),
+		Summary:   hubSummary,
 		Clients:   clientsByMachine[strings.ToLower(s.state.HubName)],
 		Harnesses: hubHarnesses,
+		Absent:    hubAbsent,
 	})
 
 	seen := map[string]struct{}{strings.ToLower(s.state.HubName): {}}
@@ -2494,6 +2742,19 @@ func (s *Server) t3OverlayTip() *webviews.T3OverlayTip {
 	return &webviews.T3OverlayTip{Machines: joined}
 }
 
+func machinesFlashMessage(code string) string {
+	switch code {
+	case "revoked":
+		return "Gateway token revoked."
+	case "unpaired":
+		return "Machine unpaired."
+	case "forgotten":
+		return "Machine removed."
+	default:
+		return ""
+	}
+}
+
 func (s *Server) handleMachinesPage(w http.ResponseWriter, r *http.Request) {
 	s.serveCachedPage(w, r, "/machines", "", s.handleMachinesPageInner)
 }
@@ -2505,8 +2766,8 @@ func (s *Server) handleMachinesPageInner(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	page := s.buildFramePageForRequest(r, "/machines", "Machines", frame)
-	if r.URL.Query().Get("flash") == "revoked" {
-		page.Flash = "Gateway token revoked."
+	if fl := machinesFlashMessage(r.URL.Query().Get("flash")); fl != "" {
+		page.Flash = fl
 	}
 	machines := s.buildMachinesList()
 	page.Totals = webviews.Plural(len(machines), "machine", "machines")
@@ -2575,6 +2836,23 @@ func (s *Server) handleMachinesForget(w http.ResponseWriter, r *http.Request) {
 		name = strings.TrimSpace(form.Get("machine"))
 	}
 	if name != "" && !strings.EqualFold(name, s.state.HubName) {
+		if form.Get("confirm") != "1" {
+			frame, err := s.state.Frame()
+			if err != nil {
+				writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
+				return
+			}
+			page := s.buildFramePage(r.Header, "/machines", "Machines", frame)
+			machines := s.buildMachinesList()
+			page.Totals = webviews.Plural(len(machines), "machine", "machines")
+			s.renderPage(w, "machines.html", webviews.MachinesPage{
+				Page:          page,
+				Machines:      machines,
+				T3Tip:         s.t3OverlayTip(),
+				ConfirmForget: name,
+			})
+			return
+		}
 		_, mErr := s.state.Writer.Machines.Remove(name)
 		ignoreErr(mErr)
 		_, cErr := s.state.Writer.Clients.RemoveMachine(name)
@@ -2583,7 +2861,7 @@ func (s *Server) handleMachinesForget(w http.ResponseWriter, r *http.Request) {
 		hubapi.ForgetUnpairedBoard(s.state)
 		s.state.UIEvents.Bump()
 	}
-	s.finishSave(w, r, "/machines?flash=revoked")
+	s.finishSave(w, r, "/machines?flash=forgotten")
 }
 
 func (s *Server) handleMachineUnpair(w http.ResponseWriter, r *http.Request) {
@@ -2597,7 +2875,7 @@ func (s *Server) handleMachineUnpair(w http.ResponseWriter, r *http.Request) {
 	hubapi.ForgetUnpairedGateway(s.state)
 	hubapi.ForgetUnpairedBoard(s.state)
 	s.state.UIEvents.Bump()
-	s.finishSave(w, r, "/machines?flash=revoked")
+	s.finishSave(w, r, "/machines?flash=unpaired")
 }
 
 func (s *Server) handleMachineGatewayRevoke(w http.ResponseWriter, r *http.Request) {
@@ -3069,7 +3347,7 @@ func (s *Server) handleSavePasskeyWindow(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.state.UIEvents.Bump()
-	s.finishSave(w, r, "/settings#passkeys")
+	s.finishSave(w, r, "/settings?flash=window_saved#passkeys")
 }
 
 func (s *Server) handleLockPasskeyVerification(w http.ResponseWriter, r *http.Request) {
@@ -3078,7 +3356,7 @@ func (s *Server) handleLockPasskeyVerification(w http.ResponseWriter, r *http.Re
 	}
 	s.state.Writer.Auth.LockVerification()
 	s.state.UIEvents.Bump()
-	s.finishSave(w, r, "/settings#passkeys")
+	s.finishSave(w, r, "/settings?flash=locked#passkeys")
 }
 
 func (s *Server) handleRemoveKey(w http.ResponseWriter, r *http.Request) {

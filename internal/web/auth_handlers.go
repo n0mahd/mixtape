@@ -1,7 +1,6 @@
 package web
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -965,18 +964,15 @@ func (s *Server) buildsWaitingCount() int {
 	if latest == nil {
 		return 0
 	}
+	m, ok := hubapi.DecodeManifest(latest)
+	if !ok {
+		return 0
+	}
 	dist := filepath.Join(wr.StateDir, "dist")
 	avail := hubapi.ClientBuilds(dist)
-	var latestBuilds map[string]mcrypto.ClientBuild
-	if rawM, err := base64.StdEncoding.DecodeString(latest.Manifest); err == nil {
-		var m mcrypto.Manifest
-		if json.Unmarshal(rawM, &m) == nil {
-			latestBuilds = m.ClientBuilds
-		}
-	}
 	waiting := 0
 	for target, build := range avail {
-		if latestBuilds[target] != build {
+		if m.ClientBuilds[target] != build {
 			waiting++
 		}
 	}
