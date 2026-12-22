@@ -87,7 +87,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   oracle in `internal/core/scan/oracle_test.go` and `internal/core/secret/oracle.go`.
 - The docs describe the code: `internal/core/architecture_map_test.go` checks the package
   table and every repo path named in living docs; `node docs/build.mjs --check` checks
-  internal links, all 37 MCP tools in `internal/hubapi/core_mcp_schema.go`, all CLI nouns
+  internal links, every MCP tool in `internal/hubapi/core_mcp_schema.go`, all CLI nouns
   in `internal/client/admin.go`, and `docs/public/` freshness (enforced locally by
   `scripts/check.sh` and in manual `workflow_dispatch` CI workflows).
 - No secret is compressed beside attacker-controlled text (BREACH): per-response masked
@@ -127,7 +127,7 @@ Next milestones:
 ## Debt register
 Structure first, ranked by what it costs the next change:
 1. Write operations in `internal/hubapi/` and `internal/web/` still share HTTP/state
-   wiring for several older flows (while Artifacts, Cookies, and Board sit cleanly behind
+   wiring for several older flows (while Agents, Artifacts, Cookies, and Board sit cleanly behind
    ports in `internal/core/`). Continue moving write use cases behind core ports as areas
    are touched.
 2. Planned supply-chain protections not yet built: separate owner signing key for release
