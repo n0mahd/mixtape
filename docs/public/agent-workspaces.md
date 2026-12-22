@@ -21,10 +21,10 @@ Mixtape distinguishes three kinds of agent concepts so nothing overlaps:
 You can connect a persistent agent workspace directly from the Hub UI without opening a terminal or editing TOML files by hand:
 
 1. Open **Agents** (`/agents`) in Mixtape Hub and click **Connect agent**.
-2. Choose a **Provider** (for example **OpenBot**), enter a **Display name** (Mixtape derives a clean lowercase slug), and pick the **Machine** running that agent or enter an optional **Endpoint URL**.
+2. Choose a **Provider** (for example **OpenBot**), enter a required **Workspace slug** (lowercase letters, digits, and hyphens) and an optional **Display name**, and pick the **Machine** running that agent or enter an optional **Endpoint URL**.
 3. If the agent requires an API token, select an existing key name from **Hub keystore** (or add one under **MCP → Secrets** first). Mixtape stores only the keystore key name (`secret_key`) in git — never a raw credential.
-4. For private Tailscale endpoints served over plain HTTP on your tailnet (`100.64.0.0/10` / `*.ts.net`), enable **Allow Tailscale HTTP** (`allow_tailnet`). Public cleartext `http://` endpoints and link-local or cloud metadata addresses are always refused.
-5. Expand the collapsible **Advanced / CLI** disclosure inside the form if you want to set an optional **External agent ID**, model/provider labels, or copy the ready-to-run `mxtp agents sync` command for that workspace.
+4. For private Tailscale endpoints served over plain HTTP on a Tailscale IP literal (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), enable **Allow Tailscale HTTP** (`allow_tailnet`). Hostnames (including `*.ts.net`) always require `https://`, and public cleartext `http://` endpoints and link-local or cloud metadata addresses are always refused.
+5. Expand the collapsible **Advanced / CLI** disclosure inside the form to view and copy the read-only `mxtp agents connect` CLI snippet (with a **Copy** button); optional `external_id`, model, and provider labels can be set via `mxtp agents connect` CLI flags.
 
 Disconnecting a workspace from `/agents/<slug>` removes `<knowledge>/workspaces/<slug>/` from git and cleans up its out-of-git sync state (`<state_dir>/agents/<slug>.json`) without touching the external agent's own files or database.
 
@@ -34,7 +34,7 @@ Once connected and synced, every workspace appears in three places:
 
 - **Agents page (`/agents` and `/agents/<slug>`):** Shows each workspace's provider, backup mode, live sync badge (`Synced`, `Pending`, `Error`, or `Conflict`), last sync timestamp, file/memory/channel counts, and sanitized Markdown previews for every backed-up file.
 - **Grouped scope picker on [Instructions](/instructions/) and [Memory](/memory/):** The scope switcher groups scopes cleanly into **Global**, **Projects**, and **Agents** (`?scope=agent:<slug>`), so you can inspect an agent's instruction files or memory notes right where you already work.
-- **Offline Mixtape Desktop:** Because backed-up workspace files live in your signed knowledge repo, **Mixtape Desktop** renders `/agents`, `/agents/<slug>`, and `Agents` scopes on `/instructions` and `/memory` instantaneously offline from local synced copies (`localui`), and switches smoothly to your live Hub when you click **Connect agent** or **Disconnect**.
+- **Offline Mixtape Desktop:** Because backed-up workspace files live in your signed knowledge repo, **Mixtape Desktop** renders `/agents`, `/agents/<slug>`, and `Agents` scopes on `/instructions` and `/memory` instantaneously offline from local synced copies (`localui`), and switches smoothly to your live Hub when you click **Manage on Hub**, **Open on Hub**, or **Connect agent on Hub**.
 
 ## What gets backed up — and what never leaves your agent
 
@@ -42,7 +42,7 @@ Depending on the provider and what the external agent maintains on disk or in it
 
 - **Instructions & identity:** `INSTRUCTIONS.md`, `SOUL.md`, `IDENTITY.md`, `USER.md`, `AGENTS.md`, `TOOLS.md`
 - **Memory & channels:** `MEMORY.md`, `memory/*.md`, `channels/*.md`
-- **Skills & MCP inventory:** `skills.md` / `skills/*.md` and a sanitized `mcp-servers.md` (or `mcp.md`) listing server names, transports, and enabled status only
+- **Skills & MCP inventory:** `skills.md` / `skills/*.md` and a sanitized `mcp-servers.md` (or `mcp.md`) rendering `Name`, `Transport`, sanitized `Endpoint / Command` (with userinfo/query/fragment stripped and zero credentials), `Enabled`, and `Status`
 
 **What is NEVER synced or committed:**
 

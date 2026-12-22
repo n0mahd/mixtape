@@ -124,7 +124,7 @@ Mixtape scans skills, instructions, memory, hooks, and incoming proposals for pr
 [Agent Workspaces](/agent-workspaces/) (Phase 1 backup & visibility) keeps external persistent agent backups isolated and secret-free:
 
 - **Keystore-only credentials:** `workspace.toml` stores only an optional keystore key name (`secret_key`), never raw tokens or URL passwords. Validation errors on `/agents` never echo secret-shaped input back in HTML, and rendered sync errors are scrubbed of secrets, URL userinfo, and local paths.
-- **SSRF & cleartext endpoint guard:** Public cleartext `http://`, link-local, and cloud metadata endpoints are rejected; Tailscale HTTP (`100.64.0.0/10` / `*.ts.net`) requires an explicit `allow_tailnet = true` opt-in.
+- **SSRF & cleartext endpoint guard:** Public cleartext `http://`, link-local, and cloud metadata endpoints are rejected; `allow_tailnet = true` permits cleartext `http://` strictly for Tailscale IP literals (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), while hostnames (including `*.ts.net`) always require `https://`.
 - **Read-only collection & fail-closed redaction:** Local OpenBot collection opens `openbot.db` strictly read-only, refuses symlinks on the database and its `-wal`/`-shm`/`-journal` sidecars, queries a closed allowlist of MCP metadata columns (never `headers_json`, `env_json`, or `args_json`), and redacts secret-shaped lines and PEM private keys fail-closed before commit.
 
 ## Release provenance

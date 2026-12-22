@@ -5084,8 +5084,9 @@ machine fault at all: a global skill whose only project has its own skill of tha
     surface for future Phase 2 `two-way` sync.
   - **Security boundaries:**
     - **SSRF & cleartext HTTP guard:** Reject public cleartext `http://` URLs, URL userinfo,
-      and link-local/cloud-metadata addresses; allow Tailscale HTTP (`100.64.0.0/10` /
-      `*.ts.net`) only when `allow_tailnet = true` is explicitly set.
+      and link-local/cloud-metadata addresses; `allow_tailnet = true` permits cleartext
+      `http://` strictly for Tailscale IP literals (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`),
+      while hostnames (including `*.ts.net`) always require `https://`.
     - **Read-only SQLite & symlink/sidecar refusal:** `internal/agents/openbot.go` opens
       `openbot.db` strictly read-only (`sqlite3 -init /dev/null -bail -readonly -json` with
       bounded stdout/timeout, zero CGO) and refuses symlinks on the database and its
