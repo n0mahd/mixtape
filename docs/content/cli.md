@@ -267,7 +267,7 @@ mxtp agents sync [--slug <slug> --data-dir <dir>] [--workspace-dir <dir>] [--ext
 mxtp agents remove <slug> [--json]
 ```
 
-`list`, `show`, `connect`, and `remove` use your saved CLI token (`/api/admin/agents*`). `sync` runs locally on a paired machine using `client.toml` (`POST /api/agents/sync`) to read an OpenBot install read-only and push a secret-scrubbed backup snapshot to the hub. Add optional `[[agents]]` entries (`slug`, `provider`, `data_dir`, optional `workspace_dir`, `external_id`, `interval_secs`) to `~/.config/mixtape/client.toml` to run OpenBot backup sync automatically in `mxtp daemon` (disabled by default with zero overhead on machines without `[[agents]]`).
+`list`, `show`, `connect`, and `remove` use your saved CLI token (`/api/admin/agents*`). `sync` runs locally on a paired machine using `client.toml` (`POST /api/agents/sync`) to read an OpenBot install read-only and push a secret-scrubbed backup snapshot to the hub. When an OpenBot workspace is connected on `/agents` with this machine selected, both `mxtp daemon` and `mxtp agents sync` automatically discover standard local OpenBot directories (`$XDG_CONFIG_HOME/OpenBot`, `~/.config/OpenBot`, `~/Library/Application Support/OpenBot`, or `~/.openbot`, symlink-safe) with zero `client.toml` edits and zero overhead when unused. Add optional `[[agents]]` entries (`slug`, `provider`, `data_dir`, optional `workspace_dir`, `external_id`, `interval_secs`) to `~/.config/mixtape/client.toml` only when overriding custom paths or poll intervals.
 
 ## `mxtp hub` — hub server commands (macOS & Linux)
 
