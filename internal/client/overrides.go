@@ -20,10 +20,21 @@ func LoadOverrides(path string) (catalog.Overrides, error) {
 		}
 		return catalog.Overrides{}, fmt.Errorf("can't read %s: %w", path, err)
 	}
-	doc := parseSimpleTOML(string(raw))
+	doc, parseErr := parseSimpleTOMLStrict(string(raw))
+	if parseErr != nil {
+		return catalog.Overrides{}, fmt.Errorf("%s isn't valid: %w", path, parseErr)
+	}
+	skillsOff, err := doc.getStringSliceStrict("", "skills_off")
+	if err != nil {
+		return catalog.Overrides{}, fmt.Errorf("%s isn't valid: skills_off: %w", path, err)
+	}
+	hooksOff, err := doc.getStringSliceStrict("", "hooks_off")
+	if err != nil {
+		return catalog.Overrides{}, fmt.Errorf("%s isn't valid: hooks_off: %w", path, err)
+	}
 	out := catalog.Overrides{
-		SkillsOff: doc.getStringSlice("", "skills_off"),
-		HooksOff:  doc.getStringSlice("", "hooks_off"),
+		SkillsOff: skillsOff,
+		HooksOff:  hooksOff,
 	}
 	slices.Sort(out.SkillsOff)
 	out.SkillsOff = slices.Compact(out.SkillsOff)

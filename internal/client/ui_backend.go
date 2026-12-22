@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/n0mahd/mixtape/internal/client/ui"
+	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/harness"
+	"github.com/n0mahd/mixtape/internal/store"
 )
 
 type localUIBackend struct {
@@ -59,8 +61,11 @@ func (b *localUIBackend) MachineView(ctx context.Context) ui.MachineView {
 	}
 
 	managed := []string{b.paths.Sources, b.paths.BuiltinSkills, b.paths.BuiltinT3Themes}
-	if cfg, err := LoadConfig(b.paths.Config); err == nil {
+	cfg, cfgErr := LoadConfig(b.paths.Config)
+	machine := ""
+	if cfgErr == nil {
 		managed = append(managed, cfg.AdoptRoots(b.paths.Home)...)
+		machine = cfg.Machine
 	}
 
 	layouts := harness.Layouts()
@@ -94,7 +99,17 @@ func (b *localUIBackend) MachineView(ctx context.Context) ui.MachineView {
 		})
 	}
 
+	knowledgeDir := filepath.Join(b.paths.Sources, "knowledge")
+	var keep catalog.Keep
+	if pl, _, pErr := store.ReadPlacements(knowledgeDir); pErr == nil {
+		keep = pl.Keep
+	}
+	srcs := store.Sources{Home: b.paths.Home, Knowledge: knowledgeDir}
+
 	for _, sk := range BuildOutsideSkills(b.paths.Home, managed) {
+		if keep.Keeps(catalog.KeepSkill, sk.Path) || (machine != "" && keep.KeepsRemote(catalog.KeepSkill, machine, sk.Path)) {
+			continue
+		}
 		blocked := ""
 		if sk.Blocked != nil {
 			blocked = *sk.Blocked
@@ -107,6 +122,109 @@ func (b *localUIBackend) MachineView(ctx context.Context) ui.MachineView {
 			Blocked: blocked,
 		})
 	}
+
+	for _, oa := range store.OutsideSubagentsForMachine(b.paths.Home, knowledgeDir, keep, machine) {
+		if oa.Kept || oa.State.Kind == store.SubagentStateSame {
+			continue
+		}
+		blocked := ""
+		if oa.State.Kind == store.SubagentStateBlocked {
+			blocked = oa.State.Reason
+		} else if oa.HasSecret {
+			blocked = "Holds what looks like a secret; remove the secret first"
+		}
+		mv.Found = append(mv.Found, ui.FoundRow{
+			Kind:    "Subagent",
+			Name:    oa.Name,
+			Detail:  oa.Shown,
+			Key:     oa.Key,
+			Blocked: blocked,
+		})
+	}
+
+	for _, oh := range store.ScanOutsideHooks(srcs, keep, machine) {
+		if oh.Kept || oh.Owner.Kind == store.HookOwnerMixtape {
+			continue
+		}
+		matcherPart := ""
+		if oh.Matcher != nil && *oh.Matcher != "" {
+			matcherPart = " · " + *oh.Matcher
+		}
+		blocked := oh.Blocked()
+		if blocked == "" && catalog.CommandHoldsSecret(oh.Command) {
+			blocked = "Holds what looks like a secret; move it to an environment variable first"
+		}
+		mv.Found = append(mv.Found, ui.FoundRow{
+			Kind:    "Hook",
+			Name:    oh.Name,
+			Detail:  fmt.Sprintf("%s · %s%s · %s", oh.Kind.DisplayName(), oh.Event, matcherPart, oh.Config),
+			Key:     oh.Key,
+			Blocked: blocked,
+		})
+	}
+
+	for _, oi := range store.ScanOutsideInstructionsForMachine(srcs, keep, machine) {
+		if oi.Kept {
+			continue
+		}
+		blocked := oi.Blocked
+		if blocked == "" && oi.HasSecret {
+			blocked = "Holds what looks like a secret; remove the secret first"
+		}
+		mv.Found = append(mv.Found, ui.FoundRow{
+			Kind:    "Instruction",
+			Name:    oi.Kind.DisplayName(),
+			Detail:  oi.Shown,
+			Key:     oi.Key,
+			Blocked: blocked,
+		})
+	}
+
+	trustState, stateErr := LoadState(b.paths.State)
+	if stateErr != nil {
+		trustState = State{}
+	}
+	for _, om := range BuildOutsideMemorySummaries(b.paths, cfg, trustState) {
+		if keep.Keeps(catalog.KeepMemory, om.Shown) || (machine != "" && keep.KeepsRemote(catalog.KeepMemory, machine, om.Shown)) {
+			continue
+		}
+		name := om.File
+		if om.Project != nil {
+			name = om.Project.String() + "/" + om.File
+		}
+		blocked := ""
+		if om.Blocked != nil {
+			blocked = *om.Blocked
+		} else if om.HasSecret {
+			blocked = "Holds what looks like a secret; remove the secret first"
+		}
+		mv.Found = append(mv.Found, ui.FoundRow{
+			Kind:    "Memory",
+			Name:    name,
+			Detail:  om.Shown,
+			Key:     om.Key,
+			Blocked: blocked,
+		})
+	}
+
+	unpinned := store.UnpinnedForHub(knowledgeDir)
+	for _, srv := range store.ScanOutsideMCP(b.paths.Home, unpinned, keep) {
+		if srv.Kept {
+			continue
+		}
+		blocked := "Import MCP servers from the hub's MCP page"
+		if srv.KeyHeld {
+			blocked = "Holds a secret; import from the hub's MCP page so secrets stay in the keystore"
+		}
+		mv.Found = append(mv.Found, ui.FoundRow{
+			Kind:    "MCP server",
+			Name:    srv.Name,
+			Detail:  fmt.Sprintf("%s · %s · %s", srv.Kind.DisplayName(), srv.Transport.Label(), srv.File),
+			Key:     "mcp:" + srv.Key,
+			Blocked: blocked,
+		})
+	}
+
 	mv.Totals = fmt.Sprintf("%s · %d outside Mixtape", pluralWord(len(mv.Agents), "agent", "agents"), len(mv.Found))
 	return mv
 }
