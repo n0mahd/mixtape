@@ -299,7 +299,7 @@ for spec in "${TARGET_SPECS[@]}"; do
     go build -trimpath \
       -ldflags "-s -w -X github.com/n0mahd/mixtape/internal/client.Version=${version}" \
       -o "$tmp" ./cmd/mxtp
-  chmod 0755 -- "$tmp"
+  chmod -- 0755 "$tmp"
   mv -f -- "$tmp" "$dest"
 done
 
