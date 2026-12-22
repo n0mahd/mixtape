@@ -81,7 +81,7 @@ Built:
 
 | Package | Role |
 |---|---|
-| `internal/core` | Pure domain types, wire formats, content scanner (`scan/`), secret detector (`secret/`), catalog rules (`catalog/`), dreaming policy (`dream/`), shared kernel (`kernel/`), and hexagonal ports (`artifacts/`, `cookies/`, `board/`). Zero I/O enforced by `depguard` in `.golangci.yml` (with `internal/core/architecture_map_test.go` verifying doc/repo parity). |
+| `internal/core` | Pure domain types, wire formats, content scanner (`scan/`), secret detector (`secret/`), catalog rules (`catalog/`), dreaming policy (`dream/`), shared kernel (`kernel/`), and hexagonal ports (`agents/`, `artifacts/`, `cookies/`, `board/`). Zero I/O enforced by `depguard` in `.golangci.yml` (with `internal/core/architecture_map_test.go` verifying doc/repo parity). |
 | `internal/crypto` | Post-quantum and classical cryptography: hybrid `ML-KEM-768 + X25519` age encryption, strict Ed25519 + FIPS 204 ML-DSA-87 release/delegation signing & verification (`VerifiedRelease`), WebAuthn COSE/ES256/EdDSA verification, T3 overlay ML-DSA-44 proofs, and PBKDF2 share passwords. |
 | `internal/safefs` | Symlink-refused bounded file I/O (`Lstat` + `O_NOFOLLOW|O_NONBLOCK` + `(dev, ino)` check), `os.Root` containment, crash-safe atomic writes (`O_CREATE|O_EXCL` + `Sync` + `Rename`), advisory `flock` locking, and read-only sealing (APFS-safe rename-before-`0555` order). |
 | `internal/git` | Git through the `git` CLI (`exec.go`, `repo.go`, `objects.go`, `pack.go`, `checkout.go`, `trailers.go`): commit, push, clone, fetch, batched `git cat-file --batch`, bounded tree packs with `?have=` deltas, and strict staging unpack + tree-hash verification. |
@@ -129,6 +129,7 @@ In `internal/core`:
 - **Cookies** (`internal/core/cookies/`): browser metadata, policy, hard blocks, and the vault-absent `CookieStore` port. Never a value.
 - **Artifacts** (`internal/core/artifacts/`): safe slugs/paths, manifests, routing, policy (`May`), and `ArtifactStore` port. Data outside git.
 - **Live Work Board** (`internal/core/board/`): bounded machine work reports, zero-regex `.t3-project/board.md` parser, assistant-question classifier, secret redaction, and `BoardStore` port.
+- **Agent Workspaces** (`internal/core/agents/`): external agent workspace config (`workspace.toml`), bounded remote snapshots, deterministic three-way reconciliation, and `StateStore` / `Provider` ports.
 - **Dreaming** (`internal/core/dream/`): `mixtape/dream.toml` policy, 3-way `Off`/`Suggest`/`On` scopes, allowlisted agents, and report wire types.
 - **Shared kernel** (`internal/core/kernel/`): IDs, `Scope`, `HarnessKind`, `TreeHash`, problem kinds, contact errors.
 
@@ -231,6 +232,7 @@ covers real macOS APFS checks.
 | Hooks | `<knowledge>/hooks/<name>/` and `<repo>/.agents/hooks/<name>/` |
 | Slash commands | `<knowledge>/commands/<name>.md` (`internal/harness/HARNESSES.md`) |
 | Subagents | `<knowledge>/agents/<name>.md` |
+| Agent workspaces | `<knowledge>/workspaces/<slug>/` (`workspace.toml`, `INSTRUCTIONS.md`, `memory/*.md`, `channels/*.md`, `mcp-servers.md`, `skills.md`) |
 | MCP servers | `<knowledge>/mcp.toml` |
 | MCP keys & Cookie vault | `<state>/keystore/` and `<state>/cookies/` on the hub, never in git |
 | Artifacts | `<state>/artifacts/` on the hub (switch in `<knowledge>/mixtape/artifacts.toml`); mirror in `~/.local/share/mixtape/artifacts/` |

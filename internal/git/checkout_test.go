@@ -41,6 +41,24 @@ func TestTrailersAndOIDValidation(t *testing.T) {
 	if got := git.WithMCPTrailer("MCP edit", "\x00\x01"); got != "MCP edit\n\nMixtape-Change: mcp" {
 		t.Fatalf("WithMCPTrailer empty sanitized = %q", got)
 	}
+	if git.ChangeAgentSync != "agent-sync" || git.TrailerAgent != "Mixtape-Agent" {
+		t.Fatalf("agent sync trailer constants = (%q, %q)", git.ChangeAgentSync, git.TrailerAgent)
+	}
+	if got := git.WithAgentSyncTrailer("Sync workspace", "  openbot\x00\n-main  "); got != "Sync workspace\n\nMixtape-Change: agent-sync\nMixtape-Agent: openbot-main" {
+		t.Fatalf("WithAgentSyncTrailer = %q", got)
+	}
+	if got := git.WithAgentSyncTrailer("Sync workspace", "UPPER_bot-1!@# space"); got != "Sync workspace\n\nMixtape-Change: agent-sync\nMixtape-Agent: bot-1space" {
+		t.Fatalf("WithAgentSyncTrailer slug filter = %q", got)
+	}
+	if got := git.WithAgentSyncTrailer("Sync workspace", "\x00\nUPPER_!@#"); got != "Sync workspace\n\nMixtape-Change: agent-sync" {
+		t.Fatalf("WithAgentSyncTrailer empty sanitized = %q", got)
+	}
+	if got := git.WithAgentSyncTrailer("Sync workspace", strings.Repeat("a", 80)); got != "Sync workspace\n\nMixtape-Change: agent-sync\nMixtape-Agent: "+strings.Repeat("a", 64) {
+		t.Fatalf("WithAgentSyncTrailer length cap = %q", got)
+	}
+	if got := git.WithAgentSyncTrailer(existing, "openbot-main"); got != existing {
+		t.Fatalf("WithAgentSyncTrailer idempotent = %q", got)
+	}
 
 	if err := git.CheckOID(strings.Repeat("a", 40)); err != nil {
 		t.Fatalf("40-char OID rejected: %v", err)

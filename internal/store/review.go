@@ -108,6 +108,8 @@ const (
 	ActedInstructions
 	// ActedSubagent is a changed subagent definition.
 	ActedSubagent
+	// ActedWorkspace is a changed external agent workspace file.
+	ActedWorkspace
 )
 
 // ActedItem identifies one non-executing item changed in an update.
@@ -148,7 +150,7 @@ func (o Others) Summary() string {
 	if len(o.Items) == 0 {
 		return ""
 	}
-	var notes, skills, subagents int
+	var notes, skills, subagents, workspaces int
 	var instrs []string
 	for it := range o.Items {
 		switch it.Kind {
@@ -160,6 +162,8 @@ func (o Others) Summary() string {
 			instrs = append(instrs, it.Name)
 		case ActedSubagent:
 			subagents++
+		case ActedWorkspace:
+			workspaces++
 		}
 	}
 	sort.Strings(instrs)
@@ -178,6 +182,9 @@ func (o Others) Summary() string {
 	if subagents > 0 {
 		parts = append(parts, pluralCount(subagents, "subagent file", "subagent files"))
 	}
+	if workspaces > 0 {
+		parts = append(parts, pluralCount(workspaces, "workspace file", "workspace files"))
+	}
 	return joinEnglish(parts) + " changed"
 }
 
@@ -188,7 +195,7 @@ func (o Others) Names() []string {
 		switch it.Kind {
 		case ActedSkill:
 			out = append(out, it.Name+" (skill)")
-		case ActedNote, ActedInstructions:
+		case ActedNote, ActedInstructions, ActedWorkspace:
 			out = append(out, it.Name)
 		case ActedSubagent:
 			out = append(out, "agents/"+it.Name+".md")
@@ -199,7 +206,7 @@ func (o Others) Names() []string {
 }
 
 func (o Others) countParts() []string {
-	var notes, skills, instrs, subagents int
+	var notes, skills, instrs, subagents, workspaces int
 	for it := range o.Items {
 		switch it.Kind {
 		case ActedNote:
@@ -210,6 +217,8 @@ func (o Others) countParts() []string {
 			instrs++
 		case ActedSubagent:
 			subagents++
+		case ActedWorkspace:
+			workspaces++
 		}
 	}
 	var parts []string
@@ -224,6 +233,9 @@ func (o Others) countParts() []string {
 	}
 	if subagents > 0 {
 		parts = append(parts, pluralCount(subagents, "subagent file", "subagent files"))
+	}
+	if workspaces > 0 {
+		parts = append(parts, pluralCount(workspaces, "workspace file", "workspace files"))
 	}
 	return parts
 }
@@ -453,7 +465,7 @@ func reviewSourceRepo(repo *git.Repo, id kernel.SourceID, base, head string, rev
 		case ReviewCatActed:
 			rev.Others.Add(cls.Acted)
 			scanChangedFile(repo, id, head, p, rev)
-			if cls.Acted.Kind == ActedSubagent || strings.HasSuffix(p, "/SKILL.md") || p == "SKILL.md" {
+			if cls.Acted.Kind != ActedWorkspace && (cls.Acted.Kind == ActedSubagent || strings.HasSuffix(p, "/SKILL.md") || p == "SKILL.md") {
 				if hc, ok := frontmatterHookChange(repo, base, head, p, cls.Acted.Name); ok {
 					rev.Hooks = append(rev.Hooks, hc)
 				}
@@ -545,6 +557,20 @@ func ClassifyReviewPath(id kernel.SourceID, path string) ClassifiedPath {
 				Category: ReviewCatActed,
 				Acted:    ActedItem{Kind: ActedInstructions, Name: path},
 			}
+		}
+		if rest, ok := strings.CutPrefix(path, "workspaces/"); ok {
+			if slug, sub, hasSub := strings.Cut(rest, "/"); hasSub && sub != "" {
+				if _, slugErr := kernel.NewSlug(slug); slugErr == nil {
+					if sub == "workspace.toml" {
+						return ClassifiedPath{Category: ReviewCatOther}
+					}
+					return ClassifiedPath{
+						Category: ReviewCatActed,
+						Acted:    ActedItem{Kind: ActedWorkspace, Name: path},
+					}
+				}
+			}
+			return ClassifiedPath{Category: ReviewCatOther}
 		}
 		return ClassifiedPath{Category: ReviewCatOther}
 
