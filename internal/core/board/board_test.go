@@ -309,12 +309,13 @@ func TestBoardMdParserCoordPyRenderedFormat(t *testing.T) {
 		t.Fatalf("done row mismatch: %+v", done)
 	}
 
-	// Empty Waiting on You placeholder line produces zero items; legacy table with Workstream-as-Title still works.
+	// Empty Waiting on You placeholder line produces zero items; legacy table with Workstream-as-Title
+	// and custom column headers still keeps positional fallbacks.
 	emptyAndLegacy := `## Waiting on You
 _Nothing currently blocked on user input._
 
 ## Working
-| ID | Workstream | Owned Paths | Branch | Delegate / Thread | Notes |
+| ID | Workstream | Scope | Git Ref | Assignee | Summary |
 |---|---|---|---|---|---|
 | T-1 | Legacy workstream title | internal/core/ | feat/legacy | thr-1 | Active |
 `
@@ -322,8 +323,12 @@ _Nothing currently blocked on user input._
 	if len(p2.WaitingOnYou) != 0 {
 		t.Fatalf("expected 0 waiting items for placeholder text, got %+v", p2.WaitingOnYou)
 	}
-	if len(p2.Workstreams) != 1 || p2.Workstreams[0].Title != "Legacy workstream title" {
-		t.Fatalf("legacy workstream-as-title fallback failed: %+v", p2.Workstreams)
+	if len(p2.Workstreams) != 1 || p2.Workstreams[0].Title != "Legacy workstream title" ||
+		p2.Workstreams[0].OwnedPaths == nil || *p2.Workstreams[0].OwnedPaths != "internal/core/" ||
+		p2.Workstreams[0].Branch == nil || *p2.Workstreams[0].Branch != "feat/legacy" ||
+		p2.Workstreams[0].ThreadRef == nil || *p2.Workstreams[0].ThreadRef != "thr-1" ||
+		p2.Workstreams[0].Notes == nil || *p2.Workstreams[0].Notes != "Active" {
+		t.Fatalf("legacy workstream-as-title positional fallback failed: %+v", p2.Workstreams)
 	}
 }
 

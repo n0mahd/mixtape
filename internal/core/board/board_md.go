@@ -509,11 +509,13 @@ func hasNamedHeaders(headers []string, names ...string) bool {
 }
 
 func tableFallbackFunc(headers []string) func(int) int {
-	// coord.py tables insert a Workstream column (and section-specific columns such as
-	// Stage, Pool / Kind, Target Paths, Blocked By, Next Gate), shifting column indices
-	// relative to legacy tables. Disable positional fallbacks for those tables so a
-	// missing optional column never reads an unrelated shifted column.
-	if hasNamedHeaders(headers, "workstream", "pool", "blocked by", "stage", "target paths", "next gate", "real-target proof") {
+	// coord.py tables insert a Workstream column alongside Task/Title/Item (and
+	// section-specific columns such as Stage, Pool / Kind, Target Paths, Blocked By,
+	// Next Gate), shifting column indices relative to legacy tables. Disable positional
+	// fallbacks for those tables so a missing optional column never reads an unrelated
+	// shifted column.
+	if (hasNamedHeaders(headers, "workstream") && hasNamedHeaders(headers, "task", "title", "item")) ||
+		hasNamedHeaders(headers, "pool", "blocked by", "stage", "target paths", "next gate", "real-target proof") {
 		return func(int) int { return -1 }
 	}
 	return func(idx int) int { return idx }

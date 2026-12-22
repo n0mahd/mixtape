@@ -4,6 +4,7 @@ package board
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,9 +17,10 @@ import (
 )
 
 const (
-	coordSQLiteTimeout = 1500 * time.Millisecond
-	coordMaxOpenTasks  = coreboard.MaxNeeds + coreboard.MaxWorkstreams
-	coordMaxDoneTasks  = coreboard.MaxRecentDone
+	coordSQLiteTimeout      = 1500 * time.Millisecond
+	coordMaxWaitingTasks    = coreboard.MaxNeeds
+	coordMaxWorkstreamTasks = coreboard.MaxWorkstreams
+	coordMaxDoneTasks       = coreboard.MaxRecentDone
 )
 
 // ReadProjectCoordDB reads a project's `.t3-project/coord.db` SQLite WAL ledger read-only
@@ -45,6 +47,18 @@ func ReadProjectCoordDB(ctx context.Context, workspaceRoot, sqlite3Bin string, t
 	linfo, err := root.Lstat("coord.db")
 	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() || linfo.Size() <= 0 {
 		return coreboard.ParsedMarkdown{}, false
+	}
+	for _, sidecar := range [...]string{"coord.db-wal", "coord.db-shm"} {
+		sinfo, serr := root.Lstat(sidecar)
+		if serr != nil {
+			if errors.Is(serr, os.ErrNotExist) {
+				continue
+			}
+			return coreboard.ParsedMarkdown{}, false
+		}
+		if sinfo.Mode()&os.ModeSymlink != 0 || !sinfo.Mode().IsRegular() {
+			return coreboard.ParsedMarkdown{}, false
+		}
 	}
 	dbPath := filepath.Join(normDir, "coord.db")
 	if strings.HasPrefix(dbPath, "-") {
@@ -82,38 +96,80 @@ func ReadProjectCoordDB(ctx context.Context, workspaceRoot, sqlite3Bin string, t
 	return parsed, true
 }
 
+func coordCapCol(col string, maxChars int) string {
+	return fmt.Sprintf("substr(COALESCE(CAST(%s AS TEXT), ''), 1, %d) AS %s", col, maxChars, col)
+}
+
 func buildCoordTasksSQL() string {
+	waitingCols := strings.Join([]string{
+		coordCapCol("id", 256),
+		coordCapCol("title", 2048),
+		coordCapCol("details", 2048),
+		coordCapCol("status", 64),
+		coordCapCol("stage", 256),
+	}, ", ")
+	workstreamCols := strings.Join([]string{
+		coordCapCol("id", 256),
+		coordCapCol("title", 2048),
+		coordCapCol("details", 2048),
+		coordCapCol("status", 64),
+		coordCapCol("stage", 256),
+		coordCapCol("kind", 256),
+		coordCapCol("pool", 256),
+		coordCapCol("owner", 256),
+		coordCapCol("owned_paths", 1024),
+		coordCapCol("branch", 1024),
+		coordCapCol("pr_url", 1024),
+		coordCapCol("thread_ref", 256),
+		coordCapCol("blocked_by", 512),
+		coordCapCol("verification", 1024),
+	}, ", ")
+	doneCols := strings.Join([]string{
+		coordCapCol("id", 256),
+		coordCapCol("title", 2048),
+		coordCapCol("details", 2048),
+		coordCapCol("status", 64),
+		coordCapCol("branch", 1024),
+		coordCapCol("pr_url", 1024),
+		coordCapCol("requires_deploy", 16),
+		coordCapCol("verification", 1024),
+		coordCapCol("deployed_at", 256),
+		coordCapCol("updated_at", 256),
+		coordCapCol("completed_at", 256),
+	}, ", ")
+
 	return fmt.Sprintf(
-		"SELECT 'open' AS _k, "+
-			"id, workstream, title, details, status, stage, kind, pool, owner, "+
-			"owned_paths, branch, pr_url, thread_ref, blocked_by, requires_deploy, "+
-			"verification, deployed_at, updated_at, completed_at "+
+		"SELECT 'waiting' AS _k, %s "+
 			"FROM tasks "+
-			"WHERE status IN ('waiting', 'working', 'ready', 'merged', 'queued') "+
-			"ORDER BY CASE status "+
-			"WHEN 'waiting' THEN 1 "+
-			"WHEN 'working' THEN 2 "+
-			"WHEN 'ready' THEN 3 "+
-			"WHEN 'merged' THEN 4 "+
-			"WHEN 'queued' THEN 5 "+
-			"ELSE 6 END, updated_at DESC, id ASC "+
+			"WHERE status = 'waiting' "+
+			"ORDER BY updated_at DESC, id ASC "+
 			"LIMIT %d;\n"+
-			"SELECT 'done' AS _k, "+
-			"id, workstream, title, details, status, stage, kind, pool, owner, "+
-			"owned_paths, branch, pr_url, thread_ref, blocked_by, requires_deploy, "+
-			"verification, deployed_at, updated_at, completed_at "+
+			"SELECT 'workstream' AS _k, %s "+
+			"FROM tasks "+
+			"WHERE status IN ('working', 'ready', 'merged', 'queued') "+
+			"ORDER BY CASE status "+
+			"WHEN 'working' THEN 1 "+
+			"WHEN 'ready' THEN 2 "+
+			"WHEN 'merged' THEN 3 "+
+			"WHEN 'queued' THEN 4 "+
+			"ELSE 5 END, updated_at DESC, id ASC "+
+			"LIMIT %d;\n"+
+			"SELECT 'done' AS _k, %s "+
 			"FROM tasks "+
 			"WHERE status = 'done' "+
 			"ORDER BY COALESCE(NULLIF(trim(completed_at), ''), updated_at) DESC, id ASC "+
 			"LIMIT %d;\n",
-		coordMaxOpenTasks,
+		waitingCols,
+		coordMaxWaitingTasks,
+		workstreamCols,
+		coordMaxWorkstreamTasks,
+		doneCols,
 		coordMaxDoneTasks,
 	)
 }
 
 type coordTaskRow struct {
 	id             string
-	workstream     string
 	title          string
 	details        string
 	status         string
@@ -136,7 +192,6 @@ type coordTaskRow struct {
 func decodeCoordTaskRow(row map[string]any) coordTaskRow {
 	return coordTaskRow{
 		id:             strings.TrimSpace(mapStr(row, "id")),
-		workstream:     strings.TrimSpace(mapStr(row, "workstream")),
 		title:          strings.TrimSpace(mapStr(row, "title")),
 		details:        strings.TrimSpace(mapStr(row, "details")),
 		status:         strings.ToLower(strings.TrimSpace(mapStr(row, "status"))),
@@ -169,7 +224,7 @@ func parseCoordTaskRows(rows []map[string]any) coreboard.ParsedMarkdown {
 	var out coreboard.ParsedMarkdown
 	for _, raw := range rows {
 		kindTag := mapStr(raw, "_k")
-		if kindTag != "open" && kindTag != "done" {
+		if kindTag != "waiting" && kindTag != "workstream" && kindTag != "done" {
 			continue
 		}
 		t := decodeCoordTaskRow(raw)

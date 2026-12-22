@@ -99,6 +99,11 @@ func ReadProjectBoardsStamp(roots []string) [32]byte {
 		}
 		buf = append(buf, norm...)
 		buf = append(buf, 0)
+		rootInfo, rootErr := os.Lstat(norm)
+		if rootErr != nil || rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+			buf = append(buf, '!', 0)
+			continue
+		}
 		t3Dir := filepath.Join(norm, ".t3-project")
 		dirInfo, err := os.Lstat(t3Dir)
 		if err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
@@ -316,6 +321,7 @@ func SyncOnce(
 		}
 		// Re-collect and push an updated report shortly after executing remote actions.
 		if updated, colErr := CollectMachineBoardWithContexts(ctx, collectorCfg); colErr == nil {
+			state.TrackedProjectRoots = slices.Clone(updated.ProjectRoots)
 			updated.Report.RemoteActionsEnabled = cfg.RemoteActionsEnabled
 			if repAns, repErr := transport.PostReport(ctx, updated.Report); repErr == nil {
 				uCopy := updated.Report
@@ -396,11 +402,17 @@ func Serve(
 				if (firstRun || debounceReady || heartbeatDue || retryDue) && !state.InBackoffAt(now) {
 					hasPending = false
 					force := firstRun || debounceReady || retryDue
+					prevRoots := state.TrackedProjectRoots
 					_, err := SyncOnce(ctx, cfg, transport, &state, collectorCfg, runnerCfg, force)
 					state.RecordAttempt(time.Now(), err == nil)
-					if err == nil && len(state.TrackedProjectRoots) > 0 {
-						lastProjStamp = ReadProjectBoardsStamp(state.TrackedProjectRoots)
-						hasLastProjStamp = true
+					if err == nil {
+						if len(state.TrackedProjectRoots) == 0 {
+							lastProjStamp = [32]byte{}
+							hasLastProjStamp = false
+						} else if !hasLastProjStamp || !slices.Equal(prevRoots, state.TrackedProjectRoots) {
+							lastProjStamp = ReadProjectBoardsStamp(state.TrackedProjectRoots)
+							hasLastProjStamp = true
+						}
 					}
 				}
 			}

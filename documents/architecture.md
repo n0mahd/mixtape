@@ -119,7 +119,8 @@ Build, Cursor, Copilot CLI and Kiro. T3 Code and Herdr are hosts that run those 
   `safepath.go`, `root.go`).
 - Zero CGO SQLite (`mattn/go-sqlite3` is never imported): cookie DBs use the pure-Go
   read-only B-tree + WAL parser (`internal/cookies/sqlite.go`) and T3 `statev2.sqlite`
-  uses read-only `sqlite3 -init /dev/null -bail -readonly -json` (`internal/board/t3_sqlite.go`).
+  / `.t3-project/coord.db` use read-only `sqlite3 -init /dev/null -bail -readonly -json`
+  (`internal/board/t3_sqlite.go`, `internal/board/coord_sqlite.go`).
 
 ## Contexts
 In `internal/core`:

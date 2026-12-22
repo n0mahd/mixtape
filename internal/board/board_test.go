@@ -1717,4 +1717,139 @@ INSERT INTO projection_projects VALUES ('p-notable', 'NoTableProj', '%s', '2026-
 	if fpSym1 != fpSym2 {
 		t.Fatal("ReadProjectBoardsStamp followed symlinked .t3-project directory")
 	}
+
+	// Symlinked workspaceRoot itself must not be followed by ReadProjectBoardsStamp.
+	wsSymRoot := filepath.Join(tmp, "proj-sym-root")
+	if symErr := os.Symlink(wsCoord, wsSymRoot); symErr != nil {
+		t.Fatal(symErr)
+	}
+	fpRoot1 := ReadProjectBoardsStamp([]string{wsSymRoot})
+	if writeErr := os.WriteFile(filepath.Join(coordDir, "board.md"), []byte("mutated via root target"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	fpRoot2 := ReadProjectBoardsStamp([]string{wsSymRoot})
+	if fpRoot1 != fpRoot2 {
+		t.Fatal("ReadProjectBoardsStamp followed symlinked workspaceRoot")
+	}
+
+	// 6. Symlinked coord.db-wal and coord.db-shm sidecars must be refused before invoking sqlite3.
+	wsSymSidecar := filepath.Join(tmp, "proj-sym-sidecar")
+	sidecarDir := filepath.Join(wsSymSidecar, ".t3-project")
+	if mkErr := os.MkdirAll(sidecarDir, 0o700); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	sidecarSeed := exec.CommandContext(ctx, sqlite3Bin, filepath.Join(sidecarDir, "coord.db"))
+	sidecarSeed.Stdin = strings.NewReader(seedCoordSQL)
+	if out, seedErr := sidecarSeed.CombinedOutput(); seedErr != nil {
+		t.Fatalf("seed sidecar coord.db failed: %v: %s", seedErr, string(out))
+	}
+	sidecarTarget := filepath.Join(tmp, "sidecar-target.bin")
+	if writeErr := os.WriteFile(sidecarTarget, []byte("dummy"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	walLink := filepath.Join(sidecarDir, "coord.db-wal")
+	if symErr := os.Symlink(sidecarTarget, walLink); symErr != nil {
+		t.Fatal(symErr)
+	}
+	if _, okWal := ReadProjectCoordDB(ctx, wsSymSidecar, sqlite3Bin, DefaultSQLiteTimeout); okWal {
+		t.Fatal("expected symlinked coord.db-wal to be refused")
+	}
+	if rmErr := os.Remove(walLink); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	shmLink := filepath.Join(sidecarDir, "coord.db-shm")
+	if symErr := os.Symlink(sidecarTarget, shmLink); symErr != nil {
+		t.Fatal(symErr)
+	}
+	if _, okShm := ReadProjectCoordDB(ctx, wsSymSidecar, sqlite3Bin, DefaultSQLiteTimeout); okShm {
+		t.Fatal("expected symlinked coord.db-shm to be refused")
+	}
+	if rmErr := os.Remove(shmLink); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	if _, okClean := ReadProjectCoordDB(ctx, wsSymSidecar, sqlite3Bin, DefaultSQLiteTimeout); !okClean {
+		t.Fatal("expected valid coord.db without symlinked sidecars to succeed")
+	}
+
+	// 7. Multi-megabyte details & verification cells + >128 waiting rows must succeed,
+	// truncate cleanly under MaxSQLiteStdoutBytes, and not starve workstreams.
+	wsBig := filepath.Join(tmp, "proj-big-cells")
+	bigDir := filepath.Join(wsBig, ".t3-project")
+	if mkErr := os.MkdirAll(bigDir, 0o700); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	bigDB := filepath.Join(bigDir, "coord.db")
+	var bigSQL strings.Builder
+	bigSQL.WriteString(`
+PRAGMA journal_mode=WAL;
+CREATE TABLE tasks (
+  id TEXT PRIMARY KEY,
+  workstream TEXT,
+  title TEXT,
+  details TEXT,
+  status TEXT,
+  stage TEXT,
+  kind TEXT,
+  pool TEXT,
+  owner TEXT,
+  owned_paths TEXT,
+  branch TEXT,
+  pr_url TEXT,
+  thread_ref TEXT,
+  blocked_by TEXT,
+  requires_deploy INTEGER,
+  verification TEXT,
+  deployed_at TEXT,
+  cancel_reason TEXT,
+  created_at TEXT,
+  updated_at TEXT,
+  completed_at TEXT
+);
+INSERT INTO tasks VALUES (
+  'T-BIG', 'Board', 'Huge cell task',
+  'prefix-detail-' || replace(hex(zeroblob(3000000)), '00', 'A'),
+  'ready', 'awaiting review', 'assigned', '', 'worker-big', 'internal/board/',
+  'feat/big', 'https://github.com/n0mahd/mixtape/pull/999', 'thr-big', '',
+  0, 'prefix-verify-' || replace(hex(zeroblob(3000000)), '00', 'B'), NULL, '',
+  '2026-12-20T01:00:00Z', '2026-12-20T05:00:00Z', NULL
+);
+`)
+	for i := range coreboard.MaxNeeds + 12 {
+		fmt.Fprintf(&bigSQL,
+			"INSERT INTO tasks VALUES ('W-%03d', 'Ops', 'Waiting item %d', 'detail %d', 'waiting', 'waiting', 'assigned', '', '', '', '', '', '', '', 0, '', NULL, '', '2026-12-20T01:00:00Z', '2026-12-20T04:00:%02dZ', NULL);\n",
+			i, i, i, i%60,
+		)
+	}
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	bigCmd := exec.CommandContext(ctx, sqlite3Bin, bigDB)
+	bigCmd.Stdin = strings.NewReader(bigSQL.String())
+	if out, seedErr := bigCmd.CombinedOutput(); seedErr != nil {
+		t.Fatalf("seed big coord.db failed: %v: %s", seedErr, string(out))
+	}
+
+	bigParsed, okBig := ReadProjectCoordDB(ctx, wsBig, sqlite3Bin, DefaultSQLiteTimeout)
+	if !okBig {
+		t.Fatal("expected ReadProjectCoordDB to succeed on multi-megabyte cells")
+	}
+	if len(bigParsed.WaitingOnYou) != coreboard.MaxNeeds {
+		t.Fatalf("expected %d waiting items, got %d", coreboard.MaxNeeds, len(bigParsed.WaitingOnYou))
+	}
+	if len(bigParsed.Workstreams) != 1 || bigParsed.Workstreams[0].ID != "T-BIG" {
+		t.Fatalf("expected T-BIG workstream not to be starved by >%d waiting rows, got %+v", coreboard.MaxNeeds, bigParsed.Workstreams)
+	}
+	bigWS := bigParsed.Workstreams[0]
+	if bigWS.Notes == nil || !strings.HasPrefix(*bigWS.Notes, "prefix-detail-") || len(*bigWS.Notes) > coreboard.MaxSnippetBytes {
+		t.Fatalf("expected truncated Notes starting with prefix-detail-, got len=%d val=%v", len(derefStr(bigWS.Notes)), bigWS.Notes)
+	}
+	if bigWS.Verification == nil || !strings.HasPrefix(*bigWS.Verification, "prefix-verify-") || len(*bigWS.Verification) > coreboard.MaxHeadlineBytes {
+		t.Fatalf("expected truncated Verification starting with prefix-verify-, got len=%d val=%v", len(derefStr(bigWS.Verification)), bigWS.Verification)
+	}
+}
+
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }
