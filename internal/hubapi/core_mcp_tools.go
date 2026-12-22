@@ -39,7 +39,7 @@ const (
 	maxMCPArtifactReadBytes = 1 << 20
 )
 
-// DispatchCoreMCPTool dispatches any of the 40 built-in Core MCP tools.
+// DispatchCoreMCPTool dispatches any of the 42 built-in Core MCP tools.
 func (s *State) DispatchCoreMCPTool(ctx context.Context, machine, name string, args map[string]any) ToolOutcome {
 	agent := AgentActor(machine)
 	switch name {
@@ -65,6 +65,10 @@ func (s *State) DispatchCoreMCPTool(ctx context.Context, machine, name string, a
 		return s.toolListMCPServers()
 	case "list_machines":
 		return s.toolListMachines()
+	case "list_agent_workspaces":
+		return s.toolListAgentWorkspaces(args)
+	case "read_agent_workspace":
+		return s.toolReadAgentWorkspace(args)
 	case "list_review_items":
 		return s.toolListReviewItems()
 	case "bring_in":
@@ -394,8 +398,9 @@ func (s *State) toolMixtapeStatus() ToolOutcome {
 				"builtin": 1,
 				"total":   len(cat.MCPServers) + len(cat.MCPGateway) + 1,
 			},
-			"paired_machines": pairedCount,
-			"problems":        len(cat.Problems),
+			"paired_machines":  pairedCount,
+			"agent_workspaces": len(cat.Workspaces),
+			"problems":         len(cat.Problems),
 		},
 	})
 }

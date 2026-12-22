@@ -67,6 +67,7 @@ For terminal commands or scripts, after mxtp login <hub-url> once (--json to par
     mxtp sync status
     mxtp board status [--local] [--machine M] [--project P] [--json]
     mxtp board reply|signal|resume|withdraw|context|previews|actions|remote-actions|sync
+    mxtp agents list|show|connect|sync|remove
     mxtp status                            # this machine: pairing and pending changes
 `
 

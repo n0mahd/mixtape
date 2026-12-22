@@ -22,7 +22,7 @@ import (
 
 const (
 	maxWorkspacesCount      = 200
-	maxWorkspaceWalkDepth   = 4
+	maxWorkspaceWalkDepth   = agents.MaxWorkspaceWalkDepth
 	maxWorkspaceWalkDirs    = 256
 	maxWorkspaceWalkEntries = 4096
 )

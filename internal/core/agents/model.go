@@ -46,6 +46,9 @@ const (
 	MaxConfigBytes = 64 * 1024
 	// MaxFilesPerWorkspace caps the number of files in a single workspace or remote snapshot.
 	MaxFilesPerWorkspace = 500
+	// MaxWorkspaceWalkDepth is the maximum subdirectory depth under memory/ or channels/
+	// indexed by store.LoadWorkspaces and accepted by remote sync.
+	MaxWorkspaceWalkDepth = 4
 	// MaxRelPathLen caps the byte length of a workspace-relative path.
 	MaxRelPathLen = 256
 	// MaxDisplayNameLen caps rune count for a workspace display name.
@@ -973,6 +976,38 @@ func ValidateRemoteRelPath(relPath string) error {
 	}
 	if strings.EqualFold(relPath, WorkspaceConfigFile) {
 		return errors.New("remote sync cannot modify workspace.toml")
+	}
+	return nil
+}
+
+// ValidateIndexedMarkdownPath validates that relPath matches the exact Markdown
+// layout indexed by store.LoadWorkspaces:
+//   - a visible top-level *.md file (case-insensitive .md, non-dotfile), or
+//   - a visible *.md file under memory/ or channels/ with subdirectory depth <= MaxWorkspaceWalkDepth
+//     (no dot-prefixed segments).
+func ValidateIndexedMarkdownPath(relPath string) error {
+	if err := ValidateRemoteRelPath(relPath); err != nil {
+		return err
+	}
+	segs := strings.Split(relPath, "/")
+	for _, seg := range segs {
+		if strings.HasPrefix(seg, ".") {
+			return fmt.Errorf("path %q cannot contain hidden dot-prefixed segments", relPath)
+		}
+	}
+	base := segs[len(segs)-1]
+	if len(base) <= 3 || !strings.EqualFold(base[len(base)-3:], ".md") {
+		return fmt.Errorf("path %q must be a Markdown (.md) file", relPath)
+	}
+	if len(segs) == 1 {
+		return nil
+	}
+	if segs[0] != MemoryDir && segs[0] != ChannelsDir {
+		return fmt.Errorf("path %q must be top-level *.md or under %s/ or %s/", relPath, MemoryDir, ChannelsDir)
+	}
+	dirDepth := len(segs) - 2
+	if dirDepth > MaxWorkspaceWalkDepth {
+		return fmt.Errorf("path %q exceeds maximum subdirectory depth of %d", relPath, MaxWorkspaceWalkDepth)
 	}
 	return nil
 }

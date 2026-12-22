@@ -332,6 +332,15 @@ func RunDaemon(ctx context.Context, paths Paths, out, errOut writerPair) (int, e
 		runBoardSyncLoop(daemonCtx, paths)
 	}()
 
+	// Optional opt-in external agent backup sync loop (zero overhead unless [[agents]] is configured).
+	if cfg, cfgErr := LoadConfig(paths.Config); cfgErr == nil && len(cfg.Agents) > 0 {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			runAgentSyncLoop(daemonCtx, paths)
+		}()
+	}
+
 	// Optional zero-fork overlay proxy when opted in via [t3] overlay = true or Herdr overlay.
 	if t3, t3Err := LoadT3Config(paths.Config); t3Err == nil && (t3.Overlay || overlay.IsHerdrOverlayEnabled(paths.OverlayPaths())) {
 		bgWG.Add(1)

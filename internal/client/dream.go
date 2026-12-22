@@ -97,6 +97,8 @@ func DynamicDreamTools(scopes dream.Scopes) []string {
 		"mixtape_status",
 		"list_review_items",
 		"list_proposals",
+		"list_agent_workspaces",
+		"read_agent_workspace",
 	}
 	addIfNotOff := func(mode dream.ScopeMode, readTools, suggestTools, onTools []string) {
 		switch mode {

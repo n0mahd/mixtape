@@ -255,6 +255,20 @@ mxtp board sync [--json]
 
 `remote-actions` updates `board_remote_actions` in `~/.config/mixtape/client.toml` (`false` by default) and requires no CLI token; `sync` pushes this machine's snapshot immediately using `client.toml`; `status --local` collects this machine's local T3 snapshot directly. All other `mxtp board` commands use your saved CLI token (`GET /api/admin/board`, `GET /api/admin/board/contexts/{machine_id}/{sha256}`, `GET /api/admin/board/actions`, `GET /api/board/preview/{machine_id}/{file}`, `POST /api/admin/board/action`). When `--machine` is omitted on `reply`, `signal`, `resume`, `withdraw`, or `context`, Mixtape resolves the owning machine from the hub snapshot and fails cleanly if missing or ambiguous. `previews fetch --out` writes atomically and refuses symlinks along the destination path.
 
+### External agent workspaces (`mxtp agents`)
+
+Connect, inspect, and back up external agent workspaces (such as OpenBot) into `<knowledge>/workspaces/<slug>/` (backup-only; secrets are never read or committed):
+
+```sh
+mxtp agents list [--provider P] [--json]
+mxtp agents show <slug> [--file <rel-path>] [--json]
+mxtp agents connect <slug> --provider <openbot|grokbot|muse> [--display-name NAME] [--machine M] [--endpoint URL] [--secret-key KEY] [--external-id ID] [--model M] [--provider-name P] [--poll-interval N] [--allow-tailnet] [--json]
+mxtp agents sync [--slug <slug> --data-dir <dir>] [--workspace-dir <dir>] [--external-id <id>] [--json]
+mxtp agents remove <slug> [--json]
+```
+
+`list`, `show`, `connect`, and `remove` use your saved CLI token (`/api/admin/agents*`). `sync` runs locally on a paired machine using `client.toml` (`POST /api/agents/sync`) to read an OpenBot install read-only and push a secret-scrubbed backup snapshot to the hub. Add optional `[[agents]]` entries (`slug`, `provider`, `data_dir`, optional `workspace_dir`, `external_id`, `interval_secs`) to `~/.config/mixtape/client.toml` to run OpenBot backup sync automatically in `mxtp daemon` (disabled by default with zero overhead on machines without `[[agents]]`).
+
 ## `mxtp hub` — hub server commands (macOS & Linux)
 
 Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_HUB_CONFIG`):
