@@ -246,6 +246,42 @@ func dispatchClient(ctx context.Context, paths Paths, args []string, stdin io.Re
 			return 1, err
 		}
 		return 0, RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "skills", rest, stdin, stdout, stderr)
+	case "hooks":
+		if len(rest) > 0 && rest[0] == "propose" {
+			return 0, RunHooksProposeCLI(ctx, paths, rest[1:], stdout, stderr)
+		}
+		cli, err := LoadCLIConfig(paths.CLI)
+		if err != nil {
+			return 1, err
+		}
+		return 0, RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "hooks", rest, stdin, stdout, stderr)
+	case "instructions":
+		if len(rest) > 0 && rest[0] == "propose" {
+			return 0, RunInstructionsProposeCLI(ctx, paths, rest[1:], stdout, stderr)
+		}
+		cli, err := LoadCLIConfig(paths.CLI)
+		if err != nil {
+			return 1, err
+		}
+		return 0, RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "instructions", rest, stdin, stdout, stderr)
+	case "memory":
+		if len(rest) > 0 && rest[0] == "propose" {
+			return 0, RunMemoryProposeCLI(ctx, paths, rest[1:], stdout, stderr)
+		}
+		cli, err := LoadCLIConfig(paths.CLI)
+		if err != nil {
+			return 1, err
+		}
+		return 0, RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "memory", rest, stdin, stdout, stderr)
+	case "mcp":
+		if len(rest) > 0 && rest[0] == "propose" {
+			return 0, RunMCPProposeCLI(ctx, paths, rest[1:], stdout, stderr)
+		}
+		cli, err := LoadCLIConfig(paths.CLI)
+		if err != nil {
+			return 1, err
+		}
+		return 0, RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "mcp", rest, stdin, stdout, stderr)
 	case "subagents":
 		if len(rest) > 0 && rest[0] == "propose" {
 			return 0, RunSubagentsProposeCLI(ctx, paths, rest[1:], stdout, stderr)
